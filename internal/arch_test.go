@@ -1,0 +1,122 @@
+package internal_test
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func TestCoreDoesNotImportUI(t *testing.T) {
+	uiPackages := []string{
+		"github.com/egoist/mygo",
+		"github.com/charmbracelet/bubbletea",
+		"github.com/charmbracelet/lipgloss",
+	}
+	checkGoFiles(t, "core", parser.ImportsOnly, func(fset *token.FileSet, file *ast.File) {
+		for _, spec := range file.Imports {
+			path, _ := strconv.Unquote(spec.Path.Value)
+			for _, pkg := range uiPackages {
+				if path == pkg || strings.HasPrefix(path, pkg+"/") {
+					t.Errorf("%s: core imports UI package %q", fset.Position(spec.Pos()), path)
+				}
+			}
+		}
+	})
+}
+
+func TestCommandsUseCoreForGit(t *testing.T) {
+	for _, root := range []string{"../cmd/grove", "../cmd/grove-gui"} {
+		checkGoFiles(t, root, 0, func(fset *token.FileSet, file *ast.File) {
+			for _, spec := range file.Imports {
+				path, _ := strconv.Unquote(spec.Path.Value)
+				if path != "os/exec" {
+					continue
+				}
+				alias := "exec"
+				if spec.Name != nil {
+					alias = spec.Name.Name
+				}
+				for node := range ast.Preorder(file) {
+					if call, ok := node.(*ast.CallExpr); ok && invokesGit(call, alias) {
+						t.Errorf("%s: use internal/core services for Git commands", fset.Position(call.Pos()))
+					}
+				}
+			}
+		})
+	}
+}
+
+// shortcut: checks direct executable literals, use type analysis if command names become indirect.
+func invokesGit(call *ast.CallExpr, alias string) bool {
+	var function *ast.Ident
+	switch callee := ast.Unparen(call.Fun).(type) {
+	case *ast.SelectorExpr:
+		if pkg, ok := callee.X.(*ast.Ident); ok && pkg.Name == alias && pkg.Obj == nil {
+			function = callee.Sel
+		}
+	case *ast.Ident:
+		if alias == "." && callee.Obj == nil {
+			function = callee
+		}
+	}
+	if function == nil {
+		return false
+	}
+	var arg int
+	switch function.Name {
+	case "Command":
+	case "CommandContext":
+		arg = 1
+	default:
+		return false
+	}
+	if len(call.Args) <= arg {
+		return false
+	}
+	literal, ok := ast.Unparen(call.Args[arg]).(*ast.BasicLit)
+	if !ok || literal.Kind != token.STRING {
+		return false
+	}
+	path, _ := strconv.Unquote(literal.Value)
+	name := strings.TrimSuffix(strings.ToLower(filepath.Base(path)), ".exe")
+	return name == "git" || name == "git-lfs"
+}
+
+func TestNoLibgit2Modules(t *testing.T) {
+	data, err := os.ReadFile("../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		entry, _, _ := strings.Cut(line, "//")
+		entry = strings.ToLower(entry)
+		if strings.Contains(entry, "libgit2") || strings.Contains(entry, "git2go") {
+			t.Errorf("go.mod must use system Git, found %q", strings.TrimSpace(line))
+		}
+	}
+}
+
+func checkGoFiles(t *testing.T, root string, mode parser.Mode, check func(*token.FileSet, *ast.File)) {
+	t.Helper()
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || filepath.Ext(path) != ".go" {
+			return err
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, nil, mode)
+		if err != nil {
+			return err
+		}
+		check(fset, file)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

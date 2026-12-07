@@ -1,0 +1,157 @@
+package history
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"grove/internal/config"
+	"grove/internal/core/diff"
+	"grove/internal/core/gitexec"
+	"grove/internal/core/highlight"
+	"grove/internal/core/model"
+)
+
+type Service struct {
+	runner *gitexec.Runner
+	diffs  *diff.Service
+}
+
+func NewService(runner *gitexec.Runner, cfg *config.Config, hl *highlight.Highlighter) *Service {
+	return &Service{runner: runner, diffs: diff.NewService(runner, cfg, hl)}
+}
+
+type CommitQuery struct {
+	Skip        int
+	Limit       int
+	Search      string
+	Author      string
+	FilePath    string
+	AllBranches bool
+	Ref         string                // Full branch ref, when the history is filtered to a branch.
+	SortOrder   model.CommitSortOrder // Defaults to SortByDate.
+}
+
+const commitFormat = "--format=%H%x00%h%x00%an%x00%ae%x00%aI%x00%s%x00%D%x00%P%x00%b"
+
+func (s *Service) ListCommits(ctx context.Context, repoPath string, query CommitQuery) ([]model.CommitItem, error) {
+	limit := query.Limit
+	if limit <= 0 {
+		limit = 200
+	}
+	order := "--date-order"
+	if query.SortOrder == model.SortByTopo {
+		order = "--topo-order"
+	}
+	args := []string{
+		"--literal-pathspecs", "log", "--no-color", "--no-show-signature", "--no-notes", "--decorate=short",
+		"-z", commitFormat, order,
+		"--skip=" + strconv.Itoa(max(0, query.Skip)), "--max-count=" + strconv.Itoa(limit),
+		"--fixed-strings", "--regexp-ignore-case",
+	}
+	if query.Ref != "" {
+		if !(strings.HasPrefix(query.Ref, "refs/heads/") || strings.HasPrefix(query.Ref, "refs/remotes/")) {
+			return nil, fmt.Errorf("invalid history branch ref %q", query.Ref)
+		}
+		ref, err := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--end-of-options", query.Ref+"^{commit}")
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, strings.TrimSpace(ref))
+	} else if query.AllBranches {
+		args = append(args, "--all")
+	}
+	if query.Search != "" {
+		args = append(args, "--grep="+query.Search)
+	}
+	if query.Author != "" {
+		args = append(args, "--author="+query.Author)
+	}
+	args = append(args, "--")
+	if query.FilePath != "" {
+		if !filepath.IsLocal(filepath.FromSlash(query.FilePath)) || strings.ContainsRune(query.FilePath, 0) {
+			return nil, fmt.Errorf("invalid repository-relative path %q", query.FilePath)
+		}
+		args = append(args, query.FilePath)
+	}
+	raw, err := s.runner.Run(ctx, repoPath, args...)
+	if err != nil && !query.AllBranches && query.Ref == "" {
+		_, headErr := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--quiet", "HEAD")
+		var gitErr *gitexec.GitError
+		if errors.As(headErr, &gitErr) && gitErr.ExitCode == 1 {
+			return []model.CommitItem{}, nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	items, err := parseCommits(raw, false)
+	if err != nil {
+		return nil, err
+	}
+	BuildGraph(items, "")
+	return items, nil
+}
+
+// GetCommitDetail reads the full message body for a single commit.
+func (s *Service) GetCommitDetail(ctx context.Context, repoPath, commitHash string) (model.CommitItem, error) {
+	hash, err := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--end-of-options", commitHash+"^{commit}")
+	if err != nil {
+		return model.CommitItem{}, err
+	}
+	raw, err := s.runner.Run(ctx, repoPath, "show", "--no-patch", "--no-color", "--no-show-signature",
+		"--no-notes", "--decorate=short", "-z", commitFormat, strings.TrimSpace(hash), "--")
+	if err != nil {
+		return model.CommitItem{}, err
+	}
+	items, err := parseCommits(raw, true)
+	if err != nil {
+		return model.CommitItem{}, err
+	}
+	if len(items) != 1 {
+		return model.CommitItem{}, fmt.Errorf("expected one commit for %q, got %d", commitHash, len(items))
+	}
+	return items[0], nil
+}
+
+func parseCommits(raw string, includeBody bool) ([]model.CommitItem, error) {
+	items := []model.CommitItem{}
+	for raw != "" {
+		var fields [9]string
+		for i := range fields {
+			var ok bool
+			fields[i], raw, ok = strings.Cut(raw, "\x00")
+			if !ok {
+				return nil, fmt.Errorf("incomplete Git log record")
+			}
+		}
+		date, err := time.Parse(time.RFC3339, fields[4])
+		if err != nil {
+			return nil, fmt.Errorf("parse date for commit %s: %w", fields[0], err)
+		}
+		item := model.CommitItem{
+			Hash: fields[0], ShortHash: fields[1], Author: fields[2], Email: fields[3], Date: date, Subject: fields[5],
+			Parents: strings.Fields(fields[7]), HasBody: strings.TrimSpace(fields[8]) != "",
+		}
+		if fields[6] != "" {
+			item.Refs = strings.Split(fields[6], ", ")
+		}
+		if includeBody {
+			item.Body = fields[8]
+		}
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+func (s *Service) GetCommitFiles(ctx context.Context, repoPath, commitHash string) ([]model.FileChange, error) {
+	return s.diffs.GetCommitFiles(ctx, repoPath, commitHash)
+}
+
+func (s *Service) GetCommitFileDiff(ctx context.Context, repoPath, commitHash, filePath string, opts diff.DiffOptions) (model.FileDiff, error) {
+	return s.diffs.GetCommitFileDiff(ctx, repoPath, commitHash, filePath, opts)
+}

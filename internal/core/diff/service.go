@@ -1,0 +1,324 @@
+package diff
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"grove/internal/config"
+	"grove/internal/core/gitexec"
+	"grove/internal/core/highlight"
+	"grove/internal/core/model"
+)
+
+type Service struct {
+	runner *gitexec.Runner
+	limits config.DiffConfig
+	hl     *highlight.Highlighter
+}
+
+func NewService(runner *gitexec.Runner, cfg *config.Config, hl *highlight.Highlighter) *Service {
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	return &Service{runner: runner, limits: cfg.Diff, hl: hl}
+}
+
+type DiffOptions struct {
+	Staged       bool
+	Force        bool
+	ContextLines int // Zero uses Git's normal three lines of context.
+	Highlight    bool
+}
+
+func (s *Service) status(ctx context.Context, repoPath string, args ...string) (gitexec.Status, error) {
+	command := append([]string{"--literal-pathspecs", "status", "--porcelain=v2", "--branch", "--renames", "-z"}, args...)
+	output, err := s.runner.RunBytes(ctx, repoPath, command...)
+	if err != nil {
+		return gitexec.Status{}, err
+	}
+	return gitexec.ParseStatusPorcelainV2(output)
+}
+
+func (s *Service) ListChanges(ctx context.Context, repoPath string) ([]model.FileChange, error) {
+	status, err := s.status(ctx, repoPath, "--untracked-files=all")
+	if err != nil {
+		return nil, err
+	}
+	for _, staged := range []bool{false, true} {
+		if staged && status.StagedCount == 0 || !staged && status.UnstagedCount == 0 {
+			continue
+		}
+		counts, err := s.numstat(ctx, repoPath, worktreeCommand(staged))
+		if err != nil {
+			return nil, err
+		}
+		for i := range status.Changes {
+			change := &status.Changes[i]
+			if counts, ok := counts[change.Path]; ok && change.Staged == staged && change.Status != "?" {
+				change.Additions, change.Deletions, change.IsBinary = counts.Additions, counts.Deletions, counts.IsBinary
+			}
+		}
+	}
+	if status.UntrackedCount > 0 {
+		if err := s.countUntracked(ctx, repoPath, status.Changes); err != nil {
+			return nil, err
+		}
+	}
+	return status.Changes, nil
+}
+
+func worktreeCommand(staged bool) []string {
+	args := []string{"--literal-pathspecs", "diff"}
+	if staged {
+		args = append(args, "--cached")
+	}
+	return args
+}
+
+func (s *Service) GetFileDiff(ctx context.Context, repoPath, filePath string, opts DiffOptions) (model.FileDiff, error) {
+	filePath, err := cleanPath(filePath)
+	if err != nil {
+		return model.FileDiff{}, err
+	}
+	var status gitexec.Status
+	if opts.Staged {
+		// A pathspec for only the destination would hide the source of a rename.
+		status, err = s.status(ctx, repoPath, "--untracked-files=no")
+	} else {
+		status, err = s.status(ctx, repoPath, "--untracked-files=all", "--", filePath)
+	}
+	if err != nil {
+		return model.FileDiff{}, err
+	}
+	for _, change := range status.Changes {
+		if change.Path != filePath || change.Staged != opts.Staged {
+			continue
+		}
+		if change.Status == "?" {
+			return s.untrackedDiff(ctx, repoPath, change, opts)
+		}
+		command := worktreeCommand(opts.Staged)
+		if change.Status == "U" {
+			command = append(command, "--ours")
+		}
+		return s.patch(ctx, repoPath, command, change, opts)
+	}
+	return model.FileDiff{Path: filePath}, nil
+}
+
+func (s *Service) GetBranchDiff(ctx context.Context, repoPath, baseRef string) ([]model.FileChange, error) {
+	command, err := s.branchCommand(ctx, repoPath, baseRef)
+	if err != nil {
+		return nil, err
+	}
+	return s.compare(ctx, repoPath, command)
+}
+
+func (s *Service) GetBranchFileDiff(ctx context.Context, repoPath, baseRef, filePath string, opts DiffOptions) (model.FileDiff, error) {
+	command, err := s.branchCommand(ctx, repoPath, baseRef)
+	if err != nil {
+		return model.FileDiff{}, err
+	}
+	return s.compareFile(ctx, repoPath, command, filePath, opts)
+}
+
+func (s *Service) branchCommand(ctx context.Context, repoPath, baseRef string) ([]string, error) {
+	if baseRef == "" {
+		var err error
+		baseRef, err = s.defaultBase(ctx, repoPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	hash, err := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--end-of-options", baseRef+"^{commit}")
+	if err != nil {
+		return nil, err
+	}
+	return []string{"--literal-pathspecs", "diff", strings.TrimSpace(hash) + "...HEAD"}, nil
+}
+
+func (s *Service) defaultBase(ctx context.Context, repoPath string) (string, error) {
+	output, err := s.runner.Run(ctx, repoPath, "for-each-ref", "--format=%(refname)%09%(symref)", "refs/heads", "refs/remotes/origin")
+	if err != nil {
+		return "", err
+	}
+	refs := make(map[string]string)
+	for line := range strings.SplitSeq(strings.TrimSuffix(output, "\n"), "\n") {
+		ref, target, _ := strings.Cut(line, "\t")
+		refs[ref] = target
+	}
+	if target := refs["refs/remotes/origin/HEAD"]; target != "" {
+		return target, nil
+	}
+	for _, branch := range []string{"develop", "main", "master"} {
+		for _, prefix := range []string{"refs/heads/", "refs/remotes/origin/"} {
+			ref := prefix + branch
+			if _, ok := refs[ref]; ok {
+				return ref, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("no default base branch found in %q", repoPath)
+}
+
+// GetCommitFiles uses the same change and numstat readers as branch review.
+func (s *Service) GetCommitFiles(ctx context.Context, repoPath, commitHash string) ([]model.FileChange, error) {
+	command, err := s.commitCommand(ctx, repoPath, commitHash)
+	if err != nil {
+		return nil, err
+	}
+	return s.compare(ctx, repoPath, command)
+}
+
+func (s *Service) GetCommitFileDiff(ctx context.Context, repoPath, commitHash, filePath string, opts DiffOptions) (model.FileDiff, error) {
+	command, err := s.commitCommand(ctx, repoPath, commitHash)
+	if err != nil {
+		return model.FileDiff{}, err
+	}
+	return s.compareFile(ctx, repoPath, command, filePath, opts)
+}
+
+func (s *Service) commitCommand(ctx context.Context, repoPath, commitHash string) ([]string, error) {
+	hash, err := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--end-of-options", commitHash+"^{commit}")
+	if err != nil {
+		return nil, err
+	}
+	return []string{"--literal-pathspecs", "show", "--format=", "--no-notes", "--no-show-signature", "--diff-merges=first-parent", "--root", strings.TrimSpace(hash)}, nil
+}
+
+func (s *Service) compare(ctx context.Context, repoPath string, command []string) ([]model.FileChange, error) {
+	changes, err := s.nameStatus(ctx, repoPath, command, "--")
+	if err != nil || len(changes) == 0 {
+		return changes, err
+	}
+	stats, err := s.numstat(ctx, repoPath, command)
+	if err != nil {
+		return nil, err
+	}
+	for i := range changes {
+		change := &changes[i]
+		counts := stats[change.Path]
+		change.Additions, change.Deletions, change.IsBinary = counts.Additions, counts.Deletions, counts.IsBinary
+	}
+	return changes, nil
+}
+
+func (s *Service) compareFile(ctx context.Context, repoPath string, command []string, filePath string, opts DiffOptions) (model.FileDiff, error) {
+	filePath, err := cleanPath(filePath)
+	if err != nil {
+		return model.FileDiff{}, err
+	}
+	changes, err := s.nameStatus(ctx, repoPath, command, "--", filePath)
+	if err != nil {
+		return model.FileDiff{}, err
+	}
+	for _, change := range changes {
+		if change.Path != filePath {
+			continue
+		}
+		if change.Status == "A" || change.Status == "D" {
+			// Check unscoped rename pairs only when scoping might have split one.
+			renames, err := s.nameStatus(ctx, repoPath, command, "--diff-filter=RC", "--")
+			if err != nil {
+				return model.FileDiff{}, err
+			}
+			for _, rename := range renames {
+				if rename.Path == filePath || rename.OldPath == filePath {
+					return s.patch(ctx, repoPath, command, rename, opts)
+				}
+			}
+		}
+		return s.patch(ctx, repoPath, command, change, opts)
+	}
+	return model.FileDiff{Path: filePath}, nil
+}
+
+var machineDiff = []string{"--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--find-renames", "--ignore-submodules=none"}
+
+func (s *Service) nameStatus(ctx context.Context, repoPath string, command []string, tail ...string) ([]model.FileChange, error) {
+	args := slices.Concat(command, machineDiff, []string{"--name-status", "-z"}, tail)
+	raw, err := s.runner.Run(ctx, repoPath, args...)
+	if err != nil {
+		return nil, err
+	}
+	var changes []model.FileChange
+	for raw != "" {
+		status, rest, ok := strings.Cut(raw, "\x00")
+		path, rest, hasPath := strings.Cut(rest, "\x00")
+		if !ok || !hasPath || status == "" || path == "" {
+			return nil, fmt.Errorf("invalid Git name-status record")
+		}
+		change := model.FileChange{Path: path, Status: status[:1]}
+		if change.Status == "R" || change.Status == "C" {
+			change.OldPath = path
+			change.Path, rest, ok = strings.Cut(rest, "\x00")
+			if !ok || change.Path == "" {
+				return nil, fmt.Errorf("missing destination for %q", path)
+			}
+		}
+		changes = append(changes, change)
+		raw = rest
+	}
+	return changes, nil
+}
+
+func (s *Service) numstat(ctx context.Context, repoPath string, command []string) (map[string]model.FileChange, error) {
+	args := slices.Concat(command, machineDiff, []string{"--numstat", "-z", "--"})
+	raw, err := s.runner.Run(ctx, repoPath, args...)
+	if err != nil {
+		return nil, err
+	}
+	counts := make(map[string]model.FileChange)
+	for raw != "" {
+		record, rest, ok := strings.Cut(raw, "\x00")
+		add, tail, hasAdd := strings.Cut(record, "\t")
+		del, path, hasDel := strings.Cut(tail, "\t")
+		if !ok || !hasAdd || !hasDel {
+			return nil, fmt.Errorf("invalid Git numstat record")
+		}
+		if path == "" {
+			// In -z output a rename has two separately terminated paths.
+			oldPath, next, hasOld := strings.Cut(rest, "\x00")
+			path, rest, ok = strings.Cut(next, "\x00")
+			if !hasOld || oldPath == "" || !ok || path == "" {
+				return nil, fmt.Errorf("invalid Git numstat rename record")
+			}
+		}
+		count := counts[path]
+		if add == "-" && del == "-" {
+			count.IsBinary = true
+		} else {
+			a, aErr := strconv.Atoi(add)
+			d, dErr := strconv.Atoi(del)
+			if aErr != nil || dErr != nil || a < 0 || d < 0 {
+				return nil, fmt.Errorf("invalid Git numstat counts for %q", path)
+			}
+			count.Additions += a
+			count.Deletions += d
+		}
+		counts[path] = count
+		raw = rest
+	}
+	return counts, nil
+}
+
+func cleanPath(path string) (string, error) {
+	local := filepath.FromSlash(path)
+	if !filepath.IsLocal(local) || strings.ContainsRune(path, 0) {
+		return "", fmt.Errorf("invalid repository-relative path %q", path)
+	}
+	for part := range strings.SplitSeq(filepath.ToSlash(local), "/") {
+		if part == ".." || strings.EqualFold(part, ".git") {
+			return "", fmt.Errorf("invalid repository-relative path %q", path)
+		}
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(local))
+	if cleaned == "." {
+		return "", fmt.Errorf("expected a file path in the repository")
+	}
+	return cleaned, nil
+}

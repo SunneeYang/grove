@@ -1,0 +1,165 @@
+package gitexec
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+var fallbackPath = []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"}
+
+type GitError struct {
+	Cmd      []string
+	Dir      string
+	ExitCode int
+	Stderr   string
+	cause    error
+}
+
+func (e *GitError) Error() string {
+	executable := "git"
+	if len(e.Cmd) != 0 {
+		executable = e.Cmd[0]
+	}
+	message := fmt.Sprintf("%s in %q", executable, e.Dir)
+	if e.cause != nil {
+		message += ": " + e.cause.Error()
+	} else {
+		message += fmt.Sprintf(": exit status %d", e.ExitCode)
+	}
+	if stderr := strings.TrimSpace(e.Stderr); stderr != "" {
+		return message + ": " + stderr
+	}
+	return message
+}
+
+func (e *GitError) Unwrap() error {
+	return e.cause
+}
+
+// Runner limits the total number of Git and Git LFS commands in flight.
+// Create one with NewRunner and share it across services that need the same limit.
+type Runner struct {
+	slots chan struct{}
+}
+
+func NewRunner(maxConcurrent int) *Runner {
+	return &Runner{slots: make(chan struct{}, max(1, maxConcurrent))}
+}
+
+// Run returns stdout verbatim. Callers can set a deadline on ctx.
+func (r *Runner) Run(ctx context.Context, dir string, args ...string) (string, error) {
+	output, err := r.RunBytes(ctx, dir, args...)
+	return string(output), err
+}
+
+func (r *Runner) RunBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	return r.run(ctx, dir, "git", nil, args)
+}
+
+func (r *Runner) RunWithStdin(ctx context.Context, dir string, stdin []byte, args ...string) (string, error) {
+	output, err := r.run(ctx, dir, "git", stdin, args)
+	return string(output), err
+}
+
+func (r *Runner) RunLines(ctx context.Context, dir string, args ...string) ([]string, error) {
+	output, err := r.Run(ctx, dir, args...)
+	if output == "" {
+		return nil, err
+	}
+	return strings.Split(strings.TrimSuffix(output, "\n"), "\n"), err
+}
+
+func (r *Runner) RunLFS(ctx context.Context, dir string, args ...string) (string, error) {
+	output, err := r.run(ctx, dir, "git-lfs", nil, args)
+	return string(output), err
+}
+
+func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, args []string) ([]byte, error) {
+	select {
+	case r.slots <- struct{}{}:
+		defer func() { <-r.slots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
+	searchPath := augmentedPath(os.Getenv("PATH"))
+	path, err := lookPath(executable, searchPath)
+	if err != nil {
+		return nil, &GitError{Cmd: append([]string{executable}, args...), Dir: dir, ExitCode: -1, cause: err}
+	}
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Dir = dir
+	cmd.Env = append(cmd.Environ(), "PATH="+searchPath)
+	if dir != "" {
+		cmd.Env = slices.DeleteFunc(cmd.Env, isLocalGitEnv)
+	}
+	// Git subprocesses can keep the output pipes open after the parent exits.
+	cmd.WaitDelay = time.Second
+	if len(stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
+	if err == nil {
+		return output, nil
+	}
+	exitCode := -1
+	if cmd.ProcessState != nil {
+		exitCode = cmd.ProcessState.ExitCode()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+	}
+	return output, &GitError{
+		Cmd:      append([]string{executable}, args...),
+		Dir:      dir,
+		ExitCode: exitCode,
+		Stderr:   stderr.String(),
+		cause:    err,
+	}
+}
+
+func lookPath(executable, searchPath string) (string, error) {
+	for _, dir := range filepath.SplitList(searchPath) {
+		if path, err := exec.LookPath(filepath.Join(dir, executable)); err == nil {
+			return path, nil
+		}
+	}
+	return "", &exec.Error{Name: executable, Err: exec.ErrNotFound}
+}
+
+func augmentedPath(path string) string {
+	// Relative entries would resolve inside the selected repository for child commands.
+	dirs := slices.DeleteFunc(filepath.SplitList(path), func(dir string) bool {
+		return !filepath.IsAbs(dir)
+	})
+	for _, dir := range fallbackPath {
+		if filepath.IsAbs(dir) && !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	return strings.Join(dirs, string(os.PathListSeparator))
+}
+
+// Match git rev-parse --local-env-vars so an inherited Git context cannot
+// redirect commands away from the repository chosen by the caller.
+func isLocalGitEnv(entry string) bool {
+	key, _, _ := strings.Cut(entry, "=")
+	switch key {
+	case "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
+		"GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE",
+		"GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+		"GIT_SHALLOW_FILE", "GIT_COMMON_DIR":
+		return true
+	}
+	return false
+}

@@ -1,0 +1,441 @@
+package workspace
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+
+	"grove/internal/config"
+	"grove/internal/core/eventbus"
+	"grove/internal/core/gitexec"
+	"grove/internal/core/model"
+	"grove/internal/core/worktree"
+)
+
+type ExternalTool string
+
+const (
+	ToolEditor   ExternalTool = "editor"
+	ToolGitGUI   ExternalTool = "git_gui"
+	ToolTerminal ExternalTool = "terminal"
+	ToolFinder   ExternalTool = "finder"
+	ToolLazygit  ExternalTool = "lazygit"
+)
+
+type RepoLocation struct {
+	Path  string
+	Name  string
+	Group string
+}
+
+type Service struct {
+	runner *gitexec.Runner
+	cfg    *config.Config
+	bus    *eventbus.Bus
+	wt     *worktree.Service
+
+	mu    sync.RWMutex
+	cache map[string]model.RepoSummary
+}
+
+func NewService(runner *gitexec.Runner, cfg *config.Config, bus *eventbus.Bus, wt *worktree.Service) *Service {
+	return &Service{runner: runner, cfg: cfg, bus: bus, wt: wt, cache: make(map[string]model.RepoSummary)}
+}
+
+func (s *Service) Discover(ctx context.Context) ([]RepoLocation, error) {
+	hidden := make(map[string]bool)
+	for _, entry := range s.cfg.Groups.HiddenRepos {
+		hidden[entry] = true
+		if path, err := cleanPath(entry); err == nil {
+			hidden[path] = true
+		}
+	}
+	seen := make(map[string]bool)
+	var repos []RepoLocation
+	for _, configuredRoot := range s.cfg.Roots {
+		root, err := cleanPath(configuredRoot)
+		if err != nil {
+			return nil, err
+		}
+		err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				if path == root && errors.Is(err, fs.ErrNotExist) {
+					return fs.SkipDir
+				}
+				return err
+			}
+			if !entry.IsDir() {
+				return nil
+			}
+			name := entry.Name()
+			if name == ".git" || slices.Contains(s.cfg.SkipDirs, name) {
+				return fs.SkipDir
+			}
+			segments := relativeSegments(root, path)
+			if len(segments) > s.cfg.MaxScanDepth {
+				return fs.SkipDir
+			}
+			marker, err := os.Stat(filepath.Join(path, ".git"))
+			switch {
+			case err == nil:
+				if marker.IsDir() && !seen[path] && !hidden[path] && !hidden[name] {
+					repos = append(repos, RepoLocation{Path: path, Name: name, Group: groupFor(segments)})
+					seen[path] = true
+				}
+				return fs.SkipDir
+			case !errors.Is(err, fs.ErrNotExist):
+				return err
+			case len(segments) == s.cfg.MaxScanDepth:
+				return fs.SkipDir
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("discover repositories under %q: %w", root, err)
+		}
+	}
+	slices.SortFunc(repos, s.compareLocations)
+	return repos, ctx.Err()
+}
+
+func relativeSegments(root, path string) []string {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil
+	}
+	return strings.Split(rel, string(filepath.Separator))
+}
+
+func groupFor(segments []string) string {
+	if len(segments) > 1 {
+		return segments[0]
+	}
+	return "other"
+}
+
+func cleanPath(path string) (string, error) {
+	if path == "" {
+		return "", errors.New("path is empty")
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real, nil
+	}
+	return path, nil
+}
+
+func (s *Service) compareLocations(a, b RepoLocation) int {
+	order := s.cfg.Groups.Order
+	rank := func(group string) int {
+		if index := slices.Index(order, group); index >= 0 {
+			return 2 * index
+		}
+		if other := slices.Index(order, "other"); other >= 0 {
+			return 2*other - 1
+		}
+		if group == "other" {
+			return 2*len(order) + 1
+		}
+		return 2 * len(order)
+	}
+	return cmp.Or(cmp.Compare(rank(a.Group), rank(b.Group)), cmp.Compare(a.Group, b.Group), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Path, b.Path))
+}
+
+func (s *Service) ScanAll(ctx context.Context) (_ []model.RepoSummary, err error) {
+	started := time.Now()
+	s.bus.Publish(model.Event{Type: model.EventScanStarted, At: started})
+	defer func() {
+		s.bus.Publish(model.Event{Type: model.EventScanCompleted, At: time.Now(), Err: err})
+	}()
+	locations, err := s.Discover(ctx)
+	if err != nil {
+		return nil, err
+	}
+	repos := make([]model.RepoSummary, len(locations))
+	parallel(len(locations), s.cfg.ScanConcurrency, func(i int) {
+		if ctx.Err() != nil {
+			return
+		}
+		repo, _ := s.scan(ctx, locations[i])
+		if ctx.Err() == nil {
+			repos[i] = repo
+			s.update(repo)
+		}
+	})
+	if err := ctx.Err(); err != nil {
+		return slices.DeleteFunc(repos, func(repo model.RepoSummary) bool { return repo.Path == "" }), err
+	}
+	seen := make(map[string]bool, len(repos))
+	for _, repo := range repos {
+		seen[repo.Path] = true
+	}
+	s.mu.Lock()
+	for path, repo := range s.cache {
+		if !seen[path] && repo.ScannedAt.Before(started) {
+			delete(s.cache, path)
+		}
+	}
+	s.mu.Unlock()
+	return repos, nil
+}
+
+func (s *Service) RefreshRepo(ctx context.Context, repoPath string) (model.RepoSummary, error) {
+	path, err := cleanPath(repoPath)
+	if err != nil {
+		return model.RepoSummary{}, err
+	}
+	loc := RepoLocation{Path: path, Name: filepath.Base(path), Group: "other"}
+	for _, configuredRoot := range s.cfg.Roots {
+		root, err := cleanPath(configuredRoot)
+		if err == nil {
+			segments := relativeSegments(root, path)
+			if root == path || (len(segments) > 0 && len(segments) <= s.cfg.MaxScanDepth) {
+				loc.Group = groupFor(segments)
+				break
+			}
+		}
+	}
+	repo, err := s.scan(ctx, loc)
+	if ctx.Err() == nil {
+		s.update(repo)
+	}
+	return repo, err
+}
+
+func (s *Service) scan(ctx context.Context, loc RepoLocation) (repo model.RepoSummary, err error) {
+	repo = model.RepoSummary{
+		ID: loc.Path, Name: loc.Name, Group: loc.Group, Path: loc.Path,
+		HealthStatus: model.HealthOK, ScannedAt: time.Now(),
+	}
+	defer func() {
+		if err != nil {
+			repo.HealthStatus, repo.LastError = model.HealthError, err.Error()
+		}
+	}()
+	status, err := s.status(ctx, loc.Path)
+	if err != nil {
+		return repo, err
+	}
+	repo.Branch, repo.Detached, repo.HeadSHA = status.Branch, status.Detached, status.HeadSHA
+	repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount = status.StagedCount, status.UnstagedCount, status.UntrackedCount
+	repo.Ahead, repo.Behind = status.Ahead, status.Behind
+	repo.Worktrees, err = s.wt.ListWithStatus(ctx, loc.Path, status)
+	for _, info := range repo.Worktrees {
+		if !info.IsPrunable {
+			repo.WorktreeCount++
+		}
+	}
+	return repo, err
+}
+
+func (s *Service) status(ctx context.Context, path string) (gitexec.Status, error) {
+	output, err := s.runner.RunBytes(ctx, path, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+	if err != nil {
+		return gitexec.Status{}, err
+	}
+	return gitexec.ParseStatusPorcelainV2(output)
+}
+
+func (s *Service) update(repo model.RepoSummary) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current, ok := s.cache[repo.Path]; ok && current.ScannedAt.After(repo.ScannedAt) {
+		return
+	}
+	repo.Worktrees = slices.Clone(repo.Worktrees)
+	s.cache[repo.Path] = repo
+	s.bus.Publish(model.Event{Type: model.EventRepoUpdated, At: time.Now(), RepoPath: repo.Path, Repo: &repo})
+}
+
+func (s *Service) GetCached() []model.RepoSummary {
+	s.mu.RLock()
+	repos := make([]model.RepoSummary, 0, len(s.cache))
+	for _, repo := range s.cache {
+		repo.Worktrees = slices.Clone(repo.Worktrees)
+		repos = append(repos, repo)
+	}
+	s.mu.RUnlock()
+	slices.SortFunc(repos, func(a, b model.RepoSummary) int {
+		return s.compareLocations(RepoLocation{Path: a.Path, Name: a.Name, Group: a.Group}, RepoLocation{Path: b.Path, Name: b.Name, Group: b.Group})
+	})
+	return repos
+}
+
+func (s *Service) BatchFetch(ctx context.Context, repoPaths []string) (model.BatchResult, error) {
+	return s.batch(ctx, repoPaths, "fetch", "fetch", "--prune")
+}
+
+func (s *Service) BatchPullFF(ctx context.Context, repoPaths []string) (model.BatchResult, error) {
+	return s.batch(ctx, repoPaths, "pull", "pull", "--ff-only", "--no-rebase", "--no-autostash")
+}
+
+func (s *Service) batch(ctx context.Context, paths []string, operation string, args ...string) (model.BatchResult, error) {
+	items := make([]model.BatchItemResult, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for i, path := range paths {
+		repoPath, err := cleanPath(path)
+		if err != nil {
+			items[i] = model.BatchItemResult{RepoPath: path, Error: err.Error()}
+			continue
+		}
+		item := model.BatchItemResult{RepoPath: repoPath, RepoName: filepath.Base(repoPath)}
+		if seen[repoPath] {
+			item.Skipped, item.Output = true, "repository is already in the batch"
+		}
+		items[i] = item
+		seen[repoPath] = true
+	}
+
+	result := model.BatchResult{Operation: operation, Items: items}
+	var progress sync.Mutex
+	parallel(len(items), s.cfg.FetchConcurrency, func(i int) {
+		item := items[i]
+		if item.Error == "" && !item.Skipped {
+			item = s.runBatchItem(ctx, item, args)
+			items[i] = item
+		}
+		progress.Lock()
+		defer progress.Unlock()
+		switch {
+		case item.Skipped:
+			result.Skipped++
+		case item.Error != "":
+			result.Failed++
+		default:
+			result.Succeeded++
+		}
+		s.bus.Publish(model.Event{
+			Type: model.EventBatchProgress, At: time.Now(), RepoPath: item.RepoPath,
+			Batch: &model.BatchProgress{Operation: operation, Completed: result.Skipped + result.Failed + result.Succeeded, Total: len(items), Item: item},
+		})
+	})
+	err := ctx.Err()
+	s.bus.Publish(model.Event{
+		Type: model.EventBatchCompleted, At: time.Now(), Err: err,
+		Batch: &model.BatchProgress{Operation: operation, Completed: len(items), Total: len(items)},
+	})
+	return result, err
+}
+
+func (s *Service) runBatchItem(ctx context.Context, item model.BatchItemResult, args []string) model.BatchItemResult {
+	if err := ctx.Err(); err != nil {
+		item.Error = err.Error()
+		return item
+	}
+	path := item.RepoPath
+	// A path inside another repository must not run a write in that repository.
+	if _, err := os.Stat(filepath.Join(path, ".git")); err != nil {
+		item.Error = fmt.Sprintf("repository root %q: %v", path, err)
+		return item
+	}
+	if args[0] == "pull" {
+		status, err := s.status(ctx, path)
+		switch {
+		case err != nil:
+			item.Error = err.Error()
+			return item
+		case status.Upstream == "":
+			item.Skipped, item.Output = true, "branch has no upstream"
+			return item
+		case status.StagedCount+status.UnstagedCount+status.UntrackedCount > 0:
+			item.Skipped, item.Output = true, "working tree has uncommitted changes"
+			return item
+		}
+	}
+	var runErr error
+	item.Output, runErr = s.runner.Run(ctx, path, args...)
+	if runErr != nil {
+		item.Error = runErr.Error()
+	}
+	if ctx.Err() == nil {
+		if _, err := s.RefreshRepo(ctx, path); err != nil && runErr == nil {
+			item.Error = fmt.Sprintf("%s succeeded, refresh failed: %v", args[0], err)
+		}
+	}
+	return item
+}
+
+func parallel(count, limit int, work func(int)) {
+	var group errgroup.Group
+	group.SetLimit(max(1, limit))
+	for i := range count {
+		group.Go(func() error {
+			work(i)
+			return nil
+		})
+	}
+	_ = group.Wait()
+}
+
+func (s *Service) OpenExternal(ctx context.Context, targetPath string, tool ExternalTool) error {
+	path, err := cleanPath(targetPath)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	executable := "/usr/bin/open"
+	var args []string
+	switch tool {
+	case ToolEditor:
+		args = []string{"-a", s.cfg.External.Editor}
+	case ToolGitGUI:
+		args = []string{"-a", s.cfg.External.GitGUI}
+	case ToolTerminal:
+		args = []string{"-a", s.cfg.External.Terminal}
+	case ToolFinder:
+	case ToolLazygit:
+		if !info.IsDir() {
+			return fmt.Errorf("lazygit requires a directory: %q", path)
+		}
+		lazygit, err := exec.LookPath("lazygit")
+		if err != nil || !filepath.IsAbs(lazygit) {
+			for _, candidate := range []string{"/opt/homebrew/bin/lazygit", "/usr/local/bin/lazygit"} {
+				if lazygit, err = exec.LookPath(candidate); err == nil {
+					break
+				}
+			}
+			if err != nil {
+				return fmt.Errorf("find lazygit executable: %w", err)
+			}
+		}
+		executable = "/usr/bin/osascript"
+		args = []string{"-e", lazygitScript, lazygit}
+	default:
+		return fmt.Errorf("unknown external tool %q", tool)
+	}
+	if len(args) == 2 && args[1] == "" {
+		return fmt.Errorf("no application configured for %q", tool)
+	}
+	if output, err := exec.CommandContext(ctx, executable, append(args, path)...).CombinedOutput(); err != nil {
+		return fmt.Errorf("open %q with %s: %w: %s", path, tool, err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+const lazygitScript = `on run argv
+	set launchCommand to (quoted form of item 1 of argv) & " -p " & (quoted form of item 2 of argv)
+	tell application id "com.apple.Terminal"
+		do script launchCommand
+		activate
+	end tell
+end run`

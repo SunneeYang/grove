@@ -1,0 +1,8 @@
+/bin/
+/dist/
+*.app/
+coverage.out
+coverage.html
+*.coverprofile
+*.test
+*.tmp

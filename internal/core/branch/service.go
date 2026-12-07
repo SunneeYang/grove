@@ -1,0 +1,588 @@
+package branch
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"grove/internal/core/eventbus"
+	"grove/internal/core/gitexec"
+	"grove/internal/core/model"
+)
+
+type Service struct {
+	runner *gitexec.Runner
+	bus    *eventbus.Bus
+}
+
+const OpCherryPick = model.OpCherryPick
+
+var (
+	ErrBranchNotMerged  = errors.New("branch is not fully merged")
+	ErrDirtyWorkingTree = errors.New("working tree must be clean before switching branches")
+)
+
+func NewService(runner *gitexec.Runner, bus *eventbus.Bus) *Service {
+	return &Service{runner: runner, bus: bus}
+}
+
+func (s *Service) ListBranches(ctx context.Context, repoPath string) ([]model.BranchInfo, error) {
+	const format = "--format=%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(objectname:short)%00%(symref)%00%(subject)"
+	lines, err := s.runner.RunLines(ctx, repoPath, "for-each-ref", format, "refs/heads", "refs/remotes")
+	if err != nil {
+		return nil, err
+	}
+	branches := make([]model.BranchInfo, 0, len(lines))
+	for _, line := range lines {
+		fields := strings.SplitN(line, "\x00", 8)
+		if len(fields) != 8 {
+			return nil, fmt.Errorf("incomplete Git branch record")
+		}
+		remote := strings.HasPrefix(fields[0], "refs/remotes/")
+		if remote && fields[6] != "" && strings.HasSuffix(fields[0], "/HEAD") {
+			continue
+		}
+		info := model.BranchInfo{
+			FullRef: fields[0], Name: fields[1], IsCurrent: fields[2] == "*", Upstream: fields[3],
+			IsRemote: remote, HeadSHA: fields[5], LastCommit: fields[7],
+		}
+		if remote && strings.HasSuffix(info.FullRef, "/HEAD") {
+			info.Name = strings.TrimPrefix(info.FullRef, "refs/remotes/")
+		}
+		for _, track := range strings.Split(strings.Trim(fields[4], "[]"), ", ") {
+			direction, count, _ := strings.Cut(track, " ")
+			switch direction {
+			case "ahead":
+				info.Ahead, _ = strconv.Atoi(count)
+			case "behind":
+				info.Behind, _ = strconv.Atoi(count)
+			}
+		}
+		branches = append(branches, info)
+	}
+	slices.SortFunc(branches, func(a, b model.BranchInfo) int {
+		if a.IsCurrent != b.IsCurrent {
+			if a.IsCurrent {
+				return -1
+			}
+			return 1
+		}
+		if a.IsRemote != b.IsRemote {
+			if a.IsRemote {
+				return 1
+			}
+			return -1
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	return branches, nil
+}
+
+func (s *Service) ListTags(ctx context.Context, repoPath string, limit int) ([]model.TagInfo, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	const format = "--format=%(refname:short)%00%(objectname:short)%00%(creatordate:iso-strict)%00%(subject)"
+	lines, err := s.runner.RunLines(ctx, repoPath, "for-each-ref", "--sort=-creatordate",
+		"--count="+strconv.Itoa(limit), format, "refs/tags")
+	if err != nil {
+		return nil, err
+	}
+	tags := make([]model.TagInfo, 0, len(lines))
+	for _, line := range lines {
+		fields := strings.SplitN(line, "\x00", 4)
+		if len(fields) != 4 {
+			return nil, fmt.Errorf("incomplete Git tag record")
+		}
+		tag := model.TagInfo{Name: fields[0], HeadSHA: fields[1], Subject: fields[3]}
+		if fields[2] != "" {
+			tag.Date, err = time.Parse(time.RFC3339, fields[2])
+			if err != nil {
+				return nil, fmt.Errorf("parse date for tag %s: %w", tag.Name, err)
+			}
+		}
+		tags = append(tags, tag)
+	}
+	return tags, nil
+}
+
+func (s *Service) OperationState(ctx context.Context, repoPath string) (model.RepoOperationState, error) {
+	state, _, err := s.operationState(ctx, repoPath, false)
+	return state, err
+}
+
+type RebaseProgress struct {
+	Step, Total int
+}
+
+func (s *Service) OperationStateWithProgress(ctx context.Context, repoPath string) (model.RepoOperationState, RebaseProgress, error) {
+	return s.operationState(ctx, repoPath, true)
+}
+
+func (s *Service) operationState(ctx context.Context, repoPath string, includeProgress bool) (model.RepoOperationState, RebaseProgress, error) {
+	var state model.RepoOperationState
+	var progress RebaseProgress
+	raw, err := s.runner.Run(ctx, repoPath, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return state, progress, err
+	}
+	gitDir := strings.TrimSuffix(raw, "\n")
+	for _, marker := range []struct {
+		name string
+		kind model.RepoOperationKind
+	}{
+		// A rebase can itself be resolving a merge.
+		{"rebase-merge", model.OpRebase},
+		{"rebase-apply", model.OpRebase},
+		{"MERGE_HEAD", model.OpMerge},
+		{"CHERRY_PICK_HEAD", model.OpCherryPick},
+		{"REVERT_HEAD", model.OpRevert},
+	} {
+		if _, err := os.Stat(filepath.Join(gitDir, marker.name)); err == nil {
+			state.Kind, state.InProgress = marker.kind, true
+			if includeProgress && marker.kind == model.OpRebase {
+				step, total := "msgnum", "end"
+				if marker.name == "rebase-apply" {
+					step, total = "next", "last"
+				}
+				progress.Step = readRebaseNumber(gitDir, marker.name, step)
+				progress.Total = readRebaseNumber(gitDir, marker.name, total)
+			}
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return state, progress, err
+		}
+	}
+	raw, err = s.runner.Run(ctx, repoPath, "diff", "--name-only", "--diff-filter=U", "--no-relative", "--ignore-submodules=none", "-z", "--")
+	if err != nil {
+		return state, progress, err
+	}
+	if raw != "" {
+		state.HasConflicts = true
+		state.ConflictFiles = strings.Split(strings.TrimSuffix(raw, "\x00"), "\x00")
+	}
+	return state, progress, nil
+}
+
+func readRebaseNumber(gitDir, marker, name string) int {
+	value, err := os.ReadFile(filepath.Join(gitDir, marker, name))
+	if err != nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(string(value)))
+	return n
+}
+
+func (s *Service) Switch(ctx context.Context, repoPath, branchName string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "switch", Target: branchName}
+	if err := validateRef(branchName); err != nil {
+		return result, err
+	}
+	if local, explicit := strings.CutPrefix(branchName, "refs/heads/"); explicit {
+		return s.run(ctx, repoPath, result, "switch", "--", local)
+	}
+	remote, explicit := strings.CutPrefix(branchName, "refs/remotes/")
+	if !explicit {
+		remote = strings.TrimPrefix(remote, "remotes/")
+	}
+	if _, local, hasSlash := strings.Cut(remote, "/"); hasSlash {
+		remoteRef := "refs/remotes/" + remote
+		localRef := "refs/heads/" + local
+		exactRef := "refs/heads/" + branchName
+		refs, err := s.runner.RunLines(ctx, repoPath, "for-each-ref", "--format=%(refname)", exactRef, localRef, remoteRef)
+		if err != nil {
+			return result, err
+		}
+		if (explicit || !slices.Contains(refs, exactRef)) &&
+			slices.Contains(refs, remoteRef) && !slices.Contains(refs, localRef) {
+			return s.run(ctx, repoPath, result, "switch", "--track", "--", remoteRef)
+		}
+	}
+	return s.run(ctx, repoPath, result, "switch", "--", branchName)
+}
+
+// CreateBranch starts at HEAD when startPoint is empty.
+func (s *Service) CreateBranch(ctx context.Context, repoPath, name, startPoint string, checkout bool) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "create-branch", Target: name}
+	local, err := s.localBranchName(ctx, repoPath, name)
+	if err != nil {
+		return result, err
+	}
+	args := []string{"branch", "--", local}
+	if checkout {
+		args = []string{"switch", "-c", local, "--"}
+	}
+	if startPoint != "" {
+		if err := validateRef(startPoint); err != nil {
+			return result, err
+		}
+		args = append(args, startPoint)
+	}
+	return s.run(ctx, repoPath, result, args...)
+}
+
+func (s *Service) RenameBranch(ctx context.Context, repoPath, oldName, newName string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "rename-branch", Target: newName}
+	oldLocal, err := s.localBranchName(ctx, repoPath, oldName)
+	if err != nil {
+		return result, err
+	}
+	newLocal, err := s.localBranchName(ctx, repoPath, newName)
+	if err != nil {
+		return result, err
+	}
+	return s.run(ctx, repoPath, result, "branch", "-m", "--", oldLocal, newLocal)
+}
+
+func (s *Service) DeleteBranch(ctx context.Context, repoPath, name string, force bool) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "delete-branch", Target: name}
+	local, err := s.localBranchName(ctx, repoPath, name)
+	if err != nil {
+		return result, err
+	}
+	current, err := s.currentBranch(ctx, repoPath)
+	if err != nil {
+		return result, err
+	}
+	ref := "refs/heads/" + local
+	if current == ref {
+		return result, fmt.Errorf("cannot delete the currently checked-out branch %q", local)
+	}
+	flag := "-d"
+	if force {
+		flag = "-D"
+	}
+	result, err = s.run(ctx, repoPath, result, "branch", flag, "--", local)
+	if err != nil && !force && s.branchNotMerged(ctx, repoPath, ref) {
+		err = errors.Join(ErrBranchNotMerged, err)
+	}
+	return result, err
+}
+
+func (s *Service) branchNotMerged(ctx context.Context, repoPath, ref string) bool {
+	// Branch deletion compares against the upstream when it resolves, or HEAD.
+	// Read refs and ancestry directly so the sentinel works in any Git locale.
+	raw, err := s.runner.Run(ctx, repoPath, "for-each-ref", "--format=%(refname)%00%(upstream)%00%(worktreepath)%00", ref)
+	actual, rest, _ := strings.Cut(raw, "\x00")
+	upstream, rest, _ := strings.Cut(rest, "\x00")
+	worktree, _, _ := strings.Cut(rest, "\x00")
+	if err != nil || actual != ref || worktree != "" {
+		return false
+	}
+	base := "HEAD"
+	if upstream != "" {
+		if hash, err := s.readCommit(ctx, repoPath, upstream); err == nil {
+			base = hash
+		}
+	}
+	_, err = s.runner.Run(ctx, repoPath, "merge-base", "--is-ancestor", ref, base)
+	var gitErr *gitexec.GitError
+	return errors.As(err, &gitErr) && gitErr.ExitCode == 1
+}
+
+func (s *Service) PushBranch(ctx context.Context, repoPath, branchName string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "push-branch", Target: branchName}
+	local, err := s.localBranchName(ctx, repoPath, branchName)
+	if err != nil {
+		return result, err
+	}
+	ref := "refs/heads/" + local
+	raw, err := s.runner.Run(ctx, repoPath, "for-each-ref", "--format=%(refname)%00%(upstream:remotename)%00%(upstream:remoteref)", ref)
+	if err != nil {
+		return result, err
+	}
+	actual, rest, _ := strings.Cut(raw, "\x00")
+	if actual != ref {
+		return result, fmt.Errorf("local branch %q does not exist", local)
+	}
+	remote, destination, _ := strings.Cut(strings.TrimSuffix(rest, "\n"), "\x00")
+	if remote == "" || destination == "" {
+		remote, destination = "origin", ref
+	}
+	return s.run(ctx, repoPath, result, "push", "--porcelain", "--no-follow-tags", "-u", "--", remote, ref+":"+destination)
+}
+
+// CreateTag targets HEAD when targetCommit is empty.
+func (s *Service) CreateTag(ctx context.Context, repoPath, tagName, targetCommit, message string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "create-tag", Target: tagName}
+	if err := validateRef(tagName); err != nil {
+		return result, err
+	}
+	args := []string{"tag"}
+	if message != "" {
+		args = append(args, "-a", "-m", message)
+	} else {
+		args = append(args, "--no-sign")
+	}
+	args = append(args, "--", tagName)
+	if targetCommit != "" {
+		hash, err := s.commitTarget(ctx, repoPath, targetCommit)
+		if err != nil {
+			return result, err
+		}
+		args = append(args, hash)
+	}
+	return s.run(ctx, repoPath, result, args...)
+}
+
+func (s *Service) CherryPick(ctx context.Context, repoPath, commitHash string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: string(model.OpCherryPick), Target: commitHash}
+	hash, err := s.commitTarget(ctx, repoPath, commitHash)
+	if err != nil {
+		return result, err
+	}
+	return s.run(ctx, repoPath, result, "cherry-pick", hash)
+}
+
+func (s *Service) Revert(ctx context.Context, repoPath, commitHash string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: string(model.OpRevert), Target: commitHash}
+	hash, err := s.commitTarget(ctx, repoPath, commitHash)
+	if err != nil {
+		return result, err
+	}
+	return s.run(ctx, repoPath, result, "revert", "--no-edit", hash)
+}
+
+func (s *Service) Reset(ctx context.Context, repoPath, commitHash string, mode model.ResetMode) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "reset", Target: commitHash}
+	switch mode {
+	case model.ResetSoft, model.ResetMixed, model.ResetHard:
+	default:
+		return result, fmt.Errorf("invalid reset mode %q", mode)
+	}
+	hash, err := s.commitTarget(ctx, repoPath, commitHash)
+	if err != nil {
+		return result, err
+	}
+	return s.run(ctx, repoPath, result, "reset", "--"+string(mode), hash, "--")
+}
+
+func (s *Service) Pull(ctx context.Context, repoPath string, strategy model.PullStrategy) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "pull"}
+	var flag string
+	switch strategy {
+	case model.PullFFOnly:
+		flag = "--ff-only"
+	case model.PullRebase:
+		flag = "--rebase"
+	case model.PullMerge:
+		flag = "--no-rebase"
+	default:
+		return result, fmt.Errorf("unknown pull strategy %q", strategy)
+	}
+	return s.integrate(ctx, repoPath, result, "@{u}", "-c", "core.editor=true", "pull", flag)
+}
+
+func (s *Service) FastForward(ctx context.Context, repoPath, targetRef string) (model.BranchOpResult, error) {
+	if targetRef == "" {
+		targetRef = "@{u}"
+	}
+	result := model.BranchOpResult{Operation: "fast-forward", Target: targetRef}
+	if err := validateRef(targetRef); err != nil {
+		return result, err
+	}
+	return s.integrate(ctx, repoPath, result, targetRef, "merge", "--ff-only", "--", targetRef)
+}
+
+func (s *Service) Merge(ctx context.Context, repoPath, targetRef string, noFF bool) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "merge", Target: targetRef}
+	if err := validateRef(targetRef); err != nil {
+		return result, err
+	}
+	args := []string{"merge", "--no-edit"}
+	if noFF {
+		return s.run(ctx, repoPath, result, append(args, "--no-ff", "--", targetRef)...)
+	}
+	return s.integrate(ctx, repoPath, result, targetRef, append(args, "--", targetRef)...)
+}
+
+func (s *Service) Rebase(ctx context.Context, repoPath, ontoRef string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "rebase", Target: ontoRef}
+	if err := validateRef(ontoRef); err != nil {
+		return result, err
+	}
+	return s.integrate(ctx, repoPath, result, ontoRef, "-c", "core.editor=true", "rebase", "--", ontoRef)
+}
+
+func (s *Service) MergeBranchInto(ctx context.Context, repoPath, sourceRef, targetLocalBranch string, noFF bool) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "merge", Target: sourceRef}
+	if _, err := s.commitTarget(ctx, repoPath, sourceRef); err != nil {
+		return result, err
+	}
+	if err := s.switchClean(ctx, repoPath, targetLocalBranch); err != nil {
+		return result, err
+	}
+	return s.Merge(ctx, repoPath, sourceRef, noFF)
+}
+
+func (s *Service) RebaseBranchOnto(ctx context.Context, repoPath, sourceLocalBranch, ontoRef string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "rebase", Target: ontoRef}
+	if _, err := s.commitTarget(ctx, repoPath, ontoRef); err != nil {
+		return result, err
+	}
+	if err := s.switchClean(ctx, repoPath, sourceLocalBranch); err != nil {
+		return result, err
+	}
+	return s.Rebase(ctx, repoPath, ontoRef)
+}
+
+func (s *Service) FastForwardBranchTo(ctx context.Context, repoPath, targetLocalBranch, sourceRef string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "fast-forward", Target: sourceRef}
+	local, err := s.localBranchName(ctx, repoPath, targetLocalBranch)
+	if err != nil {
+		return result, err
+	}
+	hash, err := s.commitTarget(ctx, repoPath, sourceRef)
+	if err != nil {
+		return result, err
+	}
+	current, err := s.currentBranch(ctx, repoPath)
+	if err != nil {
+		return result, err
+	}
+	ref := "refs/heads/" + local
+	if ref == current {
+		return s.FastForward(ctx, repoPath, sourceRef)
+	}
+	before, err := s.runner.Run(ctx, repoPath, "show-ref", "--verify", "--hash", ref)
+	if err != nil {
+		return result, err
+	}
+	result, err = s.run(ctx, repoPath, result, "fetch", "--no-tags", "--no-prune", "--no-prune-tags",
+		"--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--refmap=", "--", ".", hash+":"+ref)
+	result.FastForward = err == nil && strings.TrimSpace(before) != hash
+	return result, err
+}
+
+func (s *Service) switchClean(ctx context.Context, repoPath, name string) error {
+	local, err := s.localBranchName(ctx, repoPath, name)
+	if err != nil {
+		return err
+	}
+	current, err := s.currentBranch(ctx, repoPath)
+	if err != nil || current == "refs/heads/"+local {
+		return err
+	}
+	raw, err := s.runner.Run(ctx, repoPath, "status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+	if err != nil {
+		return err
+	}
+	if raw != "" {
+		return ErrDirtyWorkingTree
+	}
+	_, err = s.runner.Run(ctx, repoPath, "switch", "--no-guess", "--no-overwrite-ignore", "--", local)
+	return err
+}
+
+func (s *Service) AbortOperation(ctx context.Context, repoPath string) error {
+	state, err := s.OperationState(ctx, repoPath)
+	if err != nil {
+		return err
+	}
+	if !state.InProgress {
+		return errors.New("no merge, rebase, cherry-pick, or revert in progress")
+	}
+	_, err = s.run(ctx, repoPath, model.BranchOpResult{Operation: "abort", Target: string(state.Kind)},
+		"-c", "core.editor=true", string(state.Kind), "--abort")
+	return err
+}
+
+func (s *Service) ContinueOperation(ctx context.Context, repoPath string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "continue"}
+	state, err := s.OperationState(ctx, repoPath)
+	if err != nil {
+		return result, err
+	}
+	result.Target = string(state.Kind)
+	switch state.Kind {
+	case model.OpMerge:
+		return s.run(ctx, repoPath, result, "commit", "--no-edit")
+	case model.OpRebase, model.OpCherryPick, model.OpRevert:
+		return s.run(ctx, repoPath, result, "-c", "core.editor=true", string(state.Kind), "--continue")
+	default:
+		return result, errors.New("no merge, rebase, cherry-pick, or revert in progress")
+	}
+}
+
+func (s *Service) localBranchName(ctx context.Context, repoPath, ref string) (string, error) {
+	name := strings.TrimPrefix(ref, "refs/heads/")
+	if err := validateRef(name); err != nil {
+		return "", err
+	}
+	if _, err := s.runner.Run(ctx, repoPath, "check-ref-format", "refs/heads/"+name); err != nil {
+		return "", fmt.Errorf("invalid local branch %q: %w", ref, err)
+	}
+	return name, nil
+}
+
+func (s *Service) currentBranch(ctx context.Context, repoPath string) (string, error) {
+	out, err := s.runner.Run(ctx, repoPath, "symbolic-ref", "--quiet", "HEAD")
+	var gitErr *gitexec.GitError
+	if errors.As(err, &gitErr) && gitErr.ExitCode == 1 {
+		return "", nil // Detached HEAD.
+	}
+	return strings.TrimSuffix(out, "\n"), err
+}
+
+func (s *Service) commitTarget(ctx context.Context, repoPath, ref string) (string, error) {
+	if err := validateRef(ref); err != nil {
+		return "", err
+	}
+	hash, err := s.readCommit(ctx, repoPath, ref)
+	if err != nil {
+		return "", fmt.Errorf("resolve commit %q: %w", ref, err)
+	}
+	return hash, nil
+}
+
+func validateRef(ref string) error {
+	if strings.TrimSpace(ref) == "" || strings.HasPrefix(ref, "-") || strings.ContainsRune(ref, 0) {
+		return fmt.Errorf("invalid Git ref %q", ref)
+	}
+	return nil
+}
+
+func (s *Service) integrate(ctx context.Context, repoPath string, result model.BranchOpResult, target string, args ...string) (model.BranchOpResult, error) {
+	before, _ := s.readCommit(ctx, repoPath, "HEAD")
+	result, err := s.run(ctx, repoPath, result, args...)
+	if err != nil || before == "" {
+		return result, err
+	}
+	after, headErr := s.readCommit(ctx, repoPath, "HEAD")
+	if headErr == nil && after != before {
+		targetHash, targetErr := s.readCommit(ctx, repoPath, target)
+		if targetErr == nil && after == targetHash {
+			_, ancestorErr := s.runner.Run(ctx, repoPath, "merge-base", "--is-ancestor", before, after)
+			result.FastForward = ancestorErr == nil
+		}
+	}
+	return result, nil
+}
+
+func (s *Service) readCommit(ctx context.Context, repoPath, ref string) (string, error) {
+	raw, err := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--quiet", "--end-of-options", ref+"^{commit}")
+	return strings.TrimSpace(raw), err
+}
+
+func (s *Service) run(ctx context.Context, repoPath string, result model.BranchOpResult, args ...string) (model.BranchOpResult, error) {
+	var err error
+	result.Output, err = s.runner.Run(ctx, repoPath, args...)
+	if err != nil {
+		if state, stateErr := s.OperationState(ctx, repoPath); stateErr == nil && state.HasConflicts {
+			result.HasConflicts, result.ConflictFiles = true, state.ConflictFiles
+			err = fmt.Errorf("%s has unresolved conflicts in %d file(s): %w", result.Operation, len(state.ConflictFiles), err)
+		} else {
+			err = fmt.Errorf("%s failed: %w", result.Operation, err)
+		}
+	}
+	if s.bus != nil {
+		s.bus.Publish(model.Event{Type: model.EventBranchOperationCompleted, At: time.Now(), RepoPath: repoPath, Err: err})
+	}
+	return result, err
+}

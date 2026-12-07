@@ -1,0 +1,292 @@
+package model
+
+import "time"
+
+type RepoSummary struct {
+	ID             string
+	Name           string
+	Group          string
+	Path           string
+	Branch         string
+	Detached       bool
+	HeadSHA        string
+	StagedCount    int
+	UnstagedCount  int
+	UntrackedCount int
+	Ahead          int
+	Behind         int
+	WorktreeCount  int
+	HealthStatus   HealthStatus
+	LastError      string
+	ScannedAt      time.Time
+	Worktrees      []WorktreeInfo
+}
+
+type WorktreeInfo struct {
+	Path       string
+	Branch     string
+	HeadSHA    string
+	IsMain     bool
+	IsDetached bool
+	IsDirty    bool
+	IsMerged   bool
+	IsPrunable bool
+	Locked     bool
+}
+
+type FileChange struct {
+	Path      string
+	OldPath   string
+	Status    string
+	Staged    bool
+	Additions int
+	Deletions int
+	IsBinary  bool
+}
+
+type DiffLineKind string
+
+const (
+	DiffContext  DiffLineKind = "context"
+	DiffAddition DiffLineKind = "addition"
+	DiffDeletion DiffLineKind = "deletion"
+	DiffMeta     DiffLineKind = "meta"
+)
+
+type DiffLine struct {
+	Kind    DiffLineKind
+	Text    string
+	OldLine int
+	NewLine int
+	Tokens  []HighlightToken
+}
+
+type DiffHunk struct {
+	Header   string
+	OldStart int
+	OldCount int
+	NewStart int
+	NewCount int
+	Lines    []DiffLine
+}
+
+type FileDiff struct {
+	Path       string
+	OldPath    string
+	Status     string
+	IsBinary   bool
+	Truncated  bool
+	TooLarge   bool
+	FileBytes  int64
+	TotalLines int
+	Hunks      []DiffHunk
+	Raw        string
+}
+
+type HighlightToken struct {
+	Text     string
+	Type     string
+	ColorHex string
+}
+
+type CommitSortOrder string
+
+const (
+	SortByDate CommitSortOrder = "date"
+	SortByTopo CommitSortOrder = "topo"
+)
+
+type CommitItem struct {
+	Hash      string
+	ShortHash string
+	Author    string
+	Email     string
+	Date      time.Time // Author date. History date order uses the committer date.
+	Subject   string
+	Refs      []string
+	Parents   []string
+	Body      string
+	HasBody   bool
+	Graph     *CommitGraphRow
+}
+
+type GraphEdge struct {
+	FromLane int
+	ToLane   int
+	Color    int
+	IsMerge  bool
+}
+
+type CommitGraphRow struct {
+	Lane        int
+	Color       int
+	Passing     []GraphEdge // Top to bottom, through the row.
+	Incoming    []GraphEdge // Top of the row to the commit node.
+	Outgoing    []GraphEdge // Commit node to the bottom of the row.
+	ActiveLanes int         // Width in columns, including any gaps between lanes.
+	IsHead      bool
+	IsMerge     bool
+}
+
+type BranchInfo struct {
+	Name       string
+	FullRef    string
+	Upstream   string
+	IsCurrent  bool
+	IsRemote   bool
+	Ahead      int
+	Behind     int
+	HeadSHA    string
+	LastCommit string
+}
+
+type TagInfo struct {
+	Name    string
+	HeadSHA string    // Abbreviated object ID stored in the tag ref.
+	Date    time.Time // Git creator date, zero for objects without one.
+	Subject string
+}
+
+type RepoOperationKind string
+
+const (
+	OpNone       RepoOperationKind = ""
+	OpMerge      RepoOperationKind = "merge"
+	OpRebase     RepoOperationKind = "rebase"
+	OpCherryPick RepoOperationKind = "cherry-pick"
+	OpRevert     RepoOperationKind = "revert"
+)
+
+type ResetMode string
+
+const (
+	ResetSoft  ResetMode = "soft"
+	ResetMixed ResetMode = "mixed"
+	ResetHard  ResetMode = "hard"
+)
+
+type StashItem struct {
+	Ref     string
+	Index   int
+	Branch  string
+	Message string
+	Hash    string
+	Date    time.Time
+}
+
+type RepoOperationState struct {
+	Kind          RepoOperationKind
+	InProgress    bool
+	HasConflicts  bool
+	ConflictFiles []string
+}
+
+type PullStrategy string
+
+const (
+	PullFFOnly PullStrategy = "ff-only"
+	PullRebase PullStrategy = "rebase"
+	PullMerge  PullStrategy = "merge"
+)
+
+type BranchOpResult struct {
+	Operation     string
+	Target        string
+	Output        string
+	FastForward   bool
+	HasConflicts  bool
+	ConflictFiles []string
+}
+
+type HealthStatus string
+
+const (
+	HealthOK    HealthStatus = "ok"
+	HealthWarn  HealthStatus = "warn"
+	HealthError HealthStatus = "error"
+)
+
+type HealthReport struct {
+	RepoPath           string
+	RepoName           string
+	GitObjectsBytes    int64
+	LFSBytes           int64
+	PrunableWorktrees  int
+	CleanableRefs      []string
+	CleanableRefCounts map[string]int
+	FileCount          int
+	MissingPerfConfig  []string
+	Status             HealthStatus
+	Issues             []string
+}
+
+type MaintenanceOptions struct {
+	DryRun           bool
+	PruneLFS         bool
+	PruneWorktrees   bool
+	CleanAgentRefs   bool
+	PackRefs         bool
+	EnablePerfConfig bool
+	GC               bool
+	FullGC           bool
+}
+
+type MaintenanceStepResult struct {
+	Action string
+	Output string
+	Error  string
+}
+
+type MaintenanceResult struct {
+	RepoPath    string
+	DryRun      bool
+	Steps       []MaintenanceStepResult
+	DeletedRefs []string
+}
+
+type BatchItemResult struct {
+	RepoPath string
+	RepoName string
+	Output   string
+	Error    string
+	Skipped  bool
+}
+
+type BatchProgress struct {
+	Operation string
+	Completed int
+	Total     int
+	Item      BatchItemResult
+}
+
+type BatchResult struct {
+	Operation string
+	Items     []BatchItemResult
+	Succeeded int
+	Failed    int
+	Skipped   int
+}
+
+type EventType string
+
+const (
+	EventRepoUpdated          EventType = "repo_updated"
+	EventScanStarted          EventType = "scan_started"
+	EventScanCompleted        EventType = "scan_completed"
+	EventBatchProgress        EventType = "batch_progress"
+	EventBatchCompleted       EventType = "batch_completed"
+	EventMaintenanceCompleted EventType = "maintenance_completed"
+	EventError                EventType = "error"
+)
+
+const EventBranchOperationCompleted EventType = "branch_operation_completed"
+
+type Event struct {
+	Type        EventType
+	At          time.Time
+	RepoPath    string
+	Repo        *RepoSummary
+	Batch       *BatchProgress
+	Maintenance *MaintenanceResult
+	Err         error
+}

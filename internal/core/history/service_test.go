@@ -1,0 +1,288 @@
+package history
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"grove/internal/config"
+	"grove/internal/core/diff"
+	"grove/internal/core/gitexec"
+	"grove/internal/core/highlight"
+	"grove/internal/core/model"
+)
+
+func TestListCommitsPaginationAndFilters(t *testing.T) {
+	repo, git, service := testRepo(t, nil)
+	items, err := service.ListCommits(t.Context(), repo, CommitQuery{})
+	if err != nil || items == nil || len(items) != 0 {
+		t.Fatalf("unborn history = %#v, err = %v", items, err)
+	}
+	writeFile(t, repo, "data[1].txt", "start")
+	git("add", ".")
+	git("commit", "--author=Alice Example <alice@example.test>", "-m", "import [alpha]")
+	writeFile(t, repo, "data1.txt", "match only the literal path")
+	git("add", ".")
+	git("commit", "--author=Bob Example <bob@example.test>", "-m", "different file")
+	writeFile(t, repo, "data[1].txt", "updated")
+	git("add", ".")
+	git("commit", "--author=Alice Example <alice@example.test>", "-m", "update [ALPHA]")
+	git("tag", "latest,test")
+	for _, tc := range []struct {
+		query CommitQuery
+		want  []string
+	}{
+		{CommitQuery{}, []string{"update [ALPHA]", "different file", "import [alpha]"}},
+		{CommitQuery{Skip: 1, Limit: 1}, []string{"different file"}},
+		{CommitQuery{Skip: 5}, nil},
+		{CommitQuery{Search: "[alpha]"}, []string{"update [ALPHA]", "import [alpha]"}},
+		{CommitQuery{Author: "alice@example.test"}, []string{"update [ALPHA]", "import [alpha]"}},
+		{CommitQuery{FilePath: "data[1].txt"}, []string{"update [ALPHA]", "import [alpha]"}},
+		{CommitQuery{Search: "[alpha]", Author: "Bob"}, nil},
+	} {
+		items, err := service.ListCommits(t.Context(), repo, tc.query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var subjects []string
+		for _, item := range items {
+			if item.Date.IsZero() || item.Author == "" || item.Email == "" || !strings.HasPrefix(item.Hash, item.ShortHash) ||
+				item.ShortHash == "" {
+				t.Fatalf("invalid commit item: %#v", item)
+			}
+			subjects = append(subjects, item.Subject)
+		}
+		if !slices.Equal(subjects, tc.want) {
+			t.Fatalf("ListCommits(%#v) = %q, want %q", tc.query, subjects, tc.want)
+		}
+	}
+	items, err = service.ListCommits(t.Context(), repo, CommitQuery{Limit: 1})
+	if err != nil || len(items) != 1 || !slices.Contains(items[0].Refs, "HEAD -> main") ||
+		!slices.Contains(items[0].Refs, "tag: latest,test") {
+		t.Fatalf("decorated log = %#v, err = %v", items, err)
+	}
+	if items[0].Graph == nil || !items[0].Graph.IsHead || len(items[0].Parents) != 1 || items[0].Body != "" {
+		t.Fatalf("commit graph and parents = %#v", items[0])
+	}
+	if _, err := service.ListCommits(t.Context(), t.TempDir(), CommitQuery{}); err == nil {
+		t.Fatal("history succeeded outside a repository")
+	}
+}
+
+func TestListCommitsSortOrderAndAuthorDate(t *testing.T) {
+	repo, git, service := testRepo(t, nil)
+	const authorDate = "2019-12-01T10:00:00+08:00"
+	t.Setenv("GIT_AUTHOR_DATE", authorDate)
+	commit := func(day, subject string, args ...string) {
+		t.Helper()
+		t.Setenv("GIT_COMMITTER_DATE", "2020-01-"+day+"T12:00:00Z")
+		git(append([]string{"commit", "--allow-empty", "-m", subject}, args...)...)
+	}
+	commit("01", "base")
+	git("branch", "side")
+	commit("02", "main one")
+	commit("04", "main two", "--cleanup=verbatim", "-m", " \t")
+	git("switch", "side")
+	commit("03", "side one")
+	commit("05", "side two")
+	git("switch", "main")
+	t.Setenv("GIT_COMMITTER_DATE", "2020-01-06T12:00:00Z")
+	git("merge", "--no-ff", "-m", "merge", "-m", "First line.\nSecond line.", "side")
+
+	dateOrder := []string{"merge", "side two", "main two", "side one", "main one", "base"}
+	topoOrder := []string{"merge", "side two", "side one", "main two", "main one", "base"}
+	for _, query := range []CommitQuery{{}, {AllBranches: true}, {Ref: "refs/heads/main"}} {
+		for _, order := range []model.CommitSortOrder{"", model.SortByDate, model.SortByTopo} {
+			query.SortOrder = order
+			items, err := service.ListCommits(t.Context(), repo, query)
+			if err != nil {
+				t.Fatalf("ListCommits(%+v): %v", query, err)
+			}
+			var subjects []string
+			for _, item := range items {
+				subjects = append(subjects, item.Subject)
+				if item.Date.Format(time.RFC3339) != authorDate || item.HasBody != (item.Subject == "merge") || item.Body != "" {
+					t.Errorf("unexpected history metadata: %+v", item)
+				}
+			}
+			want := dateOrder
+			if order == model.SortByTopo {
+				want = topoOrder
+			}
+			if !slices.Equal(subjects, want) {
+				t.Errorf("ListCommits(%+v) = %q, want %q", query, subjects, want)
+			}
+		}
+	}
+}
+
+func TestAllBranchesHistoryAndCommitDetail(t *testing.T) {
+	repo, git, service := testRepo(t, nil)
+	items, err := service.ListCommits(t.Context(), repo, CommitQuery{AllBranches: true})
+	if err != nil || items == nil || len(items) != 0 {
+		t.Fatalf("unborn all-branch history = %#v, err = %v", items, err)
+	}
+	t.Setenv("GIT_COMMITTER_DATE", "2020-01-04T12:00:00Z")
+	git("commit", "--allow-empty", "-m", "base")
+	base := strings.TrimSpace(git("rev-parse", "HEAD"))
+	git("switch", "-c", "side")
+	t.Setenv("GIT_COMMITTER_DATE", "2020-01-02T12:00:00Z")
+	git("commit", "--allow-empty", "-m", "side")
+	side := strings.TrimSpace(git("rev-parse", "HEAD"))
+	git("switch", "main")
+	t.Setenv("GIT_COMMITTER_DATE", "2020-01-03T12:00:00Z")
+	git("commit", "--allow-empty", "-m", "main")
+	main := strings.TrimSpace(git("rev-parse", "HEAD"))
+	git("merge", "--no-ff", "-m", "merge", "-m", "Body one.\n\nBody two.", "side")
+	merge := strings.TrimSpace(git("rev-parse", "HEAD"))
+	git("switch", "-c", "unmerged", base)
+	git("commit", "--allow-empty", "-m", "unmerged")
+	unmerged := strings.TrimSpace(git("rev-parse", "HEAD"))
+	git("switch", "--detach", merge)
+
+	items, err = service.ListCommits(t.Context(), repo, CommitQuery{AllBranches: true})
+	if err != nil || len(items) != 5 {
+		t.Fatalf("all-branch history = %#v, err = %v", items, err)
+	}
+	wantParents := map[string][]string{
+		merge: {main, side}, main: {base}, side: {base}, unmerged: {base}, base: nil,
+	}
+	positions := make(map[string]int)
+	for i, item := range items {
+		positions[item.Hash] = i
+		if item.Graph == nil || item.Graph.IsHead != (item.Hash == merge) ||
+			item.Graph.IsMerge != (item.Hash == merge) || item.HasBody != (item.Hash == merge) ||
+			!slices.Equal(item.Parents, wantParents[item.Hash]) {
+			t.Fatalf("unexpected topology for %+v: %+v", item, item.Graph)
+		}
+	}
+	for _, item := range items {
+		for _, parent := range item.Parents {
+			if positions[parent] <= positions[item.Hash] {
+				t.Fatalf("parent %s appeared before %s", parent, item.Hash)
+			}
+		}
+	}
+	page, err := service.ListCommits(t.Context(), repo, CommitQuery{AllBranches: true, Limit: 2})
+	if err != nil || len(page) != 2 {
+		t.Fatalf("first page = %#v, err = %v", page, err)
+	}
+	rest, err := service.ListCommits(t.Context(), repo, CommitQuery{AllBranches: true, Skip: 2})
+	if err != nil || len(rest) != 3 {
+		t.Fatalf("second page = %#v, err = %v", rest, err)
+	}
+	combined := append(page, rest...)
+	BuildGraph(combined, merge)
+	if !reflect.DeepEqual(combined, items) {
+		t.Fatal("paginated graph does not match a single query")
+	}
+	head, err := service.ListCommits(t.Context(), repo, CommitQuery{})
+	if err != nil || len(head) != 4 || head[len(head)-1].Hash != base {
+		t.Fatalf("HEAD-only history = %#v, err = %v", head, err)
+	}
+	detail, err := service.GetCommitDetail(t.Context(), repo, merge)
+	if err != nil || detail.Hash != merge || detail.Subject != "merge" || !detail.HasBody || detail.Body != "Body one.\n\nBody two.\n" ||
+		detail.Author != "Grove Test" || detail.Email != "grove@example.test" || detail.Date.IsZero() ||
+		!slices.Equal(detail.Parents, []string{main, side}) || !slices.Contains(detail.Refs, "HEAD") {
+		t.Fatalf("commit detail = %#v, err = %v", detail, err)
+	}
+	for _, invalid := range []string{"", "--all", "missing", base + ".." + merge} {
+		if _, err := service.GetCommitDetail(t.Context(), repo, invalid); err == nil {
+			t.Errorf("GetCommitDetail accepted %q", invalid)
+		}
+	}
+}
+
+func TestGetCommitFilesAndDiffOnRoot(t *testing.T) {
+	cfg := config.Default()
+	cfg.Diff.MaxFileLines = 12
+	repo, git, service := testRepo(t, cfg)
+	name := "root\tfile.go"
+	writeFile(t, repo, name, "package p\nvar Root = 1")
+	writeFile(t, repo, "asset", "binary\x00bytes")
+	writeFile(t, repo, "large", strings.Repeat("line\n", 20))
+	git("add", ".")
+	git("commit", "-m", "root")
+	hash := strings.TrimSpace(git("rev-parse", "HEAD"))
+	git("commit", "--allow-empty", "-m", "later")
+	changes, err := service.GetCommitFiles(t.Context(), repo, hash)
+	if err != nil || len(changes) != 3 ||
+		!slices.Contains(changes, model.FileChange{Path: name, Status: "A", Additions: 2}) ||
+		!slices.Contains(changes, model.FileChange{Path: "asset", Status: "A", IsBinary: true}) ||
+		!slices.Contains(changes, model.FileChange{Path: "large", Status: "A", Additions: 20}) {
+		t.Fatalf("root commit files = %#v, err = %v", changes, err)
+	}
+	file, err := service.GetCommitFileDiff(t.Context(), repo, hash, name, diff.DiffOptions{Highlight: true})
+	if err != nil || file.Status != "A" || len(file.Hunks) != 1 || file.Hunks[0].OldCount != 0 ||
+		file.Hunks[0].NewCount != 2 || len(file.Hunks[0].Lines[0].Tokens) == 0 {
+		t.Fatalf("root commit diff = %#v, err = %v", file, err)
+	}
+	file, err = service.GetCommitFileDiff(t.Context(), repo, hash, "large", diff.DiffOptions{Highlight: true})
+	if err != nil || !file.TooLarge || !file.Truncated || len(file.Hunks) != 0 {
+		t.Fatalf("large root commit diff = %#v, err = %v", file, err)
+	}
+	file, err = service.GetCommitFileDiff(t.Context(), repo, hash, "large", diff.DiffOptions{Force: true})
+	if err != nil || file.TooLarge || len(file.Hunks) != 1 || file.Hunks[0].NewCount != 20 {
+		t.Fatalf("forced root commit diff = %#v, err = %v", file, err)
+	}
+	file, err = service.GetCommitFileDiff(t.Context(), repo, hash, "asset", diff.DiffOptions{})
+	if err != nil || !file.IsBinary || len(file.Hunks) != 0 {
+		t.Fatalf("binary root commit diff = %#v, err = %v", file, err)
+	}
+	if _, err := service.GetCommitFiles(t.Context(), repo, "--all"); err == nil {
+		t.Fatal("commit selector accepted a Git option")
+	}
+}
+
+func TestMergeCommitUsesFirstParent(t *testing.T) {
+	repo, git, service := testRepo(t, nil)
+	git("commit", "--allow-empty", "-m", "root")
+	git("switch", "-c", "feature")
+	writeFile(t, repo, "feature.txt", "feature")
+	git("add", ".")
+	git("commit", "-m", "feature")
+	git("switch", "main")
+	writeFile(t, repo, "main.txt", "main")
+	git("add", ".")
+	git("commit", "-m", "main")
+	git("merge", "--no-ff", "-m", "merge feature", "feature")
+	changes, err := service.GetCommitFiles(t.Context(), repo, "HEAD")
+	want := model.FileChange{Path: "feature.txt", Status: "A", Additions: 1}
+	if err != nil || !slices.Equal(changes, []model.FileChange{want}) {
+		t.Fatalf("merge commit changes = %#v, err = %v", changes, err)
+	}
+	result, err := service.GetCommitFileDiff(t.Context(), repo, "HEAD", "feature.txt", diff.DiffOptions{})
+	if err != nil || len(result.Hunks) != 1 || result.Hunks[0].Lines[0].Text != "feature" {
+		t.Fatalf("merge commit diff = %#v, err = %v", result, err)
+	}
+}
+
+func testRepo(t *testing.T, cfg *config.Config) (string, func(...string) string, *Service) {
+	t.Helper()
+	repo := t.TempDir()
+	runner := gitexec.NewRunner(2)
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := runner.Run(t.Context(), repo, args...)
+		if err != nil {
+			t.Fatalf("git %q: %v", args, err)
+		}
+		return out
+	}
+	git("init", "--initial-branch=main", "--template=")
+	git("config", "user.name", "Grove Test")
+	git("config", "user.email", "grove@example.test")
+	git("config", "commit.gpgSign", "false")
+	return repo, git, NewService(runner, cfg, highlight.NewDefault())
+}
+
+func writeFile(t *testing.T, repo, name, value string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(repo, name), []byte(value), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}

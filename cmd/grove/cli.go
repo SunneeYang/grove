@@ -1,0 +1,401 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"github.com/charmbracelet/lipgloss"
+
+	"grove/internal/core/model"
+)
+
+const usage = `Grove manages Git repositories and worktrees.
+
+Usage
+  grove [--config <path>] [group]
+  grove status|dirty|fetch|health [group]
+  grove clean [options] [group]
+  grove -h | --help
+
+Commands
+  status             Show repository status
+  dirty              Show repositories with changes or upstream divergence
+  fetch              Fetch repositories and prune stale remote-tracking refs
+  health             Check repository storage, worktrees, refs and config
+  clean              Run repository maintenance
+
+Clean options
+  --dry-run          Preview maintenance and list refs eligible for deletion
+  --full-gc          Run GC with immediate pruning
+  --clean-agent-refs Delete allowlisted agent refs
+  --prune-lfs        Prune local LFS storage
+  --prune-worktrees  Prune stale worktree registrations
+  --perf-config      Enable Git performance settings
+
+By default clean prunes worktrees and LFS, packs refs, enables performance
+settings and runs automatic GC. Supplying any of --prune-lfs,
+--prune-worktrees or --perf-config selects those steps individually.
+`
+
+type cliOptions struct {
+	command     string
+	group       string
+	config      string
+	help        bool
+	maintenance model.MaintenanceOptions
+}
+
+func parseArgs(args []string) (cliOptions, error) {
+	var options cliOptions
+	var words []string
+	var cleanFlags []string
+	for len(args) > 0 {
+		arg := args[0]
+		args = args[1:]
+		switch {
+		case arg == "--":
+			words = append(words, args...)
+			args = nil
+		case arg == "-h" || arg == "--help":
+			options.help = true
+		case arg == "--config":
+			if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
+				return options, errors.New("--config requires a path")
+			}
+			options.config, args = args[0], args[1:]
+		case strings.HasPrefix(arg, "--config="):
+			options.config = strings.TrimPrefix(arg, "--config=")
+			if options.config == "" {
+				return options, errors.New("--config requires a path")
+			}
+		case !strings.HasPrefix(arg, "-"):
+			words = append(words, arg)
+		default:
+			cleanFlags = append(cleanFlags, arg)
+		}
+	}
+	if len(words) > 0 && slices.Contains([]string{"status", "dirty", "fetch", "health", "clean"}, words[0]) {
+		options.command, words = words[0], words[1:]
+	}
+	if len(words) > 1 {
+		return options, errors.New("expected at most one group; see grove --help")
+	}
+	if len(words) == 1 {
+		options.group = words[0]
+	}
+	for _, flag := range cleanFlags {
+		if options.command != "clean" {
+			return options, fmt.Errorf("unknown option %q; see grove --help", flag)
+		}
+		switch flag {
+		case "--dry-run":
+			options.maintenance.DryRun = true
+		case "--full-gc":
+			options.maintenance.FullGC = true
+		case "--clean-agent-refs":
+			options.maintenance.CleanAgentRefs = true
+		case "--prune-lfs":
+			options.maintenance.PruneLFS = true
+		case "--prune-worktrees":
+			options.maintenance.PruneWorktrees = true
+		case "--perf-config":
+			options.maintenance.EnablePerfConfig = true
+		default:
+			return options, fmt.Errorf("unknown clean option %q; see grove --help", flag)
+		}
+	}
+	if m := &options.maintenance; !m.PruneLFS && !m.PruneWorktrees && !m.EnablePerfConfig {
+		defaults := defaultMaintenance()
+		defaults.DryRun, defaults.FullGC, defaults.CleanAgentRefs = m.DryRun, m.FullGC, m.CleanAgentRefs
+		*m = defaults
+	}
+	return options, nil
+}
+
+func defaultMaintenance() model.MaintenanceOptions {
+	return model.MaintenanceOptions{PruneLFS: true, PruneWorktrees: true, PackRefs: true, EnablePerfConfig: true, GC: true}
+}
+
+func inGroup(wanted, group string) bool {
+	return wanted == "" || wanted == group
+}
+
+func isDirty(repo model.RepoSummary) bool {
+	return repo.StagedCount+repo.UnstagedCount+repo.UntrackedCount+repo.Ahead+repo.Behind > 0
+}
+
+func runCLI(ctx context.Context, svc services, opts cliOptions, out io.Writer) error {
+	s := NewStyles()
+	if opts.command == "status" || opts.command == "dirty" {
+		repos, err := svc.workspace.ScanAll(ctx)
+		if err != nil {
+			return err
+		}
+		return printStatus(out, s, repos, opts.group, opts.command == "dirty")
+	}
+
+	repos, err := svc.workspace.Discover(ctx)
+	if err != nil {
+		return err
+	}
+	var paths []string
+	for _, repo := range repos {
+		if inGroup(opts.group, repo.Group) {
+			paths = append(paths, repo.Path)
+		}
+	}
+	switch opts.command {
+	case "fetch":
+		return fetchCLI(ctx, svc, paths, out)
+	case "health":
+		reports, err := svc.health.CheckAll(ctx, paths)
+		return errors.Join(err, printHealth(out, s, reports))
+	case "clean":
+		var failed int
+		for _, path := range paths {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			result, err := svc.health.RunMaintenance(ctx, path, opts.maintenance)
+			lines := maintenanceLines(result)
+			if err != nil {
+				lines = append(lines, terminalText(err.Error()))
+			}
+			if _, err := fmt.Fprintf(out, "%s\n  %s\n", terminalText(path), strings.Join(lines, "\n  ")); err != nil {
+				return err
+			}
+			if err != nil || maintenanceFailed(result) {
+				failed++
+			}
+		}
+		if failed > 0 {
+			return fmt.Errorf("maintenance failed in %d repos", failed)
+		}
+		if len(paths) == 0 {
+			_, err := fmt.Fprintln(out, "No matching repositories.")
+			return err
+		}
+	}
+	return nil
+}
+
+func fetchCLI(ctx context.Context, svc services, paths []string, out io.Writer) error {
+	events, unsubscribe := svc.bus.Subscribe(len(paths) + 1)
+	printed := make(chan error, 1)
+	go func() {
+		var err error
+		for event := range events {
+			if event.Type == model.EventBatchProgress && event.Batch != nil && err == nil {
+				_, err = fmt.Fprintln(out, fetchProgress(*event.Batch))
+			}
+		}
+		printed <- err
+	}()
+	result, err := svc.workspace.BatchFetch(ctx, paths)
+	unsubscribe()
+	if printErr := <-printed; printErr != nil {
+		return errors.Join(err, printErr)
+	}
+	_, printErr := fmt.Fprintln(out, fetchSummary(result))
+	if result.Failed > 0 {
+		err = errors.Join(err, fmt.Errorf("fetch failed in %d repos", result.Failed))
+	}
+	return errors.Join(err, printErr)
+}
+
+func fetchProgress(progress model.BatchProgress) string {
+	item := progress.Item
+	name := item.RepoName
+	if name == "" {
+		name = item.RepoPath
+	}
+	state := "succeeded"
+	switch {
+	case item.Skipped:
+		state = "skipped: " + item.Output
+	case item.Error != "":
+		state = "failed: " + item.Error
+	}
+	return fmt.Sprintf("[%d/%d] %s  %s", progress.Completed, progress.Total, terminalText(name), terminalText(state))
+}
+
+func fetchSummary(result model.BatchResult) string {
+	return fmt.Sprintf("Fetch complete · %d succeeded · %d failed · %d skipped", result.Succeeded, result.Failed, result.Skipped)
+}
+
+func printStatus(out io.Writer, s Styles, repos []model.RepoSummary, group string, dirtyOnly bool) error {
+	rows := [][]string{{"Group", "Repo", "Branch", "S/U/?", "↑/↓", "WT", "Health"}}
+	for _, repo := range repos {
+		if !inGroup(group, repo.Group) || (dirtyOnly && !isDirty(repo)) {
+			continue
+		}
+		wt := s.Muted.Render(strconv.Itoa(repo.WorktreeCount))
+		if repo.WorktreeCount > 1 {
+			wt = s.WorktreeBadge.Render(strconv.Itoa(repo.WorktreeCount))
+		}
+		rows = append(rows, []string{
+			s.TabInactive.Render(terminalText(repo.Group)),
+			s.RepoName.Render(terminalText(repo.Name)),
+			s.renderBranch(repo.Branch, repo.Detached, repo.HeadSHA),
+			defaultText(s.RenderGitStatus(repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount), s.Muted.Render("–")),
+			defaultText(s.RenderAheadBehind(repo.Ahead, repo.Behind), s.Muted.Render("–")),
+			wt,
+			s.RenderHealthDot(repo.HealthStatus),
+		})
+	}
+	return printTable(out, s, rows, []bool{false, false, false, false, false, true, false})
+}
+
+func printHealth(out io.Writer, s Styles, reports []model.HealthReport) error {
+	rows := [][]string{{"Repo", ".git/objects", ".git/lfs", "Prunable WT", "Cleanable refs", "Missing perf config", "Status"}}
+	for _, report := range reports {
+		lfs := FormatBytes(report.LFSBytes)
+		if report.LFSBytes == 0 {
+			lfs = s.Muted.Render(lfs)
+		}
+		prunable := s.Muted.Render(strconv.Itoa(report.PrunableWorktrees))
+		if report.PrunableWorktrees > 0 {
+			prunable = s.HealthWarn.Render(strconv.Itoa(report.PrunableWorktrees))
+		}
+		cleanable := s.Muted.Render(strconv.Itoa(len(report.CleanableRefs)))
+		if len(report.CleanableRefs) > 0 {
+			cleanable = s.HealthWarn.Render(strconv.Itoa(len(report.CleanableRefs)))
+		}
+		perf := s.Muted.Render("–")
+		if len(report.MissingPerfConfig) > 0 {
+			perf = s.HealthWarn.Render(strings.Join(report.MissingPerfConfig, ", "))
+		}
+		rows = append(rows, []string{
+			s.RepoName.Render(terminalText(report.RepoName)),
+			FormatBytes(report.GitObjectsBytes),
+			lfs,
+			prunable,
+			cleanable,
+			perf,
+			s.renderHealthLabel(report.Status),
+		})
+	}
+	if err := printTable(out, s, rows, []bool{false, true, true, true, true, false, false}); err != nil {
+		return err
+	}
+	var failed int
+	for _, report := range reports {
+		if report.Status == model.HealthError {
+			failed++
+			if _, err := fmt.Fprintf(out, "%s  %s\n", terminalText(report.RepoPath), terminalText(strings.Join(report.Issues, ", "))); err != nil {
+				return err
+			}
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("health check failed in %d repos", failed)
+	}
+	return nil
+}
+
+func printTable(out io.Writer, s Styles, rows [][]string, rightAlign []bool) error {
+	widths := make([]int, len(rows[0]))
+	for _, row := range rows {
+		for col, cell := range row {
+			widths[col] = max(widths[col], lipgloss.Width(cell))
+		}
+	}
+	for index, row := range rows {
+		var line strings.Builder
+		for col, cell := range row {
+			if index == 0 {
+				cell = s.GroupHeader.Render(cell)
+			}
+			pad := widths[col] - lipgloss.Width(cell)
+			if col < len(rightAlign) && rightAlign[col] {
+				line.WriteString(strings.Repeat(" ", pad))
+				line.WriteString(cell)
+			} else {
+				line.WriteString(cell)
+				if col < len(row)-1 {
+					line.WriteString(strings.Repeat(" ", pad))
+				}
+			}
+			if col < len(row)-1 {
+				line.WriteString("  ")
+			}
+		}
+		if _, err := fmt.Fprintln(out, line.String()); err != nil {
+			return err
+		}
+		if index == 0 {
+			var rule strings.Builder
+			for col, w := range widths {
+				rule.WriteString(s.HeaderRule.Render(strings.Repeat("─", w)))
+				if col < len(widths)-1 {
+					rule.WriteString("  ")
+				}
+			}
+			if _, err := fmt.Fprintln(out, rule.String()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func maintenanceLines(result model.MaintenanceResult) []string {
+	lines := []string{"Maintenance complete"}
+	if result.DryRun {
+		lines[0] = "Dry run · planned actions"
+	} else if maintenanceFailed(result) {
+		lines[0] = "Maintenance finished with errors"
+	}
+	for _, step := range result.Steps {
+		if step.Error != "" {
+			lines = append(lines, "✕ "+terminalText(step.Action)+"  "+terminalText(step.Error))
+		} else {
+			lines = append(lines, "• "+terminalText(step.Action))
+		}
+	}
+	if len(result.DeletedRefs) > 0 {
+		label := "Deleted "
+		if result.DryRun {
+			label = "Would delete "
+		}
+		for _, ref := range result.DeletedRefs {
+			lines = append(lines, label+terminalText(ref))
+		}
+	} else if slices.ContainsFunc(result.Steps, func(step model.MaintenanceStepResult) bool {
+		return step.Output == "No cleanable refs"
+	}) {
+		lines = append(lines, "No cleanable refs")
+	}
+	return lines
+}
+
+func maintenanceFailed(result model.MaintenanceResult) bool {
+	return slices.ContainsFunc(result.Steps, func(step model.MaintenanceStepResult) bool { return step.Error != "" })
+}
+
+func defaultText(value, fallback string) string {
+	if value == "" {
+		return fallback
+	}
+	return value
+}
+
+// Escape control characters before Git-derived text reaches the terminal.
+func terminalText(text string) string {
+	text = strings.ReplaceAll(text, "\t", "    ")
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n' || r == '\r':
+			return '↵'
+		case unicode.IsControl(r):
+			return '�'
+		}
+		return r
+	}, text)
+}

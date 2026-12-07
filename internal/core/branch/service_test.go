@@ -1,0 +1,828 @@
+package branch
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"grove/internal/core/eventbus"
+	"grove/internal/core/gitexec"
+	"grove/internal/core/model"
+)
+
+func TestListBranchesAndSwitch(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	repo, remote := f.remotePair()
+	f.git(repo, "branch", "alpha")
+	f.git(repo, "branch", "zeta")
+	f.git(remote, "switch", "-c", "feature/nested")
+	f.commit(remote, "feature.txt", "remote feature")
+	f.git(remote, "switch", "main")
+	f.commit(remote, "remote.txt", "remote ahead")
+	f.git(remote, "push", "origin", "main", "feature/nested")
+	f.commit(repo, "local.txt", "local ahead")
+	f.git(repo, "fetch", "origin")
+	f.git(repo, "remote", "set-head", "origin", "main")
+	branches, err := f.service.ListBranches(t.Context(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, branch := range branches {
+		names = append(names, branch.Name)
+	}
+	if !slices.Equal(names, []string{"main", "alpha", "zeta", "origin/feature/nested", "origin/main"}) {
+		t.Fatalf("branches = %q", names)
+	}
+	if want := (model.BranchInfo{Name: "main", FullRef: "refs/heads/main", Upstream: "origin/main", IsCurrent: true,
+		Ahead: 1, Behind: 1, HeadSHA: f.git(repo, "rev-parse", "--short", "HEAD"), LastCommit: "local ahead"}); branches[0] != want {
+		t.Fatalf("current branch = %+v, want %+v", branches[0], want)
+	}
+	if !branches[3].IsRemote || branches[3].FullRef != "refs/remotes/origin/feature/nested" ||
+		branches[3].LastCommit != "remote feature" {
+		t.Fatalf("remote branch = %+v", branches[3])
+	}
+	f.git(repo, "update-ref", "refs/remotes/origin/feature/HEAD", "HEAD")
+	branches, err = f.service.ListBranches(t.Context(), repo)
+	if err != nil || !slices.ContainsFunc(branches, func(b model.BranchInfo) bool { return b.Name == "origin/feature/HEAD" }) {
+		t.Fatalf("ordinary /HEAD branch missing: %#v, err = %v", branches, err)
+	}
+
+	result, err := f.service.Switch(t.Context(), repo, "origin/feature/nested")
+	if err != nil || result.Target != "origin/feature/nested" || result.Operation != "switch" ||
+		f.git(repo, "branch", "--show-current") != "feature/nested" ||
+		f.git(repo, "rev-parse", "--abbrev-ref", "@{u}") != "origin/feature/nested" {
+		t.Fatalf("remote switch = %+v, err = %v", result, err)
+	}
+	event := f.takeEvent()
+	if event.Type != model.EventBranchOperationCompleted || event.RepoPath != repo || event.Err != nil || event.At.IsZero() {
+		t.Fatalf("switch event = %+v", event)
+	}
+	if _, err := f.service.Switch(t.Context(), repo, "refs/heads/alpha"); err != nil || f.git(repo, "branch", "--show-current") != "alpha" {
+		t.Fatalf("local switch: %v", err)
+	}
+	if _, err := f.service.Switch(t.Context(), repo, "origin/feature/nested"); err == nil || f.git(repo, "branch", "--show-current") != "alpha" {
+		t.Fatalf("remote switch with existing local branch: %v", err)
+	}
+	f.git(repo, "branch", "origin/feature/nested")
+	if _, err := f.service.Switch(t.Context(), repo, "origin/feature/nested"); err != nil ||
+		f.git(repo, "branch", "--show-current") != "origin/feature/nested" {
+		t.Fatalf("switch to local branch sharing remote name: %v", err)
+	}
+	f.git(repo, "switch", "--detach", "HEAD")
+	branches, err = f.service.ListBranches(t.Context(), repo)
+	if err != nil || slices.ContainsFunc(branches, func(b model.BranchInfo) bool { return b.IsCurrent }) {
+		t.Fatalf("detached branches = %#v, err = %v", branches, err)
+	}
+}
+
+func TestListTagsNewestFirstAndLimit(t *testing.T) {
+	f := newBranchFixture(t)
+	t.Setenv("GIT_AUTHOR_DATE", "2019-12-01T12:00:00Z")
+	t.Setenv("GIT_COMMITTER_DATE", "2020-01-01T12:00:00Z")
+	repo := f.repo()
+	f.git(repo, "config", "tag.gpgSign", "false")
+	base := f.head(repo)
+	tags, err := f.service.ListTags(t.Context(), repo, 0)
+	if err != nil || tags == nil || len(tags) != 0 {
+		t.Fatalf("empty tag list = %#v, err = %v", tags, err)
+	}
+
+	t.Setenv("GIT_COMMITTER_DATE", "2020-01-04T12:00:00Z")
+	f.commit(repo, "recent.txt", "latest commit")
+	f.git(repo, "tag", "z-lightweight")
+	t.Setenv("GIT_COMMITTER_DATE", "2020-01-02T12:00:00Z")
+	f.git(repo, "tag", "-a", "-m", "release subject", "-m", "release body", "a-annotated", base)
+	blob := f.git(repo, "rev-parse", "HEAD:base.txt")
+	f.git(repo, "tag", "undated", blob)
+
+	want := []model.TagInfo{
+		{Name: "z-lightweight", HeadSHA: f.git(repo, "rev-parse", "--short", "refs/tags/z-lightweight"),
+			Date: time.Date(2020, 1, 4, 12, 0, 0, 0, time.UTC), Subject: "latest commit"},
+		{Name: "a-annotated", HeadSHA: f.git(repo, "rev-parse", "--short", "refs/tags/a-annotated"),
+			Date: time.Date(2020, 1, 2, 12, 0, 0, 0, time.UTC), Subject: "release subject"},
+		{Name: "undated", HeadSHA: f.git(repo, "rev-parse", "--short", blob)},
+	}
+	tags, err = f.service.ListTags(t.Context(), repo, 0)
+	if err != nil || !slices.Equal(tags, want) {
+		t.Fatalf("tag list = %+v, err = %v, want %+v", tags, err, want)
+	}
+	tags, err = f.service.ListTags(t.Context(), repo, 1)
+	if err != nil || !slices.Equal(tags, want[:1]) {
+		t.Fatalf("one tag = %+v, err = %v", tags, err)
+	}
+
+	var refs strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&refs, "create refs/tags/old-%03d %s\n", i, base)
+	}
+	if _, err := f.runner.RunWithStdin(t.Context(), repo, []byte(refs.String()), "update-ref", "--stdin"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ limit, count int }{{0, 100}, {-1, 100}, {200, 103}} {
+		tags, err := f.service.ListTags(t.Context(), repo, tc.limit)
+		if err != nil || len(tags) != tc.count || !slices.Equal(tags[:2], want[:2]) {
+			t.Errorf("ListTags(%d) returned %d tags, err = %v, want %d", tc.limit, len(tags), err, tc.count)
+		}
+	}
+}
+
+func TestFastForward(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	repo, remote := f.remotePair()
+	target := f.commit(remote, "upstream.txt", "upstream one")
+	f.git(remote, "push", "origin", "main")
+	f.git(repo, "fetch", "origin")
+	result, err := f.service.FastForward(t.Context(), repo, "")
+	if err != nil || !result.FastForward || result.Target != "@{u}" || f.head(repo) != target {
+		t.Fatalf("fast-forward = %+v, err = %v", result, err)
+	}
+	result, err = f.service.FastForward(t.Context(), repo, "origin/main")
+	if err != nil || result.FastForward {
+		t.Fatalf("already up-to-date = %+v, err = %v", result, err)
+	}
+	f.commit(remote, "upstream.txt", "upstream two")
+	f.git(remote, "push", "origin", "main")
+	local := f.commit(repo, "local.txt", "local")
+	f.git(repo, "fetch", "origin")
+	result, err = f.service.FastForward(t.Context(), repo, "origin/main")
+	if err == nil || result.FastForward || result.HasConflicts || f.head(repo) != local {
+		t.Fatalf("diverged fast-forward = %+v, err = %v", result, err)
+	}
+	f.assertState(repo, model.OpNone)
+}
+
+func TestPullStrategies(t *testing.T) {
+	t.Parallel()
+	for _, strategy := range []model.PullStrategy{model.PullFFOnly, model.PullRebase, model.PullMerge} {
+		t.Run(string(strategy), func(t *testing.T) {
+			t.Parallel()
+			f := newBranchFixture(t)
+			repo, remote := f.remotePair()
+			target := f.commit(remote, "upstream.txt", "first upstream")
+			f.git(remote, "push", "origin", "main")
+			result, err := f.service.Pull(t.Context(), repo, strategy)
+			if err != nil || !result.FastForward || f.head(repo) != target {
+				t.Fatalf("linear pull = %+v, err = %v", result, err)
+			}
+			target = f.commit(remote, "upstream.txt", "second upstream")
+			f.git(remote, "push", "origin", "main")
+			local := f.commit(repo, "local.txt", "local")
+			result, err = f.service.Pull(t.Context(), repo, strategy)
+			switch strategy {
+			case model.PullFFOnly:
+				if err == nil || f.head(repo) != local {
+					t.Fatalf("ff-only pull changed a diverged branch: result = %+v, err = %v", result, err)
+				}
+			case model.PullRebase:
+				if err != nil || f.head(repo) == local || !slices.Equal(f.parents(repo), []string{target}) {
+					t.Fatalf("rebase pull = %+v, err = %v, parents = %v", result, err, f.parents(repo))
+				}
+			case model.PullMerge:
+				if err != nil || !slices.Equal(f.parents(repo), []string{local, target}) {
+					t.Fatalf("merge pull = %+v, err = %v, parents = %v", result, err, f.parents(repo))
+				}
+			}
+			if result.FastForward || result.HasConflicts {
+				t.Fatalf("diverged pull result = %+v", result)
+			}
+			f.assertState(repo, model.OpNone)
+		})
+	}
+}
+
+func TestPullReportsConflicts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		strategy model.PullStrategy
+		kind     model.RepoOperationKind
+	}{
+		{model.PullRebase, model.OpRebase},
+		{model.PullMerge, model.OpMerge},
+	} {
+		t.Run(string(tc.strategy), func(t *testing.T) {
+			t.Parallel()
+			f := newBranchFixture(t)
+			repo, remote := f.remotePair()
+			f.commit(remote, "base.txt", "remote side")
+			f.git(remote, "push", "origin", "main")
+			local := f.commit(repo, "base.txt", "local side")
+			result, err := f.service.Pull(t.Context(), repo, tc.strategy)
+			assertConflict(t, result, err, "base.txt")
+			f.assertState(repo, tc.kind, "base.txt")
+			if err := f.service.AbortOperation(t.Context(), repo); err != nil || f.head(repo) != local {
+				t.Fatalf("abort pull = %v", err)
+			}
+			f.assertState(repo, model.OpNone)
+		})
+	}
+}
+
+func TestMergeCleanAndNoFF(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	repo := f.repo()
+	base := f.head(repo)
+	f.git(repo, "switch", "-c", "topic")
+	topic := f.commit(repo, "topic.txt", "topic")
+	f.git(repo, "switch", "main")
+	result, err := f.service.Merge(t.Context(), repo, "topic", false)
+	if err != nil || !result.FastForward || f.head(repo) != topic {
+		t.Fatalf("linear merge = %+v, err = %v", result, err)
+	}
+	f.git(repo, "switch", "-c", "forced", base)
+	result, err = f.service.Merge(t.Context(), repo, "topic", true)
+	if err != nil || result.FastForward || !slices.Equal(f.parents(repo), []string{base, topic}) {
+		t.Fatalf("no-ff merge = %+v, err = %v", result, err)
+	}
+}
+
+func TestMergeConflictInLinkedWorktree(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	repo := f.repo()
+	name := "file\twith\nwhitespace"
+	f.commit(repo, name, "shared")
+	worktree := filepath.Join(t.TempDir(), "linked tree")
+	f.git(repo, "worktree", "add", "-b", "topic", worktree)
+	topic := f.commit(worktree, name, "topic side")
+	main := f.commit(repo, name, "main side")
+	result, err := f.service.Merge(t.Context(), worktree, "main", false)
+	assertConflict(t, result, err, name)
+	if ev := f.takeEvent(); ev.RepoPath != worktree || ev.Err == nil {
+		t.Fatalf("conflict event = %+v", ev)
+	}
+	f.assertState(worktree, model.OpMerge, name)
+	f.assertState(repo, model.OpNone)
+	if err := f.service.AbortOperation(t.Context(), worktree); err != nil || f.head(worktree) != topic {
+		t.Fatalf("merge abort = %v", err)
+	}
+	f.assertState(worktree, model.OpNone)
+	result, err = f.service.Merge(t.Context(), worktree, "main", false)
+	assertConflict(t, result, err, name)
+	result, err = f.service.ContinueOperation(t.Context(), worktree)
+	assertConflict(t, result, err, name)
+	f.write(worktree, name, "resolved")
+	f.git(worktree, "add", "--", name)
+	f.assertState(worktree, model.OpMerge)
+	if result, err := f.service.ContinueOperation(t.Context(), worktree); err != nil || result.HasConflicts ||
+		!slices.Equal(f.parents(worktree), []string{topic, main}) {
+		t.Fatalf("merge continue = %+v, err = %v", result, err)
+	}
+	f.assertState(worktree, model.OpNone)
+}
+
+func TestRebaseClean(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	repo := f.repo()
+	f.git(repo, "switch", "-c", "topic")
+	topic := f.commit(repo, "topic.txt", "topic")
+	f.git(repo, "switch", "main")
+	main := f.commit(repo, "main.txt", "main")
+	f.git(repo, "switch", "topic")
+	result, err := f.service.Rebase(t.Context(), repo, "main")
+	if err != nil || result.HasConflicts || result.FastForward || f.head(repo) == topic ||
+		!slices.Equal(f.parents(repo), []string{main}) || f.git(repo, "log", "-1", "--format=%s") != "topic" {
+		t.Fatalf("clean rebase = %+v, err = %v", result, err)
+	}
+	f.assertState(repo, model.OpNone)
+}
+
+func TestRebaseConflictAbortAndContinue(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	repo := f.repo()
+	f.git(repo, "switch", "-c", "topic")
+	topic := f.commit(repo, "base.txt", "topic side")
+	f.git(repo, "switch", "main")
+	main := f.commit(repo, "base.txt", "main side")
+	f.git(repo, "switch", "topic")
+	result, err := f.service.Rebase(t.Context(), repo, "main")
+	assertConflict(t, result, err, "base.txt")
+	f.assertState(repo, model.OpRebase, "base.txt")
+	if err := f.service.AbortOperation(t.Context(), repo); err != nil || f.head(repo) != topic {
+		t.Fatalf("rebase abort = %v", err)
+	}
+	f.assertState(repo, model.OpNone)
+	f.git(repo, "config", "rebase.backend", "apply")
+	result, err = f.service.Rebase(t.Context(), repo, "main")
+	assertConflict(t, result, err, "base.txt")
+	f.assertState(repo, model.OpRebase, "base.txt")
+	if err := f.service.AbortOperation(t.Context(), repo); err != nil {
+		t.Fatalf("apply backend abort = %v", err)
+	}
+	f.git(repo, "config", "rebase.backend", "merge")
+	result, err = f.service.Rebase(t.Context(), repo, "main")
+	assertConflict(t, result, err, "base.txt")
+	f.write(repo, "base.txt", "resolved")
+	f.git(repo, "add", "base.txt")
+	f.assertState(repo, model.OpRebase)
+	f.git(repo, "config", "core.editor", "false")
+	if result, err := f.service.ContinueOperation(t.Context(), repo); err != nil || result.HasConflicts ||
+		!slices.Equal(f.parents(repo), []string{main}) || f.git(repo, "branch", "--show-current") != "topic" {
+		t.Fatalf("rebase continue = %+v, err = %v", result, err)
+	}
+	f.assertState(repo, model.OpNone)
+}
+
+func TestRejectInvalidBranchOperations(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	repo := f.repo()
+	head := f.head(repo)
+	for _, ref := range []string{"-flag", "--abort", "\x00", "", "  "} {
+		if _, err := f.service.Switch(t.Context(), repo, ref); err == nil {
+			t.Errorf("switch accepted %q", ref)
+		}
+		if _, err := f.service.Merge(t.Context(), repo, ref, false); err == nil {
+			t.Errorf("merge accepted %q", ref)
+		}
+		if _, err := f.service.Rebase(t.Context(), repo, ref); err == nil {
+			t.Errorf("rebase accepted %q", ref)
+		}
+		if ref != "" {
+			if _, err := f.service.FastForward(t.Context(), repo, ref); err == nil {
+				t.Errorf("fast-forward accepted %q", ref)
+			}
+		}
+	}
+	if _, err := f.service.Pull(t.Context(), repo, "--rebase"); err == nil {
+		t.Error("pull accepted an invalid strategy")
+	}
+	if err := f.service.AbortOperation(t.Context(), repo); err == nil {
+		t.Error("abort accepted an idle repository")
+	}
+	if _, err := f.service.ContinueOperation(t.Context(), repo); err == nil {
+		t.Error("continue accepted an idle repository")
+	}
+	if f.head(repo) != head || f.git(repo, "status", "--porcelain") != "" {
+		t.Fatal("invalid operations modified the repository")
+	}
+	select {
+	case event := <-f.events:
+		t.Fatalf("invalid operation published a mutation event: %+v", event)
+	default:
+	}
+}
+
+func TestCreateRenameDeleteBranch(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx, repo := t.Context(), f.repo()
+	base := f.head(repo)
+	tip := f.commit(repo, "later.txt", "later")
+	if _, err := f.service.CreateBranch(ctx, repo, "topic/original", base, false); err != nil {
+		t.Fatal(err)
+	}
+	if f.head(repo) != tip || f.git(repo, "rev-parse", "topic/original") != base {
+		t.Fatal("create without checkout moved HEAD or used the wrong start point")
+	}
+	if _, err := f.service.RenameBranch(ctx, repo, "refs/heads/topic/original", "topic/renamed"); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := f.service.DeleteBranch(ctx, repo, "topic/renamed", false); err != nil ||
+		!strings.Contains(result.Output, "topic/renamed") {
+		t.Fatalf("delete merged branch = %+v, %v", result, err)
+	}
+	f.git(repo, "switch", "--detach", base)
+	if _, err := f.service.CreateBranch(ctx, repo, "work", "", true); err != nil {
+		t.Fatal(err)
+	}
+	if f.git(repo, "branch", "--show-current") != "work" || f.head(repo) != base {
+		t.Fatal("create with checkout failed from detached HEAD")
+	}
+	unmerged := f.commit(repo, "new.txt", "new")
+	if _, err := f.service.DeleteBranch(ctx, repo, "work", true); err == nil ||
+		!strings.Contains(err.Error(), "currently checked-out branch") {
+		t.Fatalf("force delete current branch = %v", err)
+	}
+	f.git(repo, "switch", "main")
+	linked := t.TempDir()
+	f.git(repo, "worktree", "add", linked, "work")
+	if _, err := f.service.DeleteBranch(ctx, repo, "work", false); err == nil || errors.Is(err, ErrBranchNotMerged) {
+		t.Fatalf("delete branch checked out in linked worktree = %v", err)
+	}
+	f.git(repo, "worktree", "remove", linked)
+	if _, err := f.service.DeleteBranch(ctx, repo, "work", false); !errors.Is(err, ErrBranchNotMerged) {
+		t.Fatalf("delete unmerged branch = %v, want ErrBranchNotMerged", err)
+	}
+	if f.git(repo, "rev-parse", "work") != unmerged {
+		t.Fatal("failed delete moved unmerged branch")
+	}
+	if _, err := f.service.DeleteBranch(ctx, repo, "work", true); err != nil {
+		t.Fatal(err)
+	}
+	if f.git(repo, "branch", "--list", "work", "topic/*") != "" {
+		t.Fatal("deleted or renamed branch still exists")
+	}
+}
+
+func TestPushBranch(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx := t.Context()
+	repo, upstream := f.remotePair()
+	origin := f.git(upstream, "remote", "get-url", "origin")
+	f.git(repo, "switch", "-c", "feature")
+	tip := f.commit(repo, "feature.txt", "feature")
+	if _, err := f.service.PushBranch(ctx, repo, "feature"); err != nil {
+		t.Fatal(err)
+	}
+	if f.git(origin, "rev-parse", "refs/heads/feature") != tip ||
+		f.git(repo, "rev-parse", "--abbrev-ref", "feature@{u}") != "origin/feature" {
+		t.Fatal("push did not publish branch and set its upstream")
+	}
+	release := t.TempDir()
+	f.git(release, "init", "--bare", "--template=")
+	f.git(repo, "remote", "add", "publishing", release)
+	f.git(repo, "push", "-u", "publishing", "feature:review")
+	tip = f.commit(repo, "update.txt", "update")
+	if _, err := f.service.PushBranch(ctx, repo, "refs/heads/feature"); err != nil {
+		t.Fatal(err)
+	}
+	if f.git(release, "rev-parse", "refs/heads/review") != tip ||
+		f.git(repo, "rev-parse", "--abbrev-ref", "feature@{u}") != "publishing/review" {
+		t.Fatal("push did not preserve configured upstream")
+	}
+}
+
+func TestCreateTag(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx, repo := t.Context(), f.repo()
+	base := f.head(repo)
+	tip := f.commit(repo, "feature.txt", "feature")
+	f.git(repo, "config", "tag.gpgSign", "true")
+	if _, err := f.service.CreateTag(ctx, repo, "lightweight", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.git(repo, "config", "tag.gpgSign", "false")
+	if _, err := f.service.CreateTag(ctx, repo, "annotated", base, "--release notes"); err != nil {
+		t.Fatal(err)
+	}
+	if f.git(repo, "rev-parse", "refs/tags/lightweight") != tip ||
+		f.git(repo, "rev-parse", "refs/tags/annotated^{commit}") != base ||
+		f.git(repo, "cat-file", "-t", "refs/tags/annotated") != "tag" ||
+		f.git(repo, "tag", "--list", "--format=%(contents:subject)", "annotated") != "--release notes" {
+		t.Fatal("tags have incorrect targets, type, or annotation")
+	}
+}
+
+func TestCherryPickAndRevert(t *testing.T) {
+	for _, kind := range []model.RepoOperationKind{model.OpCherryPick, model.OpRevert} {
+		t.Run(string(kind), func(t *testing.T) {
+			t.Parallel()
+			f := newBranchFixture(t)
+			ctx, repo := t.Context(), f.repo()
+			base := f.head(repo)
+			changed := f.commit(repo, "base.txt", "feature")
+			f.git(repo, "config", "core.editor", "false")
+			run := f.service.Revert
+			start, want := changed, "base\n"
+			if kind == model.OpCherryPick {
+				run = f.service.CherryPick
+				start, want = base, "feature\n"
+			}
+			f.git(repo, "reset", "--hard", start)
+			if result, err := run(ctx, repo, changed); err != nil || result.HasConflicts {
+				t.Fatalf("clean %s = %+v, %v", kind, result, err)
+			}
+			content, err := os.ReadFile(filepath.Join(repo, "base.txt"))
+			if err != nil || string(content) != want {
+				t.Fatalf("clean %s contents = %q, %v, want %q", kind, content, err, want)
+			}
+			f.assertState(repo, model.OpNone)
+
+			f.git(repo, "reset", "--hard", start)
+			conflicting := f.commit(repo, "base.txt", "different")
+			result, err := run(ctx, repo, changed)
+			assertConflict(t, result, err, "base.txt")
+			f.assertState(repo, kind, "base.txt")
+			if err := f.service.AbortOperation(ctx, repo); err != nil {
+				t.Fatal(err)
+			}
+			f.assertState(repo, model.OpNone)
+			if f.head(repo) != conflicting || f.git(repo, "status", "--porcelain") != "" {
+				t.Fatal("abort did not restore clean original HEAD")
+			}
+			result, err = run(ctx, repo, changed)
+			assertConflict(t, result, err, "base.txt")
+			f.write(repo, "base.txt", "resolved")
+			f.git(repo, "add", "--", "base.txt")
+			f.assertState(repo, kind)
+			if result, err := f.service.ContinueOperation(ctx, repo); err != nil || result.HasConflicts {
+				t.Fatalf("continue %s = %+v, %v", kind, result, err)
+			}
+			f.assertState(repo, model.OpNone)
+			if f.head(repo) == conflicting || f.git(repo, "status", "--porcelain") != "" {
+				t.Fatal("continue did not commit the resolution")
+			}
+		})
+	}
+}
+
+func TestResetModes(t *testing.T) {
+	for _, tc := range []struct {
+		mode   model.ResetMode
+		status string
+	}{
+		{model.ResetSoft, "A  added.txt"},
+		{model.ResetMixed, "?? added.txt"},
+		{model.ResetHard, ""},
+	} {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			t.Parallel()
+			f := newBranchFixture(t)
+			ctx, repo := t.Context(), f.repo()
+			base := f.head(repo)
+			f.commit(repo, "added.txt", "added")
+			if _, err := f.service.Reset(ctx, repo, base, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			if f.head(repo) != base || f.git(repo, "status", "--porcelain") != tc.status {
+				t.Fatalf("reset %s produced the wrong HEAD or worktree/index status", tc.mode)
+			}
+		})
+	}
+}
+
+func TestMergeBranchInto(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx, repo := t.Context(), f.repo()
+	base := f.head(repo)
+	f.git(repo, "branch", "target")
+	f.git(repo, "switch", "-c", "source")
+	tip := f.commit(repo, "source.txt", "source")
+	f.git(repo, "switch", "main")
+	f.write(repo, "untracked.txt", "keep")
+	if _, err := f.service.MergeBranchInto(ctx, repo, "source", "target", true); !errors.Is(err, ErrDirtyWorkingTree) {
+		t.Fatalf("merge with untracked files = %v", err)
+	}
+	if f.git(repo, "branch", "--show-current") != "main" || f.git(repo, "rev-parse", "target") != base {
+		t.Fatal("dirty cross-branch merge changed the checkout or target")
+	}
+	if err := os.Remove(filepath.Join(repo, "untracked.txt")); err != nil {
+		t.Fatal(err)
+	}
+	result, err := f.service.MergeBranchInto(ctx, repo, "refs/heads/source", "refs/heads/target", true)
+	if err != nil || result.FastForward || f.git(repo, "branch", "--show-current") != "target" ||
+		!slices.Equal(f.parents(repo), []string{base, tip}) {
+		t.Fatalf("cross-branch merge = %+v, %v", result, err)
+	}
+}
+
+func TestRebaseBranchOnto(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx, repo := t.Context(), f.repo()
+	f.git(repo, "switch", "-c", "source")
+	source := f.commit(repo, "source.txt", "source")
+	f.git(repo, "switch", "main")
+	f.git(repo, "switch", "-c", "onto")
+	onto := f.commit(repo, "onto.txt", "onto")
+	f.git(repo, "switch", "main")
+	f.write(repo, "base.txt", "keep staged")
+	f.git(repo, "add", "--", "base.txt")
+	if _, err := f.service.RebaseBranchOnto(ctx, repo, "source", "onto"); !errors.Is(err, ErrDirtyWorkingTree) {
+		t.Fatalf("rebase with staged changes = %v", err)
+	}
+	if f.git(repo, "branch", "--show-current") != "main" || f.git(repo, "rev-parse", "source") != source {
+		t.Fatal("dirty cross-branch rebase changed checkout or source")
+	}
+	f.git(repo, "reset", "--hard", "HEAD")
+	result, err := f.service.RebaseBranchOnto(ctx, repo, "source", "refs/heads/onto")
+	if err != nil || result.HasConflicts || f.git(repo, "branch", "--show-current") != "source" ||
+		f.head(repo) == source || !slices.Equal(f.parents(repo), []string{onto}) ||
+		f.git(repo, "show", "HEAD:source.txt") != "source" {
+		t.Fatalf("cross-branch rebase = %+v, %v", result, err)
+	}
+}
+
+func TestFastForwardBranchTo(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx, repo := t.Context(), f.repo()
+	base := f.head(repo)
+	f.git(repo, "branch", "target")
+	f.git(repo, "branch", "linked")
+	f.git(repo, "switch", "-c", "source")
+	tip := f.commit(repo, "source.txt", "source")
+	f.git(repo, "switch", "main")
+	linked := t.TempDir()
+	f.git(repo, "worktree", "add", linked, "linked")
+	if _, err := f.service.FastForwardBranchTo(ctx, repo, "linked", tip); err == nil || f.head(linked) != base {
+		t.Fatalf("fast-forward of branch checked out in linked worktree = %v", err)
+	}
+
+	f.write(repo, "base.txt", "staged")
+	f.git(repo, "add", "--", "base.txt")
+	f.write(repo, "base.txt", "unstaged")
+	f.write(repo, "untracked.txt", "untracked")
+	status := f.git(repo, "status", "--porcelain")
+	result, err := f.service.FastForwardBranchTo(ctx, repo, "target", "source")
+	if err != nil || !result.FastForward || f.git(repo, "rev-parse", "target") != tip ||
+		f.head(repo) != base || f.git(repo, "branch", "--show-current") != "main" ||
+		f.git(repo, "status", "--porcelain") != status {
+		t.Fatalf("in-place fast-forward = %+v, %v", result, err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "source.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("in-place fast-forward touched the worktree: %v", err)
+	}
+	if _, err := f.service.FastForwardBranchTo(ctx, repo, "target", base); err == nil ||
+		f.git(repo, "rev-parse", "target") != tip {
+		t.Fatalf("in-place non-fast-forward = %v", err)
+	}
+	if _, err := f.service.FastForwardBranchTo(ctx, repo, "missing", tip); err == nil {
+		t.Fatal("fast-forward created a missing target branch")
+	}
+	result, err = f.service.FastForwardBranchTo(ctx, repo, "main", tip)
+	if err != nil || !result.FastForward || f.head(repo) != tip || f.git(repo, "show", "HEAD:source.txt") != "source" ||
+		f.git(repo, "status", "--porcelain") != status {
+		t.Fatalf("checked-out fast-forward = %+v, %v", result, err)
+	}
+}
+
+func TestExtendedOperationsRejectInvalidInputs(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx, repo := t.Context(), f.repo()
+	head := f.head(repo)
+	operations := []func(context.Context, string, string) (model.BranchOpResult, error){
+		f.service.PushBranch,
+		f.service.CherryPick,
+		f.service.Revert,
+		func(ctx context.Context, repo, ref string) (model.BranchOpResult, error) {
+			return f.service.CreateBranch(ctx, repo, ref, "", true)
+		},
+		func(ctx context.Context, repo, ref string) (model.BranchOpResult, error) {
+			return f.service.RenameBranch(ctx, repo, "main", ref)
+		},
+		func(ctx context.Context, repo, ref string) (model.BranchOpResult, error) {
+			return f.service.DeleteBranch(ctx, repo, ref, true)
+		},
+		func(ctx context.Context, repo, ref string) (model.BranchOpResult, error) {
+			return f.service.CreateTag(ctx, repo, ref, "", "")
+		},
+		func(ctx context.Context, repo, ref string) (model.BranchOpResult, error) {
+			return f.service.Reset(ctx, repo, ref, model.ResetHard)
+		},
+		func(ctx context.Context, repo, ref string) (model.BranchOpResult, error) {
+			return f.service.MergeBranchInto(ctx, repo, ref, "main", false)
+		},
+		func(ctx context.Context, repo, ref string) (model.BranchOpResult, error) {
+			return f.service.MergeBranchInto(ctx, repo, "main", ref, false)
+		},
+		func(ctx context.Context, repo, ref string) (model.BranchOpResult, error) {
+			return f.service.RebaseBranchOnto(ctx, repo, "main", ref)
+		},
+		func(ctx context.Context, repo, ref string) (model.BranchOpResult, error) {
+			return f.service.RebaseBranchOnto(ctx, repo, ref, "main")
+		},
+		func(ctx context.Context, repo, ref string) (model.BranchOpResult, error) {
+			return f.service.FastForwardBranchTo(ctx, repo, "main", ref)
+		},
+		func(ctx context.Context, repo, ref string) (model.BranchOpResult, error) {
+			return f.service.FastForwardBranchTo(ctx, repo, ref, "main")
+		},
+	}
+	for _, ref := range []string{"", "--help", "-", " ", "\x00"} {
+		for i, op := range operations {
+			if _, err := op(ctx, repo, ref); err == nil {
+				t.Errorf("operation %d accepted %q", i, ref)
+			}
+		}
+	}
+	if _, err := f.service.CreateBranch(ctx, repo, "bad-start", "--force", false); err == nil {
+		t.Error("create branch accepted a start-point option")
+	}
+	if _, err := f.service.CreateTag(ctx, repo, "bad-target", "--force", ""); err == nil {
+		t.Error("create tag accepted a target option")
+	}
+	if _, err := f.service.Reset(ctx, repo, head, "keep"); err == nil {
+		t.Error("reset accepted unrecognized mode")
+	}
+	if f.head(repo) != head || f.git(repo, "status", "--porcelain") != "" ||
+		f.git(repo, "for-each-ref", "--format=%(refname)") != "refs/heads/main" {
+		t.Fatal("invalid operations changed the repository")
+	}
+}
+
+type branchFixture struct {
+	t       *testing.T
+	runner  *gitexec.Runner
+	service *Service
+	events  <-chan model.Event
+}
+
+func newBranchFixture(t *testing.T) branchFixture {
+	t.Helper()
+	runner := gitexec.NewRunner(2)
+	bus := eventbus.New()
+	events, unsubscribe := bus.Subscribe(32)
+	t.Cleanup(unsubscribe)
+	return branchFixture{t, runner, NewService(runner, bus), events}
+}
+
+func (f branchFixture) git(repo string, args ...string) string {
+	f.t.Helper()
+	out, err := f.runner.Run(f.t.Context(), repo, args...)
+	if err != nil {
+		f.t.Fatalf("git %q: %v (%s)", args, err, out)
+	}
+	return strings.TrimSuffix(out, "\n")
+}
+
+func (f branchFixture) configure(repo string) {
+	f.t.Helper()
+	f.git(repo, "config", "user.name", "Grove Test")
+	f.git(repo, "config", "user.email", "grove@example.test")
+	f.git(repo, "config", "commit.gpgSign", "false")
+	f.git(repo, "config", "core.autocrlf", "false")
+	f.git(repo, "config", "rerere.enabled", "false")
+}
+
+func (f branchFixture) repo() string {
+	f.t.Helper()
+	repo := f.t.TempDir()
+	f.git(repo, "init", "--initial-branch=main", "--template=")
+	f.configure(repo)
+	f.commit(repo, "base.txt", "base")
+	return repo
+}
+
+func (f branchFixture) remotePair() (repo, upstream string) {
+	f.t.Helper()
+	upstream = f.repo()
+	bare := f.t.TempDir()
+	f.git(bare, "init", "--bare", "--initial-branch=main", "--template=")
+	f.git(upstream, "remote", "add", "origin", bare)
+	f.git(upstream, "push", "origin", "main")
+	repo = f.t.TempDir()
+	f.git(repo, "clone", "--template=", bare, ".")
+	f.configure(repo)
+	f.git(repo, "config", "pull.ff", "true")
+	return repo, upstream
+}
+
+func (f branchFixture) commit(repo, name, message string) string {
+	f.t.Helper()
+	f.write(repo, name, message)
+	f.git(repo, "add", "--", name)
+	f.git(repo, "commit", "-m", message)
+	return f.head(repo)
+}
+
+func (f branchFixture) write(repo, name, value string) {
+	f.t.Helper()
+	if err := os.WriteFile(filepath.Join(repo, name), []byte(value+"\n"), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f branchFixture) head(repo string) string {
+	f.t.Helper()
+	return f.git(repo, "rev-parse", "HEAD")
+}
+
+func (f branchFixture) parents(repo string) []string {
+	f.t.Helper()
+	return strings.Fields(f.git(repo, "log", "-1", "--format=%P"))
+}
+
+func (f branchFixture) assertState(repo string, kind model.RepoOperationKind, conflicts ...string) {
+	f.t.Helper()
+	state, err := f.service.OperationState(f.t.Context(), repo)
+	if err != nil || state.Kind != kind || state.InProgress != (kind != model.OpNone) ||
+		state.HasConflicts != (len(conflicts) > 0) || !slices.Equal(state.ConflictFiles, conflicts) {
+		f.t.Fatalf("operation state = %+v, err = %v, want %s with conflicts %v", state, err, kind, conflicts)
+	}
+}
+
+func (f branchFixture) takeEvent() model.Event {
+	f.t.Helper()
+	select {
+	case event := <-f.events:
+		return event
+	default:
+		f.t.Fatal("expected branch operation event")
+		return model.Event{}
+	}
+}
+
+func assertConflict(t *testing.T, result model.BranchOpResult, err error, name string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "unresolved conflicts") || !result.HasConflicts ||
+		!slices.Equal(result.ConflictFiles, []string{name}) {
+		t.Fatalf("conflict result = %+v, err = %v, want file %q", result, err, name)
+	}
+}

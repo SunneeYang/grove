@@ -1,0 +1,277 @@
+package gitexec
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"grove/internal/core/model"
+)
+
+func TestRunnerOutputAndGitError(t *testing.T) {
+	repo, git := newTestRepo(t)
+	runner := NewRunner(2)
+	payload := []byte(" spaces  \r\n\x00\xff")
+	hash, err := runner.RunWithStdin(t.Context(), repo, payload, "hash-object", "-w", "--stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := runner.RunBytes(t.Context(), repo, "cat-file", "blob", strings.TrimSpace(hash))
+	if err != nil || !bytes.Equal(blob, payload) {
+		t.Fatalf("blob = %q, err = %v", blob, err)
+	}
+
+	git("commit", "--allow-empty", "-m", "base")
+	output := git("log", "-1", "--format=%s")
+	lines, err := runner.RunLines(t.Context(), repo, "log", "-1", "--format=%s%n")
+	if output != "base\n" || err != nil || !slices.Equal(lines, []string{"base", ""}) {
+		t.Fatalf("stdout = %q, lines = %q, err = %v", output, lines, err)
+	}
+	args := []string{"rev-parse", "--verify", "refs/heads/missing"}
+	_, err = runner.Run(t.Context(), repo, args...)
+	var gitErr *GitError
+	if !errors.As(err, &gitErr) || gitErr.Dir != repo || gitErr.ExitCode <= 0 ||
+		!slices.Equal(gitErr.Cmd, append([]string{"git"}, args...)) || gitErr.Stderr == "" {
+		t.Fatalf("unexpected error: %#v", err)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("GitError did not preserve the exit error: %v", err)
+	}
+}
+
+func TestRunnerAugmentsFinderPath(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Finder PATH test runs on macOS")
+	}
+	t.Setenv("PATH", "")
+	runner := NewRunner(1)
+	version, err := runner.Run(t.Context(), t.TempDir(), "--version")
+	if err != nil || !strings.HasPrefix(version, "git version ") {
+		t.Fatalf("git version = %q, err = %v", version, err)
+	}
+	gotPath, err := runner.Run(t.Context(), t.TempDir(), "-c", "alias.grove-path=!printf '%s' \"$PATH\"", "grove-path")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range fallbackPath {
+		if !slices.Contains(filepath.SplitList(gotPath), dir) {
+			t.Errorf("PATH %q lacks %q", gotPath, dir)
+		}
+	}
+	if _, err := lookPath("git-lfs", augmentedPath("")); err != nil {
+		t.Skip("git-lfs is unavailable")
+	}
+	version, err = runner.RunLFS(t.Context(), t.TempDir(), "version")
+	if err != nil || !strings.HasPrefix(version, "git-lfs/") {
+		t.Fatalf("git-lfs version = %q, err = %v", version, err)
+	}
+}
+
+func TestRunnerUsesExplicitRepositoryDespiteInheritedGitContext(t *testing.T) {
+	repo, git := newTestRepo(t)
+	other, otherGit := newTestRepo(t)
+	git("commit", "--allow-empty", "-m", "selected")
+	otherGit("commit", "--allow-empty", "-m", "inherited")
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(other, ".git", "index"))
+	output, err := NewRunner(1).Run(t.Context(), repo, "log", "-1", "--format=%s")
+	if err != nil || output != "selected\n" {
+		t.Fatalf("explicit repository returned %q, %v", output, err)
+	}
+}
+
+func TestRunnerCancellationAndConcurrency(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake Git executable requires a POSIX shell")
+	}
+	bin := t.TempDir()
+	started := filepath.Join(bin, "started")
+	script := "#!/bin/sh\nif [ \"$1\" = hold ]; then\n  : > \"$2\"\n  exec sleep 30\nfi\nprintf 'ran\\n'\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	runner := NewRunner(1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	active := make(chan error, 1)
+	go func() {
+		_, err := runner.Run(ctx, bin, "hold", started)
+		active <- err
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first subprocess did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	queued, stop := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer stop()
+	if output, err := runner.Run(queued, bin, "probe"); !errors.Is(err, context.DeadlineExceeded) || output != "" {
+		t.Fatalf("queued command ran before slot was free: %q, %v", output, err)
+	}
+	cancel()
+	select {
+	case err := <-active:
+		var gitErr *GitError
+		if !errors.Is(err, context.Canceled) || !errors.As(err, &gitErr) {
+			t.Fatalf("running command returned %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("running command did not stop")
+	}
+	next, stopNext := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stopNext()
+	if output, err := runner.Run(next, bin, "probe"); err != nil || output != "ran\n" {
+		t.Fatalf("semaphore slot was not reusable: %q, %v", output, err)
+	}
+}
+
+func TestParseStatusPorcelainV2RealRepo(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses filenames with tabs and newlines")
+	}
+	repo, git := newTestRepo(t)
+	readStatus := func(args ...string) Status {
+		t.Helper()
+		output := git(append([]string{"-c", "core.quotePath=true", "status", "--porcelain=v2", "--branch"}, args...)...)
+		status, err := ParseStatusPorcelainV2([]byte(output))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return status
+	}
+	if got := readStatus("-z"); !reflect.DeepEqual(got, Status{Branch: "main"}) {
+		t.Fatalf("unborn repo status = %+v", got)
+	}
+
+	oldPath, newPath := "旧\tname.txt", "新\n name.txt"
+	writeTestFile(t, repo, oldPath, "rename me\n")
+	writeTestFile(t, repo, "both.txt", "base\n")
+	writeTestFile(t, repo, "deleted.txt", "delete me\n")
+	git("add", "--", ".")
+	git("commit", "-m", "base")
+	git("switch", "-c", "upstream")
+	git("commit", "--allow-empty", "-m", "upstream")
+	git("switch", "main")
+	git("commit", "--allow-empty", "-m", "local")
+	git("branch", "--set-upstream-to=upstream", "main")
+	head := strings.TrimSpace(git("rev-parse", "HEAD"))
+
+	git("mv", "--", oldPath, newPath)
+	writeTestFile(t, repo, newPath, "edited after rename\n")
+	writeTestFile(t, repo, "both.txt", "index\n")
+	git("add", "--", "both.txt")
+	writeTestFile(t, repo, "both.txt", "worktree\n")
+	if err := os.Remove(filepath.Join(repo, "deleted.txt")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, repo, " untracked \"quote\" ", "untracked\n")
+
+	want := Status{
+		Branch: "main", HeadSHA: head, Upstream: "upstream", Ahead: 1, Behind: 1,
+		StagedCount: 2, UnstagedCount: 3, UntrackedCount: 1,
+		Changes: []model.FileChange{
+			{Path: "both.txt", Status: "M", Staged: true},
+			{Path: "both.txt", Status: "M"},
+			{Path: "deleted.txt", Status: "D"},
+			{Path: newPath, OldPath: oldPath, Status: "R", Staged: true},
+			{Path: newPath, Status: "M"},
+			{Path: " untracked \"quote\" ", Status: "?"},
+		},
+	}
+	for _, args := range [][]string{nil, {"-z"}} {
+		got := readStatus(args...)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("status %v = %+v, want %+v", args, got, want)
+		}
+	}
+	git("switch", "--detach")
+	detached := readStatus("-z")
+	if !detached.Detached || detached.Branch != "" || detached.HeadSHA != head || detached.Upstream != "" {
+		t.Fatalf("detached status = %+v", detached)
+	}
+}
+
+func TestParseStatusPorcelainV2Conflict(t *testing.T) {
+	repo, git := newTestRepo(t)
+	writeTestFile(t, repo, "conflict.txt", "base\n")
+	git("add", "--", "conflict.txt")
+	git("commit", "-m", "base")
+	git("switch", "-c", "other")
+	writeTestFile(t, repo, "conflict.txt", "other\n")
+	git("commit", "-am", "other")
+	git("switch", "main")
+	writeTestFile(t, repo, "conflict.txt", "main\n")
+	git("commit", "-am", "main")
+	runner := NewRunner(1)
+	if _, err := runner.Run(t.Context(), repo, "merge", "other"); err == nil {
+		t.Fatal("expected a merge conflict")
+	}
+	got, err := ParseStatusPorcelainV2([]byte(git("status", "--porcelain=v2", "--branch", "-z")))
+	want := []model.FileChange{{Path: "conflict.txt", Status: "U"}}
+	if err != nil || got.StagedCount != 0 || got.UnstagedCount != 1 || !slices.Equal(got.Changes, want) {
+		t.Fatalf("conflict status = %+v, err = %v", got, err)
+	}
+}
+
+func TestParseStatusPorcelainV2InvalidOutput(t *testing.T) {
+	for _, input := range []string{
+		"# branch.ab x1 -1\n",
+		"1 M. N...\n",
+		"2 R. N... 100644 100644 100644 abc abc R100 new\x00",
+		"? \"unterminated\n",
+		"? \n",
+	} {
+		if _, err := ParseStatusPorcelainV2([]byte(input)); err == nil {
+			t.Errorf("accepted %q", input)
+		}
+	}
+	got, err := ParseStatusPorcelainV2([]byte("# unknown field\n# branch.ab +? -?\n! ignored.txt\n"))
+	if err != nil || !reflect.DeepEqual(got, Status{}) {
+		t.Fatalf("unknown header or ignored path changed status: %+v, %v", got, err)
+	}
+}
+
+func newTestRepo(t *testing.T) (string, func(...string) string) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	dir := t.TempDir()
+	runner := NewRunner(2)
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := runner.Run(t.Context(), dir, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return out
+	}
+	git("init", "--initial-branch=main")
+	git("config", "user.name", "Grove Test")
+	git("config", "user.email", "grove@example.invalid")
+	git("config", "status.renames", "true")
+	return dir, git
+}
+
+func writeTestFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}

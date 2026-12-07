@@ -1,0 +1,124 @@
+package history
+
+import (
+	"strings"
+
+	"grove/internal/core/model"
+)
+
+// BuildGraph lays out commits in descendants-first order and replaces their graph rows.
+// Call it again with the combined slice when appending pages.
+func BuildGraph(commits []model.CommitItem, headSHA string) (maxLanes int) {
+	const laneColorCount = 8
+	type lane struct {
+		parent string
+		color  int
+	}
+	var lanes []lane
+	nextColor := 0
+	byParent := make(map[string]int)
+	for i := range commits {
+		commit := &commits[i]
+		row := &model.CommitGraphRow{Lane: -1, IsMerge: len(commit.Parents) > 1}
+		row.IsHead = headSHA != "" && commit.Hash == headSHA
+		for _, ref := range commit.Refs {
+			row.IsHead = row.IsHead || ref == "HEAD" || strings.HasPrefix(ref, "HEAD -> ")
+		}
+
+		clear(byParent)
+		var usedColors [laneColorCount]bool
+		for column, active := range lanes {
+			if active.parent == "" {
+				continue
+			}
+			if active.parent != commit.Hash {
+				usedColors[active.color] = true
+				if _, exists := byParent[active.parent]; !exists {
+					byParent[active.parent] = column
+				}
+				row.Passing = append(row.Passing, model.GraphEdge{FromLane: column, ToLane: column, Color: active.color})
+				continue
+			}
+			duplicate := row.Lane >= 0
+			if !duplicate {
+				row.Lane, row.Color = column, active.color
+				usedColors[active.color] = true
+			} else {
+				lanes[column] = lane{}
+			}
+			row.Incoming = append(row.Incoming, model.GraphEdge{
+				FromLane: column, ToLane: row.Lane, Color: active.color, IsMerge: duplicate,
+			})
+		}
+
+		free := 0
+		allocate := func(parent string) int {
+			for free < len(lanes) && lanes[free].parent != "" {
+				free++
+			}
+			for range laneColorCount {
+				if !usedColors[nextColor%laneColorCount] {
+					break
+				}
+				nextColor++
+			}
+			if usedColors[nextColor%laneColorCount] {
+				// Once the palette is full, keep neighboring rails distinct.
+				var adjacent [laneColorCount]bool
+				if free > 0 && lanes[free-1].parent != "" {
+					adjacent[lanes[free-1].color] = true
+				}
+				for _, active := range lanes[free:] {
+					if active.parent != "" {
+						adjacent[active.color] = true
+						break
+					}
+				}
+				for adjacent[nextColor%laneColorCount] {
+					nextColor++
+				}
+			}
+			active := lane{parent: parent, color: nextColor % laneColorCount}
+			usedColors[active.color] = true
+			nextColor++
+			if free == len(lanes) {
+				lanes = append(lanes, active)
+			} else {
+				lanes[free] = active
+			}
+			return free
+		}
+		if row.Lane < 0 {
+			row.Lane = allocate(commit.Hash)
+			row.Color = lanes[row.Lane].color
+		}
+		if len(commit.Parents) == 0 {
+			lanes[row.Lane] = lane{}
+		} else {
+			primary := commit.Parents[0]
+			lanes[row.Lane].parent = primary
+			if column, exists := byParent[primary]; !exists || row.Lane < column {
+				byParent[primary] = row.Lane
+			}
+			row.Outgoing = append(row.Outgoing, model.GraphEdge{FromLane: row.Lane, ToLane: row.Lane, Color: row.Color})
+			for _, parent := range commit.Parents[1:] {
+				column, exists := byParent[parent]
+				if !exists {
+					column = allocate(parent)
+					byParent[parent] = column
+				}
+				row.Outgoing = append(row.Outgoing, model.GraphEdge{
+					FromLane: row.Lane, ToLane: column, Color: lanes[column].color, IsMerge: true,
+				})
+			}
+		}
+
+		row.ActiveLanes = len(lanes)
+		maxLanes = max(maxLanes, row.ActiveLanes)
+		commit.Graph = row
+		for len(lanes) > 0 && lanes[len(lanes)-1].parent == "" {
+			lanes = lanes[:len(lanes)-1]
+		}
+	}
+	return maxLanes
+}
