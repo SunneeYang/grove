@@ -2,6 +2,8 @@ package views
 
 import (
 	"cmp"
+	"fmt"
+	"path/filepath"
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
@@ -46,9 +48,35 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		capPx = 320
 		force := ui.NewSignal(false)
 		render = func(p theme.Palette) { DeleteBranchModal(p, read, d, force, closeDialog, submit) }
+	case ActionCreateTag:
+		capPx = 360
+		name, note, push := ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal(false)
+		render = func(p theme.Palette) { CreateTagModal(p, read, d, name, note, push, closeDialog, submit) }
+	case ActionDeleteTag:
+		remote := ui.NewSignal(false)
+		render = func(p theme.Palette) { DeleteTagModal(p, read, d, remote, closeDialog, submit) }
+	case ActionGitFlowInit:
+		width, capPx = 440, 440
+		render = gitFlowInitModal(read, initial, closeDialog, submit)
+	case ActionGitFlowStart:
+		capPx = 320
+		render = gitFlowStartModal(read, d, closeDialog, submit)
+	case ActionGitFlowFinish:
+		width, capPx = 440, 420
+		render = gitFlowFinishModal(read, d, closeDialog, submit)
 	case ActionDropStash:
 		capPx = 320
 		render = func(p theme.Palette) { DropStashConfirm(p, read, d, closeDialog, submit) }
+	case ActionJumpWorktree, ActionStashSwitch, ActionCheckoutCommit:
+		switch d.Kind {
+		case ActionJumpWorktree:
+			capPx = 240
+		case ActionStashSwitch:
+			capPx = 260
+		case ActionCheckoutCommit:
+			capPx = 290
+		}
+		render = func(p theme.Palette) { checkoutDialog(p, read, act, d, closeDialog, submit) }
 	default:
 		prefill := ""
 		if d.Kind == ActionRenameBranch {
@@ -59,12 +87,96 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 	}
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
 		backdrop.Style(s.Padding(24), s.Background(func() s.Color { return palette().Backdrop }))
-		panel.Style(s.Width(width), s.MaxWidth(s.Fill), s.MaxHeight(func() s.Length { return s.Px(min(capPx, size.Get().Height-48)) }),
+		panel.Style(s.Width(width), s.MaxWidth(s.Fill), s.MaxHeight(func() s.Length { return s.Px(min(capPx, max(280, size.Get().Height-48))) }),
 			s.Background(func() s.Color { return palette().BgElevated }), s.Radius(12), s.BorderWidth(1),
 			s.BorderColor(func() s.Color { return palette().BorderStrong }), s.Shadow(modalShadow), s.Overflow(s.Clip))
 		ui.Column().Style(s.Width(s.Fill), s.MaxHeight(s.Fill), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
 			ui.Dynamic(func() { render(palette()) })
 		})
+	})
+}
+
+func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d ActionDialog, closeDialog func(), submit func(ActionInput)) {
+	vm := read()
+	blocked := actionsBlocked(vm)
+	label := d.Target.Name
+	if label == "" {
+		if tag, ok := strings.CutPrefix(d.Base, "refs/tags/"); ok {
+			label = tag
+		} else {
+			label = shortHash(d.Base, 7)
+		}
+	}
+	dirty := len(vm.Changes) > 0 || checkedOutDirty(*vm)
+	if d.Kind == ActionJumpWorktree {
+		actionHeader(p, "Branch Already Checked Out", "", closeDialog)
+		actionBody(p, read, func() {
+			if d.Target.IsRemote {
+				_, label, _ = strings.Cut(label, "/")
+			}
+			ui.Text(fmt.Sprintf("Branch '%s' is currently open in worktree '%s'.", label, filepath.Base(d.WorktreePath))).
+				Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
+			Badge(p, d.WorktreePath, p.TextSecondary, p.BgPane, s.MaxWidth(360), s.Ellipsis("…")).Tooltip(d.WorktreePath)
+		})
+		actionFooter(p, closeDialog, func() {
+			ActionButton(p, "Jump to Worktree", BtnPrimary, blocked || act.SelectWorktree == nil, func() {
+				act.SelectWorktree(vm.SelectedRepoPath, d.WorktreePath)
+				closeDialog()
+			})
+		})
+		return
+	}
+	if d.Kind == ActionStashSwitch {
+		actionHeader(p, "Uncommitted Changes", "", closeDialog)
+		actionBody(p, read, func() {
+			message := fmt.Sprintf("Uncommitted changes conflict with '%s'. Stash them, including untracked files, before switching?", label)
+			if n := len(vm.Changes); n > 0 {
+				current := cmp.Or(checkedOutBranch(*vm), "HEAD")
+				message = fmt.Sprintf("You have %d uncommitted change(s) on '%s'. Stash them, including untracked files, before switching to '%s'?", n, current, label)
+			}
+			actionCallout(p, message, p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText)
+		})
+		actionFooter(p, closeDialog, func() {
+			ActionButton(p, "Stash & Switch", BtnPrimary, blocked, func() { submit(ActionInput{}) })
+		})
+		return
+	}
+	title := "Checkout Commit"
+	if strings.HasPrefix(d.Base, "refs/tags/") {
+		title = "Checkout Tag '" + label + "'"
+	}
+	actionHeader(p, title, label, closeDialog)
+	actionBody(p, read, func() {
+		commit := d.Commit
+		if vm.ActionDialog != nil {
+			commit = vm.ActionDialog.Commit
+		}
+		ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(4), s.Radius(6), s.Background(p.BgPane),
+			s.BorderWidth(1), s.BorderColor(p.BorderHairline)).Children(func() {
+			telemetryNum(p, cmp.Or(commitShortHash(commit), label), p.Accent)
+			ui.Text(commit.Subject).Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+			if commit.Author != "" {
+				ui.Text(commit.Author+" · "+fullHistoryDate(commit.Date)).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
+			}
+		})
+		ui.Text("Checking out a commit puts this repository in a detached HEAD state.").
+			Style(s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
+		if dirty {
+			message := "Working tree has uncommitted changes — commit or stash first."
+			if n := len(vm.Changes); n > 0 {
+				message = fmt.Sprintf("Working tree has %d uncommitted changes — commit or stash first.", n)
+			}
+			actionCallout(p, message, p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText)
+		}
+	})
+	actionFooter(p, closeDialog, func() {
+		compact := p
+		compact.FontBodySm = min(p.FontBodySm, 13)
+		ActionButton(compact, "New Branch Here…", BtnSecondary, blocked || act.OpenActionDialog == nil, func() {
+			act.OpenActionDialog(ActionDialog{Kind: ActionNewBranch, Base: d.Base})
+		}).Style(s.Padding(0, 5))
+		ActionButton(compact, "Checkout (Detached HEAD)", BtnPrimary, blocked || dirty, func() { submit(ActionInput{}) }).
+			Style(s.Padding(0, 5))
 	})
 }
 
@@ -220,8 +332,6 @@ func QuickInputModal(p theme.Palette, read func() *ViewModel, d ActionDialog, va
 		checkLabel = "Checkout new branch"
 	case ActionRenameBranch:
 		title, context, placeholder, label = "Rename Branch", "current: "+d.Target.Name, "New branch name", "Rename"
-	case ActionCreateTag:
-		title, context, placeholder, label = "Create Tag", "at "+actionRefLabel(d), "v1.0.0", "Create Tag"
 	case ActionSaveStash:
 		title, placeholder, label = "Save Stash", "Stash message (optional)", "Stash"
 		checkLabel = "Include untracked files (-u)"
@@ -251,11 +361,77 @@ func QuickInputModal(p theme.Palette, read func() *ViewModel, d ActionDialog, va
 	})
 }
 
+func sheetFieldLabel(p theme.Palette, label string) ui.Element {
+	return ui.Text(label).Style(s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(p.TextSecondary))
+}
+
+func sheetInputStyle(p theme.Palette) s.Attr {
+	return s.Of(s.Height(p.SearchHeight+4), s.MinWidth(0), s.Padding(0, 8), s.Background(p.BgInput),
+		s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Radius(6), s.FontSize(p.FontBodySm))
+}
+
+func sheetTextAreaStyle(p theme.Palette) s.Attr {
+	return s.Of(s.Width(s.Fill), s.MinHeight(0), s.Padding(6, 8), s.Background(p.BgInput),
+		s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Radius(6), s.FontSize(p.FontBodySm))
+}
+
+func CreateTagModal(p theme.Palette, read func() *ViewModel, d ActionDialog, name, note *ui.Signal[string], push *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
+	canSubmit := func() bool { return !actionsBlocked(read()) && strings.TrimSpace(name.Get()) != "" }
+	send := func() {
+		if canSubmit() {
+			submit(ActionInput{Text: name.Get(), SecondaryText: note.Get(), Option: push.Get()})
+		}
+	}
+	actionHeader(p, "Create Tag", "at "+cmp.Or(actionRefLabel(d), "HEAD"), closeDialog)
+	actionBody(p, read, func() {
+		sheetFieldLabel(p, "Tag name")
+		ui.TextInput(name).Placeholder("v1.0.0").OnSubmit(send).AutoFocus().Label("Tag name").
+			Style(s.Width(s.Fill), sheetInputStyle(p))
+		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+			sheetFieldLabel(p, "Annotation message (optional)").Style(s.Grow(1), s.MinWidth(0))
+			ui.Dynamic(func() {
+				if strings.TrimSpace(note.Get()) == "" {
+					Badge(p, "Lightweight", p.TextMuted, p.BgControl)
+				} else {
+					Badge(p, "Annotated (-a)", p.TagBadge, p.TagBadgeBg)
+				}
+			})
+		})
+		ui.TextArea(note).Lines(2, 4).Placeholder("Leave empty for lightweight tag, or enter annotation…").
+			Label("Annotation message").Style(sheetTextAreaStyle(p))
+		ui.Checkbox(push, "Push tag to "+cmp.Or(read().DefaultRemote, "origin")).Style(s.FontSize(p.FontBodySm))
+	})
+	actionFooter(p, closeDialog, func() {
+		label := "Create Tag"
+		if push.Get() {
+			label = "Create & Push"
+		}
+		ActionButton(p, label, BtnPrimary, !canSubmit(), send)
+	})
+}
+
+func DeleteTagModal(p theme.Palette, read func() *ViewModel, d ActionDialog, remote *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
+	remoteName := cmp.Or(read().DefaultRemote, "origin")
+	actionHeader(p, "Delete Tag '"+d.Tag.Name+"'", "", closeDialog)
+	actionBody(p, read, func() {
+		ui.Text("Delete local tag '"+d.Tag.Name+"' from this repository (git tag -d).").
+			Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextSecondary))
+		ui.Checkbox(remote, "Also delete from "+remoteName).Style(s.FontSize(p.FontBodySm))
+		ui.Show(remote.Get, func() {
+			actionCallout(p, "Deleting a remote tag updates "+remoteName+" immediately and affects collaborators.",
+				p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText)
+		})
+	})
+	actionFooter(p, closeDialog, func() {
+		ActionButton(p, "Delete Tag", BtnDanger, actionsBlocked(read()), func() { submit(ActionInput{Option: remote.Get()}) })
+	})
+}
+
 func actionRefLabel(d ActionDialog) string {
 	if d.Commit.Hash != "" {
 		return commitShortHash(d.Commit)
 	}
-	return strings.TrimPrefix(strings.TrimPrefix(d.Base, "refs/heads/"), "refs/remotes/")
+	return strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(d.Base, "refs/heads/"), "refs/remotes/"), "refs/tags/")
 }
 
 func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, force *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {

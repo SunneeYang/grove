@@ -15,7 +15,7 @@ import (
 func (c *Controller) scanRepoOperations(repos []model.RepoSummary) map[string]model.RepoOperationKind {
 	kinds := make([]model.RepoOperationKind, len(repos))
 	var readers errgroup.Group
-	readers.SetLimit(max(1, c.cfg.ScanConcurrency))
+	readers.SetLimit(max(1, c.services.Load().scanConcurrency))
 	for i, repo := range repos {
 		if repo.Path == "" || c.ctx.Err() != nil {
 			continue
@@ -57,11 +57,12 @@ func (c *Controller) loadBranchStateLocked() {
 		operation, progress, operationErr := c.branch.OperationStateWithProgress(ctx, target)
 		branches, branchErr := c.branch.ListBranches(ctx, target)
 		tags, tagsErr := c.branch.ListTags(ctx, target, math.MaxInt32)
-		stashes, stashErr := c.stash.List(ctx, target)
+		stashes, stashErr := c.services.Load().stash.List(ctx, target)
 		return branchState{branches, tags, stashes, stashErr, operation, progress}, errors.Join(operationErr, branchErr, tagsErr, stashErr)
 	}, func(state branchState, err error) {
 		c.vm.BranchesLoading = false
 		c.vm.Branches, c.vm.Tags, c.vm.OperationState = state.branches, state.tags, state.operation
+		c.highlightCurrentBranchLocked()
 		if state.stashErr == nil {
 			c.vm.Stashes = state.stashes
 			if selected := c.vm.SelectedStash; selected != nil {
@@ -69,7 +70,7 @@ func (c *Controller) loadBranchStateLocked() {
 					c.vm.SelectedStash = &item
 					c.loadStashFilesLocked()
 				} else {
-					c.closeStashLocked()
+					c.finishStashPreviewLocked()
 				}
 			}
 		}
@@ -83,39 +84,18 @@ func (c *Controller) loadBranchStateLocked() {
 	})
 }
 
-func validBranchAction(action string) bool {
-	switch action {
-	case "switch", "ff", "merge", "rebase":
-		return true
+func (c *Controller) highlightCurrentBranchLocked() {
+	vm := &c.vm
+	if vm.HighlightedRef != "" || vm.SelectedCommitHash != "" || vm.MiddleTab != views.TabHistory || vm.CompareCommitHash != "" ||
+		vm.SelectedStash != nil || c.refRequest.cancel != nil {
+		return
 	}
-	return false
-}
-
-func (c *Controller) openBranchModal(action string) {
-	c.update(func() bool {
-		if c.vm.SelectedWorktreePath == "" || !validBranchAction(action) {
-			return false
+	for _, b := range vm.Branches {
+		if b.IsCurrent {
+			vm.HighlightedRef = b.FullRef
+			return
 		}
-		c.branchModalID++
-		c.vm.BranchModalOpen, c.vm.BranchModalAction = true, action
-		c.vm.BranchModalNoFF, c.vm.BranchModalError = false, ""
-		return true
-	})
-}
-
-func (c *Controller) closeBranchModalLocked() {
-	c.branchModalID++
-	c.vm.BranchModalOpen, c.vm.BranchModalError = false, ""
-}
-
-func (c *Controller) setBranchModalAction(action string) {
-	c.update(func() bool {
-		if !validBranchAction(action) || c.vm.SyncRunning || action == c.vm.BranchModalAction {
-			return false
-		}
-		c.vm.BranchModalAction, c.vm.BranchModalError = action, ""
-		return true
-	})
+	}
 }
 
 // A sidebar command resolves its own repository under the state lock.
@@ -143,7 +123,7 @@ func (c *Controller) fetchRepo(path string) {
 		repo := c.vm.SelectedRepoPath
 		c.vm.SyncRunning = true
 		c.writeLocked(repo, "Fetching remotes…", func(ctx context.Context) error {
-			result, err := c.workspace.BatchFetch(ctx, []string{repo})
+			result, err := c.services.Load().workspace.BatchFetch(ctx, []string{repo})
 			if err == nil && result.Items[0].Error != "" {
 				err = errors.New(result.Items[0].Error)
 			}
@@ -159,58 +139,56 @@ func (c *Controller) fetchRepo(path string) {
 }
 
 func (c *Controller) pullRepo(path string, strategy model.PullStrategy) {
-	c.runBranch(path, "Pulling…", "", "Pulled current branch.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
+	c.runBranch(path, "Pulling…", "Pulled current branch.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
 		return c.branch.Pull(ctx, target, strategy)
 	})
 }
 
-func (c *Controller) switchBranch(ref string) {
-	c.runBranch("", "Switching branch…", "switch", "Switched branch.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
-		return c.branch.Switch(ctx, target, ref)
+func (c *Controller) pushTag(name string) {
+	c.runBranch("", "Pushing tag…", "Pushed tag '"+name+"'.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
+		return c.branch.PushTag(ctx, target, name)
 	})
 }
 
+func (c *Controller) pushAllTags() {
+	c.runBranch("", "Pushing tags…", "Pushed all tags.", false, c.branch.PushAllTags)
+}
+
 func (c *Controller) fastForwardBranch(ref string) {
-	action := "ff"
-	if ref == "" {
-		action = ""
-	}
-	c.runBranch("", "Fast-forwarding…", action, "Fast-forward complete.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
+	c.runBranch("", "Fast-forwarding…", "Fast-forward complete.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
 		return c.branch.FastForward(ctx, target, ref)
 	})
 }
 
 func (c *Controller) mergeBranch(ref string, noFF bool) {
-	c.runBranch("", "Merging branch…", "merge", "Merge complete.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
+	c.runBranch("", "Merging branch…", "Merge complete.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
 		return c.branch.Merge(ctx, target, ref, noFF)
 	})
 }
 
 func (c *Controller) rebaseBranch(ref string) {
-	c.runBranch("", "Rebasing branch…", "rebase", "Rebase complete.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
+	c.runBranch("", "Rebasing branch…", "Rebase complete.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
 		return c.branch.Rebase(ctx, target, ref)
 	})
 }
 
 func (c *Controller) continueOperation() {
-	c.runBranch("", "Continuing operation…", "", "Operation continued.", true, c.branch.ContinueOperation)
+	c.runBranch("", "Continuing operation…", "Operation continued.", true, c.branch.ContinueOperation)
 }
 
 func (c *Controller) abortOperation() {
-	c.runBranch("", "Aborting operation…", "", "Operation aborted.", true, func(ctx context.Context, target string) (model.BranchOpResult, error) {
+	c.runBranch("", "Aborting operation…", "Operation aborted.", true, func(ctx context.Context, target string) (model.BranchOpResult, error) {
 		return model.BranchOpResult{}, c.branch.AbortOperation(ctx, target)
 	})
 }
 
-func (c *Controller) runBranch(path, message, modalAction, success string, inProgress bool, work func(context.Context, string) (model.BranchOpResult, error)) {
+func (c *Controller) runBranch(path, message, success string, inProgress bool, work func(context.Context, string) (model.BranchOpResult, error)) {
 	c.update(func() bool {
 		if !c.prepareSyncTargetLocked(path) || (!c.vm.BranchesLoading && c.vm.OperationState.InProgress != inProgress) {
 			return false
 		}
 		target := c.vm.SelectedWorktreePath
-		modalID := c.branchModalID
-		fromModal := modalAction != "" && c.vm.BranchModalOpen && c.vm.BranchModalAction == modalAction
-		c.vm.SyncRunning, c.vm.BranchModalError = true, ""
+		c.vm.SyncRunning = true
 		c.writeLocked(target, message, func(ctx context.Context) error {
 			state, err := c.branch.OperationState(ctx, target)
 			if err != nil {
@@ -229,13 +207,7 @@ func (c *Controller) runBranch(path, message, modalAction, success string, inPro
 			if err == nil {
 				c.toastLocked(views.ToastSuccess, success)
 			}
-			if fromModal && c.branchModalID == modalID {
-				if err == nil {
-					c.closeBranchModalLocked()
-				} else {
-					c.vm.BranchModalError = err.Error()
-				}
-			}
+
 		})
 		return true
 	})

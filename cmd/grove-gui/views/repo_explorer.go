@@ -14,38 +14,23 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func explorerHeader(p theme.Palette, vm *ViewModel, open bool, toggle func()) {
-	name, branch := "Active Repo Explorer", ""
-	if vm.SelectedRepo != nil {
-		name, branch = vm.SelectedRepo.Name, vm.SelectedRepo.Branch
-		if vm.SelectedWorktree != nil {
-			branch = vm.SelectedWorktree.Branch
-			if branch == "" && vm.SelectedWorktree.HeadSHA != "" {
-				branch = shortDetached(vm.SelectedWorktree.HeadSHA)
-			}
-		}
-	}
-	label := "Expand Active Repo Explorer"
-	if open {
-		label = "Collapse Active Repo Explorer"
-	}
-	ui.ButtonBase().Label(label).Tooltip(label).Expanded(open).OnClick(toggle).
-		Style(s.Width(s.Fill), s.Height(p.SearchHeight+2), s.NoShrink(true), s.Padding(0, 10), s.Gap(5), s.Align(s.Center),
-			s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgHover))).
-		Children(func() {
-			disclosureText(p, open)
-			ui.Text(name).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
-				s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
-			if branch != "" {
-				Badge(p, branch, p.TextMuted, p.BgControl, s.MaxWidth(102), s.Ellipsis("…")).Tooltip(branch)
-			}
-		})
-}
-
-func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Actions, togglePanel func()) {
+func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
+	query := splits.refQuery
 	draggingRef, dragOverRef := ui.NewSignal(""), ui.NewSignal("")
-	ui.Column().Style(append(paneStyle, s.Overflow(s.Clip))...).Children(func() {
-		ui.Dynamic(func() { explorerHeader(palette(), read(), true, togglePanel) })
+	ui.Column().Style(append(paneStyle, s.Background(func() s.Color { return palette().BgPane }), s.Overflow(s.Clip))...).Children(func() {
+		ui.Dynamic(func() {
+			p := palette()
+			repoNavigatorHeader(p, read, act)
+			HairlineH(p)
+			explorerNavigation(p, read(), act)
+			HairlineH(p).Style(s.Margin(4, 8))
+		})
+		ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(2, 8, 4, 8)).Children(func() {
+			ui.SearchField(query).Placeholder("Filter refs… (⌘B)").Label("Filter branches and tags").
+				FocusBind(splits.focusTarget, searchFocus{focusRefs, visible}).
+				Style(s.Width(s.Fill), s.MinWidth(0), s.Height(func() s.Length { return s.Px(palette().SearchHeight) }), s.Padding(0, 24, 0, 26),
+					s.FontSize(func() float32 { return palette().FontCaption }), s.Radius(6), s.Background(func() s.Color { return palette().BgInput }))
+		})
 		ui.DynamicOn(func() string { return read().SelectedWorktreePath }, func(path string) {
 			if path == "" {
 				ui.Dynamic(func() {
@@ -54,24 +39,19 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 				})
 				return
 			}
-			ui.Dynamic(func() { explorerNavigation(palette(), read(), act) })
-			query := ui.NewSignal("")
-			collapsed := ui.NewSignalFunc(map[string]bool{}, maps.Equal)
-			showTags := ui.NewSignal(false)
-			ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(6, 8, 4, 8)).Children(func() {
-				ui.SearchField(query).Placeholder("Filter branches, tags…").Label("Filter branches and tags").
-					Style(s.Width(s.Fill), s.MinWidth(0), s.Height(func() s.Length { return s.Px(palette().SearchHeight) }), s.Padding(0, 24, 0, 26),
-						s.FontSize(func() float32 { return palette().FontCaption }), s.Radius(6), s.Background(func() s.Color { return palette().BgInput }))
-			})
-
+			collapsed, showTags := splits.refSections, splits.allTags
 			list := ui.List(func() []explorerEntry {
 				return explorerRows(read(), strings.ToLower(strings.TrimSpace(query.Get())), collapsed.Get(), showTags.Get())
 			}, func(row explorerEntry) string { return row.id }, func(row explorerEntry, _ ui.ListRow) {
+				if row.branch.FullRef != "" || row.tag.Name != "" {
+					explorerRef(palette, read, row, act, draggingRef, dragOverRef)
+					return
+				}
 				ui.Dynamic(func() {
-					p, vm := palette(), read()
+					p := palette()
 					switch {
 					case row.section:
-						explorerSection(p, row, func() {
+						explorerSection(p, row, read, act, func() {
 							next := maps.Clone(collapsed.Get())
 							next[row.id] = row.open
 							collapsed.Set(next)
@@ -79,15 +59,116 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 					case row.id == "show-tags":
 						explorerMoreTags(p, row, func() { showTags.Set(true) })
 					case row.stash.Ref != "":
-						explorerStash(p, vm, row.stash, act)
-					default:
-						explorerRef(p, vm, row, act, draggingRef, dragOverRef)
+						explorerStash(p, read(), row.stash, act)
 					}
 				})
 			}).RowHeight(ui.Untrack(palette).ExplorerRowHeight).Overscan(8).Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0), s.Padding(0, 0, 6, 0))
 			ui.Watch(func() float32 { return palette().ExplorerRowHeight }, func(h, _ float32) { list.RowHeight(h) })
+			rememberListScroll(list, &splits.refsScroll, path)
 		})
 	})
+}
+
+func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions) {
+	vm := read()
+	title, tip, titleColor := "No repository", "", p.TextMuted
+	if repo := vm.SelectedRepo; repo != nil {
+		title, tip, titleColor = repo.Name, repo.Name, p.TextPrimary
+		if repo.Group != "" {
+			tip = repo.Group + " / " + title
+		}
+	}
+	ui.Row().Style(s.Width(s.Fill), s.Height(max(28, min(p.SearchHeight+4, 34))), s.Padding(0, 8), s.Gap(4),
+		s.Align(s.Center), s.NoShrink(true)).Children(func() {
+		ui.Text(title).Tooltip(tip).Style(s.Grow(1), s.MinWidth(0), s.FontSize(min(p.FontBodySm, 14)), s.FontWeight(s.Semibold),
+			s.TextColor(titleColor), s.SingleLine(true), s.Ellipsis("…"))
+		if vm.LFSStatus.Enabled {
+			repoLFSPill(p, vm.LFSStatus.PointerCount, act)
+		}
+		cfg := vm.GitFlow
+		pillFont, flowPadding := min(p.FontCaption, 13), float32(6)
+		if vm.LFSStatus.Enabled {
+			pillFont, flowPadding = min(pillFont, 11), 4
+		}
+		fg, bg, border := p.TextSecondary, s.Transparent, s.Transparent
+		if cfg.Initialized {
+			bg, border = p.BgControl, p.BorderHairline
+			if _, _, ok := matchGitFlowBranch(cfg, checkedOutBranch(*vm)); ok {
+				fg, bg = p.Accent, p.AccentSubtle
+			}
+		}
+		ui.ButtonBase().Label("Flow ▾").Disabled(vm.SelectedWorktreePath == "").
+			Style(s.Height(22), s.Padding(0, flowPadding), s.Gap(3), s.Align(s.Center), s.Radius(5), s.NoShrink(true),
+				s.Background(bg), s.BorderWidth(1), s.BorderColor(border), s.Hover(s.Background(p.BgHover)), s.Cursor(s.CursorPointer)).
+			PopoverMenuButton(func(menu *ui.Menu) { repoFlowMenu(menu, read(), act) }, toolbarMenu(p)).
+			Children(func() {
+				if cfg.Initialized {
+					ui.Box().Style(s.Width(5), s.Height(5), s.NoShrink(true), s.Radius(3), s.Background(p.Accent))
+				}
+				ui.Text("Flow ▾").Style(s.FontSize(pillFont), s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true))
+			})
+	})
+}
+
+func repoLFSPill(p theme.Palette, count int, act Actions) {
+	fg, bg, border := p.Accent, p.AccentSubtle, p.Accent.Alpha(.28)
+	tip := "Git LFS active — click to manage tracked patterns & files"
+	if count > 0 {
+		fg, bg, border = p.TextPrimary, p.HealthWarn.Alpha(.12), p.HealthWarn.Alpha(.32)
+		tip = fmt.Sprintf("Git LFS — %d undownloaded pointer(s) · Click to pull or manage", count)
+	}
+	ui.ButtonBase().Label("LFS").Tooltip(tip).Disabled(act.OpenLFSModal == nil).OnClick(func() { safeCall(act.OpenLFSModal) }).
+		Style(s.Height(22), s.MaxWidth(62), s.Padding(0, 3), s.Gap(2), s.Align(s.Center), s.Radius(5), s.NoShrink(true), s.Cursor(s.CursorPointer),
+			s.Background(bg), s.BorderWidth(1), s.BorderColor(border), s.Hover(s.Background(p.BgHover)),
+			s.Font(theme.FontMono), s.FontSize(min(p.FontCaption, 11)), s.FontFeatures("tnum")).
+		Children(func() {
+			ui.Text("LFS").Style(s.TextColor(fg), s.NoShrink(true))
+			if count > 0 {
+				ui.Text(fmt.Sprintf("○%d", count)).Style(s.TextColor(p.HealthWarn), s.FontWeight(s.Semibold),
+					s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
+			}
+		})
+}
+
+func repoFlowMenu(menu *ui.Menu, vm *ViewModel, act Actions) {
+	cfg := vm.GitFlow
+	blocked := actionsBlocked(vm) || vm.GitFlowLoading || act.OpenActionDialog == nil
+	if !cfg.Initialized {
+		menu.Item("Initialize Git Flow…").Disabled(blocked).
+			OnClick(func() { act.OpenActionDialog(ActionDialog{Kind: ActionGitFlowInit}) })
+	} else {
+		for _, kind := range []model.GitFlowKind{model.FlowFeature, model.FlowRelease, model.FlowHotfix} {
+			label, _, prefix, _ := gitFlowBranchInfo(cfg, kind)
+			menu.Item("Start " + label + "…").Trailing(prefix).Disabled(blocked).
+				OnClick(func() { act.OpenActionDialog(ActionDialog{Kind: ActionGitFlowStart, FlowKind: kind}) })
+		}
+		menu.Separator()
+		current := checkedOutBranch(*vm)
+		if kind, short, ok := matchGitFlowBranch(cfg, current); ok {
+			flowFinishMenuItem(menu, cfg, model.BranchInfo{Name: current, FullRef: "refs/heads/" + current, IsCurrent: true}, kind, short, "", blocked, act)
+		} else {
+			menu.Item("Finish Current Branch…").Disabled(true).Subtitle("Checkout a feature, release, or hotfix branch")
+		}
+		menu.Separator()
+		menu.Item("Configure Git Flow…").Disabled(blocked).
+			OnClick(func() { act.OpenActionDialog(ActionDialog{Kind: ActionGitFlowInit}) })
+	}
+	if !vm.LFSStatus.Enabled {
+		menu.Separator()
+		menu.Item("Git LFS…").Subtitle("Not enabled · Track or Install").Disabled(vm.SelectedWorktreePath == "" || act.OpenLFSModal == nil).
+			OnClick(func() { safeCall(act.OpenLFSModal) })
+	}
+}
+
+func flowFinishMenuItem(menu *ui.Menu, cfg model.GitFlowConfig, branch model.BranchInfo, kind model.GitFlowKind, short, held string, blocked bool, act Actions) {
+	label, _, _, _ := gitFlowBranchInfo(cfg, kind)
+	item := menu.Item("Finish " + label + " '" + short + "'…").Disabled(blocked || held != "" || act.OpenActionDialog == nil).
+		OnClick(func() {
+			act.OpenActionDialog(ActionDialog{Kind: ActionGitFlowFinish, Target: branch, FlowKind: kind, FlowName: short})
+		})
+	if held != "" {
+		item.Tooltip("Checked out in " + held)
+	}
 }
 
 func explorerNavigation(p theme.Palette, vm *ViewModel, act Actions) {
@@ -97,7 +178,6 @@ func explorerNavigation(p theme.Palette, vm *ViewModel, act Actions) {
 	}{
 		{TabChanges, "Local Changes", "≡"},
 		{TabHistory, "All Commits", "●"},
-		{TabBranch, "Branch Review", "⑂"},
 	} {
 		active := item.tab == vm.MiddleTab && vm.SelectedStash == nil
 		bg, fg, weight := s.Transparent, p.TextSecondary, s.Medium
@@ -107,9 +187,7 @@ func explorerNavigation(p theme.Palette, vm *ViewModel, act Actions) {
 			hover = bg
 		}
 		ui.ButtonBase().AccessSelected(active).OnClick(func() {
-			if item.tab == TabHistory && act.SetHistoryBranch != nil {
-				act.SetHistoryBranch("")
-			} else if act.SetMiddleTab != nil {
+			if act.SetMiddleTab != nil {
 				act.SetMiddleTab(item.tab)
 			}
 		}).Style(s.Height(p.FileRowHeight), s.NoShrink(true), s.Margin(0, 4), s.Padding(0, 8), s.Radius(5), s.Gap(6),
@@ -125,10 +203,7 @@ func explorerNavigation(p theme.Palette, vm *ViewModel, act Actions) {
 				if item.tab == TabChanges && len(vm.Changes) > 0 {
 					Badge(p, fmt.Sprint(len(vm.Changes)), p.Modified, p.Modified.Alpha(.14), s.NoShrink(true))
 				}
-				if item.tab == TabBranch && vm.BranchBase != "" {
-					ui.Text("vs "+vm.BranchBase).Style(s.MaxWidth(75), s.TextColor(p.TextMuted), s.FontSize(p.FontCaption),
-						s.SingleLine(true), s.Ellipsis("…"))
-				}
+
 			})
 	}
 }
@@ -140,6 +215,7 @@ type explorerEntry struct {
 	count, depth  int
 	current       bool
 	branch        model.BranchInfo
+	tag           model.TagInfo
 	stash         model.StashItem
 }
 
@@ -202,7 +278,7 @@ func explorerRows(vm *ViewModel, query string, collapsed map[string]bool, showTa
 			limit = min(50, limit)
 		}
 		for _, tag := range tags[:limit] {
-			rows = append(rows, explorerEntry{id: "refs/tags/" + tag.Name, label: tag.Name, glyph: refTag})
+			rows = append(rows, explorerEntry{id: "refs/tags/" + tag.Name, label: tag.Name, glyph: refTag, tag: tag})
 		}
 		if limit < len(tags) {
 			rows = append(rows, explorerEntry{id: "show-tags", label: fmt.Sprintf("Show all %d tags", len(tags))})
@@ -222,23 +298,74 @@ func explorerRows(vm *ViewModel, query string, collapsed map[string]bool, showTa
 	return rows
 }
 
-func explorerSection(p theme.Palette, row explorerEntry, toggle func()) {
+func explorerSection(p theme.Palette, row explorerEntry, read func() *ViewModel, act Actions, toggle func()) {
 	label := "Collapse " + row.label
 	if !row.open {
 		label = "Expand " + row.label
 	}
-	ui.ButtonBase().Label(label).Expanded(row.open).OnClick(toggle).
-		Style(s.Height(p.ExplorerRowHeight), s.Margin(0, 4), s.Padding(0, 8, 0, 6+float32(row.depth)*12),
-			s.Radius(5), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgHover))).
-		Children(func() {
+	trigger := func(extra ...s.Attr) {
+		ui.ButtonBase().Label(label).Expanded(row.open).OnClick(toggle).
+			Style(s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer)).Style(extra...).Children(func() {
 			disclosureText(p, row.open)
 			refGlyph(p, row.glyph, p.TextMuted)
 			ui.Text(row.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
 				s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
-			if row.count > 0 || row.id == "stashes" {
+			if row.count > 0 || row.id == "stashes" || row.id == "tags" {
 				telemetryNum(p, fmt.Sprint(row.count), p.TextMuted)
 			}
 		})
+	}
+	if row.id != "tags" {
+		trigger(s.Height(p.ExplorerRowHeight), s.Margin(0, 4), s.Padding(0, 8, 0, 6+float32(row.depth)*12),
+			s.Radius(5), s.Hover(s.Background(p.BgHover)))
+		return
+	}
+	hovered := ui.NewSignal(false)
+	openCreate := func() {
+		if act.OpenActionDialog != nil {
+			act.OpenActionDialog(ActionDialog{Kind: ActionCreateTag, Base: "HEAD"})
+		}
+	}
+	ui.Row().OnHover(hovered.Set).ContextMenu(func(menu *ui.Menu) { explorerTagsMenu(menu, read(), act, openCreate) }).
+		Style(s.Height(p.ExplorerRowHeight), s.Margin(0, 4), s.Padding(0, 4, 0, 6), s.Radius(5), s.Align(s.Center), s.Gap(4),
+			s.Background(func() s.Color {
+				if hovered.Get() {
+					return p.BgHover
+				}
+				return s.Transparent
+			})).Children(func() {
+		trigger(s.Grow(1), s.MinWidth(0), s.Height(s.Fill))
+		MiniAction(p, "+", "Create tag on HEAD…", false, openCreate).
+			Disabled(func() bool { return actionsBlocked(read()) || act.OpenActionDialog == nil }).
+			Style(s.Opacity(func() float32 {
+				if hovered.Get() {
+					return 1
+				}
+				return 0
+			}), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)))
+	})
+}
+
+func explorerTagsMenu(menu *ui.Menu, vm *ViewModel, act Actions, openCreate func()) {
+	blocked := actionsBlocked(vm)
+	menu.Item("Create Tag on HEAD…").Disabled(blocked || act.OpenActionDialog == nil).OnClick(openCreate)
+	menu.Item("Push All Tags to " + cmp.Or(vm.DefaultRemote, "origin")).Disabled(blocked || len(vm.Tags) == 0 || act.PushAllTags == nil).
+		OnClick(func() { safeCall(act.PushAllTags) })
+}
+
+func explorerTagMenu(menu *ui.Menu, vm *ViewModel, tag model.TagInfo, act Actions, copyName func()) {
+	blocked, name := actionsBlocked(vm), "'"+tag.Name+"'"
+	menu.Item("Checkout " + name + " (Detached HEAD)…").Disabled(blocked || act.ActivateTag == nil).
+		OnClick(func() { act.ActivateTag(tag) })
+	menu.Item("New Branch from " + name + "…").Disabled(blocked || act.OpenActionDialog == nil).
+		OnClick(func() { act.OpenActionDialog(ActionDialog{Kind: ActionNewBranch, Base: "refs/tags/" + tag.Name}) })
+	menu.Separator()
+	menu.Item("Push " + name + " to " + cmp.Or(vm.DefaultRemote, "origin")).Disabled(blocked || act.PushTag == nil).
+		OnClick(func() { act.PushTag(tag.Name) })
+	menu.Item("Delete " + name + "…").Danger().Disabled(blocked || act.OpenActionDialog == nil).
+		OnClick(func() { act.OpenActionDialog(ActionDialog{Kind: ActionDeleteTag, Tag: tag}) })
+	menu.Separator()
+	menu.Item("Copy Tag Name").OnClick(copyName)
 }
 
 func explorerMoreTags(p theme.Palette, row explorerEntry, show func()) {
@@ -249,36 +376,78 @@ func explorerMoreTags(p theme.Palette, row explorerEntry, show func()) {
 
 type branchDragPayload struct{ Branch model.BranchInfo }
 
-func explorerRef(p theme.Palette, vm *ViewModel, row explorerEntry, act Actions, draggingRef, dragOverRef *ui.Signal[string]) {
-	selected := vm.MiddleTab == TabHistory && vm.HistoryBranchRef == row.id
-	bg, weight, glyphColor := s.Transparent, s.Regular, p.TextMuted
-	hover := p.BgHover
-	if selected || row.current {
-		bg, weight, glyphColor = p.BgSelected, s.Semibold, p.Accent
-		hover = bg
-	}
-	if row.glyph == refTag {
-		glyphColor = p.TagBadge
-	}
-	filter := func() {
-		if act.SetHistoryBranch != nil {
-			act.SetHistoryBranch(row.id)
+func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explorerEntry, act Actions, draggingRef, dragOverRef *ui.Signal[string]) {
+	endpoint := func() string {
+		vm := read()
+		if vm.CompareCommitHash == "" || vm.SelectedStash != nil {
+			return ""
 		}
+		if row.id == vm.CompareRefA {
+			return "A"
+		}
+		if row.id == vm.CompareRefB {
+			return "B"
+		}
+		return ""
 	}
-	tip := row.label
-	if row.branch.Name != "" {
-		tip = row.branch.Name
+	selected := func() bool {
+		vm := read()
+		return endpoint() != "" || (vm.MiddleTab == TabHistory && vm.SelectedStash == nil && vm.HighlightedRef == row.id)
 	}
-	button := ui.ButtonBase().AccessSelected(selected).Tooltip(tip).OnClick(filter).
-		Style(s.Height(p.ExplorerRowHeight), s.Margin(0, 4), s.Padding(0, 8, 0, 18+float32(row.depth)*12),
-			s.Radius(5), s.Align(s.Center), s.Gap(5), s.Background(bg), s.Cursor(s.CursorPointer))
-	if row.branch.FullRef != "" {
-		b := row.branch
+	tip, hash := row.label, row.tag.HeadSHA
+	b := row.branch
+	if b.FullRef != "" {
+		tip, hash = b.Name, b.HeadSHA
+	}
+	ctx := ui.Current()
+	hovered := ui.NewSignal(false)
+	activated := false
+	button := ui.ButtonBase().AccessSelected(selected).Tooltip(tip).
+		OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress {
+				activated = doubleClick(ev)
+			}
+			if activated && doubleClick(ev) {
+				if b.FullRef != "" && act.ActivateRef != nil {
+					act.ActivateRef(b)
+				} else if row.tag.Name != "" && act.ActivateTag != nil {
+					act.ActivateTag(row.tag)
+				}
+			}
+		}).OnClick(func() {
+		if activated {
+			activated = false
+			return
+		}
+		if ctx.Modifiers()&(ui.Shift|ui.Cmd) != 0 && act.CompareSelectRef != nil {
+			act.CompareSelectRef(row.id, tip, hash)
+		} else if act.JumpToRef != nil {
+			act.JumpToRef(row.id, hash)
+		}
+	}).OnHover(hovered.Set).
+		Style(s.Height(func() s.Length { return s.Px(palette().ExplorerRowHeight) }), s.Margin(0, 4),
+			s.Padding(0, 8, 0, 18+float32(row.depth)*12), s.Radius(5), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
+			s.Background(func() s.Color {
+				p := palette()
+				switch {
+				case dragOverRef.Get() == row.id:
+					return p.AccentSubtle
+				case endpoint() != "":
+					return p.CompareBg.Over(p.BgPane)
+				case selected() || row.current:
+					return p.BgSelected
+				case hovered.Get():
+					return p.BgHover
+				default:
+					return s.Transparent
+				}
+			}))
+	if b.FullRef != "" {
 		button.Label("Branch " + b.Name)
 		copyName := copyValue(b.Name, "branch name", act)
-		button.ContextMenu(func(m *ui.Menu) { explorerBranchMenu(m, vm, b, act, copyName) })
+		button.ContextMenu(func(m *ui.Menu) { explorerBranchMenu(m, read(), b, act, copyName) })
 		if act.OpenActionDialog != nil {
-			valid := func(v branchDragPayload) bool { return v.Branch.FullRef != b.FullRef && !actionsBlocked(vm) }
+			valid := func(v branchDragPayload) bool { return v.Branch.FullRef != b.FullRef && !actionsBlocked(read()) }
 			button.Drag(branchDragPayload{b}).OnDragging(func(active bool) {
 				if active {
 					draggingRef.Set(b.FullRef)
@@ -298,38 +467,42 @@ func explorerRef(p theme.Palette, vm *ViewModel, row explorerEntry, act Actions,
 				}
 			})
 		}
-		hovered := ui.NewSignal(false)
-		button.OnHover(hovered.Set)
-		button.Style(s.Background(func() s.Color {
+		button.Style(s.BorderWidth(1.5), s.BorderColor(func() s.Color {
 			if dragOverRef.Get() == b.FullRef {
-				return p.AccentSubtle
+				return palette().Accent
 			}
-			if hovered.Get() {
-				return hover
+			return s.Transparent
+		}), s.Opacity(func() float32 {
+			if draggingRef.Get() == b.FullRef {
+				return .55
 			}
-			return bg
-		}),
-			s.BorderWidth(1.5), s.BorderColor(func() s.Color {
-				if dragOverRef.Get() == b.FullRef {
-					return p.Accent
-				}
-				return s.Transparent
-			}), s.Opacity(func() float32 {
-				if draggingRef.Get() == b.FullRef {
-					return .55
-				}
-				return 1
-			}))
+			return 1
+		}))
 	} else {
-		button.Style(s.Hover(s.Background(hover)))
+		copyName := copyValue(row.tag.Name, "tag name", act)
+		button.Label("Tag " + row.tag.Name).
+			ContextMenu(func(menu *ui.Menu) { explorerTagMenu(menu, read(), row.tag, act, copyName) })
 	}
 	button.Children(func() {
-		refGlyph(p, row.glyph, glyphColor)
-		text := ui.Text(row.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(weight),
-			s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
-		if row.glyph == refTag {
-			text.Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TagBadge))
-		}
+		ui.Dynamic(func() {
+			p := palette()
+			weight, glyphColor := s.Regular, p.TextMuted
+			if selected() || row.current {
+				weight, glyphColor = s.Semibold, p.Accent
+			}
+			if row.glyph == refTag {
+				glyphColor = p.TagBadge
+			}
+			refGlyph(p, row.glyph, glyphColor)
+			text := ui.Text(row.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(weight),
+				s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+			if row.glyph == refTag {
+				text.Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TagBadge))
+			}
+			if badge := endpoint(); badge != "" {
+				compareBadge(p, badge)
+			}
+		})
 	})
 }
 
@@ -339,10 +512,22 @@ func explorerBranchMenu(menu *ui.Menu, vm *ViewModel, b model.BranchInfo, act Ac
 	currentLabel := cmp.Or(current, "HEAD")
 	name := "'" + b.Name + "'"
 	open := func(kind ActionKind) { act.OpenActionDialog(ActionDialog{Kind: kind, Target: b, Base: b.FullRef}) }
-	menu.Item("Checkout " + name).Disabled(blocked || b.IsCurrent || held != "" || act.SwitchBranch == nil).
-		OnClick(func() { act.SwitchBranch(b.FullRef) })
+	menu.Item("Checkout " + name).Disabled(blocked || b.IsCurrent || (act.ActivateRef == nil && act.SwitchBranch == nil)).
+		OnClick(func() {
+			if act.ActivateRef != nil {
+				act.ActivateRef(b)
+			} else {
+				act.SwitchBranch(b.FullRef)
+			}
+		})
 	menu.Item("New Branch from " + name + "…").Disabled(blocked || act.OpenActionDialog == nil).
 		OnClick(func() { open(ActionNewBranch) })
+	if cfg := vm.GitFlow; cfg.Initialized && !b.IsRemote {
+		if kind, short, ok := matchGitFlowBranch(cfg, b.Name); ok {
+			menu.Separator()
+			flowFinishMenuItem(menu, cfg, b, kind, short, held, blocked, act)
+		}
+	}
 	menu.Separator()
 	menu.Item("Fast-Forward to " + name).Disabled(blocked || b.IsCurrent || act.FastForwardBranch == nil).
 		OnClick(func() { act.FastForwardBranch(b.FullRef) })

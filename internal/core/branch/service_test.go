@@ -83,6 +83,200 @@ func TestListBranchesAndSwitch(t *testing.T) {
 	}
 }
 
+func TestCheckoutCommit(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx, repo := t.Context(), f.repo()
+	base := f.head(repo)
+	tip := f.commit(repo, "base.txt", "tip")
+	f.git(repo, "tag", "-a", "--no-sign", "release", "-m", "release notes", tip)
+	for _, tc := range []struct{ ref, hash string }{{base, base}, {"refs/tags/release", tip}} {
+		result, err := f.service.CheckoutCommit(ctx, repo, tc.ref)
+		if err != nil || result.Operation != "checkout-commit" || result.Target != tc.ref ||
+			f.head(repo) != tc.hash || f.git(repo, "branch", "--show-current") != "" {
+			t.Fatalf("checkout %q = %+v, err = %v", tc.ref, result, err)
+		}
+		if event := f.takeEvent(); event.Type != model.EventBranchOperationCompleted || event.Err != nil {
+			t.Fatalf("checkout event = %+v", event)
+		}
+	}
+	f.write(repo, "base.txt", "unsaved")
+	_, err := f.service.CheckoutCommit(ctx, repo, base)
+	var gitErr *gitexec.GitError
+	if !errors.As(err, &gitErr) || f.head(repo) != tip || f.git(repo, "status", "--porcelain") != " M base.txt" ||
+		!strings.Contains(f.git(repo, "diff", "--", "base.txt"), "+unsaved") {
+		t.Fatalf("conflicting detached checkout = %v", err)
+	}
+}
+
+func TestStashAndSwitch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		detach bool
+	}{
+		{name: "branch"},
+		{name: "detached commit", detach: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newBranchFixture(t)
+			ctx, repo := t.Context(), f.repo()
+			f.git(repo, "switch", "-c", "target")
+			f.commit(repo, "base.txt", "target version")
+			wantHead := f.commit(repo, "new.txt", "target tracked file")
+			f.git(repo, "switch", "main")
+			f.write(repo, "base.txt", "old stash")
+			f.git(repo, "stash", "push", "-m", "existing stash")
+			existing := f.git(repo, "rev-parse", "refs/stash")
+			f.write(repo, "base.txt", "staged version")
+			f.git(repo, "add", "--", "base.txt")
+			f.write(repo, "base.txt", "unstaged version")
+			f.write(repo, "new.txt", "untracked version")
+			f.git(repo, "config", "status.showUntrackedFiles", "no")
+			ref, wantBranch := "target", "target"
+			if tc.detach {
+				ref, wantBranch = wantHead, ""
+			}
+			result, err := f.service.StashAndSwitch(ctx, repo, ref, tc.detach)
+			if err != nil || result.Target != ref || f.head(repo) != wantHead ||
+				f.git(repo, "branch", "--show-current") != wantBranch || f.git(repo, "status", "--porcelain", "-uall") != "" {
+				t.Fatalf("stash and switch = %+v, err = %v", result, err)
+			}
+			if got := f.git(repo, "stash", "list", "--format=%gs"); got != "On main: grove: auto-stash before switching to "+ref+"\nOn main: existing stash" {
+				t.Fatalf("stash list = %q", got)
+			}
+			for revision, want := range map[string]string{
+				"stash@{0}:base.txt":   "unstaged version",
+				"stash@{0}^2:base.txt": "staged version",
+				"stash@{0}^3:new.txt":  "untracked version",
+			} {
+				if got := f.git(repo, "show", revision); got != want {
+					t.Errorf("%s = %q, want %q", revision, got, want)
+				}
+			}
+			before := f.git(repo, "stash", "list", "--format=%H")
+			if f.git(repo, "rev-parse", "stash@{1}") != existing {
+				t.Fatal("switch replaced the existing stash")
+			}
+			if _, err := f.service.StashAndSwitch(ctx, repo, "main", false); err != nil ||
+				f.git(repo, "stash", "list", "--format=%H") != before || f.git(repo, "branch", "--show-current") != "main" {
+				t.Fatalf("clean switch altered the stash list or failed to switch: %v", err)
+			}
+		})
+	}
+}
+
+func TestStashAndSwitchPreservesStashWhenSwitchFails(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx, repo := t.Context(), f.repo()
+	head := f.head(repo)
+	f.git(repo, "config", "status.showUntrackedFiles", "no")
+	f.write(repo, "new.txt", "untracked only")
+	_, err := f.service.StashAndSwitch(ctx, repo, "missing-branch", false)
+	var gitErr *gitexec.GitError
+	if !errors.As(err, &gitErr) || !strings.Contains(err.Error(), "stash saved") || f.head(repo) != head {
+		t.Fatalf("failed switch = %v", err)
+	}
+	if got := f.git(repo, "show", "stash@{0}^3:new.txt"); got != "untracked only" {
+		t.Fatalf("saved untracked file = %q", got)
+	}
+	if got := f.git(repo, "stash", "list", "--format=%gs"); got != "On main: grove: auto-stash before switching to missing-branch" {
+		t.Fatalf("stash list = %q", got)
+	}
+}
+
+func TestStashAndSwitchPreservesIgnoredFile(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx, repo := t.Context(), f.repo()
+	f.commit(repo, ".gitignore", "local.txt")
+	f.git(repo, "switch", "-c", "target")
+	f.write(repo, "local.txt", "tracked target")
+	f.git(repo, "add", "--force", "--", "local.txt")
+	f.git(repo, "commit", "-m", "track local.txt on target")
+	f.git(repo, "switch", "main")
+	f.write(repo, "local.txt", "ignored local file")
+	f.write(repo, "base.txt", "tracked local edit")
+	_, err := f.service.StashAndSwitch(ctx, repo, "target", false)
+	if err == nil || !strings.Contains(err.Error(), "stash saved") || f.git(repo, "branch", "--show-current") != "main" {
+		t.Fatalf("switch over ignored file = %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(repo, "local.txt"))
+	if err != nil || string(data) != "ignored local file\n" {
+		t.Fatalf("ignored file = %q, err = %v", data, err)
+	}
+	if got := f.git(repo, "show", "stash@{0}:base.txt"); got != "tracked local edit" {
+		t.Fatalf("saved tracked file = %q", got)
+	}
+}
+
+func TestStashAndSwitchStopsOnUnstashedSubmoduleChanges(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx, repo, submodule := t.Context(), f.repo(), f.repo()
+	f.git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "--", submodule, "sub")
+	f.git(repo, "commit", "-m", "add submodule")
+	f.git(repo, "branch", "target")
+	f.write(filepath.Join(repo, "sub"), "base.txt", "local submodule change")
+	if _, err := f.service.StashAndSwitch(ctx, repo, "target", false); !errors.Is(err, ErrDirtyWorkingTree) ||
+		f.git(repo, "branch", "--show-current") != "main" || !strings.Contains(f.git(repo, "status", "--porcelain"), "sub") {
+		t.Fatalf("switch with unstashed submodule changes = %v", err)
+	}
+}
+
+func TestResolveRefSHA(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx, repo := t.Context(), f.repo()
+	base := f.head(repo)
+	tip := f.commit(repo, "base.txt", "branch tip")
+	f.git(repo, "update-ref", "refs/remotes/origin/main", base)
+	f.git(repo, "tag", "-a", "--no-sign", "annotated", "-m", "tag description", base)
+	f.git(repo, "tag", "--no-sign", "lightweight", tip)
+	for ref, want := range map[string]string{
+		"main":                     tip,
+		"refs/heads/main":          tip,
+		"origin/main":              base,
+		"refs/remotes/origin/main": base,
+		"annotated":                base,
+		"lightweight":              tip,
+		tip[:12]:                   tip,
+	} {
+		if got, err := f.service.ResolveRefSHA(ctx, repo, ref); err != nil || got != want || len(got) != 40 {
+			t.Errorf("resolve %q = %q, err = %v, want %q", ref, got, err, want)
+		}
+	}
+	var gitErr *gitexec.GitError
+	if got, err := f.service.ResolveRefSHA(ctx, repo, "missing-ref"); got != "" || !errors.As(err, &gitErr) {
+		t.Fatalf("resolve missing ref = %q, err = %v", got, err)
+	}
+}
+
+func TestCheckoutAndStashRejectInvalidRefs(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx, repo := t.Context(), f.repo()
+	head := f.head(repo)
+	f.write(repo, "base.txt", "keep local edits")
+	for _, ref := range []string{"", " ", "-", "--discard-changes", "\x00"} {
+		if _, err := f.service.CheckoutCommit(ctx, repo, ref); err == nil {
+			t.Errorf("checkout accepted %q", ref)
+		}
+		for _, detach := range []bool{false, true} {
+			if _, err := f.service.StashAndSwitch(ctx, repo, ref, detach); err == nil {
+				t.Errorf("stash and switch accepted %q, detach = %t", ref, detach)
+			}
+		}
+		if _, err := f.service.ResolveRefSHA(ctx, repo, ref); err == nil {
+			t.Errorf("resolve accepted %q", ref)
+		}
+	}
+	if f.head(repo) != head || f.git(repo, "stash", "list") != "" || f.git(repo, "status", "--porcelain") != " M base.txt" {
+		t.Fatal("invalid input changed the repository")
+	}
+}
+
 func TestListTagsNewestFirstAndLimit(t *testing.T) {
 	f := newBranchFixture(t)
 	t.Setenv("GIT_AUTHOR_DATE", "2019-12-01T12:00:00Z")
@@ -722,6 +916,78 @@ type branchFixture struct {
 	runner  *gitexec.Runner
 	service *Service
 	events  <-chan model.Event
+}
+
+func TestPushAndDeleteTags(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	repo, upstream := f.remotePair()
+	ctx := t.Context()
+	f.git(repo, "tag", "--no-sign", "release/v1")
+	f.git(repo, "tag", "-a", "--no-sign", "v2", "-m", "second release")
+	f.git(repo, "branch", "release/v1")
+	f.git(repo, "config", "push.followTags", "true")
+	remoteTags := func() string { return f.git(upstream, "ls-remote", "--refs", "--tags", "origin") }
+
+	result, err := f.service.PushTag(ctx, repo, "release/v1")
+	if err != nil || result.Operation != "push-tag" || result.Target != "release/v1" ||
+		remoteTags() != f.head(repo)+"\trefs/tags/release/v1" {
+		t.Fatalf("push single tag = %+v, err = %v, remote = %q", result, err, remoteTags())
+	}
+	result, err = f.service.PushAllTags(ctx, repo)
+	if err != nil || result.Operation != "push-all-tags" || !strings.Contains(remoteTags(), "\trefs/tags/v2") {
+		t.Fatalf("push all tags = %+v, err = %v, remote = %q", result, err, remoteTags())
+	}
+	if _, err := f.service.DeleteTag(ctx, repo, "release/v1", false); err != nil ||
+		f.git(repo, "tag", "--list") != "v2" || !strings.Contains(remoteTags(), "\trefs/tags/release/v1") {
+		t.Fatalf("delete local tag: %v, remote = %q", err, remoteTags())
+	}
+	if _, err := f.service.DeleteTag(ctx, repo, "v2", true); err != nil ||
+		f.git(repo, "tag", "--list") != "" || remoteTags() != f.head(repo)+"\trefs/tags/release/v1" {
+		t.Fatalf("delete local and remote tag: %v, remote = %q", err, remoteTags())
+	}
+	if _, err := f.service.DeleteTag(ctx, repo, "release/v1", true); err != nil || remoteTags() != "" {
+		t.Fatalf("retry deletion of already-removed local tag: %v, remote = %q", err, remoteTags())
+	}
+	for i := 0; i < 5; i++ {
+		if event := f.takeEvent(); event.Type != model.EventBranchOperationCompleted || event.Err != nil {
+			t.Errorf("operation %d event = %+v", i, event)
+		}
+	}
+}
+
+func TestTagOperationsRejectInvalidNames(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	repo, _ := f.remotePair()
+	ctx := t.Context()
+	f.git(repo, "tag", "--no-sign", "keep")
+	for _, name := range []string{"", "--force", "two words", "line\nbreak", "tab\there", "control\x7f", "no\u00a0space", "one:two", "*"} {
+		if _, err := f.service.PushTag(ctx, repo, name); err == nil {
+			t.Errorf("push accepted %q", name)
+		}
+		if _, err := f.service.DeleteTag(ctx, repo, name, true); err == nil {
+			t.Errorf("delete accepted %q", name)
+		}
+	}
+	if tags := f.git(repo, "tag", "--list"); tags != "keep" {
+		t.Fatalf("local tags = %q", tags)
+	}
+}
+
+func TestDeleteTagReportsPartialFailure(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	repo := f.repo()
+	f.git(repo, "tag", "--no-sign", "local")
+	result, err := f.service.DeleteTag(t.Context(), repo, "local", true)
+	if err == nil || !strings.Contains(err.Error(), "deleted locally") ||
+		!strings.Contains(result.Output, "Deleted tag") || f.git(repo, "tag", "--list") != "" {
+		t.Fatalf("delete without origin = %+v, err = %v", result, err)
+	}
+	if event := f.takeEvent(); event.Err != err {
+		t.Fatalf("partial deletion event = %+v", event)
+	}
 }
 
 func newBranchFixture(t *testing.T) branchFixture {

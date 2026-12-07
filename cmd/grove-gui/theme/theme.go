@@ -55,21 +55,24 @@ const (
 	MinWindowWidth      = 960
 	MinWindowHeight     = 600
 
-	SidebarWidth             float32 = 280
-	SidebarMinWidth          float32 = 210
-	SidebarMaxWidth          float32 = 440
-	ChangesDefaultWidth      float32 = 280
-	ChangesMinWidth          float32 = 200
+	WorkspaceWidth           float32 = 240
+	WorkspaceMinWidth        float32 = 180
+	WorkspaceMaxWidth        float32 = 380
+	RepoNavWidth             float32 = 205
+	RepoNavMinWidth          float32 = 170
+	RepoNavMaxWidth          float32 = 320
+	MainStageMinWidth        float32 = 500
+	ChangesDefaultWidth      float32 = 260
+	ChangesMinWidth          float32 = 180
 	ChangesMaxWidth          float32 = 480
-	DiffMinWidth             float32 = 360
-	SidebarReposDefaultPct   float32 = 44
-	HistoryTopDefaultPct     float32 = 54
-	HistoryMinHeight         float32 = 180
+	DiffMinWidth             float32 = 300
+	HistoryTopDefaultPct     float32 = 52
+	HistoryMinHeight         float32 = 170
 	HistoryBottomMinHeight   float32 = 180
-	HistoryFilesDefaultWidth float32 = 300
-	HistoryFilesMinWidth     float32 = 200
-	HistoryFilesMaxWidth     float32 = 520
-	HistoryDiffMinWidth      float32 = 340
+	HistoryFilesDefaultWidth float32 = 260
+	HistoryFilesMinWidth     float32 = 180
+	HistoryFilesMaxWidth     float32 = 480
+	HistoryDiffMinWidth      float32 = 300
 	CommitGraphRowHeight     float32 = 24
 	CommitGraphLanePitch     float32 = 13
 	CommitGraphMinWidth      float32 = 40
@@ -134,45 +137,46 @@ type Palette struct {
 	TextInverse   style.Color
 
 	// Semantic & Git
-	Accent           style.Color
-	AccentFill       style.Color
-	AccentHover      style.Color
-	AccentPressed    style.Color
-	AccentSubtle     style.Color
-	Selection        style.Color
-	Added            style.Color
-	AddedBg          style.Color
-	AddedWordBg      style.Color
-	Removed          style.Color
-	RemovedBg        style.Color
-	RemovedWordBg    style.Color
-	Modified         style.Color
-	Untracked        style.Color
-	Renamed          style.Color
-	Ahead            style.Color
-	Behind           style.Color
-	HealthOK         style.Color
-	HealthWarn       style.Color
-	HealthErr        style.Color
-	WorktreeBadge    style.Color
-	WorktreeBadgeBg  style.Color
-	StagedBadge      style.Color
-	StagedBadgeBg    style.Color
-	HunkHeaderBg     style.Color
-	HunkHeaderText   style.Color
-	Danger           style.Color
-	DangerBg         style.Color
-	GraphLanes       [8]style.Color
-	GraphLaneColors  [8]LaneColor
-	TagBadge         style.Color
-	TagBadgeBg       style.Color
-	TagBadgeBorder   style.Color
-	FolderIcon       style.Color
-	FileSelectedBg   style.Color
-	BannerWarnBg     style.Color
-	BannerWarnBorder style.Color
-	BannerWarnText   style.Color
-	BehindBg         style.Color
+	Accent                                    style.Color
+	AccentFill                                style.Color
+	AccentHover                               style.Color
+	AccentPressed                             style.Color
+	AccentSubtle                              style.Color
+	CompareBg, CompareBadgeB, CompareBadgeBBg style.Color
+	Selection                                 style.Color
+	Added                                     style.Color
+	AddedBg                                   style.Color
+	AddedWordBg                               style.Color
+	Removed                                   style.Color
+	RemovedBg                                 style.Color
+	RemovedWordBg                             style.Color
+	Modified                                  style.Color
+	Untracked                                 style.Color
+	Renamed                                   style.Color
+	Ahead                                     style.Color
+	Behind                                    style.Color
+	HealthOK                                  style.Color
+	HealthWarn                                style.Color
+	HealthErr                                 style.Color
+	WorktreeBadge                             style.Color
+	WorktreeBadgeBg                           style.Color
+	StagedBadge                               style.Color
+	StagedBadgeBg                             style.Color
+	HunkHeaderBg                              style.Color
+	HunkHeaderText                            style.Color
+	Danger                                    style.Color
+	DangerBg                                  style.Color
+	GraphLanes                                [8]style.Color
+	GraphLaneColors                           [8]LaneColor
+	TagBadge                                  style.Color
+	TagBadgeBg                                style.Color
+	TagBadgeBorder                            style.Color
+	FolderIcon                                style.Color
+	FileSelectedBg                            style.Color
+	BannerWarnBg                              style.Color
+	BannerWarnBorder                          style.Color
+	BannerWarnText                            style.Color
+	BehindBg                                  style.Color
 
 	// Syntax Highlighting (Chroma categories)
 	SynKeyword     style.Color
@@ -237,6 +241,9 @@ var lightPalette = withGraphStrokes(Palette{
 	AccentHover:     style.Hex("#0D645D"),
 	AccentPressed:   style.Hex("#0A524C"),
 	AccentSubtle:    style.RGBA(15, 118, 110, 0.11),
+	CompareBg:       style.RGBA(15, 118, 110, 0.14),
+	CompareBadgeB:   style.Hex("#6D28D9"),
+	CompareBadgeBBg: style.RGBA(109, 40, 217, 0.12),
 	Selection:       style.RGBA(15, 118, 110, 0.22),
 	Added:           style.Hex("#1A7F37"),
 	AddedBg:         style.RGBA(26, 127, 55, 0.10),
@@ -324,6 +331,9 @@ var darkPalette = withGraphStrokes(Palette{
 	AccentHover:     style.Hex("#1C9688"),
 	AccentPressed:   style.Hex("#116A60"),
 	AccentSubtle:    style.RGBA(46, 196, 182, 0.16),
+	CompareBg:       style.RGBA(46, 196, 182, 0.18),
+	CompareBadgeB:   style.Hex("#C4B5FD"),
+	CompareBadgeBBg: style.RGBA(167, 139, 250, 0.16),
 	Selection:       style.RGBA(46, 196, 182, 0.30),
 	Added:           style.Hex("#3FB950"),
 	AddedBg:         style.RGBA(63, 185, 80, 0.13),

@@ -16,85 +16,57 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func historyFilters(read func() *ViewModel, palette func() theme.Palette, act Actions, width func() float32) {
-	ui.Dynamic(func() {
-		p, vm := palette(), read()
-		scope := 0
-		if !vm.HistoryAllBranches {
-			scope = 1
-		}
-		allBranches := "All Branches"
-		if width() < 720 {
-			allBranches = "All"
-		}
-		SegmentedControl(p, []string{allBranches, "Current"}, scope, false, func(idx int) {
-			if idx != scope {
-				safeCall(act.ToggleHistoryAllBranches)
+func historyHeader(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
+	stageHeader(palette, 6).Children(func() {
+		ui.Dynamic(func() {
+			p, vm := palette(), read()
+			orders := []model.CommitSortOrder{model.SortByDate, model.SortByTopo}
+			active := 0
+			if vm.HistorySortOrder == model.SortByTopo {
+				active = 1
 			}
-		}).Tooltip("Current Branch or All Branches")
-		orders := []model.CommitSortOrder{model.SortByDate, model.SortByTopo}
-		sort := 0
-		if vm.HistorySortOrder == model.SortByTopo {
-			sort = 1
-		}
-		SegmentedControl(p, []string{"By Date", "Topo"}, sort, false, func(idx int) {
-			if act.SetHistorySortOrder != nil {
-				act.SetHistorySortOrder(orders[idx])
-			}
-		}).Tooltip("By Date (--date-order): chronological across branches\nTopo (--topo-order): group branch lineages together")
-
-		label := "Branch: All"
-		if width() < 650 {
-			label = "▾"
-		} else if width() < 720 {
-			label = "Refs ▾"
-		}
-		if vm.HistoryBranchRef != "" {
-			label = strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(vm.HistoryBranchRef, "refs/heads/"), "refs/remotes/"), "refs/tags/") + " ×"
-			MiniAction(p, label, "Clear branch filter", false, func() {
-				if act.SetHistoryBranch != nil {
-					act.SetHistoryBranch("")
+			SegmentedControl(p, []string{"By Date", "Topo"}, active, false, func(idx int) {
+				if act.SetHistorySortOrder != nil {
+					act.SetHistorySortOrder(orders[idx])
 				}
-			}).Style(s.MaxWidth(100), s.Overflow(s.Clip))
-		} else {
-			ActionButton(p, label, BtnSecondary, len(vm.Branches) == 0, nil).Tooltip("Filter history by branch").
-				Style(s.Height(max(22, p.SearchHeight-2))).
-				PopoverMenuButton(func(m *ui.Menu) {
-					for _, b := range vm.Branches {
-						if isSymbolicRemoteHead(b.FullRef) {
-							continue
-						}
-						m.Item(b.Name).OnClick(func() {
-							if act.SetHistoryBranch != nil {
-								act.SetHistoryBranch(b.FullRef)
-							}
-						})
-					}
-				}, ui.PopoverMenuButtonOptions{
-					Placement: ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: 4},
-					Panel:     s.Of(s.Background(p.BgElevated), s.BorderColor(p.BorderStrong), s.Radius(8), s.Shadow(cardShadow)),
-				})
-		}
-		if vm.CommitFileFilter != "" {
-			fileHistoryChip(p, vm.CommitFileFilter, act.ClearCommitFileFilter)
-		}
+			}).Tooltip("By Date (--date-order) or Topo (--topo-order)")
+			if vm.CommitFileFilter != "" {
+				fileHistoryChip(p, vm.CommitFileFilter, act.ClearCommitFileFilter)
+			}
+			if vm.CompareCommitHash != "" {
+				label := "Compare " + vm.CompareLabelA + " ↔ " + vm.CompareLabelB
+				ui.ButtonBase().Label("Clear comparison").Tooltip(label).OnClick(act.ClearCompare).
+					Style(s.Height(max(22, p.SearchHeight-2)), s.Padding(0, 6), s.Gap(4), s.Radius(4), s.Align(s.Center),
+						s.Background(p.AccentSubtle), s.BorderWidth(1), s.BorderColor(p.Accent.Alpha(.35)), s.MaxWidth(240), s.MinWidth(64), s.Shrink(1)).
+					Children(func() {
+						ui.Text(label).Style(s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
+							s.TextColor(p.Accent), s.SingleLine(true), s.Ellipsis("…"))
+						ui.Text("✕").Style(s.FontSize(p.FontCaption), s.TextColor(p.Accent), s.NoShrink(true))
+					})
+			}
+		})
+		ui.Spacer()
+		search := ui.NewSignal(ui.Untrack(read).CommitSearch)
+		ui.Watch(func() string { return read().CommitSearch }, func(q, _ string) { search.Set(q) })
+		ui.SearchField(search).Placeholder("Filter message or SHA…").
+			OnChange(func() {
+				if act.SetCommitSearch != nil {
+					act.SetCommitSearch(search.Get())
+				}
+			}).Label("Filter commit history").Tooltip("Search message or SHA (⌘F)").
+			FocusBind(splits.focusTarget, searchFocus{focusCommits, visible}).
+			Style(s.Width(200), s.Shrink(1), s.MinWidth(100),
+				s.Height(func() s.Length { return s.Px(palette().SearchHeight) }), s.Padding(0, 26, 0, 28),
+				s.FontSize(func() float32 { return palette().FontBodySm }), s.Radius(theme.RadiusMd),
+				s.Background(func() s.Color { return palette().BgInput }))
 	})
-	search := ui.NewSignal(ui.Untrack(read).CommitSearch)
-	ui.Watch(func() string { return read().CommitSearch }, func(q, _ string) { search.Set(q) })
-	ui.SearchField(search).Placeholder("Filter commits, author:, path:…").
-		OnChange(func() {
-			if act.SetCommitSearch != nil {
-				act.SetCommitSearch(search.Get())
-			}
-		}).Label("Filter commit history").
-		Style(s.Width(200), s.Shrink(1), s.MinWidth(func() s.Length {
-			if width() < 610 {
-				return s.Px(88)
-			}
-			return s.Px(110)
-		}), s.Height(func() s.Length { return s.Px(palette().SearchHeight) }), s.Padding(0, 26, 0, 28),
-			s.FontSize(func() float32 { return palette().FontBodySm }), s.Radius(theme.RadiusMd),
-			s.Background(func() s.Color { return palette().BgInput }))
+}
+
+func stageHeader(palette func() theme.Palette, gap float32) ui.Element {
+	return ui.Row().Style(s.Width(s.Fill), s.Height(func() s.Length { return s.Px(palette().SubHeaderHeight) }),
+		s.Padding(0, 10), s.Gap(gap), s.Align(s.Center), s.NoShrink(true),
+		s.Background(func() s.Color { return palette().BgPane }), s.BorderWidth(0, 0, 1, 0),
+		s.BorderColor(func() s.Color { return palette().BorderHairline }))
 }
 
 func fileHistoryChip(p theme.Palette, file string, clear func()) {
@@ -113,10 +85,27 @@ func graphColumnWidth(maxLanes int) float32 {
 	return min(theme.CommitGraphMaxWidth, max(theme.CommitGraphMinWidth, float32(maxLanes)*theme.CommitGraphLanePitch+16))
 }
 
-func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Actions) {
+func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Actions, scroll *listScroll) {
 	width := func() s.Length { return s.Px(graphColumnWidth(read().CommitMaxLanes)) }
 	branches := ui.NewMemoFunc(func() []model.BranchInfo { return read().Branches }, slices.Equal)
-	ui.Column().Style(append(paneStyle, s.Overflow(s.Clip))...).Children(func() {
+	container := ui.Column().Style(append(paneStyle, s.Overflow(s.Clip))...)
+	size := container.Size()
+	authorWidth := func() float32 {
+		if w := size.Get().Width; w > 0 && w < 580 {
+			if w < 460 {
+				return 0
+			}
+			return 84
+		}
+		return palette().AuthorColWidth
+	}
+	dateWidth := func() float32 {
+		if w := size.Get().Width; w > 0 && w < 580 {
+			return 104
+		}
+		return palette().DateColWidth
+	}
+	container.Children(func() {
 		ui.Dynamic(func() {
 			p := palette()
 			ui.Row().Style(
@@ -129,11 +118,11 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 				}{
 					{"GRAPH", []s.Attr{s.Width(width), s.NoShrink(true), s.Margin(0, -2, 0, 0)}},
 					{"COMMIT", []s.Attr{s.Grow(1), s.MinWidth(0)}},
-					{"AUTHOR", []s.Attr{s.Width(p.AuthorColWidth), s.NoShrink(true)}},
+					{"AUTHOR", []s.Attr{s.Width(func() s.Length { return s.Px(authorWidth()) }), s.NoShrink(true)}},
 					{"HASH", []s.Attr{s.Width(p.HashColWidth), s.NoShrink(true)}},
-					{"DATE", []s.Attr{s.Width(p.DateColWidth), s.NoShrink(true), s.TextAlign(s.End)}},
+					{"DATE", []s.Attr{s.Width(func() s.Length { return s.Px(dateWidth()) }), s.NoShrink(true), s.TextAlign(s.End)}},
 				} {
-					ui.Text(col.label).Style(s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.TextColor(p.TextMuted),
+					ui.Text(col.label).Hidden(func() bool { return col.label == "AUTHOR" && authorWidth() == 0 }).Style(s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.TextColor(p.TextMuted),
 						s.LetterSpacing(0.5), s.SingleLine(true)).Style(col.attrs...)
 				}
 			})
@@ -141,23 +130,35 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 
 		list := ui.List(func() []model.CommitItem { return read().Commits }, func(c model.CommitItem) string { return c.Hash },
 			func(c model.CommitItem, _ ui.ListRow) {
-				ui.DynamicOn(func() bool { return read().SelectedCommitHash == c.Hash }, func(selected bool) {
-					ui.Dynamic(func() {
-						p := palette()
-						commitGraphRow(p, c, width, selected, act, branches.Get(), read())
-					})
-				})
+				commitGraphRow(palette, c, width, authorWidth, dateWidth, act, branches.Get, read)
 			}).
 			RowHeight(ui.Untrack(palette).CommitRowHeight).Overscan(14).NearEnd(25).
 			EndReached(func(int) { safeCall(act.LoadMoreCommits) }).
 			Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0),
 				s.Background(func() s.Color { return palette().BgCanvas }))
 		ui.Watch(func() float32 { return palette().CommitRowHeight }, func(h, _ float32) { list.RowHeight(h) })
-		ui.Watch(func() string { return read().SelectedCommitHash }, func(hash, _ string) {
+		type reveal struct {
+			selected, jump string
+			seq            uint64
+		}
+		ui.Watch(func() reveal {
+			vm := read()
+			return reveal{vm.SelectedCommitHash, vm.ScrollToCommitHash, vm.ScrollToCommitSeq}
+		}, func(value, previous reveal) {
+			hash, align := value.selected, s.Alignment(0)
+			if value.seq != previous.seq && value.jump != "" {
+				hash, align = value.jump, s.Center
+			}
 			if i := slices.IndexFunc(read().Commits, func(c model.CommitItem) bool { return c.Hash == hash }); i >= 0 {
-				list.ScrollTo(i, 0)
+				if align == s.Center {
+					list.ScrollTo(i, s.Center, ui.Smooth)
+				} else if value.selected != previous.selected {
+					list.ScrollTo(i, 0)
+				}
 			}
 		})
+		initial := ui.Untrack(read)
+		rememberListScroll(list, scroll, initial.SelectedWorktreePath+"\x00"+initial.CommitSearch+"\x00"+initial.CommitFileFilter)
 		ui.Dynamic(func() {
 			p, vm := palette(), read()
 			ui.Row().Style(
@@ -177,24 +178,61 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 	})
 }
 
-func commitGraphRow(p theme.Palette, c model.CommitItem, width func() s.Length, selected bool, act Actions, branches []model.BranchInfo, vm *ViewModel) {
-	bg, hover := p.BgCanvas, p.BgHover.Over(p.BgCanvas)
-	if selected {
-		bg = p.BgSelected.Over(p.BgCanvas)
-		hover = bg
-	}
-	row := ui.ButtonBase().AccessSelected(selected).Tooltip(c.Subject).
-		Style(s.Width(s.Fill), s.Height(p.CommitRowHeight), s.Padding(0, 10, 0, 6), s.Gap(8),
-			s.Align(s.Center), s.Background(bg), s.Hover(s.Background(hover)), s.Cursor(s.CursorPointer)).
-		OnClick(func() {
-			if act.SelectCommit != nil {
-				act.SelectCommit(c.Hash)
+func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func() s.Length, authorWidth, dateWidth func() float32, act Actions, branches func() []model.BranchInfo, read func() *ViewModel) {
+	endpoint := func() string {
+		vm := read()
+		if vm.CompareCommitHash != "" {
+			if vm.SelectedCommitHash == c.Hash {
+				return "A"
 			}
-		})
+			if vm.CompareCommitHash == c.Hash {
+				return "B"
+			}
+		}
+		return ""
+	}
+	selected := func() bool { return read().SelectedCommitHash == c.Hash || endpoint() != "" }
+	background := func(hover bool) s.Color {
+		p := palette()
+		switch {
+		case endpoint() != "":
+			return p.CompareBg.Over(p.BgCanvas)
+		case selected():
+			return p.BgSelected.Over(p.BgCanvas)
+		case hover:
+			return p.BgHover.Over(p.BgCanvas)
+		default:
+			return p.BgCanvas
+		}
+	}
 	ctx := ui.Current()
+	hovered := ui.NewSignal(false)
+	activated := false
+	row := ui.ButtonBase().AccessSelected(selected).Tooltip(c.Subject).
+		Style(s.Width(s.Fill), s.Height(func() s.Length { return s.Px(palette().CommitRowHeight) }), s.Padding(0, 10, 0, 6), s.Gap(8),
+			s.Align(s.Center), s.Background(func() s.Color { return background(hovered.Get()) }), s.Cursor(s.CursorPointer)).
+		OnHover(hovered.Set).OnPointer(func(ev ui.PointerEvent) {
+		if ev.Kind == ui.PointerPress {
+			activated = doubleClick(ev)
+			if activated && act.ActivateCommit != nil {
+				act.ActivateCommit(c)
+			}
+		}
+	}).OnClick(func() {
+		if activated {
+			activated = false
+			return
+		}
+		if ctx.Modifiers()&(ui.Shift|ui.Cmd) != 0 && act.CompareSelectCommit != nil {
+			act.CompareSelectCommit(c.Hash)
+		} else if act.SelectCommit != nil {
+			act.SelectCommit(c.Hash)
+		}
+	})
 	copySHA := copyCommit(c.Hash, act)
 	copyMessage := copyValue(strings.TrimSpace(c.Subject+"\n\n"+c.Body), "commit message", act)
 	row.ContextMenu(func(m *ui.Menu) {
+		vm := read()
 		blocked := actionsBlocked(vm)
 		current := checkedOutBranch(*vm)
 		open := func(kind ActionKind) { act.OpenActionDialog(ActionDialog{Kind: kind, Commit: c, Base: c.Hash}) }
@@ -216,55 +254,58 @@ func commitGraphRow(p theme.Palette, c model.CommitItem, width func() s.Length, 
 		})
 	})
 	row.Children(func() {
-		var hovered bool
-		graph := ui.Box().Style(s.Width(width), s.Height(p.CommitRowHeight), s.NoShrink(true), s.Margin(0, -2, 0, 0)).
-			Draw(func(painter *ui.Painter, r ui.Rect) {
-				if c.Graph == nil {
-					return
-				}
-				rowBG := bg
-				if hovered {
-					rowBG = hover
-				}
-				paintCommitGraph(painter, r, c.Graph, rowBG, p.GraphLanes)
-			})
-		row.OnHover(func(in bool) {
-			hovered = in
-			graph.Repaint()
+		graph := ui.Box().Style(s.Width(width), s.Height(func() s.Length { return s.Px(palette().CommitRowHeight) }),
+			s.NoShrink(true), s.Margin(0, -2, 0, 0)).Draw(func(painter *ui.Painter, r ui.Rect) {
+			if c.Graph != nil {
+				paintCommitGraph(painter, r, c.Graph, background(hovered.Get()), palette().GraphLanes)
+			}
 		})
-		if selected {
-			ui.Box().HitTest(func(float32, float32, ui.Rect) bool { return false }).Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Bottom(0),
-				s.Width(2), s.Background(p.Accent))
-		}
-		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(4), s.Align(s.Center), s.Overflow(s.Clip)).
-			Children(func() {
-				commitRefPills(p, c, branches, false)
-				weight, color := s.Medium, p.TextPrimary
-				if c.Graph != nil && c.Graph.IsHead {
-					weight = s.Semibold
-				} else if strings.HasPrefix(c.Subject, "Merge ") {
-					weight, color = s.Regular, p.TextSecondary
+		ui.Watch(func() s.Color { return background(hovered.Get()) }, func(_, _ s.Color) { graph.Repaint() })
+		ui.Dynamic(func() {
+			p, badge := palette(), endpoint()
+
+			if selected() {
+				bar := p.Accent
+				if badge == "B" {
+					bar = p.CompareBadgeB
 				}
-				ui.Row().Style(s.Basis(0), s.Grow(1), s.MinWidth(28), s.Gap(4), s.Align(s.Center), s.Overflow(s.Clip)).
-					Children(func() {
-						ui.Text(c.Subject).Style(s.Shrink(100), s.MinWidth(28), s.FontSize(p.FontBodySm), s.FontWeight(weight),
-							s.TextColor(color), s.SingleLine(true), s.Ellipsis("…"))
-						if c.HasBody || strings.TrimSpace(c.Body) != "" {
-							ui.Text("↩").Tooltip("Commit has a message body").Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted), s.NoShrink(true))
-						}
-					})
-			})
-		ui.Text(c.Author).Style(s.Width(p.AuthorColWidth), s.NoShrink(true), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary),
-			s.SingleLine(true), s.Ellipsis("…"))
-		hashColor := p.TextMuted
-		if selected {
-			hashColor = p.Accent
-		}
-		ui.Text(commitShortHash(c)).Style(s.Width(p.HashColWidth), s.NoShrink(true),
-			s.Font(theme.FontMono), s.FontFeatures("tnum"), s.FontSize(p.FontCaption), s.TextColor(hashColor), s.SingleLine(true))
-		ui.Text(historyDate(c.Date, time.Now())).Tooltip(c.Date.Format(time.RFC3339)).
-			Style(s.Width(p.DateColWidth), s.NoShrink(true), s.TextAlign(s.End), s.FontFeatures("tnum"),
-				s.FontSize(p.FontCaption), s.TextColor(p.TextMuted), s.SingleLine(true))
+				ui.Box().HitTest(func(float32, float32, ui.Rect) bool { return false }).Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Bottom(0),
+					s.Width(2), s.Background(bar))
+			}
+			if badge != "" {
+				compareBadge(p, badge)
+			}
+			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(4), s.Align(s.Center), s.Overflow(s.Clip)).
+				Children(func() {
+					commitRefPills(p, c, branches(), false)
+					weight, color := s.Medium, p.TextPrimary
+					if c.Graph != nil && c.Graph.IsHead {
+						weight = s.Semibold
+					} else if strings.HasPrefix(c.Subject, "Merge ") {
+						weight, color = s.Regular, p.TextSecondary
+					}
+					ui.Row().Style(s.Basis(0), s.Grow(1), s.MinWidth(28), s.Gap(4), s.Align(s.Center), s.Overflow(s.Clip)).
+						Children(func() {
+							ui.Text(c.Subject).Style(s.Shrink(100), s.MinWidth(28), s.FontSize(p.FontBodySm), s.FontWeight(weight),
+								s.TextColor(color), s.SingleLine(true), s.Ellipsis("…"))
+							if c.HasBody || strings.TrimSpace(c.Body) != "" {
+								ui.Text("↩").Tooltip("Commit has a message body").Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted), s.NoShrink(true))
+							}
+						})
+				})
+			ui.Text(c.Author).Hidden(func() bool { return authorWidth() == 0 }).
+				Style(s.Width(func() s.Length { return s.Px(authorWidth()) }), s.NoShrink(true), s.FontSize(p.FontCaption),
+					s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"))
+			hashColor := p.TextMuted
+			if selected() {
+				hashColor = p.Accent
+			}
+			ui.Text(commitShortHash(c)).Style(s.Width(p.HashColWidth), s.NoShrink(true),
+				s.Font(theme.FontMono), s.FontFeatures("tnum"), s.FontSize(p.FontCaption), s.TextColor(hashColor), s.SingleLine(true))
+			ui.Text(historyDate(c.Date, time.Now())).Tooltip(c.Date.Format(time.RFC3339)).
+				Style(s.Width(func() s.Length { return s.Px(dateWidth()) }), s.NoShrink(true), s.TextAlign(s.End), s.FontFeatures("tnum"),
+					s.FontSize(p.FontCaption), s.TextColor(p.TextMuted), s.SingleLine(true))
+		})
 	})
 }
 
@@ -598,7 +639,7 @@ func inspectorTab(p theme.Palette, label string, tab, active CommitInspectorTab,
 		Children(func() { ui.Text(label).Style(s.FontSize(p.FontBodySm), s.FontWeight(weight), s.TextColor(fg)) })
 }
 
-func stashInspector(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, diffView func()) {
+func stashPreview(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, diffView func()) {
 	ui.Column().Style(paneStyle...).Children(func() {
 		ui.Dynamic(func() {
 			p, vm := palette(), read()
@@ -606,14 +647,15 @@ func stashInspector(read func() *ViewModel, palette func() theme.Palette, act Ac
 				return
 			}
 			item, blocked := *vm.SelectedStash, actionsBlocked(vm)
-			ui.Row().Style(s.Width(s.Fill), s.Height(p.InspectorBarHeight), s.NoShrink(true), s.Padding(0, 10), s.Gap(8),
-				s.Align(s.Center), s.Background(p.BgPane), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline)).
-				Children(func() {
-					Badge(p, item.Ref, p.Accent, p.AccentSubtle)
-					ui.Text(stashBranch(item)).Tooltip(stashBranch(item)).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
-						s.MaxWidth(120), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
-					ui.Text(item.Message).Tooltip(item.Message).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm),
-						s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+			stageHeader(palette, 8).Children(func() {
+				Badge(p, item.Ref, p.Accent, p.AccentSubtle)
+				ui.Text("·").Style(s.TextColor(p.TextMuted))
+				ui.Text(stashBranch(item)).Tooltip(stashBranch(item)).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
+					s.MaxWidth(130), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
+				ui.Text("·").Style(s.TextColor(p.TextMuted))
+				ui.Text(item.Message).Tooltip(item.Message).Style(s.Grow(1), s.MinWidth(60), s.FontSize(p.FontBodySm),
+					s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+				ui.Row().Style(s.Gap(4), s.NoShrink(true), s.Align(s.Center)).Children(func() {
 					ActionButton(p, "Apply", BtnSecondary, blocked || act.ApplyStash == nil, func() { act.ApplyStash(item) })
 					ActionButton(p, "Pop", BtnSecondary, blocked || act.PopStash == nil, func() { act.PopStash(item) })
 					ActionButton(p, "Drop", BtnDanger, blocked || act.OpenActionDialog == nil, func() {
@@ -621,8 +663,9 @@ func stashInspector(read func() *ViewModel, palette func() theme.Palette, act Ac
 					})
 					ActionButton(p, "×", BtnGhost, false, act.CloseStash).Label("Close stash preview")
 				})
+			})
 		})
-		ui.Split(splits.CommitFilesWidth, func() {
+		ui.Split(splits.ChangesWidth, func() {
 			ui.Column().Style(paneStyle...).Children(func() {
 				fileActions := act
 				fileActions.SelectFile = func(path string, _ bool) {
@@ -639,8 +682,8 @@ func stashInspector(read func() *ViewModel, palette func() theme.Palette, act Ac
 						}
 					})
 			})
-		}, diffView).Limits(ui.SplitLimits{FirstMin: theme.HistoryFilesMinWidth, FirstMax: theme.HistoryFilesMaxWidth,
-			SecondMin: theme.HistoryDiffMinWidth}).Reset(theme.HistoryFilesDefaultWidth).Style(paneStyle...)
+		}, diffView).Limits(ui.SplitLimits{FirstMin: theme.ChangesMinWidth, FirstMax: theme.ChangesMaxWidth,
+			SecondMin: theme.DiffMinWidth}).Reset(theme.ChangesDefaultWidth).Style(paneStyle...)
 	})
 }
 

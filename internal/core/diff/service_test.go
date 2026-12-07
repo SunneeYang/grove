@@ -392,6 +392,135 @@ func TestBranchDiffMergeBaseAndRename(t *testing.T) {
 	}
 }
 
+func TestRangeDiff(t *testing.T) {
+	t.Parallel()
+	repo, git, service := testRepo(t, nil)
+	const oldPath, newPath = "old name.go", "new\t[name].go"
+	const added, deleted = "--added.txt", "deleted.txt"
+	writeFile(t, repo, oldPath, "package p\n"+strings.Repeat("// context\n", 20)+"var Before = 1\n")
+	writeFile(t, repo, "modified.go", "package p\nvar Original = 1\n")
+	writeFile(t, repo, "binary.bin", "\x00before")
+	git("add", ".")
+	git("commit", "-m", "common base")
+	git("switch", "-c", "right")
+	git("mv", oldPath, newPath)
+	writeFile(t, repo, newPath, "package p\n"+strings.Repeat("// context\n", 20)+"var After = 2\n")
+	writeFile(t, repo, "modified.go", "package p\nvar Updated = 2\nvar Extra = 3\n")
+	writeFile(t, repo, added, "added\n")
+	writeFile(t, repo, "binary.bin", "\x00after")
+	git("add", ".")
+	git("commit", "-m", "right tree")
+	git("tag", "-a", "--no-sign", "right-tag", "-m", "right snapshot")
+	right := strings.TrimSpace(git("rev-parse", "HEAD"))
+	git("switch", "main")
+	writeFile(t, repo, deleted, "left only\nsecond line\n")
+	git("add", ".")
+	git("commit", "-m", "left tree")
+	left := strings.TrimSpace(git("rev-parse", "HEAD"))
+	writeFile(t, repo, "modified.go", "worktree only\n")
+
+	for _, tc := range []struct {
+		name, from, to string
+		reverse        bool
+	}{
+		{name: "diverged branches", from: "refs/heads/main", to: "refs/heads/right"},
+		{name: "reversed branches", from: "right", to: "main", reverse: true},
+		{name: "abbreviated commits", from: left[:12], to: right},
+		{name: "annotated tag to commit", from: "refs/tags/right-tag", to: left, reverse: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := []model.FileChange{
+				{Path: added, Status: "A", Additions: 1},
+				{Path: deleted, Status: "D", Deletions: 2},
+				{Path: "modified.go", Status: "M", Additions: 2, Deletions: 1},
+				{Path: newPath, OldPath: oldPath, Status: "R", Additions: 1, Deletions: 1},
+				{Path: "binary.bin", Status: "M", IsBinary: true},
+			}
+			removedLine, addedLine := "-var Before = 1", "+var After = 2"
+			if tc.reverse {
+				want[0] = model.FileChange{Path: added, Status: "D", Deletions: 1}
+				want[1] = model.FileChange{Path: deleted, Status: "A", Additions: 2}
+				want[2].Additions, want[2].Deletions = 1, 2
+				want[3].Path, want[3].OldPath = oldPath, newPath
+				removedLine, addedLine = "-var After = 2", "+var Before = 1"
+			}
+			changes, err := service.GetRangeDiff(t.Context(), repo, tc.from, tc.to)
+			if err != nil || len(changes) != len(want) {
+				t.Fatalf("range changes = %#v, err = %v", changes, err)
+			}
+			for _, change := range want {
+				assertChange(t, changes, change)
+				file, err := service.GetRangeFileDiff(t.Context(), repo, tc.from, tc.to, change.Path, DiffOptions{Highlight: true})
+				if err != nil || file.Path != change.Path || file.OldPath != change.OldPath || file.Status != change.Status || file.IsBinary != change.IsBinary {
+					t.Fatalf("%q range patch = %#v, err = %v", change.Path, file, err)
+				}
+				if change.IsBinary {
+					if file.Raw != "" || len(file.Hunks) != 0 {
+						t.Fatalf("binary file rendered a text patch: %#v", file)
+					}
+					continue
+				}
+				if len(file.Hunks) != 1 || strings.Contains(file.Raw, "worktree only") {
+					t.Fatalf("expected a commit hunk for %q: %#v", change.Path, file)
+				}
+				if change.Status == "R" && (!strings.Contains(file.Raw, removedLine) || !strings.Contains(file.Raw, addedLine) ||
+					len(file.Hunks[0].Lines[0].Tokens) == 0) {
+					t.Fatalf("expected a highlighted directional rename patch: %#v", file)
+				}
+			}
+		})
+	}
+	if changes, err := service.GetRangeDiff(t.Context(), repo, "main", left); err != nil || len(changes) != 0 {
+		t.Fatalf("same commit changes = %#v, err = %v", changes, err)
+	}
+}
+
+func TestRangeFileDiffLimits(t *testing.T) {
+	t.Parallel()
+	cfg := config.Default()
+	cfg.Diff.MaxFileBytes = 512
+	cfg.Diff.MaxFileLines = 20
+	repo, git, service := testRepo(t, cfg)
+	git("commit", "--allow-empty", "-m", "base")
+	writeFile(t, repo, "many-lines.txt", strings.Repeat("x\n", 40))
+	writeFile(t, repo, "long-line.txt", strings.Repeat("x", 64*1024)+"\n")
+	git("add", ".")
+	git("commit", "-m", "large files")
+	for _, name := range []string{"many-lines.txt", "long-line.txt"} {
+		collapsed, err := service.GetRangeFileDiff(t.Context(), repo, "HEAD^", "HEAD", name, DiffOptions{})
+		if err != nil || !collapsed.TooLarge || !collapsed.Truncated || collapsed.Raw != "" || len(collapsed.Hunks) != 0 {
+			t.Fatalf("collapsed %s = %#v, err = %v", name, collapsed, err)
+		}
+		forced, err := service.GetRangeFileDiff(t.Context(), repo, "HEAD^", "HEAD", name, DiffOptions{Force: true})
+		if err != nil || forced.TooLarge || forced.Truncated || len(forced.Hunks) != 1 ||
+			collapsed.FileBytes != int64(len(forced.Raw)) || collapsed.TotalLines != forced.TotalLines {
+			t.Fatalf("forced %s has %d hunks (%v), size %d/%d vs %d/%d",
+				name, len(forced.Hunks), err, collapsed.FileBytes, collapsed.TotalLines, forced.FileBytes, forced.TotalLines)
+		}
+	}
+}
+
+func TestRangeDiffRejectsInvalidInputs(t *testing.T) {
+	t.Parallel()
+	repo, git, service := testRepo(t, nil)
+	git("commit", "--allow-empty", "-m", "base")
+	for _, ref := range []string{"", " ", "--", "--no-index", "\x00", "missing-ref", "HEAD...HEAD", "HEAD^{tree}"} {
+		for _, refs := range [][2]string{{ref, "HEAD"}, {"HEAD", ref}} {
+			if _, err := service.GetRangeDiff(t.Context(), repo, refs[0], refs[1]); err == nil {
+				t.Errorf("range diff accepted %q", refs)
+			}
+			if _, err := service.GetRangeFileDiff(t.Context(), repo, refs[0], refs[1], "file.txt", DiffOptions{}); err == nil {
+				t.Errorf("range file diff accepted %q", refs)
+			}
+		}
+	}
+	for _, path := range []string{"", "../file.txt", filepath.Join(repo, "file.txt"), ".git/config", "file\x00.txt"} {
+		if _, err := service.GetRangeFileDiff(t.Context(), repo, "HEAD", "HEAD", path, DiffOptions{}); err == nil {
+			t.Errorf("range file diff accepted path %q", path)
+		}
+	}
+}
+
 func testRepo(t *testing.T, cfg *config.Config) (string, func(...string) string, *Service) {
 	t.Helper()
 	repo := t.TempDir()

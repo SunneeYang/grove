@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"grove/cmd/grove-gui/views"
@@ -27,6 +29,302 @@ import (
 	"grove/internal/core/workspace"
 	"grove/internal/core/worktree"
 )
+
+func TestGroveMenuShortcuts(t *testing.T) {
+	splits := views.NewSplitState()
+	var fetched int
+	commands := views.WorkspaceCommands(splits, func() *views.ViewModel { return &views.ViewModel{} }, views.Actions{
+		FetchSelected: func() { fetched++ },
+	})
+	menus := groveMenu(commands).Items()
+	if len(menus) != 6 || menus[0].Role != mygo.RoleAppMenu || menus[1].Role != mygo.RoleEditMenu || menus[4].Role != mygo.RoleWindowMenu {
+		t.Fatalf("unexpected native menu order: %v", menus)
+	}
+	seen := make(map[string]string)
+	for _, group := range []struct {
+		index int
+		label string
+		count int
+	}{{2, "Repository", 11}, {3, "View", 10}, {5, "Help", 1}} {
+		menu := menus[group.index]
+		if menu.Label != group.label || menu.Type != mygo.MenuItemSubmenu || len(menu.Submenu) != group.count {
+			t.Fatalf("unexpected %s menu: %+v", group.label, menu)
+		}
+		for _, item := range menu.Submenu {
+			if item.Accelerator == "" || item.Click == nil || seen[item.Accelerator] != "" {
+				t.Fatalf("invalid native shortcut %q for %q, already used by %q", item.Accelerator, item.Label, seen[item.Accelerator])
+			}
+			seen[item.Accelerator] = item.Label
+		}
+	}
+	if seen["CmdOrCtrl+F"] != "Search Commits / SHA" || seen["CmdOrCtrl+/"] != "Keyboard Shortcuts" || seen["Shift+CmdOrCtrl+F"] != "Fetch" {
+		t.Fatalf("unexpected native search, fetch, or Help shortcut: %v", seen)
+	}
+	app := menus[0].Submenu
+	if len(app) != 11 || app[0].Role != mygo.RoleAbout || app[2].Label != "Settings…" ||
+		app[2].Accelerator != "CmdOrCtrl+," || app[2].Click == nil || app[len(app)-1].Role != mygo.RoleQuit {
+		t.Fatalf("unexpected Grove menu items: %+v", app)
+	}
+	fetch := menus[2].Submenu[0]
+	fetch.Click(fetch, &mygo.Window{})
+	if fetched != 1 {
+		t.Fatalf("native Fetch called its action %d times", fetched)
+	}
+}
+
+func v6Controller(t *testing.T, root, repo string, count int) *stateHarness {
+	t.Helper()
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, count)
+	h.act.SelectRepo(repo)
+	h.await(t, "V6 repository selected", func(vm views.ViewModel) bool {
+		return vm.SelectedWorktreePath == repo && !vm.GitFlowLoading && !vm.LFSStatusLoading && !vm.BranchesLoading
+	})
+	return h
+}
+
+func v6Submit(t *testing.T, h *stateHarness, dialog views.ActionDialog, input views.ActionInput) {
+	t.Helper()
+	h.act.OpenActionDialog(dialog)
+	opened := h.Snapshot().ActionDialog
+	if opened == nil || opened.Kind != dialog.Kind {
+		t.Fatalf("opening %s got %+v", dialog.Kind, opened)
+	}
+	h.act.SubmitActionDialog(opened.ID, input)
+}
+
+func TestV6TagActions(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "tags")
+	remote := filepath.Join(t.TempDir(), "origin.git")
+	gitFixture(t, repo, "init", "--bare", remote)
+	gitFixture(t, repo, "remote", "add", "origin", remote)
+	h := v6Controller(t, root, repo, 1)
+	created := func(text string) {
+		h.await(t, text, func(vm views.ViewModel) bool {
+			return vm.BusyMessage == "" && !vm.BranchesLoading && vm.ActionDialog == nil && vm.Toast != nil && vm.Toast.Text == text
+		})
+	}
+	remoteTags := func() string { return gitFixture(t, remote, "tag", "--list") }
+	create := views.ActionDialog{Kind: views.ActionCreateTag, Base: "HEAD"}
+	v6Submit(t, h, create, views.ActionInput{Text: "v6", SecondaryText: "Release notes", Option: true})
+	created("Created and pushed tag.")
+	if kind := gitFixture(t, remote, "cat-file", "-t", "refs/tags/v6"); kind != "tag" ||
+		gitFixture(t, remote, "tag", "--list", "v6", "--format=%(contents:subject)") != "Release notes" {
+		t.Fatalf("remote tag is %s or lost annotation", kind)
+	}
+	v6Submit(t, h, create, views.ActionInput{Text: "single"})
+	created("Created tag.")
+	if kind := gitFixture(t, repo, "cat-file", "-t", "refs/tags/single"); kind != "commit" || remoteTags() != "v6" {
+		t.Fatalf("lightweight local tag is %s, remote tags %q", kind, remoteTags())
+	}
+	h.act.PushTag("single")
+	created("Pushed tag 'single'.")
+	for _, name := range []string{"all-a", "all-b"} {
+		v6Submit(t, h, create, views.ActionInput{Text: name})
+		created("Created tag.")
+	}
+	h.act.PushAllTags()
+	created("Pushed all tags.")
+	if got := remoteTags(); got != "all-a\nall-b\nsingle\nv6" {
+		t.Fatalf("after push all remote tags = %q", got)
+	}
+	remove := views.ActionDialog{Kind: views.ActionDeleteTag, Tag: model.TagInfo{Name: "single"}}
+	v6Submit(t, h, remove, views.ActionInput{})
+	created("Deleted tag.")
+	if remoteTags() != "all-a\nall-b\nsingle\nv6" || gitFixture(t, repo, "tag", "--list", "single") != "" {
+		t.Fatal("local deletion failed or removed a remote tag")
+	}
+	remove.Tag.Name = "v6"
+	v6Submit(t, h, remove, views.ActionInput{Option: true})
+	created("Deleted tag.")
+	if remoteTags() != "all-a\nall-b\nsingle" || gitFixture(t, repo, "tag", "--list", "v6") != "" {
+		t.Fatal("remote deletion did not remove both refs")
+	}
+}
+
+func TestV6GitFlowActions(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "flow")
+	h := v6Controller(t, root, repo, 1)
+	settled := func(vm views.ViewModel) bool {
+		return vm.BusyMessage == "" && !vm.GitFlowLoading && !vm.BranchesLoading && vm.ActionDialog == nil && vm.GitFlow.Initialized
+	}
+	cfg := model.GitFlowConfig{ProductionBranch: "main", DevelopBranch: "develop", FeaturePrefix: "feature/", ReleasePrefix: "release/", HotfixPrefix: "hotfix/", TagPrefix: "v"}
+	v6Submit(t, h, views.ActionDialog{Kind: views.ActionGitFlowInit}, views.ActionInput{FlowConfig: cfg})
+	h.await(t, "flow setup", settled)
+	start := func(kind model.GitFlowKind, name string) string {
+		t.Helper()
+		v6Submit(t, h, views.ActionDialog{Kind: views.ActionGitFlowStart, FlowKind: kind}, views.ActionInput{Text: name})
+		branch := string(kind) + "/" + name
+		h.await(t, "checked out "+branch, func(vm views.ViewModel) bool { return settled(vm) && vm.SelectedRepo.Branch == branch })
+		return branch
+	}
+	finish := func(kind model.GitFlowKind, topic, name string, tag bool) {
+		t.Helper()
+		v6Submit(t, h, views.ActionDialog{Kind: views.ActionGitFlowFinish, FlowKind: kind, FlowName: name,
+			Target: model.BranchInfo{Name: topic, FullRef: "refs/heads/" + topic}},
+			views.ActionInput{Option: true, CreateTag: tag, SecondaryText: "Release notes"})
+	}
+	for _, tc := range []struct {
+		kind model.GitFlowKind
+		name string
+		tag  bool
+	}{{model.FlowFeature, "profile", false}, {model.FlowRelease, "1.2.0", true}, {model.FlowHotfix, "1.2.1", false}} {
+		topic := start(tc.kind, tc.name)
+		file := string(tc.kind) + ".txt"
+		writeFixture(t, repo, file, tc.name+"\n")
+		gitFixture(t, repo, "add", "--", file)
+		gitFixture(t, repo, "commit", "-m", "Change "+file)
+		finish(tc.kind, topic, tc.name, tc.tag)
+		h.await(t, "finished "+topic, func(vm views.ViewModel) bool { return settled(vm) && vm.SelectedRepo.Branch == "develop" })
+		if got := gitFixture(t, repo, "branch", "--list", topic); got != "" {
+			t.Errorf("topic not deleted: %q", got)
+		}
+		if got := gitFixture(t, repo, "show", "develop:"+file); got != tc.name {
+			t.Errorf("develop %s = %q", file, got)
+		}
+		if tc.kind != model.FlowFeature {
+			if got := gitFixture(t, repo, "show", "main:"+file); got != tc.name {
+				t.Errorf("main %s = %q", file, got)
+			}
+		}
+	}
+	if tags := gitFixture(t, repo, "tag", "--list", "--format=%(refname:short) %(contents:subject)"); tags != "v1.2.0 Release notes" {
+		t.Fatalf("flow tags = %q", tags)
+	}
+	topic := start(model.FlowFeature, "conflict")
+	writeFixture(t, repo, "code.go", "conflict topic\n")
+	gitFixture(t, repo, "commit", "-am", "Topic conflict")
+	gitFixture(t, repo, "switch", "develop")
+	writeFixture(t, repo, "code.go", "conflict base\n")
+	gitFixture(t, repo, "commit", "-am", "Base conflict")
+	finish(model.FlowFeature, topic, "conflict", false)
+	h.await(t, "finish conflict hands off to banner", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.OperationState.HasConflicts && vm.OperationState.InProgress && vm.OperationState.Kind == model.OpMerge &&
+			slices.Equal(vm.OperationState.ConflictFiles, []string{"code.go"}) && vm.Toast != nil &&
+			vm.Toast.Kind == views.ToastWarn && strings.Contains(vm.Toast.Text, "Merge conflict while finishing")
+	})
+	h.act.AbortOperation()
+	h.await(t, "aborted flow merge", func(vm views.ViewModel) bool { return settled(vm) && !vm.OperationState.InProgress })
+}
+
+func TestV6LFSActionsAndLazyLoads(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "assets")
+	plain := initRepo(t, root, "plain")
+	runner := gitexec.NewRunner(1)
+	if _, err := runner.RunLFS(t.Context(), repo, "version"); errors.Is(err, exec.ErrNotFound) {
+		t.Skip("git-lfs unavailable")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	actualLFS, err := exec.LookPath("git-lfs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shim := t.TempDir()
+	t.Setenv("GROVE_TEST_LFS_BIN", actualLFS)
+	t.Setenv("GROVE_TEST_LFS_CALLS", filepath.Join(shim, "calls"))
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$GROVE_TEST_LFS_CALLS"
+if [ "$1" = "locks" ]; then
+  printf '[{"id":"17","path":"sample.bin","owner":{"name":"Art"}}]\n'
+  exit 0
+fi
+exec "$GROVE_TEST_LFS_BIN" "$@"
+`
+	if err := os.WriteFile(filepath.Join(shim, "git-lfs"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+	h := v6Controller(t, root, repo, 2)
+	workDone := func(vm views.ViewModel) bool {
+		return !vm.LFSBusy && vm.BusyMessage == "" && !vm.LFSStatusLoading && !vm.LFSFilesLoading
+	}
+	if vm := h.Snapshot(); !vm.LFSStatus.Installed || vm.LFSStatus.Enabled || vm.LFSFiles != nil {
+		t.Fatalf("fresh repository LFS status = %+v", vm.LFSStatus)
+	}
+	gitFixture(t, repo, "config", "--unset", "core.hooksPath")
+	h.act.LFSInstall()
+	h.await(t, "repository-local LFS installation", func(vm views.ViewModel) bool {
+		return workDone(vm) && vm.LFSStatus.Enabled && vm.Toast != nil && vm.Toast.Text == "Installed Git LFS for this repository."
+	})
+	h.act.LFSTrack("*.bin")
+	h.await(t, "track .bin", func(vm views.ViewModel) bool {
+		return workDone(vm) && vm.LFSStatus.Enabled && slices.Equal(vm.LFSStatus.TrackedPatterns, []string{"*.bin"})
+	})
+	remote := filepath.Join(t.TempDir(), "origin.git")
+	gitFixture(t, repo, "init", "--bare", remote)
+	gitFixture(t, repo, "remote", "add", "origin", remote)
+	const file = "sample.bin"
+	content := strings.Repeat("asset-data", 400)
+	writeFixture(t, repo, file, content)
+	gitFixture(t, repo, "add", ".")
+	gitFixture(t, repo, "commit", "-m", "Store LFS asset")
+	gitFixture(t, repo, "push", "-u", "origin", "main")
+	pointer := gitFixture(t, repo, "show", "HEAD:"+file)
+	writeFixture(t, repo, file, pointer+"\n")
+	h.act.RefreshSelected()
+	h.await(t, "pointer count on refresh", func(vm views.ViewModel) bool {
+		return workDone(vm) && vm.LFSStatus.PointerCount == 1 && vm.LFSFiles == nil
+	})
+	readCalls := func() string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(shim, "calls"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	if calls := readCalls(); !strings.Contains(calls, "ls-files\n") || strings.Contains(calls, "ls-files --json\n") || strings.Contains(calls, "ls-files -l -s\n") {
+		t.Fatalf("refresh should request only LFS summaries, got %q", calls)
+	}
+	h.act.OpenLFSModal()
+	h.await(t, "tracked file loaded on open", func(vm views.ViewModel) bool {
+		return workDone(vm) && vm.LFSModalOpen && len(vm.LFSFiles) == 1 && vm.LFSFiles[0].SizeBytes == int64(len(content)) && !vm.LFSFiles[0].Downloaded
+	})
+	if calls := readCalls(); !strings.Contains(calls, "ls-files --json\n") && !strings.Contains(calls, "ls-files -l -s\n") {
+		t.Fatalf("opening the sheet did not request the LFS file details: %q", calls)
+	}
+	if strings.Contains(readCalls(), "locks --json\n") {
+		t.Fatal("git lfs locks was called before selecting the Locks tab")
+	}
+	h.act.LFSLoadLocks()
+	h.await(t, "locks loaded on demand", func(vm views.ViewModel) bool {
+		return vm.LFSLocksLoaded && !vm.LFSLocksLoading && slices.Equal(vm.LFSLocks, []model.LFSLock{{ID: "17", Path: file, Owner: "Art"}})
+	})
+	h.act.LFSRefreshLocks()
+	h.await(t, "explicit locks refresh", func(vm views.ViewModel) bool { return vm.LFSLocksLoaded && !vm.LFSLocksLoading })
+	if strings.Count(readCalls(), "locks --json\n") != 2 {
+		t.Fatal("expected a lock list request for each explicit load")
+	}
+	h.act.LFSPullFile(file)
+	h.await(t, "pull checked out the asset", func(vm views.ViewModel) bool {
+		return workDone(vm) && vm.LFSStatus.PointerCount == 0 && len(vm.LFSFiles) == 1 && vm.LFSFiles[0].Downloaded &&
+			vm.Toast != nil && vm.Toast.Text == "LFS pull complete."
+	})
+	got, err := os.ReadFile(filepath.Join(repo, file))
+	if err != nil || string(got) != content {
+		t.Fatalf("pulled file is not the expected asset: %v", err)
+	}
+	h.act.LFSPrune()
+	h.await(t, "prune complete", func(vm views.ViewModel) bool {
+		return workDone(vm) && vm.Toast != nil && vm.Toast.Text == "LFS prune complete."
+	})
+	h.act.LFSUntrack("*.bin")
+	h.await(t, "untrack removed pattern", func(vm views.ViewModel) bool { return workDone(vm) && len(vm.LFSStatus.TrackedPatterns) == 0 })
+	h.act.SelectRepo(plain)
+	h.await(t, "selection discards prior repo's LFS results", func(vm views.ViewModel) bool {
+		return vm.SelectedRepoPath == plain && workDone(vm) && !vm.LFSStatus.Enabled && !vm.LFSModalOpen && vm.LFSFiles == nil &&
+			!vm.LFSLocksLoaded && vm.LFSLocks == nil
+	})
+	if strings.Count(readCalls(), "locks --json\n") != 2 {
+		t.Fatal("refresh or selection unexpectedly fetched locks")
+	}
+}
 
 func testRoot(t *testing.T) string {
 	t.Helper()
@@ -263,6 +561,7 @@ func TestChangesDiffAndWrites(t *testing.T) {
 	h := testController(t, cfg)
 	h.scan(t, 1)
 	h.act.SelectRepo(repo)
+	h.act.SetMiddleTab(views.TabChanges)
 	waitChanges := func(step, file string, staged bool) views.ViewModel {
 		t.Helper()
 		return h.await(t, step, func(vm views.ViewModel) bool {
@@ -335,11 +634,126 @@ func TestChangesDiffAndWrites(t *testing.T) {
 	}
 }
 
+func TestRepositoryAndWorktreeHistoryLanding(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "app")
+	base := gitFixture(t, repo, "rev-parse", "HEAD")
+	gitFixture(t, repo, "switch", "-c", "active")
+	commitFile := func(path, file, contents string) string {
+		t.Helper()
+		writeFixture(t, path, file, contents+"\n")
+		gitFixture(t, path, "add", file)
+		gitFixture(t, path, "commit", "-m", file, "-m", contents)
+		return gitFixture(t, path, "rev-parse", "HEAD")
+	}
+	active := commitFile(repo, "active.txt", "active branch")
+	linked := filepath.Join(root, "linked")
+	gitFixture(t, repo, "worktree", "add", "-b", "review", linked)
+	review := commitFile(linked, "review.txt", "review branch")
+	second := initRepo(t, root, "second")
+	gitFixture(t, second, "switch", "-c", "release")
+	release := commitFile(second, "release.txt", "release branch")
+	writeFixture(t, second, "local.txt", "uncommitted change\n")
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	if got := h.Snapshot().MiddleTab; got != views.TabHistory {
+		t.Fatalf("initial tab = %v, want All Commits", got)
+	}
+	h.scan(t, 2)
+	awaitHead := func(path, ref, head, file, contents string) views.ViewModel {
+		t.Helper()
+		return h.await(t, "history landing for "+path, func(vm views.ViewModel) bool {
+			return vm.MiddleTab == views.TabHistory && vm.SelectedWorktreePath == path && !vm.BranchesLoading &&
+				vm.HighlightedRef == ref && vm.SelectedCommitHash == head && vm.ScrollToCommitHash == head &&
+				vm.ScrollToCommitSeq > 0 && vm.SelectedCommitDetail != nil && vm.SelectedCommitDetail.Hash == head &&
+				strings.TrimSpace(vm.SelectedCommitDetail.Body) == contents && !vm.CommitFilesLoading &&
+				len(vm.CommitFiles) == 1 && vm.CommitFiles[0].Path == file && vm.SelectedFilePath == file &&
+				!vm.DiffLoading && vm.CurrentDiff != nil && vm.CurrentDiff.Path == file && strings.Contains(vm.CurrentDiff.Raw, "+"+contents)
+		})
+	}
+	h.act.SelectRepo(repo)
+	vm := awaitHead(repo, "refs/heads/active", active, "active.txt", "active branch")
+	if vm.Commits[0].Hash != review {
+		t.Fatal("fixture must put another branch's commit before the active HEAD")
+	}
+	scroll := vm.ScrollToCommitSeq
+	h.act.JumpToRef("refs/heads/main", base)
+	h.await(t, "select a different branch", func(vm views.ViewModel) bool {
+		return vm.HighlightedRef == "refs/heads/main" && vm.SelectedCommitHash == base && vm.ScrollToCommitSeq > scroll
+	})
+	newReview := commitFile(linked, "new-review.txt", "updated review branch")
+	h.act.RefreshSelected()
+	h.await(t, "history refresh preserves explicit branch selection", func(vm views.ViewModel) bool {
+		return !vm.Scanning && !vm.BranchesLoading && commitIndex(vm.Commits, newReview) >= 0 &&
+			vm.HighlightedRef == "refs/heads/main" && vm.SelectedCommitHash == base
+	})
+	h.act.SelectCommit(review)
+	beforeRefresh := h.Snapshot()
+	h.act.RefreshSelected()
+	vm = h.await(t, "refresh after clicking a commit", func(vm views.ViewModel) bool {
+		return !vm.Scanning && !vm.BranchesLoading && vm.LastScanAt.After(beforeRefresh.LastScanAt)
+	})
+	if vm.HighlightedRef != "" || vm.SelectedCommitHash != review {
+		t.Fatalf("refresh changed the plain commit selection: highlighted ref %q, commit %q, want commit %q", vm.HighlightedRef, vm.SelectedCommitHash, review)
+	}
+	h.act.SelectWorktree(repo, linked)
+	awaitHead(linked, "refs/heads/review", newReview, "new-review.txt", "updated review branch")
+	h.act.SelectRepo(second)
+	awaitHead(second, "refs/heads/release", release, "release.txt", "release branch")
+
+	h.act.SetMiddleTab(views.TabChanges)
+	h.await(t, "local changes after leaving history", func(vm views.ViewModel) bool {
+		return vm.MiddleTab == views.TabChanges && hasFile(vm.Changes, "local.txt", false)
+	})
+	h.act.SelectFile("local.txt", false)
+	h.await(t, "working tree diff", func(vm views.ViewModel) bool {
+		return vm.CurrentDiff != nil && vm.CurrentDiff.Path == "local.txt" && strings.Contains(vm.CurrentDiff.Raw, "+uncommitted change")
+	})
+	h.act.SetMiddleTab(views.TabHistory)
+	awaitHead(second, "refs/heads/release", release, "release.txt", "release branch")
+}
+
+func TestUnbornRepositoryHistoryLanding(t *testing.T) {
+	root := testRoot(t)
+	empty := filepath.Join(root, "empty")
+	gitFixture(t, root, "init", "-b", "main", empty)
+	orphan := initRepo(t, root, "orphan")
+	tip := gitFixture(t, orphan, "rev-parse", "HEAD")
+	gitFixture(t, orphan, "symbolic-ref", "HEAD", "refs/heads/unborn")
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 2)
+	h.act.SelectRepo(empty)
+	h.await(t, "empty history finished loading", func(vm views.ViewModel) bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return !vm.BranchesLoading && h.historyRequest.cancel == nil
+	})
+	if vm := h.Snapshot(); vm.MiddleTab != views.TabHistory || len(vm.Commits) != 0 || vm.SelectedCommitHash != "" ||
+		vm.SelectedCommitDetail != nil || vm.CurrentDiff != nil || vm.Toast != nil {
+		t.Fatalf("unexpected empty history: commits=%d selected=%q toast=%+v", len(vm.Commits), vm.SelectedCommitHash, vm.Toast)
+	}
+	h.act.SelectRepo(orphan)
+	h.await(t, "unborn HEAD falls back to the first visible commit", func(vm views.ViewModel) bool {
+		return vm.SelectedCommitHash == tip && vm.ScrollToCommitHash == tip &&
+			vm.CurrentDiff != nil && vm.CurrentDiff.Path == "code.go" && vm.Toast == nil
+	})
+}
+
 func TestHistoryPagesSearchAndCommitDiff(t *testing.T) {
 	root := testRoot(t)
 	repo := initRepo(t, root, "history")
+	var old string
 	for i := 1; i <= commitPageSize; i++ {
 		gitFixture(t, repo, "commit", "--allow-empty", "-m", fmt.Sprintf("Page commit %03d", i))
+		if i == 1 {
+			old = gitFixture(t, repo, "rev-parse", "HEAD")
+			gitFixture(t, repo, "branch", "old-tip", old)
+		}
 	}
 	writeFixture(t, repo, "code.go", "package sample\n\nconst value = 3\n")
 	gitFixture(t, repo, "commit", "-am", "Unique review update")
@@ -355,6 +769,17 @@ func TestHistoryPagesSearchAndCommitDiff(t *testing.T) {
 	if vm.Commits[0].Subject != "Unique review update" {
 		t.Fatalf("newest history item = %+v", vm.Commits[0])
 	}
+	if commitIndex(vm.Commits, old) >= 0 {
+		t.Fatalf("SHA fixture %s was already on the first page", old)
+	}
+	h.act.SetCommitSearch(strings.ToUpper(old[:7]))
+	h.await(t, "SHA searches past the first page", func(vm views.ViewModel) bool {
+		return len(vm.Commits) == 1 && vm.Commits[0].Hash == old && vm.Commits[0].Graph != nil && !vm.HasMoreCommits
+	})
+	h.act.SetCommitSearch("")
+	h.await(t, "reset SHA search", func(vm views.ViewModel) bool {
+		return len(vm.Commits) == commitPageSize && vm.HasMoreCommits
+	})
 	h.act.LoadMoreCommits()
 	vm = h.await(t, "second page", func(vm views.ViewModel) bool {
 		return len(vm.Commits) == commitPageSize+2 && !vm.HasMoreCommits
@@ -362,6 +787,11 @@ func TestHistoryPagesSearchAndCommitDiff(t *testing.T) {
 	if vm.Commits[len(vm.Commits)-1].Subject != "Initial commit" {
 		t.Fatal("pagination missed the first commit")
 	}
+	h.act.SetMiddleTab(views.TabChanges)
+	h.act.JumpToRef("refs/heads/old-tip", "")
+	h.await(t, "ref jump extends the initial page", func(vm views.ViewModel) bool {
+		return vm.SelectedCommitHash == old && vm.ScrollToCommitHash == old && len(vm.Commits) == commitPageSize+2
+	})
 	h.act.SetCommitSearch("unique REVIEW")
 	vm = h.await(t, "filtered log", func(vm views.ViewModel) bool { return len(vm.Commits) == 1 && !vm.HasMoreCommits })
 	h.act.SelectCommit(vm.Commits[0].Hash)
@@ -376,7 +806,7 @@ func TestHistoryPagesSearchAndCommitDiff(t *testing.T) {
 	h.await(t, "history path search", func(vm views.ViewModel) bool { return len(vm.Commits) == 2 && !vm.HasMoreCommits })
 }
 
-func TestBranchReviewAndLocalBatch(t *testing.T) {
+func TestWorktreePushAndLocalBatch(t *testing.T) {
 	root := testRoot(t)
 	repo := initRepo(t, root, "app")
 	remote := filepath.Join(t.TempDir(), "origin.git")
@@ -404,14 +834,6 @@ func TestBranchReviewAndLocalBatch(t *testing.T) {
 		t.Fatalf("root failed to select repository: %v", err)
 	}
 	h.act.SelectWorktree(repo, linked)
-	h.act.SetMiddleTab(views.TabBranch)
-	h.await(t, "branch changes", func(vm views.ViewModel) bool {
-		return vm.BranchBase == "main" && hasFile(vm.BranchChanges, "code.go", false)
-	})
-	h.act.SelectFile("code.go", false)
-	h.await(t, "branch worktree diff", func(vm views.ViewModel) bool {
-		return vm.CurrentDiff != nil && strings.Contains(vm.CurrentDiff.Raw, "value = 4")
-	})
 	h.act.Push()
 	h.await(t, "push worktree branch to local bare repository", func(vm views.ViewModel) bool {
 		return !vm.Pushing && vm.Toast != nil && vm.Toast.Kind == views.ToastSuccess
@@ -463,6 +885,7 @@ exec "$actual_git" "$@"
 	h := testController(t, cfg)
 	h.scan(t, 1)
 	h.act.SelectRepo(repo)
+	h.act.SetMiddleTab(views.TabChanges)
 	h.await(t, "ready for diff requests", func(vm views.ViewModel) bool { return len(vm.Changes) == 2 })
 	h.act.SelectFile("older.go", false)
 	waitForMarker(t, shim, "diff.started")
@@ -589,7 +1012,7 @@ func TestRequestGenerationRejectsCompletedStaleResult(t *testing.T) {
 	}
 }
 
-func TestHistoryBranchScopeAndCommitDetail(t *testing.T) {
+func TestAllBranchHistoryJumpAndCommitDetail(t *testing.T) {
 	root := testRoot(t)
 	repo := initRepo(t, root, "history")
 	parent := gitFixture(t, repo, "rev-parse", "HEAD")
@@ -606,7 +1029,7 @@ func TestHistoryBranchScopeAndCommitDetail(t *testing.T) {
 	h.act.SelectRepo(repo)
 	h.act.SetMiddleTab(views.TabHistory)
 	vm := h.await(t, "all branch history", func(vm views.ViewModel) bool {
-		return vm.HistoryAllBranches && len(vm.Commits) == 3 && !vm.BranchesLoading
+		return len(vm.Commits) == 3 && !vm.BranchesLoading
 	})
 	if vm.CommitMaxLanes < 2 {
 		t.Fatalf("diverged tips require two lanes: %+v", vm.Commits)
@@ -618,16 +1041,12 @@ func TestHistoryBranchScopeAndCommitDetail(t *testing.T) {
 	if want := []string{parent}; !slices.Equal(vm.SelectedCommitDetail.Parents, want) {
 		t.Errorf("parents: %v, want %v", vm.SelectedCommitDetail.Parents, want)
 	}
-	h.act.ToggleHistoryAllBranches()
-	vm = h.await(t, "current branch history", func(vm views.ViewModel) bool {
-		return !vm.HistoryAllBranches && len(vm.Commits) == 2 && vm.SelectedCommitDetail == nil
-	})
-	if vm.Commits[0].Subject != "Main change" || vm.Commits[0].Graph == nil || !vm.Commits[0].Graph.IsHead {
-		t.Fatalf("current branch tip: %+v", vm.Commits[0])
-	}
-	h.act.SetHistoryBranch("refs/heads/topic")
-	h.await(t, "topic branch history", func(vm views.ViewModel) bool {
-		return vm.HistoryBranchRef == "refs/heads/topic" && len(vm.Commits) == 2 && vm.Commits[0].Hash == topic
+	before := vm.ScrollToCommitSeq
+	h.act.JumpToRef("refs/heads/topic", "")
+	h.await(t, "topic tip centered in all-branch history", func(vm views.ViewModel) bool {
+		return vm.HighlightedRef == "refs/heads/topic" && vm.SelectedCommitHash == topic && len(vm.Commits) == 3 &&
+			vm.ScrollToCommitSeq > before && vm.ScrollToCommitHash == topic &&
+			slices.ContainsFunc(vm.Commits, func(c model.CommitItem) bool { return c.Subject == "Main change" && c.Graph.IsHead })
 	})
 }
 
@@ -659,7 +1078,7 @@ func TestHistorySortInspectorAndTags(t *testing.T) {
 	h := testController(t, cfg)
 	h.scan(t, 1)
 	h.act.SelectRepo(repo)
-	h.act.SetHistoryBranch("") // Explorer's All Commits row.
+	h.act.SetMiddleTab(views.TabHistory)
 	vm := h.await(t, "initial history and refs", func(vm views.ViewModel) bool {
 		return len(vm.Commits) == 6 && !vm.BranchesLoading
 	})
@@ -674,7 +1093,7 @@ func TestHistorySortInspectorAndTags(t *testing.T) {
 	}
 	h.act.SetHistorySortOrder(model.SortByTopo)
 	vm = h.await(t, "topological graph", func(vm views.ViewModel) bool {
-		return vm.HistorySortOrder == model.SortByTopo && len(vm.Commits) == 6
+		return vm.HistorySortOrder == model.SortByTopo && len(vm.Commits) == 6 && vm.Commits[2].Subject == "side one"
 	})
 	if vm.Commits[2].Subject != "side one" || vm.Commits[2].Graph == nil || vm.CommitMaxLanes < 2 {
 		t.Fatalf("topological commit and graph: %+v", vm.Commits[2])
@@ -691,13 +1110,9 @@ func TestHistorySortInspectorAndTags(t *testing.T) {
 	if vm := h.Snapshot(); vm.InspectorTab != views.TabInspectorChanges || vm.SelectedCommitHash == "" {
 		t.Errorf("switching inspector tabs lost selection or tab: %+v", vm.SelectedCommitDetail)
 	}
-	h.act.SetHistoryBranch("refs/tags/v2")
+	h.act.JumpToRef("refs/tags/v2", vm.Tags[0].HeadSHA)
 	h.await(t, "annotated tag resolves to its commit", func(vm views.ViewModel) bool {
-		return vm.HistoryBranchRef == "refs/tags/v2" && vm.SelectedCommitHash == sideTip && len(vm.Commits) == 1
-	})
-	h.act.SetHistoryBranch("")
-	h.await(t, "all commits clear ref filter", func(vm views.ViewModel) bool {
-		return vm.HistoryAllBranches && vm.HistoryBranchRef == "" && len(vm.Commits) == 6
+		return vm.HighlightedRef == "refs/tags/v2" && vm.SelectedCommitHash == sideTip && len(vm.Commits) == 6
 	})
 }
 
@@ -796,10 +1211,9 @@ func TestBranchActionsAndConflictRecovery(t *testing.T) {
 	settled := func(vm views.ViewModel) bool { return !vm.SyncRunning && !vm.BranchesLoading && vm.BusyMessage == "" }
 	h.await(t, "branches loaded", settled)
 
-	h.act.OpenBranchModal("switch")
 	h.act.SwitchBranch("refs/heads/side")
-	h.await(t, "switched to side via modal", func(vm views.ViewModel) bool {
-		return settled(vm) && !vm.BranchModalOpen && vm.SelectedRepo.Branch == "side"
+	h.await(t, "switched to side", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.SelectedRepo.Branch == "side"
 	})
 	h.act.SwitchBranch("refs/heads/main")
 	h.await(t, "switched to main", func(vm views.ViewModel) bool {
@@ -841,10 +1255,9 @@ func TestBranchActionsAndConflictRecovery(t *testing.T) {
 	gitFixture(t, repo, "commit", "-am", "Conflicting current")
 	before := gitFixture(t, repo, "rev-parse", "HEAD")
 
-	h.act.OpenBranchModal("ff")
 	h.act.FastForwardBranch("refs/heads/conflict")
 	h.await(t, "fast-forward divergence", func(vm views.ViewModel) bool {
-		return settled(vm) && strings.Contains(vm.BranchModalError, "use Merge or Rebase")
+		return settled(vm) && vm.Toast != nil && strings.Contains(vm.Toast.Text, "use Merge or Rebase")
 	})
 	for _, tc := range []struct {
 		action string
@@ -855,12 +1268,11 @@ func TestBranchActionsAndConflictRecovery(t *testing.T) {
 		{"rebase", model.OpRebase, func() { h.act.RebaseBranch("refs/heads/conflict") }},
 	} {
 		t.Run(tc.action, func(t *testing.T) {
-			h.act.SetBranchModalAction(tc.action)
 			tc.run()
 			h.await(t, "reported "+tc.action+" conflict", func(vm views.ViewModel) bool {
 				return settled(vm) && vm.OperationState.InProgress && vm.OperationState.HasConflicts &&
 					vm.OperationState.Kind == tc.kind && slices.Equal(vm.OperationState.ConflictFiles, []string{"code.go"}) &&
-					strings.Contains(vm.BranchModalError, "unresolved conflicts") &&
+					vm.Toast != nil && strings.Contains(vm.Toast.Text, "unresolved conflicts") &&
 					(tc.kind != model.OpRebase || (vm.RebaseStep == 1 && vm.RebaseTotal == 1))
 			})
 			h.act.AbortOperation()
@@ -872,7 +1284,6 @@ func TestBranchActionsAndConflictRecovery(t *testing.T) {
 			}
 		})
 	}
-	h.act.CloseBranchModal()
 	h.act.CherryPickCommit("refs/heads/conflict")
 	h.await(t, "cherry-pick sidebar badge and banner", func(vm views.ViewModel) bool {
 		return settled(vm) && vm.RepoOperations[repo] == branch.OpCherryPick &&
@@ -908,11 +1319,142 @@ func TestFontAdjustmentPersistsLatestAndResets(t *testing.T) {
 	h.act.AdjustMonoFontSize(3)
 	h.Close()
 	got, err := config.Load(h.cfgPath)
-	if err != nil || got.UI != (config.UIConfig{FontSize: 12, MonoFontSize: 15}) {
+	if err != nil || got.UI != (config.UIConfig{FontSize: 12, MonoFontSize: 15, Appearance: "system"}) {
 		t.Fatalf("saved fonts = %+v, %v", got, err)
 	}
 	if cfg.UI != (config.UIConfig{FontSize: 15, MonoFontSize: 18}) {
 		t.Fatal("controller mutated the config shared with services")
+	}
+}
+
+func TestSettingsAppearanceFollowsSystemAndPersists(t *testing.T) {
+	for _, mode := range []string{"system", "light", "dark"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.UI.Appearance = "dark"
+			h := testController(t, cfg)
+			if !h.Snapshot().DarkMode {
+				t.Fatal("initial dark override was ignored")
+			}
+			// Exercise rapid writes alongside typography changes.
+			h.act.SetAppearance("light")
+			h.act.SetAppearance("dark")
+			h.act.AdjustUIFontSize(2)
+			h.act.SetAppearance(mode)
+			for _, systemDark := range []bool{true, false} {
+				h.setSystemAppearance(systemDark)
+				vm := h.Snapshot()
+				wantDark := mode == "dark" || mode == "system" && systemDark
+				if vm.AppearanceMode != mode || vm.Config.UI.Appearance != mode || vm.DarkMode != wantDark {
+					t.Fatalf("%s with system dark=%v: effective dark=%v, mode=%q", mode, systemDark, vm.DarkMode, vm.AppearanceMode)
+				}
+			}
+			h.act.SetAppearance("invalid")
+			h.Close()
+			saved, err := config.Load(h.cfgPath)
+			if err != nil || saved.UI.Appearance != mode || saved.UI.FontSize != 14 {
+				t.Fatalf("persisted %s: %+v, %v", mode, saved, err)
+			}
+			if cfg.UI.Appearance != "dark" || cfg.UI.FontSize != 12 {
+				t.Fatal("the original configuration changed")
+			}
+		})
+	}
+}
+
+func TestSettingsControllerOpensSwitchesAndCloses(t *testing.T) {
+	h := testController(t, config.Default())
+	if vm := h.Snapshot(); vm.SettingsOpen || vm.ConfigPath != h.cfgPath || vm.Config == nil {
+		t.Fatalf("initial settings: open=%v, path=%q, config=%v", vm.SettingsOpen, vm.ConfigPath, vm.Config != nil)
+	}
+	h.act.OpenSettings(views.SettingsAppearance)
+	if vm := h.Snapshot(); !vm.SettingsOpen || vm.SettingsTab != views.SettingsAppearance {
+		t.Fatal("direct open did not select Appearance")
+	}
+	h.act.SetSettingsTab(views.SettingsWorkspace)
+	if vm := h.Snapshot(); !vm.SettingsOpen || vm.SettingsTab != views.SettingsWorkspace {
+		t.Fatal("navigation did not select Workspace")
+	}
+	h.act.OpenSettings(views.SettingsShortcuts)
+	h.act.CloseSettings()
+	if vm := h.Snapshot(); vm.SettingsOpen || vm.SettingsTab != views.SettingsShortcuts {
+		t.Fatal("close did not preserve the selected tab")
+	}
+}
+
+func TestSaveConfigReconfiguresServicesAndRescans(t *testing.T) {
+	root, nextRoot := testRoot(t), testRoot(t)
+	repo := initRepo(t, root, "first")
+	nextRepo := initRepo(t, nextRoot, "second")
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectRepo(repo)
+	h.act.SetMiddleTab(views.TabChanges)
+	invalid := h.Snapshot().Config.Clone()
+	invalid.FetchConcurrency = 0
+	if err := h.act.SaveConfig(invalid, true); err == nil {
+		t.Fatal("invalid config accepted")
+	}
+	if _, err := os.Stat(h.cfgPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid config touched the disk: %v", err)
+	}
+
+	tools := h.Snapshot().Config.Clone()
+	tools.External.Editor = ""
+	tools.Diff.MaxFileBytes = 1
+	if err := h.act.SaveConfig(tools, false); err != nil {
+		t.Fatal(err)
+	}
+	toolsSaved := h.await(t, "tools saved without rescan", func(vm views.ViewModel) bool { return vm.SettingsSaved == 1 })
+	if toolsSaved.Scanning || toolsSaved.SelectedRepoPath != repo || toolsSaved.Config.Diff.MaxFileBytes != 1 {
+		t.Fatalf("save-only altered selection or missed diff limits: %+v", toolsSaved.Config)
+	}
+	h.act.OpenExternal(workspace.ToolEditor)
+	h.await(t, "new external editor reaches the launcher", func(vm views.ViewModel) bool {
+		return vm.Toast != nil && strings.Contains(vm.Toast.Text, "no application configured")
+	})
+	writeFixture(t, repo, "code.go", "package updated\n")
+	h.act.RefreshSelected()
+	h.await(t, "refresh loads changed file", func(vm views.ViewModel) bool {
+		return !vm.Scanning && slices.ContainsFunc(vm.Changes, func(f model.FileChange) bool { return f.Path == "code.go" })
+	})
+	h.act.SelectFile("code.go", false)
+	h.await(t, "new diff limit reaches the diff service", func(vm views.ViewModel) bool {
+		return vm.CurrentDiff != nil && vm.CurrentDiff.TooLarge
+	})
+
+	next := h.Snapshot().Config.Clone()
+	next.Roots = []string{nextRoot}
+	if err := h.act.SaveConfig(next, true); err != nil {
+		t.Fatal(err)
+	}
+	h.act.SetAppearance("dark")
+	h.await(t, "rescan applied new roots and removed the old selection", func(vm views.ViewModel) bool {
+		return vm.SettingsSaved == 2 && !vm.Scanning && vm.SelectedRepo == nil &&
+			slices.Equal(visiblePaths(vm), []string{nextRepo})
+	})
+	h.Close()
+	saved, err := config.Load(h.cfgPath)
+	if err != nil || !slices.Equal(saved.Roots, []string{nextRoot}) || saved.External.Editor != "" || saved.UI.Appearance != "dark" {
+		t.Fatalf("config after rescan and theme change = %+v, %v", saved, err)
+	}
+}
+
+func TestSaveConfigDiskErrorKeepsLiveSettings(t *testing.T) {
+	h := testController(t, config.Default())
+	if err := os.Mkdir(h.cfgPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	draft := h.Snapshot().Config.Clone()
+	draft.External.Editor = "Other"
+	if err := h.act.SaveConfig(draft, true); err != nil {
+		t.Fatal(err)
+	}
+	vm := h.await(t, "save error", func(vm views.ViewModel) bool { return vm.SettingsError != "" })
+	if vm.SettingsSaving || vm.SettingsSaved != 0 || vm.Scanning || vm.Config.External.Editor != "Cursor" {
+		t.Fatalf("failed save altered live settings: %+v", vm.Config)
 	}
 }
 
@@ -1031,6 +1573,7 @@ func TestV4StashPreviewAndFileHistory(t *testing.T) {
 	h := testController(t, cfg)
 	h.scan(t, 1)
 	h.act.SelectRepo(repo)
+	h.act.SetMiddleTab(views.TabChanges)
 	h.await(t, "loaded working changes", func(vm views.ViewModel) bool { return !vm.BranchesLoading && len(vm.Changes) == 3 })
 	save := func(d views.ActionDialog, input views.ActionInput) {
 		t.Helper()
@@ -1044,7 +1587,7 @@ func TestV4StashPreviewAndFileHistory(t *testing.T) {
 	partial := vm.Stashes[0]
 	h.act.SelectStash(partial)
 	h.await(t, "preview partial stash", func(vm views.ViewModel) bool {
-		return vm.SelectedStash != nil && !vm.StashFilesLoading && len(vm.StashFiles) == 1 && vm.StashFiles[0].Path == "code.go"
+		return vm.MiddleTab == views.TabChanges && vm.SelectedStash != nil && !vm.StashFilesLoading && len(vm.StashFiles) == 1 && vm.StashFiles[0].Path == "code.go"
 	})
 	h.act.SelectCommitFile("code.go")
 	h.await(t, "stash diff", func(vm views.ViewModel) bool {
@@ -1052,8 +1595,7 @@ func TestV4StashPreviewAndFileHistory(t *testing.T) {
 	})
 	h.act.FileHistory("code.go")
 	h.await(t, "file history", func(vm views.ViewModel) bool {
-		return vm.MiddleTab == views.TabHistory && vm.CommitFileFilter == "code.go" && vm.HistoryAllBranches &&
-			vm.HistoryBranchRef == "" && vm.SelectedStash == nil &&
+		return vm.MiddleTab == views.TabHistory && vm.CommitFileFilter == "code.go" && vm.SelectedStash == nil &&
 			slices.ContainsFunc(vm.Commits, func(c model.CommitItem) bool { return c.Subject == "Initial commit" }) &&
 			!slices.ContainsFunc(vm.Commits, func(c model.CommitItem) bool { return c.Subject == "Other file" })
 	})
@@ -1082,5 +1624,183 @@ func TestV4StashPreviewAndFileHistory(t *testing.T) {
 	save(views.ActionDialog{Kind: views.ActionDropStash, Stash: vm.Stashes[0]}, views.ActionInput{})
 	h.await(t, "dropped stash", func(vm views.ViewModel) bool {
 		return vm.BusyMessage == "" && !vm.BranchesLoading && vm.ActionDialog == nil && len(vm.Stashes) == 0
+	})
+}
+
+func TestCheckoutGesturesThroughLiveController(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "checkout")
+	base := gitFixture(t, repo, "rev-parse", "HEAD")
+	gitFixture(t, repo, "switch", "-c", "topic")
+	writeFixture(t, repo, "code.go", "package sample\n\nconst value = 2\n")
+	gitFixture(t, repo, "commit", "-am", "Topic implementation")
+	tip := gitFixture(t, repo, "rev-parse", "HEAD")
+	gitFixture(t, repo, "tag", "-a", "release", "-m", "Release topic", tip)
+	gitFixture(t, repo, "switch", "main")
+	gitFixture(t, repo, "remote", "add", "origin", filepath.Join(root, "unused.git"))
+	gitFixture(t, repo, "update-ref", "refs/remotes/origin/tracked", tip)
+	linked := filepath.Join(t.TempDir(), "linked")
+	gitFixture(t, repo, "worktree", "add", "-b", "held", linked)
+	linked, err := filepath.EvalSymlinks(linked)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectRepo(repo)
+	settled := func(vm views.ViewModel) bool { return !vm.BranchesLoading && vm.BusyMessage == "" }
+	vm := h.await(t, "refs ready", func(vm views.ViewModel) bool { return settled(vm) && len(vm.Tags) == 1 })
+	snapshot := ui.NewSignal(&vm)
+	tester := ui.NewTester(func() { views.LiveRoot(snapshot, h.act, views.NewSplitState()) }, 1100, 700)
+	publish := func(step string, match func(views.ViewModel) bool) {
+		t.Helper()
+		next := h.await(t, step, match)
+		snapshot.Set(&next)
+		tester.Frame()
+	}
+	click := func(label string) {
+		t.Helper()
+		if err := tester.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	doubleClick := func(label string, afterFirst func()) {
+		t.Helper()
+		r, ok := tester.Find(label)
+		if !ok {
+			t.Fatalf("no row %q in %v", label, tester.Texts())
+		}
+		tester.ClickAt(r.Center())
+		afterFirst()
+		tester.ClickCount(r.Center(), 2)
+	}
+	selected := func(hash string) func() {
+		return func() {
+			publish("first click selects and jumps", func(vm views.ViewModel) bool {
+				return vm.SelectedCommitHash == hash && len(vm.Commits) >= 2
+			})
+		}
+	}
+	onBranch := func(name string) func(views.ViewModel) bool {
+		return func(vm views.ViewModel) bool { return settled(vm) && vm.SelectedRepo.Branch == name }
+	}
+	doubleClick("Branch topic", selected(tip))
+	publish("double-click switched cleanly", onBranch("topic"))
+	doubleClick("Branch origin/tracked", selected(tip))
+	publish("double-click created a tracking branch", onBranch("tracked"))
+	if upstream := gitFixture(t, repo, "rev-parse", "--abbrev-ref", "@{upstream}"); upstream != "origin/tracked" {
+		t.Fatalf("tracked upstream = %s", upstream)
+	}
+	gitFixture(t, repo, "switch", "topic")
+	h.act.RefreshSelected()
+	publish("selected topic again", onBranch("topic"))
+	// Modify the file after the last refresh so Git itself reports the checkout conflict.
+	writeFixture(t, repo, "code.go", "package sample\n\nconst value = 3\n")
+	writeFixture(t, repo, "untracked.txt", "keep this in the stash\n")
+	doubleClick("Branch main", selected(base))
+	publish("dirty checkout fallback", func(vm views.ViewModel) bool {
+		return vm.ActionDialog != nil && vm.ActionDialog.Kind == views.ActionStashSwitch
+	})
+	click("Stash & Switch")
+	publish("stash and switch completed", func(vm views.ViewModel) bool {
+		return onBranch("main")(vm) && vm.ActionDialog == nil && len(vm.Stashes) == 1
+	})
+	if status := gitFixture(t, repo, "status", "--porcelain"); status != "" {
+		t.Fatalf("checkout left a dirty worktree: %s", status)
+	}
+	if saved := gitFixture(t, repo, "show", "stash@{0}^3:untracked.txt"); saved != "keep this in the stash" {
+		t.Fatalf("untracked data in stash = %q", saved)
+	}
+
+	doubleClick("Branch held", selected(base))
+	publish("held branch opens worktree dialog", func(vm views.ViewModel) bool {
+		return vm.ActionDialog != nil && vm.ActionDialog.Kind == views.ActionJumpWorktree && vm.ActionDialog.WorktreePath == linked
+	})
+	click("Jump to Worktree")
+	publish("linked worktree selected", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.SelectedWorktreePath == linked && vm.ActionDialog == nil && len(vm.Commits) >= 2
+	})
+	doubleClick("Topic implementation", selected(tip))
+	publish("commit checkout confirmation", func(vm views.ViewModel) bool {
+		return vm.ActionDialog != nil && vm.ActionDialog.Kind == views.ActionCheckoutCommit && vm.ActionDialog.Base == tip
+	})
+	click("New Branch Here…")
+	publish("new branch starts at the commit", func(vm views.ViewModel) bool {
+		return vm.ActionDialog != nil && vm.ActionDialog.Kind == views.ActionNewBranch && vm.ActionDialog.Base == tip
+	})
+	click("Cancel")
+	publish("cancel new branch", func(vm views.ViewModel) bool { return vm.ActionDialog == nil })
+	doubleClick("release", selected(tip))
+	publish("annotated tag checkout confirmation", func(vm views.ViewModel) bool {
+		return vm.ActionDialog != nil && vm.ActionDialog.Kind == views.ActionCheckoutCommit && vm.ActionDialog.Base == "refs/tags/release"
+	})
+	click("Checkout (Detached HEAD)")
+	publish("detached at tagged commit", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.SelectedWorktree.IsDetached && vm.SelectedWorktree.HeadSHA == tip
+	})
+}
+
+func TestCompareCommitAndRefRanges(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "compare")
+	base := gitFixture(t, repo, "rev-parse", "HEAD")
+	gitFixture(t, repo, "switch", "-c", "topic")
+	writeFixture(t, repo, "code.go", "package sample\n\nconst value = 2\n")
+	writeFixture(t, repo, "extra.txt", "new file\n")
+	gitFixture(t, repo, "add", "code.go", "extra.txt")
+	gitFixture(t, repo, "commit", "-m", "Topic changes")
+	tip := gitFixture(t, repo, "rev-parse", "HEAD")
+	gitFixture(t, repo, "switch", "main")
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectRepo(repo)
+	h.act.SetMiddleTab(views.TabHistory)
+	h.await(t, "history ready", func(vm views.ViewModel) bool { return len(vm.Commits) == 2 })
+	h.act.SelectCommit(base)
+	h.act.CompareSelectCommit(tip)
+	h.await(t, "range file list and first diff", func(vm views.ViewModel) bool {
+		return vm.SelectedCommitHash == base && vm.CompareCommitHash == tip && len(vm.CompareFiles) == 2 &&
+			vm.CurrentDiff != nil && strings.Contains(vm.CurrentDiff.Raw, "+const value = 2")
+	})
+	h.act.SelectCompareFile("extra.txt")
+	vm := h.await(t, "selected second diff", func(vm views.ViewModel) bool {
+		return vm.CurrentDiff != nil && vm.CurrentDiff.Path == "extra.txt" && strings.Contains(vm.CurrentDiff.Raw, "+new file")
+	})
+	h.act.RefreshSelected()
+	h.await(t, "refresh preserves the range and selected diff", func(current views.ViewModel) bool {
+		return !current.Scanning && current.LastScanAt.After(vm.LastScanAt) &&
+			current.SelectedCommitHash == base && current.CompareCommitHash == tip &&
+			current.CurrentDiff != nil && current.CurrentDiff.Path == "extra.txt"
+	})
+	h.act.SwapCompare()
+	h.await(t, "swapped range reverses the selected patch", func(vm views.ViewModel) bool {
+		return vm.SelectedCommitHash == tip && vm.CompareCommitHash == base && vm.CurrentDiff != nil &&
+			vm.CurrentDiff.Path == "extra.txt" && strings.Contains(vm.CurrentDiff.Raw, "-new file")
+	})
+	h.act.ClearCompare()
+	h.await(t, "inspect the swapped anchor", func(vm views.ViewModel) bool {
+		return vm.CompareCommitHash == "" && vm.SelectedCommitHash == tip && len(vm.CompareFiles) == 0 && len(vm.CommitFiles) == 2
+	})
+	h.act.JumpToRef("refs/heads/main", "")
+	h.act.CompareSelectRef("refs/heads/topic", "topic", tip[:7])
+	h.await(t, "compare two branches after back-to-back clicks", func(vm views.ViewModel) bool {
+		return vm.SelectedCommitHash == base && vm.CompareCommitHash == tip &&
+			vm.CompareRefA == "refs/heads/main" && vm.CompareRefB == "refs/heads/topic" &&
+			vm.CompareLabelA == "main" && vm.CompareLabelB == "topic" && vm.CurrentDiff != nil
+	})
+	h.act.CompareSelectCommit(tip)
+	h.await(t, "clicking the existing target exits compare", func(vm views.ViewModel) bool {
+		return vm.CompareCommitHash == "" && vm.SelectedCommitHash == base
+	})
+	h.act.CompareSelectCommit(tip)
+	h.act.SelectCommit(tip)
+	h.await(t, "plain click selects one commit", func(vm views.ViewModel) bool {
+		return vm.CompareCommitHash == "" && vm.CompareRefA == "" && vm.SelectedCommitHash == tip
 	})
 }

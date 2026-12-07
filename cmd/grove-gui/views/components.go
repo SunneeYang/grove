@@ -293,62 +293,46 @@ func EmptyState(p theme.Palette, title, subtitle string) ui.Element {
 
 // ActionButton renders a restrained native-feeling toolbar or form action button.
 func ActionButton(p theme.Palette, label string, variant ButtonVariant, disabled bool, onClick func()) ui.Element {
-	bg, hoverBg, pressedBg := s.Transparent, p.BgHover, p.BgPressed
-	fg := p.TextPrimary
-	border := s.Transparent
-	weight := s.Medium
+	return actionButton(func() theme.Palette { return p }, label, func() ButtonVariant { return variant }, func() bool { return disabled }, onClick)
+}
 
-	switch variant {
-	case BtnSecondary:
-		bg = p.BgControl
-		border = p.BorderStrong
-	case BtnPrimary:
-		bg = p.AccentFill
-		hoverBg = p.AccentHover
-		pressedBg = p.AccentPressed
-		fg = p.TextInverse
-		weight = s.Semibold
-	case BtnDanger:
-		bg = p.DangerBg
-		hoverBg = p.Danger.Alpha(0.18)
-		pressedBg = p.Danger.Alpha(0.26)
-		fg = p.Danger
-		border = p.Danger.Alpha(0.30)
-	}
-
-	cursor := s.CursorPointer
-	if disabled {
-		cursor = s.CursorDefault
-	}
-
-	btn := ui.ButtonBase().
-		Disabled(disabled).
-		Style(
-			s.Height(p.SearchHeight),
-			s.Padding(0, 8),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.Radius(theme.RadiusMd),
-			s.Background(bg),
-			s.BorderWidth(1),
-			s.BorderColor(border),
-			s.Cursor(cursor),
-			s.NoShrink(true),
-			s.Hover(s.Background(hoverBg)),
-			s.Pressed(s.Background(pressedBg)),
-		)
-	if onClick != nil && !disabled {
-		btn = btn.OnClick(onClick)
+func actionButton(palette func() theme.Palette, label string, variant func() ButtonVariant, disabled func() bool, onClick func()) ui.Element {
+	btn := ui.ButtonBase().Disabled(disabled).Style(
+		s.Padding(0, 8), s.Align(s.Center), s.Justify(s.Center), s.Radius(theme.RadiusMd),
+		s.BorderWidth(1), s.NoShrink(true),
+		s.Dynamic(func() s.Attr {
+			p := palette()
+			bg, hoverBg, pressedBg, border := s.Transparent, p.BgHover, p.BgPressed, s.Transparent
+			switch variant() {
+			case BtnSecondary:
+				bg, border = p.BgControl, p.BorderStrong
+			case BtnPrimary:
+				bg, hoverBg, pressedBg = p.AccentFill, p.AccentHover, p.AccentPressed
+			case BtnDanger:
+				bg, hoverBg, pressedBg, border = p.DangerBg, p.Danger.Alpha(.18), p.Danger.Alpha(.26), p.Danger.Alpha(.30)
+			}
+			cursor := s.CursorPointer
+			if disabled() {
+				cursor = s.CursorDefault
+			}
+			return s.Of(s.Height(p.SearchHeight), s.Background(bg), s.BorderColor(border), s.Cursor(cursor),
+				s.Hover(s.Background(hoverBg)), s.Pressed(s.Background(pressedBg)))
+		}))
+	if onClick != nil {
+		btn.OnClick(onClick)
 	}
 	return btn.Children(func() {
-		ui.Text(label).Style(
-			s.FontSize(p.FontBodySm),
-			s.FontWeight(weight),
-			s.TextColor(fg),
-			s.MinWidth(0),
-			s.SingleLine(true),
-			s.Ellipsis("…"),
-		)
+		ui.Text(label).Style(s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"), s.Dynamic(func() s.Attr {
+			p := palette()
+			fg, weight := p.TextPrimary, s.Medium
+			switch variant() {
+			case BtnPrimary:
+				fg, weight = p.TextInverse, s.Semibold
+			case BtnDanger:
+				fg = p.Danger
+			}
+			return s.Of(s.FontSize(p.FontBodySm), s.TextColor(fg), s.FontWeight(weight))
+		}))
 	})
 }
 
@@ -525,8 +509,12 @@ func safeCall(fn func()) {
 
 // FormatBytes formats a byte count into a compact human-readable string (e.g. "1.8 GB").
 func FormatBytes(b int64) string {
+	return formatBytes(b, false)
+}
+
+func formatBytes(b int64, decimal bool) string {
 	if b < 0 {
-		return "-" + FormatBytes(-b)
+		return "-" + formatBytes(-b, decimal)
 	}
 	const unit = 1024
 	if b < unit {
@@ -539,7 +527,7 @@ func FormatBytes(b int64) string {
 	}
 	suffixes := [...]string{"KB", "MB", "GB", "TB", "PB"}
 	val := float64(b) / float64(div)
-	if val >= 100 {
+	if val >= 100 && !decimal {
 		return fmt.Sprintf("%.0f %s", val, suffixes[exp])
 	}
 	return fmt.Sprintf("%.1f %s", val, suffixes[exp])
@@ -569,65 +557,47 @@ func formatRelativeTime(t time.Time) string {
 
 // SegmentedControl renders a recessed concentric segmented switcher.
 func SegmentedControl(p theme.Palette, labels []string, active int, fill bool, onSelect func(int)) ui.Element {
-	rowStyle := []s.Attr{
-		s.Padding(2),
-		s.Gap(2),
-		s.Align(s.Center),
-		s.Radius(theme.RadiusMd + 2),
-		s.Background(p.BgInput),
-		s.BorderWidth(1),
-		s.BorderColor(p.BorderHairline),
-	}
+	return segmentedControl(func() theme.Palette { return p }, labels, func() int { return active }, fill, onSelect)
+}
+
+func segmentedControl(palette func() theme.Palette, labels []string, active func() int, fill bool, onSelect func(int)) ui.Element {
+	row := ui.Row().Style(s.Padding(2), s.Gap(2), s.Align(s.Center), s.Radius(theme.RadiusMd+2), s.BorderWidth(1),
+		s.Background(func() s.Color { return palette().BgInput }), s.BorderColor(func() s.Color { return palette().BorderHairline }))
 	if fill {
-		rowStyle = append(rowStyle, s.Width(s.Fill))
+		row.Style(s.Width(s.Fill))
 	} else {
-		rowStyle = append(rowStyle, s.NoShrink(true))
+		row.Style(s.NoShrink(true))
 	}
-	return ui.Row().Style(rowStyle...).Children(func() {
+	return row.Children(func() {
 		for i, label := range labels {
-			idx := i
-			selected := idx == active
-			bg := s.Transparent
-			fg := p.TextSecondary
-			weight := s.Medium
-			border := s.Transparent
-			if selected {
-				bg = p.BgElevated
-				fg = p.TextPrimary
-				weight = s.Semibold
-				border = p.BorderStrong
-			}
-			itemStyle := []s.Attr{
-				s.Height(max(20, p.SearchHeight-4)),
-				s.Padding(0, 8),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Radius(theme.RadiusMd),
-				s.Background(bg),
-				s.BorderWidth(1),
-				s.BorderColor(border),
-				s.Cursor(s.CursorPointer),
-				s.Hover(s.Background(p.BgHover)),
-			}
-			if selected {
-				itemStyle = append(itemStyle, s.Hover(s.Background(p.BgElevated)))
-			}
+			selected := func() bool { return active() == i }
+			btn := ui.ButtonBase().AccessSelected(selected).Style(
+				s.Padding(0, 8), s.Align(s.Center), s.Justify(s.Center), s.Radius(theme.RadiusMd), s.BorderWidth(1),
+				s.Cursor(s.CursorPointer), s.Dynamic(func() s.Attr {
+					p := palette()
+					bg, border, hover := s.Transparent, s.Transparent, p.BgHover
+					if selected() {
+						bg, border, hover = p.BgElevated, p.BorderStrong, p.BgElevated
+					}
+					return s.Of(s.Height(max(20, p.SearchHeight-4)), s.Background(bg), s.BorderColor(border), s.Hover(s.Background(hover)))
+				}))
 			if fill {
-				itemStyle = append(itemStyle, s.Grow(1), s.Basis(0), s.MinWidth(0))
+				btn.Style(s.Grow(1), s.Basis(0), s.MinWidth(0))
 			} else {
-				itemStyle = append(itemStyle, s.NoShrink(true))
+				btn.Style(s.NoShrink(true))
 			}
-			btn := ui.ButtonBase().AccessSelected(selected).Style(itemStyle...)
 			if onSelect != nil {
-				btn = btn.OnClick(func() { onSelect(idx) })
+				btn.OnClick(func() { onSelect(i) })
 			}
 			btn.Children(func() {
-				ui.Text(label).Style(
-					s.FontSize(p.FontCaption),
-					s.FontWeight(weight),
-					s.TextColor(fg),
-					s.SingleLine(true),
-				)
+				ui.Text(label).Style(s.SingleLine(true), s.Dynamic(func() s.Attr {
+					p := palette()
+					fg, weight := p.TextSecondary, s.Medium
+					if selected() {
+						fg, weight = p.TextPrimary, s.Semibold
+					}
+					return s.Of(s.FontSize(p.FontCaption), s.TextColor(fg), s.FontWeight(weight))
+				}))
 			})
 		}
 	})

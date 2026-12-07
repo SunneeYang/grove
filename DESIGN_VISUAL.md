@@ -1152,3 +1152,897 @@ Add `type Metrics struct` and `func MetricsForFontSize(uiSize, monoSize int) Met
 | **`root.go`** | `SplitState.DisplayPopoverOpen` | `*ui.Signal[bool]` kept outside `ui.Dynamic` so the `Aa` popover stays open while stepping font sizes. |
 | **`viewmodel.go`** | V4 state fields | `UIFontSize`, `MonoFontSize`, `HistoryFilePath string`, `Stashes []model.StashEntry`, `SelectedStashRef string`, `StashFiles []model.FileChange`, `BranchDropSource` / `BranchDropTarget *model.BranchInfo`, `ResetDialogCommit *model.CommitItem`, `QuickInputModal *QuickInputState`, `DeleteBranchTarget *model.BranchInfo` (with `Unmerged bool`, `Error string`). |
 | **`viewmodel.go`** | V4 `Actions` callbacks | `SetHistoryFilePath`, `OpenFileExternal`, `RevealFileInFinder`, `DropBranchAction`, `PushBranch`, `CreateBranch`, `RenameBranch`, `DeleteBranch`, `CreateTag`, `CherryPickCommit`, `RevertCommit`, `ResetBranch`, `SaveStash`, `SelectStash`, `ApplyStash`, `PopStash`, `DropStash`, `SetFontSize`, `IncreaseFontSize`, `DecreaseFontSize`, `ResetFontSize`. |
+
+---
+
+## 10. V5 Fork-Aligned 3-Column Architecture, Direct Manipulation & Compare Mode (`cmd/grove-gui`)
+
+> **Target**: Eliminate every remaining navigation duplication and modal friction by adopting the **Workspace Rail × Fork Canvas** 3-column workbench — (1) full-height Col 1 Workspace Tree + dedicated Col 2 Fork Repo Navigator (`Local Changes`, `All Commits`, filter box, `Branches`, `Remotes`, `Tags`, `Stashes`) + pure Col 3 Main Stage (ZERO redundant `modeBar` `SegmentedControl`, ZERO `Branch Review` tab, ZERO separate `BranchModal`), (2) distilled 8-control `36px` toolbar with `Open In ▾` `SplitButton` and unified `Aa ▾` Display+Theme popover, (3) pure Fork direct manipulation (single-click Jump-to-Ref in an always-`--all` graph, double-click Checkout with `Stash & Switch` / `Jump to Worktree` / `Checkout Commit` safety dialogs, and **Shift/Cmd+Click dual-selection Compare Mode**), and (4) dedicated full-height `Stash Preview` Main Stage.
+> Supersedes the dual-zone single-sidebar split (§8.1.1), `modeBar` `SegmentedControl` (§8.1.2), `TabBranch`, `All Branches / Current` toggle, `BranchModal`, and bottom-pane stash hijacking (§9.4.1).
+
+---
+
+### 10.1 Verified `mygo@v1.0.0-beta.4` APIs (Zero-Guesswork Contract)
+
+All symbols below are verified directly against `$(go env GOMODCACHE)/github.com/egoist/mygo@v1.0.0-beta.4/ui/`:
+
+| Capability | Exact Verified Symbol & Source | Usage Contract & Critical Gotchas |
+| :--- | :--- | :--- |
+| **Double-click detection** | `Element.OnPointer(fn func(ui.PointerEvent)) ui.Element` (`ui/engine.go:1678`)<br>`ui.PointerEvent{Kind, Button, Clicks, Mods, X, Y, Window}` (`ui/input.go:67-88`)<br>`ui.PointerPress` / `ui.PointerRelease` (`ui/input.go:93-98`)<br>`(*ui.ListElement[T, K]).OnActivate(fn func(item T))` (`ui/list.go:616`) | `OnPointer` chains (`beforePointer`) without clobbering `.OnClick(...)` or `.Drag(...)`. Fire double-click on `ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks == 2 && ev.Mods == 0`.<br>**CRITICAL NODE-STABILITY RULE (`ui/input.go:924-928`, `click_count_test.go:66`)**: If click #1 triggers a `ui.Dynamic` / `ui.DynamicOn` rebuild that **recreates** the row's `ui.ButtonBase` node, `mygo` sees a new `nodeID` (`target != last`) and **resets `ev.Clicks` back to `1`**! Keep the interactive `ButtonBase` **mounted outside `ui.Dynamic`** inside the `ui.List` row builder (binding reactive style closures `s.Background(func() s.Color { ... })` and reading `read()` inside handlers), or mount `OnPointer` on `r.Element()` (`ui/list.go:78`) when the row has no inner clickable child. |
+| **Shift / Cmd modifier clicks** | `ui.Current().Modifiers() ui.Modifiers` (`ui/hooks.go:537`, `clickmods_test.go:14`)<br>`ui.Shift`, `ui.Cmd`, `ui.Ctrl`, `ui.Alt`, `ui.Super` (`ui/keys.go:246-260`) | Exact names are `ui.Shift` and `ui.Cmd` (NOT `ModShift`/`ModCmd`). Inside `OnClick`, `ui.Current().Modifiers()` returns the modifiers held when the pointer went down (and `0` for keyboard/AX clicks). Check `mods := ui.Current().Modifiers(); compare := mods&(ui.Shift|ui.Cmd) != 0` directly inside `OnClick` (capture `ctx := ui.Current()` at build time or call `ui.Current().Modifiers()` inside the handler). Also available on `PointerEvent.Mods` (`ui/input.go:943`). |
+| **Programmatic list scroll-to-row** | `(*ui.ListElement[T, K]).ScrollTo(i int, align s.Alignment, a ...ui.Animation)` (`ui/list.go:631`)<br>`s.Center`, `s.Start`, `s.End`, `0` (minimal reveal)<br>`ui.Smooth` (`ui/motion.go:42`) | On explicit ref jump (Col 2 click), call `list.ScrollTo(idx, s.Center, ui.Smooth)` so the target commit lands centered in the graph viewport (automatically snaps instantaneously when system `ReduceMotion` is active). Use `list.ScrollTo(idx, 0)` for regular keyboard/selection sync. |
+| **Programmatic search focus (`⌘B`)** | `Element.FocusBind[T comparable](sig *ui.Signal[T], value T) ui.Element` (`ui/focus.go:204`, `field_focus_test.go:8`)<br>`Element.Focus(options ...ui.FocusOptions)` (`ui/engine.go:1915`) | Hold `FocusTarget *ui.Signal[string]` on `SplitState` (default `""`). Bind Col 2's ref filter `ui.SearchField` with `.FocusBind(splits.FocusTarget, "ref-filter")`. Pressing `⌘B` ensures `splits.Col2Visible.Set(true)` and sets `splits.FocusTarget.Set("ref-filter")` — `FocusBind` automatically defers focus until Col 2 mounts on the next frame (`ui/focus.go:186,289`)! |
+| **Global shortcuts** | `ui.Shortcut(mods ui.Modifiers, key ui.Key, fn func())` (`ui/input.go:121`)<br>`ui.Key1`, `ui.Key2`, `ui.KeyB`, `ui.KeyEscape` (`ui/keys.go:15,54,55,64`) | Register in `cmd/grove-gui/main.go`:<br>• `ui.Shortcut(ui.Cmd, ui.Key1, func() { splits.Col1Visible.Set(!splits.Col1Visible.Get()) })`<br>• `ui.Shortcut(ui.Cmd, ui.Key2, func() { splits.Col2Visible.Set(!splits.Col2Visible.Get()) })`<br>• `ui.Shortcut(ui.Cmd, ui.KeyB, func() { splits.Col2Visible.Set(true); splits.FocusTarget.Set("ref-filter") })`<br>• `ui.Shortcut(0, ui.KeyEscape, actions.ClearCompare)` (only acts when Compare Mode is active and no modal/text input claims Escape). |
+| **Toolbar SplitButton** | `ui.SplitButton(label string) ui.SplitButtonParts` (`ui/splitbutton.go:11,93`) | Returns `{Group, Button, Arrow}`. Style `Group` with `s.Height(24), s.NoShrink(true)`; attach primary action to `Button.OnClick(...)` and dropdown menu to `Arrow.PopoverMenuButton(...)` (matching existing `Pull` SplitButton in `views/toolbar.go:156`). |
+
+---
+
+### 10.2 3-Column Nested `ui.Split` Topology & `960×600` Geometry Contract
+
+```text
+┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ ● ● ● │ [◧][◨] group/repo › branch [wt] │ Fetch  Pull▾(↓2)  Push(↑1)  Stash │ Health● OpenIn▾ ↻ Aa▾│ 36px
+├──────────────────┬──────────────────┬───────────────────────────────────────────────────────────┤
+│ COL 1: WORKSPACE │ COL 2: REPO NAV  │ COL 3: MAIN STAGE (ZERO modeBar SegmentedControl!)        │
+│ (Full Height,    │ (Pure Fork Nav,  │                                                           │
+│  ⌘1 toggle)      │  ⌘2 toggle)      │  [ConflictBanner — only when OperationState.InProgress]   │
+│                  │                  │                                                           │
+│ [Search repos…]  │ ▸ Local Changes 4│  3 Mutually Exclusive Full-Height Canvases:               │
+│ All Dirty WT ⚠   │ ● All Commits    │                                                           │
+│ FetchAll PullFF  │ ──────────────── │  A. Local Changes:                                        │
+│ ──────────────── │ [Filter refs… ⌘B]│     ui.Split(ChangesWidth): [FileTree+CommitDock | Diff]  │
+│ ▾ pineapple  (8) │ ▾ Branches   (6) │                                                           │
+│   ● server   dev │   ✓ dev          │  B. All Commits (ALWAYS --all; never filters branches):   │
+│     ├─ feat-a  ● │   ⑂ master       │     Compact 32px Top Strip (ByDate|Topo, Search, chips)   │
+│     └─ fix-b   ✓ │   ⑂ feat/ui      │     ui.SplitVerticalPercent(52%):                         │
+│     + Worktree   │ ▾ Remotes        │       Top: Commit Graph Table (dual-select Compare aware) │
+│   ● client  main │   ▾ origin  (12) │       Bot: Commit|Changes Inspector OR Compare Inspector  │
+│ ▾ miwu       (5) │ ▾ Tags      (24) │                                                           │
+│   ● vast     dev │ ▾ Stashes    (2) │  C. Stash Preview (when a Stash is clicked in Col 2):     │
+│                  │   stash@{0} …    │     32px Stash Action Bar (Apply · Pop · Drop · ×)        │
+│                  │                  │     ui.Split(ChangesWidth): [Stash FileTree | Diff]       │
+└──────────────────┴──────────────────┴───────────────────────────────────────────────────────────┘
+   240px (180..380)   205px (170..320)                    Fluid (Min 500px)
+```
+
+#### 1. `SplitState` & Theme Constants (`views/root.go`, `theme/theme.go`)
+- **Signals on `SplitState`** (mounted outside `ui.Dynamic` so divider drags & toggles never reset scroll or focus):
+  - `WorkspaceWidth *ui.Signal[float32]` — default **`240`** (`theme.WorkspaceWidth = 240`, `Min = 180`, `Max = 380`).
+  - `RepoNavWidth *ui.Signal[float32]` — default **`205`** (`theme.RepoNavWidth = 205`, `Min = 170`, `Max = 320`).
+  - `Col1Visible *ui.Signal[bool]` — default **`true`** (`⌘1`).
+  - `Col2Visible *ui.Signal[bool]` — default **`true`** (`⌘2`).
+  - `FocusTarget *ui.Signal[string]` — default **`""`** (`"ref-filter"` on `⌘B`).
+  - `ChangesWidth *ui.Signal[float32]` — default **`260`** (`Min = 180`, `Max = 480`).
+  - `HistoryTopPct *ui.Signal[float32]` — default **`52`** (`theme.HistoryTopDefaultPct = 52`, `FirstMin = 170`, `SecondMin = 180`).
+  - `CommitFilesWidth *ui.Signal[float32]` — default **`260`** (`Min = 180`, `Max = 480`).
+  - `DisplayPopoverOpen *ui.Signal[bool]` — default **`false`**.
+  - **Removed**: `SidebarWidth`, `SidebarReposPct`, `SidebarExplorerCollapsed`.
+- **Internal File-Tree / Diff Split Bounds (`MainStageMinWidth = 500`)**:
+  - Relax `ChangesMinWidth` / `HistoryFilesMinWidth` to **`180`** (default `260`, max `480`) and `DiffMinWidth` / `HistoryDiffMinWidth` to **`300`** (`180 + 1 + 300 = 481px <= 500px`).
+
+#### 2. Nested `ui.Split` Composition & Collapsed States (`views/root.go`)
+Compose via a single reactive `ui.DynamicOn` keyed on `[2]bool{splits.Col1Visible.Get(), splits.Col2Visible.Get()}`:
+1. **`[true, true]` (Default 3-Column)**:
+   - Outer: `ui.Split(splits.WorkspaceWidth, col1Workspace, rightTwo).Limits(ui.SplitLimits{FirstMin: 180, FirstMax: 380, SecondMin: 671}).Reset(240)` *(where `671 = RepoNavMinWidth(170) + 1 + MainStageMinWidth(500)`)*.
+   - Inner (`rightTwo`): `ui.Split(splits.RepoNavWidth, col2RepoNav, col3MainStage).Limits(ui.SplitLimits{FirstMin: 170, FirstMax: 320, SecondMin: 500}).Reset(205)`.
+2. **`[true, false]` (Col 2 collapsed via `⌘2`)**:
+   - Single `ui.Split(splits.WorkspaceWidth, col1Workspace, col3MainStage).Limits(ui.SplitLimits{FirstMin: 180, FirstMax: 380, SecondMin: 500}).Reset(240)`.
+3. **`[false, true]` (Col 1 collapsed via `⌘1`)**:
+   - Single `ui.Split(splits.RepoNavWidth, col2RepoNav, col3MainStage).Limits(ui.SplitLimits{FirstMin: 170, FirstMax: 320, SecondMin: 500}).Reset(205)`.
+4. **`[false, false]` (Focus Mode — both collapsed)**:
+   - Mount `col3MainStage()` directly at full window width (`paneStyle...`).
+
+#### 3. Verified `960×600` Minimum-Window Budget (Zero Clipping Proof)
+Per `ui/split.go:30-48` (`SplitLimits.fit` applies `min(v, room-secondMin)` then `max(v, firstMin)`):
+- **At `1360px` default** (`[true, true]`): Col 1 = `240px` + `1px` + Col 2 = `205px` + `1px` → **Col 3 = `913px` (67.1%)**.
+- **At `960px` minimum** (`[true, true]`, defaults `240 / 205`):
+  - Outer (`room = 959`): `min(240, 959 - 671 = 288) = 240px`; `rightTwo = 719px`.
+  - Inner (`room = 718`): `min(205, 718 - 500 = 218) = 205px`; **Col 3 = `513px`**.
+  - Inside Col 3 (`room = 512`): File Tree (`default 260`, `FirstMin: 180`, `SecondMin: 300`) auto-clamps cleanly to **`212px` File Tree + `300px` Diff Viewer**.
+  - Dragging Col 1 to max `380px` at `960px` auto-clamps at `288px` (Col 2 clamps to `170px`, Col 3 holds `500px`) — zero overflow or crushed panes!
+- **All Commits graph column compression when Col 3 width `< 580px`**:
+  - Measure Col 3 via `container.Size()`; when `w < 580`, compact `Author` to `84px` and `Date` to `104px`; when `w < 460`, hide `Author` so Graph + Ref Pills + Subject + Short Hash remain legible.
+
+#### 4. Column Surface & Role Boundaries
+- **Col 1 — Workspace Tree (`BgSidebar`)**: Dedicated full-height `workspaceSidebar` (Search, `All/Dirty/WT/Health` chips, `Fetch All`/`Pull FF`, collapsible Groups → Repos → Worktrees + `+ Worktree`). **Never** splits vertically with refs.
+- **Col 2 — Fork Repo Navigator (`BgPane` or `BgSidebar` — use `BgPane` for subtle 2% tonal step between Col 1 `BgSidebar`, Col 2 `BgPane`, and Col 3 `BgCanvas`)**:
+  - **Top Navigation (ONLY 2 rows, `Height(p.FileRowHeight)`, `Margin(0, 4)`, `Padding(0, 8)`, `Radius(5)`)**:
+    1. **`Local Changes`** (`≡` glyph + dirty count badge `len(vm.Changes)` in `Modified` tint when `> 0`). Active when `vm.MiddleTab == TabChanges && vm.SelectedStash == nil`.
+    2. **`All Commits`** (`●` glyph). Active when `vm.MiddleTab == TabHistory && vm.SelectedStash == nil`.
+    - **`Branch Review` is REMOVED completely.**
+  - `HairlineH(p)` (`Margin(4, 8)`).
+  - **Ref Filter Box**: `ui.SearchField(query).Placeholder("Filter refs… (⌘B)").FocusBind(splits.FocusTarget, "ref-filter")`.
+  - **Collapsible Sections** (`ui.List` with fixed `p.ExplorerRowHeight`): `Branches`, `Remotes` (excluding symbolic `*/HEAD`), `Tags` (capped at `50` with `"Show all N tags"` row), `Stashes`.
+- **Col 3 — Main Stage (`BgCanvas`, ZERO top `modeBar` `SegmentedControl`)**:
+  - Mounts `ConflictBanner` only while `vm.OperationState.InProgress`.
+  - Cleanly switches among 3 mutually exclusive canvases:
+    - **Canvas A — `Local Changes`** (`vm.SelectedStash == nil && vm.MiddleTab == TabChanges`): `ui.Split(splits.ChangesWidth, ChangesPane, diffView)` (File Tree + Commit/Amend/Push/MR Dock | Diff Viewer).
+    - **Canvas B — `All Commits`** (`vm.SelectedStash == nil && vm.MiddleTab == TabHistory`):
+      - **Compact Top Strip (`Height(p.SubHeaderHeight)` = `32px`, `BgPane`, bottom `1px` `BorderHairline`, `Padding(0, 10)`, `Gap(6)`, `Align(Center)`)**:
+        - Left: **`By Date | Topo`** `SegmentedControl` (always runs `--all`; **remove** `All Branches / Current` toggle and `Branch: All` dropdown!).
+        - Optional dismissible chips (only when active):
+          - **`File: <base> ✕`** (`fileHistoryChip`, §9.3.4)
+          - **`Compare <labelA> ↔ <labelB> ✕`** (§10.4.3)
+        - `ui.Spacer()`
+        - Right: Commit `ui.SearchField` (`Width(200)`, `MinWidth(100)`, `Shrink(1)`, placeholder `"Search commits, author:, path:…"`).
+      - **Vertical Split**: `ui.SplitVerticalPercent(splits.HistoryTopPct, HistoryGraph, bottomInspector).Limits(FirstMin: 170, SecondMin: 180).Reset(52)`.
+        - `bottomInspector` renders **Compare Inspector** (§10.4.3) when `vm.CompareCommitHash != ""`, otherwise standard **`Commit | Changes` Inspector** (§8.1.3).
+    - **Canvas C — `Stash Preview`** (`vm.SelectedStash != nil`): Dedicated full-height canvas (§10.5).
+
+---
+
+### 10.3 Distilled 8-Control Toolbar (`36px` Height)
+
+```text
+┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ ● ● ● │ [◧] [◨]  group / repo › branch [wt]  [⟳] │ Fetch  Pull▾(↓2)  Push(↑1)  Stash │ Health● OpenIn▾ ↻ Aa▾ │
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+  ~82px    52px      Fluid (Grow 1, ~260px @ 960px)     Center: Fork Core 4 (~265px)     Right (~240px)
+```
+
+Keep toolbar chrome height `max(36, titleBar.Height)` and clamp toolbar font sizes to `min(m.FontBodySm, 13)` so scaling UI fonts up to `18px` never overflows `960px`:
+
+| Zone | # | Control | Spec & Visual Treatment |
+| :--- | :-: | :--- | :--- |
+| **Left** | `1` | **`[◧]` Col 1 Toggle** | `24×24` `ui.ButtonBase`, `Radius(6)`, tooltip `"Toggle Workspace Tree (⌘1)"`, `AccessSelected(col1Visible)`. Draw crisp `13×11` rounded-rect sidebar icon via `ui.Painter` (`1.25px` outer rect + left vertical divider at `x+4.25` + subtle fill on left strip when `col1Visible`, stroke `p.Accent` when active / `p.TextMuted` when collapsed — avoids Unicode glyph tofu). |
+| **Left** | `2` | **`[◨]` Col 2 Toggle** | Same `24×24` vector toggle, tooltip `"Toggle Repo Navigator (⌘2)"`, `AccessSelected(col2Visible)`. Draws `13×11` icon with **inner-left second rail** (`x+3.5` and `x+7.5`, middle strip filled when `col2Visible`) so Col 1 vs Col 2 icons are unmistakably distinct at a glance. |
+| **Left** | — | **Breadcrumb + BusyPill** | `group / repo › branch [wt]` (`Grow(1)`, `MinWidth(90)`, `Ellipsis`) + transient `BusyPill` (`MaxWidth(84)`, rendered **only** while `Scanning \|\| BusyMessage != "" \|\| BatchRunning`). Remove `groveMark` from toolbar to reclaim `21px`. |
+| **Center** | `3` | **`Fetch`** | `ActionButton(p, "Fetch", BtnSecondary, disabled, act.FetchSelected)`, tooltip `"Fetch remotes (--prune)"`. |
+| **Center** | `4` | **`Pull ▾ (↓N)`** | `ui.SplitButton("Pull")` / `ui.SplitButton("Pull ↓N")` (`Height(24)`). Primary click runs `PullFFOnly`; dropdown (`PopoverMenuButton`) offers `Pull (Fast-Forward Only)`, `Pull (Rebase)`, `Pull (Merge)`, `Fast-Forward to Upstream`. Uses `p.Behind` / `p.BehindBg` tint when `behind > 0`. |
+| **Center** | `5` | **`Push (↑N)`** | `ActionButton(p, label, BtnSecondary, disabled, act.Push)` (`"Push"` or `"Push ↑N"` with `FontFeatures("tnum")`). When `ahead > 0`, tint button subtly with `p.Ahead` text + `p.Ahead.Alpha(0.12)` bg + `p.Ahead.Alpha(0.30)` border so pending pushes stand out calmly. Disabled when `!hasTarget \|\| blocked \|\| (hasUpstream && ahead == 0)`. |
+| **Center** | `6` | **`Stash`** | `ActionButton(p, "Stash", BtnSecondary, disabled, openSaveStash)`. Disabled when `!hasTarget \|\| blocked \|\| len(vm.Changes) == 0`. Opens Quick Input Dialog in `ActionSaveStash` mode. |
+| **Right** | `7` | **`Health ●`** | Compact `24px` pill with `6px` `StatusDot` + `Health` / `Warn` / `Error` label (`toolbarHealthPill`). Click opens `HealthModal`. |
+| **Right** | `8` | **`Open In ▾`** | **`ui.SplitButton("Open In")`** (`Height(24)`, `NoShrink(true)`, `Group.Disabled(!hasTarget)`).<br>• **Primary segment (`Button`)**: tooltip `"Open in Cursor (default)"`, `OnClick` invokes `act.OpenExternal(workspace.ToolEditor)`.<br>• **Dropdown segment (`Arrow`)**: `PopoverMenuButton` (`SideBottom`, `Align: s.End`, `Offset: 4`) listing: `Cursor` *(subtitle `"Default editor"`, `ToolEditor`)*, `m.Separator()`, `lazygit` (`ToolLazygit`), `Fork` (`ToolGitGUI`), `Terminal` (`ToolTerminal`), `Finder` (`ToolFinder`). |
+| **Right** | — | **`↻` Refresh** | `24×24` `BtnGhost`, tooltip `"Refresh all repositories (⌘R)"`. |
+| **Right** | — | **`Aa ▾` Display & Theme** | `ActionButton(p, "Aa ▾", BtnGhost, ...)`, tooltip `"Display & Appearance (⌘= / ⌘− / ⌘0)"`. Anchors **`ui.PopoverBase`** (`Width(244)`, `Padding(10, 12)`, `Gap(8)`, `BgElevated`, `Radius(10)`, `Shadow(cardShadow)`, `DisplayPopoverOpen` owned on `SplitState`) containing:<br>1. **UI Font**: `"UI Font"` + `−` (`22×22`) + `12px` (`tnum`) + `+` (`22×22`) (`10..18`).<br>2. **Code Font**: `"Code Font"` + `−` (`22×22`) + `12px` (`tnum`) + `+` (`22×22`) (`10..20`).<br>3. **Reset row**: `"Reset to Default"` (`BtnGhost`) + `⌘0`.<br>4. `HairlineH(p)`<br>5. **Appearance Row**: `"Appearance"` (`TextSecondary`, `Grow(1)`) + **`SegmentedControl(p, []string{"Light", "Dark"}, activeIdx, false, setAppearance)`** (calls `act.ToggleTheme` when changed; keeps popover open so the user sees the theme flip live!). |
+
+---
+
+### 10.4 Fork Direct Manipulation & Compare Mode
+
+#### 1. Single-Click Jump-to-Ref (Col 2 `Branches` / `Remotes` / `Tags`)
+- **Rule**: The `All Commits` graph **ALWAYS** displays `--all`. Clicking any local branch, remote branch, or tag in Col 2 **NEVER** filters away other branches.
+- **Behavior (`act.JumpToRef(ref, tipSHA)`)**:
+  1. Clears `SelectedStash` and `CompareCommitHash`, switches Col 3 to `TabHistory` (`All Commits`) if currently on `Local Changes` or `Stash Preview`.
+  2. Resolves the ref's tip commit SHA (`branch.Hash` / `tag.Hash`, or via `git rev-parse <ref>^{commit}` if empty).
+  3. Sets `HighlightedRef = row.id` (gives that Col 2 row `BgSelected` + `Semibold`) and `SelectedCommitHash = tipSHA` + increments a `ScrollToCommitSeq uint64` counter so repeated clicks on the same ref still re-center the viewport.
+  4. In `HistoryGraph`, `ui.Watch` on `ScrollToCommitSeq` finds `idx := slices.IndexFunc(commits, ...)` and calls **`list.ScrollTo(idx, s.Center, ui.Smooth)`**.
+  5. **Pagination / Deep-History Guard**: If `tipSHA` is not yet in the loaded `vm.Commits` window, the controller fetches/extends commit history until `tipSHA` is loaded (or loads `tipSHA`'s commit detail + files directly while showing a calm toast `"Commit outside current log window — showing details"` if beyond the cap) so the bottom inspector always populates cleanly.
+
+#### 2. Double-Click Checkout & Safety Dialogs
+All double-click dialogs extend the existing `ActionDialog` / `actionModal` sheet in `cmd/grove-gui/views/action_modals.go` (`ui.DialogBase`, `Width(420)`, `MaxHeight(min(capPx, size.Height-48))`, `BgElevated`, `Radius(12)`, `BorderStrong`, `modalShadow`):
+
+| Target | Trigger | Clean / Normal Path | Guard / Confirmation Dialog |
+| :--- | :--- | :--- | :--- |
+| **Col 2 · Local Branch** | Double-click (`Clicks == 2`, `Mods == 0`) | If `b.IsCurrent`: no-op (toast `"Already on '<name>'"`).<br>If clean & not held by another worktree: immediate `git switch <name>` + toast `"Switched to '<name>'"`. | • **Held by another linked worktree** (`wtPath != ""`): open **`ActionJumpWorktree`** (`capPx = 240`):<br>  Title: `Branch Already Checked Out`<br>  Body: `"Branch '<name>' is currently open in worktree '<wtDir>'."` + recessed mono path pill.<br>  Footer: `Cancel` (`BtnSecondary`) \| **`Jump to Worktree`** (`BtnPrimary`, switches Col 1 selection to that worktree!).<br>• **Dirty working tree** (`len(vm.Changes) > 0`): open **`ActionStashSwitch`** (`capPx = 260`):<br>  Title: `Uncommitted Changes`<br>  Body: warning banner (`BannerWarnBg`) `"You have N uncommitted change(s) on '<current>'. Stash them before switching to '<target>'?"` + optional compact checkbox `Include untracked files (-u)` (default `true`).<br>  Footer: `Cancel` (`BtnSecondary`) \| **`Stash & Switch`** (`BtnPrimary`, runs atomic `StashAndSwitch` and toasts `"Stashed changes and switched to '<target>'"`). |
+| **Col 2 · Remote Branch (`origin/feat`)** | Double-click (`Clicks == 2`, `Mods == 0`) | Runs `Checkout & Track` (`git switch --track origin/feat`, or switches to existing local `feat` if already present) + toast. | Passes through the **exact same** `ActionJumpWorktree` (if local `feat` is open in another worktree) and `ActionStashSwitch` (if working tree is dirty) guards! |
+| **Col 3 · Commit Row** OR **Col 2 · Tag** | Double-click (`Clicks == 2`, `Mods == 0`) | Always opens lightweight confirmation dialog so users never enter detached HEAD by accident. | **`ActionCheckoutCommit`** (`capPx = 290`):<br>  Title: `Checkout Commit` (or `Checkout Tag '<tag>'`)<br>  Body: recessed target commit card (`BgPane`, `BorderHairline`, `Radius(6)`, `Padding(8, 10)`) showing `shortSHA` (`p.Accent`, `FontMono`) + subject (`TextPrimary`) + `author · date` (`TextMuted`), plus calm caption `"Checking out a commit puts this repository in a detached HEAD state."` (If working tree is dirty, show inline `BannerWarnBg` note `"Working tree has N uncommitted changes — commit or stash first."` and disable Checkout.)<br>  Footer: `Cancel` (`BtnSecondary`) \| **`New Branch Here…`** (`BtnSecondary`, transitions immediately into `ActionNewBranch` with `Base = sha`) \| **`Checkout (Detached HEAD)`** (`BtnPrimary`, executes `git switch --detach <sha>`). |
+
+> **Drag Branch A → Drop on Branch B**: Unchanged from §9.2 (`ActionBranchDrop`: `Merge 'A' into 'B'`, `Rebase 'A' on 'B'`, `Fast-Forward 'B' to 'A'`).
+
+#### 3. Shift+Click / Cmd+Click Compare Mode (`git diff <A> <B>`)
+Works seamlessly on **two commits in the Commit Graph** OR **two branches/tags in Col 2** (even mixing a branch in Col 2 with a commit in the graph, because both resolve to commit SHAs!):
+
+- **Selection State Machine**:
+  - `ViewModel` fields:
+    - `SelectedCommitHash string` — Anchor **`A`** (normal single selection).
+    - `CompareCommitHash string` — Target **`B`** (non-empty **iff** Compare Mode is active).
+    - `CompareLabelA, CompareLabelB string` — Display names (branch/tag name when picked from Col 2, else 7-char short SHA).
+    - `CompareRefA, CompareRefB string` — Optional Col 2 `row.id` keys so both refs highlight in Col 2 when comparing refs.
+    - `CompareFiles []model.FileChange`, `CompareFilesLoading bool`.
+  - **Transitions**:
+    1. **Plain Click** (`mods&(ui.Shift|ui.Cmd) == 0`): sets `A` (and `CompareRefA`), clears `CompareCommitHash` / `CompareRefB` (exits Compare Mode).
+    2. **Shift+Click or Cmd+Click** (`mods&(ui.Shift|ui.Cmd) != 0`):
+       - If no anchor `A` exists yet: behaves like plain click (sets `A`).
+       - If clicked target equals `A` or `B`: clears `B` (exits Compare Mode).
+       - Otherwise: keeps `A`, sets `B` = clicked commit/ref tip, switches Col 3 to `All Commits`, scrolls if needed, and runs `git diff --numstat -M <A> <B>` + loads the first file's diff (`git diff <A> <B> -- <file>`).
+    3. **`Swap ↔`**: swaps `(A, LabelA, RefA) ↔ (B, LabelB, RefB)` and re-runs `git diff <A> <B>`.
+    4. **`Clear ✕`** or **`Escape`**: clears `CompareCommitHash` / `CompareRefB` / `CompareFiles`, returning the bottom inspector to single-commit `Commit | Changes` for `A`.
+
+- **Visual Treatment — Dual-Selection Highlight (Graph & Col 2)**:
+  - **Palette tokens** (add to `theme.Palette`):
+    - `CompareBg`: Light `rgba(15, 118, 110, 0.14)` / Dark `rgba(46, 196, 182, 0.18)` (cohesive multi-select wash for both `A` and `B` rows; distinct subtle warmth via endpoint badges).
+    - `CompareBadgeA` / `CompareBadgeABg`: Pine-Teal `p.Accent` on `p.AccentSubtle` (`1px` `p.Accent.Alpha(0.45)` border).
+    - `CompareBadgeB` / `CompareBadgeBBg`: Indigo/Violet (Light `#6D28D9` on `rgba(109, 40, 217, 0.12)` / Dark `#C4B5FD` on `rgba(167, 139, 250, 0.16)`, `1px` border) so **`A` (Base)** and **`B` (Target)** are instantly distinguishable in both Graph and Col 2!
+  - **Graph Rows (`views/history_graph.go`)**:
+    - Both row `A` and row `B` paint `CompareBg.Over(BgCanvas)` (updating `paintCommitGraph` node halo `rowBG` identically!) + `2px` left accent bar (`p.Accent` on `A`, `CompareBadgeB` on `B`) + compact **`A`** / **`B`** pill (`16×16`, `Radius(4)`, `10.5px` Bold Mono, `NoShrink(true)`) placed cleanly between the Graph column and Ref Pills/Subject.
+  - **Col 2 Ref Rows (`views/repo_explorer.go`)**:
+    - When `CompareRefA == row.id` or `CompareRefB == row.id`, tint row with `CompareBg` and render trailing `16×16` **`A`** / **`B`** badge pill on the right edge.
+  - **All Commits Top Strip Chip**:
+    - When `vm.CompareCommitHash != ""`, show compact dismissible pill beside `By Date | Topo`:
+      `Compare <labelA> ↔ <labelB>  ✕` (`Bg: CompareBadgeABg`, `Border: p.Accent.Alpha(0.35)`, `MaxWidth(240)`, `Ellipsis`).
+
+- **Bottom Inspector — Compare Mode Layout** (replaces `Commit | Changes` tab bar while `vm.CompareCommitHash != ""`):
+  ```text
+  ┌──────────────────────────────────────────────────────────────────────────────────────────┐
+  │ Comparing  [A dev] ↔ [B feat/ui]   14 files  +312 −88           [Swap ↔]      [Clear ✕]  │ 28–32px
+  ├─────────────────────────────────┬────────────────────────────────────────────────────────┤
+  │ [Filter files…] [Tree]       14 │ internal/core/diff/parser.go           M +42 −8 [U|S]  │
+  │ ▾ 📁 internal                   │ @@ -104,6 +104,14 @@                                   │
+  │   ▾ 📁 core                     │  104  104   func ParseDiff(r io.Reader) {              │
+  │     [M] parser.go       +42 −8  │ +105        return parseStreaming(r)                   │
+  └─────────────────────────────────┴────────────────────────────────────────────────────────┘
+  ```
+  - **Header Bar** (`Height(p.InspectorBarHeight)`, `BgPane`, bottom `1px` `BorderHairline`, `Padding(0, 10)`, `Gap(6)`, `Align(Center)`):
+    - `"Comparing"` (`TextMuted`, `FontCaption`) + **`A`** mini-badge + `<labelA>` (`FontMono`, `TextPrimary`, `MaxWidth(140)`, `Ellipsis`) + `↔` (`TextMuted`) + **`B`** mini-badge + `<labelB>` (`FontMono`, `TextPrimary`, `MaxWidth(140)`, `Ellipsis`) + tabular file count & `+X −Y` (`fileStats`) + `ui.Spacer()` + **`Swap ↔`** (`BtnSecondary`, `Height(max(20, p.SearchHeight-4))`) + **`Clear ✕`** (`BtnGhost`, tooltip `"Exit Compare Mode (Esc)"`).
+  - **Body**: Reuses `ui.Split(splits.CommitFilesWidth, fileTree(CompareFiles), diffView)` (`FirstMin: 180, FirstMax: 480, SecondMin: 300`). Empty state when identical: `"No differences between <labelA> and <labelB>"`.
+
+---
+
+### 10.5 Dedicated `Stash Preview` Main Stage & Explicit Deletion List
+
+#### 1. Dedicated Full-Height `Stash Preview` Canvas (`Col 3`)
+Clicking any stash in Col 2 `Stashes` sets `vm.SelectedStash` and switches **all of Col 3** to `StashPreview` (never hijacking `All Commits`' bottom pane):
+- **Top Stash Action Bar (`Height(p.SubHeaderHeight)` = `32px`, `BgPane`, bottom `1px` `BorderHairline`, `Padding(0, 10)`, `Gap(8)`, `Align(Center)`, `NoShrink(true)`)**:
+  - `Badge(p, item.Ref, p.Accent, p.AccentSubtle)` (`stash@{0}`) + `·` + `stashBranch(item)` (`TextMuted`, `FontCaption`, `MaxWidth(130)`, `Ellipsis`) + `·` + `item.Message` (`TextPrimary`, `FontBodySm`, `Grow(1)`, `MinWidth(60)`, `Ellipsis`, full message in tooltip).
+  - Right actions (`Gap(4)`, `NoShrink(true)`): **`Apply`** (`BtnSecondary`), **`Pop`** (`BtnSecondary`), **`Drop`** (`BtnDanger`, opens `ActionDropStash` confirmation), and **`×`** (`BtnGhost`, `Label("Close stash preview")`, calls `act.CloseStash` to return cleanly to `Local Changes` or `All Commits`).
+- **Body (`Grow(1)`)**:
+  - Full-height `ui.Split(splits.ChangesWidth, stashFileTree, diffView).Limits(ui.SplitLimits{FirstMin: 180, FirstMax: 480, SecondMin: 300}).Reset(260)`.
+  - Clicking `Local Changes`, `All Commits`, or any branch/tag in Col 2 automatically clears `SelectedStash` and returns Col 3 to that canvas.
+
+#### 2. Explicit Deletion & Retirement List (For Sol)
+
+| Category | Target File / Symbol | Action |
+| :--- | :--- | :--- |
+| **Delete File** | `cmd/grove-gui/views/branch_modal.go` | **DELETE entire file** (and remove any `BranchModal*` tests referencing it). |
+| **Remove UI Chrome** | `cmd/grove-gui/views/root.go`: `modeBar` (`SegmentedControl`), `separateFilters`, `BranchModal(...)` mount | **REMOVE** completely. Col 2 is the sole navigation source of truth. |
+| **Remove Vertical Split** | `SplitState.SidebarWidth`, `SidebarReposPct`, `SidebarExplorerCollapsed` (`root.go`, `sidebar.go`, `repo_explorer.go`: `explorerHeader`) | **REPLACE** with 3-column `WorkspaceWidth`, `RepoNavWidth`, `Col1Visible`, `Col2Visible`, `FocusTarget`. |
+| **Remove Toolbar Clutter** | `cmd/grove-gui/views/toolbar.go`: `Branches` button, 5 individual `externalLauncher` buttons (`Cursor`/`lazygit`/`Fork`/`Term`/`Finder`), standalone `Dark`/`Light` button, `groveMark` | **REPLACE** with `[◧]` `[◨]` toggles, `Fetch · Pull ▾ · Push · Stash`, `Health ●`, `Open In ▾` `SplitButton`, `↻`, unified `Aa ▾` popover. |
+| **Remove `Branch Review`** | `MiddleTab` constant **`TabBranch`**, `ViewModel.BranchBase`, `ViewModel.BranchChanges`, `repo_explorer.go` `"Branch Review"` nav row, `changes.go` `TabBranch` / `branchComparison` block, `branch_state.go` / `state.go` branch-review loader | **DELETE** completely (users compare any two branches/commits on demand via Shift/Cmd+Click Compare Mode!). |
+| **Remove Graph Filtering Controls** | `history_graph.go`: `All Branches / Current` `SegmentedControl`, `Branch: All` popover dropdown, bottom-pane `stashInspector` mount inside `TabHistory` | **REMOVE** (`All Commits` always runs `--all`; Stashes render in dedicated Col 3 `StashPreview`). |
+| **Remove Obsolete `ViewModel` / `Actions` Fields** | `HistoryAllBranches`, `HistoryBranchRef`, `BranchModalOpen`, `BranchModalAction`, `BranchModalNoFF`, `BranchModalError`, `OpenBranchModal`, `CloseBranchModal`, `SetBranchModalAction`, `SetBranchModalNoFF`, `ToggleHistoryAllBranches`, `SetHistoryBranch` | **DELETE** from `views/viewmodel.go` and controller wiring (`state.go`, `branch_state.go`, `main.go`). |
+
+#### 3. V5 Theme, ViewModel & Actions Additions Summary
+
+| Layer | Additions |
+| :--- | :--- |
+| **`theme/theme.go`** | Constants: `WorkspaceWidth = 240`, `WorkspaceMinWidth = 180`, `WorkspaceMaxWidth = 380`, `RepoNavWidth = 205`, `RepoNavMinWidth = 170`, `RepoNavMaxWidth = 320`, `MainStageMinWidth = 500`, `HistoryTopDefaultPct = 52`; relax `ChangesDefaultWidth = 260`, `ChangesMinWidth = 180`, `DiffMinWidth = 300`, `HistoryFilesDefaultWidth = 260`, `HistoryFilesMinWidth = 180`, `HistoryDiffMinWidth = 300`. Palette tokens: `CompareBg`, `CompareBadgeB`, `CompareBadgeBBg`. |
+| **`views/viewmodel.go`** | `ActionKind`: `ActionStashSwitch`, `ActionJumpWorktree`, `ActionCheckoutCommit`. `ActionDialog`: `WorktreePath string`. `ViewModel`: `HighlightedRef string`, `ScrollToCommitSeq uint64`, `CompareCommitHash`, `CompareLabelA`, `CompareLabelB`, `CompareRefA`, `CompareRefB string`, `CompareFiles []model.FileChange`, `CompareFilesLoading bool`. `Actions`: `JumpToRef func(ref, tipSHA string)`, `ActivateRef func(branch model.BranchInfo)`, `ActivateTag func(tag model.TagInfo)`, `ActivateCommit func(commit model.CommitItem)`, `CompareSelectCommit func(hash string)`, `CompareSelectRef func(ref, label, tipSHA string)`, `SwapCompare func()`, `ClearCompare func()`, `SelectCompareFile func(path string)`. |
+| **`internal/core/branch` & `history`** | `CheckoutCommit(ctx, repoPath, sha)` (`git switch --detach <sha>`), `StashAndSwitch(ctx, repoPath, targetRef, includeUntracked)` (atomic stash then switch), `ListCompareFiles(ctx, repoPath, revA, revB)` & `GetCompareFileDiff(ctx, repoPath, revA, revB, path)` (`git diff <A> <B>`). |
+| **`cmd/grove-gui/main.go`** | Shortcuts: `⌘1` (`Col1Visible`), `⌘2` (`Col2Visible`), `⌘B` (`Col2Visible = true` + `FocusTarget = "ref-filter"`), `Escape` (`ClearCompare` when active). |
+
+---
+
+## 11. V6 Tag Operations, Git Flow & Git LFS UX Architecture (`cmd/grove-gui`)
+
+> **Target**: Add complete daily-driver **Tag Operations** (create annotated/lightweight, push single/all, delete local/remote), **Git Flow** (init/configure, start/finish feature/release/hotfix with Fork-familiar branch context menus), and **Git LFS** (purpose-built for multi-GB game asset repos while silent on non-LFS repos) **without adding a single pixel to the distilled V5 8-control `36px` Toolbar**.
+> **Core Placement Principle**: Tags, Git Flow, and Git LFS are **repository-scoped** workflows — they live in **Col 2 (`Repo Navigator`)**, **Col 3 (`DiffView` / `file_tree`)**, and reusable `ui.DialogBase` sheets, keeping `views/toolbar.go` 100% untouched at `960×600`.
+> Every `mygo@v1.0.0-beta.4` API below is verified against `$(go env GOMODCACHE)/github.com/egoist/mygo@v1.0.0-beta.4/ui/`.
+
+---
+
+### 11.1 Tag Operations UX (Col 2 `Tags` + Create / Delete / Push)
+
+#### 1. Tag Row Right-Click Menu (`views/repo_explorer.go`)
+Attached to every tag row (`row.tag.Name != ""`) inside `explorerRef`. Also add `button.Label("Tag " + row.tag.Name)` for accessibility parity with branch rows. Let `blocked = actionsBlocked(read())`, `tag = row.tag`, `quoted = "'" + tag.Name + "'"`, and `remote = cmp.Or(vm.DefaultRemote, "origin")`:
+
+| Order | Menu Item (`*ui.Menu`) | Disabled / Style Rule | Action |
+| :---: | :--- | :--- | :--- |
+| `1` | `Checkout '<tag>' (Detached HEAD)…` | `.Disabled(blocked \|\| act.ActivateTag == nil)` | `act.ActivateTag(tag)` (opens `ActionCheckoutCommit`) |
+| `2` | `New Branch from '<tag>'…` | `.Disabled(blocked \|\| act.OpenActionDialog == nil)` | Opens `ActionNewBranch` with `Base: "refs/tags/" + tag.Name` |
+| — | `m.Separator()` | | |
+| `3` | `Push '<tag>' to origin` | `.Disabled(blocked \|\| act.PushTag == nil)` *(displays configured `remote` when != `"origin"`)* | `act.PushTag(tag.Name)` (`git push <remote> refs/tags/<tag>`) |
+| `4` | `Delete '<tag>'…` | `.Danger().Disabled(blocked \|\| act.OpenActionDialog == nil)` | Opens `ActionDeleteTag` with `Tag: tag` |
+| — | `m.Separator()` | | |
+| `5` | `Copy Tag Name` | Always enabled | `WriteClipboard(tag.Name)` + toast `"Copied tag name"` |
+
+#### 2. `Tags` Section Header Affordances (`views/repo_explorer.go`)
+Upgrade the `Tags` section row (`row.id == "tags"`) in `explorerSection` without introducing nested clickable buttons:
+- **Layout Structure**: Wrap `row.id == "tags"` in a `ui.Row()` (`Height(p.ExplorerRowHeight)`, `Margin(0, 4)`, `Padding(0, 4, 0, 6)`, `Radius(5)`, `Align(s.Center)`, `Gap(4)`, `OnHover(hovered.Set)`, `Background(hovered ? p.BgHover : s.Transparent)`) with:
+  1. **Left Collapse Trigger** (`ui.ButtonBase()`, `Grow(1)`, `MinWidth(0)`, `Height(s.Fill)`, `Gap(5)`, `Align(s.Center)`, `Expanded(row.open)`, `OnClick(toggle)`): chevron + `"Tags"` (`Semibold`) + right-aligned count (`telemetryNum`).
+  2. **Right Hover `+` Micro-Button**: `MiniAction(p, "+", "Create tag on HEAD…", false, openCreateTagHEAD)` styled with reactive `s.Opacity(func() float32 { if hovered.Get() { return 1 }; return 0 })`, `s.Hover(s.Opacity(1))`, `s.FocusVisible(s.Opacity(1))`, `.Disabled(blocked || act.OpenActionDialog == nil)`. Keeps **0px layout shift** and full keyboard accessibility.
+- **Right-Click Context Menu** (`.ContextMenu` on the `Tags` section row):
+  1. `Create Tag on HEAD…` — `.Disabled(blocked || act.OpenActionDialog == nil)` → opens `ActionCreateTag` with `Base: "HEAD"`.
+  2. `Push All Tags to origin` — `.Disabled(blocked || len(vm.Tags) == 0 || act.PushAllTags == nil)` → `act.PushAllTags()` (`git push <remote> --tags`).
+
+#### 3. Enhanced `Create Tag` Sheet (`views/action_modals.go`, `ActionCreateTag`)
+Promotes `ActionCreateTag` out of `QuickInputModal` into a dedicated `CreateTagModal` reusing `actionHeader` / `actionBody` / `actionFooter` (`Width(420)`, `capPx = 360`, dynamic `MaxHeight(min(capPx, size.Height-48))`):
+
+```text
+┌────────────────────────────────────────────────────────┐
+│ Create Tag                           [at a1b2c3d]  [×] │ Header (actionHeader)
+├────────────────────────────────────────────────────────┤
+│ Tag name                                               │
+│ [ v16.2.0                                            ] │ ui.TextInput (AutoFocus)
+│                                                        │
+│ Annotation message (optional)        [Annotated (-a)]  │ Live Lightweight/Annotated pill
+│ ┌────────────────────────────────────────────────────┐ │
+│ │ Release 16.2.0 hotfix build                        │ │ ui.TextArea.Lines(2, 4)
+│ └────────────────────────────────────────────────────┘ │
+│ [ ] Push tag to origin                                 │ ui.Checkbox (default false)
+├────────────────────────────────────────────────────────┤
+│                              [Cancel]  [Create Tag]    │ Footer (actionFooter)
+└────────────────────────────────────────────────────────┘
+```
+
+- **Header**: Title `"Create Tag"` + context badge `"at " + cmp.Or(actionRefLabel(d), "HEAD")` + `×`.
+- **Body (`Gap(8)`)**:
+  1. `"Tag name"` (`FontCaption`, `Medium`, `TextSecondary`) + `ui.TextInput(nameSig).Placeholder("v1.0.0").AutoFocus().OnSubmit(send)` (`Height(p.SearchHeight+4)`, `BgInput`, `BorderStrong`, `Radius(6)`).
+  2. Label row (`Align(s.Center)`): `"Annotation message (optional)"` (`Grow(1)`, `FontCaption`, `TextSecondary`) + live mode indicator badge:
+     - When `strings.TrimSpace(msgSig.Get()) == ""`: `Badge(p, "Lightweight", p.TextMuted, p.BgControl)`.
+     - When non-empty: `Badge(p, "Annotated (-a)", p.TagBadge, p.TagBadgeBg)` — communicates exact Git behavior (`git tag <name>` vs `git tag -a <name> -m <msg>`) with zero extra checkboxes.
+  3. `ui.TextArea(msgSig).Lines(2, 4).Placeholder("Leave empty for lightweight tag, or enter annotation…")` (`Width(s.Fill)`, `Padding(6, 8)`, `BgInput`, `BorderWidth(1)`, `BorderColor(p.BorderStrong)`, `Radius(6)`, `FontSize(p.FontBodySm)`).
+  4. `ui.Checkbox(pushSig, "Push tag to origin")` — **default `false`**.
+- **Footer**: `Cancel` (`BtnSecondary`) + **`Create Tag`** (`BtnPrimary`; updates label to **`Create & Push`** when `pushSig.Get()` is `true`; disabled when `blocked || strings.TrimSpace(nameSig.Get()) == ""`).
+
+#### 4. `Delete Tag` Confirm Sheet (`views/action_modals.go`, `ActionDeleteTag`)
+Reuses `actionHeader` / `actionBody` / `actionFooter` (`Width(420)`, `capPx = 300`):
+- **Header**: `"Delete Tag '" + d.Tag.Name + "'"` + `×`.
+- **Body (`Gap(8)`)**:
+  - Copy: `"Delete local tag '" + d.Tag.Name + "' from this repository (git tag -d)."` (`FontBodySm`, `TextSecondary`).
+  - `ui.Checkbox(deleteRemoteSig, "Also delete from origin")` — **default `false`**.
+  - Conditional callout (`ui.Show(deleteRemoteSig.Get, ...)`): `actionCallout(p, "Deleting a remote tag updates origin immediately and affects collaborators.", p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText)`.
+- **Footer**: `Cancel` (`BtnSecondary`) + **`Delete Tag`** (`BtnDanger`, disabled when `blocked`).
+
+---
+
+### 11.2 Git Flow UX (Col 2 Header Entry, Fork Branch Menu & Sheets — Zero Toolbar Bloat)
+
+#### 1. Col 2 Repo Navigator Header Strip (`28px`, Repo-Scoped Home for `Flow ▾` & `LFS`)
+Mount a single compact header bar at the **very top of Col 2 (`views/repo_explorer.go`)**, immediately above `Local Changes` / `All Commits` and separated by `HairlineH(p)`:
+
+```text
+┌───────────────────────────┐   ┌───────────────────────────┐
+│ assets    [LFS ○3][Flow▾] │   │ grove             [Flow▾] │  28px Repo Nav Header
+├───────────────────────────┤   ├───────────────────────────┤
+│ ▸ Local Changes         4 │   │ ▸ Local Changes         2 │  Top Nav (2 rows)
+│ ● All Commits             │   │ ● All Commits             │
+├───────────────────────────┤   ├───────────────────────────┤
+│ [Filter refs… (⌘B)      ] │   │ [Filter refs… (⌘B)      ] │  Ref Search
+```
+
+- **Geometry & `960×600` / `18px` Font-Scale Guard**:
+  - Container: `ui.Row().Style(s.Width(s.Fill), s.Height(func() s.Length { return s.Px(max(28, min(palette().SearchHeight+4, 34))) }), s.Padding(0, 8), s.Gap(4), s.Align(s.Center), s.NoShrink(true))`.
+  - Clamp pill typography inside this `28px` strip to `pillFont := min(p.FontCaption, 13)` and title typography to `min(p.FontBodySm, 14)` (identical to `toolbar.go:19-21`) so `RepoNavMinWidth = 170px` at `18/10` never overflows or clips controls!
+  - **Left — Repo Title**: `vm.SelectedRepo.Name` (or `"No repository"` in `TextMuted` when nil), `s.Grow(1), s.MinWidth(0), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…")`, full `group / repo` in `Tooltip`.
+  - **Right (`Gap(4)`, `NoShrink(true)`)**:
+    1. Conditional **`LFS`** pill (rendered **only** when `vm.LFSStatus.Enabled` is `true` — see §11.3.1).
+    2. **`Flow ▾`** trigger (`ui.ButtonBase()` + verified `.PopoverMenuButton(build, repoNavMenu(p))` from `ui/menu.go:433`, disabled when `vm.SelectedWorktreePath == ""`):
+       - Height `22px`, `Padding(0, 6)`, `Gap(4)`, `Radius(5)`, `FontSize(pillFont)`, `FontWeight(s.Medium)`.
+       - *Not initialized*: chromeless subtle ghost style (`TextSecondary`, transparent bg, `Hover: BgHover`).
+       - *Initialized*: quiet `BgControl` pill with `1px` `BorderHairline` and a `5px` circular `p.Accent` dot (switches to `p.AccentSubtle` bg + `p.Accent` text when the currently checked-out branch matches a Git Flow prefix).
+       - Popover placement: `ui.PopoverMenuButtonOptions{Placement: ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: 4}, Panel: toolbarMenu(p).Panel}`.
+
+#### 2. `Flow ▾` Popover Menu Items (`*ui.Menu`)
+Let `cfg = vm.GitFlow`, `blocked = actionsBlocked(vm)`, `cur = checkedOutBranch(*vm)`, and `curKind, curShort, onFlow := matchGitFlowBranch(cfg, cur)`:
+
+- **When `!cfg.Initialized`**:
+  1. `Initialize Git Flow…` — `.Disabled(blocked || act.OpenActionDialog == nil)` → opens `ActionGitFlowInit`.
+  2. *(When `!vm.LFSStatus.Enabled`)*: `m.Separator()` + **`Git LFS…`** (`.Subtitle("Not enabled · Track or Install")`, `.Disabled(vm.SelectedWorktreePath == "" || act.OpenLFSModal == nil)`) → opens Git LFS Sheet (§11.3).
+- **When `cfg.Initialized`**:
+  1. `Start Feature…` — `.Trailing(cfg.FeaturePrefix).Disabled(blocked || act.OpenActionDialog == nil)` → opens `ActionGitFlowStart` (`FlowKind: FlowFeature`).
+  2. `Start Release…` — `.Trailing(cfg.ReleasePrefix).Disabled(blocked || act.OpenActionDialog == nil)` → opens `ActionGitFlowStart` (`FlowKind: FlowRelease`).
+  3. `Start Hotfix…` — `.Trailing(cfg.HotfixPrefix).Disabled(blocked || act.OpenActionDialog == nil)` → opens `ActionGitFlowStart` (`FlowKind: FlowHotfix`).
+  4. `m.Separator()`
+  5. **Context-aware Finish item**:
+     - If `onFlow`: **`Finish <Kind> '<curShort>'…`** (e.g. `Finish Feature 'login'…`, `Finish Release '16.2.0'…`, `Finish Hotfix '16.1.2'…`), `.Disabled(blocked || act.OpenActionDialog == nil)` → opens `ActionGitFlowFinish` targeting current branch `cur`.
+     - If `!onFlow`: **`Finish Current Branch…`** `.Disabled(true).Subtitle("Checkout a feature, release, or hotfix branch")`.
+  6. `m.Separator()`
+  7. `Configure Git Flow…` — `.Disabled(blocked || act.OpenActionDialog == nil)` → opens `ActionGitFlowInit` prefilled with `cfg`.
+  8. *(When `!vm.LFSStatus.Enabled`)*: `m.Separator()` + **`Git LFS…`** (`.Subtitle("Not enabled · Track or Install")`) → opens Git LFS Sheet.
+
+#### 3. Contextual Branch Right-Click Integration (`views/repo_explorer.go`)
+Inside `explorerBranchMenu`, when `vm.GitFlow.Initialized && !b.IsRemote`, check `kind, shortName, ok := matchGitFlowBranch(vm.GitFlow, b.Name)`. When `ok`:
+- Insert immediately after `New Branch from '<branch>'…` (before the Merge/Rebase separator — matching Fork's top-of-menu muscle memory):
+  - `menu.Separator()`
+  - **`Finish <Kind> '<shortName>'…`** (e.g., `Finish Feature 'my-task'…`, `Finish Release '16.2.0'…`, `Finish Hotfix '16.1.2'…`)
+  - `.Disabled(blocked || held != "" || act.OpenActionDialog == nil)` (tooltip `"Checked out in " + held` when held by another linked worktree).
+  - Click opens `ActionGitFlowFinish` with `Target: b`, `FlowKind: kind`, `FlowName: shortName`.
+
+#### 4. Git Flow Sheets (`views/gitflow_modal.go` mounted via `actionModal`)
+All three sheets reuse `ui.DialogBase` + `actionHeader` / `actionBody` (`ui.ScrollView`) / `actionFooter` with dynamic `MaxHeight(min(capPx, size.Height-48))`:
+
+1. **`Init / Configure Git Flow` (`ActionGitFlowInit`, `Width(440)`, `capPx = 440`)**:
+   - **Header**: `"Initialize Git Flow"` (or `"Configure Git Flow"` when `vm.GitFlow.Initialized`) + repo name badge + `×`.
+   - **Body (`Gap(10)`)**: 3 crisp 2-column rows (`ui.Row().Style(s.Width(s.Fill), s.Gap(8))`, each field `Grow(1), Basis(0), MinWidth(0)` so inputs stay evenly proportioned and scroll cleanly at `18px`):
+     - Row 1 (Main branches): **`Production branch`** (default `"master"`, or `"main"` if local `main` exists and `master` does not) | **`Development branch`** (default `"develop"`).
+     - Row 2 (Prefixes): **`Feature prefix`** (default `"feature/"`) | **`Release prefix`** (default `"release/"`).
+     - Row 3 (Prefixes & Tags): **`Hotfix prefix`** (default `"hotfix/"`) | **`Version tag prefix`** (default `"v"`, placeholder `"e.g. v (optional)"`).
+   - Caption (`FontCaption`, `TextMuted`): `"Writes gitflow.* entries to repository .git/config (compatible with Fork & git-flow CLI)."`
+   - **Footer**: `Cancel` (`BtnSecondary`) + **`Initialize Git Flow`** / **`Save Configuration`** (`BtnPrimary`, disabled when `blocked || prod == "" || dev == "" || prod == dev`).
+
+2. **`Start Feature / Release / Hotfix` (`ActionGitFlowStart`, `Width(420)`, `capPx = 320`)**:
+   - **Header**: `"Start Feature"` / `"Start Release"` / `"Start Hotfix"` + context badge `"from " + baseBranch` (`develop` for feature/release; `master`/`main` for hotfix) + `×`.
+   - **Body (`Gap(8)`)**:
+     - Label (`"Feature name"` / `"Release version"` / `"Hotfix name"`) + `ui.TextInput(nameSig).AutoFocus().OnSubmit(send)` (`Height(p.SearchHeight+4)`).
+     - **Live Preview Pill Row** (`BgPane`, `BorderHairline`, `Radius(6)`, `Padding(8, 10)`, `Gap(6)`, `Align(s.Center)`, `Wrap(true)`):
+       - `"Creates"` (`FontCaption`, `TextMuted`) + `Badge(p, prefix+previewName, p.Accent, p.AccentSubtle, s.MaxWidth(240), s.Ellipsis("…"))` (e.g. `feature/my-task` or `hotfix/v16.1.2`) + `"from " + baseBranch` (`FontCaption`, `TextMuted`).
+     - If working tree is dirty (`dirty`): `actionCallout(p, "Working tree has uncommitted changes — commit or stash before starting a Git Flow branch.", p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText)`.
+   - **Footer**: `Cancel` (`BtnSecondary`) + **`Start Feature` / `Start Release` / `Start Hotfix`** (`BtnPrimary`, disabled when `blocked || dirty || strings.TrimSpace(nameSig.Get()) == ""`).
+
+3. **`Finish Feature / Release / Hotfix` (`ActionGitFlowFinish`, `Width(440)`, `capPx = 420`)**:
+   - **Header**: `"Finish Feature"` / `"Finish Release"` / `"Finish Hotfix"` + context badge `d.Target.Name` + `×`.
+   - **Body (`Gap(8)`)**:
+     - **Merge Plan Summary Card** (`BgPane`, `BorderHairline`, `Radius(6)`, `Padding(8, 10)`, `Gap(4)`):
+       - Uppercase eyebrow `"MERGE PLAN"` (`FontCaption`, `Semibold`, `LetterSpacing(0.6)`, `TextMuted`).
+       - Explicit readable pipeline summary (reactive to `deleteSig.Get()`):
+         - *Feature*: `Merge <feature/x> → <develop>` *(+ `→ Delete <feature/x>` when checked)*.
+         - *Release*: `Merge <release/x> → <master> → Tag <tagPrefix><x> → Back-merge into <develop>` *(+ `→ Delete <release/x>` when checked)*.
+         - *Hotfix*: `Merge <hotfix/x> → <master> → Tag <tagPrefix><x> → Back-merge into <develop>` *(+ `→ Delete <hotfix/x>` when checked)*.
+     - **Tag Message Input** *(rendered **only** for `Release` and `Hotfix`)*:
+       - Label row: `"Tag message (optional)"` (`Grow(1)`, `FontCaption`, `TextSecondary`) + `Badge(p, cfg.VersionTagPrefix+d.FlowName, p.TagBadge, p.TagBadgeBg)`.
+       - `ui.TextArea(tagMsgSig).Lines(2, 3).Placeholder("Release notes or tag annotation…")` (`BgInput`, `BorderStrong`, `Radius(6)`).
+     - `ui.Checkbox(deleteSig, "Delete branch '" + d.Target.Name + "' after finish")` — **default `true`**.
+     - If working tree is dirty: warning callout (`BannerWarnBg`) + disable confirm button.
+   - **Footer**: `Cancel` (`BtnSecondary`) + **`Finish Feature` / `Finish Release` / `Finish Hotfix`** (`BtnPrimary`, disabled when `blocked || dirty`).
+   - **Conflict Handoff Contract**: If any merge or back-merge step hits a conflict (`HasConflicts == true`), **close the Finish sheet cleanly**, refresh `OperationState`, emit a calm warning toast (`"Merge conflict while finishing '<branch>' — resolve conflicts and click Continue"`), and let Grove's amber **`ConflictBanner`** (`views/branch_helpers.go:45`) take over immediately.
+
+---
+
+### 11.3 Git LFS UX (Built for Heavy Asset Repos, Silent on Non-LFS Repos)
+
+#### 1. Repo Navigator Header Indicator (`views/repo_explorer.go`)
+- **On LFS-enabled repos (`vm.LFSStatus.Enabled == true`)**:
+  - Render a compact **`LFS`** button (`Height(22)`, `Padding(0, 6)`, `Gap(4)`, `Radius(5)`, `NoShrink(true)`, `Font(theme.FontMono)`, `FontSize(min(p.FontCaption, 13))`, `FontFeatures("tnum")`) directly to the left of `Flow ▾` in Col 2's `28px` header bar:
+    - **All local pointers downloaded (`vm.LFSStatus.PointerCount == 0`)**: subtle Pine-Teal / slate pill — `TextColor(p.Accent)`, `Background(p.AccentSubtle)`, `BorderWidth(1)`, `BorderColor(p.Accent.Alpha(0.28))`, text `"LFS"`. Tooltip: `"Git LFS active — click to manage tracked patterns & files"`.
+    - **Undownloaded pointers exist (`vm.LFSStatus.PointerCount > 0`)**: calm amber pill — `Background(p.HealthWarn.Alpha(0.12))`, `BorderWidth(1)`, `BorderColor(p.HealthWarn.Alpha(0.32))`, displaying `"LFS"` (`TextPrimary`) + **`○ N`** (`p.HealthWarn`, `FontWeight(s.Semibold)`, e.g. `LFS ○3`). Tooltip: `"Git LFS — N undownloaded pointer(s) · Click to pull or manage"`.
+  - Clicking opens the **Git LFS Sheet** (`act.OpenLFSModal`).
+- **On non-LFS repos (`vm.LFSStatus.Enabled == false`)**:
+  - **Zero** pill in the Col 2 header strip (completely silent, zero visual noise).
+  - Still reachable via the quiet **`Git LFS…`** item at the bottom of Col 2's `Flow ▾` menu (§11.2.2) so users can initialize LFS or track their first pattern on demand.
+
+#### 2. Git LFS Sheet (`views/lfs_modal.go`)
+Mounted at root alongside `HealthModal` (`vm.LFSModalOpen`) using `ui.DialogBase` with `Width(580)`, `MaxWidth(s.Fill)`, `MaxHeight(func() s.Length { return s.Px(min(540, max(340, windowSize.Get().Height-48))) })`, `BgElevated`, `Radius(theme.RadiusModal)`, `BorderStrong`, `modalShadow`, `Overflow(s.Clip)`:
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Git LFS — assets                          [Prune] [Fetch] [LFS Pull] [×]│ Fixed Header
+├─────────────────────────────────────────────────────────────────────────┤
+│ [ Tracked & Files | Locks ]              142 files · 3 pointers  [⟳]    │ Fixed Tab Bar
+├─────────────────────────────────────────────────────────────────────────┤
+│ TRACKED PATTERNS                                                        │
+│ [*.png ×] [*.prefab ×] [*.fbx ×] [*.wav ×]                              │ Wrap Chip Row
+│ [ *.ext (e.g. *.psd, *.fbx)                             ] [Track]       │ Inline Track
+├─────────────────────────────────────────────────────────────────────────┤
+│ [🔍 Filter LFS files…                           ] [Pointers only (3)]   │ Filter Strip
+│ ● assets/textures/hero_albedo.png                            14.2 MB    │
+│ ○ assets/models/boss_rig.fbx                         86.4 MB  [Pull]    │ Virtualized
+│ ● assets/audio/bgm_boss.wav                                   9.1 MB    │ ui.List
+│ ○ assets/prefabs/arena_main.prefab                    3.8 MB  [Pull]    │ (FileRowHeight)
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Fixed Header (`Padding(12, 16)`, `Gap(6)`, `Align(s.Center)`, `NoShrink(true)`, bottom `1px` `BorderHairline`)**:
+  - Title: `"Git LFS — " + repoName` (`FontModalTitle`, `Semibold`, `Grow(1)`, `MinWidth(0)`, `SingleLine`, `Ellipsis`).
+  - Right actions (font clamped `min(p.FontBodySm, 13)` so `18px` UI font never overflows `580px`, disabled when `!vm.LFSStatus.Installed || !vm.LFSStatus.Enabled || vm.LFSBusy`):
+    - **`Prune`** (`BtnSecondary`, tooltip `"Remove stale unreferenced LFS objects (git lfs prune)"`, `act.LFSPrune`)
+    - **`Fetch`** (`BtnSecondary`, tooltip `"Fetch LFS objects for current ref (git lfs fetch)"`, `act.LFSFetch`)
+    - **`LFS Pull`** (`BtnPrimary`, tooltip `"Fetch and checkout LFS files (git lfs pull)"`, `act.LFSPull`)
+    - `MiniAction(p, "×", "Close Git LFS", false, act.CloseLFSModal)`
+- **Install / Binary Guard Strip** *(shown directly below header only when needed)*:
+  - If `!vm.LFSStatus.Installed`: `actionCallout(p, "git-lfs is not installed on PATH. Install with 'brew install git-lfs' to use Git LFS.", p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText)` inside `Padding(8, 16, 0, 16)`.
+  - Else if `!vm.LFSStatus.Enabled`: calm inline row (`Padding(8, 16)`, `BgPane`, bottom `1px` `BorderHairline`, `Gap(8)`, `Align(s.Center)`): `"Git LFS is not initialized in this repository."` (`Grow(1)`, `FontBodySm`, `TextSecondary`) + **`Install LFS`** (`BtnPrimary`, runs `git lfs install --local`).
+- **Compact Segmented Sub-Tab Row (`Padding(8, 16)`, `Gap(8)`, `Align(s.Center)`, `NoShrink(true)`, bottom `1px` `BorderHairline`)**:
+  - Left: `SegmentedControl(p, []string{"Tracked & Files", "Locks"}, activeTab, false, onTabChange)` (strictly 2 tabs).
+  - Right (`ui.Spacer()` + telemetry):
+    - While `vm.LFSBusy`: `ui.Spinner().Style(s.FontSize(p.FontCaption), s.TextColor(p.Accent))` + `vm.LFSBusyMessage` (`FontCaption`, `TextMuted`).
+    - Otherwise: tabular summary (`fmt.Sprintf("%d files · %d pointers", len(vm.LFSFiles), vm.LFSStatus.PointerCount)` in `FontMono`, `FontCaption`, `tnum`, `TextMuted`).
+- **Tab 0 — `Tracked & Files`**:
+  1. **Tracked Patterns Strip (`Padding(8, 16)`, `Gap(6)`, `NoShrink(true)`, bottom `1px` `BorderHairline`)**:
+     - Eyebrow `"TRACKED PATTERNS"` (`FontCaption`, `Semibold`, `LetterSpacing(0.6)`, `TextMuted`).
+     - Wrapped pill row (`s.Wrap(true), s.Gap(4)`): each pattern chip (`Height(max(22, p.SearchHeight-2))`, `Padding(0, 3, 0, 7)`, `Gap(4)`, `Radius(4)`, `BgControl`, `BorderWidth(1)`, `BorderColor(p.BorderHairline)`, `Align(s.Center)`) holds pattern text (`FontMono`, `FontCaption`, `TextPrimary`) + subtle `16×16` **`✕`** button (`TextMuted`, `Hover: DangerBg / Danger`, `Tooltip("Untrack " + pattern)`, `act.LFSUntrack(pattern)`). Empty caption when none: `"No patterns tracked in .gitattributes yet."` (`TextMuted`).
+     - Inline Track Input Row (`Gap(6)`, `Align(s.Center)`): `ui.TextInput(patternSig).Placeholder("*.ext (e.g. *.png, *.prefab, *.fbx)").OnSubmit(track)` (`Grow(1)`, `Height(p.SearchHeight)`, `BgInput`, `BorderStrong`, `Radius(6)`) + **`Track`** (`ActionButton`, `BtnSecondary`, disabled when `vm.LFSBusy || !vm.LFSStatus.Installed || trimmed == ""`).
+  2. **File Filter Row (`Padding(6, 16, 4, 16)`, `Gap(6)`, `Align(s.Center)`, `NoShrink(true)`)**:
+     - `ui.SearchField(filterSig).Placeholder("Filter LFS files…")` (`Grow(1)`, `Height(p.SearchHeight)`).
+     - When `vm.LFSStatus.PointerCount > 0`: toggleable `FilterChip(p, "Pointers only", pointersOnly.Get(), vm.LFSStatus.PointerCount, togglePointersOnly)`.
+  3. **Virtualized Tracked Files List (`ui.List`, `RowHeight(palette().FileRowHeight)` + `ui.Watch` on `FileRowHeight`, `Overscan(10)`, `Grow(1)`, `MinHeight(120)`)**:
+     - Each row (`Padding(0, 16)`, `Gap(8)`, `Align(s.Center)`, `Hover: BgHover`):
+       - **Status Dot (`12px` centered, `NoShrink(true)`)**:
+         - Downloaded (`f.Downloaded`): **`●`** in **`p.HealthOK`** (`Tooltip("Downloaded locally")`).
+         - Pointer (`!f.Downloaded`): **`○`** in **`p.HealthWarn`** (`Tooltip("Pointer only — not downloaded")`).
+       - **Middle-Truncated Relative Path** (`Grow(1)`, `MinWidth(0)`, `Overflow(s.Clip)`, `Tooltip(f.Path)`): split `dir` (`Shrink(100)`, `Ellipsis("…")`, `TextMuted`) + `base` (`Shrink(1)`, `Ellipsis("…")`, `TextPrimary`), `FontMono`, `FontCaption`.
+       - **Tabular Size**: `Width(66)`, `TextAlign(s.End)`, `FontMono`, `FontCaption`, `FontFeatures("tnum")`, `TextMuted`, `NoShrink(true)` (`FormatBytes(f.Size)`).
+       - **Fixed `44px` Trailing Action Slot (`Width(44)`, `Justify(s.End)`, `NoShrink(true)`)**: renders compact **`Pull`** pill (`HunkActionPill`-styled, `TextColor(p.Accent)`, `Background(p.AccentSubtle)`, calls `act.LFSPullFile(f.Path)`) when `!f.Downloaded`, and remains empty when downloaded so tabular sizes stay strictly vertically aligned across every row.
+     - Loading state: centered `ui.Spinner()` + `"Listing LFS files…"`. Empty state: `EmptyState(p, "No LFS files tracked", "Track a file pattern above to store large assets with Git LFS.")`.
+- **Tab 1 — `Locks` (Strictly On-Demand Lazy Fetch)**:
+  - **Performance Invariant (`<50ms` Repo Switch)**: **NEVER** invoke `git lfs locks` during repo scanning, repo selection, or opening Tab 0. Fetch locks **only** when the user clicks the **`Locks`** tab (if not yet loaded for the active repo) or clicks **`Refresh Locks`**.
+  - **Locks Action Row (`Padding(8, 16, 6, 16)`, `Gap(8)`, `Align(s.Center)`, `NoShrink(true)`, bottom `1px` `BorderHairline`)**:
+    - Count label (`"N active locks"` or `"No active locks"`, `FontCaption`, `TextMuted`, `Grow(1)`) + **`Refresh Locks`** (`ActionButton`, `BtnSecondary`, disabled when `vm.LFSLocksLoading || vm.LFSBusy`, calls `act.LFSRefreshLocks`).
+  - **Virtualized Locks List (`ui.List`, `RowHeight(max(28, palette().FileRowHeight+4))`, `Overscan(8)`, `Grow(1)`, `MinHeight(120)`)**:
+    - Each row (`Padding(0, 16)`, `Gap(8)`, `Align(s.Center)`, `Hover: BgHover`):
+      - `10×11` `ui.Painter` padlock micro-glyph in `p.HealthWarn` (`NoShrink(true)` — zero emoji tofu).
+      - Middle-truncated `lock.Path` (`Grow(1)`, `MinWidth(0)`, `FontMono`, `FontCaption`, full path in `Tooltip`).
+      - `lock.Owner` (`MaxWidth(104)`, `SingleLine`, `Ellipsis`, `FontCaption`, `TextSecondary`) + `#<id>` (`FontMono`, `FontCaption`, `tnum`, `TextMuted`, `NoShrink(true)`).
+      - **`Unlock`** (`MiniAction` / compact `BtnDanger` pill, `NoShrink(true)`, disabled when `vm.LFSBusy`, calls `act.LFSUnlock(lock.Path, false)`).
+  - Loading state: centered `ui.Spinner()` + `"Fetching LFS locks…"`. Error state: inline `errorBanner(p, vm.LFSLocksError)` with `Retry`. Empty state: `EmptyState(p, "No active locks", "Lock binary assets from the file tree context menu to prevent merge conflicts.")`.
+
+#### 3. DiffView Git LFS Pointer Card (`views/diffview.go`)
+When a file diff represents a **Git LFS pointer** (lines matching `version https://git-lfs.github.com/spec/v1`, `oid sha256:<hex>`, `size <bytes>`, detected in `internal/core/diff` into `diff.LFSPointer *model.LFSPointerDiff`), render a calm, structured **Git LFS Pointer Card** instead of raw 3-line pointer text (checked right alongside `diff.IsBinary || diff.TooLarge`, keeping `diffFileHeader` intact above it):
+
+```text
+          ┌────────────────────────────────────────────────────────┐
+          │ Git LFS Pointer                                 [LFS]  │
+          │                                                        │
+          │ 1.4 MB  →  1.8 MB   [+412 KB]                          │
+          │ ┌────────────────────────────────────────────────────┐ │
+          │ │ OID  sha256:9f86d081884c… → sha256:4b227777d4dd…   │ │
+          │ └────────────────────────────────────────────────────┘ │
+          │ Local file is still an LFS pointer — pull to download. │
+          │                                                        │
+          │ [Pull LFS File]   [Manage LFS…]      Show Raw Pointer  │
+          └────────────────────────────────────────────────────────┘
+```
+
+- **Card Container**: Centered inside a vertical `ui.ScrollView()` (`Grow(1)`, `Padding(24)`) so it never clips at `600px` height or `18px` font: `Width(440)`, `MaxWidth(s.Fill)`, `Padding(20)`, `Gap(10)`, `Radius(theme.RadiusLg)`, `BgElevated`, `BorderWidth(1)`, `BorderColor(p.BorderStrong)`, `Shadow(cardShadow)`.
+- **Header Row**: `"Git LFS Pointer"` (`FontModalTitle`, `Semibold`, `TextPrimary`, `Grow(1)`) + `Badge(p, "LFS", p.Accent, p.AccentSubtle)`.
+- **Size Delta Row** (`Gap(6)`, `Align(s.Center)`, `Wrap(true)`, `Font(theme.FontMono)`, `FontFeatures("tnum")`):
+  - *Modified* (`oldSize > 0 && newSize > 0`): `FormatBytes(oldSize)` (`TextSecondary`) + `"→"` (`TextMuted`) + `FormatBytes(newSize)` (`TextPrimary`, `Semibold`) + delta badge (`+FormatBytes(delta)` in `p.Added` / `p.AddedBg`, or `−FormatBytes(-delta)` in `p.Removed` / `p.RemovedBg` when non-zero).
+  - *Added* (`oldSize == 0`): `FormatBytes(newSize)` (`TextPrimary`, `Semibold`) + `Badge(p, "New LFS object", p.Added, p.AddedBg)`.
+  - *Deleted* (`newSize == 0`): `FormatBytes(oldSize)` (`TextSecondary`) + `Badge(p, "Removed LFS object", p.Removed, p.RemovedBg)`.
+- **Short OID Strip** (`BgPane`, `BorderWidth(1)`, `BorderColor(p.BorderHairline)`, `Radius(6)`, `Padding(6, 10)`, `Gap(6)`, `Align(s.Center)`):
+  - Label `"OID"` (`FontCaption`, `Semibold`, `TextMuted`, `NoShrink(true)`) + short `sha256:<first-12-hex>…` (or `oldShort → newShort` when changed) in `FontMono`, `FontCaption`, `tnum`, `TextSecondary`, `SingleLine`, `Ellipsis`, click-to-copy full OID with full 64-char SHA in `Tooltip`.
+- **Local Download Status**:
+  - When `!ptr.Downloaded`: `"Local file is still an LFS pointer — pull to download binary content."` (`FontCaption`, `TextColor(p.HealthWarn)`).
+  - When `ptr.Downloaded`: `"Binary content is downloaded locally."` (`FontCaption`, `TextColor(p.TextMuted)`).
+- **Actions Row (`Gap(8)`, `MarginTop(4)`, `Align(s.Center)`, `Wrap(true)`)**:
+  - **`Pull LFS File`** (`BtnPrimary`, disabled when `actionsBlocked(&vm) || ptr.Downloaded || act.LFSPullFile == nil`, calls `act.LFSPullFile(diff.Path)`).
+  - **`Manage LFS…`** (`BtnSecondary`, disabled when `act.OpenLFSModal == nil`, calls `act.OpenLFSModal`).
+  - **`Show Raw Pointer`** (`BtnGhost`, local toggle signal flipping between the structured card and the standard `ui.List` raw pointer diff for power-user debugging).
+
+#### 4. File Tree Right-Click Menu (`views/file_tree.go`)
+Inside `fileChangeRow`'s `.ContextMenu(func(m *ui.Menu) { ... })`, add a single clean **`Git LFS`** submenu using verified `m.Submenu("Git LFS", func(sub *ui.Menu) { ... })` (`ui/menu.go:94`):
+- **Visibility**: Mounted **only** when `vm.LFSStatus.Enabled || vm.LFSStatus.Installed` (completely omitted when `git-lfs` is unavailable so non-LFS repos keep zero extra menu clutter).
+- **Placement**: Immediately after `File History` and before the `Copy Relative Path` / `Open in Cursor` / `Reveal in Finder` separator.
+- **Submenu Items** (let `ext := filepath.Ext(f.Path)`, `pattern := "*" + ext` when `ext != ""` else `filepath.Base(f.Path)`, `tracked := vm.IsLFSPatternTracked(pattern)`):
+  1. `Pull LFS File` — `.Disabled(blocked || !vm.LFSStatus.Enabled || act.LFSPullFile == nil)` → `act.LFSPullFile(f.Path)`.
+  2. `Track Pattern (<pattern>)` *(or `"Already Tracked (<pattern>)"` disabled when `tracked`)* — `.Disabled(blocked || tracked || !vm.LFSStatus.Installed || act.LFSTrack == nil)` → `act.LFSTrack(pattern)`.
+  3. `sub.Separator()`
+  4. `Lock File` — `.Disabled(blocked || !vm.LFSStatus.Enabled || isKnownLocked || act.LFSLock == nil)` → `act.LFSLock(f.Path)`.
+  5. `Unlock File` — `.Disabled(blocked || !vm.LFSStatus.Enabled || (locksLoaded && !isKnownLocked) || act.LFSUnlock == nil)` → `act.LFSUnlock(f.Path, false)` *(stays enabled before locks are lazily fetched so users can unlock directly without opening the Locks tab first)*.
+
+---
+
+### 11.4 V6 Verified `mygo@v1.0.0-beta.4` APIs, Responsive Proof & Data Contract Summary
+
+#### 1. Verified `mygo@v1.0.0-beta.4` APIs Used in Section 11
+- `(*ui.Menu).Submenu(label string, build func(m *ui.Menu)) *ui.MenuItem` (`ui/menu.go:94`) — File Tree `Git LFS ▸` submenu.
+- `(*ui.MenuItem).Trailing(s string)` / `.Subtitle(s string)` / `.Danger()` / `.Disabled(bool)` (`ui/menu.go:188-235`) — Tag menu, `Flow ▾` prefix hints (`feature/`, `release/`, `hotfix/`), and disabled Finish guidance.
+- `(ui.Element).PopoverMenuButton(build func(m *ui.Menu), options ...ui.PopoverMenuButtonOptions)` (`ui/menu.go:433`) — Col 2 `Flow ▾` repo-scoped popover trigger.
+- `ui.TextArea(sig).Lines(min, max).Placeholder(...)` (`ui/textarea.go:31,78,90`) — `Create Tag` annotation and `Finish Release/Hotfix` tag message inputs.
+- `ui.DialogBase(open, fn)` (`ui/overlay.go:200`), `ui.ScrollView()` (`ui/widgets.go:347`), `ui.List(...)` (`ui/list.go:200`), `ui.Checkbox(sig, label)` (`ui/widgets.go:74`), `ui.Spinner()` (`ui/indicators.go:466`).
+
+#### 2. `960×600` & Font-Scaling (`10/20`, `18/10`) Invariants
+- **Toolbar (`views/toolbar.go`)**: **0px added** — all 8 V5 controls remain untouched.
+- **Col 2 Header (`170..205px` wide)**: Title (`Grow(1), MinWidth(0), Ellipsis`) + clamped `22px` pills (`FontSize <= 13px`) fit cleanly with `>= 44px` title clearance even at `RepoNavMinWidth = 170px` with `LFS ○12` + `Flow ▾` both visible and `UISize = 18`.
+- **All Sheets**: `MaxWidth(s.Fill)` + `MaxHeight(min(capPx, max(280, windowSize.Height-48)))` with `ui.ScrollView()` body (or `ui.List` watching `palette().FileRowHeight` in `Git LFS`) guarantees zero clipping at `960×600`, `10/20`, and `18/10`.
+
+#### 3. V6 Model, ViewModel & Actions Additions Summary (For Sol)
+
+| Layer | Additions |
+| :--- | :--- |
+| **`internal/core/model`** | `GitFlowKind` (`FlowFeature`, `FlowRelease`, `FlowHotfix`), `GitFlowConfig` (`Initialized bool`, `Master`, `Develop`, `FeaturePrefix`, `ReleasePrefix`, `HotfixPrefix`, `VersionTagPrefix string`), `LFSStatus` (`Installed`, `Enabled bool`, `PointerCount int`, `TrackedPatterns []string`), `LFSFile` (`Path`, `OID string`, `Size int64`, `Downloaded bool`), `LFSLock` (`ID`, `Path`, `Owner string`), `LFSPointerDiff` (`OldOID`, `NewOID string`, `OldSize`, `NewSize int64`, `Downloaded bool`), plus `FileDiff.LFSPointer *LFSPointerDiff`. |
+| **`views/viewmodel.go`** | `ActionKind`: `ActionDeleteTag`, `ActionGitFlowInit`, `ActionGitFlowStart`, `ActionGitFlowFinish`. `ActionDialog`: `Tag model.TagInfo`, `FlowKind model.GitFlowKind`, `FlowName string`. `ActionInput`: `SecondaryText string`, `FlowConfig model.GitFlowConfig`. `ViewModel`: `DefaultRemote string`, `GitFlow model.GitFlowConfig`, `LFSStatus model.LFSStatus`, `LFSModalOpen`, `LFSFilesLoading`, `LFSLocksLoaded`, `LFSLocksLoading`, `LFSBusy bool`, `LFSBusyMessage`, `LFSLocksError string`, `LFSFiles []model.LFSFile`, `LFSLocks []model.LFSLock`. |
+| **`views/viewmodel.go` (`Actions`)** | Tags: `PushTag func(name string)`, `PushAllTags func()`. LFS: `OpenLFSModal func()`, `CloseLFSModal func()`, `LFSInstall func()`, `LFSPull func()`, `LFSPullFile func(path string)`, `LFSFetch func()`, `LFSPrune func()`, `LFSTrack func(pattern string)`, `LFSUntrack func(pattern string)`, `LFSRefreshLocks func()`, `LFSLock func(path string)`, `LFSUnlock func(path string, force bool)`. *(Tag Create/Delete & Git Flow Init/Start/Finish flow through existing `OpenActionDialog` / `SubmitActionDialog`.)* |
+| **New View Files (Optional Ponytail Split)** | `views/gitflow_modal.go` (Git Flow Init/Start/Finish sheets mounted from `actionModal`) and `views/lfs_modal.go` (Git LFS Sheet mounted alongside `HealthModal` in `root.go`). |
+
+---
+
+## 12. V8 Dedicated Settings Sheet (`⌘,`) & Ultra-Clean 7-Control Main Toolbar (`cmd/grove-gui`)
+
+> **Target**: Move all appearance, typography, workspace scan, external tool, diff limit, health threshold, and shortcut reference controls out of the main chrome into a native macOS **Settings (`⌘,`)** sheet (`views/settings_modal.go`), leaving the `36px` main toolbar ultra-calm and focused exclusively on high-frequency Git actions.
+> Every `mygo@v1.0.0-beta.4` API below is verified directly against `$(go env GOMODCACHE)/github.com/egoist/mygo@v1.0.0-beta.4/`.
+
+---
+
+### 12.1 Ultra-Clean 7-Control Main Toolbar (`views/toolbar.go`)
+
+```text
+┌─────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ ● ● ● │ [◧] [◨]  group / repo › branch [wt] [●]  [⟳] │ Fetch  Pull▾(↓2)  Push(↑1)  Stash │ OpenIn▾ ↻ ⚙ │
+└─────────────────────────────────────────────────────────────────────────────────────────────────┘
+  ~82px    53px       Fluid (Grow 1, ~398px @ 960px)        Center: Fork Core 4 (~255px)    Right (~150px)
+```
+
+#### 1. Removals from Main Toolbar
+- **Remove `Aa ▾` display popover completely**: Delete `displayPopover` from `views/toolbar.go` and remove `DisplayPopoverOpen` from `SplitState`.
+- **Remove permanent `Health` text pill (`toolbarHealthPill`)**: Replace with an **alert-only compact status dot (`toolbarHealthAlert`)** mounted inline at the trailing edge of the Left Breadcrumb (immediately after `[wt]` or the workspace summary):
+  - **Visibility**: Rendered **ONLY** when:
+    - `vm.SelectedRepo != nil && (vm.SelectedRepo.HealthStatus == model.HealthWarn || vm.SelectedRepo.HealthStatus == model.HealthError)`, **OR**
+    - `vm.SelectedRepo == nil && vm.WarnRepos > 0`.
+  - **Completely absent when healthy** (`HealthOK` / `HealthUnknown` or `WarnRepos == 0` with no repo selected) — **zero visual clutter**.
+  - **Geometry & Paint**: `20×20` `ui.ButtonBase` (`Radius(theme.RadiusSm)`, `Align(s.Center)`, `Justify(s.Center)`, `NoShrink(true)`, `Cursor(s.CursorPointer)`, `Hover(s.Background(p.BgHover))`, `Pressed(s.Background(p.BgPressed))`). Draws a crisp `7px` status dot (`p.HealthWarn` or `p.HealthErr`) centered inside a subtle `11px` translucent halo (`col.Alpha(0.20)`) via `ui.Painter` (or nested `StatusDot` + halo box) so it reads as an intentional alert affordance rather than a stray pixel.
+  - **Click & Accessibility**:
+    - When `vm.SelectedRepo != nil`: clicks call `act.OpenHealthModal`; `Label("Repository health warning")` / `Label("Repository health error")`; `Tooltip("Health warning — inspect repository (⇧⌘E)")` / `"Health error — inspect repository (⇧⌘E)"`.
+    - When `vm.SelectedRepo == nil && vm.WarnRepos > 0`: clicks set `splits.Col1Visible.Set(true)` + `act.SetFilter(FilterHealth)` so warned repos appear immediately; `Label(fmt.Sprintf("%d repositories with health warnings", vm.WarnRepos))`; `Tooltip("Show repositories with health warnings")`.
+
+#### 2. Final 7-Control Toolbar Spec (`36px` Height, Ultra-Spacious at `960px`)
+Retain `max(theme.ToolbarHeight, titleBar.Height)` and the existing toolbar font clamp (`FontBodySm <= 13`, `FontBody <= 13`, `FontCaption <= 12`).
+
+| Zone | # | Control | Spec & Visual Treatment |
+| :--- | :-: | :--- | :--- |
+| **Left** | `1` | **`[◧]` Col 1 Toggle (`⌘1`)** | Existing `24×24` vector `railToggle` (`splits.Col1Visible`), tooltip `"Toggle Workspace Tree (⌘1)"`. |
+| **Left** | `2` | **`[◨]` Col 2 Toggle (`⌘2`)** | Existing `24×24` vector `railToggle` (`splits.Col2Visible`), tooltip `"Toggle Repo Navigator (⌘2)"`. |
+| **Left** | — | **Breadcrumb + Alert Dot + BusyPill** | `group / repo › branch [wt]` (`Grow(1)`, `MinWidth(90)`, `Ellipsis`) + optional alert-only `toolbarHealthAlert` dot + transient `BusyPill` (`MaxWidth(84)`, only while `Scanning \|\| BusyMessage != "" \|\| BatchRunning`). |
+| **Center** | `3` | **`Fetch`** | `ActionButton(p, "Fetch", BtnSecondary, disabled, act.FetchSelected)`, tooltip `"Fetch (⇧⌘F)"`. |
+| **Center** | `4` | **`Pull ▾ (↓N)`** | Existing `ui.SplitButton("Pull")` / `"Pull ↓N"` (`PullFFOnly` primary, strategy dropdown, `p.Behind` tint when `behind > 0`), tooltip `"Pull (⇧⌘P)"`. |
+| **Center** | `5` | **`Push (↑N)`** | Existing `ActionButton` (`"Push"` / `"Push ↑N"`, `p.Ahead` tint when `ahead > 0`), tooltip `"Push (⌘P)"`. |
+| **Center** | `6` | **`Stash`** | Existing `ActionButton` (`ActionSaveStash`), tooltip `"Stash (⇧⌘S)"`. |
+| **Right** | `7` | **`Open In ▾`** | Existing `ui.SplitButton("Open In")` (primary click opens configured `external.editor`; dropdown lists `Cursor`, `lazygit`, `Fork`, `Terminal`, `Finder`), tooltip `"Open in <editor> (⇧⌘O)"`. |
+| **Right** | — | **`↻` Refresh** | Existing `24×24` `BtnGhost`, tooltip `"Refresh all repositories (⌘R)"`. |
+| **Right** | — | **`⚙` Settings (`⌘,`)** | **`24×24` Vector Gear Button (`toolbarSettingsButton`)**: `ui.ButtonBase`, `Radius(6)`, `NoShrink(true)`, `Cursor(s.CursorPointer)`, `Label("Settings")`, `Tooltip("Settings… (⌘,)")`, `AccessSelected(splits.settingsOpen.Get)`, `OnClick(func() { splits.toggleSettings(SettingsTabAppearance) })`, `Hover(s.Background(p.BgHover))`, `Pressed(s.Background(p.BgPressed))`.<br>**Vector Painter Craft (zero Unicode `⚙` tofu)**: Centered at `(cx, cy)` inside `24×24`, using `fg = p.TextSecondary` (or `p.Accent` + subtle `p.Accent.Alpha(0.14)` fill while `splits.settingsOpen.Get()`): draw 8 radial teeth via `painter.Line(cx+cos(θ)*4.2, cy+sin(θ)*4.2, cx+cos(θ)*6.1, cy+sin(θ)*6.1, 1.7, fg)` for `θ = i·π/4` (`i = 0..7`), outer pitch circle `painter.Border(Rect{cx-4.6, cy-4.6, 9.2, 9.2}, fg, 1.4, 4.6)`, and inner bore `painter.Border(Rect{cx-2.0, cy-2.0, 4.0, 4.0}, fg, 1.25, 2.0)`. Wire `ui.Watch(splits.settingsOpen.Get, func(_, _ bool) { button.Repaint() })`. |
+
+> **`960px` Width Budget**: Traffic lights (`82px`) + toggles (`53px`) + 2 dividers (`22px`) + Center Core 4 (`~255px`) + Right (`Open In ▾` `82px` + `↻` `24px` + `⚙` `24px` + gaps/pad `20px` = `~150px`) = `~562px` fixed → **`~398px`** free for Breadcrumb + optional alert dot + transient BusyPill (`+138px` more breathing room than V5).
+
+---
+
+### 12.2 Dedicated Settings Sheet (`⌘,`, `cmd/grove-gui/views/settings_modal.go`)
+
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│  Settings         │  Appearance                                        [×] │
+│  ───────────────  ├────────────────────────────────────────────────────────┤
+│  ▌ ◐ Appearance   │  THEME                                                 │
+│    ▢ Workspace    │  ┌──────────────────────────────────────────────────┐  │
+│    ◫ Tools & Diff │  │ Theme                  [System | Light | Dark]   │  │
+│    ∿ Health       │  │ Follow macOS appearance or lock light/dark.      │  │
+│    ⌘ Shortcuts    │  └──────────────────────────────────────────────────┘  │
+│                   │  TYPOGRAPHY                                            │
+│                   │  ┌──────────────────────────────────────────────────┐  │
+│                   │  │ UI Font Size               [−]   12px   [+]      │  │
+│                   │  │ ──────────────────────────────────────────────── │  │
+│                   │  │ Code & Diff Font Size      [−]   12px   [+]      │  │
+│                   │  │ ──────────────────────────────────────────────── │  │
+│                   │  │ Reset Typography         [Reset to Default]  ⌘0  │  │
+│                   │  └──────────────────────────────────────────────────┘  │
+│                   │  PREVIEW                                               │
+│                   │  ┌──────────────────────────────────────────────────┐  │
+│                   │  │ ● grove / main   3 changed files            [↑2] │  │
+│                   │  │ │+ func LoadConfig("~/.config/grove/config.toml")│  │
+│                   │  └──────────────────────────────────────────────────┘  │
+├───────────────────┴────────────────────────────────────────────────────────┤
+│  ~/.config/grove/config.toml                      [Revert] [Save & Rescan] │
+└────────────────────────────────────────────────────────────────────────────┘
+      164px Rail                        Flex 1 Scrollable Content
+```
+
+#### 1. Sheet Geometry, Reactivity & State Ownership
+- **State on `SplitState` (`views/root.go`)**:
+  - `settingsOpen *ui.Signal[bool]` (default `false`)
+  - `settingsTab *ui.Signal[SettingsTab]` (`SettingsTabAppearance`, `SettingsTabWorkspace`, `SettingsTabToolsDiff`, `SettingsTabHealth`, `SettingsTabShortcuts`)
+  - Methods: `openSettings(tab SettingsTab)`, `toggleSettings(tab SettingsTab)` (closes if already open on `tab`, else opens/switches to `tab`), `closeSettings()`.
+  - Mounted once in `root.go` via `settingsModal(read, palette, act, splits)` (replacing `shortcutsModal(palette, splits)`).
+- **Proportions & Surface (`ui.DialogBase(splits.settingsOpen, ...)`)**:
+  - `size := ui.Current().Size()`
+  - `backdrop.Style(s.Padding(24), s.Background(func() s.Color { return palette().Backdrop }))`
+  - `panel.Label("Settings").Style(...)`:
+    - `s.Width(func() s.Length { return s.Px(min(720, max(320, size.Get().Width-48))) })`
+    - `s.Height(func() s.Length { return s.Px(min(560, max(380, size.Get().Height-48))) })`
+    - `s.Radius(theme.RadiusLg)` (`10px`)
+    - `s.Background(func() s.Color { return palette().BgElevated })`
+    - `s.BorderWidth(1)`, `s.BorderColor(func() s.Color { return palette().BorderStrong })`
+    - `s.Shadow(cardShadow)`, `s.Overflow(s.Clip)`
+- **Live Reactivity Invariant (Zero Scroll / Focus Loss)**:
+  - Structural containers (`backdrop`, `panel`, left rail, `HairlineV`, content header, `ui.ScrollView`, footer) use reactive `func() s.Color { return palette().* }` style closures rather than remounting the entire dialog on every theme/font change.
+  - Draft signals for config-backed tabs (`Workspace`, `Tools & Diff`, `Health`) are hydrated from `read().Config` via `ui.Watch(splits.settingsOpen.Get, ...)` only when transitioning `false → true` (or when clicking `Revert` / after a successful save), so toggling Theme or adjusting Font Size in Tab 1 updates the sheet live while preserving scroll offset, focus, and any unsaved draft edits on Tabs 2–4!
+- **In-Sheet Shortcuts**:
+  - `ui.Shortcut(ui.Cmd, ui.KeyComma, splits.closeSettings)` — `⌘,` toggles Settings closed.
+  - `ui.Shortcut(ui.Cmd, ui.KeySlash, func() { splits.toggleSettings(SettingsTabShortcuts) })` — `⌘/` jumps to `Shortcuts` (or closes if already on `Shortcuts`).
+  - `Esc` — closes Settings cleanly via `ui.DialogBase` native Escape handling.
+
+#### 2. Two-Pane Shell & Grouped macOS Setting Row Primitives
+- **Left Navigation Rail (`Width(164)`, `Height(s.Fill)`, `NoShrink(true)`, `BgSidebar`, `Padding(14, 10, 12, 10)`, `Gap(3)`)**:
+  - Title `"Settings"` (`FontSize(min(p.FontModalTitle, 17))`, `Semibold`, `TextPrimary`, `Padding(0, 8, 8, 8)`).
+  - 5 nav items (`Height(max(28, min(p.RepoRowHeight, 34)))`, `Padding(0, 8)`, `Gap(8)`, `Radius(theme.RadiusMd)`, `Align(s.Center)`, `Cursor(s.CursorPointer)`, `AccessSelected(active)`):
+    1. `Appearance` — `14×14` `ui.Painter` half-filled contrast circle (`Border` + right half `Fill`)
+    2. `Workspace` — `14×14` `ui.Painter` minimal folder outline (`Border` + top tab `Line`)
+    3. `Tools & Diff` — `14×14` `ui.Painter` split-pane glyph (`Border` + center vertical `Line` + two short horizontal lines)
+    4. `Health` — `14×14` `ui.Painter` heartbeat pulse (`StrokePolyline` 5-point wave)
+    5. `Shortcuts` — `14×14` `ui.Painter` keycap glyph (`Border` rounded rect + inner horizontal key bars)
+  - Active item: `Background(p.BgSelected)`, `TextColor(p.TextPrimary)`, `FontWeight(s.Semibold)`, icon `p.Accent`, plus a **`2.5px × 14px` Pine-Teal left accent pill** (`p.Accent`, `Radius(1.5)`). Inactive: transparent bg (`Hover: p.BgHover`), `TextSecondary`, `Medium`, icon `p.TextMuted`.
+  - Rail labels clamp font to `min(p.FontBodySm, 15)` with `SingleLine(true), Ellipsis("…")`.
+- **Right Pane (`Grow(1)`, `Basis(0)`, `MinWidth(0)`, `Height(s.Fill)`, `MinHeight(0)`)**:
+  - **Fixed Tab Header** (`Height(max(40, min(p.SubHeaderHeight+8, 46)))`, `Padding(0, 16, 0, 20)`, `Align(s.Center)`, `NoShrink(true)` + `HairlineH`): displays active tab title (`Appearance` / `Workspace` / `Tools & Diff` / `Health & Maintenance` / `Keyboard Shortcuts`) in `FontModalTitle`, `Semibold`, `TextPrimary`, plus right-aligned `MiniAction(p, "×", "Close Settings (Esc)", false, splits.closeSettings)`.
+  - **Scrollable Body**: `ui.ScrollView()` (`Width(s.Fill)`, `Grow(1)`, `MinHeight(0)`) wrapping `ui.Column()` (`Width(s.Fill)`, `Padding(16, 20, 20, 20)`, `Gap(14)`).
+  - **Grouped Section Card (`settingGroup(p, eyebrow, rowsFn)`)**: uppercase eyebrow (`FontCaption`, `Semibold`, `LetterSpacing(0.6)`, `TextMuted`) above a calm `BgPane` container (`Radius(theme.RadiusMd)`, `BorderWidth(1)`, `BorderColor(p.BorderHairline)`, `Padding(10, 12)`, `Gap(10)`) with `HairlineH(p)` between sibling rows.
+  - **Inline Setting Row (`settingRow(p, label, caption, controlFn)`)**: `ui.Row()` (`Width(s.Fill)`, `Align(s.Center)`, `Gap(12)`, `Wrap(true)`): left label column (`Grow(1)`, `Basis(200)`, `MinWidth(160)`, `Gap(2)`) holding `label` (`FontBodySm`, `Medium`, `TextPrimary`) + muted `caption` (`FontCaption`, `TextMuted`); right control slot (`Align(s.Center)`, `Justify(s.End)`, `Gap(6)`, `NoShrink(true)`).
+  - **Stacked Setting Row (`settingFieldRow(p, label, caption, inputFn)`)**: `ui.Column()` (`Width(s.Fill)`, `Gap(6)`) for full-width inputs (`Skip Directories`, `Worktree Path Template`, `Group Order`, `Hidden Repositories`, `Cleanable Agent Ref Prefixes`) so wide paths and comma-separated lists never squeeze against labels.
+
+#### 3. Tab-by-Tab Specification (100% Backed by `internal/config/config.go`)
+
+1. **Tab 1 · `Appearance`** *(Applies & persists to `config.toml` immediately — no Save button required)*:
+   - **Group `THEME`**:
+     - **`Theme`** (`ui.appearance`): `SegmentedControl(p, []string{"System", "Light", "Dark"}, activeIdx, false, setAppearance)`. Helper: `"Follow macOS appearance or lock a theme."`
+       - Persists `[ui] appearance = "system" | "light" | "dark"` in `config.toml` (empty `""` treated as `"system"`).
+       - `"system"` follows `mygo.Theme.IsDark()` live via `mygo.Theme.OnUpdated`; `"light"` and `"dark"` override immediately and survive restarts.
+   - **Group `TYPOGRAPHY`**:
+     - **`UI Font Size`** (`ui.font_size`, `10..18`): `−` (`24×24` `BtnSecondary`, disabled at `10`) + `fmt.Sprintf("%dpx", m.UISize)` (`Width(44)`, centered, `FontMono`, `tnum`) + `+` (`24×24`, disabled at `18`). Helper: `"Navigation, labels, and control density (10–18px)."`
+     - **`Code & Diff Font Size`** (`ui.mono_font_size`, `10..20`): `−` (`24×24`, disabled at `10`) + `fmt.Sprintf("%dpx", m.MonoSize)` (`Width(44)`, centered, `FontMono`, `tnum`) + `+` (`24×24`, disabled at `20`). Helper: `"Diff code, line numbers, and monospace badges (10–20px)."`
+     - **`Reset Typography`**: `ActionButton(p, "Reset to Default", BtnSecondary, m.UISize == 12 && m.MonoSize == 12, act.ResetFontSizes)` + mono keycap `⌘0`. Helper: `"Restore default 12px UI and 12px code typography."`
+   - **Group `PREVIEW` (Live Mini Preview Strip)**:
+     - Rounded `BgCanvas` box (`BorderWidth(1)`, `BorderColor(p.BorderStrong)`, `Radius(theme.RadiusMd)`, `Overflow(s.Clip)`):
+       - **Line 1 (UI Sans)**: `BgPane` strip (`Padding(7, 10)`, `Gap(6)`, `Align(s.Center)`, bottom `HairlineH`) — `StatusDot(p, model.HealthOK)` + `"grove / main"` (`FontBody`, `Semibold`, `TextPrimary`) + `"3 changed files"` (`FontCaption`, `TextMuted`, `Grow(1)`, `SingleLine`, `Ellipsis`) + `Badge(p, "↑2", p.Ahead, p.Ahead.Alpha(0.12))`.
+       - **Line 2 (Monospace Diff)**: `Height(p.DiffLineHeight)`, `Background(p.AddedBg)`, `Align(s.Center)` — `2px` `p.Added` left bar + `16px` `+` (`p.Added`, `FontMono`, `p.FontMono`) + syntax-colored `ui.Spans` (`func ` `SynKeyword` + `LoadConfig` `SynFunction` + `(` `SynPunctuation` + `"~/.config/grove/config.toml"` `SynString` + `)` `SynPunctuation`) at live `p.FontMono`.
+   - Quiet bottom caption (`FontCaption`, `TextMuted`): `"Appearance and typography changes apply and save immediately to " + displayPath`.
+
+2. **Tab 2 · `Workspace`** *(Draft-edited; applied via `Save & Rescan`)*:
+   - **Group `WORKSPACE ROOTS` (`roots`)**:
+     - Helper caption: `"Directories scanned recursively for Git repositories. Click Save & Rescan to apply."`
+     - Vertical list (`Gap(4)`): each root row (`BgElevated`, `BorderWidth(1)`, `BorderColor(p.BorderHairline)`, `Radius(5)`, `Padding(4, 6, 4, 8)`, `Gap(6)`, `Align(s.Center)`) renders path (`FontMono`, `FontCaption`, `TextPrimary`, `Grow(1)`, `MinWidth(0)`, `SingleLine`, `Ellipsis`, full path in `Tooltip`) + `MiniAction(p, "✕", "Remove root", true, removeAt(i))`. If list is empty, show calm muted note `"No roots configured — add a directory below."`
+     - Inline Add Row (`Gap(6)`, `Align(s.Center)`): `ui.TextInput(newRootSig).Placeholder("~/Documents/work").OnSubmit(addRoot)` (`Grow(1)`, `Height(monoInputHeight(p))`, `BgInput`, `BorderStrong`, `Radius(6)`) + `ActionButton(p, "Add", BtnSecondary, strings.TrimSpace(newRootSig.Get()) == "", addRoot)` (trims whitespace, deduplicates, appends to draft roots, clears input).
+   - **Group `SCANNING & CONCURRENCY`**:
+     - **`Max Scan Depth`** (`max_scan_depth`, integer `>= 0`): numeric `ui.TextInput` (`Width(76)`, `FontMono`, `tnum`). Helper: `"Maximum directory depth below each workspace root (default 4)."`
+     - **`Scan Concurrency`** (`scan_concurrency`, integer `>= 1`): numeric `ui.TextInput` (`Width(76)`, `FontMono`, `tnum`). Helper: `"Parallel Git workers during workspace scanning (default 12)."`
+     - **`Fetch Concurrency`** (`fetch_concurrency`, integer `>= 1`): numeric `ui.TextInput` (`Width(76)`, `FontMono`, `tnum`). Helper: `"Parallel network fetches during batch fetch (default 8)."`
+     - **`Skip Directories`** (`skip_dirs`): stacked full-width comma-separated `ui.TextInput` (`Height(monoInputHeight(p))`, `FontMono`), placeholder `"node_modules, Library, Temp, Build, vendor, dist, target"`, helper `"Comma-separated directory names skipped during scanning."`
+   - **Group `WORKTREES & GROUPING`**:
+     - **`Worktree Path Template`** (`worktree_template`): stacked full-width `ui.TextInput` (`FontMono`), placeholder `"../{repo}-{branch}"`, helper `"Optional template for new worktrees; leave empty for Grove's default sibling directory."`
+     - **`Group Order`** (`groups.order`): stacked full-width comma-separated `ui.TextInput`, placeholder `"pineapple, miwu, common, other"`, helper `"Top-to-bottom group ordering in the Workspace Tree."`
+     - **`Hidden Repositories`** (`groups.hidden_repos`): stacked full-width comma-separated `ui.TextInput` (`FontMono`), placeholder `"~/work/archived-repo, /path/to/repo"`, helper `"Comma-separated repository paths excluded from the Workspace Tree."`
+
+3. **Tab 3 · `Tools & Diff`** *(Draft-edited; applied via `Save & Rescan`)*:
+   - **Group `EXTERNAL APPLICATIONS` (`[external]`)**:
+     - **`Default Editor`** (`external.editor`): `ui.TextInput` (`Width(180)`, placeholder `"Cursor"`). Helper: `"Used by Open In primary click and ⇧⌘O."`
+     - **`External Git GUI`** (`external.git_gui`): `ui.TextInput` (`Width(180)`, placeholder `"Fork"`). Helper: `"Application name or executable path."`
+     - **`Terminal`** (`external.terminal`): `ui.TextInput` (`Width(180)`, placeholder `"Terminal"`). Helper: `"Terminal app launched for shell and lazygit actions."`
+   - **Group `LARGE DIFF PROTECTION` (`[diff]`)**:
+     - **`Large Diff Byte Limit`** (`diff.max_file_bytes`, integer `>= 1`): numeric `ui.TextInput` (`Width(104)`, `FontMono`, `tnum`) + live formatted suffix (`"= " + FormatBytes(parsed)` in `FontMono`, `FontCaption`, `TextMuted`, `NoShrink(true)` so `524288` displays `= 512.0 KB` live). Helper: `"Files above this byte limit collapse to preserve 60fps rendering (default 524288)."`
+     - **`Large Diff Line Limit`** (`diff.max_file_lines`, integer `>= 1`): numeric `ui.TextInput` (`Width(104)`, `FontMono`, `tnum`) + `"lines"` (`FontCaption`, `TextMuted`). Helper: `"Diffs exceeding this line count collapse until Force Load (default 5000)."`
+
+4. **Tab 4 · `Health & Maintenance`** *(Draft-edited; applied via `Save & Rescan`)*:
+   - **Group `HEALTH THRESHOLDS` (`[health]`)**:
+     - **`Warn .git Size (MB)`** (`health.warn_git_mb`, integer `>= 0`): `ui.TextInput` (`Width(88)`, `FontMono`, `tnum`) + `"MB"`. Helper: `"Flag repositories whose .git/objects exceeds this size (default 2048 MB)."`
+     - **`Warn LFS Size (MB)`** (`health.warn_lfs_mb`, integer `>= 0`): `ui.TextInput` (`Width(88)`, `FontMono`, `tnum`) + `"MB"`. Helper: `"Flag repositories whose .git/lfs cache exceeds this size (default 1024 MB)."`
+     - **`fsmonitor Min Files`** (`health.fsmonitor_min_files`, integer `>= 0`): `ui.TextInput` (`Width(88)`, `FontMono`, `tnum`) + `"files"`. Helper: `"Recommend core.fsmonitor once tracked files reach this count (default 10000)."`
+   - **Group `AGENT REF CLEANUP` (`[health]`)**:
+     - **`Cleanable Agent Ref Prefixes`** (`health.cleanable_ref_prefixes`): stacked full-width comma-separated `ui.TextInput` (`FontMono`), placeholder `"refs/t3/, refs/jj/, refs/codex/, refs/codex-backup/"`, helper `"Hidden ref namespaces eligible for cleanup during maintenance."`
+     - **Read-Only Calm Safety Callout** (`BgPane`, `BorderWidth(1)`, `BorderColor(p.BorderHairline)`, `Radius(theme.RadiusMd)`, `Padding(10, 12)`, `Gap(4)`):
+       - Title: `"Protected Refs (Hardcoded Safe List)"` (`FontCaption`, `Semibold`, `TextPrimary`).
+       - Caption: `"Always preserved by Grove maintenance and never pruned:"` (`FontCaption`, `TextMuted`).
+       - Monospace list: `"refs/heads/*, refs/remotes/*, refs/tags/*, refs/stash, refs/orca/*, refs/archive/*"` (`FontMono`, `FontCaption`, `TextSecondary`).
+   - **Group `REPOSITORY INSPECTION`**:
+     - Action Row (`settingRow`):
+       - Label: `"Active Repository Health"`
+       - Caption: when `vm.SelectedRepo != nil`: `fmt.Sprintf("Inspect .git size, LFS cache, prunable worktrees, and maintenance for '%s'.", vm.SelectedRepo.Name)`; when nil: `"Select a repository in the workspace tree to inspect its health."`
+       - Control: **`Inspect Active Repository Health…`** (`ActionButton`, `BtnSecondary`, disabled when `vm.SelectedRepo == nil || act.OpenHealthModal == nil`, clicks call `splits.closeSettings()` then `act.OpenHealthModal()`) + mono keycap `⇧⌘E`.
+
+5. **Tab 5 · `Shortcuts`** *(Replaces standalone `views/shortcuts_modal.go`)*:
+   - Embeds the full keyboard shortcuts cheatsheet directly inside Settings (`⌘/` opens Settings straight to Tab 5; pressing `⌘/` again closes Settings).
+   - **Canonical Apple HIG Modifier Order (`⌃ ⌥ ⇧ ⌘`)**: Normalize every shift+cmd shortcut from `⌘⇧X` to **`⇧⌘X`** (`⇧⌘L`, `⇧⌘H`, `⇧⌘F`, `⇧⌘P`, `⇧⌘S`, `⇧⌘A`, `⇧⌘U`, `⇧⌘R`, `⇧⌘M`, `⇧⌘O`, `⇧⌘E`, `⇧⌘G`) so Tab 5 matches toolbar tooltips and macOS native menus 100%.
+   - Add **`Settings…`** (`⌘,`) directly above **`Keyboard Shortcuts`** (`⌘/`) in the `Diff, Tools & Display` section.
+   - Layout: 2-column grid when right pane inner width `>= 460px && p.UISize < 16`, automatically stacking into 1 column when narrower or at large UI font sizes (`UISize >= 16`).
+
+#### 4. Persistent Config Footer (Tabs 2, 3, 4)
+Mounted below `HairlineH(p)` at the bottom of the right pane whenever the active tab is `Workspace`, `Tools & Diff`, or `Health`:
+- If draft validation or `act.SaveConfig` returns an error, render a compact inline `errorBanner` (`p.DangerBg`, `p.Danger` text, `FontCaption`, `Padding(6, 16)`) directly above the footer.
+- **Footer Row (`Padding(10, 16, 10, 20)`, `Gap(8)`, `Align(s.Center)`, `Background(p.BgPane)`, `NoShrink(true)`)**:
+  - Left: config file path (`cmp.Or(vm.ConfigPath, "~/.config/grove/config.toml")`, collapsing `$HOME` prefix to `~/` for readability, `FontMono`, `FontCaption`, `TextMuted`, `Grow(1)`, `MinWidth(0)`, `SingleLine`, `Ellipsis`, full absolute path in `Tooltip`).
+  - Right (`Gap(6)`, `NoShrink(true)`):
+    - When `dirty`: **`Revert`** (`ActionButton`, `BtnGhost`, resets draft fields from `vm.Config`) + **`Save & Rescan`** (`ActionButton`, `BtnPrimary`, disabled while `vm.Scanning`, parses/validates draft → calls `act.SaveConfig(next)` which atomically writes `config.toml`, updates live service config, triggers `RefreshAll`, and toasts `"Settings saved — rescanning workspace"`).
+    - When `!dirty`: **`Save & Rescan`** (`ActionButton`, `BtnSecondary`, disabled).
+
+#### 5. Native macOS Menu Integration (`cmd/grove-gui/main.go` & `views/shortcuts.go`)
+- **`views/shortcuts.go` (`WorkspaceCommands`)**:
+  - Add `{"App", "Settings…", ",", ui.Cmd, ui.KeyComma, func() { splits.toggleSettings(SettingsTabAppearance) }}`.
+  - Update `{"Help", "Keyboard Shortcuts", "/", ui.Cmd, ui.KeySlash, func() { splits.toggleSettings(SettingsTabShortcuts) }}`.
+  - Update command modal guard: while `splits.settingsOpen.Get()` is true, allow `"App"` (`⌘,`), `"Help"` (`⌘/`), and font-size commands (`⌘=`, `⌘−`, `⌘0`) while blocking repo/view commands behind the sheet.
+  - Update `Escape` clear-compare guard to check `!splits.settingsOpen.Get()` (removing `!splits.DisplayPopoverOpen.Get() && !splits.shortcutsOpen.Get()`).
+- **`cmd/grove-gui/main.go` (`groveMenu`)**:
+  - Per `mygo@v1.0.0-beta.4/menu.go:491-493,957-968`, passing an explicit `Submenu` on `{Role: mygo.RoleAppMenu, Submenu: appMenu}` preserves the macOS `"Grove"` app menu while inserting **`Settings…`** (`Accelerator: "CmdOrCtrl+,"`, verified by `internal/accelerator/accelerator.go:164`) directly below `{Role: mygo.RoleAbout}` and a separator, followed by `Separator`, `RoleServices`, `Separator`, `RoleHide`, `RoleHideOthers`, `RoleUnhide`, `Separator`, `RoleQuit`.
+
+---
+
+### 12.3 Responsive & Asymmetric Font Scaling Contract (`960×600`, `10/20`, `18/10`)
+
+#### 1. Verified `mygo@v1.0.0-beta.4` APIs Used in Section 12
+- `ui.KeyComma` (`ui/keys.go:43`, `ui/menu.go:1665`) — window shortcut `ui.Shortcut(ui.Cmd, ui.KeyComma, ...)`.
+- `accelerator.Parse("CmdOrCtrl+,", "darwin")` (`internal/accelerator/accelerator.go:164`) — native macOS `⌘,` menu accelerator.
+- `mygo.RoleAppMenu` with explicit `Submenu` (`menu.go:491-493,957-968`) — native `Grove ▸ Settings…` menu item placement.
+- `ui.DialogBase(open *Signal[bool], fn func(backdrop, panel Element))` (`ui/overlay.go:200`) — centered Settings sheet with native `Esc` dismissal and backdrop dimming.
+- `ui.ScrollView()` (`ui/widgets.go:347`) — vertical scrollable right content pane preserving scroll offset across live appearance/font updates.
+- `ui.TextInput(value *Signal[string]) *TextInputElement` (`ui/textinput.go:106`) — path, numeric, tool, and comma-separated config inputs.
+- `(*ui.Painter).Border` (`ui/paint.go:1130`), `(*ui.Painter).Line` (`ui/paint.go:1206`), `(*ui.Painter).Fill` (`ui/paint.go:1125`), `(*ui.Painter).StrokePolyline` (`ui/polyline.go:19`) — vector toolbar gear glyph, alert dot halo, and left-rail section icons.
+- Existing Grove components (`views/components.go`): `SegmentedControl`, `ActionButton`, `MiniAction`, `Badge`, `StatusDot`, `HairlineH`, `HairlineV`, `FormatBytes`, `cardShadow`.
+
+#### 2. `960×600` & Asymmetric Font-Scaling (`10/20`, `18/10`) Invariants
+- **Toolbar at `960×600` (`10/20` and `18/10`)**: Toolbar chrome clamps typography (`FontBodySm <= 13`, `FontCaption <= 12`). All 7 controls + `↻` + `⚙` occupy `~562px`, leaving **`~398px`** for Breadcrumb + alert dot + transient BusyPill — zero clipping or wrapping.
+- **Settings Sheet at `960×600`**: Resolves to `720 × 552` (`24px` viewport clearance on every side): `164px` rail + `1px` hairline + `555px` right pane (`515px` inner content width).
+- **At `10/20` (`UISize=10`, `MonoSize=20`)**:
+  - Monospace inputs size height via `monoInputHeight(p) = max(26, p.SearchHeight+2, p.FontMono+10)` so `20px` monospace text never clips vertically inside `ui.TextInput`.
+  - Tab 1's live diff preview row uses `Height(p.DiffLineHeight)` (`32px` at `MonoSize=20`) with `Overflow(s.Clip)` so syntax-highlighted code scales smoothly without crowding Line 1.
+- **At `18/10` (`UISize=18`, `MonoSize=10`)**:
+  - Left rail clamps nav labels to `min(p.FontBodySm, 15)` (`SingleLine`, `Ellipsis`) so all 5 section titles fit comfortably inside `164px` with zero clipping.
+  - Every `settingRow` uses `s.Wrap(true)` with `Basis(200), MinWidth(160), Grow(1)` on the label column and `NoShrink(true)` on the control container: wide controls (`SegmentedControl`, steppers, `"Inspect Active Repository Health…"`) wrap cleanly onto a second line instead of clipping or crushing labels.
+  - Tab 5 (`Shortcuts`) drops from 2 columns to 1 column whenever `rightInnerW < 460 || p.UISize >= 16`.
+  - Right pane `ui.ScrollView()` (`Grow(1), MinHeight(0)`) keeps every setting row and the sticky footer reachable at `600px` window height.
+
+#### 3. V8 Implementation & Deletion Summary (For Sol)
+
+| Layer | Changes |
+| :--- | :--- |
+| **`internal/config/config.go`** | Add `Appearance string` (`toml:"appearance,omitempty"`) to `UIConfig` (default `"system"`; `validate()` allows `""`, `"system"`, `"light"`, `"dark"`). |
+| **`cmd/grove-gui/views/viewmodel.go`** | `ViewModel`: add `Appearance string`, `Config config.Config`, `ConfigPath string`. `Actions`: add `SetAppearance func(mode string)`, `SaveConfig func(cfg config.Config) error`. |
+| **`cmd/grove-gui/state.go`** | Apply `cfg.UI.Appearance` on startup (`"system"` tracks `mygo.Theme.IsDark()`, `"light"`/`"dark"` override). Implement `SetAppearance` (immediate update + async `config.Save`) and `SaveConfig` (validate, atomic `config.Save`, update live `*c.cfg` in place under lock so all services pick up new roots/thresholds/diff limits/tools/groups, trigger `RefreshAll`, emit success toast). |
+| **`cmd/grove-gui/views/settings_modal.go`** | **NEW**: Two-pane `Settings` sheet (`⌘,`) covering Appearance, Workspace, Tools & Diff, Health & Maintenance, and Shortcuts (with canonical `⇧⌘` Apple HIG modifier order). |
+| **`cmd/grove-gui/views/toolbar.go`** | Remove `displayPopover` and `toolbarHealthPill`; add inline alert-only `toolbarHealthAlert` in Breadcrumb and vector `24×24` `toolbarSettingsButton` (`⚙`, `⌘,`) on the right. |
+| **`cmd/grove-gui/views/root.go` & `shortcuts.go` & `main.go`** | Replace `DisplayPopoverOpen` / `shortcutsOpen` / `toggleShortcuts` with `settingsOpen` / `settingsTab` / `openSettings` / `toggleSettings` / `closeSettings`; mount `settingsModal`; wire `⌘,` in `WorkspaceCommands` and `Grove ▸ Settings…` in `groveMenu`. |
+| **Delete File** | **DELETE** `cmd/grove-gui/views/shortcuts_modal.go` (folded into `views/settings_modal.go` Tab 5). |
+
+---
+
+## 13. App Icon & Menu Bar Mark (`assets/icon/Grove.svg` & `trayIcon`)
+
+> **Master Artwork**: [`assets/icon/Grove.svg`](assets/icon/Grove.svg) (`1024×1024` transparent canvas).
+> **Concept — "The Grove: Three Parallel Grafted Trees on One Control Horizon"**: Three distinct architectural frosted-glass evergreen trees — **Emerald-Mint** (left companion repo), towering foreground **Pine-Teal** (primary repo crowned with Grove's Lane 0 **Amber-Gold `HEAD`** bullseye), and **Sky-Cyan** (right companion repo) — anchored on one shared horizontal control-plane rail. Each tree houses its own luminous repository trunk, grafted worktree offshoot(s), and commit nodes so the mark unmistakably communicates **multi-repo + multi-worktree orchestration** from `16×16` Finder/Spotlight icons up to `1024×1024` Retina previews.
+
+### 13.1 macOS HIG Squircle Tile & Surface Material (`1024×1024` Canvas)
+
+- **Outer Tile Bounds**: `x = 100..924`, `y = 100..924` (`824×824`, `100px` transparent safe margin matching Apple Big Sur / Sequoia Dock optical size).
+- **Continuous Superellipse Path (`tile-squircle`, `~r185` continuous curvature)**:
+  ```text
+  M 316 100 L 708 100
+  C 864 100 924 160 924 316 L 924 708
+  C 924 864 864 924 708 924 L 316 924
+  C 160 924 100 864 100 708 L 100 316
+  C 100 160 160 100 316 100 Z
+  ```
+  *(Inner specular rim inset by `2px`: edges `102`/`922`, corner starts `316`/`708`, handles `162`/`862`, `stroke-width: 2.5px`.)*
+- **Elevation & Lighting Stack** (all internal glows clipped to `tile-squircle`; CoreGraphics Y-axis flipped `y_cg = 1024 - y_svg`):
+
+| Layer | Geometry / Axis | Stops / Parameters |
+| :--- | :--- | :--- |
+| **Ambient Drop Shadow** | Behind `tile-squircle` | Primary: `dx=0, dy=18, blur=20`, `#000000 @ 42%`; Contact: `dx=0, dy=4, blur=5`, `#000000 @ 28%` |
+| **Base Obsidian Slate** | Linear `(512,100) → (512,924)` | `0% #15292A` · `46% #0C1719` · `100% #060D0F` |
+| **Top Pine-Teal Sheen** | Radial `c=(512,230), r=520` | `0% #2EC4B6 @ 23%` · `48% #13766F @ 8%` · `100% #0C1719 @ 0%` |
+| **HEAD Amber Back-Glow** | Radial `c=(512,332), r=165` | `0% #F2B84B @ 28%` · `52% #E5A033 @ 7%` · `100% #E5A033 @ 0%` |
+| **Horizon Atmospheric Glow** | Radial `c=(512,756), r=280` | `0% #2EC4B6 @ 16%` · `55% #0F766E @ 4%` · `100% #060D0F @ 0%` |
+| **Inner Specular Rim** | Inset `2px` squircle, `stroke 2.5px` | Linear `(512,102) → (512,922)`: `0% #FFFFFF @ 22%` · `22% #5EEAD4 @ 12%` · `68% #FFFFFF @ 3%` · `100% #FFFFFF @ 6%` |
+| **Outer Separation Contour** | `tile-squircle`, `stroke 1.5px` | `#000000 @ 34%` (crisp edge on light macOS wallpapers) |
+
+### 13.2 Three-Tree Grove & Control Horizon Geometry (1:1 SVG / CoreGraphics)
+
+Paint inside a global grove cast shadow (`dx=0, dy=12, blur=14`, `#020708 @ 55%`) in strict back-to-front depth order: **Left Companion → Right Companion → Center Hero (with foreground depth shadow) → Shared Control Horizon**. All hollow commit sockets share radial fill `#122325 → #071011` centered at `(cx, cy - 0.12*r)`.
+
+1. **Left Companion Tree — Emerald-Mint (`cx = 300`, recessed secondary repo + 1 worktree)**:
+   - **Canopy Path** (`stroke: 4px`): `M 300 364 C 312 364 322 374 334 398 L 414 630 C 422 655 406 676 380 676 L 220 676 C 194 676 178 655 186 630 L 266 398 C 278 374 288 364 300 364 Z`
+     - Fill `(300,364)→(300,676)`: `0% #34D399 @ 36%` · `55% #10B981 @ 22%` · `100% #064E3B @ 38%`
+     - Rim Stroke: `0% #6EE7B7 @ 80%` · `65% #10B981 @ 42%` · `100% #059669 @ 26%`
+   - **Trunk & Worktree Branch** (gradient `(300,454)→(300,756)`: `#6EE7B7 → #34D399 → #059669`, round caps):
+     - Trunk: `M 300 756 L 300 468` (`stroke 24px`)
+     - Left Worktree Offshoot: `M 300 626 C 300 580 256 584 256 544` (`stroke 20px`)
+   - **Nodes**: Worktree `(256, 542)` (`r=18, stroke=9, #6EE7B7`); Repo Tip `(300, 462)` (`r=22, stroke=10, #6EE7B7`).
+
+2. **Right Companion Tree — Sky-Cyan (`cx = 724`, recessed secondary repo + 1 worktree, slightly taller skyline)**:
+   - **Canopy Path** (`stroke: 4px`): `M 724 336 C 736 336 746 346 758 370 L 840 628 C 848 654 832 676 806 676 L 642 676 C 616 676 600 654 608 628 L 690 370 C 702 346 712 336 724 336 Z`
+     - Fill `(724,336)→(724,676)`: `0% #38BDF8 @ 36%` · `55% #0EA5E9 @ 22%` · `100% #0C4A6E @ 40%`
+     - Rim Stroke: `0% #7DD3FC @ 82%` · `65% #0EA5E9 @ 44%` · `100% #0284C7 @ 26%`
+   - **Trunk & Worktree Branch** (gradient `(724,434)→(724,756)`: `#7DD3FC → #38BDF8 → #0284C7`, round caps):
+     - Trunk: `M 724 756 L 724 444` (`stroke 24px`)
+     - Right Worktree Offshoot: `M 724 614 C 724 568 770 572 770 528` (`stroke 20px`)
+   - **Nodes**: Worktree `(770, 526)` (`r=18, stroke=9, #7DD3FC`); Repo Tip `(724, 438)` (`r=22, stroke=10, #7DD3FC`).
+
+3. **Center Hero Tree — Pine-Teal + Lane 0 Amber `HEAD` (`cx = 512`, foreground primary repo + 2 worktrees)**:
+   - **Depth Separation Shadow**: `dx=0, dy=12, blur=18`, `#020809 @ 82%`.
+   - **Canopy Path** (`stroke: 4.5px`): `M 512 228 C 527 228 540 241 554 270 L 664 632 C 673 662 653 688 622 688 L 402 688 C 371 688 351 662 360 632 L 470 270 C 484 241 497 228 512 228 Z`
+     - Opaque Obsidian Backing (`(512,228)→(512,688)`): `#0F2727 → #081516` (prevents companion overlap bleed).
+     - Glass Fill: `0% #5EEAD4 @ 40%` · `48% #2EC4B6 @ 26%` · `100% #0F766E @ 34%`
+     - Rim Stroke: `0% #A7FAF0 @ 92%` · `52% #2EC4B6 @ 54%` · `100% #148F86 @ 32%`
+   - **Trunk & Dual Worktree Branches** (gradient `(512,332)→(512,756)`: `#8AF8EC → #2EC4B6 → #12857C`, round caps):
+     - Main Trunk: `M 512 756 L 512 336` (`stroke 30px`)
+     - Left Hero Worktree: `M 512 624 C 512 568 450 574 450 524` (`stroke 24px`)
+     - Right Hero Worktree: `M 512 572 C 512 518 570 524 570 476` (`stroke 24px`)
+   - **Nodes**:
+     - Left Hero Worktree `(450, 522)` & Right Hero Worktree `(570, 474)`: `r=20, stroke=10, #8AF8EC`.
+     - **Amber-Gold `HEAD` Crown** `(512, 332)`: outer ring `r=30, stroke=14` + solid center dot `r=11.5`, gradient `(512,290)→(512,374)`: `0% #FFF0B8` · `48% #F2B84B` · `100% #D98F1E`.
+
+4. **Shared Control-Plane Horizon Rail (`y = 756`)**:
+   - Primary Bar: `M 216 756 L 808 756`, `stroke-width: 20px`, round caps, horizontal gradient `0% #1C6258` · `20% #2EB59C` · `50% #5EEAD4` · `80% #2BA7CF` · `100% #1B5978`.
+   - Specular Top Highlight: `M 234 748 L 790 748`, `stroke-width: 2px`, `#A7FAF0 @ 36%`.
+   - Three Repo Root Anchor Sockets (all stroked `#081415, stroke 4.5px`): Left `(300, 756)` `r=14.5, #34D399` · Center `(512, 756)` `r=16.5, #5EEAD4` · Right `(724, 756)` `r=14.5, #38BDF8`.
+
+### 13.3 Rasterization Pipeline (`assets/icon/Grove.icns`)
+
+- Generate a standard macOS `.iconset` containing all 10 HIG slots (`16`, `16@2x`, `32`, `32@2x`, `128`, `128@2x`, `256`, `256@2x`, `512`, `512@2x`) rendered natively from `assets/icon/Grove.svg` / CoreGraphics Section 13.1–13.2 geometry, pack with `iconutil -c icns` into `assets/icon/Grove.icns`, and bundle via `CFBundleIconFile = Grove` in `dist/Grove.app/Contents/Info.plist`.
+- Preserve the `100px`-proportional transparent margin and unclipped shadows across all 10 sizes so Grove aligns optically with Finder, Linear, and Fork in the macOS Dock.
+
+### 13.4 Menu Bar Template Mark (`trayIcon()` in `cmd/grove-gui/main.go`)
+
+Replace the blocky 12×12 ASCII pixel pine in `trayIcon()` with a crisp anti-aliased **3-Tree Grove** monochrome alpha-mask silhouette on a **`32×32px`** canvas (`@2x` for `16×16pt` / `18×18pt` macOS menu bar template, `#000000` alpha-only so AppKit tints it automatically on Light and Dark menu bars):
+
+- **Three Rounded-Evergreen Silhouettes** (solid `#000000` alpha, varying heights matching the app icon's 3-peak skyline):
+  1. **Left Companion Tree** (`cx = 6.5`): apex `(6.5, 10.5)`, base `y = 22.8`, base span `x = 2.5..10.5` (corner radius `~1.0px`) + trunk stem `x = 6.5`, `y = 22.5..26.5` (`stroke 1.8px`).
+  2. **Right Companion Tree** (`cx = 25.5`): apex `(25.5, 9.0)`, base `y = 22.8`, base span `x = 21.5..29.5` (corner radius `~1.0px`) + trunk stem `x = 25.5`, `y = 22.5..26.5` (`stroke 1.8px`).
+  3. **Center Hero Tree** (`cx = 16.0`, foreground): first clear a `1.2px` expanded transparent halo around the hero canopy so the 3 peaks never merge in monochrome, then paint the hero rounded-evergreen apex `(16.0, 4.5)`, base `y = 23.2`, base span `x = 10.6..21.4` + center trunk stem `x = 16.0`, `y = 23.0..26.5` (`stroke 2.2px`), plus a crisp transparent **`HEAD` eye cutout** circle at `(16.0, 11.2)`, `r = 1.5px`.
+- **Shared Control-Plane Horizon Bar**: `M 3.8 26.5 L 28.2 26.5`, `stroke-width: 2.0px`, round caps, grounding all 3 repository trunks on one unified baseline.
+- **Rendering Note for Sol**: 4×4 supersampled SDF coverage in pure Go (`image.NewNRGBA(image.Rect(0, 0, 32, 32))`) gives Retina-sharp monochrome edges with zero external dependencies and mirrors the 3-tree Grove app icon 1:1.
+
+

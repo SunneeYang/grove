@@ -120,6 +120,106 @@ func TestListCommitsSortOrderAndAuthorDate(t *testing.T) {
 	}
 }
 
+func TestListCommitsSearchBySHA(t *testing.T) {
+	t.Setenv("GIT_DEFAULT_HASH", "sha1")
+	t.Setenv("GIT_AUTHOR_DATE", "2020-01-01T12:00:00Z")
+	t.Setenv("GIT_COMMITTER_DATE", "2020-01-01T12:00:00Z")
+	repo, git, service := testRepo(t, nil)
+	const missing = "0000000000000000000000000000000000000000"
+	if items, err := service.ListCommits(t.Context(), repo, CommitQuery{Search: missing}); err != nil || len(items) != 0 {
+		t.Fatalf("unborn SHA search = %#v, %v", items, err)
+	}
+	writeFile(t, repo, "data[1].txt", "SHA search path")
+	git("add", ".")
+	git("commit", "--author=Alice <alice@example.test>", "-m", "Fix old bug", "-m", "Detailed body.")
+	hash := strings.TrimSpace(git("rev-parse", "HEAD"))
+	if len(hash) != 40 {
+		t.Fatalf("test needs SHA-1 commits, got %q", hash)
+	}
+	blob := strings.TrimSpace(git("rev-parse", "HEAD:data[1].txt"))
+	tree := strings.TrimSpace(git("rev-parse", "HEAD^{tree}"))
+	git("tag", "-m", "annotated", "annotated")
+	tag := strings.TrimSpace(git("rev-parse", "refs/tags/annotated"))
+	git("commit", "--allow-empty", "-m", "Mention "+hash)
+	mention := strings.TrimSpace(git("rev-parse", "HEAD"))
+	git("commit", "--allow-empty", "-m", "Most recent")
+	if items, err := service.ListCommits(t.Context(), repo, CommitQuery{Limit: 1}); err != nil || len(items) != 1 || items[0].Hash == hash {
+		t.Fatalf("baseline history = %#v, %v", items, err)
+	}
+	for _, tc := range []struct {
+		name string
+		q    CommitQuery
+		want []string
+	}{
+		{"full beyond limit", CommitQuery{Search: hash, Limit: 1}, []string{hash}},
+		{"short", CommitQuery{Search: hash[:7], Limit: 1}, []string{hash}},
+		{"prefix", CommitQuery{Search: hash[:4], Limit: 1}, []string{hash}},
+		{"uppercase with whitespace", CommitQuery{Search: " " + strings.ToUpper(hash) + " ", Limit: 1}, []string{hash}},
+		{"SHA before message", CommitQuery{Search: hash, Limit: 2}, []string{hash, mention}},
+		{"message on next page", CommitQuery{Search: hash, Skip: 1, Limit: 1}, []string{mention}},
+		{"past end", CommitQuery{Search: hash, Skip: 2, Limit: 1}, nil},
+		{"message with author filter", CommitQuery{Search: hash, Author: "Grove Test"}, []string{mention}},
+		{"SHA with author filter", CommitQuery{Search: hash, Author: "alice@example.test"}, []string{hash}},
+		{"SHA with literal path filter", CommitQuery{Search: hash, FilePath: "data[1].txt"}, []string{hash}},
+		{"SHA for absent path", CommitQuery{Search: hash, FilePath: "data1.txt"}, nil},
+		{"missing SHA", CommitQuery{Search: missing}, nil},
+		{"blob SHA", CommitQuery{Search: blob}, nil},
+		{"tree SHA", CommitQuery{Search: tree}, nil},
+		{"annotated tag object SHA", CommitQuery{Search: tag}, nil},
+		{"case-insensitive message", CommitQuery{Search: "fix"}, []string{hash}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items, err := service.ListCommits(t.Context(), repo, tc.q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, item := range items {
+				got = append(got, item.Hash)
+				if item.Graph == nil {
+					t.Fatalf("missing graph for %s", item.Hash)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("commits = %v, want %v", got, tc.want)
+			}
+			if len(items) > 0 && items[0].Hash == hash && tc.q.Search != "fix" {
+				if item := items[0]; item.Subject != "Fix old bug" || item.Author != "Alice" || item.Email != "alice@example.test" ||
+					item.Date.IsZero() || !item.HasBody || item.Body != "Detailed body.\n" || !slices.Contains(item.Refs, "tag: annotated") {
+					t.Fatalf("incomplete SHA result: %+v", item)
+				}
+			}
+		})
+	}
+}
+
+func TestListCommitsSHAAndMessageDeduplication(t *testing.T) {
+	t.Setenv("GIT_DEFAULT_HASH", "sha1")
+	t.Setenv("GIT_AUTHOR_DATE", "2020-01-01T12:00:00Z")
+	t.Setenv("GIT_COMMITTER_DATE", "2020-01-01T12:00:00Z")
+	repo, git, service := testRepo(t, nil)
+	// The commit's subject mentions its own prefix, also shared by a blob.
+	git("commit", "--allow-empty", "-m", "abcd 1856")
+	hash := strings.TrimSpace(git("rev-parse", "HEAD"))
+	writeFile(t, repo, "blob", "blob collision 125990\n")
+	blob := strings.TrimSpace(git("hash-object", "-w", "blob"))
+	if !strings.HasPrefix(hash, "abcd") || !strings.HasPrefix(blob, "abcd") {
+		t.Fatalf("invalid collision fixture: commit = %s, blob = %s", hash, blob)
+	}
+	git("commit", "--allow-empty", "-m", "Mention ABCD")
+	mention := strings.TrimSpace(git("rev-parse", "HEAD"))
+	query := CommitQuery{Search: "ABCD"}
+	items, err := service.ListCommits(t.Context(), repo, query)
+	if err != nil || len(items) != 2 || items[0].Hash != hash || items[1].Hash != mention {
+		t.Fatalf("SHA and message results = %#v, %v", items, err)
+	}
+	query.Skip, query.Limit = 1, 1
+	items, err = service.ListCommits(t.Context(), repo, query)
+	if err != nil || len(items) != 1 || items[0].Hash != mention {
+		t.Fatalf("deduplicated next page = %#v, %v", items, err)
+	}
+}
+
 func TestAllBranchesHistoryAndCommitDetail(t *testing.T) {
 	repo, git, service := testRepo(t, nil)
 	items, err := service.ListCommits(t.Context(), repo, CommitQuery{AllBranches: true})

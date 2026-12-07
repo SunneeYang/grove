@@ -126,6 +126,39 @@ func (s *Service) GetBranchFileDiff(ctx context.Context, repoPath, baseRef, file
 	return s.compareFile(ctx, repoPath, command, filePath, opts)
 }
 
+// GetRangeDiff compares the trees at fromRef and toRef in that order.
+func (s *Service) GetRangeDiff(ctx context.Context, repoPath, fromRef, toRef string) ([]model.FileChange, error) {
+	command, err := s.rangeCommand(ctx, repoPath, fromRef, toRef)
+	if err != nil {
+		return nil, err
+	}
+	return s.compare(ctx, repoPath, command)
+}
+
+// GetRangeFileDiff returns a file patch between the trees at fromRef and toRef.
+func (s *Service) GetRangeFileDiff(ctx context.Context, repoPath, fromRef, toRef, filePath string, opts DiffOptions) (model.FileDiff, error) {
+	command, err := s.rangeCommand(ctx, repoPath, fromRef, toRef)
+	if err != nil {
+		return model.FileDiff{}, err
+	}
+	return s.compareFile(ctx, repoPath, command, filePath, opts)
+}
+
+func (s *Service) rangeCommand(ctx context.Context, repoPath, fromRef, toRef string) ([]string, error) {
+	command := []string{"--literal-pathspecs", "diff"}
+	for _, ref := range []string{fromRef, toRef} {
+		if strings.TrimSpace(ref) == "" || strings.HasPrefix(ref, "-") || strings.ContainsRune(ref, 0) {
+			return nil, fmt.Errorf("invalid Git ref %q", ref)
+		}
+		hash, err := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+		if err != nil {
+			return nil, fmt.Errorf("resolve commit %q: %w", ref, err)
+		}
+		command = append(command, strings.TrimSpace(hash))
+	}
+	return command, nil
+}
+
 func (s *Service) branchCommand(ctx context.Context, repoPath, baseRef string) ([]string, error) {
 	if baseRef == "" {
 		var err error

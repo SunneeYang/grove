@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -28,8 +29,9 @@ type Config struct {
 }
 
 type UIConfig struct {
-	FontSize     int `toml:"font_size"`
-	MonoFontSize int `toml:"mono_font_size"`
+	FontSize     int    `toml:"font_size"`
+	MonoFontSize int    `toml:"mono_font_size"`
+	Appearance   string `toml:"appearance,omitempty"`
 }
 
 type DiffConfig struct {
@@ -67,7 +69,7 @@ func Default() *Config {
 		SkipDirs:         []string{"node_modules", "Library", "Temp", "Build", "Builds", "vendor", "dist", "target", ".scratch"},
 		ScanConcurrency:  12,
 		FetchConcurrency: 8,
-		UI:               UIConfig{FontSize: 12, MonoFontSize: 12},
+		UI:               UIConfig{FontSize: 12, MonoFontSize: 12, Appearance: "system"},
 		Diff:             DiffConfig{MaxFileBytes: 524288, MaxFileLines: 5000},
 		Health: HealthConfig{
 			WarnGitMB:            2048,
@@ -102,28 +104,48 @@ func Load(path string) (*Config, error) {
 	if _, err := toml.DecodeFile(path, cfg); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("load config %q: %w", path, err)
 	}
-	for _, paths := range [][]string{cfg.Roots, cfg.Groups.HiddenRepos} {
-		for i := range paths {
-			paths[i], err = expandHome(paths[i])
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-	for _, value := range []*string{&cfg.WorktreeTemplate, &cfg.External.Editor, &cfg.External.GitGUI, &cfg.External.Terminal} {
-		*value, err = expandHome(*value)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := cfg.validate(); err != nil {
+	if err := cfg.Normalize(); err != nil {
 		return nil, fmt.Errorf("load config %q: %w", path, err)
 	}
 	return cfg, nil
 }
 
+// Clone makes the slice fields safe to edit independently of the original.
+func (c Config) Clone() Config {
+	c.Roots = slices.Clone(c.Roots)
+	c.SkipDirs = slices.Clone(c.SkipDirs)
+	c.Health.CleanableRefPrefixes = slices.Clone(c.Health.CleanableRefPrefixes)
+	c.Health.ProtectedRefPrefixes = slices.Clone(c.Health.ProtectedRefPrefixes)
+	c.Groups.Order = slices.Clone(c.Groups.Order)
+	c.Groups.HiddenRepos = slices.Clone(c.Groups.HiddenRepos)
+	return c
+}
+
+// Normalize validates a config and expands home-relative paths for live use.
+func (c *Config) Normalize() error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	var err error
+	for _, paths := range [][]string{c.Roots, c.Groups.HiddenRepos} {
+		for i := range paths {
+			paths[i], err = expandHome(paths[i])
+			if err != nil {
+				return err
+			}
+		}
+	}
+	for _, value := range []*string{&c.WorktreeTemplate, &c.External.Editor, &c.External.GitGUI, &c.External.Terminal} {
+		*value, err = expandHome(*value)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func Save(path string, cfg *Config) error {
-	if err := cfg.validate(); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("save config %q: %w", path, err)
 	}
 	path, err := expandHome(path)
@@ -157,7 +179,8 @@ func Save(path string, cfg *Config) error {
 	return os.Rename(file.Name(), path)
 }
 
-func (c *Config) validate() error {
+// Validate checks configuration values and normalizes an omitted appearance.
+func (c *Config) Validate() error {
 	switch {
 	case c == nil:
 		return errors.New("config is nil")
@@ -169,15 +192,20 @@ func (c *Config) validate() error {
 		return errors.New("ui.font_size must be between 10 and 18")
 	case c.UI.MonoFontSize < 10 || c.UI.MonoFontSize > 20:
 		return errors.New("ui.mono_font_size must be between 10 and 20")
+	case c.UI.Appearance != "" && c.UI.Appearance != "system" && c.UI.Appearance != "light" && c.UI.Appearance != "dark":
+		return errors.New("ui.appearance must be system, light, or dark")
 	case c.Diff.MaxFileBytes < 1 || c.Diff.MaxFileLines < 1:
 		return errors.New("diff.max_file_bytes and diff.max_file_lines must be positive")
 	case c.Health.WarnGitMB < 0 || c.Health.WarnLFSmb < 0 || c.Health.FSMonitorMinFiles < 0:
 		return errors.New("health thresholds must be non-negative")
 	}
 	for _, root := range c.Roots {
-		if root == "" {
+		if strings.TrimSpace(root) == "" {
 			return errors.New("roots must not contain an empty path")
 		}
+	}
+	if c.UI.Appearance == "" {
+		c.UI.Appearance = "system"
 	}
 	return nil
 }

@@ -1,8 +1,10 @@
 package views
 
 import (
+	"slices"
 	"time"
 
+	"grove/internal/config"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
 )
@@ -20,8 +22,17 @@ type MiddleTab uint8
 
 const (
 	TabChanges MiddleTab = iota
-	TabBranch
 	TabHistory
+)
+
+type SettingsTab uint8
+
+const (
+	SettingsAppearance SettingsTab = iota
+	SettingsWorkspace
+	SettingsToolsDiff
+	SettingsHealth
+	SettingsShortcuts
 )
 
 type CommitInspectorTab uint8
@@ -54,14 +65,21 @@ type GroupSection struct {
 type ActionKind string
 
 const (
-	ActionBranchDrop   ActionKind = "branch-drop"
-	ActionReset        ActionKind = "reset"
-	ActionNewBranch    ActionKind = "new-branch"
-	ActionRenameBranch ActionKind = "rename-branch"
-	ActionCreateTag    ActionKind = "create-tag"
-	ActionSaveStash    ActionKind = "save-stash"
-	ActionDeleteBranch ActionKind = "delete-branch"
-	ActionDropStash    ActionKind = "drop-stash"
+	ActionBranchDrop     ActionKind = "branch-drop"
+	ActionReset          ActionKind = "reset"
+	ActionNewBranch      ActionKind = "new-branch"
+	ActionRenameBranch   ActionKind = "rename-branch"
+	ActionCreateTag      ActionKind = "create-tag"
+	ActionDeleteTag      ActionKind = "delete-tag"
+	ActionGitFlowInit    ActionKind = "git-flow-init"
+	ActionGitFlowStart   ActionKind = "git-flow-start"
+	ActionGitFlowFinish  ActionKind = "git-flow-finish"
+	ActionSaveStash      ActionKind = "save-stash"
+	ActionDeleteBranch   ActionKind = "delete-branch"
+	ActionStashSwitch    ActionKind = "stash-switch"
+	ActionJumpWorktree   ActionKind = "jump-worktree"
+	ActionCheckoutCommit ActionKind = "checkout-commit"
+	ActionDropStash      ActionKind = "drop-stash"
 )
 
 type ActionDialog struct {
@@ -70,15 +88,20 @@ type ActionDialog struct {
 	Source, Target    model.BranchInfo
 	Commit            model.CommitItem
 	Stash             model.StashItem
+	Tag               model.TagInfo
+	FlowKind          model.GitFlowKind
+	FlowName          string
 	Base, File, Error string
+	WorktreePath      string
 	Unmerged          bool
 }
 
 type ActionInput struct {
-	Text       string
-	Option     bool
-	DropAction string
-	ResetMode  model.ResetMode
+	Text, SecondaryText string
+	Option, CreateTag   bool
+	DropAction          string
+	ResetMode           model.ResetMode
+	FlowConfig          model.GitFlowConfig
 }
 
 // ViewModel is an immutable snapshot for one render. Selection paths are
@@ -89,6 +112,14 @@ type ViewModel struct {
 	BusyMessage              string
 	LastScanAt               time.Time
 	UIFontSize, MonoFontSize int
+	AppearanceMode           string
+	Config                   *config.Config
+	ConfigPath               string
+	SettingsOpen             bool
+	SettingsTab              SettingsTab
+	SettingsSaving           bool
+	SettingsSaved            uint64
+	SettingsError            string
 
 	SearchQuery     string
 	Filter          FilterMode
@@ -104,26 +135,29 @@ type ViewModel struct {
 	SelectedRepo         *model.RepoSummary
 	SelectedWorktree     *model.WorktreeInfo
 
-	MiddleTab     MiddleTab
-	FileTreeMode  bool
-	FileFilter    string
-	Changes       []model.FileChange
-	BranchBase    string
-	BranchChanges []model.FileChange
+	MiddleTab    MiddleTab
+	FileTreeMode bool
+	FileFilter   string
+	Changes      []model.FileChange
 
-	Commits              []model.CommitItem
-	CommitSearch         string
-	CommitFileFilter     string
-	HistoryAllBranches   bool
-	HistoryBranchRef     string
-	HistorySortOrder     model.CommitSortOrder
-	InspectorTab         CommitInspectorTab
-	HasMoreCommits       bool
-	CommitMaxLanes       int
-	SelectedCommitHash   string
-	SelectedCommitDetail *model.CommitItem
-	CommitFiles          []model.FileChange
-	CommitFilesLoading   bool
+	Commits                                                                   []model.CommitItem
+	CommitSearch                                                              string
+	CommitFileFilter                                                          string
+	HistorySortOrder                                                          model.CommitSortOrder
+	InspectorTab                                                              CommitInspectorTab
+	HasMoreCommits                                                            bool
+	CommitMaxLanes                                                            int
+	HighlightedRef                                                            string
+	ScrollToCommitSeq                                                         uint64
+	ScrollToCommitHash                                                        string
+	CompareCommitHash, CompareLabelA, CompareLabelB, CompareRefA, CompareRefB string
+	CompareFiles                                                              []model.FileChange
+	CompareFilesLoading                                                       bool
+	CompareFilesFailed                                                        bool
+	SelectedCommitHash                                                        string
+	SelectedCommitDetail                                                      *model.CommitItem
+	CommitFiles                                                               []model.FileChange
+	CommitFilesLoading                                                        bool
 
 	Branches          []model.BranchInfo
 	Tags              []model.TagInfo
@@ -133,15 +167,23 @@ type ViewModel struct {
 	RebaseTotal       int
 	RepoOperations    map[string]model.RepoOperationKind
 	SyncRunning       bool
-	BranchModalOpen   bool
-	BranchModalAction string
-	BranchModalNoFF   bool
-	BranchModalError  string
 	ActionDialog      *ActionDialog
 	Stashes           []model.StashItem
 	SelectedStash     *model.StashItem
 	StashFiles        []model.FileChange
 	StashFilesLoading bool
+
+	DefaultRemote                                   string
+	GitFlow                                         model.GitFlowConfig
+	GitFlowLoading                                  bool
+	LFSStatus                                       model.LFSStatus
+	LFSStatusLoading, LFSModalOpen, LFSFilesLoading bool
+	LFSLocksLoaded, LFSLocksLoading, LFSBusy        bool
+	LFSBusyMessage, LFSFilesError, LFSLocksError    string
+	LFSOutput                                       string
+	LFSFiles                                        []model.LFSFile
+	LFSLocks                                        []model.LFSLock
+	LFSDiffLocalPresence                            LFSPresence
 
 	SelectedFilePath   string
 	SelectedFileStaged bool
@@ -173,6 +215,18 @@ type ViewModel struct {
 
 	DiscardConfirmPath string
 	Toast              *ToastMessage
+}
+
+type LFSPresence uint8
+
+const (
+	LFSLocalUnknown LFSPresence = iota
+	LFSLocalPointer
+	LFSLocalDownloaded
+)
+
+func (vm *ViewModel) IsLFSPatternTracked(pattern string) bool {
+	return slices.Contains(vm.LFSStatus.TrackedPatterns, pattern)
 }
 
 // Actions are safe to invoke from native UI handlers. Work that can block is
@@ -209,27 +263,36 @@ type Actions struct {
 	Push               func()
 	OpenMR             func()
 
-	SetCommitSearch          func(q string) // Message text, author:<name>, or path:<repo-relative path>.
-	ToggleHistoryAllBranches func()
-	SetHistoryBranch         func(ref string)
-	SetHistorySortOrder      func(order model.CommitSortOrder)
-	SetCommitInspectorTab    func(tab CommitInspectorTab)
-	ShowCommitCopied         func(shortHash string)
-	ShowCopied               func(label string)
-	CopyCommitMessage        func(hash string, copy func(string))
-	LoadMoreCommits          func()
-	SelectCommit             func(hash string)
-	SelectCommitFile         func(path string)
-	OpenExternal             func(tool workspace.ExternalTool)
-	OpenFileExternal         func(path string)
-	RevealFileInFinder       func(path string)
-	FileHistory              func(path string)
-	ClearCommitFileFilter    func()
+	SetCommitSearch       func(q string) // Message text, SHA, author:<name>, or path:<repo-relative path>.
+	SetHistorySortOrder   func(order model.CommitSortOrder)
+	SetCommitInspectorTab func(tab CommitInspectorTab)
+	ShowCommitCopied      func(shortHash string)
+	ShowCopied            func(label string)
+	CopyCommitMessage     func(hash string, copy func(string))
+	LoadMoreCommits       func()
+	SelectCommit          func(hash string)
+	JumpToRef             func(ref, tipSHA string)
+	ActivateRef           func(model.BranchInfo)
+	ActivateTag           func(model.TagInfo)
+	ActivateCommit        func(model.CommitItem)
+	CompareSelectCommit   func(string)
+	CompareSelectRef      func(ref, label, tipSHA string)
+	SwapCompare           func()
+	ClearCompare          func()
+	SelectCompareFile     func(path string)
+	SelectCommitFile      func(path string)
+	OpenExternal          func(tool workspace.ExternalTool)
+	OpenFileExternal      func(path string)
+	RevealFileInFinder    func(path string)
+	FileHistory           func(path string)
+	ClearCommitFileFilter func()
 
 	OpenActionDialog   func(dialog ActionDialog)
 	CloseActionDialog  func()
 	SubmitActionDialog func(id uint64, input ActionInput)
 	PushBranch         func(name string)
+	PushTag            func(name string)
+	PushAllTags        func()
 	CherryPickCommit   func(hash string)
 	RevertCommit       func(hash string)
 	SelectStash        func(stash model.StashItem)
@@ -242,27 +305,42 @@ type Actions struct {
 	IncreaseFontSize   func()
 	DecreaseFontSize   func()
 	ResetFontSizes     func()
+	OpenSettings       func(tab SettingsTab)
+	CloseSettings      func()
+	SetSettingsTab     func(tab SettingsTab)
+	SetAppearance      func(mode string)
+	SaveConfig         func(cfg config.Config, rescan bool) error
 
-	FetchSelected        func()
-	PullSelected         func(strategy model.PullStrategy)
-	FetchRepo            func(repoPath string)
-	PullRepo             func(repoPath string, strategy model.PullStrategy)
-	FastForwardUpstream  func()
-	OpenBranchModal      func(action string)
-	CloseBranchModal     func()
-	SetBranchModalAction func(action string)
-	SetBranchModalNoFF   func(noFF bool)
-	SwitchBranch         func(branch string)
-	FastForwardBranch    func(targetRef string)
-	MergeBranch          func(targetRef string, noFF bool)
-	RebaseBranch         func(ontoRef string)
-	ContinueOperation    func()
-	AbortOperation       func()
+	FetchSelected       func()
+	PullSelected        func(strategy model.PullStrategy)
+	FetchRepo           func(repoPath string)
+	PullRepo            func(repoPath string, strategy model.PullStrategy)
+	FastForwardUpstream func()
+	SwitchBranch        func(branch string)
+	FastForwardBranch   func(targetRef string)
+	MergeBranch         func(targetRef string, noFF bool)
+	RebaseBranch        func(ontoRef string)
+	ContinueOperation   func()
+	AbortOperation      func()
 
 	OpenHealthModal       func()
 	CloseHealthModal      func()
 	UpdateMaintenanceOpts func(opts model.MaintenanceOptions)
 	RunMaintenance        func()
+
+	OpenLFSModal    func()
+	CloseLFSModal   func()
+	LFSInstall      func()
+	LFSPull         func()
+	LFSPullFile     func(path string)
+	LFSFetch        func()
+	LFSPrune        func()
+	LFSTrack        func(pattern string)
+	LFSUntrack      func(pattern string)
+	LFSLoadLocks    func()
+	LFSRefreshLocks func()
+	LFSLock         func(path string)
+	LFSUnlock       func(path string, force bool)
 
 	OpenCreateWorktreeModal func()
 	OpenRemoveWorktreeModal func(wt model.WorktreeInfo)
@@ -271,5 +349,4 @@ type Actions struct {
 	ConfirmRemoveWorktree   func(force, deleteBranch bool)
 
 	DismissToast func()
-	ToggleTheme  func()
 }

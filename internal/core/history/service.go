@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,12 +49,21 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 	if query.SortOrder == model.SortByTopo {
 		order = "--topo-order"
 	}
-	args := []string{
+	logArgs := []string{
 		"--literal-pathspecs", "log", "--no-color", "--no-show-signature", "--no-notes", "--decorate=short",
-		"-z", commitFormat, order,
-		"--skip=" + strconv.Itoa(max(0, query.Skip)), "--max-count=" + strconv.Itoa(limit),
-		"--fixed-strings", "--regexp-ignore-case",
+		"-z", commitFormat, "--fixed-strings", "--regexp-ignore-case",
 	}
+	if query.Author != "" {
+		logArgs = append(logArgs, "--author="+query.Author)
+	}
+	paths := []string{"--"}
+	if query.FilePath != "" {
+		if !filepath.IsLocal(filepath.FromSlash(query.FilePath)) || strings.ContainsRune(query.FilePath, 0) {
+			return nil, fmt.Errorf("invalid repository-relative path %q", query.FilePath)
+		}
+		paths = append(paths, query.FilePath)
+	}
+	args := slices.Concat(logArgs, []string{order})
 	if query.Ref != "" {
 		if !(strings.HasPrefix(query.Ref, "refs/heads/") || strings.HasPrefix(query.Ref, "refs/remotes/")) {
 			return nil, fmt.Errorf("invalid history branch ref %q", query.Ref)
@@ -65,25 +76,33 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 	} else if query.AllBranches {
 		args = append(args, "--all")
 	}
-	if query.Search != "" {
-		args = append(args, "--grep="+query.Search)
-	}
-	if query.Author != "" {
-		args = append(args, "--author="+query.Author)
-	}
-	args = append(args, "--")
-	if query.FilePath != "" {
-		if !filepath.IsLocal(filepath.FromSlash(query.FilePath)) || strings.ContainsRune(query.FilePath, 0) {
-			return nil, fmt.Errorf("invalid repository-relative path %q", query.FilePath)
+	search := query.Search
+	var matches []model.CommitItem
+	if hex := strings.TrimSpace(search); isSHAQuery(hex) {
+		search = hex
+		var err error
+		matches, err = s.findCommitsBySHA(ctx, repoPath, strings.ToLower(hex), logArgs, paths)
+		if err != nil {
+			return nil, err
 		}
-		args = append(args, query.FilePath)
 	}
+	if search != "" {
+		args = append(args, "--grep="+search)
+	}
+	skip := max(0, query.Skip)
+	if len(matches) == 0 {
+		args = append(args, "--skip="+strconv.Itoa(skip), "--max-count="+strconv.Itoa(limit))
+	} else {
+		// Page the merged results after removing duplicates from the message matches.
+		args = append(args, "--max-count="+strconv.Itoa(limit+min(skip, math.MaxInt-limit)))
+	}
+	args = append(args, paths...)
 	raw, err := s.runner.Run(ctx, repoPath, args...)
 	if err != nil && !query.AllBranches && query.Ref == "" {
 		_, headErr := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--quiet", "HEAD")
 		var gitErr *gitexec.GitError
 		if errors.As(headErr, &gitErr) && gitErr.ExitCode == 1 {
-			return []model.CommitItem{}, nil
+			raw, err = "", nil
 		}
 	}
 	if err != nil {
@@ -93,8 +112,50 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 	if err != nil {
 		return nil, err
 	}
+	if len(matches) > 0 {
+		seen := make(map[string]bool, len(matches))
+		for _, item := range matches {
+			seen[item.Hash] = true
+		}
+		for _, item := range items {
+			if !seen[item.Hash] {
+				matches = append(matches, item)
+			}
+		}
+		start := min(skip, len(matches))
+		items = matches[start : start+min(limit, len(matches)-start)]
+	}
 	BuildGraph(items, "")
 	return items, nil
+}
+
+func isSHAQuery(query string) bool {
+	return len(query) >= 4 && len(query) <= 40 && strings.Trim(query, "0123456789abcdefABCDEF") == ""
+}
+
+func (s *Service) findCommitsBySHA(ctx context.Context, repoPath, hex string, logArgs, paths []string) ([]model.CommitItem, error) {
+	oids, err := s.runner.Run(ctx, repoPath, "rev-parse", "--disambiguate="+hex)
+	if err != nil || oids == "" {
+		return nil, err
+	}
+	types, err := s.runner.RunWithStdin(ctx, repoPath, []byte(oids), "cat-file", "--batch-check=%(objectname) %(objecttype)")
+	if err != nil {
+		return nil, err
+	}
+	var commits []string
+	for line := range strings.SplitSeq(types, "\n") {
+		if oid, ok := strings.CutSuffix(line, " commit"); ok {
+			commits = append(commits, oid)
+		}
+	}
+	if len(commits) == 0 {
+		return nil, nil
+	}
+	raw, err := s.runner.Run(ctx, repoPath, slices.Concat(logArgs, []string{"--no-walk=sorted"}, commits, paths)...)
+	if err != nil {
+		return nil, err
+	}
+	return parseCommits(raw, true)
 }
 
 // GetCommitDetail reads the full message body for a single commit.

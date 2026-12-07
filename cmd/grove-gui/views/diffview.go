@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/core/lfs"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
 
@@ -56,7 +57,7 @@ func DiffView(p theme.Palette, vm ViewModel, act Actions) ui.Element {
 				return
 			}
 			if vm.CurrentDiff == nil {
-				diffEmptyState(p, vm, act)
+				diffEmptyState(p, vm)
 				return
 			}
 
@@ -68,43 +69,130 @@ func DiffView(p theme.Palette, vm ViewModel, act Actions) ui.Element {
 				diffProtectionCard(p, vm, diff, act)
 				return
 			}
-
-			rows, maxChars := flattenDiffRows(diff, vm.SideBySide)
-			if len(rows) == 0 {
-				EmptyState(p, "No textual diff", "File has no line changes to display.")
+			if old, next, ok := lfs.ParseDiffPointers(*diff); ok {
+				raw := ui.NewSignal(false)
+				ui.DynamicOn(raw.Get, func(show bool) {
+					if !show {
+						lfsPointerCard(p, vm, diff.Path, old, next, act, func() { raw.Set(true) })
+						return
+					}
+					ui.Row().Style(s.Width(s.Fill), s.Padding(4, 10), s.NoShrink(true), s.Justify(s.End)).Children(func() {
+						ActionButton(p, "Show LFS Pointer Card", BtnGhost, false, func() { raw.Set(false) })
+					})
+					diffTextRows(p, vm, diff, act)
+				})
 				return
 			}
-
-			list := ui.List(rows, func(r diffRow) int { return r.id }, func(r diffRow, _ ui.ListRow) {
-				switch r.kind {
-				case diffRowHunk:
-					diffHunkHeaderRow(p, vm, r.hunk, act)
-				case diffRowUnified:
-					DiffLineView(p, r.line, true)
-				case diffRowSplit:
-					diffSplitLineRow(p, r.left, r.right)
-				}
-			}).
-				EstimatedRowHeight(p.DiffLineHeight).
-				Overscan(16)
-
-			if !vm.SideBySide {
-				rowWidth := 2*p.GutterColWidth + 40 + float32(maxChars)*p.DiffCharWidth
-				if rowWidth > 480 {
-					list = list.RowWidth(rowWidth)
-				}
-			}
-
-			list.Style(
-				s.Width(s.Fill),
-				s.Grow(1),
-				s.MinHeight(0),
-			)
+			diffTextRows(p, vm, diff, act)
 		})
 }
 
-func diffEmptyState(p theme.Palette, vm ViewModel, act Actions) {
-	if vm.MiddleTab == TabChanges && len(vm.Changes) == 0 {
+func diffTextRows(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Actions) {
+	rows, maxChars := flattenDiffRows(diff, vm.SideBySide)
+	if len(rows) == 0 {
+		EmptyState(p, "No textual diff", "File has no line changes to display.")
+		return
+	}
+
+	list := ui.List(rows, func(r diffRow) int { return r.id }, func(r diffRow, _ ui.ListRow) {
+		switch r.kind {
+		case diffRowHunk:
+			diffHunkHeaderRow(p, vm, r.hunk, act)
+		case diffRowUnified:
+			DiffLineView(p, r.line, true)
+		case diffRowSplit:
+			diffSplitLineRow(p, r.left, r.right)
+		}
+	}).EstimatedRowHeight(p.DiffLineHeight).Overscan(16)
+
+	if !vm.SideBySide {
+		rowWidth := 2*p.GutterColWidth + 40 + float32(maxChars)*p.DiffCharWidth
+		if rowWidth > 480 {
+			list.RowWidth(rowWidth)
+		}
+	}
+	list.Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
+}
+
+func lfsPointerCard(p theme.Palette, vm ViewModel, path string, old, next *model.LFSPointer, act Actions, showRaw func()) {
+	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(24)).Children(func() {
+			ui.Column().Style(s.Width(440), s.MaxWidth(s.Fill), s.Padding(20), s.Gap(10), s.Radius(theme.RadiusLg),
+				s.Background(p.BgElevated), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Shadow(cardShadow)).
+				Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+						ui.Text("Git LFS Pointer").Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontModalTitle),
+							s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary))
+						Badge(p, "LFS", p.Accent, p.AccentSubtle)
+					})
+					lfsPointerSizes(p, old, next)
+					lfsPointerOID(p, old, next, act)
+					status, fg := "Local download status is unavailable.", p.TextMuted
+					switch vm.LFSDiffLocalPresence {
+					case LFSLocalPointer:
+						status, fg = "Local file is still an LFS pointer — pull to download binary content.", p.HealthWarn
+					case LFSLocalDownloaded:
+						status = "Binary content is downloaded locally."
+					}
+					ui.Text(status).Style(s.FontSize(p.FontCaption), s.TextColor(fg))
+					ui.Row().Style(s.Gap(8), s.MarginTop(4), s.Align(s.Center), s.Wrap(true)).Children(func() {
+						ActionButton(p, "Pull LFS File", BtnPrimary,
+							actionsBlocked(&vm) || vm.LFSDiffLocalPresence == LFSLocalDownloaded || act.LFSPullFile == nil,
+							func() { act.LFSPullFile(path) })
+						ActionButton(p, "Manage LFS…", BtnSecondary, act.OpenLFSModal == nil, act.OpenLFSModal)
+						ActionButton(p, "Show Raw Pointer", BtnGhost, false, showRaw)
+					})
+				})
+		})
+	})
+}
+
+func lfsPointerSizes(p theme.Palette, old, next *model.LFSPointer) {
+	ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true), s.Font(theme.FontMono), s.FontFeatures("tnum")).Children(func() {
+		if old != nil {
+			ui.Text(FormatBytes(old.SizeBytes)).Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextSecondary))
+		}
+		if old != nil && next != nil {
+			ui.Text("→").Style(s.TextColor(p.TextMuted))
+		}
+		if next != nil {
+			ui.Text(FormatBytes(next.SizeBytes)).Style(s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary))
+		}
+		switch {
+		case old == nil:
+			Badge(p, "New LFS object", p.Added, p.AddedBg)
+		case next == nil:
+			Badge(p, "Removed LFS object", p.Removed, p.RemovedBg)
+		case next.SizeBytes > old.SizeBytes:
+			Badge(p, "+"+FormatBytes(next.SizeBytes-old.SizeBytes), p.Added, p.AddedBg)
+		case next.SizeBytes < old.SizeBytes:
+			Badge(p, "−"+FormatBytes(old.SizeBytes-next.SizeBytes), p.Removed, p.RemovedBg)
+		}
+	})
+}
+
+func lfsPointerOID(p theme.Palette, old, next *model.LFSPointer, act Actions) {
+	var full, short []string
+	for _, ptr := range []*model.LFSPointer{old, next} {
+		if ptr == nil || (len(full) > 0 && full[0] == "sha256:"+ptr.OID) {
+			continue
+		}
+		full = append(full, "sha256:"+ptr.OID)
+		short = append(short, "sha256:"+shortHash(ptr.OID, 12)+"…")
+	}
+	copyOID := full[len(full)-1]
+	ui.ButtonBase().Label("Copy LFS OID").OnClick(copyValue(copyOID, "LFS OID", act)).Tooltip(strings.Join(full, " → ")).
+		Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(6), s.Align(s.Center), s.Padding(6, 10), s.Background(p.BgPane),
+			s.BorderWidth(1), s.BorderColor(p.BorderHairline), s.Radius(6), s.Cursor(s.CursorPointer)).
+		Children(func() {
+			ui.Text("OID").Style(s.NoShrink(true), s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.TextColor(p.TextMuted))
+			ui.Text(strings.Join(short, " → ")).Style(s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption),
+				s.FontFeatures("tnum"), s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"))
+		})
+}
+
+func diffEmptyState(p theme.Palette, vm ViewModel) {
+	if vm.MiddleTab == TabChanges && vm.SelectedStash == nil && len(vm.Changes) == 0 {
 		branch := vm.SelectedRepo.Branch
 		if vm.SelectedWorktree != nil && vm.SelectedWorktree.Branch != "" {
 			branch = vm.SelectedWorktree.Branch
@@ -130,18 +218,6 @@ func diffEmptyState(p theme.Palette, vm ViewModel, act Actions) {
 				s.FontSize(p.FontBodySm),
 				s.TextColor(p.TextMuted),
 			)
-			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-				ActionButton(p, "Review Branch", BtnSecondary, false, func() {
-					if act.SetMiddleTab != nil {
-						act.SetMiddleTab(TabBranch)
-					}
-				})
-				ActionButton(p, "Commit History", BtnSecondary, false, func() {
-					if act.SetMiddleTab != nil {
-						act.SetMiddleTab(TabHistory)
-					}
-				})
-			})
 		})
 		return
 	}
@@ -159,7 +235,7 @@ func diffFileHeader(p theme.Palette, vm ViewModel, diff *model.FileDiff, adds, d
 			GitStatusBadge(p, diff.Status)
 			diffBreadcrumb(p, diff.OldPath, diff.Path)
 			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-				if vm.MiddleTab != TabHistory {
+				if vm.MiddleTab != TabHistory && vm.SelectedStash == nil {
 					fileStats(p, adds, dels, p.Added, p.Removed)
 				}
 				if diff.Truncated {
@@ -169,7 +245,7 @@ func diffFileHeader(p theme.Palette, vm ViewModel, diff *model.FileDiff, adds, d
 					if idx != activeMode {
 						safeCall(act.ToggleSideBySide)
 					}
-				})
+				}).Tooltip("Side-by-Side (⌘D)")
 			})
 		})
 }
@@ -179,41 +255,20 @@ func diffBreadcrumb(p theme.Palette, oldPath, path string) {
 	context := ui.Current()
 	button := ui.ButtonBase().Label(tip).Tooltip(tip).OnClick(func() { context.WriteClipboard(tip) }).
 		Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Align(s.Center), s.Overflow(s.Clip), s.Cursor(s.CursorPointer))
-	size := button.Size()
 	button.Children(func() {
-		ui.Dynamic(func() {
-			characters := max(1, int(size.Get().Width/(p.FontCaption*0.62)))
-			if oldPath != "" && oldPath != path {
-				budget := max(1, (characters-3)/2)
-				ui.Text(middleTruncate(oldPath, budget)+" → ").Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption),
-					s.TextColor(p.TextMuted), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
-				characters -= min(budget, utf8.RuneCountInString(oldPath)) + 3
-			}
-			dir, base := splitDirBase(path)
-			if budget := characters - utf8.RuneCountInString(base); dir != "" && budget > 0 {
-				if budget <= 4 {
-					dir = "…/"
-				}
-				ui.Text(middleTruncate(dir, budget)).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption),
-					s.TextColor(p.TextMuted), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
-			}
-			ui.Text(middleTruncate(base, max(1, characters))).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption),
-				s.FontWeight(s.Medium), s.TextColor(p.TextPrimary), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
-		})
+		part := func(text string, color s.Color, shrink float32) {
+			ui.Text(text).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
+				s.TextColor(color), s.MinWidth(0), s.Shrink(shrink), s.SingleLine(true), s.Ellipsis("…"))
+		}
+		if oldPath != "" && oldPath != path {
+			part(oldPath+" → ", p.TextMuted, 100)
+		}
+		dir, base := splitDirBase(path)
+		if dir != "" {
+			part(dir, p.TextMuted, 100)
+		}
+		part(base, p.TextPrimary, 1)
 	})
-}
-
-func middleTruncate(path string, limit int) string {
-	if limit < 1 {
-		return ""
-	}
-	runes := []rune(path)
-	if len(runes) <= limit {
-		return path
-	}
-	prefix := (limit - 1) / 2
-	suffix := limit - 1 - prefix
-	return string(runes[:prefix]) + "…" + string(runes[len(runes)-suffix:])
 }
 
 func diffProtectionCard(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Actions) {
@@ -298,7 +353,7 @@ func diffHunkHeaderRow(p theme.Palette, vm ViewModel, hunk model.DiffHunk, act A
 		s.BorderWidth(1, 0, 1, 0),
 		s.BorderColor(p.BorderHairline),
 	).Children(func() {
-		if vm.MiddleTab == TabChanges && act.StageHunk != nil {
+		if vm.MiddleTab == TabChanges && vm.SelectedStash == nil && act.StageHunk != nil {
 			h := hunk
 			if vm.SelectedFileStaged {
 				HunkActionPill(p, "Unstage Hunk", false, func() { act.StageHunk(h, true) })

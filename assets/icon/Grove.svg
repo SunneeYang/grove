@@ -1,0 +1,222 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <!-- Apple HIG macOS squircle (824x824 centered at 512,512, 100px safe margin, continuous superellipse curvature ~r185) -->
+    <path id="tile-squircle" d="M 316 100 L 708 100 C 864 100 924 160 924 316 L 924 708 C 924 864 864 924 708 924 L 316 924 C 160 924 100 864 100 708 L 100 316 C 100 160 160 100 316 100 Z"/>
+
+    <clipPath id="tile-clip">
+      <use href="#tile-squircle"/>
+    </clipPath>
+
+    <!-- Subtle downward ambient & contact shadow matching macOS Big Sur / Sequoia Dock elevation -->
+    <filter id="tile-shadow" x="0" y="0" width="1024" height="1024" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#000000" flood-opacity="0.42"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#000000" flood-opacity="0.28"/>
+    </filter>
+
+    <!-- Soft depth shadow separating the foreground Center Hero Tree from flanking companion trees -->
+    <filter id="hero-depth-shadow" x="260" y="160" width="504" height="660" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="12" stdDeviation="18" flood-color="#020809" flood-opacity="0.82"/>
+    </filter>
+
+    <!-- Subtle cast shadow behind the entire Grove & control-plane horizon -->
+    <filter id="grove-shadow" x="100" y="160" width="824" height="720" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#020708" flood-opacity="0.55"/>
+    </filter>
+
+    <!-- Base obsidian-pine slate gradient -->
+    <linearGradient id="tile-bg" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#15292A"/>
+      <stop offset="46%" stop-color="#0C1719"/>
+      <stop offset="100%" stop-color="#060D0F"/>
+    </linearGradient>
+
+    <!-- Top-center luminous Pine-Teal atmospheric sheen -->
+    <radialGradient id="top-teal-glow" cx="512" cy="230" r="520" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2EC4B6" stop-opacity="0.23"/>
+      <stop offset="48%" stop-color="#13766F" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0C1719" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle warm Amber back-glow behind the hero HEAD crown -->
+    <radialGradient id="head-glow" cx="512" cy="332" r="165" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F2B84B" stop-opacity="0.28"/>
+      <stop offset="52%" stop-color="#E5A033" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#E5A033" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Seamless bottom horizon atmospheric glow (unclipped radial fade) -->
+    <radialGradient id="horizon-glow" cx="512" cy="756" r="280" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2EC4B6" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#0F766E" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#060D0F" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Inner glass specular rim -->
+    <linearGradient id="inner-rim" x1="512" y1="102" x2="512" y2="922" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="22%" stop-color="#5EEAD4" stop-opacity="0.12"/>
+      <stop offset="68%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+    </linearGradient>
+
+    <!-- Shared Control-Plane Horizon Bar gradient -->
+    <linearGradient id="horizon-bar-grad" x1="216" y1="756" x2="808" y2="756" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1C6258"/>
+      <stop offset="20%" stop-color="#2EB59C"/>
+      <stop offset="50%" stop-color="#5EEAD4"/>
+      <stop offset="80%" stop-color="#2BA7CF"/>
+      <stop offset="100%" stop-color="#1B5978"/>
+    </linearGradient>
+
+    <!-- LEFT COMPANION TREE (Emerald-Mint #34D399 -> #10B981) -->
+    <linearGradient id="left-canopy-fill" x1="300" y1="364" x2="300" y2="676" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.36"/>
+      <stop offset="55%" stop-color="#10B981" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#064E3B" stop-opacity="0.38"/>
+    </linearGradient>
+    <linearGradient id="left-canopy-stroke" x1="300" y1="364" x2="300" y2="676" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7" stop-opacity="0.80"/>
+      <stop offset="65%" stop-color="#10B981" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#059669" stop-opacity="0.26"/>
+    </linearGradient>
+    <linearGradient id="left-trunk-grad" x1="300" y1="454" x2="300" y2="756" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7"/>
+      <stop offset="48%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+
+    <!-- RIGHT COMPANION TREE (Sky-Cyan #38BDF8 -> #0EA5E9) -->
+    <linearGradient id="right-canopy-fill" x1="724" y1="336" x2="724" y2="676" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.36"/>
+      <stop offset="55%" stop-color="#0EA5E9" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0C4A6E" stop-opacity="0.40"/>
+    </linearGradient>
+    <linearGradient id="right-canopy-stroke" x1="724" y1="336" x2="724" y2="676" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.82"/>
+      <stop offset="65%" stop-color="#0EA5E9" stop-opacity="0.44"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0.26"/>
+    </linearGradient>
+    <linearGradient id="right-trunk-grad" x1="724" y1="434" x2="724" y2="756" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="48%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+
+    <!-- CENTER HERO TREE (Grove Pine-Teal #5EEAD4 -> #2EC4B6 -> #0F766E) -->
+    <linearGradient id="hero-canopy-backing" x1="512" y1="228" x2="512" y2="688" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F2727"/>
+      <stop offset="100%" stop-color="#081516"/>
+    </linearGradient>
+    <linearGradient id="hero-canopy-fill" x1="512" y1="228" x2="512" y2="688" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5EEAD4" stop-opacity="0.40"/>
+      <stop offset="48%" stop-color="#2EC4B6" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#0F766E" stop-opacity="0.34"/>
+    </linearGradient>
+    <linearGradient id="hero-canopy-stroke" x1="512" y1="228" x2="512" y2="688" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A7FAF0" stop-opacity="0.92"/>
+      <stop offset="52%" stop-color="#2EC4B6" stop-opacity="0.54"/>
+      <stop offset="100%" stop-color="#148F86" stop-opacity="0.32"/>
+    </linearGradient>
+    <linearGradient id="hero-trunk-grad" x1="512" y1="332" x2="512" y2="756" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8AF8EC"/>
+      <stop offset="36%" stop-color="#2EC4B6"/>
+      <stop offset="100%" stop-color="#12857C"/>
+    </linearGradient>
+
+    <!-- Lane 0 Amber-Gold HEAD apex ring & core gradient -->
+    <linearGradient id="head-amber-grad" x1="512" y1="290" x2="512" y2="374" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF0B8"/>
+      <stop offset="48%" stop-color="#F2B84B"/>
+      <stop offset="100%" stop-color="#D98F1E"/>
+    </linearGradient>
+
+    <!-- Machined obsidian socket fill inside commit nodes -->
+    <radialGradient id="node-core-bg" cx="50%" cy="38%" r="65%">
+      <stop offset="0%" stop-color="#122325"/>
+      <stop offset="100%" stop-color="#071011"/>
+    </radialGradient>
+  </defs>
+
+  <!-- 1. Tile shadow & obsidian-pine base -->
+  <g filter="url(#tile-shadow)">
+    <use href="#tile-squircle" fill="url(#tile-bg)"/>
+  </g>
+
+  <!-- 2. Clipped atmospheric glows & inner glass specular rim -->
+  <g clip-path="url(#tile-clip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#top-teal-glow)"/>
+    <circle cx="512" cy="332" r="165" fill="url(#head-glow)"/>
+    <rect x="100" y="476" width="824" height="448" fill="url(#horizon-glow)"/>
+    <path d="M 316 102 L 708 102 C 862 102 922 162 922 316 L 922 708 C 922 862 862 922 708 922 L 316 922 C 162 922 102 862 102 708 L 102 316 C 102 162 162 102 316 102 Z" stroke="url(#inner-rim)" stroke-width="2.5"/>
+  </g>
+
+  <!-- Subtle outer contour for crisp separation on light macOS wallpapers -->
+  <use href="#tile-squircle" stroke="#000000" stroke-opacity="0.34" stroke-width="1.5"/>
+
+  <!-- 3. THE GROVE: Three Parallel Grafted Trees on One Unified Control Plane -->
+  <g filter="url(#grove-shadow)">
+
+    <!-- 3A. LEFT COMPANION TREE (Emerald-Mint: secondary repo + parallel worktree) -->
+    <g id="tree-left">
+      <path d="M 300 364 C 312 364 322 374 334 398 L 414 630 C 422 655 406 676 380 676 L 220 676 C 194 676 178 655 186 630 L 266 398 C 278 374 288 364 300 364 Z"
+            fill="url(#left-canopy-fill)" stroke="url(#left-canopy-stroke)" stroke-width="4"/>
+      <!-- Grafted left worktree offshoot -->
+      <path d="M 300 626 C 300 580 256 584 256 544" stroke="url(#left-trunk-grad)" stroke-width="20" stroke-linecap="round"/>
+      <!-- Left repo vertical trunk -->
+      <path d="M 300 756 L 300 468" stroke="url(#left-trunk-grad)" stroke-width="24" stroke-linecap="round"/>
+      <!-- Left worktree node & repo tip node -->
+      <circle cx="256" cy="542" r="18" fill="url(#node-core-bg)" stroke="#6EE7B7" stroke-width="9"/>
+      <circle cx="300" cy="462" r="22" fill="url(#node-core-bg)" stroke="#6EE7B7" stroke-width="10"/>
+    </g>
+
+    <!-- 3B. RIGHT COMPANION TREE (Sky-Cyan: secondary repo + parallel worktree) -->
+    <g id="tree-right">
+      <path d="M 724 336 C 736 336 746 346 758 370 L 840 628 C 848 654 832 676 806 676 L 642 676 C 616 676 600 654 608 628 L 690 370 C 702 346 712 336 724 336 Z"
+            fill="url(#right-canopy-fill)" stroke="url(#right-canopy-stroke)" stroke-width="4"/>
+      <!-- Grafted right worktree offshoot -->
+      <path d="M 724 614 C 724 568 770 572 770 528" stroke="url(#right-trunk-grad)" stroke-width="20" stroke-linecap="round"/>
+      <!-- Right repo vertical trunk -->
+      <path d="M 724 756 L 724 444" stroke="url(#right-trunk-grad)" stroke-width="24" stroke-linecap="round"/>
+      <!-- Right worktree node & repo tip node -->
+      <circle cx="770" cy="526" r="18" fill="url(#node-core-bg)" stroke="#7DD3FC" stroke-width="9"/>
+      <circle cx="724" cy="438" r="22" fill="url(#node-core-bg)" stroke="#7DD3FC" stroke-width="10"/>
+    </g>
+
+    <!-- 3C. CENTER HERO TREE (Foreground Pine-Teal primary repo + dual worktrees + Amber HEAD crown) -->
+    <g id="tree-center" filter="url(#hero-depth-shadow)">
+      <!-- Opaque dark obsidian backing for clean foreground depth over flanking trees -->
+      <path d="M 512 228 C 527 228 540 241 554 270 L 664 632 C 673 662 653 688 622 688 L 402 688 C 371 688 351 662 360 632 L 470 270 C 484 241 497 228 512 228 Z"
+            fill="url(#hero-canopy-backing)"/>
+      <!-- Translucent luminous Pine-Teal glass canopy + crisp beveled rim -->
+      <path d="M 512 228 C 527 228 540 241 554 270 L 664 632 C 673 662 653 688 622 688 L 402 688 C 371 688 351 662 360 632 L 470 270 C 484 241 497 228 512 228 Z"
+            fill="url(#hero-canopy-fill)" stroke="url(#hero-canopy-stroke)" stroke-width="4.5"/>
+
+      <!-- Hero staggered left & right grafted worktree branches -->
+      <path d="M 512 624 C 512 568 450 574 450 524" stroke="url(#hero-trunk-grad)" stroke-width="24" stroke-linecap="round"/>
+      <path d="M 512 572 C 512 518 570 524 570 476" stroke="url(#hero-trunk-grad)" stroke-width="24" stroke-linecap="round"/>
+
+      <!-- Hero vertical main trunk -->
+      <path d="M 512 756 L 512 336" stroke="url(#hero-trunk-grad)" stroke-width="30" stroke-linecap="round"/>
+
+      <!-- Hero worktree commit nodes -->
+      <circle cx="450" cy="522" r="20" fill="url(#node-core-bg)" stroke="#8AF8EC" stroke-width="10"/>
+      <circle cx="570" cy="474" r="20" fill="url(#node-core-bg)" stroke="#8AF8EC" stroke-width="10"/>
+
+      <!-- Lane 0 Amber-Gold HEAD crown bullseye node -->
+      <circle cx="512" cy="332" r="30" fill="url(#node-core-bg)" stroke="url(#head-amber-grad)" stroke-width="14"/>
+      <circle cx="512" cy="332" r="11.5" fill="url(#head-amber-grad)"/>
+    </g>
+
+    <!-- 3D. SHARED CONTROL-PLANE HORIZON RAIL (uniting all 3 repositories at y=756) -->
+    <g id="control-horizon">
+      <line x1="216" y1="756" x2="808" y2="756" stroke="url(#horizon-bar-grad)" stroke-width="20" stroke-linecap="round"/>
+      <!-- Subtle specular highlight along top edge of control rail -->
+      <line x1="234" y1="748" x2="790" y2="748" stroke="#A7FAF0" stroke-opacity="0.36" stroke-width="2" stroke-linecap="round"/>
+      <!-- Repo root anchor junctions -->
+      <circle cx="300" cy="756" r="14.5" fill="#34D399" stroke="#081415" stroke-width="4.5"/>
+      <circle cx="512" cy="756" r="16.5" fill="#5EEAD4" stroke="#081415" stroke-width="4.5"/>
+      <circle cx="724" cy="756" r="14.5" fill="#38BDF8" stroke="#081415" stroke-width="4.5"/>
+    </g>
+
+  </g>
+</svg>

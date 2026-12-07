@@ -21,7 +21,7 @@ func TestLoadDefaultMissing(t *testing.T) {
 		SkipDirs:         []string{"node_modules", "Library", "Temp", "Build", "Builds", "vendor", "dist", "target", ".scratch"},
 		ScanConcurrency:  12,
 		FetchConcurrency: 8,
-		UI:               UIConfig{FontSize: 12, MonoFontSize: 12},
+		UI:               UIConfig{FontSize: 12, MonoFontSize: 12, Appearance: "system"},
 		Diff:             DiffConfig{MaxFileBytes: 524288, MaxFileLines: 5000},
 		Health: HealthConfig{
 			WarnGitMB:            2048,
@@ -82,7 +82,7 @@ hidden_repos = ["~/code/foo", "bar"]
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("Load() = %+v, want %+v", cfg, want)
 	}
-	if cfg.UI != (UIConfig{FontSize: 12, MonoFontSize: 12}) {
+	if cfg.UI != (UIConfig{FontSize: 12, MonoFontSize: 12, Appearance: "system"}) {
 		t.Fatalf("config without [ui] loaded font sizes %+v", cfg.UI)
 	}
 }
@@ -115,10 +115,10 @@ func TestDefaultFontConfig(t *testing.T) {
 		ui    UIConfig
 		field string
 	}{
-		{UIConfig{9, 12}, "ui.font_size"},
-		{UIConfig{19, 12}, "ui.font_size"},
-		{UIConfig{12, 9}, "ui.mono_font_size"},
-		{UIConfig{12, 21}, "ui.mono_font_size"},
+		{UIConfig{FontSize: 9, MonoFontSize: 12}, "ui.font_size"},
+		{UIConfig{FontSize: 19, MonoFontSize: 12}, "ui.font_size"},
+		{UIConfig{FontSize: 12, MonoFontSize: 9}, "ui.mono_font_size"},
+		{UIConfig{FontSize: 12, MonoFontSize: 21}, "ui.mono_font_size"},
 	} {
 		cfg.UI = tc.ui
 		if err := SaveDefault(cfg); err == nil || !strings.Contains(err.Error(), tc.field) {
@@ -133,7 +133,7 @@ func TestDefaultFontConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded, err = LoadDefault()
-	if err != nil || loaded.UI != (UIConfig{FontSize: 18, MonoFontSize: 12}) {
+	if err != nil || loaded.UI != (UIConfig{FontSize: 18, MonoFontSize: 12, Appearance: "system"}) {
 		t.Fatalf("partial [ui] config = %+v, %v", loaded, err)
 	}
 	if err := os.WriteFile(path, []byte("[ui]\nmono_font_size = 0\n"), 0o600); err != nil {
@@ -141,6 +141,45 @@ func TestDefaultFontConfig(t *testing.T) {
 	}
 	if _, err := LoadDefault(); err == nil {
 		t.Fatal("LoadDefault accepted invalid mono_font_size")
+	}
+}
+
+func TestAppearanceConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	for _, mode := range []string{"", "system", "light", "dark"} {
+		want := mode
+		if want == "" {
+			want = "system"
+		}
+		if err := os.WriteFile(path, []byte("[ui]\nappearance = \""+mode+"\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil || cfg.UI.Appearance != want {
+			t.Fatalf("load %q = %+v, %v", mode, cfg, err)
+		}
+		cfg.UI.Appearance = mode
+		if err := Save(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(saved), "appearance = \""+want+"\"") {
+			t.Fatalf("save %q = %s, %v", mode, saved, err)
+		}
+	}
+	cfg := Default()
+	cfg.UI.Appearance = "sepia"
+	if err := Save(path, cfg); err == nil || !strings.Contains(err.Error(), "ui.appearance") {
+		t.Fatalf("invalid appearance save = %v", err)
+	}
+	if loaded, err := Load(path); err != nil || loaded.UI.Appearance != "dark" {
+		t.Fatalf("invalid save changed the file: %+v, %v", loaded, err)
+	}
+	if err := os.WriteFile(path, []byte("[ui]\nappearance = \"sepia\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "ui.appearance") {
+		t.Fatalf("invalid appearance load = %v", err)
 	}
 }
 

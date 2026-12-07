@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/config"
 	"grove/internal/core/history"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
@@ -17,6 +18,437 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
+
+func v6Click(t *testing.T, tester *ui.Tester, label string) {
+	t.Helper()
+	if err := tester.Click(label); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func v6RightClick(t *testing.T, tester *ui.Tester, label string) {
+	t.Helper()
+	if err := tester.RightClick(label); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func v6Sheet(t *testing.T, vm ViewModel, d ActionDialog) (*ui.Tester, *ActionInput) {
+	t.Helper()
+	input := new(ActionInput)
+	d.ID = 1
+	vm.ActionDialog = &d
+	return ui.NewTester(func() {
+		Root(vm, Actions{SubmitActionDialog: func(_ uint64, in ActionInput) { *input = in }})
+	}, 960, 600), input
+}
+
+func TestV6TagMenusAndSheets(t *testing.T) {
+	vm := sampleViewModel()
+	vm.UIFontSize, vm.MonoFontSize = 18, 10
+	tag := model.TagInfo{Name: "v6.0"}
+	vm.Tags = []model.TagInfo{tag}
+	var dialog ActionDialog
+	var pushed, checkedOut string
+	var allPushed bool
+	tester := ui.NewTester(func() {
+		Root(vm, Actions{
+			OpenActionDialog: func(d ActionDialog) { dialog = d },
+			ActivateTag:      func(tag model.TagInfo) { checkedOut = tag.Name },
+			PushTag:          func(tag string) { pushed = tag },
+			PushAllTags:      func() { allPushed = true },
+		})
+	}, 960, 600)
+	want := []string{"Checkout 'v6.0' (Detached HEAD)…", "New Branch from 'v6.0'…", "-", "Push 'v6.0' to origin",
+		"Delete 'v6.0'…", "-", "Copy Tag Name"}
+	for _, item := range []string{want[0], want[1], want[3], want[4], want[6]} {
+		v6RightClick(t, tester, "Tag v6.0")
+		if got := tester.Menu(); !slices.Equal(got, want) {
+			t.Fatalf("tag menu = %q", got)
+		}
+		if err := tester.ChooseMenuItem(item); err != nil {
+			t.Fatal(err)
+		}
+		switch item {
+		case want[0]:
+			if checkedOut != tag.Name {
+				t.Fatalf("checkout targeted %q", checkedOut)
+			}
+		case want[1]:
+			if dialog.Kind != ActionNewBranch || dialog.Base != "refs/tags/v6.0" {
+				t.Fatalf("new branch dialog = %+v", dialog)
+			}
+		case want[3]:
+			if pushed != tag.Name {
+				t.Fatalf("push targeted %q", pushed)
+			}
+		case want[4]:
+			if dialog.Kind != ActionDeleteTag || dialog.Tag != tag {
+				t.Fatalf("delete tag dialog = %+v", dialog)
+			}
+		case want[6]:
+			if tester.Clipboard() != tag.Name {
+				t.Fatalf("clipboard = %q", tester.Clipboard())
+			}
+		}
+	}
+	v6RightClick(t, tester, "Collapse Tags")
+	if err := tester.ChooseMenuItem("Push All Tags to origin"); err != nil || !allPushed {
+		t.Fatalf("push all tags = %v, %v", allPushed, err)
+	}
+	v6RightClick(t, tester, "Collapse Tags")
+	if err := tester.ChooseMenuItem("Create Tag on HEAD…"); err != nil || dialog.Kind != ActionCreateTag || dialog.Base != "HEAD" {
+		t.Fatalf("create tag on HEAD = %+v, %v", dialog, err)
+	}
+	if err := tester.Hover("Collapse Tags"); err != nil {
+		t.Fatal(err)
+	}
+	dialog = ActionDialog{}
+	v6Click(t, tester, "Create tag on HEAD…")
+	if dialog.Kind != ActionCreateTag || dialog.Base != "HEAD" {
+		t.Fatalf("create tag micro-button = %+v", dialog)
+	}
+
+	create, input := v6Sheet(t, vm, ActionDialog{Kind: ActionCreateTag, Base: "HEAD"})
+	if !create.HasExactText("Lightweight") || !create.HasExactText("at HEAD") {
+		t.Fatal("new tag should default to lightweight at HEAD")
+	}
+	v6Click(t, create, "Tag name")
+	create.Type("v6.1")
+	v6Click(t, create, "Annotation message")
+	create.Type("Release notes")
+	if !create.HasExactText("Annotated (-a)") {
+		t.Fatal("annotation did not update the tag mode")
+	}
+	v6Click(t, create, "Push tag to origin")
+	v6Click(t, create, "Create & Push")
+	if input.Text != "v6.1" || input.SecondaryText != "Release notes" || !input.Option {
+		t.Fatalf("tag draft = %+v", input)
+	}
+	remove, input := v6Sheet(t, vm, ActionDialog{Kind: ActionDeleteTag, Tag: tag})
+	if remove.HasText("affects collaborators") {
+		t.Fatal("remote tag deletion is enabled by default")
+	}
+	v6Click(t, remove, "Also delete from origin")
+	if !remove.HasText("affects collaborators") {
+		t.Fatal("remote tag deletion warning is missing")
+	}
+	v6Click(t, remove, "Delete Tag")
+	if !input.Option {
+		t.Fatal("remote tag deletion selection was lost")
+	}
+}
+
+func TestV6NavigatorAndGitFlowSheets(t *testing.T) {
+	vm := sampleViewModel()
+	vm.Changes = nil
+	vm.SelectedWorktree.IsDirty = false
+	vm.SelectedWorktree.Branch = "release/1.2.0"
+	vm.Branches = []model.BranchInfo{
+		{Name: "main", FullRef: "refs/heads/main"},
+		{Name: "release/1.2.0", FullRef: "refs/heads/release/1.2.0", IsCurrent: true},
+	}
+	vm.GitFlow = model.GitFlowConfig{Initialized: true, ProductionBranch: "main", DevelopBranch: "develop",
+		FeaturePrefix: "feature/", ReleasePrefix: "release/", HotfixPrefix: "hotfix/", TagPrefix: "v"}
+	vm.LFSStatus = model.LFSStatus{Installed: true, Enabled: true, PointerCount: 12}
+	for _, scale := range [][2]int{{10, 20}, {18, 10}} {
+		t.Run(fmt.Sprint(scale), func(t *testing.T) {
+			vm := vm
+			vm.UIFontSize, vm.MonoFontSize = scale[0], scale[1]
+			splits := NewSplitState()
+			splits.RepoNavWidth.Set(theme.RepoNavMinWidth)
+			var dialog ActionDialog
+			var lfsOpened bool
+			tester := ui.NewTester(func() {
+				Root(vm, Actions{OpenActionDialog: func(d ActionDialog) { dialog = d }, OpenLFSModal: func() { lfsOpened = true }}, splits)
+			}, 960, 600)
+			flow, flowOK := tester.AccessNamed("Flow ▾")
+			lfs, lfsOK := tester.AccessNamed("LFS")
+			local, localOK := tester.Find("Local Changes")
+			if !flowOK || !lfsOK || !localOK || flow.Bounds.H != 22 || lfs.Bounds.H != 22 ||
+				flow.Bounds.Y != lfs.Bounds.Y || flow.Bounds.Y+flow.Bounds.H > local.Y ||
+				flow.Bounds.X+flow.Bounds.W > local.X+local.W+8 || lfs.Bounds.X+lfs.Bounds.W > flow.Bounds.X {
+				t.Fatalf("repo header at %v: LFS=%+v Flow=%+v local changes=%+v", scale, lfs.Bounds, flow.Bounds, local)
+			}
+			navLeft := splits.WorkspaceWidth.Get() + 1
+			if clearance := lfs.Bounds.X - navLeft - 8 - 4; clearance < 44 {
+				t.Errorf("title clearance = %.1f px, want at least 44", clearance)
+			}
+			v6Click(t, tester, "LFS")
+			if !lfsOpened {
+				t.Fatal("LFS pill did not open the sheet")
+			}
+			v6Click(t, tester, "Flow ▾")
+			for _, label := range []string{"Start Feature…", "Start Release…", "Start Hotfix…", "Finish Release '1.2.0'…", "Configure Git Flow…"} {
+				if !tester.HasExactText(label) {
+					t.Errorf("Flow menu missing %q", label)
+				}
+			}
+			v6Click(t, tester, "Start Hotfix…")
+			if dialog.Kind != ActionGitFlowStart || dialog.FlowKind != model.FlowHotfix {
+				t.Fatalf("Flow start dialog = %+v", dialog)
+			}
+			v6RightClick(t, tester, "Branch release/1.2.0")
+			if err := tester.ChooseMenuItem("Finish Release '1.2.0'…"); err != nil || dialog.Kind != ActionGitFlowFinish ||
+				dialog.FlowName != "1.2.0" || dialog.Target.Name != "release/1.2.0" {
+				t.Fatalf("branch Finish dialog = %+v, %v", dialog, err)
+			}
+		})
+	}
+	vm.UIFontSize, vm.MonoFontSize = 18, 10
+	uninitialized := vm
+	uninitialized.GitFlow = model.GitFlowConfig{}
+	uninitialized.LFSStatus = model.LFSStatus{Installed: true}
+	var lfsOpened bool
+	quiet := ui.NewTester(func() { Root(uninitialized, Actions{OpenLFSModal: func() { lfsOpened = true }}) }, 960, 600)
+	if _, ok := quiet.AccessNamed("LFS"); ok {
+		t.Fatal("a non-LFS repository has an LFS header pill")
+	}
+	v6Click(t, quiet, "Flow ▾")
+	if !quiet.HasExactText("Initialize Git Flow…") {
+		t.Fatal("uninitialized Flow menu is missing the init action")
+	}
+	v6Click(t, quiet, "Git LFS…")
+	if !lfsOpened {
+		t.Fatal("non-LFS menu did not open the sheet")
+	}
+	init, input := v6Sheet(t, uninitialized, ActionDialog{Kind: ActionGitFlowInit})
+	for _, label := range []string{"Production branch", "Development branch", "Feature prefix", "Release prefix", "Hotfix prefix", "Version tag prefix"} {
+		if !init.HasExactText(label) {
+			t.Errorf("init sheet missing %q", label)
+		}
+	}
+	v6Click(t, init, "Initialize Git Flow")
+	if input.FlowConfig.ProductionBranch != "main" || input.FlowConfig.DevelopBranch != "develop" || input.FlowConfig.TagPrefix != "v" {
+		t.Fatalf("init defaults = %+v", input.FlowConfig)
+	}
+	start, input := v6Sheet(t, vm, ActionDialog{Kind: ActionGitFlowStart, FlowKind: model.FlowHotfix})
+	v6Click(t, start, "Hotfix name")
+	start.Type("1.2.1")
+	if !start.HasExactText("hotfix/1.2.1") || !start.HasExactText("from main") {
+		t.Fatal("hotfix preview did not resolve prefix and production base")
+	}
+	v6Click(t, start, "Start Hotfix")
+	if input.Text != "1.2.1" {
+		t.Fatalf("hotfix draft = %+v", input)
+	}
+	finish, input := v6Sheet(t, vm, ActionDialog{Kind: ActionGitFlowFinish, FlowKind: model.FlowRelease, FlowName: "1.2.0", Target: vm.Branches[1]})
+	if !finish.HasText("Tag v1.2.0") || !finish.HasText("Delete release/1.2.0") {
+		t.Fatal("release merge plan is incomplete")
+	}
+	v6Click(t, finish, "Create tag")
+	if finish.HasText("Tag v1.2.0") || finish.HasText("Tag message (optional)") {
+		t.Fatal("tag toggle did not update the release merge plan")
+	}
+	v6Click(t, finish, "Finish Release")
+	if input.CreateTag || !input.Option {
+		t.Fatalf("finish options = %+v", input)
+	}
+}
+
+func TestV6LFSModalAndFileTreeMenu(t *testing.T) {
+	vm := sampleViewModel()
+	vm.UIFontSize, vm.MonoFontSize = 18, 10
+	vm.LFSStatus = model.LFSStatus{Installed: true, Enabled: true, PointerCount: 1, TrackedPatterns: []string{"*.bin", "*.png"}}
+	vm.LFSModalOpen = true
+	vm.LFSFiles = []model.LFSFile{
+		{Path: "models/editable.bin", SizeBytes: 1400000},
+		{Path: "textures/stored.png", SizeBytes: 1800000, Downloaded: true},
+	}
+	vm.LFSLocks = []model.LFSLock{{ID: "17", Path: "models/editable.bin", Owner: "Art"}}
+	var pulled, tracked, untracked, unlocked string
+	var fetched, pruned, allPulled, closed bool
+	loads, refreshes := 0, 0
+	act := Actions{
+		LFSPullFile: func(path string) { pulled = path }, LFSTrack: func(pattern string) { tracked = pattern },
+		LFSUntrack: func(pattern string) { untracked = pattern }, LFSUnlock: func(path string, _ bool) { unlocked = path },
+		LFSPull: func() { allPulled = true }, LFSFetch: func() { fetched = true }, LFSPrune: func() { pruned = true },
+		LFSLoadLocks: func() { loads++ }, LFSRefreshLocks: func() { refreshes++ }, CloseLFSModal: func() { closed = true },
+	}
+	tester := ui.NewTester(func() { Root(vm, act) }, 960, 600)
+	for _, label := range []string{"Git LFS — client", "Tracked & Files", "TRACKED PATTERNS", "*.png", "editable.bin", "stored.png", "Pointers only"} {
+		if !tester.HasText(label) {
+			t.Errorf("LFS sheet missing %q", label)
+		}
+	}
+	if loads != 0 {
+		t.Fatal("opening the LFS sheet automatically loaded locks")
+	}
+	for _, label := range []string{"LFS Pull", "Fetch", "Prune", "Pull models/editable.bin", "Untrack *.png"} {
+		v6Click(t, tester, label)
+	}
+	v6Click(t, tester, "LFS track pattern")
+	tester.Type("*.psd")
+	v6Click(t, tester, "Track")
+	if !allPulled || !fetched || !pruned || pulled != "models/editable.bin" || tracked != "*.psd" || untracked != "*.png" {
+		t.Fatalf("LFS file actions: pull=%q track=%q untrack=%q all=%v fetch=%v prune=%v", pulled, tracked, untracked, allPulled, fetched, pruned)
+	}
+	v6Click(t, tester, "Pointers only")
+	if tester.HasExactText("stored.png") || !tester.HasExactText("editable.bin") {
+		t.Fatal("pointer filter did not hide downloaded files")
+	}
+	v6Click(t, tester, "Locks")
+	if loads != 1 || !tester.HasExactText("Art") || !tester.HasExactText("#17") {
+		t.Fatalf("lazy locks view loaded %d time(s)", loads)
+	}
+	v6Click(t, tester, "Refresh Locks")
+	v6Click(t, tester, "Unlock models/editable.bin")
+	if refreshes != 1 || unlocked != "models/editable.bin" {
+		t.Fatalf("locks actions: refreshed=%d unlocked=%q", refreshes, unlocked)
+	}
+	v6Click(t, tester, "Close Git LFS")
+	if !closed {
+		t.Fatal("LFS close action did not fire")
+	}
+
+	vm.LFSModalOpen = false
+	vm.Changes = []model.FileChange{{Path: "asset.png", Status: "M"}, {Path: "asset.psd", Status: "M"}}
+	var locked string
+	act.LFSLock = func(path string) { locked = path }
+	fileTree := ui.NewTester(func() { Root(vm, act) }, 960, 600)
+	v6RightClick(t, fileTree, "asset.png")
+	if items := fileTree.Menu(); !slices.Contains(items, "Git LFS") || slices.Index(items, "Git LFS") != slices.Index(items, "File History")+1 {
+		t.Fatalf("file tree LFS submenu position: %v", items)
+	}
+	if err := fileTree.ChooseMenuItem("Git LFS", "Pull LFS File"); err != nil || pulled != "asset.png" {
+		t.Fatalf("file tree Pull used %q, %v", pulled, err)
+	}
+	for _, item := range []string{"Track Pattern (*.psd)", "Lock File", "Unlock File"} {
+		v6RightClick(t, fileTree, "asset.psd")
+		if err := fileTree.ChooseMenuItem("Git LFS", item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if tracked != "*.psd" || locked != "asset.psd" || unlocked != "asset.psd" {
+		t.Fatalf("file submenu routed track=%q lock=%q unlock=%q", tracked, locked, unlocked)
+	}
+}
+
+func TestV6LFSModalBoundsFollowLiveFontScale(t *testing.T) {
+	vm := sampleViewModel()
+	vm.UIFontSize, vm.MonoFontSize, vm.DarkMode = 10, 20, false
+	vm.LFSModalOpen = true
+	vm.LFSStatus = model.LFSStatus{Installed: true, Enabled: true, PointerCount: 1, TrackedPatterns: []string{"*.bin"}}
+	vm.LFSFiles = []model.LFSFile{{Path: "models/editable.bin", SizeBytes: 14889779}}
+	snapshot := ui.NewSignal(&vm)
+	tester := ui.NewTester(func() {
+		LiveRoot(snapshot, Actions{LFSPullFile: func(string) {}, LFSUntrack: func(string) {}}, nil)
+	}, 960, 600)
+	bounds := func(label string) ui.Rect {
+		t.Helper()
+		r, ok := tester.Find(label)
+		if !ok || r.W <= 0 || r.H <= 0 || r.X < 0 || r.Y < 0 || r.X+r.W > 960 || r.Y+r.H > 600 {
+			t.Fatalf("%q has invalid bounds at %d/%d: %+v", label, snapshot.Peek().UIFontSize, snapshot.Peek().MonoFontSize, r)
+		}
+		return r
+	}
+	inside := func(outer, inner ui.Rect) bool {
+		return inner.X >= outer.X && inner.Y >= outer.Y && inner.X+inner.W <= outer.X+outer.W && inner.Y+inner.H <= outer.Y+outer.H
+	}
+	assertLayout := func() {
+		t.Helper()
+		current := snapshot.Peek()
+		p := theme.ForAppearanceAndScale(current.DarkMode, current.UIFontSize, current.MonoFontSize)
+		size, pull := bounds("14.2 MB"), bounds("Pull models/editable.bin")
+		wantWidth := max(66, float32(math.Ceil(float64(p.FontCaption*5.2))))
+		if size.W < wantWidth || size.H > p.FontCaption+6 || size.Y < pull.Y || size.Y+size.H > pull.Y+pull.H {
+			t.Errorf("size wraps or overflows the file row at %d/%d: size=%+v Pull=%+v", p.UISize, p.MonoSize, size, pull)
+		}
+		if pull.H != max(18, p.FileRowHeight-6) || !inside(pull, bounds("Pull")) {
+			t.Errorf("Pull text does not fit its pill at %d/%d: %+v", p.UISize, p.MonoSize, pull)
+		}
+		wantSlot := max(44, float32(math.Ceil(float64(p.FontCaption*3.4))))
+		if slot := pull.X + pull.W - (size.X + size.W) - 8; slot != wantSlot {
+			t.Errorf("Pull slot at %d/%d is %.1f px, want %.1f px", p.UISize, p.MonoSize, slot, wantSlot)
+		}
+		untrack := bounds("Untrack *.bin")
+		side := max(16, p.FontCaption+4)
+		if untrack.W != side || untrack.H != side || !inside(untrack, bounds("✕")) {
+			t.Errorf("untrack text does not fit its square at %d/%d: %+v", p.UISize, p.MonoSize, untrack)
+		}
+		search, pattern := bounds("Filter LFS files"), bounds("LFS track pattern")
+		if search.H != p.SearchHeight || pattern.H != p.SearchHeight {
+			t.Errorf("input heights at %d/%d: search=%.1f pattern=%.1f, want %.1f", p.UISize, p.MonoSize, search.H, pattern.H, p.SearchHeight)
+		}
+		for label, r := range map[string]ui.Rect{"LFS search": search, "LFS pattern": pattern} {
+			assertPaintColor(t, tester, int(r.X+r.W)-32, int(r.Center().Y), p.BgInput, label)
+		}
+		if caret, ok := tester.TextCaret(); !ok || !inside(search, caret) || caret.H < p.FontCaption ||
+			caret.X-search.X < 24 || caret.X-search.X >= 28 {
+			t.Errorf("search text starts outside its padded line at %d/%d: search=%+v caret=%+v", p.UISize, p.MonoSize, search, caret)
+		}
+	}
+	v6Click(t, tester, "Filter LFS files")
+	assertLayout()
+	oldTitle := bounds("TRACKED PATTERNS")
+	updated := vm
+	updated.UIFontSize, updated.MonoFontSize, updated.DarkMode = 18, 10, true
+	snapshot.Set(&updated)
+	tester.Frame()
+	if !tester.Focused("Filter LFS files") || bounds("TRACKED PATTERNS").H <= oldTitle.H {
+		t.Fatal("live appearance change lost search focus or left the tracked-patterns title at the old size")
+	}
+	assertLayout()
+}
+
+func TestV6LFSPointerCardAndNarrowCompare(t *testing.T) {
+	vm := sampleViewModel()
+	vm.UIFontSize, vm.MonoFontSize = 18, 10
+	vm.LFSStatus = model.LFSStatus{Installed: true, Enabled: true}
+	vm.LFSDiffLocalPresence = LFSLocalPointer
+	vm.CurrentDiff = &model.FileDiff{Path: "texture.png", Status: "M", Hunks: []model.DiffHunk{
+		{OldStart: 1, NewStart: 1, Lines: []model.DiffLine{
+			{Kind: model.DiffContext, Text: "version https://git-lfs.github.com/spec/v1"},
+			{Kind: model.DiffDeletion, Text: "oid sha256:" + strings.Repeat("a", 64)},
+			{Kind: model.DiffDeletion, Text: "size 1400000"},
+			{Kind: model.DiffAddition, Text: "oid sha256:" + strings.Repeat("b", 64)},
+			{Kind: model.DiffAddition, Text: "size 1800000"},
+		}},
+	}}
+	p := theme.ForAppearanceAndScale(vm.DarkMode, vm.UIFontSize, vm.MonoFontSize)
+	var pulled string
+	var managed bool
+	tester := ui.NewTester(func() {
+		DiffView(p, vm, Actions{LFSPullFile: func(path string) { pulled = path }, OpenLFSModal: func() { managed = true }})
+	}, 520, 330)
+	for _, label := range []string{"Git LFS Pointer", FormatBytes(1400000), FormatBytes(1800000), "sha256:bbbbbbbbbbbb…", "Local file is still an LFS pointer"} {
+		if !tester.HasText(label) {
+			t.Errorf("pointer card missing %q", label)
+		}
+	}
+	v6Click(t, tester, "Pull LFS File")
+	v6Click(t, tester, "Manage LFS…")
+	v6Click(t, tester, "Copy LFS OID")
+	if pulled != "texture.png" || !managed || tester.Clipboard() != "sha256:"+strings.Repeat("b", 64) {
+		t.Fatalf("pointer card pull=%q manage=%v clipboard=%q", pulled, managed, tester.Clipboard())
+	}
+	v6Click(t, tester, "Show Raw Pointer")
+	if !tester.HasText("https://git-lfs.github.com/spec/v1") {
+		t.Fatal("raw pointer text did not replace the card")
+	}
+	v6Click(t, tester, "Show LFS Pointer Card")
+	if !tester.HasExactText("Git LFS Pointer") {
+		t.Fatal("structured pointer did not return")
+	}
+
+	vm.MiddleTab = TabHistory
+	vm.SelectedCommitHash, vm.CompareCommitHash = "aaaaaaa", "bbbbbbb"
+	vm.CompareLabelA, vm.CompareLabelB = strings.Repeat("feature/long-name-a-", 12), strings.Repeat("feature/long-name-b-", 12)
+	vm.CompareFiles = []model.FileChange{{Path: "texture.png", Additions: 2, Deletions: 2}}
+	var cleared bool
+	comparison := ui.NewTester(func() { Root(vm, Actions{ClearCompare: func() { cleared = true }}) }, 960, 600)
+	if comparison.HasExactText("Comparing") || !comparison.HasExactText("A") || !comparison.HasExactText("B") || comparison.HasExactText("1 files") {
+		t.Fatal("narrow Compare header did not prioritize the endpoint labels")
+	}
+	clear, ok := comparison.AccessNamed("Clear ✕")
+	if !ok || clear.Bounds.W < 44 || clear.Bounds.X+clear.Bounds.W > 960 {
+		t.Fatalf("Clear action clipped at 18px: %+v", clear.Bounds)
+	}
+	v6Click(t, comparison, "Clear ✕")
+	if !cleared {
+		t.Fatal("Compare Clear action did not fire")
+	}
+}
 
 func sampleViewModel() ViewModel {
 	mainWT := model.WorktreeInfo{
@@ -133,7 +565,7 @@ func TestRootLightAndDarkWorkspaceInteractions(t *testing.T) {
 			var sideBySideToggled bool
 			var hunkStaged bool
 			var openedTool workspace.ExternalTool
-			var themeToggled bool
+			var selectedTheme string
 
 			act := Actions{
 				SetFilter:        func(f FilterMode) { gotFilter = f },
@@ -142,7 +574,7 @@ func TestRootLightAndDarkWorkspaceInteractions(t *testing.T) {
 				ToggleSideBySide: func() { sideBySideToggled = true },
 				StageHunk:        func(h model.DiffHunk, unstage bool) { hunkStaged = !unstage },
 				OpenExternal:     func(tool workspace.ExternalTool) { openedTool = tool },
-				ToggleTheme:      func() { themeToggled = true },
+				SetAppearance:    func(mode string) { selectedTheme = mode },
 			}
 
 			tester := ui.NewTester(func() {
@@ -178,11 +610,11 @@ func TestRootLightAndDarkWorkspaceInteractions(t *testing.T) {
 				t.Errorf("got repo %q, want /work/miwu/assets", gotRepo)
 			}
 
-			if err := tester.Click("Branch"); err != nil {
-				t.Fatalf("click Branch tab: %v", err)
+			if err := tester.Click("All Commits"); err != nil {
+				t.Fatalf("click All Commits: %v", err)
 			}
-			if gotTab != TabBranch {
-				t.Errorf("got tab %v, want TabBranch", gotTab)
+			if gotTab != TabHistory {
+				t.Errorf("got tab %v, want TabHistory", gotTab)
 			}
 
 			if err := tester.Click("Side-by-Side"); err != nil {
@@ -199,7 +631,7 @@ func TestRootLightAndDarkWorkspaceInteractions(t *testing.T) {
 				t.Error("expected StageHunk callback to fire")
 			}
 
-			if err := tester.Click("Cursor"); err != nil {
+			if err := tester.Click("Open In"); err != nil {
 				t.Fatalf("click Cursor launcher: %v", err)
 			}
 			if openedTool != workspace.ToolEditor {
@@ -210,11 +642,14 @@ func TestRootLightAndDarkWorkspaceInteractions(t *testing.T) {
 			if dark {
 				themeBtn = "Light"
 			}
+			if err := tester.Click("Settings"); err != nil {
+				t.Fatal(err)
+			}
 			if err := tester.Click(themeBtn); err != nil {
 				t.Fatalf("click theme toggle %q: %v", themeBtn, err)
 			}
-			if !themeToggled {
-				t.Error("expected ToggleTheme callback to fire")
+			if selectedTheme != strings.ToLower(themeBtn) {
+				t.Errorf("theme selection = %q, want %s", selectedTheme, themeBtn)
 			}
 		})
 	}
@@ -369,51 +804,110 @@ func TestMinimumWindowKeepsDiffAndToolbarActionsVisible(t *testing.T) {
 	}
 }
 
-func TestBusyToolbarFitsWithMacTrafficLights(t *testing.T) {
-	for _, dark := range []bool{false, true} {
-		t.Run(fmt.Sprintf("dark=%v", dark), func(t *testing.T) {
+func TestSettingsToolbarFitsWithMacTrafficLights(t *testing.T) {
+	for _, tc := range []struct {
+		ui, mono int
+		dark     bool
+	}{{10, 20, false}, {18, 10, true}} {
+		t.Run(fmt.Sprintf("%d/%d", tc.ui, tc.mono), func(t *testing.T) {
 			vm := sampleViewModel()
-			vm.DarkMode = dark
+			vm.UIFontSize, vm.MonoFontSize, vm.DarkMode = tc.ui, tc.mono, tc.dark
 			vm.SelectedRepo.Group = "workspace"
 			vm.SelectedRepo.Name = "grove-client"
-			vm.SelectedRepo.Behind = 12
+			vm.SelectedRepo.HealthStatus = model.HealthWarn
 			vm.SelectedWorktree.Branch = "release/v2"
-			vm.Branches = []model.BranchInfo{{Name: "release/v2", IsCurrent: true, Behind: 12}}
+			vm.Branches = []model.BranchInfo{{Name: "release/v2", IsCurrent: true, Behind: 12, Ahead: 3}}
 			vm.BusyMessage = "Fast-forwarding repository to its upstream branch…"
-			var toggled bool
+			var inspected bool
 			tester := ui.NewTester(func() {
-				Root(vm, Actions{ToggleTheme: func() { toggled = true }})
+				Root(vm, Actions{OpenHealthModal: func() { inspected = true }})
 			}, 960, 600)
 			tester.SetTitleBar(ui.TitleBar{Height: 28, Left: 76})
 
-			themeLabel := "Dark"
-			if dark {
-				themeLabel = "Light"
-			}
 			for _, want := range []struct {
 				label string
 				minW  float32
 			}{
-				{"grove-client", 64},
-				{"release/v2", 58},
-				{"Pull ↓12", 55},
-				{"Health · Warn", 42},
-				{themeLabel, 25},
+				{"Toggle Workspace Tree (⌘1)", 24},
+				{"Toggle Repo Navigator (⌘2)", 24},
+				{"Fetch", 38}, {"Pull ↓12", 55}, {"Push ↑3", 45}, {"Stash", 38},
+				{"Repository health warning", 20}, {"Open In", 45},
+				{"Refresh all repositories", 24}, {"Settings", 24},
 			} {
 				entry, ok := tester.AccessNamed(want.label)
 				r := entry.Bounds
-				if !ok || r.X < 76 || r.X+r.W > 960 || r.W+0.01 < want.minW || r.H < 12 {
+				if !ok || r.X < 76 || r.X+r.W > 960 || r.Y+r.H > 36 || r.W+.01 < want.minW || r.H < 12 {
 					t.Errorf("%q is clipped or too narrow at 960×600: %+v", want.label, r)
 				}
 			}
-			bounds, ok := tester.Find(themeLabel)
-			if !ok || bounds.X+bounds.W > 960 {
-				t.Errorf("theme button extends beyond the window: %+v", bounds)
+			health, hasHealth := tester.AccessNamed("Health")
+			if tester.HasExactText("Aa ▾") || hasHealth && health.Bounds.Y < 36 {
+				t.Fatal("legacy toolbar controls are still present")
 			}
-			if err := tester.Click(themeLabel); err != nil || !toggled {
-				t.Errorf("theme control is unreachable: %v", err)
+			v6Click(t, tester, "Repository health warning")
+			if !inspected {
+				t.Fatal("health alert did not inspect the selected repository")
+			}
+			v6Click(t, tester, "Settings")
+			if _, ok := tester.AccessByRole(ui.RoleDialog, "Settings"); !ok {
+				t.Fatal("settings gear did not open the sheet")
 			}
 		})
+	}
+}
+
+func TestToolbarHealthAlertOnlyForWarningOrError(t *testing.T) {
+	vm := sampleViewModel()
+	vm.WarnRepos = 2
+	signal := ui.NewSignal(&vm)
+	splits := NewSplitState()
+	filter, inspected := FilterAll, 0
+	tester := ui.NewTester(func() {
+		LiveRoot(signal, Actions{
+			SetFilter: func(value FilterMode) { filter = value }, OpenHealthModal: func() { inspected++ },
+		}, splits)
+	}, 960, 600)
+	for _, tc := range []struct {
+		status model.HealthStatus
+		label  string
+	}{
+		{model.HealthWarn, "Repository health warning"},
+		{model.HealthError, "Repository health error"},
+		{model.HealthOK, ""},
+		{"", ""},
+	} {
+		next, repo := vm, *vm.SelectedRepo
+		repo.HealthStatus = tc.status
+		next.SelectedRepo = &repo
+		signal.Set(&next)
+		tester.Frame()
+		for _, label := range []string{"Repository health warning", "Repository health error", "2 repositories with health warnings"} {
+			if _, present := tester.AccessNamed(label); present != (label == tc.label) {
+				t.Errorf("status %v, alert %q present=%v", tc.status, label, present)
+			}
+		}
+		if tc.label != "" {
+			v6Click(t, tester, tc.label)
+		}
+	}
+	if inspected != 2 {
+		t.Errorf("inspections = %d, want 2", inspected)
+	}
+	vm.SelectedRepo = nil
+	splits.Col1Visible.Set(false)
+	next := vm
+	signal.Set(&next)
+	tester.Frame()
+	v6Click(t, tester, "2 repositories with health warnings")
+	if !splits.Col1Visible.Peek() || filter != FilterHealth || inspected != 2 {
+		t.Fatalf("workspace health shortcut opened=%v filter=%v inspections=%d", splits.Col1Visible.Peek(), filter, inspected)
+	}
+	healthy := vm
+	healthy.WarnRepos = 0
+	signal.Set(&healthy)
+	tester.Frame()
+	if _, present := tester.AccessNamed("2 repositories with health warnings"); present {
+		t.Fatal("healthy workspace shows a health alert")
 	}
 }
 
@@ -448,30 +942,7 @@ func TestHealthModalScrollsAtMinimumWindowHeight(t *testing.T) {
 	}
 }
 
-func TestBranchReviewAndHistoryTabs(t *testing.T) {
-	t.Run("branch-review", func(t *testing.T) {
-		vm := sampleViewModel()
-		vm.MiddleTab = TabBranch
-		vm.BranchBase = "develop"
-		vm.BranchChanges = []model.FileChange{
-			{Path: "internal/core/worktree/service.go", Status: "M", Additions: 40, Deletions: 5},
-		}
-		var picked string
-		tester := ui.NewTester(func() {
-			Root(vm, Actions{SelectFile: func(path string, _ bool) { picked = path }})
-		}, 1360, 860)
-
-		if !tester.HasText("develop...HEAD") {
-			t.Error("expected branch comparison badge")
-		}
-		if err := tester.Click("service.go"); err != nil {
-			t.Fatalf("click branch file: %v", err)
-		}
-		if picked != "internal/core/worktree/service.go" {
-			t.Errorf("got picked %q", picked)
-		}
-	})
-
+func TestHistoryPaginationAndFiles(t *testing.T) {
 	t.Run("history-pagination-and-commit-files", func(t *testing.T) {
 		vm := sampleViewModel()
 		vm.MiddleTab = TabHistory
@@ -687,15 +1158,15 @@ func TestResizableWorkspaceKeepsDividersMounted(t *testing.T) {
 		return ui.Point{X: d.Bounds.X + d.Bounds.W/2, Y: d.Bounds.Y + d.Bounds.H/2}
 	}
 	ds := dividers()
-	if len(ds) != 3 || ds[1].Now != 280 || ds[2].Now != 280 {
+	if len(ds) != 3 || ds[0].Now != 240 || ds[1].Now != 205 || ds[2].Now != 260 {
 		t.Fatalf("initial dividers: %+v", ds)
 	}
-	sidebarDivider := center(ds[0])
-	tester.Drag(sidebarDivider, ui.Point{X: sidebarDivider.X, Y: sidebarDivider.Y + 40})
-	if got := splits.SidebarReposPct.Get(); got < 48 || got > 50 {
-		t.Fatalf("sidebar split lost its resize: %.1f%%", got)
-	}
 	from := center(ds[1])
+	tester.Drag(from, ui.Point{X: from.X + 40, Y: from.Y})
+	if got := splits.RepoNavWidth.Get(); got != 245 {
+		t.Fatalf("repo navigation width = %v; want 245", got)
+	}
+	from = center(ds[0])
 	to := ui.Point{X: from.X + 50, Y: from.Y}
 	tester.Press(from, 0)
 	updated := vm
@@ -704,13 +1175,13 @@ func TestResizableWorkspaceKeepsDividersMounted(t *testing.T) {
 	tester.Frame()
 	tester.MoveTo(to)
 	tester.Release(to)
-	if got := splits.SidebarWidth.Get(); got != 330 {
-		t.Fatalf("sidebar width after snapshot during drag = %v; want 330", got)
+	if got := splits.WorkspaceWidth.Get(); got != 290 {
+		t.Fatalf("workspace width after snapshot during drag = %v; want 290", got)
 	}
 	from = center(dividers()[2])
 	tester.Drag(from, ui.Point{X: from.X + 30, Y: from.Y})
-	if got := splits.ChangesWidth.Get(); got != 310 {
-		t.Fatalf("changes width = %v, want 310", got)
+	if got := splits.ChangesWidth.Get(); got != 290 {
+		t.Fatalf("changes width = %v, want 290", got)
 	}
 	selected := updated
 	selected.MiddleTab = TabHistory
@@ -723,7 +1194,7 @@ func TestResizableWorkspaceKeepsDividersMounted(t *testing.T) {
 		return float64(windowHeight - theme.ToolbarHeight - theme.SubHeaderHeight - 2)
 	}
 	wantTop := float64(theme.HistoryTopDefaultPct) / 100 * historyRoom(840)
-	if len(ds) != 4 || ds[2].Now < wantTop-0.5 || ds[2].Now > wantTop+0.5 || ds[3].Now != 300 {
+	if len(ds) != 4 || ds[2].Now < wantTop-0.5 || ds[2].Now > wantTop+0.5 || ds[3].Now != 260 {
 		t.Fatalf("history dividers: %+v", ds)
 	}
 	from = center(ds[2])
@@ -731,7 +1202,7 @@ func TestResizableWorkspaceKeepsDividersMounted(t *testing.T) {
 	from = center(dividers()[3])
 	tester.Drag(from, ui.Point{X: from.X + 35, Y: from.Y})
 	wantPct := 100 * (wantTop + 100) / historyRoom(840)
-	if pct := float64(splits.HistoryTopPct.Get()); pct < wantPct-0.1 || pct > wantPct+0.1 || splits.CommitFilesWidth.Get() != 335 {
+	if pct := float64(splits.HistoryTopPct.Get()); pct < wantPct-0.1 || pct > wantPct+0.1 || splits.CommitFilesWidth.Get() != 295 {
 		t.Fatalf("history resize = %.0f DIPs × %.1f%%", splits.CommitFilesWidth.Get(), splits.HistoryTopPct.Get())
 	}
 	tester.Resize(1360, 1040)
@@ -742,7 +1213,7 @@ func TestResizableWorkspaceKeepsDividersMounted(t *testing.T) {
 	tester.Resize(960, 600)
 	tester.Frame()
 	ds = dividers()
-	if len(ds) != 4 || ds[2].Now != ds[2].Max || ds[3].Now != ds[3].Max {
+	if len(ds) != 4 || ds[2].Now > ds[2].Max || ds[3].Now != ds[3].Max {
 		t.Fatalf("history panes did not clamp at minimum window size: %+v", ds)
 	}
 	for _, label := range []string{"GRAPH", "HASH", "Branches", "Refresh all repositories", "Filter commit history"} {
@@ -758,18 +1229,18 @@ func TestResizableWorkspaceKeepsDividersMounted(t *testing.T) {
 		tester.ClickCount(p, 2)
 	}
 	reset(dividers()[1])
-	if splits.SidebarWidth.Get() != 280 {
-		t.Errorf("double-click failed to reset Sidebar: %.0f", splits.SidebarWidth.Get())
+	if splits.RepoNavWidth.Get() != 205 {
+		t.Errorf("double-click failed to reset navigator: %.0f", splits.RepoNavWidth.Get())
 	}
 	reset(dividers()[0])
 	reset(dividers()[2])
 	reset(dividers()[3])
-	if splits.SidebarReposPct.Get() != theme.SidebarReposDefaultPct || splits.HistoryTopPct.Get() != theme.HistoryTopDefaultPct || splits.CommitFilesWidth.Get() != 300 {
+	if splits.WorkspaceWidth.Get() != theme.WorkspaceWidth || splits.HistoryTopPct.Get() != theme.HistoryTopDefaultPct || splits.CommitFilesWidth.Get() != 260 {
 		t.Errorf("double-click failed to reset History splits")
 	}
 	snapshot.Set(&updated)
 	tester.Frame()
-	if width := dividers()[2].Now; width != 310 {
+	if width := dividers()[2].Now; width != 290 {
 		t.Errorf("switching modes lost the working changes width: %.0f", width)
 	}
 }
@@ -817,7 +1288,7 @@ func TestCommitGraphPaintAndDetailAtBothWindowSizes(t *testing.T) {
 	for _, size := range []struct{ w, h float32 }{{960, 600}, {1360, 840}} {
 		t.Run(fmt.Sprintf("%.0fx%.0f", size.w, size.h), func(t *testing.T) {
 			vm := sampleViewModel()
-			vm.MiddleTab, vm.HistoryAllBranches = TabHistory, true
+			vm.MiddleTab = TabHistory
 			vm.DarkMode = size.w == 1360
 			now := time.Now().In(time.Local)
 			now = time.Date(now.Year(), now.Month(), now.Day(), 17, 15, 0, 0, time.Local)
@@ -834,15 +1305,13 @@ func TestCommitGraphPaintAndDetailAtBothWindowSizes(t *testing.T) {
 			vm.SelectedCommitHash, vm.SelectedCommitDetail = vm.Commits[0].Hash, &vm.Commits[0]
 			vm.CommitFiles = []model.FileChange{{Path: "cmd/review.go", Status: "M", Additions: 7, Deletions: 2}}
 			var file, parent string
-			var toggled bool
 			var order model.CommitSortOrder
 			snapshot := ui.NewSignal(&vm)
 			tester := ui.NewTester(func() {
 				LiveRoot(snapshot, Actions{
-					SelectCommitFile:         func(path string) { file = path },
-					SelectCommit:             func(hash string) { parent = hash },
-					ToggleHistoryAllBranches: func() { toggled = true },
-					SetHistorySortOrder:      func(value model.CommitSortOrder) { order = value },
+					SelectCommitFile:    func(path string) { file = path },
+					SelectCommit:        func(hash string) { parent = hash },
+					SetHistorySortOrder: func(value model.CommitSortOrder) { order = value },
 					SetCommitInspectorTab: func(tab CommitInspectorTab) {
 						next := *snapshot.Peek()
 						next.InspectorTab = tab
@@ -875,7 +1344,6 @@ func TestCommitGraphPaintAndDetailAtBothWindowSizes(t *testing.T) {
 			}
 			assertClick("review.go", func() bool { return file == "cmd/review.go" })
 			assertClick("Copy SHA", func() bool { return tester.Clipboard() == "1111111aaaa" })
-			assertClick("Current", func() bool { return toggled })
 			assertClick("Topo", func() bool { return order == model.SortByTopo })
 
 			tab, ok := tester.Find("Commit")
@@ -932,15 +1400,15 @@ func TestToolbarPullMenuAndConflictBanner(t *testing.T) {
 	tester := ui.NewTester(func() {
 		LiveRoot(snapshot, Actions{
 			FetchSelected:       func() { calls = append(calls, "fetch") },
+			Push:                func() { calls = append(calls, "push") },
 			PullSelected:        func(strategy model.PullStrategy) { calls = append(calls, string(strategy)) },
 			FastForwardUpstream: func() { calls = append(calls, "upstream") },
-			OpenBranchModal:     func(action string) { calls = append(calls, action) },
 			ContinueOperation:   func() { calls = append(calls, "continue") },
 			AbortOperation:      func() { calls = append(calls, "abort") },
 			OpenExternal:        func(tool workspace.ExternalTool) { calls = append(calls, string(tool)) },
 		}, nil)
 	}, 960, 600)
-	for _, label := range []string{"Fetch", "Pull ↓2", "Branches"} {
+	for _, label := range []string{"Fetch", "Pull ↓2", "Push ↑2"} {
 		if err := tester.Click(label); err != nil {
 			t.Fatalf("click %q: %v", label, err)
 		}
@@ -969,7 +1437,7 @@ func TestToolbarPullMenuAndConflictBanner(t *testing.T) {
 	if entry, ok := tester.AccessNamed("Continue"); !ok || !entry.Disabled {
 		t.Errorf("Continue should be disabled with unresolved files: %+v", entry)
 	}
-	for _, label := range []string{"Abort", "Open in Fork"} {
+	for _, label := range []string{"Abort", "Open In options", "Fork"} {
 		if err := tester.Click(label); err != nil {
 			t.Errorf("click %s: %v", label, err)
 		}
@@ -981,72 +1449,9 @@ func TestToolbarPullMenuAndConflictBanner(t *testing.T) {
 	if err := tester.Click("Continue"); err != nil {
 		t.Errorf("continue resolved conflict: %v", err)
 	}
-	want := []string{"fetch", "ff-only", "switch", "rebase", "merge", "upstream", "abort", string(workspace.ToolGitGUI), "continue"}
+	want := []string{"fetch", "ff-only", "push", "rebase", "merge", "upstream", "abort", string(workspace.ToolGitGUI), "continue"}
 	if !slices.Equal(calls, want) {
 		t.Errorf("actions = %v, want %v", calls, want)
-	}
-}
-
-func TestBranchOperationsModalFiltersAndInvokesSelectedAction(t *testing.T) {
-	vm := sampleViewModel()
-	vm.BranchModalOpen, vm.BranchModalAction = true, "merge"
-	vm.Branches = []model.BranchInfo{
-		{Name: "develop", FullRef: "refs/heads/develop", IsCurrent: true, HeadSHA: "1234567", LastCommit: "Current tip"},
-		{Name: "feat/wt-cache", FullRef: "refs/heads/feat/wt-cache", HeadSHA: "2222222", LastCommit: "Linked tree"},
-		{Name: "origin/review", FullRef: "refs/remotes/origin/review", IsRemote: true, Ahead: 2, Behind: 4,
-			HeadSHA: "abc1234", LastCommit: "Review topic"},
-	}
-	snapshot := ui.NewSignal(&vm)
-	set := func(fn func(*ViewModel)) {
-		next := *snapshot.Get()
-		fn(&next)
-		snapshot.Set(&next)
-	}
-	var target string
-	var mergeNoFF bool
-	tester := ui.NewTester(func() {
-		LiveRoot(snapshot, Actions{
-			SetBranchModalAction: func(mode string) { set(func(v *ViewModel) { v.BranchModalAction = mode }) },
-			SetBranchModalNoFF:   func(value bool) { set(func(v *ViewModel) { v.BranchModalNoFF = value }) },
-			CloseBranchModal:     func() { set(func(v *ViewModel) { v.BranchModalOpen = false }) },
-			MergeBranch:          func(ref string, noFF bool) { target, mergeNoFF = ref, noFF },
-		}, nil)
-	}, 960, 600)
-	for _, label := range []string{"Branch Operations — client", "Current", "LOCAL BRANCHES", "REMOTE BRANCHES", "↑2", "↓4"} {
-		if !tester.HasText(label) {
-			t.Errorf("missing %q in branch modal", label)
-		}
-	}
-	if err := tester.Click("Filter branches"); err != nil {
-		t.Fatal(err)
-	}
-	tester.Type("review")
-	if !tester.HasText("origin/review") || tester.HasText("Linked tree") {
-		t.Errorf("branch filter did not narrow the list: %v", tester.Texts())
-	}
-	if err := tester.Click("origin/review"); err != nil {
-		t.Fatal(err)
-	}
-	if !tester.HasText("Selected: origin/review") {
-		t.Error("target is missing from the footer")
-	}
-	if err := tester.Click("--no-ff"); err != nil || !snapshot.Get().BranchModalNoFF {
-		t.Fatalf("merge no-ff toggle failed: %v", err)
-	}
-	if err := tester.Click("Merge origin/review"); err != nil {
-		t.Fatal(err)
-	}
-	if target != "refs/remotes/origin/review" || !mergeNoFF {
-		t.Errorf("got merge %q, noFF=%v", target, mergeNoFF)
-	}
-	set(func(v *ViewModel) { v.BranchModalError = "Branches diverged. Use Merge or Rebase." })
-	tester.Frame()
-	if !tester.HasText("Branches diverged") {
-		t.Error("operation error not in the modal")
-	}
-	tester.Key(0, ui.KeyEscape)
-	if snapshot.Get().BranchModalOpen {
-		t.Error("Escape did not close the branch modal")
 	}
 }
 
@@ -1119,7 +1524,7 @@ func TestSharedFileTreeCollapseFilterAndSelect(t *testing.T) {
 	for _, tab := range []struct {
 		name string
 		mode MiddleTab
-	}{{"history", TabHistory}, {"local", TabChanges}, {"branch", TabBranch}} {
+	}{{"history", TabHistory}, {"local", TabChanges}} {
 		t.Run(tab.name, func(t *testing.T) {
 			vm := sampleViewModel()
 			vm.MiddleTab = tab.mode
@@ -1130,7 +1535,7 @@ func TestSharedFileTreeCollapseFilterAndSelect(t *testing.T) {
 				{Path: path, OldPath: "project/old.prefab", Status: "R", Additions: 12},
 				{Path: "project/scripts/setup.go", Status: "A"},
 			}
-			vm.CommitFiles, vm.BranchChanges, vm.Changes = files, files, files
+			vm.CommitFiles, vm.Changes = files, files
 			snapshot := ui.NewSignal(&vm)
 			var picked string
 			pick := func(path string, staged bool) {
@@ -1213,14 +1618,14 @@ func TestActiveRepoExplorerAtBothWindowSizes(t *testing.T) {
 			picked := "(none)"
 			tester := ui.NewTester(func() {
 				Root(vm, Actions{
-					SetMiddleTab:     func(tab MiddleTab) { navigated = tab },
-					SetHistoryBranch: func(ref string) { picked = ref },
+					SetMiddleTab: func(tab MiddleTab) { navigated = tab },
+					JumpToRef:    func(ref, _ string) { picked = ref },
 				})
 			}, size.w, size.h)
 			checkBounds := func(label string) ui.Rect {
 				t.Helper()
 				rect, ok := tester.Find(label)
-				if !ok || rect.W <= 0 || rect.H <= 0 || rect.X+rect.W > theme.SidebarWidth || rect.Y+rect.H > size.h {
+				if !ok || rect.W <= 0 || rect.H <= 0 || rect.X < theme.WorkspaceWidth || rect.X+rect.W > theme.WorkspaceWidth+theme.RepoNavWidth+1 || rect.Y+rect.H > size.h {
 					t.Errorf("%q is outside the sidebar viewport: %+v", label, rect)
 				}
 				return rect
@@ -1231,21 +1636,12 @@ func TestActiveRepoExplorerAtBothWindowSizes(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			top := checkBounds("Filter repositories")
-			bottom := checkBounds("Collapse Active Repo Explorer")
-			if top.Y >= bottom.Y {
-				t.Fatal("explorer appeared above the repository pane")
-			}
-			for _, label := range []string{"All Commits", "Branch Review", "Filter branches and tags", "Collapse Branches", "worktree-active"} {
+			for _, label := range []string{"Local Changes", "All Commits", "Filter branches and tags", "Collapse Branches", "worktree-active"} {
 				checkBounds(label)
 			}
-			click("Branch Review")
-			if navigated != TabBranch {
-				t.Errorf("Branch Review routed to %v", navigated)
-			}
 			click("All Commits")
-			if picked != "" {
-				t.Errorf("All Commits selected %q", picked)
+			if navigated != TabHistory || picked != "(none)" {
+				t.Errorf("All Commits routed to %v and selected %q", navigated, picked)
 			}
 			click("topic-local")
 			if picked != "refs/heads/topic-local" {
@@ -1267,11 +1663,11 @@ func TestActiveRepoExplorerAtBothWindowSizes(t *testing.T) {
 			if tester.HasExactText("v2.3.4") || tester.HasExactText("team-remote") {
 				t.Fatal("refs were not filtered")
 			}
-			click("Collapse Active Repo Explorer")
+			click("Toggle Repo Navigator (⌘2)")
 			if tester.HasExactText("Filter branches and tags") {
 				t.Fatal("collapsed explorer still shows quick navigation")
 			}
-			click("Expand Active Repo Explorer")
+			click("Toggle Repo Navigator (⌘2)")
 			checkBounds("Filter branches and tags")
 		})
 	}
@@ -1365,58 +1761,6 @@ func TestV4LongRefPillUsesNaturalWidth(t *testing.T) {
 	}
 }
 
-func TestV4DisplayPopoverStaysOpenAtMinimumSize(t *testing.T) {
-	vm := sampleViewModel()
-	vm.UIFontSize, vm.MonoFontSize = 16, 16
-	vm.SelectedRepo.HealthStatus = model.HealthWarn
-	vm.Branches = []model.BranchInfo{{Name: "release/v2", IsCurrent: true, Behind: 12}}
-	vm.BusyMessage = "Fast-forwarding repository to its upstream branch…"
-	snapshot := ui.NewSignal(&vm)
-	adjust := func(uiDelta, monoDelta int) {
-		next := *snapshot.Peek()
-		next.UIFontSize += uiDelta
-		next.MonoFontSize += monoDelta
-		snapshot.Set(&next)
-	}
-	tester := ui.NewTester(func() {
-		LiveRoot(snapshot, Actions{
-			AdjustUIFontSize:   func(step int) { adjust(step, 0) },
-			AdjustMonoFontSize: func(step int) { adjust(0, step) },
-			ResetFontSizes:     func() { next := *snapshot.Peek(); next.UIFontSize, next.MonoFontSize = 12, 12; snapshot.Set(&next) },
-		}, nil)
-	}, 960, 600)
-	tester.SetTitleBar(ui.TitleBar{Height: 28, Left: 76})
-	checkToolbar := func() {
-		t.Helper()
-		label := "Light"
-		if !snapshot.Peek().DarkMode {
-			label = "Dark"
-		}
-		for _, control := range []string{"Pull ↓12", "Health · Warn", "Aa ▾", label} {
-			entry, ok := tester.AccessNamed(control)
-			if r := entry.Bounds; !ok || r.X < 76 || r.X+r.W > 960 || r.Y+r.H > 36 {
-				t.Fatalf("toolbar control %q outside 960×36: %+v", control, r)
-			}
-		}
-	}
-	checkToolbar()
-	for _, button := range []string{"Aa ▾", "UI Font +", "Code Font +", "UI Font +", "Code Font +"} {
-		if err := tester.Click(button); err != nil {
-			t.Fatalf("click %s: %v", button, err)
-		}
-	}
-	if next := snapshot.Peek(); next.UIFontSize != 18 || next.MonoFontSize != 18 {
-		t.Fatalf("font stepping = %d/%d", next.UIFontSize, next.MonoFontSize)
-	}
-	if box, ok := tester.Find("Code Font"); !ok || box.X < 0 || box.X+box.W > 960 || box.Y < 36 {
-		t.Errorf("popover failed to stay open under anchor: %+v", box)
-	}
-	checkToolbar()
-	if err := tester.Click("Reset to Default"); err != nil || snapshot.Peek().UIFontSize != 12 || snapshot.Peek().MonoFontSize != 12 {
-		t.Errorf("popover reset failed: %v", err)
-	}
-}
-
 func TestV4ScaledVirtualRows(t *testing.T) {
 	vm := sampleViewModel()
 	vm.MiddleTab, vm.FileTreeMode = TabHistory, false
@@ -1473,22 +1817,24 @@ func TestV4AsymmetricFontBounds(t *testing.T) {
 					ui.Column().Style(s.Width(s.Fill)).Children(func() {
 						ui.Text("Caption reference").Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption))
 						ui.Column().Label("Repository row").Children(func() {
-							sidebarRepoRow(p, vm, *vm.SelectedRepo, Actions{})
+							sidebarRepoRow(func() theme.Palette { return p }, func() *ViewModel { return &vm }, *vm.SelectedRepo, Actions{})
 						})
 						ui.Column().Label("Tag row").Children(func() {
-							explorerRef(p, &vm, explorerEntry{id: "refs/tags/v4", label: "v4", glyph: refTag}, Actions{}, nil, nil)
+							explorerRef(func() theme.Palette { return p }, func() *ViewModel { return &vm },
+								explorerEntry{id: "refs/tags/v4", label: "v4", glyph: refTag, tag: model.TagInfo{Name: "v4"}},
+								Actions{}, ui.NewSignal(""), ui.NewSignal(""))
 						})
 						ui.Column().Label("Stash row").Children(func() {
 							explorerStash(p, &vm, model.StashItem{Ref: "stash@{2}", Message: "Fixture stash"}, Actions{})
 						})
 						ui.Column().Label("Commit row").Children(func() {
-							commitGraphRow(p, c, func() s.Length { return s.Px(40) }, false, Actions{}, nil, &vm)
+							commitGraphRow(func() theme.Palette { return p }, c, func() s.Length { return s.Px(40) }, func() float32 { return p.AuthorColWidth }, func() float32 { return p.DateColWidth }, Actions{}, func() []model.BranchInfo { return nil }, func() *ViewModel { return &vm })
 						})
 						ui.Row().Label("Parent row").Children(func() {
 							hashPill(p, "parent1", "Copy parent", p.TextMuted, s.Transparent, p.Accent, func() {})
 						})
 						ui.Column().Label("File row").Children(func() {
-							fileChangeRow(p, fileTreeEntry{label: "code.go", file: model.FileChange{Path: "code.go", Status: "M"}}, false, false, 240, Actions{})
+							fileChangeRow(func() theme.Palette { return p }, func() *ViewModel { return &ViewModel{} }, fileTreeEntry{label: "code.go", file: model.FileChange{Path: "code.go", Status: "M"}}, func() float32 { return 240 }, Actions{})
 						})
 						ui.Column().Label("Hunk row").Children(func() {
 							diffHunkHeaderRow(p, vm, vm.CurrentDiff.Hunks[0], Actions{
@@ -1791,6 +2137,539 @@ func TestV4NativeBranchCommitAndStashActions(t *testing.T) {
 			t.Errorf("stash inspection missing %q", label)
 		}
 	}
+	if tester.HasExactText("GRAPH") || tester.HasExactText("Topo") || tester.HasExactText("Commit menu specimen") {
+		t.Fatal("history graph remained mounted while previewing a stash")
+	}
+}
+
+func TestWorkspaceShortcutsAndPinnedWidths(t *testing.T) {
+	vm := sampleViewModel()
+	splits := NewSplitState()
+	splits.WorkspaceWidth.Set(380)
+	splits.RepoNavWidth.Set(320)
+	tester := ui.NewTester(func() {
+		WorkspaceShortcuts(splits, func() *ViewModel { return &vm }, Actions{})
+		Root(vm, Actions{}, splits)
+	}, 960, 600)
+	assertVisible := func(label string, visible bool) {
+		t.Helper()
+		r, ok := tester.Find(label)
+		if ok != visible || (visible && (r.W <= 0 || r.X < 0 || r.X+r.W > 960)) {
+			t.Fatalf("%q visible = %v at %+v, want %v", label, ok, r, visible)
+		}
+	}
+	assertVisible("Filter repositories", true)
+	assertVisible("Filter branches and tags", true)
+	var splitsAtMin []ui.AccessInfo
+	for _, node := range tester.AccessAll() {
+		if node.Role == ui.RoleSplitter {
+			splitsAtMin = append(splitsAtMin, node)
+		}
+	}
+	if len(splitsAtMin) != 3 || splitsAtMin[0].Now != 288 || splitsAtMin[1].Now != 170 || splitsAtMin[2].Now != 199 {
+		t.Fatalf("split widths at 960: %+v", splitsAtMin)
+	}
+	tester.Key(ui.Cmd, ui.Key1)
+	assertVisible("Filter repositories", false)
+	assertVisible("Filter branches and tags", true)
+	tester.Key(ui.Cmd, ui.Key2)
+	assertVisible("Filter branches and tags", false)
+	assertVisible("Filter files", true)
+	tester.Key(ui.Cmd, ui.KeyB)
+	assertVisible("Filter branches and tags", true)
+	active, _ := tester.TextInputActive()
+	if !tester.Focused("Filter branches and tags") || !active {
+		t.Fatal("Cmd+B did not focus the mounted ref filter")
+	}
+	tester.Key(ui.Cmd, ui.Key1)
+	assertVisible("Filter repositories", true)
+	if !tester.Focused("Filter branches and tags") {
+		t.Fatal("retoggling the workspace moved focus out of the ref filter")
+	}
+	if splits.WorkspaceWidth.Get() != 380 || splits.RepoNavWidth.Get() != 320 {
+		t.Fatal("toggling columns changed the preferred widths")
+	}
+}
+
+func TestForkShortcuts(t *testing.T) {
+	vm := sampleViewModel()
+	snapshot := ui.NewSignal(&vm)
+	update := func(edit func(*ViewModel)) {
+		next := *snapshot.Peek()
+		edit(&next)
+		snapshot.Set(&next)
+	}
+	var called []string
+	var dialog ActionDialog
+	var pull model.PullStrategy
+	var editor workspace.ExternalTool
+	var requestedTab MiddleTab
+	delayTab := true
+	record := func(name string) func() { return func() { called = append(called, name) } }
+	act := Actions{
+		SetMiddleTab: func(tab MiddleTab) {
+			requestedTab = tab
+			if !delayTab {
+				update(func(vm *ViewModel) { vm.MiddleTab = tab })
+			}
+		},
+		SetCommitMessage: func(msg string) {
+			update(func(vm *ViewModel) { vm.CommitMessage = msg })
+		},
+		FetchSelected: record("fetch"), PullSelected: func(strategy model.PullStrategy) { pull = strategy; record("pull")() },
+		Push: record("push"), RefreshSelected: record("refresh repo"), RefreshAll: record("refresh all"),
+		OpenActionDialog: func(d ActionDialog) { dialog = d; record(string(d.Kind))() },
+		Commit:           record("commit"), StageAll: record("stage"), UnstageAll: record("unstage"),
+		ToggleSideBySide: record("diff"), OpenMR: record("MR"), OpenHealthModal: record("health"),
+		OpenExternal:     func(tool workspace.ExternalTool) { editor = tool; record("editor")() },
+		IncreaseFontSize: record("increase"), DecreaseFontSize: record("decrease"), ResetFontSizes: record("reset"),
+	}
+	splits := NewSplitState()
+	splits.Col1Visible.Set(false)
+	tester := ui.NewTester(func() {
+		WorkspaceShortcuts(splits, snapshot.Get, act)
+		LiveRoot(snapshot, act, splits)
+	}, 960, 600)
+	tester.Key(ui.Cmd, ui.KeyK)
+	if !splits.Col1Visible.Peek() || !tester.Focused("Filter repositories") {
+		t.Fatal("Cmd+K did not reopen the workspace and focus its search")
+	}
+	tester.Type("F/K")
+	if field, ok := tester.AccessNamed("Filter repositories"); !ok || field.Value != "F/K" || len(called) != 0 {
+		t.Fatalf("workspace search text = %q, shortcuts called = %v", field.Value, called)
+	}
+	tester.Key(ui.Cmd, ui.KeyF)
+	if requestedTab != TabHistory || snapshot.Peek().MiddleTab != TabChanges {
+		t.Fatal("Cmd+F did not request History from Local Changes")
+	}
+	delayTab = false
+	update(func(vm *ViewModel) { vm.MiddleTab = requestedTab })
+	tester.Frame()
+	if snapshot.Peek().MiddleTab != TabHistory || !tester.Focused("Filter commit history") {
+		t.Fatal("Cmd+F did not switch from changes to the focused commit search")
+	}
+	if field, ok := tester.AccessNamed("Filter commit history"); !ok || field.Placeholder != "Filter message or SHA…" {
+		t.Fatalf("commit search field = %+v", field)
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyL)
+	if snapshot.Peek().MiddleTab != TabChanges || !tester.HasText("Filter files") {
+		t.Fatal("Cmd+Shift+L did not switch to Local Changes")
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyH)
+	if snapshot.Peek().MiddleTab != TabHistory || !tester.HasExactText("GRAPH") {
+		t.Fatal("Cmd+Shift+H did not switch to All Commits")
+	}
+	for _, key := range []ui.Key{ui.KeyA, ui.KeyU, ui.KeyEnter} {
+		tester.Key(ui.Cmd|ui.Shift, key)
+	}
+	tester.Key(ui.Cmd, ui.KeyEnter)
+	if len(called) != 0 {
+		t.Fatalf("local changes action ran from history: %v", called)
+	}
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyL)
+	for _, tc := range []struct {
+		mods ui.Modifiers
+		key  ui.Key
+		want string
+		base string
+	}{
+		{ui.Cmd | ui.Shift, ui.KeyF, "fetch", ""},
+		{ui.Cmd | ui.Shift, ui.KeyP, "pull", ""},
+		{ui.Cmd, ui.KeyP, "push", ""},
+		{ui.Cmd | ui.Shift, ui.KeyS, string(ActionSaveStash), ""},
+		{ui.Cmd, ui.KeyN, string(ActionNewBranch), "HEAD"},
+		{ui.Cmd, ui.KeyT, string(ActionCreateTag), "HEAD"},
+		{ui.Cmd | ui.Shift, ui.KeyA, "stage", ""},
+		{ui.Cmd | ui.Shift, ui.KeyU, "unstage", ""},
+		{ui.Cmd, ui.KeyR, "refresh all", ""},
+		{ui.Cmd | ui.Shift, ui.KeyR, "refresh repo", ""},
+		{ui.Cmd, ui.KeyD, "diff", ""},
+		{ui.Cmd | ui.Shift, ui.KeyM, "MR", ""},
+		{ui.Cmd | ui.Shift, ui.KeyO, "editor", ""},
+		{ui.Cmd | ui.Shift, ui.KeyE, "health", ""},
+		{ui.Cmd, ui.KeyEqual, "increase", ""},
+		{ui.Cmd | ui.Shift, ui.KeyEqual, "increase", ""},
+		{ui.Cmd, ui.KeyMinus, "decrease", ""},
+		{ui.Cmd, ui.Key0, "reset", ""},
+	} {
+		called, dialog = nil, ActionDialog{}
+		tester.Key(tc.mods, tc.key)
+		if !slices.Equal(called, []string{tc.want}) || dialog.Base != tc.base {
+			t.Errorf("shortcut for %s = %v, dialog = %+v", tc.want, called, dialog)
+		}
+	}
+	if pull != model.PullFFOnly || editor != workspace.ToolEditor {
+		t.Fatalf("pull strategy = %v, editor = %v", pull, editor)
+	}
+	called = nil
+	v6Click(t, tester, "Commit message")
+	tester.Key(ui.Cmd, ui.KeyA)
+	tester.Type("Updated text")
+	tester.Key(0, ui.KeyEnter)
+	tester.Type("second line")
+	if msg := snapshot.Peek().CommitMessage; msg != "Updated text\nsecond line" || !tester.Focused("Commit message") || len(called) != 0 {
+		t.Fatalf("commit editor text = %q, actions = %v", msg, called)
+	}
+	tester.Key(ui.Cmd, ui.KeyEnter)
+	if !slices.Equal(called, []string{"commit"}) {
+		t.Fatalf("Cmd+Enter in commit editor = %v", called)
+	}
+	called = nil
+	update(func(vm *ViewModel) { vm.Changes, vm.Amend = nil, true })
+	tester.Frame()
+	tester.Key(ui.Cmd, ui.KeyEnter)
+	if !slices.Equal(called, []string{"commit"}) {
+		t.Fatalf("Cmd+Enter with Amend and no staged changes = %v", called)
+	}
+	called = nil
+	update(func(vm *ViewModel) { vm.Changes, vm.CommitMessage = sampleViewModel().Changes, "  " })
+	tester.Frame()
+	tester.Key(ui.Cmd, ui.KeyEnter)
+	if len(called) != 0 {
+		t.Fatalf("commit ran without staged changes or a message: %v", called)
+	}
+}
+
+func TestSettingsSheetLayoutAndKeyboard(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ui, mono int
+		dark     bool
+	}{{"light 10/20", 10, 20, false}, {"dark 18/10", 18, 10, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := sampleViewModel()
+			vm.UIFontSize, vm.MonoFontSize, vm.DarkMode = tc.ui, tc.mono, tc.dark
+			vm.Config = config.Default()
+			vm.ConfigPath = "/tmp/grove-visual/config.toml"
+			splits := NewSplitState()
+			var fetches, inspections int
+			act := Actions{FetchSelected: func() { fetches++ }, OpenHealthModal: func() { inspections++ }}
+			tester := ui.NewTester(func() {
+				WorkspaceShortcuts(splits, func() *ViewModel { return &vm }, act)
+				Root(vm, act, splits)
+			}, 960, 600)
+			tester.SetTitleBar(ui.TitleBar{Height: 28, Left: 76})
+			open := func() bool { _, ok := tester.AccessByRole(ui.RoleDialog, "Settings"); return ok }
+			tester.Key(ui.Cmd, ui.KeyComma)
+			panel, ok := tester.AccessByRole(ui.RoleDialog, "Settings")
+			b := panel.Bounds
+			if !ok || b.W != 720 || b.H != 552 || b.X != 120 || b.Y != 24 {
+				t.Fatalf("Settings sheet bounds = %+v, present=%v", b, ok)
+			}
+			assertVisible := func(label string) {
+				t.Helper()
+				r, ok := tester.Find(label)
+				if !ok || r.W <= 0 || r.H <= 0 || r.X < b.X || r.Y < b.Y || r.X+r.W > b.X+b.W+.01 || r.Y+r.H > b.Y+b.H+.01 {
+					t.Errorf("%q is outside the settings sheet: %+v, present=%v", label, r, ok)
+				}
+			}
+			if splits.settingsTab.Peek() != SettingsAppearance {
+				t.Fatal("Cmd+, did not open Appearance")
+			}
+			for _, label := range []string{"Theme", "UI Font Size", "Code & Diff Font Size", "Reset to Default", "grove / main"} {
+				assertVisible(label)
+			}
+			tester.Scroll(ui.Point{X: b.X + b.W - 30, Y: b.Y + b.H/2}, 0, 1500)
+			assertVisible(`func LoadConfig("~/.config/grove/config.toml")`)
+			for _, tab := range []struct {
+				nav, first, last string
+			}{
+				{"Workspace", "WORKSPACE ROOTS", "Hidden Repositories"},
+				{"Tools & Diff", "Default Editor", "Large Diff Line Limit"},
+				{"Health", "Warn .git Size (MB)", "Inspect Active Repository Health…"},
+			} {
+				v6Click(t, tester, tab.nav)
+				assertVisible(tab.first)
+				assertVisible("Save & Rescan")
+				if tab.nav == "Tools & Diff" && tc.ui == 10 {
+					assertVisible("= 512.0 KB")
+				}
+				tester.Scroll(ui.Point{X: b.X + b.W - 30, Y: b.Y + b.H/2}, 0, 1500)
+				assertVisible(tab.last)
+				assertVisible("Save & Rescan")
+			}
+			v6Click(t, tester, "Inspect Active Repository Health…")
+			if open() || inspections != 1 {
+				t.Fatal("health inspection did not close Settings and run its action")
+			}
+			tester.Key(ui.Cmd, ui.KeySlash)
+			if !open() || splits.settingsTab.Peek() != SettingsShortcuts {
+				t.Fatal("Cmd+/ did not open Settings to Shortcuts")
+			}
+			nav, _ := tester.Find("Navigation & Search")
+			git, _ := tester.Find("Git Sync & Staging")
+			if tc.ui < 16 && (nav.X >= git.X || nav.Y != git.Y) ||
+				tc.ui >= 16 && (nav.X != git.X || nav.Y >= git.Y) {
+				t.Fatalf("shortcut layout at %dpx: navigation=%+v git=%+v", tc.ui, nav, git)
+			}
+			tester.Scroll(ui.Point{X: b.X + b.W - 30, Y: b.Y + b.H/2}, 0, 1500)
+			assertVisible("⇧⌘G")
+			assertVisible("Settings…")
+			tester.Key(ui.Cmd|ui.Shift, ui.KeyF)
+			if fetches != 0 {
+				t.Fatal("repository shortcut ran behind Settings")
+			}
+			tester.Key(ui.Cmd, ui.KeySlash)
+			if open() {
+				t.Fatal("repeat Cmd+/ left Settings open")
+			}
+			tester.Key(ui.Cmd, ui.KeyComma)
+			tester.Key(ui.Cmd, ui.KeySlash)
+			if splits.settingsTab.Peek() != SettingsShortcuts {
+				t.Fatal("Cmd+/ did not switch the open sheet to Shortcuts")
+			}
+			tester.Key(ui.Cmd, ui.KeyComma)
+			if open() {
+				t.Fatal("Cmd+, left Settings open on Shortcuts")
+			}
+			tester.Key(ui.Cmd, ui.KeyComma)
+			tester.Key(0, ui.KeyEscape)
+			if open() {
+				t.Fatal("Escape left Settings open")
+			}
+		})
+	}
+}
+
+func TestSettingsDraftsAndLiveAppearance(t *testing.T) {
+	vm := sampleViewModel()
+	vm.Config = config.Default()
+	vm.Config.Roots = []string{"/work"}
+	vm.UIFontSize, vm.MonoFontSize = 10, 20
+	snapshot := ui.NewSignal(&vm)
+	splits := NewSplitState()
+	update := func(change func(*ViewModel)) {
+		next := *snapshot.Peek()
+		change(&next)
+		snapshot.Set(&next)
+	}
+	var rescan bool
+	var saves int
+	act := Actions{
+		OpenSettings:       func(tab SettingsTab) { update(func(vm *ViewModel) { vm.SettingsOpen, vm.SettingsTab = true, tab }) },
+		CloseSettings:      func() { update(func(vm *ViewModel) { vm.SettingsOpen = false }) },
+		SetSettingsTab:     func(tab SettingsTab) { update(func(vm *ViewModel) { vm.SettingsTab = tab }) },
+		AdjustUIFontSize:   func(step int) { update(func(vm *ViewModel) { vm.UIFontSize += step }) },
+		AdjustMonoFontSize: func(step int) { update(func(vm *ViewModel) { vm.MonoFontSize += step }) },
+		SetAppearance: func(mode string) {
+			update(func(vm *ViewModel) { vm.AppearanceMode, vm.DarkMode = mode, mode == "dark" })
+		},
+		SaveConfig: func(cfg config.Config, scan bool) error {
+			saves++
+			rescan = scan
+			update(func(vm *ViewModel) { vm.Config = &cfg; vm.SettingsSaved++ })
+			return nil
+		},
+	}
+	tester := ui.NewTester(func() {
+		WorkspaceShortcuts(splits, snapshot.Get, act)
+		LiveRoot(snapshot, act, splits)
+	}, 960, 600)
+	tester.Key(ui.Cmd, ui.KeyComma)
+	v6Click(t, tester, "Workspace")
+	v6Click(t, tester, "Remove root")
+	v6Click(t, tester, "Save & Rescan")
+	if !tester.HasText("Add at least one workspace root") || saves != 0 {
+		t.Fatal("an empty root list was accepted")
+	}
+	v6Click(t, tester, "Add workspace root")
+	tester.Type("  ~/new-workspace  ")
+	tester.Key(0, ui.KeyEnter)
+	if !tester.HasExactText("~/new-workspace") {
+		t.Fatal("inline root add did not trim the path")
+	}
+	v6Click(t, tester, "Max Scan Depth")
+	tester.Key(ui.Cmd, ui.KeyA)
+	tester.Type("invalid")
+	v6Click(t, tester, "Save & Rescan")
+	if !tester.HasText("Max Scan Depth must be a whole number") || saves != 0 {
+		t.Fatal("invalid scan depth was accepted")
+	}
+	v6Click(t, tester, "Appearance")
+	v6Click(t, tester, "Dark")
+	v6Click(t, tester, "UI Font Size +")
+	v6Click(t, tester, "Code & Diff Font Size −")
+	if next := snapshot.Peek(); !next.DarkMode || next.UIFontSize != 11 || next.MonoFontSize != 19 || !next.SettingsOpen {
+		t.Fatalf("live appearance change = dark:%v %d/%d open:%v", next.DarkMode, next.UIFontSize, next.MonoFontSize, next.SettingsOpen)
+	}
+	v6Click(t, tester, "Workspace")
+	field, ok := tester.AccessByRole(ui.RoleTextField, "Max Scan Depth")
+	if !ok || field.Value != "invalid" || !tester.HasExactText("~/new-workspace") {
+		t.Fatalf("live appearance discarded workspace drafts: %+v", field)
+	}
+	tester.ClickAt(field.Bounds.Center())
+	update(func(vm *ViewModel) { vm.UIFontSize, vm.MonoFontSize, vm.DarkMode = 18, 10, false })
+	tester.Frame()
+	field, ok = tester.AccessByRole(ui.RoleTextField, "Max Scan Depth")
+	if !ok || !field.Focused {
+		t.Fatal("live scale and palette update remounted the focused field")
+	}
+	tester.Key(ui.Cmd, ui.KeyA)
+	tester.Type("5")
+	v6Click(t, tester, "Save & Rescan")
+	if saves != 1 || !rescan || snapshot.Peek().Config.MaxScanDepth != 5 ||
+		!slices.Equal(snapshot.Peek().Config.Roots, []string{"~/new-workspace"}) {
+		t.Fatalf("workspace save = %d rescan=%v config=%+v", saves, rescan, snapshot.Peek().Config)
+	}
+	v6Click(t, tester, "Tools & Diff")
+	v6Click(t, tester, "Default Editor")
+	tester.Key(ui.Cmd, ui.KeyA)
+	tester.Type("Zed")
+	v6Click(t, tester, "Save")
+	if saves != 2 || rescan || snapshot.Peek().Config.External.Editor != "Zed" {
+		t.Fatalf("tool save = %d rescan=%v editor=%q", saves, rescan, snapshot.Peek().Config.External.Editor)
+	}
+	v6Click(t, tester, "Default Editor")
+	tester.Key(0, ui.KeyEscape)
+	if snapshot.Peek().SettingsOpen {
+		t.Fatal("native Escape dismissal did not update the controller state")
+	}
+}
+
+func TestDirectManipulationSurvivesSelectionFrames(t *testing.T) {
+	vm := sampleViewModel()
+	vm.Branches = []model.BranchInfo{
+		{Name: "feature", FullRef: "refs/heads/feature", HeadSHA: "1111111"},
+		{Name: "master", FullRef: "refs/heads/master", HeadSHA: "2222222"},
+	}
+	vm.Commits = []model.CommitItem{
+		{Hash: "1111111", Subject: "Feature commit"},
+		{Hash: "2222222", Subject: "Master commit"},
+	}
+	vm.Tags = []model.TagInfo{{Name: "v5", HeadSHA: "2222222"}}
+	snapshot := ui.NewSignal(&vm)
+	publish := func(change func(*ViewModel)) {
+		next := *snapshot.Peek()
+		change(&next)
+		snapshot.Set(&next)
+	}
+	var branch, tag, commit, staged, unstaged, pickedRepo string
+	var compareFiles []string
+	act := Actions{
+		SelectRepo: func(path string) {
+			pickedRepo = path
+			publish(func(vm *ViewModel) { vm.SelectedWorktreePath = path })
+		},
+		ToggleRepoExpand: func(path string) {
+			publish(func(vm *ViewModel) {
+				vm.ExpandedRepos = map[string]bool{path: !vm.ExpandedRepos[path]}
+			})
+		},
+		SelectFile: func(path string, staged bool) {
+			publish(func(vm *ViewModel) { vm.SelectedFilePath, vm.SelectedFileStaged = path, staged })
+		},
+		StageFile:   func(path string) { staged = path },
+		UnstageFile: func(path string) { unstaged = path },
+		SetMiddleTab: func(tab MiddleTab) {
+			publish(func(vm *ViewModel) { vm.MiddleTab = tab })
+		},
+		JumpToRef: func(ref, tip string) {
+			publish(func(vm *ViewModel) {
+				vm.MiddleTab, vm.HighlightedRef, vm.SelectedCommitHash = TabHistory, ref, tip
+				vm.CompareRefA, vm.CompareLabelA = ref, strings.TrimPrefix(ref, "refs/heads/")
+				vm.CompareCommitHash, vm.CompareRefB = "", ""
+			})
+		},
+		ActivateRef:    func(b model.BranchInfo) { branch = b.Name },
+		ActivateTag:    func(t model.TagInfo) { tag = t.Name },
+		ActivateCommit: func(c model.CommitItem) { commit = c.Hash },
+		SelectCommit: func(hash string) {
+			publish(func(vm *ViewModel) {
+				vm.SelectedCommitHash, vm.CompareLabelA, vm.CompareCommitHash, vm.CompareRefA = hash, hash, "", ""
+			})
+		},
+		CompareSelectCommit: func(hash string) {
+			publish(func(vm *ViewModel) {
+				vm.CompareCommitHash, vm.CompareLabelB, vm.CompareRefB = hash, hash, ""
+				vm.CompareFiles = []model.FileChange{{Path: "compare.txt", Status: "M", Additions: 2}}
+			})
+		},
+		CompareSelectRef: func(ref, label, hash string) {
+			publish(func(vm *ViewModel) {
+				vm.CompareRefB, vm.CompareLabelB, vm.CompareCommitHash = ref, label, hash
+				vm.CompareFiles = []model.FileChange{{Path: "compare.txt", Status: "M", Additions: 2}}
+			})
+		},
+		SelectCompareFile: func(path string) { compareFiles = append(compareFiles, path) },
+		SwapCompare: func() {
+			publish(func(vm *ViewModel) {
+				vm.SelectedCommitHash, vm.CompareCommitHash = vm.CompareCommitHash, vm.SelectedCommitHash
+				vm.CompareLabelA, vm.CompareLabelB = vm.CompareLabelB, vm.CompareLabelA
+			})
+		},
+		ClearCompare: func() {
+			publish(func(vm *ViewModel) { vm.CompareCommitHash, vm.CompareRefB = "", "" })
+		},
+	}
+	splits := NewSplitState()
+	tester := ui.NewTester(func() {
+		WorkspaceShortcuts(splits, snapshot.Get, act)
+		LiveRoot(snapshot, act, splits)
+	}, 960, 600)
+	point := func(label string) ui.Point {
+		t.Helper()
+		box, ok := tester.Find(label)
+		if !ok {
+			t.Fatalf("missing %q", label)
+		}
+		return box.Center()
+	}
+	click := func(label string) { tester.ClickAt(point(label)) }
+	double := func(label string) {
+		p := point(label)
+		tester.ClickAt(p)
+		tester.ClickCount(p, 2)
+	}
+	modified := func(label string, mod ui.Modifiers) {
+		p := point(label)
+		tester.Press(p, mod)
+		tester.Release(p)
+	}
+	double("Repository client")
+	if pickedRepo != vm.SelectedRepoPath || snapshot.Peek().ExpandedRepos[pickedRepo] {
+		t.Fatal("repo double-click lost selection or failed to collapse")
+	}
+	double("README.md")
+	double("parser.go")
+	if staged != "README.md" || unstaged != "internal/diff/parser.go" {
+		t.Fatalf("file double-click called stage(%q), unstage(%q)", staged, unstaged)
+	}
+	double("Branch feature")
+	if branch != "feature" || snapshot.Peek().SelectedCommitHash != "1111111" || !tester.HasText("Master commit") {
+		t.Fatal("ref double-click lost the selected tip or rebuilt the graph with one branch")
+	}
+	double("v5")
+	if tag != "v5" {
+		t.Fatal("tag double-click failed after selecting it")
+	}
+	double("Feature commit")
+	if commit != "1111111" {
+		t.Fatal("commit double-click failed after selection changed")
+	}
+	modified("Master commit", ui.Shift)
+	if snapshot.Peek().CompareCommitHash != "2222222" || !tester.HasExactText("Comparing") ||
+		!tester.HasExactText("A") || !tester.HasExactText("B") {
+		t.Fatal("graph modifier click failed to display both compare endpoints")
+	}
+	click("compare.txt")
+	click("Swap ↔")
+	if !slices.Equal(compareFiles, []string{"compare.txt"}) || snapshot.Peek().CompareCommitHash != "1111111" {
+		t.Fatal("compare inspector did not route file selection or swap")
+	}
+	click("Clear ✕")
+	if tester.HasExactText("Comparing") {
+		t.Fatal("Clear left the compare inspector mounted")
+	}
+	click("Branch feature")
+	modified("Branch master", ui.Cmd)
+	if next := snapshot.Peek(); next.CompareRefA != "refs/heads/feature" || next.CompareRefB != "refs/heads/master" ||
+		!tester.HasText("Compare feature ↔ master") {
+		t.Fatal("Cmd+click did not show the ref comparison")
+	}
+	tester.Key(0, ui.KeyEscape)
+	if tester.HasExactText("Comparing") {
+		t.Fatal("Escape left the compare inspector mounted")
+	}
 }
 
 func TestSelectedFileActionsKeepInverseTextAndPointerStates(t *testing.T) {
@@ -1804,7 +2683,9 @@ func TestSelectedFileActionsKeepInverseTextAndPointerStates(t *testing.T) {
 							path = "staged.go"
 						}
 						entry := fileTreeEntry{label: path, editable: true, file: model.FileChange{Path: path, Status: "M", Staged: staged}}
-						fileChangeRow(p, entry, true, true, 280, Actions{
+						fileChangeRow(func() theme.Palette { return p }, func() *ViewModel {
+							return &ViewModel{FileTreeMode: true, SelectedFilePath: path, SelectedFileStaged: staged}
+						}, entry, func() float32 { return 280 }, Actions{
 							StageFile: func(string) {}, UnstageFile: func(string) {}, RequestDiscard: func(string) {},
 						})
 					}
@@ -1837,21 +2718,21 @@ func TestSelectedFileActionsKeepInverseTextAndPointerStates(t *testing.T) {
 	}
 }
 
-func TestExplorerAndInspectorHoverAndCollapsedDivider(t *testing.T) {
+func TestExplorerAndInspectorHoverAndNavigatorToggle(t *testing.T) {
 	vm := sampleViewModel()
 	vm.MiddleTab = TabHistory
 	vm.DarkMode = false
 	vm.Branches = []model.BranchInfo{{Name: "topic/hover", FullRef: "refs/heads/topic/hover"}}
 	p := theme.ForAppearance(vm.DarkMode)
 	tester := ui.NewTester(func() { Root(vm, Actions{}) }, 960, 600)
-	for _, label := range []string{"Branch Review", "topic/hover"} {
+	for _, label := range []string{"Local Changes", "topic/hover"} {
 		box, ok := tester.Find(label)
 		if !ok {
 			t.Fatalf("missing explorer row %q", label)
 		}
 		spot := ui.Point{X: box.X + box.W - 16, Y: box.Center().Y}
 		tester.MoveTo(spot)
-		assertPaintColor(t, tester, int(spot.X), int(spot.Y), p.BgHover.Over(p.BgSidebar), label+" hovered")
+		assertPaintColor(t, tester, int(spot.X), int(spot.Y), p.BgHover.Over(p.BgPane), label+" hovered")
 	}
 	tab, ok := tester.Find("Changes")
 	if !ok {
@@ -1859,15 +2740,12 @@ func TestExplorerAndInspectorHoverAndCollapsedDivider(t *testing.T) {
 	}
 	tester.MoveTo(tab.Center())
 	assertPaintColor(t, tester, int(tab.X)-4, int(tab.Center().Y), p.BgElevated, "active inspector tab hovered")
-	if err := tester.Click("Collapse Active Repo Explorer"); err != nil {
+	if err := tester.Click("Toggle Repo Navigator (⌘2)"); err != nil {
 		t.Fatal(err)
 	}
-	tester.MoveTo(ui.Point{X: 500, Y: 100})
-	header, ok := tester.Find("Expand Active Repo Explorer")
-	if !ok {
-		t.Fatal("missing collapsed explorer header")
+	if _, ok := tester.Find("Filter branches and tags"); ok {
+		t.Fatal("repo navigator remained visible")
 	}
-	assertPaintColor(t, tester, 200, int(header.Y)-1, p.BorderHairline.Over(p.BgSidebar), "collapsed explorer divider")
 }
 
 func TestDeepFileTreeKeepsOneIndentStep(t *testing.T) {

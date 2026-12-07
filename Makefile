@@ -1,4 +1,4 @@
-.PHONY: build app test bench
+.PHONY: build app icon test bench
 
 build:
 	mkdir -p bin
@@ -7,6 +7,9 @@ build:
 
 app: build
 	./scripts/package-app.sh
+
+icon:
+	./scripts/build-icon.sh
 
 test:
 	go test -race ./...

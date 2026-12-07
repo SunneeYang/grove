@@ -147,6 +147,50 @@ type TagInfo struct {
 	Subject string
 }
 
+type GitFlowKind string
+
+const (
+	FlowFeature GitFlowKind = "feature"
+	FlowRelease GitFlowKind = "release"
+	FlowHotfix  GitFlowKind = "hotfix"
+)
+
+type GitFlowConfig struct {
+	Initialized      bool
+	ProductionBranch string
+	DevelopBranch    string
+	FeaturePrefix    string
+	ReleasePrefix    string
+	HotfixPrefix     string
+	TagPrefix        string
+}
+
+type LFSFile struct {
+	Path       string
+	OID        string
+	SizeBytes  int64
+	Downloaded bool
+}
+
+type LFSLock struct {
+	ID    string
+	Path  string
+	Owner string
+}
+
+type LFSStatus struct {
+	Installed       bool
+	Enabled         bool
+	TrackedPatterns []string
+	TotalFiles      int
+	PointerCount    int
+}
+
+type LFSPointer struct {
+	OID       string
+	SizeBytes int64
+}
+
 type RepoOperationKind string
 
 const (
@@ -280,6 +324,7 @@ const (
 )
 
 const EventBranchOperationCompleted EventType = "branch_operation_completed"
+const EventLFSOperationCompleted EventType = "lfs_operation_completed"
 
 type Event struct {
 	Type        EventType

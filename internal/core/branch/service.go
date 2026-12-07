@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
@@ -185,7 +186,7 @@ func (s *Service) Switch(ctx context.Context, repoPath, branchName string) (mode
 		return result, err
 	}
 	if local, explicit := strings.CutPrefix(branchName, "refs/heads/"); explicit {
-		return s.run(ctx, repoPath, result, "switch", "--", local)
+		return s.run(ctx, repoPath, result, "switch", "--no-overwrite-ignore", "--", local)
 	}
 	remote, explicit := strings.CutPrefix(branchName, "refs/remotes/")
 	if !explicit {
@@ -201,10 +202,57 @@ func (s *Service) Switch(ctx context.Context, repoPath, branchName string) (mode
 		}
 		if (explicit || !slices.Contains(refs, exactRef)) &&
 			slices.Contains(refs, remoteRef) && !slices.Contains(refs, localRef) {
-			return s.run(ctx, repoPath, result, "switch", "--track", "--", remoteRef)
+			return s.run(ctx, repoPath, result, "switch", "--no-overwrite-ignore", "--track", "--", remoteRef)
 		}
 	}
-	return s.run(ctx, repoPath, result, "switch", "--", branchName)
+	return s.run(ctx, repoPath, result, "switch", "--no-overwrite-ignore", "--", branchName)
+}
+
+// CheckoutCommit switches to a commit without attaching HEAD to a branch.
+func (s *Service) CheckoutCommit(ctx context.Context, repoPath, targetRef string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "checkout-commit", Target: targetRef}
+	if err := validateRef(targetRef); err != nil {
+		return result, err
+	}
+	return s.run(ctx, repoPath, result, "switch", "--detach", "--no-overwrite-ignore", "--", targetRef)
+}
+
+// StashAndSwitch saves local changes, including untracked files, before switching.
+// The stash remains available after the switch attempt.
+func (s *Service) StashAndSwitch(ctx context.Context, repoPath, targetRef string, detach bool) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "stash-and-switch", Target: targetRef}
+	if err := validateRef(targetRef); err != nil {
+		return result, err
+	}
+	switchTo := s.Switch
+	if detach {
+		switchTo = s.CheckoutCommit
+	}
+	dirty, err := s.workingTreeDirty(ctx, repoPath)
+	if err != nil {
+		return result, err
+	}
+	if !dirty {
+		return switchTo(ctx, repoPath, targetRef)
+	}
+	message := "grove: auto-stash before switching to " + targetRef
+	result.Output, err = s.runner.Run(ctx, repoPath, "stash", "push", "--include-untracked", "-m", message)
+	if err != nil {
+		return result, fmt.Errorf("automatic stash failed (see git stash list): %w", err)
+	}
+	// Git can report a successful stash while leaving submodule changes behind.
+	dirty, err = s.workingTreeDirty(ctx, repoPath)
+	if err != nil {
+		return result, fmt.Errorf("check worktree after automatic stash (see git stash list): %w", err)
+	}
+	if dirty {
+		return result, fmt.Errorf("automatic stash left local changes (see git stash list): %w", ErrDirtyWorkingTree)
+	}
+	result, err = switchTo(ctx, repoPath, targetRef)
+	if err != nil {
+		return result, fmt.Errorf("stash saved with message %q (see git stash list): %w", message, err)
+	}
+	return result, nil
 }
 
 // CreateBranch starts at HEAD when startPoint is empty.
@@ -322,7 +370,7 @@ func (s *Service) CreateTag(ctx context.Context, repoPath, tagName, targetCommit
 	}
 	args = append(args, "--", tagName)
 	if targetCommit != "" {
-		hash, err := s.commitTarget(ctx, repoPath, targetCommit)
+		hash, err := s.ResolveRefSHA(ctx, repoPath, targetCommit)
 		if err != nil {
 			return result, err
 		}
@@ -331,9 +379,70 @@ func (s *Service) CreateTag(ctx context.Context, repoPath, tagName, targetCommit
 	return s.run(ctx, repoPath, result, args...)
 }
 
+func (s *Service) DeleteTag(ctx context.Context, repoPath, tagName string, deleteRemote bool) (result model.BranchOpResult, err error) {
+	result = model.BranchOpResult{Operation: "delete-tag", Target: tagName}
+	ref, err := s.tagRef(ctx, repoPath, tagName)
+	if err != nil {
+		return result, err
+	}
+	defer func() { s.publishOperation(repoPath, err) }()
+	result.Output, err = s.runner.Run(ctx, repoPath, "tag", "-d", "--", tagName)
+	deletedLocally := err == nil
+	if err != nil {
+		// A retry can complete a remote deletion after the local tag was removed.
+		if !deleteRemote {
+			return result, fmt.Errorf("delete local tag %q: %w", tagName, err)
+		}
+		_, refErr := s.runner.Run(ctx, repoPath, "show-ref", "--verify", "--quiet", ref)
+		var gitErr *gitexec.GitError
+		if !errors.As(refErr, &gitErr) || gitErr.ExitCode != 1 || ctx.Err() != nil {
+			return result, fmt.Errorf("delete local tag %q: %w", tagName, err)
+		}
+	}
+	if deleteRemote {
+		var output string
+		output, err = s.runner.Run(ctx, repoPath, "push", "--porcelain", "--no-follow-tags", "--", "origin", ":"+ref)
+		result.Output += output
+		if err != nil {
+			if deletedLocally {
+				return result, fmt.Errorf("tag %q deleted locally, remote deletion failed: %w", tagName, err)
+			}
+			return result, fmt.Errorf("delete remote tag %q: %w", tagName, err)
+		}
+	}
+	return result, nil
+}
+
+func (s *Service) PushTag(ctx context.Context, repoPath, tagName string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "push-tag", Target: tagName}
+	ref, err := s.tagRef(ctx, repoPath, tagName)
+	if err != nil {
+		return result, err
+	}
+	return s.run(ctx, repoPath, result, "push", "--porcelain", "--no-follow-tags", "--", "origin", ref+":"+ref)
+}
+
+func (s *Service) PushAllTags(ctx context.Context, repoPath string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "push-all-tags", Target: "origin"}
+	return s.run(ctx, repoPath, result, "push", "--porcelain", "--tags", "--", "origin")
+}
+
+func (s *Service) tagRef(ctx context.Context, repoPath, name string) (string, error) {
+	if name == "" || strings.HasPrefix(name, "-") || strings.ContainsFunc(name, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) {
+		return "", fmt.Errorf("invalid tag name %q", name)
+	}
+	ref := "refs/tags/" + name
+	if _, err := s.runner.Run(ctx, repoPath, "check-ref-format", ref); err != nil {
+		return "", fmt.Errorf("invalid tag name %q: %w", name, err)
+	}
+	return ref, nil
+}
+
 func (s *Service) CherryPick(ctx context.Context, repoPath, commitHash string) (model.BranchOpResult, error) {
 	result := model.BranchOpResult{Operation: string(model.OpCherryPick), Target: commitHash}
-	hash, err := s.commitTarget(ctx, repoPath, commitHash)
+	hash, err := s.ResolveRefSHA(ctx, repoPath, commitHash)
 	if err != nil {
 		return result, err
 	}
@@ -342,7 +451,7 @@ func (s *Service) CherryPick(ctx context.Context, repoPath, commitHash string) (
 
 func (s *Service) Revert(ctx context.Context, repoPath, commitHash string) (model.BranchOpResult, error) {
 	result := model.BranchOpResult{Operation: string(model.OpRevert), Target: commitHash}
-	hash, err := s.commitTarget(ctx, repoPath, commitHash)
+	hash, err := s.ResolveRefSHA(ctx, repoPath, commitHash)
 	if err != nil {
 		return result, err
 	}
@@ -356,7 +465,7 @@ func (s *Service) Reset(ctx context.Context, repoPath, commitHash string, mode m
 	default:
 		return result, fmt.Errorf("invalid reset mode %q", mode)
 	}
-	hash, err := s.commitTarget(ctx, repoPath, commitHash)
+	hash, err := s.ResolveRefSHA(ctx, repoPath, commitHash)
 	if err != nil {
 		return result, err
 	}
@@ -412,7 +521,7 @@ func (s *Service) Rebase(ctx context.Context, repoPath, ontoRef string) (model.B
 
 func (s *Service) MergeBranchInto(ctx context.Context, repoPath, sourceRef, targetLocalBranch string, noFF bool) (model.BranchOpResult, error) {
 	result := model.BranchOpResult{Operation: "merge", Target: sourceRef}
-	if _, err := s.commitTarget(ctx, repoPath, sourceRef); err != nil {
+	if _, err := s.ResolveRefSHA(ctx, repoPath, sourceRef); err != nil {
 		return result, err
 	}
 	if err := s.switchClean(ctx, repoPath, targetLocalBranch); err != nil {
@@ -423,7 +532,7 @@ func (s *Service) MergeBranchInto(ctx context.Context, repoPath, sourceRef, targ
 
 func (s *Service) RebaseBranchOnto(ctx context.Context, repoPath, sourceLocalBranch, ontoRef string) (model.BranchOpResult, error) {
 	result := model.BranchOpResult{Operation: "rebase", Target: ontoRef}
-	if _, err := s.commitTarget(ctx, repoPath, ontoRef); err != nil {
+	if _, err := s.ResolveRefSHA(ctx, repoPath, ontoRef); err != nil {
 		return result, err
 	}
 	if err := s.switchClean(ctx, repoPath, sourceLocalBranch); err != nil {
@@ -438,7 +547,7 @@ func (s *Service) FastForwardBranchTo(ctx context.Context, repoPath, targetLocal
 	if err != nil {
 		return result, err
 	}
-	hash, err := s.commitTarget(ctx, repoPath, sourceRef)
+	hash, err := s.ResolveRefSHA(ctx, repoPath, sourceRef)
 	if err != nil {
 		return result, err
 	}
@@ -469,15 +578,20 @@ func (s *Service) switchClean(ctx context.Context, repoPath, name string) error 
 	if err != nil || current == "refs/heads/"+local {
 		return err
 	}
-	raw, err := s.runner.Run(ctx, repoPath, "status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+	dirty, err := s.workingTreeDirty(ctx, repoPath)
 	if err != nil {
 		return err
 	}
-	if raw != "" {
+	if dirty {
 		return ErrDirtyWorkingTree
 	}
 	_, err = s.runner.Run(ctx, repoPath, "switch", "--no-guess", "--no-overwrite-ignore", "--", local)
 	return err
+}
+
+func (s *Service) workingTreeDirty(ctx context.Context, repoPath string) (bool, error) {
+	raw, err := s.runner.Run(ctx, repoPath, "status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+	return raw != "", err
 }
 
 func (s *Service) AbortOperation(ctx context.Context, repoPath string) error {
@@ -530,7 +644,8 @@ func (s *Service) currentBranch(ctx context.Context, repoPath string) (string, e
 	return strings.TrimSuffix(out, "\n"), err
 }
 
-func (s *Service) commitTarget(ctx context.Context, repoPath, ref string) (string, error) {
+// ResolveRefSHA returns the full commit hash for a ref or abbreviated commit hash.
+func (s *Service) ResolveRefSHA(ctx context.Context, repoPath, ref string) (string, error) {
 	if err := validateRef(ref); err != nil {
 		return "", err
 	}
@@ -581,8 +696,12 @@ func (s *Service) run(ctx context.Context, repoPath string, result model.BranchO
 			err = fmt.Errorf("%s failed: %w", result.Operation, err)
 		}
 	}
+	s.publishOperation(repoPath, err)
+	return result, err
+}
+
+func (s *Service) publishOperation(repoPath string, err error) {
 	if s.bus != nil {
 		s.bus.Publish(model.Event{Type: model.EventBranchOperationCompleted, At: time.Now(), RepoPath: repoPath, Err: err})
 	}
-	return result, err
 }
