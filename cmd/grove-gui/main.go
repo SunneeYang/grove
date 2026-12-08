@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"log"
 	"math"
+	"os"
+	"path/filepath"
 	"strconv"
-	"sync/atomic"
+	"strings"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -40,6 +43,27 @@ func main() {
 	}
 }
 
+func loadGUIConfig(path string) (*config.Config, error) {
+	cfg, err := config.Load(path)
+	if err != nil {
+		return nil, err
+	}
+	resolved := path
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		resolved = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(path, "~"), "/"))
+	}
+	if _, err := os.Stat(resolved); os.IsNotExist(err) {
+		cfg.Roots = nil
+	} else if err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
 func runApp(cfgPath string) error {
 	var err error
 	if cfgPath == "" {
@@ -48,7 +72,7 @@ func runApp(cfgPath string) error {
 			return err
 		}
 	}
-	cfg, err := config.Load(cfgPath)
+	cfg, err := loadGUIConfig(cfgPath)
 	if err != nil {
 		return err
 	}
@@ -64,13 +88,9 @@ func runApp(cfgPath string) error {
 		default:
 		}
 	}
-	var dirtyCount atomic.Int64
 	controller := NewController(cfg, bus, workspace.NewService(runner, cfg, bus, wt), wt,
 		diff.NewService(runner, cfg, highlighter), history.NewService(runner, cfg, highlighter),
-		health.NewService(runner, cfg, bus), branch.NewService(runner, bus), stash.NewService(runner, cfg, highlighter), cfgPath, notify, func(count int) {
-			dirtyCount.Store(int64(count))
-			notify()
-		}, repoFeatureServices{flow: gitflow.NewService(runner, bus), lfs: lfs.NewService(runner, bus)})
+		health.NewService(runner, cfg, bus), branch.NewService(runner, bus), stash.NewService(runner, cfg, highlighter), cfgPath, notify, nil, repoFeatureServices{flow: gitflow.NewService(runner, bus), lfs: lfs.NewService(runner, bus)})
 	defer controller.Close()
 	// MyGo can exit after OnQuit. Only wait for config writes on its UI thread.
 	removeQuit := mygo.App.OnQuit(func() {
@@ -84,7 +104,6 @@ func runApp(cfgPath string) error {
 	snapshot := ui.NewSignal(&initial)
 	// Keep the sidebar and workspace dividers independent of snapshot redraws.
 	splits := views.NewSplitStateFor(cfg.UI)
-	var tray *mygo.Tray
 
 	mygo.App.SetName("Grove")
 	mygo.App.WhenReady(func() {
@@ -95,13 +114,35 @@ func runApp(cfgPath string) error {
 		mygo.Theme.OnUpdated(updateTheme)
 
 		var window *mygo.Window
+		picking := false
+		actions.PickWorkspaceFolders = func(onPicked func([]string)) {
+			parent := window
+			if parent == nil || picking {
+				return
+			}
+			picking = true
+			go func() {
+				paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+					Parent: parent, Title: "Choose Workspace Folders", ButtonLabel: "Select",
+					Directory: true, Multiple: true, CreateDirectories: true,
+				})
+				mygo.RunOnMain(func() {
+					picking = false
+					if err != nil {
+						log.Printf("Grove workspace folder picker: %v", err)
+					} else if len(paths) != 0 {
+						onPicked(paths)
+					}
+				})
+			}()
+		}
 		showWindow := func() {
 			if window == nil {
 				window = mygo.NewWindow(mygo.WindowOptions{
 					Title: "Grove", Width: theme.DefaultWindowWidth, Height: theme.DefaultWindowHeight,
 					MinWidth: theme.MinWindowWidth, MinHeight: theme.MinWindowHeight,
 					Hidden: true, StateKey: "grove-main", TitleBarStyle: mygo.TitleBarHidden,
-					BackgroundColor: "light-dark(#f2f2ef, #141517)",
+					BackgroundColor: "light-dark(#f2f3f5, #111215)",
 					Content: ui.View(func() {
 						views.WorkspaceShortcuts(splits, controller.shortcutState, actions)
 						views.LiveRoot(snapshot, actions, splits)
@@ -113,18 +154,22 @@ func runApp(cfgPath string) error {
 			window.Show()
 			window.Focus()
 		}
-		commands := views.WorkspaceCommands(splits, controller.shortcutState, actions)
-		for i, command := range commands {
-			if command.Menu == "App" || command.Menu == "Help" {
-				commands[i].Run = func() {
-					if window == nil || !window.IsVisible() {
-						showWindow()
+		setMenu := func() {
+			commands := views.WorkspaceCommands(splits, controller.shortcutState, actions)
+			for i, command := range commands {
+				if command.Menu == "App" || command.Menu == "Help" {
+					commands[i].Run = func() {
+						if window == nil || !window.IsVisible() {
+							showWindow()
+						}
+						command.Run()
 					}
-					command.Run()
 				}
 			}
+			mygo.App.SetMenu(groveMenu(commands))
 		}
-		mygo.App.SetMenu(groveMenu(commands))
+		shownExternalLabels := current.ExternalMenuLabels()
+		setMenu()
 		toggleWindow := func() {
 			if window != nil && window.IsVisible() && window.IsFocused() {
 				window.Hide()
@@ -139,15 +184,20 @@ func runApp(cfgPath string) error {
 			}
 		})
 
-		var trayErr error
-		tray, trayErr = mygo.NewTray(mygo.TrayOptions{
+		openSettings := func() {
+			showWindow()
+			actions.OpenSettings(views.SettingsAppearance)
+		}
+		tray, trayErr := mygo.NewTray(mygo.TrayOptions{
 			ID: "grove", Icon: trayIcon(), IconIsTemplate: true,
-			Title: "0", ToolTip: "Grove dirty repositories",
+			Title: "", ToolTip: "Grove repositories",
 		})
+		shownTotal, shownCount := current.TotalRepos, current.DirtyRepos
 		if trayErr != nil {
 			log.Printf("Grove menu bar item: %v", trayErr)
 		} else {
-			tray.OnClick(showWindow)
+			tray.SetTitle(groveTrayTitle(shownCount))
+			tray.SetMenu(groveTrayMenu(shownTotal, shownCount, showWindow, openSettings, mygo.App.Quit, actions))
 		}
 		shortcutErr := mygo.GlobalShortcut.Register("Shift+CmdOrCtrl+G", toggleWindow)
 		if shortcutErr != nil {
@@ -158,7 +208,6 @@ func runApp(cfgPath string) error {
 		}
 
 		go func(ctx context.Context) {
-			var shownCount int64
 			for {
 				select {
 				case <-ctx.Done():
@@ -167,15 +216,25 @@ func runApp(cfgPath string) error {
 					current := controller.Snapshot()
 					mygo.RunOnMain(func() {
 						snapshot.Set(&current)
-						if count := dirtyCount.Load(); tray != nil && count != shownCount {
-							tray.SetTitle(strconv.FormatInt(count, 10))
-							shownCount = count
+						if labels := current.ExternalMenuLabels(); labels != shownExternalLabels {
+							shownExternalLabels = labels
+							setMenu()
+						}
+						total, count := current.TotalRepos, current.DirtyRepos
+						if tray != nil && (total != shownTotal || count != shownCount) {
+							if count != shownCount {
+								tray.SetTitle(groveTrayTitle(count))
+							}
+							tray.SetMenu(groveTrayMenu(total, count, showWindow, openSettings, mygo.App.Quit, actions))
+							shownTotal, shownCount = total, count
 						}
 					})
 				}
 			}
 		}(controller.ctx)
-		actions.RefreshAll()
+		if !current.OnboardingOpen {
+			actions.RefreshAll()
+		}
 	})
 	return mygo.App.Run()
 }
@@ -185,6 +244,10 @@ func groveMenu(commands []views.WorkspaceCommand) *mygo.Menu {
 		var menu []*mygo.MenuItem
 		for _, command := range commands {
 			if command.Menu == group {
+				if command.Label == "" {
+					menu = append(menu, mygo.Separator())
+					continue
+				}
 				menu = append(menu, &mygo.MenuItem{Label: command.Label, Accelerator: command.Accelerator(),
 					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
 						if win != nil || command.Menu == "App" || command.Menu == "Help" {
@@ -199,13 +262,64 @@ func groveMenu(commands []views.WorkspaceCommand) *mygo.Menu {
 	appMenu = append(appMenu, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleServices}, mygo.Separator(),
 		&mygo.MenuItem{Role: mygo.RoleHide}, &mygo.MenuItem{Role: mygo.RoleHideOthers}, &mygo.MenuItem{Role: mygo.RoleUnhide},
 		mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleQuit})
+	fileMenu := append(items("File"), mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleClose, Label: "Close Window"})
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Role: mygo.RoleAppMenu, Submenu: appMenu},
+		{Label: "File", Submenu: fileMenu},
 		{Role: mygo.RoleEditMenu},
-		{Label: "Repository", Submenu: items("Repository")},
 		{Label: "View", Submenu: items("View")},
+		{Label: "Repository", Submenu: items("Repository")},
+		{Label: "Branch", Submenu: items("Branch")},
 		{Role: mygo.RoleWindowMenu},
 		{Role: mygo.RoleHelp, Label: "Help", Submenu: items("Help")},
+	})
+}
+
+func groveTrayTitle(dirty int) string {
+	if dirty == 0 {
+		return ""
+	}
+	return strconv.FormatInt(int64(dirty), 10)
+}
+
+func groveTrayMenu(total, dirty int, showWindow, openSettings, quit func(), act views.Actions) *mygo.Menu {
+	summary := "No repositories"
+	if total > 0 {
+		state := "All clean"
+		if dirty > 0 {
+			state = fmt.Sprintf("%d dirty", dirty)
+		}
+		if total == 1 {
+			summary = "1 repository · " + state
+		} else {
+			summary = fmt.Sprintf("%d repositories · %s", total, state)
+		}
+	}
+	item := func(label, key string, run func()) *mygo.MenuItem {
+		return &mygo.MenuItem{Label: label, Accelerator: key, Click: func(*mygo.MenuItem, *mygo.Window) {
+			if run != nil {
+				run()
+			}
+		}}
+	}
+	return mygo.NewMenu([]*mygo.MenuItem{
+		item("Open Grove", "Shift+CmdOrCtrl+G", showWindow),
+		{Label: summary, Disabled: true},
+		mygo.Separator(),
+		item("Fetch All", "Alt+Shift+CmdOrCtrl+F", func() {
+			if act.BatchFetch != nil {
+				act.BatchFetch("")
+			}
+		}),
+		item("Pull All (FF)", "Alt+Shift+CmdOrCtrl+P", func() {
+			if act.BatchPullFF != nil {
+				act.BatchPullFF("")
+			}
+		}),
+		item("Refresh All", "CmdOrCtrl+R", act.RefreshAll),
+		mygo.Separator(),
+		item("Settings…", "CmdOrCtrl+,", openSettings),
+		item("Quit Grove", "CmdOrCtrl+Q", quit),
 	})
 }
 

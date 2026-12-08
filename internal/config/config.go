@@ -33,6 +33,10 @@ const (
 	HistoryTopDefaultPct    float32 = 52
 	HistoryTopMinPct        float32 = 20
 	HistoryTopMaxPct        float32 = 80
+
+	ChangesUnstagedDefaultPct float32 = 52
+	ChangesUnstagedMinPct     float32 = 20
+	ChangesUnstagedMaxPct     float32 = 80
 )
 
 type Config struct {
@@ -50,6 +54,9 @@ type Config struct {
 }
 
 type UIConfig struct {
+	IgnoreWhitespace  bool    `toml:"ignore_whitespace,omitempty"`
+	IgnoreComments    bool    `toml:"ignore_comments,omitempty"`
+	HideFormatting    bool    `toml:"hide_formatting,omitempty"`
 	FontSize          int     `toml:"font_size"`
 	MonoFontSize      int     `toml:"mono_font_size"`
 	Appearance        string  `toml:"appearance,omitempty"`
@@ -64,6 +71,8 @@ type UIConfig struct {
 	ChangesWidth      float32 `toml:"changes_width"`
 	CommitFilesWidth  float32 `toml:"commit_files_width"`
 	HistoryTopPct     float32 `toml:"history_top_pct"`
+
+	ChangesUnstagedPct float32 `toml:"changes_unstaged_pct"`
 }
 
 type DiffConfig struct {
@@ -80,9 +89,10 @@ type HealthConfig struct {
 }
 
 type ExternalConfig struct {
-	Editor   string `toml:"editor"`
-	GitGUI   string `toml:"git_gui"`
-	Terminal string `toml:"terminal"`
+	ExtraEditors []string `toml:"extra_editors,omitempty"`
+	Editor       string   `toml:"editor"`
+	GitGUI       string   `toml:"git_gui"`
+	Terminal     string   `toml:"terminal"`
 }
 
 type GroupsConfig struct {
@@ -105,7 +115,8 @@ func Default() *Config {
 			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date",
 			DiffMode: DiffSideBySide, PullStrategy: "rebase", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
 			WorkspaceWidth: WorkspaceDefaultWidth, RepoNavWidth: RepoNavDefaultWidth,
-			ChangesWidth: ChangesDefaultWidth, CommitFilesWidth: CommitFilesDefaultWidth, HistoryTopPct: HistoryTopDefaultPct,
+			ChangesWidth: ChangesDefaultWidth, ChangesUnstagedPct: ChangesUnstagedDefaultPct,
+			CommitFilesWidth: CommitFilesDefaultWidth, HistoryTopPct: HistoryTopDefaultPct,
 		},
 		Diff: DiffConfig{MaxFileBytes: 524288, MaxFileLines: 5000},
 		Health: HealthConfig{
@@ -150,6 +161,7 @@ func Load(path string) (*Config, error) {
 // Clone makes the slice fields safe to edit independently of the original.
 func (c Config) Clone() Config {
 	c.Roots = slices.Clone(c.Roots)
+	c.External.ExtraEditors = slices.Clone(c.External.ExtraEditors)
 	c.SkipDirs = slices.Clone(c.SkipDirs)
 	c.Health.CleanableRefPrefixes = slices.Clone(c.Health.CleanableRefPrefixes)
 	c.Health.ProtectedRefPrefixes = slices.Clone(c.Health.ProtectedRefPrefixes)
@@ -267,6 +279,7 @@ func (c *Config) Validate() error {
 		{"workspace_width", &c.UI.WorkspaceWidth, WorkspaceDefaultWidth, WorkspaceMinWidth, WorkspaceMaxWidth},
 		{"repo_nav_width", &c.UI.RepoNavWidth, RepoNavDefaultWidth, RepoNavMinWidth, RepoNavMaxWidth},
 		{"changes_width", &c.UI.ChangesWidth, ChangesDefaultWidth, ChangesMinWidth, ChangesMaxWidth},
+		{"changes_unstaged_pct", &c.UI.ChangesUnstagedPct, ChangesUnstagedDefaultPct, ChangesUnstagedMinPct, ChangesUnstagedMaxPct},
 		{"commit_files_width", &c.UI.CommitFilesWidth, CommitFilesDefaultWidth, CommitFilesMinWidth, CommitFilesMaxWidth},
 		{"history_top_pct", &c.UI.HistoryTopPct, HistoryTopDefaultPct, HistoryTopMinPct, HistoryTopMaxPct},
 	} {

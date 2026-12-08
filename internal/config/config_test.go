@@ -26,6 +26,7 @@ func TestLoadDefaultMissing(t *testing.T) {
 			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date",
 			DiffMode: "side_by_side", PullStrategy: "rebase", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
 			WorkspaceWidth: 300, RepoNavWidth: 245, ChangesWidth: 260, CommitFilesWidth: 260, HistoryTopPct: 52,
+			ChangesUnstagedPct: 52,
 		},
 		Diff: DiffConfig{MaxFileBytes: 524288, MaxFileLines: 5000},
 		Health: HealthConfig{
@@ -224,6 +225,7 @@ func TestLayoutAndViewPreferencesRoundTrip(t *testing.T) {
 	cfg.UI.FileTreeMode, cfg.UI.ShowWorkspaceTree, cfg.UI.ShowRepoNav = false, false, false
 	cfg.UI.WorkspaceWidth, cfg.UI.RepoNavWidth = 322.5, 181
 	cfg.UI.ChangesWidth, cfg.UI.CommitFilesWidth, cfg.UI.HistoryTopPct = 430, 221, 73.5
+	cfg.UI.ChangesUnstagedPct = 61.5
 	if err := Save(path, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -240,6 +242,7 @@ func TestLayoutAndViewPreferencesRoundTrip(t *testing.T) {
 		"show_workspace_tree = false", "show_repo_nav = false",
 		"workspace_width = 322.5", "repo_nav_width = 181",
 		"changes_width = 430", "commit_files_width = 221", "history_top_pct = 73.5",
+		"changes_unstaged_pct = 61.5",
 	} {
 		if !strings.Contains(string(data), line) {
 			t.Errorf("saved config is missing %q", line)
@@ -291,6 +294,9 @@ func TestValidateLayoutAndDiffMode(t *testing.T) {
 		{"workspace_width", func(ui *UIConfig) { ui.WorkspaceWidth = 441 }},
 		{"repo_nav_width", func(ui *UIConfig) { ui.RepoNavWidth = -10 }},
 		{"changes_width", func(ui *UIConfig) { ui.ChangesWidth = 179 }},
+		{"changes_unstaged_pct_low", func(ui *UIConfig) { ui.ChangesUnstagedPct = 19 }},
+		{"changes_unstaged_pct_high", func(ui *UIConfig) { ui.ChangesUnstagedPct = 81 }},
+		{"changes_unstaged_pct_nonfinite", func(ui *UIConfig) { ui.ChangesUnstagedPct = float32(math.NaN()) }},
 		{"commit_files_width", func(ui *UIConfig) { ui.CommitFilesWidth = 481 }},
 		{"history_top_pct", func(ui *UIConfig) { ui.HistoryTopPct = 81 }},
 		{"nonfinite", func(ui *UIConfig) { ui.HistoryTopPct = float32(math.NaN()) }},
@@ -360,4 +366,23 @@ func testHome(t *testing.T) string {
 		t.Setenv("HOME", home)
 	}
 	return home
+}
+
+func TestExternalEditorsAndWhitespaceRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "grove.toml")
+	cfg := Default()
+	cfg.UI.IgnoreWhitespace = true
+	cfg.External = ExternalConfig{Editor: "Antigravity IDE", ExtraEditors: []string{"Visual Studio Code", "Zed"}, GitGUI: "Tower", Terminal: "Ghostty"}
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(path)
+	if err != nil || !got.UI.IgnoreWhitespace || !reflect.DeepEqual(got.External, cfg.External) {
+		t.Fatalf("round trip = %+v, %v", got, err)
+	}
+	clone := got.Clone()
+	clone.External.ExtraEditors[0] = "changed"
+	if got.External.ExtraEditors[0] != "Visual Studio Code" {
+		t.Fatal("cloning config aliases extra editors")
+	}
 }

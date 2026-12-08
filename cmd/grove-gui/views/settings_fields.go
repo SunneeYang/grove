@@ -1,7 +1,6 @@
 package views
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -13,6 +12,7 @@ import (
 
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/config"
+	"grove/internal/core/model"
 )
 
 type settingField struct {
@@ -35,11 +35,11 @@ var groupOrderSetting = listSetting("Group Order", "Drag group headers in the Wo
 var settingsFieldGroups = map[SettingsTab][]settingFieldsGroup{
 	SettingsWorkspace: {
 		{"SCANNING & CONCURRENCY", []settingField{
-			numberSetting("Max Scan Depth", "Maximum directory depth below each workspace root (default 4).", 76, 0, "",
+			numberSetting("Max Scan Depth", "Maximum directory depth below each workspace root (default 4).", 84, 0, "levels",
 				func(c *config.Config) *int { return &c.MaxScanDepth }),
-			numberSetting("Scan Concurrency", "Parallel Git workers during workspace scanning (default 12).", 76, 1, "",
+			numberSetting("Scan Concurrency", "Parallel Git workers during workspace scanning (default 12).", 84, 1, "workers",
 				func(c *config.Config) *int { return &c.ScanConcurrency }),
-			numberSetting("Fetch Concurrency", "Parallel network fetches during batch fetch (default 8).", 76, 1, "",
+			numberSetting("Fetch Concurrency", "Parallel network fetches during batch fetch (default 8).", 84, 1, "workers",
 				func(c *config.Config) *int { return &c.FetchConcurrency }),
 			listSetting("Skip Directories", "Comma-separated directory names skipped during scanning.", "node_modules, Library, Temp, Build, vendor, dist, target",
 				func(c *config.Config) *[]string { return &c.SkipDirs }),
@@ -54,27 +54,29 @@ var settingsFieldGroups = map[SettingsTab][]settingFieldsGroup{
 	},
 	SettingsToolsDiff: {
 		{"EXTERNAL APPLICATIONS", []settingField{
-			textSetting("Default Editor", "Used by Open In primary click and ⇧⌘O.", "Cursor", 180,
+			textSetting("Default Editor", "Used by Open In and ⇧⌘O.", "Custom app name…", 200,
 				func(c *config.Config) *string { return &c.External.Editor }),
-			textSetting("External Git GUI", "Application name or executable path.", "Fork", 180,
+			listSetting("Additional Editors", "Comma-separated application names shown in Open In.", "Custom app names…",
+				func(c *config.Config) *[]string { return &c.External.ExtraEditors }),
+			textSetting("External Git GUI", "Application name used by Open In.", "App name", 112,
 				func(c *config.Config) *string { return &c.External.GitGUI }),
-			textSetting("Terminal", "Terminal app launched by Open In ▸ Terminal.", "Terminal", 180,
+			textSetting("Terminal", "Terminal application used by Open In.", "App name", 112,
 				func(c *config.Config) *string { return &c.External.Terminal }),
 		}},
 		{"LARGE DIFF PROTECTION", []settingField{
-			numberSetting("Large Diff Byte Limit", "Files above this byte limit collapse to preserve 60fps rendering (default 524288).", 104, 1, "bytes",
+			numberSetting("Large Diff Byte Limit", "Files above this byte limit collapse to preserve 60fps rendering (default 524288).", 110, 1, "bytes",
 				func(c *config.Config) *int64 { return &c.Diff.MaxFileBytes }),
-			numberSetting("Large Diff Line Limit", "Diffs exceeding this line count collapse until Force Load (default 5000).", 104, 1, "lines",
+			numberSetting("Large Diff Line Limit", "Diffs exceeding this line count collapse until Force Load (default 5000).", 110, 1, "lines",
 				func(c *config.Config) *int { return &c.Diff.MaxFileLines }),
 		}},
 	},
 	SettingsHealth: {
 		{"HEALTH THRESHOLDS", []settingField{
-			numberSetting("Warn .git Size (MB)", "Flag repositories whose .git/objects exceeds this size (default 2048 MB).", 88, 0, "MB",
+			numberSetting("Warn .git Size (MB)", "Flag repositories whose .git/objects exceeds this size (default 2048 MB).", 96, 0, "MB",
 				func(c *config.Config) *int { return &c.Health.WarnGitMB }),
-			numberSetting("Warn LFS Size (MB)", "Flag repositories whose .git/lfs cache exceeds this size (default 1024 MB).", 88, 0, "MB",
+			numberSetting("Warn LFS Size (MB)", "Flag repositories whose .git/lfs cache exceeds this size (default 1024 MB).", 96, 0, "MB",
 				func(c *config.Config) *int { return &c.Health.WarnLFSmb }),
-			numberSetting("fsmonitor Min Files", "Recommend core.fsmonitor once tracked files reach this count (default 10000).", 88, 0, "files",
+			numberSetting("fsmonitor Min Files", "Recommend core.fsmonitor once tracked files reach this count (default 10000).", 96, 0, "files",
 				func(c *config.Config) *int { return &c.Health.FSMonitorMinFiles }),
 		}},
 		{"AGENT REF CLEANUP", []settingField{
@@ -215,79 +217,203 @@ func (d *settingsDrafts) config(cfg *config.Config, tab SettingsTab) (config.Con
 	return next, nil
 }
 
-func settingsFields(read func() *ViewModel, palette settingsPalette, act Actions, d *settingsDrafts, tab SettingsTab, closeSheet func()) {
+func settingsFieldMatches(query string, tab SettingsTab, group string, field settingField) bool {
+	keywords := ""
+	if group == "EXTERNAL APPLICATIONS" {
+		switch field.label {
+		case "Default Editor", "Additional Editors":
+			keywords = "code cursor zed installed apps"
+		case "External Git GUI":
+			keywords = "fork tower installed apps"
+		case "Terminal":
+			keywords = "ghostty iterm installed apps"
+		}
+	}
+	return settingMatches(query, settingsTitles[tab], group, field.label, field.caption, keywords)
+}
+
+func settingsRootsMatch(query string) bool {
+	return settingMatches(query, "Workspace roots folders directories scan repositories choose")
+}
+
+func settingsRefsMatch(query string) bool {
+	return settingMatches(query, "Health & Maintenance Agent Ref Cleanup Protected Refs Hardcoded Safe List Always Preserved refs/heads refs/remotes refs/tags refs/stash refs/orca refs/archive")
+}
+
+func settingsInspectionMatch(query string) bool {
+	return settingMatches(query, "Health & Maintenance Repository Inspection Active Repository Health Inspect .git LFS worktrees")
+}
+
+func settingsDiffMatches(query, field string) bool {
+	return settingMatches(query, settingsTitles[SettingsToolsDiff], "DIFF DISPLAY", field)
+}
+
+func settingsFields(read func() *ViewModel, palette settingsPalette, act Actions, d *settingsDrafts, tab SettingsTab, closeSheet func(), query string, width func() float32) {
 	busy := func() bool { return read().SettingsSaving }
-	if tab == SettingsWorkspace {
-		settingsGroup(palette, "WORKSPACE ROOTS", func() { settingsRoots(palette, d, busy) })
+	if tab == SettingsWorkspace && settingsRootsMatch(query) {
+		settingsSection(palette, "WORKSPACE ROOTS", "Triggers rescan", func() {
+			ui.Column().Style(settingsCardStyle(palette), s.Padding(16, 18), s.Gap(12)).Children(func() {
+				settingsCaption(palette, "Directories scanned recursively for Git repositories and worktrees.")
+				ui.Show(func() bool { return len(d.roots.Get()) == 0 }, func() {
+					settingsCaption(palette, "No workspace roots configured — choose a folder below.").Style(s.Padding(9), s.BorderWidth(1),
+						s.Radius(theme.RadiusMd), s.BorderColor(func() s.Color { return palette().BorderHairline }))
+				})
+				workspaceRootList(palette, d.roots, busy)
+				pick := settingsPickRoots(act, d.roots, busy)
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
+					workspacePickerButton(palette, "Choose Folder…", BtnSecondary, func() bool { return busy() || act.PickWorkspaceFolders == nil }, pick)
+					workspaceManualPath(palette, d.roots, d.newRoot, "Or type a path (e.g. ~/Projects)…", busy).
+						Style(s.Grow(1), s.Basis(180))
+				})
+			})
+		})
 	}
 	for _, group := range settingsFieldGroups[tab] {
+		if group.title == "EXTERNAL APPLICATIONS" {
+			settingsApplications(read, palette, d, group, busy, query, width)
+			settingsDiffDisplay(read, palette, act, query)
+			continue
+		}
 		var rows []func()
 		for _, field := range group.fields {
+			if !settingsFieldMatches(query, tab, group.title, field) {
+				continue
+			}
 			rows = append(rows, func() { settingsFieldRow(palette, field, d.values[field.label], busy) })
 		}
-		if group.title == "AGENT REF CLEANUP" {
+		if group.title == "AGENT REF CLEANUP" && settingsRefsMatch(query) {
 			rows = append(rows, func() { settingsProtectedRefs(palette) })
 		}
-		settingsGroup(palette, group.title, rows...)
+		hint := ""
+		if group.title == "SCANNING & CONCURRENCY" {
+			hint = "Triggers rescan"
+		}
+		settingsGroup(palette, group.title, hint, rows...)
 	}
-	if tab == SettingsHealth {
-		settingsGroup(palette, "REPOSITORY INSPECTION", func() {
-			settingsRow(palette, "Active Repository Health", func() string {
-				if repo := read().SelectedRepo; repo != nil {
-					return fmt.Sprintf("Inspect .git size, LFS cache, prunable worktrees, and maintenance for '%s'.", repo.Name)
-				}
-				return "Select a repository in the workspace tree to inspect its health."
-			}, func() {
-				actionButton(palette, "Inspect Active Repository Health…", func() ButtonVariant { return BtnSecondary },
+	if tab == SettingsHealth && settingsInspectionMatch(query) {
+		settingsGroup(palette, "REPOSITORY INSPECTION", "", func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(9), s.Wrap(true)).Children(func() {
+				ui.Dynamic(func() {
+					var status model.HealthStatus
+					if repo := read().SelectedRepo; repo != nil {
+						status = repo.HealthStatus
+					}
+					StatusDot(palette(), status)
+				})
+				ui.Column().Style(s.Grow(1), s.Basis(220), s.MinWidth(180), s.Gap(3)).Children(func() {
+					ui.Text(func() string {
+						if repo := read().SelectedRepo; repo != nil {
+							return repo.Name
+						}
+						return "Active Repository Health"
+					}).Style(s.FontWeight(s.Semibold), s.FontSize(func() float32 { return palette().FontBody }),
+						s.TextColor(func() s.Color { return palette().TextPrimary }))
+					settingsCaption(palette, func() string {
+						if read().SelectedRepo == nil {
+							return "Select a repository in the workspace tree to inspect its health."
+						}
+						return "Inspect .git size, LFS cache, prunable worktrees, and maintenance."
+					})
+				})
+				settingsKeycap(palette, "⇧⌘E")
+				actionButton(palette, "Inspect Health…", func() ButtonVariant { return BtnSecondary },
 					func() bool { return read().SelectedRepo == nil || act.OpenHealthModal == nil }, func() {
 						closeSheet()
 						act.OpenHealthModal()
-					})
-				settingsKeycap(palette, "⇧⌘E")
+					}).Style(s.Height(32))
 			})
 		})
 	}
 }
 
-func settingsRoots(palette settingsPalette, d *settingsDrafts, busy func() bool) {
-	settingsCaption(palette, "Directories scanned recursively for Git repositories. Click Save & Rescan to apply.")
-	ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-		ui.DynamicOn(func() string { return strings.Join(d.roots.Get(), "\x00") }, func(_ string) {
-			roots := d.roots.Get()
-			if len(roots) == 0 {
-				settingsCaption(palette, "No roots configured — add a directory below.")
-			}
-			for i, root := range roots {
-				ui.Row().Style(s.Width(s.Fill), s.Radius(5), s.BorderWidth(1), s.Padding(4, 6, 4, 8), s.Gap(6), s.Align(s.Center),
-					s.Background(func() s.Color { return palette().BgElevated }),
-					s.BorderColor(func() s.Color { return palette().BorderHairline })).Children(func() {
-					ui.Text(root).Tooltip(root).Style(s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.SingleLine(true), s.Ellipsis("…"),
-						palette.style(func(p theme.Palette) s.Attr { return s.Of(s.FontSize(p.FontCaption), s.TextColor(p.TextPrimary)) }))
-					settingsMiniAction(palette, "✕", "Remove root", true, func() {
-						if !busy() {
-							d.roots.Set(slices.Delete(slices.Clone(roots), i, i+1))
+func settingsApplications(read func() *ViewModel, palette settingsPalette, d *settingsDrafts, group settingFieldsGroup, busy func() bool, query string, width func() float32) {
+	var rows, tools []func()
+	apps := ui.Untrack(read).InstalledApps
+	for _, field := range group.fields {
+		if !settingsFieldMatches(query, SettingsToolsDiff, group.title, field) {
+			continue
+		}
+		label, values, hint := field.label, apps.Editors, ""
+		compact := false
+		switch label {
+		case "Default Editor":
+			hint = "Primary"
+		case "Additional Editors":
+			hint = "Multi-select"
+		case "Terminal":
+			values, compact = apps.Terminals, true
+		case "External Git GUI":
+			values, compact = apps.GitGUIs, true
+		}
+		row := func() {
+			value := d.values[label]
+			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(6)).Children(func() {
+					minimum := float32(180)
+					if compact {
+						minimum = 110
+					}
+					ui.Column().Style(s.Grow(1), s.MinWidth(minimum), s.Gap(2)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(7), s.Wrap(true)).Children(func() {
+							ui.Text(label).Style(s.FontWeight(s.Medium), s.FontSize(func() float32 { return palette().FontBody }),
+								s.TextColor(func() s.Color { return palette().TextPrimary }))
+							if hint != "" {
+								settingsUnit(palette, hint)
+							}
+						})
+						if !compact {
+							settingsCaption(palette, field.caption)
 						}
-					}).Disabled(busy)
+					})
+					inputWidth := float32(200)
+					if compact {
+						inputWidth = 112
+					}
+					ui.TextInput(value).Placeholder(field.placeholder).Label(label).Disabled(busy).
+						Style(settingsInputStyle(palette, false), s.Width(inputWidth), s.Height(30))
 				})
-			}
-		})
-	})
-	add := func() {
-		root := strings.TrimSpace(d.newRoot.Get())
-		if root == "" || busy() {
-			return
+				settingsAppChips(palette, values, value, busy, label == "Additional Editors")
+			})
 		}
-		if !slices.Contains(d.roots.Get(), root) {
-			d.roots.Set(append(slices.Clone(d.roots.Get()), root))
+		if compact {
+			tools = append(tools, row)
+		} else {
+			rows = append(rows, row)
 		}
-		d.newRoot.Set("")
 	}
-	ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
-		input := ui.TextInput(d.newRoot).Placeholder("~/Documents/work").OnSubmit(add)
-		input.Label("Add workspace root").Disabled(busy).Style(s.Grow(1), s.MinWidth(0), settingsInputStyle(palette, true))
-		actionButton(palette, "Add", func() ButtonVariant { return BtnSecondary },
-			func() bool { return strings.TrimSpace(d.newRoot.Get()) == "" || busy() }, add)
-	})
+	if len(tools) > 0 {
+		slices.Reverse(tools)
+		rows = append(rows, func() {
+			settingsTwoColumns(palette, func() bool { return width() >= 620 && palette().UISize < 16 }, true, tools...)
+		})
+	}
+	settingsGroup(palette, group.title, "", rows...)
+}
+
+func settingsDiffDisplay(read func() *ViewModel, palette settingsPalette, act Actions, query string) {
+	var rows []func()
+	if settingsDiffMatches(query, "Diff Layout show side-by-side unified") {
+		rows = append(rows, func() { settingsDiffLayout(read, palette, act, "Diff Layout") })
+	}
+	if settingsDiffMatches(query, "Ignore Whitespace suppress whitespace-only changes") {
+		rows = append(rows, func() {
+			settingsRow(palette, "Ignore Whitespace", func() string { return "Suppress whitespace-only changes in diff views (-w)." }, func() {
+				selected := func() bool { return read().IgnoreWhitespace }
+				ui.ButtonBase().Label("Ignore Whitespace").AccessSelected(selected).Disabled(act.ToggleIgnoreWhitespace == nil).
+					OnClick(func() { safeCall(act.ToggleIgnoreWhitespace) }).
+					Style(s.Width(38), s.Height(22), s.Padding(1), s.Align(s.Center), s.Radius(11), s.BorderWidth(1),
+						s.Cursor(s.CursorPointer), palette.style(func(p theme.Palette) s.Attr {
+							if selected() {
+								return s.Of(s.Justify(s.End), s.Background(p.AccentFill), s.BorderColor(p.AccentFill))
+							}
+							return s.Of(s.Justify(s.Start), s.Background(p.BgControl), s.BorderColor(p.BorderStrong))
+						})).Children(func() {
+					ui.Box().Style(s.Width(18), s.Height(18), s.Radius(9), s.Background(func() s.Color { return palette().TextInverse }), s.Shadow(cardShadow))
+				})
+			})
+		})
+	}
+	settingsGroup(palette, "DIFF DISPLAY", "Applies immediately", rows...)
 }
 
 func settingsFieldRow(palette settingsPalette, field settingField, value *ui.Signal[string], busy func() bool) {
@@ -300,8 +426,7 @@ func settingsFieldRow(palette settingsPalette, field settingField, value *ui.Sig
 			input.Style(s.Width(field.width), s.NoShrink(true))
 		}
 		if field.suffix != nil {
-			settingsCaption(palette, func() string { return field.suffix(value.Get()) }).
-				Style(s.NoShrink(true), s.SingleLine(true), s.Font(theme.FontMono))
+			settingsUnit(palette, func() string { return field.suffix(value.Get()) })
 		}
 	}
 	caption := func() string { return field.caption }
@@ -312,13 +437,19 @@ func settingsFieldRow(palette settingsPalette, field settingField, value *ui.Sig
 	ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 		settingsLabel(palette, field.label, caption)
 		control()
+		if field.label == "Worktree Path Template" {
+			ui.Row().Style(s.Gap(6)).Children(func() {
+				settingsUnit(palette, "{repo}")
+				settingsUnit(palette, "{branch}")
+			})
+		}
 	})
 }
 
 func settingsInputStyle(palette settingsPalette, mono bool) s.Attr {
 	return palette.style(func(p theme.Palette) s.Attr {
 		typography := s.FontSize(p.FontBodySm)
-		height := max(26, p.SearchHeight+2)
+		height := settingsControlHeight(p)
 		if mono {
 			typography = s.Of(s.Font(theme.FontMono), s.FontSize(p.FontMono), s.FontFeatures("tnum"))
 			height = max(height, p.FontMono+10)
@@ -329,60 +460,170 @@ func settingsInputStyle(palette settingsPalette, mono bool) s.Attr {
 }
 
 func settingsProtectedRefs(palette settingsPalette) {
-	ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(4), s.BorderWidth(1), s.Radius(theme.RadiusMd),
-		s.Background(func() s.Color { return palette().BgPane }),
+	ui.Column().Style(s.Width(s.Fill), s.Padding(12, 14), s.Gap(8), s.BorderWidth(1), s.Radius(theme.RadiusMd),
+		s.Background(func() s.Color { return palette().BgElevated }),
 		s.BorderColor(func() s.Color { return palette().BorderHairline })).Children(func() {
-		settingsCaption(palette, "Protected Refs (Hardcoded Safe List)").Style(s.FontWeight(s.Semibold),
-			s.TextColor(func() s.Color { return palette().TextPrimary }))
-		settingsCaption(palette, "Always preserved by Grove maintenance and never pruned:")
-		settingsCaption(palette, "refs/heads/*, refs/remotes/*, refs/tags/*, refs/stash, refs/orca/*, refs/archive/*").
-			Style(s.Font(theme.FontMono), s.TextColor(func() s.Color { return palette().TextSecondary }))
+		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
+			ui.Dynamic(func() { StatusDot(palette(), model.HealthOK) })
+			ui.Text("Protected Refs (Hardcoded Safe List)").Style(s.FontWeight(s.Semibold),
+				s.FontSize(func() float32 { return palette().FontBodySm }), s.TextColor(func() s.Color { return palette().TextPrimary }))
+			ui.Dynamic(func() { p := palette(); Badge(p, "Always Preserved", p.HealthOK, p.HealthOK.Alpha(.12)) })
+		})
+		ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
+			for _, ref := range []string{"refs/heads/*", "refs/remotes/*", "refs/tags/*", "refs/stash", "refs/orca/*", "refs/archive/*"} {
+				settingsUnit(palette, ref)
+			}
+		})
 	})
+}
+
+func (d *settingsDrafts) needsRescan(cfg *config.Config, tab SettingsTab) bool {
+	if tab != SettingsWorkspace {
+		return false
+	}
+	if !slices.Equal(d.roots.Get(), cfg.Roots) {
+		return true
+	}
+	for _, group := range settingsFieldGroups[tab] {
+		for _, field := range group.fields {
+			scans := group.title == "SCANNING & CONCURRENCY" && field.label != "Fetch Concurrency" || field.label == "Hidden Repositories"
+			if scans && d.values[field.label].Get() != field.value(cfg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (d *settingsDrafts) save(read func() *ViewModel, act Actions, tab SettingsTab) {
+	cfg := settingsConfig(read)
+	if act.SaveConfig == nil || read().SettingsSaving || !d.dirty(cfg, tab) && d.errors[tab].Peek() == "" {
+		return
+	}
+	errText := d.errors[tab]
+	next, err := d.config(cfg, tab)
+	errText.Set("")
+	if err == nil {
+		d.savingTab = tab
+		err = act.SaveConfig(next, tab, d.needsRescan(cfg, tab))
+	}
+	if err != nil {
+		d.savingTab = SettingsAppearance
+		errText.Set(err.Error())
+	}
+}
+
+func settingsErrorStrip(palette settingsPalette, message func() string) {
+	settingsCaption(palette, message).Style(s.Width(s.Fill), s.Padding(8, 10), s.NoShrink(true), s.Radius(theme.RadiusMd),
+		s.Background(func() s.Color { return palette().DangerBg }), s.TextColor(func() s.Color { return palette().Danger }))
 }
 
 func settingsFooter(read func() *ViewModel, palette settingsPalette, act Actions, d *settingsDrafts, tab SettingsTab) {
 	errorText := d.errors[tab]
+	busy := func() bool { return read().SettingsSaving }
 	dirty := func() bool { return d.dirty(settingsConfig(read), tab) }
-	disabled := func() bool {
-		vm := read()
-		return act.SaveConfig == nil || vm.SettingsSaving || vm.Scanning || !dirty()
-	}
-	save := func(rescan bool) {
-		next, err := d.config(settingsConfig(read), tab)
-		errorText.Set("")
-		if err == nil {
-			d.savingTab = tab
-			err = act.SaveConfig(next, tab, rescan)
-		}
-		if err != nil {
-			d.savingTab = SettingsAppearance
-			errorText.Set(err.Error())
-		}
-	}
-	settingsHairline(palette)
-	ui.Show(func() bool { return errorText.Get() != "" }, func() {
-		settingsCaption(palette, errorText).Style(s.Width(s.Fill), s.Padding(6, 16), s.NoShrink(true),
-			s.Background(func() s.Color { return palette().DangerBg }), s.TextColor(func() s.Color { return palette().Danger }))
-	})
-	ui.Row().Style(s.Width(s.Fill), s.Padding(10, 16, 10, 20), s.Gap(8), s.Align(s.Center), s.NoShrink(true),
-		s.Background(func() s.Color { return palette().BgPane })).Children(func() {
-		settingsCaption(palette, func() string { return settingsDisplayPath(read().ConfigPath) }).
-			Tooltip(func() string { return cmp.Or(read().ConfigPath, settingsDefaultPath) }).
-			Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"), s.Font(theme.FontMono))
-		ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-			ui.Show(dirty, func() {
-				actionButton(palette, "Revert", func() ButtonVariant { return BtnGhost },
-					func() bool { return read().SettingsSaving }, func() { d.reset(settingsConfig(read), tab) })
+	rescan := func() bool { return d.needsRescan(settingsConfig(read), tab) }
+	ui.Show(func() bool { return dirty() || busy() || errorText.Get() != "" }, func() {
+		ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(10, 24, 16, 24), s.Gap(6)).Children(func() {
+			ui.Show(func() bool { return errorText.Get() != "" }, func() { settingsErrorStrip(palette, errorText.Get) })
+			ui.Row().Style(s.Width(s.Fill), s.Padding(10, 14), s.Gap(8), s.Align(s.Center), s.NoShrink(true),
+				s.BorderWidth(1), s.Radius(theme.RadiusLg), s.Shadow(cardShadow),
+				s.BorderColor(func() s.Color { return palette().BorderStrong }),
+				s.Background(func() s.Color { return palette().BgElevated })).Children(func() {
+				ui.DynamicOn(busy, func(saving bool) {
+					if saving {
+						ui.Spinner().Style(s.Width(14), s.Height(14))
+					} else {
+						ui.Box().Style(s.Width(6), s.Height(6), s.NoShrink(true), s.Radius(3), s.Background(func() s.Color {
+							if rescan() {
+								return palette().Modified
+							}
+							return palette().Accent
+						}))
+					}
+					settingsCaption(palette, func() string {
+						switch {
+						case saving:
+							return "Saving changes…"
+						case rescan():
+							return "Unsaved changes · will rescan workspace"
+						default:
+							return "Unsaved changes"
+						}
+					}).Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
+				})
+				actionButton(palette, "Discard", func() ButtonVariant { return BtnGhost }, busy, func() { d.reset(settingsConfig(read), tab) }).
+					Style(s.Height(32))
+				ui.DynamicOn(rescan, func(scan bool) {
+					label := "Save Changes"
+					if scan {
+						label = "Save & Rescan"
+					}
+					actionButton(palette, label, func() ButtonVariant { return BtnPrimary }, func() bool { return busy() || act.SaveConfig == nil },
+						func() { d.save(read, act, tab) }).Style(s.Height(32), s.Padding(0, 13))
+				})
 			})
-			if tab != SettingsWorkspace {
-				actionButton(palette, "Save", func() ButtonVariant { return BtnSecondary }, disabled, func() { save(false) })
-			}
-			actionButton(palette, "Save & Rescan", func() ButtonVariant {
-				if dirty() {
-					return BtnPrimary
-				}
-				return BtnSecondary
-			}, disabled, func() { save(true) })
 		})
+	})
+}
+
+func settingsAppChips(palette settingsPalette, apps []string, value *ui.Signal[string], busy func() bool, multiple bool) {
+	if len(apps) == 0 {
+		return
+	}
+	selected := func(name string) bool {
+		for item := range strings.SplitSeq(value.Get(), ",") {
+			if strings.EqualFold(strings.TrimSpace(item), name) {
+				return true
+			}
+		}
+		return false
+	}
+	ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true)).Children(func() {
+		for _, name := range apps {
+			active := func() bool {
+				if multiple {
+					return selected(name)
+				}
+				return strings.EqualFold(strings.TrimSpace(value.Get()), name)
+			}
+			styledActionButton(palette, func() ButtonVariant { return BtnSecondary }, busy, func() {
+				if !multiple {
+					value.Set(name)
+					return
+				}
+				var items []string
+				on := active()
+				for item := range strings.SplitSeq(value.Get(), ",") {
+					if item = strings.TrimSpace(item); item != "" && !strings.EqualFold(item, name) {
+						items = append(items, item)
+					}
+				}
+				if !on {
+					items = append(items, name)
+				}
+				value.Set(strings.Join(items, ", "))
+			}).Label(name).AccessSelected(active).Style(s.Padding(0, 11), s.Gap(7), palette.style(func(p theme.Palette) s.Attr {
+				bg, fg, border, weight := p.BgElevated, p.TextSecondary, p.BorderHairline, s.Medium
+				if active() {
+					bg, fg, border, weight = p.AccentSubtle, p.TextPrimary, p.Accent.Alpha(.55), s.Semibold
+				}
+				return s.Of(s.Height(settingsControlHeight(p)), s.Background(bg), s.TextColor(fg), s.BorderColor(border), s.FontWeight(weight),
+					s.Hover(s.Background(p.BgHover), s.BorderColor(p.BorderStrong)))
+			})).Children(func() {
+				ui.Dynamic(func() {
+					p := palette()
+					switch {
+					case active():
+						vecCheck(p.Accent)
+					case multiple:
+						ui.Text("+").Style(s.TextColor(p.TextMuted))
+					default:
+						ui.Box().Style(s.Width(7), s.Height(7), s.Radius(3.5), s.Background(p.TextMuted))
+					}
+				})
+				ui.Text(name).Style(s.SingleLine(true), s.FontSize(func() float32 { return min(palette().FontBodySm, 15) }))
+			})
+		}
 	})
 }

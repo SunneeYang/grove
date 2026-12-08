@@ -73,7 +73,7 @@ func HealthModal(p theme.Palette, vm ViewModel, act Actions) {
 					s.SingleLine(true),
 					s.Ellipsis("…"),
 				)
-				MiniAction(p, "×", "Close health modal", false, act.CloseHealthModal)
+				MiniAction(p, "", "Close health modal", false, act.CloseHealthModal, vecClose)
 			})
 			HairlineH(p)
 

@@ -18,10 +18,11 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 	query := splits.refQuery
 	draggingRef, dragOverRef := ui.NewSignal(""), ui.NewSignal("")
 	ui.Column().Style(append(paneStyle, s.Background(func() s.Color { return palette().BgPane }), s.Overflow(s.Clip))...).Children(func() {
+		splitTitlebar(palette, func(p theme.Palette) s.Color { return p.BgPane }, !visible[0], func() {
+			ui.Dynamic(func() { repoNavigatorHeader(palette(), read, act, splits, visible[0]) })
+		})
 		ui.Dynamic(func() {
 			p := palette()
-			repoNavigatorHeader(p, read, act)
-			HairlineH(p)
 			explorerNavigation(p, read(), act)
 			HairlineH(p).Style(s.Margin(4, 8))
 		})
@@ -70,7 +71,7 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 	})
 }
 
-func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions) {
+func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, splits *SplitState, workspaceVisible bool) {
 	vm := read()
 	title, tip, titleColor := "No repository", "", p.TextMuted
 	if repo := vm.SelectedRepo; repo != nil {
@@ -79,53 +80,49 @@ func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions) {
 			tip = repo.Group + " / " + title
 		}
 	}
-	ui.Row().Style(s.Width(s.Fill), s.Height(max(28, min(p.SearchHeight+4, 34))), s.Padding(0, 8), s.Gap(4),
-		s.Align(s.Center), s.NoShrink(true)).Children(func() {
-		ui.Text(title).Tooltip(tip).Style(s.Grow(1), s.MinWidth(0), s.FontSize(min(p.FontBodySm, 14)), s.FontWeight(s.Semibold),
-			s.TextColor(titleColor), s.SingleLine(true), s.Ellipsis("…"))
-		if vm.LFSStatus.Enabled {
-			repoLFSPill(p, vm.LFSStatus.PointerCount, act)
-		}
-		cfg := vm.GitFlow
-		pillFont, flowPadding := min(p.FontCaption, 13), float32(6)
-		if vm.LFSStatus.Enabled {
-			pillFont, flowPadding = min(pillFont, 11), 4
-		}
-		fg, bg, border := p.TextSecondary, s.Transparent, s.Transparent
-		if cfg.Initialized {
-			bg, border = p.BgControl, p.BorderHairline
-			if _, _, ok := matchGitFlowBranch(cfg, checkedOutBranch(*vm)); ok {
-				fg, bg = p.Accent, p.AccentSubtle
-			}
-		}
-		ui.ButtonBase().Label("Flow ▾").Disabled(vm.SelectedWorktreePath == "").
-			Style(s.Height(22), s.Padding(0, flowPadding), s.Gap(3), s.Align(s.Center), s.Radius(5), s.NoShrink(true),
-				s.Background(bg), s.BorderWidth(1), s.BorderColor(border), s.Hover(s.Background(p.BgHover)), s.Cursor(s.CursorPointer)).
-			PopoverMenuButton(func(menu *ui.Menu) { repoFlowMenu(menu, read(), act) }, toolbarMenu(p)).
-			Children(func() {
-				if cfg.Initialized {
-					ui.Box().Style(s.Width(5), s.Height(5), s.NoShrink(true), s.Radius(3), s.Background(p.Accent))
-				}
-				ui.Text("Flow ▾").Style(s.FontSize(pillFont), s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true))
-			})
-	})
+	if !workspaceVisible {
+		railToggle(p, splits.Col1Visible, false, workspaceToggleLabel)
+	}
+	railToggle(p, splits.Col2Visible, true, repoNavToggleLabel)
+	ui.Text(title).Tooltip(tip).Style(s.Grow(1), s.MinWidth(0), s.FontSize(min(p.FontBodySm, 14)), s.FontWeight(s.Semibold),
+		s.TextColor(titleColor), s.SingleLine(true), s.Ellipsis("…"))
+	if vm.LFSStatus.Enabled {
+		repoLFSPill(p, vm.LFSStatus.PointerCount, act)
+	}
+	cfg := vm.GitFlow
+	pillFont, flowPadding := min(p.FontCaption, 13), float32(6)
+	if vm.LFSStatus.Enabled {
+		pillFont, flowPadding = min(pillFont, 11), 4
+	}
+	fg := p.TextSecondary
+	if _, _, ok := matchGitFlowBranch(cfg, checkedOutBranch(*vm)); cfg.Initialized && ok {
+		fg = p.Accent
+	}
+	ui.ButtonBase().Label("Flow ▾").Disabled(vm.SelectedWorktreePath == "").
+		Style(s.Height(22), s.Padding(0, flowPadding), s.Gap(3), s.Align(s.Center), s.Radius(5), s.NoShrink(true),
+			s.Hover(s.Background(p.BgHover)), s.Cursor(s.CursorPointer)).
+		PopoverMenuButton(func(menu *ui.Menu) { repoFlowMenu(menu, read(), act) }, toolbarMenu(p)).
+		Children(func() {
+			ui.Text("Flow").Style(s.FontSize(pillFont), s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true))
+			vecChevron(true, fg)
+		})
 }
 
 func repoLFSPill(p theme.Palette, count int, act Actions) {
-	fg, bg, border := p.Accent, p.AccentSubtle, p.Accent.Alpha(.28)
+	fg := p.TextSecondary
 	tip := "Git LFS active — click to manage tracked patterns & files"
 	if count > 0 {
-		fg, bg, border = p.TextPrimary, p.HealthWarn.Alpha(.12), p.HealthWarn.Alpha(.32)
+		fg = p.TextPrimary
 		tip = fmt.Sprintf("Git LFS — %d undownloaded pointer(s) · Click to pull or manage", count)
 	}
 	ui.ButtonBase().Label("LFS").Tooltip(tip).Disabled(act.OpenLFSModal == nil).OnClick(func() { safeCall(act.OpenLFSModal) }).
 		Style(s.Height(22), s.MaxWidth(62), s.Padding(0, 3), s.Gap(2), s.Align(s.Center), s.Radius(5), s.NoShrink(true), s.Cursor(s.CursorPointer),
-			s.Background(bg), s.BorderWidth(1), s.BorderColor(border), s.Hover(s.Background(p.BgHover)),
+			s.Hover(s.Background(p.BgHover)),
 			s.Font(theme.FontMono), s.FontSize(min(p.FontCaption, 11)), s.FontFeatures("tnum")).
 		Children(func() {
 			ui.Text("LFS").Style(s.TextColor(fg), s.NoShrink(true))
 			if count > 0 {
-				ui.Text(fmt.Sprintf("○%d", count)).Style(s.TextColor(p.HealthWarn), s.FontWeight(s.Semibold),
+				ui.Text(fmt.Sprint(count)).Style(s.TextColor(p.HealthWarn), s.FontWeight(s.Semibold),
 					s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
 			}
 		})
@@ -174,11 +171,12 @@ func flowFinishMenuItem(menu *ui.Menu, cfg model.GitFlowConfig, branch model.Bra
 
 func explorerNavigation(p theme.Palette, vm *ViewModel, act Actions) {
 	for _, item := range []struct {
-		tab          MiddleTab
-		label, glyph string
+		tab   MiddleTab
+		label string
+		icon  vectorIcon
 	}{
-		{TabChanges, "Local Changes", "≡"},
-		{TabHistory, "All Commits", "●"},
+		{TabChanges, "Local Changes", vecLocalChanges},
+		{TabHistory, "All Commits", vecAllCommits},
 	} {
 		active := item.tab == vm.MiddleTab && vm.SelectedStash == nil
 		bg, fg, weight := s.Transparent, p.TextSecondary, s.Medium
@@ -194,11 +192,11 @@ func explorerNavigation(p theme.Palette, vm *ViewModel, act Actions) {
 		}).Style(s.Height(p.FileRowHeight), s.NoShrink(true), s.Margin(0, 4), s.Padding(0, 8), s.Radius(5), s.Gap(6),
 			s.Align(s.Center), s.Background(bg), s.Cursor(s.CursorPointer), s.Hover(s.Background(hover))).
 			Children(func() {
+				color := p.TextMuted
 				if active {
-					ui.Box().HitTest(func(float32, float32, ui.Rect) bool { return false }).
-						Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Bottom(0), s.Width(2), s.Background(p.Accent))
+					color = p.Accent
 				}
-				ui.Text(item.glyph).Style(s.Width(12), s.NoShrink(true), s.TextAlign(s.Center), s.FontSize(p.FontBodySm), s.TextColor(p.TextMuted))
+				item.icon(color)
 				ui.Text(item.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(weight), s.TextColor(fg),
 					s.SingleLine(true), s.Ellipsis("…"))
 				if item.tab == TabChanges && len(vm.Changes) > 0 {
@@ -311,7 +309,7 @@ func explorerSection(p theme.Palette, row explorerEntry, read func() *ViewModel,
 		trigger.ContextMenu(func(menu *ui.Menu) { explorerTagsMenu(menu, read(), act) })
 	}
 	trigger.Children(func() {
-		disclosureText(p, row.open)
+		vecChevron(row.open, p.TextMuted)
 		refGlyph(p, row.glyph, p.TextMuted)
 		ui.Text(row.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
 			s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))

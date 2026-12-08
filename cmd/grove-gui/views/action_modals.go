@@ -189,7 +189,7 @@ func actionHeader(p theme.Palette, title, context string, closeDialog func()) {
 			if context != "" {
 				Badge(p, context, p.Accent, p.AccentSubtle, s.MaxWidth(136), s.Ellipsis("…")).Tooltip(context)
 			}
-			MiniAction(p, "×", "Close", false, closeDialog)
+			MiniAction(p, "", "Close", false, closeDialog, vecClose)
 		})
 }
 
@@ -215,6 +215,80 @@ func actionFooter(p theme.Palette, closeDialog func(), confirm func()) {
 				ui.Dynamic(confirm)
 			}
 		})
+}
+
+func ErrorDetailModal(palette func() theme.Palette, toast *ToastMessage, open *ui.Signal[bool]) {
+	text := toastCopyText(toast)
+	ctx := ui.Current()
+	operationReportModal(palette, open, "Error Details", func() { ctx.WriteClipboard(text) }, func(p theme.Palette, _ func()) {
+		ui.Text(text).Selectable().Style(s.Width(s.Fill), s.BreakAll(true), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta), s.TextColor(p.TextPrimary))
+	})
+}
+
+func BatchReportModal(palette func() theme.Palette, result *model.BatchResult, open *ui.Signal[bool], selectRepo func(string)) {
+	operationReportModal(palette, open, "Batch Report", nil, func(p theme.Palette, closeDialog func()) {
+		for _, item := range result.Items {
+			if item.Error == "" && !item.Skipped {
+				continue
+			}
+			name := cmp.Or(item.RepoName, filepath.Base(item.RepoPath))
+			status, reason, color := "Failed", item.Error, p.Danger
+			if item.Skipped {
+				status, reason, color = "Skipped", item.Output, p.HealthWarn
+			}
+			jump := selectRepo != nil && item.RepoPath != ""
+			var row ui.Element
+			if jump {
+				row = ui.ButtonBase().Label("Open repository "+name).Tooltip(item.RepoPath).OnClick(func() {
+					selectRepo(item.RepoPath)
+					closeDialog()
+				}).Style(s.Direction(s.Vertical), s.Align(s.Start), s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgHover)))
+			} else {
+				row = ui.Column()
+			}
+			row.Style(s.Width(s.Fill), s.Gap(5), s.Padding(8, 10), s.Radius(theme.RadiusMd),
+				s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+					Badge(p, status, color, color.Alpha(.12))
+					fg := p.TextPrimary
+					if jump {
+						fg = p.Accent
+					}
+					ui.Text(name).Style(s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
+						s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"))
+					if jump {
+						vecRight(fg)
+					}
+				})
+				ui.Text(reason).Style(s.Width(s.Fill), s.BreakAll(true), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta), s.TextColor(p.TextSecondary))
+			})
+		}
+	})
+}
+
+func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], title string, copyText func(), content func(theme.Palette, func())) {
+	size := ui.Current().Size()
+	closeDialog := func() { open.Set(false) }
+	ui.DialogBase(open, func(backdrop, panel ui.Element) {
+		backdrop.Style(s.Padding(24), s.Background(func() s.Color { return palette().Backdrop }))
+		panel.Label(title).Style(s.Width(620), s.MaxWidth(s.Fill),
+			s.MaxHeight(func() s.Length { return s.Px(size.Get().Height - 48) }),
+			s.Background(func() s.Color { return palette().BgElevated }), s.Radius(12), s.BorderWidth(1),
+			s.BorderColor(func() s.Color { return palette().BorderStrong }), s.Shadow(modalShadow), s.Overflow(s.Clip))
+		ui.DynamicOn(palette, func(p theme.Palette) {
+			actionHeader(p, title, "", closeDialog)
+			ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(8)).Children(func() { content(p, closeDialog) })
+			})
+			ui.Row().Style(s.Width(s.Fill), s.Padding(10, 16), s.Gap(8), s.Justify(s.End), s.NoShrink(true),
+				s.Background(p.BgPane), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline)).Children(func() {
+				if copyText != nil {
+					ActionButton(p, "Copy", BtnSecondary, false, copyText)
+				}
+				ActionButton(p, "Close", BtnSecondary, false, closeDialog)
+			})
+		})
+	})
 }
 
 func BranchDropModal(p theme.Palette, read func() *ViewModel, d ActionDialog, noFF *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {

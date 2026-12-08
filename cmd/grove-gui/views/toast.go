@@ -1,85 +1,100 @@
 package views
 
 import (
+	"strings"
+
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/core/model"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-// ToastOverlay renders a subtle bottom-right floating notification pill with a
-// semantic accent dot and dismiss button.
-func ToastOverlay(p theme.Palette, toast *ToastMessage, onDismiss func()) {
-	if toast == nil {
-		return
+func notificationOverlays(read func() *ViewModel, palette func() theme.Palette, act Actions) {
+	type notification struct {
+		toast *ToastMessage
+		batch *model.BatchResult
 	}
+	selected := ui.NewSignal(notification{})
+	ui.Dynamic(func() {
+		vm := read()
+		if toast := vm.Toast; toast != nil {
+			ToastOverlay(palette(), toast, act.DismissToast, func() { selected.Set(notification{toast, vm.LastBatch}) })
+		}
+	})
+	ui.DynamicOn(selected.Get, func(n notification) {
+		if n.toast == nil {
+			return
+		}
+		open := ui.NewSignal(true)
+		ui.Watch(open.Get, func(active, _ bool) {
+			if !active {
+				selected.Set(notification{})
+			}
+		})
+		if n.toast.BatchReport && n.batch != nil {
+			BatchReportModal(palette, n.batch, open, act.SelectRepo)
+		} else {
+			ErrorDetailModal(palette, n.toast, open)
+		}
+	})
+}
 
-	dotCol := p.Accent
+// ToastOverlay renders compact notices and persistent, actionable reports.
+func ToastOverlay(p theme.Palette, toast *ToastMessage, onDismiss, onOpen func()) {
+	dotColor := p.Accent
 	switch toast.Kind {
 	case ToastSuccess:
-		dotCol = p.HealthOK
+		dotColor = p.HealthOK
 	case ToastWarn:
-		dotCol = p.HealthWarn
+		dotColor = p.HealthWarn
 	case ToastError:
-		dotCol = p.Danger
+		dotColor = p.Danger
 	}
-	border := p.BorderStrong
-	if !p.Dark {
+	card := toast.Kind == ToastError || toast.Detail != "" || toast.BatchReport
+	background, foreground, border := p.ToastBg, p.ToastText, p.BorderStrong
+	if card {
+		background, foreground = p.BgElevated, p.TextPrimary
+		if !toast.BatchReport {
+			dotColor = p.Danger
+		}
+	} else if !p.Dark {
 		border = s.RGBA(255, 255, 255, 0.14)
 	}
-
+	ctx := ui.Current()
 	ui.Overlay(func() {
-		ui.Row().Style(
-			s.Position(s.Absolute),
-			s.Right(16),
-			s.Bottom(16),
-			s.MaxWidth(420),
-			s.Padding(8, 12),
-			s.Gap(8),
-			s.Align(s.Center),
-			s.Radius(theme.RadiusLg),
-			s.Background(p.ToastBg),
-			s.BorderWidth(1),
-			s.BorderColor(border),
-			s.Shadow(toastShadow),
-		).Children(func() {
-			ui.Box().Style(
-				s.Width(7),
-				s.Height(7),
-				s.Radius(3.5),
-				s.Background(dotCol),
-				s.NoShrink(true),
-			)
-			ui.Text(toast.Text).Style(
-				s.FontSize(p.FontBodySm),
-				s.FontWeight(s.Medium),
-				s.TextColor(p.ToastText),
-				s.MaxWidth(340),
-			)
-			btn := ui.ButtonBase().
-				Label("Dismiss").
-				Tooltip("Dismiss notification").
-				Style(
-					s.Height(20),
-					s.Padding(0, 6),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.Radius(theme.RadiusSm),
-					s.Cursor(s.CursorPointer),
-					s.NoShrink(true),
-					s.Hover(s.Background(s.RGBA(255, 255, 255, 0.12))),
-				)
-			if onDismiss != nil {
-				btn = btn.OnClick(onDismiss)
-			}
-			btn.Children(func() {
-				ui.Text("×").Style(
-					s.FontSize(p.FontBody),
-					s.FontWeight(s.Semibold),
-					s.TextColor(p.ToastText),
-					s.SingleLine(true),
-				)
+		ui.Column().Style(s.Position(s.Absolute), s.Right(16), s.Bottom(16), s.MaxWidth(480),
+			s.Padding(8, 12), s.Gap(6), s.Radius(theme.RadiusLg), s.Background(background),
+			s.BorderWidth(1), s.BorderColor(border), s.Shadow(toastShadow)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0)).Children(func() {
+				ui.Box().Style(s.Width(7), s.Height(7), s.Radius(3.5), s.Background(dotColor), s.NoShrink(true))
+				ui.Text(toast.Text).Tooltip(toast.Text).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm),
+					s.FontWeight(s.Medium), s.TextColor(foreground), s.SingleLine(true), s.Ellipsis("…"))
+				toolbarButton(p, "", vecClose, foreground, false, onDismiss).
+					Style(s.Width(22), s.Height(22), s.Padding(0), s.Radius(theme.RadiusSm)).
+					Label("Dismiss").Tooltip("Dismiss notification")
 			})
+			if preview := strings.SplitN(strings.TrimSpace(toast.Detail), "\n", 2)[0]; preview != "" {
+				ui.Text(preview).Style(s.Margin(0, 0, 0, 15), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta),
+					s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"))
+			}
+			if card {
+				ui.Row().Style(s.Justify(s.End), s.Gap(6)).Children(func() {
+					if toast.BatchReport {
+						ActionButton(p, "View Report", BtnSecondary, false, onOpen)
+					} else {
+						ActionButton(p, "Details", BtnSecondary, false, onOpen)
+						ActionButton(p, "Copy", BtnSecondary, false, func() { ctx.WriteClipboard(toastCopyText(toast)) })
+					}
+				})
+			}
 		})
 	})
+}
+
+func toastCopyText(toast *ToastMessage) string {
+	if toast.Detail == "" {
+		return toast.Text
+	}
+	return toast.Text + "\n\n" + toast.Detail
 }

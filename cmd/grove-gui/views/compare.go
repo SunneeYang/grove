@@ -62,7 +62,8 @@ func compareInspector(read func() *ViewModel, palette func() theme.Palette, act 
 					compact := p
 					compact.FontBodySm = min(p.FontBodySm, 14)
 					ActionButton(compact, "Swap ↔", BtnSecondary, false, act.SwapCompare).Style(s.Height(height), s.Padding(0, 5), s.NoShrink(true))
-					ActionButton(compact, "Clear ✕", BtnGhost, false, act.ClearCompare).Style(s.Height(height), s.Padding(0, 5), s.NoShrink(true)).
+					toolbarButton(compact, "Clear", vecClose, p.TextPrimary, false, act.ClearCompare).
+						Style(s.Height(height), s.MinWidth(44), s.Padding(0, 5), s.Radius(theme.RadiusMd)).
 						Tooltip("Exit Compare Mode (Esc)")
 				})
 		})

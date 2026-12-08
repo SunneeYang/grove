@@ -1,6 +1,7 @@
 package views
 
 import (
+	"fmt"
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
@@ -214,9 +215,18 @@ func worktreeRemoveContent(p theme.Palette, vm ViewModel, act Actions) {
 	})
 }
 
-// DiscardConfirmModal renders the destructive discard confirmation dialog when
-// vm.DiscardConfirmPath is non-empty.
+// DiscardConfirmModal asks for confirmation before discarding unstaged changes.
 func DiscardConfirmModal(p theme.Palette, vm ViewModel, act Actions) {
+	target := vm.DiscardConfirmPaths[0]
+	prompt := "Discard unstaged changes in this file?"
+	if vm.DiscardConfirmLabel != "" {
+		target = vm.DiscardConfirmLabel
+		change := "changes"
+		if len(vm.DiscardConfirmPaths) == 1 {
+			change = "change"
+		}
+		prompt = fmt.Sprintf("Discard %d unstaged %s in '%s'?", len(vm.DiscardConfirmPaths), change, target)
+	}
 	open := ui.NewSignal(true)
 	ui.Watch(func() bool { return open.Get() }, func(v, prev bool) {
 		if prev && !v {
@@ -242,24 +252,20 @@ func DiscardConfirmModal(p theme.Palette, vm ViewModel, act Actions) {
 			HairlineH(p)
 
 			ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(8)).Children(func() {
-				ui.Text("Unstaged changes in the following file will be permanently lost:").Style(
+				ui.Text(prompt).Style(
 					s.FontSize(p.FontBodySm),
 					s.TextColor(p.TextSecondary),
 				)
-				ui.Box().Style(
-					s.Width(s.Fill),
-					s.Padding(8, 10),
-					s.Radius(theme.RadiusMd),
-					s.Background(p.BgPane),
-					s.BorderWidth(1),
-					s.BorderColor(p.BorderHairline),
-				).Children(func() {
-					ui.Text(vm.DiscardConfirmPath).Style(
-						s.Font(theme.FontMono),
-						s.FontSize(p.FontCaption),
-						s.TextColor(p.TextPrimary),
-					)
-				})
+				if vm.DiscardConfirmLabel == "" {
+					ui.Box().Style(s.Width(s.Fill), s.Padding(8, 10), s.Radius(theme.RadiusMd),
+						s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline)).
+						Children(func() {
+							ui.Text(target).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextPrimary))
+						})
+				}
+				ui.Text("Tracked files will be reverted to the index. Untracked files will be permanently deleted.").Style(
+					s.FontSize(p.FontBodySm), s.TextColor(p.TextSecondary),
+				)
 			})
 
 			HairlineH(p)
@@ -294,7 +300,7 @@ func modalHeader(p theme.Palette, title string, onClose func()) {
 			s.TextColor(p.TextPrimary),
 			s.SingleLine(true),
 		)
-		MiniAction(p, "×", "Close", false, onClose)
+		MiniAction(p, "", "Close", false, onClose, vecClose)
 	})
 }
 

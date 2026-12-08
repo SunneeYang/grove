@@ -90,7 +90,11 @@ func (s *Service) StageHunk(ctx context.Context, repoPath, filePath string, hunk
 	oldCount, newCount := 0, 0
 	previousWasContent := false
 	for _, line := range hunk.Lines {
-		if strings.ContainsAny(line.Text, "\n\x00") {
+		text := line.Text
+		if hunk.IgnoreWhitespace && !unstage && line.Kind == model.DiffContext && line.IndexContext != nil {
+			text = *line.IndexContext
+		}
+		if strings.ContainsAny(text, "\n\x00") {
 			return fmt.Errorf("invalid characters in hunk line")
 		}
 		switch line.Kind {
@@ -112,7 +116,7 @@ func (s *Service) StageHunk(ctx context.Context, repoPath, filePath string, hunk
 			return fmt.Errorf("invalid hunk line kind %q", line.Kind)
 		}
 		previousWasContent = line.Kind != model.DiffMeta
-		patch.WriteString(line.Text)
+		patch.WriteString(text)
 		patch.WriteByte('\n')
 	}
 	if hunk.OldStart < 0 || hunk.NewStart < 0 || oldCount != hunk.OldCount ||
@@ -120,6 +124,9 @@ func (s *Service) StageHunk(ctx context.Context, repoPath, filePath string, hunk
 		return fmt.Errorf("invalid hunk ranges or line counts")
 	}
 	args := []string{"-c", "apply.ignoreWhitespace=no", "apply", "--cached", "--unidiff-zero", "--whitespace=nowarn"}
+	if hunk.IgnoreWhitespace {
+		args = append(args, "--ignore-space-change")
+	}
 	if unstage {
 		args = append(args, "--reverse")
 	}
@@ -235,9 +242,12 @@ func (s *Service) DiscardFiles(ctx context.Context, repoPath string, paths []str
 	}
 	if len(clean) > 0 {
 		args := append([]string{"--literal-pathspecs", "clean", "-fd", "--"}, clean...)
-		_, err = s.runner.Run(ctx, repoPath, args...)
+		if _, err := s.runner.Run(ctx, repoPath, args...); err != nil {
+			return err
+		}
+		pruneEmptyParents(root, clean)
 	}
-	return err
+	return nil
 }
 
 type CommitOptions struct {

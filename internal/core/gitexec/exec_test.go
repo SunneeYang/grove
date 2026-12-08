@@ -275,3 +275,22 @@ func writeTestFile(t *testing.T, dir, name, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestRunnerBoundsBlobStdout(t *testing.T) {
+	repo, _ := newTestRepo(t)
+	runner := NewRunner(1)
+	payload := bytes.Repeat([]byte{'x'}, 64<<10)
+	hash, err := runner.RunWithStdin(t.Context(), repo, payload, "hash-object", "-w", "--stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"cat-file", "blob", strings.TrimSpace(hash)}
+	got, err := runner.RunBytesLimited(t.Context(), repo, int64(len(payload)), args...)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("exact limit read %d bytes: %v", len(got), err)
+	}
+	got, err = runner.RunBytesLimited(t.Context(), repo, int64(len(payload)-1), args...)
+	if err == nil || len(got) != 0 {
+		t.Fatalf("over the limit read %d bytes: %v", len(got), err)
+	}
+}

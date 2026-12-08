@@ -15,7 +15,9 @@ type SplitState struct {
 	WorkspaceWidth, RepoNavWidth               *ui.Signal[float32]
 	Col1Visible, Col2Visible                   *ui.Signal[bool]
 	focusTarget                                *ui.Signal[searchFocus]
+	commitSearchOpen                           *ui.Signal[bool]
 	ChangesWidth                               *ui.Signal[float32]
+	ChangesUnstagedPct                         *ui.Signal[float32]
 	HistoryTopPct                              *ui.Signal[float32]
 	CommitFilesWidth                           *ui.Signal[float32]
 	settingsOpen                               *ui.Signal[bool]
@@ -28,6 +30,7 @@ type SplitState struct {
 
 type SplitLayout struct {
 	WorkspaceWidth, RepoNavWidth, ChangesWidth, CommitFilesWidth, HistoryTopPct float32
+	ChangesUnstagedPct                                                          float32
 	ShowWorkspaceTree, ShowRepoNav                                              bool
 }
 
@@ -45,11 +48,14 @@ func NewSplitStateFor(cfg config.UIConfig) *SplitState {
 		Col1Visible:      ui.NewSignal(cfg.ShowWorkspaceTree),
 		Col2Visible:      ui.NewSignal(cfg.ShowRepoNav),
 		focusTarget:      ui.NewSignal(searchFocus{}),
+		commitSearchOpen: ui.NewSignal(false),
 		settingsOpen:     ui.NewSignal(false),
 		settingsTab:      ui.NewSignal(SettingsAppearance),
 		refQuery:         ui.NewSignal(""),
 		refSections:      ui.NewSignalFunc(map[string]bool{}, maps.Equal),
 		allTags:          ui.NewSignal(false),
+
+		ChangesUnstagedPct: ui.NewSignal(clampSplit(cfg.ChangesUnstagedPct, theme.ChangesUnstagedMinPct, theme.ChangesUnstagedMaxPct)),
 	}
 }
 
@@ -88,24 +94,26 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 	return ui.Themed(func() *ui.Theme { return palette().UITheme() }).
 		Style(append(paneStyle, s.Background(func() s.Color { return palette().BgCanvas }), s.Overflow(s.Clip))...).
 		Children(func() {
-			if act.UpdateLayout != nil {
-				ui.Watch(func() SplitLayout {
-					return SplitLayout{
-						WorkspaceWidth: splits.WorkspaceWidth.Get(), RepoNavWidth: splits.RepoNavWidth.Get(),
-						ChangesWidth: splits.ChangesWidth.Get(), CommitFilesWidth: splits.CommitFilesWidth.Get(),
-						HistoryTopPct:     splits.HistoryTopPct.Get(),
-						ShowWorkspaceTree: splits.Col1Visible.Get(), ShowRepoNav: splits.Col2Visible.Get(),
-					}
-				}, func(layout, _ SplitLayout) {
-					// The history divider has DIP minimums, so also cap its saved percentage.
-					pct := clampSplit(layout.HistoryTopPct, theme.HistoryTopMinPct, theme.HistoryTopMaxPct)
-					if pct != layout.HistoryTopPct {
-						splits.HistoryTopPct.Set(pct)
-						return
-					}
+			ui.Watch(func() SplitLayout {
+				return SplitLayout{
+					WorkspaceWidth: splits.WorkspaceWidth.Get(), RepoNavWidth: splits.RepoNavWidth.Get(),
+					ChangesWidth: splits.ChangesWidth.Get(), CommitFilesWidth: splits.CommitFilesWidth.Get(),
+					HistoryTopPct: splits.HistoryTopPct.Get(), ChangesUnstagedPct: splits.ChangesUnstagedPct.Get(),
+					ShowWorkspaceTree: splits.Col1Visible.Get(), ShowRepoNav: splits.Col2Visible.Get(),
+				}
+			}, func(layout, _ SplitLayout) {
+				// The vertical dividers have DIP minimums, so also cap their saved percentages.
+				history := clampSplit(layout.HistoryTopPct, theme.HistoryTopMinPct, theme.HistoryTopMaxPct)
+				unstaged := clampSplit(layout.ChangesUnstagedPct, theme.ChangesUnstagedMinPct, theme.ChangesUnstagedMaxPct)
+				if history != layout.HistoryTopPct || unstaged != layout.ChangesUnstagedPct {
+					splits.HistoryTopPct.Set(history)
+					splits.ChangesUnstagedPct.Set(unstaged)
+					return
+				}
+				if act.UpdateLayout != nil {
 					act.UpdateLayout(layout)
-				})
-			}
+				}
+			})
 			ui.Watch(func() string { return read().SelectedWorktreePath }, func(path, previous string) {
 				if path != previous {
 					splits.refQuery.Set("")
@@ -114,25 +122,41 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 				}
 			})
 			ui.Column().Style(paneStyle...).Children(func() {
-				ui.Dynamic(func() {
-					Toolbar(palette(), *read(), act, splits)
-					HairlineH(palette())
-				})
+				windowSize := ui.Current().Size()
 				ui.DynamicOn(splits.visibleColumns, func(visible [2]bool) {
 					focused := splits.focusTarget.Peek()
-					stage := func() { mainWorkspace(read, palette, act, splits, visible) }
-					right := stage
+					navMin := theme.RepoNavMinWidth
+					if !visible[0] {
+						navMin = theme.RepoNavWidth
+					}
 					minimum := theme.MainStageMinWidth
+					if visible[1] {
+						minimum += navMin + 1
+					}
+					workspaceWidth := func() float32 {
+						return max(theme.WorkspaceMinWidth, min(splits.WorkspaceWidth.Get(), windowSize.Get().Width-minimum-1))
+					}
+					stageWidth := func() float32 {
+						width := windowSize.Get().Width
+						if visible[0] {
+							width -= workspaceWidth() + 1
+						}
+						if visible[1] {
+							width -= max(navMin, min(splits.RepoNavWidth.Get(), width-theme.MainStageMinWidth-1)) + 1
+						}
+						return width
+					}
+					stage := func() { mainWorkspace(read, palette, act, splits, visible, stageWidth) }
+					right := stage
 					if visible[1] {
 						right = func() {
 							ui.Split(splits.RepoNavWidth, func() { repoExplorer(read, palette, act, splits, visible) }, stage).
-								Limits(ui.SplitLimits{FirstMin: theme.RepoNavMinWidth, FirstMax: theme.RepoNavMaxWidth, SecondMin: theme.MainStageMinWidth}).
+								Limits(ui.SplitLimits{FirstMin: navMin, FirstMax: theme.RepoNavMaxWidth, SecondMin: theme.MainStageMinWidth}).
 								Reset(theme.RepoNavWidth).Style(paneStyle...)
 						}
-						minimum += theme.RepoNavMinWidth + 1
 					}
 					if visible[0] {
-						ui.Split(splits.WorkspaceWidth, func() { workspaceSidebar(read, palette, act, splits, visible) }, right).
+						ui.Split(splits.WorkspaceWidth, func() { workspaceSidebar(read, palette, act, splits, visible, workspaceWidth) }, right).
 							Limits(ui.SplitLimits{FirstMin: theme.WorkspaceMinWidth, FirstMax: theme.WorkspaceMaxWidth, SecondMin: minimum}).
 							Reset(theme.WorkspaceWidth).Style(paneStyle...)
 					} else {
@@ -155,6 +179,7 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 			})
 			ui.Show(func() bool { return read().LFSModalOpen }, func() { lfsModal(read, palette, act) })
 			settingsModal(read, palette, act, splits)
+			onboardingModal(read, palette, act)
 			ui.Dynamic(func() {
 				vm, p := *read(), palette()
 				if vm.HealthModalOpen {
@@ -163,18 +188,17 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 				if vm.WorktreeModalOpen {
 					WorktreeModal(p, vm, act)
 				}
-				if vm.DiscardConfirmPath != "" {
+				if len(vm.DiscardConfirmPaths) != 0 {
 					DiscardConfirmModal(p, vm, act)
 				}
-				if vm.Toast != nil {
-					ToastOverlay(p, vm.Toast, act.DismissToast)
-				}
 			})
+			notificationOverlays(read, palette, act)
 		})
 }
 
-func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
+func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool, width func() float32) {
 	ui.Column().Style(paneStyle...).Children(func() {
+		stageTitlebar(read, palette, act, splits, visible, width)
 		ui.Dynamic(func() {
 			if vm := read(); vm.OperationState.InProgress {
 				ConflictBanner(palette(), *vm, act)
@@ -195,7 +219,7 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 			case "stash":
 				stashPreview(read, palette, act, splits, diffView)
 			case "history":
-				historyHeader(read, palette, act, splits, visible)
+				historyHeader(read, palette, act)
 				ui.SplitVerticalPercent(splits.HistoryTopPct, func() {
 					HistoryGraph(read, palette, act, &splits.historyScroll)
 				}, func() {
@@ -210,8 +234,16 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 					Reset(theme.HistoryTopDefaultPct).Style(paneStyle...)
 			default:
 				ui.Split(splits.ChangesWidth, func() {
-					ChangesPane(read, palette, act)
-				}, diffView).Limits(ui.SplitLimits{
+					ChangesPane(read, palette, act, splits)
+				}, func() {
+					ui.Column().Style(paneStyle...).Children(func() {
+						diffView()
+						ui.Show(func() bool { return read().SelectedWorktreePath != "" }, func() {
+							ui.Dynamic(func() { HairlineH(palette()) })
+							commitDock(read, palette, act)
+						})
+					})
+				}).Limits(ui.SplitLimits{
 					FirstMin: theme.ChangesMinWidth, FirstMax: theme.ChangesMaxWidth, SecondMin: theme.DiffMinWidth,
 				}).Reset(theme.ChangesDefaultWidth).Style(paneStyle...)
 			}
@@ -220,9 +252,27 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 }
 
 func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Actions) {
+	tableSheet := ui.NewSignal("")
+	gaps := ui.NewSignalFunc(map[int]gapExpansion{}, nil)
+	var gapRevision uint64
+	var gapDiff *model.FileDiff
+	type selection struct {
+		target, path, commit, compare, stash string
+		staged                               bool
+	}
+	ui.Watch(func() selection {
+		vm := read()
+		key := selection{target: vm.SelectedWorktreePath, path: vm.SelectedFilePath, commit: vm.SelectedCommitHash,
+			compare: vm.CompareCommitHash, staged: vm.SelectedFileStaged}
+		if vm.SelectedStash != nil {
+			key.stash = vm.SelectedStash.Ref
+		}
+		return key
+	}, func(_, _ selection) { tableSheet.Set("") })
 	type diffState struct {
 		palette                            theme.Palette
-		target, cleanBranch                string
+		target, cleanBranch, editor        string
+		ignoreWhitespace                   bool
 		revision                           uint64
 		diff                               *model.FileDiff
 		repo, loading, split, stash, clean bool
@@ -233,7 +283,7 @@ func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Acti
 	ui.DynamicOn(func() diffState {
 		vm := read()
 		key := diffState{
-			palette: palette(), target: vm.SelectedWorktreePath, repo: vm.SelectedRepo != nil,
+			palette: palette(), target: vm.SelectedWorktreePath, editor: vm.externalApps().Editor, ignoreWhitespace: vm.IgnoreWhitespace, repo: vm.SelectedRepo != nil,
 			loading: vm.DiffLoading, split: vm.SideBySide, stash: vm.SelectedStash != nil, tab: vm.MiddleTab,
 		}
 		if vm.CurrentDiff != nil {
@@ -251,7 +301,11 @@ func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Acti
 		}
 		return key
 	}, func(key diffState) {
-		DiffView(key.palette, *ui.Untrack(read), act)
+		if key.revision != gapRevision || key.diff != gapDiff {
+			gapRevision, gapDiff = key.revision, key.diff
+			gaps.Set(map[int]gapExpansion{})
+		}
+		diffView(key.palette, *ui.Untrack(read), act, read, tableSheet, gaps)
 	})
 }
 

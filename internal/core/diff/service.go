@@ -27,11 +27,21 @@ func NewService(runner *gitexec.Runner, cfg *config.Config, hl *highlight.Highli
 	return &Service{runner: runner, limits: cfg.Diff, hl: hl}
 }
 
+type TableDiffOptions struct {
+	Format     string
+	Keys       []string
+	AlignByRow bool
+}
+
 type DiffOptions struct {
-	Staged       bool
-	Force        bool
-	ContextLines int // Zero uses Git's normal three lines of context.
-	Highlight    bool
+	TableDiffOptions
+	// PublishPreview receives the unadorned text diff before costly enhancement.
+	PublishPreview   func(model.FileDiff)
+	Staged           bool
+	Force            bool
+	ContextLines     int  // Zero uses Git's normal three lines of context.
+	Highlight        bool // Enhance with full-document context, syntax and semantic analysis.
+	IgnoreWhitespace bool
 }
 
 func (s *Service) status(ctx context.Context, repoPath string, args ...string) (gitexec.Status, error) {
@@ -107,7 +117,7 @@ func (s *Service) GetFileDiff(ctx context.Context, repoPath, filePath string, op
 		}
 		return s.patch(ctx, repoPath, command, change, opts)
 	}
-	return model.FileDiff{Path: filePath}, nil
+	return model.FileDiff{Kind: model.DiffKindText, Path: filePath}, nil
 }
 
 func (s *Service) GetBranchDiff(ctx context.Context, repoPath, baseRef string) ([]model.FileChange, error) {
@@ -171,7 +181,11 @@ func (s *Service) branchCommand(ctx context.Context, repoPath, baseRef string) (
 	if err != nil {
 		return nil, err
 	}
-	return []string{"--literal-pathspecs", "diff", strings.TrimSpace(hash) + "...HEAD"}, nil
+	head, err := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return nil, err
+	}
+	return []string{"--literal-pathspecs", "diff", strings.TrimSpace(hash) + "..." + strings.TrimSpace(head)}, nil
 }
 
 func (s *Service) defaultBase(ctx context.Context, repoPath string) (string, error) {
@@ -267,7 +281,7 @@ func (s *Service) compareFile(ctx context.Context, repoPath string, command []st
 		}
 		return s.patch(ctx, repoPath, command, change, opts)
 	}
-	return model.FileDiff{Path: filePath}, nil
+	return model.FileDiff{Kind: model.DiffKindText, Path: filePath}, nil
 }
 
 var machineDiff = []string{"--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--find-renames", "--ignore-submodules=none"}

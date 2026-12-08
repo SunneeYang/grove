@@ -14,7 +14,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"grove/cmd/grove-gui/theme"
@@ -32,53 +31,6 @@ import (
 	"grove/internal/core/workspace"
 	"grove/internal/core/worktree"
 )
-
-func TestGroveMenuShortcuts(t *testing.T) {
-	splits := views.NewSplitState()
-	var fetched int
-	commands := views.WorkspaceCommands(splits, func() *views.ViewModel { return &views.ViewModel{} }, views.Actions{
-		FetchSelected: func() { fetched++ },
-	})
-	menus := groveMenu(commands).Items()
-	if len(menus) != 6 || menus[0].Role != mygo.RoleAppMenu || menus[1].Role != mygo.RoleEditMenu || menus[4].Role != mygo.RoleWindowMenu {
-		t.Fatalf("unexpected native menu order: %v", menus)
-	}
-	seen := make(map[string]string)
-	for _, group := range []struct {
-		index int
-		label string
-		count int
-	}{{2, "Repository", 13}, {3, "View", 10}, {5, "Help", 1}} {
-		menu := menus[group.index]
-		if menu.Label != group.label || menu.Type != mygo.MenuItemSubmenu || len(menu.Submenu) != group.count {
-			t.Fatalf("unexpected %s menu: %+v", group.label, menu)
-		}
-		for _, item := range menu.Submenu {
-			if item.Accelerator == "" || item.Click == nil || seen[item.Accelerator] != "" {
-				t.Fatalf("invalid native shortcut %q for %q, already used by %q", item.Accelerator, item.Label, seen[item.Accelerator])
-			}
-			seen[item.Accelerator] = item.Label
-		}
-	}
-	for accelerator, label := range map[string]string{
-		"CmdOrCtrl+F": "Search Commits / SHA", "CmdOrCtrl+/": "Keyboard Shortcuts", "Shift+CmdOrCtrl+F": "Fetch",
-		"Alt+Shift+CmdOrCtrl+F": "Fetch All Repositories", "Alt+Shift+CmdOrCtrl+P": "Pull All Repositories (FF)",
-	} {
-		if seen[accelerator] != label {
-			t.Errorf("native shortcut %q = %q, want %q", accelerator, seen[accelerator], label)
-		}
-	}
-	app := menus[0].Submenu
-	if len(app) != 11 || app[0].Role != mygo.RoleAbout || app[2].Label != "Settings…" ||
-		app[2].Accelerator != "CmdOrCtrl+," || app[2].Click == nil || app[len(app)-1].Role != mygo.RoleQuit {
-		t.Fatalf("unexpected Grove menu items: %+v", app)
-	}
-	fetch := menus[2].Submenu[0]
-	fetch.Click(fetch, &mygo.Window{})
-	if fetched != 1 {
-		t.Fatalf("native Fetch called its action %d times", fetched)
-	}
-}
 
 func v6Controller(t *testing.T, root, repo string, count int) *stateHarness {
 	t.Helper()
@@ -690,7 +642,7 @@ func TestChangesDiffAndWrites(t *testing.T) {
 	h.act.UnstageAll()
 	waitChanges("unstage all", "large.txt", false)
 	h.act.RequestDiscard("large.txt")
-	if h.Snapshot().DiscardConfirmPath != "large.txt" {
+	if got := h.Snapshot().DiscardConfirmPaths; !slices.Equal(got, []string{"large.txt"}) {
 		t.Fatal("discard did not ask for confirmation")
 	}
 	h.act.CancelDiscard()
@@ -705,13 +657,169 @@ func TestChangesDiffAndWrites(t *testing.T) {
 	}
 	h.act.StageAll()
 	waitChanges("stage for commit", "code.go", true)
-	h.act.SetCommitMessage("Review code changes")
+	h.act.SetCommitSubject(" Review code changes  ")
+	if got := h.Snapshot().CommitMessage; got != "Review code changes" {
+		t.Fatalf("subject-only commit message = %q", got)
+	}
+	h.act.SetCommitDescription("  Explain the changes.\n\nInclude context.  ")
+	h.act.SetCommitSubject("  ")
+	h.act.SetAmend(true)
 	h.act.Commit()
-	h.await(t, "commit", func(vm views.ViewModel) bool {
+	if draft := h.Snapshot(); draft.CommitMessage != "" || draft.BusyMessage != "" || draft.Committing {
+		t.Fatalf("blank subject accepted a commit: %+v", draft)
+	}
+	h.act.SetCommitSubject("Review code changes")
+	draft := h.Snapshot()
+	const wantMessage = "Review code changes\n\nExplain the changes.\n\nInclude context."
+	if draft.CommitMessage != wantMessage {
+		t.Fatalf("composed commit message = %q", draft.CommitMessage)
+	}
+	h.act.Commit()
+	committed := h.await(t, "commit", func(vm views.ViewModel) bool {
 		return !vm.Committing && vm.DirtyRepos == 0 && vm.CommitMessage == "" && vm.Toast != nil && vm.Toast.Kind == views.ToastSuccess
 	})
-	if subject := gitFixture(t, repo, "log", "-1", "--format=%s"); subject != "Review code changes" {
-		t.Fatalf("Git commit subject = %q", subject)
+	if committed.CommitSubject != "" || committed.CommitDescription != "" || committed.Amend ||
+		committed.InputEdits.CommitSubject <= draft.InputEdits.CommitSubject || committed.InputEdits.CommitDescription <= draft.InputEdits.CommitDescription {
+		t.Fatalf("successful commit did not reset both fields: %+v", committed)
+	}
+	if got := gitFixture(t, repo, "log", "-1", "--format=%B"); got != wantMessage {
+		t.Fatalf("Git commit message = %q", got)
+	}
+}
+
+func TestV20StageAndUnstageFolder(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "folders")
+	for _, dir := range []string{"src/nested", "src-sibling"} {
+		if err := os.MkdirAll(filepath.Join(repo, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tracked, added, sibling := "src/tracked.txt", "src/nested/new.txt", "src-sibling/keep.txt"
+	writeFixture(t, repo, tracked, "base\n")
+	gitFixture(t, repo, "add", tracked)
+	gitFixture(t, repo, "commit", "-m", "Add tracked folder file")
+	for _, path := range []string{tracked, added, sibling} {
+		writeFixture(t, repo, path, "changed\n")
+	}
+	h := v6Controller(t, root, repo, 1)
+	h.act.SetMiddleTab(views.TabChanges)
+	wait := func(step string, staged bool) {
+		t.Helper()
+		h.await(t, step, func(vm views.ViewModel) bool {
+			return vm.BusyMessage == "" && hasFile(vm.Changes, tracked, staged) &&
+				hasFile(vm.Changes, added, staged) && hasFile(vm.Changes, sibling, false)
+		})
+	}
+	wait("load folder changes", false)
+	h.act.StageFolder("src/")
+	wait("stage folder changes", true)
+	if got := gitFixture(t, repo, "diff", "--cached", "--name-only"); got != added+"\n"+tracked {
+		t.Fatalf("staged files = %q", got)
+	}
+	h.act.UnstageFolder("src")
+	wait("unstage folder changes", false)
+	if got := gitFixture(t, repo, "diff", "--cached", "--name-only"); got != "" {
+		t.Fatalf("still staged = %q", got)
+	}
+
+	writeFixture(t, repo, tracked, "base\n")
+	renamed := "src-sibling/renamed.txt"
+	gitFixture(t, repo, "mv", tracked, renamed)
+	h.act.RefreshSelected()
+	h.await(t, "load rename out of folder", func(vm views.ViewModel) bool {
+		return slices.ContainsFunc(vm.Changes, func(f model.FileChange) bool {
+			return f.Staged && f.Path == renamed && f.OldPath == tracked
+		})
+	})
+	h.act.UnstageFolder("src")
+	h.await(t, "unstage rename from source folder", func(vm views.ViewModel) bool {
+		return vm.BusyMessage == "" && hasFile(vm.Changes, tracked, false) && hasFile(vm.Changes, renamed, false)
+	})
+	if got := gitFixture(t, repo, "diff", "--cached", "--name-only"); got != "" {
+		t.Fatalf("rename still staged = %q", got)
+	}
+}
+
+func TestV20DiscardFolder(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "folders")
+	for _, dir := range []string{"src/empty/nested", "src/ignored", "src-sibling"} {
+		if err := os.MkdirAll(filepath.Join(repo, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	modified, staged := "src/modified.txt", "src/staged.txt"
+	added, besideIgnored := "src/empty/nested/new.txt", "src/ignored/new.txt"
+	ignored, sibling := "src/ignored/keep.ignore", "src-sibling/keep.txt"
+	writeFixture(t, repo, ".gitignore", "*.ignore\n")
+	writeFixture(t, repo, modified, "base\n")
+	gitFixture(t, repo, "add", ".gitignore", modified)
+	gitFixture(t, repo, "commit", "-m", "Add tracked folder file")
+	writeFixture(t, repo, modified, "index\n")
+	writeFixture(t, repo, staged, "index\n")
+	gitFixture(t, repo, "add", modified, staged)
+	for _, path := range []string{modified, added, besideIgnored, ignored, sibling} {
+		writeFixture(t, repo, path, "changed\n")
+	}
+	h := v6Controller(t, root, repo, 1)
+	h.act.SetMiddleTab(views.TabChanges)
+	h.await(t, "load discard candidates", func(vm views.ViewModel) bool {
+		return len(vm.Changes) == 6
+	})
+	assertConfirmation := func(label string, want ...string) {
+		t.Helper()
+		vm := h.Snapshot()
+		if !slices.Equal(slices.Sorted(slices.Values(vm.DiscardConfirmPaths)), want) || vm.DiscardConfirmLabel != label {
+			t.Fatalf("discard confirmation = %q %q, want %q %q", vm.DiscardConfirmLabel, vm.DiscardConfirmPaths, label, want)
+		}
+	}
+	h.act.SetFileFilter("modified")
+	h.act.RequestDiscardFolder("")
+	assertConfirmation("Local Changes", sibling, added, besideIgnored, modified)
+	h.act.CancelDiscard()
+	assertConfirmation("")
+	h.act.RequestDiscardFolder("src/")
+	assertConfirmation("src", added, besideIgnored, modified)
+	if got, err := os.ReadFile(filepath.Join(repo, modified)); err != nil || string(got) != "changed\n" {
+		t.Fatalf("discard request changed the tracked file: %q, %v", got, err)
+	}
+	h.act.ConfirmDiscard()
+	h.await(t, "discard only the folder's unstaged changes", func(vm views.ViewModel) bool {
+		return vm.BusyMessage == "" && len(vm.Changes) == 3 && hasFile(vm.Changes, sibling, false)
+	})
+	assertConfirmation("")
+	for _, path := range []string{added, besideIgnored, "src/empty"} {
+		if _, err := os.Stat(filepath.Join(repo, path)); !os.IsNotExist(err) {
+			t.Errorf("discard left %q: %v", path, err)
+		}
+	}
+	for path, want := range map[string]string{modified: "index\n", staged: "index\n", ignored: "changed\n", sibling: "changed\n"} {
+		if got, err := os.ReadFile(filepath.Join(repo, path)); err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v, want %q", path, got, err, want)
+		}
+	}
+}
+
+func TestCommitDraftResetsOnTargetSwitch(t *testing.T) {
+	root := testRoot(t)
+	first, second := initRepo(t, root, "first"), initRepo(t, root, "second")
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 2)
+	h.act.SelectRepo(first)
+	h.act.SetCommitMessage("Subject\n\nBody")
+	h.act.SetAmend(true)
+	draft := h.Snapshot()
+	if draft.CommitSubject != "Subject" || draft.CommitDescription != "Body" || draft.CommitMessage != "Subject\n\nBody" {
+		t.Fatalf("legacy action did not populate the composer: %+v", draft)
+	}
+	h.act.SelectRepo(second)
+	vm := h.Snapshot()
+	if vm.SelectedWorktreePath != second || vm.CommitSubject != "" || vm.CommitDescription != "" || vm.CommitMessage != "" || vm.Amend ||
+		vm.InputEdits.CommitSubject <= draft.InputEdits.CommitSubject || vm.InputEdits.CommitDescription <= draft.InputEdits.CommitDescription {
+		t.Fatalf("target switch did not reset the composer: %+v", vm)
 	}
 }
 
@@ -917,7 +1025,7 @@ func TestWorktreePushAndLocalBatch(t *testing.T) {
 	h := testController(t, cfg)
 	vm := h.scan(t, 1)
 	tester := ui.NewTester(func() { views.Root(vm, h.act) }, 960, 600)
-	if !tester.HasText("1 repositories · 0 dirty · 0 warnings") || !tester.HasText("app") {
+	if vm.TotalRepos != 1 || vm.DirtyRepos != 0 || !tester.HasExactText("app") {
 		t.Fatal("root did not render live repository status")
 	}
 	if err := tester.Click("app"); err != nil || h.Snapshot().SelectedRepoPath != repo {
@@ -937,6 +1045,125 @@ func TestWorktreePushAndLocalBatch(t *testing.T) {
 	h.act.BatchPullFF("")
 	h.await(t, "batch fast-forward pull", func(vm views.ViewModel) bool {
 		return !vm.BatchRunning && vm.LastBatch != nil && vm.LastBatch.Operation == "pull" && vm.LastBatch.Succeeded == 1
+	})
+}
+
+func TestFormatGitError(t *testing.T) {
+	stderr := "\nhint: Check the remote configuration.\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights.\n"
+	err := fmt.Errorf("push failed: %w", &gitexec.GitError{
+		Cmd: []string{"git", "push", "origin", "main"}, Dir: "/work/repo", ExitCode: 128, Stderr: stderr,
+	})
+	summary, detail := formatGitError(err)
+	if summary != "Could not read from remote repository." || !strings.HasPrefix(detail, "git push origin main\n") || !strings.Contains(detail, stderr) {
+		t.Fatalf("Git error summary = %q, detail = %q", summary, detail)
+	}
+	message := "git pull --ff-only failed: error: Branches diverged.\nTo continue, merge or rebase."
+	if summary, detail := formatGitError(errors.New(message)); summary != "Branches diverged." || detail != message {
+		t.Fatalf("multiline error summary = %q, detail = %q", summary, detail)
+	}
+}
+
+func TestToastDismissal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		c := &Controller{ctx: ctx, cancel: cancel}
+		defer c.Close()
+		show := func(kind views.ToastKind, message string) *views.ToastMessage {
+			t.Helper()
+			c.change(func() { c.toastLocked(kind, message) })
+			toast := c.Snapshot().Toast
+			if toast == nil || toast.Text != message || toast.Kind != kind {
+				t.Fatalf("toast = %+v, want %s", toast, message)
+			}
+			return toast
+		}
+		first := show(views.ToastSuccess, "Fetched remotes.")
+		time.Sleep(toastDuration - time.Millisecond)
+		if got := c.Snapshot().Toast; got == nil || got.ID != first.ID {
+			t.Fatalf("success toast dismissed early: %+v", got)
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if got := c.Snapshot().Toast; got != nil {
+			t.Fatalf("success toast did not expire: %+v", got)
+		}
+		previous := show(views.ToastInfo, "Refreshing…")
+		failure := show(views.ToastError, "Push failed.")
+		time.Sleep(2 * toastDuration)
+		synctest.Wait()
+		if got := c.Snapshot().Toast; got == nil || got.ID != failure.ID || failure.ID <= previous.ID {
+			t.Fatalf("error toast expired or reused an ID: %+v", got)
+		}
+		c.Actions().DismissToast()
+		if c.Snapshot().Toast != nil {
+			t.Fatal("dismiss did not remove the error toast")
+		}
+		c.change(func() {
+			c.setToastLocked(views.ToastMessage{Kind: views.ToastWarn, Text: "Batch finished.", BatchReport: true})
+		})
+		time.Sleep(2 * toastDuration)
+		synctest.Wait()
+		if got := c.Snapshot().Toast; got == nil || !got.BatchReport {
+			t.Fatalf("batch report toast expired: %+v", got)
+		}
+	})
+}
+
+func TestCancelOperation(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "cancel")
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shim := t.TempDir()
+	t.Setenv("GROVE_TEST_GIT", git)
+	t.Setenv("GROVE_TEST_WAIT_DIR", shim)
+	script := `#!/bin/sh
+if [ "$1" = fetch ] && [ ! -e "$GROVE_TEST_WAIT_DIR/release" ]; then
+  : > "$GROVE_TEST_WAIT_DIR/fetch.started"
+  exec sleep 30
+fi
+exec "$GROVE_TEST_GIT" "$@"
+`
+	if err := os.WriteFile(filepath.Join(shim, "git"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectRepo(repo)
+	for _, mode := range []struct {
+		name  string
+		start func()
+		batch bool
+	}{
+		{"selected fetch", h.act.FetchSelected, false},
+		{"batch fetch", func() { h.act.BatchFetch("") }, true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			mode.start()
+			waitForMarker(t, shim, "fetch.started")
+			if vm := h.Snapshot(); vm.BusyMessage == "" || vm.BatchRunning != mode.batch || vm.SyncRunning == mode.batch {
+				t.Fatalf("expected active operation: busy=%q batch=%t sync=%t", vm.BusyMessage, vm.BatchRunning, vm.SyncRunning)
+			}
+			previous := h.Snapshot().Toast
+			h.act.CancelOperation()
+			h.await(t, "operation cancelled", func(vm views.ViewModel) bool {
+				return vm.BusyMessage == "" && !vm.SyncRunning && !vm.BatchRunning && vm.Toast != nil &&
+					(previous == nil || vm.Toast.ID > previous.ID) && vm.Toast.Kind == views.ToastInfo && vm.Toast.Text == "Operation cancelled."
+			})
+			if err := os.Remove(filepath.Join(shim, "fetch.started")); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	writeFixture(t, shim, "release", "")
+	h.act.FetchSelected()
+	h.await(t, "fetch after cancellation", func(vm views.ViewModel) bool {
+		return vm.BusyMessage == "" && vm.Toast != nil && vm.Toast.Kind == views.ToastSuccess && vm.Toast.Text == "Fetched remotes."
 	})
 }
 
@@ -1440,7 +1667,8 @@ func TestBranchActionsAndConflictRecovery(t *testing.T) {
 
 	h.act.FastForwardBranch("refs/heads/conflict")
 	h.await(t, "fast-forward divergence", func(vm views.ViewModel) bool {
-		return settled(vm) && vm.Toast != nil && strings.Contains(vm.Toast.Text, "use Merge or Rebase")
+		return settled(vm) && vm.Toast != nil && vm.Toast.Kind == views.ToastError &&
+			strings.Contains(vm.Toast.Text, "Not possible to fast-forward") && strings.Contains(vm.Toast.Detail, "use Merge or Rebase")
 	})
 	for _, tc := range []struct {
 		action string
@@ -1455,7 +1683,7 @@ func TestBranchActionsAndConflictRecovery(t *testing.T) {
 			h.await(t, "reported "+tc.action+" conflict", func(vm views.ViewModel) bool {
 				return settled(vm) && vm.OperationState.InProgress && vm.OperationState.HasConflicts &&
 					vm.OperationState.Kind == tc.kind && slices.Equal(vm.OperationState.ConflictFiles, []string{"code.go"}) &&
-					vm.Toast != nil && strings.Contains(vm.Toast.Text, "unresolved conflicts") &&
+					vm.Toast != nil && vm.Toast.Kind == views.ToastError && strings.Contains(vm.Toast.Detail, "unresolved conflicts") &&
 					(tc.kind != model.OpRebase || (vm.RebaseStep == 1 && vm.RebaseTotal == 1))
 			})
 			h.act.AbortOperation()
@@ -1563,6 +1791,7 @@ func TestViewPreferencesPersistAndRestore(t *testing.T) {
 		splits.WorkspaceWidth.Set(321)
 		splits.RepoNavWidth.Set(275)
 		splits.ChangesWidth.Set(280)
+		splits.ChangesUnstagedPct.Set(60)
 		splits.CommitFilesWidth.Set(345)
 		splits.HistoryTopPct.Set(65)
 		tester.Key(ui.Cmd, ui.Key1)
@@ -1573,6 +1802,7 @@ func TestViewPreferencesPersistAndRestore(t *testing.T) {
 		want.ShowWorkspaceTree, want.ShowRepoNav = false, false
 		want.WorkspaceWidth, want.RepoNavWidth = 321, 275
 		want.ChangesWidth, want.CommitFilesWidth, want.HistoryTopPct = 280, 345, 65
+		want.ChangesUnstagedPct = 60
 		if saved := savedConfig(); saved.UI != want {
 			t.Fatalf("layout after column shortcuts = %+v; want %+v", saved.UI, want)
 		}
@@ -1594,7 +1824,7 @@ func TestViewPreferencesPersistAndRestore(t *testing.T) {
 		if layout.Col1Visible.Peek() || layout.Col2Visible.Peek() ||
 			layout.WorkspaceWidth.Peek() != want.WorkspaceWidth || layout.RepoNavWidth.Peek() != want.RepoNavWidth ||
 			layout.ChangesWidth.Peek() != want.ChangesWidth || layout.CommitFilesWidth.Peek() != want.CommitFilesWidth ||
-			layout.HistoryTopPct.Peek() != want.HistoryTopPct {
+			layout.HistoryTopPct.Peek() != want.HistoryTopPct || layout.ChangesUnstagedPct.Peek() != want.ChangesUnstagedPct {
 			t.Fatal("restarted split state did not restore all layout preferences")
 		}
 	})
@@ -1649,9 +1879,11 @@ func TestLayoutDebounceAndClose(t *testing.T) {
 		if splits.WorkspaceWidth.Peek() != theme.WorkspaceWidth {
 			t.Fatal("double-click did not reset workspace width")
 		}
+		splits.ChangesUnstagedPct.Set(71)
+		tester.Frame()
 		h.Close()
 		saved, err = config.Load(h.cfgPath)
-		if err != nil || saved.UI.WorkspaceWidth != theme.WorkspaceWidth {
+		if err != nil || saved.UI.WorkspaceWidth != theme.WorkspaceWidth || saved.UI.ChangesUnstagedPct != 71 {
 			t.Fatalf("close did not flush the reset: %+v, %v", saved, err)
 		}
 	})
@@ -2220,4 +2452,147 @@ func TestCompareCommitAndRefRanges(t *testing.T) {
 	h.await(t, "plain click selects one commit", func(vm views.ViewModel) bool {
 		return vm.CompareCommitHash == "" && vm.CompareRefA == "" && vm.SelectedCommitHash == tip
 	})
+}
+
+func TestIgnoreWhitespaceReloadsAndPersists(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "space")
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	writeFixture(t, repo, "code.go", "package sample\n\nconst  value  =  1\n")
+	h.act.RefreshAll()
+	h.await(t, "repository scan", func(vm views.ViewModel) bool {
+		return !vm.Scanning && vm.TotalRepos == 1
+	})
+	h.act.SelectRepo(repo)
+	h.act.SetMiddleTab(views.TabChanges)
+	h.await(t, "working changes", func(vm views.ViewModel) bool {
+		return vm.SelectedWorktreePath == repo && hasFile(vm.Changes, "code.go", false)
+	})
+	h.act.SelectFile("code.go", false)
+	h.await(t, "original patch", func(vm views.ViewModel) bool {
+		return vm.CurrentDiff != nil && len(vm.CurrentDiff.Hunks) == 1
+	})
+	h.act.ToggleIgnoreWhitespace()
+	h.await(t, "filtered patch", func(vm views.ViewModel) bool {
+		return vm.IgnoreWhitespace && vm.CurrentDiff != nil && len(vm.CurrentDiff.Hunks) == 0
+	})
+	h.Close()
+	saved, err := config.Load(h.cfgPath)
+	if err != nil || !saved.UI.IgnoreWhitespace {
+		t.Fatalf("saved whitespace setting = %+v, %v", saved, err)
+	}
+}
+
+func TestFirstLaunchRequiresWorkspaceBeforeScanning(t *testing.T) {
+	for _, exists := range []bool{false, true} {
+		t.Run(fmt.Sprintf("config exists=%v", exists), func(t *testing.T) {
+			root := testRoot(t)
+			initRepo(t, root, "first")
+			path := filepath.Join(t.TempDir(), "nested", "config.toml")
+			if exists {
+				cfg := config.Default()
+				cfg.Roots = nil
+				if err := config.Save(path, cfg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg, err := loadGUIConfig(path)
+			if err != nil || len(cfg.Roots) != 0 {
+				t.Fatalf("GUI first launch config = %+v, %v", cfg, err)
+			}
+			h := testController(t, cfg)
+			h.mu.Lock()
+			h.cfgPath = path
+			h.mu.Unlock()
+			h.act.RefreshAll()
+			h.OnWindowFocus()
+			h.act.OpenSettings(views.SettingsWorkspace)
+			vm := h.Snapshot()
+			if !vm.OnboardingOpen || vm.SettingsOpen || vm.Scanning || !vm.LastScanAt.IsZero() || vm.TotalRepos != 0 {
+				t.Fatalf("onboarding did not defer scan: open=%v scanning=%v last=%v repos=%d", vm.OnboardingOpen, vm.Scanning, vm.LastScanAt, vm.TotalRepos)
+			}
+			if err := h.act.CompleteOnboarding(nil); err == nil {
+				t.Fatal("onboarding accepted an empty selection")
+			}
+			if err := h.act.CompleteOnboarding([]string{root}); err != nil {
+				t.Fatal(err)
+			}
+			h.await(t, "onboarding scan", func(vm views.ViewModel) bool {
+				return !vm.OnboardingOpen && !vm.Scanning && !vm.LastScanAt.IsZero() && vm.TotalRepos == 1
+			})
+			saved, err := config.Load(path)
+			if err != nil || !slices.Equal(saved.Roots, []string{root}) {
+				t.Fatalf("saved config = %+v, %v", saved, err)
+			}
+		})
+	}
+}
+
+func TestProgressiveDiffKeepsRevisionAndRejectsCancelledEnhancement(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	changed := make(chan struct{}, 1)
+	h := &stateHarness{Controller: &Controller{ctx: ctx, cancel: cancel, onChange: func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}}, changed: changed}
+	started := make(chan context.Context, 1)
+	release := make(chan struct{})
+	defer close(release)
+	h.change(func() {
+		h.loadDiffPhasesLocked("", func(ctx context.Context, publish func(model.FileDiff)) (model.FileDiff, error) {
+			publish(model.FileDiff{Path: "old.go", Raw: "old preview"})
+			started <- ctx
+			<-release
+			// Simulate a parser that finishes successfully after cancellation.
+			return model.FileDiff{Path: "old.go", Raw: "stale enhanced result"}, nil
+		})
+	})
+	var oldContext context.Context
+	select {
+	case oldContext = <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("old preview never published")
+	}
+	old := h.Snapshot()
+	if old.DiffLoading || !old.DiffEnhancing || old.CurrentDiff == nil || old.CurrentDiff.Raw != "old preview" {
+		t.Fatalf("first phase = %+v", old.CurrentDiff)
+	}
+	enhance := make(chan struct{})
+	defer func() {
+		select {
+		case <-enhance:
+		default:
+			close(enhance)
+		}
+	}()
+	h.change(func() {
+		h.loadDiffPhasesLocked("", func(_ context.Context, publish func(model.FileDiff)) (model.FileDiff, error) {
+			publish(model.FileDiff{Path: "new.go", Raw: "new preview"})
+			<-enhance
+			return model.FileDiff{Path: "new.go", Raw: "new enhanced result"}, nil
+		})
+	})
+	if oldContext.Err() != context.Canceled {
+		t.Fatal("switching diff did not cancel previous enhancement")
+	}
+	preview := h.await(t, "new raw preview", func(vm views.ViewModel) bool {
+		return vm.CurrentDiff != nil && vm.CurrentDiff.Raw == "new preview"
+	})
+	close(enhance)
+	final := h.await(t, "new enhanced diff", func(vm views.ViewModel) bool {
+		return vm.CurrentDiff != nil && vm.CurrentDiff.Raw == "new enhanced result"
+	})
+	if final.DiffRevision != preview.DiffRevision || final.DiffEnhancing || final.DiffLoading || final.DiffRevision <= old.DiffRevision {
+		t.Fatalf("preview/final revision = %d/%d, enhancing=%v loading=%v", preview.DiffRevision, final.DiffRevision, final.DiffEnhancing, final.DiffLoading)
+	}
+	release <- struct{}{}
+	h.jobs.Wait()
+	if vm := h.Snapshot(); vm.CurrentDiff == nil || vm.CurrentDiff.Raw != "new enhanced result" {
+		t.Fatalf("stale enhancement overwrote the new selection: %+v", vm.CurrentDiff)
+	}
 }

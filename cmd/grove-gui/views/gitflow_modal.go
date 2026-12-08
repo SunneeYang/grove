@@ -79,7 +79,7 @@ func gitFlowInitModal(read func() *ViewModel, initial *ViewModel, closeDialog fu
 					}
 				})
 			}
-			ui.Text("Writes gitflow.* entries to repository .git/config (compatible with Fork & git-flow CLI).").
+			ui.Text("Writes standard gitflow.* entries to repository .git/config.").
 				Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
 		})
 		actionFooter(p, closeDialog, func() {

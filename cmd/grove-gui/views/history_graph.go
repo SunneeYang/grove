@@ -17,46 +17,80 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func historyHeader(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
-	stageHeader(palette, 6).Children(func() {
-		type filters struct {
-			palette       theme.Palette
-			file, compare string
+func historyHeader(read func() *ViewModel, palette func() theme.Palette, act Actions) {
+	type filters struct {
+		palette       theme.Palette
+		file, compare string
+	}
+	ui.DynamicOn(func() filters {
+		vm := read()
+		key := filters{palette: palette(), file: vm.CommitFileFilter}
+		if vm.CompareCommitHash != "" {
+			key.compare = "Compare " + vm.CompareLabelA + " ↔ " + vm.CompareLabelB
 		}
-		ui.DynamicOn(func() filters {
-			vm := read()
-			key := filters{palette: palette(), file: vm.CommitFileFilter}
-			if vm.CompareCommitHash != "" {
-				key.compare = "Compare " + vm.CompareLabelA + " ↔ " + vm.CompareLabelB
-			}
-			return key
-		}, func(key filters) {
-			p := key.palette
+		return key
+	}, func(key filters) {
+		if key.file == "" && key.compare == "" {
+			return
+		}
+		p := key.palette
+		stageHeader(palette, 6).Children(func() {
 			if key.file != "" {
 				fileHistoryChip(p, key.file, act.ClearCommitFileFilter)
 			}
 			if label := key.compare; label != "" {
 				ui.ButtonBase().Label("Clear comparison").Tooltip(label).OnClick(act.ClearCompare).
 					Style(s.Height(max(22, p.SearchHeight-2)), s.Padding(0, 6), s.Gap(4), s.Radius(4), s.Align(s.Center),
-						s.Background(p.AccentSubtle), s.BorderWidth(1), s.BorderColor(p.Accent.Alpha(.35)), s.MaxWidth(240), s.MinWidth(64), s.Shrink(1)).
+						s.Background(p.AccentSubtle), s.BorderWidth(1), s.BorderColor(p.BorderFocus), s.MaxWidth(240), s.MinWidth(64), s.Shrink(1)).
 					Children(func() {
 						ui.Text(label).Style(s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
 							s.TextColor(p.Accent), s.SingleLine(true), s.Ellipsis("…"))
-						ui.Text("✕").Style(s.FontSize(p.FontCaption), s.TextColor(p.Accent), s.NoShrink(true))
+						vecClose(p.Accent)
 					})
 			}
 		})
-		ui.Spacer()
-		search, changed := bindInputSignal(func() inputSnapshot {
-			vm := read()
-			return inputSnapshot{vm.CommitSearch, vm.InputEdits.CommitSearch}
-		}, act.SetCommitSearch)
-		ui.SearchField(search).Placeholder("Filter message or SHA…").
-			OnChange(changed).Label("Filter commit history").Tooltip("Search message or SHA (⌘F)").
+	})
+}
+
+func commitSearch(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool, compact func() bool) {
+	search, changed := bindInputSignal(func() inputSnapshot {
+		vm := read()
+		return inputSnapshot{vm.CommitSearch, vm.InputEdits.CommitSearch}
+	}, act.SetCommitSearch)
+	const tip = "Search Commits or SHA (⌘F)"
+	ui.DynamicOn(func() bool { return splits.commitSearchOpen.Get() || search.Get() != "" }, func(open bool) {
+		if !open {
+			ui.DynamicOn(palette, func(p theme.Palette) {
+				toolbarIconButton(p, "Search commits", tip, vecSearch, false, func() { splits.focusSearch(focusCommits) })
+			})
+			return
+		}
+		ui.SearchField(search).Placeholder("Message or SHA…").OnChange(changed).
+			OnTextKey(func(key ui.TextKey) bool {
+				if key.Key != ui.KeyEscape || key.Mods != 0 || key.Text() != "" {
+					return false
+				}
+				splits.focusTarget.Set(searchFocus{})
+				splits.commitSearchOpen.Set(false)
+				return true
+			}).Label("Filter commit history").Tooltip(tip).
 			FocusBind(splits.focusTarget, searchFocus{focusCommits, visible}).
-			Style(s.Width(200), s.Shrink(1), s.MinWidth(100),
-				s.Height(func() s.Length { return s.Px(palette().SearchHeight) }), s.Padding(0, 26, 0, 28),
-				s.FontSize(func() float32 { return palette().FontBodySm }), s.Radius(theme.RadiusMd),
+			Style(s.Width(180), s.MaxWidth(func() s.Length {
+				if compact() {
+					return s.Px(120)
+				}
+				return s.Px(180)
+			}), s.MinWidth(110), s.Height(26), s.MinHeight(0), s.Padding(func() s.Edges {
+				if search.Get() == "" {
+					return s.Pad(0, 6, 0, 26)
+				}
+				return s.Pad(0, 24, 0, 26)
+			}), s.FontSize(func() float32 {
+				if compact() {
+					return min(palette().FontCaption, 11)
+				}
+				return min(palette().FontCaption, 12)
+			}), s.Radius(theme.RadiusMd),
 				s.Background(func() s.Color { return palette().BgInput }))
 	})
 }
@@ -76,7 +110,7 @@ func fileHistoryChip(p theme.Palette, file string, clear func()) {
 		Children(func() {
 			ui.Text("File: "+path.Base(file)).Style(s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
 				s.TextColor(p.Accent), s.SingleLine(true), s.Ellipsis("…"))
-			ui.Text("✕").Style(s.FontSize(p.FontCaption), s.TextColor(p.Accent), s.NoShrink(true))
+			vecClose(p.Accent)
 		})
 }
 
@@ -85,7 +119,9 @@ func graphColumnWidth(maxLanes int) float32 {
 }
 
 func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Actions, scroll *listScroll) {
-	width := func() s.Length { return s.Px(graphColumnWidth(read().CommitMaxLanes)) }
+	width := func() s.Length {
+		return s.Px(max(graphColumnWidth(read().CommitMaxLanes), palette().FontCaption*4.2))
+	}
 	branches := ui.NewMemoFunc(func() *[]model.BranchInfo {
 		value := read().Branches
 		return &value
@@ -106,7 +142,7 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 	container := ui.Column().Style(append(paneStyle, s.Overflow(s.Clip))...)
 	size := container.Size()
 	authorWidth := func() float32 {
-		if w := size.Get().Width; w > 0 && w < 580 {
+		if w := size.Get().Width; w > 0 && w < 640 {
 			if w < 460 {
 				return 0
 			}
@@ -115,7 +151,7 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 		return palette().AuthorColWidth
 	}
 	dateWidth := func() float32 {
-		if w := size.Get().Width; w > 0 && w < 580 {
+		if w := size.Get().Width; w > 0 && w < 640 {
 			return 104
 		}
 		return palette().DateColWidth
@@ -486,12 +522,10 @@ func refGlyph(p theme.Palette, kind refGlyphKind, color s.Color) {
 	switch kind {
 	case refNoGlyph:
 		return
-	case refCurrent, refDetached:
-		glyph := "✓"
-		if kind == refDetached {
-			glyph = "●"
-		}
-		ui.Text(glyph).Style(s.FontSize(p.FontCaption), s.FontWeight(s.Bold), s.TextColor(color), s.NoShrink(true))
+	case refCurrent:
+		vecCheck(color)
+	case refDetached:
+		vecAllCommits(color)
 	default:
 		ui.Box().Style(s.Width(11), s.Height(10), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
 			x, y := r.X, r.Y
@@ -604,8 +638,8 @@ func commitInspector(read func() *ViewModel, palette func() theme.Palette, act A
 					ui.Row().Style(s.Gap(4), s.NoShrink(true)).Children(func() {
 						MiniAction(p, "Copy SHA", "Copy full commit SHA", false, copyCommit(vm.SelectedCommitHash, act)).Style(s.Height(max(20, p.SearchHeight-4)))
 						if act.OpenExternal != nil {
-							MiniAction(p, "Fork", "Open repository in Fork", false, func() { act.OpenExternal(workspace.ToolGitGUI) }).Style(s.Height(max(20, p.SearchHeight-4)))
-							MiniAction(p, "Cursor", "Open repository in Cursor", false, func() { act.OpenExternal(workspace.ToolEditor) }).Style(s.Height(max(20, p.SearchHeight-4)))
+							MiniAction(p, vm.gitGUILabel(), "Open repository in "+vm.gitGUILabel(), vm.externalApps().GitGUI == "", func() { act.OpenExternal(workspace.ToolGitGUI) }).Style(s.Height(max(20, p.SearchHeight-4)))
+							MiniAction(p, vm.editorLabel(), "Open repository in "+vm.editorLabel(), vm.externalApps().Editor == "", func() { act.OpenExternal(workspace.ToolEditor) }).Style(s.Height(max(20, p.SearchHeight-4)))
 						}
 					})
 				})
@@ -701,7 +735,7 @@ func stashPreview(read func() *ViewModel, palette func() theme.Palette, act Acti
 					ActionButton(p, "Drop", BtnDanger, blocked || act.OpenActionDialog == nil, func() {
 						act.OpenActionDialog(ActionDialog{Kind: ActionDropStash, Stash: item})
 					})
-					ActionButton(p, "×", BtnGhost, false, act.CloseStash).Label("Close stash preview")
+					MiniAction(p, "", "Close stash preview", false, act.CloseStash, vecClose)
 				})
 			})
 		})

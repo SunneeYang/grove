@@ -53,8 +53,11 @@ const (
 )
 
 type ToastMessage struct {
-	Kind ToastKind
-	Text string
+	ID          uint64
+	Kind        ToastKind
+	Text        string
+	Detail      string
+	BatchReport bool
 }
 
 type GroupSection struct {
@@ -117,6 +120,7 @@ type ViewModel struct {
 	Config                   *config.Config
 	ConfigPath               string
 	SettingsOpen             bool
+	OnboardingOpen           bool
 	SettingsTab              SettingsTab
 	SettingsSaving           bool
 	SettingsSaved            uint64
@@ -143,7 +147,14 @@ type ViewModel struct {
 
 	Commits                                                                   []model.CommitItem
 	CommitSearch                                                              string
-	InputEdits                                                                struct{ RepoSearch, CommitSearch, FileFilter, CommitMessage uint64 }
+	InputEdits                                                                struct{ RepoSearch, CommitSearch, FileFilter, CommitMessage, CommitSubject, CommitDescription uint64 }
+	InstalledApps                                                             workspace.InstalledApps
+	IgnoreWhitespace                                                          bool
+	IgnoreComments, HideFormatting                                            bool
+	DiffEnhancing                                                             bool
+	TableFormat                                                               string
+	TableKeys                                                                 []string
+	TableAlignByRow                                                           bool
 	CommitsRevision, DiffRevision                                             uint64
 	CommitFileFilter                                                          string
 	HistorySortOrder                                                          model.CommitSortOrder
@@ -195,10 +206,9 @@ type ViewModel struct {
 	DiffLoading        bool
 	SideBySide         bool
 
-	CommitMessage string
-	Amend         bool
-	Committing    bool
-	Pushing       bool
+	CommitSubject, CommitDescription string
+	CommitMessage                    string
+	Amend, Committing, Pushing       bool
 
 	BatchRunning  bool
 	BatchProgress *model.BatchProgress
@@ -217,8 +227,9 @@ type ViewModel struct {
 	WorktreeForceConfirm bool
 	WorktreeError        string
 
-	DiscardConfirmPath string
-	Toast              *ToastMessage
+	DiscardConfirmPaths []string
+	DiscardConfirmLabel string
+	Toast               *ToastMessage
 }
 
 type LFSPresence uint8
@@ -252,52 +263,63 @@ type Actions struct {
 	BatchFetch       func(group string)
 	BatchPullFF      func(group string)
 
-	SetMiddleTab       func(tab MiddleTab)
-	ToggleFileTreeMode func()
-	SetFileFilter      func(query string, edit ...uint64)
-	SelectFile         func(path string, staged bool)
-	ForceLoadDiff      func()
-	ToggleSideBySide   func()
-	SetDiffMode        func(sideBySide bool)
-	SetPullStrategy    func(strategy model.PullStrategy)
-	UpdateLayout       func(SplitLayout)
-	StageFile          func(path string)
-	UnstageFile        func(path string)
-	StageAll           func()
-	UnstageAll         func()
-	StageHunk          func(hunk model.DiffHunk, unstage bool)
-	RequestDiscard     func(path string)
-	ConfirmDiscard     func()
-	CancelDiscard      func()
-	SetCommitMessage   func(msg string, edit ...uint64)
-	SetAmend           func(amend bool)
-	Commit             func()
-	Push               func()
-	OpenMR             func()
+	SetMiddleTab         func(tab MiddleTab)
+	ToggleFileTreeMode   func()
+	SetFileFilter        func(query string, edit ...uint64)
+	SelectFile           func(path string, staged bool)
+	ForceLoadDiff        func()
+	ToggleSideBySide     func()
+	SetDiffMode          func(sideBySide bool)
+	SetTableDiffOptions  func(format string, keys []string, alignByRow bool)
+	SetPullStrategy      func(strategy model.PullStrategy)
+	UpdateLayout         func(SplitLayout)
+	StageFile            func(path string)
+	UnstageFile          func(path string)
+	StageFolder          func(dir string)
+	UnstageFolder        func(dir string)
+	StageAll             func()
+	UnstageAll           func()
+	StageHunk            func(hunk model.DiffHunk, unstage bool)
+	RequestDiscard       func(path string)
+	RequestDiscardFolder func(dir string) // An empty directory selects all unstaged files.
+	ConfirmDiscard       func()
+	CancelDiscard        func()
 
-	SetCommitSearch       func(q string, edit ...uint64) // Message text, SHA, author:<name>, or path:<repo-relative path>.
-	SetHistorySortOrder   func(order model.CommitSortOrder)
-	SetCommitInspectorTab func(tab CommitInspectorTab)
-	ShowCommitCopied      func(shortHash string)
-	ShowCopied            func(label string)
-	CopyCommitMessage     func(hash string, copy func(string))
-	LoadMoreCommits       func()
-	SelectCommit          func(hash string)
-	JumpToRef             func(ref, tipSHA string)
-	ActivateRef           func(model.BranchInfo)
-	ActivateTag           func(model.TagInfo)
-	ActivateCommit        func(model.CommitItem)
-	CompareSelectCommit   func(string)
-	CompareSelectRef      func(ref, label, tipSHA string)
-	SwapCompare           func()
-	ClearCompare          func()
-	SelectCompareFile     func(path string)
-	SelectCommitFile      func(path string)
-	OpenExternal          func(tool workspace.ExternalTool)
-	OpenFileExternal      func(path string)
-	RevealFileInFinder    func(path string)
-	FileHistory           func(path string)
-	ClearCommitFileFilter func()
+	SetCommitMessage     func(msg string, edit ...uint64)
+	SetCommitSubject     func(string)
+	SetCommitDescription func(string)
+	SetAmend             func(amend bool)
+	Commit               func()
+	Push                 func()
+	OpenMR               func()
+
+	SetCommitSearch        func(q string, edit ...uint64) // Message text, SHA, author:<name>, or path:<repo-relative path>.
+	SetHistorySortOrder    func(order model.CommitSortOrder)
+	SetCommitInspectorTab  func(tab CommitInspectorTab)
+	ShowCommitCopied       func(shortHash string)
+	ShowCopied             func(label string)
+	CopyCommitMessage      func(hash string, copy func(string))
+	LoadMoreCommits        func()
+	SelectCommit           func(hash string)
+	JumpToRef              func(ref, tipSHA string)
+	ActivateRef            func(model.BranchInfo)
+	ActivateTag            func(model.TagInfo)
+	ActivateCommit         func(model.CommitItem)
+	CompareSelectCommit    func(string)
+	CompareSelectRef       func(ref, label, tipSHA string)
+	SwapCompare            func()
+	ClearCompare           func()
+	SelectCompareFile      func(path string)
+	SelectCommitFile       func(path string)
+	OpenExternal           func(tool workspace.ExternalTool)
+	OpenExternalApp        func(appName string)
+	ToggleIgnoreWhitespace func()
+	ToggleIgnoreComments   func()
+	ToggleHideFormatting   func()
+	OpenFileExternal       func(path string)
+	RevealFileInFinder     func(path string)
+	FileHistory            func(path string)
+	ClearCommitFileFilter  func()
 
 	OpenActionDialog   func(dialog ActionDialog)
 	CloseActionDialog  func()
@@ -312,16 +334,18 @@ type Actions struct {
 	ApplyStash         func(stash model.StashItem)
 	PopStash           func(stash model.StashItem)
 
-	AdjustUIFontSize   func(delta int)
-	AdjustMonoFontSize func(delta int)
-	IncreaseFontSize   func()
-	DecreaseFontSize   func()
-	ResetFontSizes     func()
-	OpenSettings       func(tab SettingsTab)
-	CloseSettings      func()
-	SetSettingsTab     func(tab SettingsTab)
-	SetAppearance      func(mode string)
-	SaveConfig         func(cfg config.Config, tab SettingsTab, rescan bool) error
+	AdjustUIFontSize     func(delta int)
+	AdjustMonoFontSize   func(delta int)
+	IncreaseFontSize     func()
+	DecreaseFontSize     func()
+	ResetFontSizes       func()
+	OpenSettings         func(tab SettingsTab)
+	CloseSettings        func()
+	SetSettingsTab       func(tab SettingsTab)
+	SetAppearance        func(mode string)
+	SaveConfig           func(cfg config.Config, tab SettingsTab, rescan bool) error
+	PickWorkspaceFolders func(onPicked func([]string))
+	CompleteOnboarding   func(roots []string) error
 
 	FetchSelected       func()
 	PullSelected        func(strategy model.PullStrategy)
@@ -361,5 +385,6 @@ type Actions struct {
 	CreateWorktree          func(branch, baseRef, targetPath string, newBranch bool)
 	ConfirmRemoveWorktree   func(force, deleteBranch bool)
 
-	DismissToast func()
+	DismissToast    func()
+	CancelOperation func()
 }

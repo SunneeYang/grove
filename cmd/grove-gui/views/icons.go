@@ -1,0 +1,75 @@
+package views
+
+import (
+	"grove/cmd/grove-gui/theme"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
+
+type vectorIcon func(s.Color) ui.Element
+
+func lineIcon(width, height float32, data string) vectorIcon {
+	path := ui.MustParsePath(data).Cap(ui.RoundCap).Join(ui.RoundJoin)
+	return func(color s.Color) ui.Element {
+		return ui.Box().Style(s.Width(width), s.Height(height), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+			p.Transform(ui.Translation(r.X, r.Y), func() { p.StrokePath(path, 1.25, color) })
+		})
+	}
+}
+
+var (
+	vecRepoFolder   = lineIcon(13, 12, "M1 3 Q1 2 2 2 H5 L6.5 3.7 H11 Q12 3.7 12 4.7 V9.5 Q12 10.5 11 10.5 H2 Q1 10.5 1 9.5 Z")
+	vecLocalChanges = lineIcon(13, 13, "M3 1 H7.5 L10.5 4 V12 H3 Z M7.5 1 V4 H10.5 M5.2 6.6 H8.2 M5.2 9.2 H8.2")
+	vecAllCommits   = lineIcon(13, 13, "M1 6.5 H4 M9 6.5 H12 M9 6.5 C9 9.8 4 9.8 4 6.5 C4 3.2 9 3.2 9 6.5 Z")
+	vecRight        = lineIcon(10, 10, "M3.5 2 L6.5 5 L3.5 8")
+	vecDown         = lineIcon(10, 10, "M2 3.5 L5 6.5 L8 3.5")
+	vecRefresh      = lineIcon(13, 13, "M11 5 A4.7 4.7 0 1 0 11 8.5 M11.3 1.8 V5.2 H7.9")
+	vecFetch        = lineIcon(12, 12, "M6 1.3 V7.1 M3.8 5 L6 7.2 L8.2 5 M2 8.2 V10.5 H10 V8.2")
+	vecPull         = lineIcon(12, 12, "M6 1.5 V10 M2.8 6.8 L6 10 L9.2 6.8")
+	vecPush         = lineIcon(12, 12, "M6 10.5 V2 M2.8 5.2 L6 2 L9.2 5.2")
+	vecStash        = lineIcon(12, 12, "M1 2 H11 V4.3 H1 Z M2.2 4.3 V10.4 H9.8 V4.3 M4.7 6.6 H7.3")
+	vecExternal     = lineIcon(12, 12, "M5 2 H1.7 V10.3 H10 V6.8 M7.1 1.6 H10.6 V5.1 M10.6 1.6 L5.6 6.6")
+	vecSearch       = lineIcon(13, 13, "M9 5.5 A3.5 3.5 0 1 1 2 5.5 A3.5 3.5 0 1 1 9 5.5 Z M8 8 L11.5 11.5")
+	vecStop         = lineIcon(10, 10, "M2 2 H8 V8 H2 Z")
+	vecClose        = lineIcon(10, 10, "M2 2 L8 8 M8 2 L2 8")
+	vecCheck        = lineIcon(10, 10, "M1.5 5.2 L3.8 7.5 L8.6 2.8")
+	vecTreeView     = lineIcon(12, 12, "M1 3 Q1 2 2 2 H5 L6.5 3.8 H10 Q11 3.8 11 4.8 V9.4 Q11 10.4 10 10.4 H2 Q1 10.4 1 9.4 Z")
+	vecFlatView     = lineIcon(12, 12, "M1.5 2.5 H10.5 M1.5 6 H10.5 M1.5 9.5 H10.5")
+)
+
+func vecChevron(open bool, color s.Color) ui.Element {
+	if open {
+		return vecDown(color)
+	}
+	return vecRight(color)
+}
+
+func vecCircle(filled bool, color s.Color) ui.Element {
+	return ui.Box().Style(s.Width(12), s.Height(10), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+		circle := ui.Rect{X: r.X + (r.W-8)/2, Y: r.Y + (r.H-8)/2, W: 8, H: 8}
+		if filled {
+			p.Fill(circle, color, 4)
+			return
+		}
+		p.Border(circle, color, 1.25, 4)
+	})
+}
+
+var (
+	heroPine      = ui.MustParsePath("M15 3 L5 32 H25 Z")
+	companionPine = ui.MustParsePath("M35 12 L27 32 H43 Z")
+	groveGround   = ui.MustParsePath("M15 32 V42 M35 32 V42 M5 42 H43").Cap(ui.RoundCap)
+)
+
+func groveWatermark(p theme.Palette) ui.Element {
+	return ui.Box().Style(s.Width(48), s.Height(48), s.NoShrink(true)).Draw(func(painter *ui.Painter, r ui.Rect) {
+		painter.Transform(ui.Translation(r.X, r.Y), func() {
+			painter.FillPath(heroPine, p.TextPrimary.Alpha(.08))
+			painter.FillPath(companionPine, p.Accent.Alpha(.08))
+			painter.StrokePath(heroPine, 1.25, p.TextPrimary.Alpha(.15))
+			painter.StrokePath(companionPine, 1.25, p.Accent.Alpha(.18))
+			painter.StrokePath(groveGround, 1.5, p.TextPrimary.Alpha(.15))
+		})
+	})
+}

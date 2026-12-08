@@ -90,7 +90,7 @@ func lfsHeader(p theme.Palette, vm *ViewModel, act Actions, closeDialog func()) 
 			Tooltip("Download LFS objects without modifying working files (git lfs fetch)")
 		ActionButton(compact, "LFS Pull", BtnPrimary, blocked || act.LFSPull == nil, act.LFSPull).
 			Tooltip("Fetch and checkout LFS files (git lfs pull)")
-		MiniAction(p, "×", "Close Git LFS", false, closeDialog)
+		MiniAction(p, "", "Close Git LFS", false, closeDialog, vecClose)
 	})
 }
 
@@ -198,7 +198,7 @@ func lfsPatterns(read func() *ViewModel, palette func() theme.Palette, act Actio
 							Children(func() {
 								ui.Text(tracked).Tooltip(tracked).Style(s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption),
 									s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
-								MiniAction(p, "✕", "Untrack "+tracked, true, func() { act.LFSUntrack(tracked) }).
+								MiniAction(p, "", "Untrack "+tracked, true, func() { act.LFSUntrack(tracked) }, vecClose).
 									Disabled(actionsBlocked(vm) || vm.LFSBusy || !vm.LFSStatus.Installed || act.LFSUntrack == nil).
 									Style(s.Width(side), s.MinWidth(side), s.Height(side), s.Padding(0))
 							})
@@ -233,14 +233,14 @@ func lfsPath(p theme.Palette, path string) {
 }
 
 func lfsFileRow(p theme.Palette, vm *ViewModel, f model.LFSFile, act Actions) {
-	glyph, tip, color := "○", "Pointer only — not downloaded", p.HealthWarn
+	tip, color := "Pointer only — not downloaded", p.HealthWarn
 	if f.Downloaded {
-		glyph, tip, color = "●", "Downloaded locally", p.HealthOK
+		tip, color = "Downloaded locally", p.HealthOK
 	}
 	sizeWidth := max(66, float32(math.Ceil(float64(p.FontCaption*5.2))))
 	pullWidth := max(44, float32(math.Ceil(float64(p.FontCaption*3.4))))
 	lfsListRow(p).Children(func() {
-		ui.Text(glyph).Tooltip(tip).Style(s.Width(12), s.NoShrink(true), s.TextAlign(s.Center), s.FontSize(p.FontCaption), s.TextColor(color))
+		vecCircle(f.Downloaded, color).Label(tip).Tooltip(tip)
 		lfsPath(p, f.Path)
 		ui.Text(FormatBytes(f.SizeBytes)).Style(s.Width(sizeWidth), s.TextAlign(s.End), s.NoShrink(true), s.Font(theme.FontMono),
 			s.FontSize(p.FontCaption), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))

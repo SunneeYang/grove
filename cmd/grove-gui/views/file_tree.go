@@ -19,6 +19,7 @@ type fileGroup struct {
 	title    string
 	files    []model.FileChange
 	editable bool
+	staged   bool
 }
 
 type fileTreeEntry struct {
@@ -27,6 +28,7 @@ type fileTreeEntry struct {
 	collapsed             bool
 	file                  model.FileChange
 	editable              bool
+	staged                bool
 	section               bool
 }
 
@@ -104,7 +106,7 @@ func fileTreeRows(group fileGroup, tree bool, collapsed map[string]bool) []fileT
 			dir := path + name
 			key := prefix + "dir:" + dir
 			rows = append(rows, fileTreeEntry{key: key, label: name, directory: dir, depth: depth,
-				count: child.count, collapsed: collapsed[key]})
+				count: child.count, collapsed: collapsed[key], editable: group.editable, staged: group.staged})
 			if !collapsed[key] {
 				visit(child, dir+"/", depth+1)
 			}
@@ -119,18 +121,26 @@ func fileTreeRows(group fileGroup, tree bool, collapsed map[string]bool) []fileT
 }
 
 func fileTree(read func() *ViewModel, palette func() theme.Palette, act Actions, collapsed *ui.Signal[map[string]bool], totalFiles func(*ViewModel) []model.FileChange, groups func(*ViewModel, []model.FileChange) []fileGroup, empty func(theme.Palette, *ViewModel)) {
+	results := fileFilterBar(read, palette, act, totalFiles)
+	fileTreeList(read, palette, act, collapsed, func() bool { return len(results()) > 0 }, func(vm *ViewModel) []fileGroup {
+		return groups(vm, results())
+	}, func() {
+		p, vm := palette(), read()
+		if len(totalFiles(vm)) == 0 {
+			empty(p, vm)
+		} else {
+			EmptyState(p, "No matching files", "")
+		}
+	})
+}
+
+func fileFilterBar(read func() *ViewModel, palette func() theme.Palette, act Actions, totalFiles func(*ViewModel) []model.FileChange) func() []model.FileChange {
 	search, changed := bindInputSignal(func() inputSnapshot {
 		vm := read()
 		return inputSnapshot{vm.FileFilter, vm.InputEdits.FileFilter}
 	}, act.SetFileFilter)
 	query := ui.NewMemo(func() string { return strings.ToLower(strings.TrimSpace(search.Get())) })
 	results := ui.NewMemoFunc(func() []model.FileChange { return filterFiles(totalFiles(read()), query.Get()) }, slices.Equal)
-	width := ui.NewSignal(float32(0))
-	toggle := func(key string, current bool) {
-		next := maps.Clone(collapsed.Get())
-		next[key] = !current
-		collapsed.Set(next)
-	}
 	ui.Row().Style(s.Width(s.Fill), s.Height(func() s.Length { return s.Px(palette().SearchHeight + 2) }), s.NoShrink(true), s.Padding(0, 8), s.Gap(6), s.Align(s.Center),
 		s.Background(func() s.Color { return palette().BgPane }), s.BorderWidth(0, 0, 1, 0),
 		s.BorderColor(func() s.Color { return palette().BorderHairline })).Children(func() {
@@ -139,11 +149,11 @@ func fileTree(read func() *ViewModel, palette func() theme.Palette, act Actions,
 			s.Radius(5), s.FontSize(func() float32 { return palette().FontCaption }), s.Background(func() s.Color { return palette().BgInput }))
 		ui.Dynamic(func() {
 			vm, p := read(), palette()
-			label := "Flat"
+			label, icon := "Flat", vecFlatView
 			if vm.FileTreeMode {
-				label = "Tree"
+				label, icon = "Tree", vecTreeView
 			}
-			MiniAction(p, label, "Switch between folder tree and flat list", false, act.ToggleFileTreeMode)
+			MiniAction(p, "", "Switch between folder tree and flat list", false, act.ToggleFileTreeMode, icon).Label(label)
 			total, shown := len(totalFiles(vm)), len(results.Get())
 			count := fmt.Sprint(total)
 			if shown != total {
@@ -152,23 +162,20 @@ func fileTree(read func() *ViewModel, palette func() theme.Palette, act Actions,
 			telemetryNum(p, count, p.TextMuted)
 		})
 	})
+	return results.Get
+}
 
-	ui.DynamicOn(func() bool { return len(results.Get()) > 0 }, func(hasFiles bool) {
+func fileTreeList(read func() *ViewModel, palette func() theme.Palette, act Actions, collapsed *ui.Signal[map[string]bool], hasFiles func() bool, groups func(*ViewModel) []fileGroup, empty func()) {
+	width := ui.NewSignal(float32(0))
+	ui.DynamicOn(hasFiles, func(hasFiles bool) {
 		if !hasFiles {
-			ui.Dynamic(func() {
-				p, vm := palette(), read()
-				if len(totalFiles(vm)) == 0 {
-					empty(p, vm)
-				} else {
-					EmptyState(p, "No matching files", "")
-				}
-			})
+			ui.Dynamic(empty)
 			return
 		}
 		list := ui.List(func() []fileTreeEntry {
 			vm, folders := read(), collapsed.Get()
 			var rows []fileTreeEntry
-			for _, group := range groups(vm, results.Get()) {
+			for _, group := range groups(vm) {
 				rows = append(rows, fileTreeRows(group, vm.FileTreeMode, folders)...)
 			}
 			return rows
@@ -179,26 +186,17 @@ func fileTree(read func() *ViewModel, palette func() theme.Palette, act Actions,
 			}
 			ui.Dynamic(func() {
 				p := palette()
-				toggleOpen := func() { toggle(entry.key, entry.collapsed) }
-				switch {
-				case entry.section:
-					var action func()
-					if entry.editable {
-						action = func() {
-							if entry.label == "Staged" {
-								MiniAction(p, "−All", "Unstage all", false, act.UnstageAll)
-							} else {
-								MiniAction(p, "+All", "Stage all", false, act.StageAll)
-							}
-						}
-					}
-					if action == nil {
-						SectionHeader(p, entry.label, entry.count, !entry.collapsed, toggleOpen)
-					} else {
-						SectionHeader(p, entry.label, entry.count, !entry.collapsed, toggleOpen, action)
-					}
-				case entry.directory != "":
-					fileFolderRow(p, entry, toggleOpen)
+				toggleOpen := func() {
+					next := maps.Clone(collapsed.Get())
+					next[entry.key] = !entry.collapsed
+					collapsed.Set(next)
+				}
+				if entry.section {
+					SectionHeader(p, entry.label, -1, !entry.collapsed, toggleOpen, func() {
+						Badge(p, fmt.Sprint(entry.count), p.Removed, p.RemovedBg)
+					})
+				} else {
+					fileFolderRow(p, entry, toggleOpen, read, act)
 				}
 			})
 		}).EstimatedRowHeight(ui.Untrack(palette).FileRowHeight).Overscan(8).OnWidth(func(w float32) { width.Set(w) }).
@@ -211,34 +209,59 @@ func folderIndent(depth int) float32 {
 	return 8 + float32(min(depth, 7))*theme.FileTreeIndentStep
 }
 
-func disclosureText(p theme.Palette, open bool) {
-	glyph := "▸"
-	if open {
-		glyph = "▾"
-	}
-	ui.Text(glyph).Style(s.Width(12), s.NoShrink(true), s.TextAlign(s.Center), s.TextColor(p.TextMuted))
-}
-
-func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func()) {
-	label := "Collapse folder " + entry.directory
+func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read func() *ViewModel, act Actions) {
+	dir := entry.directory
+	label := "Collapse folder " + dir
 	if entry.collapsed {
-		label = "Expand folder " + entry.directory
+		label = "Expand folder " + dir
 	}
-	ui.ButtonBase().Label(label).Expanded(!entry.collapsed).Tooltip(entry.directory).OnClick(toggle).
-		Style(s.Height(p.ExplorerRowHeight), s.Margin(0, 4), s.Padding(0, 8, 0, folderIndent(entry.depth)), s.Radius(5),
-			s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgHover))).
-		Children(func() {
-			disclosureText(p, !entry.collapsed)
-			ui.Box().Style(s.Width(13), s.Height(11), s.NoShrink(true)).Draw(func(painter *ui.Painter, r ui.Rect) {
-				painter.Fill(ui.Rect{X: r.X + 1, Y: r.Y, W: 6, H: 5}, p.FolderIcon, 1.5)
-				painter.Fill(ui.Rect{X: r.X, Y: r.Y + 3, W: r.W, H: 8}, p.FolderIcon, 2)
-			})
-			ui.Text(entry.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
-				s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
-			if entry.collapsed {
-				telemetryNum(p, fmt.Sprint(entry.count), p.TextMuted)
+	reveal := ui.NewSignal(false)
+	row := ui.Row().Style(s.Height(p.ExplorerRowHeight), s.Margin(0, 4), s.Padding(0, 8, 0, folderIndent(entry.depth)),
+		s.Radius(5), s.Align(s.Center), s.Gap(5), s.Hover(s.Background(p.BgHover))).
+		OnHover(func(in bool) { reveal.Set(in) })
+	menuLabel, symbol, tip, stage := "Stage Folder", "+", "Stage folder "+dir, act.StageFolder
+	if entry.staged {
+		menuLabel, symbol, tip, stage = "Unstage Folder", "−", "Unstage folder "+dir, act.UnstageFolder
+	}
+	blocked := func() bool { return actionsBlocked(read()) }
+	if entry.editable {
+		row.ContextMenu(func(m *ui.Menu) {
+			m.Item(menuLabel).Disabled(blocked() || stage == nil).OnClick(func() { stage(dir) })
+			if !entry.staged {
+				m.Item("Discard Changes in Folder…").Danger().Disabled(blocked() || act.RequestDiscardFolder == nil).
+					OnClick(func() { act.RequestDiscardFolder(dir) })
 			}
 		})
+	}
+	row.Children(func() {
+		ui.ButtonBase().Label(label).Expanded(!entry.collapsed).Tooltip(dir).OnClick(toggle).
+			Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer)).
+			Children(func() {
+				vecChevron(!entry.collapsed, p.TextMuted)
+				vecRepoFolder(p.TextMuted)
+				ui.Text(entry.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
+					s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+				if entry.collapsed {
+					telemetryNum(p, fmt.Sprint(entry.count), p.TextMuted)
+				}
+			})
+		if entry.editable {
+			show := func() float32 {
+				if reveal.Get() {
+					return 1
+				}
+				return 0
+			}
+			if stage != nil {
+				MiniAction(p, symbol, tip, false, func() { stage(dir) }).Disabled(blocked).
+					Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)))
+			}
+			if !entry.staged && act.RequestDiscardFolder != nil {
+				MiniAction(p, "", "Discard folder "+dir, true, func() { act.RequestDiscardFolder(dir) }, vecClose).Disabled(blocked).
+					Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)))
+			}
+		}
+	})
 }
 
 func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry fileTreeEntry, width func() float32, act Actions) {
@@ -290,7 +313,7 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 		}
 		m.Separator()
 		m.Item("Copy Relative Path").OnClick(copyPath)
-		m.Item("Open in Cursor").Disabled(act.OpenFileExternal == nil).OnClick(func() { act.OpenFileExternal(f.Path) })
+		m.Item("Open in " + vm.editorLabel()).Disabled(act.OpenFileExternal == nil || vm.externalApps().Editor == "").OnClick(func() { act.OpenFileExternal(f.Path) })
 		m.Item("Reveal in Finder").Disabled(act.RevealFileInFinder == nil).OnClick(func() { act.RevealFileInFinder(f.Path) })
 	})
 	row.Children(func() {
@@ -319,25 +342,19 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 		}).Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer)).
 			Children(func() {
 				ui.Dynamic(func() {
-					p, selected := palette(), selected()
-					fg, add, remove, muted := p.TextPrimary, p.Added, p.Removed, p.TextMuted
-					if selected {
-						fg = p.TextInverse
-						add, remove, muted = fg.Alpha(.82), fg.Alpha(.82), fg.Alpha(.82)
-					}
-
-					gitStatusBadge(p, f.Status, selected)
-					ui.Text(entry.label).Style(s.MinWidth(0), s.FontSize(p.FontBodySm), s.TextColor(fg),
+					p := palette()
+					GitStatusBadge(p, f.Status)
+					ui.Text(entry.label).Style(s.MinWidth(0), s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary),
 						s.SingleLine(true), s.Ellipsis("…"))
 					if !read().FileTreeMode {
 						dir, _ := splitDirBase(f.Path)
 						ui.Text(strings.TrimSuffix(dir, "/")).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption),
-							s.TextColor(muted), s.SingleLine(true), s.Ellipsis("…"))
+							s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
 					} else {
 						ui.Spacer()
 					}
 					if !entry.editable && width()-pad() >= 176 {
-						fileStats(p, f.Additions, f.Deletions, add, remove)
+						fileStats(p, f.Additions, f.Deletions, p.Added, p.Removed)
 					}
 				})
 			})
@@ -352,15 +369,15 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 					return 0
 				}
 				if f.Staged && act.UnstageFile != nil {
-					miniAction(p, "−", "Unstage "+f.Path, false, selected, func() { act.UnstageFile(f.Path) }).
+					MiniAction(p, "−", "Unstage "+f.Path, false, func() { act.UnstageFile(f.Path) }).
 						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)))
 				}
 				if !f.Staged && act.StageFile != nil {
-					miniAction(p, "+", "Stage "+f.Path, false, selected, func() { act.StageFile(f.Path) }).
+					MiniAction(p, "+", "Stage "+f.Path, false, func() { act.StageFile(f.Path) }).
 						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)))
 				}
 				if !f.Staged && act.RequestDiscard != nil {
-					miniAction(p, "✕", "Discard "+f.Path, true, selected, func() { act.RequestDiscard(f.Path) }).
+					MiniAction(p, "", "Discard "+f.Path, true, func() { act.RequestDiscard(f.Path) }, vecClose).
 						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)))
 				}
 			}

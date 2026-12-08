@@ -63,7 +63,7 @@ const (
 	RepoNavWidth                     = config.RepoNavDefaultWidth
 	RepoNavMinWidth                  = config.RepoNavMinWidth
 	RepoNavMaxWidth                  = config.RepoNavMaxWidth
-	MainStageMinWidth        float32 = 500
+	MainStageMinWidth        float32 = 570
 	ChangesDefaultWidth              = config.ChangesDefaultWidth
 	ChangesMinWidth                  = config.ChangesMinWidth
 	ChangesMaxWidth                  = config.ChangesMaxWidth
@@ -85,7 +85,7 @@ const (
 	CommitSummaryBarHeight   float32 = 28
 	FileTreeIndentStep       float32 = 14
 	ConflictBannerHeight     float32 = 36
-	ToolbarHeight            float32 = 36
+	ToolbarHeight            float32 = 44
 	SubHeaderHeight          float32 = 32
 	GroupHeaderHeight        float32 = 24
 	RepoRowHeight            float32 = 28
@@ -93,6 +93,10 @@ const (
 	FileRowHeight            float32 = 24
 	HunkHeaderHeight         float32 = 28
 	DiffLineHeight           float32 = 20
+
+	ChangesUnstagedDefaultPct = config.ChangesUnstagedDefaultPct
+	ChangesUnstagedMinPct     = config.ChangesUnstagedMinPct
+	ChangesUnstagedMaxPct     = config.ChangesUnstagedMaxPct
 
 	RadiusSm    float32 = 4
 	RadiusMd    float32 = 6
@@ -143,6 +147,7 @@ type Palette struct {
 	// Semantic & Git
 	Accent                                    style.Color
 	AccentFill                                style.Color
+	AccentText                                style.Color
 	AccentHover                               style.Color
 	AccentPressed                             style.Color
 	AccentSubtle                              style.Color
@@ -175,7 +180,6 @@ type Palette struct {
 	TagBadge                                  style.Color
 	TagBadgeBg                                style.Color
 	TagBadgeBorder                            style.Color
-	FolderIcon                                style.Color
 	FileSelectedBg                            style.Color
 	BannerWarnBg                              style.Color
 	BannerWarnBorder                          style.Color
@@ -199,10 +203,12 @@ type LaneColor struct {
 	Stroke, PillBg, PillBorder, PillText, ActiveBg, ActiveBorder, ActiveText style.Color
 }
 
-func laneColor(stroke, bg, border, text, activeBg, activeBorder, activeText string) LaneColor {
+func laneColor(stroke, text string) LaneColor {
+	line := style.Hex(stroke)
+	fg := style.Hex(text)
 	return LaneColor{
-		Stroke: style.Hex(stroke), PillBg: style.Hex(bg), PillBorder: style.Hex(border), PillText: style.Hex(text),
-		ActiveBg: style.Hex(activeBg), ActiveBorder: style.Hex(activeBorder), ActiveText: style.Hex(activeText),
+		Stroke: line, PillBg: line.Alpha(.13), PillBorder: line.Alpha(.26), PillText: fg,
+		ActiveBg: line.Alpha(.14), ActiveBorder: line.Alpha(.43), ActiveText: fg,
 	}
 }
 
@@ -217,38 +223,39 @@ var lightPalette = withGraphStrokes(Palette{
 	Dark: false,
 
 	BgCanvas:           style.Hex("#FFFFFF"),
-	BgSidebar:          style.Hex("#F2F2EF"),
-	BgPane:             style.Hex("#F7F7F5"),
+	BgSidebar:          style.Hex("#F2F3F5"),
+	BgPane:             style.Hex("#F8F9FA"),
 	BgElevated:         style.Hex("#FFFFFF"),
-	BgControl:          style.Hex("#ECECE8"),
-	BgHover:            style.RGBA(24, 24, 27, 0.05),
-	BgPressed:          style.RGBA(24, 24, 27, 0.09),
-	BgSelected:         style.RGBA(15, 118, 110, 0.11),
-	BgSelectedInactive: style.RGBA(24, 24, 27, 0.07),
-	BgInput:            style.Hex("#EDEDEA"),
-	BgToolbar:          style.Hex("#F2F2EF"),
+	BgControl:          style.Hex("#E9EBEE"),
+	BgHover:            style.RGBA(15, 23, 42, 0.045),
+	BgPressed:          style.RGBA(15, 23, 42, 0.08),
+	BgSelected:         style.RGBA(13, 148, 136, 0.1),
+	BgSelectedInactive: style.RGBA(15, 23, 42, 0.06),
+	BgInput:            style.Hex("#EEEFF2"),
+	BgToolbar:          style.Hex("#F8F9FA"),
 	ToastBg:            style.Hex("#1C1E22"),
 	ToastText:          style.Hex("#F4F5F7"),
 	Backdrop:           style.RGBA(15, 17, 21, 0.28),
 
-	BorderHairline: style.RGBA(24, 24, 27, 0.09),
-	BorderFocus:    style.RGBA(15, 118, 110, 0.55),
-	BorderStrong:   style.RGBA(24, 24, 27, 0.16),
+	BorderHairline: style.RGBA(15, 23, 42, 0.075),
+	BorderFocus:    style.RGBA(13, 148, 136, 0.5),
+	BorderStrong:   style.RGBA(15, 23, 42, 0.13),
 
 	TextPrimary:   style.Hex("#18191B"),
 	TextSecondary: style.Hex("#4E525A"),
 	TextMuted:     style.Hex("#7A808A"),
 	TextInverse:   style.Hex("#FFFFFF"),
 
-	Accent:          style.Hex("#0F766E"),
-	AccentFill:      style.Hex("#0F766E"),
-	AccentHover:     style.Hex("#0D645D"),
-	AccentPressed:   style.Hex("#0A524C"),
-	AccentSubtle:    style.RGBA(15, 118, 110, 0.11),
-	CompareBg:       style.RGBA(15, 118, 110, 0.14),
+	Accent:          style.Hex("#0D9488"),
+	AccentFill:      style.Hex("#0D9488"),
+	AccentText:      style.Hex("#071715"),
+	AccentHover:     style.Hex("#0B7F75"),
+	AccentPressed:   style.Hex("#096960"),
+	AccentSubtle:    style.RGBA(13, 148, 136, 0.1),
+	CompareBg:       style.RGBA(13, 148, 136, 0.14),
 	CompareBadgeB:   style.Hex("#6D28D9"),
 	CompareBadgeBBg: style.RGBA(109, 40, 217, 0.12),
-	Selection:       style.RGBA(15, 118, 110, 0.22),
+	Selection:       style.RGBA(13, 148, 136, 0.22),
 	Added:           style.Hex("#1A7F37"),
 	AddedBg:         style.RGBA(26, 127, 55, 0.10),
 	AddedWordBg:     style.RGBA(26, 127, 55, 0.24),
@@ -263,8 +270,8 @@ var lightPalette = withGraphStrokes(Palette{
 	HealthOK:        style.Hex("#16A34A"),
 	HealthWarn:      style.Hex("#D97706"),
 	HealthErr:       style.Hex("#DC2626"),
-	WorktreeBadge:   style.Hex("#6D28D9"),
-	WorktreeBadgeBg: style.RGBA(109, 40, 217, 0.10),
+	WorktreeBadge:   style.Hex("#64748B"),
+	WorktreeBadgeBg: style.RGBA(15, 23, 42, 0.06),
 	StagedBadge:     style.Hex("#1A7F37"),
 	StagedBadgeBg:   style.RGBA(26, 127, 55, 0.11),
 	HunkHeaderBg:    style.Hex("#F3F5F7"),
@@ -272,20 +279,19 @@ var lightPalette = withGraphStrokes(Palette{
 	Danger:          style.Hex("#CF222E"),
 	DangerBg:        style.RGBA(207, 34, 46, 0.09),
 	GraphLaneColors: [8]LaneColor{
-		laneColor("#C27803", "#FEF3C7", "#D99B26", "#8A4F00", "#FDE68A", "#B4690E", "#5C3400"),
-		laneColor("#C25E00", "#FFEDD5", "#DF8A43", "#9A4300", "#FED7AA", "#C25E00", "#662B00"),
-		laneColor("#DC2626", "#FEE2E2", "#E87171", "#B91C1C", "#FECACA", "#DC2626", "#7F1D1D"),
-		laneColor("#15803D", "#DCFCE7", "#4EAD6F", "#166534", "#BBF7D0", "#15803D", "#14532D"),
-		laneColor("#0284C7", "#E0F2FE", "#4DA8DA", "#0369A1", "#BAE6FD", "#0284C7", "#0C4A6E"),
-		laneColor("#DB2777", "#FCE7F3", "#E675A8", "#9D174D", "#FBCFE8", "#DB2777", "#701A43"),
-		laneColor("#7C3AED", "#F3E8FF", "#A77DF2", "#6D28D9", "#DDD6FE", "#7C3AED", "#4C1D95"),
-		laneColor("#0F766E", "#CCFBF1", "#45A89F", "#115E59", "#99F6E4", "#0F766E", "#134E4A"),
+		laneColor("#428F85", "#286860"),
+		laneColor("#5E83A2", "#3A6082"),
+		laneColor("#A27E4E", "#77572E"),
+		laneColor("#8C77A3", "#6B5484"),
+		laneColor("#6D926E", "#446D4B"),
+		laneColor("#A5767D", "#85555E"),
+		laneColor("#73849D", "#526580"),
+		laneColor("#6E909B", "#436B78"),
 	},
-	TagBadge:         style.Hex("#4338CA"),
-	TagBadgeBg:       style.RGBA(99, 102, 241, 0.11),
-	TagBadgeBorder:   style.RGBA(99, 102, 241, 0.36),
-	FolderIcon:       style.Hex("#3B82F6"),
-	FileSelectedBg:   style.Hex("#1A6FE0"),
+	TagBadge:         style.Hex("#586476"),
+	TagBadgeBg:       style.RGBA(15, 23, 42, 0.06),
+	TagBadgeBorder:   style.RGBA(15, 23, 42, 0.14),
+	FileSelectedBg:   style.RGBA(13, 148, 136, 0.12),
 	BannerWarnBg:     style.Hex("#FEF3C7"),
 	BannerWarnBorder: style.RGBA(217, 119, 6, 0.30),
 	BannerWarnText:   style.Hex("#78350F"),
@@ -306,80 +312,80 @@ var lightPalette = withGraphStrokes(Palette{
 var darkPalette = withGraphStrokes(Palette{
 	Dark: true,
 
-	BgCanvas:           style.Hex("#141517"),
-	BgSidebar:          style.Hex("#17181B"),
-	BgPane:             style.Hex("#1A1B1E"),
-	BgElevated:         style.Hex("#222428"),
-	BgControl:          style.Hex("#26282D"),
-	BgHover:            style.RGBA(255, 255, 255, 0.06),
-	BgPressed:          style.RGBA(255, 255, 255, 0.10),
-	BgSelected:         style.RGBA(46, 196, 182, 0.16),
-	BgSelectedInactive: style.RGBA(255, 255, 255, 0.08),
-	BgInput:            style.Hex("#101113"),
-	BgToolbar:          style.Hex("#17181B"),
+	BgCanvas:           style.Hex("#111215"),
+	BgSidebar:          style.Hex("#181A1F"),
+	BgPane:             style.Hex("#15171B"),
+	BgElevated:         style.Hex("#1D1F25"),
+	BgControl:          style.Hex("#20232A"),
+	BgHover:            style.RGBA(255, 255, 255, 0.045),
+	BgPressed:          style.RGBA(255, 255, 255, 0.08),
+	BgSelected:         style.RGBA(20, 184, 166, 0.14),
+	BgSelectedInactive: style.RGBA(255, 255, 255, 0.06),
+	BgInput:            style.Hex("#0D0E11"),
+	BgToolbar:          style.Hex("#15171B"),
 	ToastBg:            style.Hex("#282B31"),
 	ToastText:          style.Hex("#F2F4F8"),
 	Backdrop:           style.RGBA(0, 0, 0, 0.56),
 
-	BorderHairline: style.RGBA(255, 255, 255, 0.08),
-	BorderFocus:    style.RGBA(46, 196, 182, 0.60),
-	BorderStrong:   style.RGBA(255, 255, 255, 0.15),
+	BorderHairline: style.RGBA(255, 255, 255, 0.065),
+	BorderFocus:    style.RGBA(20, 184, 166, 0.55),
+	BorderStrong:   style.RGBA(255, 255, 255, 0.12),
 
-	TextPrimary:   style.Hex("#ECEEF2"),
-	TextSecondary: style.Hex("#A6ACB8"),
-	TextMuted:     style.Hex("#6E7480"),
+	TextPrimary:   style.Hex("#EDEEF0"),
+	TextSecondary: style.Hex("#9FA5B0"),
+	TextMuted:     style.Hex("#6B7280"),
 	TextInverse:   style.Hex("#FFFFFF"),
 
-	Accent:          style.Hex("#2EC4B6"),
-	AccentFill:      style.Hex("#168074"),
-	AccentHover:     style.Hex("#1C9688"),
-	AccentPressed:   style.Hex("#116A60"),
-	AccentSubtle:    style.RGBA(46, 196, 182, 0.16),
-	CompareBg:       style.RGBA(46, 196, 182, 0.18),
+	Accent:          style.Hex("#14B8A6"),
+	AccentFill:      style.Hex("#0F9688"),
+	AccentText:      style.Hex("#071715"),
+	AccentHover:     style.Hex("#14A899"),
+	AccentPressed:   style.Hex("#0D7D72"),
+	AccentSubtle:    style.RGBA(20, 184, 166, 0.14),
+	CompareBg:       style.RGBA(20, 184, 166, 0.18),
 	CompareBadgeB:   style.Hex("#C4B5FD"),
 	CompareBadgeBBg: style.RGBA(167, 139, 250, 0.16),
-	Selection:       style.RGBA(46, 196, 182, 0.30),
-	Added:           style.Hex("#3FB950"),
-	AddedBg:         style.RGBA(63, 185, 80, 0.13),
-	AddedWordBg:     style.RGBA(63, 185, 80, 0.30),
-	Removed:         style.Hex("#F85149"),
-	RemovedBg:       style.RGBA(248, 81, 73, 0.13),
-	RemovedWordBg:   style.RGBA(248, 81, 73, 0.30),
-	Modified:        style.Hex("#E3A02B"),
+	Selection:       style.RGBA(20, 184, 166, 0.26),
+	Added:           style.Hex("#34D399"),
+	AddedBg:         style.RGBA(52, 211, 153, 0.13),
+	AddedWordBg:     style.RGBA(52, 211, 153, 0.3),
+	Removed:         style.Hex("#F87171"),
+	RemovedBg:       style.RGBA(248, 113, 113, 0.13),
+	RemovedWordBg:   style.RGBA(248, 113, 113, 0.3),
+	Modified:        style.Hex("#E5A93B"),
 	Untracked:       style.Hex("#8B949E"),
 	Renamed:         style.Hex("#A78BFA"),
-	Ahead:           style.Hex("#38BDF8"),
-	Behind:          style.Hex("#FB923C"),
+	Ahead:           style.Hex("#67B8E8"),
+	Behind:          style.Hex("#E8965A"),
 	HealthOK:        style.Hex("#34D399"),
-	HealthWarn:      style.Hex("#FBBF24"),
+	HealthWarn:      style.Hex("#E5A93B"),
 	HealthErr:       style.Hex("#F87171"),
-	WorktreeBadge:   style.Hex("#C4B5FD"),
-	WorktreeBadgeBg: style.RGBA(167, 139, 250, 0.14),
-	StagedBadge:     style.Hex("#4ADE80"),
-	StagedBadgeBg:   style.RGBA(74, 222, 128, 0.14),
+	WorktreeBadge:   style.Hex("#8E95A3"),
+	WorktreeBadgeBg: style.RGBA(255, 255, 255, 0.06),
+	StagedBadge:     style.Hex("#34D399"),
+	StagedBadgeBg:   style.RGBA(52, 211, 153, 0.12),
 	HunkHeaderBg:    style.Hex("#1C2026"),
 	HunkHeaderText:  style.Hex("#8B949E"),
-	Danger:          style.Hex("#F85149"),
-	DangerBg:        style.RGBA(248, 81, 73, 0.14),
+	Danger:          style.Hex("#F87171"),
+	DangerBg:        style.RGBA(248, 113, 113, 0.12),
 	GraphLaneColors: [8]LaneColor{
-		laneColor("#E5A033", "#332612", "#B87D22", "#F6C667", "#4D3510", "#E5A033", "#FFF3D6"),
-		laneColor("#D88A4B", "#2F2116", "#A86834", "#F0B27A", "#472D16", "#D88A4B", "#FFEAD6"),
-		laneColor("#E5534B", "#331818", "#B53D37", "#FF8A82", "#4D1D1B", "#E5534B", "#FFE4E2"),
-		laneColor("#3FB950", "#162C1B", "#2E8A3B", "#74E082", "#1C3D23", "#3FB950", "#DCFCE7"),
-		laneColor("#3B9EFF", "#152638", "#2B77C4", "#7CC4FF", "#1B3857", "#3B9EFF", "#E0F2FE"),
-		laneColor("#E05D97", "#321926", "#AD4272", "#F792BE", "#4A1F36", "#E05D97", "#FCE7F3"),
-		laneColor("#A371F7", "#261C38", "#7C52C4", "#C7A6FF", "#382657", "#A371F7", "#F3E8FF"),
-		laneColor("#2EC4B6", "#132B29", "#219489", "#6DE3D7", "#183F3C", "#2EC4B6", "#CCFBF1"),
+		laneColor("#279E95", "#82C9C0"),
+		laneColor("#729AB9", "#A8C5DE"),
+		laneColor("#B49468", "#D4B68A"),
+		laneColor("#A190B5", "#C7B6D9"),
+		laneColor("#789C80", "#A7C5AC"),
+		laneColor("#AE8083", "#D3A6A9"),
+		laneColor("#8294AD", "#AEBDD1"),
+		laneColor("#799EAA", "#A6C5CE"),
 	},
-	TagBadge:         style.Hex("#A5B4FC"),
-	TagBadgeBg:       style.RGBA(129, 140, 248, 0.16),
-	TagBadgeBorder:   style.RGBA(129, 140, 248, 0.45),
-	FolderIcon:       style.Hex("#5BA8F5"),
-	FileSelectedBg:   style.Hex("#1D6FD8"),
+	TagBadge:         style.Hex("#9CA3AF"),
+	TagBadgeBg:       style.RGBA(255, 255, 255, 0.06),
+	TagBadgeBorder:   style.RGBA(255, 255, 255, 0.14),
+	FileSelectedBg:   style.RGBA(20, 184, 166, 0.16),
 	BannerWarnBg:     style.Hex("#262015"),
 	BannerWarnBorder: style.RGBA(251, 191, 36, 0.30),
 	BannerWarnText:   style.Hex("#FDE68A"),
-	BehindBg:         style.RGBA(251, 146, 60, 0.14),
+	BehindBg:         style.RGBA(232, 150, 90, 0.12),
 
 	SynKeyword:     style.Hex("#F472B6"),
 	SynString:      style.Hex("#86EFAC"),
@@ -440,7 +446,7 @@ func (p Palette) UIThemeFor(m Metrics) *ui.Theme {
 	t.Accent = p.AccentFill
 	t.AccentHover = p.AccentHover
 	t.AccentPressed = p.AccentPressed
-	t.AccentText = p.TextInverse
+	t.AccentText = p.AccentText
 	t.InactiveAccent = p.BgSelectedInactive
 	t.Danger = p.Danger
 	t.Warning = p.HealthWarn

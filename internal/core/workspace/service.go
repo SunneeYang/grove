@@ -306,6 +306,18 @@ func (s *Service) BatchFetch(ctx context.Context, repoPaths []string) (model.Bat
 	return s.batch(ctx, repoPaths, "fetch", "fetch", "--prune")
 }
 
+func (s *Service) Fetch(ctx context.Context, path string) error {
+	repoPath, err := cleanPath(path)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(repoPath, ".git")); err != nil {
+		return fmt.Errorf("repository root %q: %w", repoPath, err)
+	}
+	_, err = s.runner.Run(ctx, repoPath, "fetch", "--prune")
+	return err
+}
+
 func (s *Service) BatchPullFF(ctx context.Context, repoPaths []string) (model.BatchResult, error) {
 	return s.batch(ctx, repoPaths, "pull", "pull", "--ff-only", "--no-rebase", "--no-autostash")
 }
@@ -408,7 +420,40 @@ func parallel(count, limit int, work func(int)) {
 	_ = group.Wait()
 }
 
+func (s *Service) OpenExternalApp(ctx context.Context, targetPath, appName string) error {
+	appName = strings.TrimSpace(appName)
+	if appName == "" || strings.HasPrefix(appName, "-") || strings.ContainsRune(appName, 0) {
+		return fmt.Errorf("invalid application name %q", appName)
+	}
+	path, err := cleanPath(targetPath)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	if output, err := exec.CommandContext(ctx, "/usr/bin/open", "-a", appName, path).CombinedOutput(); err != nil {
+		return fmt.Errorf("open %q with %q: %w: %s", path, appName, err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
 func (s *Service) OpenExternal(ctx context.Context, targetPath string, tool ExternalTool) error {
+	var appName string
+	switch tool {
+	case ToolEditor:
+		appName = s.cfg.External.Editor
+	case ToolGitGUI:
+		appName = s.cfg.External.GitGUI
+	case ToolTerminal:
+		appName = s.cfg.External.Terminal
+	}
+	if tool == ToolEditor || tool == ToolGitGUI || tool == ToolTerminal {
+		if strings.TrimSpace(appName) == "" {
+			return fmt.Errorf("no application configured for %q", tool)
+		}
+		return s.OpenExternalApp(ctx, targetPath, appName)
+	}
 	path, err := cleanPath(targetPath)
 	if err != nil {
 		return err
@@ -420,12 +465,6 @@ func (s *Service) OpenExternal(ctx context.Context, targetPath string, tool Exte
 	executable := "/usr/bin/open"
 	var args []string
 	switch tool {
-	case ToolEditor:
-		args = []string{"-a", s.cfg.External.Editor}
-	case ToolGitGUI:
-		args = []string{"-a", s.cfg.External.GitGUI}
-	case ToolTerminal:
-		args = []string{"-a", s.cfg.External.Terminal}
 	case ToolFinder:
 	case ToolLazygit:
 		if !info.IsDir() {
@@ -446,9 +485,6 @@ func (s *Service) OpenExternal(ctx context.Context, targetPath string, tool Exte
 		args = []string{"-e", lazygitScript, lazygit}
 	default:
 		return fmt.Errorf("unknown external tool %q", tool)
-	}
-	if len(args) == 2 && args[1] == "" {
-		return fmt.Errorf("no application configured for %q", tool)
 	}
 	if output, err := exec.CommandContext(ctx, executable, append(args, path)...).CombinedOutput(); err != nil {
 		return fmt.Errorf("open %q with %s: %w: %s", path, tool, err, strings.TrimSpace(string(output)))

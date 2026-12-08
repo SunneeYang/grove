@@ -14,13 +14,18 @@ import (
 	"strconv"
 	"strings"
 
+	"grove/internal/core/highlight"
 	"grove/internal/core/model"
 )
 
 const noNewline = "\\ No newline at end of file"
 
 func (s *Service) patch(ctx context.Context, repoPath string, command []string, change model.FileChange, opts DiffOptions) (model.FileDiff, error) {
-	result := model.FileDiff{Path: change.Path, OldPath: change.OldPath, Status: change.Status}
+	result := model.FileDiff{Kind: model.DiffKindText, Path: change.Path, OldPath: change.OldPath, Status: change.Status}
+	sources := func() (sourcePair, error) { return s.patchSources(ctx, repoPath, command, change, opts.Staged) }
+	if err := s.loadStructured(ctx, repoPath, &result, opts.TableDiffOptions, sources); err != nil || result.Kind == model.DiffKindImage || (result.Kind == model.DiffKindTable && strings.EqualFold(filepath.Ext(result.Path), ".xlsx")) {
+		return result, err
+	}
 	contextLines := opts.ContextLines
 	if contextLines == 0 {
 		contextLines = 3
@@ -45,7 +50,11 @@ func (s *Service) patch(ctx context.Context, repoPath string, command []string, 
 	if oldPath != change.Path {
 		paths = append(paths, oldPath)
 	}
-	args := slices.Concat([]string{"-c", "core.quotePath=true", "-c", "diff.suppressBlankEmpty=false"}, command, machineDiff, []string{
+	flags := machineDiff
+	if opts.IgnoreWhitespace {
+		flags = slices.Concat(flags, []string{"-w"})
+	}
+	args := slices.Concat([]string{"-c", "core.quotePath=true", "-c", "diff.suppressBlankEmpty=false"}, command, flags, []string{
 		"--patch", "--unified=" + strconv.Itoa(contextLines), "--src-prefix=a/", "--dst-prefix=b/",
 		"--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ",
 		"--line-prefix=", "--submodule=short", "--output=" + file.Name(), "--",
@@ -58,7 +67,7 @@ func (s *Service) patch(ctx context.Context, repoPath string, command []string, 
 	if err != nil || result.IsBinary || result.TooLarge {
 		return result, err
 	}
-	return s.finishPatch(result, raw, opts.Highlight)
+	return s.finishPatch(ctx, repoPath, result, raw, opts, sources)
 }
 
 // measure retains only a loadable diff. ReadSlice handles arbitrarily long
@@ -106,7 +115,11 @@ func (s *Service) measure(ctx context.Context, input io.Reader, result *model.Fi
 }
 
 func (s *Service) untrackedDiff(ctx context.Context, repoPath string, change model.FileChange, opts DiffOptions) (model.FileDiff, error) {
-	result := model.FileDiff{Path: change.Path, Status: change.Status}
+	result := model.FileDiff{Kind: model.DiffKindText, Path: change.Path, Status: change.Status}
+	sources := func() (sourcePair, error) { return sourcePair{next: fileSource{path: change.Path}}, nil }
+	if err := s.loadStructured(ctx, repoPath, &result, opts.TableDiffOptions, sources); err != nil || result.Kind == model.DiffKindImage || (result.Kind == model.DiffKindTable && strings.EqualFold(filepath.Ext(result.Path), ".xlsx")) {
+		return result, err
+	}
 	root, err := os.OpenRoot(repoPath)
 	if err != nil {
 		return result, err
@@ -139,19 +152,152 @@ func (s *Service) untrackedDiff(ctx context.Context, repoPath string, change mod
 			raw.WriteString(noNewline + "\n")
 		}
 	}
-	return s.finishPatch(result, raw.String(), opts.Highlight)
+	return s.finishPatch(ctx, repoPath, result, raw.String(), opts, sources)
 }
 
-func (s *Service) finishPatch(result model.FileDiff, raw string, highlight bool) (model.FileDiff, error) {
+func (s *Service) finishPatch(ctx context.Context, repoPath string, result model.FileDiff, raw string, opts DiffOptions, sources func() (sourcePair, error)) (model.FileDiff, error) {
 	hunks, err := parseHunks(raw)
 	if err != nil {
 		return result, err
 	}
 	result.Raw, result.Hunks = raw, hunks
-	if highlight && s.hl != nil {
-		s.hl.HighlightDiff(&result)
+	if opts.IgnoreWhitespace && result.Status != "?" {
+		for i := range result.Hunks {
+			result.Hunks[i].IgnoreWhitespace = true
+		}
+	}
+	stageContext := opts.IgnoreWhitespace && !opts.Staged && result.Status != "?"
+	var pair sourcePair
+	var oldData []byte
+	var sourceErr, oldErr error
+	var oldSize int64
+	if stageContext && len(hunks) > 0 {
+		pair, sourceErr = sources()
+		if sourceErr == nil {
+			oldData, oldSize, oldErr = s.readSource(ctx, repoPath, pair.old, s.limits.MaxFileBytes)
+		}
+		if oldData != nil {
+			setIndexContext(hunks, oldData)
+		}
+	}
+	published := false
+	publishPreview := func() {
+		if published || opts.PublishPreview == nil || result.Kind != model.DiffKindText || len(hunks) == 0 || ctx.Err() != nil {
+			return
+		}
+		// Publish immutable hunk lines. Enhancement only writes the private copy.
+		preview := result
+		preview.Hunks = slices.Clone(hunks)
+		for i := range preview.Hunks {
+			preview.Hunks[i].Lines = slices.Clone(hunks[i].Lines)
+		}
+		opts.PublishPreview(preview)
+		published = true
+	}
+	if result.FileBytes >= 65536 || result.TotalLines >= 500 {
+		publishPreview()
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if opts.Highlight && (len(hunks) > 0 || result.Status != "") {
+		if !stageContext || len(hunks) == 0 {
+			pair, sourceErr = sources()
+			if sourceErr == nil {
+				oldData, oldSize, oldErr = s.readSource(ctx, repoPath, pair.old, s.limits.MaxFileBytes)
+			}
+		}
+		var newData []byte
+		var newSize int64
+		var newErr error
+		if sourceErr == nil {
+			newData, newSize, newErr = s.readSource(ctx, repoPath, pair.next, s.limits.MaxFileBytes)
+		}
+		if max(oldSize, newSize) >= 65536 || max(sourceLineCount(oldData), sourceLineCount(newData)) >= 500 {
+			publishPreview()
+		}
+		if sourceErr == nil && oldErr == nil && newErr == nil &&
+			max(oldSize, newSize) <= s.limits.MaxFileBytes &&
+			bytes.IndexByte(oldData, 0) < 0 && bytes.IndexByte(newData, 0) < 0 {
+			result.OldLines, result.NewLines = sourceLines(oldData), sourceLines(newData)
+			if !sourcesMatchHunks(&result) {
+				result.OldLines, result.NewLines, oldData, newData = nil, nil, nil, nil
+			} else {
+				if s.hl != nil {
+					result.OldTokens, result.NewTokens = s.hl.HighlightDiffDocumentsContext(ctx, &result, oldData, newData)
+				}
+				if format := dataFormat(result.Path); format != "" && (pair.old.path == "" || dataFormat(pair.old.path) == format) {
+					result.SemanticData = compareData(ctx, format, oldData, newData, pair.old.path != "", pair.next.path != "", s.limits.MaxFileBytes)
+				}
+				if max(oldSize, newSize) <= highlight.MaxStructureBytes {
+					result.Structure = analyzeStructure(ctx, &result, oldData, newData)
+				}
+			}
+		}
+		if max(oldSize, newSize) > min(highlight.MaxStructureBytes, s.limits.MaxFileBytes) {
+			result.Structure = &model.StructuralDiff{Mode: "text", Reason: "budget"}
+		}
+		if s.hl != nil && result.OldTokens == nil && result.NewTokens == nil {
+			s.hl.HighlightDiffDocumentsContext(ctx, &result, oldData, newData)
+		}
+	}
+	computeWordDiff(ctx, &result)
+	if err := ctx.Err(); err != nil {
+		return result, err
 	}
 	return result, nil
+}
+
+func sourceLineCount(data []byte) int {
+	count := bytes.Count(data, []byte{'\n'})
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		count++
+	}
+	return count
+}
+
+func sourcesMatchHunks(diff *model.FileDiff) bool {
+	match := func(source []string, line int, expected string) bool {
+		return line <= 0 || line <= len(source) && source[line-1] == expected
+	}
+	for _, hunk := range diff.Hunks {
+		for _, line := range hunk.Lines {
+			if !match(diff.NewLines, line.NewLine, line.Text) {
+				return false
+			}
+			if (line.Kind != model.DiffContext || !hunk.IgnoreWhitespace) && !match(diff.OldLines, line.OldLine, line.Text) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Git uses postimage text for -w context. Stage against the index text so
+// ignored changes, including inserted or removed spaces, stay unstaged.
+func setIndexContext(hunks []model.DiffHunk, oldData []byte) {
+	oldLines := strings.Split(string(oldData), "\n")
+	strip := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			switch r {
+			case ' ', '\t', '\r', '\v', '\f':
+				return -1
+			}
+			return r
+		}, s)
+	}
+	for _, hunk := range hunks {
+		for i := range hunk.Lines {
+			line := &hunk.Lines[i]
+			if line.Kind != model.DiffContext || line.OldLine < 1 || line.OldLine > len(oldLines) {
+				continue
+			}
+			old := oldLines[line.OldLine-1]
+			if old != line.Text && strip(old) == strip(line.Text) {
+				line.IndexContext = &old
+			}
+		}
+	}
 }
 
 func (s *Service) countUntracked(ctx context.Context, repoPath string, changes []model.FileChange) error {

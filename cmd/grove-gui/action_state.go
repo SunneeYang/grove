@@ -50,7 +50,8 @@ func (c *Controller) setCommitFileFilter(path string) {
 		c.closeStashLocked()
 		if path != "" {
 			c.vm.MiddleTab = views.TabHistory
-			c.vm.CommitSearch, c.vm.FileFilter, c.vm.DiscardConfirmPath = "", "", ""
+			c.vm.CommitSearch, c.vm.FileFilter = "", ""
+			c.clearDiscardLocked()
 		}
 		c.restartHistoryLocked()
 		return true
@@ -367,7 +368,8 @@ func (c *Controller) selectStash(item model.StashItem) {
 		c.vm.CompareFilesLoading = false
 		c.closeStashLocked()
 		c.clearDiffLocked()
-		c.vm.FileFilter, c.vm.DiscardConfirmPath = "", ""
+		c.vm.FileFilter = ""
+		c.clearDiscardLocked()
 		c.vm.SelectedStash = &item
 		c.loadStashFilesLocked()
 		return true

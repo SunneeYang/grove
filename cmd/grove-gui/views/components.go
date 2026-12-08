@@ -21,6 +21,9 @@ type inputSnapshot struct {
 
 var inputEditSequence atomic.Uint64
 
+// NextInputEdit orders local input edits and controller-side resets.
+func NextInputEdit() uint64 { return inputEditSequence.Add(1) }
+
 func bindInputSignal(read func() inputSnapshot, send func(string, ...uint64)) (*ui.Signal[string], func()) {
 	initial := ui.Untrack(read)
 	sig, lastEdit := ui.NewSignal(initial.text), initial.edit
@@ -32,7 +35,7 @@ func bindInputSignal(read func() inputSnapshot, send func(string, ...uint64)) (*
 	})
 	return sig, func() {
 		if send != nil {
-			lastEdit = inputEditSequence.Add(1)
+			lastEdit = NextInputEdit()
 			send(sig.Get(), lastEdit)
 		}
 	}
@@ -99,10 +102,6 @@ func Badge(p theme.Palette, label string, fg, bg s.Color, textStyle ...s.Attr) u
 
 // GitStatusBadge renders a fixed-width monospace git status letter (A/M/D/R/?).
 func GitStatusBadge(p theme.Palette, code string) ui.Element {
-	return gitStatusBadge(p, code, false)
-}
-
-func gitStatusBadge(p theme.Palette, code string, selected bool) ui.Element {
 	c := strings.ToUpper(strings.TrimSpace(code))
 	if c == "" {
 		c = "?"
@@ -127,10 +126,6 @@ func gitStatusBadge(p theme.Palette, code string, selected bool) ui.Element {
 	case "?":
 		fg, bg = p.Untracked, p.BgControl
 	}
-	if selected {
-		fg, bg = p.TextInverse, p.TextInverse.Alpha(.22)
-	}
-
 	return ui.Row().
 		Style(
 			s.Width(max(16, p.FontCaption+5)),
@@ -157,28 +152,23 @@ func FilterChip(p theme.Palette, label string, active bool, count int, onClick f
 	bg := s.Transparent
 	fg := p.TextSecondary
 	weight := s.Medium
-	border := s.Transparent
 	hoverBg := p.BgHover
 	if active {
-		bg = p.BgElevated
+		bg = p.BgHover
 		fg = p.TextPrimary
 		weight = s.Semibold
-		border = p.BorderStrong
-		hoverBg = p.BgElevated
 	}
 
 	btn := ui.ButtonBase().
 		AccessSelected(active).
 		Style(
-			s.Height(max(22, p.SearchHeight-2)),
-			s.Padding(0, 7),
-			s.Gap(4),
+			s.Height(24),
+			s.Padding(0, 4),
+			s.Gap(3),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.Radius(theme.RadiusMd),
 			s.Background(bg),
-			s.BorderWidth(1),
-			s.BorderColor(border),
 			s.Cursor(s.CursorPointer),
 			s.Hover(s.Background(hoverBg)),
 			s.Pressed(s.Background(p.BgPressed)),
@@ -188,7 +178,7 @@ func FilterChip(p theme.Palette, label string, active bool, count int, onClick f
 	}
 	return btn.Children(func() {
 		ui.Text(label).Style(
-			s.FontSize(p.FontCaption),
+			s.FontSize(min(p.FontCaption, 11)),
 			s.FontWeight(weight),
 			s.TextColor(fg),
 			s.SingleLine(true),
@@ -196,7 +186,7 @@ func FilterChip(p theme.Palette, label string, active bool, count int, onClick f
 		if count >= 0 {
 			ui.Text(strconv.Itoa(count)).Style(
 				s.Font(theme.FontMono),
-				s.FontSize(p.FontCaption),
+				s.FontSize(min(p.FontCaption, 11)),
 				s.FontFeatures("tnum"),
 				s.TextColor(p.TextMuted),
 				s.SingleLine(true),
@@ -208,11 +198,6 @@ func FilterChip(p theme.Palette, label string, active bool, count int, onClick f
 // SectionHeader renders a collapsible 24px uppercase group/section header with
 // an optional count (pass count < 0 to hide) and right-aligned action slots.
 func SectionHeader(p theme.Palette, title string, count int, expanded bool, onToggle func(), rightSlot ...func()) ui.Element {
-	chevron := "▸"
-	if expanded {
-		chevron = "▾"
-	}
-
 	return ui.Row().
 		Style(
 			s.Width(s.Fill),
@@ -236,11 +221,7 @@ func SectionHeader(p theme.Palette, title string, count int, expanded bool, onTo
 				toggle = toggle.OnClick(onToggle)
 			}
 			toggle.Children(func() {
-				ui.Text(chevron).Style(
-					s.FontSize(p.FontCaption),
-					s.TextColor(p.TextMuted),
-					s.SingleLine(true),
-				)
+				vecChevron(expanded, p.TextMuted)
 				ui.Text(strings.ToUpper(title)).Style(
 					s.FontSize(p.FontCaption),
 					s.FontWeight(s.Semibold),
@@ -249,7 +230,7 @@ func SectionHeader(p theme.Palette, title string, count int, expanded bool, onTo
 					s.SingleLine(true),
 				)
 				if count >= 0 {
-					ui.Text(fmt.Sprintf("(%d)", count)).Style(
+					ui.Text(strconv.Itoa(count)).Style(
 						s.Font(theme.FontMono),
 						s.FontSize(p.FontCaption),
 						s.FontFeatures("tnum"),
@@ -289,7 +270,7 @@ func HairlineV(p theme.Palette) ui.Element {
 }
 
 // EmptyState renders a calm centered empty-view message.
-func EmptyState(p theme.Palette, title, subtitle string) ui.Element {
+func EmptyState(p theme.Palette, title, subtitle string, decoration ...func()) ui.Element {
 	return ui.Column().
 		Style(
 			s.Width(s.Fill),
@@ -300,6 +281,9 @@ func EmptyState(p theme.Palette, title, subtitle string) ui.Element {
 			s.Gap(6),
 		).
 		Children(func() {
+			for _, draw := range decoration {
+				draw()
+			}
 			ui.Text(title).Style(
 				s.FontSize(p.FontBody),
 				s.FontWeight(s.Medium),
@@ -322,43 +306,46 @@ func ActionButton(p theme.Palette, label string, variant ButtonVariant, disabled
 }
 
 func actionButton(palette func() theme.Palette, label string, variant func() ButtonVariant, disabled func() bool, onClick func()) ui.Element {
+	return styledActionButton(palette, variant, disabled, onClick).Label(label).Children(func() {
+		ui.Text(label).Style(s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
+	})
+}
+
+func styledActionButton(palette func() theme.Palette, variant func() ButtonVariant, disabled func() bool, onClick func()) ui.Element {
 	btn := ui.ButtonBase().Disabled(disabled).Style(
 		s.Padding(0, 8), s.Align(s.Center), s.Justify(s.Center), s.Radius(theme.RadiusMd),
 		s.BorderWidth(1), s.NoShrink(true),
 		s.Dynamic(func() s.Attr {
 			p := palette()
 			bg, hoverBg, pressedBg, border := s.Transparent, p.BgHover, p.BgPressed, s.Transparent
+			fg, hoverFg, pressedFg, weight := p.TextPrimary, p.TextPrimary, p.TextPrimary, s.Medium
 			switch variant() {
 			case BtnSecondary:
 				bg, border = p.BgControl, p.BorderStrong
 			case BtnPrimary:
 				bg, hoverBg, pressedBg = p.AccentFill, p.AccentHover, p.AccentPressed
+				fg, hoverFg, pressedFg, weight = p.AccentText, p.TextInverse, p.TextInverse, s.Semibold
+				if p.Dark {
+					hoverFg = p.AccentText
+				} else {
+					fg = p.TextInverse
+				}
 			case BtnDanger:
 				bg, hoverBg, pressedBg, border = p.DangerBg, p.Danger.Alpha(.18), p.Danger.Alpha(.26), p.Danger.Alpha(.30)
+				fg, hoverFg, pressedFg = p.Danger, p.Danger, p.Danger
 			}
 			cursor := s.CursorPointer
 			if disabled() {
 				cursor = s.CursorDefault
 			}
 			return s.Of(s.Height(p.SearchHeight), s.Background(bg), s.BorderColor(border), s.Cursor(cursor),
-				s.Hover(s.Background(hoverBg)), s.Pressed(s.Background(pressedBg)))
+				s.TextColor(fg), s.FontSize(p.FontBodySm), s.FontWeight(weight),
+				s.Hover(s.Background(hoverBg), s.TextColor(hoverFg)), s.Pressed(s.Background(pressedBg), s.TextColor(pressedFg)))
 		}))
 	if onClick != nil {
 		btn.OnClick(onClick)
 	}
-	return btn.Children(func() {
-		ui.Text(label).Style(s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"), s.Dynamic(func() s.Attr {
-			p := palette()
-			fg, weight := p.TextPrimary, s.Medium
-			switch variant() {
-			case BtnPrimary:
-				fg, weight = p.TextInverse, s.Semibold
-			case BtnDanger:
-				fg = p.Danger
-			}
-			return s.Of(s.FontSize(p.FontBodySm), s.TextColor(fg), s.FontWeight(weight))
-		}))
-	})
+	return btn
 }
 
 // HunkActionPill renders a compact inline action pill for diff hunk headers.
@@ -465,7 +452,7 @@ func DiffLineView(p theme.Palette, line model.DiffLine, showGutter bool) ui.Elem
 			)
 
 			if len(line.Tokens) > 0 {
-				ui.Spans(diffSpans(p, line.Tokens)).Style(codeStyle)
+				ui.Spans(diffSpans(p, line.Kind, line.Tokens)).Style(codeStyle)
 			} else {
 				textCol := p.SynPlain
 				if line.Kind == model.DiffMeta {
@@ -495,7 +482,7 @@ func gutterNum(p theme.Palette, n int) {
 	)
 }
 
-func diffSpans(p theme.Palette, tokens []model.HighlightToken) []ui.Span {
+func diffSpans(p theme.Palette, lineKind model.DiffLineKind, tokens []model.HighlightToken) []ui.Span {
 	spans := make([]ui.Span, len(tokens))
 	for i, tok := range tokens {
 		col := p.SyntaxColor(tok.Type)
@@ -507,6 +494,14 @@ func diffSpans(p theme.Palette, tokens []model.HighlightToken) []ui.Span {
 		attrs := s.TextColor(col)
 		if p.SyntaxItalic(tok.Type) {
 			attrs = s.Of(attrs, s.Italic(true))
+		}
+		if tok.Changed {
+			switch lineKind {
+			case model.DiffAddition:
+				attrs = s.Of(attrs, s.Background(p.AddedWordBg), s.Radius(2))
+			case model.DiffDeletion:
+				attrs = s.Of(attrs, s.Background(p.RemovedWordBg), s.Radius(2))
+			}
 		}
 		spans[i] = ui.Span{Text: tok.Text, Style: attrs}
 	}
@@ -585,7 +580,7 @@ func SegmentedControl(p theme.Palette, labels []string, active int, fill bool, o
 	return segmentedControl(func() theme.Palette { return p }, labels, func() int { return active }, fill, onSelect)
 }
 
-func segmentedControl(palette func() theme.Palette, labels []string, active func() int, fill bool, onSelect func(int)) ui.Element {
+func segmentedControl(palette func() theme.Palette, labels []string, active func() int, fill bool, onSelect func(int), available ...func(int) bool) ui.Element {
 	row := ui.Row().Style(s.Padding(2), s.Gap(2), s.Align(s.Center), s.Radius(theme.RadiusMd+2), s.BorderWidth(1),
 		s.Background(func() s.Color { return palette().BgInput }), s.BorderColor(func() s.Color { return palette().BorderHairline }))
 	if fill {
@@ -611,6 +606,9 @@ func segmentedControl(palette func() theme.Palette, labels []string, active func
 			} else {
 				btn.Style(s.NoShrink(true))
 			}
+			if len(available) > 0 {
+				btn.Disabled(func() bool { return !available[0](i) })
+			}
 			if onSelect != nil {
 				btn.OnClick(func() { onSelect(i) })
 			}
@@ -629,18 +627,11 @@ func segmentedControl(palette func() theme.Palette, labels []string, active func
 }
 
 // MiniAction renders a compact 18px inline ghost button for row/header actions.
-func MiniAction(p theme.Palette, label, tooltip string, danger bool, onClick func()) ui.Element {
-	return miniAction(p, label, tooltip, danger, false, onClick)
-}
-
-func miniAction(p theme.Palette, label, tooltip string, danger, selected bool, onClick func()) ui.Element {
+func MiniAction(p theme.Palette, label, tooltip string, danger bool, onClick func(), icons ...vectorIcon) ui.Element {
 	fg, hoverBg, pressedBg := p.TextSecondary, p.BgHover, p.BgPressed
 	if danger {
 		fg = p.Removed
 		hoverBg = p.DangerBg
-	}
-	if selected {
-		fg, hoverBg, pressedBg = p.TextInverse, p.TextInverse.Alpha(.22), p.TextInverse.Alpha(.32)
 	}
 	btn := ui.ButtonBase().
 		Style(
@@ -662,6 +653,10 @@ func miniAction(p theme.Palette, label, tooltip string, danger, selected bool, o
 		btn = btn.OnClick(onClick)
 	}
 	return btn.Children(func() {
+		if len(icons) > 0 {
+			icons[0](fg)
+			return
+		}
 		ui.Text(label).Style(
 			s.Font(theme.FontMono),
 			s.FontSize(p.FontCaption),

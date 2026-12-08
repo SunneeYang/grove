@@ -60,11 +60,31 @@ func (r *Runner) Run(ctx context.Context, dir string, args ...string) (string, e
 }
 
 func (r *Runner) RunBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	return r.run(ctx, dir, "git", nil, args)
+	return r.run(ctx, dir, "git", nil, 0, args)
+}
+
+// RunBytesLimited fails if Git writes more than maxBytes to stdout.
+func (r *Runner) RunBytesLimited(ctx context.Context, dir string, maxBytes int64, args ...string) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("invalid Git output limit %d", maxBytes)
+	}
+	return r.run(ctx, dir, "git", nil, maxBytes, args)
+}
+
+type boundedOutput struct {
+	buf   bytes.Buffer
+	limit int64
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	if int64(b.buf.Len())+int64(len(p)) > b.limit {
+		return 0, fmt.Errorf("Git output exceeds %d bytes", b.limit)
+	}
+	return b.buf.Write(p)
 }
 
 func (r *Runner) RunWithStdin(ctx context.Context, dir string, stdin []byte, args ...string) (string, error) {
-	output, err := r.run(ctx, dir, "git", stdin, args)
+	output, err := r.run(ctx, dir, "git", stdin, 0, args)
 	return string(output), err
 }
 
@@ -77,7 +97,7 @@ func (r *Runner) RunLines(ctx context.Context, dir string, args ...string) ([]st
 }
 
 func (r *Runner) RunLFS(ctx context.Context, dir string, args ...string) (string, error) {
-	output, err := r.run(ctx, dir, "git-lfs", nil, args)
+	output, err := r.run(ctx, dir, "git-lfs", nil, 0, args)
 	return string(output), err
 }
 
@@ -86,7 +106,7 @@ func (r *Runner) HasLFS() bool {
 	return err == nil
 }
 
-func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, args []string) ([]byte, error) {
+func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, maxBytes int64, args []string) ([]byte, error) {
 	select {
 	case r.slots <- struct{}{}:
 		defer func() { <-r.slots }()
@@ -112,7 +132,17 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	output, err := cmd.Output()
+	var output []byte
+	if maxBytes == 0 {
+		output, err = cmd.Output()
+	} else {
+		stdout := &boundedOutput{limit: maxBytes}
+		cmd.Stdout = stdout
+		err = cmd.Run()
+		if err == nil {
+			output = stdout.buf.Bytes()
+		}
+	}
 	if err == nil {
 		return output, nil
 	}

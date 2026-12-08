@@ -74,18 +74,18 @@ func ConflictBanner(p theme.Palette, vm ViewModel, act Actions) {
 			}
 			ui.Spacer()
 			ActionButton(p, "Continue", BtnPrimary, busy || state.HasConflicts, act.ContinueOperation).
-				Tooltip("Continue after resolving conflicts in Fork or Cursor")
+				Tooltip("Continue after resolving conflicts")
 			ActionButton(p, "Abort", BtnDanger, busy, act.AbortOperation)
 			toolbarDivider(p)
-			ActionButton(p, "Open in Fork", BtnSecondary, false, func() {
+			ActionButton(p, "Open in "+vm.gitGUILabel(), BtnSecondary, vm.externalApps().GitGUI == "", func() {
 				if act.OpenExternal != nil {
 					act.OpenExternal(workspace.ToolGitGUI)
 				}
 			})
-			ActionButton(p, "Cursor", BtnSecondary, false, func() {
+			ActionButton(p, vm.editorLabel(), BtnSecondary, vm.externalApps().Editor == "", func() {
 				if act.OpenExternal != nil {
 					act.OpenExternal(workspace.ToolEditor)
 				}
-			}).Tooltip("Open in Cursor")
+			}).Tooltip("Open in " + vm.editorLabel())
 		})
 }

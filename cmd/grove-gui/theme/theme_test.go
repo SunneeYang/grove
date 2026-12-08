@@ -105,8 +105,8 @@ func TestPalettesContrastAndAppearance(t *testing.T) {
 			if ratio := contrastRatio(tc.p.TextSecondary, tc.p.BgCanvas); ratio < 4.5 {
 				t.Errorf("TextSecondary/BgCanvas contrast %.2f < 4.5 (WCAG AA)", ratio)
 			}
-			if ratio := contrastRatio(tc.p.TextInverse, tc.p.AccentFill); ratio < 4.5 {
-				t.Errorf("TextInverse/AccentFill contrast %.2f < 4.5 (WCAG AA)", ratio)
+			if ratio := contrastRatio(tc.p.AccentText, tc.p.AccentFill); ratio < 4.5 {
+				t.Errorf("AccentText/AccentFill contrast %.2f < 4.5 (WCAG AA)", ratio)
 			}
 			// Syntax tokens must remain legible on top of AddedBg and RemovedBg.
 			addCanvas := tc.p.AddedBg.Over(tc.p.BgCanvas)
@@ -169,8 +169,8 @@ func TestCommitGraphLanePalette(t *testing.T) {
 		p    Palette
 		want [8]string
 	}{
-		{Light(), [8]string{"#C27803", "#C25E00", "#DC2626", "#15803D", "#0284C7", "#DB2777", "#7C3AED", "#0F766E"}},
-		{Dark(), [8]string{"#E5A033", "#D88A4B", "#E5534B", "#3FB950", "#3B9EFF", "#E05D97", "#A371F7", "#2EC4B6"}},
+		{Light(), [8]string{"#428F85", "#5E83A2", "#A27E4E", "#8C77A3", "#6D926E", "#A5767D", "#73849D", "#6E909B"}},
+		{Dark(), [8]string{"#279E95", "#729AB9", "#B49468", "#A190B5", "#789C80", "#AE8083", "#8294AD", "#799EAA"}},
 	} {
 		p := tc.p
 		selected := p.BgSelected.Over(p.BgCanvas)
@@ -196,7 +196,7 @@ func TestCommitGraphLanePalette(t *testing.T) {
 				t.Errorf("dark=%v tag pill contrast %.2f < 4.5", p.Dark, ratio)
 			}
 		}
-		if ratio := contrastRatio(p.TextInverse, p.FileSelectedBg); ratio < 4.5 {
+		if ratio := contrastRatio(p.TextPrimary, p.FileSelectedBg.Over(p.BgPane)); ratio < 4.5 {
 			t.Errorf("dark=%v selected file contrast %.2f < 4.5", p.Dark, ratio)
 		}
 	}

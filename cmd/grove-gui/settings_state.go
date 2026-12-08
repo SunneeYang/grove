@@ -34,6 +34,7 @@ type settingsSave struct {
 	config           config.Config
 	tab              views.SettingsTab
 	rescan           bool
+	onboarding       bool
 	groupOrderBefore []string
 }
 
@@ -41,8 +42,11 @@ const layoutSaveDelay = 250 * time.Millisecond
 
 func (c *Controller) OpenSettings(tab views.SettingsTab) {
 	c.update(func() bool {
-		if tab > views.SettingsShortcuts || c.vm.SettingsOpen && c.vm.SettingsTab == tab {
+		if c.vm.OnboardingOpen || tab > views.SettingsShortcuts || c.vm.SettingsOpen && c.vm.SettingsTab == tab {
 			return false
+		}
+		if !c.vm.SettingsOpen {
+			c.vm.InstalledApps = workspace.DiscoverInstalledApps()
 		}
 		c.vm.SettingsOpen, c.vm.SettingsTab = true, tab
 		return true
@@ -111,6 +115,33 @@ func (c *Controller) SetPullStrategy(strategy model.PullStrategy) {
 	})
 }
 
+func (c *Controller) toggleIgnoreWhitespace() {
+	c.update(func() bool {
+		uiConfig := c.vm.Config.UI
+		uiConfig.IgnoreWhitespace = !uiConfig.IgnoreWhitespace
+		c.changeUILocked(uiConfig)
+		return true
+	})
+}
+
+func (c *Controller) toggleIgnoreComments() {
+	c.update(func() bool {
+		uiConfig := c.vm.Config.UI
+		uiConfig.IgnoreComments = !uiConfig.IgnoreComments
+		c.changeUILocked(uiConfig)
+		return true
+	})
+}
+
+func (c *Controller) toggleHideFormatting() {
+	c.update(func() bool {
+		uiConfig := c.vm.Config.UI
+		uiConfig.HideFormatting = !uiConfig.HideFormatting
+		c.changeUILocked(uiConfig)
+		return true
+	})
+}
+
 func (c *Controller) toggleSideBySide() {
 	c.update(func() bool { return c.setDiffModeLocked(!c.vm.SideBySide) })
 }
@@ -146,6 +177,7 @@ func (c *Controller) updateLayout(layout views.SplitLayout) {
 	next := current
 	next.WorkspaceWidth, next.RepoNavWidth = layout.WorkspaceWidth, layout.RepoNavWidth
 	next.ChangesWidth, next.CommitFilesWidth, next.HistoryTopPct = layout.ChangesWidth, layout.CommitFilesWidth, layout.HistoryTopPct
+	next.ChangesUnstagedPct = layout.ChangesUnstagedPct
 	next.ShowWorkspaceTree, next.ShowRepoNav = layout.ShowWorkspaceTree, layout.ShowRepoNav
 	if next == current {
 		return
@@ -158,7 +190,7 @@ func (c *Controller) updateLayout(layout views.SplitLayout) {
 	cfg := *c.vm.Config
 	cfg.UI = next
 	c.vm.Config = &cfg
-	if c.cfgPath == "" {
+	if c.cfgPath == "" || c.vm.OnboardingOpen {
 		return
 	}
 	c.stopLayoutSaveLocked()
@@ -242,7 +274,7 @@ func (c *Controller) saveUILocked() {
 
 func (c *Controller) queueConfigSaveLocked() {
 	c.configRevision++
-	if c.cfgPath != "" {
+	if c.cfgPath != "" && !c.vm.OnboardingOpen {
 		c.startSettingsSaveLocked()
 	}
 }
@@ -250,6 +282,13 @@ func (c *Controller) queueConfigSaveLocked() {
 func (c *Controller) publishConfigLocked(cfg *config.Config) {
 	uiConfig := cfg.UI
 	c.vm.Config = cfg
+	c.vm.IgnoreComments, c.vm.HideFormatting = uiConfig.IgnoreComments, uiConfig.HideFormatting
+	if c.vm.IgnoreWhitespace != uiConfig.IgnoreWhitespace {
+		c.vm.IgnoreWhitespace = uiConfig.IgnoreWhitespace
+		if c.vm.SelectedWorktreePath != "" && c.vm.SelectedFilePath != "" && c.ctx.Err() == nil {
+			c.loadDiffLocked()
+		}
+	}
 	c.vm.AppearanceMode = uiConfig.Appearance
 	c.vm.DarkMode = uiConfig.Appearance == "dark" || uiConfig.Appearance == "system" && c.systemDark
 	c.vm.UIFontSize, c.vm.MonoFontSize = uiConfig.FontSize, uiConfig.MonoFontSize
@@ -278,12 +317,34 @@ func (c *Controller) publishConfigLocked(cfg *config.Config) {
 	}
 }
 
+func (c *Controller) completeOnboarding(roots []string) error {
+	if len(roots) == 0 {
+		return errors.New("Choose at least one workspace folder")
+	}
+	var err error
+	if !c.update(func() bool {
+		if !c.vm.OnboardingOpen || c.vm.SettingsSaving {
+			return false
+		}
+		next := c.vm.Config.Clone()
+		next.Roots = slices.Clone(roots)
+		if err = next.Validate(); err != nil {
+			return false
+		}
+		c.scheduleSettingsSaveLocked(next, views.SettingsWorkspace, true, true)
+		return true
+	}) && err == nil {
+		err = errors.New("Workspace setup is already saving or has closed")
+	}
+	return err
+}
+
 // SaveConfig validates a draft synchronously and schedules its disk write.
 // The result of the write is published through SettingsSaved or SettingsError.
 func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, rescan bool) error {
 	var validationErr error
 	if !c.update(func() bool {
-		if c.vm.SettingsSaving {
+		if c.vm.SettingsSaving || c.vm.OnboardingOpen {
 			return false
 		}
 		// Appearance actions own UI preferences. The other tabs can carry stale snapshots.
@@ -294,9 +355,7 @@ func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, resca
 		if validationErr = next.Validate(); validationErr != nil {
 			return false
 		}
-		c.pendingConfig = &settingsSave{next.Clone(), tab, rescan, c.vm.Config.Groups.Order}
-		c.vm.SettingsSaving, c.vm.SettingsError = true, ""
-		c.startSettingsSaveLocked()
+		c.scheduleSettingsSaveLocked(next, tab, rescan, false)
 		return true
 	}) {
 		if validationErr != nil {
@@ -305,6 +364,14 @@ func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, resca
 		return errors.New("settings cannot be saved while another save is in progress or Grove is closing")
 	}
 	return nil
+}
+
+func (c *Controller) scheduleSettingsSaveLocked(next config.Config, tab views.SettingsTab, rescan, onboarding bool) {
+	c.pendingConfig = &settingsSave{
+		config: next.Clone(), tab: tab, rescan: rescan, onboarding: onboarding, groupOrderBefore: c.vm.Config.Groups.Order,
+	}
+	c.vm.SettingsSaving, c.vm.SettingsError = true, ""
+	c.startSettingsSaveLocked()
 }
 
 func (c *Controller) startSettingsSaveLocked() {
@@ -357,6 +424,9 @@ func (c *Controller) saveSettings() {
 					live.Groups.Order = c.vm.Config.Groups.Order
 				}
 				if active {
+					if draft.onboarding {
+						c.vm.OnboardingOpen = false
+					}
 					c.applySettingsLocked(&live, services, draft.rescan)
 				} else {
 					c.publishConfigLocked(&live)

@@ -62,7 +62,8 @@ func (c *Controller) selectRevision(clicked revision, compare bool) {
 		c.cancelRefLocked()
 		if clicked.ref != "" && (vm.MiddleTab != views.TabHistory || vm.CommitSearch != "" || vm.CommitFileFilter != "") {
 			vm.MiddleTab, vm.CommitSearch, vm.CommitFileFilter = views.TabHistory, "", ""
-			vm.FileFilter, vm.DiscardConfirmPath = "", ""
+			vm.FileFilter = ""
+			c.clearDiscardLocked()
 			c.clearHistoryLocked()
 			c.loadHistoryLocked(true, "")
 		}
@@ -245,6 +246,7 @@ func (c *Controller) selectCompareFile(path string) {
 			(vm.SelectedFilePath == path && (vm.DiffLoading || vm.CurrentDiff != nil)) {
 			return false
 		}
+		c.resetTableOptionsLocked()
 		vm.SelectedFilePath, c.diffForced = path, false
 		c.loadDiffLocked()
 		return true

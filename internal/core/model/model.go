@@ -54,39 +54,145 @@ const (
 )
 
 type DiffLine struct {
-	Kind    DiffLineKind
-	Text    string
-	OldLine int
-	NewLine int
-	Tokens  []HighlightToken
+	Kind         DiffLineKind
+	Text         string
+	OldLine      int
+	NewLine      int
+	Tokens       []HighlightToken
+	IndexContext *string // Exact preimage context for staging a whitespace-filtered hunk.
 }
 
 type DiffHunk struct {
-	Header   string
-	OldStart int
-	OldCount int
-	NewStart int
-	NewCount int
-	Lines    []DiffLine
+	IgnoreWhitespace bool
+	Header           string
+	Scope            string
+	OldStart         int
+	OldCount         int
+	NewStart         int
+	NewCount         int
+	Lines            []DiffLine
+}
+
+type DiffKind string
+
+const (
+	DiffKindText  DiffKind = "text"
+	DiffKindImage DiffKind = "image"
+	DiffKindTable DiffKind = "table"
+)
+
+type ImageSide struct {
+	Data          []byte
+	Format        string
+	Width, Height int
+	ByteSize      int64
+}
+
+type ImageDiff struct {
+	Old, New                   *ImageSide
+	DiffPNG                    []byte
+	ChangedPixels, TotalPixels int
+	ChangedPercent             float64
+	TooLarge                   bool
+	Error                      string
+}
+
+type TableDiff struct {
+	Sheets             []TableSheetDiff
+	OldBytes, NewBytes int64
+	TooLarge           bool
+	Error              string
+}
+
+type TableSheetDiff struct {
+	Name, HeaderMode, KeyColumn, Status string
+	Columns                             []TableColumn
+	AddedColumns, RemovedColumns        []string
+	Rows                                []TableRow
+	Added, Removed, Modified, Moved     int
+	SkippedBlankRows                    int
+}
+
+type TableColumn struct {
+	Name       string
+	ColumnDesc string
+	Status     string
+}
+
+type TableRow struct {
+	Key            string
+	OldRow, NewRow int
+	Status         string
+	Moved          bool
+	Cells          []TableCell
+}
+
+type TableCell struct {
+	Old, New string
+	Changed  bool
 }
 
 type FileDiff struct {
-	Path       string
-	OldPath    string
-	Status     string
-	IsBinary   bool
-	Truncated  bool
-	TooLarge   bool
-	FileBytes  int64
-	TotalLines int
-	Hunks      []DiffHunk
-	Raw        string
+	Kind                 DiffKind
+	Image                *ImageDiff
+	Table                *TableDiff
+	Path                 string
+	OldPath              string
+	Status               string
+	IsBinary             bool
+	Truncated            bool
+	TooLarge             bool
+	FileBytes            int64
+	TotalLines           int
+	Hunks                []DiffHunk
+	Raw                  string
+	Structure            *StructuralDiff
+	SemanticData         *SemanticDataDiff
+	OldLines, NewLines   []string
+	OldTokens, NewTokens [][]HighlightToken
+}
+
+type StructuralScope struct {
+	Kind, Name       string
+	OldStart, OldEnd int
+	NewStart, NewEnd int
+}
+
+type MovedBlock struct {
+	Kind, Name       string
+	OldStart, OldEnd int
+	NewStart, NewEnd int
+	Modified         bool
+	HunkLines        []DiffLine
+}
+
+type StructuralDiff struct {
+	Mode, Language, Reason        string
+	FormattingOnly, CommentOnly   bool
+	FormattingHunks, CommentHunks []int
+	Scopes                        []StructuralScope
+	Moves                         []MovedBlock
+}
+
+type SemanticDataEntry struct {
+	Path, Status       string
+	OldValue, NewValue string
+	OldLine, NewLine   int
+}
+
+type SemanticDataDiff struct {
+	Format                   string
+	FormattingOnly           bool
+	Added, Removed, Modified int
+	Entries                  []SemanticDataEntry
+	Error                    string
 }
 
 type HighlightToken struct {
 	Text     string
 	Type     string
 	ColorHex string
+	Changed  bool
 }
 
 type CommitSortOrder string

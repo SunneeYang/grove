@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,10 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"grove/cmd/grove-gui/views"
 	"grove/internal/config"
@@ -31,7 +34,10 @@ import (
 	"grove/internal/core/worktree"
 )
 
-const commitPageSize = 200
+const (
+	commitPageSize = 200
+	toastDuration  = 3500 * time.Millisecond
+)
 
 type Controller struct {
 	mu                 sync.Mutex
@@ -54,10 +60,13 @@ type Controller struct {
 	gitFlow        *gitflow.Service
 	lfs            *lfs.Service
 
-	ctx     context.Context
-	cancel  context.CancelFunc
-	jobs    sync.WaitGroup
-	watcher *workspace.RepoWatcher
+	ctx        context.Context
+	cancel     context.CancelFunc
+	opCancel   context.CancelFunc
+	toastTimer *time.Timer
+	toastID    uint64
+	jobs       sync.WaitGroup
+	watcher    *workspace.RepoWatcher
 
 	onChange           func()
 	onDirtyCountChange func(int)
@@ -120,7 +129,9 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service,
 			MiddleTab:    views.TabHistory,
 			InspectorTab: views.TabInspectorChanges, MaintenanceOpts: model.MaintenanceOptions{DryRun: true},
 			RepoOperations: make(map[string]model.RepoOperationKind),
+			InstalledApps:  workspace.DiscoverInstalledApps(),
 			ConfigPath:     cfgPath, CommitsRevision: 1, DiffRevision: 1,
+			OnboardingOpen: len(initialConfig.Roots) == 0,
 		},
 	}
 	c.publishConfigLocked(&initialConfig)
@@ -144,6 +155,7 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service,
 func (c *Controller) Close() {
 	c.mu.Lock()
 	c.flushSettingsLocked()
+	c.dismissToastLocked()
 	c.cancel()
 	c.mu.Unlock()
 	if c.watcher != nil {
@@ -393,6 +405,7 @@ func (c *Controller) Snapshot() views.ViewModel {
 	}
 	vm.SelectedWorktree = copyPointer(vm.SelectedWorktree)
 	vm.Changes = slices.Clone(vm.Changes)
+	vm.DiscardConfirmPaths = slices.Clone(vm.DiscardConfirmPaths)
 	vm.CompareFiles = slices.Clone(vm.CompareFiles)
 	vm.Commits = slices.Clone(vm.Commits)
 	for i := range vm.Commits {
@@ -402,9 +415,13 @@ func (c *Controller) Snapshot() views.ViewModel {
 	if vm.SelectedCommitDetail != nil {
 		cloneCommit(vm.SelectedCommitDetail)
 	}
+	vm.TableKeys = slices.Clone(vm.TableKeys)
 	vm.CommitFiles = slices.Clone(vm.CommitFiles)
 	vm.Branches = slices.Clone(vm.Branches)
 	vm.Tags = slices.Clone(vm.Tags)
+	vm.InstalledApps.Editors = slices.Clone(vm.InstalledApps.Editors)
+	vm.InstalledApps.GitGUIs = slices.Clone(vm.InstalledApps.GitGUIs)
+	vm.InstalledApps.Terminals = slices.Clone(vm.InstalledApps.Terminals)
 	vm.LFSStatus.TrackedPatterns = slices.Clone(vm.LFSStatus.TrackedPatterns)
 	vm.LFSFiles = slices.Clone(vm.LFSFiles)
 	vm.LFSLocks = slices.Clone(vm.LFSLocks)
@@ -421,6 +438,7 @@ func (c *Controller) Snapshot() views.ViewModel {
 		for i := range d.Hunks {
 			d.Hunks[i] = cloneHunk(d.Hunks[i])
 		}
+		// Structured payloads are immutable views of the published result.
 		vm.CurrentDiff = d
 	}
 	vm.BatchProgress = copyPointer(vm.BatchProgress)
@@ -473,6 +491,7 @@ func cloneHunk(hunk model.DiffHunk) model.DiffHunk {
 	hunk.Lines = slices.Clone(hunk.Lines)
 	for i := range hunk.Lines {
 		hunk.Lines[i].Tokens = slices.Clone(hunk.Lines[i].Tokens)
+		hunk.Lines[i].IndexContext = copyPointer(hunk.Lines[i].IndexContext)
 	}
 	return hunk
 }
@@ -535,22 +554,46 @@ func (c *Controller) Actions() views.Actions {
 		SetFileFilter: func(q string, edit ...uint64) {
 			c.change(func() { setInput(&c.vm.FileFilter, &c.vm.InputEdits.FileFilter, q, edit) })
 		},
-		SelectFile:       func(path string, staged bool) { c.selectFile(path, staged, false) },
-		ForceLoadDiff:    c.forceDiff,
-		ToggleSideBySide: c.toggleSideBySide,
-		SetDiffMode:      c.SetDiffMode,
-		SetPullStrategy:  c.SetPullStrategy,
-		UpdateLayout:     c.updateLayout,
-		StageFile:        func(path string) { c.stage(&path, false) },
-		UnstageFile:      func(path string) { c.stage(&path, true) },
-		StageAll:         func() { c.stage(nil, false) },
-		UnstageAll:       func() { c.stage(nil, true) },
-		StageHunk:        c.stageHunk,
-		RequestDiscard:   c.requestDiscard,
-		ConfirmDiscard:   c.confirmDiscard,
-		CancelDiscard:    func() { c.change(func() { c.vm.DiscardConfirmPath = "" }) },
+		SelectFile:           func(path string, staged bool) { c.selectFile(path, staged, false) },
+		ForceLoadDiff:        c.forceDiff,
+		SetTableDiffOptions:  c.setTableDiffOptions,
+		ToggleSideBySide:     c.toggleSideBySide,
+		SetDiffMode:          c.SetDiffMode,
+		SetPullStrategy:      c.SetPullStrategy,
+		UpdateLayout:         c.updateLayout,
+		StageFile:            func(path string) { c.stage(&path, "", false) },
+		UnstageFile:          func(path string) { c.stage(&path, "", true) },
+		StageFolder:          func(dir string) { c.stageFolder(dir, false) },
+		UnstageFolder:        func(dir string) { c.stageFolder(dir, true) },
+		StageAll:             func() { c.stage(nil, "", false) },
+		UnstageAll:           func() { c.stage(nil, "", true) },
+		StageHunk:            c.stageHunk,
+		RequestDiscard:       c.requestDiscard,
+		RequestDiscardFolder: c.requestDiscardFolder,
+		ConfirmDiscard:       c.confirmDiscard,
+		CancelDiscard:        func() { c.change(c.clearDiscardLocked) },
 		SetCommitMessage: func(msg string, edit ...uint64) {
-			c.change(func() { setInput(&c.vm.CommitMessage, &c.vm.InputEdits.CommitMessage, msg, edit) })
+			c.change(func() {
+				subject, description, _ := strings.Cut(msg, "\n")
+				c.setCommitDraftLocked(strings.TrimSuffix(subject, "\r"), strings.TrimSpace(description))
+				if len(edit) != 0 {
+					c.vm.InputEdits.CommitMessage = edit[0]
+				}
+			})
+		},
+		SetCommitSubject: func(subject string) {
+			c.change(func() {
+				c.vm.CommitSubject = subject
+				c.vm.InputEdits.CommitSubject = views.NextInputEdit()
+				c.vm.CommitMessage = composeCommitMessage(subject, c.vm.CommitDescription)
+			})
+		},
+		SetCommitDescription: func(description string) {
+			c.change(func() {
+				c.vm.CommitDescription = description
+				c.vm.InputEdits.CommitDescription = views.NextInputEdit()
+				c.vm.CommitMessage = composeCommitMessage(c.vm.CommitSubject, description)
+			})
 		},
 		SetAmend: func(amend bool) { c.change(func() { c.vm.Amend = amend }) },
 		Commit:   c.commit,
@@ -568,60 +611,65 @@ func (c *Controller) Actions() views.Actions {
 				return true
 			})
 		},
-		ShowCommitCopied:      func(short string) { c.change(func() { c.toastLocked(views.ToastSuccess, "Copied "+short) }) },
-		LoadMoreCommits:       c.loadMoreCommits,
-		SelectCommit:          c.selectCommit,
-		JumpToRef:             c.jumpToRef,
-		ActivateRef:           c.activateRef,
-		ActivateTag:           c.activateTag,
-		ActivateCommit:        c.activateCommit,
-		CompareSelectCommit:   c.compareSelectCommit,
-		CompareSelectRef:      c.compareSelectRef,
-		SwapCompare:           c.swapCompare,
-		ClearCompare:          c.clearCompare,
-		SelectCompareFile:     c.selectCompareFile,
-		SelectCommitFile:      func(path string) { c.selectFile(path, false, true) },
-		OpenExternal:          c.openExternal,
-		OpenFileExternal:      func(path string) { c.openFile(path, false) },
-		RevealFileInFinder:    func(path string) { c.openFile(path, true) },
-		FileHistory:           c.setCommitFileFilter,
-		ClearCommitFileFilter: func() { c.setCommitFileFilter("") },
-		ShowCopied:            func(label string) { c.change(func() { c.toastLocked(views.ToastSuccess, "Copied "+label) }) },
-		CopyCommitMessage:     c.copyCommitMessage,
-		OpenActionDialog:      c.openActionDialog,
-		CloseActionDialog:     func() { c.change(func() { c.vm.ActionDialog = nil }) },
-		SubmitActionDialog:    c.submitActionDialog,
-		PushBranch:            c.pushBranch,
-		PushTag:               c.pushTag,
-		PushAllTags:           c.pushAllTags,
-		CherryPickCommit:      c.cherryPick,
-		RevertCommit:          c.revert,
-		SelectStash:           c.selectStash,
-		CloseStash:            c.closeStash,
-		ApplyStash:            func(item model.StashItem) { c.runStash(item, false) },
-		PopStash:              func(item model.StashItem) { c.runStash(item, true) },
-		AdjustUIFontSize:      func(delta int) { c.adjustFontSizes(delta, 0, false) },
-		AdjustMonoFontSize:    func(delta int) { c.adjustFontSizes(0, delta, false) },
-		IncreaseFontSize:      func() { c.adjustFontSizes(1, 1, false) },
-		DecreaseFontSize:      func() { c.adjustFontSizes(-1, -1, false) },
-		ResetFontSizes:        func() { c.adjustFontSizes(0, 0, true) },
-		OpenSettings:          c.OpenSettings,
-		CloseSettings:         c.CloseSettings,
-		SetSettingsTab:        c.SetSettingsTab,
-		SetAppearance:         c.SetAppearance,
-		SaveConfig:            c.SaveConfig,
-		FetchSelected:         func() { c.fetchRepo("") },
-		PullSelected:          func(strategy model.PullStrategy) { c.pullRepo("", strategy) },
-		FetchRepo:             c.fetchRepo,
-		PullRepo:              c.pullRepo,
-		FastForwardUpstream:   func() { c.fastForwardBranch("") },
-		SwitchBranch:          c.switchBranch,
-		FastForwardBranch:     c.fastForwardBranch,
-		FastForwardBranchTo:   c.fastForwardBranchTo,
-		MergeBranch:           c.mergeBranch,
-		RebaseBranch:          c.rebaseBranch,
-		ContinueOperation:     c.continueOperation,
-		AbortOperation:        c.abortOperation,
+		ShowCommitCopied:       func(short string) { c.change(func() { c.toastLocked(views.ToastSuccess, "Copied "+short) }) },
+		LoadMoreCommits:        c.loadMoreCommits,
+		SelectCommit:           c.selectCommit,
+		JumpToRef:              c.jumpToRef,
+		ActivateRef:            c.activateRef,
+		ActivateTag:            c.activateTag,
+		ActivateCommit:         c.activateCommit,
+		CompareSelectCommit:    c.compareSelectCommit,
+		CompareSelectRef:       c.compareSelectRef,
+		SwapCompare:            c.swapCompare,
+		ClearCompare:           c.clearCompare,
+		SelectCompareFile:      c.selectCompareFile,
+		SelectCommitFile:       func(path string) { c.selectFile(path, false, true) },
+		OpenExternal:           c.openExternal,
+		OpenExternalApp:        c.openExternalApp,
+		ToggleIgnoreWhitespace: c.toggleIgnoreWhitespace,
+		ToggleIgnoreComments:   c.toggleIgnoreComments,
+		ToggleHideFormatting:   c.toggleHideFormatting,
+		OpenFileExternal:       func(path string) { c.openFile(path, false) },
+		RevealFileInFinder:     func(path string) { c.openFile(path, true) },
+		FileHistory:            c.setCommitFileFilter,
+		ClearCommitFileFilter:  func() { c.setCommitFileFilter("") },
+		ShowCopied:             func(label string) { c.change(func() { c.toastLocked(views.ToastSuccess, "Copied "+label) }) },
+		CopyCommitMessage:      c.copyCommitMessage,
+		OpenActionDialog:       c.openActionDialog,
+		CloseActionDialog:      func() { c.change(func() { c.vm.ActionDialog = nil }) },
+		SubmitActionDialog:     c.submitActionDialog,
+		PushBranch:             c.pushBranch,
+		PushTag:                c.pushTag,
+		PushAllTags:            c.pushAllTags,
+		CherryPickCommit:       c.cherryPick,
+		RevertCommit:           c.revert,
+		SelectStash:            c.selectStash,
+		CloseStash:             c.closeStash,
+		ApplyStash:             func(item model.StashItem) { c.runStash(item, false) },
+		PopStash:               func(item model.StashItem) { c.runStash(item, true) },
+		AdjustUIFontSize:       func(delta int) { c.adjustFontSizes(delta, 0, false) },
+		AdjustMonoFontSize:     func(delta int) { c.adjustFontSizes(0, delta, false) },
+		IncreaseFontSize:       func() { c.adjustFontSizes(1, 1, false) },
+		DecreaseFontSize:       func() { c.adjustFontSizes(-1, -1, false) },
+		ResetFontSizes:         func() { c.adjustFontSizes(0, 0, true) },
+		OpenSettings:           c.OpenSettings,
+		CloseSettings:          c.CloseSettings,
+		SetSettingsTab:         c.SetSettingsTab,
+		SetAppearance:          c.SetAppearance,
+		SaveConfig:             c.SaveConfig,
+		CompleteOnboarding:     c.completeOnboarding,
+		FetchSelected:          func() { c.fetchRepo("") },
+		PullSelected:           func(strategy model.PullStrategy) { c.pullRepo("", strategy) },
+		FetchRepo:              c.fetchRepo,
+		PullRepo:               c.pullRepo,
+		FastForwardUpstream:    func() { c.fastForwardBranch("") },
+		SwitchBranch:           c.switchBranch,
+		FastForwardBranch:      c.fastForwardBranch,
+		FastForwardBranchTo:    c.fastForwardBranchTo,
+		MergeBranch:            c.mergeBranch,
+		RebaseBranch:           c.rebaseBranch,
+		ContinueOperation:      c.continueOperation,
+		AbortOperation:         c.abortOperation,
 
 		OpenHealthModal:       c.openHealth,
 		CloseHealthModal:      func() { c.change(c.closeHealthLocked) },
@@ -648,7 +696,8 @@ func (c *Controller) Actions() views.Actions {
 		CreateWorktree:          c.createWorktree,
 		ConfirmRemoveWorktree:   c.removeWorktree,
 
-		DismissToast: func() { c.change(func() { c.vm.Toast = nil }) },
+		DismissToast:    func() { c.change(c.dismissToastLocked) },
+		CancelOperation: c.cancelOperation,
 	}
 }
 
@@ -665,7 +714,7 @@ func (c *Controller) setSystemAppearance(dark bool) {
 
 func (c *Controller) OnWindowFocus() {
 	c.update(func() bool {
-		if c.vm.Scanning {
+		if c.vm.OnboardingOpen || c.vm.Scanning {
 			return false
 		}
 		if c.vm.BusyMessage != "" {
@@ -756,7 +805,7 @@ func (c *Controller) refresh(all bool) {
 
 func (c *Controller) refreshLocked(all bool) bool {
 	path := c.vm.SelectedRepoPath
-	if c.vm.BusyMessage != "" || (!all && path == "") {
+	if c.vm.OnboardingOpen || c.vm.BusyMessage != "" || (!all && path == "") {
 		return false
 	}
 	c.vm.Scanning, c.vm.BusyMessage = true, "Refreshing repository…"
@@ -854,7 +903,9 @@ func (c *Controller) setTargetLocked(repo *model.RepoSummary, worktreePath strin
 		c.vm.SelectedRepoPath, c.vm.SelectedWorktree = repo.Path, findWorktree(repo, worktreePath)
 	}
 	c.vm.Changes = nil
-	c.vm.CommitMessage, c.vm.Amend, c.vm.DiscardConfirmPath = "", false, ""
+	c.setCommitDraftLocked("", "")
+	c.vm.Amend = false
+	c.clearDiscardLocked()
 	c.closeHealthLocked()
 	c.closeWorktreeLocked()
 	c.vm.ActionDialog = nil
@@ -871,7 +922,7 @@ func (c *Controller) setTargetLocked(repo *model.RepoSummary, worktreePath strin
 func (c *Controller) reloadTargetLocked() {
 	c.changesRequest.stop()
 	c.diffRequest.stop()
-	c.vm.CurrentDiff, c.vm.DiffLoading = nil, false
+	c.vm.CurrentDiff, c.vm.DiffLoading, c.vm.DiffEnhancing = nil, false, false
 	c.loadBranchStateLocked()
 	c.loadRepoFeaturesLocked()
 	target := c.vm.SelectedWorktreePath
@@ -914,7 +965,8 @@ func (c *Controller) setTab(tab views.MiddleTab) {
 		if tab > views.TabHistory {
 			return false
 		}
-		c.vm.MiddleTab, c.vm.DiscardConfirmPath, c.vm.FileFilter = tab, "", ""
+		c.vm.MiddleTab, c.vm.FileFilter = tab, ""
+		c.clearDiscardLocked()
 		c.closeStashLocked()
 		c.clearHistoryLocked()
 		if tab == views.TabHistory && c.vm.SelectedWorktreePath != "" {
@@ -1111,6 +1163,7 @@ func (c *Controller) selectFile(path string, staged, fromHistory bool) {
 		if !hasFile(files, path, staged) || (sameFile && (c.vm.DiffLoading || c.vm.CurrentDiff != nil)) {
 			return false
 		}
+		c.resetTableOptionsLocked()
 		c.vm.SelectedFilePath, c.vm.SelectedFileStaged = path, staged
 		c.diffForced = false
 		c.loadDiffLocked()
@@ -1121,7 +1174,8 @@ func (c *Controller) selectFile(path string, staged, fromHistory bool) {
 func (c *Controller) clearDiffLocked() {
 	c.diffRequest.stop()
 	c.vm.SelectedFilePath, c.vm.SelectedFileStaged = "", false
-	c.vm.CurrentDiff, c.vm.DiffLoading, c.diffForced = nil, false, false
+	c.vm.CurrentDiff, c.vm.DiffLoading, c.vm.DiffEnhancing, c.diffForced = nil, false, false, false
+	c.resetTableOptionsLocked()
 }
 
 func (c *Controller) reloadDiffLocked(files []model.FileChange) {
@@ -1143,14 +1197,37 @@ func (c *Controller) forceDiff() {
 	})
 }
 
+func (c *Controller) resetTableOptionsLocked() {
+	c.vm.TableFormat, c.vm.TableKeys, c.vm.TableAlignByRow = "", nil, false
+}
+
+func (c *Controller) setTableDiffOptions(format string, keys []string, alignByRow bool) {
+	switch format {
+	case "", "auto", "mova", "vertical", "standard", "headerless":
+	default:
+		return
+	}
+	c.update(func() bool {
+		if c.vm.CurrentDiff == nil || c.vm.CurrentDiff.Table == nil {
+			return false
+		}
+		c.vm.TableFormat, c.vm.TableKeys, c.vm.TableAlignByRow = format, slices.Clone(keys), alignByRow
+		c.loadDiffLocked()
+		return true
+	})
+}
+
 func (c *Controller) loadDiffLocked() {
 	target, path := c.vm.SelectedWorktreePath, c.vm.SelectedFilePath
 	tab, commit, compare := c.vm.MiddleTab, c.vm.SelectedCommitHash, c.vm.CompareCommitHash
 	stashed := c.vm.SelectedStash
-	options := diff.DiffOptions{Staged: c.vm.SelectedFileStaged, Force: c.diffForced, Highlight: true}
-	c.vm.CurrentDiff, c.vm.DiffLoading = nil, true
-	var presence views.LFSPresence
-	loadLocked(c, &c.diffRequest, func(ctx context.Context) (model.FileDiff, error) {
+	options := diff.DiffOptions{
+		Staged: c.vm.SelectedFileStaged, Force: c.diffForced, Highlight: true, IgnoreWhitespace: c.vm.IgnoreWhitespace,
+		TableDiffOptions: diff.TableDiffOptions{Format: c.vm.TableFormat, Keys: c.vm.TableKeys, AlignByRow: c.vm.TableAlignByRow},
+	}
+	services := c.services.Load()
+	c.loadDiffPhasesLocked(target, func(ctx context.Context, publish func(model.FileDiff)) (model.FileDiff, error) {
+		options.PublishPreview = publish
 		var result model.FileDiff
 		var err error
 		if stashed != nil {
@@ -1159,26 +1236,49 @@ func (c *Controller) loadDiffLocked() {
 			if err != nil {
 				return model.FileDiff{}, err
 			}
-			result, err = c.services.Load().stash.GetFileDiff(ctx, target, ref, path, options)
+			result, err = services.stash.GetFileDiff(ctx, target, ref, path, options)
 		} else {
 			switch {
 			case tab == views.TabHistory && compare != "":
-				result, err = c.services.Load().diff.GetRangeFileDiff(ctx, target, commit, compare, path, options)
+				result, err = services.diff.GetRangeFileDiff(ctx, target, commit, compare, path, options)
 			case tab == views.TabHistory:
-				result, err = c.services.Load().history.GetCommitFileDiff(ctx, target, commit, path, options)
+				result, err = services.history.GetCommitFileDiff(ctx, target, commit, path, options)
 			default:
-				result, err = c.services.Load().diff.GetFileDiff(ctx, target, path, options)
+				result, err = services.diff.GetFileDiff(ctx, target, path, options)
 			}
 		}
+		return result, err
+	})
+}
+
+func (c *Controller) loadDiffPhasesLocked(target string, work func(context.Context, func(model.FileDiff)) (model.FileDiff, error)) {
+	c.vm.CurrentDiff, c.vm.DiffLoading, c.vm.DiffEnhancing = nil, true, false
+	generation := c.diffRequest.generation + 1
+	var presence views.LFSPresence
+	loadLocked(c, &c.diffRequest, func(ctx context.Context) (model.FileDiff, error) {
+		result, err := work(ctx, func(preview model.FileDiff) {
+			previewPresence := lfsDiffLocalPresence(target, preview)
+			c.update(func() bool {
+				if c.diffRequest.generation != generation || ctx.Err() != nil {
+					return false
+				}
+				c.vm.CurrentDiff, c.vm.DiffLoading, c.vm.DiffEnhancing = &preview, false, true
+				c.vm.DiffRevision++
+				c.vm.LFSDiffLocalPresence = previewPresence
+				return true
+			})
+		})
 		if err == nil {
 			presence = lfsDiffLocalPresence(target, result)
 		}
 		return result, err
 	}, func(result model.FileDiff, err error) {
-		c.vm.DiffLoading = false
+		c.vm.DiffLoading, c.vm.DiffEnhancing = false, false
 		if err == nil {
+			if c.vm.CurrentDiff == nil {
+				c.vm.DiffRevision++
+			}
 			c.vm.CurrentDiff = &result
-			c.vm.DiffRevision++
 			c.vm.LFSDiffLocalPresence = presence
 		}
 		c.showErrorLocked(err)
@@ -1187,12 +1287,113 @@ func (c *Controller) loadDiffLocked() {
 
 func (c *Controller) showErrorLocked(err error) {
 	if err != nil {
-		c.toastLocked(views.ToastError, err.Error())
+		summary, detail := formatGitError(err)
+		c.setToastLocked(views.ToastMessage{Kind: views.ToastError, Text: summary, Detail: detail})
 	}
 }
 
+func formatGitError(err error) (summary, detail string) {
+	message := err.Error()
+	headline := message
+	var gitErr *gitexec.GitError
+	if errors.As(err, &gitErr) {
+		args := slices.Clone(gitErr.Cmd)
+		for i, arg := range args {
+			if arg == "" || strings.ContainsAny(arg, "'\"\\") || strings.ContainsFunc(arg, unicode.IsSpace) {
+				args[i] = strconv.Quote(arg)
+			}
+		}
+		detail = strings.Join(args, " ") + "\nWorking directory: " + gitErr.Dir
+		if strings.TrimSpace(gitErr.Stderr) != "" {
+			headline = gitErr.Stderr
+			detail += "\n\n" + gitErr.Stderr
+		} else {
+			if cause := gitErr.Unwrap(); cause != nil {
+				headline = cause.Error()
+			} else {
+				headline = fmt.Sprintf("Git exited with status %d.", gitErr.ExitCode)
+			}
+			detail += "\n\n" + headline
+		}
+		if start, end, ok := strings.Cut(message, gitErr.Error()); ok {
+			for _, note := range []string{strings.TrimSuffix(strings.TrimSpace(start), ":"), strings.TrimSpace(end)} {
+				if note != "" {
+					detail += "\n\n" + note
+				}
+			}
+		}
+	} else if strings.ContainsAny(message, "\r\n") {
+		detail = message
+	}
+	var hint string
+	for line := range strings.SplitSeq(strings.ReplaceAll(headline, "\r", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "git ") {
+			if _, rest, ok := strings.Cut(line, " failed:"); ok {
+				line = strings.TrimSpace(rest)
+			}
+		}
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "fatal:"), "error:"))
+		if text, ok := strings.CutPrefix(line, "hint:"); ok {
+			if hint == "" {
+				hint = strings.TrimSpace(text)
+			}
+			continue
+		}
+		if line != "" {
+			summary = line
+			break
+		}
+	}
+	if summary == "" {
+		summary = cmp.Or(hint, "Operation failed.")
+	}
+	if runes := []rune(summary); len(runes) > 120 {
+		if detail == "" {
+			detail = message
+		}
+		summary = strings.TrimSpace(string(runes[:119])) + "…"
+	}
+	return summary, detail
+}
+
 func (c *Controller) toastLocked(kind views.ToastKind, message string) {
-	c.vm.Toast = &views.ToastMessage{Kind: kind, Text: message}
+	c.setToastLocked(views.ToastMessage{Kind: kind, Text: message})
+}
+
+func (c *Controller) setToastLocked(toast views.ToastMessage) {
+	c.dismissToastLocked()
+	c.toastID++
+	toast.ID = c.toastID
+	c.vm.Toast = &toast
+	if toast.Kind == views.ToastError || toast.Detail != "" || toast.BatchReport {
+		return
+	}
+	c.toastTimer = time.AfterFunc(toastDuration, func() {
+		c.update(func() bool {
+			if c.vm.Toast == nil || c.vm.Toast.ID != toast.ID {
+				return false
+			}
+			c.dismissToastLocked()
+			return true
+		})
+	})
+}
+
+func (c *Controller) dismissToastLocked() {
+	if c.toastTimer != nil {
+		c.toastTimer.Stop()
+		c.toastTimer = nil
+	}
+	c.vm.Toast = nil
+}
+
+func (c *Controller) cancelOperation() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.opCancel != nil && (c.vm.SyncRunning || c.vm.BatchRunning) {
+		c.opCancel()
+	}
 }
 
 func (c *Controller) canWriteLocked() bool {
@@ -1208,21 +1409,25 @@ func (c *Controller) writeLocked(target, message string, work func(context.Conte
 
 func (c *Controller) runLocked(target, message, refreshRepo string, work func(context.Context) error, complete func(error)) {
 	c.vm.BusyMessage = message
+	ctx, cancel := context.WithCancel(c.ctx)
+	c.opCancel = cancel
 	cacheRepo := refreshRepo
 	if cacheRepo == "" {
 		cacheRepo = target
 	}
 	c.invalidateWorktreeCacheLocked(cacheRepo)
 	c.startLocked(func() {
+		defer cancel()
 		_, err := os.Stat(filepath.Join(target, ".git"))
 		if err == nil {
-			err = work(c.ctx)
+			err = work(ctx)
 		}
 		var refreshErr error
 		if refreshRepo != "" {
 			_, refreshErr = c.services.Load().workspace.RefreshRepo(c.ctx, refreshRepo)
 		}
 		c.change(func() {
+			c.opCancel = nil
 			c.vm.BusyMessage = ""
 			c.invalidateWorktreeCacheLocked(cacheRepo)
 			if refreshRepo != "" {
@@ -1235,7 +1440,11 @@ func (c *Controller) runLocked(target, message, refreshRepo string, work func(co
 			if complete != nil {
 				complete(err)
 			}
-			c.showErrorLocked(errors.Join(err, refreshErr))
+			if ctx.Err() == context.Canceled && err != nil {
+				c.toastLocked(views.ToastInfo, "Operation cancelled.")
+			} else {
+				c.showErrorLocked(errors.Join(err, refreshErr))
+			}
 			c.refreshAfterFocusLocked([]string{refreshRepo})
 		})
 	})
@@ -1258,6 +1467,9 @@ func (c *Controller) batch(group, operation string) {
 		for _, repo := range paths {
 			c.invalidateWorktreeCacheLocked(repo)
 		}
+		if c.vm.Toast != nil && c.vm.Toast.BatchReport {
+			c.dismissToastLocked()
+		}
 		c.batchStarted = time.Now()
 		c.vm.BatchRunning, c.vm.LastBatch = true, nil
 		c.vm.BatchProgress = &model.BatchProgress{Operation: operation, Total: len(paths)}
@@ -1268,9 +1480,13 @@ func (c *Controller) batch(group, operation string) {
 			c.vm.BusyMessage = "Pulling repositories…"
 			work = ws.BatchPullFF
 		}
+		ctx, cancel := context.WithCancel(c.ctx)
+		c.opCancel = cancel
 		c.startLocked(func() {
-			result, err := work(c.ctx, paths)
+			defer cancel()
+			result, err := work(ctx, paths)
 			c.change(func() {
+				c.opCancel = nil
 				for _, repo := range paths {
 					c.invalidateWorktreeCacheLocked(repo)
 				}
@@ -1283,6 +1499,10 @@ func (c *Controller) batch(group, operation string) {
 					c.reloadTargetLocked()
 				}
 				c.refreshAfterFocusLocked(nil)
+				if errors.Is(err, context.Canceled) {
+					c.toastLocked(views.ToastInfo, "Operation cancelled.")
+					return
+				}
 				if err != nil {
 					c.showErrorLocked(err)
 					return
@@ -1291,26 +1511,38 @@ func (c *Controller) batch(group, operation string) {
 				if result.Failed > 0 || result.Skipped > 0 {
 					kind = views.ToastWarn
 				}
-				c.toastLocked(kind, fmt.Sprintf("Batch %s finished (%d succeeded, %d failed, %d skipped).",
-					operation, result.Succeeded, result.Failed, result.Skipped))
+				c.setToastLocked(views.ToastMessage{Kind: kind, BatchReport: kind == views.ToastWarn,
+					Text: fmt.Sprintf("Batch %s finished (%d succeeded, %d failed, %d skipped).",
+						operation, result.Succeeded, result.Failed, result.Skipped)})
 			})
 		})
 		return true
 	})
 }
 
-func (c *Controller) stage(path *string, unstage bool) {
+func (c *Controller) stageFolder(dir string, unstage bool) {
+	if dir != "" {
+		c.stage(nil, dir, unstage)
+	}
+}
+
+func (c *Controller) stage(path *string, dir string, unstage bool) {
 	c.update(func() bool {
 		if !c.canWriteLocked() || c.vm.MiddleTab != views.TabChanges || c.vm.SelectedStash != nil {
 			return false
 		}
+		prefix := strings.TrimSuffix(dir, "/") + "/"
 		var paths []string
 		for _, file := range c.vm.Changes {
-			if file.Staged != unstage || (path != nil && *path != file.Path) {
+			if file.Staged != unstage || (path != nil && *path != file.Path) || (path == nil && c.vm.IsConflicted(file)) {
+				continue
+			}
+			renamed := file.Status == "R" && file.OldPath != ""
+			if dir != "" && !strings.HasPrefix(file.Path, prefix) && !(renamed && strings.HasPrefix(file.OldPath, prefix)) {
 				continue
 			}
 			paths = append(paths, file.Path)
-			if file.Status == "R" && file.OldPath != "" {
+			if renamed {
 				paths = append(paths, file.OldPath)
 			}
 		}
@@ -1348,40 +1580,99 @@ func (c *Controller) stageHunk(hunk model.DiffHunk, unstage bool) {
 }
 
 func (c *Controller) requestDiscard(path string) {
+	if path != "" {
+		c.requestDiscardMatching(path, "")
+	}
+}
+
+func (c *Controller) requestDiscardFolder(dir string) {
+	c.requestDiscardMatching("", dir)
+}
+
+func (c *Controller) canDiscardLocked() bool {
+	return c.canWriteLocked() && c.vm.MiddleTab == views.TabChanges && c.vm.SelectedStash == nil && !c.vm.OperationState.InProgress
+}
+
+func (c *Controller) clearDiscardLocked() {
+	c.vm.DiscardConfirmPaths, c.vm.DiscardConfirmLabel = nil, ""
+}
+
+func (c *Controller) requestDiscardMatching(path, dir string) {
 	c.update(func() bool {
-		if !c.canWriteLocked() || c.vm.MiddleTab != views.TabChanges || c.vm.SelectedStash != nil || !hasFile(c.vm.Changes, path, false) {
+		if !c.canDiscardLocked() {
 			return false
 		}
-		c.vm.DiscardConfirmPath = path
+		prefix := strings.TrimSuffix(dir, "/") + "/"
+		var paths []string
+		for _, file := range c.vm.Changes {
+			if file.Staged || c.vm.IsConflicted(file) || path != "" && file.Path != path ||
+				dir != "" && !strings.HasPrefix(file.Path, prefix) {
+				continue
+			}
+			paths = append(paths, file.Path)
+		}
+		if len(paths) == 0 {
+			return false
+		}
+		label := strings.TrimSuffix(dir, "/")
+		if path == "" && dir == "" {
+			label = "Local Changes"
+		}
+		c.vm.DiscardConfirmPaths, c.vm.DiscardConfirmLabel = paths, label
 		return true
 	})
 }
 
 func (c *Controller) confirmDiscard() {
 	c.update(func() bool {
-		path := c.vm.DiscardConfirmPath
-		if !c.canWriteLocked() || path == "" || c.vm.MiddleTab != views.TabChanges {
+		paths := c.vm.DiscardConfirmPaths
+		if !c.canDiscardLocked() || len(paths) == 0 {
 			return false
 		}
-		c.vm.DiscardConfirmPath = ""
-		if !hasFile(c.vm.Changes, path, false) {
-			return true
+		c.clearDiscardLocked()
+		unstaged := make(map[string]bool, len(c.vm.Changes))
+		for _, file := range c.vm.Changes {
+			if !file.Staged && !c.vm.IsConflicted(file) {
+				unstaged[file.Path] = true
+			}
+		}
+		for _, path := range paths {
+			if !unstaged[path] {
+				c.toastLocked(views.ToastWarn, "Unstaged changes have changed. Review them before discarding.")
+				return true
+			}
 		}
 		target := c.vm.SelectedWorktreePath
 		c.writeLocked(target, "Discarding changes…", func(ctx context.Context) error {
-			return c.services.Load().diff.DiscardFiles(ctx, target, []string{path})
+			return c.services.Load().diff.DiscardFiles(ctx, target, paths)
 		}, nil)
 		return true
 	})
 }
 
+func composeCommitMessage(subject, description string) string {
+	s, d := strings.TrimSpace(subject), strings.TrimSpace(description)
+	if s == "" || d == "" {
+		return s
+	}
+	return s + "\n\n" + d
+}
+
+func (c *Controller) setCommitDraftLocked(subject, description string) {
+	c.vm.CommitSubject, c.vm.CommitDescription = subject, description
+	c.vm.CommitMessage = composeCommitMessage(subject, description)
+	edit := views.NextInputEdit()
+	c.vm.InputEdits.CommitSubject, c.vm.InputEdits.CommitDescription, c.vm.InputEdits.CommitMessage = edit, edit, edit
+}
+
 func (c *Controller) commit() {
 	c.update(func() bool {
-		if !c.canWriteLocked() {
+		if !c.vm.CanCommit() {
 			return false
 		}
 		target := c.vm.SelectedWorktreePath
 		opts := diff.CommitOptions{Message: c.vm.CommitMessage, Amend: c.vm.Amend}
+		subjectEdit, descriptionEdit := c.vm.InputEdits.CommitSubject, c.vm.InputEdits.CommitDescription
 		c.vm.Committing = true
 		c.writeLocked(target, "Committing…", func(ctx context.Context) error {
 			_, err := c.services.Load().diff.Commit(ctx, target, opts)
@@ -1389,8 +1680,10 @@ func (c *Controller) commit() {
 		}, func(err error) {
 			c.vm.Committing = false
 			if err == nil {
-				if c.vm.SelectedWorktreePath == target && c.vm.CommitMessage == opts.Message && c.vm.Amend == opts.Amend {
-					c.vm.CommitMessage, c.vm.Amend = "", false
+				if c.vm.SelectedWorktreePath == target && c.vm.InputEdits.CommitSubject == subjectEdit &&
+					c.vm.InputEdits.CommitDescription == descriptionEdit && c.vm.Amend == opts.Amend {
+					c.setCommitDraftLocked("", "")
+					c.vm.Amend = false
 				}
 				c.toastLocked(views.ToastSuccess, "Commit created.")
 			}
@@ -1405,12 +1698,12 @@ func (c *Controller) push() {
 			return false
 		}
 		target := c.vm.SelectedWorktreePath
-		c.vm.Pushing = true
+		c.vm.Pushing, c.vm.SyncRunning = true, true
 		c.writeLocked(target, "Pushing…", func(ctx context.Context) error {
 			_, err := c.services.Load().diff.Push(ctx, target, diff.PushOptions{})
 			return err
 		}, func(err error) {
-			c.vm.Pushing = false
+			c.vm.Pushing, c.vm.SyncRunning = false, false
 			if err == nil {
 				c.toastLocked(views.ToastSuccess, "Branch pushed.")
 			}
@@ -1426,6 +1719,12 @@ func (c *Controller) OpenMR() {
 			return err
 		}
 		return exec.CommandContext(ctx, "open", url).Run()
+	})
+}
+
+func (c *Controller) openExternalApp(appName string) {
+	c.openTarget(func(ctx context.Context, target string) error {
+		return c.services.Load().external.OpenExternalApp(ctx, target, appName)
 	})
 }
 

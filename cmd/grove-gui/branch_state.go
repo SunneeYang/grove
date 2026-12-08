@@ -140,12 +140,8 @@ func (c *Controller) fetchRepo(path string) {
 		}
 		repo := c.vm.SelectedRepoPath
 		c.vm.SyncRunning = true
-		c.writeLocked(repo, "Fetching remotes…", func(ctx context.Context) error {
-			result, err := c.services.Load().workspace.BatchFetch(ctx, []string{repo})
-			if err == nil && result.Items[0].Error != "" {
-				err = errors.New(result.Items[0].Error)
-			}
-			return err
+		c.writeLocked(repo, "Fetching…", func(ctx context.Context) error {
+			return c.services.Load().workspace.Fetch(ctx, repo)
 		}, func(err error) {
 			c.vm.SyncRunning = false
 			if err == nil {
