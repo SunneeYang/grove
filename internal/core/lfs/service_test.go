@@ -207,6 +207,22 @@ func TestStatusUsesCommonDirInLinkedWorktrees(t *testing.T) {
 	}
 }
 
+func TestStatusSkipsLFSCommandsForEmptyStorage(t *testing.T) {
+	f := newLFSFixture(t)
+	if err := os.MkdirAll(filepath.Join(f.repo, ".git", "lfs", "objects"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git-lfs"), []byte("#!/bin/sh\nexit 77\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	got, err := f.service.Status(t.Context(), f.repo)
+	if err != nil || !got.Installed || !got.Enabled || got.TotalFiles != 0 || got.PointerCount != 0 || len(got.TrackedPatterns) != 0 {
+		t.Fatalf("status with empty metadata = %+v, err = %v", got, err)
+	}
+}
+
 func TestStatusFindsLFSAttributesWithoutAnLFSDir(t *testing.T) {
 	t.Parallel()
 	f := newLFSFixture(t)

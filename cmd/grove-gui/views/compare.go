@@ -22,18 +22,15 @@ func compareBadge(p theme.Palette, label string) {
 }
 
 func compareInspector(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, diffView func()) {
-	size := ui.Current().Size()
-	ui.Column().Style(append(paneStyle, s.Overflow(s.Clip))...).Children(func() {
+	pane := ui.Column().Style(append(paneStyle, s.Overflow(s.Clip))...)
+	size := pane.Size()
+	wide := ui.NewMemo(func() bool {
+		return size.Get().Width >= 480+max(0, palette().FontCaption-11)*26
+	})
+	pane.Children(func() {
 		ui.Dynamic(func() {
 			p, vm := palette(), read()
-			width := size.Get().Width
-			if splits.Col1Visible.Get() {
-				width -= splits.WorkspaceWidth.Get() + 1
-			}
-			if splits.Col2Visible.Get() {
-				width -= splits.RepoNavWidth.Get() + 1
-			}
-			wide := width >= 480+max(0, p.FontCaption-11)*26
+			showSummary := wide.Get()
 			ui.Row().Style(s.Width(s.Fill), s.Height(p.InspectorBarHeight), s.NoShrink(true), s.Padding(0, 10), s.Gap(6),
 				s.Align(s.Center), s.Background(p.BgPane), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline)).
 				Children(func() {
@@ -45,13 +42,13 @@ func compareInspector(read func() *ViewModel, palette func() theme.Palette, act 
 						ui.Text(value).Tooltip(value).Style(s.MinWidth(0), s.MaxWidth(140), s.Shrink(1), s.Font(theme.FontMono),
 							s.FontSize(p.FontCaption), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
 					}
-					if wide {
+					if showSummary {
 						text("Comparing")
 					}
 					label("A", vm.CompareLabelA)
 					text("↔")
 					label("B", vm.CompareLabelB)
-					if wide && !vm.CompareFilesLoading && !vm.CompareFilesFailed {
+					if showSummary && !vm.CompareFilesLoading && !vm.CompareFilesFailed {
 						telemetryNum(p, fmt.Sprintf("%d files", len(vm.CompareFiles)), p.TextMuted)
 						var additions, deletions int
 						for _, file := range vm.CompareFiles {

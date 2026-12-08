@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -21,8 +22,12 @@ func TestLoadDefaultMissing(t *testing.T) {
 		SkipDirs:         []string{"node_modules", "Library", "Temp", "Build", "Builds", "vendor", "dist", "target", ".scratch"},
 		ScanConcurrency:  12,
 		FetchConcurrency: 8,
-		UI:               UIConfig{FontSize: 12, MonoFontSize: 12, Appearance: "system"},
-		Diff:             DiffConfig{MaxFileBytes: 524288, MaxFileLines: 5000},
+		UI: UIConfig{
+			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date",
+			DiffMode: "side_by_side", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
+			WorkspaceWidth: 300, RepoNavWidth: 245, ChangesWidth: 260, CommitFilesWidth: 260, HistoryTopPct: 52,
+		},
+		Diff: DiffConfig{MaxFileBytes: 524288, MaxFileLines: 5000},
 		Health: HealthConfig{
 			WarnGitMB:            2048,
 			WarnLFSmb:            1024,
@@ -82,7 +87,7 @@ hidden_repos = ["~/code/foo", "bar"]
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("Load() = %+v, want %+v", cfg, want)
 	}
-	if cfg.UI != (UIConfig{FontSize: 12, MonoFontSize: 12, Appearance: "system"}) {
+	if cfg.UI != Default().UI {
 		t.Fatalf("config without [ui] loaded font sizes %+v", cfg.UI)
 	}
 }
@@ -133,7 +138,9 @@ func TestDefaultFontConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded, err = LoadDefault()
-	if err != nil || loaded.UI != (UIConfig{FontSize: 18, MonoFontSize: 12, Appearance: "system"}) {
+	want := Default().UI
+	want.FontSize = 18
+	if err != nil || loaded.UI != want {
 		t.Fatalf("partial [ui] config = %+v, %v", loaded, err)
 	}
 	if err := os.WriteFile(path, []byte("[ui]\nmono_font_size = 0\n"), 0o600); err != nil {
@@ -180,6 +187,96 @@ func TestAppearanceConfig(t *testing.T) {
 	}
 	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "ui.appearance") {
 		t.Fatalf("invalid appearance load = %v", err)
+	}
+}
+
+func TestHistorySortConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	for _, order := range []string{"", "date", "topo"} {
+		cfg := Default()
+		cfg.UI.HistorySort = order
+		if err := Save(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := order
+		if want == "" {
+			want = "date"
+		}
+		if loaded.UI.HistorySort != want {
+			t.Errorf("saved sort %q loaded as %q, want %q", order, loaded.UI.HistorySort, want)
+		}
+	}
+	cfg := Default()
+	cfg.UI.HistorySort = "other"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "ui.history_sort") {
+		t.Fatalf("invalid sort error = %v", err)
+	}
+}
+
+func TestLayoutAndViewPreferencesRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	cfg := Default()
+	cfg.UI.DiffMode = DiffUnified
+	cfg.UI.FileTreeMode, cfg.UI.ShowWorkspaceTree, cfg.UI.ShowRepoNav = false, false, false
+	cfg.UI.WorkspaceWidth, cfg.UI.RepoNavWidth = 322.5, 181
+	cfg.UI.ChangesWidth, cfg.UI.CommitFilesWidth, cfg.UI.HistoryTopPct = 430, 221, 73.5
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil || loaded.UI != cfg.UI {
+		t.Fatalf("saved preferences = %+v, %v; want %+v", loaded, err, cfg.UI)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{
+		"[ui]", `diff_mode = "unified"`, "file_tree_mode = false",
+		"show_workspace_tree = false", "show_repo_nav = false",
+		"workspace_width = 322.5", "repo_nav_width = 181",
+		"changes_width = 430", "commit_files_width = 221", "history_top_pct = 73.5",
+	} {
+		if !strings.Contains(string(data), line) {
+			t.Errorf("saved config is missing %q", line)
+		}
+	}
+}
+
+func TestValidateLayoutAndDiffMode(t *testing.T) {
+	cfg := Default()
+	cfg.UI = UIConfig{FontSize: 12, MonoFontSize: 12}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	want := Default().UI
+	want.FileTreeMode, want.ShowWorkspaceTree, want.ShowRepoNav = false, false, false
+	if cfg.UI != want {
+		t.Fatalf("normalized partial preferences = %+v; want %+v", cfg.UI, want)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*UIConfig)
+	}{
+		{"diff_mode", func(ui *UIConfig) { ui.DiffMode = "split" }},
+		{"workspace_width", func(ui *UIConfig) { ui.WorkspaceWidth = 441 }},
+		{"repo_nav_width", func(ui *UIConfig) { ui.RepoNavWidth = -10 }},
+		{"changes_width", func(ui *UIConfig) { ui.ChangesWidth = 179 }},
+		{"commit_files_width", func(ui *UIConfig) { ui.CommitFilesWidth = 481 }},
+		{"history_top_pct", func(ui *UIConfig) { ui.HistoryTopPct = 81 }},
+		{"nonfinite", func(ui *UIConfig) { ui.HistoryTopPct = float32(math.NaN()) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			tc.change(&cfg.UI)
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("accepted invalid preferences: %+v", cfg.UI)
+			}
+		})
 	}
 }
 

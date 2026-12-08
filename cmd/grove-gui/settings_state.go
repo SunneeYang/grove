@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"slices"
+	"time"
 
 	"grove/cmd/grove-gui/views"
 	"grove/internal/config"
@@ -11,6 +12,7 @@ import (
 	"grove/internal/core/health"
 	"grove/internal/core/highlight"
 	"grove/internal/core/history"
+	"grove/internal/core/model"
 	"grove/internal/core/stash"
 	"grove/internal/core/workspace"
 	"grove/internal/core/worktree"
@@ -29,10 +31,11 @@ type settingsServices struct {
 }
 
 type settingsSave struct {
-	config   config.Config
-	revision uint64
-	rescan   bool
+	config config.Config
+	rescan bool
 }
+
+const layoutSaveDelay = 250 * time.Millisecond
 
 func (c *Controller) OpenSettings(tab views.SettingsTab) {
 	c.update(func() bool {
@@ -82,10 +85,104 @@ func (c *Controller) SetAppearance(mode string) {
 	})
 }
 
+func (c *Controller) SetDiffMode(sideBySide bool) {
+	c.update(func() bool { return c.setDiffModeLocked(sideBySide) })
+}
+
+func (c *Controller) toggleSideBySide() {
+	c.update(func() bool { return c.setDiffModeLocked(!c.vm.SideBySide) })
+}
+
+func (c *Controller) setDiffModeLocked(sideBySide bool) bool {
+	if sideBySide == c.vm.SideBySide {
+		return false
+	}
+	uiConfig := c.vm.Config.UI
+	uiConfig.DiffMode = config.DiffUnified
+	if sideBySide {
+		uiConfig.DiffMode = config.DiffSideBySide
+	}
+	c.changeUILocked(uiConfig)
+	return true
+}
+
+func (c *Controller) toggleFileTreeMode() {
+	c.change(func() {
+		uiConfig := c.vm.Config.UI
+		uiConfig.FileTreeMode = !uiConfig.FileTreeMode
+		c.changeUILocked(uiConfig)
+	})
+}
+
+func (c *Controller) updateLayout(layout views.SplitLayout) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ctx.Err() != nil {
+		return
+	}
+	current := c.vm.Config.UI
+	next := current
+	next.WorkspaceWidth, next.RepoNavWidth = layout.WorkspaceWidth, layout.RepoNavWidth
+	next.ChangesWidth, next.CommitFilesWidth, next.HistoryTopPct = layout.ChangesWidth, layout.CommitFilesWidth, layout.HistoryTopPct
+	next.ShowWorkspaceTree, next.ShowRepoNav = layout.ShowWorkspaceTree, layout.ShowRepoNav
+	if next == current {
+		return
+	}
+	if next.ShowWorkspaceTree != current.ShowWorkspaceTree || next.ShowRepoNav != current.ShowRepoNav {
+		c.changeUILocked(next)
+		return
+	}
+
+	cfg := *c.vm.Config
+	cfg.UI = next
+	c.vm.Config = &cfg
+	if c.cfgPath == "" {
+		return
+	}
+	c.stopLayoutSaveLocked()
+	var timer *time.Timer
+	timer = time.AfterFunc(layoutSaveDelay, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		// A canceled timer may already be waiting for this lock.
+		if c.layoutSave == timer {
+			c.saveUILocked()
+		}
+	})
+	c.layoutSave = timer
+}
+
+func (c *Controller) stopLayoutSaveLocked() {
+	if c.layoutSave != nil {
+		c.layoutSave.Stop()
+		c.layoutSave = nil
+	}
+}
+
+func (c *Controller) flushSettingsLocked() {
+	for {
+		if c.layoutSave != nil {
+			c.saveUILocked()
+		}
+		done := c.savingConfig
+		if done == nil {
+			return
+		}
+		c.mu.Unlock()
+		<-done
+		c.mu.Lock()
+	}
+}
+
 func (c *Controller) changeUILocked(uiConfig config.UIConfig) {
 	next := *c.vm.Config
 	next.UI = uiConfig
 	c.publishConfigLocked(&next)
+	c.saveUILocked()
+}
+
+func (c *Controller) saveUILocked() {
+	c.stopLayoutSaveLocked()
 	c.uiRevision++
 	if c.cfgPath != "" {
 		c.startSettingsSaveLocked()
@@ -98,32 +195,52 @@ func (c *Controller) publishConfigLocked(cfg *config.Config) {
 	c.vm.AppearanceMode = uiConfig.Appearance
 	c.vm.DarkMode = uiConfig.Appearance == "dark" || uiConfig.Appearance == "system" && c.systemDark
 	c.vm.UIFontSize, c.vm.MonoFontSize = uiConfig.FontSize, uiConfig.MonoFontSize
+	c.vm.SideBySide, c.vm.FileTreeMode = uiConfig.DiffMode != config.DiffUnified, uiConfig.FileTreeMode
+	order := model.SortByDate
+	if uiConfig.HistorySort == "topo" {
+		order = model.SortByTopo
+	}
+	if order != c.vm.HistorySortOrder {
+		c.vm.HistorySortOrder = order
+		if c.ctx.Err() == nil && c.vm.MiddleTab == views.TabHistory && c.vm.SelectedWorktreePath != "" {
+			tip := c.vm.SelectedCommitHash
+			if c.vm.CompareCommitHash != "" {
+				tip = c.vm.CompareCommitHash
+			}
+			c.loadHistoryLocked(true, tip)
+		}
+	}
 }
 
 // SaveConfig validates a draft synchronously and schedules its disk write.
 // The result of the write is published through SettingsSaved or SettingsError.
 func (c *Controller) SaveConfig(next config.Config, rescan bool) error {
-	if err := next.Validate(); err != nil {
-		return err
-	}
-	next = next.Clone()
+	var validationErr error
 	if !c.update(func() bool {
 		if c.vm.SettingsSaving {
 			return false
 		}
-		c.pendingConfig = &settingsSave{next, c.uiRevision, rescan}
+		// Appearance actions own UI preferences. The other tabs can carry stale snapshots.
+		next.UI = c.vm.Config.UI
+		if validationErr = next.Validate(); validationErr != nil {
+			return false
+		}
+		c.pendingConfig = &settingsSave{next.Clone(), rescan}
 		c.vm.SettingsSaving, c.vm.SettingsError = true, ""
 		c.startSettingsSaveLocked()
 		return true
 	}) {
+		if validationErr != nil {
+			return validationErr
+		}
 		return errors.New("settings cannot be saved while another save is in progress or Grove is closing")
 	}
 	return nil
 }
 
 func (c *Controller) startSettingsSaveLocked() {
-	if !c.savingConfig {
-		c.savingConfig = true
+	if c.savingConfig == nil {
+		c.savingConfig = make(chan struct{})
 		c.startLocked(c.saveSettings)
 	}
 }
@@ -137,9 +254,7 @@ func (c *Controller) saveSettings() {
 		saved := *current
 		if draft != nil {
 			saved = draft.config
-			if draft.revision != revision {
-				saved.UI = current.UI
-			}
+			saved.UI = current.UI
 		}
 		c.mu.Unlock()
 
@@ -155,16 +270,17 @@ func (c *Controller) saveSettings() {
 
 		c.mu.Lock()
 		more := c.pendingConfig != nil || c.uiRevision != revision
-		c.savingConfig = more
+		if !more {
+			close(c.savingConfig)
+			c.savingConfig = nil
+		}
 		active, changed := c.ctx.Err() == nil, draft != nil
 		if draft != nil {
 			c.vm.SettingsSaving = false
 			if err != nil {
 				c.vm.SettingsError = err.Error()
 			} else {
-				if c.uiRevision != revision {
-					live.UI = c.vm.Config.UI
-				}
+				live.UI = c.vm.Config.UI
 				if active {
 					c.applySettingsLocked(&live, services, draft.rescan)
 				} else {
@@ -210,6 +326,7 @@ func (c *Controller) applySettingsLocked(cfg *config.Config, services *settingsS
 	if c.services.Swap(services).workspace != services.workspace {
 		c.keepRepoCache = true
 	}
+	c.invalidateWorktreeCacheLocked("")
 	c.publishConfigLocked(cfg)
 	c.vm.SettingsSaved++
 	c.vm.SettingsError = ""

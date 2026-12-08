@@ -40,9 +40,10 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 				return
 			}
 			collapsed, showTags := splits.refSections, splits.allTags
-			list := ui.List(func() []explorerEntry {
+			rows := ui.NewMemoFunc(func() []explorerEntry {
 				return explorerRows(read(), strings.ToLower(strings.TrimSpace(query.Get())), collapsed.Get(), showTags.Get())
-			}, func(row explorerEntry) string { return row.id }, func(row explorerEntry, _ ui.ListRow) {
+			}, slices.Equal)
+			list := ui.List(rows, func(row explorerEntry) string { return row.id }, func(row explorerEntry, _ ui.ListRow) {
 				if row.branch.FullRef != "" || row.tag.Name != "" {
 					explorerRef(palette, read, row, act, draggingRef, dragOverRef)
 					return
@@ -484,10 +485,17 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 			ContextMenu(func(menu *ui.Menu) { explorerTagMenu(menu, read(), row.tag, act, copyName) })
 	}
 	button.Children(func() {
-		ui.Dynamic(func() {
-			p := palette()
+		type appearance struct {
+			palette  theme.Palette
+			selected bool
+			endpoint string
+		}
+		ui.DynamicOn(func() appearance {
+			return appearance{palette(), selected(), endpoint()}
+		}, func(key appearance) {
+			p := key.palette
 			weight, glyphColor := s.Regular, p.TextMuted
-			if selected() || row.current {
+			if key.selected || row.current {
 				weight, glyphColor = s.Semibold, p.Accent
 			}
 			if row.glyph == refTag {
@@ -499,8 +507,8 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 			if row.glyph == refTag {
 				text.Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TagBadge))
 			}
-			if badge := endpoint(); badge != "" {
-				compareBadge(p, badge)
+			if key.endpoint != "" {
+				compareBadge(p, key.endpoint)
 			}
 		})
 	})

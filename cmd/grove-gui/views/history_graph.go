@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -18,23 +19,23 @@ import (
 
 func historyHeader(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
 	stageHeader(palette, 6).Children(func() {
-		ui.Dynamic(func() {
-			p, vm := palette(), read()
-			orders := []model.CommitSortOrder{model.SortByDate, model.SortByTopo}
-			active := 0
-			if vm.HistorySortOrder == model.SortByTopo {
-				active = 1
-			}
-			SegmentedControl(p, []string{"By Date", "Topo"}, active, false, func(idx int) {
-				if act.SetHistorySortOrder != nil {
-					act.SetHistorySortOrder(orders[idx])
-				}
-			}).Tooltip("By Date (--date-order) or Topo (--topo-order)")
-			if vm.CommitFileFilter != "" {
-				fileHistoryChip(p, vm.CommitFileFilter, act.ClearCommitFileFilter)
-			}
+		type filters struct {
+			palette       theme.Palette
+			file, compare string
+		}
+		ui.DynamicOn(func() filters {
+			vm := read()
+			key := filters{palette: palette(), file: vm.CommitFileFilter}
 			if vm.CompareCommitHash != "" {
-				label := "Compare " + vm.CompareLabelA + " ↔ " + vm.CompareLabelB
+				key.compare = "Compare " + vm.CompareLabelA + " ↔ " + vm.CompareLabelB
+			}
+			return key
+		}, func(key filters) {
+			p := key.palette
+			if key.file != "" {
+				fileHistoryChip(p, key.file, act.ClearCommitFileFilter)
+			}
+			if label := key.compare; label != "" {
 				ui.ButtonBase().Label("Clear comparison").Tooltip(label).OnClick(act.ClearCompare).
 					Style(s.Height(max(22, p.SearchHeight-2)), s.Padding(0, 6), s.Gap(4), s.Radius(4), s.Align(s.Center),
 						s.Background(p.AccentSubtle), s.BorderWidth(1), s.BorderColor(p.Accent.Alpha(.35)), s.MaxWidth(240), s.MinWidth(64), s.Shrink(1)).
@@ -46,14 +47,12 @@ func historyHeader(read func() *ViewModel, palette func() theme.Palette, act Act
 			}
 		})
 		ui.Spacer()
-		search := ui.NewSignal(ui.Untrack(read).CommitSearch)
-		ui.Watch(func() string { return read().CommitSearch }, func(q, _ string) { search.Set(q) })
+		search, changed := bindInputSignal(func() inputSnapshot {
+			vm := read()
+			return inputSnapshot{vm.CommitSearch, vm.InputEdits.CommitSearch}
+		}, act.SetCommitSearch)
 		ui.SearchField(search).Placeholder("Filter message or SHA…").
-			OnChange(func() {
-				if act.SetCommitSearch != nil {
-					act.SetCommitSearch(search.Get())
-				}
-			}).Label("Filter commit history").Tooltip("Search message or SHA (⌘F)").
+			OnChange(changed).Label("Filter commit history").Tooltip("Search message or SHA (⌘F)").
 			FocusBind(splits.focusTarget, searchFocus{focusCommits, visible}).
 			Style(s.Width(200), s.Shrink(1), s.MinWidth(100),
 				s.Height(func() s.Length { return s.Px(palette().SearchHeight) }), s.Padding(0, 26, 0, 28),
@@ -87,7 +86,23 @@ func graphColumnWidth(maxLanes int) float32 {
 
 func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Actions, scroll *listScroll) {
 	width := func() s.Length { return s.Px(graphColumnWidth(read().CommitMaxLanes)) }
-	branches := ui.NewMemoFunc(func() []model.BranchInfo { return read().Branches }, slices.Equal)
+	branches := ui.NewMemoFunc(func() *[]model.BranchInfo {
+		value := read().Branches
+		return &value
+	}, func(a, b *[]model.BranchInfo) bool { return slices.Equal(*a, *b) })
+	type rows struct {
+		revision uint64
+		items    []model.CommitItem
+	}
+	commits := ui.NewMemoFunc(func() rows {
+		vm := read()
+		return rows{vm.CommitsRevision, vm.Commits}
+	}, func(a, b rows) bool {
+		if a.revision != 0 && b.revision != 0 {
+			return a.revision == b.revision
+		}
+		return reflect.DeepEqual(a.items, b.items)
+	})
 	container := ui.Column().Style(append(paneStyle, s.Overflow(s.Clip))...)
 	size := container.Size()
 	authorWidth := func() float32 {
@@ -106,8 +121,7 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 		return palette().DateColWidth
 	}
 	container.Children(func() {
-		ui.Dynamic(func() {
-			p := palette()
+		ui.DynamicOn(palette, func(p theme.Palette) {
 			ui.Row().Style(
 				s.Width(s.Fill), s.Height(p.CommitRowHeight), s.NoShrink(true), s.Padding(0, 10, 0, 6), s.Gap(8), s.Align(s.Center),
 				s.Background(p.BgPane), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
@@ -128,7 +142,7 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 			})
 		})
 
-		list := ui.List(func() []model.CommitItem { return read().Commits }, func(c model.CommitItem) string { return c.Hash },
+		list := ui.List(func() []model.CommitItem { return commits.Get().items }, func(c model.CommitItem) string { return c.Hash },
 			func(c model.CommitItem, _ ui.ListRow) {
 				commitGraphRow(palette, c, width, authorWidth, dateWidth, act, branches.Get, read)
 			}).
@@ -138,20 +152,30 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 				s.Background(func() s.Color { return palette().BgCanvas }))
 		ui.Watch(func() float32 { return palette().CommitRowHeight }, func(h, _ float32) { list.RowHeight(h) })
 		type reveal struct {
-			selected, jump string
-			seq            uint64
+			target, selected, jump string
+			seq                    uint64
 		}
+		firstJump := true
 		ui.Watch(func() reveal {
 			vm := read()
-			return reveal{vm.SelectedCommitHash, vm.ScrollToCommitHash, vm.ScrollToCommitSeq}
+			return reveal{vm.SelectedWorktreePath, vm.SelectedCommitHash, vm.ScrollToCommitHash, vm.ScrollToCommitSeq}
 		}, func(value, previous reveal) {
+			if value.target != previous.target {
+				firstJump = true
+				list.ScrollTo(0, s.Start)
+			}
 			hash, align := value.selected, s.Alignment(0)
 			if value.seq != previous.seq && value.jump != "" {
 				hash, align = value.jump, s.Center
 			}
 			if i := slices.IndexFunc(read().Commits, func(c model.CommitItem) bool { return c.Hash == hash }); i >= 0 {
 				if align == s.Center {
-					list.ScrollTo(i, s.Center, ui.Smooth)
+					if firstJump {
+						list.ScrollTo(i, s.Center)
+					} else {
+						list.ScrollTo(i, s.Center, ui.Smooth)
+					}
+					firstJump = false
 				} else if value.selected != previous.selected {
 					list.ScrollTo(i, 0)
 				}
@@ -159,18 +183,26 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 		})
 		initial := ui.Untrack(read)
 		rememberListScroll(list, scroll, initial.SelectedWorktreePath+"\x00"+initial.CommitSearch+"\x00"+initial.CommitFileFilter)
-		ui.Dynamic(func() {
-			p, vm := palette(), read()
+		type footer struct {
+			palette theme.Palette
+			count   int
+			more    bool
+		}
+		ui.DynamicOn(func() footer {
+			vm := read()
+			return footer{palette(), len(vm.Commits), vm.HasMoreCommits}
+		}, func(key footer) {
+			p := key.palette
 			ui.Row().Style(
 				s.Width(s.Fill), s.Height(p.InspectorBarHeight), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center), s.Gap(6),
 				s.Background(p.BgPane), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline),
 			).Children(func() {
-				label := fmt.Sprintf("Showing %d commits", len(vm.Commits))
-				if len(vm.Commits) == 0 {
+				label := fmt.Sprintf("Showing %d commits", key.count)
+				if key.count == 0 {
 					label = "No commits"
 				}
 				telemetryNum(p, label, p.TextMuted)
-				if vm.HasMoreCommits {
+				if key.more {
 					ActionButton(p, "Load More", BtnSecondary, false, act.LoadMoreCommits).Style(s.Height(p.SearchHeight - 3))
 				}
 			})
@@ -178,7 +210,7 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 	})
 }
 
-func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func() s.Length, authorWidth, dateWidth func() float32, act Actions, branches func() []model.BranchInfo, read func() *ViewModel) {
+func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func() s.Length, authorWidth, dateWidth func() float32, act Actions, branches func() *[]model.BranchInfo, read func() *ViewModel) {
 	endpoint := func() string {
 		vm := read()
 		if vm.CompareCommitHash != "" {
@@ -261,10 +293,18 @@ func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func
 			}
 		})
 		ui.Watch(func() s.Color { return background(hovered.Get()) }, func(_, _ s.Color) { graph.Repaint() })
-		ui.Dynamic(func() {
-			p, badge := palette(), endpoint()
+		type appearance struct {
+			palette  theme.Palette
+			selected bool
+			endpoint string
+			branches *[]model.BranchInfo
+		}
+		ui.DynamicOn(func() appearance {
+			return appearance{palette(), selected(), endpoint(), branches()}
+		}, func(key appearance) {
+			p, badge := key.palette, key.endpoint
 
-			if selected() {
+			if key.selected {
 				bar := p.Accent
 				if badge == "B" {
 					bar = p.CompareBadgeB
@@ -277,7 +317,7 @@ func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func
 			}
 			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(4), s.Align(s.Center), s.Overflow(s.Clip)).
 				Children(func() {
-					commitRefPills(p, c, branches(), false)
+					commitRefPills(p, c, *key.branches, false)
 					weight, color := s.Medium, p.TextPrimary
 					if c.Graph != nil && c.Graph.IsHead {
 						weight = s.Semibold
@@ -297,7 +337,7 @@ func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func
 				Style(s.Width(func() s.Length { return s.Px(authorWidth()) }), s.NoShrink(true), s.FontSize(p.FontCaption),
 					s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"))
 			hashColor := p.TextMuted
-			if selected() {
+			if key.selected {
 				hashColor = p.Accent
 			}
 			ui.Text(commitShortHash(c)).Style(s.Width(p.HashColWidth), s.NoShrink(true),

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync"
 
 	"grove/cmd/grove-gui/views"
 	"grove/internal/core/branch"
@@ -54,11 +55,23 @@ func (c *Controller) loadBranchStateLocked() {
 		progress  branch.RebaseProgress
 	}
 	loadLocked(c, &c.branchStateRequest, func(ctx context.Context) (branchState, error) {
-		operation, progress, operationErr := c.branch.OperationStateWithProgress(ctx, target)
-		branches, branchErr := c.branch.ListBranches(ctx, target)
-		tags, tagsErr := c.branch.ListTags(ctx, target, math.MaxInt32)
-		stashes, stashErr := c.services.Load().stash.List(ctx, target)
-		return branchState{branches, tags, stashes, stashErr, operation, progress}, errors.Join(operationErr, branchErr, tagsErr, stashErr)
+		var state branchState
+		var operationErr, branchErr, tagsErr error
+		var reads sync.WaitGroup
+		reads.Go(func() {
+			state.operation, state.progress, operationErr = c.branch.OperationStateWithProgress(ctx, target)
+		})
+		reads.Go(func() {
+			state.branches, branchErr = c.branch.ListBranches(ctx, target)
+		})
+		reads.Go(func() {
+			state.tags, tagsErr = c.branch.ListTags(ctx, target, math.MaxInt32)
+		})
+		reads.Go(func() {
+			state.stashes, state.stashErr = c.services.Load().stash.List(ctx, target)
+		})
+		reads.Wait()
+		return state, errors.Join(operationErr, branchErr, tagsErr, state.stashErr)
 	}, func(state branchState, err error) {
 		c.vm.BranchesLoading = false
 		c.vm.Branches, c.vm.Tags, c.vm.OperationState = state.branches, state.tags, state.operation
@@ -75,6 +88,11 @@ func (c *Controller) loadBranchStateLocked() {
 			}
 		}
 		c.vm.RebaseStep, c.vm.RebaseTotal = state.progress.Step, state.progress.Total
+		if err == nil {
+			entry := c.cacheTargetLocked()
+			entry.branches, entry.tags, entry.stashes, entry.operation = state.branches, state.tags, state.stashes, state.operation
+			entry.step, entry.total = state.progress.Step, state.progress.Total
+		}
 		if state.operation.InProgress {
 			c.vm.RepoOperations[target] = state.operation.Kind
 		} else {

@@ -14,6 +14,27 @@ import (
 
 const defaultPath = "~/.config/grove/config.toml"
 
+const (
+	DiffSideBySide = "side_by_side"
+	DiffUnified    = "unified"
+
+	WorkspaceDefaultWidth   float32 = 300
+	WorkspaceMinWidth       float32 = 180
+	WorkspaceMaxWidth       float32 = 440
+	RepoNavDefaultWidth     float32 = 245
+	RepoNavMinWidth         float32 = 170
+	RepoNavMaxWidth         float32 = 380
+	ChangesDefaultWidth     float32 = 260
+	ChangesMinWidth         float32 = 180
+	ChangesMaxWidth         float32 = 480
+	CommitFilesDefaultWidth float32 = 260
+	CommitFilesMinWidth     float32 = 180
+	CommitFilesMaxWidth     float32 = 480
+	HistoryTopDefaultPct    float32 = 52
+	HistoryTopMinPct        float32 = 20
+	HistoryTopMaxPct        float32 = 80
+)
+
 type Config struct {
 	Roots            []string       `toml:"roots"`
 	MaxScanDepth     int            `toml:"max_scan_depth"`
@@ -29,9 +50,19 @@ type Config struct {
 }
 
 type UIConfig struct {
-	FontSize     int    `toml:"font_size"`
-	MonoFontSize int    `toml:"mono_font_size"`
-	Appearance   string `toml:"appearance,omitempty"`
+	FontSize          int     `toml:"font_size"`
+	MonoFontSize      int     `toml:"mono_font_size"`
+	Appearance        string  `toml:"appearance,omitempty"`
+	HistorySort       string  `toml:"history_sort,omitempty"`
+	DiffMode          string  `toml:"diff_mode,omitempty"`
+	FileTreeMode      bool    `toml:"file_tree_mode"`
+	ShowWorkspaceTree bool    `toml:"show_workspace_tree"`
+	ShowRepoNav       bool    `toml:"show_repo_nav"`
+	WorkspaceWidth    float32 `toml:"workspace_width"`
+	RepoNavWidth      float32 `toml:"repo_nav_width"`
+	ChangesWidth      float32 `toml:"changes_width"`
+	CommitFilesWidth  float32 `toml:"commit_files_width"`
+	HistoryTopPct     float32 `toml:"history_top_pct"`
 }
 
 type DiffConfig struct {
@@ -69,8 +100,13 @@ func Default() *Config {
 		SkipDirs:         []string{"node_modules", "Library", "Temp", "Build", "Builds", "vendor", "dist", "target", ".scratch"},
 		ScanConcurrency:  12,
 		FetchConcurrency: 8,
-		UI:               UIConfig{FontSize: 12, MonoFontSize: 12, Appearance: "system"},
-		Diff:             DiffConfig{MaxFileBytes: 524288, MaxFileLines: 5000},
+		UI: UIConfig{
+			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date",
+			DiffMode: DiffSideBySide, FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
+			WorkspaceWidth: WorkspaceDefaultWidth, RepoNavWidth: RepoNavDefaultWidth,
+			ChangesWidth: ChangesDefaultWidth, CommitFilesWidth: CommitFilesDefaultWidth, HistoryTopPct: HistoryTopDefaultPct,
+		},
+		Diff: DiffConfig{MaxFileBytes: 524288, MaxFileLines: 5000},
 		Health: HealthConfig{
 			WarnGitMB:            2048,
 			WarnLFSmb:            1024,
@@ -179,7 +215,7 @@ func Save(path string, cfg *Config) error {
 	return os.Rename(file.Name(), path)
 }
 
-// Validate checks configuration values and normalizes an omitted appearance.
+// Validate checks configuration values and fills in omitted preferences.
 func (c *Config) Validate() error {
 	switch {
 	case c == nil:
@@ -194,6 +230,10 @@ func (c *Config) Validate() error {
 		return errors.New("ui.mono_font_size must be between 10 and 20")
 	case c.UI.Appearance != "" && c.UI.Appearance != "system" && c.UI.Appearance != "light" && c.UI.Appearance != "dark":
 		return errors.New("ui.appearance must be system, light, or dark")
+	case c.UI.HistorySort != "" && c.UI.HistorySort != "date" && c.UI.HistorySort != "topo":
+		return errors.New("ui.history_sort must be date or topo")
+	case c.UI.DiffMode != "" && c.UI.DiffMode != DiffSideBySide && c.UI.DiffMode != DiffUnified:
+		return errors.New("ui.diff_mode must be side_by_side or unified")
 	case c.Diff.MaxFileBytes < 1 || c.Diff.MaxFileLines < 1:
 		return errors.New("diff.max_file_bytes and diff.max_file_lines must be positive")
 	case c.Health.WarnGitMB < 0 || c.Health.WarnLFSmb < 0 || c.Health.FSMonitorMinFiles < 0:
@@ -206,6 +246,30 @@ func (c *Config) Validate() error {
 	}
 	if c.UI.Appearance == "" {
 		c.UI.Appearance = "system"
+	}
+	if c.UI.HistorySort == "" {
+		c.UI.HistorySort = "date"
+	}
+	if c.UI.DiffMode == "" {
+		c.UI.DiffMode = DiffSideBySide
+	}
+	for _, field := range []struct {
+		name                   string
+		value                  *float32
+		fallback, lower, upper float32
+	}{
+		{"workspace_width", &c.UI.WorkspaceWidth, WorkspaceDefaultWidth, WorkspaceMinWidth, WorkspaceMaxWidth},
+		{"repo_nav_width", &c.UI.RepoNavWidth, RepoNavDefaultWidth, RepoNavMinWidth, RepoNavMaxWidth},
+		{"changes_width", &c.UI.ChangesWidth, ChangesDefaultWidth, ChangesMinWidth, ChangesMaxWidth},
+		{"commit_files_width", &c.UI.CommitFilesWidth, CommitFilesDefaultWidth, CommitFilesMinWidth, CommitFilesMaxWidth},
+		{"history_top_pct", &c.UI.HistoryTopPct, HistoryTopDefaultPct, HistoryTopMinPct, HistoryTopMaxPct},
+	} {
+		if *field.value == 0 {
+			*field.value = field.fallback
+		}
+		if !(*field.value >= field.lower && *field.value <= field.upper) {
+			return fmt.Errorf("ui.%s must be between %g and %g", field.name, field.lower, field.upper)
+		}
 	}
 	return nil
 }

@@ -3,6 +3,8 @@ package views
 import (
 	"fmt"
 	"path/filepath"
+	"reflect"
+	"unicode/utf8"
 
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/core/model"
@@ -31,9 +33,13 @@ type sidebarNode struct {
 }
 
 func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) ui.Element {
-	searchSig := ui.NewSignal(ui.Untrack(read).SearchQuery)
-	ui.Watch(func() string { return read().SearchQuery }, func(query, _ string) { searchSig.Set(query) })
-	nodes := ui.NewMemoFunc(func() []sidebarNode { return flattenSidebar(*read()) }, nil)
+	searchSig, searchChanged := bindInputSignal(func() inputSnapshot {
+		vm := read()
+		return inputSnapshot{vm.SearchQuery, vm.InputEdits.RepoSearch}
+	}, act.SetSearch)
+	nodes := ui.NewMemoFunc(func() []sidebarNode { return flattenSidebar(*read()) }, func(a, b []sidebarNode) bool {
+		return reflect.DeepEqual(a, b)
+	})
 
 	return ui.Column().
 		Style(
@@ -56,11 +62,7 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 			).Children(func() {
 				sf := ui.SearchField(searchSig).
 					Placeholder("Filter repos, branches…").
-					OnChange(func() {
-						if act.SetSearch != nil {
-							act.SetSearch(searchSig.Get())
-						}
-					})
+					OnChange(searchChanged)
 				sf.Label("Filter repositories").Tooltip("Filter repositories (⌘K)").FocusBind(splits.focusTarget, searchFocus{focusWorkspace, visible}).Style(
 					s.Width(s.Fill),
 					s.Height(func() s.Length { return s.Px(palette().SearchHeight + 2) }),
@@ -126,8 +128,16 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 						sidebarRepoRow(palette, read, n.repo, act)
 						return
 					}
-					ui.Dynamic(func() {
-						vm, p := *read(), palette()
+					type rowState struct {
+						palette                                   theme.Palette
+						collapsed, repoSelected, worktreeSelected bool
+					}
+					ui.DynamicOn(func() rowState {
+						vm := read()
+						repoSelected := vm.SelectedRepoPath == n.repo.Path
+						return rowState{palette(), vm.CollapsedGroups[n.group.Name], repoSelected, repoSelected && vm.SelectedWorktreePath == n.worktree.Path}
+					}, func(key rowState) {
+						vm, p := *ui.Untrack(read), key.palette
 						switch n.kind {
 						case sidebarGroup:
 							sidebarGroupRow(p, vm, n.group, act)
@@ -255,7 +265,11 @@ func sidebarGroupRow(p theme.Palette, vm ViewModel, group GroupSection, act Acti
 }
 
 func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo model.RepoSummary, act Actions) {
-	p := ui.Untrack(palette)
+	branch, branchTip := repo.Branch, repo.Branch
+	detached := repo.Detached || branch == ""
+	if detached {
+		branch, branchTip = shortDetached(repo.HeadSHA), repo.HeadSHA
+	}
 	selected := func() bool {
 		vm := read()
 		return vm.SelectedRepoPath == repo.Path && (vm.SelectedWorktreePath == "" || vm.SelectedWorktreePath == repo.Path)
@@ -291,10 +305,11 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 	}
 
 	ui.Row().Style(
-		s.Height(func() s.Length { return s.Px(palette().RepoRowHeight) }),
+		s.Width(s.Fill),
+		s.Wrap(true),
 		s.Padding(0, 6, 0, 4),
 		s.Margin(0, 4),
-		s.Gap(4),
+		s.Gap(3),
 		s.Align(s.Center),
 		s.Radius(theme.RadiusMd),
 		s.Background(background),
@@ -321,121 +336,137 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 			}
 		}))
 	}).Children(func() {
-		// Left 2px accent indicator when active.
-		ui.Box().Style(
-			s.Width(2),
-			s.Height(16),
-			s.Radius(1),
-			s.Background(func() s.Color {
-				if selected() {
-					return palette().Accent
-				}
-				return s.Transparent
-			}),
-			s.NoShrink(true),
-		)
-
-		// Worktree expand chevron (always reserves 16px so repo names align vertically).
-		ui.Dynamic(func() {
-			if hasWorktrees {
-				chev := "▸"
-				if read().ExpandedRepos[repo.Path] {
-					chev = "▾"
-				}
-				MiniAction(palette(), chev, "Toggle worktrees", false, func() {
-					if act.ToggleRepoExpand != nil {
-						act.ToggleRepoExpand(repo.Path)
+		// Keep enough room for a typical branch before placing telemetry on this line.
+		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(4), s.Align(s.Center),
+			s.Height(func() s.Length { return s.Px(palette().RepoRowHeight) }),
+			s.Basis(func() s.Length {
+				return s.Px(108 + float32(min(12, utf8.RuneCountInString(branch)))*palette().FontCaption*.65)
+			})).Children(func() {
+			// Left 2px accent indicator when active.
+			ui.Box().Style(
+				s.Width(2),
+				s.Height(16),
+				s.Radius(1),
+				s.Background(func() s.Color {
+					if selected() {
+						return palette().Accent
 					}
-				})
-			} else {
-				ui.Box().Style(s.Width(18), s.Height(18), s.NoShrink(true))
-			}
-		})
-
-		// Clickable repo body.
-		repoPath := repo.Path
-		rowBtn := ui.ButtonBase().
-			Label("Repository "+repo.Name).
-			AccessSelected(selected).
-			OnPointer(func(ev ui.PointerEvent) {
-				if doubleClick(ev) && hasWorktrees && act.ToggleRepoExpand != nil {
-					act.ToggleRepoExpand(repoPath)
-				}
-			}).
-			Style(
-				s.Grow(1),
-				s.MinWidth(0),
-				s.Height(s.Fill),
-				s.Gap(5),
-				s.Align(s.Center),
-				s.Cursor(s.CursorPointer),
+					return s.Transparent
+				}),
+				s.NoShrink(true),
 			)
-		if act.SelectRepo != nil {
-			rowBtn = rowBtn.OnClick(func() { act.SelectRepo(repoPath) })
-		}
-		rowBtn.Children(func() {
-			ui.Dynamic(func() {
-				p, vm := palette(), read()
-				StatusDot(p, repo.HealthStatus)
 
-				ui.Text(repo.Name).Style(
+			// Worktree expand chevron (always reserves 16px so repo names align vertically).
+			type disclosure struct {
+				palette theme.Palette
+				open    bool
+			}
+			ui.DynamicOn(func() disclosure { return disclosure{palette(), read().ExpandedRepos[repo.Path]} }, func(key disclosure) {
+				if hasWorktrees {
+					chev := "▸"
+					if key.open {
+						chev = "▾"
+					}
+					MiniAction(key.palette, chev, "Toggle worktrees", false, func() {
+						if act.ToggleRepoExpand != nil {
+							act.ToggleRepoExpand(repo.Path)
+						}
+					})
+				} else {
+					ui.Box().Style(s.Width(18), s.Height(18), s.NoShrink(true))
+				}
+			})
+
+			// Clickable repo body.
+			repoPath := repo.Path
+			rowBtn := ui.ButtonBase().
+				Label("Repository "+repo.Name).
+				AccessSelected(selected).
+				OnPointer(func(ev ui.PointerEvent) {
+					if doubleClick(ev) && hasWorktrees && act.ToggleRepoExpand != nil {
+						act.ToggleRepoExpand(repoPath)
+					}
+				}).
+				Style(
 					s.Grow(1),
 					s.MinWidth(0),
-					s.FontSize(p.FontBody),
-					s.FontWeight(s.Medium),
-					s.TextColor(p.TextPrimary),
-					s.SingleLine(true),
-					s.Ellipsis("…"),
+					s.Height(s.Fill),
+					s.Gap(5),
+					s.Align(s.Center),
+					s.Cursor(s.CursorPointer),
 				)
+			if act.SelectRepo != nil {
+				rowBtn = rowBtn.OnClick(func() { act.SelectRepo(repoPath) })
+			}
+			rowBtn.Children(func() {
+				ui.DynamicOn(palette, func(p theme.Palette) {
+					StatusDot(p, repo.HealthStatus)
 
-				branch := repo.Branch
-				branchCol := p.TextSecondary
-				if repo.Detached || branch == "" {
-					branch = shortDetached(repo.HeadSHA)
-					branchCol = p.Modified
-				}
-				ui.Text(branch).Style(
-					s.MinWidth(28),
-					s.MaxWidth(56),
-					s.Font(theme.FontMono),
-					s.FontSize(p.FontCaption),
-					s.TextColor(branchCol),
-					s.SingleLine(true),
-					s.Ellipsis("…"),
-				)
+					ui.Text(repo.Name).Style(
+						s.Grow(1),
+						s.MinWidth(56),
+						s.FontSize(p.FontBody),
+						s.FontWeight(s.Medium),
+						s.TextColor(p.TextPrimary),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
+					)
 
-				// Right-aligned tabular telemetry strip.
-				ui.Row().Style(s.Align(s.Center), s.Gap(3), s.NoShrink(true)).Children(func() {
-					if repo.StagedCount > 0 {
-						telemetryNum(p, fmt.Sprintf("S%d", repo.StagedCount), p.StagedBadge)
+					branchCol := p.TextSecondary
+					if detached {
+						branchCol = p.Modified
 					}
-					if repo.UnstagedCount > 0 {
-						telemetryNum(p, fmt.Sprintf("U%d", repo.UnstagedCount), p.Modified)
-					}
-					if repo.UntrackedCount > 0 {
-						telemetryNum(p, fmt.Sprintf("?%d", repo.UntrackedCount), p.Untracked)
-					}
-					if repo.Ahead > 0 {
-						telemetryNum(p, fmt.Sprintf("↑%d", repo.Ahead), p.Ahead)
-					}
-					if kind := vm.RepoOperations[repo.Path]; kind != model.OpNone {
-						Badge(p, string(kind), p.HealthWarn, p.HealthWarn.Alpha(0.14))
-					}
-					if repo.WorktreeCount > 1 {
-						Badge(p, fmt.Sprintf("%dwt", repo.WorktreeCount), p.WorktreeBadge, p.WorktreeBadgeBg)
-					}
+					ui.Text(branch).Tooltip(branchTip).Style(
+						s.MinWidth(32),
+						s.MaxWidth(max(120, p.FontCaption*11)),
+						s.Shrink(1),
+						s.Font(theme.FontMono),
+						s.FontSize(p.FontCaption),
+						s.TextColor(branchCol),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
+					)
 				})
 			})
 		})
-		if repo.Behind > 0 {
-			label := fmt.Sprintf("↓%d", repo.Behind)
-			button := ui.ButtonBase().Disabled(busy).OnClick(pull(model.PullFFOnly)).
-				Tooltip(fmt.Sprintf("%d commits behind · click to Pull --ff-only", repo.Behind)).
-				Style(s.Height(max(18, p.SearchHeight-6)), s.Padding(0, 4), s.Radius(4), s.Align(s.Center),
-					s.Background(p.BehindBg), s.Hover(s.Background(p.Behind.Alpha(0.20))),
-					s.Cursor(s.CursorPointer), s.NoShrink(true))
-			button.Children(func() { telemetryNum(p, label, p.Behind) })
+		type telemetry struct {
+			palette   theme.Palette
+			operation model.RepoOperationKind
 		}
+		ui.DynamicOn(func() telemetry { return telemetry{palette(), read().RepoOperations[repo.Path]} }, func(key telemetry) {
+			if repo.StagedCount == 0 && repo.UnstagedCount == 0 && repo.UntrackedCount == 0 &&
+				repo.Ahead == 0 && repo.Behind == 0 && repo.WorktreeCount <= 1 && key.operation == model.OpNone {
+				return
+			}
+			p := key.palette
+			ui.Row().Style(s.MaxWidth(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(3)).Children(func() {
+				for _, badge := range []struct {
+					prefix string
+					count  int
+					color  s.Color
+				}{{"S", repo.StagedCount, p.StagedBadge}, {"U", repo.UnstagedCount, p.Modified},
+					{"?", repo.UntrackedCount, p.Untracked}, {"↑", repo.Ahead, p.Ahead}} {
+					if badge.count > 0 {
+						telemetryNum(p, fmt.Sprintf("%s%d", badge.prefix, badge.count), badge.color)
+					}
+				}
+				if key.operation != model.OpNone {
+					Badge(p, string(key.operation), p.HealthWarn, p.HealthWarn.Alpha(0.14))
+				}
+				if repo.WorktreeCount > 1 {
+					Badge(p, fmt.Sprintf("%dwt", repo.WorktreeCount), p.WorktreeBadge, p.WorktreeBadgeBg)
+				}
+				if repo.Behind > 0 {
+					label := fmt.Sprintf("↓%d", repo.Behind)
+					button := ui.ButtonBase().Disabled(busy).OnClick(pull(model.PullFFOnly)).
+						Tooltip(fmt.Sprintf("%d commits behind · click to Pull --ff-only", repo.Behind)).
+						Style(s.Height(max(18, p.SearchHeight-6)), s.Padding(0, 4), s.Radius(4), s.Align(s.Center),
+							s.Background(p.BehindBg), s.Hover(s.Background(p.Behind.Alpha(0.20))),
+							s.Cursor(s.CursorPointer), s.NoShrink(true))
+					button.Children(func() { telemetryNum(p, label, p.Behind) })
+				}
+			})
+		})
 	})
 }
 

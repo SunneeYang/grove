@@ -4,6 +4,8 @@ import (
 	"maps"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/config"
+	"grove/internal/core/model"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -24,19 +26,38 @@ type SplitState struct {
 	allTags                                    *ui.Signal[bool]
 }
 
+type SplitLayout struct {
+	WorkspaceWidth, RepoNavWidth, ChangesWidth, CommitFilesWidth, HistoryTopPct float32
+	ShowWorkspaceTree, ShowRepoNav                                              bool
+}
+
 func NewSplitState() *SplitState {
+	return NewSplitStateFor(config.Default().UI)
+}
+
+func NewSplitStateFor(cfg config.UIConfig) *SplitState {
 	return &SplitState{
-		WorkspaceWidth: ui.NewSignal(theme.WorkspaceWidth), RepoNavWidth: ui.NewSignal(theme.RepoNavWidth),
-		Col1Visible: ui.NewSignal(true), Col2Visible: ui.NewSignal(true), focusTarget: ui.NewSignal(searchFocus{}),
-		ChangesWidth:     ui.NewSignal(theme.ChangesDefaultWidth),
-		HistoryTopPct:    ui.NewSignal(theme.HistoryTopDefaultPct),
-		CommitFilesWidth: ui.NewSignal(theme.HistoryFilesDefaultWidth),
+		WorkspaceWidth:   ui.NewSignal(clampSplit(cfg.WorkspaceWidth, theme.WorkspaceMinWidth, theme.WorkspaceMaxWidth)),
+		RepoNavWidth:     ui.NewSignal(clampSplit(cfg.RepoNavWidth, theme.RepoNavMinWidth, theme.RepoNavMaxWidth)),
+		ChangesWidth:     ui.NewSignal(clampSplit(cfg.ChangesWidth, theme.ChangesMinWidth, theme.ChangesMaxWidth)),
+		HistoryTopPct:    ui.NewSignal(clampSplit(cfg.HistoryTopPct, theme.HistoryTopMinPct, theme.HistoryTopMaxPct)),
+		CommitFilesWidth: ui.NewSignal(clampSplit(cfg.CommitFilesWidth, theme.HistoryFilesMinWidth, theme.HistoryFilesMaxWidth)),
+		Col1Visible:      ui.NewSignal(cfg.ShowWorkspaceTree),
+		Col2Visible:      ui.NewSignal(cfg.ShowRepoNav),
+		focusTarget:      ui.NewSignal(searchFocus{}),
 		settingsOpen:     ui.NewSignal(false),
 		settingsTab:      ui.NewSignal(SettingsAppearance),
 		refQuery:         ui.NewSignal(""),
 		refSections:      ui.NewSignalFunc(map[string]bool{}, maps.Equal),
 		allTags:          ui.NewSignal(false),
 	}
+}
+
+func clampSplit(value, lower, upper float32) float32 {
+	if value >= lower {
+		return min(value, upper)
+	}
+	return lower
 }
 
 var paneStyle = []s.Attr{s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.MinHeight(0)}
@@ -67,6 +88,24 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 	return ui.Themed(func() *ui.Theme { return palette().UITheme() }).
 		Style(append(paneStyle, s.Background(func() s.Color { return palette().BgCanvas }), s.Overflow(s.Clip))...).
 		Children(func() {
+			if act.UpdateLayout != nil {
+				ui.Watch(func() SplitLayout {
+					return SplitLayout{
+						WorkspaceWidth: splits.WorkspaceWidth.Get(), RepoNavWidth: splits.RepoNavWidth.Get(),
+						ChangesWidth: splits.ChangesWidth.Get(), CommitFilesWidth: splits.CommitFilesWidth.Get(),
+						HistoryTopPct:     splits.HistoryTopPct.Get(),
+						ShowWorkspaceTree: splits.Col1Visible.Get(), ShowRepoNav: splits.Col2Visible.Get(),
+					}
+				}, func(layout, _ SplitLayout) {
+					// The history divider has DIP minimums, so also cap its saved percentage.
+					pct := clampSplit(layout.HistoryTopPct, theme.HistoryTopMinPct, theme.HistoryTopMaxPct)
+					if pct != layout.HistoryTopPct {
+						splits.HistoryTopPct.Set(pct)
+						return
+					}
+					act.UpdateLayout(layout)
+				})
+			}
 			ui.Watch(func() string { return read().SelectedWorktreePath }, func(path, previous string) {
 				if path != previous {
 					splits.refQuery.Set("")
@@ -141,7 +180,7 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 				ConflictBanner(palette(), *vm, act)
 			}
 		})
-		diffView := func() { ui.Dynamic(func() { DiffView(palette(), *read(), act) }) }
+		diffView := func() { liveDiffView(read, palette, act) }
 		ui.DynamicOn(func() string {
 			vm := read()
 			if vm.SelectedStash != nil {
@@ -177,6 +216,42 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 				}).Reset(theme.ChangesDefaultWidth).Style(paneStyle...)
 			}
 		})
+	})
+}
+
+func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Actions) {
+	type diffState struct {
+		palette                            theme.Palette
+		target, cleanBranch                string
+		revision                           uint64
+		diff                               *model.FileDiff
+		repo, loading, split, stash, clean bool
+		blocked, staged                    bool
+		presence                           LFSPresence
+		tab                                MiddleTab
+	}
+	ui.DynamicOn(func() diffState {
+		vm := read()
+		key := diffState{
+			palette: palette(), target: vm.SelectedWorktreePath, repo: vm.SelectedRepo != nil,
+			loading: vm.DiffLoading, split: vm.SideBySide, stash: vm.SelectedStash != nil, tab: vm.MiddleTab,
+		}
+		if vm.CurrentDiff != nil {
+			key.revision = vm.DiffRevision
+			if key.revision == 0 {
+				key.diff = vm.CurrentDiff
+			}
+			key.presence, key.staged, key.blocked = vm.LFSDiffLocalPresence, vm.SelectedFileStaged, actionsBlocked(vm)
+		} else if key.repo && key.tab == TabChanges && !key.stash && len(vm.Changes) == 0 {
+			key.clean = true
+			key.cleanBranch = vm.SelectedRepo.Branch
+			if vm.SelectedWorktree != nil && vm.SelectedWorktree.Branch != "" {
+				key.cleanBranch = vm.SelectedWorktree.Branch
+			}
+		}
+		return key
+	}, func(key diffState) {
+		DiffView(key.palette, *ui.Untrack(read), act)
 	})
 }
 

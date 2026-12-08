@@ -40,6 +40,11 @@ type CommitQuery struct {
 
 const commitFormat = "--format=%H%x00%h%x00%an%x00%ae%x00%aI%x00%s%x00%D%x00%P%x00%b"
 
+var commitDecorationArgs = []string{
+	"--decorate=short", "--decorate-refs=refs/heads", "--decorate-refs=refs/remotes",
+	"--decorate-refs=refs/tags", "--decorate-refs=HEAD",
+}
+
 func (s *Service) ListCommits(ctx context.Context, repoPath string, query CommitQuery) ([]model.CommitItem, error) {
 	limit := query.Limit
 	if limit <= 0 {
@@ -49,10 +54,10 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 	if query.SortOrder == model.SortByTopo {
 		order = "--topo-order"
 	}
-	logArgs := []string{
-		"--literal-pathspecs", "log", "--no-color", "--no-show-signature", "--no-notes", "--decorate=short",
+	logArgs := append([]string{
+		"--literal-pathspecs", "log", "--no-color", "--no-show-signature", "--no-notes",
 		"-z", commitFormat, "--fixed-strings", "--regexp-ignore-case",
-	}
+	}, commitDecorationArgs...)
 	if query.Author != "" {
 		logArgs = append(logArgs, "--author="+query.Author)
 	}
@@ -64,6 +69,7 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 		paths = append(paths, query.FilePath)
 	}
 	args := slices.Concat(logArgs, []string{order})
+	var headIndex int
 	if query.Ref != "" {
 		if !(strings.HasPrefix(query.Ref, "refs/heads/") || strings.HasPrefix(query.Ref, "refs/remotes/")) {
 			return nil, fmt.Errorf("invalid history branch ref %q", query.Ref)
@@ -74,7 +80,9 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 		}
 		args = append(args, strings.TrimSpace(ref))
 	} else if query.AllBranches {
-		args = append(args, "--all")
+		args = append(args, "--branches", "--remotes", "--tags")
+		headIndex = len(args)
+		args = append(args, "HEAD")
 	}
 	search := query.Search
 	var matches []model.CommitItem
@@ -98,11 +106,15 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 	}
 	args = append(args, paths...)
 	raw, err := s.runner.Run(ctx, repoPath, args...)
-	if err != nil && !query.AllBranches && query.Ref == "" {
+	if err != nil && query.Ref == "" {
 		_, headErr := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--quiet", "HEAD")
 		var gitErr *gitexec.GitError
 		if errors.As(headErr, &gitErr) && gitErr.ExitCode == 1 {
-			raw, err = "", nil
+			if query.AllBranches {
+				raw, err = s.runner.Run(ctx, repoPath, slices.Delete(args, headIndex, headIndex+1)...)
+			} else {
+				raw, err = "", nil
+			}
 		}
 	}
 	if err != nil {
@@ -164,8 +176,8 @@ func (s *Service) GetCommitDetail(ctx context.Context, repoPath, commitHash stri
 	if err != nil {
 		return model.CommitItem{}, err
 	}
-	raw, err := s.runner.Run(ctx, repoPath, "show", "--no-patch", "--no-color", "--no-show-signature",
-		"--no-notes", "--decorate=short", "-z", commitFormat, strings.TrimSpace(hash), "--")
+	args := append([]string{"show", "--no-patch", "--no-color", "--no-show-signature", "--no-notes", "-z", commitFormat}, commitDecorationArgs...)
+	raw, err := s.runner.Run(ctx, repoPath, append(args, strings.TrimSpace(hash), "--")...)
 	if err != nil {
 		return model.CommitItem{}, err
 	}

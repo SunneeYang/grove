@@ -81,6 +81,11 @@ func (r *Runner) RunLFS(ctx context.Context, dir string, args ...string) (string
 	return string(output), err
 }
 
+func (r *Runner) HasLFS() bool {
+	_, err := lookPath("git-lfs", augmentedPath(os.Getenv("PATH")))
+	return err == nil
+}
+
 func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, args []string) ([]byte, error) {
 	select {
 	case r.slots <- struct{}{}:

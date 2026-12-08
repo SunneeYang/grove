@@ -10,11 +10,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"grove/cmd/grove-gui/theme"
 	"grove/cmd/grove-gui/views"
 	"grove/internal/config"
 	"grove/internal/core/branch"
@@ -772,6 +774,15 @@ func TestHistoryPagesSearchAndCommitDiff(t *testing.T) {
 	if commitIndex(vm.Commits, old) >= 0 {
 		t.Fatalf("SHA fixture %s was already on the first page", old)
 	}
+	for n := 1; n <= len(old); n++ {
+		query := old[:n]
+		h.act.SetCommitSearch(query)
+		if n >= 4 {
+			h.await(t, "SHA prefix "+query, func(vm views.ViewModel) bool {
+				return vm.CommitSearch == query && commitIndex(vm.Commits, old) >= 0
+			})
+		}
+	}
 	h.act.SetCommitSearch(strings.ToUpper(old[:7]))
 	h.await(t, "SHA searches past the first page", func(vm views.ViewModel) bool {
 		return len(vm.Commits) == 1 && vm.Commits[0].Hash == old && vm.Commits[0].Graph != nil && !vm.HasMoreCommits
@@ -1098,6 +1109,17 @@ func TestHistorySortInspectorAndTags(t *testing.T) {
 	if vm.Commits[2].Subject != "side one" || vm.Commits[2].Graph == nil || vm.CommitMaxLanes < 2 {
 		t.Fatalf("topological commit and graph: %+v", vm.Commits[2])
 	}
+	defer func() {
+		h.Close()
+		persisted, err := config.Load(h.cfgPath)
+		if err != nil || persisted.UI.HistorySort != "topo" {
+			t.Fatalf("persisted sort = %+v, err = %v", persisted, err)
+		}
+		reopened := testController(t, persisted)
+		if reopened.Snapshot().HistorySortOrder != model.SortByTopo {
+			t.Error("new controller lost the saved topological sort")
+		}
+	}()
 	h.act.SelectCommit(vm.Commits[0].Hash)
 	h.act.SetCommitInspectorTab(views.TabInspectorCommit)
 	vm = h.await(t, "full detail in Commit tab", func(vm views.ViewModel) bool {
@@ -1113,6 +1135,54 @@ func TestHistorySortInspectorAndTags(t *testing.T) {
 	h.act.JumpToRef("refs/tags/v2", vm.Tags[0].HeadSHA)
 	h.await(t, "annotated tag resolves to its commit", func(vm views.ViewModel) bool {
 		return vm.HighlightedRef == "refs/tags/v2" && vm.SelectedCommitHash == sideTip && len(vm.Commits) == 6
+	})
+}
+
+func TestSideBySideDefault(t *testing.T) {
+	h := testController(t, config.Default())
+	if !h.Snapshot().SideBySide {
+		t.Fatal("new controller should start in Side-by-Side")
+	}
+	h.act.ToggleSideBySide()
+	if h.Snapshot().SideBySide {
+		t.Fatal("toggle should switch to Unified")
+	}
+}
+
+func TestWorktreeSwitchHydratesCacheAndRefreshes(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "app")
+	linked := filepath.Join(root, "review")
+	gitFixture(t, repo, "worktree", "add", "-b", "review", linked)
+	linked, err := filepath.EvalSymlinks(linked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, linked, "cached.txt", "cached worktree change\n")
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectWorktree(repo, linked)
+	h.await(t, "cache linked worktree", func(vm views.ViewModel) bool {
+		return !vm.BranchesLoading && len(vm.Branches) != 0 && len(vm.Commits) == 1 && hasFile(vm.Changes, "cached.txt", false)
+	})
+	h.act.SelectRepo(repo)
+	gitFixture(t, linked, "add", "cached.txt")
+	gitFixture(t, linked, "commit", "-m", "External commit")
+	writeFixture(t, linked, "fresh.txt", "new worktree change\n")
+
+	h.change(func() {
+		h.setTargetLocked(h.repoLocked(repo), linked)
+		vm := &h.vm
+		if len(vm.Commits) != 1 || !hasFile(vm.Changes, "cached.txt", false) || len(vm.Branches) == 0 ||
+			h.historyRequest.cancel == nil || h.changesRequest.cancel == nil {
+			t.Error("warm selection did not expose cached data while starting background reads")
+		}
+	})
+	h.await(t, "refresh cached linked worktree", func(vm views.ViewModel) bool {
+		return len(vm.Commits) == 2 && vm.Commits[0].Subject == "External commit" &&
+			hasFile(vm.Changes, "fresh.txt", false) && !hasFile(vm.Changes, "cached.txt", false)
 	})
 }
 
@@ -1319,12 +1389,146 @@ func TestFontAdjustmentPersistsLatestAndResets(t *testing.T) {
 	h.act.AdjustMonoFontSize(3)
 	h.Close()
 	got, err := config.Load(h.cfgPath)
-	if err != nil || got.UI != (config.UIConfig{FontSize: 12, MonoFontSize: 15, Appearance: "system"}) {
+	want := config.Default().UI
+	want.MonoFontSize = 15
+	want.FileTreeMode, want.ShowWorkspaceTree, want.ShowRepoNav = false, false, false
+	if err != nil || got.UI != want {
 		t.Fatalf("saved fonts = %+v, %v", got, err)
 	}
 	if cfg.UI != (config.UIConfig{FontSize: 15, MonoFontSize: 18}) {
 		t.Fatal("controller mutated the config shared with services")
 	}
+}
+
+func TestViewPreferencesPersistAndRestore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := config.Default()
+		h := testController(t, cfg)
+		tools := h.Snapshot().Config.Clone()
+		tools.Diff.MaxFileLines = 42
+		savedConfig := func() *config.Config {
+			t.Helper()
+			synctest.Wait()
+			saved, err := config.Load(h.cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return saved
+		}
+		h.act.ToggleSideBySide()
+		if vm := h.Snapshot(); vm.SideBySide || savedConfig().UI.DiffMode != config.DiffUnified {
+			t.Fatal("diff toggle did not set and save unified mode")
+		}
+		h.act.SetDiffMode(true)
+		if vm := h.Snapshot(); !vm.SideBySide || savedConfig().UI.DiffMode != config.DiffSideBySide {
+			t.Fatal("explicit diff selection did not set and save side-by-side mode")
+		}
+		h.act.SetDiffMode(false)
+		h.act.ToggleFileTreeMode()
+		if vm := h.Snapshot(); vm.FileTreeMode || savedConfig().UI.FileTreeMode {
+			t.Fatal("file tree toggle did not set and save flat mode")
+		}
+
+		vm := h.Snapshot()
+		splits := views.NewSplitStateFor(vm.Config.UI)
+		tester := ui.NewTester(func() {
+			views.WorkspaceShortcuts(splits, func() *views.ViewModel { return &vm }, h.act)
+			views.LiveRoot(ui.NewSignal(&vm), h.act, splits)
+		}, 1440, 840)
+		splits.WorkspaceWidth.Set(321)
+		splits.RepoNavWidth.Set(275)
+		splits.ChangesWidth.Set(280)
+		splits.CommitFilesWidth.Set(345)
+		splits.HistoryTopPct.Set(65)
+		tester.Key(ui.Cmd, ui.Key1)
+		tester.Key(ui.Cmd, ui.Key2)
+		want := cfg.UI
+		want.DiffMode, want.FileTreeMode = config.DiffUnified, false
+		want.ShowWorkspaceTree, want.ShowRepoNav = false, false
+		want.WorkspaceWidth, want.RepoNavWidth = 321, 275
+		want.ChangesWidth, want.CommitFilesWidth, want.HistoryTopPct = 280, 345, 65
+		if saved := savedConfig(); saved.UI != want {
+			t.Fatalf("layout after column shortcuts = %+v; want %+v", saved.UI, want)
+		}
+
+		// The Tools & Diff draft predates every live preference change.
+		if err := h.act.SaveConfig(tools, false); err != nil {
+			t.Fatal(err)
+		}
+		saved := savedConfig()
+		if saved.UI != want || saved.Diff.MaxFileLines != 42 {
+			t.Fatalf("Tools & Diff saved %+v; want layout %+v and line limit 42", saved, want)
+		}
+		h.Close()
+		restored := testController(t, saved).Snapshot()
+		if restored.SideBySide || restored.FileTreeMode || restored.Config.UI != want {
+			t.Fatalf("restored controller preferences = %+v", restored.Config.UI)
+		}
+		layout := views.NewSplitStateFor(restored.Config.UI)
+		if layout.Col1Visible.Peek() || layout.Col2Visible.Peek() ||
+			layout.WorkspaceWidth.Peek() != want.WorkspaceWidth || layout.RepoNavWidth.Peek() != want.RepoNavWidth ||
+			layout.ChangesWidth.Peek() != want.ChangesWidth || layout.CommitFilesWidth.Peek() != want.CommitFilesWidth ||
+			layout.HistoryTopPct.Peek() != want.HistoryTopPct {
+			t.Fatal("restarted split state did not restore all layout preferences")
+		}
+	})
+}
+
+func TestLayoutDebounceAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := config.Default()
+		h := testController(t, cfg)
+		vm := h.Snapshot()
+		splits := views.NewSplitStateFor(cfg.UI)
+		tester := ui.NewTester(func() { views.LiveRoot(ui.NewSignal(&vm), h.act, splits) }, 1440, 840)
+		divider := func() ui.Point {
+			t.Helper()
+			d, ok := tester.AccessByRole(ui.RoleSplitter, "Divider")
+			if !ok {
+				t.Fatal("workspace divider is missing")
+			}
+			return d.Bounds.Center()
+		}
+		drag := func() {
+			p := divider()
+			tester.Drag(p, ui.Point{X: p.X + 40, Y: p.Y})
+		}
+		assertNoSave := func() {
+			t.Helper()
+			synctest.Wait()
+			if _, err := os.Stat(h.cfgPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("saved during a drag: %v", err)
+			}
+		}
+		drag()
+		time.Sleep(layoutSaveDelay / 2)
+		drag()
+		time.Sleep(layoutSaveDelay / 2)
+		assertNoSave()
+		time.Sleep(layoutSaveDelay / 2)
+		synctest.Wait()
+		saved, err := config.Load(h.cfgPath)
+		if err != nil || saved.UI.WorkspaceWidth != theme.WorkspaceWidth+80 {
+			t.Fatalf("debounced save = %+v, %v", saved, err)
+		}
+		select {
+		case <-h.changed:
+			t.Fatal("saving the layout requested a snapshot redraw")
+		default:
+		}
+
+		p := divider()
+		tester.ClickAt(p)
+		tester.ClickCount(p, 2)
+		if splits.WorkspaceWidth.Peek() != theme.WorkspaceWidth {
+			t.Fatal("double-click did not reset workspace width")
+		}
+		h.Close()
+		saved, err = config.Load(h.cfgPath)
+		if err != nil || saved.UI.WorkspaceWidth != theme.WorkspaceWidth {
+			t.Fatalf("close did not flush the reset: %+v, %v", saved, err)
+		}
+	})
 }
 
 func TestSettingsAppearanceFollowsSystemAndPersists(t *testing.T) {

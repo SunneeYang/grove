@@ -85,6 +85,7 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 		ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyEqual, func() { safeCall(act.IncreaseFontSize) })
 		ui.Shortcut(ui.Cmd, ui.KeyMinus, func() { safeCall(act.DecreaseFontSize) })
 		ui.Shortcut(ui.Cmd, ui.Key0, func() { safeCall(act.ResetFontSizes) })
+		ui.Shortcut(ui.Cmd, ui.KeyD, func() { safeCall(act.ToggleSideBySide) })
 
 		backdrop.Style(s.Padding(24), s.Background(func() s.Color { return palette().Backdrop }))
 		panel.Label("Settings").Style(
@@ -318,10 +319,42 @@ func settingsAppearance(read func() *ViewModel, palette settingsPalette, act Act
 				settingsKeycap(palette, "⌘0")
 			})
 		})
+	settingsGroup(palette, "COMMITS & DIFF", func() {
+		settingsRow(palette, "Commit Sort Order", func() string {
+			return "Order commits by date (--date-order) or branch topology (--topo-order)."
+		}, func() {
+			orders := [...]model.CommitSortOrder{model.SortByDate, model.SortByTopo}
+			segmentedControl(palette, []string{"By Date", "Topo"}, func() int {
+				if read().HistorySortOrder == model.SortByTopo {
+					return 1
+				}
+				return 0
+			}, false, func(i int) {
+				if act.SetHistorySortOrder != nil {
+					act.SetHistorySortOrder(orders[i])
+				}
+			})
+		})
+	}, func() {
+		settingsRow(palette, "Diff View Mode", func() string {
+			return "Show diffs side-by-side or unified (toggle anytime with ⌘D)."
+		}, func() {
+			segmentedControl(palette, []string{"Side-by-Side", "Unified"}, func() int {
+				if read().SideBySide {
+					return 0
+				}
+				return 1
+			}, false, func(i int) {
+				if act.SetDiffMode != nil {
+					act.SetDiffMode(i == 0)
+				}
+			})
+		})
+	})
 	settingsCaption(palette, "PREVIEW").Style(s.FontWeight(s.Semibold), s.LetterSpacing(.6), s.Margin(0, 0, -8))
 	settingsPreview(palette)
 	settingsCaption(palette, func() string {
-		return "Appearance and typography changes apply and save immediately to " + settingsDisplayPath(read().ConfigPath)
+		return "Appearance, typography, history, and diff preferences apply and save immediately to " + settingsDisplayPath(read().ConfigPath)
 	})
 }
 

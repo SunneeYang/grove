@@ -142,6 +142,8 @@ type ViewModel struct {
 
 	Commits                                                                   []model.CommitItem
 	CommitSearch                                                              string
+	InputEdits                                                                struct{ RepoSearch, CommitSearch, FileFilter, CommitMessage uint64 }
+	CommitsRevision, DiffRevision                                             uint64
 	CommitFileFilter                                                          string
 	HistorySortOrder                                                          model.CommitSortOrder
 	InspectorTab                                                              CommitInspectorTab
@@ -232,7 +234,7 @@ func (vm *ViewModel) IsLFSPatternTracked(pattern string) bool {
 // Actions are safe to invoke from native UI handlers. Work that can block is
 // scheduled by the controller, and results are delivered in later snapshots.
 type Actions struct {
-	SetSearch        func(q string)
+	SetSearch        func(q string, edit ...uint64)
 	SetFilter        func(f FilterMode)
 	ToggleGroup      func(name string)
 	ToggleRepoExpand func(repoPath string)
@@ -245,10 +247,12 @@ type Actions struct {
 
 	SetMiddleTab       func(tab MiddleTab)
 	ToggleFileTreeMode func()
-	SetFileFilter      func(query string)
+	SetFileFilter      func(query string, edit ...uint64)
 	SelectFile         func(path string, staged bool)
 	ForceLoadDiff      func()
 	ToggleSideBySide   func()
+	SetDiffMode        func(sideBySide bool)
+	UpdateLayout       func(SplitLayout)
 	StageFile          func(path string)
 	UnstageFile        func(path string)
 	StageAll           func()
@@ -257,13 +261,13 @@ type Actions struct {
 	RequestDiscard     func(path string)
 	ConfirmDiscard     func()
 	CancelDiscard      func()
-	SetCommitMessage   func(msg string)
+	SetCommitMessage   func(msg string, edit ...uint64)
 	SetAmend           func(amend bool)
 	Commit             func()
 	Push               func()
 	OpenMR             func()
 
-	SetCommitSearch       func(q string) // Message text, SHA, author:<name>, or path:<repo-relative path>.
+	SetCommitSearch       func(q string, edit ...uint64) // Message text, SHA, author:<name>, or path:<repo-relative path>.
 	SetHistorySortOrder   func(order model.CommitSortOrder)
 	SetCommitInspectorTab func(tab CommitInspectorTab)
 	ShowCommitCopied      func(shortHash string)

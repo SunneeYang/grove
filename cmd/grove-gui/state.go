@@ -33,15 +33,18 @@ import (
 const commitPageSize = 200
 
 type Controller struct {
-	mu           sync.Mutex
-	vm           views.ViewModel
-	repos        []model.RepoSummary
-	healthStatus map[string]model.HealthStatus
+	mu                 sync.Mutex
+	vm                 views.ViewModel
+	repos              []model.RepoSummary
+	healthStatus       map[string]model.HealthStatus
+	worktreeCache      map[string]*worktreeSnapshot
+	worktreeCacheClock uint64
 
 	cfgPath       string
-	savingConfig  bool
+	savingConfig  chan struct{}
 	pendingConfig *settingsSave
 	uiRevision    uint64
+	layoutSave    *time.Timer
 	pendingRescan bool
 	keepRepoCache bool
 	bus           *eventbus.Bus
@@ -98,6 +101,9 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service,
 	if initialConfig.UI.Appearance == "" {
 		initialConfig.UI.Appearance = "system"
 	}
+	if initialConfig.UI.HistorySort == "" {
+		initialConfig.UI.HistorySort = "date"
+	}
 	c := &Controller{
 		cfgPath: cfgPath, bus: bus, branch: branches,
 		gitFlow: features.flow, lfs: features.lfs,
@@ -105,14 +111,13 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service,
 		dirtyChanged: make(chan struct{}, 1), healthStatus: make(map[string]model.HealthStatus),
 		vm: views.ViewModel{
 			CollapsedGroups: make(map[string]bool), ExpandedRepos: make(map[string]bool),
-			MiddleTab: views.TabHistory, FileTreeMode: true, HistorySortOrder: model.SortByDate,
+			MiddleTab:    views.TabHistory,
 			InspectorTab: views.TabInspectorChanges, MaintenanceOpts: model.MaintenanceOptions{DryRun: true},
 			RepoOperations: make(map[string]model.RepoOperationKind),
-			UIFontSize:     cfg.UI.FontSize, MonoFontSize: cfg.UI.MonoFontSize,
-			Config: &initialConfig, ConfigPath: cfgPath, AppearanceMode: initialConfig.UI.Appearance,
-			DarkMode: initialConfig.UI.Appearance == "dark",
+			ConfigPath:     cfgPath, CommitsRevision: 1, DiffRevision: 1,
 		},
 	}
+	c.publishConfigLocked(&initialConfig)
 	c.services.Store(&settingsServices{
 		workspace: ws, external: ws, worktree: wt, diff: diffs, history: hist, health: h, stash: stashes,
 		scanConcurrency: cfg.ScanConcurrency,
@@ -127,6 +132,7 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service,
 
 func (c *Controller) Close() {
 	c.mu.Lock()
+	c.flushSettingsLocked()
 	c.cancel()
 	c.mu.Unlock()
 	c.jobs.Wait()
@@ -492,7 +498,9 @@ func fuzzyMatch(value, term string) bool {
 
 func (c *Controller) Actions() views.Actions {
 	return views.Actions{
-		SetSearch:        func(q string) { c.change(func() { c.vm.SearchQuery = q }) },
+		SetSearch: func(q string, edit ...uint64) {
+			c.change(func() { setInput(&c.vm.SearchQuery, &c.vm.InputEdits.RepoSearch, q, edit) })
+		},
 		SetFilter:        func(f views.FilterMode) { c.change(func() { c.vm.Filter = f }) },
 		ToggleGroup:      func(name string) { c.change(func() { c.vm.CollapsedGroups[name] = !c.vm.CollapsedGroups[name] }) },
 		ToggleRepoExpand: func(path string) { c.change(func() { c.vm.ExpandedRepos[path] = !c.vm.ExpandedRepos[path] }) },
@@ -504,24 +512,30 @@ func (c *Controller) Actions() views.Actions {
 		BatchPullFF:      func(group string) { c.batch(group, "pull") },
 
 		SetMiddleTab:       c.setTab,
-		ToggleFileTreeMode: func() { c.change(func() { c.vm.FileTreeMode = !c.vm.FileTreeMode }) },
-		SetFileFilter:      func(q string) { c.change(func() { c.vm.FileFilter = q }) },
-		SelectFile:         func(path string, staged bool) { c.selectFile(path, staged, false) },
-		ForceLoadDiff:      c.forceDiff,
-		ToggleSideBySide:   func() { c.change(func() { c.vm.SideBySide = !c.vm.SideBySide }) },
-		StageFile:          func(path string) { c.stage(&path, false) },
-		UnstageFile:        func(path string) { c.stage(&path, true) },
-		StageAll:           func() { c.stage(nil, false) },
-		UnstageAll:         func() { c.stage(nil, true) },
-		StageHunk:          c.stageHunk,
-		RequestDiscard:     c.requestDiscard,
-		ConfirmDiscard:     c.confirmDiscard,
-		CancelDiscard:      func() { c.change(func() { c.vm.DiscardConfirmPath = "" }) },
-		SetCommitMessage:   func(msg string) { c.change(func() { c.vm.CommitMessage = msg }) },
-		SetAmend:           func(amend bool) { c.change(func() { c.vm.Amend = amend }) },
-		Commit:             c.commit,
-		Push:               c.push,
-		OpenMR:             c.OpenMR,
+		ToggleFileTreeMode: c.toggleFileTreeMode,
+		SetFileFilter: func(q string, edit ...uint64) {
+			c.change(func() { setInput(&c.vm.FileFilter, &c.vm.InputEdits.FileFilter, q, edit) })
+		},
+		SelectFile:       func(path string, staged bool) { c.selectFile(path, staged, false) },
+		ForceLoadDiff:    c.forceDiff,
+		ToggleSideBySide: c.toggleSideBySide,
+		SetDiffMode:      c.SetDiffMode,
+		UpdateLayout:     c.updateLayout,
+		StageFile:        func(path string) { c.stage(&path, false) },
+		UnstageFile:      func(path string) { c.stage(&path, true) },
+		StageAll:         func() { c.stage(nil, false) },
+		UnstageAll:       func() { c.stage(nil, true) },
+		StageHunk:        c.stageHunk,
+		RequestDiscard:   c.requestDiscard,
+		ConfirmDiscard:   c.confirmDiscard,
+		CancelDiscard:    func() { c.change(func() { c.vm.DiscardConfirmPath = "" }) },
+		SetCommitMessage: func(msg string, edit ...uint64) {
+			c.change(func() { setInput(&c.vm.CommitMessage, &c.vm.InputEdits.CommitMessage, msg, edit) })
+		},
+		SetAmend: func(amend bool) { c.change(func() { c.vm.Amend = amend }) },
+		Commit:   c.commit,
+		Push:     c.push,
+		OpenMR:   c.OpenMR,
 
 		SetCommitSearch:     c.setCommitSearch,
 		SetHistorySortOrder: c.setHistorySortOrder,
@@ -653,6 +667,9 @@ func (c *Controller) refreshLocked(all bool) bool {
 	c.vm.Scanning, c.vm.BusyMessage = true, "Refreshing repository…"
 	if all {
 		c.vm.BusyMessage = "Scanning repositories…"
+		c.invalidateWorktreeCacheLocked("")
+	} else {
+		c.invalidateWorktreeCacheLocked(path)
 	}
 	workspace := c.services.Load().workspace
 	c.startLocked(func() {
@@ -669,6 +686,11 @@ func (c *Controller) refreshLocked(all bool) bool {
 		}
 		c.change(func() {
 			c.vm.Scanning, c.vm.BusyMessage, c.vm.LastScanAt = false, "", time.Now()
+			if all {
+				c.invalidateWorktreeCacheLocked("")
+			} else {
+				c.invalidateWorktreeCacheLocked(path)
+			}
 			if all && err == nil && workspace == c.services.Load().workspace {
 				c.keepRepoCache = false
 			}
@@ -741,8 +763,9 @@ func (c *Controller) setTargetLocked(repo *model.RepoSummary, worktreePath strin
 	c.vm.Stashes = nil
 	c.vm.Branches, c.vm.Tags, c.vm.OperationState = nil, nil, model.RepoOperationState{}
 	c.vm.RebaseStep, c.vm.RebaseTotal = 0, 0
-	c.vm.FileFilter, c.vm.CommitFileFilter = "", ""
+	c.vm.FileFilter, c.vm.CommitFileFilter, c.vm.CommitSearch = "", "", ""
 	c.clearHistoryLocked()
+	c.hydrateTargetLocked()
 	c.reloadTargetLocked()
 }
 
@@ -760,6 +783,9 @@ func (c *Controller) reloadTargetLocked() {
 		return c.services.Load().diff.ListChanges(ctx, target)
 	}, func(changes []model.FileChange, err error) {
 		c.vm.Changes = changes
+		if err == nil {
+			c.cacheTargetLocked().changes = changes
+		}
 		c.showErrorLocked(err)
 		if c.vm.MiddleTab == views.TabChanges && c.vm.SelectedStash == nil {
 			c.reloadDiffLocked(changes)
@@ -806,7 +832,7 @@ func (c *Controller) clearHistoryLocked() {
 	c.historyRequest.stop()
 	c.commitFilesRequest.stop()
 	c.commitDetailRequest.stop()
-	c.vm.Commits, c.vm.HasMoreCommits, c.vm.CommitMaxLanes = nil, false, 0
+	c.setHistoryPageLocked(historyPage{})
 	c.vm.SelectedCommitHash, c.vm.SelectedCommitDetail, c.vm.CommitFiles = "", nil, nil
 	c.vm.CommitFilesLoading = false
 	if c.vm.SelectedStash == nil {
@@ -814,14 +840,22 @@ func (c *Controller) clearHistoryLocked() {
 	}
 }
 
-func (c *Controller) setCommitSearch(query string) {
+func setInput(text *string, acknowledged *uint64, value string, edit []uint64) bool {
+	if len(edit) != 0 {
+		*acknowledged = edit[0]
+	}
+	changed := *text != value
+	*text = value
+	return changed
+}
+
+func (c *Controller) setCommitSearch(query string, edit ...uint64) {
 	c.update(func() bool {
-		if query == c.vm.CommitSearch {
-			return false
+		changed := setInput(&c.vm.CommitSearch, &c.vm.InputEdits.CommitSearch, query, edit)
+		if changed {
+			c.restartHistoryLocked()
 		}
-		c.vm.CommitSearch = query
-		c.restartHistoryLocked()
-		return true
+		return changed || len(edit) != 0
 	})
 }
 
@@ -871,11 +905,7 @@ func (c *Controller) loadHistoryLocked(reset bool, tip string) {
 	if !reset {
 		previous = c.vm.Commits
 	}
-	type historyPage struct {
-		commits  []model.CommitItem
-		hasMore  bool
-		maxLanes int
-	}
+	cacheable := reset && query.Search == "" && query.Author == "" && query.FilePath == ""
 	loadLocked(c, &c.historyRequest, func(ctx context.Context) (historyPage, error) {
 		commits := slices.Clone(previous)
 		pages := 1
@@ -903,7 +933,14 @@ func (c *Controller) loadHistoryLocked(reset bool, tip string) {
 			c.showErrorLocked(err)
 			return
 		}
-		c.vm.Commits, c.vm.HasMoreCommits, c.vm.CommitMaxLanes = page.commits, page.hasMore, page.maxLanes
+		c.setHistoryPageLocked(page)
+		if cacheable && len(page.commits) <= commitPageSize {
+			entry := c.cacheTargetLocked()
+			if entry.history == nil {
+				entry.history = make(map[model.CommitSortOrder]historyPage)
+			}
+			entry.history[query.SortOrder] = page
+		}
 		if c.vm.SelectedCommitHash == "" && c.vm.CompareCommitHash == "" && c.vm.SelectedStash == nil &&
 			c.refRequest.cancel == nil && len(page.commits) > 0 {
 			selected := head
@@ -935,14 +972,9 @@ func (c *Controller) setHistorySortOrder(order model.CommitSortOrder) {
 		if (order != model.SortByDate && order != model.SortByTopo) || order == c.vm.HistorySortOrder {
 			return false
 		}
-		c.vm.HistorySortOrder = order
-		if c.vm.MiddleTab == views.TabHistory && c.vm.SelectedWorktreePath != "" {
-			hash := c.vm.SelectedCommitHash
-			if c.vm.CompareCommitHash != "" {
-				hash = c.vm.CompareCommitHash
-			}
-			c.loadHistoryLocked(true, hash)
-		}
+		uiConfig := c.vm.Config.UI
+		uiConfig.HistorySort = string(order)
+		c.changeUILocked(uiConfig)
 		return true
 	})
 }
@@ -1047,6 +1079,7 @@ func (c *Controller) loadDiffLocked() {
 		c.vm.DiffLoading = false
 		if err == nil {
 			c.vm.CurrentDiff = &result
+			c.vm.DiffRevision++
 			c.vm.LFSDiffLocalPresence = presence
 		}
 		c.showErrorLocked(err)
@@ -1076,6 +1109,11 @@ func (c *Controller) writeLocked(target, message string, work func(context.Conte
 
 func (c *Controller) runLocked(target, message, refreshRepo string, work func(context.Context) error, complete func(error)) {
 	c.vm.BusyMessage = message
+	cacheRepo := refreshRepo
+	if cacheRepo == "" {
+		cacheRepo = target
+	}
+	c.invalidateWorktreeCacheLocked(cacheRepo)
 	c.startLocked(func() {
 		_, err := os.Stat(filepath.Join(target, ".git"))
 		if err == nil {
@@ -1087,6 +1125,7 @@ func (c *Controller) runLocked(target, message, refreshRepo string, work func(co
 		}
 		c.change(func() {
 			c.vm.BusyMessage = ""
+			c.invalidateWorktreeCacheLocked(cacheRepo)
 			if refreshRepo != "" {
 				c.syncReposLocked()
 				if c.vm.SelectedRepoPath == refreshRepo {
@@ -1117,6 +1156,9 @@ func (c *Controller) batch(group, operation string) {
 		if len(paths) == 0 {
 			return false
 		}
+		for _, repo := range paths {
+			c.invalidateWorktreeCacheLocked(repo)
+		}
 		c.batchStarted = time.Now()
 		c.vm.BatchRunning, c.vm.LastBatch = true, nil
 		c.vm.BatchProgress = &model.BatchProgress{Operation: operation, Total: len(paths)}
@@ -1130,6 +1172,9 @@ func (c *Controller) batch(group, operation string) {
 		c.startLocked(func() {
 			result, err := work(c.ctx, paths)
 			c.change(func() {
+				for _, repo := range paths {
+					c.invalidateWorktreeCacheLocked(repo)
+				}
 				c.vm.BatchRunning, c.vm.BusyMessage = false, ""
 				c.vm.BatchProgress = &model.BatchProgress{Operation: operation, Completed: len(result.Items), Total: len(paths)}
 				c.vm.LastBatch = &result

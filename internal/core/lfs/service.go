@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -89,18 +90,20 @@ func pointerSide(hunks []model.DiffHunk, change model.DiffLineKind) *model.LFSPo
 
 func (s *Service) Status(ctx context.Context, repoPath string) (model.LFSStatus, error) {
 	var status model.LFSStatus
-	_, err := s.runner.RunLFS(ctx, repoPath, "version")
-	if errors.Is(err, exec.ErrNotFound) {
-		return status, nil
-	}
-	if err != nil {
+	if err := ctx.Err(); err != nil || !s.runner.HasLFS() {
 		return status, err
 	}
 	status.Installed = true
-	enabled, err := s.hasLFSDir(ctx, repoPath)
+	dir, err := s.runner.Run(ctx, repoPath, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		return status, err
 	}
+	dir = filepath.Join(strings.TrimSuffix(dir, "\n"), "lfs")
+	metadata, err := os.Stat(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return status, err
+	}
+	enabled := err == nil && metadata.IsDir()
 	if !enabled {
 		filter, err := s.runner.Run(ctx, repoPath, "config", "--local", "--get", "filter.lfs.process")
 		if err != nil && !isMissingValue(ctx, err) {
@@ -108,20 +111,40 @@ func (s *Service) Status(ctx context.Context, repoPath string) (model.LFSStatus,
 		}
 		enabled = strings.TrimSpace(filter) != ""
 	}
-	if !enabled {
-		// Listing with "track" creates the LFS directory, even in a regular Git repository.
-		const rule = `^[[:space:]]*([^"#[:space:]][^[:space:]]*|"([^"\\]|\\.)*")[[:space:]]+(.*[[:space:]])?filter=lfs([[:space:]]|$)`
-		_, err := s.runner.Run(ctx, repoPath, "grep", "--untracked", "-q", "-E", rule, "--", ":(glob)**/.gitattributes")
-		if isMissingValue(ctx, err) {
-			return status, nil
-		}
+	rules, err := s.hasRules(ctx, repoPath, "--untracked")
+	if err != nil {
+		return status, err
+	}
+	files := rules
+	if enabled && !rules {
+		files, err = hasEntries(filepath.Join(dir, "objects"))
 		if err != nil {
 			return status, err
 		}
+		if !files {
+			// The index may still reference pointers after rules are removed in the worktree.
+			files, err = s.hasRules(ctx, repoPath, "--cached")
+			if err != nil {
+				return status, err
+			}
+		}
 	}
-	patterns, err := s.runner.RunLFS(ctx, repoPath, "track")
-	if err != nil {
-		return status, err
+	var patterns, raw string
+	var patternsErr, filesErr error
+	var reads sync.WaitGroup
+	if rules {
+		reads.Go(func() {
+			patterns, patternsErr = s.runner.RunLFS(ctx, repoPath, "track")
+		})
+	}
+	if files {
+		reads.Go(func() {
+			raw, filesErr = s.runner.RunLFS(ctx, repoPath, "ls-files")
+		})
+	}
+	reads.Wait()
+	if patternsErr != nil {
+		return status, patternsErr
 	}
 	for line := range strings.SplitSeq(patterns, "\n") {
 		if line == "Listing excluded patterns" {
@@ -136,9 +159,8 @@ func (s *Service) Status(ctx context.Context, repoPath string) (model.LFSStatus,
 	if !status.Enabled {
 		return status, nil
 	}
-	raw, err := s.runner.RunLFS(ctx, repoPath, "ls-files")
-	if err != nil {
-		return status, err
+	if filesErr != nil {
+		return status, filesErr
 	}
 	for line := range strings.SplitSeq(raw, "\n") {
 		if !summaryRecord.MatchString(line) {
@@ -161,19 +183,29 @@ func isMissingValue(ctx context.Context, err error) bool {
 	return ctx.Err() == nil && errors.As(err, &gitErr) && gitErr.ExitCode == 1
 }
 
-func (s *Service) hasLFSDir(ctx context.Context, repoPath string) (bool, error) {
-	dir, err := s.runner.Run(ctx, repoPath, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		return false, err
+func (s *Service) hasRules(ctx context.Context, repoPath, source string) (bool, error) {
+	const rule = `^[[:space:]]*([^"#[:space:]][^[:space:]]*|"([^"\\]|\\.)*")[[:space:]]+(.*[[:space:]])?filter=lfs([[:space:]]|$)`
+	_, err := s.runner.Run(ctx, repoPath, "grep", "--threads=1", source, "-q", "-E", rule, "--", ":(glob)**/.gitattributes")
+	if isMissingValue(ctx, err) {
+		return false, nil
 	}
-	info, err := os.Stat(filepath.Join(strings.TrimSuffix(dir, "\n"), "lfs"))
+	return err == nil, err
+}
+
+func hasEntries(path string) (bool, error) {
+	dir, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return info.IsDir(), nil
+	defer dir.Close()
+	_, err = dir.Readdirnames(1)
+	if errors.Is(err, io.EOF) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (s *Service) ListTrackedFiles(ctx context.Context, repoPath string) ([]model.LFSFile, error) {

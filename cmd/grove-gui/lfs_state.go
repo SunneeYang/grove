@@ -38,6 +38,7 @@ func (c *Controller) loadRepoFeaturesLocked() {
 		c.vm.GitFlowLoading = false
 		if err == nil {
 			c.vm.GitFlow = cfg
+			c.cacheTargetLocked().flow = cfg
 		}
 	})
 	if c.vm.LFSModalOpen {
@@ -49,6 +50,9 @@ func (c *Controller) loadRepoFeaturesLocked() {
 	}, func(status model.LFSStatus, err error) {
 		c.vm.LFSStatusLoading = false
 		c.vm.LFSStatus = status
+		if err == nil {
+			c.cacheTargetLocked().lfs = status
+		}
 		if c.vm.LFSModalOpen {
 			c.loadLFSFilesLocked()
 			if err != nil && !status.Enabled {

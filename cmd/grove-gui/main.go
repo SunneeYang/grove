@@ -72,11 +72,18 @@ func runApp(cfgPath string) error {
 			notify()
 		}, repoFeatureServices{flow: gitflow.NewService(runner, bus), lfs: lfs.NewService(runner, bus)})
 	defer controller.Close()
+	// MyGo can exit after OnQuit. Only wait for config writes on its UI thread.
+	removeQuit := mygo.App.OnQuit(func() {
+		controller.mu.Lock()
+		controller.flushSettingsLocked()
+		controller.mu.Unlock()
+	})
+	defer removeQuit()
 	actions := controller.Actions()
 	initial := controller.Snapshot()
 	snapshot := ui.NewSignal(&initial)
 	// Keep the sidebar and workspace dividers independent of snapshot redraws.
-	splits := views.NewSplitState()
+	splits := views.NewSplitStateFor(cfg.UI)
 	var tray *mygo.Tray
 
 	mygo.App.SetName("Grove")

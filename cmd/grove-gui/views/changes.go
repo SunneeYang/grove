@@ -64,9 +64,11 @@ func hasStagedChanges(vm *ViewModel) bool {
 
 func commitDock(read func() *ViewModel, palette func() theme.Palette, act Actions) {
 	vm := ui.Untrack(read)
-	msgSig := ui.NewSignal(vm.CommitMessage)
+	msgSig, messageChanged := bindInputSignal(func() inputSnapshot {
+		vm := read()
+		return inputSnapshot{vm.CommitMessage, vm.InputEdits.CommitMessage}
+	}, act.SetCommitMessage)
 	amendSig := ui.NewSignal(vm.Amend)
-	ui.Watch(func() string { return read().CommitMessage }, func(msg, _ string) { msgSig.Set(msg) })
 	ui.Watch(func() bool { return read().Amend }, func(amend, _ bool) { amendSig.Set(amend) })
 
 	ui.Column().Style(
@@ -79,11 +81,7 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 		ui.TextArea(msgSig).
 			Lines(2, 4).
 			Placeholder("Commit message… (⌘↩)").
-			OnChange(func() {
-				if act.SetCommitMessage != nil {
-					act.SetCommitMessage(msgSig.Get())
-				}
-			}).Label("Commit message").Style(
+			OnChange(messageChanged).Label("Commit message").Style(
 			s.Width(s.Fill),
 			s.FontSize(func() float32 { return palette().FontBodySm }),
 			s.Background(func() s.Color { return palette().BgInput }),

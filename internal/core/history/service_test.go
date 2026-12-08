@@ -220,12 +220,82 @@ func TestListCommitsSHAAndMessageDeduplication(t *testing.T) {
 	}
 }
 
-func TestAllBranchesHistoryAndCommitDetail(t *testing.T) {
+func TestAllBranchesHistoryExcludesHiddenRefs(t *testing.T) {
+	t.Setenv("GIT_DEFAULT_HASH", "sha1")
 	repo, git, service := testRepo(t, nil)
+	git("config", "log.initialDecorationSet", "all")
+	git("commit", "--allow-empty", "-m", "visible")
+	tree := strings.TrimSpace(git("rev-parse", "HEAD^{tree}"))
+	hidden := strings.TrimSpace(git("commit-tree", tree, "-p", "HEAD", "-m", "hidden"))
+	for _, ref := range []string{"refs/orca/checkpoints/hidden", "refs/t3/hidden", "refs/stash"} {
+		git("update-ref", ref, hidden)
+	}
+	for _, ref := range []string{"refs/orca/checkpoints/visible", "refs/t3/visible", "refs/codex/visible"} {
+		git("update-ref", ref, "HEAD")
+	}
+
+	query := CommitQuery{AllBranches: true}
+	items, err := service.ListCommits(t.Context(), repo, query)
+	if err != nil || len(items) != 1 || items[0].Subject != "visible" || !slices.Equal(items[0].Refs, []string{"HEAD -> main"}) {
+		t.Fatalf("all-branch history = %#v, err = %v", items, err)
+	}
+	detail, err := service.GetCommitDetail(t.Context(), repo, items[0].Hash)
+	if err != nil || !slices.Equal(detail.Refs, items[0].Refs) {
+		t.Fatalf("commit detail refs = %v, err = %v", detail.Refs, err)
+	}
+	query.Search = hidden
+	items, err = service.ListCommits(t.Context(), repo, query)
+	if err != nil || len(items) != 1 || items[0].Hash != hidden || len(items[0].Refs) != 0 {
+		t.Fatalf("explicit SHA search = %#v, err = %v", items, err)
+	}
+}
+
+func TestAllBranchesHistoryIncludesPublicRefsAndDetachedHEAD(t *testing.T) {
+	repo, git, service := testRepo(t, nil)
+	git("commit", "--allow-empty", "-m", "base")
+	tree := strings.TrimSpace(git("rev-parse", "HEAD^{tree}"))
+	for _, fixture := range []struct{ ref, subject string }{
+		{"refs/heads/topic", "branch tip"},
+		{"refs/remotes/origin/topic", "remote tip"},
+		{"refs/tags/v1", "tagged tip"},
+	} {
+		tip := strings.TrimSpace(git("commit-tree", tree, "-p", "HEAD", "-m", fixture.subject))
+		git("update-ref", fixture.ref, tip)
+	}
+	git("switch", "--detach")
+	git("commit", "--allow-empty", "-m", "detached tip")
+
 	items, err := service.ListCommits(t.Context(), repo, CommitQuery{AllBranches: true})
+	want := map[string][]string{
+		"base": {"main"}, "branch tip": {"topic"}, "remote tip": {"origin/topic"},
+		"tagged tip": {"tag: v1"}, "detached tip": {"HEAD"},
+	}
+	got := make(map[string][]string)
+	for _, item := range items {
+		got[item.Subject] = item.Refs
+	}
+	if err != nil || len(items) != len(want) || !reflect.DeepEqual(got, want) {
+		t.Fatalf("all-branch history = %v, err = %v, want %v", got, err, want)
+	}
+}
+
+func TestAllBranchesHistoryWithUnbornHEAD(t *testing.T) {
+	repo, git, service := testRepo(t, nil)
+	query := CommitQuery{AllBranches: true}
+	items, err := service.ListCommits(t.Context(), repo, query)
 	if err != nil || items == nil || len(items) != 0 {
 		t.Fatalf("unborn all-branch history = %#v, err = %v", items, err)
 	}
+	git("commit", "--allow-empty", "-m", "other branch")
+	git("symbolic-ref", "HEAD", "refs/heads/unborn")
+	items, err = service.ListCommits(t.Context(), repo, query)
+	if err != nil || len(items) != 1 || items[0].Subject != "other branch" || !slices.Equal(items[0].Refs, []string{"main"}) {
+		t.Fatalf("unborn all-branch history with another branch = %#v, err = %v", items, err)
+	}
+}
+
+func TestAllBranchesHistoryAndCommitDetail(t *testing.T) {
+	repo, git, service := testRepo(t, nil)
 	t.Setenv("GIT_COMMITTER_DATE", "2020-01-04T12:00:00Z")
 	git("commit", "--allow-empty", "-m", "base")
 	base := strings.TrimSpace(git("rev-parse", "HEAD"))
@@ -244,7 +314,7 @@ func TestAllBranchesHistoryAndCommitDetail(t *testing.T) {
 	unmerged := strings.TrimSpace(git("rev-parse", "HEAD"))
 	git("switch", "--detach", merge)
 
-	items, err = service.ListCommits(t.Context(), repo, CommitQuery{AllBranches: true})
+	items, err := service.ListCommits(t.Context(), repo, CommitQuery{AllBranches: true})
 	if err != nil || len(items) != 5 {
 		t.Fatalf("all-branch history = %#v, err = %v", items, err)
 	}

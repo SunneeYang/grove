@@ -125,9 +125,9 @@ func WorkspaceCommands(splits *SplitState, read func() *ViewModel, act Actions) 
 	for i, command := range commands {
 		commands[i].Run = func() {
 			vm := read()
-			fontKey := command.key == ui.KeyEqual || command.key == ui.KeyMinus || command.key == ui.Key0
+			settingsKey := command.key == ui.KeyEqual || command.key == ui.KeyMinus || command.key == ui.Key0 || command.key == ui.KeyD
 			if !workspaceModalOpen(vm) && (!(splits.settingsOpen.Get() || vm.SettingsOpen) ||
-				command.Menu == "App" || command.Menu == "Help" || fontKey) {
+				command.Menu == "App" || command.Menu == "Help" || settingsKey) {
 				if command.Menu == "App" && (splits.settingsOpen.Get() || vm.SettingsOpen) {
 					splits.closeSettings(act)
 					return

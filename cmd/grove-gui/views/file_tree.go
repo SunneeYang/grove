@@ -119,8 +119,10 @@ func fileTreeRows(group fileGroup, tree bool, collapsed map[string]bool) []fileT
 }
 
 func fileTree(read func() *ViewModel, palette func() theme.Palette, act Actions, collapsed *ui.Signal[map[string]bool], totalFiles func(*ViewModel) []model.FileChange, groups func(*ViewModel, []model.FileChange) []fileGroup, empty func(theme.Palette, *ViewModel)) {
-	search := ui.NewSignal(ui.Untrack(read).FileFilter)
-	ui.Watch(func() string { return read().FileFilter }, func(q, _ string) { search.Set(q) })
+	search, changed := bindInputSignal(func() inputSnapshot {
+		vm := read()
+		return inputSnapshot{vm.FileFilter, vm.InputEdits.FileFilter}
+	}, act.SetFileFilter)
 	query := ui.NewMemo(func() string { return strings.ToLower(strings.TrimSpace(search.Get())) })
 	results := ui.NewMemoFunc(func() []model.FileChange { return filterFiles(totalFiles(read()), query.Get()) }, slices.Equal)
 	width := ui.NewSignal(float32(0))
@@ -133,11 +135,7 @@ func fileTree(read func() *ViewModel, palette func() theme.Palette, act Actions,
 		s.Background(func() s.Color { return palette().BgPane }), s.BorderWidth(0, 0, 1, 0),
 		s.BorderColor(func() s.Color { return palette().BorderHairline })).Children(func() {
 		ui.SearchField(search).Placeholder("Filter files…").Label("Filter files").
-			OnChange(func() {
-				if act.SetFileFilter != nil {
-					act.SetFileFilter(search.Get())
-				}
-			}).Style(s.Grow(1), s.MinWidth(0), s.Height(func() s.Length { return s.Px(palette().SearchHeight) }), s.Padding(0, 24, 0, 25),
+			OnChange(changed).Style(s.Grow(1), s.MinWidth(0), s.Height(func() s.Length { return s.Px(palette().SearchHeight) }), s.Padding(0, 24, 0, 25),
 			s.Radius(5), s.FontSize(func() float32 { return palette().FontCaption }), s.Background(func() s.Color { return palette().BgInput }))
 		ui.Dynamic(func() {
 			vm, p := read(), palette()

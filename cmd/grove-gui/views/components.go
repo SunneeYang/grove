@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"grove/cmd/grove-gui/theme"
@@ -12,6 +13,30 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
+
+type inputSnapshot struct {
+	text string
+	edit uint64
+}
+
+var inputEditSequence atomic.Uint64
+
+func bindInputSignal(read func() inputSnapshot, send func(string, ...uint64)) (*ui.Signal[string], func()) {
+	initial := ui.Untrack(read)
+	sig, lastEdit := ui.NewSignal(initial.text), initial.edit
+	ui.Watch(read, func(value, _ inputSnapshot) {
+		// Controller snapshots may arrive after a newer keystroke or IME edit.
+		if value.edit >= lastEdit && value.text != sig.Peek() {
+			sig.Set(value.text)
+		}
+	})
+	return sig, func() {
+		if send != nil {
+			lastEdit = inputEditSequence.Add(1)
+			send(sig.Get(), lastEdit)
+		}
+	}
+}
 
 // ButtonVariant selects the visual hierarchy of an ActionButton.
 type ButtonVariant uint8

@@ -4,6 +4,8 @@ import (
 	"math"
 	"strings"
 
+	"grove/internal/config"
+
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -50,28 +52,30 @@ func DefaultMetrics() Metrics { return MetricsForFontSize(12, 12) }
 
 // Layout, row height, radius, and typography tokens from DESIGN_VISUAL.md.
 const (
-	DefaultWindowWidth  = 1360
+	DefaultWindowWidth  = 1440
 	DefaultWindowHeight = 840
 	MinWindowWidth      = 960
 	MinWindowHeight     = 600
 
-	WorkspaceWidth           float32 = 240
-	WorkspaceMinWidth        float32 = 180
-	WorkspaceMaxWidth        float32 = 380
-	RepoNavWidth             float32 = 205
-	RepoNavMinWidth          float32 = 170
-	RepoNavMaxWidth          float32 = 320
+	WorkspaceWidth                   = config.WorkspaceDefaultWidth
+	WorkspaceMinWidth                = config.WorkspaceMinWidth
+	WorkspaceMaxWidth                = config.WorkspaceMaxWidth
+	RepoNavWidth                     = config.RepoNavDefaultWidth
+	RepoNavMinWidth                  = config.RepoNavMinWidth
+	RepoNavMaxWidth                  = config.RepoNavMaxWidth
 	MainStageMinWidth        float32 = 500
-	ChangesDefaultWidth      float32 = 260
-	ChangesMinWidth          float32 = 180
-	ChangesMaxWidth          float32 = 480
+	ChangesDefaultWidth              = config.ChangesDefaultWidth
+	ChangesMinWidth                  = config.ChangesMinWidth
+	ChangesMaxWidth                  = config.ChangesMaxWidth
 	DiffMinWidth             float32 = 300
-	HistoryTopDefaultPct     float32 = 52
+	HistoryTopDefaultPct             = config.HistoryTopDefaultPct
+	HistoryTopMinPct                 = config.HistoryTopMinPct
+	HistoryTopMaxPct                 = config.HistoryTopMaxPct
 	HistoryMinHeight         float32 = 170
 	HistoryBottomMinHeight   float32 = 180
-	HistoryFilesDefaultWidth float32 = 260
-	HistoryFilesMinWidth     float32 = 180
-	HistoryFilesMaxWidth     float32 = 480
+	HistoryFilesDefaultWidth         = config.CommitFilesDefaultWidth
+	HistoryFilesMinWidth             = config.CommitFilesMinWidth
+	HistoryFilesMaxWidth             = config.CommitFilesMaxWidth
 	HistoryDiffMinWidth      float32 = 300
 	CommitGraphRowHeight     float32 = 24
 	CommitGraphLanePitch     float32 = 13
