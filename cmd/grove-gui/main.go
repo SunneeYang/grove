@@ -232,14 +232,12 @@ func trayIcon() []byte {
 			for sample := range samples * samples {
 				px := float64(x) + (float64(sample%samples)+0.5)/samples
 				py := float64(y) + (float64(sample/samples)+0.5)/samples
-				hero := canopyDistance(px, py, 16, 4.5, 23.2, 5.4)
-				companions := hero > 1.2 && (canopyDistance(px, py, 6.5, 10.5, 22.8, 4) <= 0 ||
-					canopyDistance(px, py, 25.5, 9, 22.8, 4) <= 0)
-				eye := math.Hypot(px-16, py-11.2) < 1.5
-				companionStems := py >= 22.5 && (math.Abs(px-6.5) <= 0.9 || math.Abs(px-25.5) <= 0.9)
-				heroStem := py >= 23 && math.Abs(px-16) <= 1.1
-				rail := math.Hypot(px-min(28.2, max(3.8, px)), py-26.5) <= 1
-				if (hero <= 0 && !eye) || companions || (py <= 26.5 && (companionStems || heroStem)) || rail {
+				const heroX, companionX, railY = 10.5, 22.5, 27.5
+				hero := canopyDistance(px, py, heroX, 3, 22, 6) <= 0
+				companion := canopyDistance(px, py, companionX, 8, 22, 5) <= 0
+				stems := py >= 21 && py <= railY && (math.Abs(px-heroX) <= 1.5 || math.Abs(px-companionX) <= 1.25)
+				rail := math.Hypot(px-min(25.75, max(6.25, px)), py-railY) <= 1.5
+				if hero || companion || stems || rail {
 					covered++
 				}
 			}

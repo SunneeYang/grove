@@ -79,9 +79,12 @@ func verify(_ url: URL, size: Int) throws {
             fail("expected alpha = 0 at (\(x), \(y))")
         }
     }
-    guard let center = image.colorAt(x: size / 2, y: size / 2)?.usingColorSpace(.sRGB),
-          center.alphaComponent > 0, center.greenComponent > center.redComponent else {
-        fail("expected colored artwork inside the squircle")
+    guard image.colorAt(x: size / 2, y: size / 2)?.alphaComponent == 1 else {
+        fail("expected opaque artwork at the center of the squircle")
+    }
+    guard let tile = image.colorAt(x: size / 4, y: size / 4)?.usingColorSpace(.sRGB),
+          tile.alphaComponent == 1, min(tile.greenComponent, tile.blueComponent) > tile.redComponent + 0.1 else {
+        fail("expected opaque teal background outside the emblem")
     }
     print("\(url.lastPathComponent): \(size)×\(size) RGBA, all corner alpha = 0")
 }
@@ -94,8 +97,5 @@ for size in [16, 32, 128, 256, 512] {
 }
 SWIFT
 
-cp "$unpacked/icon_512x512@2x.png" /tmp/grove-icns-verify-1024.png
-cp "$unpacked/icon_32x32.png" /tmp/grove-icns-verify-32.png
 mv "$tmp/Grove.icns" assets/icon/Grove.icns
 printf 'Built %s\n' assets/icon/Grove.icns
-printf 'Extracted %s\n' /tmp/grove-icns-verify-1024.png /tmp/grove-icns-verify-32.png

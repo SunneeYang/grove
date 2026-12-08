@@ -22,7 +22,7 @@ func TestTrayIcon(t *testing.T) {
 		}
 	}
 
-	// The canopies intersect this row in three separate runs above the trunks.
+	// Both canopies are distinct above the trunks.
 	var runs []int
 	inRun := false
 	for x := range 32 {
@@ -32,10 +32,10 @@ func TestTrayIcon(t *testing.T) {
 		}
 		inRun = filled
 	}
-	if len(runs) != 3 {
-		t.Errorf("row 17 has canopy runs starting at %v, want three", runs)
+	if len(runs) != 2 || icon.NRGBAAt(10, 17).A != 255 || icon.NRGBAAt(22, 17).A != 255 {
+		t.Errorf("row 17 has canopy runs starting at %v, want a pine on each side", runs)
 	}
-	for _, peak := range []struct{ x, top int }{{6, 11}, {16, 5}, {25, 9}} {
+	for _, peak := range []struct{ x, top int }{{10, 3}, {22, 8}} {
 		y := 0
 		for y < 32 && icon.NRGBAAt(peak.x, y).A < 128 {
 			y++
@@ -44,8 +44,13 @@ func TestTrayIcon(t *testing.T) {
 			t.Errorf("canopy peak at x=%d begins at y=%d, want %d", peak.x, y, peak.top)
 		}
 	}
-	if icon.NRGBAAt(16, 11).A != 0 || icon.NRGBAAt(16, 16).A != 255 {
-		t.Error("center canopy lacks the transparent HEAD cutout")
+	if icon.NRGBAAt(10, 24).A != 255 || icon.NRGBAAt(22, 24).A != 255 || icon.NRGBAAt(16, 24).A != 0 {
+		t.Error("expected two distinct stems above the rail")
+	}
+	for x := 6; x <= 25; x++ {
+		if icon.NRGBAAt(x, 27).A != 255 {
+			t.Errorf("ground rail is interrupted at x=%d", x)
+		}
 	}
 	hasAntialiasing := false
 	for y := range 32 {
