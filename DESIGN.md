@@ -1,208 +1,205 @@
 # Grove — 多仓库 Git 控制面需求与架构设计文档
 
-> **文档用途**：面向 AI Coding Agents（如 Orca 多 Agent 编排）与人类开发者的单一真相源（Single Source of Truth）。所有模块边界、Go 接口契约、数据结构、性能红线与安全护栏均在此定义，可直接据此拆分子任务并行开发。
+> **文档用途**：面向 AI Coding Agents（如 Orca 多 Agent 编排）与人类开发者的单一真相源（Single Source of Truth）。本版本已同步至 **Grove 2.0（V23）** 实际交付状态，所有模块边界、Go 接口契约、纯 Go 富媒体/语义 Diff 架构、性能基线与安全护栏均与当前代码严格一致。
 
 ## 1. 背景、定位与范围边界
 
 ### 1.1 问题背景
 在 AI Agent 承担大部分代码编写的工作流下，开发者的真实工程形态已演变为：
 - **多仓库并发**：本地工作目录下同时存在 20+ 个关联仓库（按业务域分组，如 `pineapple/`、`miwu/`、`common/` 等）。
-- **大仓与重资产并存**：存在数万文件级客户端仓（~80k files / 8GB `.git`）和十余 GB 的配置/LFS 仓（~17GB `.git`）。
-- **高频 Worktree 并发**：Orca 等 Agent 编排器会持续创建和切换大量 Git Worktree 与临时分支。
+- **大仓与重资产并存**：存在数万文件级客户端仓（~80k files / 8GB `.git`）、重型美术图片与配置表（`.xlsx`/`.csv`/Mova 四行表与竖表），以及十余 GB 的 LFS 仓（~17GB `.git`）。
+- **高频 Worktree 并发**：Orca 等 Agent 编排器会持续创建和切换大量 Git Worktree 与临时分支，并产生隐藏内部 refs。
 
-传统 Git GUI（Fork、Tower、GitKraken 等）是为“单仓、人类手写、逐行 stage、常驻多标签轮询”设计的，在此场景下会出现后台轮询卡顿、标签页切换繁琐、Worktree 堆积失控、隐藏 Agent refs 锁死 GC 等问题。
+传统 Git GUI（Fork、Tower、GitKraken 等）面向单仓、常驻轮询、纯文本差异而设计，在此场景下容易出现后台轮询卡顿、标签页切换繁琐、Worktree 堆积失控、隐藏 Agent refs 污染提交图与锁死 GC，以及图片/配置表只能看到 `Binary files differ` 等痛点。
 
 ### 1.2 产品定位
-**Grove** 是一款**纯 Go、零 WebView、零后台卡顿、逻辑与展示彻底分离**的多仓库 Git 控制面，通过**一套纯 Go 核心引擎**同时交付：
-1. **原生桌面 GUI**（`grove-gui` / `Grove.app`）：基于 MyGo Native UI（`github.com/egoist/mygo/ui`），macOS Metal GPU 直绘，零 HTML/JS/WebView，零 cgo。
-2. **终端 TUI + CLI**（`grove`）：基于 Go `Bubble Tea` + `Lipgloss`，与 GUI 共享核心引擎、配置文件与语法高亮管线。
+**Grove** 是一款**纯 Go、零 WebView、零 cgo、零后台轮询、逻辑与展示彻底分离**的多仓库 Git & Worktree 控制面，通过**一套纯 Go 核心引擎**同时交付：
+1. **原生 macOS 桌面 GUI**（`cmd/grove-gui` / `dist/Grove.app`）：基于 MyGo Native UI（`github.com/egoist/mygo v1.0.0-beta.4`），macOS Metal GPU 直绘，零 HTML/JS/WebView，零 cgo。
+2. **终端三栏驾驶舱 TUI + CLI**（`cmd/grove`）：基于 Go `Bubble Tea` + `Lipgloss`，与 GUI 共享核心引擎、配置文件与高亮管线。
 
-### 1.3 目标与非目标（严格控制范围）
+### 1.3 目标与非目标（V23 边界）
 
 | 范围 | 内容 |
 | :--- | :--- |
-| **核心目标（必须做好）** | 1. 20+ 仓库分组总览与按需刷新（零后台轮询卡顿）<br>2. Worktree 一等公民管理（全生命周期查看、合并、安全清理）<br>3. 面向 Agent 产出的快速 Diff 审查、提交、Push 与一键提 MR<br>4. 分页懒加载提交历史与分支 vs 主干汇总 Diff<br>5. 仓库健康度体检与一键保养（LFS 缓存、僵尸 worktree、隐藏 refs、大仓提速配置）<br>6. 核心逻辑 100% 独立于 UI，TUI 与 GUI 行为、配置完全一致 |
-| **明确非目标（首期不做）** | 1. 复杂三栏合并冲突编辑器（一键唤起 Cursor / Fork / `lazygit` 兜底）<br>2. 图片/二进制洋葱皮 Diff<br>3. 拖拽式复杂 Interactive Rebase<br>4. 完整 Git Flow 向导或内置代码编辑器 |
+| **核心能力（已完整实现）** | 1. 20+ 仓库分组总览、拖拽排序、`kqueue` 事件驱动刷新与零空闲轮询<br>2. Worktree 一等公民管理（全生命周期创建、切换、热缓存与安全清理）<br>3. Fork 级三栏 Git 工作台（8 色提交图、分支/标签/远端/Stash、Compare `A ↔ B`、Git Flow、Git LFS）<br>4. 全内置纯 Go 富媒体与语义 Diff（18 种 MIT `gotreesitter` 全文高亮 + 词级 Diff + 异步 AST 排版/注释/移动块分析 + JSON/YAML/TOML 键路径语义 Diff + Metal 原生图片并排/叠层/像素差 + 纯 Go XLSX/CSV/Mova 竖表与组合主键表格 Diff）<br>5. 首次启动原生文件夹引导、可配置外部 IDE/终端/Git GUI 自动发现、仓库健康度体检与安全保养<br>6. 核心逻辑 100% 独立于 UI，TUI 与 GUI 共享核心服务与配置 |
+| **明确非目标** | 1. 复杂三栏交互式合并冲突编辑器（提供冲突检测横幅与 Continue/Abort，复杂冲突一键交由外部 IDE / Git GUI / `lazygit`）<br>2. 拖拽式复杂 Interactive Rebase 编辑器<br>3. 内置通用代码编辑器或 IDE 语言服务器（LSP） |
 
-### 1.4 目标运行环境（已验证本机基线）
-- **操作系统**：macOS（Apple Silicon `darwin/arm64` 为主，架构上保持跨平台兼容）
-- **已就绪工具链**：`go 1.27.4`（满足 MyGo 要求 Go 1.27+）、`git 2.54.0`、`git-lfs 3.8.1`、`lazygit 0.67.0`
-- **零额外前端依赖**：采用 MyGo Native UI，**无需 Bun、Node、Vite 或任何 JS/TS 工具链**，纯 `go build` 即可完成全端构建。
+### 1.4 运行环境与构建基线
+- **操作系统**：macOS（Apple Silicon `darwin/arm64` 为主，架构上保持纯 Go `CGO_ENABLED=0` 跨平台兼容）
+- **工具链**：`go 1.27.4+`（满足 MyGo 要求）、系统 `git`（可选 `git-lfs`、`lazygit`）
+- **零外部 Diff / 前端依赖**：无需 Node、Bun、Vite、`difft` 或 `gridiff`；单二进制自包含全部 18 种 MIT Tree-sitter 语法、图片解码与 XLSX/CSV 解析器。
 
-## 2. 完整功能需求（PRD）
+## 2. 完整功能架构（PRD）
 
-### 2.1 P0 — 多仓总览与分组工作区
-- **自动发现与分组**：
-  - 扫描 `~/.config/grove/config.toml` 中配置的根目录（默认 `~/Documents/work`，最大扫描深度可配，默认 4），自动跳过 `node_modules`、`Library`、`Temp`、`Build`、`Builds`、`vendor`、`dist`、`target`、`.scratch` 等重型目录。
-  - 默认按一级子目录名分组（如 `pineapple`、`miwu`、`common`，顶层独立仓归入 `other`）；支持在配置中自定义分组、置顶排序、隐藏/忽略指定仓库。
-- **单行态势信息**：
-  - 仓库名、当前分支（含 detached HEAD 标识）、工作区脏状态（区分 `staged` / `unstaged` / `untracked` 数量）、相对上游的领先/落后计数（`↑N ↓M`）、活跃 Worktree 数、健康度状态灯（正常 / 警告 / 异常）。
-- **零后台轮询与按需刷新**：
-  - 启动时并发扫描一次；平时空闲态 **0% 后台轮询**。
-  - 仅在以下时机刷新：用户手动触发刷新（`r` / `Cmd+R`）、窗口重新获得焦点时仅刷新当前选中仓库、执行完写操作（commit/fetch/clean）后局部刷新受影响仓库。
-- **过滤与批量操作**：
-  - 快捷过滤开关：`仅看有改动 / 未同步 / 多 Worktree`。
-  - 模糊搜索：按分组名、仓库名、分支名即时过滤。
-  - 分组批量操作：对指定分组或全部仓库并发执行 `git fetch --prune` 或 `git pull --ff-only`，实时推送进度，完成后聚合汇报成功/失败/跳过清单。
+### 2.1 多仓总览、分组工作区与首次启动引导
+- **首次启动引导**：无 `config.toml` 或 `roots` 为空时，先弹出 `Welcome to Grove` 引导面板，调用 macOS 原生 `NSOpenPanel`（`mygo.Dialog.Open`）选择一个或多个工作目录，保存后再启动首次扫描；不硬编码假设用户目录。
+- **自动发现与分组**：按根目录一级子目录分组（顶层独立仓归入 `other`）；支持在侧栏拖拽分组标题实时调整顺序并持久化到 `[groups].order`，支持隐藏指定仓库与忽略目录（`skip_dirs`）。
+- **单行定高态势行**：固定高度单行展示仓库名、分支/detached 标识、脏状态（`S`/`U`/`?`）、相对上游（`↑N ↓M`）、Worktree 计数（`Nwt`）及异常告警点（健康态保持视觉静默）。
+- **事件驱动零轮询刷新**：
+  - macOS 使用纯 Go `kqueue` 监听各仓库 `.git` 元数据变更（`internal/core/workspace/watcher_darwin.go`），自动忽略 `refs/orca/*` 写噪声并按仓防抖刷新。
+  - 窗口重获焦点时静默同步当前仓库；写操作完成后局部刷新受影响仓库。
+- **过滤与可取消批量同步**：支持 `All / Dirty / WT / Health` 过滤、模糊搜索（`⌘K`）、工作区级 `Fetch All`（`⌥⇧⌘F`）与 `Pull All FF`（`⌥⇧⌘P`），支持标题栏进度条、中途 `Stop` 取消及失败/跳过项可点击跳转的批量报告弹窗（`BatchReportModal`）。
 
-### 2.2 P0 — Worktree 一等公民管理（专治 Orca 并发）
-- **树形展开**：在每个仓库节点下直接展开全部 Worktree（主仓库 + 所有关联 Worktree），展示路径、所在分支/HEAD、是否 dirty、与默认主干（`develop` / `main` / `master` 自动探测）的合并状态、是否失效（prunable）。
-- **核心操作**：
-  - 新建 Worktree（指定分支名或基于主干新建分支，目标路径遵循可配置模板）。
-  - 切换审查上下文：点击任意 Worktree，右侧 Diff 与提交视图立即切换到该 Worktree 目录。
-  - **一键安全清理 Worktree**：
-    1. 校验该 Worktree 无未提交改动（若有 dirty 文件则阻断，除非用户二次确认强制清理）。
-    2. 执行 `git worktree remove <path>`。
-    3. 若对应分支已合并进主干（或用户显式勾选），删除本地分支 `git branch -d <branch>`。
-    4. 执行 `git worktree prune`。
-  - 外部打开：一键用 Cursor / 终端 / Finder / `lazygit` / Fork 打开指定 Worktree。
+### 2.2 Worktree 一等公民管理（面向并发 Agent 工作流）
+- 仓库节点下树形展开主仓库与全部关联 Worktree，展示分支、脏状态、`Merged` / `Prunable` 徽章。
+- 16 槽热缓存（`worktree_cache.go`）确保高频切换仓库/Worktree 回到已访问目标达到微秒级响应。
+- 新建 Worktree 支持自定义路径模板（`worktree_template`）；安全删除默认拦截 dirty worktree（需显式二次确认强制删除），禁止删除主工作树，删除后自动 `git worktree prune`；支持 `⌫ / Del` 触发带确认框的安全删除。
 
-### 2.3 P0 — 面向 Agent 产出的快速 Diff 审查流
-- **变更文件树**：展示选中仓库/Worktree 的所有改动文件（按目录树或平铺切换），标明状态（`M` / `A` / `D` / `R` / `?`）与增删行数（`+N -M`）。
-- **Diff 查看器**：
-  - 支持 Unified 与 Side-by-Side 切换；语法高亮统一由纯 Go 的 `alecthomas/chroma` 完成（Token 化结果同时服务 GUI 原生绘制与 TUI 终端着色）。
-  - **大仓保护机制**：单文件 Diff 超过阈值（默认 `> 500 KB` 或 `> 5,000 行`）或二进制文件默认折叠，提示大小并提供“强制加载”按钮，严禁卡死渲染线程。
-- **快速操作**：
-  - 文件级与 Hunk 级 `Stage` / `Unstage` / `Discard`（Discard 需二次确认）。
-  - 快速 Commit（填写提交信息并支持 `--amend`；预留 Hook 接口用于后续接入本地/远端 LLM 生成 commit message）。
-  - Push（支持自动 `-u origin <branch>`）。
-  - **一键提 MR / PR**：自动解析 `origin` URL（支持 SSH `git@host:org/repo.git` 与 HTTPS），适配自建 GitLab（如 `git.hortorgames.com` 的 `/-/merge_requests/new?merge_request[source_branch]=...`）和 GitHub（`/compare/<base>...<branch>?expand=1`），在默认浏览器直接打开。
+### 2.3 Fork 级提交图、分支操作、Git Flow 与 Git LFS
+- **All Commits（默认视图）**：范围严格限定为 `--branches --remotes --tags HEAD`（`--decorate-refs` 过滤隐藏 agent refs 如 `refs/orca/*`），支持按日期（`--date-order`）或拓扑（`--topo-order`）排序、分页懒加载（200 条/页）、8 色矢量提交图、按提交信息或完整/短 SHA 检索（`⌘F`）及双击检出。
+- **Compare Mode（`A ↔ B`）**：`⇧ + Click` 或 `⌘ + Click` 任意两个提交/引用直接查看区间文件变更与 Diff。
+- **分支 / 标签 / Stash 直接操作**：本地分支右键支持上游同步（Pull/FF/Rebase/Merge）、非当前分支快进（`FastForwardBranchTo`）、分支拖拽合并/变基、冲突状态横幅（Continue / Abort）、标签创建/推送/删除、独立全高 `Stash Preview`，以及全局受保护的 `⌫ / Del` 确认删除快捷键。
+- **Git Flow & Git LFS**：纯 Go 封装标准 Git Flow 工作流（Init / Start / Finish Feature・Release・Hotfix）与 `git-lfs` 状态、指针卡预览、单文件 Pull、Track/Untrack、Locks 与 Prune。
 
-### 2.4 P1 — 轻量提交历史与本地 MR 预览
-- **分页懒加载提交图**：默认只读取最近 `200` 条提交（`git log --skip=... --max-count=200`），滚到底部按需加载下一页；支持按关键字、作者、文件路径过滤。
-- **提交详情**：点击任意 commit 展示改动文件列表和对应文件 Diff。
-- **分支对比主干（Branch Review 模式）**：一键查看 `git diff <base>...HEAD` 的全量汇总文件树与 Diff，用于整批审查 Agent 在某个 Worktree 里完成的一整个任务。
+### 2.4 全内置纯 Go 富媒体与语义 Diff 引擎（V22–V23）
+- **两阶段异步渐进渲染（零主线程卡顿）**：
+  - 所有 Git Diff、语法解析、词级 Diff、AST 结构分析、图片像素差与 XLSX 解析均在后台 goroutine 执行（带 `ctx` 取消与单调 generation 守卫，快速切文件自动取消旧任务）。
+  - 大代码文件（`>= 64 KiB` 或 `>= 500` 行）先秒出原始文本 Diff，Phase 2 后台异步叠加全文 Tree-sitter 高亮、词级高亮与 AST 结构分析，且**不重置滚动位置**；大图 PNG/SVG 解码同样在后台线程完成。
+- **代码高亮与行内词级 Diff**：
+  - 内置 **18 种 MIT 许可 `gotreesitter` 语法**（`bash / c / c_sharp / cpp / css / go / html / javascript / json / lua / proto / python / rust / sql / toml / tsx / typescript / yaml`），基于完整前后文件做上下文高亮，其余扩展名无缝回退 `chroma/v2`（补齐 `.meta/.prefab/.scene/.asset/.shader/.hlsl/.vue/.env`）。
+  - 配对增删行自动计算词级差异（`AddedWordBg` / `RemovedWordBg`），同时保留语法前景色；支持 `Unified | Side-by-Side`（`⌘D`）、`Ignore Whitespace`（`-w`）与 `↑/↓` 跳变更块。
+- **AST 语义/结构化 Diff（V23，参考 LogicMargin 契约）**：
+  - 保守预算与安全边界（单侧 `500 KiB` / `10,000` 行 / `250ms` 超时 / `64 MiB` 内存 / 深度 `256`，遇语法错误或 Python/YAML 缩进敏感区绝不误判）。
+  - 自动检测并支持隐藏**纯排版噪声（`Fmt`）**与**纯注释变更（`Cmt`）**，补全 Hunk 所属符号头（`Scope`）。
+  - 自动检测顶层函数/方法/类的真实位移（区分纯移动与移动中修改），提供内联 **`Compare with original`** 原行号局部对照卡。
+  - **JSON / YAML / TOML 键路径语义 Diff**：支持 `Text | Semantic` 切换，忽略键序与缩进变化，直接展示规范化路径（如 `ui.font_size: 12 → 15`）。
+  - **阅读增强**：未变区域支持 `+20` / `Expand all` 折叠展开，画布右侧提供 `10px` 红/绿/青变更概览条（点击直达）。
+- **原生图片 Diff**：`.png / .jpg / .jpeg / .webp / .gif / .bmp / .svg`（上限 `16 MiB`），支持棋盘格底纹上的 **Side-by-Side 并排 / Onion-Skin 叠层滑块 / 纯 Go Pixel Diff 像素差热图** + 分辨率与体积变化。
+- **纯 Go 表格 Diff（XLSX / CSV / TSV / Mova）**：零外部依赖标准库 `archive/zip` + `encoding/xml` + `encoding/csv`（含防 Zip Bomb 限额）；自动识别 **Standard / Mova 四行表头 / Vertical 竖表（含跳过空行）/ Headerless 无表头**；自动选择唯一主键或双列组合主键，并在顶栏提供 `Format`、`Key`（支持单列/多列组合主键/按行号）、`Changed Only`、`Sheet` 与 `Table | Raw Text` 切换。
+- **Local Changes 与提交流**：Fork 式左全高 `Unstaged` / `Staged` 上下分栏（支持目录级 Stage / Unstage / Discard 并清理空未跟踪目录）+ 右上 Diff + 右下纯 Commit/Amend 编排栏（超 50 字符琥珀色提醒，Push 与 Open MR 归口顶栏）。
 
-### 2.5 P1 — 仓库健康度体检与一键保养
-- **体检指标**（阈值可在 `config.toml` 配置）：
-  - `.git/objects` 体积与 `.git/lfs` 体积
-  - 僵尸 Worktree 数量（`prunable`）
-  - 历史遗留隐藏 Refs 数量（默认检测：`refs/t3/*`、`refs/jj/*`、`refs/codex/*`、`refs/codex-backup/*`）
-  - 大仓提速配置是否已开启（`core.untrackedCache`、`core.commitGraph`、`feature.manyFiles`；文件数 `>= 10,000` 的仓库额外检查 `core.fsmonitor`）
-- **一键保养操作（可勾选单项或全选）**：
-  - 清理过期 LFS 缓存（`git lfs prune`）
-  - 清理僵尸 Worktree（`git worktree prune`）
-  - 清理指定隐藏 Refs（通过 `git update-ref --stdin` 批量删除，**强安全约束：永不触碰 `refs/heads/*`、`refs/remotes/*`、`refs/tags/*`、`refs/stash`、`refs/orca/*`、`refs/archive/*`**）
-  - 重新打包引用与提交图（`git pack-refs --all` + `git commit-graph write --reachable --changed-paths`）
-  - 一键启用大仓提速配置
-  - 执行 `git gc --auto`（或用户显式触发 `git gc --prune=now`）
+### 2.5 仓库健康度体检、安全保养与桌面集成
+- 体检 `.git/objects`、`.git/lfs`、僵尸 Worktree、可清理隐藏 Refs 及大仓提速项（`untrackedCache` / `commitGraph` / `manyFiles` / `fsmonitor`），支持 `--dry-run` 预览与按项执行。
+- **可配置 Open In**：自动扫描 `/Applications`、`~/Applications`、`/System/Applications/Utilities` 识别本机已安装 IDE（Antigravity IDE、VS Code、Cursor、Zed、Xcode…）、终端（Ghostty、iTerm、Warp、Terminal…）与 Git GUI（Fork、Tower、Sublime Merge…），支持多编辑器列表，全界面零硬编码应用名。
+- 8 组原生 macOS 菜单栏、clean 静默式状态栏托盘（仅脏仓 > 0 时显示数字）与全局唤起快捷键（`⇧⌘G`）。
+- 持久化 Git 报错详情弹窗（`Details` + `Copy`）与自动消失（`3.5s`）成功提示。
 
-### 2.6 P2 — 桌面集成与外部兜底
-- 任意仓库/Worktree 一键交由外部工具处理：`lazygit`（新终端标签页）、Cursor、Fork、默认终端、Finder。
-- GUI 支持全局快捷键唤起（如 `Cmd+Shift+G`）和 macOS 菜单栏常驻图标（仅展示当前有改动的仓库数量）。
+## 3. 非功能性与性能基线
 
-## 3. 非功能性与性能红线
-
-| 指标 | 红线要求 | 实现保障 |
+| 指标 | 实测 / 红线标准 | 实现保障 |
 | :--- | :--- | :--- |
-| **冷启动时间** | `< 300ms`（TUI `< 100ms`） | 纯 Go + MyGo Native UI（Metal GPU 直绘，零 WebView 初始化） |
-| **空闲资源** | CPU `0%`，内存 `< 60MB`（GUI）/ `< 30MB`（TUI） | 严禁后台轮询，无浏览器进程，单二进制 ~7–12 MB |
-| **24 仓并发扫描** | `< 1.5s`（含 8 万文件大仓） | Go `errgroup` + 有界 Worker Pool（默认并发 12）+ `git status --porcelain=v2 --branch` |
-| **单仓切换延迟** | `< 50ms` | 进程内直调 Go 内存缓存，零 IPC 序列化开销 |
-| **Git 引擎兼容性** | 100% 兼容现代 Git 特性 | **严禁引入 `libgit2`**，全部通过 `os/exec` 调用系统 `git` 与 `git-lfs` |
-| **超大 Diff 防卡死** | 任何文件不得阻塞 UI | 后端流式读取并按字节/行数截断，UI 仅绘制可视区域行（窗口虚拟化） |
+| **冷启动与零轮询** | GUI 启动流畅、空闲 CPU `0%` | 纯 Go + Metal 原生渲染，`kqueue` 事件驱动，无 WebView / 无定时轮询 |
+| **二进制体积** | CLI `~19 MB` / 签名 GUI `~30 MB`（含 18 种 MIT Tree-sitter 语法） | `CGO_ENABLED=0` + 按语言子包精选裁剪，排除全部上游 copyleft 语法 |
+| **24 仓并发扫描** | `< 1.5s`（含 8 万文件大仓） | `errgroup` + 有界 Worker Pool + `git status --porcelain=v2 --branch` |
+| **仓库切换响应** | 热切换 `< 0.1ms`（16 槽缓存），冷切异步加载 | 进程内内存缓存 + 按代取消的后台请求 |
+| **Diff 渲染流畅度** | 60fps 零主线程阻塞 | `ui.List`/`ui.Table` 行列虚拟化、大文件两阶段渐进渲染、后台图片解码、250ms AST 熔断 |
+| **Git 引擎兼容性** | 100% 兼容现代 Git / Worktree / LFS | **严禁 `libgit2`**，全部经 `internal/core/gitexec` 调用系统 `git` / `git-lfs` |
 
 ## 4. 总体架构：逻辑与展示彻底解耦（全纯 Go）
 
-### 4.1 依赖方向规则（强制约束）
-- `cmd/grove-gui` (MyGo Native UI) 与 `cmd/grove` (Bubble Tea + CLI) 共同依赖 `internal/core/*`，底层统一调用系统 `git` / `git-lfs` CLI。
-- `internal/core` **严禁** `import` 任何 `mygo`、`bubbletea`、`lipgloss` 或窗口/终端相关包。
-- `cmd/grove-gui` 与 `cmd/grove` **严禁**直接拼装或调用 `git` 命令，所有能力必须经由 `internal/core` 提供的 Service 接口调用。
-- **MyGo Native UI 优先原则**：`cmd/grove-gui` 全部使用 `github.com/egoist/mygo/ui` 原生组件与 Metal GPU 渲染构建，**不引入 WebView / HTML / JS / Bun**。
+### 4.1 依赖方向规则（`internal/arch_test.go` 强制守卫）
+- `cmd/grove-gui`（MyGo Native UI）与 `cmd/grove`（Bubble Tea TUI + CLI）共同依赖 `internal/core/*`。
+- `internal/core/*` **严禁** `import` 任何 `mygo`、`bubbletea`、`lipgloss` 或窗口/终端包。
+- `cmd/*` **严禁**直接调用 `"git"` 或 `"git-lfs"`，所有 Git 能力必须经由 `internal/core/*` Service 调用。
+- 严禁引入 `libgit2`、`git2go`、WebView 或 cgo。
 
-### 4.2 推荐项目目录结构
+### 4.2 当前项目目录结构
 
-    grove/
-    ├── go.mod                        # module grove (Go 1.27+，锁定 github.com/egoist/mygo 版本)
-    ├── DESIGN.md                     # 本设计文档
-    ├── internal/
-    │   ├── config/
-    │   │   └── config.go             # 加载/保存 ~/.config/grove/config.toml
-    │   └── core/
-    │       ├── model/                # RepoSummary, WorktreeInfo, FileDiff, CommitItem, HealthReport, Event
-    │       ├── eventbus/bus.go       # 线程安全异步发布/订阅总线（无 UI 依赖）
-    │       ├── gitexec/              # 有界并发 git/git-lfs 执行器、PATH 注入、超时取消、输出解析器
-    │       ├── highlight/chroma.go   # 纯 Go 语法高亮 Token 化（GUI 与 TUI 共享）
-    │       ├── workspace/service.go  # 多仓发现、分组、并发扫描、批量 fetch/pull、外部打开
-    │       ├── worktree/service.go   # Worktree 列表、合并状态判断、新建与安全清理
-    │       ├── diff/service.go       # 文件变更、Diff 解析、Stage/Unstage/Discard/Commit/Push/MR URL
-    │       ├── history/service.go    # 分页提交日志、分支 vs 主干汇总 Diff
-    │       └── health/service.go     # 体检扫描、LFS prune、隐藏 refs 清理、提速配置与 GC
-    └── cmd/
-        ├── grove-gui/
-        │   ├── main.go               # MyGo Native App 入口、窗口/托盘/全局快捷键注册
-        │   ├── state.go              # GUI 内存状态树（接收 EventBus 更新并触发重绘）
-        │   ├── theme.go              # 浅色/深色系统主题色板与等宽字体配置
-        │   └── views/                # sidebar.go, changes.go, diffview.go(窗口虚拟化), health_modal.go
-        └── grove/
-            ├── main.go               # 无参数进 Bubble Tea TUI，带子命令（status/dirty/fetch/health/clean）走 CLI
-            ├── app.go                # Bubble Tea Model / Update / View 主状态机
-            ├── styles.go             # Lipgloss 配色与布局样式
-            └── views/                # 列表视图、Worktree 弹窗、Diff 预览窗格、健康度弹窗
+```text
+grove/
+├── go.mod                              # module grove (Go 1.27.4+, mygo, gotreesitter, chroma, bubbletea)
+├── Makefile                            # GRAMMAR_TAGS (18 MIT grammars), build, test, bench, app (codesign)
+├── assets/icon/                        # Grove.svg & 10-slot Grove.icns (Variant D Vibrant Teal Twin-Pine)
+├── docs/images/                        # Dark & Light showcase screenshots for README
+├── internal/
+│   ├── arch_test.go                    # 架构边界与依赖方向自动化测试
+│   ├── config/config.go                # ~/.config/grove/config.toml 加载、校验与原子保存
+│   └── core/
+│       ├── model/                      # RepoSummary, WorktreeInfo, FileDiff, StructuralDiff, ImageDiff, TableDiff, Event
+│       ├── eventbus/                   # 线程安全异步发布/订阅总线
+│       ├── gitexec/                    # 有界并发 git/git-lfs 执行器、PATH 兜底、超时取消、Porcelain v2 解析
+│       ├── highlight/                  # gotreesitter 18 MIT 全文高亮 + AST 结构分析 + chroma/v2 回退
+│       ├── workspace/                  # 多仓发现、分组排序、并发扫描、批量 fetch/pull、kqueue 监听、macOS 应用发现与外部打开
+│       ├── worktree/                   # Worktree 列表、合并探测、新建与安全清理
+│       ├── branch/                     # 分支/标签 CRUD、上游同步、快进、Merge/Rebase/Cherry-pick/Revert、冲突续行/中止
+│       ├── diff/                       # 文本/词级/AST 结构/JSON-YAML-TOML 语义/图片/XLSX-CSV-Mova 表格 Diff、目录级 Stage/Discard、Commit/Push/MR
+│       ├── history/                    # 分页提交图（过滤隐藏 refs）、SHA 搜索、提交文件与区间对比
+│       ├── stash/                      # Stash 列表、预览 Diff、Apply/Pop/Drop/Create
+│       ├── gitflow/                    # 纯 Go Git Flow 配置与 Feature/Release/Hotfix 生命周期
+│       ├── lfs/                        # git-lfs 状态、指针解析、单文件 Pull、Track/Untrack、Locks 与 Prune
+│       └── health/                     # .git/LFS 体检、允许列表隐藏 Refs 清理、大仓提速配置与 GC
+└── cmd/
+    ├── grove-gui/
+    │   ├── main.go                     # MyGo 窗口、8 组 macOS 菜单栏、状态栏托盘、全局快捷键、NSOpenPanel 绑定
+    │   ├── state.go, *_state.go        # Controller 状态树、异步两阶段 Diff、热缓存、设置持久化与错误格式化
+    │   ├── worktree_cache.go           # 16 槽仓库/Worktree 切换热缓存
+    │   ├── theme/theme.go              # Grove 2.0 Quiet Precision Light/Dark 调色板与动态字号缩放
+    │   └── views/                      # 3 栏工作台、Fork 式 Changes、富媒体/语义 Diff、980×700 设置页、首次启动引导、全矢量图标
+    └── grove/
+        ├── main.go, cli.go             # Bubble Tea TUI 入口 + status/dirty/fetch/health/clean CLI 子命令
+        ├── app.go, stage.go, views.go  # 3 档响应式键盘驾驶舱状态机与视图
+        ├── dialogs.go, styles.go       # Lipgloss 圆角弹窗与自适应 TrueColor/ANSI 样式
+```
 
 ## 5. 共享配置（`~/.config/grove/config.toml`）
 
-    roots = ["/Users/hcm-b0677/Documents/work"]
-    max_scan_depth = 4
-    skip_dirs = ["node_modules", "Library", "Temp", "Build", "Builds", "vendor", "dist", "target", ".scratch"]
-    scan_concurrency = 12
-    fetch_concurrency = 8
+```toml
+roots = ["~/Documents/work"]
+max_scan_depth = 4
+skip_dirs = ["node_modules", "Library", "Temp", "Build", "Builds", "vendor", "dist", "target", ".scratch"]
+scan_concurrency = 12
+fetch_concurrency = 8
+worktree_template = "{repo}-{branch}"
 
-    [diff]
-    max_file_bytes = 524288
-    max_file_lines = 5000
+[ui]
+font_size = 12                  # 10–18
+mono_font_size = 12             # 10–20
+appearance = "system"           # system, light, dark
+history_sort = "date"           # date, topo
+diff_mode = "side_by_side"      # side_by_side, unified
+ignore_whitespace = false
+ignore_comments = false
+hide_formatting = false
+pull_strategy = "rebase"        # rebase, ff_only, merge
+file_tree_mode = true
+show_workspace_tree = true
+show_repo_nav = true
+workspace_width = 300
+repo_nav_width = 245
+changes_width = 260
+changes_unstaged_pct = 52       # 20–80
+commit_files_width = 260
+history_top_pct = 52
 
-    [health]
-    warn_git_mb = 2048
-    warn_lfs_mb = 1024
-    fsmonitor_min_files = 10000
-    cleanable_ref_prefixes = ["refs/t3/", "refs/jj/", "refs/codex/", "refs/codex-backup/"]
-    protected_ref_prefixes = ["refs/heads/", "refs/remotes/", "refs/tags/", "refs/stash", "refs/orca/", "refs/archive/"]
+[diff]
+max_file_bytes = 524288
+max_file_lines = 5000
 
-    [external]
-    editor = "Cursor"
-    git_gui = "Fork"
-    terminal = "Terminal"
+[health]
+warn_git_mb = 2048
+warn_lfs_mb = 1024
+fsmonitor_min_files = 10000
+cleanable_ref_prefixes = ["refs/t3/", "refs/jj/", "refs/codex/", "refs/codex-backup/"]
+protected_ref_prefixes = ["refs/heads/", "refs/remotes/", "refs/tags/", "refs/stash", "refs/orca/", "refs/archive/"]
 
-    [groups]
-    order = ["pineapple", "miwu", "common", "other"]
-    hidden_repos = []
+[external]
+editor = "Antigravity IDE"
+extra_editors = ["Visual Studio Code"]
+git_gui = "Fork"
+terminal = "Ghostty"
+
+[groups]
+order = ["pineapple", "miwu", "common", "other"]
+hidden_repos = []
+```
 
 ## 6. 核心 Service 接口契约
 
-所有方法均接受 `context.Context`，返回 `(T, error)`，GUI 与 TUI 均在进程内直接调用：
-- **WorkspaceService**：`ScanAll`、`RefreshRepo`、`BatchFetch`、`BatchPullFF`、`OpenExternal`
-- **WorktreeService**：`List`、`Create`、`SafeRemove`（默认拒绝删除 dirty worktree，删除后自动 `prune`）
-- **DiffService**：`ListChanges`、`GetFileDiff`、`GetBranchDiff`、`StageFiles`、`UnstageFiles`、`StageHunk`、`DiscardFiles`、`Commit`、`Push`、`BuildMRURL`
-- **HistoryService**：`ListCommits(skip, limit, query)`、`GetCommitFiles`、`GetCommitFileDiff`
-- **HealthService**：`CheckAll`、`CheckRepo`、`RunMaintenance`
+所有核心方法接受 `context.Context` 并返回 `(T, error)`，进程内直调：
+- **WorkspaceService**：`ScanAll`、`RefreshRepo`、`BatchFetch`、`BatchPullFF`、`OpenExternal`、`OpenExternalApp`、`DiscoverInstalledApps`、`Watcher`
+- **WorktreeService**：`List`、`Create`、`SafeRemove`
+- **BranchService**：`List`、`Create`、`Delete`、`Checkout`、`FastForwardBranchTo`、`Pull`、`Merge`、`Rebase`、`ContinueOperation`、`AbortOperation`、`ListTags`、`CreateTag`、`DeleteTag`、`PushTag`、`PushAllTags`
+- **DiffService**：`ListChanges`、`GetFileDiff`、`GetBranchDiff`、`GetBranchFileDiff`、`GetRangeDiff`、`GetRangeFileDiff`、`StageFiles`、`UnstageFiles`、`StageHunk`、`DiscardFiles`（含空未跟踪目录 `os.Root` + `AT_REMOVEDIR` 安全清理）、`Commit`、`Push`、`BuildMRURL`
+- **HistoryService**：`ListCommits`、`GetCommitFiles`、`GetCommitFileDiff`
+- **StashService**：`List`、`Create`、`GetFiles`、`GetFileDiff`、`Apply`、`Pop`、`Drop`
+- **GitFlowService / LFSService / HealthService**：Git Flow 全生命周期、Git LFS 指针/锁/清理、健康体检与保养
 
-## 7. 双端展示层设计
-
-### 7.1 GUI（MyGo Native UI — 纯 Go + Metal GPU 渲染）
-- **左栏（~280px）**：搜索框 + 过滤芯片（全部 / 有改动 / 多 Worktree / 告警）+ 批量 Fetch + 可折叠分组仓库与 Worktree 树。
-- **中栏（~260px）**：Tab 切换（变更 / 分支对比 / 历史）+ Staged/Unstaged 文件树 + 底部紧凑 Commit / Push / 提 MR 栏。
-- **右栏（主区）**：可视区域窗口虚拟化 Diff 查看器（每帧只绘可见的 ~60–100 行，直接消费 `chroma` 着色 Token，支持 Unified / Side-by-Side 切换与 Hunk 级 Stage/Unstage）+ 外部打开按钮与健康度指示灯。
-- **线程安全约定**：耗时 Git 操作全放后台 goroutine，通过 `EventBus` 更新 `state.go` 并触发重绘，严禁在 `view(c *ui.Context)` 内做阻塞 I/O。
-
-### 7.2 TUI + CLI（Bubble Tea + Lipgloss）
-- 命令：`grove [group]`（全屏 TUI）、`grove status [group]`、`grove dirty [group]`、`grove fetch [group]`、`grove health [group]`、`grove clean [--dry-run] [--full-gc] [--clean-agent-refs]`。
-- 快捷键：`j/k` 移动、`Enter` 进 `lazygit`、`Space` 展开 Worktree、`w` Worktree 清理、`f` Fork、`o` Cursor、`d` 仅看改动、`/` 搜索、`F` 单仓 fetch、`r` 刷新、`H` 健康度保养、`1/2/3/0` 切分组、`q` 退出。
+## 7. 双端展示层概要
+- **GUI（`cmd/grove-gui`，详参见 `DESIGN_VISUAL.md` §14）**：Grove 2.0 *"Quiet Precision"* 3 栏布局（`Workspace Tree` × `Repo Navigator` × `Main Stage`）、44px 三栏通顶标题栏、Fork 式 `Local Changes`、富媒体与语义 Diff 画布、`980×700` 响应式设置页与首次启动目录引导。
+- **TUI + CLI（`cmd/grove`，详参见 `DESIGN_TUI.md`）**：3 档响应式圆角键盘驾驶舱（Wide ≥132 / Medium 96–131 / Narrow <96）+ `status / dirty / fetch / health / clean` 脚本友好 CLI。
 
 ## 8. 安全护栏与测试策略
-1. **隐藏 Refs 清理双保险**：仅删除匹配 `cleanable_ref_prefixes` 且不在 `protected_ref_prefixes` 中的引用；`refs/orca/*`、`refs/archive/*`、`refs/heads/*`、`refs/remotes/*`、`refs/tags/*`、`refs/stash` 在代码层硬编码保护。
-2. **Worktree 安全删除**：默认校验 `git status --porcelain` 为空，非空返回 `ErrWorktreeDirty`。
-3. **环境变量兜底**：`gitexec` 自动补全 `PATH`（含 `/opt/homebrew/bin`），确保 Finder 启动 `Grove.app` 时可正常调用 `git-lfs` 与 `lazygit`。
-4. **测试**：用 `t.TempDir()` 构造真实临时 Git 仓库覆盖解析器、安全护栏、大 Diff 截断与着色管线，并提供 24 仓只读扫描 `go test -bench`。
-
-## 9. Orca 多 Agent 并行开发拆分计划
-
-| 阶段 | 任务 ID | 目标模块与文件边界 | 验收标准 | 可并行 |
-| :--- | :--- | :--- | :--- | :--- |
-| **M1 底座** | `T1-scaffold` | `go.mod`, `internal/config/`, `internal/core/model/`, `internal/core/eventbus/`, `internal/core/gitexec/` | 编译通过，配置加载与 `gitexec` 并发执行器单测全绿 | 串行起点 |
-| **M2 核心引擎** | `T2-workspace-wt` | `internal/core/workspace/`, `internal/core/worktree/` | 多仓发现、分组、并发扫描、批量 fetch、Worktree 列表与安全清理 + 单测 | 与 T3、T4 并行 |
-| **M2 核心引擎** | `T3-diff-history` | `internal/core/diff/`, `internal/core/history/`, `internal/core/highlight/` | Diff 解析、`chroma` 着色、大文件保护、Stage/Commit/Push、MR URL、分页 Log + 单测 | 与 T2、T4 并行 |
-| **M2 核心引擎** | `T4-health` | `internal/core/health/` | `.git`/LFS 体积体检、隐藏 refs 白名单清理、一键提速与 GC + 安全单测 | 与 T2、T3 并行 |
-| **M3 双端展示** | `T5-tui-cli` | `cmd/grove/` | Bubble Tea 多仓 TUI + `status`/`dirty`/`fetch`/`health`/`clean` CLI | 与 T6 并行 |
-| **M3 双端展示** | `T6-gui-mygo` | `cmd/grove-gui/` | MyGo Native UI 三栏原生界面（含虚拟化 Diff 与健康度弹窗）并成功打包 `Grove.app` | 与 T5 并行 |
-| **M4 收尾** | `T7-polish` | 全局快捷键、菜单栏角标、24 仓性能基准验证与 README | 冷启动 `< 300ms`，24 仓扫描 `< 1.5s`，空闲 CPU `0%`，内存 `< 60MB` | 合并后收尾 |
+1. **隐藏 Refs 双重保护**：仅删除匹配 `cleanable_ref_prefixes` 且不在受保护集合中的引用；`refs/heads/*`、`refs/remotes/*`、`refs/tags/*`、`refs/stash`、`refs/orca/*`、`refs/archive/*` 代码层硬编码保护。
+2. **破坏性操作防护**：Worktree 拒绝删主仓、dirty worktree 强制二次确认；目录 Discard 经 `os.Root` 防越界并仅删空父目录；`⌫ / Del` 快捷键严格校验文本焦点、弹窗与阻塞态并全路由确认框。
+3. **解析与内存安全**：图片上限 `16 MiB`、XLSX 防 Zip Bomb 解压限额、AST 解析 `500 KiB / 10k 行 / 250ms / 64 MiB` 熔断、外部打开严格拒绝空值或 `-` 开头参数注入。
+4. **全链路自动化测试**：`CGO_ENABLED=0 go vet ./...`、双构建模式（Chroma 兜底 + 18 MIT `gotreesitter`）全量 `-race` 套件、`internal/arch_test.go`、真实临时 Git 仓集成测试、多分辨率/深浅色/多字号无头 GUI 布局矩阵测试，以及 `codesign --verify --deep --strict dist/Grove.app`。

@@ -1,114 +1,213 @@
-<p align="center"><img src="assets/icon/Grove.svg" width="96" alt="Grove icon" /></p>
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
+  <img src="assets/icon/Grove.svg" width="96" height="96" alt="Grove Icon" />
+</p>
+
 <h1 align="center">Grove</h1>
-<p align="center">Pure-Go, zero-WebView, zero-cgo multi-repo Git &amp; worktree control plane for macOS GUI, TUI, and CLI.</p>
 
-- **Native Mac app** rendered with MyGo and Metal.
-- **Three-column terminal cockpit** and a scriptable CLI in one binary.
-- **Event-driven refresh** via macOS `kqueue` on Git metadata, with zero idle polling.
-- **Shared Go core** in `internal/core`, independent of either UI.
+<p align="center">
+  <strong>Pure-Go, zero-WebView, zero-cgo multi-repo Git &amp; worktree control plane for macOS GUI, TUI, and CLI.</strong>
+</p>
 
-## Quick start
+<p align="center">
+  <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat-square&amp;logo=go&amp;logoColor=white" alt="Go 1.27+" />
+  <img src="https://img.shields.io/badge/macOS-Metal%20Native-14B8A6?style=flat-square&amp;logo=apple&amp;logoColor=white" alt="macOS Metal Native" />
+  <img src="https://img.shields.io/badge/CGO__ENABLED-0-0D9488?style=flat-square" alt="Zero cgo" />
+  <img src="https://img.shields.io/badge/Tree--sitter-18%20MIT%20Grammars-0F766E?style=flat-square" alt="18 MIT Tree-sitter Grammars" />
+  <img src="https://img.shields.io/badge/UI-GUI%20%2B%20TUI%20%2B%20CLI-334155?style=flat-square" alt="GUI + TUI + CLI" />
+</p>
 
-Use macOS with Go 1.27.4 or newer and Git. Install `git-lfs` for LFS operations and `lazygit` for the terminal handoff.
+<p align="center">
+  <a href="#why-grove">Why Grove?</a> ·
+  <a href="#visual-tour">Visual Tour</a> ·
+  <a href="#highlights">Highlights</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#reference">Reference</a>
+</p>
+
+---
+
+## Why Grove?
+
+Modern AI-assisted development changes how local Git workspaces look: **20+ active repositories**, **multi-GB asset and config repos**, and **concurrent agent worktrees** spun up across feature branches.
+
+Traditional single-repo Git GUIs were built around manual tab-switching, constant background polling, and plain-text-only diffs. Grove is built from the ground up as a **calm, high-density multi-repo instrument**:
+
+- **Zero WebView, zero cgo, zero idle polling** — Native macOS Metal GUI ([MyGo](https://github.com/egoist/mygo)) plus a Bubble Tea TUI and scriptable CLI sharing one pure-Go core (`internal/core`).
+- **Event-driven macOS `kqueue` sync** — Watches `.git` metadata directly, filters noisy agent checkpoint refs (`refs/orca/*`), and refreshes only touched repos.
+- **Built-in rich & semantic diff engine** — No external tools to install. Ships with **18 MIT Tree-sitter grammars**, async AST structural diff (formatting noise, comments, moved blocks), JSON/YAML/TOML key-path diff, native Metal image diff, and pure-Go XLSX/CSV/Mova table diff.
+
+---
+
+## Visual Tour
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/workspace-light.png" />
+  <img src="docs/images/workspace-dark.png" alt="Grove 2.0 three-column macOS workspace in Dark and Light mode" width="1440" />
+</picture>
+
+<p align="center">
+  <em>Three-column Workspace Tree × Repo Navigator × Main Stage · 8-color commit graph · 44px split titlebars · Quiet Precision palette</em><br />
+  <a href="docs/images/workspace-dark.png">Dark mode</a> · <a href="docs/images/workspace-light.png">Light mode</a>
+</p>
+
+<table>
+  <tr>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/images/settings-light.png" />
+        <img src="docs/images/settings-dark.png" alt="Grove 2.0 Settings Appearance" />
+      </picture>
+      <p align="center"><strong>Redesigned Settings</strong> — Visual theme cards, live typography scale, and instant diff preview.</p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/tools-dark.png" alt="Installed macOS apps and diff controls" />
+      <p align="center"><strong>Configurable Open In</strong> — Auto-detected macOS IDEs, terminals, and Git GUIs with multi-editor menus.</p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/images/onboarding-dark.png" alt="First-launch Choose Workspace onboarding" width="760" />
+      <p align="center"><strong>First-Launch Onboarding</strong> — Native macOS <code>NSOpenPanel</code> folder picker when no workspace roots are configured yet.</p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Highlights
+
+### 1. Multi-Repo Fleet & First-Class Worktrees
+- **Grouped Workspace Tree** — Discovers repositories recursively, groups by top-level folder, supports drag-to-reorder groups, and filters by `All`, `Dirty`, `WT`, or `Health`.
+- **Worktree Lifecycle** — Expands linked worktrees directly under each repo with merged/prunable badges, a 16-slot warm switch cache, custom path templates, and safe removal that blocks dirty worktrees unless explicitly forced.
+- **Cancellable Fleet Sync** — Workspace-wide `Fetch All` (`⌥⇧⌘F`) and `Pull All FF` (`⌥⇧⌘P`) with live titlebar progress, one-click `Stop`, and a `BatchReportModal` to jump straight to failed or skipped repos.
+
+### 2. Pure-Go Rich & Semantic Diff Engine (Zero External Dependencies)
+Every diff runs asynchronously off the UI thread with `ctx` cancellation; large files use a **two-phase progressive pipeline** so raw text opens instantly while AST highlighting and structural analysis stream in without shifting scroll position.
+
+| Diff Capability | What's Built In |
+| :--- | :--- |
+| **Full-Document Tree-sitter Highlighting** | 18 MIT-licensed `gotreesitter` grammars (`go`, `ts`, `tsx`, `js`, `c_sharp`, `lua`, `python`, `rust`, `c`, `cpp`, `json`, `yaml`, `toml`, `html`, `css`, `proto`, `sql`, `bash`) with automatic Chroma fallback and intra-line word diff (`AddedWordBg` / `RemovedWordBg`). |
+| **AST Structural & Moved-Block Diff** | Detects `Formatting only` and `Comments only` changes (`Fmt` / `Cmt` filters), enriches hunk scope headers, and detects moved top-level functions/classes (pure move or modified during move) with inline **Compare with original** previews. |
+| **JSON / YAML / TOML Semantic Diff** | Toggle `Text \| Semantic` to ignore key order and formatting noise and inspect canonical key-path deltas (`ui.font_size: 12 → 15`). |
+| **Native Metal Image Diff** | Off-thread decoding for `.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.svg` with checkerboard alpha backdrop, **Side-by-Side**, **Onion Skin** opacity slider, and pure-Go **Pixel Diff** heatmap. |
+| **Pure-Go XLSX / CSV / Mova Table Diff** | Zero-dependency `.xlsx` / `.csv` / `.tsv` engine with zip-bomb caps, automatic **Standard / Mova 4-row / Vertical / Headerless** detection, auto & composite primary keys, moved-row tracking, sheet switcher, `Changed Only`, `Table \| Raw Text`, and interactive `Format` / `Key` pickers. |
+| **Reading Ergonomics** | `Unified \| Side-by-Side` (`⌘D`), `Ignore Whitespace` (`-w`), `↑/↓` hunk navigation, `+20` / `Expand all` unchanged-region expanders, and a `10px` right-edge red/green/teal overview minimap rail. |
+
+### 3. Fork-Style Git Workflow & Safety Guardrails
+- **All Commits & Compare `A ↔ B`** — Scoped to `--branches --remotes --tags HEAD` (hiding internal agent refs), 8-color commit graph, SHA/message search (`⌘F`), double-click checkout (`Stash & Switch` / `Jump to Worktree`), drag-to-merge/rebase, and `⇧` / `⌘`-click range comparison.
+- **Local Changes** — Full-height `Unstaged` / `Staged` vertical split, folder-level `Stage` / `Unstage` / confirmed `Discard` (with safe `os.Root` empty-directory pruning), hunk staging, and contextual `⌫ / Del` confirmed deletion across files, branches, tags, stashes, and linked worktrees.
+- **Git Flow, Git LFS & Health Maintenance** — Pure-Go Git Flow (`Feature` / `Release` / `Hotfix`), LFS status, pointer cards, locks, and repo health maintenance (`.git`/LFS size, prunable worktrees, allowlisted agent-ref cleanup with hardcoded protection for `refs/heads/*`, `refs/remotes/*`, `refs/tags/*`, `refs/stash`, `refs/orca/*`, and `refs/archive/*`).
+
+### 4. Keyboard-Native TUI & Scriptable CLI
+Run `bin/grove` for a 3-tier responsive Bubble Tea cockpit (`Wide ≥132`, `Medium 96–131`, `Narrow <96`) or use subcommands (`status`, `dirty`, `fetch`, `health`, `clean`) directly in terminal workflows and scripts.
+
+---
+
+## Quick Start
+
+**Requirements:** macOS (Apple Silicon recommended), Go `1.27.4+`, and system `git` (optional: `git-lfs` for LFS repos, `lazygit` for terminal handoff).
 
 ```sh
-make build             # bin/grove and bin/grove-gui
-make app               # dist/Grove.app, ad-hoc signed
-open dist/Grove.app    # macOS GUI
-bin/grove              # terminal cockpit
+make build             # Build bin/grove (TUI/CLI) and bin/grove-gui (MIT Tree-sitter subset)
+make app               # Package and ad-hoc sign dist/Grove.app
+open dist/Grove.app    # Launch macOS GUI (prompts to choose workspace folders on first run)
+bin/grove              # Launch terminal cockpit
 ```
 
-To install the app, move `dist/Grove.app` to `/Applications/Grove.app` in Finder. The CLI and TUI run from `bin/grove`.
+To install permanently, drag `dist/Grove.app` into `/Applications`.
 
-## macOS GUI
+---
 
-### Workspace Rail × Fork Canvas
+## Architecture
 
-| Column | What you can do |
-| --- | --- |
-| Workspace tree | Browse grouped repositories and linked worktrees, and drag group headers to reorder them. The new order is saved automatically. |
-| Repo Navigator | Open Local Changes or All Commits, browse Branches with upstream counts (`↑N` and `↓N`), and inspect Remotes, Tags, and Stashes. |
-| Main Stage | Follow the eight-color commit graph, review syntax-highlighted side-by-side or unified diffs, compare `A ↔ B`, and inspect Stash Preview. |
+```mermaid
+flowchart LR
+    GUI["cmd/grove-gui\nMyGo Native Metal UI\nMenu Bar · Tray · NSOpenPanel"]
+    TUI["cmd/grove\nBubble Tea TUI + CLI\n3-Tier Responsive Cockpit"]
 
-Double-click branches or commits to check them out. Branch switches can offer **Stash & Switch** for local changes or **Jump to Worktree** when the branch is already checked out elsewhere. Drag a branch onto another for merge, rebase, or fast-forward where applicable. Use Shift- or Command-click to select two commits or two refs for comparison.
+    subgraph CORE["internal/core (100% UI-Independent Pure Go · CGO_ENABLED=0)"]
+        WS["workspace\nScan · Batch · kqueue · Apps"]
+        WT["worktree & branch\nWorktrees · Refs · Merge/Rebase"]
+        DIFF["diff & highlight\n18 MIT gotreesitter · AST · Image · XLSX"]
+        HIST["history · stash · gitflow · lfs · health"]
+        EXEC["gitexec & eventbus\nBounded System git / git-lfs Runner"]
+    end
 
-- **Changes and history.** Stage files or hunks, commit or amend, and search commits by message or SHA prefix.
-- **Git Flow and LFS.** Configure Git Flow and start or finish branches through the Go core using system Git. Inspect LFS status and pointer cards, track or untrack patterns, pull or prune objects, and manage locks with `git-lfs`.
-- **Workspace tools.** Inspect repository health, preview and run maintenance, and create, switch to, or remove linked worktrees. External Git metadata changes refresh affected repositories in the background. Window focus also syncs silently.
-- **Settings.** Switch between System, Light, and Dark, scale UI and code fonts live, and persist preferences and layout in the two-pane Settings sheet.
+    GUI --> CORE
+    TUI --> CORE
+    WS --> EXEC
+    WT --> EXEC
+    DIFF --> EXEC
+    HIST --> EXEC
+```
 
-### GUI shortcuts
+- **Strict layer isolation (`internal/arch_test.go`)**: `internal/core/*` never imports UI frameworks; `cmd/*` never executes `git` or `git-lfs` directly; `libgit2` is intentionally excluded in favor of bounded system Git execution.
+- **Clean licensing**: `Makefile` builds with explicit per-language MIT `gotreesitter` tags (`gotreesitter_no_copyleft`), excluding all upstream copyleft grammars.
+
+---
+
+## Reference
+
+<details>
+<summary><strong>GUI Keyboard Shortcuts</strong></summary>
 
 | Shortcut | Action |
-| --- | --- |
+| :--- | :--- |
 | `⌘1` / `⌘2` | Toggle Workspace Tree / Repo Navigator |
 | `⇧⌘L` / `⇧⌘H` | Local Changes / All Commits |
-| `⌘K` / `⌘B` / `⌘F` | Search repositories / filter branches and tags / search commit messages or SHA |
-| `⌘D` / `Esc` | Toggle side-by-side diff / close a sheet or Compare |
-| `⇧⌘F` / `⇧⌘P` / `⌘P` | Fetch / pull with the configured mode (default Rebase) / push |
-| `⌥⇧⌘F` / `⌥⇧⌘P` | Fetch all repositories / fast-forward-only pull across all repositories |
-| `⇧⌘S` / `⌘↩` | Stash changes / commit or amend from Local Changes |
-| `⇧⌘A` / `⇧⌘U` | Stage all / unstage all in Local Changes |
-| `⌘R` / `⇧⌘R` | Refresh all / refresh selected repository |
-| `⌘N` / `⌘T` | New branch / new tag |
-| `⇧⌘E` / `⇧⌘O` / `⇧⌘M` | Health Inspection / open editor / create MR or PR |
-| `⌘=` or `⇧⌘=` / `⌘-` / `⌘0` | Increase / decrease / reset font sizes |
-| `⌘,` / `⌘/` | Settings / Keyboard Shortcuts |
-| `⇧⌘G` | Show or hide Grove globally |
+| `⌘K` / `⌘B` / `⌘F` | Search repositories / filter refs / search commits or SHA |
+| `⌘D` / `Esc` | Toggle Side-by-Side diff / close modal, filter, or Compare |
+| `⇧⌘F` / `⇧⌘P` / `⌘P` | Fetch / Pull (default Rebase) / Push |
+| `⌥⇧⌘F` / `⌥⇧⌘P` | Fetch All / Pull All (Fast-Forward Only) |
+| `⇧⌘S` / `⌘↩` | Stash changes / Commit or Amend |
+| `⇧⌘A` / `⇧⌘U` | Stage All / Unstage All |
+| `⌫ / Del` | Confirmed discard file or delete selected branch / tag / stash / worktree |
+| `⌘R` / `⇧⌘R` | Refresh All / Refresh active repository |
+| `⌘N` / `⌘T` | New branch / New tag |
+| `⇧⌘O` / `⇧⌘M` / `⇧⌘E` | Open in default editor / Create MR or PR / Health Inspection |
+| `⌘=` / `⌘-` / `⌘0` | Increase / decrease / reset UI & code font sizes |
+| `⌘,` / `⌘/` / `⇧⌘G` | Settings / Keyboard Shortcuts / Global show or hide Grove |
 
-Change the single-repository pull mode under **Settings → Appearance → Default Pull Mode**. Batch pull stays fast-forward only so background repositories are never left mid-rebase.
+</details>
 
-## Terminal cockpit and CLI
+<details>
+<summary><strong>CLI Commands &amp; TUI Keymap</strong></summary>
 
-| Terminal width | Layout |
-| --- | --- |
-| Wide, ≥132 columns | Workspaces, Repo Refs, and Main Stage |
-| Medium, 96–131 columns | One navigation rail plus Main Stage |
-| Narrow, <96 columns | One focused pane |
-
-Main Stage contains the commit graph, file list, and diff. Local Changes and Stash Preview use the same file inspector.
-
-### CLI commands
-
+#### CLI Subcommands
 | Command | Action |
-| --- | --- |
-| `bin/grove [group]` | Open the cockpit, optionally scoped to a group |
+| :--- | :--- |
+| `bin/grove [group]` | Open the Bubble Tea terminal cockpit |
 | `bin/grove status [group]` | Show repository status, upstream counts, and worktrees |
-| `bin/grove dirty [group]` | Show repositories with changes or upstream divergence |
+| `bin/grove dirty [group]` | Show repositories with local changes or upstream divergence |
 | `bin/grove fetch [group]` | Fetch and prune stale remote-tracking refs |
-| `bin/grove health [group]` | Inspect storage, worktrees, refs, and Git configuration |
-| `bin/grove clean [options] [group]` | Run maintenance. Add `--dry-run` to preview it |
-| `bin/grove --help` or `bin/grove -h` | Show usage and options |
+| `bin/grove health [group]` | Inspect `.git`/LFS storage, worktrees, refs, and Git perf config |
+| `bin/grove clean [options] [group]` | Run maintenance (`--dry-run`, `--prune-lfs`, `--prune-worktrees`, `--perf-config`, `--clean-agent-refs`, `--full-gc`) |
 
-Use `--config <path>` to load a different configuration. By default, `clean` prunes stale worktree registrations and local LFS objects, packs refs, writes the commit graph, enables Git performance settings, and runs automatic GC. Supply `--prune-lfs`, `--prune-worktrees`, or `--perf-config` to select only those steps. Add `--clean-agent-refs` for allowlisted ref cleanup or `--full-gc` for GC with immediate pruning.
+#### TUI Keymap
+| Keys | Scope | Action |
+| :--- | :--- | :--- |
+| `1` / `2` / `3` / `Tab` | Cockpit | Focus Workspaces / Repo Refs / Main Stage / cycle subpanes |
+| `[` / `]` / `z` | Cockpit | Toggle rails / zoom focused pane full-screen |
+| `g` / `0` / `/` / `Esc` | Cockpit | Cycle groups / show all / search / dismiss |
+| `j` / `k` / `Space` / `Enter` | Lists | Move / expand or stage / open or activate |
+| `d` / `W` / `w` | Workspaces | Dirty-only / multi-worktree filter / Worktree manager |
+| `v` / `X` / `V` | Stage | Compare `A ↔ B` / swap compare or Reset / toggle Split Diff or Revert |
+| `a` / `u` / `c` / `s` / `S` | Changes | Stage all / unstage all / Commit / stash file or sort / Stash dialog |
+| `F` / `P` / `p` | Repo | Fetch / Pull strategy picker / Push (or Pop in Stash Preview) |
+| `o` / `f` / `E` | Repo | Open configured Editor / Git GUI / `lazygit` |
+| `G` / `L` / `H` / `r` / `R` | Repo | Git Flow / Git LFS / Health / Refresh repo / Rescan workspace |
 
-### TUI keymap
+</details>
 
-| Keys | Where | Action |
-| --- | --- | --- |
-| `1` / `2` / `3` | Cockpit | Focus Workspaces / Repo Refs / Main Stage |
-| `Tab` / `Shift+Tab` | Cockpit | Cycle panes or, within Main Stage, cycle its subpanes |
-| `[` / `]` / `z` | Cockpit | Toggle the respective rail when wide, switch or hide it when medium, or focus it when narrow. `z` zooms the focused pane |
-| `g` / `0` | Cockpit | Cycle workspace groups / show all groups |
-| `j` / `k`, `↑` / `↓` | Lists and diff | Move or scroll |
-| `/` / `Esc` | Cockpit | Search in context / dismiss a dialog or clear the active mode or search |
-| `Space` / `Enter` | Workspaces and Repo Refs | Expand groups, repositories, or ref sections / open the selected repository, worktree, view, or ref |
-| `d` / `W` / `w` | Workspaces | Toggle dirty-only / multiple-worktree filter / open worktree manager |
-| `v` / `X` | Repo Refs or commit graph | Mark revision A or B with `v`. In the graph, `X` swaps an active comparison or opens Reset |
-| `V` | File list or diff | Toggle side-by-side and unified diff. In the commit graph, `V` opens Revert |
-| `Space` / `a` / `u` / `c` | Local Changes | Stage or unstage the focused file or hunk / stage all / unstage all from the file list / open Commit or Amend |
-| `s` / `S` | Contextual | `s` stashes the selected changed file or toggles date/topology sort in the graph. `S` opens the stash dialog for all changes |
-| `u` / `U` | Repo Refs | Push the selected tag / push all tags from a tag or the Tags section |
-| `Enter` / `w` | Diff | Load a collapsed text diff or pull the displayed LFS file / toggle raw LFS pointer |
-| `F` / `P` / `p` | Active repository | Fetch / open pull strategies / push. In Stash Preview, `p` pops the stash |
-| `f` / `o` / `E` | Active repository | Open configured Git GUI / editor / lazygit |
-| `G` / `L` / `H` | Active repository | Git Flow / Git LFS / Health & Maintenance |
-| `r` / `R` | Cockpit | Refresh selected repository / rescan the workspace |
-| `?` / `q` | Cockpit | Help / quit |
-
-## Configuration
-
-Edit `~/.config/grove/config.toml` to set your roots and preferences. Repositories are grouped by the first directory below a root. Repositories directly under a root go in `other`. The example includes every supported key.
+<details>
+<summary><strong>Configuration (<code>~/.config/grove/config.toml</code>)</strong></summary>
 
 ```toml
 roots = ["~/Documents/work"]
@@ -116,21 +215,25 @@ max_scan_depth = 4
 skip_dirs = ["node_modules", "Library", "Temp", "Build", "Builds", "vendor", "dist", "target", ".scratch"]
 scan_concurrency = 12
 fetch_concurrency = 8
-worktree_template = "{repo}-{branch}" # Relative to the repository's parent directory
+worktree_template = "{repo}-{branch}"
 
 [ui]
 font_size = 12                  # 10–18
 mono_font_size = 12             # 10–20
 appearance = "system"           # system, light, dark
 history_sort = "date"           # date, topo
-diff_mode = "side_by_side"       # side_by_side, unified
-pull_strategy = "rebase"         # rebase, ff_only, merge
+diff_mode = "side_by_side"      # side_by_side, unified
+ignore_whitespace = false
+ignore_comments = false
+hide_formatting = false
+pull_strategy = "rebase"        # rebase, ff_only, merge
 file_tree_mode = true
 show_workspace_tree = true
 show_repo_nav = true
 workspace_width = 300
 repo_nav_width = 245
 changes_width = 260
+changes_unstaged_pct = 52       # 20–80
 commit_files_width = 260
 history_top_pct = 52
 
@@ -146,31 +249,32 @@ cleanable_ref_prefixes = ["refs/t3/", "refs/jj/", "refs/codex/", "refs/codex-bac
 protected_ref_prefixes = ["refs/heads/", "refs/remotes/", "refs/tags/", "refs/stash", "refs/orca/", "refs/archive/"]
 
 [external]
-editor = "Cursor"
+editor = "Antigravity IDE"
+extra_editors = ["Visual Studio Code"]
 git_gui = "Fork"
-terminal = "Terminal"
+terminal = "Ghostty"
 
 [groups]
 order = ["projects", "tools", "other"]
 hidden_repos = []
 ```
 
-## Architecture and safety
+</details>
 
-- **Shared core.** `cmd/grove-gui` and `cmd/grove` use the services in `internal/core`. The pure-Go `gitexec` runner invokes system Git and Git LFS with bounded concurrency. [Architecture tests](internal/arch_test.go) guard the UI boundary and direct Git invocations.
-- **Event-driven refresh.** The macOS GUI watches Git metadata through `kqueue` and debounces changes per repository. Writes confined to `refs/orca/*` and its reflogs do not trigger refresh. Edits that only affect working files are picked up on window focus or manual refresh.
-- **Scoped history.** All Commits starts at `--branches --remotes --tags HEAD`. Hidden agent and tool refs are excluded as traversal roots and decorations, and explicit SHA lookup remains available.
-- **Protected refs.** Agent-ref cleanup requires explicit selection and a configured allowlist. Grove always protects `refs/heads/*`, `refs/remotes/*`, `refs/tags/*`, `refs/stash`, `refs/orca/*`, and `refs/archive/*`. Configuration can add protected prefixes.
-- **Explicit maintenance.** Run `bin/grove clean --dry-run --clean-agent-refs` to preview maintenance and list eligible refs. Grove refuses main worktree removal and requires explicit force to remove a dirty linked worktree.
-
-## Development and testing
+<details>
+<summary><strong>Development, Testing &amp; Documentation</strong></summary>
 
 ```sh
-go vet ./...
-make test              # go test -race ./...
-make bench             # synthetic and real-workspace scan benchmarks
+CGO_ENABLED=0 go vet ./...
+make test                                        # Full -race suite with 18 MIT Tree-sitter grammars + arch_test
+CGO_ENABLED=0 go test -race ./...                # Full -race suite with Chroma fallback
+make bench                                       # Synthetic & real-workspace scan benchmarks (GROVE_BENCH_ROOT=...)
 make build && make app
 codesign --verify --deep --strict dist/Grove.app
 ```
 
-Set `GROVE_BENCH_ROOT` to benchmark scans against a specific workspace. See the [architecture](DESIGN.md), [GUI design](DESIGN_VISUAL.md), and [TUI design](DESIGN_TUI.md).
+- [Architecture & PRD (`DESIGN.md`)](DESIGN.md)
+- [macOS GUI Visual Spec (`DESIGN_VISUAL.md`)](DESIGN_VISUAL.md)
+- [Terminal TUI Spec (`DESIGN_TUI.md`)](DESIGN_TUI.md)
+
+</details>

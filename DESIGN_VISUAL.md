@@ -1,7 +1,7 @@
 # Grove — Visual Design System & UI/UX Architecture
 
 > **Single Source of Truth for Visual Craft (`cmd/grove-gui` + `cmd/grove`)**
-> Grounded in `DESIGN.md`. Color tokens, typography, and layout specs below apply verbatim; note the **`mygo v1.0.0-beta.4` API delta** in Section 2.0 (the `go.mod`-pinned release switched `mygo/ui` from immediate-mode `c *ui.Context` to reactive builders + `github.com/egoist/mygo/style`).
+> Grounded in `DESIGN.md`. Sections 1–12 capture the foundational MyGo/Fork design evolution (V1–V10); **Sections 13–14 are the authoritative current spec for Grove 2.0 (V15–V23)**, covering the shipped Variant D Twin-Pine icon, Grove 2.0 *"Quiet Precision"* palette & 44px split titlebars, Fork-style Local Changes, V20–V21 feedback & destructive guards, V22–V23 rich/semantic DiffView, and the redesigned `980×700` Settings & First-Launch Onboarding sheets.
 
 ---
 
@@ -1959,90 +1959,63 @@ Mounted below `HairlineH(p)` at the bottom of the right pane whenever the active
 
 ---
 
-## 13. App Icon & Menu Bar Mark (`assets/icon/Grove.svg` & `trayIcon`)
+## 13. App Icon & Menu Bar Mark (`assets/icon/Grove.svg` & `trayIcon` — V15 Shipped)
 
-> **Master Artwork**: [`assets/icon/Grove.svg`](assets/icon/Grove.svg) (`1024×1024` transparent canvas).
-> **Concept — "The Grove: Three Parallel Grafted Trees on One Control Horizon"**: Three distinct architectural frosted-glass evergreen trees — **Emerald-Mint** (left companion repo), towering foreground **Pine-Teal** (primary repo crowned with Grove's Lane 0 **Amber-Gold `HEAD`** bullseye), and **Sky-Cyan** (right companion repo) — anchored on one shared horizontal control-plane rail. Each tree houses its own luminous repository trunk, grafted worktree offshoot(s), and commit nodes so the mark unmistakably communicates **multi-repo + multi-worktree orchestration** from `16×16` Finder/Spotlight icons up to `1024×1024` Retina previews.
+> **Master Artwork**: [`assets/icon/Grove.svg`](assets/icon/Grove.svg) (`1024×1024` canvas, rasterized into 10-slot [`assets/icon/Grove.icns`](assets/icon/Grove.icns)).
+> **Concept — Variant D "Vibrant Teal" Twin-Pine Mark**: Replaced the earlier V9 three-tree frosted glass draft with a bold, high-legibility **Twin-Pine** silhouette over a deep obsidian-teal macOS squircle tile, tuned for crisp recognition at 16px Dock/Spotlight through 1024px Retina sizes.
 
-### 13.1 macOS HIG Squircle Tile & Surface Material (`1024×1024` Canvas)
+- **App Icon (`assets/icon/Grove.svg` → `Grove.icns`)**: Continuous macOS HIG squircle (`100px` safe optical margin), luminous Jade-Teal twin evergreen silhouettes grounded on a shared horizontal rail, rasterized across all 10 HIG iconset slots (`16`..`512@2x`) and bundled via `CFBundleIconFile = Grove`.
+- **Menu Bar Template Mark (`trayIcon()` in `cmd/grove-gui/main.go`)**: Anti-aliased `32×32px` monochrome alpha-only Twin-Pine template icon so AppKit tints it automatically across Light and Dark macOS menu bars.
+- **Clean-Hiding Tray Discipline (V19)**: Tray title is empty (`""`) when all repositories are clean (`0` dirty repos) and displays only the dirty repository integer count when `> 0`, paired with a native `groveTrayMenu`.
 
-- **Outer Tile Bounds**: `x = 100..924`, `y = 100..924` (`824×824`, `100px` transparent safe margin matching Apple Big Sur / Sequoia Dock optical size).
-- **Continuous Superellipse Path (`tile-squircle`, `~r185` continuous curvature)**:
-  ```text
-  M 316 100 L 708 100
-  C 864 100 924 160 924 316 L 924 708
-  C 924 864 864 924 708 924 L 316 924
-  C 160 924 100 864 100 708 L 100 316
-  C 100 160 160 100 316 100 Z
-  ```
-  *(Inner specular rim inset by `2px`: edges `102`/`922`, corner starts `316`/`708`, handles `162`/`862`, `stroke-width: 2.5px`.)*
-- **Elevation & Lighting Stack** (all internal glows clipped to `tile-squircle`; CoreGraphics Y-axis flipped `y_cg = 1024 - y_svg`):
+---
 
-| Layer | Geometry / Axis | Stops / Parameters |
-| :--- | :--- | :--- |
-| **Ambient Drop Shadow** | Behind `tile-squircle` | Primary: `dx=0, dy=18, blur=20`, `#000000 @ 42%`; Contact: `dx=0, dy=4, blur=5`, `#000000 @ 28%` |
-| **Base Obsidian Slate** | Linear `(512,100) → (512,924)` | `0% #15292A` · `46% #0C1719` · `100% #060D0F` |
-| **Top Pine-Teal Sheen** | Radial `c=(512,230), r=520` | `0% #2EC4B6 @ 23%` · `48% #13766F @ 8%` · `100% #0C1719 @ 0%` |
-| **HEAD Amber Back-Glow** | Radial `c=(512,332), r=165` | `0% #F2B84B @ 28%` · `52% #E5A033 @ 7%` · `100% #E5A033 @ 0%` |
-| **Horizon Atmospheric Glow** | Radial `c=(512,756), r=280` | `0% #2EC4B6 @ 16%` · `55% #0F766E @ 4%` · `100% #060D0F @ 0%` |
-| **Inner Specular Rim** | Inset `2px` squircle, `stroke 2.5px` | Linear `(512,102) → (512,922)`: `0% #FFFFFF @ 22%` · `22% #5EEAD4 @ 12%` · `68% #FFFFFF @ 3%` · `100% #FFFFFF @ 6%` |
-| **Outer Separation Contour** | `tile-squircle`, `stroke 1.5px` | `#000000 @ 34%` (crisp edge on light macOS wallpapers) |
+## 14. Grove 2.0 "Quiet Precision", Rich/Semantic Diff & Redesigned Settings (V18–V23 Authoritative Spec)
 
-### 13.2 Three-Tree Grove & Control Horizon Geometry (1:1 SVG / CoreGraphics)
+Sections 14.1–14.6 supersede conflicting earlier V1–V9 layout/color details and match the shipped V23 codebase 1:1.
 
-Paint inside a global grove cast shadow (`dx=0, dy=12, blur=14`, `#020708 @ 55%`) in strict back-to-front depth order: **Left Companion → Right Companion → Center Hero (with foreground depth shadow) → Shared Control Horizon**. All hollow commit sockets share radial fill `#122325 → #071011` centered at `(cx, cy - 0.12*r)`.
+### 14.1 Grove 2.0 Palette, 44px Split Titlebars & Vector Chrome (V19, V21)
+- **60/30/10 Neutral Restraint + Single Jade-Teal Accent (`cmd/grove-gui/theme/theme.go`)**:
+  - **Dark**: Neutral graphite surfaces (`BgCanvas #111215`, `BgPane #15171B`, `BgSidebar #181A1F`, `BgElevated #1D1F25`, `BgControl #20232A`, `BgInput #0D0E11`) with single accent `Accent #14B8A6` (`AccentSubtle rgba(20,184,166,0.14)`).
+  - **Light**: Crisp porcelain surfaces (`BgCanvas #FFFFFF`, `BgPane #F8F9FA`, `BgSidebar #F2F3F5`, `BgElevated #FFFFFF`, `BgControl #E9EBEE`, `BgInput #EEEFF2`) with single accent `Accent #0D9488` (`AccentSubtle rgba(13,148,136,0.10)`).
+  - Eliminated clashing `#1D6FD8` blue selection fills and green healthy-dot noise across clean repo rows (*healthy = silence*; dots appear only for warnings/errors/dirty states).
+- **44px Full-Height 3-Column Split Titlebars (`cmd/grove-gui/views/toolbar.go`)**:
+  - Each column owns its own aligned `44px` top header (`TitleBarHidden` with dynamic traffic-light inset on whichever column is leftmost).
+  - Col 1 titlebar houses Workspace toggle, `Fetch All` / `Pull FF` icon buttons, and Refresh (eliminating the extra batch-button row beneath filters).
+  - Col 2 titlebar houses repo name, `LFS` badge (only when LFS active), and `Flow ▾`.
+  - Col 3 titlebar houses active branch pill, compact `Fetch | Pull ▾ | Push` sync cluster, icon-first `Stash` & dynamic `Open In ▾`, collapsible `⌘F` Commit Search button, and `⚙` Settings button.
+  - Strictly one Col 1 toggle and one Col 2 toggle render across all four `[Col1Visible, Col2Visible]` visibility combinations.
+- **100% Native Vector Icons (`cmd/grove-gui/views/icons.go`)**: All toolbar, sidebar, modal, Compare Clear, and LFS status glyphs draw crisp `1.25px` stroke paths via `ui.Painter` (zero fallback Unicode `✕`/`○`/`●`), plus a muted Twin-Pine watermark in empty Diff states.
+- **Native 8-Menu macOS App Menu Bar (`cmd/grove-gui/main.go`)**: `Grove | File | Edit | View | Repository | Branch | Window | Help`.
+- **Fixed-Height Sidebar Rows (`views/sidebar.go`)**: Strict single-line `RepoRowHeight` (no wrapping/phantom blank lines across narrow splits).
 
-1. **Left Companion Tree — Emerald-Mint (`cx = 300`, recessed secondary repo + 1 worktree)**:
-   - **Canopy Path** (`stroke: 4px`): `M 300 364 C 312 364 322 374 334 398 L 414 630 C 422 655 406 676 380 676 L 220 676 C 194 676 178 655 186 630 L 266 398 C 278 374 288 364 300 364 Z`
-     - Fill `(300,364)→(300,676)`: `0% #34D399 @ 36%` · `55% #10B981 @ 22%` · `100% #064E3B @ 38%`
-     - Rim Stroke: `0% #6EE7B7 @ 80%` · `65% #10B981 @ 42%` · `100% #059669 @ 26%`
-   - **Trunk & Worktree Branch** (gradient `(300,454)→(300,756)`: `#6EE7B7 → #34D399 → #059669`, round caps):
-     - Trunk: `M 300 756 L 300 468` (`stroke 24px`)
-     - Left Worktree Offshoot: `M 300 626 C 300 580 256 584 256 544` (`stroke 20px`)
-   - **Nodes**: Worktree `(256, 542)` (`r=18, stroke=9, #6EE7B7`); Repo Tip `(300, 462)` (`r=22, stroke=10, #6EE7B7`).
+### 14.2 Fork-Style `Local Changes`, Folder Ops & Guarded Destructive Shortcuts (V18, V20)
+- **`Local Changes` Layout (`views/changes.go`)**: Left column hosts full-height resizable vertical split (`Unstaged` top / `Staged` bottom, persisted via `changes_unstaged_pct`); right column stacks `DiffView` above a clean `Commit subject` (with `>50` char amber counter) + `Description` + `Amend` + `Commit` composer (Push and Open MR live in the top toolbar).
+- **Folder & Header Actions (`views/file_tree.go`, `changes.go`, `internal/core/diff/operations.go`)**: Right-clicking directories supports `Stage Folder`, `Unstage Folder`, and confirmed `Discard Changes in Folder…` (pruning empty untracked parent directories safely via `os.Root` + `AT_REMOVEDIR`); `Unstaged` header offers `Discard All Unstaged…`.
+- **Contextual `⌫ / Del` Shortcuts (`views/shortcuts.go`)**: Guarded against text focus (`FocusTakesText()`), active modals, and in-progress Git operations; routes unstaged files, non-current local branches, tags, stashes, and linked non-main worktrees through explicit confirmation dialogs while protecting the current branch and main worktree.
 
-2. **Right Companion Tree — Sky-Cyan (`cx = 724`, recessed secondary repo + 1 worktree, slightly taller skyline)**:
-   - **Canopy Path** (`stroke: 4px`): `M 724 336 C 736 336 746 346 758 370 L 840 628 C 848 654 832 676 806 676 L 642 676 C 616 676 600 654 608 628 L 690 370 C 702 346 712 336 724 336 Z`
-     - Fill `(724,336)→(724,676)`: `0% #38BDF8 @ 36%` · `55% #0EA5E9 @ 22%` · `100% #0C4A6E @ 40%`
-     - Rim Stroke: `0% #7DD3FC @ 82%` · `65% #0EA5E9 @ 44%` · `100% #0284C7 @ 26%`
-   - **Trunk & Worktree Branch** (gradient `(724,434)→(724,756)`: `#7DD3FC → #38BDF8 → #0284C7`, round caps):
-     - Trunk: `M 724 756 L 724 444` (`stroke 24px`)
-     - Right Worktree Offshoot: `M 724 614 C 724 568 770 572 770 528` (`stroke 20px`)
-   - **Nodes**: Worktree `(770, 526)` (`r=18, stroke=9, #7DD3FC`); Repo Tip `(724, 438)` (`r=22, stroke=10, #7DD3FC`).
+### 14.3 Feedback, Persistent Error Details & Cancellable Sync Progress (V21)
+- **Toasts (`views/toast.go`, `state.go`)**: Success/info notices auto-dismiss after `3.5s` (verified via `LiveRoot` overlay unmount regression); Git errors (`formatGitError`) and batch warnings stay persistent until dismissed, offering `Details` (monospace error modal + `Copy`) or `View Report` (`BatchReportModal` with click-to-jump on both failed and skipped repositories).
+- **Cancellable Progress (`views/toolbar.go`)**: `2px` Jade-Teal progress indicator along the titlebar during sync/batch operations plus a readable `toolbarBusyPill` (`>=72px` text width even at `960×600`) with a `Stop` cancel button.
 
-3. **Center Hero Tree — Pine-Teal + Lane 0 Amber `HEAD` (`cx = 512`, foreground primary repo + 2 worktrees)**:
-   - **Depth Separation Shadow**: `dx=0, dy=12, blur=18`, `#020809 @ 82%`.
-   - **Canopy Path** (`stroke: 4.5px`): `M 512 228 C 527 228 540 241 554 270 L 664 632 C 673 662 653 688 622 688 L 402 688 C 371 688 351 662 360 632 L 470 270 C 484 241 497 228 512 228 Z`
-     - Opaque Obsidian Backing (`(512,228)→(512,688)`): `#0F2727 → #081516` (prevents companion overlap bleed).
-     - Glass Fill: `0% #5EEAD4 @ 40%` · `48% #2EC4B6 @ 26%` · `100% #0F766E @ 34%`
-     - Rim Stroke: `0% #A7FAF0 @ 92%` · `52% #2EC4B6 @ 54%` · `100% #148F86 @ 32%`
-   - **Trunk & Dual Worktree Branches** (gradient `(512,332)→(512,756)`: `#8AF8EC → #2EC4B6 → #12857C`, round caps):
-     - Main Trunk: `M 512 756 L 512 336` (`stroke 30px`)
-     - Left Hero Worktree: `M 512 624 C 512 568 450 574 450 524` (`stroke 24px`)
-     - Right Hero Worktree: `M 512 572 C 512 518 570 524 570 476` (`stroke 24px`)
-   - **Nodes**:
-     - Left Hero Worktree `(450, 522)` & Right Hero Worktree `(570, 474)`: `r=20, stroke=10, #8AF8EC`.
-     - **Amber-Gold `HEAD` Crown** `(512, 332)`: outer ring `r=30, stroke=14` + solid center dot `r=11.5`, gradient `(512,290)→(512,374)`: `0% #FFF0B8` · `48% #F2B84B` · `100% #D98F1E`.
+### 14.4 Configurable `Open In` & Zero Hardcoded App Labels (V22)
+- `internal/core/workspace/apps.go` scans `/Applications`, `~/Applications`, and `/System/Applications/Utilities` for installed Editors, Terminals, and Git GUIs.
+- Every UI surface (`toolbar.go`, `sidebar.go`, `file_tree.go`, `diffview.go`, `branch_helpers.go`, `history_graph.go`) renders configured app names dynamically; `Open In ▾` lists default editor, `ExtraEditors`, `lazygit`, configured Git GUI, configured Terminal, `Finder`, and `Configure Apps…` (jumping straight to `Settings → Tools & Diff`).
 
-4. **Shared Control-Plane Horizon Rail (`y = 756`)**:
-   - Primary Bar: `M 216 756 L 808 756`, `stroke-width: 20px`, round caps, horizontal gradient `0% #1C6258` · `20% #2EB59C` · `50% #5EEAD4` · `80% #2BA7CF` · `100% #1B5978`.
-   - Specular Top Highlight: `M 234 748 L 790 748`, `stroke-width: 2px`, `#A7FAF0 @ 36%`.
-   - Three Repo Root Anchor Sockets (all stroked `#081415, stroke 4.5px`): Left `(300, 756)` `r=14.5, #34D399` · Center `(512, 756)` `r=16.5, #5EEAD4` · Right `(724, 756)` `r=14.5, #38BDF8`.
+### 14.5 Pure-Go Rich & Semantic Diff Canvas (V22–V23)
+- **Two-Phase Async Diff Pipeline**: Background goroutine execution with `ctx` cancellation; large text diffs render raw text immediately in Phase 1 and overlay Tree-sitter full-document highlighting, intra-line word diff (`AddedWordBg`/`RemovedWordBg`), and AST structural analysis in Phase 2 without losing scroll position.
+- **Responsive Two-Row Diff Header (`views/diffview.go`)**: Row 1 keeps Status badge, filename breadcrumb (`MinWidth(64)`), `+N -M` stats, and primary mode toggle (`Unified | Side-by-Side` or `Text | Semantic`); Row 2 wraps inspection controls (`Fmt`, `Cmt`, `↕ N moved`, `Formatting only`, `Ws`, `↑ 1/N ↓`, `truncated`) cleanly inside `309px` narrow viewports across `UISize=12..18`.
+- **AST Structural Diff & Reading Aids (`views/diff_semantic.go`)**:
+  - `Formatting only` / `Comments only` detection banners and hunk filters (`Fmt`, `Cmt`).
+  - Collapsible **Moved Block Cards** (`↕ Moved <kind> <Name>`) with `Pure move` / `Modified during move` badges and inline `Compare with original` local diff preview.
+  - **JSON / YAML / TOML Semantic View**: `Text | Semantic` toggle showing dot/bracket key-path deltas (`+added`, `-removed`, `~modified`) independent of key order.
+  - **Context Gap Expanders** (`+20` / `Expand all`) between hunks and a `10px` right-edge **Overview Minimap Rail** with Red/Green/Teal ticks and click-to-jump navigation.
+- **Native Metal Image Diff (`views/diff_image.go`)**: Off-UI-thread decoding for `.png/.jpg/.webp/.gif/.bmp/.svg`, checkerboard backdrop, `Side-by-Side` / `Onion Skin` (opacity slider) / `Pixel Diff` heatmap modes, dimensions & byte delta badges.
+- **Pure-Go Spreadsheet / Table Diff (`views/diff_table.go`)**: Virtualized `ui.Table` (rows + columns) for `.xlsx`/`.csv`/`.tsv`, sheet selector chips, `Changed Only`, `Table | Raw Text`, automatic `Standard` / `Mova 4-row` / `Vertical` / `Headerless` detection, composite primary keys, and interactive `Format` & `Key` popover pickers.
 
-### 13.3 Rasterization Pipeline (`assets/icon/Grove.icns`)
+### 14.6 Redesigned `980×700` Settings & First-Launch Onboarding (V22.5)
+- **Settings Sheet (`views/settings_modal.go`, `settings_appearance.go`, `settings_fields.go`)**: Responsive `980×700` (`888×536` at `960×600`), `220px`/`196px` grouped rail (`PREFERENCES` / `REFERENCE`) with live `Filter settings…` search, `64px` editorial header, clipped 50/50 `System` + `Light` + `Dark` Theme Preview Cards, 2-column Typography scale-track cards + live 3-line Diff Preview, Installed Apps selector pills, native `Choose Folder…` (`mygo.Dialog.Open`) root directory cards, tactile `Ignore Whitespace` toggle switch, 2-column Shortcuts cards, and a floating contextual save bar switching between `Save Changes` and `Save & Rescan`.
+- **First-Launch Workspace Onboarding (`views/onboarding_modal.go`)**: Triggered on startup when `config.toml` is absent or `roots` is empty; defers initial scan until at least one folder is chosen via native macOS `NSOpenPanel` (`Choose Folder…`) or manual path entry, then saves `config.toml` and starts scanning.
 
-- Generate a standard macOS `.iconset` containing all 10 HIG slots (`16`, `16@2x`, `32`, `32@2x`, `128`, `128@2x`, `256`, `256@2x`, `512`, `512@2x`) rendered natively from `assets/icon/Grove.svg` / CoreGraphics Section 13.1–13.2 geometry, pack with `iconutil -c icns` into `assets/icon/Grove.icns`, and bundle via `CFBundleIconFile = Grove` in `dist/Grove.app/Contents/Info.plist`.
-- Preserve the `100px`-proportional transparent margin and unclipped shadows across all 10 sizes so Grove aligns optically with Finder, Linear, and Fork in the macOS Dock.
-
-### 13.4 Menu Bar Template Mark (`trayIcon()` in `cmd/grove-gui/main.go`)
-
-Replace the blocky 12×12 ASCII pixel pine in `trayIcon()` with a crisp anti-aliased **3-Tree Grove** monochrome alpha-mask silhouette on a **`32×32px`** canvas (`@2x` for `16×16pt` / `18×18pt` macOS menu bar template, `#000000` alpha-only so AppKit tints it automatically on Light and Dark menu bars):
-
-- **Three Rounded-Evergreen Silhouettes** (solid `#000000` alpha, varying heights matching the app icon's 3-peak skyline):
-  1. **Left Companion Tree** (`cx = 6.5`): apex `(6.5, 10.5)`, base `y = 22.8`, base span `x = 2.5..10.5` (corner radius `~1.0px`) + trunk stem `x = 6.5`, `y = 22.5..26.5` (`stroke 1.8px`).
-  2. **Right Companion Tree** (`cx = 25.5`): apex `(25.5, 9.0)`, base `y = 22.8`, base span `x = 21.5..29.5` (corner radius `~1.0px`) + trunk stem `x = 25.5`, `y = 22.5..26.5` (`stroke 1.8px`).
-  3. **Center Hero Tree** (`cx = 16.0`, foreground): first clear a `1.2px` expanded transparent halo around the hero canopy so the 3 peaks never merge in monochrome, then paint the hero rounded-evergreen apex `(16.0, 4.5)`, base `y = 23.2`, base span `x = 10.6..21.4` + center trunk stem `x = 16.0`, `y = 23.0..26.5` (`stroke 2.2px`), plus a crisp transparent **`HEAD` eye cutout** circle at `(16.0, 11.2)`, `r = 1.5px`.
-- **Shared Control-Plane Horizon Bar**: `M 3.8 26.5 L 28.2 26.5`, `stroke-width: 2.0px`, round caps, grounding all 3 repository trunks on one unified baseline.
-- **Rendering Note for Sol**: 4×4 supersampled SDF coverage in pure Go (`image.NewNRGBA(image.Rect(0, 0, 32, 32))`) gives Retina-sharp monochrome edges with zero external dependencies and mirrors the 3-tree Grove app icon 1:1.
 
 

@@ -25,7 +25,7 @@ Grove TUI bridges **Multi-Repo Fleet Triage** (20+ repos, concurrent Orca worktr
 
 1. **Level 1 — Fleet Scope (Pane 1 · Workspaces)**: Triage across groups, repos, and linked worktrees (`d` dirty, `W` multi-WT, `g` group, `/` search, `B` batch fetch/pull, `w` worktrees). Press `Enter` on any repo or worktree to lock it as the active target and jump straight into Pane 3.
 2. **Level 2 — Repository Scope (Pane 2 · Repo Refs + Pane 3 · Main Stage)**:
-   - Opening a repo defaults Pane 3 to **`All Commits`** (always `--all`, showing the 8-color Unicode commit graph + bottom commit inspector), matching GUI V5–V9.
+   - Opening a repo defaults Pane 3 to **`All Commits`** (scoped to `--branches --remotes --tags HEAD` with `--decorate-refs` filtering hidden agent refs like `refs/orca/*`, showing the 8-color Unicode commit graph + bottom commit inspector), matching GUI V13–V23.
    - Switching to **`Local Changes`** or a **`Stash`** in Pane 2 flips Pane 3 to a dedicated full-height canvas (`Local Changes` or `Stash Preview`) — zero redundant top mode tabs.
    - Pressing **`v`** on any two commits or refs activates **Compare Mode (`A ↔ B`)** right inside the bottom inspector.
 
@@ -206,7 +206,7 @@ Uses existing whole-hint `fitHints` (never splits a hint mid-word) and right-anc
 | `L` | Open **Git LFS Manager** sheet | `lfs.*` |
 | `G` | Open **Git Flow** menu / sheet (`Init` / `Start` / `Finish`) | `gitflow.*` |
 | `E` | Launch `lazygit` in active repo/worktree via `tea.ExecProcess` (auto-refreshes repo on return) | Preserves V1 handoff workflow |
-| `o` / `f` / `O` | Open active repo/worktree in **Editor (`Cursor`)** / **Git GUI (`Fork`)** / **Open MR/PR in Browser** | `workspace.OpenExternal` / `diff.BuildMRURL` |
+| `o` / `f` / `O` | Open active repo/worktree in configured **Editor** / **Git GUI** / **Open MR/PR in Browser** | `workspace.OpenExternal` / `diff.BuildMRURL` |
 | `?` | Open grouped **Keyboard Shortcuts** overlay | Dismiss with `?` or `Esc` |
 | `q` / `Ctrl+C` | Quit Grove TUI cleanly | Cancels background contexts |
 
@@ -249,7 +249,7 @@ Stacked single-list layout (no separate sub-tabs to hunt):
 ### 3.4 Pane 3 — Main Stage
 
 #### Mode A: `All Commits` (Default on Repo Open)
-Layout: Top = **8-Color Commit Graph** (`Always --all`), Bottom = **Commit Inspector** (`Changes` [default: Files + Diff] | `Commit` full metadata) OR **Compare Inspector** (while Compare Mode is active).
+Layout: Top = **8-Color Commit Graph** (`--branches --remotes --tags HEAD`, filtering hidden agent refs), Bottom = **Commit Inspector** (`Changes` [default: Files + Diff] | `Commit` full metadata) OR **Compare Inspector** (while Compare Mode is active). Note: when built via `make build` / `make test`, TUI inherits the shared `internal/core/highlight` 18-language MIT `gotreesitter` full-document highlighter (with automatic Chroma fallback) and dynamic `[external]` launcher config from V22–V23.
 
 | Sub-Pane | Key | Action |
 | :--- | :--- | :--- |

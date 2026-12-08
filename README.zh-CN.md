@@ -1,0 +1,280 @@
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong>
+</p>
+
+<p align="center">
+  <img src="assets/icon/Grove.svg" width="96" height="96" alt="Grove 图标" />
+</p>
+
+<h1 align="center">Grove</h1>
+
+<p align="center">
+  <strong>纯 Go、零 WebView、零 cgo 的多仓库 Git 与 Worktree 控制面（macOS 原生 GUI + 终端 TUI + CLI）。</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat-square&amp;logo=go&amp;logoColor=white" alt="Go 1.27+" />
+  <img src="https://img.shields.io/badge/macOS-Metal%20%E5%8E%9F%E7%94%9F-14B8A6?style=flat-square&amp;logo=apple&amp;logoColor=white" alt="macOS Metal 原生" />
+  <img src="https://img.shields.io/badge/CGO__ENABLED-0-0D9488?style=flat-square" alt="零 cgo" />
+  <img src="https://img.shields.io/badge/Tree--sitter-18%20%E7%A7%8D%20MIT%20%E8%AF%AD%E6%B3%95-0F766E?style=flat-square" alt="18 种 MIT Tree-sitter 语法" />
+  <img src="https://img.shields.io/badge/%E4%BA%A4%E4%BA%92-GUI%20%2B%20TUI%20%2B%20CLI-334155?style=flat-square" alt="GUI + TUI + CLI" />
+</p>
+
+<p align="center">
+  <a href="#为什么做-grove">为什么做 Grove？</a> ·
+  <a href="#界面预览">界面预览</a> ·
+  <a href="#核心亮点">核心亮点</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#架构总览">架构总览</a> ·
+  <a href="#完整参考">完整参考</a>
+</p>
+
+---
+
+## 为什么做 Grove？
+
+在 AI Agent 深度参与日常编码后，本地工程形态早已变成：**20+ 个关联仓库并行**、**十余 GB 美术/配置大仓**，以及由 Orca 等编排器频繁创建切换的 **并发 Git Worktree**。
+
+传统单仓 Git GUI 依赖常驻轮询、手工切标签页且仅擅长纯文本差异，在这种工作流下极易卡顿、杂乱。Grove 从底层出发，打造**克制、高密度、零外部依赖的多仓库工程控制面**：
+
+- **零 WebView、零 cgo、零空闲轮询** — macOS 原生 Metal GUI（[MyGo](https://github.com/egoist/mygo)）与 Bubble Tea TUI / CLI 共享一套 100% 纯 Go 核心（`internal/core`）。
+- **macOS `kqueue` 事件驱动** — 直接监听 `.git` 元数据变更，自动忽略 `refs/orca/*` 等内部检查点噪声，只刷新受影响仓库。
+- **全内置富媒体与语义 Diff 引擎** — 无需用户本机安装任何第三方工具，单二进制自带 **18 种 MIT Tree-sitter 语法**、异步 AST 结构 Diff（排版噪声/注释过滤/移动代码块原位对照）、JSON/YAML/TOML 键路径语义 Diff、Metal 原生图片 Diff，以及纯 Go XLSX/CSV/Mova 表格 Diff。
+
+---
+
+## 界面预览
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/workspace-light.png" />
+  <img src="docs/images/workspace-dark.png" alt="Grove 2.0 三栏工作台深浅色预览" width="1440" />
+</picture>
+
+<p align="center">
+  <em>三栏架构（工作区树 × 仓库导航 × 主舞台）· 8 色提交图 · 44px 通顶分栏标题栏 · Quiet Precision 色板</em><br />
+  <a href="docs/images/workspace-dark.png">深色模式</a> · <a href="docs/images/workspace-light.png">浅色模式</a>
+</p>
+
+<table>
+  <tr>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/images/settings-light.png" />
+        <img src="docs/images/settings-dark.png" alt="Grove 2.0 设置中心" />
+      </picture>
+      <p align="center"><strong>全新设置中心</strong> — 可视化主题缩略卡、双栏字号滑块与实时 Diff 预览。</p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/tools-dark.png" alt="本机已安装应用选择器与 Diff 开关" />
+      <p align="center"><strong>可配置 Open In</strong> — 自动扫描本机 IDE、终端与 Git GUI，支持多编辑器菜单。</p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/images/onboarding-dark.png" alt="首次启动选择工作目录引导" width="760" />
+      <p align="center"><strong>首次启动引导</strong> — 未配置工作目录时自动弹出，调用 macOS 原生 <code>NSOpenPanel</code> 多选目录后再开始扫描。</p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 核心亮点
+
+### 1. 多仓总览与 Worktree 一等公民
+- **分组工作区树** — 递归发现仓库并按一级目录分组，支持拖拽分组标题重排并自动持久化，支持 `All / Dirty / WT / Health` 即时筛选。
+- **Worktree 全生命周期** — 树形展开所有关联 Worktree 与 `Merged / Prunable` 徽章；内置 16 槽热缓存极速切换；安全删除默认拦截未提交改动并禁止误删主工作树。
+- **可取消批量同步** — 全局 `Fetch All`（`⌥⇧⌘F`）与 `Pull All FF`（`⌥⇧⌘P`），配备标题栏实时进度条、随时 `Stop` 取消与可点击跳转失败/跳过仓库的批量报告弹窗。
+
+### 2. 全内置纯 Go 富媒体与语义 Diff 引擎（零外部依赖）
+全部 Diff 计算在后台 goroutine 异步执行并支持随时 `cancel`；大文件采用**两阶段渐进渲染**——首屏秒出原始文本，后台无缝叠加语法高亮与 AST 结构分析，全程不丢滚动位置。
+
+| 能力模块 | 内置特性 |
+| :--- | :--- |
+| **全文 Tree-sitter 高亮 + 词级 Diff** | 内嵌 18 种 MIT 许可 `gotreesitter` 语法（`go / ts / tsx / js / c_sharp / lua / python / rust / c / cpp / json / yaml / toml / html / css / proto / sql / bash`），冷门扩展名无缝回退 Chroma；配对增删行自动叠加行内词级高亮。 |
+| **AST 结构分析与移动块原位对照** | 自动识别 `Formatting only` 与 `Comments only`（支持 `Fmt / Cmt` 一键过滤）、补全 Hunk 所属函数/类作用域头，并检测顶层函数/类移动（纯移动或移动中修改），支持内联 **Compare with original** 原行号对照。 |
+| **JSON / YAML / TOML 键路径语义 Diff** | 支持 `Text \| Semantic` 切换，忽略键序与缩进噪声，直出规范化路径差异（如 `ui.font_size: 12 → 15`）。 |
+| **Metal 原生图片 Diff** | 后台解码 `.png / .jpg / .webp / .gif / .bmp / .svg`，带棋盘格透明底，支持 **Side-by-Side 并排**、**Onion Skin 叠层滑块** 与纯 Go **Pixel Diff 像素差热图**。 |
+| **纯 Go XLSX / CSV / Mova 表格 Diff** | 标准库零重依赖解析 `.xlsx / .csv / .tsv`（含防 Zip Bomb 限额），自动识别 **Standard / Mova 四行表头 / Vertical 竖表 / Headerless 无表头**，支持自动主键与组合主键、移动行标记、Sheet 切换、`Changed Only`、`Table \| Raw Text` 以及顶栏 `Format / Key` 手动切换。 |
+| **阅读增强** | `Unified \| Side-by-Side`（`⌘D`）、`Ignore Whitespace`（`-w`）、`↑/↓` 变更块跳转、未变区域 `+20 / Expand all` 展开，以及右侧 `10px` 红/绿/青变更概览条（点击直达）。 |
+
+### 3. Fork 级 Git 工作流与安全护栏
+- **All Commits 与 `A ↔ B` 对比** — 限定 `--branches --remotes --tags HEAD`（过滤隐藏 agent refs）、8 色提交图、SHA/消息搜索（`⌘F`）、双击检出（自动提示 `Stash & Switch` 或 `Jump to Worktree`）、分支拖拽合并/变基，以及 `⇧` / `⌘` 点击区间对比。
+- **Local Changes** — 左全高 `Unstaged / Staged` 上下分栏、目录级 Stage / Unstage / 确认 Discard（含 `os.Root` 安全清理空未跟踪目录）、Hunk 暂存，以及带焦距/弹窗守卫的全局 `⌫ / Del` 确认删除快捷键。
+- **Git Flow、Git LFS 与健康保养** — 纯 Go Git Flow、`git-lfs` 状态/指针卡/锁/清理、仓库体积与大仓提速体检；硬编码永不误删 `refs/heads/*`、`refs/remotes/*`、`refs/tags/*`、`refs/stash`、`refs/orca/*`、`refs/archive/*`。
+
+### 4. 键盘优先 TUI 驾驶舱与 CLI
+直接运行 `bin/grove` 即可进入三档响应式 Bubble Tea 终端驾驶舱（`Wide ≥132` / `Medium 96–131` / `Narrow <96`），或用 `status / dirty / fetch / health / clean` 子命令无缝接入脚本。
+
+---
+
+## 快速开始
+
+**环境要求**：macOS（推荐 Apple Silicon）、Go `1.27.4+`、系统 `git`（可选：`git-lfs`、`lazygit`）。
+
+```sh
+make build             # 编译 bin/grove（TUI/CLI）与 bin/grove-gui（18 种 MIT Tree-sitter 子集）
+make app               # 打包并 ad-hoc 签名 dist/Grove.app
+open dist/Grove.app    # 启动 macOS GUI（首次无配置时会先引导选择工作目录）
+bin/grove              # 启动终端驾驶舱
+```
+
+如需常驻安装，将 `dist/Grove.app` 拖入 `/Applications` 即可。
+
+---
+
+## 架构总览
+
+```mermaid
+flowchart LR
+    GUI["cmd/grove-gui\nMyGo 原生 Metal UI\n菜单栏 · 托盘 · NSOpenPanel"]
+    TUI["cmd/grove\nBubble Tea TUI + CLI\n三档响应式终端驾驶舱"]
+
+    subgraph CORE["internal/core（100% 独立纯 Go · CGO_ENABLED=0）"]
+        WS["workspace\n并发扫描 · 批量同步 · kqueue · 本机应用发现"]
+        WT["worktree & branch\nWorktree · 分支/标签 · Merge/Rebase"]
+        DIFF["diff & highlight\n18 MIT gotreesitter · AST · 图片 · XLSX/Mova"]
+        HIST["history · stash · gitflow · lfs · health"]
+        EXEC["gitexec & eventbus\n有界并发系统 git / git-lfs 执行器"]
+    end
+
+    GUI --> CORE
+    TUI --> CORE
+    WS --> EXEC
+    WT --> EXEC
+    DIFF --> EXEC
+    HIST --> EXEC
+```
+
+- **严格分层守卫（`internal/arch_test.go`）**：`internal/core/*` 严禁依赖任何 UI 框架；`cmd/*` 严禁直调 `git`/`git-lfs`；拒绝 `libgit2`，始终通过有界并发调用系统 Git。
+- **纯净许可**：`Makefile` 仅勾选 18 个经核验的 MIT `gotreesitter` 语法包并启用 `gotreesitter_no_copyleft`，不包含任何上游 GPL 语法。
+
+---
+
+## 完整参考
+
+<details>
+<summary><strong>GUI 快捷键速查</strong></summary>
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `⌘1` / `⌘2` | 显隐工作区树 / 仓库导航栏 |
+| `⇧⌘L` / `⇧⌘H` | 切换 Local Changes / All Commits |
+| `⌘K` / `⌘B` / `⌘F` | 搜索仓库 / 过滤分支与标签 / 搜索提交消息或 SHA |
+| `⌘D` / `Esc` | 切换并排 Diff / 关闭弹窗、过滤或 Compare 模式 |
+| `⇧⌘F` / `⇧⌘P` / `⌘P` | Fetch / Pull（默认 Rebase）/ Push |
+| `⌥⇧⌘F` / `⌥⇧⌘P` | 全局 Fetch All / 全局 Pull All（仅 Fast-Forward） |
+| `⇧⌘S` / `⌘↩` | Stash 储藏 / 提交或 Amend |
+| `⇧⌘A` / `⇧⌘U` | 全部暂存 / 全部取消暂存 |
+| `⌫ / Del` | 带确认框丢弃改动，或删除选中分支 / 标签 / Stash / Worktree |
+| `⌘R` / `⇧⌘R` | 全局刷新 / 刷新当前仓库 |
+| `⌘N` / `⌘T` | 新建分支 / 新建标签 |
+| `⇧⌘O` / `⇧⌘M` / `⇧⌘E` | 用默认编辑器打开 / 发起 MR 或 PR / 仓库健康体检 |
+| `⌘=` / `⌘-` / `⌘0` | 放大 / 缩小 / 重置界面与代码字号 |
+| `⌘,` / `⌘/` / `⇧⌘G` | 设置中心 / 快捷键列表 / 全局唤起或隐藏 Grove |
+
+</details>
+
+<details>
+<summary><strong>CLI 子命令与 TUI 键位</strong></summary>
+
+#### CLI 命令
+| 命令 | 作用 |
+| :--- | :--- |
+| `bin/grove [group]` | 打开 Bubble Tea 终端驾驶舱 |
+| `bin/grove status [group]` | 输出仓库状态、领先/落后计数与 Worktree |
+| `bin/grove dirty [group]` | 仅输出有本地改动或未同步的仓库 |
+| `bin/grove fetch [group]` | 并发 fetch 并清理失效远端跟踪分支 |
+| `bin/grove health [group]` | 体检 `.git`/LFS 体积、Worktree、隐藏 Refs 与提速配置 |
+| `bin/grove clean [options] [group]` | 执行保养（支持 `--dry-run`、`--prune-lfs`、`--prune-worktrees`、`--perf-config`、`--clean-agent-refs`、`--full-gc`） |
+
+#### TUI 键位
+| 按键 | 区域 | 作用 |
+| :--- | :--- | :--- |
+| `1` / `2` / `3` / `Tab` | 全局 | 聚焦工作区 / 仓库导航 / 主舞台 / 循环子窗格 |
+| `[` / `]` / `z` | 全局 | 显隐侧栏 / 全屏缩放当前聚焦窗格 |
+| `g` / `0` / `/` / `Esc` | 全局 | 轮换分组 / 全部显示 / 上下文搜索 / 取消或关闭 |
+| `j` / `k` / `Space` / `Enter` | 列表 | 上下移动 / 展开或暂存 / 打开或激活 |
+| `d` / `W` / `w` | 工作区 | 仅看脏仓 / 仅看多 Worktree / Worktree 管理器 |
+| `v` / `X` / `V` | 主舞台 | 标记对比 `A ↔ B` / 互换对比或 Reset / 切换并排 Diff 或 Revert |
+| `a` / `u` / `c` / `s` / `S` | Local Changes | 全部暂存 / 取消暂存 / Commit / 单文件 Stash 或排序 / Stash 弹窗 |
+| `F` / `P` / `p` | 当前仓库 | Fetch / Pull 策略选择 / Push（Stash 预览中为 Pop） |
+| `o` / `f` / `E` | 当前仓库 | 打开配置的编辑器 / Git GUI / `lazygit` |
+| `G` / `L` / `H` / `r` / `R` | 当前仓库 | Git Flow / Git LFS / 健康体检 / 刷新当前仓 / 全量重扫 |
+
+</details>
+
+<details>
+<summary><strong>完整配置文件（<code>~/.config/grove/config.toml</code>）</strong></summary>
+
+```toml
+roots = ["~/Documents/work"]
+max_scan_depth = 4
+skip_dirs = ["node_modules", "Library", "Temp", "Build", "Builds", "vendor", "dist", "target", ".scratch"]
+scan_concurrency = 12
+fetch_concurrency = 8
+worktree_template = "{repo}-{branch}"
+
+[ui]
+font_size = 12                  # 10–18
+mono_font_size = 12             # 10–20
+appearance = "system"           # system, light, dark
+history_sort = "date"           # date, topo
+diff_mode = "side_by_side"      # side_by_side, unified
+ignore_whitespace = false
+ignore_comments = false
+hide_formatting = false
+pull_strategy = "rebase"        # rebase, ff_only, merge
+file_tree_mode = true
+show_workspace_tree = true
+show_repo_nav = true
+workspace_width = 300
+repo_nav_width = 245
+changes_width = 260
+changes_unstaged_pct = 52       # 20–80
+commit_files_width = 260
+history_top_pct = 52
+
+[diff]
+max_file_bytes = 524288
+max_file_lines = 5000
+
+[health]
+warn_git_mb = 2048
+warn_lfs_mb = 1024
+fsmonitor_min_files = 10000
+cleanable_ref_prefixes = ["refs/t3/", "refs/jj/", "refs/codex/", "refs/codex-backup/"]
+protected_ref_prefixes = ["refs/heads/", "refs/remotes/", "refs/tags/", "refs/stash", "refs/orca/", "refs/archive/"]
+
+[external]
+editor = "Antigravity IDE"
+extra_editors = ["Visual Studio Code"]
+git_gui = "Fork"
+terminal = "Ghostty"
+
+[groups]
+order = ["projects", "tools", "other"]
+hidden_repos = []
+```
+
+</details>
+
+<details>
+<summary><strong>开发、测试与设计文档</strong></summary>
+
+```sh
+CGO_ENABLED=0 go vet ./...
+make test                                        # 18 种 MIT Tree-sitter 语法全量 -race 测试与架构守卫
+CGO_ENABLED=0 go test -race ./...                # Chroma 回退模式全量 -race 测试
+make bench                                       # 合成与真实工作区扫描基准（支持 GROVE_BENCH_ROOT=...）
+make build && make app
+codesign --verify --deep --strict dist/Grove.app
+```
+
+- [需求与架构设计（`DESIGN.md`）](DESIGN.md)
+- [macOS GUI 视觉与交互规范（`DESIGN_VISUAL.md`）](DESIGN_VISUAL.md)
+- [终端 TUI 设计规范（`DESIGN_TUI.md`）](DESIGN_TUI.md)
+
+</details>
