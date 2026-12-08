@@ -52,7 +52,7 @@ Traditional single-repo Git GUIs were built around manual tab-switching, constan
 </picture>
 
 <p align="center">
-  <em>Three-column Workspace Tree × Repo Navigator × Main Stage · 8-color commit graph · 44px split titlebars · Quiet Precision palette</em><br />
+  <em>Three-column Workspace Tree × Repo Navigator × Main Stage · Fork-style responsive unified top bar · 8-color commit graph · Quiet Precision palette</em><br />
   <a href="docs/images/workspace-dark.png">Dark mode</a> · <a href="docs/images/workspace-light.png">Light mode</a>
 </p>
 

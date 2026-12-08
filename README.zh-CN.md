@@ -52,7 +52,7 @@
 </picture>
 
 <p align="center">
-  <em>三栏架构（工作区树 × 仓库导航 × 主舞台）· 8 色提交图 · 44px 通顶分栏标题栏 · Quiet Precision 色板</em><br />
+  <em>三栏架构（工作区树 × 仓库导航 × 主舞台）· Fork 式全宽响应式顶栏 · 8 色提交图 · Quiet Precision 色板</em><br />
   <a href="docs/images/workspace-dark.png">深色模式</a> · <a href="docs/images/workspace-light.png">浅色模式</a>
 </p>
 

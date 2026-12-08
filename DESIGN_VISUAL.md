@@ -1,7 +1,7 @@
 # Grove — Visual Design System & UI/UX Architecture
 
 > **Single Source of Truth for Visual Craft (`cmd/grove-gui` + `cmd/grove`)**
-> Grounded in `DESIGN.md`. Sections 1–12 capture the foundational MyGo/Fork design evolution (V1–V10); **Sections 13–14 are the authoritative current spec for Grove 2.0 macOS GUI (V15–V23)**, covering the shipped Variant D Twin-Pine icon, Grove 2.0 *"Quiet Precision"* palette & 44px split titlebars, Fork-style Local Changes, V20–V21 feedback & destructive guards, V22–V23 rich/semantic DiffView, and the redesigned `980×700` Settings & First-Launch Onboarding sheets. For the matching **Grove 2.0 TUI (V24)** terminal realization of this exact visual system (TrueColor/ANSI-256/`NO_COLOR`, composited dimmed modals, Command Palette, mouse, and terminal rich/semantic diff), see [`DESIGN_TUI.md`](DESIGN_TUI.md) §8.
+> Grounded in `DESIGN.md`. Sections 1–12 capture the foundational MyGo/Fork design evolution (V1–V10); **Sections 13–14 are the authoritative current spec for Grove 2.0 macOS GUI (V15–V25)**, covering the shipped Variant D Twin-Pine icon, Grove 2.0 *"Quiet Precision"* palette, Fork-style responsive unified top bar & aligned pane sub-headers, Fork-style Local Changes, V20–V21 feedback & destructive guards, V22–V23 rich/semantic DiffView, and the redesigned `980×700` Settings & First-Launch Onboarding sheets. For the matching **Grove 2.0 TUI (V24)** terminal realization of this exact visual system (TrueColor/ANSI-256/`NO_COLOR`, composited dimmed modals, Command Palette, mouse, and terminal rich/semantic diff), see [`DESIGN_TUI.md`](DESIGN_TUI.md) §8.
 
 ---
 
@@ -1970,22 +1970,22 @@ Mounted below `HairlineH(p)` at the bottom of the right pane whenever the active
 
 ---
 
-## 14. Grove 2.0 "Quiet Precision", Rich/Semantic Diff & Redesigned Settings (V18–V23 Authoritative Spec)
+## 14. Grove 2.0 "Quiet Precision", Responsive Top Bar, Rich/Semantic Diff & Settings (V18–V25 Authoritative Spec)
 
-Sections 14.1–14.6 supersede conflicting earlier V1–V9 layout/color details and match the shipped V23 codebase 1:1.
+Sections 14.1–14.6 supersede conflicting earlier V1–V9 layout/color details and match the shipped codebase 1:1.
 
-### 14.1 Grove 2.0 Palette, 44px Split Titlebars & Vector Chrome (V19, V21)
+### 14.1 Grove 2.0 Palette, Fork-Style Responsive Unified Top Bar & Vector Chrome (V19, V21, V25)
 - **60/30/10 Neutral Restraint + Single Jade-Teal Accent (`cmd/grove-gui/theme/theme.go`)**:
   - **Dark**: Neutral graphite surfaces (`BgCanvas #111215`, `BgPane #15171B`, `BgSidebar #181A1F`, `BgElevated #1D1F25`, `BgControl #20232A`, `BgInput #0D0E11`) with single accent `Accent #14B8A6` (`AccentSubtle rgba(20,184,166,0.14)`).
   - **Light**: Crisp porcelain surfaces (`BgCanvas #FFFFFF`, `BgPane #F8F9FA`, `BgSidebar #F2F3F5`, `BgElevated #FFFFFF`, `BgControl #E9EBEE`, `BgInput #EEEFF2`) with single accent `Accent #0D9488` (`AccentSubtle rgba(13,148,136,0.10)`).
   - Eliminated clashing `#1D6FD8` blue selection fills and green healthy-dot noise across clean repo rows (*healthy = silence*; dots appear only for warnings/errors/dirty states).
-- **44px Full-Height 3-Column Split Titlebars (`cmd/grove-gui/views/toolbar.go`)**:
-  - Each column owns its own aligned `44px` top header (`TitleBarHidden` with dynamic traffic-light inset on whichever column is leftmost).
-  - Col 1 titlebar houses Workspace toggle, `Fetch All` / `Pull FF` icon buttons, and Refresh (eliminating the extra batch-button row beneath filters).
-  - Col 2 titlebar houses repo name, `LFS` badge (only when LFS active), and `Flow ▾`.
-  - Col 3 titlebar houses active branch pill, compact `Fetch | Pull ▾ | Push` sync cluster, icon-first `Stash` & dynamic `Open In ▾`, collapsible `⌘F` Commit Search button, and `⚙` Settings button.
-  - Strictly one Col 1 toggle and one Col 2 toggle render across all four `[Col1Visible, Col2Visible]` visibility combinations.
-- **100% Native Vector Icons (`cmd/grove-gui/views/icons.go`)**: All toolbar, sidebar, modal, Compare Clear, and LFS status glyphs draw crisp `1.25px` stroke paths via `ui.Painter` (zero fallback Unicode `✕`/`○`/`●`), plus a muted Twin-Pine watermark in empty Diff states.
+- **Fork-Style Responsive Unified Top Bar & Aligned Pane Sub-Headers (`cmd/grove-gui/views/toolbar.go`, `root.go`, `main.go`)**:
+  - Single full-width macOS unified toolbar (`TitleBarHiddenInset`) scaling cleanly with `UISize (10–18px)` via `MetricsForFontSize`: `ToolbarHeight` (`48→64px`, `52px` default), `ToolbarIconSize` (`14→19px`), `ToolbarCapsuleHeight` (`29→41px`), and un-capped `FontCaption`/`FontBodySm` labels (superseding the earlier fixed `44px` 3-column split titlebars).
+  - **Left Zone**: Stable non-teleporting Col 1 & Col 2 rail toggles (strictly one each across all `[Col1Visible, Col2Visible]` combinations) plus borderless Fork-style icon-above-label primary actions (`Fetch`, `Pull ▾` with split strategy menu, `Push`, `Stash`) with compact numeric count badges (`Pull ↓N` / `Push ↑N` preserved on `.Label()`/`.Tooltip()`).
+  - **Center Zone**: Inset **Status Capsule** (`BgInput`, `MaxWidth(440)`) displaying `repo / branch [wt]` and alert-only health dot when idle, transitioning in-place to spinner + progress message + `Stop` cancel button while busy (zero layout shift even at `960×600` with `UISize=18`).
+  - **Right Zone**: Fork-style `Open In ▾` and `Settings` (`⌘,`).
+  - **Aligned `SubHeaderHeight` Strip Beneath**: Col 1 (`REPOS` + scaled `Fetch All` / `Pull FF` / `Refresh`), Col 2 (`repo name` + `LFS` badge when enabled + `Flow ▾`, narrow `<210px` clamp only when LFS active), and Col 3 (`ALL COMMITS` + in-pane `Filter commit history (⌘F)` search, matching `Filter repositories…`, `Filter refs…`, and `Filter files…`).
+- **100% Native Scaled Vector Icons (`cmd/grove-gui/views/icons.go`)**: All toolbar, sidebar, modal, Compare Clear, and LFS status glyphs draw crisp `ui.Painter` stroke paths (`ui.Scaling` for responsive toolbar icons, zero fallback Unicode `✕`/`○`/`●`), plus a muted Twin-Pine watermark in empty Diff states.
 - **Native 8-Menu macOS App Menu Bar (`cmd/grove-gui/main.go`)**: `Grove | File | Edit | View | Repository | Branch | Window | Help`.
 - **Fixed-Height Sidebar Rows (`views/sidebar.go`)**: Strict single-line `RepoRowHeight` (no wrapping/phantom blank lines across narrow splits).
 
@@ -1996,7 +1996,7 @@ Sections 14.1–14.6 supersede conflicting earlier V1–V9 layout/color details 
 
 ### 14.3 Feedback, Persistent Error Details & Cancellable Sync Progress (V21)
 - **Toasts (`views/toast.go`, `state.go`)**: Success/info notices auto-dismiss after `3.5s` (verified via `LiveRoot` overlay unmount regression); Git errors (`formatGitError`) and batch warnings stay persistent until dismissed, offering `Details` (monospace error modal + `Copy`) or `View Report` (`BatchReportModal` with click-to-jump on both failed and skipped repositories).
-- **Cancellable Progress (`views/toolbar.go`)**: `2px` Jade-Teal progress indicator along the titlebar during sync/batch operations plus a readable `toolbarBusyPill` (`>=72px` text width even at `960×600`) with a `Stop` cancel button.
+- **Cancellable Progress (`views/toolbar.go`)**: Full-width `2px` Jade-Teal progress indicator along the bottom edge of the unified toolbar during sync/batch operations plus in-place progress text (`>=140px` readable width even at `960×600` & `UISize=18`) and `Stop` cancel button inside the center Status Capsule.
 
 ### 14.4 Configurable `Open In` & Zero Hardcoded App Labels (V22)
 - `internal/core/workspace/apps.go` scans `/Applications`, `~/Applications`, and `/System/Applications/Utilities` for installed Editors, Terminals, and Git GUIs.

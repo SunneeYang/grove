@@ -197,7 +197,7 @@ hidden_repos = []
 - **GitFlowService / LFSService / HealthService**：Git Flow 全生命周期、Git LFS 指针/锁/清理、健康体检与保养
 
 ## 7. 双端展示层概要
-- **GUI（`cmd/grove-gui`，详参见 `DESIGN_VISUAL.md` §14）**：Grove 2.0 *"Quiet Precision"* 3 栏布局（`Workspace Tree` × `Repo Navigator` × `Main Stage`）、44px 三栏通顶标题栏、Fork 式 `Local Changes`、富媒体与语义 Diff 画布、`980×700` 响应式设置页与首次启动目录引导。
+- **GUI（`cmd/grove-gui`，详参见 `DESIGN_VISUAL.md` §14）**：Grove 2.0 *"Quiet Precision"* 3 栏布局（`Workspace Tree` × `Repo Navigator` × `Main Stage`）、Fork 式全宽响应式顶栏（随 `UISize 10–18px` 缩放，含中央状态胶囊与齐平三栏副顶栏）、Fork 式 `Local Changes`、富媒体与语义 Diff 画布、`980×700` 响应式设置页与首次启动目录引导。
 - **TUI + CLI（`cmd/grove`，详参见 `DESIGN_TUI.md` §8）**：与 GUI 对齐的 Grove 2.0 *"Quiet Precision"* 3 档响应式终端驾驶舱（Wide ≥132 / Medium 96–131 / Narrow <96），涵盖安全暗化遮罩弹窗、`Ctrl+K`/`:` 命令面板、全量鼠标点击/滚轮、`,` 5 页设置与首次引导、动态 `o` Open In、Fork 风格目录级暂存/放弃、`kqueue` 实时刷新，以及全套纯 Go 词级/AST/语义/表格/半块图片 Diff + 1 列 Minimap，同时保留 `status / dirty / fetch / health / clean` 脚本友好 CLI。
 
 ## 8. 安全护栏与测试策略
