@@ -13,6 +13,7 @@ import (
 type Metrics struct {
 	UISize, MonoSize                                                                                   int
 	FontCaption, FontBodySm, FontBody, FontModalTitle, FontMono, FontMonoMeta                          float32
+	ToolbarHeight, ToolbarIconSize, ToolbarCapsuleHeight                                               float32
 	RepoRowHeight, WorktreeRowHeight, ExplorerRowHeight, CommitRowHeight, RefPillHeight, FileRowHeight float32
 	DiffLineHeight, HunkHeaderHeight, SearchHeight, SubHeaderHeight, InspectorBarHeight                float32
 	DiffCharWidth, GutterColWidth, AuthorColWidth, HashColWidth, DateColWidth                          float32
@@ -34,10 +35,14 @@ func MetricsForFontSize(uiSize, monoSize int) Metrics {
 	commit, search := max(22, 24+step), max(22, 24+step)
 	line := float32(math.Round(float64(mono + 8 + max(0, (mono-12)*0.5))))
 	ceil := func(v float32) float32 { return float32(math.Ceil(float64(v))) }
+	toolbarH := max(48, 52+step)
+	toolbarIcon := float32(math.Round(float64(15 + (u-12)*0.7)))
+	toolbarCapsule := max(28, 32+float32(math.Round(float64((u-12)*1.5))))
 	return Metrics{
 		UISize: uiSize, MonoSize: monoSize,
 		FontCaption: caption, FontBodySm: u, FontBody: u + 1, FontModalTitle: u + 3,
 		FontMono: mono, FontMonoMeta: meta,
+		ToolbarHeight: toolbarH, ToolbarIconSize: toolbarIcon, ToolbarCapsuleHeight: toolbarCapsule,
 		RepoRowHeight: max(24, 28+step), WorktreeRowHeight: max(20, 24+step),
 		ExplorerRowHeight: max(20, 22+step), CommitRowHeight: commit, RefPillHeight: max(16, commit-6),
 		FileRowHeight: max(20, 24+step), DiffLineHeight: line, HunkHeaderHeight: max(24, line+8, search+2),
@@ -85,7 +90,7 @@ const (
 	CommitSummaryBarHeight   float32 = 28
 	FileTreeIndentStep       float32 = 14
 	ConflictBannerHeight     float32 = 36
-	ToolbarHeight            float32 = 44
+	ToolbarHeight            float32 = 52
 	SubHeaderHeight          float32 = 32
 	GroupHeaderHeight        float32 = 24
 	RepoRowHeight            float32 = 28

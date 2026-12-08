@@ -15,7 +15,6 @@ type SplitState struct {
 	WorkspaceWidth, RepoNavWidth               *ui.Signal[float32]
 	Col1Visible, Col2Visible                   *ui.Signal[bool]
 	focusTarget                                *ui.Signal[searchFocus]
-	commitSearchOpen                           *ui.Signal[bool]
 	ChangesWidth                               *ui.Signal[float32]
 	ChangesUnstagedPct                         *ui.Signal[float32]
 	HistoryTopPct                              *ui.Signal[float32]
@@ -48,7 +47,6 @@ func NewSplitStateFor(cfg config.UIConfig) *SplitState {
 		Col1Visible:      ui.NewSignal(cfg.ShowWorkspaceTree),
 		Col2Visible:      ui.NewSignal(cfg.ShowRepoNav),
 		focusTarget:      ui.NewSignal(searchFocus{}),
-		commitSearchOpen: ui.NewSignal(false),
 		settingsOpen:     ui.NewSignal(false),
 		settingsTab:      ui.NewSignal(SettingsAppearance),
 		refQuery:         ui.NewSignal(""),
@@ -123,48 +121,45 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 			})
 			ui.Column().Style(paneStyle...).Children(func() {
 				windowSize := ui.Current().Size()
-				ui.DynamicOn(splits.visibleColumns, func(visible [2]bool) {
-					focused := splits.focusTarget.Peek()
-					navMin := theme.RepoNavMinWidth
-					if !visible[0] {
-						navMin = theme.RepoNavWidth
-					}
-					minimum := theme.MainStageMinWidth
-					if visible[1] {
-						minimum += navMin + 1
-					}
-					workspaceWidth := func() float32 {
-						return max(theme.WorkspaceMinWidth, min(splits.WorkspaceWidth.Get(), windowSize.Get().Width-minimum-1))
-					}
-					stageWidth := func() float32 {
-						width := windowSize.Get().Width
-						if visible[0] {
-							width -= workspaceWidth() + 1
-						}
+				appToolbar(read, palette, act, splits, func() float32 { return windowSize.Get().Width })
+				ui.Column().Style(paneStyle...).Children(func() {
+					ui.DynamicOn(splits.visibleColumns, func(visible [2]bool) {
+						focused := splits.focusTarget.Peek()
+						navMin := theme.RepoNavMinWidth
+						minimum := theme.MainStageMinWidth
 						if visible[1] {
-							width -= max(navMin, min(splits.RepoNavWidth.Get(), width-theme.MainStageMinWidth-1)) + 1
+							minimum += navMin + 1
 						}
-						return width
-					}
-					stage := func() { mainWorkspace(read, palette, act, splits, visible, stageWidth) }
-					right := stage
-					if visible[1] {
-						right = func() {
-							ui.Split(splits.RepoNavWidth, func() { repoExplorer(read, palette, act, splits, visible) }, stage).
-								Limits(ui.SplitLimits{FirstMin: navMin, FirstMax: theme.RepoNavMaxWidth, SecondMin: theme.MainStageMinWidth}).
-								Reset(theme.RepoNavWidth).Style(paneStyle...)
+						workspaceWidth := func() float32 {
+							return max(theme.WorkspaceMinWidth, min(splits.WorkspaceWidth.Get(), windowSize.Get().Width-minimum-1))
 						}
-					}
-					if visible[0] {
-						ui.Split(splits.WorkspaceWidth, func() { workspaceSidebar(read, palette, act, splits, visible, workspaceWidth) }, right).
-							Limits(ui.SplitLimits{FirstMin: theme.WorkspaceMinWidth, FirstMax: theme.WorkspaceMaxWidth, SecondMin: minimum}).
-							Reset(theme.WorkspaceWidth).Style(paneStyle...)
-					} else {
-						right()
-					}
-					if focused.field == focusCommits || focused.field == focusRefs && visible[1] || focused.field == focusWorkspace && visible[0] {
-						splits.focusTarget.Set(searchFocus{focused.field, visible})
-					}
+						repoNavWidth := func() float32 {
+							avail := windowSize.Get().Width
+							if visible[0] {
+								avail -= workspaceWidth() + 1
+							}
+							return max(navMin, min(splits.RepoNavWidth.Get(), avail-theme.MainStageMinWidth-1))
+						}
+						stage := func() { mainWorkspace(read, palette, act, splits, visible) }
+						right := stage
+						if visible[1] {
+							right = func() {
+								ui.Split(splits.RepoNavWidth, func() { repoExplorer(read, palette, act, splits, visible, repoNavWidth) }, stage).
+									Limits(ui.SplitLimits{FirstMin: navMin, FirstMax: theme.RepoNavMaxWidth, SecondMin: theme.MainStageMinWidth}).
+									Reset(theme.RepoNavWidth).Style(paneStyle...)
+							}
+						}
+						if visible[0] {
+							ui.Split(splits.WorkspaceWidth, func() { workspaceSidebar(read, palette, act, splits, visible, workspaceWidth) }, right).
+								Limits(ui.SplitLimits{FirstMin: theme.WorkspaceMinWidth, FirstMax: theme.WorkspaceMaxWidth, SecondMin: minimum}).
+								Reset(theme.WorkspaceWidth).Style(paneStyle...)
+						} else {
+							right()
+						}
+						if focused.field == focusCommits || focused.field == focusRefs && visible[1] || focused.field == focusWorkspace && visible[0] {
+							splits.focusTarget.Set(searchFocus{focused.field, visible})
+						}
+					})
 				})
 			})
 			ui.DynamicOn(func() uint64 {
@@ -196,9 +191,8 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 		})
 }
 
-func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool, width func() float32) {
+func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
 	ui.Column().Style(paneStyle...).Children(func() {
-		stageTitlebar(read, palette, act, splits, visible, width)
 		ui.Dynamic(func() {
 			if vm := read(); vm.OperationState.InProgress {
 				ConflictBanner(palette(), *vm, act)
@@ -219,7 +213,7 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 			case "stash":
 				stashPreview(read, palette, act, splits, diffView)
 			case "history":
-				historyHeader(read, palette, act)
+				historyHeader(read, palette, act, splits, visible)
 				ui.SplitVerticalPercent(splits.HistoryTopPct, func() {
 					HistoryGraph(read, palette, act, &splits.historyScroll)
 				}, func() {

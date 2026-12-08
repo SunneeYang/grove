@@ -26,9 +26,6 @@ func (s *SplitState) visibleColumns() [2]bool {
 }
 
 func (s *SplitState) focusSearch(field string) {
-	if field == focusCommits {
-		s.commitSearchOpen.Set(true)
-	}
 	s.focusTarget.Set(searchFocus{field, s.visibleColumns()})
 }
 

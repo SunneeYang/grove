@@ -41,7 +41,6 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 		return reflect.DeepEqual(a, b)
 	})
 	draggingGroup, dragOverGroup := ui.NewSignal(""), ui.NewSignal("")
-	titleBar := ui.Current().TitleBar()
 
 	return ui.Column().
 		Style(
@@ -55,20 +54,21 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 			s.Overflow(s.Clip),
 		).
 		Children(func() {
-			splitTitlebar(palette, func(p theme.Palette) s.Color { return p.BgSidebar }, true, func() {
-				ui.Row().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(4), s.Align(s.Center)).Children(func() {
-					ui.Dynamic(func() {
-						p, vm := palette(), read()
-						railWidth := float32(24)
-						railToggle(p, splits.Col1Visible, false, workspaceToggleLabel)
-						if !visible[1] {
-							railWidth += 24 + 4
-							railToggle(p, splits.Col2Visible, true, repoNavToggleLabel)
-						}
-						ui.Spacer()
-						compact := width() < titleBar.Get().Left+10+railWidth+2*4+3*26+2*4+12
-						workspaceToolbarActions(p, vm, act, compact)
-					})
+			ui.Row().Style(
+				s.Width(s.Fill), s.Height(func() s.Length { return s.Px(palette().SubHeaderHeight) }), s.NoShrink(true),
+				s.Padding(0, 8, 0, 10), s.Gap(4), s.Align(s.Center),
+				s.Background(func() s.Color { return palette().BgSidebar }),
+				s.BorderWidth(0, 0, 1, 0), s.BorderColor(func() s.Color { return palette().BorderHairline }),
+			).Children(func() {
+				ui.Dynamic(func() {
+					p, vm := palette(), read()
+					ui.Text("REPOS").Style(
+						s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Semibold),
+						s.LetterSpacing(0.6), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"),
+					)
+					btnSz := max(24, min(32, p.SearchHeight))
+					compact := width() < 3*btnSz+4+24
+					workspaceToolbarActions(p, vm, act, compact, btnSz)
 				})
 			})
 			// Keep repository filters together above the list.
@@ -85,7 +85,7 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 					s.Width(s.Fill),
 					s.Height(func() s.Length { return s.Px(palette().SearchHeight + 2) }),
 					s.Padding(0, 26, 0, 28),
-					s.FontSize(func() float32 { return min(palette().FontBodySm, 14) }),
+					s.FontSize(func() float32 { return palette().FontBodySm }),
 					s.Background(func() s.Color { return palette().BgInput }),
 					s.Radius(theme.RadiusMd),
 				)
@@ -158,7 +158,7 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 		})
 }
 
-func workspaceToolbarActions(p theme.Palette, vm *ViewModel, act Actions, compact bool) {
+func workspaceToolbarActions(p theme.Palette, vm *ViewModel, act Actions, compact bool, btnSz float32) {
 	busy := toolbarBusy(vm)
 	batchDisabled := busy || vm.TotalRepos == 0
 	fetchAll := func() {
@@ -171,11 +171,12 @@ func workspaceToolbarActions(p theme.Palette, vm *ViewModel, act Actions, compac
 			act.BatchPullFF("")
 		}
 	}
+	iconSz := max(12, p.ToolbarIconSize-2)
 	const fetchLabel = "Fetch All Repositories (⌥⇧⌘F)"
 	const pullLabel = "Pull All Repositories FF-Only (⌥⇧⌘P)"
 	const refreshLabel = "Refresh All Repositories (⌘R)"
 	if compact {
-		toolbarIconButton(p, "Workspace sync actions", "Workspace sync actions", vecFetch, false, nil).
+		toolbarScaledIconButton(p, "Workspace sync actions", "Workspace sync actions", icFetch, btnSz, iconSz, false, nil).
 			PopoverMenuButton(func(menu *ui.Menu) {
 				menu.Item(fetchLabel).Disabled(batchDisabled).OnClick(fetchAll)
 				menu.Item(pullLabel).Disabled(batchDisabled).OnClick(pullAll)
@@ -183,10 +184,10 @@ func workspaceToolbarActions(p theme.Palette, vm *ViewModel, act Actions, compac
 			}, toolbarMenu(p))
 		return
 	}
-	ui.Row().Style(s.Gap(4), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-		toolbarIconButton(p, "Fetch All", fetchLabel, vecFetch, batchDisabled, fetchAll)
-		toolbarIconButton(p, "Pull FF", pullLabel, vecPull, batchDisabled, pullAll)
-		toolbarIconButton(p, "Refresh all repositories", refreshLabel, vecRefresh, busy, act.RefreshAll)
+	ui.Row().Style(s.Gap(2), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+		toolbarScaledIconButton(p, "Fetch All", fetchLabel, icFetch, btnSz, iconSz, batchDisabled, fetchAll)
+		toolbarScaledIconButton(p, "Pull FF", pullLabel, icPull, btnSz, iconSz, batchDisabled, pullAll)
+		toolbarScaledIconButton(p, "Refresh all repositories", refreshLabel, icRefresh, btnSz, iconSz, busy, act.RefreshAll)
 	})
 }
 

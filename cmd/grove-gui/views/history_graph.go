@@ -17,82 +17,76 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func historyHeader(read func() *ViewModel, palette func() theme.Palette, act Actions) {
+func historyHeader(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
 	type filters struct {
 		palette       theme.Palette
 		file, compare string
 	}
-	ui.DynamicOn(func() filters {
-		vm := read()
-		key := filters{palette: palette(), file: vm.CommitFileFilter}
-		if vm.CompareCommitHash != "" {
-			key.compare = "Compare " + vm.CompareLabelA + " ↔ " + vm.CompareLabelB
-		}
-		return key
-	}, func(key filters) {
-		if key.file == "" && key.compare == "" {
-			return
-		}
-		p := key.palette
-		stageHeader(palette, 6).Children(func() {
-			if key.file != "" {
-				fileHistoryChip(p, key.file, act.ClearCommitFileFilter)
-			}
-			if label := key.compare; label != "" {
-				ui.ButtonBase().Label("Clear comparison").Tooltip(label).OnClick(act.ClearCompare).
-					Style(s.Height(max(22, p.SearchHeight-2)), s.Padding(0, 6), s.Gap(4), s.Radius(4), s.Align(s.Center),
-						s.Background(p.AccentSubtle), s.BorderWidth(1), s.BorderColor(p.BorderFocus), s.MaxWidth(240), s.MinWidth(64), s.Shrink(1)).
-					Children(func() {
-						ui.Text(label).Style(s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
-							s.TextColor(p.Accent), s.SingleLine(true), s.Ellipsis("…"))
-						vecClose(p.Accent)
-					})
-			}
+	stageHeader(palette, 8).Children(func() {
+		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(6), s.Align(s.Center)).Children(func() {
+			ui.DynamicOn(func() filters {
+				vm := read()
+				key := filters{palette: palette(), file: vm.CommitFileFilter}
+				if vm.CompareCommitHash != "" {
+					key.compare = "Compare " + vm.CompareLabelA + " ↔ " + vm.CompareLabelB
+				}
+				return key
+			}, func(key filters) {
+				p := key.palette
+				if key.file == "" && key.compare == "" {
+					ui.Text("ALL COMMITS").Style(
+						s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.LetterSpacing(0.6),
+						s.TextColor(p.TextMuted), s.SingleLine(true), s.MinWidth(0), s.Ellipsis("…"),
+					)
+					return
+				}
+				if key.file != "" {
+					fileHistoryChip(p, key.file, act.ClearCommitFileFilter)
+				}
+				if label := key.compare; label != "" {
+					ui.ButtonBase().Label("Clear comparison").Tooltip(label).OnClick(act.ClearCompare).
+						Style(s.Height(max(22, p.SearchHeight-2)), s.Padding(0, 6), s.Gap(4), s.Radius(4), s.Align(s.Center),
+							s.Background(p.AccentSubtle), s.BorderWidth(1), s.BorderColor(p.BorderFocus), s.MaxWidth(240), s.MinWidth(64), s.Shrink(1)).
+						Children(func() {
+							ui.Text(label).Style(s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
+								s.TextColor(p.Accent), s.SingleLine(true), s.Ellipsis("…"))
+							vecClose(p.Accent)
+						})
+				}
+			})
 		})
+		commitSearch(read, palette, act, splits, visible)
 	})
 }
 
-func commitSearch(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool, compact func() bool) {
+func commitSearch(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
 	search, changed := bindInputSignal(func() inputSnapshot {
 		vm := read()
 		return inputSnapshot{vm.CommitSearch, vm.InputEdits.CommitSearch}
 	}, act.SetCommitSearch)
 	const tip = "Search Commits or SHA (⌘F)"
-	ui.DynamicOn(func() bool { return splits.commitSearchOpen.Get() || search.Get() != "" }, func(open bool) {
-		if !open {
-			ui.DynamicOn(palette, func(p theme.Palette) {
-				toolbarIconButton(p, "Search commits", tip, vecSearch, false, func() { splits.focusSearch(focusCommits) })
-			})
-			return
-		}
-		ui.SearchField(search).Placeholder("Message or SHA…").OnChange(changed).
-			OnTextKey(func(key ui.TextKey) bool {
-				if key.Key != ui.KeyEscape || key.Mods != 0 || key.Text() != "" {
-					return false
-				}
-				splits.focusTarget.Set(searchFocus{})
-				splits.commitSearchOpen.Set(false)
-				return true
-			}).Label("Filter commit history").Tooltip(tip).
-			FocusBind(splits.focusTarget, searchFocus{focusCommits, visible}).
-			Style(s.Width(180), s.MaxWidth(func() s.Length {
-				if compact() {
-					return s.Px(120)
-				}
-				return s.Px(180)
-			}), s.MinWidth(110), s.Height(26), s.MinHeight(0), s.Padding(func() s.Edges {
+	ui.SearchField(search).Placeholder("Message or SHA…").OnChange(changed).
+		OnTextKey(func(key ui.TextKey) bool {
+			if key.Key != ui.KeyEscape || key.Mods != 0 || key.Text() != "" {
+				return false
+			}
+			splits.focusTarget.Set(searchFocus{})
+			return true
+		}).Label("Filter commit history").Tooltip(tip).
+		FocusBind(splits.focusTarget, searchFocus{focusCommits, visible}).
+		Style(
+			s.Width(func() s.Length { return s.Px(min(260, max(170, palette().FontBodySm*14))) }),
+			s.MinWidth(120), s.Shrink(1),
+			s.Height(func() s.Length { return s.Px(palette().SearchHeight) }), s.MinHeight(0),
+			s.Padding(func() s.Edges {
 				if search.Get() == "" {
-					return s.Pad(0, 6, 0, 26)
+					return s.Pad(0, 8, 0, 26)
 				}
 				return s.Pad(0, 24, 0, 26)
-			}), s.FontSize(func() float32 {
-				if compact() {
-					return min(palette().FontCaption, 11)
-				}
-				return min(palette().FontCaption, 12)
-			}), s.Radius(theme.RadiusMd),
-				s.Background(func() s.Color { return palette().BgInput }))
-	})
+			}),
+			s.FontSize(func() float32 { return palette().FontCaption }), s.Radius(theme.RadiusMd),
+			s.Background(func() s.Color { return palette().BgInput }),
+		)
 }
 
 func stageHeader(palette func() theme.Palette, gap float32) ui.Element {

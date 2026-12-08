@@ -197,13 +197,15 @@ func TestV6NavigatorAndGitFlowSheets(t *testing.T) {
 			tester := ui.NewTester(func() {
 				Root(vm, Actions{OpenActionDialog: func(d ActionDialog) { dialog = d }, OpenLFSModal: func() { lfsOpened = true }}, splits)
 			}, 960, 600)
+			p := theme.ForAppearanceAndScale(vm.DarkMode, scale[0], scale[1])
+			wantPillH := max(22, p.SearchHeight-2)
 			flow, flowOK := tester.AccessNamed("Flow ▾")
 			lfs, lfsOK := tester.AccessNamed("LFS")
 			local, localOK := tester.Find("Local Changes")
-			if !flowOK || !lfsOK || !localOK || flow.Bounds.H != 22 || lfs.Bounds.H != 22 ||
+			if !flowOK || !lfsOK || !localOK || flow.Bounds.H != wantPillH || lfs.Bounds.H != wantPillH ||
 				flow.Bounds.Y != lfs.Bounds.Y || flow.Bounds.Y+flow.Bounds.H > local.Y ||
 				flow.Bounds.X+flow.Bounds.W > local.X+local.W+8 || lfs.Bounds.X+lfs.Bounds.W > flow.Bounds.X {
-				t.Fatalf("repo header at %v: LFS=%+v Flow=%+v local changes=%+v", scale, lfs.Bounds, flow.Bounds, local)
+				t.Fatalf("repo header at %v: LFS=%+v Flow=%+v wantH=%.1f local changes=%+v", scale, lfs.Bounds, flow.Bounds, wantPillH, local)
 			}
 			navLeft := min(splits.WorkspaceWidth.Get()+1, 960-theme.MainStageMinWidth-theme.RepoNavMinWidth)
 			if clearance := lfs.Bounds.X - navLeft - 8 - 4; clearance < 44 {
@@ -881,24 +883,28 @@ func TestSettingsToolbarFitsWithMacTrafficLights(t *testing.T) {
 			}, 960, 600)
 			tester.SetTitleBar(ui.TitleBar{Height: 28, Left: 76})
 
+			p := theme.ForAppearanceAndScale(tc.dark, tc.ui, tc.mono)
 			for _, want := range []struct {
 				label string
 				minW  float32
 			}{
-				{"Toggle Workspace Tree (⌘1)", 24},
-				{"Toggle Repo Navigator (⌘2)", 24},
-				{"Fetch", 38}, {"Pull ↓12", 55}, {"Push ↑3", 45}, {"Stash", 26},
-				{"Repository health warning", 20}, {"Open In", 34},
-				{"Refresh all repositories", 24}, {"Settings", 24},
+				{"Toggle Workspace Tree (⌘1)", 28},
+				{"Toggle Repo Navigator (⌘2)", 28},
+				{"Fetch", 40}, {"Pull ↓12", 44}, {"Pull options", 14}, {"Push ↑3", 44}, {"Stash", 40},
+				{"Repository health warning", 22}, {"Open In", 54}, {"Settings", 48},
 			} {
 				entry, ok := tester.AccessNamed(want.label)
 				r := entry.Bounds
-				if !ok || r.X < 76 || r.X+r.W > 960 || r.Y+r.H > theme.ToolbarHeight || r.W+.01 < want.minW || r.H < 12 {
-					t.Errorf("%q is clipped or too narrow at 960×600: %+v", want.label, r)
+				if !ok || r.X < 76 || r.X+r.W > 960 || r.Y < 0 || r.Y+r.H > p.ToolbarHeight+.01 || r.W+.01 < want.minW || r.H < 20 {
+					t.Errorf("%q is clipped or too narrow at 960×600: %+v (toolbarH=%.1f)", want.label, r, p.ToolbarHeight)
 				}
 			}
+			refresh, ok := tester.AccessNamed("Refresh all repositories")
+			if !ok || refresh.Bounds.Y < p.ToolbarHeight || refresh.Bounds.Y+refresh.Bounds.H > p.ToolbarHeight+p.SubHeaderHeight+.01 || refresh.Bounds.W < 24 {
+				t.Errorf("workspace refresh outside Col 1 header: %+v", refresh.Bounds)
+			}
 			health, hasHealth := tester.AccessNamed("Health")
-			if tester.HasExactText("Aa ▾") || hasHealth && health.Bounds.Y < theme.ToolbarHeight {
+			if tester.HasExactText("Aa ▾") || hasHealth && health.Bounds.Y < p.ToolbarHeight {
 				t.Fatal("legacy toolbar controls are still present")
 			}
 			v6Click(t, tester, "Repository health warning")
@@ -937,20 +943,18 @@ func TestSplitTitlebarLayout(t *testing.T) {
 						tester := ui.NewTester(func() { LiveRoot(snapshot, Actions{}, splits) }, float32(size[0]), float32(size[1]))
 						tester.SetTitleBar(ui.TitleBar{Height: 28, Left: 76, Bottom: 25})
 
-						checkBar := func(left, right float32, labels ...string) {
+						p := theme.ForAppearanceAndScale(dark, font, font)
+						if !tester.DragRegionAt(ui.Point{X: 96, Y: 3}) {
+							t.Error("unified toolbar does not drag the window")
+						}
+						checkRow := func(minY, maxY, left, right float32, labels ...string) {
 							t.Helper()
-							if left == 0 {
-								left = 86
-							}
-							if !tester.DragRegionAt(ui.Point{X: left + 10, Y: 3}) {
-								t.Errorf("titlebar beginning at x=%.1f does not drag the window", left)
-							}
 							for _, label := range labels {
 								node, ok := tester.AccessNamed(label)
 								r := node.Bounds
-								if !ok || r.X < left-.01 || r.X+r.W > right+.01 || r.Y < 0 || r.Y+r.H > theme.ToolbarHeight+.01 ||
-									r.W < 14 || r.H < 20 || label == "Settings" && r.W != 26 || label == "Search commits" && r.W != 26 || label == "Filter commit history" && r.W < 110 {
-									t.Errorf("%q clipped or overlapping in titlebar [%.1f, %.1f]: %+v", label, left, right, r)
+								if !ok || r.X < left-.01 || r.X+r.W > right+.01 || r.Y < minY-.01 || r.Y+r.H > maxY+.01 ||
+									r.W < 14 || r.H < 20 {
+									t.Errorf("%q clipped or overlapping in [%.1f, %.1f]×[%.1f, %.1f]: %+v", label, left, right, minY, maxY, r)
 								}
 								left = max(left, r.X+r.W)
 							}
@@ -958,7 +962,7 @@ func TestSplitTitlebarLayout(t *testing.T) {
 						var edges []float32
 						toggles := map[string]int{workspaceToggleLabel: 0, repoNavToggleLabel: 0}
 						for _, node := range tester.AccessAll() {
-							if node.Role == ui.RoleSplitter && node.Bounds.Y == 0 && node.Bounds.H == size[1] {
+							if node.Role == ui.RoleSplitter && math.Abs(float64(node.Bounds.Y-p.ToolbarHeight)) <= 1 && math.Abs(float64(node.Bounds.H-(size[1]-p.ToolbarHeight))) <= 1 {
 								edges = append(edges, node.Bounds.Center().X)
 							}
 							if _, ok := toggles[node.Name]; ok && node.Role == ui.RoleButton {
@@ -974,41 +978,37 @@ func TestSplitTitlebarLayout(t *testing.T) {
 						if !ok || firstButton.Bounds.X != 86 {
 							t.Errorf("leftmost rail toggle did not start after the traffic lights: %+v", firstButton.Bounds)
 						}
+						checkRow(0, p.ToolbarHeight, 86, size[0],
+							workspaceToggleLabel, repoNavToggleLabel,
+							"Fetch", "Pull ↓456", "Pull options", "Push ↑123", "Stash",
+							"Repository health warning", "Open In", "Settings",
+						)
+						fetchNode, _ := tester.AccessNamed("Fetch")
+						if fetchNode.Bounds.H != p.ToolbarHeight-8 {
+							t.Errorf("Fetch button height = %.1f, want %.1f (scaled to %dpx UI font)", fetchNode.Bounds.H, p.ToolbarHeight-8, font)
+						}
+						subTop, subBot := p.ToolbarHeight, p.ToolbarHeight+p.SubHeaderHeight
 						left := float32(0)
 						if visible[0] {
-							labels := []string{workspaceToggleLabel}
-							if !visible[1] {
-								labels = append(labels, repoNavToggleLabel)
-							}
-							checkBar(0, edges[0], append(labels, "Fetch All", "Pull FF", "Refresh all repositories")...)
+							checkRow(subTop, subBot, 0, edges[0], "Fetch All", "Pull FF", "Refresh all repositories")
 							left, edges = edges[0], edges[1:]
 						}
 						if visible[1] {
-							labels := []string{repoNavToggleLabel, "LFS", "Flow ▾"}
-							if !visible[0] {
-								labels = append([]string{workspaceToggleLabel}, labels...)
-							}
-							checkBar(left, edges[0], labels...)
+							checkRow(subTop, subBot, left, edges[0], "LFS", "Flow ▾")
 							left = edges[0]
 						}
-						var labels []string
-						if !visible[0] && !visible[1] {
-							labels = append(labels, workspaceToggleLabel, repoNavToggleLabel)
-						}
-						labels = append(labels, "Repository health warning", "Fetch", "Pull ↓456", "Pull options", "Push ↑123", "Stash", "Open In")
-						checkBar(left, size[0], append(labels, "Search commits", "Settings")...)
-						v6Click(t, tester, "Search commits")
-						checkBar(left, size[0], append(labels, "Filter commit history", "Settings")...)
+						checkRow(subTop, subBot, left, size[0], "Filter commit history")
+						v6Click(t, tester, "Filter commit history")
 						if !tester.Focused("Filter commit history") {
 							t.Fatal("click did not focus commit search")
 						}
 						tester.Key(0, ui.KeyEscape)
-						if _, ok := tester.AccessNamed("Search commits"); !ok {
-							t.Fatal("Escape did not collapse empty commit search")
+						if tester.Focused("Filter commit history") {
+							t.Fatal("Escape did not blur empty commit search")
 						}
 						graph, ok := tester.Find("GRAPH")
-						if !ok || graph.Y < theme.ToolbarHeight+1 || graph.Y >= theme.ToolbarHeight+18 {
-							t.Errorf("plain history has an unexpected header gap: GRAPH=%+v", graph)
+						if !ok || graph.Y < subBot || graph.Y >= subBot+22 {
+							t.Errorf("history table did not sit directly below the subheader: GRAPH=%+v subBot=%.1f", graph, subBot)
 						}
 
 						filtered := vm
@@ -1016,15 +1016,45 @@ func TestSplitTitlebarLayout(t *testing.T) {
 						filtered.CompareLabelA, filtered.CompareLabelB = "main", "topic"
 						snapshot.Set(&filtered)
 						tester.Frame()
-						p := theme.ForAppearanceAndScale(dark, font, font)
-						if after, _ := tester.Find("GRAPH"); after.Y-graph.Y != p.SubHeaderHeight ||
+						if after, _ := tester.Find("GRAPH"); after.Y != graph.Y ||
 							!tester.HasExactText("File: theme.go") || !tester.HasExactText("Compare main ↔ topic") {
-							t.Errorf("contextual chips did not occupy a single bar: graph moved %.1f px", after.Y-graph.Y)
+							t.Errorf("contextual chips shifted history header or were missing: graph moved %.1f px", after.Y-graph.Y)
 						}
 					})
 				}
 			}
 		}
+	}
+}
+
+func TestToolbarScalesWithUIFontSize(t *testing.T) {
+	vm := sampleViewModel()
+	vm.MiddleTab = TabHistory
+	vm.SelectedWorktree.Branch = "feat/topbar-scale"
+	vm.SelectedWorktree.IsMain = false
+	vm.Branches = []model.BranchInfo{{Name: "feat/topbar-scale", IsCurrent: true, Ahead: 3, Behind: 1}}
+	vm.LFSStatus = model.LFSStatus{Enabled: true, PointerCount: 2}
+	snapshot := ui.NewSignal(&vm)
+	tester := ui.NewTester(func() { LiveRoot(snapshot, Actions{}, NewSplitState()) }, 1440, 840)
+
+	var prevFetchH, prevBranchH, prevFlowH float32
+	for _, size := range []int{12, 15, 18} {
+		next := vm
+		next.UIFontSize, next.MonoFontSize = size, size
+		snapshot.Set(&next)
+		tester.Frame()
+
+		fetch, ok := tester.AccessNamed("Fetch")
+		branch, branchOK := tester.Find("feat/topbar-scale")
+		flow, flowOK := tester.AccessNamed("Flow ▾")
+		if !ok || !branchOK || !flowOK {
+			t.Fatalf("size=%d missing controls: fetch=%v branch=%v flow=%v", size, ok, branchOK, flowOK)
+		}
+		if fetch.Bounds.H <= prevFetchH || branch.H <= prevBranchH || flow.Bounds.H <= prevFlowH {
+			t.Errorf("size=%d did not grow monotonically: fetchH=%.1f(prev %.1f) branchH=%.1f(prev %.1f) flowH=%.1f(prev %.1f)",
+				size, fetch.Bounds.H, prevFetchH, branch.H, prevBranchH, flow.Bounds.H, prevFlowH)
+		}
+		prevFetchH, prevBranchH, prevFlowH = fetch.Bounds.H, branch.H, flow.Bounds.H
 	}
 }
 
@@ -1386,25 +1416,28 @@ func TestTitlebarOperationProgress(t *testing.T) {
 	tester := ui.NewTester(func() {
 		LiveRoot(snapshot, Actions{CancelOperation: func() { cancelled = true }}, nil)
 	}, 960, 600)
+	p := theme.ForAppearanceAndScale(vm.DarkMode, vm.UIFontSize, vm.MonoFontSize)
 	graph, _ := tester.Find("GRAPH")
 	assertProgress := func(value float64, label string, cancellable bool) {
 		t.Helper()
 		progress, ok := tester.AccessByRole(ui.RoleProgress, "Operation progress")
-		if !ok || progress.Now != value || progress.Bounds.H != 2 || progress.Bounds.Y+progress.Bounds.H != theme.ToolbarHeight ||
-			progress.Bounds.W < theme.MainStageMinWidth || progress.Bounds.X+progress.Bounds.W != 960 {
-			t.Errorf("progress bar = %+v, want value %.2f and 2px at bottom of titlebar", progress, value)
+		if !ok || progress.Now != value || progress.Bounds.H != 2 || progress.Bounds.Y+progress.Bounds.H != p.ToolbarHeight ||
+			progress.Bounds.X != 0 || progress.Bounds.W != 960 {
+			t.Errorf("progress bar = %+v, want value %.2f and full-width 2px at bottom of %.1fpx toolbar", progress, value, p.ToolbarHeight)
 		}
 		if after, _ := tester.Find("GRAPH"); after.Y != graph.Y {
 			t.Errorf("progress shifted history from %.1f to %.1f", graph.Y, after.Y)
 		}
 		activity, ok := tester.Find(label)
-		if !ok || activity.W <= 45 || activity.W > 190 || activity.H <= 0 {
+		if !ok || activity.W < 140 || activity.H <= 0 {
 			t.Errorf("activity %q is unreadable: %+v", label, activity)
 		}
 		stop, ok := tester.AccessNamed("Stop")
-		fetch, _ := tester.AccessNamed("Fetch")
-		if ok != cancellable || ok && (stop.Disabled || stop.Description != "Cancel operation" || stop.Bounds.W < 20 || stop.Bounds.X+stop.Bounds.W > fetch.Bounds.X) {
-			t.Errorf("unexpected Cancel operation button: %+v, Fetch: %+v", stop, fetch)
+		stash, _ := tester.AccessNamed("Stash")
+		openIn, _ := tester.AccessNamed("Open In")
+		if ok != cancellable || ok && (stop.Disabled || stop.Description != "Cancel operation" || stop.Bounds.W < 22 ||
+			stop.Bounds.X < stash.Bounds.X+stash.Bounds.W || stop.Bounds.X+stop.Bounds.W > openIn.Bounds.X) {
+			t.Errorf("unexpected Cancel operation button: %+v, Stash: %+v, OpenIn: %+v", stop, stash, openIn)
 		}
 	}
 	scan := vm
@@ -1418,11 +1451,8 @@ func TestTitlebarOperationProgress(t *testing.T) {
 	snapshot.Set(&batch)
 	tester.Frame()
 	assertProgress(12.0/25, "Fetching 12/25 · vast", true)
-	v6Click(t, tester, "Search commits")
+	v6Click(t, tester, "Filter commit history")
 	assertProgress(12.0/25, "Fetching 12/25 · vast", true)
-	if r, ok := tester.Find("Fetching 12/25"); !ok || r.W < 62 {
-		t.Errorf("expanded search obscures the batch count: %+v", r)
-	}
 	v6Click(t, tester, "Stop")
 	if !cancelled {
 		t.Fatal("Stop did not call CancelOperation")
@@ -1458,22 +1488,40 @@ func TestCancellableTitlebarAtMinimumSize(t *testing.T) {
 				Root(vm, Actions{CancelOperation: func() { cancelled = true }}, splits)
 			}, width, height)
 			tester.SetTitleBar(ui.TitleBar{Height: 28, Left: 76, Bottom: 25})
+			p := theme.ForAppearanceAndScale(vm.DarkMode, vm.UIFontSize, vm.MonoFontSize)
 
-			activity, ok := tester.AccessByRole(ui.RoleText, tc.label)
-			if !ok || activity.Bounds.W < 72 {
-				t.Errorf("activity text %q is too narrow: %+v", tc.label, activity.Bounds)
-			}
-			left := activity.Bounds.X + activity.Bounds.W
+			left := float32(86)
 			for _, want := range []struct {
 				label string
 				w, h  float32
 			}{
-				{"Stop", 20, 20}, {"Fetch", 28, 24}, {"Pull ↓456", 22, 24}, {"Pull options", 16, 24}, {"Push ↑123", 28, 24},
-				{"Stash", 26, 26}, {"Open In", 34, 26}, {"Search commits", 26, 26}, {"Settings", 26, 26},
+				{workspaceToggleLabel, 28, 28}, {repoNavToggleLabel, 28, 28},
+				{"Fetch", 48, p.ToolbarHeight - 8}, {"Pull ↓456", 60, p.ToolbarHeight - 8},
+				{"Pull options", 14, p.ToolbarHeight - 8}, {"Push ↑123", 60, p.ToolbarHeight - 8},
+				{"Stash", 48, p.ToolbarHeight - 8},
 			} {
 				button, ok := tester.AccessNamed(want.label)
 				r := button.Bounds
-				if !ok || r.W+.01 < want.w || r.H < want.h || r.X < left-.01 || r.X+r.W > width-12+.01 || r.Y < 0 || r.Y+r.H > theme.ToolbarHeight {
+				if !ok || r.W+.01 < want.w || r.H < want.h || r.X < left-.01 || r.Y < 0 || r.Y+r.H > p.ToolbarHeight+.01 {
+					t.Errorf("%q clipped or overlapping: %+v", want.label, r)
+				}
+				left = r.X + r.W
+			}
+			activity, ok := tester.AccessByRole(ui.RoleText, tc.label)
+			if !ok || activity.Bounds.W < 140 || activity.Bounds.X < left {
+				t.Errorf("activity text %q is too narrow or overlaps actions: %+v (left=%.1f)", tc.label, activity.Bounds, left)
+			}
+			left = activity.Bounds.X + activity.Bounds.W
+			for _, want := range []struct {
+				label string
+				w, h  float32
+			}{
+				{"Stop", 22, 22},
+				{"Open In", 64, p.ToolbarHeight - 8}, {"Settings", 60, p.ToolbarHeight - 8},
+			} {
+				button, ok := tester.AccessNamed(want.label)
+				r := button.Bounds
+				if !ok || r.W+.01 < want.w || r.H < want.h || r.X < left-.01 || r.X+r.W > width-12+.01 || r.Y < 0 || r.Y+r.H > p.ToolbarHeight+.01 {
 					t.Errorf("%q clipped or overlapping: %+v", want.label, r)
 				}
 				left = r.X + r.W
@@ -1560,7 +1608,7 @@ func TestResizableWorkspaceKeepsDividersMounted(t *testing.T) {
 	tester.Frame()
 	ds = dividers()
 	historyRoom := func(windowHeight float32) float64 {
-		return float64(windowHeight - theme.ToolbarHeight - 1)
+		return float64(windowHeight - theme.ToolbarHeight - theme.SubHeaderHeight - 1)
 	}
 	wantTop := float64(theme.HistoryTopDefaultPct) / 100 * historyRoom(840)
 	if len(ds) != 4 || ds[2].Now < wantTop-0.5 || ds[2].Now > wantTop+0.5 || ds[3].Now != 260 {
@@ -1585,7 +1633,7 @@ func TestResizableWorkspaceKeepsDividersMounted(t *testing.T) {
 	if len(ds) != 4 || ds[2].Now > ds[2].Max || ds[3].Now != min(295, ds[3].Max) {
 		t.Fatalf("history panes did not clamp at minimum window size: %+v", ds)
 	}
-	for _, label := range []string{"GRAPH", "HASH", "Branches", "Refresh all repositories", "Search commits"} {
+	for _, label := range []string{"GRAPH", "HASH", "Branches", "Refresh all repositories", "Filter commit history"} {
 		r, ok := tester.Find(label)
 		if !ok || r.X < 0 || r.X+r.W > 960 {
 			t.Errorf("%s overflows the minimum window: %+v", label, r)
@@ -1778,7 +1826,7 @@ func TestHistorySearchIgnoresStaleSnapshotsAndResyncs(t *testing.T) {
 			t.Errorf("history search value = %q, want %q", field.Value, want)
 		}
 	}
-	if err := tester.Click("Search commits"); err != nil {
+	if err := tester.Click("Filter commit history"); err != nil {
 		t.Fatal(err)
 	}
 	const sha = "1453083"

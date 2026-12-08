@@ -9,29 +9,65 @@ import (
 
 type vectorIcon func(s.Color) ui.Element
 
-func lineIcon(width, height float32, data string) vectorIcon {
-	path := ui.MustParsePath(data).Cap(ui.RoundCap).Join(ui.RoundJoin)
+type scaledIcon struct {
+	width, height float32
+	path          *ui.Path
+}
+
+func makeIcon(width, height float32, data string) scaledIcon {
+	return scaledIcon{
+		width:  width,
+		height: height,
+		path:   ui.MustParsePath(data).Cap(ui.RoundCap).Join(ui.RoundJoin),
+	}
+}
+
+func (ic scaledIcon) at(size float32, color s.Color) ui.Element {
+	scale := size / max(ic.width, ic.height)
+	w, h := ic.width*scale, ic.height*scale
+	stroke := (1.25 + max(0, scale-1)*0.35) / scale
+	return ui.Box().Style(s.Width(w), s.Height(h), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+		p.Transform(ui.Scaling(scale, scale).Then(ui.Translation(r.X, r.Y)), func() {
+			p.StrokePath(ic.path, stroke, color)
+		})
+	})
+}
+
+func (ic scaledIcon) fixed() vectorIcon {
 	return func(color s.Color) ui.Element {
-		return ui.Box().Style(s.Width(width), s.Height(height), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
-			p.Transform(ui.Translation(r.X, r.Y), func() { p.StrokePath(path, 1.25, color) })
+		return ui.Box().Style(s.Width(ic.width), s.Height(ic.height), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+			p.Transform(ui.Translation(r.X, r.Y), func() { p.StrokePath(ic.path, 1.25, color) })
 		})
 	}
 }
 
+func lineIcon(width, height float32, data string) vectorIcon {
+	return makeIcon(width, height, data).fixed()
+}
+
 var (
+	icDown     = makeIcon(10, 10, "M2 3.5 L5 6.5 L8 3.5")
+	icRefresh  = makeIcon(13, 13, "M11 5 A4.7 4.7 0 1 0 11 8.5 M11.3 1.8 V5.2 H7.9")
+	icFetch    = makeIcon(12, 12, "M6 1.3 V7.1 M3.8 5 L6 7.2 L8.2 5 M2 8.2 V10.5 H10 V8.2")
+	icPull     = makeIcon(12, 12, "M6 1.5 V10 M2.8 6.8 L6 10 L9.2 6.8")
+	icPush     = makeIcon(12, 12, "M6 10.5 V2 M2.8 5.2 L6 2 L9.2 5.2")
+	icStash    = makeIcon(12, 12, "M1 2 H11 V4.3 H1 Z M2.2 4.3 V10.4 H9.8 V4.3 M4.7 6.6 H7.3")
+	icExternal = makeIcon(12, 12, "M5 2 H1.7 V10.3 H10 V6.8 M7.1 1.6 H10.6 V5.1 M10.6 1.6 L5.6 6.6")
+	icStop     = makeIcon(10, 10, "M2 2 H8 V8 H2 Z")
+
 	vecRepoFolder   = lineIcon(13, 12, "M1 3 Q1 2 2 2 H5 L6.5 3.7 H11 Q12 3.7 12 4.7 V9.5 Q12 10.5 11 10.5 H2 Q1 10.5 1 9.5 Z")
 	vecLocalChanges = lineIcon(13, 13, "M3 1 H7.5 L10.5 4 V12 H3 Z M7.5 1 V4 H10.5 M5.2 6.6 H8.2 M5.2 9.2 H8.2")
 	vecAllCommits   = lineIcon(13, 13, "M1 6.5 H4 M9 6.5 H12 M9 6.5 C9 9.8 4 9.8 4 6.5 C4 3.2 9 3.2 9 6.5 Z")
 	vecRight        = lineIcon(10, 10, "M3.5 2 L6.5 5 L3.5 8")
-	vecDown         = lineIcon(10, 10, "M2 3.5 L5 6.5 L8 3.5")
-	vecRefresh      = lineIcon(13, 13, "M11 5 A4.7 4.7 0 1 0 11 8.5 M11.3 1.8 V5.2 H7.9")
-	vecFetch        = lineIcon(12, 12, "M6 1.3 V7.1 M3.8 5 L6 7.2 L8.2 5 M2 8.2 V10.5 H10 V8.2")
-	vecPull         = lineIcon(12, 12, "M6 1.5 V10 M2.8 6.8 L6 10 L9.2 6.8")
-	vecPush         = lineIcon(12, 12, "M6 10.5 V2 M2.8 5.2 L6 2 L9.2 5.2")
-	vecStash        = lineIcon(12, 12, "M1 2 H11 V4.3 H1 Z M2.2 4.3 V10.4 H9.8 V4.3 M4.7 6.6 H7.3")
-	vecExternal     = lineIcon(12, 12, "M5 2 H1.7 V10.3 H10 V6.8 M7.1 1.6 H10.6 V5.1 M10.6 1.6 L5.6 6.6")
+	vecDown         = icDown.fixed()
+	vecRefresh      = icRefresh.fixed()
+	vecFetch        = icFetch.fixed()
+	vecPull         = icPull.fixed()
+	vecPush         = icPush.fixed()
+	vecStash        = icStash.fixed()
+	vecExternal     = icExternal.fixed()
 	vecSearch       = lineIcon(13, 13, "M9 5.5 A3.5 3.5 0 1 1 2 5.5 A3.5 3.5 0 1 1 9 5.5 Z M8 8 L11.5 11.5")
-	vecStop         = lineIcon(10, 10, "M2 2 H8 V8 H2 Z")
+	vecStop         = icStop.fixed()
 	vecClose        = lineIcon(10, 10, "M2 2 L8 8 M8 2 L2 8")
 	vecCheck        = lineIcon(10, 10, "M1.5 5.2 L3.8 7.5 L8.6 2.8")
 	vecTreeView     = lineIcon(12, 12, "M1 3 Q1 2 2 2 H5 L6.5 3.8 H10 Q11 3.8 11 4.8 V9.4 Q11 10.4 10 10.4 H2 Q1 10.4 1 9.4 Z")
@@ -53,6 +89,23 @@ func vecCircle(filled bool, color s.Color) ui.Element {
 			return
 		}
 		p.Border(circle, color, 1.25, 4)
+	})
+}
+
+func scaledBranchIcon(size float32, color s.Color) ui.Element {
+	scale := size / 11
+	w, h := 11*scale, 10*scale
+	stroke := (1.25 + max(0, scale-1)*0.35) / scale
+	return ui.Box().Style(s.Width(w), s.Height(h), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+		p.Transform(ui.Scaling(scale, scale).Then(ui.Translation(r.X, r.Y)), func() {
+			var path ui.Path
+			path.Cap(ui.RoundCap)
+			path.MoveTo(3, 2).LineTo(3, 8).MoveTo(3, 6).CubeTo(3, 4, 8, 5, 8, 2)
+			for _, dot := range []ui.Point{{X: 3, Y: 2}, {X: 3, Y: 8}, {X: 8, Y: 2}} {
+				p.Fill(ui.Rect{X: dot.X - 1.1, Y: dot.Y - 1.1, W: 2.2, H: 2.2}, color, 1.1)
+			}
+			p.StrokePath(&path, stroke, color)
+		})
 	})
 }
 

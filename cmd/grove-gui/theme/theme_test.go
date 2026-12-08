@@ -40,10 +40,14 @@ func TestMetricsForFontSize(t *testing.T) {
 				{"diff", m.DiffLineHeight, tt.diff, m.FontMono + 8},
 				{"hunk", m.HunkHeaderHeight, tt.hunk, max(m.DiffLineHeight+8, m.SearchHeight+2)},
 				{"search", m.SearchHeight, tt.search, m.FontBodySm + 6},
+				{"toolbar", m.ToolbarHeight, max(48, 52+float32(tt.u-12)*2), m.ToolbarIconSize + m.FontCaption + 18},
 			} {
 				if row.height != row.want || row.height < row.minimum {
 					t.Errorf("%s row = %.1f, want %.1f with minimum %.1f", row.name, row.height, row.want, row.minimum)
 				}
+			}
+			if m.ToolbarCapsuleHeight < m.FontBodySm+14 || m.ToolbarCapsuleHeight >= m.ToolbarHeight-6 {
+				t.Errorf("toolbar capsule = %.1f out of range for toolbar %.1f / font %.1f", m.ToolbarCapsuleHeight, m.ToolbarHeight, m.FontBodySm)
 			}
 			paired := MetricsForFontSize(tt.u, tt.u)
 			if m.HashColWidth != paired.HashColWidth || m.DateColWidth != paired.DateColWidth ||

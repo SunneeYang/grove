@@ -141,7 +141,8 @@ func runApp(cfgPath string) error {
 				window = mygo.NewWindow(mygo.WindowOptions{
 					Title: "Grove", Width: theme.DefaultWindowWidth, Height: theme.DefaultWindowHeight,
 					MinWidth: theme.MinWindowWidth, MinHeight: theme.MinWindowHeight,
-					Hidden: true, StateKey: "grove-main", TitleBarStyle: mygo.TitleBarHidden,
+					Hidden: true, StateKey: "grove-main",
+					TitleBarStyle: mygo.TitleBarHiddenInset, TitleBarHeight: int(theme.ToolbarHeight),
 					BackgroundColor: "light-dark(#f2f3f5, #111215)",
 					Content: ui.View(func() {
 						views.WorkspaceShortcuts(splits, controller.shortcutState, actions)

@@ -4,12 +4,12 @@ import (
 	"cmp"
 	"fmt"
 	"math"
+	"strings"
 
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/config"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
-	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -20,90 +20,152 @@ const (
 	repoNavToggleLabel   = "Toggle Repo Navigator (⌘2)"
 )
 
-func splitTitlebar(palette func() theme.Palette, background func(theme.Palette) s.Color, leftmost bool, children func(), edge ...func()) {
+// appToolbar renders the full-width Fork-style unified macOS toolbar:
+// Left: stable rail toggles + primary Git actions (Fetch, Pull ▾, Push, Stash)
+// Center: inset repo/branch/activity status capsule
+// Right: Open In ▾ and Settings
+func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, width func() float32) {
 	titleBar := ui.Current().TitleBar()
-	ui.Column().Style(s.Width(s.Fill), s.NoShrink(true),
-		s.Height(func() s.Length { return s.Px(max(theme.ToolbarHeight, titleBar.Get().Height)) }),
-		s.Background(func() s.Color { return background(palette()) })).Children(func() {
-		ui.Row().DragWindow().Style(s.Width(s.Fill), s.Height(s.Fill),
+	ui.Column().Style(
+		s.Width(s.Fill), s.NoShrink(true),
+		s.Height(func() s.Length { return s.Px(max(palette().ToolbarHeight, titleBar.Get().Height)) }),
+		s.Background(func() s.Color { return palette().BgToolbar }),
+	).Children(func() {
+		ui.Row().DragWindow().Style(
+			s.Width(s.Fill), s.Height(s.Fill),
 			s.Padding(func() s.Edges {
 				left := float32(12)
-				if leftmost {
-					left = titleBar.Get().Left + 10
+				if inset := titleBar.Get().Left; inset > 0 {
+					left = inset + 10
 				}
 				return s.Pad(0, 12, 0, left)
 			}),
 			s.Gap(8), s.Align(s.Center),
-		).Children(children)
-		ui.Column().Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Bottom(0)).Children(func() {
-			if len(edge) > 0 {
-				edge[0]()
-			} else {
-				ui.Dynamic(func() { HairlineH(palette()) })
-			}
-		})
-	})
-}
-
-func stageTitlebar(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool, width func() float32) {
-	compact := func() bool { return width() < 680 }
-	compactSearch := func(vm *ViewModel) bool {
-		return compact() && vm.MiddleTab == TabHistory && vm.SelectedStash == nil && (splits.commitSearchOpen.Get() || vm.CommitSearch != "")
-	}
-	splitTitlebar(palette, func(p theme.Palette) s.Color { return p.BgCanvas }, !visible[0] && !visible[1], func() {
-		ui.Row().Style(s.MinWidth(0), s.Shrink(1), s.Gap(6), s.Align(s.Center)).Children(func() {
-			ui.DynamicOn(palette, func(p theme.Palette) {
-				if !visible[0] && !visible[1] {
+		).Children(func() {
+			// Left zone: fixed rail toggles + primary Git sync actions.
+			ui.Row().Style(s.NoShrink(true), s.Gap(4), s.Align(s.Center)).Children(func() {
+				ui.DynamicOn(palette, func(p theme.Palette) {
 					railToggle(p, splits.Col1Visible, false, workspaceToggleLabel)
 					railToggle(p, splits.Col2Visible, true, repoNavToggleLabel)
-				}
-			})
-			ui.Dynamic(func() {
-				p, vm := palette(), *read()
-				tight := compactSearch(&vm)
-				toolbarContext(p, vm, tight)
-				toolbarHealthAlert(p, vm, act, splits)
-				if toolbarBusy(&vm) {
-					toolbarBusyPill(p, vm, act, tight)
-				}
-			})
-		})
-		ui.Spacer()
-		ui.Row().Style(s.NoShrink(true), s.Gap(6), s.Align(s.Center)).Children(func() {
-			ui.Dynamic(func() {
-				p, vm := palette(), *read()
-				compactSync := compactSearch(&vm) || compact() && (vm.SyncRunning || vm.BatchRunning)
-				toolbarSync(p, vm, act, compactSync)
-				toolbarOpenIn(p, vm.externalApps(), vm.SelectedWorktreePath == "", act, func() {
-					splits.openSettings(SettingsToolsDiff, act)
+					toolbarGroupSep(p)
+				})
+				ui.Dynamic(func() {
+					p, vm := palette(), *read()
+					padX := forkActionPadX(p, width())
+					toolbarSync(p, vm, act, padX)
 				})
 			})
-			ui.Show(func() bool {
-				vm := read()
-				return vm.MiddleTab == TabHistory && vm.SelectedStash == nil
-			}, func() { commitSearch(read, palette, act, splits, visible, compact) })
-			ui.DynamicOn(palette, func(p theme.Palette) { toolbarSettingsButton(p, splits, act) })
+
+			// Center zone: Fork/Xcode inset repo, branch, and activity capsule.
+			ui.Row().Style(s.Grow(1), s.MinWidth(140), s.Align(s.Center), s.Justify(s.Center), s.Padding(0, 4)).Children(func() {
+				ui.Dynamic(func() {
+					p, vm := palette(), *read()
+					toolbarStatusCapsule(p, vm, act, splits, width())
+				})
+			})
+
+			// Right zone: Open In + Settings.
+			ui.Row().Style(s.NoShrink(true), s.Gap(4), s.Align(s.Center)).Children(func() {
+				ui.Dynamic(func() {
+					p, vm := palette(), *read()
+					padX := forkActionPadX(p, width())
+					toolbarOpenIn(p, vm.externalApps(), vm.SelectedWorktreePath == "", act, func() {
+						splits.openSettings(SettingsToolsDiff, act)
+					}, padX)
+				})
+				ui.Dynamic(func() {
+					p := palette()
+					toolbarSettingsButton(p, splits, act, forkActionPadX(p, width()))
+				})
+			})
 		})
-	}, func() {
-		ui.Dynamic(func() {
-			p, vm := palette(), read()
-			if !toolbarBusy(vm) {
-				HairlineH(p)
-				return
-			}
-			pct := -1.0
-			if prog := vm.BatchProgress; vm.BatchRunning && prog != nil && prog.Total > 0 {
-				pct = float64(prog.Completed) / float64(prog.Total)
-			}
-			ui.ProgressBar(pct).Label("Operation progress").Style(s.Width(s.Fill), s.Height(2),
-				s.TextColor(p.Accent), s.Background(p.BorderHairline))
+
+		ui.Column().Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Bottom(0)).Children(func() {
+			ui.Dynamic(func() {
+				p, vm := palette(), read()
+				if !toolbarBusy(vm) {
+					HairlineH(p)
+					return
+				}
+				pct := -1.0
+				if prog := vm.BatchProgress; vm.BatchRunning && prog != nil && prog.Total > 0 {
+					pct = float64(prog.Completed) / float64(prog.Total)
+				}
+				ui.ProgressBar(pct).Label("Operation progress").Style(
+					s.Width(s.Fill), s.Height(2), s.TextColor(p.Accent), s.Background(p.BorderHairline),
+				)
+			})
 		})
 	})
 }
 
+func forkActionPadX(p theme.Palette, windowWidth float32) float32 {
+	if windowWidth > 0 && windowWidth < 1040 && p.UISize >= 16 {
+		return 6
+	}
+	return 8
+}
+
+func toolbarGroupSep(p theme.Palette) {
+	ui.Box().Style(
+		s.Width(1), s.Height(max(20, p.ToolbarHeight-24)), s.Margin(0, 4),
+		s.Background(p.BorderHairline), s.NoShrink(true),
+	)
+}
+
+func toolbarDivider(p theme.Palette) {
+	ui.Box().Style(
+		s.Width(1), s.Height(s.Fill), s.Background(p.BorderHairline), s.NoShrink(true),
+	)
+}
+
+func forkActionButton(p theme.Palette, label string, icon scaledIcon, iconFg s.Color, badge string, badgeFg, badgeBg s.Color, disabled bool, onClick func(), padX float32, suffix ...func(s.Color)) ui.Element {
+	btnH := p.ToolbarHeight - 8
+	labelFg, hoverBg, pressBg, cursor := p.TextSecondary, p.BgHover, p.BgPressed, s.CursorPointer
+	if disabled {
+		iconFg, labelFg = p.TextMuted, p.TextMuted
+		hoverBg, pressBg, cursor = s.Transparent, s.Transparent, s.CursorDefault
+	}
+	button := ui.ButtonBase().Label(label).Disabled(disabled).
+		Style(
+			s.Direction(s.Vertical), s.Height(btnH), s.Padding(0, padX), s.Gap(2),
+			s.Align(s.Center), s.Justify(s.Center), s.Radius(theme.RadiusMd), s.NoShrink(true),
+			s.Cursor(cursor), s.Hover(s.Background(hoverBg)), s.Pressed(s.Background(pressBg)),
+		)
+	if onClick != nil {
+		button.OnClick(onClick)
+	}
+	return button.Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(3)).Children(func() {
+			icon.at(p.ToolbarIconSize, iconFg)
+			if badge != "" {
+				fg, bg := badgeFg, badgeBg
+				if disabled {
+					fg, bg = p.TextMuted, p.BgControl
+				}
+				ui.Text(badge).Style(
+					s.Padding(0, 4), s.Radius(999), s.Background(bg), s.TextColor(fg),
+					s.Font(theme.FontMono), s.FontSize(max(10, p.FontCaption-1)), s.FontWeight(s.Semibold),
+					s.FontFeatures("tnum"), s.SingleLine(true), s.NoShrink(true),
+				)
+			}
+		})
+		ui.Row().Style(s.Align(s.Center), s.Justify(s.Center), s.Gap(2)).Children(func() {
+			ui.Text(label).Style(
+				s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(labelFg),
+				s.SingleLine(true), s.NoShrink(true),
+			)
+			for _, fn := range suffix {
+				fn(labelFg)
+			}
+		})
+	})
+}
+
+// toolbarButton renders a compact horizontal icon+label button reused by toasts and compare bars.
 func toolbarButton(p theme.Palette, label string, icon vectorIcon, fg s.Color, disabled bool, onClick func()) ui.Element {
 	button := ui.ButtonBase().Label(label).Disabled(disabled).
-		Style(s.Height(26), s.Padding(0, 8), s.Gap(5), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		Style(s.Height(max(24, p.SearchHeight)), s.Padding(0, 8), s.Gap(5), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
 			s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)))
 	if onClick != nil {
 		button.OnClick(onClick)
@@ -111,47 +173,69 @@ func toolbarButton(p theme.Palette, label string, icon vectorIcon, fg s.Color, d
 	return button.Children(func() {
 		icon(fg)
 		if label != "" {
-			ui.Text(label).Style(s.FontSize(min(p.FontBodySm, 12)), s.FontWeight(s.Medium), s.TextColor(fg),
+			ui.Text(label).Style(s.FontSize(p.FontBodySm), s.FontWeight(s.Medium), s.TextColor(fg),
 				s.FontFeatures("tnum"), s.SingleLine(true), s.MinWidth(0), s.Ellipsis("…"))
 		}
 	})
 }
 
-func toolbarIconButton(p theme.Palette, label, tip string, icon vectorIcon, disabled bool, onClick func()) ui.Element {
-	return toolbarButton(p, "", icon, p.TextSecondary, disabled, onClick).
-		Style(s.Width(26), s.Padding(0), s.Radius(theme.RadiusMd)).Label(label).Tooltip(tip)
+func toolbarScaledIconButton(p theme.Palette, label, tip string, icon scaledIcon, size, iconSize float32, disabled bool, onClick func()) ui.Element {
+	fg, hoverBg, pressBg, cursor := p.TextSecondary, p.BgHover, p.BgPressed, s.CursorPointer
+	if disabled {
+		fg, hoverBg, pressBg, cursor = p.TextMuted, s.Transparent, s.Transparent, s.CursorDefault
+	}
+	btn := ui.ButtonBase().Label(label).Tooltip(tip).Disabled(disabled).
+		Style(
+			s.Width(size), s.Height(size), s.Radius(theme.RadiusMd), s.NoShrink(true),
+			s.Align(s.Center), s.Justify(s.Center), s.Cursor(cursor),
+			s.Hover(s.Background(hoverBg)), s.Pressed(s.Background(pressBg)),
+		)
+	if onClick != nil {
+		btn.OnClick(onClick)
+	}
+	return btn.Children(func() { icon.at(iconSize, fg) })
 }
 
 func toolbarChevron(p theme.Palette, label string, disabled bool) ui.Element {
+	fg, hoverBg, pressBg, cursor := p.TextSecondary, p.BgHover, p.BgPressed, s.CursorPointer
+	if disabled {
+		fg, hoverBg, pressBg, cursor = p.TextMuted, s.Transparent, s.Transparent, s.CursorDefault
+	}
 	return ui.ButtonBase().Label(label).Disabled(disabled).
-		Style(s.Width(16), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-			s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed))).
-		Children(func() { vecDown(p.TextSecondary) })
+		Style(
+			s.Width(max(14, p.ToolbarIconSize-2)), s.Height(p.ToolbarHeight-8), s.Radius(theme.RadiusMd),
+			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			s.Cursor(cursor), s.Hover(s.Background(hoverBg)), s.Pressed(s.Background(pressBg)),
+		).
+		Children(func() { icDown.at(max(10, p.ToolbarIconSize-5), fg) })
 }
 
 func railToggle(p theme.Palette, visible *ui.Signal[bool], second bool, label string) {
+	sz := max(28, min(36, p.SearchHeight+4))
+	iconW := float32(math.Round(float64(p.ToolbarIconSize * 1.08)))
+	iconH := float32(math.Round(float64(iconW * 0.82)))
 	button := ui.ButtonBase().Label(label).Tooltip(label).AccessSelected(visible.Get).
 		OnClick(func() { visible.Set(!visible.Get()) }).
-		Style(s.Width(24), s.Height(24), s.Radius(6), s.NoShrink(true),
-			s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgHover))).
+		Style(s.Width(sz), s.Height(sz), s.Radius(theme.RadiusMd), s.NoShrink(true),
+			s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed))).
 		Draw(func(painter *ui.Painter, bounds ui.Rect) {
-			r := ui.Rect{X: bounds.X + (bounds.W-13)/2, Y: bounds.Y + (bounds.H-11)/2, W: 13, H: 11}
+			r := ui.Rect{X: bounds.X + (bounds.W-iconW)/2, Y: bounds.Y + (bounds.H-iconH)/2, W: iconW, H: iconH}
 			fg := p.TextMuted
 			if visible.Get() {
 				fg = p.Accent
-				fill := ui.Rect{X: r.X + 1, Y: r.Y + 1, W: 3.25, H: 9}
+				fill := ui.Rect{X: r.X + 1, Y: r.Y + 1, W: iconW * 0.27, H: iconH - 2}
 				if second {
-					fill.X, fill.W = r.X+3.5, 4
+					fill.X, fill.W = r.X+iconW*0.28, iconW*0.30
 				}
 				painter.Fill(fill, p.Accent.Alpha(.22), 0)
 			}
-			painter.Border(r, fg, 1.25, 2)
-			x := r.X + 4.25
+			painter.Border(r, fg, 1.35, 2.5)
+			x := r.X + iconW*0.32
 			if second {
-				x = r.X + 3.5
-				painter.Line(r.X+7.5, r.Y+1, r.X+7.5, r.Y+10, 1, fg)
+				x = r.X + iconW*0.28
+				painter.Line(r.X+iconW*0.58, r.Y+1, r.X+iconW*0.58, r.Y+iconH-1, 1.1, fg)
 			}
-			painter.Line(x, r.Y+1, x, r.Y+10, 1, fg)
+			painter.Line(x, r.Y+1, x, r.Y+iconH-1, 1.1, fg)
 		})
 	ui.Watch(visible.Get, func(_, _ bool) { button.Repaint() })
 }
@@ -169,11 +253,12 @@ func (vm ViewModel) externalApps() config.ExternalConfig {
 func (vm ViewModel) editorLabel() string {
 	return cmp.Or(vm.externalApps().Editor, "Editor")
 }
+
 func (vm ViewModel) gitGUILabel() string {
 	return cmp.Or(vm.externalApps().GitGUI, "Git GUI")
 }
 
-func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, disabled bool, act Actions, configure func()) {
+func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, disabled bool, act Actions, configure func(), padX float32) {
 	editor, gitGUI, terminal := apps.Editor, apps.GitGUI, apps.Terminal
 	open := func(tool workspace.ExternalTool) func() {
 		return func() {
@@ -182,12 +267,10 @@ func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, disabled bool, a
 			}
 		}
 	}
-	toolbarButton(p, "", func(color s.Color) ui.Element {
-		vecExternal(color)
-		return vecDown(color)
-	}, p.TextSecondary, disabled, nil).Label("Open In").
+	forkActionButton(p, "Open In", icExternal, p.TextPrimary, "", s.Transparent, s.Transparent, disabled, nil, padX, func(fg s.Color) {
+		icDown.at(max(9, p.FontCaption-2), fg)
+	}).Label("Open In").
 		Tooltip(fmt.Sprintf("Open in %s… (⇧⌘O)", cmp.Or(editor, "editor"))).
-		Style(s.Padding(0, 5), s.Gap(3), s.Radius(theme.RadiusMd)).
 		PopoverMenuButton(func(menu *ui.Menu) {
 			menu.Item(cmp.Or(editor, "Default editor")).Subtitle("Default editor").Disabled(editor == "").OnClick(open(workspace.ToolEditor))
 			seen := map[string]bool{strings.ToLower(editor): true}
@@ -228,7 +311,7 @@ func pullModeName(strategy model.PullStrategy) string {
 	}
 }
 
-func toolbarSync(p theme.Palette, vm ViewModel, act Actions, compact bool) {
+func toolbarSync(p theme.Palette, vm ViewModel, act Actions, padX float32) {
 	busy := toolbarBusy(&vm)
 	disabled := vm.SelectedWorktreePath == "" || busy
 
@@ -242,39 +325,31 @@ func toolbarSync(p theme.Palette, vm ViewModel, act Actions, compact bool) {
 			break
 		}
 	}
-	metric := func(label, arrow string, count int, color s.Color) (string, string, s.Color) {
-		text := label
-		if compact {
-			text = ""
-		}
-		if count > 0 {
-			metric := fmt.Sprintf("%s%d", arrow, count)
-			full := label + " " + metric
-			if compact {
-				if busy {
-					return full, "", color
-				}
-				return full, metric, color
-			}
-			return full, full, color
-		}
-		return label, text, p.TextPrimary
+
+	pullLabel, pullBadge, pullFg := "Pull", "", p.TextPrimary
+	if behind > 0 {
+		pullBadge = fmt.Sprint(behind)
+		pullLabel = fmt.Sprintf("Pull ↓%d", behind)
+		pullFg = p.Behind
 	}
-	fetchLabel, fetchText, _ := metric("Fetch", "", 0, p.TextPrimary)
-	pullLabel, pullText, pullColor := metric("Pull", "↓", behind, p.Behind)
-	pushLabel, pushText, pushColor := metric("Push", "↑", ahead, p.Ahead)
+	pushLabel, pushBadge, pushFg := "Push", "", p.TextPrimary
+	if ahead > 0 {
+		pushBadge = fmt.Sprint(ahead)
+		pushLabel = fmt.Sprintf("Push ↑%d", ahead)
+		pushFg = p.Ahead
+	}
 	blocked := disabled || vm.OperationState.InProgress
 	defaultStrategy := vm.defaultPullStrategy()
-	ui.Row().Style(s.Height(26), s.Align(s.Center), s.Radius(6), s.BorderWidth(1), s.BorderColor(p.BorderStrong),
-		s.Background(p.BgControl), s.NoShrink(true), s.Overflow(s.Clip)).Children(func() {
-		toolbarButton(p, fetchText, vecFetch, p.TextPrimary, disabled, act.FetchSelected).
-			Style(s.Height(s.Fill)).Label(fetchLabel).Tooltip("Fetch (⇧⌘F)")
-		toolbarDivider(p)
-		toolbarButton(p, pullText, vecPull, pullColor, blocked, func() {
+
+	forkActionButton(p, "Fetch", icFetch, p.TextPrimary, "", s.Transparent, s.Transparent, disabled, act.FetchSelected, padX).
+		Label("Fetch").Tooltip("Fetch (⇧⌘F)")
+
+	ui.Row().Style(s.Align(s.Center), s.NoShrink(true)).Children(func() {
+		forkActionButton(p, "Pull", icPull, pullFg, pullBadge, p.Behind, p.BehindBg, blocked, func() {
 			if act.PullSelected != nil {
 				act.PullSelected(defaultStrategy)
 			}
-		}).Style(s.Height(s.Fill), s.Padding(0, 2, 0, 8)).Label(pullLabel).Tooltip(pullLabel + " (" + pullModeName(defaultStrategy) + " · ⇧⌘P)")
+		}, padX).Style(s.Padding(0, 2, 0, padX)).Label(pullLabel).Tooltip(pullLabel + " (" + pullModeName(defaultStrategy) + " · ⇧⌘P)")
 		toolbarChevron(p, "Pull options", disabled).PopoverMenuButton(func(m *ui.Menu) {
 			for _, item := range []struct {
 				strategy model.PullStrategy
@@ -296,50 +371,22 @@ func toolbarSync(p theme.Palette, vm ViewModel, act Actions, compact bool) {
 			m.Item("Fast-Forward to Upstream").Disabled(behind == 0 || vm.OperationState.InProgress).
 				OnClick(func() { safeCall(act.FastForwardUpstream) })
 		}, toolbarMenu(p))
-		toolbarDivider(p)
-		toolbarButton(p, pushText, vecPush, pushColor, blocked || (upstream && ahead == 0), act.Push).
-			Style(s.Height(s.Fill)).Label(pushLabel).Tooltip(pushLabel + " (⌘P)")
 	})
-	toolbarIconButton(p, "Stash", "Stash Changes… (⇧⌘S)", vecStash, blocked || len(vm.Changes) == 0 || act.OpenActionDialog == nil, func() {
+
+	forkActionButton(p, "Push", icPush, pushFg, pushBadge, p.Ahead, p.Ahead.Alpha(.15), blocked || (upstream && ahead == 0), act.Push, padX).
+		Label(pushLabel).Tooltip(pushLabel + " (⌘P)")
+
+	forkActionButton(p, "Stash", icStash, p.TextPrimary, "", s.Transparent, s.Transparent, blocked || len(vm.Changes) == 0 || act.OpenActionDialog == nil, func() {
 		act.OpenActionDialog(ActionDialog{Kind: ActionSaveStash})
-	})
-}
-
-func toolbarContext(p theme.Palette, vm ViewModel, compact bool) {
-	if vm.SelectedRepo == nil {
-		return
-	}
-	branch, detached, sha := vm.SelectedRepo.Branch, vm.SelectedRepo.Detached, vm.SelectedRepo.HeadSHA
-	linkedWT := false
-	if wt := vm.SelectedWorktree; wt != nil {
-		branch, detached, linkedWT = wt.Branch, wt.IsDetached, !wt.IsMain
-		sha = cmp.Or(wt.HeadSHA, sha)
-	}
-
-	fg := p.TextPrimary
-	if detached || branch == "" {
-		branch, fg = shortDetached(sha), p.Modified
-	}
-	ui.Row().Tooltip(branch).Style(s.MinWidth(40), s.MaxWidth(200), s.Shrink(4), s.Overflow(s.Clip), s.Height(24), s.Padding(0, 5), s.Gap(4),
-		s.Align(s.Center), s.Radius(12), s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline)).
-		Children(func() {
-			refGlyph(p, refBranch, p.Accent)
-			ui.Text(branch).Style(s.MinWidth(0), s.Ellipsis("…"), s.SingleLine(true), s.TextColor(fg),
-				s.FontSize(min(p.FontCaption, 12)), s.FontWeight(s.Semibold))
-			if linkedWT && !compact {
-				ui.Text("wt").Tooltip("Linked worktree").Style(s.NoShrink(true), s.Padding(0, 3), s.Radius(3),
-					s.Font(theme.FontMono), s.FontSize(10), s.TextColor(p.WorktreeBadge), s.Background(p.WorktreeBadgeBg))
-			}
-		})
+	}, padX).Label("Stash").Tooltip("Stash Changes… (⇧⌘S)")
 }
 
 func toolbarBusy(vm *ViewModel) bool {
 	return vm.Scanning || vm.SyncRunning || vm.BatchRunning || vm.BusyMessage != ""
 }
 
-func toolbarBusyPill(p theme.Palette, vm ViewModel, act Actions, compact bool) {
+func toolbarBusyText(vm ViewModel) string {
 	msg := vm.BusyMessage
-	var label string
 	switch {
 	case vm.BatchRunning:
 		verb := "Fetching"
@@ -349,9 +396,6 @@ func toolbarBusyPill(p theme.Palette, vm ViewModel, act Actions, compact bool) {
 		msg = verb + " repositories…"
 		if prog := vm.BatchProgress; prog != nil && prog.Total > 0 {
 			msg = fmt.Sprintf("%s %d/%d", verb, prog.Completed, prog.Total)
-			if compact {
-				label = msg
-			}
 			if prog.Item.RepoName != "" {
 				msg += " · " + prog.Item.RepoName
 			}
@@ -361,34 +405,98 @@ func toolbarBusyPill(p theme.Palette, vm ViewModel, act Actions, compact bool) {
 	case msg == "":
 		msg = "Synchronizing…"
 	}
-	cancel := vm.SyncRunning || vm.BatchRunning
-	minWidth := float32(60)
-	if cancel {
-		minWidth = 130 // Leave 80px for text alongside the spinner and Stop button.
-	}
-	font := min(p.FontBodySm, 12)
-	if compact {
-		font = min(font, 11)
-	}
-	ui.Row().Label(msg).Tooltip(msg).Style(s.MinWidth(minWidth), s.MaxWidth(190), s.Height(26), s.Padding(0, 5), s.Gap(4),
-		s.NoShrink(label != ""), s.Align(s.Center), s.Radius(theme.RadiusMd), s.Background(p.BgControl)).Children(func() {
-		ui.Spinner().Style(s.Width(12), s.Height(12), s.TextColor(p.Accent), s.NoShrink(true))
-		ui.Text(cmp.Or(label, msg)).Style(s.FontSize(font), s.TextColor(p.TextSecondary),
-			s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
-		if cancel {
-			toolbarIconButton(p, "Stop", "Cancel operation", vecStop, act.CancelOperation == nil, act.CancelOperation).
-				Style(s.Width(20), s.Height(20))
-		}
-	})
+	return msg
 }
 
-func toolbarDivider(p theme.Palette) {
-	ui.Box().Style(
-		s.Width(1),
-		s.Height(s.Fill),
-		s.Background(p.BorderHairline),
-		s.NoShrink(true),
-	)
+func toolbarStatusCapsule(p theme.Palette, vm ViewModel, act Actions, splits *SplitState, windowWidth float32) {
+	busy := toolbarBusy(&vm)
+	justify := s.Center
+	if busy {
+		justify = s.Start
+	}
+
+	tip := ""
+	if busy {
+		tip = toolbarBusyText(vm)
+	} else if vm.SelectedRepo != nil {
+		branch := checkedOutBranch(vm)
+		if branch == "" {
+			sha := vm.SelectedRepo.HeadSHA
+			if vm.SelectedWorktree != nil && vm.SelectedWorktree.HeadSHA != "" {
+				sha = vm.SelectedWorktree.HeadSHA
+			}
+			branch = shortDetached(sha)
+		}
+		tip = vm.SelectedRepo.Name + " / " + branch
+		if vm.SelectedRepo.Group != "" {
+			tip = vm.SelectedRepo.Group + " / " + tip
+		}
+	}
+
+	ui.Row().Tooltip(tip).Style(
+		s.Width(s.Fill), s.MaxWidth(440), s.MinWidth(140), s.Height(p.ToolbarCapsuleHeight),
+		s.Padding(0, 10), s.Gap(6), s.Align(s.Center), s.Justify(justify),
+		s.Radius(8), s.Background(p.BgInput), s.BorderWidth(1), s.BorderColor(p.BorderHairline),
+		s.Overflow(s.Clip),
+	).Children(func() {
+		if busy {
+			msg := toolbarBusyText(vm)
+			spinSz := max(12, p.ToolbarIconSize-3)
+			ui.Spinner().Style(s.Width(spinSz), s.Height(spinSz), s.TextColor(p.Accent), s.NoShrink(true))
+			ui.Text(msg).Style(
+				s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
+				s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"),
+			)
+			toolbarHealthAlert(p, vm, act, splits)
+			if vm.SyncRunning || vm.BatchRunning {
+				stopSz := max(22, p.ToolbarCapsuleHeight-10)
+				toolbarScaledIconButton(p, "Stop", "Cancel operation", icStop, stopSz, max(10, p.ToolbarIconSize-6), act.CancelOperation == nil, act.CancelOperation).
+					Style(s.Background(p.BgControl), s.Radius(theme.RadiusSm))
+			}
+			return
+		}
+
+		if vm.SelectedRepo == nil {
+			ui.Text("No repository selected").Style(
+				s.MinWidth(0), s.FontSize(p.FontBodySm), s.TextColor(p.TextMuted),
+				s.SingleLine(true), s.Ellipsis("…"),
+			)
+			toolbarHealthAlert(p, vm, act, splits)
+			return
+		}
+
+		branch, detached, sha := vm.SelectedRepo.Branch, vm.SelectedRepo.Detached, vm.SelectedRepo.HeadSHA
+		linkedWT := false
+		if wt := vm.SelectedWorktree; wt != nil {
+			branch, detached, linkedWT = wt.Branch, wt.IsDetached, !wt.IsMain
+			sha = cmp.Or(wt.HeadSHA, sha)
+		}
+		fg := p.TextPrimary
+		if detached || branch == "" {
+			branch, fg = shortDetached(sha), p.Modified
+		}
+
+		scaledBranchIcon(max(13, p.ToolbarIconSize-2), p.Accent)
+		if windowWidth == 0 || windowWidth >= 1040 || p.UISize < 16 {
+			ui.Text(vm.SelectedRepo.Name).Style(
+				s.MinWidth(0), s.Shrink(3), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
+				s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"),
+			)
+			ui.Text("/").Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextMuted), s.NoShrink(true))
+		}
+		ui.Text(branch).Style(
+			s.MinWidth(44), s.Shrink(1), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
+			s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"),
+		)
+		if linkedWT {
+			ui.Text("wt").Tooltip("Linked worktree").Style(
+				s.NoShrink(true), s.Padding(1, 5), s.Radius(theme.RadiusSm),
+				s.Font(theme.FontMono), s.FontSize(max(10, p.FontCaption-1)), s.FontWeight(s.Medium),
+				s.TextColor(p.WorktreeBadge), s.Background(p.WorktreeBadgeBg),
+			)
+		}
+		toolbarHealthAlert(p, vm, act, splits)
+	})
 }
 
 func toolbarHealthAlert(p theme.Palette, vm ViewModel, act Actions, splits *SplitState) {
@@ -417,37 +525,55 @@ func toolbarHealthAlert(p theme.Palette, vm ViewModel, act Actions, splits *Spli
 			}
 		}
 	}
+	sz := max(22, p.ToolbarCapsuleHeight-10)
+	dot := max(7, p.ToolbarIconSize*0.44)
 	ui.ButtonBase().Label(label).Tooltip(tooltip).OnClick(func() { safeCall(onClick) }).
-		Style(s.Width(20), s.Height(20), s.Radius(theme.RadiusSm), s.Align(s.Center), s.Justify(s.Center),
+		Style(s.Width(sz), s.Height(sz), s.Radius(theme.RadiusSm), s.Align(s.Center), s.Justify(s.Center),
 			s.NoShrink(true), s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed))).
 		Draw(func(painter *ui.Painter, r ui.Rect) {
 			x, y := r.X+r.W/2, r.Y+r.H/2
-			painter.Fill(ui.Rect{X: x - 3, Y: y - 3, W: 6, H: 6}, color, 3)
+			painter.Fill(ui.Rect{X: x - dot/2, Y: y - dot/2, W: dot, H: dot}, color, dot/2)
 		})
 }
 
-func toolbarSettingsButton(p theme.Palette, splits *SplitState, act Actions) {
-	button := ui.ButtonBase().Label("Settings").Tooltip("Settings… (⌘,)").AccessSelected(splits.settingsOpen.Get).
+func toolbarSettingsButton(p theme.Palette, splits *SplitState, act Actions, padX float32) {
+	btnH := p.ToolbarHeight - 8
+	iconSz := p.ToolbarIconSize
+	open := splits.settingsOpen.Get()
+	bg, iconFg, labelFg := s.Transparent, p.TextPrimary, p.TextSecondary
+	if open {
+		bg, iconFg, labelFg = p.Accent.Alpha(.14), p.Accent, p.Accent
+	}
+	ui.ButtonBase().Label("Settings").Tooltip("Settings… (⌘,)").AccessSelected(splits.settingsOpen.Get).
 		OnClick(func() { splits.toggleSettings(splits.settingsTab.Peek(), act) }).
-		Style(s.Width(26), s.Height(26), s.Radius(6), s.NoShrink(true), s.Cursor(s.CursorPointer),
-			s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed))).
-		Draw(func(painter *ui.Painter, r ui.Rect) {
-			x, y := r.X+r.W/2, r.Y+r.H/2
-			fg := p.TextSecondary
-			if splits.settingsOpen.Get() {
-				painter.Fill(r, p.Accent.Alpha(.14), 6)
-				fg = p.Accent
-			}
-			for i := range 8 {
-				sin, cos := math.Sincos(float64(i) * math.Pi / 4)
-				dx, dy := float32(cos), float32(sin)
-				// Painter.Line is axis-aligned in beta.4.
-				painter.StrokePolyline([][2]float32{{x + dx*4.2, y + dy*4.2}, {x + dx*6.1, y + dy*6.1}}, 1.25, fg)
-			}
-			painter.Border(ui.Rect{X: x - 4.6, Y: y - 4.6, W: 9.2, H: 9.2}, fg, 1.25, 4.6)
-			painter.Border(ui.Rect{X: x - 2, Y: y - 2, W: 4, H: 4}, fg, 1.25, 2)
+		Style(
+			s.Direction(s.Vertical), s.Height(btnH), s.Padding(0, padX), s.Gap(2),
+			s.Align(s.Center), s.Justify(s.Center), s.Radius(theme.RadiusMd), s.NoShrink(true),
+			s.Background(bg), s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)),
+		).
+		Children(func() {
+			ui.Box().Style(s.Width(iconSz), s.Height(iconSz), s.NoShrink(true)).Draw(func(painter *ui.Painter, r ui.Rect) {
+				x, y := r.X+r.W/2, r.Y+r.H/2
+				scale := iconSz / 14
+				stroke := float32(1.25) + max(0, scale-1)*0.3
+				innerR, outerR := 4.4*scale, 6.3*scale
+				for i := range 8 {
+					sin, cos := math.Sincos(float64(i) * math.Pi / 4)
+					dx, dy := float32(cos), float32(sin)
+					// Painter.Line is axis-aligned in beta.4.
+					painter.StrokePolyline([][2]float32{{x + dx*innerR, y + dy*innerR}, {x + dx*outerR, y + dy*outerR}}, stroke, iconFg)
+				}
+				ringR := 4.7 * scale
+				holeR := 2.1 * scale
+				painter.Border(ui.Rect{X: x - ringR, Y: y - ringR, W: ringR * 2, H: ringR * 2}, iconFg, stroke, ringR)
+				painter.Border(ui.Rect{X: x - holeR, Y: y - holeR, W: holeR * 2, H: holeR * 2}, iconFg, stroke, holeR)
+			})
+			ui.Text("Settings").Style(
+				s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(labelFg),
+				s.SingleLine(true), s.NoShrink(true),
+			)
 		})
-	ui.Watch(splits.settingsOpen.Get, func(_, _ bool) { button.Repaint() })
 }
 
 func shortDetached(sha string) string {

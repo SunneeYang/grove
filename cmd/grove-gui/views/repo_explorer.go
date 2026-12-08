@@ -14,12 +14,17 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
+func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool, width func() float32) {
 	query := splits.refQuery
 	draggingRef, dragOverRef := ui.NewSignal(""), ui.NewSignal("")
 	ui.Column().Style(append(paneStyle, s.Background(func() s.Color { return palette().BgPane }), s.Overflow(s.Clip))...).Children(func() {
-		splitTitlebar(palette, func(p theme.Palette) s.Color { return p.BgPane }, !visible[0], func() {
-			ui.Dynamic(func() { repoNavigatorHeader(palette(), read, act, splits, visible[0]) })
+		ui.Row().Style(
+			s.Width(s.Fill), s.Height(func() s.Length { return s.Px(palette().SubHeaderHeight) }), s.NoShrink(true),
+			s.Padding(0, 8, 0, 10), s.Gap(4), s.Align(s.Center),
+			s.Background(func() s.Color { return palette().BgPane }),
+			s.BorderWidth(0, 0, 1, 0), s.BorderColor(func() s.Color { return palette().BorderHairline }),
+		).Children(func() {
+			ui.Dynamic(func() { repoNavigatorHeader(palette(), read, act, width()) })
 		})
 		ui.Dynamic(func() {
 			p := palette()
@@ -71,7 +76,7 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 	})
 }
 
-func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, splits *SplitState, workspaceVisible bool) {
+func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, colWidth float32) {
 	vm := read()
 	title, tip, titleColor := "No repository", "", p.TextMuted
 	if repo := vm.SelectedRepo; repo != nil {
@@ -80,45 +85,47 @@ func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, s
 			tip = repo.Group + " / " + title
 		}
 	}
-	if !workspaceVisible {
-		railToggle(p, splits.Col1Visible, false, workspaceToggleLabel)
+	tight := colWidth > 0 && colWidth < 210 && vm.LFSStatus.Enabled
+	pillFont, pillPad := p.FontCaption, float32(6)
+	if tight {
+		pillFont, pillPad = min(p.FontCaption, 13), 4
 	}
-	railToggle(p, splits.Col2Visible, true, repoNavToggleLabel)
-	ui.Text(title).Tooltip(tip).Style(s.Grow(1), s.MinWidth(0), s.FontSize(min(p.FontBodySm, 14)), s.FontWeight(s.Semibold),
+	pillH := max(22, p.SearchHeight-2)
+	ui.Text(title).Tooltip(tip).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
 		s.TextColor(titleColor), s.SingleLine(true), s.Ellipsis("…"))
 	if vm.LFSStatus.Enabled {
-		repoLFSPill(p, vm.LFSStatus.PointerCount, act)
+		repoLFSPill(p, vm.LFSStatus.PointerCount, act, pillH, pillFont, tight)
 	}
 	cfg := vm.GitFlow
-	pillFont, flowPadding := min(p.FontCaption, 13), float32(6)
-	if vm.LFSStatus.Enabled {
-		pillFont, flowPadding = min(pillFont, 11), 4
-	}
 	fg := p.TextSecondary
 	if _, _, ok := matchGitFlowBranch(cfg, checkedOutBranch(*vm)); cfg.Initialized && ok {
 		fg = p.Accent
 	}
 	ui.ButtonBase().Label("Flow ▾").Disabled(vm.SelectedWorktreePath == "").
-		Style(s.Height(22), s.Padding(0, flowPadding), s.Gap(3), s.Align(s.Center), s.Radius(5), s.NoShrink(true),
+		Style(s.Height(pillH), s.Padding(0, pillPad), s.Gap(3), s.Align(s.Center), s.Radius(5), s.NoShrink(true),
 			s.Hover(s.Background(p.BgHover)), s.Cursor(s.CursorPointer)).
 		PopoverMenuButton(func(menu *ui.Menu) { repoFlowMenu(menu, read(), act) }, toolbarMenu(p)).
 		Children(func() {
 			ui.Text("Flow").Style(s.FontSize(pillFont), s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true))
-			vecChevron(true, fg)
+			icDown.at(max(9, pillFont-2), fg)
 		})
 }
 
-func repoLFSPill(p theme.Palette, count int, act Actions) {
+func repoLFSPill(p theme.Palette, count int, act Actions, height, font float32, tight bool) {
 	fg := p.TextSecondary
 	tip := "Git LFS active — click to manage tracked patterns & files"
 	if count > 0 {
 		fg = p.TextPrimary
 		tip = fmt.Sprintf("Git LFS — %d undownloaded pointer(s) · Click to pull or manage", count)
 	}
+	pad := float32(4)
+	if tight {
+		pad = 3
+	}
 	ui.ButtonBase().Label("LFS").Tooltip(tip).Disabled(act.OpenLFSModal == nil).OnClick(func() { safeCall(act.OpenLFSModal) }).
-		Style(s.Height(22), s.MaxWidth(62), s.Padding(0, 3), s.Gap(2), s.Align(s.Center), s.Radius(5), s.NoShrink(true), s.Cursor(s.CursorPointer),
+		Style(s.Height(height), s.MaxWidth(76), s.Padding(0, pad), s.Gap(3), s.Align(s.Center), s.Radius(5), s.NoShrink(true), s.Cursor(s.CursorPointer),
 			s.Hover(s.Background(p.BgHover)),
-			s.Font(theme.FontMono), s.FontSize(min(p.FontCaption, 11)), s.FontFeatures("tnum")).
+			s.Font(theme.FontMono), s.FontSize(font), s.FontFeatures("tnum")).
 		Children(func() {
 			ui.Text("LFS").Style(s.TextColor(fg), s.NoShrink(true))
 			if count > 0 {
