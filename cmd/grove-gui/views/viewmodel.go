@@ -1,6 +1,7 @@
 package views
 
 import (
+	"cmp"
 	"slices"
 	"time"
 
@@ -146,6 +147,7 @@ type ViewModel struct {
 	CommitsRevision, DiffRevision                                             uint64
 	CommitFileFilter                                                          string
 	HistorySortOrder                                                          model.CommitSortOrder
+	PullStrategy                                                              model.PullStrategy
 	InspectorTab                                                              CommitInspectorTab
 	HasMoreCommits                                                            bool
 	CommitMaxLanes                                                            int
@@ -231,12 +233,17 @@ func (vm *ViewModel) IsLFSPatternTracked(pattern string) bool {
 	return slices.Contains(vm.LFSStatus.TrackedPatterns, pattern)
 }
 
+func (vm ViewModel) defaultPullStrategy() model.PullStrategy {
+	return cmp.Or(vm.PullStrategy, model.PullRebase)
+}
+
 // Actions are safe to invoke from native UI handlers. Work that can block is
 // scheduled by the controller, and results are delivered in later snapshots.
 type Actions struct {
 	SetSearch        func(q string, edit ...uint64)
 	SetFilter        func(f FilterMode)
 	ToggleGroup      func(name string)
+	ReorderGroup     func(source, target string)
 	ToggleRepoExpand func(repoPath string)
 	SelectRepo       func(repoPath string)
 	SelectWorktree   func(repoPath, wtPath string)
@@ -252,6 +259,7 @@ type Actions struct {
 	ForceLoadDiff      func()
 	ToggleSideBySide   func()
 	SetDiffMode        func(sideBySide bool)
+	SetPullStrategy    func(strategy model.PullStrategy)
 	UpdateLayout       func(SplitLayout)
 	StageFile          func(path string)
 	UnstageFile        func(path string)
@@ -313,7 +321,7 @@ type Actions struct {
 	CloseSettings      func()
 	SetSettingsTab     func(tab SettingsTab)
 	SetAppearance      func(mode string)
-	SaveConfig         func(cfg config.Config, rescan bool) error
+	SaveConfig         func(cfg config.Config, tab SettingsTab, rescan bool) error
 
 	FetchSelected       func()
 	PullSelected        func(strategy model.PullStrategy)
@@ -322,6 +330,7 @@ type Actions struct {
 	FastForwardUpstream func()
 	SwitchBranch        func(branch string)
 	FastForwardBranch   func(targetRef string)
+	FastForwardBranchTo func(localBranch, sourceRef string)
 	MergeBranch         func(targetRef string, noFF bool)
 	RebaseBranch        func(ontoRef string)
 	ContinueOperation   func()

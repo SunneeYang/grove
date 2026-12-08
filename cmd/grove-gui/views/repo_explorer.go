@@ -304,52 +304,27 @@ func explorerSection(p theme.Palette, row explorerEntry, read func() *ViewModel,
 	if !row.open {
 		label = "Expand " + row.label
 	}
-	trigger := func(extra ...s.Attr) {
-		ui.ButtonBase().Label(label).Expanded(row.open).OnClick(toggle).
-			Style(s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer)).Style(extra...).Children(func() {
-			disclosureText(p, row.open)
-			refGlyph(p, row.glyph, p.TextMuted)
-			ui.Text(row.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
-				s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
-			if row.count > 0 || row.id == "stashes" || row.id == "tags" {
-				telemetryNum(p, fmt.Sprint(row.count), p.TextMuted)
-			}
-		})
+	trigger := ui.ButtonBase().Label(label).Expanded(row.open).OnClick(toggle).
+		Style(s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer), s.Height(p.ExplorerRowHeight),
+			s.Margin(0, 4), s.Padding(0, 8, 0, 6+float32(row.depth)*12), s.Radius(5), s.Hover(s.Background(p.BgHover)))
+	if row.id == "tags" {
+		trigger.ContextMenu(func(menu *ui.Menu) { explorerTagsMenu(menu, read(), act) })
 	}
-	if row.id != "tags" {
-		trigger(s.Height(p.ExplorerRowHeight), s.Margin(0, 4), s.Padding(0, 8, 0, 6+float32(row.depth)*12),
-			s.Radius(5), s.Hover(s.Background(p.BgHover)))
-		return
-	}
-	hovered := ui.NewSignal(false)
-	openCreate := func() {
-		if act.OpenActionDialog != nil {
-			act.OpenActionDialog(ActionDialog{Kind: ActionCreateTag, Base: "HEAD"})
+	trigger.Children(func() {
+		disclosureText(p, row.open)
+		refGlyph(p, row.glyph, p.TextMuted)
+		ui.Text(row.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
+			s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+		if row.count > 0 || row.id == "stashes" || row.id == "tags" {
+			telemetryNum(p, fmt.Sprint(row.count), p.TextMuted)
 		}
-	}
-	ui.Row().OnHover(hovered.Set).ContextMenu(func(menu *ui.Menu) { explorerTagsMenu(menu, read(), act, openCreate) }).
-		Style(s.Height(p.ExplorerRowHeight), s.Margin(0, 4), s.Padding(0, 4, 0, 6), s.Radius(5), s.Align(s.Center), s.Gap(4),
-			s.Background(func() s.Color {
-				if hovered.Get() {
-					return p.BgHover
-				}
-				return s.Transparent
-			})).Children(func() {
-		trigger(s.Grow(1), s.MinWidth(0), s.Height(s.Fill))
-		MiniAction(p, "+", "Create tag on HEAD…", false, openCreate).
-			Disabled(func() bool { return actionsBlocked(read()) || act.OpenActionDialog == nil }).
-			Style(s.Opacity(func() float32 {
-				if hovered.Get() {
-					return 1
-				}
-				return 0
-			}), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)))
 	})
 }
 
-func explorerTagsMenu(menu *ui.Menu, vm *ViewModel, act Actions, openCreate func()) {
+func explorerTagsMenu(menu *ui.Menu, vm *ViewModel, act Actions) {
 	blocked := actionsBlocked(vm)
-	menu.Item("Create Tag on HEAD…").Disabled(blocked || act.OpenActionDialog == nil).OnClick(openCreate)
+	menu.Item("Create Tag on HEAD…").Disabled(blocked || act.OpenActionDialog == nil).
+		OnClick(func() { act.OpenActionDialog(ActionDialog{Kind: ActionCreateTag, Base: "HEAD"}) })
 	menu.Item("Push All Tags to " + cmp.Or(vm.DefaultRemote, "origin")).Disabled(blocked || len(vm.Tags) == 0 || act.PushAllTags == nil).
 		OnClick(func() { safeCall(act.PushAllTags) })
 }
@@ -395,10 +370,26 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 		vm := read()
 		return endpoint() != "" || (vm.MiddleTab == TabHistory && vm.SelectedStash == nil && vm.HighlightedRef == row.id)
 	}
-	tip, hash := row.label, row.tag.HeadSHA
+	name, hash := row.label, row.tag.HeadSHA
 	b := row.branch
 	if b.FullRef != "" {
-		tip, hash = b.Name, b.HeadSHA
+		name, hash = b.Name, b.HeadSHA
+	}
+	tip := name
+	var ahead, behind string
+	if b.FullRef != "" && !b.IsRemote {
+		if b.Ahead > 0 {
+			ahead = fmt.Sprintf("↑%d", b.Ahead)
+		}
+		if b.Behind > 0 {
+			behind = fmt.Sprintf("↓%d", b.Behind)
+		}
+		if b.Upstream != "" {
+			tip += " → " + b.Upstream
+			if counts := strings.TrimSpace(ahead + " " + behind); counts != "" {
+				tip += " (" + counts + ")"
+			}
+		}
 	}
 	ctx := ui.Current()
 	hovered := ui.NewSignal(false)
@@ -421,7 +412,7 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 			return
 		}
 		if ctx.Modifiers()&(ui.Shift|ui.Cmd) != 0 && act.CompareSelectRef != nil {
-			act.CompareSelectRef(row.id, tip, hash)
+			act.CompareSelectRef(row.id, name, hash)
 		} else if act.JumpToRef != nil {
 			act.JumpToRef(row.id, hash)
 		}
@@ -507,6 +498,16 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 			if row.glyph == refTag {
 				text.Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TagBadge))
 			}
+			if ahead != "" || behind != "" {
+				ui.Row().Style(s.NoShrink(true), s.Gap(4), s.Align(s.Center)).Children(func() {
+					if ahead != "" {
+						telemetryNum(p, ahead, p.Ahead)
+					}
+					if behind != "" {
+						telemetryNum(p, behind, p.Behind)
+					}
+				})
+			}
 			if key.endpoint != "" {
 				compareBadge(p, key.endpoint)
 			}
@@ -517,40 +518,77 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 func explorerBranchMenu(menu *ui.Menu, vm *ViewModel, b model.BranchInfo, act Actions, copyName func()) {
 	blocked := actionsBlocked(vm)
 	current, held := checkedOutBranch(*vm), branchWorktree(*vm, b)
-	currentLabel := cmp.Or(current, "HEAD")
+	currentLabel := "'" + cmp.Or(current, "HEAD") + "'"
 	name := "'" + b.Name + "'"
+	active := !b.IsRemote && b.IsCurrent
+	upstream := "'" + b.Upstream + "'"
+	upstreamRef := cmp.Or(b.UpstreamRef, b.Upstream)
 	open := func(kind ActionKind) { act.OpenActionDialog(ActionDialog{Kind: kind, Target: b, Base: b.FullRef}) }
-	menu.Item("Checkout " + name).Disabled(blocked || b.IsCurrent || (act.ActivateRef == nil && act.SwitchBranch == nil)).
-		OnClick(func() {
-			if act.ActivateRef != nil {
-				act.ActivateRef(b)
-			} else {
-				act.SwitchBranch(b.FullRef)
+	push := func() {
+		menu.Item("Push " + name).Disabled(blocked || act.PushBranch == nil).OnClick(func() { act.PushBranch(b.Name) })
+	}
+	if active {
+		if b.Upstream == "" {
+			menu.Item("Pull (no upstream)").Disabled(true)
+		} else {
+			menu.Item("Pull " + upstream + " (Rebase)").Disabled(blocked || act.PullSelected == nil).
+				OnClick(func() { act.PullSelected(model.PullRebase) })
+			menu.Item("Pull " + upstream + " (Fast-Forward)").Disabled(blocked || act.PullSelected == nil).
+				OnClick(func() { act.PullSelected(model.PullFFOnly) })
+			menu.Item("Fast-Forward " + name + " to " + upstream).Disabled(blocked || b.Behind == 0 || act.FastForwardUpstream == nil).
+				OnClick(func() { act.FastForwardUpstream() })
+			menu.Item("Rebase " + name + " onto " + upstream).Disabled(blocked || act.RebaseBranch == nil).
+				OnClick(func() { act.RebaseBranch(upstreamRef) })
+			menu.Item("Merge " + upstream + " into " + name).Disabled(blocked || act.MergeBranch == nil).
+				OnClick(func() { act.MergeBranch(upstreamRef, false) })
+		}
+		menu.Separator()
+		push()
+	} else {
+		menu.Item("Checkout " + name).Disabled(blocked || (act.ActivateRef == nil && act.SwitchBranch == nil)).
+			OnClick(func() {
+				if act.ActivateRef != nil {
+					act.ActivateRef(b)
+				} else {
+					act.SwitchBranch(b.FullRef)
+				}
+			})
+		if !b.IsRemote && b.Upstream != "" {
+			item := menu.Item("Fast-Forward " + name + " to " + upstream).
+				Disabled(blocked || b.Behind == 0 || held != "" || act.FastForwardBranchTo == nil).
+				OnClick(func() { act.FastForwardBranchTo(strings.TrimPrefix(b.FullRef, "refs/heads/"), upstreamRef) })
+			if held != "" {
+				item.Tooltip("Checked out in " + held)
 			}
-		})
+		}
+	}
 	menu.Item("New Branch from " + name + "…").Disabled(blocked || act.OpenActionDialog == nil).
 		OnClick(func() { open(ActionNewBranch) })
 	if cfg := vm.GitFlow; cfg.Initialized && !b.IsRemote {
 		if kind, short, ok := matchGitFlowBranch(cfg, b.Name); ok {
-			menu.Separator()
 			flowFinishMenuItem(menu, cfg, b, kind, short, held, blocked, act)
 		}
 	}
 	menu.Separator()
-	menu.Item("Fast-Forward to " + name).Disabled(blocked || b.IsCurrent || act.FastForwardBranch == nil).
-		OnClick(func() { act.FastForwardBranch(b.FullRef) })
-	menu.Item("Merge " + name + " into '" + currentLabel + "'").Disabled(blocked || b.IsCurrent || current == "" || act.MergeBranch == nil).
-		OnClick(func() { act.MergeBranch(b.FullRef, false) })
-	menu.Item("Rebase '" + currentLabel + "' onto " + name).Disabled(blocked || b.IsCurrent || current == "" || act.RebaseBranch == nil).
-		OnClick(func() { act.RebaseBranch(b.FullRef) })
-	if !b.IsRemote {
+	if !active {
+		menu.Item("Fast-Forward " + currentLabel + " to " + name).Disabled(blocked || act.FastForwardBranch == nil).
+			OnClick(func() { act.FastForwardBranch(b.FullRef) })
+		menu.Item("Merge " + name + " into " + currentLabel).Disabled(blocked || current == "" || act.MergeBranch == nil).
+			OnClick(func() { act.MergeBranch(b.FullRef, false) })
+		menu.Item("Rebase " + currentLabel + " onto " + name).Disabled(blocked || current == "" || act.RebaseBranch == nil).
+			OnClick(func() { act.RebaseBranch(b.FullRef) })
 		menu.Separator()
-		menu.Item("Push " + name).Disabled(blocked || act.PushBranch == nil).OnClick(func() { act.PushBranch(b.Name) })
-		menu.Item("Rename " + name + "…").Disabled(blocked || act.OpenActionDialog == nil).OnClick(func() { open(ActionRenameBranch) })
-		menu.Item("Delete " + name).Danger().Disabled(blocked || b.IsCurrent || held != "" || act.OpenActionDialog == nil).
-			OnClick(func() { open(ActionDeleteBranch) })
 	}
-	menu.Separator()
+	if !b.IsRemote {
+		if !active {
+			push()
+		}
+		menu.Item("Rename " + name + "…").Disabled(blocked || act.OpenActionDialog == nil).OnClick(func() { open(ActionRenameBranch) })
+		if !active {
+			menu.Item("Delete " + name).Danger().Disabled(blocked || held != "" || act.OpenActionDialog == nil).
+				OnClick(func() { open(ActionDeleteBranch) })
+		}
+	}
 	menu.Item("Copy Branch Name").OnClick(copyName)
 }
 

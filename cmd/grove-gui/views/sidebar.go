@@ -40,6 +40,7 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 	nodes := ui.NewMemoFunc(func() []sidebarNode { return flattenSidebar(*read()) }, func(a, b []sidebarNode) bool {
 		return reflect.DeepEqual(a, b)
 	})
+	draggingGroup, dragOverGroup := ui.NewSignal(""), ui.NewSignal("")
 
 	return ui.Column().
 		Style(
@@ -103,12 +104,13 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 							if act.BatchFetch != nil {
 								act.BatchFetch("")
 							}
-						}).Style(s.Grow(1), s.Basis(0), s.MinWidth(0))
+						}).Style(s.Grow(1), s.Basis(0), s.MinWidth(0)).Tooltip("Fetch All Repositories (⌥⇧⌘F)")
 						ActionButton(p, "Pull FF", BtnSecondary, batchDisabled, func() {
 							if act.BatchPullFF != nil {
 								act.BatchPullFF("")
 							}
-						}).Style(s.Grow(1), s.Basis(0), s.MinWidth(0))
+						}).Style(s.Grow(1), s.Basis(0), s.MinWidth(0)).Tooltip(
+							"Pull All Repositories (⌥⇧⌘P) · Fast-forward only to avoid leaving background repositories mid-rebase")
 					})
 
 					if vm.BatchRunning {
@@ -124,23 +126,25 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 					return
 				}
 				list := ui.List(nodes, func(n sidebarNode) string { return n.key }, func(n sidebarNode, _ ui.ListRow) {
-					if n.kind == sidebarRepo {
+					switch n.kind {
+					case sidebarRepo:
 						sidebarRepoRow(palette, read, n.repo, act)
+						return
+					case sidebarGroup:
+						sidebarGroupRow(palette, read, n.group, act, draggingGroup, dragOverGroup)
 						return
 					}
 					type rowState struct {
-						palette                                   theme.Palette
-						collapsed, repoSelected, worktreeSelected bool
+						palette                        theme.Palette
+						repoSelected, worktreeSelected bool
 					}
 					ui.DynamicOn(func() rowState {
 						vm := read()
 						repoSelected := vm.SelectedRepoPath == n.repo.Path
-						return rowState{palette(), vm.CollapsedGroups[n.group.Name], repoSelected, repoSelected && vm.SelectedWorktreePath == n.worktree.Path}
+						return rowState{palette(), repoSelected, repoSelected && vm.SelectedWorktreePath == n.worktree.Path}
 					}, func(key rowState) {
 						vm, p := *ui.Untrack(read), key.palette
 						switch n.kind {
-						case sidebarGroup:
-							sidebarGroupRow(p, vm, n.group, act)
 						case sidebarWorktree:
 							sidebarWorktreeRow(p, vm, n.repo, n.worktree, n.isLastWT, act)
 						case sidebarAddWorktree:
@@ -243,25 +247,91 @@ func sidebarEmpty(p theme.Palette, vm ViewModel, act Actions) {
 	EmptyState(p, "No repositories found", "Check roots in ~/.config/grove/config.toml.")
 }
 
-func sidebarGroupRow(p theme.Palette, vm ViewModel, group GroupSection, act Actions) {
-	expanded := !vm.CollapsedGroups[group.Name]
+type groupDragPayload struct{ Name string }
+
+func sidebarGroupRow(palette func() theme.Palette, read func() *ViewModel, group GroupSection, act Actions, draggingGroup, dragOverGroup *ui.Signal[string]) {
 	name := group.Name
-	SectionHeader(p, name, len(group.Repos), expanded, func() {
-		if act.ToggleGroup != nil {
-			act.ToggleGroup(name)
-		}
-	}, func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
-			if group.DirtyCount > 0 {
-				Badge(p, fmt.Sprintf("%d dirty", group.DirtyCount), p.Modified, p.Modified.Alpha(0.14))
+	row := ui.Column().Style(s.Width(s.Fill), s.MarginTop(4))
+	if act.ReorderGroup != nil {
+		row.Drag(groupDragPayload{Name: name}).OnDragging(func(active bool) {
+			if active {
+				draggingGroup.Set(name)
+			} else {
+				draggingGroup.Set("")
+				dragOverGroup.Set("")
 			}
-			MiniAction(p, "Fetch", "Fetch group "+name, false, func() {
-				if act.BatchFetch != nil {
-					act.BatchFetch(name)
+		}).OnDragOver(func(v groupDragPayload, over bool) {
+			if over && v.Name != name {
+				dragOverGroup.Set(name)
+			} else if dragOverGroup.Get() == name {
+				dragOverGroup.Set("")
+			}
+		}).OnDrop(func(v groupDragPayload, _ ui.Point) {
+			if v.Name != name {
+				act.ReorderGroup(v.Name, name)
+			}
+		})
+		row.Style(s.Opacity(func() float32 {
+			if draggingGroup.Get() == name {
+				return 0.55
+			}
+			return 1
+		}), s.Background(func() s.Color {
+			if dragOverGroup.Get() == name {
+				return palette().AccentSubtle
+			}
+			return s.Transparent
+		}))
+	}
+	row.Children(func() {
+		type headerState struct {
+			palette  theme.Palette
+			expanded bool
+		}
+		ui.DynamicOn(func() headerState {
+			return headerState{palette(), !read().CollapsedGroups[name]}
+		}, func(state headerState) {
+			p := state.palette
+			SectionHeader(p, name, len(group.Repos), state.expanded, func() {
+				if act.ToggleGroup != nil {
+					act.ToggleGroup(name)
 				}
+			}, func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
+					if group.DirtyCount > 0 {
+						Badge(p, fmt.Sprintf("%d dirty", group.DirtyCount), p.Modified, p.Modified.Alpha(0.14))
+					}
+					MiniAction(p, "Fetch", "Fetch group "+name, false, func() {
+						if act.BatchFetch != nil {
+							act.BatchFetch(name)
+						}
+					})
+				})
 			})
 		})
-	}).Style(s.MarginTop(4))
+		if act.ReorderGroup != nil {
+			dropBelow := func() bool {
+				source := draggingGroup.Get()
+				for _, group := range read().Groups {
+					if group.Name == name {
+						return false
+					}
+					if group.Name == source {
+						return true
+					}
+				}
+				return false
+			}
+			for i, edge := range []s.Attr{s.Top(0), s.Bottom(0)} {
+				ui.Box().Style(s.Position(s.Absolute), edge, s.Left(0), s.Right(0), s.Height(2), s.Background(func() s.Color {
+					if dragOverGroup.Get() == name && dropBelow() == (i == 1) {
+						return palette().Accent
+					}
+					return s.Transparent
+				}))
+			}
+		}
+	})
 }
 
 func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo model.RepoSummary, act Actions) {
@@ -296,11 +366,9 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 		}
 	}
 	busy := func() bool { vm := read(); return vm.BusyMessage != "" || vm.SyncRunning }
-	pull := func(strategy model.PullStrategy) func() {
-		return func() {
-			if act.PullRepo != nil {
-				act.PullRepo(repo.Path, strategy)
-			}
+	pull := func(strategy model.PullStrategy) {
+		if act.PullRepo != nil {
+			act.PullRepo(repo.Path, strategy)
 		}
 	}
 
@@ -319,8 +387,8 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 				act.FetchRepo(repo.Path)
 			}
 		})
-		m.Item("Pull (Fast-Forward)").Disabled(busy()).OnClick(pull(model.PullFFOnly))
-		m.Item("Pull (Rebase)").Disabled(busy()).OnClick(pull(model.PullRebase))
+		m.Item("Pull (Fast-Forward)").Disabled(busy()).OnClick(func() { pull(model.PullFFOnly) })
+		m.Item("Pull (Rebase)").Disabled(busy()).OnClick(func() { pull(model.PullRebase) })
 		m.Separator()
 		m.Item("New Worktree…").OnClick(withRepo(act.OpenCreateWorktreeModal))
 		m.Item("Inspect Health…").OnClick(withRepo(act.OpenHealthModal))
@@ -458,8 +526,10 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 				}
 				if repo.Behind > 0 {
 					label := fmt.Sprintf("↓%d", repo.Behind)
-					button := ui.ButtonBase().Disabled(busy).OnClick(pull(model.PullFFOnly)).
-						Tooltip(fmt.Sprintf("%d commits behind · click to Pull --ff-only", repo.Behind)).
+					button := ui.ButtonBase().Disabled(busy).OnClick(func() { pull(read().defaultPullStrategy()) }).
+						Tooltip(func() string {
+							return fmt.Sprintf("%d commits behind · click to Pull (%s)", repo.Behind, pullModeName(read().defaultPullStrategy()))
+						}).
 						Style(s.Height(max(18, p.SearchHeight-6)), s.Padding(0, 4), s.Radius(4), s.Align(s.Center),
 							s.Background(p.BehindBg), s.Hover(s.Background(p.Behind.Alpha(0.20))),
 							s.Cursor(s.CursorPointer), s.NoShrink(true))

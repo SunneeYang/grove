@@ -103,10 +103,8 @@ func TestV6TagMenusAndSheets(t *testing.T) {
 	if err := tester.Hover("Collapse Tags"); err != nil {
 		t.Fatal(err)
 	}
-	dialog = ActionDialog{}
-	v6Click(t, tester, "Create tag on HEAD…")
-	if dialog.Kind != ActionCreateTag || dialog.Base != "HEAD" {
-		t.Fatalf("create tag micro-button = %+v", dialog)
+	if tester.HasExactText("Create tag on HEAD…") {
+		t.Fatal("Tags still shows a create button on hover")
 	}
 
 	create, input := v6Sheet(t, vm, ActionDialog{Kind: ActionCreateTag, Base: "HEAD"})
@@ -136,6 +134,39 @@ func TestV6TagMenusAndSheets(t *testing.T) {
 	v6Click(t, remove, "Delete Tag")
 	if !input.Option {
 		t.Fatal("remote tag deletion selection was lost")
+	}
+}
+
+func TestExplorerSectionCountAlignment(t *testing.T) {
+	rows := []explorerEntry{
+		{id: "branches", label: "Branches", count: 7},
+		{id: "remote:origin", label: "origin", count: 12, depth: 1},
+		{id: "tags", label: "Tags", count: 123},
+		{id: "stashes", label: "Stashes", count: 0},
+	}
+	vm := &ViewModel{}
+	p := theme.Light()
+	tester := ui.NewTester(func() {
+		ui.Column().Style(s.Width(245)).Children(func() {
+			for _, row := range rows {
+				explorerSection(p, row, func() *ViewModel { return vm }, Actions{}, func() {})
+			}
+		})
+	}, 400, 400)
+	for _, hovered := range []bool{false, true} {
+		if hovered {
+			if err := tester.Hover("Expand Tags"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, row := range rows {
+			section, sectionOK := tester.Find("Expand " + row.label)
+			count, countOK := tester.Find(fmt.Sprint(row.count))
+			if !sectionOK || !countOK || section.H != p.ExplorerRowHeight || count.Y < section.Y ||
+				math.Abs(float64(count.X+count.W-(245-4-8))) > 0.01 {
+				t.Errorf("%s section = %+v, count = %+v (hovered=%v)", row.label, section, count, hovered)
+			}
+		}
 	}
 }
 
@@ -1326,6 +1357,74 @@ func TestHistorySearchIgnoresStaleSnapshotsAndResyncs(t *testing.T) {
 	}
 }
 
+func TestWorkspaceSidebarGroupDragCollapseAndFetch(t *testing.T) {
+	p := theme.Light()
+	vm := ViewModel{
+		Groups: []GroupSection{
+			{Name: "alpha", DirtyCount: 1, Repos: []model.RepoSummary{{Name: "alpha-repo", Path: "/alpha/repo"}}},
+			{Name: "beta", Repos: []model.RepoSummary{{Name: "beta-repo", Path: "/beta/repo"}}},
+		},
+		TotalRepos: 2, DirtyRepos: 1,
+	}
+	snapshot := ui.NewSignal(&vm)
+	var drops [][2]string
+	var fetched string
+	tester := ui.NewTester(func() {
+		workspaceSidebar(snapshot.Get, func() theme.Palette { return p }, Actions{
+			ReorderGroup: func(from, to string) {
+				drops = append(drops, [2]string{from, to})
+			},
+			ToggleGroup: func(name string) {
+				next := *snapshot.Peek()
+				next.CollapsedGroups = map[string]bool{name: !next.CollapsedGroups[name]}
+				snapshot.Set(&next)
+			},
+			BatchFetch: func(name string) { fetched = name },
+		}, NewSplitState(), [2]bool{true, true})
+	}, theme.WorkspaceWidth, 320)
+	source, sourceFound := tester.Find("ALPHA")
+	target, targetFound := tester.Find("BETA")
+	if !sourceFound || !targetFound {
+		t.Fatal("missing group headers")
+	}
+	drag := func(from, to ui.Rect, targetName string, below bool) {
+		t.Helper()
+		fetch, found := tester.Find("Fetch group " + targetName)
+		if !found {
+			t.Fatalf("missing Fetch button for %s", targetName)
+		}
+		destination := ui.Point{X: theme.WorkspaceWidth - 10, Y: to.Center().Y}
+		tester.Press(from.Center(), 0)
+		tester.MoveTo(destination)
+		top := fetch.Center().Y - p.FileRowHeight/2
+		edge := top + 1
+		if below {
+			edge = top + p.FileRowHeight - 1
+		}
+		assertPaintColor(t, tester, 100, int(edge), p.Accent, "group insertion indicator")
+		assertPaintColor(t, tester, 100, int(fetch.Center().Y), p.AccentSubtle.Over(p.BgSidebar), "group drop target")
+		tester.Release(destination)
+	}
+	drag(source, target, "beta", true)
+	drag(target, source, "alpha", false)
+	if want := [][2]string{{"alpha", "beta"}, {"beta", "alpha"}}; !slices.Equal(drops, want) ||
+		snapshot.Peek().CollapsedGroups["alpha"] || snapshot.Peek().CollapsedGroups["beta"] {
+		t.Fatalf("group drag = %v, collapsed = %v", drops, snapshot.Peek().CollapsedGroups)
+	}
+	v6Click(t, tester, "ALPHA")
+	if tester.HasExactText("alpha-repo") || !tester.HasExactText("1 dirty") {
+		t.Fatal("collapse lost the dirty badge or left the repository visible")
+	}
+	v6Click(t, tester, "Fetch group alpha")
+	if fetched != "alpha" || !snapshot.Peek().CollapsedGroups["alpha"] {
+		t.Fatalf("group fetch = %q, collapsed = %v", fetched, snapshot.Peek().CollapsedGroups)
+	}
+	v6Click(t, tester, "ALPHA")
+	if !tester.HasExactText("alpha-repo") {
+		t.Fatal("expanding the group did not restore its repository")
+	}
+}
+
 func TestSidebarBranchAndTelemetryFit(t *testing.T) {
 	for _, font := range []int{12, 15} {
 		for _, branch := range []string{"main", "develop", "feat/login", "release/1.2"} {
@@ -1480,23 +1579,31 @@ func TestToolbarPullMenuAndConflictBanner(t *testing.T) {
 	vm.SelectedWorktree = &vm.SelectedRepo.Worktrees[0]
 	snapshot := ui.NewSignal(&vm)
 	var calls []string
+	var sidebarPulls []model.PullStrategy
 	tester := ui.NewTester(func() {
 		LiveRoot(snapshot, Actions{
-			FetchSelected:       func() { calls = append(calls, "fetch") },
-			Push:                func() { calls = append(calls, "push") },
-			PullSelected:        func(strategy model.PullStrategy) { calls = append(calls, string(strategy)) },
+			FetchSelected: func() { calls = append(calls, "fetch") },
+			Push:          func() { calls = append(calls, "push") },
+			PullSelected:  func(strategy model.PullStrategy) { calls = append(calls, string(strategy)) },
+			PullRepo: func(path string, strategy model.PullStrategy) {
+				if path != "/work/miwu/assets" {
+					t.Errorf("sidebar pull targeted %q", path)
+				}
+				sidebarPulls = append(sidebarPulls, strategy)
+			},
 			FastForwardUpstream: func() { calls = append(calls, "upstream") },
 			ContinueOperation:   func() { calls = append(calls, "continue") },
 			AbortOperation:      func() { calls = append(calls, "abort") },
 			OpenExternal:        func(tool workspace.ExternalTool) { calls = append(calls, string(tool)) },
 		}, nil)
 	}, 960, 600)
+	v6Click(t, tester, "↓3")
 	for _, label := range []string{"Fetch", "Pull ↓2", "Push ↑2"} {
 		if err := tester.Click(label); err != nil {
 			t.Fatalf("click %q: %v", label, err)
 		}
 	}
-	for _, item := range []string{"Pull (Rebase)", "Pull (Merge)", "Fast-Forward to Upstream"} {
+	for _, item := range []string{"Pull (Fast-Forward Only)", "Pull (Merge)", "Fast-Forward to Upstream"} {
 		if err := tester.Click("Pull options"); err != nil {
 			t.Fatalf("open pull menu: %v", err)
 		}
@@ -1504,6 +1611,20 @@ func TestToolbarPullMenuAndConflictBanner(t *testing.T) {
 			t.Fatalf("choose %q: %v", item, err)
 		}
 	}
+	configured := vm
+	configured.PullStrategy = model.PullMerge
+	snapshot.Set(&configured)
+	tester.Frame()
+	v6Click(t, tester, "↓3")
+	if !slices.Equal(sidebarPulls, []model.PullStrategy{model.PullRebase, model.PullMerge}) {
+		t.Errorf("sidebar pull strategies = %v", sidebarPulls)
+	}
+	v6Click(t, tester, "Pull ↓2")
+	v6Click(t, tester, "Pull options")
+	if !tester.HasExactText("git pull --no-rebase · merge if branches diverge · default") {
+		t.Fatal("pull menu did not mark Merge as the default")
+	}
+	tester.Key(0, ui.KeyEscape)
 	conflict := vm
 	conflict.OperationState = model.RepoOperationState{
 		Kind: model.OpRebase, InProgress: true, HasConflicts: true, ConflictFiles: []string{"file.go", "other.go"},
@@ -1532,7 +1653,7 @@ func TestToolbarPullMenuAndConflictBanner(t *testing.T) {
 	if err := tester.Click("Continue"); err != nil {
 		t.Errorf("continue resolved conflict: %v", err)
 	}
-	want := []string{"fetch", "ff-only", "push", "rebase", "merge", "upstream", "abort", string(workspace.ToolGitGUI), "continue"}
+	want := []string{"fetch", "rebase", "push", "ff-only", "merge", "upstream", "merge", "abort", string(workspace.ToolGitGUI), "continue"}
 	if !slices.Equal(calls, want) {
 		t.Errorf("actions = %v, want %v", calls, want)
 	}
@@ -1755,6 +1876,100 @@ func TestActiveRepoExplorerAtBothWindowSizes(t *testing.T) {
 			click("Toggle Repo Navigator (⌘2)")
 			checkBounds("Filter branches and tags")
 		})
+	}
+}
+
+func TestRepoExplorerBranchTelemetry(t *testing.T) {
+	const name = "feature/a-very-long-branch-name-that-needs-an-ellipsis"
+	const upstream = "origin/a-very-long-branch"
+	for _, dark := range []bool{false, true} {
+		for _, size := range []int{12, 15, 18} {
+			p := theme.ForAppearanceAndScale(dark, size, size)
+			measure := ui.NewTester(func() {
+				ui.Row().Children(func() {
+					ui.Text(name).Style(s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold), s.NoShrink(true))
+					telemetryNum(p, "↑123", p.Ahead)
+					telemetryNum(p, "↓45", p.Behind)
+				})
+			}, 1000, 50)
+			for _, width := range []float32{theme.RepoNavMinWidth, theme.RepoNavWidth} {
+				t.Run(fmt.Sprintf("dark=%t/font=%d/width=%.0f", dark, size, width), func(t *testing.T) {
+					vm := sampleViewModel()
+					vm.DarkMode, vm.UIFontSize, vm.MonoFontSize = dark, size, size
+					vm.Branches = []model.BranchInfo{
+						{Name: name, FullRef: "refs/heads/" + name, IsCurrent: true, Upstream: upstream, Ahead: 123, Behind: 45},
+						{Name: "same", FullRef: "refs/heads/same", Upstream: "origin/same"},
+						{Name: "untracked", FullRef: "refs/heads/untracked"},
+						{Name: "origin/remote", FullRef: "refs/remotes/origin/remote", IsRemote: true, Ahead: 77, Behind: 88},
+					}
+					vm.CompareRefA, vm.CompareCommitHash = vm.Branches[0].FullRef, "test"
+					snapshot := ui.NewSignal(&vm)
+					splits := NewSplitState()
+					splits.RepoNavWidth.Set(width)
+					tester := ui.NewTester(func() { LiveRoot(snapshot, Actions{}, splits) }, 1440, 840)
+					bounds := func(text string) ui.Rect {
+						t.Helper()
+						r, ok := tester.Find(text)
+						if !ok || r.W <= 0 || r.H <= 0 {
+							t.Fatalf("missing visible %q: %+v", text, r)
+						}
+						return r
+					}
+					label, ahead, behind, endpoint := bounds(name), bounds("↑123"), bounds("↓45"), bounds("A")
+					naturalLabel, _ := measure.Find(name)
+					if label.W >= naturalLabel.W || label.X+label.W > ahead.X || ahead.X+ahead.W > behind.X || behind.X+behind.W > endpoint.X {
+						t.Fatalf("branch name and telemetry should fit in order: name=%+v ahead=%+v behind=%+v compare=%+v", label, ahead, behind, endpoint)
+					}
+					row, _ := tester.AccessNamed("Branch " + name)
+					for text, badge := range map[string]ui.Rect{"↑123": ahead, "↓45": behind} {
+						natural, _ := measure.Find(text)
+						if math.Abs(float64(badge.W-natural.W)) > 1 || math.Abs(float64(badge.H-natural.H)) > 1 ||
+							badge.X < row.Bounds.X || badge.X+badge.W > row.Bounds.X+row.Bounds.W ||
+							badge.Y < row.Bounds.Y || badge.Y+badge.H > row.Bounds.Y+row.Bounds.H {
+							t.Errorf("%q clipped: got %+v, natural size %+v, row %+v", text, badge, natural, row.Bounds)
+						}
+					}
+					tip := func(branch, want string) {
+						t.Helper()
+						count := func() int {
+							matches := 0
+							for _, text := range tester.Texts() {
+								if text == want {
+									matches++
+								}
+							}
+							return matches
+						}
+						before := count()
+						if err := tester.Hover("Branch " + branch); err != nil {
+							t.Fatal(err)
+						}
+						tester.Advance(time.Second)
+						if count() != before+1 {
+							t.Errorf("hovering branch %q did not show tooltip %q", branch, want)
+						}
+						tester.MoveTo(ui.Point{X: 1400, Y: 800})
+					}
+					tip(name, name+" → "+upstream+" (↑123 ↓45)")
+					tip("same", "same → origin/same")
+					tip("untracked", "untracked")
+					tip("origin/remote", "origin/remote")
+					if tester.HasExactText("↑77") || tester.HasExactText("↓88") {
+						t.Fatal("remote ref rendered local tracking counts")
+					}
+					updated := vm
+					updated.Branches = slices.Clone(vm.Branches)
+					updated.Branches[0].Ahead, updated.Branches[0].Behind = 0, 7
+					snapshot.Set(&updated)
+					tester.Frame()
+					bounds("↓7")
+					if tester.HasExactText("↑123") || tester.HasExactText("↓45") {
+						t.Fatal("branch row kept stale tracking counts")
+					}
+					tip(name, name+" → "+upstream+" (↓7)")
+				})
+			}
+		}
 	}
 }
 
@@ -2135,7 +2350,7 @@ func TestV4NativeBranchCommitAndStashActions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	menu("topic", "Checkout 'topic'", "New Branch from 'topic'…", "Fast-Forward to 'topic'",
+	menu("topic", "Checkout 'topic'", "New Branch from 'topic'…", "Fast-Forward 'develop' to 'topic'",
 		"Merge 'topic' into 'develop'", "Rebase 'develop' onto 'topic'", "Push 'topic'", "Rename 'topic'…", "Delete 'topic'", "Copy Branch Name")
 	choose("Copy Branch Name")
 	if tester.Clipboard() != "topic" {
@@ -2227,6 +2442,88 @@ func TestV4NativeBranchCommitAndStashActions(t *testing.T) {
 	}
 }
 
+func TestExplorerBranchSyncMenus(t *testing.T) {
+	vm := sampleViewModel()
+	vm.SelectedWorktree = &vm.SelectedRepo.Worktrees[0]
+	vm.SelectedWorktreePath = vm.SelectedWorktree.Path
+	vm.Branches = []model.BranchInfo{
+		{Name: "develop", FullRef: "refs/heads/develop", IsCurrent: true, Upstream: "origin/develop", UpstreamRef: "refs/remotes/origin/develop", Behind: 2},
+		{Name: "topic", FullRef: "refs/heads/topic", Upstream: "support/main", UpstreamRef: "refs/heads/support/main", Behind: 1},
+		{Name: "origin/develop", FullRef: "refs/remotes/origin/develop", IsRemote: true},
+	}
+	snapshot := ui.NewSignal(&vm)
+	var call string
+	tester := ui.NewTester(func() {
+		LiveRoot(snapshot, Actions{
+			PullSelected:        func(strategy model.PullStrategy) { call = "pull " + string(strategy) },
+			FastForwardUpstream: func() { call = "ff upstream" },
+			FastForwardBranch:   func(ref string) { call = "ff " + ref },
+			FastForwardBranchTo: func(local, source string) { call = "ff " + local + " to " + source },
+			RebaseBranch:        func(ref string) { call = "rebase " + ref },
+			MergeBranch:         func(ref string, noFF bool) { call = fmt.Sprintf("merge %s %v", ref, noFF) },
+		}, nil)
+	}, 960, 600)
+	tester.SetSystemMenus(true)
+	upstreamFF := "Fast-Forward 'topic' to 'support/main'"
+	for _, tc := range []struct {
+		row   string
+		items []string
+		calls []string
+	}{
+		{"develop", []string{"Pull 'origin/develop' (Rebase)", "Pull 'origin/develop' (Fast-Forward)",
+			"Fast-Forward 'develop' to 'origin/develop'", "Rebase 'develop' onto 'origin/develop'", "Merge 'origin/develop' into 'develop'",
+			"-", "Push 'develop'", "New Branch from 'develop'…", "-", "Rename 'develop'…", "Copy Branch Name"},
+			[]string{"pull rebase", "pull ff-only", "ff upstream", "rebase refs/remotes/origin/develop", "merge refs/remotes/origin/develop false"}},
+		{"topic", []string{"Checkout 'topic'", upstreamFF, "New Branch from 'topic'…", "-", "Fast-Forward 'develop' to 'topic'",
+			"Merge 'topic' into 'develop'", "Rebase 'develop' onto 'topic'", "-", "Push 'topic'", "Rename 'topic'…", "Delete 'topic'", "Copy Branch Name"},
+			[]string{"", "ff topic to refs/heads/support/main", "", "", "ff refs/heads/topic", "merge refs/heads/topic false", "rebase refs/heads/topic"}},
+		{"origin/develop", []string{"Checkout 'origin/develop'", "New Branch from 'origin/develop'…", "-", "Fast-Forward 'develop' to 'origin/develop'",
+			"Merge 'origin/develop' into 'develop'", "Rebase 'develop' onto 'origin/develop'", "-", "Copy Branch Name"},
+			[]string{"", "", "", "ff refs/remotes/origin/develop", "merge refs/remotes/origin/develop false", "rebase refs/remotes/origin/develop"}},
+	} {
+		t.Run(tc.row, func(t *testing.T) {
+			row := "Branch " + tc.row
+			v6RightClick(t, tester, row)
+			if got := tester.Menu(); !slices.Equal(got, tc.items) {
+				t.Fatalf("menu = %q, want %q", got, tc.items)
+			}
+			tester.CloseMenu()
+			for i, want := range tc.calls {
+				if want == "" {
+					continue
+				}
+				call = ""
+				v6RightClick(t, tester, row)
+				if err := tester.ChooseMenuItem(tc.items[i]); err != nil || call != want {
+					t.Fatalf("%q called %q, %v; want %q", tc.items[i], call, err, want)
+				}
+			}
+		})
+	}
+
+	updated := vm
+	repo := *vm.SelectedRepo
+	repo.Worktrees = append(slices.Clone(repo.Worktrees), model.WorktreeInfo{Path: "/work/topic", Branch: "topic"})
+	updated.SelectedRepo = &repo
+	updated.Branches = slices.Clone(vm.Branches)
+	updated.Branches[0].Upstream, updated.Branches[0].UpstreamRef = "", ""
+	snapshot.Set(&updated)
+	tester.Frame()
+	v6RightClick(t, tester, "Branch develop")
+	if !slices.Contains(tester.Menu(), "Pull (no upstream)") {
+		t.Fatal("current branch menu did not explain the missing upstream")
+	}
+	if err := tester.ChooseMenuItem("Pull (no upstream)"); err == nil {
+		t.Fatal("pull was available without an upstream")
+	}
+	tester.CloseMenu()
+	tester.SetSystemMenus(false)
+	v6RightClick(t, tester, "Branch topic")
+	if item, ok := tester.AccessByRole(ui.RoleMenuItem, upstreamFF); !ok || !item.Disabled || item.Description != "Checked out in /work/topic" {
+		t.Fatalf("fast-forward for branch held by another worktree = %+v, present=%v", item, ok)
+	}
+}
+
 func TestWorkspaceShortcutsAndPinnedWidths(t *testing.T) {
 	vm := sampleViewModel()
 	splits := NewSplitState()
@@ -2302,6 +2599,7 @@ func TestForkShortcuts(t *testing.T) {
 			update(func(vm *ViewModel) { vm.CommitMessage, vm.InputEdits.CommitMessage = msg, edit[0] })
 		},
 		FetchSelected: record("fetch"), PullSelected: func(strategy model.PullStrategy) { pull = strategy; record("pull")() },
+		BatchFetch: func(group string) { record("batch fetch:" + group)() }, BatchPullFF: func(group string) { record("batch pull:" + group)() },
 		Push: record("push"), RefreshSelected: record("refresh repo"), RefreshAll: record("refresh all"),
 		OpenActionDialog: func(d ActionDialog) { dialog = d; record(string(d.Kind))() },
 		Commit:           record("commit"), StageAll: record("stage"), UnstageAll: record("unstage"),
@@ -2360,6 +2658,8 @@ func TestForkShortcuts(t *testing.T) {
 	}{
 		{ui.Cmd | ui.Shift, ui.KeyF, "fetch", ""},
 		{ui.Cmd | ui.Shift, ui.KeyP, "pull", ""},
+		{ui.Cmd | ui.Shift | ui.Alt, ui.KeyF, "batch fetch:", ""},
+		{ui.Cmd | ui.Shift | ui.Alt, ui.KeyP, "batch pull:", ""},
 		{ui.Cmd, ui.KeyP, "push", ""},
 		{ui.Cmd | ui.Shift, ui.KeyS, string(ActionSaveStash), ""},
 		{ui.Cmd, ui.KeyN, string(ActionNewBranch), "HEAD"},
@@ -2383,8 +2683,13 @@ func TestForkShortcuts(t *testing.T) {
 			t.Errorf("shortcut for %s = %v, dialog = %+v", tc.want, called, dialog)
 		}
 	}
-	if pull != model.PullFFOnly || editor != workspace.ToolEditor {
+	if pull != model.PullRebase || editor != workspace.ToolEditor {
 		t.Fatalf("pull strategy = %v, editor = %v", pull, editor)
+	}
+	update(func(vm *ViewModel) { vm.PullStrategy = model.PullMerge })
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyP)
+	if pull != model.PullMerge {
+		t.Fatalf("configured pull shortcut used %q", pull)
 	}
 	called = nil
 	v6Click(t, tester, "Commit message")
@@ -2524,7 +2829,7 @@ func TestSettingsSheetLayoutAndKeyboard(t *testing.T) {
 	}
 }
 
-func TestSettingsDiffViewMode(t *testing.T) {
+func TestSettingsDiffAndPullModes(t *testing.T) {
 	for _, size := range [][2]float32{{960, 600}, {1440, 840}} {
 		for _, dark := range []bool{false, true} {
 			for _, font := range []int{12, 15} {
@@ -2540,6 +2845,11 @@ func TestSettingsDiffViewMode(t *testing.T) {
 					}
 					act := Actions{
 						SetDiffMode: setMode, ToggleSideBySide: func() { setMode(!snapshot.Peek().SideBySide) },
+						SetPullStrategy: func(strategy model.PullStrategy) {
+							next := *snapshot.Peek()
+							next.PullStrategy = strategy
+							snapshot.Set(&next)
+						},
 					}
 					tester := ui.NewTester(func() {
 						WorkspaceShortcuts(splits, snapshot.Get, act)
@@ -2570,6 +2880,29 @@ func TestSettingsDiffViewMode(t *testing.T) {
 						}
 					}
 					openSettings()
+					if !tester.HasExactText("Default Pull Mode") {
+						t.Fatal("Default Pull Mode is missing from Appearance")
+					}
+					assertPull := func(label string) {
+						t.Helper()
+						for _, name := range []string{"Rebase", "FF Only", "Merge"} {
+							option, ok := tester.AccessByRole(ui.RoleButton, name)
+							if !ok || option.Bounds.W <= 0 || option.Bounds.H <= 0 || option.Selected != (name == label) {
+								t.Fatalf("pull option %q = %+v, present=%v; want %q selected", name, option, ok, label)
+							}
+						}
+					}
+					assertPull("Rebase")
+					for _, option := range []struct {
+						label    string
+						strategy model.PullStrategy
+					}{{"FF Only", model.PullFFOnly}, {"Merge", model.PullMerge}, {"Rebase", model.PullRebase}} {
+						v6Click(t, tester, option.label)
+						assertPull(option.label)
+						if got := snapshot.Peek().PullStrategy; got != option.strategy {
+							t.Errorf("%q applied %q, want %q", option.label, got, option.strategy)
+						}
+					}
 					assertSelected(true)
 					v6Click(t, tester, "Unified")
 					assertSelected(false)
@@ -2601,6 +2934,7 @@ func TestSettingsDraftsAndLiveAppearance(t *testing.T) {
 	}
 	var rescan bool
 	var saves int
+	var savedTab SettingsTab
 	act := Actions{
 		OpenSettings:       func(tab SettingsTab) { update(func(vm *ViewModel) { vm.SettingsOpen, vm.SettingsTab = true, tab }) },
 		CloseSettings:      func() { update(func(vm *ViewModel) { vm.SettingsOpen = false }) },
@@ -2610,9 +2944,9 @@ func TestSettingsDraftsAndLiveAppearance(t *testing.T) {
 		SetAppearance: func(mode string) {
 			update(func(vm *ViewModel) { vm.AppearanceMode, vm.DarkMode = mode, mode == "dark" })
 		},
-		SaveConfig: func(cfg config.Config, scan bool) error {
+		SaveConfig: func(cfg config.Config, tab SettingsTab, scan bool) error {
 			saves++
-			rescan = scan
+			savedTab, rescan = tab, scan
 			update(func(vm *ViewModel) { vm.Config = &cfg; vm.SettingsSaved++ })
 			return nil
 		},
@@ -2662,8 +2996,16 @@ func TestSettingsDraftsAndLiveAppearance(t *testing.T) {
 	}
 	tester.Key(ui.Cmd, ui.KeyA)
 	tester.Type("5")
+	reordered := []string{"common", "pineapple", "miwu", "other"}
+	update(func(vm *ViewModel) {
+		next := vm.Config.Clone()
+		next.Groups.Order = reordered
+		vm.Config = &next
+	})
+	tester.Frame()
 	v6Click(t, tester, "Save & Rescan")
-	if saves != 1 || !rescan || snapshot.Peek().Config.MaxScanDepth != 5 ||
+	if saves != 1 || savedTab != SettingsWorkspace || !rescan || snapshot.Peek().Config.MaxScanDepth != 5 ||
+		!slices.Equal(snapshot.Peek().Config.Groups.Order, reordered) ||
 		!slices.Equal(snapshot.Peek().Config.Roots, []string{"~/new-workspace"}) {
 		t.Fatalf("workspace save = %d rescan=%v config=%+v", saves, rescan, snapshot.Peek().Config)
 	}
@@ -2672,7 +3014,7 @@ func TestSettingsDraftsAndLiveAppearance(t *testing.T) {
 	tester.Key(ui.Cmd, ui.KeyA)
 	tester.Type("Zed")
 	v6Click(t, tester, "Save")
-	if saves != 2 || rescan || snapshot.Peek().Config.External.Editor != "Zed" {
+	if saves != 2 || savedTab != SettingsToolsDiff || rescan || snapshot.Peek().Config.External.Editor != "Zed" {
 		t.Fatalf("tool save = %d rescan=%v editor=%q", saves, rescan, snapshot.Peek().Config.External.Editor)
 	}
 	v6Click(t, tester, "Default Editor")

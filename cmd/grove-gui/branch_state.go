@@ -178,6 +178,12 @@ func (c *Controller) fastForwardBranch(ref string) {
 	})
 }
 
+func (c *Controller) fastForwardBranchTo(localBranch, sourceRef string) {
+	c.runBranch("", "Fast-forwarding…", "Fast-forward complete.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
+		return c.branch.FastForwardBranchTo(ctx, target, localBranch, sourceRef)
+	})
+}
+
 func (c *Controller) mergeBranch(ref string, noFF bool) {
 	c.runBranch("", "Merging branch…", "Merge complete.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
 		return c.branch.Merge(ctx, target, ref, noFF)

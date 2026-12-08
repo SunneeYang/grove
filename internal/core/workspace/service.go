@@ -45,8 +45,9 @@ type Service struct {
 	bus    *eventbus.Bus
 	wt     *worktree.Service
 
-	mu    sync.RWMutex
-	cache map[string]model.RepoSummary
+	mu         sync.RWMutex
+	cache      map[string]model.RepoSummary
+	groupOrder []string
 }
 
 func NewService(runner *gitexec.Runner, cfg *config.Config, bus *eventbus.Bus, wt *worktree.Service) *Service {
@@ -108,7 +109,8 @@ func (s *Service) Discover(ctx context.Context) ([]RepoLocation, error) {
 			return nil, fmt.Errorf("discover repositories under %q: %w", root, err)
 		}
 	}
-	slices.SortFunc(repos, s.compareLocations)
+	order := s.currentGroupOrder()
+	slices.SortFunc(repos, func(a, b RepoLocation) int { return compareLocations(a, b, order) })
 	return repos, ctx.Err()
 }
 
@@ -141,8 +143,31 @@ func cleanPath(path string) (string, error) {
 	return path, nil
 }
 
-func (s *Service) compareLocations(a, b RepoLocation) int {
-	order := s.cfg.Groups.Order
+// SetGroupOrder changes the order returned by workspace reads without scanning.
+func (s *Service) SetGroupOrder(order []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.groupOrder = append([]string{}, order...)
+}
+
+func (s *Service) currentGroupOrder() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.groupOrder != nil {
+		return s.groupOrder
+	}
+	return s.cfg.Groups.Order
+}
+
+// SortRepos orders repositories using the same ranking as workspace discovery.
+func SortRepos(repos []model.RepoSummary, order []string) {
+	slices.SortFunc(repos, func(a, b model.RepoSummary) int {
+		return compareLocations(RepoLocation{Path: a.Path, Name: a.Name, Group: a.Group},
+			RepoLocation{Path: b.Path, Name: b.Name, Group: b.Group}, order)
+	})
+}
+
+func compareLocations(a, b RepoLocation, order []string) int {
 	rank := func(group string) int {
 		if index := slices.Index(order, group); index >= 0 {
 			return 2 * index
@@ -179,6 +204,7 @@ func (s *Service) ScanAll(ctx context.Context) (_ []model.RepoSummary, err error
 			s.update(repo)
 		}
 	})
+	SortRepos(repos, s.currentGroupOrder())
 	if err := ctx.Err(); err != nil {
 		return slices.DeleteFunc(repos, func(repo model.RepoSummary) bool { return repo.Path == "" }), err
 	}
@@ -272,9 +298,7 @@ func (s *Service) GetCached() []model.RepoSummary {
 		repos = append(repos, repo)
 	}
 	s.mu.RUnlock()
-	slices.SortFunc(repos, func(a, b model.RepoSummary) int {
-		return s.compareLocations(RepoLocation{Path: a.Path, Name: a.Name, Group: a.Group}, RepoLocation{Path: b.Path, Name: b.Name, Group: b.Group})
-	})
+	SortRepos(repos, s.currentGroupOrder())
 	return repos
 }
 

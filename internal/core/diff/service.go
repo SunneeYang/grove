@@ -35,7 +35,7 @@ type DiffOptions struct {
 }
 
 func (s *Service) status(ctx context.Context, repoPath string, args ...string) (gitexec.Status, error) {
-	command := append([]string{"--literal-pathspecs", "status", "--porcelain=v2", "--branch", "--renames", "-z"}, args...)
+	command := append([]string{"--no-optional-locks", "--literal-pathspecs", "status", "--porcelain=v2", "--branch", "--renames", "-z"}, args...)
 	output, err := s.runner.RunBytes(ctx, repoPath, command...)
 	if err != nil {
 		return gitexec.Status{}, err
@@ -72,7 +72,7 @@ func (s *Service) ListChanges(ctx context.Context, repoPath string) ([]model.Fil
 }
 
 func worktreeCommand(staged bool) []string {
-	args := []string{"--literal-pathspecs", "diff"}
+	args := []string{"--no-optional-locks", "--literal-pathspecs", "diff"}
 	if staged {
 		args = append(args, "--cached")
 	}

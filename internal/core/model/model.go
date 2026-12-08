@@ -129,15 +129,16 @@ type CommitGraphRow struct {
 }
 
 type BranchInfo struct {
-	Name       string
-	FullRef    string
-	Upstream   string
-	IsCurrent  bool
-	IsRemote   bool
-	Ahead      int
-	Behind     int
-	HeadSHA    string
-	LastCommit string
+	Name        string
+	FullRef     string
+	Upstream    string
+	UpstreamRef string
+	IsCurrent   bool
+	IsRemote    bool
+	Ahead       int
+	Behind      int
+	HeadSHA     string
+	LastCommit  string
 }
 
 type TagInfo struct {

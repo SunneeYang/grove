@@ -24,7 +24,7 @@ func TestLoadDefaultMissing(t *testing.T) {
 		FetchConcurrency: 8,
 		UI: UIConfig{
 			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date",
-			DiffMode: "side_by_side", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
+			DiffMode: "side_by_side", PullStrategy: "rebase", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
 			WorkspaceWidth: 300, RepoNavWidth: 245, ChangesWidth: 260, CommitFilesWidth: 260, HistoryTopPct: 52,
 		},
 		Diff: DiffConfig{MaxFileBytes: 524288, MaxFileLines: 5000},
@@ -244,6 +244,31 @@ func TestLayoutAndViewPreferencesRoundTrip(t *testing.T) {
 		if !strings.Contains(string(data), line) {
 			t.Errorf("saved config is missing %q", line)
 		}
+	}
+}
+
+func TestPullStrategyRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	for _, tc := range []struct{ configured, want string }{
+		{"", "rebase"}, {"rebase", "rebase"}, {"ff_only", "ff_only"}, {"merge", "merge"},
+	} {
+		cfg := Default()
+		cfg.UI.PullStrategy = tc.configured
+		if err := cfg.Validate(); err != nil || cfg.UI.PullStrategy != tc.want {
+			t.Fatalf("validate %q = %q, %v; want %q", tc.configured, cfg.UI.PullStrategy, err, tc.want)
+		}
+		if err := Save(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(path)
+		if err != nil || loaded.UI.PullStrategy != tc.want {
+			t.Fatalf("load %q = %+v, %v; want %q", tc.configured, loaded, err, tc.want)
+		}
+	}
+	cfg := Default()
+	cfg.UI.PullStrategy = "ff-only"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "ui.pull_strategy") {
+		t.Fatalf("invalid pull strategy error = %v", err)
 	}
 }
 

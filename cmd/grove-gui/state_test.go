@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -47,7 +48,7 @@ func TestGroveMenuShortcuts(t *testing.T) {
 		index int
 		label string
 		count int
-	}{{2, "Repository", 11}, {3, "View", 10}, {5, "Help", 1}} {
+	}{{2, "Repository", 13}, {3, "View", 10}, {5, "Help", 1}} {
 		menu := menus[group.index]
 		if menu.Label != group.label || menu.Type != mygo.MenuItemSubmenu || len(menu.Submenu) != group.count {
 			t.Fatalf("unexpected %s menu: %+v", group.label, menu)
@@ -59,8 +60,13 @@ func TestGroveMenuShortcuts(t *testing.T) {
 			seen[item.Accelerator] = item.Label
 		}
 	}
-	if seen["CmdOrCtrl+F"] != "Search Commits / SHA" || seen["CmdOrCtrl+/"] != "Keyboard Shortcuts" || seen["Shift+CmdOrCtrl+F"] != "Fetch" {
-		t.Fatalf("unexpected native search, fetch, or Help shortcut: %v", seen)
+	for accelerator, label := range map[string]string{
+		"CmdOrCtrl+F": "Search Commits / SHA", "CmdOrCtrl+/": "Keyboard Shortcuts", "Shift+CmdOrCtrl+F": "Fetch",
+		"Alt+Shift+CmdOrCtrl+F": "Fetch All Repositories", "Alt+Shift+CmdOrCtrl+P": "Pull All Repositories (FF)",
+	} {
+		if seen[accelerator] != label {
+			t.Errorf("native shortcut %q = %q, want %q", accelerator, seen[accelerator], label)
+		}
 	}
 	app := menus[0].Submenu
 	if len(app) != 11 || app[0].Role != mygo.RoleAbout || app[2].Label != "Settings…" ||
@@ -166,6 +172,11 @@ func TestV6GitFlowActions(t *testing.T) {
 	}
 	finish := func(kind model.GitFlowKind, topic, name string, tag bool) {
 		t.Helper()
+		head := gitFixture(t, repo, "rev-parse", "HEAD")
+		h.OnWindowFocus()
+		h.await(t, "external changes settled before finishing "+topic, func(vm views.ViewModel) bool {
+			return vm.SelectedRepo.HeadSHA == head && !vm.SelectedWorktree.IsDirty && len(vm.Changes) == 0
+		})
 		v6Submit(t, h, views.ActionDialog{Kind: views.ActionGitFlowFinish, FlowKind: kind, FlowName: name,
 			Target: model.BranchInfo{Name: topic, FullRef: "refs/heads/" + topic}},
 			views.ActionInput{Option: true, CreateTag: tag, SecondaryText: "Release notes"})
@@ -518,14 +529,18 @@ func TestWorkspaceScanFiltersSelectionAndFocus(t *testing.T) {
 	}
 
 	writeFixture(t, linked, "after-focus", "more changes\n")
-	writeFixture(t, beta, "stay-unscanned", "changed in another repository\n")
+	writeFixture(t, beta, "after-focus", "changed in another repository\n")
 	h.OnWindowFocus()
 	vm = h.await(t, "focus refresh", func(vm views.ViewModel) bool {
-		return !vm.Scanning && hasFile(vm.Changes, "after-focus", false)
+		if vm.Scanning || vm.BusyMessage != "" {
+			t.Fatal("focus refresh is blocking")
+		}
+		return repoIn(vm, beta).UntrackedCount == 1 && hasFile(vm.Changes, "after-focus", false)
 	})
-	if repo := repoIn(vm, beta); repo.UntrackedCount != 0 || !repo.ScannedAt.Equal(beforeBeta) {
-		t.Fatalf("focus refreshed the unselected repository: %+v", repo)
+	if !repoIn(vm, beta).ScannedAt.After(beforeBeta) {
+		t.Fatal("focus did not refresh the unselected repository")
 	}
+	beforeBeta = repoIn(vm, beta).ScannedAt
 	if !vm.SelectedRepo.ScannedAt.After(unchanged.SelectedRepo.ScannedAt) {
 		t.Fatal("focus did not refresh the selected repository")
 	}
@@ -545,10 +560,74 @@ func TestWorkspaceScanFiltersSelectionAndFocus(t *testing.T) {
 		}, nil)
 	})
 	h.act.SelectRepo(beta)
+	writeFixture(t, beta, "after-queued-focus", "one more external edit\n")
 	h.OnWindowFocus()
 	close(release)
 	h.await(t, "focus refresh queued behind another repository write", func(vm views.ViewModel) bool {
-		return !vm.Scanning && vm.SelectedRepo.ScannedAt.After(beforeBeta) && vm.SelectedRepo.UntrackedCount == 1
+		return !vm.Scanning && vm.BusyMessage == "" && vm.SelectedRepo.ScannedAt.After(beforeBeta) && vm.SelectedRepo.UntrackedCount == 2
+	})
+}
+
+func TestExternalGitRefreshesSelectedAndUnselectedRepositories(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires the Darwin metadata watcher")
+	}
+	root := testRoot(t)
+	alpha, beta := initRepo(t, root, "alpha"), initRepo(t, root, "beta")
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 2)
+	h.act.SelectRepo(alpha)
+	h.await(t, "initial selection", func(vm views.ViewModel) bool {
+		return len(vm.Branches) == 1 && len(vm.Commits) == 1
+	})
+
+	await := func(step string, matches func(views.ViewModel) bool) views.ViewModel {
+		t.Helper()
+		return h.await(t, step, func(vm views.ViewModel) bool {
+			if vm.BusyMessage != "" || vm.Scanning {
+				t.Fatal("external change started a blocking refresh")
+			}
+			return matches(vm)
+		})
+	}
+	for _, repo := range []string{alpha, beta} {
+		selected := repo == alpha
+		writeFixture(t, repo, "code.go", "package sample\n\nconst value = 2\n")
+		gitFixture(t, repo, "add", "code.go")
+		await("external stage", func(vm views.ViewModel) bool {
+			return repoIn(vm, repo).StagedCount == 1 && (!selected || hasFile(vm.Changes, "code.go", true))
+		})
+		gitFixture(t, repo, "switch", "-c", "agent/topic")
+		gitFixture(t, repo, "branch", "--set-upstream-to=main", "agent/topic")
+		await("external branch", func(vm views.ViewModel) bool {
+			return repoIn(vm, repo).Branch == "agent/topic" && (!selected || slices.ContainsFunc(vm.Branches, func(b model.BranchInfo) bool {
+				return b.Name == "agent/topic" && b.IsCurrent && b.Upstream == "main"
+			}))
+		})
+		gitFixture(t, repo, "commit", "-m", "External commit")
+		head := gitFixture(t, repo, "rev-parse", "HEAD")
+		await("external commit", func(vm views.ViewModel) bool {
+			summary := repoIn(vm, repo)
+			return summary.HeadSHA == head && summary.StagedCount == 0 && summary.Ahead == 1 &&
+				(!selected || len(vm.Commits) > 0 && vm.Commits[0].Hash == head && slices.ContainsFunc(vm.Branches, func(b model.BranchInfo) bool {
+					return b.Name == "agent/topic" && b.Ahead == 1
+				}))
+		})
+	}
+	// An operation in an unselected repo still needs its sidebar badge.
+	gitFixture(t, beta, "switch", "main")
+	gitFixture(t, beta, "merge", "--no-ff", "--no-commit", "agent/topic")
+	await("external merge starts", func(vm views.ViewModel) bool {
+		return vm.SelectedRepoPath == alpha && vm.RepoOperations[beta] == model.OpMerge
+	})
+	gitFixture(t, beta, "merge", "--abort")
+	await("external merge ends", func(vm views.ViewModel) bool { return vm.RepoOperations[beta] == model.OpNone })
+	h.act.SelectRepo(beta)
+	await("select externally updated repository", func(vm views.ViewModel) bool {
+		return slices.ContainsFunc(vm.Commits, func(commit model.CommitItem) bool { return commit.Subject == "External commit" }) &&
+			slices.ContainsFunc(vm.Branches, func(b model.BranchInfo) bool { return b.Name == "agent/topic" && b.Ahead == 1 })
 	})
 }
 
@@ -1264,6 +1343,40 @@ func TestFetchAndPullStrategies(t *testing.T) {
 	}
 }
 
+func TestFastForwardNonCurrentBranchToUpstream(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "repo")
+	base := gitFixture(t, repo, "rev-parse", "HEAD")
+	gitFixture(t, repo, "branch", "topic")
+	gitFixture(t, repo, "switch", "-c", "support/main")
+	gitFixture(t, repo, "commit", "--allow-empty", "-m", "Advance upstream")
+	want := gitFixture(t, repo, "rev-parse", "HEAD")
+	gitFixture(t, repo, "branch", "--set-upstream-to=support/main", "topic")
+	gitFixture(t, repo, "switch", "main")
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectRepo(repo)
+	vm := h.await(t, "local upstream ready", func(vm views.ViewModel) bool { return !vm.BranchesLoading && len(vm.Branches) == 3 })
+	i := slices.IndexFunc(vm.Branches, func(b model.BranchInfo) bool { return b.Name == "topic" })
+	if i < 0 || vm.Branches[i].Upstream != "support/main" || vm.Branches[i].UpstreamRef != "refs/heads/support/main" || vm.Branches[i].Behind != 1 {
+		t.Fatalf("unexpected tracking state: %+v", vm.Branches)
+	}
+	h.act.FastForwardBranchTo("topic", vm.Branches[i].UpstreamRef)
+	h.await(t, "non-current branch fast-forward", func(vm views.ViewModel) bool {
+		return !vm.SyncRunning && !vm.BranchesLoading && vm.Toast != nil && vm.Toast.Text == "Fast-forward complete." &&
+			slices.ContainsFunc(vm.Branches, func(b model.BranchInfo) bool { return b.Name == "topic" && !b.IsCurrent && b.Behind == 0 })
+	})
+	if got := gitFixture(t, repo, "rev-parse", "refs/heads/topic"); got != want {
+		t.Errorf("topic = %q, want %q", got, want)
+	}
+	if got := gitFixture(t, repo, "symbolic-ref", "HEAD"); got != "refs/heads/main" || gitFixture(t, repo, "rev-parse", "HEAD") != base {
+		t.Fatalf("fast-forward changed active checkout: %q", got)
+	}
+}
+
 func TestBranchActionsAndConflictRecovery(t *testing.T) {
 	root := testRoot(t)
 	repo := initRepo(t, root, "branches")
@@ -1428,6 +1541,18 @@ func TestViewPreferencesPersistAndRestore(t *testing.T) {
 		if vm := h.Snapshot(); vm.FileTreeMode || savedConfig().UI.FileTreeMode {
 			t.Fatal("file tree toggle did not set and save flat mode")
 		}
+		if got := h.Snapshot().PullStrategy; got != model.PullRebase {
+			t.Fatalf("initial pull strategy = %q", got)
+		}
+		for _, tc := range []struct {
+			strategy model.PullStrategy
+			mode     string
+		}{{model.PullMerge, "merge"}, {model.PullRebase, "rebase"}, {model.PullFFOnly, "ff_only"}} {
+			h.act.SetPullStrategy(tc.strategy)
+			if vm := h.Snapshot(); vm.PullStrategy != tc.strategy || savedConfig().UI.PullStrategy != tc.mode {
+				t.Fatalf("pull strategy %q did not apply and save as %q", tc.strategy, tc.mode)
+			}
+		}
 
 		vm := h.Snapshot()
 		splits := views.NewSplitStateFor(vm.Config.UI)
@@ -1444,6 +1569,7 @@ func TestViewPreferencesPersistAndRestore(t *testing.T) {
 		tester.Key(ui.Cmd, ui.Key2)
 		want := cfg.UI
 		want.DiffMode, want.FileTreeMode = config.DiffUnified, false
+		want.PullStrategy = "ff_only"
 		want.ShowWorkspaceTree, want.ShowRepoNav = false, false
 		want.WorkspaceWidth, want.RepoNavWidth = 321, 275
 		want.ChangesWidth, want.CommitFilesWidth, want.HistoryTopPct = 280, 345, 65
@@ -1452,7 +1578,7 @@ func TestViewPreferencesPersistAndRestore(t *testing.T) {
 		}
 
 		// The Tools & Diff draft predates every live preference change.
-		if err := h.act.SaveConfig(tools, false); err != nil {
+		if err := h.act.SaveConfig(tools, views.SettingsToolsDiff, false); err != nil {
 			t.Fatal(err)
 		}
 		saved := savedConfig()
@@ -1461,7 +1587,7 @@ func TestViewPreferencesPersistAndRestore(t *testing.T) {
 		}
 		h.Close()
 		restored := testController(t, saved).Snapshot()
-		if restored.SideBySide || restored.FileTreeMode || restored.Config.UI != want {
+		if restored.SideBySide || restored.FileTreeMode || restored.PullStrategy != model.PullFFOnly || restored.Config.UI != want {
 			t.Fatalf("restored controller preferences = %+v", restored.Config.UI)
 		}
 		layout := views.NewSplitStateFor(restored.Config.UI)
@@ -1598,7 +1724,7 @@ func TestSaveConfigReconfiguresServicesAndRescans(t *testing.T) {
 	h.act.SetMiddleTab(views.TabChanges)
 	invalid := h.Snapshot().Config.Clone()
 	invalid.FetchConcurrency = 0
-	if err := h.act.SaveConfig(invalid, true); err == nil {
+	if err := h.act.SaveConfig(invalid, views.SettingsWorkspace, true); err == nil {
 		t.Fatal("invalid config accepted")
 	}
 	if _, err := os.Stat(h.cfgPath); !errors.Is(err, os.ErrNotExist) {
@@ -1608,7 +1734,7 @@ func TestSaveConfigReconfiguresServicesAndRescans(t *testing.T) {
 	tools := h.Snapshot().Config.Clone()
 	tools.External.Editor = ""
 	tools.Diff.MaxFileBytes = 1
-	if err := h.act.SaveConfig(tools, false); err != nil {
+	if err := h.act.SaveConfig(tools, views.SettingsToolsDiff, false); err != nil {
 		t.Fatal(err)
 	}
 	toolsSaved := h.await(t, "tools saved without rescan", func(vm views.ViewModel) bool { return vm.SettingsSaved == 1 })
@@ -1631,7 +1757,7 @@ func TestSaveConfigReconfiguresServicesAndRescans(t *testing.T) {
 
 	next := h.Snapshot().Config.Clone()
 	next.Roots = []string{nextRoot}
-	if err := h.act.SaveConfig(next, true); err != nil {
+	if err := h.act.SaveConfig(next, views.SettingsWorkspace, true); err != nil {
 		t.Fatal(err)
 	}
 	h.act.SetAppearance("dark")
@@ -1653,12 +1779,99 @@ func TestSaveConfigDiskErrorKeepsLiveSettings(t *testing.T) {
 	}
 	draft := h.Snapshot().Config.Clone()
 	draft.External.Editor = "Other"
-	if err := h.act.SaveConfig(draft, true); err != nil {
+	if err := h.act.SaveConfig(draft, views.SettingsToolsDiff, true); err != nil {
 		t.Fatal(err)
 	}
 	vm := h.await(t, "save error", func(vm views.ViewModel) bool { return vm.SettingsError != "" })
 	if vm.SettingsSaving || vm.SettingsSaved != 0 || vm.Scanning || vm.Config.External.Editor != "Cursor" {
 		t.Fatalf("failed save altered live settings: %+v", vm.Config)
+	}
+}
+
+func TestReorderGroupUsesCachedReposAndPersists(t *testing.T) {
+	root := testRoot(t)
+	alpha := initRepo(t, root, "alpha/project")
+	beta := initRepo(t, root, "beta/project")
+	other := initRepo(t, root, "standalone")
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	cfg.Groups.Order = []string{"alpha", "other", "missing-z", "missing-a"}
+	h := testController(t, cfg)
+	initial := h.scan(t, 3)
+	ws := h.services.Load().workspace
+	events, unsubscribe := h.bus.Subscribe(32)
+	defer unsubscribe()
+	assertOrder := func(want []string) {
+		t.Helper()
+		vm := h.Snapshot()
+		if got := visiblePaths(vm); !slices.Equal(got, want) {
+			t.Fatalf("reordered paths = %v, want %v", got, want)
+		}
+		if vm.Scanning || vm.LastScanAt != initial.LastScanAt || ws != h.services.Load().workspace {
+			t.Fatalf("reorder changed the workspace scan: scanning = %v, last scan = %v", vm.Scanning, vm.LastScanAt)
+		}
+		cached := ws.GetCached()
+		if len(cached) != len(want) {
+			t.Fatalf("cache has %d repositories, want %d", len(cached), len(want))
+		}
+		for i, repo := range cached {
+			if repo.Path != want[i] || repo.ScannedAt != repoIn(initial, repo.Path).ScannedAt {
+				t.Fatalf("cache after reorder at index %d = %+v", i, repo)
+			}
+		}
+	}
+	h.act.ReorderGroup("alpha", "other")
+	assertOrder([]string{beta, other, alpha})
+	h.act.ReorderGroup("alpha", "other")
+	assertOrder([]string{beta, alpha, other})
+	h.act.ReorderGroup("alpha", "alpha")
+	h.act.ReorderGroup("", "other")
+	h.act.ReorderGroup("beta", "missing-z")
+	assertOrder([]string{beta, alpha, other})
+
+	h.Close()
+	select {
+	case event := <-events:
+		t.Fatalf("reorder unexpectedly published a workspace event: %+v", event)
+	default:
+	}
+	saved, err := config.Load(h.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"beta", "alpha", "other", "missing-z", "missing-a"}; !slices.Equal(saved.Groups.Order, want) {
+		t.Fatalf("saved group order = %v, want %v", saved.Groups.Order, want)
+	}
+	reloaded := testController(t, saved).scan(t, 3)
+	if got := visiblePaths(reloaded); !slices.Equal(got, []string{beta, alpha, other}) {
+		t.Fatalf("reloaded paths = %v", got)
+	}
+}
+
+func TestSaveToolsSettingsKeepsLiveGroupOrder(t *testing.T) {
+	root := testRoot(t)
+	alpha := initRepo(t, root, "alpha/project")
+	beta := initRepo(t, root, "beta/project")
+	cfg := config.Default()
+	cfg.Roots, cfg.Groups.Order = []string{root}, []string{"alpha", "beta"}
+	h := testController(t, cfg)
+	tools := h.scan(t, 2).Config.Clone()
+	tools.External.Editor = "Zed"
+	h.act.ReorderGroup("alpha", "beta")
+	if err := h.act.SaveConfig(tools, views.SettingsToolsDiff, false); err != nil {
+		t.Fatal(err)
+	}
+	live := h.await(t, "tools saved", func(vm views.ViewModel) bool { return vm.SettingsSaved == 1 })
+	if got := visiblePaths(live); !slices.Equal(got, []string{beta, alpha}) {
+		t.Fatalf("group order after saving tools settings = %v", got)
+	}
+	h.Close()
+	saved, err := config.Load(h.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(saved.Groups.Order, []string{"beta", "alpha"}) || saved.External.Editor != "Zed" {
+		t.Fatalf("saved group order = %v, editor = %q", saved.Groups.Order, saved.External.Editor)
 	}
 }
 

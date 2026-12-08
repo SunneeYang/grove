@@ -5,7 +5,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"grove/internal/core/model"
 	"grove/internal/core/workspace"
 )
 
@@ -38,10 +37,14 @@ type WorkspaceCommand struct {
 }
 
 func (c WorkspaceCommand) Accelerator() string {
-	if c.mods&ui.Shift != 0 {
-		return "Shift+CmdOrCtrl+" + c.keyName
+	prefix := ""
+	if c.mods&ui.Alt != 0 {
+		prefix = "Alt+"
 	}
-	return "CmdOrCtrl+" + c.keyName
+	if c.mods&ui.Shift != 0 {
+		prefix += "Shift+"
+	}
+	return prefix + "CmdOrCtrl+" + c.keyName
 }
 
 // WorkspaceCommands supplies the same handlers to the native menus and the window.
@@ -65,7 +68,17 @@ func WorkspaceCommands(splits *SplitState, read func() *ViewModel, act Actions) 
 		{"Repository", "Fetch", "F", ui.Cmd | ui.Shift, ui.KeyF, act.FetchSelected},
 		{"Repository", "Pull", "P", ui.Cmd | ui.Shift, ui.KeyP, func() {
 			if act.PullSelected != nil {
-				act.PullSelected(model.PullFFOnly)
+				act.PullSelected(read().defaultPullStrategy())
+			}
+		}},
+		{"Repository", "Fetch All Repositories", "F", ui.Cmd | ui.Shift | ui.Alt, ui.KeyF, func() {
+			if act.BatchFetch != nil {
+				act.BatchFetch("")
+			}
+		}},
+		{"Repository", "Pull All Repositories (FF)", "P", ui.Cmd | ui.Shift | ui.Alt, ui.KeyP, func() {
+			if act.BatchPullFF != nil {
+				act.BatchPullFF("")
 			}
 		}},
 		{"Repository", "Push", "P", ui.Cmd, ui.KeyP, act.Push},

@@ -41,7 +41,7 @@ func TestListBranchesAndSwitch(t *testing.T) {
 	if !slices.Equal(names, []string{"main", "alpha", "zeta", "origin/feature/nested", "origin/main"}) {
 		t.Fatalf("branches = %q", names)
 	}
-	if want := (model.BranchInfo{Name: "main", FullRef: "refs/heads/main", Upstream: "origin/main", IsCurrent: true,
+	if want := (model.BranchInfo{Name: "main", FullRef: "refs/heads/main", Upstream: "origin/main", UpstreamRef: "refs/remotes/origin/main", IsCurrent: true,
 		Ahead: 1, Behind: 1, HeadSHA: f.git(repo, "rev-parse", "--short", "HEAD"), LastCommit: "local ahead"}); branches[0] != want {
 		t.Fatalf("current branch = %+v, want %+v", branches[0], want)
 	}

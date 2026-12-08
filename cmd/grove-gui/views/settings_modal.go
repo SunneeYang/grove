@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -95,6 +96,12 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 			s.Background(func() s.Color { return palette().BgElevated }),
 			s.BorderColor(func() s.Color { return palette().BorderStrong }))
 		drafts := newSettingsDrafts(read)
+		groupOrderDraft := drafts.values[groupOrderSetting.label]
+		ui.Watch(func() string { return groupOrderSetting.value(settingsConfig(read)) }, func(order, previous string) {
+			if groupOrderDraft.Get() == previous {
+				groupOrderDraft.Set(order)
+			}
+		})
 		lastSaved := read().SettingsSaved
 		previousConfig := settingsConfig(read)
 		ui.Watch(func() uint64 { return read().SettingsSaved }, func(saved, _ uint64) {
@@ -350,11 +357,24 @@ func settingsAppearance(read func() *ViewModel, palette settingsPalette, act Act
 				}
 			})
 		})
+	}, func() {
+		settingsRow(palette, "Default Pull Mode", func() string {
+			return "Strategy for single-repo Pull and ⇧⌘P (batch Pull All stays FF-only for safety)."
+		}, func() {
+			modes := [...]model.PullStrategy{model.PullRebase, model.PullFFOnly, model.PullMerge}
+			segmentedControl(palette, []string{"Rebase", "FF Only", "Merge"}, func() int {
+				return slices.Index(modes[:], read().defaultPullStrategy())
+			}, false, func(i int) {
+				if act.SetPullStrategy != nil {
+					act.SetPullStrategy(modes[i])
+				}
+			})
+		})
 	})
 	settingsCaption(palette, "PREVIEW").Style(s.FontWeight(s.Semibold), s.LetterSpacing(.6), s.Margin(0, 0, -8))
 	settingsPreview(palette)
 	settingsCaption(palette, func() string {
-		return "Appearance, typography, history, and diff preferences apply and save immediately to " + settingsDisplayPath(read().ConfigPath)
+		return "Appearance preferences apply and save immediately to " + settingsDisplayPath(read().ConfigPath)
 	})
 }
 
@@ -445,7 +465,9 @@ var shortcutSections = []shortcutSection{
 	}},
 	{"Git Sync & Staging", []shortcutRow{
 		{"Fetch", "⇧⌘F"},
-		{"Pull (fast-forward only)", "⇧⌘P"},
+		{"Pull (default mode)", "⇧⌘P"},
+		{"Fetch All Repositories", "⌥⇧⌘F"},
+		{"Pull All Repositories (FF)", "⌥⇧⌘P"},
 		{"Push", "⌘P"},
 		{"Stash Changes…", "⇧⌘S"},
 		{"Commit or amend", "⌘↩"},

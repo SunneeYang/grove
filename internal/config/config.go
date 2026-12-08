@@ -55,6 +55,7 @@ type UIConfig struct {
 	Appearance        string  `toml:"appearance,omitempty"`
 	HistorySort       string  `toml:"history_sort,omitempty"`
 	DiffMode          string  `toml:"diff_mode,omitempty"`
+	PullStrategy      string  `toml:"pull_strategy,omitempty"`
 	FileTreeMode      bool    `toml:"file_tree_mode"`
 	ShowWorkspaceTree bool    `toml:"show_workspace_tree"`
 	ShowRepoNav       bool    `toml:"show_repo_nav"`
@@ -102,7 +103,7 @@ func Default() *Config {
 		FetchConcurrency: 8,
 		UI: UIConfig{
 			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date",
-			DiffMode: DiffSideBySide, FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
+			DiffMode: DiffSideBySide, PullStrategy: "rebase", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
 			WorkspaceWidth: WorkspaceDefaultWidth, RepoNavWidth: RepoNavDefaultWidth,
 			ChangesWidth: ChangesDefaultWidth, CommitFilesWidth: CommitFilesDefaultWidth, HistoryTopPct: HistoryTopDefaultPct,
 		},
@@ -234,6 +235,8 @@ func (c *Config) Validate() error {
 		return errors.New("ui.history_sort must be date or topo")
 	case c.UI.DiffMode != "" && c.UI.DiffMode != DiffSideBySide && c.UI.DiffMode != DiffUnified:
 		return errors.New("ui.diff_mode must be side_by_side or unified")
+	case c.UI.PullStrategy != "" && c.UI.PullStrategy != "rebase" && c.UI.PullStrategy != "ff_only" && c.UI.PullStrategy != "merge":
+		return errors.New("ui.pull_strategy must be rebase, ff_only, or merge")
 	case c.Diff.MaxFileBytes < 1 || c.Diff.MaxFileLines < 1:
 		return errors.New("diff.max_file_bytes and diff.max_file_lines must be positive")
 	case c.Health.WarnGitMB < 0 || c.Health.WarnLFSmb < 0 || c.Health.FSMonitorMinFiles < 0:
@@ -252,6 +255,9 @@ func (c *Config) Validate() error {
 	}
 	if c.UI.DiffMode == "" {
 		c.UI.DiffMode = DiffSideBySide
+	}
+	if c.UI.PullStrategy == "" {
+		c.UI.PullStrategy = "rebase"
 	}
 	for _, field := range []struct {
 		name                   string

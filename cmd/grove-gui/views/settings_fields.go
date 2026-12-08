@@ -29,6 +29,9 @@ type settingFieldsGroup struct {
 	fields []settingField
 }
 
+var groupOrderSetting = listSetting("Group Order", "Drag group headers in the Workspace Tree to reorder, or edit comma-separated order here.",
+	"pineapple, miwu, common, other", func(c *config.Config) *[]string { return &c.Groups.Order })
+
 var settingsFieldGroups = map[SettingsTab][]settingFieldsGroup{
 	SettingsWorkspace: {
 		{"SCANNING & CONCURRENCY", []settingField{
@@ -44,8 +47,7 @@ var settingsFieldGroups = map[SettingsTab][]settingFieldsGroup{
 		{"WORKTREES & GROUPING", []settingField{
 			textSetting("Worktree Path Template", "Optional template for new worktrees; leave empty for Grove's default sibling directory.", "../{repo}-{branch}", 0,
 				func(c *config.Config) *string { return &c.WorktreeTemplate }),
-			listSetting("Group Order", "Top-to-bottom group ordering in the Workspace Tree.", "pineapple, miwu, common, other",
-				func(c *config.Config) *[]string { return &c.Groups.Order }),
+			groupOrderSetting,
 			listSetting("Hidden Repositories", "Comma-separated repository paths excluded from the Workspace Tree.", "~/work/archived-repo, /path/to/repo",
 				func(c *config.Config) *[]string { return &c.Groups.HiddenRepos }),
 		}},
@@ -350,7 +352,7 @@ func settingsFooter(read func() *ViewModel, palette settingsPalette, act Actions
 		errorText.Set("")
 		if err == nil {
 			d.savingTab = tab
-			err = act.SaveConfig(next, rescan)
+			err = act.SaveConfig(next, tab, rescan)
 		}
 		if err != nil {
 			d.savingTab = SettingsAppearance

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"os/exec"
@@ -40,28 +41,32 @@ type Controller struct {
 	worktreeCache      map[string]*worktreeSnapshot
 	worktreeCacheClock uint64
 
-	cfgPath       string
-	savingConfig  chan struct{}
-	pendingConfig *settingsSave
-	uiRevision    uint64
-	layoutSave    *time.Timer
-	pendingRescan bool
-	keepRepoCache bool
-	bus           *eventbus.Bus
-	services      atomic.Pointer[settingsServices]
-	branch        *branch.Service
-	gitFlow       *gitflow.Service
-	lfs           *lfs.Service
+	cfgPath        string
+	savingConfig   chan struct{}
+	pendingConfig  *settingsSave
+	configRevision uint64
+	layoutSave     *time.Timer
+	pendingRescan  bool
+	keepRepoCache  bool
+	bus            *eventbus.Bus
+	services       atomic.Pointer[settingsServices]
+	branch         *branch.Service
+	gitFlow        *gitflow.Service
+	lfs            *lfs.Service
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	jobs   sync.WaitGroup
+	ctx     context.Context
+	cancel  context.CancelFunc
+	jobs    sync.WaitGroup
+	watcher *workspace.RepoWatcher
 
 	onChange           func()
 	onDirtyCountChange func(int)
 	dirtyChanged       chan struct{}
 	systemDark         bool
-	pendingFocus       string
+	pendingFocus       *string
+	silentRefreshes    map[string]bool // A true entry needs one more refresh after the active read.
+	focusScanRunning   bool
+	lastFocusScan      time.Time
 
 	changesRequest, diffRequest, refRequest, compareRequest                request
 	historyRequest, commitFilesRequest, commitDetailRequest, healthRequest request
@@ -109,6 +114,7 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service,
 		gitFlow: features.flow, lfs: features.lfs,
 		ctx: ctx, cancel: cancel, onChange: onChange, onDirtyCountChange: onDirtyCountChange,
 		dirtyChanged: make(chan struct{}, 1), healthStatus: make(map[string]model.HealthStatus),
+		silentRefreshes: make(map[string]bool),
 		vm: views.ViewModel{
 			CollapsedGroups: make(map[string]bool), ExpandedRepos: make(map[string]bool),
 			MiddleTab:    views.TabHistory,
@@ -122,6 +128,11 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service,
 		workspace: ws, external: ws, worktree: wt, diff: diffs, history: hist, health: h, stash: stashes,
 		scanConcurrency: cfg.ScanConcurrency,
 	})
+	var err error
+	c.watcher, err = workspace.NewRepoWatcher(250*time.Millisecond, c.onRepoChanged)
+	if err != nil {
+		log.Printf("Grove repository watcher: %v", err)
+	}
 	events, unsubscribe := c.bus.Subscribe(2*cfg.ScanConcurrency + 32)
 	c.startLocked(func() {
 		defer unsubscribe()
@@ -135,6 +146,9 @@ func (c *Controller) Close() {
 	c.flushSettingsLocked()
 	c.cancel()
 	c.mu.Unlock()
+	if c.watcher != nil {
+		c.watcher.Close()
+	}
 	c.jobs.Wait()
 }
 
@@ -267,8 +281,12 @@ func (c *Controller) syncReposLocked() {
 				repos = append(repos, repo)
 			}
 		}
+		workspace.SortRepos(repos, c.vm.Config.Groups.Order)
 	}
 	c.repos = repos
+	if c.watcher != nil {
+		c.watcher.SetRepos(repos)
+	}
 	dirty, warns := 0, 0
 	for i := range c.repos {
 		repo := &c.repos[i]
@@ -503,6 +521,7 @@ func (c *Controller) Actions() views.Actions {
 		},
 		SetFilter:        func(f views.FilterMode) { c.change(func() { c.vm.Filter = f }) },
 		ToggleGroup:      func(name string) { c.change(func() { c.vm.CollapsedGroups[name] = !c.vm.CollapsedGroups[name] }) },
+		ReorderGroup:     c.reorderGroup,
 		ToggleRepoExpand: func(path string) { c.change(func() { c.vm.ExpandedRepos[path] = !c.vm.ExpandedRepos[path] }) },
 		SelectRepo:       func(path string) { c.selectTarget(path, "") },
 		SelectWorktree:   c.selectTarget,
@@ -520,6 +539,7 @@ func (c *Controller) Actions() views.Actions {
 		ForceLoadDiff:    c.forceDiff,
 		ToggleSideBySide: c.toggleSideBySide,
 		SetDiffMode:      c.SetDiffMode,
+		SetPullStrategy:  c.SetPullStrategy,
 		UpdateLayout:     c.updateLayout,
 		StageFile:        func(path string) { c.stage(&path, false) },
 		UnstageFile:      func(path string) { c.stage(&path, true) },
@@ -597,6 +617,7 @@ func (c *Controller) Actions() views.Actions {
 		FastForwardUpstream:   func() { c.fastForwardBranch("") },
 		SwitchBranch:          c.switchBranch,
 		FastForwardBranch:     c.fastForwardBranch,
+		FastForwardBranchTo:   c.fastForwardBranchTo,
 		MergeBranch:           c.mergeBranch,
 		RebaseBranch:          c.rebaseBranch,
 		ContinueOperation:     c.continueOperation,
@@ -644,14 +665,88 @@ func (c *Controller) setSystemAppearance(dark bool) {
 
 func (c *Controller) OnWindowFocus() {
 	c.update(func() bool {
-		if c.vm.SelectedRepoPath == "" || c.vm.Scanning {
+		if c.vm.Scanning {
 			return false
 		}
 		if c.vm.BusyMessage != "" {
-			c.pendingFocus = c.vm.SelectedRepoPath
+			path := c.vm.SelectedRepoPath
+			c.pendingFocus = &path
 			return false
 		}
-		return c.refreshLocked(false)
+		c.refreshRepoSilentlyLocked(c.vm.SelectedRepoPath)
+		c.scanOnFocusLocked()
+		return false
+	})
+}
+
+func (c *Controller) onRepoChanged(path string) {
+	c.update(func() bool {
+		c.refreshRepoSilentlyLocked(path)
+		return false
+	})
+}
+
+func (c *Controller) refreshRepoSilentlyLocked(path string) {
+	if path == "" || c.vm.BusyMessage != "" || c.vm.BatchRunning || c.repoLocked(path) == nil {
+		return
+	}
+	if _, running := c.silentRefreshes[path]; running {
+		c.silentRefreshes[path] = true
+		return
+	}
+	c.silentRefreshes[path] = false
+	ws := c.services.Load().workspace
+	c.startLocked(func() {
+		_, _ = ws.RefreshRepo(c.ctx, path)
+		operation, operationErr := c.branch.OperationState(c.ctx, path)
+		c.update(func() bool {
+			again := c.silentRefreshes[path]
+			delete(c.silentRefreshes, path)
+			if again {
+				c.refreshRepoSilentlyLocked(path)
+			}
+			if ws != c.services.Load().workspace || c.repoLocked(path) == nil {
+				return false
+			}
+			if operationErr == nil {
+				if operation.InProgress {
+					c.vm.RepoOperations[path] = operation.Kind
+				} else {
+					delete(c.vm.RepoOperations, path)
+				}
+			}
+			c.invalidateWorktreeCacheLocked(path)
+			c.syncReposLocked()
+			if path == c.vm.SelectedRepoPath {
+				c.reloadTargetLocked()
+				if c.vm.HealthModalOpen {
+					c.loadHealthLocked()
+				}
+			}
+			return true
+		})
+	})
+}
+
+func (c *Controller) scanOnFocusLocked() {
+	if c.focusScanRunning || time.Since(c.lastFocusScan) < 3*time.Second || c.vm.LastScanAt.IsZero() {
+		return
+	}
+	c.focusScanRunning, c.lastFocusScan = true, time.Now()
+	ws := c.services.Load().workspace
+	c.startLocked(func() {
+		_, err := ws.ScanAll(c.ctx)
+		c.update(func() bool {
+			c.focusScanRunning = false
+			if err != nil || ws != c.services.Load().workspace {
+				return false
+			}
+			c.vm.LastScanAt = time.Now()
+			c.keepRepoCache = false
+			c.invalidateWorktreeCacheLocked("")
+			c.syncReposLocked()
+			return true
+		})
 	})
 }
 
@@ -715,15 +810,19 @@ func (c *Controller) refreshLocked(all bool) bool {
 }
 
 func (c *Controller) refreshAfterFocusLocked(refreshed []string) {
-	path := c.pendingFocus
-	c.pendingFocus = ""
+	focus := c.pendingFocus
+	c.pendingFocus = nil
 	if c.pendingRescan {
 		c.pendingRescan = false
 		c.refreshLocked(true)
 		return
 	}
-	if path != "" && path == c.vm.SelectedRepoPath && !slices.Contains(refreshed, path) {
-		c.refreshLocked(false)
+	if focus != nil {
+		path := *focus
+		if path == c.vm.SelectedRepoPath && !slices.Contains(refreshed, path) {
+			c.refreshRepoSilentlyLocked(path)
+		}
+		c.scanOnFocusLocked()
 	}
 }
 

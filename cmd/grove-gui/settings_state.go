@@ -31,8 +31,10 @@ type settingsServices struct {
 }
 
 type settingsSave struct {
-	config config.Config
-	rescan bool
+	config           config.Config
+	tab              views.SettingsTab
+	rescan           bool
+	groupOrderBefore []string
 }
 
 const layoutSaveDelay = 250 * time.Millisecond
@@ -87,6 +89,26 @@ func (c *Controller) SetAppearance(mode string) {
 
 func (c *Controller) SetDiffMode(sideBySide bool) {
 	c.update(func() bool { return c.setDiffModeLocked(sideBySide) })
+}
+
+func (c *Controller) SetPullStrategy(strategy model.PullStrategy) {
+	mode := string(strategy)
+	switch strategy {
+	case model.PullFFOnly:
+		mode = "ff_only"
+	case model.PullRebase, model.PullMerge:
+	default:
+		return
+	}
+	c.update(func() bool {
+		if c.vm.PullStrategy == strategy {
+			return false
+		}
+		uiConfig := c.vm.Config.UI
+		uiConfig.PullStrategy = mode
+		c.changeUILocked(uiConfig)
+		return true
+	})
 }
 
 func (c *Controller) toggleSideBySide() {
@@ -181,9 +203,45 @@ func (c *Controller) changeUILocked(uiConfig config.UIConfig) {
 	c.saveUILocked()
 }
 
+func (c *Controller) reorderGroup(source, target string) {
+	if source == "" || target == "" || source == target {
+		return
+	}
+	c.update(func() bool {
+		var order []string
+		for _, repo := range c.repos {
+			if !slices.Contains(order, repo.Group) {
+				order = append(order, repo.Group)
+			}
+		}
+		from, to := slices.Index(order, source), slices.Index(order, target)
+		if from < 0 || to < 0 {
+			return false
+		}
+		order = slices.Insert(slices.Delete(order, from, from+1), to, source)
+		for _, group := range c.vm.Config.Groups.Order {
+			if !slices.Contains(order, group) {
+				order = append(order, group)
+			}
+		}
+
+		next := *c.vm.Config
+		next.Groups.Order = order
+		c.vm.Config = &next
+		c.services.Load().workspace.SetGroupOrder(order)
+		c.syncReposLocked()
+		c.queueConfigSaveLocked()
+		return true
+	})
+}
+
 func (c *Controller) saveUILocked() {
 	c.stopLayoutSaveLocked()
-	c.uiRevision++
+	c.queueConfigSaveLocked()
+}
+
+func (c *Controller) queueConfigSaveLocked() {
+	c.configRevision++
 	if c.cfgPath != "" {
 		c.startSettingsSaveLocked()
 	}
@@ -196,6 +254,14 @@ func (c *Controller) publishConfigLocked(cfg *config.Config) {
 	c.vm.DarkMode = uiConfig.Appearance == "dark" || uiConfig.Appearance == "system" && c.systemDark
 	c.vm.UIFontSize, c.vm.MonoFontSize = uiConfig.FontSize, uiConfig.MonoFontSize
 	c.vm.SideBySide, c.vm.FileTreeMode = uiConfig.DiffMode != config.DiffUnified, uiConfig.FileTreeMode
+	switch uiConfig.PullStrategy {
+	case "ff_only":
+		c.vm.PullStrategy = model.PullFFOnly
+	case "merge":
+		c.vm.PullStrategy = model.PullMerge
+	default:
+		c.vm.PullStrategy = model.PullRebase
+	}
 	order := model.SortByDate
 	if uiConfig.HistorySort == "topo" {
 		order = model.SortByTopo
@@ -214,7 +280,7 @@ func (c *Controller) publishConfigLocked(cfg *config.Config) {
 
 // SaveConfig validates a draft synchronously and schedules its disk write.
 // The result of the write is published through SettingsSaved or SettingsError.
-func (c *Controller) SaveConfig(next config.Config, rescan bool) error {
+func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, rescan bool) error {
 	var validationErr error
 	if !c.update(func() bool {
 		if c.vm.SettingsSaving {
@@ -222,10 +288,13 @@ func (c *Controller) SaveConfig(next config.Config, rescan bool) error {
 		}
 		// Appearance actions own UI preferences. The other tabs can carry stale snapshots.
 		next.UI = c.vm.Config.UI
+		if tab != views.SettingsWorkspace {
+			next.Groups.Order = c.vm.Config.Groups.Order
+		}
 		if validationErr = next.Validate(); validationErr != nil {
 			return false
 		}
-		c.pendingConfig = &settingsSave{next.Clone(), rescan}
+		c.pendingConfig = &settingsSave{next.Clone(), tab, rescan, c.vm.Config.Groups.Order}
 		c.vm.SettingsSaving, c.vm.SettingsError = true, ""
 		c.startSettingsSaveLocked()
 		return true
@@ -248,13 +317,16 @@ func (c *Controller) startSettingsSaveLocked() {
 func (c *Controller) saveSettings() {
 	for {
 		c.mu.Lock()
-		current, revision := c.vm.Config, c.uiRevision
+		current, revision := c.vm.Config, c.configRevision
 		draft := c.pendingConfig
 		c.pendingConfig = nil
 		saved := *current
 		if draft != nil {
 			saved = draft.config
 			saved.UI = current.UI
+			if draft.tab != views.SettingsWorkspace || !slices.Equal(draft.groupOrderBefore, current.Groups.Order) {
+				saved.Groups.Order = current.Groups.Order
+			}
 		}
 		c.mu.Unlock()
 
@@ -269,7 +341,7 @@ func (c *Controller) saveSettings() {
 		}
 
 		c.mu.Lock()
-		more := c.pendingConfig != nil || c.uiRevision != revision
+		more := c.pendingConfig != nil || c.configRevision != revision
 		if !more {
 			close(c.savingConfig)
 			c.savingConfig = nil
@@ -281,6 +353,9 @@ func (c *Controller) saveSettings() {
 				c.vm.SettingsError = err.Error()
 			} else {
 				live.UI = c.vm.Config.UI
+				if !slices.Equal(current.Groups.Order, c.vm.Config.Groups.Order) {
+					live.Groups.Order = c.vm.Config.Groups.Order
+				}
 				if active {
 					c.applySettingsLocked(&live, services, draft.rescan)
 				} else {
@@ -310,7 +385,7 @@ func (c *Controller) rebuildSettingsServices(before, next *config.Config) *setti
 	ws := old.workspace
 	if before.MaxScanDepth != next.MaxScanDepth || before.ScanConcurrency != next.ScanConcurrency ||
 		before.FetchConcurrency != next.FetchConcurrency || !slices.Equal(before.Roots, next.Roots) ||
-		!slices.Equal(before.SkipDirs, next.SkipDirs) || !slices.Equal(before.Groups.Order, next.Groups.Order) ||
+		!slices.Equal(before.SkipDirs, next.SkipDirs) ||
 		!slices.Equal(before.Groups.HiddenRepos, next.Groups.HiddenRepos) {
 		ws = workspace.NewService(runner, next, c.bus, wt)
 	}
@@ -327,6 +402,7 @@ func (c *Controller) applySettingsLocked(cfg *config.Config, services *settingsS
 		c.keepRepoCache = true
 	}
 	c.invalidateWorktreeCacheLocked("")
+	services.workspace.SetGroupOrder(cfg.Groups.Order)
 	c.publishConfigLocked(cfg)
 	c.vm.SettingsSaved++
 	c.vm.SettingsError = ""

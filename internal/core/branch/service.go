@@ -34,15 +34,15 @@ func NewService(runner *gitexec.Runner, bus *eventbus.Bus) *Service {
 }
 
 func (s *Service) ListBranches(ctx context.Context, repoPath string) ([]model.BranchInfo, error) {
-	const format = "--format=%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(objectname:short)%00%(symref)%00%(subject)"
+	const format = "--format=%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(objectname:short)%00%(symref)%00%(upstream)%00%(subject)"
 	lines, err := s.runner.RunLines(ctx, repoPath, "for-each-ref", format, "refs/heads", "refs/remotes")
 	if err != nil {
 		return nil, err
 	}
 	branches := make([]model.BranchInfo, 0, len(lines))
 	for _, line := range lines {
-		fields := strings.SplitN(line, "\x00", 8)
-		if len(fields) != 8 {
+		fields := strings.SplitN(line, "\x00", 9)
+		if len(fields) != 9 {
 			return nil, fmt.Errorf("incomplete Git branch record")
 		}
 		remote := strings.HasPrefix(fields[0], "refs/remotes/")
@@ -51,7 +51,7 @@ func (s *Service) ListBranches(ctx context.Context, repoPath string) ([]model.Br
 		}
 		info := model.BranchInfo{
 			FullRef: fields[0], Name: fields[1], IsCurrent: fields[2] == "*", Upstream: fields[3],
-			IsRemote: remote, HeadSHA: fields[5], LastCommit: fields[7],
+			IsRemote: remote, HeadSHA: fields[5], UpstreamRef: fields[7], LastCommit: fields[8],
 		}
 		if remote && strings.HasSuffix(info.FullRef, "/HEAD") {
 			info.Name = strings.TrimPrefix(info.FullRef, "refs/remotes/")
@@ -160,7 +160,7 @@ func (s *Service) operationState(ctx context.Context, repoPath string, includePr
 			return state, progress, err
 		}
 	}
-	raw, err = s.runner.Run(ctx, repoPath, "diff", "--name-only", "--diff-filter=U", "--no-relative", "--ignore-submodules=none", "-z", "--")
+	raw, err = s.runner.Run(ctx, repoPath, "--no-optional-locks", "diff", "--name-only", "--diff-filter=U", "--no-relative", "--ignore-submodules=none", "-z", "--")
 	if err != nil {
 		return state, progress, err
 	}

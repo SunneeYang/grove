@@ -105,6 +105,17 @@ func toolbarMenu(p theme.Palette) ui.PopoverMenuButtonOptions {
 	}
 }
 
+func pullModeName(strategy model.PullStrategy) string {
+	switch strategy {
+	case model.PullFFOnly:
+		return "Fast-Forward Only"
+	case model.PullMerge:
+		return "Merge"
+	default:
+		return "Rebase"
+	}
+}
+
 func toolbarSync(p theme.Palette, vm ViewModel, act Actions) {
 	disabled := vm.SelectedWorktreePath == "" || vm.SyncRunning || vm.BusyMessage != ""
 	ActionButton(p, "Fetch", BtnSecondary, disabled, act.FetchSelected).Style(s.Height(24)).Tooltip("Fetch (⇧⌘F)")
@@ -124,12 +135,13 @@ func toolbarSync(p theme.Palette, vm ViewModel, act Actions) {
 		label = fmt.Sprintf("Pull ↓%d", behind)
 	}
 	pull := ui.SplitButton(label)
+	defaultStrategy := vm.defaultPullStrategy()
 	pull.Group.Disabled(disabled).Style(s.Height(24), s.NoShrink(true), s.BorderColor(p.BorderStrong))
-	pull.Button.Disabled(vm.OperationState.InProgress).Tooltip("Pull (⇧⌘P)").
+	pull.Button.Disabled(vm.OperationState.InProgress).Tooltip("Pull ("+pullModeName(defaultStrategy)+" · ⇧⌘P)").
 		Style(s.Padding(0, 8), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium), s.FontFeatures("tnum")).
 		OnClick(func() {
 			if act.PullSelected != nil {
-				act.PullSelected(model.PullFFOnly)
+				act.PullSelected(defaultStrategy)
 			}
 		})
 	if behind > 0 {
@@ -138,14 +150,17 @@ func toolbarSync(p theme.Palette, vm ViewModel, act Actions) {
 	}
 	pull.Arrow.Style(s.Padding(0, 5)).Label("Pull options").PopoverMenuButton(func(m *ui.Menu) {
 		for _, item := range []struct {
-			label, subtitle string
-			strategy        model.PullStrategy
+			strategy model.PullStrategy
+			subtitle string
 		}{
-			{"Pull (Fast-Forward Only)", "git pull --ff-only · safe default", model.PullFFOnly},
-			{"Pull (Rebase)", "git pull --rebase · replay local commits", model.PullRebase},
-			{"Pull (Merge)", "git pull --no-rebase · preserve merge commit", model.PullMerge},
+			{model.PullRebase, "git pull --rebase · replay local commits"},
+			{model.PullFFOnly, "git pull --ff-only · stop if branches diverge"},
+			{model.PullMerge, "git pull --no-rebase · merge if branches diverge"},
 		} {
-			m.Item(item.label).Subtitle(item.subtitle).Disabled(vm.OperationState.InProgress).OnClick(func() {
+			if item.strategy == defaultStrategy {
+				item.subtitle += " · default"
+			}
+			m.Item("Pull (" + pullModeName(item.strategy) + ")").Subtitle(item.subtitle).Disabled(vm.OperationState.InProgress).OnClick(func() {
 				if act.PullSelected != nil {
 					act.PullSelected(item.strategy)
 				}
