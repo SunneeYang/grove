@@ -2,37 +2,62 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"grove/internal/core/model"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 )
 
-// Adaptive TrueColor palette harmonized with DESIGN_VISUAL.md §3 & §6.1.
+// Adaptive TrueColor tokens from the Grove 2.0 terminal palette.
 var (
-	tuiAccent         = lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#2EC4B6"}
-	tuiTextPrimary    = lipgloss.AdaptiveColor{Light: "#18191B", Dark: "#ECEEF2"}
-	tuiTextSecondary  = lipgloss.AdaptiveColor{Light: "#4E525A", Dark: "#A6ACB8"}
-	tuiTextMuted      = lipgloss.AdaptiveColor{Light: "#7A808A", Dark: "#6E7480"}
-	tuiSelectedBg     = lipgloss.AdaptiveColor{Light: "#E6F4F2", Dark: "#1E2E2E"}
-	tuiBorderSubtle   = lipgloss.AdaptiveColor{Light: "#D4D4D8", Dark: "#32353C"}
-	tuiAdded          = lipgloss.AdaptiveColor{Light: "#1A7F37", Dark: "#3FB950"}
-	tuiAddedBg        = lipgloss.AdaptiveColor{Light: "#EAF7EE", Dark: "#17291E"}
-	tuiRemoved        = lipgloss.AdaptiveColor{Light: "#CF222E", Dark: "#F85149"}
-	tuiRemovedBg      = lipgloss.AdaptiveColor{Light: "#FDEEEF", Dark: "#2D181B"}
-	tuiModified       = lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#E3A02B"}
-	tuiUntracked      = lipgloss.AdaptiveColor{Light: "#6B7280", Dark: "#8B949E"}
-	tuiRenamed        = lipgloss.AdaptiveColor{Light: "#6D28D9", Dark: "#C4B5FD"}
-	tuiWorktree       = lipgloss.AdaptiveColor{Light: "#6D28D9", Dark: "#C4B5FD"}
-	tuiAhead          = lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#38BDF8"}
-	tuiBehind         = lipgloss.AdaptiveColor{Light: "#C2410C", Dark: "#FB923C"}
-	tuiHealthOK       = lipgloss.AdaptiveColor{Light: "#16A34A", Dark: "#34D399"}
-	tuiHealthWarn     = lipgloss.AdaptiveColor{Light: "#D97706", Dark: "#FBBF24"}
-	tuiHealthErr      = lipgloss.AdaptiveColor{Light: "#DC2626", Dark: "#F87171"}
-	tuiSurfaceBar     = lipgloss.AdaptiveColor{Light: "#F3F5F7", Dark: "#1C2026"}
-	tuiHunkHeaderText = lipgloss.AdaptiveColor{Light: "#57606A", Dark: "#8B949E"}
+	tuiBgCanvas       = adaptive("#FFFFFF", "#111215")
+	tuiBgPane         = adaptive("#F8F9FA", "#15171B")
+	tuiBgSidebar      = adaptive("#F2F3F5", "#181A1F")
+	tuiBgElevated     = adaptive("#FFFFFF", "#1D1F25")
+	tuiBgControl      = adaptive("#E9EBEE", "#20232A")
+	tuiBgInput        = adaptive("#EEEFF2", "#0D0E11")
+	tuiBackdropBg     = adaptive("#EAECEF", "#0B0C0E")
+	tuiBackdropFg     = adaptive("#A8AEB8", "#3C404A")
+	tuiBorderSubtle   = adaptive("#DFE2E7", "#272A32")
+	tuiBorderStrong   = adaptive("#C8CDD6", "#383C47")
+	tuiTextPrimary    = adaptive("#18191B", "#EDEEF0")
+	tuiTextSecondary  = adaptive("#4E525A", "#9FA5B0")
+	tuiTextMuted      = adaptive("#7A808A", "#6B7280")
+	tuiAccent         = adaptive("#0D9488", "#14B8A6")
+	tuiAccentText     = adaptive("#071715", "#071715")
+	tuiAccentSubtle   = adaptive("#E7F5F3", "#132B2B")
+	tuiSelectedBg     = adaptive("#E7F5F3", "#132B2B")
+	tuiSelectedBgDim  = adaptive("#F0F1F3", "#1C1E23")
+	tuiAdded          = adaptive("#1A7F37", "#34D399")
+	tuiAddedBg        = adaptive("#E8F3EC", "#152925")
+	tuiAddedWordBg    = adaptive("#C7E6D1", "#1B4C3F")
+	tuiRemoved        = adaptive("#CF222E", "#F87171")
+	tuiRemovedBg      = adaptive("#FBEBED", "#2E1E21")
+	tuiRemovedWordBg  = adaptive("#F5C9CE", "#562E32")
+	tuiModified       = adaptive("#B45309", "#E5A93B")
+	tuiModifiedBg     = adaptive("#FEF6E7", "#2B2316")
+	tuiUntracked      = adaptive("#6B7280", "#8B949E")
+	tuiRenamed        = adaptive("#6D28D9", "#A78BFA")
+	tuiRenamedBg      = adaptive("#F1ECFE", "#241E33")
+	tuiWorktree       = adaptive("#64748B", "#8E95A3")
+	tuiAhead          = adaptive("#0F766E", "#67B8E8")
+	tuiBehind         = adaptive("#C2410C", "#E8965A")
+	tuiHealthOK       = adaptive("#16A34A", "#34D399")
+	tuiHealthWarn     = adaptive("#D97706", "#E5A93B")
+	tuiHealthErr      = adaptive("#DC2626", "#F87171")
+	tuiHunkHeaderBg   = adaptive("#F3F5F7", "#1C2026")
+	tuiHunkHeaderText = adaptive("#57606A", "#8B949E")
+	tuiTagFg          = adaptive("#586476", "#9CA3AF")
+	tuiTagBg          = adaptive("#EAECEF", "#20232A")
+	tuiCompareBg      = adaptive("#E1F2F0", "#153030")
+	tuiConflictFg     = adaptive("#78350F", "#FDE68A")
+	tuiConflictBg     = adaptive("#FEF3C7", "#262015")
+	tuiToastBg        = adaptive("#1C1E22", "#282B31")
+	tuiToastFg        = adaptive("#F4F5F7", "#F2F4F8")
 
 	// Chroma syntax token colors matching DESIGN_VISUAL.md §3.3.
 	tuiSynKeyword     = lipgloss.AdaptiveColor{Light: "#9F1D5C", Dark: "#F472B6"}
@@ -154,9 +179,9 @@ func NewStyles() Styles {
 		HealthErr:  lipgloss.NewStyle().Foreground(tuiHealthErr),
 
 		DiffHeaderActive: lipgloss.NewStyle().Bold(true).Foreground(tuiAccent),
-		DiffFileBar:      lipgloss.NewStyle().Background(tuiSurfaceBar).Foreground(tuiTextPrimary),
-		DiffHunkHeader:   lipgloss.NewStyle().Background(tuiSurfaceBar).Foreground(tuiHunkHeaderText),
-		DiffHunkRange:    lipgloss.NewStyle().Background(tuiSurfaceBar).Foreground(tuiAccent),
+		DiffFileBar:      lipgloss.NewStyle().Background(tuiBgPane).Foreground(tuiTextPrimary),
+		DiffHunkHeader:   lipgloss.NewStyle().Background(tuiHunkHeaderBg).Foreground(tuiHunkHeaderText),
+		DiffHunkRange:    lipgloss.NewStyle().Background(tuiHunkHeaderBg).Foreground(tuiAccent),
 		DiffGutter:       lipgloss.NewStyle().Foreground(tuiTextMuted),
 		DiffGutterRule:   lipgloss.NewStyle().Foreground(tuiBorderSubtle),
 		DiffContextLine:  lipgloss.NewStyle().Foreground(tuiSynPlain),
@@ -166,7 +191,7 @@ func NewStyles() Styles {
 		ModalRule:   lipgloss.NewStyle().Foreground(tuiBorderSubtle),
 		CheckOn:     lipgloss.NewStyle().Bold(true).Foreground(tuiAccent),
 		CheckOff:    lipgloss.NewStyle().Foreground(tuiTextMuted),
-		KeyHintKey:  lipgloss.NewStyle().Bold(true).Foreground(tuiTextPrimary),
+		KeyHintKey:  lipgloss.NewStyle().Bold(true).Foreground(tuiTextPrimary).Background(tuiBgControl),
 		KeyHintDesc: lipgloss.NewStyle().Foreground(tuiTextMuted),
 		KeyHintSep:  lipgloss.NewStyle().Foreground(tuiBorderSubtle),
 		Muted:       lipgloss.NewStyle().Foreground(tuiTextMuted),
@@ -189,6 +214,8 @@ func (s Styles) WithRowBg(bg lipgloss.AdaptiveColor) Styles {
 	s.StagedCount = s.StagedCount.Background(bg)
 	s.UnstagedCount = s.UnstagedCount.Background(bg)
 	s.UntrackedCount = s.UntrackedCount.Background(bg)
+	s.DiffAddSign = s.DiffAddSign.Background(bg)
+	s.DiffDelSign = s.DiffDelSign.Background(bg)
 	s.Ahead = s.Ahead.Background(bg)
 	s.Behind = s.Behind.Background(bg)
 	s.WorktreeBadge = s.WorktreeBadge.Background(bg)
@@ -404,6 +431,18 @@ func (s Styles) renderDiffLine(line model.DiffLine, width, horizontal int, singl
 			if bg != nil {
 				tokSt = tokSt.Background(*bg)
 			}
+			if tok.Changed {
+				switch {
+				case lipgloss.ColorProfile() == termenv.Ascii || os.Getenv("NO_COLOR") != "":
+					// Ascii suppresses all SGR attributes. Emit underline without color.
+					code.WriteString(termenv.ANSI.String(terminalText(tok.Text)).Underline().String())
+					continue
+				case line.Kind == model.DiffAddition:
+					tokSt = tokSt.Background(tuiAddedWordBg)
+				case line.Kind == model.DiffDeletion:
+					tokSt = tokSt.Background(tuiRemovedWordBg)
+				}
+			}
 			code.WriteString(tokSt.Render(terminalText(tok.Text)))
 		}
 	} else {
@@ -440,6 +479,9 @@ func (s Styles) renderDiffLine(line model.DiffLine, width, horizontal int, singl
 
 // RenderKeyHint renders a footer keybinding pair ("j/k" bold + "move" muted).
 func (s Styles) RenderKeyHint(key, desc string) string {
+	if desc == "" {
+		return s.KeyHintKey.Render(key)
+	}
 	return s.KeyHintKey.Render(key) + " " + s.KeyHintDesc.Render(desc)
 }
 
@@ -461,17 +503,6 @@ func FormatBytes(b int64) string {
 	return fmt.Sprintf("%.1f %s", float64(b)/float64(div), suffixes[exp])
 }
 
-var (
-	tuiSelectedBgDim = adaptive("#F1F1EE", "#22252A")
-	tuiTagFg         = adaptive("#4338CA", "#A5B4FC")
-	tuiTagBg         = adaptive("#E0E7FF", "#252746")
-	tuiCompareBg     = adaptive("#E6F4F2", "#1B2D30")
-	tuiCompareBFg    = adaptive("#6D28D9", "#C4B5FD")
-	tuiCompareBBg    = adaptive("#EDE9FE", "#2B2142")
-	tuiConflictFg    = adaptive("#92400E", "#FCD34D")
-	tuiConflictBg    = adaptive("#FEF3C7", "#38260E")
-)
-
 func adaptive(light, dark string) lipgloss.AdaptiveColor {
 	return lipgloss.AdaptiveColor{Light: light, Dark: dark}
 }
@@ -481,14 +512,14 @@ type LaneStyle struct {
 }
 
 var laneStyles = []LaneStyle{
-	{adaptive("#C27803", "#E5A033"), adaptive("#8A4F00", "#F6C667"), adaptive("#FEF3C7", "#332612"), adaptive("#5C3400", "#FFF3D6"), adaptive("#FDE68A", "#4D3510")},
-	{adaptive("#C25E00", "#D88A4B"), adaptive("#9A4300", "#F0B27A"), adaptive("#FFEDD5", "#2F2116"), adaptive("#662B00", "#FFEAD6"), adaptive("#FED7AA", "#472D16")},
-	{adaptive("#DC2626", "#E5534B"), adaptive("#B91C1C", "#FF8A82"), adaptive("#FEE2E2", "#331818"), adaptive("#7F1D1D", "#FFE4E2"), adaptive("#FECACA", "#4D1D1B")},
-	{adaptive("#15803D", "#3FB950"), adaptive("#166534", "#74E082"), adaptive("#DCFCE7", "#162C1B"), adaptive("#14532D", "#DCFCE7"), adaptive("#BBF7D0", "#1C3D23")},
-	{adaptive("#0284C7", "#3B9EFF"), adaptive("#0369A1", "#7CC4FF"), adaptive("#E0F2FE", "#152638"), adaptive("#0C4A6E", "#E0F2FE"), adaptive("#BAE6FD", "#1B3857")},
-	{adaptive("#DB2777", "#E05D97"), adaptive("#9D174D", "#F792BE"), adaptive("#FCE7F3", "#321926"), adaptive("#701A43", "#FCE7F3"), adaptive("#FBCFE8", "#4A1F36")},
-	{adaptive("#7C3AED", "#A371F7"), adaptive("#6D28D9", "#C7A6FF"), adaptive("#F3E8FF", "#261C38"), adaptive("#4C1D95", "#F3E8FF"), adaptive("#DDD6FE", "#382657")},
-	{adaptive("#0F766E", "#2EC4B6"), adaptive("#115E59", "#6DE3D7"), adaptive("#CCFBF1", "#132B29"), adaptive("#134E4A", "#CCFBF1"), adaptive("#99F6E4", "#183F3C")},
+	{adaptive("#428F85", "#279E95"), adaptive("#286860", "#82C9C0"), adaptive("#E6F2F0", "#152B2A"), adaptive("#1B4D47", "#B4E6DF"), adaptive("#CDEAE6", "#1A3C3A")},
+	{adaptive("#5E83A2", "#729AB9"), adaptive("#3A6082", "#A8C5DE"), adaptive("#EAF0F5", "#1D252D"), adaptive("#264663", "#CDE0F0"), adaptive("#D4E3EE", "#24323F")},
+	{adaptive("#A27E4E", "#B49468"), adaptive("#77572E", "#D4B68A"), adaptive("#F5EFE7", "#29241D"), adaptive("#573D1D", "#E9D3B2"), adaptive("#E9DBC7", "#382F23")},
+	{adaptive("#8C77A3", "#A190B5"), adaptive("#6B5484", "#C7B6D9"), adaptive("#F1EEF5", "#25222C"), adaptive("#4C3861", "#DFD4EB"), adaptive("#E1D9EB", "#322D3D")},
+	{adaptive("#6D926E", "#789C80"), adaptive("#446D4B", "#A7C5AC"), adaptive("#ECF2EC", "#1E2621"), adaptive("#2E4F34", "#C9DFCD"), adaptive("#D7E6D8", "#26342B")},
+	{adaptive("#A5767D", "#AE8083"), adaptive("#85555E", "#D3A6A9"), adaptive("#F5ECEE", "#2A2123"), adaptive("#633A42", "#E7C8CA"), adaptive("#EBD6D9", "#392A2D")},
+	{adaptive("#73849D", "#8294AD"), adaptive("#526580", "#AEBDD1"), adaptive("#ECEFF4", "#20242B"), adaptive("#38485E", "#CED8E6"), adaptive("#D8E0EB", "#2A313C")},
+	{adaptive("#6E909B", "#799EAA"), adaptive("#436B78", "#A6C5CE"), adaptive("#EBF1F3", "#1E262A"), adaptive("#2B4E5A", "#C7DDE4"), adaptive("#D5E4E9", "#26343A")},
 }
 
 func renderPaneFrame(titleLeft, titleRight, bottomRight string, lines []string, w, h int, focused bool) string {
@@ -496,7 +527,7 @@ func renderPaneFrame(titleLeft, titleRight, bottomRight string, lines []string, 
 	if focused {
 		border = tuiAccent
 	}
-	return renderFrame(titleLeft, titleRight, bottomRight, lines, w, h, border)
+	return renderFrame(titleLeft, titleRight, bottomRight, lines, w, h, border, tuiBgCanvas)
 }
 
 func paneTitleStyle(focused bool) lipgloss.Style {
@@ -507,7 +538,7 @@ func paneTitleStyle(focused bool) lipgloss.Style {
 }
 
 // Title segments arrive styled so each segment owns its own ANSI reset.
-func renderFrame(titleLeft, titleRight, bottomRight string, lines []string, w, h int, color lipgloss.AdaptiveColor) string {
+func renderFrame(titleLeft, titleRight, bottomRight string, lines []string, w, h int, color, bg lipgloss.AdaptiveColor) string {
 	if w <= 0 || h <= 0 {
 		return ""
 	}
@@ -549,6 +580,9 @@ func renderFrame(titleLeft, titleRight, bottomRight string, lines []string, w, h
 		bottom = " " + lipgloss.NewStyle().Foreground(tuiTextMuted).Render(clip(bottomRight, w-8)) + " "
 	}
 	out = append(out, border.Render(b.BottomLeft+strings.Repeat(b.Bottom, max(0, w-3-lipgloss.Width(bottom))))+bottom+border.Render(b.Bottom+b.BottomRight))
+	for i, line := range out {
+		out[i] = onSurface(line, bg)
+	}
 	return strings.Join(out, "\n")
 }
 
@@ -561,14 +595,14 @@ func (s Styles) renderGraphRow(c model.CommitItem, w, lanes int, selected, focus
 		rs = s.WithRowBg(tuiCompareBg)
 		st := rs.SelectionBar
 		if tag == "[B]" {
-			st = st.Foreground(tuiCompareBFg)
+			st = st.Foreground(tuiRenamed)
 		}
 		marker = st.Render("▌") + rs.RowSpace.Render(" ")
 	}
 	if compare {
 		st := rs.SelectionBar.Background(tuiSelectedBg)
 		if tag == "[B]" {
-			st = st.Foreground(tuiCompareBFg).Background(tuiCompareBBg)
+			st = st.Foreground(tuiRenamed).Background(tuiRenamedBg)
 		}
 		if tag == "" {
 			marker += rs.RowSpace.Render("   ")
@@ -779,24 +813,28 @@ func (s Styles) renderSplitDiff(rows []splitRow, w, h, offset, horizontal, activ
 	if w < 3 || h < 1 {
 		return nil
 	}
-	leftW := (w - 1) / 2
-	rightW := w - 1 - leftW
 	start := min(offset, max(0, len(rows)-h))
 	var out []string
 	for _, r := range rows[start:min(start+h, len(rows))] {
-		if r.header != "" {
-			rs := s
-			if r.hunk != activeHunk {
-				rs.DiffHunkRange = rs.DiffHunkHeader
-			}
-			out = append(out, rs.RenderDiffLine(model.DiffLine{Kind: model.DiffMeta, Text: r.header}, w))
-			continue
-		}
-		left, right := r.pair[0], r.pair[1]
-		left.NewLine, right.OldLine = 0, 0
-		out = append(out, s.renderSplitCell(left, leftW, horizontal)+s.PaneDivider.Render("│")+s.renderSplitCell(right, rightW, horizontal))
+		out = append(out, s.renderSplitRow(r, w, horizontal, activeHunk))
 	}
 	return out
+}
+
+func (s Styles) renderSplitRow(r splitRow, w, horizontal, activeHunk int) string {
+	if r.header != "" {
+		if r.hunk != activeHunk {
+			s.DiffHunkRange = s.DiffHunkHeader
+		}
+		return s.RenderDiffLine(model.DiffLine{Kind: model.DiffMeta, Text: r.header}, w)
+	}
+	if w < 3 {
+		return ""
+	}
+	leftW := (w - 1) / 2
+	left, right := r.pair[0], r.pair[1]
+	left.NewLine, right.OldLine = 0, 0
+	return s.renderSplitCell(left, leftW, horizontal) + s.PaneDivider.Render("│") + s.renderSplitCell(right, w-1-leftW, horizontal)
 }
 
 func (s Styles) renderSplitCell(line model.DiffLine, w, horizontal int) string {
@@ -845,4 +883,14 @@ func pointerLabel(p *model.LFSPointer) (string, string) {
 		id = id[:12] + "…"
 	}
 	return FormatBytes(p.SizeBytes), "sha256:" + id
+}
+
+// Reapply the surface background after nested styles reset their attributes.
+func onSurface(text string, bg lipgloss.AdaptiveColor) string {
+	const reset = "\x1b[0m"
+	prefix, _, styled := strings.Cut(lipgloss.NewStyle().Background(bg).Render(" "), " ")
+	if !styled || prefix == "" {
+		return text
+	}
+	return prefix + strings.ReplaceAll(strings.TrimSuffix(text, reset), reset, reset+prefix) + reset
 }

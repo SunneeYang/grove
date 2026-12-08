@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -43,8 +44,12 @@ type services struct {
 }
 
 func newServices(cfg *config.Config) services {
+	return services{highlight: highlight.NewDefault(), bus: eventbus.New()}.withConfig(cfg)
+}
+
+func (old services) withConfig(cfg *config.Config) services {
 	runner := gitexec.NewRunner(max(cfg.ScanConcurrency, cfg.FetchConcurrency))
-	bus := eventbus.New()
+	bus := old.bus
 	trees := worktree.NewService(runner, cfg)
 	svc := services{
 		workspace: workspace.NewService(runner, cfg, bus, trees),
@@ -53,7 +58,7 @@ func newServices(cfg *config.Config) services {
 		gitflow:   gitflow.NewService(runner, bus),
 		lfs:       lfs.NewService(runner, bus),
 		health:    health.NewService(runner, cfg, bus),
-		highlight: highlight.NewDefault(),
+		highlight: old.highlight,
 		bus:       bus,
 	}
 	svc.diff = diff.NewService(runner, cfg, svc.highlight)
@@ -81,39 +86,94 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		_, err := io.WriteString(stdout, usage)
 		return err
 	}
-	cfg, err := loadConfig(options.config)
+	systemDark := lipgloss.HasDarkBackground()
+	if options.command != "" {
+		cfg, err := loadConfig(options.config)
+		if err != nil {
+			return err
+		}
+		applyAppearance(cfg.UI.Appearance, systemDark)
+		return runCLI(ctx, newServices(cfg), options, stdout)
+	}
+	path, cfg, err := loadInteractiveConfig(options.config)
 	if err != nil {
 		return err
 	}
-	svc := newServices(cfg)
-	if options.command != "" {
-		return runCLI(ctx, svc, options, stdout)
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// Resolve terminal capabilities before the first View.
 	_ = lipgloss.ColorProfile()
-	_ = lipgloss.HasDarkBackground()
-	m := newApp(ctx, cfg, svc, options.group)
-	m.output = stdout
-	_, err = tea.NewProgram(m,
-		tea.WithAltScreen(), tea.WithContext(ctx), tea.WithOutput(stdout)).Run()
+	applyAppearance(cfg.UI.Appearance, systemDark)
+	m := newApp(ctx, cfg, newServices(cfg), options.group)
+	m.output, m.configPath, m.systemDark = stdout, path, systemDark
+	prog := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithOutput(stdout), tea.WithMouseCellMotion())
+	watcher, err := workspace.NewRepoWatcher(300*time.Millisecond, func(path string) {
+		prog.Send(watcherRepoMsg{path: path})
+	})
+	if err == nil && watcher != nil {
+		m.watcher = watcher
+		defer func() {
+			cancel()
+			watcher.Close()
+		}()
+	}
+	_, err = prog.Run()
 	return err
+}
+
+func applyAppearance(mode string, systemDark bool) {
+	dark := systemDark
+	switch mode {
+	case "light":
+		dark = false
+	case "dark":
+		dark = true
+	}
+	lipgloss.DefaultRenderer().SetHasDarkBackground(dark)
+}
+
+func loadInteractiveConfig(path string) (string, *config.Config, error) {
+	var err error
+	if path == "" {
+		path, err = config.DefaultPath()
+	} else {
+		path, err = expandConfigPath(path)
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return "", nil, err
+	}
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		cfg.Roots = nil
+	} else if err != nil {
+		return "", nil, err
+	}
+	return path, cfg, nil
 }
 
 func loadConfig(path string) (*config.Config, error) {
 	if path == "" {
 		return config.LoadDefault()
 	}
-	if path == "~" || strings.HasPrefix(path, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, err
-		}
-		path = filepath.Join(home, path[1:])
+	path, err := expandConfigPath(path)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := os.Stat(path); err != nil {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 	return config.Load(path)
+}
+
+func expandConfigPath(path string) (string, error) {
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		path = filepath.Join(home, path[1:])
+	}
+	return path, nil
 }

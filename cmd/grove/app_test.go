@@ -30,6 +30,7 @@ func special(m *app, key tea.KeyType) tea.Cmd {
 
 func drain(t *testing.T, m *app, initial tea.Cmd) {
 	t.Helper()
+	m.toastTimer = nil
 	queue := []tea.Cmd{initial}
 	for count := 0; len(queue) > 0; count++ {
 		if count >= 80 {
@@ -241,7 +242,7 @@ func TestTUILocalChangesHunksCommitAmendAndStash(t *testing.T) {
 	}
 	keys(t, m, "c", "Commit staged files", "enter")
 	assertContains(t, strings.Join(m.dialog.results, "\n"), "Committed")
-	keys(t, m, "esc", "c", "tab")
+	keys(t, m, "esc", "c", "tab", "tab", "space", "tab")
 	if !m.dialog.checked(0) || m.dialog.fields[0].value != "Commit staged files" {
 		t.Fatalf("amend did not preload the HEAD message: %+v", m.dialog)
 	}
@@ -271,7 +272,7 @@ func TestTUIDiffLargeAndStaleRepoLoad(t *testing.T) {
 		t.Fatal("Enter did not force load the diff")
 	}
 	keys(t, m, "1", "g", "g", "enter")
-	m.Update(cmd())
+	drain(t, m, cmd)
 	if m.active.target() != w.clean || m.stage.patch.Path == "baseline.go" && m.stage.mode == stageChanges {
 		t.Fatalf("stale patch entered a different repo: %q %+v", m.active.target(), m.stage.patch)
 	}

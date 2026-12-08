@@ -280,6 +280,10 @@ func printStatus(out io.Writer, s Styles, repos []model.RepoSummary, group strin
 		if repo.WorktreeCount > 1 {
 			wt = s.RenderWorktreeBadge(repo.WorktreeCount)
 		}
+		health := s.Muted.Render(GlyphHealthOK)
+		if repo.HealthStatus == model.HealthWarn || repo.HealthStatus == model.HealthError {
+			health = s.RenderHealthDot(repo.HealthStatus)
+		}
 		rows = append(rows, []string{
 			s.TabInactive.Render(terminalText(repo.Group)),
 			s.RepoName.Render(terminalText(repo.Name)),
@@ -287,7 +291,7 @@ func printStatus(out io.Writer, s Styles, repos []model.RepoSummary, group strin
 			defaultText(s.RenderGitStatus(repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount), s.Muted.Render("–")),
 			defaultText(s.RenderAheadBehind(repo.Ahead, repo.Behind), s.Muted.Render("–")),
 			wt,
-			s.RenderHealthDot(repo.HealthStatus),
+			health,
 		})
 	}
 	if len(rows) > 1 {

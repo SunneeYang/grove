@@ -1,0 +1,616 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"grove/internal/config"
+	"grove/internal/core/workspace"
+)
+
+const (
+	settingsAppearance = iota
+	settingsWorkspace
+	settingsTools
+	settingsHealth
+	settingsShortcuts
+)
+
+var settingsTabs = [...]string{"Appearance", "Workspace", "Tools & Diff", "Health", "Shortcuts"}
+var compactSettingsTabs = [...]string{"Appear", "Work", "Tools", "Health", "Keys"}
+var appearanceModes = []string{"system", "light", "dark"}
+
+type settingsState struct {
+	next       config.Config
+	tab, index int
+	rail       bool
+	edit       *settingEdit
+}
+
+type settingEdit struct {
+	label, text string
+	apply       func(string) error
+}
+
+type settingField struct {
+	label, value string
+	set          func(string) error
+	choices      []string
+	apps         []string
+	app          bool
+}
+
+type installedAppsMsg struct{ apps workspace.InstalledApps }
+
+func settingsWidth(w int) int {
+	if w < 86 {
+		return min(60, w-4)
+	}
+	return min(78, w-4)
+}
+
+func (m *app) openSettings(tab int) tea.Cmd {
+	m.dialog = &dialog{kind: "settings", settings: &settingsState{next: m.cfg.Clone(), tab: tab, rail: settingsWidth(m.width) >= 62}}
+	if tab == settingsTools {
+		m.dialog.settings.rail = false
+	}
+	if m.apps == nil && !m.appsBusy {
+		m.appsBusy = true
+		return func() tea.Msg { return installedAppsMsg{workspace.DiscoverInstalledApps()} }
+	}
+	return nil
+}
+
+func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
+	if err := next.Normalize(); err != nil {
+		m.configError(err)
+		return nil
+	}
+	if m.configPath != "" {
+		m.configWrites.id++
+		if err := m.configWrites.save(m.configWrites.id, m.configPath, &next); err != nil {
+			m.configError(err)
+			return nil
+		}
+	}
+	old := m.cfg
+	m.cfg = &next
+	m.svc = m.svc.withConfig(m.cfg)
+	if old.UI.Appearance != next.UI.Appearance {
+		applyAppearance(next.UI.Appearance, m.systemDark)
+		m.styles = NewStyles()
+	}
+	m.invalidateWatchLoads()
+	m.watchRepos()
+	m.groups = slices.Clone(next.Groups.Order)
+	if old.UI.DiffMode != next.UI.DiffMode {
+		if m.stage.split != (next.UI.DiffMode == config.DiffSideBySide) {
+			m.toggleSplit()
+		}
+	}
+	m.setNotice(message, nil)
+	if workspaceSettingsChanged(old, &next) {
+		m.busy = "Scanning repositories…"
+		m.stopLoads()
+		return m.Init()
+	}
+	if old.Diff != next.Diff || old.UI.IgnoreWhitespace != next.UI.IgnoreWhitespace {
+		return m.loadPatch(false)
+	}
+	if old.UI.HideFormatting != next.UI.HideFormatting || old.UI.IgnoreComments != next.UI.IgnoreComments {
+		m.applyDiffFilters()
+	}
+	return nil
+}
+
+type configWrites struct {
+	id    int
+	mu    sync.Mutex
+	saved int
+}
+
+func (w *configWrites) save(id int, path string, cfg *config.Config) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.saved >= id {
+		return nil
+	}
+	if err := config.Save(path, cfg); err != nil {
+		return err
+	}
+	w.saved = id
+	return nil
+}
+
+type diffConfigMsg struct {
+	id  int
+	err error
+}
+
+func (m *app) toggleDiffPreference(key string) tea.Cmd {
+	next := m.cfg.Clone()
+	var load tea.Cmd
+	switch key {
+	case "w":
+		next.UI.IgnoreWhitespace = !next.UI.IgnoreWhitespace
+	case "f":
+		next.UI.HideFormatting = !next.UI.HideFormatting
+	case "I", "#":
+		next.UI.IgnoreComments = !next.UI.IgnoreComments
+	}
+	m.cfg = &next
+	if key == "w" {
+		load = m.loadPatch(false)
+	} else {
+		m.applyDiffFilters()
+	}
+	if m.configPath == "" {
+		return load
+	}
+	m.configWrites.id++
+	id, path, writes := m.configWrites.id, m.configPath, &m.configWrites
+	snapshot := next.Clone()
+	return tea.Batch(load, func() tea.Msg {
+		return diffConfigMsg{id, writes.save(id, path, &snapshot)}
+	})
+}
+
+func (m *app) applyDiffFilters() {
+	s := &m.stage
+	i, found := slices.BinarySearch(s.visibleHunks, s.hunk)
+	delta := 0
+	if found {
+		delta = max(0, s.offset-s.marks()[i])
+	}
+	m.rebuildDiffRows()
+	i, found = slices.BinarySearch(s.visibleHunks, s.hunk)
+	if marks := s.marks(); len(marks) > 0 {
+		if !found {
+			delta = 0
+		}
+		i = min(i, len(marks)-1)
+		m.setPatchOffset(marks[i] + delta)
+	} else {
+		s.offset = 0
+	}
+}
+
+func workspaceSettingsChanged(old, next *config.Config) bool {
+	return !slices.Equal(old.Roots, next.Roots) || old.MaxScanDepth != next.MaxScanDepth ||
+		old.ScanConcurrency != next.ScanConcurrency || old.FetchConcurrency != next.FetchConcurrency ||
+		old.WorktreeTemplate != next.WorktreeTemplate || !slices.Equal(old.Groups.Order, next.Groups.Order) ||
+		!reflect.DeepEqual(old.Health, next.Health)
+}
+
+func (m *app) configError(err error) {
+	if m.dialog != nil {
+		m.dialog.err = err
+	}
+	m.setNotice("Settings could not be saved", err)
+}
+
+func (m *app) setAppearance(mode string) tea.Cmd {
+	next := m.cfg.Clone()
+	next.UI.Appearance = mode
+	cmd := m.saveConfig(next, "Appearance set to "+mode)
+	if m.cfg.UI.Appearance == mode && m.dialog != nil && m.dialog.kind == "settings" {
+		m.dialog.settings.next.UI.Appearance = mode
+	}
+	return cmd
+}
+
+func csvValues(text string) []string {
+	var values []string
+	for _, value := range strings.Split(text, ",") {
+		if value = strings.TrimSpace(value); value != "" {
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
+func (m *app) settingsFields(state *settingsState) []settingField {
+	c := &state.next
+	text := func(label string, value *string) settingField {
+		return settingField{label: label, value: *value, set: func(s string) error { *value = s; return nil }}
+	}
+	number := func(label string, value *int) settingField {
+		return settingField{label: label, value: strconv.Itoa(*value), set: func(s string) error {
+			n, err := strconv.Atoi(s)
+			if err != nil || n < 0 {
+				return errors.New("Enter a non-negative whole number")
+			}
+			*value = n
+			return nil
+		}}
+	}
+	list := func(label string, value *[]string) settingField {
+		return settingField{label: label, value: strings.Join(*value, ", "), set: func(s string) error { *value = csvValues(s); return nil }}
+	}
+	flag := func(label string, value *bool) settingField {
+		return settingField{label: label, value: strconv.FormatBool(*value), choices: []string{"false", "true"},
+			set: func(s string) error { *value = s == "true"; return nil }}
+	}
+	switch state.tab {
+	case settingsAppearance:
+		return []settingField{{label: "Theme", value: c.UI.Appearance, choices: appearanceModes}}
+	case settingsWorkspace:
+		fields := make([]settingField, 0, len(c.Roots)+5)
+		for i := range c.Roots {
+			fields = append(fields, text("Workspace root", &c.Roots[i]))
+		}
+		return append(fields,
+			number("Max scan depth", &c.MaxScanDepth),
+			number("Scan concurrency", &c.ScanConcurrency),
+			number("Fetch concurrency", &c.FetchConcurrency),
+			text("Worktree template", &c.WorktreeTemplate),
+			list("Group order", &c.Groups.Order))
+	case settingsTools:
+		var apps workspace.InstalledApps
+		if m.apps != nil {
+			apps = *m.apps
+		}
+		app := func(label string, value *string, installed []string) settingField {
+			field := text(label, value)
+			field.app, field.apps = true, installed
+			return field
+		}
+		mode := text("Default diff mode", &c.UI.DiffMode)
+		mode.choices = []string{config.DiffUnified, config.DiffSideBySide}
+		return []settingField{
+			app("Default editor", &c.External.Editor, apps.Editors),
+			app("External Git GUI", &c.External.GitGUI, apps.GitGUIs),
+			app("Terminal", &c.External.Terminal, apps.Terminals),
+			list("Extra editors", &c.External.ExtraEditors),
+			flag("Ignore whitespace (-w)", &c.UI.IgnoreWhitespace),
+			flag("Hide formatting hunks", &c.UI.HideFormatting),
+			flag("Ignore comment hunks", &c.UI.IgnoreComments),
+			mode,
+			{label: "Max file bytes", value: strconv.FormatInt(c.Diff.MaxFileBytes, 10), set: func(s string) error {
+				n, err := strconv.ParseInt(s, 10, 64)
+				if err != nil || n <= 0 {
+					return errors.New("Enter a positive byte limit")
+				}
+				c.Diff.MaxFileBytes = n
+				return nil
+			}},
+			number("Max file lines", &c.Diff.MaxFileLines),
+		}
+	case settingsHealth:
+		return []settingField{
+			number("Warn .git size (MB)", &c.Health.WarnGitMB),
+			number("Warn LFS size (MB)", &c.Health.WarnLFSmb),
+			number("fsmonitor min files", &c.Health.FSMonitorMinFiles),
+			list("Cleanable ref prefixes", &c.Health.CleanableRefPrefixes),
+		}
+	}
+	return nil
+}
+
+func setSettingsTab(s *settingsState, tab int) {
+	s.tab, s.index = (tab+len(settingsTabs))%len(settingsTabs), 0
+}
+
+func (m *app) cancelSettingsInput(d *dialog) bool {
+	if d.settings == nil || d.settings.edit == nil {
+		return false
+	}
+	d.settings.edit, d.err = nil, nil
+	return true
+}
+
+func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
+	s, k := d.settings, key.String()
+	if s.edit != nil {
+		if k != "enter" {
+			s.edit.text = editInput(s.edit.text, key)
+			return nil
+		}
+		d.err = s.edit.apply(strings.TrimSpace(s.edit.text))
+		if d.err == nil {
+			s.edit = nil
+		}
+		return nil
+	}
+	if k == "ctrl+s" || d.kind == "onboarding" && k == "enter" {
+		if d.kind == "onboarding" && len(s.next.Roots) == 0 {
+			d.err = errors.New("Add at least one workspace folder")
+			return nil
+		}
+		d.err = nil
+		if d.kind == "onboarding" {
+			m.dialog = nil
+			cmd := m.saveConfig(s.next.Clone(), "Settings saved")
+			if m.cfg.Roots == nil || len(m.cfg.Roots) == 0 {
+				m.dialog, d.err = d, errors.New(m.lastErr.detail)
+			}
+			return cmd
+		}
+		cmd := m.saveConfig(s.next.Clone(), "Settings saved")
+		if d.err == nil {
+			m.dialog = nil
+		}
+		return cmd
+	}
+	switch k {
+	case "[":
+		setSettingsTab(s, s.tab-1)
+	case "]":
+		setSettingsTab(s, s.tab+1)
+	case "tab", "shift+tab":
+		if settingsWidth(m.width) < 62 {
+			step := 1
+			if k == "shift+tab" {
+				step = -1
+			}
+			setSettingsTab(s, s.tab+step)
+		} else {
+			s.rail = !s.rail
+		}
+	case "r":
+		if d.kind == "settings" {
+			s.next = m.cfg.Clone()
+			s.index, d.err = 0, nil
+		}
+	}
+	if d.kind == "onboarding" || s.tab == settingsWorkspace && !s.rail {
+		switch k {
+		case "a":
+			s.edit = &settingEdit{label: "Workspace path", apply: s.addRoot}
+			return nil
+		case ".":
+			cwd, err := os.Getwd()
+			if err == nil {
+				err = s.addRoot(cwd)
+			}
+			d.err = err
+			return nil
+		case "d":
+			if s.index < len(s.next.Roots) {
+				s.next.Roots = slices.Delete(s.next.Roots, s.index, s.index+1)
+				s.index = min(s.index, max(0, len(s.next.Roots)-1))
+			}
+			return nil
+		}
+		if d.kind == "onboarding" {
+			s.index, _ = listMove(k, s.index, len(s.next.Roots), 8)
+			return nil
+		}
+	}
+	if s.rail && settingsWidth(m.width) >= 62 {
+		if tab, ok := listMove(k, s.tab, len(settingsTabs), 5); ok {
+			setSettingsTab(s, tab)
+		} else if k == "enter" || k == "right" {
+			s.rail = false
+		}
+		return nil
+	}
+	if s.tab == settingsShortcuts {
+		s.index, _ = listMove(k, s.index, len(helpRows(m.settingsFieldWidth())), 8)
+		return nil
+	}
+	fields := m.settingsFields(s)
+	if index, ok := listMove(k, s.index, len(fields), 8); ok {
+		s.index = index
+		return nil
+	}
+	if len(fields) == 0 || s.index >= len(fields) {
+		return nil
+	}
+	field := fields[s.index]
+	if len(field.choices) > 0 && (k == " " || k == "enter" || k == "left" || k == "right") {
+		offset := 1
+		if k == "left" {
+			offset = len(field.choices) - 1
+		}
+		next := field.choices[(max(0, slices.Index(field.choices, field.value))+offset)%len(field.choices)]
+		if s.tab == settingsAppearance {
+			return m.setAppearance(next)
+		}
+		d.err = field.set(next)
+	} else if k == "enter" && field.set != nil {
+		if field.app {
+			options := append([]string{"Custom…", "Clear"}, field.apps...)
+			m.dialog = &dialog{kind: "settings-app", title: field.label, parent: d, paths: options,
+				submit: func(picker *dialog) tea.Cmd {
+					m.dialog = d
+					switch picker.index {
+					case 0:
+						s.edit = &settingEdit{field.label, field.value, field.set}
+					case 1:
+						d.err = field.set("")
+					default:
+						d.err = field.set(options[picker.index])
+					}
+					return nil
+				}}
+		} else {
+			s.edit = &settingEdit{field.label, field.value, field.set}
+		}
+	}
+	return nil
+}
+
+func (s *settingsState) addRoot(path string) error {
+	if path == "" {
+		return errors.New("Enter a workspace folder")
+	}
+	path, err := expandConfigPath(path)
+	if err != nil {
+		return err
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a folder", path)
+	}
+	if !slices.Contains(s.next.Roots, path) {
+		s.next.Roots = append(s.next.Roots, path)
+	}
+	s.index = slices.Index(s.next.Roots, path)
+	return nil
+}
+
+func (m *app) settingsFieldWidth() int {
+	w := settingsWidth(m.width) - 6
+	if settingsWidth(m.width) >= 62 {
+		w -= 19
+	}
+	return max(1, w)
+}
+
+func (m *app) settingsCapacity() int {
+	return max(1, min(24, m.height-4)-3)
+}
+
+func (m *app) settingsContent(d *dialog, w int) (string, string, []string, int, string) {
+	s, styles := d.settings, m.styles
+	if s.edit != nil {
+		lines := []string{styles.RepoName.Render(s.edit.label), onSurface(fit(terminalText(s.edit.text)+"█", w), tuiBgInput)}
+		return "Edit " + s.edit.label, "", lines, 1, "Enter apply · Esc cancel"
+	}
+	if d.kind == "onboarding" {
+		cwd, _ := os.Getwd()
+		lines := []string{"Add a workspace folder containing your Git repositories.", "",
+			"[.] Add Current Directory (" + terminalText(cwd) + ")", "[a] Enter Path Manually", ""}
+		for i, root := range s.next.Roots {
+			rs, mark := rowStyle(styles, i == s.index, true)
+			lines = append(lines, fitStyled(mark+rs.RepoRow.Render(terminalText(root)), w, rs.RowSpace))
+		}
+		return "◆ Welcome to Grove", "", lines, 5 + s.index, "[Enter] Save & Scan · [d] Remove · [Esc] Close"
+	}
+	wide := w+6 >= 62
+	fieldW := w
+	if wide {
+		fieldW -= 19
+	}
+	capacity := m.settingsCapacity()
+	if !wide {
+		capacity = max(0, capacity-2)
+	}
+	if d.err != nil {
+		capacity = max(0, capacity-1)
+	}
+	lines, selected := m.settingsFieldRows(s, max(1, fieldW), capacity)
+	if wide {
+		nav := choiceRows(settingsTabs[:], s.tab, 18, styles, func(rs Styles, label string) string {
+			return rs.RepoRow.Render(label)
+		})
+		h := min(capacity, max(len(nav), len(lines)))
+		nav, lines = fillLines(nav, 18, h), fillLines(lines, fieldW, h)
+		for i := range lines {
+			lines[i] = onSurface(nav[i], tuiBgSidebar) + styles.PaneDivider.Render("│") + lines[i]
+		}
+	} else {
+		lines = append([]string{m.settingsTabBar(s.tab), ""}, lines...)
+		selected += 2
+	}
+	hint := "Ctrl+S Save & Rescan · Esc close"
+	if !reflect.DeepEqual(*m.cfg, s.next) {
+		hint = "Ctrl+S Save & Rescan · r Revert · Esc close"
+	}
+	path := m.configPath
+	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(path, home+"/") {
+		path = "~" + strings.TrimPrefix(path, home)
+	}
+	if path != "" {
+		withPath := terminalText(path) + " · " + hint
+		if lipgloss.Width(withPath) <= w {
+			hint = withPath
+		}
+	}
+	return "Settings", settingsTabs[s.tab], lines, selected, hint
+}
+
+func (m *app) settingsTabBar(tab int) string {
+	tabs := make([]string, len(compactSettingsTabs))
+	for i, name := range compactSettingsTabs {
+		tabs[i] = " " + name + " "
+		if i == tab {
+			tabs[i] = m.styles.Brand.Background(tuiAccentSubtle).Render(tabs[i])
+		}
+	}
+	return strings.Join(tabs, " ")
+}
+
+func settingsLabelWidth(tab, w int) int {
+	if tab == settingsAppearance {
+		return 11
+	}
+	return min(25, max(12, w/2))
+}
+
+func (m *app) settingsFieldRows(s *settingsState, w, h int) ([]string, int) {
+	if s.tab == settingsShortcuts {
+		lines := helpRows(w)
+		start := min(s.index, max(0, len(lines)-h))
+		return lines[start:min(len(lines), start+h)], 0
+	}
+	fields, styles := m.settingsFields(s), m.styles
+	lines := make([]string, 0, len(fields)+4)
+	for i, field := range fields {
+		rs, mark := rowStyle(styles, i == s.index, !s.rail || settingsWidth(m.width) < 62)
+		label, display := field.label, terminalText(field.value)
+		if s.tab == settingsAppearance {
+			parts := make([]string, len(appearanceModes))
+			for j, mode := range appearanceModes {
+				name := strings.ToUpper(mode[:1]) + mode[1:]
+				parts[j] = checkLabel(rs, mode == field.value, name)
+			}
+			display = strings.Join(parts, "  ")
+		} else if field.value == "true" || field.value == "false" {
+			label, display = checkLabel(rs, field.value == "true", label), ""
+		} else if field.value == config.DiffSideBySide && len(field.choices) == 2 {
+			display = "Side by side"
+		} else if field.value == config.DiffUnified && len(field.choices) == 2 {
+			display = "Unified"
+		}
+		prefix := mark + rs.RepoName.Render(label)
+		column := settingsLabelWidth(s.tab, w)
+		if display != "" {
+			prefix = fitStyled(prefix, column, rs.RowSpace) + rs.RowSpace.Render(" ") + display
+		}
+		lines = append(lines, fitStyled(prefix, w, rs.RowSpace))
+	}
+	switch s.tab {
+	case settingsAppearance:
+		preview := styles.DiffGutter.Render(" 42 │ ") + styles.DiffAddSign.Render("+ ") +
+			lipgloss.NewStyle().Foreground(tuiSynKeyword).Render("func ") +
+			lipgloss.NewStyle().Foreground(tuiSynFunction).Render("LoadConfig(") +
+			lipgloss.NewStyle().Foreground(tuiSynString).Background(tuiAddedWordBg).Render("\"config.toml\"") + ")"
+		preview = onSurface(fit(preview, w), tuiAddedBg)
+		lines = append(lines, "", styles.GroupHeader.Render("LIVE PREVIEW"),
+			onSurface(fit(styles.RepoName.Render(" grove / main")+"   "+styles.Muted.Render("3 changed files")+"   "+styles.RenderAheadBehind(2, 0), w), tuiBgCanvas), preview)
+	case settingsWorkspace:
+		lines = append(lines, "", styles.Muted.Render("[a] Add path   [.] Current dir   [d] Remove"))
+	case settingsHealth:
+		lines = append(lines, "", styles.GroupHeader.Render("PROTECTED REFS"))
+		protected := config.Default().Health.ProtectedRefPrefixes
+		for _, prefix := range s.next.Health.ProtectedRefPrefixes {
+			if !slices.Contains(protected, prefix) {
+				protected = append(protected, prefix)
+			}
+		}
+		for _, line := range wrapText(terminalText(strings.Join(protected, ", ")), w) {
+			lines = append(lines, styles.Muted.Render(line))
+		}
+	}
+	start := visibleStart(s.index, len(lines), h)
+	return lines[start:min(len(lines), start+h)], s.index - start
+}

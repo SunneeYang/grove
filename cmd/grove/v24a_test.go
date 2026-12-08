@@ -1,0 +1,401 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+
+	"grove/internal/config"
+	"grove/internal/core/model"
+	"grove/internal/core/workspace"
+)
+
+func TestCompositeModalKeepsWideGlyphBoundariesAndStripsControls(t *testing.T) {
+	useDarkTrueColor(t)
+	base := "\x1b[31mab界123界cd\x1b[0m"
+	base = base + "\n" + base + "\n" + "safe\x1b]52;c;hidden\x07\x01\tend"
+	modal := lipgloss.NewStyle().Foreground(tuiAccent).Render("HELLO")
+	for _, dim := range []lipgloss.Style{
+		lipgloss.NewStyle(), lipgloss.NewStyle().Foreground(tuiBackdropFg).Background(tuiBackdropBg),
+	} {
+		view := compositeModal(base, modal, 11, 3, dim)
+		assertViewSize(t, view, 11, 3)
+		got := strings.Split(ansi.Strip(view), "\n")
+		if got[0] != "ab界123界cd" || got[1] != "ab HELLO cd" || got[2] != "safe�    en" {
+			t.Fatalf("composite rows = %q", got)
+		}
+		if strings.ContainsAny(view, "\x01\x07\t") || strings.Contains(view, "\x1b]") || strings.Contains(view, "\x1b[31m") {
+			t.Fatalf("base controls escaped the compositor: %q", view)
+		}
+	}
+}
+
+func TestV24PaletteAndDynamicOpenIn(t *testing.T) {
+	_, m := appFixture(t, "alpha")
+	cfg := m.cfg.Clone()
+	cfg.External = config.ExternalConfig{Editor: "My Editor", ExtraEditors: []string{"Extra Editor"}, GitGUI: "My Git", Terminal: "My Terminal"}
+	m.cfg = &cfg
+	m.svc = m.svc.withConfig(&cfg)
+	var clipboard bytes.Buffer
+	m.output = &clipboard
+
+	keys(t, m, ":")
+	drain(t, m, special(m, tea.KeyEnd))
+	assertContains(t, ansi.Strip(m.View()), "Command Palette", "◆ █")
+	keys(t, m, "opni")
+	actions := filterActions(m.paletteActions(), m.dialog.query)
+	if len(actions) == 0 || actions[0].key != "o" {
+		t.Fatalf("fuzzy results = %+v", actions)
+	}
+	keys(t, m, "enter")
+	items := m.openInItems()
+	var labels []string
+	for _, item := range items {
+		labels = append(labels, item.label)
+	}
+	expect := []string{"My Editor", "Extra Editor", "lazygit", "My Git", "My Terminal", "Finder", "Copy Path", "Open MR / PR in Browser", "Configure Apps…"}
+	if m.dialog.kind != "open-in" || !slices.Equal(labels, expect) {
+		t.Fatalf("open in = %s %q", m.dialog.kind, labels)
+	}
+	keys(t, m, "7")
+	if m.dialog != nil || !strings.HasPrefix(clipboard.String(), "\x1b]52;c;") || m.toast.text != "Copied path" {
+		t.Fatalf("copy path = %+v %q %q", m.dialog, clipboard.String(), m.toast.text)
+	}
+	keys(t, m, "o", "9")
+	if m.dialog.kind != "settings" || m.dialog.settings.tab != settingsTools || m.apps == nil {
+		t.Fatalf("configure apps destination = %+v", m.dialog)
+	}
+	keys(t, m, "esc")
+	drain(t, m, special(m, tea.KeyCtrlK))
+	keys(t, m, "focus refs", "enter")
+	if m.focus != paneRefs {
+		t.Fatal("palette did not run Focus Refs")
+	}
+	m.data.op.InProgress = true
+	if actions := m.paletteActions(); actions[0].key != "C" || actions[1].key != "A" {
+		t.Fatalf("operation actions were not promoted: %+v", actions[:2])
+	}
+}
+
+func TestV24SettingsSaveAndOnboarding(t *testing.T) {
+	useDarkTrueColor(t)
+	w, m := appFixture(t, "alpha")
+	m.configPath, m.systemDark = w.configPath, true
+	highlight, bus := m.svc.highlight, m.svc.bus
+	m.width = 80
+	keys(t, m, ",")
+	drain(t, m, special(m, tea.KeyRight))
+	if lipgloss.HasDarkBackground() || m.cfg.UI.Appearance != "light" {
+		t.Fatalf("live appearance = %q, dark = %v", m.cfg.UI.Appearance, lipgloss.HasDarkBackground())
+	}
+	saved, err := config.Load(m.configPath)
+	if err != nil || saved.UI.Appearance != "light" {
+		t.Fatalf("saved appearance = %+v, %v", saved, err)
+	}
+	keys(t, m, "]", ">", "enter", "ctrl+u", "beta, alpha", "enter")
+	drain(t, m, special(m, tea.KeyCtrlS))
+	saved, err = config.Load(m.configPath)
+	if err != nil || !slices.Equal(saved.Groups.Order, []string{"beta", "alpha"}) || m.dialog != nil {
+		t.Fatalf("workspace save = %+v, %v, dialog=%+v", saved, err, m.dialog)
+	}
+	if m.svc.highlight != highlight || m.svc.bus != bus || m.toast.text != "Settings saved" || len(m.repos) != 2 {
+		t.Fatal("settings did not reuse shared services, rescan, and report success")
+	}
+	keys(t, m, ",", "]", "]")
+	m.apps = &workspace.InstalledApps{Editors: []string{"Installed Test Editor"}}
+	keys(t, m, "enter", ">", "enter")
+	if m.dialog.settings.next.External.Editor != "Installed Test Editor" {
+		t.Fatal("installed app choice did not update the draft")
+	}
+	keys(t, m, "r", "esc")
+	if m.cfg.External.Editor == "Installed Test Editor" {
+		t.Fatal("reverted draft changed the live config")
+	}
+
+	newPath := filepath.Join(t.TempDir(), "grove.toml")
+	path, empty, err := loadInteractiveConfig(newPath)
+	if err != nil || path != newPath || len(empty.Roots) != 0 {
+		t.Fatalf("fresh config = %q %+v %v", path, empty, err)
+	}
+	emptyApp := newApp(t.Context(), empty, newServices(empty), "")
+	emptyApp.configPath = newPath
+	if emptyApp.Init() != nil || emptyApp.dialog.kind != "onboarding" {
+		t.Fatal("initial scan was not deferred")
+	}
+	keys(t, emptyApp, "enter")
+	if emptyApp.dialog.err == nil {
+		t.Fatal("onboarding accepted an empty workspace")
+	}
+	keys(t, emptyApp, ".", "d", "a", w.cfg.Roots[0], "enter", "enter")
+	saved, err = config.Load(newPath)
+	if err != nil || !slices.Equal(saved.Roots, w.cfg.Roots) || emptyApp.dialog != nil || len(emptyApp.repos) != 2 {
+		t.Fatalf("onboarding save = %+v %v, dialog=%+v, repos=%d", saved, err, emptyApp.dialog, len(emptyApp.repos))
+	}
+}
+
+func TestV24FolderOperationsAndDiscardAll(t *testing.T) {
+	w, m := appFixture(t, "alpha")
+	for _, file := range []string{"folder/first.txt", "folder/nested/second.txt", "folder-peer/keep.txt"} {
+		writeFile(t, w.dirty, file, "fixture\n")
+	}
+	keys(t, m, "r")
+	drain(t, m, m.showStage(stageChanges))
+	selectFolder := func(staged bool) {
+		t.Helper()
+		i := slices.IndexFunc(m.stage.fileRows(), func(r stageFileRow) bool {
+			return r.key != "" && r.label == "folder" && r.staged == staged
+		})
+		if i < 0 {
+			t.Fatal("folder row missing")
+		}
+		m.stage.fileCursor = i
+	}
+	rows := m.stage.fileRows()
+	if !rows[0].header || rows[0].staged {
+		t.Fatalf("expected unstaged section first: %+v", rows[0])
+	}
+	selectFolder(false)
+	key := m.stage.fileRows()[m.stage.fileCursor].key
+	keys(t, m, "enter")
+	if !m.stage.folders[key] {
+		t.Fatal("Enter did not collapse folder")
+	}
+	keys(t, m, "space")
+	if _, count := m.stage.filesUnder("folder", true); count != 2 || m.active.repo.StagedCount != 3 {
+		t.Fatal("folder stage omitted descendant files or included a neighboring folder")
+	}
+	selectFolder(true)
+	keys(t, m, "space")
+	if _, count := m.stage.filesUnder("folder", false); count != 2 {
+		t.Fatal("folder unstage did not restore both paths")
+	}
+	selectFolder(false)
+	keys(t, m, "x")
+	assertContains(t, m.dialog.description, "Discard all 2 unstaged file(s) in folder/?")
+	keys(t, m, "esc")
+	if _, err := os.Stat(filepath.Join(w.dirty, "folder/first.txt")); err != nil {
+		t.Fatal(err)
+	}
+	keys(t, m, "x", "enter", "esc")
+	if _, err := os.Stat(filepath.Join(w.dirty, "folder")); !os.IsNotExist(err) {
+		t.Fatalf("discard did not prune the empty untracked folder: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(w.dirty, "folder-peer/keep.txt")); err != nil {
+		t.Fatalf("discard affected a sibling: %v", err)
+	}
+	keys(t, m, "X")
+	assertContains(t, m.dialog.description, "Discard ALL 3 unstaged & untracked changes?")
+	keys(t, m, "enter", "esc")
+	if _, count := m.stage.filesUnder("", false); count != 0 || m.active.repo.StagedCount != 1 {
+		t.Fatalf("discard all affected the index or left working tree changes: %+v", m.data.changes)
+	}
+}
+
+func TestV24CommitSubjectDescriptionAndAmend(t *testing.T) {
+	w, m := appFixture(t, "alpha")
+	drain(t, m, m.showStage(stageChanges))
+	subject := strings.Repeat("界", 51)
+	keys(t, m, "c", subject)
+	assertContains(t, ansi.Strip(m.View()), "51/50 ▲")
+	keys(t, m, "tab", "first line", "enter", "second line")
+	drain(t, m, special(m, tea.KeyCtrlS))
+	detail, err := w.svc.history.GetCommitDetail(t.Context(), w.dirty, "HEAD")
+	if err != nil || detail.Subject != subject || strings.TrimSpace(detail.Body) != "first line\nsecond line" {
+		t.Fatalf("commit message = %+v %v", detail, err)
+	}
+	keys(t, m, "esc", "c", "shift+tab", "space")
+	if !m.dialog.checked(0) || m.dialog.value(0) != subject || m.dialog.value(1) != "first line\nsecond line" {
+		t.Fatalf("amend fields = %+v", m.dialog)
+	}
+	keys(t, m, "tab", "ctrl+u", "Changed subject")
+	drain(t, m, special(m, tea.KeyCtrlD))
+	detail, err = w.svc.history.GetCommitDetail(t.Context(), w.dirty, "HEAD")
+	if err != nil || detail.Subject != "Changed subject" || strings.TrimSpace(detail.Body) != "first line\nsecond line" {
+		t.Fatalf("amended message = %+v %v", detail, err)
+	}
+}
+
+func TestV24FeedbackAndWatcher(t *testing.T) {
+	w, m := appFixture(t, "alpha")
+	var scheduled []int
+	m.toastTimer = func(id int) tea.Cmd {
+		scheduled = append(scheduled, id)
+		return nil
+	}
+	m.Update(tea.WindowSizeMsg{Width: 144, Height: 40})
+	if len(scheduled) != 0 {
+		t.Fatal("idle UI scheduled a timer")
+	}
+	m.Update(clipboardMsg{short: "first"})
+	m.Update(clipboardMsg{short: "second"})
+	m.Update(toastExpireMsg{scheduled[0]})
+	if len(scheduled) != 2 || m.toast.text != "Copied second" {
+		t.Fatal("stale message cleared the newer toast")
+	}
+	m.Update(toastExpireMsg{scheduled[1]})
+	if m.toast.text != "" {
+		t.Fatal("current message did not expire toast")
+	}
+	m.busy = "Scanning repositories…"
+	m.Update(clipboardMsg{short: "queued"})
+	if len(scheduled) != 2 {
+		t.Fatal("toast expired before the busy strip could show it")
+	}
+	m.busy = ""
+	m.Update(tea.WindowSizeMsg{Width: 144, Height: 40})
+	if len(scheduled) != 3 {
+		t.Fatal("toast was not armed when the operation completed")
+	}
+	m.Update(externalErrorMsg{errors.New("push rejected\nfull stderr \x1b]52;c;malicious\x07")})
+	m.Update(clipboardMsg{short: "third"})
+	if bar := ansi.Strip(m.topBar()); !strings.Contains(bar, "[!] Details") || strings.Contains(bar, "Copied third") {
+		t.Fatalf("status priority = %q", bar)
+	}
+	keys(t, m, "!")
+	assertContains(t, ansi.Strip(m.View()), "Error Details", "full stderr")
+	keys(t, m, "esc")
+	if m.lastErr == nil {
+		t.Fatal("closing error details dismissed the badge")
+	}
+	keys(t, m, "!", "d")
+	if m.lastErr != nil || m.dialog != nil {
+		t.Fatal("d did not dismiss error")
+	}
+	_, cmd := m.Update(fetchDoneMsg{result: model.BatchResult{Failed: 1, Skipped: 1, Items: []model.BatchItemResult{
+		{RepoPath: w.dirty, RepoName: "dirty-repo", Output: "uncommitted", Skipped: true},
+		{RepoPath: w.clean, RepoName: "clean-repo", Error: "remote rejected"},
+	}}})
+	drain(t, m, cmd)
+	if m.dialog.kind != "batch-report" || m.lastBatch[0].RepoName != "clean-repo" {
+		t.Fatalf("report order = %+v", m.lastBatch)
+	}
+	keys(t, m, "enter")
+	if m.active.target() != w.clean || m.focus != paneStage || m.current().repoPath() != w.clean {
+		t.Fatal("batch report did not open and select the affected repository")
+	}
+	keys(t, m, "!")
+	if m.dialog.kind != "batch-report" {
+		t.Fatal("batch report could not be reopened")
+	}
+	keys(t, m, "esc")
+	writeFile(t, w.clean, "watcher.go", "package baseline\n")
+	_, cmd = m.Update(watcherRepoMsg{path: w.clean})
+	if cmd == nil {
+		t.Fatal("watcher event did not schedule refresh")
+	}
+	drain(t, m, cmd)
+	if !slices.ContainsFunc(m.data.changes, func(f model.FileChange) bool { return f.Path == "watcher.go" }) {
+		t.Fatal("active repo did not reload after watcher refresh")
+	}
+	m.busy = "mutating"
+	if _, cmd := m.Update(watcherRepoMsg{path: w.clean}); cmd != nil {
+		t.Fatal("watcher refreshed while a write was running")
+	}
+}
+
+func TestV24MouseRouting(t *testing.T) {
+	w, m := appFixture(t, "")
+	m.width, m.height = 144, 40
+	click := func(x, y int) {
+		t.Helper()
+		_, cmd := m.Update(tea.MouseMsg{X: x, Y: y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+		drain(t, m, cmd)
+	}
+	workspaceRect := m.layoutRects().panes[paneWorkspaces].inner()
+	i := slices.IndexFunc(m.rows, func(row repoRow) bool { return row.repoPath() == w.clean })
+	click(workspaceRect.x+1, workspaceRect.y+i)
+	if m.focus != paneWorkspaces || m.current().repoPath() != w.clean {
+		t.Fatal("workspace click selected the wrong row")
+	}
+	click(workspaceRect.x+1, workspaceRect.y+i)
+	if m.focus != paneStage || m.active.target() != w.clean {
+		t.Fatal("double click did not activate workspace row")
+	}
+	keys(t, m, ",")
+	modal := m.dialogLayout(m.width, m.height)
+	click(modal.x+4, modal.y+1+settingsTools)
+	if m.dialog.settings.tab != settingsTools {
+		t.Fatal("settings rail click did not select the tab")
+	}
+	click(0, 0)
+	if m.dialog != nil {
+		t.Fatal("clicking the dimmed backdrop did not close settings")
+	}
+	m.Update(externalErrorMsg{errors.New("test error")})
+	click(m.width-4, 0)
+	if m.dialog == nil || m.dialog.kind != "error-details" {
+		t.Fatal("status badge did not open error details")
+	}
+	click(0, 0)
+	for i := range 55 {
+		path := fmt.Sprintf("/fixture/repo-%02d", i)
+		m.repos = append(m.repos, model.RepoSummary{Path: path, Name: filepath.Base(path), Group: "extra"})
+	}
+	m.rebuildRows()
+	_, cmd := m.Update(tea.MouseMsg{X: workspaceRect.x + 1, Y: workspaceRect.y + 1, Button: tea.MouseButtonWheelDown})
+	if cmd != nil || m.focus != paneStage || m.viewports[viewportRepos].start != 3 {
+		t.Fatalf("wheel changed focus or scrolled the wrong distance: focus=%v state=%+v", m.focus, m.viewports)
+	}
+	m.jumpFocus(paneRefs)
+	m.stage.split = false
+	m.stage.lines, m.stage.offset = make([]model.DiffLine, 100), 0
+	diffRect := m.stageRects(m.layoutRects().panes[paneStage].inner()).diff
+	_, cmd = m.Update(tea.MouseMsg{X: diffRect.x, Y: diffRect.y + 1, Button: tea.MouseButtonWheelDown})
+	if cmd != nil || m.focus != paneRefs || m.stage.offset != 3 {
+		t.Fatalf("diff wheel routed incorrectly: focus=%v offset=%d", m.focus, m.stage.offset)
+	}
+
+}
+
+func TestV24NoHardcodedAppLabels(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("list TUI files: %v", err)
+	}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		content, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defaults := config.Default().External
+		for _, stale := range []string{defaults.GitGUI, defaults.Editor} {
+			for _, line := range strings.Split(string(content), "\n") {
+				if strings.Contains(line, "\""+stale+"\"") || strings.Contains(line, " "+stale+" ·") {
+					t.Errorf("%s hardcodes %s: %s", file, stale, line)
+				}
+			}
+		}
+	}
+}
+
+func TestV24ChromeRespectsNoColor(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	previous := lipgloss.DefaultRenderer()
+	t.Cleanup(func() { lipgloss.SetDefaultRenderer(previous) })
+	lipgloss.SetDefaultRenderer(lipgloss.NewRenderer(io.Discard))
+	cfg := config.Default()
+	m := newApp(t.Context(), cfg, newServices(cfg), "")
+	m.busy = ""
+	drain(t, m, m.openSettings(settingsAppearance))
+	for _, size := range []tea.WindowSizeMsg{{Width: 1, Height: 1}, {Width: 19, Height: 6}, {Width: 80, Height: 24}, {Width: 144, Height: 40}} {
+		m.Update(size)
+		view := m.View()
+		assertViewSize(t, view, size.Width, size.Height)
+		if strings.Contains(view, "\x1b[") {
+			t.Fatalf("NO_COLOR view contains SGR: %q", view)
+		}
+	}
+}

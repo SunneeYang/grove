@@ -144,8 +144,8 @@ func TestSelectedRowsAndDiffBarKeepBackground(t *testing.T) {
 	}
 	m.stage.files = []model.FileChange{{Path: "sample.go", Status: "M", Additions: 3, Deletions: 2}}
 	bar := m.patchLines(52, 1)[0]
-	assertContains(t, ansi.Strip(bar), "sample.go", "M +3 -2 [Unified]")
-	check(t, bar, tuiSurfaceBar, 52)
+	assertContains(t, ansi.Strip(bar), "sample.go", "M sample.go +3 −2")
+	check(t, bar, tuiBgPane, 52)
 
 	enabled := model.LFSStatus{Installed: true, Enabled: true}
 	for _, d := range []*dialog{
@@ -284,7 +284,7 @@ func TestV10Snapshots(t *testing.T) {
 			}
 			lipgloss.SetDefaultRenderer(renderer)
 			m.styles = NewStyles()
-			for _, size := range []tea.WindowSizeMsg{{Width: 80, Height: 24}, {Width: 104, Height: 30}, {Width: 120, Height: 36}, {Width: 140, Height: 38}, {Width: 160, Height: 48}} {
+			for _, size := range []tea.WindowSizeMsg{{Width: 80, Height: 24}, {Width: 104, Height: 30}, {Width: 120, Height: 36}, {Width: 140, Height: 38}, {Width: 144, Height: 40}, {Width: 160, Height: 48}} {
 				t.Run(fmt.Sprintf("%dx%d", size.Width, size.Height), func(t *testing.T) {
 					m.Update(size)
 					for _, state := range []struct {
@@ -298,7 +298,7 @@ func TestV10Snapshots(t *testing.T) {
 						{"commits", paneStage, func() {}, []string{"All Commits", "◎", "Initial commit", "[By Date]"}},
 						{"zoom-graph", paneStage, func() { m.zoom = true }, []string{"[ZOOM]", "◎"}},
 						{"zoom-files", paneStage, func() { m.zoom = true; m.stage.focus = stageFiles }, []string{"[ZOOM]", "baseline.go"}},
-						{"zoom-diff", paneStage, func() { m.zoom = true; m.stage.focus = stageDiff }, []string{"[ZOOM]", "[Unified]"}},
+						{"zoom-diff", paneStage, func() { m.zoom = true; m.stage.focus = stageDiff }, []string{"[ZOOM]", "Split"}},
 						{"compare", paneStage, func() { m.stage.a, m.stage.b = baseStage.a, baseStage.b }, []string{"[A]", "Comparing", "↔"}},
 						{"conflict", paneStage, func() {
 							m.data.op = model.RepoOperationState{Kind: model.OpMerge, InProgress: true, ConflictFiles: []string{"baseline.go"}}
@@ -310,6 +310,10 @@ func TestV10Snapshots(t *testing.T) {
 						}, []string{"Stash Preview", "stash@{0}", "[p] Pop"}},
 						{"help", paneStage, func() { m.dialog = &dialog{kind: "help"} }, []string{"Keyboard Shortcuts", "Navigation & Panes", "Local Changes & Diff"}},
 						{"commit-modal", paneStage, func() { m.openCommit() }, []string{"Commit Changes", "Amend previous commit", "Esc cancel"}},
+						{"palette-modal", paneStage, func() { m.dialog = &dialog{kind: "palette", query: "settings"} }, []string{"Command Palette", "Settings"}},
+						{"settings-modal", paneStage, func() { m.openSettings(settingsAppearance) }, []string{"Settings", "Theme", "System", "Light", "Dark", "Ctrl+S"}},
+						{"open-in-modal", paneStage, func() { m.dialog = &dialog{kind: "open-in"} }, []string{"Open In", "Finder", "Configure Apps"}},
+						{"onboarding-modal", paneStage, func() { m.dialog = &dialog{kind: "onboarding", settings: &settingsState{}} }, []string{"Welcome to Grove", "Add Current Directory", "Save & Scan"}},
 					} {
 						t.Run(state.name, func(t *testing.T) {
 							m.stage = baseStage

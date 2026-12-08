@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"path"
@@ -68,6 +67,7 @@ type stageState struct {
 	splitRows                                []splitRow
 	splitMarks                               []int
 	offset, horizontal, hunk, metadataOffset int
+	diffCanvas
 }
 
 func newStage() stageState {
@@ -93,10 +93,7 @@ type patchMsg struct {
 	patch          model.FileDiff
 	oldPtr, newPtr *model.LFSPointer
 	downloaded     bool
-	lines          []model.DiffLine
-	hunks          []int
-	splitRows      []splitRow
-	splitMarks     []int
+	images         imagePreviews
 	err            error
 }
 
@@ -243,19 +240,20 @@ func (s *stageState) resetPatch() {
 	s.downloaded, s.raw = false, false
 	s.splitRows, s.splitMarks = nil, nil
 	s.offset, s.horizontal, s.hunk = 0, 0, 0
+	s.diffCanvas = diffCanvas{}
 }
 
 type stageFileRow struct {
-	file       int
-	key, label string
-	header     bool
+	file           int
+	key, label     string
+	header, staged bool
 }
 
 func (s *stageState) fileRows() []stageFileRow {
 	var rows []stageFileRow
 	groups := []bool{false}
 	if s.mode == stageChanges {
-		groups = []bool{true, false}
+		groups = []bool{false, true}
 	}
 	for _, staged := range groups {
 		if s.mode == stageChanges {
@@ -272,7 +270,7 @@ func (s *stageState) fileRows() []stageFileRow {
 			if count == 0 {
 				continue
 			}
-			rows = append(rows, stageFileRow{file: -1, label: fmt.Sprintf("%s (%d)", label, count), header: true})
+			rows = append(rows, stageFileRow{file: -1, label: fmt.Sprintf("%s (%d)", label, count), header: true, staged: staged})
 		}
 		var last string
 		for i, file := range s.files {
@@ -281,9 +279,12 @@ func (s *stageState) fileRows() []stageFileRow {
 			}
 			dir := path.Dir(file.Path)
 			if !s.flat && dir != "." {
-				key := fmt.Sprintf("%t:%s", staged, dir)
+				if s.ancestorFolded(dir, staged) {
+					continue
+				}
+				key := folderKey(dir, staged)
 				if last != dir {
-					rows = append(rows, stageFileRow{file: -1, key: key, label: dir})
+					rows = append(rows, stageFileRow{file: -1, key: key, label: dir, staged: staged})
 					last = dir
 				}
 				if s.folders[key] {
@@ -300,6 +301,19 @@ func (s *stageState) fileRows() []stageFileRow {
 		}
 	}
 	return rows
+}
+
+func folderKey(dir string, staged bool) string {
+	return fmt.Sprintf("%t:%s", staged, dir)
+}
+
+func (s *stageState) ancestorFolded(dir string, staged bool) bool {
+	for parent := path.Dir(dir); parent != "." && parent != "/"; parent = path.Dir(parent) {
+		if s.folders[folderKey(parent, staged)] {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *stageState) file() (model.FileChange, bool) {
@@ -365,17 +379,38 @@ func (m *app) loadPatch(force bool) tea.Cmd {
 		return nil
 	}
 	ctx, id := s.previewLoad.start(m.ctx)
-	s.resetPatch()
 	f, ok := s.file()
 	target := m.active.target()
+	table := s.tableState
+	s.resetPatch()
+	m.viewports[viewportSemantic] = listViewport{}
+	if m.lastClick.area == viewportSemantic {
+		m.lastClick = clickState{}
+	}
+	if table.file == f.Path && table.staged == f.Staged {
+		s.tableState = table
+	}
+	s.tableState.file, s.tableState.staged = f.Path, f.Staged
 	if !ok || target == "" {
 		return nil
 	}
 	s.patchBusy = true
+	previewCh := make(chan model.FileDiff, 1)
+	opts := diff.DiffOptions{
+		Staged: f.Staged, Force: force, Highlight: true, IgnoreWhitespace: m.cfg.UI.IgnoreWhitespace,
+		TableDiffOptions: s.tableOpts,
+		PublishPreview: func(p model.FileDiff) {
+			select {
+			case previewCh <- p:
+			case <-ctx.Done():
+			default:
+			}
+		},
+	}
 	svc, mode, a, b, st, commit, hasLFS := m.svc, s.mode, s.a.sha, s.b.sha, s.stash.Ref, m.selectedCommit().Hash, m.data.lfs.Enabled
-	return func() tea.Msg {
+	loadFinal := func() tea.Msg {
+		defer close(previewCh)
 		msg := patchMsg{id: id}
-		opts := diff.DiffOptions{Staged: f.Staged, Force: force, Highlight: true}
 		switch {
 		case mode == stageChanges:
 			msg.patch, msg.err = svc.diff.GetFileDiff(ctx, target, f.Path, opts)
@@ -400,22 +435,40 @@ func (m *app) loadPatch(force bool) tea.Cmd {
 				return file.Path == f.Path && file.Downloaded && strings.TrimPrefix(file.OID, "sha256:") == ptr.OID
 			})
 		}
-		msg.lines, msg.hunks = flattenPatch(msg.patch.Hunks)
-		msg.splitRows, msg.splitMarks = prepareSplitDiff(msg.patch.Hunks)
+		msg.images = decodeImagePreviews(ctx, msg.patch.Image)
 		msg.patch.Raw = ""
 		return msg
 	}
+	return tea.Batch(loadFinal, listenPatchPreview(ctx, id, previewCh))
 }
 
-func flattenPatch(hunks []model.DiffHunk) ([]model.DiffLine, []int) {
-	var lines []model.DiffLine
-	var marks []int
-	for _, h := range hunks {
-		marks = append(marks, len(lines))
-		lines = append(lines, model.DiffLine{Kind: model.DiffMeta, Text: h.Header})
-		lines = append(lines, h.Lines...)
+type patchPreviewMsg struct {
+	id    int
+	patch model.FileDiff
+}
+
+func listenPatchPreview(ctx context.Context, id int, previews <-chan model.FileDiff) tea.Cmd {
+	return func() tea.Msg {
+		select {
+		case patch, ok := <-previews:
+			if ok && ctx.Err() == nil {
+				patch.Raw = ""
+				return patchPreviewMsg{id, patch}
+			}
+		case <-ctx.Done():
+		}
+		return nil
 	}
-	return lines, marks
+}
+
+func (m *app) applyPatchPreview(msg patchPreviewMsg) {
+	s := &m.stage
+	if msg.id != s.previewLoad.id || !s.patchBusy {
+		return
+	}
+	s.patch, s.patchBusy, s.enhancing, s.previewApplied = msg.patch, false, true, true
+	s.oldPtr, s.newPtr, _ = lfs.ParseDiffPointers(s.patch)
+	m.rebuildDiffRows()
 }
 
 func (m *app) applyPatch(msg patchMsg) {
@@ -423,9 +476,16 @@ func (m *app) applyPatch(msg patchMsg) {
 	if msg.id != s.previewLoad.id {
 		return
 	}
-	s.patch, s.patchErr, s.patchBusy = msg.patch, msg.err, false
-	s.lines, s.hunks, s.oldPtr, s.newPtr, s.downloaded = msg.lines, msg.hunks, msg.oldPtr, msg.newPtr, msg.downloaded
-	s.splitRows, s.splitMarks = msg.splitRows, msg.splitMarks
+	s.patch, s.patchErr, s.patchBusy, s.enhancing = msg.patch, msg.err, false, false
+	s.oldPtr, s.newPtr, s.downloaded, s.images = msg.oldPtr, msg.newPtr, msg.downloaded, msg.images
+	m.rebuildDiffRows()
+	if len(s.visibleHunks) > 0 && !slices.Contains(s.visibleHunks, s.hunk) {
+		m.setPatchOffset(s.offset)
+	} else if s.previewApplied {
+		s.offset = clamp(s.offset, 0, max(0, m.patchLineCount()-1))
+	}
+	s.previewApplied = false
+	s.initTable()
 }
 
 func (m *app) markCompare(sha, name string) tea.Cmd {
@@ -451,7 +511,7 @@ func (m *app) markCompare(sha, name string) tea.Cmd {
 
 func (m *app) clearCompare() tea.Cmd {
 	m.stage.a, m.stage.b = revision{}, revision{}
-	m.setNotice("", nil)
+	m.toast.text = ""
 	return m.inspect()
 }
 
@@ -573,11 +633,7 @@ func (m *app) graphKey(k string) tea.Cmd {
 	case "t":
 		return m.newTag(c.Hash, c.ShortHash)
 	case "y":
-		out := m.output
-		return func() tea.Msg {
-			_, err := fmt.Fprintf(out, "\x1b]52;c;%s\x07", base64.StdEncoding.EncodeToString([]byte(c.Hash)))
-			return clipboardMsg{short: c.ShortHash, err: err}
-		}
+		return m.copyText(c.Hash, c.ShortHash)
 	}
 	return nil
 }
@@ -598,25 +654,35 @@ func (m *app) fileKey(k string) tea.Cmd {
 		return nil
 	}
 	file, ok := s.file()
+	var row stageFileRow
+	if s.fileCursor < len(rows) {
+		row = rows[s.fileCursor]
+	}
 	switch k {
 	case "T":
 		s.flat = !s.flat
 		return m.filterFiles(&file)
 	case "enter":
-		if ok {
+		if row.key != "" {
+			s.folders[row.key] = !s.folders[row.key]
+		} else if ok {
 			s.focus = stageDiff
 		}
 	case " ":
-		if !ok && s.fileCursor < len(rows) && rows[s.fileCursor].key != "" {
-			key := rows[s.fileCursor].key
-			s.folders[key] = !s.folders[key]
-			return nil
-		}
-		if s.mode == stageChanges && ok && m.busy == "" {
+		if row.key != "" {
+			if s.mode == stageChanges {
+				if m.busy == "" {
+					paths, _ := s.filesUnder(row.label, row.staged)
+					return m.stagePaths(row.staged, paths)
+				}
+			} else {
+				s.folders[row.key] = !s.folders[row.key]
+			}
+		} else if s.mode == stageChanges && ok && m.busy == "" {
 			return m.stagePaths(file.Staged, changePaths(file))
 		}
 	case "V":
-		s.split = !s.split
+		m.toggleSplit()
 	case "c":
 		if s.mode == stageChanges && m.busy == "" {
 			return m.openCommit()
@@ -625,8 +691,8 @@ func (m *app) fileKey(k string) tea.Cmd {
 		if s.mode == stageChanges && ok && m.busy == "" {
 			m.openStash(file.Path)
 		}
-	case "a", "u", "x":
-		return m.fileAction(k, file, ok)
+	case "a", "u", "x", "X":
+		return m.fileAction(k, row, file, ok)
 	}
 	return nil
 }
@@ -638,7 +704,19 @@ func changePaths(file model.FileChange) []string {
 	return []string{file.Path}
 }
 
-func (m *app) fileAction(k string, file model.FileChange, ok bool) tea.Cmd {
+func (s *stageState) filesUnder(dir string, staged bool) ([]string, int) {
+	var paths []string
+	count := 0
+	for _, file := range s.allFiles {
+		if file.Staged == staged && (dir == "" || strings.HasPrefix(file.Path, dir+"/")) {
+			paths = append(paths, changePaths(file)...)
+			count++
+		}
+	}
+	return slices.Compact(paths), count
+}
+
+func (m *app) fileAction(k string, row stageFileRow, file model.FileChange, ok bool) tea.Cmd {
 	s := &m.stage
 	if m.busy != "" {
 		return nil
@@ -657,22 +735,31 @@ func (m *app) fileAction(k string, file model.FileChange, ok bool) tea.Cmd {
 	}
 	switch k {
 	case "a", "u":
-		var paths []string
 		unstage := k == "u"
-		for _, change := range s.allFiles {
-			if change.Staged == unstage {
-				paths = append(paths, changePaths(change)...)
-			}
-		}
+		paths, _ := s.filesUnder("", unstage)
 		return m.stagePaths(unstage, paths)
-	case "x":
-		if !ok || file.Staged {
-			return nil
+	case "x", "X":
+		var paths []string
+		var prompt, result string
+		switch {
+		case k == "X":
+			all, n := s.filesUnder("", false)
+			paths, prompt = all, fmt.Sprintf("Discard ALL %d unstaged & untracked changes?", n)
+			result = fmt.Sprintf("Discarded %d unstaged changes", n)
+		case ok && !file.Staged:
+			paths, prompt = changePaths(file), "Discard unstaged changes in "+file.Path+"?"
+			result = "Discarded " + file.Path
+		case row.key != "" && !row.staged:
+			folder, n := s.filesUnder(row.label, false)
+			paths, prompt = folder, fmt.Sprintf("Discard all %d unstaged file(s) in %s/?", n, row.label)
+			result = fmt.Sprintf("Discarded %d unstaged changes in %s/", n, row.label)
 		}
-		svc, target := m.svc.diff, m.active.target()
-		m.openConfirm("Discard Changes", "Discard unstaged changes in "+file.Path+"?", true, "", func(ctx context.Context, _ bool) (string, error) {
-			return "Discarded " + file.Path, svc.DiscardFiles(ctx, target, changePaths(file))
-		})
+		if len(paths) != 0 {
+			svc, target := m.svc.diff, m.active.target()
+			m.openConfirm("Discard Changes", prompt, true, "", func(ctx context.Context, _ bool) (string, error) {
+				return result, svc.DiscardFiles(ctx, target, paths)
+			})
+		}
 	}
 	return nil
 }
@@ -689,101 +776,6 @@ func (m *app) stagePaths(unstage bool, paths []string) tea.Cmd {
 		}
 		return "Staged changes", svc.StageFiles(ctx, target, paths)
 	})
-}
-
-func (m *app) scrollHorizontal(left bool) {
-	delta := 8
-	if left {
-		delta = -8
-	}
-	m.stage.horizontal = max(0, m.stage.horizontal+delta)
-}
-
-func (m *app) patchKey(k string) tea.Cmd {
-	s := &m.stage
-	if s.mode == stageCommits && s.metadata && s.b.sha == "" {
-		if index, ok := listMove(k, s.metadataOffset, len(metadataLines(s.detail)), max(4, m.height/4)); ok {
-			s.metadataOffset = index
-		}
-		return nil
-	}
-	if index, ok := listMove(k, s.offset, m.patchLineCount(), max(4, m.height/4)); ok {
-		s.offset = index
-		marks := s.hunks
-		if s.split {
-			marks = s.splitMarks
-		}
-		for i, mark := range marks {
-			if mark > s.offset {
-				break
-			}
-			s.hunk = i
-		}
-		return nil
-	}
-	switch k {
-	case ",", ".":
-		m.scrollHorizontal(k == ",")
-	case "V":
-		s.split = !s.split
-		marks := s.hunks
-		if s.split {
-			marks = s.splitMarks
-		}
-		s.offset = 0
-		if s.hunk < len(marks) {
-			s.offset = marks[s.hunk]
-		}
-	case "{", "}":
-		if len(s.hunks) == 0 {
-			return nil
-		}
-		delta := 1
-		if k == "{" {
-			delta = -1
-		}
-		s.hunk = max(0, min(len(s.hunks)-1, s.hunk+delta))
-		s.offset = s.hunks[s.hunk]
-		if s.split {
-			s.offset = s.splitMarks[s.hunk]
-		}
-	case "w":
-		if s.oldPtr != nil || s.newPtr != nil {
-			s.raw = !s.raw
-		}
-	case "enter":
-		if (s.patch.TooLarge || s.patch.Truncated) && !s.patch.IsBinary {
-			return m.loadPatch(true)
-		}
-		if (s.oldPtr != nil || s.newPtr != nil) && !s.raw && m.busy == "" {
-			if file, ok := s.file(); ok {
-				return m.pullLFS(file.Path, nil)
-			}
-		}
-	case " ":
-		if s.mode == stageChanges && m.busy == "" && s.hunk < len(s.patch.Hunks) {
-			file, ok := s.file()
-			if !ok {
-				return nil
-			}
-			hunk, svc, target := s.patch.Hunks[s.hunk], m.svc.diff, m.active.target()
-			s.wantFile = file
-			return m.repoAction("Updating hunk…", nil, func(ctx context.Context) (string, error) {
-				return "Updated index hunk", svc.StageHunk(ctx, target, file.Path, hunk, file.Staged)
-			})
-		}
-	case "c", "a", "x":
-		return m.fileKey(k)
-	}
-	return nil
-}
-
-func (m *app) patchLineCount() int {
-	s := &m.stage
-	if !s.split {
-		return len(s.lines)
-	}
-	return len(s.splitRows)
 }
 
 func metadataLines(c model.CommitItem) []string {
@@ -873,55 +865,49 @@ func (m *app) stageLines(w, h int) []string {
 		label := strings.TrimSpace(strings.Join([]string{st.Ref, st.Branch, st.Message}, " · "))
 		lines = append(lines, alignBar(terminalText(label), "[a] Apply · [p] Pop · [x] Drop · [Esc] Close", w))
 	}
-	h -= len(lines)
-	if h <= 0 {
+	parts := m.stageRects(rect{w: w, h: h})
+	if parts.graph.h > 0 {
+		lines = append(lines, fillLines(m.graphLines(w, parts.graph.h), w, parts.graph.h)...)
+	}
+	if parts.summary.h > 0 {
+		lines = append(lines, insideRule(w, m.focus == paneStage && s.focus == stageGraph), m.inspectorSummary(w))
+	}
+	if parts.metadata && parts.diff.h > 0 {
+		return append(lines, m.metadataView(w, parts.diff.h)...)
+	}
+	files, patch := parts.files, parts.diff
+	if files.h > 0 && patch.h > 0 && files.y == patch.y {
+		left := fillLines(m.stageFiles(files.w, files.h), files.w, files.h)
+		right := fillLines(m.patchLines(patch.w, patch.h), patch.w, patch.h)
+		rule := m.styles.PaneDivider
+		if m.focus == paneStage {
+			rule = m.styles.PaneDividerActive
+		}
+		for i := range left {
+			lines = append(lines, left[i]+rule.Render("│")+right[i])
+		}
 		return lines
 	}
-	switch {
-	case m.zoom && s.focus == stageGraph:
-		return append(lines, m.graphLines(w, h)...)
-	case m.zoom && s.focus == stageFiles:
-		return append(lines, m.stageFiles(w, h)...)
-	case m.zoom && s.focus == stageDiff:
-		if s.mode == stageCommits && s.metadata && s.b.sha == "" {
-			return append(lines, m.metadataView(w, h)...)
-		}
-		return append(lines, m.patchLines(w, h)...)
-	case s.mode != stageCommits:
-		return append(lines, m.fileInspector(w, h, 5, m.width >= wideWidth || w >= 78)...)
-	}
-	percent := 54
-	if m.width >= wideWidth {
-		percent = 52
-	}
-	if m.width < narrowWidth {
-		percent = 58
-	}
-	graphH := min(max(1, h-3), max(6, h*percent/100))
-	fileLimit := 5
-	if h <= 22 {
-		graphH = min(graphH, max(5, h-11))
-		fileLimit = 3
-		if h <= 20 {
-			fileLimit = 2
+	if files.h > 0 {
+		lines = append(lines, fillLines(m.stageFiles(files.w, files.h), files.w, files.h)...)
+		if patch.h > 0 {
+			lines = append(lines, insideRule(w, m.focus == paneStage && s.focus == stageFiles))
 		}
 	}
-	lines = append(lines, fillLines(m.graphLines(w, graphH), w, graphH)...)
-	lines = append(lines, insideRule(w, m.focus == paneStage && s.focus == stageGraph))
-	lines = append(lines, m.inspectorSummary(w))
-	remaining := h - graphH - 2
-	if remaining <= 0 {
-		return lines
-	}
-	if s.metadata && s.b.sha == "" {
-		return append(lines, m.metadataView(w, remaining)...)
-	}
-	return append(lines, m.fileInspector(w, remaining, fileLimit, m.width >= narrowWidth && w >= 78)...)
+	return append(lines, m.patchLines(patch.w, patch.h)...)
 }
 
 func (m *app) conflictBanner(w int) string {
 	op := m.data.op
-	text := fmt.Sprintf(" ▲ %s CONFLICT (%d files) · [C] Continue · [A] Abort · [E] lazygit · [f] Fork", strings.ToUpper(string(op.Kind)), len(op.ConflictFiles))
+	text := fmt.Sprintf(" ▲ %s CONFLICT (%d files)", strings.ToUpper(string(op.Kind)), len(op.ConflictFiles))
+	budget := w - lipgloss.Width(text) - 3
+	open := "[o] " + m.openInLabel()
+	if lipgloss.Width(open) > budget/2 {
+		open = "[o] Open In"
+	}
+	if hints := wholeHints("[C] Continue · [A] Abort · [E] lazygit · "+open, budget); hints != "" {
+		text += " · " + hints
+	}
 	st := lipgloss.NewStyle().Foreground(tuiConflictFg).Background(tuiConflictBg).Bold(true)
 	return st.Render(fit(text, w))
 }
@@ -945,7 +931,7 @@ func (m *app) graphLines(w, h int) []string {
 	if s.more {
 		count++
 	}
-	start := visibleStart(s.cursor, count, h)
+	start := m.listStart(viewportGraph, s.cursor, count, h)
 	var lines []string
 	for i := start; i < min(count, start+h); i++ {
 		if i == len(s.commits) {
@@ -973,7 +959,7 @@ func (m *app) inspectorSummary(w int) string {
 	s := &m.stage
 	if s.b.sha != "" {
 		left := " Comparing " + m.styles.SelectionBar.Render("[A "+terminalText(s.a.name)+"]") + " ↔ " +
-			lipgloss.NewStyle().Foreground(tuiCompareBFg).Background(tuiCompareBBg).Render("[B "+terminalText(s.b.name)+"]")
+			lipgloss.NewStyle().Foreground(tuiRenamed).Background(tuiRenamedBg).Render("[B "+terminalText(s.b.name)+"]")
 		if tally := fileTally(s.allFiles); tally != "" {
 			left += " · " + tally
 		}
@@ -1019,43 +1005,6 @@ func (m *app) metadataView(w, h int) []string {
 	return fillLines(lines[start:], w, h)
 }
 
-func (m *app) fileInspector(w, h, fileLimit int, split bool) []string {
-	if h <= 0 {
-		return nil
-	}
-	s := &m.stage
-	if split && w >= 40 {
-		fileW := clamp(w*34/100, 24, 38)
-		diffW := w - fileW - 1
-		left, right := fillLines(m.stageFiles(fileW, h), fileW, h), fillLines(m.patchLines(diffW, h), diffW, h)
-		rule := m.styles.PaneDivider
-		if m.focus == paneStage {
-			rule = m.styles.PaneDividerActive
-		}
-		for i := range left {
-			left[i] += rule.Render("│") + right[i]
-		}
-		return left
-	}
-	if m.width < narrowWidth && s.mode == stageCommits && s.focus != stageGraph {
-		if s.focus == stageDiff {
-			return m.patchLines(w, h)
-		}
-		return m.stageFiles(w, h)
-	}
-	if h < 4 {
-		if s.focus == stageFiles {
-			return m.stageFiles(w, h)
-		}
-		return m.patchLines(w, h)
-	}
-	rows := len(s.fileRows())
-	fileH := min(max(2, rows), fileLimit, h-3)
-	lines := fillLines(m.stageFiles(w, fileH), w, fileH)
-	lines = append(lines, insideRule(w, m.focus == paneStage && s.focus == stageFiles))
-	return append(lines, m.patchLines(w, h-fileH-1)...)
-}
-
 func (m *app) stageFiles(w, h int) []string {
 	s := &m.stage
 	if h <= 0 {
@@ -1075,19 +1024,26 @@ func (m *app) stageFiles(w, h int) []string {
 		return []string{m.styles.Muted.Render(" " + msg)}
 	}
 	var lines []string
-	start := visibleStart(s.fileCursor, len(rows), h)
-	for i := start; i < min(len(rows), start+h); i++ {
+	capacity := m.fileListHeight(h)
+	start := m.listStart(viewportFiles, s.fileCursor, len(rows), capacity)
+	for i := start; i < min(len(rows), start+capacity); i++ {
 		r := rows[i]
 		rs, mark := rowStyle(m.styles, i == s.fileCursor, m.focus == paneStage && s.focus == stageFiles)
 		if r.file < 0 {
 			label := terminalText(r.label)
-			if !r.header {
-				fold := GlyphFoldOpen
-				if s.folders[r.key] {
-					fold = GlyphFoldClosed
+			if r.header {
+				style, hints := rs.UnstagedCount, "[a] [X]"
+				if r.staged {
+					style, hints = rs.StagedCount, "[u]"
 				}
-				label = fold + " " + label
+				lines = append(lines, alignStyled(mark+style.Bold(true).Render(label), rs.Muted.Render(hints), w, rs.RowSpace))
+				continue
 			}
+			fold := GlyphFoldOpen
+			if s.folders[r.key] {
+				fold = GlyphFoldClosed
+			}
+			label = fold + " " + label
 			lines = append(lines, fitStyled(mark+rs.GroupHeader.Render(label), w, rs.RowSpace))
 			continue
 		}
@@ -1096,70 +1052,28 @@ func (m *app) stageFiles(w, h int) []string {
 		telemetry := rs.fileDelta(f)
 		lines = append(lines, alignStyled(prefix+rs.RepoRow.Render(terminalText(r.label)), telemetry, w, rs.RowSpace))
 	}
+	if capacity < h {
+		lines = append(fillLines(lines, w, capacity), m.stagedSummary(w)...)
+	}
+
 	return lines
 }
 
-func (m *app) patchLines(w, h int) []string {
-	s := &m.stage
-	if h <= 0 || w <= 0 {
-		return nil
+func (m *app) stagedSummary(w int) []string {
+	staged, add, del := stagedTally(m.data.changes)
+	tally := m.styles.StagedCount.Render(fmt.Sprintf("%d staged (+%d −%d)", staged, add, del))
+	actions := wholeHints("[c] Commit · [S] Stash", w)
+	if lipgloss.Width(tally+" · "+actions) <= w && actions != "" {
+		return []string{tally + " · " + actions}
 	}
-	file, ok := s.file()
-	if !ok {
-		return []string{m.styles.Muted.Render(" Select a file to inspect.")}
+	return []string{tally, actions}
+}
+
+func (m *app) fileListHeight(h int) int {
+	if m.stage.mode == stageChanges && h >= 7 {
+		return h - 2
 	}
-	focus := " "
-	if m.focus == paneStage && s.focus == stageDiff {
-		focus = "▸"
-	}
-	mode := "[Unified]"
-	if s.split {
-		mode = "[Side by Side]"
-	}
-	title := focus + " " + terminalText(file.Path)
-	bar := m.styles.WithRowBg(tuiSurfaceBar)
-	space := bar.RowSpace.Render(" ")
-	right := bar.RenderFileStatus(file.Status)
-	if delta := bar.fileDelta(file); delta != "" {
-		right += space + delta
-	}
-	right += space + bar.RepoRow.Render(mode)
-	lines := []string{alignStyled(bar.DiffFileBar.Render(title), right, w, bar.RowSpace)}
-	add := func(t string) []string {
-		if h > 1 {
-			lines = append(lines, t)
-		}
-		return lines
-	}
-	switch {
-	case s.patchErr != nil:
-		return add(m.styles.HealthErr.Render(" " + terminalText(s.patchErr.Error())))
-	case s.patchBusy:
-		return add(m.styles.Muted.Render(" Loading diff…"))
-	case s.patch.IsBinary:
-		return add(" ◈ Binary file · " + FormatBytes(s.patch.FileBytes))
-	case s.patch.TooLarge || s.patch.Truncated:
-		return add(fmt.Sprintf(" ◈ Diff collapsed · %s / %d lines · Enter to load", FormatBytes(s.patch.FileBytes), s.patch.TotalLines))
-	case !s.raw && (s.oldPtr != nil || s.newPtr != nil):
-		return append(lines, m.styles.renderLFSCard(s.oldPtr, s.newPtr, s.downloaded, w, h-1)...)
-	case len(s.lines) == 0:
-		return add(m.styles.Muted.Render(" No textual changes."))
-	}
-	if h == 1 {
-		return lines
-	}
-	if s.split {
-		return append(lines, m.styles.renderSplitDiff(s.splitRows, w, h-1, s.offset, s.horizontal, s.hunk)...)
-	}
-	start := min(s.offset, max(0, len(s.lines)-(h-1)))
-	for i := start; i < min(len(s.lines), start+h-1); i++ {
-		line, styles := s.lines[i], m.styles
-		if line.Kind == model.DiffMeta && s.hunk < len(s.hunks) && i != s.hunks[s.hunk] {
-			styles.DiffHunkRange = styles.DiffHunkHeader
-		}
-		lines = append(lines, styles.renderDiffLine(line, w, s.horizontal, false))
-	}
-	return lines
+	return h
 }
 
 func insideRule(w int, focus bool) string {

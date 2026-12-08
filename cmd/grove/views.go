@@ -8,6 +8,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 
 	"grove/internal/core/diff"
 	"grove/internal/core/model"
@@ -105,16 +106,13 @@ func fitHints(s Styles, primary, tail []keyHint, width int) string {
 
 	leftStr := strings.Join(leftParts, sep)
 	if leftStr == "" && tailStr == "" {
-		if len(primary) > 0 {
-			return clip(s.RenderKeyHint(primary[0].key, primary[0].label), width)
-		}
 		return ""
 	}
 	if tailStr == "" {
 		return leftStr
 	}
 	if leftStr == "" {
-		return tailStr
+		return strings.Repeat(" ", max(0, width-lipgloss.Width(tailStr))) + tailStr
 	}
 	gap := max(2, width-lipgloss.Width(leftStr)-lipgloss.Width(tailStr))
 	return leftStr + strings.Repeat(" ", gap) + tailStr
@@ -160,7 +158,12 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 		if status == "" {
 			status = repo.HealthStatus
 		}
-		prefix := rs.FoldGlyph.Render(fold) + sp + rs.RenderHealthDot(status) + sp
+		prefix := rs.FoldGlyph.Render(fold) + sp
+		var health string
+		if status == model.HealthWarn || status == model.HealthError {
+			health = rs.RenderHealthDot(status)
+		}
+		width -= lipgloss.Width(health)
 		counts := rs.RenderGitStatus(repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount)
 		upstream := rs.RenderAheadBehind(repo.Ahead, repo.Behind)
 		trees := rs.RenderWorktreeBadge(repo.WorktreeCount)
@@ -179,14 +182,15 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 				fitRightStyled(upstream, upW, rs.RowSpace) + sp +
 				fitRightStyled(trees, wtW, rs.RowSpace)
 		} else {
-			var parts []string
-			for _, part := range []string{name, branch, counts, upstream, trees} {
+			telemetry := make([]string, 0, 3)
+			for _, part := range []string{counts, upstream, trees} {
 				if part != "" {
-					parts = append(parts, part)
+					telemetry = append(telemetry, part)
 				}
 			}
-			text = prefix + strings.Join(parts, sp)
+			text = prefix + alignStyled(name+sp+branch, strings.Join(telemetry, sp), max(0, width-lipgloss.Width(marker+prefix)-1), rs.RowSpace)
 		}
+		return fitStyled(marker+text, width, rs.RowSpace) + health
 	}
 	return fitStyled(marker+text, width, rs.RowSpace)
 }
@@ -265,8 +269,6 @@ func checkLabel(s Styles, checked bool, label string) string {
 
 type keyHint struct{ key, label string }
 
-var globalHints = []keyHint{{"?", "help"}, {"q", "quit"}}
-
 func clamp(n, low, high int) int { return max(low, min(high, n)) }
 
 func alignBar(left, right string, w int) string {
@@ -304,51 +306,77 @@ func rowStyle(s Styles, selected, focused bool) (Styles, string) {
 		return s, s.SelectionBar.Render("▌") + s.RowSpace.Render(" ")
 	}
 	s = s.WithRowBg(tuiSelectedBgDim)
-	return s, s.SelectionBarDim.Render("▌") + s.RowSpace.Render(" ")
+	marker := "▌"
+	if lipgloss.ColorProfile() == termenv.Ascii {
+		marker = "▏"
+	}
+	return s, s.SelectionBarDim.Render(marker) + s.RowSpace.Render(" ")
 }
 
 func (m *app) View() string {
-	if m.height <= 1 {
-		return clip(m.topBar(), m.width)
-	}
-	bodyH := m.height - 2
-	lines := []string{fit(m.topBar(), m.width)}
-	if bodyH > 0 {
-		body := m.cockpit(bodyH)
-		if m.dialog != nil {
-			body = m.dialogView(m.width, bodyH)
+	w, h := m.width, m.height
+	lines := []string{fit(m.topBar(), w)}
+	if h > 1 {
+		if h > 2 {
+			lines = append(lines, fillLines(strings.Split(m.cockpit(), "\n"), w, h-2)...)
 		}
-		lines = append(lines, fillLines(strings.Split(body, "\n"), m.width, bodyH)...)
+		lines = append(lines, fit(m.footer(), w))
 	}
-	lines = append(lines, fit(m.footer(), m.width))
-	return strings.Join(lines, "\n")
+	base := strings.Join(lines, "\n")
+	if m.dialog == nil || h < 3 {
+		return base
+	}
+	dim := lipgloss.NewStyle().Foreground(tuiBackdropFg).Background(tuiBackdropBg)
+	return compositeModal(base, m.dialogView(w, h), w, h, dim)
 }
 
-func (m *app) cockpit(h int) string {
-	w := m.width
-	if m.zoom || w < narrowWidth {
-		return m.renderPane(m.focus, w, h, false, w < narrowWidth)
+func compositeModal(base, modal string, w, h int, dimStyle lipgloss.Style) string {
+	if w < 1 || h < 1 {
+		return ""
 	}
-	var panes []string
-	if w >= wideWidth {
-		for _, item := range []struct {
-			p     paneFocus
-			width int
-		}{
-			{paneWorkspaces, clamp(m.width*22/100, 28, 34)}, {paneRefs, clamp(m.width*18/100, 24, 28)},
-		} {
-			if m.hidden[item.p] {
-				continue
-			}
-			panes = append(panes, m.renderPane(item.p, item.width, h, false, false))
-			w -= item.width
+	baseLines := strings.Split(ansi.Strip(base), "\n")
+	var modalLines []string
+	if modal != "" {
+		modalLines = strings.Split(modal, "\n")
+	}
+	modalW := min(w, lipgloss.Width(modal))
+	top, left := max(0, (h-len(modalLines))/2), (w-modalW)/2
+	out := make([]string, h)
+	for y := range out {
+		plain := ""
+		if y < len(baseLines) {
+			plain = ansi.Truncate(terminalText(baseLines[y]), w, "")
 		}
-	} else if !m.hidden[m.rail] {
-		size := clamp(w*27/100, 26, 32)
-		panes = append(panes, m.renderPane(m.rail, size, h, true, false))
-		w -= size
+		plain = fit(plain, w)
+		if y < top || y >= top+len(modalLines) {
+			out[y] = dimStyle.Render(plain)
+			continue
+		}
+		middle := fit(modalLines[y-top], modalW)
+		leftText := ansi.Truncate(plain, left, "")
+		rightW := w - left - modalW
+		end := left + modalW
+		rightText := ansi.TruncateLeft(plain, end, "")
+		// TruncateLeft retains a cluster that straddles its boundary.
+		for lipgloss.Width(rightText) > rightW {
+			end++
+			rightText = ansi.TruncateLeft(plain, end, "")
+		}
+		leftText += strings.Repeat(" ", left-lipgloss.Width(leftText))
+		rightText = strings.Repeat(" ", rightW-lipgloss.Width(rightText)) + rightText
+		out[y] = dimStyle.Render(leftText) + middle + dimStyle.Render(rightText)
 	}
-	panes = append(panes, m.renderPane(paneStage, w, h, false, false))
+	return strings.Join(out, "\n")
+}
+
+func (m *app) cockpit() string {
+	layout := m.layoutRects()
+	var panes []string
+	for p, r := range layout.panes {
+		if r.w > 0 && r.h > 0 {
+			panes = append(panes, m.renderPane(paneFocus(p), r.w, r.h, layout.rail && paneFocus(p) == m.rail, m.width < narrowWidth))
+		}
+	}
 	return lipgloss.JoinHorizontal(lipgloss.Top, panes...)
 }
 
@@ -422,7 +450,7 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 		}
 		left = strings.Join(crumbs, m.styles.TabInactive.Render(" › "))
 	} else {
-		left = m.paneBadge(p, false) + " " + paneTitleStyle(focused).Render(left)
+		left = m.paneBadge(p, focused && lipgloss.ColorProfile() == termenv.Ascii) + " " + paneTitleStyle(focused).Render(left)
 	}
 	if m.zoom {
 		right = rightStyle.Render("[ZOOM]")
@@ -510,59 +538,105 @@ func (m *app) topBar() string {
 			}
 		}
 	}
-	right := m.stageName()
-	if m.stage.b.sha != "" && m.stage.mode == stageCommits {
-		right = "Compare A↔B"
-	}
-	right = s.Brand.Render("[" + right + "]")
-	if m.busy != "" || m.notice != "" {
-		right = s.HeaderMeta.Render(clip(defaultText(m.busy, m.notice), max(1, m.width*2/5)))
-	}
 	if m.focus == paneWorkspaces && m.group != "" {
 		left += "  " + s.FilterBadge.Render("["+terminalText(m.group)+"]")
 	}
-	return alignBar(left, right+" ", m.width)
+	return onSurface(alignBar(left, m.statusSlot()+" ", m.width), tuiBgPane)
 }
 
 func (m *app) footer() string {
 	s, w := m.styles, m.width
 	if m.searching {
 		scope := []string{"Repos", "Refs", "Commits", "Files"}[m.queryIndex()]
-		return alignBar(s.Brand.Render(" /["+scope+"] ")+terminalText(m.query())+s.SelectionBar.Render("█"),
-			fitHints(s, []keyHint{{"Enter", "apply"}, {"Esc", "clear"}}, nil, w), w)
-	}
-	if m.dialog != nil {
-		return " " + fitHints(s, []keyHint{{"Esc", "close"}, {"Ctrl+C", "quit"}}, nil, max(0, w-1))
+		if m.semanticSearch() {
+			scope = "Semantic"
+		}
+		return onSurface(alignBar(s.Brand.Render(" /["+scope+"] ")+terminalText(m.query())+s.SelectionBar.Render("█"),
+			fitHints(s, []keyHint{{"Enter", "apply"}, {"Esc", "clear"}}, nil, w), w), tuiBgPane)
 	}
 	var hints []keyHint
 	switch {
 	case m.data.op.InProgress:
-		hints = []keyHint{{"C", "continue"}, {"A", "abort"}, {"E", "lazygit"}, {"f", "Fork"}, {"Tab", "inspect"}}
+		hints = []keyHint{{"C", "continue"}, {"A", "abort"}, {"E", "lazygit"}, {"o", m.openInLabel()}, {"Tab", "inspect"}}
 	case m.focus == paneWorkspaces:
 		hints = []keyHint{{"j/k", "move"}, {"Enter", "open"}, {"Space", "expand"}, {"w", "worktrees"}, {"d", "dirty"}, {"g", "group"}, {"B", "batch"}, {"/", "search"}}
 	case m.focus == paneRefs:
 		hints = []keyHint{{"j/k", "move"}, {"Enter", "checkout"}, {"J", "jump"}, {"m", "merge"}, {"b", "rebase"}, {"n", "branch"}, {"t", "tag"}, {"v", "compare"}, {"D", "del"}}
-	case m.stage.mode == stageStash:
-		hints = []keyHint{{"j/k", "move"}, {"Tab", "files/diff"}, {"a", "apply"}, {"p", "pop"}, {"x", "drop"}, {"V", "split"}, {"Esc", "back"}}
 	case m.stage.focus == stageDiff:
-		if !m.stage.raw && (m.stage.oldPtr != nil || m.stage.newPtr != nil) {
-			hints = []keyHint{{"Enter", "pull LFS file"}, {"L", "manage LFS"}, {"w", "show raw pointer"}, {"z", "zoom"}}
-			break
-		}
-		hints = []keyHint{{"j/k", "scroll"}, {"V", "split"}, {"Enter", "load"}, {"z", "zoom"}, {"Tab", "files"}}
-		if m.stage.mode == stageChanges {
-			hints = append(hints[:1], []keyHint{{"{/}", "hunk"}, {"Space", "stage hunk"}, {"V", "split"}, {"c", "commit"}, {"z", "zoom"}, {"Tab", "files"}}...)
-		}
+		hints = m.diffHints()
+	case m.stage.mode == stageStash:
+		hints = []keyHint{{"j/k", "move"}, {"Tab", "files/diff"}, {"a", "apply"}, {"p", "pop"}, {"x", "drop"}, {"Esc", "back"}}
 	case m.stage.mode == stageChanges:
-		hints = []keyHint{{"j/k", "move"}, {"Space", "stage"}, {"a", "all"}, {"u", "unstage"}, {"c", "commit"}, {"x", "discard"}, {"s", "stash"}, {"h", "hist"}, {"Tab", "diff"}}
+		hints = []keyHint{{"j/k", "move"}, {"Space", "stage"}, {"a", "all"}, {"u", "unstage"}, {"c", "commit"}, {"x", "discard"}, {"X", "discard all"}, {"s", "stash"}, {"h", "hist"}, {"Tab", "diff"}}
 	case m.stage.b.sha != "":
 		hints = []keyHint{{"j/k", "move"}, {"Tab", "files"}, {"X", "swap A↔B"}, {"Esc", "clear compare"}, {"z", "zoom"}}
 	case m.stage.focus == stageFiles:
 		hints = []keyHint{{"j/k", "move"}, {"Enter", "diff"}, {"h", "hist"}, {"T", "tree/flat"}, {"i", "commit"}, {"z", "zoom"}}
 	default:
-		hints = []keyHint{{"j/k", "move"}, {"Tab", "files"}, {"Enter", "checkout"}, {"v", "compare"}, {"s", "sort"}, {"C", "pick"}, {"V", "revert"}, {"X", "reset"}, {"z", "zoom"}}
+		hints = []keyHint{{"j/k", "move"}, {"Tab", "files"}, {"Enter", "checkout"}, {"v", "compare"}, {"s", "sort"}, {"o", "open in"}, {"C", "pick"}, {"V", "revert"}, {"X", "reset"}, {"z", "zoom"}}
 	}
-	return " " + fitHints(s, hints, globalHints, max(0, w-2))
+	tail := []keyHint{{"^K", "palette"}, {",", "settings"}, {"?", "help"}, {"q", "quit"}}
+	if w < 120 {
+		tail = []keyHint{{"^K", "cmd"}, {",", "prefs"}, {"?", "help"}, {"q", "quit"}}
+	}
+	if w < narrowWidth {
+		tail = []keyHint{{":", "cmd"}, {",", "prefs"}, {"?", ""}, {"q", ""}}
+	}
+	for len(tail) > 2 && lipgloss.Width(fitHints(s, nil, tail, max(0, w-2))) == 0 {
+		tail = tail[1:]
+	}
+	return onSurface(fit(" "+fitHints(s, hints, tail, max(0, w-2)), w), tuiBgPane)
+}
+
+func (m *app) diffHints() []keyHint {
+	s := &m.stage
+	switch {
+	case s.mode == stageCommits && s.metadata && s.b.sha == "":
+		return []keyHint{{"j/k", "scroll"}, {"i", "changes"}, {"Tab", "graph"}}
+	case s.isLFS():
+		if s.raw {
+			return []keyHint{{"j/k", "scroll"}, {"w", "pointer card"}, {"Tab", "files"}}
+		}
+		return []keyHint{{"Enter", "pull LFS file"}, {"L", "manage LFS"}, {"w", "show raw pointer"}, {"z", "zoom"}}
+	case s.showSemantic():
+		return []keyHint{{"j/k", "key"}, {"/", "filter"}, {"Enter", "jump"}, {"y", "copy path"}, {"t", "text"}}
+	case s.showTable():
+		hints := []keyHint{{"j/k", "row"}, {"←/→", "cols"}, {"{/}", "sheet"}, {"d", "changed"}, {"f", "format"}, {"K", "key"}, {"Enter", "full cell"}, {"y", "copy"}}
+		if s.hasRawTable() {
+			hints = append(hints, keyHint{"t", "raw"})
+		}
+		return hints
+	case s.showImage():
+		mode := "pixel diff"
+		if s.pixelDiff {
+			mode = "side-by-side"
+		}
+		return []keyHint{{"v", mode}, {"o", "open in"}, {"z", "zoom"}, {"Tab", "files"}}
+	case s.patch.TooLarge || s.patch.Truncated:
+		return []keyHint{{"Enter", "load diff"}, {"o", "open in"}, {"Tab", "files"}}
+	case s.movesOpen:
+		return []keyHint{{"j/k", "select move"}, {"Enter", "compare"}, {"m", "close drawer"}, {"Tab", "files"}}
+	}
+	hints := []keyHint{{"j/k", "scroll"}, {"{/}", "hunk"}}
+	if s.mode == stageChanges && len(s.visibleHunks) > 0 {
+		hints = append(hints, keyHint{"Space", "stage hunk"})
+	}
+	if s.hasRawTable() {
+		hints = append(hints, keyHint{"t", "table"})
+	} else if s.hasSemantic() {
+		hints = append(hints, keyHint{"t", "semantic"})
+	}
+	if st := s.patch.Structure; st != nil && st.Mode == "structural" {
+		hints = append(hints, keyHint{"f", "fmt"}, keyHint{"I", "cmt"})
+	}
+	hints = append(hints, keyHint{"w", "ws"})
+	if len(s.moves()) > 0 {
+		hints = append(hints, keyHint{"m", "moved"})
+	}
+	if len(s.activeGaps()) > 0 || len(s.expandedGaps) > 0 {
+		hints = append(hints, keyHint{"e/+/-", "context"})
+	}
+	return append(hints, keyHint{"V", "split"}, keyHint{"←/→", "pan"}, keyHint{"^", "reset"}, keyHint{"z", "zoom"}, keyHint{"Tab", "files"})
 }
 
 func (m *app) workspaceLines(w, h int) []string {
@@ -572,7 +646,7 @@ func (m *app) workspaceLines(w, h int) []string {
 	if len(m.rows) == 0 {
 		return []string{m.styles.Muted.Render(" " + defaultText(m.busy, "No matching repositories."))}
 	}
-	start := visibleStart(m.selected, len(m.rows), h)
+	start := m.listStart(viewportRepos, m.selected, len(m.rows), h)
 	lines := make([]string, 0, h)
 	for i := start; i < min(len(m.rows), start+h); i++ {
 		lines = append(lines, m.workspaceRow(m.rows[i], i == m.selected, w))
@@ -676,7 +750,7 @@ func (m *app) refLines(rows []refRow, w, h int) []string {
 		return nil
 	}
 	if len(rows) == 0 {
-		message := "Select a repository to inspect refs."
+		message := "Open a repository."
 		if m.active.target() != "" {
 			message = "No matching refs."
 		}
@@ -684,7 +758,7 @@ func (m *app) refLines(rows []refRow, w, h int) []string {
 	}
 	var lines []string
 	selected := min(m.refIndex, len(rows)-1)
-	start := visibleStart(selected, len(rows), h)
+	start := m.listStart(viewportRefs, selected, len(rows), h)
 	for i := start; i < min(len(rows), start+h); i++ {
 		r := rows[i]
 		rs, mark := rowStyle(m.styles, i == selected, m.focus == paneRefs)

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -21,6 +22,7 @@ import (
 )
 
 type dialog struct {
+	tablePicker                       *tablePicker
 	kind, title, description, context string
 	repoPath, target, ref             string
 	err                               error
@@ -45,6 +47,8 @@ type dialog struct {
 	flow           model.GitFlowConfig
 	flowKind       model.GitFlowKind
 	flowName       string
+	settings       *settingsState
+	query          string
 }
 
 type inputField struct{ label, value string }
@@ -180,19 +184,23 @@ func (d *dialog) require(i int) bool {
 	return false
 }
 
-func (m *app) openCommit() tea.Cmd {
-	staged, added, removed := 0, 0, 0
-	for _, f := range m.data.changes {
+func stagedTally(files []model.FileChange) (staged, added, removed int) {
+	for _, f := range files {
 		if f.Staged {
 			staged++
 			added += f.Additions
 			removed += f.Deletions
 		}
 	}
+	return
+}
+
+func (m *app) openCommit() tea.Cmd {
+	staged, added, removed := stagedTally(m.data.changes)
 	d := &dialog{kind: "commit", title: "Commit Changes", target: m.active.target(),
 		context: fmt.Sprintf("%s · %d staged (+%d −%d)", m.data.branch, staged, added, removed),
-		fields:  []inputField{{label: "Message"}},
-		toggles: []dialogToggle{{"Amend previous commit", "tab", false}},
+		fields:  []inputField{{label: "Subject"}, {label: "Description"}},
+		toggles: []dialogToggle{{"Amend previous commit", "ctrl+a", false}},
 	}
 	d.submit = func(d *dialog) tea.Cmd {
 		if staged == 0 && !d.checked(0) {
@@ -202,7 +210,11 @@ func (m *app) openCommit() tea.Cmd {
 		if !d.require(0) {
 			return nil
 		}
-		opts := diff.CommitOptions{Message: d.value(0), Amend: d.checked(0)}
+		message := d.value(0)
+		if body := d.value(1); body != "" {
+			message += "\n\n" + body
+		}
+		opts := diff.CommitOptions{Message: message, Amend: d.checked(0)}
 		svc, path := m.svc.diff, d.target
 		return m.repoAction("Committing…", d, func(ctx context.Context) (string, error) {
 			hash, err := svc.Commit(ctx, path, opts)
@@ -839,6 +851,9 @@ func (m *app) worktreeKey(d *dialog, k string) tea.Cmd {
 func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 	d, k := m.dialog, key.String()
 	if k == "esc" && m.busy == "" {
+		if m.cancelSettingsInput(d) {
+			return nil
+		}
 		m.dialog = d.parent
 		if d.kind == "results" && d.parent != nil {
 			if d.parent.kind == "lfs" && !d.parent.locks {
@@ -865,6 +880,23 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	switch d.kind {
+	case "palette":
+		return m.paletteKey(d, key)
+	case "table-format", "table-key", "table-cell":
+		return m.tableDialogKey(d, k)
+	case "open-in":
+		return m.openInKey(d, k)
+	case "settings-app":
+		if k == "enter" {
+			return d.submit(d)
+		}
+		d.index, _ = listMove(k, d.index, len(d.paths), 8)
+	case "settings", "onboarding":
+		return m.settingsKey(d, key)
+	case "error-details", "batch-report":
+		return m.feedbackKey(d, k)
+	case "commit":
+		return m.commitKey(d, key)
 	case "worktrees":
 		return m.worktreeKey(d, k)
 	case "lfs":
@@ -920,7 +952,7 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 			count = len(helpRows(max(1, helpWidth(m.width)-6)))
 		}
 		d.index, _ = listMove(k, d.index, count, 8)
-	case "form", "fields", "tag", "commit", "create-tree", "finish-flow", "confirm", "delete-branch", "remove-tree":
+	case "form", "fields", "tag", "create-tree", "finish-flow", "confirm", "delete-branch", "remove-tree":
 		return m.formKey(d, key)
 	}
 	return nil
@@ -956,27 +988,7 @@ func (m *app) formKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 			if k == t.key && (!key.Paste || k == "tab") {
 				t.checked = !t.checked
 				d.err = nil
-				if d.kind == "commit" && t.checked && d.value(0) == "" {
-					// The selected historical commit is not necessarily HEAD.
-					c := m.stage.detail
-					if c.Hash != m.data.head {
-						for _, item := range m.stage.commits {
-							if item.Hash == m.data.head {
-								c = item
-								break
-							}
-						}
-					}
-					if c.Hash == m.data.head && c.Hash != "" {
-						d.fields[0].value = terminalText(c.Subject)
-						return nil
-					}
-					ctx, svc, path := m.ctx, m.svc.history, d.target
-					return func() tea.Msg {
-						c, err := svc.GetCommitDetail(ctx, path, "HEAD")
-						return amendSubjectMsg{d, c.Subject, err}
-					}
-				}
+
 				return nil
 			}
 		}
@@ -989,60 +1001,182 @@ func (m *app) formKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 }
 
 type amendSubjectMsg struct {
-	origin  *dialog
-	subject string
-	err     error
+	origin        *dialog
+	subject, body string
+	err           error
+}
+
+func (m *app) commitKey(d *dialog, key tea.KeyMsg) tea.Cmd {
+	k := key.String()
+	switch {
+	case k == "ctrl+s" || k == "ctrl+d" || k == "enter" && d.field != 1:
+		return d.submit(d)
+	case k == "tab":
+		d.field = (d.field + 1) % 3
+	case k == "shift+tab":
+		d.field = (d.field + 2) % 3
+	case k == "ctrl+a" || k == " " && d.field == 2 && !key.Paste:
+		d.toggles[0].checked = !d.checked(0)
+		d.err = nil
+		if d.checked(0) && d.value(0) == "" && d.value(1) == "" {
+			ctx, svc, path := m.ctx, m.svc.history, d.target
+			return func() tea.Msg {
+				c, err := svc.GetCommitDetail(ctx, path, "HEAD")
+				return amendSubjectMsg{d, c.Subject, c.Body, err}
+			}
+		}
+	case d.field == 1 && k == "enter":
+		d.fields[1].value += "\n"
+	case d.field == 1 && key.Type == tea.KeyRunes && key.Paste:
+		for i, line := range strings.Split(strings.ReplaceAll(string(key.Runes), "\r\n", "\n"), "\n") {
+			if i > 0 {
+				d.fields[1].value += "\n"
+			}
+			d.fields[1].value = editInput(d.fields[1].value, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(line)})
+		}
+	case d.field < 2:
+		d.fields[d.field].value = editInput(d.fields[d.field].value, key)
+		d.err = nil
+	}
+	return nil
+}
+
+func (m *app) commitContent(d *dialog, w int) (string, string, []string, int, string) {
+	s := m.styles
+	counter := fmt.Sprintf("%d/50", utf8.RuneCountInString(d.fields[0].value))
+	counterStyle := s.Muted
+	if utf8.RuneCountInString(d.fields[0].value) > 50 {
+		counter += " ▲"
+		counterStyle = s.HealthWarn.Bold(true)
+	}
+	input := lipgloss.NewStyle().Foreground(tuiTextPrimary).Background(tuiBgInput)
+	subject := terminalText(d.fields[0].value)
+	if d.field == 0 {
+		subject = ansi.TruncateLeft(subject, max(0, lipgloss.Width(subject)-w+1), "") + "█"
+	}
+	var description []string
+	for _, line := range strings.Split(d.fields[1].value, "\n") {
+		description = append(description, strings.Split(ansi.Hardwrap(terminalText(line), max(1, w), true), "\n")...)
+	}
+	if d.field == 1 {
+		last := len(description) - 1
+		if lipgloss.Width(description[last]) == w {
+			description = append(description, "█")
+		} else {
+			description[last] += "█"
+		}
+	}
+	start := max(0, len(description)-3)
+	if d.field != 1 {
+		start = 0
+	}
+	lines := []string{
+		s.Muted.Render("Target  ") + terminalText(d.target),
+		alignBar(s.RepoName.Render("Subject"), counterStyle.Render(counter), w),
+		input.Render(fit(subject, w)),
+		s.RepoName.Render("Description (optional)"),
+	}
+	for _, row := range fillLines(description[start:], w, 3) {
+		lines = append(lines, input.Render(row))
+	}
+	toggle := checkLabel(s, d.checked(0), d.toggles[0].label)
+	if d.field == 2 {
+		toggle = s.SelectionBar.Render("▸ ") + toggle
+	}
+	lines = append(lines, toggle)
+	return d.title, d.context, lines, []int{2, 6, 7}[d.field], "Enter/^S commit · Tab next field · Esc cancel"
 }
 
 func shortSHA(s string) string { return s[:min(7, len(s))] }
 
 func helpWidth(w int) int { return min(84, w-4) }
 
-func (m *app) dialogView(w, h int) string {
-	d, s := m.dialog, m.styles
-	width := 56
+type modalLayout struct {
+	rect
+	title, context, hint string
+	start                int
+	lines                []string
+}
+
+func (m *app) dialogLayout(w, h int) modalLayout {
+	d := m.dialog
+	width, maxHeight := 56, h-4
 	switch d.kind {
 	case "health", "lfs", "worktrees":
 		width = 72
+	case "error-details", "batch-report":
+		width = 74
 	case "help":
 		width = helpWidth(w)
-	case "commit", "flow", "fields", "finish-flow":
+	case "commit":
+		width = 64
+	case "flow", "fields", "finish-flow":
 		width = 60
-	case "pull":
-		width = 54
+	case "open-in":
+		width = 52
+	case "palette":
+		width, maxHeight = 68, min(18, maxHeight)
+	case "settings":
+		width, maxHeight = settingsWidth(w), min(24, maxHeight)
 	}
-	width = min(width, w-4)
-	if width < 8 || h < 4 {
-		return renderPaneFrame(paneTitleStyle(true).Render("Dialog"), "", "", nil, w, h, true)
-	}
-	contentW := width - 6
+	width = max(1, min(width, w-4))
+	contentW := max(1, width-6)
 	title, context, lines, active, hint := m.dialogContent(d, contentW)
 	if d.err != nil {
-		lines = append(lines, s.HealthErr.Render("✕ "+terminalText(d.err.Error())))
+		lines = append(lines, m.styles.HealthErr.Render("✕ "+terminalText(d.err.Error())))
 		active = len(lines) - 1
 	}
 	if m.busy != "" {
 		hint = m.busy
 	}
-	capacity := h - 4
+	capacity := max(0, maxHeight-3)
 	start := visibleStart(max(0, active), len(lines), capacity)
-	if d.kind == "help" || d.kind == "results" {
+	if d.kind == "help" || d.kind == "results" || d.kind == "error-details" || d.kind == "table-cell" {
 		start = min(d.index, max(0, len(lines)-capacity))
 	}
-	padded := make([]string, 0, capacity+2)
-	for _, line := range lines[start:min(len(lines), start+capacity)] {
-		padded = append(padded, "  "+clip(line, contentW)+"  ")
+	lines = lines[start:min(len(lines), start+capacity)]
+	height := min(h, len(lines)+3)
+	return modalLayout{rect{(w - width) / 2, (h - height) / 2, width, height}, title, context, hint, start, lines}
+}
+
+func (m *app) dialogView(w, h int) string {
+	d, s := m.dialog, m.styles
+	layout := m.dialogLayout(w, h)
+	if layout.w < 8 || layout.h < 3 {
+		return fit("Dialog", layout.w)
 	}
-	padded = append(padded, "  "+s.ModalRule.Render(strings.Repeat("─", contentW)), "  "+clip(s.KeyHintDesc.Render(hint), contentW))
+	contentW := layout.w - 6
+	padded := make([]string, 0, len(layout.lines)+1)
+	for _, line := range layout.lines {
+		padded = append(padded, "  "+fit(line, contentW)+"  ")
+	}
+	padded = append(padded, "  "+s.KeyHintDesc.Render(wholeHints(layout.hint, contentW)))
 	color := tuiAccent
 	if d.destructive || d.kind == "reset" && d.index == 2 {
 		color = tuiRemoved
 	} else if d.warning {
 		color = tuiHealthWarn
 	}
-	frame := renderFrame(paneTitleStyle(true).Render(terminalText(title)),
-		lipgloss.NewStyle().Foreground(color).Render(terminalText(context)), "", padded, width, len(padded)+2, color)
-	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, frame)
+	return renderFrame(paneTitleStyle(true).Render(terminalText(layout.title)),
+		lipgloss.NewStyle().Foreground(color).Render(terminalText(layout.context)), "", padded, layout.w, layout.h, color, tuiBgElevated)
+}
+
+func wholeHints(hints string, w int) string {
+	parts := strings.Split(hints, " · ")
+	result := ""
+	for i, part := range parts {
+		next := part
+		if result != "" {
+			next = result + " · " + part
+		}
+		if i < len(parts)-1 && lipgloss.Width(next+" · "+parts[len(parts)-1]) > w {
+			continue
+		}
+		if lipgloss.Width(next) <= w {
+			result = next
+		}
+	}
+	return result
 }
 
 func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []string, active int, hint string) {
@@ -1051,6 +1185,20 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 		return defaultText(d.title, map[string]string{"health": "Health", "worktrees": "Worktrees", "lfs": "Git LFS"}[d.kind]), "", []string{s.Muted.Render("Loading…")}, 0, "Esc close"
 	}
 	switch d.kind {
+	case "commit":
+		return m.commitContent(d, w)
+	case "palette":
+		return m.paletteContent(d, w)
+	case "table-format", "table-key", "table-cell":
+		return m.tableDialogContent(d, w)
+	case "open-in":
+		return m.openInContent(d, w)
+	case "settings-app":
+		return d.title, "", stringChoices(d.paths, d.index, w, s), d.index, "Enter select · Esc back"
+	case "settings", "onboarding":
+		return m.settingsContent(d, w)
+	case "error-details", "batch-report":
+		return m.feedbackContent(d, w)
 	case "worktrees":
 		return "Worktree Manager", filepath.Base(d.repoPath), choiceRows(d.trees, d.index, w, s, func(rs Styles, tree model.WorktreeInfo) string {
 			return rs.treeStatus(tree) + rs.RowSpace.Render("  ") + rs.Muted.Render(terminalText(tree.Path))
@@ -1108,10 +1256,6 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 		title, context, active, hint = d.title, d.context, 0, "Enter confirm · Esc cancel"
 		if d.description != "" {
 			lines = append(lines, wrapText(terminalText(d.description), w)...)
-		}
-		if d.kind == "commit" {
-			lines = append(lines, "Target   "+terminalText(d.target))
-			hint = "Enter commit · Tab amend · Esc cancel"
 		}
 		if d.kind == "tag" {
 			label := "Lightweight"
@@ -1234,12 +1378,16 @@ func helpRows(width int) []string {
 		hints []string
 	}
 	groups := []group{
-		{"Navigation & Panes", []string{"1/2/3 Focus pane · h/l Move", "Tab / Shift+Tab Cycle focus", "[ / ] Toggle rail · z Zoom", "/ Search · ? Help · q Quit"}},
+		{"Navigation & Panes", []string{"1/2/3 Focus pane · h/l Move", "Tab / Shift+Tab Cycle focus", "[ / ] Toggle rail · z Zoom", "/ Search · ? Help · q Quit", "Ctrl+K / : Palette · , Settings · ! Errors"}},
 		{"Workspaces", []string{"j/k Move · Space Expand", "Enter Open · w Worktrees", "g Group · 0 All · d Dirty · W Multi-WT", "B Batch · r Refresh · R Rescan"}},
 		{"Branches, Tags & Flow", []string{"Enter Checkout · J Jump to graph", "m Merge · b Rebase · M Fast-forward", "n Branch · e Rename · D Delete", "t Tag · u/U Push tags · G Flow"}},
 		{"Commits & Compare", []string{"v Mark/compare · X Swap/reset", "s Sort · i Commit details · y Copy SHA", "C Cherry-pick · V Revert · Esc Clear", "n Branch here · t Tag here"}},
-		{"Local Changes & Diff", []string{"Space Stage file/hunk · {/} Hunk", "a Stage all · u Unstage all · c Commit", "x Discard · s Stash file · T Tree/flat", "h File history · V Split · Enter Load"}},
-		{"LFS & Tools", []string{"L LFS · H Health · S Save stash", "F Fetch · P Pull · p Push", "E lazygit · o Cursor · f Fork · O MR", "Conflict: C Continue · A Abort"}},
+		{"Local Changes & Diff", []string{"Space Stage file/hunk · {/} Hunk", "a Stage all · u Unstage all · c Commit", "x Discard · X Discard all · s Stash file · T Tree/flat", "h File history · V Split · Enter Load", "←/→ Pan diff · ^ Reset pan · w Whitespace"}},
+		{"LFS & Tools", []string{"L LFS · H Health · S Save stash", "F Fetch · P Pull · p Push", "E lazygit · o Open In · O MR", "Conflict: C Continue · A Abort"}},
+		{"Structural Diff", []string{"f Hide formatting hunks · I / # Ignore comment hunks", "w Whitespace · m Moved blocks (Enter compare)", "e / Enter Expand a gap · + / = Expand all · - Collapse all"}},
+		{"Semantic Diff", []string{"t Text / Semantic · j/k Move", "/ Filter paths and values · Enter Jump to text · y Copy path"}},
+		{"Tables", []string{"{/} Sheets · j/k Rows · ←/→ Pan columns · ^ Reset", "d Changed only · f Format · K Key columns · t Table / raw", "Enter Full cell · y Copy new value"}},
+		{"Images", []string{"v Side-by-side / pixel diff · o Open in viewer"}},
 	}
 	s := NewStyles()
 	groupLines := func(g group, w int) []string {

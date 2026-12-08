@@ -94,18 +94,35 @@ type app struct {
 	health               map[string]model.HealthStatus
 	dirtyOnly, multiOnly bool
 
-	active       repoRow
-	data         repoData
-	repoLoad     request
-	refIndex     int
-	refFold      map[string]bool
-	showTags     bool
-	stage        stageState
-	searching    bool
-	queries      [4]string
-	dialog       *dialog
-	busy, notice string
-	fetchStream  <-chan model.Event
+	active      repoRow
+	data        repoData
+	repoLoad    request
+	refIndex    int
+	refFold     map[string]bool
+	showTags    bool
+	stage       stageState
+	searching   bool
+	queries     [4]string
+	dialog      *dialog
+	busy        string
+	fetchStream <-chan model.Event
+
+	configPath   string
+	configWrites configWrites
+	systemDark   bool
+	watcher      *workspace.RepoWatcher
+	watchLoads   map[string]bool
+	watchLoadsID int
+	watchCtx     context.Context
+	watchCancel  context.CancelFunc
+	toast        toast
+	toastTimer   func(int) tea.Cmd
+	lastErr      *errorDetail
+	lastBatch    []model.BatchItemResult
+	apps         *workspace.InstalledApps
+	appsBusy     bool
+	lastClick    clickState
+	viewports    [viewportCount]listViewport
 }
 
 type request struct {
@@ -166,15 +183,26 @@ type fetchDoneMsg struct {
 }
 
 func newApp(ctx context.Context, cfg *config.Config, svc services, group string) *app {
-	return &app{
+	m := &app{
 		ctx: ctx, cfg: cfg, svc: svc, styles: NewStyles(), output: io.Discard,
 		groups: slices.Clone(cfg.Groups.Order), group: group, width: 100, height: 30,
 		expanded: make(map[string]bool), folded: make(map[string]bool), refFold: make(map[string]bool),
-		health: make(map[string]model.HealthStatus), busy: "Scanning repositories…",
+		health: make(map[string]model.HealthStatus), watchLoads: make(map[string]bool),
+		toastTimer: expireToast,
 	}
+	m.resetStage()
+	if len(cfg.Roots) == 0 {
+		m.dialog = &dialog{kind: "onboarding", settings: &settingsState{next: cfg.Clone()}}
+	} else {
+		m.busy = "Scanning repositories…"
+	}
+	return m
 }
 
 func (m *app) Init() tea.Cmd {
+	if m.dialog != nil && m.dialog.kind == "onboarding" {
+		return nil
+	}
 	ctx, ws := m.ctx, m.svc.workspace
 	return func() tea.Msg {
 		repos, err := ws.ScanAll(ctx)
@@ -184,15 +212,40 @@ func (m *app) Init() tea.Cmd {
 
 func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
+	wasBusy := m.busy
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = max(1, msg.Width), max(1, msg.Height)
 	case tea.KeyMsg:
+		if m.dialog == nil {
+			clear(m.viewports[:])
+		}
 		cmd = m.key(msg)
+	case tea.MouseMsg:
+		cmd = m.handleMouse(msg)
+	case toastExpireMsg:
+		if m.toast.id == msg.id {
+			m.toast.text = ""
+		}
+	case installedAppsMsg:
+		m.apps, m.appsBusy = &msg.apps, false
+	case watcherRepoMsg:
+		cmd = m.refreshWatchedRepo(msg.path)
+	case watcherRefreshMsg:
+		if msg.loads == m.watchLoadsID {
+			delete(m.watchLoads, msg.path)
+			if m.busy == "" {
+				m.setNotice("", msg.err)
+				if m.replaceRepo(msg.repo, false) && msg.err == nil && msg.path == m.active.repoPath() {
+					cmd = m.loadRepo()
+				}
+			}
+		}
 	case scanMsg:
 		m.busy = ""
 		if msg.err == nil {
 			m.repos = msg.repos
+			m.watchRepos()
 			clear(m.health)
 			m.rebuildRows()
 			m.syncActive()
@@ -202,12 +255,18 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmd = m.loadRepo()
 			}
 		}
-		m.setNotice("", msg.err)
+		if msg.err != nil {
+			m.setNotice("", msg.err)
+		} else if i := slices.IndexFunc(m.repos, func(repo model.RepoSummary) bool { return repo.LastError != "" }); i >= 0 {
+			repo := m.repos[i]
+			m.setNotice(repo.Name+": "+repo.LastError, errors.New(repo.LastError))
+			m.lastErr.repo = repo.Path
+		}
 	case repoMsg:
 		if msg.id == m.repoLoad.id {
 			enteredConflict := msg.data.op.HasConflicts && !m.data.op.HasConflicts
 			m.data = msg.data
-			m.setNotice(m.notice, msg.data.err)
+			m.setNotice("", errors.Join(msg.data.err, msg.data.changeErr))
 			if enteredConflict {
 				if m.dialog != nil && m.dialog.kind == "results" {
 					m.dialog = nil
@@ -229,10 +288,25 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case graphMsg:
 		cmd = m.applyGraph(msg)
+		if msg.id == m.stage.graphLoad.id {
+			m.setNotice("", msg.err)
+		}
 	case inspectorMsg:
+		if msg.id == m.stage.previewLoad.id {
+			m.setNotice("", msg.err)
+		}
 		cmd = m.applyInspector(msg)
+	case diffConfigMsg:
+		if msg.err != nil && msg.id == m.configWrites.id {
+			m.configError(msg.err)
+		}
+	case patchPreviewMsg:
+		m.applyPatchPreview(msg)
 	case patchMsg:
 		m.applyPatch(msg)
+		if msg.id == m.stage.previewLoad.id {
+			m.setNotice("", msg.err)
+		}
 	case resolvedMsg:
 		if msg.id != m.repoLoad.id {
 			break
@@ -251,22 +325,18 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case fetchEventMsg:
 		if msg.stream == m.fetchStream {
-			m.busy = fetchProgress(msg.progress)
+			action := "Fetching"
+			if msg.progress.Operation == "pull" {
+				action = "Pulling"
+			}
+			m.busy = fmt.Sprintf("%s %d/%d…", action, msg.progress.Completed, msg.progress.Total)
 			cmd = listenFetch(msg.stream)
 		}
 	case fetchDoneMsg:
 		m.busy, m.fetchStream = "", nil
-		m.repos = msg.repos
-		m.setNotice(batchSummary(msg.result), msg.err)
-		for _, item := range msg.result.Items {
-			delete(m.health, item.RepoPath)
-			if item.Error != "" {
-				m.setNotice(m.notice+" · "+item.RepoName, errors.New(item.Error))
-				break
-			}
-		}
-		m.rebuildRows()
-		m.syncActive()
+		m.mergeBatchRepos(msg.repos)
+		m.watchRepos()
+		m.finishBatch(msg)
 		cmd = m.loadRepo()
 	case lazygitReady:
 		if msg.err != nil {
@@ -294,23 +364,40 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case worktreesMsg:
 		if m.dialog == msg.origin {
 			m.dialog.loadTrees(msg.trees, msg.err)
+			m.setNotice("", msg.err)
 		}
 	case healthMsg:
 		if m.dialog == msg.origin {
 			m.dialog.loading, m.dialog.report, m.dialog.err = false, msg.report, msg.err
+			m.setNotice("", msg.err)
 			if msg.report.Status != "" {
 				m.health[msg.origin.repoPath] = msg.report.Status
 			}
 		}
 	case checkoutMsg:
+		if m.dialog == msg.origin {
+			m.setNotice("", msg.err)
+		}
 		cmd = m.applyCheckout(msg)
 	case amendSubjectMsg:
-		if m.dialog == msg.origin && msg.origin.checked(0) && msg.origin.value(0) == "" {
-			msg.origin.fields[0].value = terminalText(msg.subject)
+		if m.dialog == msg.origin && msg.origin.checked(0) && msg.origin.value(0) == "" && msg.origin.value(1) == "" {
+			msg.origin.fields[0].value = msg.subject
+			msg.origin.fields[1].value = msg.body
 			msg.origin.err = msg.err
+			m.setNotice("", msg.err)
 		}
 	case lfsDialogMsg:
+		if m.dialog == msg.origin && msg.id == msg.origin.loadID {
+			m.setNotice("", msg.err)
+		}
 		cmd = m.applyLFSDialog(msg)
+	}
+	if wasBusy == "" && m.busy != "" {
+		m.invalidateWatchLoads()
+	}
+	if m.busy == "" && m.toast.text != "" && !m.toast.armed && m.toastTimer != nil {
+		m.toast.armed = true
+		cmd = tea.Batch(cmd, m.toastTimer(m.toast.id))
 	}
 	return m, cmd
 }
@@ -338,6 +425,16 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 	switch k {
 	case "q":
 		return m.quit()
+	case "o":
+		if m.busy == "" {
+			m.dialog = &dialog{kind: "open-in"}
+		}
+	case "ctrl+k", ":":
+		m.dialog = &dialog{kind: "palette"}
+	case ",":
+		return m.openSettings(settingsAppearance)
+	case "!":
+		m.openFeedback()
 	case "?":
 		m.dialog = &dialog{kind: "help"}
 	case "1", "2", "3":
@@ -397,7 +494,7 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 		m.cyclePane(delta)
 	case "h", "l", "left", "right":
 		return m.horizontal(k)
-	case "r", "R", "F", "P", "p", "S", "H", "L", "G", "E", "o", "f", "O", "C", "A":
+	case "r", "R", "F", "P", "p", "S", "H", "L", "G", "E", "O", "C", "A":
 		if m.busy != "" {
 			return nil
 		}
@@ -450,8 +547,7 @@ func (m *app) horizontal(k string) tea.Cmd {
 			}
 		}
 		if m.stage.focus == stageDiff && (k == "left" || k == "right") {
-			m.scrollHorizontal(left)
-			return nil
+			return m.patchKey(k)
 		}
 		if m.stage.focus == stageDiff && left {
 			m.stage.focus = stageFiles
@@ -521,13 +617,6 @@ func (m *app) repoKey(k string) tea.Cmd {
 		return m.openFlow()
 	case "E":
 		return m.lazygit()
-	case "f", "o":
-		tool := workspace.ToolGitGUI
-		if k == "o" {
-			tool = workspace.ToolEditor
-		}
-		ctx := m.ctx
-		return func() tea.Msg { return externalErrorMsg{svc.workspace.OpenExternal(ctx, path, tool)} }
 	case "O":
 		ctx := m.ctx
 		return func() tea.Msg {
@@ -634,6 +723,11 @@ func (m *app) resetStage() {
 	m.stopLoads()
 	graphLoad, previewLoad := m.stage.graphLoad, m.stage.previewLoad
 	m.stage = newStage()
+	m.stage.split = m.cfg.UI.DiffMode == config.DiffSideBySide
+	m.stage.flat = !m.cfg.UI.FileTreeMode
+	if m.cfg.UI.HistorySort == "topo" {
+		m.stage.sort = model.SortByTopo
+	}
 	m.stage.graphLoad, m.stage.previewLoad = graphLoad, previewLoad
 }
 
@@ -686,7 +780,7 @@ func (m *app) batch(paths []string, pull bool) tea.Cmd {
 	ctx, svc := m.ctx, m.svc
 	stream, unsubscribe := svc.bus.Subscribe(len(paths) + 1)
 	m.fetchStream = stream
-	m.busy, m.notice = "Fetching repositories…", ""
+	m.busy = "Fetching repositories…"
 	run := svc.workspace.BatchFetch
 	if pull {
 		m.busy = "Pulling repositories…"
@@ -712,7 +806,7 @@ func listenFetch(stream <-chan model.Event) tea.Cmd {
 
 func (m *app) lazygit() tea.Cmd {
 	target, repoPath, ctx := m.active.target(), m.active.repoPath(), m.ctx
-	m.busy, m.notice = "Opening lazygit…", ""
+	m.busy = "Opening lazygit…"
 	return func() tea.Msg {
 		if err := requireCheckout(target); err != nil {
 			return lazygitReady{err: err}
@@ -743,7 +837,7 @@ func requireCheckout(path string) error {
 }
 
 func (m *app) mutate(repoPath, label string, origin *dialog, run func(context.Context) ([]string, error)) tea.Cmd {
-	m.busy, m.notice = label, ""
+	m.busy = label
 	ctx, ws := m.ctx, m.svc.workspace
 	return func() tea.Msg {
 		result := actionMsg{origin: origin}
@@ -784,31 +878,43 @@ func (m *app) branchAction(label string, origin *dialog, run func(context.Contex
 }
 
 func (m *app) applyAction(msg actionMsg) {
-	if msg.repo.Path != "" {
-		if i := slices.IndexFunc(m.repos, func(r model.RepoSummary) bool { return r.Path == msg.repo.Path }); i >= 0 {
-			m.repos[i] = msg.repo
-		} else {
-			m.repos = append(m.repos, msg.repo)
-		}
-		delete(m.health, msg.repo.Path)
-		m.rebuildRows()
-		m.syncActive()
-	}
+	m.replaceRepo(msg.repo, true)
 	if msg.origin != nil && m.dialog == msg.origin {
 		m.dialog.finish(msg)
-		return
 	}
 	m.setNotice(strings.Join(msg.lines, " · "), msg.err)
 }
 
-func (m *app) setNotice(text string, err error) {
-	m.notice = terminalText(text)
-	if err != nil {
-		if m.notice != "" {
-			m.notice += " · "
-		}
-		m.notice += terminalText(err.Error())
+func (m *app) mergeBatchRepos(refreshed []model.RepoSummary) {
+	byPath := make(map[string]int, len(m.repos))
+	for i, repo := range m.repos {
+		byPath[repo.Path] = i
 	}
+	for _, repo := range refreshed {
+		if i, ok := byPath[repo.Path]; ok {
+			m.repos[i] = repo
+		}
+		delete(m.health, repo.Path)
+	}
+	m.rebuildRows()
+	m.syncActive()
+}
+
+func (m *app) replaceRepo(repo model.RepoSummary, allowNew bool) bool {
+	if repo.Path == "" {
+		return false
+	}
+	if i := slices.IndexFunc(m.repos, func(r model.RepoSummary) bool { return r.Path == repo.Path }); i >= 0 {
+		m.repos[i] = repo
+	} else if allowNew {
+		m.repos = append(m.repos, repo)
+	} else {
+		return false
+	}
+	delete(m.health, repo.Path)
+	m.rebuildRows()
+	m.syncActive()
+	return true
 }
 
 func editInput(value string, key tea.KeyMsg) string {
@@ -840,9 +946,22 @@ func (m *app) queryIndex() int {
 	return int(m.focus)
 }
 
-func (m *app) query() string { return m.queries[m.queryIndex()] }
+func (m *app) semanticSearch() bool {
+	return m.focus == paneStage && m.stage.focus == stageDiff && m.stage.showSemantic()
+}
+
+func (m *app) query() string {
+	if m.semanticSearch() {
+		return m.stage.semanticQuery
+	}
+	return m.queries[m.queryIndex()]
+}
 
 func (m *app) applySearch(query string) tea.Cmd {
+	if m.semanticSearch() {
+		m.stage.semanticQuery, m.stage.semanticCursor = query, 0
+		return nil
+	}
 	index := m.queryIndex()
 	if m.queries[index] == query {
 		return nil
