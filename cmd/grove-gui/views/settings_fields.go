@@ -54,7 +54,7 @@ var settingsFieldGroups = map[SettingsTab][]settingFieldsGroup{
 	},
 	SettingsToolsDiff: {
 		{"EXTERNAL APPLICATIONS", []settingField{
-			textSetting("Default Editor", "Used by Open In and ⇧⌘O.", "Custom app name…", 200,
+			textSetting("Default Editor", "Used by Open In.", "Custom app name…", 200,
 				func(c *config.Config) *string { return &c.External.Editor }),
 			listSetting("Additional Editors", "Comma-separated application names shown in Open In.", "Custom app names…",
 				func(c *config.Config) *[]string { return &c.External.ExtraEditors }),
@@ -315,7 +315,7 @@ func settingsFields(read func() *ViewModel, palette settingsPalette, act Actions
 						return "Inspect .git size, LFS cache, prunable worktrees, and maintenance."
 					})
 				})
-				settingsKeycap(palette, "⇧⌘E")
+				settingsShortcutKeycap(read, palette, CmdHealthInspection)
 				actionButton(palette, "Inspect Health…", func() ButtonVariant { return BtnSecondary },
 					func() bool { return read().SelectedRepo == nil || act.OpenHealthModal == nil }, func() {
 						closeSheet()
@@ -362,7 +362,16 @@ func settingsApplications(read func() *ViewModel, palette settingsPalette, d *se
 							}
 						})
 						if !compact {
-							settingsCaption(palette, field.caption)
+							if label == "Default Editor" {
+								settingsCaption(palette, func() string {
+									if d := ResolveShortcutsFor(read()).Display(CmdOpenEditor); d != "" {
+										return "Used by Open In and " + d + "."
+									}
+									return "Used by Open In."
+								})
+							} else {
+								settingsCaption(palette, field.caption)
+							}
 						}
 					})
 					inputWidth := float32(200)

@@ -136,7 +136,67 @@ func runApp(cfgPath string) error {
 				})
 			}()
 		}
-		showWindow := func() {
+		var showWindow func()
+		toggleWindow := func() {
+			if window != nil && window.IsVisible() && window.IsFocused() {
+				window.Hide()
+				return
+			}
+			showWindow()
+		}
+		var (
+			globalHotkeyDesired    string
+			globalHotkeyRegistered string
+			globalHotkeyPaused     bool
+		)
+		syncGlobalHotkey := func() {
+			want := globalHotkeyDesired
+			if globalHotkeyPaused {
+				want = ""
+			}
+			if want == globalHotkeyRegistered {
+				if want == "" && !globalHotkeyPaused {
+					controller.SetGlobalHotkeyError("")
+				}
+				return
+			}
+			if globalHotkeyRegistered != "" {
+				mygo.GlobalShortcut.Unregister(globalHotkeyRegistered)
+				globalHotkeyRegistered = ""
+			}
+			if want == "" {
+				if !globalHotkeyPaused {
+					controller.SetGlobalHotkeyError("")
+				}
+				return
+			}
+			if err := mygo.GlobalShortcut.Register(want, toggleWindow); err != nil {
+				log.Printf("Grove global hotkey %q: %v", want, err)
+				controller.SetGlobalHotkeyError(err.Error())
+				return
+			}
+			globalHotkeyRegistered = want
+			controller.SetGlobalHotkeyError("")
+		}
+		actions.PauseGlobalHotkey = func(paused bool) {
+			if globalHotkeyPaused == paused {
+				return
+			}
+			globalHotkeyPaused = paused
+			if paused {
+				syncGlobalHotkey()
+				return
+			}
+			// Defer re-sync so ShortcutRecorder's batched SetShortcut updates controller state first.
+			mygo.RunOnMain(func() {
+				if globalHotkeyPaused {
+					return
+				}
+				globalHotkeyDesired = views.ResolveShortcutsFor(controller.shortcutState()).Accelerator(views.CmdGlobalToggleWindow)
+				syncGlobalHotkey()
+			})
+		}
+		showWindow = func() {
 			if window == nil {
 				window = mygo.NewWindow(mygo.WindowOptions{
 					Title: "Grove", Width: theme.DefaultWindowWidth, Height: theme.DefaultWindowHeight,
@@ -145,7 +205,10 @@ func runApp(cfgPath string) error {
 					TitleBarStyle: mygo.TitleBarHiddenInset, TitleBarHeight: int(theme.ToolbarHeight),
 					BackgroundColor: "light-dark(#f2f3f5, #111215)",
 					Content: ui.View(func() {
-						views.WorkspaceShortcuts(splits, controller.shortcutState, actions)
+						views.WorkspaceShortcuts(splits, func() *views.ViewModel {
+							_ = snapshot.Get()
+							return controller.shortcutState()
+						}, actions)
 						views.LiveRoot(snapshot, actions, splits)
 					}),
 				})
@@ -170,14 +233,9 @@ func runApp(cfgPath string) error {
 			mygo.App.SetMenu(groveMenu(commands))
 		}
 		shownExternalLabels := current.ExternalMenuLabels()
+		shownResolved := views.ResolveShortcutsFor(&current)
+		shownShortcutSig := shownResolved.Signature()
 		setMenu()
-		toggleWindow := func() {
-			if window != nil && window.IsVisible() && window.IsFocused() {
-				window.Hide()
-				return
-			}
-			showWindow()
-		}
 		showWindow()
 		mygo.App.OnActivate(func(visible bool) {
 			if !visible {
@@ -198,13 +256,11 @@ func runApp(cfgPath string) error {
 			log.Printf("Grove menu bar item: %v", trayErr)
 		} else {
 			tray.SetTitle(groveTrayTitle(shownCount))
-			tray.SetMenu(groveTrayMenu(shownTotal, shownCount, showWindow, openSettings, mygo.App.Quit, actions))
+			tray.SetMenu(groveTrayMenu(shownTotal, shownCount, showWindow, openSettings, mygo.App.Quit, actions, shownResolved))
 		}
-		shortcutErr := mygo.GlobalShortcut.Register("Shift+CmdOrCtrl+G", toggleWindow)
-		if shortcutErr != nil {
-			log.Printf("Grove global shortcut: %v", shortcutErr)
-		}
-		if trayErr == nil || shortcutErr == nil {
+		globalHotkeyDesired = shownResolved.Accelerator(views.CmdGlobalToggleWindow)
+		syncGlobalHotkey()
+		if trayErr == nil || globalHotkeyRegistered != "" {
 			mygo.App.OnWindowAllClosed(func() {})
 		}
 
@@ -217,16 +273,25 @@ func runApp(cfgPath string) error {
 					current := controller.Snapshot()
 					mygo.RunOnMain(func() {
 						snapshot.Set(&current)
-						if labels := current.ExternalMenuLabels(); labels != shownExternalLabels {
+						labels := current.ExternalMenuLabels()
+						resolved := views.ResolveShortcutsFor(&current)
+						sig := resolved.Signature()
+						shortcutsChanged := sig != shownShortcutSig
+						if labels != shownExternalLabels || shortcutsChanged {
 							shownExternalLabels = labels
+							shownShortcutSig = sig
 							setMenu()
 						}
+						if wantHotkey := resolved.Accelerator(views.CmdGlobalToggleWindow); wantHotkey != globalHotkeyDesired {
+							globalHotkeyDesired = wantHotkey
+							syncGlobalHotkey()
+						}
 						total, count := current.TotalRepos, current.DirtyRepos
-						if tray != nil && (total != shownTotal || count != shownCount) {
+						if tray != nil && (total != shownTotal || count != shownCount || shortcutsChanged) {
 							if count != shownCount {
 								tray.SetTitle(groveTrayTitle(count))
 							}
-							tray.SetMenu(groveTrayMenu(total, count, showWindow, openSettings, mygo.App.Quit, actions))
+							tray.SetMenu(groveTrayMenu(total, count, showWindow, openSettings, mygo.App.Quit, actions, resolved))
 							shownTotal, shownCount = total, count
 						}
 					})
@@ -283,7 +348,13 @@ func groveTrayTitle(dirty int) string {
 	return strconv.FormatInt(int64(dirty), 10)
 }
 
-func groveTrayMenu(total, dirty int, showWindow, openSettings, quit func(), act views.Actions) *mygo.Menu {
+func groveTrayMenu(total, dirty int, showWindow, openSettings, quit func(), act views.Actions, shortcuts ...views.ResolvedShortcuts) *mygo.Menu {
+	var resolved views.ResolvedShortcuts
+	if len(shortcuts) > 0 {
+		resolved = shortcuts[0]
+	} else {
+		resolved = views.ResolveShortcuts(nil)
+	}
 	summary := "No repositories"
 	if total > 0 {
 		state := "All clean"
@@ -304,22 +375,22 @@ func groveTrayMenu(total, dirty int, showWindow, openSettings, quit func(), act 
 		}}
 	}
 	return mygo.NewMenu([]*mygo.MenuItem{
-		item("Open Grove", "Shift+CmdOrCtrl+G", showWindow),
+		item("Open Grove", resolved.Accelerator(views.CmdGlobalToggleWindow), showWindow),
 		{Label: summary, Disabled: true},
 		mygo.Separator(),
-		item("Fetch All", "Alt+Shift+CmdOrCtrl+F", func() {
+		item("Fetch All", resolved.Accelerator(views.CmdFetchAll), func() {
 			if act.BatchFetch != nil {
 				act.BatchFetch("")
 			}
 		}),
-		item("Pull All (FF)", "Alt+Shift+CmdOrCtrl+P", func() {
+		item("Pull All (FF)", resolved.Accelerator(views.CmdPullAll), func() {
 			if act.BatchPullFF != nil {
 				act.BatchPullFF("")
 			}
 		}),
-		item("Refresh All", "CmdOrCtrl+R", act.RefreshAll),
+		item("Refresh All", resolved.Accelerator(views.CmdRefreshAll), act.RefreshAll),
 		mygo.Separator(),
-		item("Settings…", "CmdOrCtrl+,", openSettings),
+		item("Settings…", resolved.Accelerator(views.CmdSettings), openSettings),
 		item("Quit Grove", "CmdOrCtrl+Q", quit),
 	})
 }

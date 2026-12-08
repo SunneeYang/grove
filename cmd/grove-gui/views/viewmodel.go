@@ -125,6 +125,7 @@ type ViewModel struct {
 	SettingsSaving           bool
 	SettingsSaved            uint64
 	SettingsError            string
+	GlobalHotkeyError        string
 
 	SearchQuery     string
 	Filter          FilterMode
@@ -290,6 +291,7 @@ type Actions struct {
 	SetCommitDescription func(string)
 	SetAmend             func(amend bool)
 	Commit               func()
+	CommitAndPush        func()
 	Push                 func()
 	OpenMR               func()
 
@@ -344,6 +346,10 @@ type Actions struct {
 	SetSettingsTab       func(tab SettingsTab)
 	SetAppearance        func(mode string)
 	SaveConfig           func(cfg config.Config, tab SettingsTab, rescan bool) error
+	SetShortcut          func(id, portableAccel string)
+	ResetShortcut        func(id string)
+	ResetAllShortcuts    func()
+	PauseGlobalHotkey    func(paused bool)
 	PickWorkspaceFolders func(onPicked func([]string))
 	CompleteOnboarding   func(roots []string) error
 

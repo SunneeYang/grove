@@ -888,8 +888,8 @@ func TestSettingsToolbarFitsWithMacTrafficLights(t *testing.T) {
 				label string
 				minW  float32
 			}{
-				{"Toggle Workspace Tree (⌘1)", 28},
-				{"Toggle Repo Navigator (⌘2)", 28},
+				{"Toggle Workspace Tree", 28},
+				{"Toggle Repo Navigator", 28},
 				{"Fetch", 40}, {"Pull ↓12", 44}, {"Pull options", 14}, {"Push ↑3", 44}, {"Stash", 40},
 				{"Repository health warning", 22}, {"Open In", 54}, {"Settings", 48},
 			} {
@@ -2382,11 +2382,11 @@ func TestActiveRepoExplorerAtBothWindowSizes(t *testing.T) {
 			if tester.HasExactText("v2.3.4") || tester.HasExactText("team-remote") {
 				t.Fatal("refs were not filtered")
 			}
-			click("Toggle Repo Navigator (⌘2)")
+			click("Toggle Repo Navigator")
 			if tester.HasExactText("Filter branches and tags") {
 				t.Fatal("collapsed explorer still shows quick navigation")
 			}
-			click("Toggle Repo Navigator (⌘2)")
+			click("Toggle Repo Navigator")
 			checkBounds("Filter branches and tags")
 		})
 	}
@@ -3228,6 +3228,11 @@ func TestExplorerBranchSyncMenus(t *testing.T) {
 
 func TestWorkspaceShortcutsAndPinnedWidths(t *testing.T) {
 	vm := sampleViewModel()
+	vm.Config = config.Default()
+	vm.Config.Shortcuts = map[string]string{
+		CmdToggleWorkspaceTree: "Alt+CmdOrCtrl+1",
+		CmdToggleRepoNav:       "Alt+CmdOrCtrl+2",
+	}
 	splits := NewSplitState()
 	splits.WorkspaceWidth.Set(380)
 	splits.RepoNavWidth.Set(320)
@@ -3253,10 +3258,10 @@ func TestWorkspaceShortcutsAndPinnedWidths(t *testing.T) {
 	if len(splitsAtMin) != 3 || splitsAtMin[0].Now != float64(960-theme.MainStageMinWidth-theme.RepoNavMinWidth-2) || splitsAtMin[1].Now != 170 || splitsAtMin[2].Now != 260 {
 		t.Fatalf("split widths at 960: %+v", splitsAtMin)
 	}
-	tester.Key(ui.Cmd, ui.Key1)
+	tester.Key(ui.Cmd|ui.Alt, ui.Key1)
 	assertVisible("Filter repositories", false)
 	assertVisible("Filter branches and tags", true)
-	tester.Key(ui.Cmd, ui.Key2)
+	tester.Key(ui.Cmd|ui.Alt, ui.Key2)
 	assertVisible("Filter branches and tags", false)
 	assertVisible("Filter files", true)
 	tester.Key(ui.Cmd, ui.KeyB)
@@ -3265,7 +3270,7 @@ func TestWorkspaceShortcutsAndPinnedWidths(t *testing.T) {
 	if !tester.Focused("Filter branches and tags") || !active {
 		t.Fatal("Cmd+B did not focus the mounted ref filter")
 	}
-	tester.Key(ui.Cmd, ui.Key1)
+	tester.Key(ui.Cmd|ui.Alt, ui.Key1)
 	assertVisible("Filter repositories", true)
 	if !tester.Focused("Filter branches and tags") {
 		t.Fatal("retoggling the workspace moved focus out of the ref filter")
@@ -3309,9 +3314,11 @@ func TestForkShortcuts(t *testing.T) {
 		BatchFetch: func(group string) { record("batch fetch:" + group)() }, BatchPullFF: func(group string) { record("batch pull:" + group)() },
 		Push: record("push"), RefreshSelected: record("refresh repo"), RefreshAll: record("refresh all"),
 		OpenActionDialog: func(d ActionDialog) { dialog = d; record(string(d.Kind))() },
-		Commit:           record("commit"), StageAll: record("stage"), UnstageAll: record("unstage"),
+		JumpToRef:        func(ref, hash string) { record("jump:" + ref)() },
+		Commit:           record("commit"), CommitAndPush: record("commit_and_push"),
+		StageAll: record("stage"), UnstageAll: record("unstage"),
 		ToggleSideBySide: record("diff"), OpenMR: record("MR"), OpenHealthModal: record("health"),
-		OpenExternal:     func(tool workspace.ExternalTool) { editor = tool; record("editor")() },
+		OpenExternal:     func(tool workspace.ExternalTool) { editor = tool; record("external:" + string(tool))() },
 		IncreaseFontSize: record("increase"), DecreaseFontSize: record("decrease"), ResetFontSizes: record("reset"),
 	}
 	splits := NewSplitState()
@@ -3320,9 +3327,9 @@ func TestForkShortcuts(t *testing.T) {
 		WorkspaceShortcuts(splits, snapshot.Get, act)
 		LiveRoot(snapshot, act, splits)
 	}, 960, 600)
-	tester.Key(ui.Cmd, ui.KeyK)
+	tester.Key(ui.Cmd, ui.KeyP)
 	if !splits.Col1Visible.Peek() || !tester.Focused("Filter repositories") {
-		t.Fatal("Cmd+K did not reopen the workspace and focus its search")
+		t.Fatal("Cmd+P did not reopen the workspace and focus its search")
 	}
 	tester.Type("F/K")
 	if field, ok := tester.AccessNamed("Filter repositories"); !ok || field.Value != "F/K" || len(called) != 0 {
@@ -3341,22 +3348,22 @@ func TestForkShortcuts(t *testing.T) {
 	if field, ok := tester.AccessNamed("Filter commit history"); !ok || field.Placeholder != "Message or SHA…" {
 		t.Fatalf("commit search field = %+v", field)
 	}
-	tester.Key(ui.Cmd|ui.Shift, ui.KeyL)
+	tester.Key(ui.Cmd, ui.Key1)
 	if snapshot.Peek().MiddleTab != TabChanges || !tester.HasText("Filter files") {
-		t.Fatal("Cmd+Shift+L did not switch to Local Changes")
+		t.Fatal("Cmd+1 did not switch to Local Changes")
 	}
-	tester.Key(ui.Cmd|ui.Shift, ui.KeyH)
+	tester.Key(ui.Cmd, ui.Key2)
 	if snapshot.Peek().MiddleTab != TabHistory || !tester.HasExactText("GRAPH") {
-		t.Fatal("Cmd+Shift+H did not switch to All Commits")
+		t.Fatal("Cmd+2 did not switch to All Commits")
 	}
-	for _, key := range []ui.Key{ui.KeyA, ui.KeyU, ui.KeyEnter} {
-		tester.Key(ui.Cmd|ui.Shift, key)
-	}
+	tester.Key(ui.Cmd|ui.Shift|ui.Alt, ui.KeyS)
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyU)
 	tester.Key(ui.Cmd, ui.KeyEnter)
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyEnter)
 	if len(called) != 0 {
 		t.Fatalf("local changes action ran from history: %v", called)
 	}
-	tester.Key(ui.Cmd|ui.Shift, ui.KeyL)
+	tester.Key(ui.Cmd, ui.Key1)
 	for _, tc := range []struct {
 		mods ui.Modifiers
 		key  ui.Key
@@ -3364,25 +3371,28 @@ func TestForkShortcuts(t *testing.T) {
 		base string
 	}{
 		{ui.Cmd | ui.Shift, ui.KeyF, "fetch", ""},
-		{ui.Cmd | ui.Shift, ui.KeyP, "pull", ""},
+		{ui.Cmd | ui.Shift, ui.KeyL, "pull", ""},
 		{ui.Cmd | ui.Shift | ui.Alt, ui.KeyF, "batch fetch:", ""},
-		{ui.Cmd | ui.Shift | ui.Alt, ui.KeyP, "batch pull:", ""},
-		{ui.Cmd, ui.KeyP, "push", ""},
-		{ui.Cmd | ui.Shift, ui.KeyS, string(ActionSaveStash), ""},
-		{ui.Cmd, ui.KeyN, string(ActionNewBranch), "HEAD"},
-		{ui.Cmd, ui.KeyT, string(ActionCreateTag), "HEAD"},
-		{ui.Cmd | ui.Shift, ui.KeyA, "stage", ""},
+		{ui.Cmd | ui.Shift | ui.Alt, ui.KeyL, "batch pull:", ""},
+		{ui.Cmd | ui.Shift, ui.KeyP, "push", ""},
+		{ui.Cmd | ui.Shift, ui.KeyH, string(ActionSaveStash), ""},
+		{ui.Cmd | ui.Shift, ui.KeyB, string(ActionNewBranch), "HEAD"},
+		{ui.Cmd | ui.Shift, ui.KeyG, string(ActionCreateTag), "HEAD"},
+		{ui.Cmd | ui.Shift | ui.Alt, ui.KeyS, "stage", ""},
 		{ui.Cmd | ui.Shift, ui.KeyU, "unstage", ""},
-		{ui.Cmd, ui.KeyR, "refresh all", ""},
-		{ui.Cmd | ui.Shift, ui.KeyR, "refresh repo", ""},
+		{ui.Cmd, ui.KeyR, "refresh repo", ""},
+		{ui.Cmd | ui.Shift, ui.KeyR, "refresh all", ""},
+		{ui.Cmd, ui.Key0, "jump:HEAD", ""},
 		{ui.Cmd, ui.KeyD, "diff", ""},
 		{ui.Cmd | ui.Shift, ui.KeyM, "MR", ""},
-		{ui.Cmd | ui.Shift, ui.KeyO, "editor", ""},
+		{ui.Cmd | ui.Shift, ui.KeyO, "external:" + string(workspace.ToolEditor), ""},
+		{ui.Cmd | ui.Ctrl, ui.KeyT, "external:" + string(workspace.ToolTerminal), ""},
+		{ui.Cmd | ui.Ctrl, ui.KeyO, "external:" + string(workspace.ToolFinder), ""},
 		{ui.Cmd | ui.Shift, ui.KeyE, "health", ""},
 		{ui.Cmd, ui.KeyEqual, "increase", ""},
 		{ui.Cmd | ui.Shift, ui.KeyEqual, "increase", ""},
 		{ui.Cmd, ui.KeyMinus, "decrease", ""},
-		{ui.Cmd, ui.Key0, "reset", ""},
+		{ui.Cmd | ui.Alt, ui.Key0, "reset", ""},
 	} {
 		called, dialog = nil, ActionDialog{}
 		tester.Key(tc.mods, tc.key)
@@ -3390,11 +3400,11 @@ func TestForkShortcuts(t *testing.T) {
 			t.Errorf("shortcut for %s = %v, dialog = %+v", tc.want, called, dialog)
 		}
 	}
-	if pull != model.PullRebase || editor != workspace.ToolEditor {
-		t.Fatalf("pull strategy = %v, editor = %v", pull, editor)
+	if pull != model.PullRebase || editor != workspace.ToolFinder {
+		t.Fatalf("pull strategy = %v, external tool = %v", pull, editor)
 	}
 	update(func(vm *ViewModel) { vm.PullStrategy = model.PullMerge })
-	tester.Key(ui.Cmd|ui.Shift, ui.KeyP)
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyL)
 	if pull != model.PullMerge {
 		t.Fatalf("configured pull shortcut used %q", pull)
 	}
@@ -3409,6 +3419,11 @@ func TestForkShortcuts(t *testing.T) {
 	tester.Key(ui.Cmd, ui.KeyEnter)
 	if !slices.Equal(called, []string{"commit"}) {
 		t.Fatalf("Cmd+Enter in subject = %v", called)
+	}
+	called = nil
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyEnter)
+	if !slices.Equal(called, []string{"commit_and_push"}) {
+		t.Fatalf("Shift+Cmd+Enter in subject = %v", called)
 	}
 	called = nil
 	v6Click(t, tester, "Commit description")
@@ -3522,15 +3537,13 @@ func TestSettingsSheetLayoutAndKeyboard(t *testing.T) {
 			if !open() || splits.settingsTab.Peek() != SettingsShortcuts {
 				t.Fatal("Cmd+/ did not open Settings to Shortcuts")
 			}
-			nav, _ := tester.Find("Navigation & Search")
-			git, _ := tester.Find("Git Sync & Staging")
-			if tc.ui < 16 && (nav.X >= git.X || nav.Y != git.Y) ||
-				tc.ui >= 16 && (nav.X != git.X || nav.Y >= git.Y) {
-				t.Fatalf("shortcut layout at %dpx: navigation=%+v git=%+v", tc.ui, nav, git)
-			}
-			tester.Scroll(ui.Point{X: b.X + b.W - 30, Y: b.Y + b.H/2}, 0, 1500)
-			assertVisible("⇧⌘G")
-			assertVisible("Settings…")
+			assertVisible("GLOBAL HOTKEY")
+			assertVisible("Show / Hide Grove")
+			assertVisible("⌥⌘G")
+			assertVisible("NAVIGATION & VIEW")
+			tester.Scroll(ui.Point{X: b.X + b.W - 30, Y: b.Y + b.H/2}, 0, 5000)
+			assertVisible("DIRECT ACTIONS")
+			assertVisible("Double-click")
 			tester.Key(ui.Cmd|ui.Shift, ui.KeyF)
 			if fetches != 0 {
 				t.Fatal("repository shortcut ran behind Settings")
@@ -3973,7 +3986,7 @@ func TestExplorerAndInspectorHoverAndNavigatorToggle(t *testing.T) {
 	}
 	tester.MoveTo(tab.Center())
 	assertPaintColor(t, tester, int(tab.X)-4, int(tab.Center().Y), p.BgElevated, "active inspector tab hovered")
-	if err := tester.Click("Toggle Repo Navigator (⌘2)"); err != nil {
+	if err := tester.Click("Toggle Repo Navigator"); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := tester.Find("Filter branches and tags"); ok {

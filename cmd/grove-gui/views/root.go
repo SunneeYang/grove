@@ -15,12 +15,14 @@ type SplitState struct {
 	WorkspaceWidth, RepoNavWidth               *ui.Signal[float32]
 	Col1Visible, Col2Visible                   *ui.Signal[bool]
 	focusTarget                                *ui.Signal[searchFocus]
+	ctx                                        *ui.Context
 	ChangesWidth                               *ui.Signal[float32]
 	ChangesUnstagedPct                         *ui.Signal[float32]
 	HistoryTopPct                              *ui.Signal[float32]
 	CommitFilesWidth                           *ui.Signal[float32]
 	settingsOpen                               *ui.Signal[bool]
 	settingsTab                                *ui.Signal[SettingsTab]
+	saveSettings                               func()
 	workspaceScroll, refsScroll, historyScroll listScroll
 	refQuery                                   *ui.Signal[string]
 	refSections                                *ui.Signal[map[string]bool]
@@ -156,7 +158,7 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 						} else {
 							right()
 						}
-						if focused.field == focusCommits || focused.field == focusRefs && visible[1] || focused.field == focusWorkspace && visible[0] {
+						if focused.field == focusCommits || focused.field == focusCommit || focused.field == focusRefs && visible[1] || focused.field == focusWorkspace && visible[0] {
 							splits.focusTarget.Set(searchFocus{focused.field, visible})
 						}
 					})
@@ -234,7 +236,7 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 						diffView()
 						ui.Show(func() bool { return read().SelectedWorktreePath != "" }, func() {
 							ui.Dynamic(func() { HairlineH(palette()) })
-							commitDock(read, palette, act)
+							commitDock(read, palette, act, splits, visible)
 						})
 					})
 				}).Limits(ui.SplitLimits{

@@ -34,7 +34,7 @@ func appearanceMatches(query string, group int, fields ...string) bool {
 	return settingMatches(query, append(fields, settingsAppearanceSearch[group][0], "Appearance")...)
 }
 
-func settingsSearchCount(tab SettingsTab, query string) int {
+func settingsSearchCount(read func() *ViewModel, tab SettingsTab, query string) int {
 	count := 0
 	add := func(match bool) {
 		if match {
@@ -49,11 +49,7 @@ func settingsSearchCount(tab SettingsTab, query string) int {
 			}
 		}
 	case SettingsShortcuts:
-		for _, section := range shortcutSections {
-			for _, row := range section.rows {
-				add(settingMatches(query, section.title, row.label, row.keys, "keyboard shortcuts"))
-			}
-		}
+		return settingsShortcutsSearchCount(read, query)
 	default:
 		for _, group := range settingsFieldGroups[tab] {
 			for _, field := range group.fields {
@@ -110,7 +106,7 @@ func settingsAppearance(read func() *ViewModel, palette settingsPalette, act Act
 	if appearanceMatches(query, 1, settingsAppearanceSearch[1][3]) {
 		typography = append(typography, func() {
 			settingsRow(palette, "Reset Typography", func() string { return "Restore default 12px UI and 12px code scale." }, func() {
-				settingsKeycap(palette, "⌘0")
+				settingsShortcutKeycap(read, palette, CmdResetFont)
 				actionButton(palette, "Reset to Default", func() ButtonVariant { return BtnSecondary },
 					func() bool { return act.ResetFontSizes == nil || palette().UISize == 12 && palette().MonoSize == 12 }, act.ResetFontSizes)
 			})
@@ -149,7 +145,10 @@ func settingsAppearance(read func() *ViewModel, palette settingsPalette, act Act
 	if appearanceMatches(query, 3, settingsAppearanceSearch[3][3]) {
 		workflow = append(workflow, func() {
 			settingsRow(palette, "Default Pull Mode", func() string {
-				return "Strategy for single-repo Pull and ⇧⌘P (batch Pull All stays FF-only)."
+				if d := ResolveShortcutsFor(read()).Display(CmdPull); d != "" {
+					return "Strategy for single-repo Pull and " + d + " (batch Pull All stays FF-only)."
+				}
+				return "Strategy for single-repo Pull (batch Pull All stays FF-only)."
 			}, func() {
 				modes := [...]model.PullStrategy{model.PullRebase, model.PullFFOnly, model.PullMerge}
 				segmentedControl(palette, []string{"Rebase", "FF Only", "Merge"}, func() int {
@@ -356,7 +355,7 @@ func settingsPreview(palette settingsPalette) {
 
 func settingsDiffLayout(read func() *ViewModel, palette settingsPalette, act Actions, label string) {
 	settingsRow(palette, label, func() string { return "Show diffs side-by-side or unified." }, func() {
-		settingsKeycap(palette, "⌘D")
+		settingsShortcutKeycap(read, palette, CmdToggleSideBySide)
 		segmentedControl(palette, []string{"Side-by-Side", "Unified"}, func() int {
 			if read().SideBySide {
 				return 0

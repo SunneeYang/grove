@@ -386,3 +386,65 @@ func TestExternalEditorsAndWhitespaceRoundTrip(t *testing.T) {
 		t.Fatal("cloning config aliases extra editors")
 	}
 }
+
+func TestShortcutsRoundTripAndClone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "grove.toml")
+
+	// Empty or nil shortcuts omit the [shortcuts] section.
+	for _, empty := range []map[string]string{nil, {}} {
+		cfg := Default()
+		cfg.Shortcuts = empty
+		if err := Save(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "[shortcuts]") {
+			t.Fatalf("empty shortcuts wrote [shortcuts] section:\n%s", raw)
+		}
+		loaded, err := Load(path)
+		if err != nil || len(loaded.Shortcuts) != 0 {
+			t.Fatalf("Load empty shortcuts = %+v, %v", loaded, err)
+		}
+	}
+
+	// Custom overrides and explicit "" unbinds round-trip cleanly.
+	cfg := Default()
+	cfg.Shortcuts = map[string]string{
+		"fetch":              "CmdOrCtrl+F",
+		"pull":               "",
+		"unknown_future_cmd": "Not+Valid",
+	}
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"[shortcuts]", `fetch = "CmdOrCtrl+F"`, `pull = ""`, `unknown_future_cmd = "Not+Valid"`} {
+		if !strings.Contains(string(raw), line) {
+			t.Errorf("saved config missing %q:\n%s", line, raw)
+		}
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load tolerant shortcuts failed: %v", err)
+	}
+	if !reflect.DeepEqual(loaded.Shortcuts, cfg.Shortcuts) {
+		t.Fatalf("loaded shortcuts = %#v, want %#v", loaded.Shortcuts, cfg.Shortcuts)
+	}
+
+	// Clone deep-copies Shortcuts so edits do not alias the source.
+	clone := loaded.Clone()
+	clone.Shortcuts["fetch"] = "Alt+CmdOrCtrl+F"
+	clone.Shortcuts["push"] = ""
+	if loaded.Shortcuts["fetch"] != "CmdOrCtrl+F" {
+		t.Fatalf("Clone aliased Shortcuts[fetch]: %q", loaded.Shortcuts["fetch"])
+	}
+	if _, exists := loaded.Shortcuts["push"]; exists {
+		t.Fatal("Clone aliased Shortcuts map insertion")
+	}
+}

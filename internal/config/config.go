@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -49,8 +50,9 @@ type Config struct {
 	UI               UIConfig       `toml:"ui"`
 	Diff             DiffConfig     `toml:"diff"`
 	Health           HealthConfig   `toml:"health"`
-	External         ExternalConfig `toml:"external"`
-	Groups           GroupsConfig   `toml:"groups"`
+	External         ExternalConfig    `toml:"external"`
+	Groups           GroupsConfig      `toml:"groups"`
+	Shortcuts        map[string]string `toml:"shortcuts,omitempty"`
 }
 
 type UIConfig struct {
@@ -167,6 +169,7 @@ func (c Config) Clone() Config {
 	c.Health.ProtectedRefPrefixes = slices.Clone(c.Health.ProtectedRefPrefixes)
 	c.Groups.Order = slices.Clone(c.Groups.Order)
 	c.Groups.HiddenRepos = slices.Clone(c.Groups.HiddenRepos)
+	c.Shortcuts = maps.Clone(c.Shortcuts)
 	return c
 }
 

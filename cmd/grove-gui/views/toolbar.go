@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	workspaceToggleLabel = "Toggle Workspace Tree (⌘1)"
-	repoNavToggleLabel   = "Toggle Repo Navigator (⌘2)"
+	workspaceToggleLabel = "Toggle Workspace Tree"
+	repoNavToggleLabel   = "Toggle Repo Navigator"
 )
 
 // appToolbar renders the full-width Fork-style unified macOS toolbar:
@@ -44,15 +44,16 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 		).Children(func() {
 			// Left zone: fixed rail toggles + primary Git sync actions.
 			ui.Row().Style(s.NoShrink(true), s.Gap(4), s.Align(s.Center)).Children(func() {
-				ui.DynamicOn(palette, func(p theme.Palette) {
-					railToggle(p, splits.Col1Visible, false, workspaceToggleLabel)
-					railToggle(p, splits.Col2Visible, true, repoNavToggleLabel)
+				ui.Dynamic(func() {
+					p, shortcuts := palette(), ResolveShortcutsFor(read())
+					railToggle(p, splits.Col1Visible, false, workspaceToggleLabel, shortcuts.TooltipWithShortcut(workspaceToggleLabel, CmdToggleWorkspaceTree))
+					railToggle(p, splits.Col2Visible, true, repoNavToggleLabel, shortcuts.TooltipWithShortcut(repoNavToggleLabel, CmdToggleRepoNav))
 					toolbarGroupSep(p)
 				})
 				ui.Dynamic(func() {
 					p, vm := palette(), *read()
 					padX := forkActionPadX(p, width())
-					toolbarSync(p, vm, act, padX)
+					toolbarSync(p, vm, ResolveShortcutsFor(&vm), act, padX)
 				})
 			})
 
@@ -63,19 +64,18 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 					toolbarStatusCapsule(p, vm, act, splits, width())
 				})
 			})
-
 			// Right zone: Open In + Settings.
 			ui.Row().Style(s.NoShrink(true), s.Gap(4), s.Align(s.Center)).Children(func() {
 				ui.Dynamic(func() {
 					p, vm := palette(), *read()
 					padX := forkActionPadX(p, width())
-					toolbarOpenIn(p, vm.externalApps(), vm.SelectedWorktreePath == "", act, func() {
+					toolbarOpenIn(p, vm.externalApps(), ResolveShortcutsFor(&vm), vm.SelectedWorktreePath == "", act, func() {
 						splits.openSettings(SettingsToolsDiff, act)
 					}, padX)
 				})
 				ui.Dynamic(func() {
 					p := palette()
-					toolbarSettingsButton(p, splits, act, forkActionPadX(p, width()))
+					toolbarSettingsButton(p, ResolveShortcutsFor(read()), splits, act, forkActionPadX(p, width()))
 				})
 			})
 		})
@@ -210,11 +210,11 @@ func toolbarChevron(p theme.Palette, label string, disabled bool) ui.Element {
 		Children(func() { icDown.at(max(10, p.ToolbarIconSize-5), fg) })
 }
 
-func railToggle(p theme.Palette, visible *ui.Signal[bool], second bool, label string) {
+func railToggle(p theme.Palette, visible *ui.Signal[bool], second bool, label, tooltip string) {
 	sz := max(28, min(36, p.SearchHeight+4))
 	iconW := float32(math.Round(float64(p.ToolbarIconSize * 1.08)))
 	iconH := float32(math.Round(float64(iconW * 0.82)))
-	button := ui.ButtonBase().Label(label).Tooltip(label).AccessSelected(visible.Get).
+	button := ui.ButtonBase().Label(label).Tooltip(tooltip).AccessSelected(visible.Get).
 		OnClick(func() { visible.Set(!visible.Get()) }).
 		Style(s.Width(sz), s.Height(sz), s.Radius(theme.RadiusMd), s.NoShrink(true),
 			s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed))).
@@ -258,7 +258,7 @@ func (vm ViewModel) gitGUILabel() string {
 	return cmp.Or(vm.externalApps().GitGUI, "Git GUI")
 }
 
-func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, disabled bool, act Actions, configure func(), padX float32) {
+func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, shortcuts ResolvedShortcuts, disabled bool, act Actions, configure func(), padX float32) {
 	editor, gitGUI, terminal := apps.Editor, apps.GitGUI, apps.Terminal
 	open := func(tool workspace.ExternalTool) func() {
 		return func() {
@@ -270,7 +270,7 @@ func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, disabled bool, a
 	forkActionButton(p, "Open In", icExternal, p.TextPrimary, "", s.Transparent, s.Transparent, disabled, nil, padX, func(fg s.Color) {
 		icDown.at(max(9, p.FontCaption-2), fg)
 	}).Label("Open In").
-		Tooltip(fmt.Sprintf("Open in %s… (⇧⌘O)", cmp.Or(editor, "editor"))).
+		Tooltip(shortcuts.TooltipWithShortcut(fmt.Sprintf("Open in %s…", cmp.Or(editor, "editor")), CmdOpenEditor)).
 		PopoverMenuButton(func(menu *ui.Menu) {
 			menu.Item(cmp.Or(editor, "Default editor")).Subtitle("Default editor").Disabled(editor == "").OnClick(open(workspace.ToolEditor))
 			seen := map[string]bool{strings.ToLower(editor): true}
@@ -311,7 +311,7 @@ func pullModeName(strategy model.PullStrategy) string {
 	}
 }
 
-func toolbarSync(p theme.Palette, vm ViewModel, act Actions, padX float32) {
+func toolbarSync(p theme.Palette, vm ViewModel, shortcuts ResolvedShortcuts, act Actions, padX float32) {
 	busy := toolbarBusy(&vm)
 	disabled := vm.SelectedWorktreePath == "" || busy
 
@@ -340,16 +340,20 @@ func toolbarSync(p theme.Palette, vm ViewModel, act Actions, padX float32) {
 	}
 	blocked := disabled || vm.OperationState.InProgress
 	defaultStrategy := vm.defaultPullStrategy()
+	pullDetail := pullModeName(defaultStrategy)
+	if d := shortcuts.Display(CmdPull); d != "" {
+		pullDetail += " · " + d
+	}
 
 	forkActionButton(p, "Fetch", icFetch, p.TextPrimary, "", s.Transparent, s.Transparent, disabled, act.FetchSelected, padX).
-		Label("Fetch").Tooltip("Fetch (⇧⌘F)")
+		Label("Fetch").Tooltip(shortcuts.TooltipWithShortcut("Fetch", CmdFetch))
 
 	ui.Row().Style(s.Align(s.Center), s.NoShrink(true)).Children(func() {
 		forkActionButton(p, "Pull", icPull, pullFg, pullBadge, p.Behind, p.BehindBg, blocked, func() {
 			if act.PullSelected != nil {
 				act.PullSelected(defaultStrategy)
 			}
-		}, padX).Style(s.Padding(0, 2, 0, padX)).Label(pullLabel).Tooltip(pullLabel + " (" + pullModeName(defaultStrategy) + " · ⇧⌘P)")
+		}, padX).Style(s.Padding(0, 2, 0, padX)).Label(pullLabel).Tooltip(pullLabel + " (" + pullDetail + ")")
 		toolbarChevron(p, "Pull options", disabled).PopoverMenuButton(func(m *ui.Menu) {
 			for _, item := range []struct {
 				strategy model.PullStrategy
@@ -374,11 +378,11 @@ func toolbarSync(p theme.Palette, vm ViewModel, act Actions, padX float32) {
 	})
 
 	forkActionButton(p, "Push", icPush, pushFg, pushBadge, p.Ahead, p.Ahead.Alpha(.15), blocked || (upstream && ahead == 0), act.Push, padX).
-		Label(pushLabel).Tooltip(pushLabel + " (⌘P)")
+		Label(pushLabel).Tooltip(shortcuts.TooltipWithShortcut(pushLabel, CmdPush))
 
 	forkActionButton(p, "Stash", icStash, p.TextPrimary, "", s.Transparent, s.Transparent, blocked || len(vm.Changes) == 0 || act.OpenActionDialog == nil, func() {
 		act.OpenActionDialog(ActionDialog{Kind: ActionSaveStash})
-	}, padX).Label("Stash").Tooltip("Stash Changes… (⇧⌘S)")
+	}, padX).Label("Stash").Tooltip(shortcuts.TooltipWithShortcut("Stash Changes…", CmdStashChanges))
 }
 
 func toolbarBusy(vm *ViewModel) bool {
@@ -504,12 +508,15 @@ func toolbarHealthAlert(p theme.Palette, vm ViewModel, act Actions, splits *Spli
 	var label, tooltip string
 	onClick := act.OpenHealthModal
 	if vm.SelectedRepo != nil {
+		shortcuts := ResolveShortcutsFor(&vm)
 		switch vm.SelectedRepo.HealthStatus {
 		case model.HealthWarn:
-			label, tooltip = "Repository health warning", "Health warning — inspect repository (⇧⌘E)"
+			label = "Repository health warning"
+			tooltip = shortcuts.TooltipWithShortcut("Health warning — inspect repository", CmdHealthInspection)
 		case model.HealthError:
 			color = p.HealthErr
-			label, tooltip = "Repository health error", "Health error — inspect repository (⇧⌘E)"
+			label = "Repository health error"
+			tooltip = shortcuts.TooltipWithShortcut("Health error — inspect repository", CmdHealthInspection)
 		default:
 			return
 		}
@@ -536,7 +543,7 @@ func toolbarHealthAlert(p theme.Palette, vm ViewModel, act Actions, splits *Spli
 		})
 }
 
-func toolbarSettingsButton(p theme.Palette, splits *SplitState, act Actions, padX float32) {
+func toolbarSettingsButton(p theme.Palette, shortcuts ResolvedShortcuts, splits *SplitState, act Actions, padX float32) {
 	btnH := p.ToolbarHeight - 8
 	iconSz := p.ToolbarIconSize
 	open := splits.settingsOpen.Get()
@@ -544,7 +551,7 @@ func toolbarSettingsButton(p theme.Palette, splits *SplitState, act Actions, pad
 	if open {
 		bg, iconFg, labelFg = p.Accent.Alpha(.14), p.Accent, p.Accent
 	}
-	ui.ButtonBase().Label("Settings").Tooltip("Settings… (⌘,)").AccessSelected(splits.settingsOpen.Get).
+	ui.ButtonBase().Label("Settings").Tooltip(shortcuts.TooltipWithShortcut("Settings…", CmdSettings)).AccessSelected(splits.settingsOpen.Get).
 		OnClick(func() { splits.toggleSettings(splits.settingsTab.Peek(), act) }).
 		Style(
 			s.Direction(s.Vertical), s.Height(btnH), s.Padding(0, padX), s.Gap(2),

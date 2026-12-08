@@ -81,7 +81,9 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 				sf := ui.SearchField(searchSig).
 					Placeholder("Filter repositories…").
 					OnChange(searchChanged)
-				sf.Label("Filter repositories").Tooltip("Filter repositories (⌘K)").FocusBind(splits.focusTarget, searchFocus{focusWorkspace, visible}).Style(
+				sf.Label("Filter repositories").Tooltip(func() string {
+					return ResolveShortcutsFor(read()).TooltipWithShortcut("Filter repositories", CmdSearchRepos)
+				}).FocusBind(splits.focusTarget, searchFocus{focusWorkspace, visible}).Style(
 					s.Width(s.Fill),
 					s.Height(func() s.Length { return s.Px(palette().SearchHeight + 2) }),
 					s.Padding(0, 26, 0, 28),
@@ -172,9 +174,10 @@ func workspaceToolbarActions(p theme.Palette, vm *ViewModel, act Actions, compac
 		}
 	}
 	iconSz := max(12, p.ToolbarIconSize-2)
-	const fetchLabel = "Fetch All Repositories (⌥⇧⌘F)"
-	const pullLabel = "Pull All Repositories FF-Only (⌥⇧⌘P)"
-	const refreshLabel = "Refresh All Repositories (⌘R)"
+	shortcuts := ResolveShortcutsFor(vm)
+	fetchLabel := shortcuts.TooltipWithShortcut("Fetch All Repositories", CmdFetchAll)
+	pullLabel := shortcuts.TooltipWithShortcut("Pull All Repositories FF-Only", CmdPullAll)
+	refreshLabel := shortcuts.TooltipWithShortcut("Refresh All Repositories", CmdRefreshAll)
 	if compact {
 		toolbarScaledIconButton(p, "Workspace sync actions", "Workspace sync actions", icFetch, btnSz, iconSz, false, nil).
 			PopoverMenuButton(func(menu *ui.Menu) {

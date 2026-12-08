@@ -20,7 +20,7 @@ var settingsSubtitles = [...]string{
 	"Manage scanned directories, discovery concurrency, worktrees, and repository groups.",
 	"Configure external editors, terminals, diff display preferences, and large-file safeguards.",
 	"Set repository size alerts, fsmonitor thresholds, and automated ref cleanup rules.",
-	"Quick reference for navigation, Git sync, branching, and view controls.",
+	"Fork-aligned defaults. Click a shortcut to record, or press Backspace to clear.",
 }
 
 func (sp *SplitState) openSettings(tab SettingsTab, act Actions) {
@@ -97,13 +97,40 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 	contentWidth := func() float32 { return width() - railWidth() - 2*canvasPadding() - 1 }
 	ui.DialogBase(splits.settingsOpen, func(backdrop, panel ui.Element) {
 		closeSheet := func() { splits.closeSettings(act) }
-		ui.Shortcut(ui.Cmd, ui.KeyComma, closeSheet)
-		ui.Shortcut(ui.Cmd, ui.KeySlash, func() { splits.toggleSettings(SettingsShortcuts, act) })
-		ui.Shortcut(ui.Cmd, ui.KeyEqual, func() { safeCall(act.IncreaseFontSize) })
-		ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyEqual, func() { safeCall(act.IncreaseFontSize) })
-		ui.Shortcut(ui.Cmd, ui.KeyMinus, func() { safeCall(act.DecreaseFontSize) })
-		ui.Shortcut(ui.Cmd, ui.Key0, func() { safeCall(act.ResetFontSizes) })
-		ui.Shortcut(ui.Cmd, ui.KeyD, func() { safeCall(act.ToggleSideBySide) })
+		recordingShortcut := ui.NewSignal(false)
+		ui.DynamicOn(func() string {
+			return ResolveShortcutsFor(read()).Signature()
+		}, func(string) {
+			// Anchor shortcuts to a live child node so DynamicOn's staging group isn't retired out from under them.
+			ui.Box().Style(s.Position(s.Absolute), s.Width(0), s.Height(0)).Children(func() {
+				resolved := ResolveShortcutsFor(ui.Untrack(read))
+				bind := func(id string, fn func()) {
+					if k := resolved.Binding(id); !k.IsZero() {
+						ui.Shortcut(k.Mods, k.Key, func() {
+							if !recordingShortcut.Peek() {
+								fn()
+							}
+						})
+					}
+				}
+				bind(CmdSettings, closeSheet)
+				bind(CmdKeyboardShortcuts, func() { splits.toggleSettings(SettingsShortcuts, act) })
+				bind(CmdIncreaseFont, func() { safeCall(act.IncreaseFontSize) })
+				shiftEqual := ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyEqual}
+				if resolved.Binding(CmdIncreaseFont) == (ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyEqual}) {
+					if _, taken := resolved.OwnerOf(shiftEqual, ""); !taken {
+						ui.Shortcut(shiftEqual.Mods, shiftEqual.Key, func() {
+							if !recordingShortcut.Peek() {
+								safeCall(act.IncreaseFontSize)
+							}
+						})
+					}
+				}
+				bind(CmdDecreaseFont, func() { safeCall(act.DecreaseFontSize) })
+				bind(CmdResetFont, func() { safeCall(act.ResetFontSizes) })
+				bind(CmdToggleSideBySide, func() { safeCall(act.ToggleSideBySide) })
+			})
+		})
 
 		backdrop.Style(s.Padding(24), s.Background(func() s.Color { return palette().Backdrop }))
 		query := ui.NewSignal("")
@@ -111,25 +138,31 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 			s.Width(func() s.Length { return s.Px(width()) }),
 			s.Height(func() s.Length { return s.Px(min(700, max(500, size.Get().Height-64))) })).
 			OnKey(func(key ui.KeyEvent) bool {
-				if key.Key == ui.KeyEscape && key.Mods == 0 && query.Peek() != "" {
+				if !recordingShortcut.Peek() && key.Key == ui.KeyEscape && key.Mods == 0 && query.Peek() != "" {
 					query.Set("")
 					return true
 				}
 				return false
 			})
 		drafts := newSettingsDrafts(read)
-		ui.Shortcut(ui.Cmd, ui.KeyS, func() {
+		saveCurrentTab := func() {
+			if recordingShortcut.Peek() {
+				return
+			}
 			tab := splits.settingsTab.Peek()
 			if tab >= SettingsWorkspace && tab <= SettingsHealth {
 				drafts.save(read, act, tab)
 			}
-		})
+		}
+		splits.saveSettings = saveCurrentTab
+		ui.OnCleanup(func() { splits.saveSettings = nil })
+		ui.Shortcut(ui.Cmd, ui.KeyS, saveCurrentTab)
 		ui.Watch(query.Get, func(value, _ string) {
-			if strings.TrimSpace(value) == "" || settingsSearchCount(splits.settingsTab.Peek(), value) > 0 {
+			if strings.TrimSpace(value) == "" || settingsSearchCount(read, splits.settingsTab.Peek(), value) > 0 {
 				return
 			}
 			for tab := SettingsAppearance; tab <= SettingsShortcuts; tab++ {
-				if settingsSearchCount(tab, value) > 0 {
+				if settingsSearchCount(read, tab, value) > 0 {
 					splits.setSettingsTab(tab, act)
 					return
 				}
@@ -167,7 +200,7 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 				s.Background(func() s.Color { return palette().BorderHairline }))
 			ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
 				ui.DynamicOn(splits.settingsTab.Get, func(tab SettingsTab) {
-					settingsHeader(read, palette, drafts, tab, canvasPadding, closeSheet)
+					settingsHeader(read, palette, act, drafts, tab, canvasPadding, closeSheet)
 					settingsHairline(palette)
 					ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 						ui.Column().Style(s.Width(s.Fill), s.AlignSelf(s.Center), s.MaxWidth(func() s.Length { return s.Px(720 + 2*canvasPadding()) }), s.Gap(24),
@@ -178,7 +211,7 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 								return s.Padding(24, 32, 28, 32)
 							})).Children(func() {
 							ui.DynamicOn(query.Get, func(value string) {
-								if strings.TrimSpace(value) != "" && settingsSearchCount(tab, value) == 0 {
+								if strings.TrimSpace(value) != "" && settingsSearchCount(read, tab, value) == 0 {
 									settingsCaption(palette, "No matching settings.")
 									return
 								}
@@ -186,7 +219,7 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 								case SettingsAppearance:
 									settingsAppearance(read, palette, act, value, contentWidth)
 								case SettingsShortcuts:
-									settingsShortcuts(palette, func() bool { return contentWidth() >= 540 && palette().UISize < 16 }, value)
+									settingsShortcuts(read, palette, act, recordingShortcut, value)
 								default:
 									settingsFields(read, palette, act, drafts, tab, closeSheet, value, contentWidth)
 								}
@@ -216,7 +249,7 @@ func settingsSheetStyle(palette settingsPalette) s.Attr {
 		}))
 }
 
-func settingsHeader(read func() *ViewModel, palette settingsPalette, drafts *settingsDrafts, tab SettingsTab, pad func() float32, close func()) {
+func settingsHeader(read func() *ViewModel, palette settingsPalette, act Actions, drafts *settingsDrafts, tab SettingsTab, pad func() float32, close func()) {
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.NoShrink(true),
 		palette.style(func(p theme.Palette) s.Attr {
 			return s.Of(s.Height(max(64, min(p.FontModalTitle*2+34, 76))), s.Padding(0, pad()))
@@ -237,10 +270,16 @@ func settingsHeader(read func() *ViewModel, palette settingsPalette, drafts *set
 				Badge(p, "• Rescan needed", p.Modified, p.Modified.Alpha(.12))
 			case drafts.dirty(cfg, tab):
 				Badge(p, "• Unsaved", p.Accent, p.AccentSubtle)
-			case tab == SettingsAppearance:
+			case tab == SettingsAppearance || tab == SettingsShortcuts:
 				Badge(p, "✓ Auto-saved", p.TextSecondary, p.BgControl)
 			}
 		})
+		if tab == SettingsShortcuts {
+			actionButton(palette, "Reset All", func() ButtonVariant { return BtnSecondary },
+				func() bool { return act.ResetAllShortcuts == nil || !ResolveShortcutsFor(read()).HasOverrides() },
+				func() { safeCall(act.ResetAllShortcuts) },
+			).Style(s.Height(28))
+		}
 		settingsCloseButton(palette, "Close Settings (Esc)", false, close).Style(s.Width(28), s.Height(28))
 	})
 }
@@ -267,7 +306,7 @@ func settingsRail(read func() *ViewModel, palette settingsPalette, act Actions, 
 			ui.Text("Settings").Style(s.Grow(1), s.FontWeight(s.Semibold), palette.style(func(p theme.Palette) s.Attr {
 				return s.Of(s.FontSize(min(p.FontModalTitle, 16)), s.TextColor(p.TextPrimary))
 			}))
-			settingsKeycap(palette, "⌘,")
+			settingsShortcutKeycap(read, palette, CmdSettings)
 		})
 		ui.Box().Style(s.Width(s.Fill)).Children(func() {
 			entry := ui.TextInput(query).Placeholder("Filter settings…")
@@ -278,15 +317,11 @@ func settingsRail(read func() *ViewModel, palette settingsPalette, act Actions, 
 			})
 		})
 		for tab := SettingsAppearance; tab <= SettingsShortcuts; tab++ {
-			if tab == SettingsAppearance || tab == SettingsShortcuts {
-				title := "PREFERENCES"
-				if tab == SettingsShortcuts {
-					title = "REFERENCE"
-				}
-				settingsCaption(palette, title).Style(s.Margin(12, 0, 3, 5), s.FontSize(10), s.FontWeight(s.Semibold), s.LetterSpacing(.8))
+			if tab == SettingsAppearance {
+				settingsCaption(palette, "PREFERENCES").Style(s.Margin(12, 0, 3, 5), s.FontSize(10), s.FontWeight(s.Semibold), s.LetterSpacing(.8))
 			}
 			active := func() bool { return splits.settingsTab.Get() == tab }
-			hits := func() int { return settingsSearchCount(tab, query.Get()) }
+			hits := func() int { return settingsSearchCount(read, tab, query.Get()) }
 			ui.ButtonBase().Label(settingsTitles[tab]).AccessSelected(active).OnClick(func() { splits.setSettingsTab(tab, act) }).
 				Style(s.Width(s.Fill), s.Padding(0, 7), s.Gap(6), s.Radius(theme.RadiusMd), s.Align(s.Center), s.Justify(s.Start),
 					s.Cursor(s.CursorPointer), palette.style(func(p theme.Palette) s.Attr {
@@ -334,7 +369,11 @@ func settingsRail(read func() *ViewModel, palette settingsPalette, act Actions, 
 					if count > 0 {
 						settingsUnit(palette, func() string { return strconv.Itoa(count) }).Style(s.FontSize(10), s.Padding(1, 4))
 					} else if count < 0 && tab == SettingsShortcuts {
-						settingsCaption(palette, "⌘/").Style(s.FontSize(10), s.NoShrink(true))
+						ui.DynamicOn(func() string { return ResolveShortcutsFor(read()).Display(CmdKeyboardShortcuts) }, func(keys string) {
+							if keys != "" {
+								settingsCaption(palette, keys).Style(s.FontSize(10), s.NoShrink(true))
+							}
+						})
 					}
 				})
 			})
@@ -481,6 +520,14 @@ func settingsKeycap(palette settingsPalette, keys string) {
 		}))
 }
 
+func settingsShortcutKeycap(read func() *ViewModel, palette settingsPalette, id string) {
+	ui.DynamicOn(func() string { return ResolveShortcutsFor(read()).Display(id) }, func(keys string) {
+		if keys != "" {
+			settingsKeycap(palette, keys)
+		}
+	})
+}
+
 func settingsUnit[T ui.StringValue](palette settingsPalette, label T) ui.Element {
 	return settingsCaption(palette, label).Style(s.NoShrink(true), s.SingleLine(true), s.Font(theme.FontMono),
 		s.FontSize(11), s.Padding(3, 7), s.Radius(theme.RadiusSm), s.BorderWidth(1),
@@ -520,92 +567,4 @@ func settingsDisplayPath(path string) string {
 		}
 	}
 	return path
-}
-
-type shortcutRow struct{ label, keys string }
-
-type shortcutSection struct {
-	title string
-	rows  []shortcutRow
-}
-
-var shortcutSections = []shortcutSection{
-	{"Navigation & Search", []shortcutRow{
-		{"Toggle Workspace Tree", "⌘1"},
-		{"Toggle Repo Navigator", "⌘2"},
-		{"Local Changes", "⇧⌘L"},
-		{"All Commits", "⇧⌘H"},
-		{"Search repositories", "⌘K"},
-		{"Filter branches and tags", "⌘B"},
-		{"Search commit message or SHA", "⌘F"},
-		{"Close sheet, popover, or Compare", "Esc"},
-	}},
-	{"Git Sync & Staging", []shortcutRow{
-		{"Fetch", "⇧⌘F"},
-		{"Pull (default mode)", "⇧⌘P"},
-		{"Fetch All Repositories", "⌥⇧⌘F"},
-		{"Pull All Repositories (FF)", "⌥⇧⌘P"},
-		{"Push", "⌘P"},
-		{"Stash Changes…", "⇧⌘S"},
-		{"Commit or amend", "⌘↩"},
-		{"Stage All", "⇧⌘A"},
-		{"Unstage All", "⇧⌘U"},
-		{"Discard file / delete selected branch, tag, stash, or worktree (with confirmation)", "⌫ / Del"},
-		{"Refresh All", "⌘R"},
-		{"Refresh Repository", "⇧⌘R"},
-	}},
-	{"Branches, Tags & Direct Actions", []shortcutRow{
-		{"New Branch…", "⌘N"},
-		{"Create Tag…", "⌘T"},
-		{"Check out a branch or commit", "Double-click"},
-		{"Compare", "⇧ + Click"},
-		{"Branch → branch to merge or rebase", "Drag"},
-	}},
-	{"Diff, Tools & Display", []shortcutRow{
-		{"Toggle side-by-side diff", "⌘D"},
-		{"Create MR / PR", "⇧⌘M"},
-		{"Open in Editor", "⇧⌘O"},
-		{"Health Inspection", "⇧⌘E"},
-		{"Increase font size", "⌘="},
-		{"Decrease font size", "⌘−"},
-		{"Reset font size", "⌘0"},
-		{"Settings…", "⌘,"},
-		{"Keyboard Shortcuts", "⌘/"},
-		{"Show or hide Grove globally", "⇧⌘G"},
-	}},
-}
-
-func settingsShortcuts(palette settingsPalette, twoColumns func() bool, query string) {
-	var cards []func()
-	for _, section := range shortcutSections {
-		var rows []shortcutRow
-		for _, row := range section.rows {
-			if settingMatches(query, section.title, row.label, row.keys, "keyboard shortcuts") {
-				rows = append(rows, row)
-			}
-		}
-		if len(rows) > 0 {
-			cards = append(cards, func() { shortcutGroup(palette, shortcutSection{section.title, rows}) })
-		}
-	}
-	for i := 0; i < len(cards); i += 2 {
-		settingsTwoColumns(palette, twoColumns, false, cards[i:min(i+2, len(cards))]...)
-	}
-}
-
-func shortcutGroup(palette settingsPalette, section shortcutSection) {
-	ui.Column().Style(settingsCardStyle(palette), s.Padding(14, 16), s.MinWidth(0), s.Gap(6)).Children(func() {
-		ui.Text(section.title).Style(s.FontWeight(s.Semibold), s.Padding(0, 0, 6), s.FontSize(12),
-			s.TextColor(func() s.Color { return palette().TextPrimary }))
-		settingsHairline(palette)
-		for _, row := range section.rows {
-			ui.Row().Style(s.Width(s.Fill), s.MinHeight(28), s.Padding(4, 6), s.Gap(8), s.Align(s.Center),
-				s.Radius(theme.RadiusSm), palette.style(func(p theme.Palette) s.Attr { return s.Hover(s.Background(p.BgHover)) })).Children(func() {
-				ui.Text(row.label).Style(s.Grow(1), s.MinWidth(0), palette.style(func(p theme.Palette) s.Attr {
-					return s.Of(s.FontSize(p.FontBodySm), s.TextColor(p.TextSecondary))
-				}))
-				settingsKeycap(palette, row.keys)
-			})
-		}
-	})
 }

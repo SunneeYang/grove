@@ -8,9 +8,11 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 
 	"grove/cmd/grove-gui/views"
 	"grove/internal/config"
+	"grove/internal/core/model"
 )
 
 func TestTrayIcon(t *testing.T) {
@@ -86,9 +88,9 @@ func TestGroveMenu(t *testing.T) {
 		label string
 		items string
 	}{
-		{1, "File", "Refresh All Repositories|Refresh Repository|—|New Worktree…|—|Open in Editor|Open in External Git GUI|Open in Terminal|Reveal in Finder|—|Close Window"},
-		{3, "View", "Local Changes|All Commits|—|Toggle Workspace Tree|Toggle Repo Navigator|—|Toggle Side-by-Side Diff|Toggle File Tree / Flat|—|Search Commits / SHA|Search Repositories|Filter Branches|—|Increase Font Size|Decrease Font Size|Reset Font Size"},
-		{4, "Repository", "Fetch|Pull|Push|—|Fetch All Repositories|Pull All Repositories (FF)|—|Stash Changes…|Stage All|Unstage All|Commit|—|Create MR / PR|—|Git LFS…|Health Inspection…"},
+		{1, "File", "Refresh Repository|Refresh All Repositories|—|New Worktree…|—|Open in Editor|Open in External Git GUI|Open in Terminal|Reveal in Finder|—|Close Window"},
+		{3, "View", "Local Changes|All Commits|Show HEAD|—|Toggle Workspace Tree|Toggle Repo Navigator|—|Toggle Side-by-Side Diff|Toggle File Tree / Flat|—|Search Commits / SHA|Search Repositories|Filter Branches|—|Increase Font Size|Decrease Font Size|Reset Font Size"},
+		{4, "Repository", "Fetch|Pull|Push|—|Fetch All Repositories|Pull All Repositories (FF)|—|Stash Changes…|Commit Message|Stage / Unstage Selected File|Stage All|Unstage All|Discard Selected File|Commit|Commit & Push|—|Create MR / PR|—|Git LFS…|Health Inspection…"},
 		{5, "Branch", "New Branch…|Create Tag…|—|Push All Tags"},
 		{7, "Help", "Keyboard Shortcuts"},
 	} {
@@ -112,14 +114,53 @@ func TestGroveMenu(t *testing.T) {
 		}
 	}
 	for key, label := range map[string]string{
-		"CmdOrCtrl+F": "Search Commits / SHA", "CmdOrCtrl+K": "Search Repositories",
-		"CmdOrCtrl+Enter": "Commit", "Shift+CmdOrCtrl+A": "Stage All", "Shift+CmdOrCtrl+U": "Unstage All",
-		"CmdOrCtrl+R": "Refresh All Repositories", "Shift+CmdOrCtrl+R": "Refresh Repository",
-		"CmdOrCtrl+/": "Keyboard Shortcuts", "Shift+CmdOrCtrl+F": "Fetch",
-		"Alt+Shift+CmdOrCtrl+F": "Fetch All Repositories", "Alt+Shift+CmdOrCtrl+P": "Pull All Repositories (FF)",
+		"CmdOrCtrl+1":             "Local Changes",
+		"CmdOrCtrl+2":             "All Commits",
+		"CmdOrCtrl+0":             "Show HEAD",
+		"CmdOrCtrl+R":             "Refresh Repository",
+		"Shift+CmdOrCtrl+R":       "Refresh All Repositories",
+		"CmdOrCtrl+P":             "Search Repositories",
+		"CmdOrCtrl+B":             "Filter Branches",
+		"CmdOrCtrl+F":             "Search Commits / SHA",
+		"CmdOrCtrl+D":             "Toggle Side-by-Side Diff",
+		"CmdOrCtrl+=":             "Increase Font Size",
+		"CmdOrCtrl+-":             "Decrease Font Size",
+		"Alt+CmdOrCtrl+0":         "Reset Font Size",
+		"Shift+CmdOrCtrl+F":       "Fetch",
+		"Alt+Shift+CmdOrCtrl+F":   "Fetch All Repositories",
+		"Shift+CmdOrCtrl+L":       "Pull",
+		"Alt+Shift+CmdOrCtrl+L":   "Pull All Repositories (FF)",
+		"Shift+CmdOrCtrl+P":       "Push",
+		"Shift+CmdOrCtrl+H":       "Stash Changes…",
+		"Shift+CmdOrCtrl+B":       "New Branch…",
+		"Shift+CmdOrCtrl+G":       "Create Tag…",
+		"Shift+CmdOrCtrl+M":       "Create MR / PR",
+		"Shift+CmdOrCtrl+E":       "Health Inspection…",
+		"Shift+CmdOrCtrl+O":       "Open in Editor",
+		"Ctrl+CmdOrCtrl+O":        "Reveal in Finder",
+		"Ctrl+CmdOrCtrl+T":        "Open in Terminal",
+		"CmdOrCtrl+S":             "Stage / Unstage Selected File",
+		"Alt+Shift+CmdOrCtrl+S":   "Stage All",
+		"Shift+CmdOrCtrl+U":       "Unstage All",
+		"Shift+CmdOrCtrl+D":       "Discard Selected File",
+		"CmdOrCtrl+Enter":         "Commit",
+		"Shift+CmdOrCtrl+Enter":   "Commit & Push",
+		"Shift+CmdOrCtrl+C":       "Commit Message",
+		"CmdOrCtrl+/":             "Keyboard Shortcuts",
 	} {
 		if seen[key] != label {
 			t.Errorf("native shortcut %q = %q, want %q", key, seen[key], label)
+		}
+	}
+	viewAccel := make(map[string]string)
+	for _, item := range menus[3].Submenu {
+		if item.Type != mygo.MenuItemSeparator {
+			viewAccel[item.Label] = item.Accelerator
+		}
+	}
+	for _, unbound := range []string{"Toggle Workspace Tree", "Toggle Repo Navigator", "Toggle File Tree / Flat"} {
+		if acc, ok := viewAccel[unbound]; !ok || acc != "" {
+			t.Errorf("View menu item %q = (%q, present=%t), want present with empty accelerator", unbound, acc, ok)
 		}
 	}
 	app := menus[0].Submenu
@@ -128,10 +169,29 @@ func TestGroveMenu(t *testing.T) {
 		app[6].Role != mygo.RoleHide || app[7].Role != mygo.RoleHideOthers || app[8].Role != mygo.RoleUnhide || app[10].Role != mygo.RoleQuit {
 		t.Fatalf("unexpected Grove menu items: %s", menuLabels(app))
 	}
+	if prior := seen[app[2].Accelerator]; prior != "" {
+		t.Errorf("App Settings shortcut %q duplicates %q", app[2].Accelerator, prior)
+	}
 	fetch := menus[4].Submenu[0]
 	fetch.Click(fetch, &mygo.Window{})
 	if fetched != 1 {
 		t.Fatalf("native Fetch called its action %d times", fetched)
+	}
+
+	// Custom overrides and explicit unbinds flow directly into native menu accelerators.
+	cfg := config.Default()
+	cfg.Shortcuts = map[string]string{
+		views.CmdToggleWorkspaceTree: "Alt+CmdOrCtrl+1",
+		views.CmdFetch:               "",
+	}
+	customMenus := groveMenu(views.WorkspaceCommands(views.NewSplitState(), func() *views.ViewModel {
+		return &views.ViewModel{Config: cfg}
+	}, views.Actions{})).Items()
+	if got := customMenus[3].Submenu[4].Accelerator; customMenus[3].Submenu[4].Label != "Toggle Workspace Tree" || got != "Alt+CmdOrCtrl+1" {
+		t.Errorf("custom Toggle Workspace Tree = (%q, %q)", customMenus[3].Submenu[4].Label, got)
+	}
+	if got := customMenus[4].Submenu[0].Accelerator; customMenus[4].Submenu[0].Label != "Fetch" || got != "" {
+		t.Errorf("unbound Fetch = (%q, %q)", customMenus[4].Submenu[0].Label, got)
 	}
 }
 
@@ -170,7 +230,7 @@ func TestGroveTrayMenu(t *testing.T) {
 		if title := groveTrayTitle(tc.dirty); !items[1].Disabled || title != tc.title {
 			t.Errorf("tray summary disabled=%t, title=%q, want %q", items[1].Disabled, title, tc.title)
 		}
-		keys := []string{"Shift+CmdOrCtrl+G", "Alt+Shift+CmdOrCtrl+F", "Alt+Shift+CmdOrCtrl+P", "CmdOrCtrl+R", "CmdOrCtrl+,", "CmdOrCtrl+Q"}
+		keys := []string{"Alt+CmdOrCtrl+G", "Alt+Shift+CmdOrCtrl+F", "Alt+Shift+CmdOrCtrl+L", "Shift+CmdOrCtrl+R", "CmdOrCtrl+,", "CmdOrCtrl+Q"}
 		for i, index := range []int{0, 3, 4, 5, 7, 8} {
 			item := items[index]
 			if item.Click == nil || item.Accelerator != keys[i] {
@@ -180,6 +240,22 @@ func TestGroveTrayMenu(t *testing.T) {
 		}
 		if got := strings.Join(calls, " "); got != "open fetch: pull: refresh settings quit" {
 			t.Errorf("tray actions = %q", got)
+		}
+	}
+
+	// Custom overrides and explicit unbinds propagate to the tray menu while Quit stays fixed.
+	resolved := views.ResolveShortcuts(map[string]string{
+		views.CmdGlobalToggleWindow: "Ctrl+Alt+G",
+		views.CmdFetchAll:           "",
+		views.CmdPullAll:            "Alt+CmdOrCtrl+L",
+		views.CmdRefreshAll:         "F5",
+		views.CmdSettings:           "",
+	})
+	custom := groveTrayMenu(2, 1, nil, nil, nil, views.Actions{}, resolved).Items()
+	wantCustom := []string{"Ctrl+Alt+G", "", "Alt+CmdOrCtrl+L", "F5", "", "CmdOrCtrl+Q"}
+	for i, index := range []int{0, 3, 4, 5, 7, 8} {
+		if got := custom[index].Accelerator; got != wantCustom[i] {
+			t.Errorf("custom tray item %q shortcut = %q, want %q", custom[index].Label, got, wantCustom[i])
 		}
 	}
 }
@@ -193,4 +269,94 @@ func menuLabels(items []*mygo.MenuItem) string {
 		}
 	}
 	return strings.Join(labels, "|")
+}
+
+func findMenuItemByAccel(items []*mygo.MenuItem, accel string) *mygo.MenuItem {
+	for _, item := range items {
+		if item.Accelerator == accel {
+			return item
+		}
+		if found := findMenuItemByAccel(item.Submenu, accel); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func TestGroveMenuCmdSSavesSettingsWhenOpen(t *testing.T) {
+	cfg := config.Default()
+	cfg.Roots = []string{"/tmp/workspace"}
+	vm := views.ViewModel{
+		Config:               cfg,
+		MiddleTab:            views.TabChanges,
+		SelectedWorktreePath: "/tmp/workspace/app",
+		SelectedFilePath:     "main.go",
+		SelectedFileStaged:   false,
+		Changes:              []model.FileChange{{Path: "main.go", Status: "M", Staged: false}},
+		SettingsOpen:         true,
+		SettingsTab:          views.SettingsToolsDiff,
+	}
+	snapshot := ui.NewSignal(&vm)
+	var (
+		savedCount int
+		savedTab   views.SettingsTab
+		savedLines int
+		staged     int
+		fetched    int
+	)
+	act := views.Actions{
+		SaveConfig: func(next config.Config, tab views.SettingsTab, _ bool) error {
+			savedCount++
+			savedTab = tab
+			savedLines = next.Diff.MaxFileLines
+			return nil
+		},
+		StageFile:     func(string) { staged++ },
+		FetchSelected: func() { fetched++ },
+	}
+	splits := views.NewSplitState()
+	tester := ui.NewTester(func() {
+		views.LiveRoot(snapshot, act, splits)
+	}, 1100, 760)
+	tester.Frame()
+
+	// Edit a field on Tools & Diff so the draft is dirty.
+	if err := tester.Click("Large Diff Line Limit"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Key(ui.Cmd, ui.KeyA)
+	tester.Type("4321")
+	tester.Frame()
+
+	// Native menu CmdOrCtrl+S (default Stage / Unstage Selected File) must save Settings instead of staging.
+	menu := groveMenu(views.WorkspaceCommands(splits, snapshot.Get, act))
+	cmdS := findMenuItemByAccel(menu.Items(), "CmdOrCtrl+S")
+	if cmdS == nil || cmdS.Label != "Stage / Unstage Selected File" {
+		t.Fatalf("default CmdOrCtrl+S menu item = %+v", cmdS)
+	}
+	cmdS.Click(cmdS, &mygo.Window{})
+	if savedCount != 1 || savedTab != views.SettingsToolsDiff || savedLines != 4321 || staged != 0 {
+		t.Fatalf("Cmd+S menu click with Settings open: saved=%d tab=%v lines=%d staged=%d", savedCount, savedTab, savedLines, staged)
+	}
+
+	// Rebinding CmdOrCtrl+S to another command (Fetch) must still save Settings instead of running Fetch.
+	rebound := *snapshot.Peek()
+	reboundCfg := rebound.Config.Clone()
+	reboundCfg.Shortcuts = map[string]string{
+		views.CmdStageToggleFile: "",
+		views.CmdFetch:           "CmdOrCtrl+S",
+	}
+	rebound.Config = &reboundCfg
+	snapshot.Set(&rebound)
+	tester.Frame()
+
+	reboundMenu := groveMenu(views.WorkspaceCommands(splits, snapshot.Get, act))
+	fetchCmdS := findMenuItemByAccel(reboundMenu.Items(), "CmdOrCtrl+S")
+	if fetchCmdS == nil || fetchCmdS.Label != "Fetch" {
+		t.Fatalf("rebound CmdOrCtrl+S menu item = %+v", fetchCmdS)
+	}
+	fetchCmdS.Click(fetchCmdS, &mygo.Window{})
+	if savedCount != 2 || fetched != 0 {
+		t.Fatalf("rebound Cmd+S menu click with Settings open: saved=%d fetched=%d", savedCount, fetched)
+	}
 }

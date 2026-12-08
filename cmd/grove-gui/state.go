@@ -135,6 +135,17 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service,
 		},
 	}
 	c.publishConfigLocked(&initialConfig)
+	if resolved := views.ResolveShortcuts(initialConfig.Shortcuts); len(resolved.Warnings) > 0 {
+		text := "Some custom shortcuts were invalid and fell back to defaults."
+		if len(resolved.Warnings) == 1 {
+			text = "A custom shortcut was invalid and fell back to default."
+		}
+		c.setToastLocked(views.ToastMessage{
+			Kind:   views.ToastWarn,
+			Text:   text,
+			Detail: strings.Join(resolved.Warnings, "\n"),
+		})
+	}
 	c.services.Store(&settingsServices{
 		workspace: ws, external: ws, worktree: wt, diff: diffs, history: hist, health: h, stash: stashes,
 		scanConcurrency: cfg.ScanConcurrency,
@@ -595,9 +606,10 @@ func (c *Controller) Actions() views.Actions {
 				c.vm.CommitMessage = composeCommitMessage(c.vm.CommitSubject, description)
 			})
 		},
-		SetAmend: func(amend bool) { c.change(func() { c.vm.Amend = amend }) },
-		Commit:   c.commit,
-		Push:     c.push,
+		SetAmend:      func(amend bool) { c.change(func() { c.vm.Amend = amend }) },
+		Commit:        c.commit,
+		CommitAndPush: c.commitAndPush,
+		Push:          c.push,
 		OpenMR:   c.OpenMR,
 
 		SetCommitSearch:     c.setCommitSearch,
@@ -657,6 +669,9 @@ func (c *Controller) Actions() views.Actions {
 		SetSettingsTab:         c.SetSettingsTab,
 		SetAppearance:          c.SetAppearance,
 		SaveConfig:             c.SaveConfig,
+		SetShortcut:            c.setShortcut,
+		ResetShortcut:          c.resetShortcut,
+		ResetAllShortcuts:      c.resetAllShortcuts,
 		CompleteOnboarding:     c.completeOnboarding,
 		FetchSelected:          func() { c.fetchRepo("") },
 		PullSelected:           func(strategy model.PullStrategy) { c.pullRepo("", strategy) },
@@ -1665,7 +1680,37 @@ func (c *Controller) setCommitDraftLocked(subject, description string) {
 	c.vm.InputEdits.CommitSubject, c.vm.InputEdits.CommitDescription, c.vm.InputEdits.CommitMessage = edit, edit, edit
 }
 
+const globalHotkeyErrorToastText = "Global hotkey could not be registered."
+
+func (c *Controller) SetGlobalHotkeyError(message string) {
+	c.update(func() bool {
+		hasToast := c.vm.Toast != nil && c.vm.Toast.Text == globalHotkeyErrorToastText
+		if c.vm.GlobalHotkeyError == message && message == "" && !hasToast {
+			return false
+		}
+		c.vm.GlobalHotkeyError = message
+		if message != "" {
+			c.setToastLocked(views.ToastMessage{
+				Kind:   views.ToastWarn,
+				Text:   globalHotkeyErrorToastText,
+				Detail: message,
+			})
+		} else if hasToast {
+			c.dismissToastLocked()
+		}
+		return true
+	})
+}
+
 func (c *Controller) commit() {
+	c.commitWithPush(false)
+}
+
+func (c *Controller) commitAndPush() {
+	c.commitWithPush(true)
+}
+
+func (c *Controller) commitWithPush(pushAfter bool) {
 	c.update(func() bool {
 		if !c.vm.CanCommit() {
 			return false
@@ -1685,6 +1730,9 @@ func (c *Controller) commit() {
 					c.setCommitDraftLocked("", "")
 					c.vm.Amend = false
 				}
+				if pushAfter && c.vm.SelectedWorktreePath == target && c.pushLocked() {
+					return
+				}
 				c.toastLocked(views.ToastSuccess, "Commit created.")
 			}
 		})
@@ -1693,23 +1741,25 @@ func (c *Controller) commit() {
 }
 
 func (c *Controller) push() {
-	c.update(func() bool {
-		if !c.canWriteLocked() {
-			return false
+	c.update(c.pushLocked)
+}
+
+func (c *Controller) pushLocked() bool {
+	if !c.canWriteLocked() {
+		return false
+	}
+	target := c.vm.SelectedWorktreePath
+	c.vm.Pushing, c.vm.SyncRunning = true, true
+	c.writeLocked(target, "Pushing…", func(ctx context.Context) error {
+		_, err := c.services.Load().diff.Push(ctx, target, diff.PushOptions{})
+		return err
+	}, func(err error) {
+		c.vm.Pushing, c.vm.SyncRunning = false, false
+		if err == nil {
+			c.toastLocked(views.ToastSuccess, "Branch pushed.")
 		}
-		target := c.vm.SelectedWorktreePath
-		c.vm.Pushing, c.vm.SyncRunning = true, true
-		c.writeLocked(target, "Pushing…", func(ctx context.Context) error {
-			_, err := c.services.Load().diff.Push(ctx, target, diff.PushOptions{})
-			return err
-		}, func(err error) {
-			c.vm.Pushing, c.vm.SyncRunning = false, false
-			if err == nil {
-				c.toastLocked(views.ToastSuccess, "Branch pushed.")
-			}
-		})
-		return true
 	})
+	return true
 }
 
 func (c *Controller) OpenMR() {

@@ -2,8 +2,11 @@ package main
 
 import (
 	"errors"
+	"maps"
 	"slices"
 	"time"
+
+	"github.com/egoist/mygo/ui"
 
 	"grove/cmd/grove-gui/views"
 	"grove/internal/config"
@@ -228,6 +231,87 @@ func (c *Controller) flushSettingsLocked() {
 	}
 }
 
+func (c *Controller) setShortcut(id, portableAccel string) {
+	def, ok := views.ShortcutDef(id)
+	if !ok {
+		return
+	}
+	canonical, valid := views.CanonicalShortcut(portableAccel)
+	if !valid {
+		return
+	}
+	var key ui.KeyShortcut
+	if canonical != "" {
+		var err error
+		if key, err = ui.ParseKeyShortcut(canonical); err != nil {
+			return
+		}
+		if _, reserved := views.IsReservedShortcut(key); reserved {
+			return
+		}
+	}
+	c.update(func() bool {
+		if !key.IsZero() {
+			if _, taken := views.ResolveShortcuts(c.vm.Config.Shortcuts).OwnerOf(key, id); taken {
+				return false
+			}
+		}
+		next := c.vm.Config.Clone()
+		if canonical == def.Default {
+			if _, exists := next.Shortcuts[id]; !exists {
+				return false
+			}
+			delete(next.Shortcuts, id)
+		} else {
+			if cur, exists := next.Shortcuts[id]; exists && cur == canonical {
+				return false
+			}
+			if next.Shortcuts == nil {
+				next.Shortcuts = make(map[string]string)
+			}
+			next.Shortcuts[id] = canonical
+		}
+		if len(next.Shortcuts) == 0 {
+			next.Shortcuts = nil
+		}
+		c.publishConfigLocked(&next)
+		c.queueConfigSaveLocked()
+		return true
+	})
+}
+
+func (c *Controller) resetShortcut(id string) {
+	if _, ok := views.ShortcutDef(id); !ok {
+		return
+	}
+	c.update(func() bool {
+		if _, exists := c.vm.Config.Shortcuts[id]; !exists {
+			return false
+		}
+		next := c.vm.Config.Clone()
+		delete(next.Shortcuts, id)
+		if len(next.Shortcuts) == 0 {
+			next.Shortcuts = nil
+		}
+		c.publishConfigLocked(&next)
+		c.queueConfigSaveLocked()
+		return true
+	})
+}
+
+func (c *Controller) resetAllShortcuts() {
+	c.update(func() bool {
+		if len(c.vm.Config.Shortcuts) == 0 {
+			return false
+		}
+		next := c.vm.Config.Clone()
+		next.Shortcuts = nil
+		c.publishConfigLocked(&next)
+		c.queueConfigSaveLocked()
+		return true
+	})
+}
+
 func (c *Controller) changeUILocked(uiConfig config.UIConfig) {
 	next := *c.vm.Config
 	next.UI = uiConfig
@@ -347,8 +431,10 @@ func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, resca
 		if c.vm.SettingsSaving || c.vm.OnboardingOpen {
 			return false
 		}
-		// Appearance actions own UI preferences. The other tabs can carry stale snapshots.
+		// Appearance and Keyboard Shortcuts actions own UI and shortcut preferences.
+		// The other tabs can carry stale snapshots.
 		next.UI = c.vm.Config.UI
+		next.Shortcuts = maps.Clone(c.vm.Config.Shortcuts)
 		if tab != views.SettingsWorkspace {
 			next.Groups.Order = c.vm.Config.Groups.Order
 		}
@@ -391,6 +477,7 @@ func (c *Controller) saveSettings() {
 		if draft != nil {
 			saved = draft.config
 			saved.UI = current.UI
+			saved.Shortcuts = maps.Clone(current.Shortcuts)
 			if draft.tab != views.SettingsWorkspace || !slices.Equal(draft.groupOrderBefore, current.Groups.Order) {
 				saved.Groups.Order = current.Groups.Order
 			}
@@ -420,6 +507,7 @@ func (c *Controller) saveSettings() {
 				c.vm.SettingsError = err.Error()
 			} else {
 				live.UI = c.vm.Config.UI
+				live.Shortcuts = maps.Clone(c.vm.Config.Shortcuts)
 				if !slices.Equal(current.Groups.Order, c.vm.Config.Groups.Order) {
 					live.Groups.Order = c.vm.Config.Groups.Order
 				}

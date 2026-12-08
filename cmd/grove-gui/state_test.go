@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1794,8 +1795,13 @@ func TestViewPreferencesPersistAndRestore(t *testing.T) {
 		splits.ChangesUnstagedPct.Set(60)
 		splits.CommitFilesWidth.Set(345)
 		splits.HistoryTopPct.Set(65)
-		tester.Key(ui.Cmd, ui.Key1)
-		tester.Key(ui.Cmd, ui.Key2)
+		tester.Frame()
+		if err := tester.Click("Toggle Workspace Tree"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tester.Click("Toggle Repo Navigator"); err != nil {
+			t.Fatal(err)
+		}
 		want := cfg.UI
 		want.DiffMode, want.FileTreeMode = config.DiffUnified, false
 		want.PullStrategy = "ff_only"
@@ -2594,5 +2600,255 @@ func TestProgressiveDiffKeepsRevisionAndRejectsCancelledEnhancement(t *testing.T
 	h.jobs.Wait()
 	if vm := h.Snapshot(); vm.CurrentDiff == nil || vm.CurrentDiff.Raw != "new enhanced result" {
 		t.Fatalf("stale enhancement overwrote the new selection: %+v", vm.CurrentDiff)
+	}
+}
+
+func TestShortcutStartupWarningsAndPersistence(t *testing.T) {
+	// Single invalid shortcut emits singular ToastWarn while keeping valid overrides and working controller.
+	single := config.Default()
+	single.Shortcuts = map[string]string{
+		"unknown_cmd":       "CmdOrCtrl+9",
+		views.CmdCreateTag:  "Alt+CmdOrCtrl+9",
+	}
+	h1 := testController(t, single)
+	vm1 := h1.Snapshot()
+	if vm1.Toast == nil || vm1.Toast.Kind != views.ToastWarn || !strings.Contains(vm1.Toast.Text, "A custom shortcut") || !strings.Contains(vm1.Toast.Detail, "unknown_cmd") {
+		t.Fatalf("single bad shortcut startup toast = %+v", vm1.Toast)
+	}
+	if got := views.ResolveShortcutsFor(&vm1).Accelerator(views.CmdCreateTag); got != "Alt+CmdOrCtrl+9" {
+		t.Fatalf("valid override lost on startup: %q", got)
+	}
+	h1.Close()
+
+	// Multiple bad entries (unknown ID, invalid syntax, reserved CmdOrCtrl+C, duplicate) emit plural ToastWarn.
+	multi := config.Default()
+	multi.Shortcuts = map[string]string{
+		"ghost_cmd":         "CmdOrCtrl+8",
+		views.CmdFetch:      "Bogus+Key",
+		views.CmdPush:       "CmdOrCtrl+C",
+		views.CmdPull:       "CmdOrCtrl+1", // collides with default local_changes
+		views.CmdCreateTag:  "Alt+CmdOrCtrl+9",
+	}
+	h2 := testController(t, multi)
+	vm2 := h2.Snapshot()
+	if vm2.Toast == nil || vm2.Toast.Kind != views.ToastWarn || !strings.Contains(vm2.Toast.Text, "Some custom shortcuts") {
+		t.Fatalf("multiple bad shortcuts startup toast = %+v", vm2.Toast)
+	}
+	for _, needle := range []string{"ghost_cmd", "Bogus+Key", "Copy", "duplicate"} {
+		if !strings.Contains(vm2.Toast.Detail, needle) {
+			t.Errorf("startup warning detail missing %q:\n%s", needle, vm2.Toast.Detail)
+		}
+	}
+	h2.Close()
+
+	// Diff-only SetShortcut / ResetShortcut / ResetAllShortcuts persistence & survival across SaveConfig.
+	cfg := config.Default()
+	h := testController(t, cfg)
+	flush := func() *config.Config {
+		t.Helper()
+		h.mu.Lock()
+		h.flushSettingsLocked()
+		h.mu.Unlock()
+		loaded, err := config.Load(h.cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loaded
+	}
+
+	// Capture stale drafts for Workspace, Tools & Diff, and Health tabs before modifying shortcuts.
+	wsDraft := h.Snapshot().Config.Clone()
+	wsDraft.MaxScanDepth = 6
+	toolsDraft := h.Snapshot().Config.Clone()
+	toolsDraft.Diff.MaxFileLines = 777
+	healthDraft := h.Snapshot().Config.Clone()
+	healthDraft.Health.WarnGitMB = 4096
+
+	// Invalid command ID, invalid syntax, reserved key, and duplicate binding are ignored cleanly.
+	h.act.SetShortcut("not_a_command", "Alt+CmdOrCtrl+9")
+	h.act.SetShortcut(views.CmdFetch, "Shift+A")
+	h.act.SetShortcut(views.CmdFetch, "CmdOrCtrl+C")
+	h.act.SetShortcut(views.CmdFetch, "CmdOrCtrl+1") // already owned by local_changes
+	if len(h.Snapshot().Config.Shortcuts) != 0 {
+		t.Fatalf("invalid or duplicate SetShortcut mutated config: %#v", h.Snapshot().Config.Shortcuts)
+	}
+
+	// Custom binding and explicit "" unbind persist diff-only.
+	h.act.SetShortcut(views.CmdFetch, "Alt+CmdOrCtrl+9")
+	h.act.SetShortcut(views.CmdPull, "")
+	h.act.SetShortcut(views.CmdToggleWorkspaceTree, "Alt+CmdOrCtrl+1")
+	want := map[string]string{
+		views.CmdFetch:               "Alt+CmdOrCtrl+9",
+		views.CmdPull:                "",
+		views.CmdToggleWorkspaceTree: "Alt+CmdOrCtrl+1",
+	}
+	if loaded := flush(); !maps.Equal(loaded.Shortcuts, want) {
+		t.Fatalf("persisted shortcuts = %#v, want %#v", loaded.Shortcuts, want)
+	}
+
+	// Saving from Workspace, Tools & Diff, and Health tabs with stale drafts must not clobber live shortcuts.
+	for _, tc := range []struct {
+		draft config.Config
+		tab   views.SettingsTab
+	}{
+		{wsDraft, views.SettingsWorkspace},
+		{toolsDraft, views.SettingsToolsDiff},
+		{healthDraft, views.SettingsHealth},
+	} {
+		savedBefore := h.Snapshot().SettingsSaved
+		if err := h.act.SaveConfig(tc.draft, tc.tab, false); err != nil {
+			t.Fatalf("SaveConfig(tab=%d): %v", tc.tab, err)
+		}
+		h.await(t, "settings saved", func(vm views.ViewModel) bool { return vm.SettingsSaved > savedBefore })
+		if got := flush().Shortcuts; !maps.Equal(got, want) {
+			t.Fatalf("SaveConfig(tab=%d) clobbered shortcuts: got %#v, want %#v", tc.tab, got, want)
+		}
+	}
+
+	// Setting a command back to its default removes its override key.
+	h.act.SetShortcut(views.CmdFetch, "Shift+CmdOrCtrl+F")
+	delete(want, views.CmdFetch)
+	if loaded := flush(); !maps.Equal(loaded.Shortcuts, want) {
+		t.Fatalf("restoring default via SetShortcut = %#v, want %#v", loaded.Shortcuts, want)
+	}
+
+	// ResetShortcut removes one key; ResetAllShortcuts clears the rest and omits [shortcuts] on disk.
+	h.act.ResetShortcut(views.CmdPull)
+	delete(want, views.CmdPull)
+	if loaded := flush(); !maps.Equal(loaded.Shortcuts, want) {
+		t.Fatalf("after ResetShortcut = %#v, want %#v", loaded.Shortcuts, want)
+	}
+	h.act.ResetAllShortcuts()
+	if loaded := flush(); len(loaded.Shortcuts) != 0 {
+		t.Fatalf("after ResetAllShortcuts = %#v, want empty", loaded.Shortcuts)
+	}
+	raw, err := os.ReadFile(h.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "[shortcuts]") {
+		t.Fatalf("config file kept empty [shortcuts] section:\n%s", raw)
+	}
+
+	// Global hotkey error surfaces inline state + warning toast and clears both cleanly.
+	h.SetGlobalHotkeyError("taken")
+	if vm := h.Snapshot(); vm.GlobalHotkeyError != "taken" || vm.Toast == nil ||
+		vm.Toast.Kind != views.ToastWarn || vm.Toast.Text != globalHotkeyErrorToastText {
+		t.Fatalf("SetGlobalHotkeyError = %q, toast=%+v", vm.GlobalHotkeyError, vm.Toast)
+	}
+	h.SetGlobalHotkeyError("")
+	if vm := h.Snapshot(); vm.GlobalHotkeyError != "" || vm.Toast != nil {
+		t.Fatalf("SetGlobalHotkeyError(\"\") left error=%q toast=%+v", vm.GlobalHotkeyError, vm.Toast)
+	}
+
+	// Clearing GlobalHotkeyError must not dismiss an unrelated toast.
+	h.SetGlobalHotkeyError("taken")
+	h.change(func() { h.toastLocked(views.ToastInfo, "Unrelated notice") })
+	h.SetGlobalHotkeyError("")
+	if vm := h.Snapshot(); vm.GlobalHotkeyError != "" || vm.Toast == nil || vm.Toast.Text != "Unrelated notice" {
+		t.Fatalf("clearing GlobalHotkeyError dismissed unrelated toast: error=%q toast=%+v", vm.GlobalHotkeyError, vm.Toast)
+	}
+}
+
+func TestCommitAndPushOutcomes(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "app")
+	remote := filepath.Join(t.TempDir(), "origin.git")
+	gitFixture(t, root, "init", "--bare", remote)
+	gitFixture(t, repo, "remote", "add", "origin", remote)
+	gitFixture(t, repo, "push", "-u", "origin", "main")
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectRepo(repo)
+	h.act.SetMiddleTab(views.TabChanges)
+
+	stageAndDraft := func(file, content, subject string) {
+		t.Helper()
+		writeFixture(t, repo, file, content)
+		gitFixture(t, repo, "add", file)
+		h.act.RefreshSelected()
+		h.await(t, "staged change "+file, func(vm views.ViewModel) bool {
+			return vm.BusyMessage == "" && slices.ContainsFunc(vm.Changes, func(f model.FileChange) bool {
+				return f.Path == file && f.Staged
+			})
+		})
+		h.act.SetCommitSubject(subject)
+		h.act.SetCommitDescription("details for " + subject)
+	}
+
+	// 1. Success: commits and pushes to bare remote, clears draft, reports push toast.
+	stageAndDraft("ok.txt", "first\n", "Commit and push ok")
+	h.act.CommitAndPush()
+	vm := h.await(t, "commit and push succeeded", func(vm views.ViewModel) bool {
+		return !vm.Committing && !vm.Pushing && vm.BusyMessage == "" &&
+			vm.Toast != nil && vm.Toast.Kind == views.ToastSuccess && vm.Toast.Text == "Branch pushed."
+	})
+	headOK := gitFixture(t, repo, "rev-parse", "HEAD")
+	remoteHead := gitFixture(t, remote, "rev-parse", "refs/heads/main")
+	if headOK != remoteHead {
+		t.Fatalf("remote HEAD = %s, want local HEAD %s", remoteHead, headOK)
+	}
+	if vm.CommitSubject != "" || vm.CommitDescription != "" {
+		t.Fatalf("commit draft did not clear after CommitAndPush: %q / %q", vm.CommitSubject, vm.CommitDescription)
+	}
+
+	// 2. Commit fails (pre-commit hook rejects): does NOT push; local & remote HEAD stay unchanged.
+		// Unset initRepo's core.hooksPath=/dev/null so the pre-commit hook executes.
+		gitFixture(t, repo, "config", "--unset", "core.hooksPath")
+		hookPath := filepath.Join(repo, ".git", "hooks", "pre-commit")
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho 'hook blocked' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stageAndDraft("blocked.txt", "blocked\n", "Should fail hook")
+	h.act.CommitAndPush()
+	vm = h.await(t, "commit failure toast", func(vm views.ViewModel) bool {
+		return !vm.Committing && !vm.Pushing && vm.BusyMessage == "" &&
+			vm.Toast != nil && vm.Toast.Kind == views.ToastError
+	})
+	if got := gitFixture(t, repo, "rev-parse", "HEAD"); got != headOK {
+		t.Fatalf("failed commit moved local HEAD to %s", got)
+	}
+	if got := gitFixture(t, remote, "rev-parse", "refs/heads/main"); got != headOK {
+		t.Fatalf("failed commit pushed to remote: %s", got)
+	}
+	if vm.CommitSubject != "Should fail hook" {
+		t.Fatalf("failed commit cleared draft: %q", vm.CommitSubject)
+	}
+	if err := os.Remove(hookPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Commit succeeds, push fails (remote diverged ahead): commit stays in Git, draft clears, error toast surfaces.
+	other := filepath.Join(t.TempDir(), "other")
+	gitFixture(t, root, "clone", "-b", "main", remote, other)
+	gitFixture(t, other, "config", "user.name", "Other")
+	gitFixture(t, other, "config", "user.email", "other@example.com")
+	writeFixture(t, other, "remote-only.txt", "ahead\n")
+	gitFixture(t, other, "add", "remote-only.txt")
+	gitFixture(t, other, "commit", "-m", "Remote ahead")
+	gitFixture(t, other, "push", "origin", "main")
+	remoteAhead := gitFixture(t, remote, "rev-parse", "refs/heads/main")
+
+	h.act.DismissToast()
+	h.act.CommitAndPush()
+	vm = h.await(t, "push failure after commit", func(vm views.ViewModel) bool {
+		return !vm.Committing && !vm.Pushing && vm.BusyMessage == "" &&
+			vm.Toast != nil && vm.Toast.Kind == views.ToastError
+	})
+	localAfter := gitFixture(t, repo, "rev-parse", "HEAD")
+	if localAfter == headOK {
+		t.Fatal("commit did not remain in local Git when push failed")
+	}
+	if got := gitFixture(t, repo, "log", "-1", "--format=%s"); got != "Should fail hook" {
+		t.Fatalf("local commit subject = %q, want %q", got, "Should fail hook")
+	}
+	if got := gitFixture(t, remote, "rev-parse", "refs/heads/main"); got != remoteAhead {
+		t.Fatalf("diverged remote changed unexpectedly: %s", got)
+	}
+	if vm.CommitSubject != "" || vm.CommitDescription != "" {
+		t.Fatalf("commit draft did not clear after local commit succeeded and push failed: %q / %q", vm.CommitSubject, vm.CommitDescription)
 	}
 }

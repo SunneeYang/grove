@@ -64,7 +64,7 @@ func commitSearch(read func() *ViewModel, palette func() theme.Palette, act Acti
 		vm := read()
 		return inputSnapshot{vm.CommitSearch, vm.InputEdits.CommitSearch}
 	}, act.SetCommitSearch)
-	const tip = "Search Commits or SHA (⌘F)"
+	tip := func() string { return ResolveShortcutsFor(read()).TooltipWithShortcut("Search Commits or SHA", CmdSearchCommits) }
 	ui.SearchField(search).Placeholder("Message or SHA…").OnChange(changed).
 		OnTextKey(func(key ui.TextKey) bool {
 			if key.Key != ui.KeyEscape || key.Mods != 0 || key.Text() != "" {

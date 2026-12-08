@@ -37,7 +37,9 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 				return workingFileGroups(vm, files)
 			}, workingFiles.equal)
 			ui.SplitVerticalPercent(splits.ChangesUnstagedPct, func() {
-				changesSection(read, palette, act, "Unstaged", "Stage", "Stage all unstaged changes (⇧⌘A)", act.StageAll,
+				changesSection(read, palette, act, "Unstaged", "Stage",
+					func() string { return ResolveShortcutsFor(read()).TooltipWithShortcut("Stage all unstaged changes", CmdStageAll) },
+					act.StageAll,
 					func() (int, int) {
 						files := all.Get()
 						return len(files.unstaged), len(files.conflicts)
@@ -47,7 +49,9 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 						return []fileGroup{{title: "Conflicts", files: files.conflicts}, {files: files.unstaged, editable: true}}
 					})
 			}, func() {
-				changesSection(read, palette, act, "Staged", "Unstage", "Unstage all staged changes (⇧⌘U)", act.UnstageAll,
+				changesSection(read, palette, act, "Staged", "Unstage",
+					func() string { return ResolveShortcutsFor(read()).TooltipWithShortcut("Unstage all staged changes", CmdUnstageAll) },
+					act.UnstageAll,
 					func() (int, int) { return len(all.Get().staged), 0 },
 					func() []fileGroup { return []fileGroup{{files: shown.Get().staged, editable: true, staged: true}} })
 			}).Limits(ui.SplitLimits{FirstMin: 110, SecondMin: 110}).Reset(theme.ChangesUnstagedDefaultPct).Style(paneStyle...)
@@ -55,7 +59,7 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 	})
 }
 
-func changesSection(read func() *ViewModel, palette func() theme.Palette, act Actions, title, label, tooltip string, onClick func(), counts func() (int, int), groups func() []fileGroup) {
+func changesSection(read func() *ViewModel, palette func() theme.Palette, act Actions, title, label string, tooltip func() string, onClick func(), counts func() (int, int), groups func() []fileGroup) {
 	ui.Column().Style(append(paneStyle, s.Overflow(s.Clip))...).Children(func() {
 		header := ui.Row().Style(s.Width(s.Fill), s.Height(func() s.Length { return s.Px(max(26, palette().SearchHeight+2)) }),
 			s.NoShrink(true), s.Padding(0, 8), s.Gap(6), s.Align(s.Center), s.BorderWidth(0, 0, 1, 0),
@@ -140,7 +144,7 @@ func (vm *ViewModel) CanCommit() bool {
 	return localChangesOpen(vm) && !vm.Committing && strings.TrimSpace(vm.CommitSubject) != "" && (vm.Amend || hasStagedChanges(vm))
 }
 
-func commitDock(read func() *ViewModel, palette func() theme.Palette, act Actions) {
+func commitDock(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
 	subject, subjectChanged := bindInputSignal(func() inputSnapshot {
 		vm := read()
 		return inputSnapshot{vm.CommitSubject, vm.InputEdits.CommitSubject}
@@ -167,7 +171,9 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 			s.BorderColor(func() s.Color { return palette().BorderStrong }), s.Background(func() s.Color { return palette().BgInput }),
 		).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-				ui.TextInput(subject).Placeholder("Commit subject").Label("Commit subject").OnChange(subjectChanged).Style(
+				ui.TextInput(subject).Placeholder("Commit subject").Label("Commit subject").
+					FocusBind(splits.focusTarget, searchFocus{focusCommit, visible}).
+					OnChange(subjectChanged).Style(
 					s.BorderWidth(0), s.Background(s.Transparent), s.Width(s.Fill), s.Grow(1), s.MinWidth(0), s.Padding(6, 8),
 					s.FontSize(func() float32 { return palette().FontBodySm }),
 				)
@@ -211,7 +217,8 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 				return "Commit"
 			}, func(label string) {
 				actionButton(palette, label, func() ButtonVariant { return BtnPrimary },
-					func() bool { return !read().CanCommit() }, act.Commit).Tooltip("Commit (⌘↩)")
+					func() bool { return !read().CanCommit() }, act.Commit).
+					Tooltip(func() string { return ResolveShortcutsFor(read()).TooltipWithShortcut("Commit", CmdCommit) })
 			})
 		})
 	})

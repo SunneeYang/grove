@@ -32,7 +32,9 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 			HairlineH(p).Style(s.Margin(4, 8))
 		})
 		ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(2, 8, 4, 8)).Children(func() {
-			ui.SearchField(query).Placeholder("Filter refs… (⌘B)").Label("Filter branches and tags").
+			ui.SearchField(query).Placeholder(func() string {
+				return ResolveShortcutsFor(read()).TooltipWithShortcut("Filter refs…", CmdFilterBranches)
+			}).Label("Filter branches and tags").
 				FocusBind(splits.focusTarget, searchFocus{focusRefs, visible}).
 				Style(s.Width(s.Fill), s.MinWidth(0), s.Height(func() s.Length { return s.Px(palette().SearchHeight) }), s.Padding(0, 24, 0, 26),
 					s.FontSize(func() float32 { return palette().FontCaption }), s.Radius(6), s.Background(func() s.Color { return palette().BgInput }))
