@@ -94,7 +94,7 @@ Traditional single-repo Git GUIs were built around manual tab-switching, constan
 ### 1. Multi-Repo Fleet & First-Class Worktrees
 - **Grouped Workspace Tree** — Discovers repositories recursively, groups by top-level folder, supports drag-to-reorder groups, and filters by `All`, `Dirty`, `WT`, or `Health`.
 - **Worktree Lifecycle** — Expands linked worktrees directly under each repo with merged/prunable badges, a 16-slot warm switch cache, custom path templates, and safe removal that blocks dirty worktrees unless explicitly forced.
-- **Cancellable Fleet Sync** — Workspace-wide `Fetch All` (`⌥⇧⌘F`) and `Pull All FF` (`⌥⇧⌘P`) with live titlebar progress, one-click `Stop`, and a `BatchReportModal` to jump straight to failed or skipped repos.
+- **Cancellable Fleet Sync** — Workspace-wide `Fetch All` (`⌥⇧⌘F`) and `Pull All FF` (`⌥⇧⌘L`) with live titlebar progress, one-click `Stop`, and a `BatchReportModal` to jump straight to failed or skipped repos.
 
 ### 2. Pure-Go Rich & Semantic Diff Engine (Zero External Dependencies)
 Every diff runs asynchronously off the UI thread with `ctx` cancellation; large files use a **two-phase progressive pipeline** so raw text opens instantly while AST highlighting and structural analysis stream in without shifting scroll position.
@@ -112,6 +112,7 @@ Every diff runs asynchronously off the UI thread with `ctx` cancellation; large 
 - **All Commits & Compare `A ↔ B`** — Scoped to `--branches --remotes --tags HEAD` (hiding internal agent refs), 8-color commit graph, SHA/message search (`⌘F`), double-click checkout (`Stash & Switch` / `Jump to Worktree`), drag-to-merge/rebase, and `⇧` / `⌘`-click range comparison.
 - **Local Changes** — Full-height `Unstaged` / `Staged` vertical split, folder-level `Stage` / `Unstage` / confirmed `Discard` (with safe `os.Root` empty-directory pruning), hunk staging, and contextual `⌫ / Del` confirmed deletion across files, branches, tags, stashes, and linked worktrees.
 - **Git Flow, Git LFS & Health Maintenance** — Pure-Go Git Flow (`Feature` / `Release` / `Hotfix`), LFS status, pointer cards, locks, and repo health maintenance (`.git`/LFS size, prunable worktrees, allowlisted agent-ref cleanup with hardcoded protection for `refs/heads/*`, `refs/remotes/*`, `refs/tags/*`, `refs/stash`, `refs/orca/*`, and `refs/archive/*`).
+- **Fork 2.72-Aligned & Live-Customizable Shortcuts** — Familiar Fork defaults (`⌘1`/`⌘2` with second-press focus/HEAD jump, `⌘0`, `⌘S`, `⇧⌘L`/`⇧⌘P`/`⇧⌘H`, `⌘↩`/`⇧⌘↩`), click-to-record rebinding and unbinding in **Settings → Keyboard Shortcuts** (`⌘/`), conflict refusal, live sync across menus/tray/tooltips/global hotkey, and diff-only `[shortcuts]` overrides in `config.toml`.
 
 ### 4. Grove 2.0 TUI & Scriptable CLI
 Run `bin/grove` for a **Quiet Precision** 3-tier responsive Bubble Tea cockpit (`Wide ≥132`, `Medium 96–131`, `Narrow <96`) with 1:1 GUI feature parity — **Command Palette** (`Ctrl+K` / `:`), **full mouse support**, **in-TUI Settings** (`,`) & **Onboarding**, **dimmed-backdrop modals**, **dynamic `Open In`** (`o`), **Fork-style `Unstaged → Staged`** folder operations, **macOS `kqueue` live refresh**, and the complete pure-Go **word / AST / JSON-YAML-TOML / XLSX-Mova table / half-block image diff** engine + 1-col overview minimap — or call `status`, `dirty`, `fetch`, `health`, and `clean` directly from scripts.
@@ -164,24 +165,30 @@ flowchart LR
 ## Reference
 
 <details>
-<summary><strong>GUI Keyboard Shortcuts</strong></summary>
+<summary><strong>GUI Keyboard Shortcuts (Fork 2.72 Defaults · Customizable)</strong></summary>
 
-| Shortcut | Action |
+All in-app commands and the global hotkey can be rebound or cleared to unbound in **Settings → Keyboard Shortcuts** (`⌘/`), with instant sync across the window, menu bar, tray menu, and tooltips. Changes persist as diff-only overrides under `[shortcuts]` in `config.toml`.
+
+| Default Shortcut | Action |
 | :--- | :--- |
-| `⌘1` / `⌘2` | Toggle Workspace Tree / Repo Navigator |
-| `⇧⌘L` / `⇧⌘H` | Local Changes / All Commits |
-| `⌘K` / `⌘B` / `⌘F` | Search repositories / filter refs / search commits or SHA |
-| `⌘D` / `Esc` | Toggle Side-by-Side diff / close modal, filter, or Compare |
-| `⇧⌘F` / `⇧⌘P` / `⌘P` | Fetch / Pull (default Rebase) / Push |
-| `⌥⇧⌘F` / `⌥⇧⌘P` | Fetch All / Pull All (Fast-Forward Only) |
-| `⇧⌘S` / `⌘↩` | Stash changes / Commit or Amend |
-| `⇧⌘A` / `⇧⌘U` | Stage All / Unstage All |
-| `⌫ / Del` | Confirmed discard file or delete selected branch / tag / stash / worktree |
-| `⌘R` / `⇧⌘R` | Refresh All / Refresh active repository |
-| `⌘N` / `⌘T` | New branch / New tag |
-| `⇧⌘O` / `⇧⌘M` / `⇧⌘E` | Open in default editor / Create MR or PR / Health Inspection |
-| `⌘=` / `⌘-` / `⌘0` | Increase / decrease / reset UI & code font sizes |
-| `⌘,` / `⌘/` / `⇧⌘G` | Settings / Keyboard Shortcuts / Global show or hide Grove |
+| `⌘1` / `⌘2` | Local Changes *(2nd press focuses commit subject)* / All Commits *(2nd press jumps to HEAD)* |
+| `⌘0` | Show HEAD |
+| `⌘P` / `⌘B` / `⌘F` | Search repositories / filter branches & tags / search commits or SHA |
+| `⌘D` / `Esc` | Toggle Side-by-Side diff / close modal, popover, or Compare |
+| `⌘R` / `⇧⌘R` | Refresh active repository / Refresh all repositories |
+| `⇧⌘F` / `⇧⌘L` / `⇧⌘P` | Fetch / Pull *(default Rebase)* / Push |
+| `⌥⇧⌘F` / `⌥⇧⌘L` | Fetch All / Pull All *(Fast-Forward Only)* |
+| `⇧⌘H` | Stash changes |
+| `⌘S` / `⌥⇧⌘S` / `⇧⌘U` | Stage or unstage selected file / Stage All / Unstage All |
+| `⇧⌘D` / `⌫ / Del` | Confirmed discard selected file *(`⌫ / Del` also deletes selected branch / tag / stash / worktree)* |
+| `⇧⌘C` / `⌘↩` / `⇧⌘↩` | Focus commit message / Commit or Amend / Commit & Push |
+| `⇧⌘B` / `⇧⌘G` | New branch / Create tag |
+| `⇧⌘O` / `⌃⌘T` / `⌃⌘O` | Open in default editor / Open in Terminal / Reveal in Finder |
+| `⇧⌘M` / `⇧⌘E` | Create MR or PR / Health Inspection |
+| `⌘=` / `⌘-` / `⌥⌘0` | Increase / decrease / reset UI & code font sizes |
+| `⌘,` / `⌘/` / `⌥⌘G` | Settings / Keyboard Shortcuts / Global show or hide Grove |
+
+*Unbound by default (assignable in Settings): `Toggle Workspace Tree`, `Toggle Repo Navigator`, `Toggle File Tree / Flat`, `New Worktree…`, `Git LFS…`, `Push All Tags`, and `Open in External Git GUI`.*
 
 </details>
 
@@ -267,6 +274,11 @@ terminal = "Ghostty"
 [groups]
 order = ["projects", "tools", "other"]
 hidden_repos = []
+
+# Optional diff-only GUI shortcut overrides (portable CmdOrCtrl syntax; "" = explicit unbind)
+# [shortcuts]
+# toggle_workspace_tree = "Alt+CmdOrCtrl+1"
+# global_toggle_window = ""
 ```
 
 </details>
@@ -286,5 +298,7 @@ codesign --verify --deep --strict dist/Grove.app
 - [Architecture & PRD (`DESIGN.md`)](DESIGN.md)
 - [macOS GUI Visual Spec (`DESIGN_VISUAL.md`)](DESIGN_VISUAL.md)
 - [Terminal TUI Spec (`DESIGN_TUI.md`)](DESIGN_TUI.md)
+- [Domain Glossary (`GLOSSARY.md`)](GLOSSARY.md)
+- [ADR 0001: Fork-Aligned Customizable GUI Shortcuts](docs/adr/0001-fork-aligned-customizable-gui-shortcuts.md)
 
 </details>

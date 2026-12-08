@@ -94,7 +94,7 @@
 ### 1. 多仓总览与 Worktree 一等公民
 - **分组工作区树** — 递归发现仓库并按一级目录分组，支持拖拽分组标题重排并自动持久化，支持 `All / Dirty / WT / Health` 即时筛选。
 - **Worktree 全生命周期** — 树形展开所有关联 Worktree 与 `Merged / Prunable` 徽章；内置 16 槽热缓存极速切换；安全删除默认拦截未提交改动并禁止误删主工作树。
-- **可取消批量同步** — 全局 `Fetch All`（`⌥⇧⌘F`）与 `Pull All FF`（`⌥⇧⌘P`），配备标题栏实时进度条、随时 `Stop` 取消与可点击跳转失败/跳过仓库的批量报告弹窗。
+- **可取消批量同步** — 全局 `Fetch All`（`⌥⇧⌘F`）与 `Pull All FF`（`⌥⇧⌘L`），配备标题栏实时进度条、随时 `Stop` 取消与可点击跳转失败/跳过仓库的批量报告弹窗。
 
 ### 2. 全内置纯 Go 富媒体与语义 Diff 引擎（零外部依赖）
 全部 Diff 计算在后台 goroutine 异步执行并支持随时 `cancel`；大文件采用**两阶段渐进渲染**——首屏秒出原始文本，后台无缝叠加语法高亮与 AST 结构分析，全程不丢滚动位置。
@@ -112,6 +112,7 @@
 - **All Commits 与 `A ↔ B` 对比** — 限定 `--branches --remotes --tags HEAD`（过滤隐藏 agent refs）、8 色提交图、SHA/消息搜索（`⌘F`）、双击检出（自动提示 `Stash & Switch` 或 `Jump to Worktree`）、分支拖拽合并/变基，以及 `⇧` / `⌘` 点击区间对比。
 - **Local Changes** — 左全高 `Unstaged / Staged` 上下分栏、目录级 Stage / Unstage / 确认 Discard（含 `os.Root` 安全清理空未跟踪目录）、Hunk 暂存，以及带焦距/弹窗守卫的全局 `⌫ / Del` 确认删除快捷键。
 - **Git Flow、Git LFS 与健康保养** — 纯 Go Git Flow、`git-lfs` 状态/指针卡/锁/清理、仓库体积与大仓提速体检；硬编码永不误删 `refs/heads/*`、`refs/remotes/*`、`refs/tags/*`、`refs/stash`、`refs/orca/*`、`refs/archive/*`。
+- **对齐 Fork 2.72 且可实时自定义的快捷键** — 默认键位对齐 Fork 2.72（`⌘1`/`⌘2` 切换及二次按聚焦/跳 HEAD、`⌘0`、`⌘S`、`⇧⌘L`/`⇧⌘P`/`⇧⌘H`、`⌘↩`/`⇧⌘↩`）；支持在 **设置 → Keyboard Shortcuts**（`⌘/`）点击录制改绑或清空、冲突拒绝提示，并即时同步窗口、顶部菜单栏、托盘菜单、全局热键与 Tooltip，以差量 `[shortcuts]` 写入 `config.toml`。
 
 ### 4. Grove 2.0 终端驾驶舱与 CLI
 直接运行 `bin/grove` 即可进入与 GUI 同品质标准的 **Quiet Precision** 三档响应式 Bubble Tea 驾驶舱（`Wide ≥132` / `Medium 96–131` / `Narrow <96`）：内置 **`Ctrl+K` / `:` 命令面板**、**全量鼠标点击/滚轮**、**`,` 终端内设置与首次引导**、**暗化遮罩浮层**、**动态 `o` Open In 选择器**、**Fork 风格 `Unstaged → Staged` 目录级暂存/放弃**、**macOS `kqueue` 实时刷新**，以及完整的纯 Go **词级 / AST 结构与移动块 / JSON-YAML-TOML 语义 / XLSX-Mova 表格 / TrueColor 半块图片 Diff + 1 列 Minimap**；同时保留 `status / dirty / fetch / health / clean` 子命令无缝接入脚本。
@@ -164,24 +165,30 @@ flowchart LR
 ## 完整参考
 
 <details>
-<summary><strong>GUI 快捷键速查</strong></summary>
+<summary><strong>GUI 快捷键速查（默认对齐 Fork 2.72 · 支持自定义）</strong></summary>
 
-| 快捷键 | 功能 |
+所有应用内命令与全局热键均可在 **设置 → Keyboard Shortcuts**（`⌘/`）点击录制改绑或按 `⌫` 清空，即时同步窗口、顶部菜单栏、托盘菜单与全部 Tooltip；改动仅以差量覆盖写入 `config.toml` 的 `[shortcuts]`。
+
+| 默认快捷键 | 功能 |
 | :--- | :--- |
-| `⌘1` / `⌘2` | 显隐工作区树 / 仓库导航栏 |
-| `⇧⌘L` / `⇧⌘H` | 切换 Local Changes / All Commits |
-| `⌘K` / `⌘B` / `⌘F` | 搜索仓库 / 过滤分支与标签 / 搜索提交消息或 SHA |
-| `⌘D` / `Esc` | 切换并排 Diff / 关闭弹窗、过滤或 Compare 模式 |
-| `⇧⌘F` / `⇧⌘P` / `⌘P` | Fetch / Pull（默认 Rebase）/ Push |
-| `⌥⇧⌘F` / `⌥⇧⌘P` | 全局 Fetch All / 全局 Pull All（仅 Fast-Forward） |
-| `⇧⌘S` / `⌘↩` | Stash 储藏 / 提交或 Amend |
-| `⇧⌘A` / `⇧⌘U` | 全部暂存 / 全部取消暂存 |
-| `⌫ / Del` | 带确认框丢弃改动，或删除选中分支 / 标签 / Stash / Worktree |
-| `⌘R` / `⇧⌘R` | 全局刷新 / 刷新当前仓库 |
-| `⌘N` / `⌘T` | 新建分支 / 新建标签 |
-| `⇧⌘O` / `⇧⌘M` / `⇧⌘E` | 用默认编辑器打开 / 发起 MR 或 PR / 仓库健康体检 |
-| `⌘=` / `⌘-` / `⌘0` | 放大 / 缩小 / 重置界面与代码字号 |
-| `⌘,` / `⌘/` / `⇧⌘G` | 设置中心 / 快捷键列表 / 全局唤起或隐藏 Grove |
+| `⌘1` / `⌘2` | 切换 Local Changes*（再按聚焦提交框）* / All Commits*（再按跳到 HEAD）* |
+| `⌘0` | 跳到 HEAD |
+| `⌘P` / `⌘B` / `⌘F` | 搜索仓库 / 过滤分支与标签 / 搜索提交消息或 SHA |
+| `⌘D` / `Esc` | 切换并排 Diff / 关闭弹窗、浮层或 Compare 模式 |
+| `⌘R` / `⇧⌘R` | 刷新当前仓库 / 刷新全部仓库 |
+| `⇧⌘F` / `⇧⌘L` / `⇧⌘P` | Fetch / Pull*（默认 Rebase）* / Push |
+| `⌥⇧⌘F` / `⌥⇧⌘L` | 全局 Fetch All / 全局 Pull All*（仅 Fast-Forward）* |
+| `⇧⌘H` | Stash 储藏 |
+| `⌘S` / `⌥⇧⌘S` / `⇧⌘U` | 暂存或取消暂存选中文件 / 全部暂存 / 全部取消暂存 |
+| `⇧⌘D` / `⌫ / Del` | 带确认框丢弃选中文件*（`⌫ / Del` 同步支持删除选中分支 / 标签 / Stash / Worktree）* |
+| `⇧⌘C` / `⌘↩` / `⇧⌘↩` | 聚焦提交框 / 提交或 Amend / 提交并推送 |
+| `⇧⌘B` / `⇧⌘G` | 新建分支 / 新建标签 |
+| `⇧⌘O` / `⌃⌘T` / `⌃⌘O` | 用默认编辑器打开 / 在终端打开 / 在 Finder 中显示 |
+| `⇧⌘M` / `⇧⌘E` | 发起 MR 或 PR / 仓库健康体检 |
+| `⌘=` / `⌘-` / `⌥⌘0` | 放大 / 缩小 / 重置界面与代码字号 |
+| `⌘,` / `⌘/` / `⌥⌘G` | 设置中心 / 快捷键设置 / 全局唤起或隐藏 Grove |
+
+*默认未绑定（可在设置页自由绑键）：`Toggle Workspace Tree`、`Toggle Repo Navigator`、`Toggle File Tree / Flat`、`New Worktree…`、`Git LFS…`、`Push All Tags` 与 `Open in External Git GUI`。*
 
 </details>
 
@@ -267,6 +274,11 @@ terminal = "Ghostty"
 [groups]
 order = ["projects", "tools", "other"]
 hidden_repos = []
+
+# 可选：GUI 快捷键差量覆盖（跨平台 CmdOrCtrl 写法；"" 表示显式禁用）
+# [shortcuts]
+# toggle_workspace_tree = "Alt+CmdOrCtrl+1"
+# global_toggle_window = ""
 ```
 
 </details>
@@ -286,5 +298,7 @@ codesign --verify --deep --strict dist/Grove.app
 - [需求与架构设计（`DESIGN.md`）](DESIGN.md)
 - [macOS GUI 视觉与交互规范（`DESIGN_VISUAL.md`）](DESIGN_VISUAL.md)
 - [终端 TUI 设计规范（`DESIGN_TUI.md`）](DESIGN_TUI.md)
+- [领域术语表（`GLOSSARY.md`）](GLOSSARY.md)
+- [ADR 0001：对齐 Fork 2.72 且可自定义的 GUI 快捷键](docs/adr/0001-fork-aligned-customizable-gui-shortcuts.md)
 
 </details>
