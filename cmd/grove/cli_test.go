@@ -32,7 +32,10 @@ func newTestWorkspace(t *testing.T) testWorkspace {
 	t.Setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
 	t.Setenv("NO_COLOR", "1")
 
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := config.Default()
 	cfg.Roots, cfg.Groups.Order = []string{root}, []string{"alpha", "beta"}
 	w := testWorkspace{
@@ -130,7 +133,7 @@ func TestCLIStatusDirtyHealthAndClean(t *testing.T) {
 	w := newTestWorkspace(t)
 
 	status := invoke(t, w.configPath, "status")
-	assertContains(t, status, "Group", "Repo", "Branch", "S/U/?", "↑/↓", "WT", "Health",
+	assertContains(t, status, "◆ grove status  2 repos · 1 dirty · 2 wt", "Group", "Repo", "Branch", "S/U/?", "↑/↓", "WT", "Health",
 		"alpha", "dirty-repo", "main", "S1 U1 ?1", "beta", "clean-repo", "●")
 	if filtered := invoke(t, w.configPath, "status", "beta"); strings.Contains(filtered, "dirty-repo") {
 		t.Fatalf("unexpected repo in group beta:\n%s", filtered)
@@ -147,9 +150,12 @@ func TestCLIStatusDirtyHealthAndClean(t *testing.T) {
 		t.Fatalf("unexpected repo in health group alpha:\n%s", health)
 	}
 
+	if empty := invoke(t, w.configPath, "status", "missing"); empty != "No matching repositories.\n" {
+		t.Fatalf("empty status: %q", empty)
+	}
 	before := snapshot(t, w.dirty)
 	plan := invoke(t, w.configPath, "clean", "alpha", "--dry-run", "--clean-agent-refs")
-	assertContains(t, plan, "Dry run · planned actions", "git lfs prune", "git worktree prune",
+	assertContains(t, plan, "◆ dirty-repo", "• git lfs prune", "Dry run · planned actions", "git lfs prune", "git worktree prune",
 		"git pack-refs", "git commit-graph", "core.untrackedCache", "git gc --auto", "Would delete refs/codex/cleanup")
 	if strings.Contains(plan, "refs/orca/") || strings.Contains(plan, "clean-repo") {
 		t.Fatalf("unexpected cleanup target:\n%s", plan)
@@ -184,7 +190,7 @@ func TestCLIFetchAndDivergence(t *testing.T) {
 		"[remote \"origin\"]\n\turl = %s\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n", remote))
 
 	fetched := invoke(t, w.configPath, "fetch", "beta")
-	assertContains(t, fetched, "[1/1] clean-repo  succeeded", "1 succeeded · 0 failed · 0 skipped")
+	assertContains(t, fetched, "[1/1] ✓ beta/clean-repo  fetched", "1 succeeded · 0 failed · 0 skipped")
 	dirty := invoke(t, w.configPath, "dirty", "beta")
 	assertContains(t, dirty, "clean-repo", "↓1")
 }

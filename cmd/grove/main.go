@@ -11,13 +11,19 @@ import (
 	"syscall"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"grove/internal/config"
+	"grove/internal/core/branch"
 	"grove/internal/core/diff"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
+	"grove/internal/core/gitflow"
 	"grove/internal/core/health"
 	"grove/internal/core/highlight"
+	"grove/internal/core/history"
+	"grove/internal/core/lfs"
+	"grove/internal/core/stash"
 	"grove/internal/core/workspace"
 	"grove/internal/core/worktree"
 )
@@ -25,8 +31,14 @@ import (
 type services struct {
 	workspace *workspace.Service
 	worktree  *worktree.Service
+	branch    *branch.Service
 	diff      *diff.Service
+	history   *history.Service
+	stash     *stash.Service
+	gitflow   *gitflow.Service
+	lfs       *lfs.Service
 	health    *health.Service
+	highlight *highlight.Highlighter
 	bus       *eventbus.Bus
 }
 
@@ -34,13 +46,20 @@ func newServices(cfg *config.Config) services {
 	runner := gitexec.NewRunner(max(cfg.ScanConcurrency, cfg.FetchConcurrency))
 	bus := eventbus.New()
 	trees := worktree.NewService(runner, cfg)
-	return services{
+	svc := services{
 		workspace: workspace.NewService(runner, cfg, bus, trees),
 		worktree:  trees,
-		diff:      diff.NewService(runner, cfg, highlight.NewDefault()),
+		branch:    branch.NewService(runner, bus),
+		gitflow:   gitflow.NewService(runner, bus),
+		lfs:       lfs.NewService(runner, bus),
 		health:    health.NewService(runner, cfg, bus),
+		highlight: highlight.NewDefault(),
 		bus:       bus,
 	}
+	svc.diff = diff.NewService(runner, cfg, svc.highlight)
+	svc.history = history.NewService(runner, cfg, svc.highlight)
+	svc.stash = stash.NewService(runner, cfg, svc.highlight)
+	return svc
 }
 
 func main() {
@@ -72,7 +91,12 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	_, err = tea.NewProgram(newApp(ctx, cfg, svc, options.group),
+	// Resolve terminal capabilities before the first View.
+	_ = lipgloss.ColorProfile()
+	_ = lipgloss.HasDarkBackground()
+	m := newApp(ctx, cfg, svc, options.group)
+	m.output = stdout
+	_, err = tea.NewProgram(m,
 		tea.WithAltScreen(), tea.WithContext(ctx), tea.WithOutput(stdout)).Run()
 	return err
 }

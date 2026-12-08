@@ -2,20 +2,25 @@ package main
 
 import (
 	"fmt"
-	"path/filepath"
+	"slices"
 	"strings"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
+	"grove/internal/core/diff"
 	"grove/internal/core/model"
 )
 
-const splitWidth = 110
+const (
+	narrowWidth = 96
+	wideWidth   = 132
+)
 
 func (s Styles) renderBranch(branch string, detached bool, head string) string {
 	if detached {
-		return s.BranchDetached.Render("@" + head[:min(8, len(head))])
+		return s.BranchDetached.Render("@" + terminalText(head[:min(8, len(head))]))
 	}
 	return s.Branch.Render(terminalText(defaultText(branch, "–")))
 }
@@ -57,149 +62,6 @@ func fitRightStyled(text string, width int, sp lipgloss.Style) string {
 
 func visibleStart(index, count, capacity int) int {
 	return min(max(0, index-capacity/2), max(0, count-capacity))
-}
-
-func (m *app) View() string {
-	header := m.header()
-	s := m.styles
-	if m.height < 5 {
-		return strings.Join(header[:min(m.height, len(header))], "\n")
-	}
-	rule := s.HeaderRule.Render(strings.Repeat("─", m.width))
-	height := m.bodyHeight()
-	var body string
-	switch {
-	case m.dialog != nil:
-		body = m.dialogView(m.width, height)
-	case m.width >= splitWidth:
-		left := max(54, m.width*52/100)
-		repos := m.workspaceView(left, height)
-		preview := m.previewView(m.width-left-1, height)
-		divider := s.PaneDivider
-		if m.focusDiff {
-			divider = s.PaneDividerActive
-		}
-		divCol := strings.Repeat(divider.Render(GlyphPaneDivider)+"\n", height-1) + divider.Render(GlyphPaneDivider)
-		body = lipgloss.JoinHorizontal(lipgloss.Top, repos, divCol, preview)
-	case m.focusDiff:
-		body = m.previewView(m.width, height)
-	default:
-		body = m.workspaceView(m.width, height)
-	}
-	header = append(header, rule, body, rule, m.footer())
-	return strings.Join(header, "\n")
-}
-
-func (m *app) bodyHeight() int {
-	return max(1, m.height-len(m.header())-3)
-}
-
-func (m *app) header() []string {
-	s := m.styles
-	tabs := []string{s.Brand.Render("◆ grove")}
-	for index, group := range append([]string{""}, m.groups[:min(9, len(m.groups))]...) {
-		label := fmt.Sprintf("%d:%s", index, terminalText(defaultText(group, "All")))
-		if group == m.group {
-			tabs = append(tabs, s.TabActive.Render(label))
-		} else {
-			tabs = append(tabs, s.TabInactive.Render(label))
-		}
-	}
-	var repos, dirty, trees int
-	for _, repo := range m.repos {
-		if inGroup(m.group, repo.Group) {
-			repos++
-			trees += repo.WorktreeCount
-			if isDirty(repo) {
-				dirty++
-			}
-		}
-	}
-	dirtyText := s.HeaderMeta.Render(fmt.Sprintf("%d dirty", dirty))
-	if dirty > 0 {
-		dirtyText = s.UnstagedCount.Render(fmt.Sprintf("%d dirty", dirty))
-	}
-	sep := s.KeyHintSep.Render(" · ")
-	meta := s.HeaderMeta.Render(fmt.Sprintf("%d repos", repos)) + sep + dirtyText
-	if trees > repos {
-		meta += sep + s.WorktreeBadge.Render(fmt.Sprintf("%d wt", trees))
-	} else {
-		meta += sep + s.HeaderMeta.Render(fmt.Sprintf("%d wt", trees))
-	}
-	if m.group != "" && !containsGroup(m.groups, m.group) {
-		meta += " " + s.FilterBadge.Render("["+terminalText(m.group)+"]")
-	}
-	if m.dirtyOnly {
-		meta += " " + s.FilterBadge.Render("[Dirty]")
-	}
-	if m.query != "" {
-		meta += " " + s.FilterBadge.Render("[/"+terminalText(m.query)+"]")
-	}
-	left, right := strings.Join(tabs, "  "), meta
-	if m.busy != "" {
-		right += sep + s.FilterBadge.Render(m.busy)
-	} else if m.notice != "" {
-		right += sep + s.HeaderMeta.Render(m.notice)
-	}
-	margin := ""
-	if m.width >= 20 {
-		margin = " "
-	}
-	inner := m.width - 2*len(margin)
-	if space := inner - lipgloss.Width(left) - lipgloss.Width(right); space >= 2 {
-		return []string{margin + left + strings.Repeat(" ", space) + right + margin}
-	}
-	if m.height <= 5 {
-		return []string{clip(margin+left+"  "+right, m.width)}
-	}
-	return []string{margin + clip(left, inner), margin + clip(right, inner)}
-}
-
-func containsGroup(groups []string, group string) bool {
-	for _, value := range groups[:min(9, len(groups))] {
-		if value == group {
-			return true
-		}
-	}
-	return false
-}
-
-type keyHint struct{ key, label string }
-
-var listHints = []keyHint{
-	{"j/k", "move"}, {"Tab", "diff"}, {"Enter", "lazygit"}, {"Space", "expand"},
-	{"/", "search"}, {"d", "dirty"}, {"w", "worktrees"}, {"H", "health"},
-	{"F", "fetch"}, {"r", "refresh"}, {"f", "Fork"}, {"o", "Cursor"}, {"0–9", "group"},
-}
-var diffHints = []keyHint{
-	{"j/k", "scroll"}, {"n/p", "file"}, {"s", "stage"}, {"c", "commit"}, {"L", "load diff"}, {"Tab", "repos"},
-}
-var globalHints = []keyHint{{"?", "help"}, {"q", "quit"}}
-
-func (m *app) footer() string {
-	s := m.styles
-	margin := ""
-	if m.width >= 20 {
-		margin = " "
-	}
-	inner := max(1, m.width-2*len(margin))
-	if m.searching {
-		prompt := s.FilterBadge.Render("/ filter ") + terminalText(m.query) + s.SelectionBar.Render("█")
-		hint := s.RenderKeyHint("Enter", "apply") + s.KeyHintSep.Render(" · ") + s.RenderKeyHint("Esc", "clear")
-		if space := inner - lipgloss.Width(prompt) - lipgloss.Width(hint); space >= 2 {
-			return margin + prompt + strings.Repeat(" ", space) + hint
-		}
-		return margin + clip(prompt, inner)
-	}
-	if m.dialog != nil {
-		hints := []keyHint{{"Esc", "close"}, {"Ctrl+C", "quit"}}
-		return margin + fitHints(s, hints, nil, inner)
-	}
-	hints := listHints
-	if m.focusDiff {
-		hints = diffHints
-	}
-	return margin + fitHints(s, hints, globalHints, inner)
 }
 
 // fitHints lays out complete key-description pairs without mid-word truncation,
@@ -268,37 +130,9 @@ func (m *app) groupCount(group string) int {
 	return n
 }
 
-func (m *app) workspaceView(width, height int) string {
-	if len(m.rows) == 0 {
-		notice := "No matching repositories."
-		if m.busy != "" {
-			notice = m.busy
-		}
-		return pane([]string{" " + m.styles.Muted.Render(notice)}, width, height)
-	}
-	start := visibleStart(m.selected, len(m.rows), height)
-	lines := make([]string, 0, height)
-	for i := start; i < min(len(m.rows), start+height); i++ {
-		lines = append(lines, m.workspaceRow(m.rows[i], i == m.selected, width))
-	}
-	return pane(lines, width, height)
-}
-
 func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
-	rs := m.styles
-	if selected {
-		rs = rs.WithRowBg(tuiSelectedBg)
-	}
+	rs, marker := rowStyle(m.styles, selected, m.focus == paneWorkspaces)
 	sp := rs.RowSpace.Render(" ")
-	marker := sp
-	if selected {
-		if m.focusDiff {
-			marker = rs.SelectionBarDim.Render(GlyphSelectBar)
-		} else {
-			marker = rs.SelectionBar.Render(GlyphSelectBar)
-		}
-	}
-	marker += sp
 
 	var text string
 	switch {
@@ -396,27 +230,6 @@ func (s Styles) treeStatusFit(tree model.WorktreeInfo, maxWidth int) string {
 	return branch + sp + badgeStr
 }
 
-func pane(lines []string, width, height int) string {
-	rendered := make([]string, height)
-	for i := range rendered {
-		if i < len(lines) {
-			rendered[i] = fit(lines[i], width)
-		} else {
-			rendered[i] = strings.Repeat(" ", width)
-		}
-	}
-	return strings.Join(rendered, "\n")
-}
-
-func fileListHeight(count, height int) int {
-	return min(count, 5, max(0, (height-2)/3))
-}
-
-func (m *app) diffViewportHeight() int {
-	height := m.bodyHeight()
-	return max(1, height-fileListHeight(len(m.preview.files), height)-2)
-}
-
 func (s Styles) fileDelta(file model.FileChange) string {
 	var parts []string
 	if file.Additions > 0 {
@@ -426,352 +239,6 @@ func (s Styles) fileDelta(file model.FileChange) string {
 		parts = append(parts, s.HealthErr.Render(fmt.Sprintf("-%d", file.Deletions)))
 	}
 	return strings.Join(parts, s.RowSpace.Render(" "))
-}
-
-func (m *app) previewView(width, height int) string {
-	p := m.preview
-	s := m.styles
-	pad := ""
-	inner := width
-	if width >= 20 {
-		pad = " "
-		inner = width - 1
-	}
-
-	titleStyle := s.DiffHeader
-	focusPrefix := ""
-	focusHint := s.Muted.Render("Tab focus")
-	if m.focusDiff {
-		titleStyle = s.DiffHeaderActive
-		focusPrefix = s.SelectionBar.Render("▸ ")
-		focusHint = s.RenderKeyHint("n/p", "file") + s.KeyHintSep.Render(" · ") + s.RenderKeyHint("s", "stage")
-	}
-
-	headerLine := func(title string) string {
-		left := focusPrefix + titleStyle.Render(title)
-		if space := inner - lipgloss.Width(left) - lipgloss.Width(focusHint) - 1; space >= 2 {
-			return pad + left + strings.Repeat(" ", space) + focusHint
-		}
-		return pad + clip(left, inner)
-	}
-
-	if p.path == "" {
-		return pane([]string{
-			headerLine("Changes"),
-			pad + s.Muted.Render("Select a repository or active worktree."),
-		}, width, height)
-	}
-	if len(p.files) == 0 {
-		detail := s.HealthOK.Render(GlyphHealthOK) + " " + s.Muted.Render("Working tree is clean.")
-		if p.err != nil {
-			detail = s.HealthErr.Render(terminalText(p.err.Error()))
-		} else if p.busy {
-			detail = s.Muted.Render("Loading changes…")
-		}
-		return pane([]string{headerLine("Changes · " + terminalText(filepath.Base(p.path))), pad + detail}, width, height)
-	}
-
-	f := p.files[p.file]
-	lines := []string{headerLine(fmt.Sprintf("Changes · %d/%d · %s", p.file+1, len(p.files), terminalText(filepath.Base(p.path))))}
-
-	fileRows := fileListHeight(len(p.files), height)
-	start := visibleStart(p.file, len(p.files), fileRows)
-	for i := start; i < min(len(p.files), start+fileRows); i++ {
-		file := p.files[i]
-		active := p.file == i
-		rs := s
-		if active {
-			rs = s.WithRowBg(tuiSelectedBg)
-		}
-		sp := rs.RowSpace.Render(" ")
-		marker := sp
-		if active {
-			if m.focusDiff {
-				marker = rs.SelectionBar.Render(GlyphSelectBar)
-			} else {
-				marker = rs.SelectionBarDim.Render(GlyphSelectBar)
-			}
-		}
-		area := rs.Muted.Render("worktree")
-		if file.Staged {
-			area = rs.StagedCount.Render("staged")
-		} else if file.Status == "?" {
-			area = rs.UntrackedCount.Render("untracked")
-		}
-		right := fitRightStyled(area, 9, rs.RowSpace) + sp
-		if delta := rs.fileDelta(file); delta != "" {
-			right = delta + sp + right
-		}
-		leftPrefix := marker + sp + rs.RenderFileStatus(file.Status) + sp
-		pathBudget := max(1, inner-lipgloss.Width(leftPrefix)-lipgloss.Width(right)-1)
-		pathStyle := rs.RepoRow
-		if active {
-			pathStyle = rs.RepoName
-		}
-		row := leftPrefix + fitStyled(pathStyle.Render(terminalText(file.Path)), pathBudget, rs.RowSpace) + sp + right
-		lines = append(lines, pad+fitStyled(row, inner, rs.RowSpace))
-	}
-
-	// Active file header bar (tinted strip separating file list from code diff).
-	bar := s.WithRowBg(tuiHunkHeaderBg)
-	bsp := bar.RowSpace.Render(" ")
-	areaText := "worktree"
-	areaStyle := bar.Muted
-	if f.Staged {
-		areaText = "staged"
-		areaStyle = bar.StagedCount
-	} else if f.Status == "?" {
-		areaText = "untracked"
-		areaStyle = bar.UntrackedCount
-	}
-	barRight := areaStyle.Render(areaText) + bsp
-	if stats := bar.fileDelta(f); stats != "" {
-		barRight = stats + bsp + bar.Muted.Render("·") + bsp + barRight
-	}
-	barLeftPrefix := bar.RowSpace.Render("  ") + bar.RenderFileStatus(f.Status) + bsp
-	labelBudget := max(1, inner-lipgloss.Width(barLeftPrefix)-lipgloss.Width(barRight)-1)
-	barLine := barLeftPrefix + fitStyled(bar.RepoName.Render(terminalText(f.Path)), labelBudget, bar.RowSpace) + bsp + barRight
-	lines = append(lines, pad+fitStyled(barLine, inner, bar.RowSpace))
-
-	switch {
-	case p.err != nil:
-		lines = append(lines, pad+s.HealthErr.Render(terminalText(p.err.Error())))
-	case p.busy:
-		lines = append(lines, pad+s.Muted.Render("Loading diff…"))
-	case p.result.IsBinary:
-		for _, nl := range diffNotice(s, inner, height-len(lines), "◈ Binary file · "+FormatBytes(p.result.FileBytes)) {
-			lines = append(lines, pad+nl)
-		}
-	case p.result.Truncated || p.result.TooLarge:
-		for _, nl := range diffNotice(s, inner, height-len(lines), fmt.Sprintf("◈ Diff collapsed · %s / %d lines · L to load",
-			FormatBytes(p.result.FileBytes), p.result.TotalLines)) {
-			lines = append(lines, pad+nl)
-		}
-	case len(p.lines) == 0:
-		lines = append(lines, pad+s.Muted.Render("No textual changes."))
-	default:
-		available := max(0, height-len(lines))
-		offset := min(p.offset, max(0, len(p.lines)-available))
-		for _, line := range p.lines[offset:min(len(p.lines), offset+available)] {
-			line.Text = terminalText(line.Text)
-			if line.Kind == model.DiffMeta {
-				line.Text = clip(line.Text, inner)
-			}
-			if len(line.Tokens) > 0 {
-				tokens := make([]model.HighlightToken, len(line.Tokens))
-				for i, token := range line.Tokens {
-					token.Text = terminalText(token.Text)
-					tokens[i] = token
-				}
-				line.Tokens = tokens
-			}
-			lines = append(lines, pad+s.RenderDiffLine(line, inner))
-		}
-	}
-	return pane(lines, width, height)
-}
-
-func diffNotice(s Styles, width, height int, notice string) []string {
-	if width < 10 || height < 3 {
-		return []string{clip(notice, width)}
-	}
-	body := clip(notice, width-s.DiffNotice.GetHorizontalFrameSize())
-	return strings.Split(s.DiffNotice.Render(body), "\n")
-}
-
-func (m *app) dialogView(width, height int) string {
-	s, d := m.styles, m.dialog
-	// Lipgloss Width includes padding but excludes borders.
-	frameW := min(76, width-2)
-	frame := s.ModalFrame.Width(frameW)
-	contentWidth := frameW - frame.GetHorizontalPadding()
-	dividers := 2
-	capacity := height - frame.GetVerticalFrameSize() - 2 - dividers
-	if contentWidth < 12 || capacity < 2 {
-		dividers = 0
-		capacity = height - frame.GetVerticalFrameSize() - 2
-	}
-	if contentWidth < 12 || capacity < 2 {
-		frame = lipgloss.NewStyle()
-		contentWidth, capacity, dividers = width, max(1, height-2), 0
-	}
-	title, lines, active, hint := m.dialogContent(d, contentWidth)
-	if d.err != nil {
-		lines = append(lines, s.HealthErr.Render(GlyphHealthErr+" "+terminalText(d.err.Error())))
-		if active < 0 {
-			active = len(lines) - 1
-		}
-	}
-	if m.busy != "" {
-		hint = m.busy
-	}
-	if d.confirm && len(lines) > 0 {
-		path := strings.Split(ansi.Hardwrap(lines[0], contentWidth, true), "\n")
-		lines = append(path, lines[1:]...)
-	}
-	start := visibleStart(max(0, active), len(lines), capacity)
-	if d.kind == "results" || d.kind == "help" {
-		start = min(d.index, max(0, len(lines)-capacity))
-	}
-	rule := s.ModalRule.Render(strings.Repeat("─", max(0, contentWidth)))
-	body := []string{clip(s.ModalTitle.Render(title), contentWidth)}
-	if dividers > 0 {
-		body = append(body, rule)
-	}
-	for _, line := range lines[start:min(len(lines), start+capacity)] {
-		body = append(body, clip(line, contentWidth))
-	}
-	if dividers > 0 {
-		body = append(body, rule)
-	}
-	body = append(body, clip(renderModalHint(s, hint), contentWidth))
-	if len(body) > height {
-		body = body[:height]
-	}
-	box := frame.Render(strings.Join(body, "\n"))
-	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
-}
-
-func renderModalHint(s Styles, hint string) string {
-	if !strings.Contains(hint, " ") {
-		return s.Muted.Render(hint)
-	}
-	segments := strings.Split(hint, " · ")
-	parts := make([]string, 0, len(segments))
-	for _, seg := range segments {
-		key, desc, ok := strings.Cut(seg, " ")
-		if ok && key != "" && desc != "" {
-			parts = append(parts, s.RenderKeyHint(key, desc))
-		} else {
-			parts = append(parts, s.Muted.Render(seg))
-		}
-	}
-	return strings.Join(parts, s.KeyHintSep.Render(" · "))
-}
-
-var helpEntries = []keyHint{
-	{"j/k or ↑/↓", "Move through repos and worktrees"},
-	{"Enter", "Open lazygit in this terminal"},
-	{"Space", "Expand a group or show worktrees"},
-	{"w", "Create or remove a worktree"},
-	{"f / o", "Open in Fork / Cursor"},
-	{"d / /", "Toggle dirty repos / search"},
-	{"F / Ctrl+F", "Fetch selected repo / group"},
-	{"r / R", "Refresh workspace / selected repo"},
-	{"H", "Health and maintenance"},
-	{"0–9", "Switch group"},
-	{"Tab", "Switch between repositories and diff"},
-	{"j/k / PgUp/PgDn", "Scroll the diff"},
-	{"n/p", "Select the next / previous changed file"},
-	{"s / c", "Stage or unstage file / commit staged changes"},
-	{"L", "Load collapsed text diff"},
-	{"q / Ctrl+C", "Quit"},
-}
-
-var helpLines = make([]string, len(helpEntries))
-
-func (m *app) dialogContent(d *dialog, contentWidth int) (title string, lines []string, active int, hint string) {
-	s := m.styles
-	switch d.kind {
-	case "worktrees":
-		title = "Worktrees · " + terminalText(filepath.Base(d.repoPath))
-		if d.loading {
-			return title, []string{s.Muted.Render("Loading worktrees…")}, -1, "Esc close"
-		}
-		if d.confirm {
-			tree := d.trees[d.index]
-			lines = []string{
-				terminalText(tree.Path),
-				s.treeStatus(tree),
-				"",
-				checkLabel(s, d.force, "Force removal (F)"),
-			}
-			if tree.IsDirty {
-				lines = append(lines, s.HealthWarn.Render(GlyphHealthWarn+" Force discards uncommitted changes."))
-			}
-			if tree.IsMerged && !tree.IsDetached {
-				lines = append(lines, checkLabel(s, d.deleteBranch, "Delete merged branch (b)"))
-			}
-			return "Confirm worktree removal", lines, -1, "Enter remove · Esc back"
-		}
-		for i, tree := range d.trees {
-			active := d.index == i
-			rs := s
-			if active {
-				rs = s.WithRowBg(tuiSelectedBg)
-			}
-			sp := rs.RowSpace.Render(" ")
-			status := rs.treeStatus(tree)
-			path := rs.Muted.Render(terminalText(tree.Path))
-			label := status + sp + sp + path
-			lines = append(lines, cursorLine(s, label, active, contentWidth))
-		}
-		return title, lines, d.index, "j/k select · Enter remove · c create · Esc close"
-	case "create":
-		mode := "New branch from the default branch"
-		if !d.newBranch {
-			mode = "Existing local branch"
-		}
-		return "Create worktree", []string{
-			s.Muted.Render("Mode    ") + s.RepoRow.Render(mode),
-			s.Muted.Render("Branch  ") + s.RepoName.Render(terminalText(d.input)) + s.SelectionBar.Render("█"),
-		}, 1, "Tab switch mode · Enter create · Esc back"
-	case "commit":
-		return "Commit staged changes", []string{
-			s.Muted.Render("Target   ") + s.Branch.Render(terminalText(d.target)),
-			s.Muted.Render("Message  ") + s.RepoName.Render(terminalText(d.input)) + s.SelectionBar.Render("█"),
-		}, 1, "Enter commit · Esc close"
-	case "health":
-		title = "Health · " + terminalText(filepath.Base(d.repoPath))
-		if d.loading {
-			return title, []string{s.Muted.Render("Checking repository…")}, -1, "Esc close"
-		}
-		report := d.report
-		statusText := s.renderHealthLabel(report.Status)
-		objStr := s.RepoName.Render(FormatBytes(report.GitObjectsBytes))
-		lfsStr := s.RepoName.Render(FormatBytes(report.LFSBytes))
-		prunableStr := s.Muted.Render(fmt.Sprintf("%d prunable worktrees", report.PrunableWorktrees))
-		if report.PrunableWorktrees > 0 {
-			prunableStr = s.HealthWarn.Render(fmt.Sprintf("%d prunable worktrees", report.PrunableWorktrees))
-		}
-		refsStr := s.Muted.Render(fmt.Sprintf("%d cleanable refs", len(report.CleanableRefs)))
-		if len(report.CleanableRefs) > 0 {
-			refsStr = s.HealthWarn.Render(fmt.Sprintf("%d cleanable refs", len(report.CleanableRefs)))
-		}
-		perfStr := s.HealthOK.Render("✓ optimal")
-		if len(report.MissingPerfConfig) > 0 {
-			perfStr = s.HealthWarn.Render(strings.Join(report.MissingPerfConfig, ", "))
-		}
-		sep := s.KeyHintSep.Render("  ·  ")
-		lines = []string{
-			statusText + sep + s.Muted.Render(".git/objects ") + objStr + sep + s.Muted.Render(".git/lfs ") + lfsStr,
-			prunableStr + sep + refsStr,
-			s.Muted.Render("Missing perf config: ") + perfStr,
-		}
-		if report.Status == model.HealthError {
-			return title, lines, -1, "Esc close"
-		}
-		lines = append(lines, "")
-		start := len(lines)
-		for i, choice := range d.maintenanceChoices() {
-			active := d.index == i
-			rs := s
-			if active {
-				rs = s.WithRowBg(tuiSelectedBg)
-			}
-			lines = append(lines, cursorLine(s, checkLabel(rs, *choice.value, choice.label), active, contentWidth))
-		}
-		lines = append(lines, s.Muted.Render("Safe: heads, remotes, tags, stash, Orca and archive refs are protected."))
-		return title, lines, start + d.index, "j/k select · Space toggle · Enter run · Esc close"
-	case "help":
-		rendered := make([]string, 0, len(helpEntries))
-		for _, entry := range helpEntries {
-			rendered = append(rendered, fit(s.KeyHintKey.Render(entry.key), 18)+s.KeyHintDesc.Render(entry.label))
-		}
-		return "Keyboard shortcuts", rendered, -1, "j/k scroll · Esc close"
-	default:
-		return "Result", d.results, -1, "j/k scroll · Esc close"
-	}
 }
 
 func (s Styles) renderHealthLabel(status model.HealthStatus) string {
@@ -796,10 +263,550 @@ func checkLabel(s Styles, checked bool, label string) string {
 	return s.CheckOff.Render("[ ]") + sp + s.RepoRow.Render(label)
 }
 
-func cursorLine(s Styles, text string, active bool, width int) string {
-	if active {
-		rs := s.WithRowBg(tuiSelectedBg)
-		return fitStyled(rs.SelectionBar.Render(GlyphSelectBar)+rs.RowSpace.Render(" ")+text, width, rs.RowSpace)
+type keyHint struct{ key, label string }
+
+var globalHints = []keyHint{{"?", "help"}, {"q", "quit"}}
+
+func clamp(n, low, high int) int { return max(low, min(high, n)) }
+
+func alignBar(left, right string, w int) string {
+	return alignStyled(left, right, w, lipgloss.NewStyle())
+}
+
+func alignStyled(left, right string, w int, style lipgloss.Style) string {
+	if right == "" || lipgloss.Width(right) >= w {
+		return fitStyled(left, w, style)
 	}
-	return "  " + text
+	return fitStyled(left, w-lipgloss.Width(right)-1, style) + style.Render(" ") + right
+}
+
+func fillLines(lines []string, w, h int) []string {
+	if h <= 0 {
+		return nil
+	}
+	result := make([]string, h)
+	for i := range result {
+		if i < len(lines) {
+			result[i] = fit(lines[i], w)
+		} else {
+			result[i] = strings.Repeat(" ", max(0, w))
+		}
+	}
+	return result
+}
+
+func rowStyle(s Styles, selected, focused bool) (Styles, string) {
+	if !selected {
+		return s, "  "
+	}
+	if focused {
+		s = s.WithRowBg(tuiSelectedBg)
+		return s, s.SelectionBar.Render("▌") + s.RowSpace.Render(" ")
+	}
+	s = s.WithRowBg(tuiSelectedBgDim)
+	return s, s.SelectionBarDim.Render("▌") + s.RowSpace.Render(" ")
+}
+
+func (m *app) View() string {
+	if m.height <= 1 {
+		return clip(m.topBar(), m.width)
+	}
+	bodyH := m.height - 2
+	lines := []string{fit(m.topBar(), m.width)}
+	if bodyH > 0 {
+		body := m.cockpit(bodyH)
+		if m.dialog != nil {
+			body = m.dialogView(m.width, bodyH)
+		}
+		lines = append(lines, fillLines(strings.Split(body, "\n"), m.width, bodyH)...)
+	}
+	lines = append(lines, fit(m.footer(), m.width))
+	return strings.Join(lines, "\n")
+}
+
+func (m *app) cockpit(h int) string {
+	w := m.width
+	if m.zoom || w < narrowWidth {
+		return m.renderPane(m.focus, w, h, false, w < narrowWidth)
+	}
+	var panes []string
+	if w >= wideWidth {
+		for _, item := range []struct {
+			p     paneFocus
+			width int
+		}{
+			{paneWorkspaces, clamp(m.width*22/100, 28, 34)}, {paneRefs, clamp(m.width*18/100, 24, 28)},
+		} {
+			if m.hidden[item.p] {
+				continue
+			}
+			panes = append(panes, m.renderPane(item.p, item.width, h, false, false))
+			w -= item.width
+		}
+	} else if !m.hidden[m.rail] {
+		size := clamp(w*27/100, 26, 32)
+		panes = append(panes, m.renderPane(m.rail, size, h, true, false))
+		w -= size
+	}
+	panes = append(panes, m.renderPane(paneStage, w, h, false, false))
+	return lipgloss.JoinHorizontal(lipgloss.Top, panes...)
+}
+
+func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
+	var left, right, bottom string
+	var lines []string
+	focused := m.focus == p
+	switch p {
+	case paneWorkspaces:
+		left = "Workspaces"
+		repos, dirty := 0, 0
+		for _, repo := range m.repos {
+			if m.matchesFilters(repo) {
+				repos++
+				if isDirty(repo) {
+					dirty++
+				}
+			}
+		}
+		left += fmt.Sprintf(" (%d · %d)", repos, dirty)
+		if m.dirtyOnly {
+			right = "[Dirty]"
+		}
+		if m.multiOnly {
+			right = strings.TrimSpace(right + " [WT]")
+		}
+		if m.group != "" && right == "" {
+			right = "[" + terminalText(m.group) + "]"
+		}
+		if m.queries[0] != "" {
+			right = strings.TrimSpace(right + " /" + terminalText(m.queries[0]))
+		}
+		if len(m.rows) > 0 {
+			bottom = fmt.Sprintf("%d/%d", m.selected+1, len(m.rows))
+		}
+		lines = m.workspaceLines(w-2, h-2)
+	case paneRefs:
+		left = "Refs"
+		if m.queries[1] != "" {
+			right = "/" + terminalText(m.queries[1])
+		}
+		rows := m.refRows()
+		if len(rows) > 0 {
+			bottom = fmt.Sprintf("%d/%d", min(m.refIndex+1, len(rows)), len(rows))
+		}
+		lines = m.refLines(rows, w-2, h-2)
+	case paneStage:
+		left, right, bottom = m.stageTitle()
+		lines = m.stageLines(w-2, h-2)
+	}
+	rightStyle := m.styles.PaneDivider
+	if focused {
+		rightStyle = m.styles.PaneDividerActive
+	}
+	if p == paneRefs && right == "" {
+		right = m.capabilities()
+	} else {
+		right = rightStyle.Render(right)
+	}
+	if rail {
+		left = m.paneBadge(paneWorkspaces, false) + " " + paneTitleStyle(m.focus == paneWorkspaces).Render("Repos") +
+			m.styles.TabInactive.Render(" │ ") + m.paneBadge(paneRefs, false) + " " + paneTitleStyle(m.focus == paneRefs).Render("Refs")
+		right = ""
+	} else if crumb {
+		labels := []string{"Repos", "Refs", "Stage"}
+		labels[p] = left
+		crumbs := make([]string, 3)
+		for i, label := range labels {
+			pane := paneFocus(i)
+			crumbs[i] = m.paneBadge(pane, true) + " " + paneTitleStyle(m.focus == pane).Render(label)
+		}
+		left = strings.Join(crumbs, m.styles.TabInactive.Render(" › "))
+	} else {
+		left = m.paneBadge(p, false) + " " + paneTitleStyle(focused).Render(left)
+	}
+	if m.zoom {
+		right = rightStyle.Render("[ZOOM]")
+	}
+	return renderPaneFrame(left, right, bottom, lines, w, h, focused)
+}
+
+func (m *app) paneBadge(p paneFocus, star bool) string {
+	label := fmt.Sprintf("[%d]", p+1)
+	style := m.styles.Muted
+	if p == m.focus || m.width >= narrowWidth && m.width < wideWidth && p == m.rail {
+		style = m.styles.Brand
+		if star {
+			label = "★" + label
+		}
+	}
+	return style.Render(label)
+}
+
+func (m *app) capabilities() string {
+	var parts []string
+	if m.data.flow.Initialized {
+		parts = append(parts, m.styles.Brand.Render("Flow"))
+	}
+	if m.data.lfs.Enabled {
+		badge := m.styles.Muted.Render("LFS")
+		if m.data.lfs.PointerCount > 0 {
+			badge = m.styles.HealthWarn.Render(fmt.Sprintf("LFS ○%d", m.data.lfs.PointerCount))
+		}
+		parts = append(parts, badge)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (m *app) topBar() string {
+	s := m.styles
+	left := s.Brand.Render(" ◆ grove")
+	if r := m.active.repo; r != nil {
+		name := terminalText(r.Name)
+		if m.width >= narrowWidth && r.Group != "" {
+			name = terminalText(r.Group) + " / " + name
+		}
+		branchName, head, detached := r.Branch, r.HeadSHA, r.Detached
+		if t := m.active.tree; t != nil {
+			branchName, head, detached = t.Branch, t.HeadSHA, t.IsDetached
+		}
+		left += "  " + s.RepoName.Render(name) + " › " + s.renderBranch(branchName, detached, head)
+		if m.active.tree != nil && !m.active.tree.IsMain {
+			left += " " + s.WorktreeBadge.Render("[wt]")
+		}
+		if op := m.data.op; op.InProgress {
+			label := "▲ CONFLICT: " + strings.ToUpper(string(op.Kind))
+			if m.data.progress.Total > 0 {
+				label += fmt.Sprintf(" %d/%d", m.data.progress.Step, m.data.progress.Total)
+			} else if len(op.ConflictFiles) > 0 {
+				label += fmt.Sprintf(" (%d)", len(op.ConflictFiles))
+			}
+			left += "  " + lipgloss.NewStyle().Foreground(tuiConflictFg).Background(tuiConflictBg).Bold(true).Render(label)
+		} else {
+			ahead, behind := r.Ahead, r.Behind
+			if m.active.target() != r.Path {
+				ahead, behind = 0, 0
+				for _, b := range m.data.branches {
+					if b.IsCurrent {
+						ahead, behind = b.Ahead, b.Behind
+						break
+					}
+				}
+			}
+			if ab := s.RenderAheadBehind(ahead, behind); ab != "" {
+				left += "  " + ab
+			}
+			if caps := m.capabilities(); caps != "" {
+				left += "  " + caps
+			}
+			status := m.health[r.Path]
+			if status == "" {
+				status = r.HealthStatus
+			}
+			switch status {
+			case model.HealthWarn:
+				left += "  " + s.HealthWarn.Render("▲ Warn")
+			case model.HealthError:
+				left += "  " + s.HealthErr.Render("✕ Err")
+			}
+		}
+	}
+	right := m.stageName()
+	if m.stage.b.sha != "" && m.stage.mode == stageCommits {
+		right = "Compare A↔B"
+	}
+	right = s.Brand.Render("[" + right + "]")
+	if m.busy != "" || m.notice != "" {
+		right = s.HeaderMeta.Render(clip(defaultText(m.busy, m.notice), max(1, m.width*2/5)))
+	}
+	if m.focus == paneWorkspaces && m.group != "" {
+		left += "  " + s.FilterBadge.Render("["+terminalText(m.group)+"]")
+	}
+	return alignBar(left, right+" ", m.width)
+}
+
+func (m *app) footer() string {
+	s, w := m.styles, m.width
+	if m.searching {
+		scope := []string{"Repos", "Refs", "Commits", "Files"}[m.queryIndex()]
+		return alignBar(s.Brand.Render(" /["+scope+"] ")+terminalText(m.query())+s.SelectionBar.Render("█"),
+			fitHints(s, []keyHint{{"Enter", "apply"}, {"Esc", "clear"}}, nil, w), w)
+	}
+	if m.dialog != nil {
+		return " " + fitHints(s, []keyHint{{"Esc", "close"}, {"Ctrl+C", "quit"}}, nil, max(0, w-1))
+	}
+	var hints []keyHint
+	switch {
+	case m.data.op.InProgress:
+		hints = []keyHint{{"C", "continue"}, {"A", "abort"}, {"E", "lazygit"}, {"f", "Fork"}, {"Tab", "inspect"}}
+	case m.focus == paneWorkspaces:
+		hints = []keyHint{{"j/k", "move"}, {"Enter", "open"}, {"Space", "expand"}, {"w", "worktrees"}, {"d", "dirty"}, {"g", "group"}, {"B", "batch"}, {"/", "search"}}
+	case m.focus == paneRefs:
+		hints = []keyHint{{"j/k", "move"}, {"Enter", "checkout"}, {"J", "jump"}, {"m", "merge"}, {"b", "rebase"}, {"n", "branch"}, {"t", "tag"}, {"v", "compare"}, {"D", "del"}}
+	case m.stage.mode == stageStash:
+		hints = []keyHint{{"j/k", "move"}, {"Tab", "files/diff"}, {"a", "apply"}, {"p", "pop"}, {"x", "drop"}, {"V", "split"}, {"Esc", "back"}}
+	case m.stage.focus == stageDiff:
+		if !m.stage.raw && (m.stage.oldPtr != nil || m.stage.newPtr != nil) {
+			hints = []keyHint{{"Enter", "pull LFS file"}, {"L", "manage LFS"}, {"w", "show raw pointer"}, {"z", "zoom"}}
+			break
+		}
+		hints = []keyHint{{"j/k", "scroll"}, {"V", "split"}, {"Enter", "load"}, {"z", "zoom"}, {"Tab", "files"}}
+		if m.stage.mode == stageChanges {
+			hints = append(hints[:1], []keyHint{{"{/}", "hunk"}, {"Space", "stage hunk"}, {"V", "split"}, {"c", "commit"}, {"z", "zoom"}, {"Tab", "files"}}...)
+		}
+	case m.stage.mode == stageChanges:
+		hints = []keyHint{{"j/k", "move"}, {"Space", "stage"}, {"a", "all"}, {"u", "unstage"}, {"c", "commit"}, {"x", "discard"}, {"s", "stash"}, {"h", "hist"}, {"Tab", "diff"}}
+	case m.stage.b.sha != "":
+		hints = []keyHint{{"j/k", "move"}, {"Tab", "files"}, {"X", "swap A↔B"}, {"Esc", "clear compare"}, {"z", "zoom"}}
+	case m.stage.focus == stageFiles:
+		hints = []keyHint{{"j/k", "move"}, {"Enter", "diff"}, {"h", "hist"}, {"T", "tree/flat"}, {"i", "commit"}, {"z", "zoom"}}
+	default:
+		hints = []keyHint{{"j/k", "move"}, {"Tab", "files"}, {"Enter", "checkout"}, {"v", "compare"}, {"s", "sort"}, {"C", "pick"}, {"V", "revert"}, {"X", "reset"}, {"z", "zoom"}}
+	}
+	return " " + fitHints(s, hints, globalHints, max(0, w-2))
+}
+
+func (m *app) workspaceLines(w, h int) []string {
+	if h <= 0 {
+		return nil
+	}
+	if len(m.rows) == 0 {
+		return []string{m.styles.Muted.Render(" " + defaultText(m.busy, "No matching repositories."))}
+	}
+	start := visibleStart(m.selected, len(m.rows), h)
+	lines := make([]string, 0, h)
+	for i := start; i < min(len(m.rows), start+h); i++ {
+		lines = append(lines, m.workspaceRow(m.rows[i], i == m.selected, w))
+	}
+	return lines
+}
+
+type refRow struct {
+	kind, key, name, ref, group string
+	count                       int
+	branch                      model.BranchInfo
+	stash                       model.StashItem
+}
+
+func (m *app) refRows() []refRow {
+	if m.active.target() == "" {
+		return nil
+	}
+	d := &m.data
+	rows := []refRow{{kind: "changes", name: "Local Changes", count: len(d.changes)}, {kind: "commits", name: "All Commits"}}
+	addSection := func(name string, n int) {
+		rows = append(rows, refRow{kind: "section", key: name, name: name, count: n})
+	}
+	query := strings.ToLower(m.queries[1])
+	var local []model.BranchInfo
+	remote := make(map[string][]model.BranchInfo)
+	var order []string
+	remoteCount := 0
+	for _, b := range d.branches {
+		if b.IsRemote {
+			r := strings.TrimPrefix(b.FullRef, "refs/remotes/")
+			if strings.HasSuffix(r, "/HEAD") {
+				continue
+			}
+			name, _, _ := strings.Cut(r, "/")
+			if _, exists := remote[name]; !exists {
+				order = append(order, name)
+			}
+			remote[name] = append(remote[name], b)
+			remoteCount++
+		} else {
+			local = append(local, b)
+		}
+	}
+	addBranch := func(b model.BranchInfo) {
+		if query != "" && !strings.Contains(strings.ToLower(b.Name), query) {
+			return
+		}
+		rows = append(rows, refRow{kind: "branch", ref: b.FullRef, name: b.Name, branch: b})
+	}
+	addSection("Branches", len(local))
+	if query != "" || !m.refFold["Branches"] {
+		for _, b := range local {
+			addBranch(b)
+		}
+	}
+	addSection("Remotes", remoteCount)
+	if query != "" || !m.refFold["Remotes"] {
+		for _, name := range order {
+			key := "remote:" + name
+			rows = append(rows, refRow{kind: "remote", name: name, key: key, count: len(remote[name])})
+			if query != "" || !m.refFold[key] {
+				for _, b := range remote[name] {
+					addBranch(b)
+				}
+			}
+		}
+	}
+	addSection("Tags", len(d.tags))
+	if query != "" || !m.refFold["Tags"] {
+		for i, tag := range d.tags {
+			if query == "" && !m.showTags && i >= 50 {
+				rows = append(rows, refRow{kind: "more-tags", name: fmt.Sprintf("Show all %d tags…", len(d.tags))})
+				break
+			}
+			if query == "" || strings.Contains(strings.ToLower(tag.Name), query) {
+				rows = append(rows, refRow{kind: "tag", ref: "refs/tags/" + tag.Name, name: tag.Name})
+			}
+		}
+	}
+	addSection("Stashes", len(d.stashes))
+	if query != "" || !m.refFold["Stashes"] {
+		for _, st := range d.stashes {
+			full := st.Ref + " " + st.Message
+			if query == "" || strings.Contains(strings.ToLower(full), query) {
+				rows = append(rows, refRow{kind: "stash", name: full, stash: st})
+			}
+		}
+	}
+	if query != "" {
+		rows = slices.DeleteFunc(rows, func(row refRow) bool {
+			return row.kind == "section" || row.kind == "remote" ||
+				(row.kind == "commits" || row.kind == "changes") && !strings.Contains(strings.ToLower(row.name), query)
+		})
+	}
+	return rows
+}
+
+func (m *app) refLines(rows []refRow, w, h int) []string {
+	if h <= 0 {
+		return nil
+	}
+	if len(rows) == 0 {
+		message := "Select a repository to inspect refs."
+		if m.active.target() != "" {
+			message = "No matching refs."
+		}
+		return []string{m.styles.Muted.Render(" " + message)}
+	}
+	var lines []string
+	selected := min(m.refIndex, len(rows)-1)
+	start := visibleStart(selected, len(rows), h)
+	for i := start; i < min(len(rows), start+h); i++ {
+		r := rows[i]
+		rs, mark := rowStyle(m.styles, i == selected, m.focus == paneRefs)
+		label, right := terminalText(r.name), ""
+		labelStyle := rs.RepoRow
+		switch r.kind {
+		case "section", "remote":
+			fold := GlyphFoldOpen
+			if m.refFold[r.key] {
+				fold = GlyphFoldClosed
+			}
+			if r.kind == "remote" {
+				fold = "  " + fold
+			}
+			label = fold + " " + label
+			labelStyle = rs.GroupHeader
+			right = rs.Muted.Render(fmt.Sprintf("(%d)", r.count))
+		case "changes":
+			label = "≡ " + label
+			right = rs.UnstagedCount.Render(fmt.Sprint(r.count))
+			if m.stage.mode == stageChanges {
+				labelStyle = rs.SelectionBar
+			}
+		case "commits":
+			label = "● " + label
+			if m.stage.mode == stageCommits {
+				labelStyle = rs.SelectionBar
+			}
+		case "branch":
+			prefix := "  "
+			if r.branch.IsCurrent {
+				prefix = "✓ "
+				labelStyle = rs.SelectionBar
+			}
+			label = prefix + label
+			right = rs.RenderAheadBehind(r.branch.Ahead, r.branch.Behind)
+		case "tag":
+			label = "◇ " + label
+			labelStyle = rs.RepoRow.Foreground(tuiTagFg)
+			if i != selected {
+				labelStyle = labelStyle.Background(tuiTagBg)
+			}
+			mark += rs.RowSpace.Render("  ")
+		case "stash":
+			label = "  ▫ " + label
+		}
+		lines = append(lines, alignStyled(mark+labelStyle.Render(label), right, w, rs.RowSpace))
+	}
+	return lines
+}
+
+type resolvedMsg struct {
+	id        int
+	sha, name string
+	compare   bool
+	err       error
+}
+
+func (m *app) refsKey(k string) tea.Cmd {
+	rows := m.refRows()
+	if len(rows) == 0 {
+		return nil
+	}
+	m.refIndex = min(m.refIndex, len(rows)-1)
+	if index, ok := listMove(k, m.refIndex, len(rows), m.height-4); ok {
+		m.refIndex = index
+		return nil
+	}
+	if m.busy != "" {
+		return nil
+	}
+	r := rows[m.refIndex]
+	switch k {
+	case " ", "enter":
+		switch r.kind {
+		case "section", "remote":
+			m.refFold[r.key] = !m.refFold[r.key]
+		case "more-tags":
+			m.showTags = true
+		default:
+			if k != "enter" {
+				return nil
+			}
+			switch r.kind {
+			case "changes":
+				return m.showStage(stageChanges)
+			case "commits":
+				return m.showStage(stageCommits)
+			case "branch":
+				return m.checkoutBranch(r)
+			case "tag":
+				return m.checkoutDetached(r.ref, r.name, "Tag")
+			case "stash":
+				if m.stage.mode != stageStash {
+					m.stage.previous = m.stage.mode
+				}
+				m.stage.stash = r.stash
+				return m.showStage(stageStash)
+			}
+		}
+	case "J", "v":
+		if r.ref == "" {
+			return nil
+		}
+		ctx, svc, path := m.ctx, m.svc.branch, m.active.target()
+		id := m.repoLoad.id
+		return func() tea.Msg {
+			sha, err := svc.ResolveRefSHA(ctx, path, r.ref)
+			return resolvedMsg{id: id, sha: sha, name: r.name, compare: k == "v", err: err}
+		}
+	case "m", "b", "M", "n", "t", "e", "D", "u", "U":
+		return m.refAction(k, r)
+	}
+	return nil
+}
+
+func diffPushOptions(branches []model.BranchInfo) diff.PushOptions {
+	for _, b := range branches {
+		if b.IsCurrent {
+			remote, _, _ := strings.Cut(b.Upstream, "/")
+			return diff.PushOptions{Remote: remote, Branch: strings.TrimPrefix(b.FullRef, "refs/heads/")}
+		}
+	}
+	return diff.PushOptions{}
 }

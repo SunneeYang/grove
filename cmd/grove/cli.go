@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -145,14 +146,19 @@ func runCLI(ctx context.Context, svc services, opts cliOptions, out io.Writer) e
 		return err
 	}
 	var paths []string
+	names := make(map[string]string)
 	for _, repo := range repos {
 		if inGroup(opts.group, repo.Group) {
 			paths = append(paths, repo.Path)
+			names[repo.Path] = repo.Name
+			if repo.Group != "" {
+				names[repo.Path] = repo.Group + "/" + repo.Name
+			}
 		}
 	}
 	switch opts.command {
 	case "fetch":
-		return fetchCLI(ctx, svc, paths, out)
+		return fetchCLI(ctx, svc, paths, names, out)
 	case "health":
 		reports, err := svc.health.CheckAll(ctx, paths)
 		return errors.Join(err, printHealth(out, s, reports))
@@ -165,9 +171,20 @@ func runCLI(ctx context.Context, svc services, opts cliOptions, out io.Writer) e
 			result, err := svc.health.RunMaintenance(ctx, path, opts.maintenance)
 			lines := maintenanceLines(result)
 			if err != nil {
-				lines = append(lines, terminalText(err.Error()))
+				lines = append(lines, "✕ "+terminalText(err.Error()))
 			}
-			if _, err := fmt.Fprintf(out, "%s\n  %s\n", terminalText(path), strings.Join(lines, "\n  ")); err != nil {
+			for i, line := range lines {
+				switch {
+				case strings.HasPrefix(line, "✓"):
+					lines[i] = s.HealthOK.Render(line)
+				case strings.HasPrefix(line, "•"):
+					lines[i] = s.Brand.Render(line)
+				case strings.HasPrefix(line, "✕"):
+					lines[i] = s.HealthErr.Render(line)
+				}
+			}
+			heading := s.Brand.Render("◆ "+terminalText(filepath.Base(path))) + "  " + s.Muted.Render(terminalText(path))
+			if _, err := fmt.Fprintf(out, "%s\n  %s\n", heading, strings.Join(lines, "\n  ")); err != nil {
 				return err
 			}
 			if err != nil || maintenanceFailed(result) {
@@ -185,14 +202,28 @@ func runCLI(ctx context.Context, svc services, opts cliOptions, out io.Writer) e
 	return nil
 }
 
-func fetchCLI(ctx context.Context, svc services, paths []string, out io.Writer) error {
+func fetchCLI(ctx context.Context, svc services, paths []string, names map[string]string, out io.Writer) error {
 	events, unsubscribe := svc.bus.Subscribe(len(paths) + 1)
 	printed := make(chan error, 1)
+	s := NewStyles()
+	countWidth, nameWidth := len(strconv.Itoa(max(1, len(paths)))), 0
+	for _, name := range names {
+		nameWidth = max(nameWidth, lipgloss.Width(terminalText(name)))
+	}
 	go func() {
 		var err error
 		for event := range events {
 			if event.Type == model.EventBatchProgress && event.Batch != nil && err == nil {
-				_, err = fmt.Fprintln(out, fetchProgress(*event.Batch))
+				progress := *event.Batch
+				name := defaultText(names[progress.Item.RepoPath], defaultText(progress.Item.RepoName, progress.Item.RepoPath))
+				icon, state := s.HealthOK.Render("✓"), "fetched"
+				if progress.Item.Skipped {
+					icon, state = s.Muted.Render("○"), "skipped: "+progress.Item.Output
+				} else if progress.Item.Error != "" {
+					icon, state = s.HealthErr.Render("✕"), "failed: "+progress.Item.Error
+				}
+				_, err = fmt.Fprintf(out, "[%*d/%d] %s %s  %s\n", countWidth, progress.Completed, progress.Total, icon,
+					fit(terminalText(name), max(nameWidth, lipgloss.Width(terminalText(name)))), terminalText(state))
 			}
 		}
 		printed <- err
@@ -202,7 +233,8 @@ func fetchCLI(ctx context.Context, svc services, paths []string, out io.Writer) 
 	if printErr := <-printed; printErr != nil {
 		return errors.Join(err, printErr)
 	}
-	_, printErr := fmt.Fprintln(out, fetchSummary(result))
+	summary := batchSummary(result)
+	_, printErr := fmt.Fprintln(out, s.HeaderRule.Render(strings.Repeat("─", lipgloss.Width(summary)))+"\n"+s.Brand.Render(summary))
 	if result.Failed > 0 {
 		err = errors.Join(err, fmt.Errorf("fetch failed in %d repos", result.Failed))
 	}
@@ -225,19 +257,28 @@ func fetchProgress(progress model.BatchProgress) string {
 	return fmt.Sprintf("[%d/%d] %s  %s", progress.Completed, progress.Total, terminalText(name), terminalText(state))
 }
 
-func fetchSummary(result model.BatchResult) string {
-	return fmt.Sprintf("Fetch complete · %d succeeded · %d failed · %d skipped", result.Succeeded, result.Failed, result.Skipped)
+func batchSummary(result model.BatchResult) string {
+	action := "Fetch"
+	if result.Operation == "pull" {
+		action = "Pull"
+	}
+	return fmt.Sprintf("%s complete · %d succeeded · %d failed · %d skipped", action, result.Succeeded, result.Failed, result.Skipped)
 }
 
 func printStatus(out io.Writer, s Styles, repos []model.RepoSummary, group string, dirtyOnly bool) error {
 	rows := [][]string{{"Group", "Repo", "Branch", "S/U/?", "↑/↓", "WT", "Health"}}
+	dirty, trees := 0, 0
 	for _, repo := range repos {
 		if !inGroup(group, repo.Group) || (dirtyOnly && !isDirty(repo)) {
 			continue
 		}
+		if isDirty(repo) {
+			dirty++
+		}
+		trees += repo.WorktreeCount
 		wt := s.Muted.Render(strconv.Itoa(repo.WorktreeCount))
 		if repo.WorktreeCount > 1 {
-			wt = s.WorktreeBadge.Render(strconv.Itoa(repo.WorktreeCount))
+			wt = s.RenderWorktreeBadge(repo.WorktreeCount)
 		}
 		rows = append(rows, []string{
 			s.TabInactive.Render(terminalText(repo.Group)),
@@ -249,7 +290,16 @@ func printStatus(out io.Writer, s Styles, repos []model.RepoSummary, group strin
 			s.RenderHealthDot(repo.HealthStatus),
 		})
 	}
-	return printTable(out, s, rows, []bool{false, false, false, false, false, true, false})
+	if len(rows) > 1 {
+		command := "status"
+		if dirtyOnly {
+			command = "dirty"
+		}
+		if _, err := fmt.Fprintf(out, "%s  %d repos · %d dirty · %d wt\n", s.Brand.Render("◆ grove "+command), len(rows)-1, dirty, trees); err != nil {
+			return err
+		}
+	}
+	return printTable(out, s, rows, []bool{false, false, false, false, true, true, false})
 }
 
 func printHealth(out io.Writer, s Styles, reports []model.HealthReport) error {
@@ -269,7 +319,7 @@ func printHealth(out io.Writer, s Styles, reports []model.HealthReport) error {
 		}
 		perf := s.Muted.Render("–")
 		if len(report.MissingPerfConfig) > 0 {
-			perf = s.HealthWarn.Render(strings.Join(report.MissingPerfConfig, ", "))
+			perf = s.HealthWarn.Render(terminalText(strings.Join(report.MissingPerfConfig, ", ")))
 		}
 		rows = append(rows, []string{
 			s.RepoName.Render(terminalText(report.RepoName)),
@@ -300,17 +350,25 @@ func printHealth(out io.Writer, s Styles, reports []model.HealthReport) error {
 }
 
 func printTable(out io.Writer, s Styles, rows [][]string, rightAlign []bool) error {
+	if len(rows) < 2 {
+		_, err := fmt.Fprintln(out, "No matching repositories.")
+		return err
+	}
 	widths := make([]int, len(rows[0]))
 	for _, row := range rows {
 		for col, cell := range row {
 			widths[col] = max(widths[col], lipgloss.Width(cell))
 		}
 	}
+	tableWidth := (len(widths) - 1) * 2
+	for _, w := range widths {
+		tableWidth += w
+	}
 	for index, row := range rows {
 		var line strings.Builder
 		for col, cell := range row {
 			if index == 0 {
-				cell = s.GroupHeader.Render(cell)
+				cell = s.Brand.Render(cell)
 			}
 			pad := widths[col] - lipgloss.Width(cell)
 			if col < len(rightAlign) && rightAlign[col] {
@@ -330,14 +388,7 @@ func printTable(out io.Writer, s Styles, rows [][]string, rightAlign []bool) err
 			return err
 		}
 		if index == 0 {
-			var rule strings.Builder
-			for col, w := range widths {
-				rule.WriteString(s.HeaderRule.Render(strings.Repeat("─", w)))
-				if col < len(widths)-1 {
-					rule.WriteString("  ")
-				}
-			}
-			if _, err := fmt.Fprintln(out, rule.String()); err != nil {
+			if _, err := fmt.Fprintln(out, s.HeaderRule.Render(strings.Repeat("─", tableWidth))); err != nil {
 				return err
 			}
 		}
@@ -355,8 +406,10 @@ func maintenanceLines(result model.MaintenanceResult) []string {
 	for _, step := range result.Steps {
 		if step.Error != "" {
 			lines = append(lines, "✕ "+terminalText(step.Action)+"  "+terminalText(step.Error))
-		} else {
+		} else if result.DryRun {
 			lines = append(lines, "• "+terminalText(step.Action))
+		} else {
+			lines = append(lines, "✓ "+terminalText(step.Action))
 		}
 	}
 	if len(result.DeletedRefs) > 0 {

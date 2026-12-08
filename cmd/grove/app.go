@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -16,10 +17,17 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"grove/internal/config"
-	"grove/internal/core/diff"
+	"grove/internal/core/branch"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
-	"grove/internal/core/worktree"
+)
+
+type paneFocus int
+
+const (
+	paneWorkspaces paneFocus = iota
+	paneRefs
+	paneStage
 )
 
 type repoRow struct {
@@ -47,52 +55,77 @@ func (r repoRow) target() string {
 }
 
 func (r repoRow) matches(other repoRow) bool {
-	if r.group != other.group || r.repoPath() != other.repoPath() {
-		return false
-	}
-	if r.tree == nil || other.tree == nil {
-		return r.tree == nil && other.tree == nil
-	}
-	return r.tree.Path == other.tree.Path
+	return r.group == other.group && r.repoPath() == other.repoPath() && r.target() == other.target() &&
+		(r.tree == nil) == (other.tree == nil)
 }
 
-type preview struct {
-	path   string
-	files  []model.FileChange
-	file   int
-	lines  []model.DiffLine
-	offset int
-	result model.FileDiff
-	busy   bool
-	err    error
+type repoData struct {
+	branches     []model.BranchInfo
+	tags         []model.TagInfo
+	stashes      []model.StashItem
+	changes      []model.FileChange
+	changeErr    error
+	head, branch string
+	dirty        bool
+	op           model.RepoOperationState
+	progress     branch.RebaseProgress
+	flow         model.GitFlowConfig
+	lfs          model.LFSStatus
+	err          error
 }
 
 type app struct {
-	ctx      context.Context
-	svc      services
-	styles   Styles
-	groups   []string
-	group    string
-	repos    []model.RepoSummary
-	rows     []repoRow
-	selected int
-	expanded map[string]bool
-	folded   map[string]bool
-	health   map[string]model.HealthStatus
-
+	ctx           context.Context
+	cfg           *config.Config
+	svc           services
+	styles        Styles
+	output        io.Writer
 	width, height int
-	dirtyOnly     bool
-	searching     bool
-	query         string
-	focusDiff     bool
-	preview       preview
-	previewID     int
-	cancelPreview context.CancelFunc
+	focus, rail   paneFocus
+	hidden        [2]bool
+	zoom          bool
 
-	dialog      *dialog
-	busy        string
-	notice      string
-	fetchStream <-chan model.Event
+	groups               []string
+	group                string
+	repos                []model.RepoSummary
+	rows                 []repoRow
+	selected             int
+	expanded, folded     map[string]bool
+	health               map[string]model.HealthStatus
+	dirtyOnly, multiOnly bool
+
+	active       repoRow
+	data         repoData
+	repoLoad     request
+	refIndex     int
+	refFold      map[string]bool
+	showTags     bool
+	stage        stageState
+	searching    bool
+	queries      [4]string
+	dialog       *dialog
+	busy, notice string
+	fetchStream  <-chan model.Event
+}
+
+type request struct {
+	id     int
+	cancel context.CancelFunc
+}
+
+func (r *request) stop() {
+	if r.cancel != nil {
+		r.cancel()
+		r.cancel = nil
+	}
+	r.id++
+}
+
+func (r *request) start(parent context.Context) (context.Context, int) {
+	r.stop()
+	ctx, cancel := context.WithCancel(parent)
+	r.cancel = cancel
+	return ctx, r.id
 }
 
 type scanMsg struct {
@@ -100,17 +133,9 @@ type scanMsg struct {
 	err   error
 }
 
-type filesMsg struct {
-	id    int
-	files []model.FileChange
-	err   error
-}
-
-type diffMsg struct {
-	id     int
-	result model.FileDiff
-	lines  []model.DiffLine
-	err    error
+type repoMsg struct {
+	id   int
+	data repoData
 }
 
 type actionMsg struct {
@@ -120,16 +145,20 @@ type actionMsg struct {
 	origin *dialog
 }
 
+type externalErrorMsg struct{ err error }
+type lazygitReady struct {
+	cmd  *exec.Cmd
+	path string
+	err  error
+}
 type lazygitExited struct {
 	path string
 	err  error
 }
-
 type fetchEventMsg struct {
 	stream   <-chan model.Event
 	progress model.BatchProgress
 }
-
 type fetchDoneMsg struct {
 	repos  []model.RepoSummary
 	result model.BatchResult
@@ -138,12 +167,10 @@ type fetchDoneMsg struct {
 
 func newApp(ctx context.Context, cfg *config.Config, svc services, group string) *app {
 	return &app{
-		ctx: ctx, svc: svc, styles: NewStyles(),
-		groups: slices.Clone(cfg.Groups.Order), group: group,
-		width: 100, height: 30,
-		expanded: make(map[string]bool), folded: make(map[string]bool),
-		health: make(map[string]model.HealthStatus),
-		busy:   "Scanning repositories…",
+		ctx: ctx, cfg: cfg, svc: svc, styles: NewStyles(), output: io.Discard,
+		groups: slices.Clone(cfg.Groups.Order), group: group, width: 100, height: 30,
+		expanded: make(map[string]bool), folded: make(map[string]bool), refFold: make(map[string]bool),
+		health: make(map[string]model.HealthStatus), busy: "Scanning repositories…",
 	}
 }
 
@@ -160,7 +187,6 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = max(1, msg.Width), max(1, msg.Height)
-		m.scrollDiff(0)
 	case tea.KeyMsg:
 		cmd = m.key(msg)
 	case scanMsg:
@@ -168,23 +194,60 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err == nil {
 			m.repos = msg.repos
 			clear(m.health)
-		}
-		m.setNotice("", msg.err)
-		m.rebuildRows()
-		cmd = m.selectPreview(true)
-	case filesMsg:
-		if msg.id == m.previewID {
-			p := &m.preview
-			p.files, p.err, p.busy = msg.files, msg.err, false
-			if p.err == nil && len(p.files) > 0 {
-				p.file = 0
-				cmd = m.loadDiff(false)
+			m.rebuildRows()
+			m.syncActive()
+			if m.active.target() == "" {
+				cmd = m.activate(m.current(), false)
+			} else {
+				cmd = m.loadRepo()
 			}
 		}
-	case diffMsg:
-		if msg.id == m.previewID {
-			m.preview.result, m.preview.lines = msg.result, msg.lines
-			m.preview.err, m.preview.busy = msg.err, false
+		m.setNotice("", msg.err)
+	case repoMsg:
+		if msg.id == m.repoLoad.id {
+			enteredConflict := msg.data.op.HasConflicts && !m.data.op.HasConflicts
+			m.data = msg.data
+			m.setNotice(m.notice, msg.data.err)
+			if enteredConflict {
+				if m.dialog != nil && m.dialog.kind == "results" {
+					m.dialog = nil
+				}
+				m.jumpFocus(paneStage)
+			}
+			switch m.stage.mode {
+			case stageChanges:
+				cmd = m.inspect()
+			case stageStash:
+				index := slices.IndexFunc(m.data.stashes, func(st model.StashItem) bool { return st.Hash == m.stage.stash.Hash })
+				if index >= 0 {
+					m.stage.stash = m.data.stashes[index]
+					cmd = m.inspect()
+				} else if m.data.err == nil {
+					cmd = m.showStage(m.stage.previous)
+				}
+			}
+		}
+	case graphMsg:
+		cmd = m.applyGraph(msg)
+	case inspectorMsg:
+		cmd = m.applyInspector(msg)
+	case patchMsg:
+		m.applyPatch(msg)
+	case resolvedMsg:
+		if msg.id != m.repoLoad.id {
+			break
+		}
+		if msg.err == nil {
+			if msg.compare {
+				cmd = m.markCompare(msg.sha, msg.name)
+			} else {
+				m.stage.mode, m.stage.focus = stageCommits, stageGraph
+				m.jumpFocus(paneStage)
+				m.stage.filePath, m.queries[2], m.stage.selectSHA = "", "", msg.sha
+				cmd = m.loadGraph(false)
+			}
+		} else {
+			m.setNotice("", msg.err)
 		}
 	case fetchEventMsg:
 		if msg.stream == m.fetchStream {
@@ -194,31 +257,40 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case fetchDoneMsg:
 		m.busy, m.fetchStream = "", nil
 		m.repos = msg.repos
-		m.setNotice(fetchSummary(msg.result), msg.err)
-		var firstFailure string
+		m.setNotice(batchSummary(msg.result), msg.err)
 		for _, item := range msg.result.Items {
 			delete(m.health, item.RepoPath)
-			if firstFailure == "" && item.Error != "" {
-				firstFailure = terminalText(item.RepoName + ": " + item.Error)
+			if item.Error != "" {
+				m.setNotice(m.notice+" · "+item.RepoName, errors.New(item.Error))
+				break
 			}
 		}
-		if firstFailure != "" {
-			m.notice += " · " + firstFailure
-		}
 		m.rebuildRows()
-		cmd = m.selectPreview(true)
+		m.syncActive()
+		cmd = m.loadRepo()
+	case lazygitReady:
+		if msg.err != nil {
+			m.busy = ""
+			m.setNotice("", msg.err)
+		} else {
+			cmd = tea.ExecProcess(msg.cmd, func(err error) tea.Msg { return lazygitExited{msg.path, err} })
+		}
 	case lazygitExited:
-		cmd = m.mutate(msg.path, "Refreshing repository…", nil, func(context.Context) ([]string, error) {
-			return nil, msg.err
-		})
+		cmd = m.mutate(msg.path, "Refreshing repository…", nil, func(context.Context) ([]string, error) { return nil, msg.err })
 	case actionMsg:
 		m.busy = ""
 		m.applyAction(msg)
-		if msg.repo.Path != "" || m.preview.path != m.current().target() {
-			cmd = m.selectPreview(true)
+		if msg.repo.Path == m.active.repoPath() && msg.repo.Path != "" {
+			cmd = m.loadRepo()
 		}
 	case externalErrorMsg:
 		m.setNotice("", msg.err)
+	case clipboardMsg:
+		if msg.err != nil {
+			m.setNotice("", msg.err)
+		} else {
+			m.setNotice("Copied "+msg.short, nil)
+		}
 	case worktreesMsg:
 		if m.dialog == msg.origin {
 			m.dialog.loadTrees(msg.trees, msg.err)
@@ -230,130 +302,513 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.health[msg.origin.repoPath] = msg.report.Status
 			}
 		}
+	case checkoutMsg:
+		cmd = m.applyCheckout(msg)
+	case amendSubjectMsg:
+		if m.dialog == msg.origin && msg.origin.checked(0) && msg.origin.value(0) == "" {
+			msg.origin.fields[0].value = terminalText(msg.subject)
+			msg.origin.err = msg.err
+		}
+	case lfsDialogMsg:
+		cmd = m.applyLFSDialog(msg)
 	}
 	return m, cmd
 }
 
 func (m *app) key(key tea.KeyMsg) tea.Cmd {
-	if key.String() == "ctrl+c" {
-		return tea.Quit
+	k := key.String()
+	if k == "ctrl+c" {
+		return m.quit()
 	}
 	if m.dialog != nil {
 		return m.dialogKey(key)
 	}
 	if m.searching {
-		switch key.String() {
-		case "esc":
-			m.query, m.searching = "", false
+		switch k {
 		case "enter":
 			m.searching = false
-			return nil
+		case "esc":
+			m.searching = false
+			return m.applySearch("")
 		default:
-			m.query = editInput(m.query, key)
+			return m.applySearch(editInput(m.query(), key))
 		}
-		m.rebuildRows()
-		return m.selectPreview(false)
+		return nil
 	}
-
-	row := m.current()
-	switch key.String() {
+	switch k {
 	case "q":
-		return tea.Quit
+		return m.quit()
 	case "?":
 		m.dialog = &dialog{kind: "help"}
+	case "1", "2", "3":
+		m.jumpFocus(paneFocus(k[0] - '1'))
+	case "[", "]":
+		target := paneWorkspaces
+		if k == "]" {
+			target = paneRefs
+		}
+		switch {
+		case m.width < narrowWidth:
+			m.jumpFocus(target)
+		case m.width < wideWidth && m.rail != target:
+			m.hidden[target], m.rail = false, target
+			if m.focus != paneStage {
+				m.jumpFocus(target)
+			}
+		default:
+			m.hidden[target] = !m.hidden[target]
+			if m.hidden[target] && m.focus == target {
+				m.jumpFocus(paneStage)
+			}
+		}
+	case "z":
+		m.zoom = !m.zoom
+	case "esc":
+		if m.zoom {
+			m.zoom = false
+			return nil
+		}
+		if m.focus == paneStage {
+			return m.stageEscape()
+		}
+		return m.applySearch("")
 	case "/":
 		m.searching = true
-	case "esc":
-		m.query = ""
-		m.rebuildRows()
-		return m.selectPreview(false)
-	case "d":
-		m.dirtyOnly = !m.dirtyOnly
-		m.rebuildRows()
-		return m.selectPreview(false)
-	case "tab":
-		m.focusDiff = !m.focusDiff
-	case "j", "down":
-		return m.move(1)
-	case "k", "up":
-		return m.move(-1)
-	case "pgdown":
-		if m.focusDiff {
-			m.scrollDiff(m.diffViewportHeight())
-		}
-	case "pgup":
-		if m.focusDiff {
-			m.scrollDiff(-m.diffViewportHeight())
-		}
-	case " ":
-		if len(m.rows) != 0 && !m.focusDiff {
-			if row.repo == nil {
-				m.folded[row.group] = !m.folded[row.group]
-			} else {
-				m.expanded[row.repo.Path] = !m.expanded[row.repo.Path]
+	case "g", "0":
+		oldGroup := m.group
+		m.group = ""
+		if k == "g" {
+			groups := m.groupOptions()
+			index := slices.Index(groups, oldGroup) + 1
+			if index < len(groups) {
+				m.group = groups[index]
 			}
-			m.rebuildRows()
-			return m.selectPreview(false)
 		}
-	case "n", "p", "L", "s", "c":
-		if m.focusDiff && m.busy == "" {
-			return m.diffKey(key.String(), row)
+		m.rebuildRows()
+	case "tab", "shift+tab":
+		delta := 1
+		if k == "shift+tab" {
+			delta = -1
 		}
-	case "r":
-		if m.busy == "" {
-			m.busy, m.notice = "Scanning repositories…", ""
-			m.stopPreview()
+		if m.focus == paneStage {
+			m.cycleStage(delta)
+			return nil
+		}
+		m.cyclePane(delta)
+	case "h", "l", "left", "right":
+		return m.horizontal(k)
+	case "r", "R", "F", "P", "p", "S", "H", "L", "G", "E", "o", "f", "O", "C", "A":
+		if m.busy != "" {
+			return nil
+		}
+		if k == "R" {
+			m.busy = "Scanning repositories…"
+			m.stopLoads()
 			return m.Init()
 		}
-	case "R":
-		if row.repo != nil && m.busy == "" {
-			return m.mutate(row.repo.Path, "Refreshing repository…", nil, nil)
+		if m.active.target() == "" {
+			return nil
 		}
-	case "F", "ctrl+f":
-		if m.busy == "" && len(m.rows) > 0 {
-			if key.String() == "F" && row.repo != nil {
-				return m.fetch([]string{row.repo.Path})
-			}
-			var paths []string
-			for _, repo := range m.repos {
-				if repo.Group == row.group {
-					paths = append(paths, repo.Path)
-				}
-			}
-			return m.fetch(paths)
-		}
-	case "enter":
-		if row.target() != "" && m.busy == "" {
-			return m.lazygit(row)
-		}
-	case "f", "o":
-		if path := row.target(); path != "" {
-			tool := workspace.ToolGitGUI
-			if key.String() == "o" {
-				tool = workspace.ToolEditor
-			}
-			ctx, ws := m.ctx, m.svc.workspace
-			return func() tea.Msg { return externalErrorMsg{ws.OpenExternal(ctx, path, tool)} }
-		}
-	case "w", "H":
-		if row.repo != nil && m.busy == "" {
-			if key.String() == "w" {
-				return m.openWorktrees(row)
-			}
-			return m.openHealth(row.repo.Path)
-		}
+		return m.repoKey(k)
 	default:
-		n, err := strconv.Atoi(key.String())
-		if err == nil && n >= 0 && n <= min(9, len(m.groups)) {
-			m.group = ""
-			if n > 0 {
-				m.group = m.groups[n-1]
-			}
-			m.rebuildRows()
-			return m.selectPreview(false)
+		switch m.focus {
+		case paneWorkspaces:
+			return m.workspaceKey(k)
+		case paneRefs:
+			return m.refsKey(k)
+		case paneStage:
+			return m.stageKey(k)
 		}
 	}
 	return nil
+}
+
+func (m *app) jumpFocus(pane paneFocus) {
+	m.focus = pane
+	if pane != paneStage {
+		m.hidden[pane], m.rail = false, pane
+	}
+}
+
+func (m *app) cyclePane(delta int) {
+	for range 3 {
+		next := paneFocus((int(m.focus) + delta + 3) % 3)
+		m.focus = next
+		if next == paneStage || !m.hidden[next] {
+			m.jumpFocus(next)
+			return
+		}
+	}
+}
+
+func (m *app) horizontal(k string) tea.Cmd {
+	left := k == "h" || k == "left"
+	if m.focus == paneStage {
+		if m.stage.focus == stageFiles && k == "h" {
+			if _, ok := m.stage.file(); ok {
+				return m.fileHistory()
+			}
+		}
+		if m.stage.focus == stageDiff && (k == "left" || k == "right") {
+			m.scrollHorizontal(left)
+			return nil
+		}
+		if m.stage.focus == stageDiff && left {
+			m.stage.focus = stageFiles
+			return nil
+		}
+		if m.stage.focus == stageFiles && !left {
+			m.stage.focus = stageDiff
+			return nil
+		}
+	}
+	delta := 1
+	if left {
+		delta = -1
+	}
+	m.cyclePane(delta)
+	return nil
+}
+
+func (m *app) cycleStage(delta int) {
+	if m.stage.mode != stageCommits {
+		if m.stage.focus == stageFiles {
+			m.stage.focus = stageDiff
+		} else {
+			m.stage.focus = stageFiles
+		}
+		return
+	}
+	if m.stage.metadata && m.stage.b.sha == "" {
+		if m.stage.focus == stageGraph {
+			m.stage.focus = stageDiff
+		} else {
+			m.stage.focus = stageGraph
+		}
+		return
+	}
+	m.stage.focus = stageFocus((int(m.stage.focus) + delta + 3) % 3)
+}
+
+func (m *app) repoKey(k string) tea.Cmd {
+	svc, path := m.svc, m.active.target()
+	switch k {
+	case "r":
+		return m.mutate(m.active.repoPath(), "Refreshing repository…", nil, nil)
+	case "F":
+		return m.batch([]string{m.active.repoPath()}, false)
+	case "P":
+		m.dialog = &dialog{kind: "pull"}
+	case "p":
+		if m.focus == paneStage && m.stage.mode == stageStash {
+			return m.applyStash("pop", m.stage.stash)
+		}
+		if m.guardOperation() {
+			return nil
+		}
+		branches := m.data.branches
+		return m.repoAction("Pushing…", nil, func(ctx context.Context) (string, error) {
+			opts := diffPushOptions(branches)
+			return svc.diff.Push(ctx, path, opts)
+		})
+	case "S":
+		m.openStash("")
+	case "H":
+		return m.openHealth(m.active.repoPath())
+	case "L":
+		return m.openLFS()
+	case "G":
+		return m.openFlow()
+	case "E":
+		return m.lazygit()
+	case "f", "o":
+		tool := workspace.ToolGitGUI
+		if k == "o" {
+			tool = workspace.ToolEditor
+		}
+		ctx := m.ctx
+		return func() tea.Msg { return externalErrorMsg{svc.workspace.OpenExternal(ctx, path, tool)} }
+	case "O":
+		ctx := m.ctx
+		return func() tea.Msg {
+			url, err := svc.diff.BuildMRURL(ctx, path, "")
+			if err == nil {
+				err = openMRURL(ctx, url)
+			}
+			return externalErrorMsg{err}
+		}
+	case "C":
+		if m.data.op.InProgress {
+			return m.branchAction("Continuing operation…", nil, func(ctx context.Context) (model.BranchOpResult, error) {
+				return svc.branch.ContinueOperation(ctx, path)
+			})
+		}
+		return m.stageKey(k)
+	case "A":
+		if m.data.op.InProgress {
+			m.openConfirm("Abort "+string(m.data.op.Kind), "Abort the current Git operation?", true, "", func(ctx context.Context, _ bool) (string, error) {
+				return "Operation aborted", svc.branch.AbortOperation(ctx, path)
+			})
+		}
+	}
+	return nil
+}
+
+func openMRURL(ctx context.Context, url string) error {
+	for _, name := range []string{"open", "xdg-open"} {
+		if path, err := exec.LookPath(name); err == nil {
+			return exec.CommandContext(ctx, path, url).Run()
+		}
+	}
+	return errors.New("open merge request URL: neither open nor xdg-open found on PATH")
+}
+
+func (m *app) guardOperation() bool {
+	if !m.data.op.InProgress {
+		return false
+	}
+	m.setNotice("Finish or abort the current Git operation first.", nil)
+	return true
+}
+
+func (m *app) stopLoads() {
+	m.repoLoad.stop()
+	m.stage.graphLoad.stop()
+	m.stage.previewLoad.stop()
+}
+
+func (m *app) quit() tea.Cmd {
+	m.stopLoads()
+	return tea.Quit
+}
+
+func (m *app) current() repoRow {
+	if m.selected < 0 || m.selected >= len(m.rows) {
+		return repoRow{}
+	}
+	return m.rows[m.selected]
+}
+
+func (m *app) syncActive() {
+	old := m.active
+	if old.repo == nil {
+		return
+	}
+	for i := range m.repos {
+		r := &m.repos[i]
+		if r.Path != old.repo.Path {
+			continue
+		}
+		m.active = repoRow{group: r.Group, repo: r}
+		if old.tree != nil {
+			for j := range r.Worktrees {
+				if r.Worktrees[j].Path == old.tree.Path && !r.Worktrees[j].IsPrunable {
+					m.active.tree = &r.Worktrees[j]
+					break
+				}
+			}
+		}
+		return
+	}
+	m.active = repoRow{}
+	m.data = repoData{}
+	m.resetStage()
+}
+
+func (m *app) activate(row repoRow, jump bool) tea.Cmd {
+	if row.target() == "" {
+		return nil
+	}
+	m.active, m.data = row, repoData{}
+	m.resetStage()
+	m.refIndex, m.showTags = 1, false
+	clear(m.refFold)
+	clear(m.queries[1:])
+	if jump {
+		m.jumpFocus(paneStage)
+	}
+	return m.loadRepo()
+}
+
+func (m *app) resetStage() {
+	m.stopLoads()
+	graphLoad, previewLoad := m.stage.graphLoad, m.stage.previewLoad
+	m.stage = newStage()
+	m.stage.graphLoad, m.stage.previewLoad = graphLoad, previewLoad
+}
+
+func (m *app) loadRepo() tea.Cmd {
+	path, row := m.active.target(), m.active
+	if path == "" {
+		return nil
+	}
+	ctx, id := m.repoLoad.start(m.ctx)
+	svc := m.svc
+	head, branchName := row.repo.HeadSHA, row.repo.Branch
+	if row.tree != nil {
+		head, branchName = row.tree.HeadSHA, row.tree.Branch
+	}
+	repoCmd := func() tea.Msg {
+		var d repoData
+		if err := requireCheckout(path); err != nil {
+			d.err = err
+			return repoMsg{id, d}
+		}
+		d.head, d.branch = head, branchName
+		var err error
+		d.branches, err = svc.branch.ListBranches(ctx, path)
+		d.err = errors.Join(d.err, err)
+		d.tags, err = svc.branch.ListTags(ctx, path, math.MaxInt32)
+		d.err = errors.Join(d.err, err)
+		d.stashes, err = svc.stash.List(ctx, path)
+		d.err = errors.Join(d.err, err)
+		d.op, d.progress, err = svc.branch.OperationStateWithProgress(ctx, path)
+		d.err = errors.Join(d.err, err)
+		d.flow, err = svc.gitflow.Detect(ctx, path)
+		d.err = errors.Join(d.err, err)
+		d.lfs, err = svc.lfs.Status(ctx, path)
+		d.err = errors.Join(d.err, err)
+		d.changes, d.changeErr = svc.diff.ListChanges(ctx, path)
+		d.dirty = len(d.changes) > 0 || d.changeErr != nil
+		return repoMsg{id, d}
+	}
+	if m.data.head != head && m.queries[2] == "" && m.stage.filePath == "" {
+		m.stage.selectSHA = head
+	}
+	return tea.Batch(repoCmd, m.loadGraph(false))
+}
+
+func (m *app) batch(paths []string, pull bool) tea.Cmd {
+	if len(paths) == 0 {
+		m.setNotice("No matching repositories.", nil)
+		return nil
+	}
+	ctx, svc := m.ctx, m.svc
+	stream, unsubscribe := svc.bus.Subscribe(len(paths) + 1)
+	m.fetchStream = stream
+	m.busy, m.notice = "Fetching repositories…", ""
+	run := svc.workspace.BatchFetch
+	if pull {
+		m.busy = "Pulling repositories…"
+		run = svc.workspace.BatchPullFF
+	}
+	return tea.Batch(listenFetch(stream), func() tea.Msg {
+		defer unsubscribe()
+		result, err := run(ctx, paths)
+		return fetchDoneMsg{svc.workspace.GetCached(), result, err}
+	})
+}
+
+func listenFetch(stream <-chan model.Event) tea.Cmd {
+	return func() tea.Msg {
+		for event := range stream {
+			if event.Type == model.EventBatchProgress && event.Batch != nil {
+				return fetchEventMsg{stream, *event.Batch}
+			}
+		}
+		return nil
+	}
+}
+
+func (m *app) lazygit() tea.Cmd {
+	target, repoPath, ctx := m.active.target(), m.active.repoPath(), m.ctx
+	m.busy, m.notice = "Opening lazygit…", ""
+	return func() tea.Msg {
+		if err := requireCheckout(target); err != nil {
+			return lazygitReady{err: err}
+		}
+		path, err := exec.LookPath("lazygit")
+		if err != nil {
+			for _, dir := range []string{"/opt/homebrew/bin", "/usr/local/bin"} {
+				path, err = exec.LookPath(filepath.Join(dir, "lazygit"))
+				if err == nil {
+					break
+				}
+			}
+		}
+		if err != nil {
+			return lazygitReady{err: err}
+		}
+		cmd := exec.CommandContext(ctx, path)
+		cmd.Dir = target
+		return lazygitReady{cmd: cmd, path: repoPath}
+	}
+}
+
+func requireCheckout(path string) error {
+	if _, err := os.Stat(filepath.Join(path, ".git")); err != nil {
+		return fmt.Errorf("checkout %q: %w", path, err)
+	}
+	return nil
+}
+
+func (m *app) mutate(repoPath, label string, origin *dialog, run func(context.Context) ([]string, error)) tea.Cmd {
+	m.busy, m.notice = label, ""
+	ctx, ws := m.ctx, m.svc.workspace
+	return func() tea.Msg {
+		result := actionMsg{origin: origin}
+		if run != nil {
+			result.lines, result.err = run(ctx)
+		}
+		repo, err := ws.RefreshRepo(ctx, repoPath)
+		result.repo, result.err = repo, errors.Join(result.err, err)
+		return result
+	}
+}
+
+func (m *app) repoAction(label string, origin *dialog, run func(context.Context) (string, error)) tea.Cmd {
+	path := m.active.target()
+	return m.mutate(m.active.repoPath(), label, origin, func(ctx context.Context) ([]string, error) {
+		if err := requireCheckout(path); err != nil {
+			return nil, err
+		}
+		output, err := run(ctx)
+		if output == "" && err == nil {
+			output = strings.TrimSuffix(label, "…") + " complete"
+		}
+		if output == "" {
+			return nil, err
+		}
+		return []string{terminalText(output)}, err
+	})
+}
+
+func (m *app) branchAction(label string, origin *dialog, run func(context.Context) (model.BranchOpResult, error)) tea.Cmd {
+	return m.repoAction(label, origin, func(ctx context.Context) (string, error) {
+		result, err := run(ctx)
+		if err != nil {
+			return "", err
+		}
+		return defaultText(result.Output, result.Operation+" "+result.Target), nil
+	})
+}
+
+func (m *app) applyAction(msg actionMsg) {
+	if msg.repo.Path != "" {
+		if i := slices.IndexFunc(m.repos, func(r model.RepoSummary) bool { return r.Path == msg.repo.Path }); i >= 0 {
+			m.repos[i] = msg.repo
+		} else {
+			m.repos = append(m.repos, msg.repo)
+		}
+		delete(m.health, msg.repo.Path)
+		m.rebuildRows()
+		m.syncActive()
+	}
+	if msg.origin != nil && m.dialog == msg.origin {
+		m.dialog.finish(msg)
+		return
+	}
+	m.setNotice(strings.Join(msg.lines, " · "), msg.err)
+}
+
+func (m *app) setNotice(text string, err error) {
+	m.notice = terminalText(text)
+	if err != nil {
+		if m.notice != "" {
+			m.notice += " · "
+		}
+		m.notice += terminalText(err.Error())
+	}
 }
 
 func editInput(value string, key tea.KeyMsg) string {
@@ -366,25 +821,55 @@ func editInput(value string, key tea.KeyMsg) string {
 	case tea.KeySpace:
 		return value + " "
 	case tea.KeyRunes:
-		if key.Alt {
-			return value
+		if !key.Alt {
+			return value + strings.Map(func(r rune) rune {
+				if unicode.IsControl(r) {
+					return -1
+				}
+				return r
+			}, string(key.Runes))
 		}
-		return value + strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) {
-				return -1
-			}
-			return r
-		}, string(key.Runes))
-	default:
-		return value
 	}
+	return value
 }
 
-func (m *app) current() repoRow {
-	if len(m.rows) == 0 {
-		return repoRow{}
+func (m *app) queryIndex() int {
+	if m.focus == paneStage && m.stage.mode != stageCommits {
+		return 3
 	}
-	return m.rows[m.selected]
+	return int(m.focus)
+}
+
+func (m *app) query() string { return m.queries[m.queryIndex()] }
+
+func (m *app) applySearch(query string) tea.Cmd {
+	index := m.queryIndex()
+	if m.queries[index] == query {
+		return nil
+	}
+	m.queries[index] = query
+	switch index {
+	case 0:
+		m.rebuildRows()
+	case 1:
+		m.refIndex = 0
+	case 2:
+		m.stage.selectSHA = ""
+		return m.loadGraph(false)
+	case 3:
+		return m.filterFiles(nil)
+	}
+	return nil
+}
+
+func (m *app) groupOptions() []string {
+	groups := slices.Clone(m.groups)
+	for _, repo := range m.repos {
+		if repo.Group != "" && !slices.Contains(groups, repo.Group) {
+			groups = append(groups, repo.Group)
+		}
+	}
+	return groups
 }
 
 func (m *app) rebuildRows() {
@@ -405,308 +890,109 @@ func (m *app) rebuildRows() {
 		}
 		rows = append(rows, repoRow{group: repo.Group, repo: repo})
 		if m.expanded[repo.Path] {
-			for i := range repo.Worktrees {
-				rows = append(rows, repoRow{group: repo.Group, repo: repo, tree: &repo.Worktrees[i], last: i == len(repo.Worktrees)-1})
+			for j := range repo.Worktrees {
+				rows = append(rows, repoRow{group: repo.Group, repo: repo, tree: &repo.Worktrees[j], last: j == len(repo.Worktrees)-1})
 			}
 		}
 	}
-	m.rows = rows
-	m.selected = 0
+	m.rows, m.selected = rows, 0
 	for _, match := range []func(repoRow) bool{
 		previous.matches,
 		func(r repoRow) bool { return r.repo != nil && r.tree == nil && r.repoPath() == previous.repoPath() },
 		func(r repoRow) bool { return r.repo != nil },
 	} {
-		if index := slices.IndexFunc(rows, match); index >= 0 {
-			m.selected = index
+		if i := slices.IndexFunc(rows, match); i >= 0 {
+			m.selected = i
 			break
 		}
 	}
 }
 
 func fuzzyMatch(query, value string) bool {
+	value = strings.ToLower(value)
 	for _, char := range strings.ToLower(query) {
-		index := strings.IndexRune(value, char)
-		if index < 0 {
+		i := strings.IndexRune(value, char)
+		if i < 0 {
 			return false
 		}
-		value = value[index+utf8.RuneLen(char):]
+		value = value[i+utf8.RuneLen(char):]
 	}
 	return true
 }
 
 func (m *app) matchesFilters(repo model.RepoSummary) bool {
-	if !inGroup(m.group, repo.Group) || (m.dirtyOnly && !isDirty(repo)) {
+	if !inGroup(m.group, repo.Group) || m.dirtyOnly && !isDirty(repo) || m.multiOnly && repo.WorktreeCount < 2 {
 		return false
 	}
 	fields := []string{repo.Group, repo.Name, repo.Branch}
 	for _, tree := range repo.Worktrees {
-		fields = append(fields, tree.Branch)
+		fields = append(fields, tree.Branch, tree.Path)
 	}
-	for _, term := range strings.Fields(m.query) {
-		if !slices.ContainsFunc(fields, func(field string) bool { return fuzzyMatch(term, strings.ToLower(field)) }) {
+	for _, term := range strings.Fields(m.queries[0]) {
+		if !slices.ContainsFunc(fields, func(field string) bool { return fuzzyMatch(term, field) }) {
 			return false
 		}
 	}
 	return true
 }
 
-func (m *app) move(delta int) tea.Cmd {
-	if m.focusDiff {
-		m.scrollDiff(delta)
-	} else if len(m.rows) > 0 {
-		m.selected = min(len(m.rows)-1, max(0, m.selected+delta))
-		return m.selectPreview(false)
-	}
-	return nil
-}
-
-func (m *app) scrollDiff(delta int) {
-	maxOffset := max(0, len(m.preview.lines)-m.diffViewportHeight())
-	m.preview.offset = min(maxOffset, max(0, m.preview.offset+delta))
-}
-
-func (m *app) stopPreview() {
-	if m.cancelPreview != nil {
-		m.cancelPreview()
-	}
-	m.previewID++
-}
-
-func (m *app) previewContext() (context.Context, int) {
-	m.stopPreview()
-	ctx, cancel := context.WithCancel(m.ctx)
-	m.cancelPreview = cancel
-	return ctx, m.previewID
-}
-
-func (m *app) selectPreview(refresh bool) tea.Cmd {
-	if m.busy != "" {
-		return nil
-	}
-	path := m.current().target()
-	if !refresh && path == m.preview.path {
-		return nil
-	}
-	m.preview = preview{path: path}
-	if path == "" {
-		m.stopPreview()
-		return nil
-	}
-	m.preview.busy = true
-	ctx, id := m.previewContext()
-	svc := m.svc.diff
-	return func() tea.Msg {
-		if err := requireCheckout(path); err != nil {
-			return filesMsg{id: id, err: err}
-		}
-		files, err := svc.ListChanges(ctx, path)
-		return filesMsg{id, files, err}
-	}
-}
-
-func (m *app) loadDiff(force bool) tea.Cmd {
-	p := &m.preview
-	path, file := p.path, p.files[p.file]
-	p.result, p.lines, p.offset, p.err, p.busy = model.FileDiff{}, nil, 0, nil, true
-	ctx, id := m.previewContext()
-	svc := m.svc.diff
-	return func() tea.Msg {
-		result, err := svc.GetFileDiff(ctx, path, file.Path, diff.DiffOptions{Staged: file.Staged, Force: force, Highlight: true})
-		var lines []model.DiffLine
-		for _, hunk := range result.Hunks {
-			lines = append(lines, model.DiffLine{Kind: model.DiffMeta, Text: hunk.Header})
-			lines = append(lines, hunk.Lines...)
-		}
-		result.Raw, result.Hunks = "", nil
-		return diffMsg{id, result, lines, err}
-	}
-}
-
-func (m *app) diffKey(key string, row repoRow) tea.Cmd {
-	p := &m.preview
-	if p.path == "" || len(p.files) == 0 {
-		return nil
-	}
+func listMove(key string, index, count, page int) (int, bool) {
 	switch key {
-	case "n", "p":
-		index := p.file + 1
-		if key == "p" {
-			index = p.file - 1
-		}
-		if index >= 0 && index < len(p.files) {
-			p.file = index
-			return m.loadDiff(false)
-		}
-	case "L":
-		if p.result.TooLarge && !p.result.IsBinary {
-			return m.loadDiff(true)
-		}
-	case "s":
-		file, path := p.files[p.file], p.path
-		paths := []string{file.Path}
-		if file.Status == "R" && file.OldPath != "" {
-			paths = append(paths, file.OldPath)
-		}
-		svc := m.svc.diff
-		return m.mutate(row.repoPath(), "Updating index…", nil, func(ctx context.Context) ([]string, error) {
-			if err := requireCheckout(path); err != nil {
-				return nil, err
-			}
-			if file.Staged {
-				return []string{"Unstaged " + file.Path}, svc.UnstageFiles(ctx, path, paths)
-			}
-			return []string{"Staged " + file.Path}, svc.StageFiles(ctx, path, paths)
-		})
-	case "c":
-		m.dialog = &dialog{kind: "commit", repoPath: row.repoPath(), target: p.path}
+	case "j", "down":
+		index++
+	case "k", "up":
+		index--
+	case "pgdown":
+		index += max(1, page)
+	case "pgup":
+		index -= max(1, page)
+	case "<", "home":
+		index = 0
+	case ">", "end":
+		index = count - 1
+	default:
+		return index, false
 	}
-	return nil
+	return min(max(0, index), max(0, count-1)), true
 }
 
-type externalErrorMsg struct{ err error }
-
-func (m *app) lazygit(row repoRow) tea.Cmd {
-	path, err := exec.LookPath("lazygit")
-	if err != nil {
-		for _, dir := range []string{"/opt/homebrew/bin", "/usr/local/bin"} {
-			path, err = exec.LookPath(filepath.Join(dir, "lazygit"))
-			if err == nil {
-				break
-			}
-		}
-	}
-	if err != nil {
-		m.setNotice("", err)
+func (m *app) workspaceKey(k string) tea.Cmd {
+	if index, ok := listMove(k, m.selected, len(m.rows), m.height-4); ok {
+		m.selected = index
 		return nil
 	}
-	target, repoPath := row.target(), row.repoPath()
-	if err := requireCheckout(target); err != nil {
-		m.setNotice("Repository unavailable", err)
-		return nil
-	}
-	cmd := exec.CommandContext(m.ctx, path)
-	cmd.Dir = target
-	m.busy, m.notice = "Running lazygit…", ""
-	m.stopPreview()
-	return tea.ExecProcess(cmd, func(err error) tea.Msg { return lazygitExited{repoPath, err} })
-}
-
-func requireCheckout(path string) error {
-	if _, err := os.Stat(filepath.Join(path, ".git")); err != nil {
-		return fmt.Errorf("checkout %q: %w", path, err)
-	}
-	return nil
-}
-
-func (m *app) fetch(paths []string) tea.Cmd {
-	ctx, svc := m.ctx, m.svc
-	stream, unsubscribe := svc.bus.Subscribe(len(paths) + 1)
-	m.fetchStream = stream
-	m.busy, m.notice = "Fetching repositories…", ""
-	m.stopPreview()
-	return tea.Batch(listenFetch(stream), func() tea.Msg {
-		defer unsubscribe()
-		result, err := svc.workspace.BatchFetch(ctx, paths)
-		return fetchDoneMsg{svc.workspace.GetCached(), result, err}
-	})
-}
-
-func listenFetch(stream <-chan model.Event) tea.Cmd {
-	return func() tea.Msg {
-		for event := range stream {
-			if event.Type == model.EventBatchProgress && event.Batch != nil {
-				return fetchEventMsg{stream, *event.Batch}
-			}
+	row := m.current()
+	switch k {
+	case " ":
+		if len(m.rows) == 0 {
+			return nil
 		}
-		return nil
-	}
-}
-
-func (m *app) mutate(repoPath, label string, origin *dialog, run func(context.Context) ([]string, error)) tea.Cmd {
-	m.busy, m.notice = label, ""
-	m.stopPreview()
-	ctx, ws := m.ctx, m.svc.workspace
-	return func() tea.Msg {
-		result := actionMsg{origin: origin}
-		if run != nil {
-			result.lines, result.err = run(ctx)
+		if row.repo == nil {
+			m.folded[row.group] = !m.folded[row.group]
+		} else {
+			m.expanded[row.repoPath()] = !m.expanded[row.repoPath()]
 		}
-		repo, err := ws.RefreshRepo(ctx, repoPath)
-		result.repo = repo
-		result.err = errors.Join(result.err, err)
-		return result
-	}
-}
-
-func (m *app) applyAction(msg actionMsg) {
-	if msg.repo.Path != "" {
-		if index := slices.IndexFunc(m.repos, func(repo model.RepoSummary) bool { return repo.Path == msg.repo.Path }); index >= 0 {
-			m.repos[index] = msg.repo
-		}
-		delete(m.health, msg.repo.Path)
 		m.rebuildRows()
-	}
-	if msg.origin != nil && m.dialog == msg.origin {
-		m.dialog.finish(msg)
-		return
-	}
-	m.setNotice(strings.Join(msg.lines, " · "), msg.err)
-}
-
-func (m *app) setNotice(text string, err error) {
-	m.notice = terminalText(text)
-	if err != nil {
-		if m.notice != "" {
-			m.notice += " · "
+	case "enter":
+		return m.activate(row, true)
+	case "d":
+		m.dirtyOnly = !m.dirtyOnly
+		m.rebuildRows()
+	case "W":
+		m.multiOnly = !m.multiOnly
+		m.rebuildRows()
+	case "w":
+		if row.repo != nil {
+			return m.openWorktrees(row)
 		}
-		m.notice += terminalText(err.Error())
+	case "B":
+		var paths []string
+		for _, repo := range m.repos {
+			if m.matchesFilters(repo) {
+				paths = append(paths, repo.Path)
+			}
+		}
+		m.dialog = &dialog{kind: "batch", paths: paths}
 	}
-}
-
-func (m *app) commit(d *dialog) tea.Cmd {
-	message := strings.TrimSpace(d.input)
-	if message == "" {
-		d.err = errors.New("Enter a commit message")
-		return nil
-	}
-	path, svc := d.target, m.svc.diff
-	return m.mutate(d.repoPath, "Committing staged changes…", d, func(ctx context.Context) ([]string, error) {
-		if err := requireCheckout(path); err != nil {
-			return nil, err
-		}
-		hash, err := svc.Commit(ctx, path, diff.CommitOptions{Message: message})
-		if err != nil {
-			return nil, err
-		}
-		return []string{fmt.Sprintf("Committed %s", hash)}, nil
-	})
-}
-
-func (m *app) createWorktree(d *dialog) tea.Cmd {
-	branch := strings.TrimSpace(d.input)
-	if branch == "" {
-		d.err = errors.New("Enter a branch name")
-		return nil
-	}
-	path, svc, newBranch := d.repoPath, m.svc.worktree, d.newBranch
-	return m.mutate(path, "Creating worktree…", d, func(ctx context.Context) ([]string, error) {
-		info, err := svc.Create(ctx, path, worktree.CreateOptions{Branch: branch, NewBranch: newBranch})
-		if err != nil {
-			return nil, err
-		}
-		return []string{"Created worktree at " + info.Path}, nil
-	})
-}
-
-func (m *app) removeWorktree(d *dialog, tree model.WorktreeInfo) tea.Cmd {
-	path, svc := d.repoPath, m.svc.worktree
-	opts := worktree.RemoveOptions{Force: d.force, DeleteBranch: d.deleteBranch, DeleteOnlyIfMerged: true}
-	return m.mutate(path, "Removing worktree…", d, func(ctx context.Context) ([]string, error) {
-		err := svc.SafeRemove(ctx, path, tree.Path, opts)
-		if err != nil {
-			return nil, err
-		}
-		return []string{"Removed worktree at " + tree.Path}, nil
-	})
+	return nil
 }

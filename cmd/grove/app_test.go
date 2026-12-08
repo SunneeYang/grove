@@ -1,15 +1,19 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
+	"grove/internal/core/branch"
+	"grove/internal/core/diff"
 	"grove/internal/core/model"
 	"grove/internal/core/worktree"
 )
@@ -24,209 +28,527 @@ func special(m *app, key tea.KeyType) tea.Cmd {
 	return cmd
 }
 
-func drain(t *testing.T, m *app, cmd tea.Cmd) {
+func drain(t *testing.T, m *app, initial tea.Cmd) {
 	t.Helper()
-	for count := 0; cmd != nil; count++ {
-		if count >= 8 {
-			t.Fatal("command did not settle")
+	queue := []tea.Cmd{initial}
+	for count := 0; len(queue) > 0; count++ {
+		if count >= 80 {
+			t.Fatal("commands did not settle")
 		}
-		_, cmd = m.Update(cmd())
+		cmd := queue[0]
+		queue = queue[1:]
+		if cmd == nil {
+			continue
+		}
+		msg := cmd()
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			queue = append(queue, batch...)
+			continue
+		}
+		_, next := m.Update(msg)
+		queue = append(queue, next)
 	}
 }
 
-func TestTUIFiltersWorktreesAndHealth(t *testing.T) {
+func keys(t *testing.T, m *app, values ...string) {
+	t.Helper()
+	specialKeys := map[string]tea.KeyType{
+		"enter": tea.KeyEnter, "esc": tea.KeyEsc, "tab": tea.KeyTab, "shift+tab": tea.KeyShiftTab,
+		"space": tea.KeySpace, "ctrl+u": tea.KeyCtrlU, "down": tea.KeyDown, "up": tea.KeyUp,
+	}
+	for _, value := range values {
+		if k, ok := specialKeys[value]; ok {
+			drain(t, m, special(m, k))
+			continue
+		}
+		drain(t, m, press(m, value))
+	}
+}
+
+func appFixture(t *testing.T, group string) (testWorkspace, *app) {
+	t.Helper()
 	w := newTestWorkspace(t)
+	m := newApp(t.Context(), w.cfg, w.svc, group)
+	drain(t, m, m.Init())
+	return w, m
+}
+
+func chooseRef(t *testing.T, m *app, kind, name string) {
+	t.Helper()
+	keys(t, m, "2", "<")
+	index := slices.IndexFunc(m.refRows(), func(r refRow) bool { return r.kind == kind && r.name == name })
+	if index < 0 {
+		t.Fatalf("ref row not found: %s %s", kind, name)
+	}
+	for range index {
+		keys(t, m, "j")
+	}
+}
+
+func selectFile(t *testing.T, m *app, path string, staged bool) {
+	t.Helper()
+	for i, row := range m.stage.fileRows() {
+		if row.file < 0 {
+			continue
+		}
+		f := m.stage.files[row.file]
+		if f.Path == path && f.Staged == staged {
+			keys(t, m, "<")
+			for range i {
+				keys(t, m, "j")
+			}
+			return
+		}
+	}
+	t.Fatalf("file %q staged=%t missing: %+v", path, staged, m.stage.files)
+}
+
+func TestTUILandingSearchCompareAndFocus(t *testing.T) {
+	w, m := appFixture(t, "")
+	if m.active.target() != w.dirty || m.stage.mode != stageCommits || m.stage.sort != model.SortByDate {
+		t.Fatalf("initial target/stage: %q, %+v", m.active.target(), m.stage)
+	}
+	head, err := w.svc.branch.ResolveRefSHA(t.Context(), w.dirty, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.selectedCommit(); got.Hash != head || got.Graph == nil || !got.Graph.IsHead || len(m.stage.lines) == 0 || m.stage.detail.Hash != head {
+		t.Fatalf("HEAD and inspector were not loaded: %+v / %+v", got, m.stage.patch)
+	}
+	keys(t, m, "3", "/")
+	keys(t, m, head[:8], "enter")
+	if len(m.stage.commits) != 1 || m.selectedCommit().Hash != head {
+		t.Fatalf("SHA search: %+v", m.stage.commits)
+	}
+	keys(t, m, "esc", "1", "g")
+	if m.focus != paneWorkspaces || m.group != "alpha" {
+		t.Fatalf("focus/group: %v %q", m.focus, m.group)
+	}
+	keys(t, m, "g")
+	if m.group != "beta" {
+		t.Fatalf("group: %q", m.group)
+	}
+	keys(t, m, "0", "2")
+	if m.focus != paneRefs || m.group != "" {
+		t.Fatalf("focus/group: %v %q", m.focus, m.group)
+	}
+	keys(t, m, "3", "i", "tab")
+	if m.focus != paneStage || m.stage.focus != stageDiff {
+		t.Fatalf("metadata focus: %v", m.stage.focus)
+	}
+	assertContains(t, ansi.Strip(m.View()), head, "Initial commit")
+	keys(t, m, "i", "1", "/", "bta mn", "enter")
+	if m.current().target() != w.clean {
+		t.Fatalf("fuzzy search result: %q", m.current().target())
+	}
+	keys(t, m, "enter")
+	if m.active.target() != w.clean || m.focus != paneStage {
+		t.Fatalf("repo activation: %q", m.active.target())
+	}
+
+	writeFile(t, w.clean, "baseline.go", "package baseline\n\nconst second=true\n")
+	if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{"baseline.go"}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Second commit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys(t, m, "r")
+	if m.selectedCommit().Hash != second {
+		t.Fatalf("after refresh got %s", m.selectedCommit().Hash)
+	}
+	keys(t, m, "v", "j", "v")
+	if m.stage.a.sha != second || m.stage.b.sha != head || len(m.stage.files) != 1 {
+		t.Fatalf("compare: %+v %+v %+v", m.stage.a, m.stage.b, m.stage.files)
+	}
+	assertContains(t, ansi.Strip(m.View()), "[A]", "[B]", "Comparing", "baseline.go")
+	keys(t, m, "X")
+	if m.stage.a.sha != head || m.stage.b.sha != second {
+		t.Fatal("compare did not swap")
+	}
+	keys(t, m, "esc", "s")
+	if m.stage.a.sha != "" || m.stage.b.sha != "" || m.stage.sort != model.SortByTopo {
+		t.Fatal("clear or sort failed")
+	}
+}
+
+func TestTUICheckoutStashAndWorktreeGuards(t *testing.T) {
+	w, m := appFixture(t, "alpha")
+	if _, err := w.svc.branch.CreateBranch(t.Context(), w.dirty, "topic", "HEAD", false); err != nil {
+		t.Fatal(err)
+	}
 	tree, err := w.svc.worktree.Create(t.Context(), w.dirty, worktree.CreateOptions{Branch: "feature/sidebar", NewBranch: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := newApp(t.Context(), w.cfg, w.svc, "")
-	drain(t, m, m.Init())
-	if len(m.repos) != 2 || m.current().repo.Name != "dirty-repo" {
-		t.Fatalf("initial selection: %#v", m.current())
+	keys(t, m, "r")
+	chooseRef(t, m, "branch", "feature/sidebar")
+	keys(t, m, "enter")
+	assertContains(t, ansi.Strip(m.View()), "Jump to Worktree", "feature/sidebar")
+	keys(t, m, "enter")
+	if m.active.target() != tree.Path || m.stage.mode != stageCommits || m.stage.detail.Hash != tree.HeadSHA {
+		t.Fatalf("jump did not load linked HEAD: %q %+v", m.active.target(), m.stage.detail)
 	}
-	drain(t, m, press(m, "1"))
-	if m.group != "alpha" || !strings.Contains(m.View(), "1:alpha") {
-		t.Fatalf("wrong tab: %s", m.group)
+	keys(t, m, "1", "W", "space", "j", "j")
+	if m.current().target() != tree.Path {
+		t.Fatalf("worktree roster: %q", m.current().target())
 	}
-	drain(t, m, press(m, "0"))
-	drain(t, m, press(m, "d"))
-	if !m.dirtyOnly || strings.Contains(m.View(), "clean-repo") {
-		t.Fatalf("dirty filter:\n%s", m.View())
+	keys(t, m, "k", "k", "enter")
+	chooseRef(t, m, "branch", "topic")
+	keys(t, m, "enter")
+	assertContains(t, ansi.Strip(m.View()), "Stash & Switch", "3 local changes", "Include untracked")
+	keys(t, m, "enter")
+	if m.data.branch != "topic" || m.data.dirty || len(m.data.stashes) != 1 {
+		t.Fatalf("stash/switch: branch=%s dirty=%v stashes=%+v", m.data.branch, m.data.dirty, m.data.stashes)
 	}
-	drain(t, m, press(m, "/"))
-	drain(t, m, press(m, "bta"))
-	if !m.searching || len(m.rows) != 0 {
-		t.Fatalf("search did not combine with dirty filter: %#v", m.rows)
+	keys(t, m, "esc")
+	item := m.data.stashes[0]
+	chooseRef(t, m, "stash", item.Ref+" "+item.Message)
+	keys(t, m, "enter")
+	if m.stage.mode != stageStash || len(m.stage.files) != 3 {
+		t.Fatalf("stash preview: %+v", m.stage)
 	}
-	drain(t, m, special(m, tea.KeyEsc))
-	drain(t, m, press(m, "d"))
-	drain(t, m, press(m, "/"))
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("bta mn"), Paste: true})
-	drain(t, m, cmd)
-	drain(t, m, special(m, tea.KeyEnter))
-	if m.searching || m.query != "bta mn" || m.current().repo.Name != "clean-repo" {
-		t.Fatalf("fuzzy search did not select beta/main: %#v", m.current())
-	}
-	drain(t, m, special(m, tea.KeyEsc))
-	drain(t, m, press(m, "1"))
-	drain(t, m, special(m, tea.KeySpace))
-	if len(m.rows) != 4 || !strings.Contains(m.View(), "feature/sidebar") {
-		t.Fatalf("expanded worktrees:\n%s", m.View())
-	}
-	drain(t, m, press(m, "j"))
-	drain(t, m, special(m, tea.KeyDown))
-	if m.current().target() != tree.Path || m.preview.path != tree.Path {
-		t.Fatalf("worktree preview selected %q, want %q", m.preview.path, tree.Path)
-	}
-	drain(t, m, press(m, "H"))
-	if m.dialog == nil || m.dialog.report.Status != model.HealthWarn {
-		t.Fatalf("health dialog: %#v", m.dialog)
-	}
-	assertContains(t, ansi.Strip(m.View()), "Health", ".git/objects", "1 cleanable refs", "Dry run")
-	drain(t, m, special(m, tea.KeyEsc))
-	cmd = press(m, "q")
-	if cmd == nil {
-		t.Fatal("q returned no command")
-	}
-	if _, ok := cmd().(tea.QuitMsg); !ok {
-		t.Fatal("q did not request quit")
+	assertContains(t, ansi.Strip(m.View()), "Stash Preview", item.Ref, "[a] Apply")
+	keys(t, m, "p")
+	if len(m.data.stashes) != 0 || !m.data.dirty {
+		t.Fatalf("pop: stashes=%+v dirty=%v", m.data.stashes, m.data.dirty)
 	}
 }
 
-func TestTUIDiffLoadingStagingAndLayout(t *testing.T) {
-	w := newTestWorkspace(t)
-	m := newApp(t.Context(), w.cfg, w.svc, "alpha")
-	drain(t, m, m.Init())
-	if len(m.preview.files) != 3 || len(m.preview.lines) == 0 {
-		t.Fatalf("initial diff was not loaded: %#v", m.preview)
+func TestTUILocalChangesHunksCommitAmendAndStash(t *testing.T) {
+	w, m := appFixture(t, "alpha")
+	chooseRef(t, m, "changes", "Local Changes")
+	keys(t, m, "enter")
+	selectFile(t, m, "baseline.go", false)
+	if !slices.ContainsFunc(m.stage.lines, func(l model.DiffLine) bool { return len(l.Tokens) > 0 }) {
+		t.Fatal("diff was not highlighted")
 	}
-	first := m.preview.files[m.preview.file]
-	if first.Path != "baseline.go" || first.Staged {
-		t.Fatalf("unexpected first change: %#v", first)
+	keys(t, m, "tab", "space")
+	if !slices.ContainsFunc(m.data.changes, func(f model.FileChange) bool { return f.Path == "baseline.go" && f.Staged }) {
+		t.Fatalf("hunk staging: %+v", m.data.changes)
 	}
-	hasTokens := false
-	for _, line := range m.preview.lines {
-		hasTokens = hasTokens || len(line.Tokens) > 0
+	keys(t, m, "tab")
+	selectFile(t, m, "baseline.go", true)
+	keys(t, m, "space")
+	if m.active.repo.StagedCount != 1 {
+		t.Fatalf("file unstage: %+v", m.data.changes)
 	}
-	if !hasTokens {
-		t.Fatal("diff was not syntax highlighted")
+	selectFile(t, m, "baseline.go", false)
+	keys(t, m, "space")
+	if m.active.repo.StagedCount != 2 {
+		t.Fatalf("file stage: %+v", m.data.changes)
 	}
-
-	for _, size := range []tea.WindowSizeMsg{{Width: 120, Height: 24}, {Width: 65, Height: 17}, {Width: 10, Height: 5}} {
-		m.Update(size)
-		if size.Width < splitWidth {
-			m.focusDiff = true
-		}
-		view := m.View()
-		lines := strings.Split(view, "\n")
-		if len(lines) != size.Height || lipgloss.Width(view) > size.Width {
-			t.Fatalf("layout for %dx%d has %dx%d:\n%s", size.Width, size.Height, lipgloss.Width(view), len(lines), view)
-		}
-		if size.Width >= 65 {
-			assertContains(t, ansi.Strip(view), "baseline.go", "var Unstaged")
-		}
-	}
-
-	m.Update(tea.WindowSizeMsg{Width: 65, Height: 17})
-	m.focusDiff = false
-	drain(t, m, special(m, tea.KeyTab))
-	drain(t, m, press(m, "n"))
-	if m.preview.file != 1 {
-		t.Fatalf("next file index: %d", m.preview.file)
-	}
-	drain(t, m, press(m, "p"))
-	drain(t, m, press(m, "s"))
-	if !m.preview.files[m.preview.file].Staged || m.current().repo.StagedCount != 2 {
-		t.Fatalf("stage did not refresh preview and telemetry: %#v", m.preview.files)
-	}
-	drain(t, m, press(m, "s"))
-	if m.preview.files[m.preview.file].Staged || m.current().repo.StagedCount != 1 {
-		t.Fatalf("unstage did not refresh preview and telemetry: %#v", m.preview.files)
-	}
-	drain(t, m, press(m, "c"))
-	drain(t, m, press(m, "Commit staged file"))
-	drain(t, m, special(m, tea.KeyEnter))
+	keys(t, m, "c", "Commit staged files", "enter")
 	assertContains(t, strings.Join(m.dialog.results, "\n"), "Committed")
-	if m.current().repo.StagedCount != 0 || m.current().repo.UnstagedCount != 1 {
-		t.Fatalf("commit did not refresh telemetry: %#v", m.current().repo)
+	keys(t, m, "esc", "c", "tab")
+	if !m.dialog.checked(0) || m.dialog.fields[0].value != "Commit staged files" {
+		t.Fatalf("amend did not preload the HEAD message: %+v", m.dialog)
+	}
+	keys(t, m, "ctrl+u", "Amended subject", "enter", "esc")
+	detail, err := w.svc.history.GetCommitDetail(t.Context(), w.dirty, "HEAD")
+	if err != nil || detail.Subject != "Amended subject" {
+		t.Fatalf("amend: %+v %v", detail, err)
+	}
+	keys(t, m, "S", "tab", "stash untracked", "enter", "esc")
+	if len(m.data.stashes) != 1 || m.data.dirty {
+		t.Fatalf("save stash: %+v", m.data)
 	}
 }
 
-func TestTUIDiffTruncationAndStaleResponse(t *testing.T) {
+func TestTUIDiffLargeAndStaleRepoLoad(t *testing.T) {
 	w := newTestWorkspace(t)
 	w.cfg.Diff.MaxFileBytes = 16
-	m := newApp(t.Context(), w.cfg, newServices(w.cfg), "")
+	m := newApp(t.Context(), w.cfg, newServices(w.cfg), "alpha")
 	drain(t, m, m.Init())
-	m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
-	assertContains(t, ansi.Strip(m.View()), "Diff collapsed", "L to load")
-	drain(t, m, special(m, tea.KeyTab))
-	cmd := press(m, "L")
+	chooseRef(t, m, "changes", "Local Changes")
+	keys(t, m, "enter")
+	selectFile(t, m, "baseline.go", false)
+	keys(t, m, "tab")
+	assertContains(t, ansi.Strip(m.View()), "Diff collapsed", "Enter to load")
+	cmd := special(m, tea.KeyEnter)
 	if cmd == nil {
-		t.Fatal("L did not load diff")
+		t.Fatal("Enter did not force load the diff")
 	}
-	msg := cmd()
-	drain(t, m, press(m, "2"))
-	m.Update(msg)
-	if len(m.preview.files) != 0 || filepath.Base(m.preview.path) != "clean-repo" {
-		t.Fatalf("stale diff replaced current preview: %#v", m.preview)
+	keys(t, m, "1", "g", "g", "enter")
+	m.Update(cmd())
+	if m.active.target() != w.clean || m.stage.patch.Path == "baseline.go" && m.stage.mode == stageChanges {
+		t.Fatalf("stale patch entered a different repo: %q %+v", m.active.target(), m.stage.patch)
 	}
-	drain(t, m, press(m, "1"))
-	drain(t, m, press(m, "L"))
-	if m.preview.result.TooLarge || len(m.preview.lines) == 0 {
-		t.Fatalf("force load failed: %#v", m.preview.result)
+	keys(t, m, "1", "0")
+	if m.current().target() != w.dirty {
+		keys(t, m, "<", "j")
+	}
+	keys(t, m, "enter")
+	chooseRef(t, m, "changes", "Local Changes")
+	keys(t, m, "enter")
+	selectFile(t, m, "baseline.go", false)
+	keys(t, m, "tab", "enter")
+	if m.stage.patch.TooLarge || len(m.stage.lines) == 0 {
+		t.Fatalf("force load: %+v", m.stage.patch)
 	}
 }
 
-func TestTUIWorktreeCreationAndDirtyRemoval(t *testing.T) {
-	w := newTestWorkspace(t)
-	m := newApp(t.Context(), w.cfg, w.svc, "alpha")
-	drain(t, m, m.Init())
-	drain(t, m, press(m, "w"))
-	drain(t, m, press(m, "c"))
-	drain(t, m, press(m, "feature/create"))
-	drain(t, m, special(m, tea.KeyEnter))
+func TestTUIWorktreeCreateAndGuardedRemove(t *testing.T) {
+	w, m := appFixture(t, "alpha")
+	keys(t, m, "w", "c", "feature/create", "enter")
 	assertContains(t, ansi.Strip(m.View()), "Created worktree")
-	drain(t, m, special(m, tea.KeyEsc))
-
-	if len(m.current().repo.Worktrees) != 2 {
+	keys(t, m, "esc", "esc")
+	if len(m.active.repo.Worktrees) != 2 {
 		t.Fatal("worktree creation did not refresh workspace")
 	}
-	linked := m.current().repo.Worktrees[1]
+	linked := m.active.repo.Worktrees[1]
 	writeFile(t, linked.Path, "local.txt", "uncommitted\n")
-	drain(t, m, press(m, "w"))
-	drain(t, m, special(m, tea.KeyEnter))
-	if !m.dialog.confirm || !m.dialog.trees[m.dialog.index].IsDirty {
-		t.Fatalf("dirty confirmation missing: %#v", m.dialog)
+	keys(t, m, "w", "j", "D", "enter")
+	if m.dialog.kind != "remove-tree" || !errors.Is(m.dialog.err, worktree.ErrWorktreeDirty) {
+		t.Fatalf("dirty worktree guard: %+v", m.dialog)
 	}
-	if cmd := special(m, tea.KeyEnter); cmd != nil {
-		t.Fatal("dirty worktree could be removed without force")
-	}
-	drain(t, m, press(m, "F"))
-	drain(t, m, special(m, tea.KeyEnter))
+	keys(t, m, "F", "enter")
 	if _, err := os.Stat(linked.Path); !os.IsNotExist(err) {
-		t.Fatalf("confirmed removal did not remove worktree: %v", err)
+		t.Fatalf("worktree still exists: %v", err)
 	}
-	if len(m.current().repo.Worktrees) != 1 {
+	if len(m.active.repo.Worktrees) != 1 {
 		t.Fatal("worktree removal did not refresh workspace")
+	}
+	if _, err := os.Stat(filepath.Join(w.dirty, "baseline.go")); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestTUIHealthDryRun(t *testing.T) {
-	w := newTestWorkspace(t)
-	m := newApp(t.Context(), w.cfg, w.svc, "alpha")
-	drain(t, m, m.Init())
-	drain(t, m, press(m, "H"))
-	drain(t, m, press(m, "j"))
-	drain(t, m, press(m, "j"))
-	drain(t, m, special(m, tea.KeySpace))
-	for range 4 {
-		drain(t, m, special(m, tea.KeyDown))
+func TestTUIGitFlowLFSAndHealth(t *testing.T) {
+	w, m := appFixture(t, "beta")
+	keys(t, m, "G", "enter", "esc", "G")
+	assertContains(t, ansi.Strip(m.View()), "Start Feature", "Prod: main", "Dev: develop")
+	keys(t, m, "enter", "login", "enter", "esc", "esc")
+	if m.data.branch != "feature/login" || !m.data.flow.Initialized {
+		t.Fatalf("flow start: %+v", m.data)
 	}
-	drain(t, m, special(m, tea.KeySpace))
-	drain(t, m, special(m, tea.KeyEnter))
-	assertContains(t, strings.Join(m.dialog.results, "\n"), "Dry run", "Would delete refs/codex/cleanup")
-	if _, err := os.Stat(filepath.Join(w.dirty, ".git/refs/codex/cleanup")); err != nil {
-		t.Fatalf("dry run removed ref: %v", err)
+	keys(t, m, "G", "enter", "enter", "esc", "esc")
+	if m.data.branch != "develop" {
+		t.Fatalf("flow finish: %+v", m.data)
+	}
+
+	pointer := "version https://git-lfs.github.com/spec/v1\noid sha256:" + strings.Repeat("a", 64) + "\nsize 5120\n"
+	writeFile(t, w.clean, "asset.dat", pointer)
+	keys(t, m, "r")
+	chooseRef(t, m, "changes", "Local Changes")
+	keys(t, m, "enter")
+	assertContains(t, ansi.Strip(m.View()), "Git LFS Pointer", "5.0 KB", "○ Pointer only")
+	keys(t, m, "tab", "w")
+	assertContains(t, ansi.Strip(m.View()), "version https://git-lfs.github")
+	keys(t, m, "L")
+	assertContains(t, ansi.Strip(m.View()), "Git LFS")
+	if m.dialog.locks || m.dialog.lfsLocks != nil {
+		t.Fatal("locks loaded eagerly")
+	}
+	if m.dialog.lfs.Installed {
+		assertContains(t, ansi.Strip(m.View()), "Initialize Git LFS locally")
+		keys(t, m, "i", "esc", "L")
+		if !m.dialog.lfs.Enabled {
+			t.Fatalf("LFS install: %+v", m.dialog)
+		}
+		keys(t, m, "t", "*.png", "enter", "esc")
+		assertContains(t, ansi.Strip(m.View()), "*.png")
+		keys(t, m, "tab")
+		if !m.dialog.locks {
+			t.Fatal("Locks tab did not open")
+		}
+	} else {
+		assertContains(t, ansi.Strip(m.View()), "git-lfs not found")
+	}
+	keys(t, m, "esc", "H")
+	if m.dialog.report.Status != model.HealthWarn {
+		t.Fatalf("health: %+v", m.dialog.report)
+	}
+	assertContains(t, ansi.Strip(m.View()), "Health", ".git/objects", "protected")
+	keys(t, m, ">", "space", "enter")
+	assertContains(t, strings.Join(m.dialog.results, "\n"), "Dry run")
+}
+
+func TestTUIConflictAbortAndRefActions(t *testing.T) {
+	w, m := appFixture(t, "beta")
+	keys(t, m, "3", "n", "topic", "enter", "esc")
+	if m.data.branch != "topic" {
+		t.Fatalf("branch creation checked out %q", m.data.branch)
+	}
+	writeFile(t, w.clean, "baseline.go", "package baseline\n\nconst Topic = 1\n")
+	keys(t, m, "r")
+	chooseRef(t, m, "changes", "Local Changes")
+	keys(t, m, "enter", "a", "c", "Topic commit", "enter", "esc")
+	topic := m.data.head
+	chooseRef(t, m, "branch", "main")
+	keys(t, m, "enter")
+	writeFile(t, w.clean, "baseline.go", "package baseline\n\nconst Main = 1\n")
+	keys(t, m, "r")
+	chooseRef(t, m, "changes", "Local Changes")
+	keys(t, m, "enter", "a", "c", "Main commit", "enter", "esc")
+	mainHead := m.data.head
+
+	chooseRef(t, m, "branch", "topic")
+	keys(t, m, "m", "enter")
+	if !m.data.op.InProgress || !m.data.op.HasConflicts || m.data.op.Kind != model.OpMerge {
+		t.Fatalf("merge operation: %+v", m.data.op)
+	}
+	assertContains(t, ansi.Strip(m.View()), "MERGE CONFLICT", "A abort")
+	keys(t, m, "esc", "A", "enter", "esc")
+	if m.data.op.InProgress || m.data.head != mainHead {
+		t.Fatalf("abort: %+v", m.data)
+	}
+
+	chooseRef(t, m, "branch", "topic")
+	keys(t, m, "J")
+	if m.selectedCommit().Hash != topic || m.data.branch != "main" {
+		t.Fatal("jump did not select ref without checkout")
+	}
+	keys(t, m, "t", "v10", "tab", "Release tag", "enter", "esc")
+	chooseRef(t, m, "tag", "v10")
+	keys(t, m, "J")
+	if m.selectedCommit().Hash != topic {
+		t.Fatal("annotated tag did not resolve to its commit")
+	}
+	keys(t, m, "P")
+	assertContains(t, ansi.Strip(m.View()), "Fast-Forward Only", "Rebase", "Pull (Merge)", "Fast-Forward to Upstream")
+	keys(t, m, "esc")
+	chooseRef(t, m, "branch", "topic")
+	keys(t, m, "D", "enter")
+	if m.dialog.kind != "delete-branch" || !errors.Is(m.dialog.err, branch.ErrBranchNotMerged) || m.dialog.checked(0) {
+		t.Fatalf("unmerged branch guard: %+v", m.dialog)
+	}
+	keys(t, m, "F", "enter", "esc")
+	if slices.ContainsFunc(m.data.branches, func(b model.BranchInfo) bool { return b.Name == "topic" }) {
+		t.Fatal("topic survived explicit force deletion")
+	}
+}
+
+func TestTUICommitPagination(t *testing.T) {
+	w := newTestWorkspace(t)
+	for i := range commitPage {
+		writeFile(t, w.clean, "count.txt", strconv.Itoa(i)+"\n")
+		if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{"count.txt"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Count " + strconv.Itoa(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := newApp(t.Context(), w.cfg, w.svc, "beta")
+	drain(t, m, m.Init())
+	if len(m.stage.commits) != commitPage || !m.stage.more || m.selectedCommit().Subject != "Count 199" {
+		t.Fatalf("initial graph page: %d more=%v HEAD=%q", len(m.stage.commits), m.stage.more, m.selectedCommit().Subject)
+	}
+	keys(t, m, "3", ">", ">")
+	if len(m.stage.commits) != commitPage+1 || m.stage.more || m.selectedCommit().Subject != "Initial commit" {
+		t.Fatalf("second graph page: %d more=%v selected=%q", len(m.stage.commits), m.stage.more, m.selectedCommit().Subject)
+	}
+}
+
+func TestCompactCommitInspectorShowsDiffCode(t *testing.T) {
+	w, m := appFixture(t, "beta")
+	paths := []string{"baseline.go"}
+	writeFile(t, w.clean, "baseline.go", "package baseline\n\nconst visibleAt24Rows = true\n")
+	for i := range 5 {
+		name := "extra-" + strconv.Itoa(i) + ".txt"
+		writeFile(t, w.clean, name, "test\n")
+		paths = append(paths, name)
+	}
+	if err := w.svc.diff.StageFiles(t.Context(), w.clean, paths); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Six file changes"}); err != nil {
+		t.Fatal(err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	keys(t, m, "3", "r")
+	view := m.View()
+	assertViewSize(t, view, 80, 24)
+	plain := ansi.Strip(view)
+	_, diffBody, found := strings.Cut(plain, "@@ -")
+	if !found || !strings.Contains(diffBody, "+ const visibleAt24Rows = true") {
+		t.Fatalf("no added code rendered beneath the hunk header:\n%s", plain)
+	}
+}
+
+func TestHelpShortcutsFitAtWideAndNarrowSizes(t *testing.T) {
+	hints := []string{"W Multi-WT", "y Copy SHA", "Esc Clear", "c Commit", "T Tree/flat", "Enter Load", "O MR"}
+	for _, size := range []tea.WindowSizeMsg{{Width: 140, Height: 38}, {Width: 80, Height: 24}} {
+		t.Run(strconv.Itoa(size.Width), func(t *testing.T) {
+			m := &app{width: size.Width, height: size.Height, styles: NewStyles()}
+			keys(t, m, "?")
+			var shown strings.Builder
+			for cursor := 0; cursor < len(helpRows(helpWidth(m.width)-6)); cursor++ {
+				view := m.View()
+				assertViewSize(t, view, size.Width, size.Height)
+				plain := ansi.Strip(view)
+				if strings.Contains(plain, "…") {
+					t.Fatalf("clipped shortcut text:\n%s", plain)
+				}
+				shown.WriteString(plain)
+				if size.Width == 140 {
+					break
+				}
+				keys(t, m, "j")
+			}
+			assertContains(t, shown.String(), hints...)
+		})
+	}
+}
+
+func TestMediumRailTogglesAndFocusRestores(t *testing.T) {
+	m := &app{width: 120, height: 36, styles: NewStyles(), focus: paneWorkspaces}
+	railHeader := "[1] Repos │ [2] Refs"
+	visible := func(want bool) {
+		t.Helper()
+		view := m.View()
+		assertViewSize(t, view, 120, 36)
+		if strings.Contains(ansi.Strip(view), railHeader) != want {
+			t.Fatalf("rail visible want %t after focus %v: %q", want, m.focus, ansi.Strip(view))
+		}
+	}
+	visible(true)
+	keys(t, m, "[")
+	visible(false)
+	if m.focus != paneStage {
+		t.Fatalf("hiding the focused rail left focus at %v", m.focus)
+	}
+	keys(t, m, "[")
+	visible(true)
+	keys(t, m, "]")
+	if m.rail != paneRefs || m.focus != paneStage {
+		t.Fatalf("switching rail disturbed stage focus: rail=%v focus=%v", m.rail, m.focus)
+	}
+	visible(true)
+	keys(t, m, "]")
+	visible(false)
+	keys(t, m, "2")
+	visible(true)
+	if m.focus != paneRefs {
+		t.Fatalf("direct focus failed to reopen Refs: %v", m.focus)
+	}
+}
+
+func TestOpenMRURLResolvesLaunchersOnPath(t *testing.T) {
+	dir := t.TempDir()
+	record := filepath.Join(dir, "launcher.log")
+	t.Setenv("PATH", dir)
+	t.Setenv("GROVE_TEST_MR_LOG", record)
+	const url = "https://example.invalid/compare/main...topic?expand=1&pr=1"
+	if err := openMRURL(t.Context(), url); err == nil || !strings.Contains(err.Error(), "xdg-open") {
+		t.Fatalf("missing launcher returned %v", err)
+	}
+	for _, launcher := range []string{"xdg-open", "open"} {
+		script := "#!/bin/sh\nprintf '%s %s' \"${0##*/}\" \"$1\" > \"$GROVE_TEST_MR_LOG\"\n"
+		if err := os.WriteFile(filepath.Join(dir, launcher), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := openMRURL(t.Context(), url); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := launcher + " " + url; string(got) != want {
+			t.Errorf("launcher got %q, want %q", got, want)
+		}
 	}
 }

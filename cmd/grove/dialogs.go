@@ -3,51 +3,84 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"slices"
+	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
+	"grove/internal/core/branch"
+	"grove/internal/core/diff"
+	"grove/internal/core/gitflow"
 	"grove/internal/core/model"
+	"grove/internal/core/stash"
 	"grove/internal/core/worktree"
 )
 
 type dialog struct {
-	kind     string
-	repoPath string
-	target   string
-	input    string
-	loading  bool
-	index    int
-	err      error
+	kind, title, description, context string
+	repoPath, target, ref             string
+	err                               error
+	loading, destructive, warning     bool
+	index, field                      int
+	fields                            []inputField
+	toggles                           []dialogToggle
+	parent                            *dialog
+	submit                            func(*dialog) tea.Cmd
+	newFrom                           func() tea.Cmd
 
-	trees        []model.WorktreeInfo
-	newBranch    bool
-	force        bool
-	confirm      bool
-	deleteBranch bool
-
-	report  model.HealthReport
-	options model.MaintenanceOptions
-	results []string
+	trees          []model.WorktreeInfo
+	tree           model.WorktreeInfo
+	report         model.HealthReport
+	options        model.MaintenanceOptions
+	results, paths []string
+	lfs            model.LFSStatus
+	lfsFiles       []model.LFSFile
+	lfsLocks       []model.LFSLock
+	locks          bool
+	loadID         int
+	flow           model.GitFlowConfig
+	flowKind       model.GitFlowKind
+	flowName       string
 }
 
+type inputField struct{ label, value string }
+type dialogToggle struct {
+	label, key string
+	checked    bool
+}
 type worktreesMsg struct {
 	origin *dialog
 	trees  []model.WorktreeInfo
 	err    error
 }
-
 type healthMsg struct {
 	origin *dialog
 	report model.HealthReport
 	err    error
 }
+type lfsDialogMsg struct {
+	origin *dialog
+	id     int
+	locks  bool
+	status model.LFSStatus
+	files  []model.LFSFile
+	items  []model.LFSLock
+	err    error
+}
+type checkoutMsg struct {
+	origin            *dialog
+	ref, name, target string
+	tree              model.WorktreeInfo
+	dirty             int
+	err               error
+}
 
 func (m *app) openWorktrees(row repoRow) tea.Cmd {
-	d := &dialog{kind: "worktrees", repoPath: row.repoPath(), loading: true}
-	if row.tree != nil {
-		d.target = row.tree.Path
-	}
+	d := &dialog{kind: "worktrees", repoPath: row.repoPath(), target: row.target(), loading: true}
 	m.dialog = d
 	ctx, svc, path := m.ctx, m.svc.worktree, d.repoPath
 	return func() tea.Msg {
@@ -58,10 +91,8 @@ func (m *app) openWorktrees(row repoRow) tea.Cmd {
 
 func (d *dialog) loadTrees(trees []model.WorktreeInfo, err error) {
 	d.loading, d.trees, d.err = false, trees, err
-	if index := slices.IndexFunc(trees, func(tree model.WorktreeInfo) bool { return tree.Path == d.target }); index >= 0 {
-		d.index = index
-	} else if len(trees) > 1 {
-		d.index = 1
+	if i := slices.IndexFunc(trees, func(t model.WorktreeInfo) bool { return t.Path == d.target }); i >= 0 {
+		d.index = i
 	}
 }
 
@@ -83,20 +114,15 @@ type maintenanceChoice struct {
 func (d *dialog) maintenanceChoices() []maintenanceChoice {
 	o := &d.options
 	return []maintenanceChoice{
-		{"Prune LFS", &o.PruneLFS},
-		{"Prune worktrees", &o.PruneWorktrees},
-		{"Clean agent refs", &o.CleanAgentRefs},
-		{"Pack refs and write commit graph", &o.PackRefs},
-		{"Enable performance config", &o.EnablePerfConfig},
-		{"Automatic GC", &o.GC},
-		{"Dry run", &o.DryRun},
+		{"Prune LFS", &o.PruneLFS}, {"Prune worktrees", &o.PruneWorktrees}, {"Clean agent refs", &o.CleanAgentRefs},
+		{"Pack refs and write commit graph", &o.PackRefs}, {"Enable performance config", &o.EnablePerfConfig},
+		{"Automatic GC", &o.GC}, {"Dry run", &o.DryRun},
 	}
 }
 
 func (m *app) maintain(d *dialog) tea.Cmd {
 	opts, path, svc := d.options, d.repoPath, m.svc.health
-	if !opts.PruneLFS && !opts.PruneWorktrees && !opts.CleanAgentRefs &&
-		!opts.PackRefs && !opts.EnablePerfConfig && !opts.GC {
+	if !opts.PruneLFS && !opts.PruneWorktrees && !opts.CleanAgentRefs && !opts.PackRefs && !opts.EnablePerfConfig && !opts.GC {
 		d.err = errors.New("Select at least one maintenance action")
 		return nil
 	}
@@ -107,68 +133,776 @@ func (m *app) maintain(d *dialog) tea.Cmd {
 	if opts.DryRun {
 		m.busy = "Previewing maintenance…"
 		ctx := m.ctx
-		return func() tea.Msg {
-			lines, err := run(ctx)
-			return actionMsg{origin: d, lines: lines, err: err}
-		}
+		return func() tea.Msg { lines, err := run(ctx); return actionMsg{origin: d, lines: lines, err: err} }
 	}
 	return m.mutate(path, "Running maintenance…", d, run)
 }
 
 func (d *dialog) finish(msg actionMsg) {
 	d.err = msg.err
-	if errors.Is(msg.err, worktree.ErrWorktreeDirty) && d.kind == "worktrees" {
-		d.trees[d.index].IsDirty = true
-		d.force, d.confirm = false, true
+	if errors.Is(msg.err, branch.ErrBranchNotMerged) && d.kind == "delete-branch" {
+		d.description = "This branch is not fully merged. Force delete can make commits unreachable."
+		d.toggles = []dialogToggle{{"Force delete unmerged branch (-D)", "F", false}}
 		return
 	}
-	if msg.err != nil && len(msg.lines) == 0 && (d.kind == "commit" || d.kind == "create") {
+	if errors.Is(msg.err, worktree.ErrWorktreeDirty) && d.kind == "remove-tree" {
+		d.tree.IsDirty = true
+		d.description = "This worktree contains uncommitted changes. Force removal discards them."
+		d.toggles[0].checked = false
+		return
+	}
+	if msg.err != nil && len(msg.lines) == 0 {
 		return
 	}
 	d.kind, d.results, d.index = "results", msg.lines, 0
+	d.warning, d.destructive = false, false
+}
+
+func (m *app) openConfirm(title, description string, destructive bool, option string, run func(context.Context, bool) (string, error)) {
+	d := &dialog{kind: "confirm", title: title, description: description, destructive: destructive}
+	if option != "" {
+		d.toggles = []dialogToggle{{option, "tab", false}}
+	}
+	d.submit = func(d *dialog) tea.Cmd {
+		on := d.checked(0)
+		return m.repoAction(title+"…", d, func(ctx context.Context) (string, error) { return run(ctx, on) })
+	}
+	m.dialog = d
+}
+
+func (d *dialog) checked(i int) bool { return i < len(d.toggles) && d.toggles[i].checked }
+func (d *dialog) value(i int) string { return strings.TrimSpace(d.fields[i].value) }
+func (d *dialog) require(i int) bool {
+	if d.value(i) != "" {
+		return true
+	}
+	d.err = fmt.Errorf("Enter %s", strings.ToLower(d.fields[i].label))
+	return false
+}
+
+func (m *app) openCommit() tea.Cmd {
+	staged, added, removed := 0, 0, 0
+	for _, f := range m.data.changes {
+		if f.Staged {
+			staged++
+			added += f.Additions
+			removed += f.Deletions
+		}
+	}
+	d := &dialog{kind: "commit", title: "Commit Changes", target: m.active.target(),
+		context: fmt.Sprintf("%s · %d staged (+%d −%d)", m.data.branch, staged, added, removed),
+		fields:  []inputField{{label: "Message"}},
+		toggles: []dialogToggle{{"Amend previous commit", "tab", false}},
+	}
+	d.submit = func(d *dialog) tea.Cmd {
+		if staged == 0 && !d.checked(0) {
+			d.err = errors.New("Stage changes before committing")
+			return nil
+		}
+		if !d.require(0) {
+			return nil
+		}
+		opts := diff.CommitOptions{Message: d.value(0), Amend: d.checked(0)}
+		svc, path := m.svc.diff, d.target
+		return m.repoAction("Committing…", d, func(ctx context.Context) (string, error) {
+			hash, err := svc.Commit(ctx, path, opts)
+			if err != nil {
+				return "", err
+			}
+			return "Committed " + shortSHA(hash), nil
+		})
+	}
+	m.dialog = d
+	return nil
+}
+
+func (m *app) openStash(file string) {
+	d := &dialog{kind: "form", title: "Save Stash", context: "All local changes",
+		fields: []inputField{{label: "Message (optional)"}}, toggles: []dialogToggle{{"Include untracked (-u)", "tab", false}}}
+	if file != "" {
+		d.context = "File: " + file
+	}
+	for _, f := range m.data.changes {
+		if f.Path == file && f.Status == "?" {
+			d.toggles[0].checked = true
+			break
+		}
+	}
+	svc, target := m.svc.stash, m.active.target()
+	d.submit = func(d *dialog) tea.Cmd {
+		opts := stash.SaveOptions{Message: d.value(0), IncludeUntracked: d.checked(0)}
+		if file != "" {
+			opts.Paths = []string{file}
+		}
+		return m.repoAction("Saving stash…", d, func(ctx context.Context) (string, error) { return svc.Save(ctx, target, opts) })
+	}
+	m.dialog = d
+}
+
+func (m *app) newBranch(ref, name string) tea.Cmd {
+	if m.guardOperation() {
+		return nil
+	}
+	ref = defaultText(ref, "HEAD")
+	d := &dialog{kind: "form", title: "New Branch", context: "from " + defaultText(name, "HEAD"),
+		fields: []inputField{{label: "Branch"}}, toggles: []dialogToggle{{"Checkout new branch", "tab", true}}}
+	svc, target := m.svc.branch, m.active.target()
+	d.submit = func(d *dialog) tea.Cmd {
+		if !d.require(0) {
+			return nil
+		}
+		branchName, checkout := d.value(0), d.checked(0)
+		return m.branchAction("Creating branch…", d, func(ctx context.Context) (model.BranchOpResult, error) {
+			return svc.CreateBranch(ctx, target, branchName, ref, checkout)
+		})
+	}
+	m.dialog = d
+	return nil
+}
+
+func (m *app) newTag(ref, name string) tea.Cmd {
+	if m.guardOperation() {
+		return nil
+	}
+	ref = defaultText(ref, "HEAD")
+	d := &dialog{kind: "tag", title: "Create Tag", context: "at " + defaultText(name, "HEAD"),
+		fields:  []inputField{{label: "Tag"}, {label: "Message (optional)"}},
+		toggles: []dialogToggle{{"Push tag to origin", "tab", false}}}
+	svc, target := m.svc.branch, m.active.target()
+	d.submit = func(d *dialog) tea.Cmd {
+		if !d.require(0) {
+			return nil
+		}
+		tag, msg, push := d.value(0), d.value(1), d.checked(0)
+		return m.repoAction("Creating tag…", d, func(ctx context.Context) (string, error) {
+			if _, err := svc.CreateTag(ctx, target, tag, ref, msg); err != nil {
+				return "", err
+			}
+			notice := "Created " + tag
+			if push {
+				if _, err := svc.PushTag(ctx, target, tag); err != nil {
+					return notice, err
+				}
+				notice += " · pushed to origin"
+			}
+			return notice, nil
+		})
+	}
+	m.dialog = d
+	return nil
+}
+
+func (m *app) checkoutDetached(ref, name, kind string) tea.Cmd {
+	if m.guardOperation() {
+		return nil
+	}
+	svc, target := m.svc.branch, m.active.target()
+	m.openConfirm("Checkout "+kind, name+" · Checks out detached HEAD.", false, "", func(ctx context.Context, _ bool) (string, error) {
+		r, err := svc.CheckoutCommit(ctx, target, ref)
+		return r.Output, err
+	})
+	m.dialog.newFrom = func() tea.Cmd { return m.newBranch(ref, name) }
+	return nil
+}
+
+func (m *app) checkoutBranch(r refRow) tea.Cmd {
+	if m.guardOperation() || r.branch.IsCurrent {
+		return nil
+	}
+	local := strings.TrimPrefix(r.ref, "refs/heads/")
+	ref := r.ref
+	if r.branch.IsRemote {
+		remote := strings.TrimPrefix(r.ref, "refs/remotes/")
+		_, local, _ = strings.Cut(remote, "/")
+		for _, b := range m.data.branches {
+			if !b.IsRemote && b.Upstream == remote && b.FullRef == "refs/heads/"+local {
+				ref = b.FullRef
+				break
+			}
+		}
+	}
+	target, repoPath, ctx, svc := m.active.target(), m.active.repoPath(), m.ctx, m.svc
+	d := &dialog{kind: "checkout-wait", title: "Checkout Branch", description: r.name, loading: true}
+	m.dialog = d
+	return func() tea.Msg {
+		msg := checkoutMsg{origin: d, ref: ref, name: r.name, target: target}
+		if err := requireCheckout(target); err != nil {
+			msg.err = err
+			return msg
+		}
+		trees, err := svc.worktree.List(ctx, repoPath)
+		if err != nil {
+			msg.err = err
+			return msg
+		}
+		for _, tree := range trees {
+			if tree.Branch == local && tree.Path != target && !tree.IsPrunable {
+				msg.tree = tree
+				return msg
+			}
+		}
+		files, err := svc.diff.ListChanges(ctx, target)
+		msg.dirty, msg.err = len(files), err
+		return msg
+	}
+}
+
+func (m *app) applyCheckout(msg checkoutMsg) tea.Cmd {
+	if m.dialog != msg.origin {
+		return nil
+	}
+	d := m.dialog
+	d.loading, d.err = false, msg.err
+	if msg.err != nil {
+		return nil
+	}
+	svc, target := m.svc, msg.target
+	if msg.tree.Path != "" {
+		d.kind, d.title, d.warning = "confirm", "Jump to Worktree", true
+		d.description = fmt.Sprintf("Branch %q is checked out in %s", msg.name, msg.tree.Path)
+		d.submit = func(*dialog) tea.Cmd {
+			tree := msg.tree
+			row := m.active
+			row.tree = &tree
+			m.dialog = nil
+			return m.activate(row, true)
+		}
+		return nil
+	}
+	if msg.dirty == 0 {
+		m.dialog = nil
+		return m.branchAction("Checking out branch…", nil, func(ctx context.Context) (model.BranchOpResult, error) {
+			return svc.branch.Switch(ctx, target, msg.ref)
+		})
+	}
+	d.kind, d.title, d.warning = "confirm", "Stash & Switch", true
+	d.description = fmt.Sprintf("%d local changes on %q. Stash and switch to %q?", msg.dirty, m.data.branch, msg.name)
+	d.toggles = []dialogToggle{{"Include untracked (-u)", "u", true}}
+	d.submit = func(d *dialog) tea.Cmd {
+		include := d.checked(0)
+		return m.branchAction("Stashing and switching…", d, func(ctx context.Context) (model.BranchOpResult, error) {
+			if include {
+				return svc.branch.StashAndSwitch(ctx, target, msg.ref, false)
+			}
+			changes, err := svc.diff.ListChanges(ctx, target)
+			if err != nil {
+				return model.BranchOpResult{}, err
+			}
+			if slices.ContainsFunc(changes, func(f model.FileChange) bool { return f.Status != "?" }) {
+				if _, err := svc.stash.Save(ctx, target, stash.SaveOptions{Message: "grove: before switching to " + msg.ref}); err != nil {
+					return model.BranchOpResult{}, err
+				}
+				changes, err = svc.diff.ListChanges(ctx, target)
+				if err != nil || slices.ContainsFunc(changes, func(f model.FileChange) bool { return f.Status != "?" }) {
+					return model.BranchOpResult{}, errors.Join(err, errors.New("Tracked changes remain after saving the stash"))
+				}
+			}
+			return svc.branch.Switch(ctx, target, msg.ref)
+		})
+	}
+	return nil
+}
+
+func (m *app) refAction(k string, r refRow) tea.Cmd {
+	if m.guardOperation() {
+		return nil
+	}
+	svc, target := m.svc.branch, m.active.target()
+	branchRow, tagRow := r.kind == "branch", r.kind == "tag"
+	switch k {
+	case "n":
+		return m.newBranch(r.ref, r.nameIfRef())
+	case "t":
+		return m.newTag(r.ref, r.nameIfRef())
+	case "m", "b", "M":
+		if !branchRow || r.branch.IsCurrent {
+			return nil
+		}
+		if k == "M" {
+			return m.branchAction("Fast-forwarding…", nil, func(ctx context.Context) (model.BranchOpResult, error) { return svc.FastForward(ctx, target, r.ref) })
+		}
+		if k == "m" {
+			m.openConfirm("Merge Branch", "Merge "+r.name+" into "+m.data.branch+"?", false, "--no-ff", func(ctx context.Context, noFF bool) (string, error) {
+				result, err := svc.Merge(ctx, target, r.ref, noFF)
+				return result.Output, err
+			})
+		} else {
+			m.openConfirm("Rebase Branch", "Rebase "+m.data.branch+" onto "+r.name+"?", false, "", func(ctx context.Context, _ bool) (string, error) {
+				result, err := svc.Rebase(ctx, target, r.ref)
+				return result.Output, err
+			})
+		}
+	case "e":
+		if !branchRow || r.branch.IsRemote {
+			return nil
+		}
+		d := &dialog{kind: "form", title: "Rename Branch", context: "Old: " + r.name, fields: []inputField{{label: "New branch"}}}
+		d.submit = func(d *dialog) tea.Cmd {
+			if !d.require(0) {
+				return nil
+			}
+			name := d.value(0)
+			return m.branchAction("Renaming branch…", d, func(ctx context.Context) (model.BranchOpResult, error) {
+				return svc.RenameBranch(ctx, target, r.ref, name)
+			})
+		}
+		m.dialog = d
+	case "D":
+		switch {
+		case branchRow && !r.branch.IsRemote:
+			d := &dialog{kind: "delete-branch", title: "Delete Branch", description: "Delete local branch " + r.name + "?", destructive: true}
+			d.submit = func(d *dialog) tea.Cmd {
+				force := d.checked(0)
+				if len(d.toggles) > 0 && !force {
+					d.err = errors.New("Press F to explicitly enable force deletion")
+					return nil
+				}
+				return m.branchAction("Deleting branch…", d, func(ctx context.Context) (model.BranchOpResult, error) {
+					return svc.DeleteBranch(ctx, target, r.ref, force)
+				})
+			}
+			m.dialog = d
+		case tagRow:
+			m.openConfirm("Delete Tag", "Delete "+r.name+"?", true, "Also delete tag from origin", func(ctx context.Context, remote bool) (string, error) {
+				result, err := svc.DeleteTag(ctx, target, r.name, remote)
+				return result.Output, err
+			})
+			m.dialog.toggles[0].key = "r"
+		case r.kind == "stash":
+			m.dropStash(r.stash)
+		}
+	case "u":
+		if tagRow {
+			return m.branchAction("Pushing tag…", nil, func(ctx context.Context) (model.BranchOpResult, error) { return svc.PushTag(ctx, target, r.name) })
+		}
+	case "U":
+		if tagRow || r.key == "Tags" {
+			return m.branchAction("Pushing all tags…", nil, func(ctx context.Context) (model.BranchOpResult, error) { return svc.PushAllTags(ctx, target) })
+		}
+	}
+	return nil
+}
+
+func (r refRow) nameIfRef() string {
+	if r.ref == "" {
+		return ""
+	}
+	return r.name
+}
+
+func (m *app) applyStash(op string, item model.StashItem) tea.Cmd {
+	svc, path := m.svc.stash, m.active.target()
+	if m.guardOperation() {
+		return nil
+	}
+	return m.repoAction("Updating stash…", nil, func(ctx context.Context) (string, error) {
+		list, err := svc.List(ctx, path)
+		if err != nil {
+			return "", err
+		}
+		if !slices.ContainsFunc(list, func(s model.StashItem) bool { return s.Ref == item.Ref && s.Hash == item.Hash }) {
+			return "", errors.New("The stash list changed. Refresh and select the stash again")
+		}
+		if op == "apply" {
+			err = svc.Apply(ctx, path, item.Ref)
+		} else {
+			err = svc.Pop(ctx, path, item.Ref)
+		}
+		if err != nil {
+			return "", err
+		}
+		return "Stash " + op + " complete", nil
+	})
+}
+
+func (m *app) dropStash(item model.StashItem) {
+	svc, path := m.svc.stash, m.active.target()
+	m.openConfirm("Drop Stash", "Permanently drop "+item.Ref+" · "+item.Message+"?", true, "", func(ctx context.Context, _ bool) (string, error) {
+		list, err := svc.List(ctx, path)
+		if err != nil {
+			return "", err
+		}
+		if !slices.ContainsFunc(list, func(s model.StashItem) bool { return s.Ref == item.Ref && s.Hash == item.Hash }) {
+			return "", errors.New("The stash list changed. Refresh and select the stash again")
+		}
+		return "Dropped " + item.Ref, svc.Drop(ctx, path, item.Ref)
+	})
+}
+
+func (m *app) openFlow() tea.Cmd {
+	if m.guardOperation() {
+		return nil
+	}
+	d := &dialog{kind: "flow", flow: m.data.flow}
+	d.flowKind, d.flowName, _ = m.svc.gitflow.MatchBranch(d.flow, m.data.branch)
+	m.dialog = d
+	if !d.flow.Initialized {
+		m.flowConfig(d)
+	}
+	return nil
+}
+
+func (m *app) flowConfig(parent *dialog) {
+	cfg := parent.flow
+	if cfg.ProductionBranch == "" {
+		cfg.ProductionBranch = "main"
+	}
+	if cfg.DevelopBranch == "" {
+		cfg.DevelopBranch = "develop"
+	}
+	if cfg.FeaturePrefix == "" {
+		cfg.FeaturePrefix = "feature/"
+	}
+	if cfg.ReleasePrefix == "" {
+		cfg.ReleasePrefix = "release/"
+	}
+	if cfg.HotfixPrefix == "" {
+		cfg.HotfixPrefix = "hotfix/"
+	}
+	d := &dialog{kind: "fields", title: "Configure Git Flow", fields: []inputField{
+		{"Production branch", cfg.ProductionBranch}, {"Develop branch", cfg.DevelopBranch},
+		{"Feature prefix", cfg.FeaturePrefix}, {"Release prefix", cfg.ReleasePrefix},
+		{"Hotfix prefix", cfg.HotfixPrefix}, {"Tag prefix", cfg.TagPrefix},
+	}}
+	if parent.flow.Initialized {
+		d.parent = parent
+	}
+	svc, target := m.svc.gitflow, m.active.target()
+	d.submit = func(d *dialog) tea.Cmd {
+		for i := range 5 {
+			if !d.require(i) {
+				return nil
+			}
+		}
+		cfg := model.GitFlowConfig{ProductionBranch: d.value(0), DevelopBranch: d.value(1), FeaturePrefix: d.value(2),
+			ReleasePrefix: d.value(3), HotfixPrefix: d.value(4), TagPrefix: d.value(5)}
+		return m.repoAction("Configuring Git Flow…", d, func(ctx context.Context) (string, error) { return "Git Flow configured", svc.Init(ctx, target, cfg) })
+	}
+	m.dialog = d
+}
+
+func (d *dialog) flowOptions() []string {
+	options := []string{"Start Feature…", "Start Release…", "Start Hotfix…", "Reconfigure Git Flow…"}
+	if d.flowName != "" {
+		options = append([]string{fmt.Sprintf("Finish %s %q…", d.flowKind, d.flowName)}, options...)
+	}
+	return options
+}
+
+func (m *app) flowSelect(parent *dialog) tea.Cmd {
+	i := parent.index
+	if parent.flowName != "" {
+		if i == 0 {
+			m.finishFlow(parent)
+			return nil
+		}
+		i--
+	}
+	if i == 3 {
+		m.flowConfig(parent)
+		return nil
+	}
+	kinds := [3]model.GitFlowKind{model.FlowFeature, model.FlowRelease, model.FlowHotfix}
+	prefixes := [3]string{parent.flow.FeaturePrefix, parent.flow.ReleasePrefix, parent.flow.HotfixPrefix}
+	kind := kinds[i]
+	d := &dialog{kind: "form", title: strings.TrimSuffix(parent.flowOptions()[parent.index], "…"), context: prefixes[i],
+		parent: parent, fields: []inputField{{label: "Name"}}}
+	svc, target := m.svc.gitflow, m.active.target()
+	d.submit = func(d *dialog) tea.Cmd {
+		if !d.require(0) {
+			return nil
+		}
+		name := d.value(0)
+		return m.branchAction("Starting Git Flow branch…", d, func(ctx context.Context) (model.BranchOpResult, error) { return svc.Start(ctx, target, kind, name) })
+	}
+	m.dialog = d
+	return nil
+}
+
+func (m *app) finishFlow(parent *dialog) {
+	kind, name := parent.flowKind, parent.flowName
+	d := &dialog{kind: "finish-flow", title: "Finish " + string(kind), description: name, parent: parent,
+		toggles: []dialogToggle{{"Delete branch", "d", true}}}
+	if kind != model.FlowFeature {
+		d.fields = []inputField{{label: "Tag message (optional)"}}
+		d.toggles = append(d.toggles, dialogToggle{"Skip tag", "t", false})
+	}
+	svc, target := m.svc.gitflow, m.active.target()
+	d.submit = func(d *dialog) tea.Cmd {
+		opts := gitflow.FinishOptions{DeleteBranch: d.checked(0), NoTag: d.checked(1)}
+		if len(d.fields) > 0 {
+			opts.TagMessage = d.value(0)
+		}
+		return m.branchAction("Finishing Git Flow branch…", d, func(ctx context.Context) (model.BranchOpResult, error) {
+			return svc.Finish(ctx, target, kind, name, opts)
+		})
+	}
+	m.dialog = d
+}
+
+func (m *app) openLFS() tea.Cmd {
+	d := &dialog{kind: "lfs", target: m.active.target(), lfs: m.data.lfs}
+	m.dialog = d
+	return m.loadLFSDialog(d, false)
+}
+
+func (m *app) loadLFSDialog(d *dialog, locks bool) tea.Cmd {
+	d.locks, d.loading, d.index, d.err = locks, true, 0, nil
+	d.loadID++
+	id := d.loadID
+	ctx, svc, target := m.ctx, m.svc.lfs, d.target
+	return func() tea.Msg {
+		msg := lfsDialogMsg{origin: d, id: id, locks: locks}
+		if err := requireCheckout(target); err != nil {
+			msg.err = err
+			return msg
+		}
+		if locks {
+			msg.items, msg.err = svc.ListLocks(ctx, target)
+			return msg
+		}
+		msg.status, msg.err = svc.Status(ctx, target)
+		if msg.err == nil && msg.status.Enabled {
+			msg.files, msg.err = svc.ListTrackedFiles(ctx, target)
+		}
+		return msg
+	}
+}
+
+func (m *app) applyLFSDialog(msg lfsDialogMsg) tea.Cmd {
+	d := m.dialog
+	if d != msg.origin || d.loadID != msg.id {
+		return nil
+	}
+	d.loading, d.err = false, msg.err
+	if msg.locks {
+		d.lfsLocks = msg.items
+	} else {
+		d.lfs, d.lfsFiles = msg.status, msg.files
+	}
+	return nil
+}
+
+func (m *app) pullLFS(path string, d *dialog) tea.Cmd {
+	svc, target := m.svc.lfs, m.active.target()
+	return m.repoAction("Pulling LFS objects…", d, func(ctx context.Context) (string, error) { return svc.Pull(ctx, target, path) })
+}
+
+func (m *app) lfsKey(d *dialog, k string) tea.Cmd {
+	svc, target := m.svc.lfs, d.target
+	if k == "tab" && d.lfs.Installed && d.lfs.Enabled {
+		return m.loadLFSDialog(d, !d.locks)
+	}
+	if k == "r" {
+		return m.loadLFSDialog(d, d.locks)
+	}
+	if !d.lfs.Installed {
+		return nil
+	}
+	if k == "i" {
+		return m.repoAction("Initializing Git LFS…", d, func(ctx context.Context) (string, error) {
+			return "Git LFS initialized locally", svc.Install(ctx, target)
+		})
+	}
+	if !d.lfs.Enabled {
+		return nil
+	}
+	if d.locks {
+		if index, ok := listMove(k, d.index, len(d.lfsLocks), 6); ok {
+			d.index = index
+			return nil
+		}
+		if k == "u" && d.index < len(d.lfsLocks) {
+			lock := d.lfsLocks[d.index]
+			m.openConfirm("Unlock LFS File", lock.Path+" · "+lock.Owner, true, "Force unlock", func(ctx context.Context, force bool) (string, error) {
+				return "Unlocked " + lock.Path, svc.Unlock(ctx, target, lock.Path, force)
+			})
+			m.dialog.parent = d
+		}
+		return nil
+	}
+	if index, ok := listMove(k, d.index, len(d.lfsFiles), 6); ok {
+		d.index = index
+		return nil
+	}
+	switch k {
+	case "enter":
+		if d.index < len(d.lfsFiles) {
+			return m.pullLFS(d.lfsFiles[d.index].Path, d)
+		}
+	case "p":
+		return m.pullLFS("", d)
+	case "f":
+		return m.repoAction("Fetching LFS objects…", d, func(ctx context.Context) (string, error) { return svc.Fetch(ctx, target) })
+	case "x":
+		m.openConfirm("Prune LFS Objects", "Remove old local LFS objects?", true, "Dry run", func(ctx context.Context, dry bool) (string, error) { return svc.Prune(ctx, target, dry) })
+		m.dialog.parent = d
+	case "t", "u", "l":
+		title, field := "Track LFS Pattern", "Pattern"
+		if k == "u" {
+			title = "Untrack LFS Pattern"
+		}
+		if k == "l" {
+			title, field = "Lock LFS File", "File path"
+		}
+		child := &dialog{kind: "form", title: title, parent: d, fields: []inputField{{label: field}}}
+		if k == "l" && d.index < len(d.lfsFiles) {
+			child.fields[0].value = d.lfsFiles[d.index].Path
+		}
+		child.submit = func(c *dialog) tea.Cmd {
+			if !c.require(0) {
+				return nil
+			}
+			value := c.value(0)
+			return m.repoAction(title+"…", c, func(ctx context.Context) (string, error) {
+				switch k {
+				case "t":
+					return "", svc.Track(ctx, target, value)
+				case "u":
+					return "", svc.Untrack(ctx, target, value)
+				default:
+					return "", svc.Lock(ctx, target, value)
+				}
+			})
+		}
+		m.dialog = child
+	}
+	return nil
+}
+
+func (m *app) worktreeKey(d *dialog, k string) tea.Cmd {
+	if index, ok := listMove(k, d.index, len(d.trees), 6); ok {
+		d.index = index
+		return nil
+	}
+	svc, path := m.svc.worktree, d.repoPath
+	if k == "c" {
+		child := &dialog{kind: "create-tree", title: "Create Worktree", parent: d, repoPath: path,
+			fields: []inputField{{label: "Branch"}}, toggles: []dialogToggle{{"Create a new branch", "tab", true}}}
+		child.submit = func(c *dialog) tea.Cmd {
+			if !c.require(0) {
+				return nil
+			}
+			opts := worktree.CreateOptions{Branch: c.value(0), NewBranch: c.checked(0)}
+			return m.mutate(path, "Creating worktree…", c, func(ctx context.Context) ([]string, error) {
+				info, err := svc.Create(ctx, path, opts)
+				if err != nil {
+					return nil, err
+				}
+				return []string{"Created worktree at " + terminalText(info.Path)}, nil
+			})
+		}
+		m.dialog = child
+		return nil
+	}
+	if d.index >= len(d.trees) {
+		return nil
+	}
+	tree := d.trees[d.index]
+	switch k {
+	case "enter":
+		index := slices.IndexFunc(m.repos, func(r model.RepoSummary) bool { return r.Path == path })
+		if index < 0 || tree.IsPrunable {
+			return nil
+		}
+		repo := &m.repos[index]
+		m.dialog = nil
+		return m.activate(repoRow{group: repo.Group, repo: repo, tree: &tree}, true)
+	case "D":
+		if tree.IsMain {
+			d.err = errors.New("Select a linked worktree to remove")
+			return nil
+		}
+		child := &dialog{kind: "remove-tree", title: "Remove Worktree", description: tree.Path, parent: d, destructive: true, tree: tree,
+			toggles: []dialogToggle{{"Force removal", "F", false}}}
+		if tree.IsMerged && !tree.IsDetached {
+			child.toggles = append(child.toggles, dialogToggle{"Delete merged branch", "b", false})
+		}
+		child.submit = func(c *dialog) tea.Cmd {
+			if c.tree.IsDirty && !c.checked(0) {
+				c.err = worktree.ErrWorktreeDirty
+				return nil
+			}
+			opts := worktree.RemoveOptions{Force: c.checked(0), DeleteBranch: c.checked(1), DeleteOnlyIfMerged: true}
+			return m.mutate(path, "Removing worktree…", c, func(ctx context.Context) ([]string, error) {
+				if err := svc.SafeRemove(ctx, path, tree.Path, opts); err != nil {
+					return nil, err
+				}
+				return []string{"Removed worktree at " + terminalText(tree.Path)}, nil
+			})
+		}
+		m.dialog = child
+	}
+	return nil
 }
 
 func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
-	d := m.dialog
-	if key.String() == "esc" && m.busy == "" {
-		switch {
-		case d.kind == "create":
-			d.kind, d.input, d.err = "worktrees", "", nil
-		case d.confirm:
-			d.confirm, d.force, d.deleteBranch, d.err = false, false, false, nil
-		default:
-			m.dialog = nil
+	d, k := m.dialog, key.String()
+	if k == "esc" && m.busy == "" {
+		m.dialog = d.parent
+		if d.kind == "results" && d.parent != nil {
+			if d.parent.kind == "lfs" && !d.parent.locks {
+				return m.loadLFSDialog(d.parent, false)
+			}
+			if d.parent.kind == "worktrees" {
+				for _, r := range m.repos {
+					if r.Path == d.parent.repoPath {
+						return m.openWorktrees(repoRow{repo: &r, group: r.Group})
+					}
+				}
+			}
 		}
 		return nil
 	}
-	typing := d.kind == "create" || d.kind == "commit"
-	if key.String() == "q" && !typing {
-		return tea.Quit
-	}
-	if m.busy != "" || d.loading {
+	if d.kind == "help" && k == "?" {
+		m.dialog = nil
 		return nil
 	}
-
+	if m.busy != "" {
+		return nil
+	}
+	if d.loading && !(d.kind == "lfs" && (k == "tab" || k == "r")) {
+		return nil
+	}
 	switch d.kind {
 	case "worktrees":
-		return m.worktreeKey(d, key.String())
-	case "create", "commit":
-		switch key.String() {
-		case "enter":
-			if d.kind == "create" {
-				return m.createWorktree(d)
-			}
-			return m.commit(d)
-		case "tab":
-			if d.kind == "create" {
-				d.newBranch = !d.newBranch
-			}
-		default:
-			d.input, d.err = editInput(d.input, key), nil
+		return m.worktreeKey(d, k)
+	case "lfs":
+		return m.lfsKey(d, k)
+	case "flow":
+		if k == "enter" {
+			return m.flowSelect(d)
 		}
+		d.index, _ = listMove(k, d.index, len(d.flowOptions()), 6)
+	case "batch":
+		if k == "enter" {
+			m.dialog = nil
+			return m.batch(d.paths, d.index == 1)
+		}
+		d.index, _ = listMove(k, d.index, 2, 2)
+	case "pull":
+		if k == "enter" {
+			if m.guardOperation() {
+				return nil
+			}
+			svc, path, strategy := m.svc.branch, m.active.target(), d.index
+			return m.branchAction("Updating branch…", d, func(ctx context.Context) (model.BranchOpResult, error) {
+				if strategy == 3 {
+					return svc.FastForward(ctx, path, "@{upstream}")
+				}
+				return svc.Pull(ctx, path, []model.PullStrategy{model.PullFFOnly, model.PullRebase, model.PullMerge}[strategy])
+			})
+		}
+		d.index, _ = listMove(k, d.index, 4, 4)
+	case "reset":
+		if k == "enter" {
+			svc, path, ref, mode := m.svc.branch, m.active.target(), d.ref, []model.ResetMode{model.ResetSoft, model.ResetMixed, model.ResetHard}[d.index]
+			return m.branchAction("Resetting branch…", d, func(ctx context.Context) (model.BranchOpResult, error) { return svc.Reset(ctx, path, ref, mode) })
+		}
+		d.index, _ = listMove(k, d.index, 3, 3)
 	case "health":
 		choices := d.maintenanceChoices()
-		switch key.String() {
+		switch k {
 		case " ":
 			value := choices[d.index].value
 			*value = !*value
@@ -178,61 +912,371 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 				return m.maintain(d)
 			}
 		default:
-			d.move(key.String(), len(choices))
+			d.index, _ = listMove(k, d.index, len(choices), 6)
 		}
-	case "results":
-		d.move(key.String(), len(d.results)+1)
-	case "help":
-		d.move(key.String(), len(helpLines))
+	case "results", "help":
+		count := len(d.results)
+		if d.kind == "help" {
+			count = len(helpRows(max(1, helpWidth(m.width)-6)))
+		}
+		d.index, _ = listMove(k, d.index, count, 8)
+	case "form", "fields", "tag", "commit", "create-tree", "finish-flow", "confirm", "delete-branch", "remove-tree":
+		return m.formKey(d, key)
 	}
 	return nil
 }
 
-func (m *app) worktreeKey(d *dialog, key string) tea.Cmd {
-	if key == "c" && !d.confirm {
-		d.kind, d.input, d.newBranch, d.err = "create", "", true, nil
-		return nil
+func (m *app) formKey(d *dialog, key tea.KeyMsg) tea.Cmd {
+	k := key.String()
+	if k == "enter" && d.submit != nil {
+		return d.submit(d)
 	}
-	if len(d.trees) == 0 {
-		return nil
+	if k == "n" && d.newFrom != nil {
+		return d.newFrom()
 	}
-	tree := d.trees[d.index]
-	if !d.confirm {
-		if key == "enter" {
-			if tree.IsMain {
-				d.err = errors.New("Select a linked worktree to remove")
-			} else {
-				d.confirm, d.err = true, nil
-			}
-		} else if d.move(key, len(d.trees)) {
-			d.err = nil
-		}
-		return nil
-	}
-	switch key {
-	case "F":
-		d.force, d.err = !d.force, nil
-	case "b":
-		if tree.IsMerged && !tree.IsDetached {
-			d.deleteBranch = !d.deleteBranch
-		}
-	case "enter":
-		if tree.IsDirty && !d.force {
-			d.err = worktree.ErrWorktreeDirty
+	if len(d.fields) > 1 || d.kind == "tag" || d.kind == "finish-flow" && len(d.fields) > 0 {
+		count := len(d.fields) + len(d.toggles)
+		switch k {
+		case "tab":
+			d.field = (d.field + 1) % count
 			return nil
+		case "shift+tab":
+			d.field = (d.field + count - 1) % count
+			return nil
+		case " ":
+			if d.field >= len(d.fields) {
+				t := &d.toggles[d.field-len(d.fields)]
+				t.checked = !t.checked
+				return nil
+			}
 		}
-		return m.removeWorktree(d, tree)
+	} else {
+		for i := range d.toggles {
+			t := &d.toggles[i]
+			if k == t.key && (!key.Paste || k == "tab") {
+				t.checked = !t.checked
+				d.err = nil
+				if d.kind == "commit" && t.checked && d.value(0) == "" {
+					// The selected historical commit is not necessarily HEAD.
+					c := m.stage.detail
+					if c.Hash != m.data.head {
+						for _, item := range m.stage.commits {
+							if item.Hash == m.data.head {
+								c = item
+								break
+							}
+						}
+					}
+					if c.Hash == m.data.head && c.Hash != "" {
+						d.fields[0].value = terminalText(c.Subject)
+						return nil
+					}
+					ctx, svc, path := m.ctx, m.svc.history, d.target
+					return func() tea.Msg {
+						c, err := svc.GetCommitDetail(ctx, path, "HEAD")
+						return amendSubjectMsg{d, c.Subject, err}
+					}
+				}
+				return nil
+			}
+		}
+	}
+	if d.field < len(d.fields) {
+		d.fields[d.field].value = editInput(d.fields[d.field].value, key)
+		d.err = nil
 	}
 	return nil
 }
 
-func (d *dialog) move(key string, length int) bool {
-	index := d.index
-	switch key {
-	case "j", "down":
-		d.index = min(max(0, length-1), d.index+1)
-	case "k", "up":
-		d.index = max(0, d.index-1)
+type amendSubjectMsg struct {
+	origin  *dialog
+	subject string
+	err     error
+}
+
+func shortSHA(s string) string { return s[:min(7, len(s))] }
+
+func helpWidth(w int) int { return min(84, w-4) }
+
+func (m *app) dialogView(w, h int) string {
+	d, s := m.dialog, m.styles
+	width := 56
+	switch d.kind {
+	case "health", "lfs", "worktrees":
+		width = 72
+	case "help":
+		width = helpWidth(w)
+	case "commit", "flow", "fields", "finish-flow":
+		width = 60
+	case "pull":
+		width = 54
 	}
-	return index != d.index
+	width = min(width, w-4)
+	if width < 8 || h < 4 {
+		return renderPaneFrame(paneTitleStyle(true).Render("Dialog"), "", "", nil, w, h, true)
+	}
+	contentW := width - 6
+	title, context, lines, active, hint := m.dialogContent(d, contentW)
+	if d.err != nil {
+		lines = append(lines, s.HealthErr.Render("✕ "+terminalText(d.err.Error())))
+		active = len(lines) - 1
+	}
+	if m.busy != "" {
+		hint = m.busy
+	}
+	capacity := h - 4
+	start := visibleStart(max(0, active), len(lines), capacity)
+	if d.kind == "help" || d.kind == "results" {
+		start = min(d.index, max(0, len(lines)-capacity))
+	}
+	padded := make([]string, 0, capacity+2)
+	for _, line := range lines[start:min(len(lines), start+capacity)] {
+		padded = append(padded, "  "+clip(line, contentW)+"  ")
+	}
+	padded = append(padded, "  "+s.ModalRule.Render(strings.Repeat("─", contentW)), "  "+clip(s.KeyHintDesc.Render(hint), contentW))
+	color := tuiAccent
+	if d.destructive || d.kind == "reset" && d.index == 2 {
+		color = tuiRemoved
+	} else if d.warning {
+		color = tuiHealthWarn
+	}
+	frame := renderFrame(paneTitleStyle(true).Render(terminalText(title)),
+		lipgloss.NewStyle().Foreground(color).Render(terminalText(context)), "", padded, width, len(padded)+2, color)
+	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, frame)
+}
+
+func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []string, active int, hint string) {
+	s := m.styles
+	if d.loading {
+		return defaultText(d.title, map[string]string{"health": "Health", "worktrees": "Worktrees", "lfs": "Git LFS"}[d.kind]), "", []string{s.Muted.Render("Loading…")}, 0, "Esc close"
+	}
+	switch d.kind {
+	case "worktrees":
+		return "Worktree Manager", filepath.Base(d.repoPath), choiceRows(d.trees, d.index, w, s, func(rs Styles, tree model.WorktreeInfo) string {
+			return rs.treeStatus(tree) + rs.RowSpace.Render("  ") + rs.Muted.Render(terminalText(tree.Path))
+		}), d.index, "j/k select · Enter jump · c create · D remove · Esc close"
+	case "health":
+		title, context = "Health Maintenance", filepath.Base(d.repoPath)
+		r := d.report
+		lines = []string{s.renderHealthLabel(r.Status) + " · .git/objects " + FormatBytes(r.GitObjectsBytes) + " · .git/lfs " + FormatBytes(r.LFSBytes),
+			fmt.Sprintf("%d prunable worktrees · %d cleanable refs", r.PrunableWorktrees, len(r.CleanableRefs)),
+			"Missing perf config: " + s.HealthWarn.Render(terminalText(defaultText(strings.Join(r.MissingPerfConfig, ", "), "–"))),
+		}
+		if r.Status == model.HealthError {
+			return title, context, lines, 0, "Esc close"
+		}
+		choices := d.maintenanceChoices()
+		lines = append(lines, choiceRows(choices, d.index, w, s, func(rs Styles, c maintenanceChoice) string { return checkLabel(rs, *c.value, c.label) })...)
+		lines = append(lines, s.Muted.Render("Protected: refs/heads/*, refs/remotes/*, refs/tags/*,"),
+			s.Muted.Render("refs/stash, refs/orca/*, refs/archive/* are protected."))
+		return title, context, lines, 3 + d.index, "j/k select · Space toggle · Enter run · Esc close"
+	case "help":
+		return "Keyboard Shortcuts", "", helpRows(w), d.index, "j/k scroll · ? / Esc close"
+	case "results":
+		return defaultText(d.title, "Result"), "", d.results, d.index, "j/k scroll · Esc close"
+	case "batch":
+		options := []string{"Fetch All (--prune)", "Pull All (--ff-only)"}
+		return "Batch Actions", fmt.Sprintf("%d repositories", len(d.paths)), stringChoices(options, d.index, w, s), d.index, "j/k select · Enter run · Esc close"
+	case "pull":
+		options := []string{"Pull (Fast-Forward Only)     Safe default (--ff-only)", "Pull (Rebase)                Replay local commits",
+			"Pull (Merge)                 Standard merge pull", "Fast-Forward to Upstream    Local FF without fetch"}
+		behind := 0
+		for _, b := range m.data.branches {
+			if b.IsCurrent {
+				behind = b.Behind
+				break
+			}
+		}
+		return "Pull Strategy", fmt.Sprintf("%s · ↓%d behind", m.data.branch, behind), stringChoices(options, d.index, w, s), d.index, "j/k select · Enter pull · Esc close"
+	case "reset":
+		lines = []string{terminalText(d.description)}
+		lines = append(lines, stringChoices([]string{"Soft   Keep index and working tree", "Mixed  Reset index, keep working tree", "Hard   Reset index and working tree"}, d.index, w, s)...)
+		if d.index == 2 {
+			lines = append(lines, s.HealthErr.Render("▲ Permanently discards uncommitted changes!"))
+		}
+		return "Reset Branch", "", lines, 1 + d.index, "j/k select · Enter reset · Esc cancel"
+	case "flow":
+		lines = []string{"Prod: " + terminalText(d.flow.ProductionBranch) + " · Dev: " + terminalText(d.flow.DevelopBranch)}
+		if d.flowName != "" {
+			lines[0] += " · Active: " + terminalText(m.data.branch)
+		}
+		lines = append(lines, stringChoices(d.flowOptions(), d.index, w, s)...)
+		return "Git Flow", "", lines, 1 + d.index, "j/k select · Enter open · Esc close"
+	case "lfs":
+		return m.lfsContent(d, w)
+	default:
+		title, context, active, hint = d.title, d.context, 0, "Enter confirm · Esc cancel"
+		if d.description != "" {
+			lines = append(lines, wrapText(terminalText(d.description), w)...)
+		}
+		if d.kind == "commit" {
+			lines = append(lines, "Target   "+terminalText(d.target))
+			hint = "Enter commit · Tab amend · Esc cancel"
+		}
+		if d.kind == "tag" {
+			label := "Lightweight"
+			if d.value(1) != "" {
+				label = "Annotated (-a)"
+			}
+			lines = append(lines, s.FilterBadge.Render(label))
+			hint = "Tab next field · Space toggle · Enter create · Esc cancel"
+		}
+		if d.kind == "fields" {
+			hint = "Tab next field · Enter save · Esc cancel"
+		}
+		if d.kind == "create-tree" {
+			template := defaultText(m.cfg.WorktreeTemplate, "{repo}-{branch}")
+			preview := strings.NewReplacer("{repo}", filepath.Base(d.repoPath), "{branch}", strings.ReplaceAll(d.value(0), "/", "-")).Replace(template)
+			if !filepath.IsAbs(preview) {
+				preview = filepath.Join(filepath.Dir(d.repoPath), preview)
+			}
+			lines = append(lines, s.Muted.Render("Path  "+terminalText(preview)))
+			hint = "Enter create · Tab switch mode · Esc back"
+		}
+		if d.kind == "remove-tree" {
+			lines = append(lines, s.treeStatus(d.tree))
+			if d.tree.IsDirty {
+				lines = append(lines, s.HealthWarn.Render("▲ Force removal discards uncommitted changes."))
+			}
+		}
+		if d.newFrom != nil {
+			hint = "Enter checkout detached · n new branch here · Esc cancel"
+		}
+		for i, f := range d.fields {
+			labelW := min(20, max(10, w/3))
+			value := terminalText(f.value)
+			display := s.RepoName.Render(value)
+			if d.field == i {
+				active = len(lines)
+				if excess := lipgloss.Width(value) - w + labelW + 2; excess > 0 {
+					value = ansi.TruncateLeft(value, excess, "")
+				}
+				display = s.RepoName.Render(value) + s.SelectionBar.Render("█")
+			}
+			lines = append(lines, fit(s.Muted.Render(f.label), labelW)+" "+display)
+		}
+		for i, t := range d.toggles {
+			label := t.label
+			cycles := d.kind == "tag" || d.kind == "finish-flow" && len(d.fields) > 0
+			if !cycles {
+				label += " (" + strings.ToUpper(t.key) + ")"
+			}
+			rendered := checkLabel(s, t.checked, label)
+			if cycles && d.field == len(d.fields)+i {
+				active = len(lines)
+				rendered = s.SelectionBar.Render("▸ ") + rendered
+			}
+			lines = append(lines, rendered)
+		}
+		return
+	}
+}
+
+func (m *app) lfsContent(d *dialog, w int) (string, string, []string, int, string) {
+	s := m.styles
+	title, context := "Git LFS · "+filepath.Base(d.target), fmt.Sprintf("%d files · %d pointers", d.lfs.TotalFiles, d.lfs.PointerCount)
+	if !d.lfs.Installed {
+		return title, "", []string{s.HealthWarn.Render("▲ git-lfs not found on PATH (brew install git-lfs)")}, 0, "Esc close"
+	}
+	if !d.lfs.Enabled {
+		return title, "", []string{"[i] Initialize Git LFS locally"}, 0, "i install · Esc close"
+	}
+	if d.locks {
+		lines := []string{s.TabInactive.Render("Tracked & Files") + "  " + s.Brand.Render("[Locks]")}
+		lines = append(lines, choiceRows(d.lfsLocks, d.index, w, s, func(rs Styles, lock model.LFSLock) string {
+			return rs.RepoRow.Render(terminalText(lock.Path + " · " + lock.Owner + " · #" + lock.ID))
+		})...)
+		if len(d.lfsLocks) == 0 {
+			lines = append(lines, s.Muted.Render("No locks."))
+		}
+		return title, context, lines, 1 + d.index, "u unlock · r refresh · Tab files · Esc close"
+	}
+	lines := []string{s.Brand.Render("[Tracked & Files]") + "  " + s.TabInactive.Render("Locks"),
+		"Patterns: " + terminalText(defaultText(strings.Join(d.lfs.TrackedPatterns, "  "), "–")),
+		s.Muted.Render("[t] Track · [u] Untrack · [l] Lock file · [i] Install"),
+	}
+	lines = append(lines, choiceRows(d.lfsFiles, d.index, w, s, func(rs Styles, f model.LFSFile) string {
+		prefix := rs.HealthWarn.Render("○")
+		if f.Downloaded {
+			prefix = rs.HealthOK.Render("●")
+		}
+		return alignStyled(prefix+rs.RowSpace.Render(" ")+rs.RepoRow.Render(terminalText(f.Path)),
+			rs.Muted.Render(FormatBytes(f.SizeBytes)), w-2, rs.RowSpace)
+	})...)
+	return title, context, lines, 3 + d.index, "Enter pull file · p pull · f fetch · x prune · Tab locks"
+}
+
+func choiceRows[T any](choices []T, selected, width int, s Styles, label func(Styles, T) string) []string {
+	rows := make([]string, len(choices))
+	for i, c := range choices {
+		rs, mark := rowStyle(s, i == selected, true)
+		rows[i] = fitStyled(mark+label(rs, c), width, rs.RowSpace)
+	}
+	return rows
+}
+
+func stringChoices(choices []string, selected, w int, s Styles) []string {
+	return choiceRows(choices, selected, w, s, func(rs Styles, label string) string {
+		return rs.RepoRow.Render(terminalText(label))
+	})
+}
+
+func wrapText(text string, width int) []string {
+	if width < 1 {
+		return []string{text}
+	}
+	return strings.Split(ansi.Hardwrap(text, width, true), "\n")
+}
+
+func helpRows(width int) []string {
+	type group struct {
+		title string
+		hints []string
+	}
+	groups := []group{
+		{"Navigation & Panes", []string{"1/2/3 Focus pane · h/l Move", "Tab / Shift+Tab Cycle focus", "[ / ] Toggle rail · z Zoom", "/ Search · ? Help · q Quit"}},
+		{"Workspaces", []string{"j/k Move · Space Expand", "Enter Open · w Worktrees", "g Group · 0 All · d Dirty · W Multi-WT", "B Batch · r Refresh · R Rescan"}},
+		{"Branches, Tags & Flow", []string{"Enter Checkout · J Jump to graph", "m Merge · b Rebase · M Fast-forward", "n Branch · e Rename · D Delete", "t Tag · u/U Push tags · G Flow"}},
+		{"Commits & Compare", []string{"v Mark/compare · X Swap/reset", "s Sort · i Commit details · y Copy SHA", "C Cherry-pick · V Revert · Esc Clear", "n Branch here · t Tag here"}},
+		{"Local Changes & Diff", []string{"Space Stage file/hunk · {/} Hunk", "a Stage all · u Unstage all · c Commit", "x Discard · s Stash file · T Tree/flat", "h File history · V Split · Enter Load"}},
+		{"LFS & Tools", []string{"L LFS · H Health · S Save stash", "F Fetch · P Pull · p Push", "E lazygit · o Cursor · f Fork · O MR", "Conflict: C Continue · A Abort"}},
+	}
+	s := NewStyles()
+	groupLines := func(g group, w int) []string {
+		lines := []string{s.Brand.Render(g.title)}
+		for _, hint := range g.hints {
+			current := ""
+			for _, shortcut := range strings.Split(hint, " · ") {
+				if current == "" {
+					current = shortcut
+				} else if candidate := current + " · " + shortcut; lipgloss.Width(candidate) <= w {
+					current = candidate
+				} else {
+					lines = append(lines, wrapText(current, w)...)
+					current = shortcut
+				}
+			}
+			lines = append(lines, wrapText(current, w)...)
+		}
+		return lines
+	}
+	var lines []string
+	if width >= 64 {
+		col := (width - 2) / 2
+		for j := 0; j < len(groups); j += 2 {
+			left, right := groupLines(groups[j], col), groupLines(groups[j+1], width-col-2)
+			height := max(len(left), len(right))
+			left, right = fillLines(left, col, height), fillLines(right, width-col-2, height)
+			for i := range left {
+				lines = append(lines, left[i]+"  "+right[i])
+			}
+			lines = append(lines, "")
+		}
+	} else {
+		for _, g := range groups {
+			lines = append(lines, groupLines(g, width)...)
+			lines = append(lines, "")
+		}
+	}
+	return lines
 }
