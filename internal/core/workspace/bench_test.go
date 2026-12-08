@@ -61,15 +61,11 @@ func BenchmarkScanAllSynthetic24(b *testing.B) {
 }
 
 func BenchmarkScanRealWorkspace(b *testing.B) {
-	configuredRoot := os.Getenv("GROVE_BENCH_ROOT")
-	root := configuredRoot
-	if configuredRoot == "" {
-		root = "/Users/hcm-b0677/Documents/work"
+	root := os.Getenv("GROVE_BENCH_ROOT")
+	if root == "" {
+		b.Skip("set GROVE_BENCH_ROOT to benchmark a local workspace")
 	}
 	info, err := os.Stat(root)
-	if configuredRoot == "" && os.IsNotExist(err) {
-		b.Skip("default workspace is absent; set GROVE_BENCH_ROOT to benchmark a local workspace")
-	}
 	if err != nil {
 		b.Fatal(err)
 	}

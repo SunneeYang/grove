@@ -13,11 +13,13 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/SunneeYang/grove/releases/latest"><img src="https://img.shields.io/github/v/release/SunneeYang/grove?style=flat-square&amp;color=14B8A6" alt="最新版本" /></a>
   <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat-square&amp;logo=go&amp;logoColor=white" alt="Go 1.27+" />
   <img src="https://img.shields.io/badge/macOS-Metal%20%E5%8E%9F%E7%94%9F-14B8A6?style=flat-square&amp;logo=apple&amp;logoColor=white" alt="macOS Metal 原生" />
   <img src="https://img.shields.io/badge/CGO__ENABLED-0-0D9488?style=flat-square" alt="零 cgo" />
   <img src="https://img.shields.io/badge/Tree--sitter-18%20%E7%A7%8D%20MIT%20%E8%AF%AD%E6%B3%95-0F766E?style=flat-square" alt="18 种 MIT Tree-sitter 语法" />
   <img src="https://img.shields.io/badge/%E4%BA%A4%E4%BA%92-GUI%20%2B%20TUI%20%2B%20CLI-334155?style=flat-square" alt="GUI + TUI + CLI" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0D9488?style=flat-square" alt="MIT 协议" /></a>
 </p>
 
 <p align="center">
@@ -121,9 +123,26 @@
 
 ## 快速开始
 
-**环境要求**：macOS（推荐 Apple Silicon）、Go `1.27.4+`、系统 `git`（可选：`git-lfs`、`lazygit`）。
+**环境要求**：macOS 13+（Apple Silicon `arm64` 或 Intel `amd64`）、系统 `git`（可选：`git-lfs`、`lazygit`）。
+
+### 方式一：下载预编译 Release
+
+前往 [GitHub Releases](https://github.com/SunneeYang/grove/releases/latest) 下载对应架构的压缩包：
+
+- **macOS GUI（`Grove.app`）**：下载 `Grove-v*-darwin-arm64.zip`（Apple Silicon）或 `Grove-v*-darwin-amd64.zip`（Intel），解压后将 `Grove.app` 拖入 `/Applications`。
+  - 预编译包为 ad-hoc 签名（未经 Apple 公证），首次打开若遇到 macOS 安全性拦截，执行以下命令解除隔离即可：
+    ```sh
+    xattr -dr com.apple.quarantine /Applications/Grove.app
+    ```
+- **终端 TUI / CLI（`grove`）**：下载 `grove-cli-v*-darwin-arm64.tar.gz` 或 `grove-cli-v*-darwin-amd64.tar.gz`，解压后将 `grove` 放入 `$PATH`（如 `/usr/local/bin/grove`）。
+
+### 方式二：从源码编译
+
+需要 Go `1.27.4+`。
 
 ```sh
+git clone https://github.com/SunneeYang/grove.git
+cd grove
 make build             # 编译 bin/grove（TUI/CLI）与 bin/grove-gui（18 种 MIT Tree-sitter 子集）
 make app               # 打包并 ad-hoc 签名 dist/Grove.app
 open dist/Grove.app    # 启动 macOS GUI（首次无配置时会先引导选择工作目录）
@@ -302,3 +321,9 @@ codesign --verify --deep --strict dist/Grove.app
 - [ADR 0001：对齐 Fork 2.72 且可自定义的 GUI 快捷键](docs/adr/0001-fork-aligned-customizable-gui-shortcuts.md)
 
 </details>
+
+---
+
+## 开源协议
+
+基于 [MIT License](LICENSE) 开源发布。

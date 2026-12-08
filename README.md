@@ -13,11 +13,13 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/SunneeYang/grove/releases/latest"><img src="https://img.shields.io/github/v/release/SunneeYang/grove?style=flat-square&amp;color=14B8A6" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=flat-square&amp;logo=go&amp;logoColor=white" alt="Go 1.27+" />
   <img src="https://img.shields.io/badge/macOS-Metal%20Native-14B8A6?style=flat-square&amp;logo=apple&amp;logoColor=white" alt="macOS Metal Native" />
   <img src="https://img.shields.io/badge/CGO__ENABLED-0-0D9488?style=flat-square" alt="Zero cgo" />
   <img src="https://img.shields.io/badge/Tree--sitter-18%20MIT%20Grammars-0F766E?style=flat-square" alt="18 MIT Tree-sitter Grammars" />
   <img src="https://img.shields.io/badge/UI-GUI%20%2B%20TUI%20%2B%20CLI-334155?style=flat-square" alt="GUI + TUI + CLI" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0D9488?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p align="center">
@@ -121,9 +123,26 @@ Run `bin/grove` for a **Quiet Precision** 3-tier responsive Bubble Tea cockpit (
 
 ## Quick Start
 
-**Requirements:** macOS (Apple Silicon recommended), Go `1.27.4+`, and system `git` (optional: `git-lfs` for LFS repos, `lazygit` for terminal handoff).
+**Requirements:** macOS 13+ (Apple Silicon `arm64` or Intel `amd64`), system `git` (optional: `git-lfs` for LFS repos, `lazygit` for terminal handoff).
+
+### Option 1: Download Prebuilt Release
+
+Download the latest macOS artifacts from [GitHub Releases](https://github.com/SunneeYang/grove/releases/latest):
+
+- **macOS GUI (`Grove.app`)**: Download `Grove-v*-darwin-arm64.zip` (Apple Silicon) or `Grove-v*-darwin-amd64.zip` (Intel), unzip, and drag `Grove.app` into `/Applications`.
+  - Release builds are ad-hoc signed (not Apple-notarized). If macOS Gatekeeper blocks first launch, run:
+    ```sh
+    xattr -dr com.apple.quarantine /Applications/Grove.app
+    ```
+- **Terminal TUI / CLI (`grove`)**: Download `grove-cli-v*-darwin-arm64.tar.gz` or `grove-cli-v*-darwin-amd64.tar.gz`, extract, and place `grove` in your `$PATH` (e.g. `/usr/local/bin/grove`).
+
+### Option 2: Build from Source
+
+Requires Go `1.27.4+`.
 
 ```sh
+git clone https://github.com/SunneeYang/grove.git
+cd grove
 make build             # Build bin/grove (TUI/CLI) and bin/grove-gui (MIT Tree-sitter subset)
 make app               # Package and ad-hoc sign dist/Grove.app
 open dist/Grove.app    # Launch macOS GUI (prompts to choose workspace folders on first run)
@@ -302,3 +321,9 @@ codesign --verify --deep --strict dist/Grove.app
 - [ADR 0001: Fork-Aligned Customizable GUI Shortcuts](docs/adr/0001-fork-aligned-customizable-gui-shortcuts.md)
 
 </details>
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
