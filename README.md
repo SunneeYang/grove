@@ -72,8 +72,16 @@ Traditional single-repo Git GUIs were built around manual tab-switching, constan
     </td>
   </tr>
   <tr>
-    <td colspan="2" align="center">
-      <img src="docs/images/onboarding-dark.png" alt="First-launch Choose Workspace onboarding" width="760" />
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/tui-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/images/tui-light.png" />
+        <img src="docs/images/tui-dark.png" alt="Grove 2.0 TUI 3-column cockpit in Dark and Light mode" />
+      </picture>
+      <p align="center"><strong>Grove 2.0 TUI</strong> — Quiet Precision Bubble Tea cockpit with Command Palette, mouse support, AST/word diff, table/image diff, and 1-col minimap (<a href="docs/images/tui-dark.png">Dark</a> · <a href="docs/images/tui-light.png">Light</a>).</p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/onboarding-dark.png" alt="First-launch Choose Workspace onboarding" />
       <p align="center"><strong>First-Launch Onboarding</strong> — Native macOS <code>NSOpenPanel</code> folder picker when no workspace roots are configured yet.</p>
     </td>
   </tr>
@@ -105,8 +113,8 @@ Every diff runs asynchronously off the UI thread with `ctx` cancellation; large 
 - **Local Changes** — Full-height `Unstaged` / `Staged` vertical split, folder-level `Stage` / `Unstage` / confirmed `Discard` (with safe `os.Root` empty-directory pruning), hunk staging, and contextual `⌫ / Del` confirmed deletion across files, branches, tags, stashes, and linked worktrees.
 - **Git Flow, Git LFS & Health Maintenance** — Pure-Go Git Flow (`Feature` / `Release` / `Hotfix`), LFS status, pointer cards, locks, and repo health maintenance (`.git`/LFS size, prunable worktrees, allowlisted agent-ref cleanup with hardcoded protection for `refs/heads/*`, `refs/remotes/*`, `refs/tags/*`, `refs/stash`, `refs/orca/*`, and `refs/archive/*`).
 
-### 4. Keyboard-Native TUI & Scriptable CLI
-Run `bin/grove` for a 3-tier responsive Bubble Tea cockpit (`Wide ≥132`, `Medium 96–131`, `Narrow <96`) or use subcommands (`status`, `dirty`, `fetch`, `health`, `clean`) directly in terminal workflows and scripts.
+### 4. Grove 2.0 TUI & Scriptable CLI
+Run `bin/grove` for a **Quiet Precision** 3-tier responsive Bubble Tea cockpit (`Wide ≥132`, `Medium 96–131`, `Narrow <96`) with 1:1 GUI feature parity — **Command Palette** (`Ctrl+K` / `:`), **full mouse support**, **in-TUI Settings** (`,`) & **Onboarding**, **dimmed-backdrop modals**, **dynamic `Open In`** (`o`), **Fork-style `Unstaged → Staged`** folder operations, **macOS `kqueue` live refresh**, and the complete pure-Go **word / AST / JSON-YAML-TOML / XLSX-Mova table / half-block image diff** engine + 1-col overview minimap — or call `status`, `dirty`, `fetch`, `health`, and `clean` directly from scripts.
 
 ---
 
@@ -130,7 +138,7 @@ To install permanently, drag `dist/Grove.app` into `/Applications`.
 ```mermaid
 flowchart LR
     GUI["cmd/grove-gui\nMyGo Native Metal UI\nMenu Bar · Tray · NSOpenPanel"]
-    TUI["cmd/grove\nBubble Tea TUI + CLI\n3-Tier Responsive Cockpit"]
+    TUI["cmd/grove\nBubble Tea TUI + CLI\nPalette · Mouse · Rich Diff · kqueue"]
 
     subgraph CORE["internal/core (100% UI-Independent Pure Go · CGO_ENABLED=0)"]
         WS["workspace\nScan · Batch · kqueue · Apps"]
@@ -193,15 +201,17 @@ flowchart LR
 #### TUI Keymap
 | Keys | Scope | Action |
 | :--- | :--- | :--- |
-| `1` / `2` / `3` / `Tab` | Cockpit | Focus Workspaces / Repo Refs / Main Stage / cycle subpanes |
+| `Ctrl+K` / `:` / `,` / `!` | Global | Command Palette / Settings sheet / Error Details or Batch Report |
+| `1` / `2` / `3` / `Tab` | Cockpit | Focus Workspaces / Repo Refs / Main Stage / cycle subpanes (plus full mouse click & wheel) |
 | `[` / `]` / `z` | Cockpit | Toggle rails / zoom focused pane full-screen |
-| `g` / `0` / `/` / `Esc` | Cockpit | Cycle groups / show all / search / dismiss |
-| `j` / `k` / `Space` / `Enter` | Lists | Move / expand or stage / open or activate |
-| `d` / `W` / `w` | Workspaces | Dirty-only / multi-worktree filter / Worktree manager |
-| `v` / `X` / `V` | Stage | Compare `A ↔ B` / swap compare or Reset / toggle Split Diff or Revert |
-| `a` / `u` / `c` / `s` / `S` | Changes | Stage all / unstage all / Commit / stash file or sort / Stash dialog |
-| `F` / `P` / `p` | Repo | Fetch / Pull strategy picker / Push (or Pop in Stash Preview) |
-| `o` / `f` / `E` | Repo | Open configured Editor / Git GUI / `lazygit` |
+| `g` / `0` / `/` / `Esc` | Cockpit | Cycle groups / show all / contextual search / dismiss |
+| `j` / `k` / `Space` / `Enter` | Lists | Move / expand or stage file & folder / open or activate |
+| `d` / `W` / `w` / `B` | Workspaces | Dirty-only / multi-worktree filter / Worktree manager / Batch Fetch or Pull |
+| `v` / `X` / `V` | Stage | Compare `A ↔ B` / swap compare, Reset, or Discard All Unstaged / Split Diff or Revert |
+| `w` / `f` / `I` / `m` / `t` | Diff | Ignore Whitespace / Hide Formatting (`Fmt`) / Ignore Comments (`Cmt`) / Moved Blocks / Semantic or Raw |
+| `e` / `+` / `-` / `←` / `→` | Diff & Table | Expand gap `+20` / expand all / collapse gaps / horizontal pan (`^` reset; `d`/`f`/`K` table controls, `v` image heatmap) |
+| `a` / `u` / `c` / `x` / `S` | Changes | Stage all / unstage all / Commit (with `>50` counter & description) / discard file or folder / Stash dialog |
+| `F` / `P` / `p` / `o` / `E` | Repo | Fetch / Pull strategy picker / Push (or Pop in Stash) / Dynamic `Open In` picker / `lazygit` |
 | `G` / `L` / `H` / `r` / `R` | Repo | Git Flow / Git LFS / Health / Refresh repo / Rescan workspace |
 
 </details>

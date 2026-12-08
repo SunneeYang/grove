@@ -1,7 +1,7 @@
 # Grove — Visual Design System & UI/UX Architecture
 
 > **Single Source of Truth for Visual Craft (`cmd/grove-gui` + `cmd/grove`)**
-> Grounded in `DESIGN.md`. Sections 1–12 capture the foundational MyGo/Fork design evolution (V1–V10); **Sections 13–14 are the authoritative current spec for Grove 2.0 (V15–V23)**, covering the shipped Variant D Twin-Pine icon, Grove 2.0 *"Quiet Precision"* palette & 44px split titlebars, Fork-style Local Changes, V20–V21 feedback & destructive guards, V22–V23 rich/semantic DiffView, and the redesigned `980×700` Settings & First-Launch Onboarding sheets.
+> Grounded in `DESIGN.md`. Sections 1–12 capture the foundational MyGo/Fork design evolution (V1–V10); **Sections 13–14 are the authoritative current spec for Grove 2.0 macOS GUI (V15–V23)**, covering the shipped Variant D Twin-Pine icon, Grove 2.0 *"Quiet Precision"* palette & 44px split titlebars, Fork-style Local Changes, V20–V21 feedback & destructive guards, V22–V23 rich/semantic DiffView, and the redesigned `980×700` Settings & First-Launch Onboarding sheets. For the matching **Grove 2.0 TUI (V24)** terminal realization of this exact visual system (TrueColor/ANSI-256/`NO_COLOR`, composited dimmed modals, Command Palette, mouse, and terminal rich/semantic diff), see [`DESIGN_TUI.md`](DESIGN_TUI.md) §8.
 
 ---
 

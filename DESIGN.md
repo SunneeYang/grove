@@ -1,6 +1,6 @@
 # Grove — 多仓库 Git 控制面需求与架构设计文档
 
-> **文档用途**：面向 AI Coding Agents（如 Orca 多 Agent 编排）与人类开发者的单一真相源（Single Source of Truth）。本版本已同步至 **Grove 2.0（V23）** 实际交付状态，所有模块边界、Go 接口契约、纯 Go 富媒体/语义 Diff 架构、性能基线与安全护栏均与当前代码严格一致。
+> **文档用途**：面向 AI Coding Agents（如 Orca 多 Agent 编排）与人类开发者的单一真相源（Single Source of Truth）。本版本已同步至 **Grove 2.0（V24）** 实际交付状态，覆盖 macOS 原生 GUI（V18–V23）与同品质标准终端驾驶舱 TUI/CLI（V24），所有模块边界、Go 接口契约、纯 Go 富媒体/语义 Diff 架构、性能基线与安全护栏均与当前代码严格一致。
 
 ## 1. 背景、定位与范围边界
 
@@ -15,13 +15,13 @@
 ### 1.2 产品定位
 **Grove** 是一款**纯 Go、零 WebView、零 cgo、零后台轮询、逻辑与展示彻底分离**的多仓库 Git & Worktree 控制面，通过**一套纯 Go 核心引擎**同时交付：
 1. **原生 macOS 桌面 GUI**（`cmd/grove-gui` / `dist/Grove.app`）：基于 MyGo Native UI（`github.com/egoist/mygo v1.0.0-beta.4`），macOS Metal GPU 直绘，零 HTML/JS/WebView，零 cgo。
-2. **终端三栏驾驶舱 TUI + CLI**（`cmd/grove`）：基于 Go `Bubble Tea` + `Lipgloss`，与 GUI 共享核心引擎、配置文件与高亮管线。
+2. **终端三栏驾驶舱 TUI + CLI**（`cmd/grove`）：基于 Go `Bubble Tea` + `Lipgloss`，与 GUI 共享核心引擎、配置文件、高亮/语义 Diff 管线与 `kqueue` 监听，提供 Quiet Precision 色板、命令面板（`Ctrl+K`/`:`）、全量鼠标交互、终端内设置与首次引导，以及完整的词级/AST/表格/图片 Diff。
 
-### 1.3 目标与非目标（V23 边界）
+### 1.3 目标与非目标（V24 边界）
 
 | 范围 | 内容 |
 | :--- | :--- |
-| **核心能力（已完整实现）** | 1. 20+ 仓库分组总览、拖拽排序、`kqueue` 事件驱动刷新与零空闲轮询<br>2. Worktree 一等公民管理（全生命周期创建、切换、热缓存与安全清理）<br>3. Fork 级三栏 Git 工作台（8 色提交图、分支/标签/远端/Stash、Compare `A ↔ B`、Git Flow、Git LFS）<br>4. 全内置纯 Go 富媒体与语义 Diff（18 种 MIT `gotreesitter` 全文高亮 + 词级 Diff + 异步 AST 排版/注释/移动块分析 + JSON/YAML/TOML 键路径语义 Diff + Metal 原生图片并排/叠层/像素差 + 纯 Go XLSX/CSV/Mova 竖表与组合主键表格 Diff）<br>5. 首次启动原生文件夹引导、可配置外部 IDE/终端/Git GUI 自动发现、仓库健康度体检与安全保养<br>6. 核心逻辑 100% 独立于 UI，TUI 与 GUI 共享核心服务与配置 |
+| **核心能力（已完整实现）** | 1. 20+ 仓库分组总览、拖拽排序、`kqueue` 事件驱动刷新与零空闲轮询（GUI + TUI 双端）<br>2. Worktree 一等公民管理（全生命周期创建、切换、热缓存与安全清理）<br>3. Fork 级三栏 Git 工作台（8 色提交图、分支/标签/远端/Stash、Compare `A ↔ B`、Git Flow、Git LFS）<br>4. 全内置纯 Go 富媒体与语义 Diff（18 种 MIT `gotreesitter` 全文高亮 + 词级 Diff + 异步 AST 排版/注释/移动块分析 + JSON/YAML/TOML 键路径语义 Diff + GUI Metal 原生 / TUI TrueColor 半块图片 Diff + 纯 Go XLSX/CSV/Mova 竖表与组合主键表格 Diff）<br>5. 首次启动引导、终端内/桌面端设置中心、可配置外部 IDE/终端/Git GUI 自动发现、命令面板与全量鼠标交互、仓库健康度体检与安全保养<br>6. 核心逻辑 100% 独立于 UI，TUI 与 GUI 共享核心服务与配置 |
 | **明确非目标** | 1. 复杂三栏交互式合并冲突编辑器（提供冲突检测横幅与 Continue/Abort，复杂冲突一键交由外部 IDE / Git GUI / `lazygit`）<br>2. 拖拽式复杂 Interactive Rebase 编辑器<br>3. 内置通用代码编辑器或 IDE 语言服务器（LSP） |
 
 ### 1.4 运行环境与构建基线
@@ -126,9 +126,11 @@ grove/
     │   ├── theme/theme.go              # Grove 2.0 Quiet Precision Light/Dark 调色板与动态字号缩放
     │   └── views/                      # 3 栏工作台、Fork 式 Changes、富媒体/语义 Diff、980×700 设置页、首次启动引导、全矢量图标
     └── grove/
-        ├── main.go, cli.go             # Bubble Tea TUI 入口 + status/dirty/fetch/health/clean CLI 子命令
-        ├── app.go, stage.go, views.go  # 3 档响应式键盘驾驶舱状态机与视图
-        ├── dialogs.go, styles.go       # Lipgloss 圆角弹窗与自适应 TrueColor/ANSI 样式
+        ├── main.go, cli.go             # Bubble Tea TUI 入口（全量鼠标 + kqueue 监听 + 实时 Appearance）+ CLI 子命令
+        ├── app.go, stage.go, views.go  # 3 档响应式 Quiet Precision 驾驶舱状态机、Fork 风格 Local Changes 与视图
+        ├── diff_view.go, diff_semantic.go, diff_table.go, diff_image.go # 两阶段异步/词级/AST 移动块/JSON-YAML-TOML 语义/表格网格/半块图片 Diff + 1 列 Minimap
+        ├── palette.go, settings.go, mouse.go, feedback.go # Ctrl+K 命令面板、5 页 Settings + 首次引导、鼠标路由、Toast/错误详情/批量报告
+        └── dialogs.go, styles.go       # 安全 CJK/ANSI 暗化遮罩叠层弹窗、动态 Open In 与自适应 TrueColor/ANSI/NO_COLOR 样式
 ```
 
 ## 5. 共享配置（`~/.config/grove/config.toml`）
@@ -196,10 +198,10 @@ hidden_repos = []
 
 ## 7. 双端展示层概要
 - **GUI（`cmd/grove-gui`，详参见 `DESIGN_VISUAL.md` §14）**：Grove 2.0 *"Quiet Precision"* 3 栏布局（`Workspace Tree` × `Repo Navigator` × `Main Stage`）、44px 三栏通顶标题栏、Fork 式 `Local Changes`、富媒体与语义 Diff 画布、`980×700` 响应式设置页与首次启动目录引导。
-- **TUI + CLI（`cmd/grove`，详参见 `DESIGN_TUI.md`）**：3 档响应式圆角键盘驾驶舱（Wide ≥132 / Medium 96–131 / Narrow <96）+ `status / dirty / fetch / health / clean` 脚本友好 CLI。
+- **TUI + CLI（`cmd/grove`，详参见 `DESIGN_TUI.md` §8）**：与 GUI 对齐的 Grove 2.0 *"Quiet Precision"* 3 档响应式终端驾驶舱（Wide ≥132 / Medium 96–131 / Narrow <96），涵盖安全暗化遮罩弹窗、`Ctrl+K`/`:` 命令面板、全量鼠标点击/滚轮、`,` 5 页设置与首次引导、动态 `o` Open In、Fork 风格目录级暂存/放弃、`kqueue` 实时刷新，以及全套纯 Go 词级/AST/语义/表格/半块图片 Diff + 1 列 Minimap，同时保留 `status / dirty / fetch / health / clean` 脚本友好 CLI。
 
 ## 8. 安全护栏与测试策略
 1. **隐藏 Refs 双重保护**：仅删除匹配 `cleanable_ref_prefixes` 且不在受保护集合中的引用；`refs/heads/*`、`refs/remotes/*`、`refs/tags/*`、`refs/stash`、`refs/orca/*`、`refs/archive/*` 代码层硬编码保护。
 2. **破坏性操作防护**：Worktree 拒绝删主仓、dirty worktree 强制二次确认；目录 Discard 经 `os.Root` 防越界并仅删空父目录；`⌫ / Del` 快捷键严格校验文本焦点、弹窗与阻塞态并全路由确认框。
 3. **解析与内存安全**：图片上限 `16 MiB`、XLSX 防 Zip Bomb 解压限额、AST 解析 `500 KiB / 10k 行 / 250ms / 64 MiB` 熔断、外部打开严格拒绝空值或 `-` 开头参数注入。
-4. **全链路自动化测试**：`CGO_ENABLED=0 go vet ./...`、双构建模式（Chroma 兜底 + 18 MIT `gotreesitter`）全量 `-race` 套件、`internal/arch_test.go`、真实临时 Git 仓集成测试、多分辨率/深浅色/多字号无头 GUI 布局矩阵测试，以及 `codesign --verify --deep --strict dist/Grove.app`。
+4. **全链路自动化测试**：`CGO_ENABLED=0 go vet ./...`、双构建模式（Chroma 兜底 + 18 MIT `gotreesitter`）全量 `-race` 套件、`internal/arch_test.go`、真实临时 Git 仓集成测试、多分辨率/深浅色/多字号无头 GUI 布局矩阵测试、6 尺寸 × 3 色彩配置（Dark / Light / `NO_COLOR`）TUI 几何与交互回归，以及 `codesign --verify --deep --strict dist/Grove.app`。

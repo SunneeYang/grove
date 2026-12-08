@@ -1,8 +1,8 @@
 # Grove TUI — Complete UE/UX & Visual Redesign Blueprint (`cmd/grove`)
 
-> **Single Source of Truth for `cmd/grove` V10 Redesign (Bubble Tea + Lipgloss)**
-> Harmonized with `DESIGN.md` (architecture & performance red lines) and `DESIGN_VISUAL.md` (Pine-Teal Obsidian identity, 8-color Fork lane palette, and 3-column Workspace × Repo Navigator × Main Stage mental model).
-> **Zero Core Rewrites**: Every workflow below wires directly onto existing pure-Go services in `internal/core/{workspace,worktree,branch,diff,history,stash,gitflow,lfs,health,highlight}`.
+> **Single Source of Truth for `cmd/grove` (Bubble Tea v1.3.11 + Lipgloss v1.1.1)**
+> Sections 1–7 capture the foundational V10 3-column keyboard cockpit; **Section 8 is the authoritative current spec for Grove 2.0 TUI (V24 — Shipped)**, aligning `cmd/grove` 1:1 with the V23 GUI *"Quiet Precision"* visual system, pure-Go rich/semantic/table/image diff engine, Command Palette, full mouse support, Settings & First-Launch Onboarding, dynamic `Open In`, Fork-style `Local Changes`, and macOS `kqueue` live refresh.
+> **Zero Core Rewrites**: Every workflow wires directly onto existing pure-Go services in `internal/core/{workspace,worktree,branch,diff,history,stash,gitflow,lfs,health,highlight}`.
 
 ---
 
@@ -543,3 +543,44 @@ Keep `package main` flat inside `cmd/grove/` with clean domain boundaries:
   1. `go test ./cmd/grove/...` (all existing CLI + style + app tests updated & green, plus snapshot/width assertions at `80×24`, `104×30`, `120×36`, `140×38`, `160×48`).
   2. Visual verification of Light & Dark `AdaptiveColor` + `NO_COLOR=1`.
   3. End-to-end keybinding check: zero collisions across `1/2/3`, `h/j/k/l`, `Tab`, `[`/`]`, `g`/`0`, `z`, `/`, `r`/`R`, `F`/`P`/`p`/`S`/`H`/`L`/`G`/`E`/`o`/`f`/`?`/`q`, `v`/`X`/`C`/`V`/`Space`/`a`/`u`/`x`/`c`.
+
+---
+
+## 8. Grove 2.0 "Quiet Precision" TUI Redesign (V24 — Shipped Authoritative Spec)
+
+Section 8 supersedes conflicting earlier V10 visual tokens, modal blanking, hardcoded external app labels, and keybindings and matches the shipped V24 `cmd/grove/` codebase 1:1.
+
+### 8.1 Quiet Precision Palette, Live Appearance & Surface Chrome (`styles.go`, `views.go`, `main.go`)
+- **V23 GUI Parity Palette**: Pre-composited neutral obsidian-graphite Dark (`#111215`, `#15171B`, `#181A1F`, `#1D1F25`, `#20232A`, `#0D0E11`) and porcelain Light (`#FFFFFF`, `#F8F9FA`, `#F2F3F5`, `#E9EBEE`, `#EEEFF2`) surfaces with a single **Jade-Teal** accent (`#14B8A6` Dark / `#0D9488` Light), desaturated 8-color commit graph lanes, and calibrated intra-line word-diff tints (`tuiAddedWordBg` `#1B4C3F`/`#C7E6D1`, `tuiRemovedWordBg` `#562E32`/`#F5C9CE`).
+- **Live `ui.appearance` Switching**: Captures `systemDark := lipgloss.HasDarkBackground()` once at startup and applies `cfg.UI.Appearance` (`"system"` / `"light"` / `"dark"`) via `lipgloss.DefaultRenderer().SetHasDarkBackground(...)`, rebuilding `m.styles = NewStyles()` live without restarting. Under `NO_COLOR=1` (`termenv.Ascii`), emits zero color SGR sequences while preserving borders, focus markers, and `.Underline(true)` on changed intra-line tokens.
+- **"Healthy = Silence"**: Pane 1 (`Workspaces`) renders no green `●` dots on clean repositories — health glyphs appear only for `▲` (`HealthWarn`) and `✕` (`HealthError`). CLI `grove status` renders `HealthOK` as subtle monochrome `●` (`s.Muted`) to remain quiet while keeping CLI tests intact.
+- **Full-Width Surface Bars**: Both Top Status Strip and Bottom Contextual Action Bar paint full-width `tuiBgPane` washes. The Top Strip right slot strictly prioritizes: `Busy progress` > `Persistent Error (✕ … · [!] Details)` > `3.5s auto-dismiss Toast` > `Stage Mode pill`.
+- **Safe Dimmed-Backdrop Modal Compositing (`compositeModal`)**: Strips ANSI from the underlying cockpit snapshot, slices left/right by display width (CJK double-width boundary safe), paints a dimmed backdrop (`tuiBackdropFg` on `tuiBackdropBg`), and centers each `tuiBgElevated` modal with a single clean bottom hint line (never blanking the cockpit to black).
+
+### 8.2 Pure-Go Rich & Semantic Diff Canvas (`diff_view.go`, `diff_semantic.go`, `diff_table.go`, `diff_image.go`)
+- **Two-Phase Async Diff (`DiffOptions.PublishPreview`)**: Large text diffs publish a Phase 1 raw preview immediately (`⋯` cue in header) and stream in Phase 2 full-document Tree-sitter highlighting, word diff, and AST structural analysis without resetting `s.offset`, `s.horizontal`, `s.hunk`, or expanded context gaps.
+- **Adaptive 1-or-2-Row Diff Header**: Row 1 displays focus cue, status, `dir/basename`, `+N −M`, and primary mode toggle (`Unified | Split`, `Text | Semantic · N`, `Table | Raw`, or `Side-by-Side | Pixel Diff`). Row 2 renders only when inspection controls exist (`f Fmt`, `I Cmt`, `w Ws`, `m ↕ N moved`, `Formatting only` / `Comments only`, and `hunk K/N`), gracefully clipping whole chips right-to-left.
+- **Intra-Line Word Diff & AST Structural Controls**:
+  - `HighlightToken.Changed` paints `tuiAddedWordBg` / `tuiRemovedWordBg` in both Unified and Side-by-Side views while preserving syntax foregrounds.
+  - `Fmt` (`f`) and `Cmt` (`I`/`#`) filter formatting/comment-only hunks, reconcile active `s.hunk` against visible hunks, persist to `config.toml`, and preserve exact original `patch.Hunks[origIdx]` indexing for `Space` hunk staging.
+  - `DiffHunk.Scope` enriches `@@` hunk headers; `m` toggles the **Moved Blocks Drawer** with `Pure move` / `Modified` badges and `Enter` inline compare from `MovedBlock.HunkLines`.
+- **JSON / YAML / TOML Semantic View (`t`)**: Tabular `+` / `-` / `~` key-path deltas independent of key order, with `/` search, `y` copy path, and `Enter` / double-click jump to line in Text view (backed by a stable scroll viewport).
+- **Context Gap Expansion & 1-Col Diff Minimap**: Virtual `⋯ +N hidden lines` gap rows expand `+20` (`e` / click), all (`+`), or collapse (`-`) using `OldLines`/`NewLines`/`OldTokens`/`NewTokens`. When `diffInnerW >= 48`, a `1-col` right-edge overview minimap renders add/del/mod/hunk density + viewport thumb with click-to-jump.
+- **Pure-Go Spreadsheet / Table Diff (`.xlsx` / `.csv` / `.tsv`)**: Sheet selector tabs (`{`/`}`), `d` Changed Only, `f` Format picker (`auto`/`standard`/`mova`/`vertical`/`headerless`), `K` Key Column picker (incl. `Row #`), `t` Table/Raw, pinned Key column with `←`/`→` panning (`^` reset), `old → new` cell tinting, and a 2-line bottom full-cell detail strip (`Enter`/`y` access, deleted rows copy `Old` when `New` is empty).
+- **Pure-Go Image Diff Card (`.png` / `.jpg` / `.webp` / `.gif` / `.bmp` / `.svg`)**: Decodes off the UI loop inside `loadPatch`, shows format/dimensions/byte delta/changed pixels `%` bar, renders TrueColor Unicode half-block (`▀`) side-by-side Old/New and Pixel Diff Heatmap (`v`) thumbnails over a checkerboard when `TrueColor && NO_COLOR==""`, and falls back cleanly to a structured metadata card on ANSI-256 / `NO_COLOR=1` / SVG / narrow viewports.
+
+### 8.3 Commercial TUI UE/UX Elevations (`palette.go`, `settings.go`, `mouse.go`, `feedback.go`)
+- **Command Palette (`Ctrl+K` / `:`)**: Fuzzy-searchable action launcher across all Grove categories (`Repo`, `Branch`, `Diff`, `View`, `Tools`, `App`) with right-aligned shortcut badges and context-aware promotion (e.g. `Continue`/`Abort` during conflicts).
+- **Full Mouse Support (`tea.WithMouseCellMotion()`)**: Pure `layoutRects()` / `stageRects()` geometry shared by `View()` and `handleMouse()` — click to focus/select, double-click (`< 350ms`) to open/checkout/jump, click Diff chips / Table tabs / Context gaps / Moved block headers / 1-col Minimap / Top Error badge / Modal backdrop-outside, and `3`-line scroll wheel under pointer without stealing focus.
+- **Dynamic `Open In` Picker (`o`)**: Zero hardcoded `"Fork"` or `"Cursor"` UI labels anywhere in `cmd/grove/`. Dynamically lists default editor, `ExtraEditors`, `lazygit`, configured Git GUI, configured Terminal, Finder, Copy Path, Open MR/PR, and `Configure Apps…` (`1`–`9` instant launch).
+- **In-TUI Settings Sheet (`,`) & First-Launch Onboarding**: 5-tab Settings modal (`Appearance`, `Workspace`, `Tools & Diff` with `workspace.DiscoverInstalledApps()`, `Health`, `Shortcuts`) adapting to compact top tabs at `80×24`, saving atomically via `config.Save` and rebuilding services while reusing `highlight` and `eventbus`. When `config.toml` is missing or `roots` is empty in interactive mode, First-Launch Onboarding defers `ScanAll` until at least one root is added (CLI subcommands remain unaffected).
+- **Fork-Style `Local Changes` & Commit Composer**: `UNSTAGED (M)` renders above `STAGED (N)` with folder-level `Space` (stage/unstage folder), `Enter` (fold/unfold), `x` (discard folder), and `X` (Discard All Unstaged). Commit Dialog (`c`) adds live `len/50` amber subject counter (`>50`) and optional multi-line `Description` (`Ctrl+S`/`Ctrl+D` submit).
+- **Feedback & Live `kqueue` Watcher**: `3.5s` one-shot `tea.Tick` toasts (`0%` idle CPU), persistent `!` Error Details Modal (scrollable sanitized stderr + `y` copy + `d` dismiss), Batch Sync Report Modal (`Enter` jumps straight to failed/skipped repo), and `workspace.NewRepoWatcher` (macOS `kqueue`, `300ms` debounce) for zero-polling external `.git` change refresh.
+
+### 8.4 V24 Module Layout & Keybinding Deltas
+- New modules under `cmd/grove/`: `diff_view.go`, `diff_semantic.go`, `diff_table.go`, `diff_image.go`, `palette.go`, `settings.go`, `mouse.go`, `feedback.go`, `v24a_test.go`, `v24b_test.go`.
+- **Conflict-Free Keymap Deltas from V10**:
+  - `,` → **Settings Sheet** everywhere (horizontal diff/table panning moved to `←`/`→` with `^` reset).
+  - `Ctrl+K` / `:` → **Command Palette**; `!` → **Error Details / Batch Report**.
+  - `o` → **Dynamic `Open In` Picker** (replaces hardcoded `f` Fork; frees `f` for Diff `Fmt` and Table `Format`).
+  - Diff controls: `w` Ignore Whitespace (raw pointer on LFS card), `f` Hide Formatting (`Fmt`), `I`/`#` Ignore Comments (`Cmt`), `m` Moved Blocks Drawer, `t` Text/Semantic or Table/Raw, `e`/`+`/`-` Context Gaps, `d`/`f`/`K` Table Changed/Format/Key, `v` Image Side-by-Side/Pixel Diff.

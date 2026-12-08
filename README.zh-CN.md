@@ -72,8 +72,16 @@
     </td>
   </tr>
   <tr>
-    <td colspan="2" align="center">
-      <img src="docs/images/onboarding-dark.png" alt="首次启动选择工作目录引导" width="760" />
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/tui-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/images/tui-light.png" />
+        <img src="docs/images/tui-dark.png" alt="Grove 2.0 TUI 三栏终端驾驶舱深浅色预览" />
+      </picture>
+      <p align="center"><strong>Grove 2.0 TUI 驾驶舱</strong> — Quiet Precision 终端体验，内置命令面板、全量鼠标、AST/词级 Diff、表格/图片 Diff 与 1 列概览条（<a href="docs/images/tui-dark.png">深色</a> · <a href="docs/images/tui-light.png">浅色</a>）。</p>
+    </td>
+    <td width="50%">
+      <img src="docs/images/onboarding-dark.png" alt="首次启动选择工作目录引导" />
       <p align="center"><strong>首次启动引导</strong> — 未配置工作目录时自动弹出，调用 macOS 原生 <code>NSOpenPanel</code> 多选目录后再开始扫描。</p>
     </td>
   </tr>
@@ -105,8 +113,8 @@
 - **Local Changes** — 左全高 `Unstaged / Staged` 上下分栏、目录级 Stage / Unstage / 确认 Discard（含 `os.Root` 安全清理空未跟踪目录）、Hunk 暂存，以及带焦距/弹窗守卫的全局 `⌫ / Del` 确认删除快捷键。
 - **Git Flow、Git LFS 与健康保养** — 纯 Go Git Flow、`git-lfs` 状态/指针卡/锁/清理、仓库体积与大仓提速体检；硬编码永不误删 `refs/heads/*`、`refs/remotes/*`、`refs/tags/*`、`refs/stash`、`refs/orca/*`、`refs/archive/*`。
 
-### 4. 键盘优先 TUI 驾驶舱与 CLI
-直接运行 `bin/grove` 即可进入三档响应式 Bubble Tea 终端驾驶舱（`Wide ≥132` / `Medium 96–131` / `Narrow <96`），或用 `status / dirty / fetch / health / clean` 子命令无缝接入脚本。
+### 4. Grove 2.0 终端驾驶舱与 CLI
+直接运行 `bin/grove` 即可进入与 GUI 同品质标准的 **Quiet Precision** 三档响应式 Bubble Tea 驾驶舱（`Wide ≥132` / `Medium 96–131` / `Narrow <96`）：内置 **`Ctrl+K` / `:` 命令面板**、**全量鼠标点击/滚轮**、**`,` 终端内设置与首次引导**、**暗化遮罩浮层**、**动态 `o` Open In 选择器**、**Fork 风格 `Unstaged → Staged` 目录级暂存/放弃**、**macOS `kqueue` 实时刷新**，以及完整的纯 Go **词级 / AST 结构与移动块 / JSON-YAML-TOML 语义 / XLSX-Mova 表格 / TrueColor 半块图片 Diff + 1 列 Minimap**；同时保留 `status / dirty / fetch / health / clean` 子命令无缝接入脚本。
 
 ---
 
@@ -130,7 +138,7 @@ bin/grove              # 启动终端驾驶舱
 ```mermaid
 flowchart LR
     GUI["cmd/grove-gui\nMyGo 原生 Metal UI\n菜单栏 · 托盘 · NSOpenPanel"]
-    TUI["cmd/grove\nBubble Tea TUI + CLI\n三档响应式终端驾驶舱"]
+    TUI["cmd/grove\nBubble Tea TUI + CLI\n命令面板 · 鼠标 · 富 Diff · kqueue"]
 
     subgraph CORE["internal/core（100% 独立纯 Go · CGO_ENABLED=0）"]
         WS["workspace\n并发扫描 · 批量同步 · kqueue · 本机应用发现"]
@@ -193,15 +201,17 @@ flowchart LR
 #### TUI 键位
 | 按键 | 区域 | 作用 |
 | :--- | :--- | :--- |
-| `1` / `2` / `3` / `Tab` | 全局 | 聚焦工作区 / 仓库导航 / 主舞台 / 循环子窗格 |
+| `Ctrl+K` / `:` / `,` / `!` | 全局 | 命令面板 / 设置中心 / 错误详情或批量同步报告 |
+| `1` / `2` / `3` / `Tab` | 全局 | 聚焦工作区 / 仓库导航 / 主舞台 / 循环子窗格（同步支持鼠标点击与滚轮） |
 | `[` / `]` / `z` | 全局 | 显隐侧栏 / 全屏缩放当前聚焦窗格 |
 | `g` / `0` / `/` / `Esc` | 全局 | 轮换分组 / 全部显示 / 上下文搜索 / 取消或关闭 |
-| `j` / `k` / `Space` / `Enter` | 列表 | 上下移动 / 展开或暂存 / 打开或激活 |
-| `d` / `W` / `w` | 工作区 | 仅看脏仓 / 仅看多 Worktree / Worktree 管理器 |
-| `v` / `X` / `V` | 主舞台 | 标记对比 `A ↔ B` / 互换对比或 Reset / 切换并排 Diff 或 Revert |
-| `a` / `u` / `c` / `s` / `S` | Local Changes | 全部暂存 / 取消暂存 / Commit / 单文件 Stash 或排序 / Stash 弹窗 |
-| `F` / `P` / `p` | 当前仓库 | Fetch / Pull 策略选择 / Push（Stash 预览中为 Pop） |
-| `o` / `f` / `E` | 当前仓库 | 打开配置的编辑器 / Git GUI / `lazygit` |
+| `j` / `k` / `Space` / `Enter` | 列表 | 上下移动 / 展开或文件·目录级暂存 / 打开或激活 |
+| `d` / `W` / `w` / `B` | 工作区 | 仅看脏仓 / 仅看多 Worktree / Worktree 管理器 / 批量 Fetch 或 Pull |
+| `v` / `X` / `V` | 主舞台 | 标记对比 `A ↔ B` / 互换对比、Reset 或全部丢弃未暂存 / 切换并排 Diff 或 Revert |
+| `w` / `f` / `I` / `m` / `t` | Diff | 忽略空白 / 隐藏格式块（`Fmt`）/ 忽略注释块（`Cmt`）/ 移动块抽屉 / 语义或纯文本视图 |
+| `e` / `+` / `-` / `←` / `→` | Diff 与表格 | 展开上下文 `+20` / 全部展开 / 折叠 / 横向平移（`^` 复位；表格 `d`/`f`/`K`，图片热图 `v`） |
+| `a` / `u` / `c` / `x` / `S` | Local Changes | 全部暂存 / 取消暂存 / Commit（含 `>50` 字数预警与多行描述）/ 丢弃文件或目录 / Stash 弹窗 |
+| `F` / `P` / `p` / `o` / `E` | 当前仓库 | Fetch / Pull 策略选择 / Push（Stash 预览中为 Pop）/ 动态 `Open In` 选择器 / `lazygit` |
 | `G` / `L` / `H` / `r` / `R` | 当前仓库 | Git Flow / Git LFS / 健康体检 / 刷新当前仓 / 全量重扫 |
 
 </details>
