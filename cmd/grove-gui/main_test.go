@@ -89,7 +89,7 @@ func TestGroveMenu(t *testing.T) {
 		items string
 	}{
 		{1, "File", "Refresh Repository|Refresh All Repositories|—|New Worktree…|—|Open in Editor|Open in External Git GUI|Open in Terminal|Reveal in Finder|—|Close Window"},
-		{3, "View", "Local Changes|All Commits|Show HEAD|—|Toggle Workspace Tree|Toggle Repo Navigator|—|Toggle Side-by-Side Diff|Toggle File Tree / Flat|—|Search Commits / SHA|Search Repositories|Filter Branches|—|Increase Font Size|Decrease Font Size|Reset Font Size"},
+		{3, "View", "Local Changes|All Commits|Show HEAD|—|Toggle Workspace Tree|Toggle Repo Navigator|—|Toggle Side-by-Side Diff|Toggle File Tree / Flat|—|Command Palette…|Search Commits / SHA|Search Repositories|Filter Branches|—|Increase Font Size|Decrease Font Size|Reset Font Size"},
 		{4, "Repository", "Fetch|Pull|Push|—|Fetch All Repositories|Pull All Repositories (FF)|—|Stash Changes…|Commit Message|Stage / Unstage Selected File|Stage All|Unstage All|Discard Selected File|Commit|Commit & Push|—|Create MR / PR|—|Git LFS…|Health Inspection…"},
 		{5, "Branch", "New Branch…|Create Tag…|—|Push All Tags"},
 		{7, "Help", "Keyboard Shortcuts"},
@@ -119,6 +119,7 @@ func TestGroveMenu(t *testing.T) {
 		"CmdOrCtrl+0":             "Show HEAD",
 		"CmdOrCtrl+R":             "Refresh Repository",
 		"Shift+CmdOrCtrl+R":       "Refresh All Repositories",
+		"CmdOrCtrl+K":             "Command Palette…",
 		"CmdOrCtrl+P":             "Search Repositories",
 		"CmdOrCtrl+B":             "Filter Branches",
 		"CmdOrCtrl+F":             "Search Commits / SHA",
