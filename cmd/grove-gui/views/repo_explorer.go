@@ -339,22 +339,13 @@ func explorerRows(vm *ViewModel, query string, collapsed map[string]bool, showTa
 		}
 	}
 	if appendSection("branches", "Branches", refNoGlyph, 0, len(locals), false) {
-		for _, b := range locals {
-			glyph := refBranch
-			if b.IsCurrent {
-				glyph = refCurrent
-			}
-			rows = append(rows, explorerEntry{id: b.FullRef, label: b.Name, glyph: glyph, current: b.IsCurrent, branch: b})
-		}
+		rows = appendBranchTree(rows, locals, "", "branch-dir:", 0, query, collapsed)
 	}
 	if appendSection("remotes", "Remotes", refNoGlyph, 0, 0, false) {
 		for _, remote := range slices.Sorted(maps.Keys(remotes)) {
 			branches := remotes[remote]
 			if appendSection("remote:"+remote, remote, refRemote, 1, len(branches), len(branches) > 8 && query == "") {
-				for _, b := range branches {
-					label := strings.TrimPrefix(b.Name, remote+"/")
-					rows = append(rows, explorerEntry{id: b.FullRef, label: label, depth: 1, glyph: refRemote, branch: b})
-				}
+				rows = appendBranchTree(rows, branches, remote+"/", "remote-dir:"+remote+":", 1, query, collapsed)
 			}
 		}
 	}
@@ -384,6 +375,84 @@ func explorerRows(vm *ViewModel, query string, collapsed map[string]bool, showTa
 	return rows
 }
 
+func appendBranchTree(rows []explorerEntry, branches []model.BranchInfo, prefix, idPrefix string, baseDepth int, query string, collapsed map[string]bool) []explorerEntry {
+	type leaf struct {
+		label  string
+		branch model.BranchInfo
+	}
+	type folder struct {
+		children map[string]*folder
+		leaves   []leaf
+		count    int
+	}
+	root := &folder{}
+	for _, b := range branches {
+		rel := strings.TrimPrefix(b.Name, prefix)
+		parts := strings.Split(rel, "/")
+		if len(parts) > 1 && !slices.Contains(parts, "") {
+			node := root
+			for _, seg := range parts[:len(parts)-1] {
+				if node.children == nil {
+					node.children = make(map[string]*folder)
+				}
+				child := node.children[seg]
+				if child == nil {
+					child = &folder{}
+					node.children[seg] = child
+				}
+				child.count++
+				node = child
+			}
+			node.leaves = append(node.leaves, leaf{label: parts[len(parts)-1], branch: b})
+			continue
+		}
+		root.leaves = append(root.leaves, leaf{label: rel, branch: b})
+	}
+	var visit func(node *folder, dir string, depth int)
+	visit = func(node *folder, dir string, depth int) {
+		for _, item := range node.leaves {
+			glyph := refBranch
+			if item.branch.IsRemote {
+				glyph = refRemote
+			} else if item.branch.IsCurrent {
+				glyph = refCurrent
+			}
+			rows = append(rows, explorerEntry{
+				id:      item.branch.FullRef,
+				label:   item.label,
+				glyph:   glyph,
+				depth:   depth,
+				current: !item.branch.IsRemote && item.branch.IsCurrent,
+				branch:  item.branch,
+			})
+		}
+		for _, name := range slices.Sorted(maps.Keys(node.children)) {
+			child := node.children[name]
+			path := name
+			if dir != "" {
+				path = dir + "/" + name
+			}
+			id := idPrefix + path
+			// Keep matching folders expanded while filtering so search hits stay visible.
+			open := query != "" || !collapsed[id]
+			rows = append(rows, explorerEntry{
+				id:      id,
+				label:   name,
+				glyph:   refFolder,
+				count:   child.count,
+				depth:   depth + 1,
+				section: true,
+				open:    open,
+			})
+			if open {
+				visit(child, path, depth+1)
+			}
+		}
+	}
+	visit(root, "", baseDepth)
+	return rows
+}
+
 func explorerSection(p theme.Palette, row explorerEntry, read func() *ViewModel, act Actions, toggle func()) {
 	label := "Collapse " + row.label
 	if !row.open {
@@ -391,14 +460,18 @@ func explorerSection(p theme.Palette, row explorerEntry, read func() *ViewModel,
 	}
 	trigger := ui.ButtonBase().Label(label).Expanded(row.open).OnClick(toggle).
 		Style(s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer), s.Height(p.ExplorerRowHeight),
-			s.Margin(0, 4), s.Padding(0, 8, 0, 6+float32(row.depth)*12), s.Radius(5), s.Hover(s.Background(p.BgHover)))
+			s.Margin(0, 4), s.Padding(0, 8, 0, 6+float32(min(row.depth, 7))*12), s.Radius(5), s.Hover(s.Background(p.BgHover)))
 	if row.id == "tags" {
 		trigger.ContextMenu(func(menu *ui.Menu) { explorerTagsMenu(menu, read(), act) })
 	}
 	trigger.Children(func() {
 		vecChevron(row.open, p.TextMuted)
 		refGlyph(p, row.glyph, p.TextMuted)
-		ui.Text(row.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
+		weight := s.Semibold
+		if row.glyph == refFolder {
+			weight = s.Medium
+		}
+		ui.Text(row.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(weight),
 			s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
 		if row.count > 0 || row.id == "stashes" || row.id == "tags" {
 			telemetryNum(p, fmt.Sprint(row.count), p.TextMuted)
@@ -503,7 +576,7 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 		}
 	}).OnHover(hovered.Set).
 		Style(s.Height(func() s.Length { return s.Px(palette().ExplorerRowHeight) }), s.Margin(0, 4),
-			s.Padding(0, 8, 0, 18+float32(row.depth)*12), s.Radius(5), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
+			s.Padding(0, 8, 0, 18+float32(min(row.depth, 7))*12), s.Radius(5), s.Align(s.Center), s.Gap(5), s.Cursor(s.CursorPointer),
 			s.Background(func() s.Color {
 				p := palette()
 				switch {

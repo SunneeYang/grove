@@ -482,6 +482,7 @@ const (
 	refRemote
 	refTag
 	refStash
+	refFolder
 )
 
 type refPillAppearance struct {
@@ -562,6 +563,8 @@ func refGlyph(p theme.Palette, kind refGlyphKind, color s.Color) {
 		vecCheck(color)
 	case refDetached:
 		vecAllCommits(color)
+	case refFolder:
+		vecRepoFolder(color)
 	default:
 		ui.Box().Style(s.Width(11), s.Height(10), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
 			x, y := r.X, r.Y

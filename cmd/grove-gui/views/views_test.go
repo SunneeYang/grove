@@ -2395,13 +2395,14 @@ func TestActiveRepoExplorerAtBothWindowSizes(t *testing.T) {
 
 func TestRepoExplorerBranchTelemetry(t *testing.T) {
 	const name = "feature/a-very-long-branch-name-that-needs-an-ellipsis"
+	const leaf = "a-very-long-branch-name-that-needs-an-ellipsis"
 	const upstream = "origin/a-very-long-branch"
 	for _, dark := range []bool{false, true} {
 		for _, size := range []int{12, 15, 18} {
 			p := theme.ForAppearanceAndScale(dark, size, size)
 			measure := ui.NewTester(func() {
 				ui.Row().Children(func() {
-					ui.Text(name).Style(s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold), s.NoShrink(true))
+					ui.Text(leaf).Style(s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold), s.NoShrink(true))
 					telemetryNum(p, "↑123", p.Ahead)
 					telemetryNum(p, "↓45", p.Behind)
 				})
@@ -2429,8 +2430,8 @@ func TestRepoExplorerBranchTelemetry(t *testing.T) {
 						}
 						return r
 					}
-					label, ahead, behind, endpoint := bounds(name), bounds("↑123"), bounds("↓45"), bounds("A")
-					naturalLabel, _ := measure.Find(name)
+					label, ahead, behind, endpoint := bounds(leaf), bounds("↑123"), bounds("↓45"), bounds("A")
+					naturalLabel, _ := measure.Find(leaf)
 					if label.W >= naturalLabel.W || label.X+label.W > ahead.X || ahead.X+ahead.W > behind.X || behind.X+behind.W > endpoint.X {
 						t.Fatalf("branch name and telemetry should fit in order: name=%+v ahead=%+v behind=%+v compare=%+v", label, ahead, behind, endpoint)
 					}
@@ -2510,6 +2511,96 @@ func TestExplorerCapsUnfilteredTagsAndLargeRemoteGroups(t *testing.T) {
 	}
 	if find(explorerRows(vm, "", nil, true), "refs/tags/v01") < 0 || find(explorerRows(vm, "v01", nil, false), "refs/tags/v01") < 0 {
 		t.Error("show all or filtering could not reach the oldest tag")
+	}
+}
+
+func TestExplorerBranchTreeStructure(t *testing.T) {
+	vm := sampleViewModel()
+	vm.Branches = []model.BranchInfo{
+		{Name: "develop", FullRef: "refs/heads/develop", IsCurrent: true},
+		{Name: "feature/api", FullRef: "refs/heads/feature/api"},
+		{Name: "feature/ui/login", FullRef: "refs/heads/feature/ui/login"},
+		{Name: "hotfix/profession-rune-slot", FullRef: "refs/heads/hotfix/profession-rune-slot"},
+		{Name: "master", FullRef: "refs/heads/master"},
+		{Name: "origin/asia", FullRef: "refs/remotes/origin/asia", IsRemote: true},
+		{Name: "origin/feature/royal", FullRef: "refs/remotes/origin/feature/royal", IsRemote: true},
+		{Name: "origin/feature/tga-client", FullRef: "refs/remotes/origin/feature/tga-client", IsRemote: true},
+		{Name: "origin/feature/world_boss_host", FullRef: "refs/remotes/origin/feature/world_boss_host", IsRemote: true},
+	}
+
+	rows := explorerRows(&vm, "", nil, false)
+	type wantRow struct {
+		id      string
+		label   string
+		glyph   refGlyphKind
+		depth   int
+		count   int
+		section bool
+	}
+	want := []wantRow{
+		{id: "branches", label: "Branches", glyph: refNoGlyph, depth: 0, count: 5, section: true},
+		{id: "refs/heads/develop", label: "develop", glyph: refCurrent, depth: 0},
+		{id: "refs/heads/master", label: "master", glyph: refBranch, depth: 0},
+		{id: "branch-dir:feature", label: "feature", glyph: refFolder, depth: 1, count: 2, section: true},
+		{id: "refs/heads/feature/api", label: "api", glyph: refBranch, depth: 1},
+		{id: "branch-dir:feature/ui", label: "ui", glyph: refFolder, depth: 2, count: 1, section: true},
+		{id: "refs/heads/feature/ui/login", label: "login", glyph: refBranch, depth: 2},
+		{id: "branch-dir:hotfix", label: "hotfix", glyph: refFolder, depth: 1, count: 1, section: true},
+		{id: "refs/heads/hotfix/profession-rune-slot", label: "profession-rune-slot", glyph: refBranch, depth: 1},
+		{id: "remotes", label: "Remotes", glyph: refNoGlyph, depth: 0, section: true},
+		{id: "remote:origin", label: "origin", glyph: refRemote, depth: 1, count: 4, section: true},
+		{id: "refs/remotes/origin/asia", label: "asia", glyph: refRemote, depth: 1},
+		{id: "remote-dir:origin:feature", label: "feature", glyph: refFolder, depth: 2, count: 3, section: true},
+		{id: "refs/remotes/origin/feature/royal", label: "royal", glyph: refRemote, depth: 2},
+		{id: "refs/remotes/origin/feature/tga-client", label: "tga-client", glyph: refRemote, depth: 2},
+		{id: "refs/remotes/origin/feature/world_boss_host", label: "world_boss_host", glyph: refRemote, depth: 2},
+	}
+	if len(rows) < len(want) {
+		t.Fatalf("got %d explorer rows, want at least %d", len(rows), len(want))
+	}
+	for i, w := range want {
+		got := rows[i]
+		if got.id != w.id || got.label != w.label || got.glyph != w.glyph || got.depth != w.depth || got.count != w.count || got.section != w.section {
+			t.Errorf("row[%d] = {id:%q label:%q glyph:%d depth:%d count:%d section:%v}, want %+v",
+				i, got.id, got.label, got.glyph, got.depth, got.count, got.section, w)
+		}
+	}
+
+	// Collapsing a folder hides its children; filtering still reveals matches inside it.
+	collapsed := map[string]bool{"remote-dir:origin:feature": true}
+	hidden := explorerRows(&vm, "", collapsed, false)
+	if slices.ContainsFunc(hidden, func(r explorerEntry) bool { return r.id == "refs/remotes/origin/feature/royal" }) {
+		t.Fatal("collapsed remote branch folder did not hide its children")
+	}
+	filtered := explorerRows(&vm, "royal", collapsed, false)
+	if !slices.ContainsFunc(filtered, func(r explorerEntry) bool { return r.id == "refs/remotes/origin/feature/royal" }) {
+		t.Fatal("filtering did not reveal matching branch inside collapsed folder")
+	}
+
+	// Malformed slash segments stay flat without emitting blank folder labels.
+	bad := &ViewModel{Branches: []model.BranchInfo{
+		{Name: "/leading", FullRef: "refs/heads//leading"},
+		{Name: "a//b", FullRef: "refs/heads/a//b"},
+	}}
+	for _, r := range explorerRows(bad, "", nil, false) {
+		if r.label == "" {
+			t.Fatalf("unexpected empty label for row %+v", r)
+		}
+	}
+
+	// Interactive UI toggle: collapsing and expanding a branch folder updates visible rows.
+	splits := NewSplitState()
+	tester := ui.NewTester(func() { Root(vm, Actions{}, splits) }, 960, 600)
+	if !tester.HasExactText("profession-rune-slot") {
+		t.Fatal("expected hotfix leaf branch to be visible initially")
+	}
+	v6Click(t, tester, "Collapse hotfix")
+	if tester.HasExactText("profession-rune-slot") {
+		t.Fatal("collapsing hotfix folder did not hide its leaf branch")
+	}
+	v6Click(t, tester, "Expand hotfix")
+	if !tester.HasExactText("profession-rune-slot") {
+		t.Fatal("re-expanding hotfix folder did not restore its leaf branch")
 	}
 }
 
@@ -3972,7 +4063,7 @@ func TestExplorerAndInspectorHoverAndNavigatorToggle(t *testing.T) {
 	vm.Branches = []model.BranchInfo{{Name: "topic/hover", FullRef: "refs/heads/topic/hover"}}
 	p := theme.ForAppearance(vm.DarkMode)
 	tester := ui.NewTester(func() { Root(vm, Actions{}) }, 960, 600)
-	for _, label := range []string{"Local Changes", "topic/hover"} {
+	for _, label := range []string{"Local Changes", "Collapse topic", "Branch topic/hover"} {
 		box, ok := tester.Find(label)
 		if !ok {
 			t.Fatalf("missing explorer row %q", label)
