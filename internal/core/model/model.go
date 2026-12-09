@@ -106,6 +106,7 @@ type TableDiff struct {
 
 type TableSheetDiff struct {
 	Name, HeaderMode, KeyColumn, Status string
+	HeaderNameRow                       int
 	Columns                             []TableColumn
 	AddedColumns, RemovedColumns        []string
 	Rows                                []TableRow
@@ -114,9 +115,11 @@ type TableSheetDiff struct {
 }
 
 type TableColumn struct {
-	Name       string
-	ColumnDesc string
-	Status     string
+	Name          string
+	ColumnDesc    string
+	HeaderRows    []string
+	OldHeaderRows []string
+	Status        string
 }
 
 type TableRow struct {

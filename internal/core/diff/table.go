@@ -67,12 +67,14 @@ func readTable(data []byte, filename string) ([]tableSheet, error) {
 }
 
 type tableHeader struct {
-	names   []string
-	desc    []string
-	index   map[string]int
-	rows    []tableRow
-	mode    string
-	skipped int
+	names      []string
+	desc       []string
+	headerRows [][]string
+	nameRow    int
+	index      map[string]int
+	rows       []tableRow
+	mode       string
+	skipped    int
 }
 
 func cellValue(row []string, col int) string {
@@ -99,7 +101,12 @@ func readHeader(sheet tableSheet, format string) tableHeader {
 	}
 	width, headerRows := 0, 1
 	for _, row := range rows {
-		width = max(width, len(row.values))
+		for i := len(row.values) - 1; i >= width; i-- {
+			if strings.TrimSpace(row.values[i]) != "" {
+				width = i + 1
+				break
+			}
+		}
 	}
 	if auto && len(nonblank) > 0 {
 		vertical := isVerticalTable(nonblank[0].values, nonblank[1:], width)
@@ -128,37 +135,67 @@ func readHeader(sheet tableSheet, format string) tableHeader {
 		title, headerRows = nil, 0
 	case "mova":
 		headerRows = min(4, len(rows))
+		if headerRows >= 3 && isScopeRow(rows[0].values) {
+			switch {
+			case isTypeRow(rows[0].values, rows[1].values, 1):
+				h.nameRow, title = 2, rows[2].values
+			case headerRows >= 4 && isTypeRow(rows[0].values, rows[2].values, 1):
+				h.nameRow, title = 1, rows[1].values
+			}
+		}
+	}
+	nonemptyCol := make([]bool, width)
+	for _, row := range rows {
+		limit := min(width, len(row.values))
+		for i := range limit {
+			if !nonemptyCol[i] && strings.TrimSpace(row.values[i]) != "" {
+				nonemptyCol[i] = true
+			}
+		}
 	}
 	reserved := make(map[string]bool)
-	for _, name := range title {
-		if name = strings.TrimSpace(name); name != "" {
+	for i := range width {
+		if !nonemptyCol[i] {
+			continue
+		}
+		if name := strings.TrimSpace(cellValue(title, i)); name != "" {
 			reserved[name] = true
 		}
 	}
+	h.desc = make([]string, width)
+	h.headerRows = make([][]string, width)
 	for i := range width {
+		if !nonemptyCol[i] {
+			continue
+		}
 		name := strings.TrimSpace(cellValue(title, i))
 		if name == "" {
 			name = fmt.Sprintf("Column %d", i+1)
-		} else if _, exists := h.index[name]; !exists {
-			h.index[name] = i
-			h.names = append(h.names, name)
 		}
-		if len(h.names) <= i {
+		if _, exists := h.index[name]; exists {
 			base := name
 			for suffix := 2; reserved[name]; suffix++ {
 				name = fmt.Sprintf("%s (%d)", base, suffix)
 			}
-			reserved[name] = true
-			h.index[name] = i
-			h.names = append(h.names, name)
 		}
+		reserved[name] = true
+		h.index[name] = i
+		h.names = append(h.names, name)
 		var metadata []string
-		for _, row := range rows[min(1, headerRows):headerRows] {
-			if part := strings.TrimSpace(cellValue(row.values, i)); part != "" {
+		for r := range headerRows {
+			if r == h.nameRow {
+				continue
+			}
+			if part := strings.TrimSpace(cellValue(rows[r].values, i)); part != "" {
 				metadata = append(metadata, part)
 			}
 		}
-		h.desc = append(h.desc, strings.Join(metadata, "\n"))
+		h.desc[i] = strings.Join(metadata, "\n")
+		colHeaders := make([]string, headerRows)
+		for r := range headerRows {
+			colHeaders[r] = strings.TrimSpace(cellValue(rows[r].values, i))
+		}
+		h.headerRows[i] = colHeaders
 	}
 	h.rows = rows[headerRows:]
 	return h
@@ -231,6 +268,27 @@ func isTypeRow(header, row []string, minTypes int) bool {
 	return matching >= minTypes && matching*2 >= nonempty
 }
 
+func isTableScope(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "all", "client", "server", "none", "both", "common", "c", "s", "cs", "sc":
+		return true
+	}
+	return false
+}
+
+func isScopeRow(row []string) bool {
+	nonempty, matching := 0, 0
+	for _, cell := range row {
+		if strings.TrimSpace(cell) != "" {
+			nonempty++
+			if isTableScope(cell) {
+				matching++
+			}
+		}
+	}
+	return nonempty >= 2 && matching*2 >= nonempty
+}
+
 func compareTables(old, next []tableSheet, opts TableDiffOptions) ([]model.TableSheetDiff, error) {
 	prev := make(map[string]tableSheet, len(old))
 	for _, sheet := range old {
@@ -270,12 +328,12 @@ func compareTableSheet(old, next tableSheet, budget *int, opts TableDiffOptions)
 			a = readHeader(old, "vertical")
 		}
 	}
-	result := model.TableSheetDiff{Name: next.name, HeaderMode: b.mode, Status: "=", SkippedBlankRows: a.skipped + b.skipped}
+	result := model.TableSheetDiff{Name: next.name, HeaderMode: b.mode, HeaderNameRow: b.nameRow, Status: "=", SkippedBlankRows: a.skipped + b.skipped}
 	switch {
 	case old.name == "":
 		result.Status = "A"
 	case next.name == "":
-		result.Name, result.HeaderMode, result.Status = old.name, a.mode, "D"
+		result.Name, result.HeaderMode, result.HeaderNameRow, result.Status = old.name, a.mode, a.nameRow, "D"
 	}
 	names := slices.Clone(b.names)
 	for _, name := range a.names {
@@ -290,6 +348,10 @@ func compareTableSheet(old, next tableSheet, budget *int, opts TableDiffOptions)
 		column := model.TableColumn{Name: name}
 		if newOK {
 			column.ColumnDesc = b.desc[ni]
+			column.HeaderRows = slices.Clone(b.headerRows[ni])
+		}
+		if oldOK {
+			column.OldHeaderRows = slices.Clone(a.headerRows[oi])
 		}
 		switch {
 		case !oldOK:
@@ -298,8 +360,9 @@ func compareTableSheet(old, next tableSheet, budget *int, opts TableDiffOptions)
 		case !newOK:
 			ni, column.Status = -1, "D"
 			column.ColumnDesc = a.desc[oi]
+			column.HeaderRows = slices.Clone(a.headerRows[oi])
 			result.RemovedColumns = append(result.RemovedColumns, name)
-		case a.desc[oi] != b.desc[ni]:
+		case a.desc[oi] != b.desc[ni] || !slices.Equal(a.headerRows[oi], b.headerRows[ni]):
 			column.Status = "M"
 			if result.Status == "=" {
 				result.Status = "M"

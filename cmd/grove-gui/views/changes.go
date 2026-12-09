@@ -15,9 +15,39 @@ import (
 
 // ChangesPane keeps folder state mounted across diff and repository refreshes.
 func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState) ui.Element {
+	ctx := ui.Current()
+	var unstagedHandle, stagedHandle fileTreeHandle
 	return ui.Column().Style(append(paneStyle, s.Background(func() s.Color { return palette().BgPane }), s.Overflow(s.Clip))...).Children(func() {
+		ui.Shortcut(ui.Cmd, ui.KeyA, func() {
+			vm := read()
+			if ctx.FocusTakesText() || workspaceModalOpen(vm) || splits.settingsOpen.Get() || vm.SettingsOpen || !localChangesOpen(vm) {
+				return
+			}
+			if unstagedHandle.focusWithin != nil && unstagedHandle.focusWithin() {
+				safeCall(unstagedHandle.selectAll)
+				return
+			}
+			if stagedHandle.focusWithin != nil && stagedHandle.focusWithin() {
+				safeCall(stagedHandle.selectAll)
+				return
+			}
+			if vm.HasChangeSelection() {
+				staged := vm.SelectedFileStaged
+				if vm.HasMultiChangeSelection() {
+					staged = vm.SelectedChangeStaged
+				} else if vm.FileTreeMode && vm.SelectedFolderPath != "" {
+					staged = vm.SelectedFolderStaged
+				}
+				if staged {
+					safeCall(stagedHandle.selectAll)
+				} else {
+					safeCall(unstagedHandle.selectAll)
+				}
+			}
+		})
 		ui.DynamicOn(func() string { return read().SelectedWorktreePath }, func(path string) {
 			if path == "" {
+				unstagedHandle, stagedHandle = fileTreeHandle{}, fileTreeHandle{}
 				ui.Dynamic(func() {
 					EmptyState(palette(), "No repository selected", "Select a repository or worktree to inspect changes.")
 				})
@@ -37,7 +67,7 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 				return workingFileGroups(vm, files)
 			}, workingFiles.equal)
 			ui.SplitVerticalPercent(splits.ChangesUnstagedPct, func() {
-				changesSection(read, palette, act, "Unstaged", "Stage",
+				unstagedHandle = changesSection(read, palette, act, "Unstaged", "Stage",
 					func() string { return ResolveShortcutsFor(read()).TooltipWithShortcut("Stage all unstaged changes", CmdStageAll) },
 					act.StageAll,
 					func() (int, int) {
@@ -49,7 +79,7 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 						return []fileGroup{{title: "Conflicts", files: files.conflicts}, {files: files.unstaged, editable: true}}
 					})
 			}, func() {
-				changesSection(read, palette, act, "Staged", "Unstage",
+				stagedHandle = changesSection(read, palette, act, "Staged", "Unstage",
 					func() string { return ResolveShortcutsFor(read()).TooltipWithShortcut("Unstage all staged changes", CmdUnstageAll) },
 					act.UnstageAll,
 					func() (int, int) { return len(all.Get().staged), 0 },
@@ -59,7 +89,8 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 	})
 }
 
-func changesSection(read func() *ViewModel, palette func() theme.Palette, act Actions, title, label string, tooltip func() string, onClick func(), counts func() (int, int), groups func() []fileGroup) {
+func changesSection(read func() *ViewModel, palette func() theme.Palette, act Actions, title, label string, tooltip func() string, onClick func(), counts func() (int, int), groups func() []fileGroup) fileTreeHandle {
+	var handle fileTreeHandle
 	ui.Column().Style(append(paneStyle, s.Overflow(s.Clip))...).Children(func() {
 		header := ui.Row().Style(s.Width(s.Fill), s.Height(func() s.Length { return s.Px(max(26, palette().SearchHeight+2)) }),
 			s.NoShrink(true), s.Padding(0, 8), s.Gap(6), s.Align(s.Center), s.BorderWidth(0, 0, 1, 0),
@@ -88,7 +119,7 @@ func changesSection(read func() *ViewModel, palette func() theme.Palette, act Ac
 				return n == 0 || actionsBlocked(read()) || onClick == nil
 			}, onClick).Tooltip(tooltip)
 		})
-		fileTreeList(read, palette, act, newCollapsedFolders(), func() bool {
+		handle = fileTreeList(read, palette, act, newCollapsedFolders(), func() bool {
 			return slices.ContainsFunc(groups(), func(group fileGroup) bool { return len(group.files) != 0 })
 		}, func(*ViewModel) []fileGroup { return groups() }, func() {
 			n, conflicts := counts()
@@ -102,6 +133,7 @@ func changesSection(read func() *ViewModel, palette func() theme.Palette, act Ac
 			})
 		})
 	})
+	return handle
 }
 
 func ungroupedFiles(_ *ViewModel, files []model.FileChange) []fileGroup {
@@ -134,6 +166,212 @@ func workingFileGroups(vm *ViewModel, files []model.FileChange) workingFiles {
 
 func (vm *ViewModel) IsConflicted(f model.FileChange) bool {
 	return slices.Contains(vm.OperationState.ConflictFiles, f.Path) || strings.Contains(f.Status, "U") || f.Status == "AA" || f.Status == "DD"
+}
+
+func (vm *ViewModel) HasFolderChanges(dir string, staged bool) bool {
+	dir = strings.TrimSuffix(dir, "/")
+	if dir == "" {
+		return false
+	}
+	prefix := dir + "/"
+	return slices.ContainsFunc(vm.Changes, func(f model.FileChange) bool {
+		return f.Staged == staged && !vm.IsConflicted(f) && strings.HasPrefix(f.Path, prefix)
+	})
+}
+
+func (vm *ViewModel) HasMultiChangeSelection() bool {
+	return len(vm.SelectedChangeFiles) > 0 || len(vm.SelectedChangeFolders) > 0
+}
+
+func (vm *ViewModel) IsChangeFileSelected(path string, staged bool) bool {
+	if vm.HasMultiChangeSelection() {
+		return staged == vm.SelectedChangeStaged && slices.Contains(vm.SelectedChangeFiles, path)
+	}
+	return path == vm.SelectedFilePath && staged == vm.SelectedFileStaged
+}
+
+func (vm *ViewModel) IsChangeFolderSelected(dir string, staged bool) bool {
+	if vm.HasMultiChangeSelection() {
+		return staged == vm.SelectedChangeStaged && slices.Contains(vm.SelectedChangeFolders, dir)
+	}
+	return dir == vm.SelectedFolderPath && staged == vm.SelectedFolderStaged
+}
+
+func (vm *ViewModel) HasChangeSelection() bool {
+	return vm.HasMultiChangeSelection() || (vm.FileTreeMode && vm.SelectedFolderPath != "") || vm.SelectedFilePath != ""
+}
+
+// ResolveSelectedChangeFiles returns all unique non-conflicted change paths covered by the active
+// Changes selection (single file, single folder, or multi-selection), along with its Staged side and discard label.
+func (vm *ViewModel) ResolveSelectedChangeFiles() (paths []string, staged bool, label string) {
+	if vm.HasMultiChangeSelection() {
+		staged = vm.SelectedChangeStaged
+		fileSet := make(map[string]bool, len(vm.SelectedChangeFiles))
+		for _, p := range vm.SelectedChangeFiles {
+			fileSet[p] = true
+		}
+		var prefixes []string
+		if vm.FileTreeMode {
+			for _, dir := range vm.SelectedChangeFolders {
+				if trimmed := strings.TrimSuffix(dir, "/"); trimmed != "" {
+					prefixes = append(prefixes, trimmed+"/")
+				}
+			}
+		}
+		seen := make(map[string]bool)
+		for _, f := range vm.Changes {
+			if f.Staged != staged || vm.IsConflicted(f) || seen[f.Path] {
+				continue
+			}
+			matched := fileSet[f.Path]
+			if !matched {
+				for _, prefix := range prefixes {
+					if strings.HasPrefix(f.Path, prefix) {
+						matched = true
+						break
+					}
+				}
+			}
+			if matched {
+				seen[f.Path] = true
+				paths = append(paths, f.Path)
+			}
+		}
+		if len(paths) == 0 {
+			return nil, staged, ""
+		}
+		if len(vm.SelectedChangeFolders) == 0 && len(paths) == 1 {
+			return paths, staged, ""
+		}
+		if len(vm.SelectedChangeFiles) == 0 && len(vm.SelectedChangeFolders) == 1 {
+			return paths, staged, strings.TrimSuffix(vm.SelectedChangeFolders[0], "/")
+		}
+		return paths, staged, "Selected Files"
+	}
+	if vm.FileTreeMode && vm.SelectedFolderPath != "" {
+		dir := strings.TrimSuffix(vm.SelectedFolderPath, "/")
+		prefix := dir + "/"
+		staged = vm.SelectedFolderStaged
+		for _, f := range vm.Changes {
+			if f.Staged == staged && !vm.IsConflicted(f) && strings.HasPrefix(f.Path, prefix) {
+				paths = append(paths, f.Path)
+			}
+		}
+		return paths, staged, dir
+	}
+	if vm.SelectedFilePath != "" {
+		staged = vm.SelectedFileStaged
+		for _, f := range vm.Changes {
+			if f.Path == vm.SelectedFilePath && f.Staged == staged && !vm.IsConflicted(f) {
+				return []string{f.Path}, staged, ""
+			}
+		}
+	}
+	return nil, false, ""
+}
+
+func stageSelectedChanges(vm *ViewModel, act Actions) bool {
+	if !localChangesOpen(vm) {
+		return false
+	}
+	if !vm.HasMultiChangeSelection() {
+		if vm.FileTreeMode && vm.SelectedFolderPath != "" {
+			if !vm.HasFolderChanges(vm.SelectedFolderPath, vm.SelectedFolderStaged) {
+				return false
+			}
+			if vm.SelectedFolderStaged {
+				if act.UnstageFolder != nil {
+					act.UnstageFolder(vm.SelectedFolderPath)
+					return true
+				}
+			} else if act.StageFolder != nil {
+				act.StageFolder(vm.SelectedFolderPath)
+				return true
+			}
+			return false
+		}
+		if vm.SelectedFilePath != "" {
+			for _, f := range vm.Changes {
+				if f.Path == vm.SelectedFilePath && f.Staged == vm.SelectedFileStaged && !vm.IsConflicted(f) {
+					if f.Staged {
+						if act.UnstageFile != nil {
+							act.UnstageFile(f.Path)
+							return true
+						}
+					} else if act.StageFile != nil {
+						act.StageFile(f.Path)
+						return true
+					}
+					return false
+				}
+			}
+		}
+		return false
+	}
+	paths, staged, _ := vm.ResolveSelectedChangeFiles()
+	if len(paths) == 0 {
+		return false
+	}
+	if staged {
+		if act.UnstageFiles != nil {
+			act.UnstageFiles(paths)
+			return true
+		}
+		if len(paths) == 1 && act.UnstageFile != nil {
+			act.UnstageFile(paths[0])
+			return true
+		}
+		return false
+	}
+	if act.StageFiles != nil {
+		act.StageFiles(paths)
+		return true
+	}
+	if len(paths) == 1 && act.StageFile != nil {
+		act.StageFile(paths[0])
+		return true
+	}
+	return false
+}
+
+func discardSelectedChanges(vm *ViewModel, act Actions) bool {
+	if !localChangesOpen(vm) {
+		return false
+	}
+	if !vm.HasMultiChangeSelection() {
+		if vm.FileTreeMode && vm.SelectedFolderPath != "" {
+			if !vm.SelectedFolderStaged && vm.HasFolderChanges(vm.SelectedFolderPath, false) && act.RequestDiscardFolder != nil {
+				act.RequestDiscardFolder(vm.SelectedFolderPath)
+				return true
+			}
+			return false
+		}
+		if vm.SelectedFilePath != "" && !vm.SelectedFileStaged {
+			for _, f := range vm.Changes {
+				if f.Path == vm.SelectedFilePath && !f.Staged && !vm.IsConflicted(f) {
+					if act.RequestDiscard != nil {
+						act.RequestDiscard(f.Path)
+						return true
+					}
+					return false
+				}
+			}
+		}
+		return false
+	}
+	paths, staged, label := vm.ResolveSelectedChangeFiles()
+	if staged || len(paths) == 0 {
+		return false
+	}
+	if len(paths) == 1 && label == "" && act.RequestDiscard != nil {
+		act.RequestDiscard(paths[0])
+		return true
+	}
+	if act.RequestDiscardFiles != nil {
+		act.RequestDiscardFiles(paths, label)
+		return true
+	}
+	return false
 }
 
 func hasStagedChanges(vm *ViewModel) bool {

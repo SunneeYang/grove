@@ -35,6 +35,7 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 	size := ui.Current().Size()
 	width, capPx := float32(420), float32(300)
 	var render func(theme.Palette)
+	var onEnter func()
 	switch d.Kind {
 	case ActionBranchDrop:
 		width, capPx = 390, 380
@@ -47,6 +48,13 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 	case ActionDeleteBranch:
 		capPx = 320
 		force := ui.NewSignal(false)
+		onEnter = func() {
+			vm := read()
+			unmerged := vm.ActionDialog != nil && vm.ActionDialog.Unmerged
+			if !actionsBlocked(vm) && (!unmerged || force.Get()) {
+				submit(ActionInput{Option: force.Get()})
+			}
+		}
 		render = func(p theme.Palette) { DeleteBranchModal(p, read, d, force, closeDialog, submit) }
 	case ActionCreateTag:
 		capPx = 360
@@ -54,6 +62,11 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		render = func(p theme.Palette) { CreateTagModal(p, read, d, name, note, push, closeDialog, submit) }
 	case ActionDeleteTag:
 		remote := ui.NewSignal(false)
+		onEnter = func() {
+			if !actionsBlocked(read()) {
+				submit(ActionInput{Option: remote.Get()})
+			}
+		}
 		render = func(p theme.Palette) { DeleteTagModal(p, read, d, remote, closeDialog, submit) }
 	case ActionGitFlowInit:
 		width, capPx = 440, 440
@@ -66,6 +79,11 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		render = gitFlowFinishModal(read, d, closeDialog, submit)
 	case ActionDropStash:
 		capPx = 320
+		onEnter = func() {
+			if !actionsBlocked(read()) {
+				submit(ActionInput{})
+			}
+		}
 		render = func(p theme.Palette) { DropStashConfirm(p, read, d, closeDialog, submit) }
 	case ActionJumpWorktree, ActionStashSwitch, ActionCheckoutCommit:
 		switch d.Kind {
@@ -86,6 +104,9 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		render = func(p theme.Palette) { QuickInputModal(p, read, d, value, check, closeDialog, submit) }
 	}
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
+		if onEnter != nil {
+			ui.Shortcut(0, ui.KeyEnter, onEnter)
+		}
 		backdrop.Style(s.Padding(24), s.Background(func() s.Color { return palette().Backdrop }))
 		panel.Style(s.Width(width), s.MaxWidth(s.Fill), s.MaxHeight(func() s.Length { return s.Px(min(capPx, max(280, size.Get().Height-48))) }),
 			s.Background(func() s.Color { return palette().BgElevated }), s.Radius(12), s.BorderWidth(1),
@@ -497,7 +518,7 @@ func DeleteTagModal(p theme.Palette, read func() *ViewModel, d ActionDialog, rem
 		})
 	})
 	actionFooter(p, closeDialog, func() {
-		ActionButton(p, "Delete Tag", BtnDanger, actionsBlocked(read()), func() { submit(ActionInput{Option: remote.Get()}) })
+		ActionButton(p, "Delete Tag", BtnDanger, actionsBlocked(read()), func() { submit(ActionInput{Option: remote.Get()}) }).AutoFocus()
 	})
 }
 
@@ -519,7 +540,7 @@ func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, 
 			if unsafe {
 				actionCallout(p, "This branch contains commits that are not merged into its base. Force deletion removes the branch reference.",
 					p.RemovedBg, p.Removed.Alpha(.35), p.Removed)
-				ui.Checkbox(force, "Force delete unmerged branch (-D)").Style(s.FontSize(p.FontBodySm))
+				ui.Checkbox(force, "Force delete unmerged branch (-D)").AutoFocus().Style(s.FontSize(p.FontBodySm))
 			} else {
 				ui.Text("Delete local branch '"+d.Target.Name+"' using safe delete (git branch -d).").
 					Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextSecondary))
@@ -531,8 +552,11 @@ func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, 
 		if unmerged() {
 			label = "Force Delete (-D)"
 		}
-		ActionButton(p, label, BtnDanger, actionsBlocked(read()) || (unmerged() && !force.Get()),
+		btn := ActionButton(p, label, BtnDanger, actionsBlocked(read()) || (unmerged() && !force.Get()),
 			func() { submit(ActionInput{Option: force.Get()}) })
+		if !unmerged() {
+			btn.AutoFocus()
+		}
 	})
 }
 
@@ -542,7 +566,7 @@ func DropStashConfirm(p theme.Palette, read func() *ViewModel, d ActionDialog, c
 		actionCallout(p, "This removes the stash from the repository. "+d.Stash.Message, p.RemovedBg, p.Removed.Alpha(.35), p.Removed)
 	})
 	actionFooter(p, closeDialog, func() {
-		ActionButton(p, "Drop Stash", BtnDanger, actionsBlocked(read()), func() { submit(ActionInput{}) })
+		ActionButton(p, "Drop Stash", BtnDanger, actionsBlocked(read()), func() { submit(ActionInput{}) }).AutoFocus()
 	})
 }
 

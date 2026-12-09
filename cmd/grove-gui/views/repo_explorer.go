@@ -47,33 +47,111 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 				})
 				return
 			}
+			ctx := ui.Current()
 			collapsed, showTags := splits.refSections, splits.allTags
 			rows := ui.NewMemoFunc(func() []explorerEntry {
 				return explorerRows(read(), strings.ToLower(strings.TrimSpace(query.Get())), collapsed.Get(), showTags.Get())
 			}, slices.Equal)
-			list := ui.List(rows, func(row explorerEntry) string { return row.id }, func(row explorerEntry, _ ui.ListRow) {
-				if row.branch.FullRef != "" || row.tag.Name != "" {
-					explorerRef(palette, read, row, act, draggingRef, dragOverRef)
-					return
-				}
-				ui.Dynamic(func() {
-					p := palette()
-					switch {
-					case row.section:
-						explorerSection(p, row, read, act, func() {
-							next := maps.Clone(collapsed.Get())
-							next[row.id] = row.open
-							collapsed.Set(next)
-						})
-					case row.id == "show-tags":
-						explorerMoreTags(p, row, func() { showTags.Set(true) })
-					case row.stash.Ref != "":
-						explorerStash(p, read(), row.stash, act)
+			var list *ui.ListElement[explorerEntry, string]
+			ui.Column().Focusable().FocusRing(false).Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).
+				OnKey(func(key ui.KeyEvent) bool {
+					if ctx.FocusTakesText() {
+						return false
 					}
-				})
-			}).RowHeight(ui.Untrack(palette).ExplorerRowHeight).Overscan(8).Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0), s.Padding(0, 0, 6, 0))
-			ui.Watch(func() float32 { return palette().ExplorerRowHeight }, func(h, _ float32) { list.RowHeight(h) })
-			rememberListScroll(list, &splits.refsScroll, path)
+					vm := read()
+					if workspaceModalOpen(vm) {
+						return false
+					}
+					items := rows.Get()
+					switch {
+					case key.Mods == ui.Cmd && key.Key == ui.KeyC:
+						if vm.SelectedStash != nil {
+							ctx.WriteClipboard(vm.SelectedStash.Ref)
+							if act.ShowCopied != nil {
+								act.ShowCopied("stash ref")
+							}
+							return true
+						}
+						if vm.HighlightedRef != "" {
+							name := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(vm.HighlightedRef, "refs/heads/"), "refs/remotes/"), "refs/tags/")
+							ctx.WriteClipboard(name)
+							if act.ShowCopied != nil {
+								act.ShowCopied("ref " + name)
+							}
+							return true
+						}
+					case key.Mods == 0 && (key.Key == ui.KeyUp || key.Key == ui.KeyDown):
+						var selectable []int
+						for i, r := range items {
+							if r.branch.FullRef != "" || r.tag.Name != "" || r.stash.Ref != "" {
+								selectable = append(selectable, i)
+							}
+						}
+						if len(selectable) == 0 {
+							return false
+						}
+						curPos := slices.IndexFunc(selectable, func(idx int) bool {
+							r := items[idx]
+							if r.stash.Ref != "" {
+								return vm.SelectedStash != nil && vm.SelectedStash.Ref == r.stash.Ref
+							}
+							return vm.SelectedStash == nil && vm.HighlightedRef == r.id
+						})
+						var nextPos int
+						if curPos < 0 {
+							if key.Key == ui.KeyUp {
+								nextPos = len(selectable) - 1
+							} else {
+								nextPos = 0
+							}
+						} else if key.Key == ui.KeyUp {
+							nextPos = max(0, curPos-1)
+						} else {
+							nextPos = min(len(selectable)-1, curPos+1)
+						}
+						target := items[selectable[nextPos]]
+						if target.stash.Ref != "" {
+							if act.SelectStash != nil {
+								act.SelectStash(target.stash)
+							}
+						} else if act.JumpToRef != nil {
+							hash := target.tag.HeadSHA
+							if target.branch.FullRef != "" {
+								hash = target.branch.HeadSHA
+							}
+							act.JumpToRef(target.id, hash)
+						}
+						if list != nil {
+							list.ScrollTo(selectable[nextPos], 0)
+						}
+						return true
+					}
+					return false
+				}).Children(func() {
+				list = ui.List(rows, func(row explorerEntry) string { return row.id }, func(row explorerEntry, _ ui.ListRow) {
+					if row.branch.FullRef != "" || row.tag.Name != "" {
+						explorerRef(palette, read, row, act, draggingRef, dragOverRef)
+						return
+					}
+					ui.Dynamic(func() {
+						p := palette()
+						switch {
+						case row.section:
+							explorerSection(p, row, read, act, func() {
+								next := maps.Clone(collapsed.Get())
+								next[row.id] = row.open
+								collapsed.Set(next)
+							})
+						case row.id == "show-tags":
+							explorerMoreTags(p, row, func() { showTags.Set(true) })
+						case row.stash.Ref != "":
+							explorerStash(p, read(), row.stash, act)
+						}
+					})
+				}).RowHeight(ui.Untrack(palette).ExplorerRowHeight).Overscan(8).Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0), s.Padding(0, 0, 6, 0))
+				ui.Watch(func() float32 { return palette().ExplorerRowHeight }, func(h, _ float32) { list.RowHeight(h) })
+				rememberListScroll(list, &splits.refsScroll, path)
+			})
 		})
 	})
 }

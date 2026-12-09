@@ -416,6 +416,8 @@ func (c *Controller) Snapshot() views.ViewModel {
 	}
 	vm.SelectedWorktree = copyPointer(vm.SelectedWorktree)
 	vm.Changes = slices.Clone(vm.Changes)
+	vm.SelectedChangeFiles = slices.Clone(vm.SelectedChangeFiles)
+	vm.SelectedChangeFolders = slices.Clone(vm.SelectedChangeFolders)
 	vm.DiscardConfirmPaths = slices.Clone(vm.DiscardConfirmPaths)
 	vm.CompareFiles = slices.Clone(vm.CompareFiles)
 	vm.Commits = slices.Clone(vm.Commits)
@@ -566,6 +568,8 @@ func (c *Controller) Actions() views.Actions {
 			c.change(func() { setInput(&c.vm.FileFilter, &c.vm.InputEdits.FileFilter, q, edit) })
 		},
 		SelectFile:           func(path string, staged bool) { c.selectFile(path, staged, false) },
+		SelectFolder:         c.selectFolder,
+		SetChangeSelection:   c.setChangeSelection,
 		ForceLoadDiff:        c.forceDiff,
 		SetTableDiffOptions:  c.setTableDiffOptions,
 		ToggleSideBySide:     c.toggleSideBySide,
@@ -574,6 +578,8 @@ func (c *Controller) Actions() views.Actions {
 		UpdateLayout:         c.updateLayout,
 		StageFile:            func(path string) { c.stage(&path, "", false) },
 		UnstageFile:          func(path string) { c.stage(&path, "", true) },
+		StageFiles:           func(paths []string) { c.stagePaths(paths, false) },
+		UnstageFiles:         func(paths []string) { c.stagePaths(paths, true) },
 		StageFolder:          func(dir string) { c.stageFolder(dir, false) },
 		UnstageFolder:        func(dir string) { c.stageFolder(dir, true) },
 		StageAll:             func() { c.stage(nil, "", false) },
@@ -581,6 +587,7 @@ func (c *Controller) Actions() views.Actions {
 		StageHunk:            c.stageHunk,
 		RequestDiscard:       c.requestDiscard,
 		RequestDiscardFolder: c.requestDiscardFolder,
+		RequestDiscardFiles:  c.requestDiscardPaths,
 		ConfirmDiscard:       c.confirmDiscard,
 		CancelDiscard:        func() { c.change(c.clearDiscardLocked) },
 		SetCommitMessage: func(msg string, edit ...uint64) {
@@ -1174,30 +1181,162 @@ func (c *Controller) selectFile(path string, staged, fromHistory bool) {
 			}
 			files = c.vm.CommitFiles
 		}
-		sameFile := c.vm.SelectedFilePath == path && c.vm.SelectedFileStaged == staged
+		sameFile := c.vm.SelectedFilePath == path && c.vm.SelectedFileStaged == staged && !c.vm.HasMultiChangeSelection() && c.vm.SelectedFolderPath == ""
 		if !hasFile(files, path, staged) || (sameFile && (c.vm.DiffLoading || c.vm.CurrentDiff != nil)) {
 			return false
 		}
 		c.resetTableOptionsLocked()
 		c.vm.SelectedFilePath, c.vm.SelectedFileStaged = path, staged
+		c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged = "", false
+		c.vm.SelectedChangeFiles, c.vm.SelectedChangeFolders, c.vm.SelectedChangeStaged = nil, nil, false
 		c.diffForced = false
 		c.loadDiffLocked()
 		return true
 	})
 }
 
+func (c *Controller) selectFolder(dir string, staged bool) {
+	dir = strings.TrimSuffix(dir, "/")
+	c.update(func() bool {
+		if c.vm.MiddleTab != views.TabChanges || c.vm.SelectedStash != nil || dir == "" || !c.vm.HasFolderChanges(dir, staged) {
+			return false
+		}
+		if c.vm.SelectedFolderPath == dir && c.vm.SelectedFolderStaged == staged && c.vm.SelectedFilePath == "" && !c.vm.HasMultiChangeSelection() {
+			return false
+		}
+		c.clearDiffLocked()
+		c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged = dir, staged
+		return true
+	})
+}
+
+func (c *Controller) setChangeSelection(files, folders []string, staged bool, leadFile string) {
+	c.update(func() bool {
+		if c.vm.MiddleTab != views.TabChanges || c.vm.SelectedStash != nil {
+			return false
+		}
+		validFiles, validFolders := c.filterChangeSelectionLocked(c.vm.Changes, files, folders, staged)
+		if len(validFiles) == 0 && len(validFolders) == 0 {
+			if !c.vm.HasChangeSelection() && c.vm.CurrentDiff == nil {
+				return false
+			}
+			c.clearDiffLocked()
+			return true
+		}
+		if len(validFiles) == 1 && len(validFolders) == 0 {
+			path := validFiles[0]
+			same := c.vm.SelectedFilePath == path && c.vm.SelectedFileStaged == staged && !c.vm.HasMultiChangeSelection() && c.vm.SelectedFolderPath == ""
+			if same && (c.vm.DiffLoading || c.vm.CurrentDiff != nil) {
+				return false
+			}
+			c.resetTableOptionsLocked()
+			c.vm.SelectedFilePath, c.vm.SelectedFileStaged = path, staged
+			c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged = "", false
+			c.vm.SelectedChangeFiles, c.vm.SelectedChangeFolders, c.vm.SelectedChangeStaged = nil, nil, false
+			c.diffForced = false
+			c.loadDiffLocked()
+			return true
+		}
+		if len(validFiles) == 0 && len(validFolders) == 1 {
+			dir := validFolders[0]
+			if c.vm.SelectedFolderPath == dir && c.vm.SelectedFolderStaged == staged && c.vm.SelectedFilePath == "" && !c.vm.HasMultiChangeSelection() {
+				return false
+			}
+			c.clearDiffLocked()
+			c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged = dir, staged
+			return true
+		}
+		if leadFile != "" && !slices.Contains(validFiles, leadFile) {
+			leadFile = ""
+		}
+		prevFile, prevStaged := c.vm.SelectedFilePath, c.vm.SelectedFileStaged
+		c.vm.SelectedChangeFiles, c.vm.SelectedChangeFolders, c.vm.SelectedChangeStaged = validFiles, validFolders, staged
+		c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged = "", false
+		if leadFile == "" {
+			c.diffRequest.stop()
+			c.vm.SelectedFilePath, c.vm.SelectedFileStaged = "", false
+			c.vm.CurrentDiff, c.vm.DiffLoading, c.vm.DiffEnhancing, c.diffForced = nil, false, false, false
+			c.resetTableOptionsLocked()
+		} else if leadFile != prevFile || staged != prevStaged || (c.vm.CurrentDiff == nil && !c.vm.DiffLoading) {
+			c.resetTableOptionsLocked()
+			c.vm.SelectedFilePath, c.vm.SelectedFileStaged = leadFile, staged
+			c.diffForced = false
+			c.loadDiffLocked()
+		}
+		return true
+	})
+}
+
+func (c *Controller) filterChangeSelectionLocked(changes []model.FileChange, files, folders []string, staged bool) (validFiles, validFolders []string) {
+	seenFiles := make(map[string]bool, len(files))
+	for _, p := range files {
+		if p != "" && !seenFiles[p] && slices.ContainsFunc(changes, func(f model.FileChange) bool {
+			return f.Path == p && f.Staged == staged && !c.vm.IsConflicted(f)
+		}) {
+			seenFiles[p] = true
+			validFiles = append(validFiles, p)
+		}
+	}
+	seenFolders := make(map[string]bool, len(folders))
+	for _, dir := range folders {
+		dir = strings.TrimSuffix(dir, "/")
+		if dir != "" && !seenFolders[dir] && c.vm.HasFolderChanges(dir, staged) {
+			seenFolders[dir] = true
+			validFolders = append(validFolders, dir)
+		}
+	}
+	return validFiles, validFolders
+}
+
 func (c *Controller) clearDiffLocked() {
 	c.diffRequest.stop()
 	c.vm.SelectedFilePath, c.vm.SelectedFileStaged = "", false
+	c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged = "", false
+	c.vm.SelectedChangeFiles, c.vm.SelectedChangeFolders, c.vm.SelectedChangeStaged = nil, nil, false
 	c.vm.CurrentDiff, c.vm.DiffLoading, c.vm.DiffEnhancing, c.diffForced = nil, false, false, false
 	c.resetTableOptionsLocked()
 }
 
 func (c *Controller) reloadDiffLocked(files []model.FileChange) {
+	if c.vm.MiddleTab == views.TabChanges && c.vm.SelectedStash == nil && c.vm.HasMultiChangeSelection() {
+		validFiles, validFolders := c.filterChangeSelectionLocked(files, c.vm.SelectedChangeFiles, c.vm.SelectedChangeFolders, c.vm.SelectedChangeStaged)
+		staged := c.vm.SelectedChangeStaged
+		lead := c.vm.SelectedFilePath
+		if len(validFiles) == 0 && len(validFolders) == 0 {
+			c.clearDiffLocked()
+			return
+		}
+		if len(validFiles) == 1 && len(validFolders) == 0 {
+			c.vm.SelectedChangeFiles, c.vm.SelectedChangeFolders, c.vm.SelectedChangeStaged = nil, nil, false
+			c.vm.SelectedFilePath, c.vm.SelectedFileStaged = validFiles[0], staged
+			c.loadDiffLocked()
+			return
+		}
+		if len(validFiles) == 0 && len(validFolders) == 1 {
+			c.clearDiffLocked()
+			c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged = validFolders[0], staged
+			return
+		}
+		c.vm.SelectedChangeFiles, c.vm.SelectedChangeFolders = validFiles, validFolders
+		if lead != "" && slices.Contains(validFiles, lead) {
+			c.vm.SelectedFilePath, c.vm.SelectedFileStaged = lead, staged
+			c.loadDiffLocked()
+		} else {
+			c.diffRequest.stop()
+			c.vm.SelectedFilePath, c.vm.SelectedFileStaged = "", false
+			c.vm.CurrentDiff, c.vm.DiffLoading, c.vm.DiffEnhancing, c.diffForced = nil, false, false, false
+			c.resetTableOptionsLocked()
+		}
+		return
+	}
 	if hasFile(files, c.vm.SelectedFilePath, c.vm.SelectedFileStaged) {
 		c.loadDiffLocked()
-	} else {
-		c.clearDiffLocked()
+		return
+	}
+	folder, staged := c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged
+	c.clearDiffLocked()
+	if c.vm.MiddleTab == views.TabChanges && c.vm.SelectedStash == nil && c.vm.HasFolderChanges(folder, staged) {
+		c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged = folder, staged
 	}
 }
 
@@ -1541,6 +1680,40 @@ func (c *Controller) stageFolder(dir string, unstage bool) {
 	}
 }
 
+func (c *Controller) stagePaths(paths []string, unstage bool) {
+	if len(paths) == 0 {
+		return
+	}
+	c.update(func() bool {
+		if !c.canWriteLocked() || c.vm.MiddleTab != views.TabChanges || c.vm.SelectedStash != nil {
+			return false
+		}
+		wanted := make(map[string]bool, len(paths))
+		for _, p := range paths {
+			wanted[p] = true
+		}
+		var matched []string
+		for _, file := range c.vm.Changes {
+			if file.Staged != unstage || c.vm.IsConflicted(file) || !wanted[file.Path] {
+				continue
+			}
+			matched = append(matched, file.Path)
+			if file.Status == "R" && file.OldPath != "" {
+				matched = append(matched, file.OldPath)
+			}
+		}
+		if len(matched) == 0 {
+			return false
+		}
+		target, service, message := c.vm.SelectedWorktreePath, c.services.Load().diff.StageFiles, "Staging files…"
+		if unstage {
+			service, message = c.services.Load().diff.UnstageFiles, "Unstaging files…"
+		}
+		c.writeLocked(target, message, func(ctx context.Context) error { return service(ctx, target, matched) }, nil)
+		return true
+	})
+}
+
 func (c *Controller) stage(path *string, dir string, unstage bool) {
 	c.update(func() bool {
 		if !c.canWriteLocked() || c.vm.MiddleTab != views.TabChanges || c.vm.SelectedStash != nil {
@@ -1602,6 +1775,40 @@ func (c *Controller) requestDiscard(path string) {
 
 func (c *Controller) requestDiscardFolder(dir string) {
 	c.requestDiscardMatching("", dir)
+}
+
+func (c *Controller) requestDiscardPaths(paths []string, label string) {
+	if len(paths) == 0 {
+		return
+	}
+	c.update(func() bool {
+		if !c.canDiscardLocked() {
+			return false
+		}
+		wanted := make(map[string]bool, len(paths))
+		for _, p := range paths {
+			wanted[p] = true
+		}
+		var matched []string
+		for _, file := range c.vm.Changes {
+			if file.Staged || c.vm.IsConflicted(file) || !wanted[file.Path] {
+				continue
+			}
+			matched = append(matched, file.Path)
+		}
+		if len(matched) == 0 {
+			return false
+		}
+		if len(matched) == 1 && label == "" {
+			c.vm.DiscardConfirmPaths, c.vm.DiscardConfirmLabel = matched, ""
+			return true
+		}
+		if label == "" {
+			label = "Selected Files"
+		}
+		c.vm.DiscardConfirmPaths, c.vm.DiscardConfirmLabel = matched, label
+		return true
+	})
 }
 
 func (c *Controller) canDiscardLocked() bool {

@@ -165,59 +165,463 @@ func fileFilterBar(read func() *ViewModel, palette func() theme.Palette, act Act
 	return results.Get
 }
 
-func fileTreeList(read func() *ViewModel, palette func() theme.Palette, act Actions, collapsed *ui.Signal[map[string]bool], hasFiles func() bool, groups func(*ViewModel) []fileGroup, empty func()) {
+type fileTreeHandle struct {
+	focusWithin func() bool
+	selectAll   func()
+}
+
+type fileTreeNav struct {
+	rows        func() []fileTreeEntry
+	anchorKey   string
+	cursorKey   string
+	editable    bool
+	staged      bool
+	toggleDir   func(entry fileTreeEntry)
+	selectRow   func(entry fileTreeEntry, mods ui.Modifiers)
+	ensureRow   func(entry fileTreeEntry)
+	selectAll   func()
+	copyPaths   func() bool
+}
+
+func fileTreeList(read func() *ViewModel, palette func() theme.Palette, act Actions, collapsed *ui.Signal[map[string]bool], hasFiles func() bool, groups func(*ViewModel) []fileGroup, empty func()) fileTreeHandle {
 	width := ui.NewSignal(float32(0))
-	ui.DynamicOn(hasFiles, func(hasFiles bool) {
-		if !hasFiles {
-			ui.Dynamic(empty)
+	ctx := ui.Current()
+	rowsMemo := ui.NewMemoFunc(func() []fileTreeEntry {
+		vm, folders := read(), collapsed.Get()
+		var rows []fileTreeEntry
+		for _, group := range groups(vm) {
+			rows = append(rows, fileTreeRows(group, vm.FileTreeMode, folders)...)
+		}
+		return rows
+	}, slices.Equal)
+	var scrollTo func(int)
+	toggleDir := func(entry fileTreeEntry) {
+		next := maps.Clone(collapsed.Get())
+		next[entry.key] = !entry.collapsed
+		collapsed.Set(next)
+	}
+	nav := &fileTreeNav{
+		rows:      rowsMemo.Get,
+		toggleDir: toggleDir,
+	}
+	updateMeta := func(rows []fileTreeEntry) (editable, staged bool) {
+		for _, r := range rows {
+			if r.editable {
+				return true, r.staged || r.file.Staged
+			}
+		}
+		return false, false
+	}
+	rowSelected := func(vm *ViewModel, r fileTreeEntry) bool {
+		if r.section {
+			return false
+		}
+		if r.directory != "" {
+			return r.editable && vm.IsChangeFolderSelected(r.directory, r.staged)
+		}
+		if r.editable {
+			return vm.IsChangeFileSelected(r.file.Path, r.file.Staged)
+		}
+		return r.file.Path == vm.SelectedFilePath
+	}
+	isSelectableRow := func(r fileTreeEntry, editableList bool) bool {
+		if r.section {
+			return false
+		}
+		if editableList {
+			return r.editable
+		}
+		return r.directory == ""
+	}
+	currentSelectionSets := func(vm *ViewModel, staged bool) (files, folders []string) {
+		if vm.HasMultiChangeSelection() {
+			if vm.SelectedChangeStaged != staged {
+				return nil, nil
+			}
+			return slices.Clone(vm.SelectedChangeFiles), slices.Clone(vm.SelectedChangeFolders)
+		}
+		if vm.FileTreeMode && vm.SelectedFolderPath != "" && vm.SelectedFolderStaged == staged {
+			return nil, []string{vm.SelectedFolderPath}
+		}
+		if vm.SelectedFilePath != "" && vm.SelectedFileStaged == staged {
+			return []string{vm.SelectedFilePath}, nil
+		}
+		return nil, nil
+	}
+	nav.selectRow = func(entry fileTreeEntry, mods ui.Modifiers) {
+		if entry.section {
 			return
 		}
-		list := ui.List(func() []fileTreeEntry {
-			vm, folders := read(), collapsed.Get()
-			var rows []fileTreeEntry
-			for _, group := range groups(vm) {
-				rows = append(rows, fileTreeRows(group, vm.FileTreeMode, folders)...)
+		if !entry.editable {
+			nav.anchorKey, nav.cursorKey = entry.key, entry.key
+			if entry.directory == "" && act.SelectFile != nil {
+				act.SelectFile(entry.file.Path, entry.file.Staged)
 			}
-			return rows
-		}, func(entry fileTreeEntry) string { return entry.key }, func(entry fileTreeEntry, _ ui.ListRow) {
-			if !entry.section && entry.directory == "" {
-				fileChangeRow(palette, read, entry, width.Get, act)
+			return
+		}
+		staged := entry.staged
+		if entry.directory == "" {
+			staged = entry.file.Staged
+		}
+		vm := read()
+		if mods&ui.Cmd != 0 && act.SetChangeSelection != nil {
+			files, folders := currentSelectionSets(vm, staged)
+			lead := vm.SelectedFilePath
+			if entry.directory != "" {
+				if idx := slices.Index(folders, entry.directory); idx >= 0 {
+					folders = slices.Delete(folders, idx, idx+1)
+				} else {
+					folders = append(folders, entry.directory)
+				}
+			} else {
+				if idx := slices.Index(files, entry.file.Path); idx >= 0 {
+					files = slices.Delete(files, idx, idx+1)
+					if lead == entry.file.Path {
+						lead = ""
+					}
+				} else {
+					files = append(files, entry.file.Path)
+					lead = entry.file.Path
+				}
+			}
+			if lead != "" && !slices.Contains(files, lead) {
+				lead = ""
+			}
+			if lead == "" && len(files) > 0 {
+				lead = files[len(files)-1]
+			}
+			nav.anchorKey, nav.cursorKey = entry.key, entry.key
+			act.SetChangeSelection(files, folders, staged, lead)
+			return
+		}
+		if mods&ui.Shift != 0 && act.SetChangeSelection != nil {
+			rows := rowsMemo.Get()
+			targetIdx := slices.IndexFunc(rows, func(r fileTreeEntry) bool { return r.key == entry.key })
+			anchorIdx := -1
+			if nav.anchorKey != "" {
+				anchorIdx = slices.IndexFunc(rows, func(r fileTreeEntry) bool { return r.key == nav.anchorKey && r.editable })
+			}
+			if anchorIdx < 0 {
+				anchorIdx = slices.IndexFunc(rows, func(r fileTreeEntry) bool { return r.editable && rowSelected(vm, r) })
+			}
+			if targetIdx >= 0 && anchorIdx >= 0 {
+				lo, hi := min(anchorIdx, targetIdx), max(anchorIdx, targetIdx)
+				var files, folders []string
+				lead := ""
+				for _, r := range rows[lo : hi+1] {
+					if !r.editable {
+						continue
+					}
+					if r.directory != "" {
+						folders = append(folders, r.directory)
+					} else {
+						files = append(files, r.file.Path)
+					}
+				}
+				if entry.directory == "" {
+					lead = entry.file.Path
+				} else if len(files) > 0 {
+					lead = files[len(files)-1]
+				}
+				nav.cursorKey = entry.key
+				if nav.anchorKey == "" {
+					nav.anchorKey = rows[anchorIdx].key
+				}
+				act.SetChangeSelection(files, folders, staged, lead)
 				return
 			}
-			ui.Dynamic(func() {
-				p := palette()
-				toggleOpen := func() {
-					next := maps.Clone(collapsed.Get())
-					next[entry.key] = !entry.collapsed
-					collapsed.Set(next)
+		}
+		nav.anchorKey, nav.cursorKey = entry.key, entry.key
+		if entry.directory != "" {
+			if act.SelectFolder != nil {
+				act.SelectFolder(entry.directory, staged)
+			}
+		} else if act.SelectFile != nil {
+			act.SelectFile(entry.file.Path, staged)
+		}
+	}
+	nav.ensureRow = func(entry fileTreeEntry) {
+		if !entry.editable || entry.section {
+			return
+		}
+		vm := read()
+		if rowSelected(vm, entry) {
+			return
+		}
+		nav.selectRow(entry, 0)
+	}
+	nav.selectAll = func() {
+		if act.SetChangeSelection == nil {
+			return
+		}
+		rows := rowsMemo.Get()
+		editable, staged := updateMeta(rows)
+		if !editable {
+			return
+		}
+		var files, folders []string
+		for _, r := range rows {
+			if !r.editable {
+				continue
+			}
+			if r.directory != "" {
+				folders = append(folders, r.directory)
+			} else {
+				files = append(files, r.file.Path)
+			}
+		}
+		if len(files) == 0 && len(folders) == 0 {
+			return
+		}
+		lead := ""
+		if len(files) > 0 {
+			lead = files[0]
+		}
+		for _, r := range rows {
+			if r.editable {
+				nav.anchorKey = r.key
+				break
+			}
+		}
+		for i := len(rows) - 1; i >= 0; i-- {
+			if rows[i].editable {
+				nav.cursorKey = rows[i].key
+				break
+			}
+		}
+		act.SetChangeSelection(files, folders, staged, lead)
+	}
+	nav.copyPaths = func() bool {
+		vm := read()
+		rows := rowsMemo.Get()
+		editable, _ := updateMeta(rows)
+		if editable {
+			paths, _, _ := vm.ResolveSelectedChangeFiles()
+			if len(paths) == 0 {
+				return false
+			}
+			label := "relative path"
+			if len(paths) > 1 {
+				label = fmt.Sprintf("%d relative paths", len(paths))
+			}
+			ctx.WriteClipboard(strings.Join(paths, "\n"))
+			if act.ShowCopied != nil {
+				act.ShowCopied(label)
+			}
+			return true
+		}
+		if vm.SelectedFilePath != "" {
+			ctx.WriteClipboard(vm.SelectedFilePath)
+			if act.ShowCopied != nil {
+				act.ShowCopied("relative path")
+			}
+			return true
+		}
+		return false
+	}
+
+	var container ui.Element
+	container = ui.Column().Focusable().FocusRing(false).
+		Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).
+		OnKey(func(key ui.KeyEvent) bool {
+			if ctx.FocusTakesText() {
+				return false
+			}
+			vm := read()
+			if workspaceModalOpen(vm) {
+				return false
+			}
+			rows := rowsMemo.Get()
+			editable, _ := updateMeta(rows)
+			switch {
+			case key.Mods == ui.Cmd && key.Key == ui.KeyA && editable:
+				nav.selectAll()
+				return true
+			case key.Mods == ui.Cmd && key.Key == ui.KeyC:
+				return nav.copyPaths()
+			case key.Mods == 0 && key.Key == ui.KeySpace && editable && container.Focused():
+				return stageSelectedChanges(vm, act)
+			case (key.Key == ui.KeyUp || key.Key == ui.KeyDown) && (key.Mods == 0 || (key.Mods == ui.Shift && editable)):
+				var selectable []int
+				for i, r := range rows {
+					if isSelectableRow(r, editable) {
+						selectable = append(selectable, i)
+					}
 				}
-				if entry.section {
-					SectionHeader(p, entry.label, -1, !entry.collapsed, toggleOpen, func() {
-						Badge(p, fmt.Sprint(entry.count), p.Removed, p.RemovedBg)
-					})
+				if len(selectable) == 0 {
+					return false
+				}
+				curPos := -1
+				if nav.cursorKey != "" {
+					curPos = slices.IndexFunc(selectable, func(idx int) bool { return rows[idx].key == nav.cursorKey })
+				}
+				if curPos < 0 {
+					curPos = slices.IndexFunc(selectable, func(idx int) bool { return rowSelected(vm, rows[idx]) })
+				}
+				var nextPos int
+				if curPos < 0 {
+					if key.Key == ui.KeyUp {
+						nextPos = len(selectable) - 1
+					} else {
+						nextPos = 0
+					}
+				} else if key.Key == ui.KeyUp {
+					nextPos = max(0, curPos-1)
 				} else {
-					fileFolderRow(p, entry, toggleOpen, read, act)
+					nextPos = min(len(selectable)-1, curPos+1)
 				}
-			})
-		}).EstimatedRowHeight(ui.Untrack(palette).FileRowHeight).Overscan(8).OnWidth(func(w float32) { width.Set(w) }).
-			Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(4, 0, 8, 0))
-		ui.Watch(func() float32 { return palette().FileRowHeight }, func(h, _ float32) { list.EstimatedRowHeight(h) })
+				targetIdx := selectable[nextPos]
+				container.Focus()
+				nav.selectRow(rows[targetIdx], key.Mods)
+				if scrollTo != nil {
+					scrollTo(targetIdx)
+				}
+				return true
+			case (key.Key == ui.KeyLeft || key.Key == ui.KeyRight) && key.Mods == 0 && vm.FileTreeMode && editable:
+				curIdx := -1
+				if nav.cursorKey != "" {
+					curIdx = slices.IndexFunc(rows, func(r fileTreeEntry) bool { return r.key == nav.cursorKey })
+				}
+				if curIdx < 0 {
+					curIdx = slices.IndexFunc(rows, func(r fileTreeEntry) bool { return rowSelected(vm, r) })
+				}
+				if curIdx < 0 {
+					return false
+				}
+				cur := rows[curIdx]
+				if key.Key == ui.KeyLeft {
+					if cur.directory != "" && !cur.collapsed {
+						container.Focus()
+						toggleDir(cur)
+						return true
+					}
+					if cur.depth > 0 {
+						for i := curIdx - 1; i >= 0; i-- {
+							if rows[i].directory != "" && rows[i].editable && rows[i].depth == cur.depth-1 {
+								container.Focus()
+								nav.selectRow(rows[i], 0)
+								if scrollTo != nil {
+									scrollTo(i)
+								}
+								return true
+							}
+						}
+					}
+					return true
+				}
+				if cur.directory != "" {
+					if cur.collapsed {
+						container.Focus()
+						toggleDir(cur)
+						return true
+					}
+					if curIdx+1 < len(rows) && rows[curIdx+1].editable && rows[curIdx+1].depth == cur.depth+1 {
+						container.Focus()
+						nav.selectRow(rows[curIdx+1], 0)
+						if scrollTo != nil {
+							scrollTo(curIdx + 1)
+						}
+					}
+					return true
+				}
+			}
+			return false
+		})
+	container.Children(func() {
+		ui.DynamicOn(hasFiles, func(hasFiles bool) {
+			if !hasFiles {
+				scrollTo = nil
+				ui.Dynamic(empty)
+				return
+			}
+			list := ui.List(rowsMemo.Get, func(entry fileTreeEntry) string { return entry.key }, func(entry fileTreeEntry, _ ui.ListRow) {
+				if !entry.section && entry.directory == "" {
+					fileChangeRow(palette, read, entry, width.Get, act, nav)
+					return
+				}
+				ui.Dynamic(func() {
+					p := palette()
+					toggleOpen := func() { toggleDir(entry) }
+					if entry.section {
+						SectionHeader(p, entry.label, -1, !entry.collapsed, toggleOpen, func() {
+							Badge(p, fmt.Sprint(entry.count), p.Removed, p.RemovedBg)
+						})
+					} else {
+						fileFolderRow(p, entry, toggleOpen, read, act, nav)
+					}
+				})
+			}).EstimatedRowHeight(ui.Untrack(palette).FileRowHeight).Overscan(8).OnWidth(func(w float32) { width.Set(w) }).
+				Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(4, 0, 8, 0))
+			scrollTo = func(i int) { list.ScrollTo(i, 0) }
+			ui.Watch(func() float32 { return palette().FileRowHeight }, func(h, _ float32) { list.EstimatedRowHeight(h) })
+		})
 	})
+	return fileTreeHandle{
+		focusWithin: container.FocusWithin,
+		selectAll:   nav.selectAll,
+	}
 }
 
 func folderIndent(depth int) float32 {
 	return 8 + float32(min(depth, 7))*theme.FileTreeIndentStep
 }
 
-func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read func() *ViewModel, act Actions) {
+func batchChangeContextMenu(m *ui.Menu, vm *ViewModel, act Actions, copyPaths func() bool) bool {
+	if !vm.HasMultiChangeSelection() {
+		return false
+	}
+	paths, staged, label := vm.ResolveSelectedChangeFiles()
+	if len(paths) <= 1 {
+		return false
+	}
+	blocked := actionsBlocked(vm)
+	if staged {
+		m.Item(fmt.Sprintf("Unstage %d Files", len(paths))).Disabled(blocked || act.UnstageFiles == nil).
+			OnClick(func() { act.UnstageFiles(paths) })
+	} else {
+		m.Item(fmt.Sprintf("Stage %d Files", len(paths))).Disabled(blocked || act.StageFiles == nil).
+			OnClick(func() { act.StageFiles(paths) })
+		m.Item(fmt.Sprintf("Discard %d Files…", len(paths))).Danger().Disabled(blocked || act.RequestDiscardFiles == nil).
+			OnClick(func() { act.RequestDiscardFiles(paths, label) })
+	}
+	m.Separator()
+	m.Item("Copy Relative Paths").OnClick(func() {
+		if copyPaths != nil {
+			copyPaths()
+		}
+	})
+	return true
+}
+
+func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read func() *ViewModel, act Actions, navs ...*fileTreeNav) {
+	var nav *fileTreeNav
+	if len(navs) > 0 {
+		nav = navs[0]
+	}
 	dir := entry.directory
 	label := "Collapse folder " + dir
 	if entry.collapsed {
 		label = "Expand folder " + dir
 	}
+	selected := func() bool {
+		if !entry.editable {
+			return false
+		}
+		return read().IsChangeFolderSelected(dir, entry.staged)
+	}
 	reveal := ui.NewSignal(false)
+	background := func() s.Color {
+		if selected() {
+			return p.FileSelectedBg
+		}
+		if reveal.Get() {
+			return p.BgHover
+		}
+		return s.Transparent
+	}
+	ctx := ui.Current()
 	row := ui.Row().Style(s.Height(p.ExplorerRowHeight), s.Margin(0, 4), s.Padding(0, 8, 0, folderIndent(entry.depth)),
-		s.Radius(5), s.Align(s.Center), s.Gap(5), s.Hover(s.Background(p.BgHover))).
+		s.Radius(5), s.Align(s.Center), s.Gap(5), s.Background(background)).
 		OnHover(func(in bool) { reveal.Set(in) })
 	menuLabel, symbol, tip, stage := "Stage Folder", "+", "Stage folder "+dir, act.StageFolder
 	if entry.staged {
@@ -226,6 +630,13 @@ func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read fun
 	blocked := func() bool { return actionsBlocked(read()) }
 	if entry.editable {
 		row.ContextMenu(func(m *ui.Menu) {
+			vm := read()
+			if nav != nil {
+				if vm.IsChangeFolderSelected(dir, entry.staged) && batchChangeContextMenu(m, vm, act, nav.copyPaths) {
+					return
+				}
+				nav.ensureRow(entry)
+			}
 			m.Item(menuLabel).Disabled(blocked() || stage == nil).OnClick(func() { stage(dir) })
 			if !entry.staged {
 				m.Item("Discard Changes in Folder…").Danger().Disabled(blocked() || act.RequestDiscardFolder == nil).
@@ -234,20 +645,47 @@ func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read fun
 		})
 	}
 	row.Children(func() {
-		ui.ButtonBase().Label(label).Expanded(!entry.collapsed).Tooltip(dir).OnClick(toggle).
-			Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer)).
-			Children(func() {
-				vecChevron(!entry.collapsed, p.TextMuted)
-				vecRepoFolder(p.TextMuted)
-				ui.Text(entry.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
-					s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
-				if entry.collapsed {
-					telemetryNum(p, fmt.Sprint(entry.count), p.TextMuted)
-				}
-			})
 		if entry.editable {
+			ui.ButtonBase().Label(label).Expanded(!entry.collapsed).Tooltip(label).OnClick(toggle).
+				Style(s.Width(16), s.Height(16), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center),
+					s.Radius(theme.RadiusSm), s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgControl))).
+				Children(func() {
+					vecChevron(!entry.collapsed, p.TextMuted)
+				})
+			activated := false
+			ui.ButtonBase().Label("Folder "+dir).AccessSelected(selected).Tooltip(dir).OnPointer(func(ev ui.PointerEvent) {
+				if ev.Kind == ui.PointerPress {
+					activated = !blocked() && doubleClick(ev)
+					if activated && stage != nil {
+						stage(dir)
+					}
+				}
+			}).OnClick(func() {
+				if activated {
+					activated = false
+					return
+				}
+				if nav != nil {
+					nav.selectRow(entry, ctx.Modifiers())
+				} else if act.SelectFolder != nil {
+					act.SelectFolder(dir, entry.staged)
+				}
+			}).OnKey(func(key ui.KeyEvent) bool {
+				if key.Mods == 0 && key.Key == ui.KeySpace && !ctx.FocusTakesText() {
+					return stageSelectedChanges(read(), act)
+				}
+				return false
+			}).Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer)).
+				Children(func() {
+					vecRepoFolder(p.TextMuted)
+					ui.Text(entry.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
+						s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+					if entry.collapsed {
+						telemetryNum(p, fmt.Sprint(entry.count), p.TextMuted)
+					}
+				})
 			show := func() float32 {
-				if reveal.Get() {
+				if selected() || reveal.Get() {
 					return 1
 				}
 				return 0
@@ -260,15 +698,34 @@ func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read fun
 				MiniAction(p, "", "Discard folder "+dir, true, func() { act.RequestDiscardFolder(dir) }, vecClose).Disabled(blocked).
 					Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)))
 			}
+			return
 		}
+		ui.ButtonBase().Label(label).Expanded(!entry.collapsed).Tooltip(dir).OnClick(toggle).
+			Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer)).
+			Children(func() {
+				vecChevron(!entry.collapsed, p.TextMuted)
+				vecRepoFolder(p.TextMuted)
+				ui.Text(entry.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
+					s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+				if entry.collapsed {
+					telemetryNum(p, fmt.Sprint(entry.count), p.TextMuted)
+				}
+			})
 	})
 }
 
-func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry fileTreeEntry, width func() float32, act Actions) {
+func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry fileTreeEntry, width func() float32, act Actions, navs ...*fileTreeNav) {
+	var nav *fileTreeNav
+	if len(navs) > 0 {
+		nav = navs[0]
+	}
 	f := entry.file
 	selected := func() bool {
 		vm := read()
-		return f.Path == vm.SelectedFilePath && (!entry.editable || vm.SelectedFileStaged == f.Staged)
+		if entry.editable {
+			return vm.IsChangeFileSelected(f.Path, f.Staged)
+		}
+		return f.Path == vm.SelectedFilePath
 	}
 	background := func(hover bool) s.Color {
 		p := palette()
@@ -287,6 +744,7 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 		return 8
 	}
 	tip := filePathLabel(f.OldPath, f.Path)
+	ctx := ui.Current()
 	reveal := ui.NewSignal(false)
 	row := ui.Row().Style(s.Height(func() s.Length { return s.Px(palette().FileRowHeight) }), s.Margin(0, 4), s.Padding(func() s.Edges { return s.Pad(0, 8, 0, pad()) }), s.Gap(5),
 		s.Align(s.Center), s.Radius(5), s.Background(func() s.Color { return background(reveal.Get()) })).
@@ -296,6 +754,12 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 		vm := read()
 		blocked := actionsBlocked(vm)
 		if entry.editable {
+			if nav != nil {
+				if vm.IsChangeFileSelected(f.Path, f.Staged) && batchChangeContextMenu(m, vm, act, nav.copyPaths) {
+					return
+				}
+				nav.ensureRow(entry)
+			}
 			if f.Staged {
 				m.Item("Unstage").Disabled(blocked || act.UnstageFile == nil).OnClick(func() { act.UnstageFile(f.Path) })
 			} else {
@@ -318,7 +782,7 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 	})
 	row.Children(func() {
 		activated := false
-		ui.ButtonBase().AccessSelected(selected).Tooltip(tip).OnPointer(func(ev ui.PointerEvent) {
+		btn := ui.ButtonBase().AccessSelected(selected).Tooltip(tip).OnPointer(func(ev ui.PointerEvent) {
 			if ev.Kind == ui.PointerPress {
 				activated = entry.editable && !actionsBlocked(read()) && doubleClick(ev)
 				if activated {
@@ -336,10 +800,21 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 				activated = false
 				return
 			}
-			if act.SelectFile != nil {
+			if nav != nil {
+				nav.selectRow(entry, ctx.Modifiers())
+			} else if act.SelectFile != nil {
 				act.SelectFile(f.Path, f.Staged)
 			}
-		}).Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer)).
+		})
+		if entry.editable {
+			btn = btn.OnKey(func(key ui.KeyEvent) bool {
+				if key.Mods == 0 && key.Key == ui.KeySpace && !ctx.FocusTakesText() {
+					return stageSelectedChanges(read(), act)
+				}
+				return false
+			})
+		}
+		btn.Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer)).
 			Children(func() {
 				ui.Dynamic(func() {
 					p := palette()

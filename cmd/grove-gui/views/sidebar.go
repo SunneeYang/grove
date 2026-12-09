@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/core/model"
@@ -126,36 +127,126 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 					ui.Dynamic(func() { sidebarEmpty(palette(), *read(), act) })
 					return
 				}
-				list := ui.List(nodes, func(n sidebarNode) string { return n.key }, func(n sidebarNode, _ ui.ListRow) {
-					switch n.kind {
-					case sidebarRepo:
-						sidebarRepoRow(palette, read, n.repo, act, width)
-						return
-					case sidebarGroup:
-						sidebarGroupRow(palette, read, n.group, n.firstGroup, act, draggingGroup, dragOverGroup)
-						return
-					}
-					type rowState struct {
-						palette                        theme.Palette
-						repoSelected, worktreeSelected bool
-					}
-					ui.DynamicOn(func() rowState {
-						vm := read()
-						repoSelected := vm.SelectedRepoPath == n.repo.Path
-						return rowState{palette(), repoSelected, repoSelected && vm.SelectedWorktreePath == n.worktree.Path}
-					}, func(key rowState) {
-						vm, p := *ui.Untrack(read), key.palette
-						switch n.kind {
-						case sidebarWorktree:
-							sidebarWorktreeRow(p, vm, n.repo, n.worktree, n.isLastWT, act)
-						case sidebarAddWorktree:
-							sidebarAddWorktreeRow(p, vm, n.repo, act)
+				ctx := ui.Current()
+				var list *ui.ListElement[sidebarNode, string]
+				var container ui.Element
+				container = ui.Column().Focusable().FocusRing(false).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).
+					OnKey(func(key ui.KeyEvent) bool {
+						if ctx.FocusTakesText() {
+							return false
 						}
+						vm := read()
+						if workspaceModalOpen(vm) {
+							return false
+						}
+						items := nodes.Get()
+						var selectable []int
+						for i, n := range items {
+							if n.kind == sidebarRepo || n.kind == sidebarWorktree {
+								selectable = append(selectable, i)
+							}
+						}
+						if len(selectable) == 0 {
+							return false
+						}
+						curPos := slices.IndexFunc(selectable, func(idx int) bool {
+							n := items[idx]
+							if n.kind == sidebarWorktree {
+								return vm.SelectedRepoPath == n.repo.Path && vm.SelectedWorktreePath == n.worktree.Path
+							}
+							if vm.SelectedRepoPath != n.repo.Path {
+								return false
+							}
+							if vm.ExpandedRepos[n.repo.Path] {
+								return !slices.ContainsFunc(n.repo.Worktrees, func(wt model.WorktreeInfo) bool { return wt.Path == vm.SelectedWorktreePath })
+							}
+							return true
+						})
+						switch {
+						case key.Mods == 0 && (key.Key == ui.KeyUp || key.Key == ui.KeyDown):
+							var nextPos int
+							if curPos < 0 {
+								if key.Key == ui.KeyUp {
+									nextPos = len(selectable) - 1
+								} else {
+									nextPos = 0
+								}
+							} else if key.Key == ui.KeyUp {
+								nextPos = max(0, curPos-1)
+							} else {
+								nextPos = min(len(selectable)-1, curPos+1)
+							}
+							target := items[selectable[nextPos]]
+							container.Focus()
+							if target.kind == sidebarWorktree {
+								if act.SelectWorktree != nil {
+									act.SelectWorktree(target.repo.Path, target.worktree.Path)
+								}
+							} else if act.SelectRepo != nil {
+								act.SelectRepo(target.repo.Path)
+							}
+							if list != nil {
+								list.ScrollTo(selectable[nextPos], 0)
+							}
+							return true
+						case key.Mods == 0 && (key.Key == ui.KeyLeft || key.Key == ui.KeyRight) && curPos >= 0:
+							cur := items[selectable[curPos]]
+							if cur.kind == sidebarRepo && len(cur.repo.Worktrees) > 1 && act.ToggleRepoExpand != nil {
+								expanded := vm.ExpandedRepos[cur.repo.Path]
+								if key.Key == ui.KeyRight && !expanded {
+									container.Focus()
+									act.ToggleRepoExpand(cur.repo.Path)
+									return true
+								}
+								if key.Key == ui.KeyLeft && expanded {
+									container.Focus()
+									act.ToggleRepoExpand(cur.repo.Path)
+									return true
+								}
+							}
+							if cur.kind == sidebarWorktree && key.Key == ui.KeyLeft && act.SelectRepo != nil {
+								container.Focus()
+								act.SelectRepo(cur.repo.Path)
+								if act.ToggleRepoExpand != nil && vm.ExpandedRepos[cur.repo.Path] {
+									act.ToggleRepoExpand(cur.repo.Path)
+								}
+								return true
+							}
+						}
+						return false
 					})
-				}).EstimatedRowHeight(ui.Untrack(palette).RepoRowHeight).Overscan(12).
-					Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(4, 0, 8, 0))
-				ui.Watch(func() float32 { return palette().RepoRowHeight }, func(h, _ float32) { list.EstimatedRowHeight(h) })
-				rememberListScroll(list, &splits.workspaceScroll, ui.Untrack(read).SearchQuery)
+				container.Children(func() {
+					list = ui.List(nodes, func(n sidebarNode) string { return n.key }, func(n sidebarNode, _ ui.ListRow) {
+						switch n.kind {
+						case sidebarRepo:
+							sidebarRepoRow(palette, read, n.repo, act, width)
+							return
+						case sidebarGroup:
+							sidebarGroupRow(palette, read, n.group, n.firstGroup, act, draggingGroup, dragOverGroup)
+							return
+						}
+						type rowState struct {
+							palette                        theme.Palette
+							repoSelected, worktreeSelected bool
+						}
+						ui.DynamicOn(func() rowState {
+							vm := read()
+							repoSelected := vm.SelectedRepoPath == n.repo.Path
+							return rowState{palette(), repoSelected, repoSelected && vm.SelectedWorktreePath == n.worktree.Path}
+						}, func(key rowState) {
+							vm, p := *ui.Untrack(read), key.palette
+							switch n.kind {
+							case sidebarWorktree:
+								sidebarWorktreeRow(p, vm, n.repo, n.worktree, n.isLastWT, act)
+							case sidebarAddWorktree:
+								sidebarAddWorktreeRow(p, vm, n.repo, act)
+							}
+						})
+					}).EstimatedRowHeight(ui.Untrack(palette).RepoRowHeight).Overscan(12).
+						Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(4, 0, 8, 0))
+					ui.Watch(func() float32 { return palette().RepoRowHeight }, func(h, _ float32) { list.EstimatedRowHeight(h) })
+					rememberListScroll(list, &splits.workspaceScroll, ui.Untrack(read).SearchQuery)
+				})
 			})
 		})
 }

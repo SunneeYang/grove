@@ -166,6 +166,10 @@ func (c *Controller) toggleFileTreeMode() {
 	c.change(func() {
 		uiConfig := c.vm.Config.UI
 		uiConfig.FileTreeMode = !uiConfig.FileTreeMode
+		if !uiConfig.FileTreeMode {
+			c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged = "", false
+			c.vm.SelectedChangeFolders = nil
+		}
 		c.changeUILocked(uiConfig)
 	})
 }

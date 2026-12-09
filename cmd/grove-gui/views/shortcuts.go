@@ -603,22 +603,10 @@ func workspaceCommands(splits *SplitState, read func() *ViewModel, act Actions, 
 			}
 		}),
 		cmd(CmdStageToggleFile, func() {
-			vm := read()
-			if !localChangesOpen(vm) || focusTakesText() || vm.SelectedFilePath == "" {
+			if focusTakesText() {
 				return
 			}
-			for _, f := range vm.Changes {
-				if f.Path == vm.SelectedFilePath && f.Staged == vm.SelectedFileStaged && !vm.IsConflicted(f) {
-					if f.Staged {
-						if act.UnstageFile != nil {
-							act.UnstageFile(f.Path)
-						}
-					} else if act.StageFile != nil {
-						act.StageFile(f.Path)
-					}
-					return
-				}
-			}
+			stageSelectedChanges(read(), act)
 		}),
 		cmd(CmdStageAll, func() {
 			if localChangesOpen(read()) {
@@ -631,18 +619,10 @@ func workspaceCommands(splits *SplitState, read func() *ViewModel, act Actions, 
 			}
 		}),
 		cmd(CmdDiscardFile, func() {
-			vm := read()
-			if !localChangesOpen(vm) || focusTakesText() || vm.SelectedFilePath == "" || vm.SelectedFileStaged {
+			if focusTakesText() {
 				return
 			}
-			for _, f := range vm.Changes {
-				if f.Path == vm.SelectedFilePath && !f.Staged && !vm.IsConflicted(f) {
-					if act.RequestDiscard != nil {
-						act.RequestDiscard(f.Path)
-					}
-					return
-				}
-			}
+			discardSelectedChanges(read(), act)
 		}),
 		cmd(CmdCommit, func() {
 			if read().CanCommit() {
@@ -745,6 +725,41 @@ func WorkspaceShortcuts(splits *SplitState, read func() *ViewModel, act Actions)
 	}
 	ui.Shortcut(0, ui.KeyBackspace, handleDelete)
 	ui.Shortcut(0, ui.KeyDelete, handleDelete)
+	ui.Shortcut(ui.Cmd, ui.KeyC, func() {
+		vm := read()
+		if ctx.FocusTakesText() || workspaceModalOpen(vm) || splits.settingsOpen.Get() || vm.SettingsOpen {
+			return
+		}
+		if vm.SelectedStash != nil {
+			if vm.SelectedFilePath != "" {
+				ctx.WriteClipboard(vm.SelectedFilePath)
+				if act.ShowCopied != nil {
+					act.ShowCopied("relative path")
+				}
+			}
+			return
+		}
+		switch vm.MiddleTab {
+		case TabChanges:
+			if paths, _, _ := vm.ResolveSelectedChangeFiles(); len(paths) > 0 {
+				label := "relative path"
+				if len(paths) > 1 {
+					label = fmt.Sprintf("%d relative paths", len(paths))
+				}
+				ctx.WriteClipboard(strings.Join(paths, "\n"))
+				if act.ShowCopied != nil {
+					act.ShowCopied(label)
+				}
+			}
+		case TabHistory:
+			if vm.SelectedCommitHash != "" {
+				ctx.WriteClipboard(vm.SelectedCommitHash)
+				if act.ShowCommitCopied != nil {
+					act.ShowCommitCopied(shortHash(vm.SelectedCommitHash, 7))
+				}
+			}
+		}
+	})
 	ui.Shortcut(0, ui.KeyEscape, func() {
 		vm := read()
 		if vm.CompareCommitHash != "" && vm.SelectedStash == nil && !workspaceModalOpen(vm) &&
@@ -763,6 +778,16 @@ func requestSelectionDelete(vm *ViewModel, act Actions) {
 	}
 	switch vm.MiddleTab {
 	case TabChanges:
+		if vm.HasMultiChangeSelection() {
+			discardSelectedChanges(vm, act)
+			return
+		}
+		if vm.FileTreeMode && vm.SelectedFolderPath != "" {
+			if !vm.SelectedFolderStaged && vm.HasFolderChanges(vm.SelectedFolderPath, false) && act.RequestDiscardFolder != nil {
+				act.RequestDiscardFolder(vm.SelectedFolderPath)
+			}
+			return
+		}
 		if vm.SelectedFilePath != "" && !vm.SelectedFileStaged {
 			for _, file := range vm.Changes {
 				if file.Path == vm.SelectedFilePath && !file.Staged && !vm.IsConflicted(file) {

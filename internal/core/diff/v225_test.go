@@ -39,6 +39,24 @@ func TestTableFormatsAndKeys(t *testing.T) {
 		if got.HeaderMode != "mova" || got.SkippedBlankRows != 2 || len(got.Rows) != 1 || got.Rows[0].NewRow != 6 {
 			t.Fatalf("Mova diff: %+v", got)
 		}
+		if want := []string{"label", "string", "Label", "all"}; !slices.Equal(got.Columns[2].HeaderRows, want) {
+			t.Fatalf("Mova HeaderRows = %v, want %v", got.Columns[2].HeaderRows, want)
+		}
+		movaOld := "id,desc\nint,string\n,旧描述\nall,client\n1,hello\n"
+		movaNew := "id,desc\nint,string\n,新描述\nall,all\n1,hello\n"
+		got = compare(t, movaOld, movaNew, TableDiffOptions{})
+		if got.HeaderMode != "mova" || got.Columns[1].Status != "M" ||
+			!slices.Equal(got.Columns[1].OldHeaderRows, []string{"desc", "string", "旧描述", "client"}) ||
+			!slices.Equal(got.Columns[1].HeaderRows, []string{"desc", "string", "新描述", "all"}) {
+			t.Fatalf("Mova header row diff = %+v", got.Columns[1])
+		}
+		scopeFirstOld := "all,all,all\nint,string,Array(LootConfig)\nid,name,rewards\n编号,名称,奖励\n1,A,2_800003_20\n"
+		scopeFirstNew := "all,all,all\nint,string,Array(LootConfig)\nid,name,rewards\n编号,名称,奖励\n1,A,2_300161_500\n"
+		got = compare(t, scopeFirstOld, scopeFirstNew, TableDiffOptions{})
+		if got.HeaderMode != "mova" || got.HeaderNameRow != 2 || got.KeyColumn != "id" ||
+			got.Columns[0].Name != "id" || got.Columns[2].Name != "rewards" {
+			t.Fatalf("scope-first Mova diff = %+v", got)
+		}
 		got = compare(t, "note,枚举名,值\nfirst,One,1\n", "note,枚举名,值\nfirst,One,2\n", TableDiffOptions{})
 		if got.HeaderMode != "vertical" || got.KeyColumn != "枚举名" {
 			t.Fatalf("vertical header detection: %+v", got)
@@ -76,6 +94,32 @@ func TestTableFormatsAndKeys(t *testing.T) {
 		got = compare(t, "field,value\nroot,1\n", "field,value\nroot,2\n", TableDiffOptions{Format: "standard"})
 		if got.HeaderMode != "standard" {
 			t.Fatalf("manual standard: %+v", got)
+		}
+	})
+
+	t.Run("strips empty trailing and interior ghost columns", func(t *testing.T) {
+		oldCSV := "all,,all,,,,\nint,,string,,,,\nid,,label,,,,\n编号,,名称,,,,\n1,,old,,,,\n"
+		nextCSV := "all,,all,,,,\nint,,string,,,,\nid,,label,,,,\n编号,,名称,,,,\n1,,new,,,,\n"
+		got := compare(t, oldCSV, nextCSV, TableDiffOptions{})
+		if len(got.Columns) != 2 || got.Columns[0].Name != "id" || got.Columns[1].Name != "label" ||
+			len(got.Rows) != 1 || got.Rows[0].Cells[1] != (model.TableCell{Old: "old", New: "new", Changed: true}) {
+			t.Fatalf("CSV empty column stripping: %+v", got)
+		}
+		parts := map[string]string{
+			"xl/workbook.xml":            `<workbook xmlns:r="rel"><sheets><sheet name="Loot" sheetId="1" r:id="r1"/></sheets></workbook>`,
+			"xl/_rels/workbook.xml.rels": `<Relationships><Relationship Id="r1" Target="worksheets/s1.xml"/></Relationships>`,
+			"xl/worksheets/s1.xml": `<worksheet><sheetData>` +
+				`<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="B1" t="inlineStr"><is><t>name</t></is></c><c r="K1" s="5"/><c r="U1" s="5"/></row>` +
+				`<row r="2"><c r="A2"><v>1</v></c><c r="B2" t="inlineStr"><is><t>sword</t></is></c><c r="K2" s="5"/><c r="U2" s="5"/></row>` +
+				`</sheetData></worksheet>`,
+		}
+		book, err := readXLSX(workbookBytes(t, parts))
+		if err != nil || len(book) != 1 || len(book[0].rows[0].values) != 2 || len(book[0].rows[1].values) != 2 {
+			t.Fatalf("XLSX styled empty cells widened rows: %+v, %v", book, err)
+		}
+		sheets, err := compareTables(book, book, TableDiffOptions{})
+		if err != nil || len(sheets) != 1 || len(sheets[0].Columns) != 2 {
+			t.Fatalf("XLSX ghost columns kept: %+v, %v", sheets, err)
 		}
 	})
 }

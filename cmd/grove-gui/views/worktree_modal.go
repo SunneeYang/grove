@@ -21,6 +21,7 @@ func WorktreeModal(p theme.Palette, vm ViewModel, act Actions) {
 	})
 
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
+		ui.Shortcut(0, ui.KeyEnter, func() { safeCall(act.ConfirmDiscard) })
 		backdrop.Style(s.Background(p.Backdrop), s.Padding(24))
 		panel.Style(
 			s.Width(460),
@@ -99,6 +100,16 @@ func worktreeRemoveContent(p theme.Palette, vm ViewModel, act Actions) {
 	deleteDefault := wt != nil && wt.IsMerged
 	deleteBranchSig := ui.NewSignal(deleteDefault)
 	forceSig := ui.NewSignal(false)
+	confirm := func() {
+		if vm.WorktreeForceConfirm && !forceSig.Get() {
+			return
+		}
+		if act.ConfirmRemoveWorktree != nil {
+			force := vm.WorktreeForceConfirm && forceSig.Get()
+			act.ConfirmRemoveWorktree(force, deleteBranchSig.Get())
+		}
+	}
+	ui.Shortcut(0, ui.KeyEnter, confirm)
 
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
 		modalHeader(p, "Remove Worktree", act.CloseWorktreeModal)
@@ -178,7 +189,7 @@ func worktreeRemoveContent(p theme.Palette, vm ViewModel, act Actions) {
 			}
 
 			if vm.WorktreeForceConfirm {
-				ui.Checkbox(forceSig, "Force remove dirty worktree").Style(
+				ui.Checkbox(forceSig, "Force remove dirty worktree").AutoFocus().Style(
 					s.FontSize(p.FontBodySm),
 					s.TextColor(p.Danger),
 				)
@@ -199,17 +210,11 @@ func worktreeRemoveContent(p theme.Palette, vm ViewModel, act Actions) {
 			if vm.WorktreeForceConfirm {
 				btnLabel = "Force Remove"
 			}
-			confirmBtn := ActionButton(p, btnLabel, BtnDanger, false, func() {
-				if vm.WorktreeForceConfirm && !forceSig.Get() {
-					return
-				}
-				if act.ConfirmRemoveWorktree != nil {
-					force := vm.WorktreeForceConfirm && forceSig.Get()
-					act.ConfirmRemoveWorktree(force, deleteBranchSig.Get())
-				}
-			})
+			confirmBtn := ActionButton(p, btnLabel, BtnDanger, false, confirm)
 			if vm.WorktreeForceConfirm {
 				confirmBtn.Disabled(func() bool { return !forceSig.Get() })
+			} else {
+				confirmBtn.AutoFocus()
 			}
 		})
 	})
@@ -235,6 +240,7 @@ func DiscardConfirmModal(p theme.Palette, vm ViewModel, act Actions) {
 	})
 
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
+		ui.Shortcut(0, ui.KeyEnter, func() { safeCall(act.ConfirmDiscard) })
 		backdrop.Style(s.Background(p.Backdrop), s.Padding(24))
 		panel.Style(
 			s.Width(420),
@@ -278,7 +284,7 @@ func DiscardConfirmModal(p theme.Palette, vm ViewModel, act Actions) {
 				s.Background(p.BgPane),
 			).Children(func() {
 				ActionButton(p, "Cancel", BtnSecondary, false, act.CancelDiscard)
-				ActionButton(p, "Discard Changes", BtnDanger, false, act.ConfirmDiscard)
+				ActionButton(p, "Discard Changes", BtnDanger, false, act.ConfirmDiscard).AutoFocus()
 			})
 		})
 	})

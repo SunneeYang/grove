@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -4237,7 +4238,7 @@ func TestV22NativeDiffAndSettingsLayout(t *testing.T) {
 							}}}
 					})
 					tester.Frame()
-					check("Raw Text", "Items  ~", "Changed Only", "Mova 4-row", "Key: id", "Before → After", "Name")
+					check("Raw Text", "Items  ~", "Changed Only", "Mova 4-row", "Key: id", "Before", "After", "Name", "H2", "string")
 					if tester.HasExactText("Unchanged row") {
 						t.Fatal("changed-only table shows an unchanged row")
 					}
@@ -4261,5 +4262,657 @@ func TestV22NativeDiffAndSettingsLayout(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestDeleteConfirmDialogsEnter(t *testing.T) {
+	t.Run("discard-enter-and-cancel", func(t *testing.T) {
+		vm := sampleViewModel()
+		vm.DiscardConfirmPaths = []string{"cmd/grove-gui/views/diffview.go"}
+		var confirmed, cancelled int
+		tester := ui.NewTester(func() {
+			Root(vm, Actions{
+				ConfirmDiscard: func() { confirmed++ },
+				CancelDiscard:  func() { cancelled++ },
+			})
+		}, 960, 600)
+		tester.Key(0, ui.KeyEnter)
+		if confirmed != 1 || cancelled != 0 {
+			t.Fatalf("Enter on discard dialog: confirmed=%d cancelled=%d, want 1/0", confirmed, cancelled)
+		}
+		// Shift+Tab moves from Discard Changes to Cancel; Enter must cancel, not confirm.
+		tester.Key(ui.Shift, ui.KeyTab)
+		tester.Key(0, ui.KeyEnter)
+		if confirmed != 1 || cancelled != 1 {
+			t.Fatalf("Enter on focused Cancel: confirmed=%d cancelled=%d, want 1/1", confirmed, cancelled)
+		}
+	})
+
+	t.Run("remove-worktree-enter", func(t *testing.T) {
+		vm := sampleViewModel()
+		vm.WorktreeModalOpen = true
+		vm.WorktreeModalMode = "remove"
+		vm.WorktreeTarget = &model.WorktreeInfo{Path: "/work/pineapple/wt", Branch: "feat/wt"}
+		var calls int
+		var gotForce bool
+		tester := ui.NewTester(func() {
+			Root(vm, Actions{
+				ConfirmRemoveWorktree: func(force, _ bool) { calls++; gotForce = force },
+			})
+		}, 960, 600)
+		tester.Key(0, ui.KeyEnter)
+		if calls != 1 || gotForce {
+			t.Fatalf("Enter on clean remove worktree: calls=%d force=%v", calls, gotForce)
+		}
+
+		vm.WorktreeTarget.IsDirty = true
+		vm.WorktreeForceConfirm = true
+		calls, gotForce = 0, false
+		var closed int
+		tester2 := ui.NewTester(func() {
+			Root(vm, Actions{
+				ConfirmRemoveWorktree: func(force, _ bool) { calls++; gotForce = force },
+				CloseWorktreeModal:    func() { closed++ },
+			})
+		}, 960, 600)
+		tester2.Key(0, ui.KeyEnter)
+		if calls != 0 || closed != 0 {
+			t.Fatalf("Enter before checking Force remove: calls=%d closed=%d", calls, closed)
+		}
+		tester2.Key(0, ui.KeySpace)
+		tester2.Key(0, ui.KeyEnter)
+		if calls != 1 || !gotForce {
+			t.Fatalf("Space+Enter on Force remove: calls=%d force=%v", calls, gotForce)
+		}
+	})
+
+	t.Run("action-delete-dialogs-enter", func(t *testing.T) {
+		branch := model.BranchInfo{Name: "topic", FullRef: "refs/heads/topic"}
+		tag := model.TagInfo{Name: "v1.0"}
+		stash := model.StashItem{Ref: "stash@{0}", Message: "wip"}
+
+		// Delete branch: safe Enter, then unmerged blocks Enter until Force checked.
+		vm := sampleViewModel()
+		vm.ActionDialog = &ActionDialog{ID: 1, Kind: ActionDeleteBranch, Target: branch, Base: branch.FullRef}
+		snap := ui.NewSignal(&vm)
+		var submitted []ActionInput
+		var closed int
+		tester := ui.NewTester(func() {
+			LiveRoot(snap, Actions{
+				SubmitActionDialog: func(_ uint64, in ActionInput) { submitted = append(submitted, in) },
+				CloseActionDialog:  func() { closed++ },
+			}, nil)
+		}, 960, 600)
+		tester.Key(0, ui.KeyEnter)
+		if len(submitted) != 1 || submitted[0].Option || closed != 0 {
+			t.Fatalf("Enter on safe delete branch: submitted=%+v closed=%d", submitted, closed)
+		}
+
+		unmerged := vm
+		unmerged.ActionDialog = &ActionDialog{ID: 1, Kind: ActionDeleteBranch, Target: branch, Base: branch.FullRef, Unmerged: true}
+		snap.Set(&unmerged)
+		tester.Frame()
+		tester.Key(0, ui.KeyEnter)
+		if len(submitted) != 1 || closed != 0 {
+			t.Fatalf("Enter before Force delete branch: submitted=%+v closed=%d", submitted, closed)
+		}
+		tester.Key(0, ui.KeySpace)
+		tester.Key(0, ui.KeyEnter)
+		if len(submitted) != 2 || !submitted[1].Option {
+			t.Fatalf("Space+Enter on Force delete branch: submitted=%+v", submitted)
+		}
+
+		// Delete tag: Enter confirms, and toggling remote checkbox + Enter confirms with Option=true.
+		next := vm
+		next.ActionDialog = &ActionDialog{ID: 2, Kind: ActionDeleteTag, Tag: tag}
+		snap.Set(&next)
+		tester.Frame()
+		tester.Key(0, ui.KeyEnter)
+		if len(submitted) != 3 || submitted[2].Option {
+			t.Fatalf("Enter on delete tag: submitted=%+v", submitted)
+		}
+		if err := tester.Click("Also delete from origin"); err != nil {
+			t.Fatalf("click remote tag checkbox: %v", err)
+		}
+		tester.Key(0, ui.KeyEnter)
+		if len(submitted) != 4 || !submitted[3].Option {
+			t.Fatalf("Enter after remote tag toggle: submitted=%+v", submitted)
+		}
+
+		// Drop stash: Enter confirms immediately.
+		drop := vm
+		drop.ActionDialog = &ActionDialog{ID: 3, Kind: ActionDropStash, Stash: stash}
+		snap.Set(&drop)
+		tester.Frame()
+		tester.Key(0, ui.KeyEnter)
+		if len(submitted) != 5 || closed != 0 {
+			t.Fatalf("Enter on drop stash: submitted=%+v closed=%d", submitted, closed)
+		}
+	})
+}
+
+func TestWorkingFolderSelectDoubleClickAndBackspace(t *testing.T) {
+	vm := sampleViewModel()
+	snapshot := ui.NewSignal(&vm)
+	var actions []string
+	act := Actions{
+		SelectFile: func(path string, staged bool) {
+			next := *snapshot.Peek()
+			next.SelectedFilePath, next.SelectedFileStaged = path, staged
+			next.SelectedFolderPath, next.SelectedFolderStaged = "", false
+			snapshot.Set(&next)
+		},
+		SelectFolder: func(dir string, staged bool) {
+			next := *snapshot.Peek()
+			next.SelectedFilePath, next.SelectedFileStaged, next.CurrentDiff = "", false, nil
+			next.SelectedFolderPath, next.SelectedFolderStaged = dir, staged
+			snapshot.Set(&next)
+		},
+		StageFolder:             func(dir string) { actions = append(actions, "stage:"+dir) },
+		UnstageFolder:           func(dir string) { actions = append(actions, "unstage:"+dir) },
+		RequestDiscard:          func(path string) { actions = append(actions, "discard-file:"+path) },
+		RequestDiscardFolder:    func(dir string) { actions = append(actions, "discard-folder:"+dir) },
+		OpenRemoveWorktreeModal: func(model.WorktreeInfo) { actions = append(actions, "remove-worktree") },
+	}
+	splits := NewSplitState()
+	tester := ui.NewTester(func() {
+		WorkspaceShortcuts(splits, snapshot.Get, act)
+		LiveRoot(snapshot, act, splits)
+	}, 960, 600)
+
+	doubleClickLabel := func(label string) {
+		t.Helper()
+		r, ok := tester.Find(label)
+		if !ok {
+			t.Fatalf("missing %q", label)
+		}
+		pt := r.Center()
+		tester.PressButton(pt, 0, 1)
+		tester.ReleaseButton(pt, 0)
+		tester.PressButton(pt, 0, 2)
+		tester.ReleaseButton(pt, 0)
+	}
+
+	// Select unstaged folder: clears previous file selection, does not collapse, Backspace/Delete/⇧⌘D discard folder, ⌘S stages folder.
+	if err := tester.Click("Folder cmd"); err != nil {
+		t.Fatal(err)
+	}
+	cur := snapshot.Peek()
+	if cur.SelectedFolderPath != "cmd" || cur.SelectedFolderStaged || cur.SelectedFilePath != "" {
+		t.Fatalf("after clicking Folder cmd: folder=%q staged=%t file=%q", cur.SelectedFolderPath, cur.SelectedFolderStaged, cur.SelectedFilePath)
+	}
+	if !tester.HasExactText("diffview.go") {
+		t.Fatal("clicking unstaged folder body unexpectedly collapsed it")
+	}
+	tester.Key(0, ui.KeyBackspace)
+	tester.Key(0, ui.KeyDelete)
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyD)
+	tester.Key(ui.Cmd, ui.KeyS)
+	want := []string{"discard-folder:cmd", "discard-folder:cmd", "discard-folder:cmd", "stage:cmd"}
+	if !slices.Equal(actions, want) {
+		t.Fatalf("unstaged folder shortcuts = %v, want %v", actions, want)
+	}
+
+	// Double-click unstaged folder: stages folder without collapsing.
+	actions = nil
+	doubleClickLabel("Folder cmd")
+	if !slices.Equal(actions, []string{"stage:cmd"}) {
+		t.Fatalf("double-click unstaged folder = %v, want [stage:cmd]", actions)
+	}
+	if !tester.HasExactText("diffview.go") {
+		t.Fatal("double-clicking unstaged folder collapsed it")
+	}
+
+	// Chevron still collapses; double-clicking collapsed folder stages without expanding.
+	if err := tester.Click("Collapse folder cmd"); err != nil {
+		t.Fatal(err)
+	}
+	if tester.HasExactText("diffview.go") {
+		t.Fatal("chevron did not collapse unstaged folder")
+	}
+	actions = nil
+	doubleClickLabel("Folder cmd")
+	if !slices.Equal(actions, []string{"stage:cmd"}) {
+		t.Fatalf("double-click collapsed unstaged folder = %v, want [stage:cmd]", actions)
+	}
+	if tester.HasExactText("diffview.go") {
+		t.Fatal("double-clicking collapsed unstaged folder expanded it")
+	}
+
+	// Select & double-click staged folder: Backspace does not discard or remove worktree; ⌘S and double-click unstage without collapsing.
+	actions = nil
+	if err := tester.Click("Folder internal"); err != nil {
+		t.Fatal(err)
+	}
+	cur = snapshot.Peek()
+	if cur.SelectedFolderPath != "internal" || !cur.SelectedFolderStaged || cur.SelectedFilePath != "" {
+		t.Fatalf("after clicking Folder internal: folder=%q staged=%t file=%q", cur.SelectedFolderPath, cur.SelectedFolderStaged, cur.SelectedFilePath)
+	}
+	if !tester.HasExactText("parser.go") {
+		t.Fatal("clicking staged folder body unexpectedly collapsed it")
+	}
+	tester.Key(0, ui.KeyBackspace)
+	tester.Key(ui.Cmd|ui.Shift, ui.KeyD)
+	tester.Key(ui.Cmd, ui.KeyS)
+	if !slices.Equal(actions, []string{"unstage:internal"}) {
+		t.Fatalf("staged folder shortcuts = %v, want [unstage:internal]", actions)
+	}
+	actions = nil
+	doubleClickLabel("Folder internal")
+	if !slices.Equal(actions, []string{"unstage:internal"}) {
+		t.Fatalf("double-click staged folder = %v, want [unstage:internal]", actions)
+	}
+	if !tester.HasExactText("parser.go") {
+		t.Fatal("double-clicking staged folder collapsed it")
+	}
+}
+
+func TestChangesMultiSelectKeyboardAndContextMenu(t *testing.T) {
+	vm := sampleViewModel()
+	vm.Changes = []model.FileChange{
+		{Path: "cmd/a.go", Status: "M", Staged: false},
+		{Path: "cmd/b.go", Status: "M", Staged: false},
+		{Path: "README.md", Status: "M", Staged: false},
+		{Path: "internal/x.go", Status: "M", Staged: true},
+		{Path: "internal/y.go", Status: "M", Staged: true},
+	}
+	vm.SelectedFilePath, vm.SelectedFileStaged, vm.CurrentDiff = "", false, nil
+	snapshot := ui.NewSignal(&vm)
+	var actions []string
+	var copiedLabels []string
+
+	setSel := func(files, folders []string, staged bool, lead string) {
+		next := *snapshot.Peek()
+		next.SelectedFilePath, next.SelectedFileStaged = "", false
+		next.SelectedFolderPath, next.SelectedFolderStaged = "", false
+		next.SelectedChangeFiles, next.SelectedChangeFolders, next.SelectedChangeStaged = nil, nil, false
+		if len(files) == 1 && len(folders) == 0 {
+			next.SelectedFilePath, next.SelectedFileStaged = files[0], staged
+		} else if len(files) == 0 && len(folders) == 1 {
+			next.SelectedFolderPath, next.SelectedFolderStaged = folders[0], staged
+		} else if len(files) > 0 || len(folders) > 0 {
+			next.SelectedChangeFiles, next.SelectedChangeFolders, next.SelectedChangeStaged = slices.Clone(files), slices.Clone(folders), staged
+			next.SelectedFilePath, next.SelectedFileStaged = lead, staged
+		}
+		snapshot.Set(&next)
+	}
+	act := Actions{
+		SelectFile: func(path string, staged bool) {
+			setSel([]string{path}, nil, staged, path)
+		},
+		SelectFolder: func(dir string, staged bool) {
+			setSel(nil, []string{dir}, staged, "")
+		},
+		SetChangeSelection: setSel,
+		StageFile:          func(path string) { actions = append(actions, "stage:"+path) },
+		UnstageFile:        func(path string) { actions = append(actions, "unstage:"+path) },
+		StageFiles:         func(paths []string) { actions = append(actions, "stage-many:"+strings.Join(paths, ",")) },
+		UnstageFiles:       func(paths []string) { actions = append(actions, "unstage-many:"+strings.Join(paths, ",")) },
+		StageFolder:        func(dir string) { actions = append(actions, "stage-dir:"+dir) },
+		UnstageFolder:      func(dir string) { actions = append(actions, "unstage-dir:"+dir) },
+		RequestDiscard:     func(path string) { actions = append(actions, "discard:"+path) },
+		RequestDiscardFiles: func(paths []string, label string) {
+			actions = append(actions, "discard-many:"+label+":"+strings.Join(paths, ","))
+		},
+		ShowCopied: func(label string) { copiedLabels = append(copiedLabels, label) },
+	}
+	splits := NewSplitState()
+	tester := ui.NewTester(func() {
+		WorkspaceShortcuts(splits, snapshot.Get, act)
+		LiveRoot(snapshot, act, splits)
+	}, 1100, 700)
+
+	// Click an unstaged row, then Cmd+A selects all unstaged files & folders.
+	if err := tester.Click("a.go"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Key(ui.Cmd, ui.KeyA)
+	cur := snapshot.Peek()
+	paths, staged, _ := cur.ResolveSelectedChangeFiles()
+	if staged || !slices.Equal(paths, []string{"cmd/a.go", "cmd/b.go", "README.md"}) {
+		t.Fatalf("after Unstaged Cmd+A: staged=%t paths=%v", staged, paths)
+	}
+
+	// Space, Cmd+S, Backspace, and Cmd+C operate on the multi-selection.
+	tester.Key(0, ui.KeySpace)
+	tester.Key(ui.Cmd, ui.KeyS)
+	tester.Key(0, ui.KeyBackspace)
+	tester.Command("copy")
+	want := []string{
+		"stage-many:cmd/a.go,cmd/b.go,README.md",
+		"stage-many:cmd/a.go,cmd/b.go,README.md",
+		"discard-many:Selected Files:cmd/a.go,cmd/b.go,README.md",
+	}
+	if !slices.Equal(actions, want) {
+		t.Fatalf("multi-select actions = %v, want %v", actions, want)
+	}
+	if got := tester.Clipboard(); got != "cmd/a.go\ncmd/b.go\nREADME.md" {
+		t.Fatalf("clipboard after Cmd+C = %q", got)
+	}
+
+	// Right-click inside multi-selection shows batch menu; right-click unselected file switches selection.
+	if err := tester.RightClick("a.go"); err != nil {
+		t.Fatal(err)
+	}
+	wantMenu := []string{"Stage 3 Files", "Discard 3 Files…", "-", "Copy Relative Paths"}
+	if got := tester.Menu(); !slices.Equal(got, wantMenu) {
+		t.Fatalf("batch context menu = %v, want %v", got, wantMenu)
+	}
+	tester.CloseMenu()
+
+	// Cmd+Click toggles b.go out of selection; Shift+Click selects a range.
+	if err := tester.Click("a.go"); err != nil {
+		t.Fatal(err)
+	}
+	rB, ok := tester.Find("b.go")
+	if !ok {
+		t.Fatal("missing b.go")
+	}
+	tester.HoldModifiers(ui.Cmd)
+	tester.ClickAt(rB.Center())
+	tester.HoldModifiers(0)
+	paths, _, _ = snapshot.Peek().ResolveSelectedChangeFiles()
+	if !slices.Equal(paths, []string{"cmd/a.go", "cmd/b.go"}) {
+		t.Fatalf("after Cmd+Click b.go: paths=%v", paths)
+	}
+	// Right-clicking unselected README.md switches selection to README.md and opens single-file menu.
+	if err := tester.RightClick("README.md"); err != nil {
+		t.Fatal(err)
+	}
+	if items := tester.Menu(); !slices.Contains(items, "Stage") || slices.Contains(items, "Stage 2 Files") {
+		t.Fatalf("unselected right-click menu = %v", items)
+	}
+	if snapshot.Peek().SelectedFilePath != "README.md" || snapshot.Peek().HasMultiChangeSelection() {
+		t.Fatalf("right-click did not switch selection to README.md: %+v", snapshot.Peek().SelectedChangeFiles)
+	}
+	tester.CloseMenu()
+
+	// Keyboard arrows: Up/Down navigate, Shift+Up extends, Left collapses folder, Right expands folder.
+	if err := tester.Click("Folder cmd"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Key(0, ui.KeyDown)
+	if snapshot.Peek().SelectedFilePath != "cmd/a.go" {
+		t.Fatalf("Down from Folder cmd selected %q, want cmd/a.go", snapshot.Peek().SelectedFilePath)
+	}
+	tester.Key(ui.Shift, ui.KeyDown)
+	paths, _, _ = snapshot.Peek().ResolveSelectedChangeFiles()
+	if !slices.Equal(paths, []string{"cmd/a.go", "cmd/b.go"}) {
+		t.Fatalf("Shift+Down from a.go = %v, want [cmd/a.go cmd/b.go]", paths)
+	}
+	tester.Key(0, ui.KeyLeft)
+	if snapshot.Peek().SelectedFolderPath != "cmd" {
+		t.Fatalf("Left from child file selected folder=%q, want cmd", snapshot.Peek().SelectedFolderPath)
+	}
+	tester.Key(0, ui.KeyLeft)
+	if tester.HasExactText("a.go") {
+		t.Fatal("Left on expanded Folder cmd did not collapse it")
+	}
+	tester.Key(0, ui.KeyRight)
+	if !tester.HasExactText("a.go") {
+		t.Fatal("Right on collapsed Folder cmd did not expand it")
+	}
+
+	// Staged: click empty area below rows to focus Staged pane, then Edit->Select All selects all staged files.
+	actions = nil
+	setSel(nil, nil, false, "")
+	rY, ok := tester.Find("y.go")
+	if !ok {
+		t.Fatal("missing y.go")
+	}
+	tester.ClickAt(ui.Point{X: rY.Center().X, Y: rY.Y + rY.H + 40})
+	tester.Command("selectAll")
+	paths, staged, _ = snapshot.Peek().ResolveSelectedChangeFiles()
+	if !staged || !slices.Equal(paths, []string{"internal/x.go", "internal/y.go"}) {
+		t.Fatalf("after Staged empty-space click + selectAll: staged=%t paths=%v", staged, paths)
+	}
+	tester.Key(0, ui.KeyBackspace)
+	tester.Key(0, ui.KeySpace)
+	if !slices.Equal(actions, []string{"unstage-many:internal/x.go,internal/y.go"}) {
+		t.Fatalf("Staged multi-select Space/Backspace = %v, want only unstage-many", actions)
+	}
+
+	// Commit Subject text input keeps native Cmd+A without hijacking Changes selection.
+	if err := tester.Click("Commit subject"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Type("hello")
+	tester.Command("selectAll")
+	if got := tester.TextInputState(); got.Start != 0 || got.End != len(got.Text) || got.End < 5 {
+		t.Fatalf("Cmd+A in Commit subject did not select all text: %+v", got)
+	}
+}
+
+func TestOtherListsKeyboardNavigationAndCopy(t *testing.T) {
+	vm := sampleViewModel()
+	vm.MiddleTab = TabHistory
+	vm.Commits = []model.CommitItem{
+		{Hash: "1111111111111111111111111111111111111111", Subject: "First commit"},
+		{Hash: "2222222222222222222222222222222222222222", Subject: "Second commit"},
+	}
+	vm.SelectedCommitHash = vm.Commits[0].Hash
+	vm.Branches = []model.BranchInfo{
+		{Name: "main", FullRef: "refs/heads/main", HeadSHA: vm.Commits[0].Hash, IsCurrent: true},
+		{Name: "topic", FullRef: "refs/heads/topic", HeadSHA: vm.Commits[1].Hash},
+	}
+	vm.HighlightedRef = "refs/heads/main"
+	vm.Groups = []GroupSection{{
+		Name: "Work",
+		Repos: []model.RepoSummary{
+			{
+				Name: "alpha", Path: "/tmp/alpha", Branch: "main",
+				Worktrees: []model.WorktreeInfo{
+					{Path: "/tmp/alpha", Branch: "main", IsMain: true},
+					{Path: "/tmp/alpha-wt", Branch: "feat"},
+				},
+			},
+			{Name: "beta", Path: "/tmp/beta", Branch: "main"},
+		},
+	}}
+	vm.SelectedRepoPath = "/tmp/alpha"
+	vm.SelectedWorktreePath = "/tmp/alpha"
+	vm.ExpandedRepos = map[string]bool{}
+	snapshot := ui.NewSignal(&vm)
+	var toggledRepo string
+	act := Actions{
+		SelectCommit: func(hash string) {
+			next := *snapshot.Peek()
+			next.SelectedCommitHash = hash
+			snapshot.Set(&next)
+		},
+		JumpToRef: func(ref, _ string) {
+			next := *snapshot.Peek()
+			next.HighlightedRef = ref
+			snapshot.Set(&next)
+		},
+		SelectRepo: func(path string) {
+			next := *snapshot.Peek()
+			next.SelectedRepoPath, next.SelectedWorktreePath = path, path
+			snapshot.Set(&next)
+		},
+		ToggleRepoExpand: func(path string) {
+			toggledRepo = path
+			next := *snapshot.Peek()
+			next.ExpandedRepos = maps.Clone(next.ExpandedRepos)
+			next.ExpandedRepos[path] = !next.ExpandedRepos[path]
+			snapshot.Set(&next)
+		},
+	}
+	splits := NewSplitState()
+	tester := ui.NewTester(func() {
+		WorkspaceShortcuts(splits, snapshot.Get, act)
+		LiveRoot(snapshot, act, splits)
+	}, 1280, 760)
+
+	// Commit list: Down moves to Second commit; Cmd+C copies SHA.
+	if err := tester.Click("First commit"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Key(0, ui.KeyDown)
+	if snapshot.Peek().SelectedCommitHash != vm.Commits[1].Hash {
+		t.Fatalf("Down in commit list = %q, want %q", snapshot.Peek().SelectedCommitHash, vm.Commits[1].Hash)
+	}
+	tester.Command("copy")
+	if got := tester.Clipboard(); got != vm.Commits[1].Hash {
+		t.Fatalf("Cmd+C in commit list copied %q, want %q", got, vm.Commits[1].Hash)
+	}
+
+	// Repo Explorer: Down moves to topic; Cmd+C copies ref name.
+	if err := tester.Click("Branch main"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Key(0, ui.KeyDown)
+	if snapshot.Peek().HighlightedRef != "refs/heads/topic" {
+		t.Fatalf("Down in repo explorer = %q, want refs/heads/topic", snapshot.Peek().HighlightedRef)
+	}
+	tester.Command("copy")
+	if got := tester.Clipboard(); got != "topic" {
+		t.Fatalf("Cmd+C in repo explorer copied %q, want topic", got)
+	}
+
+	// Sidebar: Right expands alpha worktrees, Down moves to beta/worktree, Left collapses.
+	if err := tester.Click("Repository alpha"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Key(0, ui.KeyRight)
+	if toggledRepo != "/tmp/alpha" || !snapshot.Peek().ExpandedRepos["/tmp/alpha"] {
+		t.Fatalf("Right on sidebar repo did not expand worktrees: toggled=%q expanded=%v", toggledRepo, snapshot.Peek().ExpandedRepos)
+	}
+	tester.Key(0, ui.KeyLeft)
+	if snapshot.Peek().ExpandedRepos["/tmp/alpha"] {
+		t.Fatal("Left on expanded sidebar repo did not collapse worktrees")
+	}
+	tester.Key(0, ui.KeyDown)
+	if snapshot.Peek().SelectedRepoPath != "/tmp/beta" {
+		t.Fatalf("Down in sidebar = %q, want /tmp/beta", snapshot.Peek().SelectedRepoPath)
+	}
+}
+
+func TestTableDiffMovaHeadersWidthsAndInspector(t *testing.T) {
+	oldLong := "Deals 150% fire damage to all enemies in a wide 6-meter cone and applies Burning for 4 seconds."
+	newLong := "Deals 220% fire damage to all enemies in a wide 8-meter cone and applies Severe Burning for 6 seconds."
+	sheet := model.TableSheetDiff{
+		Name: "SkillConfig", Status: "M", HeaderMode: "mova", KeyColumn: "id", Modified: 1,
+		Columns: []model.TableColumn{
+			{Name: "id", ColumnDesc: "int\n编号\nall", HeaderRows: []string{"id", "int", "编号", "all"}, OldHeaderRows: []string{"id", "int", "编号", "all"}},
+			{Name: "atk_ratio", ColumnDesc: "float\n攻击力加成\nclient", HeaderRows: []string{"atk_ratio", "float", "攻击力加成", "client"}, OldHeaderRows: []string{"atk_ratio", "float", "攻击力加成", "client"}},
+			{Name: "desc_zh", ColumnDesc: "string\n技能详细描述\nclient", HeaderRows: []string{"desc_zh", "string", "技能详细描述", "client"}, OldHeaderRows: []string{"desc_zh", "string", "技能详细描述", "client"}},
+			{Name: "unused_col", ColumnDesc: "int\n保留字段\nserver", HeaderRows: []string{"unused_col", "int", "保留字段", "server"}, OldHeaderRows: []string{"unused_col", "int", "保留字段", "server"}},
+		},
+		Rows: []model.TableRow{
+			{Key: "1001", OldRow: 5, NewRow: 5, Status: "M", Cells: []model.TableCell{
+				{Old: "1001", New: "1001"},
+				{Old: "1.5", New: "2.2", Changed: true},
+				{Old: oldLong, New: newLong, Changed: true},
+				{Old: "0", New: "0"},
+			}},
+		},
+	}
+
+	// Verify content-aware initial column widths give long columns more width than compact ID columns.
+	_, widths := computeTableColumnWidths(&sheet, []int{0, 1, 2, 3}, []*model.TableRow{&sheet.Rows[0]}, 12)
+	if widths[2] <= widths[0]+100 {
+		t.Fatalf("expected long desc_zh column to be much wider than id column: id=%v desc_zh=%v", widths[0], widths[2])
+	}
+
+	var copied []string
+	tester := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			tableSheetView(theme.Dark(), &sheet, ViewModel{}, Actions{
+				ShowCopied: func(label string) { copied = append(copied, label) },
+			})
+		})
+	}, 1200, 720)
+
+	// All 4 Mova header rows + sticky subtitles + stacked Before/After are immediately visible.
+	for _, want := range []string{"H2", "H3", "H4", "攻击力加成", "技能详细描述", "client", "server", "1.5", "2.2", "4-Row Header", "Changed Cols (2/4)"} {
+		if !tester.HasText(want) {
+			t.Fatalf("expected Mova table to show %q", want)
+		}
+	}
+
+	// Toggling 4-Row Header hides H2/H3/H4 rows; toggling again restores them.
+	if err := tester.Click("4-Row Header"); err != nil {
+		t.Fatal(err)
+	}
+	if tester.HasExactText("H2") || tester.HasExactText("H4") {
+		t.Fatal("toggling 4-Row Header off did not hide extra header rows")
+	}
+	if err := tester.Click("4-Row Header"); err != nil {
+		t.Fatal(err)
+	}
+	if !tester.HasExactText("H4") {
+		t.Fatal("toggling 4-Row Header back on did not restore H4")
+	}
+
+	// Toggling Changed Cols hides untouched columns (unused_col / 保留字段) while keeping changed ones.
+	if err := tester.Click("Changed Cols (2/4)"); err != nil {
+		t.Fatal(err)
+	}
+	if tester.HasText("unused_col") || tester.HasText("保留字段") {
+		t.Fatal("Changed Cols did not hide unchanged column unused_col")
+	}
+	if !tester.HasText("atk_ratio") || !tester.HasText("desc_zh") {
+		t.Fatal("Changed Cols hid a changed column")
+	}
+
+	// Clicking a modified cell opens the docked Cell Inspector with full 4-row header + Before/After + Copy buttons.
+	if err := tester.Click(oldLong); err != nil {
+		t.Fatalf("click modified long cell: %v", err)
+	}
+	for _, want := range []string{"H1: desc_zh", "H2: string", "H3: 技能详细描述", "H4: client", "Before", "After", "Copy Old", "Copy New"} {
+		if !tester.HasText(want) {
+			t.Fatalf("cell inspector missing %q", want)
+		}
+	}
+	if err := tester.Click("Copy Old"); err != nil {
+		t.Fatal(err)
+	}
+	if got := tester.Clipboard(); got != oldLong {
+		t.Fatalf("Copy Old clipboard = %q, want %q", got, oldLong)
+	}
+	if err := tester.Click("Copy New"); err != nil {
+		t.Fatal(err)
+	}
+	if got := tester.Clipboard(); got != newLong {
+		t.Fatalf("Copy New clipboard = %q, want %q", got, newLong)
+	}
+	if err := tester.Click("Close cell inspector"); err != nil {
+		t.Fatal(err)
+	}
+	if tester.HasText("Copy Old") {
+		t.Fatal("Close cell inspector did not dismiss the inspector")
+	}
+
+	// First-frame row height regression: stacked modified rows must not overlap before scrolling.
+	multi := model.TableSheetDiff{
+		Name: "Loot", Status: "M", HeaderMode: "mova", HeaderNameRow: 2, KeyColumn: "id", Modified: 3,
+		Columns: []model.TableColumn{
+			{Name: "id", HeaderRows: []string{"all", "int", "id", "编号"}},
+			{Name: "rewards", HeaderRows: []string{"all", "Array(LootConfig)", "rewards", "奖励"}},
+		},
+		Rows: []model.TableRow{
+			{Key: "1", OldRow: 5, NewRow: 5, Status: "M", Cells: []model.TableCell{{Old: "1", New: "1"}, {Old: "old_row_1", New: "new_row_1", Changed: true}}},
+			{Key: "2", OldRow: 6, NewRow: 6, Status: "M", Cells: []model.TableCell{{Old: "2", New: "2"}, {Old: "old_row_2", New: "new_row_2", Changed: true}}},
+			{Key: "3", OldRow: 7, NewRow: 7, Status: "M", Cells: []model.TableCell{{Old: "3", New: "3"}, {Old: "old_row_3", New: "new_row_3", Changed: true}}},
+		},
+	}
+	firstFrame := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			tableSheetView(theme.Dark(), &multi, ViewModel{}, Actions{})
+		})
+	}, 960, 600)
+	if !firstFrame.HasText("H1") || !firstFrame.HasText("H2") || !firstFrame.HasText("H4") || !firstFrame.HasText("rewards") || !firstFrame.HasText("奖励") {
+		t.Fatal("scope-first Mova table did not show H1/H2/H4 and field/description labels")
+	}
+	r1New, ok1 := firstFrame.Find("new_row_1")
+	r2Old, ok2 := firstFrame.Find("old_row_2")
+	r2New, ok3 := firstFrame.Find("new_row_2")
+	r3Old, ok4 := firstFrame.Find("old_row_3")
+	if !ok1 || !ok2 || !ok3 || !ok4 {
+		t.Fatalf("missing first-frame modified row bounds: %v %v %v %v", ok1, ok2, ok3, ok4)
+	}
+	if r1New.Y+r1New.H > r2Old.Y || r2New.Y+r2New.H > r3Old.Y {
+		t.Fatalf("first-frame modified rows overlapped: r1New=%+v r2Old=%+v r2New=%+v r3Old=%+v", r1New, r2Old, r2New, r3Old)
 	}
 }

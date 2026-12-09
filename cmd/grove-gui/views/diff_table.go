@@ -3,6 +3,7 @@ package views
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -87,11 +88,45 @@ func tableFormatTitle(value string) string {
 	return "Auto"
 }
 
+type tableCellRef struct {
+	valid     bool
+	rowKey    int
+	colIdx    int // original index into sheet.Columns
+	headerRow int // -1 for data row, >=0 for extra header row
+}
+
+type tableViewMode struct {
+	changedRows bool
+	changedCols bool
+	showHeaders bool
+}
+
 func tableSheetView(p theme.Palette, sheet *model.TableSheetDiff, vm ViewModel, act Actions) {
 	hasChange := sheet.Added+sheet.Removed+sheet.Modified+sheet.Moved > 0
+	maxHeaderRows := tableMaxHeaderRows(sheet)
+	changedColsCount := countChangedColumns(sheet)
+	canFilterCols := len(sheet.Columns) > 1 && changedColsCount > 0 && changedColsCount < len(sheet.Columns)
+
 	changed := ui.NewSignal(hasChange)
+	changedCols := ui.NewSignal(false)
+	showHeaders := ui.NewSignal(maxHeaderRows > 1)
+	selectedCell := ui.NewSignal(tableCellRef{})
+
 	ui.Row().Style(s.Width(s.Fill), s.Padding(2, 8, 6, 8), s.Gap(4), s.Wrap(true), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-		tableChip(p, "Changed Only", changed.Get, func() { changed.Set(!changed.Get()) })
+		tableChip(p, "Changed Only", changed.Get, func() {
+			selectedCell.Set(tableCellRef{})
+			changed.Set(!changed.Get())
+		})
+		if canFilterCols {
+			tableChip(p, fmt.Sprintf("Changed Cols (%d/%d)", changedColsCount, len(sheet.Columns)), changedCols.Get, func() {
+				selectedCell.Set(tableCellRef{})
+				changedCols.Set(!changedCols.Get())
+			})
+		}
+		if maxHeaderRows > 1 {
+			label := fmt.Sprintf("%d-Row Header", maxHeaderRows)
+			tableChip(p, label, showHeaders.Get, func() { showHeaders.Set(!showHeaders.Get()) })
+		}
 		tableDiffOptions(p, sheet, vm, act)
 		Badge(p, fmt.Sprintf("+%d", sheet.Added), p.Added, p.AddedBg).Tooltip("Added rows")
 		Badge(p, fmt.Sprintf("−%d", sheet.Removed), p.Removed, p.RemovedBg).Tooltip("Removed rows")
@@ -104,8 +139,16 @@ func tableSheetView(p theme.Palette, sheet *model.TableSheetDiff, vm ViewModel, 
 			Badge(p, fmt.Sprintf("−%d columns", n), p.Removed, p.RemovedBg)
 		}
 	})
-	ui.DynamicOn(changed.Get, func(only bool) {
-		tableRows(p, sheet, only)
+	ui.DynamicOn(func() tableViewMode {
+		return tableViewMode{changed.Get(), changedCols.Get(), showHeaders.Get()}
+	}, func(mode tableViewMode) {
+		tableRows(p, sheet, mode, selectedCell)
+	})
+	ui.DynamicOn(selectedCell.Get, func(sel tableCellRef) {
+		if !sel.valid {
+			return
+		}
+		tableCellInspector(p, sheet, sel, act, func() { selectedCell.Set(tableCellRef{}) })
 	})
 }
 
@@ -157,56 +200,513 @@ func tableDiffOptions(p theme.Palette, sheet *model.TableSheetDiff, vm ViewModel
 	}, toolbarMenu(p)).Style(style).Tooltip(key)
 }
 
-func tableRows(p theme.Palette, sheet *model.TableSheetDiff, only bool) {
-	rows := make([]*model.TableRow, 0, len(sheet.Rows))
-	for i := range sheet.Rows {
-		row := &sheet.Rows[i]
-		if !only || row.Status != "=" || row.Moved {
-			rows = append(rows, row)
+type tableDisplayRow struct {
+	key        int
+	headerRow  int // -1 for data row; 0..N-1 for extra header metadata rows (skipping sheet.HeaderNameRow)
+	lastHeader bool
+	data       *model.TableRow
+}
+
+func tableDataRowKey(row *model.TableRow) int {
+	if row.NewRow > 0 {
+		return row.NewRow
+	}
+	return -row.OldRow
+}
+
+func columnHeaderRows(col model.TableColumn) []string {
+	if len(col.HeaderRows) > 0 {
+		return col.HeaderRows
+	}
+	if col.ColumnDesc != "" {
+		return append([]string{col.Name}, strings.Split(col.ColumnDesc, "\n")...)
+	}
+	return []string{col.Name}
+}
+
+func columnOldHeaderRow(col model.TableColumn, r int) (string, bool) {
+	if len(col.OldHeaderRows) == 0 {
+		return "", false
+	}
+	if r < len(col.OldHeaderRows) {
+		return col.OldHeaderRows[r], true
+	}
+	return "", true
+}
+
+func tableMaxHeaderRows(sheet *model.TableSheetDiff) int {
+	n := 1
+	for _, col := range sheet.Columns {
+		n = max(n, len(columnHeaderRows(col)))
+	}
+	return n
+}
+
+func countChangedColumns(sheet *model.TableSheetDiff) int {
+	n := 0
+	for i := range sheet.Columns {
+		if isColumnChanged(sheet, i) {
+			n++
 		}
 	}
+	return n
+}
+
+func isColumnChanged(sheet *model.TableSheetDiff, colIdx int) bool {
+	if sheet.Columns[colIdx].Status != "" {
+		return true
+	}
+	for i := range sheet.Rows {
+		if colIdx < len(sheet.Rows[i].Cells) && sheet.Rows[i].Cells[colIdx].Changed {
+			return true
+		}
+	}
+	return false
+}
+
+// columnStickySubtitle picks a concise secondary identifier from the other Mova header rows
+// (preferring human descriptions/names over type/export scope tokens) so scrolled tables stay readable.
+func columnStickySubtitle(col model.TableColumn, nameRow int) string {
+	rows := columnHeaderRows(col)
+	if len(rows) <= 1 {
+		return ""
+	}
+	fallback := ""
+	for r, cell := range rows {
+		if r == nameRow {
+			continue
+		}
+		v := strings.TrimSpace(cell)
+		if v == "" || v == col.Name {
+			continue
+		}
+		if fallback == "" {
+			fallback = v
+		}
+		if !isHeaderScopeOrTypeToken(v) {
+			return v
+		}
+	}
+	return fallback
+}
+
+func isHeaderScopeOrTypeToken(v string) bool {
+	lower := strings.ToLower(strings.TrimRight(strings.TrimSpace(v), "[]?"))
+	if i := strings.IndexAny(lower, "<{("); i >= 0 {
+		lower = strings.TrimSpace(lower[:i])
+	}
+	switch lower {
+	case "all", "client", "server", "none", "both", "c", "s", "cs", "sc",
+		"int", "integer", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64",
+		"float", "float32", "float64", "string", "bool", "boolean", "long", "short", "double", "number",
+		"array", "map", "json", "list", "dict", "enum", "byte":
+		return true
+	}
+	return false
+}
+
+func visualTextUnits(text string) int {
+	best := 0
+	for line := range strings.SplitSeq(text, "\n") {
+		units := 0
+		for _, r := range line {
+			if r >= 0x1100 {
+				units += 2
+			} else {
+				units++
+			}
+		}
+		best = max(best, units)
+	}
+	return best
+}
+
+func computeTableColumnWidths(sheet *model.TableSheetDiff, visibleCols []int, rows []*model.TableRow, fontSize float32) (float32, []float32) {
+	unitPx := max(float32(6.5), fontSize*0.62)
+	keyUnits := visualTextUnits(sheet.KeyColumn)
+	if keyUnits == 0 {
+		keyUnits = 4
+	}
+	sample := min(len(rows), 200)
+	for i := range sample {
+		label, _, _ := tableRowLabel(rows[i])
+		keyUnits = max(keyUnits, visualTextUnits(label))
+	}
+	keyWidth := min(float32(220), max(float32(92), float32(keyUnits)*unitPx+26))
+
+	widths := make([]float32, len(visibleCols))
+	for i, colIdx := range visibleCols {
+		col := sheet.Columns[colIdx]
+		units := visualTextUnits(col.Name)
+		if sub := columnStickySubtitle(col, sheet.HeaderNameRow); sub != "" {
+			units = max(units, visualTextUnits(col.Name)+visualTextUnits(sub)+2)
+		}
+		for _, h := range columnHeaderRows(col) {
+			units = max(units, visualTextUnits(h))
+		}
+		hasModified := false
+		for r := range sample {
+			if colIdx >= len(rows[r].Cells) {
+				continue
+			}
+			cell := rows[r].Cells[colIdx]
+			if cell.Changed && rows[r].Status == "M" {
+				hasModified = true
+				units = max(units, visualTextUnits(cell.Old)+2, visualTextUnits(cell.New)+2)
+			} else {
+				val := cell.New
+				if rows[r].Status == "D" {
+					val = cell.Old
+				}
+				units = max(units, visualTextUnits(val))
+			}
+		}
+		capW := float32(340)
+		if hasModified {
+			capW = 380
+		}
+		widths[i] = min(capW, max(float32(96), float32(units)*unitPx+28))
+	}
+	return keyWidth, widths
+}
+
+func tableRows(p theme.Palette, sheet *model.TableSheetDiff, mode tableViewMode, selectedCell *ui.Signal[tableCellRef]) {
+	dataRows := make([]*model.TableRow, 0, len(sheet.Rows))
+	for i := range sheet.Rows {
+		row := &sheet.Rows[i]
+		if !mode.changedRows || row.Status != "=" || row.Moved {
+			dataRows = append(dataRows, row)
+		}
+	}
+	visibleCols := make([]int, 0, len(sheet.Columns))
+	for i := range sheet.Columns {
+		if !mode.changedCols || isColumnChanged(sheet, i) {
+			visibleCols = append(visibleCols, i)
+		}
+	}
+	if len(visibleCols) == 0 {
+		for i := range sheet.Columns {
+			visibleCols = append(visibleCols, i)
+		}
+	}
+
+	maxHeaders := tableMaxHeaderRows(sheet)
+	displayRows := make([]tableDisplayRow, 0, len(dataRows)+maxHeaders)
+	if mode.showHeaders && maxHeaders > 1 {
+		var metaRows []int
+		for r := range maxHeaders {
+			if r != sheet.HeaderNameRow {
+				metaRows = append(metaRows, r)
+			}
+		}
+		for i, r := range metaRows {
+			displayRows = append(displayRows, tableDisplayRow{
+				key:        -1_000_000 - r,
+				headerRow:  r,
+				lastHeader: i == len(metaRows)-1,
+			})
+		}
+	}
+	for _, row := range dataRows {
+		displayRows = append(displayRows, tableDisplayRow{
+			key:       tableDataRowKey(row),
+			headerRow: -1,
+			data:      row,
+		})
+	}
+
 	label := sheet.KeyColumn
 	if label == "" {
 		label = "Row"
 	}
-	columns := []ui.TableColumn{{Title: label, ID: "row", Width: 100, Fixed: true, Frozen: true, RowHeader: true}}
-	for i, col := range sheet.Columns {
-		columns = append(columns, ui.TableColumn{Title: col.Name, ID: fmt.Sprint(i), Width: 156, Fixed: true})
+	keyW, colWidths := computeTableColumnWidths(sheet, visibleCols, dataRows, p.FontCaption)
+	columns := make([]ui.TableColumn, 0, len(visibleCols)+1)
+	columns = append(columns, ui.TableColumn{
+		Title: label, ID: "row", Width: keyW, MinWidth: 80, MaxWidth: 320, Frozen: true, RowHeader: true,
+	})
+	for i, colIdx := range visibleCols {
+		col := sheet.Columns[colIdx]
+		columns = append(columns, ui.TableColumn{
+			Title: col.Name, ID: fmt.Sprint(colIdx), Width: colWidths[i], MinWidth: 88, MaxWidth: 720,
+		})
 	}
-	// MyGo's table is a virtual List with a sticky, horizontally synced header.
-	grid := ui.Table(rows, func(row *model.TableRow) int {
-		if row.NewRow > 0 {
-			return row.NewRow
+
+	toggleSelect := func(ref tableCellRef) {
+		if selectedCell.Peek() == ref {
+			selectedCell.Set(tableCellRef{})
+		} else {
+			selectedCell.Set(ref)
 		}
-		return -row.OldRow
-	}, columns, func(row *model.TableRow, col int) {
+	}
+
+	// Only virtualize columns on very wide sheets (>64 columns): MyGo's VirtualColumns mounts non-frozen
+	// cells lazily during Place() after ContentSize() has already measured row height, which clips tall
+	// RowHeight(0) rows on first paint. Normal sheets virtualize rows only so Frame 1 heights are exact.
+	grid := ui.Table(displayRows, func(row tableDisplayRow) int { return row.key }, columns, func(row tableDisplayRow, col int) {
+		if row.headerRow >= 0 {
+			tableHeaderMetaCell(p, sheet, visibleCols, row, col, selectedCell, toggleSelect)
+			return
+		}
 		if col == 0 {
-			label, tip, status := tableRowLabel(row)
-			tableValue(p, label, tip, status, true)
+			lbl, tip, status := tableRowLabel(row.data)
+			tableValue(p, lbl, tip, status, true, nil, nil)
 			return
 		}
-		if col > len(row.Cells) {
+		origCol := visibleCols[col-1]
+		if origCol >= len(row.data.Cells) {
 			return
 		}
-		cell := row.Cells[col-1]
-		value, status := tableCellLabel(row.Status, sheet.Columns[col-1].Status, cell)
-		tableValue(p, value, value, status, false)
-	}).VirtualColumns().RowHeight(max(26, p.SearchHeight+2)).HeaderCell(func(header ui.Element, i int) {
+		cell := row.data.Cells[origCol]
+		ref := tableCellRef{valid: true, rowKey: row.key, colIdx: origCol, headerRow: -1}
+		isSelected := func() bool { return selectedCell.Get() == ref }
+		onClick := func() { toggleSelect(ref) }
+		if cell.Changed && row.data.Status != "A" && row.data.Status != "D" &&
+			sheet.Columns[origCol].Status != "A" && sheet.Columns[origCol].Status != "D" {
+			tableModifiedCell(p, cell.Old, cell.New, isSelected, onClick)
+			return
+		}
+		value, status := tableCellLabel(row.data.Status, sheet.Columns[origCol].Status, cell)
+		tableValue(p, value, value, status, false, isSelected, onClick)
+	})
+	if len(columns) > 64 {
+		rowH := max(float32(34), p.SearchHeight+8)
+		if sheet.Modified > 0 {
+			rowH = max(float32(64), p.FontCaption*5.2)
+		}
+		grid = grid.VirtualColumns().RowHeight(rowH)
+	} else {
+		grid = grid.RowHeight(0)
+	}
+	grid = grid.HeaderCell(func(header ui.Element, i int) {
 		tip, status := columns[i].Title, ""
 		if i > 0 {
-			col := sheet.Columns[i-1]
+			col := sheet.Columns[visibleCols[i-1]]
 			status = col.Status
-			if col.ColumnDesc != "" {
-				tip += "\n" + col.ColumnDesc
+			tip = formatColumnHeaderTooltip(col)
+			if sub := columnStickySubtitle(col, sheet.HeaderNameRow); sub != "" {
+				ui.Text("· "+sub).Style(s.FontSize(max(10, p.FontCaption-1)), s.TextColor(p.TextMuted),
+					s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0))
 			}
 		}
 		_, bg := tableStatusColor(p, status, p.BgPane)
 		header.Tooltip(tip).Style(s.Background(bg), s.BorderWidth(0, 1, 0, 0), s.BorderColor(p.BorderHairline))
 	}).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(p.BgCanvas))
 	grid.Rows.Overscan(4)
-	if len(rows) == 0 {
+	if len(dataRows) == 0 {
 		grid.Label("No rows to show")
 	}
+}
+
+func formatColumnHeaderTooltip(col model.TableColumn) string {
+	rows := columnHeaderRows(col)
+	if len(rows) <= 1 {
+		return col.Name
+	}
+	var lines []string
+	for i, val := range rows {
+		if val == "" {
+			val = "⟨empty⟩"
+		}
+		lines = append(lines, fmt.Sprintf("H%d: %s", i+1, val))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func tableHeaderMetaCell(p theme.Palette, sheet *model.TableSheetDiff, visibleCols []int, row tableDisplayRow, col int, selectedCell *ui.Signal[tableCellRef], toggleSelect func(tableCellRef)) {
+	metaBg := p.BgPane
+	if row.lastHeader {
+		metaBg = p.BgControl
+	}
+	if col == 0 {
+		label := fmt.Sprintf("H%d", row.headerRow+1)
+		ui.Text(label).Tooltip(fmt.Sprintf("Header row %d", row.headerRow+1)).Style(
+			s.Width(s.Fill), s.MinWidth(0), s.Padding(2, 4), s.Radius(3), s.Background(metaBg),
+			s.Font(theme.FontMono), s.FontSize(max(10, p.FontCaption-1)), s.FontWeight(s.Semibold), s.TextColor(p.TextMuted), s.SingleLine(true))
+		return
+	}
+	origCol := visibleCols[col-1]
+	column := sheet.Columns[origCol]
+	headers := columnHeaderRows(column)
+	val := ""
+	if row.headerRow < len(headers) {
+		val = headers[row.headerRow]
+	}
+	oldVal, hasOld := columnOldHeaderRow(column, row.headerRow)
+	ref := tableCellRef{valid: true, rowKey: row.key, colIdx: origCol, headerRow: row.headerRow}
+	isSelected := func() bool { return selectedCell.Get() == ref }
+	onClick := func() { toggleSelect(ref) }
+	if hasOld && column.Status == "M" && oldVal != val {
+		tableModifiedCell(p, oldVal, val, isSelected, onClick)
+		return
+	}
+	fg, bg := tableStatusColor(p, column.Status, metaBg)
+	if column.Status == "" {
+		fg = p.TextSecondary
+	}
+	display := val
+	if display == "" {
+		display = "—"
+		fg = p.TextMuted
+	}
+	ui.ButtonBase().Tooltip(formatColumnHeaderTooltip(column)).OnClick(onClick).
+		Style(s.Width(s.Fill), s.MinWidth(0), s.Padding(2, 4), s.Radius(3), s.Background(bg),
+			s.BorderWidth(1),
+			s.BorderColor(func() s.Color {
+				if isSelected() {
+					return p.Accent
+				}
+				return s.Transparent
+			}), s.Cursor(s.CursorPointer)).
+		Children(func() {
+			ui.Text(display).Style(s.Width(s.Fill), s.MinWidth(0), s.MaxLines(2), s.Ellipsis("…"),
+				s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(fg))
+		})
+}
+
+func tableDisplayValue(v string) (string, bool) {
+	if v == "" {
+		return "⟨empty⟩", true
+	}
+	return v, false
+}
+
+func tableModifiedCell(p theme.Palette, oldVal, newVal string, isSelected func() bool, onClick func()) {
+	oldText, oldEmpty := tableDisplayValue(oldVal)
+	newText, newEmpty := tableDisplayValue(newVal)
+	tip := oldText + " → " + newText
+	btn := ui.ButtonBase().Tooltip(tip).OnClick(onClick).Style(
+		s.Width(s.Fill), s.MinWidth(0), s.Direction(s.Vertical), s.Gap(2), s.Padding(1, 2), s.Radius(4),
+		s.Cursor(s.CursorPointer),
+		s.BorderWidth(1),
+		s.BorderColor(func() s.Color {
+			if isSelected != nil && isSelected() {
+				return p.Accent
+			}
+			return s.Transparent
+		}),
+	)
+	btn.Children(func() {
+		oldFg := p.Removed
+		if oldEmpty {
+			oldFg = p.TextMuted
+		}
+		ui.Row().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(4), s.Padding(1, 4), s.Radius(3), s.Background(p.RemovedBg), s.Align(s.Start)).Children(func() {
+			ui.Text("−").Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.TextColor(p.Removed), s.NoShrink(true))
+			ui.Text(oldText).Style(s.Grow(1), s.MinWidth(0), s.MaxLines(3), s.Ellipsis("…"), s.FontSize(p.FontCaption), s.TextColor(oldFg))
+		})
+		newFg := p.Added
+		if newEmpty {
+			newFg = p.TextMuted
+		}
+		ui.Row().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(4), s.Padding(1, 4), s.Radius(3), s.Background(p.AddedBg), s.Align(s.Start)).Children(func() {
+			ui.Text("+").Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.TextColor(p.Added), s.NoShrink(true))
+			ui.Text(newText).Style(s.Grow(1), s.MinWidth(0), s.MaxLines(3), s.Ellipsis("…"), s.FontSize(p.FontCaption), s.TextColor(newFg))
+		})
+	})
+}
+
+func tableCellInspector(p theme.Palette, sheet *model.TableSheetDiff, sel tableCellRef, act Actions, onClose func()) {
+	if sel.colIdx < 0 || sel.colIdx >= len(sheet.Columns) {
+		return
+	}
+	col := sheet.Columns[sel.colIdx]
+	headers := columnHeaderRows(col)
+	var headerParts []string
+	for i, h := range headers {
+		if h != "" {
+			headerParts = append(headerParts, fmt.Sprintf("H%d: %s", i+1, h))
+		}
+	}
+	headerSummary := strings.Join(headerParts, "  ·  ")
+	if headerSummary == "" {
+		headerSummary = col.Name
+	}
+
+	var rowTitle, oldVal, newVal, status string
+	var isModified bool
+	if sel.headerRow >= 0 {
+		rowTitle = fmt.Sprintf("Header row %d", sel.headerRow+1)
+		if sel.headerRow < len(headers) {
+			newVal = headers[sel.headerRow]
+		}
+		if ov, ok := columnOldHeaderRow(col, sel.headerRow); ok && col.Status == "M" && ov != newVal {
+			oldVal, isModified, status = ov, true, "M"
+		} else {
+			status = col.Status
+		}
+	} else {
+		rowIdx := slices.IndexFunc(sheet.Rows, func(r model.TableRow) bool { return tableDataRowKey(&r) == sel.rowKey })
+		if rowIdx < 0 || sel.colIdx >= len(sheet.Rows[rowIdx].Cells) {
+			return
+		}
+		row := &sheet.Rows[rowIdx]
+		cell := row.Cells[sel.colIdx]
+		_, rowTitle, _ = tableRowLabel(row)
+		oldVal, newVal = cell.Old, cell.New
+		if cell.Changed && row.Status != "A" && row.Status != "D" && col.Status != "A" && col.Status != "D" {
+			isModified, status = true, "M"
+		} else {
+			_, status = tableCellLabel(row.Status, col.Status, cell)
+			if row.Status == "D" || col.Status == "D" {
+				newVal = cell.Old
+			}
+		}
+	}
+
+	copyOld := copyValue(oldVal, "previous cell value", act)
+	copyNew := copyValue(newVal, "cell value", act)
+	ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Background(p.BgPane),
+		s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderStrong)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Padding(5, 10), s.Gap(8), s.Align(s.Center),
+			s.Background(p.BgControl), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline)).Children(func() {
+			ui.Text(rowTitle).Style(s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.NoShrink(true))
+			ui.Text(headerSummary).Tooltip(formatColumnHeaderTooltip(col)).Style(s.Grow(1), s.MinWidth(0),
+				s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"))
+			if isModified {
+				MiniAction(p, "Copy Old", "Copy value before change", false, copyOld)
+				MiniAction(p, "Copy New", "Copy value after change", false, copyNew)
+			} else {
+				MiniAction(p, "Copy", "Copy cell value", false, copyNew)
+			}
+			MiniAction(p, "", "Close cell inspector", false, onClose, vecClose)
+		})
+		ui.Box().Style(s.Width(s.Fill), s.MaxHeight(180), s.Overflow(s.Scroll), s.Padding(8, 10)).Children(func() {
+			if isModified {
+				oldText, oldEmpty := tableDisplayValue(oldVal)
+				newText, newEmpty := tableDisplayValue(newVal)
+				ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Stretch)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Padding(6, 8), s.Radius(4), s.Gap(3),
+						s.Background(p.RemovedBg), s.BorderWidth(1), s.BorderColor(p.Removed.Alpha(.25))).Children(func() {
+						ui.Text("Before").Style(s.FontSize(max(10, p.FontCaption-1)), s.FontWeight(s.Semibold), s.TextColor(p.Removed))
+						fg := p.TextPrimary
+						if oldEmpty {
+							fg = p.TextMuted
+						}
+						ui.Text(oldText).Style(s.Width(s.Fill), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(fg))
+					})
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Padding(6, 8), s.Radius(4), s.Gap(3),
+						s.Background(p.AddedBg), s.BorderWidth(1), s.BorderColor(p.Added.Alpha(.25))).Children(func() {
+						ui.Text("After").Style(s.FontSize(max(10, p.FontCaption-1)), s.FontWeight(s.Semibold), s.TextColor(p.Added))
+						fg := p.TextPrimary
+						if newEmpty {
+							fg = p.TextMuted
+						}
+						ui.Text(newText).Style(s.Width(s.Fill), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(fg))
+					})
+				})
+				return
+			}
+			fg, bg := tableStatusColor(p, status, p.BgCanvas)
+			text, empty := tableDisplayValue(newVal)
+			if empty {
+				fg = p.TextMuted
+			}
+			ui.Box().Style(s.Width(s.Fill), s.Padding(6, 8), s.Radius(4), s.Background(bg),
+				s.BorderWidth(1), s.BorderColor(p.BorderHairline)).Children(func() {
+				ui.Text(text).Style(s.Width(s.Fill), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(fg))
+			})
+		})
+	})
 }
 
 func tableRowLabel(row *model.TableRow) (label, tip, status string) {
@@ -243,6 +743,12 @@ func tableCellLabel(rowStatus, columnStatus string, cell model.TableCell) (strin
 	case "D":
 		return cell.Old, "D"
 	}
+	if columnStatus == "A" {
+		return cell.New, "A"
+	}
+	if columnStatus == "D" {
+		return cell.Old, "D"
+	}
 	old, next := cell.Old, cell.New
 	if old == "" {
 		old = "⟨empty⟩"
@@ -250,21 +756,33 @@ func tableCellLabel(rowStatus, columnStatus string, cell model.TableCell) (strin
 	if next == "" {
 		next = "⟨empty⟩"
 	}
-	status := "M"
-	if columnStatus == "A" || columnStatus == "D" {
-		status = columnStatus
-	}
-	return old + " → " + next, status
+	return old + " → " + next, "M"
 }
 
-func tableValue(p theme.Palette, value, tip, status string, strong bool) {
+func tableValue(p theme.Palette, value, tip, status string, strong bool, isSelected func() bool, onClick func()) {
 	weight := s.Regular
 	if strong {
 		weight = s.Semibold
 	}
 	fg, bg := tableStatusColor(p, status, p.BgCanvas)
-	ui.Text(value).Tooltip(tip).Style(s.Width(s.Fill), s.MinWidth(0), s.Padding(1, 3), s.Radius(3),
-		s.SingleLine(true), s.Ellipsis("…"), s.FontSize(p.FontCaption), s.FontWeight(weight), s.TextColor(fg), s.Background(bg))
+	if onClick == nil {
+		ui.Text(value).Tooltip(tip).Style(s.Width(s.Fill), s.MinWidth(0), s.Padding(1, 3), s.Radius(3),
+			s.SingleLine(true), s.Ellipsis("…"), s.FontSize(p.FontCaption), s.FontWeight(weight), s.TextColor(fg), s.Background(bg))
+		return
+	}
+	ui.ButtonBase().Tooltip(tip).OnClick(onClick).Style(
+		s.Width(s.Fill), s.MinWidth(0), s.Padding(2, 4), s.Radius(3), s.Background(bg),
+		s.BorderWidth(1),
+		s.BorderColor(func() s.Color {
+			if isSelected != nil && isSelected() {
+				return p.Accent
+			}
+			return s.Transparent
+		}), s.Cursor(s.CursorPointer),
+	).Children(func() {
+		ui.Text(value).Style(s.Width(s.Fill), s.MinWidth(0), s.MaxLines(4), s.Ellipsis("…"),
+			s.FontSize(p.FontCaption), s.FontWeight(weight), s.TextColor(fg))
+	})
 }
 
 func tableStatusMark(status string) string {

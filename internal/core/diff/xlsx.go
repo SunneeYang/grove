@@ -164,6 +164,7 @@ func (t xlsxText) value() string {
 
 func readXLSXRow(d *xml.Decoder, start xml.StartElement, number int, shared []string, cells *int) (tableRow, error) {
 	row := tableRow{number: number}
+	nextCol := 0
 	for {
 		token, err := d.Token()
 		if err != nil {
@@ -190,7 +191,7 @@ func readXLSXRow(d *xml.Decoder, start xml.StartElement, number int, shared []st
 			if err := d.DecodeElement(&cell, &el); err != nil {
 				return row, err
 			}
-			col := len(row.values)
+			col := nextCol
 			if cell.Ref != "" {
 				var err error
 				col, err = xlsxColumn(cell.Ref, number)
@@ -198,9 +199,10 @@ func readXLSXRow(d *xml.Decoder, start xml.StartElement, number int, shared []st
 					return row, err
 				}
 			}
-			if col < len(row.values) || col >= maxTableColumns || *cells+col+1-len(row.values) > maxTableCells {
+			if col < nextCol || col >= maxTableColumns {
 				return row, fmt.Errorf("invalid or excessive XLSX cells")
 			}
+			nextCol = col + 1
 			value := cell.Value
 			switch cell.Type {
 			case "s":
@@ -220,6 +222,17 @@ func readXLSXRow(d *xml.Decoder, start xml.StartElement, number int, shared []st
 				default:
 					return row, fmt.Errorf("invalid XLSX boolean %q", value)
 				}
+			}
+			// Styled-but-empty XLSX cells (<c r="K1" s="..."/>) should not widen the row or create ghost columns.
+			if value == "" {
+				*cells++
+				if *cells > maxTableCells {
+					return row, fmt.Errorf("invalid or excessive XLSX cells")
+				}
+				continue
+			}
+			if *cells+col+1-len(row.values) > maxTableCells {
+				return row, fmt.Errorf("invalid or excessive XLSX cells")
 			}
 			*cells += col + 1 - len(row.values)
 			for len(row.values) < col {

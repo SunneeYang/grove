@@ -802,6 +802,121 @@ func TestV20DiscardFolder(t *testing.T) {
 	}
 }
 
+func TestFolderSelectionAndDiscardFlow(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "folder-select")
+	for _, dir := range []string{"src", "docs"} {
+		if err := os.MkdirAll(filepath.Join(repo, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFixture(t, repo, "src/app.go", "base\n")
+	writeFixture(t, repo, "docs/readme.txt", "base\n")
+	gitFixture(t, repo, "add", "src/app.go", "docs/readme.txt")
+	gitFixture(t, repo, "commit", "-m", "Add initial files")
+
+	writeFixture(t, repo, "src/staged.go", "staged\n")
+	gitFixture(t, repo, "add", "src/staged.go")
+	writeFixture(t, repo, "src/app.go", "changed\n")
+	writeFixture(t, repo, "docs/readme.txt", "changed\n")
+
+	h := v6Controller(t, root, repo, 1)
+	h.act.SetMiddleTab(views.TabChanges)
+	h.await(t, "load working tree changes", func(vm views.ViewModel) bool {
+		return len(vm.Changes) == 3
+	})
+
+	// Select a file first, then switch selection to an unstaged folder.
+	h.act.SelectFile("docs/readme.txt", false)
+	h.await(t, "load file diff", func(vm views.ViewModel) bool {
+		return vm.SelectedFilePath == "docs/readme.txt" && vm.CurrentDiff != nil
+	})
+	h.act.SelectFolder("src", false)
+	vm := h.Snapshot()
+	if vm.SelectedFilePath != "" || vm.CurrentDiff != nil || vm.SelectedFolderPath != "src" || vm.SelectedFolderStaged {
+		t.Fatalf("after SelectFolder(src, false): file=%q diff=%v folder=%q staged=%t",
+			vm.SelectedFilePath, vm.CurrentDiff != nil, vm.SelectedFolderPath, vm.SelectedFolderStaged)
+	}
+
+	// Discard the selected folder and ensure stale folder selection clears once emptied.
+	h.act.RequestDiscardFolder(vm.SelectedFolderPath)
+	vm = h.Snapshot()
+	if vm.DiscardConfirmLabel != "src" || !slices.Equal(vm.DiscardConfirmPaths, []string{"src/app.go"}) {
+		t.Fatalf("discard confirmation = %q %q, want src [src/app.go]", vm.DiscardConfirmLabel, vm.DiscardConfirmPaths)
+	}
+	h.act.ConfirmDiscard()
+	h.await(t, "discard selected folder changes", func(vm views.ViewModel) bool {
+		return vm.BusyMessage == "" && len(vm.Changes) == 2 && !hasFile(vm.Changes, "src/app.go", false)
+	})
+	if vm := h.Snapshot(); vm.SelectedFolderPath != "" {
+		t.Fatalf("stale SelectedFolderPath = %q after folder emptied", vm.SelectedFolderPath)
+	}
+
+	// Selecting staged folder clears when switching to flat mode.
+	h.act.SelectFolder("src", true)
+	if vm := h.Snapshot(); vm.SelectedFolderPath != "src" || !vm.SelectedFolderStaged {
+		t.Fatalf("after SelectFolder(src, true): folder=%q staged=%t", vm.SelectedFolderPath, vm.SelectedFolderStaged)
+	}
+	h.act.ToggleFileTreeMode()
+	if vm := h.Snapshot(); vm.FileTreeMode || vm.SelectedFolderPath != "" {
+		t.Fatalf("after switching to flat mode: tree=%t folder=%q", vm.FileTreeMode, vm.SelectedFolderPath)
+	}
+}
+
+func TestControllerMultiSelectBatchStageUnstageDiscard(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "multi-select")
+	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
+		writeFixture(t, repo, name, "base\n")
+	}
+	gitFixture(t, repo, "add", "a.txt", "b.txt", "c.txt")
+	gitFixture(t, repo, "commit", "-m", "Add initial files")
+	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
+		writeFixture(t, repo, name, "changed\n")
+	}
+
+	h := v6Controller(t, root, repo, 1)
+	h.act.SetMiddleTab(views.TabChanges)
+	h.await(t, "load 3 unstaged files", func(vm views.ViewModel) bool {
+		return len(vm.Changes) == 3
+	})
+
+	h.act.SetChangeSelection([]string{"a.txt", "b.txt"}, nil, false, "a.txt")
+	h.await(t, "load lead file diff for multi-selection", func(vm views.ViewModel) bool {
+		return slices.Equal(vm.SelectedChangeFiles, []string{"a.txt", "b.txt"}) && vm.SelectedFilePath == "a.txt" && vm.CurrentDiff != nil
+	})
+
+	// Batch stage selected files.
+	h.act.StageFiles([]string{"a.txt", "b.txt"})
+	h.await(t, "batch stage a.txt and b.txt", func(vm views.ViewModel) bool {
+		return vm.BusyMessage == "" && hasFile(vm.Changes, "a.txt", true) && hasFile(vm.Changes, "b.txt", true) && hasFile(vm.Changes, "c.txt", false)
+	})
+	if vm := h.Snapshot(); vm.HasMultiChangeSelection() {
+		t.Fatalf("stale multi-selection after staging: %v", vm.SelectedChangeFiles)
+	}
+
+	// Batch unstage selected files.
+	h.act.SetChangeSelection([]string{"a.txt", "b.txt"}, nil, true, "a.txt")
+	h.act.UnstageFiles([]string{"a.txt", "b.txt"})
+	h.await(t, "batch unstage a.txt and b.txt", func(vm views.ViewModel) bool {
+		return vm.BusyMessage == "" && hasFile(vm.Changes, "a.txt", false) && hasFile(vm.Changes, "b.txt", false)
+	})
+
+	// Batch discard selected files while leaving c.txt intact.
+	h.act.RequestDiscardFiles([]string{"a.txt", "b.txt"}, "Selected Files")
+	vm := h.Snapshot()
+	if vm.DiscardConfirmLabel != "Selected Files" || !slices.Equal(vm.DiscardConfirmPaths, []string{"a.txt", "b.txt"}) {
+		t.Fatalf("batch discard modal = %q %v", vm.DiscardConfirmLabel, vm.DiscardConfirmPaths)
+	}
+	h.act.ConfirmDiscard()
+	h.await(t, "batch discard a.txt and b.txt", func(vm views.ViewModel) bool {
+		return vm.BusyMessage == "" && len(vm.Changes) == 1 && hasFile(vm.Changes, "c.txt", false)
+	})
+	if got, err := os.ReadFile(filepath.Join(repo, "c.txt")); err != nil || string(got) != "changed\n" {
+		t.Fatalf("c.txt was unexpectedly modified: %q, %v", got, err)
+	}
+}
+
 func TestCommitDraftResetsOnTargetSwitch(t *testing.T) {
 	root := testRoot(t)
 	first, second := initRepo(t, root, "first"), initRepo(t, root, "second")

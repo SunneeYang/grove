@@ -172,47 +172,89 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 			})
 		})
 
-		list := ui.List(func() []model.CommitItem { return commits.Get().items }, func(c model.CommitItem) string { return c.Hash },
-			func(c model.CommitItem, _ ui.ListRow) {
-				commitGraphRow(palette, c, width, authorWidth, dateWidth, act, branches.Get, read)
-			}).
-			RowHeight(ui.Untrack(palette).CommitRowHeight).Overscan(14).NearEnd(25).
-			EndReached(func(int) { safeCall(act.LoadMoreCommits) }).
-			Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0),
-				s.Background(func() s.Color { return palette().BgCanvas }))
-		ui.Watch(func() float32 { return palette().CommitRowHeight }, func(h, _ float32) { list.RowHeight(h) })
-		type reveal struct {
-			target, selected, jump string
-			seq                    uint64
-		}
-		firstJump := true
-		ui.Watch(func() reveal {
-			vm := read()
-			return reveal{vm.SelectedWorktreePath, vm.SelectedCommitHash, vm.ScrollToCommitHash, vm.ScrollToCommitSeq}
-		}, func(value, previous reveal) {
-			if value.target != previous.target {
-				firstJump = true
-				list.ScrollTo(0, s.Start)
-			}
-			hash, align := value.selected, s.Alignment(0)
-			if value.seq != previous.seq && value.jump != "" {
-				hash, align = value.jump, s.Center
-			}
-			if i := slices.IndexFunc(read().Commits, func(c model.CommitItem) bool { return c.Hash == hash }); i >= 0 {
-				if align == s.Center {
-					if firstJump {
-						list.ScrollTo(i, s.Center)
-					} else {
-						list.ScrollTo(i, s.Center, ui.Smooth)
-					}
-					firstJump = false
-				} else if value.selected != previous.selected {
-					list.ScrollTo(i, 0)
+		ctx := ui.Current()
+		var list *ui.ListElement[model.CommitItem, string]
+		ui.Column().Focusable().FocusRing(false).Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).
+			OnKey(func(key ui.KeyEvent) bool {
+				if ctx.FocusTakesText() {
+					return false
 				}
+				vm := read()
+				if workspaceModalOpen(vm) {
+					return false
+				}
+				items := commits.Get().items
+				switch {
+				case key.Mods == ui.Cmd && key.Key == ui.KeyC && vm.SelectedCommitHash != "":
+					ctx.WriteClipboard(vm.SelectedCommitHash)
+					if act.ShowCommitCopied != nil {
+						act.ShowCommitCopied(shortHash(vm.SelectedCommitHash, 7))
+					}
+					return true
+				case key.Mods == 0 && (key.Key == ui.KeyUp || key.Key == ui.KeyDown) && len(items) > 0 && act.SelectCommit != nil:
+					cur := slices.IndexFunc(items, func(c model.CommitItem) bool { return c.Hash == vm.SelectedCommitHash })
+					var next int
+					if cur < 0 {
+						if key.Key == ui.KeyUp {
+							next = len(items) - 1
+						} else {
+							next = 0
+						}
+					} else if key.Key == ui.KeyUp {
+						next = max(0, cur-1)
+					} else {
+						next = min(len(items)-1, cur+1)
+					}
+					act.SelectCommit(items[next].Hash)
+					if list != nil {
+						list.ScrollTo(next, 0)
+					}
+					return true
+				}
+				return false
+			}).Children(func() {
+			list = ui.List(func() []model.CommitItem { return commits.Get().items }, func(c model.CommitItem) string { return c.Hash },
+				func(c model.CommitItem, _ ui.ListRow) {
+					commitGraphRow(palette, c, width, authorWidth, dateWidth, act, branches.Get, read)
+				}).
+				RowHeight(ui.Untrack(palette).CommitRowHeight).Overscan(14).NearEnd(25).
+				EndReached(func(int) { safeCall(act.LoadMoreCommits) }).
+				Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0),
+					s.Background(func() s.Color { return palette().BgCanvas }))
+			ui.Watch(func() float32 { return palette().CommitRowHeight }, func(h, _ float32) { list.RowHeight(h) })
+			type reveal struct {
+				target, selected, jump string
+				seq                    uint64
 			}
+			firstJump := true
+			ui.Watch(func() reveal {
+				vm := read()
+				return reveal{vm.SelectedWorktreePath, vm.SelectedCommitHash, vm.ScrollToCommitHash, vm.ScrollToCommitSeq}
+			}, func(value, previous reveal) {
+				if value.target != previous.target {
+					firstJump = true
+					list.ScrollTo(0, s.Start)
+				}
+				hash, align := value.selected, s.Alignment(0)
+				if value.seq != previous.seq && value.jump != "" {
+					hash, align = value.jump, s.Center
+				}
+				if i := slices.IndexFunc(read().Commits, func(c model.CommitItem) bool { return c.Hash == hash }); i >= 0 {
+					if align == s.Center {
+						if firstJump {
+							list.ScrollTo(i, s.Center)
+						} else {
+							list.ScrollTo(i, s.Center, ui.Smooth)
+						}
+						firstJump = false
+					} else if value.selected != previous.selected {
+						list.ScrollTo(i, 0)
+					}
+				}
+			})
+			initial := ui.Untrack(read)
+			rememberListScroll(list, scroll, initial.SelectedWorktreePath+"\x00"+initial.CommitSearch+"\x00"+initial.CommitFileFilter)
 		})
-		initial := ui.Untrack(read)
-		rememberListScroll(list, scroll, initial.SelectedWorktreePath+"\x00"+initial.CommitSearch+"\x00"+initial.CommitFileFilter)
 		type footer struct {
 			palette theme.Palette
 			count   int

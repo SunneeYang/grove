@@ -201,8 +201,13 @@ type ViewModel struct {
 	LFSLocks                                        []model.LFSLock
 	LFSDiffLocalPresence                            LFSPresence
 
-	SelectedFilePath   string
-	SelectedFileStaged bool
+	SelectedFilePath      string
+	SelectedFileStaged    bool
+	SelectedFolderPath    string
+	SelectedFolderStaged  bool
+	SelectedChangeFiles   []string
+	SelectedChangeFolders []string
+	SelectedChangeStaged  bool
 	CurrentDiff        *model.FileDiff
 	DiffLoading        bool
 	SideBySide         bool
@@ -268,6 +273,8 @@ type Actions struct {
 	ToggleFileTreeMode   func()
 	SetFileFilter        func(query string, edit ...uint64)
 	SelectFile           func(path string, staged bool)
+	SelectFolder         func(dir string, staged bool)
+	SetChangeSelection   func(files, folders []string, staged bool, leadFile string)
 	ForceLoadDiff        func()
 	ToggleSideBySide     func()
 	SetDiffMode          func(sideBySide bool)
@@ -276,6 +283,8 @@ type Actions struct {
 	UpdateLayout         func(SplitLayout)
 	StageFile            func(path string)
 	UnstageFile          func(path string)
+	StageFiles           func(paths []string)
+	UnstageFiles         func(paths []string)
 	StageFolder          func(dir string)
 	UnstageFolder        func(dir string)
 	StageAll             func()
@@ -283,6 +292,7 @@ type Actions struct {
 	StageHunk            func(hunk model.DiffHunk, unstage bool)
 	RequestDiscard       func(path string)
 	RequestDiscardFolder func(dir string) // An empty directory selects all unstaged files.
+	RequestDiscardFiles  func(paths []string, label string)
 	ConfirmDiscard       func()
 	CancelDiscard        func()
 
