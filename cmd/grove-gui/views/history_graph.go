@@ -21,12 +21,14 @@ func historyHeader(read func() *ViewModel, palette func() theme.Palette, act Act
 	type filters struct {
 		palette       theme.Palette
 		file, compare string
+		count         int
+		more          bool
 	}
 	stageHeader(palette, 8).Children(func() {
 		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(6), s.Align(s.Center)).Children(func() {
 			ui.DynamicOn(func() filters {
 				vm := read()
-				key := filters{palette: palette(), file: vm.CommitFileFilter}
+				key := filters{palette: palette(), file: vm.CommitFileFilter, count: len(vm.Commits), more: vm.HasMoreCommits}
 				if vm.CompareCommitHash != "" {
 					key.compare = "Compare " + vm.CompareLabelA + " ↔ " + vm.CompareLabelB
 				}
@@ -38,20 +40,29 @@ func historyHeader(read func() *ViewModel, palette func() theme.Palette, act Act
 						s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.LetterSpacing(0.6),
 						s.TextColor(p.TextMuted), s.SingleLine(true), s.MinWidth(0), s.Ellipsis("…"),
 					)
-					return
+				} else {
+					if key.file != "" {
+						fileHistoryChip(p, key.file, act.ClearCommitFileFilter)
+					}
+					if label := key.compare; label != "" {
+						ui.ButtonBase().Label("Clear comparison").Tooltip(label).OnClick(act.ClearCompare).
+							Style(s.Height(max(22, p.SearchHeight-2)), s.Padding(0, 6), s.Gap(4), s.Radius(4), s.Align(s.Center),
+								s.Background(p.AccentSubtle), s.BorderWidth(1), s.BorderColor(p.BorderFocus), s.MaxWidth(240), s.MinWidth(64), s.Shrink(1)).
+							Children(func() {
+								ui.Text(label).Style(s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
+									s.TextColor(p.Accent), s.SingleLine(true), s.Ellipsis("…"))
+								vecClose(p.Accent)
+							})
+					}
 				}
-				if key.file != "" {
-					fileHistoryChip(p, key.file, act.ClearCommitFileFilter)
-				}
-				if label := key.compare; label != "" {
-					ui.ButtonBase().Label("Clear comparison").Tooltip(label).OnClick(act.ClearCompare).
-						Style(s.Height(max(22, p.SearchHeight-2)), s.Padding(0, 6), s.Gap(4), s.Radius(4), s.Align(s.Center),
-							s.Background(p.AccentSubtle), s.BorderWidth(1), s.BorderColor(p.BorderFocus), s.MaxWidth(240), s.MinWidth(64), s.Shrink(1)).
-						Children(func() {
-							ui.Text(label).Style(s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
-								s.TextColor(p.Accent), s.SingleLine(true), s.Ellipsis("…"))
-							vecClose(p.Accent)
-						})
+				if key.count > 0 {
+					countLabel := fmt.Sprintf("%d commits", key.count)
+					if key.count == 1 && !key.more {
+						countLabel = "1 commit"
+					} else if key.more {
+						countLabel = fmt.Sprintf("%d+ commits", key.count)
+					}
+					Badge(p, countLabel, p.TextMuted, p.BgControl)
 				}
 			})
 		})
@@ -268,6 +279,9 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 			vm := read()
 			return footer{palette(), len(vm.Commits), vm.HasMoreCommits}
 		}, func(key footer) {
+			if !key.more && key.count > 0 {
+				return
+			}
 			p := key.palette
 			ui.Row().Style(
 				s.Width(s.Fill), s.Height(p.InspectorBarHeight), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center), s.Gap(6),
@@ -348,6 +362,10 @@ func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func
 		blocked := actionsBlocked(vm)
 		current := checkedOutBranch(*vm)
 		open := func(kind ActionKind) { act.OpenActionDialog(ActionDialog{Kind: kind, Commit: c, Base: c.Hash}) }
+		m.Item("Checkout Commit…").Disabled(blocked || act.ActivateCommit == nil).OnClick(func() { act.ActivateCommit(c) })
+		m.Item("Compare with Selected").Disabled(vm.SelectedCommitHash == "" || vm.SelectedCommitHash == c.Hash || act.CompareSelectCommit == nil).
+			OnClick(func() { act.CompareSelectCommit(c.Hash) })
+		m.Separator()
 		m.Item("Cherry-Pick Commit").Disabled(blocked || act.CherryPickCommit == nil).OnClick(func() { act.CherryPickCommit(c.Hash) })
 		m.Item("Revert Commit").Disabled(blocked || act.RevertCommit == nil).OnClick(func() { act.RevertCommit(c.Hash) })
 		m.Item("Reset '" + cmp.Or(current, "HEAD") + "' to Here…").Disabled(blocked || current == "" || act.OpenActionDialog == nil).
@@ -853,7 +871,7 @@ func commitSummary(p theme.Palette, c model.CommitItem, files []model.FileChange
 }
 
 func commitDetailCard(p theme.Palette, c model.CommitItem, vm *ViewModel, act Actions) {
-	ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Padding(14, 16), s.Gap(10)).Children(func() {
+	ui.Column().Selectable().Style(s.Width(s.Fill), s.MinWidth(0), s.Padding(14, 16), s.Gap(10)).Children(func() {
 		if len(c.Refs) > 0 {
 			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(5)).
 				Children(func() { commitRefPills(p, c, vm.Branches, true) })

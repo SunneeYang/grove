@@ -99,6 +99,66 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 					func() (int, int) { return len(all.Get().staged), 0 },
 					func() []fileGroup { return []fileGroup{{files: shown.Get().staged, editable: true, staged: true}} })
 			}).Limits(ui.SplitLimits{FirstMin: 110, SecondMin: 110}).Reset(theme.ChangesUnstagedDefaultPct).Style(paneStyle...)
+			changesMultiSelectBar(read, palette, act)
+		})
+	})
+}
+
+func changesMultiSelectBar(read func() *ViewModel, palette func() theme.Palette, act Actions) {
+	type batchState struct {
+		palette theme.Palette
+		count   int
+		staged  bool
+		blocked bool
+	}
+	ui.DynamicOn(func() batchState {
+		vm := read()
+		if !vm.HasMultiChangeSelection() {
+			return batchState{}
+		}
+		paths, staged, _ := vm.ResolveSelectedChangeFiles()
+		if len(paths) <= 1 {
+			return batchState{}
+		}
+		return batchState{palette: palette(), count: len(paths), staged: staged, blocked: actionsBlocked(vm)}
+	}, func(st batchState) {
+		if st.count <= 1 {
+			return
+		}
+		p := st.palette
+		btnStyle := s.Of(s.Height(max(20, p.SearchHeight-4)), s.Padding(0, 6), s.FontSize(p.FontCaption))
+		clearSelection := func() {
+			if act.SetChangeSelection == nil {
+				return
+			}
+			vm := read()
+			act.SetChangeSelection(nil, nil, st.staged, vm.SelectedFilePath)
+		}
+		ui.Row().Style(
+			s.Width(s.Fill), s.NoShrink(true), s.Padding(5, 8), s.Gap(6), s.Align(s.Center), s.Overflow(s.Clip),
+			s.Background(p.BgControl), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline),
+		).Children(func() {
+			Badge(p, fmt.Sprintf("%d selected", st.count), p.TextSecondary, p.BgPane)
+			ui.Spacer()
+			if !st.staged {
+				ActionButton(p, fmt.Sprintf("Stage %d", st.count), BtnPrimary, st.blocked || act.StageFiles == nil, func() {
+					if paths, staged, _ := read().ResolveSelectedChangeFiles(); !staged && len(paths) > 0 {
+						act.StageFiles(paths)
+					}
+				}).Style(btnStyle)
+				ActionButton(p, "Discard…", BtnDanger, st.blocked || act.RequestDiscardFiles == nil, func() {
+					if paths, staged, label := read().ResolveSelectedChangeFiles(); !staged && len(paths) > 0 {
+						act.RequestDiscardFiles(paths, label)
+					}
+				}).Style(btnStyle)
+			} else {
+				ActionButton(p, fmt.Sprintf("Unstage %d", st.count), BtnSecondary, st.blocked || act.UnstageFiles == nil, func() {
+					if paths, staged, _ := read().ResolveSelectedChangeFiles(); staged && len(paths) > 0 {
+						act.UnstageFiles(paths)
+					}
+				}).Style(btnStyle)
+			}
+			MiniAction(p, "", "Clear selection", false, clearSelection, vecClose).Disabled(act.SetChangeSelection == nil)
 		})
 	})
 }
@@ -406,6 +466,31 @@ func (vm *ViewModel) CanCommit() bool {
 	return localChangesOpen(vm) && !vm.Committing && strings.TrimSpace(vm.CommitSubject) != "" && (vm.Amend || hasStagedChanges(vm))
 }
 
+func headCommitForAmend(vm *ViewModel) *model.CommitItem {
+	if vm == nil {
+		return nil
+	}
+	var head *model.CommitItem
+	for i := range vm.Commits {
+		if vm.Commits[i].Graph != nil && vm.Commits[i].Graph.IsHead {
+			head = &vm.Commits[i]
+			break
+		}
+	}
+	if head == nil && len(vm.Commits) > 0 {
+		head = &vm.Commits[0]
+	}
+	if d := vm.SelectedCommitDetail; d != nil {
+		isDetailHead := (d.Graph != nil && d.Graph.IsHead) ||
+			slices.ContainsFunc(d.Refs, func(ref string) bool { return ref == "HEAD" || strings.HasPrefix(ref, "HEAD -> ") }) ||
+			(head != nil && head.Hash != "" && d.Hash == head.Hash)
+		if isDetailHead && (head == nil || (strings.TrimSpace(head.Body) == "" && strings.TrimSpace(d.Body) != "")) {
+			return d
+		}
+	}
+	return head
+}
+
 func commitDock(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
 	subject, subjectChanged := bindInputSignal(func() inputSnapshot {
 		vm := read()
@@ -448,15 +533,14 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 				}
 				ui.Spacer()
 				staged := stagedChangeCount(vm)
+				amending := amend.Get()
+				if amending {
+					Badge(p, "Amending HEAD", p.Modified, p.Modified.Alpha(.14))
+				}
 				switch {
 				case staged > 0:
 					Badge(p, fmt.Sprintf("%d staged", staged), p.StagedBadge, p.StagedBadgeBg)
-				case vm.Amend:
-					ui.Text("Amending HEAD").Style(
-						s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(p.Accent),
-						s.SingleLine(true), s.NoShrink(true),
-					)
-				default:
+				case !amending:
 					ui.Text("No staged files").Style(
 						s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
 						s.SingleLine(true), s.NoShrink(true),
@@ -501,8 +585,21 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 			ui.Checkbox(amend, "Amend").
 				OnChange(func() {
+					checked := amend.Get()
 					if act.SetAmend != nil {
-						act.SetAmend(amend.Get())
+						act.SetAmend(checked)
+					}
+					if checked && strings.TrimSpace(subject.Get()) == "" && strings.TrimSpace(description.Get()) == "" {
+						if head := headCommitForAmend(read()); head != nil {
+							if head.Subject != "" {
+								subject.Set(head.Subject)
+								subjectChanged()
+							}
+							if strings.TrimSpace(head.Body) != "" {
+								description.Set(head.Body)
+								descriptionChanged()
+							}
+						}
 					}
 				}).
 				Style(s.FontSize(func() float32 { return palette().FontCaption }), s.TextColor(func() s.Color { return palette().TextSecondary }))

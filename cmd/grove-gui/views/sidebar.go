@@ -1,6 +1,7 @@
 package views
 
 import (
+	"cmp"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -735,6 +736,27 @@ func sidebarWorktreeRow(palette func() theme.Palette, read func() *ViewModel, re
 		}
 	}
 
+	repoPath, wtPath, wtCopy := repo.Path, wt.Path, wt
+	copyPath := copyValue(wtPath, "worktree path", act)
+	openTool := func(tool workspace.ExternalTool) func() {
+		return func() {
+			if !wt.IsPrunable && act.SelectWorktree != nil {
+				act.SelectWorktree(repoPath, wtPath)
+			}
+			if act.OpenExternal != nil {
+				act.OpenExternal(tool)
+			}
+		}
+	}
+	removeWorktree := func() {
+		if read().SelectedRepoPath != repoPath && act.SelectRepo != nil {
+			act.SelectRepo(repoPath)
+		}
+		if act.OpenRemoveWorktreeModal != nil {
+			act.OpenRemoveWorktreeModal(wtCopy)
+		}
+	}
+
 	ui.Row().
 		Style(
 			s.Height(func() s.Length { return s.Px(palette().WorktreeRowHeight) }),
@@ -746,30 +768,46 @@ func sidebarWorktreeRow(palette func() theme.Palette, read func() *ViewModel, re
 			s.Background(background),
 		).
 		OnHover(reveal.Set).
+		ContextMenu(func(m *ui.Menu) {
+			vm := read()
+			apps := vm.externalApps()
+			noOpen := wt.IsPrunable || act.OpenExternal == nil
+			m.Item("Open in " + vm.editorLabel()).Disabled(noOpen || apps.Editor == "").OnClick(openTool(workspace.ToolEditor))
+			m.Item("Open in " + cmp.Or(apps.Terminal, "Terminal")).Disabled(noOpen || apps.Terminal == "").OnClick(openTool(workspace.ToolTerminal))
+			m.Item("Open in " + vm.gitGUILabel()).Disabled(noOpen || apps.GitGUI == "").OnClick(openTool(workspace.ToolGitGUI))
+			m.Item("Reveal in Finder").Disabled(noOpen).OnClick(openTool(workspace.ToolFinder))
+			m.Separator()
+			m.Item("Copy Worktree Path").OnClick(copyPath)
+			if !wt.IsMain {
+				m.Separator()
+				m.Item("Remove Worktree…").Danger().Disabled(act.OpenRemoveWorktreeModal == nil).OnClick(removeWorktree)
+			}
+		}).
 		Draw(func(painter *ui.Painter, r ui.Rect) {
 			drawGraftRail(painter, r, palette().BorderStrong, isLast)
 		}).
 		Children(func() {
-			repoPath, wtPath := repo.Path, wt.Path
-			cursor := s.CursorPointer
+			bodyStyle := []s.Attr{
+				s.Grow(1),
+				s.MinWidth(0),
+				s.Height(s.Fill),
+				s.Gap(5),
+				s.Align(s.Center),
+			}
+			var body ui.Element
 			if wt.IsPrunable {
-				cursor = s.CursorDefault
+				// Non-button body so right-clicking a prunable row still opens the row context menu.
+				body = ui.Row().Style(append(bodyStyle, s.Cursor(s.CursorDefault))...)
+			} else {
+				btn := ui.ButtonBase().
+					AccessSelected(selected).
+					Style(append(bodyStyle, s.Cursor(s.CursorPointer))...)
+				if act.SelectWorktree != nil {
+					btn = btn.OnClick(func() { act.SelectWorktree(repoPath, wtPath) })
+				}
+				body = btn
 			}
-			btn := ui.ButtonBase().
-				Disabled(wt.IsPrunable).
-				AccessSelected(selected).
-				Style(
-					s.Grow(1),
-					s.MinWidth(0),
-					s.Height(s.Fill),
-					s.Gap(5),
-					s.Align(s.Center),
-					s.Cursor(cursor),
-				)
-			if !wt.IsPrunable && act.SelectWorktree != nil {
-				btn = btn.OnClick(func() { act.SelectWorktree(repoPath, wtPath) })
-			}
-			btn.Children(func() {
+			body.Children(func() {
 				ui.DynamicOn(palette, func(p theme.Palette) {
 					lbl := ui.Text(label).Style(
 						s.Grow(1),
@@ -816,7 +854,6 @@ func sidebarWorktreeRow(palette func() theme.Palette, read func() *ViewModel, re
 			})
 
 			if !wt.IsMain {
-				wtCopy := wt
 				show := func() float32 {
 					if selected() || reveal.Get() {
 						return 1
@@ -824,14 +861,7 @@ func sidebarWorktreeRow(palette func() theme.Palette, read func() *ViewModel, re
 					return 0
 				}
 				ui.DynamicOn(palette, func(p theme.Palette) {
-					MiniAction(p, "", "Remove worktree", true, func() {
-						if read().SelectedRepoPath != repoPath && act.SelectRepo != nil {
-							act.SelectRepo(repoPath)
-						}
-						if act.OpenRemoveWorktreeModal != nil {
-							act.OpenRemoveWorktreeModal(wtCopy)
-						}
-					}, vecClose).Style(
+					MiniAction(p, "", "Remove worktree", true, removeWorktree, vecClose).Style(
 						s.Opacity(show),
 						s.Hover(s.Opacity(1)),
 						s.FocusVisible(s.Opacity(1)),
