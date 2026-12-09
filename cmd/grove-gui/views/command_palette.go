@@ -28,14 +28,37 @@ func commandPaletteModal(read func() *ViewModel, _ func() theme.Palette, act Act
 		items    []command.Item
 		handlers map[string]func()
 	}
+	type paletteKey struct {
+		open         bool
+		sidebarRev   uint64
+		refsRev      uint64
+		shortcutsRev uint64
+		extLabels    [3]string
+	}
+	var lastKey paletteKey
+	var lastData *paletteData
 	var lastHandlers map[string]func()
 	built := ui.NewMemo(func() *paletteData {
 		if !splits.commandPalette.Open.Get() {
+			lastKey = paletteKey{}
 			return &paletteData{handlers: lastHandlers}
 		}
-		items, handlers := buildCommandPaletteItems(read(), splits, read, act)
+		vm := read()
+		key := paletteKey{
+			open:         true,
+			sidebarRev:   vm.SidebarRevision,
+			refsRev:      vm.RefsRevision,
+			shortcutsRev: vm.ShortcutsRevision,
+			extLabels:    vm.ExternalMenuLabels(),
+		}
+		if lastData != nil && key.sidebarRev != 0 && key.refsRev != 0 && key.shortcutsRev != 0 && key == lastKey {
+			return lastData
+		}
+		items, handlers := buildCommandPaletteItems(vm, splits, read, act)
+		lastKey = key
 		lastHandlers = handlers
-		return &paletteData{items: items, handlers: handlers}
+		lastData = &paletteData{items: items, handlers: handlers}
+		return lastData
 	})
 	command.Palette(splits.commandPalette, func() []command.Item {
 		return built.Get().items

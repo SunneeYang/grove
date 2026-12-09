@@ -147,10 +147,22 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 	width := func() s.Length {
 		return s.Px(max(graphColumnWidth(read().CommitMaxLanes), palette().FontCaption*4.2))
 	}
+	var lastBranchRev uint64
+	var lastBranchSet *branchRefSet
 	branches := ui.NewMemoFunc(func() *branchRefSet {
-		value := read().Branches
-		return &branchRefSet{list: value, remotes: remoteBranchSet(value)}
-	}, func(a, b *branchRefSet) bool { return slices.Equal(a.list, b.list) })
+		vm := read()
+		if vm.RefsRevision != 0 && vm.RefsRevision == lastBranchRev && lastBranchSet != nil {
+			return lastBranchSet
+		}
+		next := &branchRefSet{list: vm.Branches, remotes: remoteBranchSet(vm.Branches)}
+		lastBranchRev, lastBranchSet = vm.RefsRevision, next
+		return next
+	}, func(a, b *branchRefSet) bool {
+		if a == b {
+			return true
+		}
+		return slices.Equal(a.list, b.list)
+	})
 	type rows struct {
 		revision uint64
 		items    []model.CommitItem

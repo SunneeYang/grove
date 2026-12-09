@@ -46,7 +46,20 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 		vm := read()
 		return inputSnapshot{vm.SearchQuery, vm.InputEdits.RepoSearch}
 	}, act.SetSearch)
-	nodes := ui.NewMemoFunc(func() []sidebarNode { return flattenSidebar(*read()) }, func(a, b []sidebarNode) bool {
+	var lastSidebarRev uint64
+	var lastSidebarNodes []sidebarNode
+	nodes := ui.NewMemoFunc(func() []sidebarNode {
+		vm := read()
+		if vm.SidebarRevision != 0 && vm.SidebarRevision == lastSidebarRev {
+			return lastSidebarNodes
+		}
+		next := flattenSidebar(*vm)
+		lastSidebarRev, lastSidebarNodes = vm.SidebarRevision, next
+		return next
+	}, func(a, b []sidebarNode) bool {
+		if len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0]) {
+			return true
+		}
 		return reflect.DeepEqual(a, b)
 	})
 	draggingGroup, dragOverGroup := ui.NewSignal(""), ui.NewSignal("")

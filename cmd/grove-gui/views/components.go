@@ -487,14 +487,14 @@ func gutterNum(p theme.Palette, n int) {
 func diffSpans(p theme.Palette, lineKind model.DiffLineKind, tokens []model.HighlightToken) []ui.Span {
 	spans := make([]ui.Span, len(tokens))
 	for i, tok := range tokens {
-		col := p.SyntaxColor(tok.Type)
+		col, italic := p.SyntaxStyle(tok.Type)
 		if tok.Type == "" && tok.ColorHex != "" {
 			if parsed, err := s.ParseHex(tok.ColorHex); err == nil {
 				col = parsed
 			}
 		}
 		attrs := s.TextColor(col)
-		if p.SyntaxItalic(tok.Type) {
+		if italic {
 			attrs = s.Of(attrs, s.Italic(true))
 		}
 		if tok.Changed {

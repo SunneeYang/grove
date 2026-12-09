@@ -23,7 +23,7 @@ func (c *Controller) scanRepoOperations(repos []model.RepoSummary) map[string]mo
 			continue
 		}
 		readers.Go(func() error {
-			state, err := c.branch.OperationState(c.ctx, repo.Path)
+			state, err := c.branch.InProgressOperation(c.ctx, repo.Path)
 			if err == nil && state.InProgress {
 				kinds[i] = state.Kind
 			}

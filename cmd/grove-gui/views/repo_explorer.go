@@ -97,9 +97,31 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 			}
 			ctx := ui.Current()
 			collapsed, showTags := splits.refSections, splits.allTags
+			var lastRefsRev uint64
+			var lastQuery string
+			var lastShowTags bool
+			var lastCollapsed map[string]bool
+			var lastRows []explorerEntry
 			rows := ui.NewMemoFunc(func() []explorerEntry {
-				return explorerRows(read(), strings.ToLower(strings.TrimSpace(query.Get())), collapsed.Get(), showTags.Get())
-			}, slices.Equal)
+				vm := read()
+				q := strings.ToLower(strings.TrimSpace(query.Get()))
+				c := collapsed.Get()
+				st := showTags.Get()
+				if vm.RefsRevision != 0 && vm.RefsRevision == lastRefsRev &&
+					q == lastQuery && st == lastShowTags && maps.Equal(c, lastCollapsed) {
+					return lastRows
+				}
+				next := explorerRows(vm, q, c, st)
+				lastRefsRev, lastQuery, lastShowTags = vm.RefsRevision, q, st
+				lastCollapsed = maps.Clone(c)
+				lastRows = next
+				return next
+			}, func(a, b []explorerEntry) bool {
+				if len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0]) {
+					return true
+				}
+				return slices.Equal(a, b)
+			})
 			var list *ui.ListElement[explorerEntry, string]
 			container := ui.Column().Focusable().FocusRing(false).Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).
 				OnKey(func(key ui.KeyEvent) bool {

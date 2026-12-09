@@ -55,16 +55,33 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 			}
 			allFiles := func(vm *ViewModel) []model.FileChange { return vm.Changes }
 			results := fileFilterBar(read, palette, act, allFiles)
+			var lastAllRev uint64
+			var lastAll workingFiles
 			all := ui.NewMemoFunc(func() workingFiles {
 				vm := read()
-				return workingFileGroups(vm, vm.Changes)
+				if vm.ChangesRevision != 0 && vm.ChangesRevision == lastAllRev {
+					return lastAll
+				}
+				next := workingFileGroups(vm, vm.Changes)
+				lastAllRev, lastAll = vm.ChangesRevision, next
+				return next
 			}, workingFiles.equal)
+			var lastShownRev uint64
+			var lastShownFiles []model.FileChange
+			var lastShown workingFiles
 			shown := ui.NewMemoFunc(func() workingFiles {
 				vm, files := read(), results()
 				if len(files) == len(vm.Changes) {
-					return all.Get()
+					lastShownRev, lastShownFiles, lastShown = vm.ChangesRevision, files, all.Get()
+					return lastShown
 				}
-				return workingFileGroups(vm, files)
+				if vm.ChangesRevision != 0 && vm.ChangesRevision == lastShownRev &&
+					len(files) == len(lastShownFiles) && (len(files) == 0 || &files[0] == &lastShownFiles[0]) {
+					return lastShown
+				}
+				next := workingFileGroups(vm, files)
+				lastShownRev, lastShownFiles, lastShown = vm.ChangesRevision, files, next
+				return next
 			}, workingFiles.equal)
 			ui.SplitVerticalPercent(splits.ChangesUnstagedPct, func() {
 				unstagedHandle = changesSection(read, palette, act, "Unstaged", "Stage All",
@@ -573,26 +590,35 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 					s.FontSize(func() float32 { return palette().FontBodySm }),
 				)
 				type countKey struct {
-					palette theme.Palette
-					count   int
+					palette  theme.Palette
+					severity uint8 // 0=empty, 1=normal, 2=>50, 3=>72
 				}
 				ui.DynamicOn(func() countKey {
-					return countKey{palette(), utf8.RuneCountInString(subject.Get())}
+					n := utf8.RuneCountInString(subject.Get())
+					var sev uint8
+					switch {
+					case n > 72:
+						sev = 3
+					case n > 50:
+						sev = 2
+					case n > 0:
+						sev = 1
+					}
+					return countKey{palette(), sev}
 				}, func(key countKey) {
-					n := key.count
-					if n == 0 {
+					if key.severity == 0 {
 						return
 					}
 					p := key.palette
 					fg, tip := p.TextMuted, ""
-					switch {
-					case n > 72:
+					switch key.severity {
+					case 3:
 						fg = p.Danger
 						tip = "Git recommends keeping commit subjects within 50–72 characters"
-					case n > 50:
+					case 2:
 						fg = p.Modified
 					}
-					ui.Text(fmt.Sprint(n)).Tooltip(tip).Style(s.Padding(0, 8, 0, 4), s.NoShrink(true), s.Font(theme.FontMono),
+					ui.Text(func() string { return fmt.Sprint(utf8.RuneCountInString(subject.Get())) }).Tooltip(tip).Style(s.Padding(0, 8, 0, 4), s.NoShrink(true), s.Font(theme.FontMono),
 						s.FontSize(p.FontCaption), s.FontFeatures("tnum"), s.TextColor(fg))
 				})
 			})

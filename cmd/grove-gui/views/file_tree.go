@@ -204,14 +204,43 @@ type fileTreeNav struct {
 func fileTreeList(read func() *ViewModel, palette func() theme.Palette, act Actions, collapsed *ui.Signal[map[string]bool], hasFiles func() bool, groups func(*ViewModel) []fileGroup, empty func()) fileTreeHandle {
 	width := ui.NewSignal(float32(0))
 	ctx := ui.Current()
+	var lastTreeMode bool
+	var lastTreeFolders map[string]bool
+	var lastTreeGroups []fileGroup
+	var lastTreeRows []fileTreeEntry
+	var hasLastTree bool
 	rowsMemo := ui.NewMemoFunc(func() []fileTreeEntry {
 		vm, folders := read(), collapsed.Get()
+		gs := groups(vm)
+		if hasLastTree && vm.FileTreeMode == lastTreeMode && maps.Equal(folders, lastTreeFolders) && len(gs) == len(lastTreeGroups) {
+			same := true
+			for i := range gs {
+				if gs[i].title != lastTreeGroups[i].title || gs[i].editable != lastTreeGroups[i].editable ||
+					!slices.Equal(gs[i].files, lastTreeGroups[i].files) {
+					same = false
+					break
+				}
+			}
+			if same {
+				return lastTreeRows
+			}
+		}
 		var rows []fileTreeEntry
-		for _, group := range groups(vm) {
+		for _, group := range gs {
 			rows = append(rows, fileTreeRows(group, vm.FileTreeMode, folders)...)
 		}
+		hasLastTree = true
+		lastTreeMode = vm.FileTreeMode
+		lastTreeFolders = maps.Clone(folders)
+		lastTreeGroups = gs
+		lastTreeRows = rows
 		return rows
-	}, slices.Equal)
+	}, func(a, b []fileTreeEntry) bool {
+		if len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0]) {
+			return true
+		}
+		return slices.Equal(a, b)
+	})
 	var scrollTo func(int)
 	toggleDir := func(entry fileTreeEntry) {
 		next := maps.Clone(collapsed.Get())
