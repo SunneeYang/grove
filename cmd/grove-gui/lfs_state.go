@@ -32,8 +32,9 @@ func (c *Controller) loadRepoFeaturesLocked() {
 		return
 	}
 	c.vm.GitFlowLoading, c.vm.LFSStatusLoading = true, true
+	services := c.services.Load()
 	loadLocked(c, &c.flowRequest, func(ctx context.Context) (model.GitFlowConfig, error) {
-		return c.gitFlow.Detect(ctx, target)
+		return services.gitFlow.Detect(ctx, target)
 	}, func(cfg model.GitFlowConfig, err error) {
 		c.vm.GitFlowLoading = false
 		if err == nil {
@@ -46,7 +47,7 @@ func (c *Controller) loadRepoFeaturesLocked() {
 		c.vm.LFSFilesLoading = true
 	}
 	loadLocked(c, &c.lfsStatusRequest, func(ctx context.Context) (model.LFSStatus, error) {
-		return c.lfs.Status(ctx, target)
+		return services.lfs.Status(ctx, target)
 	}, func(status model.LFSStatus, err error) {
 		c.vm.LFSStatusLoading = false
 		c.vm.LFSStatus = status
@@ -96,8 +97,9 @@ func (c *Controller) loadLFSFilesLocked() {
 		files    []model.LFSFile
 		pointers int
 	}
+	lfsSvc := c.lfsService()
 	loadLocked(c, &c.lfsFilesRequest, func(ctx context.Context) (trackedFiles, error) {
-		files, err := c.lfs.ListTrackedFiles(ctx, target)
+		files, err := lfsSvc.ListTrackedFiles(ctx, target)
 		result := trackedFiles{files: files}
 		for _, file := range files {
 			if !file.Downloaded {
@@ -125,8 +127,9 @@ func (c *Controller) refreshLFSLocks(force bool) {
 		}
 		target := vm.SelectedWorktreePath
 		vm.LFSLocksLoading, vm.LFSLocksError = true, ""
+		lfsSvc := c.lfsService()
 		loadLocked(c, &c.lfsLocksRequest, func(ctx context.Context) ([]model.LFSLock, error) {
-			return c.lfs.ListLocks(ctx, target)
+			return lfsSvc.ListLocks(ctx, target)
 		}, func(locks []model.LFSLock, err error) {
 			vm.LFSLocksLoading = false
 			if err != nil {
@@ -171,19 +174,19 @@ func (c *Controller) runLFS(message, success string, enabled bool, work func(con
 
 func (c *Controller) pullLFS(path string) {
 	c.runLFS("Pulling LFS files…", "LFS pull complete.", true, func(ctx context.Context, target string) (string, error) {
-		return c.lfs.Pull(ctx, target, path)
+		return c.lfsService().Pull(ctx, target, path)
 	}, nil)
 }
 
 func (c *Controller) pruneLFS() {
 	c.runLFS("Pruning LFS objects…", "LFS prune complete.", true, func(ctx context.Context, target string) (string, error) {
-		return c.lfs.Prune(ctx, target, false)
+		return c.lfsService().Prune(ctx, target, false)
 	}, nil)
 }
 
 func (c *Controller) installLFS() {
 	c.runLFS("Installing Git LFS…", "Installed Git LFS for this repository.", false, func(ctx context.Context, target string) (string, error) {
-		return "", c.lfs.Install(ctx, target)
+		return "", c.lfsService().Install(ctx, target)
 	}, nil)
 }
 
@@ -192,12 +195,15 @@ func (c *Controller) trackLFS(pattern string, track bool) {
 	if pattern == "" {
 		return
 	}
-	work, message, success := c.lfs.Track, "Tracking LFS pattern…", "Tracking "+pattern+"."
+	message, success := "Tracking LFS pattern…", "Tracking "+pattern+"."
 	if !track {
-		work, message, success = c.lfs.Untrack, "Removing LFS pattern…", "Untracked "+pattern+"."
+		message, success = "Removing LFS pattern…", "Untracked "+pattern+"."
 	}
 	c.runLFS(message, success, !track, func(ctx context.Context, target string) (string, error) {
-		return "", work(ctx, target, pattern)
+		if !track {
+			return "", c.lfsService().Untrack(ctx, target, pattern)
+		}
+		return "", c.lfsService().Track(ctx, target, pattern)
 	}, nil)
 }
 
@@ -208,9 +214,9 @@ func (c *Controller) lockLFS(path string, lock, force bool) {
 	}
 	c.runLFS(message, success, true, func(ctx context.Context, target string) (string, error) {
 		if lock {
-			return "", c.lfs.Lock(ctx, target, path)
+			return "", c.lfsService().Lock(ctx, target, path)
 		}
-		return "", c.lfs.Unlock(ctx, target, path, force)
+		return "", c.lfsService().Unlock(ctx, target, path, force)
 	}, func() {
 		c.lfsLocksRequest.stop()
 		c.vm.LFSLocksLoading, c.vm.LFSLocksError = false, ""

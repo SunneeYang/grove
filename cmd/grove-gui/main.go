@@ -258,6 +258,7 @@ func runApp(cfgPath string) error {
 			Title: "", ToolTip: "Grove repositories",
 		})
 		shownTotal, shownCount := current.TotalRepos, current.DirtyRepos
+		trayShortcutsDirty := false
 		if trayErr != nil {
 			log.Printf("Grove menu bar item: %v", trayErr)
 		} else {
@@ -306,13 +307,17 @@ func runApp(cfgPath string) error {
 							shownExternalLabels = labels
 							setMenu()
 						}
+						if shortcutsChanged {
+							trayShortcutsDirty = true
+						}
 						total, count := current.TotalRepos, current.DirtyRepos
-						if tray != nil && (total != shownTotal || count != shownCount || shortcutsChanged) {
+						if tray != nil && !current.Scanning && (total != shownTotal || count != shownCount || trayShortcutsDirty) {
 							if count != shownCount {
 								tray.SetTitle(groveTrayTitle(count))
 							}
 							tray.SetMenu(groveTrayMenu(total, count, showWindow, openSettings, mygo.App.Quit, actions, shownResolved))
 							shownTotal, shownCount = total, count
+							trayShortcutsDirty = false
 						}
 					})
 				}

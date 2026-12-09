@@ -7,10 +7,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"grove/internal/config"
 	"grove/internal/core/workspace"
 )
 
@@ -261,8 +263,15 @@ type ResolvedShortcuts struct {
 	Warnings     []string
 }
 
+type shortcutsRevCache struct {
+	rev      uint64
+	cfg      *config.Config
+	resolved ResolvedShortcuts
+}
+
 var (
 	defaultResolvedShortcuts = resolveShortcutsUncached(nil)
+	shortcutsRevFastCache    atomic.Pointer[shortcutsRevCache]
 	shortcutsCacheMu         sync.RWMutex
 	shortcutsCacheOverrides  map[string]string
 	shortcutsCacheResolved   ResolvedShortcuts
@@ -272,6 +281,14 @@ var (
 func ResolveShortcutsFor(vm *ViewModel) ResolvedShortcuts {
 	if vm == nil || vm.Config == nil || len(vm.Config.Shortcuts) == 0 {
 		return defaultResolvedShortcuts
+	}
+	if rev := vm.ShortcutsRevision; rev != 0 {
+		if hit := shortcutsRevFastCache.Load(); hit != nil && hit.rev == rev && hit.cfg == vm.Config {
+			return hit.resolved
+		}
+		res := ResolveShortcuts(vm.Config.Shortcuts)
+		shortcutsRevFastCache.Store(&shortcutsRevCache{rev: rev, cfg: vm.Config, resolved: res})
+		return res
 	}
 	return ResolveShortcuts(vm.Config.Shortcuts)
 }

@@ -141,10 +141,11 @@ type ViewModel struct {
 	SelectedRepo         *model.RepoSummary
 	SelectedWorktree     *model.WorktreeInfo
 
-	MiddleTab    MiddleTab
-	FileTreeMode bool
-	FileFilter   string
-	Changes      []model.FileChange
+	MiddleTab         MiddleTab
+	FileTreeMode      bool
+	FileFilter        string
+	Changes           []model.FileChange
+	StagedChangeCount int
 
 	Commits                                                                   []model.CommitItem
 	CommitSearch                                                              string
@@ -179,6 +180,7 @@ type ViewModel struct {
 	Branches          []model.BranchInfo
 	Tags              []model.TagInfo
 	BranchesLoading   bool
+	TagsLoading       bool
 	OperationState    model.RepoOperationState
 	RebaseStep        int
 	RebaseTotal       int

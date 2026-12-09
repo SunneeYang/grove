@@ -212,3 +212,37 @@ func TestResolveShortcutsCacheIsolatesCallerMutations(t *testing.T) {
 		t.Fatalf("cache missed mutated caller map: got %q, want F6", second.Accelerator(CmdToggleFileTree))
 	}
 }
+
+func TestResolveShortcutsForRevisionFastPath(t *testing.T) {
+	cfgA := config.Default()
+	cfgA.Shortcuts = map[string]string{CmdToggleFileTree: "F5", CmdPull: ""}
+	vmA := &ViewModel{Config: cfgA, ShortcutsRevision: 1}
+
+	first := ResolveShortcutsFor(vmA)
+	second := ResolveShortcutsFor(vmA)
+	if first.Accelerator(CmdToggleFileTree) != "F5" || second.Signature() != first.Signature() {
+		t.Fatalf("revision fast-path mismatch: %q vs %q", first.Accelerator(CmdToggleFileTree), second.Accelerator(CmdToggleFileTree))
+	}
+
+	// Distinct Config pointers with the same ShortcutsRevision must not collide.
+	cfgB := config.Default()
+	cfgB.Shortcuts = map[string]string{CmdToggleFileTree: "F6"}
+	vmB := &ViewModel{Config: cfgB, ShortcutsRevision: 1}
+	if got := ResolveShortcutsFor(vmB).Accelerator(CmdToggleFileTree); got != "F6" {
+		t.Fatalf("same revision with different Config collided: got %q, want F6", got)
+	}
+
+	// Bumping ShortcutsRevision with updated Config resolves fresh overrides.
+	cfgA2 := cfgA.Clone()
+	cfgA2.Shortcuts = map[string]string{CmdToggleFileTree: "F7"}
+	vmA2 := &ViewModel{Config: &cfgA2, ShortcutsRevision: 2}
+	if got := ResolveShortcutsFor(vmA2).Accelerator(CmdToggleFileTree); got != "F7" {
+		t.Fatalf("bumped revision did not refresh cache: got %q, want F7", got)
+	}
+
+	// Zero ShortcutsRevision still checks map contents via ResolveShortcuts.
+	vmZero := &ViewModel{Config: cfgA}
+	if got := ResolveShortcutsFor(vmZero).Accelerator(CmdToggleFileTree); got != "F5" {
+		t.Fatalf("zero revision fallback got %q, want F5", got)
+	}
+}

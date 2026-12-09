@@ -41,6 +41,8 @@ const (
 	focusScanCooldown    = 15 * time.Second
 	watcherEchoWindow    = 450 * time.Millisecond
 	commitSearchDebounce = 150 * time.Millisecond
+	idlePrefetchDelay    = 100 * time.Millisecond
+	prefetchMaxDiffLines = 2000
 )
 
 type groupsCacheEntry struct {
@@ -67,6 +69,9 @@ type Controller struct {
 	worktreeCacheClock    uint64
 	commitFilesCache      map[commitFilesKey]commitFilesEntry
 	commitFilesCacheClock uint64
+	diffCache             map[diffCacheKey]diffCacheEntry
+	diffCacheClock        uint64
+	diffCacheBytes        int64
 
 	cfgPath         string
 	savingConfig    chan struct{}
@@ -76,11 +81,9 @@ type Controller struct {
 	discoveringApps bool
 	pendingRescan   bool
 	keepRepoCache   bool
+	changesSkipped  bool
 	bus             *eventbus.Bus
 	services        atomic.Pointer[settingsServices]
-	branch          *branch.Service
-	gitFlow         *gitflow.Service
-	lfs             *lfs.Service
 
 	ctx                  context.Context
 	cancel               context.CancelFunc
@@ -88,6 +91,7 @@ type Controller struct {
 	toastTimer           *time.Timer
 	toastID              uint64
 	commitSearchTimer    *time.Timer
+	prefetchTimer        *time.Timer
 	jobs                 sync.WaitGroup
 	watcher              *workspace.RepoWatcher
 	watchedPaths         map[string]struct{}
@@ -106,7 +110,7 @@ type Controller struct {
 
 	changesRequest, diffRequest, refRequest, compareRequest                request
 	historyRequest, commitFilesRequest, commitDetailRequest, healthRequest request
-	branchStateRequest                                                     request
+	branchStateRequest, tagsRequest, prefetchRequest                       request
 	stashFilesRequest, tagDetailRequest                                    request
 	flowRequest, lfsStatusRequest, lfsFilesRequest, lfsLocksRequest        request
 	lfsTargetGeneration                                                    uint64
@@ -117,6 +121,10 @@ type Controller struct {
 	maintenanceModalID                                                     uint64
 	diffForced                                                             bool
 }
+
+func (c *Controller) branchService() *branch.Service   { return c.services.Load().branch }
+func (c *Controller) gitFlowService() *gitflow.Service { return c.services.Load().gitFlow }
+func (c *Controller) lfsService() *lfs.Service         { return c.services.Load().lfs }
 
 type repoFeatureServices struct {
 	flow *gitflow.Service
@@ -146,8 +154,7 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service,
 		initialConfig.UI.HistorySort = "date"
 	}
 	c := &Controller{
-		cfgPath: cfgPath, bus: bus, branch: branches,
-		gitFlow: features.flow, lfs: features.lfs,
+		cfgPath: cfgPath, bus: bus,
 		ctx: ctx, cancel: cancel, onChange: onChange, onDirtyCountChange: onDirtyCountChange,
 		dirtyChanged: make(chan struct{}, 1), watcherSync: make(chan struct{}, 1),
 		healthStatus: make(map[string]model.HealthStatus),
@@ -177,12 +184,15 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service,
 	}
 	c.services.Store(&settingsServices{
 		workspace: ws, external: ws, worktree: wt, diff: diffs, history: hist, health: h, stash: stashes,
+		branch: branches, gitFlow: features.flow, lfs: features.lfs,
 		scanConcurrency: cfg.ScanConcurrency,
 	})
 	var err error
 	c.watcher, err = workspace.NewRepoWatcher(250*time.Millisecond, c.onRepoChanged)
 	if err != nil {
 		log.Printf("Grove repository watcher: %v", err)
+	} else {
+		c.startLocked(c.runWatcherSync)
 	}
 	events, unsubscribe := c.bus.Subscribe(2*cfg.ScanConcurrency + 32)
 	c.startLocked(func() {
@@ -197,6 +207,8 @@ func (c *Controller) Close() {
 	c.mu.Lock()
 	c.flushSettingsLocked()
 	c.stopCommitSearchTimerLocked()
+	c.stopPrefetchLocked()
+	c.tagsRequest.stop()
 	c.dismissToastLocked()
 	c.cancel()
 	c.mu.Unlock()
@@ -262,6 +274,23 @@ func loadLocked[T any](c *Controller, r *request, work func(context.Context) (T,
 	})
 }
 
+func (c *Controller) runWatcherSync() {
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-c.watcherSync:
+			c.mu.Lock()
+			repos := c.pendingWatcherRepos
+			c.mu.Unlock()
+			if c.ctx.Err() != nil {
+				return
+			}
+			c.watcher.SetRepos(repos)
+		}
+	}
+}
+
 func (c *Controller) listen(events <-chan model.Event) {
 	var lastDirty int
 	for {
@@ -276,13 +305,6 @@ func (c *Controller) listen(events <-chan model.Event) {
 				c.onDirtyCountChange(count)
 			}
 			lastDirty = count
-		case <-c.watcherSync:
-			c.mu.Lock()
-			repos := c.pendingWatcherRepos
-			c.mu.Unlock()
-			if c.watcher != nil {
-				c.watcher.SetRepos(repos)
-			}
 		case ev, ok := <-events:
 			if !ok {
 				return
@@ -307,7 +329,12 @@ func (c *Controller) listen(events <-chan model.Event) {
 						break drain
 					}
 				}
+				ws := c.services.Load().workspace
+				repos := ws.GetCached()
 				c.update(func() bool {
+					if ws != c.services.Load().workspace {
+						return false
+					}
 					needsSync := false
 					for _, re := range repoEvents {
 						if re.Repo == nil {
@@ -321,7 +348,7 @@ func (c *Controller) listen(events <-chan model.Event) {
 					if !needsSync {
 						return false
 					}
-					c.syncReposLocked()
+					c.syncReposLocked(repos)
 					return true
 				})
 				for _, other := range deferred {
@@ -365,10 +392,9 @@ func repoWarns(repo model.RepoSummary) bool {
 	return repo.HealthStatus == model.HealthWarn || repo.HealthStatus == model.HealthError
 }
 
-func (c *Controller) syncReposLocked() {
-	// Bus notifications may be dropped when its buffer is full. Reconcile from
-	// the sorted service cache here and again at the end of each operation.
-	repos := c.services.Load().workspace.GetCached()
+func (c *Controller) syncReposLocked(repos []model.RepoSummary) {
+	// Callers prefetch repos from workspace.Service.GetCached() outside c.mu
+	// to avoid Controller.mu -> workspace.Service.mu lock nesting.
 	if c.keepRepoCache {
 		// Keep existing selections until the replacement scanner completes a full scan.
 		replaced := make(map[string]bool, len(repos))
@@ -430,7 +456,7 @@ func (c *Controller) syncReposLocked() {
 }
 
 func (c *Controller) queueWatcherSyncLocked(repos []model.RepoSummary) {
-	if c.watcher == nil || c.watcherSync == nil {
+	if c.watcher == nil || c.watcherSync == nil || c.vm.Scanning {
 		return
 	}
 	changed := false
@@ -958,7 +984,11 @@ func (c *Controller) Actions() views.Actions {
 		LFSInstall:      c.installLFS,
 		LFSPull:         func() { c.pullLFS("") },
 		LFSPullFile:     c.pullLFS,
-		LFSFetch:        func() { c.runLFS("Fetching LFS files…", "LFS fetch complete.", true, c.lfs.Fetch, nil) },
+		LFSFetch: func() {
+			c.runLFS("Fetching LFS files…", "LFS fetch complete.", true, func(ctx context.Context, target string) (string, error) {
+				return c.lfsService().Fetch(ctx, target)
+			}, nil)
+		},
 		LFSPrune:        c.pruneLFS,
 		LFSTrack:        func(pattern string) { c.trackLFS(pattern, true) },
 		LFSUntrack:      func(pattern string) { c.trackLFS(pattern, false) },
@@ -1062,10 +1092,24 @@ func (c *Controller) refreshRepoSilentlyLocked(path string, fromFocus bool) {
 		return
 	}
 	c.silentRefreshes[path] = silentRefreshState{forceReload: !fromFocus}
-	ws := c.services.Load().workspace
+	services := c.services.Load()
+	ws, branchSvc := services.workspace, services.branch
 	c.startLocked(func() {
-		refreshed, refreshErr := ws.RefreshRepo(c.ctx, path)
-		operation, operationErr := c.branch.OperationState(c.ctx, path)
+		var (
+			refreshed    model.RepoSummary
+			refreshErr   error
+			operation    model.RepoOperationState
+			operationErr error
+			reads        sync.WaitGroup
+		)
+		reads.Go(func() {
+			refreshed, refreshErr = ws.RefreshRepo(c.ctx, path)
+		})
+		reads.Go(func() {
+			operation, operationErr = branchSvc.OperationState(c.ctx, path)
+		})
+		reads.Wait()
+		repos := ws.GetCached()
 		c.update(func() bool {
 			state := c.silentRefreshes[path]
 			delete(c.silentRefreshes, path)
@@ -1090,7 +1134,7 @@ func (c *Controller) refreshRepoSilentlyLocked(path string, fromFocus bool) {
 				// A dirty worktree (or linked worktree with boolean IsDirty) may have edited or
 				// added files without changing summary counts. Refresh only changes + active diff
 				// while keeping branches, history, and CurrentDiff intact.
-				c.syncReposLocked()
+				c.syncReposLocked(repos)
 				c.loadChangesLocked(true)
 				return true
 			}
@@ -1098,7 +1142,7 @@ func (c *Controller) refreshRepoSilentlyLocked(path string, fromFocus bool) {
 				c.setRepoOperationLocked(path, opKind)
 			}
 			c.invalidateWorktreeCacheLocked(path)
-			c.syncReposLocked()
+			c.syncReposLocked(repos)
 			if path == c.vm.SelectedRepoPath {
 				c.reloadTargetWithOptionsLocked(true)
 				if c.vm.HealthModalOpen {
@@ -1118,6 +1162,10 @@ func (c *Controller) scanOnFocusLocked() {
 	ws := c.services.Load().workspace
 	c.startLocked(func() {
 		_, err := ws.ScanAll(c.ctx)
+		var repos []model.RepoSummary
+		if err == nil {
+			repos = ws.GetCached()
+		}
 		c.update(func() bool {
 			c.focusScanRunning = false
 			if err != nil || ws != c.services.Load().workspace {
@@ -1129,7 +1177,7 @@ func (c *Controller) scanOnFocusLocked() {
 			}
 			c.vm.LastScanAt = time.Now()
 			c.keepRepoCache = false
-			c.syncReposLocked()
+			c.syncReposLocked(repos)
 			currByPath := make(map[string]model.RepoSummary, len(c.repos))
 			for _, repo := range c.repos {
 				currByPath[repo.Path] = repo
@@ -1162,19 +1210,20 @@ func (c *Controller) refreshLocked(all bool) bool {
 	} else {
 		c.invalidateWorktreeCacheLocked(path)
 	}
-	workspace := c.services.Load().workspace
+	ws := c.services.Load().workspace
 	c.startLocked(func() {
 		var err error
 		var operations map[string]model.RepoOperationKind
 		if all {
 			var repos []model.RepoSummary
-			repos, err = workspace.ScanAll(c.ctx)
+			repos, err = ws.ScanAll(c.ctx)
 			if err == nil {
 				operations = c.scanRepoOperations(repos)
 			}
 		} else {
-			_, err = workspace.RefreshRepo(c.ctx, path)
+			_, err = ws.RefreshRepo(c.ctx, path)
 		}
+		cached := ws.GetCached()
 		c.change(func() {
 			c.vm.Scanning, c.vm.BusyMessage, c.vm.LastScanAt = false, "", time.Now()
 			if all {
@@ -1182,13 +1231,15 @@ func (c *Controller) refreshLocked(all bool) bool {
 			} else {
 				c.invalidateWorktreeCacheLocked(path)
 			}
-			if all && err == nil && workspace == c.services.Load().workspace {
+			if all && err == nil && ws == c.services.Load().workspace {
 				c.keepRepoCache = false
 			}
 			if operations != nil {
 				c.vm.RepoOperations = operations
 			}
-			c.syncReposLocked()
+			if ws == c.services.Load().workspace {
+				c.syncReposLocked(cached)
+			}
 			c.showErrorLocked(err)
 			if c.vm.SelectedRepoPath != "" && (all || c.vm.SelectedRepoPath == path) {
 				c.reloadTargetLocked()
@@ -1244,6 +1295,10 @@ func (c *Controller) selectTarget(repoPath, worktreePath string) {
 
 func (c *Controller) setTargetLocked(repo *model.RepoSummary, worktreePath string) {
 	c.stopCommitSearchTimerLocked()
+	c.stopPrefetchLocked()
+	c.tagsRequest.stop()
+	c.vm.TagsLoading = false
+	c.changesSkipped = false
 	c.tagDetailRequest.stop()
 	c.resetRepoFeaturesLocked()
 	c.vm.SelectedRepo, c.vm.SelectedWorktreePath = repo, worktreePath
@@ -1252,6 +1307,7 @@ func (c *Controller) setTargetLocked(repo *model.RepoSummary, worktreePath strin
 		c.vm.SelectedRepoPath, c.vm.SelectedWorktree = repo.Path, findWorktree(repo, worktreePath)
 	}
 	c.vm.Changes = nil
+	c.vm.StagedChangeCount = 0
 	c.vm.ChangesRevision++
 	c.setCommitDraftLocked("", "")
 	c.vm.Amend = false
@@ -1267,31 +1323,44 @@ func (c *Controller) setTargetLocked(repo *model.RepoSummary, worktreePath strin
 	c.setFileFilterLocked("")
 	c.vm.CommitFileFilter, c.vm.CommitSearch = "", ""
 	c.clearHistoryLocked()
-	c.hydrateTargetLocked()
-	c.reloadTargetLocked()
+	hydratedCommit := c.hydrateTargetLocked()
+	c.reloadTargetWithFlagsLocked(false, true, hydratedCommit)
 }
 
 func (c *Controller) reloadTargetLocked() {
-	c.reloadTargetWithOptionsLocked(false)
+	c.reloadTargetWithFlagsLocked(false, true, false)
 }
 
 func (c *Controller) reloadTargetWithOptionsLocked(keepDiff bool) {
+	c.reloadTargetWithFlagsLocked(keepDiff, true, false)
+}
+
+func (c *Controller) reloadTargetWithFlagsLocked(keepDiff, skipCleanChanges, keepHydratedCommit bool) {
+	c.stopPrefetchLocked()
 	c.changesRequest.stop()
-	c.diffRequest.stop()
-	if !keepDiff {
-		c.vm.CurrentDiff, c.vm.DiffLoading, c.vm.DiffEnhancing = nil, false, false
-	} else {
-		c.vm.DiffLoading, c.vm.DiffEnhancing = false, false
+	if !keepHydratedCommit {
+		c.diffRequest.stop()
+		if !keepDiff {
+			c.vm.CurrentDiff, c.vm.DiffLoading, c.vm.DiffEnhancing = nil, false, false
+		} else {
+			c.vm.DiffLoading, c.vm.DiffEnhancing = false, false
+		}
 	}
 	c.loadBranchStateLocked()
+	c.loadTagsLocked()
 	c.loadRepoFeaturesLocked()
 	if c.vm.SelectedWorktreePath == "" {
 		return
 	}
-	c.loadChangesLocked(keepDiff)
+	if skipCleanChanges && c.vm.MiddleTab == views.TabHistory && c.vm.SelectedRepo != nil &&
+		!selectedWorktreeDirty(*c.vm.SelectedRepo, c.vm.SelectedWorktreePath) && len(c.vm.Changes) == 0 {
+		c.changesSkipped = true
+	} else {
+		c.loadChangesLocked(keepDiff)
+	}
 	if c.vm.MiddleTab == views.TabHistory {
 		c.loadHistoryLocked(true, "")
-		if c.vm.SelectedStash == nil {
+		if !keepHydratedCommit && c.vm.SelectedStash == nil {
 			if c.vm.CompareCommitHash != "" {
 				c.loadCompareLocked(c.vm.SelectedFilePath)
 			} else {
@@ -1302,6 +1371,7 @@ func (c *Controller) reloadTargetWithOptionsLocked(keepDiff bool) {
 }
 
 func (c *Controller) reloadChangesOnlyLocked() {
+	c.stopPrefetchLocked()
 	c.changesRequest.stop()
 	c.diffRequest.stop()
 	c.vm.CurrentDiff, c.vm.DiffLoading, c.vm.DiffEnhancing = nil, false, false
@@ -1312,18 +1382,27 @@ func (c *Controller) reloadChangesOnlyLocked() {
 }
 
 func (c *Controller) loadChangesLocked(keepDiff bool) {
+	c.changesSkipped = false
 	target := c.vm.SelectedWorktreePath
+	speculative := c.vm.MiddleTab == views.TabChanges && c.vm.SelectedStash == nil && c.vm.SelectedFilePath != ""
+	specPath, specStaged := c.vm.SelectedFilePath, c.vm.SelectedFileStaged
+	var specGen uint64
+	if speculative {
+		c.loadDiffWithOptionsLocked(keepDiff)
+		specGen = c.diffRequest.generation
+	}
 	loadLocked(c, &c.changesRequest, func(ctx context.Context) ([]model.FileChange, error) {
 		return c.services.Load().diff.ListChanges(ctx, target)
 	}, func(changes []model.FileChange, err error) {
 		c.vm.Changes = changes
+		c.updateStagedChangeCountLocked()
 		c.vm.ChangesRevision++
 		if err == nil {
 			c.cacheTargetLocked().changes = changes
 		}
 		c.showErrorLocked(err)
 		if c.vm.MiddleTab == views.TabChanges && c.vm.SelectedStash == nil {
-			c.reloadDiffWithOptionsLocked(changes, keepDiff)
+			c.reloadDiffAfterListLocked(changes, keepDiff, speculative, specPath, specStaged, specGen)
 		}
 	})
 }
@@ -1340,6 +1419,7 @@ func (c *Controller) setTab(tab views.MiddleTab) {
 		if tab > views.TabHistory {
 			return false
 		}
+		c.stopPrefetchLocked()
 		c.vm.MiddleTab = tab
 		c.setFileFilterLocked("")
 		c.clearDiscardLocked()
@@ -1349,6 +1429,8 @@ func (c *Controller) setTab(tab views.MiddleTab) {
 			if !c.applyCachedHistoryLocked("") {
 				c.loadHistoryLocked(true, "")
 			}
+		} else if tab == views.TabChanges && c.changesSkipped && c.vm.SelectedWorktreePath != "" {
+			c.loadChangesLocked(false)
 		}
 		return true
 	})
@@ -1363,6 +1445,7 @@ func (c *Controller) stopCommitSearchTimerLocked() {
 
 func (c *Controller) clearHistoryLocked() {
 	c.stopCommitSearchTimerLocked()
+	c.stopPrefetchLocked()
 	c.cancelRefLocked()
 	c.clearCompareLocked()
 	c.vm.HighlightedRef, c.vm.CompareLabelA, c.vm.CompareRefA, c.vm.ScrollToCommitHash = "", "", "", ""
@@ -1391,6 +1474,7 @@ func (c *Controller) setCommitSearch(query string, edit ...uint64) {
 		changed := setInput(&c.vm.CommitSearch, &c.vm.InputEdits.CommitSearch, query, edit)
 		if changed {
 			c.stopCommitSearchTimerLocked()
+			c.stopPrefetchLocked()
 			if c.vm.MiddleTab == views.TabHistory && c.vm.SelectedWorktreePath != "" {
 				if strings.TrimSpace(c.vm.CommitSearch) == "" {
 					c.reloadHistoryForSearchLocked()
@@ -1468,11 +1552,34 @@ func (c *Controller) headInfoLocked() (head, headRef string) {
 	return head, headRef
 }
 
+func decoratedHeadInfo(commits []model.CommitItem) (head, headRef string, ok bool) {
+	for i := range commits {
+		commit := &commits[i]
+		isHead := commit.Graph != nil && commit.Graph.IsHead
+		var branchRef string
+		for _, ref := range commit.Refs {
+			if ref == "HEAD" {
+				isHead = true
+			} else if branchName, found := strings.CutPrefix(ref, "HEAD -> "); found {
+				isHead = true
+				branchRef = "refs/heads/" + branchName
+			}
+		}
+		if isHead {
+			return commit.Hash, branchRef, true
+		}
+	}
+	return "", "", false
+}
+
 func (c *Controller) selectDefaultHistoryCommitLocked(commits []model.CommitItem) {
 	if len(commits) == 0 {
 		return
 	}
-	head, headRef := c.headInfoLocked()
+	head, headRef, hasDecoratedHead := decoratedHeadInfo(commits)
+	if !hasDecoratedHead {
+		head, headRef = c.headInfoLocked()
+	}
 	if c.vm.HighlightedRef == "" {
 		c.vm.HighlightedRef = headRef
 		c.highlightCurrentBranchLocked()
@@ -1501,6 +1608,7 @@ func (c *Controller) loadMoreCommits() {
 }
 
 func (c *Controller) loadHistoryLocked(reset bool, tip string) {
+	c.stopPrefetchLocked()
 	path := c.vm.SelectedWorktreePath
 	query := history.CommitQuery{
 		Limit: commitPageSize + 1, Search: strings.TrimSpace(c.vm.CommitSearch),
@@ -1553,6 +1661,11 @@ func (c *Controller) loadHistoryLocked(reset bool, tip string) {
 		}
 		var maxLanes int
 		reusedGraph := len(previous) == 0 && fetchedPages == 1
+		_, _, hasDecoratedHead := decoratedHeadInfo(commits)
+		graphHead := head
+		if hasDecoratedHead {
+			graphHead = ""
+		}
 		if reusedGraph {
 			for i := range commits {
 				g := commits[i].Graph
@@ -1560,7 +1673,7 @@ func (c *Controller) loadHistoryLocked(reset bool, tip string) {
 					reusedGraph = false
 					break
 				}
-				if head != "" && commits[i].Hash == head {
+				if graphHead != "" && commits[i].Hash == graphHead {
 					g.IsHead = true
 				}
 				if g.ActiveLanes > maxLanes {
@@ -1569,7 +1682,7 @@ func (c *Controller) loadHistoryLocked(reset bool, tip string) {
 			}
 		}
 		if !reusedGraph {
-			maxLanes = history.BuildGraph(commits, head)
+			maxLanes = history.BuildGraph(commits, graphHead)
 		}
 		return historyPage{commits, hasMore, maxLanes}, nil
 	}, func(page historyPage, err error) {
@@ -1742,21 +1855,73 @@ func (c *Controller) setChangeSelection(files, folders []string, staged bool, le
 	})
 }
 
+func isConflictedChange(f model.FileChange, conflicts map[string]struct{}) bool {
+	if _, ok := conflicts[f.Path]; ok {
+		return true
+	}
+	return strings.Contains(f.Status, "U") || f.Status == "AA" || f.Status == "DD"
+}
+
+func (c *Controller) conflictSetLocked() map[string]struct{} {
+	if len(c.vm.OperationState.ConflictFiles) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(c.vm.OperationState.ConflictFiles))
+	for _, p := range c.vm.OperationState.ConflictFiles {
+		set[p] = struct{}{}
+	}
+	return set
+}
+
+func (c *Controller) updateStagedChangeCountLocked() {
+	n := 0
+	conflicts := c.conflictSetLocked()
+	for _, f := range c.vm.Changes {
+		if f.Staged && !isConflictedChange(f, conflicts) {
+			n++
+		}
+	}
+	c.vm.StagedChangeCount = n
+}
+
 func (c *Controller) filterChangeSelectionLocked(changes []model.FileChange, files, folders []string, staged bool) (validFiles, validFolders []string) {
-	seenFiles := make(map[string]bool, len(files))
+	if len(files) == 0 && len(folders) == 0 {
+		return nil, nil
+	}
+	conflicts := c.conflictSetLocked()
+	var validFileSet map[string]bool
+	if len(files) > 0 {
+		validFileSet = make(map[string]bool, len(changes))
+	}
+	var validFolderSet map[string]bool
+	if len(folders) > 0 {
+		validFolderSet = make(map[string]bool)
+	}
+	for _, f := range changes {
+		if f.Staged != staged || isConflictedChange(f, conflicts) {
+			continue
+		}
+		if validFileSet != nil {
+			validFileSet[f.Path] = true
+		}
+		if validFolderSet != nil {
+			for i := 0; i < len(f.Path); i++ {
+				if f.Path[i] == '/' && i > 0 {
+					validFolderSet[f.Path[:i]] = true
+				}
+			}
+		}
+	}
 	for _, p := range files {
-		if p != "" && !seenFiles[p] && slices.ContainsFunc(changes, func(f model.FileChange) bool {
-			return f.Path == p && f.Staged == staged && !c.vm.IsConflicted(f)
-		}) {
-			seenFiles[p] = true
+		if p != "" && validFileSet[p] {
+			delete(validFileSet, p)
 			validFiles = append(validFiles, p)
 		}
 	}
-	seenFolders := make(map[string]bool, len(folders))
 	for _, dir := range folders {
 		dir = strings.TrimSuffix(dir, "/")
-		if dir != "" && !seenFolders[dir] && c.vm.HasFolderChanges(dir, staged) {
-			seenFolders[dir] = true
+		if dir != "" && validFolderSet[dir] {
+			delete(validFolderSet, dir)
 			validFolders = append(validFolders, dir)
 		}
 	}
@@ -1765,6 +1930,7 @@ func (c *Controller) filterChangeSelectionLocked(changes []model.FileChange, fil
 
 func (c *Controller) clearDiffLocked() {
 	hadMulti := c.vm.HasMultiChangeSelection()
+	c.stopPrefetchLocked()
 	c.diffRequest.stop()
 	c.vm.SelectedFilePath, c.vm.SelectedFileStaged = "", false
 	c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged = "", false
@@ -1781,6 +1947,13 @@ func (c *Controller) reloadDiffLocked(files []model.FileChange) {
 }
 
 func (c *Controller) reloadDiffWithOptionsLocked(files []model.FileChange, keepDiff bool) {
+	c.reloadDiffAfterListLocked(files, keepDiff, false, "", false, 0)
+}
+
+func (c *Controller) reloadDiffAfterListLocked(files []model.FileChange, keepDiff, speculative bool, specPath string, specStaged bool, specGen uint64) {
+	specValid := func(path string, staged bool) bool {
+		return speculative && path == specPath && staged == specStaged && c.diffRequest.generation == specGen
+	}
 	if c.vm.MiddleTab == views.TabChanges && c.vm.SelectedStash == nil && c.vm.HasMultiChangeSelection() {
 		validFiles, validFolders := c.filterChangeSelectionLocked(files, c.vm.SelectedChangeFiles, c.vm.SelectedChangeFolders, c.vm.SelectedChangeStaged)
 		staged := c.vm.SelectedChangeStaged
@@ -1793,7 +1966,9 @@ func (c *Controller) reloadDiffWithOptionsLocked(files []model.FileChange, keepD
 			c.vm.SelectedChangeFiles, c.vm.SelectedChangeFolders, c.vm.SelectedChangeStaged = nil, nil, false
 			c.vm.ChangesRevision++
 			c.vm.SelectedFilePath, c.vm.SelectedFileStaged = validFiles[0], staged
-			c.loadDiffWithOptionsLocked(keepDiff)
+			if !specValid(validFiles[0], staged) {
+				c.loadDiffWithOptionsLocked(keepDiff)
+			}
 			return
 		}
 		if len(validFiles) == 0 && len(validFolders) == 1 {
@@ -1807,7 +1982,9 @@ func (c *Controller) reloadDiffWithOptionsLocked(files []model.FileChange, keepD
 		c.vm.SelectedChangeFiles, c.vm.SelectedChangeFolders = validFiles, validFolders
 		if lead != "" && slices.Contains(validFiles, lead) {
 			c.vm.SelectedFilePath, c.vm.SelectedFileStaged = lead, staged
-			c.loadDiffWithOptionsLocked(keepDiff)
+			if !specValid(lead, staged) {
+				c.loadDiffWithOptionsLocked(keepDiff)
+			}
 		} else {
 			c.diffRequest.stop()
 			c.vm.SelectedFilePath, c.vm.SelectedFileStaged = "", false
@@ -1817,7 +1994,9 @@ func (c *Controller) reloadDiffWithOptionsLocked(files []model.FileChange, keepD
 		return
 	}
 	if hasFile(files, c.vm.SelectedFilePath, c.vm.SelectedFileStaged) {
-		c.loadDiffWithOptionsLocked(keepDiff)
+		if !specValid(c.vm.SelectedFilePath, c.vm.SelectedFileStaged) {
+			c.loadDiffWithOptionsLocked(keepDiff)
+		}
 		return
 	}
 	folder, staged := c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged
@@ -1863,15 +2042,28 @@ func (c *Controller) loadDiffLocked() {
 }
 
 func (c *Controller) loadDiffWithOptionsLocked(keepExisting bool) {
+	c.stopPrefetchLocked()
+	if cacheKey, cacheable := c.diffCacheKeyLocked(); cacheable {
+		if cached, ok := c.cachedDiffLocked(cacheKey); ok {
+			c.diffRequest.stop()
+			c.vm.CurrentDiff = cached
+			c.vm.DiffLoading, c.vm.DiffEnhancing = false, false
+			c.vm.LFSDiffLocalPresence = views.LFSLocalUnknown
+			c.vm.DiffRevision++
+			c.schedulePrefetchLocked()
+			return
+		}
+	}
 	target, path := c.vm.SelectedWorktreePath, c.vm.SelectedFilePath
 	tab, commit, compare := c.vm.MiddleTab, c.vm.SelectedCommitHash, c.vm.CompareCommitHash
 	stashed := c.vm.SelectedStash
+	cacheKey, cacheable := c.diffCacheKeyLocked()
 	options := diff.DiffOptions{
 		Staged: c.vm.SelectedFileStaged, Force: c.diffForced, Highlight: true, IgnoreWhitespace: c.vm.IgnoreWhitespace,
 		TableDiffOptions: diff.TableDiffOptions{Format: c.vm.TableFormat, Keys: c.vm.TableKeys, AlignByRow: c.vm.TableAlignByRow},
 	}
 	services := c.services.Load()
-	c.loadDiffPhasesWithOptionsLocked(target, keepExisting, func(ctx context.Context, publish func(model.FileDiff)) (model.FileDiff, error) {
+	c.loadDiffPhasesWithCacheLocked(target, keepExisting, cacheable, cacheKey, func(ctx context.Context, publish func(model.FileDiff)) (model.FileDiff, error) {
 		options.PublishPreview = publish
 		var result model.FileDiff
 		var err error
@@ -1897,16 +2089,17 @@ func (c *Controller) loadDiffWithOptionsLocked(keepExisting bool) {
 }
 
 func (c *Controller) loadDiffPhasesLocked(target string, work func(context.Context, func(model.FileDiff)) (model.FileDiff, error)) {
-	c.loadDiffPhasesWithOptionsLocked(target, false, work)
+	c.loadDiffPhasesWithCacheLocked(target, false, false, diffCacheKey{}, work)
 }
 
-func (c *Controller) loadDiffPhasesWithOptionsLocked(target string, keepExisting bool, work func(context.Context, func(model.FileDiff)) (model.FileDiff, error)) {
+func (c *Controller) loadDiffPhasesWithCacheLocked(target string, keepExisting, cacheable bool, cacheKey diffCacheKey, work func(context.Context, func(model.FileDiff)) (model.FileDiff, error)) {
 	if !keepExisting {
 		c.vm.CurrentDiff = nil
 	}
 	c.vm.DiffLoading, c.vm.DiffEnhancing = c.vm.CurrentDiff == nil, false
 	generation := c.diffRequest.generation + 1
 	var presence views.LFSPresence
+	var hasLFSPointer bool
 	previewPublished := false
 	loadLocked(c, &c.diffRequest, func(ctx context.Context) (model.FileDiff, error) {
 		result, err := work(ctx, func(preview model.FileDiff) {
@@ -1923,6 +2116,7 @@ func (c *Controller) loadDiffPhasesWithOptionsLocked(target string, keepExisting
 			})
 		})
 		if err == nil {
+			_, _, hasLFSPointer = lfs.ParseDiffPointers(result)
 			presence = lfsDiffLocalPresence(target, result)
 		}
 		return result, err
@@ -1934,8 +2128,133 @@ func (c *Controller) loadDiffPhasesWithOptionsLocked(target string, keepExisting
 			}
 			c.vm.CurrentDiff = &result
 			c.vm.LFSDiffLocalPresence = presence
+			if cacheable && !hasLFSPointer {
+				c.cacheDiffLocked(cacheKey, c.vm.CurrentDiff)
+			}
+			c.schedulePrefetchLocked()
 		}
 		c.showErrorLocked(err)
+	})
+}
+
+func (c *Controller) stopPrefetchLocked() {
+	if c.prefetchTimer != nil {
+		c.prefetchTimer.Stop()
+		c.prefetchTimer = nil
+	}
+	c.prefetchRequest.stop()
+}
+
+func (c *Controller) schedulePrefetchLocked() {
+	if c.ctx == nil || c.ctx.Err() != nil || c.services.Load() == nil {
+		return
+	}
+	if c.vm.SelectedWorktreePath == "" || c.vm.MiddleTab != views.TabHistory || c.vm.SelectedStash != nil {
+		return
+	}
+	if c.vm.BusyMessage != "" || c.vm.Scanning || c.vm.BatchRunning {
+		return
+	}
+	if c.prefetchTimer != nil {
+		c.prefetchTimer.Stop()
+		c.prefetchTimer = nil
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(idlePrefetchDelay, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.prefetchTimer != timer || c.ctx.Err() != nil {
+			return
+		}
+		c.prefetchTimer = nil
+		c.runIdlePrefetchLocked()
+	})
+	c.prefetchTimer = timer
+}
+
+func (c *Controller) runIdlePrefetchLocked() {
+	vm := &c.vm
+	if vm.SelectedWorktreePath == "" || vm.MiddleTab != views.TabHistory || vm.SelectedStash != nil ||
+		vm.BusyMessage != "" || vm.Scanning || vm.BatchRunning {
+		return
+	}
+	if c.prefetchRequest.cancel != nil || c.diffRequest.cancel != nil || c.commitFilesRequest.cancel != nil ||
+		c.compareRequest.cancel != nil || c.historyRequest.cancel != nil || c.changesRequest.cancel != nil {
+		return
+	}
+	services := c.services.Load()
+	if services == nil {
+		return
+	}
+	target := vm.SelectedWorktreePath
+
+	if vm.SelectedCommitHash != "" && vm.SelectedFilePath != "" {
+		files := vm.CommitFiles
+		if vm.CompareCommitHash != "" {
+			files = vm.CompareFiles
+		}
+		if idx := slices.IndexFunc(files, func(f model.FileChange) bool { return f.Path == vm.SelectedFilePath }); idx >= 0 && idx+1 < len(files) {
+			next := files[idx+1]
+			if !next.IsBinary && next.Additions+next.Deletions <= prefetchMaxDiffLines {
+				key := makeDiffCacheKey(target, vm.SelectedCommitHash, vm.CompareCommitHash, next.Path, vm.IgnoreWhitespace, "", nil, false, false)
+				if !c.hasCachedDiffLocked(key) {
+					commit, compare, path := vm.SelectedCommitHash, vm.CompareCommitHash, next.Path
+					opts := diff.DiffOptions{Highlight: true, IgnoreWhitespace: vm.IgnoreWhitespace}
+					c.startPrefetchLocked(func(ctx context.Context) (func(), error) {
+						var result model.FileDiff
+						var err error
+						if compare != "" {
+							result, err = services.diff.GetRangeFileDiff(ctx, target, commit, compare, path, opts)
+						} else {
+							result, err = services.history.GetCommitFileDiff(ctx, target, commit, path, opts)
+						}
+						if err != nil {
+							return nil, err
+						}
+						if _, _, isLFS := lfs.ParseDiffPointers(result); isLFS {
+							return nil, nil
+						}
+						return func() { c.cacheDiffLocked(key, &result) }, nil
+					})
+					return
+				}
+			}
+		}
+	}
+
+	if vm.CompareCommitHash == "" && vm.SelectedCommitHash != "" && len(vm.Commits) > 1 {
+		if idx := commitIndex(vm.Commits, vm.SelectedCommitHash); idx >= 0 && idx+1 < len(vm.Commits) {
+			nextHash := vm.Commits[idx+1].Hash
+			repoKey := cmp.Or(vm.SelectedRepoPath, target)
+			if nextHash != "" && !c.hasCachedCommitFilesLocked(repoKey, nextHash) {
+				c.startPrefetchLocked(func(ctx context.Context) (func(), error) {
+					files, err := services.history.GetCommitFiles(ctx, target, nextHash)
+					if err != nil {
+						return nil, err
+					}
+					return func() { c.cacheCommitFilesLocked(repoKey, nextHash, files) }, nil
+				})
+			}
+		}
+	}
+}
+
+func (c *Controller) startPrefetchLocked(work func(context.Context) (func(), error)) {
+	c.prefetchRequest.stop()
+	ctx, cancel := context.WithCancel(c.ctx)
+	c.prefetchRequest.cancel = cancel
+	generation := c.prefetchRequest.generation
+	c.startLocked(func() {
+		defer cancel()
+		apply, err := work(ctx)
+		c.mu.Lock()
+		if c.ctx.Err() == nil && c.prefetchRequest.generation == generation {
+			c.prefetchRequest.cancel = nil
+			if err == nil && apply != nil {
+				apply()
+			}
+		}
+		c.mu.Unlock()
 	})
 }
 
@@ -2071,6 +2390,7 @@ func (c *Controller) runLocked(target, message, refreshRepo string, work func(co
 }
 
 func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesOnly bool, work func(context.Context) error, complete func(error)) {
+	c.stopPrefetchLocked()
 	c.vm.BusyMessage = message
 	ctx, cancel := context.WithCancel(c.ctx)
 	c.opCancel = cancel
@@ -2089,32 +2409,97 @@ func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesO
 		if err == nil {
 			err = work(ctx)
 		}
-		var refreshErr error
-		if refreshRepo != "" {
-			_, refreshErr = c.services.Load().workspace.RefreshRepo(c.ctx, refreshRepo)
+		if refreshRepo == "" {
+			c.change(func() {
+				c.opCancel = nil
+				c.vm.BusyMessage = ""
+				if changesOnly {
+					c.invalidateWorktreeChangesLocked(cacheRepo)
+				} else {
+					c.invalidateWorktreeCacheLocked(cacheRepo)
+				}
+				if complete != nil {
+					complete(err)
+				}
+				if ctx.Err() == context.Canceled && err != nil {
+					c.toastLocked(views.ToastInfo, "Operation cancelled.")
+				} else {
+					c.showErrorLocked(err)
+				}
+				c.refreshAfterFocusLocked(nil)
+			})
+			return
 		}
-		c.change(func() {
-			c.opCancel = nil
-			c.vm.BusyMessage = ""
-			if changesOnly {
-				c.invalidateWorktreeChangesLocked(cacheRepo)
-			} else {
-				c.invalidateWorktreeCacheLocked(cacheRepo)
-			}
-			if refreshRepo != "" {
+
+		// Kick off pane reload in parallel with workspace.RefreshRepo when the active
+		// worktree still exists on disk (removed worktrees wait for syncReposLocked).
+		c.mu.Lock()
+		selectedWT := ""
+		if c.vm.SelectedRepoPath == refreshRepo {
+			selectedWT = c.vm.SelectedWorktreePath
+		}
+		c.mu.Unlock()
+		canEarlyReload := false
+		if selectedWT != "" {
+			_, statErr := os.Stat(selectedWT)
+			canEarlyReload = statErr == nil
+		}
+
+		reloadedEarly := false
+		if canEarlyReload {
+			c.change(func() {
+				if changesOnly {
+					c.invalidateWorktreeChangesLocked(cacheRepo)
+				} else {
+					c.invalidateWorktreeCacheLocked(cacheRepo)
+				}
 				if c.suppressWatcherUntil == nil {
 					c.suppressWatcherUntil = make(map[string]time.Time)
 				}
 				c.suppressWatcherUntil[refreshRepo] = time.Now().Add(watcherEchoWindow)
-				c.syncReposLocked()
-				if c.vm.SelectedRepoPath == refreshRepo {
+				if c.vm.SelectedRepoPath == refreshRepo && c.vm.SelectedWorktreePath == selectedWT {
+					reloadedEarly = true
 					c.vm.Changes = nil
+					c.vm.StagedChangeCount = 0
 					c.vm.ChangesRevision++
 					if changesOnly && !c.vm.OperationState.InProgress {
 						c.reloadChangesOnlyLocked()
 					} else {
-						c.reloadTargetLocked()
+						c.reloadTargetWithFlagsLocked(false, false, false)
 					}
+				}
+			})
+		}
+
+		ws := c.services.Load().workspace
+		_, refreshErr := ws.RefreshRepo(c.ctx, refreshRepo)
+		repos := ws.GetCached()
+		c.change(func() {
+			c.opCancel = nil
+			c.vm.BusyMessage = ""
+			if !reloadedEarly {
+				if changesOnly {
+					c.invalidateWorktreeChangesLocked(cacheRepo)
+				} else {
+					c.invalidateWorktreeCacheLocked(cacheRepo)
+				}
+			}
+			if c.suppressWatcherUntil == nil {
+				c.suppressWatcherUntil = make(map[string]time.Time)
+			}
+			c.suppressWatcherUntil[refreshRepo] = time.Now().Add(watcherEchoWindow)
+			prevWT := c.vm.SelectedWorktreePath
+			if ws == c.services.Load().workspace {
+				c.syncReposLocked(repos)
+			}
+			if !reloadedEarly && c.vm.SelectedRepoPath == refreshRepo && c.vm.SelectedWorktreePath == prevWT {
+				c.vm.Changes = nil
+				c.vm.StagedChangeCount = 0
+				c.vm.ChangesRevision++
+				if changesOnly && !c.vm.OperationState.InProgress {
+					c.reloadChangesOnlyLocked()
+				} else {
+					c.reloadTargetWithFlagsLocked(false, false, false)
 				}
 			}
 			if complete != nil {
@@ -2165,6 +2550,7 @@ func (c *Controller) batch(group, operation string) {
 		c.startLocked(func() {
 			defer cancel()
 			result, err := work(ctx, paths)
+			repos := ws.GetCached()
 			c.change(func() {
 				c.opCancel = nil
 				for _, repo := range paths {
@@ -2173,9 +2559,12 @@ func (c *Controller) batch(group, operation string) {
 				c.vm.BatchRunning, c.vm.BusyMessage = false, ""
 				c.vm.BatchProgress = &model.BatchProgress{Operation: operation, Completed: len(result.Items), Total: len(paths)}
 				c.vm.LastBatch = &result
-				c.syncReposLocked()
+				if ws == c.services.Load().workspace {
+					c.syncReposLocked(repos)
+				}
 				if slices.Contains(paths, c.vm.SelectedRepoPath) {
 					c.vm.Changes = nil
+					c.vm.StagedChangeCount = 0
 					c.vm.ChangesRevision++
 					c.reloadTargetLocked()
 				}
@@ -2477,22 +2866,50 @@ func (c *Controller) commitWithPush(pushAfter bool) {
 		target := c.vm.SelectedWorktreePath
 		opts := diff.CommitOptions{Message: c.vm.CommitMessage, Amend: c.vm.Amend}
 		subjectEdit, descriptionEdit := c.vm.InputEdits.CommitSubject, c.vm.InputEdits.CommitDescription
+		clearDraftLocked := func() {
+			if c.vm.SelectedWorktreePath == target && c.vm.InputEdits.CommitSubject == subjectEdit &&
+				c.vm.InputEdits.CommitDescription == descriptionEdit && c.vm.Amend == opts.Amend {
+				c.setCommitDraftLocked("", "")
+				c.vm.Amend = false
+			}
+		}
 		c.vm.Committing = true
+		committed, pushed := false, false
 		c.writeLocked(target, "Committing…", func(ctx context.Context) error {
-			_, err := c.services.Load().diff.Commit(ctx, target, opts)
+			if _, err := c.services.Load().diff.Commit(ctx, target, opts); err != nil {
+				return err
+			}
+			committed = true
+			if !pushAfter {
+				return nil
+			}
+			shouldPush := false
+			c.change(func() {
+				c.vm.Committing = false
+				clearDraftLocked()
+				if c.vm.SelectedWorktreePath == target {
+					shouldPush = true
+					c.vm.Pushing, c.vm.SyncRunning = true, true
+					c.vm.BusyMessage = "Pushing…"
+				}
+			})
+			if !shouldPush {
+				return nil
+			}
+			pushed = true
+			_, err := c.services.Load().diff.Push(ctx, target, diff.PushOptions{})
 			return err
 		}, func(err error) {
-			c.vm.Committing = false
+			c.vm.Committing, c.vm.Pushing, c.vm.SyncRunning = false, false, false
+			if committed && !pushAfter {
+				clearDraftLocked()
+			}
 			if err == nil {
-				if c.vm.SelectedWorktreePath == target && c.vm.InputEdits.CommitSubject == subjectEdit &&
-					c.vm.InputEdits.CommitDescription == descriptionEdit && c.vm.Amend == opts.Amend {
-					c.setCommitDraftLocked("", "")
-					c.vm.Amend = false
+				if pushed {
+					c.toastLocked(views.ToastSuccess, "Branch pushed.")
+				} else {
+					c.toastLocked(views.ToastSuccess, "Commit created.")
 				}
-				if pushAfter && c.vm.SelectedWorktreePath == target && c.pushLocked() {
-					return
-				}
-				c.toastLocked(views.ToastSuccess, "Commit created.")
 			}
 		})
 		return true
@@ -2583,7 +3000,7 @@ func (c *Controller) loadHealthLocked() {
 	}, func(report model.HealthReport, err error) {
 		c.vm.HealthLoading, c.vm.HealthReport = false, &report
 		c.healthStatus[repo] = report.Status
-		c.syncReposLocked()
+		c.syncReposLocked(slices.Clone(c.repos))
 		c.showErrorLocked(err)
 	})
 }

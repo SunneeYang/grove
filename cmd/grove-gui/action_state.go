@@ -158,7 +158,8 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 		var tagPushError error
 		var flowConflict bool
 		c.writeLocked(target, message, func(ctx context.Context) error {
-			state, err := c.branch.OperationState(ctx, target)
+			services := c.services.Load()
+			state, err := services.branch.InProgressOperation(ctx, target)
 			if err != nil {
 				return err
 			}
@@ -166,14 +167,14 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 				return errors.New("Continue or abort the current operation first.")
 			}
 			if d.Kind == views.ActionGitFlowFinish {
-				result, err := c.gitFlow.Finish(ctx, target, d.FlowKind, d.Target.Name, gitflow.FinishOptions{
+				result, err := services.gitFlow.Finish(ctx, target, d.FlowKind, d.Target.Name, gitflow.FinishOptions{
 					DeleteBranch: input.Option, NoTag: !input.CreateTag, TagMessage: input.SecondaryText,
 				})
 				if !result.HasConflicts {
 					return err
 				}
 				flowConflict = true
-				operation, err := c.branch.OperationState(ctx, target)
+				operation, err := services.branch.OperationState(ctx, target)
 				if err != nil {
 					operation = model.RepoOperationState{Kind: model.OpMerge, InProgress: true, HasConflicts: true, ConflictFiles: result.ConflictFiles}
 				}
@@ -184,6 +185,7 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 					c.branchStateRequest.stop()
 					c.vm.BranchesLoading = false
 					c.vm.OperationState = operation
+					c.updateStagedChangeCountLocked()
 					c.vm.RefsRevision++
 					c.vm.ChangesRevision++
 					c.setRepoOperationLocked(target, operation.Kind)
@@ -199,7 +201,7 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 				return err
 			}
 			if d.Kind == views.ActionCreateTag && input.Option {
-				_, tagPushError = c.branch.PushTag(ctx, target, name)
+				_, tagPushError = services.branch.PushTag(ctx, target, name)
 			}
 			return nil
 		}, func(err error) {
@@ -272,50 +274,51 @@ func actionSuccess(kind views.ActionKind, dropAction string) string {
 }
 
 func (c *Controller) executeAction(ctx context.Context, repo string, d views.ActionDialog, in views.ActionInput, name string) error {
+	services := c.services.Load()
 	switch d.Kind {
 	case views.ActionNewBranch:
-		_, err := c.branch.CreateBranch(ctx, repo, name, d.Base, in.Option)
+		_, err := services.branch.CreateBranch(ctx, repo, name, d.Base, in.Option)
 		return err
 	case views.ActionRenameBranch:
-		_, err := c.branch.RenameBranch(ctx, repo, d.Target.Name, name)
+		_, err := services.branch.RenameBranch(ctx, repo, d.Target.Name, name)
 		return err
 	case views.ActionCreateTag:
-		_, err := c.branch.CreateTag(ctx, repo, name, d.Base, strings.TrimSpace(in.SecondaryText))
+		_, err := services.branch.CreateTag(ctx, repo, name, d.Base, strings.TrimSpace(in.SecondaryText))
 		return err
 	case views.ActionDeleteTag:
-		_, err := c.branch.DeleteTag(ctx, repo, d.Tag.Name, in.Option)
+		_, err := services.branch.DeleteTag(ctx, repo, d.Tag.Name, in.Option)
 		return err
 	case views.ActionGitFlowInit:
-		return c.gitFlow.Init(ctx, repo, in.FlowConfig)
+		return services.gitFlow.Init(ctx, repo, in.FlowConfig)
 	case views.ActionGitFlowStart:
-		changes, err := c.services.Load().diff.ListChanges(ctx, repo)
+		changes, err := services.diff.ListChanges(ctx, repo)
 		if err != nil {
 			return err
 		}
 		if len(changes) != 0 {
 			return gitflow.ErrDirtyWorkingTree
 		}
-		_, err = c.gitFlow.Start(ctx, repo, d.FlowKind, name)
+		_, err = services.gitFlow.Start(ctx, repo, d.FlowKind, name)
 		return err
 	case views.ActionDeleteBranch:
-		_, err := c.branch.DeleteBranch(ctx, repo, d.Target.Name, d.Unmerged && in.Option)
+		_, err := services.branch.DeleteBranch(ctx, repo, d.Target.Name, d.Unmerged && in.Option)
 		return err
 	case views.ActionReset:
-		_, err := c.branch.Reset(ctx, repo, d.Commit.Hash, in.ResetMode)
+		_, err := services.branch.Reset(ctx, repo, d.Commit.Hash, in.ResetMode)
 		return err
 	case views.ActionSaveStash:
 		opts := stash.SaveOptions{Message: name, IncludeUntracked: in.Option}
 		if d.File != "" {
 			opts.Paths = []string{d.File}
 		}
-		_, err := c.services.Load().stash.Save(ctx, repo, opts)
+		_, err := services.stash.Save(ctx, repo, opts)
 		return err
 	case views.ActionDropStash:
 		ref, err := c.resolveStash(ctx, repo, d.Stash)
 		if err != nil {
 			return err
 		}
-		return c.services.Load().stash.Drop(ctx, repo, ref)
+		return services.stash.Drop(ctx, repo, ref)
 	case views.ActionBranchDrop:
 		return c.executeBranchDrop(ctx, repo, d, in)
 	default:
@@ -324,14 +327,15 @@ func (c *Controller) executeAction(ctx context.Context, repo string, d views.Act
 }
 
 func (c *Controller) executeBranchDrop(ctx context.Context, repo string, d views.ActionDialog, in views.ActionInput) error {
+	branchSvc := c.branchService()
 	var err error
 	switch {
 	case in.DropAction == "merge" && !d.Target.IsRemote:
-		_, err = c.branch.MergeBranchInto(ctx, repo, d.Source.FullRef, d.Target.FullRef, in.Option)
+		_, err = branchSvc.MergeBranchInto(ctx, repo, d.Source.FullRef, d.Target.FullRef, in.Option)
 	case in.DropAction == "rebase" && !d.Source.IsRemote:
-		_, err = c.branch.RebaseBranchOnto(ctx, repo, d.Source.FullRef, d.Target.FullRef)
+		_, err = branchSvc.RebaseBranchOnto(ctx, repo, d.Source.FullRef, d.Target.FullRef)
 	case in.DropAction == "ff" && !d.Target.IsRemote:
-		_, err = c.branch.FastForwardBranchTo(ctx, repo, d.Target.FullRef, d.Source.FullRef)
+		_, err = branchSvc.FastForwardBranchTo(ctx, repo, d.Target.FullRef, d.Source.FullRef)
 		if err != nil {
 			err = fmt.Errorf("Fast-forward failed. If the branches have diverged, use Merge or Rebase. %w", err)
 		}
@@ -346,19 +350,19 @@ func (c *Controller) executeBranchDrop(ctx context.Context, repo string, d views
 
 func (c *Controller) pushBranch(name string) {
 	c.runBranch("", "Pushing branch…", "Pushed branch.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
-		return c.branch.PushBranch(ctx, target, name)
+		return c.branchService().PushBranch(ctx, target, name)
 	})
 }
 
 func (c *Controller) cherryPick(hash string) {
 	c.runBranch("", "Cherry-picking commit…", "Cherry-picked commit.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
-		return c.branch.CherryPick(ctx, target, hash)
+		return c.branchService().CherryPick(ctx, target, hash)
 	})
 }
 
 func (c *Controller) revert(hash string) {
 	c.runBranch("", "Reverting commit…", "Reverted commit.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
-		return c.branch.Revert(ctx, target, hash)
+		return c.branchService().Revert(ctx, target, hash)
 	})
 }
 
@@ -467,7 +471,7 @@ func (c *Controller) runStash(item model.StashItem, pop bool) {
 			message, success, run = "Popping stash…", "Popped stash.", c.services.Load().stash.Pop
 		}
 		c.writeLocked(target, message, func(ctx context.Context) error {
-			state, err := c.branch.OperationState(ctx, target)
+			state, err := c.branchService().InProgressOperation(ctx, target)
 			if err != nil {
 				return err
 			}
