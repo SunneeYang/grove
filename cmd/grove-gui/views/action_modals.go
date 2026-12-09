@@ -242,17 +242,28 @@ func actionFooter(p theme.Palette, closeDialog func(), confirm func()) {
 func ErrorDetailModal(palette func() theme.Palette, toast *ToastMessage, open *ui.Signal[bool]) {
 	text := toastCopyText(toast)
 	ctx := ui.Current()
-	operationReportModal(palette, open, "Error Details", func() { ctx.WriteClipboard(text) }, func(p theme.Palette, _ func()) {
+	operationReportModal(palette, open, "Error Details", func() { ctx.WriteClipboard(text) }, true, func(p theme.Palette, _ func()) {
 		ui.Text(text).Selectable().Style(s.Width(s.Fill), s.BreakAll(true), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta), s.TextColor(p.TextPrimary))
 	})
 }
 
 func BatchReportModal(palette func() theme.Palette, result *model.BatchResult, open *ui.Signal[bool], selectRepo func(string)) {
-	operationReportModal(palette, open, "Batch Report", nil, func(p theme.Palette, closeDialog func()) {
+	type reportItem struct {
+		idx  int
+		item model.BatchItemResult
+	}
+	var items []reportItem
+	if result != nil {
 		for _, item := range result.Items {
 			if item.Error == "" && !item.Skipped {
 				continue
 			}
+			items = append(items, reportItem{idx: len(items), item: item})
+		}
+	}
+	operationReportModal(palette, open, "Batch Report", nil, false, func(p theme.Palette, closeDialog func()) {
+		ui.List(items, func(entry reportItem) int { return entry.idx }, func(entry reportItem, _ ui.ListRow) {
+			item := entry.item
 			name := cmp.Or(item.RepoName, filepath.Base(item.RepoPath))
 			status, reason, color := "Failed", item.Error, p.Danger
 			if item.Skipped {
@@ -268,27 +279,29 @@ func BatchReportModal(palette func() theme.Palette, result *model.BatchResult, o
 			} else {
 				row = ui.Column()
 			}
-			row.Style(s.Width(s.Fill), s.Gap(5), s.Padding(8, 10), s.Radius(theme.RadiusMd),
-				s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline)).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-					Badge(p, status, color, color.Alpha(.12))
-					fg := p.TextPrimary
-					if jump {
-						fg = p.Accent
-					}
-					ui.Text(name).Style(s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
-						s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"))
-					if jump {
-						vecRight(fg)
-					}
+			ui.Box().Style(s.Width(s.Fill), s.Padding(0, 0, 8, 0)).Children(func() {
+				row.Style(s.Width(s.Fill), s.Gap(5), s.Padding(8, 10), s.Radius(theme.RadiusMd),
+					s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline)).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+						Badge(p, status, color, color.Alpha(.12))
+						fg := p.TextPrimary
+						if jump {
+							fg = p.Accent
+						}
+						ui.Text(name).Style(s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
+							s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"))
+						if jump {
+							vecRight(fg)
+						}
+					})
+					ui.Text(reason).Style(s.Width(s.Fill), s.BreakAll(true), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta), s.TextColor(p.TextSecondary))
 				})
-				ui.Text(reason).Style(s.Width(s.Fill), s.BreakAll(true), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta), s.TextColor(p.TextSecondary))
 			})
-		}
+		}).EstimatedRowHeight(72).Overscan(4).Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1), s.Padding(12, 16, 4, 16))
 	})
 }
 
-func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], title string, copyText func(), content func(theme.Palette, func())) {
+func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], title string, copyText func(), scrollBody bool, content func(theme.Palette, func())) {
 	size := ui.Current().Size()
 	closeDialog := func() { open.Set(false) }
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
@@ -300,9 +313,13 @@ func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], t
 			s.Shadow(func() []s.BoxShadow { return modalShadowFor(palette()) }), s.Overflow(s.Clip), modalPanelTransition())
 		ui.DynamicOn(palette, func(p theme.Palette) {
 			actionHeader(p, title, "", closeDialog)
-			ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(8)).Children(func() { content(p, closeDialog) })
-			})
+			if scrollBody {
+				ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(8)).Children(func() { content(p, closeDialog) })
+				})
+			} else {
+				content(p, closeDialog)
+			}
 			ui.Row().Style(s.Width(s.Fill), s.Padding(10, 16), s.Gap(8), s.Justify(s.End), s.NoShrink(true),
 				s.Background(p.BgPane), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline)).Children(func() {
 				if copyText != nil {

@@ -125,14 +125,32 @@ func graphColumnWidth(maxLanes int) float32 {
 	return min(theme.CommitGraphMaxWidth, max(theme.CommitGraphMinWidth, float32(maxLanes)*theme.CommitGraphLanePitch+16))
 }
 
+type branchRefSet struct {
+	list    []model.BranchInfo
+	remotes map[string]struct{}
+}
+
+func remoteBranchSet(branches []model.BranchInfo) map[string]struct{} {
+	if len(branches) == 0 {
+		return nil
+	}
+	remotes := make(map[string]struct{})
+	for _, b := range branches {
+		if b.IsRemote {
+			remotes[b.Name] = struct{}{}
+		}
+	}
+	return remotes
+}
+
 func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Actions, scroll *listScroll) {
 	width := func() s.Length {
 		return s.Px(max(graphColumnWidth(read().CommitMaxLanes), palette().FontCaption*4.2))
 	}
-	branches := ui.NewMemoFunc(func() *[]model.BranchInfo {
+	branches := ui.NewMemoFunc(func() *branchRefSet {
 		value := read().Branches
-		return &value
-	}, func(a, b *[]model.BranchInfo) bool { return slices.Equal(*a, *b) })
+		return &branchRefSet{list: value, remotes: remoteBranchSet(value)}
+	}, func(a, b *branchRefSet) bool { return slices.Equal(a.list, b.list) })
 	type rows struct {
 		revision uint64
 		items    []model.CommitItem
@@ -227,10 +245,11 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 				return false
 			})
 		activePane := ui.NewMemo(func() bool { return ctx.WindowActive().Get() && listBox.FocusWithin() }).Get
+		now := time.Now()
 		listBox.Children(func() {
 			list = ui.List(func() []model.CommitItem { return commits.Get().items }, func(c model.CommitItem) string { return c.Hash },
 				func(c model.CommitItem, _ ui.ListRow) {
-					commitGraphRow(palette, c, width, authorWidth, dateWidth, act, branches.Get, read, activePane)
+					commitGraphRowWithRemotes(palette, c, now, width, authorWidth, dateWidth, act, branches.Get, read, activePane)
 				}).
 				RowHeight(ui.Untrack(palette).CommitRowHeight).Overscan(14).NearEnd(25).
 				EndReached(func(int) { safeCall(act.LoadMoreCommits) }).
@@ -301,6 +320,14 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 }
 
 func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func() s.Length, authorWidth, dateWidth func() float32, act Actions, branches func() *[]model.BranchInfo, read func() *ViewModel, activePane ...func() bool) {
+	now := time.Now()
+	commitGraphRowWithRemotes(palette, c, now, width, authorWidth, dateWidth, act, func() *branchRefSet {
+		list := *branches()
+		return &branchRefSet{list: list, remotes: remoteBranchSet(list)}
+	}, read, activePane...)
+}
+
+func commitGraphRowWithRemotes(palette func() theme.Palette, c model.CommitItem, now time.Time, width func() s.Length, authorWidth, dateWidth func() float32, act Actions, branches func() *branchRefSet, read func() *ViewModel, activePane ...func() bool) {
 	endpoint := func() string {
 		vm := read()
 		if vm.CompareCommitHash != "" {
@@ -393,12 +420,11 @@ func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func
 		ui.Watch(func() s.Color { return background(hovered.Get()) }, func(_, _ s.Color) { graph.Repaint() })
 		type appearance struct {
 			palette  theme.Palette
-			selected bool
 			endpoint string
-			branches *[]model.BranchInfo
+			branches *branchRefSet
 		}
 		ui.DynamicOn(func() appearance {
-			return appearance{palette(), selected(), endpoint(), branches()}
+			return appearance{palette(), endpoint(), branches()}
 		}, func(key appearance) {
 			p, badge := key.palette, key.endpoint
 
@@ -407,7 +433,7 @@ func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func
 			}
 			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(4), s.Align(s.Center), s.Overflow(s.Clip)).
 				Children(func() {
-					commitRefPills(p, c, *key.branches, false)
+					commitRefPillsWithRemotes(p, c, key.branches.remotes, false)
 					weight, color := s.Medium, p.TextPrimary
 					if c.Graph != nil && c.Graph.IsHead {
 						weight = s.Semibold
@@ -435,7 +461,7 @@ func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func
 					}
 					return p.TextMuted
 				}), s.SingleLine(true))
-			ui.Text(historyDate(c.Date, time.Now())).Tooltip(c.Date.Format(time.RFC3339)).
+			ui.Text(historyDate(c.Date, now)).Tooltip(c.Date.Format(time.RFC3339)).
 				Style(s.Width(func() s.Length { return s.Px(dateWidth()) }), s.NoShrink(true), s.TextAlign(s.End), s.FontFeatures("tnum"),
 					s.FontSize(p.FontCaption), s.TextColor(p.TextMuted), s.SingleLine(true))
 		})
@@ -527,6 +553,10 @@ type refPillAppearance struct {
 }
 
 func refPillStyle(p theme.Palette, ref string, lane int, branches []model.BranchInfo) refPillAppearance {
+	return refPillStyleWithRemotes(p, ref, lane, remoteBranchSet(branches))
+}
+
+func refPillStyleWithRemotes(p theme.Palette, ref string, lane int, remotes map[string]struct{}) refPillAppearance {
 	color := p.GraphLaneColors[lane%len(p.GraphLaneColors)]
 	switch {
 	case ref == "HEAD":
@@ -537,9 +567,7 @@ func refPillStyle(p theme.Palette, ref string, lane int, branches []model.Branch
 		return refPillAppearance{strings.TrimPrefix(ref, "tag: "), refTag, p.TagBadge, p.TagBadgeBg, p.TagBadgeBorder, s.Medium}
 	}
 	glyph := refBranch
-	if strings.HasPrefix(ref, "origin/") || slices.ContainsFunc(branches, func(b model.BranchInfo) bool {
-		return b.IsRemote && b.Name == ref
-	}) {
+	if _, ok := remotes[ref]; ok || strings.HasPrefix(ref, "origin/") {
 		glyph = refRemote
 	}
 	return refPillAppearance{ref, glyph, color.PillText, color.PillBg, color.PillBorder, s.Medium}
@@ -550,6 +578,10 @@ func isSymbolicRemoteHead(ref string) bool {
 }
 
 func commitRefPills(p theme.Palette, c model.CommitItem, branches []model.BranchInfo, wrap bool) {
+	commitRefPillsWithRemotes(p, c, remoteBranchSet(branches), wrap)
+}
+
+func commitRefPillsWithRemotes(p theme.Palette, c model.CommitItem, remotes map[string]struct{}, wrap bool) {
 	lane := 0
 	if c.Graph != nil {
 		lane = c.Graph.Color
@@ -562,7 +594,7 @@ func commitRefPills(p theme.Palette, c model.CommitItem, branches []model.Branch
 			continue
 		}
 		if count < visible {
-			refPill(p, refPillStyle(p, ref, lane, branches), ref, wrap)
+			refPill(p, refPillStyleWithRemotes(p, ref, lane, remotes), ref, wrap)
 			count++
 		} else {
 			extra = append(extra, ref)
@@ -704,30 +736,50 @@ func copyValue(text, label string, act Actions) func() {
 
 func commitInspector(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, diffView func()) {
 	ui.Column().Style(append(paneStyle, s.Background(func() s.Color { return palette().BgCanvas }), s.Overflow(s.Clip))...).Children(func() {
-		ui.Dynamic(func() {
-			vm, p := read(), palette()
+		type inspectorHeaderKey struct {
+			palette  theme.Palette
+			tab      CommitInspectorTab
+			hash     string
+			gitGUI   string
+			editor   string
+			external bool
+		}
+		ui.DynamicOn(func() inspectorHeaderKey {
+			vm := read()
+			apps := vm.externalApps()
+			return inspectorHeaderKey{
+				palette:  palette(),
+				tab:      vm.InspectorTab,
+				hash:     vm.SelectedCommitHash,
+				gitGUI:   apps.GitGUI,
+				editor:   apps.Editor,
+				external: act.OpenExternal != nil,
+			}
+		}, func(key inspectorHeaderKey) {
+			p := key.palette
 			ui.Row().Style(s.Width(s.Fill), s.Height(p.InspectorBarHeight), s.NoShrink(true), s.Padding(0, 10),
 				s.Gap(6), s.Align(s.Center), s.Background(p.BgPane), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline)).
 				Children(func() {
-					inspectorTab(p, "Commit", TabInspectorCommit, vm.InspectorTab, act.SetCommitInspectorTab)
-					inspectorTab(p, "Changes", TabInspectorChanges, vm.InspectorTab, act.SetCommitInspectorTab)
+					inspectorTab(p, "Commit", TabInspectorCommit, key.tab, act.SetCommitInspectorTab)
+					inspectorTab(p, "Changes", TabInspectorChanges, key.tab, act.SetCommitInspectorTab)
 					ui.Spacer()
-					if vm.SelectedCommitHash == "" {
+					if key.hash == "" {
 						return
 					}
+					vm := ui.Untrack(read)
 					ui.Row().Style(s.Gap(4), s.NoShrink(true)).Children(func() {
-						MiniAction(p, "Copy SHA", "Copy full commit SHA", false, copyCommit(vm.SelectedCommitHash, act)).Style(s.Height(max(20, p.SearchHeight-4)))
-						if act.OpenExternal != nil {
-							MiniAction(p, vm.gitGUILabel(), "Open repository in "+vm.gitGUILabel(), false, func() { act.OpenExternal(workspace.ToolGitGUI) }).Disabled(vm.externalApps().GitGUI == "").Style(s.Height(max(20, p.SearchHeight-4)))
-							MiniAction(p, vm.editorLabel(), "Open repository in "+vm.editorLabel(), false, func() { act.OpenExternal(workspace.ToolEditor) }).Disabled(vm.externalApps().Editor == "").Style(s.Height(max(20, p.SearchHeight-4)))
+						MiniAction(p, "Copy SHA", "Copy full commit SHA", false, copyCommit(key.hash, act)).Style(s.Height(max(20, p.SearchHeight-4)))
+						if key.external {
+							MiniAction(p, vm.gitGUILabel(), "Open repository in "+vm.gitGUILabel(), false, func() { act.OpenExternal(workspace.ToolGitGUI) }).Disabled(key.gitGUI == "").Style(s.Height(max(20, p.SearchHeight-4)))
+							MiniAction(p, vm.editorLabel(), "Open repository in "+vm.editorLabel(), false, func() { act.OpenExternal(workspace.ToolEditor) }).Disabled(key.editor == "").Style(s.Height(max(20, p.SearchHeight-4)))
 						}
 					})
 				})
 		})
 		ui.DynamicOn(func() string { return read().SelectedCommitHash }, func(hash string) {
 			if hash == "" {
-				ui.Dynamic(func() {
-					EmptyState(palette(), "Select a commit", "Choose a commit to inspect its message and changed files.")
+				ui.DynamicOn(palette, func(p theme.Palette) {
+					EmptyState(p, "Select a commit", "Choose a commit to inspect its message and changed files.")
 				})
 				return
 			}
@@ -735,18 +787,75 @@ func commitInspector(read func() *ViewModel, palette func() theme.Palette, act A
 			ui.DynamicOn(func() CommitInspectorTab { return read().InspectorTab }, func(tab CommitInspectorTab) {
 				if tab == TabInspectorCommit {
 					ui.ScrollView().Style(paneStyle...).Children(func() {
-						ui.Dynamic(func() {
-							vm, p := read(), palette()
+						type detailKey struct {
+							palette     theme.Palette
+							hash        string
+							subject     string
+							body        string
+							author      string
+							email       string
+							refsLen     int
+							parentsLen  int
+							branchesLen int
+							commitsLen  int
+						}
+						ui.DynamicOn(func() detailKey {
+							vm := read()
+							c := selectedCommit(vm)
+							if c == nil {
+								return detailKey{palette: palette()}
+							}
+							return detailKey{
+								palette:     palette(),
+								hash:        c.Hash,
+								subject:     c.Subject,
+								body:        c.Body,
+								author:      c.Author,
+								email:       c.Email,
+								refsLen:     len(c.Refs),
+								parentsLen:  len(c.Parents),
+								branchesLen: len(vm.Branches),
+								commitsLen:  len(vm.Commits),
+							}
+						}, func(key detailKey) {
+							if key.hash == "" {
+								return
+							}
+							vm := ui.Untrack(read)
 							if c := selectedCommit(vm); c != nil {
-								commitDetailCard(p, *c, vm, act)
+								commitDetailCard(key.palette, *c, vm, act)
 							}
 						})
 					})
 					return
 				}
-				ui.Dynamic(func() {
-					if c := selectedCommit(read()); c != nil {
-						commitSummary(palette(), *c, read().CommitFiles, act)
+				type summaryKey struct {
+					palette   theme.Palette
+					hash      string
+					subject   string
+					body      string
+					fileCount int
+				}
+				ui.DynamicOn(func() summaryKey {
+					vm := read()
+					c := selectedCommit(vm)
+					if c == nil {
+						return summaryKey{palette: palette()}
+					}
+					return summaryKey{
+						palette:   palette(),
+						hash:      c.Hash,
+						subject:   c.Subject,
+						body:      c.Body,
+						fileCount: len(vm.CommitFiles),
+					}
+				}, func(key summaryKey) {
+					if key.hash == "" {
+						return
+					}
+					vm := ui.Untrack(read)
+					if c := selectedCommit(vm); c != nil {
+						commitSummary(key.palette, *c, vm.CommitFiles, act)
 					}
 				})
 				ui.Split(splits.CommitFilesWidth, func() {
@@ -795,16 +904,38 @@ func inspectorTab(p theme.Palette, label string, tab, active CommitInspectorTab,
 
 func stashPreview(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, diffView func()) {
 	ui.Column().Style(paneStyle...).Children(func() {
-		ui.Dynamic(func() {
-			p, vm := palette(), read()
+		type stashHeaderKey struct {
+			palette theme.Palette
+			ref     string
+			branch  string
+			message string
+			blocked bool
+		}
+		ui.DynamicOn(func() stashHeaderKey {
+			vm := read()
+			if vm.SelectedStash == nil {
+				return stashHeaderKey{palette: palette()}
+			}
+			return stashHeaderKey{
+				palette: palette(),
+				ref:     vm.SelectedStash.Ref,
+				branch:  stashBranch(*vm.SelectedStash),
+				message: vm.SelectedStash.Message,
+				blocked: actionsBlocked(vm),
+			}
+		}, func(key stashHeaderKey) {
+			if key.ref == "" {
+				return
+			}
+			vm := ui.Untrack(read)
 			if vm.SelectedStash == nil {
 				return
 			}
-			item, blocked := *vm.SelectedStash, actionsBlocked(vm)
+			p, item, blocked := key.palette, *vm.SelectedStash, key.blocked
 			stageHeader(palette, 8).Children(func() {
 				Badge(p, item.Ref, p.Accent, p.AccentSubtle)
 				ui.Text("·").Style(s.TextColor(p.TextMuted))
-				ui.Text(stashBranch(item)).TooltipTruncated().Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
+				ui.Text(key.branch).TooltipTruncated().Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
 					s.MaxWidth(130), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
 				ui.Text("·").Style(s.TextColor(p.TextMuted))
 				ui.Text(item.Message).TooltipTruncated().Style(s.Grow(1), s.MinWidth(60), s.FontSize(p.FontBodySm),

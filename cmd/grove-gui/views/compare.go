@@ -27,10 +27,38 @@ func compareInspector(read func() *ViewModel, palette func() theme.Palette, act 
 	wide := ui.NewMemo(func() bool {
 		return size.Get().Width >= 480+max(0, palette().FontCaption-11)*26
 	})
+	type compareHeaderKey struct {
+		palette     theme.Palette
+		showSummary bool
+		labelA      string
+		labelB      string
+		loading     bool
+		failed      bool
+		fileCount   int
+		additions   int
+		deletions   int
+	}
 	pane.Children(func() {
-		ui.Dynamic(func() {
-			p, vm := palette(), read()
-			showSummary := wide.Get()
+		ui.DynamicOn(func() compareHeaderKey {
+			vm := read()
+			var additions, deletions int
+			for _, file := range vm.CompareFiles {
+				additions += file.Additions
+				deletions += file.Deletions
+			}
+			return compareHeaderKey{
+				palette:     palette(),
+				showSummary: wide.Get(),
+				labelA:      vm.CompareLabelA,
+				labelB:      vm.CompareLabelB,
+				loading:     vm.CompareFilesLoading,
+				failed:      vm.CompareFilesFailed,
+				fileCount:   len(vm.CompareFiles),
+				additions:   additions,
+				deletions:   deletions,
+			}
+		}, func(key compareHeaderKey) {
+			p := key.palette
 			ui.Row().Style(s.Width(s.Fill), s.Height(p.InspectorBarHeight), s.NoShrink(true), s.Padding(0, 10), s.Gap(6),
 				s.Align(s.Center), s.Background(p.BgPane), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline)).
 				Children(func() {
@@ -42,20 +70,15 @@ func compareInspector(read func() *ViewModel, palette func() theme.Palette, act 
 						ui.Text(value).Tooltip(value).Style(s.MinWidth(0), s.MaxWidth(140), s.Shrink(1), s.Font(theme.FontMono),
 							s.FontSize(p.FontCaption), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
 					}
-					if showSummary {
+					if key.showSummary {
 						text("Comparing")
 					}
-					label("A", vm.CompareLabelA)
+					label("A", key.labelA)
 					text("↔")
-					label("B", vm.CompareLabelB)
-					if showSummary && !vm.CompareFilesLoading && !vm.CompareFilesFailed {
-						telemetryNum(p, fmt.Sprintf("%d files", len(vm.CompareFiles)), p.TextMuted)
-						var additions, deletions int
-						for _, file := range vm.CompareFiles {
-							additions += file.Additions
-							deletions += file.Deletions
-						}
-						fileStats(p, additions, deletions, p.Added, p.Removed)
+					label("B", key.labelB)
+					if key.showSummary && !key.loading && !key.failed {
+						telemetryNum(p, fmt.Sprintf("%d files", key.fileCount), p.TextMuted)
+						fileStats(p, key.additions, key.deletions, p.Added, p.Removed)
 					}
 					ui.Spacer()
 					height := max(20, p.SearchHeight-4)

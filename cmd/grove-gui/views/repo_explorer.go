@@ -18,18 +18,66 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 	query := splits.refQuery
 	draggingRef, dragOverRef := ui.NewSignal(""), ui.NewSignal("")
 	ui.Column().Style(append(paneStyle, s.Background(func() s.Color { return palette().BgPane }), s.Overflow(s.Clip))...).Children(func() {
+		type explorerHeaderKey struct {
+			palette      theme.Palette
+			title        string
+			tip          string
+			hasRepo      bool
+			lfsEnabled   bool
+			pointerCount int
+			tight        bool
+			flowActive   bool
+			disabled     bool
+		}
 		ui.Row().Style(
 			s.Width(s.Fill), s.Height(func() s.Length { return s.Px(palette().SubHeaderHeight) }), s.NoShrink(true),
 			s.Padding(0, 8, 0, 10), s.Gap(4), s.Align(s.Center),
 			s.Background(func() s.Color { return palette().BgPane }),
 			s.BorderWidth(0, 0, 1, 0), s.BorderColor(func() s.Color { return palette().BorderHairline }),
 		).Children(func() {
-			ui.Dynamic(func() { repoNavigatorHeader(palette(), read, act, width()) })
+			ui.DynamicOn(func() explorerHeaderKey {
+				vm := read()
+				title, tip := "No repository", ""
+				if repo := vm.SelectedRepo; repo != nil {
+					title, tip = repo.Name, repo.Name
+					if repo.Group != "" {
+						tip = repo.Group + " / " + title
+					}
+				}
+				cfg := vm.GitFlow
+				_, _, flowMatch := matchGitFlowBranch(cfg, checkedOutBranch(*vm))
+				return explorerHeaderKey{
+					palette:      palette(),
+					title:        title,
+					tip:          tip,
+					hasRepo:      vm.SelectedRepo != nil,
+					lfsEnabled:   vm.LFSStatus.Enabled,
+					pointerCount: vm.LFSStatus.PointerCount,
+					tight:        width() > 0 && width() < 210 && vm.LFSStatus.Enabled,
+					flowActive:   cfg.Initialized && flowMatch,
+					disabled:     vm.SelectedWorktreePath == "",
+				}
+			}, func(key explorerHeaderKey) {
+				repoNavigatorHeader(key.palette, read, act, key.title, key.tip, key.hasRepo, key.lfsEnabled, key.pointerCount, key.tight, key.flowActive, key.disabled)
+			})
 		})
-		ui.Dynamic(func() {
-			p := palette()
-			explorerNavigation(p, read(), act)
-			HairlineH(p).Style(s.Margin(4, 8))
+		type explorerNavKey struct {
+			palette      theme.Palette
+			tab          MiddleTab
+			hasStash     bool
+			changesCount int
+		}
+		ui.DynamicOn(func() explorerNavKey {
+			vm := read()
+			return explorerNavKey{
+				palette:      palette(),
+				tab:          vm.MiddleTab,
+				hasStash:     vm.SelectedStash != nil,
+				changesCount: len(vm.Changes),
+			}
+		}, func(key explorerNavKey) {
+			explorerNavigation(key.palette, key.tab, key.hasStash, key.changesCount, act)
+			HairlineH(key.palette).Style(s.Margin(4, 8))
 		})
 		ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(2, 8, 4, 8)).Children(func() {
 			ui.SearchField(query).Placeholder(func() string {
@@ -160,16 +208,11 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 	})
 }
 
-func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, colWidth float32) {
-	vm := read()
-	title, tip, titleColor := "No repository", "", p.TextMuted
-	if repo := vm.SelectedRepo; repo != nil {
-		title, tip, titleColor = repo.Name, repo.Name, p.TextPrimary
-		if repo.Group != "" {
-			tip = repo.Group + " / " + title
-		}
+func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, title, tip string, hasRepo, lfsEnabled bool, pointerCount int, tight, flowActive, disabled bool) {
+	titleColor := p.TextMuted
+	if hasRepo {
+		titleColor = p.TextPrimary
 	}
-	tight := colWidth > 0 && colWidth < 210 && vm.LFSStatus.Enabled
 	pillFont, pillPad := p.FontCaption, float32(6)
 	if tight {
 		pillFont, pillPad = min(p.FontCaption, 13), 4
@@ -179,18 +222,17 @@ func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, c
 		s.TextColor(titleColor), s.SingleLine(true), s.Ellipsis("…"))
 	if tip != "" && tip != title {
 		titleEl.Tooltip(tip)
-	} else if title != "No repository" {
+	} else if hasRepo {
 		titleEl.TooltipTruncated()
 	}
-	if vm.LFSStatus.Enabled {
-		repoLFSPill(p, vm.LFSStatus.PointerCount, act, pillH, pillFont, tight)
+	if lfsEnabled {
+		repoLFSPill(p, pointerCount, act, pillH, pillFont, tight)
 	}
-	cfg := vm.GitFlow
 	fg := p.TextSecondary
-	if _, _, ok := matchGitFlowBranch(cfg, checkedOutBranch(*vm)); cfg.Initialized && ok {
+	if flowActive {
 		fg = p.Accent
 	}
-	ui.ButtonBase().Label("Flow ▾").Disabled(vm.SelectedWorktreePath == "").
+	ui.ButtonBase().Label("Flow ▾").Disabled(disabled).
 		Style(s.Height(pillH), s.Padding(0, pillPad), s.Gap(3), s.Align(s.Center), s.Radius(5), s.NoShrink(true),
 			s.Hover(s.Background(p.BgHover)), s.Cursor(s.CursorPointer)).
 		PopoverMenuButton(func(menu *ui.Menu) { repoFlowMenu(menu, read(), act) }, toolbarMenu(p)).
@@ -265,7 +307,7 @@ func flowFinishMenuItem(menu *ui.Menu, cfg model.GitFlowConfig, branch model.Bra
 	}
 }
 
-func explorerNavigation(p theme.Palette, vm *ViewModel, act Actions) {
+func explorerNavigation(p theme.Palette, currentTab MiddleTab, hasStash bool, changesCount int, act Actions) {
 	for _, item := range []struct {
 		tab   MiddleTab
 		label string
@@ -274,7 +316,7 @@ func explorerNavigation(p theme.Palette, vm *ViewModel, act Actions) {
 		{TabChanges, "Local Changes", vecLocalChanges},
 		{TabHistory, "All Commits", vecAllCommits},
 	} {
-		active := item.tab == vm.MiddleTab && vm.SelectedStash == nil
+		active := item.tab == currentTab && !hasStash
 		bg, fg, weight := s.Transparent, p.TextSecondary, s.Medium
 		hover := p.BgHover
 		if active {
@@ -295,8 +337,8 @@ func explorerNavigation(p theme.Palette, vm *ViewModel, act Actions) {
 				item.icon(color)
 				ui.Text(item.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(weight), s.TextColor(fg),
 					s.SingleLine(true), s.Ellipsis("…"))
-				if item.tab == TabChanges && len(vm.Changes) > 0 {
-					Badge(p, fmt.Sprint(len(vm.Changes)), p.Modified, p.Modified.Alpha(.14), s.NoShrink(true))
+				if item.tab == TabChanges && changesCount > 0 {
+					Badge(p, fmt.Sprint(changesCount), p.Modified, p.Modified.Alpha(.14), s.NoShrink(true))
 				}
 
 			})

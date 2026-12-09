@@ -15,12 +15,43 @@ func notificationOverlays(read func() *ViewModel, palette func() theme.Palette, 
 		toast *ToastMessage
 		batch *model.BatchResult
 	}
+	type toastKey struct {
+		palette     theme.Palette
+		hasToast    bool
+		id          uint64
+		kind        ToastKind
+		text        string
+		detail      string
+		batchReport bool
+		hasBatch    bool
+	}
 	selected := ui.NewSignal(notification{})
-	ui.Dynamic(func() {
+	ui.DynamicOn(func() toastKey {
 		vm := read()
-		if toast := vm.Toast; toast != nil {
-			ToastOverlay(palette(), toast, act.DismissToast, func() { selected.Set(notification{toast, vm.LastBatch}) })
+		if vm.Toast == nil {
+			return toastKey{}
 		}
+		return toastKey{
+			palette:     palette(),
+			hasToast:    true,
+			id:          vm.Toast.ID,
+			kind:        vm.Toast.Kind,
+			text:        vm.Toast.Text,
+			detail:      vm.Toast.Detail,
+			batchReport: vm.Toast.BatchReport,
+			hasBatch:    vm.LastBatch != nil,
+		}
+	}, func(key toastKey) {
+		if !key.hasToast {
+			return
+		}
+		vm := ui.Untrack(read)
+		toast := vm.Toast
+		if toast == nil {
+			return
+		}
+		batch := vm.LastBatch
+		ToastOverlay(key.palette, toast, act.DismissToast, func() { selected.Set(notification{toast, batch}) })
 	})
 	ui.DynamicOn(selected.Get, func(n notification) {
 		if n.toast == nil {

@@ -110,7 +110,7 @@ type tableViewMode struct {
 func tableSheetView(p theme.Palette, sheet *model.TableSheetDiff, vm ViewModel, act Actions) {
 	hasChange := sheet.Added+sheet.Removed+sheet.Modified+sheet.Moved > 0
 	maxHeaderRows := tableMaxHeaderRows(sheet)
-	changedColsCount := countChangedColumns(sheet)
+	changedColSet, changedColsCount := computeChangedColumns(sheet)
 	canFilterCols := len(sheet.Columns) > 1 && changedColsCount > 0 && changedColsCount < len(sheet.Columns)
 
 	changed := ui.NewSignal(hasChange)
@@ -148,7 +148,7 @@ func tableSheetView(p theme.Palette, sheet *model.TableSheetDiff, vm ViewModel, 
 	ui.DynamicOn(func() tableViewMode {
 		return tableViewMode{changed.Get(), changedCols.Get(), showHeaders.Get()}
 	}, func(mode tableViewMode) {
-		tableRows(p, sheet, mode, selectedCell)
+		tableRows(p, sheet, mode, changedColSet, selectedCell)
 	})
 	ui.DynamicOn(selectedCell.Get, func(sel tableCellRef) {
 		if !sel.valid {
@@ -248,26 +248,32 @@ func tableMaxHeaderRows(sheet *model.TableSheetDiff) int {
 	return n
 }
 
-func countChangedColumns(sheet *model.TableSheetDiff) int {
-	n := 0
+func computeChangedColumns(sheet *model.TableSheetDiff) ([]bool, int) {
+	changed := make([]bool, len(sheet.Columns))
+	count := 0
 	for i := range sheet.Columns {
-		if isColumnChanged(sheet, i) {
-			n++
+		if sheet.Columns[i].Status != "" {
+			changed[i] = true
+			count++
 		}
 	}
-	return n
-}
-
-func isColumnChanged(sheet *model.TableSheetDiff, colIdx int) bool {
-	if sheet.Columns[colIdx].Status != "" {
-		return true
+	if count == len(sheet.Columns) {
+		return changed, count
 	}
 	for i := range sheet.Rows {
-		if colIdx < len(sheet.Rows[i].Cells) && sheet.Rows[i].Cells[colIdx].Changed {
-			return true
+		cells := sheet.Rows[i].Cells
+		limit := min(len(cells), len(changed))
+		for colIdx := range limit {
+			if !changed[colIdx] && cells[colIdx].Changed {
+				changed[colIdx] = true
+				count++
+			}
+		}
+		if count == len(sheet.Columns) {
+			break
 		}
 	}
-	return false
+	return changed, count
 }
 
 // columnStickySubtitle picks a concise secondary identifier from the other Mova header rows
@@ -376,7 +382,7 @@ func computeTableColumnWidths(sheet *model.TableSheetDiff, visibleCols []int, ro
 	return keyWidth, widths
 }
 
-func tableRows(p theme.Palette, sheet *model.TableSheetDiff, mode tableViewMode, selectedCell *ui.Signal[tableCellRef]) {
+func tableRows(p theme.Palette, sheet *model.TableSheetDiff, mode tableViewMode, changedCols []bool, selectedCell *ui.Signal[tableCellRef]) {
 	dataRows := make([]*model.TableRow, 0, len(sheet.Rows))
 	for i := range sheet.Rows {
 		row := &sheet.Rows[i]
@@ -386,7 +392,7 @@ func tableRows(p theme.Palette, sheet *model.TableSheetDiff, mode tableViewMode,
 	}
 	visibleCols := make([]int, 0, len(sheet.Columns))
 	for i := range sheet.Columns {
-		if !mode.changedCols || isColumnChanged(sheet, i) {
+		if !mode.changedCols || (i < len(changedCols) && changedCols[i]) {
 			visibleCols = append(visibleCols, i)
 		}
 	}
@@ -437,6 +443,7 @@ func tableRows(p theme.Palette, sheet *model.TableSheetDiff, mode tableViewMode,
 		})
 	}
 
+	sel := ui.NewSelector(selectedCell)
 	toggleSelect := func(ref tableCellRef) {
 		if selectedCell.Peek() == ref {
 			selectedCell.Set(tableCellRef{})
@@ -450,7 +457,7 @@ func tableRows(p theme.Palette, sheet *model.TableSheetDiff, mode tableViewMode,
 	// RowHeight(0) rows on first paint. Normal sheets virtualize rows only so Frame 1 heights are exact.
 	grid := ui.Table(displayRows, func(row tableDisplayRow) int { return row.key }, columns, func(row tableDisplayRow, col int) {
 		if row.headerRow >= 0 {
-			tableHeaderMetaCell(p, sheet, visibleCols, row, col, selectedCell, toggleSelect)
+			tableHeaderMetaCell(p, sheet, visibleCols, row, col, sel, toggleSelect)
 			return
 		}
 		if col == 0 {
@@ -464,7 +471,7 @@ func tableRows(p theme.Palette, sheet *model.TableSheetDiff, mode tableViewMode,
 		}
 		cell := row.data.Cells[origCol]
 		ref := tableCellRef{valid: true, rowKey: row.key, colIdx: origCol, headerRow: -1}
-		isSelected := func() bool { return selectedCell.Get() == ref }
+		isSelected := func() bool { return sel.Is(ref) }
 		onClick := func() { toggleSelect(ref) }
 		if cell.Changed && row.data.Status != "A" && row.data.Status != "D" &&
 			sheet.Columns[origCol].Status != "A" && sheet.Columns[origCol].Status != "D" {
@@ -518,7 +525,7 @@ func formatColumnHeaderTooltip(col model.TableColumn) string {
 	return strings.Join(lines, "\n")
 }
 
-func tableHeaderMetaCell(p theme.Palette, sheet *model.TableSheetDiff, visibleCols []int, row tableDisplayRow, col int, selectedCell *ui.Signal[tableCellRef], toggleSelect func(tableCellRef)) {
+func tableHeaderMetaCell(p theme.Palette, sheet *model.TableSheetDiff, visibleCols []int, row tableDisplayRow, col int, sel *ui.Selector[tableCellRef], toggleSelect func(tableCellRef)) {
 	metaBg := p.BgPane
 	if row.lastHeader {
 		metaBg = p.BgControl
@@ -539,7 +546,7 @@ func tableHeaderMetaCell(p theme.Palette, sheet *model.TableSheetDiff, visibleCo
 	}
 	oldVal, hasOld := columnOldHeaderRow(column, row.headerRow)
 	ref := tableCellRef{valid: true, rowKey: row.key, colIdx: origCol, headerRow: row.headerRow}
-	isSelected := func() bool { return selectedCell.Get() == ref }
+	isSelected := func() bool { return sel.Is(ref) }
 	onClick := func() { toggleSelect(ref) }
 	if hasOld && column.Status == "M" && oldVal != val {
 		tableModifiedCell(p, oldVal, val, isSelected, onClick)
