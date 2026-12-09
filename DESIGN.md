@@ -1,6 +1,6 @@
 # Grove — 多仓库 Git 控制面需求与架构设计文档
 
-> **文档用途**：面向 AI Coding Agents（如 Orca 多 Agent 编排）与人类开发者的单一真相源（Single Source of Truth）。本版本已同步至 **Grove v0.2.0** 实际交付状态，覆盖 macOS 原生 GUI（V18–V26）与同品质标准终端驾驶舱 TUI/CLI（V24+），所有模块边界、Go 接口契约、纯 Go 富媒体/语义 Diff 架构、性能基线与安全护栏均与当前代码严格一致。
+> **文档用途**：面向 AI Coding Agents（如 Orca 多 Agent 编排）与人类开发者的单一真相源（Single Source of Truth）。本版本已同步至当前主干（`v0.2.0+`）实际交付状态，覆盖 macOS 原生 GUI（V18–V27）、同品质终端驾驶舱 TUI/CLI（V24+）以及 Core/Diff/GUI/TUI 全链路性能架构升级；所有模块边界、Go 接口契约、纯 Go 富媒体/语义 Diff 架构、性能基线与安全护栏均与当前代码严格一致。
 
 ## 1. 背景、定位与范围边界
 
@@ -98,7 +98,7 @@
 ```text
 grove/
 ├── go.mod                              # module grove (Go 1.27.4+, mygo, gotreesitter, chroma, bubbletea)
-├── Makefile                            # GRAMMAR_TAGS (18 MIT grammars), build, test, bench, app (codesign)
+├── Makefile                            # GRAMMAR_TAGS (18 MIT grammars), production GUI build (-trimpath / mygo_noinspector), test, bench, app (codesign)
 ├── assets/icon/                        # Grove.svg & 10-slot Grove.icns (Variant D Vibrant Teal Twin-Pine)
 ├── docs/images/                        # Dark & Light showcase screenshots for README
 ├── internal/
@@ -107,12 +107,12 @@ grove/
 │   └── core/
 │       ├── model/                      # RepoSummary, WorktreeInfo, FileDiff, StructuralDiff, ImageDiff, TableDiff, Event
 │       ├── eventbus/                   # 线程安全异步发布/订阅总线
-│       ├── gitexec/                    # 有界并发 git/git-lfs 执行器、PATH 兜底、超时取消、Porcelain v2 解析
-│       ├── highlight/                  # gotreesitter 18 MIT 全文高亮 + AST 结构分析 + chroma/v2 回退
-│       ├── workspace/                  # 多仓发现、分组排序、并发扫描、批量 fetch/pull、kqueue 监听、macOS 应用发现与外部打开
-│       ├── worktree/                   # Worktree 列表、合并探测、新建与安全清理
-│       ├── branch/                     # 分支/标签 CRUD、上游同步、快进、Merge/Rebase/Cherry-pick/Revert、冲突续行/中止
-│       ├── diff/                       # 文本/词级/AST 结构/JSON-YAML-TOML 语义/图片/XLSX-CSV-Mova 表格 Diff（含 HeaderNameRow 提升）、目录与 Hunk 级 Stage/Discard、Commit/Push/MR
+│       ├── gitexec/                    # 2 级优先级（前台预留 + WithBackground）git/git-lfs 执行器、持久 cat-file --batch 连接池（catfile.go）、流式 RunTo、PATH 缓存与纯 Go .git 目录解析
+│       ├── highlight/                  # gotreesitter 18 MIT 池化单次解析全文高亮 + AST 结构分析 + 流式 chroma/v2 回退
+│       ├── workspace/                  # 流式并发多仓发现、单 Worktree 快路径、分组排序、批量 fetch/pull、路径缓存+批量注册 kqueue 监听、macOS 应用发现与外部打开
+│       ├── worktree/                   # Worktree 列表、批量合并探测、轻量脏检查、新建与安全清理
+│       ├── branch/                     # 分支/标签 CRUD（支持可选删同名远端分支）、零子进程 InProgressOperation、上游同步、快进、Merge/Rebase/Cherry-pick/Revert、冲突续行/中止
+│       ├── diff/                       # 文本/词级/AST 结构/JSON-YAML-TOML 语义/并行图片/流式 XLSX-CSV-Mova 表格 Diff（含 HeaderNameRow 提升）、流式超大 Diff、字节限额 LRU 缓存（cache.go）、目录与 Hunk 级 Stage/Discard、Commit/Push/MR
 │       ├── history/                    # 分页提交图（过滤隐藏 refs）、SHA 搜索、提交文件与区间对比
 │       ├── stash/                      # Stash 列表、预览 Diff、Apply/Pop/Drop/Create
 │       ├── gitflow/                    # 纯 Go Git Flow 配置与 Feature/Release/Hotfix 生命周期
@@ -121,16 +121,16 @@ grove/
 └── cmd/
     ├── grove-gui/
     │   ├── main.go                     # MyGo 窗口、8 组 macOS 菜单栏、状态栏托盘、全局快捷键、NSOpenPanel 绑定
-    │   ├── state.go, *_state.go        # Controller 状态树、异步两阶段 Diff、热缓存、设置持久化与错误格式化
+    │   ├── state.go, *_state.go        # Controller 状态树、域级修订号（revision_state.go）、结构共享 RenderSnapshot、标签解耦、写后重叠刷新、16 槽不可变 diffCache + 空闲预取
     │   ├── worktree_cache.go           # 16 槽仓库/Worktree 切换热缓存
-    │   ├── theme/theme.go              # Grove 2.0 Quiet Precision Light/Dark 调色板与动态字号缩放
-    │   └── views/                      # 3 栏工作台、侧边栏 Vibrancy/GPU 动画、⌘K 命令面板、Fork 式 Changes、富媒体/语义 Diff 工作台、980×700 设置页、首次启动引导、全矢量图标
+    │   ├── theme/theme.go              # Grove 2.0 Quiet Precision Light/Dark 调色板、SyntaxStyle 零分配样式与动态字号缩放
+    │   └── views/                      # 3 栏工作台、DynamicOn/Selector 局部订阅、预解析 SVG 快路径、侧边栏 Vibrancy/GPU 动画、⌘K 命令面板、锚定分支拖拽 Popover、Fork 式 7 图标 Diff 工具栏与可点击展开行、精修确认弹窗与 980×700 设置/引导表面工艺
     └── grove/
-        ├── main.go, cli.go             # Bubble Tea TUI 入口（全量鼠标 + kqueue 监听 + 实时 Appearance）+ CLI 子命令
-        ├── app.go, stage.go, views.go  # 3 档响应式 Quiet Precision 驾驶舱状态机、Fork 风格 Local Changes 与视图
-        ├── diff_view.go, diff_semantic.go, diff_table.go, diff_image.go # 两阶段异步/词级/AST 移动块/JSON-YAML-TOML 语义/表格网格/半块图片 Diff + 1 列 Minimap
-        ├── palette.go, settings.go, mouse.go, feedback.go # Ctrl+K 命令面板、5 页 Settings + 首次引导、鼠标路由、Toast/错误详情/批量报告
-        └── dialogs.go, styles.go       # 安全 CJK/ANSI 暗化遮罩叠层弹窗、动态 Open In 与自适应 TrueColor/ANSI/NO_COLOR 样式
+        ├── main.go, cli.go             # Bubble Tea TUI 入口（全量鼠标 + 异步合并 kqueue 监听 + 实时 Appearance + Runner 退出清理）+ CLI 子命令
+        ├── app.go, stage.go, views.go  # 3 档响应式 Quiet Precision 驾驶舱状态机、并行 loadRepo、16 槽 repoCache、斜杠分支折叠树、工作区分组折叠、\ 主舞台切换与 Fork 风格 Local Changes
+        ├── diff_view.go, diff_semantic.go, diff_table.go, diff_image.go # 两阶段异步/词级/AST 移动块/JSON-YAML-TOML 语义/表格网格/并发半块图片 Diff、16 槽 tuiDiffCache、6 槽 ANSI 缩略图缓存、Diff / 查找、Hunk Discard 与可拖拽 1 列 Minimap
+        ├── palette.go, settings.go, mouse.go, feedback.go # Ctrl+K 跨 repo/worktree/branch 命令面板、5 页 Settings + 首次引导、鼠标路由（含 Minimap 拖拽与可点击顶栏）、Toast/错误详情/批量报告
+        └── dialogs.go, styles.go       # 安全 CJK/ANSI 暗化遮罩叠层弹窗（含可选删远端分支与 Commit Ctrl+P）、动态 Open In 与自适应 TrueColor/ANSI/NO_COLOR 样式
 ```
 
 ## 5. 共享配置（`~/.config/grove/config.toml`）
@@ -152,6 +152,8 @@ diff_mode = "side_by_side"      # side_by_side, unified
 ignore_whitespace = false
 ignore_comments = false
 hide_formatting = false
+show_invisibles = false
+word_wrap = false
 pull_strategy = "rebase"        # rebase, ff_only, merge
 file_tree_mode = true
 show_workspace_tree = true
@@ -190,15 +192,15 @@ hidden_repos = []
 所有核心方法接受 `context.Context` 并返回 `(T, error)`，进程内直调：
 - **WorkspaceService**：`ScanAll`、`RefreshRepo`、`BatchFetch`、`BatchPullFF`、`OpenExternal`、`OpenExternalApp`、`DiscoverInstalledApps`、`Watcher`
 - **WorktreeService**：`List`、`Create`、`SafeRemove`
-- **BranchService**：`List`、`Create`、`Delete`、`Checkout`、`FastForwardBranchTo`、`Pull`、`Merge`、`Rebase`、`ContinueOperation`、`AbortOperation`、`ListTags`、`CreateTag`、`DeleteTag`、`PushTag`、`PushAllTags`
+- **BranchService**：`ListBranches`、`ListTags`、`InProgressOperation`（零子进程状态探测）、`OperationState`、`CreateBranch`、`RenameBranch`、`DeleteBranch`（支持按 `MatchingRemoteBranch` 精确匹配同名远端分支的可选同步删除）、`Switch`、`CheckoutCommit`、`StashAndSwitch`、`FastForwardBranchTo`、`Pull`、`Merge`、`Rebase`、`MergeBranchInto`、`RebaseBranchOnto`、`ContinueOperation`、`AbortOperation`、`CreateTag`、`DeleteTag`、`PushTag`、`PushAllTags`
 - **DiffService**：`ListChanges`、`GetFileDiff`、`GetBranchDiff`、`GetBranchFileDiff`、`GetRangeDiff`、`GetRangeFileDiff`、`StageFiles`、`UnstageFiles`、`StageHunk`、`DiscardHunk`、`DiscardFiles`（含空未跟踪目录 `os.Root` + `AT_REMOVEDIR` 安全清理）、`Commit`、`Push`、`BuildMRURL`
 - **HistoryService**：`ListCommits`、`GetCommitFiles`、`GetCommitFileDiff`
 - **StashService**：`List`、`Create`、`GetFiles`、`GetFileDiff`、`Apply`、`Pop`、`Drop`
 - **GitFlowService / LFSService / HealthService**：Git Flow 全生命周期、Git LFS 指针/锁/清理、健康体检与保养
 
 ## 7. 双端展示层概要
-- **GUI（`cmd/grove-gui`，详参见 `DESIGN_VISUAL.md` §14）**：Grove 2.0 *"Quiet Precision"* 3 栏布局（`Workspace Tree` × `Repo Navigator` × `Main Stage`）、macOS 侧边栏原生 Vibrancy 与克制 GPU 动画、Fork 式全宽响应式顶栏（统一 Pull/Commit 分裂按钮、可交互中央状态胶囊与齐平三栏副顶栏）、全局 `⌘K` Command Palette、斜杠分支折叠目录树、Fork 式 `Local Changes`（批量操作栏、Amend 自动回填、Hunk 级 Stage/Discard）、富媒体与语义 Diff 工作台（`⌥⌘F` FindBar、`⌘C` 代码选区复制、minimap 拖拽）、`980×700` 响应式设置页与首次启动目录引导。
-- **TUI + CLI（`cmd/grove`，详参见 `DESIGN_TUI.md` §8）**：与 GUI 对齐的 Grove 2.0 *"Quiet Precision"* 3 档响应式终端驾驶舱（Wide ≥132 / Medium 96–131 / Narrow <96），涵盖安全暗化遮罩弹窗、`Ctrl+K`/`:` 命令面板、全量鼠标点击/滚轮、`,` 5 页设置与首次引导、动态 `o` Open In、Fork 风格目录级暂存/放弃、`kqueue` 实时刷新，以及全套纯 Go 词级/AST/语义/表格/半块图片 Diff + 1 列 Minimap，同时保留 `status / dirty / fetch / health / clean` 脚本友好 CLI。
+- **GUI（`cmd/grove-gui`，详参见 `DESIGN_VISUAL.md` §14）**：Grove 2.0 *"Quiet Precision"* 3 栏布局（`Workspace Tree` × `Repo Navigator` × `Main Stage`）、macOS 侧边栏原生 Vibrancy 与克制 GPU 动画、Fork 式全宽响应式顶栏（统一 Pull/Commit 分裂按钮、可交互中央状态胶囊与齐平三栏副顶栏）、全局 `⌘K` Command Palette、斜杠分支折叠目录树、锚定式分支拖拽 Merge/Rebase Popover、可选删同名远端分支、Fork 式 `Local Changes`（批量操作栏、Amend 自动回填、Hunk 级 Stage/Discard）、Fork 式 7 图标 Diff 工具栏与可点击上下文展开行（`⌥⌘F` FindBar、`⌘C` 代码选区复制、minimap 拖拽）、域级修订号与 `DynamicOn`/LRU 缓存高性能渲染管线、`980×700` 响应式设置页与首次启动目录引导。
+- **TUI + CLI（`cmd/grove`，详参见 `DESIGN_TUI.md` §8）**：与 GUI 对齐的 Grove 2.0 *"Quiet Precision"* 3 档响应式终端驾驶舱（Wide ≥132 / Medium 96–131 / Narrow <96），涵盖安全暗化遮罩弹窗、`Ctrl+K`/`:` 跨仓库/Worktree/分支命令面板、斜杠分支折叠树、工作区分组折叠、`\` 主舞台切换、全量鼠标点击/拖拽/滚轮（含 Minimap 拖拽与可点击顶栏）、跨窗格统一 `y` 复制、`,` 5 页设置与首次引导、动态 `o` Open In、Fork 风格目录与 Hunk 级暂存/丢弃、可选删同名远端分支、并行 `loadRepo` + `repoCache`/`tuiDiffCache`/缓存 ANSI 缩略图、异步合并 `kqueue` 实时刷新，以及全套纯 Go 词级/AST/语义/表格/半块图片 Diff + Diff 内 `/` 查找 + 1 列 Minimap，同时保留 `status / dirty / fetch / health / clean` 脚本友好 CLI。
 
 ## 8. 安全护栏与测试策略
 1. **隐藏 Refs 双重保护**：仅删除匹配 `cleanable_ref_prefixes` 且不在受保护集合中的引用；`refs/heads/*`、`refs/remotes/*`、`refs/tags/*`、`refs/stash`、`refs/orca/*`、`refs/archive/*` 代码层硬编码保护。

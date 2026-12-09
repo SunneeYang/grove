@@ -1,7 +1,7 @@
 # Grove — Visual Design System & UI/UX Architecture
 
 > **Single Source of Truth for Visual Craft (`cmd/grove-gui` + `cmd/grove`)**
-> Grounded in `DESIGN.md`. Sections 1–12 capture the foundational MyGo/Fork design evolution (V1–V10); **Sections 13–14 are the authoritative current spec for Grove 2.0 macOS GUI (V15–V26)**, covering the shipped Variant D Twin-Pine icon, Grove 2.0 *"Quiet Precision"* palette, macOS sidebar vibrancy & GPU motion, Fork-style responsive unified top bar & aligned pane sub-headers, global `⌘K` Command Palette, collapsible branch folders, Fork-style Local Changes, V20–V21 feedback & destructive guards, V22–V26 rich/semantic Diff Workbench, and the redesigned `980×700` Settings & First-Launch Onboarding sheets. For the matching **Grove 2.0 TUI (V24+)** terminal realization of this exact visual system (TrueColor/ANSI-256/`NO_COLOR`, composited dimmed modals, Command Palette, mouse, and terminal rich/semantic/Mova table diff), see [`DESIGN_TUI.md`](DESIGN_TUI.md) §8.
+> Grounded in `DESIGN.md`. Sections 1–12 capture the foundational MyGo/Fork design evolution (V1–V10); **Sections 13–14 are the authoritative current spec for Grove 2.0 macOS GUI (V15–V27)**, covering the shipped Variant D Twin-Pine icon, Grove 2.0 *"Quiet Precision"* palette, macOS sidebar vibrancy & GPU motion, Fork-style responsive unified top bar & aligned pane sub-headers, global `⌘K` Command Palette, collapsible branch folders, anchored Merge/Rebase branch-drop popover, optional matching remote branch deletion, Fork-style Local Changes, V20–V21 feedback & destructive guards, V22–V27 rich/semantic Diff Workbench (including the Fork-style 7-icon diff toolbar & clickable gap rows), GUI rendering/state performance architecture, and the redesigned `980×700` Settings & First-Launch Onboarding sheets. For the matching **Grove 2.0 TUI (V24+)** terminal realization of this exact visual system, see [`DESIGN_TUI.md`](DESIGN_TUI.md) §8.
 
 ---
 
@@ -1970,9 +1970,9 @@ Mounted below `HairlineH(p)` at the bottom of the right pane whenever the active
 
 ---
 
-## 14. Grove 2.0 "Quiet Precision", Responsive Top Bar, Rich/Semantic Diff & Settings (V18–V26 Authoritative Spec)
+## 14. Grove 2.0 "Quiet Precision", Responsive Top Bar, Rich/Semantic Diff & Settings (V18–V27 Authoritative Spec)
 
-Sections 14.1–14.7 supersede conflicting earlier V1–V9 layout/color details and match the shipped codebase 1:1.
+Sections 14.1–14.8 supersede conflicting earlier V1–V9 layout/color details and match the shipped codebase 1:1.
 
 ### 14.1 Grove 2.0 Palette, Fork-Style Responsive Unified Top Bar & Vector Chrome (V19, V21, V25)
 - **60/30/10 Neutral Restraint + Single Jade-Teal Accent (`cmd/grove-gui/theme/theme.go`)**:
@@ -2004,12 +2004,12 @@ Sections 14.1–14.7 supersede conflicting earlier V1–V9 layout/color details 
 
 ### 14.5 Pure-Go Rich & Semantic Diff Canvas (V22–V23)
 - **Two-Phase Async Diff Pipeline**: Background goroutine execution with `ctx` cancellation; large text diffs render raw text immediately in Phase 1 and overlay Tree-sitter full-document highlighting, intra-line word diff (`AddedWordBg`/`RemovedWordBg`), and AST structural analysis in Phase 2 without losing scroll position.
-- **Responsive Two-Row Diff Header (`views/diffview.go`)**: Row 1 keeps Status badge, filename breadcrumb (`MinWidth(64)`), `+N -M` stats, and primary mode toggle (`Unified | Side-by-Side` or `Text | Semantic`); Row 2 wraps inspection controls (`Fmt`, `Cmt`, `↕ N moved`, `Formatting only`, `Ws`, `↑ 1/N ↓`, `truncated`) cleanly inside `309px` narrow viewports across `UISize=12..18`.
+- **Responsive Two-Row Diff Header (`views/diffview.go`)**: Row 1 keeps Status badge, filename breadcrumb (`MinWidth(64)`), `+N -M` stats, and the compact **Fork-style 7-icon diff toolbar** (or `Text | Semantic` on structured data); Row 2 wraps inspection controls (`Fmt`, `Cmt`, `↕ N moved`, `Formatting only`, `↑ 1/N ↓`, `truncated`) cleanly inside `309px` narrow viewports across `UISize=12..18`.
 - **AST Structural Diff & Reading Aids (`views/diff_semantic.go`)**:
   - `Formatting only` / `Comments only` detection banners and hunk filters (`Fmt`, `Cmt`).
   - Collapsible **Moved Block Cards** (`↕ Moved <kind> <Name>`) with `Pure move` / `Modified during move` badges and inline `Compare with original` local diff preview.
   - **JSON / YAML / TOML Semantic View**: `Text | Semantic` toggle showing dot/bracket key-path deltas (`+added`, `-removed`, `~modified`) independent of key order.
-  - **Context Gap Expanders** (`+20` / `Expand all`) between hunks and a `10px` right-edge **Overview Minimap Rail** with Red/Green/Teal ticks and click-to-jump navigation.
+  - **Clickable Context Gap Rows** between hunks (expanding 20 lines from the nearest hunk edge, or all remaining lines when `<= 20`, while remaining `Unselectable()` so drag-copy never leaks divider text) and a `10px` right-edge **Overview Minimap Rail** with static marks + live viewport thumb overlay and pointer drag scrubbing.
 - **Native Metal Image Diff (`views/diff_image.go`)**: Off-UI-thread decoding for `.png/.jpg/.webp/.gif/.bmp/.svg`, checkerboard backdrop, `Side-by-Side` / `Onion Skin` (opacity slider) / `Pixel Diff` heatmap modes, dimensions & byte delta badges.
 - **Pure-Go Spreadsheet / Table Diff (`views/diff_table.go`)**: Virtualized `ui.Table` (rows + columns) for `.xlsx`/`.csv`/`.tsv`, sheet selector chips, `Changed Only`, `Table | Raw Text`, automatic `Standard` / `Mova 4-row` / `Vertical` / `Headerless` detection, composite primary keys, and interactive `Format` & `Key` popover pickers.
 
@@ -2027,6 +2027,20 @@ Sections 14.1–14.7 supersede conflicting earlier V1–V9 layout/color details 
   - **Per-Hunk `Discard Hunk`**: Shared `buildHunkPatch` in `internal/core/diff` wired to a confirmation dialog for unstaged tracked hunks.
   - **Selectable Code & In-Diff `FindBar`**: Wraps virtualized diff rows in a `Selectable` scope with unselectable gutters, signs, hunk headers, and gap rows so `⌘C` copies clean code; mounts `ui.FindBar` (`⌥⌘F` / Find in diff) with match jumping and row highlights.
   - **Unified Headers, Image Zoom & Scrubbing Minimap**: Standardizes Table/LFS/Image/Semantic headers without row jumps, adds `Esc`/`⌘C` to the table cell inspector, promotes Mova scope-first `HeaderNameRow` (omitting `VirtualColumns()` for `<=64` visible columns to keep exact Frame-1 row heights), adds per-side image captions and **Fit / 100%** zoom, and upgrades the overview minimap with a live viewport thumb and pointer drag scrubbing.
+
+### 14.8 Fork-Style Diff Toolbar, Anchored Branch Drop Popover, Remote Branch Delete & Performance Architecture (V27)
+- **Fork-Style 7-Icon Diff Header Toolbar & Clickable Gap Rows (`views/diffview.go`, `internal/config/config.go`)**:
+  - Replaces the Row 1 `Unified | Side-by-Side` segmented control and Row 2 `Ws` pill with 7 compact `20px`-wide icons (`18..22px` height so Row 1 keeps `breadcrumb.W >= 64` at `960×600` & `UISize=18`): **Ignore Whitespace**, **Show Invisibles**, **Word Wrap**, **Fewer / More Context** (`0 ↔ 1 ↔ 3 ↔ 6 ↔ 12 ↔ 25 ↔ 50…`), **Show Entire File**, and **Side-by-Side** (`⌘D`).
+  - `show_invisibles` and `word_wrap` persist in `[ui]` of `config.toml` without reloading the diff; context line count and full-file mode stay session-scoped in `liveDiffView` and compute purely in `flattenDiffRows` over Phase-2 `OldLines`/`NewLines` so `Stage Hunk`, `Discard Hunk`, hunk navigation, and `Fmt`/`Cmt` stay independent.
+  - **Show Invisibles Copy Fidelity**: Maps display rune offsets back to raw source runes via `Selectable` `CopyData` (cleaned up via `ui.OnCleanup`) so `⌘C` restores exact tabs, spaces, and literal middle dots without trailing pilcrows.
+- **Anchored Branch-Drop Merge/Rebase Popover (`views/repo_explorer.go`)**: Replaces the centered `BranchDropModal` with a Fork-style two-action `ui.PopoverBase` (**Merge** / **Rebase**) anchored to the right of the drop target row (`MergeBranchInto` / `RebaseBranchOnto`), rejecting remote-to-remote drops before highlight/open; action buttons mount outside `ui.Dynamic` with reactive paint bindings so hover/focus transitions never rebuild nodes mid-press.
+- **Optional Matching Remote Branch Deletion & Redesigned Confirmation/Settings Craft (`views/action_modals.go`, `motion.go`, `components.go`, `settings_modal.go`, `internal/core/branch/service.go`)**:
+  - `DeleteBranchModal`, `DeleteTagModal`, and `DropStashConfirm` display structured target context cards (branch/tag name, short SHA, ahead count, last commit subject, remote ref) rather than echoing raw git CLI boilerplate; `DeleteBranchModal` offers an opt-in checkbox to delete the same-named remote branch (`refs/remotes/<remote>/<name>` via `MatchingRemoteBranch`, omitting differently named upstreams such as `origin/main` created by `branch.autoSetupMerge`), resolves `remoteRef` once via `ui.Untrack(read)` so unmerged-force transitions preserve checkbox state and focus, and never pushes a remote delete when local deletion fails.
+  - **Surface & Control Elevation**: `modalPanelSurface` retains flat `p.BgElevated` for exact Dark/Light theme fidelity while layering directional `BorderGradient`, multi-stop ambient/contact shadows, and a `1px` inset top highlight; large sheets (`Settings`, `Onboarding`) use opacity-only `modalSheetChrome` (`150ms` enter / `100ms` exit) so frame-0 bounds stay exact after `⌘,`; `BtnDangerPrimary` separates solid destructive modal CTAs (with danger-tinted focus rings) from restrained inline `BtnDanger` toolbar/banner controls; `dialogOptionBox` binds active styles via `s.Dynamic` so checkboxes keep keyboard focus when toggled.
+- **GUI State & MyGo Rendering Performance Architecture (`state.go`, `revision_state.go`, `views/`, `Makefile`)**:
+  - **Domain Revisions & Narrow Subscriptions**: Gates sidebar, repo explorer, history branch refs, changes, file tree, and Command Palette memos on `SidebarRevision`, `RefsRevision`, `ChangesRevision`, and `ShortcutsRevision`; replaces bare `ui.Dynamic` blocks with narrow `ui.DynamicOn` keys and `ui.NewSelector` (diff FindBar, table cells), and keys the commit subject counter on severity bucket for 0 widget rebuilds per keystroke.
+  - **Scroll & Paint Fast Paths**: Pre-parses vector icons as `*ui.SVG` via `ui.Icon` (`Transform.Set == false`) to restore MyGo's `Painter.copyMoved` scroll fast-path; routes `diffSpans` through allocation-free `Palette.SyntaxStyle`; splits `diffOverview` into static marks + thumb overlay; caches lowercased diff lines, checkerboard bitmaps, and O(1) `StagedChangeCount` / `tableCellInspector` lookups.
+  - **Async Concurrency, Caches & Production Build**: Uses structural sharing in `RenderSnapshot()`, decouples `ListTags` (`TagsLoading`), overlaps post-write pane reloads with `workspace.RefreshRepo`, runs zero-subprocess `InProgressOperation`, tags background work with `gitexec.WithBackground`, caches immutable commit/compare diffs in a 16-entry / 16 MiB LRU (excluding LFS pointers) with 100ms cancellable idle prefetch, decodes Old/New images concurrently with lazy `DiffPNG` on Pixel Diff selection, and builds `bin/grove-gui` with `-trimpath -tags mygo_noinspector -ldflags="-X github.com/egoist/mygo.production=1"`.
 
 
 
