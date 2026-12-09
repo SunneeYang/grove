@@ -145,6 +145,24 @@ func (c *Controller) toggleHideFormatting() {
 	})
 }
 
+func (c *Controller) toggleShowInvisibles() {
+	c.update(func() bool {
+		uiConfig := c.vm.Config.UI
+		uiConfig.ShowInvisibles = !uiConfig.ShowInvisibles
+		c.changeUILocked(uiConfig)
+		return true
+	})
+}
+
+func (c *Controller) toggleWordWrap() {
+	c.update(func() bool {
+		uiConfig := c.vm.Config.UI
+		uiConfig.WordWrap = !uiConfig.WordWrap
+		c.changeUILocked(uiConfig)
+		return true
+	})
+}
+
 func (c *Controller) toggleSideBySide() {
 	c.update(func() bool { return c.setDiffModeLocked(!c.vm.SideBySide) })
 }
@@ -371,6 +389,7 @@ func (c *Controller) publishConfigLocked(cfg *config.Config) {
 	uiConfig := cfg.UI
 	c.vm.Config = cfg
 	c.vm.IgnoreComments, c.vm.HideFormatting = uiConfig.IgnoreComments, uiConfig.HideFormatting
+	c.vm.ShowInvisibles, c.vm.WordWrap = uiConfig.ShowInvisibles, uiConfig.WordWrap
 	if c.vm.IgnoreWhitespace != uiConfig.IgnoreWhitespace {
 		c.vm.IgnoreWhitespace = uiConfig.IgnoreWhitespace
 		if c.vm.SelectedWorktreePath != "" && c.vm.SelectedFilePath != "" && c.ctx.Err() == nil {

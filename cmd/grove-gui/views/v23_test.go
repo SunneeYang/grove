@@ -74,13 +74,17 @@ func TestV23HeadlessLayoutMatrix(t *testing.T) {
 					v6Click(t, tester, "Hide formatting-only changes")
 					topRail, _ := tester.Find("Diff overview")
 					tester.ClickAt(ui.Point{X: topRail.Center().X, Y: topRail.Y + 1})
-					v6Click(t, tester, "Expand 20 unchanged lines")
+					v6Click(t, tester, "⋮ 54 unchanged lines")
 					if !tester.HasExactText("⋮ 34 unchanged lines") || !tester.HasText("context line 45") {
 						t.Fatal("context expansion did not reveal 20 lines")
 					}
-					v6Click(t, tester, "Expand all")
+					v6Click(t, tester, "Show entire file")
 					if tester.HasExactText("⋮ 34 unchanged lines") {
 						t.Fatal("expanded gap marker is still visible")
+					}
+					v6Click(t, tester, "Show entire file")
+					if !tester.HasExactText("⋮ 54 unchanged lines") {
+						t.Fatal("disabling show entire file did not restore collapsed gaps")
 					}
 					rail, found := tester.Find("Diff overview")
 					if !found || rail.W != 10 || rail.H < 100 {
@@ -106,7 +110,7 @@ func TestV23HeadlessLayoutMatrix(t *testing.T) {
 						if !tester.HasText("54 unchanged lines") {
 							t.Fatal("new diff revision reused expanded context")
 						}
-						v6Click(t, tester, "Expand 20 unchanged lines")
+						v6Click(t, tester, "⋮ 54 unchanged lines")
 						v6Click(t, tester, "Semantic diff")
 						checkControls(strings.ToUpper(format), "+12 added", "−3 removed", "~1 modified")
 						if !tester.HasText("server.timeout") {
@@ -181,7 +185,11 @@ func TestV23NarrowDiffHeaderWithThreeDigitCounts(t *testing.T) {
 					return breadcrumb
 				}
 				breadcrumb := checkBreadcrumb()
-				for _, label := range []string{"Unified", "Side-by-Side"} {
+				headerIcons := []string{
+					"Ignore whitespace changes", "Show invisible characters", "Wrap lines",
+					"Show fewer context lines", "Show more context lines", "Show entire file", "Side-by-Side",
+				}
+				for _, label := range headerIcons {
 					button, found := tester.AccessByRole(ui.RoleButton, label)
 					if r := button.Bounds; !found || r.W <= 0 || r.H <= 0 || r.X < pane.X ||
 						r.X+r.W > pane.X+pane.W || r.Y < breadcrumb.Y || r.Y+r.H > breadcrumb.Y+breadcrumb.H {
@@ -195,7 +203,7 @@ func TestV23NarrowDiffHeaderWithThreeDigitCounts(t *testing.T) {
 				for _, label := range []string{"+120", "−120"} {
 					v23CheckBounds(t, tester, pane, label)
 				}
-				for _, label := range []string{"truncated", "Text diff", "Semantic diff", "Ignore whitespace changes", "Prev Change", "Next Change"} {
+				for _, label := range []string{"truncated", "Text diff", "Semantic diff", "Prev Change", "Next Change"} {
 					if r := v23CheckBounds(t, tester, pane, label); r.Y < breadcrumb.Y+breadcrumb.H {
 						t.Fatalf("%q bounds = %+v, want below breadcrumb %+v", label, r, breadcrumb)
 					}

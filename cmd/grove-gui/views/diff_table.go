@@ -30,7 +30,7 @@ func tableDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Acti
 	}
 	ui.DynamicOn(raw.Get, func(mode int) {
 		if mode == 1 {
-			textDiffViewWithExtra(p, vm, diff, act, nil, nil, nil, modeToggle)
+			textDiffViewWithExtra(p, vm, diff, act, nil, nil, nil, nil, modeToggle)
 			return
 		}
 		var controls func()

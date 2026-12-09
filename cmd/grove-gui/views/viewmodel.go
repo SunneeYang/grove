@@ -152,6 +152,7 @@ type ViewModel struct {
 	InstalledApps                                                             workspace.InstalledApps
 	IgnoreWhitespace                                                          bool
 	IgnoreComments, HideFormatting                                            bool
+	ShowInvisibles, WordWrap                                                  bool
 	DiffEnhancing                                                             bool
 	TableFormat                                                               string
 	TableKeys                                                                 []string
@@ -329,6 +330,8 @@ type Actions struct {
 	ToggleIgnoreWhitespace func()
 	ToggleIgnoreComments   func()
 	ToggleHideFormatting   func()
+	ToggleShowInvisibles   func()
+	ToggleWordWrap         func()
 	OpenFileExternal       func(path string)
 	RevealFileInFinder     func(path string)
 	FileHistory            func(path string)

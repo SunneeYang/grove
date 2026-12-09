@@ -4297,12 +4297,18 @@ func TestV22NativeDiffAndSettingsLayout(t *testing.T) {
 							}
 						}
 					}
-					check("Prev Change", "Next Change", "Ignore whitespace changes", "1/2", "Unified", "Side-by-Side")
+					check("Prev Change", "Next Change", "Ignore whitespace changes", "Show invisible characters", "Wrap lines", "Show fewer context lines", "Show more context lines", "Show entire file", "1/2", "Side-by-Side")
 					breadcrumb, _ := tester.Find(vm.CurrentDiff.Path)
-					for _, label := range []string{"1/2", "Next Change", "Ignore whitespace changes"} {
+					for _, label := range []string{"1/2", "Next Change"} {
 						r, _ := tester.Find(label)
 						if r.Y < breadcrumb.Y+breadcrumb.H {
 							t.Errorf("%s should be below the file header: %+v, breadcrumb=%+v", label, r, breadcrumb)
+						}
+					}
+					for _, label := range []string{"Ignore whitespace changes", "Side-by-Side"} {
+						r, _ := tester.Find(label)
+						if r.Y < breadcrumb.Y || r.Y+r.H > breadcrumb.Y+breadcrumb.H {
+							t.Errorf("%s should sit inside the file header row: %+v, breadcrumb=%+v", label, r, breadcrumb)
 						}
 					}
 					v6Click(t, tester, "Next Change")
