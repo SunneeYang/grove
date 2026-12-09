@@ -360,3 +360,20 @@ func TestGroveMenuCmdSSavesSettingsWhenOpen(t *testing.T) {
 		t.Fatalf("rebound Cmd+S menu click with Settings open: saved=%d fetched=%d", savedCount, fetched)
 	}
 }
+
+func TestThemeSourceForAppearance(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want mygo.ThemeSource
+	}{
+		{"dark", mygo.ThemeDark},
+		{"light", mygo.ThemeLight},
+		{"system", mygo.ThemeSystem},
+		{"", mygo.ThemeSystem},
+		{"unknown", mygo.ThemeSystem},
+	} {
+		if got := themeSourceForAppearance(tc.mode); got != tc.want {
+			t.Errorf("themeSourceForAppearance(%q) = %q, want %q", tc.mode, got, tc.want)
+		}
+	}
+}

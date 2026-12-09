@@ -383,7 +383,7 @@ func diffFileHeader(p theme.Palette, vm ViewModel, diff *model.FileDiff, adds, d
 				}
 			}).Style(s.Padding(1))
 		})
-	})
+	}, act)
 
 	if nav == nil && !diff.Truncated {
 		return
@@ -423,26 +423,42 @@ func diffFileHeader(p theme.Palette, vm ViewModel, diff *model.FileDiff, adds, d
 	})
 }
 
-func diffHeader(p theme.Palette, diff *model.FileDiff, controls func()) {
+func diffHeader(p theme.Palette, diff *model.FileDiff, controls func(), act ...Actions) {
 	header := ui.Row().Style(s.Width(s.Fill), s.Height(p.SearchHeight+4), s.Padding(0, 8), s.Gap(4), s.Align(s.Center),
 		s.Background(p.BgPane), s.NoShrink(true), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline))
 	if controls != nil {
 		header.Style(s.Height(p.SearchHeight+2), s.Padding(0, 6), s.Gap(3))
 	}
+	var actions Actions
+	if len(act) > 0 {
+		actions = act[0]
+	}
 	header.Children(func() {
 		GitStatusBadge(p, diff.Status)
-		diffBreadcrumb(p, diff.OldPath, diff.Path)
+		diffBreadcrumb(p, diff.OldPath, diff.Path, actions)
 		if controls != nil {
 			controls()
 		}
 	})
 }
 
-func diffBreadcrumb(p theme.Palette, oldPath, path string) {
+func diffBreadcrumb(p theme.Palette, oldPath, path string, act Actions) {
 	tip := filePathLabel(oldPath, path)
+	copyPath := path
+	if copyPath == "" {
+		copyPath = tip
+	}
 	context := ui.Current()
-	button := ui.ButtonBase().Label(tip).Tooltip(tip).OnClick(func() { context.WriteClipboard(tip) }).
-		Style(s.Grow(1), s.MinWidth(64), s.Height(s.Fill), s.Align(s.Center), s.Overflow(s.Clip), s.Cursor(s.CursorPointer))
+	button := ui.ButtonBase().Label(tip).Tooltip(tip + " — click to copy path").OnClick(func() {
+		context.WriteClipboard(copyPath)
+		if act.ShowCopied != nil {
+			act.ShowCopied("relative path")
+		}
+	}).Style(
+		s.Grow(1), s.MinWidth(64), s.Height(s.Fill), s.Padding(0, 5), s.Radius(theme.RadiusSm),
+		s.Align(s.Center), s.Overflow(s.Clip), s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)),
+	)
 	button.Children(func() {
 		part := func(text string, color s.Color, shrink float32) {
 			ui.Text(text).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),

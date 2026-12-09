@@ -650,7 +650,7 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 							return fmt.Sprintf("%d commits behind · click to Pull (%s)", repo.Behind, pullModeName(read().defaultPullStrategy()))
 						}).
 						Style(s.Height(max(18, p.SearchHeight-6)), s.Padding(0, 3), s.Radius(4), s.Align(s.Center), s.Background(p.BehindBg),
-							s.Hover(s.Background(p.BehindBg)),
+							s.Hover(s.Background(p.Behind.Alpha(0.22))), s.Pressed(s.Background(p.Behind.Alpha(0.30))),
 							s.Cursor(s.CursorPointer), s.NoShrink(true))
 					button.Children(func() { telemetryNum(p, label, p.Behind) })
 				}
