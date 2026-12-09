@@ -149,11 +149,15 @@ func fileFilterBar(read func() *ViewModel, palette func() theme.Palette, act Act
 			s.Radius(5), s.FontSize(func() float32 { return palette().FontCaption }), s.Background(func() s.Color { return palette().BgInput }))
 		ui.Dynamic(func() {
 			vm, p := read(), palette()
-			label, icon := "Flat", vecFlatView
+			label, tip, icon := "Flat", "Switch to folder tree", vecFlatView
 			if vm.FileTreeMode {
-				label, icon = "Tree", vecTreeView
+				label, tip = "Tree", "Switch to flat file list"
+				icon = func(s.Color) ui.Element { return vecTreeView(p.Accent) }
 			}
-			MiniAction(p, "", "Switch between folder tree and flat list", false, act.ToggleFileTreeMode, icon).Label(label)
+			toggle := MiniAction(p, "", tip, false, act.ToggleFileTreeMode, icon).Label(label).AccessSelected(vm.FileTreeMode)
+			if vm.FileTreeMode {
+				toggle.Style(s.Background(p.AccentSubtle), s.Hover(s.Background(p.Accent.Alpha(0.18))))
+			}
 			total, shown := len(totalFiles(vm)), len(results.Get())
 			count := fmt.Sprint(total)
 			if shown != total {
@@ -171,16 +175,17 @@ type fileTreeHandle struct {
 }
 
 type fileTreeNav struct {
-	rows        func() []fileTreeEntry
-	anchorKey   string
-	cursorKey   string
-	editable    bool
-	staged      bool
-	toggleDir   func(entry fileTreeEntry)
-	selectRow   func(entry fileTreeEntry, mods ui.Modifiers)
-	ensureRow   func(entry fileTreeEntry)
-	selectAll   func()
-	copyPaths   func() bool
+	rows       func() []fileTreeEntry
+	anchorKey  string
+	cursorKey  string
+	editable   bool
+	staged     bool
+	toggleDir  func(entry fileTreeEntry)
+	selectRow  func(entry fileTreeEntry, mods ui.Modifiers)
+	ensureRow  func(entry fileTreeEntry)
+	selectAll  func()
+	copyPaths  func() bool
+	activePane func() bool
 }
 
 func fileTreeList(read func() *ViewModel, palette func() theme.Palette, act Actions, collapsed *ui.Signal[map[string]bool], hasFiles func() bool, groups func(*ViewModel) []fileGroup, empty func()) fileTreeHandle {
@@ -527,6 +532,7 @@ func fileTreeList(read func() *ViewModel, palette func() theme.Palette, act Acti
 			}
 			return false
 		})
+	nav.activePane = ui.NewMemo(func() bool { return ctx.WindowActive().Get() && container.FocusWithin() }).Get
 	container.Children(func() {
 		ui.DynamicOn(hasFiles, func(hasFiles bool) {
 			if !hasFiles {
@@ -609,10 +615,14 @@ func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read fun
 		}
 		return read().IsChangeFolderSelected(dir, entry.staged)
 	}
+	active := func() bool { return nav == nil || paneActive(nav.activePane) }
 	reveal := ui.NewSignal(false)
 	background := func() s.Color {
 		if selected() {
-			return p.FileSelectedBg
+			if active() {
+				return p.FileSelectedBg
+			}
+			return p.BgSelectedInactive
 		}
 		if reveal.Get() {
 			return p.BgHover
@@ -653,7 +663,7 @@ func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read fun
 					vecChevron(!entry.collapsed, p.TextMuted)
 				})
 			activated := false
-			ui.ButtonBase().Label("Folder "+dir).AccessSelected(selected).Tooltip(dir).OnPointer(func(ev ui.PointerEvent) {
+			folderBtn := ui.ButtonBase().Label("Folder "+dir).AccessSelected(selected).OnPointer(func(ev ui.PointerEvent) {
 				if ev.Kind == ui.PointerPress {
 					activated = !blocked() && doubleClick(ev)
 					if activated && stage != nil {
@@ -675,15 +685,21 @@ func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read fun
 					return stageSelectedChanges(read(), act)
 				}
 				return false
-			}).Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer)).
-				Children(func() {
-					vecRepoFolder(p.TextMuted)
-					ui.Text(entry.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
-						s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
-					if entry.collapsed {
-						telemetryNum(p, fmt.Sprint(entry.count), p.TextMuted)
-					}
-				})
+			}).Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer))
+			if dir != entry.label {
+				folderBtn.Tooltip(dir)
+			}
+			folderBtn.Children(func() {
+				vecRepoFolder(p.TextMuted)
+				nameText := ui.Text(entry.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
+					s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+				if dir == entry.label {
+					nameText.TooltipTruncated()
+				}
+				if entry.collapsed {
+					telemetryNum(p, fmt.Sprint(entry.count), p.TextMuted)
+				}
+			})
 			show := func() float32 {
 				if selected() || reveal.Get() {
 					return 1
@@ -692,25 +708,37 @@ func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read fun
 			}
 			if stage != nil {
 				MiniAction(p, symbol, tip, false, func() { stage(dir) }).Disabled(blocked).
-					Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)))
+					Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), ui.Animate(hoverRevealTransition))
 			}
 			if !entry.staged && act.RequestDiscardFolder != nil {
 				MiniAction(p, "", "Discard folder "+dir, true, func() { act.RequestDiscardFolder(dir) }, vecClose).Disabled(blocked).
-					Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)))
+					Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), ui.Animate(hoverRevealTransition))
 			}
+			selectionRail(3, func() s.Color {
+				if selected() && active() {
+					return p.Accent
+				}
+				return s.Transparent
+			})
 			return
 		}
-		ui.ButtonBase().Label(label).Expanded(!entry.collapsed).Tooltip(dir).OnClick(toggle).
-			Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer)).
-			Children(func() {
-				vecChevron(!entry.collapsed, p.TextMuted)
-				vecRepoFolder(p.TextMuted)
-				ui.Text(entry.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
-					s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
-				if entry.collapsed {
-					telemetryNum(p, fmt.Sprint(entry.count), p.TextMuted)
-				}
-			})
+		roFolderBtn := ui.ButtonBase().Label(label).Expanded(!entry.collapsed).OnClick(toggle).
+			Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer))
+		if dir != entry.label {
+			roFolderBtn.Tooltip(dir)
+		}
+		roFolderBtn.Children(func() {
+			vecChevron(!entry.collapsed, p.TextMuted)
+			vecRepoFolder(p.TextMuted)
+			nameText := ui.Text(entry.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
+				s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+			if dir == entry.label {
+				nameText.TooltipTruncated()
+			}
+			if entry.collapsed {
+				telemetryNum(p, fmt.Sprint(entry.count), p.TextMuted)
+			}
+		})
 	})
 }
 
@@ -727,10 +755,14 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 		}
 		return f.Path == vm.SelectedFilePath
 	}
+	active := func() bool { return nav == nil || paneActive(nav.activePane) }
 	background := func(hover bool) s.Color {
 		p := palette()
 		if selected() {
-			return p.FileSelectedBg
+			if active() {
+				return p.FileSelectedBg
+			}
+			return p.BgSelectedInactive
 		}
 		if hover {
 			return p.BgHover
@@ -782,7 +814,14 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 	})
 	row.Children(func() {
 		activated := false
-		btn := ui.ButtonBase().AccessSelected(selected).Tooltip(tip).OnPointer(func(ev ui.PointerEvent) {
+		renamed := f.OldPath != "" && f.OldPath != f.Path
+		rowTip := func() string {
+			if renamed || (read().FileTreeMode && tip != entry.label) {
+				return tip
+			}
+			return ""
+		}
+		btn := ui.ButtonBase().AccessSelected(selected).Tooltip(rowTip).OnPointer(func(ev ui.PointerEvent) {
 			if ev.Kind == ui.PointerPress {
 				activated = entry.editable && !actionsBlocked(read()) && doubleClick(ev)
 				if activated {
@@ -817,14 +856,20 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 		btn.Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer)).
 			Children(func() {
 				ui.Dynamic(func() {
-					p := palette()
+					p, treeMode := palette(), read().FileTreeMode
 					GitStatusBadge(p, f.Status)
-					ui.Text(entry.label).Style(s.MinWidth(0), s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary),
+					nameText := ui.Text(entry.label).Style(s.MinWidth(0), s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary),
 						s.SingleLine(true), s.Ellipsis("…"))
-					if !read().FileTreeMode {
+					if !renamed && (!treeMode || tip == entry.label) {
+						nameText.TooltipTruncated()
+					}
+					if !treeMode {
 						dir, _ := splitDirBase(f.Path)
-						ui.Text(strings.TrimSuffix(dir, "/")).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption),
+						dirText := ui.Text(strings.TrimSuffix(dir, "/")).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption),
 							s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+						if !renamed {
+							dirText.TooltipTruncated()
+						}
 					} else {
 						ui.Spacer()
 					}
@@ -845,17 +890,23 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 				}
 				if f.Staged && act.UnstageFile != nil {
 					MiniAction(p, "−", "Unstage "+f.Path, false, func() { act.UnstageFile(f.Path) }).
-						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)))
+						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), ui.Animate(hoverRevealTransition))
 				}
 				if !f.Staged && act.StageFile != nil {
 					MiniAction(p, "+", "Stage "+f.Path, false, func() { act.StageFile(f.Path) }).
-						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)))
+						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), ui.Animate(hoverRevealTransition))
 				}
 				if !f.Staged && act.RequestDiscard != nil {
 					MiniAction(p, "", "Discard "+f.Path, true, func() { act.RequestDiscard(f.Path) }, vecClose).
-						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)))
+						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), ui.Animate(hoverRevealTransition))
 				}
 			}
+		})
+		selectionRail(3, func() s.Color {
+			if selected() && active() {
+				return palette().Accent
+			}
+			return s.Transparent
 		})
 	})
 }

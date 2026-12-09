@@ -53,7 +53,7 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 				return explorerRows(read(), strings.ToLower(strings.TrimSpace(query.Get())), collapsed.Get(), showTags.Get())
 			}, slices.Equal)
 			var list *ui.ListElement[explorerEntry, string]
-			ui.Column().Focusable().FocusRing(false).Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).
+			container := ui.Column().Focusable().FocusRing(false).Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).
 				OnKey(func(key ui.KeyEvent) bool {
 					if ctx.FocusTakesText() {
 						return false
@@ -127,10 +127,16 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 						return true
 					}
 					return false
-				}).Children(func() {
+				})
+			activePane := ui.NewMemo(func() bool { return ctx.WindowActive().Get() && container.FocusWithin() }).Get
+			container.Children(func() {
 				list = ui.List(rows, func(row explorerEntry) string { return row.id }, func(row explorerEntry, _ ui.ListRow) {
 					if row.branch.FullRef != "" || row.tag.Name != "" {
-						explorerRef(palette, read, row, act, draggingRef, dragOverRef)
+						explorerRef(palette, read, row, act, draggingRef, dragOverRef, activePane)
+						return
+					}
+					if row.stash.Ref != "" {
+						explorerStashRow(palette, read, row.stash, act, activePane)
 						return
 					}
 					ui.Dynamic(func() {
@@ -144,8 +150,6 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 							})
 						case row.id == "show-tags":
 							explorerMoreTags(p, row, func() { showTags.Set(true) })
-						case row.stash.Ref != "":
-							explorerStash(p, read(), row.stash, act)
 						}
 					})
 				}).RowHeight(ui.Untrack(palette).ExplorerRowHeight).Overscan(8).Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0), s.Padding(0, 0, 6, 0))
@@ -171,8 +175,13 @@ func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, c
 		pillFont, pillPad = min(p.FontCaption, 13), 4
 	}
 	pillH := max(22, p.SearchHeight-2)
-	ui.Text(title).Tooltip(tip).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
+	titleEl := ui.Text(title).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
 		s.TextColor(titleColor), s.SingleLine(true), s.Ellipsis("…"))
+	if tip != "" && tip != title {
+		titleEl.Tooltip(tip)
+	} else if title != "No repository" {
+		titleEl.TooltipTruncated()
+	}
 	if vm.LFSStatus.Enabled {
 		repoLFSPill(p, vm.LFSStatus.PointerCount, act, pillH, pillFont, tight)
 	}
@@ -437,7 +446,7 @@ func explorerMoreTags(p theme.Palette, row explorerEntry, show func()) {
 
 type branchDragPayload struct{ Branch model.BranchInfo }
 
-func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explorerEntry, act Actions, draggingRef, dragOverRef *ui.Signal[string]) {
+func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explorerEntry, act Actions, draggingRef, dragOverRef *ui.Signal[string], activePane ...func() bool) {
 	endpoint := func() string {
 		vm := read()
 		if vm.CompareCommitHash == "" || vm.SelectedStash != nil {
@@ -455,6 +464,7 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 		vm := read()
 		return endpoint() != "" || (vm.MiddleTab == TabHistory && vm.SelectedStash == nil && vm.HighlightedRef == row.id)
 	}
+	active := func() bool { return paneActive(activePane...) }
 	name, hash := row.label, row.tag.HeadSHA
 	b := row.branch
 	if b.FullRef != "" {
@@ -479,7 +489,7 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 	ctx := ui.Current()
 	hovered := ui.NewSignal(false)
 	activated := false
-	button := ui.ButtonBase().AccessSelected(selected).Tooltip(tip).
+	button := ui.ButtonBase().AccessSelected(selected).
 		OnPointer(func(ev ui.PointerEvent) {
 			if ev.Kind == ui.PointerPress {
 				activated = doubleClick(ev)
@@ -512,7 +522,10 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 				case endpoint() != "":
 					return p.CompareBg.Over(p.BgPane)
 				case selected() || row.current:
-					return p.BgSelected
+					if active() {
+						return p.BgSelected
+					}
+					return p.BgSelectedInactive
 				case hovered.Get():
 					return p.BgHover
 				default:
@@ -520,7 +533,7 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 				}
 			}))
 	if b.FullRef != "" {
-		button.Label("Branch " + b.Name)
+		button.Label("Branch " + b.Name).Tooltip(tip)
 		copyName := copyValue(b.Name, "branch name", act)
 		button.ContextMenu(func(m *ui.Menu) { explorerBranchMenu(m, read(), b, act, copyName) })
 		if act.OpenActionDialog != nil {
@@ -581,7 +594,7 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 			text := ui.Text(row.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(weight),
 				s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
 			if row.glyph == refTag {
-				text.Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TagBadge))
+				text.TooltipTruncated().Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TagBadge))
 			}
 			if ahead != "" || behind != "" {
 				ui.Row().Style(s.NoShrink(true), s.Gap(4), s.Align(s.Center)).Children(func() {
@@ -596,6 +609,19 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 			if key.endpoint != "" {
 				compareBadge(p, key.endpoint)
 			}
+		})
+		selectionRail(3, func() s.Color {
+			p := palette()
+			if ep := endpoint(); ep != "" {
+				if ep == "B" {
+					return p.CompareBadgeB
+				}
+				return p.Accent
+			}
+			if (selected() || row.current) && active() {
+				return p.Accent
+			}
+			return s.Transparent
 		})
 	})
 }
@@ -677,33 +703,72 @@ func explorerBranchMenu(menu *ui.Menu, vm *ViewModel, b model.BranchInfo, act Ac
 	menu.Item("Copy Branch Name").OnClick(copyName)
 }
 
-func explorerStash(p theme.Palette, vm *ViewModel, item model.StashItem, act Actions) {
-	selected := vm.SelectedStash != nil && vm.SelectedStash.Ref == item.Ref
-	bg, fg := s.Transparent, p.TextMuted
-	if selected {
-		bg, fg = p.BgSelected, p.Accent
+func explorerStash(p theme.Palette, vm *ViewModel, item model.StashItem, act Actions, activePane ...func() bool) {
+	explorerStashRow(func() theme.Palette { return p }, func() *ViewModel { return vm }, item, act, activePane...)
+}
+
+func explorerStashRow(palette func() theme.Palette, read func() *ViewModel, item model.StashItem, act Actions, activePane ...func() bool) {
+	selected := func() bool {
+		vm := read()
+		return vm.SelectedStash != nil && vm.SelectedStash.Ref == item.Ref
+	}
+	active := func() bool { return paneActive(activePane...) }
+	hovered := ui.NewSignal(false)
+	background := func() s.Color {
+		p := palette()
+		if selected() {
+			if active() {
+				return p.BgSelected
+			}
+			return p.BgSelectedInactive
+		}
+		if hovered.Get() {
+			return p.BgHover
+		}
+		return s.Transparent
 	}
 	ui.ButtonBase().AccessSelected(selected).Tooltip(item.Ref+" — "+stashBranch(item)+": "+item.Message+"\n"+fullHistoryDate(item.Date)).
+		OnHover(hovered.Set).
 		OnClick(func() {
 			if act.SelectStash != nil {
 				act.SelectStash(item)
 			}
 		}).
 		ContextMenu(func(m *ui.Menu) {
-			blocked := actionsBlocked(vm)
+			blocked := actionsBlocked(read())
 			m.Item("Apply Stash").Disabled(blocked || act.ApplyStash == nil).OnClick(func() { act.ApplyStash(item) })
 			m.Item("Pop Stash").Disabled(blocked || act.PopStash == nil).OnClick(func() { act.PopStash(item) })
 			m.Separator()
 			m.Item("Drop Stash…").Danger().Disabled(blocked || act.OpenActionDialog == nil).
 				OnClick(func() { act.OpenActionDialog(ActionDialog{Kind: ActionDropStash, Stash: item}) })
 		}).
-		Style(s.Height(p.ExplorerRowHeight), s.Margin(0, 4), s.Padding(0, 8, 0, 18), s.Radius(5), s.Gap(5),
-			s.Align(s.Center), s.Background(bg), s.Hover(s.Background(p.BgHover)), s.Cursor(s.CursorPointer)).
+		Style(s.Height(func() s.Length { return s.Px(palette().ExplorerRowHeight) }), s.Margin(0, 4), s.Padding(0, 8, 0, 18), s.Radius(5), s.Gap(5),
+			s.Align(s.Center), s.Background(background), s.Cursor(s.CursorPointer)).
 		Children(func() {
-			refGlyph(p, refStash, fg)
-			telemetryNum(p, item.Ref, fg)
-			ui.Text(item.Message).Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary), s.Grow(1), s.MinWidth(0),
-				s.SingleLine(true), s.Ellipsis("…"))
+			type stashLook struct {
+				palette  theme.Palette
+				selected bool
+				active   bool
+			}
+			ui.DynamicOn(func() stashLook {
+				return stashLook{palette(), selected(), active()}
+			}, func(key stashLook) {
+				p := key.palette
+				fg := p.TextMuted
+				if key.selected && key.active {
+					fg = p.Accent
+				}
+				refGlyph(p, refStash, fg)
+				telemetryNum(p, item.Ref, fg)
+				ui.Text(item.Message).Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary), s.Grow(1), s.MinWidth(0),
+					s.SingleLine(true), s.Ellipsis("…"))
+			})
+			selectionRail(3, func() s.Color {
+				if selected() && active() {
+					return palette().Accent
+				}
+				return s.Transparent
+			})
 		})
 }
 

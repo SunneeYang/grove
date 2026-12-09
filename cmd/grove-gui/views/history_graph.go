@@ -64,7 +64,9 @@ func commitSearch(read func() *ViewModel, palette func() theme.Palette, act Acti
 		vm := read()
 		return inputSnapshot{vm.CommitSearch, vm.InputEdits.CommitSearch}
 	}, act.SetCommitSearch)
-	tip := func() string { return ResolveShortcutsFor(read()).TooltipWithShortcut("Search Commits or SHA", CmdSearchCommits) }
+	tip := func() string {
+		return ResolveShortcutsFor(read()).TooltipWithShortcut("Search Commits or SHA", CmdSearchCommits)
+	}
 	ui.SearchField(search).Placeholder("Message or SHA…").OnChange(changed).
 		OnTextKey(func(key ui.TextKey) bool {
 			if key.Key != ui.KeyEscape || key.Mods != 0 || key.Text() != "" {
@@ -174,7 +176,7 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 
 		ctx := ui.Current()
 		var list *ui.ListElement[model.CommitItem, string]
-		ui.Column().Focusable().FocusRing(false).Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).
+		listBox := ui.Column().Focusable().FocusRing(false).Style(s.Width(s.Fill), s.MinWidth(0), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).
 			OnKey(func(key ui.KeyEvent) bool {
 				if ctx.FocusTakesText() {
 					return false
@@ -212,10 +214,12 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 					return true
 				}
 				return false
-			}).Children(func() {
+			})
+		activePane := ui.NewMemo(func() bool { return ctx.WindowActive().Get() && listBox.FocusWithin() }).Get
+		listBox.Children(func() {
 			list = ui.List(func() []model.CommitItem { return commits.Get().items }, func(c model.CommitItem) string { return c.Hash },
 				func(c model.CommitItem, _ ui.ListRow) {
-					commitGraphRow(palette, c, width, authorWidth, dateWidth, act, branches.Get, read)
+					commitGraphRow(palette, c, width, authorWidth, dateWidth, act, branches.Get, read, activePane)
 				}).
 				RowHeight(ui.Untrack(palette).CommitRowHeight).Overscan(14).NearEnd(25).
 				EndReached(func(int) { safeCall(act.LoadMoreCommits) }).
@@ -282,7 +286,7 @@ func HistoryGraph(read func() *ViewModel, palette func() theme.Palette, act Acti
 	})
 }
 
-func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func() s.Length, authorWidth, dateWidth func() float32, act Actions, branches func() *[]model.BranchInfo, read func() *ViewModel) {
+func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func() s.Length, authorWidth, dateWidth func() float32, act Actions, branches func() *[]model.BranchInfo, read func() *ViewModel, activePane ...func() bool) {
 	endpoint := func() string {
 		vm := read()
 		if vm.CompareCommitHash != "" {
@@ -296,13 +300,17 @@ func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func
 		return ""
 	}
 	selected := func() bool { return read().SelectedCommitHash == c.Hash || endpoint() != "" }
+	active := func() bool { return paneActive(activePane...) }
 	background := func(hover bool) s.Color {
 		p := palette()
 		switch {
 		case endpoint() != "":
 			return p.CompareBg.Over(p.BgCanvas)
 		case selected():
-			return p.BgSelected.Over(p.BgCanvas)
+			if active() {
+				return p.BgSelected.Over(p.BgCanvas)
+			}
+			return p.BgSelectedInactive.Over(p.BgCanvas)
 		case hover:
 			return p.BgHover.Over(p.BgCanvas)
 		default:
@@ -312,7 +320,7 @@ func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func
 	ctx := ui.Current()
 	hovered := ui.NewSignal(false)
 	activated := false
-	row := ui.ButtonBase().AccessSelected(selected).Tooltip(c.Subject).
+	row := ui.ButtonBase().AccessSelected(selected).
 		Style(s.Width(s.Fill), s.Height(func() s.Length { return s.Px(palette().CommitRowHeight) }), s.Padding(0, 10, 0, 6), s.Gap(8),
 			s.Align(s.Center), s.Background(func() s.Color { return background(hovered.Get()) }), s.Cursor(s.CursorPointer)).
 		OnHover(hovered.Set).OnPointer(func(ev ui.PointerEvent) {
@@ -376,14 +384,6 @@ func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func
 		}, func(key appearance) {
 			p, badge := key.palette, key.endpoint
 
-			if key.selected {
-				bar := p.Accent
-				if badge == "B" {
-					bar = p.CompareBadgeB
-				}
-				ui.Box().HitTest(func(float32, float32, ui.Rect) bool { return false }).Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Bottom(0),
-					s.Width(2), s.Background(bar))
-			}
 			if badge != "" {
 				compareBadge(p, badge)
 			}
@@ -398,25 +398,41 @@ func commitGraphRow(palette func() theme.Palette, c model.CommitItem, width func
 					}
 					ui.Row().Style(s.Basis(0), s.Grow(1), s.MinWidth(28), s.Gap(4), s.Align(s.Center), s.Overflow(s.Clip)).
 						Children(func() {
-							ui.Text(c.Subject).Style(s.Shrink(100), s.MinWidth(28), s.FontSize(p.FontBodySm), s.FontWeight(weight),
+							ui.Text(c.Subject).TooltipTruncated().Style(s.Shrink(100), s.MinWidth(28), s.FontSize(p.FontBodySm), s.FontWeight(weight),
 								s.TextColor(color), s.SingleLine(true), s.Ellipsis("…"))
 							if c.HasBody || strings.TrimSpace(c.Body) != "" {
 								ui.Text("↩").Tooltip("Commit has a message body").Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted), s.NoShrink(true))
 							}
 						})
 				})
-			ui.Text(c.Author).Hidden(func() bool { return authorWidth() == 0 }).
+			ui.Text(c.Author).TooltipTruncated().Hidden(func() bool { return authorWidth() == 0 }).
 				Style(s.Width(func() s.Length { return s.Px(authorWidth()) }), s.NoShrink(true), s.FontSize(p.FontCaption),
 					s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"))
-			hashColor := p.TextMuted
-			if key.selected {
-				hashColor = p.Accent
-			}
 			ui.Text(commitShortHash(c)).Style(s.Width(p.HashColWidth), s.NoShrink(true),
-				s.Font(theme.FontMono), s.FontFeatures("tnum"), s.FontSize(p.FontCaption), s.TextColor(hashColor), s.SingleLine(true))
+				s.Font(theme.FontMono), s.FontFeatures("tnum"), s.FontSize(p.FontCaption),
+				s.TextColor(func() s.Color {
+					p := palette()
+					if selected() && (endpoint() != "" || active()) {
+						return p.Accent
+					}
+					return p.TextMuted
+				}), s.SingleLine(true))
 			ui.Text(historyDate(c.Date, time.Now())).Tooltip(c.Date.Format(time.RFC3339)).
 				Style(s.Width(func() s.Length { return s.Px(dateWidth()) }), s.NoShrink(true), s.TextAlign(s.End), s.FontFeatures("tnum"),
 					s.FontSize(p.FontCaption), s.TextColor(p.TextMuted), s.SingleLine(true))
+		})
+		selectionRail(0, func() s.Color {
+			p := palette()
+			if badge := endpoint(); badge != "" {
+				if badge == "B" {
+					return p.CompareBadgeB
+				}
+				return p.Accent
+			}
+			if selected() && active() {
+				return p.Accent
+			}
+			return s.Transparent
 		})
 	})
 }
@@ -540,8 +556,12 @@ func commitRefPills(p theme.Palette, c model.CommitItem, branches []model.Branch
 }
 
 func refPill(p theme.Palette, a refPillAppearance, tip string, wrap bool) {
-	row := ui.Row().Tooltip(tip).Style(s.Height(p.RefPillHeight), s.Padding(0, 5), s.Gap(4),
+	row := ui.Row().Style(s.Height(p.RefPillHeight), s.Padding(0, 5), s.Gap(4),
 		s.Radius(4), s.Align(s.Center), s.Background(a.bg), s.BorderWidth(1), s.BorderColor(a.border), s.Overflow(s.Clip))
+	richTip := tip != "" && tip != a.label
+	if richTip {
+		row.Tooltip(tip)
+	}
 	if wrap {
 		row.Style(s.NoShrink(true))
 	} else {
@@ -549,8 +569,11 @@ func refPill(p theme.Palette, a refPillAppearance, tip string, wrap bool) {
 	}
 	row.Children(func() {
 		refGlyph(p, a.glyph, a.fg)
-		ui.Text(a.label).Style(s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption),
+		lbl := ui.Text(a.label).Style(s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption),
 			s.FontWeight(a.weight), s.TextColor(a.fg), s.SingleLine(true), s.Ellipsis("…"))
+		if !richTip {
+			lbl.TooltipTruncated()
+		}
 	})
 }
 
@@ -760,10 +783,10 @@ func stashPreview(read func() *ViewModel, palette func() theme.Palette, act Acti
 			stageHeader(palette, 8).Children(func() {
 				Badge(p, item.Ref, p.Accent, p.AccentSubtle)
 				ui.Text("·").Style(s.TextColor(p.TextMuted))
-				ui.Text(stashBranch(item)).Tooltip(stashBranch(item)).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
+				ui.Text(stashBranch(item)).TooltipTruncated().Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
 					s.MaxWidth(130), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"))
 				ui.Text("·").Style(s.TextColor(p.TextMuted))
-				ui.Text(item.Message).Tooltip(item.Message).Style(s.Grow(1), s.MinWidth(60), s.FontSize(p.FontBodySm),
+				ui.Text(item.Message).TooltipTruncated().Style(s.Grow(1), s.MinWidth(60), s.FontSize(p.FontBodySm),
 					s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
 				ui.Row().Style(s.Gap(4), s.NoShrink(true), s.Align(s.Center)).Children(func() {
 					ActionButton(p, "Apply", BtnSecondary, blocked || act.ApplyStash == nil, func() { act.ApplyStash(item) })
@@ -814,12 +837,17 @@ func commitSummary(p theme.Palette, c model.CommitItem, files []model.FileChange
 	ui.Row().Style(s.Width(s.Fill), s.Height(p.InspectorBarHeight), s.NoShrink(true), s.Padding(0, 10), s.Gap(8),
 		s.Align(s.Center), s.Background(p.BgCanvas), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline)).
 		Children(func() {
-			ui.Text(c.Author).Style(s.MaxWidth(140), s.NoShrink(true), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
+			ui.Text(c.Author).TooltipTruncated().Style(s.MaxWidth(140), s.NoShrink(true), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
 				s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
 			hashPill(p, shortHash(c.Hash, 9), "Click to copy full SHA", p.TextMuted, s.Transparent, p.Accent, copyCommit(c.Hash, act))
 			ui.Text(fullHistoryDate(c.Date)).Style(s.NoShrink(true), s.FontSize(p.FontCaption), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true))
-			ui.Text(c.Subject).Tooltip(tip).Style(s.Grow(1), s.MinWidth(60), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
+			subject := ui.Text(c.Subject).Style(s.Grow(1), s.MinWidth(60), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
 				s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+			if tip != c.Subject {
+				subject.Tooltip(tip)
+			} else {
+				subject.TooltipTruncated()
+			}
 			fileStats(p, additions, deletions, p.Added, p.Removed)
 		})
 }

@@ -3,6 +3,7 @@ package views
 import (
 	"maps"
 	"strings"
+	"time"
 
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/config"
@@ -69,6 +70,25 @@ func clampSplit(value, lower, upper float32) float32 {
 
 var paneStyle = []s.Attr{s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.MinHeight(0)}
 
+var hoverRevealTransition = &ui.Transition{
+	Animation: ui.Animation{Duration: 110 * time.Millisecond, Ease: ui.EaseOut},
+	Opacity:   true,
+}
+
+func paneActive(fns ...func() bool) bool {
+	if len(fns) > 0 && fns[0] != nil {
+		return fns[0]()
+	}
+	return true
+}
+
+func selectionRail(inset float32, color func() s.Color) {
+	ui.Box().HitTest(func(float32, float32, ui.Rect) bool { return false }).Style(
+		s.Position(s.Absolute), s.Left(0), s.Top(inset), s.Bottom(inset),
+		s.Width(2), s.Radius(min(inset, 1)), s.Background(color),
+	)
+}
+
 // Root mounts a fixed workspace snapshot.
 func Root(vm ViewModel, act Actions, splits ...*SplitState) ui.Element {
 	var layout *SplitState
@@ -92,8 +112,21 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 		return theme.ForAppearanceAndScale(vm.DarkMode, vm.UIFontSize, vm.MonoFontSize)
 	})
 	palette := p.Get
+	ctx := ui.Current()
+	vibrant := ctx.Vibrancy()
+	ctx.Root().Style(s.Dynamic(func() s.Attr {
+		if vibrant.Get() {
+			return s.Background(s.Transparent)
+		}
+		return s.Attr{}
+	}))
 	return ui.Themed(func() *ui.Theme { return palette().UITheme() }).
-		Style(append(paneStyle, s.Background(func() s.Color { return palette().BgCanvas }), s.Overflow(s.Clip))...).
+		Style(append(paneStyle, s.Background(func() s.Color {
+			if vibrant.Get() {
+				return s.Transparent
+			}
+			return palette().BgCanvas
+		}), s.Overflow(s.Clip))...).
 		Children(func() {
 			ui.Watch(func() SplitLayout {
 				return SplitLayout{
@@ -224,7 +257,7 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 }
 
 func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
-	ui.Column().Style(paneStyle...).Children(func() {
+	ui.Column().Style(append(paneStyle, s.Background(func() s.Color { return palette().BgCanvas }))...).Children(func() {
 		ui.Dynamic(func() {
 			if vm := read(); vm.OperationState.InProgress {
 				ConflictBanner(palette(), *vm, act)
