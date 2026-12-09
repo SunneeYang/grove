@@ -147,7 +147,9 @@ func (d *dialog) finish(msg actionMsg) {
 	d.err = msg.err
 	if errors.Is(msg.err, branch.ErrBranchNotMerged) && d.kind == "delete-branch" {
 		d.description = "This branch is not fully merged. Force delete can make commits unreachable."
-		d.toggles = []dialogToggle{{"Force delete unmerged branch (-D)", "F", false}}
+		if _, hasForce := d.toggleChecked("F"); !hasForce {
+			d.toggles = append([]dialogToggle{{"Force delete unmerged branch (-D)", "F", false}}, d.toggles...)
+		}
 		return
 	}
 	if errors.Is(msg.err, worktree.ErrWorktreeDirty) && d.kind == "remove-tree" {
@@ -176,6 +178,14 @@ func (m *app) openConfirm(title, description string, destructive bool, option st
 }
 
 func (d *dialog) checked(i int) bool { return i < len(d.toggles) && d.toggles[i].checked }
+func (d *dialog) toggleChecked(key string) (bool, bool) {
+	for _, t := range d.toggles {
+		if t.key == key {
+			return t.checked, true
+		}
+	}
+	return false, false
+}
 func (d *dialog) value(i int) string { return strings.TrimSpace(d.fields[i].value) }
 func (d *dialog) require(i int) bool {
 	if d.value(i) != "" {
@@ -488,15 +498,23 @@ func (m *app) refAction(k string, r refRow) tea.Cmd {
 	case "d":
 		switch {
 		case branchRow && !r.branch.IsRemote:
+			remoteRef := branch.MatchingRemoteBranch(r.branch, m.data.branches, "origin")
 			d := &dialog{kind: "delete-branch", title: "Delete Branch", description: "Delete local branch " + r.name + "?", destructive: true}
+			if remoteRef != "" {
+				d.toggles = []dialogToggle{{"Also delete " + strings.TrimPrefix(remoteRef, "refs/remotes/"), "r", false}}
+			}
 			d.submit = func(d *dialog) tea.Cmd {
-				force := d.checked(0)
-				if len(d.toggles) > 0 && !force {
+				force, needsForce := d.toggleChecked("F")
+				if needsForce && !force {
 					d.err = errors.New("Press F to explicitly enable force deletion")
 					return nil
 				}
+				remote := ""
+				if on, _ := d.toggleChecked("r"); on {
+					remote = remoteRef
+				}
 				return m.branchAction("Deleting branch…", d, func(ctx context.Context) (model.BranchOpResult, error) {
-					return svc.DeleteBranch(ctx, target, r.ref, force)
+					return svc.DeleteBranch(ctx, target, r.ref, force, remote)
 				})
 			}
 			m.dialog = d

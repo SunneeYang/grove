@@ -18,6 +18,7 @@ import (
 	"grove/internal/config"
 	"grove/internal/core/branch"
 	"grove/internal/core/diff"
+	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
 	"grove/internal/core/stash"
 	"grove/internal/core/workspace"
@@ -1019,5 +1020,38 @@ func BenchmarkTUILoadRepo(b *testing.B) {
 			b.Fatalf("loadRepo incomplete: err=%v changeErr=%v branches=%d tags=%d stashes=%d changes=%d",
 				m.data.err, m.data.changeErr, len(m.data.branches), len(m.data.tags), len(m.data.stashes), len(m.data.changes))
 		}
+	}
+}
+
+func TestTUIDeleteBranchWithRemote(t *testing.T) {
+	w := newTestWorkspace(t)
+	runner := gitexec.NewRunner(1)
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := runner.Run(t.Context(), dir, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+		return strings.TrimSpace(out)
+	}
+	remote := filepath.Join(t.TempDir(), "origin.git")
+	run(w.clean, "init", "--bare", "--initial-branch=main", remote)
+	run(w.clean, "remote", "add", "origin", remote)
+	run(w.clean, "push", "-u", "origin", "main")
+	run(w.clean, "switch", "-c", "feat/tui-remote")
+	run(w.clean, "push", "-u", "origin", "feat/tui-remote")
+	run(w.clean, "switch", "main")
+
+	m := newApp(t.Context(), w.cfg, w.svc, "beta")
+	drain(t, m, m.Init())
+	chooseRef(t, m, "branch", "feat/tui-remote")
+	keys(t, m, "d")
+	assertContains(t, ansi.Strip(m.View()), "Also delete origin/feat/tui-remote (R)")
+	keys(t, m, "r", "enter", "esc")
+	if slices.ContainsFunc(m.data.branches, func(b model.BranchInfo) bool { return b.Name == "feat/tui-remote" || b.Name == "origin/feat/tui-remote" }) {
+		t.Fatalf("branch still listed after local+remote delete: %+v", m.data.branches)
+	}
+	if got := run(remote, "for-each-ref", "--format=%(refname:short)", "refs/heads/feat/tui-remote"); got != "" {
+		t.Fatalf("remote branch survived TUI delete: %q", got)
 	}
 }

@@ -382,7 +382,7 @@ func (s *Service) Finish(ctx context.Context, repoPath string, kind model.GitFlo
 		}
 	}
 	if opts.DeleteBranch {
-		deleted, err := s.branches.DeleteBranch(ctx, repoPath, full, false)
+		deleted, err := s.branches.DeleteBranch(ctx, repoPath, full, false, "")
 		result.Output += deleted.Output
 		return result, err
 	}

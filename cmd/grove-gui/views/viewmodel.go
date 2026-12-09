@@ -102,6 +102,7 @@ type ActionDialog struct {
 type ActionInput struct {
 	Text, SecondaryText string
 	Option, CreateTag   bool
+	DeleteRemote        bool
 	ResetMode           model.ResetMode
 	FlowConfig          model.GitFlowConfig
 }

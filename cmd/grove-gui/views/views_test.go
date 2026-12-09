@@ -4484,8 +4484,34 @@ func TestDeleteConfirmDialogsEnter(t *testing.T) {
 		}
 		tester.Key(0, ui.KeySpace)
 		tester.Key(0, ui.KeyEnter)
-		if len(submitted) != 2 || !submitted[1].Option {
+		if len(submitted) != 2 || !submitted[1].Option || submitted[1].DeleteRemote {
 			t.Fatalf("Space+Enter on Force delete branch: submitted=%+v", submitted)
+		}
+		if _, found := tester.Find("Also delete remote branch"); found {
+			t.Fatal("local-only branch unexpectedly showed remote branch checkbox")
+		}
+
+		// Delete branch with matching remote: shows checkbox, preserves selection across unmerged transition.
+		remoteBranch := model.BranchInfo{Name: "feat/remote", FullRef: "refs/heads/feat/remote", Upstream: "origin/feat/remote", UpstreamRef: "refs/remotes/origin/feat/remote"}
+		withRemote := vm
+		withRemote.ActionDialog = &ActionDialog{ID: 10, Kind: ActionDeleteBranch, Target: remoteBranch, Base: remoteBranch.FullRef}
+		snap.Set(&withRemote)
+		tester.Frame()
+		if err := tester.Click("Also delete remote branch 'origin/feat/remote'"); err != nil {
+			t.Fatalf("click remote branch checkbox: %v", err)
+		}
+		tester.Key(0, ui.KeyEnter)
+		if len(submitted) != 3 || submitted[2].Option || !submitted[2].DeleteRemote {
+			t.Fatalf("Enter after remote branch toggle: submitted=%+v", submitted)
+		}
+		withRemoteUnmerged := withRemote
+		withRemoteUnmerged.ActionDialog = &ActionDialog{ID: 10, Kind: ActionDeleteBranch, Target: remoteBranch, Base: remoteBranch.FullRef, Unmerged: true}
+		snap.Set(&withRemoteUnmerged)
+		tester.Frame()
+		tester.Key(0, ui.KeySpace)
+		tester.Key(0, ui.KeyEnter)
+		if len(submitted) != 4 || !submitted[3].Option || !submitted[3].DeleteRemote {
+			t.Fatalf("Space+Enter on unmerged remote branch: submitted=%+v", submitted)
 		}
 
 		// Delete tag: Enter confirms, and toggling remote checkbox + Enter confirms with Option=true.
@@ -4494,14 +4520,14 @@ func TestDeleteConfirmDialogsEnter(t *testing.T) {
 		snap.Set(&next)
 		tester.Frame()
 		tester.Key(0, ui.KeyEnter)
-		if len(submitted) != 3 || submitted[2].Option {
+		if len(submitted) != 5 || submitted[4].Option {
 			t.Fatalf("Enter on delete tag: submitted=%+v", submitted)
 		}
 		if err := tester.Click("Also delete from origin"); err != nil {
 			t.Fatalf("click remote tag checkbox: %v", err)
 		}
 		tester.Key(0, ui.KeyEnter)
-		if len(submitted) != 4 || !submitted[3].Option {
+		if len(submitted) != 6 || !submitted[5].Option {
 			t.Fatalf("Enter after remote tag toggle: submitted=%+v", submitted)
 		}
 
@@ -4511,7 +4537,7 @@ func TestDeleteConfirmDialogsEnter(t *testing.T) {
 		snap.Set(&drop)
 		tester.Frame()
 		tester.Key(0, ui.KeyEnter)
-		if len(submitted) != 5 || closed != 0 {
+		if len(submitted) != 7 || closed != 0 {
 			t.Fatalf("Enter on drop stash: submitted=%+v closed=%d", submitted, closed)
 		}
 	})

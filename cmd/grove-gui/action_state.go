@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -152,6 +153,10 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 			message = "Saving stash…"
 		}
 		target := c.vm.SelectedWorktreePath
+		var deleteRemoteRef string
+		if d.Kind == views.ActionDeleteBranch && input.DeleteRemote {
+			deleteRemoteRef = branch.MatchingRemoteBranch(d.Target, c.vm.Branches, cmp.Or(c.vm.DefaultRemote, "origin"))
+		}
 		var tagPushError error
 		var flowConflict bool
 		c.writeLocked(target, message, func(ctx context.Context) error {
@@ -194,7 +199,7 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 				})
 				return nil
 			}
-			if err := c.executeAction(ctx, target, *d, input, name); err != nil {
+			if err := c.executeAction(ctx, target, *d, input, name, deleteRemoteRef); err != nil {
 				return err
 			}
 			if d.Kind == views.ActionCreateTag && input.Option {
@@ -219,6 +224,8 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 					c.toastLocked(views.ToastWarn, fmt.Sprintf("Created tag '%s' locally. Push failed: %v", name, tagPushError))
 				case d.Kind == views.ActionCreateTag && input.Option:
 					c.toastLocked(views.ToastSuccess, "Created and pushed tag.")
+				case d.Kind == views.ActionDeleteBranch && deleteRemoteRef != "":
+					c.toastLocked(views.ToastSuccess, "Deleted local and remote branch.")
 				default:
 					c.toastLocked(views.ToastSuccess, actionSuccess(d.Kind))
 				}
@@ -261,7 +268,7 @@ func actionSuccess(kind views.ActionKind) string {
 	return "Git action complete."
 }
 
-func (c *Controller) executeAction(ctx context.Context, repo string, d views.ActionDialog, in views.ActionInput, name string) error {
+func (c *Controller) executeAction(ctx context.Context, repo string, d views.ActionDialog, in views.ActionInput, name, deleteRemoteRef string) error {
 	services := c.services.Load()
 	switch d.Kind {
 	case views.ActionNewBranch:
@@ -289,7 +296,7 @@ func (c *Controller) executeAction(ctx context.Context, repo string, d views.Act
 		_, err = services.gitFlow.Start(ctx, repo, d.FlowKind, name)
 		return err
 	case views.ActionDeleteBranch:
-		_, err := services.branch.DeleteBranch(ctx, repo, d.Target.Name, d.Unmerged && in.Option)
+		_, err := services.branch.DeleteBranch(ctx, repo, d.Target.Name, d.Unmerged && in.Option, deleteRemoteRef)
 		return err
 	case views.ActionReset:
 		_, err := services.branch.Reset(ctx, repo, d.Commit.Hash, in.ResetMode)

@@ -583,7 +583,7 @@ func TestCreateRenameDeleteBranch(t *testing.T) {
 	if _, err := f.service.RenameBranch(ctx, repo, "refs/heads/topic/original", "topic/renamed"); err != nil {
 		t.Fatal(err)
 	}
-	if result, err := f.service.DeleteBranch(ctx, repo, "topic/renamed", false); err != nil ||
+	if result, err := f.service.DeleteBranch(ctx, repo, "topic/renamed", false, ""); err != nil ||
 		!strings.Contains(result.Output, "topic/renamed") {
 		t.Fatalf("delete merged branch = %+v, %v", result, err)
 	}
@@ -595,28 +595,132 @@ func TestCreateRenameDeleteBranch(t *testing.T) {
 		t.Fatal("create with checkout failed from detached HEAD")
 	}
 	unmerged := f.commit(repo, "new.txt", "new")
-	if _, err := f.service.DeleteBranch(ctx, repo, "work", true); err == nil ||
+	if _, err := f.service.DeleteBranch(ctx, repo, "work", true, ""); err == nil ||
 		!strings.Contains(err.Error(), "currently checked-out branch") {
 		t.Fatalf("force delete current branch = %v", err)
 	}
 	f.git(repo, "switch", "main")
 	linked := t.TempDir()
 	f.git(repo, "worktree", "add", linked, "work")
-	if _, err := f.service.DeleteBranch(ctx, repo, "work", false); err == nil || errors.Is(err, ErrBranchNotMerged) {
+	if _, err := f.service.DeleteBranch(ctx, repo, "work", false, ""); err == nil || errors.Is(err, ErrBranchNotMerged) {
 		t.Fatalf("delete branch checked out in linked worktree = %v", err)
 	}
 	f.git(repo, "worktree", "remove", linked)
-	if _, err := f.service.DeleteBranch(ctx, repo, "work", false); !errors.Is(err, ErrBranchNotMerged) {
+	if _, err := f.service.DeleteBranch(ctx, repo, "work", false, ""); !errors.Is(err, ErrBranchNotMerged) {
 		t.Fatalf("delete unmerged branch = %v, want ErrBranchNotMerged", err)
 	}
 	if f.git(repo, "rev-parse", "work") != unmerged {
 		t.Fatal("failed delete moved unmerged branch")
 	}
-	if _, err := f.service.DeleteBranch(ctx, repo, "work", true); err != nil {
+	if _, err := f.service.DeleteBranch(ctx, repo, "work", true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if f.git(repo, "branch", "--list", "work", "topic/*") != "" {
 		t.Fatal("deleted or renamed branch still exists")
+	}
+}
+
+func TestMatchingRemoteBranch(t *testing.T) {
+	t.Parallel()
+	branches := []model.BranchInfo{
+		{Name: "origin/feat/a", FullRef: "refs/remotes/origin/feat/a", IsRemote: true},
+		{Name: "upstream/feat/b", FullRef: "refs/remotes/upstream/feat/b", IsRemote: true},
+		{Name: "origin/main", FullRef: "refs/remotes/origin/main", IsRemote: true},
+	}
+	cases := []struct {
+		name   string
+		target model.BranchInfo
+		want   string
+	}{
+		{
+			name:   "matching remote upstream",
+			target: model.BranchInfo{Name: "feat/a", UpstreamRef: "refs/remotes/origin/feat/a"},
+			want:   "refs/remotes/origin/feat/a",
+		},
+		{
+			name:   "untracked local matches origin branch",
+			target: model.BranchInfo{Name: "feat/a"},
+			want:   "refs/remotes/origin/feat/a",
+		},
+		{
+			name:   "untracked local matches sole non-origin remote",
+			target: model.BranchInfo{Name: "feat/b"},
+			want:   "refs/remotes/upstream/feat/b",
+		},
+		{
+			name:   "feature tracking origin/main does not match origin/main",
+			target: model.BranchInfo{Name: "feat/from-main", UpstreamRef: "refs/remotes/origin/main"},
+			want:   "",
+		},
+		{
+			name:   "local upstream ignored when no remote branch exists",
+			target: model.BranchInfo{Name: "local-only", UpstreamRef: "refs/heads/main"},
+			want:   "",
+		},
+	}
+	for _, tc := range cases {
+		if got := MatchingRemoteBranch(tc.target, branches, "origin"); got != tc.want {
+			t.Errorf("%s: MatchingRemoteBranch = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestDeleteBranchWithRemote(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	ctx := t.Context()
+	repo, upstream := f.remotePair()
+	origin := f.git(upstream, "remote", "get-url", "origin")
+
+	// 1. Merged branch with remote: both local and remote deleted.
+	f.git(repo, "switch", "-c", "feat/merged")
+	f.git(repo, "push", "-u", "origin", "feat/merged")
+	f.git(repo, "switch", "main")
+	if _, err := f.service.DeleteBranch(ctx, repo, "feat/merged", false, "refs/remotes/origin/feat/merged"); err != nil {
+		t.Fatalf("delete merged local+remote: %v", err)
+	}
+	if got := f.git(repo, "branch", "--list", "feat/merged"); got != "" {
+		t.Fatalf("local branch survived: %q", got)
+	}
+	if got := f.git(origin, "for-each-ref", "--format=%(refname:short)", "refs/heads/feat/merged"); got != "" {
+		t.Fatalf("remote branch survived: %q", got)
+	}
+
+	// 2. Unmerged branch with unpushed commit: safe delete fails with ErrBranchNotMerged and leaves remote intact; force deletes both.
+	f.git(repo, "switch", "-c", "feat/unmerged")
+	f.git(repo, "push", "-u", "origin", "feat/unmerged")
+	f.commit(repo, "unmerged.txt", "work")
+	f.git(repo, "switch", "main")
+	if _, err := f.service.DeleteBranch(ctx, repo, "feat/unmerged", false, "refs/remotes/origin/feat/unmerged"); !errors.Is(err, ErrBranchNotMerged) {
+		t.Fatalf("safe delete unmerged with remote = %v, want ErrBranchNotMerged", err)
+	}
+	if got := f.git(origin, "for-each-ref", "--format=%(refname:short)", "refs/heads/feat/unmerged"); got != "feat/unmerged" {
+		t.Fatalf("remote deleted despite local ErrBranchNotMerged: %q", got)
+	}
+	if _, err := f.service.DeleteBranch(ctx, repo, "feat/unmerged", true, "refs/remotes/origin/feat/unmerged"); err != nil {
+		t.Fatalf("force delete unmerged with remote: %v", err)
+	}
+	if got := f.git(origin, "for-each-ref", "--format=%(refname:short)", "refs/heads/feat/unmerged"); got != "" {
+		t.Fatalf("remote survived force delete: %q", got)
+	}
+
+	// 3. Partial failure (local deleted, remote unreachable) reports partial failure and retry completes remote delete.
+	f.git(repo, "switch", "-c", "feat/retry")
+	f.git(repo, "push", "-u", "origin", "feat/retry")
+	f.git(repo, "switch", "main")
+	f.git(repo, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing.git"))
+	if _, err := f.service.DeleteBranch(ctx, repo, "feat/retry", false, "refs/remotes/origin/feat/retry"); err == nil || !strings.Contains(err.Error(), "deleted locally") {
+		t.Fatalf("partial remote failure = %v, want deleted locally error", err)
+	}
+	if got := f.git(repo, "branch", "--list", "feat/retry"); got != "" {
+		t.Fatalf("local branch still exists after partial failure: %q", got)
+	}
+	f.git(repo, "remote", "set-url", "origin", origin)
+	if _, err := f.service.DeleteBranch(ctx, repo, "feat/retry", false, "refs/remotes/origin/feat/retry"); err != nil {
+		t.Fatalf("retry remote branch deletion: %v", err)
+	}
+	if got := f.git(origin, "for-each-ref", "--format=%(refname:short)", "refs/heads/feat/retry"); got != "" {
+		t.Fatalf("remote branch survived retry: %q", got)
 	}
 }
 
@@ -862,7 +966,7 @@ func TestExtendedOperationsRejectInvalidInputs(t *testing.T) {
 			return f.service.RenameBranch(ctx, repo, "main", ref)
 		},
 		func(ctx context.Context, repo, ref string) (model.BranchOpResult, error) {
-			return f.service.DeleteBranch(ctx, repo, ref, true)
+			return f.service.DeleteBranch(ctx, repo, ref, true, "")
 		},
 		func(ctx context.Context, repo, ref string) (model.BranchOpResult, error) {
 			return f.service.CreateTag(ctx, repo, ref, "", "")

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/core/branch"
 	"grove/internal/core/model"
 
 	s "github.com/egoist/mygo/style"
@@ -42,16 +43,20 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		mode := ui.NewSignal(model.ResetMixed)
 		render = func(p theme.Palette) { ResetModal(p, read, d, mode, closeDialog, submit) }
 	case ActionDeleteBranch:
-		capPx = 320
+		capPx = 380
 		force := ui.NewSignal(false)
+		deleteRemote := ui.NewSignal(false)
+		remoteRef := branch.MatchingRemoteBranch(d.Target, initial.Branches, cmp.Or(initial.DefaultRemote, "origin"))
 		onEnter = func() {
 			vm := read()
 			unmerged := vm.ActionDialog != nil && vm.ActionDialog.Unmerged
 			if !actionsBlocked(vm) && (!unmerged || force.Get()) {
-				submit(ActionInput{Option: force.Get()})
+				submit(ActionInput{Option: force.Get(), DeleteRemote: remoteRef != "" && deleteRemote.Get()})
 			}
 		}
-		render = func(p theme.Palette) { DeleteBranchModal(p, read, d, force, closeDialog, submit) }
+		render = func(p theme.Palette) {
+			DeleteBranchModal(p, read, d, remoteRef, force, deleteRemote, closeDialog, submit)
+		}
 	case ActionCreateTag:
 		capPx = 360
 		name, note, push := ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal(false)
@@ -484,11 +489,12 @@ func actionRefLabel(d ActionDialog) string {
 	return strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(d.Base, "refs/heads/"), "refs/remotes/"), "refs/tags/")
 }
 
-func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, force *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
+func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, remoteRef string, force, deleteRemote *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
 	unmerged := func() bool {
 		current := read().ActionDialog
 		return current != nil && current.Unmerged
 	}
+	remoteLabel := strings.TrimPrefix(remoteRef, "refs/remotes/")
 	actionHeader(p, "Delete Branch '"+d.Target.Name+"'", "", closeDialog)
 	actionBody(p, read, func() {
 		ui.DynamicOn(unmerged, func(unsafe bool) {
@@ -501,6 +507,13 @@ func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, 
 					Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextSecondary))
 			}
 		})
+		if remoteRef != "" {
+			ui.Checkbox(deleteRemote, "Also delete remote branch '"+remoteLabel+"'").Style(s.FontSize(p.FontBodySm))
+			ui.Show(deleteRemote.Get, func() {
+				actionCallout(p, "Deleting '"+remoteLabel+"' updates the remote immediately and affects collaborators.",
+					p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText)
+			})
+		}
 	})
 	actionFooter(p, closeDialog, func() {
 		label := "Delete Branch"
@@ -508,7 +521,7 @@ func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, 
 			label = "Force Delete (-D)"
 		}
 		btn := ActionButton(p, label, BtnDanger, actionsBlocked(read()) || (unmerged() && !force.Get()),
-			func() { submit(ActionInput{Option: force.Get()}) })
+			func() { submit(ActionInput{Option: force.Get(), DeleteRemote: remoteRef != "" && deleteRemote.Get()}) })
 		if !unmerged() {
 			btn.AutoFocus()
 		}
