@@ -67,20 +67,19 @@ func gitFlowInitModal(read func() *ViewModel, initial *ViewModel, closeDialog fu
 		repo = initial.SelectedRepo.Name
 	}
 	return func(p theme.Palette) {
-		actionHeader(p, title, repo, closeDialog)
+		dialogHeader(p, title, repo, toneAccent, vecBranch, true, closeDialog)
 		actionBody(p, read, func() {
 			for _, row := range fields {
-				ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 					for _, f := range row {
-						ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(4)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(5)).Children(func() {
 							sheetFieldLabel(p, f.label)
 							ui.TextInput(f.value).Placeholder(f.hint).Label(f.label).Style(s.Width(s.Fill), sheetInputStyle(p))
 						})
 					}
 				})
 			}
-			ui.Text("Writes standard gitflow.* entries to repository .git/config.").
-				Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
+			dialogNote(p, "Writes standard gitflow.* entries to repository .git/config.")
 		})
 		actionFooter(p, closeDialog, func() {
 			value := func(row, col int) string { return strings.TrimSpace(fields[row][col].value.Get()) }
@@ -89,7 +88,7 @@ func gitFlowInitModal(read func() *ViewModel, initial *ViewModel, closeDialog fu
 				FeaturePrefix: value(1, 0), ReleasePrefix: value(1, 1),
 				HotfixPrefix: value(2, 0), TagPrefix: value(2, 1),
 			}
-			ActionButton(p, confirm, BtnPrimary, actionsBlocked(read()) || input.ProductionBranch == "" ||
+			modalActionButton(p, confirm, BtnPrimary, actionsBlocked(read()) || input.ProductionBranch == "" ||
 				input.DevelopBranch == "" || input.ProductionBranch == input.DevelopBranch, func() {
 				submit(ActionInput{FlowConfig: input})
 			})
@@ -110,23 +109,26 @@ func gitFlowStartModal(read func() *ViewModel, d ActionDialog, closeDialog func(
 			}
 		}
 		title := "Start " + kind
-		actionHeader(p, title, "from "+base, closeDialog)
-		actionBody(p, read, func() {
-			sheetFieldLabel(p, field)
-			ui.TextInput(name).Placeholder("Name").OnSubmit(send).AutoFocus().Label(field).
-				Style(s.Width(s.Fill), sheetInputStyle(p))
-			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.Wrap(true), s.Padding(8, 10), s.Background(p.BgPane),
-				s.BorderWidth(1), s.BorderColor(p.BorderHairline), s.Radius(6)).Children(func() {
-				ui.Text("Creates").Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
-				ui.Dynamic(func() {
-					short := strings.TrimPrefix(strings.TrimSpace(name.Get()), prefix)
-					Badge(p, prefix+cmp.Or(short, "<name>"), p.Accent, p.AccentSubtle, s.MaxWidth(240), s.Ellipsis("…"))
+		dialogHeader(p, title, "from "+base, toneAccent, vecBranch, false, closeDialog)
+		dialogBody(p, read, true, func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				sheetFieldLabel(p, field)
+				ui.TextInput(name).Placeholder("Name").OnSubmit(send).AutoFocus().Label(field).
+					Style(s.Width(s.Fill), sheetInputStyle(p))
+			})
+			dialogTargetCard(p, func() {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.Wrap(true)).Children(func() {
+					ui.Text("Creates").Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
+					ui.Dynamic(func() {
+						short := strings.TrimPrefix(strings.TrimSpace(name.Get()), prefix)
+						Badge(p, prefix+cmp.Or(short, "<name>"), p.Accent, p.AccentSubtle, s.MaxWidth(240), s.Ellipsis("…"))
+					})
+					ui.Text("from "+base).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
 				})
-				ui.Text("from "+base).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
 			})
 			gitFlowDirtyWarning(p, dirty, "starting")
 		})
-		actionFooter(p, closeDialog, func() { ActionButton(p, title, BtnPrimary, !canSubmit(), send) })
+		actionFooter(p, closeDialog, func() { modalActionButton(p, title, BtnPrimary, !canSubmit(), send) })
 	}
 }
 
@@ -140,10 +142,9 @@ func gitFlowFinishModal(read func() *ViewModel, d ActionDialog, closeDialog func
 		dirty := len(vm.Changes) > 0 || checkedOutDirty(*vm)
 		versioned := d.FlowKind == model.FlowRelease || d.FlowKind == model.FlowHotfix
 		tag := cfg.TagPrefix + d.FlowName
-		actionHeader(p, title, branch, closeDialog)
-		actionBody(p, read, func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(4), s.Background(p.BgPane), s.BorderWidth(1),
-				s.Radius(6), s.BorderColor(p.BorderHairline)).Children(func() {
+		dialogHeader(p, title, branch, toneAccent, vecBranch, false, closeDialog)
+		dialogBody(p, read, true, func() {
+			dialogTargetCard(p, func() {
 				ui.Text("MERGE PLAN").Style(s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.LetterSpacing(.6), s.TextColor(p.TextMuted))
 				ui.Text(func() string {
 					plan := "Merge " + branch + " → " + cfg.DevelopBranch
@@ -161,21 +162,23 @@ func gitFlowFinishModal(read func() *ViewModel, d ActionDialog, closeDialog func
 				}).Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
 			})
 			if versioned {
-				ui.Checkbox(createTag, "Create tag").Style(s.FontSize(p.FontBodySm))
+				ui.Checkbox(createTag, "Create tag").Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
 				ui.Show(createTag.Get, func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-						sheetFieldLabel(p, "Tag message (optional)").Style(s.Grow(1))
-						Badge(p, tag, p.TagBadge, p.TagBadgeBg, s.MaxWidth(160), s.Ellipsis("…"))
+					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+							sheetFieldLabel(p, "Tag message (optional)").Style(s.Grow(1))
+							Badge(p, tag, p.TagBadge, p.TagBadgeBg, s.MaxWidth(160), s.Ellipsis("…"))
+						})
+						ui.TextArea(note).Lines(2, 3).Placeholder("Release notes or tag annotation…").
+							Label("Tag message").Style(sheetTextAreaStyle(p))
 					})
-					ui.TextArea(note).Lines(2, 3).Placeholder("Release notes or tag annotation…").
-						Label("Tag message").Style(sheetTextAreaStyle(p))
 				})
 			}
-			ui.Checkbox(remove, "Delete branch '"+branch+"' after finish").Style(s.FontSize(p.FontBodySm))
+			ui.Checkbox(remove, "Delete branch '"+branch+"' after finish").Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
 			gitFlowDirtyWarning(p, dirty, "finishing")
 		})
 		actionFooter(p, closeDialog, func() {
-			ActionButton(p, title, BtnPrimary, actionsBlocked(read()) || dirty, func() {
+			modalActionButton(p, title, BtnPrimary, actionsBlocked(read()) || dirty, func() {
 				message := note.Get()
 				if strings.TrimSpace(message) == "" {
 					message = ""
@@ -188,7 +191,6 @@ func gitFlowFinishModal(read func() *ViewModel, d ActionDialog, closeDialog func
 
 func gitFlowDirtyWarning(p theme.Palette, dirty bool, verb string) {
 	if dirty {
-		actionCallout(p, "Working tree has uncommitted changes — commit or stash before "+verb+" a Git Flow branch.",
-			p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText)
+		dialogCallout(p, toneWarn, "Working tree has uncommitted changes — commit or stash before "+verb+" a Git Flow branch.")
 	}
 }

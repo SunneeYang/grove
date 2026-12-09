@@ -66,7 +66,8 @@ func onboardingModal(read func() *ViewModel, palette settingsPalette, act Action
 					})
 				})
 			settingsHairline(palette)
-			ui.Row().Style(s.Width(s.Fill), s.Padding(12, 24), s.Gap(12), s.NoShrink(true), s.Align(s.Center)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Padding(12, 24), s.Gap(12), s.NoShrink(true), s.Align(s.Center),
+				s.Background(func() s.Color { return modalFooterBg(palette()) })).Children(func() {
 				settingsCaption(palette, func() string { return "Saves to " + settingsDisplayPath(read().ConfigPath) }).
 					Tooltip(func() string { return cmp.Or(read().ConfigPath, settingsDefaultPath) }).
 					Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"), s.Font(theme.FontMono))
@@ -87,9 +88,14 @@ func workspaceRootList(palette settingsPalette, roots *ui.Signal[[]string], busy
 	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 		ui.DynamicOn(func() string { return strings.Join(roots.Get(), "\x00") }, func(_ string) {
 			for i, root := range roots.Peek() {
-				ui.Row().Style(s.Width(s.Fill), s.Radius(theme.RadiusMd), s.BorderWidth(1), s.Padding(10, 12), s.Align(s.Center), s.Gap(12),
-					s.Background(func() s.Color { return palette().BgElevated }),
-					s.BorderColor(func() s.Color { return palette().BorderHairline })).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Radius(8), s.BorderWidth(1), s.Padding(10, 12), s.Align(s.Center), s.Gap(12),
+					palette.style(func(p theme.Palette) s.Attr {
+						bg := s.Hex("#F5F7FA")
+						if p.Dark {
+							bg = s.Hex("#16181E")
+						}
+						return s.Of(s.Background(bg), s.BorderColor(p.BorderHairline), s.Shadow(insetShadowFor(p)))
+					})).Children(func() {
 					workspaceFolderTile(palette, 30)
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 						ui.Text(filepath.Base(workspacePathKey(root))).Style(s.FontWeight(s.Semibold), s.SingleLine(true), s.Ellipsis("…"),

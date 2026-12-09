@@ -73,6 +73,9 @@ func TestPhase2VectorIconsDistinctAndRender(t *testing.T) {
 		"vecArrowUp":      vecArrowUp,
 		"vecArrowDown":    vecArrowDown,
 		"vecGrip":         vecGrip,
+		"vecTag":          vecTag,
+		"vecTrash":        vecTrash,
+		"vecReset":        vecReset,
 	} {
 		if bytes.Equal(renderIcon(icon), blank) {
 			t.Errorf("%s rendered no visible stroke pixels", name)
@@ -200,5 +203,71 @@ func TestPhase2MotionTransitionsSettleAndRespectReduceMotion(t *testing.T) {
 	tester.Advance(250 * time.Millisecond)
 	if !tester.HasText("Create Worktree") {
 		t.Fatal("modal missing under ReduceMotion")
+	}
+}
+
+func TestDestructiveModalTargetContext(t *testing.T) {
+	vm := sampleViewModel()
+	vm.DefaultRemote = "origin"
+	vm.ActionDialog = &ActionDialog{
+		ID:   1,
+		Kind: ActionDeleteBranch,
+		Target: model.BranchInfo{
+			Name:       "feature/cleanup",
+			FullRef:    "refs/heads/feature/cleanup",
+			HeadSHA:    "a1b2c3d",
+			Upstream:   "origin/feature/cleanup",
+			Ahead:      2,
+			LastCommit: "refactor: simplify dialog chrome",
+		},
+	}
+	snap := ui.NewSignal(&vm)
+	tester := ui.NewTester(func() { LiveRoot(snap, Actions{}, nil) }, 960, 600)
+	for _, want := range []string{"Delete Branch", "feature/cleanup", "a1b2c3d", "↑2", "refactor: simplify dialog chrome", "origin/feature/cleanup"} {
+		if !tester.HasText(want) {
+			t.Errorf("DeleteBranchModal missing %q", want)
+		}
+	}
+	if tester.HasText("git branch -d") {
+		t.Error("DeleteBranchModal should not echo raw git CLI boilerplate")
+	}
+
+	tagVM := vm
+	tagVM.ActionDialog = &ActionDialog{
+		ID:   2,
+		Kind: ActionDeleteTag,
+		Tag: model.TagInfo{
+			Name:    "v0.2.0",
+			HeadSHA: "1b8ea07",
+			Subject: "release v0.2.0",
+		},
+	}
+	snap.Set(&tagVM)
+	tester.Frame()
+	for _, want := range []string{"Delete Tag", "v0.2.0", "1b8ea07", "release v0.2.0", "Also delete from origin"} {
+		if !tester.HasText(want) {
+			t.Errorf("DeleteTagModal missing %q", want)
+		}
+	}
+	if tester.HasText("git tag -d") {
+		t.Error("DeleteTagModal should not echo raw git CLI boilerplate")
+	}
+
+	stashVM := vm
+	stashVM.ActionDialog = &ActionDialog{
+		ID:   3,
+		Kind: ActionDropStash,
+		Stash: model.StashItem{
+			Ref:     "stash@{0}",
+			Branch:  "feat/pleco",
+			Message: "wip: modal polish",
+		},
+	}
+	snap.Set(&stashVM)
+	tester.Frame()
+	for _, want := range []string{"Drop stash@{0}?", "feat/pleco", "wip: modal polish"} {
+		if !tester.HasText(want) {
+			t.Errorf("DropStashConfirm missing %q", want)
+		}
 	}
 }

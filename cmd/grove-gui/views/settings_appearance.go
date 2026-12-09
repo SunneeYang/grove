@@ -100,7 +100,7 @@ func settingsAppearance(read func() *ViewModel, palette settingsPalette, act Act
 	var typography []func()
 	if len(sizeCards) > 0 {
 		typography = append(typography, func() {
-			settingsTwoColumns(palette, func() bool { return contentWidth() >= 620 && palette().UISize < 16 }, false, sizeCards...)
+			settingsTwoColumns(palette, func() bool { return contentWidth() >= 620 && palette().UISize < 16 }, true, sizeCards...)
 		})
 	}
 	if appearanceMatches(query, 1, settingsAppearanceSearch[1][3]) {
@@ -172,12 +172,16 @@ func settingsThemeCard(palette settingsPalette, read func() *ViewModel, act Acti
 	ui.ButtonBase().Label(card[3]).AccessSelected(selected).Disabled(act.SetAppearance == nil).OnClick(func() {
 		act.SetAppearance(card[0])
 	}).Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(114), s.Direction(s.Vertical),
-		s.Align(s.Stretch), s.Cursor(s.CursorPointer), s.Radius(theme.RadiusLg), s.Overflow(s.Clip),
+		s.Align(s.Stretch), s.Cursor(s.CursorPointer), s.Radius(theme.RadiusLg), s.Overflow(s.Clip), controlTransition(),
 		palette.style(func(p theme.Palette) s.Attr {
 			if selected() {
-				return s.Of(s.BorderWidth(2), s.BorderColor(p.Accent))
+				return s.Of(s.BorderWidth(2), s.BorderColor(p.Accent), s.Shadow(cardShadowFor(p)))
 			}
-			return s.Of(s.BorderWidth(1), s.BorderColor(p.BorderHairline), s.Hover(s.BorderColor(p.BorderStrong)))
+			border := s.RGBA(15, 23, 42, 0.09)
+			if p.Dark {
+				border = s.RGBA(255, 255, 255, 0.08)
+			}
+			return s.Of(s.BorderWidth(1), s.BorderColor(border), s.Shadow(controlShadowFor(p)), s.Hover(s.BorderColor(p.BorderStrong)))
 		})).Children(func() {
 		ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Draw(func(painter *ui.Painter, r ui.Rect) {
 			if index == 0 {
@@ -191,13 +195,14 @@ func settingsThemeCard(palette settingsPalette, read func() *ViewModel, act Acti
 				drawSettingsMiniWindow(painter, r, theme.ForAppearance(index == 2))
 			}
 		})
-		ui.Row().Style(s.Width(s.Fill), s.Height(36), s.NoShrink(true), s.Padding(0, 10), s.Gap(6), s.Align(s.Center),
+		ui.Row().Style(s.Width(s.Fill), s.Height(36), s.NoShrink(true), s.Padding(0, 11), s.Gap(6), s.Align(s.Center),
+			s.BorderWidth(1, 0, 0, 0), s.BorderColor(func() s.Color { return palette().BorderHairline }),
 			s.Background(func() s.Color {
 				p := palette()
 				if selected() {
-					return p.AccentSubtle
+					return p.AccentSubtle.Over(settingsCardBg(p))
 				}
-				return p.BgPane
+				return settingsCardBg(p)
 			})).Children(func() {
 			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(5)).Children(func() {
 				ui.Text(card[1]).Style(s.SingleLine(true), s.NoShrink(true), s.FontWeight(s.Semibold),
@@ -250,13 +255,12 @@ func drawSettingsMiniWindow(painter *ui.Painter, r ui.Rect, p theme.Palette) {
 }
 
 func settingsStepper(palette settingsPalette, label, caption string, size func() int, limit int, adjust func(int)) {
-	ui.Column().Style(settingsCardStyle(palette), s.Padding(14, 16), s.Gap(8),
-		s.Background(func() s.Color { return palette().BgElevated })).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(2, 0), s.Gap(8)).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text(label).Style(s.Grow(1), s.MinWidth(0), s.FontWeight(s.Semibold), s.FontSize(func() float32 { return palette().FontBody }),
+			ui.Text(label).Style(s.Grow(1), s.MinWidth(0), s.FontWeight(s.Medium), s.FontSize(func() float32 { return palette().FontBody }),
 				s.TextColor(func() s.Color { return palette().TextPrimary }))
 			ui.Text(func() string { return fmt.Sprintf("%dpx", size()) }).Style(s.NoShrink(true), s.Font(theme.FontMono), s.FontFeatures("tnum"),
-				s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(func() s.Color { return palette().Accent }))
+				s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(func() s.Color { return palette().Accent }))
 		})
 		settingsCaption(palette, caption)
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(9)).Children(func() {
@@ -273,11 +277,16 @@ func settingsStepper(palette settingsPalette, label, caption string, size func()
 					w := max(1, r.W-12)
 					x := r.X + 6 + w*float32(size()-10)/float32(limit-10)
 					y := r.Y + r.H/2
-					painter.Fill(ui.Rect{X: r.X + 6, Y: y - 2, W: w, H: 4}, p.BgControl, 2)
+					trackBg := p.BgInput
+					if !p.Dark {
+						trackBg = s.Hex("#E4E7EC")
+					}
+					painter.Fill(ui.Rect{X: r.X + 6, Y: y - 2, W: w, H: 4}, trackBg, 2)
 					painter.Fill(ui.Rect{X: r.X + 6, Y: y - 2, W: x - r.X - 6, H: 4}, p.Accent, 2)
 					thumb := ui.Rect{X: x - 6, Y: y - 6, W: 12, H: 12}
-					painter.Fill(thumb, p.BgElevated, 6)
-					painter.Border(thumb, p.Accent, 2, 6)
+					painter.Fill(ui.Rect{X: thumb.X, Y: thumb.Y + 1, W: thumb.W, H: thumb.H}, s.RGBA(0, 0, 0, 0.18), 6)
+					painter.Fill(thumb, s.Hex("#FFFFFF"), 6)
+					painter.Border(thumb, p.Accent, 1.75, 6)
 				})
 			dragging := false
 			scrub := func(x float32) {
@@ -337,9 +346,15 @@ func settingsPreview(palette settingsPalette) {
 			Tokens: []model.HighlightToken{token("   return ", "keyword"), token("Load(", "plain"), token("\"~/.config/grove/config.toml\"", "string"), token(")", "plain")}},
 	}
 	ui.Column().Style(s.Width(s.Fill), s.BorderWidth(1), s.Radius(theme.RadiusLg), s.Overflow(s.Clip),
-		s.BorderColor(func() s.Color { return palette().BorderStrong }), s.Background(func() s.Color { return palette().BgCanvas })).
+		palette.style(func(p theme.Palette) s.Attr {
+			border := s.RGBA(15, 23, 42, 0.08)
+			if p.Dark {
+				border = s.RGBA(255, 255, 255, 0.08)
+			}
+			return s.Of(s.BorderColor(border), s.Background(p.BgCanvas), s.Shadow(controlShadowFor(p)))
+		})).
 		Children(func() {
-			ui.Row().Style(s.Padding(10, 14), s.Gap(8), s.Align(s.Center), s.Background(func() s.Color { return palette().BgPane })).Children(func() {
+			ui.Row().Style(s.Padding(9, 14), s.Gap(8), s.Align(s.Center), s.Background(func() s.Color { return settingsCardBg(palette()) })).Children(func() {
 				ui.Dynamic(func() { StatusDot(palette(), model.HealthOK) })
 				ui.Text("grove").Style(s.FontWeight(s.Semibold), s.FontSize(func() float32 { return palette().FontBody }),
 					s.TextColor(func() s.Color { return palette().TextPrimary }))

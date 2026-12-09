@@ -33,13 +33,7 @@ func healthModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 			s.Width(560),
 			s.MaxWidth(s.Fill),
 			s.MaxHeight(func() s.Length { return s.Px(min(680, max(360, windowSize.Get().Height-48))) }),
-			s.Background(func() s.Color { return palette().BgElevated }),
-			s.Radius(theme.RadiusModal),
-			s.BorderWidth(1),
-			s.BorderColor(func() s.Color { return palette().BorderStrong }),
-			s.Shadow(func() []s.BoxShadow { return modalShadowFor(palette()) }),
-			s.Overflow(s.Clip),
-			modalPanelTransition(),
+			modalPanelChrome(palette),
 		)
 
 		ui.Column().Style(s.Width(s.Fill), s.MaxHeight(s.Fill), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
@@ -227,10 +221,10 @@ func healthModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 
 				ui.Row().Style(
 					s.Width(s.Fill),
-					s.Padding(12, 16),
+					s.Padding(12, 18),
 					s.Gap(8),
 					s.Align(s.Center),
-					s.Background(p.BgPane),
+					s.Background(modalFooterBg(p)),
 					s.NoShrink(true),
 				).Children(func() {
 					if k.running {
@@ -238,8 +232,8 @@ func healthModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 						ui.Text("Running maintenance…").Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
 					}
 					ui.Spacer()
-					ActionButton(p, "Close", BtnSecondary, false, act.CloseHealthModal)
-					ActionButton(p, runLabel, BtnPrimary, runDisabled, act.RunMaintenance)
+					modalActionButton(p, "Close", BtnSecondary, false, act.CloseHealthModal)
+					modalActionButton(p, runLabel, BtnPrimary, runDisabled, act.RunMaintenance)
 				})
 			})
 		})

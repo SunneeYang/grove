@@ -49,6 +49,7 @@ const (
 	BtnSecondary
 	BtnPrimary
 	BtnDanger
+	BtnDangerPrimary
 )
 
 // StatusDot renders a 6px circular health status indicator.
@@ -314,15 +315,23 @@ func actionButton(palette func() theme.Palette, label string, variant func() But
 
 func styledActionButton(palette func() theme.Palette, variant func() ButtonVariant, disabled func() bool, onClick func()) ui.Element {
 	btn := ui.ButtonBase().Disabled(disabled).Style(
-		s.Padding(0, 8), s.Align(s.Center), s.Justify(s.Center), s.Radius(theme.RadiusMd),
+		s.Padding(0, 10), s.Align(s.Center), s.Justify(s.Center), s.Radius(theme.RadiusMd),
 		s.BorderWidth(1), s.NoShrink(true), controlTransition(),
 		s.Dynamic(func() s.Attr {
 			p := palette()
 			bg, hoverBg, pressedBg, border := s.Transparent, p.BgHover, p.BgPressed, s.Transparent
 			fg, hoverFg, pressedFg, weight := p.TextPrimary, p.TextPrimary, p.TextPrimary, s.Medium
+			var shadow []s.BoxShadow
 			switch variant() {
 			case BtnSecondary:
-				bg, border = p.BgControl, p.BorderStrong
+				if p.Dark {
+					bg, hoverBg, pressedBg = s.Hex("#252932"), s.Hex("#2C313C"), s.Hex("#21242D")
+					border = s.RGBA(255, 255, 255, 0.11)
+				} else {
+					bg, hoverBg, pressedBg = s.Hex("#FFFFFF"), s.Hex("#F5F7FA"), s.Hex("#ECEFF3")
+					border = s.RGBA(15, 23, 42, 0.13)
+				}
+				shadow = controlShadowFor(p)
 			case BtnPrimary:
 				bg, hoverBg, pressedBg = p.AccentFill, p.AccentHover, p.AccentPressed
 				fg, hoverFg, pressedFg, weight = p.AccentText, p.TextInverse, p.TextInverse, s.Semibold
@@ -331,18 +340,43 @@ func styledActionButton(palette func() theme.Palette, variant func() ButtonVaria
 				} else {
 					fg = p.TextInverse
 				}
+				shadow = primaryControlShadow
 			case BtnDanger:
 				bg, hoverBg, pressedBg, border = p.DangerBg, p.Danger.Alpha(.18), p.Danger.Alpha(.26), p.Danger.Alpha(.30)
 				fg, hoverFg, pressedFg = p.Danger, p.Danger, p.Danger
+			case BtnDangerPrimary:
+				if p.Dark {
+					bg, hoverBg, pressedBg = s.Hex("#DC3545"), s.Hex("#E54856"), s.Hex("#BD2B38")
+					border = s.RGBA(255, 255, 255, 0.10)
+				} else {
+					bg, hoverBg, pressedBg = s.Hex("#CF222E"), s.Hex("#B91C26"), s.Hex("#9F1720")
+					border = s.RGBA(15, 23, 42, 0.08)
+				}
+				fg, hoverFg, pressedFg, weight = p.TextInverse, p.TextInverse, p.TextInverse, s.Semibold
+				shadow = primaryControlShadow
 			}
 			cursor := s.CursorPointer
 			if disabled() {
 				cursor = s.CursorDefault
+				shadow = nil
 			}
-			return s.Of(s.Height(p.SearchHeight), s.Background(bg), s.BorderColor(border), s.Cursor(cursor),
+			return s.Of(s.Height(p.SearchHeight), s.Background(bg), s.BorderColor(border), s.Shadow(shadow), s.Cursor(cursor),
 				s.TextColor(fg), s.FontSize(p.FontBodySm), s.FontWeight(weight),
 				s.Hover(s.Background(hoverBg), s.TextColor(hoverFg)), s.Pressed(s.Background(pressedBg), s.TextColor(pressedFg)))
 		}))
+	ui.Effect(func() {
+		p := palette()
+		switch variant() {
+		case BtnDanger, BtnDangerPrimary:
+			if p.Dark {
+				btn.FocusRingColor(p.Danger.Alpha(0.55))
+			} else {
+				btn.FocusRingColor(p.Danger.Alpha(0.45))
+			}
+		default:
+			btn.FocusRingColor(s.Color{})
+		}
+	})
 	if onClick != nil {
 		btn.OnClick(onClick)
 	}
@@ -511,10 +545,6 @@ func diffSpans(p theme.Palette, lineKind model.DiffLineKind, tokens []model.High
 }
 
 var (
-	modalShadow = []s.BoxShadow{
-		{Y: 2, Blur: 8, Color: s.RGBA(0, 0, 0, 0.14)},
-		{Y: 18, Blur: 48, Color: s.RGBA(0, 0, 0, 0.28)},
-	}
 	cardShadow = []s.BoxShadow{
 		{Y: 2, Blur: 10, Color: s.RGBA(0, 0, 0, 0.08)},
 	}
@@ -584,7 +614,10 @@ func SegmentedControl(p theme.Palette, labels []string, active int, fill bool, o
 
 func segmentedControl(palette func() theme.Palette, labels []string, active func() int, fill bool, onSelect func(int), available ...func(int) bool) ui.Element {
 	row := ui.Row().Style(s.Padding(2), s.Gap(2), s.Align(s.Center), s.Radius(theme.RadiusMd+2), s.BorderWidth(1),
-		s.Background(func() s.Color { return palette().BgInput }), s.BorderColor(func() s.Color { return palette().BorderHairline }))
+		s.Dynamic(func() s.Attr {
+			p := palette()
+			return s.Of(s.Background(p.BgInput), s.BorderColor(p.BorderHairline), s.Shadow(insetShadowFor(p)))
+		}))
 	if fill {
 		row.Style(s.Width(s.Fill))
 	} else {
@@ -594,14 +627,22 @@ func segmentedControl(palette func() theme.Palette, labels []string, active func
 		for i, label := range labels {
 			selected := func() bool { return active() == i }
 			btn := ui.ButtonBase().AccessSelected(selected).Style(
-				s.Padding(0, 8), s.Align(s.Center), s.Justify(s.Center), s.Radius(theme.RadiusMd), s.BorderWidth(1),
+				s.Padding(0, 9), s.Align(s.Center), s.Justify(s.Center), s.Radius(theme.RadiusMd), s.BorderWidth(1),
 				s.Cursor(s.CursorPointer), controlTransition(), s.Dynamic(func() s.Attr {
 					p := palette()
 					bg, border, hover := s.Transparent, s.Transparent, p.BgHover
+					var shadow []s.BoxShadow
 					if selected() {
-						bg, border, hover = p.BgElevated, p.BorderStrong, p.BgElevated
+						if p.Dark {
+							bg, hover = s.Hex("#2A2F3A"), s.Hex("#2A2F3A")
+							border = s.RGBA(255, 255, 255, 0.10)
+						} else {
+							bg, hover = s.Hex("#FFFFFF"), s.Hex("#FFFFFF")
+							border = s.RGBA(15, 23, 42, 0.08)
+						}
+						shadow = controlShadowFor(p)
 					}
-					return s.Of(s.Height(max(20, p.SearchHeight-4)), s.Background(bg), s.BorderColor(border), s.Hover(s.Background(hover)))
+					return s.Of(s.Height(max(20, p.SearchHeight-4)), s.Background(bg), s.BorderColor(border), s.Shadow(shadow), s.Hover(s.Background(hover)))
 				}))
 			if fill {
 				btn.Style(s.Grow(1), s.Basis(0), s.MinWidth(0))

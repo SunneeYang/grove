@@ -198,7 +198,8 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 			settingsRail(read, palette, act, splits, drafts, query, railWidth)
 			ui.Box().Style(s.Width(1), s.Height(s.Fill), s.NoShrink(true),
 				s.Background(func() s.Color { return palette().BorderHairline }))
-			ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0),
+				s.Background(func() s.Color { return settingsCanvasBg(palette()) })).Children(func() {
 				ui.DynamicOn(splits.settingsTab.Get, func(tab SettingsTab) {
 					settingsHeader(read, palette, act, drafts, tab, canvasPadding, closeSheet)
 					settingsHairline(palette)
@@ -235,32 +236,47 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 	})
 }
 
+func settingsRailBg(p theme.Palette) s.Color {
+	if p.Dark {
+		return s.Hex("#14161B")
+	}
+	return s.Hex("#F1F3F6")
+}
+
+func settingsCanvasBg(p theme.Palette) s.Color {
+	if p.Dark {
+		return s.Hex("#191B21")
+	}
+	return s.Hex("#F7F8FA")
+}
+
+func settingsCardBg(p theme.Palette) s.Color {
+	if p.Dark {
+		return s.Hex("#20232B")
+	}
+	return s.Hex("#FFFFFF")
+}
+
 func settingsSheetStyle(palette settingsPalette) s.Attr {
-	return s.Of(s.Radius(theme.RadiusModal), s.BorderWidth(1), s.Overflow(s.Clip),
-		palette.style(func(p theme.Palette) s.Attr {
-			shadows := modalShadow
-			if !p.Dark {
-				shadows = []s.BoxShadow{
-					{Y: 2, Blur: 8, Color: s.RGBA(0, 0, 0, .08)},
-					{Y: 18, Blur: 48, Color: s.RGBA(0, 0, 0, .16)},
-				}
-			}
-			return s.Of(s.Background(p.BgElevated), s.BorderColor(p.BorderStrong), s.Shadow(shadows))
-		}))
+	return modalSheetChrome(palette)
 }
 
 func settingsHeader(read func() *ViewModel, palette settingsPalette, act Actions, drafts *settingsDrafts, tab SettingsTab, pad func() float32, close func()) {
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.NoShrink(true),
 		palette.style(func(p theme.Palette) s.Attr {
-			return s.Of(s.Height(max(64, min(p.FontModalTitle*2+34, 76))), s.Padding(0, pad()))
+			bg := s.RGBA(255, 255, 255, 0.55)
+			if p.Dark {
+				bg = s.RGBA(255, 255, 255, 0.015)
+			}
+			return s.Of(s.Height(max(60, min(p.FontModalTitle*2+30, 72))), s.Padding(0, pad()), s.Background(bg))
 		})).Children(func() {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
 			ui.Text(settingsTitles[tab]).Style(s.SingleLine(true), s.Ellipsis("…"), s.FontWeight(s.Semibold),
 				palette.style(func(p theme.Palette) s.Attr {
-					return s.Of(s.FontSize(min(p.FontModalTitle+3, 21)), s.TextColor(p.TextPrimary))
+					return s.Of(s.FontSize(min(p.FontModalTitle+3, 20)), s.TextColor(p.TextPrimary))
 				}))
 			ui.Text(settingsSubtitles[tab]).Style(s.SingleLine(true), s.Ellipsis("…"), palette.style(func(p theme.Palette) s.Attr {
-				return s.Of(s.FontSize(min(p.FontBodySm, 14)), s.TextColor(p.TextSecondary))
+				return s.Of(s.FontSize(min(p.FontBodySm, 13)), s.TextColor(p.TextMuted))
 			}))
 		})
 		ui.Dynamic(func() {
@@ -271,7 +287,10 @@ func settingsHeader(read func() *ViewModel, palette settingsPalette, act Actions
 			case drafts.dirty(cfg, tab):
 				Badge(p, "• Unsaved", p.Accent, p.AccentSubtle)
 			case tab == SettingsAppearance || tab == SettingsShortcuts:
-				Badge(p, "✓ Auto-saved", p.TextSecondary, p.BgControl)
+				ui.Row().Style(s.Align(s.Center), s.Gap(5), s.NoShrink(true)).Children(func() {
+					vecCheck(p.HealthOK)
+					ui.Text("Auto-saved").Style(s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(p.TextMuted), s.SingleLine(true))
+				})
 			}
 		})
 		if tab == SettingsShortcuts {
@@ -280,7 +299,7 @@ func settingsHeader(read func() *ViewModel, palette settingsPalette, act Actions
 				func() { safeCall(act.ResetAllShortcuts) },
 			).Style(s.Height(28))
 		}
-		settingsCloseButton(palette, "Close Settings (Esc)", false, close).Style(s.Width(28), s.Height(28))
+		settingsCloseButton(palette, "Close Settings (Esc)", false, close).Style(s.Width(28), s.Height(28), s.Radius(theme.RadiusMd))
 	})
 }
 
@@ -299,45 +318,63 @@ func settingsGroveMark(palette settingsPalette, size float32) {
 }
 
 func settingsRail(read func() *ViewModel, palette settingsPalette, act Actions, splits *SplitState, drafts *settingsDrafts, query *ui.Signal[string], width func() float32) {
-	ui.Column().Style(s.Width(func() s.Length { return s.Px(width()) }), s.Height(s.Fill), s.NoShrink(true), s.Padding(18, 12, 12, 12), s.Gap(4),
-		s.Background(func() s.Color { return palette().BgSidebar })).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Padding(0, 3, 8, 3)).Children(func() {
-			settingsGroveMark(palette, 25)
+	ui.Column().Style(s.Width(func() s.Length { return s.Px(width()) }), s.Height(s.Fill), s.NoShrink(true), s.Padding(18, 12, 14, 12), s.Gap(4),
+		s.Background(func() s.Color { return settingsRailBg(palette()) })).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Padding(0, 4, 10, 4)).Children(func() {
+			settingsGroveMark(palette, 24)
 			ui.Text("Settings").Style(s.Grow(1), s.FontWeight(s.Semibold), palette.style(func(p theme.Palette) s.Attr {
-				return s.Of(s.FontSize(min(p.FontModalTitle, 16)), s.TextColor(p.TextPrimary))
+				return s.Of(s.FontSize(min(p.FontModalTitle, 15)), s.TextColor(p.TextPrimary))
 			}))
 			settingsShortcutKeycap(read, palette, CmdSettings)
 		})
 		ui.Box().Style(s.Width(s.Fill)).Children(func() {
 			entry := ui.TextInput(query).Placeholder("Filter settings…")
 			entry.Label("Filter settings").Style(s.Width(s.Fill), settingsInputStyle(palette, false),
-				s.Height(30), s.Padding(0, 8, 0, 26), s.FontSize(func() float32 { return min(palette().FontBodySm, 13) }))
+				s.Height(30), s.Padding(0, 8, 0, 26), s.Radius(7), s.FontSize(func() float32 { return min(palette().FontBodySm, 13) }),
+				palette.style(func(p theme.Palette) s.Attr {
+					focusBorder := s.RGBA(15, 23, 42, 0.24)
+					if p.Dark {
+						focusBorder = s.RGBA(255, 255, 255, 0.22)
+					}
+					return s.Focused(s.BorderColor(focusBorder))
+				}))
+			ui.Effect(func() {
+				p := palette()
+				if p.Dark {
+					entry.FocusRingColor(s.RGBA(255, 255, 255, 0.14)).FocusRingOffset(0)
+				} else {
+					entry.FocusRingColor(s.RGBA(15, 23, 42, 0.14)).FocusRingOffset(0)
+				}
+			})
 			ui.Box().Style(s.Position(s.Absolute), s.Left(8), s.Top(8)).Children(func() {
 				ui.DynamicOn(func() s.Color { return palette().TextMuted }, func(c s.Color) { vecSearch(c) })
 			})
 		})
 		for tab := SettingsAppearance; tab <= SettingsShortcuts; tab++ {
 			if tab == SettingsAppearance {
-				settingsCaption(palette, "PREFERENCES").Style(s.Margin(12, 0, 3, 5), s.FontSize(10), s.FontWeight(s.Semibold), s.LetterSpacing(.8))
+				settingsCaption(palette, "PREFERENCES").Style(s.Margin(14, 0, 4, 6), s.FontSize(10), s.FontWeight(s.Semibold), s.LetterSpacing(.8))
 			}
 			active := func() bool { return splits.settingsTab.Get() == tab }
 			hits := func() int { return settingsSearchCount(read, tab, query.Get()) }
 			ui.ButtonBase().Label(settingsTitles[tab]).AccessSelected(active).OnClick(func() { splits.setSettingsTab(tab, act) }).
-				Style(s.Width(s.Fill), s.Padding(0, 7), s.Gap(6), s.Radius(theme.RadiusMd), s.Align(s.Center), s.Justify(s.Start),
-					s.Cursor(s.CursorPointer), palette.style(func(p theme.Palette) s.Attr {
-						bg, hover := s.Transparent, p.BgHover
+				Style(s.Width(s.Fill), s.Padding(0, 9), s.Gap(8), s.Radius(7), s.BorderWidth(1), s.Align(s.Center), s.Justify(s.Start),
+					s.Cursor(s.CursorPointer), controlTransition(), palette.style(func(p theme.Palette) s.Attr {
+						bg, border, hover := s.Transparent, s.Transparent, p.BgHover
+						var shadow []s.BoxShadow
 						if active() {
-							bg, hover = p.BgSelected, p.BgSelected
+							if p.Dark {
+								bg, hover = s.Hex("#222630"), s.Hex("#222630")
+								border = s.RGBA(255, 255, 255, 0.09)
+								shadow = darkControlShadow
+							} else {
+								bg, hover = s.Hex("#FFFFFF"), s.Hex("#FFFFFF")
+								border = s.RGBA(15, 23, 42, 0.08)
+								shadow = lightControlShadow
+							}
 						}
-						return s.Of(s.Height(max(34, min(p.RepoRowHeight+6, 40))), s.Background(bg), s.Hover(s.Background(hover)))
+						return s.Of(s.Height(max(34, min(p.RepoRowHeight+6, 38))), s.Background(bg), s.BorderColor(border),
+							s.Shadow(shadow), s.Hover(s.Background(hover)))
 					})).Children(func() {
-				ui.Box().Style(s.Position(s.Absolute), s.Left(0), s.Top(s.Percent(50)), s.Margin(-8, 0, 0), s.Width(3), s.Height(16),
-					s.Radius(1.5), s.Background(func() s.Color {
-						if active() {
-							return palette().Accent
-						}
-						return s.Transparent
-					}))
 				fg := func() s.Color {
 					if active() {
 						return palette().Accent
@@ -355,7 +392,7 @@ func settingsRail(read func() *ViewModel, palette settingsPalette, act Actions, 
 					} else if strings.TrimSpace(query.Get()) != "" && hits() == 0 {
 						color = p.TextMuted
 					}
-					return s.Of(s.FontSize(min(p.FontBodySm, 15)), s.TextColor(color), s.FontWeight(weight))
+					return s.Of(s.FontSize(min(p.FontBodySm, 14)), s.TextColor(color), s.FontWeight(weight))
 				}))
 				ui.Show(func() bool { return drafts.dirty(settingsConfig(read), tab) }, func() {
 					ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.NoShrink(true), s.Background(func() s.Color { return palette().Accent }))
@@ -380,10 +417,12 @@ func settingsRail(read func() *ViewModel, palette settingsPalette, act Actions, 
 		}
 		ui.Box().Style(s.Grow(1))
 		settingsHairline(palette)
-		settingsCaption(palette, func() string { return settingsDisplayPath(read().ConfigPath) }).
-			Tooltip(func() string { return cmp.Or(read().ConfigPath, settingsDefaultPath) }).
-			Style(s.Font(theme.FontMono), s.FontSize(10.5), s.SingleLine(true), s.Ellipsis("…"), s.MarginTop(5))
-		settingsCaption(palette, "Grove 2.0").Style(s.FontSize(10.5))
+		ui.Column().Style(s.Padding(8, 4, 0, 4), s.Gap(2)).Children(func() {
+			settingsCaption(palette, func() string { return settingsDisplayPath(read().ConfigPath) }).
+				Tooltip(func() string { return cmp.Or(read().ConfigPath, settingsDefaultPath) }).
+				Style(s.Font(theme.FontMono), s.FontSize(10.5), s.SingleLine(true), s.Ellipsis("…"))
+			settingsCaption(palette, "Grove 2.0").Style(s.FontSize(10.5))
+		})
 	})
 }
 
@@ -475,8 +514,23 @@ func settingsSection(palette settingsPalette, title, hint string, body func()) {
 
 func settingsCardStyle(palette settingsPalette) s.Attr {
 	return s.Of(s.Width(s.Fill), s.Radius(theme.RadiusLg), s.BorderWidth(1), s.Padding(14, 18),
-		s.Background(func() s.Color { return palette().BgPane }),
-		s.BorderColor(func() s.Color { return palette().BorderHairline }))
+		palette.style(func(p theme.Palette) s.Attr {
+			if p.Dark {
+				return s.Of(
+					s.Background(settingsCardBg(p)),
+					s.BorderColor(s.RGBA(255, 255, 255, 0.075)),
+					s.Shadow([]s.BoxShadow{
+						{Y: 1, Blur: 3, Color: s.RGBA(0, 0, 0, 0.22)},
+						{Y: 1, Blur: 0, Color: s.RGBA(255, 255, 255, 0.045), Inset: true},
+					}),
+				)
+			}
+			return s.Of(
+				s.Background(settingsCardBg(p)),
+				s.BorderColor(s.RGBA(15, 23, 42, 0.08)),
+				s.Shadow(lightControlShadow),
+			)
+		}))
 }
 
 func settingsGroup(palette settingsPalette, title, hint string, rows ...func()) {
@@ -514,9 +568,22 @@ func settingsRow(palette settingsPalette, label string, caption func() string, c
 
 func settingsKeycap(palette settingsPalette, keys string) {
 	ui.Text(keys).Style(s.Font(theme.FontMono), s.NoShrink(true), s.SingleLine(true), s.Padding(2, 7),
-		s.BorderWidth(1), s.Radius(theme.RadiusSm), palette.style(func(p theme.Palette) s.Attr {
-			return s.Of(s.FontSize(min(p.FontCaption, 13)), s.TextColor(p.TextPrimary), s.Background(p.BgElevated), s.BorderColor(p.BorderStrong),
-				s.Shadow(s.BoxShadow{Y: 1, Color: p.BorderStrong}))
+		s.BorderWidth(1), s.Radius(5), palette.style(func(p theme.Palette) s.Attr {
+			if p.Dark {
+				return s.Of(
+					s.FontSize(min(p.FontCaption, 12)), s.TextColor(p.TextPrimary),
+					s.Background(s.Hex("#262A34")), s.BorderColor(s.RGBA(255, 255, 255, 0.12)),
+					s.Shadow([]s.BoxShadow{
+						{Y: 1, Color: s.RGBA(0, 0, 0, 0.35)},
+						{Y: 1, Color: s.RGBA(255, 255, 255, 0.08), Inset: true},
+					}),
+				)
+			}
+			return s.Of(
+				s.FontSize(min(p.FontCaption, 12)), s.TextColor(p.TextPrimary),
+				s.Background(s.Hex("#FFFFFF")), s.BorderColor(s.RGBA(15, 23, 42, 0.14)),
+				s.Shadow(s.BoxShadow{Y: 1, Color: s.RGBA(15, 23, 42, 0.10)}),
+			)
 		}))
 }
 

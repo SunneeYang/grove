@@ -81,7 +81,12 @@ var (
 	vecArrowUp      = lineIcon(10, 10, "M5 8 V2 M2.5 4.5 L5 2 L7.5 4.5")
 	vecArrowDown    = lineIcon(10, 10, "M5 2 V8 M2.5 5.5 L5 8 L7.5 5.5")
 	vecGrip         = lineIcon(10, 11, "M3.5 2.5 V2.6 M6.5 2.5 V2.6 M3.5 5.5 V5.6 M6.5 5.5 V5.6 M3.5 8.5 V8.6 M6.5 8.5 V8.6")
+	vecTag          = lineIcon(12, 12, "M2 2 H6.2 L10.6 6.4 L6.4 10.6 L2 6.2 Z M4.5 4.5 V4.6")
+	vecTrash        = lineIcon(12, 12, "M2 3.4 H10 M4.4 3.4 V2.2 H7.6 V3.4 M3.2 3.4 L3.7 10.2 H8.3 L8.8 3.4 M5.1 5.5 V8.4 M6.9 5.5 V8.4")
+	vecReset        = lineIcon(12, 12, "M2.6 5.2 A4.2 4.2 0 1 1 3.2 8.7 M2.2 2.4 V5.4 H5.2")
 )
+
+func vecBranch(color s.Color) ui.Element { return scaledBranchIcon(12, color) }
 
 func vecChevron(open bool, color s.Color) ui.Element {
 	if open {

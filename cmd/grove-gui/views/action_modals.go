@@ -13,6 +13,15 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+type dialogTone uint8
+
+const (
+	toneNeutral dialogTone = iota
+	toneAccent
+	toneWarn
+	toneDanger
+)
+
 func actionsBlocked(vm *ViewModel) bool {
 	return vm.BusyMessage != "" || vm.OperationState.InProgress
 }
@@ -33,20 +42,20 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		}
 	}
 	size := ui.Current().Size()
-	width, capPx := float32(420), float32(300)
+	width, capPx := float32(436), float32(380)
 	var render func(theme.Palette)
 	var onEnter func()
 	switch d.Kind {
 	case ActionBranchDrop:
-		width, capPx = 390, 380
+		width, capPx = 420, 420
 		noFF := ui.NewSignal(false)
 		render = func(p theme.Palette) { BranchDropModal(p, read, d, noFF, closeDialog, submit) }
 	case ActionReset:
-		width, capPx = 440, 420
+		width, capPx = 460, 480
 		mode := ui.NewSignal(model.ResetMixed)
 		render = func(p theme.Palette) { ResetModal(p, read, d, mode, closeDialog, submit) }
 	case ActionDeleteBranch:
-		capPx = 320
+		capPx = 400
 		force := ui.NewSignal(false)
 		onEnter = func() {
 			vm := read()
@@ -57,10 +66,11 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		}
 		render = func(p theme.Palette) { DeleteBranchModal(p, read, d, force, closeDialog, submit) }
 	case ActionCreateTag:
-		capPx = 360
+		width, capPx = 448, 460
 		name, note, push := ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal(false)
 		render = func(p theme.Palette) { CreateTagModal(p, read, d, name, note, push, closeDialog, submit) }
 	case ActionDeleteTag:
+		capPx = 400
 		remote := ui.NewSignal(false)
 		onEnter = func() {
 			if !actionsBlocked(read()) {
@@ -69,16 +79,16 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		}
 		render = func(p theme.Palette) { DeleteTagModal(p, read, d, remote, closeDialog, submit) }
 	case ActionGitFlowInit:
-		width, capPx = 440, 440
+		width, capPx = 468, 480
 		render = gitFlowInitModal(read, initial, closeDialog, submit)
 	case ActionGitFlowStart:
-		capPx = 320
+		capPx = 380
 		render = gitFlowStartModal(read, d, closeDialog, submit)
 	case ActionGitFlowFinish:
-		width, capPx = 440, 420
+		width, capPx = 460, 480
 		render = gitFlowFinishModal(read, d, closeDialog, submit)
 	case ActionDropStash:
-		capPx = 320
+		capPx = 380
 		onEnter = func() {
 			if !actionsBlocked(read()) {
 				submit(ActionInput{})
@@ -88,11 +98,11 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 	case ActionJumpWorktree, ActionStashSwitch, ActionCheckoutCommit:
 		switch d.Kind {
 		case ActionJumpWorktree:
-			capPx = 240
+			capPx = 320
 		case ActionStashSwitch:
-			capPx = 260
+			capPx = 320
 		case ActionCheckoutCommit:
-			capPx = 290
+			width, capPx = 460, 380
 		}
 		render = func(p theme.Palette) { checkoutDialog(p, read, act, d, closeDialog, submit) }
 	default:
@@ -108,13 +118,162 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 			ui.Shortcut(0, ui.KeyEnter, onEnter)
 		}
 		backdrop.Style(s.Padding(24), s.Background(func() s.Color { return palette().Backdrop }))
-		panel.Style(s.Width(width), s.MaxWidth(s.Fill), s.MaxHeight(func() s.Length { return s.Px(min(capPx, max(280, size.Get().Height-48))) }),
-			s.Background(func() s.Color { return palette().BgElevated }), s.Radius(12), s.BorderWidth(1),
-			s.BorderColor(func() s.Color { return palette().BorderStrong }),
-			s.Shadow(func() []s.BoxShadow { return modalShadowFor(palette()) }), s.Overflow(s.Clip), modalPanelTransition())
+		panel.Style(
+			s.Width(width), s.MaxWidth(s.Fill),
+			s.MaxHeight(func() s.Length { return s.Px(min(capPx, max(280, size.Get().Height-48))) }),
+			modalPanelChrome(palette),
+		)
 		ui.Column().Style(s.Width(s.Fill), s.MaxHeight(s.Fill), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
 			ui.Dynamic(func() { render(palette()) })
 		})
+	})
+}
+
+func dialogToneColors(p theme.Palette, tone dialogTone) (fg, bg, border s.Color) {
+	switch tone {
+	case toneAccent:
+		return p.Accent, p.AccentSubtle, p.Accent.Alpha(0.24)
+	case toneWarn:
+		return p.HealthWarn, p.HealthWarn.Alpha(0.12), p.HealthWarn.Alpha(0.28)
+	case toneDanger:
+		return p.Danger, p.Danger.Alpha(0.12), p.Danger.Alpha(0.28)
+	default:
+		return p.TextSecondary, p.BgControl, p.BorderHairline
+	}
+}
+
+func dialogIconWell(p theme.Palette, tone dialogTone, icon vectorIcon) {
+	fg, bg, border := dialogToneColors(p, tone)
+	ui.Box().Style(
+		s.Width(28), s.Height(28), s.Radius(8), s.NoShrink(true),
+		s.Align(s.Center), s.Justify(s.Center),
+		s.Background(bg), s.BorderWidth(1), s.BorderColor(border),
+	).Children(func() {
+		icon(fg)
+	})
+}
+
+func dialogHeader(p theme.Palette, title, context string, tone dialogTone, icon vectorIcon, bordered bool, closeDialog func()) {
+	pad := s.Padding(18, 20, 10, 20)
+	border := s.Attr{}
+	if bordered {
+		pad = s.Padding(14, 18)
+		border = s.Of(s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline))
+	}
+	ui.Row().Style(s.Width(s.Fill), pad, s.Gap(10), s.Align(s.Center), s.NoShrink(true), border).
+		Children(func() {
+			if icon != nil {
+				dialogIconWell(p, tone, icon)
+			}
+			ui.Text(title).Tooltip(title).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontModalTitle),
+				s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+			if context != "" {
+				Badge(p, context, p.Accent, p.AccentSubtle, s.MaxWidth(156), s.Ellipsis("…")).Tooltip(context)
+			}
+			MiniAction(p, "", "Close", false, closeDialog, vecClose).Style(s.Width(24), s.Height(24), s.Radius(theme.RadiusMd))
+		})
+}
+
+func actionHeader(p theme.Palette, title, context string, closeDialog func()) {
+	dialogHeader(p, title, context, toneNeutral, nil, true, closeDialog)
+}
+
+func dialogBody(p theme.Palette, read func() *ViewModel, compactTop bool, content func()) {
+	pad := s.Padding(14, 20, 16, 20)
+	if compactTop {
+		pad = s.Padding(2, 20, 18, 20)
+	}
+	ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), pad, s.Gap(12)).Children(func() {
+			content()
+			if read != nil {
+				ui.Dynamic(func() {
+					if d := read().ActionDialog; d != nil && d.Error != "" {
+						errorBanner(p, d.Error)
+					}
+				})
+			}
+		})
+	})
+}
+
+func actionBody(p theme.Palette, read func() *ViewModel, content func()) {
+	dialogBody(p, read, false, content)
+}
+
+func modalFooterBg(p theme.Palette) s.Color {
+	if p.Dark {
+		return s.RGBA(0, 0, 0, 0.16)
+	}
+	return s.RGBA(15, 23, 42, 0.024)
+}
+
+func modalActionButton(p theme.Palette, label string, variant ButtonVariant, disabled bool, onClick func()) ui.Element {
+	return ActionButton(p, label, variant, disabled, onClick).
+		Style(s.Height(max(28, p.SearchHeight+4)), s.Padding(0, 13))
+}
+
+func actionFooter(p theme.Palette, closeDialog func(), confirm func()) {
+	ui.Row().Style(s.Width(s.Fill), s.Padding(12, 20), s.Gap(8), s.Align(s.Center), s.Justify(s.End),
+		s.NoShrink(true), s.Background(modalFooterBg(p)), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline)).
+		Children(func() {
+			modalActionButton(p, "Cancel", BtnSecondary, false, closeDialog)
+			if confirm != nil {
+				ui.Dynamic(confirm)
+			}
+		})
+}
+
+func dialogTargetCard(p theme.Palette, content func()) {
+	bg, border := s.Hex("#F5F7FA"), s.RGBA(15, 23, 42, 0.08)
+	if p.Dark {
+		bg, border = s.Hex("#14161C"), s.RGBA(255, 255, 255, 0.075)
+	}
+	ui.Column().Style(
+		s.Width(s.Fill), s.Padding(11, 13), s.Gap(6), s.Radius(8),
+		s.Background(bg), s.BorderWidth(1), s.BorderColor(border), s.Shadow(insetShadowFor(p)),
+	).Children(content)
+}
+
+func dialogOptionBox(p theme.Palette, tone dialogTone, active func() bool, content func()) {
+	ui.Column().Style(
+		s.Width(s.Fill), s.Padding(10, 12), s.Gap(5), s.Radius(8), s.BorderWidth(1), controlTransition(),
+		s.Dynamic(func() s.Attr {
+			bg, border := s.RGBA(15, 23, 42, 0.02), p.BorderHairline
+			if p.Dark {
+				bg, border = s.RGBA(255, 255, 255, 0.025), s.RGBA(255, 255, 255, 0.08)
+			}
+			on := active != nil && active()
+			if on || tone == toneDanger {
+				_, tintBg, tintBorder := dialogToneColors(p, tone)
+				if on {
+					bg, border = tintBg, tintBorder
+				} else {
+					border = tintBorder
+				}
+			}
+			return s.Of(s.Background(bg), s.BorderColor(border))
+		}),
+	).Children(content)
+}
+
+func dialogNote(p theme.Palette, text string) {
+	ui.Text(text).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
+}
+
+func dialogCallout(p theme.Palette, tone dialogTone, message string) {
+	fg, bg, border := dialogToneColors(p, tone)
+	textColor := fg
+	if tone == toneWarn && !p.Dark {
+		textColor = p.BannerWarnText
+		bg, border = p.BannerWarnBg, p.BannerWarnBorder
+	}
+	ui.Row().Style(
+		s.Width(s.Fill), s.Padding(9, 12), s.Gap(8), s.Align(s.Center), s.Radius(8),
+		s.Background(bg), s.BorderWidth(1), s.BorderColor(border),
+	).Children(func() {
+		vecWarnTriangle(fg)
+		ui.Text(message).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(textColor))
 	})
 }
 
@@ -131,17 +290,25 @@ func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d Acti
 	}
 	dirty := len(vm.Changes) > 0 || checkedOutDirty(*vm)
 	if d.Kind == ActionJumpWorktree {
-		actionHeader(p, "Branch Already Checked Out", "", closeDialog)
-		actionBody(p, read, func() {
-			if d.Target.IsRemote {
-				_, label, _ = strings.Cut(label, "/")
-			}
-			ui.Text(fmt.Sprintf("Branch '%s' is currently open in worktree '%s'.", label, filepath.Base(d.WorktreePath))).
-				Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
-			Badge(p, d.WorktreePath, p.TextSecondary, p.BgPane, s.MaxWidth(360), s.Ellipsis("…")).Tooltip(d.WorktreePath)
+		if d.Target.IsRemote {
+			_, label, _ = strings.Cut(label, "/")
+		}
+		dialogHeader(p, "Branch Active in Worktree", "", toneAccent, vecBranch, false, closeDialog)
+		dialogBody(p, read, true, func() {
+			dialogTargetCard(p, func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+					vecBranch(p.Accent)
+					ui.Text(label).Tooltip(label).Style(s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontBodySm),
+						s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+					Badge(p, filepath.Base(d.WorktreePath), p.WorktreeBadge, p.WorktreeBadgeBg)
+				})
+				ui.Text(d.WorktreePath).Tooltip(d.WorktreePath).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption),
+					s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+			})
+			dialogNote(p, "Git only allows a branch to be checked out in one worktree at a time.")
 		})
 		actionFooter(p, closeDialog, func() {
-			ActionButton(p, "Jump to Worktree", BtnPrimary, blocked || act.SelectWorktree == nil, func() {
+			modalActionButton(p, "Jump to Worktree", BtnPrimary, blocked || act.SelectWorktree == nil, func() {
 				act.SelectWorktree(vm.SelectedRepoPath, d.WorktreePath)
 				closeDialog()
 			})
@@ -149,106 +316,85 @@ func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d Acti
 		return
 	}
 	if d.Kind == ActionStashSwitch {
-		actionHeader(p, "Uncommitted Changes", "", closeDialog)
-		actionBody(p, read, func() {
-			message := fmt.Sprintf("Uncommitted changes conflict with '%s'. Stash them, including untracked files, before switching?", label)
-			if n := len(vm.Changes); n > 0 {
-				current := cmp.Or(checkedOutBranch(*vm), "HEAD")
-				message = fmt.Sprintf("You have %d uncommitted change(s) on '%s'. Stash them, including untracked files, before switching to '%s'?", n, current, label)
-			}
-			actionCallout(p, message, p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText)
+		dialogHeader(p, "Uncommitted Changes", "", toneWarn, vecStash, false, closeDialog)
+		dialogBody(p, read, true, func() {
+			current := cmp.Or(checkedOutBranch(*vm), "HEAD")
+			dialogTargetCard(p, func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+					Badge(p, current, p.TextPrimary, p.BgControl)
+					vecRight(p.TextMuted)
+					Badge(p, label, p.Accent, p.AccentSubtle)
+					if n := len(vm.Changes); n > 0 {
+						ui.Spacer()
+						Badge(p, fmt.Sprintf("%d modified", n), p.HealthWarn, p.HealthWarn.Alpha(0.14))
+					}
+				})
+			})
+			dialogNote(p, "Your local edits (including untracked files) will be stashed before switching.")
 		})
 		actionFooter(p, closeDialog, func() {
-			ActionButton(p, "Stash & Switch", BtnPrimary, blocked, func() { submit(ActionInput{}) })
+			modalActionButton(p, "Stash & Switch", BtnPrimary, blocked, func() { submit(ActionInput{}) })
 		})
 		return
 	}
 	title := "Checkout Commit"
+	icon := vecAllCommits
 	if strings.HasPrefix(d.Base, "refs/tags/") {
-		title = "Checkout Tag '" + label + "'"
+		title = "Checkout Tag"
+		icon = vecTag
 	}
-	actionHeader(p, title, label, closeDialog)
-	actionBody(p, read, func() {
+	dialogHeader(p, title, label, toneAccent, icon, false, closeDialog)
+	dialogBody(p, read, true, func() {
 		commit := d.Commit
 		if vm.ActionDialog != nil {
 			commit = vm.ActionDialog.Commit
 		}
-		ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(4), s.Radius(6), s.Background(p.BgPane),
-			s.BorderWidth(1), s.BorderColor(p.BorderHairline)).Children(func() {
-			telemetryNum(p, cmp.Or(commitShortHash(commit), label), p.Accent)
-			ui.Text(commit.Subject).Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
-			if commit.Author != "" {
-				ui.Text(commit.Author+" · "+fullHistoryDate(commit.Date)).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
+		dialogTargetCard(p, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				telemetryNum(p, cmp.Or(commitShortHash(commit), label), p.Accent)
+				if commit.Author != "" {
+					ui.Spacer()
+					ui.Text(commit.Author+" · "+fullHistoryDate(commit.Date)).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
+						s.SingleLine(true), s.Ellipsis("…"))
+				}
+			})
+			if commit.Subject != "" {
+				ui.Text(commit.Subject).Style(s.FontSize(p.FontBodySm), s.FontWeight(s.Medium), s.TextColor(p.TextPrimary),
+					s.SingleLine(true), s.Ellipsis("…"))
 			}
 		})
-		ui.Text("Checking out a commit puts this repository in a detached HEAD state.").
-			Style(s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
+		dialogNote(p, "Enters detached HEAD state. Create a branch to keep new commits.")
 		if dirty {
 			message := "Working tree has uncommitted changes — commit or stash first."
 			if n := len(vm.Changes); n > 0 {
 				message = fmt.Sprintf("Working tree has %d uncommitted changes — commit or stash first.", n)
 			}
-			actionCallout(p, message, p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText)
+			dialogCallout(p, toneWarn, message)
 		}
 	})
 	actionFooter(p, closeDialog, func() {
 		compact := p
 		compact.FontBodySm = min(p.FontBodySm, 13)
-		ActionButton(compact, "New Branch Here…", BtnSecondary, blocked || act.OpenActionDialog == nil, func() {
+		modalActionButton(compact, "New Branch Here…", BtnSecondary, blocked || act.OpenActionDialog == nil, func() {
 			act.OpenActionDialog(ActionDialog{Kind: ActionNewBranch, Base: d.Base})
-		}).Style(s.Padding(0, 5))
-		ActionButton(compact, "Checkout (Detached HEAD)", BtnPrimary, blocked || dirty, func() { submit(ActionInput{}) }).
-			Style(s.Padding(0, 5))
+		}).Style(s.Padding(0, 8))
+		modalActionButton(compact, "Checkout (Detached HEAD)", BtnPrimary, blocked || dirty, func() { submit(ActionInput{}) }).
+			Style(s.Padding(0, 8))
 	})
-}
-
-func actionHeader(p theme.Palette, title, context string, closeDialog func()) {
-	ui.Row().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(8), s.Align(s.Center), s.NoShrink(true),
-		s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline)).
-		Children(func() {
-			ui.Text(title).Tooltip(title).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontModalTitle),
-				s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
-			if context != "" {
-				Badge(p, context, p.Accent, p.AccentSubtle, s.MaxWidth(136), s.Ellipsis("…")).Tooltip(context)
-			}
-			MiniAction(p, "", "Close", false, closeDialog, vecClose)
-		})
-}
-
-func actionBody(p theme.Palette, read func() *ViewModel, content func()) {
-	ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() {
-		ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(8)).Children(func() {
-			content()
-			ui.Dynamic(func() {
-				if d := read().ActionDialog; d != nil && d.Error != "" {
-					errorBanner(p, d.Error)
-				}
-			})
-		})
-	})
-}
-
-func actionFooter(p theme.Palette, closeDialog func(), confirm func()) {
-	ui.Row().Style(s.Width(s.Fill), s.Padding(10, 16), s.Gap(8), s.Align(s.Center), s.Justify(s.End),
-		s.NoShrink(true), s.Background(p.BgPane), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline)).
-		Children(func() {
-			ActionButton(p, "Cancel", BtnSecondary, false, closeDialog)
-			if confirm != nil {
-				ui.Dynamic(confirm)
-			}
-		})
 }
 
 func ErrorDetailModal(palette func() theme.Palette, toast *ToastMessage, open *ui.Signal[bool]) {
 	text := toastCopyText(toast)
 	ctx := ui.Current()
-	operationReportModal(palette, open, "Error Details", func() { ctx.WriteClipboard(text) }, func(p theme.Palette, _ func()) {
-		ui.Text(text).Selectable().Style(s.Width(s.Fill), s.BreakAll(true), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta), s.TextColor(p.TextPrimary))
+	operationReportModal(palette, open, "Error Details", toneDanger, vecWarnTriangle, func() { ctx.WriteClipboard(text) }, func(p theme.Palette, _ func()) {
+		dialogTargetCard(p, func() {
+			ui.Text(text).Selectable().Style(s.Width(s.Fill), s.BreakAll(true), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta), s.TextColor(p.TextPrimary))
+		})
 	})
 }
 
 func BatchReportModal(palette func() theme.Palette, result *model.BatchResult, open *ui.Signal[bool], selectRepo func(string)) {
-	operationReportModal(palette, open, "Batch Report", nil, func(p theme.Palette, closeDialog func()) {
+	operationReportModal(palette, open, "Batch Report", toneWarn, vecWarnTriangle, nil, func(p theme.Palette, closeDialog func()) {
 		for _, item := range result.Items {
 			if item.Error == "" && !item.Skipped {
 				continue
@@ -264,11 +410,11 @@ func BatchReportModal(palette func() theme.Palette, result *model.BatchResult, o
 				row = ui.ButtonBase().Label("Open repository "+name).Tooltip(item.RepoPath).OnClick(func() {
 					selectRepo(item.RepoPath)
 					closeDialog()
-				}).Style(s.Direction(s.Vertical), s.Align(s.Start), s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgHover)))
+				}).Style(s.Direction(s.Vertical), s.Align(s.Start), s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgHover)), controlTransition())
 			} else {
 				row = ui.Column()
 			}
-			row.Style(s.Width(s.Fill), s.Gap(5), s.Padding(8, 10), s.Radius(theme.RadiusMd),
+			row.Style(s.Width(s.Fill), s.Gap(5), s.Padding(10, 12), s.Radius(8),
 				s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline)).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 					Badge(p, status, color, color.Alpha(.12))
@@ -288,27 +434,27 @@ func BatchReportModal(palette func() theme.Palette, result *model.BatchResult, o
 	})
 }
 
-func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], title string, copyText func(), content func(theme.Palette, func())) {
+func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], title string, tone dialogTone, icon vectorIcon, copyText func(), content func(theme.Palette, func())) {
 	size := ui.Current().Size()
 	closeDialog := func() { open.Set(false) }
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
 		backdrop.Style(s.Padding(24), s.Background(func() s.Color { return palette().Backdrop }))
-		panel.Label(title).Style(s.Width(620), s.MaxWidth(s.Fill),
+		panel.Label(title).Style(
+			s.Width(620), s.MaxWidth(s.Fill),
 			s.MaxHeight(func() s.Length { return s.Px(size.Get().Height - 48) }),
-			s.Background(func() s.Color { return palette().BgElevated }), s.Radius(12), s.BorderWidth(1),
-			s.BorderColor(func() s.Color { return palette().BorderStrong }),
-			s.Shadow(func() []s.BoxShadow { return modalShadowFor(palette()) }), s.Overflow(s.Clip), modalPanelTransition())
+			modalPanelChrome(palette),
+		)
 		ui.DynamicOn(palette, func(p theme.Palette) {
-			actionHeader(p, title, "", closeDialog)
+			dialogHeader(p, title, "", tone, icon, true, closeDialog)
 			ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(8)).Children(func() { content(p, closeDialog) })
+				ui.Column().Style(s.Width(s.Fill), s.Padding(14, 18), s.Gap(8)).Children(func() { content(p, closeDialog) })
 			})
-			ui.Row().Style(s.Width(s.Fill), s.Padding(10, 16), s.Gap(8), s.Justify(s.End), s.NoShrink(true),
-				s.Background(p.BgPane), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Padding(12, 18), s.Gap(8), s.Justify(s.End), s.NoShrink(true),
+				s.Background(modalFooterBg(p)), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline)).Children(func() {
 				if copyText != nil {
-					ActionButton(p, "Copy", BtnSecondary, false, copyText)
+					modalActionButton(p, "Copy", BtnSecondary, false, copyText)
 				}
-				ActionButton(p, "Close", BtnSecondary, false, closeDialog)
+				modalActionButton(p, "Close", BtnSecondary, false, closeDialog)
 			})
 		})
 	})
@@ -316,8 +462,8 @@ func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], t
 
 func BranchDropModal(p theme.Palette, read func() *ViewModel, d ActionDialog, noFF *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
 	a, b := d.Source, d.Target
-	actionHeader(p, a.Name+"  →  "+b.Name, "", closeDialog)
-	actionBody(p, read, func() {
+	dialogHeader(p, a.Name+"  →  "+b.Name, "", toneAccent, vecBranch, false, closeDialog)
+	dialogBody(p, read, true, func() {
 		ui.Dynamic(func() {
 			vm := read()
 			disabled := actionsBlocked(vm)
@@ -340,19 +486,21 @@ func BranchDropModal(p theme.Palette, read func() *ViewModel, d ActionDialog, no
 			button := func(label, mode, tip string) {
 				row := ActionButton(p, label, BtnSecondary, disabled || tip != "", func() {
 					submit(ActionInput{DropAction: mode, Option: noFF.Get()})
-				}).Style(s.Height(max(34, p.SearchHeight)), s.Justify(s.Start), s.Width(s.Fill), s.Overflow(s.Clip))
+				}).Style(s.Height(max(36, p.SearchHeight+6)), s.Padding(0, 12), s.Justify(s.Start), s.Width(s.Fill), s.Overflow(s.Clip))
 				if tip == "" {
 					tip = label
 				}
 				row.Tooltip(tip)
 			}
-			button("Merge '"+a.Name+"' into '"+b.Name+"'…", "merge", mergeTip)
-			ui.Checkbox(noFF, "Create merge commit (--no-ff)").Disabled(disabled || mergeTip != "").
-				Style(s.Margin(0, 0, 0, 12), s.FontSize(p.FontCaption))
-			button("Rebase '"+a.Name+"' on '"+b.Name+"'…", "rebase", rebaseTip)
-			if !b.IsRemote {
-				button("Fast-Forward '"+b.Name+"' to '"+a.Name+"'", "ff", switchNote(b, "", false))
-			}
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				button("Merge '"+a.Name+"' into '"+b.Name+"'…", "merge", mergeTip)
+				ui.Checkbox(noFF, "Create merge commit (--no-ff)").Disabled(disabled || mergeTip != "").
+					Style(s.Margin(0, 0, 2, 10), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
+				button("Rebase '"+a.Name+"' on '"+b.Name+"'…", "rebase", rebaseTip)
+				if !b.IsRemote {
+					button("Fast-Forward '"+b.Name+"' to '"+a.Name+"'", "ff", switchNote(b, "", false))
+				}
+			})
 			var checkout []string
 			if !b.IsRemote && b.Name != current {
 				checkout = append(checkout, "'"+b.Name+"' for Merge")
@@ -361,13 +509,11 @@ func BranchDropModal(p theme.Palette, read func() *ViewModel, d ActionDialog, no
 				checkout = append(checkout, "'"+a.Name+"' for Rebase")
 			}
 			if len(checkout) > 0 {
-				note := "Grove will switch to " + strings.Join(checkout, " and ") + "."
-				bg, border, fg := p.BgPane, p.BorderHairline, p.TextSecondary
 				if dirty {
-					note = "Working tree has uncommitted changes. Commit or stash changes before switching branches."
-					bg, border, fg = p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText
+					dialogCallout(p, toneWarn, "Working tree has uncommitted changes — commit or stash before switching.")
+				} else {
+					dialogNote(p, "Will switch to "+strings.Join(checkout, " and ")+".")
 				}
-				actionCallout(p, note, bg, border, fg)
 			}
 		})
 	})
@@ -377,36 +523,67 @@ func BranchDropModal(p theme.Palette, read func() *ViewModel, d ActionDialog, no
 func ResetModal(p theme.Palette, read func() *ViewModel, d ActionDialog, mode *ui.Signal[model.ResetMode], closeDialog func(), submit func(ActionInput)) {
 	hash := commitShortHash(d.Commit)
 	current := cmp.Or(checkedOutBranch(*ui.Untrack(read)), "HEAD")
-	actionHeader(p, "Reset '"+current+"' to "+hash, "", closeDialog)
-	actionBody(p, read, func() {
-		ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(4), s.Radius(6), s.Background(p.BgPane),
-			s.BorderWidth(1), s.BorderColor(p.BorderHairline)).Children(func() {
-			telemetryNum(p, hash, p.Accent)
+	dialogHeader(p, "Reset '"+current+"'", hash, toneWarn, vecReset, false, closeDialog)
+	dialogBody(p, read, true, func() {
+		dialogTargetCard(p, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				telemetryNum(p, hash, p.Accent)
+				if d.Commit.Author != "" {
+					ui.Spacer()
+					ui.Text(d.Commit.Author+" · "+fullHistoryDate(d.Commit.Date)).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
+						s.SingleLine(true), s.Ellipsis("…"))
+				}
+			})
 			ui.Text(d.Commit.Subject).Style(s.FontSize(p.FontBodySm), s.FontWeight(s.Medium), s.TextColor(p.TextPrimary),
 				s.SingleLine(true), s.Ellipsis("…"))
-			ui.Text(d.Commit.Author+" · "+fullHistoryDate(d.Commit.Date)).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
 		})
 		ui.RadioGroup(func() {
 			for _, option := range []struct {
-				mode       model.ResetMode
-				name, desc string
+				mode             model.ResetMode
+				name, flag, desc string
+				danger           bool
 			}{
-				{model.ResetSoft, "Soft", "Keep all changes staged in the index (--soft)."},
-				{model.ResetMixed, "Mixed", "Keep changes in the working tree as unstaged (--mixed)."},
-				{model.ResetHard, "Hard", "Discard all staged and unstaged changes (--hard)."},
+				{model.ResetSoft, "Soft", "--soft", "Keep all changes staged in the index.", false},
+				{model.ResetMixed, "Mixed", "--mixed", "Keep changes in the working tree as unstaged.", false},
+				{model.ResetHard, "Hard", "--hard", "Discard all staged and unstaged changes.", true},
 			} {
+				selected := func() bool { return mode.Get() == option.mode }
+				borderCol, bgCol := p.Accent, p.AccentSubtle
+				if option.danger {
+					borderCol, bgCol = p.Danger.Alpha(0.55), p.Danger.Alpha(0.10)
+				}
 				ui.RadioBase(mode, option.mode).Label(option.name).
-					Style(s.Width(s.Fill), s.Direction(s.Vertical), s.Gap(2), s.Padding(8, 10), s.Radius(6), s.BorderWidth(1),
-						s.BorderColor(p.BorderHairline), s.Checked(s.BorderColor(p.Accent), s.Background(p.AccentSubtle))).
+					Style(s.Width(s.Fill), s.Direction(s.Vertical), s.Align(s.Start), s.Gap(3), s.Padding(10, 12), s.Radius(8), s.BorderWidth(1),
+						s.Cursor(s.CursorPointer), controlTransition(),
+						s.BorderColor(p.BorderHairline), s.Hover(s.Background(p.BgHover), s.BorderColor(p.BorderStrong)),
+						s.Checked(s.BorderColor(borderCol), s.Background(bgCol))).
 					Children(func() {
-						ui.Text(option.name).Style(s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary))
-						ui.Text(option.desc).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.DynamicOn(selected, func(on bool) {
+								ring, fill := p.BorderStrong, s.Transparent
+								if on {
+									ring, fill = borderCol, borderCol
+									if option.danger {
+										ring, fill = p.Danger, p.Danger
+									}
+								}
+								ui.Box().Style(s.Width(13), s.Height(13), s.Radius(6.5), s.NoShrink(true), s.BorderWidth(1.5),
+									s.BorderColor(ring), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+									if on {
+										ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(fill))
+									}
+								})
+							})
+							ui.Text(option.name).Style(s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary))
+							ui.Spacer()
+							Badge(p, option.flag, p.TextMuted, p.BgControl)
+						})
+						ui.Text(option.desc).Style(s.Margin(0, 0, 0, 21), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
 					})
 			}
 		}).Style(s.Direction(s.Vertical), s.Gap(6))
 		ui.Show(func() bool { return mode.Get() == model.ResetHard }, func() {
-			actionCallout(p, "Destructive: all uncommitted local changes will be permanently discarded and cannot be recovered.",
-				p.RemovedBg, p.Removed.Alpha(.35), p.Removed)
+			dialogCallout(p, toneDanger, "Destructive: uncommitted local changes will be permanently discarded.")
 		})
 	})
 	actionFooter(p, closeDialog, func() {
@@ -415,25 +592,27 @@ func ResetModal(p theme.Palette, read func() *ViewModel, d ActionDialog, mode *u
 		case model.ResetSoft:
 			label = "Reset (Soft)"
 		case model.ResetHard:
-			label, variant = "Hard Reset", BtnDanger
+			label, variant = "Hard Reset", BtnDangerPrimary
 		}
-		ActionButton(p, label, variant, actionsBlocked(read()), func() { submit(ActionInput{ResetMode: mode.Get()}) })
+		modalActionButton(p, label, variant, actionsBlocked(read()), func() { submit(ActionInput{ResetMode: mode.Get()}) })
 	})
 }
 
 func QuickInputModal(p theme.Palette, read func() *ViewModel, d ActionDialog, value *ui.Signal[string], check *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
-	title, context, placeholder, label, checkLabel := "", "", "", "", ""
+	title, context, fieldLabel, placeholder, label, checkLabel := "", "", "", "", "", ""
+	icon := vecBranch
 	switch d.Kind {
 	case ActionNewBranch:
-		title, context, placeholder, label = "New Branch", "from "+actionRefLabel(d), "feature/my-branch", "Create Branch"
+		title, context, fieldLabel, placeholder, label = "New Branch", "from "+actionRefLabel(d), "Branch name", "feature/my-branch", "Create Branch"
 		checkLabel = "Checkout new branch"
 	case ActionRenameBranch:
-		title, context, placeholder, label = "Rename Branch", "current: "+d.Target.Name, "New branch name", "Rename"
+		title, context, fieldLabel, placeholder, label = "Rename Branch", d.Target.Name, "New branch name", "New branch name", "Rename"
 	case ActionSaveStash:
-		title, placeholder, label = "Save Stash", "Stash message (optional)", "Stash"
+		title, fieldLabel, placeholder, label = "Save Stash", "Message (optional)", "Stash message (optional)", "Stash"
 		checkLabel = "Include untracked files (-u)"
+		icon = vecStash
 		if d.File != "" {
-			context = "File: " + d.File
+			context = filepath.Base(d.File)
 		}
 	}
 	canSubmit := func() bool {
@@ -444,17 +623,19 @@ func QuickInputModal(p theme.Palette, read func() *ViewModel, d ActionDialog, va
 			submit(ActionInput{Text: value.Get(), Option: check.Get()})
 		}
 	}
-	actionHeader(p, title, context, closeDialog)
-	actionBody(p, read, func() {
-		ui.TextInput(value).Placeholder(placeholder).OnSubmit(send).AutoFocus().Label(placeholder).
-			Style(s.Width(s.Fill), s.Height(p.SearchHeight+4), s.Padding(0, 8), s.Background(p.BgInput),
-				s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Radius(6), s.FontSize(p.FontBodySm))
+	dialogHeader(p, title, context, toneAccent, icon, false, closeDialog)
+	dialogBody(p, read, true, func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			sheetFieldLabel(p, fieldLabel)
+			ui.TextInput(value).Placeholder(placeholder).OnSubmit(send).AutoFocus().Label(placeholder).
+				Style(s.Width(s.Fill), sheetInputStyle(p))
+		})
 		if checkLabel != "" {
 			ui.Checkbox(check, checkLabel).Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
 		}
 	})
 	actionFooter(p, closeDialog, func() {
-		ActionButton(p, label, BtnPrimary, !canSubmit(), send)
+		modalActionButton(p, label, BtnPrimary, !canSubmit(), send)
 	})
 }
 
@@ -463,13 +644,29 @@ func sheetFieldLabel(p theme.Palette, label string) ui.Element {
 }
 
 func sheetInputStyle(p theme.Palette) s.Attr {
-	return s.Of(s.Height(p.SearchHeight+4), s.MinWidth(0), s.Padding(0, 8), s.Background(p.BgInput),
-		s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Radius(6), s.FontSize(p.FontBodySm))
+	border := p.BorderStrong
+	if p.Dark {
+		border = s.RGBA(255, 255, 255, 0.11)
+	}
+	return s.Of(
+		s.Height(max(30, p.SearchHeight+6)), s.MinWidth(0), s.Padding(0, 10),
+		s.Background(p.BgInput), s.BorderWidth(1), s.BorderColor(border),
+		s.Shadow(insetShadowFor(p)), s.Radius(theme.RadiusMd), s.FontSize(p.FontBodySm),
+		s.Hover(s.BorderColor(p.BorderStrong)),
+	)
 }
 
 func sheetTextAreaStyle(p theme.Palette) s.Attr {
-	return s.Of(s.Width(s.Fill), s.MinHeight(0), s.Padding(6, 8), s.Background(p.BgInput),
-		s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Radius(6), s.FontSize(p.FontBodySm))
+	border := p.BorderStrong
+	if p.Dark {
+		border = s.RGBA(255, 255, 255, 0.11)
+	}
+	return s.Of(
+		s.Width(s.Fill), s.MinHeight(0), s.Padding(8, 10),
+		s.Background(p.BgInput), s.BorderWidth(1), s.BorderColor(border),
+		s.Shadow(insetShadowFor(p)), s.Radius(theme.RadiusMd), s.FontSize(p.FontBodySm),
+		s.Hover(s.BorderColor(p.BorderStrong)),
+	)
 }
 
 func CreateTagModal(p theme.Palette, read func() *ViewModel, d ActionDialog, name, note *ui.Signal[string], push *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
@@ -479,48 +676,73 @@ func CreateTagModal(p theme.Palette, read func() *ViewModel, d ActionDialog, nam
 			submit(ActionInput{Text: name.Get(), SecondaryText: note.Get(), Option: push.Get()})
 		}
 	}
-	actionHeader(p, "Create Tag", "at "+cmp.Or(actionRefLabel(d), "HEAD"), closeDialog)
-	actionBody(p, read, func() {
-		sheetFieldLabel(p, "Tag name")
-		ui.TextInput(name).Placeholder("v1.0.0").OnSubmit(send).AutoFocus().Label("Tag name").
-			Style(s.Width(s.Fill), sheetInputStyle(p))
-		ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-			sheetFieldLabel(p, "Annotation message (optional)").Style(s.Grow(1), s.MinWidth(0))
-			ui.Dynamic(func() {
-				if strings.TrimSpace(note.Get()) == "" {
-					Badge(p, "Lightweight", p.TextMuted, p.BgControl)
-				} else {
-					Badge(p, "Annotated (-a)", p.TagBadge, p.TagBadgeBg)
-				}
-			})
+	dialogHeader(p, "Create Tag", "at "+cmp.Or(actionRefLabel(d), "HEAD"), toneAccent, vecTag, false, closeDialog)
+	dialogBody(p, read, true, func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			sheetFieldLabel(p, "Tag name")
+			ui.TextInput(name).Placeholder("v1.0.0").OnSubmit(send).AutoFocus().Label("Tag name").
+				Style(s.Width(s.Fill), sheetInputStyle(p))
 		})
-		ui.TextArea(note).Lines(2, 4).Placeholder("Leave empty for lightweight tag, or enter annotation…").
-			Label("Annotation message").Style(sheetTextAreaStyle(p))
-		ui.Checkbox(push, "Push tag to "+cmp.Or(read().DefaultRemote, "origin")).Style(s.FontSize(p.FontBodySm))
+		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+				sheetFieldLabel(p, "Annotation message (optional)").Style(s.Grow(1), s.MinWidth(0))
+				ui.Dynamic(func() {
+					if strings.TrimSpace(note.Get()) == "" {
+						Badge(p, "Lightweight", p.TextMuted, p.BgControl)
+					} else {
+						Badge(p, "Annotated (-a)", p.Accent, p.AccentSubtle)
+					}
+				})
+			})
+			ui.TextArea(note).Lines(2, 4).Placeholder("Leave empty for lightweight tag, or enter release notes…").
+				Label("Annotation message").Style(sheetTextAreaStyle(p))
+		})
+		ui.Checkbox(push, "Push tag to "+cmp.Or(read().DefaultRemote, "origin")).Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
 	})
 	actionFooter(p, closeDialog, func() {
 		label := "Create Tag"
 		if push.Get() {
 			label = "Create & Push"
 		}
-		ActionButton(p, label, BtnPrimary, !canSubmit(), send)
+		modalActionButton(p, label, BtnPrimary, !canSubmit(), send)
 	})
 }
 
 func DeleteTagModal(p theme.Palette, read func() *ViewModel, d ActionDialog, remote *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
 	remoteName := cmp.Or(read().DefaultRemote, "origin")
-	actionHeader(p, "Delete Tag '"+d.Tag.Name+"'", "", closeDialog)
-	actionBody(p, read, func() {
-		ui.Text("Delete local tag '"+d.Tag.Name+"' from this repository (git tag -d).").
-			Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextSecondary))
-		ui.Checkbox(remote, "Also delete from "+remoteName).Style(s.FontSize(p.FontBodySm))
-		ui.Show(remote.Get, func() {
-			actionCallout(p, "Deleting a remote tag updates "+remoteName+" immediately and affects collaborators.",
-				p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText)
+	dialogHeader(p, "Delete Tag", "", toneDanger, vecTag, false, closeDialog)
+	dialogBody(p, read, true, func() {
+		dialogTargetCard(p, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				vecTag(p.TextSecondary)
+				ui.Text(d.Tag.Name).Tooltip(d.Tag.Name).Style(s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono),
+					s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+				if d.Tag.HeadSHA != "" {
+					telemetryNum(p, shortHash(d.Tag.HeadSHA, 7), p.Accent)
+				}
+				if rel := formatRelativeTime(d.Tag.Date); rel != "" {
+					ui.Text(rel).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted), s.NoShrink(true))
+				}
+			})
+			if subject := strings.TrimSpace(d.Tag.Subject); subject != "" {
+				ui.Text(subject).Tooltip(subject).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary),
+					s.SingleLine(true), s.Ellipsis("…"))
+			}
+		})
+		dialogOptionBox(p, toneWarn, remote.Get, func() {
+			ui.Checkbox(remote, "Also delete from "+remoteName).Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
+			ui.Show(remote.Get, func() {
+				textCol := p.HealthWarn
+				if !p.Dark {
+					textCol = p.BannerWarnText
+				}
+				ui.Text("Updates "+remoteName+" immediately and affects collaborators.").Style(
+					s.Margin(0, 0, 0, 22), s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(textCol))
+			})
 		})
 	})
 	actionFooter(p, closeDialog, func() {
-		ActionButton(p, "Delete Tag", BtnDanger, actionsBlocked(read()), func() { submit(ActionInput{Option: remote.Get()}) }).AutoFocus()
+		modalActionButton(p, "Delete Tag", BtnDangerPrimary, actionsBlocked(read()), func() { submit(ActionInput{Option: remote.Get()}) }).AutoFocus()
 	})
 }
 
@@ -536,17 +758,47 @@ func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, 
 		current := read().ActionDialog
 		return current != nil && current.Unmerged
 	}
-	actionHeader(p, "Delete Branch '"+d.Target.Name+"'", "", closeDialog)
-	actionBody(p, read, func() {
+	dialogHeader(p, "Delete Branch", "", toneDanger, vecTrash, false, closeDialog)
+	dialogBody(p, read, true, func() {
+		dialogTargetCard(p, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				vecBranch(p.TextSecondary)
+				ui.Text(d.Target.Name).Tooltip(d.Target.Name).Style(s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono),
+					s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+				if d.Target.Ahead > 0 {
+					Badge(p, fmt.Sprintf("↑%d", d.Target.Ahead), p.HealthWarn, p.HealthWarn.Alpha(0.14))
+				}
+				if d.Target.HeadSHA != "" {
+					telemetryNum(p, shortHash(d.Target.HeadSHA, 7), p.Accent)
+				}
+			})
+			if subject := strings.TrimSpace(d.Target.LastCommit); subject != "" {
+				ui.Text(subject).Tooltip(subject).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary),
+					s.SingleLine(true), s.Ellipsis("…"))
+			}
+			if d.Target.Upstream != "" {
+				ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+					ui.Text("Upstream").Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
+					ui.Text(d.Target.Upstream).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary),
+						s.SingleLine(true), s.Ellipsis("…"))
+				})
+			}
+		})
 		ui.DynamicOn(unmerged, func(unsafe bool) {
 			if unsafe {
-				actionCallout(p, "This branch contains commits that are not merged into its base. Force deletion removes the branch reference.",
-					p.RemovedBg, p.Removed.Alpha(.35), p.Removed)
-				ui.Checkbox(force, "Force delete unmerged branch (-D)").AutoFocus().Style(s.FontSize(p.FontBodySm))
-			} else {
-				ui.Text("Delete local branch '"+d.Target.Name+"' using safe delete (git branch -d).").
-					Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextSecondary))
+				dialogCallout(p, toneDanger, "Unmerged commits on this branch may become unreachable after deletion.")
+				dialogOptionBox(p, toneDanger, force.Get, func() {
+					ui.Checkbox(force, "Force delete unmerged branch (-D)").AutoFocus().
+						FocusRingColor(p.Danger.Alpha(0.55)).
+						Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
+				})
+				return
 			}
+			note := "Removes the local branch reference."
+			if d.Target.Upstream != "" {
+				note = "Removes the local branch only; remote tracking branch is untouched."
+			}
+			dialogNote(p, note)
 		})
 	})
 	actionFooter(p, closeDialog, func() {
@@ -554,7 +806,7 @@ func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, 
 		if unmerged() {
 			label = "Force Delete (-D)"
 		}
-		btn := ActionButton(p, label, BtnDanger, actionsBlocked(read()) || (unmerged() && !force.Get()),
+		btn := modalActionButton(p, label, BtnDangerPrimary, actionsBlocked(read()) || (unmerged() && !force.Get()),
 			func() { submit(ActionInput{Option: force.Get()}) })
 		if !unmerged() {
 			btn.AutoFocus()
@@ -563,16 +815,33 @@ func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, 
 }
 
 func DropStashConfirm(p theme.Palette, read func() *ViewModel, d ActionDialog, closeDialog func(), submit func(ActionInput)) {
-	actionHeader(p, "Drop "+d.Stash.Ref+"?", "", closeDialog)
-	actionBody(p, read, func() {
-		actionCallout(p, "This removes the stash from the repository. "+d.Stash.Message, p.RemovedBg, p.Removed.Alpha(.35), p.Removed)
+	dialogHeader(p, "Drop "+d.Stash.Ref+"?", "", toneDanger, vecStash, false, closeDialog)
+	dialogBody(p, read, true, func() {
+		dialogTargetCard(p, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				Badge(p, d.Stash.Ref, p.Danger, p.Danger.Alpha(0.12))
+				if d.Stash.Branch != "" {
+					ui.Text(d.Stash.Branch).Style(s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption),
+						s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"))
+				} else {
+					ui.Spacer()
+				}
+				if rel := formatRelativeTime(d.Stash.Date); rel != "" {
+					ui.Text(rel).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted), s.NoShrink(true))
+				}
+			})
+			if msg := strings.TrimSpace(d.Stash.Message); msg != "" {
+				ui.Text(msg).Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
+			}
+		})
+		dialogNote(p, "Permanently deletes this stash entry and cannot be undone.")
 	})
 	actionFooter(p, closeDialog, func() {
-		ActionButton(p, "Drop Stash", BtnDanger, actionsBlocked(read()), func() { submit(ActionInput{}) }).AutoFocus()
+		modalActionButton(p, "Drop Stash", BtnDangerPrimary, actionsBlocked(read()), func() { submit(ActionInput{}) }).AutoFocus()
 	})
 }
 
 func actionCallout(p theme.Palette, message string, bg, border, fg s.Color) {
-	ui.Box().Style(s.Width(s.Fill), s.Padding(8, 10), s.Radius(6), s.Background(bg), s.BorderWidth(1), s.BorderColor(border)).
+	ui.Box().Style(s.Width(s.Fill), s.Padding(9, 12), s.Radius(8), s.Background(bg), s.BorderWidth(1), s.BorderColor(border)).
 		Children(func() { ui.Text(message).Style(s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(fg)) })
 }

@@ -50,22 +50,57 @@ var (
 		s.Exit(s.Opacity(0), s.Y(-4)),
 	)
 
+	sheetFadeTransitionAttr = s.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut},
+			ExitDuration: 100 * time.Millisecond,
+			Opacity:      true,
+		}),
+		s.Enter(s.Opacity(0)),
+		s.Exit(s.Opacity(0)),
+	)
+
 	lightModalShadow = []s.BoxShadow{
-		{Y: 1, Blur: 4, Color: s.RGBA(0, 0, 0, 0.06)},
-		{Y: 14, Blur: 36, Color: s.RGBA(0, 0, 0, 0.14)},
+		{Y: 0, Blur: 0, Spread: 1, Color: s.RGBA(15, 23, 42, 0.06)},
+		{Y: 4, Blur: 14, Color: s.RGBA(15, 23, 42, 0.08)},
+		{Y: 22, Blur: 54, Color: s.RGBA(15, 23, 42, 0.16)},
+		{Y: 1, Blur: 0, Color: s.RGBA(255, 255, 255, 0.90), Inset: true},
 	}
 	darkModalShadow = []s.BoxShadow{
-		{Y: 2, Blur: 6, Color: s.RGBA(0, 0, 0, 0.24)},
-		{Y: 14, Blur: 36, Color: s.RGBA(0, 0, 0, 0.38)},
+		{Y: 0, Blur: 0, Spread: 1, Color: s.RGBA(0, 0, 0, 0.48)},
+		{Y: 6, Blur: 16, Color: s.RGBA(0, 0, 0, 0.36)},
+		{Y: 24, Blur: 60, Color: s.RGBA(0, 0, 0, 0.58)},
+		{Y: 1, Blur: 0, Color: s.RGBA(255, 255, 255, 0.08), Inset: true},
 	}
 
 	lightCardShadow = []s.BoxShadow{
-		{Y: 1, Blur: 3, Color: s.RGBA(0, 0, 0, 0.05)},
-		{Y: 6, Blur: 18, Color: s.RGBA(0, 0, 0, 0.10)},
+		{Y: 1, Blur: 2, Color: s.RGBA(15, 23, 42, 0.04)},
+		{Y: 4, Blur: 14, Color: s.RGBA(15, 23, 42, 0.07)},
 	}
 	darkCardShadow = []s.BoxShadow{
-		{Y: 1, Blur: 3, Color: s.RGBA(0, 0, 0, 0.22)},
-		{Y: 8, Blur: 22, Color: s.RGBA(0, 0, 0, 0.34)},
+		{Y: 1, Blur: 2, Color: s.RGBA(0, 0, 0, 0.24)},
+		{Y: 8, Blur: 20, Color: s.RGBA(0, 0, 0, 0.34)},
+		{Y: 1, Blur: 0, Color: s.RGBA(255, 255, 255, 0.05), Inset: true},
+	}
+
+	lightControlShadow = []s.BoxShadow{
+		{Y: 1, Blur: 2, Color: s.RGBA(15, 23, 42, 0.05)},
+	}
+	darkControlShadow = []s.BoxShadow{
+		{Y: 1, Blur: 2, Color: s.RGBA(0, 0, 0, 0.22)},
+		{Y: 1, Blur: 0, Color: s.RGBA(255, 255, 255, 0.06), Inset: true},
+	}
+
+	primaryControlShadow = []s.BoxShadow{
+		{Y: 1, Blur: 3, Color: s.RGBA(0, 0, 0, 0.16)},
+		{Y: 1, Blur: 0, Color: s.RGBA(255, 255, 255, 0.18), Inset: true},
+	}
+
+	lightInsetShadow = []s.BoxShadow{
+		{Y: 1, Blur: 2, Color: s.RGBA(15, 23, 42, 0.05), Inset: true},
+	}
+	darkInsetShadow = []s.BoxShadow{
+		{Y: 1, Blur: 2, Color: s.RGBA(0, 0, 0, 0.28), Inset: true},
 	}
 )
 
@@ -87,4 +122,59 @@ func cardShadowFor(p theme.Palette) []s.BoxShadow {
 		return darkCardShadow
 	}
 	return lightCardShadow
+}
+
+func controlShadowFor(p theme.Palette) []s.BoxShadow {
+	if p.Dark {
+		return darkControlShadow
+	}
+	return lightControlShadow
+}
+
+func insetShadowFor(p theme.Palette) []s.BoxShadow {
+	if p.Dark {
+		return darkInsetShadow
+	}
+	return lightInsetShadow
+}
+
+func modalPanelSurface(palette func() theme.Palette) s.Attr {
+	return s.Of(
+		s.Radius(theme.RadiusModal),
+		s.BorderWidth(1),
+		s.Overflow(s.Clip),
+		s.Dynamic(func() s.Attr {
+			p := palette()
+			if p.Dark {
+				return s.Of(
+					s.Background(p.BgElevated),
+					s.BorderColor(p.BorderStrong),
+					ui.BorderGradient(ui.LinearGradient{
+						From:  s.RGBA(255, 255, 255, 0.16),
+						To:    s.RGBA(255, 255, 255, 0.06),
+						Angle: 180,
+					}),
+					s.Shadow(darkModalShadow),
+				)
+			}
+			return s.Of(
+				s.Background(p.BgElevated),
+				s.BorderColor(p.BorderStrong),
+				ui.BorderGradient(ui.LinearGradient{
+					From:  s.RGBA(15, 23, 42, 0.08),
+					To:    s.RGBA(15, 23, 42, 0.14),
+					Angle: 180,
+				}),
+				s.Shadow(lightModalShadow),
+			)
+		}),
+	)
+}
+
+func modalPanelChrome(palette func() theme.Palette) s.Attr {
+	return s.Of(modalPanelSurface(palette), modalPanelTransition())
+}
+
+func modalSheetChrome(palette func() theme.Palette) s.Attr {
+	return s.Of(modalPanelSurface(palette), sheetFadeTransitionAttr)
 }
