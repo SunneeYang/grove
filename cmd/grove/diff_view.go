@@ -141,10 +141,10 @@ func (s *stageState) appendContext(g contextGap) {
 // A gap covers only real context between original hunks, even when a hunk is filtered out.
 func (m *app) rebuildDiffRows() {
 	s := &m.stage
-	s.lines, s.hunks, s.splitRows, s.splitMarks = nil, nil, nil, nil
-	s.visibleHunks, s.hiddenHunks = nil, 0
+	hunkCount := len(s.patch.Hunks)
+	s.hiddenHunks = 0
 	s.gaps, s.splitGaps = map[int]contextGap{}, map[int]contextGap{}
-	hidden := make([]bool, len(s.patch.Hunks))
+	hidden := make([]bool, hunkCount)
 	if st := s.patch.Structure; st != nil {
 		for _, filter := range []struct {
 			on      bool
@@ -159,6 +159,18 @@ func (m *app) rebuildDiffRows() {
 			}
 		}
 	}
+	estLines, estVisible := 0, 0
+	for i, h := range s.patch.Hunks {
+		if !hidden[i] {
+			estVisible++
+			estLines += len(h.Lines) + 1
+		}
+	}
+	s.lines = make([]model.DiffLine, 0, estLines)
+	s.splitRows = make([]splitRow, 0, estLines)
+	s.hunks = make([]int, 0, estVisible)
+	s.splitMarks = make([]int, 0, estVisible)
+	s.visibleHunks = make([]int, 0, estVisible)
 	oldEnd, newEnd := 0, 0
 	source := len(s.patch.OldLines) > 0 || len(s.patch.NewLines) > 0
 	gap := func(id, old, next int) {
@@ -189,18 +201,23 @@ func (m *app) rebuildDiffRows() {
 		}
 		oldEnd, newEnd = old+h.OldCount, next+h.NewCount
 	}
-	if source && len(s.visibleHunks) > 0 && s.visibleHunks[len(s.visibleHunks)-1] == len(s.patch.Hunks)-1 {
-		gap(len(s.patch.Hunks), len(s.patch.OldLines), len(s.patch.NewLines))
+	if source && len(s.visibleHunks) > 0 && s.visibleHunks[len(s.visibleHunks)-1] == hunkCount-1 {
+		gap(hunkCount, len(s.patch.OldLines), len(s.patch.NewLines))
 	}
 	s.counts = make([]diffMarks, len(s.lines)+1)
 	s.splitCounts = make([]diffMarks, len(s.splitRows)+1)
 	for i, l := range s.lines {
 		s.counts[i+1] = s.counts[i].with(l.Kind)
 	}
+	hasSplitGaps := len(s.splitGaps) > 0
 	for i, r := range s.splitRows {
 		k := r.pair[0].Kind
-		if _, gap := s.splitGaps[i]; gap || r.header != "" {
+		if r.header != "" {
 			k = model.DiffMeta
+		} else if hasSplitGaps {
+			if _, ok := s.splitGaps[i]; ok {
+				k = model.DiffMeta
+			}
 		}
 		s.splitCounts[i+1] = s.splitCounts[i].with(k).with(r.pair[1].Kind)
 	}
@@ -427,6 +444,11 @@ func (m diffMarks) with(k model.DiffLineKind) diffMarks {
 }
 
 func (s *stageState) minimap(row, h, start int) string {
+	var cache [10]string
+	return s.minimapCell(row, h, start, &cache)
+}
+
+func (s *stageState) minimapCell(row, h, start int, cache *[10]string) string {
 	counts := s.counts
 	if s.splitDiff() {
 		counts = s.splitCounts
@@ -440,27 +462,48 @@ func (s *stageState) minimap(row, h, start int) string {
 		return " "
 	}
 	a, b := counts[hi][0]-counts[lo][0], counts[hi][1]-counts[lo][1]
-	fg, glyph := tuiBorderSubtle, " "
+	kind := 0
 	switch {
 	case a > 0 && b > 0:
-		fg, glyph = tuiModified, "▄"
+		kind = 1
 	case a > 0:
-		fg, glyph = tuiAdded, "▎"
+		kind = 2
 	case b > 0:
-		fg, glyph = tuiRemoved, "▎"
+		kind = 3
 	case counts[hi][2] > counts[lo][2]:
+		kind = 4
+	}
+	inView := hi > start && lo < start+h
+	slot := kind
+	if inView {
+		slot += 5
+	}
+	if cached := cache[slot]; cached != "" {
+		return cached
+	}
+	fg, glyph := tuiBorderSubtle, " "
+	switch kind {
+	case 1:
+		fg, glyph = tuiModified, "▄"
+	case 2:
+		fg, glyph = tuiAdded, "▎"
+	case 3:
+		fg, glyph = tuiRemoved, "▎"
+	case 4:
 		fg, glyph = tuiAccent, "▎"
 	}
 	style := lipgloss.NewStyle().Foreground(fg)
-	if hi > start && lo < start+h {
+	if inView {
 		style = style.Background(tuiBgControl)
-		if a+b > 0 {
+		if kind >= 1 && kind <= 3 {
 			glyph = "█"
-		} else if glyph == " " {
+		} else if kind == 0 {
 			style, glyph = style.Foreground(tuiTextMuted), "░"
 		}
 	}
-	return style.Render(glyph)
+	rendered := style.Render(glyph)
+	cache[slot] = rendered
+	return rendered
 }
 
 type diffButton struct {
@@ -555,6 +598,7 @@ func (m *app) diffHeader(file model.FileChange, w int) ([]string, []diffButton) 
 	if i, ok := slices.BinarySearch(s.visibleHunks, s.hunk); ok {
 		right = m.styles.Muted.Render(fmt.Sprintf("hunk %d/%d ", i+1, len(s.visibleHunks)))
 	}
+	rightChipW := lipgloss.Width(right)
 	left, used := "", 0
 	clipped := false
 	add := func(label, key string, active bool, fg, bg lipgloss.AdaptiveColor) {
@@ -563,7 +607,7 @@ func (m *app) diffHeader(file model.FileChange, w int) ([]string, []diffButton) 
 			t = chip(label, fg, bg)
 		}
 		n := lipgloss.Width(t)
-		if clipped || used+n+lipgloss.Width(right) >= w {
+		if clipped || used+n+rightChipW >= w {
 			clipped = true
 			return
 		}
@@ -677,23 +721,30 @@ func (m *app) patchLines(w, h int) []string {
 		return add(m.styles.Muted.Render(" No textual changes."))
 	}
 	gaps, closest := s.activeGaps(), m.nearestGap()
+	gapStyle := lipgloss.NewStyle().Foreground(tuiHunkHeaderText).Background(tuiHunkHeaderBg)
+	gapFocusStyle := gapStyle.Foreground(tuiAccent)
+	focusedDiff := m.focus == paneStage && s.focus == stageDiff
+	emptyRow := strings.Repeat(" ", layout.codeW)
+	var miniCells [10]string
+	lineCount := m.patchLineCount()
 	for y := range layout.h {
 		i := layout.start + y
-		body := ""
-		if i < m.patchLineCount() {
+		var body string
+		if i < lineCount {
 			if g, ok := gaps[i]; ok {
-				style := lipgloss.NewStyle().Foreground(tuiHunkHeaderText).Background(tuiHunkHeaderBg)
-				if i == closest && m.focus == paneStage && s.focus == stageDiff {
-					style = style.Foreground(tuiAccent)
+				style := gapStyle
+				if i == closest && focusedDiff {
+					style = gapFocusStyle
 				}
-				body = style.Render(fit(g.label(s.expandedGaps[g.id]), layout.codeW))
+				body = fit(style.Render(fit(g.label(s.expandedGaps[g.id]), layout.codeW)), layout.codeW)
 			} else {
-				body = m.renderDiffRow(i, layout.codeW)
+				body = fit(m.renderDiffRow(i, layout.codeW, file.Staged), layout.codeW)
 			}
+		} else {
+			body = emptyRow
 		}
-		body = fit(body, layout.codeW)
 		if layout.minimap {
-			body += s.minimap(y, layout.h, layout.start)
+			body += s.minimapCell(y, layout.h, layout.start, &miniCells)
 		}
 		lines = append(lines, body)
 	}
@@ -713,7 +764,7 @@ func centerDiff(notice string, w, h int) []string {
 	return lines
 }
 
-func (m *app) renderDiffRow(i, w int) string {
+func (m *app) renderDiffRow(i, w int, staged bool) string {
 	s, styles := &m.stage, m.styles
 	hi, head := slices.BinarySearch(s.marks(), i)
 	active := head && s.visibleHunks[hi] == s.hunk
@@ -723,7 +774,7 @@ func (m *app) renderDiffRow(i, w int) string {
 	hint := ""
 	if active && s.mode == stageChanges {
 		hint = "[Space] Stage Hunk"
-		if f, _ := s.file(); f.Staged {
+		if staged {
 			hint = "[Space] Unstage Hunk"
 		}
 		if n := w - lipgloss.Width(hint) - 1; n >= 22 {

@@ -23,6 +23,28 @@ type tableState struct {
 	showHeaders                   bool
 	tableRows                     []int
 	tableCols                     []int
+	tableGen                      uint64
+
+	// Cached per-sheet stats to avoid O(Rows*Cols) scans on every View() frame.
+	metaSheet       *model.TableSheetDiff
+	metaKeyCol      string
+	metaKeysSig     string
+	metaAlignByRow  bool
+	metaRows        int
+	metaCols        int
+	metaColChanged  []bool
+	metaChangedCols int
+	metaTotalCols   int
+	metaMaxHeaders  int
+
+	// Cached column widths/layout to avoid O(80*Cols) re-measurement on vertical scroll.
+	gridSheet     *model.TableSheetDiff
+	gridKeyCol    string
+	gridGen       uint64
+	gridColOffset int
+	gridW         int
+	gridValid     bool
+	gridCache     tableGrid
 }
 
 func (s *stageState) tableSheet() *model.TableSheetDiff {
@@ -63,18 +85,88 @@ func (s *stageState) selectSheet(index int) {
 	s.rebuildTable()
 }
 
+func tableResolvedKeys(sheet *model.TableSheetDiff, opts diff.TableDiffOptions) []string {
+	keys := opts.Keys
+	if !opts.AlignByRow && len(keys) == 0 && sheet.KeyColumn != "" {
+		if slices.ContainsFunc(sheet.Columns, func(c model.TableColumn) bool { return c.Name == sheet.KeyColumn }) {
+			return []string{sheet.KeyColumn}
+		}
+		return strings.Split(sheet.KeyColumn, " + ")
+	}
+	return keys
+}
+
+func (s *stageState) ensureTableMeta(sheet *model.TableSheetDiff) {
+	if sheet == nil {
+		return
+	}
+	keysSig := ""
+	if len(s.tableOpts.Keys) > 0 {
+		keysSig = strings.Join(s.tableOpts.Keys, "\x00")
+	}
+	if s.metaSheet == sheet && s.metaKeyCol == sheet.KeyColumn && s.metaKeysSig == keysSig &&
+		s.metaAlignByRow == s.tableOpts.AlignByRow && s.metaRows == len(sheet.Rows) && s.metaCols == len(sheet.Columns) {
+		return
+	}
+	numCols := len(sheet.Columns)
+	colChanged := make([]bool, numCols)
+	remaining := 0
+	maxHeaders := 1
+	for i, col := range sheet.Columns {
+		maxHeaders = max(maxHeaders, len(tuiTableColumnHeaderRows(col)))
+		if col.Status != "" {
+			colChanged[i] = true
+		} else {
+			remaining++
+		}
+	}
+	// Single row-major pass across rows; exits early once every column has a changed cell.
+	for r := range sheet.Rows {
+		if remaining == 0 {
+			break
+		}
+		cells := sheet.Rows[r].Cells
+		limit := min(numCols, len(cells))
+		for c := range limit {
+			if !colChanged[c] && cells[c].Changed {
+				colChanged[c] = true
+				remaining--
+				if remaining == 0 {
+					break
+				}
+			}
+		}
+	}
+	keys := tableResolvedKeys(sheet, s.tableOpts)
+	changedCount, totalCount := 0, 0
+	for i, col := range sheet.Columns {
+		if slices.Contains(keys, col.Name) {
+			continue
+		}
+		totalCount++
+		if colChanged[i] {
+			changedCount++
+		}
+	}
+	s.metaSheet = sheet
+	s.metaKeyCol = sheet.KeyColumn
+	s.metaKeysSig = keysSig
+	s.metaAlignByRow = s.tableOpts.AlignByRow
+	s.metaRows = len(sheet.Rows)
+	s.metaCols = numCols
+	s.metaColChanged = colChanged
+	s.metaChangedCols = changedCount
+	s.metaTotalCols = totalCount
+	s.metaMaxHeaders = maxHeaders
+}
+
 func (s *stageState) rebuildTable() {
 	sheet := s.tableSheet()
 	if sheet == nil {
 		return
 	}
-	keys := s.tableOpts.Keys
-	if !s.tableOpts.AlignByRow && len(keys) == 0 && sheet.KeyColumn != "" {
-		keys = strings.Split(sheet.KeyColumn, " + ")
-		if slices.ContainsFunc(sheet.Columns, func(c model.TableColumn) bool { return c.Name == sheet.KeyColumn }) {
-			keys = []string{sheet.KeyColumn}
-		}
-	}
+	s.ensureTableMeta(sheet)
+	keys := tableResolvedKeys(sheet, s.tableOpts)
 	var allCols []int
 	for i, c := range sheet.Columns {
 		if !slices.Contains(keys, c.Name) {
@@ -84,7 +176,7 @@ func (s *stageState) rebuildTable() {
 	s.tableCols = s.tableCols[:0]
 	if s.changedCols {
 		for _, i := range allCols {
-			if tuiTableColumnChanged(sheet, i) {
+			if i < len(s.metaColChanged) && s.metaColChanged[i] {
 				s.tableCols = append(s.tableCols, i)
 			}
 		}
@@ -100,6 +192,8 @@ func (s *stageState) rebuildTable() {
 	}
 	s.tableCursor = clamp(s.tableCursor, 0, max(0, len(s.tableRows)-1))
 	s.colOffset = clamp(s.colOffset, 0, max(0, len(s.tableCols)-1))
+	s.tableGen++
+	s.gridValid = false
 }
 
 func tuiTableColumnHeaderRows(col model.TableColumn) []string {
@@ -121,34 +215,6 @@ func tuiTableMaxHeaderRows(sheet *model.TableSheetDiff) int {
 		n = max(n, len(tuiTableColumnHeaderRows(col)))
 	}
 	return n
-}
-
-func tuiTableColumnChanged(sheet *model.TableSheetDiff, colIdx int) bool {
-	if colIdx < 0 || colIdx >= len(sheet.Columns) {
-		return false
-	}
-	if sheet.Columns[colIdx].Status != "" {
-		return true
-	}
-	for i := range sheet.Rows {
-		if colIdx < len(sheet.Rows[i].Cells) && sheet.Rows[i].Cells[colIdx].Changed {
-			return true
-		}
-	}
-	return false
-}
-
-func tuiTableChangedNonKeyCount(sheet *model.TableSheetDiff, keys []string) (changed, total int) {
-	for i, col := range sheet.Columns {
-		if slices.Contains(keys, col.Name) {
-			continue
-		}
-		total++
-		if tuiTableColumnChanged(sheet, i) {
-			changed++
-		}
-	}
-	return changed, total
 }
 
 func tuiTableHeaderSubtitle(col model.TableColumn, nameRow int) string {
@@ -443,23 +509,27 @@ func (m *app) tableTabs(w int) (string, []int) {
 		start--
 		used += n
 	}
-	var text string
-	var cols []int
+	var text strings.Builder
+	cols := make([]int, 0, w)
+	usedW := 0
 	for i := start; i < len(tabs); i++ {
 		label := modeChip(width(tabs[i]), i == s.sheet)
-		if lipgloss.Width(text)+lipgloss.Width(label) > w {
+		lw := lipgloss.Width(label)
+		if usedW+lw > w {
 			break
 		}
-		for range lipgloss.Width(label) {
+		for range lw {
 			cols = append(cols, i)
 		}
-		text += label
-		if lipgloss.Width(text) < w {
-			text += " "
+		text.WriteString(label)
+		usedW += lw
+		if usedW < w {
+			text.WriteByte(' ')
 			cols = append(cols, -1)
+			usedW++
 		}
 	}
-	return onSurface(fit(text, w), tuiBgSidebar), cols
+	return onSurface(fit(text.String(), w), tuiBgSidebar), cols
 }
 
 type tableGrid struct {
@@ -470,6 +540,14 @@ type tableGrid struct {
 
 func (s *stageState) tableGrid(w int) tableGrid {
 	sheet := s.tableSheet()
+	keyCol := ""
+	if sheet != nil {
+		keyCol = sheet.KeyColumn
+	}
+	if s.gridValid && s.gridSheet == sheet && s.gridKeyCol == keyCol &&
+		s.gridGen == s.tableGen && s.gridColOffset == s.colOffset && s.gridW == w {
+		return s.gridCache
+	}
 	keyW := min(22, max(7, w/4))
 	if sheet != nil {
 		wantKey := lipgloss.Width(terminalText(defaultText(sheet.KeyColumn, "Row #"))) + 2
@@ -482,6 +560,7 @@ func (s *stageState) tableGrid(w int) tableGrid {
 	grid := tableGrid{pinned: keyW}
 	avail := w - keyW - 3
 	if avail <= 0 || len(s.tableCols) == 0 || sheet == nil {
+		s.gridSheet, s.gridKeyCol, s.gridGen, s.gridColOffset, s.gridW, s.gridCache, s.gridValid = sheet, keyCol, s.tableGen, s.colOffset, w, grid, true
 		return grid
 	}
 
@@ -564,6 +643,7 @@ func (s *stageState) tableGrid(w int) tableGrid {
 			}
 		}
 	}
+	s.gridSheet, s.gridKeyCol, s.gridGen, s.gridColOffset, s.gridW, s.gridCache, s.gridValid = sheet, keyCol, s.tableGen, s.colOffset, w, grid, true
 	return grid
 }
 
@@ -582,6 +662,7 @@ func (m *app) tableLines(w, h int) []string {
 	case sheet == nil:
 		return centerDiff("◈ No sheets to display", w, h)
 	}
+	s.ensureTableMeta(sheet)
 	grid := s.tableGrid(w)
 	tabs, _ := m.tableTabs(w)
 	name := defaultText(sheet.KeyColumn, "Row #")
@@ -589,12 +670,8 @@ func (m *app) tableLines(w, h int) []string {
 	counts := m.styles.DiffAddSign.Render(fmt.Sprintf("+%d", sheet.Added)) + " " + m.styles.DiffDelSign.Render(fmt.Sprintf("−%d", sheet.Removed)) +
 		m.styles.UnstagedCount.Render(fmt.Sprintf(" ~%d", sheet.Modified)) + m.styles.Brand.Render(fmt.Sprintf(" ↕%d", sheet.Moved))
 	budget := w - lipgloss.Width(counts) - 1
-	keys := s.tableOpts.Keys
-	if !s.tableOpts.AlignByRow && len(keys) == 0 && sheet.KeyColumn != "" {
-		keys = strings.Split(sheet.KeyColumn, " + ")
-	}
-	changedColsCount, totalColsCount := tuiTableChangedNonKeyCount(sheet, keys)
-	maxHeaders := tuiTableMaxHeaderRows(sheet)
+	changedColsCount, totalColsCount := s.metaChangedCols, s.metaTotalCols
+	maxHeaders := s.metaMaxHeaders
 	controls := []string{
 		modeChip("d Changed Only", s.changedOnly),
 	}
@@ -619,7 +696,10 @@ func (m *app) tableLines(w, h int) []string {
 	}
 	lines := []string{tabs, onSurface(alignBar(strings.Join(chips, " "), counts, w), tuiBgPane)}
 
-	header := "   " + m.styles.Brand.Render(fit(" "+terminalText(name), grid.pinned))
+	sep := m.styles.PaneDivider.Render("│")
+	var header strings.Builder
+	header.WriteString("   ")
+	header.WriteString(m.styles.Brand.Render(fit(" "+terminalText(name), grid.pinned)))
 	for ci, colIdx := range grid.cols {
 		col := sheet.Columns[colIdx]
 		label := terminalText(col.Name)
@@ -639,9 +719,10 @@ func (m *app) tableLines(w, h int) []string {
 		case "M":
 			label += " ~"
 		}
-		header += m.styles.PaneDivider.Render("│") + m.styles.TabInactive.Render(fit(" "+label, grid.colW[ci]))
+		header.WriteString(sep)
+		header.WriteString(m.styles.TabInactive.Render(fit(" "+label, grid.colW[ci])))
 	}
-	lines = append(lines, onSurface(fit(header, w), tuiBgSidebar))
+	lines = append(lines, onSurface(fit(header.String(), w), tuiBgSidebar))
 
 	// Render extra Mova header rows (H1..H4, skipping HeaderNameRow) directly below the primary header when height allows.
 	if s.showHeaders && maxHeaders > 1 {
@@ -652,8 +733,9 @@ func (m *app) tableLines(w, h int) []string {
 			}
 		}
 		if len(lines)+len(metaRows)+3 <= h {
+			modHeaderStyle := lipgloss.NewStyle().Foreground(tuiModified).Background(tuiModifiedBg)
 			for _, r := range metaRows {
-				lines = append(lines, m.renderTableHeaderMetaRow(sheet, grid, r, w))
+				lines = append(lines, m.renderTableHeaderMetaRow(sheet, grid, r, w, sep, modHeaderStyle))
 			}
 		}
 	}
@@ -665,7 +747,7 @@ func (m *app) tableLines(w, h int) []string {
 	if sheet.SkippedBlankRows > 0 && bodyH > 1 {
 		bodyH--
 	}
-	body := m.renderTableBody(sheet, grid, bodyH, w)
+	body := m.renderTableBody(sheet, grid, bodyH, w, sep)
 	lines = append(lines, fillLines(body, w, bodyH)...)
 	if len(lines)+2 < h {
 		lines = append(lines, m.styles.Muted.Render(fmt.Sprintf(" %d blank rows skipped", sheet.SkippedBlankRows)))
@@ -673,8 +755,10 @@ func (m *app) tableLines(w, h int) []string {
 	return append(lines, m.tableCellStrip(w, grid)...)
 }
 
-func (m *app) renderTableHeaderMetaRow(sheet *model.TableSheetDiff, grid tableGrid, headerRow, w int) string {
-	line := "   " + m.styles.Muted.Render(fit(fmt.Sprintf(" H%d", headerRow+1), grid.pinned))
+func (m *app) renderTableHeaderMetaRow(sheet *model.TableSheetDiff, grid tableGrid, headerRow, w int, sep string, modStyle lipgloss.Style) string {
+	var line strings.Builder
+	line.WriteString("   ")
+	line.WriteString(m.styles.Muted.Render(fit(fmt.Sprintf(" H%d", headerRow+1), grid.pinned)))
 	for ci, colIdx := range grid.cols {
 		col := sheet.Columns[colIdx]
 		headers := tuiTableColumnHeaderRows(col)
@@ -686,23 +770,60 @@ func (m *app) renderTableHeaderMetaRow(sheet *model.TableSheetDiff, grid tableGr
 		text := cellInline(val)
 		if col.Status == "M" && headerRow < len(col.OldHeaderRows) && col.OldHeaderRows[headerRow] != val {
 			text = defaultText(cellInline(col.OldHeaderRows[headerRow]), "⟨empty⟩") + " → " + defaultText(text, "⟨empty⟩")
-			cellStyle = lipgloss.NewStyle().Foreground(tuiModified).Background(tuiModifiedBg)
+			cellStyle = modStyle
 		} else if text == "" {
 			text = "—"
 		}
-		line += m.styles.PaneDivider.Render("│") + cellStyle.Render(fit(" "+text, grid.colW[ci]))
+		line.WriteString(sep)
+		line.WriteString(cellStyle.Render(fit(" "+text, grid.colW[ci])))
 	}
-	return onSurface(fit(line, w), tuiBgPane)
+	return onSurface(fit(line.String(), w), tuiBgPane)
 }
 
-func (m *app) renderTableBody(sheet *model.TableSheetDiff, grid tableGrid, bodyH, w int) []string {
+type tableRowPalette struct {
+	sep          string
+	markerIdle   string
+	markerActive string
+	markPlain    string
+	markAdd      string
+	markDel      string
+	markMod      string
+	markMove     string
+	cell         lipgloss.Style
+	keyBold      lipgloss.Style
+	cellMod      lipgloss.Style
+	cellOld      lipgloss.Style
+	cellNew      lipgloss.Style
+}
+
+func (m *app) newTableRowPalette(sep string) tableRowPalette {
+	cell := lipgloss.NewStyle().Foreground(tuiTextPrimary)
+	return tableRowPalette{
+		sep:          sep,
+		markerIdle:   m.styles.Brand.Render(" "),
+		markerActive: m.styles.Brand.Render("▌"),
+		markPlain:    lipgloss.NewStyle().Foreground(tuiTextSecondary).Render(" "),
+		markAdd:      lipgloss.NewStyle().Foreground(tuiAdded).Render("+"),
+		markDel:      lipgloss.NewStyle().Foreground(tuiRemoved).Render("−"),
+		markMod:      lipgloss.NewStyle().Foreground(tuiModified).Render("~"),
+		markMove:     lipgloss.NewStyle().Foreground(tuiRenamed).Render("↕"),
+		cell:         cell,
+		keyBold:      cell.Bold(true),
+		cellMod:      cell.Foreground(tuiModified).Background(tuiModifiedBg),
+		cellOld:      lipgloss.NewStyle().Foreground(tuiRemoved).Background(tuiRemovedBg),
+		cellNew:      lipgloss.NewStyle().Foreground(tuiAdded).Background(tuiAddedBg),
+	}
+}
+
+func (m *app) renderTableBody(sheet *model.TableSheetDiff, grid tableGrid, bodyH, w int, sep string) []string {
 	s := &m.stage
 	if len(s.tableRows) == 0 {
 		return centerDiff("No matching rows", w, bodyH)
 	}
 	allowStack := bodyH >= 2
+	pal := m.newTableRowPalette(sep)
 	rowLines := func(idx int) []string {
-		return m.renderTableRowLines(sheet.Rows[s.tableRows[idx]], grid, idx == s.tableCursor, w, allowStack)
+		return renderTableRowLines(sheet.Rows[s.tableRows[idx]], grid, idx == s.tableCursor, w, allowStack, &pal)
 	}
 	cursorLines := rowLines(s.tableCursor)
 	if len(cursorLines) > bodyH {
@@ -724,46 +845,52 @@ func (m *app) renderTableBody(sheet *model.TableSheetDiff, grid tableGrid, bodyH
 		used += len(rl)
 		aboveLinesBudget -= len(rl)
 	}
+	after := make([][]string, 0)
+	for i := s.tableCursor + 1; i < len(s.tableRows) && used < bodyH; i++ {
+		rl := rowLines(i)
+		if used+len(rl) > bodyH {
+			break
+		}
+		after = append(after, rl)
+		used += len(rl)
+	}
+	// If there is still room at the bottom and rows exist above `before`, prepend them.
+	for i := s.tableCursor - len(before) - 1; i >= 0 && used < bodyH; i-- {
+		rl := rowLines(i)
+		if used+len(rl) > bodyH {
+			break
+		}
+		before = append(before, rl)
+		used += len(rl)
+	}
 	slices.Reverse(before)
 
-	var body []string
+	body := make([]string, 0, used)
 	for _, rl := range before {
 		body = append(body, rl...)
 	}
 	body = append(body, cursorLines...)
-	for i := s.tableCursor + 1; i < len(s.tableRows) && len(body) < bodyH; i++ {
-		rl := rowLines(i)
-		if len(body)+len(rl) > bodyH {
-			break
-		}
+	for _, rl := range after {
 		body = append(body, rl...)
-	}
-	// If there is still room at the bottom and rows exist above `before`, prepend them.
-	for i := s.tableCursor - len(before) - 1; i >= 0 && len(body) < bodyH; i-- {
-		rl := rowLines(i)
-		if len(body)+len(rl) > bodyH {
-			break
-		}
-		body = append(rl, body...)
 	}
 	return body
 }
 
-func (m *app) renderTableRowLines(row model.TableRow, grid tableGrid, selected bool, w int, allowStack bool) []string {
-	bg, fg, mark := tuiBgCanvas, tuiTextSecondary, " "
+func renderTableRowLines(row model.TableRow, grid tableGrid, selected bool, w int, allowStack bool, pal *tableRowPalette) []string {
+	bg, mark := tuiBgCanvas, pal.markPlain
 	switch {
 	case row.Status == "A":
-		bg, fg, mark = tuiAddedBg, tuiAdded, "+"
+		bg, mark = tuiAddedBg, pal.markAdd
 	case row.Status == "D":
-		bg, fg, mark = tuiRemovedBg, tuiRemoved, "−"
+		bg, mark = tuiRemovedBg, pal.markDel
 	case row.Status == "M":
-		fg, mark = tuiModified, "~"
+		mark = pal.markMod
 	case row.Moved:
-		fg, mark = tuiRenamed, "↕"
+		mark = pal.markMove
 	}
-	marker := " "
+	marker := pal.markerIdle
 	if selected {
-		marker = "▌"
+		marker = pal.markerActive
 		if row.Status != "A" && row.Status != "D" {
 			bg = tuiSelectedBg
 		}
@@ -785,11 +912,14 @@ func (m *app) renderTableRowLines(row model.TableRow, grid tableGrid, selected b
 		}
 	}
 
-	style := lipgloss.NewStyle().Foreground(tuiTextPrimary)
 	if !stacked {
-		line := m.styles.Brand.Render(marker) + lipgloss.NewStyle().Foreground(fg).Render(mark) + " " + style.Bold(true).Render(fit(" "+terminalText(row.Key), grid.pinned))
+		var line strings.Builder
+		line.WriteString(marker)
+		line.WriteString(mark)
+		line.WriteByte(' ')
+		line.WriteString(pal.keyBold.Render(fit(" "+terminalText(row.Key), grid.pinned)))
 		for ci, colIdx := range grid.cols {
-			text, cellStyle := "", style
+			text, cellStyle := "", pal.cell
 			if colIdx < len(row.Cells) {
 				c := row.Cells[colIdx]
 				text = cellInline(c.New)
@@ -798,18 +928,23 @@ func (m *app) renderTableRowLines(row model.TableRow, grid tableGrid, selected b
 					text = cellInline(c.Old)
 				case c.Changed && row.Status != "A":
 					text = defaultText(cellInline(c.Old), "⟨empty⟩") + " → " + defaultText(cellInline(c.New), "⟨empty⟩")
-					cellStyle = cellStyle.Foreground(tuiModified).Background(tuiModifiedBg)
+					cellStyle = pal.cellMod
 				}
 			}
-			line += m.styles.PaneDivider.Render("│") + cellStyle.Render(fit(" "+text, grid.colW[ci]))
+			line.WriteString(pal.sep)
+			line.WriteString(cellStyle.Render(fit(" "+text, grid.colW[ci])))
 		}
-		return []string{onSurface(fit(line, w), bg)}
+		return []string{onSurface(fit(line.String(), w), bg)}
 	}
 
-	oldLine := m.styles.Brand.Render(marker) + lipgloss.NewStyle().Foreground(fg).Render(mark) + " " + style.Bold(true).Render(fit(" "+terminalText(row.Key), grid.pinned))
-	newLine := m.styles.Brand.Render(marker) + "  " + fit("", grid.pinned)
-	oldStyle := lipgloss.NewStyle().Foreground(tuiRemoved).Background(tuiRemovedBg)
-	newStyle := lipgloss.NewStyle().Foreground(tuiAdded).Background(tuiAddedBg)
+	var oldLine, newLine strings.Builder
+	oldLine.WriteString(marker)
+	oldLine.WriteString(mark)
+	oldLine.WriteByte(' ')
+	oldLine.WriteString(pal.keyBold.Render(fit(" "+terminalText(row.Key), grid.pinned)))
+	newLine.WriteString(marker)
+	newLine.WriteString("  ")
+	newLine.WriteString(fit("", grid.pinned))
 	for ci, colIdx := range grid.cols {
 		cw := grid.colW[ci]
 		if colIdx < len(row.Cells) {
@@ -817,18 +952,24 @@ func (m *app) renderTableRowLines(row model.TableRow, grid tableGrid, selected b
 			if c.Changed {
 				oldText := "− " + defaultText(cellInline(c.Old), "⟨empty⟩")
 				newText := "+ " + defaultText(cellInline(c.New), "⟨empty⟩")
-				oldLine += m.styles.PaneDivider.Render("│") + oldStyle.Render(fit(" "+oldText, cw))
-				newLine += m.styles.PaneDivider.Render("│") + newStyle.Render(fit(" "+newText, cw))
+				oldLine.WriteString(pal.sep)
+				oldLine.WriteString(pal.cellOld.Render(fit(" "+oldText, cw)))
+				newLine.WriteString(pal.sep)
+				newLine.WriteString(pal.cellNew.Render(fit(" "+newText, cw)))
 				continue
 			}
-			oldLine += m.styles.PaneDivider.Render("│") + style.Render(fit(" "+cellInline(c.New), cw))
-			newLine += m.styles.PaneDivider.Render("│") + fit("", cw)
+			oldLine.WriteString(pal.sep)
+			oldLine.WriteString(pal.cell.Render(fit(" "+cellInline(c.New), cw)))
+			newLine.WriteString(pal.sep)
+			newLine.WriteString(fit("", cw))
 			continue
 		}
-		oldLine += m.styles.PaneDivider.Render("│") + fit("", cw)
-		newLine += m.styles.PaneDivider.Render("│") + fit("", cw)
+		oldLine.WriteString(pal.sep)
+		oldLine.WriteString(fit("", cw))
+		newLine.WriteString(pal.sep)
+		newLine.WriteString(fit("", cw))
 	}
-	return []string{onSurface(fit(oldLine, w), bg), onSurface(fit(newLine, w), bg)}
+	return []string{onSurface(fit(oldLine.String(), w), bg), onSurface(fit(newLine.String(), w), bg)}
 }
 
 func cellInline(value string) string {
