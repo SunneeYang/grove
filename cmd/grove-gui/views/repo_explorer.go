@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -49,6 +50,12 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 			}
 			ctx := ui.Current()
 			collapsed, showTags := splits.refSections, splits.allTags
+			dropPrompt := ui.NewSignal(branchDropPrompt{})
+			ui.Watch(func() bool { return actionsBlocked(read()) }, func(blocked, _ bool) {
+				if blocked && dropPrompt.Peek().Target.FullRef != "" {
+					dropPrompt.Set(branchDropPrompt{})
+				}
+			})
 			rows := ui.NewMemoFunc(func() []explorerEntry {
 				return explorerRows(read(), strings.ToLower(strings.TrimSpace(query.Get())), collapsed.Get(), showTags.Get())
 			}, slices.Equal)
@@ -132,7 +139,7 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 			container.Children(func() {
 				list = ui.List(rows, func(row explorerEntry) string { return row.id }, func(row explorerEntry, _ ui.ListRow) {
 					if row.branch.FullRef != "" || row.tag.Name != "" {
-						explorerRef(palette, read, row, act, draggingRef, dragOverRef, activePane)
+						explorerRef(palette, read, row, act, draggingRef, dragOverRef, dropPrompt, activePane)
 						return
 					}
 					if row.stash.Ref != "" {
@@ -519,7 +526,268 @@ func explorerMoreTags(p theme.Palette, row explorerEntry, show func()) {
 
 type branchDragPayload struct{ Branch model.BranchInfo }
 
-func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explorerEntry, act Actions, draggingRef, dragOverRef *ui.Signal[string], activePane ...func() bool) {
+type branchDropPrompt struct {
+	Source, Target model.BranchInfo
+}
+
+type branchDropOption struct {
+	disabled bool
+	warn     bool
+	subtitle string
+	tooltip  string
+}
+
+func evaluateBranchDrop(vm *ViewModel, source, target model.BranchInfo, act Actions) (mergeOpt, rebaseOpt branchDropOption) {
+	blocked := actionsBlocked(vm)
+	dirty := len(vm.Changes) != 0 || checkedOutDirty(*vm)
+	current := checkedOutBranch(*vm)
+	check := func(branch model.BranchInfo, remoteTip string, available bool, actionTitle string) branchDropOption {
+		if !available {
+			return branchDropOption{disabled: true, tooltip: actionTitle}
+		}
+		held := branchWorktree(*vm, branch)
+		switch {
+		case blocked:
+			return branchDropOption{disabled: true, subtitle: "Operation in progress", tooltip: "Wait for the current Git operation to finish"}
+		case branch.IsRemote:
+			return branchDropOption{disabled: true, subtitle: "Remote branch", tooltip: remoteTip}
+		case held != "":
+			return branchDropOption{disabled: true, subtitle: "Checked out in " + filepath.Base(held), tooltip: "Checked out in " + held}
+		case branch.Name != current && dirty:
+			return branchDropOption{disabled: true, warn: true, subtitle: "Commit or stash changes first", tooltip: "Working tree has uncommitted changes — commit or stash before switching to '" + branch.Name + "'"}
+		case branch.Name != current:
+			return branchDropOption{subtitle: "Switches to " + branch.Name, tooltip: actionTitle + " (switches to '" + branch.Name + "')"}
+		default:
+			return branchDropOption{tooltip: actionTitle}
+		}
+	}
+	mergeOpt = check(target, "Cannot merge into a remote-tracking branch", act.MergeBranchInto != nil,
+		"Merge '"+source.Name+"' into '"+target.Name+"'")
+	rebaseOpt = check(source, "Cannot rebase a remote-tracking branch", act.RebaseBranchOnto != nil,
+		"Rebase '"+source.Name+"' onto '"+target.Name+"'")
+	return mergeOpt, rebaseOpt
+}
+
+func branchDropPopover(anchor ui.Element, dropOpen *ui.Signal[bool], dropPrompt *ui.Signal[branchDropPrompt], palette func() theme.Palette, read func() *ViewModel, act Actions) {
+	ui.PopoverBase(anchor, dropOpen, func(panel ui.Element) {
+		prompt := dropPrompt.Peek()
+		if prompt.Source.FullRef == "" || prompt.Target.FullRef == "" {
+			return
+		}
+		a, b := prompt.Source, prompt.Target
+		closePopover := func() {
+			dropPrompt.Set(branchDropPrompt{})
+			dropOpen.Set(false)
+		}
+		mergeOpt := ui.NewMemo(func() branchDropOption {
+			m, _ := evaluateBranchDrop(read(), a, b, act)
+			return m
+		})
+		rebaseOpt := ui.NewMemo(func() branchDropOption {
+			_, r := evaluateBranchDrop(read(), a, b, act)
+			return r
+		})
+		runMerge := func() bool {
+			if mergeOpt.Get().disabled || act.MergeBranchInto == nil {
+				return false
+			}
+			closePopover()
+			act.MergeBranchInto(a.FullRef, b.FullRef)
+			return true
+		}
+		runRebase := func() bool {
+			if rebaseOpt.Get().disabled || act.RebaseBranchOnto == nil {
+				return false
+			}
+			closePopover()
+			act.RebaseBranchOnto(a.FullRef, b.FullRef)
+			return true
+		}
+		mergeFocused, rebaseFocused := ui.NewSignal(false), ui.NewSignal(false)
+		var mergeBtn, rebaseBtn ui.Element
+		panel.Label("Branch drop actions").FocusGroup(ui.Vertical).TabStop(false).FocusRing(false).AutoFocus().
+			OnKey(func(key ui.KeyEvent) bool {
+				if key.Mods != 0 {
+					return false
+				}
+				switch key.Key {
+				case ui.KeyM:
+					return runMerge()
+				case ui.KeyR:
+					return runRebase()
+				case ui.KeyDown:
+					if mergeFocused.Peek() || rebaseFocused.Peek() {
+						return false
+					}
+					if !mergeOpt.Get().disabled {
+						mergeBtn.Focus()
+						return true
+					}
+					if !rebaseOpt.Get().disabled {
+						rebaseBtn.Focus()
+						return true
+					}
+				case ui.KeyUp:
+					if mergeFocused.Peek() || rebaseFocused.Peek() {
+						return false
+					}
+					if !rebaseOpt.Get().disabled {
+						rebaseBtn.Focus()
+						return true
+					}
+					if !mergeOpt.Get().disabled {
+						mergeBtn.Focus()
+						return true
+					}
+				}
+				return false
+			}).
+			Style(
+				s.MinWidth(232), s.MaxWidth(340), s.Padding(4), s.Gap(2),
+				s.Background(func() s.Color { return palette().BgElevated }),
+				s.Radius(10), s.BorderWidth(1),
+				s.BorderColor(func() s.Color { return palette().BorderStrong }),
+				s.Shadow(func() []s.BoxShadow { return cardShadowFor(palette()) }),
+				s.Overflow(s.Clip), popoverPanelTransition(),
+			)
+		mergeBtn = branchDropRow(palette, "Merge", "→", "M", a.Name, b.Name, "Merge '"+a.Name+"' into '"+b.Name+"'", vecMerge, mergeOpt.Get, mergeFocused, func() { runMerge() })
+		rebaseBtn = branchDropRow(palette, "Rebase", "onto", "R", a.Name, b.Name, "Rebase '"+a.Name+"' onto '"+b.Name+"'", vecRebase, rebaseOpt.Get, rebaseFocused, func() { runRebase() })
+	}, ui.Placement{Side: ui.SideRight, Align: s.Start, Offset: 6, EdgeMargin: 8})
+}
+
+func branchDropRow(
+	palette func() theme.Palette,
+	title, connector, shortcut, sourceName, targetName, label string,
+	icon vectorIcon,
+	opt func() branchDropOption,
+	focused *ui.Signal[bool],
+	onClick func(),
+) ui.Element {
+	hovered := ui.NewSignal(false)
+	active := func() bool { return !opt().disabled && (hovered.Get() || focused.Get()) }
+	btn := ui.ButtonBase().
+		Label(label).
+		Tooltip(func() string { return opt().tooltip }).
+		Disabled(func() bool { return opt().disabled }).
+		OnHover(hovered.Set).
+		OnFocus(focused.Set).
+		OnClick(onClick).
+		Style(
+			s.Width(s.Fill), s.Padding(7, 9), s.Gap(8), s.Radius(theme.RadiusMd),
+			s.Align(s.Center), controlTransition(),
+			s.Dynamic(func() s.Attr {
+				p := palette()
+				if opt().disabled {
+					return s.Of(s.Background(s.Transparent), s.Cursor(s.CursorDefault))
+				}
+				bg := s.Transparent
+				if active() {
+					bg = p.BgHover
+				}
+				return s.Of(s.Background(bg), s.Cursor(s.CursorPointer), s.Pressed(s.Background(p.BgPressed)))
+			}),
+		)
+	btn.Children(func() {
+		ui.Row().Style(
+			s.Width(24), s.Height(24), s.Radius(theme.RadiusMd), s.Align(s.Center), s.Justify(s.Center),
+			s.NoShrink(true),
+			s.Background(func() s.Color {
+				p := palette()
+				if opt().disabled {
+					return p.BgPane
+				}
+				if active() {
+					return p.AccentSubtle
+				}
+				return p.BgControl
+			}),
+		).Children(func() {
+			type iconKey struct {
+				palette  theme.Palette
+				disabled bool
+				lit      bool
+			}
+			ui.DynamicOn(func() iconKey {
+				return iconKey{palette(), opt().disabled, active()}
+			}, func(k iconKey) {
+				fg := k.palette.TextSecondary
+				if k.disabled {
+					fg = k.palette.TextMuted
+				} else if k.lit {
+					fg = k.palette.Accent
+				}
+				icon(fg)
+			})
+		})
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+				ui.Text(title).Style(
+					s.Grow(1), s.MinWidth(0), s.FontSize(func() float32 { return palette().FontBodySm }),
+					s.FontWeight(s.Semibold), s.SingleLine(true), s.Ellipsis("…"),
+					s.TextColor(func() s.Color {
+						p := palette()
+						if opt().disabled {
+							return p.TextMuted
+						}
+						return p.TextPrimary
+					}),
+				)
+				ui.Show(func() bool { return !opt().disabled && shortcut != "" }, func() {
+					ui.Text(shortcut).Style(
+						s.NoShrink(true), s.Font(theme.FontMono),
+						s.FontSize(func() float32 { return max(9, palette().FontCaption-1) }),
+						s.FontWeight(s.Medium), s.SingleLine(true),
+						s.TextColor(func() s.Color {
+							p := palette()
+							if active() {
+								return p.TextSecondary
+							}
+							return p.TextMuted
+						}),
+					)
+				})
+			})
+			branchColor := func() s.Color {
+				p := palette()
+				if opt().disabled {
+					return p.TextMuted
+				}
+				return p.TextSecondary
+			}
+			ui.Row().Style(s.Width(s.Fill), s.MinWidth(0), s.Align(s.Center), s.Gap(4)).Children(func() {
+				ui.Text(sourceName).Style(
+					s.MinWidth(0), s.Shrink(1), s.FontSize(func() float32 { return palette().FontCaption }),
+					s.FontWeight(s.Medium), s.TextColor(branchColor), s.SingleLine(true), s.Ellipsis("…"),
+				)
+				ui.Text(connector).Style(
+					s.NoShrink(true), s.FontSize(func() float32 { return palette().FontCaption }),
+					s.TextColor(func() s.Color { return palette().TextMuted }), s.SingleLine(true),
+				)
+				ui.Text(targetName).Style(
+					s.MinWidth(0), s.Shrink(1), s.FontSize(func() float32 { return palette().FontCaption }),
+					s.FontWeight(s.Medium), s.TextColor(branchColor), s.SingleLine(true), s.Ellipsis("…"),
+				)
+			})
+			ui.Show(func() bool { return opt().subtitle != "" }, func() {
+				ui.Text(func() string { return opt().subtitle }).Style(
+					s.Width(s.Fill), s.MinWidth(0),
+					s.FontSize(func() float32 { return max(9, palette().FontCaption-1) }),
+					s.SingleLine(true), s.Ellipsis("…"),
+					s.TextColor(func() s.Color {
+						p := palette()
+						if opt().warn {
+							return p.HealthWarn
+						}
+						return p.TextMuted
+					}),
+				)
+			})
+		})
+	})
+	return btn
+}
+
+func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explorerEntry, act Actions, draggingRef, dragOverRef *ui.Signal[string], dropPrompt *ui.Signal[branchDropPrompt], activePane ...func() bool) {
 	endpoint := func() string {
 		vm := read()
 		if vm.CompareCommitHash == "" || vm.SelectedStash != nil {
@@ -579,6 +847,10 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 			activated = false
 			return
 		}
+		if b.FullRef != "" && dropPrompt.Peek().Target.FullRef == b.FullRef {
+			dropPrompt.Set(branchDropPrompt{})
+			return
+		}
 		if ctx.Modifiers()&(ui.Shift|ui.Cmd) != 0 && act.CompareSelectRef != nil {
 			act.CompareSelectRef(row.id, name, hash)
 		} else if act.JumpToRef != nil {
@@ -590,7 +862,7 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 			s.Background(func() s.Color {
 				p := palette()
 				switch {
-				case dragOverRef.Get() == row.id:
+				case dragOverRef.Get() == row.id || (b.FullRef != "" && dropPrompt.Get().Target.FullRef == b.FullRef):
 					return p.AccentSubtle
 				case endpoint() != "":
 					return p.CompareBg.Over(p.BgPane)
@@ -609,8 +881,10 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 		button.Label("Branch " + b.Name).Tooltip(tip)
 		copyName := copyValue(b.Name, "branch name", act)
 		button.ContextMenu(func(m *ui.Menu) { explorerBranchMenu(m, read(), b, act, copyName) })
-		if act.OpenActionDialog != nil {
-			valid := func(v branchDragPayload) bool { return v.Branch.FullRef != b.FullRef && !actionsBlocked(read()) }
+		if act.MergeBranchInto != nil || act.RebaseBranchOnto != nil {
+			valid := func(v branchDragPayload) bool {
+				return v.Branch.FullRef != b.FullRef && !(v.Branch.IsRemote && b.IsRemote) && !actionsBlocked(read())
+			}
 			button.Drag(branchDragPayload{b}).OnDragging(func(active bool) {
 				if active {
 					draggingRef.Set(b.FullRef)
@@ -626,12 +900,24 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 				}
 			}).OnDrop(func(v branchDragPayload, _ ui.Point) {
 				if valid(v) {
-					act.OpenActionDialog(ActionDialog{Kind: ActionBranchDrop, Source: v.Branch, Target: b})
+					dropPrompt.Set(branchDropPrompt{Source: v.Branch, Target: b})
 				}
 			})
+			dropOpen := ui.NewSignal(false)
+			ui.Watch(func() bool { return dropPrompt.Get().Target.FullRef == b.FullRef }, func(on, _ bool) {
+				if dropOpen.Peek() != on {
+					dropOpen.Set(on)
+				}
+			})
+			ui.Watch(dropOpen.Get, func(on, prev bool) {
+				if !on && prev && dropPrompt.Peek().Target.FullRef == b.FullRef {
+					dropPrompt.Set(branchDropPrompt{})
+				}
+			})
+			branchDropPopover(button, dropOpen, dropPrompt, palette, read, act)
 		}
 		button.Style(s.BorderWidth(1.5), s.BorderColor(func() s.Color {
-			if dragOverRef.Get() == b.FullRef {
+			if dragOverRef.Get() == b.FullRef || dropPrompt.Get().Target.FullRef == b.FullRef {
 				return palette().Accent
 			}
 			return s.Transparent

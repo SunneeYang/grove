@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"sync"
 
 	"grove/cmd/grove-gui/views"
@@ -186,10 +187,37 @@ func (c *Controller) mergeBranch(ref string, noFF bool) {
 	})
 }
 
+func (c *Controller) mergeBranchInto(sourceRef, targetBranch string) {
+	if sourceRef == "" || targetBranch == "" || sourceRef == targetBranch || strings.HasPrefix(targetBranch, "refs/remotes/") {
+		return
+	}
+	c.runBranch("", "Merging branch…", "Merge complete.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
+		res, err := c.branch.MergeBranchInto(ctx, target, sourceRef, targetBranch, false)
+		return res, branchSwitchError(err)
+	})
+}
+
 func (c *Controller) rebaseBranch(ref string) {
 	c.runBranch("", "Rebasing branch…", "Rebase complete.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
 		return c.branch.Rebase(ctx, target, ref)
 	})
+}
+
+func (c *Controller) rebaseBranchOnto(sourceBranch, ontoRef string) {
+	if sourceBranch == "" || ontoRef == "" || sourceBranch == ontoRef || strings.HasPrefix(sourceBranch, "refs/remotes/") {
+		return
+	}
+	c.runBranch("", "Rebasing branch…", "Rebase complete.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
+		res, err := c.branch.RebaseBranchOnto(ctx, target, sourceBranch, ontoRef)
+		return res, branchSwitchError(err)
+	})
+}
+
+func branchSwitchError(err error) error {
+	if errors.Is(err, branch.ErrDirtyWorkingTree) {
+		return errors.New("Working tree has uncommitted changes. Commit or stash changes before switching branches.")
+	}
+	return err
 }
 
 func (c *Controller) continueOperation() {
