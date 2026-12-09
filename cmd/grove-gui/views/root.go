@@ -10,6 +10,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/command"
 )
 
 type SplitState struct {
@@ -24,6 +25,7 @@ type SplitState struct {
 	settingsOpen                               *ui.Signal[bool]
 	settingsTab                                *ui.Signal[SettingsTab]
 	saveSettings                               func()
+	commandPalette                             *command.State
 	workspaceScroll, refsScroll, historyScroll listScroll
 	refQuery                                   *ui.Signal[string]
 	refSections                                *ui.Signal[map[string]bool]
@@ -52,6 +54,7 @@ func NewSplitStateFor(cfg config.UIConfig) *SplitState {
 		focusTarget:      ui.NewSignal(searchFocus{}),
 		settingsOpen:     ui.NewSignal(false),
 		settingsTab:      ui.NewSignal(SettingsAppearance),
+		commandPalette:   newCommandPaletteState(),
 		refQuery:         ui.NewSignal(""),
 		refSections:      ui.NewSignalFunc(map[string]bool{}, maps.Equal),
 		allTags:          ui.NewSignal(false),
@@ -204,6 +207,7 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 			})
 			ui.Show(func() bool { return read().LFSModalOpen }, func() { lfsModal(read, palette, act) })
 			settingsModal(read, palette, act, splits)
+			commandPaletteModal(read, palette, act, splits)
 			onboardingModal(read, palette, act)
 			ui.Show(func() bool { return read().HealthModalOpen }, func() { healthModal(read, palette, act) })
 			type worktreeModalKey struct {

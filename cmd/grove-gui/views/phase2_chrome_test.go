@@ -68,39 +68,44 @@ func TestPhase2StatusCapsuleFocusesWorkspaceAndHealthAlertIndependent(t *testing
 		}, splits)
 	}, 1440, 840)
 
-	shortcutDisplay := ResolveShortcutsFor(&vm).Display(CmdSearchRepos)
+	shortcutDisplay := ResolveShortcutsFor(&vm).Display(CmdCommandPalette)
 	if shortcutDisplay != "" && !tester.HasExactText(shortcutDisplay) {
 		t.Errorf("wide window capsule missing shortcut badge %q", shortcutDisplay)
 	}
+	if info, ok := tester.AccessNamed("Switch repository"); !ok || !strings.Contains(info.Description, " — click or press "+shortcutDisplay+" for Command Palette") {
+		t.Errorf("capsule tooltip = %q (ok=%v), want Command Palette hint", info.Description, ok)
+	}
 
-	// Clicking health alert must trigger OpenHealthModal without opening workspace tree.
+	// Clicking health alert must trigger OpenHealthModal without opening Command Palette or workspace tree.
 	v6Click(t, tester, "Repository health warning")
 	if healthClicks != 1 {
 		t.Fatalf("health alert clicks = %d, want 1", healthClicks)
 	}
-	if splits.Col1Visible.Peek() {
-		t.Fatal("health alert click unexpectedly opened workspace tree")
+	if splits.Col1Visible.Peek() || splits.commandPalette.Open.Peek() {
+		t.Fatal("health alert click unexpectedly opened workspace tree or Command Palette")
 	}
 
-	// Clicking the interactive status capsule opens Col1 and focuses workspace search.
+	// Clicking the interactive status capsule opens the Command Palette.
 	v6Click(t, tester, "Switch repository")
-	if !splits.Col1Visible.Peek() {
-		t.Fatal("status capsule click did not reveal workspace tree")
+	if !splits.commandPalette.Open.Peek() {
+		t.Fatal("status capsule click did not open Command Palette")
 	}
-	if !tester.Focused("Filter repositories") {
-		t.Fatal("status capsule click did not focus workspace search field")
+	if _, ok := tester.AccessByRole(ui.RoleDialog, "Command Palette"); !ok {
+		t.Fatal("Command Palette dialog not mounted after status capsule click")
 	}
 	if healthClicks != 1 {
 		t.Fatalf("status capsule click triggered health alert: clicks=%d", healthClicks)
 	}
 
-	// Clicking capsule again after moving focus elsewhere still re-focuses workspace search.
-	if err := tester.Focus("Commit subject"); err != nil {
-		t.Fatalf("focus commit subject: %v", err)
+	// Dismissing with Escape and clicking capsule again re-opens the Command Palette.
+	tester.Key(0, ui.KeyEscape)
+	tester.Frame()
+	if splits.commandPalette.Open.Peek() {
+		t.Fatal("Escape did not close Command Palette")
 	}
 	v6Click(t, tester, "Switch repository")
-	if !tester.Focused("Filter repositories") {
-		t.Fatal("second status capsule click did not re-focus workspace search")
+	if !splits.commandPalette.Open.Peek() {
+		t.Fatal("second status capsule click did not re-open Command Palette")
 	}
 
 	// Narrow window hides the trailing shortcut badge to keep capsule compact.

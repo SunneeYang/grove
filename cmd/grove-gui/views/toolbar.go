@@ -492,7 +492,13 @@ func toolbarStatusCapsule(p theme.Palette, vm ViewModel, act Actions, splits *Sp
 	}
 
 	shortcuts := ResolveShortcutsFor(&vm)
-	capsuleTip := shortcuts.TooltipWithShortcut(cmp.Or(tip, "Filter repositories"), CmdSearchRepos)
+	paletteKey := shortcuts.Display(CmdCommandPalette)
+	capsuleTip := cmp.Or(tip, "Command Palette")
+	if paletteKey != "" {
+		capsuleTip += " — click or press " + paletteKey + " for Command Palette"
+	} else {
+		capsuleTip += " — click for Command Palette"
+	}
 	hasAlert := hasToolbarHealthAlert(vm)
 	hovered := ui.NewSignal(false)
 	capsuleMotion := &ui.Transition{Animation: ui.Animation{Duration: 130 * time.Millisecond, Ease: ui.EaseOut}, Colors: true}
@@ -514,6 +520,10 @@ func toolbarStatusCapsule(p theme.Palette, vm ViewModel, act Actions, splits *Sp
 	).Children(func() {
 		ui.ButtonBase().Label("Switch repository").Tooltip(capsuleTip).OnHover(hovered.Set).OnClick(func() {
 			if splits == nil {
+				return
+			}
+			if splits.commandPalette != nil {
+				splits.commandPalette.Open.Set(true)
 				return
 			}
 			splits.Col1Visible.Set(true)
@@ -567,8 +577,8 @@ func toolbarStatusCapsule(p theme.Palette, vm ViewModel, act Actions, splits *Sp
 				)
 			}
 			if (windowWidth == 0 || windowWidth >= 1160) && p.UISize <= 14 {
-				if key := shortcuts.Display(CmdSearchRepos); key != "" {
-					ui.Text(key).Style(
+				if paletteKey != "" {
+					ui.Text(paletteKey).Style(
 						s.NoShrink(true), s.Padding(1, 5), s.Radius(theme.RadiusSm),
 						s.Font(theme.FontMono), s.FontSize(max(10, p.FontCaption-1)), s.FontWeight(s.Medium),
 						s.TextColor(p.TextMuted), s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline),
