@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -118,19 +119,35 @@ func fitHints(s Styles, primary, tail []keyHint, width int) string {
 	return leftStr + strings.Repeat(" ", gap) + tailStr
 }
 
-func (m *app) groupCount(group string) int {
-	n := 0
+func (m *app) groupCounts(group string) (total, dirty int) {
 	for _, repo := range m.repos {
 		if repo.Group == group && m.matchesFilters(repo) {
-			n++
+			total++
+			if isDirty(repo) {
+				dirty++
+			}
 		}
 	}
-	return n
+	return total, dirty
+}
+
+func (m *app) isActiveRow(row repoRow) bool {
+	if row.repo == nil || m.active.target() == "" {
+		return false
+	}
+	if row.tree != nil {
+		return m.active.tree != nil && row.tree.Path == m.active.tree.Path
+	}
+	if m.active.tree == nil {
+		return row.repo.Path == m.active.repoPath()
+	}
+	return !m.expanded[row.repo.Path] && row.repo.Path == m.active.repoPath()
 }
 
 func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 	rs, marker := rowStyle(m.styles, selected, m.focus == paneWorkspaces)
 	sp := rs.RowSpace.Render(" ")
+	active := m.isActiveRow(row)
 
 	var text string
 	switch {
@@ -139,12 +156,20 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 		if m.folded[row.group] {
 			fold = GlyphFoldClosed
 		}
-		count := rs.Muted.Render(fmt.Sprintf("(%d)", m.groupCount(row.group)))
+		total, dirty := m.groupCounts(row.group)
+		count := rs.Muted.Render(fmt.Sprintf("(%d)", total))
+		if m.folded[row.group] && dirty > 0 {
+			count = rs.Muted.Render(fmt.Sprintf("(%d · ", total)) + rs.UnstagedCount.Render(fmt.Sprintf("%d dirty", dirty)) + rs.Muted.Render(")")
+		}
 		text = rs.FoldGlyph.Render(fold) + sp + rs.GroupHeader.Render(terminalText(row.group)) + sp + count
 	case row.tree != nil:
 		prefix := rs.RowSpace.Render("  ") + rs.RenderWorktreeRail(row.last) + sp
 		avail := max(0, width-lipgloss.Width(marker+prefix)-1)
-		text = prefix + rs.treeStatusFit(*row.tree, avail)
+		treeStyles := rs
+		if active {
+			treeStyles.Branch = rs.SelectionBar
+		}
+		text = prefix + treeStyles.treeStatusFit(*row.tree, avail)
 	default:
 		repo := row.repo
 		fold := " "
@@ -161,15 +186,19 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 		prefix := rs.FoldGlyph.Render(fold) + sp
 		var health string
 		if status == model.HealthWarn || status == model.HealthError {
-			health = rs.RenderHealthDot(status)
+			health = sp + rs.RenderHealthDot(status)
 		}
-		width -= lipgloss.Width(health)
+		rowW := max(0, width-lipgloss.Width(health))
 		counts := rs.RenderGitStatus(repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount)
 		upstream := rs.RenderAheadBehind(repo.Ahead, repo.Behind)
 		trees := rs.RenderWorktreeBadge(repo.WorktreeCount)
-		name := rs.RepoName.Render(terminalText(repo.Name))
+		nameStyle := rs.RepoName
+		if active {
+			nameStyle = rs.SelectionBar
+		}
+		name := nameStyle.Render(terminalText(repo.Name))
 		branch := rs.renderBranch(repo.Branch, repo.Detached, repo.HeadSHA)
-		available := width - lipgloss.Width(marker+prefix) - 1
+		available := rowW - lipgloss.Width(marker+prefix) - 1
 		if available >= 34 {
 			const statW, upW, wtW = 9, 6, 4
 			textW := available - (statW + upW + wtW + 3)
@@ -188,9 +217,9 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 					telemetry = append(telemetry, part)
 				}
 			}
-			text = prefix + alignStyled(name+sp+branch, strings.Join(telemetry, sp), max(0, width-lipgloss.Width(marker+prefix)-1), rs.RowSpace)
+			text = prefix + alignStyled(name+sp+branch, strings.Join(telemetry, sp), max(0, rowW-lipgloss.Width(marker+prefix)-1), rs.RowSpace)
 		}
-		return fitStyled(marker+text, width, rs.RowSpace) + health
+		return fitStyled(marker+text, rowW, rs.RowSpace) + health
 	}
 	return fitStyled(marker+text, width, rs.RowSpace)
 }
@@ -397,18 +426,20 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 			}
 		}
 		left += fmt.Sprintf(" (%d · %d)", repos, dirty)
+		var tags []string
+		if m.group != "" {
+			tags = append(tags, "["+terminalText(m.group)+"]")
+		}
 		if m.dirtyOnly {
-			right = "[Dirty]"
+			tags = append(tags, "[Dirty]")
 		}
 		if m.multiOnly {
-			right = strings.TrimSpace(right + " [WT]")
-		}
-		if m.group != "" && right == "" {
-			right = "[" + terminalText(m.group) + "]"
+			tags = append(tags, "[WT]")
 		}
 		if m.queries[0] != "" {
-			right = strings.TrimSpace(right + " /" + terminalText(m.queries[0]))
+			tags = append(tags, "/"+terminalText(m.queries[0]))
 		}
+		right = strings.Join(tags, " ")
 		if len(m.rows) > 0 {
 			bottom = fmt.Sprintf("%d/%d", m.selected+1, len(m.rows))
 		}
@@ -433,6 +464,8 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 	}
 	if p == paneRefs && right == "" {
 		right = m.capabilities()
+	} else if p == paneStage {
+		right = m.stageTitleStyledRight(focused)
 	} else {
 		right = rightStyle.Render(right)
 	}
@@ -451,6 +484,9 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 		left = strings.Join(crumbs, m.styles.TabInactive.Render(" › "))
 	} else {
 		left = m.paneBadge(p, focused && lipgloss.ColorProfile() == termenv.Ascii) + " " + paneTitleStyle(focused).Render(left)
+		if p == paneStage {
+			left += m.stageCompanionTab()
+		}
 	}
 	if m.zoom {
 		right = rightStyle.Render("[ZOOM]")
@@ -497,18 +533,27 @@ func (m *app) topBar() string {
 		if t := m.active.tree; t != nil {
 			branchName, head, detached = t.Branch, t.HeadSHA, t.IsDetached
 		}
-		left += "  " + s.RepoName.Render(name) + " › " + s.renderBranch(branchName, detached, head)
+		left += "  " + s.RepoName.Render(name) + s.Muted.Render(" › ") + s.renderBranch(branchName, detached, head)
 		if m.active.tree != nil && !m.active.tree.IsMain {
 			left += " " + s.WorktreeBadge.Render("[wt]")
 		}
 		if op := m.data.op; op.InProgress {
-			label := "▲ CONFLICT: " + strings.ToUpper(string(op.Kind))
-			if m.data.progress.Total > 0 {
-				label += fmt.Sprintf(" %d/%d", m.data.progress.Step, m.data.progress.Total)
-			} else if len(op.ConflictFiles) > 0 {
-				label += fmt.Sprintf(" (%d)", len(op.ConflictFiles))
+			kind := strings.ToUpper(string(op.Kind))
+			if len(op.ConflictFiles) == 0 {
+				label := "✓ " + kind + " READY"
+				if m.data.progress.Total > 0 {
+					label += fmt.Sprintf(" %d/%d", m.data.progress.Step, m.data.progress.Total)
+				}
+				left += "  " + lipgloss.NewStyle().Foreground(tuiHealthOK).Background(tuiAddedBg).Bold(true).Render(" "+label+" ")
+			} else {
+				label := "▲ CONFLICT: " + kind
+				if m.data.progress.Total > 0 {
+					label += fmt.Sprintf(" %d/%d", m.data.progress.Step, m.data.progress.Total)
+				} else {
+					label += fmt.Sprintf(" (%d)", len(op.ConflictFiles))
+				}
+				left += "  " + lipgloss.NewStyle().Foreground(tuiConflictFg).Background(tuiConflictBg).Bold(true).Render(" "+label+" ")
 			}
-			left += "  " + lipgloss.NewStyle().Foreground(tuiConflictFg).Background(tuiConflictBg).Bold(true).Render(label)
 		} else {
 			ahead, behind := r.Ahead, r.Behind
 			if m.active.target() != r.Path {
@@ -550,6 +595,8 @@ func (m *app) footer() string {
 		scope := []string{"Repos", "Refs", "Commits", "Files"}[m.queryIndex()]
 		if m.semanticSearch() {
 			scope = "Semantic"
+		} else if m.diffSearch() {
+			scope = "Diff"
 		}
 		return onSurface(alignBar(s.Brand.Render(" /["+scope+"] ")+terminalText(m.query())+s.SelectionBar.Render("█"),
 			fitHints(s, []keyHint{{"Enter", "apply"}, {"Esc", "clear"}}, nil, w), w), tuiBgPane)
@@ -592,7 +639,7 @@ func (m *app) diffHints() []keyHint {
 	s := &m.stage
 	switch {
 	case s.mode == stageCommits && s.metadata && s.b.sha == "":
-		return []keyHint{{"j/k", "scroll"}, {"i", "changes"}, {"Tab", "graph"}}
+		return []keyHint{{"j/k", "scroll"}, {"y", "copy SHA"}, {"i", "changes"}, {"Tab", "graph"}}
 	case s.isLFS():
 		if s.raw {
 			return []keyHint{{"j/k", "scroll"}, {"w", "pointer card"}, {"Tab", "files"}}
@@ -619,7 +666,23 @@ func (m *app) diffHints() []keyHint {
 	}
 	hints := []keyHint{{"j/k", "scroll"}, {"{/}", "hunk"}}
 	if s.mode == stageChanges && len(s.visibleHunks) > 0 {
-		hints = append(hints, keyHint{"Space", "stage hunk"})
+		f, _ := s.file()
+		if f.Staged {
+			hints = append(hints, keyHint{"Space", "unstage hunk"})
+		} else {
+			hints = append(hints, keyHint{"Space", "stage hunk"})
+			if f.Status != "?" {
+				hints = append(hints, keyHint{"d", "discard hunk"})
+			}
+		}
+	}
+	if s.diffQuery != "" {
+		hints = append(hints, keyHint{"n/N", "match"}, keyHint{"Esc", "clear"})
+	} else {
+		hints = append(hints, keyHint{"/", "find"})
+	}
+	if len(s.visibleHunks) > 0 {
+		hints = append(hints, keyHint{"y", "copy"})
 	}
 	if s.hasRawTable() {
 		hints = append(hints, keyHint{"t", "table"})
@@ -655,10 +718,76 @@ func (m *app) workspaceLines(w, h int) []string {
 }
 
 type refRow struct {
-	kind, key, name, ref, group string
-	count                       int
-	branch                      model.BranchInfo
-	stash                       model.StashItem
+	kind, key, name, display, ref, group string
+	count, depth                         int
+	branch                               model.BranchInfo
+	stash                                model.StashItem
+}
+
+func appendBranchTreeRows(rows []refRow, branches []model.BranchInfo, prefix, keyPrefix string, baseDepth int, query string, folded map[string]bool) []refRow {
+	if query != "" {
+		for _, b := range branches {
+			if strings.Contains(strings.ToLower(b.Name), query) {
+				rows = append(rows, refRow{kind: "branch", ref: b.FullRef, name: b.Name, display: b.Name, branch: b})
+			}
+		}
+		return rows
+	}
+	type leaf struct {
+		label  string
+		branch model.BranchInfo
+	}
+	type folder struct {
+		children map[string]*folder
+		leaves   []leaf
+		count    int
+	}
+	root := &folder{}
+	for _, b := range branches {
+		rel := strings.TrimPrefix(b.Name, prefix)
+		parts := strings.Split(rel, "/")
+		if len(parts) > 1 && !slices.Contains(parts, "") {
+			node := root
+			for _, seg := range parts[:len(parts)-1] {
+				if node.children == nil {
+					node.children = make(map[string]*folder)
+				}
+				child := node.children[seg]
+				if child == nil {
+					child = &folder{}
+					node.children[seg] = child
+				}
+				child.count++
+				node = child
+			}
+			node.leaves = append(node.leaves, leaf{label: parts[len(parts)-1], branch: b})
+			continue
+		}
+		root.leaves = append(root.leaves, leaf{label: rel, branch: b})
+	}
+	var visit func(node *folder, dir string, depth int)
+	visit = func(node *folder, dir string, depth int) {
+		for _, item := range node.leaves {
+			rows = append(rows, refRow{
+				kind: "branch", ref: item.branch.FullRef, name: item.branch.Name,
+				display: item.label, depth: depth, branch: item.branch,
+			})
+		}
+		for _, name := range slices.Sorted(maps.Keys(node.children)) {
+			child := node.children[name]
+			dirPath := name
+			if dir != "" {
+				dirPath = dir + "/" + name
+			}
+			key := keyPrefix + dirPath
+			rows = append(rows, refRow{kind: "branch-dir", key: key, name: name, count: child.count, depth: depth})
+			if !folded[key] {
+				visit(child, dirPath, depth+1)
+			}
+		}
+	}
+	visit(root, "", baseDepth)
+	return rows
 }
 
 func (m *app) refRows() []refRow {
@@ -691,17 +820,9 @@ func (m *app) refRows() []refRow {
 			local = append(local, b)
 		}
 	}
-	addBranch := func(b model.BranchInfo) {
-		if query != "" && !strings.Contains(strings.ToLower(b.Name), query) {
-			return
-		}
-		rows = append(rows, refRow{kind: "branch", ref: b.FullRef, name: b.Name, branch: b})
-	}
 	addSection("Branches", len(local))
 	if query != "" || !m.refFold["Branches"] {
-		for _, b := range local {
-			addBranch(b)
-		}
+		rows = appendBranchTreeRows(rows, local, "", "branch-dir:", 0, query, m.refFold)
 	}
 	addSection("Remotes", remoteCount)
 	if query != "" || !m.refFold["Remotes"] {
@@ -709,9 +830,7 @@ func (m *app) refRows() []refRow {
 			key := "remote:" + name
 			rows = append(rows, refRow{kind: "remote", name: name, key: key, count: len(remote[name])})
 			if query != "" || !m.refFold[key] {
-				for _, b := range remote[name] {
-					addBranch(b)
-				}
+				rows = appendBranchTreeRows(rows, remote[name], name+"/", "remote-dir:"+name+":", 1, query, m.refFold)
 			}
 		}
 	}
@@ -738,7 +857,7 @@ func (m *app) refRows() []refRow {
 	}
 	if query != "" {
 		rows = slices.DeleteFunc(rows, func(row refRow) bool {
-			return row.kind == "section" || row.kind == "remote" ||
+			return row.kind == "section" || row.kind == "remote" || row.kind == "branch-dir" ||
 				(row.kind == "commits" || row.kind == "changes") && !strings.Contains(strings.ToLower(row.name), query)
 		})
 	}
@@ -765,20 +884,26 @@ func (m *app) refLines(rows []refRow, w, h int) []string {
 		label, right := terminalText(r.name), ""
 		labelStyle := rs.RepoRow
 		switch r.kind {
-		case "section", "remote":
+		case "section", "remote", "branch-dir":
 			fold := GlyphFoldOpen
 			if m.refFold[r.key] {
 				fold = GlyphFoldClosed
 			}
-			if r.kind == "remote" {
-				fold = "  " + fold
+			indent := ""
+			switch r.kind {
+			case "remote":
+				indent = "  "
+			case "branch-dir":
+				indent = strings.Repeat("  ", r.depth+1)
 			}
-			label = fold + " " + label
+			label = indent + fold + " " + label
 			labelStyle = rs.GroupHeader
 			right = rs.Muted.Render(fmt.Sprintf("(%d)", r.count))
 		case "changes":
 			label = "≡ " + label
-			right = rs.UnstagedCount.Render(fmt.Sprint(r.count))
+			if r.count > 0 {
+				right = rs.UnstagedCount.Render(fmt.Sprint(r.count))
+			}
 			if m.stage.mode == stageChanges {
 				labelStyle = rs.SelectionBar
 			}
@@ -788,12 +913,14 @@ func (m *app) refLines(rows []refRow, w, h int) []string {
 				labelStyle = rs.SelectionBar
 			}
 		case "branch":
-			prefix := "  "
+			display := terminalText(defaultText(r.display, r.name))
+			indent := strings.Repeat("  ", r.depth)
+			prefix := indent + "  "
 			if r.branch.IsCurrent {
-				prefix = "✓ "
+				prefix = indent + "✓ "
 				labelStyle = rs.SelectionBar
 			}
-			label = prefix + label
+			label = prefix + display
 			right = rs.RenderAheadBehind(r.branch.Ahead, r.branch.Behind)
 		case "tag":
 			label = "◇ " + label
@@ -834,7 +961,7 @@ func (m *app) refsKey(k string) tea.Cmd {
 	switch k {
 	case " ", "enter":
 		switch r.kind {
-		case "section", "remote":
+		case "section", "remote", "branch-dir":
 			m.refFold[r.key] = !m.refFold[r.key]
 		case "more-tags":
 			m.showTags = true
@@ -861,6 +988,13 @@ func (m *app) refsKey(k string) tea.Cmd {
 			}
 			m.stage.stash = r.stash
 			return m.showStage(stageStash)
+		}
+	case "y":
+		switch r.kind {
+		case "branch", "tag":
+			return m.copyText(r.name, "ref "+r.name)
+		case "stash":
+			return m.copyText(r.stash.Ref, r.stash.Ref)
 		}
 	case "J", "v":
 		return m.resolveRef(r, k == "v")

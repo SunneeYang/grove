@@ -184,7 +184,7 @@ func (m *app) statusSlot() string {
 	w := max(0, m.width*2/5)
 	switch {
 	case m.busy != "":
-		return m.styles.Brand.Render(clip("⠋ "+terminalText(m.busy), w))
+		return m.styles.Brand.Background(tuiAccentSubtle).Render(" " + clip("⠋ "+terminalText(m.busy), max(0, w-2)) + " ")
 	case m.lastErr != nil:
 		const suffix = " · [!] Details"
 		label := "✕ " + clip(m.lastErr.summary, max(0, w-lipgloss.Width("✕ "+suffix)))

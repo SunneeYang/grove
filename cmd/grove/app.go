@@ -458,6 +458,13 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 				m.jumpFocus(paneStage)
 			}
 		}
+	case "\\":
+		if m.active.target() != "" {
+			if m.stage.mode == stageChanges {
+				return m.showStage(stageCommits)
+			}
+			return m.showStage(stageChanges)
+		}
 	case "z":
 		m.zoom = !m.zoom
 	case "esc":
@@ -929,6 +936,13 @@ func editInput(value string, key tea.KeyMsg) string {
 	case tea.KeyBackspace, tea.KeyCtrlH:
 		_, size := utf8.DecodeLastRuneInString(value)
 		return value[:len(value)-size]
+	case tea.KeyCtrlW:
+		trimmed := strings.TrimRightFunc(value, unicode.IsSpace)
+		i := strings.LastIndexFunc(trimmed, unicode.IsSpace)
+		if i < 0 {
+			return ""
+		}
+		return trimmed[:i+1]
 	case tea.KeyCtrlU:
 		return ""
 	case tea.KeySpace:
@@ -957,9 +971,18 @@ func (m *app) semanticSearch() bool {
 	return m.focus == paneStage && m.stage.focus == stageDiff && m.stage.showSemantic()
 }
 
+func (m *app) diffSearch() bool {
+	s := &m.stage
+	return m.focus == paneStage && s.focus == stageDiff && s.textDiff() && !s.showSemantic() &&
+		!(s.mode == stageCommits && s.metadata && s.b.sha == "") && !s.patch.TooLarge && !s.patch.Truncated
+}
+
 func (m *app) query() string {
 	if m.semanticSearch() {
 		return m.stage.semanticQuery
+	}
+	if m.diffSearch() {
+		return m.stage.diffQuery
 	}
 	return m.queries[m.queryIndex()]
 }
@@ -967,6 +990,11 @@ func (m *app) query() string {
 func (m *app) applySearch(query string) tea.Cmd {
 	if m.semanticSearch() {
 		m.stage.semanticQuery, m.stage.semanticCursor = query, 0
+		return nil
+	}
+	if m.diffSearch() {
+		m.stage.diffQuery = query
+		m.rebuildDiffMatches(true)
 		return nil
 	}
 	index := m.queryIndex()
@@ -1100,6 +1128,11 @@ func (m *app) workspaceKey(k string) tea.Cmd {
 		}
 		m.rebuildRows()
 	case "enter":
+		if row.repo == nil && row.group != "" {
+			m.folded[row.group] = !m.folded[row.group]
+			m.rebuildRows()
+			return nil
+		}
 		return m.activate(row, true)
 	case "g", "0":
 		oldGroup := m.group

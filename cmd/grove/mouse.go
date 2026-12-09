@@ -7,6 +7,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+
+	"grove/internal/core/model"
 )
 
 type rect struct{ x, y, w, h int }
@@ -181,26 +183,49 @@ func (m *app) mouseList(area, index, count, capacity, row, wheel int) (int, bool
 }
 
 func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
-	wheel := 0
+	wheel, motion := 0, false
 	switch msg.Button {
 	case tea.MouseButtonWheelUp:
 		wheel = -3
 	case tea.MouseButtonWheelDown:
 		wheel = 3
 	case tea.MouseButtonLeft:
-		if msg.Action != tea.MouseActionPress {
+		switch msg.Action {
+		case tea.MouseActionPress:
+		case tea.MouseActionMotion:
+			motion = true
+		default:
 			return nil
 		}
 	default:
 		return nil
 	}
 	x, y := msg.X, msg.Y
+	if motion {
+		if m.dialog != nil {
+			return nil
+		}
+		return m.scrubMinimap(x, y)
+	}
 	if m.dialog != nil {
 		return m.mouseDialog(x, y, wheel)
 	}
-	if y == 0 && wheel == 0 && m.busy == "" && m.lastErr != nil {
-		if width := lipgloss.Width(m.statusSlot()); width+1 < m.width && x >= m.width-width-1 {
-			m.openFeedback()
+	if y == 0 && wheel == 0 && m.busy == "" {
+		slotW := lipgloss.Width(m.statusSlot())
+		if slotW+1 < m.width && x >= m.width-slotW-1 {
+			if m.lastErr != nil {
+				m.openFeedback()
+				return nil
+			}
+			if m.toast.text != "" {
+				m.toast.text = ""
+				return nil
+			}
+			if m.active.target() != "" {
+				return m.key(syntheticKey("\\"))
+			}
+		} else if m.active.target() != "" && x >= 1 && x < m.width-slotW-2 {
+			m.dialog = &dialog{kind: "palette"}
 			return nil
 		}
 	}
@@ -221,6 +246,16 @@ func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
 				m.jumpFocus(pane)
 				return nil
 			}
+			if y == r.y && pane == paneStage && !m.zoom && m.width >= narrowWidth && m.active.target() != "" {
+				if comp := ansi.Strip(m.stageCompanionTab()); comp != "" {
+					title, _, _ := m.stageTitle()
+					prefixW := lipgloss.Width("╭─ [3] " + title)
+					compStart := r.x + prefixW + 3
+					if x >= compStart && x < compStart+lipgloss.Width(strings.TrimPrefix(comp, " │ ")) {
+						return m.key(syntheticKey("\\"))
+					}
+				}
+			}
 			m.jumpFocus(pane)
 		}
 		inner := r.inner()
@@ -232,6 +267,14 @@ func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
 		case paneWorkspaces:
 			if selected, ok := m.mouseList(viewportRepos, m.selected, len(m.rows), inner.h, row, wheel); ok {
 				m.selected = selected
+				cur := m.rows[selected]
+				col := x - inner.x
+				if cur.repo == nil && col == 2 {
+					return m.workspaceKey(" ")
+				}
+				if cur.repo != nil && cur.tree == nil && len(cur.repo.Worktrees) > 0 && col == 2 {
+					return m.workspaceKey(" ")
+				}
 				if m.doubleClick(viewportRepos, selected) {
 					return m.workspaceKey("enter")
 				}
@@ -240,8 +283,18 @@ func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			rows := m.refRows()
 			if selected, ok := m.mouseList(viewportRefs, min(m.refIndex, len(rows)-1), len(rows), inner.h, row, wheel); ok {
 				m.refIndex = selected
+				cur := rows[selected]
+				col := x - inner.x
+				switch cur.kind {
+				case "changes", "commits":
+					return m.refsKey("enter")
+				case "section", "remote", "branch-dir":
+					if col <= 4+cur.depth*2 {
+						return m.refsKey(" ")
+					}
+				}
 				if m.doubleClick(viewportRefs, selected) {
-					if rows[selected].kind == "branch" || rows[selected].kind == "tag" {
+					if cur.kind == "branch" || cur.kind == "tag" {
 						return m.refsKey(" ")
 					}
 					return m.refsKey("enter")
@@ -254,8 +307,65 @@ func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
 	return nil
 }
 
+func (m *app) scrubMinimap(x, y int) tea.Cmd {
+	r := m.layoutRects().panes[paneStage].inner()
+	diffRect := m.stageRects(r).diff
+	if !diffRect.contains(x, y) {
+		return nil
+	}
+	file, ok := m.stage.file()
+	if !ok {
+		return nil
+	}
+	header, _ := m.diffHeader(file, diffRect.w)
+	layout := m.textDiffLayout(diffRect.w, diffRect.h, len(header))
+	dx, dy := x-diffRect.x, y-diffRect.y
+	if layout.minimap && dx == layout.codeW && dy >= layout.y && dy < layout.y+layout.h {
+		row := dy - layout.y
+		m.setPatchOffset(row * max(0, m.patchLineCount()-layout.h) / max(1, layout.h-1))
+	}
+	return nil
+}
+
+type bracketAction struct{ label, key string }
+
+func clickBracketAction(line string, col int, actions []bracketAction) (string, bool) {
+	plain := ansi.Strip(line)
+	for _, action := range actions {
+		before, _, ok := strings.Cut(plain, action.label)
+		start := lipgloss.Width(before)
+		if ok && col >= start && col < start+lipgloss.Width(action.label) {
+			return action.key, true
+		}
+	}
+	return "", false
+}
+
 func (m *app) mouseStage(inner rect, x, y, wheel int) tea.Cmd {
 	parts, s := m.stageRects(inner), &m.stage
+	if wheel == 0 && m.busy == "" {
+		topY := inner.y
+		if m.data.op.InProgress {
+			if y == topY {
+				open := "[o] " + m.openInLabel()
+				if key, ok := clickBracketAction(m.conflictBanner(inner.w), x-inner.x, []bracketAction{
+					{"[C] Continue", "C"}, {"[A] Abort", "A"}, {"[E] lazygit", "E"}, {open, "o"}, {"[o] Open In", "o"},
+				}); ok {
+					return m.key(syntheticKey(key))
+				}
+				return nil
+			}
+			topY++
+		}
+		if s.mode == stageStash && y == topY {
+			if key, ok := clickBracketAction(m.stashBar(inner.w), x-inner.x, []bracketAction{
+				{"[Space] Apply", "space"}, {"[g] Pop", "g"}, {"[d] Drop", "d"}, {"[Esc] Close", "esc"},
+			}); ok {
+				return m.key(syntheticKey(key))
+			}
+			return nil
+		}
+	}
 	switch {
 	case parts.graph.contains(x, y):
 		if wheel == 0 {
@@ -291,18 +401,29 @@ func (m *app) mouseStage(inner rect, x, y, wheel int) tea.Cmd {
 			if row-capacity >= len(summary) {
 				return nil
 			}
-			line := ansi.Strip(summary[row-capacity])
-			col := x - parts.files.x
-			for _, action := range []struct{ label, key string }{{"[c] Commit", "c"}, {"[s] Stash", "s"}} {
-				before, _, ok := strings.Cut(line, action.label)
-				start := lipgloss.Width(before)
-				if ok && col >= start && col < start+lipgloss.Width(action.label) {
-					return m.key(syntheticKey(action.key))
-				}
+			if key, ok := clickBracketAction(summary[row-capacity], x-parts.files.x, []bracketAction{
+				{"[c] Commit", "c"}, {"[s] Stash", "s"},
+			}); ok {
+				return m.key(syntheticKey(key))
 			}
 			return nil
 		}
 		if i, ok := m.mouseList(viewportFiles, s.fileCursor, len(s.fileRows()), capacity, row, wheel); ok {
+			rows := s.fileRows()
+			if wheel == 0 && m.busy == "" && s.mode == stageChanges && rows[i].header {
+				col := x - parts.files.x
+				if rows[i].staged && col >= parts.files.w-4 {
+					return m.fileAction("u", rows[i], model.FileChange{}, false)
+				}
+				if !rows[i].staged {
+					if col >= parts.files.w-3 {
+						return m.fileAction("D", rows[i], model.FileChange{}, false)
+					}
+					if col >= parts.files.w-7 {
+						return m.fileAction("a", rows[i], model.FileChange{}, false)
+					}
+				}
+			}
 			changed := i != s.fileCursor
 			s.fileCursor = i
 			if m.doubleClick(viewportFiles, i) {
@@ -317,12 +438,25 @@ func (m *app) mouseStage(inner rect, x, y, wheel int) tea.Cmd {
 			s.focus = stageDiff
 		}
 		if parts.metadata {
-			s.metadataOffset = clamp(s.metadataOffset+wheel, 0, max(0, len(metadataLines(s.detail))-parts.diff.h))
+			s.metadataOffset = clamp(s.metadataOffset+wheel, 0, max(0, len(m.styledMetadataLines(max(1, parts.diff.w)))-parts.diff.h))
 		} else {
 			return m.mouseDiff(parts.diff, x-parts.diff.x, y-parts.diff.y, wheel)
 		}
-	case wheel == 0 && parts.summary.contains(x, y) && x-inner.x < 18:
-		return m.stageKey("i")
+	case wheel == 0 && parts.summary.contains(x, y):
+		if s.b.sha != "" {
+			if key, ok := clickBracketAction(m.inspectorSummary(inner.w), x-inner.x, []bracketAction{
+				{"[X] Swap ↔", "X"}, {"[Esc] Clear", "esc"},
+			}); ok {
+				if key == "X" {
+					s.focus = stageGraph
+				}
+				return m.key(syntheticKey(key))
+			}
+			return nil
+		}
+		if x-inner.x < 18 {
+			return m.stageKey("i")
+		}
 	}
 	return nil
 }
@@ -416,6 +550,8 @@ func syntheticKey(k string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyCtrlR}
 	case "ctrl+s", "^s":
 		return tea.KeyMsg{Type: tea.KeyCtrlS}
+	case "ctrl+p", "^p":
+		return tea.KeyMsg{Type: tea.KeyCtrlP}
 	case "space":
 		return tea.KeyMsg{Type: tea.KeySpace}
 	case "down":
@@ -576,6 +712,8 @@ func (m *app) mouseModalHint(hint string, col int) tea.Cmd {
 			switch key {
 			case "Enter/^S":
 				return m.dialogKey(syntheticKey("ctrl+s"))
+			case "^P":
+				return m.dialogKey(syntheticKey("ctrl+p"))
 			case "Enter", "Esc", "Ctrl+S", "Space", "y", "d", "r", "a", ".", "c", "D":
 				return m.dialogKey(syntheticKey(key))
 			}

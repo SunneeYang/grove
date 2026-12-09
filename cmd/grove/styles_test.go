@@ -133,7 +133,7 @@ func TestSelectedRowsAndDiffBarKeepBackground(t *testing.T) {
 			}
 		}
 	}
-	for _, kind := range []string{"section", "remote", "changes", "commits", "branch", "tag", "stash", "more-tags"} {
+	for _, kind := range []string{"section", "remote", "branch-dir", "changes", "commits", "branch", "tag", "stash", "more-tags"} {
 		t.Run(kind, func(t *testing.T) {
 			m.focus = paneRefs
 			row := []refRow{{kind: kind, name: "Sample with spaces", count: 3, branch: model.BranchInfo{IsCurrent: true, Ahead: 2, Behind: 1}}}
