@@ -708,11 +708,11 @@ func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read fun
 			}
 			if stage != nil {
 				MiniAction(p, symbol, tip, false, func() { stage(dir) }).Disabled(blocked).
-					Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), ui.Animate(hoverRevealTransition))
+					Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), miniActionTransition())
 			}
 			if !entry.staged && act.RequestDiscardFolder != nil {
 				MiniAction(p, "", "Discard folder "+dir, true, func() { act.RequestDiscardFolder(dir) }, vecClose).Disabled(blocked).
-					Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), ui.Animate(hoverRevealTransition))
+					Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), miniActionTransition())
 			}
 			selectionRail(3, func() s.Color {
 				if selected() && active() {
@@ -890,15 +890,15 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 				}
 				if f.Staged && act.UnstageFile != nil {
 					MiniAction(p, "−", "Unstage "+f.Path, false, func() { act.UnstageFile(f.Path) }).
-						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), ui.Animate(hoverRevealTransition))
+						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), miniActionTransition())
 				}
 				if !f.Staged && act.StageFile != nil {
 					MiniAction(p, "+", "Stage "+f.Path, false, func() { act.StageFile(f.Path) }).
-						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), ui.Animate(hoverRevealTransition))
+						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), miniActionTransition())
 				}
 				if !f.Staged && act.RequestDiscard != nil {
 					MiniAction(p, "", "Discard "+f.Path, true, func() { act.RequestDiscard(f.Path) }, vecClose).
-						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), ui.Animate(hoverRevealTransition))
+						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), miniActionTransition())
 				}
 			}
 		})

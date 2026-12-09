@@ -410,7 +410,7 @@ func sidebarGroupRow(palette func() theme.Palette, read func() *ViewModel, group
 						return 1
 					}
 					return 0
-				}), s.FocusVisible(s.Opacity(1)), ui.Animate(hoverRevealTransition))
+				}), s.FocusVisible(s.Opacity(1)), miniActionTransition())
 			})
 		})
 		if act.ReorderGroup != nil {
@@ -422,7 +422,7 @@ func sidebarGroupRow(palette func() theme.Palette, read func() *ViewModel, group
 					}
 					return 0
 				}),
-				ui.Animate(hoverRevealTransition),
+				miniActionTransition(),
 			).Draw(func(painter *ui.Painter, r ui.Rect) {
 				col := palette().TextMuted.Alpha(0.65)
 				midY := r.Y + r.H/2
@@ -835,7 +835,7 @@ func sidebarWorktreeRow(palette func() theme.Palette, read func() *ViewModel, re
 						s.Opacity(show),
 						s.Hover(s.Opacity(1)),
 						s.FocusVisible(s.Opacity(1)),
-						ui.Animate(hoverRevealTransition),
+						miniActionTransition(),
 					)
 				})
 			}

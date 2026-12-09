@@ -3,7 +3,6 @@ package views
 import (
 	"maps"
 	"strings"
-	"time"
 
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/config"
@@ -69,11 +68,6 @@ func clampSplit(value, lower, upper float32) float32 {
 }
 
 var paneStyle = []s.Attr{s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.MinHeight(0)}
-
-var hoverRevealTransition = &ui.Transition{
-	Animation: ui.Animation{Duration: 110 * time.Millisecond, Ease: ui.EaseOut},
-	Opacity:   true,
-}
 
 func paneActive(fns ...func() bool) bool {
 	if len(fns) > 0 && fns[0] != nil {
