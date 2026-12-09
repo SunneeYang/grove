@@ -209,16 +209,8 @@ func isMissingValue(ctx context.Context, err error) bool {
 }
 
 func (s *Service) commonDir(ctx context.Context, repoPath string) (string, error) {
-	if repoPath != "" {
-		gitPath := filepath.Join(repoPath, ".git")
-		if info, err := os.Stat(gitPath); err == nil && info.IsDir() {
-			if _, err := os.Stat(filepath.Join(gitPath, "commondir")); errors.Is(err, os.ErrNotExist) {
-				if abs, err := filepath.Abs(gitPath); err == nil {
-					return abs, nil
-				}
-				return gitPath, nil
-			}
-		}
+	if common, ok := gitexec.ResolveCommonDir(repoPath); ok {
+		return common, nil
 	}
 	dir, err := s.runner.Run(ctx, repoPath, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {

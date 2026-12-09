@@ -752,13 +752,10 @@ func (s *Service) integrate(ctx context.Context, repoPath string, result model.B
 	if err != nil || before == "" {
 		return result, err
 	}
-	after, headErr := s.readCommit(ctx, repoPath, "HEAD")
-	if headErr == nil && after != before {
-		targetHash, targetErr := s.readCommit(ctx, repoPath, target)
-		if targetErr == nil && after == targetHash {
-			_, ancestorErr := s.runner.Run(ctx, repoPath, "merge-base", "--is-ancestor", before, after)
-			result.FastForward = ancestorErr == nil
-		}
+	lines, revErr := s.runner.RunLines(ctx, repoPath, "rev-parse", "--revs-only", "--end-of-options", "HEAD^{commit}", target+"^{commit}")
+	if revErr == nil && len(lines) == 2 && lines[0] != before && lines[0] == lines[1] {
+		_, ancestorErr := s.runner.Run(ctx, repoPath, "merge-base", "--is-ancestor", before, lines[0])
+		result.FastForward = ancestorErr == nil
 	}
 	return result, nil
 }

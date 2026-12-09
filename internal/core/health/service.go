@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -187,12 +188,13 @@ func (s *Service) CheckRepo(ctx context.Context, repoPath string) (report model.
 }
 
 func (s *Service) CheckAll(ctx context.Context, repoPaths []string) ([]model.HealthReport, error) {
+	bgCtx := gitexec.WithBackground(ctx)
 	reports := make([]model.HealthReport, len(repoPaths))
 	var group errgroup.Group
 	group.SetLimit(max(1, s.cfg.ScanConcurrency))
 	for i, repoPath := range repoPaths {
 		group.Go(func() error {
-			reports[i], _ = s.CheckRepo(ctx, repoPath)
+			reports[i], _ = s.CheckRepo(bgCtx, repoPath)
 			return ctx.Err()
 		})
 	}
@@ -221,53 +223,98 @@ func (s *Service) RunMaintenance(ctx context.Context, repoPath string, opts mode
 		return result, err
 	}
 
-	record := func(action, output string, err error) {
+	makeStep := func(action, output string, stepErr error) model.MaintenanceStepResult {
 		step := model.MaintenanceStepResult{Action: action, Output: output}
-		if err != nil {
-			step.Error = err.Error()
+		if stepErr != nil {
+			step.Error = stepErr.Error()
 		}
-		result.Steps = append(result.Steps, step)
+		return step
 	}
-	runGit := func(args ...string) {
+	record := func(action, output string, stepErr error) {
+		result.Steps = append(result.Steps, makeStep(action, output, stepErr))
+	}
+	execGitStep := func(args ...string) model.MaintenanceStepResult {
 		action := "git " + strings.Join(args, " ")
 		if opts.DryRun {
-			record(action, "Dry run", nil)
-			return
+			return makeStep(action, "Dry run", nil)
 		}
-		output, err := s.runner.Run(ctx, repoPath, args...)
-		record(action, output, err)
+		output, stepErr := s.runner.Run(ctx, repoPath, args...)
+		return makeStep(action, output, stepErr)
+	}
+	runGit := func(args ...string) {
+		result.Steps = append(result.Steps, execGitStep(args...))
+	}
+
+	// Start read-only fileCount early so it overlaps with prune/ref cleanup/pack-refs.
+	var (
+		fileCount     int
+		fileCountErr  error
+		fileCountDone chan struct{}
+	)
+	if opts.EnablePerfConfig {
+		fileCountDone = make(chan struct{})
+		go func() {
+			defer close(fileCountDone)
+			fileCount, fileCountErr = s.fileCount(ctx, repoPath)
+		}()
 	}
 
 	if opts.PruneLFS {
 		if opts.DryRun {
 			record("git lfs prune", "Dry run", nil)
 		} else {
-			output, err := s.runner.RunLFS(ctx, repoPath, "prune")
-			record("git lfs prune", output, err)
+			output, stepErr := s.runner.RunLFS(ctx, repoPath, "prune")
+			record("git lfs prune", output, stepErr)
 		}
 	}
 	if opts.PruneWorktrees {
 		runGit("worktree", "prune")
 	}
 	if opts.CleanAgentRefs {
-		refs, output, err := s.cleanAgentRefs(ctx, repoPath, commonDir, opts.DryRun)
+		refs, output, stepErr := s.cleanAgentRefs(ctx, repoPath, commonDir, opts.DryRun)
 		result.DeletedRefs = refs
-		record("git update-ref --stdin", output, err)
+		record("git update-ref --stdin", output, stepErr)
 	}
 	if opts.PackRefs {
 		runGit("pack-refs", "--all")
-		runGit("commit-graph", "write", "--reachable", "--changed-paths")
+	}
+
+	// commit-graph writes objects/info/commit-graph while EnablePerfConfig writes
+	// git config; both can overlap after pack-refs and join before GC.
+	var (
+		commitGraphStep model.MaintenanceStepResult
+		perfSteps       []model.MaintenanceStepResult
+		overlap         sync.WaitGroup
+	)
+	if opts.PackRefs {
+		overlap.Add(1)
+		go func() {
+			defer overlap.Done()
+			commitGraphStep = execGitStep("commit-graph", "write", "--reachable", "--changed-paths")
+		}()
 	}
 	if opts.EnablePerfConfig {
-		count, err := s.fileCount(ctx, repoPath)
-		if err != nil {
-			record("git ls-files --cached --deduplicate -z", "", err)
-		} else {
-			for _, key := range s.perfConfigKeys(count) {
-				runGit("config", "--worktree", "--replace-all", key, "true")
+		overlap.Add(1)
+		go func() {
+			defer overlap.Done()
+			<-fileCountDone
+			if fileCountErr != nil {
+				perfSteps = append(perfSteps, makeStep("git ls-files --cached --deduplicate -z", "", fileCountErr))
+				return
 			}
-		}
+			for _, key := range s.perfConfigKeys(fileCount) {
+				perfSteps = append(perfSteps, execGitStep("config", "--worktree", "--replace-all", key, "true"))
+			}
+		}()
 	}
+	overlap.Wait()
+	if opts.PackRefs {
+		result.Steps = append(result.Steps, commitGraphStep)
+	}
+	if opts.EnablePerfConfig {
+		result.Steps = append(result.Steps, perfSteps...)
+	}
+
 	if opts.FullGC {
 		runGit("gc", "--prune=now")
 	} else if opts.GC {
@@ -339,11 +386,15 @@ func (s *Service) cleanableRefs(ctx context.Context, repoPath, commonDir string)
 		refDir := commonDir
 		if strings.HasPrefix(ref, "refs/bisect/") || strings.HasPrefix(ref, "refs/rewritten/") || strings.HasPrefix(ref, "refs/worktree/") {
 			if worktreeDir == "" {
-				output, err := s.runner.Run(ctx, repoPath, "rev-parse", "--absolute-git-dir")
-				if err != nil {
-					return nil, err
+				if resolved, ok := gitexec.ResolveGitDir(repoPath); ok {
+					worktreeDir = resolved
+				} else {
+					output, err := s.runner.Run(ctx, repoPath, "rev-parse", "--absolute-git-dir")
+					if err != nil {
+						return nil, err
+					}
+					worktreeDir = strings.TrimSuffix(output, "\n")
 				}
-				worktreeDir = strings.TrimSuffix(output, "\n")
 			}
 			refDir = worktreeDir
 		}
@@ -402,6 +453,9 @@ func (s *Service) commonDir(ctx context.Context, repoPath string) (string, error
 	if repoPath == "" {
 		return "", errors.New("repository path is empty")
 	}
+	if common, ok := gitexec.ResolveCommonDir(repoPath); ok {
+		return common, nil
+	}
 	output, err := s.runner.Run(ctx, repoPath, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	return strings.TrimSuffix(output, "\n"), err
 }
@@ -455,6 +509,10 @@ func (s *Service) perfConfigKeys(fileCount int) []string {
 }
 
 func directoryBytes(ctx context.Context, path string) (int64, error) {
+	return directoryBytesDepth(ctx, path, 0)
+}
+
+func directoryBytesDepth(ctx context.Context, path string, depth int) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -486,6 +544,16 @@ func directoryBytes(ctx context.Context, path string) (int64, error) {
 		}
 	}
 	if len(subdirs) == 0 {
+		return size, nil
+	}
+	if len(subdirs) <= 2 && depth < 2 {
+		for _, subdir := range subdirs {
+			nested, err := directoryBytesDepth(ctx, subdir, depth+1)
+			if err != nil {
+				return 0, err
+			}
+			size += nested
+		}
 		return size, nil
 	}
 	if len(subdirs) == 1 {

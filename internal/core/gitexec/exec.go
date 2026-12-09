@@ -3,6 +3,7 @@ package gitexec
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -76,14 +78,176 @@ func (e *GitError) Unwrap() error {
 	return e.cause
 }
 
+type backgroundCtxKey struct{}
+
+// WithBackground marks ctx as a background Git operation whose concurrency is
+// capped below Runner's total limit so foreground work does not starve.
+func WithBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.WithValue(context.Background(), backgroundCtxKey{}, true)
+	}
+	if IsBackground(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, backgroundCtxKey{}, true)
+}
+
+// IsBackground reports whether ctx was tagged by WithBackground.
+func IsBackground(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	bg, _ := ctx.Value(backgroundCtxKey{}).(bool)
+	return bg
+}
+
+type semWaiter struct {
+	ready   chan struct{}
+	granted bool
+}
+
+type prioritySem struct {
+	mu       sync.Mutex
+	maxTotal int
+	maxBG    int
+	inFlight int
+	fgWait   []*semWaiter
+	bgWait   []*semWaiter
+}
+
+func newPrioritySem(maxConcurrent int) *prioritySem {
+	maxTotal := max(1, maxConcurrent)
+	maxBG := max(1, maxTotal-max(2, maxTotal/3))
+	return &prioritySem{
+		maxTotal: maxTotal,
+		maxBG:    maxBG,
+	}
+}
+
+func (s *prioritySem) acquire(ctx context.Context, bg bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if !bg {
+		if s.inFlight < s.maxTotal && len(s.fgWait) == 0 {
+			s.inFlight++
+			s.mu.Unlock()
+			return nil
+		}
+	} else {
+		if s.inFlight < s.maxBG && len(s.fgWait) == 0 && len(s.bgWait) == 0 {
+			s.inFlight++
+			s.mu.Unlock()
+			return nil
+		}
+	}
+	w := &semWaiter{ready: make(chan struct{})}
+	if bg {
+		s.bgWait = append(s.bgWait, w)
+	} else {
+		s.fgWait = append(s.fgWait, w)
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-w.ready:
+		if err := ctx.Err(); err != nil {
+			s.release()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		if w.granted {
+			s.releaseLocked()
+			s.mu.Unlock()
+			return ctx.Err()
+		}
+		if bg {
+			s.bgWait = removeSemWaiter(s.bgWait, w)
+		} else {
+			s.fgWait = removeSemWaiter(s.fgWait, w)
+		}
+		s.wakeLocked()
+		s.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (s *prioritySem) release() {
+	s.mu.Lock()
+	s.releaseLocked()
+	s.mu.Unlock()
+}
+
+func (s *prioritySem) releaseLocked() {
+	s.inFlight--
+	s.wakeLocked()
+}
+
+func (s *prioritySem) wakeLocked() {
+	for s.inFlight < s.maxTotal && len(s.fgWait) > 0 {
+		w := s.fgWait[0]
+		s.fgWait[0] = nil
+		s.fgWait = s.fgWait[1:]
+		if len(s.fgWait) == 0 {
+			s.fgWait = nil
+		}
+		w.granted = true
+		s.inFlight++
+		close(w.ready)
+	}
+	if len(s.fgWait) > 0 {
+		return
+	}
+	for s.inFlight < s.maxBG && len(s.bgWait) > 0 {
+		w := s.bgWait[0]
+		s.bgWait[0] = nil
+		s.bgWait = s.bgWait[1:]
+		if len(s.bgWait) == 0 {
+			s.bgWait = nil
+		}
+		w.granted = true
+		s.inFlight++
+		close(w.ready)
+	}
+}
+
+func removeSemWaiter(queue []*semWaiter, target *semWaiter) []*semWaiter {
+	for i, w := range queue {
+		if w == target {
+			copy(queue[i:], queue[i+1:])
+			queue[len(queue)-1] = nil
+			queue = queue[:len(queue)-1]
+			break
+		}
+	}
+	if len(queue) == 0 {
+		return nil
+	}
+	return queue
+}
+
 // Runner limits the total number of Git and Git LFS commands in flight.
 // Create one with NewRunner and share it across services that need the same limit.
 type Runner struct {
-	slots chan struct{}
+	sem     *prioritySem
+	catfile *catFilePool
 }
 
 func NewRunner(maxConcurrent int) *Runner {
-	return &Runner{slots: make(chan struct{}, max(1, maxConcurrent))}
+	return &Runner{
+		sem:     newPrioritySem(maxConcurrent),
+		catfile: newCatFilePool(),
+	}
+}
+
+// Close shuts down any pooled persistent Git helper processes.
+func (r *Runner) Close() {
+	if r != nil && r.catfile != nil {
+		r.catfile.closeAll()
+	}
 }
 
 // Run returns stdout verbatim. Callers can set a deadline on ctx.
@@ -122,8 +286,12 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
+func (r *Runner) RunBytesWithStdin(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, error) {
+	return r.run(ctx, dir, "git", stdin, 0, nil, args)
+}
+
 func (r *Runner) RunWithStdin(ctx context.Context, dir string, stdin []byte, args ...string) (string, error) {
-	output, err := r.run(ctx, dir, "git", stdin, 0, nil, args)
+	output, err := r.RunBytesWithStdin(ctx, dir, stdin, args...)
 	return string(output), err
 }
 
@@ -149,12 +317,10 @@ func (r *Runner) HasLFS() bool {
 }
 
 func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, maxBytes int64, dst io.Writer, args []string) ([]byte, error) {
-	select {
-	case r.slots <- struct{}{}:
-		defer func() { <-r.slots }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if err := r.sem.acquire(ctx, IsBackground(ctx)); err != nil {
+		return nil, err
 	}
+	defer r.sem.release()
 
 	paths := resolvedPaths()
 	var path string
@@ -172,22 +338,7 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = dir
-	env := cmd.Environ()
-	replaced := false
-	for i, entry := range env {
-		if strings.HasPrefix(entry, "PATH=") {
-			env[i] = "PATH=" + paths.searchPath
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		env = append(env, "PATH="+paths.searchPath)
-	}
-	if dir != "" {
-		env = slices.DeleteFunc(env, isLocalGitEnv)
-	}
-	cmd.Env = env
+	buildGitEnv(cmd, dir, paths.searchPath)
 	// Git subprocesses can keep the output pipes open after the parent exits.
 	cmd.WaitDelay = time.Second
 	if len(stdin) > 0 {
@@ -249,6 +400,112 @@ func augmentedPath(path string) string {
 		}
 	}
 	return strings.Join(dirs, string(os.PathListSeparator))
+}
+
+func buildGitEnv(cmd *exec.Cmd, dir, searchPath string) {
+	env := cmd.Environ()
+	replaced := false
+	for i, entry := range env {
+		if strings.HasPrefix(entry, "PATH=") {
+			env[i] = "PATH=" + searchPath
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		env = append(env, "PATH="+searchPath)
+	}
+	if dir != "" {
+		env = slices.DeleteFunc(env, isLocalGitEnv)
+	}
+	cmd.Env = env
+}
+
+// ResolveGitDir resolves the absolute Git directory for a standard repo or
+// linked worktree without spawning Git. Returns ("", false) when fallback to
+// git rev-parse is needed.
+func ResolveGitDir(repoPath string) (string, bool) {
+	if repoPath == "" {
+		return "", false
+	}
+	dotGit := filepath.Join(repoPath, ".git")
+	info, err := os.Stat(dotGit)
+	if err != nil {
+		return "", false
+	}
+	var gitDir string
+	switch {
+	case info.IsDir():
+		gitDir = dotGit
+	case info.Mode().IsRegular():
+		data, err := os.ReadFile(dotGit)
+		if err != nil {
+			return "", false
+		}
+		line, _, _ := strings.Cut(string(data), "\n")
+		line = strings.TrimSuffix(line, "\r")
+		target, ok := strings.CutPrefix(line, "gitdir:")
+		if !ok {
+			return "", false
+		}
+		target = strings.TrimSpace(target)
+		if target == "" {
+			return "", false
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(repoPath, target)
+		}
+		target = filepath.Clean(target)
+		st, err := os.Stat(target)
+		if err != nil || !st.IsDir() {
+			return "", false
+		}
+		gitDir = target
+	default:
+		return "", false
+	}
+	if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil {
+		return "", false
+	}
+	abs, err := filepath.Abs(gitDir)
+	if err != nil {
+		return gitDir, true
+	}
+	return abs, true
+}
+
+// ResolveCommonDir resolves the absolute Git common directory for a standard
+// repo or linked worktree without spawning Git. Returns ("", false) when
+// fallback to git rev-parse is needed.
+func ResolveCommonDir(repoPath string) (string, bool) {
+	gitDir, ok := ResolveGitDir(repoPath)
+	if !ok {
+		return "", false
+	}
+	data, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if errors.Is(err, os.ErrNotExist) {
+		return gitDir, true
+	}
+	if err != nil {
+		return "", false
+	}
+	target := strings.TrimRight(string(data), "\r\n")
+	if target == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(gitDir, target)
+	}
+	target = filepath.Clean(target)
+	st, err := os.Stat(target)
+	if err != nil || !st.IsDir() {
+		return "", false
+	}
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		return target, true
+	}
+	return abs, true
 }
 
 // Match git rev-parse --local-env-vars so an inherited Git context cannot

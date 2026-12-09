@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"grove/internal/config"
@@ -85,44 +86,73 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 		headIndex = len(args)
 		args = append(args, "HEAD")
 	}
+	skip := max(0, query.Skip)
 	search := query.Search
-	var matches []model.CommitItem
 	if hex := strings.TrimSpace(search); isSHAQuery(hex) {
 		search = hex
-		var err error
-		matches, err = s.findCommitsBySHA(ctx, repoPath, strings.ToLower(hex), logArgs, paths)
+		args = append(args, "--grep="+search)
+		maxCount := limit + min(skip, math.MaxInt-limit)
+		grepArgs := slices.Concat(args, []string{"--max-count=" + strconv.Itoa(maxCount)}, paths)
+
+		grepCtx, cancelGrep := context.WithCancel(ctx)
+		defer cancelGrep()
+
+		var (
+			grepRaw []byte
+			grepErr error
+			grepWG  sync.WaitGroup
+		)
+		grepWG.Add(1)
+		go func() {
+			defer grepWG.Done()
+			grepRaw, grepErr = s.runLog(grepCtx, repoPath, grepArgs, query.Ref, query.AllBranches, headIndex)
+		}()
+
+		matches, shaErr := s.findCommitsBySHA(ctx, repoPath, strings.ToLower(hex), logArgs, paths)
+		if shaErr != nil {
+			cancelGrep()
+			grepWG.Wait()
+			return nil, shaErr
+		}
+		if skip <= len(matches) && len(matches)-skip >= limit {
+			cancelGrep()
+			grepWG.Wait()
+			items := matches[skip : skip+limit]
+			BuildGraph(items, "")
+			return items, nil
+		}
+
+		grepWG.Wait()
+		if grepErr != nil {
+			return nil, grepErr
+		}
+		items, err := parseCommits(grepRaw, false)
 		if err != nil {
 			return nil, err
 		}
+		if len(matches) > 0 {
+			seen := make(map[string]bool, len(matches))
+			for _, item := range matches {
+				seen[item.Hash] = true
+			}
+			for _, item := range items {
+				if !seen[item.Hash] {
+					matches = append(matches, item)
+				}
+			}
+			items = matches
+		}
+		start := min(skip, len(items))
+		items = items[start : start+min(limit, len(items)-start)]
+		BuildGraph(items, "")
+		return items, nil
 	}
 	if search != "" {
 		args = append(args, "--grep="+search)
 	}
-	skip := max(0, query.Skip)
-	if skip <= len(matches) && len(matches)-skip >= limit {
-		items := matches[skip : skip+limit]
-		BuildGraph(items, "")
-		return items, nil
-	}
-	if len(matches) == 0 {
-		args = append(args, "--skip="+strconv.Itoa(skip), "--max-count="+strconv.Itoa(limit))
-	} else {
-		// Page the merged results after removing duplicates from the message matches.
-		args = append(args, "--max-count="+strconv.Itoa(limit+min(skip, math.MaxInt-limit)))
-	}
+	args = append(args, "--skip="+strconv.Itoa(skip), "--max-count="+strconv.Itoa(limit))
 	args = append(args, paths...)
-	raw, err := s.runner.RunBytes(ctx, repoPath, args...)
-	if err != nil && query.Ref == "" {
-		_, headErr := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--quiet", "HEAD")
-		var gitErr *gitexec.GitError
-		if errors.As(headErr, &gitErr) && gitErr.ExitCode == 1 {
-			if query.AllBranches {
-				raw, err = s.runner.RunBytes(ctx, repoPath, slices.Delete(args, headIndex, headIndex+1)...)
-			} else {
-				raw, err = nil, nil
-			}
-		}
-	}
+	raw, err := s.runLog(ctx, repoPath, args, query.Ref, query.AllBranches, headIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -130,21 +160,24 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 	if err != nil {
 		return nil, err
 	}
-	if len(matches) > 0 {
-		seen := make(map[string]bool, len(matches))
-		for _, item := range matches {
-			seen[item.Hash] = true
-		}
-		for _, item := range items {
-			if !seen[item.Hash] {
-				matches = append(matches, item)
-			}
-		}
-		start := min(skip, len(matches))
-		items = matches[start : start+min(limit, len(matches)-start)]
-	}
 	BuildGraph(items, "")
 	return items, nil
+}
+
+func (s *Service) runLog(ctx context.Context, repoPath string, args []string, queryRef string, allBranches bool, headIndex int) ([]byte, error) {
+	raw, err := s.runner.RunBytes(ctx, repoPath, args...)
+	if err != nil && queryRef == "" && ctx.Err() == nil {
+		_, headErr := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--quiet", "HEAD")
+		var gitErr *gitexec.GitError
+		if errors.As(headErr, &gitErr) && gitErr.ExitCode == 1 {
+			if allBranches {
+				raw, err = s.runner.RunBytes(ctx, repoPath, slices.Delete(slices.Clone(args), headIndex, headIndex+1)...)
+			} else {
+				raw, err = nil, nil
+			}
+		}
+	}
+	return raw, err
 }
 
 func isSHAQuery(query string) bool {
@@ -167,17 +200,17 @@ func (s *Service) findCommitsBySHA(ctx context.Context, repoPath, hex string, lo
 			commits = []string{oid}
 		}
 	} else {
-		oids, err := s.runner.Run(ctx, repoPath, "rev-parse", "--disambiguate="+hex)
-		if err != nil || oids == "" {
+		oids, err := s.runner.RunLines(ctx, repoPath, "rev-parse", "--disambiguate="+hex)
+		if err != nil || len(oids) == 0 {
 			return nil, err
 		}
-		types, err := s.runner.RunWithStdin(ctx, repoPath, []byte(oids), "cat-file", "--batch-check=%(objectname) %(objecttype)")
+		metas, err := s.runner.CatFileBatchCheck(ctx, repoPath, oids)
 		if err != nil {
 			return nil, err
 		}
-		for line := range strings.SplitSeq(types, "\n") {
-			if oid, ok := strings.CutSuffix(line, " commit"); ok {
-				commits = append(commits, oid)
+		for _, meta := range metas {
+			if !meta.Missing && meta.Type == "commit" {
+				commits = append(commits, meta.OID)
 			}
 		}
 	}

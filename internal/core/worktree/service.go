@@ -282,9 +282,6 @@ func (s *Service) Create(ctx context.Context, repoPath string, opts CreateOption
 	if strings.TrimSpace(opts.Branch) == "" || strings.HasPrefix(opts.Branch, "-") {
 		return info, fmt.Errorf("invalid branch name %q", opts.Branch)
 	}
-	if _, err := s.runner.Run(ctx, repoPath, "check-ref-format", "refs/heads/"+opts.Branch); err != nil {
-		return info, fmt.Errorf("invalid branch name %q: %w", opts.Branch, err)
-	}
 	repoPath, err := filepath.Abs(repoPath)
 	if err != nil {
 		return info, err
@@ -309,10 +306,45 @@ func (s *Service) Create(ctx context.Context, repoPath string, opts CreateOption
 		return info, err
 	}
 
-	baseRef, baseSHA, err := s.defaultBranch(ctx, repoPath)
-	if err != nil {
-		return info, err
+	var (
+		checkErr  error
+		baseRef   string
+		baseSHA   string
+		baseErr   error
+		verifyErr error
+	)
+	preflight, pctx := errgroup.WithContext(ctx)
+	preflight.Go(func() error {
+		if _, err := s.runner.Run(pctx, repoPath, "check-ref-format", "refs/heads/"+opts.Branch); err != nil {
+			checkErr = fmt.Errorf("invalid branch name %q: %w", opts.Branch, err)
+			return checkErr
+		}
+		return nil
+	})
+	preflight.Go(func() error {
+		var err error
+		baseRef, baseSHA, err = s.defaultBranch(pctx, repoPath)
+		baseErr = err
+		return err
+	})
+	if !opts.NewBranch {
+		preflight.Go(func() error {
+			if _, err := s.runner.Run(pctx, repoPath, "show-ref", "--verify", "--quiet", "refs/heads/"+opts.Branch); err != nil {
+				verifyErr = fmt.Errorf("verify local branch %q: %w", opts.Branch, err)
+				return verifyErr
+			}
+			return nil
+		})
 	}
+	if groupErr := preflight.Wait(); groupErr != nil {
+		for _, e := range []error{checkErr, baseErr, verifyErr} {
+			if e != nil && (!errors.Is(e, context.Canceled) || ctx.Err() != nil) {
+				return info, e
+			}
+		}
+		return info, groupErr
+	}
+
 	args := []string{"worktree", "add"}
 	if opts.NewBranch {
 		args = append(args, "-b", opts.Branch, "--", target)
@@ -322,9 +354,6 @@ func (s *Service) Create(ctx context.Context, repoPath string, opts CreateOption
 			args = append(args, baseRef)
 		}
 	} else {
-		if _, err := s.runner.Run(ctx, repoPath, "show-ref", "--verify", "--quiet", "refs/heads/"+opts.Branch); err != nil {
-			return info, fmt.Errorf("verify local branch %q: %w", opts.Branch, err)
-		}
 		args = append(args, "--", target, opts.Branch)
 	}
 	if _, err := s.runner.Run(ctx, repoPath, args...); err != nil {
@@ -381,23 +410,41 @@ func (s *Service) SafeRemove(ctx context.Context, repoPath, worktreePath string,
 			if _, err := os.Lstat(info.Path); !errors.Is(err, fs.ErrNotExist) {
 				return fmt.Errorf("cannot safely remove prunable worktree at %q", info.Path)
 			}
-		} else {
-			dirty, err := s.isDirty(ctx, info.Path)
-			if err != nil {
-				return err
-			}
-			if dirty {
-				return ErrWorktreeDirty
-			}
 		}
-		if opts.DeleteBranch && opts.DeleteOnlyIfMerged && info.Branch != "" && !info.IsDetached {
-			_, baseSHA, err := s.defaultBranch(ctx, repoPath)
-			if err != nil {
-				return err
+		checkDirty := !opts.Force && !info.IsPrunable
+		checkMerged := opts.DeleteBranch && opts.DeleteOnlyIfMerged && info.Branch != "" && !info.IsDetached
+		if checkDirty || checkMerged {
+			var dirtyErr error
+			preflight, pctx := errgroup.WithContext(ctx)
+			if checkDirty {
+				preflight.Go(func() error {
+					dirty, err := s.isDirty(pctx, info.Path)
+					if err != nil {
+						dirtyErr = err
+						return err
+					}
+					if dirty {
+						dirtyErr = ErrWorktreeDirty
+						return ErrWorktreeDirty
+					}
+					return nil
+				})
 			}
-			info.IsMerged, err = s.isMerged(ctx, repoPath, info.HeadSHA, baseSHA)
-			if err != nil {
-				return err
+			if checkMerged {
+				preflight.Go(func() error {
+					_, baseSHA, err := s.defaultBranch(pctx, repoPath)
+					if err != nil {
+						return err
+					}
+					info.IsMerged, err = s.isMerged(pctx, repoPath, info.HeadSHA, baseSHA)
+					return err
+				})
+			}
+			if groupErr := preflight.Wait(); groupErr != nil {
+				if dirtyErr != nil && (!errors.Is(dirtyErr, context.Canceled) || ctx.Err() != nil) {
+					return dirtyErr
+				}
+				return groupErr
 			}
 		}
 		defer func() {

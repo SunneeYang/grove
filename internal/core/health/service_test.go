@@ -1,6 +1,7 @@
 package health
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"grove/internal/config"
 	"grove/internal/core/eventbus"
@@ -385,4 +387,79 @@ func actions(result model.MaintenanceResult) []string {
 		names = append(names, step.Action)
 	}
 	return names
+}
+
+func TestDirectoryBytesNestedLFSTree(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	const xxCount, yyCount, filesPerLeaf, fileSize = 8, 4, 3, 64
+	payload := make([]byte, fileSize)
+	if err := os.MkdirAll(filepath.Join(root, "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for xx := range xxCount {
+		for yy := range yyCount {
+			dir := filepath.Join(root, "objects", fmt.Sprintf("%02x", xx), fmt.Sprintf("%02x", yy))
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for f := range filesPerLeaf {
+				if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("obj-%d", f)), payload, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	want := int64(xxCount * yyCount * filesPerLeaf * fileSize)
+	gotPar, err := directoryBytes(t.Context(), root)
+	if err != nil || gotPar != want {
+		t.Fatalf("directoryBytes = %d, %v; want %d", gotPar, err, want)
+	}
+	gotSeq, err := directoryBytesSeq(t.Context(), root)
+	if err != nil || gotSeq != want {
+		t.Fatalf("directoryBytesSeq = %d, %v; want %d", gotSeq, err, want)
+	}
+}
+
+func BenchmarkDirectoryBytesNestedLFS(b *testing.B) {
+	root := b.TempDir()
+	const xxCount, yyCount, filesPerLeaf, fileSize = 64, 8, 4, 32
+	payload := make([]byte, fileSize)
+	if err := os.MkdirAll(filepath.Join(root, "tmp"), 0o755); err != nil {
+		b.Fatal(err)
+	}
+	for xx := range xxCount {
+		for yy := range yyCount {
+			dir := filepath.Join(root, "objects", fmt.Sprintf("%02x", xx), fmt.Sprintf("%02x", yy))
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				b.Fatal(err)
+			}
+			for f := range filesPerLeaf {
+				if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("obj-%d", f)), payload, 0o600); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	}
+	want := int64(xxCount * yyCount * filesPerLeaf * fileSize)
+
+	b.Run("Parallel", func(b *testing.B) {
+		for b.Loop() {
+			got, err := directoryBytes(b.Context(), root)
+			if err != nil || got != want {
+				b.Fatalf("directoryBytes = %d, %v; want %d", got, err, want)
+			}
+		}
+		b.ReportMetric(float64(b.Elapsed())/float64(time.Millisecond)/float64(b.N), "ms/op")
+	})
+
+	b.Run("Sequential", func(b *testing.B) {
+		for b.Loop() {
+			got, err := directoryBytesSeq(b.Context(), root)
+			if err != nil || got != want {
+				b.Fatalf("directoryBytesSeq = %d, %v; want %d", got, err, want)
+			}
+		}
+		b.ReportMetric(float64(b.Elapsed())/float64(time.Millisecond)/float64(b.N), "ms/op")
+	})
 }

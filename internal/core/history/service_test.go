@@ -436,6 +436,7 @@ func testRepo(t *testing.T, cfg *config.Config) (string, func(...string) string,
 	t.Helper()
 	repo := t.TempDir()
 	runner := gitexec.NewRunner(2)
+	t.Cleanup(runner.Close)
 	git := func(args ...string) string {
 		t.Helper()
 		out, err := runner.Run(t.Context(), repo, args...)
