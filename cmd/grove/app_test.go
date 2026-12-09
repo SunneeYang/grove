@@ -2,19 +2,25 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
+	"grove/internal/config"
 	"grove/internal/core/branch"
 	"grove/internal/core/diff"
 	"grove/internal/core/model"
+	"grove/internal/core/stash"
+	"grove/internal/core/workspace"
 	"grove/internal/core/worktree"
 )
 
@@ -612,5 +618,406 @@ func TestTUILazygitAlignedDefaults(t *testing.T) {
 	keys(t, m, "esc", "ctrl+r")
 	if len(m.repos) == 0 {
 		t.Fatal("Ctrl+R rescan left no repositories")
+	}
+}
+
+func runBatchConcurrent(cmd tea.Cmd) []tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	batch, ok := msg.(tea.BatchMsg)
+	if !ok {
+		return []tea.Msg{msg}
+	}
+	msgs := make([]tea.Msg, len(batch))
+	var wg sync.WaitGroup
+	for i, c := range batch {
+		if c == nil {
+			continue
+		}
+		wg.Go(func() { msgs[i] = c() })
+	}
+	wg.Wait()
+	return msgs
+}
+
+func TestTUIParallelLoadRepoAndDecoupledTags(t *testing.T) {
+	w := newTestWorkspace(t)
+	t.Cleanup(w.svc.close)
+
+	if _, err := w.svc.branch.CreateBranch(t.Context(), w.dirty, "topic", "HEAD", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, tag := range []string{"v1.0", "v2.0"} {
+		if _, err := w.svc.branch.CreateTag(t.Context(), w.dirty, tag, "HEAD", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, w.dirty, "stashed.txt", "stash me\n")
+	if _, err := w.svc.stash.Save(t.Context(), w.dirty, stash.SaveOptions{Message: "wip stash", IncludeUntracked: true, Paths: []string{"stashed.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newApp(t.Context(), w.cfg, w.svc, "alpha")
+	m.toastTimer = nil
+	scan := m.Init()()
+	// Stop before draining loadRepo so we can drive repoCmd and tagsCmd independently.
+	m.Update(scan)
+	m.repoCache.clear()
+	m.data = repoData{}
+
+	batch, ok := m.loadRepo()().(tea.BatchMsg)
+	if !ok || len(batch) != 3 {
+		t.Fatalf("loadRepo batch len = %d, want 3 (repo, tags, graph)", len(batch))
+	}
+
+	// 1. repoCmd lands before tagsCmd: branches, stashes, and changes paint immediately.
+	rMsg, ok := batch[0]().(repoMsg)
+	if !ok {
+		t.Fatalf("first batch cmd returned %T, want repoMsg", rMsg)
+	}
+	m.Update(rMsg)
+	if m.data.err != nil || m.data.changeErr != nil {
+		t.Fatalf("repoMsg errors: err=%v changeErr=%v", m.data.err, m.data.changeErr)
+	}
+	if !slices.ContainsFunc(m.data.branches, func(b model.BranchInfo) bool { return b.Name == "topic" }) {
+		t.Fatalf("branches missing topic: %+v", m.data.branches)
+	}
+	if len(m.data.stashes) != 1 || len(m.data.changes) == 0 || !m.data.dirty {
+		t.Fatalf("repo data incomplete before tags: stashes=%d changes=%d dirty=%v", len(m.data.stashes), len(m.data.changes), m.data.dirty)
+	}
+	if len(m.data.tags) != 0 {
+		t.Fatalf("tags unexpectedly populated before tagsCmd: %+v", m.data.tags)
+	}
+
+	// Position ref cursor on the stash row (below Tags) and apply tagsMsg.
+	stashIdx := slices.IndexFunc(m.refRows(), func(r refRow) bool { return r.kind == "stash" })
+	if stashIdx < 0 {
+		t.Fatal("stash row missing before tags arrived")
+	}
+	m.refIndex = stashIdx
+
+	tMsg, ok := batch[1]().(tagsMsg)
+	if !ok {
+		t.Fatalf("second batch cmd returned %T, want tagsMsg", tMsg)
+	}
+	m.Update(tMsg)
+	if len(m.data.tags) != 2 {
+		t.Fatalf("tags = %+v, want 2 tags", m.data.tags)
+	}
+	rows := m.refRows()
+	if m.refIndex >= len(rows) || rows[m.refIndex].kind != "stash" {
+		t.Fatalf("refIndex drifted after tagsMsg: index=%d row=%+v", m.refIndex, rows[min(m.refIndex, len(rows)-1)])
+	}
+
+	// 2. Reverse arrival order: tagsMsg arrives before repoMsg for the same generation.
+	m.repoCache.clear()
+	m.data = repoData{}
+	batch2 := m.loadRepo()().(tea.BatchMsg)
+	m.Update(batch2[1]())
+	if len(m.data.tags) != 2 {
+		t.Fatalf("tags before repoMsg = %+v, want 2", m.data.tags)
+	}
+	m.Update(batch2[0]())
+	if len(m.data.tags) != 2 {
+		t.Fatalf("repoMsg clobbered earlier tagsMsg: %+v", m.data.tags)
+	}
+	if cached, ok := m.repoCache.get(w.dirty); !ok || len(cached.tags) != 2 || len(cached.branches) < 2 {
+		t.Fatalf("repoCache missing combined repo+tags data: ok=%v cached=%+v", ok, cached)
+	}
+
+	// 3. Stale tagsMsg generations are dropped cleanly without mutating data, cache, or errors.
+	staleID := m.repoLoad.id
+	_ = m.loadRepo()
+	m.lastErr = nil
+	m.Update(tagsMsg{id: staleID, path: w.dirty, tags: []model.TagInfo{{Name: "stale-tag"}}})
+	m.Update(tagsMsg{id: staleID, path: w.dirty, err: errors.New("stale tag error")})
+	if slices.ContainsFunc(m.data.tags, func(tg model.TagInfo) bool { return tg.Name == "stale-tag" }) {
+		t.Fatalf("stale tagsMsg mutated m.data.tags: %+v", m.data.tags)
+	}
+	if m.lastErr != nil {
+		t.Fatalf("stale tagsMsg error surfaced: %+v", m.lastErr)
+	}
+}
+
+func TestServicesCloseAndWithConfigRunnerCleanup(t *testing.T) {
+	// Zero-value services close is nil-safe.
+	(services{}).close()
+
+	w, m := appFixture(t, "alpha")
+	t.Cleanup(func() { m.svc.close() })
+	m.configPath = w.configPath
+
+	oldRunner := m.svc.runner
+	if oldRunner == nil {
+		t.Fatal("newServices did not retain gitexec.Runner")
+	}
+	// Warm the persistent cat-file worker pool on the old runner before replacing config.
+	meta, err := oldRunner.CatFileBatchCheck(t.Context(), w.dirty, []string{"HEAD"})
+	if err != nil || len(meta) != 1 || meta[0].Missing {
+		t.Fatalf("warm cat-file check failed: meta=%+v err=%v", meta, err)
+	}
+
+	next := m.cfg.Clone()
+	next.ScanConcurrency = max(2, next.ScanConcurrency+1)
+	drain(t, m, m.saveConfig(next, "Updated"))
+	if m.svc.runner == nil || m.svc.runner == oldRunner {
+		t.Fatal("saveConfig did not replace runner with a new instance")
+	}
+	// Closing oldRunner again is idempotent; the new runner continues serving Git reads.
+	oldRunner.Close()
+	if branches, err := m.svc.branch.ListBranches(t.Context(), w.dirty); err != nil || len(branches) == 0 {
+		t.Fatalf("new runner failed after old runner closed: branches=%+v err=%v", branches, err)
+	}
+	m.svc.close()
+	m.svc.close()
+}
+
+func TestTUIWatcherAsyncAndEchoSuppression(t *testing.T) {
+	w, m := appFixture(t, "")
+	t.Cleanup(func() { m.svc.close() })
+
+	// Perform a real TUI write (stage baseline.go) and verify 450ms echo suppression on w.dirty.
+	chooseRef(t, m, "changes", "Local Changes")
+	keys(t, m, "enter")
+	selectFile(t, m, "baseline.go", false)
+	keys(t, m, "space")
+
+	until, ok := m.suppressWatcherUntil[w.dirty]
+	if !ok || !time.Now().Before(until) {
+		t.Fatalf("write did not arm watcher echo suppression: ok=%v until=%v", ok, until)
+	}
+	if _, cmd := m.Update(watcherRepoMsg{path: w.dirty}); cmd != nil {
+		t.Fatal("watcher echo within 450ms window was not suppressed")
+	}
+	// Unrelated repos are not suppressed.
+	_, cleanCmd := m.Update(watcherRepoMsg{path: w.clean})
+	if cleanCmd == nil {
+		t.Fatal("unrelated repo was unexpectedly suppressed")
+	}
+	drain(t, m, cleanCmd)
+
+	// Once the suppression window expires, watcher events refresh normally and clear the entry.
+	m.suppressWatcherUntil[w.dirty] = time.Now().Add(-time.Millisecond)
+	_, dirtyCmd := m.Update(watcherRepoMsg{path: w.dirty})
+	if dirtyCmd == nil {
+		t.Fatal("watcher did not resume after suppression window expired")
+	}
+	if _, stillTracked := m.suppressWatcherUntil[w.dirty]; stillTracked {
+		t.Fatal("expired suppression entry was not cleaned up")
+	}
+	drain(t, m, dirtyCmd)
+
+	// Async watchRepos offloads SetRepos into a coalescing tea.Cmd instead of blocking Update.
+	watcher, err := workspace.NewRepoWatcher(50*time.Millisecond, func(string) {})
+	if err != nil {
+		t.Fatalf("NewRepoWatcher: %v", err)
+	}
+	t.Cleanup(watcher.Close)
+	m.watcher = watcher
+
+	cmd1 := m.watchRepos()
+	if cmd1 == nil {
+		t.Fatal("watchRepos did not return an async tea.Cmd")
+	}
+	if cmd2 := m.watchRepos(); cmd2 != nil {
+		t.Fatal("concurrent watchRepos call did not coalesce onto the active dispatch")
+	}
+	if msg := cmd1(); msg != nil {
+		t.Fatalf("watchRepos command returned unexpected msg: %T", msg)
+	}
+	cmd3 := m.watchRepos()
+	if cmd3 == nil {
+		t.Fatal("watchRepos did not schedule a new dispatch after the previous one finished")
+	}
+	cmd3()
+}
+
+func TestTUIRepoCacheHydrationEvictionAndInvalidation(t *testing.T) {
+	w, m := appFixture(t, "")
+	t.Cleanup(func() { m.svc.close() })
+
+	if _, err := w.svc.branch.CreateTag(t.Context(), w.dirty, "v1.0", "HEAD", ""); err != nil {
+		t.Fatal(err)
+	}
+	keys(t, m, "R")
+	if len(m.data.tags) != 1 || m.data.tags[0].Name != "v1.0" {
+		t.Fatalf("expected v1.0 tag loaded: %+v", m.data.tags)
+	}
+
+	// Switch to w.clean and settle.
+	cleanIdx := slices.IndexFunc(m.rows, func(r repoRow) bool { return r.tree == nil && r.repoPath() == w.clean })
+	if cleanIdx < 0 {
+		t.Fatal("clean repo row missing")
+	}
+	drain(t, m, m.activate(m.rows[cleanIdx], false))
+	if m.active.target() != w.clean {
+		t.Fatalf("active target = %q, want %q", m.active.target(), w.clean)
+	}
+
+	// Switch back to w.dirty WITHOUT draining the background refresh: m.data hydrates immediately!
+	dirtyIdx := slices.IndexFunc(m.rows, func(r repoRow) bool { return r.tree == nil && r.repoPath() == w.dirty })
+	if dirtyIdx < 0 {
+		t.Fatal("dirty repo row missing")
+	}
+	refreshCmd := m.activate(m.rows[dirtyIdx], false)
+	if refreshCmd == nil {
+		t.Fatal("activate did not return background refresh command")
+	}
+	if m.data.branch != "main" || len(m.data.branches) == 0 || len(m.data.tags) != 1 || m.data.tags[0].Name != "v1.0" || len(m.data.changes) == 0 || !m.data.dirty {
+		t.Fatalf("repoCache did not hydrate immediately on switch: %+v", m.data)
+	}
+	drain(t, m, refreshCmd)
+
+	// Watcher refresh invalidates cached entry for that repo.
+	if _, ok := m.repoCache.get(w.clean); !ok {
+		t.Fatal("w.clean should be cached before watcher invalidation")
+	}
+	m.Update(watcherRefreshMsg{path: w.clean, loads: m.watchLoadsID, repo: model.RepoSummary{Path: w.clean, Name: "clean-repo", Group: "beta", Branch: "main"}})
+	if _, ok := m.repoCache.get(w.clean); ok {
+		t.Fatal("watcherRefreshMsg did not invalidate repoCache")
+	}
+
+	// Write action invalidates cached entry for the mutated repo (including linked worktrees).
+	m.repoCache.put(w.dirty+"-wt", w.dirty, repoData{head: "abc", branch: "wt"})
+	m.Update(actionMsg{repoPath: w.dirty, write: true})
+	if _, ok := m.repoCache.get(w.dirty); ok {
+		t.Fatal("actionMsg did not invalidate main worktree cache entry")
+	}
+	if _, ok := m.repoCache.get(w.dirty + "-wt"); ok {
+		t.Fatal("actionMsg did not invalidate linked worktree cache entry")
+	}
+
+	// Ctrl+R rescan clears entire repoCache.
+	m.repoCache.put(w.dirty, w.dirty, repoData{head: "abc"})
+	_ = special(m, tea.KeyCtrlR)
+	if _, ok := m.repoCache.get(w.dirty); ok {
+		t.Fatal("Ctrl+R rescan did not clear repoCache")
+	}
+
+	// Bounded 16-entry LRU eviction preserves recently accessed entry and evicts oldest.
+	var cache repoCache
+	for i := range repoCacheCapacity {
+		key := fmt.Sprintf("/repo/%02d", i)
+		cache.put(key, key, repoData{head: fmt.Sprintf("sha-%02d", i)})
+	}
+	if _, ok := cache.get("/repo/00"); !ok {
+		t.Fatal("expected /repo/00 in cache")
+	}
+	cache.put("/repo/16", "/repo/16", repoData{head: "sha-16"})
+	if len(cache.entries) != repoCacheCapacity {
+		t.Fatalf("cache size = %d, want %d", len(cache.entries), repoCacheCapacity)
+	}
+	if _, ok := cache.get("/repo/01"); ok {
+		t.Fatal("oldest LRU entry /repo/01 was not evicted")
+	}
+	if _, ok := cache.get("/repo/00"); !ok {
+		t.Fatal("recently accessed /repo/00 was unexpectedly evicted")
+	}
+	if _, ok := cache.get("/repo/16"); !ok {
+		t.Fatal("newly inserted /repo/16 missing")
+	}
+}
+
+func BenchmarkTUILoadRepo(b *testing.B) {
+	b.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	b.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	b.Setenv("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+	b.Setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+	b.Setenv("NO_COLOR", "1")
+
+	root, err := filepath.EvalSymlinks(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	repo := filepath.Join(root, "bench", "repo")
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	svc := newServices(cfg)
+	b.Cleanup(svc.close)
+
+	for _, dir := range []string{".git/objects", ".git/refs/heads"} {
+		if err := os.MkdirAll(filepath.Join(repo, dir), 0o755); err != nil {
+			b.Fatal(err)
+		}
+	}
+	writeBenchFile := func(name, content string) {
+		b.Helper()
+		p := filepath.Join(repo, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	writeBenchFile(".git/HEAD", "ref: refs/heads/main\n")
+	writeBenchFile(".git/config", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[user]\n\tname = Grove Bench\n\temail = bench@example.invalid\n")
+	var head string
+	for i := range 10 {
+		writeBenchFile("file.go", fmt.Sprintf("package bench\n\nconst Version = %d\n", i))
+		if err := svc.diff.StageFiles(b.Context(), repo, []string{"file.go"}); err != nil {
+			b.Fatal(err)
+		}
+		head, err = svc.diff.Commit(b.Context(), repo, diff.CommitOptions{Message: fmt.Sprintf("Commit %d", i)})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	// Create 15 branches and 100 tags in one fast update-ref --stdin call.
+	var refs strings.Builder
+	for i := range 15 {
+		fmt.Fprintf(&refs, "create refs/heads/feature/branch-%02d %s\n", i, head)
+	}
+	for i := range 100 {
+		fmt.Fprintf(&refs, "create refs/tags/v0.%d.0 %s\n", i, head)
+	}
+	if _, err := svc.runner.RunWithStdin(b.Context(), repo, []byte(refs.String()), "update-ref", "--stdin"); err != nil {
+		b.Fatal(err)
+	}
+
+	for i := range 2 {
+		name := fmt.Sprintf("stash-%d.txt", i)
+		writeBenchFile(name, fmt.Sprintf("stash payload %d\n", i))
+		if _, err := svc.stash.Save(b.Context(), repo, stash.SaveOptions{
+			Message:          fmt.Sprintf("bench stash %d", i),
+			IncludeUntracked: true,
+			Paths:            []string{name},
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	writeBenchFile("file.go", "package bench\n\nconst Version = 999\n")
+	writeBenchFile("staged.go", "package bench\n\nvar Staged = true\n")
+	writeBenchFile("untracked.go", "package bench\n\nvar Untracked = true\n")
+	if err := svc.diff.StageFiles(b.Context(), repo, []string{"staged.go"}); err != nil {
+		b.Fatal(err)
+	}
+
+	repos, err := svc.workspace.ScanAll(b.Context())
+	if err != nil || len(repos) != 1 {
+		b.Fatalf("ScanAll: repos=%d err=%v", len(repos), err)
+	}
+	m := newApp(b.Context(), cfg, svc, "")
+	m.toastTimer = nil
+	m.repos = repos
+	m.rebuildRows()
+	m.active = repoRow{group: repos[0].Group, repo: &m.repos[0]}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		m.repoCache.clear()
+		m.data = repoData{}
+		for _, msg := range runBatchConcurrent(m.loadRepo()) {
+			m.Update(msg)
+		}
+		if m.data.err != nil || m.data.changeErr != nil || len(m.data.branches) < 15 || len(m.data.tags) < 100 || len(m.data.stashes) < 2 || len(m.data.changes) < 3 {
+			b.Fatalf("loadRepo incomplete: err=%v changeErr=%v branches=%d tags=%d stashes=%d changes=%d",
+				m.data.err, m.data.changeErr, len(m.data.branches), len(m.data.tags), len(m.data.stashes), len(m.data.changes))
+		}
 	}
 }

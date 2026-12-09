@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -18,6 +20,7 @@ import (
 
 	"grove/internal/config"
 	"grove/internal/core/branch"
+	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
 )
@@ -94,28 +97,35 @@ type app struct {
 	health               map[string]model.HealthStatus
 	dirtyOnly, multiOnly bool
 
-	active      repoRow
-	data        repoData
-	repoLoad    request
-	refIndex    int
-	refFold     map[string]bool
-	showTags    bool
-	stage       stageState
-	searching   bool
-	queries     [4]string
-	dialog      *dialog
-	busy        string
-	fetchStream <-chan model.Event
+	active       repoRow
+	data         repoData
+	repoLoad     request
+	tagsLoadedID int
+	repoCache    repoCache
+	refIndex     int
+	refFold      map[string]bool
+	showTags     bool
+	stage        stageState
+	searching    bool
+	queries      [4]string
+	dialog       *dialog
+	busy         string
+	fetchStream  <-chan model.Event
 
-	configPath   string
-	configWrites configWrites
-	systemDark   bool
-	watcher      *workspace.RepoWatcher
-	watchLoads   map[string]bool
-	watchLoadsID int
-	watchCtx     context.Context
-	watchCancel  context.CancelFunc
-	toast        toast
+	configPath           string
+	configWrites         configWrites
+	systemDark           bool
+	watcher              *workspace.RepoWatcher
+	watchLoads           map[string]bool
+	watchLoadsID         int
+	watchCtx             context.Context
+	watchCancel          context.CancelFunc
+	suppressWatcherUntil map[string]time.Time
+	watchSyncMu          sync.Mutex
+	watchSyncNext        []model.RepoSummary
+	watchSyncPending     bool
+	watchSyncActive      bool
+	toast                toast
 	toastTimer   func(int) tea.Cmd
 	lastErr      *errorDetail
 	lastBatch    []model.BatchItemResult
@@ -151,15 +161,27 @@ type scanMsg struct {
 }
 
 type repoMsg struct {
+	id          int
+	path        string
+	repoPath    string
+	checkoutErr bool
+	data        repoData
+}
+
+type tagsMsg struct {
 	id   int
-	data repoData
+	path string
+	tags []model.TagInfo
+	err  error
 }
 
 type actionMsg struct {
-	repo   model.RepoSummary
-	lines  []string
-	err    error
-	origin *dialog
+	repoPath string
+	repo     model.RepoSummary
+	lines    []string
+	err      error
+	origin   *dialog
+	write    bool
 }
 
 type externalErrorMsg struct{ err error }
@@ -188,7 +210,8 @@ func newApp(ctx context.Context, cfg *config.Config, svc services, group string)
 		groups: slices.Clone(cfg.Groups.Order), group: group, width: 100, height: 30,
 		expanded: make(map[string]bool), folded: make(map[string]bool), refFold: make(map[string]bool),
 		health: make(map[string]model.HealthStatus), watchLoads: make(map[string]bool),
-		toastTimer: expireToast,
+		suppressWatcherUntil: make(map[string]time.Time),
+		toastTimer:           expireToast,
 	}
 	m.resetStage()
 	if len(cfg.Roots) == 0 {
@@ -236,6 +259,7 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			delete(m.watchLoads, msg.path)
 			if m.busy == "" {
 				m.setNotice("", msg.err)
+				m.repoCache.invalidateRepo(msg.path)
 				if m.replaceRepo(msg.repo, false) && msg.err == nil && msg.path == m.active.repoPath() {
 					cmd = m.loadRepo()
 				}
@@ -244,15 +268,16 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case scanMsg:
 		m.busy = ""
 		if msg.err == nil {
+			m.repoCache.clear()
 			m.repos = msg.repos
-			m.watchRepos()
+			watchCmd := m.watchRepos()
 			clear(m.health)
 			m.rebuildRows()
 			m.syncActive()
 			if m.active.target() == "" {
-				cmd = m.activate(m.current(), false)
+				cmd = tea.Batch(watchCmd, m.activate(m.current(), false))
 			} else {
-				cmd = m.loadRepo()
+				cmd = tea.Batch(watchCmd, m.loadRepo())
 			}
 		}
 		if msg.err != nil {
@@ -265,7 +290,16 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case repoMsg:
 		if msg.id == m.repoLoad.id {
 			enteredConflict := msg.data.op.HasConflicts && !m.data.op.HasConflicts
+			prevTags := m.data.tags
 			m.data = msg.data
+			if m.tagsLoadedID == msg.id || !msg.checkoutErr {
+				m.data.tags = prevTags
+			}
+			if msg.data.err == nil && msg.data.changeErr == nil {
+				m.repoCache.put(msg.path, msg.repoPath, m.data)
+			} else if msg.checkoutErr {
+				delete(m.repoCache.entries, msg.path)
+			}
 			m.setNotice("", errors.Join(msg.data.err, msg.data.changeErr))
 			if enteredConflict {
 				if m.dialog != nil && m.dialog.kind == "results" {
@@ -285,6 +319,18 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					cmd = m.showStage(m.stage.previous)
 				}
 			}
+		}
+	case tagsMsg:
+		if msg.id == m.repoLoad.id {
+			if msg.err != nil {
+				m.setNotice("", msg.err)
+				break
+			}
+			m.tagsLoadedID = msg.id
+			prevRows := m.refRows()
+			m.data.tags = msg.tags
+			m.repoCache.putTags(msg.path, msg.tags)
+			m.syncRefIndex(prevRows)
 		}
 	case graphMsg:
 		cmd = m.applyGraph(msg)
@@ -334,10 +380,19 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case fetchDoneMsg:
 		m.busy, m.fetchStream = "", nil
+		for _, repo := range msg.repos {
+			m.repoCache.invalidateRepo(repo.Path)
+		}
+		for _, item := range msg.result.Items {
+			if !item.Skipped && item.Error == "" && item.RepoPath != "" {
+				m.repoCache.invalidateRepo(item.RepoPath)
+				m.suppressWatcher(item.RepoPath)
+			}
+		}
 		m.mergeBatchRepos(msg.repos)
-		m.watchRepos()
+		watchCmd := m.watchRepos()
 		m.finishBatch(msg)
-		cmd = m.loadRepo()
+		cmd = tea.Batch(watchCmd, m.loadRepo())
 	case lazygitReady:
 		if msg.err != nil {
 			m.busy = ""
@@ -349,6 +404,13 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = m.mutate(msg.path, "Refreshing repository…", nil, func(context.Context) ([]string, error) { return nil, msg.err })
 	case actionMsg:
 		m.busy = ""
+		repoPath := defaultText(msg.repoPath, msg.repo.Path)
+		if repoPath != "" {
+			m.repoCache.invalidateRepo(repoPath)
+			if msg.write {
+				m.suppressWatcher(repoPath)
+			}
+		}
 		m.applyAction(msg)
 		if msg.repo.Path == m.active.repoPath() && msg.repo.Path != "" {
 			cmd = m.loadRepo()
@@ -476,6 +538,7 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		m.busy = "Scanning repositories…"
+		m.repoCache.clear()
 		m.stopLoads()
 		return m.Init()
 	case "tab", "shift+tab":
@@ -738,6 +801,122 @@ func (m *app) resetStage() {
 	m.stage.graphLoad, m.stage.previewLoad = graphLoad, previewLoad
 }
 
+const repoCacheCapacity = 16
+
+type repoCacheEntry struct {
+	repoPath string
+	used     uint64
+	data     repoData
+}
+
+type repoCache struct {
+	clock   uint64
+	entries map[string]*repoCacheEntry
+}
+
+func (c *repoCache) get(target string) (repoData, bool) {
+	if c.entries == nil || target == "" {
+		return repoData{}, false
+	}
+	entry, ok := c.entries[target]
+	if !ok {
+		return repoData{}, false
+	}
+	c.clock++
+	entry.used = c.clock
+	return entry.data, true
+}
+
+func (c *repoCache) put(target, repoPath string, data repoData) {
+	if target == "" {
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]*repoCacheEntry, repoCacheCapacity)
+	}
+	entry := c.entries[target]
+	if entry == nil {
+		if len(c.entries) >= repoCacheCapacity {
+			var oldest string
+			for k, item := range c.entries {
+				if oldest == "" || item.used < c.entries[oldest].used {
+					oldest = k
+				}
+			}
+			delete(c.entries, oldest)
+		}
+		entry = &repoCacheEntry{}
+		c.entries[target] = entry
+	}
+	if repoPath != "" {
+		entry.repoPath = repoPath
+	}
+	data.err, data.changeErr = nil, nil
+	entry.data = data
+	c.clock++
+	entry.used = c.clock
+}
+
+func (c *repoCache) putTags(target string, tags []model.TagInfo) {
+	if c.entries == nil || target == "" {
+		return
+	}
+	if entry, ok := c.entries[target]; ok {
+		entry.data.tags = tags
+		c.clock++
+		entry.used = c.clock
+	}
+}
+
+func (c *repoCache) invalidateRepo(repoPath string) {
+	if c.entries == nil || repoPath == "" {
+		return
+	}
+	for target, entry := range c.entries {
+		if target == repoPath || entry.repoPath == repoPath {
+			delete(c.entries, target)
+		}
+	}
+}
+
+func (c *repoCache) clear() {
+	clear(c.entries)
+}
+
+func refRowMatches(a, b refRow) bool {
+	if a.kind != b.kind {
+		return false
+	}
+	switch a.kind {
+	case "section", "remote":
+		return a.key == b.key
+	case "branch", "tag":
+		return a.ref == b.ref
+	case "stash":
+		return a.stash.Hash == b.stash.Hash && a.stash.Ref == b.stash.Ref
+	case "changes", "commits", "more-tags":
+		return true
+	default:
+		return a.name == b.name
+	}
+}
+
+func (m *app) syncRefIndex(prev []refRow) {
+	next := m.refRows()
+	if len(next) == 0 {
+		m.refIndex = 0
+		return
+	}
+	if m.refIndex >= 0 && m.refIndex < len(prev) {
+		wanted := prev[m.refIndex]
+		if i := slices.IndexFunc(next, func(r refRow) bool { return refRowMatches(r, wanted) }); i >= 0 {
+			m.refIndex = i
+			return
+		}
+	}
+	m.refIndex = clamp(m.refIndex, 0, len(next)-1)
+}
+
 func (m *app) loadRepo() tea.Cmd {
 	path, row := m.active.target(), m.active
 	if path == "" {
@@ -745,38 +924,53 @@ func (m *app) loadRepo() tea.Cmd {
 	}
 	ctx, id := m.repoLoad.start(m.ctx)
 	svc := m.svc
+	repoPath := row.repoPath()
 	head, branchName := row.repo.HeadSHA, row.repo.Branch
 	if row.tree != nil {
 		head, branchName = row.tree.HeadSHA, row.tree.Branch
+	}
+	prevHead := m.data.head
+	if cached, ok := m.repoCache.get(path); ok && (cached.head == head || m.data.head == "") {
+		m.data = cached
 	}
 	repoCmd := func() tea.Msg {
 		var d repoData
 		if err := requireCheckout(path); err != nil {
 			d.err = err
-			return repoMsg{id, d}
+			return repoMsg{id: id, path: path, repoPath: repoPath, checkoutErr: true, data: d}
 		}
 		d.head, d.branch = head, branchName
-		var err error
-		d.branches, err = svc.branch.ListBranches(ctx, path)
-		d.err = errors.Join(d.err, err)
-		d.tags, err = svc.branch.ListTags(ctx, path, math.MaxInt32)
-		d.err = errors.Join(d.err, err)
-		d.stashes, err = svc.stash.List(ctx, path)
-		d.err = errors.Join(d.err, err)
-		d.op, d.progress, err = svc.branch.OperationStateWithProgress(ctx, path)
-		d.err = errors.Join(d.err, err)
-		d.flow, err = svc.gitflow.Detect(ctx, path)
-		d.err = errors.Join(d.err, err)
-		d.lfs, err = svc.lfs.Status(ctx, path)
-		d.err = errors.Join(d.err, err)
-		d.changes, d.changeErr = svc.diff.ListChanges(ctx, path)
+		bgCtx := gitexec.WithBackground(ctx)
+		var (
+			wg        sync.WaitGroup
+			branchErr error
+			stashErr  error
+			opErr     error
+			flowErr   error
+			lfsErr    error
+		)
+		wg.Go(func() { d.branches, branchErr = svc.branch.ListBranches(ctx, path) })
+		wg.Go(func() { d.stashes, stashErr = svc.stash.List(ctx, path) })
+		wg.Go(func() { d.op, d.progress, opErr = svc.branch.OperationStateWithProgress(ctx, path) })
+		wg.Go(func() { d.flow, flowErr = svc.gitflow.Detect(bgCtx, path) })
+		wg.Go(func() { d.lfs, lfsErr = svc.lfs.Status(bgCtx, path) })
+		wg.Go(func() { d.changes, d.changeErr = svc.diff.ListChanges(ctx, path) })
+		wg.Wait()
+		d.err = errors.Join(branchErr, stashErr, opErr, flowErr, lfsErr)
 		d.dirty = len(d.changes) > 0 || d.changeErr != nil
-		return repoMsg{id, d}
+		return repoMsg{id: id, path: path, repoPath: repoPath, data: d}
 	}
-	if m.data.head != head && m.queries[2] == "" && m.stage.filePath == "" {
+	tagsCmd := func() tea.Msg {
+		if err := requireCheckout(path); err != nil {
+			return tagsMsg{id: id, path: path, err: err}
+		}
+		tags, err := svc.branch.ListTags(gitexec.WithBackground(ctx), path, math.MaxInt32)
+		return tagsMsg{id: id, path: path, tags: tags, err: err}
+	}
+	if prevHead != head && m.queries[2] == "" && m.stage.filePath == "" {
 		m.stage.selectSHA = head
 	}
-	return tea.Batch(repoCmd, m.loadGraph(false))
+	return tea.Batch(repoCmd, tagsCmd, m.loadGraph(false))
 }
 
 func (m *app) batch(paths []string, pull bool) tea.Cmd {
@@ -846,8 +1040,9 @@ func requireCheckout(path string) error {
 func (m *app) mutate(repoPath, label string, origin *dialog, run func(context.Context) ([]string, error)) tea.Cmd {
 	m.busy = label
 	ctx, ws := m.ctx, m.svc.workspace
+	isWrite := run != nil
 	return func() tea.Msg {
-		result := actionMsg{origin: origin}
+		result := actionMsg{repoPath: repoPath, origin: origin, write: isWrite}
 		if run != nil {
 			result.lines, result.err = run(ctx)
 		}
