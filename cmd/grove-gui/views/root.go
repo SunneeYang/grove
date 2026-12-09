@@ -2,6 +2,7 @@ package views
 
 import (
 	"maps"
+	"strings"
 
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/config"
@@ -177,16 +178,45 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 			ui.Show(func() bool { return read().LFSModalOpen }, func() { lfsModal(read, palette, act) })
 			settingsModal(read, palette, act, splits)
 			onboardingModal(read, palette, act)
-			ui.Dynamic(func() {
-				vm, p := *read(), palette()
-				if vm.HealthModalOpen {
-					HealthModal(p, vm, act)
+			ui.Show(func() bool { return read().HealthModalOpen }, func() { healthModal(read, palette, act) })
+			type worktreeModalKey struct {
+				open       bool
+				mode       string
+				targetPath string
+			}
+			ui.DynamicOn(func() worktreeModalKey {
+				vm := read()
+				if !vm.WorktreeModalOpen {
+					return worktreeModalKey{}
 				}
-				if vm.WorktreeModalOpen {
-					WorktreeModal(p, vm, act)
+				targetPath := ""
+				if vm.WorktreeTarget != nil {
+					targetPath = vm.WorktreeTarget.Path
 				}
-				if len(vm.DiscardConfirmPaths) != 0 {
-					DiscardConfirmModal(p, vm, act)
+				return worktreeModalKey{open: true, mode: vm.WorktreeModalMode, targetPath: targetPath}
+			}, func(key worktreeModalKey) {
+				if key.open {
+					worktreeModal(read, palette, act)
+				}
+			})
+			type discardModalKey struct {
+				open     bool
+				label    string
+				pathsKey string
+			}
+			ui.DynamicOn(func() discardModalKey {
+				vm := read()
+				if len(vm.DiscardConfirmPaths) == 0 {
+					return discardModalKey{}
+				}
+				return discardModalKey{
+					open:     true,
+					label:    vm.DiscardConfirmLabel,
+					pathsKey: strings.Join(vm.DiscardConfirmPaths, "\x00"),
+				}
+			}, func(key discardModalKey) {
+				if key.open {
+					discardConfirmModal(read, palette, act)
 				}
 			})
 			notificationOverlays(read, palette, act)

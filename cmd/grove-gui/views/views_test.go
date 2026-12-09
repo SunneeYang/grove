@@ -1261,16 +1261,17 @@ func TestModalsAndToast(t *testing.T) {
 		tester := ui.NewTester(func() {
 			Root(vm, Actions{
 				CreateWorktree: func(branch, baseRef, targetPath string, newBranch bool) {
-					created = newBranch && baseRef == "develop"
+					created = branch == "feat/wt-new" && newBranch && baseRef == "develop"
 				},
 			})
 		}, 1360, 860)
 
+		tester.Type("feat/wt-new")
 		if err := tester.Click("Create Worktree"); err != nil {
 			t.Fatalf("click Create Worktree: %v", err)
 		}
 		if !created {
-			t.Error("expected CreateWorktree callback with default baseRef=develop and newBranch=true")
+			t.Error("expected CreateWorktree callback with branch=feat/wt-new, default baseRef=develop, and newBranch=true")
 		}
 
 		vm.WorktreeModalMode = "remove"
