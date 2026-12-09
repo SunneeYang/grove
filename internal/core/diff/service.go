@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/sync/errgroup"
+
 	"grove/internal/config"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/highlight"
@@ -50,6 +52,10 @@ type DiffOptions struct {
 	ContextLines     int  // Zero uses Git's normal three lines of context.
 	Highlight        bool // Enhance with full-document context, syntax and semantic analysis.
 	IgnoreWhitespace bool
+	// KnownStatus and KnownOldPath let callers that already have a FileChange skip
+	// the redundant pre-diff git status / name-status lookup.
+	KnownStatus  string
+	KnownOldPath string
 }
 
 func (s *Service) status(ctx context.Context, repoPath string, args ...string) (gitexec.Status, error) {
@@ -75,25 +81,32 @@ func (s *Service) ListChanges(ctx context.Context, repoPath string) ([]model.Fil
 	if err != nil {
 		return nil, err
 	}
+	g, gctx := errgroup.WithContext(ctx)
 	for _, staged := range []bool{false, true} {
 		if staged && status.StagedCount == 0 || !staged && status.UnstagedCount == 0 {
 			continue
 		}
-		counts, err := s.numstat(ctx, repoPath, worktreeCommand(staged))
-		if err != nil {
-			return nil, err
-		}
-		for i := range status.Changes {
-			change := &status.Changes[i]
-			if counts, ok := counts[change.Path]; ok && change.Staged == staged && change.Status != "?" {
-				change.Additions, change.Deletions, change.IsBinary = counts.Additions, counts.Deletions, counts.IsBinary
+		g.Go(func() error {
+			counts, err := s.numstat(gctx, repoPath, worktreeCommand(staged))
+			if err != nil {
+				return err
 			}
-		}
+			for i := range status.Changes {
+				change := &status.Changes[i]
+				if c, ok := counts[change.Path]; ok && change.Staged == staged && change.Status != "?" {
+					change.Additions, change.Deletions, change.IsBinary = c.Additions, c.Deletions, c.IsBinary
+				}
+			}
+			return nil
+		})
 	}
 	if status.UntrackedCount > 0 {
-		if err := s.countUntracked(ctx, repoPath, status.Changes); err != nil {
-			return nil, err
-		}
+		g.Go(func() error {
+			return s.countUntracked(gctx, repoPath, status.Changes)
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	return status.Changes, nil
 }
@@ -110,6 +123,30 @@ func (s *Service) GetFileDiff(ctx context.Context, repoPath, filePath string, op
 	filePath, err := cleanPath(filePath)
 	if err != nil {
 		return model.FileDiff{}, err
+	}
+	if opts.KnownStatus != "" {
+		oldPath := ""
+		if opts.KnownOldPath != "" {
+			oldPath, err = cleanPath(opts.KnownOldPath)
+			if err != nil {
+				return model.FileDiff{}, err
+			}
+		}
+		change := model.FileChange{Path: filePath, OldPath: oldPath, Status: opts.KnownStatus, Staged: opts.Staged}
+		if opts.Staged {
+			if change.Status == "U" {
+				return model.FileDiff{Kind: model.DiffKindText, Path: filePath}, nil
+			}
+			return s.patch(ctx, repoPath, worktreeCommand(true), change, opts)
+		}
+		if change.Status == "?" {
+			return s.untrackedDiff(ctx, repoPath, change, opts)
+		}
+		command := worktreeCommand(false)
+		if change.Status == "U" {
+			command = append(command, "--ours")
+		}
+		return s.patch(ctx, repoPath, command, change, opts)
 	}
 	if opts.Staged {
 		command := worktreeCommand(true)
@@ -255,7 +292,12 @@ func (s *Service) branchCommand(ctx context.Context, repoPath, baseRef string) (
 }
 
 func (s *Service) defaultBase(ctx context.Context, repoPath string) (string, error) {
-	output, err := s.runner.Run(ctx, repoPath, "for-each-ref", "--format=%(refname)%09%(symref)", "refs/heads", "refs/remotes/origin")
+	output, err := s.runner.Run(ctx, repoPath, "for-each-ref", "--format=%(refname)%09%(symref)",
+		"refs/remotes/origin/HEAD",
+		"refs/heads/develop", "refs/remotes/origin/develop",
+		"refs/heads/main", "refs/remotes/origin/main",
+		"refs/heads/master", "refs/remotes/origin/master",
+	)
 	if err != nil {
 		return "", err
 	}
@@ -304,12 +346,20 @@ func (s *Service) commitCommand(ctx context.Context, repoPath, commitHash string
 }
 
 func (s *Service) compare(ctx context.Context, repoPath string, command []string) ([]model.FileChange, error) {
-	changes, err := s.nameStatus(ctx, repoPath, command, "--")
-	if err != nil || len(changes) == 0 {
-		return changes, err
-	}
-	stats, err := s.numstat(ctx, repoPath, command)
-	if err != nil {
+	var changes []model.FileChange
+	var stats map[string]model.FileChange
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		changes, err = s.nameStatus(gctx, repoPath, command, "--")
+		return err
+	})
+	g.Go(func() error {
+		var err error
+		stats, err = s.numstat(gctx, repoPath, command)
+		return err
+	})
+	if err := g.Wait(); err != nil {
 		return nil, err
 	}
 	for i := range changes {
@@ -324,6 +374,16 @@ func (s *Service) compareFile(ctx context.Context, repoPath string, command []st
 	filePath, err := cleanPath(filePath)
 	if err != nil {
 		return model.FileDiff{}, err
+	}
+	if opts.KnownStatus != "" {
+		oldPath := ""
+		if opts.KnownOldPath != "" {
+			oldPath, err = cleanPath(opts.KnownOldPath)
+			if err != nil {
+				return model.FileDiff{}, err
+			}
+		}
+		return s.patch(ctx, repoPath, command, model.FileChange{Path: filePath, OldPath: oldPath, Status: opts.KnownStatus}, opts)
 	}
 	changes, err := s.nameStatus(ctx, repoPath, command, "--", filePath)
 	if err != nil {

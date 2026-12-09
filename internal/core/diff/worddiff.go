@@ -2,7 +2,9 @@ package diff
 
 import (
 	"context"
+	"runtime"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -15,14 +17,77 @@ func ComputeWordDiff(diff *model.FileDiff) {
 	computeWordDiff(context.Background(), diff)
 }
 
-func computeWordDiff(ctx context.Context, diff *model.FileDiff) {
-	var scratch []uint16
-	for _, hunk := range diff.Hunks {
-		lines := hunk.Lines
+type wordPair struct {
+	old, next *model.DiffLine
+}
+
+func countWordPairs(hunks []model.DiffHunk) int {
+	total := 0
+	for h := range hunks {
+		lines := hunks[h].Lines
 		for i := 0; i < len(lines); {
-			if ctx.Err() != nil {
-				return
+			if lines[i].Kind != model.DiffDeletion {
+				i++
+				continue
 			}
+			start := i
+			for i < len(lines) && lines[i].Kind == model.DiffDeletion {
+				i++
+			}
+			middle := i
+			for i < len(lines) && lines[i].Kind == model.DiffAddition {
+				i++
+			}
+			total += min(middle-start, i-middle)
+		}
+	}
+	return total
+}
+
+func computeWordDiff(ctx context.Context, diff *model.FileDiff) {
+	if ctx.Err() != nil || len(diff.Hunks) == 0 {
+		return
+	}
+	totalPairs := countWordPairs(diff.Hunks)
+	if totalPairs == 0 {
+		return
+	}
+	workers := min(runtime.GOMAXPROCS(0), 8)
+	if totalPairs < 64 || workers <= 1 {
+		var scratch []uint16
+		for h := range diff.Hunks {
+			lines := diff.Hunks[h].Lines
+			for i := 0; i < len(lines); {
+				if ctx.Err() != nil {
+					return
+				}
+				if lines[i].Kind != model.DiffDeletion {
+					i++
+					continue
+				}
+				start := i
+				for i < len(lines) && lines[i].Kind == model.DiffDeletion {
+					i++
+				}
+				middle := i
+				for i < len(lines) && lines[i].Kind == model.DiffAddition {
+					i++
+				}
+				for j := range min(middle-start, i-middle) {
+					if ctx.Err() != nil {
+						return
+					}
+					markWordPair(ctx, &lines[start+j], &lines[middle+j], &scratch)
+				}
+			}
+		}
+		return
+	}
+
+	pairs := make([]wordPair, 0, totalPairs)
+	for h := range diff.Hunks {
+		lines := diff.Hunks[h].Lines
+		for i := 0; i < len(lines); {
 			if lines[i].Kind != model.DiffDeletion {
 				i++
 				continue
@@ -36,13 +101,36 @@ func computeWordDiff(ctx context.Context, diff *model.FileDiff) {
 				i++
 			}
 			for j := range min(middle-start, i-middle) {
-				if ctx.Err() != nil {
-					return
-				}
-				markWordPair(ctx, &lines[start+j], &lines[middle+j], &scratch)
+				pairs = append(pairs, wordPair{old: &lines[start+j], next: &lines[middle+j]})
 			}
 		}
 	}
+
+	workers = min(workers, len(pairs))
+	var wg sync.WaitGroup
+	runChunk := func(chunk []wordPair) {
+		var scratch []uint16
+		for _, p := range chunk {
+			if ctx.Err() != nil {
+				return
+			}
+			markWordPair(ctx, p.old, p.next, &scratch)
+		}
+	}
+	for w := range workers {
+		lo := w * len(pairs) / workers
+		hi := (w + 1) * len(pairs) / workers
+		if w == workers-1 {
+			runChunk(pairs[lo:hi])
+		} else {
+			wg.Add(1)
+			go func(chunk []wordPair) {
+				defer wg.Done()
+				runChunk(chunk)
+			}(pairs[lo:hi])
+		}
+	}
+	wg.Wait()
 }
 
 type wordSegment struct {

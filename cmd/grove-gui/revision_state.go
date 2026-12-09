@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 
 	"grove/cmd/grove-gui/views"
 	"grove/internal/core/model"
@@ -60,6 +61,7 @@ func (c *Controller) selectRevision(clicked revision, compare bool) {
 		}
 		c.closeStashLocked()
 		c.cancelRefLocked()
+		c.stopPrefetchLocked()
 		switchedToHistory := false
 		if clicked.ref != "" && (vm.MiddleTab != views.TabHistory || vm.CommitSearch != "" || vm.CommitFileFilter != "") {
 			switchedToHistory = true
@@ -78,11 +80,12 @@ func (c *Controller) selectRevision(clicked revision, compare bool) {
 		}
 
 		path := vm.SelectedWorktreePath
+		branchSvc := c.branchService()
 		resolve := func(ctx context.Context, rev revision) (revision, error) {
 			if !needsResolution(rev) {
 				return rev, nil
 			}
-			hash, err := c.branch.ResolveRefSHA(ctx, path, rev.ref)
+			hash, err := branchSvc.ResolveRefSHA(ctx, path, rev.ref)
 			rev.hash = hash
 			return rev, err
 		}
@@ -95,12 +98,23 @@ func (c *Controller) selectRevision(clicked revision, compare bool) {
 			c.pendingRef = anchor
 		}
 		loadLocked(c, &c.refRequest, func(ctx context.Context) ([2]revision, error) {
-			a, err := resolve(ctx, anchor)
-			if err != nil {
-				return [2]revision{}, err
+			var a, b revision
+			var errA, errB error
+			if needsResolution(anchor) && needsResolution(clicked) {
+				var reads sync.WaitGroup
+				reads.Go(func() { a, errA = resolve(ctx, anchor) })
+				reads.Go(func() { b, errB = resolve(ctx, clicked) })
+				reads.Wait()
+			} else {
+				a, errA = resolve(ctx, anchor)
+				if errA == nil {
+					b, errB = resolve(ctx, clicked)
+				}
 			}
-			b, err := resolve(ctx, clicked)
-			return [2]revision{a, b}, err
+			if errA != nil {
+				return [2]revision{}, errA
+			}
+			return [2]revision{a, b}, errB
 		}, func(resolved [2]revision, err error) {
 			c.pendingRef = revision{}
 			if err != nil {
@@ -192,6 +206,7 @@ func (c *Controller) setAnchorLocked(anchor revision, selectFirstFile bool) {
 }
 
 func (c *Controller) loadCommitFilesLocked(hash string, selectFirstFile bool) {
+	c.stopPrefetchLocked()
 	vm := &c.vm
 	path := vm.SelectedWorktreePath
 	repoKey := vm.SelectedRepoPath
@@ -204,6 +219,8 @@ func (c *Controller) loadCommitFilesLocked(hash string, selectFirstFile bool) {
 		if selectFirstFile && len(files) > 0 && vm.CompareCommitHash == "" && vm.SelectedStash == nil {
 			vm.SelectedFilePath = files[0].Path
 			c.loadDiffLocked()
+		} else if vm.CompareCommitHash == "" && vm.SelectedStash == nil {
+			c.schedulePrefetchLocked()
 		}
 		return
 	}
@@ -218,6 +235,8 @@ func (c *Controller) loadCommitFilesLocked(hash string, selectFirstFile bool) {
 		if selectFirstFile && len(files) > 0 && vm.CompareCommitHash == "" && vm.SelectedStash == nil {
 			vm.SelectedFilePath = files[0].Path
 			c.loadDiffLocked()
+		} else if err == nil && vm.CompareCommitHash == "" && vm.SelectedStash == nil {
+			c.schedulePrefetchLocked()
 		}
 		c.showErrorLocked(err)
 	})
@@ -270,22 +289,39 @@ func (c *Controller) swapCompare() {
 }
 
 func (c *Controller) loadCompareLocked(selected string) {
+	c.stopPrefetchLocked()
 	vm := &c.vm
 	path, a, b := vm.SelectedWorktreePath, vm.SelectedCommitHash, vm.CompareCommitHash
 	vm.CompareFiles, vm.CompareFilesLoading = nil, true
 	vm.CompareFilesFailed = false
 	c.clearDiffLocked()
+	speculative := selected != ""
+	var specGen uint64
+	if speculative {
+		vm.SelectedFilePath = selected
+		c.loadDiffLocked()
+		specGen = c.diffRequest.generation
+	}
 	loadLocked(c, &c.compareRequest, func(ctx context.Context) ([]model.FileChange, error) {
 		return c.services.Load().diff.GetRangeDiff(ctx, path, a, b)
 	}, func(files []model.FileChange, err error) {
 		vm.CompareFiles, vm.CompareFilesLoading = files, false
 		vm.CompareFilesFailed = err != nil
-		if len(files) != 0 {
-			if !hasFile(files, selected, false) {
-				selected = files[0].Path
+		if len(files) == 0 {
+			if speculative {
+				c.clearDiffLocked()
 			}
-			vm.SelectedFilePath = selected
-			c.loadDiffLocked()
+		} else {
+			target := selected
+			if !hasFile(files, target, false) {
+				target = files[0].Path
+			}
+			if !speculative || vm.SelectedFilePath != target || c.diffRequest.generation != specGen {
+				vm.SelectedFilePath = target
+				c.loadDiffLocked()
+			} else if !vm.DiffLoading {
+				c.schedulePrefetchLocked()
+			}
 		}
 		c.showErrorLocked(err)
 	})
@@ -298,6 +334,7 @@ func (c *Controller) selectCompareFile(path string) {
 			(vm.SelectedFilePath == path && (vm.DiffLoading || vm.CurrentDiff != nil)) {
 			return false
 		}
+		c.stopPrefetchLocked()
 		c.resetTableOptionsLocked()
 		vm.SelectedFilePath, c.diffForced = path, false
 		c.loadDiffLocked()

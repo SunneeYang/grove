@@ -118,6 +118,14 @@ func extractSyntaxDocument(ctx context.Context, root *ts.Node, lang *ts.Language
 		return SyntaxDocument{Language: lang.Name}, reason
 	}
 	appendTrivia(len(text))
+	switch lang.Name {
+	case "json", "yaml", "toml":
+		// Data formats define no named scopes in syntaxScope.
+		if ctx.Err() != nil {
+			return SyntaxDocument{Language: lang.Name}, "budget"
+		}
+		return doc, ""
+	}
 	var scopes func(*ts.Node, *ts.Node, string, string)
 	scopes = func(node, declaration *ts.Node, owner, wrapper string) {
 		if ctx.Err() != nil {

@@ -10,11 +10,14 @@ import (
 
 	"grove/cmd/grove-gui/views"
 	"grove/internal/config"
+	"grove/internal/core/branch"
 	"grove/internal/core/diff"
 	"grove/internal/core/gitexec"
+	"grove/internal/core/gitflow"
 	"grove/internal/core/health"
 	"grove/internal/core/highlight"
 	"grove/internal/core/history"
+	"grove/internal/core/lfs"
 	"grove/internal/core/model"
 	"grove/internal/core/stash"
 	"grove/internal/core/workspace"
@@ -30,6 +33,9 @@ type settingsServices struct {
 	history             *history.Service
 	health              *health.Service
 	stash               *stash.Service
+	branch              *branch.Service
+	gitFlow             *gitflow.Service
+	lfs                 *lfs.Service
 	highlighter         *highlight.Highlighter
 	scanConcurrency     int
 }
@@ -359,7 +365,13 @@ func (c *Controller) reorderGroup(source, target string) {
 	if source == "" || target == "" || source == target {
 		return
 	}
-	c.update(func() bool {
+	var (
+		ws       *workspace.Service
+		newOrder []string
+		changed  bool
+	)
+	c.mu.Lock()
+	if c.ctx.Err() == nil {
 		var order []string
 		for _, repo := range c.repos {
 			if !slices.Contains(order, repo.Group) {
@@ -367,24 +379,31 @@ func (c *Controller) reorderGroup(source, target string) {
 			}
 		}
 		from, to := slices.Index(order, source), slices.Index(order, target)
-		if from < 0 || to < 0 {
-			return false
-		}
-		order = slices.Insert(slices.Delete(order, from, from+1), to, source)
-		for _, group := range c.vm.Config.Groups.Order {
-			if !slices.Contains(order, group) {
-				order = append(order, group)
+		if from >= 0 && to >= 0 {
+			order = slices.Insert(slices.Delete(order, from, from+1), to, source)
+			for _, group := range c.vm.Config.Groups.Order {
+				if !slices.Contains(order, group) {
+					order = append(order, group)
+				}
 			}
-		}
 
-		next := *c.vm.Config
-		next.Groups.Order = order
-		c.vm.Config = &next
-		c.services.Load().workspace.SetGroupOrder(order)
-		c.syncReposLocked()
-		c.queueConfigSaveLocked()
-		return true
-	})
+			next := *c.vm.Config
+			next.Groups.Order = order
+			c.vm.Config = &next
+			sorted := slices.Clone(c.repos)
+			workspace.SortRepos(sorted, order)
+			c.syncReposLocked(sorted)
+			c.queueConfigSaveLocked()
+			ws, newOrder, changed = c.services.Load().workspace, order, true
+		}
+	}
+	c.mu.Unlock()
+	if changed {
+		ws.SetGroupOrder(newOrder)
+		if c.onChange != nil {
+			c.onChange()
+		}
+	}
 }
 
 func (c *Controller) saveUILocked() {
@@ -535,11 +554,20 @@ func (c *Controller) saveSettings() {
 		if err == nil && c.cfgPath != "" {
 			err = config.Save(c.cfgPath, &saved)
 		}
-		var services *settingsServices
+		var (
+			services *settingsServices
+			repos    []model.RepoSummary
+		)
 		if draft != nil && err == nil {
 			services = c.rebuildSettingsServices(current, &live)
+			services.workspace.SetGroupOrder(live.Groups.Order)
+			repos = services.workspace.GetCached()
 		}
 
+		var (
+			syncWS         *workspace.Service
+			syncGroupOrder []string
+		)
 		c.mu.Lock()
 		more := c.pendingConfig != nil || c.configRevision != revision
 		if !more {
@@ -556,12 +584,14 @@ func (c *Controller) saveSettings() {
 				live.Shortcuts = maps.Clone(c.vm.Config.Shortcuts)
 				if !slices.Equal(current.Groups.Order, c.vm.Config.Groups.Order) {
 					live.Groups.Order = c.vm.Config.Groups.Order
+					workspace.SortRepos(repos, live.Groups.Order)
+					syncWS, syncGroupOrder = services.workspace, slices.Clone(live.Groups.Order)
 				}
 				if active {
 					if draft.onboarding {
 						c.vm.OnboardingOpen = false
 					}
-					c.applySettingsLocked(current, &live, services, draft.rescan)
+					c.applySettingsLocked(current, &live, services, repos, draft.rescan)
 				} else {
 					c.publishConfigLocked(&live)
 				}
@@ -572,6 +602,9 @@ func (c *Controller) saveSettings() {
 			changed = true
 		}
 		c.mu.Unlock()
+		if syncWS != nil {
+			syncWS.SetGroupOrder(syncGroupOrder)
+		}
 		if active && changed && c.onChange != nil {
 			c.onChange()
 		}
@@ -647,16 +680,24 @@ func (c *Controller) rebuildSettingsServices(before, next *config.Config) *setti
 	if healthChanged || concurrencyChanged {
 		healthSvc = health.NewService(getRunner(), next, c.bus)
 	}
+	branchSvc, flowSvc, lfsSvc := old.branch, old.gitFlow, old.lfs
+	if concurrencyChanged {
+		r := getRunner()
+		branchSvc = branch.NewService(r, c.bus)
+		flowSvc = gitflow.NewService(r, c.bus)
+		lfsSvc = lfs.NewService(r, c.bus)
+	}
 	return &settingsServices{
 		workspace: ws, external: ext, worktree: wt,
 		diff: diffs, history: hist,
 		health: healthSvc, stash: stashes,
+		branch: branchSvc, gitFlow: flowSvc, lfs: lfsSvc,
 		highlighter:     hl,
 		scanConcurrency: next.ScanConcurrency,
 	}
 }
 
-func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *settingsServices, rescan bool) {
+func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *settingsServices, repos []model.RepoSummary, rescan bool) {
 	wsChanged := c.services.Swap(services).workspace != services.workspace
 	if wsChanged {
 		c.keepRepoCache = true
@@ -666,14 +707,16 @@ func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *s
 	if rescan || wsChanged {
 		c.invalidateWorktreeCacheLocked("")
 	}
-	services.workspace.SetGroupOrder(cfg.Groups.Order)
+	if diffChanged {
+		c.clearDiffCacheLocked()
+	}
 	c.publishConfigLocked(cfg)
 	c.vm.SettingsSaved++
 	c.vm.SettingsError = ""
 	if rescan || wsChanged || healthChanged {
 		clear(c.healthStatus)
 	}
-	c.syncReposLocked()
+	c.syncReposLocked(repos)
 	if rescan {
 		c.pendingRescan = !c.refreshLocked(true)
 		c.toastLocked(views.ToastSuccess, "Settings saved — rescanning workspace")

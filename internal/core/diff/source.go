@@ -10,7 +10,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
+	"golang.org/x/sync/errgroup"
+
+	"grove/internal/core/highlight"
 	"grove/internal/core/lfs"
 	"grove/internal/core/model"
 )
@@ -141,7 +145,8 @@ func readLimitedPrealloc(file *os.File, hintSize, limit int64) ([]byte, int64, e
 
 // readSourcePair resolves and reads both sides of a diff with at most 2 Git
 // subprocesses (--batch-check + --batch) and a single Lstat per worktree side.
-func (s *Service) readSourcePair(ctx context.Context, repo string, pair sourcePair, limit int64, onSize func(oldSize, nextSize int64)) loadedPair {
+// When skipBlobFetch returns true for an OID, Phase 3 skips fetching its payload.
+func (s *Service) readSourcePair(ctx context.Context, repo string, pair sourcePair, limit int64, onSize func(oldSize, nextSize int64), skipBlobFetch func(oid string, size int64) bool) loadedPair {
 	var res loadedPair
 	if err := ctx.Err(); err != nil {
 		if pair.old.path != "" {
@@ -279,109 +284,213 @@ func (s *Service) readSourcePair(ctx context.Context, repo string, pair sourcePa
 		return res
 	}
 
-	// Phase 3: fetch git blob payloads for OIDs within limit in a single --batch call.
-	if len(gitIndices) > 0 {
-		var fetchOIDs []string
-		var fetchIndices []int
-		for _, idx := range gitIndices {
-			out := sides[idx].out
-			if out.err != nil || out.oid == "" || out.size > limit {
-				continue
+	// Phase 3 & 4: fetch unskipped git blob payloads concurrently with worktree reads.
+	var fetchOIDs []string
+	var fetchIndices []int
+	for _, idx := range gitIndices {
+		out := sides[idx].out
+		if out.err != nil || out.oid == "" || out.size > limit {
+			continue
+		}
+		if skipBlobFetch != nil && skipBlobFetch(out.oid, out.size) {
+			continue
+		}
+		fetchIndices = append(fetchIndices, idx)
+		if len(fetchOIDs) == 0 || fetchOIDs[0] != out.oid {
+			fetchOIDs = append(fetchOIDs, out.oid)
+		}
+	}
+
+	runPhase3 := func() {
+		var stdin bytes.Buffer
+		for _, oid := range fetchOIDs {
+			stdin.WriteString(oid)
+			stdin.WriteByte('\n')
+		}
+		out, err := s.runner.RunWithStdin(ctx, repo, stdin.Bytes(), "cat-file", "--batch")
+		if err != nil {
+			for _, idx := range fetchIndices {
+				sides[idx].out.err = err
 			}
-			fetchIndices = append(fetchIndices, idx)
-			if len(fetchOIDs) == 0 || fetchOIDs[0] != out.oid {
-				fetchOIDs = append(fetchOIDs, out.oid)
+			return
+		}
+		blobs := make(map[string][]byte, len(fetchOIDs))
+		pos := 0
+		for _, oid := range fetchOIDs {
+			nl := strings.IndexByte(out[pos:], '\n')
+			if nl < 0 {
+				err = fmt.Errorf("truncated git cat-file batch header")
+				break
+			}
+			header := out[pos : pos+nl]
+			pos += nl + 1
+			fields := strings.Fields(header)
+			if len(fields) != 3 || fields[0] != oid || fields[1] != "blob" {
+				err = fmt.Errorf("unexpected git cat-file batch header %q", header)
+				break
+			}
+			sz, parseErr := strconv.ParseInt(fields[2], 10, 64)
+			if parseErr != nil || sz < 0 || sz > limit || pos+int(sz) > len(out) {
+				err = fmt.Errorf("invalid git cat-file batch payload size")
+				break
+			}
+			data := make([]byte, sz)
+			copy(data, out[pos:pos+int(sz)])
+			blobs[oid] = data
+			pos += int(sz)
+			if pos < len(out) && out[pos] == '\n' {
+				pos++
 			}
 		}
-		if len(fetchOIDs) > 0 {
-			var stdin bytes.Buffer
-			for _, oid := range fetchOIDs {
-				stdin.WriteString(oid)
-				stdin.WriteByte('\n')
-			}
-			out, err := s.runner.RunWithStdin(ctx, repo, stdin.Bytes(), "cat-file", "--batch")
+		for _, idx := range fetchIndices {
 			if err != nil {
-				for _, idx := range fetchIndices {
-					sides[idx].out.err = err
-				}
+				sides[idx].out.err = err
 			} else {
-				blobs := make(map[string][]byte, len(fetchOIDs))
-				pos := 0
-				for _, oid := range fetchOIDs {
-					nl := strings.IndexByte(out[pos:], '\n')
-					if nl < 0 {
-						err = fmt.Errorf("truncated git cat-file batch header")
-						break
-					}
-					header := out[pos : pos+nl]
-					pos += nl + 1
-					fields := strings.Fields(header)
-					if len(fields) != 3 || fields[0] != oid || fields[1] != "blob" {
-						err = fmt.Errorf("unexpected git cat-file batch header %q", header)
-						break
-					}
-					sz, parseErr := strconv.ParseInt(fields[2], 10, 64)
-					if parseErr != nil || sz < 0 || sz > limit || pos+int(sz) > len(out) {
-						err = fmt.Errorf("invalid git cat-file batch payload size")
-						break
-					}
-					data := make([]byte, sz)
-					copy(data, out[pos:pos+int(sz)])
-					blobs[oid] = data
-					pos += int(sz)
-					if pos < len(out) && out[pos] == '\n' {
-						pos++
-					}
-				}
-				for _, idx := range fetchIndices {
-					if err != nil {
-						sides[idx].out.err = err
-					} else {
-						sides[idx].out.data = blobs[sides[idx].out.oid]
-					}
-				}
+				sides[idx].out.data = blobs[sides[idx].out.oid]
 			}
 		}
 	}
 
-	// Phase 4: read worktree side(s) within limit using the already-captured Lstat info.
-	for _, idx := range wtIndices {
-		out := sides[idx].out
-		info := sides[idx].wtInfo
-		if out.err != nil || info == nil || out.size > limit {
-			continue
-		}
-		localPath := filepath.FromSlash(sides[idx].cleanPath)
-		if info.Mode()&os.ModeSymlink != 0 {
-			target, err := root.Readlink(localPath)
+	runPhase4 := func() {
+		for _, idx := range wtIndices {
+			out := sides[idx].out
+			info := sides[idx].wtInfo
+			if out.err != nil || info == nil || out.size > limit {
+				continue
+			}
+			localPath := filepath.FromSlash(sides[idx].cleanPath)
+			if info.Mode()&os.ModeSymlink != 0 {
+				target, err := root.Readlink(localPath)
+				if err != nil {
+					out.err = err
+					continue
+				}
+				out.size = int64(len(target))
+				if out.size <= limit {
+					out.data = []byte(target)
+				}
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				out.err = fmt.Errorf("%q is not a regular file", localPath)
+				continue
+			}
+			file, err := root.Open(localPath)
 			if err != nil {
 				out.err = err
 				continue
 			}
-			out.size = int64(len(target))
-			if out.size <= limit {
-				out.data = []byte(target)
-			}
-			continue
+			data, size, err := readLimitedPrealloc(file, info.Size(), limit)
+			file.Close()
+			out.data, out.size, out.err = data, size, err
 		}
-		if !info.Mode().IsRegular() {
-			out.err = fmt.Errorf("%q is not a regular file", localPath)
-			continue
-		}
-		file, err := root.Open(localPath)
-		if err != nil {
-			out.err = err
-			continue
-		}
-		data, size, err := readLimitedPrealloc(file, info.Size(), limit)
-		file.Close()
-		out.data, out.size, out.err = data, size, err
+	}
+
+	switch {
+	case len(fetchOIDs) > 0 && len(wtIndices) > 0:
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runPhase4()
+		}()
+		runPhase3()
+		wg.Wait()
+	case len(fetchOIDs) > 0:
+		runPhase3()
+	case len(wtIndices) > 0:
+		runPhase4()
 	}
 
 	return res
 }
 
-func (s *Service) loadStructured(ctx context.Context, repo string, result *model.FileDiff, opts TableDiffOptions, sources func() (sourcePair, error)) (loadedPair, bool, error) {
+func (s *Service) docAnalysisMeta(result model.FileDiff, pair sourcePair, maxSize int64) (oldPath, format string, needHL, needStruct bool) {
+	oldPath = result.OldPath
+	if oldPath == "" {
+		oldPath = result.Path
+	}
+	format = dataFormat(result.Path)
+	if format != "" && pair.old.path != "" && dataFormat(pair.old.path) != format {
+		format = ""
+	}
+	needHL = s.hl != nil
+	needStruct = format == "" && maxSize <= highlight.MaxStructureBytes
+	return oldPath, format, needHL, needStruct
+}
+
+func (s *Service) lookupCachedDocData(result model.FileDiff, pair sourcePair, oid string, maxSize int64) ([]byte, bool) {
+	oldPath, format, needHL, needStruct := s.docAnalysisMeta(result, pair, maxSize)
+	style := s.hl.StyleName()
+	tryPath := func(path string) ([]byte, bool) {
+		if path == "" {
+			return nil, false
+		}
+		key := docCacheKey{
+			oid:        oid,
+			path:       path,
+			style:      style,
+			needHL:     needHL,
+			needStruct: needStruct,
+			needYAML:   format == "yaml",
+			needTOML:   format == "toml",
+		}
+		if cached, ok := s.docCache.get(key); ok && cached.data != nil {
+			return cached.data, true
+		}
+		return nil, false
+	}
+	if pair.old.path != "" {
+		if data, ok := tryPath(oldPath); ok {
+			return data, true
+		}
+	}
+	if pair.next.path != "" && (pair.old.path == "" || result.Path != oldPath) {
+		if data, ok := tryPath(result.Path); ok {
+			return data, true
+		}
+	}
+	return nil, false
+}
+
+func hydrateSkippedData(loaded *loadedPair, prefetched map[string][]byte) {
+	if len(prefetched) == 0 {
+		return
+	}
+	if loaded.old.err == nil && loaded.old.oid != "" && loaded.old.data == nil {
+		if data, ok := prefetched[loaded.old.oid]; ok {
+			loaded.old.data = data
+		}
+	}
+	if loaded.next.err == nil && loaded.next.oid != "" && loaded.next.data == nil {
+		if data, ok := prefetched[loaded.next.oid]; ok {
+			loaded.next.data = data
+		}
+	}
+}
+
+func (s *Service) readHighlightSources(ctx context.Context, repo string, result model.FileDiff, pair sourcePair, onSize func(oldSize, nextSize int64)) loadedPair {
+	var maxSize int64
+	prefetched := make(map[string][]byte, 2)
+	wrappedOnSize := func(oldSize, nextSize int64) {
+		maxSize = max(oldSize, nextSize)
+		if onSize != nil {
+			onSize(oldSize, nextSize)
+		}
+	}
+	skipBlobFetch := func(oid string, size int64) bool {
+		if data, ok := s.lookupCachedDocData(result, pair, oid, maxSize); ok {
+			prefetched[oid] = data
+			return true
+		}
+		return false
+	}
+	loaded := s.readSourcePair(ctx, repo, pair, s.limits.MaxFileBytes, wrappedOnSize, skipBlobFetch)
+	hydrateSkippedData(&loaded, prefetched)
+	return loaded
+}
+
+func (s *Service) loadStructured(ctx context.Context, repo string, result *model.FileDiff, opts DiffOptions, sources func() (sourcePair, error)) (loadedPair, bool, error) {
 	ext := strings.ToLower(filepath.Ext(result.Path))
 	switch ext {
 	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg":
@@ -395,7 +504,39 @@ func (s *Service) loadStructured(ctx context.Context, repo string, result *model
 	if err != nil {
 		return loadedPair{}, false, err
 	}
-	loaded := s.readSourcePair(ctx, repo, pair, maxStructuredBytes, nil)
+	var prefetchedTables map[string][]tableSheet
+	var prefetchedData map[string][]byte
+	var onSize func(oldSize, nextSize int64)
+	var skipBlobFetch func(oid string, size int64) bool
+	if result.Kind == model.DiffKindTable {
+		prefetchedTables = make(map[string][]tableSheet, 2)
+		needTextSources := ext != ".xlsx" && (opts.Highlight || (opts.IgnoreWhitespace && !opts.Staged))
+		var maxSize int64
+		if needTextSources {
+			prefetchedData = make(map[string][]byte, 2)
+			onSize = func(oldSize, nextSize int64) { maxSize = max(oldSize, nextSize) }
+		}
+		skipBlobFetch = func(oid string, size int64) bool {
+			sheets, ok := s.tableCache.get(tableCacheKey{repo: repo, oid: oid, ext: ext})
+			if !ok {
+				return false
+			}
+			if needTextSources {
+				if !opts.Highlight {
+					return false
+				}
+				data, ok := s.lookupCachedDocData(*result, pair, oid, maxSize)
+				if !ok {
+					return false
+				}
+				prefetchedData[oid] = data
+			}
+			prefetchedTables[oid] = sheets
+			return true
+		}
+	}
+	loaded := s.readSourcePair(ctx, repo, pair, maxStructuredBytes, onSize, skipBlobFetch)
+	hydrateSkippedData(&loaded, prefetchedData)
 	if err := ctx.Err(); err != nil {
 		return loadedPair{}, false, err
 	}
@@ -425,17 +566,24 @@ func (s *Service) loadStructured(ctx context.Context, repo string, result *model
 		if pair.next.path != "" && newErr == nil {
 			img.New = imageSide(next, nextSize, pair.next.path)
 		}
-		if !tooLarge && message == "" {
-			comparePixels(ctx, img)
-		}
 		result.Image = img
 		result.FileBytes, result.IsBinary = max(oldSize, nextSize), ext != ".svg"
+		if !tooLarge && message == "" {
+			if opts.PublishPreview != nil && ctx.Err() == nil && canComparePixels(img) {
+				// Snapshot before comparePixels mutates DiffPNG/ChangedPercent in Phase 2.
+				preview := *result
+				imgCopy := *img
+				preview.Image = &imgCopy
+				opts.PublishPreview(preview)
+			}
+			comparePixels(ctx, img)
+		}
 	} else {
 		table := &model.TableDiff{OldBytes: oldSize, NewBytes: nextSize, TooLarge: tooLarge, Error: message}
 		if !tooLarge && message == "" {
-			oldSheets, newSheets, err := s.readTablePairCached(ctx, repo, pair, loaded)
+			oldSheets, newSheets, err := s.readTablePairCached(ctx, repo, pair, loaded, prefetchedTables)
 			if err == nil {
-				table.Sheets, err = compareTables(ctx, oldSheets, newSheets, opts)
+				table.Sheets, err = compareTables(ctx, oldSheets, newSheets, opts.TableDiffOptions)
 			}
 			if err != nil {
 				table.Error = err.Error()
@@ -449,14 +597,20 @@ func (s *Service) loadStructured(ctx context.Context, repo string, result *model
 	return loaded, true, nil
 }
 
-func (s *Service) readTablePairCached(ctx context.Context, repo string, pair sourcePair, loaded loadedPair) (oldSheets, newSheets []tableSheet, err error) {
+func (s *Service) readTablePairCached(ctx context.Context, repo string, pair sourcePair, loaded loadedPair, prefetched map[string][]tableSheet) (oldSheets, newSheets []tableSheet, err error) {
 	oldKey, oldCacheable := makeTableCacheKey(repo, pair.old.path, loaded.old)
 	newKey, newCacheable := makeTableCacheKey(repo, pair.next.path, loaded.next)
 	var oldHit, newHit bool
-	if oldCacheable {
+	if loaded.old.oid != "" && len(prefetched) > 0 {
+		oldSheets, oldHit = prefetched[loaded.old.oid]
+	}
+	if !oldHit && oldCacheable {
 		oldSheets, oldHit = s.tableCache.get(oldKey)
 	}
-	if newCacheable {
+	if loaded.next.oid != "" && len(prefetched) > 0 {
+		newSheets, newHit = prefetched[loaded.next.oid]
+	}
+	if !newHit && newCacheable {
 		newSheets, newHit = s.tableCache.get(newKey)
 	}
 	if !oldHit && !newHit &&
@@ -465,6 +619,29 @@ func (s *Service) readTablePairCached(ctx context.Context, repo string, pair sou
 		len(loaded.old.data) > 0 && len(loaded.next.data) > 0 {
 		oldSheets, newSheets, err = readXLSXPair(ctx, loaded.old.data, loaded.next.data)
 		if err != nil {
+			return nil, nil, err
+		}
+		if oldCacheable {
+			s.tableCache.put(oldKey, oldSheets, estimateTableBytes(oldSheets))
+		}
+		if newCacheable {
+			s.tableCache.put(newKey, newSheets, estimateTableBytes(newSheets))
+		}
+		return oldSheets, newSheets, nil
+	}
+	if !oldHit && !newHit && pair.old.path != "" && pair.next.path != "" {
+		g, gctx := errgroup.WithContext(ctx)
+		g.Go(func() error {
+			var err error
+			oldSheets, err = readTable(gctx, loaded.old.data, pair.old.path)
+			return err
+		})
+		g.Go(func() error {
+			var err error
+			newSheets, err = readTable(gctx, loaded.next.data, pair.next.path)
+			return err
+		})
+		if err := g.Wait(); err != nil {
 			return nil, nil, err
 		}
 		if oldCacheable {

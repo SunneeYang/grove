@@ -36,6 +36,13 @@ func newCollapsedFolders() *ui.Signal[map[string]bool] {
 	return ui.NewSignalFunc(map[string]bool{}, maps.Equal)
 }
 
+func sameFileChanges(a, b []model.FileChange) bool {
+	if len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0]) {
+		return true
+	}
+	return slices.Equal(a, b)
+}
+
 func filterFiles(files []model.FileChange, query string) []model.FileChange {
 	if query == "" {
 		return files
@@ -140,7 +147,29 @@ func fileFilterBar(read func() *ViewModel, palette func() theme.Palette, act Act
 		return inputSnapshot{vm.FileFilter, vm.InputEdits.FileFilter}
 	}, act.SetFileFilter)
 	query := ui.NewMemo(func() string { return strings.ToLower(strings.TrimSpace(search.Get())) })
-	results := ui.NewMemoFunc(func() []model.FileChange { return filterFiles(totalFiles(read()), query.Get()) }, slices.Equal)
+	type filterCacheKey struct {
+		ptr   *model.FileChange
+		n     int
+		query string
+	}
+	var lastFilterKey filterCacheKey
+	var lastFilterRes []model.FileChange
+	var hasFilterCache bool
+	results := ui.NewMemoFunc(func() []model.FileChange {
+		files := totalFiles(read())
+		q := query.Get()
+		var ptr *model.FileChange
+		if len(files) > 0 {
+			ptr = &files[0]
+		}
+		key := filterCacheKey{ptr: ptr, n: len(files), query: q}
+		if hasFilterCache && key == lastFilterKey {
+			return lastFilterRes
+		}
+		res := filterFiles(files, q)
+		lastFilterKey, lastFilterRes, hasFilterCache = key, res, true
+		return res
+	}, sameFileChanges)
 	ui.Row().Style(s.Width(s.Fill), s.Height(func() s.Length { return s.Px(palette().SearchHeight + 2) }), s.NoShrink(true), s.Padding(0, 8), s.Gap(6), s.Align(s.Center),
 		s.Background(func() s.Color { return palette().BgPane }), s.BorderWidth(0, 0, 1, 0),
 		s.BorderColor(func() s.Color { return palette().BorderHairline })).Children(func() {
@@ -216,7 +245,7 @@ func fileTreeList(read func() *ViewModel, palette func() theme.Palette, act Acti
 			same := true
 			for i := range gs {
 				if gs[i].title != lastTreeGroups[i].title || gs[i].editable != lastTreeGroups[i].editable ||
-					!slices.Equal(gs[i].files, lastTreeGroups[i].files) {
+					!sameFileChanges(gs[i].files, lastTreeGroups[i].files) {
 					same = false
 					break
 				}
