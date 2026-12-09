@@ -311,6 +311,7 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Actions) {
 	tableSheet := ui.NewSignal("")
 	gaps := ui.NewSignalFunc(map[int]gapExpansion{}, nil)
+	diffCtx := ui.NewSignal(diffContextState{lines: defaultDiffContext})
 	var gapRevision uint64
 	var gapDiff *model.FileDiff
 	type selection struct {
@@ -330,6 +331,7 @@ func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Acti
 		palette                            theme.Palette
 		target, cleanBranch, editor        string
 		ignoreWhitespace                   bool
+		showInvisibles, wordWrap           bool
 		revision                           uint64
 		diff                               *model.FileDiff
 		repo, loading, split, stash, clean bool
@@ -340,8 +342,10 @@ func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Acti
 	ui.DynamicOn(func() diffState {
 		vm := read()
 		key := diffState{
-			palette: palette(), target: vm.SelectedWorktreePath, editor: vm.externalApps().Editor, ignoreWhitespace: vm.IgnoreWhitespace, repo: vm.SelectedRepo != nil,
-			loading: vm.DiffLoading, split: vm.SideBySide, stash: vm.SelectedStash != nil, tab: vm.MiddleTab,
+			palette: palette(), target: vm.SelectedWorktreePath, editor: vm.externalApps().Editor,
+			ignoreWhitespace: vm.IgnoreWhitespace, showInvisibles: vm.ShowInvisibles, wordWrap: vm.WordWrap,
+			repo: vm.SelectedRepo != nil, loading: vm.DiffLoading, split: vm.SideBySide,
+			stash: vm.SelectedStash != nil, tab: vm.MiddleTab,
 		}
 		if vm.CurrentDiff != nil {
 			key.revision = vm.DiffRevision
@@ -362,7 +366,7 @@ func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Acti
 			gapRevision, gapDiff = key.revision, key.diff
 			gaps.Set(map[int]gapExpansion{})
 		}
-		diffView(key.palette, *ui.Untrack(read), act, read, tableSheet, gaps)
+		diffView(key.palette, *ui.Untrack(read), act, read, tableSheet, gaps, diffCtx)
 	})
 }
 

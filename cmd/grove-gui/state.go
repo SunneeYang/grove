@@ -649,6 +649,8 @@ func (c *Controller) Actions() views.Actions {
 		ToggleIgnoreWhitespace: c.toggleIgnoreWhitespace,
 		ToggleIgnoreComments:   c.toggleIgnoreComments,
 		ToggleHideFormatting:   c.toggleHideFormatting,
+		ToggleShowInvisibles:   c.toggleShowInvisibles,
+		ToggleWordWrap:         c.toggleWordWrap,
 		OpenFileExternal:       func(path string) { c.openFile(path, false) },
 		RevealFileInFinder:     func(path string) { c.openFile(path, true) },
 		FileHistory:            c.setCommitFileFilter,
