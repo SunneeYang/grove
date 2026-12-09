@@ -91,7 +91,22 @@ func diffView(p theme.Palette, vm ViewModel, act Actions, read func() *ViewModel
 			diff := vm.CurrentDiff
 			switch {
 			case diff.Kind == model.DiffKindImage && diff.Image != nil:
-				imageDiffView(p, vm, diff, act)
+				if vm.DiffEnhancing && read != nil {
+					enhanced := ui.NewSignal(diff)
+					enhancing := ui.NewSignal(true)
+					ui.Watch(func() bool {
+						next := read()
+						return next.DiffRevision == vm.DiffRevision && next.CurrentDiff != nil && !next.DiffEnhancing
+					}, func(ready, _ bool) {
+						if ready {
+							enhanced.Set(read().CurrentDiff)
+							enhancing.Set(false)
+						}
+					})
+					imageDiffView(p, vm, diff, act, enhanced.Get, enhancing.Get)
+				} else {
+					imageDiffView(p, vm, diff, act, nil, nil)
+				}
 			case diff.Kind == model.DiffKindTable && diff.Table != nil:
 				tableDiffView(p, vm, diff, act, tableSheet)
 			default:
@@ -118,7 +133,10 @@ func textDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Actio
 }
 
 func textDiffViewWithExtra(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Actions, read func() *ViewModel, enhanced func() *model.FileDiff, gaps *ui.Signal[map[int]gapExpansion], headerExtra func(theme.Palette)) {
-	adds, dels := countDiffStats(diff)
+	var adds, dels int
+	if vm.MiddleTab != TabHistory && vm.SelectedStash == nil {
+		adds, dels = countDiffStats(diff)
+	}
 	if diff.IsBinary || diff.TooLarge {
 		diffFileHeader(p, vm, diff, adds, dels, act, nil, nil, nil, headerExtra)
 		diffProtectionCard(p, vm, diff, act)
@@ -393,8 +411,9 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 }
 
 type diffLowerCache struct {
-	hunks  [][]string
-	newCtx []string
+	hunks    [][]string
+	newLines []string
+	newCtx   map[int]string
 }
 
 func buildDiffLowerCache(diff *model.FileDiff) *diffLowerCache {
@@ -409,11 +428,22 @@ func buildDiffLowerCache(diff *model.FileDiff) *diffLowerCache {
 		}
 		hunks[i] = lines
 	}
-	newCtx := make([]string, len(diff.NewLines))
-	for i, l := range diff.NewLines {
-		newCtx[i] = strings.ToLower(l)
+	return &diffLowerCache{hunks: hunks, newLines: diff.NewLines}
+}
+
+func (c *diffLowerCache) lowerForLine(idx int) string {
+	if c == nil || idx < 0 || idx >= len(c.newLines) {
+		return ""
 	}
-	return &diffLowerCache{hunks: hunks, newCtx: newCtx}
+	if v, ok := c.newCtx[idx]; ok {
+		return v
+	}
+	v := strings.ToLower(c.newLines[idx])
+	if c.newCtx == nil {
+		c.newCtx = make(map[int]string)
+	}
+	c.newCtx[idx] = v
+	return v
 }
 
 func diffRowMatchesLower(cache *diffLowerCache, r diffRow, lowerQuery string) bool {
@@ -436,8 +466,8 @@ func diffRowMatchesLower(cache *diffLowerCache, r diffRow, lowerQuery string) bo
 			}
 		}
 	case diffRowContext:
-		if r.right > 0 && r.right <= len(cache.newCtx) {
-			return strings.Contains(cache.newCtx[r.right-1], lowerQuery)
+		if r.right > 0 && r.right <= len(cache.newLines) {
+			return strings.Contains(cache.lowerForLine(r.right-1), lowerQuery)
 		}
 	}
 	return false
@@ -1028,11 +1058,17 @@ func flattenDiffRows(diff *model.FileDiff, sideBySide bool, filters diffFilters,
 		}
 		return marks
 	}
+	needFullEq := diff.Truncated || (len(diff.Hunks) > 0 && diff.Hunks[0].IgnoreWhitespace)
 	oldAt, newAt := 1, 1
 	appendGap := func(i, oldEnd, newEnd int) {
 		size := newEnd - newAt
-		if size <= 0 || size != oldEnd-oldAt || newEnd > len(diff.NewLines)+1 || oldEnd > len(diff.OldLines)+1 ||
-			!slices.Equal(diff.OldLines[oldAt-1:oldEnd-1], diff.NewLines[newAt-1:newEnd-1]) {
+		if oldAt < 1 || newAt < 1 || size <= 0 || size != oldEnd-oldAt || newEnd > len(diff.NewLines)+1 || oldEnd > len(diff.OldLines)+1 {
+			return
+		}
+		if diff.OldLines[oldAt-1] != diff.NewLines[newAt-1] || diff.OldLines[oldEnd-2] != diff.NewLines[newEnd-2] {
+			return
+		}
+		if needFullEq && !slices.Equal(diff.OldLines[oldAt-1:oldEnd-1], diff.NewLines[newAt-1:newEnd-1]) {
 			return
 		}
 		expansion := expansions[i]

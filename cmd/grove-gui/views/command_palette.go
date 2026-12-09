@@ -20,6 +20,8 @@ func newCommandPaletteState() *command.State {
 	return st
 }
 
+var buildPaletteItems = buildCommandPaletteItems
+
 func commandPaletteModal(read func() *ViewModel, _ func() theme.Palette, act Actions, splits *SplitState) {
 	if splits == nil || splits.commandPalette == nil {
 		return
@@ -35,13 +37,13 @@ func commandPaletteModal(read func() *ViewModel, _ func() theme.Palette, act Act
 		shortcutsRev uint64
 		extLabels    [3]string
 	}
+	closedData := &paletteData{}
 	var lastKey paletteKey
 	var lastData *paletteData
 	var lastHandlers map[string]func()
 	built := ui.NewMemo(func() *paletteData {
 		if !splits.commandPalette.Open.Get() {
-			lastKey = paletteKey{}
-			return &paletteData{handlers: lastHandlers}
+			return closedData
 		}
 		vm := read()
 		key := paletteKey{
@@ -54,7 +56,7 @@ func commandPaletteModal(read func() *ViewModel, _ func() theme.Palette, act Act
 		if lastData != nil && key.sidebarRev != 0 && key.refsRev != 0 && key.shortcutsRev != 0 && key == lastKey {
 			return lastData
 		}
-		items, handlers := buildCommandPaletteItems(vm, splits, read, act)
+		items, handlers := buildPaletteItems(vm, splits, read, act)
 		lastKey = key
 		lastHandlers = handlers
 		lastData = &paletteData{items: items, handlers: handlers}
