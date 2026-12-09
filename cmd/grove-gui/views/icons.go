@@ -80,6 +80,14 @@ var (
 	vecArrowUp      = lineIcon(10, 10, "M5 8 V2 M2.5 4.5 L5 2 L7.5 4.5")
 	vecArrowDown    = lineIcon(10, 10, "M5 2 V8 M2.5 5.5 L5 8 L7.5 5.5")
 	vecGrip         = lineIcon(10, 11, "M3.5 2.5 V2.6 M6.5 2.5 V2.6 M3.5 5.5 V5.6 M6.5 5.5 V5.6 M3.5 8.5 V8.6 M6.5 8.5 V8.6")
+
+	vecIgnoreWhitespace = lineIcon(13, 13, "M2.2 7.5 V9.6 H10.8 V7.5")
+	vecInvisibles       = lineIcon(13, 13, "M10.2 2.5 H6.2 C4.2 2.5 3.6 3.7 3.6 5 C3.6 6.3 4.2 7.5 6.2 7.5 H7.2 M7.2 2.5 V10.8 M9.6 2.5 V10.8")
+	vecWordWrap         = lineIcon(13, 13, "M2 2.8 H11 M2 6.2 H8.6 A2 2 0 0 1 8.6 10.2 H5.6 M7.3 8.6 L5.6 10.2 L7.3 11.8")
+	vecContextLess      = lineIcon(14, 13, "M1.6 6.5 H5.6 M8 3 H12.4 M8 5.3 H12.4 M8 7.7 H12.4 M8 10 H12.4")
+	vecContextMore      = lineIcon(14, 13, "M1.6 6.5 H5.6 M3.6 4.5 V8.5 M8 3 H12.4 M8 5.3 H12.4 M8 7.7 H12.4 M8 10 H12.4")
+	vecContextFull      = lineIcon(14, 13, "M3.6 2.4 V10.6 M1.9 4.1 L3.6 2.4 L5.3 4.1 M1.9 8.9 L3.6 10.6 L5.3 8.9 M8 3 H12.4 M8 5.3 H12.4 M8 7.7 H12.4 M8 10 H12.4")
+	vecSideBySide       = lineIcon(13, 13, "M2 2.5 H11 V10.5 H2 Z M6.5 2.5 V10.5")
 )
 
 func vecChevron(open bool, color s.Color) ui.Element {
@@ -113,6 +121,37 @@ func scaledBranchIcon(size float32, color s.Color) ui.Element {
 	scale := size / 11
 	w, h := 11*scale, 10*scale
 	return ui.Icon(branchIconSVG).Style(s.Width(w), s.Height(h), s.NoShrink(true), s.TextColor(color))
+}
+
+func vecMerge(color s.Color) ui.Element {
+	return ui.Box().Style(s.Width(13), s.Height(13), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+		p.Transform(ui.Translation(r.X, r.Y), func() {
+			var path ui.Path
+			path.Cap(ui.RoundCap).Join(ui.RoundJoin)
+			path.MoveTo(3.5, 2.5).LineTo(3.5, 10.5)
+			path.MoveTo(9.5, 9.5).CubeTo(9.5, 5.5, 3.5, 6.2, 3.5, 2.5)
+			p.StrokePath(&path, 1.25, color)
+			for _, dot := range []ui.Point{{X: 3.5, Y: 2.5}, {X: 3.5, Y: 10.5}, {X: 9.5, Y: 9.5}} {
+				p.Fill(ui.Rect{X: dot.X - 1.25, Y: dot.Y - 1.25, W: 2.5, H: 2.5}, color, 1.25)
+			}
+		})
+	})
+}
+
+func vecRebase(color s.Color) ui.Element {
+	return ui.Box().Style(s.Width(13), s.Height(13), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+		p.Transform(ui.Translation(r.X, r.Y), func() {
+			var path ui.Path
+			path.Cap(ui.RoundCap).Join(ui.RoundJoin)
+			path.MoveTo(3.5, 2.5).LineTo(3.5, 10.5)
+			path.MoveTo(9.5, 9.5).CubeTo(10.5, 6.5, 9.2, 3.8, 6.2, 2.8)
+			path.MoveTo(7.8, 1.8).LineTo(5.9, 2.7).LineTo(7.0, 4.4)
+			p.StrokePath(&path, 1.25, color)
+			for _, dot := range []ui.Point{{X: 3.5, Y: 2.5}, {X: 3.5, Y: 6.5}, {X: 3.5, Y: 10.5}, {X: 9.5, Y: 9.5}} {
+				p.Fill(ui.Rect{X: dot.X - 1.15, Y: dot.Y - 1.15, W: 2.3, H: 2.3}, color, 1.15)
+			}
+		})
+	})
 }
 
 var (

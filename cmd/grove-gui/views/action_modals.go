@@ -37,10 +37,6 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 	var render func(theme.Palette)
 	var onEnter func()
 	switch d.Kind {
-	case ActionBranchDrop:
-		width, capPx = 390, 380
-		noFF := ui.NewSignal(false)
-		render = func(p theme.Palette) { BranchDropModal(p, read, d, noFF, closeDialog, submit) }
 	case ActionReset:
 		width, capPx = 440, 420
 		mode := ui.NewSignal(model.ResetMixed)
@@ -329,66 +325,6 @@ func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], t
 			})
 		})
 	})
-}
-
-func BranchDropModal(p theme.Palette, read func() *ViewModel, d ActionDialog, noFF *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
-	a, b := d.Source, d.Target
-	actionHeader(p, a.Name+"  →  "+b.Name, "", closeDialog)
-	actionBody(p, read, func() {
-		ui.Dynamic(func() {
-			vm := read()
-			disabled := actionsBlocked(vm)
-			dirty := len(vm.Changes) != 0 || checkedOutDirty(*vm)
-			current := checkedOutBranch(*vm)
-			switchNote := func(branch model.BranchInfo, remoteTip string, checkout bool) string {
-				held := branchWorktree(*vm, branch)
-				switch {
-				case branch.IsRemote:
-					return remoteTip
-				case held != "":
-					return "Checked out in " + held
-				case checkout && branch.Name != current && dirty:
-					return "Commit or stash changes before switching branches."
-				}
-				return ""
-			}
-			mergeTip := switchNote(b, "Cannot merge into a remote-tracking branch", true)
-			rebaseTip := switchNote(a, "Cannot rebase a remote-tracking branch", true)
-			button := func(label, mode, tip string) {
-				row := ActionButton(p, label, BtnSecondary, disabled || tip != "", func() {
-					submit(ActionInput{DropAction: mode, Option: noFF.Get()})
-				}).Style(s.Height(max(34, p.SearchHeight)), s.Justify(s.Start), s.Width(s.Fill), s.Overflow(s.Clip))
-				if tip == "" {
-					tip = label
-				}
-				row.Tooltip(tip)
-			}
-			button("Merge '"+a.Name+"' into '"+b.Name+"'…", "merge", mergeTip)
-			ui.Checkbox(noFF, "Create merge commit (--no-ff)").Disabled(disabled || mergeTip != "").
-				Style(s.Margin(0, 0, 0, 12), s.FontSize(p.FontCaption))
-			button("Rebase '"+a.Name+"' on '"+b.Name+"'…", "rebase", rebaseTip)
-			if !b.IsRemote {
-				button("Fast-Forward '"+b.Name+"' to '"+a.Name+"'", "ff", switchNote(b, "", false))
-			}
-			var checkout []string
-			if !b.IsRemote && b.Name != current {
-				checkout = append(checkout, "'"+b.Name+"' for Merge")
-			}
-			if !a.IsRemote && a.Name != current {
-				checkout = append(checkout, "'"+a.Name+"' for Rebase")
-			}
-			if len(checkout) > 0 {
-				note := "Grove will switch to " + strings.Join(checkout, " and ") + "."
-				bg, border, fg := p.BgPane, p.BorderHairline, p.TextSecondary
-				if dirty {
-					note = "Working tree has uncommitted changes. Commit or stash changes before switching branches."
-					bg, border, fg = p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText
-				}
-				actionCallout(p, note, bg, border, fg)
-			}
-		})
-	})
-	actionFooter(p, closeDialog, nil)
 }
 
 func ResetModal(p theme.Palette, read func() *ViewModel, d ActionDialog, mode *ui.Signal[model.ResetMode], closeDialog func(), submit func(ActionInput)) {

@@ -2739,7 +2739,7 @@ func TestV4AsymmetricFontBounds(t *testing.T) {
 						ui.Column().Label("Tag row").Children(func() {
 							explorerRef(func() theme.Palette { return p }, func() *ViewModel { return &vm },
 								explorerEntry{id: "refs/tags/v4", label: "v4", glyph: refTag, tag: model.TagInfo{Name: "v4"}},
-								Actions{}, ui.NewSignal(""), ui.NewSignal(""))
+								Actions{}, ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal(branchDropPrompt{}))
 						})
 						ui.Column().Label("Stash row").Children(func() {
 							explorerStash(p, &vm, model.StashItem{Ref: "stash@{2}", Message: "Fixture stash"}, Actions{})
@@ -3095,6 +3095,8 @@ func TestV4NativeBranchCommitAndStashActions(t *testing.T) {
 		{Name: "develop", FullRef: "refs/heads/develop", IsCurrent: true},
 		{Name: "topic", FullRef: "refs/heads/topic"},
 	}
+	vm.SelectedWorktree = &vm.SelectedRepo.Worktrees[0]
+	vm.SelectedWorktreePath = vm.SelectedWorktree.Path
 	vm.SelectedWorktree.Branch = "develop"
 	vm.SelectedWorktree.IsDirty = false
 	vm.Commits = []model.CommitItem{{Hash: "123456789abc", Subject: "Commit menu specimen", Body: "Full body", HasBody: true}}
@@ -3104,6 +3106,7 @@ func TestV4NativeBranchCommitAndStashActions(t *testing.T) {
 	snapshot := ui.NewSignal(&vm)
 	var dialog ActionDialog
 	var input ActionInput
+	var mergedSource, mergedTarget, rebasedSource, rebasedOnto string
 	publish := func(apply func(*ViewModel)) {
 		next := *snapshot.Peek()
 		apply(&next)
@@ -3118,6 +3121,8 @@ func TestV4NativeBranchCommitAndStashActions(t *testing.T) {
 			},
 			CloseActionDialog:     func() { publish(func(vm *ViewModel) { vm.ActionDialog = nil }) },
 			SubmitActionDialog:    func(_ uint64, submitted ActionInput) { input = submitted },
+			MergeBranchInto:       func(sourceRef, targetBranch string) { mergedSource, mergedTarget = sourceRef, targetBranch },
+			RebaseBranchOnto:      func(sourceBranch, ontoRef string) { rebasedSource, rebasedOnto = sourceBranch, ontoRef },
 			FileHistory:           func(file string) { publish(func(vm *ViewModel) { vm.CommitFileFilter = file }) },
 			ClearCommitFileFilter: func() { publish(func(vm *ViewModel) { vm.CommitFileFilter = "" }) },
 			SelectStash: func(item model.StashItem) {
@@ -3169,24 +3174,36 @@ func TestV4NativeBranchCommitAndStashActions(t *testing.T) {
 	}
 	self := source.Center()
 	tester.Drag(self, ui.Point{X: self.X + 20, Y: self.Y})
-	if dialog.Kind != "" {
-		t.Fatal("self drop opened a dialog")
+	if tester.HasText("Switches to topic") || dialog.Kind != "" {
+		t.Fatal("self drop opened a branch drop popover or dialog")
 	}
 	tester.Drag(source.Center(), target.Center())
-	for _, label := range []string{"develop  →  topic", "Merge 'develop' into 'topic'…", "Rebase 'develop' on 'topic'…", "Fast-Forward 'topic' to 'develop'"} {
-		if !tester.HasText(label) {
-			t.Errorf("branch drop dialog missing %q", label)
+	if dialog.Kind != "" {
+		t.Fatalf("branch drop should use anchored popover, not modal dialog %+v", dialog)
+	}
+	for _, forbidden := range []string{"Create merge commit (--no-ff)", "Fast-Forward 'topic' to 'develop'", "Cancel"} {
+		if tester.HasText(forbidden) {
+			t.Errorf("branch drop popover should not show %q", forbidden)
 		}
 	}
-	if dialog.Source.FullRef != "refs/heads/develop" || dialog.Target.FullRef != "refs/heads/topic" {
-		t.Fatalf("unexpected drop payload %+v", dialog)
+	if _, ok := tester.AccessByRole(ui.RoleButton, "Merge 'develop' into 'topic'"); !ok {
+		t.Fatal("branch drop popover missing Merge action")
 	}
-	click("Create merge commit (--no-ff)")
-	click("Merge 'develop' into 'topic'…")
-	if input.DropAction != "merge" || !input.Option {
-		t.Fatalf("merge submit input = %+v", input)
+	if _, ok := tester.AccessByRole(ui.RoleButton, "Rebase 'develop' onto 'topic'"); !ok {
+		t.Fatal("branch drop popover missing Rebase action")
 	}
-	click("Cancel")
+	click("Merge 'develop' into 'topic'")
+	if mergedSource != "refs/heads/develop" || mergedTarget != "refs/heads/topic" {
+		t.Fatalf("merge drop = (%q, %q), want (refs/heads/develop, refs/heads/topic)", mergedSource, mergedTarget)
+	}
+	if _, ok := tester.AccessByRole(ui.RoleButton, "Merge 'develop' into 'topic'"); ok {
+		t.Fatal("branch drop popover stayed open after choosing Merge")
+	}
+	tester.Drag(source.Center(), target.Center())
+	click("Rebase 'develop' onto 'topic'")
+	if rebasedSource != "refs/heads/develop" || rebasedOnto != "refs/heads/topic" {
+		t.Fatalf("rebase drop = (%q, %q), want (refs/heads/develop, refs/heads/topic)", rebasedSource, rebasedOnto)
+	}
 	menu("Commit menu specimen", "Cherry-Pick Commit", "Revert Commit", "Reset 'develop' to Here…", "New Branch Here…", "Create Tag Here…",
 		"Copy Commit SHA", "Copy Commit Message")
 	choose("Copy Commit Message")
@@ -4297,12 +4314,18 @@ func TestV22NativeDiffAndSettingsLayout(t *testing.T) {
 							}
 						}
 					}
-					check("Prev Change", "Next Change", "Ignore whitespace changes", "1/2", "Unified", "Side-by-Side")
+					check("Prev Change", "Next Change", "Ignore whitespace changes", "Show invisible characters", "Wrap lines", "Show fewer context lines", "Show more context lines", "Show entire file", "1/2", "Side-by-Side")
 					breadcrumb, _ := tester.Find(vm.CurrentDiff.Path)
-					for _, label := range []string{"1/2", "Next Change", "Ignore whitespace changes"} {
+					for _, label := range []string{"1/2", "Next Change"} {
 						r, _ := tester.Find(label)
 						if r.Y < breadcrumb.Y+breadcrumb.H {
 							t.Errorf("%s should be below the file header: %+v, breadcrumb=%+v", label, r, breadcrumb)
+						}
+					}
+					for _, label := range []string{"Ignore whitespace changes", "Side-by-Side"} {
+						r, _ := tester.Find(label)
+						if r.Y < breadcrumb.Y || r.Y+r.H > breadcrumb.Y+breadcrumb.H {
+							t.Errorf("%s should sit inside the file header row: %+v, breadcrumb=%+v", label, r, breadcrumb)
 						}
 					}
 					v6Click(t, tester, "Next Change")
@@ -5017,5 +5040,142 @@ func TestTableDiffMovaHeadersWidthsAndInspector(t *testing.T) {
 	}
 	if r1New.Y+r1New.H > r2Old.Y || r2New.Y+r2New.H > r3Old.Y {
 		t.Fatalf("first-frame modified rows overlapped: r1New=%+v r2Old=%+v r2New=%+v r3Old=%+v", r1New, r2Old, r2New, r3Old)
+	}
+}
+
+func TestBranchDropPopoverFlowAndGuards(t *testing.T) {
+	vm := sampleViewModel()
+	vm.SelectedWorktree = &vm.SelectedRepo.Worktrees[0]
+	vm.SelectedWorktreePath = vm.SelectedWorktree.Path
+	vm.SelectedWorktree.Branch = "develop"
+	vm.SelectedWorktree.IsDirty = false
+	vm.Changes = nil
+	vm.SelectedRepo.StagedCount, vm.SelectedRepo.UnstagedCount, vm.SelectedRepo.UntrackedCount = 0, 0, 0
+	vm.SelectedRepo.Worktrees = append(vm.SelectedRepo.Worktrees, model.WorktreeInfo{
+		Path: "/work/pineapple/wt-locked", Branch: "locked",
+	})
+	vm.Branches = []model.BranchInfo{
+		{Name: "develop", FullRef: "refs/heads/develop", IsCurrent: true},
+		{Name: "topic", FullRef: "refs/heads/topic"},
+		{Name: "locked", FullRef: "refs/heads/locked"},
+		{Name: "origin/main", FullRef: "refs/remotes/origin/main", IsRemote: true},
+		{Name: "origin/dev", FullRef: "refs/remotes/origin/dev", IsRemote: true},
+	}
+	snap := ui.NewSignal(&vm)
+	var merges, rebases [][2]string
+	tester := ui.NewTester(func() {
+		LiveRoot(snap, Actions{
+			MergeBranchInto:  func(src, dst string) { merges = append(merges, [2]string{src, dst}) },
+			RebaseBranchOnto: func(src, onto string) { rebases = append(rebases, [2]string{src, onto}) },
+		}, nil)
+	}, 960, 600)
+
+	findRow := func(label string) ui.Rect {
+		t.Helper()
+		r, ok := tester.Find(label)
+		if !ok {
+			t.Fatalf("missing row %q", label)
+		}
+		return r
+	}
+
+	dev := findRow("Branch develop")
+	topic := findRow("Branch topic")
+	locked := findRow("Branch locked")
+	originMain := findRow("Branch origin/main")
+	originDev := findRow("Branch origin/dev")
+
+	// 1. Remote -> Remote drop is ignored (neither merge nor rebase is valid).
+	tester.Drag(originMain.Center(), originDev.Center())
+	if _, ok := tester.AccessByRole(ui.RolePopup, "Branch drop actions"); ok {
+		t.Fatal("remote->remote drop should not open popover")
+	}
+
+	// 2. Local -> Local opens anchored popover beside target row, Escape dismisses.
+	tester.Drag(dev.Center(), topic.Center())
+	mergeRect, ok := tester.Find("Merge 'develop' into 'topic'")
+	if !ok {
+		t.Fatal("missing Merge action button in anchored popover")
+	}
+	if mergeRect.X < topic.X+topic.W {
+		t.Fatalf("popover expected to open to the right of target row: merge=%+v target=%+v", mergeRect, topic)
+	}
+	if !tester.HasText("Switches to topic") {
+		t.Fatal("expected inline switch hint on Merge row")
+	}
+	tester.Key(0, ui.KeyEscape)
+	if _, ok := tester.AccessByRole(ui.RoleButton, "Merge 'develop' into 'topic'"); ok {
+		t.Fatal("Escape did not close branch drop popover")
+	}
+
+	// 3. Keyboard shortcut 'R' triggers Rebase and closes popover.
+	tester.Drag(dev.Center(), topic.Center())
+	tester.Key(0, ui.KeyR)
+	if len(rebases) != 1 || rebases[0] != [2]string{"refs/heads/develop", "refs/heads/topic"} {
+		t.Fatalf("KeyR rebases = %+v", rebases)
+	}
+	if _, ok := tester.AccessByRole(ui.RoleButton, "Rebase 'develop' onto 'topic'"); ok {
+		t.Fatal("popover stayed open after KeyR")
+	}
+
+	// 4. Arrow navigation (Down -> Down -> Enter) chooses Rebase; Down -> Enter chooses Merge.
+	tester.Drag(dev.Center(), topic.Center())
+	tester.Key(0, ui.KeyDown)
+	tester.Key(0, ui.KeyEnter)
+	if len(merges) != 1 || merges[0] != [2]string{"refs/heads/develop", "refs/heads/topic"} {
+		t.Fatalf("Down+Enter merges = %+v", merges)
+	}
+
+	// 5. Remote -> Local disables Rebase ("Remote branch") and enables Merge.
+	tester.Drag(originMain.Center(), topic.Center())
+	if btn, ok := tester.AccessByRole(ui.RoleButton, "Merge 'origin/main' into 'topic'"); !ok || btn.Disabled {
+		t.Fatalf("remote->local Merge = %+v (ok=%v), want enabled", btn, ok)
+	}
+	if btn, ok := tester.AccessByRole(ui.RoleButton, "Rebase 'origin/main' onto 'topic'"); !ok || !btn.Disabled {
+		t.Fatalf("remote->local Rebase = %+v (ok=%v), want disabled", btn, ok)
+	}
+	tester.Key(0, ui.KeyEscape)
+
+	// 6. Local -> Remote disables Merge ("Remote branch") and enables Rebase.
+	tester.Drag(dev.Center(), originMain.Center())
+	if btn, ok := tester.AccessByRole(ui.RoleButton, "Merge 'develop' into 'origin/main'"); !ok || !btn.Disabled {
+		t.Fatalf("local->remote Merge = %+v (ok=%v), want disabled", btn, ok)
+	}
+	if btn, ok := tester.AccessByRole(ui.RoleButton, "Rebase 'develop' onto 'origin/main'"); !ok || btn.Disabled {
+		t.Fatalf("local->remote Rebase = %+v (ok=%v), want enabled", btn, ok)
+	}
+	tester.Key(0, ui.KeyEscape)
+
+	// 7. Worktree-held target disables Merge with short worktree basename.
+	tester.Drag(dev.Center(), locked.Center())
+	if btn, ok := tester.AccessByRole(ui.RoleButton, "Merge 'develop' into 'locked'"); !ok || !btn.Disabled {
+		t.Fatalf("worktree-held Merge = %+v (ok=%v), want disabled", btn, ok)
+	}
+	if !tester.HasText("Checked out in wt-locked") {
+		t.Fatal("missing worktree basename hint for locked target")
+	}
+	tester.Key(0, ui.KeyEscape)
+
+	// 8. Dirty working tree disables Merge (requires switch to topic) while keeping Rebase enabled (develop is current), and fits at 18px font.
+	dirty := vm
+	dirty.Changes = []model.FileChange{{Path: "dirty.go", Status: "M"}}
+	dirty.UIFontSize = 18
+	snap.Set(&dirty)
+	tester.Frame()
+	dev = findRow("Branch develop")
+	topic = findRow("Branch topic")
+	tester.Drag(dev.Center(), topic.Center())
+	if btn, ok := tester.AccessByRole(ui.RoleButton, "Merge 'develop' into 'topic'"); !ok || !btn.Disabled {
+		t.Fatalf("dirty-tree Merge = %+v (ok=%v), want disabled", btn, ok)
+	}
+	if btn, ok := tester.AccessByRole(ui.RoleButton, "Rebase 'develop' onto 'topic'"); !ok || btn.Disabled {
+		t.Fatalf("dirty-tree Rebase on current branch = %+v (ok=%v), want enabled", btn, ok)
+	}
+	if !tester.HasText("Commit or stash changes first") {
+		t.Fatal("missing dirty working tree hint on Merge row")
+	}
+	rebaseRect, ok := tester.Find("Rebase 'develop' onto 'topic'")
+	if !ok || rebaseRect.X+rebaseRect.W > 960 || rebaseRect.Y+rebaseRect.H > 600 {
+		t.Fatalf("large-font popover clipped outside 960x600 window: %+v", rebaseRect)
 	}
 }

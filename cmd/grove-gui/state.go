@@ -924,6 +924,8 @@ func (c *Controller) Actions() views.Actions {
 		ToggleIgnoreWhitespace: c.toggleIgnoreWhitespace,
 		ToggleIgnoreComments:   c.toggleIgnoreComments,
 		ToggleHideFormatting:   c.toggleHideFormatting,
+		ToggleShowInvisibles:   c.toggleShowInvisibles,
+		ToggleWordWrap:         c.toggleWordWrap,
 		OpenFileExternal:       func(path string) { c.openFile(path, false) },
 		RevealFileInFinder:     func(path string) { c.openFile(path, true) },
 		FileHistory:            c.setCommitFileFilter,
@@ -970,7 +972,9 @@ func (c *Controller) Actions() views.Actions {
 		FastForwardBranch:      c.fastForwardBranch,
 		FastForwardBranchTo:    c.fastForwardBranchTo,
 		MergeBranch:            c.mergeBranch,
+		MergeBranchInto:        c.mergeBranchInto,
 		RebaseBranch:           c.rebaseBranch,
+		RebaseBranchOnto:       c.rebaseBranchOnto,
 		ContinueOperation:      c.continueOperation,
 		AbortOperation:         c.abortOperation,
 

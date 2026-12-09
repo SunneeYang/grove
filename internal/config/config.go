@@ -59,6 +59,8 @@ type UIConfig struct {
 	IgnoreWhitespace  bool    `toml:"ignore_whitespace,omitempty"`
 	IgnoreComments    bool    `toml:"ignore_comments,omitempty"`
 	HideFormatting    bool    `toml:"hide_formatting,omitempty"`
+	ShowInvisibles    bool    `toml:"show_invisibles,omitempty"`
+	WordWrap          bool    `toml:"word_wrap,omitempty"`
 	FontSize          int     `toml:"font_size"`
 	MonoFontSize      int     `toml:"mono_font_size"`
 	Appearance        string  `toml:"appearance,omitempty"`

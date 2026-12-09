@@ -548,10 +548,10 @@ func renderFrame(titleLeft, titleRight, bottomRight string, lines []string, w, h
 	b := lipgloss.RoundedBorder()
 	border := lipgloss.NewStyle().Foreground(color)
 	left, right := "", ""
-	if titleLeft != "" {
+	if ansi.Strip(titleLeft) != "" {
 		left = " " + clip(titleLeft, w-6) + " "
 	}
-	if titleRight != "" {
+	if ansi.Strip(titleRight) != "" {
 		right = " " + titleRight + " "
 	}
 	if lipgloss.Width(left+right) > w-5 {

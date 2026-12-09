@@ -27,6 +27,9 @@ type diffCanvas struct {
 	semanticView   bool
 	semanticCursor int
 	semanticQuery  string
+	diffQuery      string
+	diffMatches    []int
+	diffMatch      int
 	movesOpen      bool
 	moveCursor     int
 	moveOffset     int
@@ -221,6 +224,46 @@ func (m *app) rebuildDiffRows() {
 		}
 		s.splitCounts[i+1] = s.splitCounts[i].with(k).with(r.pair[1].Kind)
 	}
+	m.rebuildDiffMatches(false)
+}
+
+func (m *app) rebuildDiffMatches(jump bool) {
+	s := &m.stage
+	s.diffMatches = s.diffMatches[:0]
+	q := strings.ToLower(s.diffQuery)
+	if q == "" {
+		s.diffMatch = 0
+		return
+	}
+	if s.splitDiff() {
+		for i, r := range s.splitRows {
+			if strings.Contains(strings.ToLower(r.header), q) ||
+				strings.Contains(strings.ToLower(r.pair[0].Text), q) ||
+				strings.Contains(strings.ToLower(r.pair[1].Text), q) {
+				s.diffMatches = append(s.diffMatches, i)
+			}
+		}
+	} else {
+		for i, l := range s.lines {
+			if strings.Contains(strings.ToLower(l.Text), q) {
+				s.diffMatches = append(s.diffMatches, i)
+			}
+		}
+	}
+	if len(s.diffMatches) == 0 {
+		s.diffMatch = 0
+		return
+	}
+	if jump {
+		i, _ := slices.BinarySearch(s.diffMatches, s.offset)
+		if i >= len(s.diffMatches) {
+			i = 0
+		}
+		s.diffMatch = i
+		m.setPatchOffset(s.diffMatches[i])
+	} else {
+		s.diffMatch = clamp(s.diffMatch, 0, len(s.diffMatches)-1)
+	}
 }
 
 func (m *app) patchLineCount() int {
@@ -248,6 +291,7 @@ func (m *app) toggleSplit() {
 	if marks := s.marks(); i < len(marks) {
 		s.offset = marks[i]
 	}
+	m.rebuildDiffMatches(false)
 }
 
 func (m *app) nearestGap() int {
@@ -308,7 +352,11 @@ func (m *app) setAllGaps(expand bool) {
 func (m *app) patchKey(k string) tea.Cmd {
 	s := &m.stage
 	if s.mode == stageCommits && s.metadata && s.b.sha == "" {
-		if index, ok := listMove(k, s.metadataOffset, len(metadataLines(s.detail)), max(4, m.height/4)); ok {
+		if k == "y" && s.detail.Hash != "" {
+			return m.copyText(s.detail.Hash, shortSHA(s.detail.Hash))
+		}
+		rect := m.stageRects(m.layoutRects().panes[paneStage].inner()).diff
+		if index, ok := listMove(k, s.metadataOffset, len(m.styledMetadataLines(max(1, rect.w))), max(4, m.height/4)); ok {
 			s.metadataOffset = index
 		}
 		return nil
@@ -411,6 +459,21 @@ func (m *app) patchKey(k string) tea.Cmd {
 		if row := m.nearestGap(); row >= 0 {
 			m.expandGap(row)
 		}
+	case "n", "N":
+		if len(s.diffMatches) > 0 {
+			step := 1
+			if k == "N" {
+				step = len(s.diffMatches) - 1
+			}
+			s.diffMatch = (s.diffMatch + step) % len(s.diffMatches)
+			m.setPatchOffset(s.diffMatches[s.diffMatch])
+		}
+	case "y":
+		if slices.Contains(s.visibleHunks, s.hunk) {
+			if code := hunkCopyText(s.patch.Hunks[s.hunk]); code != "" {
+				return m.copyText(code, "hunk code")
+			}
+		}
 	case " ":
 		if s.mode == stageChanges && m.busy == "" && slices.Contains(s.visibleHunks, s.hunk) {
 			file, ok := s.file()
@@ -423,10 +486,38 @@ func (m *app) patchKey(k string) tea.Cmd {
 				return "Updated index hunk", svc.StageHunk(ctx, target, file.Path, hunk, file.Staged)
 			})
 		}
-	case "a", "d":
+	case "d":
+		if s.mode == stageChanges && s.textDiff() && m.busy == "" && slices.Contains(s.visibleHunks, s.hunk) {
+			if file, ok := s.file(); ok && !file.Staged && file.Status != "?" {
+				hunk, svc, target := s.patch.Hunks[s.hunk], m.svc.diff, m.active.target()
+				s.wantFile = file
+				m.openConfirm("Discard Hunk", "Discard hunk "+hunk.Header+" in "+file.Path+"?", true, "", func(ctx context.Context, _ bool) (string, error) {
+					return "Discarded hunk in " + file.Path, svc.DiscardHunk(ctx, target, file.Path, hunk)
+				})
+				return nil
+			}
+		}
+		return m.fileKey(k)
+	case "a":
 		return m.fileKey(k)
 	}
 	return nil
+}
+
+func hunkCopyText(hunk model.DiffHunk) string {
+	var kept, deleted []string
+	for _, l := range hunk.Lines {
+		switch l.Kind {
+		case model.DiffContext, model.DiffAddition:
+			kept = append(kept, l.Text)
+		case model.DiffDeletion:
+			deleted = append(deleted, l.Text)
+		}
+	}
+	if len(kept) > 0 {
+		return strings.Join(kept, "\n")
+	}
+	return strings.Join(deleted, "\n")
 }
 
 type diffMarks [3]int
@@ -594,9 +685,16 @@ func (m *app) diffHeader(file model.FileChange, w int) ([]string, []diffButton) 
 	} else if structural && st.CommentOnly {
 		badge = "Comments only"
 	}
-	right = ""
+	var rightParts []string
+	if s.horizontal > 0 {
+		rightParts = append(rightParts, fmt.Sprintf("col +%d", s.horizontal))
+	}
 	if i, ok := slices.BinarySearch(s.visibleHunks, s.hunk); ok {
-		right = m.styles.Muted.Render(fmt.Sprintf("hunk %d/%d ", i+1, len(s.visibleHunks)))
+		rightParts = append(rightParts, fmt.Sprintf("hunk %d/%d", i+1, len(s.visibleHunks)))
+	}
+	right = ""
+	if len(rightParts) > 0 {
+		right = m.styles.Muted.Render(strings.Join(rightParts, " · ") + " ")
 	}
 	rightChipW := lipgloss.Width(right)
 	left, used := "", 0
@@ -624,6 +722,15 @@ func (m *app) diffHeader(file model.FileChange, w int) ([]string, []diffButton) 
 	add("w Ws", "w", m.cfg.UI.IgnoreWhitespace, lipgloss.AdaptiveColor{}, lipgloss.AdaptiveColor{})
 	if n := len(s.moves()); n > 0 {
 		add(fmt.Sprintf("m ↕ %d moved", n), "m", s.movesOpen, tuiRenamed, tuiRenamedBg)
+	}
+	if s.diffQuery != "" {
+		matchLabel := fmt.Sprintf("/%s 0/0", clip(terminalText(s.diffQuery), 12))
+		fg, bg := tuiHealthErr, tuiRemovedBg
+		if len(s.diffMatches) > 0 {
+			matchLabel = fmt.Sprintf("/%s %d/%d", clip(terminalText(s.diffQuery), 12), s.diffMatch+1, len(s.diffMatches))
+			fg, bg = tuiAccent, tuiAccentSubtle
+		}
+		add(matchLabel, "n", true, fg, bg)
 	}
 	if badge != "" {
 		add(badge, "", false, tuiModified, tuiModifiedBg)
@@ -738,7 +845,7 @@ func (m *app) patchLines(w, h int) []string {
 				}
 				body = fit(style.Render(fit(g.label(s.expandedGaps[g.id]), layout.codeW)), layout.codeW)
 			} else {
-				body = fit(m.renderDiffRow(i, layout.codeW, file.Staged), layout.codeW)
+				body = fit(m.renderDiffRow(i, layout.codeW), layout.codeW)
 			}
 		} else {
 			body = emptyRow
@@ -764,8 +871,19 @@ func centerDiff(notice string, w, h int) []string {
 	return lines
 }
 
-func (m *app) renderDiffRow(i, w int, staged bool) string {
+func (m *app) renderDiffRow(i, w int) string {
 	s, styles := &m.stage, m.styles
+	if len(s.diffMatches) > 0 {
+		if mi, found := slices.BinarySearch(s.diffMatches, i); found {
+			if mi == s.diffMatch {
+				styles.DiffGutter = styles.DiffGutter.Foreground(tuiAccent).Bold(true)
+				styles.DiffGutterRule = styles.DiffGutterRule.Foreground(tuiAccent)
+			} else {
+				styles.DiffGutter = styles.DiffGutter.Foreground(tuiModified)
+				styles.DiffGutterRule = styles.DiffGutterRule.Foreground(tuiModified)
+			}
+		}
+	}
 	hi, head := slices.BinarySearch(s.marks(), i)
 	active := head && s.visibleHunks[hi] == s.hunk
 	if head && !active {
@@ -773,15 +891,21 @@ func (m *app) renderDiffRow(i, w int, staged bool) string {
 	}
 	hint := ""
 	if active && s.mode == stageChanges {
-		hint = "[Space] Stage Hunk"
-		if staged {
-			hint = "[Space] Unstage Hunk"
-		}
-		if n := w - lipgloss.Width(hint) - 1; n >= 22 {
-			w = n
-			hint = styles.DiffHunkRange.Render(" " + hint)
-		} else {
-			hint = ""
+		f, _ := s.file()
+		for _, candidate := range []string{"[Space] Stage Hunk · [d] Discard", "[Space] Stage Hunk"} {
+			if f.Staged {
+				candidate = "[Space] Unstage Hunk"
+			} else if f.Status == "?" {
+				candidate = "[Space] Stage Hunk"
+			}
+			if n := w - lipgloss.Width(candidate) - 1; n >= 22 {
+				w = n
+				hint = styles.DiffHunkRange.Render(" " + candidate)
+				break
+			}
+			if f.Staged || f.Status == "?" {
+				break
+			}
 		}
 	}
 	if s.splitDiff() {

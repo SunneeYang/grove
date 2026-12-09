@@ -479,7 +479,12 @@ func (m *app) settingsFieldWidth() int {
 }
 
 func (m *app) settingsCapacity() int {
-	return max(1, min(24, m.height-4)-3)
+	maxH := min(24, m.height-4)
+	chrome := 3
+	if maxH >= 5 {
+		chrome = 4
+	}
+	return max(1, maxH-chrome)
 }
 
 func (m *app) settingsContent(d *dialog, w int) (string, string, []string, int, string) {

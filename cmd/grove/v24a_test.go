@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"grove/internal/config"
+	"grove/internal/core/diff"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
 )
@@ -397,5 +399,182 @@ func TestV24ChromeRespectsNoColor(t *testing.T) {
 		if strings.Contains(view, "\x1b[") {
 			t.Fatalf("NO_COLOR view contains SGR: %q", view)
 		}
+	}
+}
+
+func TestTUIWorkflowAndVisualUpgrades(t *testing.T) {
+	w, m := appFixture(t, "")
+	m.width, m.height = 144, 40
+	var clipboard bytes.Buffer
+	m.output = &clipboard
+
+	// 1. Slash-delimited branch folder tree, Healthy=Silence on clean Local Changes, and ref copy (y).
+	if _, err := w.svc.branch.CreateBranch(t.Context(), w.dirty, "feature/alpha", "HEAD", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.branch.CreateBranch(t.Context(), w.dirty, "feature/beta", "HEAD", false); err != nil {
+		t.Fatal(err)
+	}
+	keys(t, m, "R")
+	rows := m.refRows()
+	dirIdx := slices.IndexFunc(rows, func(r refRow) bool { return r.kind == "branch-dir" && r.name == "feature" && r.count == 2 })
+	if dirIdx < 0 {
+		t.Fatalf("expected collapsible branch-dir for feature/*: %+v", rows)
+	}
+	// Toggle branch folder collapse and re-expand.
+	keys(t, m, "2")
+	m.refIndex = dirIdx
+	keys(t, m, "space")
+	if slices.ContainsFunc(m.refRows(), func(r refRow) bool { return r.name == "feature/alpha" }) {
+		t.Fatal("collapsing branch-dir did not hide nested branches")
+	}
+	keys(t, m, "space")
+	chooseRef(t, m, "branch", "feature/alpha")
+	keys(t, m, "y")
+	if want := base64.StdEncoding.EncodeToString([]byte("feature/alpha")); !strings.Contains(clipboard.String(), want) {
+		t.Fatalf("ref copy got %q, want %q", clipboard.String(), want)
+	}
+
+	// 2. Quick stage toggle (\), workspace group Enter fold with dirty summary, and Ctrl+W input erase.
+	keys(t, m, "\\")
+	if m.stage.mode != stageChanges {
+		t.Fatalf("\\ did not switch to Local Changes: %v", m.stage.mode)
+	}
+	keys(t, m, "\\")
+	if m.stage.mode != stageCommits {
+		t.Fatalf("\\ did not switch back to All Commits: %v", m.stage.mode)
+	}
+	keys(t, m, "1", "<", "enter")
+	if !m.folded[m.rows[0].group] {
+		t.Fatal("Enter on workspace group header did not fold group")
+	}
+	assertContains(t, ansi.Strip(m.workspaceRow(m.rows[0], true, 34)), "dirty")
+	keys(t, m, "enter")
+	if got := editInput("hello world  ", tea.KeyMsg{Type: tea.KeyCtrlW}); got != "hello " {
+		t.Fatalf("Ctrl+W editInput = %q, want %q", got, "hello ")
+	}
+
+	// 3. Command Palette dynamic targets (repos, worktrees, branches + Checkout ranking) & Ctrl+N navigation.
+	keys(t, m, ":", "checkout feature/alpha")
+	actions := filterActions(m.paletteActions(), m.dialog.query)
+	if len(actions) == 0 || actions[0].scope != "checkout-branch" || actions[0].subtarget != "feature/alpha" {
+		t.Fatalf("checkout query did not rank checkout-branch first: %+v", actions)
+	}
+	drain(t, m, special(m, tea.KeyCtrlU))
+	keys(t, m, "clean-repo")
+	actions = filterActions(m.paletteActions(), m.dialog.query)
+	if len(actions) == 0 || actions[0].scope != "select-repo" || actions[0].target != w.clean {
+		t.Fatalf("palette missing repo target: %+v", actions)
+	}
+	drain(t, m, special(m, tea.KeyCtrlN))
+	drain(t, m, special(m, tea.KeyCtrlP))
+	keys(t, m, "enter")
+	if m.active.target() != w.clean || m.focus != paneStage {
+		t.Fatalf("palette repo jump failed: active=%q focus=%v", m.active.target(), m.focus)
+	}
+	// Clean repo Local Changes row omits amber 0 count.
+	if line := ansi.Strip(m.refLines(m.refRows(), 28, 2)[0]); strings.Contains(line, " 0") {
+		t.Fatalf("clean repo Local Changes showed zero count: %q", line)
+	}
+
+	// 4. In-diff search (/ + n/N + Esc), hunk code copy (y), Discard Active Hunk (d), and Enter dismisses Result dialog.
+	var baseSrc strings.Builder
+	baseSrc.WriteString("package multi\n\n")
+	for i := range 40 {
+		fmt.Fprintf(&baseSrc, "var Line%02d = %d\n", i, i)
+	}
+	writeFile(t, w.clean, "hunks.go", baseSrc.String())
+	if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{"hunks.go"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Multi-hunk fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	edited := strings.NewReplacer("var Line02 = 2", "var NeedleOne = 2", "var Line35 = 35", "var NeedleTwo = 35").Replace(baseSrc.String())
+	writeFile(t, w.clean, "hunks.go", edited)
+	keys(t, m, "R", "\\")
+	selectFile(t, m, "hunks.go", false)
+	clipboard.Reset()
+	keys(t, m, "y")
+	if want := base64.StdEncoding.EncodeToString([]byte("hunks.go")); !strings.Contains(clipboard.String(), want) {
+		t.Fatalf("file path copy got %q", clipboard.String())
+	}
+	keys(t, m, "tab")
+	if len(m.stage.visibleHunks) != 2 {
+		t.Fatalf("expected 2 hunks, got %d", len(m.stage.visibleHunks))
+	}
+	keys(t, m, "/", "Needle", "enter")
+	if len(m.stage.diffMatches) != 2 || m.stage.diffMatch != 0 {
+		t.Fatalf("diff search matches = %v idx=%d", m.stage.diffMatches, m.stage.diffMatch)
+	}
+	assertContains(t, ansi.Strip(strings.Join(m.patchLines(88, 20), "\n")), "/Needle 1/2")
+	keys(t, m, "n")
+	if m.stage.diffMatch != 1 {
+		t.Fatalf("n did not advance diff match: %d", m.stage.diffMatch)
+	}
+	keys(t, m, "esc")
+	if m.stage.diffQuery != "" {
+		t.Fatal("Esc did not clear diff search")
+	}
+	// Copy active hunk code (second hunk), then discard only the second hunk.
+	clipboard.Reset()
+	keys(t, m, "y")
+	encoded := strings.TrimSuffix(strings.TrimPrefix(clipboard.String(), "\x1b]52;c;"), "\x07")
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || !strings.Contains(string(decoded), "NeedleTwo") {
+		t.Fatalf("hunk code copy = %q (%v), want NeedleTwo", string(decoded), err)
+	}
+	keys(t, m, "d")
+	if m.dialog == nil || m.dialog.title != "Discard Hunk" {
+		t.Fatalf("d in unstaged diff did not open Discard Hunk: %+v", m.dialog)
+	}
+	keys(t, m, "enter")
+	if m.dialog == nil || m.dialog.kind != "results" {
+		t.Fatalf("discard hunk did not show results: %+v", m.dialog)
+	}
+	keys(t, m, "enter")
+	if m.dialog != nil {
+		t.Fatal("Enter did not dismiss results modal")
+	}
+	afterBytes, err := os.ReadFile(filepath.Join(w.clean, "hunks.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := string(afterBytes)
+	if !strings.Contains(after, "NeedleOne") || strings.Contains(after, "NeedleTwo") {
+		t.Fatalf("DiscardHunk did not selectively revert second hunk:\n%s", after)
+	}
+
+	// 5. Commit >72 danger counter, Ready-to-continue banner, minimap drag scrub, and clean modal border.
+	keys(t, m, "c", strings.Repeat("x", 73))
+	assertContains(t, ansi.Strip(m.View()), "73/50 ✕")
+	keys(t, m, "esc")
+	m.dialog = &dialog{kind: "help"}
+	helpTop := strings.SplitN(ansi.Strip(m.dialogView(100, 30)), "\n", 2)[0]
+	if strings.Contains(helpTop, "─  ─╮") {
+		t.Fatalf("empty modal context left blank gap in top border: %q", helpTop)
+	}
+	m.dialog = nil
+	m.data.op = model.RepoOperationState{Kind: model.OpMerge, InProgress: true}
+	assertContains(t, ansi.Strip(m.conflictBanner(80)), "READY TO CONTINUE")
+	m.data.op = model.RepoOperationState{}
+	// First click on toast pill dismisses it; next click on mode pill toggles stage.
+	_, cmd := m.Update(tea.MouseMsg{X: m.width - 4, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	drain(t, m, cmd)
+	if m.toast.text != "" {
+		t.Fatalf("clicking toast did not dismiss it: %q", m.toast.text)
+	}
+	_, cmd = m.Update(tea.MouseMsg{X: m.width - 4, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	drain(t, m, cmd)
+	if m.stage.mode != stageCommits {
+		t.Fatalf("top bar mode pill click did not toggle stage: %v", m.stage.mode)
+	}
+	keys(t, m, "\\")
+	m.stage.focus, m.stage.split = stageDiff, false
+	m.stage.lines = make([]model.DiffLine, 100)
+	diffRect := m.stageRects(m.layoutRects().panes[paneStage].inner()).diff
+	m.Update(tea.MouseMsg{X: diffRect.x + diffRect.w - 1, Y: diffRect.y + diffRect.h - 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionMotion})
+	if m.stage.offset == 0 {
+		t.Fatal("minimap drag motion did not scrub diff offset")
 	}
 }

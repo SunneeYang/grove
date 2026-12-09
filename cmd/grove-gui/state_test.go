@@ -2282,14 +2282,15 @@ func TestV4BranchAndCommitActions(t *testing.T) {
 		t.Fatalf("tag points to %s, want %s", got, source)
 	}
 	writeFixture(t, repo, "code.go", "dirty\n")
-	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionBranchDrop, Source: local("source"), Target: local("merge-target")})
-	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{DropAction: "merge"})
+	h.act.MergeBranchInto("refs/heads/source", "refs/heads/merge-target")
 	h.await(t, "dirty checkout error", func(vm views.ViewModel) bool {
-		return settled(vm) && vm.ActionDialog != nil && strings.Contains(vm.ActionDialog.Error, "uncommitted changes")
+		return settled(vm) && vm.Toast != nil && vm.Toast.Kind == views.ToastError &&
+			strings.Contains(vm.Toast.Text+" "+vm.Toast.Detail, "uncommitted changes")
 	})
-	h.act.CloseActionDialog()
-	run(views.ActionDialog{Kind: views.ActionBranchDrop, Source: local("source"), Target: local("ff-target")},
-		views.ActionInput{DropAction: "ff"}, "Fast-forward complete.")
+	h.act.FastForwardBranchTo("ff-target", "refs/heads/source")
+	h.await(t, "Fast-forward complete.", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.Toast != nil && vm.Toast.Text == "Fast-forward complete."
+	})
 	if got := gitFixture(t, repo, "branch", "--show-current"); got != "main" {
 		t.Fatalf("inactive fast-forward checked out %s", got)
 	}
@@ -2297,13 +2298,17 @@ func TestV4BranchAndCommitActions(t *testing.T) {
 		t.Fatalf("fast-forward target = %s, want %s", got, source)
 	}
 	writeFixture(t, repo, "code.go", "package sample\n\nconst value = 1\n")
-	run(views.ActionDialog{Kind: views.ActionBranchDrop, Source: local("source"), Target: local("merge-target")},
-		views.ActionInput{DropAction: "merge", Option: true}, "Merge complete.")
-	if got := gitFixture(t, repo, "show", "-s", "--format=%P", "merge-target"); got != base+" "+source {
-		t.Fatalf("unexpected merge parents %q", got)
+	h.act.MergeBranchInto("refs/heads/source", "refs/heads/merge-target")
+	h.await(t, "Merge complete.", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.Toast != nil && vm.Toast.Text == "Merge complete."
+	})
+	if got := gitFixture(t, repo, "rev-parse", "merge-target"); got != source {
+		t.Fatalf("merged target = %s, want %s", got, source)
 	}
-	run(views.ActionDialog{Kind: views.ActionBranchDrop, Source: local("source"), Target: local("onto")},
-		views.ActionInput{DropAction: "rebase"}, "Rebase complete.")
+	h.act.RebaseBranchOnto("refs/heads/source", "refs/heads/onto")
+	h.await(t, "Rebase complete.", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.Toast != nil && vm.Toast.Text == "Rebase complete."
+	})
 	if got := gitFixture(t, repo, "rev-parse", "source^"); got != onto {
 		t.Fatalf("rebased parent = %s, want %s", got, onto)
 	}

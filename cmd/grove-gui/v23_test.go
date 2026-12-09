@@ -26,15 +26,18 @@ func TestV23SemanticFilterPreferencesPersistWithoutReload(t *testing.T) {
 	revision := h.Snapshot().DiffRevision
 	h.act.ToggleHideFormatting()
 	h.act.ToggleIgnoreComments()
-	h.await(t, "semantic preferences", func(vm views.ViewModel) bool {
-		return vm.HideFormatting && vm.IgnoreComments && vm.Config.UI.HideFormatting && vm.Config.UI.IgnoreComments
+	h.act.ToggleShowInvisibles()
+	h.act.ToggleWordWrap()
+	h.await(t, "diff display preferences", func(vm views.ViewModel) bool {
+		return vm.HideFormatting && vm.IgnoreComments && vm.ShowInvisibles && vm.WordWrap &&
+			vm.Config.UI.HideFormatting && vm.Config.UI.IgnoreComments && vm.Config.UI.ShowInvisibles && vm.Config.UI.WordWrap
 	})
 	if got := h.Snapshot().DiffRevision; got != revision {
 		t.Fatalf("presentation change reloaded diff: %d -> %d", revision, got)
 	}
 	h.Close()
 	saved, err := config.Load(h.cfgPath)
-	if err != nil || !saved.UI.HideFormatting || !saved.UI.IgnoreComments {
-		t.Fatalf("saved semantic filters = %+v, %v", saved, err)
+	if err != nil || !saved.UI.HideFormatting || !saved.UI.IgnoreComments || !saved.UI.ShowInvisibles || !saved.UI.WordWrap {
+		t.Fatalf("saved diff preferences = %+v, %v", saved, err)
 	}
 }

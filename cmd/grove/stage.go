@@ -750,6 +750,11 @@ func (m *app) clearCompare() tea.Cmd {
 
 func (m *app) stageEscape() tea.Cmd {
 	s := &m.stage
+	if s.focus == stageDiff && s.diffQuery != "" {
+		s.diffQuery = ""
+		m.rebuildDiffMatches(false)
+		return nil
+	}
 	if s.mode == stageStash {
 		return m.showStage(s.previous)
 	}
@@ -969,6 +974,10 @@ func (m *app) fileKey(k string) tea.Cmd {
 				m.openStash("")
 			}
 		}
+	case "y":
+		if ok {
+			return m.copyText(file.Path, "path")
+		}
 	case "a", "u", "d", "D":
 		return m.fileAction(k, row, file, ok)
 	}
@@ -1052,20 +1061,99 @@ func (m *app) stagePaths(unstage bool, paths []string) tea.Cmd {
 	})
 }
 
-func metadataLines(c model.CommitItem) []string {
+func (m *app) styledMetadataLines(w int) []string {
+	c := m.stage.detail
 	if c.Hash == "" {
 		return nil
 	}
-	lines := []string{"SHA      " + c.Hash, "Author   " + c.Author + " <" + c.Email + ">",
-		"Date     " + c.Date.Format(time.RFC1123), "Parents  " + strings.Join(c.Parents, " "),
-		"Refs     " + strings.Join(c.Refs, ", "), "", c.Subject}
-	if c.Body != "" {
+	s := m.styles
+	bodyW := max(1, w-2)
+	row := func(label, value string) string {
+		return " " + s.Muted.Render(fit(label, 9)) + value
+	}
+	lines := []string{
+		row("SHA", s.Branch.Render(terminalText(c.Hash))),
+		row("Author", s.RepoRow.Render(terminalText(c.Author))+" "+s.Muted.Render("<"+terminalText(c.Email)+">")),
+		row("Date", s.RepoRow.Render(c.Date.Format(time.RFC1123))+" "+s.Muted.Render("("+relativeDate(c.Date)+")")),
+	}
+	if len(c.Parents) > 0 {
+		lines = append(lines, row("Parents", s.Muted.Render(terminalText(strings.Join(c.Parents, " ")))))
+	}
+	if len(c.Refs) > 0 {
+		if badges := s.refBadges(c.Refs, 0, max(1, bodyW-9)); badges != "" {
+			lines = append(lines, row("Refs", badges))
+		}
+	}
+	lines = append(lines, insideRule(w, false))
+	for _, part := range wrapText(terminalText(c.Subject), bodyW) {
+		lines = append(lines, " "+s.RepoName.Render(part))
+	}
+	if body := strings.TrimRight(c.Body, "\n"); body != "" {
 		lines = append(lines, "")
-		lines = append(lines, strings.Split(c.Body, "\n")...)
+		for _, raw := range strings.Split(body, "\n") {
+			if raw == "" {
+				lines = append(lines, "")
+				continue
+			}
+			for _, part := range wrapText(terminalText(raw), bodyW) {
+				lines = append(lines, " "+s.RepoRow.Render(part))
+			}
+		}
 	}
 	return lines
 }
 
+func (m *app) stageTitleStyledRight(focused bool) string {
+	s := &m.stage
+	if m.zoom {
+		if focused {
+			return m.styles.PaneDividerActive.Render("[ZOOM]")
+		}
+		return m.styles.PaneDivider.Render("[ZOOM]")
+	}
+	if s.mode != stageCommits {
+		return ""
+	}
+	active := m.styles.TabInactive
+	if focused {
+		active = m.styles.Brand
+	}
+	muted := m.styles.Muted
+	var sortLabel string
+	if s.sort == model.SortByTopo {
+		sortLabel = muted.Render("By Date") + " " + active.Render("[Topo]")
+	} else {
+		sortLabel = active.Render("[By Date]") + " " + muted.Render("Topo")
+	}
+	parts := []string{sortLabel}
+	if m.queries[2] != "" {
+		parts = append(parts, m.styles.FilterBadge.Render("/"+terminalText(m.queries[2])))
+	}
+	if s.filePath != "" {
+		parts = append(parts, m.styles.FilterBadge.Render("File: "+terminalText(path.Base(s.filePath))+" ✕"))
+	}
+	return strings.Join(parts, muted.Render(" · "))
+}
+
+func (m *app) stageCompanionTab() string {
+	if m.active.target() == "" || m.zoom {
+		return ""
+	}
+	s := m.styles
+	sep := s.TabInactive.Render(" │ ")
+	switch m.stage.mode {
+	case stageCommits:
+		label := s.TabInactive.Render("Local Changes")
+		if n := len(m.data.changes); n > 0 {
+			label += " " + s.UnstagedCount.Render(fmt.Sprint(n))
+		}
+		return sep + label
+	case stageChanges:
+		return sep + s.TabInactive.Render("All Commits")
+	default:
+		return ""
+	}
+}
 func (m *app) stageName() string {
 	switch m.stage.mode {
 	case stageChanges:
@@ -1135,9 +1223,7 @@ func (m *app) stageLines(w, h int) []string {
 		lines = append(lines, m.conflictBanner(w))
 	}
 	if s.mode == stageStash {
-		st := s.stash
-		label := strings.TrimSpace(strings.Join([]string{st.Ref, st.Branch, st.Message}, " · "))
-		lines = append(lines, alignBar(terminalText(label), "[Space] Apply · [g] Pop · [d] Drop · [Esc] Close", w))
+		lines = append(lines, m.stashBar(w))
 	}
 	parts := m.stageRects(rect{w: w, h: h})
 	if parts.graph.h > 0 {
@@ -1154,7 +1240,7 @@ func (m *app) stageLines(w, h int) []string {
 		left := fillLines(m.stageFiles(files.w, files.h), files.w, files.h)
 		right := fillLines(m.patchLines(patch.w, patch.h), patch.w, patch.h)
 		rule := m.styles.PaneDivider
-		if m.focus == paneStage {
+		if m.focus == paneStage && (s.focus == stageFiles || s.focus == stageDiff) {
 			rule = m.styles.PaneDividerActive
 		}
 		for i := range left {
@@ -1171,9 +1257,41 @@ func (m *app) stageLines(w, h int) []string {
 	return append(lines, m.patchLines(patch.w, patch.h)...)
 }
 
+func (m *app) stashBar(w int) string {
+	bar := m.styles.WithRowBg(tuiBgPane)
+	st := m.stage.stash
+	left := " " + bar.Brand.Render(terminalText(st.Ref))
+	if st.Branch != "" {
+		left += bar.Muted.Render(" · ") + bar.Branch.Render(terminalText(st.Branch))
+	}
+	if st.Message != "" {
+		left += bar.Muted.Render(" · ") + bar.RepoRow.Render(terminalText(st.Message))
+	}
+	right := bar.Muted.Render(wholeHints("[Space] Apply · [g] Pop · [d] Drop · [Esc] Close", max(0, w-12)))
+	return onSurface(alignStyled(left, right, w, bar.RowSpace), tuiBgPane)
+}
+
 func (m *app) conflictBanner(w int) string {
 	op := m.data.op
-	text := fmt.Sprintf(" ▲ %s CONFLICT (%d files)", strings.ToUpper(string(op.Kind)), len(op.ConflictFiles))
+	kind := strings.ToUpper(string(op.Kind))
+	progress := ""
+	if m.data.progress.Total > 0 {
+		progress = fmt.Sprintf(" %d/%d", m.data.progress.Step, m.data.progress.Total)
+	}
+	if len(op.ConflictFiles) == 0 {
+		text := fmt.Sprintf(" ✓ %s%s READY TO CONTINUE", kind, progress)
+		budget := w - lipgloss.Width(text) - 3
+		if hints := wholeHints("[C] Continue · [A] Abort", budget); hints != "" {
+			text += " · " + hints
+		}
+		st := lipgloss.NewStyle().Foreground(tuiHealthOK).Background(tuiAddedBg).Bold(true)
+		return st.Render(fit(text, w))
+	}
+	noun := "files"
+	if len(op.ConflictFiles) == 1 {
+		noun = "file"
+	}
+	text := fmt.Sprintf(" ▲ %s CONFLICT%s (%d %s)", kind, progress, len(op.ConflictFiles), noun)
 	budget := w - lipgloss.Width(text) - 3
 	open := "[o] " + m.openInLabel()
 	if lipgloss.Width(open) > budget/2 {
@@ -1231,30 +1349,41 @@ func (m *app) graphLines(w, h int) []string {
 
 func (m *app) inspectorSummary(w int) string {
 	s := &m.stage
+	bar := m.styles.WithRowBg(tuiBgPane)
 	if s.b.sha != "" {
-		left := " Comparing " + m.styles.SelectionBar.Render("[A "+terminalText(s.a.name)+"]") + " ↔ " +
+		left := bar.Muted.Render(" Comparing ") + bar.SelectionBar.Render("[A "+terminalText(s.a.name)+"]") +
+			bar.Muted.Render(" ↔ ") +
 			lipgloss.NewStyle().Foreground(tuiRenamed).Background(tuiRenamedBg).Render("[B "+terminalText(s.b.name)+"]")
-		if tally := fileTally(s.allFiles); tally != "" {
-			left += " · " + tally
+		if tally := fileTallyStyled(bar, s.allFiles); tally != "" {
+			left += bar.Muted.Render(" · ") + tally
 		}
-		return alignBar(left, "[X] Swap ↔ · [Esc] Clear", w)
+		right := bar.Muted.Render("[X] Swap ↔ · [Esc] Clear ")
+		return onSurface(alignStyled(left, right, w, bar.RowSpace), tuiBgPane)
 	}
 	commit := s.detail
 	if commit.Hash == "" {
 		commit = m.selectedCommit()
 	}
-	tabs := "[Changes] Commit"
+	tabs := bar.DiffHeaderActive.Render("[Changes]") + bar.RowSpace.Render(" ") + bar.Muted.Render("Commit")
 	if s.metadata {
-		tabs = "Changes [Commit]"
+		tabs = bar.Muted.Render("Changes") + bar.RowSpace.Render(" ") + bar.DiffHeaderActive.Render("[Commit]")
 	}
-	left := " " + m.styles.DiffHeaderActive.Render(tabs)
+	left := bar.RowSpace.Render(" ") + tabs
 	if commit.Hash != "" {
-		left += " │ " + terminalText(commit.Author) + " · " + terminalText(commit.ShortHash) + " · " + relativeDate(commit.Date) + " · " + terminalText(commit.Subject)
+		sep := bar.Muted.Render(" · ")
+		left += bar.Muted.Render(" │ ") + bar.Branch.Render(terminalText(commit.Author)) + sep +
+			bar.Muted.Render(terminalText(commit.ShortHash)) + sep +
+			bar.Muted.Render(relativeDate(commit.Date)) + sep +
+			bar.RepoRow.Render(terminalText(commit.Subject))
 	}
-	return alignBar(left, fileTally(s.allFiles), w)
+	right := fileTallyStyled(bar, s.allFiles)
+	if right != "" {
+		right += bar.RowSpace.Render(" ")
+	}
+	return onSurface(alignStyled(left, right, w, bar.RowSpace), tuiBgPane)
 }
 
-func fileTally(files []model.FileChange) string {
+func fileTallyStyled(s Styles, files []model.FileChange) string {
 	if len(files) == 0 {
 		return ""
 	}
@@ -1263,19 +1392,23 @@ func fileTally(files []model.FileChange) string {
 		added += file.Additions
 		removed += file.Deletions
 	}
-	return fmt.Sprintf("%d files +%d −%d", len(files), added, removed)
+	sp := s.RowSpace.Render(" ")
+	noun := "files"
+	if len(files) == 1 {
+		noun = "file"
+	}
+	return s.Muted.Render(fmt.Sprintf("%d %s", len(files), noun)) + sp +
+		s.StagedCount.Render(fmt.Sprintf("+%d", added)) + sp +
+		s.DiffDelSign.Render(fmt.Sprintf("−%d", removed))
 }
 
 func (m *app) metadataView(w, h int) []string {
 	s := &m.stage
-	lines := metadataLines(s.detail)
+	lines := m.styledMetadataLines(w)
 	if len(lines) == 0 {
 		return []string{m.styles.Muted.Render(" Loading commit details…")}
 	}
 	start := min(s.metadataOffset, max(0, len(lines)-h))
-	for i := range lines {
-		lines[i] = " " + terminalText(lines[i])
-	}
 	return fillLines(lines[start:], w, h)
 }
 
@@ -1293,7 +1426,11 @@ func (m *app) stageFiles(w, h int) []string {
 		case s.filesBusy:
 			msg = "Loading files…"
 		case s.mode == stageChanges:
-			msg = "Working tree is clean."
+			clean := []string{m.styles.HealthOK.Render(" ✓") + m.styles.Muted.Render(" Working tree is clean.")}
+			if h >= 2 {
+				clean = append(clean, m.styles.Muted.Render("   [A] Amend · [\\] All Commits"))
+			}
+			return clean
 		}
 		return []string{m.styles.Muted.Render(" " + msg)}
 	}
@@ -1334,13 +1471,23 @@ func (m *app) stageFiles(w, h int) []string {
 }
 
 func (m *app) stagedSummary(w int) []string {
+	bar := m.styles.WithRowBg(tuiBgPane)
 	staged, add, del := stagedTally(m.data.changes)
-	tally := m.styles.StagedCount.Render(fmt.Sprintf("%d staged (+%d −%d)", staged, add, del))
-	actions := wholeHints("[c] Commit · [s] Stash", w)
-	if lipgloss.Width(tally+" · "+actions) <= w && actions != "" {
-		return []string{tally + " · " + actions}
+	tally := bar.Muted.Render("0 staged")
+	if staged > 0 {
+		tally = bar.StagedCount.Render(fmt.Sprintf("%d staged", staged)) +
+			bar.Muted.Render(" (") +
+			bar.StagedCount.Render(fmt.Sprintf("+%d", add)) + bar.RowSpace.Render(" ") +
+			bar.DiffDelSign.Render(fmt.Sprintf("−%d", del)) + bar.Muted.Render(")")
 	}
-	return []string{tally, actions}
+	actions := bar.Muted.Render(wholeHints("[c] Commit · [s] Stash", max(0, w-2)))
+	if combined := " " + tally + bar.Muted.Render(" · ") + actions; lipgloss.Width(combined) <= w && actions != "" {
+		return []string{insideRule(w, false), onSurface(fitStyled(combined, w, bar.RowSpace), tuiBgPane)}
+	}
+	return []string{
+		onSurface(fitStyled(" "+tally, w, bar.RowSpace), tuiBgPane),
+		onSurface(fitStyled(" "+actions, w, bar.RowSpace), tuiBgPane),
+	}
 }
 
 func (m *app) fileListHeight(h int) int {
