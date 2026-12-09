@@ -69,7 +69,6 @@ type GroupSection struct {
 type ActionKind string
 
 const (
-	ActionBranchDrop     ActionKind = "branch-drop"
 	ActionReset          ActionKind = "reset"
 	ActionNewBranch      ActionKind = "new-branch"
 	ActionRenameBranch   ActionKind = "rename-branch"
@@ -89,7 +88,7 @@ const (
 type ActionDialog struct {
 	ID                uint64
 	Kind              ActionKind
-	Source, Target    model.BranchInfo
+	Target            model.BranchInfo
 	Commit            model.CommitItem
 	Stash             model.StashItem
 	Tag               model.TagInfo
@@ -103,7 +102,7 @@ type ActionDialog struct {
 type ActionInput struct {
 	Text, SecondaryText string
 	Option, CreateTag   bool
-	DropAction          string
+	DeleteRemote        bool
 	ResetMode           model.ResetMode
 	FlowConfig          model.GitFlowConfig
 }
@@ -141,10 +140,11 @@ type ViewModel struct {
 	SelectedRepo         *model.RepoSummary
 	SelectedWorktree     *model.WorktreeInfo
 
-	MiddleTab    MiddleTab
-	FileTreeMode bool
-	FileFilter   string
-	Changes      []model.FileChange
+	MiddleTab         MiddleTab
+	FileTreeMode      bool
+	FileFilter        string
+	Changes           []model.FileChange
+	StagedChangeCount int
 
 	Commits                                                                   []model.CommitItem
 	CommitSearch                                                              string
@@ -152,11 +152,13 @@ type ViewModel struct {
 	InstalledApps                                                             workspace.InstalledApps
 	IgnoreWhitespace                                                          bool
 	IgnoreComments, HideFormatting                                            bool
+	ShowInvisibles, WordWrap                                                  bool
 	DiffEnhancing                                                             bool
 	TableFormat                                                               string
 	TableKeys                                                                 []string
 	TableAlignByRow                                                           bool
-	CommitsRevision, DiffRevision                                             uint64
+	CommitsRevision, DiffRevision                                     uint64
+	SidebarRevision, RefsRevision, ChangesRevision, ShortcutsRevision uint64
 	CommitFileFilter                                                          string
 	HistorySortOrder                                                          model.CommitSortOrder
 	PullStrategy                                                              model.PullStrategy
@@ -178,6 +180,7 @@ type ViewModel struct {
 	Branches          []model.BranchInfo
 	Tags              []model.TagInfo
 	BranchesLoading   bool
+	TagsLoading       bool
 	OperationState    model.RepoOperationState
 	RebaseStep        int
 	RebaseTotal       int
@@ -329,6 +332,8 @@ type Actions struct {
 	ToggleIgnoreWhitespace func()
 	ToggleIgnoreComments   func()
 	ToggleHideFormatting   func()
+	ToggleShowInvisibles   func()
+	ToggleWordWrap         func()
 	OpenFileExternal       func(path string)
 	RevealFileInFinder     func(path string)
 	FileHistory            func(path string)
@@ -373,7 +378,9 @@ type Actions struct {
 	FastForwardBranch   func(targetRef string)
 	FastForwardBranchTo func(localBranch, sourceRef string)
 	MergeBranch         func(targetRef string, noFF bool)
+	MergeBranchInto     func(sourceRef, targetBranch string)
 	RebaseBranch        func(ontoRef string)
+	RebaseBranchOnto    func(sourceBranch, ontoRef string)
 	ContinueOperation   func()
 	AbortOperation      func()
 

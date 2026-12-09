@@ -55,23 +55,54 @@ func NewService(runner *gitexec.Runner, cfg *config.Config, bus *eventbus.Bus, w
 }
 
 func (s *Service) Discover(ctx context.Context) ([]RepoLocation, error) {
-	hidden := make(map[string]bool)
+	var (
+		mu    sync.Mutex
+		repos []RepoLocation
+	)
+	if err := s.walkRepos(ctx, func(loc RepoLocation) {
+		mu.Lock()
+		repos = append(repos, loc)
+		mu.Unlock()
+	}); err != nil {
+		return nil, err
+	}
+	order := s.currentGroupOrder()
+	slices.SortFunc(repos, func(a, b RepoLocation) int { return compareLocations(a, b, order) })
+	return repos, ctx.Err()
+}
+
+func (s *Service) walkRepos(ctx context.Context, emit func(RepoLocation)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	hidden := make(map[string]bool, len(s.cfg.Groups.HiddenRepos)*2)
 	for _, entry := range s.cfg.Groups.HiddenRepos {
 		hidden[entry] = true
 		if path, err := cleanPath(entry); err == nil {
 			hidden[path] = true
 		}
 	}
-	seen := make(map[string]bool)
-	var repos []RepoLocation
+	roots := make([]string, 0, len(s.cfg.Roots))
+	seenRoots := make(map[string]bool, len(s.cfg.Roots))
 	for _, configuredRoot := range s.cfg.Roots {
 		root, err := cleanPath(configuredRoot)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-			if err == nil && ctx.Err() != nil {
-				return ctx.Err()
+		if seenRoots[root] {
+			continue
+		}
+		seenRoots[root] = true
+		roots = append(roots, root)
+	}
+	var (
+		seenMu sync.Mutex
+		seen   = make(map[string]bool)
+	)
+	walkOne := func(wctx context.Context, root string) error {
+		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && wctx.Err() != nil {
+				return wctx.Err()
 			}
 			if err != nil {
 				if path == root && errors.Is(err, fs.ErrNotExist) {
@@ -93,9 +124,20 @@ func (s *Service) Discover(ctx context.Context) ([]RepoLocation, error) {
 			marker, err := os.Stat(filepath.Join(path, ".git"))
 			switch {
 			case err == nil:
-				if marker.IsDir() && !seen[path] && !hidden[path] && !hidden[name] {
-					repos = append(repos, RepoLocation{Path: path, Name: name, Group: groupFor(segments)})
-					seen[path] = true
+				if marker.IsDir() && !hidden[path] && !hidden[name] {
+					seenMu.Lock()
+					alreadySeen := seen[path]
+					if !alreadySeen {
+						seen[path] = true
+					}
+					seenMu.Unlock()
+					if !alreadySeen {
+						group := groupFor(segments)
+						if len(roots) > 1 {
+							group = s.groupForRoots(roots, path)
+						}
+						emit(RepoLocation{Path: path, Name: name, Group: group})
+					}
 				}
 				return fs.SkipDir
 			case !errors.Is(err, fs.ErrNotExist):
@@ -106,12 +148,38 @@ func (s *Service) Discover(ctx context.Context) ([]RepoLocation, error) {
 			return nil
 		})
 		if err != nil {
-			return nil, fmt.Errorf("discover repositories under %q: %w", root, err)
+			return fmt.Errorf("discover repositories under %q: %w", root, err)
+		}
+		return nil
+	}
+	if len(roots) <= 1 {
+		for _, root := range roots {
+			if err := walkOne(ctx, root); err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
+	}
+	group, gctx := errgroup.WithContext(ctx)
+	for _, root := range roots {
+		group.Go(func() error {
+			return walkOne(gctx, root)
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func (s *Service) groupForRoots(roots []string, path string) string {
+	for _, root := range roots {
+		segments := relativeSegments(root, path)
+		if root == path || (len(segments) > 0 && len(segments) <= s.cfg.MaxScanDepth) {
+			return groupFor(segments)
 		}
 	}
-	order := s.currentGroupOrder()
-	slices.SortFunc(repos, func(a, b RepoLocation) int { return compareLocations(a, b, order) })
-	return repos, ctx.Err()
+	return "other"
 }
 
 func relativeSegments(root, path string) []string {
@@ -189,24 +257,61 @@ func (s *Service) ScanAll(ctx context.Context) (_ []model.RepoSummary, err error
 	defer func() {
 		s.bus.Publish(model.Event{Type: model.EventScanCompleted, At: time.Now(), Err: err})
 	}()
-	locations, err := s.Discover(ctx)
-	if err != nil {
-		return nil, err
+	bgCtx := gitexec.WithBackground(ctx)
+	scanCtx, cancelScan := context.WithCancel(bgCtx)
+	defer cancelScan()
+
+	workers := max(1, s.cfg.ScanConcurrency)
+	ch := make(chan RepoLocation, max(16, workers*2))
+	var walkErr error
+	var walkDone sync.WaitGroup
+	walkDone.Add(1)
+	go func() {
+		defer walkDone.Done()
+		defer close(ch)
+		walkErr = s.walkRepos(ctx, func(loc RepoLocation) {
+			select {
+			case ch <- loc:
+			case <-ctx.Done():
+			}
+		})
+		if walkErr != nil {
+			cancelScan()
+		}
+	}()
+
+	var (
+		mu     sync.Mutex
+		repos  []model.RepoSummary
+		scanWG sync.WaitGroup
+	)
+	for range workers {
+		scanWG.Add(1)
+		go func() {
+			defer scanWG.Done()
+			for loc := range ch {
+				if scanCtx.Err() != nil {
+					return
+				}
+				repo, _ := s.scan(scanCtx, loc)
+				if scanCtx.Err() == nil {
+					mu.Lock()
+					repos = append(repos, repo)
+					mu.Unlock()
+					s.update(repo)
+				}
+			}
+		}()
 	}
-	repos := make([]model.RepoSummary, len(locations))
-	parallel(len(locations), s.cfg.ScanConcurrency, func(i int) {
-		if ctx.Err() != nil {
-			return
-		}
-		repo, _ := s.scan(ctx, locations[i])
-		if ctx.Err() == nil {
-			repos[i] = repo
-			s.update(repo)
-		}
-	})
+	walkDone.Wait()
+	scanWG.Wait()
+
+	if walkErr != nil && ctx.Err() == nil {
+		return nil, walkErr
+	}
 	SortRepos(repos, s.currentGroupOrder())
 	if err := ctx.Err(); err != nil {
-		return slices.DeleteFunc(repos, func(repo model.RepoSummary) bool { return repo.Path == "" }), err
+		return repos, err
 	}
 	seen := make(map[string]bool, len(repos))
 	for _, repo := range repos {
@@ -255,20 +360,80 @@ func (s *Service) scan(ctx context.Context, loc RepoLocation) (repo model.RepoSu
 			repo.HealthStatus, repo.LastError = model.HealthError, err.Error()
 		}
 	}()
-	status, err := s.status(ctx, loc.Path)
-	if err != nil {
+	if isSingleWorktreeRepo(loc.Path) {
+		status, statusErr := s.status(ctx, loc.Path)
+		if statusErr != nil {
+			err = statusErr
+			return repo, err
+		}
+		repo.Branch, repo.Detached, repo.HeadSHA = status.Branch, status.Detached, status.HeadSHA
+		repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount = status.StagedCount, status.UnstagedCount, status.UntrackedCount
+		repo.Ahead, repo.Behind = status.Ahead, status.Behind
+		mainDirty := status.StagedCount+status.UnstagedCount+status.UntrackedCount > 0
+		repo.WorktreeCount = 1
+		repo.Worktrees = []model.WorktreeInfo{{
+			Path:       loc.Path,
+			Branch:     status.Branch,
+			HeadSHA:    status.HeadSHA,
+			IsMain:     true,
+			IsDetached: status.Detached,
+			IsDirty:    mainDirty,
+			IsMerged:   false,
+		}}
+		return repo, nil
+	}
+	var status gitexec.Status
+	var worktrees []model.WorktreeInfo
+	group, gctx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		var statusErr error
+		status, statusErr = s.status(gctx, loc.Path)
+		return statusErr
+	})
+	group.Go(func() error {
+		var wtErr error
+		worktrees, wtErr = s.wt.ListWithoutRepoStatus(gctx, loc.Path)
+		return wtErr
+	})
+	if err = group.Wait(); err != nil {
 		return repo, err
 	}
 	repo.Branch, repo.Detached, repo.HeadSHA = status.Branch, status.Detached, status.HeadSHA
 	repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount = status.StagedCount, status.UnstagedCount, status.UntrackedCount
 	repo.Ahead, repo.Behind = status.Ahead, status.Behind
-	repo.Worktrees, err = s.wt.ListWithStatus(ctx, loc.Path, status)
-	for _, info := range repo.Worktrees {
-		if !info.IsPrunable {
+	mainDirty := status.StagedCount+status.UnstagedCount+status.UntrackedCount > 0
+	for i := range worktrees {
+		if mainDirty && !worktrees[i].IsPrunable && sameRepoPath(worktrees[i].Path, loc.Path) {
+			worktrees[i].IsDirty = true
+		}
+		if !worktrees[i].IsPrunable {
 			repo.WorktreeCount++
 		}
 	}
-	return repo, err
+	repo.Worktrees = worktrees
+	return repo, nil
+}
+
+func isSingleWorktreeRepo(repoPath string) bool {
+	dotGit := filepath.Join(repoPath, ".git")
+	info, err := os.Lstat(dotGit)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	entries, err := os.ReadDir(filepath.Join(dotGit, "worktrees"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	return err == nil && len(entries) == 0
+}
+
+func sameRepoPath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
 func (s *Service) status(ctx context.Context, path string) (gitexec.Status, error) {
@@ -339,12 +504,13 @@ func (s *Service) batch(ctx context.Context, paths []string, operation string, a
 		seen[repoPath] = true
 	}
 
+	bgCtx := gitexec.WithBackground(ctx)
 	result := model.BatchResult{Operation: operation, Items: items}
 	var progress sync.Mutex
 	parallel(len(items), s.cfg.FetchConcurrency, func(i int) {
 		item := items[i]
 		if item.Error == "" && !item.Skipped {
-			item = s.runBatchItem(ctx, item, args)
+			item = s.runBatchItem(bgCtx, item, args)
 			items[i] = item
 		}
 		progress.Lock()

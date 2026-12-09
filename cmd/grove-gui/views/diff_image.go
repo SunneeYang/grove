@@ -3,6 +3,9 @@ package views
 import (
 	"context"
 	"fmt"
+	"image"
+	"image/color"
+	"sync"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -11,8 +14,21 @@ import (
 	"grove/internal/core/model"
 )
 
-func imageDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Actions) {
+var decodeDiffPNG = ui.DecodeImage
+
+func imageDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Actions, enhanced func() *model.FileDiff, enhancing func() bool) {
 	img := diff.Image
+	currentImg := func() *model.ImageDiff {
+		if enhanced != nil {
+			if cur := enhanced(); cur != nil && cur.Image != nil {
+				return cur.Image
+			}
+		}
+		return img
+	}
+	isEnhancing := func() bool {
+		return enhancing != nil && enhancing()
+	}
 	mode, zoom100 := ui.NewSignal(0), ui.NewSignal(false)
 	canDecode := !img.TooLarge && img.Error == ""
 	ready := ui.NewSignal[*decodedImageDiff](nil)
@@ -30,7 +46,7 @@ func imageDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Acti
 				if images == nil {
 					return
 				}
-				imageModeSwitcher(p, mode, images)
+				imageModeSwitcher(p, mode, images, currentImg, isEnhancing)
 			})
 		}
 	}
@@ -59,9 +75,18 @@ func imageDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Acti
 		}
 		Badge(p, dim(img.Old)+" → "+dim(img.New), p.TextSecondary, p.BgControl)
 		Badge(p, FormatBytes(a)+" → "+FormatBytes(b)+delta, p.TextSecondary, p.BgControl)
-		if img.TotalPixels > 0 {
-			Badge(p, fmt.Sprintf("%.2f%% changed", img.ChangedPercent), p.Accent, p.AccentSubtle)
+		type imgChangedBadge struct {
+			total   int
+			percent float64
 		}
+		ui.DynamicOn(func() imgChangedBadge {
+			cur := currentImg()
+			return imgChangedBadge{total: cur.TotalPixels, percent: cur.ChangedPercent}
+		}, func(badge imgChangedBadge) {
+			if badge.total > 0 {
+				Badge(p, fmt.Sprintf("%.2f%% changed", badge.percent), p.Accent, p.AccentSubtle)
+			}
+		})
 		if canDecode {
 			compact := p
 			compact.FontCaption = min(p.FontCaption, 11)
@@ -87,15 +112,23 @@ func imageDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Acti
 		})
 	}, func() {
 		ui.DynamicOn(decoded.Get, func(images *decodedImageDiff) {
-			imageDiffModes(p, img, images, mode, zoom100)
+			imageDiffModes(p, img, currentImg, isEnhancing, images, mode, zoom100)
 		})
 	})
 }
 
-func imageModeSwitcher(p theme.Palette, mode *ui.Signal[int], images *decodedImageDiff) {
+func imageModeSwitcher(p theme.Palette, mode *ui.Signal[int], images *decodedImageDiff, currentImg func() *model.ImageDiff, isEnhancing func() bool) {
 	labels := []string{"Side-by-Side", "Onion Skin", "Pixel Diff"}
+	canPixelDiff := func() bool {
+		cur := currentImg()
+		if len(cur.DiffPNG) > 0 {
+			return true
+		}
+		return isEnhancing() && images.before != nil && images.after != nil &&
+			cur.Old != nil && cur.New != nil && cur.Old.Format != "svg" && cur.New.Format != "svg"
+	}
 	available := func(i int) bool {
-		return i == 0 || i == 1 && images.before != nil && images.after != nil || i == 2 && images.pixels != nil
+		return i == 0 || i == 1 && images.before != nil && images.after != nil || i == 2 && canPixelDiff()
 	}
 	fontSize := min(p.FontCaption, 10)
 	ui.Row().Style(s.Padding(1), s.Gap(1), s.Align(s.Center), s.NoShrink(true), s.Radius(theme.RadiusMd+1),
@@ -127,33 +160,68 @@ func imageModeSwitcher(p theme.Palette, mode *ui.Signal[int], images *decodedIma
 }
 
 type decodedImageDiff struct {
-	before, after, pixels   ui.ImageSource
+	before, after           ui.ImageSource
 	beforeLabel, afterLabel string
 }
 
 func decodeImageDiff(ctx context.Context, img *model.ImageDiff) (*decodedImageDiff, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	images := &decodedImageDiff{}
+	if img.Old != nil && img.New != nil {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			images.before, images.beforeLabel = imagePreview(img.Old)
+		}()
+		go func() {
+			defer wg.Done()
+			images.after, images.afterLabel = imagePreview(img.New)
+		}()
+		wg.Wait()
+	} else {
+		images.before, images.beforeLabel = imagePreview(img.Old)
+		images.after, images.afterLabel = imagePreview(img.New)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	images.before, images.beforeLabel = imagePreview(img.Old)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	images.after, images.afterLabel = imagePreview(img.New)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(img.DiffPNG) != 0 {
-		images.pixels, _ = ui.DecodeImage(img.DiffPNG)
-	}
-	return images, ctx.Err()
+	return images, nil
 }
 
-func imageDiffModes(p theme.Palette, img *model.ImageDiff, images *decodedImageDiff, mode *ui.Signal[int], zoom100 *ui.Signal[bool]) {
-	before, after, pixels := images.before, images.after, images.pixels
+func imageDiffModes(p theme.Palette, img *model.ImageDiff, currentImg func() *model.ImageDiff, isEnhancing func() bool, images *decodedImageDiff, mode *ui.Signal[int], zoom100 *ui.Signal[bool]) {
+	before, after := images.before, images.after
 	beforeLabel, afterLabel := images.beforeLabel, images.afterLabel
 	opacity := ui.NewSignal(0.5)
+	pixelRequested := ui.NewSignal(false)
+	pixelSrc := ui.NewSignal[ui.ImageSource](nil)
+	pixelDone := ui.NewSignal(false)
+	ui.Watch(mode.Get, func(m, _ int) {
+		if m == 2 {
+			pixelRequested.Set(true)
+		}
+	})
+	ui.Show(func() bool {
+		return pixelRequested.Get() && len(currentImg().DiffPNG) > 0
+	}, func() {
+		pngBytes := ui.Untrack(currentImg).DiffPNG
+		pxAsync := ui.NewAsync(nil, func(ctx context.Context, _ struct{}) (ui.ImageSource, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			src, err := decodeDiffPNG(pngBytes)
+			if err != nil {
+				return nil, nil
+			}
+			return src, ctx.Err()
+		})
+		ui.Watch(pxAsync.Get, func(src, _ ui.ImageSource) {
+			pixelSrc.Set(src)
+			pixelDone.Set(true)
+		})
+	})
 
 	maxW, maxH := 0, 0
 	for _, side := range []*model.ImageSide{img.Old, img.New} {
@@ -179,21 +247,52 @@ func imageDiffModes(p theme.Palette, img *model.ImageDiff, images *decodedImageD
 						if actual && maxW > 0 && maxH > 0 {
 							ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.Scroll), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 								ui.Box().Style(s.Width(float32(maxW)), s.Height(float32(maxH)), s.NoShrink(true)).Children(func() {
-									ui.Image(func() ui.ImageSource { return before }).Label("Before image").Style(overlay, s.Opacity(func() float32 { return float32(1 - opacity.Get()) }))
-									ui.Image(func() ui.ImageSource { return after }).Label("After image").Style(overlay, s.Opacity(func() float32 { return float32(opacity.Get()) }))
+									staticImage(before).Label("Before image").Style(overlay, ui.LiveOpacity(func() float32 { return float32(1 - opacity.Get()) }))
+									staticImage(after).Label("After image").Style(overlay, ui.LiveOpacity(func() float32 { return float32(opacity.Get()) }))
 								})
 							})
 							return
 						}
-						ui.Image(func() ui.ImageSource { return before }).Label("Before image").Style(overlay, s.Opacity(func() float32 { return float32(1 - opacity.Get()) }))
-						ui.Image(func() ui.ImageSource { return after }).Label("After image").Style(overlay, s.Opacity(func() float32 { return float32(opacity.Get()) }))
+						staticImage(before).Label("Before image").Style(overlay, ui.LiveOpacity(func() float32 { return float32(1 - opacity.Get()) }))
+						staticImage(after).Label("After image").Style(overlay, ui.LiveOpacity(func() float32 { return float32(opacity.Get()) }))
 					})
 				})
 			case 2:
-				ui.Text(fmt.Sprintf("%d of %d pixels changed", img.ChangedPixels, img.TotalPixels)).
-					Style(s.NoShrink(true), s.MarginBottom(4), s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
+				ui.DynamicOn(func() [2]int {
+					cur := currentImg()
+					return [2]int{cur.ChangedPixels, cur.TotalPixels}
+				}, func(counts [2]int) {
+					if counts[1] > 0 {
+						ui.Text(fmt.Sprintf("%d of %d pixels changed", counts[0], counts[1])).
+							Style(s.NoShrink(true), s.MarginBottom(4), s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
+					}
+				})
 				ui.DynamicOn(zoom100.Get, func(actual bool) {
-					imageCheckerboard(p).Children(func() { renderDiffImage(pixels, "Pixel difference image", maxW, maxH, actual) })
+					imageCheckerboard(p).Children(func() {
+						renderAsyncDiffImage(pixelSrc.Get, "Pixel difference image", maxW, maxH, actual)
+						ui.Show(func() bool { return pixelSrc.Get() == nil }, func() {
+							ui.Column().IgnoreInput(true).Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(s.Fill), s.Height(s.Fill),
+								s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+								ui.DynamicOn(func() string {
+									if pixelDone.Get() {
+										return "Pixel diff unavailable"
+									}
+									if len(currentImg().DiffPNG) == 0 && isEnhancing() {
+										return "Computing pixel diff…"
+									}
+									if len(currentImg().DiffPNG) > 0 {
+										return "Decoding pixel diff…"
+									}
+									return "Pixel diff unavailable"
+								}, func(msg string) {
+									if msg != "Pixel diff unavailable" {
+										ui.Spinner().Style(s.TextColor(p.Accent))
+									}
+									ui.Text(msg).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
+								})
+							})
+						})
+					})
 				})
 			default:
 				ui.Row().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
@@ -273,29 +372,84 @@ func imageComparisonCard(p theme.Palette, title string, side *model.ImageSide, s
 	})
 }
 
+func staticImage(src ui.ImageSource) *ui.ImageElement {
+	switch s := src.(type) {
+	case *ui.Bitmap:
+		return ui.Image(s)
+	case *ui.SVG:
+		return ui.Image(s)
+	default:
+		return ui.Image(func() ui.ImageSource { return src })
+	}
+}
+
 func renderDiffImage(src ui.ImageSource, label string, w, h int, actual bool) {
 	if actual && w > 0 && h > 0 {
 		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.Scroll), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-			ui.Image(func() ui.ImageSource { return src }).Label(label).Style(s.Width(float32(w)), s.Height(float32(h)), s.NoShrink(true))
+			staticImage(src).Label(label).Style(s.Width(float32(w)), s.Height(float32(h)), s.NoShrink(true))
 		})
 		return
 	}
 	fillDiffImage(src, label)
 }
 
+func renderAsyncDiffImage(src func() ui.ImageSource, label string, w, h int, actual bool) {
+	if actual && w > 0 && h > 0 {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.Scroll), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+			ui.Image(src).Label(label).Style(s.Width(float32(w)), s.Height(float32(h)), s.NoShrink(true))
+		})
+		return
+	}
+	ui.Image(src).Label(label).Style(s.Width(s.Fill), s.Height(s.Fill), s.MaxWidth(s.Fill), s.MaxHeight(s.Fill))
+}
+
 func fillDiffImage(src ui.ImageSource, label string) {
-	ui.Image(func() ui.ImageSource { return src }).Label(label).Style(s.Width(s.Fill), s.Height(s.Fill), s.MaxWidth(s.Fill), s.MaxHeight(s.Fill))
+	staticImage(src).Label(label).Style(s.Width(s.Fill), s.Height(s.Fill), s.MaxWidth(s.Fill), s.MaxHeight(s.Fill))
+}
+
+var (
+	checkerboardMu    sync.Mutex
+	checkerboardCache = map[s.Color]*ui.Bitmap{}
+)
+
+func cachedCheckerboard(c s.Color) *ui.Bitmap {
+	checkerboardMu.Lock()
+	defer checkerboardMu.Unlock()
+	if bmp := checkerboardCache[c]; bmp != nil {
+		return bmp
+	}
+	const tile = 12
+	const size = 240
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+	col := color.NRGBA{R: c.R, G: c.G, B: c.B, A: c.A}
+	for row := 0; row < size/tile; row++ {
+		for x0 := (row % 2) * tile; x0 < size; x0 += tile * 2 {
+			y0 := row * tile
+			for y := y0; y < y0+tile; y++ {
+				for x := x0; x < x0+tile; x++ {
+					img.SetNRGBA(x, y, col)
+				}
+			}
+		}
+	}
+	bmp := ui.NewBitmap(img).Pixelated()
+	checkerboardCache[c] = bmp
+	return bmp
 }
 
 func imageCheckerboard(p theme.Palette) ui.Element {
+	bmp := cachedCheckerboard(p.BgControl)
+	_, tileSize := bmp.Size()
+	sz := float32(tileSize)
 	return ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.MinWidth(0),
 		s.Background(p.BgPane), s.Overflow(s.Clip), s.Radius(theme.RadiusMd),
 		s.Align(s.Center), s.Justify(s.Center)).
 		Draw(func(painter *ui.Painter, rect ui.Rect) {
-			const tile = 12
-			for y, row := float32(0), 0; y < rect.H; y, row = y+tile, row+1 {
-				for x := float32(row%2) * tile; x < rect.W; x += tile * 2 {
-					painter.Fill(ui.Rect{X: rect.X + x, Y: rect.Y + y, W: min(tile, rect.W-x), H: min(tile, rect.H-y)}, p.BgControl, 0)
+			for y := float32(0); y < rect.H; y += sz {
+				h := min(sz, rect.H-y)
+				for x := float32(0); x < rect.W; x += sz {
+					w := min(sz, rect.W-x)
+					painter.ImageRegion(bmp, ui.Rect{W: w, H: h}, ui.Rect{X: rect.X + x, Y: rect.Y + y, W: w, H: h})
 				}
 			}
 		})

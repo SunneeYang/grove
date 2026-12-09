@@ -15,6 +15,7 @@ import (
 
 	"grove/internal/core/branch"
 	"grove/internal/core/diff"
+	"grove/internal/core/gitexec"
 	"grove/internal/core/gitflow"
 	"grove/internal/core/model"
 	"grove/internal/core/stash"
@@ -103,7 +104,7 @@ func (d *dialog) loadTrees(trees []model.WorktreeInfo, err error) {
 func (m *app) openHealth(path string) tea.Cmd {
 	d := &dialog{kind: "health", repoPath: path, loading: true, options: defaultMaintenance()}
 	m.dialog = d
-	ctx, svc := m.ctx, m.svc.health
+	ctx, svc := gitexec.WithBackground(m.ctx), m.svc.health
 	return func() tea.Msg {
 		report, err := svc.CheckRepo(ctx, path)
 		return healthMsg{d, report, err}
@@ -146,7 +147,9 @@ func (d *dialog) finish(msg actionMsg) {
 	d.err = msg.err
 	if errors.Is(msg.err, branch.ErrBranchNotMerged) && d.kind == "delete-branch" {
 		d.description = "This branch is not fully merged. Force delete can make commits unreachable."
-		d.toggles = []dialogToggle{{"Force delete unmerged branch (-D)", "F", false}}
+		if _, hasForce := d.toggleChecked("F"); !hasForce {
+			d.toggles = append([]dialogToggle{{"Force delete unmerged branch (-D)", "F", false}}, d.toggles...)
+		}
 		return
 	}
 	if errors.Is(msg.err, worktree.ErrWorktreeDirty) && d.kind == "remove-tree" {
@@ -175,6 +178,14 @@ func (m *app) openConfirm(title, description string, destructive bool, option st
 }
 
 func (d *dialog) checked(i int) bool { return i < len(d.toggles) && d.toggles[i].checked }
+func (d *dialog) toggleChecked(key string) (bool, bool) {
+	for _, t := range d.toggles {
+		if t.key == key {
+			return t.checked, true
+		}
+	}
+	return false, false
+}
 func (d *dialog) value(i int) string { return strings.TrimSpace(d.fields[i].value) }
 func (d *dialog) require(i int) bool {
 	if d.value(i) != "" {
@@ -203,36 +214,51 @@ func (m *app) openCommit(amend bool) tea.Cmd {
 		toggles: []dialogToggle{{"Amend previous commit", "ctrl+a", amend}},
 	}
 	d.submit = func(d *dialog) tea.Cmd {
-		if staged == 0 && !d.checked(0) {
-			d.err = errors.New("Stage changes before committing")
-			return nil
-		}
-		if !d.require(0) {
-			return nil
-		}
-		message := d.value(0)
-		if body := d.value(1); body != "" {
-			message += "\n\n" + body
-		}
-		opts := diff.CommitOptions{Message: message, Amend: d.checked(0)}
-		svc, path := m.svc.diff, d.target
-		return m.repoAction("Committing…", d, func(ctx context.Context) (string, error) {
-			hash, err := svc.Commit(ctx, path, opts)
-			if err != nil {
-				return "", err
-			}
-			return "Committed " + shortSHA(hash), nil
-		})
+		return m.submitCommit(d, staged, false)
 	}
 	m.dialog = d
 	if amend {
-		ctx, svc, path := m.ctx, m.svc.history, d.target
+		ctx, svc, path := gitexec.WithBackground(m.ctx), m.svc.history, d.target
 		return func() tea.Msg {
 			c, err := svc.GetCommitDetail(ctx, path, "HEAD")
 			return amendSubjectMsg{d, c.Subject, c.Body, err}
 		}
 	}
 	return nil
+}
+
+func (m *app) submitCommit(d *dialog, staged int, push bool) tea.Cmd {
+	if staged == 0 && !d.checked(0) {
+		d.err = errors.New("Stage changes before committing")
+		return nil
+	}
+	if !d.require(0) {
+		return nil
+	}
+	message := d.value(0)
+	if body := d.value(1); body != "" {
+		message += "\n\n" + body
+	}
+	opts := diff.CommitOptions{Message: message, Amend: d.checked(0)}
+	svc, path, branches := m.svc.diff, d.target, m.data.branches
+	label := "Committing…"
+	if push {
+		label = "Committing and pushing…"
+	}
+	return m.repoAction(label, d, func(ctx context.Context) (string, error) {
+		hash, err := svc.Commit(ctx, path, opts)
+		if err != nil {
+			return "", err
+		}
+		notice := "Committed " + shortSHA(hash)
+		if push {
+			if _, err := svc.Push(ctx, path, diffPushOptions(branches)); err != nil {
+				return notice, err
+			}
+			notice += " · pushed"
+		}
+		return notice, nil
+	})
 }
 
 func (m *app) openStash(file string) {
@@ -472,15 +498,23 @@ func (m *app) refAction(k string, r refRow) tea.Cmd {
 	case "d":
 		switch {
 		case branchRow && !r.branch.IsRemote:
+			remoteRef := branch.MatchingRemoteBranch(r.branch, m.data.branches, "origin")
 			d := &dialog{kind: "delete-branch", title: "Delete Branch", description: "Delete local branch " + r.name + "?", destructive: true}
+			if remoteRef != "" {
+				d.toggles = []dialogToggle{{"Also delete " + strings.TrimPrefix(remoteRef, "refs/remotes/"), "r", false}}
+			}
 			d.submit = func(d *dialog) tea.Cmd {
-				force := d.checked(0)
-				if len(d.toggles) > 0 && !force {
+				force, needsForce := d.toggleChecked("F")
+				if needsForce && !force {
 					d.err = errors.New("Press F to explicitly enable force deletion")
 					return nil
 				}
+				remote := ""
+				if on, _ := d.toggleChecked("r"); on {
+					remote = remoteRef
+				}
 				return m.branchAction("Deleting branch…", d, func(ctx context.Context) (model.BranchOpResult, error) {
-					return svc.DeleteBranch(ctx, target, r.ref, force)
+					return svc.DeleteBranch(ctx, target, r.ref, force, remote)
 				})
 			}
 			m.dialog = d
@@ -676,7 +710,7 @@ func (m *app) loadLFSDialog(d *dialog, locks bool) tea.Cmd {
 	d.locks, d.loading, d.index, d.err = locks, true, 0, nil
 	d.loadID++
 	id := d.loadID
-	ctx, svc, target := m.ctx, m.svc.lfs, d.target
+	ctx, svc, target := gitexec.WithBackground(m.ctx), m.svc.lfs, d.target
 	return func() tea.Msg {
 		msg := lfsDialogMsg{origin: d, id: id, locks: locks}
 		if err := requireCheckout(target); err != nil {
@@ -834,6 +868,8 @@ func (m *app) worktreeKey(d *dialog, k string) tea.Cmd {
 		repo := &m.repos[index]
 		m.dialog = nil
 		return m.activate(repoRow{group: repo.Group, repo: repo, tree: &tree}, true)
+	case "y":
+		return m.copyText(tree.Path, "worktree path")
 	case "D":
 		if tree.IsMain {
 			d.err = errors.New("Select a linked worktree to remove")
@@ -862,26 +898,30 @@ func (m *app) worktreeKey(d *dialog, k string) tea.Cmd {
 	return nil
 }
 
+func (m *app) closeDialog(d *dialog) tea.Cmd {
+	m.dialog = d.parent
+	if d.kind == "results" && d.parent != nil {
+		if d.parent.kind == "lfs" && !d.parent.locks {
+			return m.loadLFSDialog(d.parent, false)
+		}
+		if d.parent.kind == "worktrees" {
+			for i := range m.repos {
+				if m.repos[i].Path == d.parent.repoPath {
+					return m.openWorktrees(repoRow{repo: &m.repos[i], group: m.repos[i].Group})
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 	d, k := m.dialog, key.String()
 	if k == "esc" && m.busy == "" {
 		if m.cancelSettingsInput(d) {
 			return nil
 		}
-		m.dialog = d.parent
-		if d.kind == "results" && d.parent != nil {
-			if d.parent.kind == "lfs" && !d.parent.locks {
-				return m.loadLFSDialog(d.parent, false)
-			}
-			if d.parent.kind == "worktrees" {
-				for _, r := range m.repos {
-					if r.Path == d.parent.repoPath {
-						return m.openWorktrees(repoRow{repo: &r, group: r.Group})
-					}
-				}
-			}
-		}
-		return nil
+		return m.closeDialog(d)
 	}
 	if d.kind == "help" && k == "?" {
 		m.dialog = nil
@@ -960,11 +1000,13 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 		default:
 			d.index, _ = listMove(k, d.index, len(choices), 6)
 		}
-	case "results", "help":
-		count := len(d.results)
-		if d.kind == "help" {
-			count = len(helpRows(max(1, helpWidth(m.width)-6)))
+	case "results":
+		if k == "enter" {
+			return m.closeDialog(d)
 		}
+		d.index, _ = listMove(k, d.index, len(d.results), 8)
+	case "help":
+		count := len(helpRows(max(1, helpWidth(m.width)-6)))
 		d.index, _ = listMove(k, d.index, count, 8)
 	case "form", "fields", "tag", "create-tree", "finish-flow", "confirm", "delete-branch", "remove-tree":
 		return m.formKey(d, key)
@@ -1023,6 +1065,9 @@ type amendSubjectMsg struct {
 func (m *app) commitKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 	k := key.String()
 	switch {
+	case k == "ctrl+p":
+		staged, _, _ := stagedTally(m.data.changes)
+		return m.submitCommit(d, staged, true)
 	case k == "ctrl+s" || k == "ctrl+d" || k == "enter" && d.field != 1:
 		return d.submit(d)
 	case k == "tab":
@@ -1033,7 +1078,7 @@ func (m *app) commitKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 		d.toggles[0].checked = !d.checked(0)
 		d.err = nil
 		if d.checked(0) && d.value(0) == "" && d.value(1) == "" {
-			ctx, svc, path := m.ctx, m.svc.history, d.target
+			ctx, svc, path := gitexec.WithBackground(m.ctx), m.svc.history, d.target
 			return func() tea.Msg {
 				c, err := svc.GetCommitDetail(ctx, path, "HEAD")
 				return amendSubjectMsg{d, c.Subject, c.Body, err}
@@ -1057,9 +1102,14 @@ func (m *app) commitKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 
 func (m *app) commitContent(d *dialog, w int) (string, string, []string, int, string) {
 	s := m.styles
-	counter := fmt.Sprintf("%d/50", utf8.RuneCountInString(d.fields[0].value))
+	count := utf8.RuneCountInString(d.fields[0].value)
+	counter := fmt.Sprintf("%d/50", count)
 	counterStyle := s.Muted
-	if utf8.RuneCountInString(d.fields[0].value) > 50 {
+	switch {
+	case count > 72:
+		counter += " ✕"
+		counterStyle = s.HealthErr.Bold(true)
+	case count > 50:
 		counter += " ▲"
 		counterStyle = s.HealthWarn.Bold(true)
 	}
@@ -1098,7 +1148,7 @@ func (m *app) commitContent(d *dialog, w int) (string, string, []string, int, st
 		toggle = s.SelectionBar.Render("▸ ") + toggle
 	}
 	lines = append(lines, toggle)
-	return d.title, d.context, lines, []int{2, 6, 7}[d.field], "Enter/^S commit · Tab next field · Esc cancel"
+	return d.title, d.context, lines, []int{2, 6, 7}[d.field], "Enter/^S commit · ^P commit & push · Tab next · Esc cancel"
 }
 
 func shortSHA(s string) string { return s[:min(7, len(s))] }
@@ -1143,13 +1193,17 @@ func (m *app) dialogLayout(w, h int) modalLayout {
 	if m.busy != "" {
 		hint = m.busy
 	}
-	capacity := max(0, maxHeight-3)
+	chrome := 3
+	if maxHeight >= 5 {
+		chrome = 4
+	}
+	capacity := max(0, maxHeight-chrome)
 	start := visibleStart(max(0, active), len(lines), capacity)
 	if d.kind == "help" || d.kind == "results" || d.kind == "error-details" || d.kind == "table-cell" {
 		start = min(d.index, max(0, len(lines)-capacity))
 	}
 	lines = lines[start:min(len(lines), start+capacity)]
-	height := min(h, len(lines)+3)
+	height := min(h, len(lines)+chrome)
 	return modalLayout{rect{(w - width) / 2, (h - height) / 2, width, height}, title, context, hint, start, lines}
 }
 
@@ -1160,11 +1214,18 @@ func (m *app) dialogView(w, h int) string {
 		return fit("Dialog", layout.w)
 	}
 	contentW := layout.w - 6
-	padded := make([]string, 0, len(layout.lines)+1)
+	padded := make([]string, 0, len(layout.lines)+2)
 	for _, line := range layout.lines {
 		padded = append(padded, "  "+fit(line, contentW)+"  ")
 	}
-	padded = append(padded, "  "+s.KeyHintDesc.Render(wholeHints(layout.hint, contentW)))
+	if layout.h >= len(layout.lines)+4 {
+		padded = append(padded, "  "+s.ModalRule.Render(strings.Repeat("─", contentW))+"  ")
+	}
+	hintLine := renderModalHint(s, wholeHints(layout.hint, contentW))
+	if m.busy != "" {
+		hintLine = s.KeyHintDesc.Render(wholeHints(layout.hint, contentW))
+	}
+	padded = append(padded, "  "+hintLine)
 	color := tuiAccent
 	if d.destructive || d.kind == "reset" && d.index == 2 {
 		color = tuiRemoved
@@ -1173,6 +1234,23 @@ func (m *app) dialogView(w, h int) string {
 	}
 	return renderFrame(paneTitleStyle(true).Render(terminalText(layout.title)),
 		lipgloss.NewStyle().Foreground(color).Render(terminalText(layout.context)), "", padded, layout.w, layout.h, color, tuiBgElevated)
+}
+
+func renderModalHint(s Styles, hints string) string {
+	if hints == "" {
+		return ""
+	}
+	parts := strings.Split(hints, " · ")
+	styled := make([]string, len(parts))
+	keySt := lipgloss.NewStyle().Foreground(tuiTextPrimary).Bold(true)
+	for i, part := range parts {
+		if k, desc, ok := strings.Cut(part, " "); ok && !strings.HasPrefix(part, "~") && !strings.HasPrefix(part, "/") {
+			styled[i] = keySt.Render(k) + " " + s.KeyHintDesc.Render(desc)
+		} else {
+			styled[i] = s.KeyHintDesc.Render(part)
+		}
+	}
+	return strings.Join(styled, s.KeyHintSep.Render(" · "))
 }
 
 func wholeHints(hints string, w int) string {
@@ -1216,7 +1294,7 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 	case "worktrees":
 		return "Worktree Manager", filepath.Base(d.repoPath), choiceRows(d.trees, d.index, w, s, func(rs Styles, tree model.WorktreeInfo) string {
 			return rs.treeStatus(tree) + rs.RowSpace.Render("  ") + rs.Muted.Render(terminalText(tree.Path))
-		}), d.index, "j/k select · Enter jump · c create · D remove · Esc close"
+		}), d.index, "j/k select · Enter jump · c create · y copy · D remove · Esc close"
 	case "health":
 		title, context = "Health Maintenance", filepath.Base(d.repoPath)
 		r := d.report
@@ -1235,7 +1313,15 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 	case "help":
 		return "Keyboard Shortcuts", "", helpRows(w), d.index, "j/k scroll · ? / Esc close"
 	case "results":
-		return defaultText(d.title, "Result"), "", d.results, d.index, "j/k scroll · Esc close"
+		res := make([]string, len(d.results))
+		for i, line := range d.results {
+			if i == 0 && d.err == nil && line != "" {
+				res[i] = s.HealthOK.Render("✓ ") + s.RepoRow.Render(terminalText(line))
+			} else {
+				res[i] = s.RepoRow.Render(terminalText(line))
+			}
+		}
+		return defaultText(d.title, "Result"), "", res, d.index, "Enter / Esc close"
 	case "batch":
 		options := []string{"Fetch All (--prune)", "Pull All (--ff-only)"}
 		return "Batch Actions", fmt.Sprintf("%d repositories", len(d.paths)), stringChoices(options, d.index, w, s), d.index, "j/k select · Enter run · Esc close"
@@ -1300,16 +1386,22 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 		if d.newFrom != nil {
 			hint = "Enter checkout detached · n new branch here · Esc cancel"
 		}
+		inputBg := lipgloss.NewStyle().Foreground(tuiTextPrimary).Background(tuiBgInput)
+		cursorSt := lipgloss.NewStyle().Foreground(tuiAccent).Background(tuiBgInput).Bold(true)
 		for i, f := range d.fields {
 			labelW := min(20, max(10, w/3))
+			inputW := max(1, w-labelW-1)
 			value := terminalText(f.value)
-			display := s.RepoName.Render(value)
+			var display string
 			if d.field == i {
 				active = len(lines)
-				if excess := lipgloss.Width(value) - w + labelW + 2; excess > 0 {
+				if excess := lipgloss.Width(value) - inputW + 1; excess > 0 {
 					value = ansi.TruncateLeft(value, excess, "")
 				}
-				display = s.RepoName.Render(value) + s.SelectionBar.Render("█")
+				pad := max(0, inputW-lipgloss.Width(value)-1)
+				display = inputBg.Render(value) + cursorSt.Render("█") + inputBg.Render(strings.Repeat(" ", pad))
+			} else {
+				display = inputBg.Render(fit(value, inputW))
 			}
 			lines = append(lines, fit(s.Muted.Render(f.label), labelW)+" "+display)
 		}
@@ -1392,15 +1484,15 @@ func helpRows(width int) []string {
 		hints []string
 	}
 	groups := []group{
-		{"Navigation & Panes", []string{"1/2/3 Focus pane · h/l Move", "Tab / Shift+Tab Cycle focus", "[ / ] Toggle rail · z Zoom", "/ Search · ? Help · q Quit", "Ctrl+K / : Palette · , Settings · ! Errors"}},
-		{"Workspaces", []string{"j/k Move · Space Expand", "Enter Open · w Worktrees", "g Group · 0 All · d Dirty", "W Multi-WT · B Batch · f Fetch", "R Refresh · Ctrl+R Rescan"}},
-		{"Branches, Tags & Flow", []string{"Space Checkout · Enter Jump", "M Merge · r Rebase · f FF", "n Branch · R Rename · d Del", "T Tag · P/U Push · g Pop · G Flow"}},
+		{"Navigation & Panes", []string{"1/2/3 Focus pane · h/l Move", "Tab / Shift+Tab Cycle focus", "[ / ] Rail · z Zoom · \\ Stage", "/ Search · ? Help · q Quit", "Ctrl+K/: Palette · , Prefs · ! Err"}},
+		{"Workspaces", []string{"j/k Move · Space/Enter Fold", "Enter Open · w Worktrees", "g Group · 0 All · d Dirty", "W Multi-WT · B Batch · f Fetch", "R Refresh · Ctrl+R Rescan"}},
+		{"Branches, Tags & Flow", []string{"Space Checkout · Enter Jump", "M Merge · r Rebase · f FF", "n Branch · R Rename · d Del", "T Tag · P/U Push · g Pop · y Copy", "G Flow"}},
 		{"Commits & Compare", []string{"Enter Files · Space Checkout", "v/X Compare · g Reset · Esc Clear", "s Sort · i Details · y Copy SHA", "C Pick · t Revert · n Branch · T Tag"}},
-		{"Local Changes & Diff", []string{"Space Stage file/hunk · {/} Hunk", "a Toggle all · u Unstage · c Commit · A Amend", "d Discard · D Discard all · s/S Stash · ` Tree/flat", "h File history · V Split · Enter Load", "←/→ Pan diff · ^ Reset pan · w Whitespace"}},
+		{"Local Changes & Diff", []string{"Space Stage file/hunk · {/} Hunk", "d Discard file/hunk · D Discard all", "a Toggle all · u Unstage · ` Tree/flat", "c Commit (^P push) · A Amend · s/S Stash", "h File history · V Split · Enter Load", "/ Find (n/N) · y Copy · ←/→ Pan · ^ Reset · w Ws"}},
 		{"LFS & Tools", []string{"L LFS · H Health · S Save stash", "f/F Fetch · p Pull · P Push", "E lazygit · o Open In · O MR", "Conflict: C Continue · A Abort"}},
 		{"Structural Diff", []string{"f Hide formatting hunks · I / # Ignore comment hunks", "w Whitespace · m Moved blocks (Enter compare)", "e / Enter Expand a gap · + / = Expand all · - Collapse all"}},
 		{"Semantic Diff", []string{"t Text / Semantic · j/k Move", "/ Filter paths and values · Enter Jump to text · y Copy path"}},
-		{"Tables", []string{"{/} Sheets · j/k Rows · ←/→ Pan columns · ^ Reset", "d Changed only · f Format · K Key columns · t Table / raw", "Enter Full cell · y Copy new value"}},
+		{"Tables", []string{"{/} Sheets · j/k Rows · ←/→ Pan columns · ^ Reset", "d Changed only · D Changed cols · m Headers", "f Format · K Key columns · t Table / raw", "Enter Full cell · y/Y Copy new/old"}},
 		{"Images", []string{"v Side-by-side / pixel diff · o Open in viewer"}},
 	}
 	s := NewStyles()

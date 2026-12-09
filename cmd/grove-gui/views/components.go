@@ -425,6 +425,16 @@ func HunkActionPill(p theme.Palette, label string, danger bool, onClick func()) 
 // DiffLineView renders a single fixed-height (20px) diff row with optional
 // old/new line number gutters, status bar/sign, and Chroma-highlighted tokens.
 func DiffLineView(p theme.Palette, line model.DiffLine, showGutter bool) ui.Element {
+	return diffLineView(p, line, showGutter, diffLineOpts{})
+}
+
+type diffLineOpts struct {
+	wordWrap       bool
+	showInvisibles bool
+	onInvisible    func(ui.Element, invisibleLine)
+}
+
+func diffLineView(p theme.Palette, line model.DiffLine, showGutter bool, opts diffLineOpts) ui.Element {
 	rowBg := p.BgCanvas
 	barCol := s.Transparent
 	sign := " "
@@ -446,11 +456,16 @@ func DiffLineView(p theme.Palette, line model.DiffLine, showGutter bool) ui.Elem
 		signCol = p.HunkHeaderText
 	}
 
+	rowHeight, rowAlign := s.Height(p.DiffLineHeight), s.Align(s.Center)
+	if opts.wordWrap {
+		rowHeight, rowAlign = s.MinHeight(p.DiffLineHeight), s.Align(s.Stretch)
+	}
+
 	return ui.Row().
 		Style(
 			s.Width(s.Fill),
-			s.Height(p.DiffLineHeight),
-			s.Align(s.Center),
+			rowHeight,
+			rowAlign,
 			s.Background(rowBg),
 		).
 		Children(func() {
@@ -482,21 +497,36 @@ func DiffLineView(p theme.Palette, line model.DiffLine, showGutter bool) ui.Elem
 				s.Font(theme.FontMono),
 				s.FontSize(p.FontMono),
 				s.FixedLineHeight(p.DiffLineHeight),
-				s.NoWrap(true),
 				s.TabSize(4),
 				s.Grow(1),
+				s.MinWidth(0),
 			)
-
-			if len(line.Tokens) > 0 {
-				ui.Spans(diffSpans(p, line.Kind, line.Tokens)).Style(codeStyle)
-			} else {
-				textCol := p.SynPlain
-				if line.Kind == model.DiffMeta {
-					textCol = p.HunkHeaderText
-				}
-				ui.Text(line.Text).Style(codeStyle, s.TextColor(textCol))
+			if !opts.wordWrap {
+				codeStyle = s.Of(codeStyle, s.NoWrap(true))
 			}
+
+			renderDiffCode(p, line, codeStyle, opts)
 		})
+}
+
+func renderDiffCode(p theme.Palette, line model.DiffLine, codeStyle s.Attr, opts diffLineOpts) {
+	if opts.showInvisibles && line.Kind != model.DiffMeta {
+		spans, inv := buildInvisibleSpans(p, line)
+		el := ui.Spans(spans).Style(codeStyle)
+		if opts.onInvisible != nil {
+			opts.onInvisible(el, inv)
+		}
+		return
+	}
+	if len(line.Tokens) > 0 {
+		ui.Spans(diffSpans(p, line.Kind, line.Tokens)).Style(codeStyle)
+		return
+	}
+	textCol := p.SynPlain
+	if line.Kind == model.DiffMeta {
+		textCol = p.HunkHeaderText
+	}
+	ui.Text(line.Text).Style(codeStyle, s.TextColor(textCol))
 }
 
 func gutterNum(p theme.Palette, n int) {
@@ -521,14 +551,14 @@ func gutterNum(p theme.Palette, n int) {
 func diffSpans(p theme.Palette, lineKind model.DiffLineKind, tokens []model.HighlightToken) []ui.Span {
 	spans := make([]ui.Span, len(tokens))
 	for i, tok := range tokens {
-		col := p.SyntaxColor(tok.Type)
+		col, italic := p.SyntaxStyle(tok.Type)
 		if tok.Type == "" && tok.ColorHex != "" {
 			if parsed, err := s.ParseHex(tok.ColorHex); err == nil {
 				col = parsed
 			}
 		}
 		attrs := s.TextColor(col)
-		if p.SyntaxItalic(tok.Type) {
+		if italic {
 			attrs = s.Of(attrs, s.Italic(true))
 		}
 		if tok.Changed {

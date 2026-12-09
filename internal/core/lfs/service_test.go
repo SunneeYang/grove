@@ -342,3 +342,32 @@ func (f lfsFixture) takeEvent() model.Event {
 		return model.Event{}
 	}
 }
+
+func TestHasLFSRuleInFileEdgeCases(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"comment", "# *.bin filter=lfs\n", false},
+		{"non-lfs", "*.txt text eol=lf\n", false},
+		{"prefix mismatch", "*.bin myfilter=lfs\n", false},
+		{"suffix mismatch", "*.bin filter=lfs2\n", false},
+		{"quoted with spaces", "\"my assets/*.bin\" diff=lfs filter=lfs\r\n", true},
+		{"leading whitespace", "  *.png filter=lfs -text\n", true},
+		{"end of line", "*.bin filter=lfs", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".gitattributes")
+			if err := os.WriteFile(p, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := hasLFSRuleInFile(p)
+			if err != nil || got != tc.want {
+				t.Fatalf("hasLFSRuleInFile(%q) = %v, %v; want %v", tc.content, got, err, tc.want)
+			}
+		})
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/core/branch"
 	"grove/internal/core/model"
 
 	s "github.com/egoist/mygo/style"
@@ -46,25 +47,25 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 	var render func(theme.Palette)
 	var onEnter func()
 	switch d.Kind {
-	case ActionBranchDrop:
-		width, capPx = 420, 420
-		noFF := ui.NewSignal(false)
-		render = func(p theme.Palette) { BranchDropModal(p, read, d, noFF, closeDialog, submit) }
 	case ActionReset:
 		width, capPx = 460, 480
 		mode := ui.NewSignal(model.ResetMixed)
 		render = func(p theme.Palette) { ResetModal(p, read, d, mode, closeDialog, submit) }
 	case ActionDeleteBranch:
-		capPx = 400
+		capPx = 440
 		force := ui.NewSignal(false)
+		deleteRemote := ui.NewSignal(false)
+		remoteRef := branch.MatchingRemoteBranch(d.Target, initial.Branches, cmp.Or(initial.DefaultRemote, "origin"))
 		onEnter = func() {
 			vm := read()
 			unmerged := vm.ActionDialog != nil && vm.ActionDialog.Unmerged
 			if !actionsBlocked(vm) && (!unmerged || force.Get()) {
-				submit(ActionInput{Option: force.Get()})
+				submit(ActionInput{Option: force.Get(), DeleteRemote: remoteRef != "" && deleteRemote.Get()})
 			}
 		}
-		render = func(p theme.Palette) { DeleteBranchModal(p, read, d, force, closeDialog, submit) }
+		render = func(p theme.Palette) {
+			DeleteBranchModal(p, read, d, remoteRef, force, deleteRemote, closeDialog, submit)
+		}
 	case ActionCreateTag:
 		width, capPx = 448, 460
 		name, note, push := ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal(false)
@@ -386,7 +387,7 @@ func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d Acti
 func ErrorDetailModal(palette func() theme.Palette, toast *ToastMessage, open *ui.Signal[bool]) {
 	text := toastCopyText(toast)
 	ctx := ui.Current()
-	operationReportModal(palette, open, "Error Details", toneDanger, vecWarnTriangle, func() { ctx.WriteClipboard(text) }, func(p theme.Palette, _ func()) {
+	operationReportModal(palette, open, "Error Details", toneDanger, vecWarnTriangle, func() { ctx.WriteClipboard(text) }, true, func(p theme.Palette, _ func()) {
 		dialogTargetCard(p, func() {
 			ui.Text(text).Selectable().Style(s.Width(s.Fill), s.BreakAll(true), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta), s.TextColor(p.TextPrimary))
 		})
@@ -394,11 +395,22 @@ func ErrorDetailModal(palette func() theme.Palette, toast *ToastMessage, open *u
 }
 
 func BatchReportModal(palette func() theme.Palette, result *model.BatchResult, open *ui.Signal[bool], selectRepo func(string)) {
-	operationReportModal(palette, open, "Batch Report", toneWarn, vecWarnTriangle, nil, func(p theme.Palette, closeDialog func()) {
+	type reportItem struct {
+		idx  int
+		item model.BatchItemResult
+	}
+	var items []reportItem
+	if result != nil {
 		for _, item := range result.Items {
 			if item.Error == "" && !item.Skipped {
 				continue
 			}
+			items = append(items, reportItem{idx: len(items), item: item})
+		}
+	}
+	operationReportModal(palette, open, "Batch Report", toneWarn, vecWarnTriangle, nil, false, func(p theme.Palette, closeDialog func()) {
+		ui.List(items, func(entry reportItem) int { return entry.idx }, func(entry reportItem, _ ui.ListRow) {
+			item := entry.item
 			name := cmp.Or(item.RepoName, filepath.Base(item.RepoPath))
 			status, reason, color := "Failed", item.Error, p.Danger
 			if item.Skipped {
@@ -414,27 +426,29 @@ func BatchReportModal(palette func() theme.Palette, result *model.BatchResult, o
 			} else {
 				row = ui.Column()
 			}
-			row.Style(s.Width(s.Fill), s.Gap(5), s.Padding(10, 12), s.Radius(8),
-				s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline)).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-					Badge(p, status, color, color.Alpha(.12))
-					fg := p.TextPrimary
-					if jump {
-						fg = p.Accent
-					}
-					ui.Text(name).Style(s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
-						s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"))
-					if jump {
-						vecRight(fg)
-					}
+			ui.Box().Style(s.Width(s.Fill), s.Padding(0, 0, 8, 0)).Children(func() {
+				row.Style(s.Width(s.Fill), s.Gap(5), s.Padding(10, 12), s.Radius(8),
+					s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline)).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+						Badge(p, status, color, color.Alpha(.12))
+						fg := p.TextPrimary
+						if jump {
+							fg = p.Accent
+						}
+						ui.Text(name).Style(s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
+							s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"))
+						if jump {
+							vecRight(fg)
+						}
+					})
+					ui.Text(reason).Style(s.Width(s.Fill), s.BreakAll(true), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta), s.TextColor(p.TextSecondary))
 				})
-				ui.Text(reason).Style(s.Width(s.Fill), s.BreakAll(true), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta), s.TextColor(p.TextSecondary))
 			})
-		}
+		}).EstimatedRowHeight(72).Overscan(4).Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1), s.Padding(12, 18, 4, 18))
 	})
 }
 
-func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], title string, tone dialogTone, icon vectorIcon, copyText func(), content func(theme.Palette, func())) {
+func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], title string, tone dialogTone, icon vectorIcon, copyText func(), scrollBody bool, content func(theme.Palette, func())) {
 	size := ui.Current().Size()
 	closeDialog := func() { open.Set(false) }
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
@@ -446,9 +460,13 @@ func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], t
 		)
 		ui.DynamicOn(palette, func(p theme.Palette) {
 			dialogHeader(p, title, "", tone, icon, true, closeDialog)
-			ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Padding(14, 18), s.Gap(8)).Children(func() { content(p, closeDialog) })
-			})
+			if scrollBody {
+				ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(14, 18), s.Gap(8)).Children(func() { content(p, closeDialog) })
+				})
+			} else {
+				content(p, closeDialog)
+			}
 			ui.Row().Style(s.Width(s.Fill), s.Padding(12, 18), s.Gap(8), s.Justify(s.End), s.NoShrink(true),
 				s.Background(modalFooterBg(p)), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline)).Children(func() {
 				if copyText != nil {
@@ -459,67 +477,6 @@ func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], t
 		})
 	})
 }
-
-func BranchDropModal(p theme.Palette, read func() *ViewModel, d ActionDialog, noFF *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
-	a, b := d.Source, d.Target
-	dialogHeader(p, a.Name+"  →  "+b.Name, "", toneAccent, vecBranch, false, closeDialog)
-	dialogBody(p, read, true, func() {
-		ui.Dynamic(func() {
-			vm := read()
-			disabled := actionsBlocked(vm)
-			dirty := len(vm.Changes) != 0 || checkedOutDirty(*vm)
-			current := checkedOutBranch(*vm)
-			switchNote := func(branch model.BranchInfo, remoteTip string, checkout bool) string {
-				held := branchWorktree(*vm, branch)
-				switch {
-				case branch.IsRemote:
-					return remoteTip
-				case held != "":
-					return "Checked out in " + held
-				case checkout && branch.Name != current && dirty:
-					return "Commit or stash changes before switching branches."
-				}
-				return ""
-			}
-			mergeTip := switchNote(b, "Cannot merge into a remote-tracking branch", true)
-			rebaseTip := switchNote(a, "Cannot rebase a remote-tracking branch", true)
-			button := func(label, mode, tip string) {
-				row := ActionButton(p, label, BtnSecondary, disabled || tip != "", func() {
-					submit(ActionInput{DropAction: mode, Option: noFF.Get()})
-				}).Style(s.Height(max(36, p.SearchHeight+6)), s.Padding(0, 12), s.Justify(s.Start), s.Width(s.Fill), s.Overflow(s.Clip))
-				if tip == "" {
-					tip = label
-				}
-				row.Tooltip(tip)
-			}
-			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-				button("Merge '"+a.Name+"' into '"+b.Name+"'…", "merge", mergeTip)
-				ui.Checkbox(noFF, "Create merge commit (--no-ff)").Disabled(disabled || mergeTip != "").
-					Style(s.Margin(0, 0, 2, 10), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
-				button("Rebase '"+a.Name+"' on '"+b.Name+"'…", "rebase", rebaseTip)
-				if !b.IsRemote {
-					button("Fast-Forward '"+b.Name+"' to '"+a.Name+"'", "ff", switchNote(b, "", false))
-				}
-			})
-			var checkout []string
-			if !b.IsRemote && b.Name != current {
-				checkout = append(checkout, "'"+b.Name+"' for Merge")
-			}
-			if !a.IsRemote && a.Name != current {
-				checkout = append(checkout, "'"+a.Name+"' for Rebase")
-			}
-			if len(checkout) > 0 {
-				if dirty {
-					dialogCallout(p, toneWarn, "Working tree has uncommitted changes — commit or stash before switching.")
-				} else {
-					dialogNote(p, "Will switch to "+strings.Join(checkout, " and ")+".")
-				}
-			}
-		})
-	})
-	actionFooter(p, closeDialog, nil)
-}
-
 func ResetModal(p theme.Palette, read func() *ViewModel, d ActionDialog, mode *ui.Signal[model.ResetMode], closeDialog func(), submit func(ActionInput)) {
 	hash := commitShortHash(d.Commit)
 	current := cmp.Or(checkedOutBranch(*ui.Untrack(read)), "HEAD")
@@ -753,11 +710,12 @@ func actionRefLabel(d ActionDialog) string {
 	return strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(d.Base, "refs/heads/"), "refs/remotes/"), "refs/tags/")
 }
 
-func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, force *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
+func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, remoteRef string, force, deleteRemote *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
 	unmerged := func() bool {
 		current := read().ActionDialog
 		return current != nil && current.Unmerged
 	}
+	remoteLabel := strings.TrimPrefix(remoteRef, "refs/remotes/")
 	dialogHeader(p, "Delete Branch", "", toneDanger, vecTrash, false, closeDialog)
 	dialogBody(p, read, true, func() {
 		dialogTargetCard(p, func() {
@@ -794,12 +752,28 @@ func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, 
 				})
 				return
 			}
-			note := "Removes the local branch reference."
-			if d.Target.Upstream != "" {
-				note = "Removes the local branch only; remote tracking branch is untouched."
+			if remoteRef == "" {
+				note := "Removes the local branch reference."
+				if d.Target.Upstream != "" {
+					note = "Removes the local branch only; remote tracking branch is untouched."
+				}
+				dialogNote(p, note)
 			}
-			dialogNote(p, note)
 		})
+		if remoteRef != "" {
+			dialogOptionBox(p, toneWarn, deleteRemote.Get, func() {
+				ui.Checkbox(deleteRemote, "Also delete remote branch '"+remoteLabel+"'").
+					Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
+				ui.Show(deleteRemote.Get, func() {
+					textCol := p.HealthWarn
+					if !p.Dark {
+						textCol = p.BannerWarnText
+					}
+					ui.Text("Deleting '"+remoteLabel+"' updates the remote immediately and affects collaborators.").Style(
+						s.Margin(0, 0, 0, 22), s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(textCol))
+				})
+			})
+		}
 	})
 	actionFooter(p, closeDialog, func() {
 		label := "Delete Branch"
@@ -807,7 +781,7 @@ func DeleteBranchModal(p theme.Palette, read func() *ViewModel, d ActionDialog, 
 			label = "Force Delete (-D)"
 		}
 		btn := modalActionButton(p, label, BtnDangerPrimary, actionsBlocked(read()) || (unmerged() && !force.Get()),
-			func() { submit(ActionInput{Option: force.Get()}) })
+			func() { submit(ActionInput{Option: force.Get(), DeleteRemote: remoteRef != "" && deleteRemote.Get()}) })
 		if !unmerged() {
 			btn.AutoFocus()
 		}

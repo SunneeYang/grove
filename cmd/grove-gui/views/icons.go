@@ -1,6 +1,8 @@
 package views
 
 import (
+	"fmt"
+
 	"grove/cmd/grove-gui/theme"
 
 	s "github.com/egoist/mygo/style"
@@ -11,33 +13,30 @@ type vectorIcon func(s.Color) ui.Element
 
 type scaledIcon struct {
 	width, height float32
-	path          *ui.Path
+	path          *ui.SVG
 }
 
 func makeIcon(width, height float32, data string) scaledIcon {
+	doc := fmt.Sprintf(
+		`<svg xmlns="http://www.w3.org/2000/svg" width="%g" height="%g" viewBox="0 0 %g %g" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="%s"/></svg>`,
+		width, height, width, height, data,
+	)
 	return scaledIcon{
 		width:  width,
 		height: height,
-		path:   ui.MustParsePath(data).Cap(ui.RoundCap).Join(ui.RoundJoin),
+		path:   ui.MustParseSVG([]byte(doc)),
 	}
 }
 
 func (ic scaledIcon) at(size float32, color s.Color) ui.Element {
 	scale := size / max(ic.width, ic.height)
 	w, h := ic.width*scale, ic.height*scale
-	stroke := (1.25 + max(0, scale-1)*0.35) / scale
-	return ui.Box().Style(s.Width(w), s.Height(h), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
-		p.Transform(ui.Scaling(scale, scale).Then(ui.Translation(r.X, r.Y)), func() {
-			p.StrokePath(ic.path, stroke, color)
-		})
-	})
+	return ui.Icon(ic.path).Style(s.Width(w), s.Height(h), s.NoShrink(true), s.TextColor(color))
 }
 
 func (ic scaledIcon) fixed() vectorIcon {
 	return func(color s.Color) ui.Element {
-		return ui.Box().Style(s.Width(ic.width), s.Height(ic.height), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
-			p.Transform(ui.Translation(r.X, r.Y), func() { p.StrokePath(ic.path, 1.25, color) })
-		})
+		return ui.Icon(ic.path).Style(s.Width(ic.width), s.Height(ic.height), s.NoShrink(true), s.TextColor(color))
 	}
 }
 
@@ -84,6 +83,14 @@ var (
 	vecTag          = lineIcon(12, 12, "M2 2 H6.2 L10.6 6.4 L6.4 10.6 L2 6.2 Z M4.5 4.5 V4.6")
 	vecTrash        = lineIcon(12, 12, "M2 3.4 H10 M4.4 3.4 V2.2 H7.6 V3.4 M3.2 3.4 L3.7 10.2 H8.3 L8.8 3.4 M5.1 5.5 V8.4 M6.9 5.5 V8.4")
 	vecReset        = lineIcon(12, 12, "M2.6 5.2 A4.2 4.2 0 1 1 3.2 8.7 M2.2 2.4 V5.4 H5.2")
+
+	vecIgnoreWhitespace = lineIcon(13, 13, "M2.2 7.5 V9.6 H10.8 V7.5")
+	vecInvisibles       = lineIcon(13, 13, "M10.2 2.5 H6.2 C4.2 2.5 3.6 3.7 3.6 5 C3.6 6.3 4.2 7.5 6.2 7.5 H7.2 M7.2 2.5 V10.8 M9.6 2.5 V10.8")
+	vecWordWrap         = lineIcon(13, 13, "M2 2.8 H11 M2 6.2 H8.6 A2 2 0 0 1 8.6 10.2 H5.6 M7.3 8.6 L5.6 10.2 L7.3 11.8")
+	vecContextLess      = lineIcon(14, 13, "M1.6 6.5 H5.6 M8 3 H12.4 M8 5.3 H12.4 M8 7.7 H12.4 M8 10 H12.4")
+	vecContextMore      = lineIcon(14, 13, "M1.6 6.5 H5.6 M3.6 4.5 V8.5 M8 3 H12.4 M8 5.3 H12.4 M8 7.7 H12.4 M8 10 H12.4")
+	vecContextFull      = lineIcon(14, 13, "M3.6 2.4 V10.6 M1.9 4.1 L3.6 2.4 L5.3 4.1 M1.9 8.9 L3.6 10.6 L5.3 8.9 M8 3 H12.4 M8 5.3 H12.4 M8 7.7 H12.4 M8 10 H12.4")
+	vecSideBySide       = lineIcon(13, 13, "M2 2.5 H11 V10.5 H2 Z M6.5 2.5 V10.5")
 )
 
 func vecBranch(color s.Color) ui.Element { return scaledBranchIcon(12, color) }
@@ -106,19 +113,48 @@ func vecCircle(filled bool, color s.Color) ui.Element {
 	})
 }
 
+var branchIconSVG = ui.MustParseSVG([]byte(
+	`<svg xmlns="http://www.w3.org/2000/svg" width="11" height="10" viewBox="0 0 11 10">` +
+		`<path d="M3 2 V8 M3 6 C3 4 8 5 8 2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>` +
+		`<circle cx="3" cy="2" r="1.1" fill="currentColor"/>` +
+		`<circle cx="3" cy="8" r="1.1" fill="currentColor"/>` +
+		`<circle cx="8" cy="2" r="1.1" fill="currentColor"/>` +
+		`</svg>`,
+))
+
 func scaledBranchIcon(size float32, color s.Color) ui.Element {
 	scale := size / 11
 	w, h := 11*scale, 10*scale
-	stroke := (1.25 + max(0, scale-1)*0.35) / scale
-	return ui.Box().Style(s.Width(w), s.Height(h), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
-		p.Transform(ui.Scaling(scale, scale).Then(ui.Translation(r.X, r.Y)), func() {
+	return ui.Icon(branchIconSVG).Style(s.Width(w), s.Height(h), s.NoShrink(true), s.TextColor(color))
+}
+
+func vecMerge(color s.Color) ui.Element {
+	return ui.Box().Style(s.Width(13), s.Height(13), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+		p.Transform(ui.Translation(r.X, r.Y), func() {
 			var path ui.Path
-			path.Cap(ui.RoundCap)
-			path.MoveTo(3, 2).LineTo(3, 8).MoveTo(3, 6).CubeTo(3, 4, 8, 5, 8, 2)
-			for _, dot := range []ui.Point{{X: 3, Y: 2}, {X: 3, Y: 8}, {X: 8, Y: 2}} {
-				p.Fill(ui.Rect{X: dot.X - 1.1, Y: dot.Y - 1.1, W: 2.2, H: 2.2}, color, 1.1)
+			path.Cap(ui.RoundCap).Join(ui.RoundJoin)
+			path.MoveTo(3.5, 2.5).LineTo(3.5, 10.5)
+			path.MoveTo(9.5, 9.5).CubeTo(9.5, 5.5, 3.5, 6.2, 3.5, 2.5)
+			p.StrokePath(&path, 1.25, color)
+			for _, dot := range []ui.Point{{X: 3.5, Y: 2.5}, {X: 3.5, Y: 10.5}, {X: 9.5, Y: 9.5}} {
+				p.Fill(ui.Rect{X: dot.X - 1.25, Y: dot.Y - 1.25, W: 2.5, H: 2.5}, color, 1.25)
 			}
-			p.StrokePath(&path, stroke, color)
+		})
+	})
+}
+
+func vecRebase(color s.Color) ui.Element {
+	return ui.Box().Style(s.Width(13), s.Height(13), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+		p.Transform(ui.Translation(r.X, r.Y), func() {
+			var path ui.Path
+			path.Cap(ui.RoundCap).Join(ui.RoundJoin)
+			path.MoveTo(3.5, 2.5).LineTo(3.5, 10.5)
+			path.MoveTo(9.5, 9.5).CubeTo(10.5, 6.5, 9.2, 3.8, 6.2, 2.8)
+			path.MoveTo(7.8, 1.8).LineTo(5.9, 2.7).LineTo(7.0, 4.4)
+			p.StrokePath(&path, 1.25, color)
+			for _, dot := range []ui.Point{{X: 3.5, Y: 2.5}, {X: 3.5, Y: 6.5}, {X: 3.5, Y: 10.5}, {X: 9.5, Y: 9.5}} {
+				p.Fill(ui.Rect{X: dot.X - 1.15, Y: dot.Y - 1.15, W: 2.3, H: 2.3}, color, 1.15)
+			}
 		})
 	})
 }

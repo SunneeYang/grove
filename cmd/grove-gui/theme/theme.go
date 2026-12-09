@@ -473,69 +473,158 @@ func (p Palette) UIThemeFor(m Metrics) *ui.Theme {
 	return t
 }
 
+type syntaxCategory uint8
+
+const (
+	synPlain syntaxCategory = iota
+	synKeyword
+	synString
+	synComment
+	synType
+	synFunction
+	synNumber
+	synOperator
+	synPunctuation
+	synAttribute
+)
+
+// SyntaxStyle maps Chroma token type strings (e.g. "KeywordDeclaration",
+// "LiteralString", "CommentSingle") or normalized category names ("keyword",
+// "string", "comment", etc.) to high-contrast colors and italic flags without
+// allocating.
+func (p Palette) SyntaxStyle(tokenType string) (style.Color, bool) {
+	switch classifySyntaxCategory(tokenType) {
+	case synKeyword:
+		return p.SynKeyword, false
+	case synString:
+		return p.SynString, false
+	case synComment:
+		return p.SynComment, true
+	case synType:
+		return p.SynType, false
+	case synFunction:
+		return p.SynFunction, false
+	case synNumber:
+		return p.SynNumber, false
+	case synOperator:
+		return p.SynOperator, false
+	case synPunctuation:
+		return p.SynPunctuation, false
+	case synAttribute:
+		return p.SynAttribute, false
+	default:
+		return p.SynPlain, false
+	}
+}
+
 // SyntaxColor maps Chroma token type strings (e.g. "KeywordDeclaration",
 // "LiteralString", "CommentSingle") or normalized category names ("keyword",
 // "string", "comment", etc.) to high-contrast colors legible over diff tints.
 func (p Palette) SyntaxColor(tokenType string) style.Color {
-	switch normalizeSyntaxCategory(tokenType) {
-	case "keyword":
-		return p.SynKeyword
-	case "string":
-		return p.SynString
-	case "comment":
-		return p.SynComment
-	case "type":
-		return p.SynType
-	case "function":
-		return p.SynFunction
-	case "number":
-		return p.SynNumber
-	case "operator":
-		return p.SynOperator
-	case "punctuation":
-		return p.SynPunctuation
-	case "attribute":
-		return p.SynAttribute
-	default:
-		return p.SynPlain
-	}
+	c, _ := p.SyntaxStyle(tokenType)
+	return c
 }
 
 // SyntaxItalic reports whether the token type should render italic (comments).
 func (p Palette) SyntaxItalic(tokenType string) bool {
-	return normalizeSyntaxCategory(tokenType) == "comment"
+	return classifySyntaxCategory(tokenType) == synComment
 }
 
-func normalizeSyntaxCategory(tokenType string) string {
-	k := strings.ToLower(strings.TrimSpace(tokenType))
-	switch {
-	case k == "":
-		return "plain"
-	case k == "keywordconstant" || k == "number" || strings.HasPrefix(k, "literalnumber"):
-		return "number"
-	case k == "keywordpseudo" || k == "type" ||
-		strings.HasPrefix(k, "nameclass") ||
-		strings.HasPrefix(k, "namenamespace") ||
-		strings.HasPrefix(k, "namebuiltin"):
-		return "type"
-	case k == "keyword" || strings.HasPrefix(k, "keyword"):
-		return "keyword"
-	case k == "string" || strings.HasPrefix(k, "literalstring"):
-		return "string"
-	case k == "comment" || strings.HasPrefix(k, "comment"):
-		return "comment"
-	case k == "function" || strings.HasPrefix(k, "namefunction") || strings.HasPrefix(k, "namedecorator"):
-		return "function"
-	case k == "operator" || strings.HasPrefix(k, "operator"):
-		return "operator"
-	case k == "punctuation" || strings.HasPrefix(k, "punctuation"):
-		return "punctuation"
-	case k == "attribute" ||
-		strings.HasPrefix(k, "nameattribute") ||
-		strings.HasPrefix(k, "nametag") ||
-		strings.HasPrefix(k, "nameproperty"):
-		return "attribute"
-	default:
-		return "plain"
+func asciiEqualFold(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
 	}
+	for i := range len(s) {
+		c := s[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiHasPrefixFold(s, lowerPrefix string) bool {
+	return len(s) >= len(lowerPrefix) && asciiEqualFold(s[:len(lowerPrefix)], lowerPrefix)
+}
+
+func classifySyntaxCategory(tokenType string) syntaxCategory {
+	s := strings.TrimSpace(tokenType)
+	if s == "" {
+		return synPlain
+	}
+	switch s[0] | 0x20 {
+	case 'k':
+		if asciiHasPrefixFold(s, "keyword") {
+			rest := s[len("keyword"):]
+			if asciiEqualFold(rest, "constant") {
+				return synNumber
+			}
+			if asciiEqualFold(rest, "pseudo") {
+				return synType
+			}
+			return synKeyword
+		}
+	case 'l':
+		if asciiHasPrefixFold(s, "literal") {
+			rest := s[len("literal"):]
+			if asciiHasPrefixFold(rest, "string") {
+				return synString
+			}
+			if asciiHasPrefixFold(rest, "number") {
+				return synNumber
+			}
+		}
+	case 'c':
+		if asciiHasPrefixFold(s, "comment") {
+			return synComment
+		}
+	case 'n':
+		if asciiEqualFold(s, "number") {
+			return synNumber
+		}
+		if asciiHasPrefixFold(s, "name") {
+			rest := s[len("name"):]
+			switch {
+			case asciiHasPrefixFold(rest, "class"),
+				asciiHasPrefixFold(rest, "namespace"),
+				asciiHasPrefixFold(rest, "builtin"):
+				return synType
+			case asciiHasPrefixFold(rest, "function"),
+				asciiHasPrefixFold(rest, "decorator"):
+				return synFunction
+			case asciiHasPrefixFold(rest, "attribute"),
+				asciiHasPrefixFold(rest, "tag"),
+				asciiHasPrefixFold(rest, "property"):
+				return synAttribute
+			}
+		}
+	case 's':
+		if asciiEqualFold(s, "string") {
+			return synString
+		}
+	case 't':
+		if asciiEqualFold(s, "type") {
+			return synType
+		}
+	case 'f':
+		if asciiEqualFold(s, "function") {
+			return synFunction
+		}
+	case 'o':
+		if asciiHasPrefixFold(s, "operator") {
+			return synOperator
+		}
+	case 'p':
+		if asciiHasPrefixFold(s, "punctuation") {
+			return synPunctuation
+		}
+	case 'a':
+		if asciiEqualFold(s, "attribute") {
+			return synAttribute
+		}
+	}
+	return synPlain
 }

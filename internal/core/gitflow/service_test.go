@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"grove/internal/core/eventbus"
@@ -343,4 +344,25 @@ func (f fixture) init() model.GitFlowConfig {
 		f.t.Fatal(err)
 	}
 	return cfg
+}
+
+func TestConcurrentDetectPerRepoLock(t *testing.T) {
+	t.Parallel()
+	f1 := newFixture(t)
+	f2 := newFixture(t)
+	svc := NewService(gitexec.NewRunner(4), nil)
+	var wg sync.WaitGroup
+	for range 4 {
+		for _, repo := range []string{f1.repo, f2.repo} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				cfg, err := svc.Detect(t.Context(), repo)
+				if err != nil || cfg.ProductionBranch != "main" {
+					t.Errorf("Detect(%q) = %+v, err = %v", repo, cfg, err)
+				}
+			}()
+		}
+	}
+	wg.Wait()
 }

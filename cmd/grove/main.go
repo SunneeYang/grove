@@ -30,6 +30,7 @@ import (
 )
 
 type services struct {
+	runner    *gitexec.Runner
 	workspace *workspace.Service
 	worktree  *worktree.Service
 	branch    *branch.Service
@@ -43,6 +44,12 @@ type services struct {
 	bus       *eventbus.Bus
 }
 
+func (s services) close() {
+	if s.runner != nil {
+		s.runner.Close()
+	}
+}
+
 func newServices(cfg *config.Config) services {
 	return services{highlight: highlight.NewDefault(), bus: eventbus.New()}.withConfig(cfg)
 }
@@ -52,6 +59,7 @@ func (old services) withConfig(cfg *config.Config) services {
 	bus := old.bus
 	trees := worktree.NewService(runner, cfg)
 	svc := services{
+		runner:    runner,
 		workspace: workspace.NewService(runner, cfg, bus, trees),
 		worktree:  trees,
 		branch:    branch.NewService(runner, bus),
@@ -93,17 +101,20 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 		applyAppearance(cfg.UI.Appearance, systemDark)
-		return runCLI(ctx, newServices(cfg), options, stdout)
+		svc := newServices(cfg)
+		defer svc.close()
+		return runCLI(ctx, svc, options, stdout)
 	}
 	path, cfg, err := loadInteractiveConfig(options.config)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	_ = lipgloss.ColorProfile()
 	applyAppearance(cfg.UI.Appearance, systemDark)
 	m := newApp(ctx, cfg, newServices(cfg), options.group)
+	defer func() { m.svc.close() }()
+	defer cancel()
 	m.output, m.configPath, m.systemDark = stdout, path, systemDark
 	prog := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithOutput(stdout), tea.WithMouseCellMotion())
 	watcher, err := workspace.NewRepoWatcher(300*time.Millisecond, func(path string) {
@@ -116,7 +127,10 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 			watcher.Close()
 		}()
 	}
-	_, err = prog.Run()
+	finalModel, err := prog.Run()
+	if fm, ok := finalModel.(*app); ok {
+		m = fm
+	}
 	return err
 }
 

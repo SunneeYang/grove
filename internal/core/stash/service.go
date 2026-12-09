@@ -6,7 +6,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"grove/internal/config"
 	"grove/internal/core/diff"
@@ -130,12 +133,22 @@ func (s *Service) GetFiles(ctx context.Context, repoPath, stashRef string) ([]mo
 	if err != nil {
 		return nil, err
 	}
-	files, err := s.diffs.GetCommitFiles(ctx, repoPath, commits[0])
-	if err != nil || len(commits) == 1 {
-		return files, err
+	if len(commits) == 1 {
+		return s.diffs.GetCommitFiles(ctx, repoPath, commits[0])
 	}
-	untracked, err := s.diffs.GetCommitFiles(ctx, repoPath, commits[1])
-	if err != nil {
+	var files, untracked []model.FileChange
+	group, gctx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		var err error
+		files, err = s.diffs.GetCommitFiles(gctx, repoPath, commits[0])
+		return err
+	})
+	group.Go(func() error {
+		var err error
+		untracked, err = s.diffs.GetCommitFiles(gctx, repoPath, commits[1])
+		return err
+	})
+	if err := group.Wait(); err != nil {
 		return nil, err
 	}
 	tracked := make(map[string]bool, len(files))
@@ -155,11 +168,68 @@ func (s *Service) GetFileDiff(ctx context.Context, repoPath, stashRef, filePath 
 	if err != nil {
 		return model.FileDiff{}, err
 	}
-	file, err := s.diffs.GetCommitFileDiff(ctx, repoPath, commits[0], filePath, opts)
-	if err != nil || file.Status != "" || len(commits) == 1 {
-		return file, err
+	if len(commits) == 1 {
+		return s.diffs.GetCommitFileDiff(ctx, repoPath, commits[0], filePath, opts)
 	}
-	return s.diffs.GetCommitFileDiff(ctx, repoPath, commits[1], filePath, opts)
+	var (
+		tracked, untracked       model.FileDiff
+		trackedErr, untrackedErr error
+		previewMu                sync.Mutex
+		trackedDone, trackedWon  bool
+		pendingPreview           *model.FileDiff
+	)
+	opts1 := opts
+	if opts.PublishPreview != nil {
+		opts1.PublishPreview = func(d model.FileDiff) {
+			previewMu.Lock()
+			if !trackedDone {
+				copyDiff := d
+				pendingPreview = &copyDiff
+				previewMu.Unlock()
+				return
+			}
+			allow := !trackedWon
+			previewMu.Unlock()
+			if allow {
+				opts.PublishPreview(d)
+			}
+		}
+	}
+
+	ctx1, cancel1 := context.WithCancel(ctx)
+	defer cancel1()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		tracked, trackedErr = s.diffs.GetCommitFileDiff(ctx, repoPath, commits[0], filePath, opts)
+		won := trackedErr != nil || tracked.Status != ""
+		if won {
+			cancel1()
+		}
+		var flush *model.FileDiff
+		previewMu.Lock()
+		trackedDone = true
+		trackedWon = won
+		if !won && pendingPreview != nil {
+			flush = pendingPreview
+			pendingPreview = nil
+		}
+		previewMu.Unlock()
+		if flush != nil && opts.PublishPreview != nil {
+			opts.PublishPreview(*flush)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		untracked, untrackedErr = s.diffs.GetCommitFileDiff(ctx1, repoPath, commits[1], filePath, opts1)
+	}()
+	wg.Wait()
+	if trackedErr != nil || tracked.Status != "" {
+		return tracked, trackedErr
+	}
+	return untracked, untrackedErr
 }
 
 func (s *Service) snapshotCommits(ctx context.Context, repoPath, ref string) ([]string, error) {

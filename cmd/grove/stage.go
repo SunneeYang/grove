@@ -12,6 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"grove/internal/config"
 	"grove/internal/core/diff"
 	"grove/internal/core/history"
 	"grove/internal/core/lfs"
@@ -67,7 +68,147 @@ type stageState struct {
 	splitRows                                []splitRow
 	splitMarks                               []int
 	offset, horizontal, hunk, metadataOffset int
+	diffCache                                tuiDiffCache
 	diffCanvas
+}
+
+const (
+	tuiDiffCacheMaxEntries = 16
+	tuiDiffCacheMaxBytes   = 16 << 20 // 16 MiB
+)
+
+type tuiDiffCacheKey struct {
+	target           string
+	mode             stageMode
+	a, b, commit     string
+	path             string
+	ignoreWhitespace bool
+	tableFormat      string
+	tableKeys        string
+	alignByRow       bool
+	force            bool
+	imageColor       bool
+}
+
+type tuiDiffCacheEntry struct {
+	used   uint64
+	bytes  int64
+	patch  model.FileDiff
+	images imagePreviews
+}
+
+type tuiDiffCache struct {
+	entries map[tuiDiffCacheKey]tuiDiffCacheEntry
+	clock   uint64
+	bytes   int64
+	limits  config.DiffConfig
+}
+
+func (c *tuiDiffCache) syncLimits(limits config.DiffConfig) {
+	if c.limits != limits {
+		c.clear()
+		c.limits = limits
+	}
+}
+
+func (c *tuiDiffCache) clear() {
+	clear(c.entries)
+	c.bytes = 0
+}
+
+func (c *tuiDiffCache) get(key tuiDiffCacheKey) (tuiDiffCacheEntry, bool) {
+	if c.entries == nil {
+		return tuiDiffCacheEntry{}, false
+	}
+	entry, ok := c.entries[key]
+	if !ok {
+		return tuiDiffCacheEntry{}, false
+	}
+	c.clock++
+	entry.used = c.clock
+	c.entries[key] = entry
+	return entry, true
+}
+
+func (c *tuiDiffCache) put(key tuiDiffCacheKey, patch model.FileDiff, images imagePreviews) {
+	size := estimateTUIDiffBytes(&patch, images)
+	if size > tuiDiffCacheMaxBytes {
+		return
+	}
+	if c.entries == nil {
+		c.entries = make(map[tuiDiffCacheKey]tuiDiffCacheEntry)
+	}
+	if existing, ok := c.entries[key]; ok {
+		c.bytes -= existing.bytes
+		delete(c.entries, key)
+	}
+	for len(c.entries) > 0 && (len(c.entries) >= tuiDiffCacheMaxEntries || c.bytes+size > tuiDiffCacheMaxBytes) {
+		var oldest tuiDiffCacheKey
+		var oldestUsed uint64
+		first := true
+		for k, item := range c.entries {
+			if first || item.used < oldestUsed {
+				oldest, oldestUsed, first = k, item.used, false
+			}
+		}
+		c.bytes -= c.entries[oldest].bytes
+		delete(c.entries, oldest)
+	}
+	c.clock++
+	c.entries[key] = tuiDiffCacheEntry{used: c.clock, bytes: size, patch: patch, images: images}
+	c.bytes += size
+}
+
+func estimateTUIDiffBytes(d *model.FileDiff, imgs imagePreviews) int64 {
+	size := int64(256+len(d.Raw)+len(d.Path)+len(d.OldPath)) + imagePreviewBytes(imgs)
+	for i := range d.Hunks {
+		h := &d.Hunks[i]
+		size += int64(64 + len(h.Header) + len(h.Scope))
+		for j := range h.Lines {
+			line := &h.Lines[j]
+			size += int64(64 + len(line.Text) + len(line.Tokens)*48)
+			if line.IndexContext != nil {
+				size += int64(len(*line.IndexContext))
+			}
+		}
+	}
+	for _, s := range d.OldLines {
+		size += int64(16 + len(s))
+	}
+	for _, s := range d.NewLines {
+		size += int64(16 + len(s))
+	}
+	for _, toks := range d.OldTokens {
+		size += int64(len(toks) * 48)
+	}
+	for _, toks := range d.NewTokens {
+		size += int64(len(toks) * 48)
+	}
+	if d.Image != nil {
+		size += int64(len(d.Image.DiffPNG))
+		if d.Image.Old != nil {
+			size += int64(len(d.Image.Old.Data))
+		}
+		if d.Image.New != nil {
+			size += int64(len(d.Image.New.Data))
+		}
+	}
+	if d.Table != nil {
+		size += d.Table.OldBytes + d.Table.NewBytes
+		for i := range d.Table.Sheets {
+			sh := &d.Table.Sheets[i]
+			for j := range sh.Rows {
+				size += int64(48 + len(sh.Rows[j].Cells)*48)
+			}
+		}
+	}
+	if d.Structure != nil {
+		size += int64(len(d.Structure.Scopes)*64 + len(d.Structure.Moves)*128)
+	}
+	if d.SemanticData != nil {
+		size += int64(len(d.SemanticData.Entries) * 96)
+	}
+	return size
 }
 
 func newStage() stageState {
@@ -94,6 +235,8 @@ type patchMsg struct {
 	oldPtr, newPtr *model.LFSPointer
 	downloaded     bool
 	images         imagePreviews
+	cacheKey       tuiDiffCacheKey
+	cacheable      bool
 	err            error
 }
 
@@ -250,22 +393,25 @@ type stageFileRow struct {
 }
 
 func (s *stageState) fileRows() []stageFileRow {
-	var rows []stageFileRow
+	rows := make([]stageFileRow, 0, len(s.files)+2)
 	groups := []bool{false}
+	var counts [2]int
 	if s.mode == stageChanges {
 		groups = []bool{false, true}
+		for _, file := range s.files {
+			if file.Staged {
+				counts[1]++
+			} else {
+				counts[0]++
+			}
+		}
 	}
+	hasFolded := len(s.folders) > 0
 	for _, staged := range groups {
 		if s.mode == stageChanges {
-			label := "UNSTAGED"
+			label, count := "UNSTAGED", counts[0]
 			if staged {
-				label = "STAGED"
-			}
-			count := 0
-			for _, file := range s.files {
-				if file.Staged == staged {
-					count++
-				}
+				label, count = "STAGED", counts[1]
 			}
 			if count == 0 {
 				continue
@@ -279,15 +425,18 @@ func (s *stageState) fileRows() []stageFileRow {
 			}
 			dir := path.Dir(file.Path)
 			if !s.flat && dir != "." {
-				if s.ancestorFolded(dir, staged) {
+				if hasFolded && s.ancestorFolded(dir, staged) {
 					continue
 				}
-				key := folderKey(dir, staged)
+				var key string
+				if last != dir || hasFolded {
+					key = folderKey(dir, staged)
+				}
 				if last != dir {
 					rows = append(rows, stageFileRow{file: -1, key: key, label: dir, staged: staged})
 					last = dir
 				}
-				if s.folders[key] {
+				if hasFolded && s.folders[key] {
 					continue
 				}
 			} else {
@@ -304,7 +453,10 @@ func (s *stageState) fileRows() []stageFileRow {
 }
 
 func folderKey(dir string, staged bool) string {
-	return fmt.Sprintf("%t:%s", staged, dir)
+	if staged {
+		return "true:" + dir
+	}
+	return "false:" + dir
 }
 
 func (s *stageState) ancestorFolded(dir string, staged bool) bool {
@@ -373,6 +525,40 @@ func (m *app) filterFiles(prefer *model.FileChange) tea.Cmd {
 	return m.loadPatch(false)
 }
 
+func (m *app) stageDiffCacheKey(target, filePath string, force bool) (tuiDiffCacheKey, bool) {
+	s := &m.stage
+	if s.mode != stageCommits || target == "" || filePath == "" {
+		return tuiDiffCacheKey{}, false
+	}
+	a, b, commit := s.a.sha, s.b.sha, m.selectedCommit().Hash
+	if b != "" {
+		if a == "" {
+			return tuiDiffCacheKey{}, false
+		}
+		commit = ""
+	} else {
+		if commit == "" {
+			return tuiDiffCacheKey{}, false
+		}
+		a = ""
+	}
+	ignoreWS := m.cfg != nil && m.cfg.UI.IgnoreWhitespace
+	return tuiDiffCacheKey{
+		target:           target,
+		mode:             s.mode,
+		a:                a,
+		b:                b,
+		commit:           commit,
+		path:             filePath,
+		ignoreWhitespace: ignoreWS,
+		tableFormat:      s.tableOpts.Format,
+		tableKeys:        strings.Join(s.tableOpts.Keys, "\x00"),
+		alignByRow:       s.tableOpts.AlignByRow,
+		force:            force,
+		imageColor:       imageColorEnabled(),
+	}, true
+}
+
 func (m *app) loadPatch(force bool) tea.Cmd {
 	s := &m.stage
 	if s.filesBusy {
@@ -394,10 +580,20 @@ func (m *app) loadPatch(force bool) tea.Cmd {
 	if !ok || target == "" {
 		return nil
 	}
+	if m.cfg != nil {
+		s.diffCache.syncLimits(m.cfg.Diff)
+	}
+	cacheKey, cacheable := m.stageDiffCacheKey(target, f.Path, force)
+	if cacheable {
+		if cached, hit := s.diffCache.get(cacheKey); hit {
+			m.applyPatch(patchMsg{id: id, patch: cached.patch, images: cached.images})
+			return nil
+		}
+	}
 	s.patchBusy = true
 	previewCh := make(chan model.FileDiff, 1)
 	opts := diff.DiffOptions{
-		Staged: f.Staged, Force: force, Highlight: true, IgnoreWhitespace: m.cfg.UI.IgnoreWhitespace,
+		Staged: f.Staged, Force: force, Highlight: true, IgnoreWhitespace: m.cfg != nil && m.cfg.UI.IgnoreWhitespace,
 		TableDiffOptions: s.tableOpts,
 		PublishPreview: func(p model.FileDiff) {
 			select {
@@ -406,6 +602,10 @@ func (m *app) loadPatch(force bool) tea.Cmd {
 			default:
 			}
 		},
+	}
+	if s.mode != stageStash {
+		opts.KnownStatus = f.Status
+		opts.KnownOldPath = f.OldPath
 	}
 	svc, mode, a, b, st, commit, hasLFS := m.svc, s.mode, s.a.sha, s.b.sha, s.stash.Ref, m.selectedCommit().Hash, m.data.lfs.Enabled
 	loadFinal := func() tea.Msg {
@@ -437,14 +637,16 @@ func (m *app) loadPatch(force bool) tea.Cmd {
 		}
 		msg.images = decodeImagePreviews(ctx, msg.patch.Image)
 		msg.patch.Raw = ""
+		msg.cacheKey, msg.cacheable = cacheKey, cacheable && ctx.Err() == nil
 		return msg
 	}
 	return tea.Batch(loadFinal, listenPatchPreview(ctx, id, previewCh))
 }
 
 type patchPreviewMsg struct {
-	id    int
-	patch model.FileDiff
+	id     int
+	patch  model.FileDiff
+	images imagePreviews
 }
 
 func listenPatchPreview(ctx context.Context, id int, previews <-chan model.FileDiff) tea.Cmd {
@@ -453,7 +655,14 @@ func listenPatchPreview(ctx context.Context, id int, previews <-chan model.FileD
 		case patch, ok := <-previews:
 			if ok && ctx.Err() == nil {
 				patch.Raw = ""
-				return patchPreviewMsg{id, patch}
+				var images imagePreviews
+				if patch.Kind == model.DiffKindImage {
+					images = decodeImagePreviews(ctx, patch.Image)
+				}
+				if ctx.Err() != nil {
+					return nil
+				}
+				return patchPreviewMsg{id: id, patch: patch, images: images}
 			}
 		case <-ctx.Done():
 		}
@@ -466,9 +675,18 @@ func (m *app) applyPatchPreview(msg patchPreviewMsg) {
 	if msg.id != s.previewLoad.id || !s.patchBusy {
 		return
 	}
+	if msg.patch.Kind == model.DiffKindTable && s.tableRaw && len(msg.patch.Hunks) == 0 {
+		return
+	}
 	s.patch, s.patchBusy, s.enhancing, s.previewApplied = msg.patch, false, true, true
 	s.oldPtr, s.newPtr, _ = lfs.ParseDiffPointers(s.patch)
+	if msg.patch.Kind == model.DiffKindImage {
+		s.images = msg.images
+	}
 	m.rebuildDiffRows()
+	if msg.patch.Kind == model.DiffKindTable {
+		s.initTable()
+	}
 }
 
 func (m *app) applyPatch(msg patchMsg) {
@@ -476,16 +694,31 @@ func (m *app) applyPatch(msg patchMsg) {
 	if msg.id != s.previewLoad.id {
 		return
 	}
+	wasPreview := s.previewApplied
+	prevKind, prevTable, prevImages := s.patch.Kind, s.patch.Table, s.images
+	if wasPreview && msg.err == nil && msg.patch.Kind == model.DiffKindImage && prevKind == model.DiffKindImage {
+		if prevImages.old != nil && msg.images.old != nil {
+			msg.images.old = prevImages.old
+		}
+		if prevImages.next != nil && msg.images.next != nil {
+			msg.images.next = prevImages.next
+		}
+	}
 	s.patch, s.patchErr, s.patchBusy, s.enhancing = msg.patch, msg.err, false, false
 	s.oldPtr, s.newPtr, s.downloaded, s.images = msg.oldPtr, msg.newPtr, msg.downloaded, msg.images
+	if msg.err == nil && msg.cacheable && msg.oldPtr == nil && msg.newPtr == nil {
+		s.diffCache.put(msg.cacheKey, msg.patch, msg.images)
+	}
 	m.rebuildDiffRows()
 	if len(s.visibleHunks) > 0 && !slices.Contains(s.visibleHunks, s.hunk) {
 		m.setPatchOffset(s.offset)
-	} else if s.previewApplied {
+	} else if wasPreview {
 		s.offset = clamp(s.offset, 0, max(0, m.patchLineCount()-1))
 	}
 	s.previewApplied = false
-	s.initTable()
+	if !(wasPreview && prevKind == model.DiffKindTable && prevTable != nil && msg.patch.Kind == model.DiffKindTable && msg.patch.Table == prevTable) {
+		s.initTable()
+	}
 }
 
 func (m *app) markCompare(sha, name string) tea.Cmd {
@@ -517,6 +750,11 @@ func (m *app) clearCompare() tea.Cmd {
 
 func (m *app) stageEscape() tea.Cmd {
 	s := &m.stage
+	if s.focus == stageDiff && s.diffQuery != "" {
+		s.diffQuery = ""
+		m.rebuildDiffMatches(false)
+		return nil
+	}
 	if s.mode == stageStash {
 		return m.showStage(s.previous)
 	}
@@ -736,6 +974,10 @@ func (m *app) fileKey(k string) tea.Cmd {
 				m.openStash("")
 			}
 		}
+	case "y":
+		if ok {
+			return m.copyText(file.Path, "path")
+		}
 	case "a", "u", "d", "D":
 		return m.fileAction(k, row, file, ok)
 	}
@@ -819,20 +1061,99 @@ func (m *app) stagePaths(unstage bool, paths []string) tea.Cmd {
 	})
 }
 
-func metadataLines(c model.CommitItem) []string {
+func (m *app) styledMetadataLines(w int) []string {
+	c := m.stage.detail
 	if c.Hash == "" {
 		return nil
 	}
-	lines := []string{"SHA      " + c.Hash, "Author   " + c.Author + " <" + c.Email + ">",
-		"Date     " + c.Date.Format(time.RFC1123), "Parents  " + strings.Join(c.Parents, " "),
-		"Refs     " + strings.Join(c.Refs, ", "), "", c.Subject}
-	if c.Body != "" {
+	s := m.styles
+	bodyW := max(1, w-2)
+	row := func(label, value string) string {
+		return " " + s.Muted.Render(fit(label, 9)) + value
+	}
+	lines := []string{
+		row("SHA", s.Branch.Render(terminalText(c.Hash))),
+		row("Author", s.RepoRow.Render(terminalText(c.Author))+" "+s.Muted.Render("<"+terminalText(c.Email)+">")),
+		row("Date", s.RepoRow.Render(c.Date.Format(time.RFC1123))+" "+s.Muted.Render("("+relativeDate(c.Date)+")")),
+	}
+	if len(c.Parents) > 0 {
+		lines = append(lines, row("Parents", s.Muted.Render(terminalText(strings.Join(c.Parents, " ")))))
+	}
+	if len(c.Refs) > 0 {
+		if badges := s.refBadges(c.Refs, 0, max(1, bodyW-9)); badges != "" {
+			lines = append(lines, row("Refs", badges))
+		}
+	}
+	lines = append(lines, insideRule(w, false))
+	for _, part := range wrapText(terminalText(c.Subject), bodyW) {
+		lines = append(lines, " "+s.RepoName.Render(part))
+	}
+	if body := strings.TrimRight(c.Body, "\n"); body != "" {
 		lines = append(lines, "")
-		lines = append(lines, strings.Split(c.Body, "\n")...)
+		for _, raw := range strings.Split(body, "\n") {
+			if raw == "" {
+				lines = append(lines, "")
+				continue
+			}
+			for _, part := range wrapText(terminalText(raw), bodyW) {
+				lines = append(lines, " "+s.RepoRow.Render(part))
+			}
+		}
 	}
 	return lines
 }
 
+func (m *app) stageTitleStyledRight(focused bool) string {
+	s := &m.stage
+	if m.zoom {
+		if focused {
+			return m.styles.PaneDividerActive.Render("[ZOOM]")
+		}
+		return m.styles.PaneDivider.Render("[ZOOM]")
+	}
+	if s.mode != stageCommits {
+		return ""
+	}
+	active := m.styles.TabInactive
+	if focused {
+		active = m.styles.Brand
+	}
+	muted := m.styles.Muted
+	var sortLabel string
+	if s.sort == model.SortByTopo {
+		sortLabel = muted.Render("By Date") + " " + active.Render("[Topo]")
+	} else {
+		sortLabel = active.Render("[By Date]") + " " + muted.Render("Topo")
+	}
+	parts := []string{sortLabel}
+	if m.queries[2] != "" {
+		parts = append(parts, m.styles.FilterBadge.Render("/"+terminalText(m.queries[2])))
+	}
+	if s.filePath != "" {
+		parts = append(parts, m.styles.FilterBadge.Render("File: "+terminalText(path.Base(s.filePath))+" ✕"))
+	}
+	return strings.Join(parts, muted.Render(" · "))
+}
+
+func (m *app) stageCompanionTab() string {
+	if m.active.target() == "" || m.zoom {
+		return ""
+	}
+	s := m.styles
+	sep := s.TabInactive.Render(" │ ")
+	switch m.stage.mode {
+	case stageCommits:
+		label := s.TabInactive.Render("Local Changes")
+		if n := len(m.data.changes); n > 0 {
+			label += " " + s.UnstagedCount.Render(fmt.Sprint(n))
+		}
+		return sep + label
+	case stageChanges:
+		return sep + s.TabInactive.Render("All Commits")
+	default:
+		return ""
+	}
+}
 func (m *app) stageName() string {
 	switch m.stage.mode {
 	case stageChanges:
@@ -902,9 +1223,7 @@ func (m *app) stageLines(w, h int) []string {
 		lines = append(lines, m.conflictBanner(w))
 	}
 	if s.mode == stageStash {
-		st := s.stash
-		label := strings.TrimSpace(strings.Join([]string{st.Ref, st.Branch, st.Message}, " · "))
-		lines = append(lines, alignBar(terminalText(label), "[Space] Apply · [g] Pop · [d] Drop · [Esc] Close", w))
+		lines = append(lines, m.stashBar(w))
 	}
 	parts := m.stageRects(rect{w: w, h: h})
 	if parts.graph.h > 0 {
@@ -921,7 +1240,7 @@ func (m *app) stageLines(w, h int) []string {
 		left := fillLines(m.stageFiles(files.w, files.h), files.w, files.h)
 		right := fillLines(m.patchLines(patch.w, patch.h), patch.w, patch.h)
 		rule := m.styles.PaneDivider
-		if m.focus == paneStage {
+		if m.focus == paneStage && (s.focus == stageFiles || s.focus == stageDiff) {
 			rule = m.styles.PaneDividerActive
 		}
 		for i := range left {
@@ -938,9 +1257,41 @@ func (m *app) stageLines(w, h int) []string {
 	return append(lines, m.patchLines(patch.w, patch.h)...)
 }
 
+func (m *app) stashBar(w int) string {
+	bar := m.styles.WithRowBg(tuiBgPane)
+	st := m.stage.stash
+	left := " " + bar.Brand.Render(terminalText(st.Ref))
+	if st.Branch != "" {
+		left += bar.Muted.Render(" · ") + bar.Branch.Render(terminalText(st.Branch))
+	}
+	if st.Message != "" {
+		left += bar.Muted.Render(" · ") + bar.RepoRow.Render(terminalText(st.Message))
+	}
+	right := bar.Muted.Render(wholeHints("[Space] Apply · [g] Pop · [d] Drop · [Esc] Close", max(0, w-12)))
+	return onSurface(alignStyled(left, right, w, bar.RowSpace), tuiBgPane)
+}
+
 func (m *app) conflictBanner(w int) string {
 	op := m.data.op
-	text := fmt.Sprintf(" ▲ %s CONFLICT (%d files)", strings.ToUpper(string(op.Kind)), len(op.ConflictFiles))
+	kind := strings.ToUpper(string(op.Kind))
+	progress := ""
+	if m.data.progress.Total > 0 {
+		progress = fmt.Sprintf(" %d/%d", m.data.progress.Step, m.data.progress.Total)
+	}
+	if len(op.ConflictFiles) == 0 {
+		text := fmt.Sprintf(" ✓ %s%s READY TO CONTINUE", kind, progress)
+		budget := w - lipgloss.Width(text) - 3
+		if hints := wholeHints("[C] Continue · [A] Abort", budget); hints != "" {
+			text += " · " + hints
+		}
+		st := lipgloss.NewStyle().Foreground(tuiHealthOK).Background(tuiAddedBg).Bold(true)
+		return st.Render(fit(text, w))
+	}
+	noun := "files"
+	if len(op.ConflictFiles) == 1 {
+		noun = "file"
+	}
+	text := fmt.Sprintf(" ▲ %s CONFLICT%s (%d %s)", kind, progress, len(op.ConflictFiles), noun)
 	budget := w - lipgloss.Width(text) - 3
 	open := "[o] " + m.openInLabel()
 	if lipgloss.Width(open) > budget/2 {
@@ -998,30 +1349,41 @@ func (m *app) graphLines(w, h int) []string {
 
 func (m *app) inspectorSummary(w int) string {
 	s := &m.stage
+	bar := m.styles.WithRowBg(tuiBgPane)
 	if s.b.sha != "" {
-		left := " Comparing " + m.styles.SelectionBar.Render("[A "+terminalText(s.a.name)+"]") + " ↔ " +
+		left := bar.Muted.Render(" Comparing ") + bar.SelectionBar.Render("[A "+terminalText(s.a.name)+"]") +
+			bar.Muted.Render(" ↔ ") +
 			lipgloss.NewStyle().Foreground(tuiRenamed).Background(tuiRenamedBg).Render("[B "+terminalText(s.b.name)+"]")
-		if tally := fileTally(s.allFiles); tally != "" {
-			left += " · " + tally
+		if tally := fileTallyStyled(bar, s.allFiles); tally != "" {
+			left += bar.Muted.Render(" · ") + tally
 		}
-		return alignBar(left, "[X] Swap ↔ · [Esc] Clear", w)
+		right := bar.Muted.Render("[X] Swap ↔ · [Esc] Clear ")
+		return onSurface(alignStyled(left, right, w, bar.RowSpace), tuiBgPane)
 	}
 	commit := s.detail
 	if commit.Hash == "" {
 		commit = m.selectedCommit()
 	}
-	tabs := "[Changes] Commit"
+	tabs := bar.DiffHeaderActive.Render("[Changes]") + bar.RowSpace.Render(" ") + bar.Muted.Render("Commit")
 	if s.metadata {
-		tabs = "Changes [Commit]"
+		tabs = bar.Muted.Render("Changes") + bar.RowSpace.Render(" ") + bar.DiffHeaderActive.Render("[Commit]")
 	}
-	left := " " + m.styles.DiffHeaderActive.Render(tabs)
+	left := bar.RowSpace.Render(" ") + tabs
 	if commit.Hash != "" {
-		left += " │ " + terminalText(commit.Author) + " · " + terminalText(commit.ShortHash) + " · " + relativeDate(commit.Date) + " · " + terminalText(commit.Subject)
+		sep := bar.Muted.Render(" · ")
+		left += bar.Muted.Render(" │ ") + bar.Branch.Render(terminalText(commit.Author)) + sep +
+			bar.Muted.Render(terminalText(commit.ShortHash)) + sep +
+			bar.Muted.Render(relativeDate(commit.Date)) + sep +
+			bar.RepoRow.Render(terminalText(commit.Subject))
 	}
-	return alignBar(left, fileTally(s.allFiles), w)
+	right := fileTallyStyled(bar, s.allFiles)
+	if right != "" {
+		right += bar.RowSpace.Render(" ")
+	}
+	return onSurface(alignStyled(left, right, w, bar.RowSpace), tuiBgPane)
 }
 
-func fileTally(files []model.FileChange) string {
+func fileTallyStyled(s Styles, files []model.FileChange) string {
 	if len(files) == 0 {
 		return ""
 	}
@@ -1030,19 +1392,23 @@ func fileTally(files []model.FileChange) string {
 		added += file.Additions
 		removed += file.Deletions
 	}
-	return fmt.Sprintf("%d files +%d −%d", len(files), added, removed)
+	sp := s.RowSpace.Render(" ")
+	noun := "files"
+	if len(files) == 1 {
+		noun = "file"
+	}
+	return s.Muted.Render(fmt.Sprintf("%d %s", len(files), noun)) + sp +
+		s.StagedCount.Render(fmt.Sprintf("+%d", added)) + sp +
+		s.DiffDelSign.Render(fmt.Sprintf("−%d", removed))
 }
 
 func (m *app) metadataView(w, h int) []string {
 	s := &m.stage
-	lines := metadataLines(s.detail)
+	lines := m.styledMetadataLines(w)
 	if len(lines) == 0 {
 		return []string{m.styles.Muted.Render(" Loading commit details…")}
 	}
 	start := min(s.metadataOffset, max(0, len(lines)-h))
-	for i := range lines {
-		lines[i] = " " + terminalText(lines[i])
-	}
 	return fillLines(lines[start:], w, h)
 }
 
@@ -1060,7 +1426,11 @@ func (m *app) stageFiles(w, h int) []string {
 		case s.filesBusy:
 			msg = "Loading files…"
 		case s.mode == stageChanges:
-			msg = "Working tree is clean."
+			clean := []string{m.styles.HealthOK.Render(" ✓") + m.styles.Muted.Render(" Working tree is clean.")}
+			if h >= 2 {
+				clean = append(clean, m.styles.Muted.Render("   [A] Amend · [\\] All Commits"))
+			}
+			return clean
 		}
 		return []string{m.styles.Muted.Render(" " + msg)}
 	}
@@ -1101,13 +1471,23 @@ func (m *app) stageFiles(w, h int) []string {
 }
 
 func (m *app) stagedSummary(w int) []string {
+	bar := m.styles.WithRowBg(tuiBgPane)
 	staged, add, del := stagedTally(m.data.changes)
-	tally := m.styles.StagedCount.Render(fmt.Sprintf("%d staged (+%d −%d)", staged, add, del))
-	actions := wholeHints("[c] Commit · [s] Stash", w)
-	if lipgloss.Width(tally+" · "+actions) <= w && actions != "" {
-		return []string{tally + " · " + actions}
+	tally := bar.Muted.Render("0 staged")
+	if staged > 0 {
+		tally = bar.StagedCount.Render(fmt.Sprintf("%d staged", staged)) +
+			bar.Muted.Render(" (") +
+			bar.StagedCount.Render(fmt.Sprintf("+%d", add)) + bar.RowSpace.Render(" ") +
+			bar.DiffDelSign.Render(fmt.Sprintf("−%d", del)) + bar.Muted.Render(")")
 	}
-	return []string{tally, actions}
+	actions := bar.Muted.Render(wholeHints("[c] Commit · [s] Stash", max(0, w-2)))
+	if combined := " " + tally + bar.Muted.Render(" · ") + actions; lipgloss.Width(combined) <= w && actions != "" {
+		return []string{insideRule(w, false), onSurface(fitStyled(combined, w, bar.RowSpace), tuiBgPane)}
+	}
+	return []string{
+		onSurface(fitStyled(" "+tally, w, bar.RowSpace), tuiBgPane),
+		onSurface(fitStyled(" "+actions, w, bar.RowSpace), tuiBgPane),
+	}
 }
 
 func (m *app) fileListHeight(h int) int {

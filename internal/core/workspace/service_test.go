@@ -252,6 +252,44 @@ func TestScanAllCancelledAndOpenExternalValidation(t *testing.T) {
 	}
 }
 
+func TestScanAllStreamingMultiRootAndSingleWorktreeFastPath(t *testing.T) {
+	f := newFixture(t)
+	root2 := filepath.Join(f.parent, "repos2")
+	if err := os.Mkdir(root2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r1 := f.init("alpha/one")
+	f.commit(r1, "init one")
+	f.write(r1, "dirty.txt", "dirty")
+
+	r2 := filepath.Join(root2, "beta", "two")
+	f.git(root2, "init", "-b", "main", "--", r2)
+	f.commit(r2, "init two")
+	f.git(r2, "checkout", "--detach")
+	// Empty .git/worktrees dir must still use the single-worktree fast-path.
+	if err := os.MkdirAll(filepath.Join(r2, ".git", "worktrees"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	f.cfg.Roots = []string{f.root, root2, filepath.Join(f.root, "alpha")}
+	f.cfg.Groups.Order = []string{"beta", "alpha"}
+
+	got, err := f.svc.ScanAll(t.Context())
+	if err != nil || len(got) != 2 {
+		t.Fatalf("ScanAll multi-root = %+v, %v", got, err)
+	}
+	if got[0].Path != r2 || got[0].Group != "beta" || !got[0].Detached ||
+		got[0].WorktreeCount != 1 || len(got[0].Worktrees) != 1 ||
+		!got[0].Worktrees[0].IsMain || !got[0].Worktrees[0].IsDetached || got[0].Worktrees[0].IsDirty || got[0].Worktrees[0].IsMerged {
+		t.Fatalf("beta single-worktree detached = %+v", got[0])
+	}
+	if got[1].Path != r1 || got[1].Group != "alpha" || got[1].Branch != "main" ||
+		got[1].WorktreeCount != 1 || len(got[1].Worktrees) != 1 ||
+		!got[1].Worktrees[0].IsMain || !got[1].Worktrees[0].IsDirty || got[1].Worktrees[0].IsMerged {
+		t.Fatalf("alpha single-worktree dirty = %+v", got[1])
+	}
+}
+
 type fixture struct {
 	t            *testing.T
 	parent, root string

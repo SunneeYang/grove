@@ -1287,6 +1287,9 @@ func TestStaleReadsAreCanceled(t *testing.T) {
 	root := testRoot(t)
 	repo := initRepo(t, root, "requests")
 	writeFixture(t, repo, "older.go", "package older\n")
+	gitFixture(t, repo, "add", "older.go")
+	gitFixture(t, repo, "commit", "-m", "Add older")
+	writeFixture(t, repo, "older.go", "package older\n// changed\n")
 	writeFixture(t, repo, "newer.go", "package newer\n")
 	gitFixture(t, repo, "commit", "--allow-empty", "-m", "Newest result")
 
@@ -1300,7 +1303,7 @@ func TestStaleReadsAreCanceled(t *testing.T) {
 	script := `#!/bin/sh
 actual_git="$GROVE_TEST_GIT"
 case " $* " in
-  *" status "*" -- older.go "*) read_kind=diff ;;
+  *" diff "*" -- older.go "*|*" status "*" -- older.go "*) read_kind=diff ;;
   *" log "*" --grep=Initial "*) read_kind=history ;;
 esac
 if [ -n "$read_kind" ]; then
@@ -1513,7 +1516,7 @@ func TestHistorySortInspectorAndTags(t *testing.T) {
 	h.act.SelectRepo(repo)
 	h.act.SetMiddleTab(views.TabHistory)
 	vm := h.await(t, "initial history and refs", func(vm views.ViewModel) bool {
-		return len(vm.Commits) == 6 && !vm.BranchesLoading
+		return len(vm.Commits) == 6 && !vm.BranchesLoading && !vm.TagsLoading
 	})
 	if vm.HistorySortOrder != model.SortByDate || vm.InspectorTab != views.TabInspectorChanges || vm.Commits[2].Subject != "main two" {
 		t.Fatalf("date-order defaults: order=%q tab=%v third commit=%q", vm.HistorySortOrder, vm.InspectorTab, vm.Commits[2].Subject)
@@ -1865,6 +1868,7 @@ func TestViewPreferencesPersistAndRestore(t *testing.T) {
 		tools.Diff.MaxFileLines = 42
 		savedConfig := func() *config.Config {
 			t.Helper()
+			time.Sleep(layoutSaveDelay)
 			synctest.Wait()
 			saved, err := config.Load(h.cfgPath)
 			if err != nil {
@@ -1955,6 +1959,11 @@ func TestLayoutDebounceAndClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := config.Default()
 		h := testController(t, cfg)
+		synctest.Wait()
+		select {
+		case <-h.changed:
+		default:
+		}
 		vm := h.Snapshot()
 		splits := views.NewSplitStateFor(cfg.UI)
 		tester := ui.NewTester(func() { views.LiveRoot(ui.NewSignal(&vm), h.act, splits) }, 1440, 840)
@@ -2273,14 +2282,15 @@ func TestV4BranchAndCommitActions(t *testing.T) {
 		t.Fatalf("tag points to %s, want %s", got, source)
 	}
 	writeFixture(t, repo, "code.go", "dirty\n")
-	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionBranchDrop, Source: local("source"), Target: local("merge-target")})
-	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{DropAction: "merge"})
+	h.act.MergeBranchInto("refs/heads/source", "refs/heads/merge-target")
 	h.await(t, "dirty checkout error", func(vm views.ViewModel) bool {
-		return settled(vm) && vm.ActionDialog != nil && strings.Contains(vm.ActionDialog.Error, "uncommitted changes")
+		return settled(vm) && vm.Toast != nil && vm.Toast.Kind == views.ToastError &&
+			strings.Contains(vm.Toast.Text+" "+vm.Toast.Detail, "uncommitted changes")
 	})
-	h.act.CloseActionDialog()
-	run(views.ActionDialog{Kind: views.ActionBranchDrop, Source: local("source"), Target: local("ff-target")},
-		views.ActionInput{DropAction: "ff"}, "Fast-forward complete.")
+	h.act.FastForwardBranchTo("ff-target", "refs/heads/source")
+	h.await(t, "Fast-forward complete.", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.Toast != nil && vm.Toast.Text == "Fast-forward complete."
+	})
 	if got := gitFixture(t, repo, "branch", "--show-current"); got != "main" {
 		t.Fatalf("inactive fast-forward checked out %s", got)
 	}
@@ -2288,13 +2298,17 @@ func TestV4BranchAndCommitActions(t *testing.T) {
 		t.Fatalf("fast-forward target = %s, want %s", got, source)
 	}
 	writeFixture(t, repo, "code.go", "package sample\n\nconst value = 1\n")
-	run(views.ActionDialog{Kind: views.ActionBranchDrop, Source: local("source"), Target: local("merge-target")},
-		views.ActionInput{DropAction: "merge", Option: true}, "Merge complete.")
-	if got := gitFixture(t, repo, "show", "-s", "--format=%P", "merge-target"); got != base+" "+source {
-		t.Fatalf("unexpected merge parents %q", got)
+	h.act.MergeBranchInto("refs/heads/source", "refs/heads/merge-target")
+	h.await(t, "Merge complete.", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.Toast != nil && vm.Toast.Text == "Merge complete."
+	})
+	if got := gitFixture(t, repo, "rev-parse", "merge-target"); got != source {
+		t.Fatalf("merged target = %s, want %s", got, source)
 	}
-	run(views.ActionDialog{Kind: views.ActionBranchDrop, Source: local("source"), Target: local("onto")},
-		views.ActionInput{DropAction: "rebase"}, "Rebase complete.")
+	h.act.RebaseBranchOnto("refs/heads/source", "refs/heads/onto")
+	h.await(t, "Rebase complete.", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.Toast != nil && vm.Toast.Text == "Rebase complete."
+	})
 	if got := gitFixture(t, repo, "rev-parse", "source^"); got != onto {
 		t.Fatalf("rebased parent = %s, want %s", got, onto)
 	}
@@ -2965,5 +2979,527 @@ func TestCommitAndPushOutcomes(t *testing.T) {
 	}
 	if vm.CommitSubject != "" || vm.CommitDescription != "" {
 		t.Fatalf("commit draft did not clear after local commit succeeded and push failed: %q / %q", vm.CommitSubject, vm.CommitDescription)
+	}
+}
+
+func TestRenderSnapshotSharingRevisionsAndCaches(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg := config.Default()
+	c := &Controller{
+		ctx: ctx, cancel: cancel,
+		suppressWatcherUntil: make(map[string]time.Time),
+		vm: views.ViewModel{
+			Config:          cfg,
+			CollapsedGroups: make(map[string]bool),
+			ExpandedRepos:   make(map[string]bool),
+			RepoOperations:  make(map[string]model.RepoOperationKind),
+			CommitsRevision: 1, DiffRevision: 1,
+			SidebarRevision: 1, RefsRevision: 1, ChangesRevision: 1, ShortcutsRevision: 1,
+		},
+		repos: []model.RepoSummary{
+			{Name: "alpha", Group: "core", Path: "/tmp/alpha", Branch: "main", UnstagedCount: 1},
+			{Name: "beta", Group: "tools", Path: "/tmp/beta", Branch: "feat/UI"},
+		},
+		reposVersion: 1,
+	}
+	act := c.Actions()
+
+	r1 := c.RenderSnapshot()
+	r2 := c.RenderSnapshot()
+	if len(r1.Groups) != 2 || len(r2.Groups) != 2 || &r1.Groups[0] != &r2.Groups[0] {
+		t.Fatalf("RenderSnapshot did not reuse cached Groups slice")
+	}
+
+	// Copy-on-write maps isolate previous snapshots while bumping SidebarRevision.
+	prevSidebar := r1.SidebarRevision
+	act.ToggleGroup("core")
+	r3 := c.RenderSnapshot()
+	if r1.CollapsedGroups["core"] || !r3.CollapsedGroups["core"] || r3.SidebarRevision <= prevSidebar {
+		t.Fatalf("ToggleGroup broke COW isolation or SidebarRevision: before=%v after=%v rev=%d->%d",
+			r1.CollapsedGroups["core"], r3.CollapsedGroups["core"], prevSidebar, r3.SidebarRevision)
+	}
+	prevSidebar = r3.SidebarRevision
+	act.ToggleRepoExpand("/tmp/alpha")
+	r4 := c.RenderSnapshot()
+	if r3.ExpandedRepos["/tmp/alpha"] || !r4.ExpandedRepos["/tmp/alpha"] || r4.SidebarRevision <= prevSidebar {
+		t.Fatalf("ToggleRepoExpand broke COW isolation or SidebarRevision")
+	}
+	prevSidebar = r4.SidebarRevision
+	c.change(func() { c.setRepoOperationLocked("/tmp/alpha", model.OpRebase) })
+	r5 := c.RenderSnapshot()
+	if r4.RepoOperations["/tmp/alpha"] != model.OpNone || r5.RepoOperations["/tmp/alpha"] != model.OpRebase || r5.SidebarRevision <= prevSidebar {
+		t.Fatalf("setRepoOperationLocked broke COW isolation or SidebarRevision")
+	}
+
+	// Filter/search updates SidebarRevision and recomputes Groups via allocation-free fuzzyMatch.
+	act.SetSearch("fui")
+	r6 := c.RenderSnapshot()
+	if len(r6.Groups) != 1 || r6.Groups[0].Repos[0].Name != "beta" || r6.SidebarRevision <= r5.SidebarRevision {
+		t.Fatalf("SetSearch groups=%+v rev=%d->%d", r6.Groups, r5.SidebarRevision, r6.SidebarRevision)
+	}
+
+	// FileFilter & FileTreeMode bump ChangesRevision; Shortcuts bump ShortcutsRevision.
+	prevChanges, prevShortcuts := r6.ChangesRevision, r6.ShortcutsRevision
+	act.SetFileFilter("main.go")
+	if got := c.RenderSnapshot().ChangesRevision; got <= prevChanges {
+		t.Fatalf("SetFileFilter did not bump ChangesRevision (%d -> %d)", prevChanges, got)
+	}
+	act.SetShortcut(views.CmdToggleFileTree, "F5")
+	if got := c.RenderSnapshot().ShortcutsRevision; got <= prevShortcuts {
+		t.Fatalf("SetShortcut did not bump ShortcutsRevision (%d -> %d)", prevShortcuts, got)
+	}
+
+	// Bounded 16-entry LRU cache for commit files evicts oldest entry.
+	c.mu.Lock()
+	for i := range 17 {
+		hash := fmt.Sprintf("hash-%02d", i)
+		c.cacheCommitFilesLocked("/tmp/alpha", hash, []model.FileChange{{Path: hash}})
+	}
+	if _, ok := c.cachedCommitFilesLocked("/tmp/alpha", "hash-00"); ok {
+		c.mu.Unlock()
+		t.Fatal("commitFilesCache did not evict oldest entry past capacity 16")
+	}
+	if files, ok := c.cachedCommitFilesLocked("/tmp/alpha", "hash-16"); !ok || len(files) != 1 || files[0].Path != "hash-16" {
+		c.mu.Unlock()
+		t.Fatalf("commitFilesCache missed recent entry: ok=%v files=%+v", ok, files)
+	}
+	c.mu.Unlock()
+}
+
+func BenchmarkRenderSnapshot(b *testing.B) {
+	ctx, cancel := context.WithCancel(b.Context())
+	defer cancel()
+	repos := make([]model.RepoSummary, 50)
+	for i := range repos {
+		repos[i] = model.RepoSummary{
+			Name:          fmt.Sprintf("repo-%02d", i),
+			Group:         fmt.Sprintf("group-%d", i/10),
+			Path:          fmt.Sprintf("/workspace/group-%d/repo-%02d", i/10, i),
+			Branch:        "main",
+			UnstagedCount: i % 3,
+			Worktrees: []model.WorktreeInfo{
+				{Path: fmt.Sprintf("/workspace/group-%d/repo-%02d", i/10, i), Branch: "main", IsMain: true},
+			},
+		}
+	}
+	commits := make([]model.CommitItem, commitPageSize)
+	for i := range commits {
+		commits[i] = model.CommitItem{
+			Hash:      fmt.Sprintf("%040x", i+1),
+			ShortHash: fmt.Sprintf("%07x", i+1),
+			Subject:   "Commit subject line",
+			Parents:   []string{fmt.Sprintf("%040x", i)},
+			Graph:     &model.CommitGraphRow{Lane: 0, ActiveLanes: 2, Passing: []model.GraphEdge{{FromLane: 1, ToLane: 1, Color: 1}}},
+		}
+	}
+	lines := make([]model.DiffLine, 500)
+	for i := range lines {
+		lines[i] = model.DiffLine{
+			Kind: model.DiffAddition,
+			Text: "func example(ctx context.Context) error { return nil }",
+			Tokens: []model.HighlightToken{
+				{Text: "func", Type: "KeywordDeclaration"},
+				{Text: " example", Type: "NameFunction"},
+				{Text: "(ctx context.Context) error", Type: "Text"},
+			},
+		}
+	}
+	c := &Controller{
+		ctx: ctx, cancel: cancel,
+		repos:        repos,
+		reposVersion: 1,
+		vm: views.ViewModel{
+			Config:          config.Default(),
+			CollapsedGroups: map[string]bool{"group-0": false},
+			ExpandedRepos:   map[string]bool{repos[0].Path: true},
+			RepoOperations:  map[string]model.RepoOperationKind{},
+			SelectedRepo:    &repos[0],
+			Commits:         commits,
+			CurrentDiff:     &model.FileDiff{Path: "big.go", Hunks: []model.DiffHunk{{Header: "@@ -1,500 +1,500 @@", Lines: lines}}},
+			CommitsRevision: 1, DiffRevision: 1,
+			SidebarRevision: 1, RefsRevision: 1, ChangesRevision: 1, ShortcutsRevision: 1,
+		},
+	}
+
+	b.Run("RenderSnapshot", func(b *testing.B) {
+		b.ReportAllocs()
+		var vm views.ViewModel
+		for range b.N {
+			vm = c.RenderSnapshot()
+		}
+		_ = vm.TotalRepos
+	})
+	b.Run("Snapshot_DeepClone", func(b *testing.B) {
+		b.ReportAllocs()
+		var vm views.ViewModel
+		for range b.N {
+			vm = c.Snapshot()
+		}
+		_ = vm.TotalRepos
+	})
+}
+
+func TestCommitAndPushSingleRefreshAndImmediateDraftClear(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "app")
+	remote := filepath.Join(t.TempDir(), "origin.git")
+	gitFixture(t, root, "init", "--bare", remote)
+	gitFixture(t, repo, "remote", "add", "origin", remote)
+	gitFixture(t, repo, "push", "-u", "origin", "main")
+
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shim := t.TempDir()
+	t.Setenv("GROVE_TEST_GIT", git)
+	t.Setenv("GROVE_TEST_WAIT_DIR", shim)
+	script := `#!/bin/sh
+if [ "$1" = "push" ] && [ ! -e "$GROVE_TEST_WAIT_DIR/release" ]; then
+  : > "$GROVE_TEST_WAIT_DIR/push.started"
+  while [ ! -e "$GROVE_TEST_WAIT_DIR/release" ]; do sleep 0.02; done
+fi
+exec "$GROVE_TEST_GIT" "$@"
+`
+	if err := os.WriteFile(filepath.Join(shim, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectRepo(repo)
+	h.act.SetMiddleTab(views.TabChanges)
+
+	writeFixture(t, repo, "once.txt", "single refresh\n")
+	gitFixture(t, repo, "add", "once.txt")
+	h.act.RefreshSelected()
+	h.await(t, "staged file ready", func(vm views.ViewModel) bool {
+		return vm.BusyMessage == "" && hasFile(vm.Changes, "once.txt", true) && vm.StagedChangeCount == 1
+	})
+	h.act.SetCommitSubject("Single refresh commit")
+	h.act.SetCommitDescription("Draft must clear before push finishes")
+
+	events, unsubscribe := h.bus.Subscribe(32)
+	defer unsubscribe()
+
+	h.act.CommitAndPush()
+	waitForMarker(t, shim, "push.started")
+
+	mid := h.await(t, "draft cleared and pushing before push completes", func(vm views.ViewModel) bool {
+		return vm.Pushing && !vm.Committing && vm.BusyMessage == "Pushing…" &&
+			vm.CommitSubject == "" && vm.CommitDescription == ""
+	})
+	if mid.Amend {
+		t.Fatal("amend flag was not cleared right after commit")
+	}
+	select {
+	case ev := <-events:
+		if ev.Type == model.EventRepoUpdated {
+			t.Fatalf("CommitAndPush triggered RefreshRepo before Push finished: %+v", ev)
+		}
+	default:
+	}
+
+	writeFixture(t, shim, "release", "")
+	h.await(t, "commit and push completed", func(vm views.ViewModel) bool {
+		return !vm.Pushing && !vm.Committing && vm.BusyMessage == "" &&
+			vm.Toast != nil && vm.Toast.Text == "Branch pushed."
+	})
+
+	repoUpdates := 0
+drain:
+	for {
+		select {
+		case ev := <-events:
+			if ev.Type == model.EventRepoUpdated && ev.RepoPath == repo {
+				repoUpdates++
+			}
+		default:
+			break drain
+		}
+	}
+	if repoUpdates != 1 {
+		t.Fatalf("CommitAndPush published %d EventRepoUpdated events, want 1", repoUpdates)
+	}
+}
+
+func TestFilterChangeSelectionAndStagedChangeCount(t *testing.T) {
+	c := &Controller{
+		vm: views.ViewModel{
+			OperationState: model.RepoOperationState{
+				ConflictFiles: []string{"conflict/a.go"},
+			},
+		},
+	}
+	changes := []model.FileChange{
+		{Path: "src/app/main.go", Status: "M", Staged: false},
+		{Path: "src/app/util.go", Status: "M", Staged: false},
+		{Path: "src/staged.go", Status: "A", Staged: true},
+		{Path: "conflict/a.go", Status: "M", Staged: true},
+		{Path: "conflict/uu.go", Status: "UU", Staged: false},
+		{Path: "docs/readme.md", Status: "M", Staged: true},
+	}
+
+	c.mu.Lock()
+	c.vm.Changes = changes
+	c.updateStagedChangeCountLocked()
+	stagedCount := c.vm.StagedChangeCount
+	files, folders := c.filterChangeSelectionLocked(
+		changes,
+		[]string{"src/app/util.go", "", "src/app/main.go", "src/app/util.go", "src/staged.go", "conflict/uu.go", "missing.go"},
+		[]string{"src/app/", "src", "src/", "conflict", "docs", "src/app/main.go", ""},
+		false,
+	)
+	stagedFiles, stagedFolders := c.filterChangeSelectionLocked(
+		changes,
+		[]string{"src/staged.go", "conflict/a.go", "docs/readme.md", "src/app/main.go"},
+		[]string{"src/", "conflict", "docs"},
+		true,
+	)
+	// Clearing ConflictFiles updates StagedChangeCount to include conflict/a.go.
+	c.vm.OperationState.ConflictFiles = nil
+	c.updateStagedChangeCountLocked()
+	stagedCountAfter := c.vm.StagedChangeCount
+	c.mu.Unlock()
+
+	if stagedCount != 2 {
+		t.Fatalf("StagedChangeCount with conflict = %d, want 2", stagedCount)
+	}
+	if stagedCountAfter != 3 {
+		t.Fatalf("StagedChangeCount after clearing conflict = %d, want 3", stagedCountAfter)
+	}
+	if want := []string{"src/app/util.go", "src/app/main.go"}; !slices.Equal(files, want) {
+		t.Fatalf("unstaged validFiles = %v, want %v", files, want)
+	}
+	if want := []string{"src/app", "src"}; !slices.Equal(folders, want) {
+		t.Fatalf("unstaged validFolders = %v, want %v", folders, want)
+	}
+	if want := []string{"src/staged.go", "docs/readme.md"}; !slices.Equal(stagedFiles, want) {
+		t.Fatalf("staged validFiles = %v, want %v", stagedFiles, want)
+	}
+	if want := []string{"src", "docs"}; !slices.Equal(stagedFolders, want) {
+		t.Fatalf("staged validFolders = %v, want %v", stagedFolders, want)
+	}
+}
+
+func BenchmarkFilterChangeSelection2000(b *testing.B) {
+	changes := make([]model.FileChange, 2000)
+	files := make([]string, 2000)
+	folders := make([]string, 200)
+	for i := range changes {
+		dir := fmt.Sprintf("pkg/mod%03d/sub", i%200)
+		p := fmt.Sprintf("%s/file_%04d.go", dir, i)
+		changes[i] = model.FileChange{Path: p, Status: "M", Staged: false}
+		files[i] = p
+		if i < 200 {
+			folders[i] = dir
+		}
+	}
+	c := &Controller{vm: views.ViewModel{Changes: changes}}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		vf, vd := c.filterChangeSelectionLocked(changes, files, folders, false)
+		if len(vf) != 2000 || len(vd) != 200 {
+			b.Fatalf("unexpected counts: %d, %d", len(vf), len(vd))
+		}
+	}
+}
+
+func TestImmutableDiffCacheAndIdlePrefetch(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "cache-repo")
+	older := gitFixture(t, repo, "rev-parse", "HEAD")
+	writeFixture(t, repo, "a.txt", "alpha line\n")
+	writeFixture(t, repo, "b.txt", "beta line\n")
+	gitFixture(t, repo, "add", "a.txt", "b.txt")
+	gitFixture(t, repo, "commit", "-m", "Add a and b")
+	newer := gitFixture(t, repo, "rev-parse", "HEAD")
+
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shim := t.TempDir()
+	logPath := filepath.Join(shim, "git.log")
+	t.Setenv("GROVE_TEST_GIT", git)
+	t.Setenv("GROVE_TEST_GIT_LOG", logPath)
+	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$GROVE_TEST_GIT_LOG"
+exec "$GROVE_TEST_GIT" "$@"
+`
+	if err := os.WriteFile(filepath.Join(shim, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	countGitCalls := func() int {
+		t.Helper()
+		raw, err := os.ReadFile(logPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(string(raw), "\n")
+	}
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectRepo(repo)
+	h.await(t, "initial commit and first file diff loaded", func(vm views.ViewModel) bool {
+		return !vm.BranchesLoading && !vm.TagsLoading && vm.SelectedCommitHash == newer &&
+			len(vm.CommitFiles) == 2 && vm.SelectedFilePath == "a.txt" &&
+			!vm.DiffLoading && !vm.DiffEnhancing && vm.CurrentDiff != nil && vm.CurrentDiff.Path == "a.txt"
+	})
+
+	// Wait for idle 100ms prefetch to warm b.txt in diffCache.
+	keyB := makeDiffCacheKey(repo, newer, "", "b.txt", false, "", nil, false, false)
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		h.mu.Lock()
+		cachedB := h.hasCachedDiffLocked(keyB)
+		h.mu.Unlock()
+		if cachedB {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("idle prefetch did not cache next commit file diff (b.txt)")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Switching A -> B -> A hits diffCache synchronously with zero new git subprocesses.
+	callsBeforeSwitch := countGitCalls()
+	h.act.SelectCommitFile("b.txt")
+	if vm := h.Snapshot(); vm.DiffLoading || vm.CurrentDiff == nil || vm.CurrentDiff.Path != "b.txt" || !strings.Contains(vm.CurrentDiff.Raw, "+beta line") {
+		t.Fatalf("A->B did not hit diffCache synchronously: loading=%v diff=%+v", vm.DiffLoading, vm.CurrentDiff)
+	}
+	h.act.SelectCommitFile("a.txt")
+	if vm := h.Snapshot(); vm.DiffLoading || vm.CurrentDiff == nil || vm.CurrentDiff.Path != "a.txt" || !strings.Contains(vm.CurrentDiff.Raw, "+alpha line") {
+		t.Fatalf("B->A did not hit diffCache synchronously: loading=%v diff=%+v", vm.DiffLoading, vm.CurrentDiff)
+	}
+	if callsAfterSwitch := countGitCalls(); callsAfterSwitch != callsBeforeSwitch {
+		t.Fatalf("A->B->A diffCache hits spawned %d git calls, want 0", callsAfterSwitch-callsBeforeSwitch)
+	}
+
+	// Since b.txt is already cached, the next idle prefetch warms older commit's file list into commitFilesCache.
+	deadline = time.Now().Add(4 * time.Second)
+	for {
+		h.mu.Lock()
+		cachedOlder := h.hasCachedCommitFilesLocked(repo, older)
+		h.mu.Unlock()
+		if cachedOlder {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("idle prefetch did not cache next commit's file list")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Selecting the prefetched older commit resolves its CommitFiles synchronously without loading.
+	h.act.SelectCommit(older)
+	if vm := h.Snapshot(); vm.CommitFilesLoading || len(vm.CommitFiles) != 1 || vm.CommitFiles[0].Path != "code.go" {
+		t.Fatalf("prefetched commit did not hydrate CommitFiles immediately: loading=%v files=%+v", vm.CommitFilesLoading, vm.CommitFiles)
+	}
+
+	// Verify bounded diffCache LRU eviction (16-entry cap & 16 MiB byte budget).
+	h.mu.Lock()
+	h.clearDiffCacheLocked()
+	for i := range 17 {
+		k := makeDiffCacheKey(repo, newer, "", fmt.Sprintf("f%02d.go", i), false, "", nil, false, false)
+		h.cacheDiffLocked(k, &model.FileDiff{Path: k.path, Raw: "diff"})
+	}
+	if len(h.diffCache) != diffCacheMaxEntries {
+		h.mu.Unlock()
+		t.Fatalf("diffCache len = %d, want %d", len(h.diffCache), diffCacheMaxEntries)
+	}
+	if h.hasCachedDiffLocked(makeDiffCacheKey(repo, newer, "", "f00.go", false, "", nil, false, false)) {
+		h.mu.Unlock()
+		t.Fatal("diffCache did not evict oldest entry past 16-entry cap")
+	}
+	bigKey := makeDiffCacheKey(repo, newer, "", "big.txt", false, "", nil, false, false)
+	h.cacheDiffLocked(bigKey, &model.FileDiff{Path: "big.txt", Raw: strings.Repeat("x", 10<<20)})
+	bigKey2 := makeDiffCacheKey(repo, newer, "", "big2.txt", false, "", nil, false, false)
+	h.cacheDiffLocked(bigKey2, &model.FileDiff{Path: "big2.txt", Raw: strings.Repeat("y", 10<<20)})
+	if h.hasCachedDiffLocked(bigKey) || !h.hasCachedDiffLocked(bigKey2) || h.diffCacheBytes > diffCacheMaxBytes {
+		h.mu.Unlock()
+		t.Fatalf("diffCache byte budget failed: has1=%v has2=%v bytes=%d", h.hasCachedDiffLocked(bigKey), h.hasCachedDiffLocked(bigKey2), h.diffCacheBytes)
+	}
+	h.mu.Unlock()
+
+	// Verify hydrateTargetLocked selects default history commit synchronously on returning to cached repo.
+	second := initRepo(t, root, "second")
+	h.scan(t, 2)
+	h.act.SelectRepo(second)
+	h.await(t, "select second repo", func(vm views.ViewModel) bool {
+		return vm.SelectedWorktreePath == second && len(vm.Commits) == 1
+	})
+	h.act.SelectRepo(repo)
+	h.await(t, "cache first repo", func(vm views.ViewModel) bool {
+		return vm.SelectedWorktreePath == repo && vm.SelectedCommitHash == newer && len(vm.CommitFiles) == 2
+	})
+	h.act.SelectRepo(second)
+	h.await(t, "return to second repo", func(vm views.ViewModel) bool {
+		return vm.SelectedWorktreePath == second && len(vm.Commits) == 1
+	})
+	h.change(func() {
+		h.setTargetLocked(h.repoLocked(repo), repo)
+		if h.vm.SelectedCommitHash != newer || len(h.vm.CommitFiles) != 2 {
+			t.Errorf("hydrateTargetLocked did not select default commit and hydrate commit files: commit=%q files=%d",
+				h.vm.SelectedCommitHash, len(h.vm.CommitFiles))
+		}
+	})
+
+	// Verify rebuildSettingsServices rebuilds branch, gitFlow, and lfs on concurrency change.
+	oldSvc := h.services.Load()
+	nextCfg := h.Snapshot().Config.Clone()
+	nextCfg.ScanConcurrency++
+	rebuilt := h.rebuildSettingsServices(h.Snapshot().Config, &nextCfg)
+	if rebuilt.branch == oldSvc.branch || rebuilt.gitFlow == oldSvc.gitFlow || rebuilt.lfs == oldSvc.lfs {
+		t.Fatal("rebuildSettingsServices did not rebuild branch/gitFlow/lfs on concurrency change")
+	}
+}
+
+func TestDeleteBranchWithRemote(t *testing.T) {
+	root := testRoot(t)
+	remote := filepath.Join(t.TempDir(), "origin.git")
+	gitFixture(t, root, "init", "--bare", "--initial-branch=main", remote)
+	repo := initRepo(t, root, "remote-delete")
+	gitFixture(t, repo, "remote", "add", "origin", remote)
+	gitFixture(t, repo, "push", "-u", "origin", "main")
+	gitFixture(t, repo, "switch", "-c", "feat/cleanup")
+	gitFixture(t, repo, "push", "-u", "origin", "feat/cleanup")
+	gitFixture(t, repo, "switch", "main")
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectRepo(repo)
+	settled := func(vm views.ViewModel) bool { return !vm.BranchesLoading && vm.BusyMessage == "" }
+	vm := h.await(t, "branches loaded", func(vm views.ViewModel) bool {
+		return settled(vm) && slices.ContainsFunc(vm.Branches, func(b model.BranchInfo) bool {
+			return !b.IsRemote && b.Name == "feat/cleanup"
+		})
+	})
+	idx := slices.IndexFunc(vm.Branches, func(b model.BranchInfo) bool { return !b.IsRemote && b.Name == "feat/cleanup" })
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionDeleteBranch, Target: vm.Branches[idx], Base: vm.Branches[idx].FullRef})
+	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{DeleteRemote: true})
+	h.await(t, "local and remote branch deleted", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.Toast != nil && vm.Toast.Text == "Deleted local and remote branch." &&
+			!slices.ContainsFunc(vm.Branches, func(b model.BranchInfo) bool { return b.Name == "feat/cleanup" || b.Name == "origin/feat/cleanup" })
+	})
+	if got := gitFixture(t, remote, "for-each-ref", "--format=%(refname:short)", "refs/heads/feat/cleanup"); got != "" {
+		t.Fatalf("remote branch survived GUI delete: %q", got)
 	}
 }

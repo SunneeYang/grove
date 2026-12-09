@@ -22,6 +22,16 @@ var (
 		Colors:    true,
 	})
 
+	pullGroupTransitionAttr = ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut},
+		Colors:    true,
+	})
+
+	capsuleColorTransitionAttr = ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: 130 * time.Millisecond, Ease: ui.EaseOut},
+		Colors:    true,
+	})
+
 	// Opacity-only so dense 18px row actions keep instant hover/press feedback.
 	miniActionTransitionAttr = ui.Animate(&ui.Transition{
 		Animation: ui.Animation{Duration: 110 * time.Millisecond, Ease: ui.EaseOut},
@@ -37,6 +47,17 @@ var (
 		}),
 		s.Enter(s.Opacity(0), s.Scale(0.975)),
 		s.Exit(s.Opacity(0), s.Scale(0.975)),
+	)
+
+	popoverPanelTransitionAttr = s.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: 130 * time.Millisecond, Ease: ui.EaseOut},
+			ExitDuration: 90 * time.Millisecond,
+			Opacity:      true,
+			Pose:         true,
+		}),
+		s.Enter(s.Opacity(0), s.Scale(0.97), s.X(-4)),
+		s.Exit(s.Opacity(0), s.Scale(0.97)),
 	)
 
 	toastTransitionAttr = s.Of(
@@ -107,8 +128,9 @@ var (
 func controlTransition() s.Attr     { return controlTransitionAttr }
 func hoverRevealTransition() s.Attr { return hoverRevealTransitionAttr }
 func miniActionTransition() s.Attr  { return miniActionTransitionAttr }
-func modalPanelTransition() s.Attr  { return modalPanelTransitionAttr }
-func toastTransition() s.Attr       { return toastTransitionAttr }
+func modalPanelTransition() s.Attr   { return modalPanelTransitionAttr }
+func popoverPanelTransition() s.Attr { return popoverPanelTransitionAttr }
+func toastTransition() s.Attr        { return toastTransitionAttr }
 
 func modalShadowFor(p theme.Palette) []s.BoxShadow {
 	if p.Dark {

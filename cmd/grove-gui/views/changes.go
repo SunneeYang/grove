@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"grove/cmd/grove-gui/theme"
@@ -55,16 +56,33 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 			}
 			allFiles := func(vm *ViewModel) []model.FileChange { return vm.Changes }
 			results := fileFilterBar(read, palette, act, allFiles)
+			var lastAllRev uint64
+			var lastAll workingFiles
 			all := ui.NewMemoFunc(func() workingFiles {
 				vm := read()
-				return workingFileGroups(vm, vm.Changes)
+				if vm.ChangesRevision != 0 && vm.ChangesRevision == lastAllRev {
+					return lastAll
+				}
+				next := workingFileGroups(vm, vm.Changes)
+				lastAllRev, lastAll = vm.ChangesRevision, next
+				return next
 			}, workingFiles.equal)
+			var lastShownRev uint64
+			var lastShownFiles []model.FileChange
+			var lastShown workingFiles
 			shown := ui.NewMemoFunc(func() workingFiles {
 				vm, files := read(), results()
 				if len(files) == len(vm.Changes) {
-					return all.Get()
+					lastShownRev, lastShownFiles, lastShown = vm.ChangesRevision, files, all.Get()
+					return lastShown
 				}
-				return workingFileGroups(vm, files)
+				if vm.ChangesRevision != 0 && vm.ChangesRevision == lastShownRev &&
+					len(files) == len(lastShownFiles) && (len(files) == 0 || &files[0] == &lastShownFiles[0]) {
+					return lastShown
+				}
+				next := workingFileGroups(vm, files)
+				lastShownRev, lastShownFiles, lastShown = vm.ChangesRevision, files, next
+				return next
 			}, workingFiles.equal)
 			ui.SplitVerticalPercent(splits.ChangesUnstagedPct, func() {
 				unstagedHandle = changesSection(read, palette, act, "Unstaged", "Stage All",
@@ -111,16 +129,54 @@ func changesMultiSelectBar(read func() *ViewModel, palette func() theme.Palette,
 		staged  bool
 		blocked bool
 	}
+	type resolveKey struct {
+		rev        uint64
+		changesPtr *model.FileChange
+		changesLen int
+		filesPtr   *string
+		filesLen   int
+		foldersPtr *string
+		foldersLen int
+		staged     bool
+		treeMode   bool
+	}
+	var lastKey resolveKey
+	var lastCount int
+	var lastStaged bool
+	var hasLast bool
 	ui.DynamicOn(func() batchState {
 		vm := read()
 		if !vm.HasMultiChangeSelection() {
+			hasLast = false
 			return batchState{}
 		}
-		paths, staged, _ := vm.ResolveSelectedChangeFiles()
-		if len(paths) <= 1 {
+		key := resolveKey{
+			rev:        vm.ChangesRevision,
+			changesLen: len(vm.Changes),
+			filesLen:   len(vm.SelectedChangeFiles),
+			foldersLen: len(vm.SelectedChangeFolders),
+			staged:     vm.SelectedChangeStaged,
+			treeMode:   vm.FileTreeMode,
+		}
+		if len(vm.Changes) > 0 {
+			key.changesPtr = &vm.Changes[0]
+		}
+		if len(vm.SelectedChangeFiles) > 0 {
+			key.filesPtr = &vm.SelectedChangeFiles[0]
+		}
+		if len(vm.SelectedChangeFolders) > 0 {
+			key.foldersPtr = &vm.SelectedChangeFolders[0]
+		}
+		count, staged := lastCount, lastStaged
+		if !hasLast || key.rev == 0 || key != lastKey {
+			paths, st, _ := vm.ResolveSelectedChangeFiles()
+			count, staged = len(paths), st
+			lastKey, lastCount, lastStaged, hasLast = key, count, staged, true
+		}
+		if count <= 1 {
 			return batchState{}
 		}
-		return batchState{palette: palette(), count: len(paths), staged: staged, blocked: actionsBlocked(vm)}
+		return batchState{palette: palette(), count: count, staged: staged, blocked: actionsBlocked(vm)}
 	}, func(st batchState) {
 		if st.count <= 1 {
 			return
@@ -219,7 +275,7 @@ type workingFiles struct {
 }
 
 func (f workingFiles) equal(other workingFiles) bool {
-	return slices.Equal(f.conflicts, other.conflicts) && slices.Equal(f.unstaged, other.unstaged) && slices.Equal(f.staged, other.staged)
+	return sameFileChanges(f.conflicts, other.conflicts) && sameFileChanges(f.unstaged, other.unstaged) && sameFileChanges(f.staged, other.staged)
 }
 
 func workingFileGroups(vm *ViewModel, files []model.FileChange) workingFiles {
@@ -257,9 +313,40 @@ func (vm *ViewModel) HasMultiChangeSelection() bool {
 	return len(vm.SelectedChangeFiles) > 0 || len(vm.SelectedChangeFolders) > 0
 }
 
+type selectedFileSetEntry struct {
+	rev   uint64
+	ptr   *string
+	n     int
+	first string
+	last  string
+	set   map[string]struct{}
+}
+
+var selectedFileSetCache atomic.Pointer[selectedFileSetEntry]
+
 func (vm *ViewModel) IsChangeFileSelected(path string, staged bool) bool {
 	if vm.HasMultiChangeSelection() {
-		return staged == vm.SelectedChangeStaged && slices.Contains(vm.SelectedChangeFiles, path)
+		if staged != vm.SelectedChangeStaged {
+			return false
+		}
+		files := vm.SelectedChangeFiles
+		if len(files) <= 4 {
+			return slices.Contains(files, path)
+		}
+		ptr := &files[0]
+		n := len(files)
+		first, last := files[0], files[n-1]
+		entry := selectedFileSetCache.Load()
+		if entry == nil || entry.rev != vm.ChangesRevision || entry.ptr != ptr || entry.n != n || entry.first != first || entry.last != last {
+			set := make(map[string]struct{}, n)
+			for _, f := range files {
+				set[f] = struct{}{}
+			}
+			entry = &selectedFileSetEntry{rev: vm.ChangesRevision, ptr: ptr, n: n, first: first, last: last, set: set}
+			selectedFileSetCache.Store(entry)
+		}
+		_, ok := entry.set[path]
+		return ok
 	}
 	return path == vm.SelectedFilePath && staged == vm.SelectedFileStaged
 }
@@ -449,6 +536,9 @@ func discardSelectedChanges(vm *ViewModel, act Actions) bool {
 }
 
 func stagedChangeCount(vm *ViewModel) int {
+	if vm.ChangesRevision != 0 {
+		return vm.StagedChangeCount
+	}
 	n := 0
 	for _, f := range vm.Changes {
 		if f.Staged && !vm.IsConflicted(f) {
@@ -459,7 +549,15 @@ func stagedChangeCount(vm *ViewModel) int {
 }
 
 func hasStagedChanges(vm *ViewModel) bool {
-	return stagedChangeCount(vm) > 0
+	if vm.ChangesRevision != 0 {
+		return vm.StagedChangeCount > 0
+	}
+	for _, f := range vm.Changes {
+		if f.Staged && !vm.IsConflicted(f) {
+			return true
+		}
+	}
+	return false
 }
 
 func (vm *ViewModel) CanCommit() bool {
@@ -510,37 +608,67 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 	})
 	amend := ui.NewSignal(ui.Untrack(read).Amend)
 	ui.Watch(func() bool { return read().Amend }, func(value, _ bool) { amend.Set(value) })
+	var lastStagedRev uint64
+	var lastStagedCount int
+	var hasStagedCache bool
+	stagedCount := ui.NewMemo(func() int {
+		vm := read()
+		if hasStagedCache && vm.ChangesRevision != 0 && vm.ChangesRevision == lastStagedRev {
+			return lastStagedCount
+		}
+		n := stagedChangeCount(vm)
+		lastStagedRev, lastStagedCount, hasStagedCache = vm.ChangesRevision, n, true
+		return n
+	})
+	canCommit := ui.NewMemo(func() bool {
+		vm := read()
+		return localChangesOpen(vm) && !vm.Committing && strings.TrimSpace(vm.CommitSubject) != "" && (vm.Amend || stagedCount.Get() > 0)
+	})
 
 	ui.Column().Style(s.Width(s.Fill), s.Padding(8, 12, 10, 12), s.Gap(6), s.NoShrink(true),
 		s.Background(func() s.Color { return palette().BgPane }),
 	).Children(func() {
+		type dockHeaderKey struct {
+			palette  theme.Palette
+			branch   string
+			detached bool
+			staged   int
+			amending bool
+		}
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-			ui.Dynamic(func() {
-				vm, p := read(), palette()
+			ui.DynamicOn(func() dockHeaderKey {
+				vm := read()
 				branch := checkedOutBranch(*vm)
 				detached := (vm.SelectedWorktree != nil && (vm.SelectedWorktree.IsDetached || branch == "")) ||
 					(vm.SelectedWorktree == nil && vm.SelectedRepo != nil && (vm.SelectedRepo.Detached || branch == ""))
-				if detached {
+				return dockHeaderKey{
+					palette:  palette(),
+					branch:   branch,
+					detached: detached,
+					staged:   stagedCount.Get(),
+					amending: amend.Get(),
+				}
+			}, func(key dockHeaderKey) {
+				p := key.palette
+				if key.detached {
 					Badge(p, "Detached HEAD", p.Modified, p.Modified.Alpha(.14))
-				} else if branch != "" {
+				} else if key.branch != "" {
 					ui.Row().Style(s.MinWidth(0), s.Shrink(1), s.Align(s.Center), s.Gap(4)).Children(func() {
 						scaledBranchIcon(max(11, p.FontCaption), p.TextMuted)
-						ui.Text(branch).Style(
+						ui.Text(key.branch).Style(
 							s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
 							s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"),
 						)
 					})
 				}
 				ui.Spacer()
-				staged := stagedChangeCount(vm)
-				amending := amend.Get()
-				if amending {
+				if key.amending {
 					Badge(p, "Amending HEAD", p.Modified, p.Modified.Alpha(.14))
 				}
 				switch {
-				case staged > 0:
-					Badge(p, fmt.Sprintf("%d staged", staged), p.StagedBadge, p.StagedBadgeBg)
-				case !amending:
+				case key.staged > 0:
+					Badge(p, fmt.Sprintf("%d staged", key.staged), p.StagedBadge, p.StagedBadgeBg)
+				case !key.amending:
 					ui.Text("No staged files").Style(
 						s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
 						s.SingleLine(true), s.NoShrink(true),
@@ -558,21 +686,36 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 					s.BorderWidth(0), s.Background(s.Transparent), s.Width(s.Fill), s.Grow(1), s.MinWidth(0), s.Padding(6, 8),
 					s.FontSize(func() float32 { return palette().FontBodySm }),
 				)
-				ui.Dynamic(func() {
+				type countKey struct {
+					palette  theme.Palette
+					severity uint8 // 0=empty, 1=normal, 2=>50, 3=>72
+				}
+				ui.DynamicOn(func() countKey {
 					n := utf8.RuneCountInString(subject.Get())
-					if n == 0 {
-						return
-					}
-					p := palette()
-					fg, tip := p.TextMuted, ""
+					var sev uint8
 					switch {
 					case n > 72:
+						sev = 3
+					case n > 50:
+						sev = 2
+					case n > 0:
+						sev = 1
+					}
+					return countKey{palette(), sev}
+				}, func(key countKey) {
+					if key.severity == 0 {
+						return
+					}
+					p := key.palette
+					fg, tip := p.TextMuted, ""
+					switch key.severity {
+					case 3:
 						fg = p.Danger
 						tip = "Git recommends keeping commit subjects within 50–72 characters"
-					case n > 50:
+					case 2:
 						fg = p.Modified
 					}
-					ui.Text(fmt.Sprint(n)).Tooltip(tip).Style(s.Padding(0, 8, 0, 4), s.NoShrink(true), s.Font(theme.FontMono),
+					ui.Text(func() string { return fmt.Sprint(utf8.RuneCountInString(subject.Get())) }).Tooltip(tip).Style(s.Padding(0, 8, 0, 4), s.NoShrink(true), s.Font(theme.FontMono),
 						s.FontSize(p.FontCaption), s.FontFeatures("tnum"), s.TextColor(fg))
 				})
 			})
@@ -616,7 +759,7 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 					return "Commit"
 				}, func(label string) {
 					actionButton(palette, label, func() ButtonVariant { return BtnPrimary },
-						func() bool { return !read().CanCommit() }, act.Commit).
+						func() bool { return !canCommit.Get() }, act.Commit).
 						Style(s.Radius(theme.RadiusMd, 0, 0, theme.RadiusMd), s.BorderWidth(0)).
 						Tooltip(func() string { return ResolveShortcutsFor(read()).TooltipWithShortcut(label, CmdCommit) })
 				})
@@ -624,7 +767,7 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 					s.Dynamic(func() s.Attr {
 						p := palette()
 						op := float32(1)
-						if !read().CanCommit() {
+						if !canCommit.Get() {
 							op = 0.45
 						}
 						return s.Of(s.Background(p.AccentFill), s.Opacity(op))
@@ -647,7 +790,7 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 					if p.Dark {
 						fg = p.AccentText
 					}
-					styledActionButton(palette, func() ButtonVariant { return BtnPrimary }, func() bool { return !read().CanCommit() }, nil).
+					styledActionButton(palette, func() ButtonVariant { return BtnPrimary }, func() bool { return !canCommit.Get() }, nil).
 						Label("Commit options").
 						Tooltip("Commit options").
 						Style(s.Padding(0, 6), s.Width(max(22, p.SearchHeight-2)), s.Radius(0, theme.RadiusMd, theme.RadiusMd, 0), s.BorderWidth(0)).
@@ -658,11 +801,12 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 							if vm.Amend {
 								primary = "Amend Commit"
 							}
+							can := canCommit.Get()
 							m.Item(primary).Trailing(shortcuts.Display(CmdCommit)).
-								Disabled(!vm.CanCommit() || act.Commit == nil).
+								Disabled(!can || act.Commit == nil).
 								OnClick(func() { safeCall(act.Commit) })
 							m.Item("Commit & Push").Trailing(shortcuts.Display(CmdCommitAndPush)).
-								Disabled(!vm.CanCommit() || act.CommitAndPush == nil).
+								Disabled(!can || act.CommitAndPush == nil).
 								OnClick(func() { safeCall(act.CommitAndPush) })
 						}, opts).
 						Children(func() { icDown.at(max(10, p.FontCaption-1), fg) })

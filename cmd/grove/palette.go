@@ -9,83 +9,92 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"grove/internal/core/model"
 	"grove/internal/core/workspace"
 )
 
-type paletteAction struct{ category, label, key, scope string }
+type paletteAction struct {
+	category, label, key, scope    string
+	detail, target, subtarget, kw string
+}
+
+func pal(category, label, key, scope string) paletteAction {
+	return paletteAction{category: category, label: label, key: key, scope: scope}
+}
 
 func (m *app) paletteActions() []paletteAction {
 	var actions []paletteAction
 	if m.active.target() != "" {
 		if m.data.op.InProgress {
 			actions = append(actions,
-				paletteAction{"Repo", "Continue Git operation", "C", ""},
-				paletteAction{"Repo", "Abort Git operation", "A", ""})
+				pal("Repo", "Continue Git operation", "C", ""),
+				pal("Repo", "Abort Git operation", "A", ""))
 		}
-		actions = append(actions, []paletteAction{
-			{"Repo", "Refresh repository", "R", "refresh"},
-			{"Repo", "Fetch repository", "f", "fetch"},
-			{"Repo", "Choose pull strategy", "p", ""},
-			{"Repo", "Push branch", "P", "push"},
-			{"Repo", "Save stash", "S", "save-stash"},
-			{"Tools", "Health maintenance", "H", ""},
-			{"Tools", "Manage Git LFS", "L", ""},
-			{"Tools", "Git Flow", "G", ""},
-			{"Tools", "Open lazygit", "E", ""},
-			{"Tools", "Open MR / PR in browser", "O", ""},
-			{"View", "Show Local Changes", "", "changes"},
-			{"View", "Show All Commits", "", "commits"},
-			{"Diff", "Toggle file tree / flat list", "`", "files"},
-			{"Diff", "Show file history", "h", "file-history"},
-			{"Branch", "Create branch", "", "new-branch"},
-			{"Branch", "Create tag", "", "new-tag"},
-		}...)
+		actions = append(actions,
+			pal("Repo", "Refresh repository", "R", "refresh"),
+			pal("Repo", "Fetch repository", "f", "fetch"),
+			pal("Repo", "Choose pull strategy", "p", ""),
+			pal("Repo", "Push branch", "P", "push"),
+			pal("Repo", "Save stash", "S", "save-stash"),
+			pal("Tools", "Health maintenance", "H", ""),
+			pal("Tools", "Manage Git LFS", "L", ""),
+			pal("Tools", "Git Flow", "G", ""),
+			pal("Tools", "Open lazygit", "E", ""),
+			pal("Tools", "Open MR / PR in browser", "O", ""),
+			pal("View", "Toggle Local Changes / All Commits", "\\", ""),
+			pal("View", "Show Local Changes", "", "changes"),
+			pal("View", "Show All Commits", "", "commits"),
+			pal("Diff", "Toggle file tree / flat list", "`", "files"),
+			pal("Diff", "Show file history", "h", "file-history"),
+			pal("Branch", "Create branch", "", "new-branch"),
+			pal("Branch", "Create tag", "", "new-tag"),
+		)
 		refs := m.refRows()
 		if m.refIndex < len(refs) {
 			ref := refs[m.refIndex]
 			if ref.kind == "branch" || ref.kind == "tag" {
-				actions = append(actions, []paletteAction{
-					{"Branch", "Checkout selected ref", "Space", "refs"},
-					{"Branch", "Jump to selected ref in graph", "Enter", "refs"},
-					{"Branch", "Mark selected ref for comparison", "v", "refs"},
-					{"Branch", "Delete selected ref", "d", "refs"},
-				}...)
+				actions = append(actions,
+					pal("Branch", "Checkout selected ref", "Space", "refs"),
+					pal("Branch", "Jump to selected ref in graph", "Enter", "refs"),
+					pal("Branch", "Mark selected ref for comparison", "v", "refs"),
+					pal("Branch", "Delete selected ref", "d", "refs"),
+				)
 				if ref.kind == "branch" {
-					actions = append(actions, []paletteAction{
-						{"Branch", "Merge selected branch", "M", "refs"},
-						{"Branch", "Rebase onto selected branch", "r", "refs"},
-						{"Branch", "Fast-forward to selected branch", "f", "refs"},
-					}...)
+					actions = append(actions,
+						pal("Branch", "Merge selected branch", "M", "refs"),
+						pal("Branch", "Rebase onto selected branch", "r", "refs"),
+						pal("Branch", "Fast-forward to selected branch", "f", "refs"),
+					)
 					if !ref.branch.IsRemote {
-						actions = append(actions, paletteAction{"Branch", "Rename selected branch", "R", "refs"})
+						actions = append(actions, pal("Branch", "Rename selected branch", "R", "refs"))
 					}
 				} else {
-					actions = append(actions, paletteAction{"Branch", "Push selected tag", "P", "refs"})
+					actions = append(actions, pal("Branch", "Push selected tag", "P", "refs"))
 				}
 			} else if ref.kind == "stash" {
-				actions = append(actions, []paletteAction{
-					{"Repo", "Apply selected stash", "Space", "refs"},
-					{"Repo", "Pop selected stash", "g", "refs"},
-					{"Repo", "Drop selected stash", "d", "refs"},
-				}...)
+				actions = append(actions,
+					pal("Repo", "Apply selected stash", "Space", "refs"),
+					pal("Repo", "Pop selected stash", "g", "refs"),
+					pal("Repo", "Drop selected stash", "d", "refs"),
+				)
 			}
-			actions = append(actions, paletteAction{"Branch", "Push all tags", "U", "refs"})
+			actions = append(actions, pal("Branch", "Push all tags", "U", "refs"))
 		}
 		if m.stage.mode == stageCommits && m.selectedCommit().Hash != "" {
-			actions = append(actions, []paletteAction{
-				{"View", "Focus commit files", "Enter", "graph"},
-				{"Repo", "Checkout selected commit", "Space", "graph"},
-				{"Branch", "Mark commit for comparison", "v", "graph"},
-				{"View", "Toggle commit metadata", "i", "graph"},
-				{"View", "Toggle history sort", "s", "graph"},
-				{"Branch", "Reset branch to commit", "g", "graph"},
-				{"Repo", "Cherry-pick commit", "C", "graph"},
-				{"Repo", "Revert commit", "t", "graph"},
-				{"Branch", "Create tag on commit", "T", "graph"},
-				{"Repo", "Copy commit SHA", "y", "graph"},
-			}...)
+			actions = append(actions,
+				pal("View", "Focus commit files", "Enter", "graph"),
+				pal("Repo", "Checkout selected commit", "Space", "graph"),
+				pal("Branch", "Mark commit for comparison", "v", "graph"),
+				pal("View", "Toggle commit metadata", "i", "graph"),
+				pal("View", "Toggle history sort", "s", "graph"),
+				pal("Branch", "Reset branch to commit", "g", "graph"),
+				pal("Repo", "Cherry-pick commit", "C", "graph"),
+				pal("Repo", "Revert commit", "t", "graph"),
+				pal("Branch", "Create tag on commit", "T", "graph"),
+				pal("Repo", "Copy commit SHA", "y", "graph"),
+			)
 			if m.stage.b.sha != "" {
-				actions = append(actions, paletteAction{"Branch", "Swap comparison sides", "X", "graph"})
+				actions = append(actions, pal("Branch", "Swap comparison sides", "X", "graph"))
 			}
 		}
 		if _, ok := m.stage.file(); ok {
@@ -93,61 +102,120 @@ func (m *app) paletteActions() []paletteAction {
 		}
 		switch m.stage.mode {
 		case stageChanges:
-			actions = append(actions, []paletteAction{
-				{"Repo", "Commit changes", "c", "files"},
-				{"Repo", "Amend last commit", "A", "files"},
-				{"Diff", "Toggle stage / unstage all", "a", "files"},
-				{"Diff", "Unstage all files", "u", "files"},
-				{"Diff", "Discard all unstaged changes", "D", "files"},
-				{"Diff", "Discard selected unstaged changes", "d", "files"},
-				{"Diff", "Stage or unstage selected file or folder", "Space", "files"},
-				{"Diff", "Stash all changes", "s", "files"},
-				{"Diff", "Stash selected file", "S", "files"},
-			}...)
+			actions = append(actions,
+				pal("Repo", "Commit changes", "c", "files"),
+				pal("Repo", "Amend last commit", "A", "files"),
+				pal("Diff", "Toggle stage / unstage all", "a", "files"),
+				pal("Diff", "Unstage all files", "u", "files"),
+				pal("Diff", "Discard all unstaged changes", "D", "files"),
+				pal("Diff", "Discard selected unstaged changes", "d", "files"),
+				pal("Diff", "Stage or unstage selected file or folder", "Space", "files"),
+				pal("Diff", "Stash all changes", "s", "files"),
+				pal("Diff", "Stash selected file", "S", "files"),
+			)
 			if m.stage.textDiff() && !m.stage.showSemantic() && len(m.stage.visibleHunks) > 0 {
-				actions = append(actions, paletteAction{"Diff", "Stage or unstage hunk", "Space", "diff"})
+				actions = append(actions, pal("Diff", "Stage or unstage hunk", "Space", "diff"))
+				if f, ok := m.stage.file(); ok && !f.Staged && f.Status != "?" {
+					actions = append(actions, pal("Diff", "Discard active hunk", "d", "diff"))
+				}
 			}
 		case stageStash:
-			actions = append(actions, []paletteAction{
-				{"Repo", "Apply stash", "Space", "files"},
-				{"Repo", "Pop stash", "g", "files"},
-				{"Repo", "Drop stash", "d", "files"},
-			}...)
+			actions = append(actions,
+				pal("Repo", "Apply stash", "Space", "files"),
+				pal("Repo", "Pop stash", "g", "files"),
+				pal("Repo", "Drop stash", "d", "files"),
+			)
 		}
 	}
 	if len(m.repos) > 0 {
-		actions = append(actions, []paletteAction{
-			{"Repo", "Batch fetch / fast-forward pull", "B", "workspace"},
-			{"Tools", "Worktree manager", "w", "worktrees"},
-			{"View", "Filter dirty repositories", "d", "workspace"},
-			{"View", "Filter multi-worktree repositories", "W", "workspace"},
-		}...)
+		actions = append(actions,
+			pal("Repo", "Batch fetch / fast-forward pull", "B", "workspace"),
+			pal("Tools", "Worktree manager", "w", "worktrees"),
+			pal("View", "Filter dirty repositories", "d", "workspace"),
+			pal("View", "Filter multi-worktree repositories", "W", "workspace"),
+		)
 	}
 	if m.lastErr != nil && !m.lastErr.batch {
-		actions = append(actions, paletteAction{"App", "Show error details", "!", ""})
+		actions = append(actions, pal("App", "Show error details", "!", ""))
 	}
 	if len(m.lastBatch) > 0 {
-		actions = append(actions, paletteAction{"Repo", "Show last batch sync report", "!", "batch-report"})
+		actions = append(actions, pal("Repo", "Show last batch sync report", "!", "batch-report"))
 	}
-	return append(actions, []paletteAction{
-		{"Repo", "Rescan workspaces", "Ctrl+R", ""},
-		{"View", "Focus Workspaces", "1", ""},
-		{"View", "Focus Refs", "2", ""},
-		{"View", "Focus Main Stage", "3", ""},
-		{"View", "Toggle Workspaces rail", "[", ""},
-		{"View", "Toggle Refs rail", "]", ""},
-		{"View", "Zoom focused pane", "z", ""},
-		{"View", "Cycle workspace group", "g", "workspace"},
-		{"View", "Show all workspace groups", "0", "workspace"},
-		{"View", "Search focused pane", "/", ""},
-		{"Tools", "Open In…", "o", ""},
-		{"App", "Settings", ",", ""},
-		{"App", "Use system appearance", "", "system"},
-		{"App", "Use light appearance", "", "light"},
-		{"App", "Use dark appearance", "", "dark"},
-		{"App", "Keyboard shortcuts", "?", ""},
-		{"App", "Quit Grove", "q", ""},
-	}...)
+	actions = append(actions,
+		pal("Repo", "Rescan workspaces", "Ctrl+R", ""),
+		pal("View", "Focus Workspaces", "1", ""),
+		pal("View", "Focus Refs", "2", ""),
+		pal("View", "Focus Main Stage", "3", ""),
+		pal("View", "Toggle Workspaces rail", "[", ""),
+		pal("View", "Toggle Refs rail", "]", ""),
+		pal("View", "Zoom focused pane", "z", ""),
+		pal("View", "Cycle workspace group", "g", "workspace"),
+		pal("View", "Show all workspace groups", "0", "workspace"),
+		pal("View", "Search focused pane", "/", ""),
+		pal("Tools", "Open In…", "o", ""),
+		pal("App", "Settings", ",", ""),
+		pal("App", "Use system appearance", "", "system"),
+		pal("App", "Use light appearance", "", "light"),
+		pal("App", "Use dark appearance", "", "dark"),
+		pal("App", "Keyboard shortcuts", "?", ""),
+		pal("App", "Quit Grove", "q", ""),
+	)
+	return append(actions, m.paletteTargets()...)
+}
+
+func (m *app) paletteTargets() []paletteAction {
+	var out []paletteAction
+	for _, repo := range m.repos {
+		if repo.Path == "" {
+			continue
+		}
+		branch := defaultText(repo.Branch, "–")
+		if repo.Detached {
+			branch = "@" + shortSHA(repo.HeadSHA)
+		}
+		detail := branch
+		if repo.Group != "" {
+			detail = repo.Group + " · " + branch
+		}
+		out = append(out, paletteAction{
+			category: "Repo", label: repo.Name, detail: detail, scope: "select-repo", target: repo.Path,
+			kw: "repo repository switch " + repo.Group + " " + branch,
+		})
+		for _, wt := range repo.Worktrees {
+			if wt.IsMain || wt.IsPrunable || wt.Path == "" {
+				continue
+			}
+			wtBranch := defaultText(wt.Branch, "@"+shortSHA(wt.HeadSHA))
+			out = append(out, paletteAction{
+				category: "WT", label: repo.Name + " / " + wtBranch, detail: filepath.Base(wt.Path),
+				scope: "select-worktree", target: repo.Path, subtarget: wt.Path,
+				kw: "worktree wt " + repo.Name + " " + wtBranch + " " + filepath.Base(wt.Path),
+			})
+		}
+	}
+	for _, b := range m.data.branches {
+		if b.IsRemote && strings.HasSuffix(b.FullRef, "/HEAD") {
+			continue
+		}
+		detail := "Jump"
+		if b.IsCurrent {
+			detail = "Current"
+		} else if b.IsRemote {
+			detail = "Remote"
+		}
+		// Omit "checkout" from jump keywords so "checkout <name>" ranks Checkout first.
+		out = append(out, paletteAction{
+			category: "Branch", label: b.Name, detail: detail, scope: "jump-branch", target: b.FullRef, subtarget: b.Name,
+			kw: "branch jump ref " + b.Name,
+		})
+		if !b.IsCurrent && !b.IsRemote {
+			out = append(out, paletteAction{
+				category: "Branch", label: "Checkout " + b.Name, detail: "Switch", scope: "checkout-branch",
+				target: b.FullRef, subtarget: b.Name, kw: "checkout switch branch " + b.Name,
+			})
+		}
+	}
+	return out
 }
 
 func (m *app) diffActions() []paletteAction {
@@ -156,7 +224,7 @@ func (m *app) diffActions() []paletteAction {
 		return nil
 	}
 	var out []paletteAction
-	add := func(label, key string) { out = append(out, paletteAction{"Diff", label, key, "diff"}) }
+	add := func(label, key string) { out = append(out, pal("Diff", label, key, "diff")) }
 	if s.hasSemantic() {
 		add("Toggle semantic key-path view", "t")
 	}
@@ -190,6 +258,10 @@ func (m *app) diffActions() []paletteAction {
 			break
 		}
 		add("Toggle split / unified diff", "V")
+		add("Find in diff", "/")
+		if len(s.visibleHunks) > 0 {
+			add("Copy active hunk code", "y")
+		}
 		add("Toggle ignore whitespace", "w")
 		if st := s.patch.Structure; st != nil && st.Mode == "structural" {
 			add("Toggle hide formatting hunks", "f")
@@ -211,17 +283,31 @@ func (m *app) diffActions() []paletteAction {
 
 func filterActions(actions []paletteAction, query string) []paletteAction {
 	query = strings.ToLower(strings.TrimSpace(query))
-	var exact, fuzzy []paletteAction
+	if query == "" {
+		return actions
+	}
+	var prefix, exact, fuzzy []paletteAction
 	for _, action := range actions {
-		label := strings.ToLower(action.category + " " + action.label)
-		if strings.Contains(label, query) || query == action.key {
+		label := strings.ToLower(action.label)
+		catLabel := strings.ToLower(action.category + " " + action.label)
+		haystack := catLabel
+		if action.detail != "" {
+			haystack += " " + strings.ToLower(action.detail)
+		}
+		if action.kw != "" {
+			haystack += " " + strings.ToLower(action.kw)
+		}
+		switch {
+		case strings.HasPrefix(label, query) || query == action.key:
+			prefix = append(prefix, action)
+		case strings.Contains(haystack, query):
 			exact = append(exact, action)
-		} else if fuzzyMatch(query, label) {
+		case fuzzyMatch(query, catLabel):
 			fuzzy = append(fuzzy, action)
 		}
 	}
 	slices.SortStableFunc(fuzzy, func(a, b paletteAction) int { return len(a.label) - len(b.label) })
-	return append(exact, fuzzy...)
+	return slices.Concat(prefix, exact, fuzzy)
 }
 
 func (m *app) paletteKey(d *dialog, key tea.KeyMsg) tea.Cmd {
@@ -232,6 +318,10 @@ func (m *app) paletteKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 		if d.index < len(actions) {
 			return m.runPaletteAction(actions[d.index])
 		}
+	case k == "ctrl+n" || k == "ctrl+j":
+		d.index, _ = listMove("down", d.index, len(actions), 8)
+	case k == "ctrl+p" || k == "ctrl+k":
+		d.index, _ = listMove("up", d.index, len(actions), 8)
 	case k == "up" || k == "down" || k == "pgup" || k == "pgdown" || k == "home" || k == "end" ||
 		d.query == "" && (k == "j" || k == "k") && !key.Paste:
 		d.index, _ = listMove(k, d.index, len(actions), 8)
@@ -304,6 +394,37 @@ func (m *app) runPaletteAction(action paletteAction) tea.Cmd {
 		return m.newTag("HEAD", m.data.branch)
 	case "batch-report":
 		m.dialog = &dialog{kind: "batch-report"}
+	case "select-repo":
+		if i := slices.IndexFunc(m.repos, func(r model.RepoSummary) bool { return r.Path == action.target }); i >= 0 {
+			repo := &m.repos[i]
+			m.group, m.queries[0], m.dirtyOnly, m.multiOnly = "", "", false, false
+			m.folded[repo.Group] = false
+			m.rebuildRows()
+			if j := slices.IndexFunc(m.rows, func(r repoRow) bool { return r.tree == nil && r.repoPath() == repo.Path }); j >= 0 {
+				m.selected = j
+			}
+			return m.activate(repoRow{group: repo.Group, repo: repo}, true)
+		}
+	case "select-worktree":
+		if i := slices.IndexFunc(m.repos, func(r model.RepoSummary) bool { return r.Path == action.target }); i >= 0 {
+			repo := &m.repos[i]
+			if wtIdx := slices.IndexFunc(repo.Worktrees, func(wt model.WorktreeInfo) bool { return wt.Path == action.subtarget && !wt.IsPrunable }); wtIdx >= 0 {
+				m.group, m.queries[0], m.dirtyOnly, m.multiOnly = "", "", false, false
+				m.folded[repo.Group], m.expanded[repo.Path] = false, true
+				m.rebuildRows()
+				if j := slices.IndexFunc(m.rows, func(r repoRow) bool { return r.tree != nil && r.tree.Path == action.subtarget }); j >= 0 {
+					m.selected = j
+				}
+				return m.activate(repoRow{group: repo.Group, repo: repo, tree: &repo.Worktrees[wtIdx]}, true)
+			}
+		}
+	case "jump-branch":
+		return m.resolveRef(refRow{kind: "branch", ref: action.target, name: action.subtarget}, false)
+	case "checkout-branch":
+		if i := slices.IndexFunc(m.data.branches, func(b model.BranchInfo) bool { return b.FullRef == action.target }); i >= 0 {
+			b := m.data.branches[i]
+			return m.checkoutBranch(refRow{kind: "branch", ref: b.FullRef, name: b.Name, branch: b})
+		}
 	case "system", "light", "dark":
 		return m.setAppearance(action.scope)
 	default:
@@ -313,7 +434,12 @@ func (m *app) runPaletteAction(action paletteAction) tea.Cmd {
 }
 
 func (m *app) paletteWindow(d *dialog, count int) (start, end int) {
-	capacity := max(0, min(18, m.height-4)-5)
+	maxH := min(18, m.height-4)
+	chrome := 3
+	if maxH >= 5 {
+		chrome = 4
+	}
+	capacity := max(0, maxH-chrome-2)
 	start = visibleStart(d.index, count, capacity)
 	return start, min(count, start+capacity)
 }
@@ -327,13 +453,19 @@ func (m *app) paletteContent(d *dialog, w int) (string, string, []string, int, s
 		s.ModalRule.Render(strings.Repeat("─", w))}
 	start, end := m.paletteWindow(d, len(actions))
 	lines = append(lines, choiceRows(actions[start:end], d.index-start, w, s, func(rs Styles, action paletteAction) string {
-		return alignStyled(rs.Muted.Render(fit(action.category, 7))+rs.RepoRow.Render(action.label),
-			rs.KeyHintKey.Render(action.key), w-2, rs.RowSpace)
+		left := rs.Muted.Render(fit(action.category, 7)) + rs.RepoRow.Render(terminalText(action.label))
+		right := ""
+		if action.key != "" {
+			right = rs.KeyHintKey.Render(action.key)
+		} else if action.detail != "" {
+			right = rs.Muted.Render(terminalText(action.detail))
+		}
+		return alignStyled(left, right, w-2, rs.RowSpace)
 	})...)
 	if len(actions) == 0 {
-		lines = append(lines, s.Muted.Render("No matching actions."))
+		lines = append(lines, s.Muted.Render("No matching commands or targets."))
 	}
-	return "◆ Command Palette", "", lines, d.index - start + 2, "↑/↓ select · Enter run · Esc close"
+	return "◆ Command Palette", "", lines, d.index - start + 2, "↑/↓ ^N/^P select · Enter run · Esc close"
 }
 
 type openInItem struct {

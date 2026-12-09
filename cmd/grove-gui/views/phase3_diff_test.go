@@ -461,3 +461,204 @@ func TestPhase3UnifiedHeadersLayoutAndNoJump(t *testing.T) {
 		})
 	}
 }
+
+func TestDiffHeaderContextControlsAndClickableGap(t *testing.T) {
+	lines := make([]string, 30)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("line %02d", i+1)
+	}
+	diff := &model.FileDiff{
+		Path:     "pkg/worker.go",
+		Status:   "M",
+		OldLines: lines,
+		NewLines: append([]string(nil), lines...),
+		Hunks: []model.DiffHunk{{
+			Header:   "@@ -12,7 +12,7 @@ func work()",
+			OldStart: 12, OldCount: 7, NewStart: 12, NewCount: 7,
+			Lines: []model.DiffLine{
+				{Kind: model.DiffContext, OldLine: 12, NewLine: 12, Text: "line 12"},
+				{Kind: model.DiffContext, OldLine: 13, NewLine: 13, Text: "line 13"},
+				{Kind: model.DiffContext, OldLine: 14, NewLine: 14, Text: "line 14"},
+				{Kind: model.DiffDeletion, OldLine: 15, Text: "line 15"},
+				{Kind: model.DiffAddition, NewLine: 15, Text: "line 15 edited"},
+				{Kind: model.DiffContext, OldLine: 16, NewLine: 16, Text: "line 16"},
+				{Kind: model.DiffContext, OldLine: 17, NewLine: 17, Text: "line 17"},
+				{Kind: model.DiffContext, OldLine: 18, NewLine: 18, Text: "line 18"},
+			},
+		}},
+	}
+	diff.NewLines[14] = "line 15 edited"
+
+	vm := sampleViewModel()
+	vm.DiffRevision = 1
+	vm.CurrentDiff = diff
+	state := ui.NewSignal(&vm)
+	tester := ui.NewTester(func() {
+		ui.Themed(theme.Dark().UITheme()).Children(func() {
+			liveDiffView(state.Get, theme.Dark, Actions{StageHunk: func(model.DiffHunk, bool) {}})
+		})
+	}, 740, 560)
+
+	// Inline +20 / Expand all buttons are replaced by clickable gap rows + top-right context icons.
+	if tester.HasText("+20") || tester.HasText("Expand all") {
+		t.Fatal("legacy inline +20 / Expand all buttons should not render")
+	}
+	if !tester.HasExactText("⋮ 11 unchanged lines") || !tester.HasExactText("⋮ 12 unchanged lines") {
+		t.Fatalf("expected top/bottom gap rows, texts=%v", tester.Texts())
+	}
+
+	// Fewer context: 3 -> 1 -> 0 hides hunk context lines and absorbs them into gaps.
+	v6Click(t, tester, "Show fewer context lines")
+	if tester.HasText("line 12") || tester.HasText("line 13") || !tester.HasText("line 14") || !tester.HasText("line 16") {
+		t.Fatalf("context=1 should keep only 1 line around change, texts=%v", tester.Texts())
+	}
+	if !tester.HasExactText("⋮ 13 unchanged lines") {
+		t.Fatalf("context=1 top gap should grow to 13, texts=%v", tester.Texts())
+	}
+	v6Click(t, tester, "Show fewer context lines")
+	if tester.HasText("line 14") || tester.HasText("line 16") || !tester.HasText("line 15 edited") {
+		t.Fatalf("context=0 should hide all context lines, texts=%v", tester.Texts())
+	}
+	if btn, ok := tester.AccessByRole(ui.RoleButton, "Show fewer context lines"); !ok || !btn.Disabled {
+		t.Fatalf("Show fewer context lines at 0 = %+v (ok=%v), want disabled", btn, ok)
+	}
+
+	// More context: 0 -> 1 -> 3 -> 6 reveals additional unchanged lines around the hunk.
+	for range 3 {
+		v6Click(t, tester, "Show more context lines")
+	}
+	if !tester.HasText("line 09") || !tester.HasText("line 21") || !tester.HasExactText("⋮ 8 unchanged lines") {
+		t.Fatalf("context=6 did not expand 3 extra lines above/below hunk, texts=%v", tester.Texts())
+	}
+
+	// Clicking a small gap row (<= 20 lines) expands that gap in place.
+	v6Click(t, tester, "⋮ 8 unchanged lines")
+	if tester.HasExactText("⋮ 8 unchanged lines") || !tester.HasText("line 01") {
+		t.Fatalf("clicking gap row did not expand remaining 8 lines, texts=%v", tester.Texts())
+	}
+
+	// Show entire file expands all remaining gaps and keeps Stage Hunk intact.
+	v6Click(t, tester, "Show entire file")
+	if tester.HasText("unchanged lines") || !tester.HasText("line 30") || !tester.HasText("Stage Hunk") {
+		t.Fatalf("Show entire file did not render full file with hunk actions, texts=%v", tester.Texts())
+	}
+	if btn, ok := tester.AccessByRole(ui.RoleButton, "Show entire file"); !ok || !btn.Selected {
+		t.Fatalf("Show entire file button = %+v (ok=%v), want selected", btn, ok)
+	}
+	if btn, ok := tester.AccessByRole(ui.RoleButton, "Show more context lines"); !ok || !btn.Disabled {
+		t.Fatalf("Show more context lines during full file = %+v (ok=%v), want disabled", btn, ok)
+	}
+
+	// Toggling Show entire file off restores collapsed gaps cleanly.
+	v6Click(t, tester, "Show entire file")
+	if !tester.HasExactText("⋮ 8 unchanged lines") || !tester.HasExactText("⋮ 9 unchanged lines") {
+		t.Fatalf("turning off Show entire file did not restore gaps, texts=%v", tester.Texts())
+	}
+}
+
+func TestDiffShowInvisiblesAndLosslessCopy(t *testing.T) {
+	rawLine1 := "\talpha · beta"
+	rawLine2 := "  gamma"
+	diff := &model.FileDiff{
+		Path:   "pkg/ws.go",
+		Status: "M",
+		Hunks: []model.DiffHunk{{
+			Header:   "@@ -1,2 +1,2 @@",
+			OldStart: 1, OldCount: 2, NewStart: 1, NewCount: 2,
+			Lines: []model.DiffLine{
+				{Kind: model.DiffContext, OldLine: 1, NewLine: 1, Text: rawLine1, Tokens: []model.HighlightToken{
+					{Text: "\t"}, {Text: "alpha", Type: "name"}, {Text: " · "}, {Text: "beta", Type: "name"},
+				}},
+				{Kind: model.DiffAddition, NewLine: 2, Text: rawLine2},
+			},
+		}},
+	}
+
+	for _, split := range []bool{false, true} {
+		name := "unified"
+		if split {
+			name = "side-by-side"
+		}
+		t.Run(name, func(t *testing.T) {
+			vm := sampleViewModel()
+			vm.SideBySide = split
+			vm.ShowInvisibles = true
+			vm.CurrentDiff = diff
+			tester := ui.NewTester(func() {
+				ui.Themed(theme.Dark().UITheme()).Children(func() { DiffView(theme.Dark(), vm, Actions{}) })
+			}, 740, 320)
+
+			shown1 := "→   alpha··beta¶"
+			shown2 := "··gamma¶"
+			// Check rendered markers: tab -> "→   ", space -> "·", literal "·" preserved, EOL -> "¶".
+			if !tester.HasText("→   alpha···beta¶") || !tester.HasText(shown2) {
+				t.Fatalf("expected invisible markers (%q / %q), texts=%v", shown1, shown2, tester.Texts())
+			}
+			r1, ok1 := tester.Find("→   alpha···beta¶")
+			r2, ok2 := tester.Find(shown2)
+			if !ok1 || !ok2 {
+				t.Fatalf("invisible lines missing: ok1=%v ok2=%v", ok1, ok2)
+			}
+			// Drag-copy must restore exact raw code (tabs, spaces, literal middle dot, no ¶).
+			tester.Drag(ui.Point{X: r2.X + 1, Y: r2.Center().Y}, ui.Point{X: r2.X + r2.W - 1, Y: r2.Center().Y})
+			tester.SetClipboard("")
+			tester.Key(ui.Cmd, ui.KeyC)
+			if got := tester.Clipboard(); got != rawLine2 {
+				t.Fatalf("copied line2 = %q, want %q", got, rawLine2)
+			}
+			if !split {
+				tester.Drag(ui.Point{X: r1.X + 1, Y: r1.Center().Y}, ui.Point{X: r2.X + r2.W - 1, Y: r2.Center().Y})
+				tester.SetClipboard("")
+				tester.Key(ui.Cmd, ui.KeyC)
+				if got, want := tester.Clipboard(), rawLine1+"\n"+rawLine2; got != want {
+					t.Fatalf("copied multi-line = %q, want %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestDiffWordWrapExpandsRowHeight(t *testing.T) {
+	longText := strings.Repeat("wordwrap_token ", 24)
+	diff := &model.FileDiff{
+		Path:   "pkg/wrap.go",
+		Status: "M",
+		Hunks: []model.DiffHunk{{
+			Header:   "@@ -1,1 +1,1 @@",
+			OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+			Lines: []model.DiffLine{
+				{Kind: model.DiffDeletion, OldLine: 1, Text: "short"},
+				{Kind: model.DiffAddition, NewLine: 1, Text: longText},
+			},
+		}},
+	}
+	p := theme.Dark()
+	for _, split := range []bool{false, true} {
+		name := "unified"
+		if split {
+			name = "side-by-side"
+		}
+		t.Run(name, func(t *testing.T) {
+			noWrapVM := sampleViewModel()
+			noWrapVM.SideBySide, noWrapVM.WordWrap = split, false
+			noWrapVM.CurrentDiff = diff
+			noWrapTester := ui.NewTester(func() {
+				ui.Themed(p.UITheme()).Children(func() { DiffView(p, noWrapVM, Actions{}) })
+			}, 420, 320)
+			rOff, okOff := noWrapTester.Find(longText)
+			if !okOff || rOff.H > p.DiffLineHeight+1 {
+				t.Fatalf("no-wrap bounds = %+v (ok=%v), want single line height %.0f", rOff, okOff, p.DiffLineHeight)
+			}
+
+			wrapVM := noWrapVM
+			wrapVM.WordWrap = true
+			wrapTester := ui.NewTester(func() {
+				ui.Themed(p.UITheme()).Children(func() { DiffView(p, wrapVM, Actions{}) })
+			}, 420, 320)
+			rOn, okOn := wrapTester.Find(longText)
+			if !okOn || rOn.H < p.DiffLineHeight*2 {
+				t.Fatalf("word-wrap bounds = %+v (ok=%v), want wrapped height >= %.0f", rOn, okOn, p.DiffLineHeight*2)
+			}
+		})
+	}
+}

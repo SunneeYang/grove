@@ -167,6 +167,16 @@ func TestStashFileDiffUsesCommitDiffLimitsAndHighlights(t *testing.T) {
 	if err != nil || forced.TooLarge || forced.FileBytes != patch.FileBytes || !strings.Contains(forced.Raw, "+large content") {
 		t.Fatalf("force load = %d bytes, too large %v, %v", forced.FileBytes, forced.TooLarge, err)
 	}
+	var previews []string
+	previewDiff, err := svc.GetFileDiff(ctx, f.repo, ref, "nested\tname\n.txt", diff.DiffOptions{
+		Highlight: true,
+		PublishPreview: func(d model.FileDiff) {
+			previews = append(previews, d.Status)
+		},
+	})
+	if err != nil || previewDiff.Status != "A" || len(previews) > 1 {
+		t.Fatalf("untracked preview diff = %+v, previews = %v, err = %v", previewDiff, previews, err)
+	}
 }
 
 func TestStashSaveUsesLiteralPaths(t *testing.T) {
