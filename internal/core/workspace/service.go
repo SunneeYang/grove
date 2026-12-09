@@ -255,20 +255,45 @@ func (s *Service) scan(ctx context.Context, loc RepoLocation) (repo model.RepoSu
 			repo.HealthStatus, repo.LastError = model.HealthError, err.Error()
 		}
 	}()
-	status, err := s.status(ctx, loc.Path)
-	if err != nil {
+	var status gitexec.Status
+	var worktrees []model.WorktreeInfo
+	group, gctx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		var statusErr error
+		status, statusErr = s.status(gctx, loc.Path)
+		return statusErr
+	})
+	group.Go(func() error {
+		var wtErr error
+		worktrees, wtErr = s.wt.ListWithoutRepoStatus(gctx, loc.Path)
+		return wtErr
+	})
+	if err = group.Wait(); err != nil {
 		return repo, err
 	}
 	repo.Branch, repo.Detached, repo.HeadSHA = status.Branch, status.Detached, status.HeadSHA
 	repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount = status.StagedCount, status.UnstagedCount, status.UntrackedCount
 	repo.Ahead, repo.Behind = status.Ahead, status.Behind
-	repo.Worktrees, err = s.wt.ListWithStatus(ctx, loc.Path, status)
-	for _, info := range repo.Worktrees {
-		if !info.IsPrunable {
+	mainDirty := status.StagedCount+status.UnstagedCount+status.UntrackedCount > 0
+	for i := range worktrees {
+		if mainDirty && !worktrees[i].IsPrunable && sameRepoPath(worktrees[i].Path, loc.Path) {
+			worktrees[i].IsDirty = true
+		}
+		if !worktrees[i].IsPrunable {
 			repo.WorktreeCount++
 		}
 	}
-	return repo, err
+	repo.Worktrees = worktrees
+	return repo, nil
+}
+
+func sameRepoPath(a, b string) bool {
+	if a == b {
+		return true
+	}
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
 func (s *Service) status(ctx context.Context, path string) (gitexec.Status, error) {

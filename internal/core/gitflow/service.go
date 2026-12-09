@@ -5,10 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+
+	"golang.org/x/sync/errgroup"
 
 	"grove/internal/core/branch"
 	"grove/internal/core/eventbus"
@@ -28,11 +31,33 @@ type Service struct {
 	runner   *gitexec.Runner
 	bus      *eventbus.Bus
 	branches *branch.Service
-	mu       sync.Mutex
+
+	mu    sync.Mutex
+	locks map[string]*sync.RWMutex
 }
 
 func NewService(runner *gitexec.Runner, bus *eventbus.Bus) *Service {
-	return &Service{runner: runner, bus: bus, branches: branch.NewService(runner, nil)}
+	return &Service{
+		runner:   runner,
+		bus:      bus,
+		branches: branch.NewService(runner, nil),
+		locks:    make(map[string]*sync.RWMutex),
+	}
+}
+
+func (s *Service) repoLock(repoPath string) *sync.RWMutex {
+	key := filepath.Clean(repoPath)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.locks == nil {
+		s.locks = make(map[string]*sync.RWMutex)
+	}
+	lock := s.locks[key]
+	if lock == nil {
+		lock = &sync.RWMutex{}
+		s.locks[key] = lock
+	}
+	return lock
 }
 
 type configField struct {
@@ -52,15 +77,31 @@ func configFields(cfg *model.GitFlowConfig) []configField {
 }
 
 func (s *Service) Detect(ctx context.Context, repoPath string) (model.GitFlowConfig, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	lock := s.repoLock(repoPath)
+	lock.RLock()
+	defer lock.RUnlock()
 	return s.detect(ctx, repoPath)
 }
 
 func (s *Service) detect(ctx context.Context, repoPath string) (model.GitFlowConfig, error) {
 	cfg := model.GitFlowConfig{}
-	raw, err := s.runner.Run(ctx, repoPath, "config", "--local", "--null", "--get-regexp", `^gitflow\.`)
-	if err != nil && !hasExitCode(err, 1) {
+	var raw string
+	var hasMaster bool
+	group, gctx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		out, err := s.runner.Run(gctx, repoPath, "config", "--local", "--null", "--get-regexp", `^gitflow\.`)
+		if err != nil && !hasExitCode(err, 1) {
+			return err
+		}
+		raw = out
+		return nil
+	})
+	group.Go(func() error {
+		var err error
+		hasMaster, err = s.refExists(gctx, repoPath, "refs/heads/master")
+		return err
+	})
+	if err := group.Wait(); err != nil {
 		return cfg, err
 	}
 	values := make(map[string]string)
@@ -73,13 +114,10 @@ func (s *Service) detect(ctx context.Context, repoPath string) (model.GitFlowCon
 	}
 	cfg.Initialized = cfg.ProductionBranch != "" && cfg.DevelopBranch != ""
 	if cfg.ProductionBranch == "" {
-		cfg.ProductionBranch = "main"
-		master, err := s.refExists(ctx, repoPath, "refs/heads/master")
-		if err != nil {
-			return cfg, err
-		}
-		if master {
+		if hasMaster {
 			cfg.ProductionBranch = "master"
+		} else {
+			cfg.ProductionBranch = "main"
 		}
 	}
 	if cfg.DevelopBranch == "" {
@@ -111,8 +149,9 @@ func (s *Service) MatchBranch(cfg model.GitFlowConfig, branchName string) (model
 }
 
 func (s *Service) Init(ctx context.Context, repoPath string, cfg model.GitFlowConfig) (err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	lock := s.repoLock(repoPath)
+	lock.Lock()
+	defer lock.Unlock()
 	defer func() { s.publish(repoPath, err) }()
 
 	if cfg.ProductionBranch == cfg.DevelopBranch {
@@ -161,8 +200,9 @@ func (s *Service) Init(ctx context.Context, repoPath string, cfg model.GitFlowCo
 }
 
 func (s *Service) Start(ctx context.Context, repoPath string, kind model.GitFlowKind, name string) (result model.BranchOpResult, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	lock := s.repoLock(repoPath)
+	lock.Lock()
+	defer lock.Unlock()
 	defer func() { s.publish(repoPath, err) }()
 
 	result = model.BranchOpResult{Operation: "git-flow-start", Target: name}
@@ -180,8 +220,9 @@ func (s *Service) Start(ctx context.Context, repoPath string, kind model.GitFlow
 }
 
 func (s *Service) Finish(ctx context.Context, repoPath string, kind model.GitFlowKind, name string, opts FinishOptions) (result model.BranchOpResult, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	lock := s.repoLock(repoPath)
+	lock.Lock()
+	defer lock.Unlock()
 	defer func() { s.publish(repoPath, err) }()
 
 	result = model.BranchOpResult{Operation: "git-flow-finish", Target: name}
@@ -194,14 +235,14 @@ func (s *Service) Finish(ctx context.Context, repoPath string, kind model.GitFlo
 		return result, err
 	}
 	result.Target = full
-	status, err := s.runner.Run(ctx, repoPath, "status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+	status, err := s.runner.RunBytes(ctx, repoPath, "--no-optional-locks", "status", "--porcelain", "--no-renames", "-z", "--untracked-files=normal", "--ignore-submodules=none")
 	if err != nil {
 		return result, err
 	}
-	if status != "" {
+	if len(status) > 0 {
 		return result, ErrDirtyWorkingTree
 	}
-	state, err := s.branches.OperationState(ctx, repoPath)
+	state, err := s.branches.InProgressOperation(ctx, repoPath)
 	if err != nil {
 		return result, err
 	}
@@ -214,16 +255,28 @@ func (s *Service) Finish(ctx context.Context, repoPath string, kind model.GitFlo
 	if toProduction {
 		targets = []string{cfg.ProductionBranch, cfg.DevelopBranch}
 	}
-	for _, name := range append([]string{full}, targets...) {
-		if err := s.validateRef(ctx, repoPath, "refs/heads/", name); err != nil {
+	for _, target := range targets {
+		if err := s.validateRef(ctx, repoPath, "refs/heads/", target); err != nil {
 			return result, err
 		}
-		exists, err := s.refExists(ctx, repoPath, "refs/heads/"+name)
-		if err != nil {
-			return result, err
-		}
-		if !exists {
-			return result, fmt.Errorf("local branch %q does not exist", name)
+	}
+	required := append([]string{full}, targets...)
+	args := make([]string, 0, 2+len(required))
+	args = append(args, "for-each-ref", "--format=%(refname)")
+	for _, branchName := range required {
+		args = append(args, "refs/heads/"+branchName)
+	}
+	existingLines, err := s.runner.RunLines(ctx, repoPath, args...)
+	if err != nil {
+		return result, err
+	}
+	existing := make(map[string]bool, len(existingLines))
+	for _, ref := range existingLines {
+		existing[ref] = true
+	}
+	for _, branchName := range required {
+		if !existing["refs/heads/"+branchName] {
+			return result, fmt.Errorf("local branch %q does not exist", branchName)
 		}
 	}
 

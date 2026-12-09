@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"grove/internal/config"
 	"grove/internal/core/diff"
 	"grove/internal/core/gitexec"
@@ -130,12 +132,22 @@ func (s *Service) GetFiles(ctx context.Context, repoPath, stashRef string) ([]mo
 	if err != nil {
 		return nil, err
 	}
-	files, err := s.diffs.GetCommitFiles(ctx, repoPath, commits[0])
-	if err != nil || len(commits) == 1 {
-		return files, err
+	if len(commits) == 1 {
+		return s.diffs.GetCommitFiles(ctx, repoPath, commits[0])
 	}
-	untracked, err := s.diffs.GetCommitFiles(ctx, repoPath, commits[1])
-	if err != nil {
+	var files, untracked []model.FileChange
+	group, gctx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		var err error
+		files, err = s.diffs.GetCommitFiles(gctx, repoPath, commits[0])
+		return err
+	})
+	group.Go(func() error {
+		var err error
+		untracked, err = s.diffs.GetCommitFiles(gctx, repoPath, commits[1])
+		return err
+	})
+	if err := group.Wait(); err != nil {
 		return nil, err
 	}
 	tracked := make(map[string]bool, len(files))

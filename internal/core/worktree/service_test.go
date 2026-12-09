@@ -209,3 +209,63 @@ func writeTestFile(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 }
+
+func TestListConcurrentBatchMergeAndSafeRemoveSingleTarget(t *testing.T) {
+	ctx, _, svc, git, repo := newTestRepo(t, "main")
+	baseSHA := git(repo, "rev-parse", "HEAD")
+
+	// Advance main so baseSHA is an ancestor of main (merged), while unmerged branches diverge.
+	git(repo, "commit", "--allow-empty", "-m", "advance main")
+
+	mergedBranchPath := filepath.Join(filepath.Dir(repo), "wt-merged")
+	git(repo, "worktree", "add", "-b", "merged-branch", "--", mergedBranchPath, baseSHA)
+
+	unmergedBranchPath := filepath.Join(filepath.Dir(repo), "wt-unmerged")
+	git(repo, "worktree", "add", "-b", "unmerged-branch", "--", unmergedBranchPath, baseSHA)
+	git(unmergedBranchPath, "commit", "--allow-empty", "-m", "diverged")
+	unmergedSHA := git(unmergedBranchPath, "rev-parse", "HEAD")
+
+	detachedMerged1 := filepath.Join(filepath.Dir(repo), "wt-det-merged-1")
+	detachedMerged2 := filepath.Join(filepath.Dir(repo), "wt-det-merged-2")
+	detachedUnmerged := filepath.Join(filepath.Dir(repo), "wt-det-unmerged")
+	git(repo, "worktree", "add", "--detach", "--", detachedMerged1, baseSHA)
+	git(repo, "worktree", "add", "--detach", "--", detachedMerged2, baseSHA)
+	git(repo, "worktree", "add", "--detach", "--", detachedUnmerged, unmergedSHA)
+	writeTestFile(t, filepath.Join(detachedUnmerged, "dirty.txt"))
+
+	list, err := svc.List(ctx, repo)
+	if err != nil || len(list) != 6 {
+		t.Fatalf("List = %+v, err = %v", list, err)
+	}
+	byPath := make(map[string]model.WorktreeInfo, len(list))
+	for _, info := range list {
+		byPath[info.Path] = info
+	}
+	if !byPath[repo].IsMerged || byPath[repo].IsDirty {
+		t.Fatalf("main worktree = %+v", byPath[repo])
+	}
+	if !byPath[mergedBranchPath].IsMerged || byPath[mergedBranchPath].IsDirty {
+		t.Fatalf("merged branch worktree = %+v", byPath[mergedBranchPath])
+	}
+	if byPath[unmergedBranchPath].IsMerged || byPath[unmergedBranchPath].IsDirty {
+		t.Fatalf("unmerged branch worktree = %+v", byPath[unmergedBranchPath])
+	}
+	if !byPath[detachedMerged1].IsMerged || !byPath[detachedMerged2].IsMerged {
+		t.Fatalf("detached merged worktrees = %+v, %+v", byPath[detachedMerged1], byPath[detachedMerged2])
+	}
+	if byPath[detachedUnmerged].IsMerged || !byPath[detachedUnmerged].IsDirty {
+		t.Fatalf("detached unmerged dirty worktree = %+v", byPath[detachedUnmerged])
+	}
+
+	// Corrupt a sibling worktree's .git file so any git status inside it fails;
+	// SafeRemove on mergedBranchPath must still succeed without inspecting siblings.
+	if err := os.WriteFile(filepath.Join(detachedUnmerged, ".git"), []byte("gitdir: /nonexistent-worktree-meta\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SafeRemove(ctx, repo, mergedBranchPath, RemoveOptions{DeleteBranch: true, DeleteOnlyIfMerged: true}); err != nil {
+		t.Fatalf("SafeRemove failed due to sibling worktree: %v", err)
+	}
+	if got := git(repo, "branch", "--list", "merged-branch"); got != "" {
+		t.Fatalf("merged branch was not deleted: %q", got)
+	}
+}

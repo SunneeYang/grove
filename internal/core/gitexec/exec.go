@@ -4,15 +4,48 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 var fallbackPath = []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"}
+
+type pathCache struct {
+	rawPATH    string
+	searchPath string
+	gitPath    string
+	gitErr     error
+	lfsPath    string
+	lfsErr     error
+}
+
+var cachedPaths atomic.Pointer[pathCache]
+
+func resolvedPaths() *pathCache {
+	raw := os.Getenv("PATH")
+	if cached := cachedPaths.Load(); cached != nil && cached.rawPATH == raw {
+		return cached
+	}
+	searchPath := augmentedPath(raw)
+	gitPath, gitErr := lookPath("git", searchPath)
+	lfsPath, lfsErr := lookPath("git-lfs", searchPath)
+	cached := &pathCache{
+		rawPATH:    raw,
+		searchPath: searchPath,
+		gitPath:    gitPath,
+		gitErr:     gitErr,
+		lfsPath:    lfsPath,
+		lfsErr:     lfsErr,
+	}
+	cachedPaths.Store(cached)
+	return cached
+}
 
 type GitError struct {
 	Cmd      []string
@@ -60,7 +93,13 @@ func (r *Runner) Run(ctx context.Context, dir string, args ...string) (string, e
 }
 
 func (r *Runner) RunBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	return r.run(ctx, dir, "git", nil, 0, args)
+	return r.run(ctx, dir, "git", nil, 0, nil, args)
+}
+
+// RunTo streams Git stdout directly into dst.
+func (r *Runner) RunTo(ctx context.Context, dir string, dst io.Writer, args ...string) error {
+	_, err := r.run(ctx, dir, "git", nil, 0, dst, args)
+	return err
 }
 
 // RunBytesLimited fails if Git writes more than maxBytes to stdout.
@@ -68,7 +107,7 @@ func (r *Runner) RunBytesLimited(ctx context.Context, dir string, maxBytes int64
 	if maxBytes <= 0 {
 		return nil, fmt.Errorf("invalid Git output limit %d", maxBytes)
 	}
-	return r.run(ctx, dir, "git", nil, maxBytes, args)
+	return r.run(ctx, dir, "git", nil, maxBytes, nil, args)
 }
 
 type boundedOutput struct {
@@ -84,7 +123,7 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 }
 
 func (r *Runner) RunWithStdin(ctx context.Context, dir string, stdin []byte, args ...string) (string, error) {
-	output, err := r.run(ctx, dir, "git", stdin, 0, args)
+	output, err := r.run(ctx, dir, "git", stdin, 0, nil, args)
 	return string(output), err
 }
 
@@ -97,16 +136,19 @@ func (r *Runner) RunLines(ctx context.Context, dir string, args ...string) ([]st
 }
 
 func (r *Runner) RunLFS(ctx context.Context, dir string, args ...string) (string, error) {
-	output, err := r.run(ctx, dir, "git-lfs", nil, 0, args)
+	output, err := r.RunLFSBytes(ctx, dir, args...)
 	return string(output), err
 }
 
-func (r *Runner) HasLFS() bool {
-	_, err := lookPath("git-lfs", augmentedPath(os.Getenv("PATH")))
-	return err == nil
+func (r *Runner) RunLFSBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	return r.run(ctx, dir, "git-lfs", nil, 0, nil, args)
 }
 
-func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, maxBytes int64, args []string) ([]byte, error) {
+func (r *Runner) HasLFS() bool {
+	return resolvedPaths().lfsErr == nil
+}
+
+func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, maxBytes int64, dst io.Writer, args []string) ([]byte, error) {
 	select {
 	case r.slots <- struct{}{}:
 		defer func() { <-r.slots }()
@@ -114,17 +156,38 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 		return nil, ctx.Err()
 	}
 
-	searchPath := augmentedPath(os.Getenv("PATH"))
-	path, err := lookPath(executable, searchPath)
+	paths := resolvedPaths()
+	var path string
+	var err error
+	switch executable {
+	case "git":
+		path, err = paths.gitPath, paths.gitErr
+	case "git-lfs":
+		path, err = paths.lfsPath, paths.lfsErr
+	default:
+		path, err = lookPath(executable, paths.searchPath)
+	}
 	if err != nil {
 		return nil, &GitError{Cmd: append([]string{executable}, args...), Dir: dir, ExitCode: -1, cause: err}
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = dir
-	cmd.Env = append(cmd.Environ(), "PATH="+searchPath)
-	if dir != "" {
-		cmd.Env = slices.DeleteFunc(cmd.Env, isLocalGitEnv)
+	env := cmd.Environ()
+	replaced := false
+	for i, entry := range env {
+		if strings.HasPrefix(entry, "PATH=") {
+			env[i] = "PATH=" + paths.searchPath
+			replaced = true
+			break
+		}
 	}
+	if !replaced {
+		env = append(env, "PATH="+paths.searchPath)
+	}
+	if dir != "" {
+		env = slices.DeleteFunc(env, isLocalGitEnv)
+	}
+	cmd.Env = env
 	// Git subprocesses can keep the output pipes open after the parent exits.
 	cmd.WaitDelay = time.Second
 	if len(stdin) > 0 {
@@ -133,9 +196,13 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	var output []byte
-	if maxBytes == 0 {
+	switch {
+	case dst != nil:
+		cmd.Stdout = dst
+		err = cmd.Run()
+	case maxBytes == 0:
 		output, err = cmd.Output()
-	} else {
+	default:
 		stdout := &boundedOutput{limit: maxBytes}
 		cmd.Stdout = stdout
 		err = cmd.Run()

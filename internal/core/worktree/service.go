@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/sync/errgroup"
+
 	"grove/internal/config"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
@@ -39,34 +41,56 @@ func NewService(runner *gitexec.Runner, cfg *config.Config) *Service {
 }
 
 func (s *Service) List(ctx context.Context, repoPath string) ([]model.WorktreeInfo, error) {
-	return s.list(ctx, repoPath, nil)
+	return s.list(ctx, repoPath, nil, false)
 }
 
 // ListWithStatus reuses a caller's porcelain v2 status for the worktree at repoPath.
 func (s *Service) ListWithStatus(ctx context.Context, repoPath string, status gitexec.Status) ([]model.WorktreeInfo, error) {
-	return s.list(ctx, repoPath, &status)
+	return s.list(ctx, repoPath, &status, false)
 }
 
-func (s *Service) list(ctx context.Context, repoPath string, status *gitexec.Status) ([]model.WorktreeInfo, error) {
+// ListWithoutRepoStatus omits the dirty check for the worktree at repoPath so callers
+// can run main repository status concurrently and apply IsDirty once both finish.
+func (s *Service) ListWithoutRepoStatus(ctx context.Context, repoPath string) ([]model.WorktreeInfo, error) {
+	return s.list(ctx, repoPath, nil, true)
+}
+
+func (s *Service) list(ctx context.Context, repoPath string, status *gitexec.Status, skipRepoStatus bool) ([]model.WorktreeInfo, error) {
 	if repoPath == "" {
 		return nil, errors.New("repository path is empty")
 	}
-	output, err := s.runner.Run(ctx, repoPath, "worktree", "list", "--porcelain", "-z")
-	if err != nil {
-		return nil, err
-	}
-	_, baseSHA, err := s.defaultBranch(ctx, repoPath)
-	if err != nil {
+	var output, baseSHA string
+	metaGroup, metaCtx := errgroup.WithContext(ctx)
+	metaGroup.Go(func() error {
+		var err error
+		output, err = s.runner.Run(metaCtx, repoPath, "worktree", "list", "--porcelain", "-z")
+		return err
+	})
+	metaGroup.Go(func() error {
+		var err error
+		_, baseSHA, err = s.defaultBranch(metaCtx, repoPath)
+		return err
+	})
+	if err := metaGroup.Wait(); err != nil {
 		return nil, err
 	}
 
 	var worktrees []model.WorktreeInfo
+	var dirtyIndices []int
+	var branchIndices []int
+	var branchRefs []string
+	branchRefSeen := make(map[string]bool)
+	var detachedIndices []int
+	var detachedSHAs []string
+	detachedSHAIndex := make(map[string]int)
+
 	for entry := range strings.SplitSeq(output, "\x00\x00") {
 		if entry == "" {
 			continue
 		}
 		info, bare := parseEntry(entry)
-		info.IsMain = len(worktrees) == 0
+		idx := len(worktrees)
+		info.IsMain = idx == 0
 		if !bare && !info.IsPrunable {
 			dir, err := os.Stat(info.Path)
 			switch {
@@ -74,22 +98,90 @@ func (s *Service) list(ctx context.Context, repoPath string, status *gitexec.Sta
 			case err != nil:
 				return worktrees, err
 			case dir.IsDir():
-				current := status
-				if current == nil || !samePath(info.Path, repoPath) {
-					value, err := s.status(ctx, info.Path)
-					if err != nil {
-						return worktrees, err
+				if samePath(info.Path, repoPath) {
+					if !skipRepoStatus {
+						if status != nil {
+							info.IsDirty = status.StagedCount+status.UnstagedCount+status.UntrackedCount > 0
+						} else {
+							dirtyIndices = append(dirtyIndices, idx)
+						}
 					}
-					current = &value
+				} else {
+					dirtyIndices = append(dirtyIndices, idx)
 				}
-				info.IsDirty = current.StagedCount+current.UnstagedCount+current.UntrackedCount > 0
 			}
 		}
-		info.IsMerged, err = s.isMerged(ctx, repoPath, info.HeadSHA, baseSHA)
-		if err != nil {
-			return worktrees, err
+		if baseSHA != "" && info.HeadSHA != "" {
+			if info.HeadSHA == baseSHA {
+				info.IsMerged = true
+			} else if info.Branch != "" && !strings.ContainsAny(info.Branch, "*?[") {
+				branchIndices = append(branchIndices, idx)
+				ref := "refs/heads/" + info.Branch
+				if !branchRefSeen[ref] {
+					branchRefSeen[ref] = true
+					branchRefs = append(branchRefs, ref)
+				}
+			} else {
+				detachedIndices = append(detachedIndices, idx)
+				if _, ok := detachedSHAIndex[info.HeadSHA]; !ok {
+					detachedSHAIndex[info.HeadSHA] = len(detachedSHAs)
+					detachedSHAs = append(detachedSHAs, info.HeadSHA)
+				}
+			}
 		}
 		worktrees = append(worktrees, info)
+	}
+
+	if len(dirtyIndices) == 0 && len(branchRefs) == 0 && len(detachedSHAs) == 0 {
+		return worktrees, nil
+	}
+
+	var mergedRefs map[string]bool
+	detachedMerged := make([]bool, len(detachedSHAs))
+	group, gctx := errgroup.WithContext(ctx)
+	for _, idx := range dirtyIndices {
+		path := worktrees[idx].Path
+		group.Go(func() error {
+			dirty, err := s.isDirty(gctx, path)
+			if err != nil {
+				return err
+			}
+			worktrees[idx].IsDirty = dirty
+			return nil
+		})
+	}
+	if len(branchRefs) > 0 {
+		group.Go(func() error {
+			args := append([]string{"for-each-ref", "--merged=" + baseSHA, "--format=%(refname)"}, branchRefs...)
+			lines, err := s.runner.RunLines(gctx, repoPath, args...)
+			if err != nil {
+				return err
+			}
+			mergedRefs = make(map[string]bool, len(lines))
+			for _, line := range lines {
+				mergedRefs[line] = true
+			}
+			return nil
+		})
+	}
+	for k, sha := range detachedSHAs {
+		group.Go(func() error {
+			merged, err := s.isMerged(gctx, repoPath, sha, baseSHA)
+			if err != nil {
+				return err
+			}
+			detachedMerged[k] = merged
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return worktrees, err
+	}
+	for _, idx := range branchIndices {
+		worktrees[idx].IsMerged = mergedRefs["refs/heads/"+worktrees[idx].Branch]
+	}
+	for _, idx := range detachedIndices {
+		worktrees[idx].IsMerged = detachedMerged[detachedSHAIndex[worktrees[idx].HeadSHA]]
 	}
 	return worktrees, nil
 }
@@ -127,6 +219,11 @@ func (s *Service) status(ctx context.Context, path string) (gitexec.Status, erro
 		return gitexec.Status{}, err
 	}
 	return gitexec.ParseStatusPorcelainV2(output)
+}
+
+func (s *Service) isDirty(ctx context.Context, path string) (bool, error) {
+	output, err := s.runner.RunBytes(ctx, path, "--no-optional-locks", "status", "--porcelain", "--no-renames", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+	return len(output) > 0, err
 }
 
 func (s *Service) DetectDefaultBranch(ctx context.Context, repoPath string) string {
@@ -258,11 +355,18 @@ func (s *Service) SafeRemove(ctx context.Context, repoPath, worktreePath string,
 	if samePath(repoPath, worktreePath) {
 		return errors.New("cannot remove the worktree used as the repository path")
 	}
-	worktrees, err := s.List(ctx, repoPath)
+	output, err := s.runner.Run(ctx, repoPath, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return err
 	}
-	for _, info := range worktrees {
+	index := 0
+	for entry := range strings.SplitSeq(output, "\x00\x00") {
+		if entry == "" {
+			continue
+		}
+		info, _ := parseEntry(entry)
+		info.IsMain = index == 0
+		index++
 		if !samePath(info.Path, worktreePath) {
 			continue
 		}
@@ -278,15 +382,22 @@ func (s *Service) SafeRemove(ctx context.Context, repoPath, worktreePath string,
 				return fmt.Errorf("cannot safely remove prunable worktree at %q", info.Path)
 			}
 		} else {
-			if info.IsDirty {
-				return ErrWorktreeDirty
-			}
-			output, err := s.runner.Run(ctx, info.Path, "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")
+			dirty, err := s.isDirty(ctx, info.Path)
 			if err != nil {
 				return err
 			}
-			if output != "" {
+			if dirty {
 				return ErrWorktreeDirty
+			}
+		}
+		if opts.DeleteBranch && opts.DeleteOnlyIfMerged && info.Branch != "" && !info.IsDetached {
+			_, baseSHA, err := s.defaultBranch(ctx, repoPath)
+			if err != nil {
+				return err
+			}
+			info.IsMerged, err = s.isMerged(ctx, repoPath, info.HeadSHA, baseSHA)
+			if err != nil {
+				return err
 			}
 		}
 		defer func() {

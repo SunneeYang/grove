@@ -1,6 +1,7 @@
 package branch
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -113,6 +114,13 @@ func (s *Service) ListTags(ctx context.Context, repoPath string, limit int) ([]m
 	return tags, nil
 }
 
+// InProgressOperation checks marker files under the Git directory without spawning a
+// subprocess when .git is a standard directory or gitdir file. It does not inspect conflicts.
+func (s *Service) InProgressOperation(ctx context.Context, repoPath string) (model.RepoOperationState, error) {
+	state, _, err := s.inProgressOperation(ctx, repoPath, false)
+	return state, err
+}
+
 func (s *Service) OperationState(ctx context.Context, repoPath string) (model.RepoOperationState, error) {
 	state, _, err := s.operationState(ctx, repoPath, false)
 	return state, err
@@ -126,14 +134,16 @@ func (s *Service) OperationStateWithProgress(ctx context.Context, repoPath strin
 	return s.operationState(ctx, repoPath, true)
 }
 
-func (s *Service) operationState(ctx context.Context, repoPath string, includeProgress bool) (model.RepoOperationState, RebaseProgress, error) {
+func (s *Service) inProgressOperation(ctx context.Context, repoPath string, includeProgress bool) (model.RepoOperationState, RebaseProgress, error) {
 	var state model.RepoOperationState
 	var progress RebaseProgress
-	raw, err := s.runner.Run(ctx, repoPath, "rev-parse", "--absolute-git-dir")
+	if err := ctx.Err(); err != nil {
+		return state, progress, err
+	}
+	gitDir, err := s.resolveGitDir(ctx, repoPath)
 	if err != nil {
 		return state, progress, err
 	}
-	gitDir := strings.TrimSuffix(raw, "\n")
 	for _, marker := range []struct {
 		name string
 		kind model.RepoOperationKind
@@ -160,15 +170,88 @@ func (s *Service) operationState(ctx context.Context, repoPath string, includePr
 			return state, progress, err
 		}
 	}
-	raw, err = s.runner.Run(ctx, repoPath, "--no-optional-locks", "diff", "--name-only", "--diff-filter=U", "--no-relative", "--ignore-submodules=none", "-z", "--")
+	return state, progress, nil
+}
+
+func (s *Service) operationState(ctx context.Context, repoPath string, includeProgress bool) (model.RepoOperationState, RebaseProgress, error) {
+	state, progress, err := s.inProgressOperation(ctx, repoPath, includeProgress)
 	if err != nil {
 		return state, progress, err
 	}
-	if raw != "" {
+	raw, err := s.runner.RunBytes(ctx, repoPath, "--no-optional-locks", "ls-files", "--unmerged", "--full-name", "-z")
+	if err != nil {
+		return state, progress, err
+	}
+	if conflicts := parseUnmergedFiles(raw); len(conflicts) > 0 {
 		state.HasConflicts = true
-		state.ConflictFiles = strings.Split(strings.TrimSuffix(raw, "\x00"), "\x00")
+		state.ConflictFiles = conflicts
 	}
 	return state, progress, nil
+}
+
+func (s *Service) resolveGitDir(ctx context.Context, repoPath string) (string, error) {
+	if repoPath != "" {
+		dotGit := filepath.Join(repoPath, ".git")
+		if info, err := os.Stat(dotGit); err == nil {
+			if info.IsDir() {
+				if abs, err := filepath.Abs(dotGit); err == nil {
+					return abs, nil
+				}
+				return dotGit, nil
+			}
+			if info.Mode().IsRegular() {
+				if data, err := os.ReadFile(dotGit); err == nil {
+					line, _, _ := strings.Cut(string(data), "\n")
+					line = strings.TrimSuffix(line, "\r")
+					if target, ok := strings.CutPrefix(line, "gitdir:"); ok {
+						target = strings.TrimSpace(target)
+						if target != "" {
+							if !filepath.IsAbs(target) {
+								target = filepath.Join(repoPath, target)
+							}
+							target = filepath.Clean(target)
+							if st, err := os.Stat(target); err == nil && st.IsDir() {
+								if abs, err := filepath.Abs(target); err == nil {
+									return abs, nil
+								}
+								return target, nil
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	raw, err := s.runner.Run(ctx, repoPath, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(raw, "\n"), nil
+}
+
+func parseUnmergedFiles(raw []byte) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var files []string
+	for len(raw) > 0 {
+		end := bytes.IndexByte(raw, 0)
+		var record []byte
+		if end < 0 {
+			record, raw = raw, nil
+		} else {
+			record, raw = raw[:end], raw[end+1:]
+		}
+		_, pathBytes, ok := bytes.Cut(record, []byte{'\t'})
+		if !ok || len(pathBytes) == 0 {
+			continue
+		}
+		path := string(pathBytes)
+		if len(files) == 0 || files[len(files)-1] != path {
+			files = append(files, path)
+		}
+	}
+	return files
 }
 
 func readRebaseNumber(gitDir, marker, name string) int {
@@ -590,12 +673,12 @@ func (s *Service) switchClean(ctx context.Context, repoPath, name string) error 
 }
 
 func (s *Service) workingTreeDirty(ctx context.Context, repoPath string) (bool, error) {
-	raw, err := s.runner.Run(ctx, repoPath, "status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none")
-	return raw != "", err
+	raw, err := s.runner.RunBytes(ctx, repoPath, "--no-optional-locks", "status", "--porcelain", "--no-renames", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+	return len(raw) > 0, err
 }
 
 func (s *Service) AbortOperation(ctx context.Context, repoPath string) error {
-	state, err := s.OperationState(ctx, repoPath)
+	state, err := s.InProgressOperation(ctx, repoPath)
 	if err != nil {
 		return err
 	}
@@ -609,7 +692,7 @@ func (s *Service) AbortOperation(ctx context.Context, repoPath string) error {
 
 func (s *Service) ContinueOperation(ctx context.Context, repoPath string) (model.BranchOpResult, error) {
 	result := model.BranchOpResult{Operation: "continue"}
-	state, err := s.OperationState(ctx, repoPath)
+	state, err := s.InProgressOperation(ctx, repoPath)
 	if err != nil {
 		return result, err
 	}

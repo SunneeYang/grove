@@ -16,16 +16,25 @@ func BuildGraph(commits []model.CommitItem, headSHA string) (maxLanes int) {
 	}
 	var lanes []lane
 	nextColor := 0
-	byParent := make(map[string]int)
+	var byParent map[string]int
+	rows := make([]model.CommitGraphRow, len(commits))
 	for i := range commits {
 		commit := &commits[i]
-		row := &model.CommitGraphRow{Lane: -1, IsMerge: len(commit.Parents) > 1}
+		row := &rows[i]
+		row.Lane = -1
+		row.IsMerge = len(commit.Parents) > 1
 		row.IsHead = headSHA != "" && commit.Hash == headSHA
 		for _, ref := range commit.Refs {
 			row.IsHead = row.IsHead || ref == "HEAD" || strings.HasPrefix(ref, "HEAD -> ")
 		}
 
-		clear(byParent)
+		if row.IsMerge {
+			if byParent == nil {
+				byParent = make(map[string]int, len(lanes)+len(commit.Parents))
+			} else {
+				clear(byParent)
+			}
+		}
 		var usedColors [laneColorCount]bool
 		for column, active := range lanes {
 			if active.parent == "" {
@@ -33,8 +42,13 @@ func BuildGraph(commits []model.CommitItem, headSHA string) (maxLanes int) {
 			}
 			if active.parent != commit.Hash {
 				usedColors[active.color] = true
-				if _, exists := byParent[active.parent]; !exists {
-					byParent[active.parent] = column
+				if row.IsMerge {
+					if _, exists := byParent[active.parent]; !exists {
+						byParent[active.parent] = column
+					}
+				}
+				if row.Passing == nil {
+					row.Passing = make([]model.GraphEdge, 0, len(lanes)-column)
 				}
 				row.Passing = append(row.Passing, model.GraphEdge{FromLane: column, ToLane: column, Color: active.color})
 				continue
@@ -97,9 +111,12 @@ func BuildGraph(commits []model.CommitItem, headSHA string) (maxLanes int) {
 		} else {
 			primary := commit.Parents[0]
 			lanes[row.Lane].parent = primary
-			if column, exists := byParent[primary]; !exists || row.Lane < column {
-				byParent[primary] = row.Lane
+			if row.IsMerge {
+				if column, exists := byParent[primary]; !exists || row.Lane < column {
+					byParent[primary] = row.Lane
+				}
 			}
+			row.Outgoing = make([]model.GraphEdge, 0, len(commit.Parents))
 			row.Outgoing = append(row.Outgoing, model.GraphEdge{FromLane: row.Lane, ToLane: row.Lane, Color: row.Color})
 			for _, parent := range commit.Parents[1:] {
 				column, exists := byParent[parent]

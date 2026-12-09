@@ -2,6 +2,7 @@
 package lfs
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"golang.org/x/sync/errgroup"
 
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
@@ -94,39 +97,57 @@ func (s *Service) Status(ctx context.Context, repoPath string) (model.LFSStatus,
 		return status, err
 	}
 	status.Installed = true
-	dir, err := s.runner.Run(ctx, repoPath, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	commonDir, err := s.commonDir(ctx, repoPath)
 	if err != nil {
 		return status, err
 	}
-	dir = filepath.Join(strings.TrimSuffix(dir, "\n"), "lfs")
+	dir := filepath.Join(commonDir, "lfs")
 	metadata, err := os.Stat(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return status, err
 	}
 	enabled := err == nil && metadata.IsDir()
-	if !enabled {
-		filter, err := s.runner.Run(ctx, repoPath, "config", "--local", "--get", "filter.lfs.process")
-		if err != nil && !isMissingValue(ctx, err) {
-			return status, err
-		}
-		enabled = strings.TrimSpace(filter) != ""
-	}
-	rules, err := s.hasRules(ctx, repoPath, "--untracked")
+
+	rules, err := hasLFSRuleInFile(filepath.Join(repoPath, ".gitattributes"))
 	if err != nil {
 		return status, err
 	}
+	var cachedRules, worktreeRules bool
+	if !enabled || !rules {
+		group, gctx := errgroup.WithContext(ctx)
+		if !enabled {
+			group.Go(func() error {
+				filter, err := s.runner.Run(gctx, repoPath, "config", "--local", "--get", "filter.lfs.process")
+				if err != nil && !isMissingValue(gctx, err) {
+					return err
+				}
+				enabled = strings.TrimSpace(filter) != ""
+				return nil
+			})
+		}
+		if !rules {
+			group.Go(func() error {
+				var err error
+				cachedRules, err = s.hasCachedRules(gctx, repoPath)
+				return err
+			})
+			group.Go(func() error {
+				var err error
+				worktreeRules, err = s.hasWorktreeRules(gctx, repoPath)
+				return err
+			})
+		}
+		if err := group.Wait(); err != nil {
+			return status, err
+		}
+		rules = rules || cachedRules || worktreeRules
+	}
+
 	files := rules
 	if enabled && !rules {
 		files, err = hasEntries(filepath.Join(dir, "objects"))
 		if err != nil {
 			return status, err
-		}
-		if !files {
-			// The index may still reference pointers after rules are removed in the worktree.
-			files, err = s.hasRules(ctx, repoPath, "--cached")
-			if err != nil {
-				return status, err
-			}
 		}
 	}
 	var patterns, raw string
@@ -178,18 +199,87 @@ func (s *Service) Status(ctx context.Context, repoPath string) (model.LFSStatus,
 // header count; use the exact JSON file list when displaying the details.
 var summaryRecord = regexp.MustCompile(`^[0-9a-f]{10} [*-] `)
 
+const lfsRulePattern = `^[[:space:]]*([^"#[:space:]][^[:space:]]*|"([^"\\]|\\.)*")[[:space:]]+(.*[[:space:]])?filter=lfs([[:space:]]|$)`
+
+var lfsRuleRegexp = regexp.MustCompile(lfsRulePattern)
+
 func isMissingValue(ctx context.Context, err error) bool {
 	var gitErr *gitexec.GitError
 	return ctx.Err() == nil && errors.As(err, &gitErr) && gitErr.ExitCode == 1
 }
 
-func (s *Service) hasRules(ctx context.Context, repoPath, source string) (bool, error) {
-	const rule = `^[[:space:]]*([^"#[:space:]][^[:space:]]*|"([^"\\]|\\.)*")[[:space:]]+(.*[[:space:]])?filter=lfs([[:space:]]|$)`
-	_, err := s.runner.Run(ctx, repoPath, "grep", "--threads=1", source, "-q", "-E", rule, "--", ":(glob)**/.gitattributes")
+func (s *Service) commonDir(ctx context.Context, repoPath string) (string, error) {
+	if repoPath != "" {
+		gitPath := filepath.Join(repoPath, ".git")
+		if info, err := os.Stat(gitPath); err == nil && info.IsDir() {
+			if _, err := os.Stat(filepath.Join(gitPath, "commondir")); errors.Is(err, os.ErrNotExist) {
+				if abs, err := filepath.Abs(gitPath); err == nil {
+					return abs, nil
+				}
+				return gitPath, nil
+			}
+		}
+	}
+	dir, err := s.runner.Run(ctx, repoPath, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(dir, "\n"), nil
+}
+
+func hasLFSRuleInFile(path string) (bool, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for line := range bytes.SplitSeq(data, []byte{'\n'}) {
+		if lfsRuleRegexp.Match(line) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Service) hasCachedRules(ctx context.Context, repoPath string) (bool, error) {
+	_, err := s.runner.Run(ctx, repoPath, "grep", "--cached", "-q", "-E", lfsRulePattern, "--", ":(glob)**/.gitattributes")
 	if isMissingValue(ctx, err) {
 		return false, nil
 	}
 	return err == nil, err
+}
+
+func (s *Service) hasWorktreeRules(ctx context.Context, repoPath string) (bool, error) {
+	raw, err := s.runner.RunBytes(ctx, repoPath, "--no-optional-locks", "status", "--porcelain", "--no-renames", "-z", "--untracked-files=all", "--", ":(glob)**/.gitattributes")
+	if err != nil || len(raw) == 0 {
+		return false, err
+	}
+	for len(raw) > 0 {
+		end := bytes.IndexByte(raw, 0)
+		var record []byte
+		if end < 0 {
+			record, raw = raw, nil
+		} else {
+			record, raw = raw[:end], raw[end+1:]
+		}
+		if len(record) <= 3 || record[2] != ' ' || record[1] == 'D' {
+			continue
+		}
+		relPath := string(record[3:])
+		if relPath == ".gitattributes" {
+			continue
+		}
+		matched, err := hasLFSRuleInFile(filepath.Join(repoPath, filepath.FromSlash(relPath)))
+		if err != nil {
+			return false, err
+		}
+		if matched {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func hasEntries(path string) (bool, error) {
@@ -210,14 +300,15 @@ func hasEntries(path string) (bool, error) {
 
 func (s *Service) ListTrackedFiles(ctx context.Context, repoPath string) ([]model.LFSFile, error) {
 	// JSON preserves exact sizes and paths. Older Git LFS versions only provide human-readable sizes.
-	raw, err := s.runner.RunLFS(ctx, repoPath, "ls-files", "--json")
+	raw, err := s.runner.RunLFSBytes(ctx, repoPath, "ls-files", "--json")
 	if err != nil {
 		var gitErr *gitexec.GitError
 		if errors.As(err, &gitErr) && strings.Contains(gitErr.Stderr, "unknown flag: --json") {
-			raw, err = s.runner.RunLFS(ctx, repoPath, "ls-files", "-l", "-s")
-			if err == nil {
-				return parseFileList(raw)
+			text, fallbackErr := s.runner.RunLFS(ctx, repoPath, "ls-files", "-l", "-s")
+			if fallbackErr == nil {
+				return parseFileList(text)
 			}
+			return nil, fallbackErr
 		}
 		return nil, err
 	}
@@ -229,7 +320,7 @@ func (s *Service) ListTrackedFiles(ctx context.Context, repoPath string) ([]mode
 			Checkout bool   `json:"checkout"`
 		} `json:"files"`
 	}
-	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+	if err := json.Unmarshal(raw, &result); err != nil {
 		return nil, fmt.Errorf("parse Git LFS files: %w", err)
 	}
 	files := make([]model.LFSFile, 0, len(result.Files))
@@ -263,7 +354,23 @@ func parseFileList(raw string) ([]model.LFSFile, error) {
 func parseSize(text string) (int64, error) {
 	number, unit, _ := strings.Cut(text, " ")
 	value, err := strconv.ParseFloat(number, 64)
-	multiplier := map[string]float64{"B": 1, "KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12, "PB": 1e15, "EB": 1e18}[unit]
+	var multiplier float64
+	switch unit {
+	case "B":
+		multiplier = 1
+	case "KB":
+		multiplier = 1e3
+	case "MB":
+		multiplier = 1e6
+	case "GB":
+		multiplier = 1e9
+	case "TB":
+		multiplier = 1e12
+	case "PB":
+		multiplier = 1e15
+	case "EB":
+		multiplier = 1e18
+	}
 	bytes := math.Round(value * multiplier)
 	if err != nil || multiplier == 0 || math.IsNaN(bytes) || bytes < 0 || bytes >= math.Exp2(63) {
 		return 0, fmt.Errorf("invalid Git LFS size %q", text)
@@ -314,7 +421,7 @@ func (s *Service) Untrack(ctx context.Context, repoPath, pattern string) error {
 }
 
 func (s *Service) ListLocks(ctx context.Context, repoPath string) ([]model.LFSLock, error) {
-	raw, err := s.runner.RunLFS(ctx, repoPath, "locks", "--json")
+	raw, err := s.runner.RunLFSBytes(ctx, repoPath, "locks", "--json")
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +432,7 @@ func (s *Service) ListLocks(ctx context.Context, repoPath string) ([]model.LFSLo
 			Name string `json:"name"`
 		} `json:"owner"`
 	}
-	if err := json.Unmarshal([]byte(raw), &locks); err != nil {
+	if err := json.Unmarshal(raw, &locks); err != nil {
 		return nil, fmt.Errorf("parse Git LFS locks: %w", err)
 	}
 	result := make([]model.LFSLock, 0, len(locks))

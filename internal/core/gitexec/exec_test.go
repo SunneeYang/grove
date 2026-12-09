@@ -294,3 +294,43 @@ func TestRunnerBoundsBlobStdout(t *testing.T) {
 		t.Fatalf("over the limit read %d bytes: %v", len(got), err)
 	}
 }
+
+func TestRunnerRunToAndPathCacheInvalidation(t *testing.T) {
+	repo, git := newTestRepo(t)
+	writeTestFile(t, repo, "a.txt", "a\n")
+	writeTestFile(t, repo, "b.txt", "b\n")
+	git("add", "--", ".")
+	runner := NewRunner(2)
+
+	want, err := runner.RunBytes(t.Context(), repo, "ls-files", "--cached", "-z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var streamed bytes.Buffer
+	if err := runner.RunTo(t.Context(), repo, &streamed, "ls-files", "--cached", "-z"); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(streamed.Bytes(), want) {
+		t.Fatalf("RunTo = %q, want %q", streamed.Bytes(), want)
+	}
+	var errOut bytes.Buffer
+	err = runner.RunTo(t.Context(), repo, &errOut, "rev-parse", "--verify", "refs/heads/missing")
+	var gitErr *GitError
+	if !errors.As(err, &gitErr) || gitErr.ExitCode <= 0 {
+		t.Fatalf("RunTo error = %v", err)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	bin := t.TempDir()
+	script := "#!/bin/sh\nprintf 'override\\n'\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := runner.Run(t.Context(), repo, "--version")
+	if err != nil || out != "override\n" {
+		t.Fatalf("PATH cache did not invalidate: out = %q, err = %v", out, err)
+	}
+}

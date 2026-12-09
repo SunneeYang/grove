@@ -1,6 +1,7 @@
 package history
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -98,6 +99,11 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 		args = append(args, "--grep="+search)
 	}
 	skip := max(0, query.Skip)
+	if skip <= len(matches) && len(matches)-skip >= limit {
+		items := matches[skip : skip+limit]
+		BuildGraph(items, "")
+		return items, nil
+	}
 	if len(matches) == 0 {
 		args = append(args, "--skip="+strconv.Itoa(skip), "--max-count="+strconv.Itoa(limit))
 	} else {
@@ -105,15 +111,15 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 		args = append(args, "--max-count="+strconv.Itoa(limit+min(skip, math.MaxInt-limit)))
 	}
 	args = append(args, paths...)
-	raw, err := s.runner.Run(ctx, repoPath, args...)
+	raw, err := s.runner.RunBytes(ctx, repoPath, args...)
 	if err != nil && query.Ref == "" {
 		_, headErr := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--quiet", "HEAD")
 		var gitErr *gitexec.GitError
 		if errors.As(headErr, &gitErr) && gitErr.ExitCode == 1 {
 			if query.AllBranches {
-				raw, err = s.runner.Run(ctx, repoPath, slices.Delete(args, headIndex, headIndex+1)...)
+				raw, err = s.runner.RunBytes(ctx, repoPath, slices.Delete(args, headIndex, headIndex+1)...)
 			} else {
-				raw, err = "", nil
+				raw, err = nil, nil
 			}
 		}
 	}
@@ -146,24 +152,39 @@ func isSHAQuery(query string) bool {
 }
 
 func (s *Service) findCommitsBySHA(ctx context.Context, repoPath, hex string, logArgs, paths []string) ([]model.CommitItem, error) {
-	oids, err := s.runner.Run(ctx, repoPath, "rev-parse", "--disambiguate="+hex)
-	if err != nil || oids == "" {
-		return nil, err
-	}
-	types, err := s.runner.RunWithStdin(ctx, repoPath, []byte(oids), "cat-file", "--batch-check=%(objectname) %(objecttype)")
-	if err != nil {
-		return nil, err
-	}
 	var commits []string
-	for line := range strings.SplitSeq(types, "\n") {
-		if oid, ok := strings.CutSuffix(line, " commit"); ok {
-			commits = append(commits, oid)
+	if len(hex) == 40 {
+		oid, err := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--quiet", "--end-of-options", hex+"^{commit}")
+		if err != nil {
+			var gitErr *gitexec.GitError
+			if errors.As(err, &gitErr) && gitErr.ExitCode == 1 && ctx.Err() == nil {
+				return nil, nil
+			}
+			return nil, err
+		}
+		// Match only actual commit OIDs; annotated tag OIDs peel to a different commit hash.
+		if oid = strings.TrimSpace(oid); oid == hex {
+			commits = []string{oid}
+		}
+	} else {
+		oids, err := s.runner.Run(ctx, repoPath, "rev-parse", "--disambiguate="+hex)
+		if err != nil || oids == "" {
+			return nil, err
+		}
+		types, err := s.runner.RunWithStdin(ctx, repoPath, []byte(oids), "cat-file", "--batch-check=%(objectname) %(objecttype)")
+		if err != nil {
+			return nil, err
+		}
+		for line := range strings.SplitSeq(types, "\n") {
+			if oid, ok := strings.CutSuffix(line, " commit"); ok {
+				commits = append(commits, oid)
+			}
 		}
 	}
 	if len(commits) == 0 {
 		return nil, nil
 	}
-	raw, err := s.runner.Run(ctx, repoPath, slices.Concat(logArgs, []string{"--no-walk=sorted"}, commits, paths)...)
+	raw, err := s.runner.RunBytes(ctx, repoPath, slices.Concat(logArgs, []string{"--no-walk=sorted"}, commits, paths)...)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +198,7 @@ func (s *Service) GetCommitDetail(ctx context.Context, repoPath, commitHash stri
 		return model.CommitItem{}, err
 	}
 	args := append([]string{"show", "--no-patch", "--no-color", "--no-show-signature", "--no-notes", "-z", commitFormat}, commitDecorationArgs...)
-	raw, err := s.runner.Run(ctx, repoPath, append(args, strings.TrimSpace(hash), "--")...)
+	raw, err := s.runner.RunBytes(ctx, repoPath, append(args, strings.TrimSpace(hash), "--")...)
 	if err != nil {
 		return model.CommitItem{}, err
 	}
@@ -191,32 +212,104 @@ func (s *Service) GetCommitDetail(ctx context.Context, repoPath, commitHash stri
 	return items[0], nil
 }
 
-func parseCommits(raw string, includeBody bool) ([]model.CommitItem, error) {
-	items := []model.CommitItem{}
-	for raw != "" {
-		var fields [9]string
-		for i := range fields {
-			var ok bool
-			fields[i], raw, ok = strings.Cut(raw, "\x00")
-			if !ok {
+func parseCommits(raw []byte, includeBody bool) ([]model.CommitItem, error) {
+	if len(raw) == 0 {
+		return []model.CommitItem{}, nil
+	}
+	type record struct {
+		fields  [9][]byte
+		refs    [][]byte
+		parents [][]byte
+		date    time.Time
+		hasBody bool
+	}
+	var records []record
+	totalBytes := 0
+	for len(raw) > 0 {
+		var r record
+		for i := range r.fields {
+			idx := bytes.IndexByte(raw, 0)
+			if idx < 0 {
 				return nil, fmt.Errorf("incomplete Git log record")
 			}
+			r.fields[i] = raw[:idx]
+			raw = raw[idx+1:]
 		}
-		date, err := time.Parse(time.RFC3339, fields[4])
+		date, err := time.Parse(time.RFC3339, string(r.fields[4]))
 		if err != nil {
-			return nil, fmt.Errorf("parse date for commit %s: %w", fields[0], err)
+			return nil, fmt.Errorf("parse date for commit %s: %w", r.fields[0], err)
 		}
-		item := model.CommitItem{
-			Hash: fields[0], ShortHash: fields[1], Author: fields[2], Email: fields[3], Date: date, Subject: fields[5],
-			Parents: strings.Fields(fields[7]), HasBody: strings.TrimSpace(fields[8]) != "",
+		r.date = date
+		r.hasBody = len(bytes.TrimSpace(r.fields[8])) > 0
+		r.parents = bytes.Fields(r.fields[7])
+		if len(r.fields[6]) > 0 {
+			r.refs = bytes.Split(r.fields[6], []byte(", "))
 		}
-		if fields[6] != "" {
-			item.Refs = strings.Split(fields[6], ", ")
+		totalBytes += len(r.fields[0]) + len(r.fields[1]) + len(r.fields[2]) + len(r.fields[3]) + len(r.fields[5])
+		for _, ref := range r.refs {
+			totalBytes += len(ref)
+		}
+		for _, parent := range r.parents {
+			totalBytes += len(parent)
 		}
 		if includeBody {
-			item.Body = fields[8]
+			totalBytes += len(r.fields[8])
 		}
-		items = append(items, item)
+		records = append(records, r)
+	}
+
+	// Copy only retained fields into a compact slab so raw %b buffers are GC'd immediately.
+	var slab strings.Builder
+	slab.Grow(totalBytes)
+	for _, r := range records {
+		slab.Write(r.fields[0])
+		slab.Write(r.fields[1])
+		slab.Write(r.fields[2])
+		slab.Write(r.fields[3])
+		slab.Write(r.fields[5])
+		for _, ref := range r.refs {
+			slab.Write(ref)
+		}
+		for _, parent := range r.parents {
+			slab.Write(parent)
+		}
+		if includeBody {
+			slab.Write(r.fields[8])
+		}
+	}
+	buf := slab.String()
+	pos := 0
+	take := func(b []byte) string {
+		s := buf[pos : pos+len(b)]
+		pos += len(b)
+		return s
+	}
+
+	items := make([]model.CommitItem, len(records))
+	for i, r := range records {
+		item := model.CommitItem{
+			Hash:      take(r.fields[0]),
+			ShortHash: take(r.fields[1]),
+			Author:    take(r.fields[2]),
+			Email:     take(r.fields[3]),
+			Date:      r.date,
+			Subject:   take(r.fields[5]),
+			HasBody:   r.hasBody,
+		}
+		if len(r.refs) > 0 {
+			item.Refs = make([]string, len(r.refs))
+			for j, ref := range r.refs {
+				item.Refs[j] = take(ref)
+			}
+		}
+		item.Parents = make([]string, len(r.parents))
+		for j, parent := range r.parents {
+			item.Parents[j] = take(parent)
+		}
+		if includeBody {
+			item.Body = take(r.fields[8])
+		}
+		items[i] = item
 	}
 	return items, nil
 }

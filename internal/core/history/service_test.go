@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"grove/internal/config"
 	"grove/internal/core/diff"
@@ -455,4 +456,55 @@ func writeFile(t *testing.T, repo, name, value string) {
 	if err := os.WriteFile(filepath.Join(repo, name), []byte(value), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestParseCommitsCompactSlabNoBodyRetention(t *testing.T) {
+	t.Parallel()
+	largeBody := strings.Repeat("body-payload-", 64<<10)
+	raw := []byte(
+		"1111111111111111111111111111111111111111\x001111111\x00Alice\x00alice@example.test\x002024-01-02T03:04:05Z\x00subject one\x00HEAD -> main, tag: v1\x002222222222222222222222222222222222222222\x00" + largeBody + "\x00" +
+			"2222222222222222222222222222222222222222\x002222222\x00Bob\x00bob@example.test\x002024-01-01T03:04:05Z\x00subject two\x00\x00\x00 \t\r\n \x00",
+	)
+	rawStart := uintptr(unsafe.Pointer(unsafe.SliceData(raw)))
+	rawEnd := rawStart + uintptr(len(raw))
+	assertDetached := func(label, s string) {
+		t.Helper()
+		if s == "" {
+			return
+		}
+		ptr := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+		if ptr >= rawStart && ptr < rawEnd {
+			t.Fatalf("%s retains backing array of raw input buffer", label)
+		}
+	}
+
+	items, err := parseCommits(raw, false)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("parseCommits(includeBody=false) = %+v, err = %v", items, err)
+	}
+	if !items[0].HasBody || items[0].Body != "" || items[1].HasBody || items[1].Body != "" {
+		t.Fatalf("unexpected body metadata: %+v", items)
+	}
+	if !slices.Equal(items[0].Refs, []string{"HEAD -> main", "tag: v1"}) || !slices.Equal(items[0].Parents, []string{"2222222222222222222222222222222222222222"}) || items[1].Refs != nil || len(items[1].Parents) != 0 {
+		t.Fatalf("unexpected refs/parents: %+v", items)
+	}
+	for _, item := range items {
+		assertDetached("Hash", item.Hash)
+		assertDetached("ShortHash", item.ShortHash)
+		assertDetached("Author", item.Author)
+		assertDetached("Email", item.Email)
+		assertDetached("Subject", item.Subject)
+		for _, ref := range item.Refs {
+			assertDetached("Ref", ref)
+		}
+		for _, parent := range item.Parents {
+			assertDetached("Parent", parent)
+		}
+	}
+
+	withBody, err := parseCommits(raw, true)
+	if err != nil || len(withBody) != 2 || withBody[0].Body != largeBody || !withBody[0].HasBody || withBody[1].HasBody {
+		t.Fatalf("parseCommits(includeBody=true) = len %d, err = %v", len(withBody), err)
+	}
+	assertDetached("Body", withBody[0].Body)
 }

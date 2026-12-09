@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -13,7 +14,13 @@ import (
 	"grove/internal/core/model"
 )
 
-const watcherWakeID = 1
+const (
+	watcherWakeID        = 1
+	watcherFDHeadroom    = 256
+	defaultMaxWatcherFDs = 1024
+	hardMaxWatcherFDs    = 8192
+	watcherVnodeFlags    = unix.NOTE_WRITE | unix.NOTE_RENAME | unix.NOTE_DELETE | unix.NOTE_EXTEND | unix.NOTE_REVOKE
+)
 
 // RepoWatcher watches repository metadata and debounces notifications by repo.
 // Callbacks may run concurrently and must return before Close can finish.
@@ -21,13 +28,30 @@ type RepoWatcher struct {
 	queue    int
 	debounce time.Duration
 	changed  func(string)
+	maxFDs   int
 
-	control   sync.Mutex
-	started   bool
-	sets      chan []model.RepoSummary
-	applied   chan struct{}
-	done      chan struct{}
-	callbacks sync.WaitGroup
+	control      sync.Mutex
+	started      bool
+	watchedPaths map[string]struct{}
+	sets         chan []model.RepoSummary
+	applied      chan struct{}
+	done         chan struct{}
+	callbacks    sync.WaitGroup
+}
+
+func maxWatcherFDs() int {
+	var lim unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &lim); err != nil {
+		return defaultMaxWatcherFDs
+	}
+	if lim.Cur <= watcherFDHeadroom {
+		return max(16, int(lim.Cur)/2)
+	}
+	limit := lim.Cur - watcherFDHeadroom
+	if limit > hardMaxWatcherFDs {
+		return hardMaxWatcherFDs
+	}
+	return int(limit)
 }
 
 func NewRepoWatcher(debounce time.Duration, onRepoChanged func(string)) (*RepoWatcher, error) {
@@ -41,7 +65,7 @@ func NewRepoWatcher(debounce time.Duration, onRepoChanged func(string)) (*RepoWa
 		return nil, err
 	}
 	w := &RepoWatcher{
-		queue: queue, debounce: debounce, changed: onRepoChanged,
+		queue: queue, debounce: debounce, changed: onRepoChanged, maxFDs: maxWatcherFDs(),
 		sets: make(chan []model.RepoSummary, 1), applied: make(chan struct{}), done: make(chan struct{}),
 	}
 	if err := w.controlEvent(unix.EV_ADD|unix.EV_CLEAR, 0); err != nil {
@@ -69,8 +93,18 @@ func (w *RepoWatcher) SetRepos(repos []model.RepoSummary) {
 		return
 	default:
 	}
+	next := make(map[string]struct{}, len(repos))
+	for _, repo := range repos {
+		if repo.Path != "" {
+			next[repo.Path] = struct{}{}
+		}
+	}
+	if maps.Equal(w.watchedPaths, next) {
+		return
+	}
+	w.watchedPaths = next
 	if !w.started {
-		if len(repos) == 0 {
+		if len(next) == 0 {
 			return
 		}
 		w.started = true
@@ -109,9 +143,24 @@ type watchedRepo struct {
 }
 
 type watchedFile struct {
-	repo  *watchedRepo
-	path  string
-	probe bool
+	repo       *watchedRepo
+	path       string
+	probe      bool
+	structural bool
+	isGitRoot  bool
+	isLogsDir  bool
+}
+
+type watchSpec struct {
+	probe      bool
+	structural bool
+	isGitRoot  bool
+	isLogsDir  bool
+}
+
+type repoTouch struct {
+	changed  bool
+	needSync bool
 }
 
 func (w *RepoWatcher) run() {
@@ -136,7 +185,7 @@ func (w *RepoWatcher) run() {
 		if err != nil {
 			return
 		}
-		touched := make(map[*watchedRepo]bool)
+		touched := make(map[*watchedRepo]repoTouch)
 		wake := false
 		for _, event := range events[:n] {
 			if event.Filter == unix.EVFILT_USER {
@@ -148,13 +197,26 @@ func (w *RepoWatcher) run() {
 			if !ok {
 				continue
 			}
-			touched[file.repo] = touched[file.repo] || !file.probe
+			touch := touched[file.repo]
+			touch.changed = touch.changed || !file.probe
 			if event.Fflags&(unix.NOTE_RENAME|unix.NOTE_DELETE|unix.NOTE_REVOKE) != 0 {
 				closeWatch(files, fd)
+				touch.needSync = true
+			} else if file.probe || file.structural {
+				touch.needSync = true
+			} else if file.isGitRoot && missingChildAppeared(file.repo, file.path, "logs", "refs", "worktrees") {
+				touch.needSync = true
+			} else if file.isLogsDir && missingChildAppeared(file.repo, file.path, "refs") {
+				touch.needSync = true
 			}
+			touched[file.repo] = touch
 		}
-		for repo, changed := range touched {
-			if w.syncPaths(repo, files) || changed {
+		for repo, touch := range touched {
+			synced := false
+			if touch.needSync {
+				synced = w.syncPaths(repo, files)
+			}
+			if synced || touch.changed {
 				w.stopTimer(repo)
 				w.callbacks.Add(1)
 				repo.timer = time.AfterFunc(w.debounce, func() {
@@ -172,6 +234,19 @@ func (w *RepoWatcher) run() {
 			w.applied <- struct{}{}
 		}
 	}
+}
+
+func missingChildAppeared(repo *watchedRepo, dir string, names ...string) bool {
+	for _, name := range names {
+		child := filepath.Join(dir, name)
+		if _, watching := repo.files[child]; watching {
+			continue
+		}
+		if _, err := os.Lstat(child); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *RepoWatcher) stopTimer(repo *watchedRepo) {
@@ -216,48 +291,112 @@ func closeWatch(files map[int]watchedFile, fd int) {
 }
 
 func (w *RepoWatcher) syncPaths(repo *watchedRepo, files map[int]watchedFile) (changed bool) {
-	paths := metadataPaths(filepath.Join(repo.path, ".git"))
+	gitDir := filepath.Join(repo.path, ".git")
+	paths := metadataPaths(gitDir)
 	for path, fd := range repo.files {
 		if _, ok := paths[path]; !ok {
 			closeWatch(files, fd)
 			changed = true
 		}
 	}
-	for path, probe := range paths {
+	type pendingWatch struct {
+		fd   int
+		file watchedFile
+	}
+	var pending []pendingWatch
+	openPath := func(path string, spec watchSpec) {
 		if _, ok := repo.files[path]; ok {
-			continue
+			return
+		}
+		if w.maxFDs > 0 && len(files)+len(pending) >= w.maxFDs {
+			return
 		}
 		fd, err := unix.Open(path, unix.O_EVTONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 		if err != nil {
+			return
+		}
+		pending = append(pending, pendingWatch{
+			fd: fd,
+			file: watchedFile{
+				repo:       repo,
+				path:       path,
+				probe:      spec.probe,
+				structural: spec.structural,
+				isGitRoot:  spec.isGitRoot,
+				isLogsDir:  spec.isLogsDir,
+			},
+		})
+	}
+	// Open the .git root first so an FD cap cannot prevent tracking the repo root.
+	if spec, ok := paths[gitDir]; ok {
+		openPath(gitDir, spec)
+	}
+	for path, spec := range paths {
+		if path == gitDir {
 			continue
 		}
-		event := unix.Kevent_t{Ident: uint64(fd), Filter: unix.EVFILT_VNODE, Flags: unix.EV_ADD | unix.EV_CLEAR,
-			Fflags: unix.NOTE_WRITE | unix.NOTE_RENAME | unix.NOTE_DELETE | unix.NOTE_EXTEND | unix.NOTE_ATTRIB | unix.NOTE_REVOKE}
-		if _, err := unix.Kevent(w.queue, []unix.Kevent_t{event}, nil, nil); err != nil {
-			_ = unix.Close(fd)
+		openPath(path, spec)
+	}
+	if len(pending) == 0 {
+		return changed
+	}
+	changelist := make([]unix.Kevent_t, len(pending))
+	for i, item := range pending {
+		changelist[i] = unix.Kevent_t{
+			Ident:  uint64(item.fd),
+			Filter: unix.EVFILT_VNODE,
+			Flags:  unix.EV_ADD | unix.EV_CLEAR,
+			Fflags: watcherVnodeFlags,
+		}
+	}
+	var err error
+	for {
+		_, err = unix.Kevent(w.queue, changelist, nil, nil)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err == nil {
+		for _, item := range pending {
+			repo.files[item.file.path], files[item.fd] = item.fd, item.file
+		}
+		return true
+	}
+	// Fall back to individual registration so one failed descriptor does not drop the batch.
+	for i, item := range pending {
+		for {
+			_, err = unix.Kevent(w.queue, changelist[i:i+1], nil, nil)
+			if err != unix.EINTR {
+				break
+			}
+		}
+		if err != nil {
+			_ = unix.Close(item.fd)
 			continue
 		}
-		repo.files[path], files[fd] = fd, watchedFile{repo, path, probe}
+		repo.files[item.file.path], files[item.fd] = item.fd, item.file
 		changed = true
 	}
 	return changed
 }
 
-func metadataPaths(gitDir string) map[string]bool {
-	paths := make(map[string]bool)
-	for _, name := range []string{"", "logs", "refs/stash", "logs/refs/stash", "worktrees"} {
-		paths[filepath.Join(gitDir, name)] = false
-	}
-	// Parent directories only detect allowed paths appearing or disappearing.
-	// Writes to refs/orca and its optional reflogs never qualify on their own.
-	for _, name := range []string{"refs", "logs/refs"} {
-		paths[filepath.Join(gitDir, name)] = true
+func metadataPaths(gitDir string) map[string]watchSpec {
+	paths := map[string]watchSpec{
+		gitDir:                                   {isGitRoot: true},
+		filepath.Join(gitDir, "logs"):            {isLogsDir: true},
+		filepath.Join(gitDir, "refs/stash"):      {},
+		filepath.Join(gitDir, "logs/refs/stash"): {},
+		filepath.Join(gitDir, "worktrees"):       {structural: true},
+		// Parent directories only detect allowed paths appearing or disappearing.
+		// Writes to refs/orca and its optional reflogs never qualify on their own.
+		filepath.Join(gitDir, "refs"):      {probe: true, structural: true},
+		filepath.Join(gitDir, "logs/refs"): {probe: true, structural: true},
 	}
 	for _, name := range []string{"heads", "remotes", "tags"} {
 		root := filepath.Join(gitDir, "refs", name)
 		_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 			if err == nil && entry.IsDir() {
-				paths[path] = false
+				paths[path] = watchSpec{structural: true}
 			}
 			return nil
 		})
@@ -266,7 +405,7 @@ func metadataPaths(gitDir string) map[string]bool {
 	entries, _ := os.ReadDir(worktrees)
 	for _, entry := range entries {
 		if entry.IsDir() {
-			paths[filepath.Join(worktrees, entry.Name())] = false
+			paths[filepath.Join(worktrees, entry.Name())] = watchSpec{}
 		}
 	}
 	return paths
