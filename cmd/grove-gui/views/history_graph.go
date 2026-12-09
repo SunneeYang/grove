@@ -674,8 +674,8 @@ func commitInspector(read func() *ViewModel, palette func() theme.Palette, act A
 					ui.Row().Style(s.Gap(4), s.NoShrink(true)).Children(func() {
 						MiniAction(p, "Copy SHA", "Copy full commit SHA", false, copyCommit(vm.SelectedCommitHash, act)).Style(s.Height(max(20, p.SearchHeight-4)))
 						if act.OpenExternal != nil {
-							MiniAction(p, vm.gitGUILabel(), "Open repository in "+vm.gitGUILabel(), vm.externalApps().GitGUI == "", func() { act.OpenExternal(workspace.ToolGitGUI) }).Style(s.Height(max(20, p.SearchHeight-4)))
-							MiniAction(p, vm.editorLabel(), "Open repository in "+vm.editorLabel(), vm.externalApps().Editor == "", func() { act.OpenExternal(workspace.ToolEditor) }).Style(s.Height(max(20, p.SearchHeight-4)))
+							MiniAction(p, vm.gitGUILabel(), "Open repository in "+vm.gitGUILabel(), false, func() { act.OpenExternal(workspace.ToolGitGUI) }).Disabled(vm.externalApps().GitGUI == "").Style(s.Height(max(20, p.SearchHeight-4)))
+							MiniAction(p, vm.editorLabel(), "Open repository in "+vm.editorLabel(), false, func() { act.OpenExternal(workspace.ToolEditor) }).Disabled(vm.externalApps().Editor == "").Style(s.Height(max(20, p.SearchHeight-4)))
 						}
 					})
 				})

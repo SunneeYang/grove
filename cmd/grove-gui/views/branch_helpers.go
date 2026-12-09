@@ -60,7 +60,7 @@ func ConflictBanner(p theme.Palette, vm ViewModel, act Actions) {
 	ui.Row().Style(s.Width(s.Fill), s.MinHeight(theme.ConflictBannerHeight), s.Padding(6, 12), s.Gap(8), s.Align(s.Center),
 		s.NoShrink(true), s.Background(p.BannerWarnBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BannerWarnBorder)).
 		Children(func() {
-			ui.Text("▲").Style(s.TextColor(p.TagBadge), s.FontSize(p.FontCaption))
+			ui.Text("▲").Style(s.TextColor(p.HealthWarn), s.FontSize(p.FontCaption), s.NoShrink(true))
 			ui.Text(title).Style(s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold), s.TextColor(p.BannerWarnText),
 				s.SingleLine(true), s.Ellipsis("…"))
 			if n := len(state.ConflictFiles); n > 0 {
