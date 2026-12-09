@@ -5,7 +5,7 @@ GRAMMAR_TAGS := grammar_subset gotreesitter_no_copyleft grammar_subset_bash gram
 build:
 	mkdir -p bin
 	CGO_ENABLED=0 go build -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w" -o bin/grove ./cmd/grove
-	CGO_ENABLED=0 go build -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w" -o bin/grove-gui ./cmd/grove-gui
+	CGO_ENABLED=0 go build -trimpath -tags "$(GRAMMAR_TAGS) mygo_noinspector" -ldflags="-s -w -X github.com/egoist/mygo.production=1" -o bin/grove-gui ./cmd/grove-gui
 
 app: build
 	./scripts/package-app.sh

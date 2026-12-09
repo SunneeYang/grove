@@ -256,9 +256,39 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 
 func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
 	ui.Column().Style(append(paneStyle, s.Background(func() s.Color { return palette().BgCanvas }))...).Children(func() {
-		ui.Dynamic(func() {
-			if vm := read(); vm.OperationState.InProgress {
-				ConflictBanner(palette(), *vm, act)
+		type conflictBannerKey struct {
+			palette       theme.Palette
+			inProgress    bool
+			kind          model.RepoOperationKind
+			hasConflicts  bool
+			conflictCount int
+			rebaseStep    int
+			rebaseTotal   int
+			busy          bool
+			gitGUI        string
+			editor        string
+		}
+		ui.DynamicOn(func() conflictBannerKey {
+			vm := read()
+			if !vm.OperationState.InProgress {
+				return conflictBannerKey{}
+			}
+			apps := vm.externalApps()
+			return conflictBannerKey{
+				palette:       palette(),
+				inProgress:    true,
+				kind:          vm.OperationState.Kind,
+				hasConflicts:  vm.OperationState.HasConflicts,
+				conflictCount: len(vm.OperationState.ConflictFiles),
+				rebaseStep:    vm.RebaseStep,
+				rebaseTotal:   vm.RebaseTotal,
+				busy:          vm.SyncRunning || vm.BusyMessage != "" || vm.BranchesLoading,
+				gitGUI:        apps.GitGUI,
+				editor:        apps.Editor,
+			}
+		}, func(key conflictBannerKey) {
+			if key.inProgress {
+				ConflictBanner(key.palette, *ui.Untrack(read), act)
 			}
 		})
 		diffView := func() { liveDiffView(read, palette, act) }
@@ -328,31 +358,30 @@ func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Acti
 		return key
 	}, func(_, _ selection) { tableSheet.Set("") })
 	type diffState struct {
-		palette                            theme.Palette
-		target, cleanBranch, editor        string
-		ignoreWhitespace                   bool
-		showInvisibles, wordWrap           bool
-		revision                           uint64
-		diff                               *model.FileDiff
-		repo, loading, split, stash, clean bool
-		blocked, staged                    bool
-		presence                           LFSPresence
-		tab                                MiddleTab
+		palette                     theme.Palette
+		target, cleanBranch, editor string
+		ignoreWhitespace            bool
+		showInvisibles, wordWrap    bool
+		revision                    uint64
+		diff                        *model.FileDiff
+		repo, loading, stash, clean bool
+		staged                      bool
+		presence                    LFSPresence
+		tab                         MiddleTab
 	}
 	ui.DynamicOn(func() diffState {
 		vm := read()
 		key := diffState{
 			palette: palette(), target: vm.SelectedWorktreePath, editor: vm.externalApps().Editor,
 			ignoreWhitespace: vm.IgnoreWhitespace, showInvisibles: vm.ShowInvisibles, wordWrap: vm.WordWrap,
-			repo: vm.SelectedRepo != nil, loading: vm.DiffLoading, split: vm.SideBySide,
-			stash: vm.SelectedStash != nil, tab: vm.MiddleTab,
+			repo: vm.SelectedRepo != nil, loading: vm.DiffLoading, stash: vm.SelectedStash != nil, tab: vm.MiddleTab,
 		}
 		if vm.CurrentDiff != nil {
 			key.revision = vm.DiffRevision
 			if key.revision == 0 {
 				key.diff = vm.CurrentDiff
 			}
-			key.presence, key.staged, key.blocked = vm.LFSDiffLocalPresence, vm.SelectedFileStaged, actionsBlocked(vm)
+			key.presence, key.staged = vm.LFSDiffLocalPresence, vm.SelectedFileStaged
 		} else if key.repo && key.tab == TabChanges && !key.stash && len(vm.Changes) == 0 {
 			key.clean = true
 			key.cleanBranch = vm.SelectedRepo.Branch

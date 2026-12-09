@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"time"
 
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/config"
@@ -45,52 +44,223 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 		).Children(func() {
 			// Left zone: fixed rail toggles + primary Git sync actions.
 			ui.Row().Style(s.NoShrink(true), s.Gap(4), s.Align(s.Center)).Children(func() {
-				ui.Dynamic(func() {
-					p, shortcuts := palette(), ResolveShortcutsFor(read())
-					railToggle(p, splits.Col1Visible, false, workspaceToggleLabel, shortcuts.TooltipWithShortcut(workspaceToggleLabel, CmdToggleWorkspaceTree))
-					railToggle(p, splits.Col2Visible, true, repoNavToggleLabel, shortcuts.TooltipWithShortcut(repoNavToggleLabel, CmdToggleRepoNav))
+				type railZoneKey struct {
+					palette theme.Palette
+					wsTip   string
+					repoTip string
+				}
+				ui.DynamicOn(func() railZoneKey {
+					shortcuts := ResolveShortcutsFor(read())
+					return railZoneKey{
+						palette: palette(),
+						wsTip:   shortcuts.TooltipWithShortcut(workspaceToggleLabel, CmdToggleWorkspaceTree),
+						repoTip: shortcuts.TooltipWithShortcut(repoNavToggleLabel, CmdToggleRepoNav),
+					}
+				}, func(key railZoneKey) {
+					p := key.palette
+					railToggle(p, splits.Col1Visible, false, workspaceToggleLabel, key.wsTip)
+					railToggle(p, splits.Col2Visible, true, repoNavToggleLabel, key.repoTip)
 					toolbarGroupSep(p)
 				})
-				ui.Dynamic(func() {
-					p, vm := palette(), *read()
-					padX := forkActionPadX(p, width())
-					toolbarSync(p, vm, ResolveShortcutsFor(&vm), act, padX)
+				type syncZoneKey struct {
+					palette      theme.Palette
+					padX         float32
+					busy         bool
+					noWorktree   bool
+					inProgress   bool
+					hasChanges   bool
+					ahead        int
+					behind       int
+					upstream     bool
+					pullStrategy model.PullStrategy
+					fetchTip     string
+					pullDisplay  string
+					pushTip      string
+					stashTip     string
+				}
+				ui.DynamicOn(func() syncZoneKey {
+					p, vm := palette(), read()
+					ahead, behind, upstream := 0, 0, false
+					if vm.SelectedRepo != nil && (vm.SelectedWorktree == nil || vm.SelectedWorktree.IsMain) {
+						ahead, behind = vm.SelectedRepo.Ahead, vm.SelectedRepo.Behind
+					}
+					for _, b := range vm.Branches {
+						if b.IsCurrent {
+							ahead, behind, upstream = b.Ahead, b.Behind, b.Upstream != ""
+							break
+						}
+					}
+					shortcuts := ResolveShortcutsFor(vm)
+					return syncZoneKey{
+						palette:      p,
+						padX:         forkActionPadX(p, width()),
+						busy:         toolbarBusy(vm),
+						noWorktree:   vm.SelectedWorktreePath == "",
+						inProgress:   vm.OperationState.InProgress,
+						hasChanges:   len(vm.Changes) > 0,
+						ahead:        ahead,
+						behind:       behind,
+						upstream:     upstream,
+						pullStrategy: vm.defaultPullStrategy(),
+						fetchTip:     shortcuts.TooltipWithShortcut("Fetch", CmdFetch),
+						pullDisplay:  shortcuts.Display(CmdPull),
+						pushTip:      shortcuts.TooltipWithShortcut("Push", CmdPush),
+						stashTip:     shortcuts.TooltipWithShortcut("Stash Changes…", CmdStashChanges),
+					}
+				}, func(key syncZoneKey) {
+					toolbarSync(key.palette, key.busy, key.noWorktree, key.inProgress, key.hasChanges,
+						key.ahead, key.behind, key.upstream, key.pullStrategy,
+						key.fetchTip, key.pullDisplay, key.pushTip, key.stashTip, act, key.padX)
 				})
 			})
 
 			// Center zone: Fork/Xcode inset repo, branch, and activity capsule.
 			ui.Row().Style(s.Grow(1), s.MinWidth(140), s.Align(s.Center), s.Justify(s.Center), s.Padding(0, 4)).Children(func() {
-				ui.Dynamic(func() {
-					p, vm := palette(), *read()
-					toolbarStatusCapsule(p, vm, act, splits, width())
+				type capsuleKey struct {
+					palette        theme.Palette
+					busy           bool
+					canCancel      bool
+					hasRepo        bool
+					repoName       string
+					repoGroup      string
+					branch         string
+					detached       bool
+					headSHA        string
+					linkedWT       bool
+					health         model.HealthStatus
+					warnRepos      int
+					narrow         bool
+					showPaletteKey bool
+					paletteKey     string
+					healthTip      string
+				}
+				ui.DynamicOn(func() capsuleKey {
+					p, vm := palette(), read()
+					w := width()
+					key := capsuleKey{
+						palette:        p,
+						busy:           toolbarBusy(vm),
+						canCancel:      vm.SyncRunning || vm.BatchRunning,
+						hasRepo:        vm.SelectedRepo != nil,
+						warnRepos:      vm.WarnRepos,
+						narrow:         w > 0 && w < 1040 && p.UISize >= 16,
+						showPaletteKey: (w == 0 || w >= 1160) && p.UISize <= 14,
+					}
+					shortcuts := ResolveShortcutsFor(vm)
+					key.paletteKey = shortcuts.Display(CmdCommandPalette)
+					if vm.SelectedRepo != nil {
+						key.repoName = vm.SelectedRepo.Name
+						key.repoGroup = vm.SelectedRepo.Group
+						key.branch = vm.SelectedRepo.Branch
+						key.detached = vm.SelectedRepo.Detached
+						key.headSHA = vm.SelectedRepo.HeadSHA
+						key.health = vm.SelectedRepo.HealthStatus
+						if wt := vm.SelectedWorktree; wt != nil {
+							key.branch = wt.Branch
+							key.detached = wt.IsDetached
+							key.linkedWT = !wt.IsMain
+							key.headSHA = cmp.Or(wt.HeadSHA, key.headSHA)
+						}
+						switch key.health {
+						case model.HealthWarn:
+							key.healthTip = shortcuts.TooltipWithShortcut("Health warning — inspect repository", CmdHealthInspection)
+						case model.HealthError:
+							key.healthTip = shortcuts.TooltipWithShortcut("Health error — inspect repository", CmdHealthInspection)
+						}
+					}
+					return key
+				}, func(key capsuleKey) {
+					toolbarStatusCapsule(key.palette, read, key.busy, key.canCancel, key.hasRepo, key.repoName, key.repoGroup,
+						key.branch, key.detached, key.headSHA, key.linkedWT, key.health, key.warnRepos,
+						key.narrow, key.showPaletteKey, key.paletteKey, key.healthTip, act, splits)
 				})
 			})
 			// Right zone: Open In + Settings.
 			ui.Row().Style(s.NoShrink(true), s.Gap(4), s.Align(s.Center)).Children(func() {
-				ui.Dynamic(func() {
-					p, vm := palette(), *read()
-					padX := forkActionPadX(p, width())
-					toolbarOpenIn(p, vm.externalApps(), ResolveShortcutsFor(&vm), vm.SelectedWorktreePath == "", act, func() {
+				type openInKey struct {
+					palette      theme.Palette
+					padX         float32
+					disabled     bool
+					editor       string
+					gitGUI       string
+					terminal     string
+					extraEditors string
+					tip          string
+				}
+				ui.DynamicOn(func() openInKey {
+					p, vm := palette(), read()
+					apps := vm.externalApps()
+					shortcuts := ResolveShortcutsFor(vm)
+					return openInKey{
+						palette:      p,
+						padX:         forkActionPadX(p, width()),
+						disabled:     vm.SelectedWorktreePath == "",
+						editor:       apps.Editor,
+						gitGUI:       apps.GitGUI,
+						terminal:     apps.Terminal,
+						extraEditors: strings.Join(apps.ExtraEditors, "\x00"),
+						tip:          shortcuts.TooltipWithShortcut(fmt.Sprintf("Open in %s…", cmp.Or(apps.Editor, "editor")), CmdOpenEditor),
+					}
+				}, func(key openInKey) {
+					var extras []string
+					if key.extraEditors != "" {
+						extras = strings.Split(key.extraEditors, "\x00")
+					}
+					apps := config.ExternalConfig{
+						Editor:       key.editor,
+						GitGUI:       key.gitGUI,
+						Terminal:     key.terminal,
+						ExtraEditors: extras,
+					}
+					toolbarOpenIn(key.palette, apps, key.tip, key.disabled, act, func() {
 						splits.openSettings(SettingsToolsDiff, act)
-					}, padX)
+					}, key.padX)
 				})
-				ui.Dynamic(func() {
+				type settingsKey struct {
+					palette theme.Palette
+					padX    float32
+					open    bool
+					tip     string
+				}
+				ui.DynamicOn(func() settingsKey {
 					p := palette()
-					toolbarSettingsButton(p, ResolveShortcutsFor(read()), splits, act, forkActionPadX(p, width()))
+					return settingsKey{
+						palette: p,
+						padX:    forkActionPadX(p, width()),
+						open:    splits.settingsOpen.Get(),
+						tip:     ResolveShortcutsFor(read()).TooltipWithShortcut("Settings…", CmdSettings),
+					}
+				}, func(key settingsKey) {
+					toolbarSettingsButton(key.palette, key.tip, key.open, splits, act, key.padX)
 				})
 			})
 		})
 
 		ui.Column().Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Bottom(0)).Children(func() {
-			ui.Dynamic(func() {
-				p, vm := palette(), read()
-				if !toolbarBusy(vm) {
+			type progressKey struct {
+				palette     theme.Palette
+				busy        bool
+				hasProgress bool
+			}
+			ui.DynamicOn(func() progressKey {
+				vm := read()
+				return progressKey{
+					palette:     palette(),
+					busy:        toolbarBusy(vm),
+					hasProgress: vm.BatchRunning && vm.BatchProgress != nil && vm.BatchProgress.Total > 0,
+				}
+			}, func(key progressKey) {
+				p := key.palette
+				if !key.busy {
 					HairlineH(p)
 					return
 				}
-				pct := -1.0
-				if prog := vm.BatchProgress; vm.BatchRunning && prog != nil && prog.Total > 0 {
-					pct = float64(prog.Completed) / float64(prog.Total)
+				pct := func() float64 {
+					vm := read()
+					if prog := vm.BatchProgress; vm.BatchRunning && prog != nil && prog.Total > 0 {
+						return float64(prog.Completed) / float64(prog.Total)
+					}
+					return -1
 				}
 				ui.ProgressBar(pct).Label("Operation progress").Style(
 					s.Width(s.Fill), s.Height(2), s.TextColor(p.Accent), s.Background(p.BorderHairline),
@@ -259,7 +429,7 @@ func (vm ViewModel) gitGUILabel() string {
 	return cmp.Or(vm.externalApps().GitGUI, "Git GUI")
 }
 
-func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, shortcuts ResolvedShortcuts, disabled bool, act Actions, configure func(), padX float32) {
+func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, tip string, disabled bool, act Actions, configure func(), padX float32) {
 	editor, gitGUI, terminal := apps.Editor, apps.GitGUI, apps.Terminal
 	open := func(tool workspace.ExternalTool) func() {
 		return func() {
@@ -271,7 +441,7 @@ func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, shortcuts Resolv
 	forkActionButton(p, "Open In", icExternal, p.TextPrimary, "", s.Transparent, s.Transparent, disabled, nil, padX, func(fg s.Color) {
 		icDown.at(max(9, p.FontCaption-2), fg)
 	}).Label("Open In").
-		Tooltip(shortcuts.TooltipWithShortcut(fmt.Sprintf("Open in %s…", cmp.Or(editor, "editor")), CmdOpenEditor)).
+		Tooltip(tip).
 		PopoverMenuButton(func(menu *ui.Menu) {
 			menu.Item(cmp.Or(editor, "Default editor")).Subtitle("Default editor").Disabled(editor == "").OnClick(open(workspace.ToolEditor))
 			seen := map[string]bool{strings.ToLower(editor): true}
@@ -312,20 +482,8 @@ func pullModeName(strategy model.PullStrategy) string {
 	}
 }
 
-func toolbarSync(p theme.Palette, vm ViewModel, shortcuts ResolvedShortcuts, act Actions, padX float32) {
-	busy := toolbarBusy(&vm)
-	disabled := vm.SelectedWorktreePath == "" || busy
-
-	ahead, behind, upstream := 0, 0, false
-	if vm.SelectedRepo != nil && (vm.SelectedWorktree == nil || vm.SelectedWorktree.IsMain) {
-		ahead, behind = vm.SelectedRepo.Ahead, vm.SelectedRepo.Behind
-	}
-	for _, b := range vm.Branches {
-		if b.IsCurrent {
-			ahead, behind, upstream = b.Ahead, b.Behind, b.Upstream != ""
-			break
-		}
-	}
+func toolbarSync(p theme.Palette, busy, noWorktree, inProgress, hasChanges bool, ahead, behind int, upstream bool, defaultStrategy model.PullStrategy, fetchTip, pullDisplay, pushTip, stashTip string, act Actions, padX float32) {
+	disabled := noWorktree || busy
 
 	pullLabel, pullBadge, pullFg := "Pull", "", p.TextPrimary
 	if behind > 0 {
@@ -339,15 +497,14 @@ func toolbarSync(p theme.Palette, vm ViewModel, shortcuts ResolvedShortcuts, act
 		pushLabel = fmt.Sprintf("Push ↑%d", ahead)
 		pushFg = p.Ahead
 	}
-	blocked := disabled || vm.OperationState.InProgress
-	defaultStrategy := vm.defaultPullStrategy()
+	blocked := disabled || inProgress
 	pullDetail := pullModeName(defaultStrategy)
-	if d := shortcuts.Display(CmdPull); d != "" {
-		pullDetail += " · " + d
+	if pullDisplay != "" {
+		pullDetail += " · " + pullDisplay
 	}
 
 	forkActionButton(p, "Fetch", icFetch, p.TextPrimary, "", s.Transparent, s.Transparent, disabled, act.FetchSelected, padX).
-		Label("Fetch").Tooltip(shortcuts.TooltipWithShortcut("Fetch", CmdFetch))
+		Label("Fetch").Tooltip(fetchTip)
 
 	pullHovered := ui.NewSignal(false)
 	ui.Row().OnHover(pullHovered.Set).Style(
@@ -365,7 +522,7 @@ func toolbarSync(p theme.Palette, vm ViewModel, shortcuts ResolvedShortcuts, act
 			}
 			return s.Transparent
 		}),
-		ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Colors: true}),
+		pullGroupTransitionAttr,
 	).Children(func() {
 		forkActionButton(p, "Pull", icPull, pullFg, pullBadge, p.Behind, p.BehindBg, blocked, func() {
 			if act.PullSelected != nil {
@@ -393,23 +550,23 @@ func toolbarSync(p theme.Palette, vm ViewModel, shortcuts ResolvedShortcuts, act
 				if item.strategy == defaultStrategy {
 					item.subtitle += " · default"
 				}
-				m.Item("Pull (" + pullModeName(item.strategy) + ")").Subtitle(item.subtitle).Disabled(vm.OperationState.InProgress).OnClick(func() {
+				m.Item("Pull (" + pullModeName(item.strategy) + ")").Subtitle(item.subtitle).Disabled(inProgress).OnClick(func() {
 					if act.PullSelected != nil {
 						act.PullSelected(item.strategy)
 					}
 				})
 			}
-			m.Item("Fast-Forward to Upstream").Disabled(behind == 0 || vm.OperationState.InProgress).
+			m.Item("Fast-Forward to Upstream").Disabled(behind == 0 || inProgress).
 				OnClick(func() { safeCall(act.FastForwardUpstream) })
 		}, toolbarMenu(p))
 	})
 
 	forkActionButton(p, "Push", icPush, pushFg, pushBadge, p.Ahead, p.Ahead.Alpha(.15), blocked || (upstream && ahead == 0), act.Push, padX).
-		Label(pushLabel).Tooltip(shortcuts.TooltipWithShortcut(pushLabel, CmdPush))
+		Label(pushLabel).Tooltip(pushTip)
 
-	forkActionButton(p, "Stash", icStash, p.TextPrimary, "", s.Transparent, s.Transparent, blocked || len(vm.Changes) == 0 || act.OpenActionDialog == nil, func() {
+	forkActionButton(p, "Stash", icStash, p.TextPrimary, "", s.Transparent, s.Transparent, blocked || !hasChanges || act.OpenActionDialog == nil, func() {
 		act.OpenActionDialog(ActionDialog{Kind: ActionSaveStash})
-	}, padX).Label("Stash").Tooltip(shortcuts.TooltipWithShortcut("Stash Changes…", CmdStashChanges))
+	}, padX).Label("Stash").Tooltip(stashTip)
 }
 
 func toolbarBusy(vm *ViewModel) bool {
@@ -446,43 +603,22 @@ func hasToolbarHealthAlert(vm ViewModel) bool {
 	return vm.WarnRepos > 0
 }
 
-func toolbarStatusCapsule(p theme.Palette, vm ViewModel, act Actions, splits *SplitState, windowWidth float32) {
-	busy := toolbarBusy(&vm)
-
-	tip := ""
+func toolbarStatusCapsule(p theme.Palette, read func() *ViewModel, busy, canCancel, hasRepo bool, repoName, repoGroup, branch string, detached bool, headSHA string, linkedWT bool, health model.HealthStatus, warnRepos int, narrow, showPaletteKey bool, paletteKey, healthTip string, act Actions, splits *SplitState) {
 	if busy {
-		tip = toolbarBusyText(vm)
-	} else if vm.SelectedRepo != nil {
-		branch := checkedOutBranch(vm)
-		if branch == "" {
-			sha := vm.SelectedRepo.HeadSHA
-			if vm.SelectedWorktree != nil && vm.SelectedWorktree.HeadSHA != "" {
-				sha = vm.SelectedWorktree.HeadSHA
-			}
-			branch = shortDetached(sha)
-		}
-		tip = vm.SelectedRepo.Name + " / " + branch
-		if vm.SelectedRepo.Group != "" {
-			tip = vm.SelectedRepo.Group + " / " + tip
-		}
-	}
-
-	if busy {
-		ui.Row().Tooltip(tip).Style(
+		ui.Row().Tooltip(func() string { return toolbarBusyText(*read()) }).Style(
 			s.Width(s.Fill), s.MaxWidth(440), s.MinWidth(140), s.Height(p.ToolbarCapsuleHeight),
 			s.Padding(0, 10), s.Gap(6), s.Align(s.Center), s.Justify(s.Start),
 			s.Radius(8), s.Background(p.BgInput), s.BorderWidth(1), s.BorderColor(p.BorderHairline),
 			s.Overflow(s.Clip),
 		).Children(func() {
-			msg := toolbarBusyText(vm)
 			spinSz := max(12, p.ToolbarIconSize-3)
 			ui.Spinner().Style(s.Width(spinSz), s.Height(spinSz), s.TextColor(p.Accent), s.NoShrink(true))
-			ui.Text(msg).Style(
+			ui.Text(func() string { return toolbarBusyText(*read()) }).Style(
 				s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
 				s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"),
 			)
-			toolbarHealthAlert(p, vm, act, splits)
-			if vm.SyncRunning || vm.BatchRunning {
+			toolbarHealthAlert(p, hasRepo, health, warnRepos, healthTip, act, splits)
+			if canCancel {
 				stopSz := max(22, p.ToolbarCapsuleHeight-10)
 				toolbarScaledIconButton(p, "Stop", "Cancel operation", icStop, stopSz, max(10, p.ToolbarIconSize-6), act.CancelOperation == nil, act.CancelOperation).
 					Style(s.Background(p.BgControl), s.Radius(theme.RadiusSm))
@@ -491,17 +627,25 @@ func toolbarStatusCapsule(p theme.Palette, vm ViewModel, act Actions, splits *Sp
 		return
 	}
 
-	shortcuts := ResolveShortcutsFor(&vm)
-	paletteKey := shortcuts.Display(CmdCommandPalette)
+	tip := ""
+	if hasRepo {
+		b := branch
+		if detached || b == "" {
+			b = shortDetached(headSHA)
+		}
+		tip = repoName + " / " + b
+		if repoGroup != "" {
+			tip = repoGroup + " / " + tip
+		}
+	}
 	capsuleTip := cmp.Or(tip, "Command Palette")
 	if paletteKey != "" {
 		capsuleTip += " — click or press " + paletteKey + " for Command Palette"
 	} else {
 		capsuleTip += " — click for Command Palette"
 	}
-	hasAlert := hasToolbarHealthAlert(vm)
+	hasAlert := (hasRepo && (health == model.HealthWarn || health == model.HealthError)) || (!hasRepo && warnRepos > 0)
 	hovered := ui.NewSignal(false)
-	capsuleMotion := &ui.Transition{Animation: ui.Animation{Duration: 130 * time.Millisecond, Ease: ui.EaseOut}, Colors: true}
 	padRight := float32(10)
 	if hasAlert {
 		padRight = 4
@@ -516,7 +660,7 @@ func toolbarStatusCapsule(p theme.Palette, vm ViewModel, act Actions, splits *Sp
 			}
 			return p.BorderHairline
 		}),
-		s.Overflow(s.Clip), ui.Animate(capsuleMotion),
+		s.Overflow(s.Clip), capsuleColorTransitionAttr,
 	).Children(func() {
 		ui.ButtonBase().Label("Switch repository").Tooltip(capsuleTip).OnHover(hovered.Set).OnClick(func() {
 			if splits == nil {
@@ -537,9 +681,9 @@ func toolbarStatusCapsule(p theme.Palette, vm ViewModel, act Actions, splits *Sp
 			s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
 			s.Hover(s.Background(p.BgControl), s.BorderColor(p.BorderStrong)),
 			s.Pressed(s.Background(p.BgPressed)),
-			ui.Animate(capsuleMotion),
+			capsuleColorTransitionAttr,
 		).Children(func() {
-			if vm.SelectedRepo == nil {
+			if !hasRepo {
 				ui.Text("No repository selected").Style(
 					s.MinWidth(0), s.FontSize(p.FontBodySm), s.TextColor(p.TextMuted),
 					s.SingleLine(true), s.Ellipsis("…"),
@@ -547,25 +691,20 @@ func toolbarStatusCapsule(p theme.Palette, vm ViewModel, act Actions, splits *Sp
 				return
 			}
 
-			branch, detached, sha := vm.SelectedRepo.Branch, vm.SelectedRepo.Detached, vm.SelectedRepo.HeadSHA
-			linkedWT := false
-			if wt := vm.SelectedWorktree; wt != nil {
-				branch, detached, linkedWT = wt.Branch, wt.IsDetached, !wt.IsMain
-				sha = cmp.Or(wt.HeadSHA, sha)
-			}
 			fg := p.TextPrimary
-			if detached || branch == "" {
-				branch, fg = shortDetached(sha), p.Modified
+			shownBranch := branch
+			if detached || shownBranch == "" {
+				shownBranch, fg = shortDetached(headSHA), p.Modified
 			}
 
 			scaledBranchIcon(max(13, p.ToolbarIconSize-2), p.Accent)
-			if windowWidth == 0 || windowWidth >= 1040 || p.UISize < 16 {
-				ui.Text(vm.SelectedRepo.Name+" /").Style(
+			if !narrow {
+				ui.Text(repoName+" /").Style(
 					s.MinWidth(0), s.Shrink(3), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
 					s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"),
 				)
 			}
-			ui.Text(branch).Style(
+			ui.Text(shownBranch).Style(
 				s.MinWidth(44), s.Shrink(1), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
 				s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"),
 			)
@@ -576,47 +715,44 @@ func toolbarStatusCapsule(p theme.Palette, vm ViewModel, act Actions, splits *Sp
 					s.TextColor(p.WorktreeBadge), s.Background(p.WorktreeBadgeBg),
 				)
 			}
-			if (windowWidth == 0 || windowWidth >= 1160) && p.UISize <= 14 {
-				if paletteKey != "" {
-					ui.Text(paletteKey).Style(
-						s.NoShrink(true), s.Padding(1, 5), s.Radius(theme.RadiusSm),
-						s.Font(theme.FontMono), s.FontSize(max(10, p.FontCaption-1)), s.FontWeight(s.Medium),
-						s.TextColor(p.TextMuted), s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline),
-						s.SingleLine(true),
-					)
-				}
+			if showPaletteKey && paletteKey != "" {
+				ui.Text(paletteKey).Style(
+					s.NoShrink(true), s.Padding(1, 5), s.Radius(theme.RadiusSm),
+					s.Font(theme.FontMono), s.FontSize(max(10, p.FontCaption-1)), s.FontWeight(s.Medium),
+					s.TextColor(p.TextMuted), s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline),
+					s.SingleLine(true),
+				)
 			}
 		})
 		if hasAlert {
 			ui.Row().Style(s.Padding(0, 5, 0, 2), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-				toolbarHealthAlert(p, vm, act, splits)
+				toolbarHealthAlert(p, hasRepo, health, warnRepos, healthTip, act, splits)
 			})
 		}
 	})
 }
 
-func toolbarHealthAlert(p theme.Palette, vm ViewModel, act Actions, splits *SplitState) {
+func toolbarHealthAlert(p theme.Palette, hasRepo bool, health model.HealthStatus, warnRepos int, healthTip string, act Actions, splits *SplitState) {
 	color := p.HealthWarn
 	var label, tooltip string
 	onClick := act.OpenHealthModal
-	if vm.SelectedRepo != nil {
-		shortcuts := ResolveShortcutsFor(&vm)
-		switch vm.SelectedRepo.HealthStatus {
+	if hasRepo {
+		switch health {
 		case model.HealthWarn:
 			label = "Repository health warning"
-			tooltip = shortcuts.TooltipWithShortcut("Health warning — inspect repository", CmdHealthInspection)
+			tooltip = healthTip
 		case model.HealthError:
 			color = p.HealthErr
 			label = "Repository health error"
-			tooltip = shortcuts.TooltipWithShortcut("Health error — inspect repository", CmdHealthInspection)
+			tooltip = healthTip
 		default:
 			return
 		}
 	} else {
-		if vm.WarnRepos == 0 {
+		if warnRepos == 0 {
 			return
 		}
-		label, tooltip = fmt.Sprintf("%d repositories with health warnings", vm.WarnRepos), "Show repositories with health warnings"
+		label, tooltip = fmt.Sprintf("%d repositories with health warnings", warnRepos), "Show repositories with health warnings"
 		onClick = func() {
 			splits.Col1Visible.Set(true)
 			if act.SetFilter != nil {
@@ -635,15 +771,14 @@ func toolbarHealthAlert(p theme.Palette, vm ViewModel, act Actions, splits *Spli
 		})
 }
 
-func toolbarSettingsButton(p theme.Palette, shortcuts ResolvedShortcuts, splits *SplitState, act Actions, padX float32) {
+func toolbarSettingsButton(p theme.Palette, tip string, open bool, splits *SplitState, act Actions, padX float32) {
 	btnH := p.ToolbarHeight - 8
 	iconSz := p.ToolbarIconSize
-	open := splits.settingsOpen.Get()
 	bg, iconFg, labelFg := s.Transparent, p.TextPrimary, p.TextSecondary
 	if open {
 		bg, iconFg, labelFg = p.Accent.Alpha(.14), p.Accent, p.Accent
 	}
-	ui.ButtonBase().Label("Settings").Tooltip(shortcuts.TooltipWithShortcut("Settings…", CmdSettings)).AccessSelected(splits.settingsOpen.Get).
+	ui.ButtonBase().Label("Settings").Tooltip(tip).AccessSelected(open).
 		OnClick(func() { splits.toggleSettings(splits.settingsTab.Peek(), act) }).
 		Style(
 			s.Direction(s.Vertical), s.Height(btnH), s.Padding(0, padX), s.Gap(2),

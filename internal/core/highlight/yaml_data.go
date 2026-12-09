@@ -19,15 +19,18 @@ func ParseYAML(ctx context.Context, data []byte, limit int) (*DataNode, error) {
 	var doc *DataNode
 	var err error
 	_, reason := withSyntaxTree(ctx, "data.yaml", data, limit, func(ctx context.Context, root *ts.Node, lang *ts.Language) string {
-		src := strings.ReplaceAll(string(data), "\r\n", "\n")
-		read := yamlReader{ctx: ctx, lang: lang, text: string(data), lines: strings.Split(src, "\n"), anchors: map[string]*DataNode{}}
-		doc, err = read.node(root)
+		doc, err = extractYAML(ctx, root, lang, string(data))
 		return ""
 	})
 	if reason != "" {
 		return nil, errors.New(strings.ReplaceAll(reason, "-", " "))
 	}
 	return doc, err
+}
+
+func extractYAML(ctx context.Context, root *ts.Node, lang *ts.Language, text string) (*DataNode, error) {
+	read := &yamlReader{ctx: ctx, lang: lang, text: text, anchors: map[string]*DataNode{}}
+	return read.node(root, 0)
 }
 
 type yamlReader struct {
@@ -38,34 +41,44 @@ type yamlReader struct {
 	anchors map[string]*DataNode
 }
 
-func (y yamlReader) kind(n *ts.Node) string { return n.Type(y.lang) }
+func (y *yamlReader) kind(n *ts.Node) string { return n.Type(y.lang) }
 
-func (y yamlReader) children(n *ts.Node) []*ts.Node {
-	var children []*ts.Node
-	for i := range n.NamedChildCount() {
-		child := n.NamedChild(i)
-		if y.kind(child) != "comment" {
-			children = append(children, child)
+func (y *yamlReader) ensureLines() []string {
+	if y.lines == nil {
+		src := y.text
+		if strings.IndexByte(src, '\r') >= 0 {
+			src = strings.ReplaceAll(src, "\r\n", "\n")
 		}
+		y.lines = strings.Split(src, "\n")
 	}
-	return children
+	return y.lines
 }
 
-func (y yamlReader) node(n *ts.Node) (*DataNode, error) {
-	if y.ctx.Err() != nil {
-		return nil, y.ctx.Err()
+func (y *yamlReader) node(n *ts.Node, depth int) (*DataNode, error) {
+	if depth > maxSyntaxDepth || y.ctx.Err() != nil {
+		return nil, errors.New("budget")
 	}
-	kind, raw := y.kind(n), nodeText(n, y.text)
+	kind := y.kind(n)
+	if n.IsMissing() || kind == "ERROR" {
+		return nil, errors.New("invalid syntax")
+	}
+	raw := nodeText(n, y.text)
 	line, _ := syntaxLines(n)
 	out := &DataNode{Line: line}
-	children := y.children(n)
 	bad := func() (*DataNode, error) { return nil, fmt.Errorf("unsupported YAML %s at line %d", kind, line) }
 	switch kind {
 	case "stream", "document", "block_node", "flow_node", "block_sequence_item", "plain_scalar":
 		var anchor, tag string
 		found := false
-		for _, child := range children {
-			switch y.kind(child) {
+		for _, child := range n.Children() {
+			if !child.IsNamed() {
+				continue
+			}
+			childKind := y.kind(child)
+			if childKind == "comment" {
+				continue
+			}
+			switch childKind {
 			case "anchor":
 				anchor = strings.TrimPrefix(nodeText(child, y.text), "&")
 			case "tag":
@@ -75,12 +88,12 @@ func (y yamlReader) node(n *ts.Node) (*DataNode, error) {
 					return bad()
 				}
 				found = true
-				item, err := y.node(child)
+				item, err := y.node(child, depth+1)
 				if err != nil {
 					return nil, err
 				}
 				out = item
-				if tag == "!!str" && y.kind(child) == "plain_scalar" {
+				if tag == "!!str" && childKind == "plain_scalar" {
 					out.Value = foldYAMLFlow(nodeText(child, y.text))
 				}
 			}
@@ -103,17 +116,25 @@ func (y yamlReader) node(n *ts.Node) (*DataNode, error) {
 		}
 		out.Value = ref.Value
 	case "block_mapping", "flow_mapping":
-		fields := make(map[string]*DataNode, len(children))
-		for _, pair := range children {
+		allChildren := n.Children()
+		fields := make(map[string]*DataNode, len(allChildren))
+		for _, pair := range allChildren {
+			if !pair.IsNamed() {
+				continue
+			}
+			pairKind := y.kind(pair)
+			if pairKind == "comment" {
+				continue
+			}
 			k := pair.ChildByFieldName("key", y.lang)
 			v := pair.ChildByFieldName("value", y.lang)
-			if k == nil && (y.kind(pair) == "flow_node" || y.kind(pair) == "plain_scalar") {
+			if k == nil && (pairKind == "flow_node" || pairKind == "plain_scalar") {
 				k = pair // A set-like entry in a flow map has a null value.
 			}
 			if k == nil {
 				return bad()
 			}
-			key, err := y.node(k)
+			key, err := y.node(k, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -126,7 +147,7 @@ func (y yamlReader) node(n *ts.Node) (*DataNode, error) {
 			}
 			value := &DataNode{}
 			if v != nil {
-				value, err = y.node(v)
+				value, err = y.node(v, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -135,9 +156,13 @@ func (y yamlReader) node(n *ts.Node) (*DataNode, error) {
 		}
 		out.Value = fields
 	case "block_sequence", "flow_sequence":
-		items := make([]*DataNode, 0, len(children))
-		for _, child := range children {
-			item, err := y.node(child)
+		allChildren := n.Children()
+		items := make([]*DataNode, 0, len(allChildren))
+		for _, child := range allChildren {
+			if !child.IsNamed() || y.kind(child) == "comment" {
+				continue
+			}
+			item, err := y.node(child, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -147,7 +172,11 @@ func (y yamlReader) node(n *ts.Node) (*DataNode, error) {
 	case "string_scalar":
 		out.Value = foldYAMLFlow(raw)
 	case "single_quote_scalar":
-		out.Value = strings.ReplaceAll(foldYAMLFlow(raw[1:len(raw)-1]), "''", "'")
+		inner := foldYAMLFlow(raw[1 : len(raw)-1])
+		if strings.Contains(inner, "''") {
+			inner = strings.ReplaceAll(inner, "''", "'")
+		}
+		out.Value = inner
 	case "double_quote_scalar":
 		decoded, err := yamlDoubleQuote(raw[1 : len(raw)-1])
 		if err != nil {
@@ -165,16 +194,23 @@ func (y yamlReader) node(n *ts.Node) (*DataNode, error) {
 		out.Value = strings.EqualFold(raw, "true")
 	case "integer_scalar":
 		base := 10
-		clean := strings.ReplaceAll(raw, "_", "")
+		clean := raw
+		if strings.IndexByte(raw, '_') >= 0 {
+			clean = strings.ReplaceAll(raw, "_", "")
+		}
 		abs := strings.TrimLeft(clean, "+-")
 		if strings.HasPrefix(abs, "0x") || strings.HasPrefix(abs, "0o") || strings.HasPrefix(abs, "0b") {
 			base = 0
 		}
-		num, ok := new(big.Int).SetString(clean, base)
-		if !ok {
-			return bad()
+		if v, err := strconv.ParseInt(clean, base, 64); err == nil {
+			out.Value = yamlInteger(strconv.FormatInt(v, 10))
+		} else {
+			num, ok := new(big.Int).SetString(clean, base)
+			if !ok {
+				return bad()
+			}
+			out.Value = yamlInteger(num.String())
 		}
-		out.Value = yamlInteger(num.String())
 	case "float_scalar":
 		switch strings.ToLower(raw) {
 		case ".nan":
@@ -184,7 +220,11 @@ func (y yamlReader) node(n *ts.Node) (*DataNode, error) {
 		case "-.inf":
 			out.Value = math.Inf(-1)
 		default:
-			num, err := strconv.ParseFloat(strings.ReplaceAll(raw, "_", ""), 64)
+			clean := raw
+			if strings.IndexByte(raw, '_') >= 0 {
+				clean = strings.ReplaceAll(raw, "_", "")
+			}
+			num, err := strconv.ParseFloat(clean, 64)
 			if err != nil {
 				return bad()
 			}
@@ -201,12 +241,18 @@ type yamlInteger string
 func (n yamlInteger) String() string { return string(n) }
 
 func foldYAMLFlow(raw string) string {
-	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	if strings.IndexByte(raw, '\n') < 0 {
+		return raw
+	}
+	if strings.IndexByte(raw, '\r') >= 0 {
+		raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	}
 	lines := strings.Split(raw, "\n")
 	if len(lines) == 1 {
 		return raw
 	}
 	var out strings.Builder
+	out.Grow(len(raw))
 	out.WriteString(strings.TrimRight(lines[0], " \t"))
 	empty := 0
 	for i, line := range lines[1:] {
@@ -230,24 +276,37 @@ func foldYAMLFlow(raw string) string {
 }
 
 func yamlDoubleQuote(raw string) (string, error) {
-	raw = strings.ReplaceAll(raw, "\r\n", "\n")
-	// Encode escaped newlines as line joins before folding unescaped line breaks.
-	var joined strings.Builder
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '\\' && i+1 < len(raw) {
-			i++
-			if raw[i] == '\n' {
-				for i+1 < len(raw) && (raw[i+1] == ' ' || raw[i+1] == '\t') {
-					i++
-				}
-				continue
-			}
-			joined.WriteByte('\\')
-		}
-		joined.WriteByte(raw[i])
+	if strings.IndexAny(raw, "\\\n\r") < 0 {
+		return raw, nil
 	}
-	raw = foldYAMLFlow(joined.String())
+	if strings.IndexByte(raw, '\r') >= 0 {
+		raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	}
+	// Encode escaped newlines as line joins before folding unescaped line breaks.
+	if strings.Contains(raw, "\\\n") {
+		var joined strings.Builder
+		joined.Grow(len(raw))
+		for i := 0; i < len(raw); i++ {
+			if raw[i] == '\\' && i+1 < len(raw) {
+				i++
+				if raw[i] == '\n' {
+					for i+1 < len(raw) && (raw[i+1] == ' ' || raw[i+1] == '\t') {
+						i++
+					}
+					continue
+				}
+				joined.WriteByte('\\')
+			}
+			joined.WriteByte(raw[i])
+		}
+		raw = joined.String()
+	}
+	raw = foldYAMLFlow(raw)
+	if strings.IndexByte(raw, '\\') < 0 {
+		return raw, nil
+	}
 	var out strings.Builder
+	out.Grow(len(raw))
 	for i := 0; i < len(raw); i++ {
 		if raw[i] != '\\' {
 			out.WriteByte(raw[i])
@@ -271,7 +330,15 @@ func yamlDoubleQuote(raw string) (string, error) {
 		case 'P':
 			out.WriteRune('\u2029')
 		case 'x', 'u', 'U':
-			size := map[byte]int{'x': 2, 'u': 4, 'U': 8}[c]
+			var size int
+			switch c {
+			case 'x':
+				size = 2
+			case 'u':
+				size = 4
+			default:
+				size = 8
+			}
 			end := i + 1 + size
 			if end > len(raw) {
 				return "", errors.New("truncated Unicode escape")
@@ -293,7 +360,7 @@ func yamlDoubleQuote(raw string) (string, error) {
 	return out.String(), nil
 }
 
-func (y yamlReader) blockScalar(n *ts.Node) (string, bool) {
+func (y *yamlReader) blockScalar(n *ts.Node) (string, bool) {
 	first, last := syntaxLines(n)
 	header, _, _ := strings.Cut(nodeText(n, y.text), "\n")
 	folded := strings.HasPrefix(header, ">")
@@ -302,7 +369,8 @@ func (y yamlReader) blockScalar(n *ts.Node) (string, bool) {
 	if strings.ContainsAny(header, "123456789") {
 		return "", false
 	}
-	lines := y.lines[first:last]
+	allLines := y.ensureLines()
+	lines := allLines[first:last]
 	indent := 0
 	for _, line := range lines {
 		if strings.TrimSpace(line) != "" {
@@ -336,10 +404,10 @@ func (y yamlReader) blockScalar(n *ts.Node) (string, bool) {
 		}
 		out.WriteString(line)
 	}
-	if last < len(y.lines) && len(lines) > 0 {
+	if last < len(allLines) && len(lines) > 0 {
 		out.WriteByte('\n')
 		if keep {
-			for i := last; i < len(y.lines)-1 && strings.TrimSpace(y.lines[i]) == ""; i++ {
+			for i := last; i < len(allLines)-1 && strings.TrimSpace(allLines[i]) == ""; i++ {
 				out.WriteByte('\n')
 			}
 		}

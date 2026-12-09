@@ -5,10 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+
+	"golang.org/x/sync/errgroup"
 
 	"grove/internal/core/branch"
 	"grove/internal/core/eventbus"
@@ -28,11 +31,33 @@ type Service struct {
 	runner   *gitexec.Runner
 	bus      *eventbus.Bus
 	branches *branch.Service
-	mu       sync.Mutex
+
+	mu    sync.Mutex
+	locks map[string]*sync.RWMutex
 }
 
 func NewService(runner *gitexec.Runner, bus *eventbus.Bus) *Service {
-	return &Service{runner: runner, bus: bus, branches: branch.NewService(runner, nil)}
+	return &Service{
+		runner:   runner,
+		bus:      bus,
+		branches: branch.NewService(runner, nil),
+		locks:    make(map[string]*sync.RWMutex),
+	}
+}
+
+func (s *Service) repoLock(repoPath string) *sync.RWMutex {
+	key := filepath.Clean(repoPath)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.locks == nil {
+		s.locks = make(map[string]*sync.RWMutex)
+	}
+	lock := s.locks[key]
+	if lock == nil {
+		lock = &sync.RWMutex{}
+		s.locks[key] = lock
+	}
+	return lock
 }
 
 type configField struct {
@@ -52,8 +77,9 @@ func configFields(cfg *model.GitFlowConfig) []configField {
 }
 
 func (s *Service) Detect(ctx context.Context, repoPath string) (model.GitFlowConfig, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	lock := s.repoLock(repoPath)
+	lock.RLock()
+	defer lock.RUnlock()
 	return s.detect(ctx, repoPath)
 }
 
@@ -73,13 +99,14 @@ func (s *Service) detect(ctx context.Context, repoPath string) (model.GitFlowCon
 	}
 	cfg.Initialized = cfg.ProductionBranch != "" && cfg.DevelopBranch != ""
 	if cfg.ProductionBranch == "" {
-		cfg.ProductionBranch = "main"
-		master, err := s.refExists(ctx, repoPath, "refs/heads/master")
+		hasMaster, err := s.refExists(ctx, repoPath, "refs/heads/master")
 		if err != nil {
 			return cfg, err
 		}
-		if master {
+		if hasMaster {
 			cfg.ProductionBranch = "master"
+		} else {
+			cfg.ProductionBranch = "main"
 		}
 	}
 	if cfg.DevelopBranch == "" {
@@ -111,43 +138,82 @@ func (s *Service) MatchBranch(cfg model.GitFlowConfig, branchName string) (model
 }
 
 func (s *Service) Init(ctx context.Context, repoPath string, cfg model.GitFlowConfig) (err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	lock := s.repoLock(repoPath)
+	lock.Lock()
+	defer lock.Unlock()
 	defer func() { s.publish(repoPath, err) }()
 
 	if cfg.ProductionBranch == cfg.DevelopBranch {
 		return errors.New("Git Flow production and develop branches must be different")
 	}
-	for _, name := range []string{cfg.ProductionBranch, cfg.DevelopBranch} {
-		if err := s.validateRef(ctx, repoPath, "refs/heads/", name); err != nil {
-			return err
-		}
-	}
 	for _, prefix := range []string{cfg.FeaturePrefix, cfg.ReleasePrefix, cfg.HotfixPrefix} {
 		if prefix == "" {
 			return errors.New("Git Flow branch prefixes must be non-empty")
 		}
-		if err := s.validateRef(ctx, repoPath, "refs/heads/", prefix+"example"); err != nil {
-			return fmt.Errorf("invalid Git Flow prefix %q: %w", prefix, err)
-		}
-	}
-	if err := s.validateRef(ctx, repoPath, "refs/tags/", cfg.TagPrefix+"example"); err != nil {
-		return fmt.Errorf("invalid Git Flow tag prefix %q: %w", cfg.TagPrefix, err)
 	}
 
 	production := "refs/heads/" + cfg.ProductionBranch
-	exists, err := s.refExists(ctx, repoPath, production)
-	if err != nil {
-		return err
+	var (
+		valErrs                 [6]error
+		prodExists, devExists   bool
+		prodRefErr, devRefErr   error
+	)
+	checks := [6]struct {
+		namespace, name, wrap string
+	}{
+		{"refs/heads/", cfg.ProductionBranch, ""},
+		{"refs/heads/", cfg.DevelopBranch, ""},
+		{"refs/heads/", cfg.FeaturePrefix + "example", fmt.Sprintf("invalid Git Flow prefix %q", cfg.FeaturePrefix)},
+		{"refs/heads/", cfg.ReleasePrefix + "example", fmt.Sprintf("invalid Git Flow prefix %q", cfg.ReleasePrefix)},
+		{"refs/heads/", cfg.HotfixPrefix + "example", fmt.Sprintf("invalid Git Flow prefix %q", cfg.HotfixPrefix)},
+		{"refs/tags/", cfg.TagPrefix + "example", fmt.Sprintf("invalid Git Flow tag prefix %q", cfg.TagPrefix)},
 	}
-	if !exists {
+
+	group, gctx := errgroup.WithContext(ctx)
+	for i, check := range checks {
+		group.Go(func() error {
+			err := s.validateRef(gctx, repoPath, check.namespace, check.name)
+			if err != nil && check.wrap != "" {
+				err = fmt.Errorf("%s: %w", check.wrap, err)
+			}
+			valErrs[i] = err
+			return err
+		})
+	}
+	if validName(cfg.ProductionBranch) && cfg.ProductionBranch != "HEAD" {
+		group.Go(func() error {
+			var err error
+			prodExists, err = s.refExists(gctx, repoPath, production)
+			prodRefErr = err
+			return err
+		})
+	}
+	if validName(cfg.DevelopBranch) && cfg.DevelopBranch != "HEAD" {
+		group.Go(func() error {
+			var err error
+			devExists, err = s.refExists(gctx, repoPath, "refs/heads/"+cfg.DevelopBranch)
+			devRefErr = err
+			return err
+		})
+	}
+	if groupErr := group.Wait(); groupErr != nil {
+		for _, e := range valErrs {
+			if firstRealErr(ctx, e) != nil {
+				return e
+			}
+		}
+		if firstRealErr(ctx, prodRefErr) != nil {
+			return prodRefErr
+		}
+		if firstRealErr(ctx, devRefErr) != nil {
+			return devRefErr
+		}
+		return groupErr
+	}
+	if !prodExists {
 		return fmt.Errorf("production branch %q has no commits or does not exist", cfg.ProductionBranch)
 	}
-	exists, err = s.refExists(ctx, repoPath, "refs/heads/"+cfg.DevelopBranch)
-	if err != nil {
-		return err
-	}
-	if !exists {
+	if !devExists {
 		if _, err := s.runner.Run(ctx, repoPath, "branch", "--no-track", "--", cfg.DevelopBranch, production); err != nil {
 			return fmt.Errorf("create develop branch %q: %w", cfg.DevelopBranch, err)
 		}
@@ -161,8 +227,9 @@ func (s *Service) Init(ctx context.Context, repoPath string, cfg model.GitFlowCo
 }
 
 func (s *Service) Start(ctx context.Context, repoPath string, kind model.GitFlowKind, name string) (result model.BranchOpResult, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	lock := s.repoLock(repoPath)
+	lock.Lock()
+	defer lock.Unlock()
 	defer func() { s.publish(repoPath, err) }()
 
 	result = model.BranchOpResult{Operation: "git-flow-start", Target: name}
@@ -180,8 +247,9 @@ func (s *Service) Start(ctx context.Context, repoPath string, kind model.GitFlow
 }
 
 func (s *Service) Finish(ctx context.Context, repoPath string, kind model.GitFlowKind, name string, opts FinishOptions) (result model.BranchOpResult, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	lock := s.repoLock(repoPath)
+	lock.Lock()
+	defer lock.Unlock()
 	defer func() { s.publish(repoPath, err) }()
 
 	result = model.BranchOpResult{Operation: "git-flow-finish", Target: name}
@@ -189,55 +257,117 @@ func (s *Service) Finish(ctx context.Context, repoPath string, kind model.GitFlo
 	if err != nil {
 		return result, err
 	}
-	short, full, _, err := s.topicBranch(ctx, repoPath, cfg, kind, name)
+	short, full, _, err := topicBranchNames(cfg, kind, name)
 	if err != nil {
 		return result, err
 	}
 	result.Target = full
-	status, err := s.runner.Run(ctx, repoPath, "status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none")
-	if err != nil {
-		return result, err
-	}
-	if status != "" {
-		return result, ErrDirtyWorkingTree
-	}
-	state, err := s.branches.OperationState(ctx, repoPath)
-	if err != nil {
-		return result, err
-	}
-	if state.InProgress {
-		return result, fmt.Errorf("finish the current Git %s before finishing Git Flow", state.Kind)
-	}
 
 	targets := []string{cfg.DevelopBranch}
 	toProduction := kind != model.FlowFeature
 	if toProduction {
 		targets = []string{cfg.ProductionBranch, cfg.DevelopBranch}
 	}
-	for _, name := range append([]string{full}, targets...) {
-		if err := s.validateRef(ctx, repoPath, "refs/heads/", name); err != nil {
-			return result, err
-		}
-		exists, err := s.refExists(ctx, repoPath, "refs/heads/"+name)
-		if err != nil {
-			return result, err
-		}
-		if !exists {
-			return result, fmt.Errorf("local branch %q does not exist", name)
-		}
-	}
-
+	required := append([]string{full}, targets...)
 	topicRef := "refs/heads/" + full
+
+	var (
+		fullRefErr    error
+		dirtyErr      error
+		opErr         error
+		targetRefErrs = make([]error, len(targets))
+		existingErr   error
+		existingLines []string
+		tagErr        error
+		createTag     bool
+	)
+	group, gctx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		fullRefErr = s.validateRef(gctx, repoPath, "refs/heads/", full)
+		return fullRefErr
+	})
+	group.Go(func() error {
+		status, err := s.runner.RunBytes(gctx, repoPath, "--no-optional-locks", "status", "--porcelain", "--no-renames", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+		if err != nil {
+			dirtyErr = err
+			return err
+		}
+		if len(status) > 0 {
+			dirtyErr = ErrDirtyWorkingTree
+			return ErrDirtyWorkingTree
+		}
+		return nil
+	})
+	group.Go(func() error {
+		state, err := s.branches.InProgressOperation(gctx, repoPath)
+		if err != nil {
+			opErr = err
+			return err
+		}
+		if state.InProgress {
+			opErr = fmt.Errorf("finish the current Git %s before finishing Git Flow", state.Kind)
+			return opErr
+		}
+		return nil
+	})
+	for i, target := range targets {
+		group.Go(func() error {
+			targetRefErrs[i] = s.validateRef(gctx, repoPath, "refs/heads/", target)
+			return targetRefErrs[i]
+		})
+	}
+	group.Go(func() error {
+		args := make([]string, 0, 2+len(required))
+		args = append(args, "for-each-ref", "--format=%(refname)")
+		for _, branchName := range required {
+			args = append(args, "refs/heads/"+branchName)
+		}
+		var err error
+		existingLines, err = s.runner.RunLines(gctx, repoPath, args...)
+		existingErr = err
+		return err
+	})
 	tag := ""
 	if toProduction && !opts.NoTag {
 		tag = cfg.TagPrefix + short
-		create, err := s.checkTag(ctx, repoPath, tag, topicRef, "refs/heads/"+cfg.ProductionBranch)
-		if err != nil {
-			return result, err
+		group.Go(func() error {
+			var err error
+			createTag, err = s.checkTag(gctx, repoPath, tag, topicRef, "refs/heads/"+cfg.ProductionBranch)
+			tagErr = err
+			return err
+		})
+	}
+	if groupErr := group.Wait(); groupErr != nil {
+		for _, e := range []error{fullRefErr, dirtyErr, opErr} {
+			if firstRealErr(ctx, e) != nil {
+				return result, e
+			}
 		}
-		if !create {
-			tag = ""
+		for _, e := range targetRefErrs {
+			if firstRealErr(ctx, e) != nil {
+				return result, e
+			}
 		}
+		if firstRealErr(ctx, existingErr) != nil {
+			return result, existingErr
+		}
+		if firstRealErr(ctx, tagErr) != nil {
+			return result, tagErr
+		}
+		return result, groupErr
+	}
+
+	existing := make(map[string]bool, len(existingLines))
+	for _, ref := range existingLines {
+		existing[ref] = true
+	}
+	for _, branchName := range required {
+		if !existing["refs/heads/"+branchName] {
+			return result, fmt.Errorf("local branch %q does not exist", branchName)
+		}
+	}
+	if tag != "" && !createTag {
+		tag = ""
 	}
 	for _, target := range targets {
 		if err := s.mergeInto(ctx, repoPath, &result, topicRef, target); err != nil {
@@ -314,7 +444,7 @@ func prefixAndBase(cfg model.GitFlowConfig, kind model.GitFlowKind) (prefix, bas
 	return "", ""
 }
 
-func (s *Service) topicBranch(ctx context.Context, repoPath string, cfg model.GitFlowConfig, kind model.GitFlowKind, name string) (short, full, base string, err error) {
+func topicBranchNames(cfg model.GitFlowConfig, kind model.GitFlowKind, name string) (short, full, base string, err error) {
 	prefix, base := prefixAndBase(cfg, kind)
 	if prefix == "" {
 		return "", "", "", fmt.Errorf("invalid Git Flow kind %q", kind)
@@ -327,8 +457,26 @@ func (s *Service) topicBranch(ctx context.Context, repoPath string, cfg model.Gi
 	if full == cfg.ProductionBranch || full == cfg.DevelopBranch {
 		return "", "", "", fmt.Errorf("Git Flow branch %q matches a base branch", full)
 	}
+	return short, full, base, nil
+}
+
+func (s *Service) topicBranch(ctx context.Context, repoPath string, cfg model.GitFlowConfig, kind model.GitFlowKind, name string) (short, full, base string, err error) {
+	short, full, base, err = topicBranchNames(cfg, kind, name)
+	if err != nil {
+		return "", "", "", err
+	}
 	err = s.validateRef(ctx, repoPath, "refs/heads/", full)
 	return short, full, base, err
+}
+
+func firstRealErr(parent context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) && parent.Err() == nil {
+		return nil
+	}
+	return err
 }
 
 func validName(name string) bool {

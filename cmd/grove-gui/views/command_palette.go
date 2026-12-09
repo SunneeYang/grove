@@ -6,6 +6,7 @@ import (
 
 	"grove/cmd/grove-gui/theme"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
 )
 
@@ -19,17 +20,52 @@ func newCommandPaletteState() *command.State {
 	return st
 }
 
+var buildPaletteItems = buildCommandPaletteItems
+
 func commandPaletteModal(read func() *ViewModel, _ func() theme.Palette, act Actions, splits *SplitState) {
 	if splits == nil || splits.commandPalette == nil {
 		return
 	}
-	var handlers map[string]func()
+	type paletteData struct {
+		items    []command.Item
+		handlers map[string]func()
+	}
+	type paletteKey struct {
+		open         bool
+		sidebarRev   uint64
+		refsRev      uint64
+		shortcutsRev uint64
+		extLabels    [3]string
+	}
+	closedData := &paletteData{}
+	var lastKey paletteKey
+	var lastData *paletteData
+	var lastHandlers map[string]func()
+	built := ui.NewMemo(func() *paletteData {
+		if !splits.commandPalette.Open.Get() {
+			return closedData
+		}
+		vm := read()
+		key := paletteKey{
+			open:         true,
+			sidebarRev:   vm.SidebarRevision,
+			refsRev:      vm.RefsRevision,
+			shortcutsRev: vm.ShortcutsRevision,
+			extLabels:    vm.ExternalMenuLabels(),
+		}
+		if lastData != nil && key.sidebarRev != 0 && key.refsRev != 0 && key.shortcutsRev != 0 && key == lastKey {
+			return lastData
+		}
+		items, handlers := buildPaletteItems(vm, splits, read, act)
+		lastKey = key
+		lastHandlers = handlers
+		lastData = &paletteData{items: items, handlers: handlers}
+		return lastData
+	})
 	command.Palette(splits.commandPalette, func() []command.Item {
-		var items []command.Item
-		items, handlers = buildCommandPaletteItems(read(), splits, read, act)
-		return items
+		return built.Get().items
 	}, func(id string) {
-		safeCall(handlers[id])
+		safeCall(lastHandlers[id])
 	})
 }
 

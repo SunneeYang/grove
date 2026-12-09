@@ -238,14 +238,7 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 func settingsSheetStyle(palette settingsPalette) s.Attr {
 	return s.Of(s.Radius(theme.RadiusModal), s.BorderWidth(1), s.Overflow(s.Clip),
 		palette.style(func(p theme.Palette) s.Attr {
-			shadows := modalShadow
-			if !p.Dark {
-				shadows = []s.BoxShadow{
-					{Y: 2, Blur: 8, Color: s.RGBA(0, 0, 0, .08)},
-					{Y: 18, Blur: 48, Color: s.RGBA(0, 0, 0, .16)},
-				}
-			}
-			return s.Of(s.Background(p.BgElevated), s.BorderColor(p.BorderStrong), s.Shadow(shadows))
+			return s.Of(s.Background(p.BgElevated), s.BorderColor(p.BorderStrong), s.Shadow(modalShadowFor(p)))
 		}))
 }
 

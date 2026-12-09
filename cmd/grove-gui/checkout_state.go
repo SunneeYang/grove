@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"grove/cmd/grove-gui/views"
 	"grove/internal/core/branch"
@@ -40,20 +41,18 @@ func (c *Controller) activateTag(tag model.TagInfo) {
 		}
 		d := *c.vm.ActionDialog
 		target := c.vm.SelectedWorktreePath
-		c.startLocked(func() {
-			detail, err := c.services.Load().history.GetCommitDetail(c.ctx, target, d.Base)
+		loadLocked(c, &c.tagDetailRequest, func(ctx context.Context) (model.CommitItem, error) {
+			return c.services.Load().history.GetCommitDetail(ctx, target, d.Base)
+		}, func(detail model.CommitItem, err error) {
 			if err != nil {
 				return
 			}
-			c.update(func() bool {
-				if active := c.vm.ActionDialog; active == nil || active.ID != d.ID || active.Kind != views.ActionCheckoutCommit {
-					return false
-				}
-				next := *c.vm.ActionDialog
-				next.Commit = detail
-				c.vm.ActionDialog = &next
-				return true
-			})
+			if active := c.vm.ActionDialog; active == nil || active.ID != d.ID || active.Kind != views.ActionCheckoutCommit {
+				return
+			}
+			next := *c.vm.ActionDialog
+			next.Commit = detail
+			c.vm.ActionDialog = &next
 		})
 		return true
 	})
@@ -124,7 +123,8 @@ func (c *Controller) runCheckoutLocked(d views.ActionDialog, saveStash bool) {
 	var guard views.ActionDialog
 	c.vm.SyncRunning = true
 	c.writeLocked(target, "Checking out…", func(ctx context.Context) error {
-		state, err := c.branch.OperationState(ctx, target)
+		services := c.services.Load()
+		state, err := services.branch.InProgressOperation(ctx, target)
 		if err != nil {
 			return err
 		}
@@ -132,18 +132,8 @@ func (c *Controller) runCheckoutLocked(d views.ActionDialog, saveStash bool) {
 			return errors.New("Continue or abort the current operation first.")
 		}
 		local := checkoutLocalName(d.Target)
-		if d.Target.IsRemote {
-			branches, err := c.branch.ListBranches(ctx, target)
-			if err != nil {
-				return err
-			}
-			localRef := "refs/heads/" + local
-			if slices.ContainsFunc(branches, func(b model.BranchInfo) bool { return b.FullRef == localRef }) {
-				ref = localRef
-			}
-		}
 		checkWorktrees := func() (bool, error) {
-			worktrees, err := c.services.Load().worktree.List(ctx, target)
+			worktrees, err := services.worktree.List(ctx, target)
 			if err != nil {
 				return false, err
 			}
@@ -153,18 +143,53 @@ func (c *Controller) runCheckoutLocked(d views.ActionDialog, saveStash bool) {
 			}
 			return false, nil
 		}
-		if saveStash && !detach {
-			if held, err := checkWorktrees(); held || err != nil {
-				return err
+		needBranches := d.Target.IsRemote
+		needWorktrees := saveStash && !detach
+		if needBranches && needWorktrees {
+			var (
+				branches    []model.BranchInfo
+				branchErr   error
+				held        bool
+				worktreeErr error
+				reads       sync.WaitGroup
+			)
+			reads.Go(func() { branches, branchErr = services.branch.ListBranches(ctx, target) })
+			reads.Go(func() { held, worktreeErr = checkWorktrees() })
+			reads.Wait()
+			if branchErr != nil {
+				return branchErr
+			}
+			localRef := "refs/heads/" + local
+			if slices.ContainsFunc(branches, func(b model.BranchInfo) bool { return b.FullRef == localRef }) {
+				ref = localRef
+			}
+			if worktreeErr != nil || held {
+				return worktreeErr
+			}
+		} else {
+			if needBranches {
+				branches, err := services.branch.ListBranches(ctx, target)
+				if err != nil {
+					return err
+				}
+				localRef := "refs/heads/" + local
+				if slices.ContainsFunc(branches, func(b model.BranchInfo) bool { return b.FullRef == localRef }) {
+					ref = localRef
+				}
+			}
+			if needWorktrees {
+				if held, err := checkWorktrees(); held || err != nil {
+					return err
+				}
 			}
 		}
 		switch {
 		case saveStash:
-			_, err = c.branch.StashAndSwitch(ctx, target, ref, detach)
+			_, err = services.branch.StashAndSwitch(ctx, target, ref, detach)
 		case detach:
-			_, err = c.branch.CheckoutCommit(ctx, target, ref)
+			_, err = services.branch.CheckoutCommit(ctx, target, ref)
 		default:
-			_, err = c.branch.Switch(ctx, target, ref)
+			_, err = services.branch.Switch(ctx, target, ref)
 		}
 		if err == nil || saveStash {
 			return err

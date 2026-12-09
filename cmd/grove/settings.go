@@ -85,13 +85,16 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 	}
 	old := m.cfg
 	m.cfg = &next
-	m.svc = m.svc.withConfig(m.cfg)
+	oldSvc := m.svc
+	m.svc = oldSvc.withConfig(m.cfg)
+	oldSvc.close()
 	if old.UI.Appearance != next.UI.Appearance {
 		applyAppearance(next.UI.Appearance, m.systemDark)
 		m.styles = NewStyles()
 	}
 	m.invalidateWatchLoads()
-	m.watchRepos()
+	m.repoCache.clear()
+	watchCmd := m.watchRepos()
 	m.groups = slices.Clone(next.Groups.Order)
 	if old.UI.DiffMode != next.UI.DiffMode {
 		if m.stage.split != (next.UI.DiffMode == config.DiffSideBySide) {
@@ -102,15 +105,15 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 	if workspaceSettingsChanged(old, &next) {
 		m.busy = "Scanning repositories…"
 		m.stopLoads()
-		return m.Init()
+		return tea.Batch(watchCmd, m.Init())
 	}
 	if old.Diff != next.Diff || old.UI.IgnoreWhitespace != next.UI.IgnoreWhitespace {
-		return m.loadPatch(false)
+		return tea.Batch(watchCmd, m.loadPatch(false))
 	}
 	if old.UI.HideFormatting != next.UI.HideFormatting || old.UI.IgnoreComments != next.UI.IgnoreComments {
 		m.applyDiffFilters()
 	}
-	return nil
+	return watchCmd
 }
 
 type configWrites struct {

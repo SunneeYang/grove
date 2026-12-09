@@ -15,6 +15,7 @@ import (
 
 	"grove/internal/core/branch"
 	"grove/internal/core/diff"
+	"grove/internal/core/gitexec"
 	"grove/internal/core/gitflow"
 	"grove/internal/core/model"
 	"grove/internal/core/stash"
@@ -103,7 +104,7 @@ func (d *dialog) loadTrees(trees []model.WorktreeInfo, err error) {
 func (m *app) openHealth(path string) tea.Cmd {
 	d := &dialog{kind: "health", repoPath: path, loading: true, options: defaultMaintenance()}
 	m.dialog = d
-	ctx, svc := m.ctx, m.svc.health
+	ctx, svc := gitexec.WithBackground(m.ctx), m.svc.health
 	return func() tea.Msg {
 		report, err := svc.CheckRepo(ctx, path)
 		return healthMsg{d, report, err}
@@ -207,7 +208,7 @@ func (m *app) openCommit(amend bool) tea.Cmd {
 	}
 	m.dialog = d
 	if amend {
-		ctx, svc, path := m.ctx, m.svc.history, d.target
+		ctx, svc, path := gitexec.WithBackground(m.ctx), m.svc.history, d.target
 		return func() tea.Msg {
 			c, err := svc.GetCommitDetail(ctx, path, "HEAD")
 			return amendSubjectMsg{d, c.Subject, c.Body, err}
@@ -691,7 +692,7 @@ func (m *app) loadLFSDialog(d *dialog, locks bool) tea.Cmd {
 	d.locks, d.loading, d.index, d.err = locks, true, 0, nil
 	d.loadID++
 	id := d.loadID
-	ctx, svc, target := m.ctx, m.svc.lfs, d.target
+	ctx, svc, target := gitexec.WithBackground(m.ctx), m.svc.lfs, d.target
 	return func() tea.Msg {
 		msg := lfsDialogMsg{origin: d, id: id, locks: locks}
 		if err := requireCheckout(target); err != nil {
@@ -1059,7 +1060,7 @@ func (m *app) commitKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 		d.toggles[0].checked = !d.checked(0)
 		d.err = nil
 		if d.checked(0) && d.value(0) == "" && d.value(1) == "" {
-			ctx, svc, path := m.ctx, m.svc.history, d.target
+			ctx, svc, path := gitexec.WithBackground(m.ctx), m.svc.history, d.target
 			return func() tea.Msg {
 				c, err := svc.GetCommitDetail(ctx, path, "HEAD")
 				return amendSubjectMsg{d, c.Subject, c.Body, err}

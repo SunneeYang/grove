@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -292,5 +293,206 @@ func TestRunnerBoundsBlobStdout(t *testing.T) {
 	got, err = runner.RunBytesLimited(t.Context(), repo, int64(len(payload)-1), args...)
 	if err == nil || len(got) != 0 {
 		t.Fatalf("over the limit read %d bytes: %v", len(got), err)
+	}
+}
+
+func TestRunnerRunToAndPathCacheInvalidation(t *testing.T) {
+	repo, git := newTestRepo(t)
+	writeTestFile(t, repo, "a.txt", "a\n")
+	writeTestFile(t, repo, "b.txt", "b\n")
+	git("add", "--", ".")
+	runner := NewRunner(2)
+
+	want, err := runner.RunBytes(t.Context(), repo, "ls-files", "--cached", "-z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var streamed bytes.Buffer
+	if err := runner.RunTo(t.Context(), repo, &streamed, "ls-files", "--cached", "-z"); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(streamed.Bytes(), want) {
+		t.Fatalf("RunTo = %q, want %q", streamed.Bytes(), want)
+	}
+	var errOut bytes.Buffer
+	err = runner.RunTo(t.Context(), repo, &errOut, "rev-parse", "--verify", "refs/heads/missing")
+	var gitErr *GitError
+	if !errors.As(err, &gitErr) || gitErr.ExitCode <= 0 {
+		t.Fatalf("RunTo error = %v", err)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	bin := t.TempDir()
+	script := "#!/bin/sh\nprintf 'override\\n'\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := runner.Run(t.Context(), repo, "--version")
+	if err != nil || out != "override\n" {
+		t.Fatalf("PATH cache did not invalidate: out = %q, err = %v", out, err)
+	}
+}
+
+func TestRunnerPriorityForegroundPreemptsBackground(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake Git executable requires a POSIX shell")
+	}
+	if IsBackground(nil) || IsBackground(t.Context()) || !IsBackground(WithBackground(t.Context())) || !IsBackground(WithBackground(nil)) {
+		t.Fatal("background context helpers returned unexpected values")
+	}
+	for _, tc := range []struct{ maxTotal, wantBG int }{
+		{1, 1}, {2, 1}, {3, 1}, {4, 2}, {6, 4}, {8, 6}, {9, 6}, {12, 8},
+	} {
+		if got := newPrioritySem(tc.maxTotal).maxBG; got != tc.wantBG {
+			t.Errorf("maxBG(%d) = %d, want %d", tc.maxTotal, got, tc.wantBG)
+		}
+	}
+
+	bin := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"case \"$1\" in\n" +
+		"  hold) : > \"$2\"; exec sleep 30 ;;\n" +
+		"  mark) printf '%s\\n' \"$2\" >> \"$3\"; printf '%s\\n' \"$2\" ;;\n" +
+		"  *) printf 'ran\\n' ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	waitFile := func(path string) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(path); err == nil {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", path)
+	}
+
+	// Part 1: Background saturates bgLimit=2 on a 4-slot runner, while foreground runs immediately.
+	runner := NewRunner(4)
+	defer runner.Close()
+	bgCtx, cancelBG := context.WithCancel(WithBackground(t.Context()))
+	defer cancelBG()
+
+	var bgWG sync.WaitGroup
+	for _, name := range []string{"bg1", "bg2"} {
+		started := filepath.Join(bin, name)
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			if _, err := runner.Run(bgCtx, bin, "hold", started); err != nil && bgCtx.Err() == nil {
+				t.Errorf("background hold %s failed unexpectedly: %v", name, err)
+			}
+		}()
+		waitFile(started)
+	}
+
+	// 3rd background request must wait (and cancel cleanly without leaking slots).
+	queuedBG, stopQueuedBG := context.WithTimeout(WithBackground(t.Context()), 60*time.Millisecond)
+	defer stopQueuedBG()
+	if out, err := runner.Run(queuedBG, bin, "probe"); !errors.Is(err, context.DeadlineExceeded) || out != "" {
+		t.Fatalf("3rd background command bypassed bgLimit: out=%q, err=%v", out, err)
+	}
+
+	// Foreground requests must execute immediately despite saturated background slots.
+	var fgWG sync.WaitGroup
+	for range 2 {
+		fgWG.Add(1)
+		go func() {
+			defer fgWG.Done()
+			fgCtx, stopFG := context.WithTimeout(t.Context(), 10*time.Second)
+			defer stopFG()
+			out, err := runner.Run(fgCtx, bin, "probe")
+			if err != nil || out != "ran\n" {
+				t.Errorf("foreground probe failed while bg saturated: out=%q, err=%v", out, err)
+			}
+		}()
+	}
+	fgWG.Wait()
+
+	cancelBG()
+	bgWG.Wait()
+
+	// Part 2: When all slots are full (maxConcurrent=1), queued foreground wakes ahead of queued background.
+	single := NewRunner(1)
+	defer single.Close()
+	holdCtx, cancelHold := context.WithCancel(t.Context())
+	defer cancelHold()
+	holdMarker := filepath.Join(bin, "single-hold")
+	orderFile := filepath.Join(bin, "order.txt")
+	holdDone := make(chan struct{})
+	go func() {
+		defer close(holdDone)
+		if _, err := single.Run(holdCtx, bin, "hold", holdMarker); err != nil && holdCtx.Err() == nil {
+			t.Errorf("single hold failed unexpectedly: %v", err)
+		}
+	}()
+	waitFile(holdMarker)
+
+	waitQueued := func(wantFG, wantBG int) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			single.sem.mu.Lock()
+			fgN, bgN := len(single.sem.fgWait), len(single.sem.bgWait)
+			single.sem.mu.Unlock()
+			if fgN == wantFG && bgN == wantBG {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for queues fg=%d bg=%d", wantFG, wantBG)
+	}
+
+	var orderWG sync.WaitGroup
+	orderWG.Add(2)
+	go func() {
+		defer orderWG.Done()
+		if _, err := single.Run(WithBackground(t.Context()), bin, "mark", "bg", orderFile); err != nil {
+			t.Errorf("queued bg failed: %v", err)
+		}
+	}()
+	waitQueued(0, 1)
+	go func() {
+		defer orderWG.Done()
+		if _, err := single.Run(t.Context(), bin, "mark", "fg", orderFile); err != nil {
+			t.Errorf("queued fg failed: %v", err)
+		}
+	}()
+	waitQueued(1, 1)
+
+	cancelHold()
+	<-holdDone
+	orderWG.Wait()
+
+	rawOrder, err := os.ReadFile(orderFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(rawOrder)); got != "fg\nbg" {
+		t.Fatalf("wake order = %q, want %q", got, "fg\nbg")
+	}
+}
+
+func TestRunnerRunBytesWithStdin(t *testing.T) {
+	repo, _ := newTestRepo(t)
+	runner := NewRunner(2)
+	defer runner.Close()
+	payload := []byte("bin\x00\xff\r\npayload")
+	hash, err := runner.RunBytesWithStdin(t.Context(), repo, payload, "hash-object", "-w", "--stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oid := strings.TrimSpace(string(hash))
+	out, err := runner.RunBytesWithStdin(t.Context(), repo, []byte(oid+"\n"), "cat-file", "--batch")
+	if err != nil || !bytes.Contains(out, payload) {
+		t.Fatalf("RunBytesWithStdin cat-file = %q, err = %v", out, err)
 	}
 }

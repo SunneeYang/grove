@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -91,49 +93,74 @@ func (s *Service) CheckRepo(ctx context.Context, repoPath string) (report model.
 		}
 	}()
 
-	commonDir, err := s.commonDir(ctx, repoPath)
-	if err != nil {
-		return report, err
-	}
-	report.GitObjectsBytes, err = directoryBytes(ctx, filepath.Join(commonDir, "objects"))
-	if err != nil {
-		return report, err
-	}
-	report.LFSBytes, err = directoryBytes(ctx, filepath.Join(commonDir, "lfs"))
-	if err != nil {
+	var (
+		gitObjectsBytes   int64
+		lfsBytes          int64
+		prunableWorktrees int
+		cleanableRefs     []string
+		fileCount         int
+		perfValues        map[string]string
+	)
+	group, gctx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		worktrees, err := s.runner.Run(gctx, repoPath, "worktree", "list", "--porcelain", "-z")
+		if err != nil {
+			return err
+		}
+		for field := range strings.SplitSeq(worktrees, "\x00") {
+			if field == "prunable" || strings.HasPrefix(field, "prunable ") {
+				prunableWorktrees++
+			}
+		}
+		return nil
+	})
+	group.Go(func() error {
+		var err error
+		fileCount, err = s.fileCount(gctx, repoPath)
+		return err
+	})
+	group.Go(func() error {
+		var err error
+		perfValues, err = s.perfConfigValues(gctx, repoPath)
+		return err
+	})
+	group.Go(func() error {
+		commonDir, err := s.commonDir(gctx, repoPath)
+		if err != nil {
+			return err
+		}
+		sub, sctx := errgroup.WithContext(gctx)
+		sub.Go(func() error {
+			var err error
+			gitObjectsBytes, err = directoryBytes(sctx, filepath.Join(commonDir, "objects"))
+			return err
+		})
+		sub.Go(func() error {
+			var err error
+			lfsBytes, err = directoryBytes(sctx, filepath.Join(commonDir, "lfs"))
+			return err
+		})
+		sub.Go(func() error {
+			var err error
+			cleanableRefs, err = s.cleanableRefs(sctx, repoPath, commonDir)
+			return err
+		})
+		return sub.Wait()
+	})
+	if err = group.Wait(); err != nil {
 		return report, err
 	}
 
-	worktrees, err := s.runner.Run(ctx, repoPath, "worktree", "list", "--porcelain", "-z")
-	if err != nil {
-		return report, err
-	}
-	for field := range strings.SplitSeq(worktrees, "\x00") {
-		if field == "prunable" || strings.HasPrefix(field, "prunable ") {
-			report.PrunableWorktrees++
-		}
-	}
-	report.CleanableRefs, err = s.cleanableRefs(ctx, repoPath, commonDir)
-	if err != nil {
-		return report, err
-	}
+	report.GitObjectsBytes = gitObjectsBytes
+	report.LFSBytes = lfsBytes
+	report.PrunableWorktrees = prunableWorktrees
+	report.CleanableRefs = cleanableRefs
 	for _, ref := range report.CleanableRefs {
 		report.CleanableRefCounts[cleanableRefPrefix(ref, s.cfg)]++
 	}
-
-	report.FileCount, err = s.fileCount(ctx, repoPath)
-	if err != nil {
-		return report, err
-	}
+	report.FileCount = fileCount
 	for _, key := range s.perfConfigKeys(report.FileCount) {
-		value, err := s.runner.Run(ctx, repoPath, "config", "--get", key)
-		if err != nil {
-			var gitErr *gitexec.GitError
-			if !errors.As(err, &gitErr) || gitErr.ExitCode != 1 || gitErr.Stderr != "" {
-				return report, err
-			}
-		}
-		if strings.TrimRight(value, "\r\n") != "true" {
+		if perfValues[strings.ToLower(key)] != "true" {
 			report.MissingPerfConfig = append(report.MissingPerfConfig, key)
 		}
 	}
@@ -161,12 +188,13 @@ func (s *Service) CheckRepo(ctx context.Context, repoPath string) (report model.
 }
 
 func (s *Service) CheckAll(ctx context.Context, repoPaths []string) ([]model.HealthReport, error) {
+	bgCtx := gitexec.WithBackground(ctx)
 	reports := make([]model.HealthReport, len(repoPaths))
 	var group errgroup.Group
 	group.SetLimit(max(1, s.cfg.ScanConcurrency))
 	for i, repoPath := range repoPaths {
 		group.Go(func() error {
-			reports[i], _ = s.CheckRepo(ctx, repoPath)
+			reports[i], _ = s.CheckRepo(bgCtx, repoPath)
 			return ctx.Err()
 		})
 	}
@@ -195,53 +223,98 @@ func (s *Service) RunMaintenance(ctx context.Context, repoPath string, opts mode
 		return result, err
 	}
 
-	record := func(action, output string, err error) {
+	makeStep := func(action, output string, stepErr error) model.MaintenanceStepResult {
 		step := model.MaintenanceStepResult{Action: action, Output: output}
-		if err != nil {
-			step.Error = err.Error()
+		if stepErr != nil {
+			step.Error = stepErr.Error()
 		}
-		result.Steps = append(result.Steps, step)
+		return step
 	}
-	runGit := func(args ...string) {
+	record := func(action, output string, stepErr error) {
+		result.Steps = append(result.Steps, makeStep(action, output, stepErr))
+	}
+	execGitStep := func(args ...string) model.MaintenanceStepResult {
 		action := "git " + strings.Join(args, " ")
 		if opts.DryRun {
-			record(action, "Dry run", nil)
-			return
+			return makeStep(action, "Dry run", nil)
 		}
-		output, err := s.runner.Run(ctx, repoPath, args...)
-		record(action, output, err)
+		output, stepErr := s.runner.Run(ctx, repoPath, args...)
+		return makeStep(action, output, stepErr)
+	}
+	runGit := func(args ...string) {
+		result.Steps = append(result.Steps, execGitStep(args...))
+	}
+
+	// Start read-only fileCount early so it overlaps with prune/ref cleanup/pack-refs.
+	var (
+		fileCount     int
+		fileCountErr  error
+		fileCountDone chan struct{}
+	)
+	if opts.EnablePerfConfig {
+		fileCountDone = make(chan struct{})
+		go func() {
+			defer close(fileCountDone)
+			fileCount, fileCountErr = s.fileCount(ctx, repoPath)
+		}()
 	}
 
 	if opts.PruneLFS {
 		if opts.DryRun {
 			record("git lfs prune", "Dry run", nil)
 		} else {
-			output, err := s.runner.RunLFS(ctx, repoPath, "prune")
-			record("git lfs prune", output, err)
+			output, stepErr := s.runner.RunLFS(ctx, repoPath, "prune")
+			record("git lfs prune", output, stepErr)
 		}
 	}
 	if opts.PruneWorktrees {
 		runGit("worktree", "prune")
 	}
 	if opts.CleanAgentRefs {
-		refs, output, err := s.cleanAgentRefs(ctx, repoPath, commonDir, opts.DryRun)
+		refs, output, stepErr := s.cleanAgentRefs(ctx, repoPath, commonDir, opts.DryRun)
 		result.DeletedRefs = refs
-		record("git update-ref --stdin", output, err)
+		record("git update-ref --stdin", output, stepErr)
 	}
 	if opts.PackRefs {
 		runGit("pack-refs", "--all")
-		runGit("commit-graph", "write", "--reachable", "--changed-paths")
+	}
+
+	// commit-graph writes objects/info/commit-graph while EnablePerfConfig writes
+	// git config; both can overlap after pack-refs and join before GC.
+	var (
+		commitGraphStep model.MaintenanceStepResult
+		perfSteps       []model.MaintenanceStepResult
+		overlap         sync.WaitGroup
+	)
+	if opts.PackRefs {
+		overlap.Add(1)
+		go func() {
+			defer overlap.Done()
+			commitGraphStep = execGitStep("commit-graph", "write", "--reachable", "--changed-paths")
+		}()
 	}
 	if opts.EnablePerfConfig {
-		count, err := s.fileCount(ctx, repoPath)
-		if err != nil {
-			record("git ls-files --cached --deduplicate -z", "", err)
-		} else {
-			for _, key := range s.perfConfigKeys(count) {
-				runGit("config", "--worktree", "--replace-all", key, "true")
+		overlap.Add(1)
+		go func() {
+			defer overlap.Done()
+			<-fileCountDone
+			if fileCountErr != nil {
+				perfSteps = append(perfSteps, makeStep("git ls-files --cached --deduplicate -z", "", fileCountErr))
+				return
 			}
-		}
+			for _, key := range s.perfConfigKeys(fileCount) {
+				perfSteps = append(perfSteps, execGitStep("config", "--worktree", "--replace-all", key, "true"))
+			}
+		}()
 	}
+	overlap.Wait()
+	if opts.PackRefs {
+		result.Steps = append(result.Steps, commitGraphStep)
+	}
+	if opts.EnablePerfConfig {
+		result.Steps = append(result.Steps, perfSteps...)
+	}
+
 	if opts.FullGC {
 		runGit("gc", "--prune=now")
 	} else if opts.GC {
@@ -275,12 +348,37 @@ func (s *Service) cleanAgentRefs(ctx context.Context, repoPath, commonDir string
 }
 
 func (s *Service) cleanableRefs(ctx context.Context, repoPath, commonDir string) ([]string, error) {
-	names, err := s.runner.RunLines(ctx, repoPath, "for-each-ref", "--format=%(refname)")
+	if s.cfg == nil {
+		return nil, nil
+	}
+	var patterns []string
+	canFilter := true
+	hasNonEmpty := false
+	for _, prefix := range s.cfg.Health.CleanableRefPrefixes {
+		if prefix == "" {
+			continue
+		}
+		hasNonEmpty = true
+		if strings.HasPrefix(prefix, "refs/") && strings.HasSuffix(prefix, "/") && !strings.ContainsAny(prefix, "*?[") {
+			patterns = append(patterns, prefix)
+		} else {
+			canFilter = false
+		}
+	}
+	if !hasNonEmpty {
+		return nil, nil
+	}
+	args := []string{"for-each-ref", "--format=%(refname)"}
+	if canFilter {
+		args = append(args, patterns...)
+	}
+	names, err := s.runner.RunLines(ctx, repoPath, args...)
 	if err != nil {
 		return nil, err
 	}
 	var refs []string
 	var worktreeDir string
+	lstatCache := make(map[string]lstatOutcome)
 	for _, ref := range names {
 		if !IsCleanableRef(ref, s.cfg) {
 			continue
@@ -288,20 +386,24 @@ func (s *Service) cleanableRefs(ctx context.Context, repoPath, commonDir string)
 		refDir := commonDir
 		if strings.HasPrefix(ref, "refs/bisect/") || strings.HasPrefix(ref, "refs/rewritten/") || strings.HasPrefix(ref, "refs/worktree/") {
 			if worktreeDir == "" {
-				output, err := s.runner.Run(ctx, repoPath, "rev-parse", "--absolute-git-dir")
-				if err != nil {
-					return nil, err
+				if resolved, ok := gitexec.ResolveGitDir(repoPath); ok {
+					worktreeDir = resolved
+				} else {
+					output, err := s.runner.Run(ctx, repoPath, "rev-parse", "--absolute-git-dir")
+					if err != nil {
+						return nil, err
+					}
+					worktreeDir = strings.TrimSuffix(output, "\n")
 				}
-				worktreeDir = strings.TrimSuffix(output, "\n")
 			}
 			refDir = worktreeDir
 		}
 		// A symlink in a loose ref or reflog path can alias a protected path.
-		refAliased, err := hasSymlink(refDir, ref)
+		refAliased, err := hasSymlink(refDir, ref, lstatCache)
 		if err != nil {
 			return nil, err
 		}
-		logAliased, err := hasSymlink(refDir, "logs/"+ref)
+		logAliased, err := hasSymlink(refDir, "logs/"+ref, lstatCache)
 		if err != nil {
 			return nil, err
 		}
@@ -312,17 +414,35 @@ func (s *Service) cleanableRefs(ctx context.Context, repoPath, commonDir string)
 	return refs, nil
 }
 
-func hasSymlink(dir, path string) (bool, error) {
+type lstatOutcome struct {
+	symlink bool
+	missing bool
+	err     error
+}
+
+func hasSymlink(dir, path string, cache map[string]lstatOutcome) (bool, error) {
 	for part := range strings.SplitSeq(path, "/") {
 		dir = filepath.Join(dir, part)
-		info, err := os.Lstat(dir)
-		if errors.Is(err, fs.ErrNotExist) {
+		res, ok := cache[dir]
+		if !ok {
+			info, err := os.Lstat(dir)
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				res = lstatOutcome{missing: true}
+			case err != nil:
+				res = lstatOutcome{err: err}
+			default:
+				res = lstatOutcome{symlink: info.Mode()&os.ModeSymlink != 0}
+			}
+			cache[dir] = res
+		}
+		if res.missing {
 			return false, nil
 		}
-		if err != nil {
-			return false, err
+		if res.err != nil {
+			return false, res.err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if res.symlink {
 			return true, nil
 		}
 	}
@@ -333,13 +453,51 @@ func (s *Service) commonDir(ctx context.Context, repoPath string) (string, error
 	if repoPath == "" {
 		return "", errors.New("repository path is empty")
 	}
+	if common, ok := gitexec.ResolveCommonDir(repoPath); ok {
+		return common, nil
+	}
 	output, err := s.runner.Run(ctx, repoPath, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	return strings.TrimSuffix(output, "\n"), err
 }
 
+type nulCounter struct {
+	count int
+}
+
+func (c *nulCounter) Write(p []byte) (int, error) {
+	c.count += bytes.Count(p, []byte{0})
+	return len(p), nil
+}
+
 func (s *Service) fileCount(ctx context.Context, repoPath string) (int, error) {
-	files, err := s.runner.RunBytes(ctx, repoPath, "ls-files", "--cached", "--deduplicate", "-z")
-	return bytes.Count(files, []byte{0}), err
+	var counter nulCounter
+	err := s.runner.RunTo(ctx, repoPath, &counter, "ls-files", "--cached", "--deduplicate", "-z")
+	return counter.count, err
+}
+
+func (s *Service) perfConfigValues(ctx context.Context, repoPath string) (map[string]string, error) {
+	raw, err := s.runner.Run(ctx, repoPath, "config", "--null", "--get-regexp", `^(core\.(untrackedcache|commitgraph|fsmonitor)|feature\.manyfiles)$`)
+	if err != nil {
+		var gitErr *gitexec.GitError
+		if !errors.As(err, &gitErr) || gitErr.ExitCode != 1 || gitErr.Stderr != "" {
+			return nil, err
+		}
+		return nil, nil
+	}
+	values := make(map[string]string, 4)
+	for entry := range strings.SplitSeq(raw, "\x00") {
+		if entry == "" {
+			continue
+		}
+		key, value, hasValue := strings.Cut(entry, "\n")
+		if !hasValue {
+			values[strings.ToLower(key)] = ""
+			continue
+		}
+		// Last entry wins, matching git config --get precedence across config layers.
+		values[strings.ToLower(key)] = strings.TrimRight(value, "\r\n")
+	}
+	return values, nil
 }
 
 func (s *Service) perfConfigKeys(fileCount int) []string {
@@ -351,10 +509,82 @@ func (s *Service) perfConfigKeys(fileCount int) []string {
 }
 
 func directoryBytes(ctx context.Context, path string) (int64, error) {
+	return directoryBytesDepth(ctx, path, 0)
+}
+
+func directoryBytesDepth(ctx context.Context, path string, depth int) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	entries, err := os.ReadDir(path)
+	entries, err := readDirUnsorted(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var size int64
+	var subdirs []string
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		switch {
+		case entry.IsDir():
+			subdirs = append(subdirs, filepath.Join(path, entry.Name()))
+		case entry.Type().IsRegular():
+			info, err := entry.Info()
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return 0, err
+			}
+			size += info.Size()
+		}
+	}
+	if len(subdirs) == 0 {
+		return size, nil
+	}
+	if len(subdirs) <= 2 && depth < 2 {
+		for _, subdir := range subdirs {
+			nested, err := directoryBytesDepth(ctx, subdir, depth+1)
+			if err != nil {
+				return 0, err
+			}
+			size += nested
+		}
+		return size, nil
+	}
+	if len(subdirs) == 1 {
+		nested, err := directoryBytesSeq(ctx, subdirs[0])
+		return size + nested, err
+	}
+	var total atomic.Int64
+	total.Store(size)
+	group, gctx := errgroup.WithContext(ctx)
+	group.SetLimit(min(6, len(subdirs)))
+	for _, subdir := range subdirs {
+		group.Go(func() error {
+			nested, err := directoryBytesSeq(gctx, subdir)
+			if err != nil {
+				return err
+			}
+			total.Add(nested)
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return 0, err
+	}
+	return total.Load(), nil
+}
+
+func directoryBytesSeq(ctx context.Context, path string) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	entries, err := readDirUnsorted(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0, nil
 	}
@@ -368,7 +598,7 @@ func directoryBytes(ctx context.Context, path string) (int64, error) {
 		}
 		switch {
 		case entry.IsDir():
-			nested, err := directoryBytes(ctx, filepath.Join(path, entry.Name()))
+			nested, err := directoryBytesSeq(ctx, filepath.Join(path, entry.Name()))
 			if err != nil {
 				return 0, err
 			}
@@ -385,4 +615,14 @@ func directoryBytes(ctx context.Context, path string) (int64, error) {
 		}
 	}
 	return size, nil
+}
+
+func readDirUnsorted(path string) ([]fs.DirEntry, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := f.ReadDir(-1)
+	_ = f.Close()
+	return entries, err
 }

@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/sync/errgroup"
+
 	"grove/internal/config"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/highlight"
@@ -15,16 +17,24 @@ import (
 )
 
 type Service struct {
-	runner *gitexec.Runner
-	limits config.DiffConfig
-	hl     *highlight.Highlighter
+	runner     *gitexec.Runner
+	limits     config.DiffConfig
+	hl         *highlight.Highlighter
+	tableCache *byteLRU[tableCacheKey, []tableSheet]
+	docCache   *byteLRU[docCacheKey, cachedDoc]
 }
 
 func NewService(runner *gitexec.Runner, cfg *config.Config, hl *highlight.Highlighter) *Service {
 	if cfg == nil {
 		cfg = config.Default()
 	}
-	return &Service{runner: runner, limits: cfg.Diff, hl: hl}
+	return &Service{
+		runner:     runner,
+		limits:     cfg.Diff,
+		hl:         hl,
+		tableCache: newByteLRU[tableCacheKey, []tableSheet](tableCacheMaxEntries, tableCacheMaxBytes),
+		docCache:   newByteLRU[docCacheKey, cachedDoc](docCacheMaxEntries, docCacheMaxBytes),
+	}
 }
 
 type TableDiffOptions struct {
@@ -42,10 +52,23 @@ type DiffOptions struct {
 	ContextLines     int  // Zero uses Git's normal three lines of context.
 	Highlight        bool // Enhance with full-document context, syntax and semantic analysis.
 	IgnoreWhitespace bool
+	// KnownStatus and KnownOldPath let callers that already have a FileChange skip
+	// the redundant pre-diff git status / name-status lookup.
+	KnownStatus  string
+	KnownOldPath string
 }
 
 func (s *Service) status(ctx context.Context, repoPath string, args ...string) (gitexec.Status, error) {
-	command := append([]string{"--no-optional-locks", "--literal-pathspecs", "status", "--porcelain=v2", "--branch", "--renames", "-z"}, args...)
+	return s.statusWithOptions(ctx, repoPath, true, args...)
+}
+
+func (s *Service) statusWithOptions(ctx context.Context, repoPath string, includeBranch bool, args ...string) (gitexec.Status, error) {
+	command := []string{"--no-optional-locks", "--literal-pathspecs", "status", "--porcelain=v2"}
+	if includeBranch {
+		command = append(command, "--branch")
+	}
+	command = append(command, "--renames", "-z")
+	command = append(command, args...)
 	output, err := s.runner.RunBytes(ctx, repoPath, command...)
 	if err != nil {
 		return gitexec.Status{}, err
@@ -58,25 +81,32 @@ func (s *Service) ListChanges(ctx context.Context, repoPath string) ([]model.Fil
 	if err != nil {
 		return nil, err
 	}
+	g, gctx := errgroup.WithContext(ctx)
 	for _, staged := range []bool{false, true} {
 		if staged && status.StagedCount == 0 || !staged && status.UnstagedCount == 0 {
 			continue
 		}
-		counts, err := s.numstat(ctx, repoPath, worktreeCommand(staged))
-		if err != nil {
-			return nil, err
-		}
-		for i := range status.Changes {
-			change := &status.Changes[i]
-			if counts, ok := counts[change.Path]; ok && change.Staged == staged && change.Status != "?" {
-				change.Additions, change.Deletions, change.IsBinary = counts.Additions, counts.Deletions, counts.IsBinary
+		g.Go(func() error {
+			counts, err := s.numstat(gctx, repoPath, worktreeCommand(staged))
+			if err != nil {
+				return err
 			}
-		}
+			for i := range status.Changes {
+				change := &status.Changes[i]
+				if c, ok := counts[change.Path]; ok && change.Staged == staged && change.Status != "?" {
+					change.Additions, change.Deletions, change.IsBinary = c.Additions, c.Deletions, c.IsBinary
+				}
+			}
+			return nil
+		})
 	}
 	if status.UntrackedCount > 0 {
-		if err := s.countUntracked(ctx, repoPath, status.Changes); err != nil {
-			return nil, err
-		}
+		g.Go(func() error {
+			return s.countUntracked(gctx, repoPath, status.Changes)
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	return status.Changes, nil
 }
@@ -94,24 +124,70 @@ func (s *Service) GetFileDiff(ctx context.Context, repoPath, filePath string, op
 	if err != nil {
 		return model.FileDiff{}, err
 	}
-	var status gitexec.Status
-	if opts.Staged {
-		// A pathspec for only the destination would hide the source of a rename.
-		status, err = s.status(ctx, repoPath, "--untracked-files=no")
-	} else {
-		status, err = s.status(ctx, repoPath, "--untracked-files=all", "--", filePath)
+	if opts.KnownStatus != "" {
+		oldPath := ""
+		if opts.KnownOldPath != "" {
+			oldPath, err = cleanPath(opts.KnownOldPath)
+			if err != nil {
+				return model.FileDiff{}, err
+			}
+		}
+		change := model.FileChange{Path: filePath, OldPath: oldPath, Status: opts.KnownStatus, Staged: opts.Staged}
+		if opts.Staged {
+			if change.Status == "U" {
+				return model.FileDiff{Kind: model.DiffKindText, Path: filePath}, nil
+			}
+			return s.patch(ctx, repoPath, worktreeCommand(true), change, opts)
+		}
+		if change.Status == "?" {
+			return s.untrackedDiff(ctx, repoPath, change, opts)
+		}
+		command := worktreeCommand(false)
+		if change.Status == "U" {
+			command = append(command, "--ours")
+		}
+		return s.patch(ctx, repoPath, command, change, opts)
 	}
+	if opts.Staged {
+		command := worktreeCommand(true)
+		changes, err := s.nameStatus(ctx, repoPath, command, "--", filePath)
+		if err != nil {
+			return model.FileDiff{}, err
+		}
+		for _, change := range changes {
+			if change.Path != filePath || change.Status == "U" {
+				continue
+			}
+			if change.Status == "A" || change.Status == "D" {
+				// Check unscoped rename pairs only when scoping might have split one.
+				renames, err := s.nameStatus(ctx, repoPath, command, "--diff-filter=RC", "--")
+				if err != nil {
+					return model.FileDiff{}, err
+				}
+				for _, rename := range renames {
+					if rename.Path == filePath || rename.OldPath == filePath {
+						rename.Staged = true
+						return s.patch(ctx, repoPath, command, rename, opts)
+					}
+				}
+			}
+			change.Staged = true
+			return s.patch(ctx, repoPath, command, change, opts)
+		}
+		return model.FileDiff{Kind: model.DiffKindText, Path: filePath}, nil
+	}
+	status, err := s.statusWithOptions(ctx, repoPath, false, "--untracked-files=all", "--", filePath)
 	if err != nil {
 		return model.FileDiff{}, err
 	}
 	for _, change := range status.Changes {
-		if change.Path != filePath || change.Staged != opts.Staged {
+		if change.Path != filePath || change.Staged {
 			continue
 		}
 		if change.Status == "?" {
 			return s.untrackedDiff(ctx, repoPath, change, opts)
 		}
-		command := worktreeCommand(opts.Staged)
+		command := worktreeCommand(false)
 		if change.Status == "U" {
 			command = append(command, "--ours")
 		}
@@ -154,19 +230,50 @@ func (s *Service) GetRangeFileDiff(ctx context.Context, repoPath, fromRef, toRef
 	return s.compareFile(ctx, repoPath, command, filePath, opts)
 }
 
-func (s *Service) rangeCommand(ctx context.Context, repoPath, fromRef, toRef string) ([]string, error) {
-	command := []string{"--literal-pathspecs", "diff"}
-	for _, ref := range []string{fromRef, toRef} {
-		if strings.TrimSpace(ref) == "" || strings.HasPrefix(ref, "-") || strings.ContainsRune(ref, 0) {
-			return nil, fmt.Errorf("invalid Git ref %q", ref)
-		}
-		hash, err := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
-		if err != nil {
-			return nil, fmt.Errorf("resolve commit %q: %w", ref, err)
-		}
-		command = append(command, strings.TrimSpace(hash))
+func validCommitRef(ref string) bool {
+	return strings.TrimSpace(ref) != "" &&
+		!strings.HasPrefix(ref, "-") &&
+		!strings.HasPrefix(ref, "^") &&
+		!strings.ContainsAny(ref, "\x00 \t\r\n") &&
+		!strings.Contains(ref, "..")
+}
+
+func isHexHash(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
 	}
-	return command, nil
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) resolveCommitPair(ctx context.Context, repoPath, refA, refB string) (string, string, error) {
+	if !validCommitRef(refA) {
+		return "", "", fmt.Errorf("invalid Git ref %q", refA)
+	}
+	if !validCommitRef(refB) {
+		return "", "", fmt.Errorf("invalid Git ref %q", refB)
+	}
+	lines, err := s.runner.RunLines(ctx, repoPath, "rev-parse", "--revs-only", refA+"^{commit}", refB+"^{commit}")
+	if err != nil {
+		return "", "", fmt.Errorf("resolve commits %q..%q: %w", refA, refB, err)
+	}
+	if len(lines) != 2 || !isHexHash(lines[0]) || !isHexHash(lines[1]) {
+		return "", "", fmt.Errorf("invalid Git ref pair %q, %q", refA, refB)
+	}
+	return lines[0], lines[1], nil
+}
+
+func (s *Service) rangeCommand(ctx context.Context, repoPath, fromRef, toRef string) ([]string, error) {
+	fromHash, toHash, err := s.resolveCommitPair(ctx, repoPath, fromRef, toRef)
+	if err != nil {
+		return nil, err
+	}
+	return []string{"--literal-pathspecs", "diff", fromHash, toHash}, nil
 }
 
 func (s *Service) branchCommand(ctx context.Context, repoPath, baseRef string) ([]string, error) {
@@ -177,19 +284,20 @@ func (s *Service) branchCommand(ctx context.Context, repoPath, baseRef string) (
 			return nil, err
 		}
 	}
-	hash, err := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "--end-of-options", baseRef+"^{commit}")
+	hash, head, err := s.resolveCommitPair(ctx, repoPath, baseRef, "HEAD")
 	if err != nil {
 		return nil, err
 	}
-	head, err := s.runner.Run(ctx, repoPath, "rev-parse", "--verify", "HEAD^{commit}")
-	if err != nil {
-		return nil, err
-	}
-	return []string{"--literal-pathspecs", "diff", strings.TrimSpace(hash) + "..." + strings.TrimSpace(head)}, nil
+	return []string{"--literal-pathspecs", "diff", hash + "..." + head}, nil
 }
 
 func (s *Service) defaultBase(ctx context.Context, repoPath string) (string, error) {
-	output, err := s.runner.Run(ctx, repoPath, "for-each-ref", "--format=%(refname)%09%(symref)", "refs/heads", "refs/remotes/origin")
+	output, err := s.runner.Run(ctx, repoPath, "for-each-ref", "--format=%(refname)%09%(symref)",
+		"refs/remotes/origin/HEAD",
+		"refs/heads/develop", "refs/remotes/origin/develop",
+		"refs/heads/main", "refs/remotes/origin/main",
+		"refs/heads/master", "refs/remotes/origin/master",
+	)
 	if err != nil {
 		return "", err
 	}
@@ -238,12 +346,20 @@ func (s *Service) commitCommand(ctx context.Context, repoPath, commitHash string
 }
 
 func (s *Service) compare(ctx context.Context, repoPath string, command []string) ([]model.FileChange, error) {
-	changes, err := s.nameStatus(ctx, repoPath, command, "--")
-	if err != nil || len(changes) == 0 {
-		return changes, err
-	}
-	stats, err := s.numstat(ctx, repoPath, command)
-	if err != nil {
+	var changes []model.FileChange
+	var stats map[string]model.FileChange
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		changes, err = s.nameStatus(gctx, repoPath, command, "--")
+		return err
+	})
+	g.Go(func() error {
+		var err error
+		stats, err = s.numstat(gctx, repoPath, command)
+		return err
+	})
+	if err := g.Wait(); err != nil {
 		return nil, err
 	}
 	for i := range changes {
@@ -258,6 +374,16 @@ func (s *Service) compareFile(ctx context.Context, repoPath string, command []st
 	filePath, err := cleanPath(filePath)
 	if err != nil {
 		return model.FileDiff{}, err
+	}
+	if opts.KnownStatus != "" {
+		oldPath := ""
+		if opts.KnownOldPath != "" {
+			oldPath, err = cleanPath(opts.KnownOldPath)
+			if err != nil {
+				return model.FileDiff{}, err
+			}
+		}
+		return s.patch(ctx, repoPath, command, model.FileChange{Path: filePath, OldPath: oldPath, Status: opts.KnownStatus}, opts)
 	}
 	changes, err := s.nameStatus(ctx, repoPath, command, "--", filePath)
 	if err != nil {

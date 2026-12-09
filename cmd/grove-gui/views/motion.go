@@ -22,6 +22,16 @@ var (
 		Colors:    true,
 	})
 
+	pullGroupTransitionAttr = ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut},
+		Colors:    true,
+	})
+
+	capsuleColorTransitionAttr = ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: 130 * time.Millisecond, Ease: ui.EaseOut},
+		Colors:    true,
+	})
+
 	// Opacity-only so dense 18px row actions keep instant hover/press feedback.
 	miniActionTransitionAttr = ui.Animate(&ui.Transition{
 		Animation: ui.Animation{Duration: 110 * time.Millisecond, Ease: ui.EaseOut},

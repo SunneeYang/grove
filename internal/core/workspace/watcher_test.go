@@ -119,3 +119,62 @@ func TestRepoWatcherClose(t *testing.T) {
 		t.Fatalf("Close leaked descriptors: before=%d after=%d", before, count)
 	}
 }
+
+func TestRepoWatcherSetReposNoOpAndFDCap(t *testing.T) {
+	f := newFixture(t)
+	repoA := f.init("repo-a")
+	f.commit(repoA, "initial")
+	repoB := f.init("repo-b")
+	f.commit(repoB, "initial")
+
+	w, err := NewRepoWatcher(50*time.Millisecond, func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(w.Close)
+
+	// No-op empty SetRepos does not start the watcher goroutine.
+	w.SetRepos(nil)
+	if w.started {
+		t.Fatal("empty SetRepos started watcher goroutine")
+	}
+
+	w.SetRepos([]model.RepoSummary{{Path: repoA, Branch: "main"}, {Path: repoB, Branch: "main"}})
+	if !w.started {
+		t.Fatal("watcher goroutine did not start")
+	}
+	// Repeating SetRepos with the same path set (different order/metadata) returns without sending to w.sets.
+	w.SetRepos([]model.RepoSummary{{Path: repoB, Branch: "dev"}, {Path: repoA, StagedCount: 3}})
+	if len(w.sets) != 0 {
+		t.Fatalf("unchanged SetRepos queued update")
+	}
+	w.Close()
+
+	// Verify FD cap bounds descriptors when many nested ref directories exist.
+	for i := range 12 {
+		dir := filepath.Join(repoA, ".git", "refs", "heads", "ns", string(rune('a'+i)))
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	capped, err := NewRepoWatcher(50*time.Millisecond, func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(capped.Close)
+	capped.maxFDs = 4
+	fdCount := func() int {
+		t.Helper()
+		entries, err := os.ReadDir("/dev/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	before := fdCount()
+	capped.SetRepos([]model.RepoSummary{{Path: repoA}})
+	after := fdCount()
+	if opened := after - before; opened > capped.maxFDs {
+		t.Fatalf("watcher opened %d FDs, exceeding maxFDs=%d", opened, capped.maxFDs)
+	}
+}

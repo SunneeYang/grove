@@ -10,11 +10,14 @@ import (
 
 	"grove/cmd/grove-gui/views"
 	"grove/internal/config"
+	"grove/internal/core/branch"
 	"grove/internal/core/diff"
 	"grove/internal/core/gitexec"
+	"grove/internal/core/gitflow"
 	"grove/internal/core/health"
 	"grove/internal/core/highlight"
 	"grove/internal/core/history"
+	"grove/internal/core/lfs"
 	"grove/internal/core/model"
 	"grove/internal/core/stash"
 	"grove/internal/core/workspace"
@@ -30,6 +33,10 @@ type settingsServices struct {
 	history             *history.Service
 	health              *health.Service
 	stash               *stash.Service
+	branch              *branch.Service
+	gitFlow             *gitflow.Service
+	lfs                 *lfs.Service
+	highlighter         *highlight.Highlighter
 	scanConcurrency     int
 }
 
@@ -43,13 +50,33 @@ type settingsSave struct {
 
 const layoutSaveDelay = 250 * time.Millisecond
 
+func (c *Controller) discoverInstalledAppsLocked() {
+	if c.discoveringApps {
+		return
+	}
+	c.discoveringApps = true
+	c.startLocked(func() {
+		apps := workspace.DiscoverInstalledApps()
+		c.update(func() bool {
+			c.discoveringApps = false
+			if slices.Equal(c.vm.InstalledApps.Editors, apps.Editors) &&
+				slices.Equal(c.vm.InstalledApps.GitGUIs, apps.GitGUIs) &&
+				slices.Equal(c.vm.InstalledApps.Terminals, apps.Terminals) {
+				return false
+			}
+			c.vm.InstalledApps = apps
+			return true
+		})
+	})
+}
+
 func (c *Controller) OpenSettings(tab views.SettingsTab) {
 	c.update(func() bool {
 		if c.vm.OnboardingOpen || tab > views.SettingsShortcuts || c.vm.SettingsOpen && c.vm.SettingsTab == tab {
 			return false
 		}
 		if !c.vm.SettingsOpen {
-			c.vm.InstalledApps = workspace.DiscoverInstalledApps()
+			c.discoverInstalledAppsLocked()
 		}
 		c.vm.SettingsOpen, c.vm.SettingsTab = true, tab
 		return true
@@ -131,7 +158,7 @@ func (c *Controller) toggleIgnoreComments() {
 	c.update(func() bool {
 		uiConfig := c.vm.Config.UI
 		uiConfig.IgnoreComments = !uiConfig.IgnoreComments
-		c.changeUILocked(uiConfig)
+		c.changeUIDebouncedLocked(uiConfig)
 		return true
 	})
 }
@@ -140,7 +167,7 @@ func (c *Controller) toggleHideFormatting() {
 	c.update(func() bool {
 		uiConfig := c.vm.Config.UI
 		uiConfig.HideFormatting = !uiConfig.HideFormatting
-		c.changeUILocked(uiConfig)
+		c.changeUIDebouncedLocked(uiConfig)
 		return true
 	})
 }
@@ -149,7 +176,7 @@ func (c *Controller) toggleShowInvisibles() {
 	c.update(func() bool {
 		uiConfig := c.vm.Config.UI
 		uiConfig.ShowInvisibles = !uiConfig.ShowInvisibles
-		c.changeUILocked(uiConfig)
+		c.changeUIDebouncedLocked(uiConfig)
 		return true
 	})
 }
@@ -158,7 +185,7 @@ func (c *Controller) toggleWordWrap() {
 	c.update(func() bool {
 		uiConfig := c.vm.Config.UI
 		uiConfig.WordWrap = !uiConfig.WordWrap
-		c.changeUILocked(uiConfig)
+		c.changeUIDebouncedLocked(uiConfig)
 		return true
 	})
 }
@@ -176,7 +203,7 @@ func (c *Controller) setDiffModeLocked(sideBySide bool) bool {
 	if sideBySide {
 		uiConfig.DiffMode = config.DiffSideBySide
 	}
-	c.changeUILocked(uiConfig)
+	c.changeUIDebouncedLocked(uiConfig)
 	return true
 }
 
@@ -188,7 +215,7 @@ func (c *Controller) toggleFileTreeMode() {
 			c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged = "", false
 			c.vm.SelectedChangeFolders = nil
 		}
-		c.changeUILocked(uiConfig)
+		c.changeUIDebouncedLocked(uiConfig)
 	})
 }
 
@@ -215,6 +242,10 @@ func (c *Controller) updateLayout(layout views.SplitLayout) {
 	cfg := *c.vm.Config
 	cfg.UI = next
 	c.vm.Config = &cfg
+	c.scheduleLayoutSaveLocked()
+}
+
+func (c *Controller) scheduleLayoutSaveLocked() {
 	if c.cfgPath == "" || c.vm.OnboardingOpen {
 		return
 	}
@@ -341,11 +372,24 @@ func (c *Controller) changeUILocked(uiConfig config.UIConfig) {
 	c.saveUILocked()
 }
 
+func (c *Controller) changeUIDebouncedLocked(uiConfig config.UIConfig) {
+	next := *c.vm.Config
+	next.UI = uiConfig
+	c.publishConfigLocked(&next)
+	c.scheduleLayoutSaveLocked()
+}
+
 func (c *Controller) reorderGroup(source, target string) {
 	if source == "" || target == "" || source == target {
 		return
 	}
-	c.update(func() bool {
+	var (
+		ws       *workspace.Service
+		newOrder []string
+		changed  bool
+	)
+	c.mu.Lock()
+	if c.ctx.Err() == nil {
 		var order []string
 		for _, repo := range c.repos {
 			if !slices.Contains(order, repo.Group) {
@@ -353,24 +397,31 @@ func (c *Controller) reorderGroup(source, target string) {
 			}
 		}
 		from, to := slices.Index(order, source), slices.Index(order, target)
-		if from < 0 || to < 0 {
-			return false
-		}
-		order = slices.Insert(slices.Delete(order, from, from+1), to, source)
-		for _, group := range c.vm.Config.Groups.Order {
-			if !slices.Contains(order, group) {
-				order = append(order, group)
+		if from >= 0 && to >= 0 {
+			order = slices.Insert(slices.Delete(order, from, from+1), to, source)
+			for _, group := range c.vm.Config.Groups.Order {
+				if !slices.Contains(order, group) {
+					order = append(order, group)
+				}
 			}
-		}
 
-		next := *c.vm.Config
-		next.Groups.Order = order
-		c.vm.Config = &next
-		c.services.Load().workspace.SetGroupOrder(order)
-		c.syncReposLocked()
-		c.queueConfigSaveLocked()
-		return true
-	})
+			next := *c.vm.Config
+			next.Groups.Order = order
+			c.vm.Config = &next
+			sorted := slices.Clone(c.repos)
+			workspace.SortRepos(sorted, order)
+			c.syncReposLocked(sorted)
+			c.queueConfigSaveLocked()
+			ws, newOrder, changed = c.services.Load().workspace, order, true
+		}
+	}
+	c.mu.Unlock()
+	if changed {
+		ws.SetGroupOrder(newOrder)
+		if c.onChange != nil {
+			c.onChange()
+		}
+	}
 }
 
 func (c *Controller) saveUILocked() {
@@ -386,8 +437,12 @@ func (c *Controller) queueConfigSaveLocked() {
 }
 
 func (c *Controller) publishConfigLocked(cfg *config.Config) {
+	prevCfg := c.vm.Config
 	uiConfig := cfg.UI
 	c.vm.Config = cfg
+	if prevCfg != nil && !maps.Equal(prevCfg.Shortcuts, cfg.Shortcuts) {
+		c.vm.ShortcutsRevision++
+	}
 	c.vm.IgnoreComments, c.vm.HideFormatting = uiConfig.IgnoreComments, uiConfig.HideFormatting
 	c.vm.ShowInvisibles, c.vm.WordWrap = uiConfig.ShowInvisibles, uiConfig.WordWrap
 	if c.vm.IgnoreWhitespace != uiConfig.IgnoreWhitespace {
@@ -399,6 +454,9 @@ func (c *Controller) publishConfigLocked(cfg *config.Config) {
 	c.vm.AppearanceMode = uiConfig.Appearance
 	c.vm.DarkMode = uiConfig.Appearance == "dark" || uiConfig.Appearance == "system" && c.systemDark
 	c.vm.UIFontSize, c.vm.MonoFontSize = uiConfig.FontSize, uiConfig.MonoFontSize
+	if c.vm.FileTreeMode != uiConfig.FileTreeMode {
+		c.vm.ChangesRevision++
+	}
 	c.vm.SideBySide, c.vm.FileTreeMode = uiConfig.DiffMode != config.DiffUnified, uiConfig.FileTreeMode
 	switch uiConfig.PullStrategy {
 	case "ff_only":
@@ -419,7 +477,9 @@ func (c *Controller) publishConfigLocked(cfg *config.Config) {
 			if c.vm.CompareCommitHash != "" {
 				tip = c.vm.CompareCommitHash
 			}
-			c.loadHistoryLocked(true, tip)
+			if !c.applyCachedHistoryLocked(tip) {
+				c.loadHistoryLocked(true, tip)
+			}
 		}
 	}
 }
@@ -476,6 +536,7 @@ func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, resca
 }
 
 func (c *Controller) scheduleSettingsSaveLocked(next config.Config, tab views.SettingsTab, rescan, onboarding bool) {
+	c.stopLayoutSaveLocked()
 	c.pendingConfig = &settingsSave{
 		config: next.Clone(), tab: tab, rescan: rescan, onboarding: onboarding, groupOrderBefore: c.vm.Config.Groups.Order,
 	}
@@ -512,11 +573,20 @@ func (c *Controller) saveSettings() {
 		if err == nil && c.cfgPath != "" {
 			err = config.Save(c.cfgPath, &saved)
 		}
-		var services *settingsServices
+		var (
+			services *settingsServices
+			repos    []model.RepoSummary
+		)
 		if draft != nil && err == nil {
 			services = c.rebuildSettingsServices(current, &live)
+			services.workspace.SetGroupOrder(live.Groups.Order)
+			repos = services.workspace.GetCached()
 		}
 
+		var (
+			syncWS         *workspace.Service
+			syncGroupOrder []string
+		)
 		c.mu.Lock()
 		more := c.pendingConfig != nil || c.configRevision != revision
 		if !more {
@@ -533,12 +603,14 @@ func (c *Controller) saveSettings() {
 				live.Shortcuts = maps.Clone(c.vm.Config.Shortcuts)
 				if !slices.Equal(current.Groups.Order, c.vm.Config.Groups.Order) {
 					live.Groups.Order = c.vm.Config.Groups.Order
+					workspace.SortRepos(repos, live.Groups.Order)
+					syncWS, syncGroupOrder = services.workspace, slices.Clone(live.Groups.Order)
 				}
 				if active {
 					if draft.onboarding {
 						c.vm.OnboardingOpen = false
 					}
-					c.applySettingsLocked(&live, services, draft.rescan)
+					c.applySettingsLocked(current, &live, services, repos, draft.rescan)
 				} else {
 					c.publishConfigLocked(&live)
 				}
@@ -549,6 +621,9 @@ func (c *Controller) saveSettings() {
 			changed = true
 		}
 		c.mu.Unlock()
+		if syncWS != nil {
+			syncWS.SetGroupOrder(syncGroupOrder)
+		}
 		if active && changed && c.onChange != nil {
 			c.onChange()
 		}
@@ -558,45 +633,117 @@ func (c *Controller) saveSettings() {
 	}
 }
 
-func (c *Controller) rebuildSettingsServices(before, next *config.Config) *settingsServices {
-	old := c.services.Load()
-	runner := gitexec.NewRunner(max(next.ScanConcurrency, next.FetchConcurrency))
-	hl := highlight.NewDefault()
-	wt := worktree.NewService(runner, next)
-	ws := old.workspace
-	if before.MaxScanDepth != next.MaxScanDepth || before.ScanConcurrency != next.ScanConcurrency ||
+func workspaceConfigChanged(before, next *config.Config) bool {
+	return before.MaxScanDepth != next.MaxScanDepth || before.ScanConcurrency != next.ScanConcurrency ||
 		before.FetchConcurrency != next.FetchConcurrency || !slices.Equal(before.Roots, next.Roots) ||
 		!slices.Equal(before.SkipDirs, next.SkipDirs) ||
-		!slices.Equal(before.Groups.HiddenRepos, next.Groups.HiddenRepos) {
-		ws = workspace.NewService(runner, next, c.bus, wt)
+		!slices.Equal(before.Groups.HiddenRepos, next.Groups.HiddenRepos)
+}
+
+func healthConfigChanged(before, next *config.Config) bool {
+	return before.Health.WarnGitMB != next.Health.WarnGitMB ||
+		before.Health.WarnLFSmb != next.Health.WarnLFSmb ||
+		before.Health.FSMonitorMinFiles != next.Health.FSMonitorMinFiles ||
+		!slices.Equal(before.Health.CleanableRefPrefixes, next.Health.CleanableRefPrefixes) ||
+		!slices.Equal(before.Health.ProtectedRefPrefixes, next.Health.ProtectedRefPrefixes)
+}
+
+func externalConfigChanged(before, next *config.Config) bool {
+	return before.External.Editor != next.External.Editor ||
+		before.External.GitGUI != next.External.GitGUI ||
+		before.External.Terminal != next.External.Terminal ||
+		!slices.Equal(before.External.ExtraEditors, next.External.ExtraEditors)
+}
+
+func (c *Controller) rebuildSettingsServices(before, next *config.Config) *settingsServices {
+	old := c.services.Load()
+	concurrencyChanged := before.ScanConcurrency != next.ScanConcurrency || before.FetchConcurrency != next.FetchConcurrency
+	wsChanged := workspaceConfigChanged(before, next)
+	diffChanged := before.Diff != next.Diff
+	healthChanged := healthConfigChanged(before, next)
+	extChanged := externalConfigChanged(before, next)
+	wtChanged := before.WorktreeTemplate != next.WorktreeTemplate || concurrencyChanged
+
+	var runner *gitexec.Runner
+	getRunner := func() *gitexec.Runner {
+		if runner == nil {
+			runner = gitexec.NewRunner(max(next.ScanConcurrency, next.FetchConcurrency))
+		}
+		return runner
+	}
+
+	hl := old.highlighter
+	wt := old.worktree
+	if wtChanged {
+		wt = worktree.NewService(getRunner(), next)
+	}
+	ws := old.workspace
+	if wsChanged {
+		ws = workspace.NewService(getRunner(), next, c.bus, wt)
+	}
+	ext := old.external
+	if extChanged || wsChanged || wtChanged {
+		ext = workspace.NewService(getRunner(), next, c.bus, wt)
+	}
+	diffs, hist, stashes := old.diff, old.history, old.stash
+	if diffChanged || concurrencyChanged {
+		if hl == nil {
+			hl = highlight.NewDefault()
+		}
+		r := getRunner()
+		diffs = diff.NewService(r, next, hl)
+		hist = history.NewService(r, next, hl)
+		stashes = stash.NewService(r, next, hl)
+	}
+	healthSvc := old.health
+	if healthChanged || concurrencyChanged {
+		healthSvc = health.NewService(getRunner(), next, c.bus)
+	}
+	branchSvc, flowSvc, lfsSvc := old.branch, old.gitFlow, old.lfs
+	if concurrencyChanged {
+		r := getRunner()
+		branchSvc = branch.NewService(r, c.bus)
+		flowSvc = gitflow.NewService(r, c.bus)
+		lfsSvc = lfs.NewService(r, c.bus)
 	}
 	return &settingsServices{
-		workspace: ws, external: workspace.NewService(runner, next, c.bus, wt), worktree: wt,
-		diff: diff.NewService(runner, next, hl), history: history.NewService(runner, next, hl),
-		health: health.NewService(runner, next, c.bus), stash: stash.NewService(runner, next, hl),
+		workspace: ws, external: ext, worktree: wt,
+		diff: diffs, history: hist,
+		health: healthSvc, stash: stashes,
+		branch: branchSvc, gitFlow: flowSvc, lfs: lfsSvc,
+		highlighter:     hl,
 		scanConcurrency: next.ScanConcurrency,
 	}
 }
 
-func (c *Controller) applySettingsLocked(cfg *config.Config, services *settingsServices, rescan bool) {
-	if c.services.Swap(services).workspace != services.workspace {
+func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *settingsServices, repos []model.RepoSummary, rescan bool) {
+	wsChanged := c.services.Swap(services).workspace != services.workspace
+	if wsChanged {
 		c.keepRepoCache = true
 	}
-	c.invalidateWorktreeCacheLocked("")
-	services.workspace.SetGroupOrder(cfg.Groups.Order)
+	diffChanged := before == nil || before.Diff != cfg.Diff
+	healthChanged := before == nil || healthConfigChanged(before, cfg)
+	if rescan || wsChanged {
+		c.invalidateWorktreeCacheLocked("")
+	}
+	if diffChanged {
+		c.clearDiffCacheLocked()
+	}
 	c.publishConfigLocked(cfg)
 	c.vm.SettingsSaved++
 	c.vm.SettingsError = ""
-	clear(c.healthStatus)
-	c.syncReposLocked()
+	if rescan || wsChanged || healthChanged {
+		clear(c.healthStatus)
+	}
+	c.syncReposLocked(repos)
 	if rescan {
 		c.pendingRescan = !c.refreshLocked(true)
 		c.toastLocked(views.ToastSuccess, "Settings saved — rescanning workspace")
 	} else {
-		if c.vm.SelectedFilePath != "" {
+		if diffChanged && c.vm.SelectedFilePath != "" {
 			c.loadDiffLocked()
 		}
-		if c.vm.HealthModalOpen {
+		if healthChanged && c.vm.HealthModalOpen {
 			c.loadHealthLocked()
 		}
 		c.toastLocked(views.ToastSuccess, "Settings saved")

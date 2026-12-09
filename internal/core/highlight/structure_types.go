@@ -1,5 +1,7 @@
 package highlight
 
+import "grove/internal/core/model"
+
 type SyntaxToken struct {
 	Kind, Text         string
 	Start, End         int // Inclusive 1-based lines.
@@ -17,6 +19,24 @@ type SyntaxDocument struct {
 	Language string
 	Tokens   []SyntaxToken
 	Scopes   []NamedScope
+}
+
+type DocumentAnalysisOptions struct {
+	NeedHighlight bool
+	NeedStructure bool
+	NeedYAML      bool
+	NeedTOML      bool
+	DataLimit     int
+}
+
+type DocumentAnalysis struct {
+	Tokens          [][]model.HighlightToken
+	TokensHandled   bool
+	Structure       SyntaxDocument
+	StructureReason string
+	YAML            *DataNode
+	YAMLErr         error
+	TOMLLines       map[string]int
 }
 
 const (

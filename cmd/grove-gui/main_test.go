@@ -378,3 +378,39 @@ func TestThemeSourceForAppearance(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkResolveShortcutsFor(b *testing.B) {
+	defaultVM := &views.ViewModel{Config: config.Default()}
+	customCfg := config.Default()
+	customCfg.Shortcuts = map[string]string{
+		views.CmdToggleFileTree: "F5",
+		views.CmdPull:           "",
+	}
+	customVM := &views.ViewModel{Config: customCfg, ShortcutsRevision: 1}
+	customNoRevVM := &views.ViewModel{Config: customCfg}
+
+	b.Run("default", func(b *testing.B) {
+		b.ReportAllocs()
+		var sig string
+		for range b.N {
+			sig = views.ResolveShortcutsFor(defaultVM).Signature()
+		}
+		_ = sig
+	})
+	b.Run("custom_revision_fastpath", func(b *testing.B) {
+		b.ReportAllocs()
+		var sig string
+		for range b.N {
+			sig = views.ResolveShortcutsFor(customVM).Signature()
+		}
+		_ = sig
+	})
+	b.Run("custom_no_revision", func(b *testing.B) {
+		b.ReportAllocs()
+		var sig string
+		for range b.N {
+			sig = views.ResolveShortcutsFor(customNoRevVM).Signature()
+		}
+		_ = sig
+	})
+}

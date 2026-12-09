@@ -3,12 +3,16 @@ package views
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"grove/internal/config"
 	"grove/internal/core/workspace"
 )
 
@@ -259,10 +263,32 @@ type ResolvedShortcuts struct {
 	Warnings     []string
 }
 
+type shortcutsRevCache struct {
+	rev      uint64
+	cfg      *config.Config
+	resolved ResolvedShortcuts
+}
+
+var (
+	defaultResolvedShortcuts = resolveShortcutsUncached(nil)
+	shortcutsRevFastCache    atomic.Pointer[shortcutsRevCache]
+	shortcutsCacheMu         sync.RWMutex
+	shortcutsCacheOverrides  map[string]string
+	shortcutsCacheResolved   ResolvedShortcuts
+)
+
 // ResolveShortcutsFor resolves the active shortcuts from a ViewModel snapshot.
 func ResolveShortcutsFor(vm *ViewModel) ResolvedShortcuts {
-	if vm == nil || vm.Config == nil {
-		return ResolveShortcuts(nil)
+	if vm == nil || vm.Config == nil || len(vm.Config.Shortcuts) == 0 {
+		return defaultResolvedShortcuts
+	}
+	if rev := vm.ShortcutsRevision; rev != 0 {
+		if hit := shortcutsRevFastCache.Load(); hit != nil && hit.rev == rev && hit.cfg == vm.Config {
+			return hit.resolved
+		}
+		res := ResolveShortcuts(vm.Config.Shortcuts)
+		shortcutsRevFastCache.Store(&shortcutsRevCache{rev: rev, cfg: vm.Config, resolved: res})
+		return res
 	}
 	return ResolveShortcuts(vm.Config.Shortcuts)
 }
@@ -270,6 +296,27 @@ func ResolveShortcutsFor(vm *ViewModel) ResolvedShortcuts {
 // ResolveShortcuts tolerantly merges user overrides over the Fork-aligned defaults.
 // Two-pass resolution allows swaps (e.g. A<->B) while reverting colliding overrides.
 func ResolveShortcuts(overrides map[string]string) ResolvedShortcuts {
+	if len(overrides) == 0 {
+		return defaultResolvedShortcuts
+	}
+	shortcutsCacheMu.RLock()
+	if maps.Equal(shortcutsCacheOverrides, overrides) {
+		res := shortcutsCacheResolved
+		shortcutsCacheMu.RUnlock()
+		return res
+	}
+	shortcutsCacheMu.RUnlock()
+
+	res := resolveShortcutsUncached(overrides)
+	cloned := maps.Clone(overrides)
+	shortcutsCacheMu.Lock()
+	shortcutsCacheOverrides = cloned
+	shortcutsCacheResolved = res
+	shortcutsCacheMu.Unlock()
+	return res
+}
+
+func resolveShortcutsUncached(overrides map[string]string) ResolvedShortcuts {
 	effective := make(map[string]ui.KeyShortcut, len(shortcutDefs))
 	fromOverride := make(map[string]bool, len(shortcutDefs))
 	var warnings []string
@@ -708,6 +755,12 @@ func (s *SplitState) commandPaletteOpen() bool {
 
 // WorkspaceShortcuts installs the window bindings. Focused controls handle their own input first.
 func WorkspaceShortcuts(splits *SplitState, read func() *ViewModel, act Actions) {
+	WorkspaceShortcutsFor(splits, read, read, act)
+}
+
+// WorkspaceShortcutsFor separates reactive shortcut signature tracking (watch) from
+// on-demand command execution state reads (read).
+func WorkspaceShortcutsFor(splits *SplitState, watch, read func() *ViewModel, act Actions) {
 	ctx := ui.Current()
 	if splits != nil {
 		splits.ctx = ctx
@@ -718,7 +771,7 @@ func WorkspaceShortcuts(splits *SplitState, read func() *ViewModel, act Actions)
 		})
 	}
 	ui.DynamicOn(func() string {
-		return ResolveShortcutsFor(read()).Signature()
+		return ResolveShortcutsFor(watch()).Signature()
 	}, func(string) {
 		// Anchor shortcuts to a live child node so DynamicOn's staging group isn't retired out from under them.
 		ui.Box().Style(s.Position(s.Absolute), s.Width(0), s.Height(0)).Children(func() {

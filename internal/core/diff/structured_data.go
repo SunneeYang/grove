@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -35,8 +36,16 @@ func dataFormat(path string) string {
 }
 
 func compareData(ctx context.Context, format string, old, next []byte, oldExists, newExists bool, limit int64) *model.SemanticDataDiff {
+	return compareDataInternal(ctx, format, old, next, "", "", oldExists, newExists, limit, nil, nil)
+}
+
+func compareDataPreparsed(ctx context.Context, format string, old, next []byte, oldText, newText string, oldExists, newExists bool, limit int64, oldAnalysis, newAnalysis highlight.DocumentAnalysis) *model.SemanticDataDiff {
+	return compareDataInternal(ctx, format, old, next, oldText, newText, oldExists, newExists, limit, &oldAnalysis, &newAnalysis)
+}
+
+func compareDataInternal(ctx context.Context, format string, old, next []byte, oldText, newText string, oldExists, newExists bool, limit int64, oldAnalysis, newAnalysis *highlight.DocumentAnalysis) *model.SemanticDataDiff {
 	out := &model.SemanticDataDiff{Format: format}
-	read := func(src []byte, exists bool) (*highlight.DataNode, error) {
+	read := func(src []byte, text string, exists bool, analysis *highlight.DocumentAnalysis) (*highlight.DataNode, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -50,29 +59,57 @@ func compareData(ctx context.Context, format string, old, next []byte, oldExists
 		case "json":
 			return parseJSON(ctx, src)
 		case "yaml":
+			if analysis != nil {
+				return analysis.YAML, analysis.YAMLErr
+			}
 			return highlight.ParseYAML(ctx, src, int(limit))
 		case "toml":
+			if text == "" && len(src) > 0 {
+				text = string(src)
+			}
 			var data map[string]any
-			if _, err := toml.Decode(string(src), &data); err != nil {
+			if _, err := toml.Decode(text, &data); err != nil {
 				return nil, err
 			}
-			positions := highlight.TOMLLines(ctx, src, int(limit))
-			return tomlNode(ctx, data, nil, positions, 0)
+			var positions map[string]int
+			if analysis != nil {
+				positions = analysis.TOMLLines
+			} else {
+				positions = highlight.TOMLLines(ctx, src, int(limit))
+			}
+			nodeBudget := 100_000
+			return tomlNode(ctx, data, nil, positions, 0, &nodeBudget)
 		}
 		return nil, errors.New("unsupported data format")
 	}
-	a, err := read(old, oldExists)
-	if err != nil {
-		out.Error = "Original: " + err.Error()
+	var a, b *highlight.DataNode
+	var errA, errB error
+	if oldExists && newExists && (format == "json" || format == "toml") {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a, errA = read(old, oldText, oldExists, oldAnalysis)
+		}()
+		b, errB = read(next, newText, newExists, newAnalysis)
+		wg.Wait()
+	} else {
+		a, errA = read(old, oldText, oldExists, oldAnalysis)
+		if errA == nil {
+			b, errB = read(next, newText, newExists, newAnalysis)
+		}
+	}
+	if errA != nil {
+		out.Error = "Original: " + errA.Error()
 		return out
 	}
-	b, err := read(next, newExists)
-	if err != nil {
-		out.Error = "Modified: " + err.Error()
+	if errB != nil {
+		out.Error = "Modified: " + errB.Error()
 		return out
 	}
 	budget := dataDiffBudget{nodes: 100_000, bytes: 4 << 20}
-	if !diffData(ctx, out, "", a, b, &budget) {
+	var segs []dataPathSeg
+	if !diffData(ctx, out, segs, 0, a, b, &budget) {
 		return &model.SemanticDataDiff{Format: format, Error: "Semantic diff exceeds its work or 5,000-entry limit"}
 	}
 	out.FormattingOnly = len(out.Entries) == 0 && !bytes.Equal(old, next)
@@ -81,9 +118,71 @@ func compareData(ctx context.Context, format string, old, next []byte, oldExists
 
 type dataDiffBudget struct{ nodes, bytes int }
 
-func diffData(ctx context.Context, out *model.SemanticDataDiff, path string, a, b *highlight.DataNode, budget *dataDiffBudget) bool {
+type dataPathSeg struct {
+	key   string
+	index int // >= 0 for array index, < 0 for map key
+}
+
+func isSimpleDataKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for _, r := range key {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func keySegLen(pathLen int, key string) int {
+	if isSimpleDataKey(key) {
+		if pathLen == 0 {
+			return len(key)
+		}
+		return 1 + len(key)
+	}
+	return 2 + len(strconv.Quote(key))
+}
+
+func indexSegLen(i int) int {
+	n := 1
+	for v := i; v >= 10; v /= 10 {
+		n++
+	}
+	return 2 + n
+}
+
+func formatDataPath(segs []dataPathSeg) string {
+	if len(segs) == 0 {
+		return "$"
+	}
+	var b strings.Builder
+	var numBuf [20]byte
+	for _, seg := range segs {
+		if seg.index >= 0 {
+			b.WriteByte('[')
+			b.Write(strconv.AppendInt(numBuf[:0], int64(seg.index), 10))
+			b.WriteByte(']')
+			continue
+		}
+		if !isSimpleDataKey(seg.key) {
+			b.WriteByte('[')
+			b.WriteString(strconv.Quote(seg.key))
+			b.WriteByte(']')
+		} else {
+			if b.Len() > 0 {
+				b.WriteByte('.')
+			}
+			b.WriteString(seg.key)
+		}
+	}
+	return b.String()
+}
+
+func diffData(ctx context.Context, out *model.SemanticDataDiff, segs []dataPathSeg, pathLen int, a, b *highlight.DataNode, budget *dataDiffBudget) bool {
 	budget.nodes--
-	if budget.nodes < 0 || ctx.Err() != nil || len(path) > 8192 {
+	if budget.nodes < 0 || ctx.Err() != nil || pathLen > 8192 {
 		return false
 	}
 	var oldVal, newVal any
@@ -96,15 +195,19 @@ func diffData(ctx context.Context, out *model.SemanticDataDiff, path string, a, 
 	om, oldMap := oldVal.(map[string]*highlight.DataNode)
 	nm, newMap := newVal.(map[string]*highlight.DataNode)
 	if (oldMap && newMap || oldMap && b == nil || newMap && a == nil) && len(om)+len(nm) > 0 {
-		keys := make(map[string]struct{}, len(om)+len(nm))
+		keys := make([]string, 0, len(om)+len(nm))
 		for k := range om {
-			keys[k] = struct{}{}
+			keys = append(keys, k)
 		}
 		for k := range nm {
-			keys[k] = struct{}{}
+			if _, ok := om[k]; !ok {
+				keys = append(keys, k)
+			}
 		}
-		for _, k := range slices.Sorted(maps.Keys(keys)) {
-			if !diffData(ctx, out, dataKey(path, k), om[k], nm[k], budget) {
+		slices.Sort(keys)
+		for _, k := range keys {
+			childSegs := append(segs, dataPathSeg{key: k, index: -1})
+			if !diffData(ctx, out, childSegs, pathLen+keySegLen(pathLen, k), om[k], nm[k], budget) {
 				return false
 			}
 		}
@@ -121,7 +224,8 @@ func diffData(ctx context.Context, out *model.SemanticDataDiff, path string, a, 
 			if i < len(na) {
 				r = na[i]
 			}
-			if !diffData(ctx, out, path+"["+strconv.Itoa(i)+"]", l, r, budget) {
+			childSegs := append(segs, dataPathSeg{index: i})
+			if !diffData(ctx, out, childSegs, pathLen+indexSegLen(i), l, r, budget) {
 				return false
 			}
 		}
@@ -136,10 +240,7 @@ func diffData(ctx context.Context, out *model.SemanticDataDiff, path string, a, 
 	if len(out.Entries) >= semanticEntryLimit {
 		return false
 	}
-	entry := model.SemanticDataEntry{Path: path}
-	if path == "" {
-		entry.Path = "$"
-	}
+	entry := model.SemanticDataEntry{Path: formatDataPath(segs)}
 	if a != nil {
 		value, ok := dataValue(ctx, oldVal, budget)
 		if !ok {
@@ -169,22 +270,36 @@ func diffData(ctx context.Context, out *model.SemanticDataDiff, path string, a, 
 	return true
 }
 
-func dataKey(path, key string) string {
-	if key == "" || strings.IndexFunc(key, func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '-'
-	}) >= 0 {
-		return path + "[" + strconv.Quote(key) + "]"
-	}
-	if path == "" {
-		return key
-	}
-	return path + "." + key
-}
-
 func equalDataValues(a, b any) bool {
-	l, lok := a.(float64)
-	r, rok := b.(float64)
-	return lok && rok && math.IsNaN(l) && math.IsNaN(r) || reflect.DeepEqual(a, b)
+	switch l := a.(type) {
+	case nil:
+		return b == nil
+	case string:
+		r, ok := b.(string)
+		return ok && l == r
+	case bool:
+		r, ok := b.(bool)
+		return ok && l == r
+	case json.Number:
+		r, ok := b.(json.Number)
+		return ok && l == r
+	case int64:
+		r, ok := b.(int64)
+		return ok && l == r
+	case float64:
+		r, ok := b.(float64)
+		return ok && (l == r || math.IsNaN(l) && math.IsNaN(r))
+	case map[string]*highlight.DataNode, []*highlight.DataNode:
+		return reflect.DeepEqual(a, b)
+	}
+	switch b.(type) {
+	case map[string]*highlight.DataNode, []*highlight.DataNode:
+		return false
+	}
+	if t := reflect.TypeOf(a); t != nil && t == reflect.TypeOf(b) && t.Comparable() {
+		return a == b
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 func dataValue(ctx context.Context, value any, budget *dataDiffBudget) (string, bool) {
@@ -237,7 +352,7 @@ func dataValue(ctx context.Context, value any, budget *dataDiffBudget) (string, 
 }
 
 func parseJSON(ctx context.Context, src []byte) (*highlight.DataNode, error) {
-	if !utf8.Valid(src) || !json.Valid(src) {
+	if !utf8.Valid(src) {
 		return nil, errors.New("invalid JSON syntax")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(src))
@@ -250,7 +365,8 @@ func parseJSON(ctx context.Context, src []byte) (*highlight.DataNode, error) {
 			return nil, errors.New("JSON exceeds semantic diff budget")
 		}
 		for i := int(decoder.InputOffset()); i < len(src); i++ {
-			if !strings.ContainsRune(" \t\n\r,:", rune(src[i])) {
+			b := src[i]
+			if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != ',' && b != ':' {
 				line += bytes.Count(src[offset:i], []byte{'\n'})
 				offset = i
 				break
@@ -289,6 +405,8 @@ func parseJSON(ctx context.Context, src []byte) (*highlight.DataNode, error) {
 				items = append(items, item)
 			}
 			n.Value = items
+		case json.Delim('}'), json.Delim(']'):
+			return nil, errors.New("invalid JSON syntax")
 		default:
 			return n, nil
 		}
@@ -304,33 +422,71 @@ func parseJSON(ctx context.Context, src []byte) (*highlight.DataNode, error) {
 	return node, err
 }
 
-func tomlNode(ctx context.Context, value any, path []string, positions map[string]int, depth int) (*highlight.DataNode, error) {
-	if ctx.Err() != nil || depth > 256 {
-		return nil, errors.New("TOML exceeds semantic diff depth limit")
+func tomlNode(ctx context.Context, value any, path []string, positions map[string]int, depth int, budget *int) (*highlight.DataNode, error) {
+	*budget--
+	if ctx.Err() != nil || depth > 256 || *budget < 0 {
+		return nil, errors.New("TOML exceeds semantic diff budget")
 	}
-	node := &highlight.DataNode{Value: value, Line: positions["\x00"+strings.Join(path, "\x00")]}
-	switch value := reflect.ValueOf(value); value.Kind() {
-	case reflect.Map:
-		fields := make(map[string]*highlight.DataNode, value.Len())
-		for it := value.MapRange(); it.Next(); {
-			name := it.Key().String()
-			child, err := tomlNode(ctx, it.Value().Interface(), append(path, name), positions, depth+1)
+	line := 0
+	if positions != nil && len(path) > 0 {
+		line = positions["\x00"+strings.Join(path, "\x00")]
+	}
+	node := &highlight.DataNode{Value: value, Line: line}
+	switch v := value.(type) {
+	case map[string]any:
+		fields := make(map[string]*highlight.DataNode, len(v))
+		for name, elem := range v {
+			child, err := tomlNode(ctx, elem, append(path, name), positions, depth+1, budget)
 			if err != nil {
 				return nil, err
 			}
 			fields[name] = child
 		}
 		node.Value = fields
-	case reflect.Slice:
-		items := make([]*highlight.DataNode, value.Len())
-		for i := range items {
-			child, err := tomlNode(ctx, value.Index(i).Interface(), append(path, strconv.Itoa(i)), positions, depth+1)
+	case []any:
+		items := make([]*highlight.DataNode, len(v))
+		for i, elem := range v {
+			child, err := tomlNode(ctx, elem, append(path, strconv.Itoa(i)), positions, depth+1, budget)
 			if err != nil {
 				return nil, err
 			}
 			items[i] = child
 		}
 		node.Value = items
+	case []map[string]any:
+		items := make([]*highlight.DataNode, len(v))
+		for i, elem := range v {
+			child, err := tomlNode(ctx, elem, append(path, strconv.Itoa(i)), positions, depth+1, budget)
+			if err != nil {
+				return nil, err
+			}
+			items[i] = child
+		}
+		node.Value = items
+	default:
+		switch rv := reflect.ValueOf(value); rv.Kind() {
+		case reflect.Map:
+			fields := make(map[string]*highlight.DataNode, rv.Len())
+			for it := rv.MapRange(); it.Next(); {
+				name := it.Key().String()
+				child, err := tomlNode(ctx, it.Value().Interface(), append(path, name), positions, depth+1, budget)
+				if err != nil {
+					return nil, err
+				}
+				fields[name] = child
+			}
+			node.Value = fields
+		case reflect.Slice:
+			items := make([]*highlight.DataNode, rv.Len())
+			for i := range items {
+				child, err := tomlNode(ctx, rv.Index(i).Interface(), append(path, strconv.Itoa(i)), positions, depth+1, budget)
+				if err != nil {
+					return nil, err
+				}
+				items[i] = child
+			}
+			node.Value = items
+		}
 	}
 	return node, nil
 }

@@ -131,7 +131,7 @@ func TestImageFormatsAndPixelDiff(t *testing.T) {
 		}
 	}
 	diff := model.ImageDiff{Old: imageSide(old, int64(len(old)), "a.png"), New: imageSide(next, int64(len(next)), "a.png")}
-	comparePixels(&diff)
+	comparePixels(t.Context(), &diff)
 	if diff.TotalPixels != 6 || diff.ChangedPixels != 3 || diff.ChangedPercent != 50 {
 		t.Fatalf("pixel stats = %d/%d %f", diff.ChangedPixels, diff.TotalPixels, diff.ChangedPercent)
 	}
@@ -249,7 +249,7 @@ func TestCSVAndMovaTableDiff(t *testing.T) {
 	if got := git("show", ":table.csv"); got != next {
 		t.Errorf("staged CSV = %q", got)
 	}
-	data, err := readTable([]byte("id\tname\n1\t\"Hello\tWorld\"\n"), "table.tsv")
+	data, err := readTable(t.Context(), []byte("id\tname\n1\t\"Hello\tWorld\"\n"), "table.tsv")
 	if err != nil || cellValue(data[0].rows[1].values, 1) != "Hello\tWorld" {
 		t.Fatalf("TSV = %+v, %v", data, err)
 	}
@@ -283,7 +283,7 @@ func TestXLSXAndXMLGuards(t *testing.T) {
 		"xl/worksheets/empty.xml":    `<worksheet><sheetData/></worksheet>`,
 	}
 	data := workbookBytes(t, parts)
-	book, err := readXLSX(data)
+	book, err := readXLSX(t.Context(), data)
 	if err != nil || len(book) != 2 || book[0].name != "Config" || book[1].name != "Empty" {
 		t.Fatalf("workbook = %+v, %v", book, err)
 	}
@@ -310,7 +310,7 @@ func TestXLSXAndXMLGuards(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readXLSX(bad.Bytes()); err == nil || !strings.Contains(err.Error(), "size limit") {
+	if _, err := readXLSX(t.Context(), bad.Bytes()); err == nil || !strings.Contains(err.Error(), "size limit") {
 		t.Fatalf("oversized XML = %v", err)
 	}
 
@@ -319,7 +319,7 @@ func TestXLSXAndXMLGuards(t *testing.T) {
 	many.WriteString(strings.Repeat("<row/>", maxTableRows+1))
 	many.WriteString("</sheetData></worksheet>")
 	parts["xl/worksheets/config.xml"] = many.String()
-	if _, err := readXLSX(workbookBytes(t, parts)); err == nil || !strings.Contains(err.Error(), "50000") {
+	if _, err := readXLSX(t.Context(), workbookBytes(t, parts)); err == nil || !strings.Contains(err.Error(), "50000") {
 		t.Fatalf("oversized sheet = %v", err)
 	}
 }

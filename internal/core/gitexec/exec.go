@@ -3,16 +3,51 @@ package gitexec
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
 var fallbackPath = []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"}
+
+type pathCache struct {
+	rawPATH    string
+	searchPath string
+	gitPath    string
+	gitErr     error
+	lfsPath    string
+	lfsErr     error
+}
+
+var cachedPaths atomic.Pointer[pathCache]
+
+func resolvedPaths() *pathCache {
+	raw := os.Getenv("PATH")
+	if cached := cachedPaths.Load(); cached != nil && cached.rawPATH == raw {
+		return cached
+	}
+	searchPath := augmentedPath(raw)
+	gitPath, gitErr := lookPath("git", searchPath)
+	lfsPath, lfsErr := lookPath("git-lfs", searchPath)
+	cached := &pathCache{
+		rawPATH:    raw,
+		searchPath: searchPath,
+		gitPath:    gitPath,
+		gitErr:     gitErr,
+		lfsPath:    lfsPath,
+		lfsErr:     lfsErr,
+	}
+	cachedPaths.Store(cached)
+	return cached
+}
 
 type GitError struct {
 	Cmd      []string
@@ -43,14 +78,176 @@ func (e *GitError) Unwrap() error {
 	return e.cause
 }
 
+type backgroundCtxKey struct{}
+
+// WithBackground marks ctx as a background Git operation whose concurrency is
+// capped below Runner's total limit so foreground work does not starve.
+func WithBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.WithValue(context.Background(), backgroundCtxKey{}, true)
+	}
+	if IsBackground(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, backgroundCtxKey{}, true)
+}
+
+// IsBackground reports whether ctx was tagged by WithBackground.
+func IsBackground(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	bg, _ := ctx.Value(backgroundCtxKey{}).(bool)
+	return bg
+}
+
+type semWaiter struct {
+	ready   chan struct{}
+	granted bool
+}
+
+type prioritySem struct {
+	mu       sync.Mutex
+	maxTotal int
+	maxBG    int
+	inFlight int
+	fgWait   []*semWaiter
+	bgWait   []*semWaiter
+}
+
+func newPrioritySem(maxConcurrent int) *prioritySem {
+	maxTotal := max(1, maxConcurrent)
+	maxBG := max(1, maxTotal-max(2, maxTotal/3))
+	return &prioritySem{
+		maxTotal: maxTotal,
+		maxBG:    maxBG,
+	}
+}
+
+func (s *prioritySem) acquire(ctx context.Context, bg bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if !bg {
+		if s.inFlight < s.maxTotal && len(s.fgWait) == 0 {
+			s.inFlight++
+			s.mu.Unlock()
+			return nil
+		}
+	} else {
+		if s.inFlight < s.maxBG && len(s.fgWait) == 0 && len(s.bgWait) == 0 {
+			s.inFlight++
+			s.mu.Unlock()
+			return nil
+		}
+	}
+	w := &semWaiter{ready: make(chan struct{})}
+	if bg {
+		s.bgWait = append(s.bgWait, w)
+	} else {
+		s.fgWait = append(s.fgWait, w)
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-w.ready:
+		if err := ctx.Err(); err != nil {
+			s.release()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		if w.granted {
+			s.releaseLocked()
+			s.mu.Unlock()
+			return ctx.Err()
+		}
+		if bg {
+			s.bgWait = removeSemWaiter(s.bgWait, w)
+		} else {
+			s.fgWait = removeSemWaiter(s.fgWait, w)
+		}
+		s.wakeLocked()
+		s.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (s *prioritySem) release() {
+	s.mu.Lock()
+	s.releaseLocked()
+	s.mu.Unlock()
+}
+
+func (s *prioritySem) releaseLocked() {
+	s.inFlight--
+	s.wakeLocked()
+}
+
+func (s *prioritySem) wakeLocked() {
+	for s.inFlight < s.maxTotal && len(s.fgWait) > 0 {
+		w := s.fgWait[0]
+		s.fgWait[0] = nil
+		s.fgWait = s.fgWait[1:]
+		if len(s.fgWait) == 0 {
+			s.fgWait = nil
+		}
+		w.granted = true
+		s.inFlight++
+		close(w.ready)
+	}
+	if len(s.fgWait) > 0 {
+		return
+	}
+	for s.inFlight < s.maxBG && len(s.bgWait) > 0 {
+		w := s.bgWait[0]
+		s.bgWait[0] = nil
+		s.bgWait = s.bgWait[1:]
+		if len(s.bgWait) == 0 {
+			s.bgWait = nil
+		}
+		w.granted = true
+		s.inFlight++
+		close(w.ready)
+	}
+}
+
+func removeSemWaiter(queue []*semWaiter, target *semWaiter) []*semWaiter {
+	for i, w := range queue {
+		if w == target {
+			copy(queue[i:], queue[i+1:])
+			queue[len(queue)-1] = nil
+			queue = queue[:len(queue)-1]
+			break
+		}
+	}
+	if len(queue) == 0 {
+		return nil
+	}
+	return queue
+}
+
 // Runner limits the total number of Git and Git LFS commands in flight.
 // Create one with NewRunner and share it across services that need the same limit.
 type Runner struct {
-	slots chan struct{}
+	sem     *prioritySem
+	catfile *catFilePool
 }
 
 func NewRunner(maxConcurrent int) *Runner {
-	return &Runner{slots: make(chan struct{}, max(1, maxConcurrent))}
+	return &Runner{
+		sem:     newPrioritySem(maxConcurrent),
+		catfile: newCatFilePool(),
+	}
+}
+
+// Close shuts down any pooled persistent Git helper processes.
+func (r *Runner) Close() {
+	if r != nil && r.catfile != nil {
+		r.catfile.closeAll()
+	}
 }
 
 // Run returns stdout verbatim. Callers can set a deadline on ctx.
@@ -60,7 +257,13 @@ func (r *Runner) Run(ctx context.Context, dir string, args ...string) (string, e
 }
 
 func (r *Runner) RunBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	return r.run(ctx, dir, "git", nil, 0, args)
+	return r.run(ctx, dir, "git", nil, 0, nil, args)
+}
+
+// RunTo streams Git stdout directly into dst.
+func (r *Runner) RunTo(ctx context.Context, dir string, dst io.Writer, args ...string) error {
+	_, err := r.run(ctx, dir, "git", nil, 0, dst, args)
+	return err
 }
 
 // RunBytesLimited fails if Git writes more than maxBytes to stdout.
@@ -68,7 +271,7 @@ func (r *Runner) RunBytesLimited(ctx context.Context, dir string, maxBytes int64
 	if maxBytes <= 0 {
 		return nil, fmt.Errorf("invalid Git output limit %d", maxBytes)
 	}
-	return r.run(ctx, dir, "git", nil, maxBytes, args)
+	return r.run(ctx, dir, "git", nil, maxBytes, nil, args)
 }
 
 type boundedOutput struct {
@@ -83,8 +286,12 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
+func (r *Runner) RunBytesWithStdin(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, error) {
+	return r.run(ctx, dir, "git", stdin, 0, nil, args)
+}
+
 func (r *Runner) RunWithStdin(ctx context.Context, dir string, stdin []byte, args ...string) (string, error) {
-	output, err := r.run(ctx, dir, "git", stdin, 0, args)
+	output, err := r.RunBytesWithStdin(ctx, dir, stdin, args...)
 	return string(output), err
 }
 
@@ -97,34 +304,41 @@ func (r *Runner) RunLines(ctx context.Context, dir string, args ...string) ([]st
 }
 
 func (r *Runner) RunLFS(ctx context.Context, dir string, args ...string) (string, error) {
-	output, err := r.run(ctx, dir, "git-lfs", nil, 0, args)
+	output, err := r.RunLFSBytes(ctx, dir, args...)
 	return string(output), err
 }
 
-func (r *Runner) HasLFS() bool {
-	_, err := lookPath("git-lfs", augmentedPath(os.Getenv("PATH")))
-	return err == nil
+func (r *Runner) RunLFSBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	return r.run(ctx, dir, "git-lfs", nil, 0, nil, args)
 }
 
-func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, maxBytes int64, args []string) ([]byte, error) {
-	select {
-	case r.slots <- struct{}{}:
-		defer func() { <-r.slots }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+func (r *Runner) HasLFS() bool {
+	return resolvedPaths().lfsErr == nil
+}
 
-	searchPath := augmentedPath(os.Getenv("PATH"))
-	path, err := lookPath(executable, searchPath)
+func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, maxBytes int64, dst io.Writer, args []string) ([]byte, error) {
+	if err := r.sem.acquire(ctx, IsBackground(ctx)); err != nil {
+		return nil, err
+	}
+	defer r.sem.release()
+
+	paths := resolvedPaths()
+	var path string
+	var err error
+	switch executable {
+	case "git":
+		path, err = paths.gitPath, paths.gitErr
+	case "git-lfs":
+		path, err = paths.lfsPath, paths.lfsErr
+	default:
+		path, err = lookPath(executable, paths.searchPath)
+	}
 	if err != nil {
 		return nil, &GitError{Cmd: append([]string{executable}, args...), Dir: dir, ExitCode: -1, cause: err}
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = dir
-	cmd.Env = append(cmd.Environ(), "PATH="+searchPath)
-	if dir != "" {
-		cmd.Env = slices.DeleteFunc(cmd.Env, isLocalGitEnv)
-	}
+	buildGitEnv(cmd, dir, paths.searchPath)
 	// Git subprocesses can keep the output pipes open after the parent exits.
 	cmd.WaitDelay = time.Second
 	if len(stdin) > 0 {
@@ -133,9 +347,13 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	var output []byte
-	if maxBytes == 0 {
+	switch {
+	case dst != nil:
+		cmd.Stdout = dst
+		err = cmd.Run()
+	case maxBytes == 0:
 		output, err = cmd.Output()
-	} else {
+	default:
 		stdout := &boundedOutput{limit: maxBytes}
 		cmd.Stdout = stdout
 		err = cmd.Run()
@@ -182,6 +400,112 @@ func augmentedPath(path string) string {
 		}
 	}
 	return strings.Join(dirs, string(os.PathListSeparator))
+}
+
+func buildGitEnv(cmd *exec.Cmd, dir, searchPath string) {
+	env := cmd.Environ()
+	replaced := false
+	for i, entry := range env {
+		if strings.HasPrefix(entry, "PATH=") {
+			env[i] = "PATH=" + searchPath
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		env = append(env, "PATH="+searchPath)
+	}
+	if dir != "" {
+		env = slices.DeleteFunc(env, isLocalGitEnv)
+	}
+	cmd.Env = env
+}
+
+// ResolveGitDir resolves the absolute Git directory for a standard repo or
+// linked worktree without spawning Git. Returns ("", false) when fallback to
+// git rev-parse is needed.
+func ResolveGitDir(repoPath string) (string, bool) {
+	if repoPath == "" {
+		return "", false
+	}
+	dotGit := filepath.Join(repoPath, ".git")
+	info, err := os.Stat(dotGit)
+	if err != nil {
+		return "", false
+	}
+	var gitDir string
+	switch {
+	case info.IsDir():
+		gitDir = dotGit
+	case info.Mode().IsRegular():
+		data, err := os.ReadFile(dotGit)
+		if err != nil {
+			return "", false
+		}
+		line, _, _ := strings.Cut(string(data), "\n")
+		line = strings.TrimSuffix(line, "\r")
+		target, ok := strings.CutPrefix(line, "gitdir:")
+		if !ok {
+			return "", false
+		}
+		target = strings.TrimSpace(target)
+		if target == "" {
+			return "", false
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(repoPath, target)
+		}
+		target = filepath.Clean(target)
+		st, err := os.Stat(target)
+		if err != nil || !st.IsDir() {
+			return "", false
+		}
+		gitDir = target
+	default:
+		return "", false
+	}
+	if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil {
+		return "", false
+	}
+	abs, err := filepath.Abs(gitDir)
+	if err != nil {
+		return gitDir, true
+	}
+	return abs, true
+}
+
+// ResolveCommonDir resolves the absolute Git common directory for a standard
+// repo or linked worktree without spawning Git. Returns ("", false) when
+// fallback to git rev-parse is needed.
+func ResolveCommonDir(repoPath string) (string, bool) {
+	gitDir, ok := ResolveGitDir(repoPath)
+	if !ok {
+		return "", false
+	}
+	data, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if errors.Is(err, os.ErrNotExist) {
+		return gitDir, true
+	}
+	if err != nil {
+		return "", false
+	}
+	target := strings.TrimRight(string(data), "\r\n")
+	if target == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(gitDir, target)
+	}
+	target = filepath.Clean(target)
+	st, err := os.Stat(target)
+	if err != nil || !st.IsDir() {
+		return "", false
+	}
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		return target, true
+	}
+	return abs, true
 }
 
 // Match git rev-parse --local-env-vars so an inherited Git context cannot

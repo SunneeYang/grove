@@ -78,6 +78,7 @@ func runApp(cfgPath string) error {
 	}
 	bus := eventbus.New()
 	runner := gitexec.NewRunner(max(cfg.ScanConcurrency, cfg.FetchConcurrency))
+	defer runner.Close()
 	highlighter := highlight.NewDefault()
 	wt := worktree.NewService(runner, cfg)
 
@@ -100,7 +101,7 @@ func runApp(cfgPath string) error {
 	})
 	defer removeQuit()
 	actions := controller.Actions()
-	initial := controller.Snapshot()
+	initial := controller.RenderSnapshot()
 	snapshot := ui.NewSignal(&initial)
 	// Keep the sidebar and workspace dividers independent of snapshot redraws.
 	splits := views.NewSplitStateFor(cfg.UI)
@@ -113,7 +114,7 @@ func runApp(cfgPath string) error {
 			}
 		}
 		updateTheme()
-		current := controller.Snapshot()
+		current := controller.RenderSnapshot()
 		shownAppearanceMode := current.AppearanceMode
 		mygo.Theme.SetSource(themeSourceForAppearance(shownAppearanceMode))
 		snapshot.Set(&current)
@@ -213,10 +214,7 @@ func runApp(cfgPath string) error {
 					Vibrancy:        mygo.VibrancySidebar,
 					VibrancyTint:    "light-dark(rgba(242, 243, 245, 0.22), rgba(24, 26, 31, 0.28))",
 					Content: ui.View(func() {
-						views.WorkspaceShortcuts(splits, func() *views.ViewModel {
-							_ = snapshot.Get()
-							return controller.shortcutState()
-						}, actions)
+						views.WorkspaceShortcutsFor(splits, snapshot.Get, controller.shortcutState, actions)
 						views.LiveRoot(snapshot, actions, splits)
 					}),
 				})
@@ -241,6 +239,7 @@ func runApp(cfgPath string) error {
 			mygo.App.SetMenu(groveMenu(commands))
 		}
 		shownExternalLabels := current.ExternalMenuLabels()
+		shownShortcutsRev := current.ShortcutsRevision
 		shownResolved := views.ResolveShortcutsFor(&current)
 		shownShortcutSig := shownResolved.Signature()
 		setMenu()
@@ -260,6 +259,7 @@ func runApp(cfgPath string) error {
 			Title: "", ToolTip: "Grove repositories",
 		})
 		shownTotal, shownCount := current.TotalRepos, current.DirtyRepos
+		trayShortcutsDirty := false
 		if trayErr != nil {
 			log.Printf("Grove menu bar item: %v", trayErr)
 		} else {
@@ -278,7 +278,7 @@ func runApp(cfgPath string) error {
 				case <-ctx.Done():
 					return
 				case <-redraw:
-					current := controller.Snapshot()
+					current := controller.RenderSnapshot()
 					mygo.RunOnMain(func() {
 						snapshot.Set(&current)
 						if current.AppearanceMode != shownAppearanceMode {
@@ -290,25 +290,35 @@ func runApp(cfgPath string) error {
 							}
 						}
 						labels := current.ExternalMenuLabels()
-						resolved := views.ResolveShortcutsFor(&current)
-						sig := resolved.Signature()
-						shortcutsChanged := sig != shownShortcutSig
+						shortcutsChanged := false
+						if current.ShortcutsRevision != shownShortcutsRev {
+							shownShortcutsRev = current.ShortcutsRevision
+							resolved := views.ResolveShortcutsFor(&current)
+							if sig := resolved.Signature(); sig != shownShortcutSig {
+								shownResolved = resolved
+								shownShortcutSig = sig
+								shortcutsChanged = true
+							}
+							if wantHotkey := resolved.Accelerator(views.CmdGlobalToggleWindow); wantHotkey != globalHotkeyDesired {
+								globalHotkeyDesired = wantHotkey
+								syncGlobalHotkey()
+							}
+						}
 						if labels != shownExternalLabels || shortcutsChanged {
 							shownExternalLabels = labels
-							shownShortcutSig = sig
 							setMenu()
 						}
-						if wantHotkey := resolved.Accelerator(views.CmdGlobalToggleWindow); wantHotkey != globalHotkeyDesired {
-							globalHotkeyDesired = wantHotkey
-							syncGlobalHotkey()
+						if shortcutsChanged {
+							trayShortcutsDirty = true
 						}
 						total, count := current.TotalRepos, current.DirtyRepos
-						if tray != nil && (total != shownTotal || count != shownCount || shortcutsChanged) {
+						if tray != nil && !current.Scanning && (total != shownTotal || count != shownCount || trayShortcutsDirty) {
 							if count != shownCount {
 								tray.SetTitle(groveTrayTitle(count))
 							}
-							tray.SetMenu(groveTrayMenu(total, count, showWindow, openSettings, mygo.App.Quit, actions, resolved))
+							tray.SetMenu(groveTrayMenu(total, count, showWindow, openSettings, mygo.App.Quit, actions, shownResolved))
 							shownTotal, shownCount = total, count
+							trayShortcutsDirty = false
 						}
 					})
 				}

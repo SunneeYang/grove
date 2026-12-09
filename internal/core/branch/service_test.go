@@ -1092,3 +1092,63 @@ func assertConflict(t *testing.T, result model.BranchOpResult, err error, name s
 		t.Fatalf("conflict result = %+v, err = %v, want file %q", result, err, name)
 	}
 }
+
+func TestParseUnmergedFilesDedup(t *testing.T) {
+	t.Parallel()
+	if got := parseUnmergedFiles(nil); got != nil {
+		t.Fatalf("empty unmerged = %v", got)
+	}
+	raw := []byte(
+		"100644 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1\tdir/conflict.txt\x00" +
+			"100644 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 2\tdir/conflict.txt\x00" +
+			"100644 cccccccccccccccccccccccccccccccccccccccc 3\tdir/conflict.txt\x00" +
+			"100644 dddddddddddddddddddddddddddddddddddddddd 2\tfile\twith\nwhitespace\x00" +
+			"100644 eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee 3\tfile\twith\nwhitespace\x00",
+	)
+	got := parseUnmergedFiles(raw)
+	want := []string{"dir/conflict.txt", "file\twith\nwhitespace"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("parseUnmergedFiles = %q, want %q", got, want)
+	}
+}
+
+func TestStashPopConflictAndZeroSubprocessInProgressOperation(t *testing.T) {
+	f := newBranchFixture(t)
+	ctx := t.Context()
+	repo := f.repo()
+
+	// Create a stash pop conflict (unmerged index entries with no MERGE_HEAD).
+	f.write(repo, "base.txt", "stashed version")
+	f.git(repo, "stash", "push")
+	f.commit(repo, "base.txt", "committed version")
+	if _, err := f.runner.Run(ctx, repo, "stash", "pop"); err == nil {
+		t.Fatal("expected stash pop conflict")
+	}
+	f.assertState(repo, model.OpNone, "base.txt")
+
+	// Also create a linked worktree in an active merge to test zero-subprocess InProgressOperation.
+	f.git(repo, "reset", "--hard", "HEAD")
+	linked := filepath.Join(t.TempDir(), "linked")
+	f.git(repo, "worktree", "add", "-b", "topic", linked)
+	f.commit(linked, "base.txt", "topic edit")
+	f.commit(repo, "base.txt", "main edit")
+	if _, err := f.service.Merge(ctx, linked, "main", false); err == nil {
+		t.Fatal("expected merge conflict in linked worktree")
+	}
+
+	// Replace git in PATH with a failing script to prove InProgressOperation spawns zero subprocesses.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexit 99\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	mainState, err := f.service.InProgressOperation(ctx, repo)
+	if err != nil || mainState.InProgress || mainState.Kind != model.OpNone {
+		t.Fatalf("main InProgressOperation = %+v, err = %v", mainState, err)
+	}
+	linkedState, err := f.service.InProgressOperation(ctx, linked)
+	if err != nil || !linkedState.InProgress || linkedState.Kind != model.OpMerge {
+		t.Fatalf("linked InProgressOperation = %+v, err = %v", linkedState, err)
+	}
+}
