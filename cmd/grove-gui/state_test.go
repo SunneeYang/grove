@@ -1865,6 +1865,7 @@ func TestViewPreferencesPersistAndRestore(t *testing.T) {
 		tools.Diff.MaxFileLines = 42
 		savedConfig := func() *config.Config {
 			t.Helper()
+			time.Sleep(layoutSaveDelay)
 			synctest.Wait()
 			saved, err := config.Load(h.cfgPath)
 			if err != nil {
@@ -1955,6 +1956,11 @@ func TestLayoutDebounceAndClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := config.Default()
 		h := testController(t, cfg)
+		synctest.Wait()
+		select {
+		case <-h.changed:
+		default:
+		}
 		vm := h.Snapshot()
 		splits := views.NewSplitStateFor(cfg.UI)
 		tester := ui.NewTester(func() { views.LiveRoot(ui.NewSignal(&vm), h.act, splits) }, 1440, 840)
@@ -2966,4 +2972,162 @@ func TestCommitAndPushOutcomes(t *testing.T) {
 	if vm.CommitSubject != "" || vm.CommitDescription != "" {
 		t.Fatalf("commit draft did not clear after local commit succeeded and push failed: %q / %q", vm.CommitSubject, vm.CommitDescription)
 	}
+}
+
+func TestRenderSnapshotSharingRevisionsAndCaches(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfg := config.Default()
+	c := &Controller{
+		ctx: ctx, cancel: cancel,
+		suppressWatcherUntil: make(map[string]time.Time),
+		vm: views.ViewModel{
+			Config:          cfg,
+			CollapsedGroups: make(map[string]bool),
+			ExpandedRepos:   make(map[string]bool),
+			RepoOperations:  make(map[string]model.RepoOperationKind),
+			CommitsRevision: 1, DiffRevision: 1,
+			SidebarRevision: 1, RefsRevision: 1, ChangesRevision: 1, ShortcutsRevision: 1,
+		},
+		repos: []model.RepoSummary{
+			{Name: "alpha", Group: "core", Path: "/tmp/alpha", Branch: "main", UnstagedCount: 1},
+			{Name: "beta", Group: "tools", Path: "/tmp/beta", Branch: "feat/UI"},
+		},
+		reposVersion: 1,
+	}
+	act := c.Actions()
+
+	r1 := c.RenderSnapshot()
+	r2 := c.RenderSnapshot()
+	if len(r1.Groups) != 2 || len(r2.Groups) != 2 || &r1.Groups[0] != &r2.Groups[0] {
+		t.Fatalf("RenderSnapshot did not reuse cached Groups slice")
+	}
+
+	// Copy-on-write maps isolate previous snapshots while bumping SidebarRevision.
+	prevSidebar := r1.SidebarRevision
+	act.ToggleGroup("core")
+	r3 := c.RenderSnapshot()
+	if r1.CollapsedGroups["core"] || !r3.CollapsedGroups["core"] || r3.SidebarRevision <= prevSidebar {
+		t.Fatalf("ToggleGroup broke COW isolation or SidebarRevision: before=%v after=%v rev=%d->%d",
+			r1.CollapsedGroups["core"], r3.CollapsedGroups["core"], prevSidebar, r3.SidebarRevision)
+	}
+	prevSidebar = r3.SidebarRevision
+	act.ToggleRepoExpand("/tmp/alpha")
+	r4 := c.RenderSnapshot()
+	if r3.ExpandedRepos["/tmp/alpha"] || !r4.ExpandedRepos["/tmp/alpha"] || r4.SidebarRevision <= prevSidebar {
+		t.Fatalf("ToggleRepoExpand broke COW isolation or SidebarRevision")
+	}
+	prevSidebar = r4.SidebarRevision
+	c.change(func() { c.setRepoOperationLocked("/tmp/alpha", model.OpRebase) })
+	r5 := c.RenderSnapshot()
+	if r4.RepoOperations["/tmp/alpha"] != model.OpNone || r5.RepoOperations["/tmp/alpha"] != model.OpRebase || r5.SidebarRevision <= prevSidebar {
+		t.Fatalf("setRepoOperationLocked broke COW isolation or SidebarRevision")
+	}
+
+	// Filter/search updates SidebarRevision and recomputes Groups via allocation-free fuzzyMatch.
+	act.SetSearch("fui")
+	r6 := c.RenderSnapshot()
+	if len(r6.Groups) != 1 || r6.Groups[0].Repos[0].Name != "beta" || r6.SidebarRevision <= r5.SidebarRevision {
+		t.Fatalf("SetSearch groups=%+v rev=%d->%d", r6.Groups, r5.SidebarRevision, r6.SidebarRevision)
+	}
+
+	// FileFilter & FileTreeMode bump ChangesRevision; Shortcuts bump ShortcutsRevision.
+	prevChanges, prevShortcuts := r6.ChangesRevision, r6.ShortcutsRevision
+	act.SetFileFilter("main.go")
+	if got := c.RenderSnapshot().ChangesRevision; got <= prevChanges {
+		t.Fatalf("SetFileFilter did not bump ChangesRevision (%d -> %d)", prevChanges, got)
+	}
+	act.SetShortcut(views.CmdToggleFileTree, "F5")
+	if got := c.RenderSnapshot().ShortcutsRevision; got <= prevShortcuts {
+		t.Fatalf("SetShortcut did not bump ShortcutsRevision (%d -> %d)", prevShortcuts, got)
+	}
+
+	// Bounded 16-entry LRU cache for commit files evicts oldest entry.
+	c.mu.Lock()
+	for i := range 17 {
+		hash := fmt.Sprintf("hash-%02d", i)
+		c.cacheCommitFilesLocked("/tmp/alpha", hash, []model.FileChange{{Path: hash}})
+	}
+	if _, ok := c.cachedCommitFilesLocked("/tmp/alpha", "hash-00"); ok {
+		c.mu.Unlock()
+		t.Fatal("commitFilesCache did not evict oldest entry past capacity 16")
+	}
+	if files, ok := c.cachedCommitFilesLocked("/tmp/alpha", "hash-16"); !ok || len(files) != 1 || files[0].Path != "hash-16" {
+		c.mu.Unlock()
+		t.Fatalf("commitFilesCache missed recent entry: ok=%v files=%+v", ok, files)
+	}
+	c.mu.Unlock()
+}
+
+func BenchmarkRenderSnapshot(b *testing.B) {
+	ctx, cancel := context.WithCancel(b.Context())
+	defer cancel()
+	repos := make([]model.RepoSummary, 50)
+	for i := range repos {
+		repos[i] = model.RepoSummary{
+			Name:          fmt.Sprintf("repo-%02d", i),
+			Group:         fmt.Sprintf("group-%d", i/10),
+			Path:          fmt.Sprintf("/workspace/group-%d/repo-%02d", i/10, i),
+			Branch:        "main",
+			UnstagedCount: i % 3,
+			Worktrees: []model.WorktreeInfo{
+				{Path: fmt.Sprintf("/workspace/group-%d/repo-%02d", i/10, i), Branch: "main", IsMain: true},
+			},
+		}
+	}
+	commits := make([]model.CommitItem, commitPageSize)
+	for i := range commits {
+		commits[i] = model.CommitItem{
+			Hash:      fmt.Sprintf("%040x", i+1),
+			ShortHash: fmt.Sprintf("%07x", i+1),
+			Subject:   "Commit subject line",
+			Parents:   []string{fmt.Sprintf("%040x", i)},
+			Graph:     &model.CommitGraphRow{Lane: 0, ActiveLanes: 2, Passing: []model.GraphEdge{{FromLane: 1, ToLane: 1, Color: 1}}},
+		}
+	}
+	lines := make([]model.DiffLine, 500)
+	for i := range lines {
+		lines[i] = model.DiffLine{
+			Kind: model.DiffAddition,
+			Text: "func example(ctx context.Context) error { return nil }",
+			Tokens: []model.HighlightToken{
+				{Text: "func", Type: "KeywordDeclaration"},
+				{Text: " example", Type: "NameFunction"},
+				{Text: "(ctx context.Context) error", Type: "Text"},
+			},
+		}
+	}
+	c := &Controller{
+		ctx: ctx, cancel: cancel,
+		repos:        repos,
+		reposVersion: 1,
+		vm: views.ViewModel{
+			Config:          config.Default(),
+			CollapsedGroups: map[string]bool{"group-0": false},
+			ExpandedRepos:   map[string]bool{repos[0].Path: true},
+			RepoOperations:  map[string]model.RepoOperationKind{},
+			SelectedRepo:    &repos[0],
+			Commits:         commits,
+			CurrentDiff:     &model.FileDiff{Path: "big.go", Hunks: []model.DiffHunk{{Header: "@@ -1,500 +1,500 @@", Lines: lines}}},
+			CommitsRevision: 1, DiffRevision: 1,
+			SidebarRevision: 1, RefsRevision: 1, ChangesRevision: 1, ShortcutsRevision: 1,
+		},
+	}
+
+	b.Run("RenderSnapshot", func(b *testing.B) {
+		b.ReportAllocs()
+		var vm views.ViewModel
+		for range b.N {
+			vm = c.RenderSnapshot()
+		}
+		_ = vm.TotalRepos
+	})
+	b.Run("Snapshot_DeepClone", func(b *testing.B) {
+		b.ReportAllocs()
+		var vm views.ViewModel
+		for range b.N {
+			vm = c.Snapshot()
+		}
+		_ = vm.TotalRepos
+	})
 }

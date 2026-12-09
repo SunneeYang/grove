@@ -60,12 +60,16 @@ func (c *Controller) selectRevision(clicked revision, compare bool) {
 		}
 		c.closeStashLocked()
 		c.cancelRefLocked()
+		switchedToHistory := false
 		if clicked.ref != "" && (vm.MiddleTab != views.TabHistory || vm.CommitSearch != "" || vm.CommitFileFilter != "") {
+			switchedToHistory = true
 			vm.MiddleTab, vm.CommitSearch, vm.CommitFileFilter = views.TabHistory, "", ""
-			vm.FileFilter = ""
+			c.setFileFilterLocked("")
 			c.clearDiscardLocked()
 			c.clearHistoryLocked()
-			c.loadHistoryLocked(true, "")
+			if page, ok := c.cachedHistoryPageLocked(); ok {
+				c.setHistoryPageLocked(page)
+			}
 		}
 		if !compare || (anchor.hash == "" && anchor.ref == "") {
 			anchor, clicked = clicked, revision{}
@@ -101,6 +105,9 @@ func (c *Controller) selectRevision(clicked revision, compare bool) {
 			c.pendingRef = revision{}
 			if err != nil {
 				c.showErrorLocked(err)
+				if switchedToHistory && len(vm.Commits) == 0 && vm.MiddleTab == views.TabHistory && vm.SelectedWorktreePath != "" {
+					c.loadHistoryLocked(true, "")
+				}
 				return
 			}
 			c.applyRevisionLocked(resolved[0], resolved[1])
@@ -119,8 +126,10 @@ func (c *Controller) applyRevisionLocked(anchor, target revision) {
 	c.setAnchorLocked(anchor, false)
 	if target.hash != "" {
 		vm.CompareCommitHash, vm.CompareLabelB, vm.CompareRefB = target.hash, target.label, target.ref
-		vm.FileFilter = ""
+		c.setFileFilterLocked("")
 		c.loadCompareLocked("")
+	} else if vm.SelectedCommitHash != "" && vm.CommitFiles == nil && !vm.CommitFilesLoading && vm.SelectedStash == nil {
+		c.loadCommitFilesLocked(vm.SelectedCommitHash, false)
 	}
 	jump := anchor
 	if target.hash != "" {
@@ -129,7 +138,7 @@ func (c *Controller) applyRevisionLocked(anchor, target revision) {
 	if jump.ref != "" || target.hash != "" {
 		if commitIndex(vm.Commits, jump.hash) >= 0 {
 			c.centerCommitLocked(jump.hash)
-		} else if vm.HasMoreCommits || c.historyRequest.cancel != nil {
+		} else if len(vm.Commits) == 0 || vm.HasMoreCommits || c.historyRequest.cancel != nil {
 			c.loadHistoryLocked(len(vm.Commits) == 0, jump.hash)
 		} else {
 			c.toastLocked(views.ToastInfo, "Commit outside current log window — showing details")
@@ -150,26 +159,62 @@ func (c *Controller) setAnchorLocked(anchor revision, selectFirstFile bool) {
 	}
 	path := vm.SelectedWorktreePath
 	vm.SelectedCommitHash, vm.SelectedCommitDetail, vm.CommitFiles = anchor.hash, nil, nil
-	vm.FileFilter, vm.CommitFilesLoading = "", true
+	c.setFileFilterLocked("")
+	vm.CommitFilesLoading = false
 	c.clearDiffLocked()
+	needDetail := true
 	if i := commitIndex(vm.Commits, anchor.hash); i >= 0 {
 		vm.SelectedCommitDetail = &vm.Commits[i]
-	}
-	loadLocked(c, &c.commitDetailRequest, func(ctx context.Context) (model.CommitItem, error) {
-		return c.services.Load().history.GetCommitDetail(ctx, path, anchor.hash)
-	}, func(detail model.CommitItem, err error) {
-		if err == nil {
-			if i := commitIndex(vm.Commits, anchor.hash); i >= 0 {
-				detail.Graph = vm.Commits[i].Graph
-			}
-			vm.SelectedCommitDetail = &detail
+		if !vm.Commits[i].HasBody || vm.Commits[i].Body != "" {
+			needDetail = false
 		}
-		c.showErrorLocked(err)
-	})
+	}
+	if needDetail {
+		loadLocked(c, &c.commitDetailRequest, func(ctx context.Context) (model.CommitItem, error) {
+			return c.services.Load().history.GetCommitDetail(ctx, path, anchor.hash)
+		}, func(detail model.CommitItem, err error) {
+			if err == nil {
+				if i := commitIndex(vm.Commits, anchor.hash); i >= 0 {
+					detail.Graph = vm.Commits[i].Graph
+				}
+				vm.SelectedCommitDetail = &detail
+			}
+			c.showErrorLocked(err)
+		})
+	} else {
+		c.commitDetailRequest.stop()
+	}
+	if vm.CompareCommitHash != "" {
+		c.commitFilesRequest.stop()
+		return
+	}
+	c.loadCommitFilesLocked(anchor.hash, selectFirstFile)
+}
+
+func (c *Controller) loadCommitFilesLocked(hash string, selectFirstFile bool) {
+	vm := &c.vm
+	path := vm.SelectedWorktreePath
+	repoKey := vm.SelectedRepoPath
+	if repoKey == "" {
+		repoKey = path
+	}
+	if files, ok := c.cachedCommitFilesLocked(repoKey, hash); ok {
+		c.commitFilesRequest.stop()
+		vm.CommitFiles, vm.CommitFilesLoading = files, false
+		if selectFirstFile && len(files) > 0 && vm.CompareCommitHash == "" && vm.SelectedStash == nil {
+			vm.SelectedFilePath = files[0].Path
+			c.loadDiffLocked()
+		}
+		return
+	}
+	vm.CommitFilesLoading = true
 	loadLocked(c, &c.commitFilesRequest, func(ctx context.Context) ([]model.FileChange, error) {
-		return c.services.Load().history.GetCommitFiles(ctx, path, anchor.hash)
+		return c.services.Load().history.GetCommitFiles(ctx, path, hash)
 	}, func(files []model.FileChange, err error) {
 		vm.CommitFiles, vm.CommitFilesLoading = files, false
+		if err == nil {
+			c.cacheCommitFilesLocked(repoKey, hash, files)
+		}
 		if selectFirstFile && len(files) > 0 && vm.CompareCommitHash == "" && vm.SelectedStash == nil {
 			vm.SelectedFilePath = files[0].Path
 			c.loadDiffLocked()
@@ -187,7 +232,7 @@ func (c *Controller) clearCompareLocked() bool {
 	c.vm.CompareFiles, c.vm.CompareFilesLoading = nil, false
 	c.vm.CompareFilesFailed = false
 	if c.vm.SelectedStash == nil {
-		c.vm.FileFilter = ""
+		c.setFileFilterLocked("")
 		c.clearDiffLocked()
 	}
 	return true
@@ -196,7 +241,14 @@ func (c *Controller) clearCompareLocked() bool {
 func (c *Controller) clearCompare() {
 	c.update(func() bool {
 		c.cancelRefLocked()
-		return c.clearCompareLocked()
+		if !c.clearCompareLocked() {
+			return false
+		}
+		if c.vm.SelectedCommitHash != "" && c.vm.CommitFiles == nil && !c.vm.CommitFilesLoading &&
+			c.vm.SelectedStash == nil && c.vm.SelectedWorktreePath != "" {
+			c.loadCommitFilesLocked(c.vm.SelectedCommitHash, false)
+		}
+		return true
 	})
 }
 

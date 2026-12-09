@@ -199,3 +199,16 @@ func TestIncreaseFontShiftEqualAlias(t *testing.T) {
 		t.Fatalf("unexpected warning: %v", msg)
 	}
 }
+
+func TestResolveShortcutsCacheIsolatesCallerMutations(t *testing.T) {
+	overrides := map[string]string{CmdToggleFileTree: "F5"}
+	first := ResolveShortcuts(overrides)
+	if first.Accelerator(CmdToggleFileTree) != "F5" {
+		t.Fatalf("first accel = %q, want F5", first.Accelerator(CmdToggleFileTree))
+	}
+	overrides[CmdToggleFileTree] = "F6"
+	second := ResolveShortcuts(overrides)
+	if second.Accelerator(CmdToggleFileTree) != "F6" {
+		t.Fatalf("cache missed mutated caller map: got %q, want F6", second.Accelerator(CmdToggleFileTree))
+	}
+}

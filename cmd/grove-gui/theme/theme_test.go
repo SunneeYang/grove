@@ -162,10 +162,35 @@ func TestSyntaxColorMapping(t *testing.T) {
 		if got := p.SyntaxColor(tok); got != want {
 			t.Errorf("SyntaxColor(%q) = %v, want %v", tok, got, want)
 		}
+		col, italic := p.SyntaxStyle(tok)
+		if col != want || italic != p.SyntaxItalic(tok) {
+			t.Errorf("SyntaxStyle(%q) = (%v, %t), want (%v, %t)", tok, col, italic, want, p.SyntaxItalic(tok))
+		}
+	}
+	if col, italic := p.SyntaxStyle("  commentSingle  "); col != p.SynComment || !italic {
+		t.Errorf("SyntaxStyle(trimmed mixed case) = (%v, %t)", col, italic)
 	}
 	if !p.SyntaxItalic("CommentSingle") || p.SyntaxItalic("Keyword") {
 		t.Errorf("SyntaxItalic mismatch")
 	}
+}
+
+func BenchmarkSyntaxStyle(b *testing.B) {
+	p := Dark()
+	tokens := []string{
+		"Keyword", "KeywordDeclaration", "KeywordConstant", "KeywordPseudo",
+		"LiteralString", "CommentSingle", "NameClass", "NameFunction",
+		"LiteralNumberInteger", "Operator", "Punctuation", "NameAttribute",
+		"NameVariable", "Text", "",
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sinkColor style.Color
+	var sinkItalic bool
+	for i := range b.N {
+		sinkColor, sinkItalic = p.SyntaxStyle(tokens[i%len(tokens)])
+	}
+	_, _ = sinkColor, sinkItalic
 }
 
 func TestCommitGraphLanePalette(t *testing.T) {

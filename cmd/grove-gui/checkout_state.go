@@ -40,20 +40,18 @@ func (c *Controller) activateTag(tag model.TagInfo) {
 		}
 		d := *c.vm.ActionDialog
 		target := c.vm.SelectedWorktreePath
-		c.startLocked(func() {
-			detail, err := c.services.Load().history.GetCommitDetail(c.ctx, target, d.Base)
+		loadLocked(c, &c.tagDetailRequest, func(ctx context.Context) (model.CommitItem, error) {
+			return c.services.Load().history.GetCommitDetail(ctx, target, d.Base)
+		}, func(detail model.CommitItem, err error) {
 			if err != nil {
 				return
 			}
-			c.update(func() bool {
-				if active := c.vm.ActionDialog; active == nil || active.ID != d.ID || active.Kind != views.ActionCheckoutCommit {
-					return false
-				}
-				next := *c.vm.ActionDialog
-				next.Commit = detail
-				c.vm.ActionDialog = &next
-				return true
-			})
+			if active := c.vm.ActionDialog; active == nil || active.ID != d.ID || active.Kind != views.ActionCheckoutCommit {
+				return
+			}
+			next := *c.vm.ActionDialog
+			next.Commit = detail
+			c.vm.ActionDialog = &next
 		})
 		return true
 	})
