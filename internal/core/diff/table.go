@@ -2,6 +2,7 @@ package diff
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
 	"fmt"
 	"io"
@@ -30,13 +31,16 @@ type tableRow struct {
 	values []string
 }
 
-func readTable(data []byte, filename string) ([]tableSheet, error) {
+func readTable(ctx context.Context, data []byte, filename string) ([]tableSheet, error) {
 	if filename == "" {
 		return nil, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ext := strings.ToLower(filepath.Ext(filename))
 	if ext == ".xlsx" {
-		return readXLSX(data)
+		return readXLSX(ctx, data)
 	}
 	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
 	if !utf8.Valid(data) {
@@ -50,6 +54,11 @@ func readTable(data []byte, filename string) ([]tableSheet, error) {
 	sheet := tableSheet{name: "Table"}
 	cells := 0
 	for {
+		if len(sheet.rows)&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		row, err := r.Read()
 		if err == io.EOF {
 			return []tableSheet{sheet}, nil
@@ -95,32 +104,58 @@ func readHeader(sheet tableSheet, format string) tableHeader {
 	}
 	rows := sheet.rows
 	auto := format == "" || format == "auto"
+	needNonblank := auto || format == "mova" || format == "vertical"
+
+	// Fuse blank-row filtering, width computation, and nonemptyCol detection into one pass.
 	var nonblank []tableRow
-	if auto || format == "mova" || format == "vertical" {
-		nonblank = slices.DeleteFunc(slices.Clone(rows), blankTableRow)
-	}
-	width, headerRows := 0, 1
-	for _, row := range rows {
-		for i := len(row.values) - 1; i >= width; i-- {
-			if strings.TrimSpace(row.values[i]) != "" {
-				width = i + 1
-				break
+	hasBlank := false
+	var nonemptyCol []bool
+	for idx, row := range rows {
+		rowNonBlank := false
+		for i, val := range row.values {
+			if strings.TrimSpace(val) != "" {
+				rowNonBlank = true
+				if i >= len(nonemptyCol) {
+					next := make([]bool, i+1)
+					copy(next, nonemptyCol)
+					nonemptyCol = next
+				}
+				nonemptyCol[i] = true
+			}
+		}
+		if needNonblank {
+			if !rowNonBlank {
+				if !hasBlank {
+					nonblank = make([]tableRow, idx, len(rows))
+					copy(nonblank, rows[:idx])
+					hasBlank = true
+				}
+			} else if hasBlank {
+				nonblank = append(nonblank, row)
 			}
 		}
 	}
+	if needNonblank && !hasBlank {
+		nonblank = rows
+	}
+	width, headerRows := len(nonemptyCol), 1
 	if auto && len(nonblank) > 0 {
-		vertical := isVerticalTable(nonblank[0].values, nonblank[1:], width)
-		minTypes := 1
-		if vertical && width > 1 {
-			// A vertical type column alone is insufficient evidence of a horizontal header.
-			minTypes = 2
-		}
-		switch {
-		case len(nonblank) >= 4 && (isTypeRow(nonblank[0].values, nonblank[1].values, minTypes) ||
-			isTypeRow(nonblank[0].values, nonblank[2].values, minTypes)):
+		// Check horizontal Mova type rows BEFORE scanning all rows in isVerticalTable.
+		if len(nonblank) >= 4 && (isTypeRow(nonblank[0].values, nonblank[1].values, 2) ||
+			isTypeRow(nonblank[0].values, nonblank[2].values, 2)) {
 			h.mode = "mova"
-		case vertical:
-			h.mode = "vertical"
+		} else if len(nonblank) >= 4 && width <= 1 && (isTypeRow(nonblank[0].values, nonblank[1].values, 1) ||
+			isTypeRow(nonblank[0].values, nonblank[2].values, 1)) {
+			h.mode = "mova"
+		} else {
+			vertical := isVerticalTable(nonblank[0].values, nonblank[1:], width)
+			switch {
+			case !vertical && len(nonblank) >= 4 && (isTypeRow(nonblank[0].values, nonblank[1].values, 1) ||
+				isTypeRow(nonblank[0].values, nonblank[2].values, 1)):
+				h.mode = "mova"
+			case vertical:
+				h.mode = "vertical"
+			}
 		}
 	}
 	if h.mode == "mova" || h.mode == "vertical" {
@@ -144,16 +179,7 @@ func readHeader(sheet tableSheet, format string) tableHeader {
 			}
 		}
 	}
-	nonemptyCol := make([]bool, width)
-	for _, row := range rows {
-		limit := min(width, len(row.values))
-		for i := range limit {
-			if !nonemptyCol[i] && strings.TrimSpace(row.values[i]) != "" {
-				nonemptyCol[i] = true
-			}
-		}
-	}
-	reserved := make(map[string]bool)
+	reserved := make(map[string]bool, width)
 	for i := range width {
 		if !nonemptyCol[i] {
 			continue
@@ -201,10 +227,6 @@ func readHeader(sheet tableSheet, format string) tableHeader {
 	return h
 }
 
-func blankTableRow(row tableRow) bool {
-	return !slices.ContainsFunc(row.values, func(value string) bool { return strings.TrimSpace(value) != "" })
-}
-
 func verticalKey(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "id", "key", "name", "field", "enum", "字段名", "枚举名", "配置项":
@@ -213,7 +235,7 @@ func verticalKey(name string) bool {
 	return false
 }
 
-func isVerticalTable(header []string, rows []tableRow, width int) bool {
+func isVerticalTable(header []string, nonblankRows []tableRow, width int) bool {
 	hasKey, hasValue := false, false
 	for _, name := range header {
 		switch strings.ToLower(strings.TrimSpace(name)) {
@@ -226,28 +248,49 @@ func isVerticalTable(header []string, rows []tableRow, width int) bool {
 	if hasKey && hasValue {
 		return true
 	}
+	nonempty := len(nonblankRows)
+	if nonempty < 3 {
+		return false
+	}
 	matches := make([]int, width)
-	nonempty := 0
-	for _, row := range rows {
-		if blankTableRow(row) {
-			continue
-		}
-		nonempty++
-		for i, value := range row.values {
-			if isTableType(value) {
+	for _, row := range nonblankRows {
+		limit := min(width, len(row.values))
+		for i := range limit {
+			if isTableType(row.values[i]) {
 				matches[i]++
 			}
 		}
 	}
-	return nonempty >= 3 && slices.ContainsFunc(matches, func(n int) bool { return n*2 >= nonempty })
+	return slices.ContainsFunc(matches, func(n int) bool { return n*2 >= nonempty })
 }
 
 func isTableType(value string) bool {
-	value = strings.TrimRight(strings.ToLower(strings.TrimSpace(value)), "[]?")
+	value = strings.TrimSpace(value)
+	if len(value) == 0 {
+		return false
+	}
+	c0 := value[0]
+	if (c0 < 'a' || c0 > 'z') && (c0 < 'A' || c0 > 'Z') {
+		return false
+	}
+	value = strings.TrimRight(value, "[]?")
 	if i := strings.IndexAny(value, "<{("); i >= 0 {
 		value = strings.TrimSpace(value[:i])
+	} else if len(value) > 32 {
+		return false
 	}
-	switch value {
+	if len(value) < 3 || len(value) > 7 {
+		return false
+	}
+	var lower [7]byte
+	for i := range len(value) {
+		b := value[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		lower[i] = b
+	}
+	switch string(lower[:len(value)]) {
 	case "int", "integer", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64", "float", "float32", "float64",
 		"string", "bool", "boolean", "long", "short", "double", "number", "array", "map", "json", "list", "dict", "enum", "byte":
 		return true
@@ -289,15 +332,18 @@ func isScopeRow(row []string) bool {
 	return nonempty >= 2 && matching*2 >= nonempty
 }
 
-func compareTables(old, next []tableSheet, opts TableDiffOptions) ([]model.TableSheetDiff, error) {
+func compareTables(ctx context.Context, old, next []tableSheet, opts TableDiffOptions) ([]model.TableSheetDiff, error) {
 	prev := make(map[string]tableSheet, len(old))
 	for _, sheet := range old {
 		prev[sheet.name] = sheet
 	}
-	var sheets []model.TableSheetDiff
+	sheets := make([]model.TableSheetDiff, 0, max(len(old), len(next)))
 	budget := maxTableCells
 	add := func(a, b tableSheet) error {
-		sheet, err := compareTableSheet(a, b, &budget, opts)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		sheet, err := compareTableSheet(ctx, a, b, &budget, opts)
 		if err == nil {
 			sheets = append(sheets, sheet)
 		}
@@ -319,7 +365,10 @@ func compareTables(old, next []tableSheet, opts TableDiffOptions) ([]model.Table
 	return sheets, nil
 }
 
-func compareTableSheet(old, next tableSheet, budget *int, opts TableDiffOptions) (model.TableSheetDiff, error) {
+func compareTableSheet(ctx context.Context, old, next tableSheet, budget *int, opts TableDiffOptions) (model.TableSheetDiff, error) {
+	if err := ctx.Err(); err != nil {
+		return model.TableSheetDiff{}, err
+	}
 	a, b := readHeader(old, opts.Format), readHeader(next, opts.Format)
 	if opts.Format == "" || opts.Format == "auto" {
 		if a.mode == "vertical" && b.mode == "standard" {
@@ -341,7 +390,9 @@ func compareTableSheet(old, next tableSheet, budget *int, opts TableDiffOptions)
 			names = append(names, name)
 		}
 	}
-	oldCols, newCols := make([]int, len(names)), make([]int, len(names))
+	colCount := len(names)
+	oldCols, newCols := make([]int, colCount), make([]int, colCount)
+	result.Columns = make([]model.TableColumn, 0, colCount)
 	for i, name := range names {
 		oi, oldOK := a.index[name]
 		ni, newOK := b.index[name]
@@ -371,13 +422,16 @@ func compareTableSheet(old, next tableSheet, budget *int, opts TableDiffOptions)
 		oldCols[i], newCols[i] = oi, ni
 		result.Columns = append(result.Columns, column)
 	}
-	worst := len(names) * (len(a.rows) + len(b.rows))
+	worst := colCount * (len(a.rows) + len(b.rows))
 	if worst > *budget {
 		return result, fmt.Errorf("table diff exceeds the cell limit")
 	}
 	*budget -= worst
 
-	keys, oldKey, newKey := tableKeys(a, b, names, opts)
+	keys, oldKey, newKey, err := tableKeys(ctx, a, b, names, opts)
+	if err != nil {
+		return result, err
+	}
 	result.KeyColumn = strings.Join(keys, " + ")
 	type alignmentKey struct {
 		text, display        string
@@ -397,31 +451,68 @@ func compareTableSheet(old, next tableSheet, budget *int, opts TableDiffOptions)
 		}
 		return key.display
 	}
-	oldCounts, newCounts := make(map[string]int), make(map[string]int)
+	oldCounts := make(map[string]int, len(a.rows))
+	newCounts := make(map[string]int, len(b.rows))
 	oldKeys := make([]alignmentKey, len(a.rows))
 	oldRows := make(map[alignmentKey]int, len(a.rows))
 	for i, row := range a.rows {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return result, ctx.Err()
+		}
 		oldKeys[i] = rowKey(i, row, oldKey, oldCounts)
 		oldRows[oldKeys[i]] = i
 	}
-	var pairedRows, pairedOld []int
+	bMatches := make([]int, len(b.rows))
+	bKeys := make([]alignmentKey, len(b.rows))
 	for i, row := range b.rows {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return result, ctx.Err()
+		}
 		key := rowKey(i, row, newKey, newCounts)
+		bKeys[i] = key
 		if oi, ok := oldRows[key]; ok {
+			bMatches[i] = oi
+			delete(oldRows, key)
+		} else {
+			bMatches[i] = -1
+		}
+	}
+
+	totalRows := len(b.rows) + len(oldRows)
+	cellSlab := make([]model.TableCell, totalRows*colCount)
+	result.Rows = make([]model.TableRow, 0, totalRows)
+	var pairedRows, pairedOld []int
+	if result.KeyColumn != "" {
+		pairedRows = make([]int, 0, len(b.rows))
+		pairedOld = make([]int, 0, len(b.rows))
+	}
+	slabOffset := 0
+	for i, row := range b.rows {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+		cells := cellSlab[slabOffset : slabOffset+colCount : slabOffset+colCount]
+		slabOffset += colCount
+		key := bKeys[i]
+		if oi := bMatches[i]; oi >= 0 {
 			if key.position == 0 {
 				pairedRows = append(pairedRows, len(result.Rows))
 				pairedOld = append(pairedOld, oi)
 			}
-			result.Rows = append(result.Rows, diffTableRow(label(key), a.rows[oi], row, oldCols, newCols))
-			delete(oldRows, key)
+			result.Rows = append(result.Rows, diffTableRow(label(key), a.rows[oi], row, oldCols, newCols, cells))
 		} else {
-			result.Rows = append(result.Rows, diffTableRow(label(key), tableRow{}, row, oldCols, newCols))
+			result.Rows = append(result.Rows, diffTableRow(label(key), tableRow{}, row, oldCols, newCols, cells))
 		}
 	}
 	for i, row := range a.rows {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return result, ctx.Err()
+		}
 		key := oldKeys[i]
 		if _, exists := oldRows[key]; exists {
-			result.Rows = append(result.Rows, diffTableRow(label(key), row, tableRow{}, oldCols, newCols))
+			cells := cellSlab[slabOffset : slabOffset+colCount : slabOffset+colCount]
+			slabOffset += colCount
+			result.Rows = append(result.Rows, diffTableRow(label(key), row, tableRow{}, oldCols, newCols, cells))
 		}
 	}
 	// Changes to relative order are inversions among keys present on both sides.
@@ -456,9 +547,9 @@ func compareTableSheet(old, next tableSheet, budget *int, opts TableDiffOptions)
 	return result, nil
 }
 
-func tableKeys(a, b tableHeader, names []string, opts TableDiffOptions) (keys []string, before, after []int) {
+func tableKeys(ctx context.Context, a, b tableHeader, names []string, opts TableDiffOptions) (keys []string, before, after []int, err error) {
 	if opts.AlignByRow {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	indexes := func(h tableHeader, columns []string) []int {
 		result := make([]int, len(columns))
@@ -472,7 +563,7 @@ func tableKeys(a, b tableHeader, names []string, opts TableDiffOptions) (keys []
 		return result
 	}
 	if len(opts.Keys) > 0 {
-		return opts.Keys, indexes(a, opts.Keys), indexes(b, opts.Keys)
+		return opts.Keys, indexes(a, opts.Keys), indexes(b, opts.Keys), nil
 	}
 	vertical := a.mode == "vertical" || b.mode == "vertical"
 	candidates := slices.Clone(names)
@@ -491,27 +582,45 @@ func tableKeys(a, b tableHeader, names []string, opts TableDiffOptions) (keys []
 		}
 		return 1
 	})
-	try := func(columns []string, requireComplete bool) ([]int, []int, bool) {
+	seen := make(map[string]struct{}, max(len(a.rows), len(b.rows)))
+	try := func(columns []string, requireComplete bool) ([]int, []int, bool, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, false, err
+		}
 		oi, ni := indexes(a, columns), indexes(b, columns)
 		if len(a.rows) != 0 && slices.Contains(oi, -1) || len(b.rows) != 0 && slices.Contains(ni, -1) {
-			return nil, nil, false
+			return nil, nil, false, nil
 		}
-		oh, ou := uniqueKeys(a.rows, oi, requireComplete)
-		nh, nu := uniqueKeys(b.rows, ni, requireComplete)
-		return oi, ni, ou && nu && (oh || nh)
+		oh, ou, err := uniqueKeys(ctx, a.rows, oi, requireComplete, seen)
+		if err != nil || !ou {
+			return nil, nil, false, err
+		}
+		nh, nu, err := uniqueKeys(ctx, b.rows, ni, requireComplete, seen)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return oi, ni, nu && (oh || nh), nil
 	}
 	for _, name := range candidates {
-		keys := []string{name}
-		if oi, ni, ok := try(keys, false); ok {
-			return keys, oi, ni
+		cols := []string{name}
+		oi, ni, ok, err := try(cols, false)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if ok {
+			return cols, oi, ni, nil
 		}
 	}
 	if len(names) >= 2 {
-		if oi, ni, ok := try(names[:2], true); ok {
-			return names[:2], oi, ni
+		oi, ni, ok, err := try(names[:2], true)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if ok {
+			return names[:2], oi, ni, nil
 		}
 	}
-	return nil, nil, nil
+	return nil, nil, nil, nil
 }
 
 func tableKey(row tableRow, columns []int) (string, string) {
@@ -525,46 +634,80 @@ func tableKey(row tableRow, columns []int) (string, string) {
 		}
 		return "", ""
 	}
-	values := make([]string, len(columns))
-	var key strings.Builder
+	var key, display strings.Builder
+	var numBuf [20]byte
 	for i, col := range columns {
 		value := cellValue(row.values, col)
 		if strings.TrimSpace(value) == "" {
 			return "", ""
 		}
-		values[i] = value
 		// Length prefixes preserve boundaries when a cell itself contains a separator.
 		if i > 0 {
 			key.WriteByte('\x1f')
+			display.WriteString(" | ")
 		}
-		fmt.Fprintf(&key, "%d:%s", len(value), value)
+		key.Write(strconv.AppendInt(numBuf[:0], int64(len(value)), 10))
+		key.WriteByte(':')
+		key.WriteString(value)
+		display.WriteString(value)
 	}
-	return key.String(), strings.Join(values, " | ")
+	return key.String(), display.String()
 }
 
-func uniqueKeys(rows []tableRow, columns []int, requireComplete bool) (hasValues, unique bool) {
-	seen := make(map[string]struct{})
-	for _, row := range rows {
-		key, _ := tableKey(row, columns)
+func tableKeyValue(row tableRow, columns []int) string {
+	switch len(columns) {
+	case 0:
+		return ""
+	case 1:
+		value := cellValue(row.values, columns[0])
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+		return ""
+	}
+	var key strings.Builder
+	var numBuf [20]byte
+	for i, col := range columns {
+		value := cellValue(row.values, col)
+		if strings.TrimSpace(value) == "" {
+			return ""
+		}
+		if i > 0 {
+			key.WriteByte('\x1f')
+		}
+		key.Write(strconv.AppendInt(numBuf[:0], int64(len(value)), 10))
+		key.WriteByte(':')
+		key.WriteString(value)
+	}
+	return key.String()
+}
+
+func uniqueKeys(ctx context.Context, rows []tableRow, columns []int, requireComplete bool, seen map[string]struct{}) (hasValues, unique bool, err error) {
+	clear(seen)
+	for i, row := range rows {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return false, false, ctx.Err()
+		}
+		key := tableKeyValue(row, columns)
 		if key == "" {
 			if requireComplete {
-				return false, false
+				return false, false, nil
 			}
 			continue
 		}
 		if _, ok := seen[key]; ok {
-			return true, false
+			return true, false, nil
 		}
 		seen[key] = struct{}{}
 	}
-	return len(seen) > 0, true
+	return len(seen) > 0, true, nil
 }
 
-func diffTableRow(key string, old, next tableRow, oldCols, newCols []int) model.TableRow {
-	row := model.TableRow{Key: key, OldRow: old.number, NewRow: next.number, Status: "=", Cells: make([]model.TableCell, len(oldCols))}
+func diffTableRow(key string, old, next tableRow, oldCols, newCols []int, cells []model.TableCell) model.TableRow {
+	row := model.TableRow{Key: key, OldRow: old.number, NewRow: next.number, Status: "=", Cells: cells}
 	for i, oi := range oldCols {
 		a, b := cellValue(old.values, oi), cellValue(next.values, newCols[i])
-		row.Cells[i] = model.TableCell{Old: a, New: b, Changed: a != b}
+		cells[i] = model.TableCell{Old: a, New: b, Changed: a != b}
 		if a != b {
 			row.Status = "M"
 		}
