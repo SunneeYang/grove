@@ -433,7 +433,7 @@ func DiffLineView(p theme.Palette, line model.DiffLine, showGutter bool) ui.Elem
 				s.NoShrink(true),
 			)
 
-			ui.Text(sign).Style(
+			ui.Text(sign).Unselectable().Style(
 				s.Width(16),
 				s.TextAlign(s.Center),
 				s.Font(theme.FontMono),
@@ -470,7 +470,7 @@ func gutterNum(p theme.Palette, n int) {
 	if n > 0 {
 		txt = strconv.Itoa(n)
 	}
-	ui.Text(txt).Style(
+	ui.Text(txt).Unselectable().Style(
 		s.Width(p.GutterColWidth),
 		s.Padding(0, 4),
 		s.TextAlign(s.End),

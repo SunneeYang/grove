@@ -45,7 +45,7 @@ func diffSemanticMode(p theme.Palette, display *diffDisplay, data *model.Semanti
 
 func diffSemanticControls(p theme.Palette, diff *model.FileDiff, display *diffDisplay, act Actions) {
 	if data := diff.SemanticData; data != nil && data.Error == "" {
-		ui.Show(func() bool { return !display.semantic.Get() }, func() { diffSemanticMode(p, display, data) })
+		diffSemanticMode(p, display, data)
 		if data.FormattingOnly {
 			Badge(p, "Formatting only", p.HealthWarn, p.HealthWarn.Alpha(.12))
 		}

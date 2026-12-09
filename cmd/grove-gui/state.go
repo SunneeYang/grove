@@ -585,6 +585,7 @@ func (c *Controller) Actions() views.Actions {
 		StageAll:             func() { c.stage(nil, "", false) },
 		UnstageAll:           func() { c.stage(nil, "", true) },
 		StageHunk:            c.stageHunk,
+		DiscardHunk:          c.discardHunk,
 		RequestDiscard:       c.requestDiscard,
 		RequestDiscardFolder: c.requestDiscardFolder,
 		RequestDiscardFiles:  c.requestDiscardPaths,
@@ -1763,6 +1764,31 @@ func (c *Controller) stageHunk(hunk model.DiffHunk, unstage bool) {
 		c.writeLocked(target, "Applying hunk to the index…", func(ctx context.Context) error {
 			return c.services.Load().diff.StageHunk(ctx, target, path, currentHunk, unstage)
 		}, nil)
+		return true
+	})
+}
+
+func (c *Controller) discardHunk(hunk model.DiffHunk) {
+	c.update(func() bool {
+		if !c.canWriteLocked() || c.vm.MiddleTab != views.TabChanges || c.vm.SelectedStash != nil || c.vm.CurrentDiff == nil ||
+			c.vm.SelectedFilePath == "" || c.vm.SelectedFileStaged || c.vm.OperationState.InProgress || c.vm.CurrentDiff.Status == "?" {
+			return false
+		}
+		index := slices.IndexFunc(c.vm.CurrentDiff.Hunks, func(candidate model.DiffHunk) bool {
+			return candidate.Header == hunk.Header && candidate.OldStart == hunk.OldStart && candidate.NewStart == hunk.NewStart
+		})
+		if index < 0 {
+			return false
+		}
+		target, path := c.vm.SelectedWorktreePath, c.vm.SelectedFilePath
+		currentHunk := c.vm.CurrentDiff.Hunks[index]
+		c.writeLocked(target, "Discarding hunk…", func(ctx context.Context) error {
+			return c.services.Load().diff.DiscardHunk(ctx, target, path, currentHunk)
+		}, func(err error) {
+			if err == nil {
+				c.toastLocked(views.ToastSuccess, "Discarded hunk.")
+			}
+		})
 		return true
 	})
 }

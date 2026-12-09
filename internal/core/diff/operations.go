@@ -57,10 +57,10 @@ func (s *Service) UnstageFiles(ctx context.Context, repoPath string, paths []str
 	return err
 }
 
-func (s *Service) StageHunk(ctx context.Context, repoPath, filePath string, hunk model.DiffHunk, unstage bool) error {
+func (s *Service) buildHunkPatch(ctx context.Context, repoPath, filePath string, hunk model.DiffHunk, unstage, useIndexContext bool) (string, error) {
 	path, err := cleanPath(filePath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	oldPath, newPath := quoteGitPath("a/"+path), quoteGitPath("b/"+path)
 	var patch strings.Builder
@@ -70,7 +70,7 @@ func (s *Service) StageHunk(ctx context.Context, repoPath, filePath string, hunk
 	case hunk.OldStart == 0 && hunk.OldCount == 0:
 		mode, err := s.hunkFileMode(ctx, repoPath, path, unstage, true)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if mode != "" {
 			fmt.Fprintf(&patch, "new file mode %s\n", mode)
@@ -79,7 +79,7 @@ func (s *Service) StageHunk(ctx context.Context, repoPath, filePath string, hunk
 	case hunk.NewStart == 0 && hunk.NewCount == 0:
 		mode, err := s.hunkFileMode(ctx, repoPath, path, unstage, false)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if mode != "" {
 			fmt.Fprintf(&patch, "deleted file mode %s\n", mode)
@@ -91,11 +91,11 @@ func (s *Service) StageHunk(ctx context.Context, repoPath, filePath string, hunk
 	previousWasContent := false
 	for _, line := range hunk.Lines {
 		text := line.Text
-		if hunk.IgnoreWhitespace && !unstage && line.Kind == model.DiffContext && line.IndexContext != nil {
+		if hunk.IgnoreWhitespace && useIndexContext && line.Kind == model.DiffContext && line.IndexContext != nil {
 			text = *line.IndexContext
 		}
 		if strings.ContainsAny(text, "\n\x00") {
-			return fmt.Errorf("invalid characters in hunk line")
+			return "", fmt.Errorf("invalid characters in hunk line")
 		}
 		switch line.Kind {
 		case model.DiffContext:
@@ -110,10 +110,10 @@ func (s *Service) StageHunk(ctx context.Context, repoPath, filePath string, hunk
 			oldCount++
 		case model.DiffMeta:
 			if !previousWasContent || line.Text != noNewline {
-				return fmt.Errorf("invalid hunk metadata")
+				return "", fmt.Errorf("invalid hunk metadata")
 			}
 		default:
-			return fmt.Errorf("invalid hunk line kind %q", line.Kind)
+			return "", fmt.Errorf("invalid hunk line kind %q", line.Kind)
 		}
 		previousWasContent = line.Kind != model.DiffMeta
 		patch.WriteString(text)
@@ -121,7 +121,15 @@ func (s *Service) StageHunk(ctx context.Context, repoPath, filePath string, hunk
 	}
 	if hunk.OldStart < 0 || hunk.NewStart < 0 || oldCount != hunk.OldCount ||
 		newCount != hunk.NewCount || oldCount+newCount == 0 {
-		return fmt.Errorf("invalid hunk ranges or line counts")
+		return "", fmt.Errorf("invalid hunk ranges or line counts")
+	}
+	return patch.String(), nil
+}
+
+func (s *Service) StageHunk(ctx context.Context, repoPath, filePath string, hunk model.DiffHunk, unstage bool) error {
+	patch, err := s.buildHunkPatch(ctx, repoPath, filePath, hunk, unstage, !unstage)
+	if err != nil {
+		return err
 	}
 	args := []string{"-c", "apply.ignoreWhitespace=no", "apply", "--cached", "--unidiff-zero", "--whitespace=nowarn"}
 	if hunk.IgnoreWhitespace {
@@ -130,7 +138,20 @@ func (s *Service) StageHunk(ctx context.Context, repoPath, filePath string, hunk
 	if unstage {
 		args = append(args, "--reverse")
 	}
-	_, err = s.runner.RunWithStdin(ctx, repoPath, []byte(patch.String()), append(args, "-")...)
+	_, err = s.runner.RunWithStdin(ctx, repoPath, []byte(patch), append(args, "-")...)
+	return err
+}
+
+func (s *Service) DiscardHunk(ctx context.Context, repoPath, filePath string, hunk model.DiffHunk) error {
+	patch, err := s.buildHunkPatch(ctx, repoPath, filePath, hunk, false, false)
+	if err != nil {
+		return err
+	}
+	args := []string{"-c", "apply.ignoreWhitespace=no", "apply", "--reverse", "--unidiff-zero", "--whitespace=nowarn"}
+	if hunk.IgnoreWhitespace {
+		args = append(args, "--ignore-space-change")
+	}
+	_, err = s.runner.RunWithStdin(ctx, repoPath, []byte(patch), append(args, "-")...)
 	return err
 }
 

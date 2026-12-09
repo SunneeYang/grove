@@ -223,6 +223,41 @@ func TestStageAndUnstageHunks(t *testing.T) {
 	}
 }
 
+func TestDiscardHunk(t *testing.T) {
+	repo, git, service := testRepo(t, nil)
+	ctx := t.Context()
+	name := "multi.txt"
+	middle := strings.Repeat("unchanged\n", 12)
+	base := "old first\n" + middle + "old last\n"
+	changed := "new first\n" + middle + "new last\n"
+	writeFile(t, repo, name, base)
+	git("add", "--", name)
+	git("commit", "-m", "base")
+	writeFile(t, repo, name, changed)
+
+	file, err := service.GetFileDiff(ctx, repo, name, DiffOptions{})
+	if err != nil || len(file.Hunks) != 2 {
+		t.Fatalf("hunks = %#v, err = %v", file.Hunks, err)
+	}
+	if err := service.DiscardHunk(ctx, repo, name, file.Hunks[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := readFile(t, repo, name), "old first\n"+middle+"new last\n"; got != want {
+		t.Fatalf("after discarding hunk 0 = %q, want %q", got, want)
+	}
+	if got := git("show", ":"+name); got != base {
+		t.Fatalf("discard hunk modified index: %q", got)
+	}
+	if err := service.DiscardHunk(ctx, repo, "../escape", file.Hunks[1]); err == nil {
+		t.Fatal("discard hunk accepted escaping path")
+	}
+	invalid := file.Hunks[1]
+	invalid.Lines[0].Text += "\x00bad"
+	if err := service.DiscardHunk(ctx, repo, name, invalid); err == nil {
+		t.Fatal("discard hunk accepted NUL in line")
+	}
+}
+
 func TestStageHunkWholeFiles(t *testing.T) {
 	repo, git, service := testRepo(t, nil)
 	ctx := t.Context()

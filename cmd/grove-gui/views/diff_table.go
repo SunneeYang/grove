@@ -15,23 +15,29 @@ import (
 func tableDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Actions, activeSheet *ui.Signal[string]) {
 	table := diff.Table
 	raw := ui.NewSignal(0)
-	if len(diff.Hunks) > 0 {
-		ui.Row().Style(s.Width(s.Fill), s.Padding(3, 8), s.Justify(s.End), s.NoShrink(true), s.Background(p.BgPane)).Children(func() {
-			segmentedControl(func() theme.Palette { return p }, []string{"Table", "Raw Text"}, raw.Get, false, raw.Set)
-		})
-	}
 	first := slices.IndexFunc(table.Sheets, func(sheet model.TableSheetDiff) bool { return sheet.Status != "=" })
 	selected := slices.IndexFunc(table.Sheets, func(sheet model.TableSheetDiff) bool { return sheet.Name == activeSheet.Peek() })
 	if selected < 0 {
 		selected = max(first, 0)
 	}
 	sheetSelected := ui.NewSignal(selected)
-	ui.DynamicOn(raw.Get, func(mode int) {
-		if mode == 1 {
-			textDiffView(p, vm, diff, act, nil, nil, nil)
+	modeToggle := func(cp theme.Palette) {
+		if len(diff.Hunks) == 0 {
 			return
 		}
-		diffHeader(p, diff, nil)
+		cp.FontCaption = min(cp.FontCaption, 11)
+		segmentedControl(func() theme.Palette { return cp }, []string{"Table", "Raw Text"}, raw.Get, false, raw.Set).Style(s.Padding(1))
+	}
+	ui.DynamicOn(raw.Get, func(mode int) {
+		if mode == 1 {
+			textDiffViewWithExtra(p, vm, diff, act, nil, nil, nil, modeToggle)
+			return
+		}
+		var controls func()
+		if len(diff.Hunks) > 0 {
+			controls = func() { modeToggle(p) }
+		}
+		diffHeader(p, diff, controls, act)
 		if table.TooLarge {
 			detail := FormatBytes(table.OldBytes) + " → " + FormatBytes(table.NewBytes)
 			structuredDiffProtection(p, vm, diff.Path, "Table exceeds 16 MiB", detail, act)
@@ -655,6 +661,17 @@ func tableCellInspector(p theme.Palette, sheet *model.TableSheetDiff, sel tableC
 
 	copyOld := copyValue(oldVal, "previous cell value", act)
 	copyNew := copyValue(newVal, "cell value", act)
+	ctx := ui.Current()
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if !ctx.FocusTakesText() {
+			onClose()
+		}
+	})
+	ui.Shortcut(ui.Cmd, ui.KeyC, func() {
+		if !ctx.FocusTakesText() {
+			copyNew()
+		}
+	})
 	ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Background(p.BgPane),
 		s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderStrong)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Padding(5, 10), s.Gap(8), s.Align(s.Center),
@@ -682,7 +699,7 @@ func tableCellInspector(p theme.Palette, sheet *model.TableSheetDiff, sel tableC
 						if oldEmpty {
 							fg = p.TextMuted
 						}
-						ui.Text(oldText).Style(s.Width(s.Fill), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(fg))
+						ui.Text(oldText).Selectable().Style(s.Width(s.Fill), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(fg))
 					})
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Padding(6, 8), s.Radius(4), s.Gap(3),
 						s.Background(p.AddedBg), s.BorderWidth(1), s.BorderColor(p.Added.Alpha(.25))).Children(func() {
@@ -691,7 +708,7 @@ func tableCellInspector(p theme.Palette, sheet *model.TableSheetDiff, sel tableC
 						if newEmpty {
 							fg = p.TextMuted
 						}
-						ui.Text(newText).Style(s.Width(s.Fill), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(fg))
+						ui.Text(newText).Selectable().Style(s.Width(s.Fill), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(fg))
 					})
 				})
 				return
@@ -703,7 +720,7 @@ func tableCellInspector(p theme.Palette, sheet *model.TableSheetDiff, sel tableC
 			}
 			ui.Box().Style(s.Width(s.Fill), s.Padding(6, 8), s.Radius(4), s.Background(bg),
 				s.BorderWidth(1), s.BorderColor(p.BorderHairline)).Children(func() {
-				ui.Text(text).Style(s.Width(s.Fill), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(fg))
+				ui.Text(text).Selectable().Style(s.Width(s.Fill), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(fg))
 			})
 		})
 	})

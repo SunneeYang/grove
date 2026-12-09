@@ -290,6 +290,7 @@ type Actions struct {
 	StageAll             func()
 	UnstageAll           func()
 	StageHunk            func(hunk model.DiffHunk, unstage bool)
+	DiscardHunk          func(hunk model.DiffHunk)
 	RequestDiscard       func(path string)
 	RequestDiscardFolder func(dir string) // An empty directory selects all unstaged files.
 	RequestDiscardFiles  func(paths []string, label string)
