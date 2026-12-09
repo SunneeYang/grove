@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -81,14 +82,29 @@ func compareDataInternal(ctx context.Context, format string, old, next []byte, o
 		}
 		return nil, errors.New("unsupported data format")
 	}
-	a, err := read(old, oldText, oldExists, oldAnalysis)
-	if err != nil {
-		out.Error = "Original: " + err.Error()
+	var a, b *highlight.DataNode
+	var errA, errB error
+	if oldExists && newExists && (format == "json" || format == "toml") {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a, errA = read(old, oldText, oldExists, oldAnalysis)
+		}()
+		b, errB = read(next, newText, newExists, newAnalysis)
+		wg.Wait()
+	} else {
+		a, errA = read(old, oldText, oldExists, oldAnalysis)
+		if errA == nil {
+			b, errB = read(next, newText, newExists, newAnalysis)
+		}
+	}
+	if errA != nil {
+		out.Error = "Original: " + errA.Error()
 		return out
 	}
-	b, err := read(next, newText, newExists, newAnalysis)
-	if err != nil {
-		out.Error = "Modified: " + err.Error()
+	if errB != nil {
+		out.Error = "Modified: " + errB.Error()
 		return out
 	}
 	budget := dataDiffBudget{nodes: 100_000, bytes: 4 << 20}

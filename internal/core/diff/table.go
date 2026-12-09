@@ -7,10 +7,14 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
+
+	"golang.org/x/sync/errgroup"
 
 	"grove/internal/core/model"
 )
@@ -337,39 +341,142 @@ func compareTables(ctx context.Context, old, next []tableSheet, opts TableDiffOp
 	for _, sheet := range old {
 		prev[sheet.name] = sheet
 	}
-	sheets := make([]model.TableSheetDiff, 0, max(len(old), len(next)))
-	budget := maxTableCells
-	add := func(a, b tableSheet) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		sheet, err := compareTableSheet(ctx, a, b, &budget, opts)
-		if err == nil {
-			sheets = append(sheets, sheet)
-		}
-		return err
+	type sheetPair struct {
+		old, next tableSheet
 	}
+	pairs := make([]sheetPair, 0, max(len(old), len(next)))
 	for _, sheet := range next {
-		if err := add(prev[sheet.name], sheet); err != nil {
-			return nil, err
-		}
+		pairs = append(pairs, sheetPair{old: prev[sheet.name], next: sheet})
 		delete(prev, sheet.name)
 	}
 	for _, sheet := range old {
 		if _, ok := prev[sheet.name]; ok {
-			if err := add(sheet, tableSheet{}); err != nil {
-				return nil, err
-			}
+			pairs = append(pairs, sheetPair{old: sheet})
 		}
+	}
+	if len(pairs) == 0 {
+		return []model.TableSheetDiff{}, nil
+	}
+	if len(pairs) == 1 {
+		sheet, _, err := compareTableSheet(ctx, pairs[0].old, pairs[0].next, maxTableCells, opts)
+		if err != nil {
+			return nil, err
+		}
+		return []model.TableSheetDiff{sheet}, nil
+	}
+	sheets := make([]model.TableSheetDiff, len(pairs))
+	costs := make([]int, len(pairs))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(min(runtime.GOMAXPROCS(0), 8))
+	for i, p := range pairs {
+		g.Go(func() error {
+			sheet, cost, err := compareTableSheet(gctx, p.old, p.next, maxTableCells, opts)
+			if err != nil {
+				return err
+			}
+			sheets[i] = sheet
+			costs[i] = cost
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	budget := maxTableCells
+	for _, cost := range costs {
+		if cost > budget {
+			return nil, fmt.Errorf("table diff exceeds the cell limit")
+		}
+		budget -= cost
 	}
 	return sheets, nil
 }
 
-func compareTableSheet(ctx context.Context, old, next tableSheet, budget *int, opts TableDiffOptions) (model.TableSheetDiff, error) {
-	if err := ctx.Err(); err != nil {
-		return model.TableSheetDiff{}, err
+func compareIdenticalTableSheet(ctx context.Context, sheet tableSheet, maxBudget int, opts TableDiffOptions) (model.TableSheetDiff, int, error) {
+	h := readHeader(sheet, opts.Format)
+	result := model.TableSheetDiff{
+		Name:             sheet.name,
+		HeaderMode:       h.mode,
+		HeaderNameRow:    h.nameRow,
+		Status:           "=",
+		SkippedBlankRows: h.skipped * 2,
 	}
-	a, b := readHeader(old, opts.Format), readHeader(next, opts.Format)
+	colCount := len(h.names)
+	cols := make([]int, colCount)
+	result.Columns = make([]model.TableColumn, colCount)
+	for i, name := range h.names {
+		ci := h.index[name]
+		cols[i] = ci
+		result.Columns[i] = model.TableColumn{
+			Name:          name,
+			ColumnDesc:    h.desc[ci],
+			HeaderRows:    slices.Clone(h.headerRows[ci]),
+			OldHeaderRows: slices.Clone(h.headerRows[ci]),
+		}
+	}
+	worst := colCount * 2 * len(h.rows)
+	if worst > maxBudget {
+		return result, 0, fmt.Errorf("table diff exceeds the cell limit")
+	}
+	keys, keyCols, err := tableKeysSingle(ctx, h, h.names, opts)
+	if err != nil {
+		return result, 0, err
+	}
+	result.KeyColumn = strings.Join(keys, " + ")
+	totalRows := len(h.rows)
+	cellSlab := make([]model.TableCell, totalRows*colCount)
+	result.Rows = make([]model.TableRow, totalRows)
+	slabOffset := 0
+	for i, row := range h.rows {
+		if i&1023 == 0 && ctx.Err() != nil {
+			return result, 0, ctx.Err()
+		}
+		cells := cellSlab[slabOffset : slabOffset+colCount : slabOffset+colCount]
+		slabOffset += colCount
+		for j, ci := range cols {
+			v := cellValue(row.values, ci)
+			cells[j] = model.TableCell{Old: v, New: v}
+		}
+		var keyLabel string
+		if len(keyCols) > 0 {
+			_, keyLabel = tableKey(row, keyCols)
+		}
+		if keyLabel == "" {
+			keyLabel = strconv.Itoa(i + 1)
+		}
+		result.Rows[i] = model.TableRow{
+			Key:    keyLabel,
+			OldRow: row.number,
+			NewRow: row.number,
+			Status: "=",
+			Cells:  cells,
+		}
+	}
+	return result, worst, nil
+}
+
+func compareTableSheet(ctx context.Context, old, next tableSheet, maxBudget int, opts TableDiffOptions) (model.TableSheetDiff, int, error) {
+	if err := ctx.Err(); err != nil {
+		return model.TableSheetDiff{}, 0, err
+	}
+	if old.name != "" && next.name != "" &&
+		len(old.rows) == len(next.rows) &&
+		(len(old.rows) == 0 || &old.rows[0] == &next.rows[0]) {
+		return compareIdenticalTableSheet(ctx, next, maxBudget, opts)
+	}
+	var a, b tableHeader
+	if len(old.rows) >= 128 && len(next.rows) >= 128 {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a = readHeader(old, opts.Format)
+		}()
+		b = readHeader(next, opts.Format)
+		wg.Wait()
+	} else {
+		a, b = readHeader(old, opts.Format), readHeader(next, opts.Format)
+	}
 	if opts.Format == "" || opts.Format == "auto" {
 		if a.mode == "vertical" && b.mode == "standard" {
 			b = readHeader(next, "vertical")
@@ -423,14 +530,13 @@ func compareTableSheet(ctx context.Context, old, next tableSheet, budget *int, o
 		result.Columns = append(result.Columns, column)
 	}
 	worst := colCount * (len(a.rows) + len(b.rows))
-	if worst > *budget {
-		return result, fmt.Errorf("table diff exceeds the cell limit")
+	if worst > maxBudget {
+		return result, 0, fmt.Errorf("table diff exceeds the cell limit")
 	}
-	*budget -= worst
 
 	keys, oldKey, newKey, err := tableKeys(ctx, a, b, names, opts)
 	if err != nil {
-		return result, err
+		return result, 0, err
 	}
 	result.KeyColumn = strings.Join(keys, " + ")
 	type alignmentKey struct {
@@ -457,7 +563,7 @@ func compareTableSheet(ctx context.Context, old, next tableSheet, budget *int, o
 	oldRows := make(map[alignmentKey]int, len(a.rows))
 	for i, row := range a.rows {
 		if i&1023 == 0 && ctx.Err() != nil {
-			return result, ctx.Err()
+			return result, 0, ctx.Err()
 		}
 		oldKeys[i] = rowKey(i, row, oldKey, oldCounts)
 		oldRows[oldKeys[i]] = i
@@ -466,7 +572,7 @@ func compareTableSheet(ctx context.Context, old, next tableSheet, budget *int, o
 	bKeys := make([]alignmentKey, len(b.rows))
 	for i, row := range b.rows {
 		if i&1023 == 0 && ctx.Err() != nil {
-			return result, ctx.Err()
+			return result, 0, ctx.Err()
 		}
 		key := rowKey(i, row, newKey, newCounts)
 		bKeys[i] = key
@@ -489,7 +595,7 @@ func compareTableSheet(ctx context.Context, old, next tableSheet, budget *int, o
 	slabOffset := 0
 	for i, row := range b.rows {
 		if i&1023 == 0 && ctx.Err() != nil {
-			return result, ctx.Err()
+			return result, 0, ctx.Err()
 		}
 		cells := cellSlab[slabOffset : slabOffset+colCount : slabOffset+colCount]
 		slabOffset += colCount
@@ -506,7 +612,7 @@ func compareTableSheet(ctx context.Context, old, next tableSheet, budget *int, o
 	}
 	for i, row := range a.rows {
 		if i&1023 == 0 && ctx.Err() != nil {
-			return result, ctx.Err()
+			return result, 0, ctx.Err()
 		}
 		key := oldKeys[i]
 		if _, exists := oldRows[key]; exists {
@@ -544,7 +650,79 @@ func compareTableSheet(ctx context.Context, old, next tableSheet, budget *int, o
 	if result.Status == "=" && result.Added+result.Removed+result.Modified+result.Moved+len(result.AddedColumns)+len(result.RemovedColumns) > 0 {
 		result.Status = "M"
 	}
-	return result, nil
+	return result, worst, nil
+}
+
+func tableKeysSingle(ctx context.Context, h tableHeader, names []string, opts TableDiffOptions) (keys []string, cols []int, err error) {
+	if opts.AlignByRow {
+		return nil, nil, nil
+	}
+	indexes := func(columns []string) []int {
+		result := make([]int, len(columns))
+		for i, name := range columns {
+			col, exists := h.index[name]
+			if !exists {
+				col = -1
+			}
+			result[i] = col
+		}
+		return result
+	}
+	if len(opts.Keys) > 0 {
+		return opts.Keys, indexes(opts.Keys), nil
+	}
+	vertical := h.mode == "vertical"
+	candidates := slices.Clone(names)
+	preferred := func(name string) bool {
+		if vertical {
+			return verticalKey(name)
+		}
+		return strings.EqualFold(name, "id") || strings.EqualFold(name, "key")
+	}
+	slices.SortStableFunc(candidates, func(a, b string) int {
+		if preferred(a) == preferred(b) {
+			return 0
+		}
+		if preferred(a) {
+			return -1
+		}
+		return 1
+	})
+	seen := make(map[string]struct{}, len(h.rows))
+	try := func(columns []string, requireComplete bool) ([]int, bool, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		idx := indexes(columns)
+		if len(h.rows) != 0 && slices.Contains(idx, -1) {
+			return nil, false, nil
+		}
+		hasVals, unique, err := uniqueKeys(ctx, h.rows, idx, requireComplete, seen)
+		if err != nil {
+			return nil, false, err
+		}
+		return idx, hasVals && unique, nil
+	}
+	for _, name := range candidates {
+		c := []string{name}
+		idx, ok, err := try(c, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok {
+			return c, idx, nil
+		}
+	}
+	if len(names) >= 2 {
+		idx, ok, err := try(names[:2], true)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok {
+			return names[:2], idx, nil
+		}
+	}
+	return nil, nil, nil
 }
 
 func tableKeys(ctx context.Context, a, b tableHeader, names []string, opts TableDiffOptions) (keys []string, before, after []int, err error) {

@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/sync/errgroup"
+
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
 )
@@ -159,7 +161,7 @@ func (s *Service) DiscardHunk(ctx context.Context, repoPath, filePath string, hu
 // Only an actual file addition or deletion gets a /dev/null endpoint.
 func (s *Service) hunkFileMode(ctx context.Context, repoPath, path string, unstage, addition bool) (string, error) {
 	if unstage {
-		status, err := s.status(ctx, repoPath, "--untracked-files=no")
+		status, err := s.statusWithOptions(ctx, repoPath, false, "--untracked-files=no", "--", path)
 		if err != nil {
 			return "", err
 		}
@@ -341,7 +343,11 @@ func (s *Service) branchName(ctx context.Context, repoPath, branch string) (stri
 		if err != nil {
 			return "", fmt.Errorf("resolve current branch: %w", err)
 		}
-		branch = strings.TrimPrefix(strings.TrimSpace(out), "refs/heads/")
+		ref := strings.TrimSpace(out)
+		if !strings.HasPrefix(ref, "refs/heads/") || len(ref) == len("refs/heads/") {
+			return "", fmt.Errorf("HEAD is not on a local branch: %q", ref)
+		}
+		return strings.TrimPrefix(ref, "refs/heads/"), nil
 	}
 	if _, err := s.runner.Run(ctx, repoPath, "check-ref-format", "refs/heads/"+branch); err != nil {
 		return "", fmt.Errorf("invalid branch %q: %w", branch, err)
@@ -350,23 +356,32 @@ func (s *Service) branchName(ctx context.Context, repoPath, branch string) (stri
 }
 
 func (s *Service) BuildMRURL(ctx context.Context, repoPath, baseBranch string) (string, error) {
-	branch, err := s.branchName(ctx, repoPath, "")
-	if err != nil {
+	var branch, remote string
+	resolvedBase := baseBranch
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		branch, err = s.branchName(gctx, repoPath, "")
+		return err
+	})
+	if resolvedBase == "" {
+		g.Go(func() error {
+			var err error
+			resolvedBase, err = s.defaultBase(gctx, repoPath)
+			return err
+		})
+	}
+	g.Go(func() error {
+		var err error
+		remote, err = s.runner.Run(gctx, repoPath, "remote", "get-url", "origin")
+		return err
+	})
+	if err := g.Wait(); err != nil {
 		return "", err
 	}
-	if baseBranch == "" {
-		baseBranch, err = s.defaultBase(ctx, repoPath)
-		if err != nil {
-			return "", err
-		}
-	}
-	baseBranch = strings.TrimPrefix(baseBranch, "refs/heads/")
-	baseBranch = strings.TrimPrefix(baseBranch, "refs/remotes/origin/")
-	remote, err := s.runner.Run(ctx, repoPath, "remote", "get-url", "origin")
-	if err != nil {
-		return "", err
-	}
-	return BuildMRURLFromRemote(strings.TrimSpace(remote), branch, baseBranch)
+	resolvedBase = strings.TrimPrefix(resolvedBase, "refs/heads/")
+	resolvedBase = strings.TrimPrefix(resolvedBase, "refs/remotes/origin/")
+	return BuildMRURLFromRemote(strings.TrimSpace(remote), branch, resolvedBase)
 }
 
 func BuildMRURLFromRemote(remoteURL, sourceBranch, targetBranch string) (string, error) {

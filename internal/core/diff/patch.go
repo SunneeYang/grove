@@ -1,7 +1,6 @@
 package diff
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -10,16 +9,33 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	"grove/internal/config"
 	"grove/internal/core/highlight"
 	"grove/internal/core/model"
 )
 
 const noNewline = "\\ No newline at end of file"
+
+var (
+	diffGitPrefix      = []byte("diff --git ")
+	binaryFilesPrefix  = []byte("Binary files ")
+	gitBinaryPatchLine = []byte("GIT binary patch\n")
+)
+
+type asyncSourceLoad struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	pair   sourcePair
+	loaded loadedPair
+	err    error
+}
 
 func memoSources(fn func() (sourcePair, error)) func() (sourcePair, error) {
 	var pair sourcePair
@@ -37,9 +53,12 @@ func memoSources(fn func() (sourcePair, error)) func() (sourcePair, error) {
 func (s *Service) patch(ctx context.Context, repoPath string, command []string, change model.FileChange, opts DiffOptions) (model.FileDiff, error) {
 	result := model.FileDiff{Kind: model.DiffKindText, Path: change.Path, OldPath: change.OldPath, Status: change.Status}
 	sources := memoSources(func() (sourcePair, error) { return s.patchSources(ctx, repoPath, command, change, opts.Staged) })
-	preloaded, hasPreloaded, err := s.loadStructured(ctx, repoPath, &result, opts.TableDiffOptions, sources)
+	preloaded, hasPreloaded, err := s.loadStructured(ctx, repoPath, &result, opts, sources)
 	if err != nil || result.Kind == model.DiffKindImage || (result.Kind == model.DiffKindTable && strings.EqualFold(filepath.Ext(result.Path), ".xlsx")) {
 		return result, err
+	}
+	if result.Kind == model.DiffKindTable && result.Table != nil && opts.PublishPreview != nil && ctx.Err() == nil {
+		opts.PublishPreview(result)
 	}
 	contextLines := opts.ContextLines
 	if contextLines == 0 {
@@ -68,48 +87,188 @@ func (s *Service) patch(ctx context.Context, repoPath string, command []string, 
 	})
 	header := "diff --git " + quoteGitPath("a/"+oldPath) + " " + quoteGitPath("b/"+change.Path) + "\n"
 
-	var raw string
-	if opts.Force {
-		args := slices.Concat(baseArgs, []string{"--"}, paths)
-		out, err := s.runner.RunBytes(ctx, repoPath, args...)
-		if err != nil {
-			return result, err
-		}
-		raw, err = s.measureBytes(ctx, out, &result, true, header)
-		if err != nil || result.IsBinary || result.TooLarge {
-			return result, err
-		}
-	} else {
-		memLimit := max(s.limits.MaxFileBytes+64*1024, 1<<20)
-		args := slices.Concat(baseArgs, []string{"--"}, paths)
-		out, err := s.runner.RunBytesLimited(ctx, repoPath, memLimit, args...)
-		if err == nil {
-			raw, err = s.measureBytes(ctx, out, &result, false, header)
-			if err != nil || result.IsBinary || result.TooLarge {
-				return result, err
+	var asyncLoad *asyncSourceLoad
+	if opts.Highlight && !hasPreloaded {
+		srcCtx, srcCancel := context.WithCancel(ctx)
+		asyncLoad = &asyncSourceLoad{done: make(chan struct{}), cancel: srcCancel}
+		defer func() {
+			srcCancel()
+			<-asyncLoad.done
+		}()
+		snap := result
+		go func() {
+			defer close(asyncLoad.done)
+			pair, err := s.patchSources(srcCtx, repoPath, command, change, opts.Staged)
+			if err != nil {
+				asyncLoad.err = err
+				return
 			}
-		} else if ctx.Err() == nil && strings.Contains(err.Error(), "Git output exceeds") {
-			// Fall back to a temporary file only for oversized diffs (> memLimit) so Go memory
-			// remains bounded while still reporting exact FileBytes and TotalLines.
-			file, tmpErr := os.CreateTemp("", "grove-diff-*")
-			if tmpErr != nil {
-				return result, tmpErr
-			}
-			defer os.Remove(file.Name())
-			defer file.Close()
-			tmpArgs := slices.Concat(baseArgs, []string{"--output=" + file.Name(), "--"}, paths)
-			if _, runErr := s.runner.Run(ctx, repoPath, tmpArgs...); runErr != nil {
-				return result, runErr
-			}
-			raw, err = s.measure(ctx, file, &result, false, header)
-			if err != nil || result.IsBinary || result.TooLarge {
-				return result, err
-			}
-		} else {
-			return result, err
+			asyncLoad.pair = pair
+			asyncLoad.loaded = s.readHighlightSources(srcCtx, repoPath, snap, pair, nil)
+		}()
+	}
+
+	mw := newMeasureWriter(ctx, &result, s.limits, opts.Force, header)
+	args := slices.Concat(baseArgs, []string{"--"}, paths)
+	if err := s.runner.RunTo(ctx, repoPath, mw, args...); err != nil {
+		return result, err
+	}
+	raw := mw.finish()
+	if result.IsBinary || result.TooLarge {
+		return result, nil
+	}
+	return s.finishPatch(ctx, repoPath, result, raw, opts, sources, preloaded, hasPreloaded, asyncLoad)
+}
+
+type measureWriter struct {
+	ctx         context.Context
+	result      *model.FileDiff
+	maxBytes    int64
+	maxLines    int
+	force       bool
+	header      []byte
+	prefixCap   int
+	selected    bool
+	atLineStart bool
+	head        []byte
+	raw         strings.Builder
+}
+
+func newMeasureWriter(ctx context.Context, result *model.FileDiff, limits config.DiffConfig, force bool, header string) *measureWriter {
+	hdr := []byte(header)
+	prefixCap := 0
+	if len(hdr) > 0 {
+		prefixCap = max(len(hdr)+1, len(gitBinaryPatchLine)+1)
+	}
+	return &measureWriter{
+		ctx:         ctx,
+		result:      result,
+		maxBytes:    limits.MaxFileBytes,
+		maxLines:    limits.MaxFileLines,
+		force:       force,
+		header:      hdr,
+		prefixCap:   prefixCap,
+		selected:    len(hdr) == 0,
+		atLineStart: true,
+	}
+}
+
+func (w *measureWriter) consume(seg []byte, lineStart bool) {
+	if len(seg) == 0 {
+		return
+	}
+	if lineStart && len(w.header) > 0 && len(seg) >= len(diffGitPrefix) && seg[0] == 'd' && bytes.HasPrefix(seg, diffGitPrefix) {
+		w.selected = bytes.Equal(seg, w.header)
+	}
+	if !w.selected {
+		return
+	}
+	w.result.FileBytes += int64(len(seg))
+	if lineStart {
+		w.result.TotalLines++
+	}
+	if !w.result.IsBinary {
+		if bytes.IndexByte(seg, 0) >= 0 ||
+			(lineStart && len(w.header) > 0 &&
+				((len(seg) >= len(binaryFilesPrefix) && seg[0] == 'B' && bytes.HasPrefix(seg, binaryFilesPrefix)) ||
+					(len(seg) == len(gitBinaryPatchLine) && seg[0] == 'G' && bytes.Equal(seg, gitBinaryPatchLine)))) {
+			w.result.IsBinary = true
 		}
 	}
-	return s.finishPatch(ctx, repoPath, result, raw, opts, sources, preloaded, hasPreloaded)
+	if !w.force && !w.result.TooLarge && (w.result.FileBytes > w.maxBytes || w.result.TotalLines > w.maxLines) {
+		w.result.TooLarge, w.result.Truncated = true, true
+	}
+	if w.result.IsBinary || w.result.TooLarge {
+		if w.raw.Len() > 0 {
+			w.raw.Reset()
+		}
+		return
+	}
+	if w.raw.Len() == 0 {
+		w.raw.Grow(4096)
+	}
+	w.raw.Write(seg)
+}
+
+func (w *measureWriter) Write(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	total := len(p)
+	for len(p) > 0 {
+		if !w.atLineStart {
+			nl := bytes.IndexByte(p, '\n')
+			if nl < 0 {
+				w.consume(p, false)
+				return total, nil
+			}
+			w.consume(p[:nl+1], false)
+			p = p[nl+1:]
+			w.atLineStart = true
+			continue
+		}
+		if w.prefixCap == 0 {
+			nl := bytes.IndexByte(p, '\n')
+			if nl < 0 {
+				w.consume(p, true)
+				w.atLineStart = false
+				return total, nil
+			}
+			w.consume(p[:nl+1], true)
+			p = p[nl+1:]
+			continue
+		}
+		if len(w.head) > 0 {
+			need := w.prefixCap - len(w.head)
+			scan := p
+			if len(scan) > need {
+				scan = scan[:need]
+			}
+			if nl := bytes.IndexByte(scan, '\n'); nl >= 0 {
+				w.head = append(w.head, p[:nl+1]...)
+				p = p[nl+1:]
+				w.consume(w.head, true)
+				w.head = w.head[:0]
+				w.atLineStart = true
+				continue
+			}
+			if len(p) >= need {
+				w.head = append(w.head, p[:need]...)
+				p = p[need:]
+				w.consume(w.head, true)
+				w.head = w.head[:0]
+				w.atLineStart = false
+				continue
+			}
+			w.head = append(w.head, p...)
+			return total, nil
+		}
+		nl := bytes.IndexByte(p, '\n')
+		if nl >= 0 {
+			w.consume(p[:nl+1], true)
+			p = p[nl+1:]
+			continue
+		}
+		if len(p) >= w.prefixCap {
+			w.consume(p, true)
+			w.atLineStart = false
+			return total, nil
+		}
+		w.head = append(w.head, p...)
+		return total, nil
+	}
+	return total, nil
+}
+
+func (w *measureWriter) finish() string {
+	if len(w.head) > 0 {
+		w.consume(w.head, true)
+		w.head = w.head[:0]
+	}
+	if w.result.IsBinary || w.result.TooLarge {
+		return ""
+	}
+	return w.raw.String()
 }
 
 func (s *Service) measureBytes(ctx context.Context, data []byte, result *model.FileDiff, force bool, header string) (string, error) {
@@ -180,59 +339,28 @@ func (s *Service) measureBytes(ctx context.Context, data []byte, result *model.F
 	return "", nil
 }
 
-// measure retains only a loadable diff. ReadSlice handles arbitrarily long
-// lines without allocating them in full merely to count bytes and lines.
+// measure streams input through measureWriter in bounded memory.
 func (s *Service) measure(ctx context.Context, input io.Reader, result *model.FileDiff, force bool, header string) (string, error) {
-	reader := bufio.NewReaderSize(input, 32*1024)
-	var raw strings.Builder
-	atLineStart, selected := true, header == ""
-	for {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		chunk, err := reader.ReadSlice('\n')
-		if err != nil && err != bufio.ErrBufferFull && err != io.EOF {
-			return "", err
-		}
-		if atLineStart && header != "" && bytes.HasPrefix(chunk, []byte("diff --git ")) {
-			selected = string(chunk) == header
-		}
-		if selected && len(chunk) != 0 {
-			result.FileBytes += int64(len(chunk))
-			if atLineStart {
-				result.TotalLines++
-			}
-			if bytes.IndexByte(chunk, 0) >= 0 ||
-				(header != "" && atLineStart && (bytes.HasPrefix(chunk, []byte("Binary files ")) ||
-					bytes.Equal(chunk, []byte("GIT binary patch\n")))) {
-				result.IsBinary = true
-			}
-			if !force && (result.FileBytes > s.limits.MaxFileBytes || result.TotalLines > s.limits.MaxFileLines) {
-				result.TooLarge, result.Truncated = true, true
-			}
-			if result.IsBinary || result.TooLarge {
-				raw.Reset()
-			} else {
-				if raw.Len() == 0 {
-					raw.Grow(4096)
-				}
-				raw.Write(chunk)
-			}
-		}
-		if err == io.EOF {
-			break
-		}
-		atLineStart = err != bufio.ErrBufferFull
+	mw := newMeasureWriter(ctx, result, s.limits, force, header)
+	buf := make([]byte, 32*1024)
+	if _, err := io.CopyBuffer(mw, input, buf); err != nil {
+		return "", err
 	}
-	return raw.String(), nil
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return mw.finish(), nil
 }
 
 func (s *Service) untrackedDiff(ctx context.Context, repoPath string, change model.FileChange, opts DiffOptions) (model.FileDiff, error) {
 	result := model.FileDiff{Kind: model.DiffKindText, Path: change.Path, Status: change.Status}
 	sources := memoSources(func() (sourcePair, error) { return sourcePair{next: fileSource{path: change.Path}}, nil })
-	preloaded, hasPreloaded, err := s.loadStructured(ctx, repoPath, &result, opts.TableDiffOptions, sources)
+	preloaded, hasPreloaded, err := s.loadStructured(ctx, repoPath, &result, opts, sources)
 	if err != nil || result.Kind == model.DiffKindImage || (result.Kind == model.DiffKindTable && strings.EqualFold(filepath.Ext(result.Path), ".xlsx")) {
 		return result, err
+	}
+	if result.Kind == model.DiffKindTable && result.Table != nil && opts.PublishPreview != nil && ctx.Err() == nil {
+		opts.PublishPreview(result)
 	}
 	var source, mode string
 	if hasPreloaded && preloaded.next.err == nil && preloaded.next.data != nil {
@@ -294,35 +422,37 @@ func (s *Service) untrackedDiff(ctx context.Context, repoPath string, change mod
 			raw.WriteString(noNewline + "\n")
 		}
 	}
-	return s.finishPatch(ctx, repoPath, result, raw.String(), opts, sources, preloaded, hasPreloaded)
+	return s.finishPatch(ctx, repoPath, result, raw.String(), opts, sources, preloaded, hasPreloaded, nil)
 }
 
-func (s *Service) analyzeSideCached(ctx context.Context, repoPath, path string, src loadedSource, text string, opts highlight.DocumentAnalysisOptions) ([]string, highlight.DocumentAnalysis) {
+func (s *Service) analyzeSideCached(ctx context.Context, repoPath, path string, src loadedSource, text string, opts highlight.DocumentAnalysisOptions) highlight.DocumentAnalysis {
 	style := s.hl.StyleName()
 	key, cacheable := makeDocCacheKey(repoPath, path, style, src, opts)
 	if cacheable {
 		if cached, ok := s.docCache.get(key); ok {
 			analysis := cached.analysis
 			analysis.Tokens = slices.Clone(analysis.Tokens)
-			return slices.Clone(cached.lines), analysis
+			return analysis
 		}
 	}
-	lines := sourceLinesText(text)
 	analysis := highlight.AnalyzeDocument(ctx, s.hl, path, src.data, text, opts)
 	canStore := cacheable && ctx.Err() == nil &&
 		(!opts.NeedHighlight || analysis.Tokens != nil) &&
-		(!opts.NeedStructure || analysis.StructureReason != "budget" || len(src.data) > highlight.MaxStructureBytes || len(lines) > 10_000)
+		(!opts.NeedStructure || analysis.StructureReason != "budget" || len(src.data) > highlight.MaxStructureBytes || sourceLineCount(src.data) > 10_000)
 	if canStore {
-		stored := cachedDoc{lines: lines, analysis: analysis}
+		stored := cachedDoc{analysis: analysis}
+		if src.oid != "" {
+			stored.data = src.data
+		}
 		s.docCache.put(key, stored, estimateDocBytes(len(src.data), stored))
 		resAnalysis := analysis
 		resAnalysis.Tokens = slices.Clone(analysis.Tokens)
-		return slices.Clone(lines), resAnalysis
+		return resAnalysis
 	}
-	return lines, analysis
+	return analysis
 }
 
-func (s *Service) finishPatch(ctx context.Context, repoPath string, result model.FileDiff, raw string, opts DiffOptions, sources func() (sourcePair, error), preloaded loadedPair, hasPreloaded bool) (model.FileDiff, error) {
+func (s *Service) finishPatch(ctx context.Context, repoPath string, result model.FileDiff, raw string, opts DiffOptions, sources func() (sourcePair, error), preloaded loadedPair, hasPreloaded bool, asyncLoad *asyncSourceLoad) (model.FileDiff, error) {
 	hunks, err := parseHunks(raw)
 	if err != nil {
 		return result, err
@@ -354,6 +484,16 @@ func (s *Service) finishPatch(ctx context.Context, repoPath string, result model
 	var pair sourcePair
 	var loaded loadedPair
 	var sourceErr error
+	asyncConsumed := false
+	consumeAsync := func() {
+		if asyncConsumed || asyncLoad == nil {
+			return
+		}
+		<-asyncLoad.done
+		pair, loaded, sourceErr = asyncLoad.pair, asyncLoad.loaded, asyncLoad.err
+		asyncConsumed = true
+	}
+
 	var oldText, newText string
 	var oldTextReady, newTextReady bool
 	getOldText := func() string {
@@ -372,14 +512,21 @@ func (s *Service) finishPatch(ctx context.Context, repoPath string, result model
 	}
 
 	if stageContext && len(hunks) > 0 {
-		pair, sourceErr = sources()
-		if sourceErr == nil {
-			if hasPreloaded {
+		if hasPreloaded {
+			pair, sourceErr = sources()
+			if sourceErr == nil {
 				loaded = preloaded
-			} else if needHighlight {
-				loaded = s.readSourcePair(ctx, repoPath, pair, s.limits.MaxFileBytes, nil)
-			} else {
-				loaded = s.readSourcePair(ctx, repoPath, sourcePair{old: pair.old}, s.limits.MaxFileBytes, nil)
+			}
+		} else if asyncLoad != nil {
+			consumeAsync()
+		} else {
+			pair, sourceErr = sources()
+			if sourceErr == nil {
+				if needHighlight {
+					loaded = s.readHighlightSources(ctx, repoPath, result, pair, nil)
+				} else {
+					loaded = s.readSourcePair(ctx, repoPath, sourcePair{old: pair.old}, s.limits.MaxFileBytes, nil, nil)
+				}
 			}
 		}
 		if loaded.old.data != nil && loaded.old.size <= s.limits.MaxFileBytes {
@@ -392,17 +539,23 @@ func (s *Service) finishPatch(ctx context.Context, repoPath string, result model
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
+	wordDiffDone := false
 	if needHighlight {
 		if !stageContext || len(hunks) == 0 {
-			pair, sourceErr = sources()
-			if sourceErr == nil {
-				if hasPreloaded {
+			if hasPreloaded {
+				pair, sourceErr = sources()
+				if sourceErr == nil {
 					loaded = preloaded
 					if max(loaded.old.size, loaded.next.size) >= 65536 {
 						publishPreview()
 					}
-				} else {
-					loaded = s.readSourcePair(ctx, repoPath, pair, s.limits.MaxFileBytes, func(oldSize, nextSize int64) {
+				}
+			} else if asyncLoad != nil {
+				consumeAsync()
+			} else {
+				pair, sourceErr = sources()
+				if sourceErr == nil {
+					loaded = s.readHighlightSources(ctx, repoPath, result, pair, func(oldSize, nextSize int64) {
 						if max(oldSize, nextSize) >= 65536 {
 							publishPreview()
 						}
@@ -418,6 +571,7 @@ func (s *Service) finishPatch(ctx context.Context, repoPath string, result model
 			publishPreview()
 		}
 		projected := false
+		oldPath, format, needHL, needStruct := s.docAnalysisMeta(result, pair, max(oldSize, newSize))
 		if sourceErr == nil && oldErr == nil && newErr == nil &&
 			max(oldSize, newSize) <= s.limits.MaxFileBytes &&
 			bytes.IndexByte(oldData, 0) < 0 && bytes.IndexByte(newData, 0) < 0 {
@@ -427,18 +581,8 @@ func (s *Service) finishPatch(ctx context.Context, repoPath string, result model
 			if !sourcesMatchHunks(&result) {
 				result.OldLines, result.NewLines, oldData, newData = nil, nil, nil, nil
 			} else {
-				oldPath := result.OldPath
-				if oldPath == "" {
-					oldPath = result.Path
-				}
-				format := dataFormat(result.Path)
-				if format != "" && pair.old.path != "" && dataFormat(pair.old.path) != format {
-					format = ""
-				}
-				needStruct := max(oldSize, newSize) <= highlight.MaxStructureBytes
 				needYAML := format == "yaml"
 				needTOML := format == "toml"
-				needHL := s.hl != nil
 				oldExists := pair.old.path != ""
 				newExists := pair.next.path != ""
 
@@ -463,40 +607,70 @@ func (s *Service) finishPatch(ctx context.Context, repoPath string, result model
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
-						_, oldAnalysis = s.analyzeSideCached(ctx, repoPath, oldPath, loaded.old, oldStr, oldOpts)
+						oldAnalysis = s.analyzeSideCached(ctx, repoPath, oldPath, loaded.old, oldStr, oldOpts)
 					}()
-					_, newAnalysis = s.analyzeSideCached(ctx, repoPath, result.Path, loaded.next, newStr, newOpts)
+					newAnalysis = s.analyzeSideCached(ctx, repoPath, result.Path, loaded.next, newStr, newOpts)
 					wg.Wait()
 				} else {
 					if oldOpts.NeedHighlight || oldOpts.NeedStructure || oldOpts.NeedYAML || oldOpts.NeedTOML {
-						_, oldAnalysis = s.analyzeSideCached(ctx, repoPath, oldPath, loaded.old, oldStr, oldOpts)
+						oldAnalysis = s.analyzeSideCached(ctx, repoPath, oldPath, loaded.old, oldStr, oldOpts)
 					}
 					if newOpts.NeedHighlight || newOpts.NeedStructure || newOpts.NeedYAML || newOpts.NeedTOML {
-						_, newAnalysis = s.analyzeSideCached(ctx, repoPath, result.Path, loaded.next, newStr, newOpts)
+						newAnalysis = s.analyzeSideCached(ctx, repoPath, result.Path, loaded.next, newStr, newOpts)
 					}
 				}
 
 				if s.hl != nil {
 					result.OldTokens, result.NewTokens = oldAnalysis.Tokens, newAnalysis.Tokens
-					s.hl.ProjectDiffTokens(ctx, &result, result.OldTokens, result.NewTokens)
 					projected = true
 				}
+				wordDiffDone = true
+
+				var semanticData *model.SemanticDataDiff
+				var structure *model.StructuralDiff
+				var scopeLabels []string
+				var postWG sync.WaitGroup
 				if format != "" {
-					result.SemanticData = compareDataPreparsed(ctx, format, oldData, newData, oldStr, newStr, oldExists, newExists, s.limits.MaxFileBytes, oldAnalysis, newAnalysis)
+					postWG.Add(1)
+					go func() {
+						defer postWG.Done()
+						semanticData = compareDataPreparsed(ctx, format, oldData, newData, oldStr, newStr, oldExists, newExists, s.limits.MaxFileBytes, oldAnalysis, newAnalysis)
+					}()
 				}
 				if needStruct {
-					result.Structure = analyzeStructureDocs(ctx, &result, oldData, newData, oldAnalysis.Structure, oldAnalysis.StructureReason, newAnalysis.Structure, newAnalysis.StructureReason)
+					postWG.Add(1)
+					go func() {
+						defer postWG.Done()
+						structure, scopeLabels = analyzeStructureDocsWithLabels(ctx, &result, oldData, newData, oldAnalysis.Structure, oldAnalysis.StructureReason, newAnalysis.Structure, newAnalysis.StructureReason)
+					}()
+				}
+				if s.hl != nil {
+					s.hl.ProjectDiffTokens(ctx, &result, result.OldTokens, result.NewTokens)
+				}
+				computeWordDiff(ctx, &result)
+				postWG.Wait()
+
+				if format != "" {
+					result.SemanticData = semanticData
+				}
+				if needStruct {
+					result.Structure = structure
+					for i, label := range scopeLabels {
+						result.Hunks[i].Scope = label
+					}
 				}
 			}
 		}
-		if max(oldSize, newSize) > min(highlight.MaxStructureBytes, s.limits.MaxFileBytes) {
+		if format == "" && max(oldSize, newSize) > min(highlight.MaxStructureBytes, s.limits.MaxFileBytes) {
 			result.Structure = &model.StructuralDiff{Mode: "text", Reason: "budget"}
 		}
 		if s.hl != nil && !projected && result.OldTokens == nil && result.NewTokens == nil {
 			s.hl.HighlightDiffDocumentsContext(ctx, &result, nil, nil)
 		}
 	}
-	computeWordDiff(ctx, &result)
+	if !wordDiffDone {
+		computeWordDiff(ctx, &result)
+	}
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -556,29 +730,31 @@ func setIndexContext(hunks []model.DiffHunk, oldText string) {
 }
 
 func (s *Service) countUntracked(ctx context.Context, repoPath string, changes []model.FileChange) error {
+	indices := make([]int, 0, len(changes))
+	for i := range changes {
+		if changes[i].Status == "?" && !strings.HasSuffix(changes[i].Path, "/") {
+			indices = append(indices, i)
+		}
+	}
+	if len(indices) == 0 {
+		return nil
+	}
 	root, err := os.OpenRoot(repoPath)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	buf := make([]byte, 32*1024)
-	for i := range changes {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		change := &changes[i]
-		if change.Status != "?" || strings.HasSuffix(change.Path, "/") {
-			continue
-		}
+
+	countOne := func(change *model.FileChange, buf []byte) {
 		localPath := filepath.FromSlash(change.Path)
 		info, err := root.Lstat(localPath)
 		if err != nil || !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
-			continue
+			return
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			target, err := root.Readlink(localPath)
 			if err != nil {
-				continue
+				return
 			}
 			data := []byte(target)
 			change.IsBinary = bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0
@@ -588,11 +764,11 @@ func (s *Service) countUntracked(ctx context.Context, repoPath string, changes [
 					change.Additions++
 				}
 			}
-			continue
+			return
 		}
 		file, err := root.Open(localPath)
 		if err != nil {
-			continue
+			return
 		}
 		limit := s.limits.MaxFileBytes
 		countLines := info.Size() <= limit
@@ -639,7 +815,45 @@ func (s *Service) countUntracked(ctx context.Context, repoPath string, changes [
 			change.Additions = additions
 		}
 	}
-	return nil
+
+	if len(indices) <= 4 {
+		buf := make([]byte, 32*1024)
+		for _, idx := range indices {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			countOne(&changes[idx], buf)
+		}
+		return nil
+	}
+
+	workers := min(max(runtime.GOMAXPROCS(0), 4), 8, len(indices))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	runWorker := func() {
+		buf := make([]byte, 32*1024)
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			pos := int(next.Add(1) - 1)
+			if pos >= len(indices) {
+				return
+			}
+			countOne(&changes[indices[pos]], buf)
+		}
+	}
+	for w := range workers - 1 {
+		_ = w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runWorker()
+		}()
+	}
+	runWorker()
+	wg.Wait()
+	return ctx.Err()
 }
 
 func openWorktreeFileInfo(root *os.Root, path string, info fs.FileInfo) (io.ReadCloser, string, error) {

@@ -27,23 +27,31 @@ func analyzeStructure(ctx context.Context, result *model.FileDiff, old, next []b
 }
 
 func analyzeStructureDocs(ctx context.Context, result *model.FileDiff, old, next []byte, a highlight.SyntaxDocument, oldReason string, b highlight.SyntaxDocument, newReason string) *model.StructuralDiff {
+	out, labels := analyzeStructureDocsWithLabels(ctx, result, old, next, a, oldReason, b, newReason)
+	for i, label := range labels {
+		result.Hunks[i].Scope = label
+	}
+	return out
+}
+
+func analyzeStructureDocsWithLabels(ctx context.Context, result *model.FileDiff, old, next []byte, a highlight.SyntaxDocument, oldReason string, b highlight.SyntaxDocument, newReason string) (*model.StructuralDiff, []string) {
 	out := &model.StructuralDiff{Mode: "text", Language: a.Language}
 	if oldReason != "" {
 		out.Reason = oldReason
-		return out
+		return out, nil
 	}
 	if newReason != "" || a.Language != b.Language {
 		out.Reason = newReason
 		if newReason == "" {
 			out.Reason = "unsupported-language"
 		}
-		return out
+		return out, nil
 	}
-	out = compareSyntax(ctx, result, a, b)
+	out, labels := compareSyntax(ctx, result, a, b)
 	if bytes.Equal(old, next) {
 		out.FormattingOnly = false
 	}
-	return out
+	return out, labels
 }
 
 type indexedScope struct {
@@ -125,16 +133,17 @@ func (idx *scopeIndex) enclosing(line int, old bool) string {
 	return kind + " " + s.name
 }
 
-func compareSyntax(ctx context.Context, result *model.FileDiff, old, next highlight.SyntaxDocument) *model.StructuralDiff {
+func compareSyntax(ctx context.Context, result *model.FileDiff, old, next highlight.SyntaxDocument) (*model.StructuralDiff, []string) {
 	ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancel()
 	out := &model.StructuralDiff{Mode: "structural", Language: next.Language}
 	out.FormattingOnly = equalSyntax(old.Tokens, next.Tokens, false)
 	out.CommentOnly = !out.FormattingOnly && equalSyntax(old.Tokens, next.Tokens, true)
-	for i, hunk := range result.Hunks {
+	for i := range result.Hunks {
 		if ctx.Err() != nil {
-			return &model.StructuralDiff{Mode: "text", Language: next.Language, Reason: "budget"}
+			return &model.StructuralDiff{Mode: "text", Language: next.Language, Reason: "budget"}, nil
 		}
+		hunk := &result.Hunks[i]
 		a := rangeTokens(old.Tokens, hunk.OldStart, hunk.OldStart+hunk.OldCount-1)
 		b := rangeTokens(next.Tokens, hunk.NewStart, hunk.NewStart+hunk.NewCount-1)
 		if equalSyntax(a, b, false) {
@@ -212,28 +221,35 @@ func compareSyntax(ctx context.Context, result *model.FileDiff, old, next highli
 		}
 		p := scopePairs[i]
 		modified := !equalSyntax(scopeTokens(old.Tokens, old.Scopes[p.oldIndex]), scopeTokens(next.Tokens, next.Scopes[p.index]), false)
-		lines := movedLines(ctx, result, s)
+		var lines []model.DiffLine
+		if !modified {
+			lines = unchangedMovedLines(result, s)
+		} else {
+			lines = movedLines(ctx, result, s)
+		}
 		out.Moves = append(out.Moves, model.MovedBlock{
 			Kind: s.Kind, Name: s.Name, OldStart: s.OldStart, OldEnd: s.OldEnd,
 			NewStart: s.NewStart, NewEnd: s.NewEnd, Modified: modified, HunkLines: lines,
 		})
 	}
 	if ctx.Err() != nil {
-		return &model.StructuralDiff{Mode: "text", Language: next.Language, Reason: "budget"}
+		return &model.StructuralDiff{Mode: "text", Language: next.Language, Reason: "budget"}, nil
 	}
 	scopesIdx := buildScopeIndex(out.Scopes)
 	labels := make([]string, len(result.Hunks))
-	for i, h := range result.Hunks {
+	for i := range result.Hunks {
 		if ctx.Err() != nil {
-			return &model.StructuralDiff{Mode: "text", Language: next.Language, Reason: "budget"}
+			return &model.StructuralDiff{Mode: "text", Language: next.Language, Reason: "budget"}, nil
 		}
+		h := &result.Hunks[i]
 		line, useOld := h.NewStart, h.NewCount == 0
 		// A deletion-only change may still have new-side context.
-		for _, l := range h.Lines {
-			if l.Kind == model.DiffDeletion {
+		for j := range h.Lines {
+			kind := h.Lines[j].Kind
+			if kind == model.DiffDeletion {
 				useOld = true
 			}
-			if l.Kind == model.DiffAddition {
+			if kind == model.DiffAddition {
 				useOld = false
 				break
 			}
@@ -243,22 +259,20 @@ func compareSyntax(ctx context.Context, result *model.FileDiff, old, next highli
 		}
 		labels[i] = scopesIdx.enclosing(line, useOld)
 		if labels[i] == "" {
-			for _, l := range h.Lines {
-				if useOld && l.Kind == model.DiffDeletion {
-					labels[i] = scopesIdx.enclosing(l.OldLine, true)
+			for j := range h.Lines {
+				kind := h.Lines[j].Kind
+				if useOld && kind == model.DiffDeletion {
+					labels[i] = scopesIdx.enclosing(h.Lines[j].OldLine, true)
 					break
 				}
-				if !useOld && l.Kind == model.DiffAddition {
-					labels[i] = scopesIdx.enclosing(l.NewLine, false)
+				if !useOld && kind == model.DiffAddition {
+					labels[i] = scopesIdx.enclosing(h.Lines[j].NewLine, false)
 					break
 				}
 			}
 		}
 	}
-	for i, label := range labels {
-		result.Hunks[i].Scope = label
-	}
-	return out
+	return out, labels
 }
 
 func scopeTokens(tokens []highlight.SyntaxToken, scope highlight.NamedScope) []highlight.SyntaxToken {
@@ -309,6 +323,33 @@ func sourceLinesText(text string) []string {
 		return nil
 	}
 	return strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+}
+
+func unchangedMovedLines(diff *model.FileDiff, scope model.StructuralScope) []model.DiffLine {
+	a := diff.OldLines[scope.OldStart-1 : scope.OldEnd]
+	b := diff.NewLines[scope.NewStart-1 : scope.NewEnd]
+	lines := make([]model.DiffLine, len(b))
+	for k := range b {
+		oldLine := 0
+		if k < len(a) {
+			oldLine = scope.OldStart + k
+		}
+		newLine := scope.NewStart + k
+		var toks []model.HighlightToken
+		if newLine <= len(diff.NewTokens) {
+			toks = diff.NewTokens[newLine-1]
+		} else if oldLine > 0 && oldLine <= len(diff.OldTokens) {
+			toks = diff.OldTokens[oldLine-1]
+		}
+		lines[k] = model.DiffLine{
+			Kind:    model.DiffContext,
+			Text:    b[k],
+			OldLine: oldLine,
+			NewLine: newLine,
+			Tokens:  toks,
+		}
+	}
+	return lines
 }
 
 func movedLines(ctx context.Context, diff *model.FileDiff, scope model.StructuralScope) []model.DiffLine {

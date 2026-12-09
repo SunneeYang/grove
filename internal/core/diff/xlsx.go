@@ -9,8 +9,12 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -166,10 +170,10 @@ func (z *xlsxArchive) readSharedStrings(ctx context.Context) ([]string, error) {
 	return shared, nil
 }
 
-func (z *xlsxArchive) readWorksheet(ctx context.Context, sheetName, target string, shared []string, cells *int) (tableSheet, error) {
+func (z *xlsxArchive) readWorksheetFile(ctx context.Context, sheetName, target string, f *zip.File, shared []string, cells *int) (tableSheet, error) {
 	out := tableSheet{name: sheetName}
 	prevWidth := 0
-	if err := z.parse(ctx, target, "worksheet", "row", nil, func(d *xml.Decoder, start xml.StartElement) error {
+	if err := z.parseFile(ctx, target, f, "worksheet", "row", nil, func(d *xml.Decoder, start xml.StartElement) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -213,18 +217,64 @@ func readXLSX(ctx context.Context, data []byte) ([]tableSheet, error) {
 	if err != nil {
 		return nil, err
 	}
-	sheets := make([]tableSheet, 0, len(book.ordered))
-	cells := 0
-	for _, sheet := range book.ordered {
+	n := len(book.ordered)
+	if n == 0 {
+		return []tableSheet{}, nil
+	}
+	type plan struct {
+		name   string
+		target string
+		file   *zip.File
+	}
+	plans := make([]plan, n)
+	for i, sheet := range book.ordered {
 		target := book.rels[sheet.id]
 		if target == "" {
 			return nil, fmt.Errorf("missing sheet relationship for %q", sheet.name)
 		}
-		out, err := book.readWorksheet(ctx, sheet.name, target, shared, &cells)
+		f := book.files[target]
+		if err := book.consumeBudget(target, f); err != nil {
+			return nil, fmt.Errorf("sheet %q: %w", sheet.name, err)
+		}
+		plans[i] = plan{name: sheet.name, target: target, file: f}
+	}
+	if n == 1 {
+		cells := 0
+		out, err := book.readWorksheetFile(ctx, plans[0].name, plans[0].target, plans[0].file, shared, &cells)
 		if err != nil {
 			return nil, err
 		}
-		sheets = append(sheets, out)
+		return []tableSheet{out}, nil
+	}
+	type sheetResult struct {
+		sheet tableSheet
+		cells int
+	}
+	results := make([]sheetResult, n)
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(min(runtime.GOMAXPROCS(0), 8))
+	for i, p := range plans {
+		g.Go(func() error {
+			localCells := 0
+			out, err := book.readWorksheetFile(gctx, p.name, p.target, p.file, shared, &localCells)
+			if err != nil {
+				return err
+			}
+			results[i] = sheetResult{sheet: out, cells: localCells}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	sheets := make([]tableSheet, n)
+	totalCells := 0
+	for i, res := range results {
+		if totalCells+res.cells > maxTableCells {
+			return nil, fmt.Errorf("sheet %q: invalid or excessive XLSX cells", plans[i].name)
+		}
+		totalCells += res.cells
+		sheets[i] = res.sheet
 	}
 	return sheets, nil
 }
@@ -256,104 +306,220 @@ func sameZIPEntry(a *zip.File, aData []byte, b *zip.File, bData []byte) bool {
 }
 
 // readXLSXPair parses two XLSX workbooks, sharing unchanged sharedStrings.xml
-// and unchanged worksheets when ZIP entry CRC32, size, and raw bytes match.
+// and unchanged worksheets when ZIP entry CRC32, size, and raw bytes match,
+// and parsing differing sharedStrings and unique worksheets concurrently.
 func readXLSXPair(ctx context.Context, oldData, newData []byte) ([]tableSheet, []tableSheet, error) {
 	if bytes.Equal(oldData, newData) {
 		sheets, err := readXLSX(ctx, oldData)
 		return sheets, sheets, err
 	}
-	oldBook, err := openXLSXArchive(ctx, oldData)
-	if err != nil {
-		return nil, nil, err
+	var oldBook, newBook *xlsxArchive
+	var oldErr, newErr error
+	var openWG sync.WaitGroup
+	openWG.Add(1)
+	go func() {
+		defer openWG.Done()
+		oldBook, oldErr = openXLSXArchive(ctx, oldData)
+	}()
+	newBook, newErr = openXLSXArchive(ctx, newData)
+	openWG.Wait()
+	if oldErr != nil {
+		return nil, nil, oldErr
 	}
-	newBook, err := openXLSXArchive(ctx, newData)
-	if err != nil {
-		return nil, nil, err
+	if newErr != nil {
+		return nil, nil, newErr
 	}
-	oldShared, err := oldBook.readSharedStrings(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	var newShared []string
+
 	oldSharedFile := oldBook.files[oldBook.sharedPath]
 	newSharedFile := newBook.files[newBook.sharedPath]
+	var oldShared, newShared []string
 	sameShared := false
 	switch {
 	case oldSharedFile == nil && newSharedFile == nil:
 		sameShared = true
 	case sameZIPEntry(oldSharedFile, oldData, newSharedFile, newData):
+		var err error
+		oldShared, err = oldBook.readSharedStrings(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
 		if err := newBook.consumeBudget(newBook.sharedPath, newSharedFile); err != nil {
 			return nil, nil, err
 		}
 		newShared = oldShared
 		sameShared = true
+	case oldSharedFile != nil && newSharedFile != nil:
+		g, gctx := errgroup.WithContext(ctx)
+		g.Go(func() error {
+			var err error
+			oldShared, err = oldBook.readSharedStrings(gctx)
+			return err
+		})
+		g.Go(func() error {
+			var err error
+			newShared, err = newBook.readSharedStrings(gctx)
+			return err
+		})
+		if err := g.Wait(); err != nil {
+			return nil, nil, err
+		}
 	default:
+		var err error
+		oldShared, err = oldBook.readSharedStrings(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
 		newShared, err = newBook.readSharedStrings(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
 
-	type parsedWorksheet struct {
-		file      *zip.File
-		rows      []tableRow
-		cellCount int
+	// Pre-check relationships, deterministic UncompressedSize64 budgets, and ZIP matches
+	// before spawning parallel worksheet parsers.
+	type oldRef struct {
+		idx  int
+		file *zip.File
 	}
-	oldBySig := make(map[zipEntrySig][]parsedWorksheet, len(oldBook.ordered))
-	oldSheets := make([]tableSheet, 0, len(oldBook.ordered))
-	oldCells := 0
-	for _, sheet := range oldBook.ordered {
+	type sheetPlan struct {
+		name      string
+		target    string
+		file      *zip.File
+		reuseFrom int
+	}
+	oldBySig := make(map[zipEntrySig][]oldRef, len(oldBook.ordered))
+	oldPlans := make([]sheetPlan, len(oldBook.ordered))
+	for i, sheet := range oldBook.ordered {
 		target := oldBook.rels[sheet.id]
 		if target == "" {
 			return nil, nil, fmt.Errorf("missing sheet relationship for %q", sheet.name)
 		}
-		beforeCells := oldCells
-		out, err := oldBook.readWorksheet(ctx, sheet.name, target, oldShared, &oldCells)
-		if err != nil {
-			return nil, nil, err
+		f := oldBook.files[target]
+		if err := oldBook.consumeBudget(target, f); err != nil {
+			return nil, nil, fmt.Errorf("sheet %q: %w", sheet.name, err)
 		}
-		oldSheets = append(oldSheets, out)
-		if f := oldBook.files[target]; sameShared && f != nil {
+		oldPlans[i] = sheetPlan{name: sheet.name, target: target, file: f, reuseFrom: -1}
+		if sameShared && f != nil {
 			sig := zipEntrySig{f.CRC32, f.UncompressedSize64, f.CompressedSize64, f.Method}
-			oldBySig[sig] = append(oldBySig[sig], parsedWorksheet{file: f, rows: out.rows, cellCount: oldCells - beforeCells})
+			oldBySig[sig] = append(oldBySig[sig], oldRef{idx: i, file: f})
 		}
 	}
 
-	newSheets := make([]tableSheet, 0, len(newBook.ordered))
-	newCells := 0
-	for _, sheet := range newBook.ordered {
+	newPlans := make([]sheetPlan, len(newBook.ordered))
+	uniqueNewCount := 0
+	for i, sheet := range newBook.ordered {
 		target := newBook.rels[sheet.id]
 		if target == "" {
 			return nil, nil, fmt.Errorf("missing sheet relationship for %q", sheet.name)
 		}
-		if sameShared {
-			if f := newBook.files[target]; f != nil {
-				sig := zipEntrySig{f.CRC32, f.UncompressedSize64, f.CompressedSize64, f.Method}
-				var reused *parsedWorksheet
-				for i := range oldBySig[sig] {
-					if sameZIPEntry(oldBySig[sig][i].file, oldData, f, newData) {
-						reused = &oldBySig[sig][i]
-						break
-					}
-				}
-				if reused != nil {
-					if err := newBook.consumeBudget(target, f); err != nil {
-						return nil, nil, fmt.Errorf("sheet %q: %w", sheet.name, err)
-					}
-					if newCells+reused.cellCount > maxTableCells {
-						return nil, nil, fmt.Errorf("sheet %q: invalid or excessive XLSX cells", sheet.name)
-					}
-					newCells += reused.cellCount
-					newSheets = append(newSheets, tableSheet{name: sheet.name, rows: reused.rows})
-					continue
+		f := newBook.files[target]
+		if err := newBook.consumeBudget(target, f); err != nil {
+			return nil, nil, fmt.Errorf("sheet %q: %w", sheet.name, err)
+		}
+		reuseFrom := -1
+		if sameShared && f != nil {
+			sig := zipEntrySig{f.CRC32, f.UncompressedSize64, f.CompressedSize64, f.Method}
+			for _, ref := range oldBySig[sig] {
+				if sameZIPEntry(ref.file, oldData, f, newData) {
+					reuseFrom = ref.idx
+					break
 				}
 			}
 		}
-		out, err := newBook.readWorksheet(ctx, sheet.name, target, newShared, &newCells)
-		if err != nil {
+		if reuseFrom < 0 {
+			uniqueNewCount++
+		}
+		newPlans[i] = sheetPlan{name: sheet.name, target: target, file: f, reuseFrom: reuseFrom}
+	}
+
+	type sheetResult struct {
+		sheet tableSheet
+		cells int
+	}
+	oldResults := make([]sheetResult, len(oldPlans))
+	newResults := make([]sheetResult, len(newPlans))
+
+	totalTasks := len(oldPlans) + uniqueNewCount
+	if totalTasks == 1 {
+		if len(oldPlans) == 1 {
+			localCells := 0
+			out, err := oldBook.readWorksheetFile(ctx, oldPlans[0].name, oldPlans[0].target, oldPlans[0].file, oldShared, &localCells)
+			if err != nil {
+				return nil, nil, err
+			}
+			oldResults[0] = sheetResult{sheet: out, cells: localCells}
+		} else {
+			for i, p := range newPlans {
+				if p.reuseFrom < 0 {
+					localCells := 0
+					out, err := newBook.readWorksheetFile(ctx, p.name, p.target, p.file, newShared, &localCells)
+					if err != nil {
+						return nil, nil, err
+					}
+					newResults[i] = sheetResult{sheet: out, cells: localCells}
+				}
+			}
+		}
+	} else if totalTasks > 1 {
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(min(runtime.GOMAXPROCS(0), 8))
+		for i, p := range oldPlans {
+			g.Go(func() error {
+				localCells := 0
+				out, err := oldBook.readWorksheetFile(gctx, p.name, p.target, p.file, oldShared, &localCells)
+				if err != nil {
+					return err
+				}
+				oldResults[i] = sheetResult{sheet: out, cells: localCells}
+				return nil
+			})
+		}
+		for i, p := range newPlans {
+			if p.reuseFrom >= 0 {
+				continue
+			}
+			g.Go(func() error {
+				localCells := 0
+				out, err := newBook.readWorksheetFile(gctx, p.name, p.target, p.file, newShared, &localCells)
+				if err != nil {
+					return err
+				}
+				newResults[i] = sheetResult{sheet: out, cells: localCells}
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
 			return nil, nil, err
 		}
-		newSheets = append(newSheets, out)
+	}
+
+	oldSheets := make([]tableSheet, len(oldPlans))
+	oldCells := 0
+	for i, res := range oldResults {
+		if oldCells+res.cells > maxTableCells {
+			return nil, nil, fmt.Errorf("sheet %q: invalid or excessive XLSX cells", oldPlans[i].name)
+		}
+		oldCells += res.cells
+		oldSheets[i] = res.sheet
+	}
+
+	newSheets := make([]tableSheet, len(newPlans))
+	newCells := 0
+	for i, p := range newPlans {
+		var sheet tableSheet
+		var cells int
+		if p.reuseFrom >= 0 {
+			sheet = tableSheet{name: p.name, rows: oldSheets[p.reuseFrom].rows}
+			cells = oldResults[p.reuseFrom].cells
+		} else {
+			sheet = newResults[i].sheet
+			cells = newResults[i].cells
+		}
+		if newCells+cells > maxTableCells {
+			return nil, nil, fmt.Errorf("sheet %q: invalid or excessive XLSX cells", p.name)
+		}
+		newCells += cells
+		newSheets[i] = sheet
 	}
 	return oldSheets, newSheets, nil
 }
@@ -644,6 +810,10 @@ func (z *xlsxArchive) parse(ctx context.Context, name, rootName, member string, 
 	if err := z.consumeBudget(name, f); err != nil {
 		return err
 	}
+	return z.parseFile(ctx, name, f, rootName, member, onRoot, read)
+}
+
+func (z *xlsxArchive) parseFile(ctx context.Context, name string, f *zip.File, rootName, member string, onRoot func(xml.StartElement), read func(*xml.Decoder, xml.StartElement) error) error {
 	r, err := f.Open()
 	if err != nil {
 		return err

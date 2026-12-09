@@ -114,7 +114,7 @@ type docCacheKey struct {
 }
 
 type cachedDoc struct {
-	lines    []string
+	data     []byte // populated only for OID-keyed entries so skipBlobFetch can hydrate without cat-file --batch
 	analysis highlight.DocumentAnalysis
 }
 
@@ -186,7 +186,7 @@ func estimateTableBytes(sheets []tableSheet) int64 {
 }
 
 func estimateDocBytes(srcLen int, doc cachedDoc) int64 {
-	total := int64(srcLen) + int64(len(doc.lines))*16 + int64(len(doc.analysis.Tokens))*24
+	total := int64(srcLen) + int64(len(doc.analysis.Tokens))*24
 	for _, row := range doc.analysis.Tokens {
 		total += int64(len(row)) * 48
 	}
