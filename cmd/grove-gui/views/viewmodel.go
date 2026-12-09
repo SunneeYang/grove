@@ -101,11 +101,12 @@ type ActionDialog struct {
 }
 
 type ActionInput struct {
-	Text, SecondaryText string
-	Option, CreateTag   bool
-	DropAction          string
-	ResetMode           model.ResetMode
-	FlowConfig          model.GitFlowConfig
+	Text, SecondaryText          string
+	Option, CreateTag            bool
+	DeleteRemote                 bool
+	DropAction                   string
+	ResetMode                    model.ResetMode
+	FlowConfig                   model.GitFlowConfig
 }
 
 // ViewModel is an immutable snapshot for one render. Selection paths are

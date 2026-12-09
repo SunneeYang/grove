@@ -288,8 +288,49 @@ func (s *Service) RenameBranch(ctx context.Context, repoPath, oldName, newName s
 	return s.run(ctx, repoPath, result, "branch", "-m", "--", oldLocal, newLocal)
 }
 
-func (s *Service) DeleteBranch(ctx context.Context, repoPath, name string, force bool) (model.BranchOpResult, error) {
-	result := model.BranchOpResult{Operation: "delete-branch", Target: name}
+// MatchingRemoteBranch returns the remote-tracking ref (refs/remotes/<remote>/<name>)
+// for a local branch, or "" when none matches target.Name. Upstreams pointing to a
+// differently named branch (e.g. a feature branch created from origin/main) are ignored.
+func MatchingRemoteBranch(target model.BranchInfo, branches []model.BranchInfo, defaultRemote string) string {
+	if target.IsRemote || target.Name == "" || target.Name == "HEAD" {
+		return ""
+	}
+	suffix := "/" + target.Name
+	if rest, ok := strings.CutPrefix(target.UpstreamRef, "refs/remotes/"); ok {
+		if remote, ok := strings.CutSuffix(rest, suffix); ok && remote != "" && !strings.Contains(remote, "/") {
+			return target.UpstreamRef
+		}
+	}
+	if defaultRemote == "" {
+		defaultRemote = "origin"
+	}
+	preferred := "refs/remotes/" + defaultRemote + suffix
+	var fallback string
+	matches := 0
+	for _, b := range branches {
+		if !b.IsRemote {
+			continue
+		}
+		if b.FullRef == preferred {
+			return b.FullRef
+		}
+		rest, ok := strings.CutPrefix(b.FullRef, "refs/remotes/")
+		if !ok {
+			continue
+		}
+		if remote, ok := strings.CutSuffix(rest, suffix); ok && remote != "" && !strings.Contains(remote, "/") {
+			fallback = b.FullRef
+			matches++
+		}
+	}
+	if matches == 1 {
+		return fallback
+	}
+	return ""
+}
+
+func (s *Service) DeleteBranch(ctx context.Context, repoPath, name string, force bool, remoteRef string) (result model.BranchOpResult, err error) {
+	result = model.BranchOpResult{Operation: "delete-branch", Target: name}
 	local, err := s.localBranchName(ctx, repoPath, name)
 	if err != nil {
 		return result, err
@@ -302,15 +343,85 @@ func (s *Service) DeleteBranch(ctx context.Context, repoPath, name string, force
 	if current == ref {
 		return result, fmt.Errorf("cannot delete the currently checked-out branch %q", local)
 	}
+	var remote, remoteHeadRef string
+	if remoteRef != "" {
+		// Resolve before local deletion because git branch -d/-D removes branch.<name> config.
+		remote, remoteHeadRef, err = s.resolveRemoteBranch(ctx, repoPath, ref, remoteRef)
+		if err != nil {
+			return result, err
+		}
+	}
+	defer func() { s.publishOperation(repoPath, err) }()
 	flag := "-d"
 	if force {
 		flag = "-D"
 	}
-	result, err = s.run(ctx, repoPath, result, "branch", flag, "--", local)
-	if err != nil && !force && s.branchNotMerged(ctx, repoPath, ref) {
-		err = errors.Join(ErrBranchNotMerged, err)
+	result.Output, err = s.runner.Run(ctx, repoPath, "branch", flag, "--", local)
+	deletedLocally := err == nil
+	if err != nil {
+		wrapped := fmt.Errorf("%s failed: %w", result.Operation, err)
+		if !force && s.branchNotMerged(ctx, repoPath, ref) {
+			return result, errors.Join(ErrBranchNotMerged, wrapped)
+		}
+		if remoteRef == "" {
+			return result, wrapped
+		}
+		// A retry can complete a remote deletion after the local branch was removed.
+		_, refErr := s.runner.Run(ctx, repoPath, "show-ref", "--verify", "--quiet", ref)
+		var gitErr *gitexec.GitError
+		if !errors.As(refErr, &gitErr) || gitErr.ExitCode != 1 || ctx.Err() != nil {
+			return result, wrapped
+		}
+		err = nil
 	}
-	return result, err
+	if remote != "" {
+		var output string
+		output, err = s.runner.Run(ctx, repoPath, "push", "--porcelain", "--no-follow-tags", "--", remote, ":"+remoteHeadRef)
+		result.Output += output
+		if err != nil {
+			if deletedLocally {
+				return result, fmt.Errorf("branch %q deleted locally, remote deletion failed: %w", local, err)
+			}
+			return result, fmt.Errorf("delete remote branch %q: %w", strings.TrimPrefix(remoteRef, "refs/remotes/"), err)
+		}
+	}
+	return result, nil
+}
+
+func (s *Service) resolveRemoteBranch(ctx context.Context, repoPath, localRef, remoteRef string) (string, string, error) {
+	rest, ok := strings.CutPrefix(remoteRef, "refs/remotes/")
+	if !ok || rest == "" || strings.HasSuffix(rest, "/HEAD") {
+		return "", "", fmt.Errorf("invalid remote branch %q", remoteRef)
+	}
+	raw, err := s.runner.Run(ctx, repoPath, "for-each-ref", "--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)", localRef)
+	if err == nil && raw != "" {
+		upstream, tail, _ := strings.Cut(strings.TrimSuffix(raw, "\n"), "\x00")
+		remote, dest, _ := strings.Cut(tail, "\x00")
+		if upstream == remoteRef && remote != "" && remote != "." && strings.HasPrefix(dest, "refs/heads/") {
+			return remote, dest, nil
+		}
+	}
+	remotes, err := s.runner.RunLines(ctx, repoPath, "remote")
+	if err != nil {
+		return "", "", err
+	}
+	var bestRemote, branchName string
+	for _, r := range remotes {
+		if r == "" {
+			continue
+		}
+		if suffix, ok := strings.CutPrefix(rest, r+"/"); ok && suffix != "" && suffix != "HEAD" && len(r) > len(bestRemote) {
+			bestRemote, branchName = r, suffix
+		}
+	}
+	if bestRemote == "" {
+		return "", "", fmt.Errorf("unknown remote for branch %q", rest)
+	}
+	dest := "refs/heads/" + branchName
+	if _, err := s.runner.Run(ctx, repoPath, "check-ref-format", dest); err != nil {
+		return "", "", fmt.Errorf("invalid remote branch %q: %w", rest, err)
+	}
+	return bestRemote, dest, nil
 }
 
 func (s *Service) branchNotMerged(ctx context.Context, repoPath, ref string) bool {

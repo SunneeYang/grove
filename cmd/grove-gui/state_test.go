@@ -2967,3 +2967,37 @@ func TestCommitAndPushOutcomes(t *testing.T) {
 		t.Fatalf("commit draft did not clear after local commit succeeded and push failed: %q / %q", vm.CommitSubject, vm.CommitDescription)
 	}
 }
+
+func TestDeleteBranchWithRemote(t *testing.T) {
+	root := testRoot(t)
+	remote := filepath.Join(t.TempDir(), "origin.git")
+	gitFixture(t, root, "init", "--bare", "--initial-branch=main", remote)
+	repo := initRepo(t, root, "remote-delete")
+	gitFixture(t, repo, "remote", "add", "origin", remote)
+	gitFixture(t, repo, "push", "-u", "origin", "main")
+	gitFixture(t, repo, "switch", "-c", "feat/cleanup")
+	gitFixture(t, repo, "push", "-u", "origin", "feat/cleanup")
+	gitFixture(t, repo, "switch", "main")
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectRepo(repo)
+	settled := func(vm views.ViewModel) bool { return !vm.BranchesLoading && vm.BusyMessage == "" }
+	vm := h.await(t, "branches loaded", func(vm views.ViewModel) bool {
+		return settled(vm) && slices.ContainsFunc(vm.Branches, func(b model.BranchInfo) bool {
+			return !b.IsRemote && b.Name == "feat/cleanup"
+		})
+	})
+	idx := slices.IndexFunc(vm.Branches, func(b model.BranchInfo) bool { return !b.IsRemote && b.Name == "feat/cleanup" })
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionDeleteBranch, Target: vm.Branches[idx], Base: vm.Branches[idx].FullRef})
+	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{DeleteRemote: true})
+	h.await(t, "local and remote branch deleted", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.Toast != nil && vm.Toast.Text == "Deleted local and remote branch." &&
+			!slices.ContainsFunc(vm.Branches, func(b model.BranchInfo) bool { return b.Name == "feat/cleanup" || b.Name == "origin/feat/cleanup" })
+	})
+	if got := gitFixture(t, remote, "for-each-ref", "--format=%(refname:short)", "refs/heads/feat/cleanup"); got != "" {
+		t.Fatalf("remote branch survived GUI delete: %q", got)
+	}
+}
