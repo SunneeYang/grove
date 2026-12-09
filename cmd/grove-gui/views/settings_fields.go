@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -408,16 +409,20 @@ func settingsDiffDisplay(read func() *ViewModel, palette settingsPalette, act Ac
 		rows = append(rows, func() {
 			settingsRow(palette, "Ignore Whitespace", func() string { return "Suppress whitespace-only changes in diff views (-w)." }, func() {
 				selected := func() bool { return read().IgnoreWhitespace }
+				toggleMotion := &ui.Transition{Animation: ui.Animation{Duration: 140 * time.Millisecond, Ease: ui.EaseOut}, Colors: true, Position: true}
 				ui.ButtonBase().Label("Ignore Whitespace").AccessSelected(selected).Disabled(act.ToggleIgnoreWhitespace == nil).
 					OnClick(func() { safeCall(act.ToggleIgnoreWhitespace) }).
 					Style(s.Width(38), s.Height(22), s.Padding(1), s.Align(s.Center), s.Radius(11), s.BorderWidth(1),
-						s.Cursor(s.CursorPointer), palette.style(func(p theme.Palette) s.Attr {
+						s.Cursor(s.CursorPointer), ui.Animate(toggleMotion), palette.style(func(p theme.Palette) s.Attr {
 							if selected() {
-								return s.Of(s.Justify(s.End), s.Background(p.AccentFill), s.BorderColor(p.AccentFill))
+								return s.Of(s.Justify(s.End), s.Background(p.AccentFill), s.BorderColor(p.AccentFill),
+									s.Hover(s.Background(p.AccentHover), s.BorderColor(p.AccentHover)))
 							}
-							return s.Of(s.Justify(s.Start), s.Background(p.BgControl), s.BorderColor(p.BorderStrong))
+							return s.Of(s.Justify(s.Start), s.Background(p.BgControl), s.BorderColor(p.BorderStrong),
+								s.Hover(s.BorderColor(p.Accent.Alpha(.55))))
 						})).Children(func() {
-					ui.Box().Style(s.Width(18), s.Height(18), s.Radius(9), s.Background(func() s.Color { return palette().TextInverse }), s.Shadow(cardShadow))
+					ui.Box().Style(s.Width(18), s.Height(18), s.Radius(9),
+						s.Background(func() s.Color { return palette().TextInverse }), s.Shadow(cardShadow), ui.Animate(toggleMotion))
 				})
 			})
 		})
