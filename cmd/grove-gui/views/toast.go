@@ -65,7 +65,7 @@ func ToastOverlay(p theme.Palette, toast *ToastMessage, onDismiss, onOpen func()
 	ui.Overlay(func() {
 		ui.Column().Style(s.Position(s.Absolute), s.Top(p.ToolbarHeight+12), s.Right(16), s.MaxWidth(480),
 			s.Padding(8, 12), s.Gap(6), s.Radius(theme.RadiusLg), s.Background(background),
-			s.BorderWidth(1), s.BorderColor(border), s.Shadow(toastShadow)).Children(func() {
+			s.BorderWidth(1), s.BorderColor(border), s.Shadow(cardShadowFor(p)), toastTransition()).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0)).Children(func() {
 				ui.Box().Style(s.Width(7), s.Height(7), s.Radius(3.5), s.Background(dotColor), s.NoShrink(true))
 				ui.Text(toast.Text).Tooltip(toast.Text).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm),

@@ -210,6 +210,8 @@ func runApp(cfgPath string) error {
 					Hidden: true, StateKey: "grove-main",
 					TitleBarStyle: mygo.TitleBarHiddenInset, TitleBarHeight: int(theme.ToolbarHeight),
 					BackgroundColor: "light-dark(#f2f3f5, #111215)",
+					Vibrancy:        mygo.VibrancySidebar,
+					VibrancyTint:    "light-dark(rgba(242, 243, 245, 0.22), rgba(24, 26, 31, 0.28))",
 					Content: ui.View(func() {
 						views.WorkspaceShortcuts(splits, func() *views.ViewModel {
 							_ = snapshot.Get()

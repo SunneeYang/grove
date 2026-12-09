@@ -37,8 +37,9 @@ func healthModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 			s.Radius(theme.RadiusModal),
 			s.BorderWidth(1),
 			s.BorderColor(func() s.Color { return palette().BorderStrong }),
-			s.Shadow(modalShadow),
+			s.Shadow(func() []s.BoxShadow { return modalShadowFor(palette()) }),
 			s.Overflow(s.Clip),
+			modalPanelTransition(),
 		)
 
 		ui.Column().Style(s.Width(s.Fill), s.MaxHeight(s.Fill), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {

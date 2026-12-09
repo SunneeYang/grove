@@ -36,8 +36,9 @@ func worktreeModal(read func() *ViewModel, palette func() theme.Palette, act Act
 			s.Radius(theme.RadiusModal),
 			s.BorderWidth(1),
 			s.BorderColor(func() s.Color { return palette().BorderStrong }),
-			s.Shadow(modalShadow),
+			s.Shadow(func() []s.BoxShadow { return modalShadowFor(palette()) }),
 			s.Overflow(s.Clip),
+			modalPanelTransition(),
 		)
 
 		if initial.WorktreeModalMode == "remove" {
@@ -306,8 +307,9 @@ func discardConfirmModal(read func() *ViewModel, palette func() theme.Palette, a
 			s.Radius(theme.RadiusModal),
 			s.BorderWidth(1),
 			s.BorderColor(func() s.Color { return palette().BorderStrong }),
-			s.Shadow(modalShadow),
+			s.Shadow(func() []s.BoxShadow { return modalShadowFor(palette()) }),
 			s.Overflow(s.Clip),
+			modalPanelTransition(),
 		)
 
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
