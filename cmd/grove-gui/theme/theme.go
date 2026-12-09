@@ -240,7 +240,7 @@ var lightPalette = withGraphStrokes(Palette{
 	BgToolbar:          style.Hex("#F8F9FA"),
 	ToastBg:            style.Hex("#1C1E22"),
 	ToastText:          style.Hex("#F4F5F7"),
-	Backdrop:           style.RGBA(15, 17, 21, 0.28),
+	Backdrop:           style.RGBA(15, 23, 42, 0.24),
 
 	BorderHairline: style.RGBA(15, 23, 42, 0.075),
 	BorderFocus:    style.RGBA(13, 148, 136, 0.5),
@@ -330,7 +330,7 @@ var darkPalette = withGraphStrokes(Palette{
 	BgToolbar:          style.Hex("#15171B"),
 	ToastBg:            style.Hex("#282B31"),
 	ToastText:          style.Hex("#F2F4F8"),
-	Backdrop:           style.RGBA(0, 0, 0, 0.56),
+	Backdrop:           style.RGBA(4, 6, 10, 0.62),
 
 	BorderHairline: style.RGBA(255, 255, 255, 0.065),
 	BorderFocus:    style.RGBA(20, 184, 166, 0.55),

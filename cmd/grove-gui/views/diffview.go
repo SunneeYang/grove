@@ -569,15 +569,9 @@ func diffDiscardHunkDialog(p theme.Palette, vm ViewModel, current func() *model.
 		ui.Shortcut(0, ui.KeyEnter, confirm)
 		backdrop.Style(s.Background(p.Backdrop), s.Padding(24))
 		panel.Label("Discard Hunk?").Style(
-			s.Width(420),
+			s.Width(436),
 			s.MaxWidth(s.Fill),
-			s.Background(p.BgElevated),
-			s.Radius(theme.RadiusModal),
-			s.BorderWidth(1),
-			s.BorderColor(p.BorderStrong),
-			s.Shadow(modalShadowFor(p)),
-			s.Overflow(s.Clip),
-			modalPanelTransition(),
+			modalPanelChrome(func() theme.Palette { return p }),
 		)
 		h := *target
 		header := strings.TrimSpace(h.Header)
@@ -589,27 +583,23 @@ func diffDiscardHunkDialog(p theme.Palette, vm ViewModel, current func() *model.
 			path = cur.Path
 		}
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			modalHeader(p, "Discard Hunk?", cancel)
-			HairlineH(p)
-			ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(8)).Children(func() {
-				ui.Text("Discard this unstaged hunk from your working tree?").Style(
-					s.FontSize(p.FontBodySm), s.TextColor(p.TextSecondary),
-				)
-				ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(3), s.Radius(theme.RadiusMd),
-					s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline)).Children(func() {
+			dialogHeader(p, "Discard Hunk?", "", toneDanger, vecWarnTriangle, false, cancel)
+			ui.Column().Style(s.Width(s.Fill), s.Padding(2, 20, 18, 20), s.Gap(12)).Children(func() {
+				dialogTargetCard(p, func() {
 					if path != "" {
-						ui.Text(path).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+						ui.Text(path).Tooltip(path).Style(s.Font(theme.FontMono), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
+							s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
 					}
-					ui.Text(header).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+					ui.Text(header).Tooltip(header).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption),
+						s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
 				})
-				ui.Text("This hunk will be reverted to the index and cannot be undone.").Style(
-					s.FontSize(p.FontBodySm), s.TextColor(p.TextSecondary),
-				)
+				dialogNote(p, "Reverts this hunk to the index. This cannot be undone.")
 			})
 			HairlineH(p)
-			ui.Row().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(8), s.Justify(s.End), s.Align(s.Center), s.Background(p.BgPane)).Children(func() {
-				ActionButton(p, "Cancel", BtnSecondary, false, cancel)
-				actionButton(func() theme.Palette { return p }, "Discard Hunk", func() ButtonVariant { return BtnDanger }, blocked, confirm).AutoFocus()
+			ui.Row().Style(s.Width(s.Fill), s.Padding(12, 20), s.Gap(8), s.Justify(s.End), s.Align(s.Center), s.Background(modalFooterBg(p))).Children(func() {
+				modalActionButton(p, "Cancel", BtnSecondary, false, cancel)
+				actionButton(func() theme.Palette { return p }, "Discard Hunk", func() ButtonVariant { return BtnDangerPrimary }, blocked, confirm).
+					Style(s.Height(max(28, p.SearchHeight+4)), s.Padding(0, 13)).AutoFocus()
 			})
 		})
 	})

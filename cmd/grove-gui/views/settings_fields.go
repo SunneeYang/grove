@@ -359,7 +359,7 @@ func settingsApplications(read func() *ViewModel, palette settingsPalette, d *se
 							ui.Text(label).Style(s.FontWeight(s.Medium), s.FontSize(func() float32 { return palette().FontBody }),
 								s.TextColor(func() s.Color { return palette().TextPrimary }))
 							if hint != "" {
-								settingsUnit(palette, hint)
+								settingsCaption(palette, hint).Style(s.FontSize(11))
 							}
 						})
 						if !compact {
@@ -418,8 +418,12 @@ func settingsDiffDisplay(read func() *ViewModel, palette settingsPalette, act Ac
 								return s.Of(s.Justify(s.End), s.Background(p.AccentFill), s.BorderColor(p.AccentFill),
 									s.Hover(s.Background(p.AccentHover), s.BorderColor(p.AccentHover)))
 							}
-							return s.Of(s.Justify(s.Start), s.Background(p.BgControl), s.BorderColor(p.BorderStrong),
-								s.Hover(s.BorderColor(p.Accent.Alpha(.55))))
+							offBg, offBorder := s.Hex("#D5D9E0"), s.RGBA(15, 23, 42, 0.12)
+							if p.Dark {
+								offBg, offBorder = s.Hex("#2B303B"), s.RGBA(255, 255, 255, 0.12)
+							}
+							return s.Of(s.Justify(s.Start), s.Background(offBg), s.BorderColor(offBorder),
+								s.Shadow(insetShadowFor(p)), s.Hover(s.BorderColor(p.Accent.Alpha(.55))))
 						})).Children(func() {
 					ui.Box().Style(s.Width(18), s.Height(18), s.Radius(9),
 						s.Background(func() s.Color { return palette().TextInverse }), s.Shadow(cardShadow), ui.Animate(toggleMotion))
@@ -468,15 +472,25 @@ func settingsInputStyle(palette settingsPalette, mono bool) s.Attr {
 			typography = s.Of(s.Font(theme.FontMono), s.FontSize(p.FontMono), s.FontFeatures("tnum"))
 			height = max(height, p.FontMono+10)
 		}
-		return s.Of(s.Height(height), typography, s.Padding(0, 8),
-			s.TextColor(p.TextPrimary), s.Background(p.BgInput), s.BorderWidth(1), s.BorderColor(p.BorderStrong), s.Radius(6))
+		border := s.RGBA(15, 23, 42, 0.11)
+		if p.Dark {
+			border = s.RGBA(255, 255, 255, 0.09)
+		}
+		return s.Of(s.Height(height), typography, s.Padding(0, 9),
+			s.TextColor(p.TextPrimary), s.Background(p.BgInput), s.BorderWidth(1), s.BorderColor(border),
+			s.Shadow(insetShadowFor(p)), s.Radius(theme.RadiusMd), s.Hover(s.BorderColor(p.BorderStrong)))
 	})
 }
 
 func settingsProtectedRefs(palette settingsPalette) {
-	ui.Column().Style(s.Width(s.Fill), s.Padding(12, 14), s.Gap(8), s.BorderWidth(1), s.Radius(theme.RadiusMd),
-		s.Background(func() s.Color { return palette().BgElevated }),
-		s.BorderColor(func() s.Color { return palette().BorderHairline })).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(12, 14), s.Gap(8), s.BorderWidth(1), s.Radius(8),
+		palette.style(func(p theme.Palette) s.Attr {
+			bg := s.Hex("#F5F7FA")
+			if p.Dark {
+				bg = s.Hex("#16181E")
+			}
+			return s.Of(s.Background(bg), s.BorderColor(p.BorderHairline), s.Shadow(insetShadowFor(p)))
+		})).Children(func() {
 		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
 			ui.Dynamic(func() { StatusDot(palette(), model.HealthOK) })
 			ui.Text("Protected Refs (Hardcoded Safe List)").Style(s.FontWeight(s.Semibold),
@@ -541,9 +555,10 @@ func settingsFooter(read func() *ViewModel, palette settingsPalette, act Actions
 		ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(10, 24, 16, 24), s.Gap(6)).Children(func() {
 			ui.Show(func() bool { return errorText.Get() != "" }, func() { settingsErrorStrip(palette, errorText.Get) })
 			ui.Row().Style(s.Width(s.Fill), s.Padding(10, 14), s.Gap(8), s.Align(s.Center), s.NoShrink(true),
-				s.BorderWidth(1), s.Radius(theme.RadiusLg), s.Shadow(cardShadow),
-				s.BorderColor(func() s.Color { return palette().BorderStrong }),
-				s.Background(func() s.Color { return palette().BgElevated })).Children(func() {
+				s.BorderWidth(1), s.Radius(theme.RadiusLg),
+				palette.style(func(p theme.Palette) s.Attr {
+					return s.Of(s.Shadow(cardShadowFor(p)), s.BorderColor(p.BorderStrong), s.Background(settingsCardBg(p)))
+				})).Children(func() {
 				ui.DynamicOn(busy, func(saving bool) {
 					if saving {
 						ui.Spinner().Style(s.Width(14), s.Height(14))
@@ -617,13 +632,19 @@ func settingsAppChips(palette settingsPalette, apps []string, value *ui.Signal[s
 					items = append(items, name)
 				}
 				value.Set(strings.Join(items, ", "))
-			}).Label(name).AccessSelected(active).Style(s.Padding(0, 11), s.Gap(7), palette.style(func(p theme.Palette) s.Attr {
-				bg, fg, border, weight := p.BgElevated, p.TextSecondary, p.BorderHairline, s.Medium
-				if active() {
-					bg, fg, border, weight = p.AccentSubtle, p.TextPrimary, p.Accent.Alpha(.55), s.Semibold
+			}).Label(name).AccessSelected(active).Style(s.Padding(0, 10), s.Gap(6), s.Radius(theme.RadiusMd), palette.style(func(p theme.Palette) s.Attr {
+				bg, fg, border, weight := s.RGBA(15, 23, 42, 0.04), p.TextSecondary, s.Transparent, s.Medium
+				var shadow []s.BoxShadow
+				if p.Dark {
+					bg = s.RGBA(255, 255, 255, 0.045)
 				}
-				return s.Of(s.Height(settingsControlHeight(p)), s.Background(bg), s.TextColor(fg), s.BorderColor(border), s.FontWeight(weight),
-					s.Hover(s.Background(p.BgHover), s.BorderColor(p.BorderStrong)))
+				if active() {
+					bg, fg, border, weight = p.AccentSubtle, p.TextPrimary, p.Accent.Alpha(.45), s.Semibold
+					shadow = controlShadowFor(p)
+				}
+				return s.Of(s.Height(max(28, settingsControlHeight(p)-2)), s.Background(bg), s.TextColor(fg), s.BorderColor(border),
+					s.Shadow(shadow), s.FontWeight(weight),
+					s.Hover(s.Background(p.BgHover), s.BorderColor(p.BorderHairline)))
 			})).Children(func() {
 				ui.Dynamic(func() {
 					p := palette()
@@ -632,11 +653,9 @@ func settingsAppChips(palette settingsPalette, apps []string, value *ui.Signal[s
 						vecCheck(p.Accent)
 					case multiple:
 						ui.Text("+").Style(s.TextColor(p.TextMuted))
-					default:
-						ui.Box().Style(s.Width(7), s.Height(7), s.Radius(3.5), s.Background(p.TextMuted))
 					}
 				})
-				ui.Text(name).Style(s.SingleLine(true), s.FontSize(func() float32 { return min(palette().FontBodySm, 15) }))
+				ui.Text(name).Style(s.SingleLine(true), s.FontSize(func() float32 { return min(palette().FontBodySm, 14) }))
 			})
 		}
 	})

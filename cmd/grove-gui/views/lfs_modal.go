@@ -28,9 +28,7 @@ func lfsModal(read func() *ViewModel, palette func() theme.Palette, act Actions)
 		backdrop.Style(s.Padding(24), s.Background(func() s.Color { return palette().Backdrop }))
 		panel.Style(s.Width(580), s.MaxWidth(s.Fill),
 			s.MaxHeight(func() s.Length { return s.Px(min(540, max(340, size.Get().Height-48))) }),
-			s.Background(func() s.Color { return palette().BgElevated }), s.Radius(theme.RadiusModal), s.BorderWidth(1),
-			s.BorderColor(func() s.Color { return palette().BorderStrong }),
-			s.Shadow(func() []s.BoxShadow { return modalShadowFor(palette()) }), s.Overflow(s.Clip), modalPanelTransition())
+			modalPanelChrome(palette))
 		ui.Column().Style(s.Width(s.Fill), s.Height(func() s.Length {
 			return s.Px(min(540, max(340, size.Get().Height-48)))
 		}), s.MaxHeight(s.Fill), s.MinHeight(0)).Children(func() {
