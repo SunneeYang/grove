@@ -863,3 +863,81 @@ func TestV24BLongCellAndProtectionCards(t *testing.T) {
 	v24SetPatch(m, p)
 	assertContains(t, ansi.Strip(strings.Join(m.patchLines(68, 12), "\n")), "Invalid workbook")
 }
+
+func TestTUIMovaTableHeadersWidthsStackingAndChangedCols(t *testing.T) {
+	m := v24DiffApp(t, "loot.xlsx")
+	oldLoot := "2_800003_20|2_800004_10"
+	newLoot := "2_300161_500|2_9900411_12000|2_9900412_800"
+	p := model.FileDiff{Kind: model.DiffKindTable, Table: &model.TableDiff{Sheets: []model.TableSheetDiff{{
+		Name: "Loot", HeaderMode: "mova", HeaderNameRow: 2, KeyColumn: "id", Status: "M", Modified: 1,
+		Columns: []model.TableColumn{
+			{Name: "id", HeaderRows: []string{"all", "int", "id", "编号"}},
+			{Name: "qty", HeaderRows: []string{"all", "int", "qty", "数量"}},
+			{Name: "rewards", HeaderRows: []string{"all", "Array(LootConfig)", "rewards", "奖励"}},
+			{Name: "unused", HeaderRows: []string{"server", "int", "unused", "保留"}},
+		},
+		Rows: []model.TableRow{{
+			Key: "1001", OldRow: 5, NewRow: 5, Status: "M",
+			Cells: []model.TableCell{
+				{Old: "1001", New: "1001"},
+				{Old: "1", New: "2", Changed: true},
+				{Old: oldLoot, New: newLoot, Changed: true},
+				{Old: "0", New: "0"},
+			},
+		}},
+	}}}}
+	v24SetPatch(m, p)
+	render := func() string { return ansi.Strip(strings.Join(m.patchLines(100, 18), "\n")) }
+
+	// Content-aware column widths allocate more space to long rewards than short qty.
+	grid := m.stage.tableGrid(100)
+	if len(grid.colW) < 2 || grid.colW[1] <= grid.colW[0] {
+		t.Fatalf("expected rewards column wider than qty: cols=%v colW=%v", grid.cols, grid.colW)
+	}
+
+	// Default view shows Mova H1/H2/H4 header rows + stacked −/+ lines for long modified cell.
+	out := render()
+	assertContains(t, out, "H1", "H2", "H4", "Array(LootConfig)", "rewards", "奖励", "− "+oldLoot, "+ 2_300161_500")
+
+	// Pressing m hides extra header rows and shows compact subtitle in header; pressing m restores them.
+	keys(t, m, "m")
+	out = render()
+	if strings.Contains(out, " H2 ") || strings.Contains(out, " H4 ") {
+		t.Fatalf("m did not collapse multi-row headers:\n%s", out)
+	}
+	assertContains(t, out, "rewards · 奖励")
+	keys(t, m, "m")
+	assertContains(t, render(), "H1", "H2", "H4")
+
+	// Pressing D hides untouched column (unused / 保留) and keeps changed columns.
+	keys(t, m, "D")
+	out = render()
+	if strings.Contains(out, "unused") || strings.Contains(out, "保留") {
+		t.Fatalf("D did not filter unchanged columns:\n%s", out)
+	}
+	assertContains(t, out, "qty", "rewards")
+	keys(t, m, "D")
+	assertContains(t, render(), "unused")
+
+	// Enter opens full cell inspector with all 4 Mova header rows; Y copies Old, y copies New.
+	special(m, tea.KeyRight)
+	keys(t, m, "enter")
+	if m.dialog == nil || m.dialog.kind != "table-cell" {
+		t.Fatal("Enter did not open table-cell inspector")
+	}
+	_, _, lines, _, _ := m.tableDialogContent(m.dialog, 60)
+	dialogText := ansi.Strip(strings.Join(lines, "\n"))
+	assertContains(t, dialogText, "H1: all", "H2: Array(LootConfig)", "H3: rewards", "H4: 奖励", oldLoot, newLoot)
+
+	var clipboard bytes.Buffer
+	m.output = &clipboard
+	keys(t, m, "Y")
+	if want := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(oldLoot)) + "\x07"; clipboard.String() != want {
+		t.Fatalf("Y in table-cell did not copy Old value: got %q, want %q", clipboard.String(), want)
+	}
+	clipboard.Reset()
+	keys(t, m, "y")
+	if want := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(newLoot)) + "\x07"; clipboard.String() != want {
+		t.Fatalf("y in table-cell did not copy New value: got %q, want %q", clipboard.String(), want)
+	}
+}

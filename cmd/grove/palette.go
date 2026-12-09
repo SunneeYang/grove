@@ -174,6 +174,10 @@ func (m *app) diffActions() []paletteAction {
 	case s.showTable():
 		if s.tableSheet() != nil && !s.patch.Table.TooLarge && s.patch.Table.Error == "" {
 			add("Toggle changed-only table rows", "d")
+			add("Toggle changed-only table columns", "D")
+			if tuiTableMaxHeaderRows(s.tableSheet()) > 1 {
+				add("Toggle multi-row table headers", "m")
+			}
 			add("Choose table format", "f")
 			add("Choose table key columns", "K")
 		}
