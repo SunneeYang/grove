@@ -69,7 +69,6 @@ type GroupSection struct {
 type ActionKind string
 
 const (
-	ActionBranchDrop     ActionKind = "branch-drop"
 	ActionReset          ActionKind = "reset"
 	ActionNewBranch      ActionKind = "new-branch"
 	ActionRenameBranch   ActionKind = "rename-branch"
@@ -89,7 +88,7 @@ const (
 type ActionDialog struct {
 	ID                uint64
 	Kind              ActionKind
-	Source, Target    model.BranchInfo
+	Target            model.BranchInfo
 	Commit            model.CommitItem
 	Stash             model.StashItem
 	Tag               model.TagInfo
@@ -103,7 +102,6 @@ type ActionDialog struct {
 type ActionInput struct {
 	Text, SecondaryText string
 	Option, CreateTag   bool
-	DropAction          string
 	ResetMode           model.ResetMode
 	FlowConfig          model.GitFlowConfig
 }
@@ -373,7 +371,9 @@ type Actions struct {
 	FastForwardBranch   func(targetRef string)
 	FastForwardBranchTo func(localBranch, sourceRef string)
 	MergeBranch         func(targetRef string, noFF bool)
+	MergeBranchInto     func(sourceRef, targetBranch string)
 	RebaseBranch        func(ontoRef string)
+	RebaseBranchOnto    func(sourceBranch, ontoRef string)
 	ContinueOperation   func()
 	AbortOperation      func()
 

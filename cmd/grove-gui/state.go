@@ -690,7 +690,9 @@ func (c *Controller) Actions() views.Actions {
 		FastForwardBranch:      c.fastForwardBranch,
 		FastForwardBranchTo:    c.fastForwardBranchTo,
 		MergeBranch:            c.mergeBranch,
+		MergeBranchInto:        c.mergeBranchInto,
 		RebaseBranch:           c.rebaseBranch,
+		RebaseBranchOnto:       c.rebaseBranchOnto,
 		ContinueOperation:      c.continueOperation,
 		AbortOperation:         c.abortOperation,
 

@@ -97,9 +97,6 @@ func (c *Controller) openActionDialogLocked(d views.ActionDialog) bool {
 	if !c.canWriteLocked() || c.vm.OperationState.InProgress {
 		return false
 	}
-	if d.Kind == views.ActionBranchDrop && (d.Source.FullRef == "" || d.Target.FullRef == "" || d.Source.FullRef == d.Target.FullRef) {
-		return false
-	}
 	c.actionDialogID++
 	d.ID = c.actionDialogID
 	c.vm.ActionDialog = &d
@@ -216,7 +213,7 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 				case d.Kind == views.ActionCreateTag && input.Option:
 					c.toastLocked(views.ToastSuccess, "Created and pushed tag.")
 				default:
-					c.toastLocked(views.ToastSuccess, actionSuccess(d.Kind, input.DropAction))
+					c.toastLocked(views.ToastSuccess, actionSuccess(d.Kind))
 				}
 			} else {
 				next := *d
@@ -229,17 +226,8 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 	})
 }
 
-func actionSuccess(kind views.ActionKind, dropAction string) string {
+func actionSuccess(kind views.ActionKind) string {
 	switch kind {
-	case views.ActionBranchDrop:
-		switch dropAction {
-		case "merge":
-			return "Merge complete."
-		case "rebase":
-			return "Rebase complete."
-		default:
-			return "Fast-forward complete."
-		}
 	case views.ActionNewBranch:
 		return "Created branch."
 	case views.ActionRenameBranch:
@@ -311,32 +299,9 @@ func (c *Controller) executeAction(ctx context.Context, repo string, d views.Act
 			return err
 		}
 		return c.services.Load().stash.Drop(ctx, repo, ref)
-	case views.ActionBranchDrop:
-		return c.executeBranchDrop(ctx, repo, d, in)
 	default:
 		return fmt.Errorf("unknown action %q", d.Kind)
 	}
-}
-
-func (c *Controller) executeBranchDrop(ctx context.Context, repo string, d views.ActionDialog, in views.ActionInput) error {
-	var err error
-	switch {
-	case in.DropAction == "merge" && !d.Target.IsRemote:
-		_, err = c.branch.MergeBranchInto(ctx, repo, d.Source.FullRef, d.Target.FullRef, in.Option)
-	case in.DropAction == "rebase" && !d.Source.IsRemote:
-		_, err = c.branch.RebaseBranchOnto(ctx, repo, d.Source.FullRef, d.Target.FullRef)
-	case in.DropAction == "ff" && !d.Target.IsRemote:
-		_, err = c.branch.FastForwardBranchTo(ctx, repo, d.Target.FullRef, d.Source.FullRef)
-		if err != nil {
-			err = fmt.Errorf("Fast-forward failed. If the branches have diverged, use Merge or Rebase. %w", err)
-		}
-	default:
-		return errors.New("This operation requires a local branch.")
-	}
-	if errors.Is(err, branch.ErrDirtyWorkingTree) {
-		return errors.New("Working tree has uncommitted changes. Commit or stash changes before switching branches.")
-	}
-	return err
 }
 
 func (c *Controller) pushBranch(name string) {

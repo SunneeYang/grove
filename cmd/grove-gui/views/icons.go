@@ -118,6 +118,37 @@ func scaledBranchIcon(size float32, color s.Color) ui.Element {
 	})
 }
 
+func vecMerge(color s.Color) ui.Element {
+	return ui.Box().Style(s.Width(13), s.Height(13), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+		p.Transform(ui.Translation(r.X, r.Y), func() {
+			var path ui.Path
+			path.Cap(ui.RoundCap).Join(ui.RoundJoin)
+			path.MoveTo(3.5, 2.5).LineTo(3.5, 10.5)
+			path.MoveTo(9.5, 9.5).CubeTo(9.5, 5.5, 3.5, 6.2, 3.5, 2.5)
+			p.StrokePath(&path, 1.25, color)
+			for _, dot := range []ui.Point{{X: 3.5, Y: 2.5}, {X: 3.5, Y: 10.5}, {X: 9.5, Y: 9.5}} {
+				p.Fill(ui.Rect{X: dot.X - 1.25, Y: dot.Y - 1.25, W: 2.5, H: 2.5}, color, 1.25)
+			}
+		})
+	})
+}
+
+func vecRebase(color s.Color) ui.Element {
+	return ui.Box().Style(s.Width(13), s.Height(13), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+		p.Transform(ui.Translation(r.X, r.Y), func() {
+			var path ui.Path
+			path.Cap(ui.RoundCap).Join(ui.RoundJoin)
+			path.MoveTo(3.5, 2.5).LineTo(3.5, 10.5)
+			path.MoveTo(9.5, 9.5).CubeTo(10.5, 6.5, 9.2, 3.8, 6.2, 2.8)
+			path.MoveTo(7.8, 1.8).LineTo(5.9, 2.7).LineTo(7.0, 4.4)
+			p.StrokePath(&path, 1.25, color)
+			for _, dot := range []ui.Point{{X: 3.5, Y: 2.5}, {X: 3.5, Y: 6.5}, {X: 3.5, Y: 10.5}, {X: 9.5, Y: 9.5}} {
+				p.Fill(ui.Rect{X: dot.X - 1.15, Y: dot.Y - 1.15, W: 2.3, H: 2.3}, color, 1.15)
+			}
+		})
+	})
+}
+
 var (
 	heroPine      = ui.MustParsePath("M15 3 L5 32 H25 Z")
 	companionPine = ui.MustParsePath("M35 12 L27 32 H43 Z")
