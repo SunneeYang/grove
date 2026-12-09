@@ -1,7 +1,7 @@
 # Grove — Visual Design System & UI/UX Architecture
 
 > **Single Source of Truth for Visual Craft (`cmd/grove-gui` + `cmd/grove`)**
-> Grounded in `DESIGN.md`. Sections 1–12 capture the foundational MyGo/Fork design evolution (V1–V10); **Sections 13–14 are the authoritative current spec for Grove 2.0 macOS GUI (V15–V25)**, covering the shipped Variant D Twin-Pine icon, Grove 2.0 *"Quiet Precision"* palette, Fork-style responsive unified top bar & aligned pane sub-headers, Fork-style Local Changes, V20–V21 feedback & destructive guards, V22–V23 rich/semantic DiffView, and the redesigned `980×700` Settings & First-Launch Onboarding sheets. For the matching **Grove 2.0 TUI (V24)** terminal realization of this exact visual system (TrueColor/ANSI-256/`NO_COLOR`, composited dimmed modals, Command Palette, mouse, and terminal rich/semantic diff), see [`DESIGN_TUI.md`](DESIGN_TUI.md) §8.
+> Grounded in `DESIGN.md`. Sections 1–12 capture the foundational MyGo/Fork design evolution (V1–V10); **Sections 13–14 are the authoritative current spec for Grove 2.0 macOS GUI (V15–V26)**, covering the shipped Variant D Twin-Pine icon, Grove 2.0 *"Quiet Precision"* palette, macOS sidebar vibrancy & GPU motion, Fork-style responsive unified top bar & aligned pane sub-headers, global `⌘K` Command Palette, collapsible branch folders, Fork-style Local Changes, V20–V21 feedback & destructive guards, V22–V26 rich/semantic Diff Workbench, and the redesigned `980×700` Settings & First-Launch Onboarding sheets. For the matching **Grove 2.0 TUI (V24+)** terminal realization of this exact visual system (TrueColor/ANSI-256/`NO_COLOR`, composited dimmed modals, Command Palette, mouse, and terminal rich/semantic/Mova table diff), see [`DESIGN_TUI.md`](DESIGN_TUI.md) §8.
 
 ---
 
@@ -1970,9 +1970,9 @@ Mounted below `HairlineH(p)` at the bottom of the right pane whenever the active
 
 ---
 
-## 14. Grove 2.0 "Quiet Precision", Responsive Top Bar, Rich/Semantic Diff & Settings (V18–V25 Authoritative Spec)
+## 14. Grove 2.0 "Quiet Precision", Responsive Top Bar, Rich/Semantic Diff & Settings (V18–V26 Authoritative Spec)
 
-Sections 14.1–14.6 supersede conflicting earlier V1–V9 layout/color details and match the shipped codebase 1:1.
+Sections 14.1–14.7 supersede conflicting earlier V1–V9 layout/color details and match the shipped codebase 1:1.
 
 ### 14.1 Grove 2.0 Palette, Fork-Style Responsive Unified Top Bar & Vector Chrome (V19, V21, V25)
 - **60/30/10 Neutral Restraint + Single Jade-Teal Accent (`cmd/grove-gui/theme/theme.go`)**:
@@ -2016,6 +2016,17 @@ Sections 14.1–14.6 supersede conflicting earlier V1–V9 layout/color details 
 ### 14.6 Redesigned `980×700` Settings & First-Launch Onboarding (V22.5)
 - **Settings Sheet (`views/settings_modal.go`, `settings_appearance.go`, `settings_fields.go`)**: Responsive `980×700` (`888×536` at `960×600`), `220px`/`196px` grouped rail (`PREFERENCES` / `REFERENCE`) with live `Filter settings…` search, `64px` editorial header, clipped 50/50 `System` + `Light` + `Dark` Theme Preview Cards, 2-column Typography scale-track cards + live 3-line Diff Preview, Installed Apps selector pills, native `Choose Folder…` (`mygo.Dialog.Open`) root directory cards, tactile `Ignore Whitespace` toggle switch, 2-column Shortcuts cards, and a floating contextual save bar switching between `Save Changes` and `Save & Rescan`.
 - **First-Launch Workspace Onboarding (`views/onboarding_modal.go`)**: Triggered on startup when `config.toml` is absent or `roots` is empty; defers initial scan until at least one folder is chosen via native macOS `NSOpenPanel` (`Choose Folder…`) or manual path entry, then saves `config.toml` and starts scanning.
+
+### 14.7 Native macOS Craft, Global Command Palette & Diff Workbench Elevations (V26 / v0.2.0)
+- **Sidebar Vibrancy, GPU Motion & Vector Icons (`main.go`, `views/motion.go`, `views/icons.go`)**: Enables native `mygo.VibrancySidebar` with calibrated Light/Dark `VibrancyTint` passing through only the left Workspace sidebar while keeping Repo Explorer and Main Stage opaque. Adds restrained GPU transition primitives (`controlTransition`, `hoverRevealTransition`, `miniActionTransition`, `modalPanelTransition`, `toastTransition`) and Light/Dark adaptive shadows (`modalShadowFor`, `cardShadowFor`), plus vector icons (`vecTreeView`, `vecWarnTriangle`, `vecPlus`, `vecMinus`, `vecArrowUp`, `vecArrowDown`, `vecGrip`) replacing Unicode fallbacks in `ConflictBanner` and row chrome.
+- **Active Pane Focus Hierarchy (`views/root.go`, `sidebar.go`, `changes.go`, `history_graph.go`)**: Inactive panes step selection fills down to `BgSelectedInactive` while only the focused pane displays the `2px` accent rail (preserving distinct Compare endpoint badges); short redundant tooltips switch to `TooltipTruncated` with `110ms` hover-reveal transitions on row actions, worktree remove buttons, and group drag grips.
+- **Unified Toolbar Chrome & Interactive Status Capsule (`views/toolbar.go`, `views/changes.go`)**: Unifies the Pull action and Pull-strategy chevron inside a clipped rounded split frame (`ToolbarHeight - 8`) that disables during in-progress operations; converts the idle center Status Capsule into a clickable trigger for the Command Palette (with trailing shortcut badge when `width >= 1160` and `UISize <= 14`, keeping `toolbarHealthAlert` as a sibling). Adds a compact branch + staged-count strip, `>72`-character danger warning, Amend message auto-fill, and a joined `Commit options` split popover (`Commit` / `Amend Commit` / `Commit & Push`) plus a `140ms` animated Settings Ignore Whitespace toggle.
+- **Global `⌘K` Command Palette (`views/command_palette.go`)**: Mounts `mygo/ui/command.Palette` for fuzzy search across repositories, linked worktrees, branches (jump + checkout), workspace commands, and appearance themes; customizable via `CmdCommandPalette` in `[shortcuts]`, guarded so background workspace shortcuts do not fire while open.
+- **Branch Folders, Worktree Context Menu & Modal Safety (`views/branch_helpers.go`, `sidebar.go`, `changes.go`, `modals.go`)**: Groups slash-delimited branches into collapsible directory folders; adds a worktree right-click context menu (including `Copy Worktree Path` and `Remove Worktree` on prunable rows while keeping left-click inert), a batch Changes action bar, and list `⌘A`/`⌘C` shortcuts. Delete confirmation modals route `AutoFocus()` onto the force checkbox for dirty/unmerged targets so `Enter` cannot confirm accidentally.
+- **Diff Workbench Upgrades (`views/diffview.go`, `diff_table.go`, `diff_image.go`, `internal/core/diff/operations.go`)**:
+  - **Per-Hunk `Discard Hunk`**: Shared `buildHunkPatch` in `internal/core/diff` wired to a confirmation dialog for unstaged tracked hunks.
+  - **Selectable Code & In-Diff `FindBar`**: Wraps virtualized diff rows in a `Selectable` scope with unselectable gutters, signs, hunk headers, and gap rows so `⌘C` copies clean code; mounts `ui.FindBar` (`⌥⌘F` / Find in diff) with match jumping and row highlights.
+  - **Unified Headers, Image Zoom & Scrubbing Minimap**: Standardizes Table/LFS/Image/Semantic headers without row jumps, adds `Esc`/`⌘C` to the table cell inspector, promotes Mova scope-first `HeaderNameRow` (omitting `VirtualColumns()` for `<=64` visible columns to keep exact Frame-1 row heights), adds per-side image captions and **Fit / 100%** zoom, and upgrades the overview minimap with a live viewport thumb and pointer drag scrubbing.
 
 
 

@@ -95,7 +95,7 @@ Traditional single-repo Git GUIs were built around manual tab-switching, constan
 
 ### 1. Multi-Repo Fleet & First-Class Worktrees
 - **Grouped Workspace Tree** — Discovers repositories recursively, groups by top-level folder, supports drag-to-reorder groups, and filters by `All`, `Dirty`, `WT`, or `Health`.
-- **Worktree Lifecycle** — Expands linked worktrees directly under each repo with merged/prunable badges, a 16-slot warm switch cache, custom path templates, and safe removal that blocks dirty worktrees unless explicitly forced.
+- **Worktree Lifecycle** — Expands linked worktrees directly under each repo with merged/prunable badges, a right-click context menu (including Copy Path & Remove for prunable entries), a 16-slot warm switch cache, custom path templates, and safe removal that blocks dirty worktrees unless explicitly forced.
 - **Cancellable Fleet Sync** — Workspace-wide `Fetch All` (`⌥⇧⌘F`) and `Pull All FF` (`⌥⇧⌘L`) with live titlebar progress, one-click `Stop`, and a `BatchReportModal` to jump straight to failed or skipped repos.
 
 ### 2. Pure-Go Rich & Semantic Diff Engine (Zero External Dependencies)
@@ -106,13 +106,14 @@ Every diff runs asynchronously off the UI thread with `ctx` cancellation; large 
 | **Full-Document Tree-sitter Highlighting** | 18 MIT-licensed `gotreesitter` grammars (`go`, `ts`, `tsx`, `js`, `c_sharp`, `lua`, `python`, `rust`, `c`, `cpp`, `json`, `yaml`, `toml`, `html`, `css`, `proto`, `sql`, `bash`) with automatic Chroma fallback and intra-line word diff (`AddedWordBg` / `RemovedWordBg`). |
 | **AST Structural & Moved-Block Diff** | Detects `Formatting only` and `Comments only` changes (`Fmt` / `Cmt` filters), enriches hunk scope headers, and detects moved top-level functions/classes (pure move or modified during move) with inline **Compare with original** previews. |
 | **JSON / YAML / TOML Semantic Diff** | Toggle `Text \| Semantic` to ignore key order and formatting noise and inspect canonical key-path deltas (`ui.font_size: 12 → 15`). |
-| **Native Metal Image Diff** | Off-thread decoding for `.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.svg` with checkerboard alpha backdrop, **Side-by-Side**, **Onion Skin** opacity slider, and pure-Go **Pixel Diff** heatmap. |
-| **Pure-Go XLSX / CSV / Mova Table Diff** | Zero-dependency `.xlsx` / `.csv` / `.tsv` engine with zip-bomb caps, automatic **Standard / Mova 4-row / Vertical / Headerless** detection, auto & composite primary keys, moved-row tracking, sheet switcher, `Changed Only`, `Table \| Raw Text`, and interactive `Format` / `Key` pickers. |
-| **Reading Ergonomics** | `Unified \| Side-by-Side` (`⌘D`), `Ignore Whitespace` (`-w`), `↑/↓` hunk navigation, `+20` / `Expand all` unchanged-region expanders, and a `10px` right-edge red/green/teal overview minimap rail. |
+| **Native Metal Image Diff** | Off-thread decoding for `.png`, `.jpg`, `.webp`, `.gif`, `.bmp`, `.svg` with checkerboard alpha backdrop, per-side captions, **Fit / 100%** zoom, **Side-by-Side**, **Onion Skin** opacity slider, and pure-Go **Pixel Diff** heatmap. |
+| **Pure-Go XLSX / CSV / Mova Table Diff** | Zero-dependency `.xlsx` / `.csv` / `.tsv` engine with zip-bomb caps, automatic **Standard / Mova 4-row** (scope-first field-name promotion) **/ Vertical / Headerless** detection, auto & composite primary keys, moved-row tracking, sheet switcher, adaptive column widths with stacked overflow cells, `Changed Only` rows/columns, `Table \| Raw Text`, cell inspector (`Esc`/`⌘C` in GUI; `y`/`Y` copy new/old in TUI), and interactive `Format` / `Key` pickers. |
+| **Reading Ergonomics** | `Unified \| Side-by-Side` (`⌘D`), in-diff `FindBar` (`⌥⌘F`), selectable/copyable code (`⌘C`), `Ignore Whitespace` (`-w`), `↑/↓` hunk navigation, `+20` / `Expand all` unchanged-region expanders, unified headers across Table/LFS/Image/Semantic views, and a `10px` right-edge overview minimap with live viewport thumb & pointer drag scrubbing. |
 
 ### 3. Fork-Style Git Workflow & Safety Guardrails
-- **All Commits & Compare `A ↔ B`** — Scoped to `--branches --remotes --tags HEAD` (hiding internal agent refs), 8-color commit graph, SHA/message search (`⌘F`), double-click checkout (`Stash & Switch` / `Jump to Worktree`), drag-to-merge/rebase, and `⇧` / `⌘`-click range comparison.
-- **Local Changes** — Full-height `Unstaged` / `Staged` vertical split, folder-level `Stage` / `Unstage` / confirmed `Discard` (with safe `os.Root` empty-directory pruning), hunk staging, and contextual `⌫ / Del` confirmed deletion across files, branches, tags, stashes, and linked worktrees.
+- **Global Command Palette (`⌘K`) & Native macOS Chrome** — Fuzzy search across repos, linked worktrees, branches (jump + checkout), workspace commands, and themes; calibrated macOS sidebar vibrancy pass-through, restrained GPU hover/modal/toast transitions, active-pane focus hierarchy, unified Pull/Commit split buttons, and an interactive center Status Capsule.
+- **All Commits, Branch Folders & Compare `A ↔ B`** — Scoped to `--branches --remotes --tags HEAD` (hiding internal agent refs), collapsible slash-delimited branch tree folders, 8-color commit graph, SHA/message search (`⌘F`), double-click checkout (`Stash & Switch` / `Jump to Worktree`), drag-to-merge/rebase, and `⇧` / `⌘`-click range comparison.
+- **Local Changes** — Full-height `Unstaged` / `Staged` vertical split with batch changes bar, folder-level `Stage` / `Unstage` / confirmed `Discard` (with safe `os.Root` empty-directory pruning), per-hunk `Stage Hunk` & confirmed `Discard Hunk`, amend message auto-fill (`>72`-char warning), list multi-select (`⌘A`/`⌘C`), and contextual `⌫ / Del` confirmed deletion across files, branches, tags, stashes, and linked worktrees.
 - **Git Flow, Git LFS & Health Maintenance** — Pure-Go Git Flow (`Feature` / `Release` / `Hotfix`), LFS status, pointer cards, locks, and repo health maintenance (`.git`/LFS size, prunable worktrees, allowlisted agent-ref cleanup with hardcoded protection for `refs/heads/*`, `refs/remotes/*`, `refs/tags/*`, `refs/stash`, `refs/orca/*`, and `refs/archive/*`).
 - **Fork 2.72-Aligned & Live-Customizable Shortcuts** — Familiar Fork defaults (`⌘1`/`⌘2` with second-press focus/HEAD jump, `⌘0`, `⌘S`, `⇧⌘L`/`⇧⌘P`/`⇧⌘H`, `⌘↩`/`⇧⌘↩`), click-to-record rebinding and unbinding in **Settings → Keyboard Shortcuts** (`⌘/`), conflict refusal, live sync across menus/tray/tooltips/global hotkey, and diff-only `[shortcuts]` overrides in `config.toml`.
 
@@ -190,10 +191,11 @@ All in-app commands and the global hotkey can be rebound or cleared to unbound i
 
 | Default Shortcut | Action |
 | :--- | :--- |
+| `⌘K` | Global Command Palette (repos, worktrees, branches, commands, themes) |
 | `⌘1` / `⌘2` | Local Changes *(2nd press focuses commit subject)* / All Commits *(2nd press jumps to HEAD)* |
 | `⌘0` | Show HEAD |
-| `⌘P` / `⌘B` / `⌘F` | Search repositories / filter branches & tags / search commits or SHA |
-| `⌘D` / `Esc` | Toggle Side-by-Side diff / close modal, popover, or Compare |
+| `⌘P` / `⌘B` / `⌘F` / `⌥⌘F` | Search repositories / filter branches & tags / search commits or SHA / find in diff (`FindBar`) |
+| `⌘D` / `⌘A` / `⌘C` / `Esc` | Toggle Side-by-Side diff / Select all in list / Copy code or selection / close modal, popover, or Compare |
 | `⌘R` / `⇧⌘R` | Refresh active repository / Refresh all repositories |
 | `⇧⌘F` / `⇧⌘L` / `⇧⌘P` | Fetch / Pull *(default Rebase)* / Push |
 | `⌥⇧⌘F` / `⌥⇧⌘L` | Fetch All / Pull All *(Fast-Forward Only)* |
@@ -236,7 +238,7 @@ All in-app commands and the global hotkey can be rebound or cleared to unbound i
 | `v` / `X` / `g` / `C` / `t` / `T` | Commits | Compare `A ↔ B` / swap compare / Reset / Cherry-pick / Revert / Create tag (`Space` checkout, `Enter` files) |
 | `a` / `c` / `A` / `d` / `D` / `s` / `` ` `` | Changes | Toggle stage all (`u` unstage all) / Commit / Amend / Discard file·folder / Discard all / Stash (`S` file) / Tree·flat |
 | `w` / `f` / `I` / `m` / `t` / `V` | Diff | Ignore Whitespace / Hide Formatting (`Fmt`) / Ignore Comments (`Cmt`) / Moved Blocks / Semantic or Raw / Split Diff |
-| `e` / `+` / `-` / `←` / `→` | Diff & Table | Expand gap `+20` / expand all / collapse gaps / horizontal pan (`^` reset; `d`/`f`/`K` table controls, `v` image heatmap) |
+| `e` / `+` / `-` / `←` / `→` | Diff & Table | Expand gap `+20` / expand all / collapse gaps / horizontal pan (`^` reset; table `d`/`D` changed rows·cols, `m` multi-row headers, `f`/`K` format·key, `y`/`Y` copy new·old; `v` image heatmap) |
 | `f` / `p` / `P` / `R` / `Ctrl+R` | Repo | Fetch (`F` global) / Pull strategy picker / Push / Refresh repo / Rescan workspaces |
 | `o` / `E` / `G` / `L` / `H` | Tools | Dynamic `Open In` picker / `lazygit` / Git Flow / Git LFS / Health (`C`/`A` conflict continue/abort) |
 

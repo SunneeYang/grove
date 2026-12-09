@@ -1,6 +1,6 @@
 # Grove — 多仓库 Git 控制面需求与架构设计文档
 
-> **文档用途**：面向 AI Coding Agents（如 Orca 多 Agent 编排）与人类开发者的单一真相源（Single Source of Truth）。本版本已同步至 **Grove 2.0（V24）** 实际交付状态，覆盖 macOS 原生 GUI（V18–V23）与同品质标准终端驾驶舱 TUI/CLI（V24），所有模块边界、Go 接口契约、纯 Go 富媒体/语义 Diff 架构、性能基线与安全护栏均与当前代码严格一致。
+> **文档用途**：面向 AI Coding Agents（如 Orca 多 Agent 编排）与人类开发者的单一真相源（Single Source of Truth）。本版本已同步至 **Grove v0.2.0** 实际交付状态，覆盖 macOS 原生 GUI（V18–V26）与同品质标准终端驾驶舱 TUI/CLI（V24+），所有模块边界、Go 接口契约、纯 Go 富媒体/语义 Diff 架构、性能基线与安全护栏均与当前代码严格一致。
 
 ## 1. 背景、定位与范围边界
 
@@ -112,7 +112,7 @@ grove/
 │       ├── workspace/                  # 多仓发现、分组排序、并发扫描、批量 fetch/pull、kqueue 监听、macOS 应用发现与外部打开
 │       ├── worktree/                   # Worktree 列表、合并探测、新建与安全清理
 │       ├── branch/                     # 分支/标签 CRUD、上游同步、快进、Merge/Rebase/Cherry-pick/Revert、冲突续行/中止
-│       ├── diff/                       # 文本/词级/AST 结构/JSON-YAML-TOML 语义/图片/XLSX-CSV-Mova 表格 Diff、目录级 Stage/Discard、Commit/Push/MR
+│       ├── diff/                       # 文本/词级/AST 结构/JSON-YAML-TOML 语义/图片/XLSX-CSV-Mova 表格 Diff（含 HeaderNameRow 提升）、目录与 Hunk 级 Stage/Discard、Commit/Push/MR
 │       ├── history/                    # 分页提交图（过滤隐藏 refs）、SHA 搜索、提交文件与区间对比
 │       ├── stash/                      # Stash 列表、预览 Diff、Apply/Pop/Drop/Create
 │       ├── gitflow/                    # 纯 Go Git Flow 配置与 Feature/Release/Hotfix 生命周期
@@ -124,7 +124,7 @@ grove/
     │   ├── state.go, *_state.go        # Controller 状态树、异步两阶段 Diff、热缓存、设置持久化与错误格式化
     │   ├── worktree_cache.go           # 16 槽仓库/Worktree 切换热缓存
     │   ├── theme/theme.go              # Grove 2.0 Quiet Precision Light/Dark 调色板与动态字号缩放
-    │   └── views/                      # 3 栏工作台、Fork 式 Changes、富媒体/语义 Diff、980×700 设置页、首次启动引导、全矢量图标
+    │   └── views/                      # 3 栏工作台、侧边栏 Vibrancy/GPU 动画、⌘K 命令面板、Fork 式 Changes、富媒体/语义 Diff 工作台、980×700 设置页、首次启动引导、全矢量图标
     └── grove/
         ├── main.go, cli.go             # Bubble Tea TUI 入口（全量鼠标 + kqueue 监听 + 实时 Appearance）+ CLI 子命令
         ├── app.go, stage.go, views.go  # 3 档响应式 Quiet Precision 驾驶舱状态机、Fork 风格 Local Changes 与视图
@@ -191,13 +191,13 @@ hidden_repos = []
 - **WorkspaceService**：`ScanAll`、`RefreshRepo`、`BatchFetch`、`BatchPullFF`、`OpenExternal`、`OpenExternalApp`、`DiscoverInstalledApps`、`Watcher`
 - **WorktreeService**：`List`、`Create`、`SafeRemove`
 - **BranchService**：`List`、`Create`、`Delete`、`Checkout`、`FastForwardBranchTo`、`Pull`、`Merge`、`Rebase`、`ContinueOperation`、`AbortOperation`、`ListTags`、`CreateTag`、`DeleteTag`、`PushTag`、`PushAllTags`
-- **DiffService**：`ListChanges`、`GetFileDiff`、`GetBranchDiff`、`GetBranchFileDiff`、`GetRangeDiff`、`GetRangeFileDiff`、`StageFiles`、`UnstageFiles`、`StageHunk`、`DiscardFiles`（含空未跟踪目录 `os.Root` + `AT_REMOVEDIR` 安全清理）、`Commit`、`Push`、`BuildMRURL`
+- **DiffService**：`ListChanges`、`GetFileDiff`、`GetBranchDiff`、`GetBranchFileDiff`、`GetRangeDiff`、`GetRangeFileDiff`、`StageFiles`、`UnstageFiles`、`StageHunk`、`DiscardHunk`、`DiscardFiles`（含空未跟踪目录 `os.Root` + `AT_REMOVEDIR` 安全清理）、`Commit`、`Push`、`BuildMRURL`
 - **HistoryService**：`ListCommits`、`GetCommitFiles`、`GetCommitFileDiff`
 - **StashService**：`List`、`Create`、`GetFiles`、`GetFileDiff`、`Apply`、`Pop`、`Drop`
 - **GitFlowService / LFSService / HealthService**：Git Flow 全生命周期、Git LFS 指针/锁/清理、健康体检与保养
 
 ## 7. 双端展示层概要
-- **GUI（`cmd/grove-gui`，详参见 `DESIGN_VISUAL.md` §14）**：Grove 2.0 *"Quiet Precision"* 3 栏布局（`Workspace Tree` × `Repo Navigator` × `Main Stage`）、Fork 式全宽响应式顶栏（随 `UISize 10–18px` 缩放，含中央状态胶囊与齐平三栏副顶栏）、Fork 式 `Local Changes`、富媒体与语义 Diff 画布、`980×700` 响应式设置页与首次启动目录引导。
+- **GUI（`cmd/grove-gui`，详参见 `DESIGN_VISUAL.md` §14）**：Grove 2.0 *"Quiet Precision"* 3 栏布局（`Workspace Tree` × `Repo Navigator` × `Main Stage`）、macOS 侧边栏原生 Vibrancy 与克制 GPU 动画、Fork 式全宽响应式顶栏（统一 Pull/Commit 分裂按钮、可交互中央状态胶囊与齐平三栏副顶栏）、全局 `⌘K` Command Palette、斜杠分支折叠目录树、Fork 式 `Local Changes`（批量操作栏、Amend 自动回填、Hunk 级 Stage/Discard）、富媒体与语义 Diff 工作台（`⌥⌘F` FindBar、`⌘C` 代码选区复制、minimap 拖拽）、`980×700` 响应式设置页与首次启动目录引导。
 - **TUI + CLI（`cmd/grove`，详参见 `DESIGN_TUI.md` §8）**：与 GUI 对齐的 Grove 2.0 *"Quiet Precision"* 3 档响应式终端驾驶舱（Wide ≥132 / Medium 96–131 / Narrow <96），涵盖安全暗化遮罩弹窗、`Ctrl+K`/`:` 命令面板、全量鼠标点击/滚轮、`,` 5 页设置与首次引导、动态 `o` Open In、Fork 风格目录级暂存/放弃、`kqueue` 实时刷新，以及全套纯 Go 词级/AST/语义/表格/半块图片 Diff + 1 列 Minimap，同时保留 `status / dirty / fetch / health / clean` 脚本友好 CLI。
 
 ## 8. 安全护栏与测试策略

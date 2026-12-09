@@ -95,7 +95,7 @@
 
 ### 1. 多仓总览与 Worktree 一等公民
 - **分组工作区树** — 递归发现仓库并按一级目录分组，支持拖拽分组标题重排并自动持久化，支持 `All / Dirty / WT / Health` 即时筛选。
-- **Worktree 全生命周期** — 树形展开所有关联 Worktree 与 `Merged / Prunable` 徽章；内置 16 槽热缓存极速切换；安全删除默认拦截未提交改动并禁止误删主工作树。
+- **Worktree 全生命周期** — 树形展开所有关联 Worktree 与 `Merged / Prunable` 徽章，支持右键菜单（含失效 Worktree 复制路径与移除）；内置 16 槽热缓存极速切换；安全删除默认拦截未提交改动并禁止误删主工作树。
 - **可取消批量同步** — 全局 `Fetch All`（`⌥⇧⌘F`）与 `Pull All FF`（`⌥⇧⌘L`），配备标题栏实时进度条、随时 `Stop` 取消与可点击跳转失败/跳过仓库的批量报告弹窗。
 
 ### 2. 全内置纯 Go 富媒体与语义 Diff 引擎（零外部依赖）
@@ -106,13 +106,14 @@
 | **全文 Tree-sitter 高亮 + 词级 Diff** | 内嵌 18 种 MIT 许可 `gotreesitter` 语法（`go / ts / tsx / js / c_sharp / lua / python / rust / c / cpp / json / yaml / toml / html / css / proto / sql / bash`），冷门扩展名无缝回退 Chroma；配对增删行自动叠加行内词级高亮。 |
 | **AST 结构分析与移动块原位对照** | 自动识别 `Formatting only` 与 `Comments only`（支持 `Fmt / Cmt` 一键过滤）、补全 Hunk 所属函数/类作用域头，并检测顶层函数/类移动（纯移动或移动中修改），支持内联 **Compare with original** 原行号对照。 |
 | **JSON / YAML / TOML 键路径语义 Diff** | 支持 `Text \| Semantic` 切换，忽略键序与缩进噪声，直出规范化路径差异（如 `ui.font_size: 12 → 15`）。 |
-| **Metal 原生图片 Diff** | 后台解码 `.png / .jpg / .webp / .gif / .bmp / .svg`，带棋盘格透明底，支持 **Side-by-Side 并排**、**Onion Skin 叠层滑块** 与纯 Go **Pixel Diff 像素差热图**。 |
-| **纯 Go XLSX / CSV / Mova 表格 Diff** | 标准库零重依赖解析 `.xlsx / .csv / .tsv`（含防 Zip Bomb 限额），自动识别 **Standard / Mova 四行表头 / Vertical 竖表 / Headerless 无表头**，支持自动主键与组合主键、移动行标记、Sheet 切换、`Changed Only`、`Table \| Raw Text` 以及顶栏 `Format / Key` 手动切换。 |
-| **阅读增强** | `Unified \| Side-by-Side`（`⌘D`）、`Ignore Whitespace`（`-w`）、`↑/↓` 变更块跳转、未变区域 `+20 / Expand all` 展开，以及右侧 `10px` 红/绿/青变更概览条（点击直达）。 |
+| **Metal 原生图片 Diff** | 后台解码 `.png / .jpg / .webp / .gif / .bmp / .svg`，带棋盘格透明底、双侧图注、**Fit / 100%** 缩放，支持 **Side-by-Side 并排**、**Onion Skin 叠层滑块** 与纯 Go **Pixel Diff 像素差热图**。 |
+| **纯 Go XLSX / CSV / Mova 表格 Diff** | 标准库零重依赖解析 `.xlsx / .csv / .tsv`（含防 Zip Bomb 限额），自动识别 **Standard / Mova 四行表头**（字段名行自动提升为主表头）**/ Vertical 竖表 / Headerless 无表头**，支持自动主键与组合主键、移动行标记、Sheet 切换、内容自适应列宽与溢出单元格堆叠对照、`Changed Only` 变更行/列过滤、`Table \| Raw Text`、单元格详情检查器（GUI `Esc`/`⌘C`、TUI `y`/`Y` 复制新旧值）与顶栏 `Format / Key` 手动切换。 |
+| **阅读增强** | `Unified \| Side-by-Side`（`⌘D`）、Diff 内 `FindBar` 查找（`⌥⌘F`）、纯代码选区复制（`⌘C`）、`Ignore Whitespace`（`-w`）、`↑/↓` 变更块跳转、未变区域 `+20 / Expand all` 展开、Table/LFS/Image/Semantic 统一顶栏，以及右侧 `10px` 概览条（实时视口滑块 + 拖拽定位）。 |
 
 ### 3. Fork 级 Git 工作流与安全护栏
-- **All Commits 与 `A ↔ B` 对比** — 限定 `--branches --remotes --tags HEAD`（过滤隐藏 agent refs）、8 色提交图、SHA/消息搜索（`⌘F`）、双击检出（自动提示 `Stash & Switch` 或 `Jump to Worktree`）、分支拖拽合并/变基，以及 `⇧` / `⌘` 点击区间对比。
-- **Local Changes** — 左全高 `Unstaged / Staged` 上下分栏、目录级 Stage / Unstage / 确认 Discard（含 `os.Root` 安全清理空未跟踪目录）、Hunk 暂存，以及带焦距/弹窗守卫的全局 `⌫ / Del` 确认删除快捷键。
+- **全局命令面板（`⌘K`）与 macOS 原生质感** — 模糊搜索仓库、关联 Worktree、分支（跳转 + 检出）、工作区命令与主题切换；支持 macOS 左侧栏原生毛玻璃（Vibrancy）透传、克制 GPU 过渡动画、活跃窗格焦点层级、统一 Pull/Commit 分裂按钮与可交互中央状态胶囊。
+- **All Commits、分支折叠树与 `A ↔ B` 对比** — 限定 `--branches --remotes --tags HEAD`（过滤隐藏 agent refs）、斜杠分支自动归组为可折叠目录树、8 色提交图、SHA/消息搜索（`⌘F`）、双击检出（自动提示 `Stash & Switch` 或 `Jump to Worktree`）、分支拖拽合并/变基，以及 `⇧` / `⌘` 点击区间对比。
+- **Local Changes** — 左全高 `Unstaged / Staged` 上下分栏与批量变更操作栏、目录级 Stage / Unstage / 确认 Discard（含 `os.Root` 安全清理空未跟踪目录）、Hunk 级 `Stage Hunk` 与带确认框的 `Discard Hunk`、Amend 自动回填提交说明（`>72` 字符预警）、列表多选（`⌘A`/`⌘C`），以及带焦点/弹窗守卫的全局 `⌫ / Del` 确认删除快捷键。
 - **Git Flow、Git LFS 与健康保养** — 纯 Go Git Flow、`git-lfs` 状态/指针卡/锁/清理、仓库体积与大仓提速体检；硬编码永不误删 `refs/heads/*`、`refs/remotes/*`、`refs/tags/*`、`refs/stash`、`refs/orca/*`、`refs/archive/*`。
 - **对齐 Fork 2.72 且可实时自定义的快捷键** — 默认键位对齐 Fork 2.72（`⌘1`/`⌘2` 切换及二次按聚焦/跳 HEAD、`⌘0`、`⌘S`、`⇧⌘L`/`⇧⌘P`/`⇧⌘H`、`⌘↩`/`⇧⌘↩`）；支持在 **设置 → Keyboard Shortcuts**（`⌘/`）点击录制改绑或清空、冲突拒绝提示，并即时同步窗口、顶部菜单栏、托盘菜单、全局热键与 Tooltip，以差量 `[shortcuts]` 写入 `config.toml`。
 
@@ -190,10 +191,11 @@ flowchart LR
 
 | 默认快捷键 | 功能 |
 | :--- | :--- |
+| `⌘K` | 全局命令面板（仓库、Worktree、分支、命令、主题模糊搜索） |
 | `⌘1` / `⌘2` | 切换 Local Changes*（再按聚焦提交框）* / All Commits*（再按跳到 HEAD）* |
 | `⌘0` | 跳到 HEAD |
-| `⌘P` / `⌘B` / `⌘F` | 搜索仓库 / 过滤分支与标签 / 搜索提交消息或 SHA |
-| `⌘D` / `Esc` | 切换并排 Diff / 关闭弹窗、浮层或 Compare 模式 |
+| `⌘P` / `⌘B` / `⌘F` / `⌥⌘F` | 搜索仓库 / 过滤分支与标签 / 搜索提交消息或 SHA / Diff 内查找（`FindBar`） |
+| `⌘D` / `⌘A` / `⌘C` / `Esc` | 切换并排 Diff / 列表全选 / 复制代码或选区 / 关闭弹窗、浮层或 Compare 模式 |
 | `⌘R` / `⇧⌘R` | 刷新当前仓库 / 刷新全部仓库 |
 | `⇧⌘F` / `⇧⌘L` / `⇧⌘P` | Fetch / Pull*（默认 Rebase）* / Push |
 | `⌥⇧⌘F` / `⌥⇧⌘L` | 全局 Fetch All / 全局 Pull All*（仅 Fast-Forward）* |
@@ -236,7 +238,7 @@ flowchart LR
 | `v` / `X` / `g` / `C` / `t` / `T` | Commits | 标记对比 `A ↔ B` / 互换对比 / Reset / Cherry-pick / Revert / 打 Tag（`Space` Checkout，`Enter` 看文件） |
 | `a` / `c` / `A` / `d` / `D` / `s` / `` ` `` | Local Changes | 切换全选暂存（`u` 全部取消）/ Commit / Amend / 丢弃文件·目录 / 全部丢弃 / Stash（`S` 单文件）/ 树·平铺 |
 | `w` / `f` / `I` / `m` / `t` / `V` | Diff | 忽略空白 / 隐藏格式块（`Fmt`）/ 忽略注释块（`Cmt`）/ 移动块抽屉 / 语义或纯文本 / 并排 Diff |
-| `e` / `+` / `-` / `←` / `→` | Diff 与表格 | 展开上下文 `+20` / 全部展开 / 折叠 / 横向平移（`^` 复位；表格 `d`/`f`/`K`，图片热图 `v`） |
+| `e` / `+` / `-` / `←` / `→` | Diff 与表格 | 展开上下文 `+20` / 全部展开 / 折叠 / 横向平移（`^` 复位；表格 `d`/`D` 变更行·列、`m` 多行表头、`f`/`K` 格式·主键、`y`/`Y` 复制新·旧值；图片热图 `v`） |
 | `f` / `p` / `P` / `R` / `Ctrl+R` | 当前仓库 | Fetch（全局 `F`）/ Pull 策略选择 / Push / 刷新当前仓 / 全量重扫 |
 | `o` / `E` / `G` / `L` / `H` | 工具 | 动态 `Open In` 选择器 / `lazygit` / Git Flow / Git LFS / 健康体检（冲突中 `C` 继续 / `A` 中止） |
 
