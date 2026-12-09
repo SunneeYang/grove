@@ -15,164 +15,232 @@ import (
 // HealthModal renders the centered repository health inspection and one-click
 // maintenance dialog when vm.HealthModalOpen is true.
 func HealthModal(p theme.Palette, vm ViewModel, act Actions) {
+	healthModal(func() *ViewModel { return &vm }, func() theme.Palette { return p }, act)
+}
+
+func healthModal(read func() *ViewModel, palette func() theme.Palette, act Actions) {
 	windowSize := ui.Current().Size()
 	open := ui.NewSignal(true)
-	ui.Watch(func() bool { return open.Get() }, func(v, prev bool) {
+	ui.Watch(open.Get, func(v, prev bool) {
 		if prev && !v {
 			safeCall(act.CloseHealthModal)
 		}
 	})
 
-	repoName := ""
-	status := model.HealthOK
-	if vm.SelectedRepo != nil {
-		repoName = vm.SelectedRepo.Name
-		status = vm.SelectedRepo.HealthStatus
-	}
-	if vm.HealthReport != nil {
-		if vm.HealthReport.RepoName != "" {
-			repoName = vm.HealthReport.RepoName
-		}
-		status = vm.HealthReport.Status
-	}
-
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
-		backdrop.Style(s.Background(p.Backdrop), s.Padding(24))
+		backdrop.Style(s.Background(func() s.Color { return palette().Backdrop }), s.Padding(24))
 		panel.Style(
 			s.Width(560),
 			s.MaxWidth(s.Fill),
 			s.MaxHeight(func() s.Length { return s.Px(min(680, max(360, windowSize.Get().Height-48))) }),
-			s.Background(p.BgElevated),
+			s.Background(func() s.Color { return palette().BgElevated }),
 			s.Radius(theme.RadiusModal),
 			s.BorderWidth(1),
-			s.BorderColor(p.BorderStrong),
-			s.Shadow(modalShadow),
+			s.BorderColor(func() s.Color { return palette().BorderStrong }),
+			s.Shadow(func() []s.BoxShadow { return modalShadowFor(palette()) }),
 			s.Overflow(s.Clip),
+			modalPanelTransition(),
 		)
 
 		ui.Column().Style(s.Width(s.Fill), s.MaxHeight(s.Fill), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
 			// Modal Header.
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Padding(14, 16),
-				s.Gap(8),
-				s.Align(s.Center),
-				s.NoShrink(true),
-			).Children(func() {
-				StatusDot(p, status)
-				title := "Repository Health"
-				if repoName != "" {
-					title = "Repository Health — " + repoName
+			type headerKey struct {
+				p        theme.Palette
+				repoName string
+				status   model.HealthStatus
+			}
+			ui.DynamicOn(func() headerKey {
+				vm := read()
+				repoName := ""
+				status := model.HealthOK
+				if vm.SelectedRepo != nil {
+					repoName = vm.SelectedRepo.Name
+					status = vm.SelectedRepo.HealthStatus
 				}
-				ui.Text(title).Style(
-					s.Grow(1),
-					s.MinWidth(0),
-					s.FontSize(p.FontModalTitle),
-					s.FontWeight(s.Semibold),
-					s.TextColor(p.TextPrimary),
-					s.SingleLine(true),
-					s.Ellipsis("…"),
-				)
-				MiniAction(p, "", "Close health modal", false, act.CloseHealthModal, vecClose)
+				if vm.HealthReport != nil {
+					if vm.HealthReport.RepoName != "" {
+						repoName = vm.HealthReport.RepoName
+					}
+					status = vm.HealthReport.Status
+				}
+				return headerKey{p: palette(), repoName: repoName, status: status}
+			}, func(k headerKey) {
+				p := k.p
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(14, 16),
+					s.Gap(8),
+					s.Align(s.Center),
+					s.NoShrink(true),
+				).Children(func() {
+					StatusDot(p, k.status)
+					title := "Repository Health"
+					if k.repoName != "" {
+						title = "Repository Health — " + k.repoName
+					}
+					ui.Text(title).Style(
+						s.Grow(1),
+						s.MinWidth(0),
+						s.FontSize(p.FontModalTitle),
+						s.FontWeight(s.Semibold),
+						s.TextColor(p.TextPrimary),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
+					)
+					MiniAction(p, "", "Close health modal", false, act.CloseHealthModal, vecClose)
+				})
+				HairlineH(p)
 			})
-			HairlineH(p)
 
-			// Scrollable body.
+			// Scrollable body kept mounted across state updates to preserve scroll position.
 			ui.ScrollView().Style(
 				s.Width(s.Fill),
 				s.Grow(1),
 				s.MinHeight(0),
-				s.Padding(14, 16),
-				s.Gap(12),
 			).Children(func() {
-				if vm.HealthLoading || vm.HealthReport == nil {
-					ui.Row().Style(s.Width(s.Fill), s.Padding(24, 0), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
-						ui.Spinner().Style(s.TextColor(p.Accent))
-						ui.Text("Inspecting repository health…").Style(
-							s.FontSize(p.FontBodySm),
-							s.TextColor(p.TextMuted),
-						)
-					})
-					return
-				}
+				ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(12)).Children(func() {
+					ui.DynamicOn(func() bool {
+						vm := read()
+						return vm.HealthLoading || vm.HealthReport == nil
+					}, func(loading bool) {
+						if loading {
+							ui.DynamicOn(palette, func(p theme.Palette) {
+								ui.Row().Style(s.Width(s.Fill), s.Padding(24, 0), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+									ui.Spinner().Style(s.TextColor(p.Accent))
+									ui.Text("Inspecting repository health…").Style(
+										s.FontSize(p.FontBodySm),
+										s.TextColor(p.TextMuted),
+									)
+								})
+							})
+							return
+						}
 
-				r := vm.HealthReport
-				healthMetricsGrid(p, r)
+						type reportKey struct {
+							p      theme.Palette
+							report *model.HealthReport
+						}
+						ui.DynamicOn(func() reportKey {
+							return reportKey{p: palette(), report: read().HealthReport}
+						}, func(k reportKey) {
+							if k.report == nil {
+								return
+							}
+							p, r := k.p, k.report
+							healthMetricsGrid(p, r)
 
-				if len(r.MissingPerfConfig) > 0 {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-						ui.Text("MISSING PERFORMANCE CONFIG").Style(
-							s.FontSize(p.FontCaption),
-							s.FontWeight(s.Semibold),
-							s.LetterSpacing(0.6),
-							s.TextColor(p.TextMuted),
-						)
-						ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
-							for _, key := range r.MissingPerfConfig {
-								Badge(p, key, p.HealthWarn, p.HealthWarn.Alpha(0.14))
+							if len(r.MissingPerfConfig) > 0 {
+								ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+									ui.Text("MISSING PERFORMANCE CONFIG").Style(
+										s.FontSize(p.FontCaption),
+										s.FontWeight(s.Semibold),
+										s.LetterSpacing(0.6),
+										s.TextColor(p.TextMuted),
+									)
+									ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+										for _, key := range r.MissingPerfConfig {
+											Badge(p, key, p.HealthWarn, p.HealthWarn.Alpha(0.14))
+										}
+									})
+								})
+							}
+
+							// Protected refs hardcoded safety callout.
+							ui.Column().Style(
+								s.Width(s.Fill),
+								s.Padding(8, 10),
+								s.Gap(3),
+								s.Radius(theme.RadiusMd),
+								s.Background(p.BgPane),
+								s.BorderWidth(1),
+								s.BorderColor(p.BorderHairline),
+							).Children(func() {
+								ui.Text("Protected Refs (Hardcoded Safe List)").Style(
+									s.FontSize(p.FontCaption),
+									s.FontWeight(s.Semibold),
+									s.TextColor(p.TextPrimary),
+								)
+								ui.Text("Never touched: refs/heads/*, refs/remotes/*, refs/tags/*, refs/stash, refs/orca/*, refs/archive/*").Style(
+									s.Font(theme.FontMono),
+									s.FontSize(p.FontCaption),
+									s.TextColor(p.TextSecondary),
+								)
+							})
+						})
+
+						// Maintenance options checklist.
+						type optsKey struct {
+							p    theme.Palette
+							opts model.MaintenanceOptions
+						}
+						ui.DynamicOn(func() optsKey {
+							return optsKey{p: palette(), opts: read().MaintenanceOpts}
+						}, func(k optsKey) {
+							healthMaintenanceForm(k.p, k.opts, act)
+						})
+
+						// Maintenance execution results summary.
+						type resultKey struct {
+							p   theme.Palette
+							res *model.MaintenanceResult
+						}
+						ui.DynamicOn(func() resultKey {
+							return resultKey{p: palette(), res: read().MaintenanceResult}
+						}, func(k resultKey) {
+							if k.res != nil {
+								healthMaintenanceResults(k.p, k.res)
 							}
 						})
 					})
-				}
-
-				// Protected refs hardcoded safety callout.
-				ui.Column().Style(
-					s.Width(s.Fill),
-					s.Padding(8, 10),
-					s.Gap(3),
-					s.Radius(theme.RadiusMd),
-					s.Background(p.BgPane),
-					s.BorderWidth(1),
-					s.BorderColor(p.BorderHairline),
-				).Children(func() {
-					ui.Text("Protected Refs (Hardcoded Safe List)").Style(
-						s.FontSize(p.FontCaption),
-						s.FontWeight(s.Semibold),
-						s.TextColor(p.TextPrimary),
-					)
-					ui.Text("Never touched: refs/heads/*, refs/remotes/*, refs/tags/*, refs/stash, refs/orca/*, refs/archive/*").Style(
-						s.Font(theme.FontMono),
-						s.FontSize(p.FontCaption),
-						s.TextColor(p.TextSecondary),
-					)
 				})
-
-				// Maintenance options checklist.
-				healthMaintenanceForm(p, vm.MaintenanceOpts, act)
-
-				// Maintenance execution results summary.
-				if vm.MaintenanceResult != nil {
-					healthMaintenanceResults(p, vm.MaintenanceResult)
-				}
 			})
 
-			HairlineH(p)
-
 			// Modal Footer.
-			runLabel := "Run Maintenance"
-			if vm.MaintenanceOpts.DryRun {
-				runLabel = "Preview Maintenance"
+			type footerKey struct {
+				p       theme.Palette
+				dryRun  bool
+				running bool
+				loading bool
+				hasRep  bool
 			}
-			if vm.MaintenanceRunning {
-				runLabel = "Running…"
-			}
-			runDisabled := vm.MaintenanceRunning || vm.HealthLoading || vm.HealthReport == nil
-
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Padding(12, 16),
-				s.Gap(8),
-				s.Align(s.Center),
-				s.Background(p.BgPane),
-				s.NoShrink(true),
-			).Children(func() {
-				if vm.MaintenanceRunning {
-					ui.Spinner().Style(s.FontSize(p.FontCaption), s.TextColor(p.Accent))
-					ui.Text("Running maintenance…").Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
+			ui.DynamicOn(func() footerKey {
+				vm := read()
+				return footerKey{
+					p:       palette(),
+					dryRun:  vm.MaintenanceOpts.DryRun,
+					running: vm.MaintenanceRunning,
+					loading: vm.HealthLoading,
+					hasRep:  vm.HealthReport != nil,
 				}
-				ui.Spacer()
-				ActionButton(p, "Close", BtnSecondary, false, act.CloseHealthModal)
-				ActionButton(p, runLabel, BtnPrimary, runDisabled, act.RunMaintenance)
+			}, func(k footerKey) {
+				p := k.p
+				HairlineH(p)
+
+				runLabel := "Run Maintenance"
+				if k.dryRun {
+					runLabel = "Preview Maintenance"
+				}
+				if k.running {
+					runLabel = "Running…"
+				}
+				runDisabled := k.running || k.loading || !k.hasRep
+
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(12, 16),
+					s.Gap(8),
+					s.Align(s.Center),
+					s.Background(p.BgPane),
+					s.NoShrink(true),
+				).Children(func() {
+					if k.running {
+						ui.Spinner().Style(s.FontSize(p.FontCaption), s.TextColor(p.Accent))
+						ui.Text("Running maintenance…").Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
+					}
+					ui.Spacer()
+					ActionButton(p, "Close", BtnSecondary, false, act.CloseHealthModal)
+					ActionButton(p, runLabel, BtnPrimary, runDisabled, act.RunMaintenance)
+				})
 			})
 		})
 	})

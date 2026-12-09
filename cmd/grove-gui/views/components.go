@@ -172,6 +172,7 @@ func FilterChip(p theme.Palette, label string, active bool, count int, onClick f
 			s.Cursor(s.CursorPointer),
 			s.Hover(s.Background(hoverBg)),
 			s.Pressed(s.Background(p.BgPressed)),
+			controlTransition(),
 		)
 	if onClick != nil {
 		btn = btn.OnClick(onClick)
@@ -314,7 +315,7 @@ func actionButton(palette func() theme.Palette, label string, variant func() But
 func styledActionButton(palette func() theme.Palette, variant func() ButtonVariant, disabled func() bool, onClick func()) ui.Element {
 	btn := ui.ButtonBase().Disabled(disabled).Style(
 		s.Padding(0, 8), s.Align(s.Center), s.Justify(s.Center), s.Radius(theme.RadiusMd),
-		s.BorderWidth(1), s.NoShrink(true),
+		s.BorderWidth(1), s.NoShrink(true), controlTransition(),
 		s.Dynamic(func() s.Attr {
 			p := palette()
 			bg, hoverBg, pressedBg, border := s.Transparent, p.BgHover, p.BgPressed, s.Transparent
@@ -373,6 +374,7 @@ func HunkActionPill(p theme.Palette, label string, danger bool, onClick func()) 
 			s.TextColor(fg),
 			s.Hover(s.Background(hoverBg), s.TextColor(hoverFg)),
 			s.Pressed(s.Background(p.BgPressed)),
+			controlTransition(),
 		)
 	if onClick != nil {
 		btn = btn.OnClick(onClick)
@@ -431,7 +433,7 @@ func DiffLineView(p theme.Palette, line model.DiffLine, showGutter bool) ui.Elem
 				s.NoShrink(true),
 			)
 
-			ui.Text(sign).Style(
+			ui.Text(sign).Unselectable().Style(
 				s.Width(16),
 				s.TextAlign(s.Center),
 				s.Font(theme.FontMono),
@@ -468,7 +470,7 @@ func gutterNum(p theme.Palette, n int) {
 	if n > 0 {
 		txt = strconv.Itoa(n)
 	}
-	ui.Text(txt).Style(
+	ui.Text(txt).Unselectable().Style(
 		s.Width(p.GutterColWidth),
 		s.Padding(0, 4),
 		s.TextAlign(s.End),
@@ -593,7 +595,7 @@ func segmentedControl(palette func() theme.Palette, labels []string, active func
 			selected := func() bool { return active() == i }
 			btn := ui.ButtonBase().AccessSelected(selected).Style(
 				s.Padding(0, 8), s.Align(s.Center), s.Justify(s.Center), s.Radius(theme.RadiusMd), s.BorderWidth(1),
-				s.Cursor(s.CursorPointer), s.Dynamic(func() s.Attr {
+				s.Cursor(s.CursorPointer), controlTransition(), s.Dynamic(func() s.Attr {
 					p := palette()
 					bg, border, hover := s.Transparent, s.Transparent, p.BgHover
 					if selected() {
@@ -641,10 +643,17 @@ func MiniAction(p theme.Palette, label, tooltip string, danger bool, onClick fun
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.Radius(theme.RadiusSm),
+			s.TextColor(fg),
 			s.Cursor(s.CursorPointer),
 			s.NoShrink(true),
 			s.Hover(s.Background(hoverBg)),
 			s.Pressed(s.Background(pressedBg)),
+			s.Disabled(
+				s.TextColor(p.TextMuted),
+				s.Cursor(s.CursorDefault),
+				s.Background(s.Transparent),
+			),
+			miniActionTransition(),
 		)
 	if tooltip != "" {
 		btn = btn.Tooltip(tooltip).Label(tooltip)
@@ -661,7 +670,6 @@ func MiniAction(p theme.Palette, label, tooltip string, danger bool, onClick fun
 			s.Font(theme.FontMono),
 			s.FontSize(p.FontCaption),
 			s.FontWeight(s.Semibold),
-			s.TextColor(fg),
 			s.SingleLine(true),
 		)
 	})

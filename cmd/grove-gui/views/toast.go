@@ -55,24 +55,27 @@ func ToastOverlay(p theme.Palette, toast *ToastMessage, onDismiss, onOpen func()
 	background, foreground, border := p.ToastBg, p.ToastText, p.BorderStrong
 	if card {
 		background, foreground = p.BgElevated, p.TextPrimary
-		if !toast.BatchReport {
-			dotColor = p.Danger
+		if toast.Kind == ToastError {
+			border = p.Danger.Alpha(0.35)
 		}
 	} else if !p.Dark {
 		border = s.RGBA(255, 255, 255, 0.14)
 	}
 	ctx := ui.Current()
 	ui.Overlay(func() {
-		ui.Column().Style(s.Position(s.Absolute), s.Right(16), s.Bottom(16), s.MaxWidth(480),
+		ui.Column().Style(s.Position(s.Absolute), s.Top(p.ToolbarHeight+12), s.Right(16), s.MaxWidth(480),
 			s.Padding(8, 12), s.Gap(6), s.Radius(theme.RadiusLg), s.Background(background),
-			s.BorderWidth(1), s.BorderColor(border), s.Shadow(toastShadow)).Children(func() {
+			s.BorderWidth(1), s.BorderColor(border), s.Shadow(cardShadowFor(p)), toastTransition()).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0)).Children(func() {
 				ui.Box().Style(s.Width(7), s.Height(7), s.Radius(3.5), s.Background(dotColor), s.NoShrink(true))
 				ui.Text(toast.Text).Tooltip(toast.Text).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm),
 					s.FontWeight(s.Medium), s.TextColor(foreground), s.SingleLine(true), s.Ellipsis("…"))
-				toolbarButton(p, "", vecClose, foreground, false, onDismiss).
+				dismiss := toolbarButton(p, "", vecClose, foreground, false, onDismiss).
 					Style(s.Width(22), s.Height(22), s.Padding(0), s.Radius(theme.RadiusSm)).
 					Label("Dismiss").Tooltip("Dismiss notification")
+				if !card && !p.Dark {
+					dismiss.Style(s.Hover(s.Background(s.RGBA(255, 255, 255, 0.14))), s.Pressed(s.Background(s.RGBA(255, 255, 255, 0.22))))
+				}
 			})
 			if preview := strings.SplitN(strings.TrimSpace(toast.Detail), "\n", 2)[0]; preview != "" {
 				ui.Text(preview).Style(s.Margin(0, 0, 0, 15), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta),

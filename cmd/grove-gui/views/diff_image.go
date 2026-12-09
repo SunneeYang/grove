@@ -13,8 +13,29 @@ import (
 
 func imageDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Actions) {
 	img := diff.Image
-	diffHeader(p, diff, nil)
-	ui.Row().Style(s.Width(s.Fill), s.Padding(4, 8), s.Gap(4), s.Wrap(true), s.NoShrink(true)).Children(func() {
+	mode, zoom100 := ui.NewSignal(0), ui.NewSignal(false)
+	canDecode := !img.TooLarge && img.Error == ""
+	ready := ui.NewSignal[*decodedImageDiff](nil)
+	var decoded *ui.Async[*decodedImageDiff]
+	if canDecode {
+		decoded = ui.NewAsync(nil, func(ctx context.Context, _ struct{}) (*decodedImageDiff, error) {
+			return decodeImageDiff(ctx, img)
+		})
+		ui.Watch(decoded.Get, func(images, _ *decodedImageDiff) { ready.Set(images) })
+	}
+	var controls func()
+	if canDecode {
+		controls = func() {
+			ui.DynamicOn(ready.Get, func(images *decodedImageDiff) {
+				if images == nil {
+					return
+				}
+				imageModeSwitcher(p, mode, images)
+			})
+		}
+	}
+	diffHeader(p, diff, controls, act)
+	ui.Row().Style(s.Width(s.Fill), s.Padding(4, 8), s.Gap(4), s.Wrap(true), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 		dim := func(side *model.ImageSide) string {
 			if side == nil || side.Width == 0 || side.Height == 0 {
 				return "—"
@@ -41,6 +62,14 @@ func imageDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Acti
 		if img.TotalPixels > 0 {
 			Badge(p, fmt.Sprintf("%.2f%% changed", img.ChangedPercent), p.Accent, p.AccentSubtle)
 		}
+		if canDecode {
+			compact := p
+			compact.FontCaption = min(p.FontCaption, 11)
+			ui.Row().Style(s.Gap(1), s.NoShrink(true), s.Padding(1), s.Radius(theme.RadiusSm), s.Background(p.BgControl)).Children(func() {
+				semanticPill(compact, "Fit", "Fit image to viewport", func() bool { return !zoom100.Get() }, func() { zoom100.Set(false) })
+				semanticPill(compact, "100%", "Actual pixel size", zoom100.Get, func() { zoom100.Set(true) })
+			})
+		}
 	})
 	if img.TooLarge {
 		structuredDiffProtection(p, vm, diff.Path, "Image exceeds 16 MiB", "", act)
@@ -51,9 +80,6 @@ func imageDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Acti
 		return
 	}
 
-	decoded := ui.NewAsync(nil, func(ctx context.Context, _ struct{}) (*decodedImageDiff, error) {
-		return decodeImageDiff(ctx, img)
-	})
 	ui.Loading(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
 			ui.Spinner().Style(s.TextColor(p.Accent))
@@ -61,8 +87,42 @@ func imageDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Acti
 		})
 	}, func() {
 		ui.DynamicOn(decoded.Get, func(images *decodedImageDiff) {
-			imageDiffModes(p, img, images)
+			imageDiffModes(p, img, images, mode, zoom100)
 		})
+	})
+}
+
+func imageModeSwitcher(p theme.Palette, mode *ui.Signal[int], images *decodedImageDiff) {
+	labels := []string{"Side-by-Side", "Onion Skin", "Pixel Diff"}
+	available := func(i int) bool {
+		return i == 0 || i == 1 && images.before != nil && images.after != nil || i == 2 && images.pixels != nil
+	}
+	fontSize := min(p.FontCaption, 10)
+	ui.Row().Style(s.Padding(1), s.Gap(1), s.Align(s.Center), s.NoShrink(true), s.Radius(theme.RadiusMd+1),
+		s.BorderWidth(1), s.Background(p.BgInput), s.BorderColor(p.BorderHairline)).Children(func() {
+		for i, label := range labels {
+			selected := func() bool { return mode.Get() == i }
+			ui.ButtonBase().AccessSelected(selected).Disabled(func() bool { return !available(i) }).
+				OnClick(func() { mode.Set(i) }).
+				Style(s.Padding(0, 4), s.Align(s.Center), s.Justify(s.Center), s.Radius(theme.RadiusMd-1),
+					s.BorderWidth(1), s.NoShrink(true), s.Cursor(s.CursorPointer), controlTransition(),
+					s.Dynamic(func() s.Attr {
+						bg, border, hover := s.Transparent, s.Transparent, p.BgHover
+						if selected() {
+							bg, border, hover = p.BgElevated, p.BorderStrong, p.BgElevated
+						}
+						return s.Of(s.Height(max(18, p.SearchHeight-6)), s.Background(bg), s.BorderColor(border), s.Hover(s.Background(hover)))
+					})).
+				Children(func() {
+					ui.Text(label).Style(s.SingleLine(true), s.Dynamic(func() s.Attr {
+						fg, weight := p.TextSecondary, s.Medium
+						if selected() {
+							fg, weight = p.TextPrimary, s.Semibold
+						}
+						return s.Of(s.FontSize(fontSize), s.TextColor(fg), s.FontWeight(weight))
+					}))
+				})
+		}
 	})
 }
 
@@ -90,16 +150,18 @@ func decodeImageDiff(ctx context.Context, img *model.ImageDiff) (*decodedImageDi
 	return images, ctx.Err()
 }
 
-func imageDiffModes(p theme.Palette, img *model.ImageDiff, images *decodedImageDiff) {
+func imageDiffModes(p theme.Palette, img *model.ImageDiff, images *decodedImageDiff, mode *ui.Signal[int], zoom100 *ui.Signal[bool]) {
 	before, after, pixels := images.before, images.after, images.pixels
 	beforeLabel, afterLabel := images.beforeLabel, images.afterLabel
-	mode, opacity := ui.NewSignal(0), ui.NewSignal(0.5)
-	ui.Row().Style(s.Width(s.Fill), s.Padding(0, 8, 4, 8), s.NoShrink(true)).Children(func() {
-		controls := p
-		controls.FontCaption = min(controls.FontCaption, 14)
-		segmentedControl(func() theme.Palette { return controls }, []string{"Side-by-Side", "Onion Skin", "Pixel Diff"}, mode.Get, false, mode.Set,
-			func(i int) bool { return i == 0 || i == 1 && before != nil && after != nil || i == 2 && pixels != nil })
-	})
+	opacity := ui.NewSignal(0.5)
+
+	maxW, maxH := 0, 0
+	for _, side := range []*model.ImageSide{img.Old, img.New} {
+		if side != nil {
+			maxW = max(maxW, side.Width)
+			maxH = max(maxH, side.Height)
+		}
+	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(6, 8, 8, 8)).Children(func() {
 		ui.DynamicOn(mode.Get, func(value int) {
@@ -111,23 +173,52 @@ func imageDiffModes(p theme.Palette, img *model.ImageDiff, images *decodedImageD
 					ui.Text(func() string { return fmt.Sprintf("After %.0f%%", 100*opacity.Get()) }).
 						Style(s.NoShrink(true), s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.Added))
 				})
-				imageCheckerboard(p).Children(func() {
-					overlay := s.Of(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(s.Fill), s.Height(s.Fill))
-					ui.Image(func() ui.ImageSource { return before }).Label("Before image").Style(overlay, s.Opacity(func() float32 { return float32(1 - opacity.Get()) }))
-					ui.Image(func() ui.ImageSource { return after }).Label("After image").Style(overlay, s.Opacity(func() float32 { return float32(opacity.Get()) }))
+				ui.DynamicOn(zoom100.Get, func(actual bool) {
+					imageCheckerboard(p).Children(func() {
+						overlay := s.Of(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(s.Fill), s.Height(s.Fill))
+						if actual && maxW > 0 && maxH > 0 {
+							ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.Scroll), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+								ui.Box().Style(s.Width(float32(maxW)), s.Height(float32(maxH)), s.NoShrink(true)).Children(func() {
+									ui.Image(func() ui.ImageSource { return before }).Label("Before image").Style(overlay, s.Opacity(func() float32 { return float32(1 - opacity.Get()) }))
+									ui.Image(func() ui.ImageSource { return after }).Label("After image").Style(overlay, s.Opacity(func() float32 { return float32(opacity.Get()) }))
+								})
+							})
+							return
+						}
+						ui.Image(func() ui.ImageSource { return before }).Label("Before image").Style(overlay, s.Opacity(func() float32 { return float32(1 - opacity.Get()) }))
+						ui.Image(func() ui.ImageSource { return after }).Label("After image").Style(overlay, s.Opacity(func() float32 { return float32(opacity.Get()) }))
+					})
 				})
 			case 2:
 				ui.Text(fmt.Sprintf("%d of %d pixels changed", img.ChangedPixels, img.TotalPixels)).
 					Style(s.NoShrink(true), s.MarginBottom(4), s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
-				imageCheckerboard(p).Children(func() { fillDiffImage(pixels, "Pixel difference image") })
+				ui.DynamicOn(zoom100.Get, func(actual bool) {
+					imageCheckerboard(p).Children(func() { renderDiffImage(pixels, "Pixel difference image", maxW, maxH, actual) })
+				})
 			default:
 				ui.Row().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
-					imageComparisonCard(p, "Before", before, beforeLabel, p.Removed, p.RemovedBg)
-					imageComparisonCard(p, "After", after, afterLabel, p.Added, p.AddedBg)
+					imageComparisonCard(p, "Before", img.Old, before, beforeLabel, zoom100, p.Removed, p.RemovedBg)
+					imageComparisonCard(p, "After", img.New, after, afterLabel, zoom100, p.Added, p.AddedBg)
 				})
 			}
 		})
 	})
+}
+
+func imageSideCaption(side *model.ImageSide) string {
+	if side == nil {
+		return ""
+	}
+	if side.Width > 0 && side.Height > 0 {
+		if side.ByteSize > 0 {
+			return fmt.Sprintf("%d×%d · %s", side.Width, side.Height, FormatBytes(side.ByteSize))
+		}
+		return fmt.Sprintf("%d×%d", side.Width, side.Height)
+	}
+	if side.ByteSize > 0 {
+		return FormatBytes(side.ByteSize)
+	}
+	return ""
 }
 
 func imagePreview(side *model.ImageSide) (ui.ImageSource, string) {
@@ -156,17 +247,40 @@ func imagePreview(side *model.ImageSide) (ui.ImageSource, string) {
 	return src, ""
 }
 
-func imageComparisonCard(p theme.Palette, title string, src ui.ImageSource, fallback string, fg, bg s.Color) {
+func imageComparisonCard(p theme.Palette, title string, side *model.ImageSide, src ui.ImageSource, fallback string, zoom100 *ui.Signal[bool], fg, bg s.Color) {
 	ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(s.Fill), s.Gap(4), s.MinHeight(0)).Children(func() {
-		ui.Row().Style(s.NoShrink(true)).Children(func() { Badge(p, title, fg, bg) })
-		imageCheckerboard(p).Children(func() {
-			if src != nil {
-				fillDiffImage(src, title+" image")
-			} else {
-				ui.Text(fallback).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
+		ui.Row().Style(s.NoShrink(true), s.Align(s.Center), s.Gap(6), s.MinWidth(0)).Children(func() {
+			Badge(p, title, fg, bg)
+			if caption := imageSideCaption(side); caption != "" {
+				ui.Text(caption).Tooltip(caption).Style(s.MinWidth(0), s.Font(theme.FontMono),
+					s.FontSize(min(p.FontCaption, 11)), s.FontFeatures("tnum"), s.TextColor(p.TextMuted),
+					s.SingleLine(true), s.Ellipsis("…"))
 			}
 		})
+		ui.DynamicOn(zoom100.Get, func(actual bool) {
+			imageCheckerboard(p).Children(func() {
+				if src != nil {
+					w, h := 0, 0
+					if side != nil {
+						w, h = side.Width, side.Height
+					}
+					renderDiffImage(src, title+" image", w, h, actual)
+				} else {
+					ui.Text(fallback).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
+				}
+			})
+		})
 	})
+}
+
+func renderDiffImage(src ui.ImageSource, label string, w, h int, actual bool) {
+	if actual && w > 0 && h > 0 {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.Scroll), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+			ui.Image(func() ui.ImageSource { return src }).Label(label).Style(s.Width(float32(w)), s.Height(float32(h)), s.NoShrink(true))
+		})
+		return
+	}
+	fillDiffImage(src, label)
 }
 
 func fillDiffImage(src ui.ImageSource, label string) {

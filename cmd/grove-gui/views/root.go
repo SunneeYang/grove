@@ -2,6 +2,7 @@ package views
 
 import (
 	"maps"
+	"strings"
 
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/config"
@@ -9,6 +10,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/command"
 )
 
 type SplitState struct {
@@ -23,6 +25,7 @@ type SplitState struct {
 	settingsOpen                               *ui.Signal[bool]
 	settingsTab                                *ui.Signal[SettingsTab]
 	saveSettings                               func()
+	commandPalette                             *command.State
 	workspaceScroll, refsScroll, historyScroll listScroll
 	refQuery                                   *ui.Signal[string]
 	refSections                                *ui.Signal[map[string]bool]
@@ -51,6 +54,7 @@ func NewSplitStateFor(cfg config.UIConfig) *SplitState {
 		focusTarget:      ui.NewSignal(searchFocus{}),
 		settingsOpen:     ui.NewSignal(false),
 		settingsTab:      ui.NewSignal(SettingsAppearance),
+		commandPalette:   newCommandPaletteState(),
 		refQuery:         ui.NewSignal(""),
 		refSections:      ui.NewSignalFunc(map[string]bool{}, maps.Equal),
 		allTags:          ui.NewSignal(false),
@@ -67,6 +71,20 @@ func clampSplit(value, lower, upper float32) float32 {
 }
 
 var paneStyle = []s.Attr{s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.MinHeight(0)}
+
+func paneActive(fns ...func() bool) bool {
+	if len(fns) > 0 && fns[0] != nil {
+		return fns[0]()
+	}
+	return true
+}
+
+func selectionRail(inset float32, color func() s.Color) {
+	ui.Box().HitTest(func(float32, float32, ui.Rect) bool { return false }).Style(
+		s.Position(s.Absolute), s.Left(0), s.Top(inset), s.Bottom(inset),
+		s.Width(2), s.Radius(min(inset, 1)), s.Background(color),
+	)
+}
 
 // Root mounts a fixed workspace snapshot.
 func Root(vm ViewModel, act Actions, splits ...*SplitState) ui.Element {
@@ -91,8 +109,21 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 		return theme.ForAppearanceAndScale(vm.DarkMode, vm.UIFontSize, vm.MonoFontSize)
 	})
 	palette := p.Get
+	ctx := ui.Current()
+	vibrant := ctx.Vibrancy()
+	ctx.Root().Style(s.Dynamic(func() s.Attr {
+		if vibrant.Get() {
+			return s.Background(s.Transparent)
+		}
+		return s.Attr{}
+	}))
 	return ui.Themed(func() *ui.Theme { return palette().UITheme() }).
-		Style(append(paneStyle, s.Background(func() s.Color { return palette().BgCanvas }), s.Overflow(s.Clip))...).
+		Style(append(paneStyle, s.Background(func() s.Color {
+			if vibrant.Get() {
+				return s.Transparent
+			}
+			return palette().BgCanvas
+		}), s.Overflow(s.Clip))...).
 		Children(func() {
 			ui.Watch(func() SplitLayout {
 				return SplitLayout{
@@ -176,17 +207,47 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 			})
 			ui.Show(func() bool { return read().LFSModalOpen }, func() { lfsModal(read, palette, act) })
 			settingsModal(read, palette, act, splits)
+			commandPaletteModal(read, palette, act, splits)
 			onboardingModal(read, palette, act)
-			ui.Dynamic(func() {
-				vm, p := *read(), palette()
-				if vm.HealthModalOpen {
-					HealthModal(p, vm, act)
+			ui.Show(func() bool { return read().HealthModalOpen }, func() { healthModal(read, palette, act) })
+			type worktreeModalKey struct {
+				open       bool
+				mode       string
+				targetPath string
+			}
+			ui.DynamicOn(func() worktreeModalKey {
+				vm := read()
+				if !vm.WorktreeModalOpen {
+					return worktreeModalKey{}
 				}
-				if vm.WorktreeModalOpen {
-					WorktreeModal(p, vm, act)
+				targetPath := ""
+				if vm.WorktreeTarget != nil {
+					targetPath = vm.WorktreeTarget.Path
 				}
-				if len(vm.DiscardConfirmPaths) != 0 {
-					DiscardConfirmModal(p, vm, act)
+				return worktreeModalKey{open: true, mode: vm.WorktreeModalMode, targetPath: targetPath}
+			}, func(key worktreeModalKey) {
+				if key.open {
+					worktreeModal(read, palette, act)
+				}
+			})
+			type discardModalKey struct {
+				open     bool
+				label    string
+				pathsKey string
+			}
+			ui.DynamicOn(func() discardModalKey {
+				vm := read()
+				if len(vm.DiscardConfirmPaths) == 0 {
+					return discardModalKey{}
+				}
+				return discardModalKey{
+					open:     true,
+					label:    vm.DiscardConfirmLabel,
+					pathsKey: strings.Join(vm.DiscardConfirmPaths, "\x00"),
+				}
+			}, func(key discardModalKey) {
+				if key.open {
+					discardConfirmModal(read, palette, act)
 				}
 			})
 			notificationOverlays(read, palette, act)
@@ -194,7 +255,7 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 }
 
 func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
-	ui.Column().Style(paneStyle...).Children(func() {
+	ui.Column().Style(append(paneStyle, s.Background(func() s.Color { return palette().BgCanvas }))...).Children(func() {
 		ui.Dynamic(func() {
 			if vm := read(); vm.OperationState.InProgress {
 				ConflictBanner(palette(), *vm, act)

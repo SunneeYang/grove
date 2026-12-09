@@ -1,6 +1,7 @@
 package views
 
 import (
+	"cmp"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -42,6 +43,13 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 		return reflect.DeepEqual(a, b)
 	})
 	draggingGroup, dragOverGroup := ui.NewSignal(""), ui.NewSignal("")
+	vibrant := ui.Current().Vibrancy()
+	sidebarBg := func() s.Color {
+		if vibrant.Get() {
+			return s.Transparent
+		}
+		return palette().BgSidebar
+	}
 
 	return ui.Column().
 		Style(
@@ -51,14 +59,14 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 			s.MinHeight(0),
 			s.Grow(1),
 			s.NoShrink(true),
-			s.Background(func() s.Color { return palette().BgSidebar }),
+			s.Background(sidebarBg),
 			s.Overflow(s.Clip),
 		).
 		Children(func() {
 			ui.Row().Style(
 				s.Width(s.Fill), s.Height(func() s.Length { return s.Px(palette().SubHeaderHeight) }), s.NoShrink(true),
 				s.Padding(0, 8, 0, 10), s.Gap(4), s.Align(s.Center),
-				s.Background(func() s.Color { return palette().BgSidebar }),
+				s.Background(sidebarBg),
 				s.BorderWidth(0, 0, 1, 0), s.BorderColor(func() s.Color { return palette().BorderHairline }),
 			).Children(func() {
 				ui.Dynamic(func() {
@@ -215,32 +223,22 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 						}
 						return false
 					})
+				activePane := ui.NewMemo(func() bool { return ctx.WindowActive().Get() && container.FocusWithin() }).Get
 				container.Children(func() {
 					list = ui.List(nodes, func(n sidebarNode) string { return n.key }, func(n sidebarNode, _ ui.ListRow) {
 						switch n.kind {
 						case sidebarRepo:
-							sidebarRepoRow(palette, read, n.repo, act, width)
+							sidebarRepoRow(palette, read, n.repo, act, width, activePane)
 							return
 						case sidebarGroup:
 							sidebarGroupRow(palette, read, n.group, n.firstGroup, act, draggingGroup, dragOverGroup)
 							return
+						case sidebarWorktree:
+							sidebarWorktreeRow(palette, read, n.repo, n.worktree, n.isLastWT, act, activePane)
+							return
 						}
-						type rowState struct {
-							palette                        theme.Palette
-							repoSelected, worktreeSelected bool
-						}
-						ui.DynamicOn(func() rowState {
-							vm := read()
-							repoSelected := vm.SelectedRepoPath == n.repo.Path
-							return rowState{palette(), repoSelected, repoSelected && vm.SelectedWorktreePath == n.worktree.Path}
-						}, func(key rowState) {
-							vm, p := *ui.Untrack(read), key.palette
-							switch n.kind {
-							case sidebarWorktree:
-								sidebarWorktreeRow(p, vm, n.repo, n.worktree, n.isLastWT, act)
-							case sidebarAddWorktree:
-								sidebarAddWorktreeRow(p, vm, n.repo, act)
-							}
+						ui.DynamicOn(palette, func(p theme.Palette) {
+							sidebarAddWorktreeRow(p, *ui.Untrack(read), n.repo, act)
 						})
 					}).EstimatedRowHeight(ui.Untrack(palette).RepoRowHeight).Overscan(12).
 						Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(4, 0, 8, 0))
@@ -413,10 +411,28 @@ func sidebarGroupRow(palette func() theme.Palette, read func() *ViewModel, group
 						return 1
 					}
 					return 0
-				}), s.FocusVisible(s.Opacity(1)))
+				}), s.FocusVisible(s.Opacity(1)), miniActionTransition())
 			})
 		})
 		if act.ReorderGroup != nil {
+			ui.Box().HitTest(func(float32, float32, ui.Rect) bool { return false }).Style(
+				s.Position(s.Absolute), s.Left(3), s.Top(0), s.Bottom(0), s.Width(6),
+				s.Opacity(func() float32 {
+					if hovered.Get() || draggingGroup.Get() == name {
+						return 1
+					}
+					return 0
+				}),
+				miniActionTransition(),
+			).Draw(func(painter *ui.Painter, r ui.Rect) {
+				col := palette().TextMuted.Alpha(0.65)
+				midY := r.Y + r.H/2
+				for _, dx := range []float32{1.5, 4.5} {
+					for _, dy := range []float32{-3, 0, 3} {
+						painter.Fill(ui.Rect{X: r.X + dx - 0.75, Y: midY + dy - 0.75, W: 1.5, H: 1.5}, col, 0.75)
+					}
+				}
+			})
 			dropBelow := func() bool {
 				source := draggingGroup.Get()
 				for _, group := range read().Groups {
@@ -441,7 +457,7 @@ func sidebarGroupRow(palette func() theme.Palette, read func() *ViewModel, group
 	})
 }
 
-func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo model.RepoSummary, act Actions, width func() float32) {
+func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo model.RepoSummary, act Actions, width func() float32, activePane ...func() bool) {
 	branch, branchTip := repo.Branch, repo.Branch
 	detached := repo.Detached || branch == ""
 	if detached {
@@ -451,6 +467,7 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 		vm := read()
 		return vm.SelectedRepoPath == repo.Path && (vm.SelectedWorktreePath == "" || vm.SelectedWorktreePath == repo.Path)
 	}
+	active := func() bool { return paneActive(activePane...) }
 	hasWorktrees := repo.WorktreeCount > 1 || len(repo.Worktrees) > 0
 	var tokens int
 	for _, count := range []int{repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount, repo.Ahead, repo.Behind, repo.WorktreeCount - 1} {
@@ -470,7 +487,10 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 	background := func() s.Color {
 		p := palette()
 		if selected() {
-			return p.BgSelected
+			if active() {
+				return p.BgSelected
+			}
+			return p.BgSelectedInactive
 		}
 		if hovered.Get() {
 			return p.BgHover
@@ -547,7 +567,12 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 		repoPath := repo.Path
 		rowBtn := ui.ButtonBase().
 			Label("Repository "+repo.Name).
-			Tooltip(repo.Name+" · "+branchTip).
+			Tooltip(func() string {
+				if compact() {
+					return repo.Name + " · " + branchTip
+				}
+				return ""
+			}).
 			AccessSelected(selected).
 			OnPointer(func(ev ui.PointerEvent) {
 				if doubleClick(ev) && hasWorktrees && act.ToggleRepoExpand != nil {
@@ -572,7 +597,7 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 				if !narrow {
 					ui.Dynamic(func() {
 						fg := p.TextMuted
-						if selected() {
+						if selected() && active() {
 							fg = p.Accent
 						}
 						vecRepoFolder(fg)
@@ -583,7 +608,7 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 				if narrow {
 					nameMin = 0
 				}
-				ui.Text(repo.Name).Style(
+				ui.Text(repo.Name).TooltipTruncated().Style(
 					s.Grow(1),
 					s.MinWidth(nameMin),
 					s.FontSize(p.FontBody),
@@ -603,7 +628,7 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 				if detached {
 					branchCol = p.Modified
 				}
-				ui.Text(branch).Tooltip(branchTip).Style(
+				branchText := ui.Text(branch).Style(
 					s.MinWidth(28),
 					s.MaxWidth(max(96, p.FontCaption*9)),
 					s.Shrink(1),
@@ -613,6 +638,11 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 					s.SingleLine(true),
 					s.Ellipsis("…"),
 				)
+				if detached && branchTip != "" && branchTip != branch {
+					branchText.Tooltip(branchTip)
+				} else {
+					branchText.TooltipTruncated()
+				}
 			})
 		})
 		type telemetry struct {
@@ -650,11 +680,17 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 							return fmt.Sprintf("%d commits behind · click to Pull (%s)", repo.Behind, pullModeName(read().defaultPullStrategy()))
 						}).
 						Style(s.Height(max(18, p.SearchHeight-6)), s.Padding(0, 3), s.Radius(4), s.Align(s.Center), s.Background(p.BehindBg),
-							s.Hover(s.Background(p.BehindBg)),
+							s.Hover(s.Background(p.Behind.Alpha(0.22))), s.Pressed(s.Background(p.Behind.Alpha(0.30))),
 							s.Cursor(s.CursorPointer), s.NoShrink(true))
 					button.Children(func() { telemetryNum(p, label, p.Behind) })
 				}
 			})
+		})
+		selectionRail(3, func() s.Color {
+			if selected() && active() {
+				return palette().Accent
+			}
+			return s.Transparent
 		})
 	})
 }
@@ -671,13 +707,25 @@ func telemetryNum(p theme.Palette, text string, col s.Color) {
 	)
 }
 
-func sidebarWorktreeRow(p theme.Palette, vm ViewModel, repo model.RepoSummary, wt model.WorktreeInfo, isLast bool, act Actions) {
-	selected := vm.SelectedRepoPath == repo.Path && vm.SelectedWorktreePath == wt.Path
-	bg := s.Transparent
-	hoverBg := p.BgHover
-	if selected {
-		bg = p.BgSelected
-		hoverBg = p.BgSelected
+func sidebarWorktreeRow(palette func() theme.Palette, read func() *ViewModel, repo model.RepoSummary, wt model.WorktreeInfo, isLast bool, act Actions, activePane ...func() bool) {
+	selected := func() bool {
+		vm := read()
+		return vm.SelectedRepoPath == repo.Path && vm.SelectedWorktreePath == wt.Path
+	}
+	active := func() bool { return paneActive(activePane...) }
+	reveal := ui.NewSignal(false)
+	background := func() s.Color {
+		p := palette()
+		if selected() {
+			if active() {
+				return p.BgSelected
+			}
+			return p.BgSelectedInactive
+		}
+		if reveal.Get() {
+			return p.BgHover
+		}
+		return s.Transparent
 	}
 
 	label := wt.Branch
@@ -688,88 +736,145 @@ func sidebarWorktreeRow(p theme.Palette, vm ViewModel, repo model.RepoSummary, w
 		}
 	}
 
+	repoPath, wtPath, wtCopy := repo.Path, wt.Path, wt
+	copyPath := copyValue(wtPath, "worktree path", act)
+	openTool := func(tool workspace.ExternalTool) func() {
+		return func() {
+			if !wt.IsPrunable && act.SelectWorktree != nil {
+				act.SelectWorktree(repoPath, wtPath)
+			}
+			if act.OpenExternal != nil {
+				act.OpenExternal(tool)
+			}
+		}
+	}
+	removeWorktree := func() {
+		if read().SelectedRepoPath != repoPath && act.SelectRepo != nil {
+			act.SelectRepo(repoPath)
+		}
+		if act.OpenRemoveWorktreeModal != nil {
+			act.OpenRemoveWorktreeModal(wtCopy)
+		}
+	}
+
 	ui.Row().
 		Style(
-			s.Height(p.WorktreeRowHeight),
+			s.Height(func() s.Length { return s.Px(palette().WorktreeRowHeight) }),
 			s.Padding(0, 8, 0, 30),
 			s.Margin(0, 4),
 			s.Gap(5),
 			s.Align(s.Center),
 			s.Radius(5),
-			s.Background(bg),
-			s.Hover(s.Background(hoverBg)),
+			s.Background(background),
 		).
+		OnHover(reveal.Set).
+		ContextMenu(func(m *ui.Menu) {
+			vm := read()
+			apps := vm.externalApps()
+			noOpen := wt.IsPrunable || act.OpenExternal == nil
+			m.Item("Open in " + vm.editorLabel()).Disabled(noOpen || apps.Editor == "").OnClick(openTool(workspace.ToolEditor))
+			m.Item("Open in " + cmp.Or(apps.Terminal, "Terminal")).Disabled(noOpen || apps.Terminal == "").OnClick(openTool(workspace.ToolTerminal))
+			m.Item("Open in " + vm.gitGUILabel()).Disabled(noOpen || apps.GitGUI == "").OnClick(openTool(workspace.ToolGitGUI))
+			m.Item("Reveal in Finder").Disabled(noOpen).OnClick(openTool(workspace.ToolFinder))
+			m.Separator()
+			m.Item("Copy Worktree Path").OnClick(copyPath)
+			if !wt.IsMain {
+				m.Separator()
+				m.Item("Remove Worktree…").Danger().Disabled(act.OpenRemoveWorktreeModal == nil).OnClick(removeWorktree)
+			}
+		}).
 		Draw(func(painter *ui.Painter, r ui.Rect) {
-			drawGraftRail(painter, r, p.BorderStrong, isLast)
+			drawGraftRail(painter, r, palette().BorderStrong, isLast)
 		}).
 		Children(func() {
-			repoPath, wtPath := repo.Path, wt.Path
-			textCol := p.TextSecondary
-			if selected {
-				textCol = p.TextPrimary
-			} else if wt.IsPrunable {
-				textCol = p.TextMuted
+			bodyStyle := []s.Attr{
+				s.Grow(1),
+				s.MinWidth(0),
+				s.Height(s.Fill),
+				s.Gap(5),
+				s.Align(s.Center),
 			}
-
-			cursor := s.CursorPointer
+			var body ui.Element
 			if wt.IsPrunable {
-				cursor = s.CursorDefault
-			}
-			btn := ui.ButtonBase().
-				Disabled(wt.IsPrunable).
-				AccessSelected(selected).
-				Style(
-					s.Grow(1),
-					s.MinWidth(0),
-					s.Height(s.Fill),
-					s.Gap(5),
-					s.Align(s.Center),
-					s.Cursor(cursor),
-				)
-			if !wt.IsPrunable && act.SelectWorktree != nil {
-				btn = btn.OnClick(func() { act.SelectWorktree(repoPath, wtPath) })
-			}
-			btn.Children(func() {
-				ui.Text(label).Style(
-					s.Grow(1),
-					s.MinWidth(0),
-					s.Font(theme.FontMono),
-					s.FontSize(p.FontCaption),
-					s.TextColor(textCol),
-					s.SingleLine(true),
-					s.Ellipsis("…"),
-				)
-				if wt.IsMain {
-					Badge(p, "main", p.TextMuted, p.BgControl)
+				// Non-button body so right-clicking a prunable row still opens the row context menu.
+				body = ui.Row().Style(append(bodyStyle, s.Cursor(s.CursorDefault))...)
+			} else {
+				btn := ui.ButtonBase().
+					AccessSelected(selected).
+					Style(append(bodyStyle, s.Cursor(s.CursorPointer))...)
+				if act.SelectWorktree != nil {
+					btn = btn.OnClick(func() { act.SelectWorktree(repoPath, wtPath) })
 				}
-				if wt.IsDirty {
-					ui.Box().Label("Dirty").Style(
-						s.Width(5),
-						s.Height(5),
-						s.Radius(2.5),
-						s.Background(p.Modified),
-						s.NoShrink(true),
+				body = btn
+			}
+			body.Children(func() {
+				ui.DynamicOn(palette, func(p theme.Palette) {
+					lbl := ui.Text(label).Style(
+						s.Grow(1),
+						s.MinWidth(0),
+						s.Font(theme.FontMono),
+						s.FontSize(p.FontCaption),
+						s.TextColor(func() s.Color {
+							p := palette()
+							if selected() {
+								return p.TextPrimary
+							}
+							if wt.IsPrunable {
+								return p.TextMuted
+							}
+							return p.TextSecondary
+						}),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
 					)
-				}
-				if wt.IsMerged && !wt.IsMain {
-					Badge(p, "merged", p.HealthOK, p.HealthOK.Alpha(0.14))
-				}
-				if wt.IsPrunable {
-					Badge(p, "prunable", p.HealthWarn, p.HealthWarn.Alpha(0.14))
-				}
+					if wt.IsDetached && wt.HeadSHA != "" && wt.HeadSHA != label {
+						lbl.Tooltip(wt.HeadSHA)
+					} else {
+						lbl.TooltipTruncated()
+					}
+					if wt.IsMain {
+						Badge(p, "main", p.TextMuted, p.BgControl)
+					}
+					if wt.IsDirty {
+						ui.Box().Label("Dirty").Style(
+							s.Width(5),
+							s.Height(5),
+							s.Radius(2.5),
+							s.Background(p.Modified),
+							s.NoShrink(true),
+						)
+					}
+					if wt.IsMerged && !wt.IsMain {
+						Badge(p, "merged", p.HealthOK, p.HealthOK.Alpha(0.14))
+					}
+					if wt.IsPrunable {
+						Badge(p, "prunable", p.HealthWarn, p.HealthWarn.Alpha(0.14))
+					}
+				})
 			})
 
 			if !wt.IsMain {
-				wtCopy := wt
-				MiniAction(p, "", "Remove worktree", true, func() {
-					if vm.SelectedRepoPath != repoPath && act.SelectRepo != nil {
-						act.SelectRepo(repoPath)
+				show := func() float32 {
+					if selected() || reveal.Get() {
+						return 1
 					}
-					if act.OpenRemoveWorktreeModal != nil {
-						act.OpenRemoveWorktreeModal(wtCopy)
-					}
-				}, vecClose)
+					return 0
+				}
+				ui.DynamicOn(palette, func(p theme.Palette) {
+					MiniAction(p, "", "Remove worktree", true, removeWorktree, vecClose).Style(
+						s.Opacity(show),
+						s.Hover(s.Opacity(1)),
+						s.FocusVisible(s.Opacity(1)),
+						miniActionTransition(),
+					)
+				})
 			}
+			selectionRail(3, func() s.Color {
+				if selected() && active() {
+					return palette().Accent
+				}
+				return s.Transparent
+			})
 		})
 }
 

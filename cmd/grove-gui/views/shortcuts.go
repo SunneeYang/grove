@@ -24,6 +24,7 @@ const (
 	CmdLocalChanges        = "local_changes"
 	CmdAllCommits          = "all_commits"
 	CmdShowHead            = "show_head"
+	CmdCommandPalette      = "command_palette"
 	CmdSearchRepos         = "search_repos"
 	CmdFilterBranches      = "filter_branches"
 	CmdSearchCommits       = "search_commits"
@@ -85,6 +86,7 @@ var shortcutDefs = []ShortcutSpec{
 	{ID: CmdLocalChanges, Section: "Navigation & View", Menu: "View", Label: "Local Changes", Default: "CmdOrCtrl+1"},
 	{ID: CmdAllCommits, Section: "Navigation & View", Menu: "View", Label: "All Commits", Default: "CmdOrCtrl+2"},
 	{ID: CmdShowHead, Section: "Navigation & View", Menu: "View", Label: "Show HEAD", Default: "CmdOrCtrl+0"},
+	{ID: CmdCommandPalette, Section: "Navigation & View", Menu: "View", Label: "Command Palette…", Default: "CmdOrCtrl+K"},
 	{ID: CmdSearchRepos, Section: "Navigation & View", Menu: "View", Label: "Search Repositories", Default: "CmdOrCtrl+P"},
 	{ID: CmdFilterBranches, Section: "Navigation & View", Menu: "View", Label: "Filter Branches", Default: "CmdOrCtrl+B"},
 	{ID: CmdSearchCommits, Section: "Navigation & View", Menu: "View", Label: "Search Commits / SHA", Default: "CmdOrCtrl+F"},
@@ -554,6 +556,11 @@ func workspaceCommands(splits *SplitState, read func() *ViewModel, act Actions, 
 		cmd(CmdToggleSideBySide, act.ToggleSideBySide),
 		cmd(CmdToggleFileTree, act.ToggleFileTreeMode),
 		{Menu: "View"},
+		cmd(CmdCommandPalette, func() {
+			if splits != nil && splits.commandPalette != nil {
+				splits.commandPalette.Open.Set(!splits.commandPalette.Open.Peek())
+			}
+		}),
 		cmd(CmdSearchCommits, func() {
 			if vm := read(); vm.MiddleTab != TabHistory || vm.SelectedStash != nil {
 				setTab(TabHistory)
@@ -666,6 +673,9 @@ func workspaceCommands(splits *SplitState, read func() *ViewModel, act Actions, 
 		commands[i].Run = func() {
 			vm := read()
 			settingsOpen := splits.settingsOpen.Get() || vm.SettingsOpen
+			if splits.commandPaletteOpen() && id != CmdCommandPalette {
+				return
+			}
 			if !workspaceModalOpen(vm) && settingsOpen && mods == ui.Cmd && key == ui.KeyS {
 				safeCall(splits.saveSettings)
 				return
@@ -690,6 +700,10 @@ func localChangesOpen(vm *ViewModel) bool {
 
 func workspaceModalOpen(vm *ViewModel) bool {
 	return vm.OnboardingOpen || vm.ActionDialog != nil || vm.HealthModalOpen || vm.LFSModalOpen || vm.WorktreeModalOpen || len(vm.DiscardConfirmPaths) != 0
+}
+
+func (s *SplitState) commandPaletteOpen() bool {
+	return s != nil && s.commandPalette != nil && s.commandPalette.Open.Peek()
 }
 
 // WorkspaceShortcuts installs the window bindings. Focused controls handle their own input first.
@@ -717,7 +731,7 @@ func WorkspaceShortcuts(splits *SplitState, read func() *ViewModel, act Actions)
 	})
 	handleDelete := func() {
 		vm := read()
-		if ctx.FocusTakesText() || workspaceModalOpen(vm) || splits.settingsOpen.Get() || vm.SettingsOpen ||
+		if ctx.FocusTakesText() || workspaceModalOpen(vm) || splits.commandPaletteOpen() || splits.settingsOpen.Get() || vm.SettingsOpen ||
 			actionsBlocked(vm) || vm.SelectedWorktreePath == "" {
 			return
 		}
@@ -727,7 +741,7 @@ func WorkspaceShortcuts(splits *SplitState, read func() *ViewModel, act Actions)
 	ui.Shortcut(0, ui.KeyDelete, handleDelete)
 	ui.Shortcut(ui.Cmd, ui.KeyC, func() {
 		vm := read()
-		if ctx.FocusTakesText() || workspaceModalOpen(vm) || splits.settingsOpen.Get() || vm.SettingsOpen {
+		if ctx.FocusTakesText() || workspaceModalOpen(vm) || splits.commandPaletteOpen() || splits.settingsOpen.Get() || vm.SettingsOpen {
 			return
 		}
 		if vm.SelectedStash != nil {
@@ -763,7 +777,7 @@ func WorkspaceShortcuts(splits *SplitState, read func() *ViewModel, act Actions)
 	ui.Shortcut(0, ui.KeyEscape, func() {
 		vm := read()
 		if vm.CompareCommitHash != "" && vm.SelectedStash == nil && !workspaceModalOpen(vm) &&
-			!splits.settingsOpen.Get() && !vm.SettingsOpen && !ctx.FocusTakesText() {
+			!splits.commandPaletteOpen() && !splits.settingsOpen.Get() && !vm.SettingsOpen && !ctx.FocusTakesText() {
 			safeCall(act.ClearCompare)
 		}
 	})

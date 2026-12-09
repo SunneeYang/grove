@@ -13,95 +13,117 @@ import (
 // WorktreeModal renders either the Create Worktree or Remove Worktree dialog
 // when vm.WorktreeModalOpen is true.
 func WorktreeModal(p theme.Palette, vm ViewModel, act Actions) {
+	worktreeModal(func() *ViewModel { return &vm }, func() theme.Palette { return p }, act)
+}
+
+func worktreeModal(read func() *ViewModel, palette func() theme.Palette, act Actions) {
+	windowSize := ui.Current().Size()
+	initial := ui.Untrack(read)
 	open := ui.NewSignal(true)
-	ui.Watch(func() bool { return open.Get() }, func(v, prev bool) {
+	ui.Watch(open.Get, func(v, prev bool) {
 		if prev && !v {
 			safeCall(act.CloseWorktreeModal)
 		}
 	})
 
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
-		ui.Shortcut(0, ui.KeyEnter, func() { safeCall(act.ConfirmDiscard) })
-		backdrop.Style(s.Background(p.Backdrop), s.Padding(24))
+		backdrop.Style(s.Background(func() s.Color { return palette().Backdrop }), s.Padding(24))
 		panel.Style(
 			s.Width(460),
 			s.MaxWidth(s.Fill),
-			s.Background(p.BgElevated),
+			s.MaxHeight(func() s.Length { return s.Px(min(540, max(300, windowSize.Get().Height-48))) }),
+			s.Background(func() s.Color { return palette().BgElevated }),
 			s.Radius(theme.RadiusModal),
 			s.BorderWidth(1),
-			s.BorderColor(p.BorderStrong),
-			s.Shadow(modalShadow),
+			s.BorderColor(func() s.Color { return palette().BorderStrong }),
+			s.Shadow(func() []s.BoxShadow { return modalShadowFor(palette()) }),
 			s.Overflow(s.Clip),
+			modalPanelTransition(),
 		)
 
-		if vm.WorktreeModalMode == "remove" {
-			worktreeRemoveContent(p, vm, act)
+		if initial.WorktreeModalMode == "remove" {
+			worktreeRemoveContent(read, palette, act)
 			return
 		}
-		worktreeCreateContent(p, vm, act)
+		worktreeCreateContent(read, palette, act)
 	})
 }
 
-func worktreeCreateContent(p theme.Palette, vm ViewModel, act Actions) {
+func worktreeCreateContent(read func() *ViewModel, palette func() theme.Palette, act Actions) {
+	initial := ui.Untrack(read)
 	branchSig := ui.NewSignal("")
 	baseDefault := ""
-	if vm.SelectedRepo != nil {
-		baseDefault = vm.SelectedRepo.Branch
+	if initial.SelectedRepo != nil {
+		baseDefault = initial.SelectedRepo.Branch
 	}
 	baseSig := ui.NewSignal(baseDefault)
 	targetSig := ui.NewSignal("")
 	newBranchSig := ui.NewSignal(true)
 
-	ui.Column().Style(s.Width(s.Fill)).Children(func() {
-		modalHeader(p, "Create Worktree", act.CloseWorktreeModal)
-		HairlineH(p)
+	canSubmit := func() bool {
+		return strings.TrimSpace(branchSig.Get()) != "" && !actionsBlocked(read())
+	}
+	submitCreate := func() {
+		if !canSubmit() || act.CreateWorktree == nil {
+			return
+		}
+		act.CreateWorktree(
+			strings.TrimSpace(branchSig.Get()),
+			strings.TrimSpace(baseSig.Get()),
+			strings.TrimSpace(targetSig.Get()),
+			newBranchSig.Get(),
+		)
+	}
 
-		ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(10)).Children(func() {
-			formField(p, "Branch Name", branchSig, "feat/my-branch")
-			formField(p, "Base Ref", baseSig, "develop (optional)")
-			formField(p, "Target Path (optional)", targetSig, "Auto-generated beside repository")
-
-			ui.Checkbox(newBranchSig, "Create new branch").Style(
-				s.FontSize(p.FontBodySm),
-				s.TextColor(p.TextPrimary),
-			)
-
-			if vm.WorktreeError != "" {
-				errorBanner(p, vm.WorktreeError)
-			}
+	ui.Column().Style(s.Width(s.Fill), s.MaxHeight(s.Fill), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
+		ui.DynamicOn(palette, func(p theme.Palette) {
+			modalHeader(p, "Create Worktree", act.CloseWorktreeModal)
+			HairlineH(p)
 		})
 
-		HairlineH(p)
+		ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(10)).Children(func() {
+				formField(palette, "Branch Name", branchSig, "feat/my-branch").OnSubmit(submitCreate).AutoFocus()
+				formField(palette, "Base Ref", baseSig, "develop (optional)").OnSubmit(submitCreate)
+				formField(palette, "Target Path (optional)", targetSig, "Auto-generated beside repository").OnSubmit(submitCreate)
+
+				ui.Checkbox(newBranchSig, "Create new branch").Style(
+					s.FontSize(func() float32 { return palette().FontBodySm }),
+					s.TextColor(func() s.Color { return palette().TextPrimary }),
+				)
+
+				ui.Dynamic(func() {
+					if errMsg := read().WorktreeError; errMsg != "" {
+						errorBanner(palette(), errMsg)
+					}
+				})
+			})
+		})
+
+		ui.DynamicOn(palette, func(p theme.Palette) { HairlineH(p) })
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Padding(12, 16),
 			s.Gap(8),
 			s.Justify(s.End),
 			s.Align(s.Center),
-			s.Background(p.BgPane),
+			s.Background(func() s.Color { return palette().BgPane }),
+			s.NoShrink(true),
 		).Children(func() {
-			ActionButton(p, "Cancel", BtnSecondary, false, act.CloseWorktreeModal)
-			ActionButton(p, "Create Worktree", BtnPrimary, false, func() {
-				if act.CreateWorktree != nil {
-					act.CreateWorktree(
-						strings.TrimSpace(branchSig.Get()),
-						strings.TrimSpace(baseSig.Get()),
-						strings.TrimSpace(targetSig.Get()),
-						newBranchSig.Get(),
-					)
-				}
-			})
+			actionButton(palette, "Cancel", func() ButtonVariant { return BtnSecondary }, func() bool { return false }, act.CloseWorktreeModal)
+			actionButton(palette, "Create Worktree", func() ButtonVariant { return BtnPrimary }, func() bool { return !canSubmit() }, submitCreate)
 		})
 	})
 }
 
-func worktreeRemoveContent(p theme.Palette, vm ViewModel, act Actions) {
-	wt := vm.WorktreeTarget
-	deleteDefault := wt != nil && wt.IsMerged
+func worktreeRemoveContent(read func() *ViewModel, palette func() theme.Palette, act Actions) {
+	initial := ui.Untrack(read)
+	deleteDefault := initial.WorktreeTarget != nil && initial.WorktreeTarget.IsMerged
 	deleteBranchSig := ui.NewSignal(deleteDefault)
 	forceSig := ui.NewSignal(false)
 	confirm := func() {
-		if vm.WorktreeForceConfirm && !forceSig.Get() {
+		vm := read()
+		if actionsBlocked(vm) || (vm.WorktreeForceConfirm && !forceSig.Get()) {
 			return
 		}
 		if act.ConfirmRemoveWorktree != nil {
@@ -111,180 +133,221 @@ func worktreeRemoveContent(p theme.Palette, vm ViewModel, act Actions) {
 	}
 	ui.Shortcut(0, ui.KeyEnter, confirm)
 
-	ui.Column().Style(s.Width(s.Fill)).Children(func() {
-		modalHeader(p, "Remove Worktree", act.CloseWorktreeModal)
-		HairlineH(p)
-
-		ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(10)).Children(func() {
-			if wt != nil {
-				ui.Column().Style(
-					s.Width(s.Fill),
-					s.Padding(10, 12),
-					s.Gap(5),
-					s.Radius(theme.RadiusMd),
-					s.Background(p.BgPane),
-					s.BorderWidth(1),
-					s.BorderColor(p.BorderHairline),
-				).Children(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-						branch := wt.Branch
-						if branch == "" {
-							branch = shortDetached(wt.HeadSHA)
-						}
-						ui.Text(branch).Style(
-							s.Font(theme.FontMono),
-							s.FontSize(p.FontBodySm),
-							s.FontWeight(s.Semibold),
-							s.TextColor(p.TextPrimary),
-						)
-						if wt.IsDirty {
-							Badge(p, "dirty", p.Modified, p.Modified.Alpha(0.14))
-						}
-						if wt.IsMerged {
-							Badge(p, "merged", p.HealthOK, p.HealthOK.Alpha(0.14))
-						}
-						if wt.IsPrunable {
-							Badge(p, "prunable", p.HealthWarn, p.HealthWarn.Alpha(0.14))
-						}
-					})
-					ui.Text(wt.Path).Style(
-						s.Font(theme.FontMono),
-						s.FontSize(p.FontCaption),
-						s.TextColor(p.TextMuted),
-					)
-				})
-			}
-
-			if (wt != nil && wt.IsDirty) || vm.WorktreeForceConfirm {
-				ui.Column().Style(
-					s.Width(s.Fill),
-					s.Padding(8, 10),
-					s.Gap(3),
-					s.Radius(theme.RadiusMd),
-					s.Background(p.HealthWarn.Alpha(0.14)),
-					s.BorderWidth(1),
-					s.BorderColor(p.HealthWarn.Alpha(0.35)),
-				).Children(func() {
-					ui.Text("Uncommitted Changes Detected").Style(
-						s.FontSize(p.FontCaption),
-						s.FontWeight(s.Semibold),
-						s.TextColor(p.HealthWarn),
-					)
-					ui.Text("Removing a dirty worktree will permanently discard uncommitted edits.").Style(
-						s.FontSize(p.FontCaption),
-						s.TextColor(p.TextSecondary),
-					)
-				})
-			}
-
-			if vm.WorktreeError != "" {
-				errorBanner(p, vm.WorktreeError)
-			}
-
-			if wt != nil && wt.Branch != "" {
-				ui.Checkbox(deleteBranchSig, "Delete local branch ("+wt.Branch+")").Style(
-					s.FontSize(p.FontBodySm),
-					s.TextColor(p.TextPrimary),
-				)
-			}
-
-			if vm.WorktreeForceConfirm {
-				ui.Checkbox(forceSig, "Force remove dirty worktree").AutoFocus().Style(
-					s.FontSize(p.FontBodySm),
-					s.TextColor(p.Danger),
-				)
-			}
+	ui.Column().Style(s.Width(s.Fill), s.MaxHeight(s.Fill), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
+		ui.DynamicOn(palette, func(p theme.Palette) {
+			modalHeader(p, "Remove Worktree", act.CloseWorktreeModal)
+			HairlineH(p)
 		})
 
-		HairlineH(p)
+		ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(10)).Children(func() {
+				ui.Dynamic(func() {
+					p, wt := palette(), read().WorktreeTarget
+					if wt == nil {
+						return
+					}
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Padding(10, 12),
+						s.Gap(5),
+						s.Radius(theme.RadiusMd),
+						s.Background(p.BgPane),
+						s.BorderWidth(1),
+						s.BorderColor(p.BorderHairline),
+					).Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
+							branch := wt.Branch
+							if branch == "" {
+								branch = shortDetached(wt.HeadSHA)
+							}
+							ui.Text(branch).Style(
+								s.Font(theme.FontMono),
+								s.FontSize(p.FontBodySm),
+								s.FontWeight(s.Semibold),
+								s.TextColor(p.TextPrimary),
+							)
+							if wt.IsDirty {
+								Badge(p, "dirty", p.Modified, p.Modified.Alpha(0.14))
+							}
+							if wt.IsMerged {
+								Badge(p, "merged", p.HealthOK, p.HealthOK.Alpha(0.14))
+							}
+							if wt.IsPrunable {
+								Badge(p, "prunable", p.HealthWarn, p.HealthWarn.Alpha(0.14))
+							}
+						})
+						ui.Text(wt.Path).Style(
+							s.Font(theme.FontMono),
+							s.FontSize(p.FontCaption),
+							s.TextColor(p.TextMuted),
+						)
+					})
+				})
+
+				ui.Dynamic(func() {
+					p, vm := palette(), read()
+					wt := vm.WorktreeTarget
+					if (wt != nil && wt.IsDirty) || vm.WorktreeForceConfirm {
+						ui.Column().Style(
+							s.Width(s.Fill),
+							s.Padding(8, 10),
+							s.Gap(3),
+							s.Radius(theme.RadiusMd),
+							s.Background(p.HealthWarn.Alpha(0.14)),
+							s.BorderWidth(1),
+							s.BorderColor(p.HealthWarn.Alpha(0.35)),
+						).Children(func() {
+							ui.Text("Uncommitted Changes Detected").Style(
+								s.FontSize(p.FontCaption),
+								s.FontWeight(s.Semibold),
+								s.TextColor(p.HealthWarn),
+							)
+							ui.Text("Removing a dirty worktree will permanently discard uncommitted edits.").Style(
+								s.FontSize(p.FontCaption),
+								s.TextColor(p.TextSecondary),
+							)
+						})
+					}
+				})
+
+				ui.Dynamic(func() {
+					if errMsg := read().WorktreeError; errMsg != "" {
+						errorBanner(palette(), errMsg)
+					}
+				})
+
+				ui.DynamicOn(func() string {
+					if wt := read().WorktreeTarget; wt != nil {
+						return wt.Branch
+					}
+					return ""
+				}, func(branch string) {
+					if branch != "" {
+						ui.Checkbox(deleteBranchSig, "Delete local branch ("+branch+")").Style(
+							s.FontSize(func() float32 { return palette().FontBodySm }),
+							s.TextColor(func() s.Color { return palette().TextPrimary }),
+						)
+					}
+				})
+
+				ui.Show(func() bool { return read().WorktreeForceConfirm }, func() {
+					ui.Checkbox(forceSig, "Force remove dirty worktree").AutoFocus().Style(
+						s.FontSize(func() float32 { return palette().FontBodySm }),
+						s.TextColor(func() s.Color { return palette().Danger }),
+					)
+				})
+			})
+		})
+
+		ui.DynamicOn(palette, func(p theme.Palette) { HairlineH(p) })
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Padding(12, 16),
 			s.Gap(8),
 			s.Justify(s.End),
 			s.Align(s.Center),
-			s.Background(p.BgPane),
+			s.Background(func() s.Color { return palette().BgPane }),
+			s.NoShrink(true),
 		).Children(func() {
-			ActionButton(p, "Cancel", BtnSecondary, false, act.CloseWorktreeModal)
-			btnLabel := "Remove Worktree"
-			if vm.WorktreeForceConfirm {
-				btnLabel = "Force Remove"
-			}
-			confirmBtn := ActionButton(p, btnLabel, BtnDanger, false, confirm)
-			if vm.WorktreeForceConfirm {
-				confirmBtn.Disabled(func() bool { return !forceSig.Get() })
-			} else {
-				confirmBtn.AutoFocus()
-			}
+			actionButton(palette, "Cancel", func() ButtonVariant { return BtnSecondary }, func() bool { return false }, act.CloseWorktreeModal)
+			ui.DynamicOn(func() bool { return read().WorktreeForceConfirm }, func(forceConfirm bool) {
+				btnLabel := "Remove Worktree"
+				if forceConfirm {
+					btnLabel = "Force Remove"
+				}
+				confirmBtn := actionButton(palette, btnLabel, func() ButtonVariant { return BtnDanger }, func() bool {
+					return actionsBlocked(read()) || (forceConfirm && !forceSig.Get())
+				}, confirm)
+				if !forceConfirm {
+					confirmBtn.AutoFocus()
+				}
+			})
 		})
 	})
 }
 
 // DiscardConfirmModal asks for confirmation before discarding unstaged changes.
 func DiscardConfirmModal(p theme.Palette, vm ViewModel, act Actions) {
-	target := vm.DiscardConfirmPaths[0]
+	discardConfirmModal(func() *ViewModel { return &vm }, func() theme.Palette { return p }, act)
+}
+
+func discardConfirmModal(read func() *ViewModel, palette func() theme.Palette, act Actions) {
+	initial := ui.Untrack(read)
+	if len(initial.DiscardConfirmPaths) == 0 {
+		return
+	}
+	target := initial.DiscardConfirmPaths[0]
 	prompt := "Discard unstaged changes in this file?"
-	if vm.DiscardConfirmLabel != "" {
-		target = vm.DiscardConfirmLabel
+	if initial.DiscardConfirmLabel != "" {
+		target = initial.DiscardConfirmLabel
 		change := "changes"
-		if len(vm.DiscardConfirmPaths) == 1 {
+		if len(initial.DiscardConfirmPaths) == 1 {
 			change = "change"
 		}
-		prompt = fmt.Sprintf("Discard %d unstaged %s in '%s'?", len(vm.DiscardConfirmPaths), change, target)
+		prompt = fmt.Sprintf("Discard %d unstaged %s in '%s'?", len(initial.DiscardConfirmPaths), change, target)
 	}
 	open := ui.NewSignal(true)
-	ui.Watch(func() bool { return open.Get() }, func(v, prev bool) {
+	ui.Watch(open.Get, func(v, prev bool) {
 		if prev && !v {
 			safeCall(act.CancelDiscard)
 		}
 	})
 
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
-		ui.Shortcut(0, ui.KeyEnter, func() { safeCall(act.ConfirmDiscard) })
-		backdrop.Style(s.Background(p.Backdrop), s.Padding(24))
+		ui.Shortcut(0, ui.KeyEnter, func() {
+			if !actionsBlocked(read()) {
+				safeCall(act.ConfirmDiscard)
+			}
+		})
+		backdrop.Style(s.Background(func() s.Color { return palette().Backdrop }), s.Padding(24))
 		panel.Style(
 			s.Width(420),
 			s.MaxWidth(s.Fill),
-			s.Background(p.BgElevated),
+			s.Background(func() s.Color { return palette().BgElevated }),
 			s.Radius(theme.RadiusModal),
 			s.BorderWidth(1),
-			s.BorderColor(p.BorderStrong),
-			s.Shadow(modalShadow),
+			s.BorderColor(func() s.Color { return palette().BorderStrong }),
+			s.Shadow(func() []s.BoxShadow { return modalShadowFor(palette()) }),
 			s.Overflow(s.Clip),
+			modalPanelTransition(),
 		)
 
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			modalHeader(p, "Discard Changes?", act.CancelDiscard)
-			HairlineH(p)
-
-			ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(8)).Children(func() {
-				ui.Text(prompt).Style(
-					s.FontSize(p.FontBodySm),
-					s.TextColor(p.TextSecondary),
-				)
-				if vm.DiscardConfirmLabel == "" {
-					ui.Box().Style(s.Width(s.Fill), s.Padding(8, 10), s.Radius(theme.RadiusMd),
-						s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline)).
-						Children(func() {
-							ui.Text(target).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextPrimary))
-						})
-				}
-				ui.Text("Tracked files will be reverted to the index. Untracked files will be permanently deleted.").Style(
-					s.FontSize(p.FontBodySm), s.TextColor(p.TextSecondary),
-				)
+			ui.DynamicOn(palette, func(p theme.Palette) {
+				modalHeader(p, "Discard Changes?", act.CancelDiscard)
+				HairlineH(p)
 			})
 
-			HairlineH(p)
+			ui.DynamicOn(palette, func(p theme.Palette) {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(8)).Children(func() {
+					ui.Text(prompt).Style(
+						s.FontSize(p.FontBodySm),
+						s.TextColor(p.TextSecondary),
+					)
+					if initial.DiscardConfirmLabel == "" {
+						ui.Box().Style(s.Width(s.Fill), s.Padding(8, 10), s.Radius(theme.RadiusMd),
+							s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline)).
+							Children(func() {
+								ui.Text(target).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextPrimary))
+							})
+					}
+					ui.Text("Tracked files will be reverted to the index. Untracked files will be permanently deleted.").Style(
+						s.FontSize(p.FontBodySm), s.TextColor(p.TextSecondary),
+					)
+				})
+				HairlineH(p)
+			})
+
 			ui.Row().Style(
 				s.Width(s.Fill),
 				s.Padding(12, 16),
 				s.Gap(8),
 				s.Justify(s.End),
 				s.Align(s.Center),
-				s.Background(p.BgPane),
+				s.Background(func() s.Color { return palette().BgPane }),
 			).Children(func() {
-				ActionButton(p, "Cancel", BtnSecondary, false, act.CancelDiscard)
-				ActionButton(p, "Discard Changes", BtnDanger, false, act.ConfirmDiscard).AutoFocus()
+				actionButton(palette, "Cancel", func() ButtonVariant { return BtnSecondary }, func() bool { return false }, act.CancelDiscard)
+				actionButton(palette, "Discard Changes", func() ButtonVariant { return BtnDanger }, func() bool { return actionsBlocked(read()) }, act.ConfirmDiscard).AutoFocus()
 			})
 		})
 	})
@@ -310,26 +373,29 @@ func modalHeader(p theme.Palette, title string, onClose func()) {
 	})
 }
 
-func formField(p theme.Palette, label string, sig *ui.Signal[string], placeholder string) {
+func formField(palette func() theme.Palette, label string, sig *ui.Signal[string], placeholder string) *ui.TextInputElement {
+	var inp *ui.TextInputElement
 	ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 		ui.Text(label).Style(
-			s.FontSize(p.FontCaption),
+			s.FontSize(func() float32 { return palette().FontCaption }),
 			s.FontWeight(s.Medium),
-			s.TextColor(p.TextSecondary),
+			s.TextColor(func() s.Color { return palette().TextSecondary }),
 		)
-		inp := ui.TextInput(sig).Placeholder(placeholder)
+		inp = ui.TextInput(sig).Placeholder(placeholder)
+		inp.Label(label)
 		inp.Style(
 			s.Width(s.Fill),
-			s.Height(p.SearchHeight+4),
+			s.Height(func() s.Length { return s.Px(palette().SearchHeight + 4) }),
 			s.Padding(0, 8),
 			s.Font(theme.FontMono),
-			s.FontSize(p.FontBodySm),
-			s.Background(p.BgInput),
+			s.FontSize(func() float32 { return palette().FontBodySm }),
+			s.Background(func() s.Color { return palette().BgInput }),
 			s.BorderWidth(1),
-			s.BorderColor(p.BorderStrong),
+			s.BorderColor(func() s.Color { return palette().BorderStrong }),
 			s.Radius(theme.RadiusMd),
 		)
 	})
+	return inp
 }
 
 func errorBanner(p theme.Palette, msg string) {

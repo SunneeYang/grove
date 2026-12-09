@@ -279,10 +279,30 @@ func settingsStepper(palette settingsPalette, label, caption string, size func()
 					painter.Fill(thumb, p.BgElevated, 6)
 					painter.Border(thumb, p.Accent, 2, 6)
 				})
+			dragging := false
+			scrub := func(x float32) {
+				fraction := min(1, max(0, (x-6)/max(1, track.Bounds().W-12)))
+				if delta := 10 + int(math.Round(float64(fraction)*float64(limit-10))) - size(); delta != 0 {
+					adjust(delta)
+				}
+			}
 			track.OnPointer(func(event ui.PointerEvent) {
-				if event.Kind == ui.PointerPress && event.Button == 0 && adjust != nil {
-					fraction := min(1, max(0, (event.X-6)/max(1, track.Bounds().W-12)))
-					adjust(10 + int(math.Round(float64(fraction)*float64(limit-10))) - size())
+				if adjust == nil {
+					dragging = false
+					return
+				}
+				switch event.Kind {
+				case ui.PointerPress:
+					if event.Button == 0 {
+						dragging = true
+						scrub(event.X)
+					}
+				case ui.PointerMove:
+					if dragging && event.Button == 0 {
+						scrub(event.X)
+					}
+				case ui.PointerRelease, ui.PointerCancel:
+					dragging = false
 				}
 			}).OnKey(func(key ui.KeyEvent) bool {
 				if adjust == nil || key.Mods != 0 {

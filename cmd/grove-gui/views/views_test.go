@@ -859,8 +859,19 @@ func TestMinimumWindowKeepsDiffAndToolbarActionsVisible(t *testing.T) {
 	if !staged || !toggled || !refreshed {
 		t.Errorf("minimum-size actions fired: stage=%v tree=%v refresh=%v", staged, toggled, refreshed)
 	}
-	if tester.HasExactText("Stage All") || tester.HasExactText("Unstage All") {
-		t.Error("duplicate bulk actions in Changes toolbar")
+	var stageAllCount, unstageAllCount int
+	for _, node := range tester.AccessAll() {
+		if node.Role == ui.RoleButton {
+			switch node.Name {
+			case "Stage All":
+				stageAllCount++
+			case "Unstage All":
+				unstageAllCount++
+			}
+		}
+	}
+	if stageAllCount != 1 || unstageAllCount != 1 {
+		t.Errorf("duplicate or missing bulk actions in Changes: Stage All=%d Unstage All=%d, want 1 each", stageAllCount, unstageAllCount)
 	}
 }
 
@@ -1261,16 +1272,17 @@ func TestModalsAndToast(t *testing.T) {
 		tester := ui.NewTester(func() {
 			Root(vm, Actions{
 				CreateWorktree: func(branch, baseRef, targetPath string, newBranch bool) {
-					created = newBranch && baseRef == "develop"
+					created = branch == "feat/wt-new" && newBranch && baseRef == "develop"
 				},
 			})
 		}, 1360, 860)
 
+		tester.Type("feat/wt-new")
 		if err := tester.Click("Create Worktree"); err != nil {
 			t.Fatalf("click Create Worktree: %v", err)
 		}
 		if !created {
-			t.Error("expected CreateWorktree callback with default baseRef=develop and newBranch=true")
+			t.Error("expected CreateWorktree callback with branch=feat/wt-new, default baseRef=develop, and newBranch=true")
 		}
 
 		vm.WorktreeModalMode = "remove"
@@ -1770,8 +1782,8 @@ func TestLocalChangesSectionActions(t *testing.T) {
 			t.Fatalf("%s disabled = %v, present = %v, want disabled = %v", label, button.Disabled, ok, disabled)
 		}
 	}
-	assertDisabled("Stage", true)
-	assertDisabled("Unstage", true)
+	assertDisabled("Stage All", true)
+	assertDisabled("Unstage All", true)
 	if !tester.HasExactText("CONFLICTS") || !tester.HasExactText("conflicted.txt") || !tester.HasExactText("No staged changes") {
 		t.Fatal("conflict section or staged empty state missing")
 	}
@@ -1779,8 +1791,8 @@ func TestLocalChangesSectionActions(t *testing.T) {
 	updated.Changes = append(sampleViewModel().Changes, vm.Changes...)
 	snapshot.Set(&updated)
 	tester.Frame()
-	assertDisabled("Stage", false)
-	assertDisabled("Unstage", false)
+	assertDisabled("Stage All", false)
+	assertDisabled("Unstage All", false)
 	filter := "Filter files"
 	v6Click(t, tester, filter)
 	tester.Type("no matching file")
@@ -1796,8 +1808,8 @@ func TestLocalChangesSectionActions(t *testing.T) {
 	if noMatches != 2 {
 		t.Fatalf("got %d filtered empty states, want 2", noMatches)
 	}
-	v6Click(t, tester, "Stage")
-	v6Click(t, tester, "Unstage")
+	v6Click(t, tester, "Stage All")
+	v6Click(t, tester, "Unstage All")
 	if stages != 1 || unstages != 1 {
 		t.Fatalf("bulk actions did not cover filtered files: stage=%d unstage=%d", stages, unstages)
 	}
@@ -1805,8 +1817,8 @@ func TestLocalChangesSectionActions(t *testing.T) {
 	blocked.BusyMessage = "Committing…"
 	snapshot.Set(&blocked)
 	tester.Frame()
-	assertDisabled("Stage", true)
-	assertDisabled("Unstage", true)
+	assertDisabled("Stage All", true)
+	assertDisabled("Unstage All", true)
 }
 
 func TestHistorySearchIgnoresStaleSnapshotsAndResyncs(t *testing.T) {

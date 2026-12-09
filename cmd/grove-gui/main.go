@@ -107,9 +107,15 @@ func runApp(cfgPath string) error {
 
 	mygo.App.SetName("Grove")
 	mygo.App.WhenReady(func() {
-		updateTheme := func() { controller.setSystemAppearance(mygo.Theme.IsDark()) }
+		updateTheme := func() {
+			if mygo.Theme.Source() == mygo.ThemeSystem {
+				controller.setSystemAppearance(mygo.Theme.IsDark())
+			}
+		}
 		updateTheme()
 		current := controller.Snapshot()
+		shownAppearanceMode := current.AppearanceMode
+		mygo.Theme.SetSource(themeSourceForAppearance(shownAppearanceMode))
 		snapshot.Set(&current)
 		mygo.Theme.OnUpdated(updateTheme)
 
@@ -204,6 +210,8 @@ func runApp(cfgPath string) error {
 					Hidden: true, StateKey: "grove-main",
 					TitleBarStyle: mygo.TitleBarHiddenInset, TitleBarHeight: int(theme.ToolbarHeight),
 					BackgroundColor: "light-dark(#f2f3f5, #111215)",
+					Vibrancy:        mygo.VibrancySidebar,
+					VibrancyTint:    "light-dark(rgba(242, 243, 245, 0.22), rgba(24, 26, 31, 0.28))",
 					Content: ui.View(func() {
 						views.WorkspaceShortcuts(splits, func() *views.ViewModel {
 							_ = snapshot.Get()
@@ -273,6 +281,14 @@ func runApp(cfgPath string) error {
 					current := controller.Snapshot()
 					mygo.RunOnMain(func() {
 						snapshot.Set(&current)
+						if current.AppearanceMode != shownAppearanceMode {
+							shownAppearanceMode = current.AppearanceMode
+							source := themeSourceForAppearance(shownAppearanceMode)
+							mygo.Theme.SetSource(source)
+							if source == mygo.ThemeSystem {
+								updateTheme()
+							}
+						}
 						labels := current.ExternalMenuLabels()
 						resolved := views.ResolveShortcutsFor(&current)
 						sig := resolved.Signature()
@@ -303,6 +319,17 @@ func runApp(cfgPath string) error {
 		}
 	})
 	return mygo.App.Run()
+}
+
+func themeSourceForAppearance(mode string) mygo.ThemeSource {
+	switch mode {
+	case "dark":
+		return mygo.ThemeDark
+	case "light":
+		return mygo.ThemeLight
+	default:
+		return mygo.ThemeSystem
+	}
 }
 
 func groveMenu(commands []views.WorkspaceCommand) *mygo.Menu {

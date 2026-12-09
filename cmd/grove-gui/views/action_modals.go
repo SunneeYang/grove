@@ -110,7 +110,8 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		backdrop.Style(s.Padding(24), s.Background(func() s.Color { return palette().Backdrop }))
 		panel.Style(s.Width(width), s.MaxWidth(s.Fill), s.MaxHeight(func() s.Length { return s.Px(min(capPx, max(280, size.Get().Height-48))) }),
 			s.Background(func() s.Color { return palette().BgElevated }), s.Radius(12), s.BorderWidth(1),
-			s.BorderColor(func() s.Color { return palette().BorderStrong }), s.Shadow(modalShadow), s.Overflow(s.Clip))
+			s.BorderColor(func() s.Color { return palette().BorderStrong }),
+			s.Shadow(func() []s.BoxShadow { return modalShadowFor(palette()) }), s.Overflow(s.Clip), modalPanelTransition())
 		ui.Column().Style(s.Width(s.Fill), s.MaxHeight(s.Fill), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
 			ui.Dynamic(func() { render(palette()) })
 		})
@@ -295,7 +296,8 @@ func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], t
 		panel.Label(title).Style(s.Width(620), s.MaxWidth(s.Fill),
 			s.MaxHeight(func() s.Length { return s.Px(size.Get().Height - 48) }),
 			s.Background(func() s.Color { return palette().BgElevated }), s.Radius(12), s.BorderWidth(1),
-			s.BorderColor(func() s.Color { return palette().BorderStrong }), s.Shadow(modalShadow), s.Overflow(s.Clip))
+			s.BorderColor(func() s.Color { return palette().BorderStrong }),
+			s.Shadow(func() []s.BoxShadow { return modalShadowFor(palette()) }), s.Overflow(s.Clip), modalPanelTransition())
 		ui.DynamicOn(palette, func(p theme.Palette) {
 			actionHeader(p, title, "", closeDialog)
 			ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() {

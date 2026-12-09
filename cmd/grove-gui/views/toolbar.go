@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/config"
@@ -203,7 +204,7 @@ func toolbarChevron(p theme.Palette, label string, disabled bool) ui.Element {
 	}
 	return ui.ButtonBase().Label(label).Disabled(disabled).
 		Style(
-			s.Width(max(14, p.ToolbarIconSize-2)), s.Height(p.ToolbarHeight-8), s.Radius(theme.RadiusMd),
+			s.Width(max(14, p.ToolbarIconSize-2)), s.Height(p.ToolbarHeight-8), s.Radius(0),
 			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
 			s.Cursor(cursor), s.Hover(s.Background(hoverBg)), s.Pressed(s.Background(pressBg)),
 		).
@@ -348,13 +349,39 @@ func toolbarSync(p theme.Palette, vm ViewModel, shortcuts ResolvedShortcuts, act
 	forkActionButton(p, "Fetch", icFetch, p.TextPrimary, "", s.Transparent, s.Transparent, disabled, act.FetchSelected, padX).
 		Label("Fetch").Tooltip(shortcuts.TooltipWithShortcut("Fetch", CmdFetch))
 
-	ui.Row().Style(s.Align(s.Center), s.NoShrink(true)).Children(func() {
+	pullHovered := ui.NewSignal(false)
+	ui.Row().OnHover(pullHovered.Set).Style(
+		s.Align(s.Center), s.NoShrink(true), s.Radius(theme.RadiusMd), s.Overflow(s.Clip),
+		s.BorderWidth(1),
+		s.BorderColor(func() s.Color {
+			if pullHovered.Get() && !blocked {
+				return p.BorderHairline
+			}
+			return s.Transparent
+		}),
+		s.Background(func() s.Color {
+			if pullHovered.Get() && !blocked {
+				return p.BgHover.Alpha(.55)
+			}
+			return s.Transparent
+		}),
+		ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Colors: true}),
+	).Children(func() {
 		forkActionButton(p, "Pull", icPull, pullFg, pullBadge, p.Behind, p.BehindBg, blocked, func() {
 			if act.PullSelected != nil {
 				act.PullSelected(defaultStrategy)
 			}
-		}, padX).Style(s.Padding(0, 2, 0, padX)).Label(pullLabel).Tooltip(pullLabel + " (" + pullDetail + ")")
-		toolbarChevron(p, "Pull options", disabled).PopoverMenuButton(func(m *ui.Menu) {
+		}, padX).Style(s.Padding(0, 4, 0, padX), s.Radius(0)).Label(pullLabel).Tooltip(pullLabel + " (" + pullDetail + ")")
+		ui.Box().Style(
+			s.Width(1), s.Height(max(18, p.ToolbarHeight-20)), s.NoShrink(true),
+			s.Background(func() s.Color {
+				if pullHovered.Get() && !blocked {
+					return p.BorderHairline
+				}
+				return s.Transparent
+			}),
+		)
+		toolbarChevron(p, "Pull options", blocked).PopoverMenuButton(func(m *ui.Menu) {
 			for _, item := range []struct {
 				strategy model.PullStrategy
 				subtitle string
@@ -412,12 +439,15 @@ func toolbarBusyText(vm ViewModel) string {
 	return msg
 }
 
+func hasToolbarHealthAlert(vm ViewModel) bool {
+	if vm.SelectedRepo != nil {
+		return vm.SelectedRepo.HealthStatus == model.HealthWarn || vm.SelectedRepo.HealthStatus == model.HealthError
+	}
+	return vm.WarnRepos > 0
+}
+
 func toolbarStatusCapsule(p theme.Palette, vm ViewModel, act Actions, splits *SplitState, windowWidth float32) {
 	busy := toolbarBusy(&vm)
-	justify := s.Center
-	if busy {
-		justify = s.Start
-	}
 
 	tip := ""
 	if busy {
@@ -437,13 +467,13 @@ func toolbarStatusCapsule(p theme.Palette, vm ViewModel, act Actions, splits *Sp
 		}
 	}
 
-	ui.Row().Tooltip(tip).Style(
-		s.Width(s.Fill), s.MaxWidth(440), s.MinWidth(140), s.Height(p.ToolbarCapsuleHeight),
-		s.Padding(0, 10), s.Gap(6), s.Align(s.Center), s.Justify(justify),
-		s.Radius(8), s.Background(p.BgInput), s.BorderWidth(1), s.BorderColor(p.BorderHairline),
-		s.Overflow(s.Clip),
-	).Children(func() {
-		if busy {
+	if busy {
+		ui.Row().Tooltip(tip).Style(
+			s.Width(s.Fill), s.MaxWidth(440), s.MinWidth(140), s.Height(p.ToolbarCapsuleHeight),
+			s.Padding(0, 10), s.Gap(6), s.Align(s.Center), s.Justify(s.Start),
+			s.Radius(8), s.Background(p.BgInput), s.BorderWidth(1), s.BorderColor(p.BorderHairline),
+			s.Overflow(s.Clip),
+		).Children(func() {
 			msg := toolbarBusyText(vm)
 			spinSz := max(12, p.ToolbarIconSize-3)
 			ui.Spinner().Style(s.Width(spinSz), s.Height(spinSz), s.TextColor(p.Accent), s.NoShrink(true))
@@ -457,49 +487,111 @@ func toolbarStatusCapsule(p theme.Palette, vm ViewModel, act Actions, splits *Sp
 				toolbarScaledIconButton(p, "Stop", "Cancel operation", icStop, stopSz, max(10, p.ToolbarIconSize-6), act.CancelOperation == nil, act.CancelOperation).
 					Style(s.Background(p.BgControl), s.Radius(theme.RadiusSm))
 			}
-			return
-		}
+		})
+		return
+	}
 
-		if vm.SelectedRepo == nil {
-			ui.Text("No repository selected").Style(
-				s.MinWidth(0), s.FontSize(p.FontBodySm), s.TextColor(p.TextMuted),
-				s.SingleLine(true), s.Ellipsis("…"),
-			)
-			toolbarHealthAlert(p, vm, act, splits)
-			return
-		}
+	shortcuts := ResolveShortcutsFor(&vm)
+	paletteKey := shortcuts.Display(CmdCommandPalette)
+	capsuleTip := cmp.Or(tip, "Command Palette")
+	if paletteKey != "" {
+		capsuleTip += " — click or press " + paletteKey + " for Command Palette"
+	} else {
+		capsuleTip += " — click for Command Palette"
+	}
+	hasAlert := hasToolbarHealthAlert(vm)
+	hovered := ui.NewSignal(false)
+	capsuleMotion := &ui.Transition{Animation: ui.Animation{Duration: 130 * time.Millisecond, Ease: ui.EaseOut}, Colors: true}
+	padRight := float32(10)
+	if hasAlert {
+		padRight = 4
+	}
 
-		branch, detached, sha := vm.SelectedRepo.Branch, vm.SelectedRepo.Detached, vm.SelectedRepo.HeadSHA
-		linkedWT := false
-		if wt := vm.SelectedWorktree; wt != nil {
-			branch, detached, linkedWT = wt.Branch, wt.IsDetached, !wt.IsMain
-			sha = cmp.Or(wt.HeadSHA, sha)
-		}
-		fg := p.TextPrimary
-		if detached || branch == "" {
-			branch, fg = shortDetached(sha), p.Modified
-		}
+	ui.Row().Style(
+		s.Width(s.Fill), s.MaxWidth(440), s.MinWidth(140), s.Height(p.ToolbarCapsuleHeight),
+		s.Align(s.Center), s.Radius(8), s.Background(p.BgInput), s.BorderWidth(1),
+		s.BorderColor(func() s.Color {
+			if hovered.Get() {
+				return p.BorderStrong
+			}
+			return p.BorderHairline
+		}),
+		s.Overflow(s.Clip), ui.Animate(capsuleMotion),
+	).Children(func() {
+		ui.ButtonBase().Label("Switch repository").Tooltip(capsuleTip).OnHover(hovered.Set).OnClick(func() {
+			if splits == nil {
+				return
+			}
+			if splits.commandPalette != nil {
+				splits.commandPalette.Open.Set(true)
+				return
+			}
+			splits.Col1Visible.Set(true)
+			if target := (searchFocus{focusWorkspace, splits.visibleColumns()}); splits.focusTarget.Peek() == target {
+				splits.focusTarget.Set(searchFocus{})
+				ui.Flush()
+			}
+			splits.focusSearch(focusWorkspace)
+		}).Style(
+			s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Padding(0, padRight, 0, 10), s.Gap(6),
+			s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(p.BgControl), s.BorderColor(p.BorderStrong)),
+			s.Pressed(s.Background(p.BgPressed)),
+			ui.Animate(capsuleMotion),
+		).Children(func() {
+			if vm.SelectedRepo == nil {
+				ui.Text("No repository selected").Style(
+					s.MinWidth(0), s.FontSize(p.FontBodySm), s.TextColor(p.TextMuted),
+					s.SingleLine(true), s.Ellipsis("…"),
+				)
+				return
+			}
 
-		scaledBranchIcon(max(13, p.ToolbarIconSize-2), p.Accent)
-		if windowWidth == 0 || windowWidth >= 1040 || p.UISize < 16 {
-			ui.Text(vm.SelectedRepo.Name).Style(
-				s.MinWidth(0), s.Shrink(3), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
-				s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"),
+			branch, detached, sha := vm.SelectedRepo.Branch, vm.SelectedRepo.Detached, vm.SelectedRepo.HeadSHA
+			linkedWT := false
+			if wt := vm.SelectedWorktree; wt != nil {
+				branch, detached, linkedWT = wt.Branch, wt.IsDetached, !wt.IsMain
+				sha = cmp.Or(wt.HeadSHA, sha)
+			}
+			fg := p.TextPrimary
+			if detached || branch == "" {
+				branch, fg = shortDetached(sha), p.Modified
+			}
+
+			scaledBranchIcon(max(13, p.ToolbarIconSize-2), p.Accent)
+			if windowWidth == 0 || windowWidth >= 1040 || p.UISize < 16 {
+				ui.Text(vm.SelectedRepo.Name+" /").Style(
+					s.MinWidth(0), s.Shrink(3), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
+					s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"),
+				)
+			}
+			ui.Text(branch).Style(
+				s.MinWidth(44), s.Shrink(1), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
+				s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"),
 			)
-			ui.Text("/").Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextMuted), s.NoShrink(true))
+			if linkedWT {
+				ui.Text("wt").Tooltip("Linked worktree").Style(
+					s.NoShrink(true), s.Padding(1, 5), s.Radius(theme.RadiusSm),
+					s.Font(theme.FontMono), s.FontSize(max(10, p.FontCaption-1)), s.FontWeight(s.Medium),
+					s.TextColor(p.WorktreeBadge), s.Background(p.WorktreeBadgeBg),
+				)
+			}
+			if (windowWidth == 0 || windowWidth >= 1160) && p.UISize <= 14 {
+				if paletteKey != "" {
+					ui.Text(paletteKey).Style(
+						s.NoShrink(true), s.Padding(1, 5), s.Radius(theme.RadiusSm),
+						s.Font(theme.FontMono), s.FontSize(max(10, p.FontCaption-1)), s.FontWeight(s.Medium),
+						s.TextColor(p.TextMuted), s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline),
+						s.SingleLine(true),
+					)
+				}
+			}
+		})
+		if hasAlert {
+			ui.Row().Style(s.Padding(0, 5, 0, 2), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				toolbarHealthAlert(p, vm, act, splits)
+			})
 		}
-		ui.Text(branch).Style(
-			s.MinWidth(44), s.Shrink(1), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
-			s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"),
-		)
-		if linkedWT {
-			ui.Text("wt").Tooltip("Linked worktree").Style(
-				s.NoShrink(true), s.Padding(1, 5), s.Radius(theme.RadiusSm),
-				s.Font(theme.FontMono), s.FontSize(max(10, p.FontCaption-1)), s.FontWeight(s.Medium),
-				s.TextColor(p.WorktreeBadge), s.Background(p.WorktreeBadgeBg),
-			)
-		}
-		toolbarHealthAlert(p, vm, act, splits)
 	})
 }
 
