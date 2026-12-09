@@ -224,6 +224,7 @@ func perfBenchmarkViewModel(withRevisions bool) ViewModel {
 		vm.RefsRevision = 1
 		vm.ChangesRevision = 1
 		vm.ShortcutsRevision = 1
+		vm.StagedChangeCount = 10
 	}
 	return vm
 }

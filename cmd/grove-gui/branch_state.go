@@ -9,6 +9,7 @@ import (
 
 	"grove/cmd/grove-gui/views"
 	"grove/internal/core/branch"
+	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
 
 	"golang.org/x/sync/errgroup"
@@ -116,7 +117,7 @@ func (c *Controller) loadTagsLocked() {
 	}
 	branchSvc := c.branchService()
 	loadLocked(c, &c.tagsRequest, func(ctx context.Context) ([]model.TagInfo, error) {
-		return branchSvc.ListTags(ctx, target, math.MaxInt32)
+		return branchSvc.ListTags(gitexec.WithBackground(ctx), target, math.MaxInt32)
 	}, func(tags []model.TagInfo, err error) {
 		c.vm.TagsLoading = false
 		if err == nil {

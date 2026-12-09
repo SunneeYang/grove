@@ -1287,6 +1287,9 @@ func TestStaleReadsAreCanceled(t *testing.T) {
 	root := testRoot(t)
 	repo := initRepo(t, root, "requests")
 	writeFixture(t, repo, "older.go", "package older\n")
+	gitFixture(t, repo, "add", "older.go")
+	gitFixture(t, repo, "commit", "-m", "Add older")
+	writeFixture(t, repo, "older.go", "package older\n// changed\n")
 	writeFixture(t, repo, "newer.go", "package newer\n")
 	gitFixture(t, repo, "commit", "--allow-empty", "-m", "Newest result")
 
@@ -1300,7 +1303,7 @@ func TestStaleReadsAreCanceled(t *testing.T) {
 	script := `#!/bin/sh
 actual_git="$GROVE_TEST_GIT"
 case " $* " in
-  *" status "*" -- older.go "*) read_kind=diff ;;
+  *" diff "*" -- older.go "*|*" status "*" -- older.go "*) read_kind=diff ;;
   *" log "*" --grep=Initial "*) read_kind=history ;;
 esac
 if [ -n "$read_kind" ]; then

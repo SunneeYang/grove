@@ -1,7 +1,6 @@
 package diff
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -224,7 +223,7 @@ func (s *Service) readSourcePair(ctx context.Context, repo string, pair sourcePa
 		}
 	}
 
-	// Phase 2: resolve git object OIDs and sizes in a single --batch-check call.
+	// Phase 2: resolve git object OIDs and sizes via pooled --batch-check.
 	if len(gitIndices) > 0 && hasNewlineGitSpec {
 		for _, idx := range gitIndices {
 			spec := sides[idx].src.ref + sides[idx].cleanPath
@@ -232,42 +231,33 @@ func (s *Service) readSourcePair(ctx context.Context, repo string, pair sourcePa
 		}
 		gitIndices = nil
 	} else if len(gitIndices) > 0 {
-		var stdin bytes.Buffer
-		for _, idx := range gitIndices {
-			stdin.WriteString(sides[idx].src.ref)
-			stdin.WriteString(sides[idx].cleanPath)
-			stdin.WriteByte('\n')
+		specs := make([]string, len(gitIndices))
+		for k, idx := range gitIndices {
+			specs[k] = sides[idx].src.ref + sides[idx].cleanPath
 		}
-		out, err := s.runner.RunWithStdin(ctx, repo, stdin.Bytes(), "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)")
+		metas, err := s.runner.CatFileBatchCheck(ctx, repo, specs)
 		if err != nil {
 			for _, idx := range gitIndices {
 				sides[idx].out.err = err
 			}
 			gitIndices = nil
 		} else {
-			lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
 			for k, idx := range gitIndices {
-				if k >= len(lines) {
+				if k >= len(metas) {
 					sides[idx].out.err = fmt.Errorf("missing git cat-file batch-check output for %q", sides[idx].cleanPath)
 					continue
 				}
-				line := lines[k]
-				if strings.HasSuffix(line, " missing") {
+				meta := metas[k]
+				if meta.Missing {
 					sides[idx].out.err = fmt.Errorf("git object not found for %q", sides[idx].cleanPath)
 					continue
 				}
-				fields := strings.Fields(line)
-				if len(fields) != 3 || !isHexHash(fields[0]) || fields[1] != "blob" {
+				if !isHexHash(meta.OID) || meta.Type != "blob" || meta.Size < 0 {
 					sides[idx].out.err = fmt.Errorf("invalid Git blob object for %q", sides[idx].cleanPath)
 					continue
 				}
-				size, parseErr := strconv.ParseInt(fields[2], 10, 64)
-				if parseErr != nil || size < 0 {
-					sides[idx].out.err = fmt.Errorf("invalid Git blob size for %q", sides[idx].cleanPath)
-					continue
-				}
-				sides[idx].out.oid = fields[0]
-				sides[idx].out.size = size
+				sides[idx].out.oid = meta.OID
+				sides[idx].out.size = meta.Size
 			}
 		}
 	}
@@ -302,12 +292,7 @@ func (s *Service) readSourcePair(ctx context.Context, repo string, pair sourcePa
 	}
 
 	runPhase3 := func() {
-		var stdin bytes.Buffer
-		for _, oid := range fetchOIDs {
-			stdin.WriteString(oid)
-			stdin.WriteByte('\n')
-		}
-		out, err := s.runner.RunWithStdin(ctx, repo, stdin.Bytes(), "cat-file", "--batch")
+		payloads, err := s.runner.CatFileBatch(ctx, repo, fetchOIDs, limit)
 		if err != nil {
 			for _, idx := range fetchIndices {
 				sides[idx].out.err = err
@@ -315,39 +300,13 @@ func (s *Service) readSourcePair(ctx context.Context, repo string, pair sourcePa
 			return
 		}
 		blobs := make(map[string][]byte, len(fetchOIDs))
-		pos := 0
-		for _, oid := range fetchOIDs {
-			nl := strings.IndexByte(out[pos:], '\n')
-			if nl < 0 {
-				err = fmt.Errorf("truncated git cat-file batch header")
-				break
-			}
-			header := out[pos : pos+nl]
-			pos += nl + 1
-			fields := strings.Fields(header)
-			if len(fields) != 3 || fields[0] != oid || fields[1] != "blob" {
-				err = fmt.Errorf("unexpected git cat-file batch header %q", header)
-				break
-			}
-			sz, parseErr := strconv.ParseInt(fields[2], 10, 64)
-			if parseErr != nil || sz < 0 || sz > limit || pos+int(sz) > len(out) {
-				err = fmt.Errorf("invalid git cat-file batch payload size")
-				break
-			}
-			data := make([]byte, sz)
-			copy(data, out[pos:pos+int(sz)])
-			blobs[oid] = data
-			pos += int(sz)
-			if pos < len(out) && out[pos] == '\n' {
-				pos++
+		for k, oid := range fetchOIDs {
+			if k < len(payloads) {
+				blobs[oid] = payloads[k]
 			}
 		}
 		for _, idx := range fetchIndices {
-			if err != nil {
-				sides[idx].out.err = err
-			} else {
-				sides[idx].out.data = blobs[sides[idx].out.oid]
-			}
+			sides[idx].out.data = blobs[sides[idx].out.oid]
 		}
 	}
 

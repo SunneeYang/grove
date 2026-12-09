@@ -1102,11 +1102,12 @@ func (c *Controller) refreshRepoSilentlyLocked(path string, fromFocus bool) {
 			operationErr error
 			reads        sync.WaitGroup
 		)
+		bgCtx := gitexec.WithBackground(c.ctx)
 		reads.Go(func() {
-			refreshed, refreshErr = ws.RefreshRepo(c.ctx, path)
+			refreshed, refreshErr = ws.RefreshRepo(bgCtx, path)
 		})
 		reads.Go(func() {
-			operation, operationErr = branchSvc.OperationState(c.ctx, path)
+			operation, operationErr = branchSvc.OperationState(bgCtx, path)
 		})
 		reads.Wait()
 		repos := ws.GetCached()
@@ -1161,7 +1162,7 @@ func (c *Controller) scanOnFocusLocked() {
 	c.focusScanRunning, c.lastFocusScan = true, time.Now()
 	ws := c.services.Load().workspace
 	c.startLocked(func() {
-		_, err := ws.ScanAll(c.ctx)
+		_, err := ws.ScanAll(gitexec.WithBackground(c.ctx))
 		var repos []model.RepoSummary
 		if err == nil {
 			repos = ws.GetCached()
@@ -2062,6 +2063,23 @@ func (c *Controller) loadDiffWithOptionsLocked(keepExisting bool) {
 		Staged: c.vm.SelectedFileStaged, Force: c.diffForced, Highlight: true, IgnoreWhitespace: c.vm.IgnoreWhitespace,
 		TableDiffOptions: diff.TableDiffOptions{Format: c.vm.TableFormat, Keys: c.vm.TableKeys, AlignByRow: c.vm.TableAlignByRow},
 	}
+	if !keepExisting && stashed == nil {
+		var list []model.FileChange
+		switch {
+		case tab == views.TabHistory && compare != "":
+			list = c.vm.CompareFiles
+		case tab == views.TabHistory:
+			list = c.vm.CommitFiles
+		default:
+			list = c.vm.Changes
+		}
+		for _, f := range list {
+			if f.Path == path && (tab == views.TabHistory || f.Staged == options.Staged) {
+				options.KnownStatus, options.KnownOldPath = f.Status, f.OldPath
+				break
+			}
+		}
+	}
 	services := c.services.Load()
 	c.loadDiffPhasesWithCacheLocked(target, keepExisting, cacheable, cacheKey, func(ctx context.Context, publish func(model.FileDiff)) (model.FileDiff, error) {
 		options.PublishPreview = publish
@@ -2241,7 +2259,7 @@ func (c *Controller) runIdlePrefetchLocked() {
 
 func (c *Controller) startPrefetchLocked(work func(context.Context) (func(), error)) {
 	c.prefetchRequest.stop()
-	ctx, cancel := context.WithCancel(c.ctx)
+	ctx, cancel := context.WithCancel(gitexec.WithBackground(c.ctx))
 	c.prefetchRequest.cancel = cancel
 	generation := c.prefetchRequest.generation
 	c.startLocked(func() {
@@ -2996,7 +3014,7 @@ func (c *Controller) loadHealthLocked() {
 	repo := c.vm.SelectedRepoPath
 	c.vm.HealthLoading = true
 	loadLocked(c, &c.healthRequest, func(ctx context.Context) (model.HealthReport, error) {
-		return c.services.Load().health.CheckRepo(ctx, repo)
+		return c.services.Load().health.CheckRepo(gitexec.WithBackground(ctx), repo)
 	}, func(report model.HealthReport, err error) {
 		c.vm.HealthLoading, c.vm.HealthReport = false, &report
 		c.healthStatus[repo] = report.Status

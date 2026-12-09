@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"grove/cmd/grove-gui/views"
+	"grove/internal/core/gitexec"
 	"grove/internal/core/lfs"
 	"grove/internal/core/model"
 )
@@ -34,7 +35,7 @@ func (c *Controller) loadRepoFeaturesLocked() {
 	c.vm.GitFlowLoading, c.vm.LFSStatusLoading = true, true
 	services := c.services.Load()
 	loadLocked(c, &c.flowRequest, func(ctx context.Context) (model.GitFlowConfig, error) {
-		return services.gitFlow.Detect(ctx, target)
+		return services.gitFlow.Detect(gitexec.WithBackground(ctx), target)
 	}, func(cfg model.GitFlowConfig, err error) {
 		c.vm.GitFlowLoading = false
 		if err == nil {
@@ -47,7 +48,7 @@ func (c *Controller) loadRepoFeaturesLocked() {
 		c.vm.LFSFilesLoading = true
 	}
 	loadLocked(c, &c.lfsStatusRequest, func(ctx context.Context) (model.LFSStatus, error) {
-		return services.lfs.Status(ctx, target)
+		return services.lfs.Status(gitexec.WithBackground(ctx), target)
 	}, func(status model.LFSStatus, err error) {
 		c.vm.LFSStatusLoading = false
 		c.vm.LFSStatus = status

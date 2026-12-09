@@ -78,6 +78,7 @@ func runApp(cfgPath string) error {
 	}
 	bus := eventbus.New()
 	runner := gitexec.NewRunner(max(cfg.ScanConcurrency, cfg.FetchConcurrency))
+	defer runner.Close()
 	highlighter := highlight.NewDefault()
 	wt := worktree.NewService(runner, cfg)
 

@@ -536,6 +536,9 @@ func discardSelectedChanges(vm *ViewModel, act Actions) bool {
 }
 
 func stagedChangeCount(vm *ViewModel) int {
+	if vm.ChangesRevision != 0 {
+		return vm.StagedChangeCount
+	}
 	n := 0
 	for _, f := range vm.Changes {
 		if f.Staged && !vm.IsConflicted(f) {
@@ -546,6 +549,9 @@ func stagedChangeCount(vm *ViewModel) int {
 }
 
 func hasStagedChanges(vm *ViewModel) bool {
+	if vm.ChangesRevision != 0 {
+		return vm.StagedChangeCount > 0
+	}
 	for _, f := range vm.Changes {
 		if f.Staged && !vm.IsConflicted(f) {
 			return true
