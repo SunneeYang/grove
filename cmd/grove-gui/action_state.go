@@ -32,7 +32,7 @@ func (c *Controller) adjustFontSizes(uiDelta, monoDelta int, reset bool) {
 		}
 		uiConfig := c.vm.Config.UI
 		uiConfig.FontSize, uiConfig.MonoFontSize = m.UISize, m.MonoSize
-		c.changeUILocked(uiConfig)
+		c.changeUIDebouncedLocked(uiConfig)
 		if !c.vm.SettingsOpen {
 			c.toastLocked(views.ToastInfo, fmt.Sprintf("Font size: UI %dpx · Code %dpx", m.UISize, m.MonoSize))
 		}
@@ -47,10 +47,12 @@ func (c *Controller) setCommitFileFilter(path string) {
 			return false
 		}
 		c.vm.CommitFileFilter = path
+		c.stopCommitSearchTimerLocked()
 		c.closeStashLocked()
 		if path != "" {
 			c.vm.MiddleTab = views.TabHistory
-			c.vm.CommitSearch, c.vm.FileFilter = "", ""
+			c.vm.CommitSearch = ""
+			c.setFileFilterLocked("")
 			c.clearDiscardLocked()
 		}
 		c.restartHistoryLocked()
@@ -100,6 +102,7 @@ func (c *Controller) openActionDialogLocked(d views.ActionDialog) bool {
 	if d.Kind == views.ActionBranchDrop && (d.Source.FullRef == "" || d.Target.FullRef == "" || d.Source.FullRef == d.Target.FullRef) {
 		return false
 	}
+	c.tagDetailRequest.stop()
 	c.actionDialogID++
 	d.ID = c.actionDialogID
 	c.vm.ActionDialog = &d
@@ -181,7 +184,9 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 					c.branchStateRequest.stop()
 					c.vm.BranchesLoading = false
 					c.vm.OperationState = operation
-					c.vm.RepoOperations[target] = operation.Kind
+					c.vm.RefsRevision++
+					c.vm.ChangesRevision++
+					c.setRepoOperationLocked(target, operation.Kind)
 					if active := c.vm.ActionDialog; active != nil && active.ID == id {
 						c.vm.ActionDialog = nil
 					}
@@ -368,7 +373,7 @@ func (c *Controller) selectStash(item model.StashItem) {
 		c.vm.CompareFilesLoading = false
 		c.closeStashLocked()
 		c.clearDiffLocked()
-		c.vm.FileFilter = ""
+		c.setFileFilterLocked("")
 		c.clearDiscardLocked()
 		c.vm.SelectedStash = &item
 		c.loadStashFilesLocked()
@@ -397,7 +402,7 @@ func (c *Controller) closeStashLocked() {
 	if c.vm.SelectedStash != nil {
 		c.stashFilesRequest.stop()
 		c.vm.SelectedStash, c.vm.StashFiles, c.vm.StashFilesLoading = nil, nil, false
-		c.vm.FileFilter = ""
+		c.setFileFilterLocked("")
 		c.clearDiffLocked()
 	}
 }

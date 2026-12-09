@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"sync"
 
 	"grove/cmd/grove-gui/views"
@@ -73,8 +74,13 @@ func (c *Controller) loadBranchStateLocked() {
 		reads.Wait()
 		return state, errors.Join(operationErr, branchErr, tagsErr, state.stashErr)
 	}, func(state branchState, err error) {
+		prevConflicts := c.vm.OperationState.ConflictFiles
 		c.vm.BranchesLoading = false
 		c.vm.Branches, c.vm.Tags, c.vm.OperationState = state.branches, state.tags, state.operation
+		c.vm.RefsRevision++
+		if !slices.Equal(prevConflicts, state.operation.ConflictFiles) {
+			c.vm.ChangesRevision++
+		}
 		c.highlightCurrentBranchLocked()
 		if state.stashErr == nil {
 			c.vm.Stashes = state.stashes
@@ -94,9 +100,9 @@ func (c *Controller) loadBranchStateLocked() {
 			entry.step, entry.total = state.progress.Step, state.progress.Total
 		}
 		if state.operation.InProgress {
-			c.vm.RepoOperations[target] = state.operation.Kind
+			c.setRepoOperationLocked(target, state.operation.Kind)
 		} else {
-			delete(c.vm.RepoOperations, target)
+			c.setRepoOperationLocked(target, model.OpNone)
 		}
 		c.showErrorLocked(err)
 	})

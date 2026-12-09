@@ -9,11 +9,14 @@ import (
 	"grove/internal/core/model"
 )
 
+const maxWordDiffCells = 65_536
+
 func ComputeWordDiff(diff *model.FileDiff) {
 	computeWordDiff(context.Background(), diff)
 }
 
 func computeWordDiff(ctx context.Context, diff *model.FileDiff) {
+	var scratch []uint16
 	for _, hunk := range diff.Hunks {
 		lines := hunk.Lines
 		for i := 0; i < len(lines); {
@@ -36,7 +39,7 @@ func computeWordDiff(ctx context.Context, diff *model.FileDiff) {
 				if ctx.Err() != nil {
 					return
 				}
-				markWordPair(&lines[start+j], &lines[middle+j])
+				markWordPair(ctx, &lines[start+j], &lines[middle+j], &scratch)
 			}
 		}
 	}
@@ -48,7 +51,7 @@ type wordSegment struct {
 }
 
 func wordSegments(text string) []wordSegment {
-	var segments []wordSegment
+	segments := make([]wordSegment, 0, min(len(text)/2+1, 256))
 	last := byte(0)
 	for i, r := range text {
 		var kind byte
@@ -72,7 +75,7 @@ func wordSegments(text string) []wordSegment {
 	return segments
 }
 
-func markWordPair(old, next *model.DiffLine) {
+func markWordPair(ctx context.Context, old, next *model.DiffLine, scratch *[]uint16) {
 	if old.Text == next.Text || !utf8.ValidString(old.Text) || !utf8.ValidString(next.Text) {
 		return
 	}
@@ -95,24 +98,43 @@ func markWordPair(old, next *model.DiffLine) {
 		suffix++
 	}
 	n, m := len(a)-suffix-prefix, len(b)-suffix-prefix
+	if n*m > maxWordDiffCells {
+		return
+	}
 	if n > 0 && m > 0 {
 		stride := m + 1
-		grid := make([]uint16, (n+1)*stride)
+		need := (n + 1) * stride
+		if cap(*scratch) < need {
+			*scratch = make([]uint16, need)
+		} else {
+			*scratch = (*scratch)[:need]
+			clear(*scratch)
+		}
+		grid := *scratch
+		aMid := a[prefix : prefix+n]
+		bMid := b[prefix : prefix+m]
+		oldText, nextText := old.Text, next.Text
 		for i := n - 1; i >= 0; i-- {
+			if i&31 == 0 && ctx.Err() != nil {
+				return
+			}
+			ai := oldText[aMid[i].start:aMid[i].end]
+			row := i * stride
+			nextRow := row + stride
 			for j := m - 1; j >= 0; j-- {
-				at := i*stride + j
-				if equal(prefix+i, prefix+j) {
-					grid[at] = 1 + grid[at+stride+1]
+				at := row + j
+				if ai == nextText[bMid[j].start:bMid[j].end] {
+					grid[at] = 1 + grid[nextRow+j+1]
 				} else {
-					grid[at] = max(grid[at+1], grid[at+stride])
+					grid[at] = max(grid[at+1], grid[nextRow+j])
 				}
 			}
 		}
 		for i, j := 0, 0; i < n && j < m; {
 			at := i*stride + j
 			switch {
-			case equal(prefix+i, prefix+j):
-				a[prefix+i].matched, b[prefix+j].matched = true, true
+			case oldText[aMid[i].start:aMid[i].end] == nextText[bMid[j].start:bMid[j].end]:
+				aMid[i].matched, bMid[j].matched = true, true
 				i++
 				j++
 			case grid[at+1] > grid[at+stride]:
@@ -147,7 +169,7 @@ func markWordSegments(line *model.DiffLine, segments []wordSegment) {
 	if remaining != "" {
 		tokens = []model.HighlightToken{{Text: line.Text, Type: "plain"}}
 	}
-	var result []model.HighlightToken
+	result := make([]model.HighlightToken, 0, len(tokens))
 	offset, i := 0, 0
 	for _, tok := range tokens {
 		end := offset + len(tok.Text)

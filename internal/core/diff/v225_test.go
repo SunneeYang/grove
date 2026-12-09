@@ -11,15 +11,15 @@ import (
 func TestTableFormatsAndKeys(t *testing.T) {
 	compare := func(t *testing.T, before, after string, opts TableDiffOptions) model.TableSheetDiff {
 		t.Helper()
-		old, err := readTable([]byte(before), "config.csv")
+		old, err := readTable(t.Context(), []byte(before), "config.csv")
 		if err != nil {
 			t.Fatal(err)
 		}
-		next, err := readTable([]byte(after), "config.csv")
+		next, err := readTable(t.Context(), []byte(after), "config.csv")
 		if err != nil {
 			t.Fatal(err)
 		}
-		sheets, err := compareTables(old, next, opts)
+		sheets, err := compareTables(t.Context(), old, next, opts)
 		if err != nil || len(sheets) != 1 {
 			t.Fatalf("compareTables = %+v, %v", sheets, err)
 		}
@@ -113,11 +113,11 @@ func TestTableFormatsAndKeys(t *testing.T) {
 				`<row r="2"><c r="A2"><v>1</v></c><c r="B2" t="inlineStr"><is><t>sword</t></is></c><c r="K2" s="5"/><c r="U2" s="5"/></row>` +
 				`</sheetData></worksheet>`,
 		}
-		book, err := readXLSX(workbookBytes(t, parts))
+		book, err := readXLSX(t.Context(), workbookBytes(t, parts))
 		if err != nil || len(book) != 1 || len(book[0].rows[0].values) != 2 || len(book[0].rows[1].values) != 2 {
 			t.Fatalf("XLSX styled empty cells widened rows: %+v, %v", book, err)
 		}
-		sheets, err := compareTables(book, book, TableDiffOptions{})
+		sheets, err := compareTables(t.Context(), book, book, TableDiffOptions{})
 		if err != nil || len(sheets) != 1 || len(sheets[0].Columns) != 2 {
 			t.Fatalf("XLSX ghost columns kept: %+v, %v", sheets, err)
 		}

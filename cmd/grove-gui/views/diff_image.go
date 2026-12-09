@@ -3,6 +3,9 @@ package views
 import (
 	"context"
 	"fmt"
+	"image"
+	"image/color"
+	"sync"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -179,14 +182,14 @@ func imageDiffModes(p theme.Palette, img *model.ImageDiff, images *decodedImageD
 						if actual && maxW > 0 && maxH > 0 {
 							ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.Scroll), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 								ui.Box().Style(s.Width(float32(maxW)), s.Height(float32(maxH)), s.NoShrink(true)).Children(func() {
-									ui.Image(func() ui.ImageSource { return before }).Label("Before image").Style(overlay, s.Opacity(func() float32 { return float32(1 - opacity.Get()) }))
-									ui.Image(func() ui.ImageSource { return after }).Label("After image").Style(overlay, s.Opacity(func() float32 { return float32(opacity.Get()) }))
+									staticImage(before).Label("Before image").Style(overlay, ui.LiveOpacity(func() float32 { return float32(1 - opacity.Get()) }))
+									staticImage(after).Label("After image").Style(overlay, ui.LiveOpacity(func() float32 { return float32(opacity.Get()) }))
 								})
 							})
 							return
 						}
-						ui.Image(func() ui.ImageSource { return before }).Label("Before image").Style(overlay, s.Opacity(func() float32 { return float32(1 - opacity.Get()) }))
-						ui.Image(func() ui.ImageSource { return after }).Label("After image").Style(overlay, s.Opacity(func() float32 { return float32(opacity.Get()) }))
+						staticImage(before).Label("Before image").Style(overlay, ui.LiveOpacity(func() float32 { return float32(1 - opacity.Get()) }))
+						staticImage(after).Label("After image").Style(overlay, ui.LiveOpacity(func() float32 { return float32(opacity.Get()) }))
 					})
 				})
 			case 2:
@@ -273,10 +276,21 @@ func imageComparisonCard(p theme.Palette, title string, side *model.ImageSide, s
 	})
 }
 
+func staticImage(src ui.ImageSource) *ui.ImageElement {
+	switch s := src.(type) {
+	case *ui.Bitmap:
+		return ui.Image(s)
+	case *ui.SVG:
+		return ui.Image(s)
+	default:
+		return ui.Image(func() ui.ImageSource { return src })
+	}
+}
+
 func renderDiffImage(src ui.ImageSource, label string, w, h int, actual bool) {
 	if actual && w > 0 && h > 0 {
 		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.Scroll), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-			ui.Image(func() ui.ImageSource { return src }).Label(label).Style(s.Width(float32(w)), s.Height(float32(h)), s.NoShrink(true))
+			staticImage(src).Label(label).Style(s.Width(float32(w)), s.Height(float32(h)), s.NoShrink(true))
 		})
 		return
 	}
@@ -284,18 +298,52 @@ func renderDiffImage(src ui.ImageSource, label string, w, h int, actual bool) {
 }
 
 func fillDiffImage(src ui.ImageSource, label string) {
-	ui.Image(func() ui.ImageSource { return src }).Label(label).Style(s.Width(s.Fill), s.Height(s.Fill), s.MaxWidth(s.Fill), s.MaxHeight(s.Fill))
+	staticImage(src).Label(label).Style(s.Width(s.Fill), s.Height(s.Fill), s.MaxWidth(s.Fill), s.MaxHeight(s.Fill))
+}
+
+var (
+	checkerboardMu    sync.Mutex
+	checkerboardCache = map[s.Color]*ui.Bitmap{}
+)
+
+func cachedCheckerboard(c s.Color) *ui.Bitmap {
+	checkerboardMu.Lock()
+	defer checkerboardMu.Unlock()
+	if bmp := checkerboardCache[c]; bmp != nil {
+		return bmp
+	}
+	const tile = 12
+	const size = 240
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
+	col := color.NRGBA{R: c.R, G: c.G, B: c.B, A: c.A}
+	for row := 0; row < size/tile; row++ {
+		for x0 := (row % 2) * tile; x0 < size; x0 += tile * 2 {
+			y0 := row * tile
+			for y := y0; y < y0+tile; y++ {
+				for x := x0; x < x0+tile; x++ {
+					img.SetNRGBA(x, y, col)
+				}
+			}
+		}
+	}
+	bmp := ui.NewBitmap(img).Pixelated()
+	checkerboardCache[c] = bmp
+	return bmp
 }
 
 func imageCheckerboard(p theme.Palette) ui.Element {
+	bmp := cachedCheckerboard(p.BgControl)
+	_, tileSize := bmp.Size()
+	sz := float32(tileSize)
 	return ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.MinWidth(0),
 		s.Background(p.BgPane), s.Overflow(s.Clip), s.Radius(theme.RadiusMd),
 		s.Align(s.Center), s.Justify(s.Center)).
 		Draw(func(painter *ui.Painter, rect ui.Rect) {
-			const tile = 12
-			for y, row := float32(0), 0; y < rect.H; y, row = y+tile, row+1 {
-				for x := float32(row%2) * tile; x < rect.W; x += tile * 2 {
-					painter.Fill(ui.Rect{X: rect.X + x, Y: rect.Y + y, W: min(tile, rect.W-x), H: min(tile, rect.H-y)}, p.BgControl, 0)
+			for y := float32(0); y < rect.H; y += sz {
+				h := min(sz, rect.H-y)
+				for x := float32(0); x < rect.W; x += sz {
+					w := min(sz, rect.W-x)
+					painter.ImageRegion(bmp, ui.Rect{W: w, H: h}, ui.Rect{X: rect.X + x, Y: rect.Y + y, W: w, H: h})
 				}
 			}
 		})

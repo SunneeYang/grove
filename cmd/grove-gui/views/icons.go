@@ -1,6 +1,8 @@
 package views
 
 import (
+	"fmt"
+
 	"grove/cmd/grove-gui/theme"
 
 	s "github.com/egoist/mygo/style"
@@ -11,33 +13,30 @@ type vectorIcon func(s.Color) ui.Element
 
 type scaledIcon struct {
 	width, height float32
-	path          *ui.Path
+	path          *ui.SVG
 }
 
 func makeIcon(width, height float32, data string) scaledIcon {
+	doc := fmt.Sprintf(
+		`<svg xmlns="http://www.w3.org/2000/svg" width="%g" height="%g" viewBox="0 0 %g %g" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="%s"/></svg>`,
+		width, height, width, height, data,
+	)
 	return scaledIcon{
 		width:  width,
 		height: height,
-		path:   ui.MustParsePath(data).Cap(ui.RoundCap).Join(ui.RoundJoin),
+		path:   ui.MustParseSVG([]byte(doc)),
 	}
 }
 
 func (ic scaledIcon) at(size float32, color s.Color) ui.Element {
 	scale := size / max(ic.width, ic.height)
 	w, h := ic.width*scale, ic.height*scale
-	stroke := (1.25 + max(0, scale-1)*0.35) / scale
-	return ui.Box().Style(s.Width(w), s.Height(h), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
-		p.Transform(ui.Scaling(scale, scale).Then(ui.Translation(r.X, r.Y)), func() {
-			p.StrokePath(ic.path, stroke, color)
-		})
-	})
+	return ui.Icon(ic.path).Style(s.Width(w), s.Height(h), s.NoShrink(true), s.TextColor(color))
 }
 
 func (ic scaledIcon) fixed() vectorIcon {
 	return func(color s.Color) ui.Element {
-		return ui.Box().Style(s.Width(ic.width), s.Height(ic.height), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
-			p.Transform(ui.Translation(r.X, r.Y), func() { p.StrokePath(ic.path, 1.25, color) })
-		})
+		return ui.Icon(ic.path).Style(s.Width(ic.width), s.Height(ic.height), s.NoShrink(true), s.TextColor(color))
 	}
 }
 
@@ -101,21 +100,19 @@ func vecCircle(filled bool, color s.Color) ui.Element {
 	})
 }
 
+var branchIconSVG = ui.MustParseSVG([]byte(
+	`<svg xmlns="http://www.w3.org/2000/svg" width="11" height="10" viewBox="0 0 11 10">` +
+		`<path d="M3 2 V8 M3 6 C3 4 8 5 8 2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>` +
+		`<circle cx="3" cy="2" r="1.1" fill="currentColor"/>` +
+		`<circle cx="3" cy="8" r="1.1" fill="currentColor"/>` +
+		`<circle cx="8" cy="2" r="1.1" fill="currentColor"/>` +
+		`</svg>`,
+))
+
 func scaledBranchIcon(size float32, color s.Color) ui.Element {
 	scale := size / 11
 	w, h := 11*scale, 10*scale
-	stroke := (1.25 + max(0, scale-1)*0.35) / scale
-	return ui.Box().Style(s.Width(w), s.Height(h), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
-		p.Transform(ui.Scaling(scale, scale).Then(ui.Translation(r.X, r.Y)), func() {
-			var path ui.Path
-			path.Cap(ui.RoundCap)
-			path.MoveTo(3, 2).LineTo(3, 8).MoveTo(3, 6).CubeTo(3, 4, 8, 5, 8, 2)
-			for _, dot := range []ui.Point{{X: 3, Y: 2}, {X: 3, Y: 8}, {X: 8, Y: 2}} {
-				p.Fill(ui.Rect{X: dot.X - 1.1, Y: dot.Y - 1.1, W: 2.2, H: 2.2}, color, 1.1)
-			}
-			p.StrokePath(&path, stroke, color)
-		})
-	})
+	return ui.Icon(branchIconSVG).Style(s.Width(w), s.Height(h), s.NoShrink(true), s.TextColor(color))
 }
 
 var (

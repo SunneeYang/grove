@@ -24,10 +24,17 @@ const (
 	sidebarAddWorktree
 )
 
+type sidebarGroupMeta struct {
+	name       string
+	repoCount  int
+	dirtyCount int
+	collapsed  bool
+}
+
 type sidebarNode struct {
 	key        string
 	kind       sidebarNodeKind
-	group      GroupSection
+	group      sidebarGroupMeta
 	repo       model.RepoSummary
 	worktree   model.WorktreeInfo
 	isLastWT   bool
@@ -63,21 +70,42 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 			s.Overflow(s.Clip),
 		).
 		Children(func() {
+			type sidebarHeaderKey struct {
+				palette    theme.Palette
+				compact    bool
+				busy       bool
+				hasRepos   bool
+				fetchTip   string
+				pullTip    string
+				refreshTip string
+			}
 			ui.Row().Style(
 				s.Width(s.Fill), s.Height(func() s.Length { return s.Px(palette().SubHeaderHeight) }), s.NoShrink(true),
 				s.Padding(0, 8, 0, 10), s.Gap(4), s.Align(s.Center),
 				s.Background(sidebarBg),
 				s.BorderWidth(0, 0, 1, 0), s.BorderColor(func() s.Color { return palette().BorderHairline }),
 			).Children(func() {
-				ui.Dynamic(func() {
+				ui.DynamicOn(func() sidebarHeaderKey {
 					p, vm := palette(), read()
+					btnSz := max(24, min(32, p.SearchHeight))
+					shortcuts := ResolveShortcutsFor(vm)
+					return sidebarHeaderKey{
+						palette:    p,
+						compact:    width() < 3*btnSz+4+24,
+						busy:       toolbarBusy(vm),
+						hasRepos:   vm.TotalRepos > 0,
+						fetchTip:   shortcuts.TooltipWithShortcut("Fetch All Repositories", CmdFetchAll),
+						pullTip:    shortcuts.TooltipWithShortcut("Pull All Repositories FF-Only", CmdPullAll),
+						refreshTip: shortcuts.TooltipWithShortcut("Refresh All Repositories", CmdRefreshAll),
+					}
+				}, func(key sidebarHeaderKey) {
+					p := key.palette
 					ui.Text("REPOS").Style(
 						s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Semibold),
 						s.LetterSpacing(0.6), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"),
 					)
 					btnSz := max(24, min(32, p.SearchHeight))
-					compact := width() < 3*btnSz+4+24
-					workspaceToolbarActions(p, vm, act, compact, btnSz)
+					workspaceToolbarActions(p, key.busy, key.hasRepos, key.fetchTip, key.pullTip, key.refreshTip, act, key.compact, btnSz)
 				})
 			})
 			// Keep repository filters together above the list.
@@ -101,35 +129,50 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 					s.Radius(theme.RadiusMd),
 				)
 
-				ui.Dynamic(func() {
-					vm, p := *read(), palette()
+				type sidebarFilterKey struct {
+					palette    theme.Palette
+					filter     FilterMode
+					totalRepos int
+					dirtyRepos int
+					warnRepos  int
+				}
+				ui.DynamicOn(func() sidebarFilterKey {
+					vm := read()
+					return sidebarFilterKey{
+						palette:    palette(),
+						filter:     vm.Filter,
+						totalRepos: vm.TotalRepos,
+						dirtyRepos: vm.DirtyRepos,
+						warnRepos:  vm.WarnRepos,
+					}
+				}, func(key sidebarFilterKey) {
+					p := key.palette
 					ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-						FilterChip(p, "All", vm.Filter == FilterAll, vm.TotalRepos, func() {
+						FilterChip(p, "All", key.filter == FilterAll, key.totalRepos, func() {
 							if act.SetFilter != nil {
 								act.SetFilter(FilterAll)
 							}
 						})
-						FilterChip(p, "Dirty", vm.Filter == FilterDirty, vm.DirtyRepos, func() {
+						FilterChip(p, "Dirty", key.filter == FilterDirty, key.dirtyRepos, func() {
 							if act.SetFilter != nil {
 								act.SetFilter(FilterDirty)
 							}
 						})
-						FilterChip(p, "WT", vm.Filter == FilterMultiWT, -1, func() {
+						FilterChip(p, "WT", key.filter == FilterMultiWT, -1, func() {
 							if act.SetFilter != nil {
 								act.SetFilter(FilterMultiWT)
 							}
 						}).Tooltip("Worktrees")
-						FilterChip(p, "Health", vm.Filter == FilterHealth, vm.WarnRepos, func() {
+						FilterChip(p, "Health", key.filter == FilterHealth, key.warnRepos, func() {
 							if act.SetFilter != nil {
 								act.SetFilter(FilterHealth)
 							}
 						})
 					})
-
 				})
 			})
 
-			ui.Dynamic(func() { HairlineH(palette()) })
+			ui.DynamicOn(palette, func(p theme.Palette) { HairlineH(p) })
 			ui.DynamicOn(func() bool { return len(nodes.Get()) != 0 }, func(hasRepos bool) {
 				if !hasRepos {
 					ui.Dynamic(func() { sidebarEmpty(palette(), *read(), act) })
@@ -249,9 +292,8 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 		})
 }
 
-func workspaceToolbarActions(p theme.Palette, vm *ViewModel, act Actions, compact bool, btnSz float32) {
-	busy := toolbarBusy(vm)
-	batchDisabled := busy || vm.TotalRepos == 0
+func workspaceToolbarActions(p theme.Palette, busy, hasRepos bool, fetchLabel, pullLabel, refreshLabel string, act Actions, compact bool, btnSz float32) {
+	batchDisabled := busy || !hasRepos
 	fetchAll := func() {
 		if act.BatchFetch != nil {
 			act.BatchFetch("")
@@ -263,10 +305,6 @@ func workspaceToolbarActions(p theme.Palette, vm *ViewModel, act Actions, compac
 		}
 	}
 	iconSz := max(12, p.ToolbarIconSize-2)
-	shortcuts := ResolveShortcutsFor(vm)
-	fetchLabel := shortcuts.TooltipWithShortcut("Fetch All Repositories", CmdFetchAll)
-	pullLabel := shortcuts.TooltipWithShortcut("Pull All Repositories FF-Only", CmdPullAll)
-	refreshLabel := shortcuts.TooltipWithShortcut("Refresh All Repositories", CmdRefreshAll)
 	if compact {
 		toolbarScaledIconButton(p, "Workspace sync actions", "Workspace sync actions", icFetch, btnSz, iconSz, false, nil).
 			PopoverMenuButton(func(menu *ui.Menu) {
@@ -286,13 +324,25 @@ func workspaceToolbarActions(p theme.Palette, vm *ViewModel, act Actions, compac
 func flattenSidebar(vm ViewModel) []sidebarNode {
 	var nodes []sidebarNode
 	for i, g := range vm.Groups {
+		dirty := 0
+		for _, r := range g.Repos {
+			if r.StagedCount > 0 || r.UnstagedCount > 0 || r.UntrackedCount > 0 {
+				dirty++
+			}
+		}
+		collapsed := vm.CollapsedGroups[g.Name]
 		nodes = append(nodes, sidebarNode{
-			key:        "g:" + g.Name,
-			kind:       sidebarGroup,
-			group:      g,
+			key:  "g:" + g.Name,
+			kind: sidebarGroup,
+			group: sidebarGroupMeta{
+				name:       g.Name,
+				repoCount:  len(g.Repos),
+				dirtyCount: dirty,
+				collapsed:  collapsed,
+			},
 			firstGroup: i == 0,
 		})
-		if vm.CollapsedGroups[g.Name] {
+		if collapsed {
 			continue
 		}
 		for _, repo := range g.Repos {
@@ -350,8 +400,8 @@ func sidebarEmpty(p theme.Palette, vm ViewModel, act Actions) {
 
 type groupDragPayload struct{ Name string }
 
-func sidebarGroupRow(palette func() theme.Palette, read func() *ViewModel, group GroupSection, first bool, act Actions, draggingGroup, dragOverGroup *ui.Signal[string]) {
-	name := group.Name
+func sidebarGroupRow(palette func() theme.Palette, read func() *ViewModel, group sidebarGroupMeta, first bool, act Actions, draggingGroup, dragOverGroup *ui.Signal[string]) {
+	name := group.name
 	hovered := ui.NewSignal(false)
 	row := ui.Column().Style(s.Width(s.Fill)).OnHover(hovered.Set)
 	if !first {
@@ -397,7 +447,7 @@ func sidebarGroupRow(palette func() theme.Palette, read func() *ViewModel, group
 			return headerState{palette(), !read().CollapsedGroups[name]}
 		}, func(state headerState) {
 			p := state.palette
-			SectionHeader(p, name, len(group.Repos), state.expanded, func() {
+			SectionHeader(p, name, group.repoCount, state.expanded, func() {
 				if act.ToggleGroup != nil {
 					act.ToggleGroup(name)
 				}
@@ -591,17 +641,25 @@ func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo m
 		if act.SelectRepo != nil {
 			rowBtn = rowBtn.OnClick(func() { act.SelectRepo(repoPath) })
 		}
+		type repoRowBodyKey struct {
+			palette theme.Palette
+			compact bool
+		}
 		rowBtn.Children(func() {
-			ui.Dynamic(func() {
-				p, narrow := palette(), compact()
+			ui.DynamicOn(func() repoRowBodyKey {
+				return repoRowBodyKey{palette: palette(), compact: compact()}
+			}, func(key repoRowBodyKey) {
+				p, narrow := key.palette, key.compact
 				if !narrow {
-					ui.Dynamic(func() {
-						fg := p.TextMuted
-						if selected() && active() {
-							fg = p.Accent
-						}
-						vecRepoFolder(fg)
-					})
+					ui.Icon(icRepoFolder.path).Style(
+						s.Width(icRepoFolder.width), s.Height(icRepoFolder.height), s.NoShrink(true),
+						s.TextColor(func() s.Color {
+							if selected() && active() {
+								return p.Accent
+							}
+							return p.TextMuted
+						}),
+					)
 				}
 
 				nameMin := float32(44)

@@ -156,7 +156,8 @@ type ViewModel struct {
 	TableFormat                                                               string
 	TableKeys                                                                 []string
 	TableAlignByRow                                                           bool
-	CommitsRevision, DiffRevision                                             uint64
+	CommitsRevision, DiffRevision                                     uint64
+	SidebarRevision, RefsRevision, ChangesRevision, ShortcutsRevision uint64
 	CommitFileFilter                                                          string
 	HistorySortOrder                                                          model.CommitSortOrder
 	PullStrategy                                                              model.PullStrategy

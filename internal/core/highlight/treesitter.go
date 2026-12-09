@@ -3,10 +3,14 @@
 package highlight
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -66,39 +70,202 @@ var treeLanguages = map[string]func() *gotreesitter.Language{
 	".yml":   yaml.Language,
 }
 
-func highlightTreeDocument(ctx context.Context, filename string, source []byte, text string) [][]model.HighlightToken {
-	grammar := treeLanguages[strings.ToLower(filepath.Ext(filename))]
-	if grammar == nil || !utf8.ValidString(text) {
-		return nil
+var parserPools sync.Map // map[*gotreesitter.Language]*sync.Pool
+
+func acquireParser(lang *gotreesitter.Language) *gotreesitter.Parser {
+	poolAny, ok := parserPools.Load(lang)
+	if !ok {
+		newPool := &sync.Pool{New: func() any { return gotreesitter.NewParser(lang) }}
+		poolAny, _ = parserPools.LoadOrStore(lang, newPool)
 	}
-	return highlightTree(ctx, grammar(), source, text)
+	return poolAny.(*sync.Pool).Get().(*gotreesitter.Parser)
 }
 
-func highlightTree(ctx context.Context, lang *gotreesitter.Language, source []byte, text string) [][]model.HighlightToken {
-	if ctx.Err() != nil {
-		return nil
+func releaseParser(lang *gotreesitter.Language, p *gotreesitter.Parser) {
+	p.SetCancellationFlag(nil)
+	p.SetTimeoutMicros(0)
+	p.SetParseWorkLimits(gotreesitter.ParseWorkLimits{})
+	if poolAny, ok := parserPools.Load(lang); ok {
+		poolAny.(*sync.Pool).Put(p)
 	}
-	parser := gotreesitter.NewParser(lang)
+}
+
+func parseTree(ctx context.Context, lang *gotreesitter.Language, source []byte, deterministicSmall bool) (*gotreesitter.Tree, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	parser := acquireParser(lang)
+	defer releaseParser(lang, parser)
+
+	parser.SetMemoryBudgetBytes(64 << 20)
+	if deterministicSmall && len(source) <= 8192 {
+		// Use a deterministic budget for small files so first-use grammar setup
+		// and race instrumentation cannot consume the entire parse allowance.
+		parser.SetTimeoutMicros(0)
+		parser.SetParseWorkLimits(gotreesitter.ParseWorkLimits{IterationLimit: max(20_000, len(source)*64)})
+	} else {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancel()
+		parser.SetParseWorkLimits(gotreesitter.ParseWorkLimits{})
+		parser.SetTimeoutMicros(250_000)
+	}
 	var cancelled uint32
 	if ctx.Done() != nil {
 		parser.SetCancellationFlag(&cancelled)
 		stop := context.AfterFunc(ctx, func() { atomic.StoreUint32(&cancelled, 1) })
 		defer stop()
 	}
-	parser.SetMemoryBudgetBytes(64 << 20)
-	// Use a deterministic budget for small files so first-use grammar setup
-	// and race instrumentation cannot consume the entire parse allowance.
-	if len(source) <= 8192 {
-		parser.SetParseWorkLimits(gotreesitter.ParseWorkLimits{IterationLimit: max(20_000, len(source)*64)})
-	} else {
-		parser.SetTimeoutMicros(250_000)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	tree, err := parser.Parse(source)
+	return parser.Parse(source)
+}
+
+func validateParsedTree(ctx context.Context, src []byte, tree *gotreesitter.Tree, err error) string {
+	if ctx.Err() != nil {
+		return "budget"
+	}
+	if bytes.IndexByte(src, 0) >= 0 {
+		return "invalid-syntax"
+	}
+	if err != nil || tree == nil {
+		return "invalid-syntax"
+	}
+	if tree.RetryStopReason() != gotreesitter.ParseStopNone {
+		return "budget"
+	}
+	if tree.ParseStoppedEarly() {
+		switch tree.ParseStopReason() {
+		case gotreesitter.ParseStopNoStacksAlive, gotreesitter.ParseStopTokenSourceEOF, gotreesitter.ParseStopAcceptedPrefix:
+			return "invalid-syntax"
+		default:
+			return "budget"
+		}
+	}
+	root := tree.RootNode()
+	if root == nil || root.HasErrorOrMissing() {
+		return "invalid-syntax"
+	}
+	return ""
+}
+
+func syntaxLineCount(src []byte) int {
+	n := bytes.Count(src, []byte{'\n'})
+	if len(src) > 0 && src[len(src)-1] != '\n' {
+		n++
+	}
+	return n
+}
+
+func highlightTreeDocument(ctx context.Context, filename string, source []byte, text string) ([][]model.HighlightToken, bool) {
+	grammar := treeLanguages[strings.ToLower(filepath.Ext(filename))]
+	if grammar == nil || !utf8.ValidString(text) {
+		return nil, false
+	}
+	if ctx.Err() != nil {
+		return nil, true
+	}
+	lang := grammar()
+	tree, err := parseTree(ctx, lang, source, true)
 	if tree == nil {
-		return nil
+		return nil, true
 	}
 	defer tree.Release()
 	if err != nil || ctx.Err() != nil || tree.ParseStoppedEarly() {
+		return nil, true
+	}
+	return extractHighlightTokens(ctx, tree.RootNode(), lang, text), true
+}
+
+func analyzeTreeDocument(ctx context.Context, filename string, src []byte, text string, opts DocumentAnalysisOptions) (DocumentAnalysis, bool) {
+	var res DocumentAnalysis
+	grammar := treeLanguages[strings.ToLower(filepath.Ext(filename))]
+	if grammar == nil {
+		if opts.NeedStructure {
+			res.StructureReason = "unsupported-language"
+		}
+		if opts.NeedYAML {
+			res.YAMLErr = errors.New("unsupported language")
+		}
+		return res, false
+	}
+	if ctx.Err() != nil {
+		res.TokensHandled = opts.NeedHighlight
+		if opts.NeedStructure {
+			res.StructureReason = "budget"
+		}
+		if opts.NeedYAML {
+			res.YAMLErr = errors.New("budget")
+		}
+		return res, true
+	}
+	if !utf8.Valid(src) {
+		if opts.NeedStructure {
+			res.StructureReason = "invalid-syntax"
+		}
+		if opts.NeedYAML {
+			res.YAMLErr = errors.New("invalid syntax")
+		}
+		return res, false
+	}
+	lang := grammar()
+	res.Structure.Language = lang.Name
+	lineCount := syntaxLineCount(src)
+	structOK := opts.NeedStructure && len(src) <= MaxStructureBytes && lineCount <= maxSyntaxLines
+	yamlOK := opts.NeedYAML && len(src) <= opts.DataLimit && lineCount <= maxSyntaxLines
+	tomlOK := opts.NeedTOML && len(src) <= opts.DataLimit && lineCount <= maxSyntaxLines
+	if !opts.NeedHighlight && !structOK && !yamlOK && !tomlOK {
+		if opts.NeedStructure {
+			res.StructureReason = "budget"
+		}
+		if opts.NeedYAML {
+			res.YAMLErr = errors.New("budget")
+		}
+		return res, true
+	}
+	tree, err := parseTree(ctx, lang, src, true)
+	if tree != nil {
+		defer tree.Release()
+	}
+	if opts.NeedHighlight {
+		res.TokensHandled = true
+		if err == nil && ctx.Err() == nil && tree != nil && !tree.ParseStoppedEarly() {
+			res.Tokens = extractHighlightTokens(ctx, tree.RootNode(), lang, text)
+		}
+	}
+	treeReason := ""
+	if structOK || yamlOK || tomlOK {
+		treeReason = validateParsedTree(ctx, src, tree, err)
+	}
+	if opts.NeedStructure {
+		switch {
+		case !structOK:
+			res.StructureReason = "budget"
+		case treeReason != "":
+			res.StructureReason = treeReason
+		default:
+			res.Structure, res.StructureReason = extractSyntaxDocument(ctx, tree.RootNode(), lang, text)
+		}
+	}
+	if opts.NeedYAML {
+		switch {
+		case !yamlOK:
+			res.YAMLErr = errors.New("budget")
+		case treeReason != "":
+			res.YAMLErr = errors.New(strings.ReplaceAll(treeReason, "-", " "))
+		default:
+			res.YAML, res.YAMLErr = extractYAML(ctx, tree.RootNode(), lang, text)
+		}
+	}
+	if opts.NeedTOML && tomlOK && treeReason == "" {
+		res.TOMLLines = extractTOMLLines(ctx, tree.RootNode(), lang, text)
+	}
+	return res, true
+}
+
+func extractHighlightTokens(ctx context.Context, root *gotreesitter.Node, lang *gotreesitter.Language, text string) [][]model.HighlightToken {
+	if root == nil || ctx.Err() != nil {
 		return nil
 	}
 	rows := make([][]model.HighlightToken, 1, strings.Count(text, "\n")+1)
@@ -118,8 +285,8 @@ func highlightTree(ctx context.Context, lang *gotreesitter.Language, source []by
 			}
 		}
 	}
-	var visit func(*gotreesitter.Node, string, int)
-	visit = func(node *gotreesitter.Node, field string, depth int) {
+	var visit func(node, parent *gotreesitter.Node, childIndex int, parentKind string, depth int)
+	visit = func(node, parent *gotreesitter.Node, childIndex int, parentKind string, depth int) {
 		if node == nil || depth > 256 || ctx.Err() != nil {
 			return
 		}
@@ -128,21 +295,23 @@ func highlightTree(ctx context.Context, lang *gotreesitter.Language, source []by
 			!utf8.RuneStart(text[start]) || (end < len(text) && !utf8.RuneStart(text[end])) {
 			return
 		}
-		kind := treeCategory(node, lang, field)
-		if kind != "" || node.ChildCount() == 0 {
+		nodeKind := node.Type(lang)
+		cat := treeCategory(node, nodeKind, lang, parent, childIndex, parentKind)
+		childCount := node.ChildCount()
+		if cat != "" || childCount == 0 {
 			emit(offset, start, "plain")
-			if kind == "" {
-				kind = "plain"
+			if cat == "" {
+				cat = "plain"
 			}
-			emit(start, end, kind)
+			emit(start, end, cat)
 			offset = end
 			return
 		}
-		for i := range node.ChildCount() {
-			visit(node.Child(i), node.FieldNameForChild(i, lang), depth+1)
+		for i := range childCount {
+			visit(node.Child(i), node, i, nodeKind, depth+1)
 		}
 	}
-	visit(tree.RootNode(), "", 0)
+	visit(root, nil, 0, "", 0)
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -150,8 +319,21 @@ func highlightTree(ctx context.Context, lang *gotreesitter.Language, source []by
 	return rows
 }
 
-func treeCategory(node *gotreesitter.Node, lang *gotreesitter.Language, field string) string {
-	kind := node.Type(lang)
+func isCommentOrString(kind string) (isComment, isString bool) {
+	if strings.Contains(kind, "comment") {
+		return true, false
+	}
+	switch kind {
+	case "string", "raw_string", "raw_string_literal", "interpreted_string_literal",
+		"string_literal", "character_literal", "char_literal",
+		"template_string", "string_content", "quoted_string",
+		"single_quote_scalar", "double_quote_scalar", "block_scalar", "attribute_value":
+		return false, true
+	}
+	return false, false
+}
+
+func treeCategory(node *gotreesitter.Node, kind string, lang *gotreesitter.Language, parent *gotreesitter.Node, childIndex int, parentKind string) string {
 	switch {
 	case strings.Contains(kind, "comment"):
 		return "comment"
@@ -169,25 +351,40 @@ func treeCategory(node *gotreesitter.Node, lang *gotreesitter.Language, field st
 		return "number"
 	case kind == "true", kind == "false", kind == "boolean_scalar", kind == "null", kind == "nil", kind == "null_scalar":
 		return "keyword"
-	case (field == "function" || field == "method") && kind == "identifier":
-		return "function"
-	case field == "name" && kind == "identifier":
-		if parent := node.Parent(); parent != nil {
-			switch parent.Type(lang) {
-			case "function_declaration", "function_definition", "method_declaration", "method_definition":
+	case kind == "identifier":
+		if parent != nil {
+			switch parent.FieldNameForChild(childIndex, lang) {
+			case "function", "method":
 				return "function"
+			case "name":
+				switch parentKind {
+				case "function_declaration", "function_definition", "method_declaration", "method_definition":
+					return "function"
+				}
+			case "operator":
+				return "operator"
 			}
 		}
-	case field == "operator":
-		return "operator"
+		return ""
 	case !node.IsNamed():
-		if strings.IndexFunc(kind, unicode.IsLetter) == 0 {
+		isLetter := strings.IndexFunc(kind, unicode.IsLetter) == 0
+		isPunct := !isLetter && strings.Contains("(){}[]:;,.<>", kind)
+		if !isLetter && !isPunct {
+			return "operator"
+		}
+		if parent != nil && (isLetter || kind == "<" || kind == ">") {
+			if parent.FieldNameForChild(childIndex, lang) == "operator" {
+				return "operator"
+			}
+		}
+		if isLetter {
 			return "keyword"
 		}
-		if strings.Contains("(){}[]:;,.<>", kind) {
-			return "punctuation"
+		return "punctuation"
+	case parent != nil && node.ChildCount() == 0:
+		if parent.FieldNameForChild(childIndex, lang) == "operator" {
+			return "operator"
 		}
-		return "operator"
 	}
 	return ""
 }

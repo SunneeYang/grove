@@ -514,33 +514,47 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 	ui.Column().Style(s.Width(s.Fill), s.Padding(8, 12, 10, 12), s.Gap(6), s.NoShrink(true),
 		s.Background(func() s.Color { return palette().BgPane }),
 	).Children(func() {
+		type dockHeaderKey struct {
+			palette  theme.Palette
+			branch   string
+			detached bool
+			staged   int
+			amending bool
+		}
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-			ui.Dynamic(func() {
-				vm, p := read(), palette()
+			ui.DynamicOn(func() dockHeaderKey {
+				vm := read()
 				branch := checkedOutBranch(*vm)
 				detached := (vm.SelectedWorktree != nil && (vm.SelectedWorktree.IsDetached || branch == "")) ||
 					(vm.SelectedWorktree == nil && vm.SelectedRepo != nil && (vm.SelectedRepo.Detached || branch == ""))
-				if detached {
+				return dockHeaderKey{
+					palette:  palette(),
+					branch:   branch,
+					detached: detached,
+					staged:   stagedChangeCount(vm),
+					amending: amend.Get(),
+				}
+			}, func(key dockHeaderKey) {
+				p := key.palette
+				if key.detached {
 					Badge(p, "Detached HEAD", p.Modified, p.Modified.Alpha(.14))
-				} else if branch != "" {
+				} else if key.branch != "" {
 					ui.Row().Style(s.MinWidth(0), s.Shrink(1), s.Align(s.Center), s.Gap(4)).Children(func() {
 						scaledBranchIcon(max(11, p.FontCaption), p.TextMuted)
-						ui.Text(branch).Style(
+						ui.Text(key.branch).Style(
 							s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
 							s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"),
 						)
 					})
 				}
 				ui.Spacer()
-				staged := stagedChangeCount(vm)
-				amending := amend.Get()
-				if amending {
+				if key.amending {
 					Badge(p, "Amending HEAD", p.Modified, p.Modified.Alpha(.14))
 				}
 				switch {
-				case staged > 0:
-					Badge(p, fmt.Sprintf("%d staged", staged), p.StagedBadge, p.StagedBadgeBg)
-				case !amending:
+				case key.staged > 0:
+					Badge(p, fmt.Sprintf("%d staged", key.staged), p.StagedBadge, p.StagedBadgeBg)
+				case !key.amending:
 					ui.Text("No staged files").Style(
 						s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
 						s.SingleLine(true), s.NoShrink(true),
@@ -558,12 +572,18 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 					s.BorderWidth(0), s.Background(s.Transparent), s.Width(s.Fill), s.Grow(1), s.MinWidth(0), s.Padding(6, 8),
 					s.FontSize(func() float32 { return palette().FontBodySm }),
 				)
-				ui.Dynamic(func() {
-					n := utf8.RuneCountInString(subject.Get())
+				type countKey struct {
+					palette theme.Palette
+					count   int
+				}
+				ui.DynamicOn(func() countKey {
+					return countKey{palette(), utf8.RuneCountInString(subject.Get())}
+				}, func(key countKey) {
+					n := key.count
 					if n == 0 {
 						return
 					}
-					p := palette()
+					p := key.palette
 					fg, tip := p.TextMuted, ""
 					switch {
 					case n > 72:

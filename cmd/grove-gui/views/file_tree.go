@@ -147,21 +147,34 @@ func fileFilterBar(read func() *ViewModel, palette func() theme.Palette, act Act
 		ui.SearchField(search).Placeholder("Filter files…").Label("Filter files").
 			OnChange(changed).Style(s.Grow(1), s.MinWidth(0), s.Height(func() s.Length { return s.Px(palette().SearchHeight) }), s.Padding(0, 24, 0, 25),
 			s.Radius(5), s.FontSize(func() float32 { return palette().FontCaption }), s.Background(func() s.Color { return palette().BgInput }))
-		ui.Dynamic(func() {
-			vm, p := read(), palette()
+		type filterBarKey struct {
+			palette  theme.Palette
+			treeMode bool
+			total    int
+			shown    int
+		}
+		ui.DynamicOn(func() filterBarKey {
+			vm := read()
+			return filterBarKey{
+				palette:  palette(),
+				treeMode: vm.FileTreeMode,
+				total:    len(totalFiles(vm)),
+				shown:    len(results.Get()),
+			}
+		}, func(key filterBarKey) {
+			p := key.palette
 			label, tip, icon := "Flat", "Switch to folder tree", vecFlatView
-			if vm.FileTreeMode {
+			if key.treeMode {
 				label, tip = "Tree", "Switch to flat file list"
 				icon = func(s.Color) ui.Element { return vecTreeView(p.Accent) }
 			}
-			toggle := MiniAction(p, "", tip, false, act.ToggleFileTreeMode, icon).Label(label).AccessSelected(vm.FileTreeMode)
-			if vm.FileTreeMode {
+			toggle := MiniAction(p, "", tip, false, act.ToggleFileTreeMode, icon).Label(label).AccessSelected(key.treeMode)
+			if key.treeMode {
 				toggle.Style(s.Background(p.AccentSubtle), s.Hover(s.Background(p.Accent.Alpha(0.18))))
 			}
-			total, shown := len(totalFiles(vm)), len(results.Get())
-			count := fmt.Sprint(total)
-			if shown != total {
-				count = fmt.Sprintf("%d/%d", shown, total)
+			count := fmt.Sprint(key.total)
+			if key.shown != key.total {
+				count = fmt.Sprintf("%d/%d", key.shown, key.total)
 			}
 			telemetryNum(p, count, p.TextMuted)
 		})
@@ -540,13 +553,19 @@ func fileTreeList(read func() *ViewModel, palette func() theme.Palette, act Acti
 				ui.Dynamic(empty)
 				return
 			}
+			rowHeight := func() float32 {
+				p := palette()
+				if !read().FileTreeMode || p.FileRowHeight == p.ExplorerRowHeight {
+					return p.FileRowHeight
+				}
+				return 0
+			}
 			list := ui.List(rowsMemo.Get, func(entry fileTreeEntry) string { return entry.key }, func(entry fileTreeEntry, _ ui.ListRow) {
 				if !entry.section && entry.directory == "" {
 					fileChangeRow(palette, read, entry, width.Get, act, nav)
 					return
 				}
-				ui.Dynamic(func() {
-					p := palette()
+				ui.DynamicOn(palette, func(p theme.Palette) {
 					toggleOpen := func() { toggleDir(entry) }
 					if entry.section {
 						SectionHeader(p, entry.label, -1, !entry.collapsed, toggleOpen, func() {
@@ -556,9 +575,10 @@ func fileTreeList(read func() *ViewModel, palette func() theme.Palette, act Acti
 						fileFolderRow(p, entry, toggleOpen, read, act, nav)
 					}
 				})
-			}).EstimatedRowHeight(ui.Untrack(palette).FileRowHeight).Overscan(8).OnWidth(func(w float32) { width.Set(w) }).
+			}).RowHeight(ui.Untrack(rowHeight)).EstimatedRowHeight(ui.Untrack(palette).FileRowHeight).Overscan(8).OnWidth(func(w float32) { width.Set(w) }).
 				Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(4, 0, 8, 0))
 			scrollTo = func(i int) { list.ScrollTo(i, 0) }
+			ui.Watch(rowHeight, func(h, _ float32) { list.RowHeight(h) })
 			ui.Watch(func() float32 { return palette().FileRowHeight }, func(h, _ float32) { list.EstimatedRowHeight(h) })
 		})
 	})
@@ -853,10 +873,21 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 				return false
 			})
 		}
+		type fileRowBodyKey struct {
+			palette   theme.Palette
+			treeMode  bool
+			showStats bool
+		}
 		btn.Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer)).
 			Children(func() {
-				ui.Dynamic(func() {
-					p, treeMode := palette(), read().FileTreeMode
+				ui.DynamicOn(func() fileRowBodyKey {
+					return fileRowBodyKey{
+						palette:   palette(),
+						treeMode:  read().FileTreeMode,
+						showStats: !entry.editable && width()-pad() >= 176,
+					}
+				}, func(key fileRowBodyKey) {
+					p, treeMode := key.palette, key.treeMode
 					GitStatusBadge(p, f.Status)
 					nameText := ui.Text(entry.label).Style(s.MinWidth(0), s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary),
 						s.SingleLine(true), s.Ellipsis("…"))
@@ -873,21 +904,20 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 					} else {
 						ui.Spacer()
 					}
-					if !entry.editable && width()-pad() >= 176 {
+					if key.showStats {
 						fileStats(p, f.Additions, f.Deletions, p.Added, p.Removed)
 					}
 				})
 			})
 
-		ui.Dynamic(func() {
-			if entry.editable {
-				p, selected := palette(), selected()
-				show := func() float32 {
-					if selected || reveal.Get() {
-						return 1
-					}
-					return 0
+		if entry.editable {
+			show := func() float32 {
+				if selected() || reveal.Get() {
+					return 1
 				}
+				return 0
+			}
+			ui.DynamicOn(palette, func(p theme.Palette) {
 				if f.Staged && act.UnstageFile != nil {
 					MiniAction(p, "−", "Unstage "+f.Path, false, func() { act.UnstageFile(f.Path) }).
 						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), miniActionTransition())
@@ -900,8 +930,8 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 					MiniAction(p, "", "Discard "+f.Path, true, func() { act.RequestDiscard(f.Path) }, vecClose).
 						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), miniActionTransition())
 				}
-			}
-		})
+			})
+		}
 		selectionRail(3, func() s.Color {
 			if selected() && active() {
 				return palette().Accent

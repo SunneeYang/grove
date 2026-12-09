@@ -6,6 +6,7 @@ import (
 
 	"grove/cmd/grove-gui/theme"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
 )
 
@@ -23,13 +24,23 @@ func commandPaletteModal(read func() *ViewModel, _ func() theme.Palette, act Act
 	if splits == nil || splits.commandPalette == nil {
 		return
 	}
-	var handlers map[string]func()
+	type paletteData struct {
+		items    []command.Item
+		handlers map[string]func()
+	}
+	var lastHandlers map[string]func()
+	built := ui.NewMemo(func() *paletteData {
+		if !splits.commandPalette.Open.Get() {
+			return &paletteData{handlers: lastHandlers}
+		}
+		items, handlers := buildCommandPaletteItems(read(), splits, read, act)
+		lastHandlers = handlers
+		return &paletteData{items: items, handlers: handlers}
+	})
 	command.Palette(splits.commandPalette, func() []command.Item {
-		var items []command.Item
-		items, handlers = buildCommandPaletteItems(read(), splits, read, act)
-		return items
+		return built.Get().items
 	}, func(id string) {
-		safeCall(handlers[id])
+		safeCall(lastHandlers[id])
 	})
 }
 
