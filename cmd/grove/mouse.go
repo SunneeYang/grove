@@ -241,6 +241,9 @@ func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			if selected, ok := m.mouseList(viewportRefs, min(m.refIndex, len(rows)-1), len(rows), inner.h, row, wheel); ok {
 				m.refIndex = selected
 				if m.doubleClick(viewportRefs, selected) {
+					if rows[selected].kind == "branch" || rows[selected].kind == "tag" {
+						return m.refsKey(" ")
+					}
 					return m.refsKey("enter")
 				}
 			}
@@ -290,7 +293,7 @@ func (m *app) mouseStage(inner rect, x, y, wheel int) tea.Cmd {
 			}
 			line := ansi.Strip(summary[row-capacity])
 			col := x - parts.files.x
-			for _, action := range []struct{ label, key string }{{"[c] Commit", "c"}, {"[S] Stash", "S"}} {
+			for _, action := range []struct{ label, key string }{{"[c] Commit", "c"}, {"[s] Stash", "s"}} {
 				before, _, ok := strings.Cut(line, action.label)
 				start := lipgloss.Width(before)
 				if ok && col >= start && col < start+lipgloss.Width(action.label) {
@@ -409,6 +412,8 @@ func syntheticKey(k string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyEnter}
 	case "esc":
 		return tea.KeyMsg{Type: tea.KeyEsc}
+	case "ctrl+r", "^r":
+		return tea.KeyMsg{Type: tea.KeyCtrlR}
 	case "ctrl+s", "^s":
 		return tea.KeyMsg{Type: tea.KeyCtrlS}
 	case "space":

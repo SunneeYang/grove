@@ -55,7 +55,7 @@ func keys(t *testing.T, m *app, values ...string) {
 	t.Helper()
 	specialKeys := map[string]tea.KeyType{
 		"enter": tea.KeyEnter, "esc": tea.KeyEsc, "tab": tea.KeyTab, "shift+tab": tea.KeyShiftTab,
-		"space": tea.KeySpace, "ctrl+u": tea.KeyCtrlU, "down": tea.KeyDown, "up": tea.KeyUp,
+		"space": tea.KeySpace, "ctrl+r": tea.KeyCtrlR, "ctrl+u": tea.KeyCtrlU, "down": tea.KeyDown, "up": tea.KeyUp,
 	}
 	for _, value := range values {
 		if k, ok := specialKeys[value]; ok {
@@ -155,7 +155,7 @@ func TestTUILandingSearchCompareAndFocus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keys(t, m, "r")
+	keys(t, m, "R")
 	if m.selectedCommit().Hash != second {
 		t.Fatalf("after refresh got %s", m.selectedCommit().Hash)
 	}
@@ -183,9 +183,9 @@ func TestTUICheckoutStashAndWorktreeGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keys(t, m, "r")
+	keys(t, m, "R")
 	chooseRef(t, m, "branch", "feature/sidebar")
-	keys(t, m, "enter")
+	keys(t, m, "space")
 	assertContains(t, ansi.Strip(m.View()), "Jump to Worktree", "feature/sidebar")
 	keys(t, m, "enter")
 	if m.active.target() != tree.Path || m.stage.mode != stageCommits || m.stage.detail.Hash != tree.HeadSHA {
@@ -197,7 +197,7 @@ func TestTUICheckoutStashAndWorktreeGuards(t *testing.T) {
 	}
 	keys(t, m, "k", "k", "enter")
 	chooseRef(t, m, "branch", "topic")
-	keys(t, m, "enter")
+	keys(t, m, "space")
 	assertContains(t, ansi.Strip(m.View()), "Stash & Switch", "3 local changes", "Include untracked")
 	keys(t, m, "enter")
 	if m.data.branch != "topic" || m.data.dirty || len(m.data.stashes) != 1 {
@@ -210,8 +210,8 @@ func TestTUICheckoutStashAndWorktreeGuards(t *testing.T) {
 	if m.stage.mode != stageStash || len(m.stage.files) != 3 {
 		t.Fatalf("stash preview: %+v", m.stage)
 	}
-	assertContains(t, ansi.Strip(m.View()), "Stash Preview", item.Ref, "[a] Apply")
-	keys(t, m, "p")
+	assertContains(t, ansi.Strip(m.View()), "Stash Preview", item.Ref, "[Space] Apply")
+	keys(t, m, "g")
 	if len(m.data.stashes) != 0 || !m.data.dirty {
 		t.Fatalf("pop: stashes=%+v dirty=%v", m.data.stashes, m.data.dirty)
 	}
@@ -251,7 +251,7 @@ func TestTUILocalChangesHunksCommitAmendAndStash(t *testing.T) {
 	if err != nil || detail.Subject != "Amended subject" {
 		t.Fatalf("amend: %+v %v", detail, err)
 	}
-	keys(t, m, "S", "tab", "stash untracked", "enter", "esc")
+	keys(t, m, "s", "tab", "stash untracked", "enter", "esc")
 	if len(m.data.stashes) != 1 || m.data.dirty {
 		t.Fatalf("save stash: %+v", m.data)
 	}
@@ -331,7 +331,7 @@ func TestTUIGitFlowLFSAndHealth(t *testing.T) {
 
 	pointer := "version https://git-lfs.github.com/spec/v1\noid sha256:" + strings.Repeat("a", 64) + "\nsize 5120\n"
 	writeFile(t, w.clean, "asset.dat", pointer)
-	keys(t, m, "r")
+	keys(t, m, "R")
 	chooseRef(t, m, "changes", "Local Changes")
 	keys(t, m, "enter")
 	assertContains(t, ansi.Strip(m.View()), "Git LFS Pointer", "5.0 KB", "○ Pointer only")
@@ -373,20 +373,20 @@ func TestTUIConflictAbortAndRefActions(t *testing.T) {
 		t.Fatalf("branch creation checked out %q", m.data.branch)
 	}
 	writeFile(t, w.clean, "baseline.go", "package baseline\n\nconst Topic = 1\n")
-	keys(t, m, "r")
+	keys(t, m, "R")
 	chooseRef(t, m, "changes", "Local Changes")
 	keys(t, m, "enter", "a", "c", "Topic commit", "enter", "esc")
 	topic := m.data.head
 	chooseRef(t, m, "branch", "main")
-	keys(t, m, "enter")
+	keys(t, m, "space")
 	writeFile(t, w.clean, "baseline.go", "package baseline\n\nconst Main = 1\n")
-	keys(t, m, "r")
+	keys(t, m, "3", "R")
 	chooseRef(t, m, "changes", "Local Changes")
 	keys(t, m, "enter", "a", "c", "Main commit", "enter", "esc")
 	mainHead := m.data.head
 
 	chooseRef(t, m, "branch", "topic")
-	keys(t, m, "m", "enter")
+	keys(t, m, "M", "enter")
 	if !m.data.op.InProgress || !m.data.op.HasConflicts || m.data.op.Kind != model.OpMerge {
 		t.Fatalf("merge operation: %+v", m.data.op)
 	}
@@ -397,21 +397,21 @@ func TestTUIConflictAbortAndRefActions(t *testing.T) {
 	}
 
 	chooseRef(t, m, "branch", "topic")
-	keys(t, m, "J")
+	keys(t, m, "enter")
 	if m.selectedCommit().Hash != topic || m.data.branch != "main" {
-		t.Fatal("jump did not select ref without checkout")
+		t.Fatal("enter did not jump to ref without checkout")
 	}
-	keys(t, m, "t", "v10", "tab", "Release tag", "enter", "esc")
+	keys(t, m, "T", "v10", "tab", "Release tag", "enter", "esc")
 	chooseRef(t, m, "tag", "v10")
-	keys(t, m, "J")
+	keys(t, m, "enter")
 	if m.selectedCommit().Hash != topic {
 		t.Fatal("annotated tag did not resolve to its commit")
 	}
-	keys(t, m, "P")
+	keys(t, m, "p")
 	assertContains(t, ansi.Strip(m.View()), "Fast-Forward Only", "Rebase", "Pull (Merge)", "Fast-Forward to Upstream")
 	keys(t, m, "esc")
 	chooseRef(t, m, "branch", "topic")
-	keys(t, m, "D", "enter")
+	keys(t, m, "d", "enter")
 	if m.dialog.kind != "delete-branch" || !errors.Is(m.dialog.err, branch.ErrBranchNotMerged) || m.dialog.checked(0) {
 		t.Fatalf("unmerged branch guard: %+v", m.dialog)
 	}
@@ -459,7 +459,7 @@ func TestCompactCommitInspectorShowsDiffCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
-	keys(t, m, "3", "r")
+	keys(t, m, "3", "R")
 	view := m.View()
 	assertViewSize(t, view, 80, 24)
 	plain := ansi.Strip(view)
@@ -470,7 +470,7 @@ func TestCompactCommitInspectorShowsDiffCode(t *testing.T) {
 }
 
 func TestHelpShortcutsFitAtWideAndNarrowSizes(t *testing.T) {
-	hints := []string{"W Multi-WT", "y Copy SHA", "Esc Clear", "c Commit", "T Tree/flat", "Enter Load", "O MR"}
+	hints := []string{"W Multi-WT", "y Copy SHA", "Esc Clear", "c Commit", "` Tree/flat", "Enter Load", "O MR"}
 	for _, size := range []tea.WindowSizeMsg{{Width: 140, Height: 38}, {Width: 80, Height: 24}} {
 		t.Run(strconv.Itoa(size.Width), func(t *testing.T) {
 			m := &app{width: size.Width, height: size.Height, styles: NewStyles()}
@@ -551,5 +551,66 @@ func TestOpenMRURLResolvesLaunchersOnPath(t *testing.T) {
 		if want := launcher + " " + url; string(got) != want {
 			t.Errorf("launcher got %q, want %q", got, want)
 		}
+	}
+}
+
+func TestTUILazygitAlignedDefaults(t *testing.T) {
+	w, m := appFixture(t, "alpha")
+	// Commits: Enter views files, Space checks out detached, g opens Reset, t opens Revert.
+	keys(t, m, "3", "enter")
+	if m.stage.focus != stageFiles {
+		t.Fatalf("Enter in graph focused %v, want stageFiles", m.stage.focus)
+	}
+	keys(t, m, "tab", "tab", "space")
+	if m.dialog == nil || m.dialog.title != "Checkout Commit" {
+		t.Fatalf("Space in graph dialog = %+v", m.dialog)
+	}
+	keys(t, m, "esc", "g")
+	if m.dialog == nil || m.dialog.kind != "reset" {
+		t.Fatalf("g in graph dialog = %+v", m.dialog)
+	}
+	keys(t, m, "esc", "t")
+	if m.dialog == nil || m.dialog.title != "Revert Commit" {
+		t.Fatalf("t in graph dialog = %+v", m.dialog)
+	}
+	keys(t, m, "esc")
+
+	// Local Changes: a toggles stage/unstage all, A opens prefilled Amend, ` toggles tree/flat.
+	chooseRef(t, m, "changes", "Local Changes")
+	keys(t, m, "enter", "a")
+	if _, unstaged := m.stage.filesUnder("", false); unstaged != 0 {
+		t.Fatalf("first a left %d unstaged files", unstaged)
+	}
+	keys(t, m, "a")
+	if _, staged := m.stage.filesUnder("", true); staged != 0 {
+		t.Fatalf("second a left %d staged files", staged)
+	}
+	keys(t, m, "`")
+	if !m.stage.flat {
+		t.Fatal("backtick did not toggle flat file list")
+	}
+	keys(t, m, "A")
+	if m.dialog == nil || m.dialog.kind != "commit" || !m.dialog.checked(0) || m.dialog.value(0) != "Initial commit" {
+		t.Fatalf("A did not open preloaded amend dialog: %+v", m.dialog)
+	}
+	keys(t, m, "esc")
+
+	// Refs: R renames local branch, r opens Rebase; Ctrl+R rescans workspaces.
+	if _, err := w.svc.branch.CreateBranch(t.Context(), w.dirty, "side", "HEAD", false); err != nil {
+		t.Fatal(err)
+	}
+	keys(t, m, "R")
+	chooseRef(t, m, "branch", "side")
+	keys(t, m, "R")
+	if m.dialog == nil || m.dialog.title != "Rename Branch" {
+		t.Fatalf("R in refs dialog = %+v", m.dialog)
+	}
+	keys(t, m, "esc", "r")
+	if m.dialog == nil || m.dialog.title != "Rebase Branch" {
+		t.Fatalf("r in refs dialog = %+v", m.dialog)
+	}
+	keys(t, m, "esc", "ctrl+r")
+	if len(m.repos) == 0 {
+		t.Fatal("Ctrl+R rescan left no repositories")
 	}
 }

@@ -303,7 +303,7 @@ func (m *app) patchKey(k string) tea.Cmd {
 	case k == "t" && s.hasRawTable():
 		s.tableRaw = !s.tableRaw
 		return nil
-	case k == "c" && s.mode == stageChanges:
+	case (k == "c" || k == "A") && s.mode == stageChanges:
 		return m.fileKey(k)
 	case s.showSemantic():
 		return m.semanticKey(k)
@@ -406,7 +406,7 @@ func (m *app) patchKey(k string) tea.Cmd {
 				return "Updated index hunk", svc.StageHunk(ctx, target, file.Path, hunk, file.Staged)
 			})
 		}
-	case "a", "x":
+	case "a", "d":
 		return m.fileKey(k)
 	}
 	return nil

@@ -224,21 +224,21 @@ All in-app commands and the global hotkey can be rebound or cleared to unbound i
 | `bin/grove health [group]` | Inspect `.git`/LFS storage, worktrees, refs, and Git perf config |
 | `bin/grove clean [options] [group]` | Run maintenance (`--dry-run`, `--prune-lfs`, `--prune-worktrees`, `--perf-config`, `--clean-agent-refs`, `--full-gc`) |
 
-#### TUI Keymap
+#### TUI Keymap (Lazygit-Aligned Defaults)
 | Keys | Scope | Action |
 | :--- | :--- | :--- |
 | `Ctrl+K` / `:` / `,` / `!` | Global | Command Palette / Settings sheet / Error Details or Batch Report |
 | `1` / `2` / `3` / `Tab` | Cockpit | Focus Workspaces / Repo Refs / Main Stage / cycle subpanes (plus full mouse click & wheel) |
-| `[` / `]` / `z` | Cockpit | Toggle rails / zoom focused pane full-screen |
-| `g` / `0` / `/` / `Esc` | Cockpit | Cycle groups / show all / contextual search / dismiss |
-| `j` / `k` / `Space` / `Enter` | Lists | Move / expand or stage file & folder / open or activate |
-| `d` / `W` / `w` / `B` | Workspaces | Dirty-only / multi-worktree filter / Worktree manager / Batch Fetch or Pull |
-| `v` / `X` / `V` | Stage | Compare `A ↔ B` / swap compare, Reset, or Discard All Unstaged / Split Diff or Revert |
-| `w` / `f` / `I` / `m` / `t` | Diff | Ignore Whitespace / Hide Formatting (`Fmt`) / Ignore Comments (`Cmt`) / Moved Blocks / Semantic or Raw |
+| `[` / `]` / `z` / `/` / `Esc` | Cockpit | Toggle rails / zoom focused pane / contextual search / dismiss |
+| `j` / `k` / `Space` / `Enter` | Lists | Move / Checkout, Apply, or stage file·folder / Open, Jump to ref, or focus commit files |
+| `g` / `0` / `d` / `W` / `w` / `B` | Workspaces | Cycle groups / show all / dirty-only / multi-WT filter / Worktree manager / Batch sync |
+| `M` / `r` / `f` / `R` / `d` / `T` | Refs | Merge / Rebase / Fast-forward / Rename branch / Delete or Drop stash / Tag (`g` pop stash, `P`/`U` push tags) |
+| `v` / `X` / `g` / `C` / `t` / `T` | Commits | Compare `A ↔ B` / swap compare / Reset / Cherry-pick / Revert / Create tag (`Space` checkout, `Enter` files) |
+| `a` / `c` / `A` / `d` / `D` / `s` / `` ` `` | Changes | Toggle stage all (`u` unstage all) / Commit / Amend / Discard file·folder / Discard all / Stash (`S` file) / Tree·flat |
+| `w` / `f` / `I` / `m` / `t` / `V` | Diff | Ignore Whitespace / Hide Formatting (`Fmt`) / Ignore Comments (`Cmt`) / Moved Blocks / Semantic or Raw / Split Diff |
 | `e` / `+` / `-` / `←` / `→` | Diff & Table | Expand gap `+20` / expand all / collapse gaps / horizontal pan (`^` reset; `d`/`f`/`K` table controls, `v` image heatmap) |
-| `a` / `u` / `c` / `x` / `S` | Changes | Stage all / unstage all / Commit (with `>50` counter & description) / discard file or folder / Stash dialog |
-| `F` / `P` / `p` / `o` / `E` | Repo | Fetch / Pull strategy picker / Push (or Pop in Stash) / Dynamic `Open In` picker / `lazygit` |
-| `G` / `L` / `H` / `r` / `R` | Repo | Git Flow / Git LFS / Health / Refresh repo / Rescan workspace |
+| `f` / `p` / `P` / `R` / `Ctrl+R` | Repo | Fetch (`F` global) / Pull strategy picker / Push / Refresh repo / Rescan workspaces |
+| `o` / `E` / `G` / `L` / `H` | Tools | Dynamic `Open In` picker / `lazygit` / Git Flow / Git LFS / Health (`C`/`A` conflict continue/abort) |
 
 </details>
 

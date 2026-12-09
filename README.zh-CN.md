@@ -224,21 +224,21 @@ flowchart LR
 | `bin/grove health [group]` | 体检 `.git`/LFS 体积、Worktree、隐藏 Refs 与提速配置 |
 | `bin/grove clean [options] [group]` | 执行保养（支持 `--dry-run`、`--prune-lfs`、`--prune-worktrees`、`--perf-config`、`--clean-agent-refs`、`--full-gc`） |
 
-#### TUI 键位
+#### TUI 键位（默认对齐 Lazygit）
 | 按键 | 区域 | 作用 |
 | :--- | :--- | :--- |
 | `Ctrl+K` / `:` / `,` / `!` | 全局 | 命令面板 / 设置中心 / 错误详情或批量同步报告 |
 | `1` / `2` / `3` / `Tab` | 全局 | 聚焦工作区 / 仓库导航 / 主舞台 / 循环子窗格（同步支持鼠标点击与滚轮） |
-| `[` / `]` / `z` | 全局 | 显隐侧栏 / 全屏缩放当前聚焦窗格 |
-| `g` / `0` / `/` / `Esc` | 全局 | 轮换分组 / 全部显示 / 上下文搜索 / 取消或关闭 |
-| `j` / `k` / `Space` / `Enter` | 列表 | 上下移动 / 展开或文件·目录级暂存 / 打开或激活 |
-| `d` / `W` / `w` / `B` | 工作区 | 仅看脏仓 / 仅看多 Worktree / Worktree 管理器 / 批量 Fetch 或 Pull |
-| `v` / `X` / `V` | 主舞台 | 标记对比 `A ↔ B` / 互换对比、Reset 或全部丢弃未暂存 / 切换并排 Diff 或 Revert |
-| `w` / `f` / `I` / `m` / `t` | Diff | 忽略空白 / 隐藏格式块（`Fmt`）/ 忽略注释块（`Cmt`）/ 移动块抽屉 / 语义或纯文本视图 |
+| `[` / `]` / `z` / `/` / `Esc` | 全局 | 显隐侧栏 / 全屏缩放当前窗格 / 上下文搜索 / 取消或关闭 |
+| `j` / `k` / `Space` / `Enter` | 列表 | 上下移动 / Checkout、应用 Stash 或文件·目录暂存 / 打开、跳到图谱或查看 Commit 文件 |
+| `g` / `0` / `d` / `W` / `w` / `B` | 工作区 | 轮换分组 / 全部显示 / 仅看脏仓 / 仅看多 Worktree / Worktree 管理器 / 批量同步 |
+| `M` / `r` / `f` / `R` / `d` / `T` | Refs | Merge / Rebase / Fast-forward / 重命名分支 / 删除分支·标签或丢弃 Stash / 打 Tag（`g` Pop，`P`/`U` 推 Tag） |
+| `v` / `X` / `g` / `C` / `t` / `T` | Commits | 标记对比 `A ↔ B` / 互换对比 / Reset / Cherry-pick / Revert / 打 Tag（`Space` Checkout，`Enter` 看文件） |
+| `a` / `c` / `A` / `d` / `D` / `s` / `` ` `` | Local Changes | 切换全选暂存（`u` 全部取消）/ Commit / Amend / 丢弃文件·目录 / 全部丢弃 / Stash（`S` 单文件）/ 树·平铺 |
+| `w` / `f` / `I` / `m` / `t` / `V` | Diff | 忽略空白 / 隐藏格式块（`Fmt`）/ 忽略注释块（`Cmt`）/ 移动块抽屉 / 语义或纯文本 / 并排 Diff |
 | `e` / `+` / `-` / `←` / `→` | Diff 与表格 | 展开上下文 `+20` / 全部展开 / 折叠 / 横向平移（`^` 复位；表格 `d`/`f`/`K`，图片热图 `v`） |
-| `a` / `u` / `c` / `x` / `S` | Local Changes | 全部暂存 / 取消暂存 / Commit（含 `>50` 字数预警与多行描述）/ 丢弃文件或目录 / Stash 弹窗 |
-| `F` / `P` / `p` / `o` / `E` | 当前仓库 | Fetch / Pull 策略选择 / Push（Stash 预览中为 Pop）/ 动态 `Open In` 选择器 / `lazygit` |
-| `G` / `L` / `H` / `r` / `R` | 当前仓库 | Git Flow / Git LFS / 健康体检 / 刷新当前仓 / 全量重扫 |
+| `f` / `p` / `P` / `R` / `Ctrl+R` | 当前仓库 | Fetch（全局 `F`）/ Pull 策略选择 / Push / 刷新当前仓 / 全量重扫 |
+| `o` / `E` / `G` / `L` / `H` | 工具 | 动态 `Open In` 选择器 / `lazygit` / Git Flow / Git LFS / 健康体检（冲突中 `C` 继续 / `A` 中止） |
 
 </details>
 

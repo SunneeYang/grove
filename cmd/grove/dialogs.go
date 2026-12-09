@@ -195,12 +195,12 @@ func stagedTally(files []model.FileChange) (staged, added, removed int) {
 	return
 }
 
-func (m *app) openCommit() tea.Cmd {
+func (m *app) openCommit(amend bool) tea.Cmd {
 	staged, added, removed := stagedTally(m.data.changes)
 	d := &dialog{kind: "commit", title: "Commit Changes", target: m.active.target(),
 		context: fmt.Sprintf("%s · %d staged (+%d −%d)", m.data.branch, staged, added, removed),
 		fields:  []inputField{{label: "Subject"}, {label: "Description"}},
-		toggles: []dialogToggle{{"Amend previous commit", "ctrl+a", false}},
+		toggles: []dialogToggle{{"Amend previous commit", "ctrl+a", amend}},
 	}
 	d.submit = func(d *dialog) tea.Cmd {
 		if staged == 0 && !d.checked(0) {
@@ -225,6 +225,13 @@ func (m *app) openCommit() tea.Cmd {
 		})
 	}
 	m.dialog = d
+	if amend {
+		ctx, svc, path := m.ctx, m.svc.history, d.target
+		return func() tea.Msg {
+			c, err := svc.GetCommitDetail(ctx, path, "HEAD")
+			return amendSubjectMsg{d, c.Subject, c.Body, err}
+		}
+	}
 	return nil
 }
 
@@ -424,16 +431,19 @@ func (m *app) refAction(k string, r refRow) tea.Cmd {
 	switch k {
 	case "n":
 		return m.newBranch(r.ref, r.nameIfRef())
-	case "t":
+	case "T":
 		return m.newTag(r.ref, r.nameIfRef())
-	case "m", "b", "M":
+	case "M", "r", "f":
 		if !branchRow || r.branch.IsCurrent {
+			if k == "f" {
+				return m.batch([]string{m.active.repoPath()}, false)
+			}
 			return nil
 		}
-		if k == "M" {
+		if k == "f" {
 			return m.branchAction("Fast-forwarding…", nil, func(ctx context.Context) (model.BranchOpResult, error) { return svc.FastForward(ctx, target, r.ref) })
 		}
-		if k == "m" {
+		if k == "M" {
 			m.openConfirm("Merge Branch", "Merge "+r.name+" into "+m.data.branch+"?", false, "--no-ff", func(ctx context.Context, noFF bool) (string, error) {
 				result, err := svc.Merge(ctx, target, r.ref, noFF)
 				return result.Output, err
@@ -444,7 +454,7 @@ func (m *app) refAction(k string, r refRow) tea.Cmd {
 				return result.Output, err
 			})
 		}
-	case "e":
+	case "R":
 		if !branchRow || r.branch.IsRemote {
 			return nil
 		}
@@ -459,7 +469,7 @@ func (m *app) refAction(k string, r refRow) tea.Cmd {
 			})
 		}
 		m.dialog = d
-	case "D":
+	case "d":
 		switch {
 		case branchRow && !r.branch.IsRemote:
 			d := &dialog{kind: "delete-branch", title: "Delete Branch", description: "Delete local branch " + r.name + "?", destructive: true}
@@ -483,7 +493,11 @@ func (m *app) refAction(k string, r refRow) tea.Cmd {
 		case r.kind == "stash":
 			m.dropStash(r.stash)
 		}
-	case "u":
+	case "g":
+		if r.kind == "stash" {
+			return m.applyStash("pop", r.stash)
+		}
+	case "P":
 		if tagRow {
 			return m.branchAction("Pushing tag…", nil, func(ctx context.Context) (model.BranchOpResult, error) { return svc.PushTag(ctx, target, r.name) })
 		}
@@ -1379,11 +1393,11 @@ func helpRows(width int) []string {
 	}
 	groups := []group{
 		{"Navigation & Panes", []string{"1/2/3 Focus pane · h/l Move", "Tab / Shift+Tab Cycle focus", "[ / ] Toggle rail · z Zoom", "/ Search · ? Help · q Quit", "Ctrl+K / : Palette · , Settings · ! Errors"}},
-		{"Workspaces", []string{"j/k Move · Space Expand", "Enter Open · w Worktrees", "g Group · 0 All · d Dirty · W Multi-WT", "B Batch · r Refresh · R Rescan"}},
-		{"Branches, Tags & Flow", []string{"Enter Checkout · J Jump to graph", "m Merge · b Rebase · M Fast-forward", "n Branch · e Rename · D Delete", "t Tag · u/U Push tags · G Flow"}},
-		{"Commits & Compare", []string{"v Mark/compare · X Swap/reset", "s Sort · i Commit details · y Copy SHA", "C Cherry-pick · V Revert · Esc Clear", "n Branch here · t Tag here"}},
-		{"Local Changes & Diff", []string{"Space Stage file/hunk · {/} Hunk", "a Stage all · u Unstage all · c Commit", "x Discard · X Discard all · s Stash file · T Tree/flat", "h File history · V Split · Enter Load", "←/→ Pan diff · ^ Reset pan · w Whitespace"}},
-		{"LFS & Tools", []string{"L LFS · H Health · S Save stash", "F Fetch · P Pull · p Push", "E lazygit · o Open In · O MR", "Conflict: C Continue · A Abort"}},
+		{"Workspaces", []string{"j/k Move · Space Expand", "Enter Open · w Worktrees", "g Group · 0 All · d Dirty", "W Multi-WT · B Batch · f Fetch", "R Refresh · Ctrl+R Rescan"}},
+		{"Branches, Tags & Flow", []string{"Space Checkout · Enter Jump", "M Merge · r Rebase · f FF", "n Branch · R Rename · d Del", "T Tag · P/U Push · g Pop · G Flow"}},
+		{"Commits & Compare", []string{"Enter Files · Space Checkout", "v/X Compare · g Reset · Esc Clear", "s Sort · i Details · y Copy SHA", "C Pick · t Revert · n Branch · T Tag"}},
+		{"Local Changes & Diff", []string{"Space Stage file/hunk · {/} Hunk", "a Toggle all · u Unstage · c Commit · A Amend", "d Discard · D Discard all · s/S Stash · ` Tree/flat", "h File history · V Split · Enter Load", "←/→ Pan diff · ^ Reset pan · w Whitespace"}},
+		{"LFS & Tools", []string{"L LFS · H Health · S Save stash", "f/F Fetch · p Pull · P Push", "E lazygit · o Open In · O MR", "Conflict: C Continue · A Abort"}},
 		{"Structural Diff", []string{"f Hide formatting hunks · I / # Ignore comment hunks", "w Whitespace · m Moved blocks (Enter compare)", "e / Enter Expand a gap · + / = Expand all · - Collapse all"}},
 		{"Semantic Diff", []string{"t Text / Semantic · j/k Move", "/ Filter paths and values · Enter Jump to text · y Copy path"}},
 		{"Tables", []string{"{/} Sheets · j/k Rows · ←/→ Pan columns · ^ Reset", "d Changed only · f Format · K Key columns · t Table / raw", "Enter Full cell · y Copy new value"}},

@@ -23,11 +23,11 @@ func (m *app) paletteActions() []paletteAction {
 				paletteAction{"Repo", "Abort Git operation", "A", ""})
 		}
 		actions = append(actions, []paletteAction{
-			{"Repo", "Refresh repository", "r", ""},
-			{"Repo", "Fetch repository", "F", ""},
-			{"Repo", "Choose pull strategy", "P", ""},
-			{"Repo", "Push branch", "p", "push"},
-			{"Repo", "Save stash", "S", ""},
+			{"Repo", "Refresh repository", "R", "refresh"},
+			{"Repo", "Fetch repository", "f", "fetch"},
+			{"Repo", "Choose pull strategy", "p", ""},
+			{"Repo", "Push branch", "P", "push"},
+			{"Repo", "Save stash", "S", "save-stash"},
 			{"Tools", "Health maintenance", "H", ""},
 			{"Tools", "Manage Git LFS", "L", ""},
 			{"Tools", "Git Flow", "G", ""},
@@ -35,7 +35,7 @@ func (m *app) paletteActions() []paletteAction {
 			{"Tools", "Open MR / PR in browser", "O", ""},
 			{"View", "Show Local Changes", "", "changes"},
 			{"View", "Show All Commits", "", "commits"},
-			{"Diff", "Toggle file tree / flat list", "T", "files"},
+			{"Diff", "Toggle file tree / flat list", "`", "files"},
 			{"Diff", "Show file history", "h", "file-history"},
 			{"Branch", "Create branch", "", "new-branch"},
 			{"Branch", "Create tag", "", "new-tag"},
@@ -45,37 +45,48 @@ func (m *app) paletteActions() []paletteAction {
 			ref := refs[m.refIndex]
 			if ref.kind == "branch" || ref.kind == "tag" {
 				actions = append(actions, []paletteAction{
-					{"Branch", "Checkout selected ref", "Enter", "refs"},
-					{"Branch", "Jump to selected ref in graph", "J", "refs"},
+					{"Branch", "Checkout selected ref", "Space", "refs"},
+					{"Branch", "Jump to selected ref in graph", "Enter", "refs"},
 					{"Branch", "Mark selected ref for comparison", "v", "refs"},
-					{"Branch", "Delete selected ref", "D", "refs"},
+					{"Branch", "Delete selected ref", "d", "refs"},
 				}...)
 				if ref.kind == "branch" {
 					actions = append(actions, []paletteAction{
-						{"Branch", "Merge selected branch", "m", "refs"},
-						{"Branch", "Rebase onto selected branch", "b", "refs"},
-						{"Branch", "Fast-forward to selected branch", "M", "refs"},
+						{"Branch", "Merge selected branch", "M", "refs"},
+						{"Branch", "Rebase onto selected branch", "r", "refs"},
+						{"Branch", "Fast-forward to selected branch", "f", "refs"},
 					}...)
 					if !ref.branch.IsRemote {
-						actions = append(actions, paletteAction{"Branch", "Rename selected branch", "e", "refs"})
+						actions = append(actions, paletteAction{"Branch", "Rename selected branch", "R", "refs"})
 					}
 				} else {
-					actions = append(actions, paletteAction{"Branch", "Push selected tag", "u", "refs"})
+					actions = append(actions, paletteAction{"Branch", "Push selected tag", "P", "refs"})
 				}
+			} else if ref.kind == "stash" {
+				actions = append(actions, []paletteAction{
+					{"Repo", "Apply selected stash", "Space", "refs"},
+					{"Repo", "Pop selected stash", "g", "refs"},
+					{"Repo", "Drop selected stash", "d", "refs"},
+				}...)
 			}
 			actions = append(actions, paletteAction{"Branch", "Push all tags", "U", "refs"})
 		}
 		if m.stage.mode == stageCommits && m.selectedCommit().Hash != "" {
 			actions = append(actions, []paletteAction{
+				{"View", "Focus commit files", "Enter", "graph"},
+				{"Repo", "Checkout selected commit", "Space", "graph"},
 				{"Branch", "Mark commit for comparison", "v", "graph"},
 				{"View", "Toggle commit metadata", "i", "graph"},
 				{"View", "Toggle history sort", "s", "graph"},
-				{"Branch", "Swap comparison sides / reset branch", "X", "graph"},
-				{"Repo", "Checkout selected commit", "Enter", "graph"},
+				{"Branch", "Reset branch to commit", "g", "graph"},
 				{"Repo", "Cherry-pick commit", "C", "graph"},
-				{"Repo", "Revert commit", "V", "graph"},
+				{"Repo", "Revert commit", "t", "graph"},
+				{"Branch", "Create tag on commit", "T", "graph"},
 				{"Repo", "Copy commit SHA", "y", "graph"},
 			}...)
+			if m.stage.b.sha != "" {
+				actions = append(actions, paletteAction{"Branch", "Swap comparison sides", "X", "graph"})
+			}
 		}
 		if _, ok := m.stage.file(); ok {
 			actions = append(actions, m.diffActions()...)
@@ -84,21 +95,23 @@ func (m *app) paletteActions() []paletteAction {
 		case stageChanges:
 			actions = append(actions, []paletteAction{
 				{"Repo", "Commit changes", "c", "files"},
-				{"Diff", "Stage all files", "a", "files"},
+				{"Repo", "Amend last commit", "A", "files"},
+				{"Diff", "Toggle stage / unstage all", "a", "files"},
 				{"Diff", "Unstage all files", "u", "files"},
-				{"Diff", "Discard all unstaged changes", "X", "files"},
-				{"Diff", "Discard selected unstaged changes", "x", "files"},
+				{"Diff", "Discard all unstaged changes", "D", "files"},
+				{"Diff", "Discard selected unstaged changes", "d", "files"},
 				{"Diff", "Stage or unstage selected file or folder", "Space", "files"},
-				{"Diff", "Stash selected file", "s", "files"},
+				{"Diff", "Stash all changes", "s", "files"},
+				{"Diff", "Stash selected file", "S", "files"},
 			}...)
 			if m.stage.textDiff() && !m.stage.showSemantic() && len(m.stage.visibleHunks) > 0 {
 				actions = append(actions, paletteAction{"Diff", "Stage or unstage hunk", "Space", "diff"})
 			}
 		case stageStash:
 			actions = append(actions, []paletteAction{
-				{"Repo", "Apply stash", "a", "files"},
-				{"Repo", "Pop stash", "p", "stash"},
-				{"Repo", "Drop stash", "x", "files"},
+				{"Repo", "Apply stash", "Space", "files"},
+				{"Repo", "Pop stash", "g", "files"},
+				{"Repo", "Drop stash", "d", "files"},
 			}...)
 		}
 	}
@@ -117,15 +130,15 @@ func (m *app) paletteActions() []paletteAction {
 		actions = append(actions, paletteAction{"Repo", "Show last batch sync report", "!", "batch-report"})
 	}
 	return append(actions, []paletteAction{
-		{"Repo", "Rescan workspaces", "R", ""},
+		{"Repo", "Rescan workspaces", "Ctrl+R", ""},
 		{"View", "Focus Workspaces", "1", ""},
 		{"View", "Focus Refs", "2", ""},
 		{"View", "Focus Main Stage", "3", ""},
 		{"View", "Toggle Workspaces rail", "[", ""},
 		{"View", "Toggle Refs rail", "]", ""},
 		{"View", "Zoom focused pane", "z", ""},
-		{"View", "Cycle workspace group", "g", ""},
-		{"View", "Show all workspace groups", "0", ""},
+		{"View", "Cycle workspace group", "g", "workspace"},
+		{"View", "Show all workspace groups", "0", "workspace"},
 		{"View", "Search focused pane", "/", ""},
 		{"Tools", "Open In…", "o", ""},
 		{"App", "Settings", ",", ""},
@@ -232,6 +245,8 @@ func (m *app) runPaletteAction(action paletteAction) tea.Cmd {
 		k = " "
 	case "Enter":
 		k = "enter"
+	case "Ctrl+R":
+		return m.key(tea.KeyMsg{Type: tea.KeyCtrlR})
 	}
 	switch action.scope {
 	case "workspace":
@@ -258,14 +273,23 @@ func (m *app) runPaletteAction(action paletteAction) tea.Cmd {
 	case "file-history":
 		m.jumpFocus(paneStage)
 		return m.fileHistory()
-	case "push":
-		if m.focus == paneStage && m.stage.mode == stageStash {
-			m.jumpFocus(paneRefs)
+	case "refresh":
+		if m.busy == "" && m.active.target() != "" {
+			return m.mutate(m.active.repoPath(), "Refreshing repository…", nil, nil)
 		}
-		return m.repoKey(k)
-	case "stash":
-		m.jumpFocus(paneStage)
-		return m.repoKey(k)
+	case "fetch":
+		if m.busy == "" && m.active.target() != "" {
+			return m.batch([]string{m.active.repoPath()}, false)
+		}
+	case "push":
+		if m.focus == paneRefs {
+			m.jumpFocus(paneStage)
+		}
+		return m.repoKey("P")
+	case "save-stash":
+		if m.busy == "" && m.active.target() != "" {
+			m.openStash("")
+		}
 	case "changes":
 		return m.showStage(stageChanges)
 	case "commits":

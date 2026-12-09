@@ -471,17 +471,13 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 		return m.applySearch("")
 	case "/":
 		m.searching = true
-	case "g", "0":
-		oldGroup := m.group
-		m.group = ""
-		if k == "g" {
-			groups := m.groupOptions()
-			index := slices.Index(groups, oldGroup) + 1
-			if index < len(groups) {
-				m.group = groups[index]
-			}
+	case "ctrl+r":
+		if m.busy != "" {
+			return nil
 		}
-		m.rebuildRows()
+		m.busy = "Scanning repositories…"
+		m.stopLoads()
+		return m.Init()
 	case "tab", "shift+tab":
 		delta := 1
 		if k == "shift+tab" {
@@ -494,16 +490,8 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 		m.cyclePane(delta)
 	case "h", "l", "left", "right":
 		return m.horizontal(k)
-	case "r", "R", "F", "P", "p", "S", "H", "L", "G", "E", "O", "C", "A":
-		if m.busy != "" {
-			return nil
-		}
-		if k == "R" {
-			m.busy = "Scanning repositories…"
-			m.stopLoads()
-			return m.Init()
-		}
-		if m.active.target() == "" {
+	case "R", "F", "p", "P", "S", "H", "L", "G", "E", "O", "C", "A":
+		if m.busy != "" || m.active.target() == "" {
 			return nil
 		}
 		return m.repoKey(k)
@@ -589,15 +577,24 @@ func (m *app) cycleStage(delta int) {
 func (m *app) repoKey(k string) tea.Cmd {
 	svc, path := m.svc, m.active.target()
 	switch k {
-	case "r":
+	case "R":
+		if m.focus == paneRefs {
+			rows := m.refRows()
+			if m.refIndex < len(rows) && rows[m.refIndex].kind == "branch" && !rows[m.refIndex].branch.IsRemote {
+				return m.refAction("R", rows[m.refIndex])
+			}
+		}
 		return m.mutate(m.active.repoPath(), "Refreshing repository…", nil, nil)
 	case "F":
 		return m.batch([]string{m.active.repoPath()}, false)
-	case "P":
-		m.dialog = &dialog{kind: "pull"}
 	case "p":
-		if m.focus == paneStage && m.stage.mode == stageStash {
-			return m.applyStash("pop", m.stage.stash)
+		m.dialog = &dialog{kind: "pull"}
+	case "P":
+		if m.focus == paneRefs {
+			rows := m.refRows()
+			if m.refIndex < len(rows) && rows[m.refIndex].kind == "tag" {
+				return m.refAction("P", rows[m.refIndex])
+			}
 		}
 		if m.guardOperation() {
 			return nil
@@ -608,6 +605,12 @@ func (m *app) repoKey(k string) tea.Cmd {
 			return svc.diff.Push(ctx, path, opts)
 		})
 	case "S":
+		if m.focus == paneStage && m.stage.mode == stageChanges {
+			if file, ok := m.stage.file(); ok {
+				m.openStash(file.Path)
+				return nil
+			}
+		}
 		m.openStash("")
 	case "H":
 		return m.openHealth(m.active.repoPath())
@@ -638,6 +641,10 @@ func (m *app) repoKey(k string) tea.Cmd {
 			m.openConfirm("Abort "+string(m.data.op.Kind), "Abort the current Git operation?", true, "", func(ctx context.Context, _ bool) (string, error) {
 				return "Operation aborted", svc.branch.AbortOperation(ctx, path)
 			})
+			return nil
+		}
+		if m.focus == paneStage && m.stage.mode == stageChanges {
+			return m.openCommit(true)
 		}
 	}
 	return nil
@@ -1094,6 +1101,21 @@ func (m *app) workspaceKey(k string) tea.Cmd {
 		m.rebuildRows()
 	case "enter":
 		return m.activate(row, true)
+	case "g", "0":
+		oldGroup := m.group
+		m.group = ""
+		if k == "g" {
+			groups := m.groupOptions()
+			index := slices.Index(groups, oldGroup) + 1
+			if index < len(groups) {
+				m.group = groups[index]
+			}
+		}
+		m.rebuildRows()
+	case "f":
+		if m.busy == "" && m.active.target() != "" {
+			return m.batch([]string{m.active.repoPath()}, false)
+		}
 	case "d":
 		m.dirtyOnly = !m.dirtyOnly
 		m.rebuildRows()

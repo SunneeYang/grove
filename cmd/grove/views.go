@@ -559,21 +559,21 @@ func (m *app) footer() string {
 	case m.data.op.InProgress:
 		hints = []keyHint{{"C", "continue"}, {"A", "abort"}, {"E", "lazygit"}, {"o", m.openInLabel()}, {"Tab", "inspect"}}
 	case m.focus == paneWorkspaces:
-		hints = []keyHint{{"j/k", "move"}, {"Enter", "open"}, {"Space", "expand"}, {"w", "worktrees"}, {"d", "dirty"}, {"g", "group"}, {"B", "batch"}, {"/", "search"}}
+		hints = []keyHint{{"j/k", "move"}, {"Enter", "open"}, {"Space", "expand"}, {"w", "worktrees"}, {"d", "dirty"}, {"g", "group"}, {"f", "fetch"}, {"B", "batch"}, {"/", "search"}}
 	case m.focus == paneRefs:
-		hints = []keyHint{{"j/k", "move"}, {"Enter", "checkout"}, {"J", "jump"}, {"m", "merge"}, {"b", "rebase"}, {"n", "branch"}, {"t", "tag"}, {"v", "compare"}, {"D", "del"}}
+		hints = []keyHint{{"j/k", "move"}, {"Space", "checkout"}, {"Enter", "jump"}, {"M", "merge"}, {"r", "rebase"}, {"f", "ff"}, {"n", "branch"}, {"T", "tag"}, {"R", "rename"}, {"d", "del"}}
 	case m.stage.focus == stageDiff:
 		hints = m.diffHints()
 	case m.stage.mode == stageStash:
-		hints = []keyHint{{"j/k", "move"}, {"Tab", "files/diff"}, {"a", "apply"}, {"p", "pop"}, {"x", "drop"}, {"Esc", "back"}}
+		hints = []keyHint{{"j/k", "move"}, {"Tab", "files/diff"}, {"Space", "apply"}, {"g", "pop"}, {"d", "drop"}, {"Esc", "back"}}
 	case m.stage.mode == stageChanges:
-		hints = []keyHint{{"j/k", "move"}, {"Space", "stage"}, {"a", "all"}, {"u", "unstage"}, {"c", "commit"}, {"x", "discard"}, {"X", "discard all"}, {"s", "stash"}, {"h", "hist"}, {"Tab", "diff"}}
+		hints = []keyHint{{"j/k", "move"}, {"Space", "stage"}, {"a", "all"}, {"c", "commit"}, {"A", "amend"}, {"d", "discard"}, {"D", "discard all"}, {"s", "stash"}, {"`", "tree"}, {"Tab", "diff"}}
 	case m.stage.b.sha != "":
-		hints = []keyHint{{"j/k", "move"}, {"Tab", "files"}, {"X", "swap A↔B"}, {"Esc", "clear compare"}, {"z", "zoom"}}
+		hints = []keyHint{{"j/k", "move"}, {"Enter", "files"}, {"X", "swap A↔B"}, {"Esc", "clear compare"}, {"z", "zoom"}}
 	case m.stage.focus == stageFiles:
-		hints = []keyHint{{"j/k", "move"}, {"Enter", "diff"}, {"h", "hist"}, {"T", "tree/flat"}, {"i", "commit"}, {"z", "zoom"}}
+		hints = []keyHint{{"j/k", "move"}, {"Enter", "diff"}, {"h", "hist"}, {"`", "tree/flat"}, {"i", "commit"}, {"z", "zoom"}}
 	default:
-		hints = []keyHint{{"j/k", "move"}, {"Tab", "files"}, {"Enter", "checkout"}, {"v", "compare"}, {"s", "sort"}, {"o", "open in"}, {"C", "pick"}, {"V", "revert"}, {"X", "reset"}, {"z", "zoom"}}
+		hints = []keyHint{{"j/k", "move"}, {"Enter", "files"}, {"Space", "checkout"}, {"v", "compare"}, {"g", "reset"}, {"C", "pick"}, {"t", "revert"}, {"T", "tag"}, {"s", "sort"}, {"z", "zoom"}}
 	}
 	tail := []keyHint{{"^K", "palette"}, {",", "settings"}, {"?", "help"}, {"q", "quit"}}
 	if w < 120 {
@@ -838,41 +838,48 @@ func (m *app) refsKey(k string) tea.Cmd {
 			m.refFold[r.key] = !m.refFold[r.key]
 		case "more-tags":
 			m.showTags = true
-		default:
-			if k != "enter" {
-				return nil
-			}
-			switch r.kind {
-			case "changes":
-				return m.showStage(stageChanges)
-			case "commits":
-				return m.showStage(stageCommits)
-			case "branch":
+		case "changes":
+			return m.showStage(stageChanges)
+		case "commits":
+			return m.showStage(stageCommits)
+		case "branch":
+			if k == " " {
 				return m.checkoutBranch(r)
-			case "tag":
-				return m.checkoutDetached(r.ref, r.name, "Tag")
-			case "stash":
-				if m.stage.mode != stageStash {
-					m.stage.previous = m.stage.mode
-				}
-				m.stage.stash = r.stash
-				return m.showStage(stageStash)
 			}
+			return m.resolveRef(r, false)
+		case "tag":
+			if k == " " {
+				return m.checkoutDetached(r.ref, r.name, "Tag")
+			}
+			return m.resolveRef(r, false)
+		case "stash":
+			if k == " " {
+				return m.applyStash("apply", r.stash)
+			}
+			if m.stage.mode != stageStash {
+				m.stage.previous = m.stage.mode
+			}
+			m.stage.stash = r.stash
+			return m.showStage(stageStash)
 		}
 	case "J", "v":
-		if r.ref == "" {
-			return nil
-		}
-		ctx, svc, path := m.ctx, m.svc.branch, m.active.target()
-		id := m.repoLoad.id
-		return func() tea.Msg {
-			sha, err := svc.ResolveRefSHA(ctx, path, r.ref)
-			return resolvedMsg{id: id, sha: sha, name: r.name, compare: k == "v", err: err}
-		}
-	case "m", "b", "M", "n", "t", "e", "D", "u", "U":
+		return m.resolveRef(r, k == "v")
+	case "M", "r", "f", "n", "T", "R", "d", "g", "P", "U":
 		return m.refAction(k, r)
 	}
 	return nil
+}
+
+func (m *app) resolveRef(r refRow, compare bool) tea.Cmd {
+	if r.ref == "" {
+		return nil
+	}
+	ctx, svc, path := m.ctx, m.svc.branch, m.active.target()
+	id := m.repoLoad.id
+	return func() tea.Msg {
+		sha, err := svc.ResolveRefSHA(ctx, path, r.ref)
+		return resolvedMsg{id: id, sha: sha, name: r.name, compare: compare, err: err}
+	}
 }
 
 func diffPushOptions(branches []model.BranchInfo) diff.PushOptions {

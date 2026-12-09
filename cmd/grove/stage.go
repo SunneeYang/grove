@@ -554,6 +554,25 @@ func (m *app) stageKey(k string) tea.Cmd {
 		}
 		return nil
 	}
+	if s.mode == stageStash && (s.focus == stageFiles || !s.showTable()) {
+		switch k {
+		case " ":
+			if m.busy == "" {
+				return m.applyStash("apply", s.stash)
+			}
+			return nil
+		case "g":
+			if m.busy == "" {
+				return m.applyStash("pop", s.stash)
+			}
+			return nil
+		case "d":
+			if m.busy == "" {
+				m.dropStash(s.stash)
+			}
+			return nil
+		}
+	}
 	switch s.focus {
 	case stageGraph:
 		return m.graphKey(k)
@@ -594,18 +613,27 @@ func (m *app) graphKey(k string) tea.Cmd {
 		s.selectSHA = c.Hash
 		return m.loadGraph(false)
 	}
+	if k == "f" {
+		if m.busy == "" {
+			return m.batch([]string{m.active.repoPath()}, false)
+		}
+		return nil
+	}
 	if c.Hash == "" {
 		return nil
 	}
-	if m.busy != "" && k != "v" {
+	if m.busy != "" && k != "v" && k != "enter" {
 		return nil
 	}
 	svc, target := m.svc.branch, m.active.target()
 	switch k {
 	case "enter":
-		if s.a.sha != "" && s.a.sha != c.Hash && s.b.sha == "" {
-			return m.markCompare(c.Hash, c.ShortHash)
+		if s.metadata && s.b.sha == "" {
+			s.focus = stageDiff
+		} else {
+			s.focus = stageFiles
 		}
+	case " ":
 		return m.checkoutDetached(c.Hash, c.ShortHash+" · "+c.Subject, "Commit")
 	case "v":
 		return m.markCompare(c.Hash, c.ShortHash)
@@ -614,6 +642,7 @@ func (m *app) graphKey(k string) tea.Cmd {
 			s.a, s.b = s.b, s.a
 			return m.inspect()
 		}
+	case "g":
 		if !m.guardOperation() {
 			m.dialog = &dialog{kind: "reset", ref: c.Hash, description: c.ShortHash + " · " + c.Subject + " · " + c.Author, index: 1}
 		}
@@ -621,7 +650,7 @@ func (m *app) graphKey(k string) tea.Cmd {
 		if !m.guardOperation() {
 			return m.branchAction("Cherry-picking…", nil, func(ctx context.Context) (model.BranchOpResult, error) { return svc.CherryPick(ctx, target, c.Hash) })
 		}
-	case "V":
+	case "t":
 		if !m.guardOperation() {
 			m.openConfirm("Revert Commit", "Revert "+c.ShortHash+" · "+c.Subject+"?", true, "", func(ctx context.Context, _ bool) (string, error) {
 				r, err := svc.Revert(ctx, target, c.Hash)
@@ -630,7 +659,7 @@ func (m *app) graphKey(k string) tea.Cmd {
 		}
 	case "n":
 		return m.newBranch(c.Hash, c.ShortHash)
-	case "t":
+	case "T":
 		return m.newTag(c.Hash, c.ShortHash)
 	case "y":
 		return m.copyText(c.Hash, c.ShortHash)
@@ -659,9 +688,13 @@ func (m *app) fileKey(k string) tea.Cmd {
 		row = rows[s.fileCursor]
 	}
 	switch k {
-	case "T":
+	case "`", "T":
 		s.flat = !s.flat
 		return m.filterFiles(&file)
+	case "f":
+		if m.busy == "" {
+			return m.batch([]string{m.active.repoPath()}, false)
+		}
 	case "enter":
 		if row.key != "" {
 			s.folders[row.key] = !s.folders[row.key]
@@ -685,13 +718,25 @@ func (m *app) fileKey(k string) tea.Cmd {
 		m.toggleSplit()
 	case "c":
 		if s.mode == stageChanges && m.busy == "" {
-			return m.openCommit()
+			return m.openCommit(false)
+		}
+	case "A":
+		if s.mode == stageChanges && m.busy == "" {
+			return m.openCommit(true)
 		}
 	case "s":
-		if s.mode == stageChanges && ok && m.busy == "" {
-			m.openStash(file.Path)
+		if s.mode == stageChanges && m.busy == "" {
+			m.openStash("")
 		}
-	case "a", "u", "x", "X":
+	case "S":
+		if s.mode == stageChanges && m.busy == "" {
+			if ok {
+				m.openStash(file.Path)
+			} else {
+				m.openStash("")
+			}
+		}
+	case "a", "u", "d", "D":
 		return m.fileAction(k, row, file, ok)
 	}
 	return nil
@@ -721,28 +766,24 @@ func (m *app) fileAction(k string, row stageFileRow, file model.FileChange, ok b
 	if m.busy != "" {
 		return nil
 	}
-	if s.mode == stageStash {
-		switch k {
-		case "a":
-			return m.applyStash("apply", s.stash)
-		case "x":
-			m.dropStash(s.stash)
-		}
-		return nil
-	}
 	if s.mode != stageChanges {
 		return nil
 	}
 	switch k {
-	case "a", "u":
-		unstage := k == "u"
-		paths, _ := s.filesUnder("", unstage)
-		return m.stagePaths(unstage, paths)
-	case "x", "X":
+	case "a":
+		if paths, _ := s.filesUnder("", false); len(paths) > 0 {
+			return m.stagePaths(false, paths)
+		}
+		paths, _ := s.filesUnder("", true)
+		return m.stagePaths(true, paths)
+	case "u":
+		paths, _ := s.filesUnder("", true)
+		return m.stagePaths(true, paths)
+	case "d", "D":
 		var paths []string
 		var prompt, result string
 		switch {
-		case k == "X":
+		case k == "D":
 			all, n := s.filesUnder("", false)
 			paths, prompt = all, fmt.Sprintf("Discard ALL %d unstaged & untracked changes?", n)
 			result = fmt.Sprintf("Discarded %d unstaged changes", n)
@@ -863,7 +904,7 @@ func (m *app) stageLines(w, h int) []string {
 	if s.mode == stageStash {
 		st := s.stash
 		label := strings.TrimSpace(strings.Join([]string{st.Ref, st.Branch, st.Message}, " · "))
-		lines = append(lines, alignBar(terminalText(label), "[a] Apply · [p] Pop · [x] Drop · [Esc] Close", w))
+		lines = append(lines, alignBar(terminalText(label), "[Space] Apply · [g] Pop · [d] Drop · [Esc] Close", w))
 	}
 	parts := m.stageRects(rect{w: w, h: h})
 	if parts.graph.h > 0 {
@@ -1032,7 +1073,7 @@ func (m *app) stageFiles(w, h int) []string {
 		if r.file < 0 {
 			label := terminalText(r.label)
 			if r.header {
-				style, hints := rs.UnstagedCount, "[a] [X]"
+				style, hints := rs.UnstagedCount, "[a] [D]"
 				if r.staged {
 					style, hints = rs.StagedCount, "[u]"
 				}
@@ -1062,7 +1103,7 @@ func (m *app) stageFiles(w, h int) []string {
 func (m *app) stagedSummary(w int) []string {
 	staged, add, del := stagedTally(m.data.changes)
 	tally := m.styles.StagedCount.Render(fmt.Sprintf("%d staged (+%d −%d)", staged, add, del))
-	actions := wholeHints("[c] Commit · [S] Stash", w)
+	actions := wholeHints("[c] Commit · [s] Stash", w)
 	if lipgloss.Width(tally+" · "+actions) <= w && actions != "" {
 		return []string{tally + " · " + actions}
 	}

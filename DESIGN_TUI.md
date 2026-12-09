@@ -574,13 +574,17 @@ Section 8 supersedes conflicting earlier V10 visual tokens, modal blanking, hard
 - **Full Mouse Support (`tea.WithMouseCellMotion()`)**: Pure `layoutRects()` / `stageRects()` geometry shared by `View()` and `handleMouse()` — click to focus/select, double-click (`< 350ms`) to open/checkout/jump, click Diff chips / Table tabs / Context gaps / Moved block headers / 1-col Minimap / Top Error badge / Modal backdrop-outside, and `3`-line scroll wheel under pointer without stealing focus.
 - **Dynamic `Open In` Picker (`o`)**: Zero hardcoded `"Fork"` or `"Cursor"` UI labels anywhere in `cmd/grove/`. Dynamically lists default editor, `ExtraEditors`, `lazygit`, configured Git GUI, configured Terminal, Finder, Copy Path, Open MR/PR, and `Configure Apps…` (`1`–`9` instant launch).
 - **In-TUI Settings Sheet (`,`) & First-Launch Onboarding**: 5-tab Settings modal (`Appearance`, `Workspace`, `Tools & Diff` with `workspace.DiscoverInstalledApps()`, `Health`, `Shortcuts`) adapting to compact top tabs at `80×24`, saving atomically via `config.Save` and rebuilding services while reusing `highlight` and `eventbus`. When `config.toml` is missing or `roots` is empty in interactive mode, First-Launch Onboarding defers `ScanAll` until at least one root is added (CLI subcommands remain unaffected).
-- **Fork-Style `Local Changes` & Commit Composer**: `UNSTAGED (M)` renders above `STAGED (N)` with folder-level `Space` (stage/unstage folder), `Enter` (fold/unfold), `x` (discard folder), and `X` (Discard All Unstaged). Commit Dialog (`c`) adds live `len/50` amber subject counter (`>50`) and optional multi-line `Description` (`Ctrl+S`/`Ctrl+D` submit).
+- **Fork-Style `Local Changes` & Commit Composer**: `UNSTAGED (M)` renders above `STAGED (N)` with folder-level `Space` (stage/unstage folder), `Enter` (fold/unfold), `d` (discard folder), and `D` (Discard All Unstaged). Commit Dialog (`c` / `A` for prefilled Amend) adds live `len/50` amber subject counter (`>50`) and optional multi-line `Description` (`Ctrl+S`/`Ctrl+D` submit).
 - **Feedback & Live `kqueue` Watcher**: `3.5s` one-shot `tea.Tick` toasts (`0%` idle CPU), persistent `!` Error Details Modal (scrollable sanitized stderr + `y` copy + `d` dismiss), Batch Sync Report Modal (`Enter` jumps straight to failed/skipped repo), and `workspace.NewRepoWatcher` (macOS `kqueue`, `300ms` debounce) for zero-polling external `.git` change refresh.
 
-### 8.4 V24 Module Layout & Keybinding Deltas
+### 8.4 V24 Module Layout & Lazygit-Aligned Keymap Deltas
 - New modules under `cmd/grove/`: `diff_view.go`, `diff_semantic.go`, `diff_table.go`, `diff_image.go`, `palette.go`, `settings.go`, `mouse.go`, `feedback.go`, `v24a_test.go`, `v24b_test.go`.
-- **Conflict-Free Keymap Deltas from V10**:
+- **Conflict-Free Keymap Deltas (Lazygit-Aligned Defaults)**:
   - `,` → **Settings Sheet** everywhere (horizontal diff/table panning moved to `←`/`→` with `^` reset).
   - `Ctrl+K` / `:` → **Command Palette**; `!` → **Error Details / Batch Report**.
-  - `o` → **Dynamic `Open In` Picker** (replaces hardcoded `f` Fork; frees `f` for Diff `Fmt` and Table `Format`).
+  - `o` → **Dynamic `Open In` Picker** (replaces hardcoded `f` Fork; frees `f` for Fetch, Refs Fast-forward, Diff `Fmt`, and Table `Format`).
+  - Remote & Refresh: `p` Pull strategy picker, `P` Push branch (or selected tag in Refs), `f` Fetch (Workspaces / Graph / Files; `F` global), `R` Refresh repo (shadowed by Rename local branch in Refs), `Ctrl+R` Rescan workspaces.
+  - Workspaces-scoped filters: `g` Cycle group and `0` All groups live in `paneWorkspaces`, freeing `g` for Commit Reset and Stash Pop.
+  - Refs / Commits / Stash: `Space` Checkout branch·tag·commit or Apply stash, `Enter` Jump to ref or Focus commit files, `M` Merge, `r` Rebase, `f` Fast-forward, `R` Rename branch, `d` Delete/Drop, `g` Reset/Pop, `t` Revert, `T` Create tag.
+  - Local Changes: `a` Toggle stage/unstage all (`u` unstage all), `c` Commit, `A` Amend last commit, `d`/`D` Discard selected/all, `s`/`S` Stash all/selected file, `` ` `` Tree/flat (`T` alias).
   - Diff controls: `w` Ignore Whitespace (raw pointer on LFS card), `f` Hide Formatting (`Fmt`), `I`/`#` Ignore Comments (`Cmt`), `m` Moved Blocks Drawer, `t` Text/Semantic or Table/Raw, `e`/`+`/`-` Context Gaps, `d`/`f`/`K` Table Changed/Format/Key, `v` Image Side-by-Side/Pixel Diff.

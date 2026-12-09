@@ -148,7 +148,7 @@ func TestV24FolderOperationsAndDiscardAll(t *testing.T) {
 	for _, file := range []string{"folder/first.txt", "folder/nested/second.txt", "folder-peer/keep.txt"} {
 		writeFile(t, w.dirty, file, "fixture\n")
 	}
-	keys(t, m, "r")
+	keys(t, m, "R")
 	drain(t, m, m.showStage(stageChanges))
 	selectFolder := func(staged bool) {
 		t.Helper()
@@ -180,20 +180,20 @@ func TestV24FolderOperationsAndDiscardAll(t *testing.T) {
 		t.Fatal("folder unstage did not restore both paths")
 	}
 	selectFolder(false)
-	keys(t, m, "x")
+	keys(t, m, "d")
 	assertContains(t, m.dialog.description, "Discard all 2 unstaged file(s) in folder/?")
 	keys(t, m, "esc")
 	if _, err := os.Stat(filepath.Join(w.dirty, "folder/first.txt")); err != nil {
 		t.Fatal(err)
 	}
-	keys(t, m, "x", "enter", "esc")
+	keys(t, m, "d", "enter", "esc")
 	if _, err := os.Stat(filepath.Join(w.dirty, "folder")); !os.IsNotExist(err) {
 		t.Fatalf("discard did not prune the empty untracked folder: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(w.dirty, "folder-peer/keep.txt")); err != nil {
 		t.Fatalf("discard affected a sibling: %v", err)
 	}
-	keys(t, m, "X")
+	keys(t, m, "D")
 	assertContains(t, m.dialog.description, "Discard ALL 3 unstaged & untracked changes?")
 	keys(t, m, "enter", "esc")
 	if _, count := m.stage.filesUnder("", false); count != 0 || m.active.repo.StagedCount != 1 {
