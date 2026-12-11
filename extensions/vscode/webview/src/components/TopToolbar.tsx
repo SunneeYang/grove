@@ -51,10 +51,13 @@ function prevContext(cur: number): number {
 export function TopToolbar({ onRefresh }: TopToolbarProps) {
   const repoPath = useEffectiveRepoPath();
   const repoName = useWorkbenchSlice('repoName');
+  const hostId = useWorkbenchSlice('hostId');
+  const hostName = useWorkbenchSlice('hostName');
   const snapshot = useWorkbenchSlice('snapshot');
   const railOpen = useWorkbenchSlice('railOpen');
   const diffOptions = useWorkbenchSlice('diffOptions');
   const batchProgress = useWorkbenchSlice('batchProgress');
+  const isRemoteHost = Boolean(hostId && hostId !== 'local');
 
   const [pullMenuOpen, setPullMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -186,6 +189,15 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
         onClick={() => openQuickPick('repo')}
       >
         <GroveLogo size={14} />
+        {isRemoteHost ? (
+          <span
+            className="g-badge g-badge--pine"
+            title={`Remote host: ${hostName || hostId}`}
+            data-testid="remote-host-pill"
+          >
+            {hostName || hostId}
+          </span>
+        ) : null}
         <span className="g-truncate" style={{ fontWeight: 600 }}>
           {repoName || 'No Repository'}
         </span>

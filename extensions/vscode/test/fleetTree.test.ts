@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { RepoSummary, WorktreeInfo } from '../shared/protocol.js';
+import type { HostSnapshot, RepoSummary, WorktreeInfo } from '../shared/protocol.js';
 import {
   buildFleetGroups,
   findOwningRepoForPath,
@@ -7,6 +7,7 @@ import {
   formatRepoDescription,
   formatWorktreeBadges,
   matchesFleetFilter,
+  remoteBasename,
 } from '../src/fleetTree.js';
 
 function makeRepo(overrides: Partial<RepoSummary> = {}): RepoSummary {
@@ -151,5 +152,129 @@ describe('fleetTree filtering, grouping, and badges', () => {
     const wtItem = provider.getTreeItem(linkedWts[0]);
     expect(wtItem.contextValue).toBe('groveWorktree');
     expect(wtItem.description).toBe('WT · dirty · merged');
+  });
+
+  it('extracts cross-OS basenames cleanly for Windows and POSIX paths', () => {
+    expect(remoteBasename('D:\\work\\game-client')).toBe('game-client');
+    expect(remoteBasename('C:\\code\\app\\')).toBe('app');
+    expect(remoteBasename('/home/dev/work/grove')).toBe('grove');
+  });
+
+  it('keeps single-host zero-degradation when only local host exists and renders 4-level tree with remote hosts', () => {
+    const provider = new FleetTreeProvider();
+    const localHost: HostSnapshot = {
+      meta: {
+        id: 'local',
+        name: 'This Mac',
+        kind: 'local',
+        os: 'darwin',
+        arch: 'arm64',
+        pathSep: '/',
+        version: '0.5.0',
+        protocolVersion: 1,
+      },
+      status: 'online',
+      versionBehind: false,
+      repos: [makeRepo({ Name: 'grove', Group: 'pineapple', Path: '/work/grove' })],
+      isLocal: true,
+    };
+
+    // Single host: must NOT wrap in host root node.
+    provider.setHosts([localHost]);
+    const singleRoot = provider.getChildren();
+    expect(singleRoot[0].kind).toBe('group');
+
+    // Add Windows Peer (single 'other' group -> auto-omitted) + Linux SSH (behind + reconnecting)
+    const winHost: HostSnapshot = {
+      meta: {
+        id: 'win-dev',
+        name: 'Windows Workstation',
+        kind: 'peer',
+        os: 'windows',
+        arch: 'amd64',
+        pathSep: '\\',
+        version: '0.5.0',
+        protocolVersion: 1,
+        address: '100.64.0.12:29418',
+      },
+      status: 'online',
+      versionBehind: false,
+      repos: [
+        makeRepo({
+          Name: '',
+          Group: 'other',
+          Path: 'D:\\work\\app',
+          Branch: 'dev',
+          UnstagedCount: 1,
+        }),
+        makeRepo({
+          Name: 'grove',
+          Group: 'other',
+          Path: '/work/grove', // identical path as local host to verify composite isolation!
+          Branch: 'remote-branch',
+        }),
+      ],
+      isLocal: false,
+    };
+
+    const linuxHost: HostSnapshot = {
+      meta: {
+        id: 'linux-01',
+        name: 'Linux Build',
+        kind: 'ssh',
+        os: 'linux',
+        arch: 'amd64',
+        pathSep: '/',
+        version: '0.4.2',
+        protocolVersion: 1,
+        address: 'dev@build-01',
+      },
+      status: 'reconnecting',
+      retryInSec: 4,
+      versionBehind: true,
+      repos: [],
+      isLocal: false,
+    };
+
+    provider.setHosts([localHost, winHost, linuxHost]);
+    const hostNodes = provider.getChildren();
+    expect(hostNodes.map((n) => (n.kind === 'host' ? n.host.meta.id : ''))).toEqual([
+      'local',
+      'win-dev',
+      'linux-01',
+    ]);
+
+    // Check host tree item metadata, codicons, contextValues, and version-behind badge
+    const winItem = provider.getTreeItem(hostNodes[1]);
+    expect(winItem.contextValue).toBe('grove.host.peer');
+    expect(winItem.description).toBe('2 · *1');
+
+    const linuxItem = provider.getTreeItem(hostNodes[2]);
+    expect(linuxItem.contextValue).toBe('grove.host.ssh.behind');
+    expect(linuxItem.description).toContain('Reconnecting (4s)');
+    expect(linuxItem.description).toContain('v0.4 ↑');
+
+    // Reconnecting host renders inline hostStatus child
+    const linuxChildren = provider.getChildren(hostNodes[2]);
+    expect(linuxChildren[0].kind).toBe('hostStatus');
+    const statusItem = provider.getTreeItem(linuxChildren[0]);
+    expect(statusItem.label).toContain('retrying in 4s');
+    expect(statusItem.command?.command).toBe('grove.reconnectHost');
+
+    // Single 'other' group under Windows host is auto-omitted and Windows path displays 'app'
+    const winChildren = provider.getChildren(hostNodes[1]);
+    expect(winChildren.every((c) => c.kind === 'repo')).toBe(true);
+    const winRepoItem = provider.getTreeItem(winChildren[0]);
+    expect(winRepoItem.label).toBe('app');
+    expect(winRepoItem.contextValue).toBe('grove.repo.remote');
+    expect(winRepoItem.command?.arguments?.[0]).toMatchObject({
+      hostId: 'win-dev',
+      hostName: 'Windows Workstation',
+      repoPath: 'D:\\work\\app',
+    });
+
+    // Composite (hostId, repoPath) lookup isolates identical paths across hosts
+    expect(provider.getRepoByPath('/work/grove', 'local')?.Branch).toBe('main');
+    expect(provider.getRepoByPath('/work/grove', 'win-dev')?.Branch).toBe('remote-branch');
   });
 });

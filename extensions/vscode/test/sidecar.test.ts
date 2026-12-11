@@ -377,6 +377,80 @@ describe('GroveSidecar JSON-RPC runtime', () => {
 
     sidecar.dispose();
   });
+
+  it('handles ssh.consentPrompt bidirectional requests and remote notifications', async () => {
+    let mockProc!: MockSidecarProcess;
+    const onSSHConsentPrompt = vi.fn().mockResolvedValue({ allowed: true, remember: true });
+    const sidecar = new GroveSidecar({
+      resolveBinary: () => 'grove',
+      autoRestart: false,
+      onSSHConsentPrompt,
+      spawnProcess: () => {
+        mockProc = new MockSidecarProcess((msg, proc) => {
+          if ('method' in msg && 'id' in msg && msg.method === 'initialize') {
+            proc.sendToClient({ jsonrpc: '2.0', id: msg.id, result: { groveVersion: '0.5.0' } });
+          }
+        });
+        return mockProc;
+      },
+    });
+
+    const hostsChanged = vi.fn();
+    const peerServerChanged = vi.fn();
+    const repoChanged = vi.fn();
+    sidecar.on('hostsChanged', hostsChanged);
+    sidecar.on('peerServerChanged', peerServerChanged);
+    sidecar.on('repoChanged', repoChanged);
+
+    await sidecar.start();
+
+    mockProc.sendToClient({
+      jsonrpc: '2.0',
+      id: 'ssh-consent-1',
+      method: 'ssh.consentPrompt',
+      params: {
+        kind: 'start',
+        hostId: 'linux-01',
+        hostName: 'Linux Build',
+        sshTarget: 'dev@build-01',
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(onSSHConsentPrompt).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'start', hostId: 'linux-01' }),
+      );
+      expect(mockProc.received).toContainEqual({
+        jsonrpc: '2.0',
+        id: 'ssh-consent-1',
+        result: { allowed: true, remember: true },
+      });
+    });
+
+    mockProc.sendToClient({
+      jsonrpc: '2.0',
+      method: 'remote/hostsChanged',
+      params: { hosts: [{ meta: { id: 'local' }, status: 'online', isLocal: true, repos: [] }] },
+    });
+    mockProc.sendToClient({
+      jsonrpc: '2.0',
+      method: 'remote/peerServerChanged',
+      params: { status: { running: true, bindStatuses: [], activeClients: [], trustedClients: [], pairing: { active: false } } },
+    });
+    mockProc.sendToClient({
+      jsonrpc: '2.0',
+      method: 'repo/changed',
+      params: { hostId: 'linux-01', path: '/home/dev/app' },
+    });
+
+    await vi.waitFor(() => {
+      expect(hostsChanged).toHaveBeenCalledTimes(1);
+      expect(peerServerChanged).toHaveBeenCalledWith(expect.objectContaining({ running: true }));
+      expect(repoChanged).toHaveBeenCalledWith('/home/dev/app', 'linux-01');
+    });
+
+    sidecar.dispose();
+  });
 });
 
 describe('resolveGroveBinary', () => {

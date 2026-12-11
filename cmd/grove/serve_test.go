@@ -20,10 +20,15 @@ import (
 	"testing"
 	"time"
 
+	groveapp "grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/diff"
+	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
+	"grove/internal/remote/peer"
+	"grove/internal/remote/server"
+	"grove/internal/remote/ssh"
 )
 
 type rpcTestClient struct {
@@ -61,6 +66,7 @@ func startTestServe(t *testing.T, configPath string, configure func(*serveServer
 	if err != nil {
 		t.Fatalf("newServeServer: %v", err)
 	}
+	srv.remoteAuthDir = t.TempDir()
 	if configure != nil {
 		configure(srv)
 	}
@@ -1351,7 +1357,7 @@ func TestServeCachesAndInvalidation(t *testing.T) {
 		t.Fatalf("unexpected commit files: %+v", cfRes.Files)
 	}
 	client.srv.cacheMu.Lock()
-	hasCF := client.srv.commitFilesCache.Has(cleanCachePath(w.clean), commitRes.Hash)
+	hasCF := client.srv.commitFilesCache.HasKey(makeRepoKey(groveapp.LocalHostID, w.clean), commitRes.Hash)
 	client.srv.cacheMu.Unlock()
 	if !hasCF {
 		t.Fatal("expected diff.getCommitFiles to populate commitFilesCache")
@@ -1449,5 +1455,315 @@ func TestServeWorkspaceScanProgressiveNotifications(t *testing.T) {
 	}
 	if !updatedPaths[w.dirty] || !updatedPaths[w.clean] {
 		t.Fatalf("expected workspace.repoUpdated for %q and %q, got %v", w.dirty, w.clean, updatedPaths)
+	}
+}
+
+func TestServeRemotePeerPairAndHostScopedRPCs(t *testing.T) {
+	// Local workspace
+	localWS := newTestWorkspace(t)
+	// Remote workspace served by a loopback PeerHost
+	remoteWS := newTestWorkspace(t)
+	remoteCfg, err := config.Load(remoteWS.configPath)
+	if err != nil {
+		t.Fatalf("load remote config: %v", err)
+	}
+	remoteBus := eventbus.New()
+	remoteSvc := groveapp.NewServices(remoteCfg, remoteBus)
+	t.Cleanup(remoteSvc.Close)
+
+	// Create a distinct branch and distinct dirty file on the remote repo so we can prove host routing.
+	if _, err := remoteSvc.Branch.CreateBranch(t.Context(), remoteWS.dirty, "remote-only-branch", "", true); err != nil {
+		t.Fatalf("create remote branch: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(remoteWS.dirty, "remote-marker.txt"), []byte("hello from remote\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteStore, err := peer.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open remote peer store: %v", err)
+	}
+	ph, err := server.NewPeerHost(server.PeerHostConfig{
+		Config:     remoteCfg,
+		Store:      remoteStore,
+		Services:   remoteSvc,
+		Bus:        remoteBus,
+		ServerName: "Remote Peer Box",
+		Version:    groveSidecarVersion,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerHost: %v", err)
+	}
+	t.Cleanup(func() { _ = ph.Close() })
+
+	statuses, err := ph.Start([]string{"127.0.0.1:0"}, 0)
+	if err != nil {
+		t.Fatalf("PeerHost.Start: %v", err)
+	}
+	if len(statuses) == 0 || !statuses[0].Active {
+		t.Fatalf("expected active loopback listener, got %+v", statuses)
+	}
+	pw, err := ph.OpenPairingWindow(statuses[0].Address, 2*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenPairingWindow: %v", err)
+	}
+
+	client := startTestServe(t, localWS.configPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+
+	// 1. remote.listHosts initially returns only local host.
+	var listRes struct {
+		Hosts []HostSnapshotDTO `json:"hosts"`
+	}
+	client.call("remote.listHosts", map[string]any{}, &listRes)
+	if len(listRes.Hosts) != 1 || !listRes.Hosts[0].IsLocal || listRes.Hosts[0].Meta.ID != groveapp.LocalHostID {
+		t.Fatalf("expected single local host initially, got %+v", listRes.Hosts)
+	}
+
+	// 2. Pair peer host via remote.pairPeer.
+	var pairRes struct {
+		Host  HostConfigDTO     `json:"host"`
+		Hosts []HostSnapshotDTO `json:"hosts"`
+	}
+	client.call("remote.pairPeer", map[string]any{
+		"inviteUri":   pw.InviteURI,
+		"displayName": "Workstation",
+	}, &pairRes)
+	if pairRes.Host.ID == "" || pairRes.Host.Kind != config.HostKindPeer {
+		t.Fatalf("unexpected paired host: %+v", pairRes.Host)
+	}
+	remoteHostID := pairRes.Host.ID
+
+	// Wait until remote host becomes online.
+	deadline := time.Now().Add(8 * time.Second)
+	online := false
+	for time.Now().Before(deadline) {
+		listRes.Hosts = nil
+		client.call("remote.listHosts", map[string]any{}, &listRes)
+		for _, h := range listRes.Hosts {
+			if h.Meta.ID == remoteHostID && h.Status == string(groveapp.HostOnline) {
+				online = true
+				break
+			}
+		}
+		if online {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !online {
+		t.Fatalf("timed out waiting for paired remote host %q to connect; last hosts=%+v", remoteHostID, listRes.Hosts)
+	}
+
+	// 3. remote.refreshHost discovers remote repos.
+	var refreshRes struct {
+		Repos []model.RepoSummary `json:"repos"`
+		Host  HostSnapshotDTO     `json:"host"`
+	}
+	client.call("remote.refreshHost", map[string]any{"hostId": remoteHostID}, &refreshRes)
+	if len(refreshRes.Repos) != 2 {
+		t.Fatalf("expected 2 remote repos from remote.refreshHost, got %d", len(refreshRes.Repos))
+	}
+
+	// 4. hostId-scoped repo.loadSnapshot / diff.listChanges / branch.list / diff.getContent.
+	var snapRes struct {
+		Branches []model.BranchInfo `json:"Branches"`
+		Changes  []model.FileChange `json:"Changes"`
+	}
+	client.call("repo.loadSnapshot", map[string]any{
+		"hostId":   remoteHostID,
+		"repoPath": remoteWS.dirty,
+	}, &snapRes)
+	hasRemoteBranch := false
+	for _, b := range snapRes.Branches {
+		if b.Name == "remote-only-branch" && b.IsCurrent {
+			hasRemoteBranch = true
+			break
+		}
+	}
+	if !hasRemoteBranch {
+		t.Fatalf("expected remote-only-branch in remote snapshot, got %+v", snapRes.Branches)
+	}
+
+	var changesRes struct {
+		Changes []model.FileChange `json:"changes"`
+	}
+	client.call("diff.listChanges", map[string]any{
+		"hostId":   remoteHostID,
+		"repoPath": remoteWS.dirty,
+	}, &changesRes)
+	foundMarker := false
+	for _, ch := range changesRes.Changes {
+		if ch.Path == "remote-marker.txt" {
+			foundMarker = true
+			break
+		}
+	}
+	if !foundMarker {
+		t.Fatalf("expected remote-marker.txt in remote diff.listChanges, got %+v", changesRes.Changes)
+	}
+
+	var branchRes struct {
+		Branches []model.BranchInfo `json:"branches"`
+	}
+	client.call("branch.list", map[string]any{
+		"hostId":   remoteHostID,
+		"repoPath": remoteWS.dirty,
+	}, &branchRes)
+	foundBranchList := false
+	for _, b := range branchRes.Branches {
+		if b.Name == "remote-only-branch" {
+			foundBranchList = true
+			break
+		}
+	}
+	if !foundBranchList {
+		t.Fatalf("expected remote-only-branch in remote branch.list, got %+v", branchRes.Branches)
+	}
+
+	var contentRes struct {
+		Content  string `json:"content"`
+		IsBinary bool   `json:"isBinary"`
+	}
+	client.call("diff.getContent", map[string]any{
+		"hostId":   remoteHostID,
+		"repoPath": remoteWS.dirty,
+		"filePath": "remote-marker.txt",
+		"ref":      "WORKTREE",
+	}, &contentRes)
+	if contentRes.IsBinary || !strings.Contains(contentRes.Content, "hello from remote") {
+		t.Fatalf("expected remote diff.getContent to return remote-marker.txt contents, got %+v", contentRes)
+	}
+
+	// 5. Identical-path cache isolation across hosts.
+	const sharedPath = "/same/path/repo"
+	localKey := groveapp.RepoKey{HostID: groveapp.LocalHostID, Path: sharedPath}
+	remoteKey := groveapp.RepoKey{HostID: remoteHostID, Path: sharedPath}
+	client.srv.cacheMu.Lock()
+	client.srv.repoCache.TouchOrCreateKey(localKey, localKey).Branches = []model.BranchInfo{{Name: "local-branch"}}
+	client.srv.repoCache.TouchOrCreateKey(remoteKey, remoteKey).Branches = []model.BranchInfo{{Name: "remote-branch"}}
+	client.srv.cacheMu.Unlock()
+
+	client.srv.invalidateHostRepoCaches(remoteHostID, sharedPath)
+	client.srv.cacheMu.Lock()
+	localEntry, localOK := client.srv.repoCache.GetKey(localKey, groveapp.RepoKey{})
+	_, remoteOK := client.srv.repoCache.GetKey(remoteKey, groveapp.RepoKey{})
+	client.srv.cacheMu.Unlock()
+	if !localOK || len(localEntry.Branches) != 1 || localEntry.Branches[0].Name != "local-branch" {
+		t.Fatalf("expected local cache entry to remain intact after remote invalidation, got ok=%v entry=%+v", localOK, localEntry)
+	}
+	if remoteOK {
+		t.Fatal("expected remote cache entry to be invalidated")
+	}
+
+	// 6. Disconnect and remove remote host cleanly.
+	client.call("remote.disconnectHost", map[string]any{"hostId": remoteHostID}, nil)
+	client.call("remote.removeHost", map[string]any{"hostId": remoteHostID}, &listRes)
+	if len(listRes.Hosts) != 1 {
+		t.Fatalf("expected only local host after removeHost, got %+v", listRes.Hosts)
+	}
+}
+
+func TestServeSSHConsentPromptRoundTrip(t *testing.T) {
+	w := newTestWorkspace(t)
+	client := startTestServe(t, w.configPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+	prompter := &serveSSHConsentPrompter{srv: client.srv}
+
+	// 1. Upload consent: allowed.
+	uploadDone := make(chan bool, 1)
+	go func() {
+		ok, err := prompter.ConfirmUpload(t.Context(), ssh.UploadConsentRequest{
+			HostID:      "linux-01",
+			HostName:    "Linux Build",
+			SSHTarget:   "dev@build-01",
+			Arch:        "amd64",
+			NewVersion:  "0.5.0",
+			Destination: "~/.grove/bin/grove-v0.5.0",
+		})
+		if err != nil {
+			t.Errorf("ConfirmUpload error: %v", err)
+		}
+		uploadDone <- ok
+	}()
+	select {
+	case req := <-client.serverReqCh:
+		if req.Method != "ssh.consentPrompt" {
+			t.Fatalf("expected ssh.consentPrompt, got %q", req.Method)
+		}
+		var p struct {
+			Kind   string `json:"kind"`
+			HostID string `json:"hostId"`
+			Arch   string `json:"arch"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Kind != "upload" || p.HostID != "linux-01" || p.Arch != "amd64" {
+			t.Fatalf("unexpected upload consent params: %+v", p)
+		}
+		client.sendClientResponse(req.ID, map[string]any{"allowed": true}, nil)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upload ssh.consentPrompt")
+	}
+	if !<-uploadDone {
+		t.Fatal("expected upload consent to be allowed")
+	}
+
+	// 2. Start consent with remember=true.
+	startDone := make(chan ssh.StartConsentDecision, 1)
+	go func() {
+		dec, err := prompter.ConfirmStart(t.Context(), ssh.StartConsentRequest{
+			HostID:    "linux-01",
+			HostName:  "Linux Build",
+			SSHTarget: "dev@build-01",
+			Command:   "~/.grove/bin/grove-v0.5.0 remote-serve --stdio",
+		})
+		if err != nil {
+			t.Errorf("ConfirmStart error: %v", err)
+		}
+		startDone <- dec
+	}()
+	select {
+	case req := <-client.serverReqCh:
+		client.sendClientResponse(req.ID, map[string]any{"allowed": true, "remember": true}, nil)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for start ssh.consentPrompt")
+	}
+	dec := <-startDone
+	if !dec.Allowed || !dec.Remember {
+		t.Fatalf("expected allowed+remember start decision, got %+v", dec)
+	}
+
+	// 3. Upgrade consent fail-closed on invalid/unknown decision.
+	upgradeDone := make(chan ssh.UpgradeDecision, 1)
+	go func() {
+		d, err := prompter.ConfirmUpgrade(t.Context(), ssh.UpgradeConsentRequest{
+			HostID:     "linux-01",
+			HostName:   "Linux Build",
+			OldVersion: "0.4.0",
+			NewVersion: "0.5.0",
+		})
+		if err != nil {
+			t.Errorf("ConfirmUpgrade error: %v", err)
+		}
+		upgradeDone <- d
+	}()
+	select {
+	case req := <-client.serverReqCh:
+		client.sendClientResponse(req.ID, map[string]any{"decision": "unknown_value"}, nil)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for upgrade ssh.consentPrompt")
+	}
+	if d := <-upgradeDone; d != ssh.UpgradeDecisionCancel {
+		t.Fatalf("expected fail-closed cancel decision, got %q", d)
 	}
 }
