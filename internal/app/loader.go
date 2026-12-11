@@ -9,20 +9,16 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"grove/internal/core/branch"
-	"grove/internal/core/diff"
 	"grove/internal/core/gitexec"
-	"grove/internal/core/gitflow"
-	"grove/internal/core/lfs"
 	"grove/internal/core/model"
-	"grove/internal/core/stash"
 )
 
 type RepoLoaderServices struct {
-	Branch  *branch.Service
-	Stash   *stash.Service
-	Diff    *diff.Service
-	GitFlow *gitflow.Service
-	LFS     *lfs.Service
+	Branch  BranchService
+	Stash   StashService
+	Diff    DiffService
+	GitFlow GitFlowService
+	LFS     LFSService
 }
 
 type BranchStateSnapshot struct {
@@ -35,7 +31,7 @@ type BranchStateSnapshot struct {
 
 // LoadBranchState fetches operation state, branches, and stashes concurrently.
 // StashErr is preserved separately so partial stash failures do not drop branches.
-func LoadBranchState(ctx context.Context, branchSvc *branch.Service, stashSvc *stash.Service, target string) (BranchStateSnapshot, error) {
+func LoadBranchState(ctx context.Context, branchSvc BranchService, stashSvc StashService, target string) (BranchStateSnapshot, error) {
 	var state BranchStateSnapshot
 	if target == "" {
 		return state, ctx.Err()
@@ -112,7 +108,7 @@ func LoadRepoSnapshot(ctx context.Context, svcs RepoLoaderServices, target strin
 }
 
 // LoadRepoTags loads tags asynchronously on the background runner lane.
-func LoadRepoTags(ctx context.Context, branchSvc *branch.Service, target string) ([]model.TagInfo, error) {
+func LoadRepoTags(ctx context.Context, branchSvc BranchService, target string) ([]model.TagInfo, error) {
 	if target == "" || branchSvc == nil {
 		return nil, ctx.Err()
 	}
@@ -120,7 +116,7 @@ func LoadRepoTags(ctx context.Context, branchSvc *branch.Service, target string)
 }
 
 // ScanRepoOperations scans repositories for in-progress Git operations with bounded concurrency.
-func ScanRepoOperations(ctx context.Context, branchSvc *branch.Service, repos []model.RepoSummary, concurrency int) map[string]model.RepoOperationKind {
+func ScanRepoOperations(ctx context.Context, branchSvc BranchService, repos []model.RepoSummary, concurrency int) map[string]model.RepoOperationKind {
 	operations := make(map[string]model.RepoOperationKind)
 	if branchSvc == nil || len(repos) == 0 {
 		return operations

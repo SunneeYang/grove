@@ -1,6 +1,7 @@
 package internal_test
 
 import (
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -20,6 +21,18 @@ var uiPackages = []string{
 
 func TestCoreDoesNotImportUI(t *testing.T) {
 	checkForbiddenImports(t, "core", uiPackages)
+}
+
+func TestCoreDoesNotImportRemote(t *testing.T) {
+	checkForbiddenImports(t, "core", []string{"grove/internal/remote"})
+}
+
+func TestRemoteDoesNotImportUI(t *testing.T) {
+	if _, err := os.Stat("remote"); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("internal/remote not yet present")
+	}
+	forbidden := append(append([]string(nil), uiPackages...), "grove/cmd")
+	checkForbiddenImports(t, "remote", forbidden)
 }
 
 func TestAppDoesNotImportUI(t *testing.T) {

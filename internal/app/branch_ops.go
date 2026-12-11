@@ -26,7 +26,7 @@ type DeleteBranchResult struct {
 	RemoteErr    error
 }
 
-func DeleteBranchWithRemote(ctx context.Context, branchSvc *branch.Service, opts DeleteBranchOptions) (DeleteBranchResult, error) {
+func DeleteBranchWithRemote(ctx context.Context, branchSvc BranchService, opts DeleteBranchOptions) (DeleteBranchResult, error) {
 	if opts.Branch.IsRemote {
 		return DeleteBranchResult{}, errors.New("cannot delete a remote branch directly")
 	}

@@ -10,7 +10,6 @@ import (
 
 	"grove/internal/core/branch"
 	"grove/internal/core/model"
-	"grove/internal/core/worktree"
 )
 
 type CheckoutPlanKind string
@@ -99,7 +98,7 @@ func PlanBranchCheckout(branches []model.BranchInfo, worktrees []model.WorktreeI
 	return plan
 }
 
-func ExecuteCheckout(ctx context.Context, branchSvc *branch.Service, wtSvc *worktree.Service, req CheckoutRequest) (CheckoutOutcome, error) {
+func ExecuteCheckout(ctx context.Context, branchSvc BranchService, wtSvc WorktreeService, req CheckoutRequest) (CheckoutOutcome, error) {
 	target := req.TargetPath
 	detach := req.Target.FullRef == ""
 	ref := req.BaseRef

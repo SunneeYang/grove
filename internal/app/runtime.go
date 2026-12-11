@@ -24,19 +24,20 @@ var closeRunner = (*gitexec.Runner).Close
 
 // Services holds a consistent snapshot of core services and the gitexec runners they reference.
 type Services struct {
-	Workspace       *workspace.Service
-	External        *workspace.Service
-	Worktree        *worktree.Service
-	Diff            *diff.Service
-	History         *history.Service
-	Health          *health.Service
-	Stash           *stash.Service
-	Branch          *branch.Service
-	GitFlow         *gitflow.Service
-	LFS             *lfs.Service
-	Auth            *auth.Service
+	Workspace       WorkspaceService
+	External        WorkspaceService
+	Worktree        WorktreeService
+	Diff            DiffService
+	History         HistoryService
+	Health          HealthService
+	Stash           StashService
+	Branch          BranchService
+	GitFlow         GitFlowService
+	LFS             LFSService
+	Auth            AuthService
 	Highlighter     *highlight.Highlighter
 	ScanConcurrency int
+	CloseFunc       func()
 
 	askPass *gitexec.AskPassServer
 	slots   serviceRunnerSlots
@@ -227,16 +228,18 @@ func RebuildServices(old *Services, before, next *config.Config, bus *eventbus.B
 	hl := old.Highlighter
 
 	wt := old.Worktree
+	wtConcrete, _ := wt.(*worktree.Service)
 	if wtChanged {
 		r := getRunner()
-		wt = worktree.NewService(r, next)
+		wtConcrete = worktree.NewService(r, next)
+		wt = wtConcrete
 		slots.worktree = r
 	}
 
 	ws := old.Workspace
 	if wsChanged {
 		r := getRunner()
-		ws = workspace.NewService(r, next, bus, wt)
+		ws = workspace.NewService(r, next, bus, wtConcrete)
 		slots.workspace = r
 		slots.workspaceWT = slots.worktree
 	}
@@ -248,7 +251,7 @@ func RebuildServices(old *Services, before, next *config.Config, bus *eventbus.B
 			slots.external = slots.workspace
 		} else {
 			r := getRunner()
-			ext = workspace.NewService(r, next, bus, wt)
+			ext = workspace.NewService(r, next, bus, wtConcrete)
 			slots.external = r
 		}
 	}
@@ -259,9 +262,10 @@ func RebuildServices(old *Services, before, next *config.Config, bus *eventbus.B
 			hl = highlight.NewDefault()
 		}
 		r := getRunner()
-		diffs = diff.NewService(r, next, hl)
-		hist = history.NewServiceWithDiff(r, diffs)
-		stashes = stash.NewServiceWithDiff(r, diffs)
+		d := diff.NewService(r, next, hl)
+		diffs = d
+		hist = history.NewServiceWithDiff(r, d)
+		stashes = stash.NewServiceWithDiff(r, d)
 		slots.diff = r
 	}
 
@@ -334,10 +338,13 @@ func (s *Services) ResolveToolchain(ctx context.Context, cfg *config.Config) git
 	return gitexec.ResolveToolchain(ctx, RunnerOptionsFor(cfg, ap))
 }
 
-// Close shuts down every runner owned by this snapshot.
+// Close shuts down every runner owned by this snapshot and invokes CloseFunc if set.
 func (s *Services) Close() {
 	if s == nil {
 		return
+	}
+	if s.CloseFunc != nil {
+		s.CloseFunc()
 	}
 	for _, r := range s.runners {
 		closeRunner(r)

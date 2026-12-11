@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
@@ -23,6 +24,10 @@ const (
 	GitSourceBundled = "bundled"
 	GitSourceSystem  = "system"
 	GitSourceCustom  = "custom"
+
+	DefaultRemoteServerPort = 29418
+	HostKindPeer            = "peer"
+	HostKindSSH             = "ssh"
 
 	WorkspaceDefaultWidth   float32 = 300
 	WorkspaceMinWidth       float32 = 180
@@ -57,8 +62,30 @@ type Config struct {
 	Health           HealthConfig   `toml:"health"`
 	External         ExternalConfig    `toml:"external"`
 	Groups           GroupsConfig      `toml:"groups"`
-	Git              GitConfig         `toml:"git"`
-	Shortcuts        map[string]string `toml:"shortcuts,omitempty"`
+	Git              GitConfig          `toml:"git"`
+	Shortcuts        map[string]string  `toml:"shortcuts,omitempty"`
+	RemoteServer     RemoteServerConfig `toml:"remote_server,omitempty"`
+	Hosts            []HostConfig       `toml:"hosts,omitempty"`
+}
+
+type RemoteServerConfig struct {
+	Enabled     bool     `toml:"enabled,omitempty"`
+	Port        int      `toml:"port,omitempty"`
+	ListenAddrs []string `toml:"listen_addrs,omitempty"`
+}
+
+type HostConfig struct {
+	ID              string   `toml:"id"`
+	Name            string   `toml:"name"`
+	Kind            string   `toml:"kind"`
+	Enabled         bool     `toml:"enabled"`
+	Address         string   `toml:"address,omitempty"`
+	CertFingerprint string   `toml:"cert_fingerprint,omitempty"`
+	SSHTarget       string   `toml:"ssh_target,omitempty"`
+	Roots           []string `toml:"roots,omitempty"`
+	AllowAutoStart  bool     `toml:"allow_auto_start,omitempty"`
+	RemoteBin       string   `toml:"remote_bin,omitempty"`
+	UploadSource    string   `toml:"upload_source,omitempty"`
 }
 
 type GitConfig struct {
@@ -142,9 +169,10 @@ func Default() *Config {
 			CleanableRefPrefixes: []string{"refs/t3/", "refs/jj/", "refs/codex/", "refs/codex-backup/"},
 			ProtectedRefPrefixes: []string{"refs/heads/", "refs/remotes/", "refs/tags/", "refs/stash", "refs/orca/", "refs/archive/"},
 		},
-		External: ExternalConfig{Editor: "Cursor", GitGUI: "Fork", Terminal: "Terminal"},
-		Groups:   GroupsConfig{Order: []string{"pineapple", "miwu", "common", "other"}, HiddenRepos: []string{}},
-		Git:      GitConfig{Source: GitSourceAuto},
+		External:     ExternalConfig{Editor: "Cursor", GitGUI: "Fork", Terminal: "Terminal"},
+		Groups:       GroupsConfig{Order: []string{"pineapple", "miwu", "common", "other"}, HiddenRepos: []string{}},
+		Git:          GitConfig{Source: GitSourceAuto},
+		RemoteServer: RemoteServerConfig{Port: DefaultRemoteServerPort},
 	}
 }
 
@@ -185,6 +213,15 @@ func (c Config) Clone() Config {
 	c.Groups.Order = slices.Clone(c.Groups.Order)
 	c.Groups.HiddenRepos = slices.Clone(c.Groups.HiddenRepos)
 	c.Shortcuts = maps.Clone(c.Shortcuts)
+	c.RemoteServer.ListenAddrs = slices.Clone(c.RemoteServer.ListenAddrs)
+	if c.Hosts != nil {
+		hosts := make([]HostConfig, len(c.Hosts))
+		for i, h := range c.Hosts {
+			h.Roots = slices.Clone(h.Roots)
+			hosts[i] = h
+		}
+		c.Hosts = hosts
+	}
 	return c
 }
 
@@ -299,6 +336,9 @@ func (c *Config) Validate() error {
 	if c.Git.Source == GitSourceCustom && c.Git.GitPath == "" {
 		return errors.New("git.git_path is required when git.source is custom")
 	}
+	if err := c.validateRemote(); err != nil {
+		return err
+	}
 	if c.UI.Appearance == "" {
 		c.UI.Appearance = "system"
 	}
@@ -331,6 +371,110 @@ func (c *Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+func (c *Config) validateRemote() error {
+	if c.RemoteServer.Port == 0 {
+		c.RemoteServer.Port = DefaultRemoteServerPort
+	}
+	if c.RemoteServer.Port < 1 || c.RemoteServer.Port > 65535 {
+		return errors.New("remote_server.port must be between 1 and 65535")
+	}
+	for i := range c.RemoteServer.ListenAddrs {
+		raw := c.RemoteServer.ListenAddrs[i]
+		if hasControlChar(raw) {
+			return errors.New("remote_server.listen_addrs must not contain control characters")
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return errors.New("remote_server.listen_addrs must not contain an empty address")
+		}
+		c.RemoteServer.ListenAddrs[i] = trimmed
+	}
+	seenIDs := make(map[string]struct{}, len(c.Hosts))
+	for i := range c.Hosts {
+		h := &c.Hosts[i]
+		if hasControlChar(h.ID) {
+			return fmt.Errorf("hosts[%d].id must not contain control characters", i)
+		}
+		h.ID = strings.TrimSpace(h.ID)
+		if h.ID == "" {
+			return fmt.Errorf("hosts[%d].id is required", i)
+		}
+		if h.ID == "local" {
+			return fmt.Errorf("hosts[%d].id must not be %q", i, "local")
+		}
+		if _, dup := seenIDs[h.ID]; dup {
+			return fmt.Errorf("hosts[%d].id %q is duplicated", i, h.ID)
+		}
+		seenIDs[h.ID] = struct{}{}
+		if hasControlChar(h.Name) {
+			return fmt.Errorf("hosts[%d].name must not contain control characters", i)
+		}
+		h.Name = strings.TrimSpace(h.Name)
+		h.Kind = strings.ToLower(strings.TrimSpace(h.Kind))
+		switch h.Kind {
+		case HostKindPeer:
+			if hasControlChar(h.Address) {
+				return fmt.Errorf("hosts[%d].address must not contain control characters", i)
+			}
+			h.Address = strings.TrimSpace(h.Address)
+			if h.Address == "" {
+				return fmt.Errorf("hosts[%d].address is required for peer host %q", i, h.ID)
+			}
+			if hasControlChar(h.CertFingerprint) {
+				return fmt.Errorf("hosts[%d].cert_fingerprint must not contain control characters", i)
+			}
+			h.CertFingerprint = strings.TrimSpace(h.CertFingerprint)
+		case HostKindSSH:
+			if hasControlChar(h.SSHTarget) || hasWhitespace(h.SSHTarget) {
+				return fmt.Errorf("hosts[%d].ssh_target must not contain whitespace or control characters", i)
+			}
+			if h.SSHTarget == "" {
+				return fmt.Errorf("hosts[%d].ssh_target is required for ssh host %q", i, h.ID)
+			}
+			if strings.HasPrefix(h.SSHTarget, "-") {
+				return fmt.Errorf("hosts[%d].ssh_target must not start with '-'", i)
+			}
+		default:
+			return fmt.Errorf("hosts[%d].kind must be %q or %q", i, HostKindPeer, HostKindSSH)
+		}
+		if hasControlChar(h.RemoteBin) {
+			return fmt.Errorf("hosts[%d].remote_bin must not contain control characters", i)
+		}
+		h.RemoteBin = strings.TrimSpace(h.RemoteBin)
+		if hasControlChar(h.UploadSource) {
+			return fmt.Errorf("hosts[%d].upload_source must not contain control characters", i)
+		}
+		h.UploadSource = strings.TrimSpace(h.UploadSource)
+		for j := range h.Roots {
+			if hasControlChar(h.Roots[j]) {
+				return fmt.Errorf("hosts[%d].roots[%d] must not contain control characters", i, j)
+			}
+			if strings.TrimSpace(h.Roots[j]) == "" {
+				return fmt.Errorf("hosts[%d].roots must not contain an empty path", i)
+			}
+		}
+	}
+	return nil
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func hasWhitespace(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func expandHome(path string) (string, error) {
