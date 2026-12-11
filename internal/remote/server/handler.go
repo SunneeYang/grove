@@ -196,7 +196,7 @@ func (h *Handler) NotifyWatcherChange(repoPath string) {
 
 	ev := WatcherEvent{RepoPath: repoPath}
 	for _, s := range sessions {
-		if _, err := s.guardForSession().AllowRepo(repoPath); err == nil {
+		if _, err := s.allowRepo(repoPath); err == nil {
 			_ = s.conn.Notify(rpc.TopicWatcher, ev)
 		}
 	}
@@ -305,7 +305,7 @@ func (s *activeSession) startEventForwarder(bus *eventbus.Bus) func() {
 		defer close(done)
 		for ev := range ch {
 			if ev.RepoPath != "" {
-				if _, err := s.guardForSession().AllowRepo(ev.RepoPath); err != nil {
+				if _, err := s.allowRepo(ev.RepoPath); err != nil {
 					continue
 				}
 			}
@@ -339,21 +339,67 @@ func (s *activeSession) cleanup() {
 }
 
 func (s *activeSession) current() (*app.Services, *pathguard.Guard, *config.Config) {
-	if s.handler.lockedRoots {
-		s.handler.mu.RLock()
-		svc, g, cfg := s.handler.svc, s.handler.guard, s.handler.baseCfg
-		s.handler.mu.RUnlock()
-		return svc, g, cfg
-	}
 	s.mu.RLock()
+	owns := s.ownsServices
 	svc, g, cfg := s.svc, s.guard, s.cfg
 	s.mu.RUnlock()
+	if s.handler.lockedRoots && !owns {
+		s.handler.mu.RLock()
+		svc, g, cfg = s.handler.svc, s.handler.guard, s.handler.baseCfg
+		s.handler.mu.RUnlock()
+	}
 	return svc, g, cfg
 }
 
-func (s *activeSession) guardForSession() *pathguard.Guard {
-	_, g, _ := s.current()
+func (s *activeSession) hasLockedSubset() bool {
+	if !s.handler.lockedRoots {
+		return false
+	}
+	s.mu.RLock()
+	owns := s.ownsServices
+	s.mu.RUnlock()
+	return owns
+}
+
+func (s *activeSession) sharedGuard() *pathguard.Guard {
+	s.handler.mu.RLock()
+	g := s.handler.guard
+	s.handler.mu.RUnlock()
 	return g
+}
+
+func (s *activeSession) allowedByBaseGuard(baseGuard *pathguard.Guard, resolved string) error {
+	if _, err := baseGuard.AllowRepo(resolved); err == nil {
+		return nil
+	}
+	// Allow a linked worktree outside server roots only while its owning repo remains inside baseGuard.
+	samePath := func(a, b string) bool {
+		if runtime.GOOS == "windows" {
+			return strings.EqualFold(a, b)
+		}
+		return a == b
+	}
+	s.mu.RLock()
+	var owners []string
+	for repoPath, wts := range s.knownWorktrees {
+		for _, wt := range wts {
+			if samePath(wt, resolved) {
+				owners = append(owners, repoPath)
+				break
+			}
+			if eval, err := filepath.EvalSymlinks(wt); err == nil && samePath(eval, resolved) {
+				owners = append(owners, repoPath)
+				break
+			}
+		}
+	}
+	s.mu.RUnlock()
+	for _, owner := range owners {
+		if _, err := baseGuard.AllowRepo(owner); err == nil {
+			return nil
+		}
+	}
+	return pathguard.ErrPathOutsideRoots
 }
 
 func (s *activeSession) updateKnownWorktrees(repoPath string, worktrees []model.WorktreeInfo) {
@@ -370,7 +416,9 @@ func (s *activeSession) addKnownWorktree(repoPath, wtPath string) {
 	if wtPath == "" {
 		return
 	}
-	if s.handler.lockedRoots {
+	s.mu.Lock()
+	if s.handler.lockedRoots && !s.ownsServices {
+		s.mu.Unlock()
 		s.handler.mu.Lock()
 		list := s.handler.knownWorktrees[repoPath]
 		if !slices.Contains(list, wtPath) {
@@ -380,7 +428,6 @@ func (s *activeSession) addKnownWorktree(repoPath, wtPath string) {
 		s.handler.mu.Unlock()
 		return
 	}
-	s.mu.Lock()
 	list := s.knownWorktrees[repoPath]
 	if !slices.Contains(list, wtPath) {
 		s.knownWorktrees[repoPath] = append(list, wtPath)
@@ -390,14 +437,15 @@ func (s *activeSession) addKnownWorktree(repoPath, wtPath string) {
 }
 
 func (s *activeSession) setRepoWorktrees(repoPath string, paths []string) {
-	if s.handler.lockedRoots {
+	s.mu.Lock()
+	if s.handler.lockedRoots && !s.ownsServices {
+		s.mu.Unlock()
 		s.handler.mu.Lock()
 		s.handler.knownWorktrees[repoPath] = slices.Clone(paths)
 		s.handler.applyKnownWorktreesLocked()
 		s.handler.mu.Unlock()
 		return
 	}
-	s.mu.Lock()
 	s.knownWorktrees[repoPath] = slices.Clone(paths)
 	s.applyKnownWorktreesLocked()
 	s.mu.Unlock()
@@ -414,7 +462,9 @@ func (s *activeSession) replaceAllKnownWorktrees(repos []model.RepoSummary) {
 		}
 		next[repo.Path] = paths
 	}
-	if s.handler.lockedRoots {
+	s.mu.Lock()
+	if s.handler.lockedRoots && !s.ownsServices {
+		s.mu.Unlock()
 		s.handler.mu.Lock()
 		s.handler.knownWorktrees = next
 		s.handler.applyKnownWorktreesLocked()
@@ -425,7 +475,6 @@ func (s *activeSession) replaceAllKnownWorktrees(repos []model.RepoSummary) {
 		}
 		return
 	}
-	s.mu.Lock()
 	s.knownWorktrees = next
 	s.applyKnownWorktreesLocked()
 	s.mu.Unlock()
@@ -526,15 +575,21 @@ func decodeParams[T any](req *rpc.Request) (T, error) {
 
 func (s *activeSession) allowRepo(raw string) (string, error) {
 	_, g, _ := s.current()
+	lockedSubset := s.hasLockedSubset()
 	resolved, err := g.AllowRepo(raw)
 	if err == nil {
+		if lockedSubset {
+			if err := s.allowedByBaseGuard(s.sharedGuard(), resolved); err != nil {
+				return "", fmt.Errorf("%w: %v", rpc.ErrPermissionDenied, err)
+			}
+		}
 		return resolved, nil
 	}
 	if errors.Is(err, pathguard.ErrPathOutsideRoots) || errors.Is(err, pathguard.ErrInvalidPath) {
 		return "", fmt.Errorf("%w: %v", rpc.ErrPermissionDenied, err)
 	}
 	if errors.Is(err, fs.ErrNotExist) {
-		if !pathWithinRoots(g, raw) {
+		if !pathWithinRoots(g, raw) || (lockedSubset && !pathWithinRoots(s.sharedGuard(), raw)) {
 			return "", fmt.Errorf("%w: %s", rpc.ErrPermissionDenied, raw)
 		}
 		return "", err
@@ -606,6 +661,11 @@ func (s *activeSession) allowWorktreeCreateTarget(repoPath, branchName, targetPa
 	if err != nil {
 		return "", "", fmt.Errorf("%w: %v", rpc.ErrPermissionDenied, err)
 	}
+	if s.hasLockedSubset() {
+		if _, err := s.sharedGuard().AllowWorktreeTarget(resolvedRepo, resolvedTarget); err != nil {
+			return "", "", fmt.Errorf("%w: %v", rpc.ErrPermissionDenied, err)
+		}
+	}
 	return resolvedRepo, resolvedTarget, nil
 }
 
@@ -676,13 +736,26 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		svc, _, _ := s.current()
 		repos, err := svc.Workspace.ScanAll(ctx)
 		if err == nil {
+			if s.hasLockedSubset() {
+				repos = slices.DeleteFunc(repos, func(r model.RepoSummary) bool {
+					_, aerr := s.allowRepo(r.Path)
+					return aerr != nil
+				})
+			}
 			s.replaceAllKnownWorktrees(repos)
 		}
 		return repos, err
 	})
 	wrap(MethodWorkspaceDiscover, func(ctx context.Context, _ *rpc.Request) (any, error) {
 		svc, _, _ := s.current()
-		return svc.Workspace.Discover(ctx)
+		locs, err := svc.Workspace.Discover(ctx)
+		if err == nil && s.hasLockedSubset() {
+			locs = slices.DeleteFunc(locs, func(loc workspace.RepoLocation) bool {
+				_, aerr := s.allowRepo(loc.Path)
+				return aerr != nil
+			})
+		}
+		return locs, err
 	})
 	wrap(MethodWorkspaceRefreshRepo, func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[RepoPathReq](req)
@@ -702,7 +775,14 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 	})
 	wrap(MethodWorkspaceGetCached, func(_ context.Context, _ *rpc.Request) (any, error) {
 		svc, _, _ := s.current()
-		return svc.Workspace.GetCached(), nil
+		repos := svc.Workspace.GetCached()
+		if s.hasLockedSubset() {
+			repos = slices.DeleteFunc(repos, func(r model.RepoSummary) bool {
+				_, aerr := s.allowRepo(r.Path)
+				return aerr != nil
+			})
+		}
+		return repos, nil
 	})
 	wrap(MethodWorkspaceSetGroupOrder, func(_ context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[SetGroupOrderReq](req)
@@ -1826,6 +1906,19 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 	})
 }
 
+func expandRequestedRoots(roots []string) []string {
+	home, homeErr := os.UserHomeDir()
+	out := make([]string, len(roots))
+	for i, raw := range roots {
+		if homeErr == nil && home != "" && (raw == "~" || strings.HasPrefix(raw, "~/") || strings.HasPrefix(raw, `~\`)) {
+			out[i] = home + filepath.FromSlash(strings.ReplaceAll(raw[1:], `\`, "/"))
+		} else {
+			out[i] = raw
+		}
+	}
+	return out
+}
+
 func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, error) {
 	p, err := decodeParams[rpc.HelloRequest](req)
 	if err != nil {
@@ -1836,12 +1929,21 @@ func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, e
 			rpc.ErrProtocolMismatch, p.ProtocolVersion, rpc.ProtocolVersion)
 	}
 
-	if !s.handler.lockedRoots && len(p.Roots) > 0 {
-		newGuard, err := pathguard.New(p.Roots)
+	if len(p.Roots) > 0 {
+		expanded := expandRequestedRoots(p.Roots)
+		var newGuard *pathguard.Guard
+		if s.handler.lockedRoots {
+			newGuard, err = s.sharedGuard().RestrictToSubset(expanded)
+		} else {
+			newGuard, err = pathguard.New(expanded)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", rpc.ErrPermissionDenied, err)
 		}
+
+		s.handler.mu.RLock()
 		newCfg := s.handler.baseCfg.Clone()
+		s.handler.mu.RUnlock()
 		newCfg.Roots = newGuard.Roots()
 
 		ap, _ := gitexec.NewAskPassServer(s.handler.handleAskPass)
