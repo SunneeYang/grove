@@ -14,6 +14,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	groveapp "grove/internal/app"
 	"grove/internal/app/remotepath"
@@ -114,6 +115,7 @@ func (m *app) initHosts() {
 		},
 	})
 	m.hostSnapshots = m.remoteMgr.Snapshots()
+	m.hydrateCollapseState()
 }
 
 // ── Host Queries & Routing (delegated to remoteMgr) ───────────────────────────
@@ -205,14 +207,20 @@ func (m *app) hostPathSep(hostID string) string {
 }
 
 func (m *app) hostConfigByID(hostID string) (config.HostConfig, bool) {
-	if m.remoteMgr != nil {
-		if hc, ok := m.remoteMgr.HostConfig(hostID); ok {
+	if m.cfg != nil {
+		if i := slices.IndexFunc(m.cfg.Hosts, func(h config.HostConfig) bool { return h.ID == hostID }); i >= 0 {
+			hc := m.cfg.Hosts[i]
+			hc.Roots = slices.Clone(hc.Roots)
+			hc.HiddenRepos = slices.Clone(hc.HiddenRepos)
+			hc.HiddenDirs = slices.Clone(hc.HiddenDirs)
+			hc.PinnedRepos = slices.Clone(hc.PinnedRepos)
+			hc.CollapsedGroups = slices.Clone(hc.CollapsedGroups)
 			return hc, true
 		}
 	}
-	if m.cfg != nil {
-		if i := slices.IndexFunc(m.cfg.Hosts, func(h config.HostConfig) bool { return h.ID == hostID }); i >= 0 {
-			return m.cfg.Hosts[i], true
+	if m.remoteMgr != nil {
+		if hc, ok := m.remoteMgr.HostConfig(hostID); ok {
+			return hc, true
 		}
 	}
 	return config.HostConfig{}, false
@@ -317,11 +325,19 @@ func (m *app) pruneRemovedHostUIState() {
 	for _, snap := range m.hostSnapshots {
 		active[snap.Meta.ID] = true
 	}
+	if m.hostScope != "" && (!m.hasRemoteHosts() || !active[m.hostScope]) {
+		m.hostScope = ""
+	}
 	for id := range m.hostFolded {
 		if id != groveapp.LocalHostID && !active[id] {
 			delete(m.hostFolded, id)
 			m.invalidateHostCache(id)
 			m.clearHostHealth(id)
+		}
+	}
+	for key := range m.folded {
+		if hid := groupFoldKeyHostID(key); hid != groveapp.LocalHostID && !active[hid] {
+			delete(m.folded, key)
 		}
 	}
 }
@@ -1126,15 +1142,190 @@ func (m *app) generatePairingInviteCmd(s *settingsState) tea.Cmd {
 	}
 }
 
+func parseRemoteRoots(raw string) []string {
+	normalized := strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\n", ",")
+	var out []string
+	for part := range strings.SplitSeq(normalized, ",") {
+		part = strings.Trim(part, " ")
+		if part == "" || slices.Contains(out, part) {
+			continue
+		}
+		out = append(out, part)
+	}
+	return out
+}
+
+func validateRemoteRoots(roots []string) error {
+	for _, dir := range roots {
+		for _, r := range dir {
+			if r < 0x20 || r == 0x7f {
+				return errors.New("Remote directories must not contain control characters")
+			}
+		}
+	}
+	return nil
+}
+
+func collectRemoteRoots(list []string, draft string) ([]string, error) {
+	var out []string
+	for _, r := range list {
+		r = strings.Trim(r, " ")
+		if r == "" || slices.Contains(out, r) {
+			continue
+		}
+		out = append(out, r)
+	}
+	for _, r := range parseRemoteRoots(draft) {
+		if !slices.Contains(out, r) {
+			out = append(out, r)
+		}
+	}
+	if err := validateRemoteRoots(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *app) remoteHostKey(d *dialog, key tea.KeyMsg) tea.Cmd {
+	k := key.String()
+	if (k == "enter" || k == "ctrl+s") && d.submit != nil {
+		return d.submit(d)
+	}
+	slots := len(d.fields)
+	if len(d.remoteRoots) > 0 {
+		slots++
+	}
+	switch k {
+	case "tab":
+		d.field = (d.field + 1) % max(1, slots)
+		return nil
+	case "shift+tab":
+		d.field = (d.field + max(1, slots) - 1) % max(1, slots)
+		return nil
+	}
+	if d.field == len(d.fields) && len(d.remoteRoots) > 0 {
+		if idx, ok := listMove(k, d.rootCursor, len(d.remoteRoots), 6); ok {
+			d.rootCursor = idx
+			return nil
+		}
+		switch k {
+		case "d", "x", "backspace", "delete":
+			d.remoteRoots = slices.Delete(d.remoteRoots, d.rootCursor, d.rootCursor+1)
+			d.rootCursor = clamp(d.rootCursor, 0, max(0, len(d.remoteRoots)-1))
+			if len(d.remoteRoots) == 0 {
+				d.field = d.rootField
+			}
+			d.err = nil
+		case "e":
+			selected := d.remoteRoots[d.rootCursor]
+			d.remoteRoots = slices.Delete(d.remoteRoots, d.rootCursor, d.rootCursor+1)
+			d.rootCursor = clamp(d.rootCursor, 0, max(0, len(d.remoteRoots)-1))
+			if cur := strings.Trim(d.fields[d.rootField].value, " "); cur != "" {
+				d.fields[d.rootField].value = cur + ", " + selected
+			} else {
+				d.fields[d.rootField].value = selected
+			}
+			d.field = d.rootField
+			d.err = nil
+		}
+		return nil
+	}
+	if d.field == d.rootField && k == "ctrl+a" {
+		raw := d.fields[d.rootField].value
+		next, err := collectRemoteRoots(d.remoteRoots, raw)
+		if err != nil {
+			d.err = err
+			return nil
+		}
+		d.remoteRoots = next
+		d.fields[d.rootField].value = ""
+		d.rootCursor = max(0, len(d.remoteRoots)-1)
+		d.err = nil
+		return nil
+	}
+	if d.field >= 0 && d.field < len(d.fields) {
+		if d.field == d.rootField && key.Type == tea.KeyRunes && strings.ContainsAny(string(key.Runes), "\r\n") {
+			normalized := strings.ReplaceAll(strings.ReplaceAll(string(key.Runes), "\r\n", "\n"), "\n", ", ")
+			d.fields[d.field].value = editInput(d.fields[d.field].value, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(normalized)})
+		} else {
+			d.fields[d.field].value = editInput(d.fields[d.field].value, key)
+		}
+		d.err = nil
+	}
+	return nil
+}
+
+func (m *app) remoteHostContent(d *dialog, w int) (string, string, []string, int, string) {
+	s := m.styles
+	var lines []string
+	active := 0
+	if d.description != "" {
+		lines = append(lines, wrapText(terminalText(d.description), w)...)
+	}
+	inputBg := lipgloss.NewStyle().Foreground(tuiTextPrimary).Background(tuiBgInput)
+	cursorSt := lipgloss.NewStyle().Foreground(tuiAccent).Background(tuiBgInput).Bold(true)
+	for i, f := range d.fields {
+		labelW := min(20, max(12, w/3))
+		inputW := max(1, w-labelW-1)
+		value := terminalText(f.value)
+		var display string
+		if d.field == i {
+			active = len(lines)
+			if excess := lipgloss.Width(value) - inputW + 1; excess > 0 {
+				value = ansi.TruncateLeft(value, excess, "")
+			}
+			pad := max(0, inputW-lipgloss.Width(value)-1)
+			display = inputBg.Render(value) + cursorSt.Render("█") + inputBg.Render(strings.Repeat(" ", pad))
+		} else {
+			display = inputBg.Render(fit(value, inputW))
+		}
+		lines = append(lines, fit(s.Muted.Render(f.label), labelW)+" "+display)
+		if i == d.rootField {
+			if len(d.remoteRoots) == 0 {
+				lines = append(lines, s.Muted.Render("  Dirs: (empty = all shared / default roots; comma/newline or ^A)"))
+			} else {
+				lines = append(lines, s.GroupHeader.Render(fmt.Sprintf("  Remote Directories (%d)", len(d.remoteRoots))))
+				listFocused := d.field == len(d.fields)
+				for ri, dir := range d.remoteRoots {
+					selected := listFocused && ri == d.rootCursor
+					if selected {
+						active = len(lines)
+					}
+					rs, mark := rowStyle(s, selected, listFocused)
+					lines = append(lines, fitStyled(mark+rs.RepoRow.Render(terminalText(dir)), w, rs.RowSpace))
+				}
+			}
+		}
+	}
+	hint := "Tab next field · Enter save · Esc cancel"
+	if d.field == d.rootField {
+		hint = "^A add dir · Tab next · Enter save · Esc cancel"
+	} else if d.field == len(d.fields) && len(d.remoteRoots) > 0 {
+		hint = "j/k select · e edit · d remove · Tab fields · Enter save"
+	}
+	return d.title, d.context, lines, active, hint
+}
+
 func (m *app) openAddPeerHostDialog(parent *dialog, s *settingsState) {
 	child := &dialog{
-		kind:        "fields",
+		kind:        "remote-host",
 		title:       "Add Peer Computer",
-		description: "Paste the grove-pair:// invite string generated on the other computer.",
+		description: "Paste the grove-pair:// invite string. Remote dirs are optional (empty = all shared roots).",
 		parent:      parent,
+		rootField:   2,
 		fields: []inputField{
 			{label: "Pairing Invite"},
 			{label: "Display Name (opt.)"},
+			{label: "Add Remote Dir"},
 		},
 	}
 	child.submit = func(c *dialog) tea.Cmd {
@@ -1146,7 +1337,16 @@ func (m *app) openAddPeerHostDialog(parent *dialog, s *settingsState) {
 			c.err = err
 			return nil
 		}
+		roots, err := collectRemoteRoots(c.remoteRoots, c.fields[c.rootField].value)
+		if err != nil {
+			c.err = err
+			return nil
+		}
 		displayName := c.value(1)
+		if hasControlChars(displayName) {
+			c.err = errors.New("Display name must not contain control characters")
+			return nil
+		}
 		existing := slices.Clone(s.next.Hosts)
 		ctx, mgr := m.ctx, m.remoteMgr
 		return func() tea.Msg {
@@ -1157,6 +1357,7 @@ func (m *app) openAddPeerHostDialog(parent *dialog, s *settingsState) {
 			if err != nil {
 				return peerActionMsg{origin: c, err: err}
 			}
+			hc.Roots = slices.Clone(roots)
 			return peerActionMsg{
 				origin:     c,
 				notice:     "Paired with " + defaultText(hc.Name, hc.ID),
@@ -1167,21 +1368,72 @@ func (m *app) openAddPeerHostDialog(parent *dialog, s *settingsState) {
 	m.dialog = child
 }
 
+func (m *app) openEditPeerHostDialog(parent *dialog, s *settingsState, idx int) {
+	if idx < 0 || idx >= len(s.next.Hosts) {
+		return
+	}
+	hc := s.next.Hosts[idx]
+	child := &dialog{
+		kind:        "remote-host",
+		title:       "Edit Peer Computer",
+		context:     defaultText(hc.Address, hc.ID),
+		description: "Limit to directories inside this computer's shared roots (empty = all shared roots).",
+		parent:      parent,
+		rootField:   1,
+		remoteRoots: slices.Clone(hc.Roots),
+		fields: []inputField{
+			{label: "Display Name", value: hc.Name},
+			{label: "Add Remote Dir"},
+		},
+	}
+	child.submit = func(c *dialog) tea.Cmd {
+		if idx >= len(s.next.Hosts) {
+			m.dialog = parent
+			return nil
+		}
+		name := defaultText(c.value(0), s.next.Hosts[idx].ID)
+		if hasControlChars(name) {
+			c.err = errors.New("Display name must not contain control characters")
+			return nil
+		}
+		roots, err := collectRemoteRoots(c.remoteRoots, c.fields[c.rootField].value)
+		if err != nil {
+			c.err = err
+			return nil
+		}
+		s.next.Hosts[idx].Name = name
+		s.next.Hosts[idx].Roots = slices.Clone(roots)
+		if m.remoteSettings != nil {
+			m.remoteSettings.statusMsg = "Updated " + name + " — press Ctrl+S to save & reconnect"
+			m.remoteSettings.statusErr = false
+		}
+		m.dialog = parent
+		return nil
+	}
+	m.dialog = child
+}
+
 func (m *app) openAddSSHHostDialog(parent *dialog, s *settingsState) {
 	child := &dialog{
-		kind:        "fields",
+		kind:        "remote-host",
 		title:       "Add Linux SSH Host",
 		description: "Connect to a Linux server over OpenSSH. Binary upload & service start require confirmation.",
 		parent:      parent,
+		rootField:   2,
 		fields: []inputField{
 			{label: "Display Name"},
 			{label: "SSH Target"},
-			{label: "Roots (comma-sep)"},
+			{label: "Add Remote Dir"},
 			{label: "Remote Bin (opt.)"},
 		},
 	}
 	child.submit = func(c *dialog) tea.Cmd {
 		if !c.require(1) {
+			return nil
+		}
+		roots, err := collectRemoteRoots(c.remoteRoots, c.fields[c.rootField].value)
+		if err != nil {
+			c.err = err
 			return nil
 		}
 		target := c.value(1)
@@ -1192,7 +1444,7 @@ func (m *app) openAddSSHHostDialog(parent *dialog, s *settingsState) {
 			Kind:      config.HostKindSSH,
 			Enabled:   true,
 			SSHTarget: target,
-			Roots:     csvValues(c.value(2)),
+			Roots:     roots,
 			RemoteBin: c.value(3),
 		}
 		if err := remoteruntime.ValidateSSHHostConfig(hc); err != nil {
@@ -1202,6 +1454,61 @@ func (m *app) openAddSSHHostDialog(parent *dialog, s *settingsState) {
 		s.next.Hosts = append(s.next.Hosts, hc)
 		if m.remoteSettings != nil {
 			m.remoteSettings.statusMsg = "Added SSH host " + name + " — press Ctrl+S to save & connect"
+			m.remoteSettings.statusErr = false
+		}
+		m.dialog = parent
+		return nil
+	}
+	m.dialog = child
+}
+
+func (m *app) openEditSSHHostDialog(parent *dialog, s *settingsState, idx int) {
+	if idx < 0 || idx >= len(s.next.Hosts) {
+		return
+	}
+	hc := s.next.Hosts[idx]
+	child := &dialog{
+		kind:        "remote-host",
+		title:       "Edit Linux SSH Host",
+		context:     hc.ID,
+		description: "Edit SSH target and remote scan directories (empty = reuse server roots).",
+		parent:      parent,
+		rootField:   2,
+		remoteRoots: slices.Clone(hc.Roots),
+		fields: []inputField{
+			{label: "Display Name", value: hc.Name},
+			{label: "SSH Target", value: hc.SSHTarget},
+			{label: "Add Remote Dir"},
+			{label: "Remote Bin (opt.)", value: hc.RemoteBin},
+		},
+	}
+	child.submit = func(c *dialog) tea.Cmd {
+		if idx >= len(s.next.Hosts) {
+			m.dialog = parent
+			return nil
+		}
+		if !c.require(1) {
+			return nil
+		}
+		roots, err := collectRemoteRoots(c.remoteRoots, c.fields[c.rootField].value)
+		if err != nil {
+			c.err = err
+			return nil
+		}
+		target := c.value(1)
+		name := defaultText(c.value(0), target)
+		updated := s.next.Hosts[idx]
+		updated.Name = name
+		updated.SSHTarget = target
+		updated.Roots = slices.Clone(roots)
+		updated.RemoteBin = c.value(3)
+		if err := remoteruntime.ValidateSSHHostConfig(updated); err != nil {
+			c.err = err
+			return nil
+		}
+		s.next.Hosts[idx] = updated
+		if m.remoteSettings != nil {
+			m.remoteSettings.statusMsg = "Updated SSH host " + name + " — press Ctrl+S to save & reconnect"
 			m.remoteSettings.statusErr = false
 		}
 		m.dialog = parent
@@ -1220,7 +1527,7 @@ func (m *app) openRemoteHostActions(parent *dialog, s *settingsState, idx int) {
 	if !hc.Enabled {
 		toggleLabel = "Enable host"
 	}
-	options := []string{toggleLabel, "Reconnect now", "Disconnect", "Fetch all repos"}
+	options := []string{"Edit host…", toggleLabel, "Reconnect now", "Disconnect", "Fetch all repos"}
 	if isSSH {
 		options = append(options, "Test SSH connection", "Upgrade remote binary")
 	}
@@ -1238,6 +1545,13 @@ func (m *app) openRemoteHostActions(parent *dialog, s *settingsState, idx int) {
 			}
 			cur := s.next.Hosts[idx]
 			switch options[picker.index] {
+			case "Edit host…":
+				if isSSH {
+					m.openEditSSHHostDialog(parent, s, idx)
+				} else {
+					m.openEditPeerHostDialog(parent, s, idx)
+				}
+				return nil
 			case toggleLabel:
 				s.next.Hosts[idx].Enabled = !s.next.Hosts[idx].Enabled
 			case "Reconnect now":
@@ -1659,7 +1973,7 @@ func shortVersionTag(ver string) string {
 
 func (m *app) hostRepoCounts(hostID string) (total, dirty int) {
 	meta := m.hostMeta(hostID)
-	for _, repo := range m.hostReposSlice(hostID) {
+	for _, repo := range m.visibleHostRepos(hostID) {
 		if m.matchesFiltersForHost(meta, repo) {
 			total++
 			if isDirty(repo) {

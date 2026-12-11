@@ -12,6 +12,7 @@ import (
 	"github.com/muesli/termenv"
 
 	groveapp "grove/internal/app"
+	"grove/internal/config"
 	"grove/internal/core/diff"
 	"grove/internal/core/model"
 )
@@ -165,7 +166,7 @@ func (m *app) groupCounts(group string) (total, dirty int) {
 
 func (m *app) groupCountsForHost(hostID, group string) (total, dirty int) {
 	meta := m.hostMeta(hostID)
-	for _, repo := range m.hostReposSlice(hostID) {
+	for _, repo := range m.visibleHostRepos(hostID) {
 		if repo.Group == group && m.matchesFiltersForHost(meta, repo) {
 			total++
 			if isDirty(repo) {
@@ -204,13 +205,37 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 	active := m.isActiveRow(row)
 	hid := row.effectiveHostID()
 	multiHost := m.hasRemoteHosts()
+	nested := multiHost && m.hostScope == ""
 	hostIndent := ""
-	if multiHost {
+	if nested {
 		hostIndent = rs.RowSpace.Render(" ")
 	}
 
 	var text string
 	switch {
+	case row.isPinnedHeader():
+		text = rs.SelectionBar.Render(GlyphPin) + sp + rs.GroupHeader.Render("Pinned") + sp + rs.Muted.Render(fmt.Sprintf("(%d)", row.count))
+	case row.isHiddenHeader():
+		fold := GlyphFoldClosed
+		if m.hiddenDrawerOpen {
+			fold = GlyphFoldOpen
+		}
+		text = rs.FoldGlyph.Render(fold) + sp + rs.GroupHeader.Render("Hidden") + sp + rs.Muted.Render(fmt.Sprintf("(%d)", row.count))
+	case row.isHiddenItem():
+		entry := row.hiddenEntry
+		kind := "repo"
+		if entry.IsDir {
+			kind = "dir"
+		}
+		left := rs.RowSpace.Render("  ") + rs.Muted.Render("["+kind+"]") + sp + rs.RepoRow.Render(terminalText(entry.Label))
+		if nested {
+			left += sp + rs.Muted.Render("["+terminalText(m.hostDisplayName(hid))+"]")
+		}
+		right := ""
+		if width >= 28 {
+			right = rs.Muted.Render("unhide")
+		}
+		return alignStyled(marker+left, right, width, rs.RowSpace)
 	case row.repo == nil:
 		foldKey := groupFoldKey(hid, row.group)
 		fold := GlyphFoldOpen
@@ -224,7 +249,7 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 		}
 		text = hostIndent + rs.FoldGlyph.Render(fold) + sp + rs.GroupHeader.Render(terminalText(row.group)) + sp + count
 	case row.tree != nil:
-		prefix := rs.RowSpace.Render("  ") + rs.RenderWorktreeRail(row.last) + sp
+		prefix := hostIndent + rs.RowSpace.Render("  ") + rs.RenderWorktreeRail(row.last) + sp
 		avail := max(0, width-cellWidth(marker+prefix)-1)
 		treeStyles := rs
 		if active {
@@ -234,18 +259,23 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 	default:
 		repo := row.repo
 		repoKey := repoStateKey(hid, repo.Path)
-		fold := " "
-		if len(repo.Worktrees) > 0 {
-			fold = GlyphFoldClosed
-			if m.expanded[repoKey] {
-				fold = GlyphFoldOpen
+		var prefix string
+		if row.pinned {
+			prefix = rs.SelectionBar.Render(GlyphPin) + sp
+		} else {
+			fold := " "
+			if repoHasWorktrees(*repo) {
+				fold = GlyphFoldClosed
+				if m.expanded[repoKey] {
+					fold = GlyphFoldOpen
+				}
 			}
+			prefix = hostIndent + rs.FoldGlyph.Render(fold) + sp
 		}
 		status := m.health[repoKey]
 		if status == "" {
 			status = repo.HealthStatus
 		}
-		prefix := hostIndent + rs.FoldGlyph.Render(fold) + sp
 		var health string
 		if status == model.HealthWarn || status == model.HealthError {
 			health = sp + rs.RenderHealthDot(status)
@@ -253,12 +283,19 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 		rowW := max(0, width-cellWidth(health))
 		counts := rs.RenderGitStatus(repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount)
 		upstream := rs.RenderAheadBehind(repo.Ahead, repo.Behind)
-		trees := rs.RenderWorktreeBadge(repo.WorktreeCount)
+		trees := ""
+		if !row.pinned {
+			trees = rs.RenderWorktreeBadge(repo.WorktreeCount)
+		}
 		nameStyle := rs.RepoName
 		if active {
 			nameStyle = rs.SelectionBar
 		}
-		name := nameStyle.Render(terminalText(repo.Name))
+		nameLabel := terminalText(repo.Name)
+		if row.pinned && nested {
+			nameLabel += " [" + terminalText(m.hostDisplayName(hid)) + "]"
+		}
+		name := nameStyle.Render(nameLabel)
 		branch := rs.renderBranch(repo.Branch, repo.Detached, repo.HeadSHA)
 		available := rowW - cellWidth(marker+prefix) - 1
 		if available >= 34 {
@@ -297,9 +334,13 @@ func (s Styles) treeStatusFit(tree model.WorktreeInfo, maxWidth int) string {
 		badges = append(badges, s.WorktreeBadge.Render("main"))
 	}
 	if tree.IsDirty {
-		badges = append(badges, s.UnstagedCount.Render("● dirty"))
+		if maxWidth > 0 {
+			badges = append(badges, s.UnstagedCount.Render("●"))
+		} else {
+			badges = append(badges, s.UnstagedCount.Render("● dirty"))
+		}
 	}
-	if tree.IsMerged {
+	if tree.IsMerged && !tree.IsMain {
 		badges = append(badges, s.WorktreeMerged.Render("merged"))
 	}
 	if tree.IsPrunable {
@@ -487,7 +528,7 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 		left = "Workspaces"
 		repos, dirty := 0, 0
 		if !m.hasRemoteHosts() {
-			for _, repo := range m.repos {
+			for _, repo := range m.visibleHostRepos(groveapp.LocalHostID) {
 				if m.matchesFilters(repo) {
 					repos++
 					if isDirty(repo) {
@@ -495,6 +536,8 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 					}
 				}
 			}
+		} else if m.hostScope != "" {
+			repos, dirty = m.hostRepoCounts(m.hostScope)
 		} else {
 			for _, snap := range m.allHostSnapshots() {
 				t, d := m.hostRepoCounts(snap.Meta.ID)
@@ -504,6 +547,16 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 		}
 		left += fmt.Sprintf(" (%d · %d)", repos, dirty)
 		var tags []string
+		if m.hasRemoteHosts() {
+			if m.hostScope != "" {
+				tags = append(tags, "[@"+terminalText(m.hostDisplayName(m.hostScope))+"]")
+			} else {
+				tags = append(tags, "[@All]")
+			}
+		}
+		if m.repoSortMode() == config.RepoSortActive {
+			tags = append(tags, "[Active]")
+		}
 		if m.group != "" {
 			tags = append(tags, "["+terminalText(m.group)+"]")
 		}
@@ -663,6 +716,16 @@ func (m *app) topBar() string {
 			}
 		}
 	}
+	if m.focus == paneWorkspaces && m.hasRemoteHosts() {
+		scopeLabel := "@All"
+		if m.hostScope != "" {
+			scopeLabel = "@" + terminalText(m.hostDisplayName(m.hostScope))
+		}
+		left += "  " + s.FilterBadge.Render("["+scopeLabel+"]")
+	}
+	if m.focus == paneWorkspaces && m.repoSortMode() == config.RepoSortActive {
+		left += "  " + s.FilterBadge.Render("[Active]")
+	}
 	if m.focus == paneWorkspaces && m.group != "" {
 		left += "  " + s.FilterBadge.Render("["+terminalText(m.group)+"]")
 	}
@@ -690,10 +753,20 @@ func (m *app) footer() string {
 	case m.data.op.InProgress:
 		hints = []keyHint{{"C", "continue"}, {"A", "abort"}, {"E", "lazygit"}, {"o", m.openInLabel()}, {"Tab", "inspect"}}
 	case m.focus == paneWorkspaces:
-		if m.current().isHost() || m.current().isHostStatus() {
-			hints = []keyHint{{"j/k", "move"}, {"Enter/Space", "fold"}, {"r", "refresh host"}, {"R", "reconnect"}, {"/", "search"}}
-		} else {
-			hints = []keyHint{{"j/k", "move"}, {"Enter", "open"}, {"Space", "expand"}, {"w", "worktrees"}, {"d", "dirty"}, {"g", "group"}, {"f", "fetch"}, {"B", "batch"}, {"/", "search"}}
+		cur := m.current()
+		switch {
+		case cur.isHost() || cur.isHostStatus():
+			hints = []keyHint{{"j/k", "move"}, {"Enter/Space", "fold"}, {"r", "refresh host"}, {"R", "reconnect"}, {"@", "scope"}, {"/", "search"}}
+		case cur.isHiddenHeader():
+			hints = []keyHint{{"j/k", "move"}, {"Enter/Space", "toggle hidden"}, {"/", "search"}}
+		case cur.isHiddenItem():
+			hints = []keyHint{{"j/k", "move"}, {"Enter/Space", "unhide"}, {"/", "search"}}
+		default:
+			hints = []keyHint{{"j/k", "move"}, {"Enter", "open"}, {"Space", "expand"}, {"*", "pin"}, {"s", "sort"}, {"x", "hide"}, {"-/+", "fold all"}}
+			if m.hasRemoteHosts() {
+				hints = append(hints, keyHint{"@", "scope"})
+			}
+			hints = append(hints, keyHint{"w", "worktrees"}, keyHint{"d", "dirty"}, keyHint{"g", "group"}, keyHint{"f", "fetch"}, keyHint{"B", "batch"}, keyHint{"/", "search"})
 		}
 	case m.focus == paneRefs:
 		hints = []keyHint{{"j/k", "move"}, {"Space", "checkout"}, {"Enter", "jump"}, {"M", "merge"}, {"r", "rebase"}, {"f", "ff"}, {"n", "branch"}, {"T", "tag"}, {"R", "rename"}, {"d", "del"}}

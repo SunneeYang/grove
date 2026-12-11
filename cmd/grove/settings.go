@@ -140,6 +140,13 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 			m.toggleSplit()
 		}
 	}
+	if old == nil || old.UI.RepoSort != next.UI.RepoSort ||
+		!slices.Equal(old.Groups.HiddenRepos, next.Groups.HiddenRepos) ||
+		!slices.Equal(old.Groups.HiddenDirs, next.Groups.HiddenDirs) ||
+		!slices.Equal(old.Groups.PinnedRepos, next.Groups.PinnedRepos) {
+		m.rebuildRows()
+		m.syncActive()
+	}
 	m.setNotice(message, nil)
 	remoteCmd := m.applyRemoteConfigChanges(old, &next)
 	gitChanged := changes.Git || groveapp.GitConfigChanged(old, &next)
@@ -274,7 +281,7 @@ func (m *app) settingsFields(state *settingsState) []settingField {
 	case settingsAppearance:
 		return []settingField{{label: "Theme", value: c.UI.Appearance, choices: appearanceModes}}
 	case settingsWorkspace:
-		fields := make([]settingField, 0, len(c.Roots)+5)
+		fields := make([]settingField, 0, len(c.Roots)+7)
 		for i := range c.Roots {
 			fields = append(fields, text("Workspace root", &c.Roots[i]))
 		}
@@ -283,6 +290,8 @@ func (m *app) settingsFields(state *settingsState) []settingField {
 			number("Scan concurrency", &c.ScanConcurrency),
 			number("Fetch concurrency", &c.FetchConcurrency),
 			text("Worktree template", &c.WorktreeTemplate),
+			list("Hidden repos", &c.Groups.HiddenRepos),
+			list("Hidden dirs", &c.Groups.HiddenDirs),
 			list("Group order", &c.Groups.Order))
 	case settingsTools:
 		var apps workspace.InstalledApps
@@ -361,15 +370,25 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		d.err = nil
+		nextCfg := s.next.Clone()
+		if m.cfg != nil {
+			for i := range nextCfg.Hosts {
+				if j := slices.IndexFunc(m.cfg.Hosts, func(h config.HostConfig) bool { return h.ID == nextCfg.Hosts[i].ID }); j >= 0 {
+					if m.cfg.Hosts[j].AllowAutoStart && !nextCfg.Hosts[i].AllowAutoStart {
+						nextCfg.Hosts[i].AllowAutoStart = true
+					}
+				}
+			}
+		}
 		if d.kind == "onboarding" {
 			m.dialog = nil
-			cmd := m.saveConfig(s.next.Clone(), "Settings saved")
+			cmd := m.saveConfig(nextCfg, "Settings saved")
 			if m.cfg.Roots == nil || len(m.cfg.Roots) == 0 {
 				m.dialog, d.err = d, errors.New(m.lastErr.detail)
 			}
 			return cmd
 		}
-		cmd := m.saveConfig(s.next.Clone(), "Settings saved")
+		cmd := m.saveConfig(nextCfg, "Settings saved")
 		if d.err == nil {
 			m.dialog = nil
 		}

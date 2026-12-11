@@ -85,6 +85,7 @@ const (
 	GlyphPaneDivider = "│"
 	GlyphAhead       = "↑"
 	GlyphBehind      = "↓"
+	GlyphPin         = "★"
 )
 
 // Styles holds Grove's harmonized Lipgloss styles for TUI and CLI rendering.

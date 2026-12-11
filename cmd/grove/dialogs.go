@@ -41,6 +41,10 @@ type dialog struct {
 	report         model.HealthReport
 	options        model.MaintenanceOptions
 	results, paths []string
+	batchTargets   []batchHostTarget
+	remoteRoots    []string
+	rootField      int
+	rootCursor     int
 	lfs            model.LFSStatus
 	lfsFiles       []model.LFSFile
 	lfsLocks       []model.LFSLock
@@ -1152,6 +1156,9 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 	case "batch":
 		if k == "enter" {
 			m.dialog = nil
+			if len(d.batchTargets) > 0 {
+				return m.batchTargets(d.batchTargets, d.index == 1)
+			}
 			return m.batchForHost(d.hostID, d.paths, d.index == 1)
 		}
 		d.index, _ = listMove(k, d.index, 2, 2)
@@ -1207,6 +1214,8 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 	case "help":
 		count := len(helpRows(max(1, helpWidth(m.width)-6)))
 		d.index, _ = listMove(k, d.index, count, 8)
+	case "remote-host":
+		return m.remoteHostKey(d, key)
 	case "form", "fields", "tag", "create-tree", "finish-flow", "confirm", "delete-branch", "remove-tree":
 		return m.formKey(d, key)
 	}
@@ -1375,7 +1384,7 @@ func (m *app) dialogLayout(w, h int) modalLayout {
 		width = 74
 	case "help":
 		width = helpWidth(w)
-	case "commit":
+	case "commit", "remote-host":
 		width = 64
 	case "flow", "fields", "finish-flow":
 		width = 60
@@ -1484,6 +1493,8 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 	switch d.kind {
 	case "commit":
 		return m.commitContent(d, w)
+	case "remote-host":
+		return m.remoteHostContent(d, w)
 	case "askpass":
 		return m.askPassContent(d, w)
 	case string(sshConsentUpload), string(sshConsentStart), string(sshConsentUpgrade):
@@ -1533,7 +1544,15 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 		return defaultText(d.title, "Result"), "", res, d.index, "Enter / Esc close"
 	case "batch":
 		options := []string{"Fetch All (--prune)", "Pull All (--ff-only)"}
-		return "Batch Actions", fmt.Sprintf("%d repositories", len(d.paths)), stringChoices(options, d.index, w, s), d.index, "j/k select · Enter run · Esc close"
+		ctxLabel := fmt.Sprintf("%d repositories", len(d.paths))
+		if m.hasRemoteHosts() {
+			if d.hostID != "" {
+				ctxLabel = m.hostDisplayName(d.hostID) + " · " + ctxLabel
+			} else {
+				ctxLabel = "All Hosts · " + ctxLabel
+			}
+		}
+		return "Batch Actions", ctxLabel, stringChoices(options, d.index, w, s), d.index, "j/k select · Enter run · Esc close"
 	case "pull":
 		options := []string{"Pull (Fast-Forward Only)     Safe default (--ff-only)", "Pull (Rebase)                Replay local commits",
 			"Pull (Merge)                 Standard merge pull", "Fast-Forward to Upstream    Local FF without fetch"}
@@ -1697,7 +1716,7 @@ func helpRows(width int) []string {
 	}
 	groups := []group{
 		{"Navigation & Panes", []string{"1/2/3 Focus pane · h/l Move", "Tab / Shift+Tab Cycle focus", "[ / ] Rail · z Zoom · \\ Stage", "/ Search · ? Help · q Quit", "Ctrl+K/: Palette · , Prefs · ! Err"}},
-		{"Workspaces", []string{"j/k Move · Space/Enter Fold", "Enter Open · w Worktrees", "g Group · 0 All · d Dirty", "W Multi-WT · B Batch · f Fetch", "R Refresh · Ctrl+R Rescan"}},
+		{"Workspaces", []string{"j/k Move · Space/Enter Fold/Open", "* Pin · s Sort · x Hide · -/+ All", "@ Scope · g Group · 0 All", "d Dirty · W Multi-WT · w Trees", "f Fetch · B Batch · R/^R Scan"}},
 		{"Branches, Tags & Flow", []string{"Space Checkout · Enter Jump", "M Merge · r Rebase · f FF", "n Branch · R Rename · d Del", "T Tag · P/U Push · g Pop · y Copy", "G Flow"}},
 		{"Commits & Compare", []string{"Enter Files · Space Checkout", "v/X Compare · g Reset · Esc Clear", "s Sort · i Details · y Copy SHA", "C Pick · t Revert · n Branch · T Tag"}},
 		{"Local Changes & Diff", []string{"Space Stage file/hunk · {/} Hunk", "d Discard file/hunk · D Discard all", "a Toggle all · u Unstage · ` Tree/flat", "c Commit (^P push) · A Amend · s/S Stash", "h File history · V Split · Enter Load", "/ Find (n/N) · y Copy · ←/→ Pan · ^ Reset · w Ws"}},

@@ -138,9 +138,30 @@ func (m *app) paletteActions() []paletteAction {
 		actions = append(actions,
 			pal("Repo", "Batch fetch / fast-forward pull", "B", "workspace"),
 			pal("Tools", "Worktree manager", "w", "worktrees"),
+			pal("View", "Pin / unpin selected repository", "*", "workspace"),
+			pal("View", "Toggle sort: group / activity", "s", "workspace"),
+			pal("View", "Hide selected repository or group", "x", "workspace"),
+			pal("View", "Collapse all workspace groups", "-", "workspace"),
+			pal("View", "Expand all workspace groups", "+", "workspace"),
 			pal("View", "Filter dirty repositories", "d", "workspace"),
 			pal("View", "Filter multi-worktree repositories", "W", "workspace"),
 		)
+	}
+	if m.hasRemoteHosts() {
+		actions = append(actions,
+			pal("View", "Cycle host scope", "@", "workspace"),
+			paletteAction{category: "Host", label: "Scope: All Hosts", scope: "host-scope", target: "", kw: "host scope all hosts"},
+		)
+		for _, hid := range m.scopeHostIDs() {
+			if hid == "" {
+				continue
+			}
+			name := m.hostDisplayName(hid)
+			actions = append(actions, paletteAction{
+				category: "Host", label: "Scope: " + name, detail: hid,
+				scope: "host-scope", target: hid, kw: "host scope focus " + name + " " + hid,
+			})
+		}
 	}
 	if m.lastErr != nil && !m.lastErr.batch {
 		actions = append(actions, pal("App", "Show error details", "!", ""))
@@ -171,11 +192,11 @@ func (m *app) paletteActions() []paletteAction {
 }
 
 func (m *app) hasAnyRepos() bool {
-	if len(m.repos) > 0 {
+	if len(m.visibleHostRepos(groveapp.LocalHostID)) > 0 {
 		return true
 	}
 	for _, snap := range m.allHostSnapshots() {
-		if !snap.IsLocal && len(snap.Repos) > 0 {
+		if !snap.IsLocal && len(m.visibleHostRepos(snap.Meta.ID)) > 0 {
 			return true
 		}
 	}
@@ -227,14 +248,14 @@ func (m *app) paletteTargets() []paletteAction {
 		}
 	}
 	if !m.hasRemoteHosts() {
-		addHostRepos(groveapp.LocalHostID, "", false, m.repos)
+		addHostRepos(groveapp.LocalHostID, "", false, m.visibleHostRepos(groveapp.LocalHostID))
 	} else {
 		for _, snap := range m.allHostSnapshots() {
 			if snap.Status != groveapp.HostOnline {
 				continue
 			}
 			hid := snap.Meta.ID
-			addHostRepos(hid, defaultText(snap.Meta.Name, hid), !snap.IsLocal, m.hostReposSlice(hid))
+			addHostRepos(hid, defaultText(snap.Meta.Name, hid), !snap.IsLocal, m.visibleHostRepos(hid))
 		}
 	}
 	for _, b := range m.data.branches {
@@ -438,27 +459,35 @@ func (m *app) runPaletteAction(action paletteAction) tea.Cmd {
 		return m.newTag("HEAD", m.data.branch)
 	case "batch-report":
 		m.dialog = &dialog{kind: "batch-report"}
+	case "host-scope":
+		m.setHostScope(action.target)
 	case "select-repo":
 		hid := hostIDOrLocal(action.hostID)
-		repos := m.hostReposSlice(hid)
+		repos := m.visibleHostRepos(hid)
 		if i := slices.IndexFunc(repos, func(r model.RepoSummary) bool { return r.Path == action.target }); i >= 0 {
 			repo := &repos[i]
 			m.group, m.queries[0], m.dirtyOnly, m.multiOnly = "", "", false, false
+			if m.hasRemoteHosts() && m.hostScope != "" && m.hostScope != hid {
+				m.hostScope = hid
+			}
 			m.hostFolded[hid] = false
 			m.folded[groupFoldKey(hid, repo.Group)] = false
 			m.rebuildRows()
-			if j := slices.IndexFunc(m.rows, func(r repoRow) bool { return r.tree == nil && r.effectiveHostID() == hid && r.repoPath() == repo.Path }); j >= 0 {
+			if j := slices.IndexFunc(m.rows, func(r repoRow) bool { return r.tree == nil && !r.pinned && r.effectiveHostID() == hid && r.repoPath() == repo.Path }); j >= 0 {
 				m.selected = j
 			}
 			return m.activate(repoRow{hostID: hid, group: repo.Group, repo: repo}, true)
 		}
 	case "select-worktree":
 		hid := hostIDOrLocal(action.hostID)
-		repos := m.hostReposSlice(hid)
+		repos := m.visibleHostRepos(hid)
 		if i := slices.IndexFunc(repos, func(r model.RepoSummary) bool { return r.Path == action.target }); i >= 0 {
 			repo := &repos[i]
 			if wtIdx := slices.IndexFunc(repo.Worktrees, func(wt model.WorktreeInfo) bool { return wt.Path == action.subtarget && !wt.IsPrunable }); wtIdx >= 0 {
 				m.group, m.queries[0], m.dirtyOnly, m.multiOnly = "", "", false, false
+				if m.hasRemoteHosts() && m.hostScope != "" && m.hostScope != hid {
+					m.hostScope = hid
+				}
 				m.hostFolded[hid] = false
 				m.folded[groupFoldKey(hid, repo.Group)], m.expanded[repoStateKey(hid, repo.Path)] = false, true
 				m.rebuildRows()
