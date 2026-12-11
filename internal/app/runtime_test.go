@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"reflect"
 	"slices"
 	"sync"
@@ -323,4 +324,50 @@ func TestServicesShareDiffService(t *testing.T) {
 	assertShared(t, "RebuildServices(concurrency)", s2)
 	s1.CloseReplaced(s2)
 	s2.Close()
+}
+
+func TestServicesGitConfigRebuildAndAskPassPropagation(t *testing.T) {
+	closed := trackClosedRunners(t)
+	bus := eventbus.New()
+	c0 := config.Default()
+	ap, err := gitexec.NewAskPassServer(func(_ context.Context, _ gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
+		return gitexec.AskPassResponse{Cancelled: true}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ap.Close()
+
+	s0 := NewServicesWithAskPass(c0, bus, ap)
+	if s0.Auth == nil {
+		t.Fatal("expected Auth service to be initialized")
+	}
+	r0 := s0.runners[0]
+	if r0.Options().AskPass != ap {
+		t.Fatal("expected AskPass server attached to initial runner")
+	}
+
+	c1 := c0.Clone()
+	c1.Git.Source = config.GitSourceSystem
+	c1.Git.SSHKeyPath = "/tmp/fake_ed25519"
+	s1, ch := RebuildServices(s0, c0, &c1, bus)
+	if !ch.Git || !ch.Workspace || !ch.Diff || !ch.Health || !ch.Worktree {
+		t.Fatalf("GitConfig change ServiceChanges = %+v, want all Git services rebuilt", ch)
+	}
+	if s1.Auth == nil || s1.Auth == s0.Auth {
+		t.Fatal("expected Auth service rebuilt on GitConfig change")
+	}
+	r1 := s1.runners[0]
+	if r1 == r0 {
+		t.Fatal("expected new runner on GitConfig change")
+	}
+	opts := r1.Options()
+	if opts.GitSource != config.GitSourceSystem || opts.SSHKeyPath != "/tmp/fake_ed25519" || opts.AskPass != ap {
+		t.Fatalf("rebuilt runner options = %+v", opts)
+	}
+	s0.CloseReplaced(s1)
+	if !slices.Contains(*closed, r0) {
+		t.Fatal("expected old runner closed after GitConfig rebuild")
+	}
+	s1.Close()
 }

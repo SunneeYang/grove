@@ -1,9 +1,11 @@
 package app
 
 import (
+	"context"
 	"slices"
 
 	"grove/internal/config"
+	"grove/internal/core/auth"
 	"grove/internal/core/branch"
 	"grove/internal/core/diff"
 	"grove/internal/core/eventbus"
@@ -32,9 +34,11 @@ type Services struct {
 	Branch          *branch.Service
 	GitFlow         *gitflow.Service
 	LFS             *lfs.Service
+	Auth            *auth.Service
 	Highlighter     *highlight.Highlighter
 	ScanConcurrency int
 
+	askPass *gitexec.AskPassServer
 	slots   serviceRunnerSlots
 	runners []*gitexec.Runner
 }
@@ -59,6 +63,7 @@ type ServiceChanges struct {
 	Diff        bool
 	Health      bool
 	Concurrency bool
+	Git         bool
 }
 
 func WorkspaceConfigChanged(before, next *config.Config) bool {
@@ -101,11 +106,34 @@ func DiffConfigChanged(before, next *config.Config) bool {
 	return before.Diff != next.Diff
 }
 
-func NewServices(cfg *config.Config, bus *eventbus.Bus) *Services {
-	return newServices(cfg, bus, highlight.NewDefault())
+func GitConfigChanged(before, next *config.Config) bool {
+	if before == nil || next == nil {
+		return before != next
+	}
+	return before.Git != next.Git
 }
 
-func newServices(cfg *config.Config, bus *eventbus.Bus, hl *highlight.Highlighter) *Services {
+func RunnerOptionsFor(cfg *config.Config, ap *gitexec.AskPassServer) gitexec.RunnerOptions {
+	if cfg == nil {
+		cfg = config.Default()
+	}
+	return gitexec.RunnerOptions{
+		GitSource:     cfg.Git.Source,
+		CustomGitPath: cfg.Git.GitPath,
+		SSHKeyPath:    cfg.Git.SSHKeyPath,
+		AskPass:       ap,
+	}
+}
+
+func NewServices(cfg *config.Config, bus *eventbus.Bus) *Services {
+	return newServices(cfg, bus, highlight.NewDefault(), nil)
+}
+
+func NewServicesWithAskPass(cfg *config.Config, bus *eventbus.Bus, ap *gitexec.AskPassServer) *Services {
+	return newServices(cfg, bus, highlight.NewDefault(), ap)
+}
+
+func newServices(cfg *config.Config, bus *eventbus.Bus, hl *highlight.Highlighter, ap *gitexec.AskPassServer) *Services {
 	if cfg == nil {
 		cfg = config.Default()
 	}
@@ -115,7 +143,7 @@ func newServices(cfg *config.Config, bus *eventbus.Bus, hl *highlight.Highlighte
 	if hl == nil {
 		hl = highlight.NewDefault()
 	}
-	r := gitexec.NewRunner(max(cfg.ScanConcurrency, cfg.FetchConcurrency))
+	r := gitexec.NewRunnerWithOptions(max(cfg.ScanConcurrency, cfg.FetchConcurrency), RunnerOptionsFor(cfg, ap))
 	wt := worktree.NewService(r, cfg)
 	ws := workspace.NewService(r, cfg, bus, wt)
 	diffs := diff.NewService(r, cfg, hl)
@@ -139,8 +167,10 @@ func newServices(cfg *config.Config, bus *eventbus.Bus, hl *highlight.Highlighte
 		Branch:          branch.NewService(r, bus),
 		GitFlow:         gitflow.NewService(r, bus),
 		LFS:             lfs.NewService(r, bus),
+		Auth:            auth.NewService(r),
 		Highlighter:     hl,
 		ScanConcurrency: cfg.ScanConcurrency,
+		askPass:         ap,
 		slots:           slots,
 		runners:         []*gitexec.Runner{r},
 	}
@@ -157,33 +187,38 @@ func RebuildServices(old *Services, before, next *config.Config, bus *eventbus.B
 	}
 	if old == nil || before == nil {
 		var hl *highlight.Highlighter
+		var ap *gitexec.AskPassServer
 		if old != nil {
 			hl = old.Highlighter
+			ap = old.askPass
 		}
-		return newServices(next, bus, hl), ServiceChanges{
+		return newServices(next, bus, hl, ap), ServiceChanges{
 			Workspace:   true,
 			External:    true,
 			Worktree:    true,
 			Diff:        true,
 			Health:      true,
 			Concurrency: true,
+			Git:         true,
 		}
 	}
 
+	gitChanged := GitConfigChanged(before, next)
 	concurrencyChanged := before.ScanConcurrency != next.ScanConcurrency || before.FetchConcurrency != next.FetchConcurrency
-	wsChanged := WorkspaceConfigChanged(before, next)
+	runnerChanged := concurrencyChanged || gitChanged
+	wsChanged := WorkspaceConfigChanged(before, next) || gitChanged
 	diffChanged := DiffConfigChanged(before, next)
 	healthChanged := HealthConfigChanged(before, next)
 	extChanged := ExternalConfigChanged(before, next)
-	wtChanged := before.WorktreeTemplate != next.WorktreeTemplate || concurrencyChanged
+	wtChanged := before.WorktreeTemplate != next.WorktreeTemplate || runnerChanged
 	rebuildExt := extChanged || wsChanged || wtChanged
-	rebuildDiff := diffChanged || concurrencyChanged
-	rebuildHealth := healthChanged || concurrencyChanged
+	rebuildDiff := diffChanged || runnerChanged
+	rebuildHealth := healthChanged || runnerChanged
 
 	var runner *gitexec.Runner
 	getRunner := func() *gitexec.Runner {
 		if runner == nil {
-			runner = gitexec.NewRunner(max(next.ScanConcurrency, next.FetchConcurrency))
+			runner = gitexec.NewRunnerWithOptions(max(next.ScanConcurrency, next.FetchConcurrency), RunnerOptionsFor(next, old.askPass))
 		}
 		return runner
 	}
@@ -237,12 +272,15 @@ func RebuildServices(old *Services, before, next *config.Config, bus *eventbus.B
 		slots.health = r
 	}
 
-	branchSvc, flowSvc, lfsSvc := old.Branch, old.GitFlow, old.LFS
-	if concurrencyChanged {
+	branchSvc, flowSvc, lfsSvc, authSvc := old.Branch, old.GitFlow, old.LFS, old.Auth
+	if runnerChanged || authSvc == nil {
 		r := getRunner()
-		branchSvc = branch.NewService(r, bus)
-		flowSvc = gitflow.NewService(r, bus)
-		lfsSvc = lfs.NewService(r, bus)
+		if runnerChanged {
+			branchSvc = branch.NewService(r, bus)
+			flowSvc = gitflow.NewService(r, bus)
+			lfsSvc = lfs.NewService(r, bus)
+		}
+		authSvc = auth.NewService(r)
 		slots.repo = r
 	}
 
@@ -257,8 +295,10 @@ func RebuildServices(old *Services, before, next *config.Config, bus *eventbus.B
 		Branch:          branchSvc,
 		GitFlow:         flowSvc,
 		LFS:             lfsSvc,
+		Auth:            authSvc,
 		Highlighter:     hl,
 		ScanConcurrency: next.ScanConcurrency,
+		askPass:         old.askPass,
 		slots:           slots,
 		runners:         uniqueRunners(slots),
 	}, ServiceChanges{
@@ -268,7 +308,30 @@ func RebuildServices(old *Services, before, next *config.Config, bus *eventbus.B
 		Diff:        rebuildDiff,
 		Health:      rebuildHealth,
 		Concurrency: concurrencyChanged,
+		Git:         gitChanged,
 	}
+}
+
+// SetAskPass attaches or clears an interactive AskPass server on every runner owned by s.
+func (s *Services) SetAskPass(ap *gitexec.AskPassServer) {
+	if s == nil {
+		return
+	}
+	s.askPass = ap
+	for _, r := range s.runners {
+		if r != nil {
+			r.SetAskPass(ap)
+		}
+	}
+}
+
+// ResolveToolchain resolves active Git/Git LFS paths and versions for cfg.
+func (s *Services) ResolveToolchain(ctx context.Context, cfg *config.Config) gitexec.ToolchainInfo {
+	var ap *gitexec.AskPassServer
+	if s != nil {
+		ap = s.askPass
+	}
+	return gitexec.ResolveToolchain(ctx, RunnerOptionsFor(cfg, ap))
 }
 
 // Close shuts down every runner owned by this snapshot.

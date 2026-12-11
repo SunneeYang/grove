@@ -205,7 +205,7 @@ func (s *Service) CheckHTTPSCredential(ctx context.Context, host string) (Creden
 	}
 
 	payload := formatCredentialPayload(protocol, normalizedHost, path, "", "")
-	out, err := s.runner.RunWithStdin(ctx, "", payload, "-c", "credential.interactive=never", "credential", "fill")
+	out, err := s.runner.RunWithStdin(gitexec.WithNoAskPass(ctx), "", payload, "-c", "credential.interactive=never", "credential", "fill")
 	if err != nil {
 		if ctx.Err() != nil {
 			return CredentialCheckResult{}, ctx.Err()
