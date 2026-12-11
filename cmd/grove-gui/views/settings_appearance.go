@@ -52,6 +52,8 @@ func settingsSearchCount(read func() *ViewModel, tab SettingsTab, query string) 
 		return settingsShortcutsSearchCount(read, query)
 	case SettingsGitAuth:
 		return settingsGitAuthSearchCount(query)
+	case SettingsRemote:
+		return settingsRemoteSearchCount(query)
 	default:
 		for _, group := range settingsFieldGroups[tab] {
 			for _, field := range group.fields {

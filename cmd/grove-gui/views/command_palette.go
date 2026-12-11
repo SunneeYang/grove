@@ -2,9 +2,10 @@ package views
 
 import (
 	"cmp"
-	"path/filepath"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
+	"grove/internal/app/remotepath"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/command"
@@ -87,59 +88,111 @@ func buildCommandPaletteItems(vm *ViewModel, splits *SplitState, read func() *Vi
 		handlers[it.ID] = run
 	}
 
-	// Repositories
-	for _, group := range vm.Groups {
-		for _, repo := range group.Repos {
-			if repo.Path == "" {
+	type hostSource struct {
+		hostID   string
+		hostName string
+		remote   bool
+		groups   []GroupSection
+	}
+	var sources []hostSource
+	if len(vm.Hosts) > 1 {
+		for _, h := range vm.Hosts {
+			if h.Status != "" && h.Status != app.HostOnline {
 				continue
 			}
-			repoPath := repo.Path
-			repoName := cmp.Or(repo.Name, filepath.Base(repoPath))
-			branch := repo.Branch
-			if repo.Detached || branch == "" {
-				branch = shortDetached(repo.HeadSHA)
-			}
-			detail := branch
-			if repo.Group != "" {
-				detail = repo.Group + " · " + branch
-			}
-			add(command.Item{
-				ID:       "repo:" + repoPath,
-				Title:    repoName,
-				Detail:   detail,
-				Keywords: "repo repository switch " + repo.Group + " " + branch + " " + repoPath,
-			}, func() {
-				if act.SelectRepo != nil {
-					act.SelectRepo(repoPath)
-				}
+			hid := cmp.Or(h.Meta.ID, app.LocalHostID)
+			sources = append(sources, hostSource{
+				hostID:   hid,
+				hostName: cmp.Or(h.Meta.Name, hid),
+				remote:   hid != app.LocalHostID,
+				groups:   h.Groups,
 			})
+		}
+	} else {
+		sources = []hostSource{{
+			hostID: app.LocalHostID,
+			groups: vm.Groups,
+		}}
+	}
+
+	// Repositories
+	for _, src := range sources {
+		hid, hname, isRemote := src.hostID, src.hostName, src.remote
+		for _, group := range src.groups {
+			for _, repo := range group.Repos {
+				if repo.Path == "" {
+					continue
+				}
+				repoPath := repo.Path
+				repoName := cmp.Or(repo.Name, remotepath.Base(repoPath))
+				branch := repo.Branch
+				if repo.Detached || branch == "" {
+					branch = shortDetached(repo.HeadSHA)
+				}
+				detail := branch
+				if repo.Group != "" {
+					detail = repo.Group + " · " + branch
+				}
+				if isRemote {
+					detail = "[" + hname + "] · " + detail
+				}
+				itemID := "repo:" + repoPath
+				if isRemote {
+					itemID = "repo:" + hid + ":" + repoPath
+				}
+				add(command.Item{
+					ID:       itemID,
+					Title:    repoName,
+					Detail:   detail,
+					Keywords: "repo repository switch " + hname + " " + repo.Group + " " + branch + " " + repoPath,
+				}, func() {
+					if act.SelectHostRepo != nil && (isRemote || act.SelectRepo == nil) {
+						act.SelectHostRepo(hid, repoPath)
+					} else if act.SelectRepo != nil {
+						act.SelectRepo(repoPath)
+					}
+				})
+			}
 		}
 	}
 
 	// Linked worktrees
-	for _, group := range vm.Groups {
-		for _, repo := range group.Repos {
-			repoPath := repo.Path
-			repoName := cmp.Or(repo.Name, filepath.Base(repoPath))
-			for _, wt := range repo.Worktrees {
-				if wt.IsMain || wt.IsPrunable || wt.Path == "" {
-					continue
-				}
-				wtPath := wt.Path
-				branchLabel := wt.Branch
-				if wt.IsDetached || branchLabel == "" {
-					branchLabel = shortDetached(wt.HeadSHA)
-				}
-				add(command.Item{
-					ID:       "wt:" + wtPath,
-					Title:    repoName + " / " + branchLabel,
-					Detail:   "Worktree · " + filepath.Base(wtPath),
-					Keywords: "worktree wt " + repoName + " " + branchLabel + " " + wtPath,
-				}, func() {
-					if act.SelectWorktree != nil {
-						act.SelectWorktree(repoPath, wtPath)
+	for _, src := range sources {
+		hid, hname, isRemote := src.hostID, src.hostName, src.remote
+		for _, group := range src.groups {
+			for _, repo := range group.Repos {
+				repoPath := repo.Path
+				repoName := cmp.Or(repo.Name, remotepath.Base(repoPath))
+				for _, wt := range repo.Worktrees {
+					if wt.IsMain || wt.IsPrunable || wt.Path == "" {
+						continue
 					}
-				})
+					wtPath := wt.Path
+					branchLabel := wt.Branch
+					if wt.IsDetached || branchLabel == "" {
+						branchLabel = shortDetached(wt.HeadSHA)
+					}
+					detail := "Worktree · " + remotepath.Base(wtPath)
+					if isRemote {
+						detail = "[" + hname + "] · " + detail
+					}
+					itemID := "wt:" + wtPath
+					if isRemote {
+						itemID = "wt:" + hid + ":" + wtPath
+					}
+					add(command.Item{
+						ID:       itemID,
+						Title:    repoName + " / " + branchLabel,
+						Detail:   detail,
+						Keywords: "worktree wt " + hname + " " + repoName + " " + branchLabel + " " + wtPath,
+					}, func() {
+						if act.SelectHostWorktree != nil && (isRemote || act.SelectWorktree == nil) {
+							act.SelectHostWorktree(hid, repoPath, wtPath)
+						} else if act.SelectWorktree != nil {
+							act.SelectWorktree(repoPath, wtPath)
+						}
+					})
+				}
 			}
 		}
 	}

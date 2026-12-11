@@ -58,6 +58,15 @@ func askPassModal(read func() *ViewModel, palette func() theme.Palette, act Acti
 		tone = toneWarn
 		icon = vecWarnTriangle
 	}
+	if prompt.RemoteHost != "" {
+		tone = toneWarn
+		if prompt.RemoteAction != "" {
+			contextBadge = prompt.RemoteHost + " · " + prompt.RemoteAction
+		} else {
+			contextBadge = prompt.RemoteHost
+		}
+		note = "Sent encrypted to remote host only — never stored locally."
+	}
 
 	size := ui.Current().Size()
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {

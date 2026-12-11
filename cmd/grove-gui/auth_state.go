@@ -39,6 +39,10 @@ func (c *Controller) SetAskPass(ap *gitexec.AskPassServer) {
 // HandleAskPass bridges Git/OpenSSH askpass prompts into the GUI modal and waits
 // for submission, cancellation, request context cancellation, or controller shutdown.
 func (c *Controller) HandleAskPass(ctx context.Context, req gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
+	return c.handleAskPassWithContext(ctx, "", "", req)
+}
+
+func (c *Controller) handleAskPassWithContext(ctx context.Context, remoteHost, remoteAction string, req gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -62,10 +66,12 @@ func (c *Controller) HandleAskPass(ctx context.Context, req gitexec.AskPassReque
 	ch := make(chan gitexec.AskPassResponse, 1)
 	c.askPassWaiter = &askPassWaiter{id: id, ch: ch}
 	c.vm.AskPassPrompt = &views.AskPassPrompt{
-		ID:       id,
-		Prompt:   req.Prompt,
-		Kind:     req.Kind,
-		IsSecret: req.IsSecret,
+		ID:           id,
+		Prompt:       req.Prompt,
+		Kind:         req.Kind,
+		IsSecret:     req.IsSecret,
+		RemoteHost:   remoteHost,
+		RemoteAction: remoteAction,
 	}
 	c.mu.Unlock()
 	if c.onChange != nil {
