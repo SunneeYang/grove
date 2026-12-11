@@ -15,9 +15,10 @@ export function HealthDialog() {
     if (!open || !repoPath) return;
     let active = true;
     setLoading(true);
-    rpc<HealthReport>('health.inspect', { repoPath })
+    rpc<HealthReport | { report?: HealthReport }>('health.inspect', { repoPath })
       .then((res) => {
-        if (active) setReport(res);
+        const rep = res && 'report' in res && res.report ? res.report : (res as HealthReport);
+        if (active) setReport(rep);
       })
       .catch((err) => {
         notify('error', 'Health inspect failed', err instanceof Error ? err.message : String(err));
@@ -46,7 +47,11 @@ export function HealthDialog() {
         },
       });
       notify('info', 'Repository maintenance completed');
-      const next = await rpc<HealthReport>('health.inspect', { repoPath });
+      const nextRes = await rpc<HealthReport | { report?: HealthReport }>('health.inspect', {
+        repoPath,
+      });
+      const next =
+        nextRes && 'report' in nextRes && nextRes.report ? nextRes.report : (nextRes as HealthReport);
       setReport(next);
     } catch (err) {
       notify('error', 'Maintenance failed', err instanceof Error ? err.message : String(err));

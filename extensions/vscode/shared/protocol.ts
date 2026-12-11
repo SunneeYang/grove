@@ -106,7 +106,10 @@ export interface JsonRpcResponse {
 export type JsonRpcMessage = JsonRpcRequest | JsonRpcNotification | JsonRpcResponse;
 
 export interface InitializeResult {
+  protocolVersion?: string;
+  groveVersion?: string;
   version?: string;
+  configPath?: string;
   tempMediaDir?: string;
   capabilities?: Record<string, unknown>;
 }

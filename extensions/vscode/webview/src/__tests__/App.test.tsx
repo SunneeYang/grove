@@ -115,51 +115,57 @@ describe('App view routing and RPC bridge', () => {
 
   it('routes to standalone tableLens, imageLens, and semanticLens views', async () => {
     installMockHost((method, params) => {
-      if (method === 'diff.getFile' && params?.filePath === 'data.xlsx') {
+      if (method === 'diff.getFile' && params?.path === 'data.xlsx') {
         return {
-          Kind: 'table',
-          Path: 'data.xlsx',
-          Table: {
-            Sheets: [
-              {
-                Name: 'Items',
-                Columns: [{ Name: 'ID' }, { Name: 'Price' }],
-                Rows: [
-                  {
-                    Key: '1',
-                    OldRow: 1,
-                    NewRow: 1,
-                    Status: 'modified',
-                    Cells: [
-                      { Old: '1', New: '1', Changed: false },
-                      { Old: '10', New: '20', Changed: true },
-                    ],
-                  },
-                ],
-                Added: 0,
-                Removed: 0,
-                Modified: 1,
-                Moved: 0,
-              },
-            ],
+          diff: {
+            Kind: 'table',
+            Path: 'data.xlsx',
+            Table: {
+              Sheets: [
+                {
+                  Name: 'Items',
+                  Columns: [{ Name: 'ID' }, { Name: 'Price' }],
+                  Rows: [
+                    {
+                      Key: '1',
+                      OldRow: 1,
+                      NewRow: 1,
+                      Status: 'modified',
+                      Cells: [
+                        { Old: '1', New: '1', Changed: false },
+                        { Old: '10', New: '20', Changed: true },
+                      ],
+                    },
+                  ],
+                  Added: 0,
+                  Removed: 0,
+                  Modified: 1,
+                  Moved: 0,
+                },
+              ],
+            },
           },
         };
       }
-      if (method === 'diff.getFile' && params?.filePath === 'logo.png') {
+      if (method === 'diff.getFile' && params?.path === 'logo.png') {
         return {
-          Kind: 'image',
-          Path: 'logo.png',
-          Image: {
-            OldUri: 'vscode-webview://old/logo.png',
-            NewUri: 'vscode-webview://new/logo.png',
+          diff: {
+            Kind: 'image',
+            Path: 'logo.png',
+            Image: {
+              OldUri: 'vscode-webview://old/logo.png',
+              NewUri: 'vscode-webview://new/logo.png',
+            },
           },
         };
       }
-      if (method === 'diff.getFile' && params?.filePath === 'main.go') {
+      if (method === 'diff.getFile' && params?.path === 'main.go') {
         return {
-          Kind: 'text',
-          Path: 'main.go',
-          Hunks: [],
+          diff: {
+            Kind: 'text',
+            Path: 'main.go',
+            Hunks: [],
+          },
         };
       }
       return {};

@@ -159,7 +159,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
   async function checkoutBranch(branch: BranchInfo) {
     if (branch.IsCurrent) return;
     try {
-      await rpc('branch.checkout', { repoPath, name: branch.Name, isRemote: branch.IsRemote });
+      await rpc('branch.checkout', { repoPath, target: branch.Name });
       notify('info', `Checked out ${branch.Name}`);
       onRefresh();
     } catch (err) {
@@ -171,7 +171,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
           `Stash your local changes and switch to '${branch.Name}'?`,
         );
         if (ok) {
-          await rpc('branch.stashAndSwitch', { repoPath, name: branch.Name });
+          await rpc('branch.stashAndSwitch', { repoPath, target: branch.Name });
           notify('info', `Stashed changes and switched to ${branch.Name}`);
           onRefresh();
         }
@@ -210,7 +210,13 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
     target: string,
   ) {
     try {
-      await rpc(method, { repoPath, target });
+      const params =
+        method === 'branch.merge'
+          ? { repoPath, source: target }
+          : method === 'branch.rebase'
+            ? { repoPath, onto: target }
+            : { repoPath, branch: target, target };
+      await rpc(method, params);
       notify('info', `${opLabel} '${target}' completed`);
       onRefresh();
     } catch (err) {

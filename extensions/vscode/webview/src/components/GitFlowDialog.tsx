@@ -425,11 +425,9 @@ function FinishFlowForm({
         repoPath,
         kind: dialog.kind,
         name: dialog.name,
-        options: {
-          DeleteBranch: deleteBranch,
-          NoTag: versioned ? noTag : true,
-          TagMessage: tagMessage.trim(),
-        },
+        deleteBranch,
+        noTag: versioned ? noTag : true,
+        tagMessage: tagMessage.trim(),
       });
       notify('info', `Finished ${dialog.branch}`);
       onDone();

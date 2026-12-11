@@ -4,7 +4,7 @@ VERSION ?= 0.4.0
 BUILD_NUMBER ?= 4
 BUNDLE_GIT ?= 1
 
-.PHONY: build build-windows package-windows app release icon test bench
+.PHONY: build build-windows package-windows app release icon test bench vscode-build vscode-test vscode-vsix
 
 build:
 	mkdir -p bin
@@ -42,3 +42,17 @@ test:
 
 bench:
 	go test -tags "$(GRAMMAR_TAGS)" -run='^$$' -bench=BenchmarkScan -benchtime=1x ./internal/core/workspace/...
+
+vscode-build:
+	mkdir -p bin
+	CGO_ENABLED=0 go build -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w" -o bin/grove ./cmd/grove
+	npm --prefix extensions/vscode run build
+
+vscode-test: vscode-build
+	npm --prefix extensions/vscode run typecheck
+	npm --prefix extensions/vscode/webview run typecheck
+	npm --prefix extensions/vscode test
+	npm --prefix extensions/vscode/webview test
+
+vscode-vsix:
+	VERSION=$(VERSION) GRAMMAR_TAGS="$(GRAMMAR_TAGS)" ./scripts/package-vscode.sh $(VSCODE_TARGET)

@@ -236,14 +236,29 @@ export function activate(context: vscode.ExtensionContext): void {
 
       if (repos.length > 0) {
         void sidecar
-          .request<Record<string, RepoOperationKind> | { operations?: Record<string, RepoOperationKind> }>(
-            'repo.scanOperations',
-            { repoPaths: repos.map((r) => r.Path) },
-          )
+          .request<
+            | Record<string, RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean }>
+            | {
+                operations?: Record<
+                  string,
+                  RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean }
+                >;
+              }
+          >('repo.scanOperations', { paths: repos.map((r) => r.Path) })
           .then((opsRes) => {
-            const ops = unwrapField<Record<string, RepoOperationKind>>(opsRes, 'operations');
-            if (ops) {
-              fleet.setOperations(ops);
+            const rawOps = unwrapField<
+              Record<string, RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean }>
+            >(opsRes, 'operations');
+            if (rawOps) {
+              const normalized: Record<string, RepoOperationKind> = {};
+              for (const [p, v] of Object.entries(rawOps)) {
+                if (typeof v === 'string') {
+                  normalized[p] = v;
+                } else if (v && v.InProgress && v.Kind) {
+                  normalized[p] = v.Kind;
+                }
+              }
+              fleet.setOperations(normalized);
             }
           })
           .catch(() => {});
@@ -369,8 +384,7 @@ export function activate(context: vscode.ExtensionContext): void {
       try {
         await sidecar.request('branch.checkout', {
           repoPath: target.worktreePath,
-          branch: picked.branch.Name,
-          isRemote: picked.branch.IsRemote,
+          target: picked.branch.Name,
         });
         await refreshSingleRepo(target.repoPath);
       } catch (err) {
@@ -384,7 +398,7 @@ export function activate(context: vscode.ExtensionContext): void {
           if (action === 'Stash & Switch') {
             await sidecar.request('branch.stashAndSwitch', {
               repoPath: target.worktreePath,
-              branch: picked.branch.Name,
+              target: picked.branch.Name,
             });
             await refreshSingleRepo(target.repoPath);
           }

@@ -239,7 +239,7 @@ export class GroveSidecar extends EventEmitter {
   }
 
   get serverVersion(): string | undefined {
-    return this.initInfo.version;
+    return this.initInfo.groveVersion ?? this.initInfo.version;
   }
 
   setAskPassHandler(handler: AskPassHandler): void {

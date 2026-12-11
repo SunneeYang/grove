@@ -16,6 +16,7 @@ export interface AuthSettingsViewProps {
 type GitSource = 'auto' | 'bundled' | 'system' | 'custom';
 
 export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
+  const [fullConfig, setFullConfig] = useState<Record<string, unknown> | null>(null);
   const [gitSource, setGitSource] = useState<GitSource>('auto');
   const [customGitPath, setCustomGitPath] = useState('');
   const [toolchain, setToolchain] = useState<ToolchainInfo | null>(null);
@@ -35,23 +36,56 @@ export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
 
   async function loadAll() {
     const [tcRes, cfgRes, idRes, credRes, sshRes] = await Promise.allSettled([
-      rpc<ToolchainInfo>('auth.toolchainStatus'),
-      rpc<{ GitSource?: GitSource; CustomGitPath?: string }>('config.get'),
-      rpc<GitIdentity>('auth.identity', { action: 'get' }),
-      rpc<CredentialHelperInfo>('auth.credentials', { action: 'helper' }),
-      rpc<SSHKeyInfo[]>('auth.sshKeys'),
+      rpc<ToolchainInfo | { toolchain?: ToolchainInfo }>('auth.toolchainStatus'),
+      rpc<{
+        config?: Record<string, unknown> & {
+          Git?: { Source?: GitSource; CustomPath?: string };
+        };
+        GitSource?: GitSource;
+        CustomGitPath?: string;
+      }>('config.get'),
+      rpc<GitIdentity | { identity?: GitIdentity }>('auth.identityGet'),
+      rpc<CredentialHelperInfo | { helper?: string }>('auth.credentialsList', {
+        host: credHost.trim() || 'github.com',
+      }),
+      rpc<SSHKeyInfo[] | { keys?: SSHKeyInfo[] }>('auth.sshKeysList'),
     ]);
-    if (tcRes.status === 'fulfilled' && tcRes.value) setToolchain(tcRes.value);
+    if (tcRes.status === 'fulfilled' && tcRes.value) {
+      const tc =
+        'toolchain' in tcRes.value && tcRes.value.toolchain
+          ? tcRes.value.toolchain
+          : (tcRes.value as ToolchainInfo);
+      setToolchain(tc);
+    }
     if (cfgRes.status === 'fulfilled' && cfgRes.value) {
-      if (cfgRes.value.GitSource) setGitSource(cfgRes.value.GitSource);
-      if (cfgRes.value.CustomGitPath) setCustomGitPath(cfgRes.value.CustomGitPath);
+      const cfg = cfgRes.value.config ?? null;
+      if (cfg) setFullConfig(cfg);
+      const src = cfg?.Git?.Source ?? cfgRes.value.GitSource;
+      const custom = cfg?.Git?.CustomPath ?? cfgRes.value.CustomGitPath;
+      if (src) setGitSource(src);
+      if (custom !== undefined) setCustomGitPath(custom);
     }
     if (idRes.status === 'fulfilled' && idRes.value) {
-      setIdentity({ Name: idRes.value.Name ?? '', Email: idRes.value.Email ?? '' });
-      if (idRes.value.Email && !newKeyComment) setNewKeyComment(idRes.value.Email);
+      const id =
+        'identity' in idRes.value && idRes.value.identity
+          ? idRes.value.identity
+          : (idRes.value as GitIdentity);
+      setIdentity({ Name: id.Name ?? '', Email: id.Email ?? '' });
+      if (id.Email && !newKeyComment) setNewKeyComment(id.Email);
     }
-    if (credRes.status === 'fulfilled' && credRes.value) setCredHelper(credRes.value);
-    if (sshRes.status === 'fulfilled' && Array.isArray(sshRes.value)) setSshKeys(sshRes.value);
+    if (credRes.status === 'fulfilled' && credRes.value) {
+      const raw = credRes.value as CredentialHelperInfo & { helper?: string };
+      const helper = raw.Helper ?? raw.helper ?? '';
+      setCredHelper({
+        Helper: helper,
+        DefaultHelper: raw.DefaultHelper ?? helper,
+        OSStoreDetected: raw.OSStoreDetected ?? Boolean(helper),
+      });
+    }
+    if (sshRes.status === 'fulfilled' && sshRes.value) {
+      const keys = Array.isArray(sshRes.value) ? sshRes.value : (sshRes.value.keys ?? []);
+      setSshKeys(keys);
+    }
   }
 
   useEffect(() => {
@@ -61,11 +95,28 @@ export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
   async function saveToolchain() {
     setBusy('toolchain');
     try {
-      await rpc('config.save', {
-        GitSource: gitSource,
-        CustomGitPath: gitSource === 'custom' ? customGitPath.trim() : '',
+      const base = fullConfig ?? {};
+      const prevGit =
+        typeof base.Git === 'object' && base.Git !== null
+          ? (base.Git as Record<string, unknown>)
+          : {};
+      const nextCfg = {
+        ...base,
+        Git: {
+          ...prevGit,
+          Source: gitSource,
+          CustomPath: gitSource === 'custom' ? customGitPath.trim() : '',
+        },
+      };
+      const saved = await rpc<{ config?: Record<string, unknown> }>('config.save', {
+        config: nextCfg,
       });
-      const tc = await rpc<ToolchainInfo>('auth.toolchainStatus');
+      if (saved?.config) setFullConfig(saved.config);
+      const tcRaw = await rpc<ToolchainInfo | { toolchain?: ToolchainInfo }>('auth.toolchainStatus');
+      const tc =
+        tcRaw && 'toolchain' in tcRaw && tcRaw.toolchain
+          ? tcRaw.toolchain
+          : (tcRaw as ToolchainInfo);
       setToolchain(tc);
       notify('info', 'Git toolchain settings saved');
     } catch (err) {
@@ -78,10 +129,9 @@ export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
   async function saveIdentity() {
     setBusy('identity');
     try {
-      await rpc('auth.identity', {
-        action: 'set',
-        Name: identity.Name.trim(),
-        Email: identity.Email.trim(),
+      await rpc('auth.identitySet', {
+        name: identity.Name.trim(),
+        email: identity.Email.trim(),
       });
       notify('info', 'Global Git identity saved');
     } catch (err) {
@@ -95,11 +145,10 @@ export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
     if (!credHost.trim() || !credUser.trim() || !credSecret) return;
     setBusy('cred-store');
     try {
-      await rpc('auth.credentials', {
-        action: 'store',
-        Host: credHost.trim(),
-        Username: credUser.trim(),
-        Secret: credSecret,
+      await rpc('auth.credentialsStore', {
+        host: credHost.trim(),
+        username: credUser.trim(),
+        password: credSecret,
       });
       // Immediately wipe secret from React state; never persisted to webview state or config
       setCredSecret('');
@@ -120,10 +169,9 @@ export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
     if (!ok) return;
     setBusy('cred-delete');
     try {
-      await rpc('auth.credentials', {
-        action: 'delete',
-        Host: credHost.trim(),
-        Username: credUser.trim(),
+      await rpc('auth.credentialsDelete', {
+        host: credHost.trim(),
+        username: credUser.trim(),
       });
       notify('info', `Deleted credential for ${credHost.trim()}`);
     } catch (err) {
@@ -137,12 +185,14 @@ export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
     if (!newKeyName.trim()) return;
     setBusy('ssh-gen');
     try {
-      await rpc('auth.sshGenerate', {
-        Name: newKeyName.trim(),
-        Comment: newKeyComment.trim(),
+      await rpc('auth.sshKeyGenerate', {
+        name: newKeyName.trim(),
+        comment: newKeyComment.trim(),
+        keyType: 'ed25519',
       });
-      const keys = await rpc<SSHKeyInfo[]>('auth.sshKeys');
-      if (Array.isArray(keys)) setSshKeys(keys);
+      const res = await rpc<SSHKeyInfo[] | { keys?: SSHKeyInfo[] }>('auth.sshKeysList');
+      const keys = Array.isArray(res) ? res : (res?.keys ?? []);
+      setSshKeys(keys);
       notify('info', `Generated SSH key ${newKeyName.trim()}`);
     } catch (err) {
       notify('error', 'Generate SSH key failed', err instanceof Error ? err.message : String(err));
@@ -155,7 +205,10 @@ export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
     if (!sshTestHost.trim()) return;
     setBusy('ssh-test');
     try {
-      const res = await rpc<SSHTestResult>('auth.sshTest', { Host: sshTestHost.trim() });
+      const raw = await rpc<SSHTestResult | { result?: SSHTestResult }>('auth.sshKeyTest', {
+        host: sshTestHost.trim(),
+      });
+      const res = raw && 'result' in raw && raw.result ? raw.result : (raw as SSHTestResult);
       setSshTestResult(res);
     } catch (err) {
       notify('error', 'SSH test failed', err instanceof Error ? err.message : String(err));

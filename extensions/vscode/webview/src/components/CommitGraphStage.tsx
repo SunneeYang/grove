@@ -108,7 +108,7 @@ export function CommitGraphStage({
     const method = trimmed ? 'history.searchCommits' : 'history.listCommits';
     rpc<{ commits?: CommitItem[]; items?: CommitItem[]; hasMore?: boolean } | CommitItem[]>(
       method,
-      { repoPath, sort: sortOrder, query: trimmed || undefined, limit: 200, offset: 0 },
+      { repoPath, sort: sortOrder, query: trimmed || undefined, limit: 200, skip: 0 },
       ctrl.signal,
     )
       .then((res) => {
@@ -167,7 +167,7 @@ export function CommitGraphStage({
     try {
       const res = await rpc<{ commits?: CommitItem[]; hasMore?: boolean } | CommitItem[]>(
         'history.listCommits',
-        { repoPath, sort: sortOrder, limit: 200, offset: commits.length },
+        { repoPath, sort: sortOrder, limit: 200, skip: commits.length },
       );
       const next = Array.isArray(res) ? res : (res?.commits ?? []);
       setCommits((prev) => [...prev, ...next]);
@@ -206,8 +206,14 @@ export function CommitGraphStage({
 
   async function handleCreateWorktree(commit: CommitItem) {
     try {
-      await rpc('worktree.create', { repoPath, ref: commit.Hash });
-      notify('info', `Created worktree at ${commit.ShortHash}`);
+      const short = commit.ShortHash || commit.Hash.slice(0, 7);
+      await rpc('worktree.create', {
+        repoPath,
+        branch: `wt-${short}`,
+        newBranch: true,
+        startPoint: commit.Hash,
+      });
+      notify('info', `Created worktree at ${short}`);
       onRefresh();
     } catch (err) {
       notify('error', 'Create worktree failed', err instanceof Error ? err.message : String(err));

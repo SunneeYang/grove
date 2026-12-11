@@ -233,11 +233,13 @@ export function SemanticAstLens({
   }
 
   async function handleStageHunk(hunkIdx: number) {
+    const hunk = diff.Hunks?.[hunkIdx];
+    if (!hunk) return;
     try {
-      await rpc(target.staged ? 'diff.unstageHunk' : 'diff.stageHunk', {
+      await rpc('diff.stageHunk', {
         repoPath,
-        filePath: target.filePath,
-        hunkIndex: hunkIdx,
+        path: target.filePath,
+        hunk,
         staged: Boolean(target.staged),
       });
       onRefresh?.();
@@ -247,6 +249,8 @@ export function SemanticAstLens({
   }
 
   async function handleDiscardHunk(hunkIdx: number) {
+    const hunk = diff.Hunks?.[hunkIdx];
+    if (!hunk) return;
     const ok = await confirmAction(
       `Discard hunk #${hunkIdx + 1} in ${target.filePath}?`,
       'Discard Hunk',
@@ -256,8 +260,8 @@ export function SemanticAstLens({
     try {
       await rpc('diff.discardHunk', {
         repoPath,
-        filePath: target.filePath,
-        hunkIndex: hunkIdx,
+        path: target.filePath,
+        hunk,
       });
       onRefresh?.();
     } catch (err) {

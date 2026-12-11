@@ -172,6 +172,10 @@ func (s *serveServer) dispatch(ctx context.Context, method string, rawParams jso
 		return s.handleLFSFiles(ctx, rawParams)
 	case "lfs.locks":
 		return s.handleLFSLocks(ctx, rawParams)
+	case "lfs.lock":
+		return s.handleLFSLock(ctx, rawParams, true)
+	case "lfs.unlock":
+		return s.handleLFSLock(ctx, rawParams, false)
 	case "lfs.pull":
 		return s.handleLFSPull(ctx, rawParams)
 	case "lfs.track":
@@ -272,6 +276,7 @@ func (s *serveServer) handleWorkspaceScan(ctx context.Context) (any, error) {
 func (s *serveServer) handleWorkspaceRefreshRepo(ctx context.Context, raw json.RawMessage) (any, error) {
 	p, err := decodeParams[struct {
 		RepoPath string `json:"repoPath"`
+		Fetch    bool   `json:"fetch"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -280,6 +285,17 @@ func (s *serveServer) handleWorkspaceRefreshRepo(ctx context.Context, raw json.R
 		return nil, invalidParams("repoPath is required")
 	}
 	svc, _, _ := s.snapshotState()
+	if p.Fetch {
+		res, fetchErr := svc.Workspace.BatchFetch(ctx, []string{p.RepoPath})
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		for _, item := range res.Items {
+			if item.Error != "" {
+				return nil, fmt.Errorf("fetch %s: %s", p.RepoPath, item.Error)
+			}
+		}
+	}
 	repo, err := svc.Workspace.RefreshRepo(ctx, p.RepoPath)
 	if err != nil {
 		return nil, err
@@ -1025,6 +1041,7 @@ func (s *serveServer) handleHistoryListCommits(ctx context.Context, raw json.Raw
 		Sort     string `json:"sort"`
 		Limit    int    `json:"limit"`
 		Skip     int    `json:"skip"`
+		Offset   int    `json:"offset"`
 		Ref      string `json:"ref"`
 	}](raw)
 	if err != nil {
@@ -1037,13 +1054,17 @@ func (s *serveServer) handleHistoryListCommits(ctx context.Context, raw json.Raw
 	if limit <= 0 {
 		limit = 200
 	}
+	skip := p.Skip
+	if skip == 0 && p.Offset > 0 {
+		skip = p.Offset
+	}
 	sortOrder := model.SortByDate
 	if p.Sort == string(model.SortByTopo) {
 		sortOrder = model.SortByTopo
 	}
 	svc, _, _ := s.snapshotState()
 	commits, err := svc.History.ListCommits(ctx, p.RepoPath, history.CommitQuery{
-		Skip:        p.Skip,
+		Skip:        skip,
 		Limit:       limit + 1,
 		Ref:         p.Ref,
 		AllBranches: p.Ref == "",
@@ -1604,6 +1625,11 @@ func (s *serveServer) handleGitFlowFinish(ctx context.Context, raw json.RawMessa
 		DeleteBranch bool   `json:"deleteBranch"`
 		NoTag        bool   `json:"noTag"`
 		TagMessage   string `json:"tagMessage"`
+		Options      *struct {
+			DeleteBranch bool   `json:"DeleteBranch"`
+			NoTag        bool   `json:"NoTag"`
+			TagMessage   string `json:"TagMessage"`
+		} `json:"options"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -1611,12 +1637,20 @@ func (s *serveServer) handleGitFlowFinish(ctx context.Context, raw json.RawMessa
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Kind) == "" || strings.TrimSpace(p.Name) == "" {
 		return nil, invalidParams("repoPath, kind, and name are required")
 	}
-	svc, _, _ := s.snapshotState()
-	res, err := svc.GitFlow.Finish(ctx, p.RepoPath, model.GitFlowKind(p.Kind), p.Name, gitflow.FinishOptions{
+	opts := gitflow.FinishOptions{
 		DeleteBranch: p.DeleteBranch,
 		NoTag:        p.NoTag,
 		TagMessage:   p.TagMessage,
-	})
+	}
+	if p.Options != nil {
+		opts.DeleteBranch = opts.DeleteBranch || p.Options.DeleteBranch
+		opts.NoTag = opts.NoTag || p.Options.NoTag
+		if opts.TagMessage == "" {
+			opts.TagMessage = p.Options.TagMessage
+		}
+	}
+	svc, _, _ := s.snapshotState()
+	res, err := svc.GitFlow.Finish(ctx, p.RepoPath, model.GitFlowKind(p.Kind), p.Name, opts)
 	return branchOpResponse(res, err)
 }
 
@@ -1764,6 +1798,30 @@ func (s *serveServer) handleLFSLocks(ctx context.Context, raw json.RawMessage) (
 		return nil, err
 	}
 	return map[string]any{"locks": nonNilSlice(locks)}, nil
+}
+
+func (s *serveServer) handleLFSLock(ctx context.Context, raw json.RawMessage, lock bool) (any, error) {
+	p, err := decodeParams[struct {
+		RepoPath string `json:"repoPath"`
+		Path     string `json:"path"`
+		Force    bool   `json:"force"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Path) == "" {
+		return nil, invalidParams("repoPath and path are required")
+	}
+	svc, _, _ := s.snapshotState()
+	if lock {
+		err = svc.LFS.Lock(ctx, p.RepoPath, p.Path)
+	} else {
+		err = svc.LFS.Unlock(ctx, p.RepoPath, p.Path, p.Force)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true}, nil
 }
 
 func (s *serveServer) handleLFSPull(ctx context.Context, raw json.RawMessage) (any, error) {

@@ -69,25 +69,43 @@ export function ImageLens({ repoPath, target, image }: ImageLensProps) {
     pixelAbortRef.current = ctrl;
     setPixelData((prev) => ({ ...prev, loading: true, error: undefined }));
     try {
-      const res = await rpc<ImageDiff>(
+      const kind = target.stashRef
+        ? 'stash'
+        : target.refA && target.refB
+          ? 'range'
+          : target.commitHash
+            ? 'commit'
+            : 'working';
+      const res = await rpc<
+        ImageDiff & {
+          diffPngUri?: string;
+          diffPngPath?: string;
+          changedPercent?: number;
+          changedPixels?: number;
+          totalPixels?: number;
+          error?: string;
+        }
+      >(
         'diff.computePixel',
         {
           repoPath,
-          filePath: target.filePath,
+          path: target.filePath,
+          kind,
           staged: target.staged,
           commitHash: target.commitHash,
           refA: target.refA,
           refB: target.refB,
+          stashRef: target.stashRef,
         },
         ctrl.signal,
       );
       setPixelData({
-        diffUri: res.DiffPNGUri,
-        changedPercent: res.ChangedPercent,
-        changedPixels: res.ChangedPixels,
-        totalPixels: res.TotalPixels,
+        diffUri: res.diffPngUri ?? res.DiffPNGUri,
+        changedPercent: res.changedPercent ?? res.ChangedPercent,
+        changedPixels: res.changedPixels ?? res.ChangedPixels,
+        totalPixels: res.totalPixels ?? res.TotalPixels,
         loading: false,
-        error: res.Error,
+        error: res.error ?? res.Error,
       });
     } catch (err) {
       if (isAbortError(err)) return;

@@ -255,7 +255,12 @@ export function registerGitFlowCommands(
         });
       }
 
-      const res = await sidecar.request<BranchOpResult>('gitflow.start', startParams);
+      const rawRes = await sidecar.request<BranchOpResult | { result?: BranchOpResult }>(
+        'gitflow.start',
+        startParams,
+      );
+      const res =
+        rawRes && 'result' in rawRes && rawRes.result ? rawRes.result : (rawRes as BranchOpResult);
       await hooks.onRepoMutated(target.worktreePath);
       void vscode.window.showInformationMessage(
         `Started ${res?.Target || `${prefix}${shortName}`} from ${base}.`,
@@ -274,7 +279,14 @@ export function registerGitFlowCommands(
               message: `grove: autostash before ${prefix}${shortName}`,
               includeUntracked: true,
             });
-            const res = await sidecar.request<BranchOpResult>('gitflow.start', startParams);
+            const rawRes = await sidecar.request<BranchOpResult | { result?: BranchOpResult }>(
+              'gitflow.start',
+              startParams,
+            );
+            const res =
+              rawRes && 'result' in rawRes && rawRes.result
+                ? rawRes.result
+                : (rawRes as BranchOpResult);
             await hooks.onRepoMutated(target.worktreePath);
             void vscode.window.showInformationMessage(
               `Stashed changes and started ${res?.Target || `${prefix}${shortName}`}.`,
@@ -399,12 +411,19 @@ export function registerGitFlowCommands(
     }
 
     try {
-      const res = await sidecar.request<BranchOpResult>('gitflow.finish', {
-        repoPath: target.worktreePath,
-        kind: match.kind,
-        name: match.shortName,
-        options: finishOpts,
-      });
+      const rawRes = await sidecar.request<BranchOpResult | { result?: BranchOpResult }>(
+        'gitflow.finish',
+        {
+          repoPath: target.worktreePath,
+          kind: match.kind,
+          name: match.shortName,
+          deleteBranch: finishOpts.DeleteBranch,
+          noTag: finishOpts.NoTag,
+          tagMessage: finishOpts.TagMessage,
+        },
+      );
+      const res =
+        rawRes && 'result' in rawRes && rawRes.result ? rawRes.result : (rawRes as BranchOpResult);
       await hooks.onRepoMutated(target.worktreePath);
       if (res?.HasConflicts) {
         const action = await vscode.window.showWarningMessage(

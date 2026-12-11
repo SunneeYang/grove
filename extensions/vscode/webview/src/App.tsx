@@ -157,11 +157,10 @@ export function App() {
         });
       });
 
-    rpc<TagInfo[]>('repo.loadTags', { repoPath }, ctrl.signal)
-      .then((loadedTags) => {
-        if (Array.isArray(loadedTags)) {
-          patchWorkbenchState({ tags: loadedTags });
-        }
+    rpc<TagInfo[] | { tags?: TagInfo[] }>('repo.loadTags', { repoPath }, ctrl.signal)
+      .then((res) => {
+        const loadedTags = Array.isArray(res) ? res : (res?.tags ?? []);
+        patchWorkbenchState({ tags: loadedTags });
       })
       .catch(() => {
         // Tags load on background lane; failures are non-fatal.
@@ -178,24 +177,36 @@ export function App() {
     const ctrl = new AbortController();
     diffAbortRef.current = ctrl;
 
+    const kind = selectedTarget.stashRef
+      ? 'stash'
+      : selectedTarget.refA && selectedTarget.refB
+        ? 'range'
+        : selectedTarget.commitHash
+          ? 'commit'
+          : 'working';
+
     patchWorkbenchState({ diffLoading: true, diffError: null });
-    rpc<FileDiff>(
+    rpc<FileDiff | { diff?: FileDiff }>(
       'diff.getFile',
       {
         repoPath,
-        filePath: selectedTarget.filePath,
+        path: selectedTarget.filePath,
+        kind,
         staged: selectedTarget.staged,
         commitHash: selectedTarget.commitHash,
         refA: selectedTarget.refA,
         refB: selectedTarget.refB,
+        stashRef: selectedTarget.stashRef,
         ignoreWhitespace: diffOptions.ignoreWhitespace,
         contextLines: diffOptions.fullFile ? 999999 : diffOptions.contextLines,
-        tableFormat: tableOpts.tableFormat,
-        tableKeyColumn: tableOpts.tableKeyColumn,
+        highlight: true,
+        format: tableOpts.tableFormat,
+        keys: tableOpts.tableKeyColumn ? [tableOpts.tableKeyColumn] : undefined,
       },
       ctrl.signal,
     )
-      .then((fileDiff) => {
+      .then((res) => {
+        const fileDiff = res && 'diff' in res && res.diff ? res.diff : (res as FileDiff);
         patchWorkbenchState({ diff: fileDiff, diffLoading: false });
       })
       .catch((err) => {
