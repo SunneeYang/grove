@@ -278,8 +278,23 @@ func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
 				cur := m.rows[selected]
 				col := x - inner.x
 				foldCol := 2
-				if m.hasRemoteHosts() && !cur.isHost() {
+				if m.hasRemoteHosts() && m.hostScope == "" && !cur.isHost() {
 					foldCol = 3
+				}
+				if cur.isPinnedHeader() {
+					return nil
+				}
+				if cur.isHiddenHeader() {
+					if col == 2 || m.doubleClick(viewportRepos, selected) {
+						return m.workspaceKey(" ")
+					}
+					return nil
+				}
+				if cur.isHiddenItem() {
+					if m.doubleClick(viewportRepos, selected) {
+						return m.workspaceKey("enter")
+					}
+					return nil
 				}
 				if cur.isHost() {
 					if col == 2 || m.doubleClick(viewportRepos, selected) {
@@ -293,10 +308,10 @@ func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
 					}
 					return nil
 				}
-				if cur.repo == nil && col == foldCol {
+				if cur.isGroup() && col == foldCol {
 					return m.workspaceKey(" ")
 				}
-				if cur.repo != nil && cur.tree == nil && len(cur.repo.Worktrees) > 0 && col == foldCol {
+				if cur.repo != nil && cur.tree == nil && !cur.pinned && repoHasWorktrees(*cur.repo) && col == foldCol {
 					return m.workspaceKey(" ")
 				}
 				if m.doubleClick(viewportRepos, selected) {
@@ -693,6 +708,21 @@ func (m *app) mouseDialog(x, y, wheel int) tea.Cmd {
 	case "table-key":
 		if sheet := m.stage.tableSheet(); sheet != nil {
 			return m.mouseChoice(i, len(sheet.Columns)+2, false)
+		}
+	case "remote-host":
+		line := strings.TrimSpace(ansi.Strip(layout.lines[row]))
+		for j, field := range d.fields {
+			if strings.HasPrefix(line, field.label+" ") || line == field.label {
+				d.field = j
+				return nil
+			}
+		}
+		for j, dir := range d.remoteRoots {
+			if strings.Contains(line, dir) {
+				d.field = len(d.fields)
+				d.rootCursor = j
+				return nil
+			}
 		}
 	default:
 		line := strings.TrimSpace(ansi.Strip(layout.lines[row]))

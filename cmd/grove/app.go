@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	groveapp "grove/internal/app"
+	"grove/internal/app/remotepath"
 	"grove/internal/config"
 	"grove/internal/core/branch"
 	"grove/internal/core/eventbus"
@@ -37,22 +39,32 @@ const (
 )
 
 type repoRow struct {
-	hostID   string
-	hostRow  bool
-	hostInfo string
-	group    string
-	repo     *model.RepoSummary
-	tree     *model.WorktreeInfo
-	last     bool
+	hostID      string
+	hostRow     bool
+	hostInfo    string
+	pinnedHdr   bool
+	pinned      bool
+	hiddenHdr   bool
+	hiddenEntry *groveapp.HiddenEntry
+	count       int
+	group       string
+	repo        *model.RepoSummary
+	tree        *model.WorktreeInfo
+	last        bool
 }
 
 func (r repoRow) effectiveHostID() string {
 	return hostIDOrLocal(r.hostID)
 }
 
-func (r repoRow) isHost() bool       { return r.hostRow }
-func (r repoRow) isHostStatus() bool { return r.hostInfo != "" }
-func (r repoRow) isGroup() bool      { return !r.hostRow && r.hostInfo == "" && r.repo == nil && r.group != "" }
+func (r repoRow) isHost() bool         { return r.hostRow }
+func (r repoRow) isHostStatus() bool   { return r.hostInfo != "" }
+func (r repoRow) isPinnedHeader() bool { return r.pinnedHdr }
+func (r repoRow) isHiddenHeader() bool { return r.hiddenHdr }
+func (r repoRow) isHiddenItem() bool   { return r.hiddenEntry != nil }
+func (r repoRow) isGroup() bool {
+	return !r.hostRow && r.hostInfo == "" && !r.pinnedHdr && !r.hiddenHdr && r.hiddenEntry == nil && r.repo == nil && r.group != ""
+}
 
 func (r repoRow) repoPath() string {
 	if r.repo == nil {
@@ -72,9 +84,22 @@ func (r repoRow) target() string {
 }
 
 func (r repoRow) matches(other repoRow) bool {
+	if r.pinnedHdr != other.pinnedHdr || r.pinned != other.pinned || r.hiddenHdr != other.hiddenHdr {
+		return false
+	}
+	if (r.hiddenEntry == nil) != (other.hiddenEntry == nil) {
+		return false
+	}
+	if r.hiddenEntry != nil {
+		return *r.hiddenEntry == *other.hiddenEntry
+	}
 	return r.effectiveHostID() == other.effectiveHostID() && r.hostRow == other.hostRow && r.hostInfo == other.hostInfo &&
 		r.group == other.group && r.repoPath() == other.repoPath() && r.target() == other.target() &&
 		(r.tree == nil) == (other.tree == nil)
+}
+
+func repoHasWorktrees(repo model.RepoSummary) bool {
+	return repo.WorktreeCount > 1 || len(repo.Worktrees) > 1
 }
 
 type repoData struct {
@@ -112,6 +137,8 @@ type app struct {
 	expanded, folded     map[string]bool
 	health               map[string]model.HealthStatus
 	dirtyOnly, multiOnly bool
+	hostScope            string
+	hiddenDrawerOpen     bool
 
 	active       repoRow
 	data         repoData
@@ -238,11 +265,17 @@ type fetchEventMsg struct {
 	stream   <-chan model.Event
 	progress model.BatchProgress
 }
-type fetchDoneMsg struct {
+type batchHostTarget struct {
 	hostID string
-	repos  []model.RepoSummary
-	result model.BatchResult
-	err    error
+	paths  []string
+}
+
+type fetchDoneMsg struct {
+	hostID    string
+	repos     []model.RepoSummary
+	hostRepos map[string][]model.RepoSummary
+	result    model.BatchResult
+	err       error
 }
 
 func newApp(ctx context.Context, cfg *config.Config, svc *groveapp.Services, bus *eventbus.Bus, group string) *app {
@@ -457,21 +490,34 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case fetchDoneMsg:
 		m.busy, m.fetchStream = "", nil
-		hid := hostIDOrLocal(msg.hostID)
-		for _, repo := range msg.repos {
-			m.repoCache.InvalidateRepo(repoStateKey(hid, repo.Path))
-		}
-		for _, item := range msg.result.Items {
-			if !item.Skipped && item.Error == "" && item.RepoPath != "" {
-				m.repoCache.InvalidateRepo(repoStateKey(hid, item.RepoPath))
+		if len(msg.hostRepos) > 0 {
+			for hid, repos := range msg.hostRepos {
+				hid = hostIDOrLocal(hid)
+				for _, repo := range repos {
+					m.repoCache.InvalidateRepo(repoStateKey(hid, repo.Path))
+				}
+				m.mergeBatchReposForHost(hid, repos)
 				if hid == groveapp.LocalHostID {
-					m.suppressWatcher(item.RepoPath)
+					m.watchRepos()
 				}
 			}
-		}
-		m.mergeBatchReposForHost(hid, msg.repos)
-		if hid == groveapp.LocalHostID {
-			m.watchRepos()
+		} else {
+			hid := hostIDOrLocal(msg.hostID)
+			for _, repo := range msg.repos {
+				m.repoCache.InvalidateRepo(repoStateKey(hid, repo.Path))
+			}
+			for _, item := range msg.result.Items {
+				if !item.Skipped && item.Error == "" && item.RepoPath != "" {
+					m.repoCache.InvalidateRepo(repoStateKey(hid, item.RepoPath))
+					if hid == groveapp.LocalHostID {
+						m.suppressWatcher(item.RepoPath)
+					}
+				}
+			}
+			m.mergeBatchReposForHost(hid, msg.repos)
+			if hid == groveapp.LocalHostID {
+				m.watchRepos()
+			}
 		}
 		m.finishBatch(msg)
 		cmd = m.loadRepo()
@@ -864,7 +910,7 @@ func (m *app) syncActive() {
 		return
 	}
 	hid := old.effectiveHostID()
-	repos := m.hostReposSlice(hid)
+	repos := m.visibleHostRepos(hid)
 	for i := range repos {
 		r := &repos[i]
 		if r.Path != old.repo.Path {
@@ -1047,6 +1093,71 @@ func (m *app) loadRepo() tea.Cmd {
 
 func (m *app) batch(paths []string, pull bool) tea.Cmd {
 	return m.batchForHost(m.activeHostID(), paths, pull)
+}
+
+func (m *app) batchTargets(targets []batchHostTarget, pull bool) tea.Cmd {
+	if len(targets) == 0 {
+		m.setNotice("No matching repositories.", nil)
+		return nil
+	}
+	if len(targets) == 1 {
+		return m.batchForHost(targets[0].hostID, targets[0].paths, pull)
+	}
+	type resolvedTarget struct {
+		hostID string
+		ws     groveapp.WorkspaceService
+		paths  []string
+	}
+	var resolved []resolvedTarget
+	for _, t := range targets {
+		hid := hostIDOrLocal(t.hostID)
+		svc := m.servicesForHost(hid)
+		if svc == nil || svc.Workspace == nil || len(t.paths) == 0 {
+			continue
+		}
+		resolved = append(resolved, resolvedTarget{hostID: hid, ws: svc.Workspace, paths: slices.Clone(t.paths)})
+	}
+	if len(resolved) == 0 {
+		m.setNotice("No online repositories to sync.", nil)
+		return nil
+	}
+	if len(resolved) == 1 {
+		return m.batchForHost(resolved[0].hostID, resolved[0].paths, pull)
+	}
+	ctx := m.ctx
+	m.busy = "Fetching repositories…"
+	if pull {
+		m.busy = "Pulling repositories…"
+	}
+	return func() tea.Msg {
+		op := "fetch"
+		if pull {
+			op = "pull"
+		}
+		agg := model.BatchResult{Operation: op}
+		hostRepos := make(map[string][]model.RepoSummary, len(resolved))
+		var errs []error
+		for _, rt := range resolved {
+			var (
+				res model.BatchResult
+				err error
+			)
+			if pull {
+				res, err = rt.ws.BatchPullFF(ctx, rt.paths)
+			} else {
+				res, err = rt.ws.BatchFetch(ctx, rt.paths)
+			}
+			agg.Succeeded += res.Succeeded
+			agg.Skipped += res.Skipped
+			agg.Failed += res.Failed
+			agg.Items = append(agg.Items, res.Items...)
+			if err != nil {
+				errs = append(errs, err)
+			}
+			hostRepos[rt.hostID] = rt.ws.GetCached()
+		}
+		return fetchDoneMsg{hostID: resolved[0].hostID, hostRepos: hostRepos, result: agg, err: errors.Join(errs...)}
+	}
 }
 
 func (m *app) batchForHost(hostID string, paths []string, pull bool) tea.Cmd {
@@ -1342,102 +1453,644 @@ func (m *app) applySearch(query string) tea.Cmd {
 
 func (m *app) groupOptions() []string {
 	groups := slices.Clone(m.groups)
-	collect := func(repos []model.RepoSummary) {
-		for _, repo := range repos {
+	collect := func(hid string) {
+		for _, repo := range m.visibleHostRepos(hid) {
 			if repo.Group != "" && !slices.Contains(groups, repo.Group) {
 				groups = append(groups, repo.Group)
 			}
 		}
 	}
-	collect(m.repos)
+	if !m.hasRemoteHosts() {
+		collect(groveapp.LocalHostID)
+		return groups
+	}
+	if m.hostScope != "" {
+		collect(m.hostScope)
+		return groups
+	}
+	collect(groveapp.LocalHostID)
 	for _, snap := range m.allHostSnapshots() {
 		if !snap.IsLocal {
-			collect(snap.Repos)
+			collect(snap.Meta.ID)
 		}
 	}
 	return groups
 }
 
-func (m *app) rebuildRows() {
-	previous := m.current()
-	var rows []repoRow
+func (m *app) visibleHostRepos(hostID string) []model.RepoSummary {
+	hid := hostIDOrLocal(hostID)
+	return groveapp.FilterVisibleRepos(hid, m.hostReposSlice(hid), m.cfg)
+}
+
+func (m *app) repoSortMode() string {
+	if m.cfg != nil && m.cfg.UI.RepoSort == config.RepoSortActive {
+		return config.RepoSortActive
+	}
+	return config.RepoSortGroup
+}
+
+func (m *app) repoOpsForHost(hostID string) map[string]model.RepoOperationKind {
+	hid := hostIDOrLocal(hostID)
+	if hid == groveapp.LocalHostID && len(m.localOps) > 0 {
+		return m.localOps
+	}
+	if snap, ok := m.hostSnapshot(hid); ok && len(snap.RepoOperations) > 0 {
+		return snap.RepoOperations
+	}
+	return nil
+}
+
+func (m *app) scopeHostIDs() []string {
 	if !m.hasRemoteHosts() {
-		var lastGroup string
-		for i := range m.repos {
-			repo := &m.repos[i]
-			if !m.matchesFilters(*repo) {
+		return nil
+	}
+	ids := []string{""}
+	seen := map[string]bool{}
+	for _, snap := range m.allHostSnapshots() {
+		hid := hostIDOrLocal(snap.Meta.ID)
+		if !seen[hid] {
+			seen[hid] = true
+			ids = append(ids, hid)
+		}
+	}
+	if m.cfg != nil {
+		for _, hc := range m.cfg.Hosts {
+			hid := strings.TrimSpace(hc.ID)
+			if hid != "" && hid != groveapp.LocalHostID && !seen[hid] {
+				seen[hid] = true
+				ids = append(ids, hid)
+			}
+		}
+	}
+	return ids
+}
+
+func (m *app) setHostScope(hostID string) {
+	if !m.hasRemoteHosts() {
+		m.hostScope = ""
+		return
+	}
+	hostID = strings.TrimSpace(hostID)
+	if hostID != "" && !slices.Contains(m.scopeHostIDs(), hostID) {
+		return
+	}
+	if m.hostScope == hostID {
+		return
+	}
+	m.hostScope = hostID
+	m.rebuildRows()
+	if hostID == "" {
+		m.setNotice("Host scope: All Hosts", nil)
+	} else {
+		m.setNotice("Host scope: "+m.hostDisplayName(hostID), nil)
+	}
+}
+
+func (m *app) cycleHostScope() {
+	ids := m.scopeHostIDs()
+	if len(ids) <= 2 {
+		return
+	}
+	idx := slices.Index(ids, m.hostScope)
+	next := ids[(idx+1)%len(ids)]
+	m.setHostScope(next)
+}
+
+func (m *app) hiddenEntriesForScope() []groveapp.HiddenEntry {
+	if m.cfg == nil {
+		return nil
+	}
+	if m.hasRemoteHosts() && m.hostScope != "" {
+		return groveapp.HiddenEntriesForHost(m.hostScope, m.cfg)
+	}
+	entries := groveapp.HiddenEntriesForHost(groveapp.LocalHostID, m.cfg)
+	if m.hasRemoteHosts() {
+		for _, hc := range m.cfg.Hosts {
+			if hc.ID == "" || hc.ID == groveapp.LocalHostID {
 				continue
 			}
-			if len(rows) == 0 || lastGroup != repo.Group {
-				lastGroup = repo.Group
-				rows = append(rows, repoRow{hostID: groveapp.LocalHostID, group: repo.Group})
+			entries = append(entries, groveapp.HiddenEntriesForHost(hc.ID, m.cfg)...)
+		}
+	}
+	return entries
+}
+
+func (m *app) hydrateCollapseState() {
+	if m.cfg == nil {
+		return
+	}
+	if m.hostFolded == nil {
+		m.hostFolded = make(map[string]bool)
+	}
+	if m.folded == nil {
+		m.folded = make(map[string]bool)
+	}
+	clear(m.hostFolded)
+	clear(m.folded)
+	for _, hid := range m.cfg.Groups.CollapsedHosts {
+		if hid = strings.TrimSpace(hid); hid != "" {
+			m.hostFolded[hid] = true
+		}
+	}
+	for _, g := range m.cfg.Groups.CollapsedGroups {
+		if g = strings.TrimSpace(g); g != "" {
+			m.folded[groupFoldKey(groveapp.LocalHostID, g)] = true
+		}
+	}
+	for _, hc := range m.cfg.Hosts {
+		if hc.ID == "" || hc.ID == groveapp.LocalHostID {
+			continue
+		}
+		for _, g := range hc.CollapsedGroups {
+			if g = strings.TrimSpace(g); g != "" {
+				m.folded[groupFoldKey(hc.ID, g)] = true
 			}
-			if m.folded[repo.Group] {
+		}
+	}
+}
+
+func (m *app) persistSidebarConfig(next config.Config) error {
+	if err := next.Validate(); err != nil {
+		m.configError(err)
+		return err
+	}
+	if m.configPath != "" {
+		if m.configSaver == nil {
+			m.configSaver = groveapp.NewConfigSaver()
+		}
+		rev := m.configSaver.NextRevision()
+		m.configRev = rev
+		if err := m.configSaver.Save(rev, m.configPath, &next); err != nil {
+			m.configError(err)
+			return err
+		}
+	}
+	m.cfg = &next
+	return nil
+}
+
+func (m *app) persistCollapseState() {
+	if m.cfg == nil {
+		return
+	}
+	next := m.cfg.Clone()
+	var collapsedHosts []string
+	for hid, folded := range m.hostFolded {
+		if folded && strings.TrimSpace(hid) != "" {
+			collapsedHosts = append(collapsedHosts, strings.TrimSpace(hid))
+		}
+	}
+	slices.Sort(collapsedHosts)
+	next.Groups.CollapsedHosts = collapsedHosts
+
+	var localGroups []string
+	remoteGroups := make(map[string][]string)
+	for key, folded := range m.folded {
+		if !folded {
+			continue
+		}
+		if hid, grp, ok := strings.Cut(key, "\x00"); ok {
+			if grp = strings.TrimSpace(grp); grp != "" {
+				remoteGroups[hid] = append(remoteGroups[hid], grp)
+			}
+		} else if grp = strings.TrimSpace(key); grp != "" {
+			localGroups = append(localGroups, grp)
+		}
+	}
+	slices.Sort(localGroups)
+	next.Groups.CollapsedGroups = localGroups
+	for i := range next.Hosts {
+		groups := remoteGroups[next.Hosts[i].ID]
+		slices.Sort(groups)
+		next.Hosts[i].CollapsedGroups = groups
+	}
+	_ = m.persistSidebarConfig(next)
+}
+
+func (m *app) toggleRepoSort() {
+	if m.cfg == nil {
+		return
+	}
+	next := m.cfg.Clone()
+	if m.repoSortMode() == config.RepoSortActive {
+		next.UI.RepoSort = config.RepoSortGroup
+	} else {
+		next.UI.RepoSort = config.RepoSortActive
+	}
+	if err := m.persistSidebarConfig(next); err != nil {
+		return
+	}
+	m.rebuildRows()
+	if next.UI.RepoSort == config.RepoSortActive {
+		m.setNotice("Sort: Active first", nil)
+	} else {
+		m.setNotice("Sort: By group", nil)
+	}
+}
+
+func (m *app) togglePinRow(row repoRow) {
+	if row.repo == nil || m.cfg == nil {
+		return
+	}
+	hid := row.effectiveHostID()
+	repoPath := strings.TrimSpace(row.repoPath())
+	if repoPath == "" {
+		return
+	}
+	next := m.cfg.Clone()
+	var list *[]string
+	if hid == groveapp.LocalHostID {
+		list = &next.Groups.PinnedRepos
+	} else {
+		idx := slices.IndexFunc(next.Hosts, func(h config.HostConfig) bool { return h.ID == hid })
+		if idx < 0 {
+			return
+		}
+		list = &next.Hosts[idx].PinnedRepos
+	}
+	before := len(*list)
+	*list = slices.DeleteFunc(*list, func(v string) bool {
+		return strings.TrimSpace(v) == repoPath ||
+			groveapp.RepoPinned(groveapp.LocalHostID, repoPath, &config.Config{Groups: config.GroupsConfig{PinnedRepos: []string{v}}})
+	})
+	pinned := false
+	if len(*list) == before {
+		*list = append(*list, repoPath)
+		pinned = true
+	}
+	if err := m.persistSidebarConfig(next); err != nil {
+		return
+	}
+	if m.remoteMgr != nil {
+		m.remoteMgr.SyncConfig(m.cfg)
+	}
+	m.rebuildRows()
+	if pinned {
+		m.setNotice("Pinned "+row.repo.Name, nil)
+	} else {
+		m.setNotice("Unpinned "+row.repo.Name, nil)
+	}
+}
+
+func hostVisibilityList(cfg *config.Config, hostID string, isDir bool) (*[]string, bool) {
+	if cfg == nil {
+		return nil, false
+	}
+	if hostID == groveapp.LocalHostID {
+		if isDir {
+			return &cfg.Groups.HiddenDirs, true
+		}
+		return &cfg.Groups.HiddenRepos, true
+	}
+	idx := slices.IndexFunc(cfg.Hosts, func(h config.HostConfig) bool { return h.ID == hostID })
+	if idx < 0 {
+		return nil, false
+	}
+	if isDir {
+		return &cfg.Hosts[idx].HiddenDirs, true
+	}
+	return &cfg.Hosts[idx].HiddenRepos, true
+}
+
+func (m *app) hideRow(row repoRow) {
+	if m.cfg == nil {
+		return
+	}
+	hid := row.effectiveHostID()
+	var (
+		value string
+		label string
+		isDir bool
+	)
+	switch {
+	case row.repo != nil:
+		value = strings.TrimSpace(row.repoPath())
+		label = defaultText(row.repo.Name, remotepath.Base(value))
+	case row.isGroup():
+		value = strings.TrimSpace(row.group)
+		label = value
+		isDir = true
+	default:
+		return
+	}
+	if value == "" {
+		return
+	}
+	prevCfg := m.cfg.Clone()
+	next := m.cfg.Clone()
+	list, ok := hostVisibilityList(&next, hid, isDir)
+	if !ok {
+		return
+	}
+	for _, existing := range *list {
+		if strings.TrimSpace(existing) == value {
+			return
+		}
+	}
+	*list = append(*list, value)
+	if err := m.persistSidebarConfig(next); err != nil {
+		return
+	}
+	if hid == groveapp.LocalHostID {
+		m.rebuildLocalWorkspaceForVisibility(&prevCfg, m.cfg)
+		m.repos = groveapp.FilterVisibleRepos(groveapp.LocalHostID, m.repos, m.cfg)
+		m.setHostRepos(groveapp.LocalHostID, m.repos)
+		m.watchRepos()
+	}
+	if m.remoteMgr != nil {
+		m.remoteMgr.SyncConfig(m.cfg)
+	}
+	m.syncActive()
+	m.rebuildRows()
+	m.setNotice("Hidden "+label, nil)
+}
+
+func (m *app) unhideEntry(entry groveapp.HiddenEntry) tea.Cmd {
+	if m.cfg == nil {
+		return nil
+	}
+	hid := hostIDOrLocal(entry.HostID)
+	val := strings.TrimSpace(entry.Value)
+	if val == "" {
+		return nil
+	}
+	prevCfg := m.cfg.Clone()
+	next := m.cfg.Clone()
+	list, ok := hostVisibilityList(&next, hid, entry.IsDir)
+	if !ok {
+		return nil
+	}
+	before := len(*list)
+	*list = slices.DeleteFunc(*list, func(v string) bool { return strings.TrimSpace(v) == val })
+	if len(*list) == before {
+		return nil
+	}
+	if err := m.persistSidebarConfig(next); err != nil {
+		return nil
+	}
+	var cmd tea.Cmd
+	if hid == groveapp.LocalHostID {
+		m.rebuildLocalWorkspaceForVisibility(&prevCfg, m.cfg)
+		cmd = m.refreshHost(groveapp.LocalHostID)
+	}
+	if m.remoteMgr != nil {
+		m.remoteMgr.SyncConfig(m.cfg)
+	}
+	if len(m.hiddenEntriesForScope()) == 0 {
+		m.hiddenDrawerOpen = false
+	}
+	m.rebuildRows()
+	m.setNotice("Unhid "+defaultText(strings.TrimSpace(entry.Label), val), nil)
+	return cmd
+}
+
+func (m *app) rebuildLocalWorkspaceForVisibility(prevCfg, nextCfg *config.Config) {
+	if m.svc == nil {
+		return
+	}
+	live := nextCfg.Clone()
+	if err := live.Normalize(); err != nil {
+		return
+	}
+	oldSvc := m.svc
+	nextSvc, changes := groveapp.RebuildServices(oldSvc, prevCfg, &live, m.bus)
+	if !changes.Workspace {
+		nextSvc.CloseReplaced(oldSvc)
+		return
+	}
+	if nextSvc.Workspace != nil {
+		nextSvc.Workspace.SetGroupOrder(live.Groups.Order)
+	}
+	m.svc = nextSvc
+	if m.remoteMgr != nil {
+		m.remoteMgr.SetLocalServices(nextSvc, &live)
+	}
+	oldSvc.CloseReplaced(nextSvc)
+}
+
+func (m *app) collapseAllWorkspaces() {
+	scope := ""
+	if m.hasRemoteHosts() {
+		scope = m.hostScope
+	}
+	collapseHost := func(hid string) {
+		if scope != "" && hid != scope {
+			return
+		}
+		for _, r := range m.visibleHostRepos(hid) {
+			if r.Group != "" {
+				m.folded[groupFoldKey(hid, r.Group)] = true
+			}
+		}
+	}
+	collapseHost(groveapp.LocalHostID)
+	if m.hasRemoteHosts() {
+		for _, snap := range m.allHostSnapshots() {
+			if !snap.IsLocal {
+				collapseHost(snap.Meta.ID)
+			}
+		}
+	}
+	for key := range m.expanded {
+		if scope == "" || repoKeyHostID(key) == scope {
+			delete(m.expanded, key)
+		}
+	}
+	m.persistCollapseState()
+	m.rebuildRows()
+}
+
+func (m *app) expandAllWorkspaces() {
+	scope := ""
+	if m.hasRemoteHosts() {
+		scope = m.hostScope
+	}
+	if scope == "" {
+		clear(m.hostFolded)
+		clear(m.folded)
+	} else {
+		delete(m.hostFolded, scope)
+		for key := range m.folded {
+			if groupFoldKeyHostID(key) == scope {
+				delete(m.folded, key)
+			}
+		}
+	}
+	m.persistCollapseState()
+	m.rebuildRows()
+}
+
+func repoKeyHostID(key string) string {
+	if hid, _, ok := strings.Cut(key, "\x00"); ok {
+		return hid
+	}
+	return groveapp.LocalHostID
+}
+
+func groupFoldKeyHostID(key string) string {
+	if hid, _, ok := strings.Cut(key, "\x00"); ok {
+		return hid
+	}
+	return groveapp.LocalHostID
+}
+
+func (m *app) buildMatchedHostRepos(hid string, meta groveapp.HostMeta) []model.RepoSummary {
+	visible := m.visibleHostRepos(hid)
+	if len(visible) == 0 {
+		return nil
+	}
+	var matched []model.RepoSummary
+	for _, repo := range visible {
+		if !m.matchesFiltersForHost(meta, repo) {
+			continue
+		}
+		if st := m.health[repoStateKey(hid, repo.Path)]; st != "" {
+			repo.HealthStatus = st
+		}
+		matched = append(matched, repo)
+	}
+	return matched
+}
+
+func (m *app) appendGroupSections(rows []repoRow, hid string, sections []groveapp.RepoGroupSection, omitSingleOther bool) []repoRow {
+	for si := range sections {
+		sec := &sections[si]
+		if !omitSingleOther {
+			rows = append(rows, repoRow{hostID: hid, group: sec.Name})
+			if m.folded[groupFoldKey(hid, sec.Name)] {
 				continue
 			}
-			rows = append(rows, repoRow{hostID: groveapp.LocalHostID, group: repo.Group, repo: repo})
-			if m.expanded[repo.Path] {
+		}
+		for ri := range sec.Repos {
+			repo := &sec.Repos[ri]
+			rows = append(rows, repoRow{hostID: hid, group: sec.Name, repo: repo})
+			if repoHasWorktrees(*repo) && m.expanded[repoStateKey(hid, repo.Path)] {
 				for j := range repo.Worktrees {
-					rows = append(rows, repoRow{hostID: groveapp.LocalHostID, group: repo.Group, repo: repo, tree: &repo.Worktrees[j], last: j == len(repo.Worktrees)-1})
+					rows = append(rows, repoRow{
+						hostID: hid, group: sec.Name, repo: repo,
+						tree: &repo.Worktrees[j], last: j == len(repo.Worktrees)-1,
+					})
 				}
 			}
 		}
+	}
+	return rows
+}
+
+func (m *app) rebuildRows() {
+	previous := m.current()
+	var rows []repoRow
+	multiHost := m.hasRemoteHosts()
+	sortActive := m.repoSortMode() == config.RepoSortActive
+	scope := ""
+	if multiHost {
+		scope = m.hostScope
+	}
+
+	// 1. Pinned section at top (scoped to active Host Scope, visibility, and filters).
+	type pinnedItem struct {
+		hostID string
+		repo   model.RepoSummary
+		rank   int
+	}
+	var pinned []pinnedItem
+	collectPinned := func(hid string, matched []model.RepoSummary) {
+		ops := m.repoOpsForHost(hid)
+		for _, r := range matched {
+			if groveapp.RepoPinned(hid, r.Path, m.cfg) {
+				pinned = append(pinned, pinnedItem{
+					hostID: hid,
+					repo:   r,
+					rank:   groveapp.RepoActivityRank(r, lookupOp(ops, hid, r.Path)),
+				})
+			}
+		}
+	}
+
+	if !multiHost {
+		localMatched := m.buildMatchedHostRepos(groveapp.LocalHostID, m.hostMeta(groveapp.LocalHostID))
+		collectPinned(groveapp.LocalHostID, localMatched)
+		if len(pinned) > 0 {
+			if sortActive && len(pinned) > 1 {
+				slices.SortStableFunc(pinned, func(a, b pinnedItem) int { return cmp.Compare(b.rank, a.rank) })
+			}
+			rows = append(rows, repoRow{pinnedHdr: true, count: len(pinned)})
+			for i := range pinned {
+				rows = append(rows, repoRow{hostID: pinned[i].hostID, group: pinned[i].repo.Group, repo: &pinned[i].repo, pinned: true})
+			}
+		}
+		sections := groveapp.BuildRepoGroupsWithSort(localMatched, groveapp.FilterAll, "", sortActive, m.repoOpsForHost(groveapp.LocalHostID), groveapp.LocalHostID)
+		rows = m.appendGroupSections(rows, groveapp.LocalHostID, sections, false)
 	} else {
+		snaps := m.allHostSnapshots()
+		matchedByHost := make([][]model.RepoSummary, len(snaps))
+		for i, snap := range snaps {
+			hid := hostIDOrLocal(snap.Meta.ID)
+			if scope != "" && hid != scope {
+				continue
+			}
+			matchedByHost[i] = m.buildMatchedHostRepos(hid, snap.Meta)
+			collectPinned(hid, matchedByHost[i])
+		}
+		if len(pinned) > 0 {
+			if sortActive && len(pinned) > 1 {
+				slices.SortStableFunc(pinned, func(a, b pinnedItem) int { return cmp.Compare(b.rank, a.rank) })
+			}
+			rows = append(rows, repoRow{pinnedHdr: true, count: len(pinned)})
+			for i := range pinned {
+				rows = append(rows, repoRow{hostID: pinned[i].hostID, group: pinned[i].repo.Group, repo: &pinned[i].repo, pinned: true})
+			}
+		}
+
 		filtered := m.group != "" || m.dirtyOnly || m.multiOnly || m.queries[0] != ""
-		for _, snap := range m.allHostSnapshots() {
-			hid := snap.Meta.ID
-			repos := m.hostReposSlice(hid)
-			var matched []int
-			onlyOther := true
-			for i := range repos {
-				if m.matchesFiltersForHost(snap.Meta, repos[i]) {
-					matched = append(matched, i)
-					if repos[i].Group != "" && repos[i].Group != "other" {
-						onlyOther = false
-					}
+		for i, snap := range snaps {
+			hid := hostIDOrLocal(snap.Meta.ID)
+			if scope != "" && hid != scope {
+				continue
+			}
+			matched := matchedByHost[i]
+			if scope == "" {
+				hostNameMatch := m.queries[0] != "" && (groveapp.FuzzyMatch(snap.Meta.Name, m.queries[0]) || groveapp.FuzzyMatch(hid, m.queries[0]))
+				if filtered && len(matched) == 0 && !hostNameMatch {
+					continue
 				}
-			}
-			hostNameMatch := m.queries[0] != "" && (groveapp.FuzzyMatch(snap.Meta.Name, m.queries[0]) || groveapp.FuzzyMatch(hid, m.queries[0]))
-			if filtered && len(matched) == 0 && !hostNameMatch {
-				continue
-			}
-			rows = append(rows, repoRow{hostID: hid, hostRow: true})
-			if m.hostFolded[hid] {
-				continue
+				rows = append(rows, repoRow{hostID: hid, hostRow: true})
+				if m.hostFolded[hid] {
+					continue
+				}
 			}
 			if snap.Status != groveapp.HostOnline {
 				if statusText := m.hostStatusText(snap); statusText != "" {
 					rows = append(rows, repoRow{hostID: hid, hostInfo: statusText})
 				}
 			}
-			var lastGroup string
-			firstInHost := true
-			for _, idx := range matched {
-				repo := &repos[idx]
-				if !onlyOther {
-					if firstInHost || lastGroup != repo.Group {
-						firstInHost = false
-						lastGroup = repo.Group
-						rows = append(rows, repoRow{hostID: hid, group: repo.Group})
-					}
-					if m.folded[groupFoldKey(hid, repo.Group)] {
-						continue
-					}
-				}
-				rows = append(rows, repoRow{hostID: hid, group: repo.Group, repo: repo})
-				if m.expanded[repoStateKey(hid, repo.Path)] {
-					for j := range repo.Worktrees {
-						rows = append(rows, repoRow{hostID: hid, group: repo.Group, repo: repo, tree: &repo.Worktrees[j], last: j == len(repo.Worktrees)-1})
-					}
-				}
-			}
+			sections := groveapp.BuildRepoGroupsWithSort(matched, groveapp.FilterAll, "", sortActive, m.repoOpsForHost(hid), hid)
+			omitSingleOther := len(sections) == 1 && (sections[0].Name == "" || strings.EqualFold(sections[0].Name, "other"))
+			rows = m.appendGroupSections(rows, hid, sections, omitSingleOther)
 		}
 	}
+
+	// 2. Collapsible Hidden (N) drawer at bottom (scoped to active Host Scope).
+	hiddenEntries := m.hiddenEntriesForScope()
+	if len(hiddenEntries) > 0 {
+		rows = append(rows, repoRow{hiddenHdr: true, count: len(hiddenEntries)})
+		if m.hiddenDrawerOpen {
+			for i := range hiddenEntries {
+				rows = append(rows, repoRow{hostID: hiddenEntries[i].HostID, hiddenEntry: &hiddenEntries[i]})
+			}
+		}
+	} else {
+		m.hiddenDrawerOpen = false
+	}
+
 	m.rows, m.selected = rows, 0
 	for _, match := range []func(repoRow) bool{
 		previous.matches,
 		func(r repoRow) bool {
-			return r.repo != nil && r.tree == nil && r.effectiveHostID() == previous.effectiveHostID() && r.repoPath() == previous.repoPath()
+			return previous.isHiddenItem() && r.isHiddenHeader()
+		},
+		func(r repoRow) bool {
+			return r.repo != nil && r.tree == nil && !r.pinned && r.effectiveHostID() == previous.effectiveHostID() && r.repoPath() == previous.repoPath()
 		},
 		func(r repoRow) bool { return r.repo != nil },
 	} {
@@ -1446,6 +2099,16 @@ func (m *app) rebuildRows() {
 			break
 		}
 	}
+}
+
+func lookupOp(ops map[string]model.RepoOperationKind, hostID, repoPath string) model.RepoOperationKind {
+	if len(ops) == 0 {
+		return model.OpNone
+	}
+	if op, ok := ops[groveapp.RepoKey{HostID: hostIDOrLocal(hostID), Path: repoPath}.String()]; ok {
+		return op
+	}
+	return ops[repoPath]
 }
 
 func (m *app) matchesFilters(repo model.RepoSummary) bool {
@@ -1504,31 +2167,67 @@ func (m *app) workspaceKey(k string) tea.Cmd {
 			return nil
 		}
 		switch {
+		case row.isPinnedHeader() || row.isHostStatus():
+			return nil
+		case row.isHiddenHeader():
+			m.hiddenDrawerOpen = !m.hiddenDrawerOpen
+		case row.isHiddenItem():
+			return m.unhideEntry(*row.hiddenEntry)
 		case row.isHost():
 			m.hostFolded[hid] = !m.hostFolded[hid]
-		case row.isHostStatus():
-			return nil
-		case row.repo == nil:
+			m.persistCollapseState()
+		case row.isGroup():
 			m.folded[groupFoldKey(hid, row.group)] = !m.folded[groupFoldKey(hid, row.group)]
-		default:
+			m.persistCollapseState()
+		case row.repo != nil && !row.pinned && repoHasWorktrees(*row.repo):
 			key := repoStateKey(hid, row.repoPath())
 			m.expanded[key] = !m.expanded[key]
+		default:
+			return nil
 		}
 		m.rebuildRows()
 	case "enter":
 		switch {
+		case row.isPinnedHeader():
+			return nil
+		case row.isHiddenHeader():
+			m.hiddenDrawerOpen = !m.hiddenDrawerOpen
+			m.rebuildRows()
+			return nil
+		case row.isHiddenItem():
+			return m.unhideEntry(*row.hiddenEntry)
 		case row.isHost():
 			m.hostFolded[hid] = !m.hostFolded[hid]
+			m.persistCollapseState()
 			m.rebuildRows()
 			return nil
 		case row.isHostStatus():
 			return m.reconnectHost(hid)
-		case row.repo == nil && row.group != "":
+		case row.isGroup():
 			m.folded[groupFoldKey(hid, row.group)] = !m.folded[groupFoldKey(hid, row.group)]
+			m.persistCollapseState()
 			m.rebuildRows()
 			return nil
 		}
 		return m.activate(row, true)
+	case "*":
+		target := row
+		if target.repo == nil {
+			target = m.active
+		}
+		m.togglePinRow(target)
+	case "s":
+		m.toggleRepoSort()
+	case "x":
+		if row.repo != nil || row.isGroup() {
+			m.hideRow(row)
+		}
+	case "-":
+		m.collapseAllWorkspaces()
+	case "+", "=":
+		m.expandAllWorkspaces()
+	case "@":
+		m.cycleHostScope()
 	case "r":
 		if row.isHost() || row.isHostStatus() {
 			return m.refreshHost(hid)
@@ -1553,6 +2252,9 @@ func (m *app) workspaceKey(k string) tea.Cmd {
 			if row.isHost() {
 				return m.fetchHost(hid)
 			}
+			if m.hasRemoteHosts() && m.hostScope != "" && row.repo == nil {
+				return m.fetchHost(m.hostScope)
+			}
 			if m.active.target() != "" {
 				return m.batch([]string{m.active.repoPath()}, false)
 			}
@@ -1568,18 +2270,45 @@ func (m *app) workspaceKey(k string) tea.Cmd {
 			return m.openWorktrees(row)
 		}
 	case "B":
-		batchHost := hid
-		if len(m.rows) == 0 {
-			batchHost = m.activeHostID()
-		}
-		meta := m.hostMeta(batchHost)
+		m.openBatchDialog()
+	}
+	return nil
+}
+
+func (m *app) openBatchDialog() {
+	var targets []batchHostTarget
+	var allPaths []string
+	collectHost := func(hid string) {
+		meta := m.hostMeta(hid)
 		var paths []string
-		for _, repo := range m.hostReposSlice(batchHost) {
+		for _, repo := range m.visibleHostRepos(hid) {
 			if m.matchesFiltersForHost(meta, repo) {
 				paths = append(paths, repo.Path)
 			}
 		}
-		m.dialog = &dialog{kind: "batch", hostID: batchHost, paths: paths}
+		if len(paths) > 0 {
+			targets = append(targets, batchHostTarget{hostID: hid, paths: paths})
+			allPaths = append(allPaths, paths...)
+		}
 	}
-	return nil
+	batchHost := groveapp.LocalHostID
+	switch {
+	case !m.hasRemoteHosts():
+		collectHost(groveapp.LocalHostID)
+	case m.hostScope != "":
+		batchHost = m.hostScope
+		collectHost(m.hostScope)
+	default:
+		for _, snap := range m.allHostSnapshots() {
+			if snap.IsLocal || snap.Status == groveapp.HostOnline {
+				collectHost(snap.Meta.ID)
+			}
+		}
+		if len(targets) == 1 {
+			batchHost = targets[0].hostID
+		} else {
+			batchHost = ""
+		}
+	}
+	m.dialog = &dialog{kind: "batch", hostID: batchHost, paths: allPaths, batchTargets: targets}
 }
