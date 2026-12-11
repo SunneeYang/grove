@@ -50,10 +50,14 @@ type dialog struct {
 	flowKind       model.GitFlowKind
 	flowName       string
 	settings       *settingsState
+	askPass        *askPassState
 	query          string
 }
 
-type inputField struct{ label, value string }
+type inputField struct {
+	label, value string
+	secret       bool
+}
 type dialogToggle struct {
 	label, key string
 	checked    bool
@@ -675,9 +679,9 @@ func (m *app) flowConfig(parent *dialog) {
 		cfg.HotfixPrefix = "hotfix/"
 	}
 	d := &dialog{kind: "fields", title: "Configure Git Flow", fields: []inputField{
-		{"Production branch", cfg.ProductionBranch}, {"Develop branch", cfg.DevelopBranch},
-		{"Feature prefix", cfg.FeaturePrefix}, {"Release prefix", cfg.ReleasePrefix},
-		{"Hotfix prefix", cfg.HotfixPrefix}, {"Tag prefix", cfg.TagPrefix},
+		{label: "Production branch", value: cfg.ProductionBranch}, {label: "Develop branch", value: cfg.DevelopBranch},
+		{label: "Feature prefix", value: cfg.FeaturePrefix}, {label: "Release prefix", value: cfg.ReleasePrefix},
+		{label: "Hotfix prefix", value: cfg.HotfixPrefix}, {label: "Tag prefix", value: cfg.TagPrefix},
 	}}
 	if parent.flow.Initialized {
 		d.parent = parent
@@ -958,6 +962,7 @@ func (m *app) worktreeKey(d *dialog, k string) tea.Cmd {
 }
 
 func (m *app) closeDialog(d *dialog) tea.Cmd {
+	clearDialogSecrets(d)
 	m.dialog = d.parent
 	if d.kind == "results" && d.parent != nil {
 		if d.parent.kind == "lfs" && !d.parent.locks {
@@ -976,6 +981,9 @@ func (m *app) closeDialog(d *dialog) tea.Cmd {
 
 func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 	d, k := m.dialog, key.String()
+	if d.kind == "askpass" {
+		return m.askPassKey(d, key)
+	}
 	if k == "esc" && m.busy == "" {
 		if m.cancelSettingsInput(d) {
 			return nil
@@ -1235,6 +1243,8 @@ func (m *app) dialogLayout(w, h int) modalLayout {
 		width = 64
 	case "flow", "fields", "finish-flow":
 		width = 60
+	case "askpass":
+		width = 62
 	case "open-in":
 		width = 52
 	case "palette":
@@ -1249,7 +1259,7 @@ func (m *app) dialogLayout(w, h int) modalLayout {
 		lines = append(lines, m.styles.HealthErr.Render("✕ "+terminalText(d.err.Error())))
 		active = len(lines) - 1
 	}
-	if m.busy != "" {
+	if m.busy != "" && d.kind != "askpass" {
 		hint = m.busy
 	}
 	chrome := 3
@@ -1338,6 +1348,8 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 	switch d.kind {
 	case "commit":
 		return m.commitContent(d, w)
+	case "askpass":
+		return m.askPassContent(d, w)
 	case "palette":
 		return m.paletteContent(d, w)
 	case "table-format", "table-key", "table-cell":
@@ -1451,6 +1463,9 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 			labelW := min(20, max(10, w/3))
 			inputW := max(1, w-labelW-1)
 			value := terminalText(f.value)
+			if f.secret {
+				value = strings.Repeat("•", utf8.RuneCountInString(f.value))
+			}
 			var display string
 			if d.field == i {
 				active = len(lines)

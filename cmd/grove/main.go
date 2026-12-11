@@ -17,10 +17,14 @@ import (
 	groveapp "grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/eventbus"
+	"grove/internal/core/gitexec"
 	"grove/internal/core/workspace"
 )
 
 func main() {
+	if handled, code := gitexec.RunAskPassHelper(os.Args[1:], os.Getenv, os.Stdout); handled {
+		os.Exit(code)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := run(ctx, os.Args[1:], os.Stdout)
 	stop()
@@ -64,6 +68,10 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	defer cancel()
 	m.output, m.configPath, m.systemDark = stdout, path, systemDark
 	prog := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithOutput(stdout), tea.WithMouseCellMotion())
+	if askPass, err := gitexec.NewAskPassServer(m.newAskPassHandler(ctx, prog.Send)); err == nil && askPass != nil {
+		m.svc.SetAskPass(askPass)
+		defer askPass.Close()
+	}
 	watcher, err := workspace.NewRepoWatcher(300*time.Millisecond, func(path string) {
 		prog.Send(watcherRepoMsg{path: path})
 	})

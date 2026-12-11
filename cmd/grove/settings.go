@@ -24,10 +24,11 @@ const (
 	settingsTools
 	settingsHealth
 	settingsShortcuts
+	settingsGitAuth
 )
 
-var settingsTabs = [...]string{"Appearance", "Workspace", "Tools & Diff", "Health", "Shortcuts"}
-var compactSettingsTabs = [...]string{"Appear", "Work", "Tools", "Health", "Keys"}
+var settingsTabs = [...]string{"Appearance", "Workspace", "Tools & Diff", "Health", "Shortcuts", "Git & Auth"}
+var compactSettingsTabs = [...]string{"Appear", "Work", "Tools", "Health", "Keys", "Git"}
 var appearanceModes = []string{"system", "light", "dark"}
 
 type settingsState struct {
@@ -45,6 +46,7 @@ type settingEdit struct {
 type settingField struct {
 	label, value string
 	set          func(string) error
+	action       func() tea.Cmd
 	choices      []string
 	apps         []string
 	app          bool
@@ -61,14 +63,20 @@ func settingsWidth(w int) int {
 
 func (m *app) openSettings(tab int) tea.Cmd {
 	m.dialog = &dialog{kind: "settings", settings: &settingsState{next: m.cfg.Clone(), tab: tab, rail: settingsWidth(m.width) >= 62}}
-	if tab == settingsTools {
+	if tab == settingsTools || tab == settingsGitAuth {
 		m.dialog.settings.rail = false
 	}
+	var cmds []tea.Cmd
 	if m.apps == nil && !m.appsBusy {
 		m.appsBusy = true
-		return func() tea.Msg { return installedAppsMsg{workspace.DiscoverInstalledApps()} }
+		cmds = append(cmds, func() tea.Msg { return installedAppsMsg{workspace.DiscoverInstalledApps()} })
 	}
-	return nil
+	if !m.gitAuth.loading {
+		if cmd := m.loadGitAuth(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
@@ -110,9 +118,16 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 		}
 	}
 	m.setNotice(message, nil)
-	if groveapp.WorkspaceConfigChanged(old, &next) || changes.Worktree || changes.Health || groupOrderChanged {
+	gitChanged := changes.Git || groveapp.GitConfigChanged(old, &next)
+	if gitChanged {
+		m.gitAuth.loaded = false
+	}
+	if groveapp.WorkspaceConfigChanged(old, &next) || changes.Worktree || changes.Health || groupOrderChanged || gitChanged {
 		m.busy = "Scanning repositories…"
 		m.stopLoads()
+		if gitChanged {
+			return tea.Batch(m.Init(), m.loadGitAuth())
+		}
 		return m.Init()
 	}
 	if changes.Diff || old.UI.IgnoreWhitespace != next.UI.IgnoreWhitespace {
@@ -282,6 +297,8 @@ func (m *app) settingsFields(state *settingsState) []settingField {
 			number("fsmonitor min files", &c.Health.FSMonitorMinFiles),
 			list("Cleanable ref prefixes", &c.Health.CleanableRefPrefixes),
 		}
+	case settingsGitAuth:
+		return m.gitAuthFields(m.dialog, state)
 	}
 	return nil
 }
@@ -334,8 +351,14 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 	switch k {
 	case "[":
 		setSettingsTab(s, s.tab-1)
+		if s.tab == settingsGitAuth && !m.gitAuth.loaded && !m.gitAuth.loading {
+			return m.loadGitAuth()
+		}
 	case "]":
 		setSettingsTab(s, s.tab+1)
+		if s.tab == settingsGitAuth && !m.gitAuth.loaded && !m.gitAuth.loading {
+			return m.loadGitAuth()
+		}
 	case "tab", "shift+tab":
 		if settingsWidth(m.width) < 62 {
 			step := 1
@@ -343,6 +366,9 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 				step = -1
 			}
 			setSettingsTab(s, s.tab+step)
+			if s.tab == settingsGitAuth && !m.gitAuth.loaded && !m.gitAuth.loading {
+				return m.loadGitAuth()
+			}
 		} else {
 			s.rail = !s.rail
 		}
@@ -350,6 +376,9 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 		if d.kind == "settings" {
 			s.next = m.cfg.Clone()
 			s.index, d.err = 0, nil
+			if s.tab == settingsGitAuth {
+				return m.loadGitAuth()
+			}
 		}
 	}
 	if d.kind == "onboarding" || s.tab == settingsWorkspace && !s.rail {
@@ -379,6 +408,9 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 	if s.rail && settingsWidth(m.width) >= 62 {
 		if tab, ok := listMove(k, s.tab, len(settingsTabs), 5); ok {
 			setSettingsTab(s, tab)
+			if s.tab == settingsGitAuth && !m.gitAuth.loaded && !m.gitAuth.loading {
+				return m.loadGitAuth()
+			}
 		} else if k == "enter" || k == "right" {
 			s.rail = false
 		}
@@ -407,7 +439,13 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 			return m.setAppearance(next)
 		}
 		d.err = field.set(next)
-	} else if k == "enter" && field.set != nil {
+	} else if k == "enter" {
+		if field.action != nil {
+			return field.action()
+		}
+		if field.set == nil {
+			return nil
+		}
 		if field.app {
 			options := append([]string{"Custom…", "Clear"}, field.apps...)
 			m.dialog = &dialog{kind: "settings-app", title: field.label, parent: d, paths: options,
@@ -604,6 +642,8 @@ func (m *app) settingsFieldRows(s *settingsState, w, h int) ([]string, int) {
 		for _, line := range wrapText(terminalText(strings.Join(protected, ", ")), w) {
 			lines = append(lines, styles.Muted.Render(line))
 		}
+	case settingsGitAuth:
+		lines = append(lines, m.gitAuthSummaryLines(w)...)
 	}
 	start := visibleStart(s.index, len(lines), h)
 	return lines[start:min(len(lines), start+h)], s.index - start

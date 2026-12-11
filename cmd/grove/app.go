@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -127,6 +128,12 @@ type app struct {
 	lastBatch    []model.BatchItemResult
 	apps         *workspace.InstalledApps
 	appsBusy     bool
+	askPassDone  chan struct{}
+	askPassOnce  sync.Once
+	askPassQueue []askPassPromptMsg
+	gitAuth      gitAuthState
+	gitAuthGen   int
+	sshDir       string
 	lastClick    clickState
 	viewports    [viewportCount]listViewport
 }
@@ -212,6 +219,7 @@ func newApp(ctx context.Context, cfg *config.Config, svc *groveapp.Services, bus
 		configSaver: groveapp.NewConfigSaver(),
 		watchCoord:  groveapp.NewWatcherCoordinator(nil, groveapp.WatcherEchoWindow),
 		toastTimer:  expireToast,
+		askPassDone: make(chan struct{}),
 	}
 	m.resetStage()
 	if len(cfg.Roots) == 0 {
@@ -252,6 +260,12 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case installedAppsMsg:
 		m.apps, m.appsBusy = &msg.apps, false
+	case askPassPromptMsg:
+		m.openAskPass(msg)
+	case gitAuthMsg:
+		m.applyGitAuth(msg)
+	case authActionMsg:
+		cmd = m.applyAuthAction(msg)
 	case watcherRepoMsg:
 		cmd = m.refreshWatchedRepo(msg.path)
 	case watcherRefreshMsg:
@@ -739,6 +753,7 @@ func (m *app) stopLoads() {
 }
 
 func (m *app) quit() tea.Cmd {
+	m.closeAskPass()
 	m.stopLoads()
 	m.invalidateWatchLoads()
 	if m.watchCoord != nil {
