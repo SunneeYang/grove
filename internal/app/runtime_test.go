@@ -1,6 +1,7 @@
 package app
 
 import (
+	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -280,4 +281,46 @@ func TestServicesNilSafety(t *testing.T) {
 		t.Fatalf("RebuildServices(nil...) returned (%v, %+v)", s, ch)
 	}
 	s.CloseReplaced(nil)
+}
+
+func TestServicesShareDiffService(t *testing.T) {
+	assertShared := func(t *testing.T, label string, s *Services) {
+		t.Helper()
+		want := reflect.ValueOf(s.Diff).Pointer()
+		if want == 0 {
+			t.Fatalf("%s: Diff service is nil", label)
+		}
+		histDiff := reflect.ValueOf(s.History).Elem().FieldByName("diffs").Pointer()
+		stashDiff := reflect.ValueOf(s.Stash).Elem().FieldByName("diffs").Pointer()
+		if histDiff != want || stashDiff != want {
+			t.Fatalf("%s: expected History (%#x) and Stash (%#x) to share Diff (%#x)", label, histDiff, stashDiff, want)
+		}
+	}
+
+	bus := eventbus.New()
+	c0 := config.Default()
+	s0 := NewServices(c0, bus)
+	defer func() { s0.Close() }()
+	assertShared(t, "NewServices", s0)
+
+	// Diff-only rebuild replaces Diff/History/Stash with a new single shared *diff.Service.
+	c1 := c0.Clone()
+	c1.Diff.MaxFileBytes += 1024
+	s1, ch1 := RebuildServices(s0, c0, &c1, bus)
+	if !ch1.Diff || s1.Diff == s0.Diff {
+		t.Fatalf("diff rebuild did not replace Diff: ch=%+v", ch1)
+	}
+	assertShared(t, "RebuildServices(diff)", s1)
+	s0.CloseReplaced(s1)
+
+	// Concurrency rebuild also wires a new single shared *diff.Service across Diff/History/Stash.
+	c2 := c1.Clone()
+	c2.ScanConcurrency += 2
+	s2, ch2 := RebuildServices(s1, &c1, &c2, bus)
+	if !ch2.Concurrency || !ch2.Diff || s2.Diff == s1.Diff {
+		t.Fatalf("concurrency rebuild did not replace Diff: ch=%+v", ch2)
+	}
+	assertShared(t, "RebuildServices(concurrency)", s2)
+	s1.CloseReplaced(s2)
+	s2.Close()
 }

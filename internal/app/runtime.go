@@ -118,6 +118,7 @@ func newServices(cfg *config.Config, bus *eventbus.Bus, hl *highlight.Highlighte
 	r := gitexec.NewRunner(max(cfg.ScanConcurrency, cfg.FetchConcurrency))
 	wt := worktree.NewService(r, cfg)
 	ws := workspace.NewService(r, cfg, bus, wt)
+	diffs := diff.NewService(r, cfg, hl)
 	slots := serviceRunnerSlots{
 		workspace:   r,
 		workspaceWT: r,
@@ -131,10 +132,10 @@ func newServices(cfg *config.Config, bus *eventbus.Bus, hl *highlight.Highlighte
 		Workspace:       ws,
 		External:        ws,
 		Worktree:        wt,
-		Diff:            diff.NewService(r, cfg, hl),
-		History:         history.NewService(r, cfg, hl),
+		Diff:            diffs,
+		History:         history.NewServiceWithDiff(r, diffs),
 		Health:          health.NewService(r, cfg, bus),
-		Stash:           stash.NewService(r, cfg, hl),
+		Stash:           stash.NewServiceWithDiff(r, diffs),
 		Branch:          branch.NewService(r, bus),
 		GitFlow:         gitflow.NewService(r, bus),
 		LFS:             lfs.NewService(r, bus),
@@ -224,8 +225,8 @@ func RebuildServices(old *Services, before, next *config.Config, bus *eventbus.B
 		}
 		r := getRunner()
 		diffs = diff.NewService(r, next, hl)
-		hist = history.NewService(r, next, hl)
-		stashes = stash.NewService(r, next, hl)
+		hist = history.NewServiceWithDiff(r, diffs)
+		stashes = stash.NewServiceWithDiff(r, diffs)
 		slots.diff = r
 	}
 
