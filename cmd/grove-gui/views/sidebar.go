@@ -11,6 +11,7 @@ import (
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/app"
 	"grove/internal/app/remotepath"
+	"grove/internal/config"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
 
@@ -24,9 +25,12 @@ const (
 	sidebarGroup sidebarNodeKind = iota
 	sidebarRepo
 	sidebarWorktree
-	sidebarAddWorktree
 	sidebarHost
 	sidebarHostStatus
+	sidebarPinnedHeader
+	sidebarPinnedRepo
+	sidebarHiddenHeader
+	sidebarHiddenItem
 )
 
 type sidebarGroupMeta struct {
@@ -38,19 +42,24 @@ type sidebarGroupMeta struct {
 }
 
 type sidebarNode struct {
-	key        string
-	kind       sidebarNodeKind
-	hostID     string
-	hostKind   app.HostKind
-	host       HostSection
-	hostOpen   bool
-	firstHost  bool
-	nested     bool
-	group      sidebarGroupMeta
-	repo       model.RepoSummary
-	worktree   model.WorktreeInfo
-	isLastWT   bool
-	firstGroup bool
+	key         string
+	kind        sidebarNodeKind
+	hostID      string
+	hostKind    app.HostKind
+	hostName    string
+	host        HostSection
+	hostOpen    bool
+	firstHost   bool
+	nested      bool
+	group       sidebarGroupMeta
+	repo        model.RepoSummary
+	worktree    model.WorktreeInfo
+	isLastWT    bool
+	firstGroup  bool
+	pinnedCount int
+	hiddenCount int
+	hiddenOpen  bool
+	hiddenEntry app.HiddenEntry
 }
 
 func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool, width func() float32) ui.Element {
@@ -58,21 +67,56 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 		vm := read()
 		return inputSnapshot{vm.SearchQuery, vm.InputEdits.RepoSearch}
 	}, act.SetSearch)
+	showHidden := ui.NewSignal(false)
 	var lastSidebarRev uint64
+	var lastShowHidden bool
 	var lastSidebarNodes []sidebarNode
 	nodes := ui.NewMemoFunc(func() []sidebarNode {
 		vm := read()
-		if vm.SidebarRevision != 0 && vm.SidebarRevision == lastSidebarRev {
+		openHidden := showHidden.Get()
+		if vm.SidebarRevision != 0 && vm.SidebarRevision == lastSidebarRev && openHidden == lastShowHidden {
 			return lastSidebarNodes
 		}
-		next := flattenSidebar(*vm)
-		lastSidebarRev, lastSidebarNodes = vm.SidebarRevision, next
+		next := flattenSidebarWithHidden(*vm, openHidden)
+		lastSidebarRev, lastShowHidden, lastSidebarNodes = vm.SidebarRevision, openHidden, next
 		return next
 	}, func(a, b []sidebarNode) bool {
 		if len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0]) {
 			return true
 		}
 		return reflect.DeepEqual(a, b)
+	})
+	type hostScopeItem struct {
+		id         string
+		name       string
+		status     app.HostStatus
+		repoCount  int
+		dirtyCount int
+	}
+	type hostScopeKey struct {
+		palette theme.Palette
+		scope   string
+		items   []hostScopeItem
+	}
+	hostScopeMemo := ui.NewMemoFunc(func() hostScopeKey {
+		p, vm := palette(), read()
+		if len(vm.Hosts) <= 1 {
+			return hostScopeKey{palette: p}
+		}
+		items := make([]hostScopeItem, len(vm.Hosts))
+		for i, h := range vm.Hosts {
+			hid := cmp.Or(h.Meta.ID, app.LocalHostID)
+			items[i] = hostScopeItem{
+				id:         hid,
+				name:       cmp.Or(h.Meta.Name, hid),
+				status:     h.Status,
+				repoCount:  h.RepoCount,
+				dirtyCount: h.DirtyCount,
+			}
+		}
+		return hostScopeKey{palette: p, scope: vm.HostScope, items: items}
+	}, func(a, b hostScopeKey) bool {
+		return a.palette == b.palette && a.scope == b.scope && slices.Equal(a.items, b.items)
 	})
 	draggingGroup, dragOverGroup := ui.NewSignal(""), ui.NewSignal("")
 	vibrant := ui.Current().Vibrancy()
@@ -96,13 +140,16 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 		).
 		Children(func() {
 			type sidebarHeaderKey struct {
-				palette    theme.Palette
-				compact    bool
-				busy       bool
-				hasRepos   bool
-				fetchTip   string
-				pullTip    string
-				refreshTip string
+				palette        theme.Palette
+				compact        bool
+				busy           bool
+				hasRepos       bool
+				hasCollapsible bool
+				sortActive     bool
+				anyExpanded    bool
+				fetchTip       string
+				pullTip        string
+				refreshTip     string
 			}
 			ui.Row().Style(
 				s.Width(s.Fill), s.Height(func() s.Length { return s.Px(palette().SubHeaderHeight) }), s.NoShrink(true),
@@ -114,14 +161,18 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 					p, vm := palette(), read()
 					btnSz := max(24, min(32, p.SearchHeight))
 					shortcuts := ResolveShortcutsFor(vm)
+					fetchBase, pullBase := scopedBatchLabels(vm)
 					return sidebarHeaderKey{
-						palette:    p,
-						compact:    width() < 3*btnSz+4+24,
-						busy:       toolbarBusy(vm),
-						hasRepos:   vm.TotalRepos > 0,
-						fetchTip:   shortcuts.TooltipWithShortcut("Fetch All Repositories", CmdFetchAll),
-						pullTip:    shortcuts.TooltipWithShortcut("Pull All Repositories FF-Only", CmdPullAll),
-						refreshTip: shortcuts.TooltipWithShortcut("Refresh All Repositories", CmdRefreshAll),
+						palette:        p,
+						compact:        width() < 5*btnSz+4*2+24,
+						busy:           toolbarBusy(vm),
+						hasRepos:       vm.TotalRepos > 0,
+						hasCollapsible: vm.TotalRepos > 0 || len(vm.Groups) > 0 || len(vm.Hosts) > 0,
+						sortActive:     vm.RepoSort == config.RepoSortActive,
+						anyExpanded:    sidebarAnyExpanded(vm),
+						fetchTip:       shortcuts.TooltipWithShortcut(fetchBase, CmdFetchAll),
+						pullTip:        shortcuts.TooltipWithShortcut(pullBase, CmdPullAll),
+						refreshTip:     shortcuts.TooltipWithShortcut("Refresh All Repositories", CmdRefreshAll),
 					}
 				}, func(key sidebarHeaderKey) {
 					p := key.palette
@@ -130,7 +181,7 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 						s.LetterSpacing(0.6), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"),
 					)
 					btnSz := max(24, min(32, p.SearchHeight))
-					workspaceToolbarActions(p, key.busy, key.hasRepos, key.fetchTip, key.pullTip, key.refreshTip, act, key.compact, btnSz)
+					workspaceToolbarActions(p, key.busy, key.hasRepos, key.hasCollapsible, key.sortActive, key.anyExpanded, key.fetchTip, key.pullTip, key.refreshTip, act, key.compact, btnSz)
 				})
 			})
 			// Keep repository filters together above the list.
@@ -140,6 +191,36 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 				s.Gap(6),
 				s.NoShrink(true),
 			).Children(func() {
+				ui.Dynamic(func() {
+					hk := hostScopeMemo.Get()
+					if len(hk.items) <= 1 {
+						return
+					}
+					p := hk.palette
+					ui.Row().Style(s.Width(s.Fill), s.Gap(4), s.Wrap(true), s.Align(s.Center)).Children(func() {
+						sidebarHostScopePill(p, "All", "All Hosts", "Show all hosts", hk.scope == "", s.Color{}, "", func() {
+							if act.SetHostScope != nil {
+								act.SetHostScope("")
+							}
+						})
+						for _, item := range hk.items {
+							hid := item.id
+							countText := ""
+							if item.dirtyCount > 0 {
+								countText = fmt.Sprintf("%d·%d", item.repoCount, item.dirtyCount)
+							} else if item.repoCount > 0 {
+								countText = strconv.Itoa(item.repoCount)
+							}
+							tip := fmt.Sprintf("%s (%d repositories, %d dirty)", item.name, item.repoCount, item.dirtyCount)
+							sidebarHostScopePill(p, item.name, "Scope "+item.name, tip, hk.scope == hid, hostStatusColor(p, item.status), countText, func() {
+								if act.SetHostScope != nil {
+									act.SetHostScope(hid)
+								}
+							})
+						}
+					})
+				})
+
 				sf := ui.SearchField(searchSig).
 					Placeholder("Filter repositories…").
 					OnChange(searchChanged)
@@ -218,7 +299,7 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 						items := nodes.Get()
 						var selectable []int
 						for i, n := range items {
-							if n.kind == sidebarRepo || n.kind == sidebarWorktree {
+							if n.kind == sidebarPinnedRepo || n.kind == sidebarRepo || n.kind == sidebarWorktree {
 								selectable = append(selectable, i)
 							}
 						}
@@ -233,7 +314,7 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 							if vm.ActiveHostID() != cmp.Or(n.hostID, app.LocalHostID) || vm.SelectedRepoPath != n.repo.Path {
 								return false
 							}
-							if vm.IsRepoExpanded(n.hostID, n.repo.Path) {
+							if n.kind == sidebarRepo && repoHasWorktrees(n.repo) && vm.IsRepoExpanded(n.hostID, n.repo.Path) {
 								return !slices.ContainsFunc(n.repo.Worktrees, func(wt model.WorktreeInfo) bool { return wt.Path == vm.SelectedWorktreePath })
 							}
 							return true
@@ -261,6 +342,12 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 						}
 						switch {
 						case key.Mods == 0 && (key.Key == ui.KeyUp || key.Key == ui.KeyDown):
+							sameRepoTarget := func(a, b sidebarNode) bool {
+								if a.kind == sidebarWorktree || b.kind == sidebarWorktree {
+									return false
+								}
+								return cmp.Or(a.hostID, app.LocalHostID) == cmp.Or(b.hostID, app.LocalHostID) && a.repo.Path == b.repo.Path
+							}
 							var nextPos int
 							if curPos < 0 {
 								if key.Key == ui.KeyUp {
@@ -269,9 +356,21 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 									nextPos = 0
 								}
 							} else if key.Key == ui.KeyUp {
-								nextPos = max(0, curPos-1)
+								nextPos = curPos
+								for nextPos > 0 {
+									nextPos--
+									if !sameRepoTarget(items[selectable[curPos]], items[selectable[nextPos]]) {
+										break
+									}
+								}
 							} else {
-								nextPos = min(len(selectable)-1, curPos+1)
+								nextPos = curPos
+								for nextPos < len(selectable)-1 {
+									nextPos++
+									if !sameRepoTarget(items[selectable[curPos]], items[selectable[nextPos]]) {
+										break
+									}
+								}
 							}
 							target := items[selectable[nextPos]]
 							container.Focus()
@@ -286,7 +385,7 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 							return true
 						case key.Mods == 0 && (key.Key == ui.KeyLeft || key.Key == ui.KeyRight) && curPos >= 0:
 							cur := items[selectable[curPos]]
-							if cur.kind == sidebarRepo && len(cur.repo.Worktrees) > 1 && (act.ToggleRepoExpand != nil || act.ToggleHostRepoExpand != nil) {
+							if cur.kind == sidebarRepo && repoHasWorktrees(cur.repo) && (act.ToggleRepoExpand != nil || act.ToggleHostRepoExpand != nil) {
 								expanded := vm.IsRepoExpanded(cur.hostID, cur.repo.Path)
 								if key.Key == ui.KeyRight && !expanded {
 									container.Focus()
@@ -314,25 +413,27 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 				container.Children(func() {
 					list = ui.List(nodes, func(n sidebarNode) string { return n.key }, func(n sidebarNode, _ ui.ListRow) {
 						switch n.kind {
+						case sidebarPinnedHeader:
+							sidebarPinnedHeaderRow(palette, n.pinnedCount)
+						case sidebarPinnedRepo:
+							sidebarHostRepoRow(palette, read, n.hostID, n.hostKind, false, true, n.hostName, n.repo, act, width, activePane)
 						case sidebarHost:
 							sidebarHostRow(palette, read, n.host, n.hostOpen, n.firstHost, act)
-							return
 						case sidebarHostStatus:
 							sidebarHostStatusRow(palette, n.host, act)
-							return
 						case sidebarRepo:
-							sidebarHostRepoRow(palette, read, n.hostID, n.hostKind, n.nested, n.repo, act, width, activePane)
-							return
+							sidebarHostRepoRow(palette, read, n.hostID, n.hostKind, n.nested, false, "", n.repo, act, width, activePane)
 						case sidebarGroup:
 							sidebarGroupRow(palette, read, n.group, n.firstGroup, n.nested, act, draggingGroup, dragOverGroup)
-							return
 						case sidebarWorktree:
 							sidebarHostWorktreeRow(palette, read, n.hostID, n.hostKind, n.repo, n.worktree, n.isLastWT, act, activePane)
-							return
+						case sidebarHiddenHeader:
+							sidebarHiddenHeaderRow(palette, n.hiddenCount, n.hiddenOpen, func() {
+								showHidden.Set(!showHidden.Peek())
+							})
+						case sidebarHiddenItem:
+							sidebarHiddenItemRow(palette, n.hiddenEntry, n.hostName, act)
 						}
-						ui.DynamicOn(palette, func(p theme.Palette) {
-							sidebarHostAddWorktreeRow(p, *ui.Untrack(read), n.hostID, n.repo, act)
-						})
 					}).EstimatedRowHeight(ui.Untrack(palette).RepoRowHeight).Overscan(12).
 						Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(4, 0, 8, 0))
 					ui.Watch(func() float32 { return palette().RepoRowHeight }, func(h, _ float32) { list.EstimatedRowHeight(h) })
@@ -342,7 +443,128 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 		})
 }
 
-func workspaceToolbarActions(p theme.Palette, busy, hasRepos bool, fetchLabel, pullLabel, refreshLabel string, act Actions, compact bool, btnSz float32) {
+func repoHasWorktrees(repo model.RepoSummary) bool {
+	return repo.WorktreeCount > 1 || len(repo.Worktrees) > 1
+}
+
+func hostNameByID(hosts []HostSection, hostID string) string {
+	id := cmp.Or(hostID, app.LocalHostID)
+	for _, h := range hosts {
+		if cmp.Or(h.Meta.ID, app.LocalHostID) == id {
+			return cmp.Or(h.Meta.Name, id)
+		}
+	}
+	return id
+}
+
+func scopedBatchLabels(vm *ViewModel) (fetchBase, pullBase string) {
+	fetchBase = "Fetch All Repositories"
+	pullBase = "Pull All Repositories FF-Only"
+	if vm.HostScope == "" || len(vm.Hosts) <= 1 {
+		return fetchBase, pullBase
+	}
+	name := hostNameByID(vm.Hosts, vm.HostScope)
+	if vm.TotalRepos > 0 {
+		return fmt.Sprintf("Fetch %s (%d)", name, vm.TotalRepos),
+			fmt.Sprintf("Pull %s FF-Only (%d)", name, vm.TotalRepos)
+	}
+	return "Fetch " + name, "Pull " + name + " FF-Only"
+}
+
+func sidebarAnyExpanded(vm *ViewModel) bool {
+	if len(vm.Hosts) <= 1 {
+		for _, g := range vm.Groups {
+			if !vm.CollapsedGroups[g.Name] {
+				return true
+			}
+			for _, r := range g.Repos {
+				if repoHasWorktrees(r) && vm.IsRepoExpanded(app.LocalHostID, r.Path) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, h := range vm.Hosts {
+		hid := cmp.Or(h.Meta.ID, app.LocalHostID)
+		if vm.HostScope != "" && hid != vm.HostScope {
+			continue
+		}
+		if vm.HostScope == "" && vm.CollapsedHosts[hid] {
+			continue
+		}
+		omitSingleOther := len(h.Groups) == 1 && strings.EqualFold(h.Groups[0].Name, "other")
+		for _, g := range h.Groups {
+			if !omitSingleOther && !vm.IsGroupCollapsed(hid, g.Name) {
+				return true
+			}
+			for _, r := range g.Repos {
+				if repoHasWorktrees(r) && vm.IsRepoExpanded(hid, r.Path) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func sidebarHostScopePill(p theme.Palette, text, label, tip string, selected bool, dotCol s.Color, countText string, onClick func()) {
+	bg, fg, border, weight := p.BgControl, p.TextSecondary, p.BorderHairline, s.Medium
+	hoverBg := p.BgHover
+	if selected {
+		bg, fg, border, weight = p.AccentSubtle, p.Accent, p.Accent.Alpha(0.28), s.Semibold
+		hoverBg = p.AccentSubtle
+	}
+	btn := ui.ButtonBase().
+		Label(label).
+		Tooltip(tip).
+		AccessSelected(selected).
+		OnClick(onClick).
+		Style(
+			s.Height(22),
+			s.Padding(0, 6),
+			s.Gap(4),
+			s.Align(s.Center),
+			s.Radius(theme.RadiusSm),
+			s.Background(bg),
+			s.BorderWidth(1),
+			s.BorderColor(border),
+			s.Cursor(s.CursorPointer),
+			s.NoShrink(true),
+			s.Hover(s.Background(hoverBg)),
+			s.Pressed(s.Background(p.BgPressed)),
+			controlTransition(),
+		)
+	btn.Children(func() {
+		if dotCol != (s.Color{}) {
+			ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(dotCol), s.NoShrink(true))
+		}
+		ui.Text(text).Style(
+			s.MaxWidth(96),
+			s.FontSize(min(p.FontCaption, 11)),
+			s.FontWeight(weight),
+			s.TextColor(fg),
+			s.SingleLine(true),
+			s.Ellipsis("…"),
+		)
+		if countText != "" {
+			countCol := p.TextMuted
+			if selected {
+				countCol = p.Accent.Alpha(0.85)
+			}
+			ui.Text(countText).Style(
+				s.Font(theme.FontMono),
+				s.FontSize(min(p.FontCaption, 10)),
+				s.FontFeatures("tnum"),
+				s.TextColor(countCol),
+				s.SingleLine(true),
+				s.NoShrink(true),
+			)
+		}
+	})
+}
+
+func workspaceToolbarActions(p theme.Palette, busy, hasRepos, hasCollapsible, sortActive, anyExpanded bool, fetchLabel, pullLabel, refreshLabel string, act Actions, compact bool, btnSz float32) {
 	batchDisabled := busy || !hasRepos
 	fetchAll := func() {
 		if act.BatchFetch != nil {
@@ -354,10 +576,30 @@ func workspaceToolbarActions(p theme.Palette, busy, hasRepos bool, fetchLabel, p
 			act.BatchPullFF("")
 		}
 	}
+	sortTip := "Sort by activity (dirty/behind first)"
+	nextSort := config.RepoSortActive
+	if sortActive {
+		sortTip = "Sort by group (default)"
+		nextSort = config.RepoSortGroup
+	}
+	toggleSort := func() {
+		if act.SetRepoSort != nil {
+			act.SetRepoSort(nextSort)
+		}
+	}
+	collapseLabel, collapseIcon := "Expand All Groups", icExpandAll
+	toggleCollapse := func() { safeCall(act.ExpandAllSidebar) }
+	if anyExpanded {
+		collapseLabel, collapseIcon = "Collapse All Groups", icCollapseAll
+		toggleCollapse = func() { safeCall(act.CollapseAllSidebar) }
+	}
 	iconSz := max(12, p.ToolbarIconSize-2)
 	if compact {
 		toolbarScaledIconButton(p, "Workspace sync actions", "Workspace sync actions", icFetch, btnSz, iconSz, false, nil).
 			PopoverMenuButton(func(menu *ui.Menu) {
+				menu.Item(sortTip).OnClick(toggleSort)
+				menu.Item(collapseLabel).Disabled(!hasCollapsible).OnClick(toggleCollapse)
+				menu.Separator()
 				menu.Item(fetchLabel).Disabled(batchDisabled).OnClick(fetchAll)
 				menu.Item(pullLabel).Disabled(batchDisabled).OnClick(pullAll)
 				menu.Item(refreshLabel).Disabled(busy).OnClick(func() { safeCall(act.RefreshAll) })
@@ -365,6 +607,18 @@ func workspaceToolbarActions(p theme.Palette, busy, hasRepos bool, fetchLabel, p
 		return
 	}
 	ui.Row().Style(s.Gap(2), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+		sortFg, sortBg, sortHover := p.TextSecondary, s.Transparent, p.BgHover
+		if sortActive {
+			sortFg, sortBg, sortHover = p.Accent, p.AccentSubtle, p.AccentSubtle
+		}
+		ui.ButtonBase().Label(sortTip).Tooltip(sortTip).AccessSelected(sortActive).OnClick(toggleSort).
+			Style(
+				s.Width(btnSz), s.Height(btnSz), s.Radius(theme.RadiusMd), s.NoShrink(true),
+				s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
+				s.Background(sortBg), s.Hover(s.Background(sortHover)), s.Pressed(s.Background(p.BgPressed)),
+			).
+			Children(func() { icSortActive.at(iconSz, sortFg) })
+		toolbarScaledIconButton(p, collapseLabel, collapseLabel, collapseIcon, btnSz, iconSz, !hasCollapsible, toggleCollapse)
 		toolbarScaledIconButton(p, "Fetch All", fetchLabel, icFetch, btnSz, iconSz, batchDisabled, fetchAll)
 		toolbarScaledIconButton(p, "Pull FF", pullLabel, icPull, btnSz, iconSz, batchDisabled, pullAll)
 		toolbarScaledIconButton(p, "Refresh all repositories", refreshLabel, icRefresh, btnSz, iconSz, busy, act.RefreshAll)
@@ -372,94 +626,40 @@ func workspaceToolbarActions(p theme.Palette, busy, hasRepos bool, fetchLabel, p
 }
 
 func flattenSidebar(vm ViewModel) []sidebarNode {
+	return flattenSidebarWithHidden(vm, false)
+}
+
+func flattenSidebarWithHidden(vm ViewModel, showHidden bool) []sidebarNode {
 	var nodes []sidebarNode
-	if len(vm.Hosts) <= 1 {
-		for i, g := range vm.Groups {
-			dirty := 0
-			for _, r := range g.Repos {
-				if r.StagedCount > 0 || r.UnstagedCount > 0 || r.UntrackedCount > 0 {
-					dirty++
-				}
+	multiHost := len(vm.Hosts) > 1
+	showHostTag := multiHost && vm.HostScope == ""
+
+	if len(vm.PinnedRepos) > 0 {
+		nodes = append(nodes, sidebarNode{
+			key:         "pinned:hdr",
+			kind:        sidebarPinnedHeader,
+			pinnedCount: len(vm.PinnedRepos),
+		})
+		for _, item := range vm.PinnedRepos {
+			hid := cmp.Or(item.HostID, app.LocalHostID)
+			tag := ""
+			if showHostTag {
+				tag = cmp.Or(item.HostName, hostNameByID(vm.Hosts, hid))
 			}
-			collapsed := vm.CollapsedGroups[g.Name]
 			nodes = append(nodes, sidebarNode{
-				key:      "g:" + g.Name,
-				kind:     sidebarGroup,
-				hostID:   app.LocalHostID,
-				hostKind: app.HostKindLocal,
-				group: sidebarGroupMeta{
-					hostID:     app.LocalHostID,
-					name:       g.Name,
-					repoCount:  len(g.Repos),
-					dirtyCount: dirty,
-					collapsed:  collapsed,
-				},
-				firstGroup: i == 0,
+				key:      "pin:" + hid + ":" + item.Repo.Path,
+				kind:     sidebarPinnedRepo,
+				hostID:   hid,
+				hostKind: item.HostKind,
+				hostName: tag,
+				repo:     item.Repo,
 			})
-			if collapsed {
-				continue
-			}
-			for _, repo := range g.Repos {
-				nodes = append(nodes, sidebarNode{
-					key:      "r:" + repo.Path,
-					kind:     sidebarRepo,
-					hostID:   app.LocalHostID,
-					hostKind: app.HostKindLocal,
-					repo:     repo,
-				})
-				if vm.ExpandedRepos[repo.Path] {
-					for _, wt := range repo.Worktrees {
-						nodes = append(nodes, sidebarNode{
-							key:      "w:" + repo.Path + ":" + wt.Path,
-							kind:     sidebarWorktree,
-							hostID:   app.LocalHostID,
-							hostKind: app.HostKindLocal,
-							repo:     repo,
-							worktree: wt,
-							isLastWT: false, // Add-worktree row terminates the graft rail.
-						})
-					}
-					nodes = append(nodes, sidebarNode{
-						key:      "addwt:" + repo.Path,
-						kind:     sidebarAddWorktree,
-						hostID:   app.LocalHostID,
-						hostKind: app.HostKindLocal,
-						repo:     repo,
-						isLastWT: true,
-					})
-				}
-			}
 		}
-		return nodes
 	}
 
-	for hi, h := range vm.Hosts {
-		hid := cmp.Or(h.Meta.ID, app.LocalHostID)
-		open := !vm.CollapsedHosts[hid]
-		nodes = append(nodes, sidebarNode{
-			key:       "h:" + hid,
-			kind:      sidebarHost,
-			hostID:    hid,
-			hostKind:  h.Meta.Kind,
-			host:      h,
-			hostOpen:  open,
-			firstHost: hi == 0,
-		})
-		if !open {
-			continue
-		}
-		if h.Status != app.HostOnline && h.Status != "" {
-			nodes = append(nodes, sidebarNode{
-				key:      "hs:" + hid,
-				kind:     sidebarHostStatus,
-				hostID:   hid,
-				hostKind: h.Meta.Kind,
-				host:     h,
-			})
-			continue
-		}
-		omitSingleOther := len(h.Groups) == 1 && strings.EqualFold(h.Groups[0].Name, "other")
-		for gi, g := range h.Groups {
+	hasPinned := len(vm.PinnedRepos) > 0
+	appendGroups := func(hid string, hKind app.HostKind, groups []GroupSection, nested, omitSingleOther, localKeys bool) {
+		for gi, g := range groups {
 			dirty := 0
 			for _, r := range g.Repos {
 				if r.StagedCount > 0 || r.UnstagedCount > 0 || r.UntrackedCount > 0 {
@@ -468,13 +668,19 @@ func flattenSidebar(vm ViewModel) []sidebarNode {
 			}
 			collapsed := false
 			if !omitSingleOther {
-				collapsed = vm.IsGroupCollapsed(hid, g.Name)
+				gKey := "g:" + hid + ":" + g.Name
+				if localKeys {
+					gKey = "g:" + g.Name
+					collapsed = vm.CollapsedGroups[g.Name]
+				} else {
+					collapsed = vm.IsGroupCollapsed(hid, g.Name)
+				}
 				nodes = append(nodes, sidebarNode{
-					key:      "g:" + hid + ":" + g.Name,
+					key:      gKey,
 					kind:     sidebarGroup,
 					hostID:   hid,
-					hostKind: h.Meta.Kind,
-					nested:   true,
+					hostKind: hKind,
+					nested:   nested,
 					group: sidebarGroupMeta{
 						hostID:     hid,
 						name:       g.Name,
@@ -482,44 +688,127 @@ func flattenSidebar(vm ViewModel) []sidebarNode {
 						dirtyCount: dirty,
 						collapsed:  collapsed,
 					},
-					firstGroup: gi == 0,
+					firstGroup: gi == 0 && (nested || !hasPinned),
 				})
 				if collapsed {
 					continue
 				}
 			}
 			for _, repo := range g.Repos {
+				rKey := "r:" + hid + ":" + repo.Path
+				expanded := vm.IsRepoExpanded(hid, repo.Path)
+				if localKeys {
+					rKey = "r:" + repo.Path
+					expanded = vm.ExpandedRepos[repo.Path]
+				}
 				nodes = append(nodes, sidebarNode{
-					key:      "r:" + hid + ":" + repo.Path,
+					key:      rKey,
 					kind:     sidebarRepo,
 					hostID:   hid,
-					hostKind: h.Meta.Kind,
-					nested:   true,
+					hostKind: hKind,
+					nested:   nested,
 					repo:     repo,
 				})
-				if vm.IsRepoExpanded(hid, repo.Path) {
-					for _, wt := range repo.Worktrees {
+				if repoHasWorktrees(repo) && expanded {
+					for idx, wt := range repo.Worktrees {
+						wKey := "w:" + hid + ":" + repo.Path + ":" + wt.Path
+						if localKeys {
+							wKey = "w:" + repo.Path + ":" + wt.Path
+						}
 						nodes = append(nodes, sidebarNode{
-							key:      "w:" + hid + ":" + repo.Path + ":" + wt.Path,
+							key:      wKey,
 							kind:     sidebarWorktree,
 							hostID:   hid,
-							hostKind: h.Meta.Kind,
-							nested:   true,
+							hostKind: hKind,
+							nested:   nested,
 							repo:     repo,
 							worktree: wt,
-							isLastWT: false,
+							isLastWT: idx == len(repo.Worktrees)-1,
 						})
 					}
-					nodes = append(nodes, sidebarNode{
-						key:      "addwt:" + hid + ":" + repo.Path,
-						kind:     sidebarAddWorktree,
-						hostID:   hid,
-						hostKind: h.Meta.Kind,
-						nested:   true,
-						repo:     repo,
-						isLastWT: true,
-					})
 				}
+			}
+		}
+	}
+
+	if !multiHost {
+		appendGroups(app.LocalHostID, app.HostKindLocal, vm.Groups, false, false, true)
+	} else if vm.HostScope != "" {
+		for _, h := range vm.Hosts {
+			hid := cmp.Or(h.Meta.ID, app.LocalHostID)
+			if hid != vm.HostScope {
+				continue
+			}
+			if h.Status != app.HostOnline && h.Status != "" {
+				nodes = append(nodes, sidebarNode{
+					key:      "hs:" + hid,
+					kind:     sidebarHostStatus,
+					hostID:   hid,
+					hostKind: h.Meta.Kind,
+					host:     h,
+				})
+				break
+			}
+			omitSingleOther := len(h.Groups) == 1 && strings.EqualFold(h.Groups[0].Name, "other")
+			appendGroups(hid, h.Meta.Kind, h.Groups, false, omitSingleOther, false)
+			break
+		}
+	} else {
+		for hi, h := range vm.Hosts {
+			hid := cmp.Or(h.Meta.ID, app.LocalHostID)
+			open := !vm.CollapsedHosts[hid]
+			nodes = append(nodes, sidebarNode{
+				key:       "h:" + hid,
+				kind:      sidebarHost,
+				hostID:    hid,
+				hostKind:  h.Meta.Kind,
+				host:      h,
+				hostOpen:  open,
+				firstHost: hi == 0 && !hasPinned,
+			})
+			if !open {
+				continue
+			}
+			if h.Status != app.HostOnline && h.Status != "" {
+				nodes = append(nodes, sidebarNode{
+					key:      "hs:" + hid,
+					kind:     sidebarHostStatus,
+					hostID:   hid,
+					hostKind: h.Meta.Kind,
+					host:     h,
+				})
+				continue
+			}
+			omitSingleOther := len(h.Groups) == 1 && strings.EqualFold(h.Groups[0].Name, "other")
+			appendGroups(hid, h.Meta.Kind, h.Groups, true, omitSingleOther, false)
+		}
+	}
+
+	if len(vm.HiddenEntries) > 0 {
+		nodes = append(nodes, sidebarNode{
+			key:         "hidden:hdr",
+			kind:        sidebarHiddenHeader,
+			hiddenCount: len(vm.HiddenEntries),
+			hiddenOpen:  showHidden,
+		})
+		if showHidden {
+			for _, entry := range vm.HiddenEntries {
+				hid := cmp.Or(entry.HostID, app.LocalHostID)
+				kindTag := "r"
+				if entry.IsDir {
+					kindTag = "d"
+				}
+				tag := ""
+				if showHostTag {
+					tag = hostNameByID(vm.Hosts, hid)
+				}
+				nodes = append(nodes, sidebarNode{
+					key:         "hidden:" + hid + ":" + kindTag + ":" + entry.Value,
+					kind:        sidebarHiddenItem,
+					hostID:      hid,
+					hostName:    tag,
+					hiddenEntry: entry,
+				})
 			}
 		}
 	}
@@ -543,6 +832,17 @@ func sidebarEmpty(p theme.Palette, vm ViewModel, act Actions) {
 				}
 				if act.SetFilter != nil {
 					act.SetFilter(FilterAll)
+				}
+			})
+		})
+		return
+	}
+	if vm.HostScope != "" && len(vm.Hosts) > 1 {
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Padding(16), s.Gap(8)).Children(func() {
+			ui.Text("No repositories on this host").Style(s.FontSize(p.FontBody), s.FontWeight(s.Medium), s.TextColor(p.TextPrimary))
+			ActionButton(p, "Show All Hosts", BtnSecondary, false, func() {
+				if act.SetHostScope != nil {
+					act.SetHostScope("")
 				}
 			})
 		})
@@ -757,7 +1057,21 @@ func sidebarGroupRow(palette func() theme.Palette, read func() *ViewModel, group
 	hostID := cmp.Or(group.hostID, app.LocalHostID)
 	name := group.name
 	hovered := ui.NewSignal(false)
-	row := ui.Column().Style(s.Width(s.Fill)).OnHover(hovered.Set)
+	fetchGroup := func() {
+		if act.BatchFetchHostGroup != nil && (hostID != app.LocalHostID || act.BatchFetch == nil) {
+			act.BatchFetchHostGroup(hostID, name)
+		} else if act.BatchFetch != nil {
+			act.BatchFetch(name)
+		}
+	}
+	row := ui.Column().Style(s.Width(s.Fill)).OnHover(hovered.Set).ContextMenu(func(m *ui.Menu) {
+		m.Item("Fetch Group").Disabled(act.BatchFetchHostGroup == nil && act.BatchFetch == nil).OnClick(fetchGroup)
+		m.Item("Hide Directory / Group").Disabled(act.HideDir == nil).OnClick(func() {
+			if act.HideDir != nil {
+				act.HideDir(hostID, name)
+			}
+		})
+	})
 	if !first {
 		if nested {
 			row.Style(s.MarginTop(8))
@@ -813,13 +1127,7 @@ func sidebarGroupRow(palette func() theme.Palette, read func() *ViewModel, group
 					act.ToggleGroup(name)
 				}
 			}, func() {
-				MiniAction(p, "Fetch", "Fetch group "+name, false, func() {
-					if act.BatchFetchHostGroup != nil && (hostID != app.LocalHostID || act.BatchFetch == nil) {
-						act.BatchFetchHostGroup(hostID, name)
-					} else if act.BatchFetch != nil {
-						act.BatchFetch(name)
-					}
-				}).Style(s.Opacity(func() float32 {
+				MiniAction(p, "Fetch", "Fetch group "+name, false, fetchGroup).Style(s.Opacity(func() float32 {
 					if hovered.Get() {
 						return 1
 					}
@@ -873,11 +1181,114 @@ func sidebarGroupRow(palette func() theme.Palette, read func() *ViewModel, group
 	})
 }
 
-func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo model.RepoSummary, act Actions, width func() float32, activePane ...func() bool) {
-	sidebarHostRepoRow(palette, read, app.LocalHostID, app.HostKindLocal, false, repo, act, width, activePane...)
+func sidebarPinnedHeaderRow(palette func() theme.Palette, count int) {
+	ui.DynamicOn(palette, func(p theme.Palette) {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(p.FileRowHeight),
+			s.Padding(0, 8),
+			s.Gap(5),
+			s.Align(s.Center),
+		).Children(func() {
+			vecPin(p.TextMuted)
+			ui.Text("PINNED").Style(
+				s.FontSize(p.FontCaption),
+				s.FontWeight(s.Semibold),
+				s.LetterSpacing(0.6),
+				s.TextColor(p.TextMuted),
+				s.SingleLine(true),
+			)
+			ui.Text(strconv.Itoa(count)).Style(
+				s.Font(theme.FontMono),
+				s.FontSize(p.FontCaption),
+				s.FontFeatures("tnum"),
+				s.TextColor(p.TextMuted),
+				s.SingleLine(true),
+			)
+		})
+	})
 }
 
-func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, hostID string, hostKind app.HostKind, nested bool, repo model.RepoSummary, act Actions, width func() float32, activePane ...func() bool) {
+func sidebarHiddenHeaderRow(palette func() theme.Palette, count int, open bool, onToggle func()) {
+	ui.Column().Style(s.Width(s.Fill), s.MarginTop(10)).Children(func() {
+		ui.DynamicOn(palette, func(p theme.Palette) {
+			HairlineH(p)
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Height(p.FileRowHeight),
+				s.Padding(0, 8),
+				s.Align(s.Center),
+			).Children(func() {
+				btn := ui.ButtonBase().
+					Label(fmt.Sprintf("Hidden (%d)", count)).
+					Expanded(open).
+					OnClick(onToggle).
+					Style(
+						s.Gap(4),
+						s.Align(s.Center),
+						s.Padding(2, 4),
+						s.Radius(theme.RadiusSm),
+						s.Cursor(s.CursorPointer),
+						s.Hover(s.Background(p.BgHover)),
+					)
+				btn.Children(func() {
+					vecChevron(open, p.TextMuted)
+					vecEyeOff(p.TextMuted)
+					ui.Text(fmt.Sprintf("HIDDEN (%d)", count)).Style(
+						s.FontSize(p.FontCaption),
+						s.FontWeight(s.Semibold),
+						s.LetterSpacing(0.6),
+						s.TextColor(p.TextMuted),
+						s.SingleLine(true),
+					)
+				})
+			})
+		})
+	})
+}
+
+func sidebarHiddenItemRow(palette func() theme.Palette, entry app.HiddenEntry, hostBadge string, act Actions) {
+	kindLabel := "Repo"
+	if entry.IsDir {
+		kindLabel = "Dir"
+	}
+	ui.DynamicOn(palette, func(p theme.Palette) {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(p.WorktreeRowHeight),
+			s.Padding(0, 8, 0, 12),
+			s.Margin(0, 4),
+			s.Gap(5),
+			s.Align(s.Center),
+			s.Radius(theme.RadiusSm),
+			s.Hover(s.Background(p.BgHover)),
+		).Children(func() {
+			Badge(p, kindLabel, p.TextMuted, p.BgControl)
+			ui.Text(entry.Label).Tooltip(entry.Value).Style(
+				s.Grow(1),
+				s.MinWidth(0),
+				s.FontSize(p.FontBodySm),
+				s.TextColor(p.TextMuted),
+				s.SingleLine(true),
+				s.Ellipsis("…"),
+			)
+			if hostBadge != "" {
+				Badge(p, hostBadge, p.TextMuted, p.BgControl, s.MaxWidth(72), s.Ellipsis("…"))
+			}
+			MiniAction(p, "Unhide", "Unhide "+entry.Label, false, func() {
+				if act.UnhideEntry != nil {
+					act.UnhideEntry(entry)
+				}
+			})
+		})
+	})
+}
+
+func sidebarRepoRow(palette func() theme.Palette, read func() *ViewModel, repo model.RepoSummary, act Actions, width func() float32, activePane ...func() bool) {
+	sidebarHostRepoRow(palette, read, app.LocalHostID, app.HostKindLocal, false, false, "", repo, act, width, activePane...)
+}
+
+func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, hostID string, hostKind app.HostKind, nested, pinned bool, hostBadge string, repo model.RepoSummary, act Actions, width func() float32, activePane ...func() bool) {
 	hostID = cmp.Or(hostID, app.LocalHostID)
 	isRemote := hostID != app.LocalHostID
 	branch, branchTip := repo.Branch, repo.Branch
@@ -889,7 +1300,9 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 		return read().IsSelectedRepo(hostID, repo.Path)
 	}
 	active := func() bool { return paneActive(activePane...) }
-	hasWorktrees := repo.WorktreeCount > 1 || len(repo.Worktrees) > 0
+	hasWorktrees := !pinned && repoHasWorktrees(repo)
+	isCleanSynced := repo.StagedCount == 0 && repo.UnstagedCount == 0 && repo.UntrackedCount == 0 &&
+		repo.Ahead == 0 && repo.Behind == 0 && repo.WorktreeCount <= 1
 	var tokens int
 	for _, count := range []int{repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount, repo.Ahead, repo.Behind, repo.WorktreeCount - 1} {
 		if count > 0 {
@@ -978,6 +1391,21 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 		m.Item("New Worktree…").OnClick(withRepo(act.OpenCreateWorktreeModal))
 		m.Item("Inspect Health…").OnClick(withRepo(act.OpenHealthModal))
 		m.Separator()
+		pinLabel := "Pin Repository"
+		if pinned || app.RepoPinned(hostID, repo.Path, read().Config) {
+			pinLabel = "Unpin Repository"
+		}
+		m.Item(pinLabel).Disabled(act.TogglePinRepo == nil).OnClick(func() {
+			if act.TogglePinRepo != nil {
+				act.TogglePinRepo(hostID, repo.Path)
+			}
+		})
+		m.Item("Hide Repository").Disabled(act.HideRepo == nil).OnClick(func() {
+			if act.HideRepo != nil {
+				act.HideRepo(hostID, repo.Path)
+			}
+		})
+		m.Separator()
 		if !isRemote {
 			m.Item("Open in " + read().gitGUILabel()).Disabled(read().externalApps().GitGUI == "").OnClick(withRepo(func() {
 				if act.OpenExternal != nil {
@@ -1012,18 +1440,26 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 			palette theme.Palette
 			open    bool
 		}
-		ui.DynamicOn(func() disclosure { return disclosure{palette(), read().IsRepoExpanded(hostID, repo.Path)} }, func(key disclosure) {
+		ui.DynamicOn(func() disclosure { return disclosure{palette(), hasWorktrees && read().IsRepoExpanded(hostID, repo.Path)} }, func(key disclosure) {
 			if hasWorktrees {
 				MiniAction(key.palette, "", "Toggle worktrees", false, toggleThisExpand, func(color s.Color) ui.Element { return vecChevron(key.open, color) }).
 					Style(s.Width(16), s.MinWidth(16), s.Padding(0))
+			} else if pinned {
+				ui.Row().Style(s.Width(16), s.Height(16), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+					vecPin(key.palette.TextMuted)
+				})
 			} else {
 				ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true))
 			}
 		})
 
 		// Clickable repo body.
+		rowLabel := "Repository " + repo.Name
+		if pinned {
+			rowLabel = "Pinned repository " + repo.Name
+		}
 		rowBtn := ui.ButtonBase().
-			Label("Repository "+repo.Name).
+			Label(rowLabel).
 			Tooltip(func() string {
 				if compact() {
 					return repo.Name + " · " + branchTip
@@ -1089,9 +1525,14 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 				if narrow {
 					return
 				}
+				if hostBadge != "" {
+					Badge(p, hostBadge, p.TextMuted, p.BgControl, s.MaxWidth(76), s.Ellipsis("…"))
+				}
 				branchCol := p.TextSecondary
 				if detached {
 					branchCol = p.Modified
+				} else if isCleanSynced {
+					branchCol = p.TextMuted
 				}
 				branchText := ui.Text(branch).Style(
 					s.MinWidth(28),
@@ -1115,8 +1556,7 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 			operation model.RepoOperationKind
 		}
 		ui.DynamicOn(func() telemetry { return telemetry{palette(), read().RepoOperation(hostID, repo.Path)} }, func(key telemetry) {
-			if repo.StagedCount == 0 && repo.UnstagedCount == 0 && repo.UntrackedCount == 0 &&
-				repo.Ahead == 0 && repo.Behind == 0 && repo.WorktreeCount <= 1 && key.operation == model.OpNone {
+			if isCleanSynced && key.operation == model.OpNone {
 				return
 			}
 			p := key.palette
@@ -1150,6 +1590,19 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 					button.Children(func() { telemetryNum(p, label, p.Behind) })
 				}
 			})
+		})
+		type newWorktreeKey struct {
+			palette theme.Palette
+			show    bool
+		}
+		ui.DynamicOn(func() newWorktreeKey {
+			return newWorktreeKey{palette: palette(), show: hovered.Get() && !compact()}
+		}, func(key newWorktreeKey) {
+			if !key.show {
+				return
+			}
+			MiniAction(key.palette, "", "New Worktree…", false, withRepo(act.OpenCreateWorktreeModal), vecPlus).
+				Style(s.Width(18), s.MinWidth(18), s.Padding(0))
 		})
 		selectionRail(3, func() s.Color {
 			if selected() && active() {
@@ -1370,56 +1823,6 @@ func sidebarHostWorktreeRow(palette func() theme.Palette, read func() *ViewModel
 					return palette().Accent
 				}
 				return s.Transparent
-			})
-		})
-}
-
-func sidebarAddWorktreeRow(p theme.Palette, vm ViewModel, repo model.RepoSummary, act Actions) {
-	sidebarHostAddWorktreeRow(p, vm, app.LocalHostID, repo, act)
-}
-
-func sidebarHostAddWorktreeRow(p theme.Palette, vm ViewModel, hostID string, repo model.RepoSummary, act Actions) {
-	hostID = cmp.Or(hostID, app.LocalHostID)
-	isRemote := hostID != app.LocalHostID
-	repoPath := repo.Path
-	ui.Row().
-		Style(
-			s.Height(p.WorktreeRowHeight-2),
-			s.Padding(0, 8, 0, 30),
-			s.Margin(0, 4),
-			s.Align(s.Center),
-		).
-		Draw(func(painter *ui.Painter, r ui.Rect) {
-			drawGraftRail(painter, r, p.BorderStrong, true)
-		}).
-		Children(func() {
-			btn := ui.ButtonBase().Style(
-				s.Height(p.WorktreeRowHeight-4),
-				s.Padding(0, 6),
-				s.Align(s.Center),
-				s.Radius(theme.RadiusSm),
-				s.Cursor(s.CursorPointer),
-				s.Hover(s.Background(p.BgHover)),
-			)
-			btn = btn.OnClick(func() {
-				if vm.ActiveHostID() != hostID || vm.SelectedRepoPath != repoPath {
-					if act.SelectHostRepo != nil && (isRemote || act.SelectRepo == nil) {
-						act.SelectHostRepo(hostID, repoPath)
-					} else if act.SelectRepo != nil {
-						act.SelectRepo(repoPath)
-					}
-				}
-				if act.OpenCreateWorktreeModal != nil {
-					act.OpenCreateWorktreeModal()
-				}
-			})
-			btn.Children(func() {
-				ui.Text("+ New Worktree").Style(
-					s.FontSize(p.FontCaption),
-					s.FontWeight(s.Medium),
-					s.TextColor(p.Accent),
-					s.SingleLine(true),
-				)
 			})
 		})
 }
