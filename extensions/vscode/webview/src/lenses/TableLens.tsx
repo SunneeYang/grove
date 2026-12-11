@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { CloseIcon } from '../icons/GroveIcons';
 import type { TableColumn, TableDiff, TableRow } from '../types';
@@ -8,6 +8,7 @@ export interface TableLensProps {
   table: TableDiff;
   rawText?: string;
   filePath: string;
+  enhancing?: boolean;
   onReloadOptions?: (opts: { tableFormat?: string; tableKeyColumn?: string }) => void;
 }
 
@@ -35,6 +36,7 @@ export function TableLens({
   table,
   rawText,
   filePath,
+  enhancing = false,
   onReloadOptions,
 }: TableLensProps) {
   const [sheetIdx, setSheetIdx] = useState(0);
@@ -44,6 +46,30 @@ export function TableLens({
   const [viewMode, setViewMode] = useState<'table' | 'raw'>('table');
   const [inspected, setInspected] = useState<InspectedCell | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const prevFilePathRef = useRef(filePath);
+  const savedScrollRef = useRef({ top: 0, left: 0 });
+
+  // Preserve scroll position on Phase 1 -> Phase 2 upgrade or SWR refresh for the same file.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (prevFilePathRef.current !== filePath) {
+      prevFilePathRef.current = filePath;
+      savedScrollRef.current = { top: 0, left: 0 };
+      if (el) {
+        el.scrollTop = 0;
+        el.scrollLeft = 0;
+      }
+      return;
+    }
+    if (el) {
+      if (savedScrollRef.current.top > 0 && el.scrollTop !== savedScrollRef.current.top) {
+        el.scrollTop = savedScrollRef.current.top;
+      }
+      if (savedScrollRef.current.left > 0 && el.scrollLeft !== savedScrollRef.current.left) {
+        el.scrollLeft = savedScrollRef.current.left;
+      }
+    }
+  }, [table, filePath]);
 
   const sheets = table.Sheets ?? [];
   const activeSheet = sheets[Math.min(sheetIdx, Math.max(0, sheets.length - 1))];
@@ -192,6 +218,11 @@ export function TableLens({
         </div>
 
         <div className="g-toolbar-group" style={{ gap: 6 }}>
+          {enhancing ? (
+            <span className="g-badge g-badge--pine" role="status" aria-live="polite">
+              Enhancing…
+            </span>
+          ) : null}
           {activeSheet ? (
             <div className="g-toolbar-group" style={{ gap: 4 }}>
               {activeSheet.Added > 0 ? <span className="g-badge g-badge--add">+{activeSheet.Added}</span> : null}
@@ -241,6 +272,12 @@ export function TableLens({
         <div
           ref={scrollRef}
           style={{ flex: 1, minHeight: 0, overflow: 'auto', position: 'relative' }}
+          onScroll={(e) => {
+            savedScrollRef.current = {
+              top: e.currentTarget.scrollTop,
+              left: e.currentTarget.scrollLeft,
+            };
+          }}
         >
           <div style={{ minWidth: totalColWidth, position: 'relative' }}>
             {/* Sticky multi-row header (supports Mova 4-row headers) */}

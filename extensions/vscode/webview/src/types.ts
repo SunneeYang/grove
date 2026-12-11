@@ -66,6 +66,7 @@ export type InitMessage = {
   refA?: string;
   refB?: string;
   initialMode?: WorkbenchMode;
+  initialSnapshot?: RepoSnapshot;
 };
 
 export type ContextChangedMessage = {
@@ -90,6 +91,8 @@ export type HostToWebviewMessage =
   | { type: 'rpcResult'; id: string; result?: unknown; error?: { code: number; message: string } }
   | { type: 'confirmResult'; id: string; confirmed: boolean }
   | { type: 'repoChanged'; path: string }
+  | { type: 'snapshotPrefetched'; repoPath: string; worktreePath: string; snapshot: RepoSnapshot }
+  | { type: 'diffPreview'; requestId: string; repoPath: string; path: string; diff: FileDiff }
   | BatchProgressMessage;
 
 // Go model/app RPC payloads (mirrors internal/core/model/model.go & internal/app/loader.go)
@@ -199,6 +202,9 @@ export type RebaseProgress = {
 
 export type RepoSnapshot = {
   Branches: BranchInfo[];
+  Tags?: TagInfo[];
+  Commits?: CommitItem[];
+  HasMore?: boolean;
   Stashes: StashItem[];
   Changes: FileChange[];
   Operation: RepoOperationState;

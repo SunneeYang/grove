@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AllCommitsIcon,
   BranchIcon,
@@ -18,6 +18,7 @@ import {
   getCurrentBranch,
   hasFlowBranchActive,
   patchWorkbenchState,
+  useEffectiveRepoPath,
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
 import {
@@ -75,10 +76,11 @@ function capitalize(s: string): string {
 }
 
 export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
-  const repoPath = useWorkbenchSlice('repoPath');
+  const repoPath = useEffectiveRepoPath();
   const repoName = useWorkbenchSlice('repoName');
   const mode = useWorkbenchSlice('mode');
   const snapshot = useWorkbenchSlice('snapshot');
+  const snapshotRevision = useWorkbenchSlice('snapshotRevision');
   const tags = useWorkbenchSlice('tags');
   const compareA = useWorkbenchSlice('compareA');
   const compareB = useWorkbenchSlice('compareB');
@@ -105,6 +107,26 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
 
   const railRef = useRef<HTMLElement>(null);
   const resizerRef = useRef<HTMLDivElement>(null);
+  const tagsLoadedKeyRef = useRef<string>('');
+
+  // Lazy-load tags only when the Tags section is expanded and snapshot did not populate them.
+  useEffect(() => {
+    if (!sectionsOpen.tags || !repoPath) return;
+    if (snapshot?.Tags && snapshot.Tags.length > 0) return;
+    const loadKey = `${repoPath}:${snapshotRevision}`;
+    if (tagsLoadedKeyRef.current === loadKey) return;
+    tagsLoadedKeyRef.current = loadKey;
+    const ctrl = new AbortController();
+    rpc<TagInfo[] | { tags?: TagInfo[] }>('repo.loadTags', { repoPath }, ctrl.signal)
+      .then((res) => {
+        const loadedTags = Array.isArray(res) ? res : (res?.tags ?? []);
+        patchWorkbenchState({ tags: loadedTags });
+      })
+      .catch(() => {
+        // Tags load on background lane; failures are non-fatal.
+      });
+    return () => ctrl.abort();
+  }, [sectionsOpen.tags, repoPath, snapshot?.Tags, snapshotRevision]);
 
   const flowCfg = snapshot?.Flow;
   const activeFlow = getActiveGitFlow(snapshot);
@@ -244,6 +266,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
     if (!ok) return;
     try {
       await rpc('branch.tagDelete', { repoPath, name: tag.Name });
+      patchWorkbenchState({ tags: tags.filter((item) => item.Name !== tag.Name) });
       notify('info', `Deleted tag ${tag.Name}`);
       onRefresh();
     } catch (err) {

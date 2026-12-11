@@ -14,62 +14,139 @@ import {
   patchWorkbenchState,
   updateDiffOptions,
   useWorkbenchSlice,
+  type WorkbenchState,
 } from './store/useWorkbenchStore';
 import type {
   DiffTarget,
   FileDiff,
   InitMessage,
   RepoSnapshot,
-  TagInfo,
 } from './types';
 import { isAbortError, onHostMessage, rpc, sendReady } from './vscodeApi';
+
+const REPO_CHANGED_DEBOUNCE_MS = 120;
+
+function normalizePath(p?: string): string {
+  return p ? p.replace(/\\/g, '/').replace(/\/+$/, '') : '';
+}
 
 export function App() {
   const init = useWorkbenchSlice('init');
   const repoPath = useWorkbenchSlice('repoPath');
+  const worktreePath = useWorkbenchSlice('worktreePath');
   const mode = useWorkbenchSlice('mode');
   const railOpen = useWorkbenchSlice('railOpen');
   const selectedTarget = useWorkbenchSlice('selectedTarget');
   const diff = useWorkbenchSlice('diff');
   const diffLoading = useWorkbenchSlice('diffLoading');
+  const diffEnhancing = useWorkbenchSlice('diffEnhancing');
   const diffError = useWorkbenchSlice('diffError');
   const diffOptions = useWorkbenchSlice('diffOptions');
   const authModalOpen = useWorkbenchSlice('authModalOpen');
+
+  const effectivePath = worktreePath || repoPath;
 
   const [refreshTick, setRefreshTick] = useState(0);
   const [tableOpts, setTableOpts] = useState<{ tableFormat?: string; tableKeyColumn?: string }>({});
   const snapshotAbortRef = useRef<AbortController | null>(null);
   const diffAbortRef = useRef<AbortController | null>(null);
+  const diffRequestIdRef = useRef<string | null>(null);
+  const prevDiffTargetKeyRef = useRef<string>('');
+  const refreshTickRef = useRef(0);
+  const forceRefreshRef = useRef(false);
+  const prefetchedKeyRef = useRef<string | null>(null);
+  const repoChangedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  refreshTickRef.current = refreshTick;
 
   const triggerRefresh = useCallback(() => {
+    forceRefreshRef.current = true;
     setRefreshTick((n) => n + 1);
   }, []);
 
-  const applyInit = useCallback((msg: InitMessage) => {
-    const target: DiffTarget | null = msg.filePath
-      ? {
-          filePath: msg.filePath,
-          staged: msg.staged,
-          commitHash: msg.commitHash,
-          refA: msg.refA,
-          refB: msg.refB,
-        }
-      : null;
+  const applySnapshot = useCallback((snap: RepoSnapshot, initMsg?: InitMessage | null) => {
+    const cur = getWorkbenchState();
+    const activeInit = initMsg ?? cur.init;
+    const changes = snap?.Changes ?? [];
+    const patch: Partial<WorkbenchState> = {
+      snapshot: snap,
+      snapshotRevision: cur.snapshotRevision + 1,
+      snapshotLoading: false,
+      snapshotError: null,
+    };
 
-    patchWorkbenchState({
-      init: msg,
-      repoPath: msg.repoPath,
-      worktreePath: msg.worktreePath,
-      repoName: msg.repoName,
-      mode: msg.initialMode ?? 'changes',
-      selectedTarget: target,
-      selectedCommit: null,
-      compareA: msg.refA ? { Hash: msg.refA, ShortHash: msg.refA.slice(0, 7), Author: '', Date: '', Subject: msg.refA } : null,
-      compareB: msg.refB ? { Hash: msg.refB, ShortHash: msg.refB.slice(0, 7), Author: '', Date: '', Subject: msg.refB } : null,
-      diff: null,
-      diffError: null,
-    });
+    if (snap?.Tags && snap.Tags.length > 0) {
+      patch.tags = snap.Tags;
+    }
+
+    // Adaptive landing: if no explicit initialMode and clean repo on initial load, open All Commits
+    if (!cur.snapshot && !activeInit?.initialMode && changes.length === 0) {
+      patch.mode = 'graph';
+    }
+
+    // Auto-select first changed file when in Local Changes and none selected
+    if (
+      (patch.mode ?? cur.mode) === 'changes' &&
+      changes.length > 0 &&
+      (!cur.selectedTarget ||
+        !changes.some(
+          (c) =>
+            c.Path === cur.selectedTarget?.filePath &&
+            c.Staged === Boolean(cur.selectedTarget?.staged),
+        ))
+    ) {
+      patch.selectedTarget = { filePath: changes[0].Path, staged: changes[0].Staged };
+    }
+
+    patchWorkbenchState(patch);
   }, []);
+
+  const applyInit = useCallback(
+    (msg: InitMessage) => {
+      const target: DiffTarget | null = msg.filePath
+        ? {
+            filePath: msg.filePath,
+            staged: msg.staged,
+            commitHash: msg.commitHash,
+            refA: msg.refA,
+            refB: msg.refB,
+          }
+        : null;
+
+      prevDiffTargetKeyRef.current = '';
+      patchWorkbenchState({
+        init: msg,
+        repoPath: msg.repoPath,
+        worktreePath: msg.worktreePath,
+        repoName: msg.repoName,
+        mode: msg.initialMode ?? 'changes',
+        snapshot: null,
+        snapshotError: null,
+        tags: [],
+        selectedTarget: target,
+        selectedCommit: null,
+        compareA: msg.refA
+          ? { Hash: msg.refA, ShortHash: msg.refA.slice(0, 7), Author: '', Date: '', Subject: msg.refA }
+          : null,
+        compareB: msg.refB
+          ? { Hash: msg.refB, ShortHash: msg.refB.slice(0, 7), Author: '', Date: '', Subject: msg.refB }
+          : null,
+        diff: null,
+        diffLoading: false,
+        diffEnhancing: false,
+        diffError: null,
+      });
+
+      if (msg.initialSnapshot) {
+        const normEff = normalizePath(msg.worktreePath || msg.repoPath);
+        prefetchedKeyRef.current = `${msg.view}|${normEff}|${refreshTickRef.current}`;
+        applySnapshot(msg.initialSnapshot, msg);
+      } else {
+        prefetchedKeyRef.current = null;
+      }
+    },
+    [applySnapshot],
+  );
 
   // Host <-> Webview lifecycle handshake
   useEffect(() => {
@@ -78,26 +155,84 @@ export function App() {
         case 'init':
           applyInit(msg);
           break;
+        case 'snapshotPrefetched': {
+          const cur = getWorkbenchState();
+          const curEff = normalizePath(cur.worktreePath || cur.repoPath);
+          const curRepo = normalizePath(cur.repoPath);
+          const msgEff = normalizePath(msg.worktreePath || msg.repoPath);
+          const msgRepo = normalizePath(msg.repoPath);
+          const matches =
+            (Boolean(msgEff) && (msgEff === curEff || msgEff === curRepo)) ||
+            (Boolean(msgRepo) && (msgRepo === curEff || msgRepo === curRepo));
+          if (matches) {
+            snapshotAbortRef.current?.abort();
+            prefetchedKeyRef.current = `${cur.init?.view ?? ''}|${curEff}|${refreshTickRef.current}`;
+            applySnapshot(msg.snapshot);
+          }
+          break;
+        }
+        case 'diffPreview': {
+          if (msg.requestId && msg.requestId === diffRequestIdRef.current) {
+            patchWorkbenchState({
+              diff: msg.diff,
+              diffLoading: false,
+              diffEnhancing: true,
+              diffError: null,
+            });
+          }
+          break;
+        }
         case 'contextChanged': {
-          patchWorkbenchState({
-            repoPath: msg.repoPath,
-            worktreePath: msg.worktreePath,
-            repoName: msg.repoName,
-            mode: msg.preferredMode ?? getWorkbenchState().mode,
-            selectedTarget: null,
-            selectedCommit: null,
-            compareA: null,
-            compareB: null,
-            diff: null,
-            diffError: null,
-          });
+          const cur = getWorkbenchState();
+          const sameContext =
+            normalizePath(msg.repoPath) === normalizePath(cur.repoPath) &&
+            normalizePath(msg.worktreePath) === normalizePath(cur.worktreePath);
+          if (sameContext) {
+            patchWorkbenchState({
+              repoName: msg.repoName || cur.repoName,
+              ...(msg.preferredMode ? { mode: msg.preferredMode } : {}),
+            });
+          } else {
+            prevDiffTargetKeyRef.current = '';
+            patchWorkbenchState({
+              repoPath: msg.repoPath,
+              worktreePath: msg.worktreePath,
+              repoName: msg.repoName,
+              mode: msg.preferredMode ?? cur.mode,
+              snapshot: null,
+              snapshotError: null,
+              tags: [],
+              selectedTarget: null,
+              selectedCommit: null,
+              compareA: null,
+              compareB: null,
+              diff: null,
+              diffLoading: false,
+              diffEnhancing: false,
+              diffError: null,
+            });
+          }
           setRefreshTick((n) => n + 1);
           break;
         }
         case 'repoChanged': {
-          const cur = getWorkbenchState().repoPath;
-          if (!msg.path || !cur || msg.path === cur) {
-            setRefreshTick((n) => n + 1);
+          const cur = getWorkbenchState();
+          const incoming = normalizePath(msg.path);
+          const curRepo = normalizePath(cur.repoPath);
+          const curWorktree = normalizePath(cur.worktreePath);
+          if (
+            !incoming ||
+            (!curRepo && !curWorktree) ||
+            incoming === curRepo ||
+            incoming === curWorktree
+          ) {
+            if (repoChangedTimerRef.current !== null) {
+              clearTimeout(repoChangedTimerRef.current);
+            }
+            repoChangedTimerRef.current = setTimeout(() => {
+              repoChangedTimerRef.current = null;
+              setRefreshTick((n) => n + 1);
+            }, REPO_CHANGED_DEBOUNCE_MS);
           }
           break;
         }
@@ -108,46 +243,45 @@ export function App() {
     });
 
     sendReady();
-    return unsubscribe;
-  }, [applyInit]);
+    return () => {
+      if (repoChangedTimerRef.current !== null) {
+        clearTimeout(repoChangedTimerRef.current);
+        repoChangedTimerRef.current = null;
+      }
+      unsubscribe();
+    };
+  }, [applyInit, applySnapshot]);
 
-  // Load repository snapshot + tags for workbench view
+  // Load repository snapshot for workbench view (tags are loaded from snapshot or lazily in RepoNavigator)
   useEffect(() => {
-    if (!init || init.view !== 'workbench' || !repoPath) return;
+    if (!init || init.view !== 'workbench' || !effectivePath) return;
+
+    const effectKey = `${init.view}|${normalizePath(effectivePath)}|${refreshTick}`;
+    if (prefetchedKeyRef.current === effectKey && !forceRefreshRef.current) {
+      prefetchedKeyRef.current = null;
+      return;
+    }
+    prefetchedKeyRef.current = null;
+
+    const forceRefresh = forceRefreshRef.current;
+    forceRefreshRef.current = false;
+
     snapshotAbortRef.current?.abort();
     const ctrl = new AbortController();
     snapshotAbortRef.current = ctrl;
 
-    patchWorkbenchState({ snapshotLoading: true, snapshotError: null });
-    rpc<RepoSnapshot>('repo.loadSnapshot', { repoPath }, ctrl.signal)
+    // SWR: only show loading state when switching to a brand-new repo without cached snapshot
+    patchWorkbenchState({
+      snapshotLoading: !getWorkbenchState().snapshot,
+      snapshotError: null,
+    });
+    rpc<RepoSnapshot>(
+      'repo.loadSnapshot',
+      forceRefresh ? { repoPath: effectivePath, forceRefresh: true } : { repoPath: effectivePath },
+      ctrl.signal,
+    )
       .then((snap) => {
-        const cur = getWorkbenchState();
-        const changes = snap?.Changes ?? [];
-        const patch: Parameters<typeof patchWorkbenchState>[0] = {
-          snapshot: snap,
-          snapshotLoading: false,
-        };
-
-        // Adaptive landing: if no explicit initialMode and clean repo on initial load, open All Commits
-        if (!cur.snapshot && !init.initialMode && changes.length === 0) {
-          patch.mode = 'graph';
-        }
-
-        // Auto-select first changed file when in Local Changes and none selected
-        if (
-          (patch.mode ?? cur.mode) === 'changes' &&
-          changes.length > 0 &&
-          (!cur.selectedTarget ||
-            !changes.some(
-              (c) =>
-                c.Path === cur.selectedTarget?.filePath &&
-                c.Staged === Boolean(cur.selectedTarget?.staged),
-            ))
-        ) {
-          patch.selectedTarget = { filePath: changes[0].Path, staged: changes[0].Staged };
-        }
-
-        patchWorkbenchState(patch);
+        applySnapshot(snap);
       })
       .catch((err) => {
         if (isAbortError(err)) return;
@@ -157,21 +291,12 @@ export function App() {
         });
       });
 
-    rpc<TagInfo[] | { tags?: TagInfo[] }>('repo.loadTags', { repoPath }, ctrl.signal)
-      .then((res) => {
-        const loadedTags = Array.isArray(res) ? res : (res?.tags ?? []);
-        patchWorkbenchState({ tags: loadedTags });
-      })
-      .catch(() => {
-        // Tags load on background lane; failures are non-fatal.
-      });
-
     return () => ctrl.abort();
-  }, [init?.view, repoPath, refreshTick]);
+  }, [init?.view, effectivePath, refreshTick, applySnapshot]);
 
   // Load selected file diff (works for both Workbench and standalone Lens views)
   useEffect(() => {
-    if (!init || init.view === 'auth' || !repoPath || !selectedTarget?.filePath) return;
+    if (!init || init.view === 'auth' || !effectivePath || !selectedTarget?.filePath) return;
 
     diffAbortRef.current?.abort();
     const ctrl = new AbortController();
@@ -185,12 +310,42 @@ export function App() {
           ? 'commit'
           : 'working';
 
-    patchWorkbenchState({ diffLoading: true, diffError: null });
+    const targetKey = [
+      normalizePath(effectivePath),
+      selectedTarget.filePath,
+      selectedTarget.staged ? '1' : '0',
+      selectedTarget.commitHash ?? '',
+      selectedTarget.refA ?? '',
+      selectedTarget.refB ?? '',
+      selectedTarget.stashRef ?? '',
+    ].join('\0');
+    const isSameTarget =
+      targetKey === prevDiffTargetKeyRef.current && Boolean(getWorkbenchState().diff);
+    prevDiffTargetKeyRef.current = targetKey;
+
+    if (isSameTarget) {
+      patchWorkbenchState({ diffLoading: false, diffEnhancing: false, diffError: null });
+    } else {
+      patchWorkbenchState({ diff: null, diffLoading: true, diffEnhancing: false, diffError: null });
+    }
+
+    const matched =
+      kind === 'working'
+        ? getWorkbenchState().snapshot?.Changes?.find(
+            (c) =>
+              c.Path === selectedTarget.filePath &&
+              c.Staged === Boolean(selectedTarget.staged),
+          )
+        : undefined;
+
+    let reqId: string | null = null;
     rpc<FileDiff | { diff?: FileDiff }>(
       'diff.getFile',
       {
-        repoPath,
+        repoPath: effectivePath,
         path: selectedTarget.filePath,
+        ...(matched?.Status ? { status: matched.Status } : {}),
+        ...(matched?.OldPath ? { oldPath: matched.OldPath } : {}),
         kind,
         staged: selectedTarget.staged,
         commitHash: selectedTarget.commitHash,
@@ -199,33 +354,51 @@ export function App() {
         stashRef: selectedTarget.stashRef,
         ignoreWhitespace: diffOptions.ignoreWhitespace,
         contextLines: diffOptions.fullFile ? 999999 : diffOptions.contextLines,
+        fullFile: diffOptions.fullFile,
         highlight: true,
         format: tableOpts.tableFormat,
         keys: tableOpts.tableKeyColumn ? [tableOpts.tableKeyColumn] : undefined,
       },
       ctrl.signal,
+      (id) => {
+        reqId = id;
+        diffRequestIdRef.current = id;
+      },
     )
       .then((res) => {
+        if (diffRequestIdRef.current === reqId) {
+          diffRequestIdRef.current = null;
+        }
         const fileDiff = res && 'diff' in res && res.diff ? res.diff : (res as FileDiff);
-        patchWorkbenchState({ diff: fileDiff, diffLoading: false });
+        patchWorkbenchState({ diff: fileDiff, diffLoading: false, diffEnhancing: false });
       })
       .catch((err) => {
+        if (diffRequestIdRef.current === reqId) {
+          diffRequestIdRef.current = null;
+        }
         if (isAbortError(err)) return;
         patchWorkbenchState({
           diffLoading: false,
+          diffEnhancing: false,
           diffError: err instanceof Error ? err.message : String(err),
         });
       });
 
-    return () => ctrl.abort();
+    return () => {
+      if (diffRequestIdRef.current === reqId) {
+        diffRequestIdRef.current = null;
+      }
+      ctrl.abort();
+    };
   }, [
     init?.view,
-    repoPath,
+    effectivePath,
     selectedTarget?.filePath,
     selectedTarget?.staged,
     selectedTarget?.commitHash,
     selectedTarget?.refA,
     selectedTarget?.refB,
+    selectedTarget?.stashRef,
     diffOptions.ignoreWhitespace,
     diffOptions.contextLines,
     diffOptions.fullFile,
@@ -255,10 +428,11 @@ export function App() {
       <div className="g-shell" data-view={init.view}>
         <DiffLensRouter
           standalone
-          repoPath={repoPath}
+          repoPath={effectivePath}
           target={selectedTarget}
           diff={diff}
           loading={diffLoading}
+          enhancing={diffEnhancing}
           error={diffError}
           options={diffOptions}
           onUpdateOptions={updateDiffOptions}

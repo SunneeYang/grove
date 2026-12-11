@@ -3,8 +3,10 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { BranchIcon, ExternalIcon, SearchIcon } from '../icons/GroveIcons';
 import { DiffLensRouter } from '../lenses/DiffLensRouter';
 import {
+  getWorkbenchState,
   patchWorkbenchState,
   updateDiffOptions,
+  useEffectiveRepoPath,
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
 import type { CommitGraphRow, CommitItem, FileChange } from '../types';
@@ -80,31 +82,81 @@ export function CommitGraphStage({
   onRefresh,
   onReloadDiffOptions,
 }: CommitGraphStageProps) {
-  const repoPath = useWorkbenchSlice('repoPath');
+  const repoPath = useEffectiveRepoPath();
+  const snapshot = useWorkbenchSlice('snapshot');
+  const snapshotRevision = useWorkbenchSlice('snapshotRevision');
   const selectedCommit = useWorkbenchSlice('selectedCommit');
   const selectedTarget = useWorkbenchSlice('selectedTarget');
   const compareA = useWorkbenchSlice('compareA');
   const compareB = useWorkbenchSlice('compareB');
   const diff = useWorkbenchSlice('diff');
   const diffLoading = useWorkbenchSlice('diffLoading');
+  const diffEnhancing = useWorkbenchSlice('diffEnhancing');
   const diffError = useWorkbenchSlice('diffError');
   const diffOptions = useWorkbenchSlice('diffOptions');
 
   const [sortOrder, setSortOrder] = useState<'date' | 'topo'>('date');
   const [query, setQuery] = useState('');
-  const [commits, setCommits] = useState<CommitItem[]>([]);
-  const [hasMore, setHasMore] = useState(false);
+  const [commits, setCommits] = useState<CommitItem[]>(() => snapshot?.Commits ?? []);
+  const [hasMore, setHasMore] = useState(() => Boolean(snapshot?.HasMore));
   const [loading, setLoading] = useState(false);
   const [commitFiles, setCommitFiles] = useState<FileChange[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
 
   const listRef = useRef<HTMLDivElement>(null);
+  const commitsRef = useRef<CommitItem[]>(commits);
+  const prevRepoRef = useRef<string>(repoPath);
+  const prevDefaultViewRef = useRef<boolean>(true);
 
   useEffect(() => {
     if (!repoPath) return;
+    const trimmed = query.trim();
+
+    // Default view consumes snapshot.Commits directly — zero redundant history.listCommits waterfall
+    // and live ref updates after Push / Commit / Pull / Git Flow / watcher.
+    if (!trimmed && sortOrder === 'date') {
+      if (!snapshot) return;
+      const snapCommits = snapshot.Commits ?? [];
+      const snapHasMore = Boolean(snapshot.HasMore);
+      const prev = commitsRef.current;
+      const repoChanged = prevRepoRef.current !== repoPath;
+      const wasDefaultView = prevDefaultViewRef.current;
+      prevRepoRef.current = repoPath;
+      prevDefaultViewRef.current = true;
+
+      const preserveTail =
+        !repoChanged &&
+        wasDefaultView &&
+        prev.length > snapCommits.length &&
+        snapCommits.length > 0 &&
+        prev[snapCommits.length - 1]?.Hash === snapCommits[snapCommits.length - 1]?.Hash;
+
+      const next = preserveTail
+        ? [...snapCommits, ...prev.slice(snapCommits.length)]
+        : snapCommits;
+      commitsRef.current = next;
+      setCommits(next);
+      if (!preserveTail) {
+        setHasMore(snapHasMore);
+      }
+      setLoading(false);
+
+      const curSelected = getWorkbenchState().selectedCommit;
+      if (curSelected) {
+        const matched = next.find((c) => c.Hash === curSelected.Hash);
+        if (matched && matched !== curSelected) {
+          patchWorkbenchState({ selectedCommit: matched });
+        }
+      } else if (next.length > 0) {
+        patchWorkbenchState({ selectedCommit: next[0] });
+      }
+      return;
+    }
+
+    prevRepoRef.current = repoPath;
+    prevDefaultViewRef.current = false;
     const ctrl = new AbortController();
     setLoading(true);
-    const trimmed = query.trim();
     const method = trimmed ? 'history.searchCommits' : 'history.listCommits';
     rpc<{ commits?: CommitItem[]; items?: CommitItem[]; hasMore?: boolean } | CommitItem[]>(
       method,
@@ -113,9 +165,16 @@ export function CommitGraphStage({
     )
       .then((res) => {
         const items = Array.isArray(res) ? res : (res?.commits ?? res?.items ?? []);
+        commitsRef.current = items;
         setCommits(items);
         setHasMore(Array.isArray(res) ? items.length >= 200 : Boolean(res?.hasMore));
-        if (items.length > 0 && !selectedCommit) {
+        const curSelected = getWorkbenchState().selectedCommit;
+        if (curSelected) {
+          const matched = items.find((c) => c.Hash === curSelected.Hash);
+          if (matched && matched !== curSelected) {
+            patchWorkbenchState({ selectedCommit: matched });
+          }
+        } else if (items.length > 0) {
           patchWorkbenchState({ selectedCommit: items[0] });
         }
       })
@@ -127,7 +186,7 @@ export function CommitGraphStage({
       .finally(() => setLoading(false));
 
     return () => ctrl.abort();
-  }, [repoPath, sortOrder, query]);
+  }, [repoPath, sortOrder, query, snapshot, snapshotRevision]);
 
   useEffect(() => {
     if (!repoPath || !selectedCommit) {
@@ -170,7 +229,9 @@ export function CommitGraphStage({
         { repoPath, sort: sortOrder, limit: 200, skip: commits.length },
       );
       const next = Array.isArray(res) ? res : (res?.commits ?? []);
-      setCommits((prev) => [...prev, ...next]);
+      const combined = [...commitsRef.current, ...next];
+      commitsRef.current = combined;
+      setCommits(combined);
       setHasMore(Array.isArray(res) ? next.length >= 200 : Boolean(res?.hasMore));
     } catch (err) {
       notify('error', 'Load more failed', err instanceof Error ? err.message : String(err));
@@ -425,6 +486,7 @@ export function CommitGraphStage({
                   target={selectedTarget}
                   diff={diff}
                   loading={diffLoading}
+                  enhancing={diffEnhancing}
                   error={diffError}
                   options={diffOptions}
                   onUpdateOptions={updateDiffOptions}

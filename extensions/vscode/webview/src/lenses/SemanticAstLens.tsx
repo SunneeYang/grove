@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDownIcon,
@@ -22,6 +22,7 @@ export interface SemanticAstLensProps {
   repoPath: string;
   target: DiffTarget;
   diff: FileDiff;
+  enhancing?: boolean;
   options: DiffViewOptions;
   onUpdateOptions: (partial: Partial<DiffViewOptions>) => void;
   onRefresh?: () => void;
@@ -86,6 +87,7 @@ export function SemanticAstLens({
   repoPath,
   target,
   diff,
+  enhancing = false,
   options,
   onUpdateOptions,
   onRefresh,
@@ -101,6 +103,39 @@ export function SemanticAstLens({
   const scrollRef = useRef<HTMLDivElement>(null);
   const minimapRef = useRef<HTMLDivElement>(null);
   const thumbRef = useRef<HTMLDivElement>(null);
+
+  const fileKey = [
+    target.filePath,
+    target.staged ? '1' : '0',
+    target.commitHash ?? '',
+    target.refA ?? '',
+    target.refB ?? '',
+    target.stashRef ?? '',
+  ].join('\0');
+  const prevFileKeyRef = useRef(fileKey);
+  const savedScrollTopRef = useRef(0);
+  const userChoseModeRef = useRef(false);
+
+  // Preserve scrollTop when diff upgrades Phase 1 -> Phase 2 or SWR-refreshes on the same file.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (prevFileKeyRef.current !== fileKey) {
+      prevFileKeyRef.current = fileKey;
+      savedScrollTopRef.current = 0;
+      userChoseModeRef.current = false;
+      setExpandedGaps({});
+      setExpandedMoves({});
+      setDataMode(hasSemanticData ? 'semantic' : 'text');
+      if (el) el.scrollTop = 0;
+      return;
+    }
+    if (hasSemanticData && !userChoseModeRef.current) {
+      setDataMode('semantic');
+    }
+    if (el && savedScrollTopRef.current > 0 && el.scrollTop !== savedScrollTopRef.current) {
+      el.scrollTop = savedScrollTopRef.current;
+    }
+  }, [diff, fileKey, hasSemanticData]);
 
   const fmtHunks = useMemo(
     () => new Set(diff.Structure?.FormattingHunks ?? []),
@@ -299,14 +334,20 @@ export function SemanticAstLens({
               <button
                 type="button"
                 className={dataMode === 'text' ? 'is-active' : ''}
-                onClick={() => setDataMode('text')}
+                onClick={() => {
+                  userChoseModeRef.current = true;
+                  setDataMode('text');
+                }}
               >
                 Text
               </button>
               <button
                 type="button"
                 className={dataMode === 'semantic' ? 'is-active' : ''}
-                onClick={() => setDataMode('semantic')}
+                onClick={() => {
+                  userChoseModeRef.current = true;
+                  setDataMode('semantic');
+                }}
               >
                 Semantic
               </button>
@@ -336,6 +377,11 @@ export function SemanticAstLens({
         </div>
 
         <div className="g-toolbar-group" style={{ gap: 6 }}>
+          {enhancing ? (
+            <span className="g-badge g-badge--pine" role="status" aria-live="polite">
+              Enhancing…
+            </span>
+          ) : null}
           {diff.Structure?.Language ? (
             <span className="g-badge">{diff.Structure.Language}</span>
           ) : null}
@@ -500,7 +546,13 @@ export function SemanticAstLens({
 
       {/* Main virtualized scroll body + 10px overview minimap */}
       <div style={{ flex: 1, minHeight: 0, display: 'flex', position: 'relative' }}>
-        <div ref={scrollRef} style={{ flex: 1, minWidth: 0, overflow: 'auto' }}>
+        <div
+          ref={scrollRef}
+          style={{ flex: 1, minWidth: 0, overflow: 'auto' }}
+          onScroll={(e) => {
+            savedScrollTopRef.current = e.currentTarget.scrollTop;
+          }}
+        >
           {dataMode === 'semantic' && hasSemanticData ? (
             <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
               {virtualizer.getVirtualItems().map((item) => {

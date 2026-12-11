@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { BranchIcon, CloseIcon, WarnTriangleIcon } from '../icons/GroveIcons';
 import {
   patchWorkbenchState,
+  useEffectiveRepoPath,
   useWorkbenchSlice,
   type GitFlowDialogState,
 } from '../store/useWorkbenchStore';
@@ -40,7 +41,7 @@ function flowKindInfo(cfg: GitFlowConfig, kind: GitFlowKind) {
 
 export function GitFlowDialog({ onRefresh }: GitFlowDialogProps) {
   const dialog = useWorkbenchSlice('gitFlowDialog');
-  const repoPath = useWorkbenchSlice('repoPath');
+  const repoPath = useEffectiveRepoPath();
   const repoName = useWorkbenchSlice('repoName');
   const snapshot = useWorkbenchSlice('snapshot');
 

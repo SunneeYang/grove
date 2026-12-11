@@ -120,6 +120,9 @@ function handleDevMockRpc(method: string, params?: Record<string, unknown>): unk
           },
         ],
         Stashes: [],
+        Tags: [],
+        Commits: [],
+        HasMore: false,
         Changes: [
           { Path: 'src/app.ts', Status: 'M', Staged: false, Additions: 12, Deletions: 4 },
           { Path: 'config/items.csv', Status: 'M', Staged: true, Additions: 3, Deletions: 1 },
@@ -219,12 +222,14 @@ export function rpc<T = unknown>(
   method: string,
   params?: Record<string, unknown>,
   signal?: AbortSignal,
+  onRequestId?: (id: string) => void,
 ): Promise<T> {
   if (signal?.aborted) {
     return Promise.reject(createAbortError());
   }
 
   const id = `rpc_${nextId++}`;
+  onRequestId?.(id);
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
       if (pendingRpcs.delete(id)) {
