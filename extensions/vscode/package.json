@@ -1,0 +1,357 @@
+{
+  "name": "grove",
+  "displayName": "Grove",
+  "description": "Multi-repo & Worktree control plane, rich Table/Image/Semantic AST diffs, Commit Graph, and Git Flow for VS Code",
+  "version": "0.1.0",
+  "publisher": "grove",
+  "license": "MIT",
+  "icon": "media/grove-icon.png",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Visualization",
+    "Other"
+  ],
+  "keywords": [
+    "git",
+    "worktree",
+    "diff",
+    "git-flow",
+    "xlsx",
+    "csv",
+    "image-diff",
+    "commit-graph",
+    "lfs"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "grove",
+          "title": "Grove",
+          "icon": "media/grove-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "grove": [
+        {
+          "id": "grove.fleet",
+          "name": "Workspaces & Worktrees",
+          "contextualTitle": "Grove Fleet"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "grove.fleet",
+        "contents": "No Grove workspace roots configured yet.\n[Add Current Workspace Folder](command:grove.addCurrentWorkspaceRoot)\n[Open Grove Config](command:grove.openConfig)"
+      }
+    ],
+    "commands": [
+      {
+        "command": "grove.openWorkbench",
+        "title": "Open Grove Workbench",
+        "category": "Grove",
+        "icon": "$(layout)"
+      },
+      {
+        "command": "grove.refreshFleet",
+        "title": "Refresh Workspaces",
+        "category": "Grove",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "grove.filterFleet",
+        "title": "Filter Workspaces (All / Dirty / WT / Health)",
+        "category": "Grove",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "grove.toggleFollowEditor",
+        "title": "Toggle Follow Active Editor",
+        "category": "Grove",
+        "icon": "$(pin)"
+      },
+      {
+        "command": "grove.batchFetch",
+        "title": "Fetch All Repositories",
+        "category": "Grove",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "grove.batchPullFF",
+        "title": "Pull All Fast-Forward",
+        "category": "Grove",
+        "icon": "$(repo-pull)"
+      },
+      {
+        "command": "grove.openQuickPick",
+        "title": "Switch Repo, Branch, Worktree or Command",
+        "category": "Grove",
+        "icon": "$(search)"
+      },
+      {
+        "command": "grove.openGitAuth",
+        "title": "Git & Auth Settings",
+        "category": "Grove",
+        "icon": "$(key)"
+      },
+      {
+        "command": "grove.restartSidecar",
+        "title": "Restart Grove Sidecar",
+        "category": "Grove",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "grove.addCurrentWorkspaceRoot",
+        "title": "Add Current Workspace Folder to Grove",
+        "category": "Grove",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "grove.openConfig",
+        "title": "Open ~/.config/grove/config.toml",
+        "category": "Grove",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "grove.openWorktreeNewWindow",
+        "title": "Open Worktree in New Window",
+        "category": "Grove",
+        "icon": "$(empty-window)"
+      },
+      {
+        "command": "grove.createWorktree",
+        "title": "Create Worktree…",
+        "category": "Grove",
+        "icon": "$(add)"
+      },
+      {
+        "command": "grove.safeRemoveWorktree",
+        "title": "Safe Remove Worktree",
+        "category": "Grove",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "grove.openTableDiff",
+        "title": "Open Table Diff Lens",
+        "category": "Grove",
+        "icon": "$(table)"
+      },
+      {
+        "command": "grove.openImageDiff",
+        "title": "Open Image Diff Lens",
+        "category": "Grove",
+        "icon": "$(file-media)"
+      },
+      {
+        "command": "grove.openSemanticDiff",
+        "title": "Grove Semantic Diff",
+        "category": "Grove",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "grove.openMergeEditor",
+        "title": "Open Merge Editor",
+        "category": "Grove",
+        "icon": "$(git-merge)"
+      },
+      {
+        "command": "grove.gitflow.init",
+        "title": "Git Flow — Initialize / Configure",
+        "category": "Grove",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "grove.gitflow.startFeature",
+        "title": "Git Flow — Start Feature…",
+        "category": "Grove"
+      },
+      {
+        "command": "grove.gitflow.startRelease",
+        "title": "Git Flow — Start Release…",
+        "category": "Grove"
+      },
+      {
+        "command": "grove.gitflow.startHotfix",
+        "title": "Git Flow — Start Hotfix…",
+        "category": "Grove"
+      },
+      {
+        "command": "grove.gitflow.finish",
+        "title": "Git Flow — Finish Current Branch",
+        "category": "Grove"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "grove.filterFleet",
+          "when": "view == grove.fleet",
+          "group": "navigation@1"
+        },
+        {
+          "command": "grove.toggleFollowEditor",
+          "when": "view == grove.fleet",
+          "group": "navigation@2"
+        },
+        {
+          "command": "grove.batchFetch",
+          "when": "view == grove.fleet",
+          "group": "navigation@3"
+        },
+        {
+          "command": "grove.batchPullFF",
+          "when": "view == grove.fleet",
+          "group": "navigation@4"
+        },
+        {
+          "command": "grove.openWorkbench",
+          "when": "view == grove.fleet",
+          "group": "navigation@5"
+        },
+        {
+          "command": "grove.refreshFleet",
+          "when": "view == grove.fleet",
+          "group": "1_secondary@1"
+        },
+        {
+          "command": "grove.openGitAuth",
+          "when": "view == grove.fleet",
+          "group": "2_config@1"
+        },
+        {
+          "command": "grove.openConfig",
+          "when": "view == grove.fleet",
+          "group": "2_config@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "grove.openWorkbench",
+          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveWorktree || viewItem == groveWorktreeMain)",
+          "group": "inline@1"
+        },
+        {
+          "command": "grove.createWorktree",
+          "when": "view == grove.fleet && viewItem == groveRepo",
+          "group": "inline@2"
+        },
+        {
+          "command": "grove.openWorktreeNewWindow",
+          "when": "view == grove.fleet && (viewItem == groveWorktree || viewItem == groveWorktreeMain)",
+          "group": "inline@2"
+        },
+        {
+          "command": "grove.safeRemoveWorktree",
+          "when": "view == grove.fleet && viewItem == groveWorktree",
+          "group": "inline@3"
+        },
+        {
+          "command": "grove.openWorktreeNewWindow",
+          "when": "view == grove.fleet && viewItem == groveRepo",
+          "group": "1_workspace@1"
+        },
+        {
+          "command": "grove.createWorktree",
+          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveWorktreeMain)",
+          "group": "1_workspace@2"
+        },
+        {
+          "command": "grove.safeRemoveWorktree",
+          "when": "view == grove.fleet && viewItem == groveWorktree",
+          "group": "2_danger@1"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "grove.openSemanticDiff",
+          "when": "isInDiffEditor",
+          "group": "navigation@1"
+        }
+      ]
+    },
+    "customEditors": [
+      {
+        "viewType": "grove.tableDiff",
+        "displayName": "Grove Table Diff Lens",
+        "priority": "option",
+        "selector": [
+          { "filenamePattern": "*.xlsx" },
+          { "filenamePattern": "*.csv" },
+          { "filenamePattern": "*.tsv" }
+        ]
+      },
+      {
+        "viewType": "grove.imageDiff",
+        "displayName": "Grove Image Diff Lens",
+        "priority": "option",
+        "selector": [
+          { "filenamePattern": "*.png" },
+          { "filenamePattern": "*.jpg" },
+          { "filenamePattern": "*.jpeg" },
+          { "filenamePattern": "*.webp" },
+          { "filenamePattern": "*.gif" },
+          { "filenamePattern": "*.bmp" },
+          { "filenamePattern": "*.svg" }
+        ]
+      },
+      {
+        "viewType": "grove.semanticDiff",
+        "displayName": "Grove Semantic AST Diff",
+        "priority": "option",
+        "selector": [
+          { "filenamePattern": "*" }
+        ]
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "grove.openQuickPick",
+        "key": "ctrl+k g",
+        "mac": "cmd+k g"
+      },
+      {
+        "command": "grove.openWorkbench",
+        "key": "alt+shift+g",
+        "mac": "alt+shift+g"
+      }
+    ],
+    "configuration": {
+      "title": "Grove",
+      "properties": {
+        "grove.binaryPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to the grove sidecar binary. When empty, Grove checks bundled bin/, workspace bin/grove, and PATH."
+        },
+        "grove.followActiveEditor": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically highlight and follow the repository owning the active editor tab."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build:host": "node esbuild.mjs",
+    "build:webview": "npm --prefix webview run build",
+    "build": "npm run build:host && npm run build:webview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.90.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}
