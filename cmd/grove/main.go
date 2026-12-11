@@ -46,6 +46,9 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	if options.command == "serve" {
 		return runServe(ctx, options.config, os.Stdin, stdout, os.Stderr)
 	}
+	if options.command == "remote-serve" {
+		return runRemoteServe(ctx, options, os.Stdin, stdout, os.Stderr)
+	}
 	systemDark := lipgloss.HasDarkBackground()
 	if options.command != "" {
 		cfg, err := loadConfig(options.config)
@@ -54,7 +57,15 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		}
 		applyAppearance(cfg.UI.Appearance, systemDark)
 		bus := eventbus.New()
-		svc := groveapp.NewServices(cfg, bus)
+		var svc *groveapp.Services
+		if options.host != "" && options.host != groveapp.LocalHostID {
+			svc, err = dialRemoteHostCLI(ctx, cfg, options.host, bus)
+			if err != nil {
+				return err
+			}
+		} else {
+			svc = groveapp.NewServices(cfg, bus)
+		}
 		defer svc.Close()
 		return runCLI(ctx, svc, bus, options, stdout)
 	}
