@@ -4,12 +4,12 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"slices"
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/app"
+	"grove/internal/app/remotepath"
 	"grove/internal/core/model"
 
 	s "github.com/egoist/mygo/style"
@@ -571,7 +571,7 @@ func evaluateBranchDrop(vm *ViewModel, source, target model.BranchInfo, act Acti
 		case branch.IsRemote:
 			return branchDropOption{disabled: true, subtitle: "Remote branch", tooltip: remoteTip}
 		case held != "":
-			return branchDropOption{disabled: true, subtitle: "Checked out in " + filepath.Base(held), tooltip: "Checked out in " + held}
+			return branchDropOption{disabled: true, subtitle: "Checked out in " + remotepath.Base(held), tooltip: "Checked out in " + held}
 		case branch.Name != current && dirty:
 			return branchDropOption{disabled: true, warn: true, subtitle: "Commit or stash changes first", tooltip: "Working tree has uncommitted changes — commit or stash before switching to '" + branch.Name + "'"}
 		case branch.Name != current:

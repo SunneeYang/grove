@@ -80,7 +80,11 @@ func (c *Controller) selectRevision(clicked revision, compare bool) {
 		}
 
 		path := vm.SelectedWorktreePath
-		branchSvc := c.branchService()
+		svcs := c.activeServicesLocked()
+		if svcs == nil || svcs.Branch == nil {
+			return false
+		}
+		branchSvc := svcs.Branch
 		resolve := func(ctx context.Context, rev revision) (revision, error) {
 			if !needsResolution(rev) {
 				return rev, nil
@@ -184,17 +188,20 @@ func (c *Controller) setAnchorLocked(anchor revision, selectFirstFile bool) {
 		}
 	}
 	if needDetail {
-		loadLocked(c, &c.commitDetailRequest, func(ctx context.Context) (model.CommitItem, error) {
-			return c.services.Load().History.GetCommitDetail(ctx, path, anchor.hash)
-		}, func(detail model.CommitItem, err error) {
-			if err == nil {
-				if i := commitIndex(vm.Commits, anchor.hash); i >= 0 {
-					detail.Graph = vm.Commits[i].Graph
+		svcs := c.activeServicesLocked()
+		if svcs != nil && svcs.History != nil {
+			loadLocked(c, &c.commitDetailRequest, func(ctx context.Context) (model.CommitItem, error) {
+				return svcs.History.GetCommitDetail(ctx, path, anchor.hash)
+			}, func(detail model.CommitItem, err error) {
+				if err == nil {
+					if i := commitIndex(vm.Commits, anchor.hash); i >= 0 {
+						detail.Graph = vm.Commits[i].Graph
+					}
+					vm.SelectedCommitDetail = &detail
 				}
-				vm.SelectedCommitDetail = &detail
-			}
-			c.showErrorLocked(err)
-		})
+				c.showErrorLocked(err)
+			})
+		}
 	} else {
 		c.commitDetailRequest.stop()
 	}
@@ -209,11 +216,12 @@ func (c *Controller) loadCommitFilesLocked(hash string, selectFirstFile bool) {
 	c.stopPrefetchLocked()
 	vm := &c.vm
 	path := vm.SelectedWorktreePath
+	hostID := c.selectedHostIDLocked()
 	repoKey := vm.SelectedRepoPath
 	if repoKey == "" {
 		repoKey = path
 	}
-	if files, ok := c.cachedCommitFilesLocked(repoKey, hash); ok {
+	if files, ok := c.cachedHostCommitFilesLocked(hostID, repoKey, hash); ok {
 		c.commitFilesRequest.stop()
 		vm.CommitFiles, vm.CommitFilesLoading = files, false
 		if selectFirstFile && len(files) > 0 && vm.CompareCommitHash == "" && vm.SelectedStash == nil {
@@ -224,13 +232,18 @@ func (c *Controller) loadCommitFilesLocked(hash string, selectFirstFile bool) {
 		}
 		return
 	}
+	svcs := c.servicesForHost(hostID)
+	if svcs == nil || svcs.History == nil {
+		vm.CommitFilesLoading = false
+		return
+	}
 	vm.CommitFilesLoading = true
 	loadLocked(c, &c.commitFilesRequest, func(ctx context.Context) ([]model.FileChange, error) {
-		return c.services.Load().History.GetCommitFiles(ctx, path, hash)
+		return svcs.History.GetCommitFiles(ctx, path, hash)
 	}, func(files []model.FileChange, err error) {
 		vm.CommitFiles, vm.CommitFilesLoading = files, false
 		if err == nil {
-			c.cacheCommitFilesLocked(repoKey, hash, files)
+			c.cacheHostCommitFilesLocked(hostID, repoKey, hash, files)
 		}
 		if selectFirstFile && len(files) > 0 && vm.CompareCommitHash == "" && vm.SelectedStash == nil {
 			vm.SelectedFilePath = files[0].Path
@@ -302,8 +315,13 @@ func (c *Controller) loadCompareLocked(selected string) {
 		c.loadDiffLocked()
 		specGen = c.diffRequest.generation
 	}
+	svcs := c.activeServicesLocked()
+	if svcs == nil || svcs.Diff == nil {
+		vm.CompareFilesLoading = false
+		return
+	}
 	loadLocked(c, &c.compareRequest, func(ctx context.Context) ([]model.FileChange, error) {
-		return c.services.Load().Diff.GetRangeDiff(ctx, path, a, b)
+		return svcs.Diff.GetRangeDiff(ctx, path, a, b)
 	}, func(files []model.FileChange, err error) {
 		vm.CompareFiles, vm.CompareFilesLoading = files, false
 		vm.CompareFilesFailed = err != nil

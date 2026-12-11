@@ -260,6 +260,26 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 					askPassModal(read, palette, act)
 				}
 			})
+			ui.DynamicOn(func() uint64 {
+				if m := read().AddComputer; m != nil && m.Open {
+					return m.ID
+				}
+				return 0
+			}, func(id uint64) {
+				if id != 0 {
+					addComputerModal(read, palette, act)
+				}
+			})
+			ui.DynamicOn(func() uint64 {
+				if m := read().SSHConsent; m != nil {
+					return m.ID
+				}
+				return 0
+			}, func(id uint64) {
+				if id != 0 {
+					sshConsentModal(read, palette, act)
+				}
+			})
 			notificationOverlays(read, palette, act)
 		})
 }
