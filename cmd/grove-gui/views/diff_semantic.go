@@ -11,10 +11,6 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-type diffFilters struct {
-	formatting, comments bool
-}
-
 type diffDisplay struct {
 	current   func() *model.FileDiff
 	filters   func() diffFilters
@@ -52,8 +48,8 @@ func diffSemanticControls(p theme.Palette, diff *model.FileDiff, display *diffDi
 		return
 	}
 	if structure := diff.Structure; structure != nil && structure.Mode == "structural" {
-		semanticPill(p, "Fmt", "Hide formatting-only changes", func() bool { return display.filters().formatting }, act.ToggleHideFormatting)
-		semanticPill(p, "Cmt", "Ignore comment-only changes", func() bool { return display.filters().comments }, act.ToggleIgnoreComments)
+		semanticPill(p, "Fmt", "Hide formatting-only changes", func() bool { return display.filters().Formatting }, act.ToggleHideFormatting)
+		semanticPill(p, "Cmt", "Ignore comment-only changes", func() bool { return display.filters().Comments }, act.ToggleIgnoreComments)
 		if n := len(structure.Moves); n > 0 {
 			MiniAction(p, fmt.Sprintf("↕ %d moved", n), "Moved blocks", false, func() { display.movesOpen.Set(!display.movesOpen.Peek()) }).
 				AccessSelected(display.movesOpen.Get).Style(s.Background(p.AccentSubtle), s.TextColor(p.Accent))

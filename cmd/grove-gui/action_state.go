@@ -1,18 +1,19 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo"
 
 	"grove/cmd/grove-gui/theme"
 	"grove/cmd/grove-gui/views"
+	"grove/internal/app"
 	"grove/internal/core/branch"
 	"grove/internal/core/gitflow"
 	"grove/internal/core/model"
@@ -70,20 +71,17 @@ func (c *Controller) openFile(path string, reveal bool) {
 		if reveal {
 			return exec.CommandContext(ctx, "/usr/bin/open", "-R", file).Run()
 		}
-		return c.services.Load().external.OpenExternal(ctx, file, workspace.ToolEditor)
+		return c.services.Load().External.OpenExternal(ctx, file, workspace.ToolEditor)
 	})
 }
 
 func (c *Controller) copyCommitMessage(hash string, copyText func(string)) {
 	c.openTarget(func(ctx context.Context, target string) error {
-		commit, err := c.services.Load().history.GetCommitDetail(ctx, target, hash)
+		commit, err := c.services.Load().History.GetCommitDetail(ctx, target, hash)
 		if err != nil {
 			return err
 		}
-		message := commit.Subject
-		if commit.Body != "" {
-			message += "\n\n" + commit.Body
-		}
+		message := app.FormatCommitMessage(commit.Subject, commit.Body)
 		mygo.RunOnMain(func() {
 			copyText(message)
 			c.change(func() { c.toastLocked(views.ToastSuccess, "Copied commit message") })
@@ -142,9 +140,7 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 				return false
 			}
 		case views.ActionGitFlowInit:
-			prod := strings.TrimSpace(input.FlowConfig.ProductionBranch)
-			dev := strings.TrimSpace(input.FlowConfig.DevelopBranch)
-			if prod == "" || dev == "" || prod == dev {
+			if app.ValidateGitFlowInit(input.FlowConfig.ProductionBranch, input.FlowConfig.DevelopBranch) != nil {
 				return false
 			}
 		}
@@ -153,15 +149,14 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 			message = "Saving stash…"
 		}
 		target := c.vm.SelectedWorktreePath
-		var deleteRemoteRef string
-		if d.Kind == views.ActionDeleteBranch && input.DeleteRemote {
-			deleteRemoteRef = branch.MatchingRemoteBranch(d.Target, c.vm.Branches, cmp.Or(c.vm.DefaultRemote, "origin"))
-		}
+		branches := slices.Clone(c.vm.Branches)
+		defaultRemote := c.vm.DefaultRemote
+		var deleteResult app.DeleteBranchResult
 		var tagPushError error
 		var flowConflict bool
 		c.writeLocked(target, message, func(ctx context.Context) error {
 			services := c.services.Load()
-			state, err := services.branch.InProgressOperation(ctx, target)
+			state, err := services.Branch.InProgressOperation(ctx, target)
 			if err != nil {
 				return err
 			}
@@ -169,14 +164,14 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 				return errors.New("Continue or abort the current operation first.")
 			}
 			if d.Kind == views.ActionGitFlowFinish {
-				result, err := services.gitFlow.Finish(ctx, target, d.FlowKind, d.Target.Name, gitflow.FinishOptions{
+				result, err := services.GitFlow.Finish(ctx, target, d.FlowKind, d.Target.Name, gitflow.FinishOptions{
 					DeleteBranch: input.Option, NoTag: !input.CreateTag, TagMessage: input.SecondaryText,
 				})
 				if !result.HasConflicts {
 					return err
 				}
 				flowConflict = true
-				operation, err := services.branch.OperationState(ctx, target)
+				operation, err := services.Branch.OperationState(ctx, target)
 				if err != nil {
 					operation = model.RepoOperationState{Kind: model.OpMerge, InProgress: true, HasConflicts: true, ConflictFiles: result.ConflictFiles}
 				}
@@ -199,11 +194,11 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 				})
 				return nil
 			}
-			if err := c.executeAction(ctx, target, *d, input, name, deleteRemoteRef); err != nil {
+			if err := c.executeAction(ctx, target, *d, input, name, branches, defaultRemote, &deleteResult); err != nil {
 				return err
 			}
 			if d.Kind == views.ActionCreateTag && input.Option {
-				_, tagPushError = services.branch.PushTag(ctx, target, name)
+				_, tagPushError = services.Branch.PushTag(ctx, target, name)
 			}
 			return nil
 		}, func(err error) {
@@ -224,7 +219,7 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 					c.toastLocked(views.ToastWarn, fmt.Sprintf("Created tag '%s' locally. Push failed: %v", name, tagPushError))
 				case d.Kind == views.ActionCreateTag && input.Option:
 					c.toastLocked(views.ToastSuccess, "Created and pushed tag.")
-				case d.Kind == views.ActionDeleteBranch && deleteRemoteRef != "":
+				case d.Kind == views.ActionDeleteBranch && deleteResult.RemoteRef != "":
 					c.toastLocked(views.ToastSuccess, "Deleted local and remote branch.")
 				default:
 					c.toastLocked(views.ToastSuccess, actionSuccess(d.Kind))
@@ -268,52 +263,63 @@ func actionSuccess(kind views.ActionKind) string {
 	return "Git action complete."
 }
 
-func (c *Controller) executeAction(ctx context.Context, repo string, d views.ActionDialog, in views.ActionInput, name, deleteRemoteRef string) error {
+func (c *Controller) executeAction(ctx context.Context, repo string, d views.ActionDialog, in views.ActionInput, name string, branches []model.BranchInfo, defaultRemote string, deleteResult *app.DeleteBranchResult) error {
 	services := c.services.Load()
 	switch d.Kind {
 	case views.ActionNewBranch:
-		_, err := services.branch.CreateBranch(ctx, repo, name, d.Base, in.Option)
+		_, err := services.Branch.CreateBranch(ctx, repo, name, d.Base, in.Option)
 		return err
 	case views.ActionRenameBranch:
-		_, err := services.branch.RenameBranch(ctx, repo, d.Target.Name, name)
+		_, err := services.Branch.RenameBranch(ctx, repo, d.Target.Name, name)
 		return err
 	case views.ActionCreateTag:
-		_, err := services.branch.CreateTag(ctx, repo, name, d.Base, strings.TrimSpace(in.SecondaryText))
+		_, err := services.Branch.CreateTag(ctx, repo, name, d.Base, strings.TrimSpace(in.SecondaryText))
 		return err
 	case views.ActionDeleteTag:
-		_, err := services.branch.DeleteTag(ctx, repo, d.Tag.Name, in.Option)
+		_, err := services.Branch.DeleteTag(ctx, repo, d.Tag.Name, in.Option)
 		return err
 	case views.ActionGitFlowInit:
-		return services.gitFlow.Init(ctx, repo, in.FlowConfig)
+		return services.GitFlow.Init(ctx, repo, in.FlowConfig)
 	case views.ActionGitFlowStart:
-		changes, err := services.diff.ListChanges(ctx, repo)
+		changes, err := services.Diff.ListChanges(ctx, repo)
 		if err != nil {
 			return err
 		}
 		if len(changes) != 0 {
 			return gitflow.ErrDirtyWorkingTree
 		}
-		_, err = services.gitFlow.Start(ctx, repo, d.FlowKind, name)
+		_, err = services.GitFlow.Start(ctx, repo, d.FlowKind, name)
 		return err
 	case views.ActionDeleteBranch:
-		_, err := services.branch.DeleteBranch(ctx, repo, d.Target.Name, d.Unmerged && in.Option, deleteRemoteRef)
-		return err
+		res, err := app.DeleteBranchWithRemote(ctx, services.Branch, app.DeleteBranchOptions{
+			TargetPath:    repo,
+			Branch:        d.Target,
+			Branches:      branches,
+			DefaultRemote: defaultRemote,
+			Force:         d.Unmerged && in.Option,
+			DeleteRemote:  in.DeleteRemote,
+		})
+		*deleteResult = res
+		if err != nil {
+			return err
+		}
+		return res.RemoteErr
 	case views.ActionReset:
-		_, err := services.branch.Reset(ctx, repo, d.Commit.Hash, in.ResetMode)
+		_, err := services.Branch.Reset(ctx, repo, d.Commit.Hash, in.ResetMode)
 		return err
 	case views.ActionSaveStash:
 		opts := stash.SaveOptions{Message: name, IncludeUntracked: in.Option}
 		if d.File != "" {
 			opts.Paths = []string{d.File}
 		}
-		_, err := services.stash.Save(ctx, repo, opts)
+		_, err := services.Stash.Save(ctx, repo, opts)
 		return err
 	case views.ActionDropStash:
 		ref, err := c.resolveStash(ctx, repo, d.Stash)
 		if err != nil {
 			return err
 		}
-		return services.stash.Drop(ctx, repo, ref)
+		return services.Stash.Drop(ctx, repo, ref)
 	default:
 		return fmt.Errorf("unknown action %q", d.Kind)
 	}
@@ -396,7 +402,7 @@ func (c *Controller) loadStashFilesLocked() {
 		if err != nil {
 			return nil, err
 		}
-		return c.services.Load().stash.GetFiles(ctx, target, ref)
+		return c.services.Load().Stash.GetFiles(ctx, target, ref)
 	}, func(files []model.FileChange, err error) {
 		c.vm.StashFiles, c.vm.StashFilesLoading = files, false
 		c.reloadDiffLocked(files)
@@ -421,7 +427,7 @@ func matchingStash(items []model.StashItem, wanted model.StashItem) (model.Stash
 
 // Stash indexes move when another stash is saved or removed.
 func (c *Controller) resolveStash(ctx context.Context, target string, wanted model.StashItem) (string, error) {
-	items, err := c.services.Load().stash.List(ctx, target)
+	items, err := c.services.Load().Stash.List(ctx, target)
 	if err != nil {
 		return "", err
 	}
@@ -437,9 +443,9 @@ func (c *Controller) runStash(item model.StashItem, pop bool) {
 			return false
 		}
 		target := c.vm.SelectedWorktreePath
-		message, success, run := "Applying stash…", "Applied stash.", c.services.Load().stash.Apply
+		message, success, run := "Applying stash…", "Applied stash.", c.services.Load().Stash.Apply
 		if pop {
-			message, success, run = "Popping stash…", "Popped stash.", c.services.Load().stash.Pop
+			message, success, run = "Popping stash…", "Popped stash.", c.services.Load().Stash.Pop
 		}
 		c.writeLocked(target, message, func(ctx context.Context) error {
 			state, err := c.branchService().InProgressOperation(ctx, target)

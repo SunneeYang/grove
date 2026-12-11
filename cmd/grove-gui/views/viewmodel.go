@@ -5,18 +5,19 @@ import (
 	"slices"
 	"time"
 
+	"grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
 )
 
-type FilterMode uint8
+type FilterMode = app.WorkspaceFilter
 
 const (
-	FilterAll FilterMode = iota
-	FilterDirty
-	FilterMultiWT
-	FilterHealth
+	FilterAll     = app.FilterAll
+	FilterDirty   = app.FilterDirty
+	FilterMultiWT = app.FilterWorktree
+	FilterHealth  = app.FilterHealth
 )
 
 type MiddleTab uint8
@@ -241,12 +242,12 @@ type ViewModel struct {
 	Toast               *ToastMessage
 }
 
-type LFSPresence uint8
+type LFSPresence = app.LFSPresence
 
 const (
-	LFSLocalUnknown LFSPresence = iota
-	LFSLocalPointer
-	LFSLocalDownloaded
+	LFSLocalUnknown    = app.LFSLocalUnknown
+	LFSLocalPointer    = app.LFSLocalPointer
+	LFSLocalDownloaded = app.LFSLocalDownloaded
 )
 
 func (vm *ViewModel) IsLFSPatternTracked(pattern string) bool {

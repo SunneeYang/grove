@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/core/model"
 
 	s "github.com/egoist/mygo/style"
@@ -747,9 +748,5 @@ func MiniAction(p theme.Palette, label, tooltip string, danger bool, onClick fun
 }
 
 func splitDirBase(rel string) (dir, base string) {
-	idx := strings.LastIndex(rel, "/")
-	if idx < 0 {
-		return "", rel
-	}
-	return rel[:idx+1], rel[idx+1:]
+	return app.SplitDirBase(rel)
 }

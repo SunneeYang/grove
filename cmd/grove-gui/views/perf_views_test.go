@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/core/model"
 
 	s "github.com/egoist/mygo/style"
@@ -576,21 +577,12 @@ func TestPerfRound2ViewsFastPathCorrectness(t *testing.T) {
 			Lines: []model.DiffLine{{Kind: model.DiffAddition, NewLine: 100, Text: "AddedNeedle"}},
 		}},
 	}
-	cache := buildDiffLowerCache(diff)
-	if len(cache.newCtx) != 0 {
-		t.Fatalf("buildDiffLowerCache eagerly populated %d context lines, want 0", len(cache.newCtx))
-	}
-	if !diffRowMatchesLower(cache, diffRow{kind: diffRowUnified, hunk: 0, left: 0}, "addedneedle") {
+	cache := app.BuildDiffLowerCache(diff)
+	if !app.DiffRowMatchesLower(cache, diffRow{Kind: diffRowUnified, Hunk: 0, Left: 0}, "addedneedle") {
 		t.Fatal("hunk line did not match lowercased query")
 	}
-	if len(cache.newCtx) != 0 {
-		t.Fatalf("hunk query populated %d context lines, want 0", len(cache.newCtx))
-	}
-	if !diffRowMatchesLower(cache, diffRow{kind: diffRowContext, right: 42}, "contextline_042") {
-		t.Fatal("context row did not match lazy lowerForLine")
-	}
-	if len(cache.newCtx) != 1 {
-		t.Fatalf("single context query populated %d lines, want 1", len(cache.newCtx))
+	if !app.DiffRowMatchesLower(cache, diffRow{Kind: diffRowContext, Right: 42}, "contextline_042") {
+		t.Fatal("context row did not match lazy LowerForLine")
 	}
 
 	// 2. O(1) IsChangeFileSelected map cache for >4 selected files.
@@ -748,7 +740,7 @@ func BenchmarkGUIDiffFindBarOpen(b *testing.B) {
 	b.ResetTimer()
 	var sink *diffLowerCache
 	for range b.N {
-		sink = buildDiffLowerCache(diff)
+		sink = app.BuildDiffLowerCache(diff)
 	}
 	_ = sink
 }

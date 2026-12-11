@@ -20,19 +20,9 @@ import (
 
 	"grove/cmd/grove-gui/theme"
 	"grove/cmd/grove-gui/views"
+	"grove/internal/app"
 	"grove/internal/config"
-	"grove/internal/core/branch"
-	"grove/internal/core/diff"
 	"grove/internal/core/eventbus"
-	"grove/internal/core/gitexec"
-	"grove/internal/core/gitflow"
-	"grove/internal/core/health"
-	"grove/internal/core/highlight"
-	"grove/internal/core/history"
-	"grove/internal/core/lfs"
-	"grove/internal/core/stash"
-	"grove/internal/core/workspace"
-	"grove/internal/core/worktree"
 )
 
 func main() {
@@ -77,11 +67,6 @@ func runApp(cfgPath string) error {
 		return err
 	}
 	bus := eventbus.New()
-	runner := gitexec.NewRunner(max(cfg.ScanConcurrency, cfg.FetchConcurrency))
-	defer runner.Close()
-	highlighter := highlight.NewDefault()
-	wt := worktree.NewService(runner, cfg)
-
 	redraw := make(chan struct{}, 1)
 	notify := func() {
 		select {
@@ -89,9 +74,7 @@ func runApp(cfgPath string) error {
 		default:
 		}
 	}
-	controller := NewController(cfg, bus, workspace.NewService(runner, cfg, bus, wt), wt,
-		diff.NewService(runner, cfg, highlighter), history.NewService(runner, cfg, highlighter),
-		health.NewService(runner, cfg, bus), branch.NewService(runner, bus), stash.NewService(runner, cfg, highlighter), cfgPath, notify, nil, repoFeatureServices{flow: gitflow.NewService(runner, bus), lfs: lfs.NewService(runner, bus)})
+	controller := newControllerWithServices(cfg, bus, app.NewServices(cfg, bus), cfgPath, notify, nil)
 	defer controller.Close()
 	// MyGo can exit after OnQuit. Only wait for config writes on its UI thread.
 	removeQuit := mygo.App.OnQuit(func() {

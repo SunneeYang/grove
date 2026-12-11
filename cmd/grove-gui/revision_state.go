@@ -185,7 +185,7 @@ func (c *Controller) setAnchorLocked(anchor revision, selectFirstFile bool) {
 	}
 	if needDetail {
 		loadLocked(c, &c.commitDetailRequest, func(ctx context.Context) (model.CommitItem, error) {
-			return c.services.Load().history.GetCommitDetail(ctx, path, anchor.hash)
+			return c.services.Load().History.GetCommitDetail(ctx, path, anchor.hash)
 		}, func(detail model.CommitItem, err error) {
 			if err == nil {
 				if i := commitIndex(vm.Commits, anchor.hash); i >= 0 {
@@ -226,7 +226,7 @@ func (c *Controller) loadCommitFilesLocked(hash string, selectFirstFile bool) {
 	}
 	vm.CommitFilesLoading = true
 	loadLocked(c, &c.commitFilesRequest, func(ctx context.Context) ([]model.FileChange, error) {
-		return c.services.Load().history.GetCommitFiles(ctx, path, hash)
+		return c.services.Load().History.GetCommitFiles(ctx, path, hash)
 	}, func(files []model.FileChange, err error) {
 		vm.CommitFiles, vm.CommitFilesLoading = files, false
 		if err == nil {
@@ -303,7 +303,7 @@ func (c *Controller) loadCompareLocked(selected string) {
 		specGen = c.diffRequest.generation
 	}
 	loadLocked(c, &c.compareRequest, func(ctx context.Context) ([]model.FileChange, error) {
-		return c.services.Load().diff.GetRangeDiff(ctx, path, a, b)
+		return c.services.Load().Diff.GetRangeDiff(ctx, path, a, b)
 	}, func(files []model.FileChange, err error) {
 		vm.CompareFiles, vm.CompareFilesLoading = files, false
 		vm.CompareFilesFailed = err != nil

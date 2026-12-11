@@ -2,15 +2,12 @@ package main
 
 import (
 	"context"
-	"io"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 
 	"grove/cmd/grove-gui/views"
+	"grove/internal/app"
 	"grove/internal/core/gitexec"
-	"grove/internal/core/lfs"
 	"grove/internal/core/model"
 )
 
@@ -35,12 +32,12 @@ func (c *Controller) loadRepoFeaturesLocked() {
 	c.vm.GitFlowLoading, c.vm.LFSStatusLoading = true, true
 	services := c.services.Load()
 	loadLocked(c, &c.flowRequest, func(ctx context.Context) (model.GitFlowConfig, error) {
-		return services.gitFlow.Detect(gitexec.WithBackground(ctx), target)
+		return services.GitFlow.Detect(gitexec.WithBackground(ctx), target)
 	}, func(cfg model.GitFlowConfig, err error) {
 		c.vm.GitFlowLoading = false
 		if err == nil {
 			c.vm.GitFlow = cfg
-			c.cacheTargetLocked().flow = cfg
+			c.cacheTargetLocked().Flow = cfg
 		}
 	})
 	if c.vm.LFSModalOpen {
@@ -48,12 +45,12 @@ func (c *Controller) loadRepoFeaturesLocked() {
 		c.vm.LFSFilesLoading = true
 	}
 	loadLocked(c, &c.lfsStatusRequest, func(ctx context.Context) (model.LFSStatus, error) {
-		return services.lfs.Status(gitexec.WithBackground(ctx), target)
+		return services.LFS.Status(gitexec.WithBackground(ctx), target)
 	}, func(status model.LFSStatus, err error) {
 		c.vm.LFSStatusLoading = false
 		c.vm.LFSStatus = status
 		if err == nil {
-			c.cacheTargetLocked().lfs = status
+			c.cacheTargetLocked().LFS = status
 		}
 		if c.vm.LFSModalOpen {
 			c.loadLFSFilesLocked()
@@ -231,30 +228,5 @@ func (c *Controller) lockLFS(path string, lock, force bool) {
 }
 
 func lfsDiffLocalPresence(target string, diff model.FileDiff) views.LFSPresence {
-	if _, _, ok := lfs.ParseDiffPointers(diff); !ok || !filepath.IsLocal(diff.Path) {
-		return views.LFSLocalUnknown
-	}
-	path := filepath.Join(target, diff.Path)
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return views.LFSLocalUnknown
-	}
-	// Canonical pointers are small. Keep reads bounded even for multi-GB assets.
-	const limit = 1024
-	if info.Size() > limit {
-		return views.LFSLocalDownloaded
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return views.LFSLocalUnknown
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
-		return views.LFSLocalUnknown
-	}
-	if _, ok := lfs.ParsePointer(string(data)); ok {
-		return views.LFSLocalPointer
-	}
-	return views.LFSLocalDownloaded
+	return app.CheckLFSDiffLocalPresence(target, diff)
 }

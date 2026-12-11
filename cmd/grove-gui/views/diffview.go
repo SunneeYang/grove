@@ -3,11 +3,10 @@ package views
 import (
 	"fmt"
 	"maps"
-	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/core/lfs"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
@@ -17,92 +16,32 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-const defaultDiffContext = 3
+const defaultDiffContext = app.DefaultDiffContext
 
-type diffContextState struct {
-	lines    int
-	fullFile bool
-}
-
-func nextContextLines(cur int) int {
-	switch {
-	case cur < 1:
-		return 1
-	case cur < 3:
-		return 3
-	case cur < 6:
-		return 6
-	case cur < 12:
-		return 12
-	case cur < 25:
-		return 25
-	default:
-		return cur * 2
-	}
-}
-
-func prevContextLines(cur int) int {
-	switch {
-	case cur <= 1:
-		return 0
-	case cur <= 3:
-		return 1
-	case cur <= 6:
-		return 3
-	case cur <= 12:
-		return 6
-	case cur <= 25:
-		return 12
-	case cur <= 50:
-		return 25
-	default:
-		return cur / 2
-	}
-}
+type diffContextState = app.DiffContextState
+type diffFilters = app.DiffFilters
+type gapExpansion = app.GapExpansion
+type diffRowKind = app.DiffRowKind
+type diffRow = app.DiffRow
+type diffRowKey = app.DiffRowKey
+type diffMarks = app.DiffMarks
+type diffRowLayout = app.DiffRowLayout
+type diffLowerCache = app.DiffLowerCache
 
 const (
-	gapEdgeMiddle uint8 = iota
-	gapEdgeTop
-	gapEdgeBottom
-)
+	gapEdgeMiddle = app.GapEdgeMiddle
+	gapEdgeTop    = app.GapEdgeTop
+	gapEdgeBottom = app.GapEdgeBottom
 
-type diffRowKind uint8
+	diffRowHunk    = app.DiffRowHunk
+	diffRowUnified = app.DiffRowUnified
+	diffRowSplit   = app.DiffRowSplit
+	diffRowGap     = app.DiffRowGap
+	diffRowContext = app.DiffRowContext
 
-const (
-	diffRowHunk diffRowKind = iota
-	diffRowUnified
-	diffRowSplit
-	diffRowGap
-	diffRowContext
-)
-
-type diffRow struct {
-	kind        diffRowKind
-	hunk        int
-	left, right int
-	gapRemain   int
-	gapStart    int
-	gapEdge     uint8
-	marks       diffMarks
-	split       bool
-}
-
-type diffRowKey struct {
-	kind              diffRowKind
-	hunk, left, right int
-	split             bool
-}
-
-func (r diffRow) key() diffRowKey { return diffRowKey{r.kind, r.hunk, r.left, r.right, r.split} }
-
-type gapExpansion struct{ head, tail int }
-
-type diffMarks uint8
-
-const (
-	markAddition diffMarks = 1 << iota
-	markDeletion
-	markMove
+	markAddition = app.MarkAddition
+	markDeletion = app.MarkDeletion
+	markMove     = app.MarkMove
 )
 
 // DiffView renders the right-hand hero diff canvas with sticky file header,
@@ -186,7 +125,7 @@ func textDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Actio
 func textDiffViewWithExtra(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Actions, read func() *ViewModel, enhanced func() *model.FileDiff, gaps *ui.Signal[map[int]gapExpansion], diffCtx *ui.Signal[diffContextState], headerExtra func(theme.Palette)) {
 	var adds, dels int
 	if vm.MiddleTab != TabHistory && vm.SelectedStash == nil {
-		adds, dels = countDiffStats(diff)
+		adds, dels = app.CountDiffStats(diff)
 	}
 	if diff.IsBinary || diff.TooLarge {
 		diffFileHeader(p, vm, diff, adds, dels, act, nil, nil, nil, nil, nil, headerExtra)
@@ -201,15 +140,15 @@ func textDiffViewWithExtra(p theme.Palette, vm ViewModel, diff *model.FileDiff, 
 		gaps = ui.NewSignalFunc(map[int]gapExpansion{}, nil)
 	}
 	if diffCtx == nil {
-		diffCtx = ui.NewSignal(diffContextState{lines: defaultDiffContext})
+		diffCtx = ui.NewSignal(diffContextState{Lines: defaultDiffContext})
 	}
 	filters := func() diffFilters {
-		return diffFilters{vm.HideFormatting, vm.IgnoreComments}
+		return diffFilters{Formatting: vm.HideFormatting, Comments: vm.IgnoreComments}
 	}
 	if read != nil {
 		filters = ui.NewMemo(func() diffFilters {
 			next := read()
-			return diffFilters{next.HideFormatting, next.IgnoreComments}
+			return diffFilters{Formatting: next.HideFormatting, Comments: next.IgnoreComments}
 		}).Get
 	}
 	sideBySide := func() bool {
@@ -287,13 +226,13 @@ func (n *diffHunkNav) move(delta int) {
 
 func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, display *diffDisplay, enhancing bool, expansions *ui.Signal[map[int]gapExpansion], diffCtx *ui.Signal[diffContextState], finding *ui.Signal[bool], findQuery *ui.Signal[string], findCurrent *ui.Signal[int], sideBySide, blocked func() bool) {
 	layout := ui.NewMemo(func() *diffRowLayout {
-		return flattenDiffRows(display.current(), sideBySide(), display.filters(), diffCtx.Get(), expansions.Get())
+		return app.FlattenDiffRows(display.current(), sideBySide(), display.filters(), diffCtx.Get(), expansions.Get())
 	})
 	lowerCache := ui.NewMemo(func() *diffLowerCache {
 		if !finding.Get() {
 			return nil
 		}
-		return buildDiffLowerCache(display.current())
+		return app.BuildDiffLowerCache(display.current())
 	})
 	type diffFindMatches struct {
 		rows []int
@@ -308,10 +247,10 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 			return &diffFindMatches{}
 		}
 		cache := lowerCache.Get()
-		rows := layout.Get().rows
+		rows := layout.Get().Rows
 		var hits []int
 		for i, r := range rows {
-			if diffRowMatchesLower(cache, r, q) {
+			if app.DiffRowMatchesLower(cache, r, q) {
 				hits = append(hits, i)
 			}
 		}
@@ -350,13 +289,13 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 	}
 	ui.Watch(func() layoutMeta {
 		l := layout.Get()
-		return layoutMeta{hunks: len(l.hunks), hasGaps: l.gapCount > 0}
+		return layoutMeta{hunks: len(l.Hunks), hasGaps: l.GapCount > 0}
 	}, func(m, _ layoutMeta) {
 		nav.count.Set(m.hunks)
 		nav.active.Set(min(nav.active.Peek(), max(0, m.hunks-1)))
 		nav.hasGaps.Set(m.hasGaps)
 	})
-	ui.DynamicOn(func() bool { return len(layout.Get().rows) == 0 }, func(empty bool) {
+	ui.DynamicOn(func() bool { return len(layout.Get().Rows) == 0 }, func(empty bool) {
 		if empty {
 			title, detail := "No textual diff", "File has no line changes to display."
 			if len(ui.Untrack(display.current).Hunks) > 0 {
@@ -382,14 +321,14 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 				})
 			}
 			box.Children(func() {
-				list = ui.List(func() []diffRow { return layout.Get().rows }, diffRow.key, func(r diffRow, lr ui.ListRow) {
-					if r.kind == diffRowGap {
+				list = ui.List(func() []diffRow { return layout.Get().Rows }, diffRow.Key, func(r diffRow, lr ui.ListRow) {
+					if r.Kind == diffRowGap {
 						diffGapRow(p, r, expansions, func(line int) {
-							for i, row := range layout.Get().rows {
-								if row.hunk != r.hunk {
+							for i, row := range layout.Get().Rows {
+								if row.Hunk != r.Hunk {
 									continue
 								}
-								if row.kind == diffRowGap || row.kind == diffRowContext && row.right == line {
+								if row.Kind == diffRowGap || row.Kind == diffRowContext && row.Right == line {
 									list.ScrollTo(i, s.Center)
 									return
 								}
@@ -398,21 +337,21 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 						return
 					}
 					renderRow := func(current *model.FileDiff) {
-						switch r.kind {
+						switch r.Kind {
 						case diffRowHunk:
-							diffHunkHeaderRowWithDiscard(p, vm, current.Status, current.Hunks[r.hunk], act, onDiscard, blocked)
+							diffHunkHeaderRowWithDiscard(p, vm, current.Status, current.Hunks[r.Hunk], act, onDiscard, blocked)
 						case diffRowContext:
-							diffContextLine(p, r.split, current, r.left, r.right, lineOpts)
+							diffContextLine(p, r.Split, current, r.Left, r.Right, lineOpts)
 						case diffRowUnified:
-							diffLineView(p, current.Hunks[r.hunk].Lines[r.left], true, lineOpts)
+							diffLineView(p, current.Hunks[r.Hunk].Lines[r.Left], true, lineOpts)
 						case diffRowSplit:
-							lines := current.Hunks[r.hunk].Lines
+							lines := current.Hunks[r.Hunk].Lines
 							var left, right *model.DiffLine
-							if r.left >= 0 {
-								left = &lines[r.left]
+							if r.Left >= 0 {
+								left = &lines[r.Left]
 							}
-							if r.right >= 0 {
-								right = &lines[r.right]
+							if r.Right >= 0 {
+								right = &lines[r.Right]
 							}
 							diffSplitLineRow(p, left, right, lineOpts)
 						}
@@ -423,7 +362,7 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 					} else {
 						renderRow(ui.Untrack(display.current))
 					}
-					if r.kind != diffRowHunk {
+					if r.Kind != diffRowHunk {
 						ui.Box().IgnoreInput(true).Style(
 							s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(s.Fill), s.Height(s.Fill),
 							s.Background(func() s.Color {
@@ -450,7 +389,7 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 					if vm.ShowInvisibles {
 						extra = 4
 					}
-					width := 2*p.GutterColWidth + 40 + float32(layout.Get().maxChars+extra)*p.DiffCharWidth
+					width := 2*p.GutterColWidth + 40 + float32(layout.Get().MaxChars+extra)*p.DiffCharWidth
 					if width > 480 {
 						return float64(width)
 					}
@@ -470,7 +409,7 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 				}
 			})
 			nav.scrollTo = func(i int) {
-				if hunks := layout.Get().hunks; i < len(hunks) {
+				if hunks := layout.Get().Hunks; i < len(hunks) {
 					list.ScrollTo(hunks[i], s.Start)
 				}
 			}
@@ -478,7 +417,7 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 				data := layout.Get()
 				list.ScrollTo(i, s.Start)
 				h := 0
-				for j, row := range data.hunks {
+				for j, row := range data.Hunks {
 					if row > i {
 						break
 					}
@@ -488,69 +427,6 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 			})
 		})
 	})
-}
-
-type diffLowerCache struct {
-	hunks    [][]string
-	newLines []string
-	newCtx   map[int]string
-}
-
-func buildDiffLowerCache(diff *model.FileDiff) *diffLowerCache {
-	if diff == nil {
-		return nil
-	}
-	hunks := make([][]string, len(diff.Hunks))
-	for i, h := range diff.Hunks {
-		lines := make([]string, len(h.Lines))
-		for j, l := range h.Lines {
-			lines[j] = strings.ToLower(l.Text)
-		}
-		hunks[i] = lines
-	}
-	return &diffLowerCache{hunks: hunks, newLines: diff.NewLines}
-}
-
-func (c *diffLowerCache) lowerForLine(idx int) string {
-	if c == nil || idx < 0 || idx >= len(c.newLines) {
-		return ""
-	}
-	if v, ok := c.newCtx[idx]; ok {
-		return v
-	}
-	v := strings.ToLower(c.newLines[idx])
-	if c.newCtx == nil {
-		c.newCtx = make(map[int]string)
-	}
-	c.newCtx[idx] = v
-	return v
-}
-
-func diffRowMatchesLower(cache *diffLowerCache, r diffRow, lowerQuery string) bool {
-	if cache == nil {
-		return false
-	}
-	switch r.kind {
-	case diffRowUnified:
-		if r.hunk >= 0 && r.hunk < len(cache.hunks) && r.left >= 0 && r.left < len(cache.hunks[r.hunk]) {
-			return strings.Contains(cache.hunks[r.hunk][r.left], lowerQuery)
-		}
-	case diffRowSplit:
-		if r.hunk >= 0 && r.hunk < len(cache.hunks) {
-			lines := cache.hunks[r.hunk]
-			if r.left >= 0 && r.left < len(lines) && strings.Contains(lines[r.left], lowerQuery) {
-				return true
-			}
-			if r.right >= 0 && r.right < len(lines) && strings.Contains(lines[r.right], lowerQuery) {
-				return true
-			}
-		}
-	case diffRowContext:
-		if r.right > 0 && r.right <= len(cache.newLines) {
-			return strings.Contains(cache.lowerForLine(r.right-1), lowerQuery)
-		}
-	}
-	return false
 }
 
 func diffDiscardHunkDialog(p theme.Palette, vm ViewModel, current func() *model.FileDiff, open *ui.Signal[bool], target *model.DiffHunk, act Actions, blocked func() bool) {
@@ -787,32 +663,32 @@ func diffHeaderToolbar(p theme.Palette, vm ViewModel, act Actions, nav *diffHunk
 			return true
 		}
 		st := diffCtx.Get()
-		return !st.fullFile && st.lines <= 0
+		return !st.FullFile && st.Lines <= 0
 	}
 	moreDisabled := func() bool {
 		if diffCtx == nil || nav.count.Get() == 0 {
 			return true
 		}
 		st := diffCtx.Get()
-		if st.fullFile {
+		if st.FullFile {
 			return true
 		}
-		return st.lines >= defaultDiffContext && !nav.hasGaps.Get()
+		return st.Lines >= defaultDiffContext && !nav.hasGaps.Get()
 	}
 	fullDisabled := func() bool {
 		if diffCtx == nil {
 			return true
 		}
 		st := diffCtx.Get()
-		if st.fullFile {
+		if st.FullFile {
 			return false
 		}
 		if nav.count.Get() == 0 {
 			return true
 		}
-		return !nav.hasGaps.Get() && !(hasSources() && st.lines < defaultDiffContext)
+		return !nav.hasGaps.Get() && !(hasSources() && st.Lines < defaultDiffContext)
 	}
-	fullActive := func() bool { return diffCtx != nil && diffCtx.Get().fullFile }
+	fullActive := func() bool { return diffCtx != nil && diffCtx.Get().FullFile }
 
 	ui.Row().Style(s.NoShrink(true), s.Align(s.Center), s.Gap(1)).Children(func() {
 		diffIconToggle(p, "Ignore whitespace changes", "Ignore whitespace changes",
@@ -828,26 +704,26 @@ func diffHeaderToolbar(p theme.Palette, vm ViewModel, act Actions, nav *diffHunk
 			func() bool { return false }, lessDisabled, func() {
 				st := diffCtx.Peek()
 				clearGaps()
-				if st.fullFile {
-					st.fullFile = false
+				if st.FullFile {
+					st.FullFile = false
 				} else {
-					st.lines = prevContextLines(st.lines)
+					st.Lines = app.PrevContextLines(st.Lines)
 				}
 				diffCtx.Set(st)
 			}, vecContextLess)
 		diffIconToggle(p, "Show more context lines", "Show more context lines",
 			func() bool { return false }, moreDisabled, func() {
 				st := diffCtx.Peek()
-				if !st.fullFile {
-					st.lines = nextContextLines(st.lines)
+				if !st.FullFile {
+					st.Lines = app.NextContextLines(st.Lines)
 					diffCtx.Set(st)
 				}
 			}, vecContextMore)
 		diffIconToggle(p, "Show entire file", "Show entire file",
 			fullActive, fullDisabled, func() {
 				st := diffCtx.Peek()
-				st.fullFile = !st.fullFile
-				if !st.fullFile {
+				st.FullFile = !st.FullFile
+				if !st.FullFile {
 					clearGaps()
 				}
 				diffCtx.Set(st)
@@ -1330,282 +1206,33 @@ func buildInvisibleSpans(p theme.Palette, line model.DiffLine) ([]ui.Span, invis
 	return spans, invisibleLine{raw: raw, runeMap: runeMap}
 }
 
-type diffRowLayout struct {
-	rows     []diffRow
-	hunks    []int
-	maxChars int
-	gapCount int
-	overview []diffMarks
-}
-
-func hunkVisibleLines(lines []model.DiffLine, contextLines int) (keep []bool, leadTrim, trailTrim int) {
-	if contextLines >= defaultDiffContext || len(lines) == 0 {
-		return nil, 0, 0
-	}
-	hasChange := false
-	for _, l := range lines {
-		if l.Kind != model.DiffContext {
-			hasChange = true
-			break
-		}
-	}
-	if !hasChange {
-		return nil, 0, 0
-	}
-	keep = make([]bool, len(lines))
-	dist := contextLines + 1
-	for i, l := range lines {
-		if l.Kind != model.DiffContext {
-			dist = 0
-		} else if dist <= contextLines {
-			dist++
-		}
-		if dist <= contextLines {
-			keep[i] = true
-		}
-	}
-	dist = contextLines + 1
-	for i := len(lines) - 1; i >= 0; i-- {
-		if lines[i].Kind != model.DiffContext {
-			dist = 0
-		} else if dist <= contextLines {
-			dist++
-		}
-		if dist <= contextLines {
-			keep[i] = true
-		}
-	}
-	for leadTrim < len(keep) && !keep[leadTrim] {
-		leadTrim++
-	}
-	for trailTrim < len(keep)-leadTrim && !keep[len(keep)-1-trailTrim] {
-		trailTrim++
-	}
-	return keep, leadTrim, trailTrim
-}
-
-func flattenDiffRows(diff *model.FileDiff, sideBySide bool, filters diffFilters, diffCtx diffContextState, expansions map[int]gapExpansion) *diffRowLayout {
-	data := &diffRowLayout{}
-	hidden := make(map[int]bool)
-	var movedOld, movedNew []int
-	if diff.Structure != nil {
-		if filters.formatting {
-			for _, h := range diff.Structure.FormattingHunks {
-				hidden[h] = true
-			}
-		}
-		if filters.comments {
-			for _, h := range diff.Structure.CommentHunks {
-				hidden[h] = true
-			}
-		}
-		if len(diff.Structure.Moves) > 0 {
-			movedOld, movedNew = make([]int, len(diff.OldLines)+2), make([]int, len(diff.NewLines)+2)
-			for _, move := range diff.Structure.Moves {
-				if move.OldStart > 0 && move.OldEnd+1 < len(movedOld) {
-					movedOld[move.OldStart]++
-					movedOld[move.OldEnd+1]--
-				}
-				if move.NewStart > 0 && move.NewEnd+1 < len(movedNew) {
-					movedNew[move.NewStart]++
-					movedNew[move.NewEnd+1]--
-				}
-			}
-			for i := 1; i < len(movedOld); i++ {
-				movedOld[i] += movedOld[i-1]
-			}
-			for i := 1; i < len(movedNew); i++ {
-				movedNew[i] += movedNew[i-1]
-			}
-		}
-	}
-	if len(hidden) == len(diff.Hunks) {
-		return data
-	}
-	lineMarks := func(line model.DiffLine) diffMarks {
-		var marks diffMarks
-		switch line.Kind {
-		case model.DiffAddition:
-			marks |= markAddition
-		case model.DiffDeletion:
-			marks |= markDeletion
-		}
-		if line.OldLine > 0 && line.OldLine < len(movedOld) && movedOld[line.OldLine] > 0 ||
-			line.NewLine > 0 && line.NewLine < len(movedNew) && movedNew[line.NewLine] > 0 {
-			marks |= markMove
-		}
-		return marks
-	}
-	needFullEq := diff.Truncated || (len(diff.Hunks) > 0 && diff.Hunks[0].IgnoreWhitespace)
-	extraCtx := 0
-	if !diffCtx.fullFile && diffCtx.lines > defaultDiffContext {
-		extraCtx = diffCtx.lines - defaultDiffContext
-	}
-	oldAt, newAt := 1, 1
-	appendGap := func(i, oldEnd, newEnd int, hasPrev, hasNext bool) {
-		size := newEnd - newAt
-		if oldAt < 1 || newAt < 1 || size <= 0 || size != oldEnd-oldAt || newEnd > len(diff.NewLines)+1 || oldEnd > len(diff.OldLines)+1 {
-			return
-		}
-		if diff.OldLines[oldAt-1] != diff.NewLines[newAt-1] || diff.OldLines[oldEnd-2] != diff.NewLines[newEnd-2] {
-			return
-		}
-		if needFullEq && !slices.Equal(diff.OldLines[oldAt-1:oldEnd-1], diff.NewLines[newAt-1:newEnd-1]) {
-			return
-		}
-		appendContext := func(offset int) {
-			oldLine, newLine := oldAt+offset, newAt+offset
-			data.rows = append(data.rows, diffRow{kind: diffRowContext, hunk: i, left: oldLine, right: newLine,
-				marks: lineMarks(model.DiffLine{OldLine: oldLine, NewLine: newLine}), split: sideBySide})
-			if !sideBySide {
-				data.maxChars = max(data.maxChars, utf8.RuneCountInString(diff.NewLines[newLine-1]))
-			}
-		}
-		if diffCtx.fullFile {
-			for j := range size {
-				appendContext(j)
-			}
-			return
-		}
-		expansion := expansions[i]
-		extraHead, extraTail := 0, 0
-		if hasPrev {
-			extraHead = extraCtx
-		}
-		if hasNext {
-			extraTail = extraCtx
-		}
-		head := min(extraHead+expansion.head, size)
-		tail := min(extraTail+expansion.tail, size-head)
-		for j := range head {
-			appendContext(j)
-		}
-		if remain := size - head - tail; remain > 0 {
-			edge := gapEdgeMiddle
-			if !hasPrev {
-				edge = gapEdgeTop
-			} else if !hasNext {
-				edge = gapEdgeBottom
-			}
-			data.rows = append(data.rows, diffRow{kind: diffRowGap, hunk: i, gapRemain: remain, gapStart: newAt + head, gapEdge: edge})
-			data.gapCount++
-		}
-		for j := size - tail; j < size; j++ {
-			appendContext(j)
-		}
-	}
-	prevVisible := false
-	for h, hunk := range diff.Hunks {
-		nextOld := max(1, hunk.OldStart)
-		nextNew := max(1, hunk.NewStart)
-		if hunk.OldCount == 0 && hunk.OldStart > 0 {
-			nextOld++
-		}
-		if hunk.NewCount == 0 && hunk.NewStart > 0 {
-			nextNew++
-		}
-		var keep []bool
-		var leadTrim, trailTrim int
-		if !hidden[h] && !diffCtx.fullFile {
-			keep, leadTrim, trailTrim = hunkVisibleLines(hunk.Lines, diffCtx.lines)
-		}
-		if !hidden[h] {
-			appendGap(h, nextOld+leadTrim, nextNew+leadTrim, prevVisible, true)
-		}
-		oldAt, newAt = nextOld+hunk.OldCount-trailTrim, nextNew+hunk.NewCount-trailTrim
-		if hidden[h] {
-			continue
-		}
-		prevVisible = true
-		appendRow := func(kind diffRowKind, left, right int) {
-			var marks diffMarks
-			if left >= 0 {
-				marks |= lineMarks(hunk.Lines[left])
-			}
-			if right >= 0 {
-				marks |= lineMarks(hunk.Lines[right])
-			}
-			data.rows = append(data.rows, diffRow{kind: kind, hunk: h, left: left, right: right, marks: marks})
-		}
-		data.hunks = append(data.hunks, len(data.rows))
-		appendRow(diffRowHunk, -1, -1)
-		lines := hunk.Lines
-		for i := 0; i < len(lines); {
-			if keep != nil && !keep[i] {
-				i++
-				continue
-			}
-			if !sideBySide {
-				data.maxChars = max(data.maxChars, utf8.RuneCountInString(lines[i].Text))
-				appendRow(diffRowUnified, i, -1)
-				i++
-				continue
-			}
-			switch lines[i].Kind {
-			case model.DiffDeletion:
-				start := i
-				for i < len(lines) && lines[i].Kind == model.DiffDeletion {
-					i++
-				}
-				middle := i
-				for i < len(lines) && lines[i].Kind == model.DiffAddition {
-					i++
-				}
-				for j := range max(middle-start, i-middle) {
-					left, right := -1, -1
-					if start+j < middle {
-						left = start + j
-					}
-					if middle+j < i {
-						right = middle + j
-					}
-					appendRow(diffRowSplit, left, right)
-				}
-				continue
-			case model.DiffAddition:
-				appendRow(diffRowSplit, -1, i)
-			default:
-				appendRow(diffRowSplit, i, i)
-			}
-			i++
-		}
-	}
-	appendGap(len(diff.Hunks), len(diff.OldLines)+1, len(diff.NewLines)+1, prevVisible, false)
-	// A bounded paint buffer keeps the rail cheap even for forced large diffs.
-	data.overview = make([]diffMarks, min(len(data.rows), 1024))
-	for i, row := range data.rows {
-		data.overview[i*len(data.overview)/len(data.rows)] |= row.marks
-	}
-	return data
-}
-
 func diffGapRow(p theme.Palette, row diffRow, expansions *ui.Signal[map[int]gapExpansion], reveal func(int)) {
 	expand := func() {
 		next := maps.Clone(expansions.Peek())
-		e := next[row.hunk]
+		e := next[row.Hunk]
 		var head, tail int
 		switch {
-		case row.gapRemain <= 20:
-			head = row.gapRemain
-		case row.gapEdge == gapEdgeTop:
+		case row.GapRemain <= 20:
+			head = row.GapRemain
+		case row.GapEdge == gapEdgeTop:
 			tail = 20
-		case row.gapEdge == gapEdgeBottom:
+		case row.GapEdge == gapEdgeBottom:
 			head = 20
 		default:
 			head, tail = 10, 10
 		}
-		e.head += head
-		e.tail += tail
-		next[row.hunk] = e
+		e.Head += head
+		e.Tail += tail
+		next[row.Hunk] = e
 		expansions.Set(next)
 		line := 0
-		if head+tail >= row.gapRemain {
-			line = row.gapStart
+		if head+tail >= row.GapRemain {
+			line = row.GapStart
 		}
 		reveal(line)
 	}
-	label := fmt.Sprintf("⋮ %d unchanged lines", row.gapRemain)
-	tip := fmt.Sprintf("Click to expand unchanged lines (%d hidden)", row.gapRemain)
+	label := fmt.Sprintf("⋮ %d unchanged lines", row.GapRemain)
+	tip := fmt.Sprintf("Click to expand unchanged lines (%d hidden)", row.GapRemain)
 	ui.ButtonBase().Unselectable().Label(label).Tooltip(tip).OnClick(expand).
 		Style(
 			s.Width(s.Fill),
@@ -1646,7 +1273,7 @@ func diffOverview(p theme.Palette, layout func() *diffRowLayout, scroll *ui.Scro
 		Style(s.Width(10), s.Height(s.Fill), s.NoShrink(true), s.Background(p.BgPane),
 			s.BorderWidth(0, 0, 0, 1), s.BorderColor(p.BorderHairline), s.Cursor(s.CursorPointer)).
 		Draw(func(painter *ui.Painter, r ui.Rect) {
-			marks := layout().overview
+			marks := layout().Overview
 			for i, mark := range marks {
 				if mark == 0 {
 					continue
@@ -1673,7 +1300,7 @@ func diffOverview(p theme.Palette, layout func() *diffRowLayout, scroll *ui.Scro
 		thumbOverlay = ui.Box().IgnoreInput(true).
 			Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(s.Fill), s.Height(s.Fill)).
 			Draw(func(painter *ui.Painter, r ui.Rect) {
-				n := len(layout().rows)
+				n := len(layout().Rows)
 				if visible != nil && n > 0 && r.H > 0 {
 					first, last := visible()
 					if last > first {
@@ -1693,7 +1320,7 @@ func diffOverview(p theme.Palette, layout func() *diffRowLayout, scroll *ui.Scro
 	dragging := false
 	scrub := func(y float32) {
 		h := rail.Bounds().H
-		n := len(layout().rows)
+		n := len(layout().Rows)
 		if n > 0 && h > 0 {
 			jump(max(0, min(n-1, int(y/h*float32(n)))))
 		}
@@ -1722,18 +1349,4 @@ func diffOverview(p theme.Palette, layout func() *diffRowLayout, scroll *ui.Scro
 			thumbOverlay.Repaint()
 		})
 	}
-}
-
-func countDiffStats(diff *model.FileDiff) (adds, dels int) {
-	for _, h := range diff.Hunks {
-		for _, l := range h.Lines {
-			switch l.Kind {
-			case model.DiffAddition:
-				adds++
-			case model.DiffDeletion:
-				dels++
-			}
-		}
-	}
-	return adds, dels
 }

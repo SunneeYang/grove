@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/core/model"
 )
 
@@ -82,18 +83,9 @@ func tableChip(p theme.Palette, label string, active func() bool, click func()) 
 	}))
 }
 
-var tableFormats = []struct{ value, title string }{
-	{"auto", "Auto"}, {"mova", "Mova 4-row"}, {"vertical", "Vertical"}, {"standard", "Standard"}, {"headerless", "Headerless"},
-}
+var tableFormats = app.TableFormats
 
-func tableFormatTitle(value string) string {
-	for _, format := range tableFormats {
-		if value == format.value {
-			return format.title
-		}
-	}
-	return "Auto"
-}
+func tableFormatTitle(value string) string { return app.TableFormatTitle(value) }
 
 type tableCellRef struct {
 	valid     bool
@@ -177,9 +169,9 @@ func tableDiffOptions(p theme.Palette, sheet *model.TableSheetDiff, vm ViewModel
 	style := s.Of(s.Height(max(20, p.SearchHeight-4)), s.FontSize(p.FontCaption), s.NoShrink(true))
 	ui.PopoverMenuButton("Format: "+tableFormatTitle(format), func(m *ui.Menu) {
 		for _, item := range tableFormats {
-			m.Item(item.title).Radio(item.value == format).OnClick(func() {
-				if item.value != format {
-					act.SetTableDiffOptions(item.value, nil, vm.TableAlignByRow)
+			m.Item(item.Title).Radio(item.Value == format).OnClick(func() {
+				if item.Value != format {
+					act.SetTableDiffOptions(item.Value, nil, vm.TableAlignByRow)
 				}
 			})
 		}
@@ -216,40 +208,15 @@ type tableDisplayRow struct {
 	data       *model.TableRow
 }
 
-func tableDataRowKey(row *model.TableRow) int {
-	if row.NewRow > 0 {
-		return row.NewRow
-	}
-	return -row.OldRow
-}
+func tableDataRowKey(row *model.TableRow) int { return app.TableDataRowKey(row) }
 
-func columnHeaderRows(col model.TableColumn) []string {
-	if len(col.HeaderRows) > 0 {
-		return col.HeaderRows
-	}
-	if col.ColumnDesc != "" {
-		return append([]string{col.Name}, strings.Split(col.ColumnDesc, "\n")...)
-	}
-	return []string{col.Name}
-}
+func columnHeaderRows(col model.TableColumn) []string { return app.ColumnHeaderRows(col) }
 
 func columnOldHeaderRow(col model.TableColumn, r int) (string, bool) {
-	if len(col.OldHeaderRows) == 0 {
-		return "", false
-	}
-	if r < len(col.OldHeaderRows) {
-		return col.OldHeaderRows[r], true
-	}
-	return "", true
+	return app.ColumnOldHeaderRow(col, r)
 }
 
-func tableMaxHeaderRows(sheet *model.TableSheetDiff) int {
-	n := 1
-	for _, col := range sheet.Columns {
-		n = max(n, len(columnHeaderRows(col)))
-	}
-	return n
-}
+func tableMaxHeaderRows(sheet *model.TableSheetDiff) int { return app.TableMaxHeaderRows(sheet) }
 
 type changedColsKey struct {
 	sheet   *model.TableSheetDiff
@@ -312,41 +279,7 @@ func computeChangedColumns(sheet *model.TableSheetDiff) ([]bool, int) {
 }
 
 func computeChangedColumnsUncached(sheet *model.TableSheetDiff) ([]bool, int) {
-	nCols := len(sheet.Columns)
-	changed := make([]bool, nCols)
-	count := 0
-	remaining := make([]int, 0, nCols)
-	for i := range sheet.Columns {
-		if sheet.Columns[i].Status != "" {
-			changed[i] = true
-			count++
-		} else {
-			remaining = append(remaining, i)
-		}
-	}
-	if len(remaining) == 0 {
-		return changed, count
-	}
-	for i := range sheet.Rows {
-		cells := sheet.Rows[i].Cells
-		nCells := len(cells)
-		for j := 0; j < len(remaining); {
-			colIdx := remaining[j]
-			if colIdx < nCells && cells[colIdx].Changed {
-				changed[colIdx] = true
-				count++
-				last := len(remaining) - 1
-				remaining[j] = remaining[last]
-				remaining = remaining[:last]
-			} else {
-				j++
-			}
-		}
-		if len(remaining) == 0 {
-			break
-		}
-	}
-	return changed, count
+	return app.ComputeChangedColumns(sheet)
 }
 
 // columnStickySubtitle picks a concise secondary identifier from the other Mova header rows
