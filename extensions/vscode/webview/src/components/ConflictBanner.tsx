@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { WarnTriangleIcon } from '../icons/GroveIcons';
-import { useWorkbenchSlice } from '../store/useWorkbenchStore';
+import { useEffectiveRepoPath, useWorkbenchSlice } from '../store/useWorkbenchStore';
 import { confirmAction, notify, openMergeEditor, rpc } from '../vscodeApi';
 
 export interface ConflictBannerProps {
@@ -8,7 +8,7 @@ export interface ConflictBannerProps {
 }
 
 export function ConflictBanner({ onRefresh }: ConflictBannerProps) {
-  const repoPath = useWorkbenchSlice('repoPath');
+  const repoPath = useEffectiveRepoPath();
   const snapshot = useWorkbenchSlice('snapshot');
   const [busy, setBusy] = useState<'continue' | 'abort' | null>(null);
 

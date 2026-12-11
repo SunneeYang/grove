@@ -4,6 +4,7 @@ import { DiffLensRouter } from '../lenses/DiffLensRouter';
 import {
   patchWorkbenchState,
   updateDiffOptions,
+  useEffectiveRepoPath,
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
 import type { FileChange } from '../types';
@@ -15,12 +16,13 @@ export interface CompareStageProps {
 }
 
 export function CompareStage({ onRefresh, onReloadDiffOptions }: CompareStageProps) {
-  const repoPath = useWorkbenchSlice('repoPath');
+  const repoPath = useEffectiveRepoPath();
   const compareA = useWorkbenchSlice('compareA');
   const compareB = useWorkbenchSlice('compareB');
   const selectedTarget = useWorkbenchSlice('selectedTarget');
   const diff = useWorkbenchSlice('diff');
   const diffLoading = useWorkbenchSlice('diffLoading');
+  const diffEnhancing = useWorkbenchSlice('diffEnhancing');
   const diffError = useWorkbenchSlice('diffError');
   const diffOptions = useWorkbenchSlice('diffOptions');
 
@@ -159,6 +161,7 @@ export function CompareStage({ onRefresh, onReloadDiffOptions }: CompareStagePro
             target={selectedTarget}
             diff={diff}
             loading={diffLoading}
+            enhancing={diffEnhancing}
             error={diffError}
             options={diffOptions}
             onUpdateOptions={updateDiffOptions}

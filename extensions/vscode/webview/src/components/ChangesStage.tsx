@@ -16,6 +16,7 @@ import { DiffLensRouter } from '../lenses/DiffLensRouter';
 import {
   patchWorkbenchState,
   updateDiffOptions,
+  useEffectiveRepoPath,
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
 import type { FileChange } from '../types';
@@ -227,11 +228,12 @@ function CommitComposer({
 }
 
 export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStageProps) {
-  const repoPath = useWorkbenchSlice('repoPath');
+  const repoPath = useEffectiveRepoPath();
   const snapshot = useWorkbenchSlice('snapshot');
   const selectedTarget = useWorkbenchSlice('selectedTarget');
   const diff = useWorkbenchSlice('diff');
   const diffLoading = useWorkbenchSlice('diffLoading');
+  const diffEnhancing = useWorkbenchSlice('diffEnhancing');
   const diffError = useWorkbenchSlice('diffError');
   const diffOptions = useWorkbenchSlice('diffOptions');
 
@@ -538,6 +540,7 @@ export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStagePro
           target={selectedTarget}
           diff={diff}
           loading={diffLoading}
+          enhancing={diffEnhancing}
           error={diffError}
           options={diffOptions}
           onUpdateOptions={updateDiffOptions}

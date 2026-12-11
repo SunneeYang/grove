@@ -28,6 +28,7 @@ export interface WorkbenchState {
   mode: WorkbenchMode;
 
   snapshot: RepoSnapshot | null;
+  snapshotRevision: number;
   snapshotLoading: boolean;
   snapshotError: string | null;
   tags: TagInfo[];
@@ -39,6 +40,7 @@ export interface WorkbenchState {
 
   diff: FileDiff | null;
   diffLoading: boolean;
+  diffEnhancing: boolean;
   diffError: string | null;
   diffOptions: DiffViewOptions;
 
@@ -60,6 +62,7 @@ const initialState: WorkbenchState = {
   mode: 'changes',
 
   snapshot: null,
+  snapshotRevision: 0,
   snapshotLoading: false,
   snapshotError: null,
   tags: [],
@@ -71,6 +74,7 @@ const initialState: WorkbenchState = {
 
   diff: null,
   diffLoading: false,
+  diffEnhancing: false,
   diffError: null,
   diffOptions: {
     ignoreWhitespace: false,
@@ -157,6 +161,12 @@ export function useWorkbenchSlice<K extends SliceKey>(key: K): WorkbenchState[K]
     },
     () => state[key],
   );
+}
+
+export function useEffectiveRepoPath(): string {
+  const worktreePath = useWorkbenchSlice('worktreePath');
+  const repoPath = useWorkbenchSlice('repoPath');
+  return worktreePath || repoPath;
 }
 
 /** Derived helper: returns the active Git Flow branch info for the current branch if any. */

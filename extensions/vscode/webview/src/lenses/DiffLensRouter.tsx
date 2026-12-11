@@ -11,6 +11,7 @@ export interface DiffLensRouterProps {
   target: DiffTarget | null;
   diff: FileDiff | null;
   loading: boolean;
+  enhancing?: boolean;
   error: string | null;
   options: DiffViewOptions;
   onUpdateOptions: (partial: Partial<DiffViewOptions>) => void;
@@ -30,6 +31,7 @@ export function DiffLensRouter({
   target,
   diff,
   loading,
+  enhancing = false,
   error,
   options,
   onUpdateOptions,
@@ -71,7 +73,7 @@ export function DiffLensRouter({
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-      {loading ? <div className="g-phase2-bar" /> : null}
+      {loading || enhancing ? <div className="g-phase2-bar" /> : null}
       {!standalone ? (
         <div
           className="g-subheader"
@@ -131,6 +133,7 @@ export function DiffLensRouter({
           table={diff.Table}
           rawText={diff.Raw}
           filePath={target.filePath}
+          enhancing={enhancing}
           onReloadOptions={onReloadOptions}
         />
       ) : kind === 'image' && diff.Image ? (
@@ -140,6 +143,7 @@ export function DiffLensRouter({
           repoPath={repoPath}
           target={target}
           diff={diff}
+          enhancing={enhancing}
           options={options}
           onUpdateOptions={onUpdateOptions}
           onRefresh={onRefresh}

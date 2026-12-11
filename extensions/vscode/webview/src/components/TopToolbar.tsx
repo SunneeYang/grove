@@ -21,6 +21,7 @@ import {
   getCurrentBranch,
   patchWorkbenchState,
   updateDiffOptions,
+  useEffectiveRepoPath,
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
 import { notify, openQuickPick, rpc } from '../vscodeApi';
@@ -48,7 +49,7 @@ function prevContext(cur: number): number {
 }
 
 export function TopToolbar({ onRefresh }: TopToolbarProps) {
-  const repoPath = useWorkbenchSlice('repoPath');
+  const repoPath = useEffectiveRepoPath();
   const repoName = useWorkbenchSlice('repoName');
   const snapshot = useWorkbenchSlice('snapshot');
   const railOpen = useWorkbenchSlice('railOpen');

@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 import { CheckIcon, CloseIcon, WarnTriangleIcon } from '../icons/GroveIcons';
-import { patchWorkbenchState, useWorkbenchSlice } from '../store/useWorkbenchStore';
+import { patchWorkbenchState, useEffectiveRepoPath, useWorkbenchSlice } from '../store/useWorkbenchStore';
 import { formatBytes, type HealthReport } from '../types';
 import { notify, rpc } from '../vscodeApi';
 
 export function HealthDialog() {
   const open = useWorkbenchSlice('healthOpen');
-  const repoPath = useWorkbenchSlice('repoPath');
+  const repoPath = useEffectiveRepoPath();
   const [report, setReport] = useState<HealthReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
