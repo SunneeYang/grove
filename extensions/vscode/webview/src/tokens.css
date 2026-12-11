@@ -88,8 +88,8 @@
   --g-syn-attribute: #5eead4;
 
   /* Spacing & geometry */
-  --g-rail-w: 232px;
-  --g-files-w: 236px;
+  --g-rail-w: 224px;
+  --g-files-w: 248px;
   --g-toolbar-h: 36px;
   --g-subheader-h: 32px;
   --g-row-h: 24px;
@@ -241,6 +241,8 @@ button {
   justify-content: center;
   gap: 5px;
   min-height: 24px;
+  white-space: nowrap;
+  flex-shrink: 0;
   color: var(--g-fg-1);
 }
 
@@ -358,6 +360,7 @@ button:disabled {
   height: 24px;
   max-width: 380px;
   min-width: 0;
+  flex-shrink: 1;
   padding: 0 9px;
   background: var(--g-bg-input);
   border: 1px solid var(--g-border-input);
