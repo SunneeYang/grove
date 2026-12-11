@@ -19,6 +19,7 @@ import (
 	groveapp "grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/auth"
+	"grove/internal/core/branch"
 	"grove/internal/core/diff"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/gitflow"
@@ -260,7 +261,34 @@ func branchOpResponse(res model.BranchOpResult, err error) (any, error) {
 
 func (s *serveServer) handleWorkspaceScan(ctx context.Context) (any, error) {
 	svc, cfg, _ := s.snapshotState()
+
+	discovered, err := svc.Workspace.Discover(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(discovered) > 0 {
+		_ = s.sendNotification("workspace.discovered", map[string]any{
+			"repos": discovered,
+		})
+	}
+
+	events, unsubscribe := s.bus.Subscribe(max(16, len(discovered)+4))
+	doneForward := make(chan struct{})
+	go func() {
+		defer close(doneForward)
+		for event := range events {
+			if event.Type != model.EventRepoUpdated || event.Repo == nil {
+				continue
+			}
+			_ = s.sendNotification("workspace.repoUpdated", map[string]any{
+				"repo": *event.Repo,
+			})
+		}
+	}()
+
 	repos, err := svc.Workspace.ScanAll(ctx)
+	unsubscribe()
+	<-doneForward
 	if err != nil {
 		return nil, err
 	}
@@ -284,6 +312,7 @@ func (s *serveServer) handleWorkspaceRefreshRepo(ctx context.Context, raw json.R
 	if strings.TrimSpace(p.RepoPath) == "" {
 		return nil, invalidParams("repoPath is required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	if p.Fetch {
 		res, fetchErr := svc.Workspace.BatchFetch(ctx, []string{p.RepoPath})
@@ -423,6 +452,9 @@ func (s *serveServer) handleWorkspaceBatch(ctx context.Context, raw json.RawMess
 	}
 	unsubscribe()
 	<-doneForward
+	if len(paths) > 0 {
+		s.invalidateRepoCaches(paths...)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -431,12 +463,47 @@ func (s *serveServer) handleWorkspaceBatch(ctx context.Context, raw json.RawMess
 
 // --- Repo ---
 
+func buildSnapshotResponse(svc *groveapp.Services, snap groveapp.RepoSnapshot, tags []model.TagInfo, commits []model.CommitItem, hasMore bool) map[string]any {
+	var currentBranch string
+	for _, b := range snap.Branches {
+		if b.IsCurrent && !b.IsRemote {
+			currentBranch = b.Name
+			break
+		}
+	}
+	var (
+		hasFlowBranch bool
+		flowKind      model.GitFlowKind
+		flowName      string
+	)
+	if snap.Flow.Initialized && currentBranch != "" {
+		flowKind, flowName, hasFlowBranch = svc.GitFlow.MatchBranch(snap.Flow, currentBranch)
+	}
+	return map[string]any{
+		"Branches":      nonNilSlice(snap.Branches),
+		"Tags":          nonNilSlice(tags),
+		"Commits":       nonNilSlice(commits),
+		"HasMore":       hasMore,
+		"Changes":       nonNilSlice(snap.Changes),
+		"Stashes":       nonNilSlice(snap.Stashes),
+		"Operation":     snap.Operation,
+		"Progress":      snap.Progress,
+		"LFS":           snap.LFS,
+		"Flow":          snap.Flow,
+		"HasFlowBranch": hasFlowBranch,
+		"FlowKind":      flowKind,
+		"FlowName":      flowName,
+	}
+}
+
 func (s *serveServer) handleRepoLoadSnapshot(ctx context.Context, raw json.RawMessage) (any, error) {
 	p, err := decodeParams[struct {
 		RepoPath     string `json:"repoPath"`
 		WorktreePath string `json:"worktreePath"`
 		Sort         string `json:"sort"`
 		Limit        int    `json:"limit"`
+		ForceRefresh bool   `json:"forceRefresh"`
+		IncludeTags  bool   `json:"includeTags"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -458,35 +525,91 @@ func (s *serveServer) handleRepoLoadSnapshot(ctx context.Context, raw json.RawMe
 		sortOrder = model.SortByTopo
 	}
 
+	cleanTarget := cleanCachePath(target)
+	cleanRepo := cleanTarget
+	if strings.TrimSpace(p.RepoPath) != "" {
+		cleanRepo = cleanCachePath(p.RepoPath)
+	}
+	commitKey := commitListCacheKey{target: cleanTarget, sortOrder: sortOrder, limit: limit}
+
 	svc, _, _ := s.snapshotState()
 
 	var (
-		snap      groveapp.RepoSnapshot
-		tags      []model.TagInfo
+		snap       groveapp.RepoSnapshot
+		tags       []model.TagInfo
+		commits    []model.CommitItem
+		hasMore    bool
+		hasSnap    bool
+		hasCommits bool
+		hasTags    bool
+		cacheGen   uint64
+	)
+
+	s.cacheMu.Lock()
+	cacheGen = s.cacheGen
+	if !p.ForceRefresh {
+		if entry, ok := s.repoCache.Get(cleanTarget, ""); ok {
+			hasSnap = true
+			snap = groveapp.RepoSnapshot{
+				Branches:  slices.Clone(entry.Branches),
+				Stashes:   slices.Clone(entry.Stashes),
+				Changes:   slices.Clone(entry.Changes),
+				Operation: entry.Operation,
+				Progress:  branch.RebaseProgress{Step: entry.RebaseStep, Total: entry.RebaseTotal},
+				Flow:      entry.Flow,
+				LFS:       entry.LFS,
+			}
+		}
+		if cachedCommits, ok := s.commitListCache[commitKey]; ok {
+			hasCommits = true
+			commits = slices.Clone(cachedCommits.commits)
+			hasMore = cachedCommits.hasMore
+		}
+		if cachedTags, ok := s.tagCache[cleanTarget]; ok {
+			hasTags = true
+			tags = slices.Clone(cachedTags)
+		}
+	}
+	s.cacheMu.Unlock()
+
+	needSnap := p.ForceRefresh || !hasSnap
+	needCommits := p.ForceRefresh || !hasCommits
+	needTags := p.IncludeTags && (p.ForceRefresh || !hasTags)
+
+	if !needSnap && !needCommits && !needTags {
+		return buildSnapshotResponse(svc, snap, tags, commits, hasMore), nil
+	}
+
+	var (
 		tagErr    error
-		commits   []model.CommitItem
 		commitErr error
 		wg        sync.WaitGroup
 	)
-	wg.Go(func() {
-		snap = groveapp.LoadRepoSnapshot(ctx, groveapp.RepoLoaderServices{
-			Branch:  svc.Branch,
-			Stash:   svc.Stash,
-			Diff:    svc.Diff,
-			GitFlow: svc.GitFlow,
-			LFS:     svc.LFS,
-		}, target)
-	})
-	wg.Go(func() {
-		tags, tagErr = groveapp.LoadRepoTags(ctx, svc.Branch, target)
-	})
-	wg.Go(func() {
-		commits, commitErr = svc.History.ListCommits(ctx, target, history.CommitQuery{
-			Limit:       limit + 1,
-			AllBranches: true,
-			SortOrder:   sortOrder,
+	if needSnap {
+		wg.Go(func() {
+			snap = groveapp.LoadRepoSnapshot(ctx, groveapp.RepoLoaderServices{
+				Branch:  svc.Branch,
+				Stash:   svc.Stash,
+				Diff:    svc.Diff,
+				GitFlow: svc.GitFlow,
+				LFS:     svc.LFS,
+			}, target)
 		})
-	})
+	}
+	if needTags {
+		wg.Go(func() {
+			tags, tagErr = groveapp.LoadRepoTags(ctx, svc.Branch, target)
+		})
+	}
+	if needCommits {
+		wg.Go(func() {
+			commits, commitErr = svc.History.ListCommits(ctx, target, history.CommitQuery{
+				Limit:       limit + 1,
+				AllBranches: true,
+				SortOrder:   sortOrder,
+			})
+		})
+	}
 	wg.Wait()
 
 	if snap.Err != nil && snap.ChangeErr != nil && commitErr != nil {
@@ -505,47 +628,133 @@ func (s *serveServer) handleRepoLoadSnapshot(ctx context.Context, raw json.RawMe
 		return nil, tagErr
 	}
 
-	hasMore := len(commits) > limit
-	if hasMore {
-		commits = commits[:limit]
-	}
-
-	var currentBranch string
-	for _, b := range snap.Branches {
-		if b.IsCurrent && !b.IsRemote {
-			currentBranch = b.Name
-			break
+	if needCommits {
+		hasMore = len(commits) > limit
+		if hasMore {
+			commits = commits[:limit]
 		}
 	}
-	var (
-		hasFlowBranch bool
-		flowKind      model.GitFlowKind
-		flowName      string
-	)
-	if snap.Flow.Initialized && currentBranch != "" {
-		flowKind, flowName, hasFlowBranch = svc.GitFlow.MatchBranch(snap.Flow, currentBranch)
+
+	shouldPrefetch := false
+	s.cacheMu.Lock()
+	if s.cacheGen == cacheGen {
+		if cleanTarget != "" && cleanRepo != "" && cleanTarget != cleanRepo {
+			s.worktreeOwners[cleanTarget] = cleanRepo
+		}
+		if needSnap {
+			entry := s.repoCache.TouchOrCreate(cleanTarget, cleanRepo)
+			entry.Branches = slices.Clone(snap.Branches)
+			entry.Stashes = slices.Clone(snap.Stashes)
+			entry.Changes = slices.Clone(snap.Changes)
+			entry.Operation = snap.Operation
+			entry.RebaseStep = snap.Progress.Step
+			entry.RebaseTotal = snap.Progress.Total
+			entry.Flow = snap.Flow
+			entry.LFS = snap.LFS
+			shouldPrefetch = true
+		}
+		if needTags {
+			if len(s.tagCache) >= 32 {
+				clear(s.tagCache)
+			}
+			tagCopy := slices.Clone(nonNilSlice(tags))
+			s.tagCache[cleanTarget] = tagCopy
+			s.repoCache.PutTags(cleanTarget, tagCopy)
+		} else if p.ForceRefresh {
+			delete(s.tagCache, cleanTarget)
+		}
+		if needCommits {
+			if len(s.commitListCache) >= 64 {
+				clear(s.commitListCache)
+			}
+			s.commitListCache[commitKey] = commitListCacheEntry{
+				commits: slices.Clone(commits),
+				hasMore: hasMore,
+			}
+		}
+	}
+	s.cacheMu.Unlock()
+
+	if shouldPrefetch && len(snap.Changes) > 0 {
+		s.startDiffPrefetch(target, snap.Changes, cacheGen)
 	}
 
-	return map[string]any{
-		"Branches":      nonNilSlice(snap.Branches),
-		"Tags":          nonNilSlice(tags),
-		"Commits":       nonNilSlice(commits),
-		"HasMore":       hasMore,
-		"Changes":       nonNilSlice(snap.Changes),
-		"Stashes":       nonNilSlice(snap.Stashes),
-		"Operation":     snap.Operation,
-		"Progress":      snap.Progress,
-		"LFS":           snap.LFS,
-		"Flow":          snap.Flow,
-		"HasFlowBranch": hasFlowBranch,
-		"FlowKind":      flowKind,
-		"FlowName":      flowName,
-	}, nil
+	return buildSnapshotResponse(svc, snap, tags, commits, hasMore), nil
+}
+
+func (s *serveServer) startDiffPrefetch(repoPath string, changes []model.FileChange, cacheGen uint64) {
+	if s.shuttingDown.Load() || len(changes) == 0 {
+		return
+	}
+	batch := slices.Clone(changes[:min(3, len(changes))])
+
+	s.prefetchMu.Lock()
+	if s.prefetchCancel != nil {
+		s.prefetchCancel()
+		s.prefetchCancel = nil
+	}
+	if s.shuttingDown.Load() {
+		s.prefetchMu.Unlock()
+		return
+	}
+	baseCtx, cancel := context.WithCancel(context.Background())
+	s.prefetchCancel = cancel
+	s.prefetchWG.Add(1)
+	s.prefetchMu.Unlock()
+
+	go func() {
+		defer s.prefetchWG.Done()
+		defer cancel()
+
+		bgCtx := gitexec.WithBackground(baseCtx)
+		for _, ch := range batch {
+			if bgCtx.Err() != nil || s.shuttingDown.Load() {
+				return
+			}
+			p := diffFileParams{
+				RepoPath:  repoPath,
+				Path:      ch.Path,
+				OldPath:   ch.OldPath,
+				Status:    ch.Status,
+				Kind:      "working",
+				Staged:    ch.Staged,
+				Highlight: true,
+			}
+			key := makeServeDiffCacheKey(p, false, true)
+			s.cacheMu.Lock()
+			stale := s.cacheGen != cacheGen
+			cached := !stale && s.diffCache.Has(key)
+			s.cacheMu.Unlock()
+			if stale {
+				return
+			}
+			if cached {
+				continue
+			}
+
+			d, err := s.loadFileDiff(bgCtx, p, true, nil)
+			if err != nil {
+				if bgCtx.Err() != nil {
+					return
+				}
+				continue
+			}
+			if bgCtx.Err() != nil || !groveapp.CanCacheDiff(&d) {
+				continue
+			}
+			dto, err := s.toFileDiffDTO(d, false)
+			if err != nil {
+				continue
+			}
+			s.putDiffCache(key, d, dto, false, cacheGen)
+		}
+	}()
 }
 
 func (s *serveServer) handleRepoLoadTags(ctx context.Context, raw json.RawMessage) (any, error) {
 	p, err := decodeParams[struct {
-		RepoPath string `json:"repoPath"`
+		RepoPath     string `json:"repoPath"`
+		ForceRefresh bool   `json:"forceRefresh"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -553,11 +762,36 @@ func (s *serveServer) handleRepoLoadTags(ctx context.Context, raw json.RawMessag
 	if strings.TrimSpace(p.RepoPath) == "" {
 		return nil, invalidParams("repoPath is required")
 	}
+	cleanTarget := cleanCachePath(p.RepoPath)
+
+	s.cacheMu.Lock()
+	if !p.ForceRefresh {
+		if cached, ok := s.tagCache[cleanTarget]; ok {
+			out := slices.Clone(cached)
+			s.cacheMu.Unlock()
+			return map[string]any{"tags": nonNilSlice(out)}, nil
+		}
+	}
+	gen := s.cacheGen
+	s.cacheMu.Unlock()
+
 	svc, _, _ := s.snapshotState()
 	tags, err := groveapp.LoadRepoTags(ctx, svc.Branch, p.RepoPath)
 	if err != nil {
 		return nil, err
 	}
+
+	s.cacheMu.Lock()
+	if s.cacheGen == gen {
+		if len(s.tagCache) >= 32 {
+			clear(s.tagCache)
+		}
+		tagCopy := slices.Clone(nonNilSlice(tags))
+		s.tagCache[cleanTarget] = tagCopy
+		s.repoCache.PutTags(cleanTarget, tagCopy)
+	}
+	s.cacheMu.Unlock()
+
 	return map[string]any{"tags": nonNilSlice(tags)}, nil
 }
 
@@ -619,18 +853,77 @@ type diffFileParams struct {
 	IgnoreWhitespace bool     `json:"ignoreWhitespace"`
 	ContextLines     int      `json:"contextLines"`
 	Highlight        bool     `json:"highlight"`
+	FullFile         bool     `json:"fullFile"`
 	Format           string   `json:"format"`
 	Keys             []string `json:"keys"`
 	AlignByRow       bool     `json:"alignByRow"`
 	SkipPixelDiff    *bool    `json:"skipPixelDiff"`
 }
 
-func (s *serveServer) loadFileDiff(ctx context.Context, p diffFileParams, skipPixelDiff bool) (model.FileDiff, error) {
+func validateDiffFileParams(p diffFileParams) error {
 	if strings.TrimSpace(p.RepoPath) == "" {
-		return model.FileDiff{}, invalidParams("repoPath is required")
+		return invalidParams("repoPath is required")
 	}
 	if strings.TrimSpace(p.Path) == "" {
-		return model.FileDiff{}, invalidParams("path is required")
+		return invalidParams("path is required")
+	}
+	switch p.Kind {
+	case "", "working":
+		return nil
+	case "commit":
+		if strings.TrimSpace(p.CommitHash) == "" {
+			return invalidParams("commitHash is required for commit diff")
+		}
+		return nil
+	case "range":
+		if strings.TrimSpace(p.RefA) == "" || strings.TrimSpace(p.RefB) == "" {
+			return invalidParams("refA and refB are required for range diff")
+		}
+		return nil
+	case "stash":
+		if strings.TrimSpace(p.StashRef) == "" {
+			return invalidParams("stashRef is required for stash diff")
+		}
+		return nil
+	default:
+		return invalidParams(fmt.Sprintf("unsupported diff kind %q", p.Kind))
+	}
+}
+
+func makeServeDiffCacheKey(p diffFileParams, fullFile, skipPixel bool) groveapp.DiffCacheKey {
+	kind := p.Kind
+	if kind == "" {
+		kind = "working"
+	}
+	contextLines := p.ContextLines
+	if contextLines == 0 {
+		contextLines = 3
+	}
+	commitHash := strings.TrimSpace(p.CommitHash)
+	compareHash := ""
+	if kind == "range" {
+		commitHash = strings.TrimSpace(p.RefA)
+		compareHash = strings.TrimSpace(p.RefB)
+	}
+	mode := fmt.Sprintf("%s|s=%t|c=%d|h=%t|f=%t|sp=%t", kind, p.Staged, contextLines, p.Highlight, fullFile, skipPixel)
+	return groveapp.MakeDiffCacheKey(
+		cleanCachePath(p.RepoPath),
+		mode,
+		commitHash,
+		compareHash,
+		strings.TrimSpace(p.StashRef),
+		strings.TrimSpace(p.Path),
+		p.IgnoreWhitespace,
+		strings.TrimSpace(p.Format),
+		p.Keys,
+		p.AlignByRow,
+		false,
+	)
+}
+
+func (s *serveServer) loadFileDiff(ctx context.Context, p diffFileParams, skipPixelDiff bool, publishPreview func(model.FileDiff)) (model.FileDiff, error) {
+	if err := validateDiffFileParams(p); err != nil {
+		return model.FileDiff{}, err
 	}
 	svc, _, _ := s.snapshotState()
 	opts := diff.DiffOptions{
@@ -639,6 +932,7 @@ func (s *serveServer) loadFileDiff(ctx context.Context, p diffFileParams, skipPi
 			Keys:       p.Keys,
 			AlignByRow: p.AlignByRow,
 		},
+		PublishPreview:   publishPreview,
 		Staged:           p.Staged,
 		ContextLines:     p.ContextLines,
 		Highlight:        p.Highlight,
@@ -651,19 +945,10 @@ func (s *serveServer) loadFileDiff(ctx context.Context, p diffFileParams, skipPi
 	case "", "working":
 		return svc.Diff.GetFileDiff(ctx, p.RepoPath, p.Path, opts)
 	case "commit":
-		if strings.TrimSpace(p.CommitHash) == "" {
-			return model.FileDiff{}, invalidParams("commitHash is required for commit diff")
-		}
 		return svc.Diff.GetCommitFileDiff(ctx, p.RepoPath, p.CommitHash, p.Path, opts)
 	case "range":
-		if strings.TrimSpace(p.RefA) == "" || strings.TrimSpace(p.RefB) == "" {
-			return model.FileDiff{}, invalidParams("refA and refB are required for range diff")
-		}
 		return svc.Diff.GetRangeFileDiff(ctx, p.RepoPath, p.RefA, p.RefB, p.Path, opts)
 	case "stash":
-		if strings.TrimSpace(p.StashRef) == "" {
-			return model.FileDiff{}, invalidParams("stashRef is required for stash diff")
-		}
 		return svc.Stash.GetFileDiff(ctx, p.RepoPath, p.StashRef, p.Path, opts)
 	default:
 		return model.FileDiff{}, invalidParams(fmt.Sprintf("unsupported diff kind %q", p.Kind))
@@ -693,17 +978,61 @@ func (s *serveServer) handleDiffGetFile(ctx context.Context, raw json.RawMessage
 	if err != nil {
 		return nil, err
 	}
+	if err := validateDiffFileParams(p); err != nil {
+		return nil, err
+	}
 	skipPixel := true
 	if p.SkipPixelDiff != nil {
 		skipPixel = *p.SkipPixelDiff
 	}
-	d, err := s.loadFileDiff(ctx, p, skipPixel)
+	fullFile := p.FullFile || p.ContextLines >= 100000
+	cacheKey := makeServeDiffCacheKey(p, fullFile, skipPixel)
+
+	_, cfg, _ := s.snapshotState()
+	s.cacheMu.Lock()
+	if cfg != nil && s.diffCache != nil {
+		s.diffCache.SyncLimits(cfg.Diff)
+	}
+	if s.diffCache != nil {
+		if entry, ok := s.diffCache.Get(cacheKey); ok {
+			dto := entry.Meta
+			s.cacheMu.Unlock()
+			return map[string]any{"diff": dto}, nil
+		}
+	}
+	gen := s.cacheGen
+	s.cacheMu.Unlock()
+
+	var publishPreview func(model.FileDiff)
+	if p.Highlight {
+		reqID, _ := ctx.Value(rpcRequestIDKey{}).(string)
+		publishPreview = func(preview model.FileDiff) {
+			if ctx.Err() != nil || s.shuttingDown.Load() {
+				return
+			}
+			previewDTO, dtoErr := s.toFileDiffDTO(preview, fullFile)
+			if dtoErr != nil {
+				return
+			}
+			_ = s.sendNotification("diff.preview", map[string]any{
+				"requestId": reqID,
+				"repoPath":  p.RepoPath,
+				"path":      p.Path,
+				"diff":      previewDTO,
+			})
+		}
+	}
+
+	d, err := s.loadFileDiff(ctx, p, skipPixel, publishPreview)
 	if err != nil {
 		return nil, err
 	}
-	dto, err := s.toFileDiffDTO(d)
+	dto, err := s.toFileDiffDTO(d, fullFile)
 	if err != nil {
 		return nil, err
+	}
+	if groveapp.CanCacheDiff(&d) {
+		s.putDiffCache(cacheKey, d, dto, fullFile, gen)
 	}
 	return map[string]any{"diff": dto}, nil
 }
@@ -713,7 +1042,7 @@ func (s *serveServer) handleDiffComputePixel(ctx context.Context, raw json.RawMe
 	if err != nil {
 		return nil, err
 	}
-	d, err := s.loadFileDiff(ctx, p, true)
+	d, err := s.loadFileDiff(ctx, p, true, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -753,11 +1082,30 @@ func (s *serveServer) handleDiffGetCommitFiles(ctx context.Context, raw json.Raw
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.CommitHash) == "" {
 		return nil, invalidParams("repoPath and commitHash are required")
 	}
+	cleanRepo := cleanCachePath(p.RepoPath)
+	hash := strings.TrimSpace(p.CommitHash)
+
+	s.cacheMu.Lock()
+	if files, ok := s.commitFilesCache.Get(cleanRepo, hash); ok {
+		out := slices.Clone(files)
+		s.cacheMu.Unlock()
+		return map[string]any{"files": nonNilSlice(out)}, nil
+	}
+	gen := s.cacheGen
+	s.cacheMu.Unlock()
+
 	svc, _, _ := s.snapshotState()
-	files, err := svc.Diff.GetCommitFiles(ctx, p.RepoPath, p.CommitHash)
+	files, err := svc.Diff.GetCommitFiles(ctx, p.RepoPath, hash)
 	if err != nil {
 		return nil, err
 	}
+
+	s.cacheMu.Lock()
+	if s.cacheGen == gen {
+		s.commitFilesCache.Put(cleanRepo, hash, slices.Clone(files))
+	}
+	s.cacheMu.Unlock()
+
 	return map[string]any{"files": nonNilSlice(files)}, nil
 }
 
@@ -895,6 +1243,7 @@ func (s *serveServer) handleDiffStage(ctx context.Context, raw json.RawMessage, 
 	if strings.TrimSpace(p.RepoPath) == "" {
 		return nil, invalidParams("repoPath is required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	if stage {
 		err = svc.Diff.StageFiles(ctx, p.RepoPath, p.Paths)
@@ -920,6 +1269,7 @@ func (s *serveServer) handleDiffStageHunk(ctx context.Context, raw json.RawMessa
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Path) == "" {
 		return nil, invalidParams("repoPath and path are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	if err := svc.Diff.StageHunk(ctx, p.RepoPath, p.Path, p.Hunk, p.Staged); err != nil {
 		return nil, err
@@ -939,6 +1289,7 @@ func (s *serveServer) handleDiffDiscardHunk(ctx context.Context, raw json.RawMes
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Path) == "" {
 		return nil, invalidParams("repoPath and path are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	if err := svc.Diff.DiscardHunk(ctx, p.RepoPath, p.Path, p.Hunk); err != nil {
 		return nil, err
@@ -957,6 +1308,7 @@ func (s *serveServer) handleDiffDiscardFiles(ctx context.Context, raw json.RawMe
 	if strings.TrimSpace(p.RepoPath) == "" {
 		return nil, invalidParams("repoPath is required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	if err := svc.Diff.DiscardFiles(ctx, p.RepoPath, p.Paths); err != nil {
 		return nil, err
@@ -976,6 +1328,7 @@ func (s *serveServer) handleDiffCommit(ctx context.Context, raw json.RawMessage)
 	if strings.TrimSpace(p.RepoPath) == "" {
 		return nil, invalidParams("repoPath is required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	hash, err := svc.Diff.Commit(ctx, p.RepoPath, diff.CommitOptions{
 		Message: p.Message,
@@ -1001,6 +1354,7 @@ func (s *serveServer) handleDiffPush(ctx context.Context, raw json.RawMessage) (
 	if strings.TrimSpace(p.RepoPath) == "" {
 		return nil, invalidParams("repoPath is required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	out, err := svc.Diff.Push(ctx, p.RepoPath, diff.PushOptions{
 		Remote:         p.Remote,
@@ -1136,6 +1490,7 @@ func (s *serveServer) handleBranchCheckout(ctx context.Context, raw json.RawMess
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Target) == "" {
 		return nil, invalidParams("repoPath and target are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 
 	req := groveapp.CheckoutRequest{
@@ -1217,6 +1572,7 @@ func (s *serveServer) handleBranchCreate(ctx context.Context, raw json.RawMessag
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Name) == "" {
 		return nil, invalidParams("repoPath and name are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	res, err := svc.Branch.CreateBranch(ctx, p.RepoPath, p.Name, p.StartPoint, p.Checkout)
 	return branchOpResponse(res, err)
@@ -1234,6 +1590,7 @@ func (s *serveServer) handleBranchRename(ctx context.Context, raw json.RawMessag
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.OldName) == "" || strings.TrimSpace(p.NewName) == "" {
 		return nil, invalidParams("repoPath, oldName, and newName are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	res, err := svc.Branch.RenameBranch(ctx, p.RepoPath, p.OldName, p.NewName)
 	return branchOpResponse(res, err)
@@ -1252,6 +1609,7 @@ func (s *serveServer) handleBranchDelete(ctx context.Context, raw json.RawMessag
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Name) == "" {
 		return nil, invalidParams("repoPath and name are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	branches, err := svc.Branch.ListBranches(ctx, p.RepoPath)
 	if err != nil {
@@ -1299,6 +1657,7 @@ func (s *serveServer) handleBranchMerge(ctx context.Context, raw json.RawMessage
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Source) == "" {
 		return nil, invalidParams("repoPath and source are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	var res model.BranchOpResult
 	if strings.TrimSpace(p.Target) != "" {
@@ -1321,6 +1680,7 @@ func (s *serveServer) handleBranchRebase(ctx context.Context, raw json.RawMessag
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Onto) == "" {
 		return nil, invalidParams("repoPath and onto are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	var res model.BranchOpResult
 	if strings.TrimSpace(p.Branch) != "" {
@@ -1343,6 +1703,7 @@ func (s *serveServer) handleBranchFastForward(ctx context.Context, raw json.RawM
 	if strings.TrimSpace(p.RepoPath) == "" {
 		return nil, invalidParams("repoPath is required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	var res model.BranchOpResult
 	if strings.TrimSpace(p.Branch) != "" {
@@ -1378,6 +1739,7 @@ func (s *serveServer) handleBranchPull(ctx context.Context, raw json.RawMessage)
 	default:
 		return nil, invalidParams(fmt.Sprintf("unknown pull strategy %q", p.Strategy))
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	res, err := svc.Branch.Pull(ctx, p.RepoPath, strategy)
 	return branchOpResponse(res, err)
@@ -1393,6 +1755,7 @@ func (s *serveServer) handleBranchContinueOp(ctx context.Context, raw json.RawMe
 	if strings.TrimSpace(p.RepoPath) == "" {
 		return nil, invalidParams("repoPath is required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	res, err := svc.Branch.ContinueOperation(ctx, p.RepoPath)
 	return branchOpResponse(res, err)
@@ -1408,6 +1771,7 @@ func (s *serveServer) handleBranchAbortOp(ctx context.Context, raw json.RawMessa
 	if strings.TrimSpace(p.RepoPath) == "" {
 		return nil, invalidParams("repoPath is required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	if err := svc.Branch.AbortOperation(ctx, p.RepoPath); err != nil {
 		return nil, err
@@ -1426,6 +1790,7 @@ func (s *serveServer) handleBranchCherryPick(ctx context.Context, raw json.RawMe
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.CommitHash) == "" {
 		return nil, invalidParams("repoPath and commitHash are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	res, err := svc.Branch.CherryPick(ctx, p.RepoPath, p.CommitHash)
 	return branchOpResponse(res, err)
@@ -1444,6 +1809,7 @@ func (s *serveServer) handleBranchTagCreate(ctx context.Context, raw json.RawMes
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Name) == "" {
 		return nil, invalidParams("repoPath and name are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	res, err := svc.Branch.CreateTag(ctx, p.RepoPath, p.Name, p.Target, p.Message)
 	return branchOpResponse(res, err)
@@ -1461,6 +1827,7 @@ func (s *serveServer) handleBranchTagDelete(ctx context.Context, raw json.RawMes
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Name) == "" {
 		return nil, invalidParams("repoPath and name are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	res, err := svc.Branch.DeleteTag(ctx, p.RepoPath, p.Name, p.DeleteRemote)
 	return branchOpResponse(res, err)
@@ -1477,6 +1844,7 @@ func (s *serveServer) handleBranchTagPush(ctx context.Context, raw json.RawMessa
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Name) == "" {
 		return nil, invalidParams("repoPath and name are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	res, err := svc.Branch.PushTag(ctx, p.RepoPath, p.Name)
 	return branchOpResponse(res, err)
@@ -1516,6 +1884,7 @@ func (s *serveServer) handleWorktreeCreate(ctx context.Context, raw json.RawMess
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Branch) == "" {
 		return nil, invalidParams("repoPath and branch are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	wt, err := svc.Worktree.Create(ctx, p.RepoPath, worktree.CreateOptions{
 		Branch:     p.Branch,
@@ -1525,6 +1894,9 @@ func (s *serveServer) handleWorktreeCreate(ctx context.Context, raw json.RawMess
 	})
 	if err != nil {
 		return nil, err
+	}
+	if wt.Path != "" {
+		s.invalidateRepoCaches(p.RepoPath, wt.Path)
 	}
 	return map[string]any{"worktree": wt}, nil
 }
@@ -1543,6 +1915,10 @@ func (s *serveServer) handleWorktreeSafeRemove(ctx context.Context, raw json.Raw
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.WorktreePath) == "" {
 		return nil, invalidParams("repoPath and worktreePath are required")
 	}
+	// Resolve symlinks before removal so linked worktree entries still match after deletion.
+	cleanRepo := cleanCachePath(p.RepoPath)
+	cleanWT := cleanCachePath(p.WorktreePath)
+	defer s.invalidateRepoCaches(cleanRepo, cleanWT)
 	svc, _, _ := s.snapshotState()
 	err = svc.Worktree.SafeRemove(ctx, p.RepoPath, p.WorktreePath, worktree.RemoveOptions{
 		Force:              p.Force,
@@ -1589,6 +1965,7 @@ func (s *serveServer) handleGitFlowInit(ctx context.Context, raw json.RawMessage
 	if err := groveapp.ValidateGitFlowInit(p.Config.ProductionBranch, p.Config.DevelopBranch); err != nil {
 		return nil, invalidParams(err.Error())
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	if err := svc.GitFlow.Init(ctx, p.RepoPath, p.Config); err != nil {
 		return nil, err
@@ -1612,6 +1989,7 @@ func (s *serveServer) handleGitFlowStart(ctx context.Context, raw json.RawMessag
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Kind) == "" || strings.TrimSpace(p.Name) == "" {
 		return nil, invalidParams("repoPath, kind, and name are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	res, err := svc.GitFlow.Start(ctx, p.RepoPath, model.GitFlowKind(p.Kind), p.Name)
 	return branchOpResponse(res, err)
@@ -1649,6 +2027,7 @@ func (s *serveServer) handleGitFlowFinish(ctx context.Context, raw json.RawMessa
 			opts.TagMessage = p.Options.TagMessage
 		}
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	res, err := svc.GitFlow.Finish(ctx, p.RepoPath, model.GitFlowKind(p.Kind), p.Name, opts)
 	return branchOpResponse(res, err)
@@ -1687,6 +2066,7 @@ func (s *serveServer) handleStashCreate(ctx context.Context, raw json.RawMessage
 	if strings.TrimSpace(p.RepoPath) == "" {
 		return nil, invalidParams("repoPath is required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	out, err := svc.Stash.Save(ctx, p.RepoPath, stash.SaveOptions{
 		Message:          p.Message,
@@ -1710,6 +2090,7 @@ func (s *serveServer) handleStashRefOp(ctx context.Context, raw json.RawMessage,
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Ref) == "" {
 		return nil, invalidParams("repoPath and ref are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	switch op {
 	case "apply":
@@ -1812,6 +2193,7 @@ func (s *serveServer) handleLFSLock(ctx context.Context, raw json.RawMessage, lo
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Path) == "" {
 		return nil, invalidParams("repoPath and path are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	if lock {
 		err = svc.LFS.Lock(ctx, p.RepoPath, p.Path)
@@ -1835,6 +2217,7 @@ func (s *serveServer) handleLFSPull(ctx context.Context, raw json.RawMessage) (a
 	if strings.TrimSpace(p.RepoPath) == "" {
 		return nil, invalidParams("repoPath is required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	if len(p.Paths) == 0 {
 		out, err := svc.LFS.Pull(ctx, p.RepoPath, "")
@@ -1865,6 +2248,7 @@ func (s *serveServer) handleLFSTrack(ctx context.Context, raw json.RawMessage, t
 	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Pattern) == "" {
 		return nil, invalidParams("repoPath and pattern are required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	if track {
 		err = svc.LFS.Track(ctx, p.RepoPath, p.Pattern)
@@ -1888,6 +2272,7 @@ func (s *serveServer) handleLFSPrune(ctx context.Context, raw json.RawMessage) (
 	if strings.TrimSpace(p.RepoPath) == "" {
 		return nil, invalidParams("repoPath is required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	out, err := svc.LFS.Prune(ctx, p.RepoPath, p.DryRun)
 	if err != nil {
@@ -1927,6 +2312,7 @@ func (s *serveServer) handleHealthApply(ctx context.Context, raw json.RawMessage
 	if strings.TrimSpace(p.RepoPath) == "" {
 		return nil, invalidParams("repoPath is required")
 	}
+	defer s.invalidateRepoCaches(p.RepoPath)
 	svc, _, _ := s.snapshotState()
 	res, err := svc.Health.RunMaintenance(ctx, p.RepoPath, p.Options)
 	if err != nil {

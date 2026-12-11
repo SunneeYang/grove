@@ -26,6 +26,19 @@ import (
 	"grove/internal/core/workspace"
 )
 
+type rpcRequestIDKey struct{}
+
+type commitListCacheKey struct {
+	target    string
+	sortOrder model.CommitSortOrder
+	limit     int
+}
+
+type commitListCacheEntry struct {
+	commits []model.CommitItem
+	hasMore bool
+}
+
 const (
 	serveProtocolVersion = "1"
 	groveSidecarVersion  = "0.4.0"
@@ -150,6 +163,19 @@ type serveServer struct {
 	askPass    *gitexec.AskPassServer
 	watchCoord *groveapp.WatcherCoordinator
 
+	cacheMu          sync.Mutex
+	cacheGen         uint64
+	repoCache        *groveapp.WorktreeCache
+	diffCache        *groveapp.DiffCache[FileDiffDTO]
+	commitFilesCache *groveapp.CommitFilesCache
+	tagCache         map[string][]model.TagInfo
+	commitListCache  map[commitListCacheKey]commitListCacheEntry
+	worktreeOwners   map[string]string
+
+	prefetchMu     sync.Mutex
+	prefetchCancel context.CancelFunc
+	prefetchWG     sync.WaitGroup
+
 	inFlightMu sync.Mutex
 	inFlight   map[string]context.CancelFunc
 	reqWG      sync.WaitGroup
@@ -202,6 +228,12 @@ func newServeServer(configPath string, stdin io.Reader, stdout, stderr io.Writer
 		configSaver:       groveapp.NewConfigSaver(),
 		cfg:               cfg,
 		bus:               bus,
+		repoCache:         &groveapp.WorktreeCache{},
+		diffCache:         groveapp.NewDiffCache[FileDiffDTO](groveapp.DiffCacheMaxEntries, groveapp.DiffCacheMaxBytes),
+		commitFilesCache:  &groveapp.CommitFilesCache{},
+		tagCache:          make(map[string][]model.TagInfo),
+		commitListCache:   make(map[commitListCacheKey]commitListCacheEntry),
+		worktreeOwners:    make(map[string]string),
 		inFlight:          make(map[string]context.CancelFunc),
 		pendingClientReqs: make(map[string]chan rpcMessage),
 		batchCancels:      make(map[uint64]context.CancelFunc),
@@ -231,9 +263,11 @@ func (s *serveServer) serve(ctx context.Context) error {
 	defer func() {
 		serverCancel()
 		s.signalDone()
+		s.cancelPrefetch()
 		s.cancelAllInFlight()
 		s.cancelAllBatches()
 		s.reqWG.Wait()
+		s.prefetchWG.Wait()
 		s.shutdownWG.Wait()
 		s.closeResources()
 	}()
@@ -344,6 +378,9 @@ func (s *serveServer) handleNotification(msg rpcMessage) (shouldExit bool) {
 }
 
 func (s *serveServer) handleRequest(ctx context.Context, msg rpcMessage) {
+	if reqID := rpcIDString(msg.ID); reqID != "" {
+		ctx = context.WithValue(ctx, rpcRequestIDKey{}, reqID)
+	}
 	result, err := s.dispatch(ctx, msg.Method, msg.Params)
 	if err != nil {
 		var rErr *rpcError
@@ -364,9 +401,11 @@ func (s *serveServer) handleRequest(ctx context.Context, msg rpcMessage) {
 func (s *serveServer) handleShutdown(id json.RawMessage) {
 	s.shuttingDown.Store(true)
 	s.signalDone()
+	s.cancelPrefetch()
 	s.cancelAllInFlight()
 	s.cancelAllBatches()
 	s.reqWG.Wait()
+	s.prefetchWG.Wait()
 	s.closeResources()
 	_ = s.sendResult(id, map[string]any{})
 }
@@ -467,6 +506,117 @@ func (s *serveServer) applyConfigLocked(next *config.Config) {
 	if oldRaw != nil && oldRaw != nextRaw {
 		oldRaw.Close()
 	}
+
+	s.cacheMu.Lock()
+	if s.diffCache != nil && next != nil {
+		s.diffCache.SyncLimits(next.Diff)
+	}
+	s.cacheMu.Unlock()
+	if changes.Git {
+		s.invalidateRepoCaches("")
+	}
+}
+
+func cleanCachePath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(trimmed)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return cleaned
+}
+
+func (s *serveServer) cancelPrefetch() {
+	s.prefetchMu.Lock()
+	cancel := s.prefetchCancel
+	s.prefetchCancel = nil
+	s.prefetchMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *serveServer) invalidateRepoCaches(repoPaths ...string) {
+	if len(repoPaths) == 0 {
+		return
+	}
+	s.cancelPrefetch()
+
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+
+	s.cacheGen++
+	if s.diffCache != nil {
+		s.diffCache.Clear()
+	}
+	if s.commitFilesCache != nil {
+		s.commitFilesCache.Clear()
+	}
+
+	clearAll := false
+	targets := make(map[string]struct{}, len(repoPaths))
+	for _, raw := range repoPaths {
+		if strings.TrimSpace(raw) == "" {
+			clearAll = true
+			break
+		}
+		clean := cleanCachePath(raw)
+		if clean != "" {
+			targets[clean] = struct{}{}
+		}
+	}
+	if clearAll {
+		if s.repoCache != nil {
+			s.repoCache.Clear()
+		}
+		clear(s.tagCache)
+		clear(s.commitListCache)
+		clear(s.worktreeOwners)
+		return
+	}
+
+	// Expand targets to include linked worktrees and their shared parent repo.
+	for path := range targets {
+		if owner := s.worktreeOwners[path]; owner != "" {
+			targets[owner] = struct{}{}
+		}
+	}
+	for wt, owner := range s.worktreeOwners {
+		if _, ok := targets[owner]; ok {
+			targets[wt] = struct{}{}
+		}
+	}
+
+	for path := range targets {
+		if s.repoCache != nil {
+			s.repoCache.InvalidateRepo(path)
+		}
+		delete(s.tagCache, path)
+	}
+	for key := range s.commitListCache {
+		if _, ok := targets[key.target]; ok {
+			delete(s.commitListCache, key)
+		}
+	}
+}
+
+func (s *serveServer) putDiffCache(key groveapp.DiffCacheKey, d model.FileDiff, dto FileDiffDTO, fullFile bool, gen uint64) {
+	cached := d
+	if !fullFile {
+		cached.Raw = ""
+		cached.OldLines = nil
+		cached.NewLines = nil
+		cached.OldTokens = nil
+		cached.NewTokens = nil
+	}
+	s.cacheMu.Lock()
+	if s.cacheGen == gen && s.diffCache != nil {
+		s.diffCache.Put(key, &cached, dto)
+	}
+	s.cacheMu.Unlock()
 }
 
 func (s *serveServer) onRepoChanged(repoPath string) {
@@ -476,6 +626,7 @@ func (s *serveServer) onRepoChanged(repoPath string) {
 	if s.watchCoord != nil && s.watchCoord.IsSuppressed(repoPath) {
 		return
 	}
+	s.invalidateRepoCaches(repoPath)
 	_ = s.sendNotification("watcher.repoChanged", map[string]string{"path": repoPath})
 }
 
@@ -666,7 +817,28 @@ func canonicalRPCID(raw json.RawMessage) (string, bool) {
 	}
 }
 
-func (s *serveServer) toFileDiffDTO(d model.FileDiff) (FileDiffDTO, error) {
+func rpcIDString(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return ""
+	}
+	switch id := v.(type) {
+	case string:
+		return id
+	case json.Number:
+		return id.String()
+	default:
+		return ""
+	}
+}
+
+func (s *serveServer) toFileDiffDTO(d model.FileDiff, fullFile bool) (FileDiffDTO, error) {
 	dto := FileDiffDTO{
 		Kind:         d.Kind,
 		Table:        d.Table,
@@ -679,13 +851,15 @@ func (s *serveServer) toFileDiffDTO(d model.FileDiff) (FileDiffDTO, error) {
 		FileBytes:    d.FileBytes,
 		TotalLines:   d.TotalLines,
 		Hunks:        d.Hunks,
-		Raw:          d.Raw,
 		Structure:    d.Structure,
 		SemanticData: d.SemanticData,
-		OldLines:     d.OldLines,
-		NewLines:     d.NewLines,
-		OldTokens:    d.OldTokens,
-		NewTokens:    d.NewTokens,
+	}
+	if fullFile {
+		dto.Raw = d.Raw
+		dto.OldLines = d.OldLines
+		dto.NewLines = d.NewLines
+		dto.OldTokens = d.OldTokens
+		dto.NewTokens = d.NewTokens
 	}
 	if d.Image == nil {
 		return dto, nil
