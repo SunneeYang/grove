@@ -3,6 +3,7 @@ package views
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -409,6 +410,9 @@ func TestAddComputerModalBothTabs(t *testing.T) {
 	if probedSSH.SSHTarget != "dev@build-01" || probedSSH.Name != "Build Server" || len(probedSSH.Roots) != 1 {
 		t.Fatalf("ProbeSSHHost got %+v", probedSSH)
 	}
+	if untracked := tester.Untracked(); len(untracked) > 0 {
+		t.Fatalf("untracked signal reads in TestAddComputerModalBothTabs: %v", untracked)
+	}
 }
 
 func TestSSHConsentModalAllThreeModesAndRemoteAskPass(t *testing.T) {
@@ -529,6 +533,345 @@ func TestSSHConsentModalAllThreeModesAndRemoteAskPass(t *testing.T) {
 	} {
 		if !tester.HasText(want) {
 			t.Fatalf("remote AskPass modal missing %q", want)
+		}
+	}
+	if untracked := tester.Untracked(); len(untracked) > 0 {
+		t.Fatalf("untracked signal reads in SSH consent / AskPass modals: %v", untracked)
+	}
+}
+
+func TestAddComputerModalPeerMultiRoots(t *testing.T) {
+	inviteURI, _ := testPairingInvite(t, "100.64.0.12:29418", "peer-multi-roots")
+
+	for _, dark := range []bool{false, true} {
+		modeName := "light"
+		if dark {
+			modeName = "dark"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			vm := sampleViewModel()
+			vm.DarkMode = dark
+			vm.AddComputer = &AddComputerModal{
+				ID:   1,
+				Open: true,
+				Mode: AddComputerPeer,
+			}
+			state := ui.NewSignal(&vm)
+
+			var (
+				gotURI   string
+				gotName  string
+				gotRoots []string
+			)
+			act := Actions{
+				PairPeerHostWithRoots: func(uri, name string, roots []string) {
+					gotURI, gotName, gotRoots = uri, name, slices.Clone(roots)
+				},
+			}
+
+			tester := ui.NewTester(func() { LiveRoot(state, act, NewSplitState()) }, 1280, 800)
+			if untracked := tester.Untracked(); len(untracked) > 0 {
+				t.Fatalf("[%s] untracked signal reads on Add Peer modal: %v", modeName, untracked)
+			}
+
+			v6Click(t, tester, "Pairing Invite")
+			tester.Type(inviteURI)
+			v6Click(t, tester, "Display Name")
+			tester.Type("Windows Box")
+
+			// Add first root explicitly via + Add.
+			v6Click(t, tester, "Remote Roots")
+			tester.Type(`D:\work`)
+			v6Click(t, tester, "+ Add")
+			if !tester.HasText(`D:\work`) {
+				t.Fatalf("[%s] added root D:\\work not rendered", modeName)
+			}
+
+			// Leave uncommitted comma-separated POSIX + tilde paths in draft and submit directly.
+			v6Click(t, tester, "Remote Roots")
+			tester.Type(`/srv/repos, ~/projects, D:\work`)
+			v6Click(t, tester, "Pair & Connect")
+
+			wantRoots := []string{`D:\work`, "/srv/repos", "~/projects"}
+			if gotURI != inviteURI || gotName != "Windows Box" || !slices.Equal(gotRoots, wantRoots) {
+				t.Fatalf("[%s] PairPeerHostWithRoots got (%q, %q, %v), want (%q, %q, %v)",
+					modeName, gotURI, gotName, gotRoots, inviteURI, "Windows Box", wantRoots)
+			}
+			if untracked := tester.Untracked(); len(untracked) > 0 {
+				t.Fatalf("[%s] untracked signal reads after Add Peer interactions: %v", modeName, untracked)
+			}
+		})
+	}
+}
+
+func TestEditPeerComputerModalMultiRoots(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		modeName := "light"
+		if dark {
+			modeName = "dark"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			vm := sampleViewModel()
+			vm.DarkMode = dark
+			vm.AddComputer = &AddComputerModal{
+				ID:         5,
+				Open:       true,
+				Mode:       AddComputerPeer,
+				EditHostID: "win-peer",
+				Name:       "Old Win Box",
+				Address:    "100.64.0.12:29418",
+				Roots:      []string{`D:\work`, `E:\games`},
+			}
+			state := ui.NewSignal(&vm)
+
+			var (
+				savedID    string
+				savedName  string
+				savedRoots []string
+			)
+			act := Actions{
+				SavePeerHost: func(hostID, displayName string, roots []string) {
+					savedID, savedName, savedRoots = hostID, displayName, slices.Clone(roots)
+				},
+			}
+
+			tester := ui.NewTester(func() { LiveRoot(state, act, NewSplitState()) }, 1280, 800)
+			if untracked := tester.Untracked(); len(untracked) > 0 {
+				t.Fatalf("[%s] untracked signal reads on Edit Peer modal: %v", modeName, untracked)
+			}
+			if _, ok := tester.AccessByRole(ui.RoleDialog, "Edit Computer"); !ok {
+				t.Fatalf("[%s] Edit Computer dialog not rendered", modeName)
+			}
+			if _, ok := tester.AccessNamed("Pairing Invite"); ok {
+				t.Fatalf("[%s] Pairing Invite must not be shown in Edit Peer mode", modeName)
+			}
+			for _, want := range []string{"Peer Address", "100.64.0.12:29418", `D:\work`, `E:\games`} {
+				if !tester.HasText(want) {
+					t.Fatalf("[%s] Edit Peer modal missing %q", modeName, want)
+				}
+			}
+			if btn, ok := tester.AccessByRole(ui.RoleButton, "Save Changes"); !ok || btn.Disabled {
+				t.Fatalf("[%s] Save Changes must be enabled without invite, ok=%v disabled=%v", modeName, ok, btn.Disabled)
+			}
+
+			// Rename, remove D:\work, and add F:\code.
+			v6Click(t, tester, "Display Name")
+			tester.Key(ui.Cmd, ui.KeyA)
+			tester.Type("Renamed Win")
+			v6Click(t, tester, `Remove directory D:\work`)
+			v6Click(t, tester, "Remote Roots")
+			tester.Type(`F:\code`)
+			v6Click(t, tester, "+ Add")
+			v6Click(t, tester, "Save Changes")
+
+			wantRoots := []string{`E:\games`, `F:\code`}
+			if savedID != "win-peer" || savedName != "Renamed Win" || !slices.Equal(savedRoots, wantRoots) {
+				t.Fatalf("[%s] SavePeerHost got (%q, %q, %v), want (%q, %q, %v)",
+					modeName, savedID, savedName, savedRoots, "win-peer", "Renamed Win", wantRoots)
+			}
+			if untracked := tester.Untracked(); len(untracked) > 0 {
+				t.Fatalf("[%s] untracked signal reads after Edit Peer interactions: %v", modeName, untracked)
+			}
+		})
+	}
+}
+
+func TestAddAndEditSSHComputerModalMultiRoots(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		modeName := "light"
+		if dark {
+			modeName = "dark"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			vm := sampleViewModel()
+			vm.DarkMode = dark
+			vm.AddComputer = &AddComputerModal{
+				ID:   10,
+				Open: true,
+				Mode: AddComputerSSH,
+			}
+			state := ui.NewSignal(&vm)
+
+			var probed config.HostConfig
+			act := Actions{
+				ProbeSSHHost: func(hc config.HostConfig) {
+					probed = hc
+				},
+			}
+
+			tester := ui.NewTester(func() { LiveRoot(state, act, NewSplitState()) }, 1280, 800)
+			if untracked := tester.Untracked(); len(untracked) > 0 {
+				t.Fatalf("[%s] untracked signal reads on Add SSH modal: %v", modeName, untracked)
+			}
+
+			v6Click(t, tester, "SSH Display Name")
+			tester.Type("Linux Build")
+			v6Click(t, tester, "SSH Target")
+			tester.Type("dev@build-01")
+			v6Click(t, tester, "Remote Roots")
+			tester.Type("/srv/repos, ~/work, /srv/repos")
+			v6Click(t, tester, "+ Add")
+			v6Click(t, tester, "Remote Roots")
+			tester.Type("/opt/code")
+			v6Click(t, tester, "Probe Server")
+
+			wantAdd := []string{"/srv/repos", "~/work", "/opt/code"}
+			if probed.Name != "Linux Build" || probed.SSHTarget != "dev@build-01" || !slices.Equal(probed.Roots, wantAdd) {
+				t.Fatalf("[%s] Add SSH ProbeSSHHost got %+v, want roots %v", modeName, probed, wantAdd)
+			}
+
+			// Switch to Edit SSH modal with pre-populated roots.
+			next := *state.Peek()
+			next.AddComputer = &AddComputerModal{
+				ID:         11,
+				Open:       true,
+				Mode:       AddComputerSSH,
+				EditHostID: "build-01",
+				Name:       "Linux Build",
+				SSHTarget:  "dev@build-01",
+				Roots:      []string{"/srv/a", "/srv/b"},
+			}
+			state.Set(&next)
+			tester.Frame()
+
+			v6Click(t, tester, "Remove directory /srv/a")
+			v6Click(t, tester, "Remote Roots")
+			tester.Type("/srv/c")
+			v6Click(t, tester, "Save & Probe")
+
+			wantEdit := []string{"/srv/b", "/srv/c"}
+			if probed.ID != "build-01" || !slices.Equal(probed.Roots, wantEdit) {
+				t.Fatalf("[%s] Edit SSH ProbeSSHHost got %+v, want ID=build-01 roots=%v", modeName, probed, wantEdit)
+			}
+			if untracked := tester.Untracked(); len(untracked) > 0 {
+				t.Fatalf("[%s] untracked signal reads after SSH modal interactions: %v", modeName, untracked)
+			}
+		})
+	}
+}
+
+func TestAddComputerModalRejectsControlCharRoots(t *testing.T) {
+	vm := sampleViewModel()
+	vm.AddComputer = &AddComputerModal{
+		ID:         20,
+		Open:       true,
+		Mode:       AddComputerPeer,
+		EditHostID: "win-peer",
+		Name:       "Win Peer",
+		Address:    "100.64.0.12:29418",
+		Roots:      []string{"/srv/bad\x07dir"},
+	}
+	state := ui.NewSignal(&vm)
+	var saved bool
+	act := Actions{
+		SavePeerHost: func(string, string, []string) { saved = true },
+	}
+	tester := ui.NewTester(func() { LiveRoot(state, act, NewSplitState()) }, 1280, 800)
+	v6Click(t, tester, "Save Changes")
+	if saved {
+		t.Fatal("SavePeerHost must not run when roots contain control characters")
+	}
+	if !tester.HasText("control characters") {
+		t.Fatal("expected inline control characters validation error")
+	}
+
+	// Verify SSH also rejects control characters in roots.
+	var probed bool
+	act.ProbeSSHHost = func(config.HostConfig) { probed = true }
+	next := *state.Peek()
+	next.AddComputer = &AddComputerModal{
+		ID:        21,
+		Open:      true,
+		Mode:      AddComputerSSH,
+		SSHTarget: "dev@build-01",
+		Roots:     []string{"/srv/bad\x7fdir"},
+	}
+	state.Set(&next)
+	tester.Frame()
+	v6Click(t, tester, "Probe Server")
+	if probed {
+		t.Fatal("ProbeSSHHost must not run when roots contain control characters")
+	}
+	if !tester.HasText("control characters") {
+		t.Fatal("expected inline control characters validation error on SSH modal")
+	}
+	if untracked := tester.Untracked(); len(untracked) > 0 {
+		t.Fatalf("untracked signal reads: %v", untracked)
+	}
+}
+
+func TestSettingsWorkspaceHiddenDirectories(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		modeName := "light"
+		if dark {
+			modeName = "dark"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Roots = []string{"/work"}
+			vm := sampleViewModel()
+			vm.DarkMode = dark
+			vm.SettingsOpen = true
+			vm.SettingsTab = SettingsWorkspace
+			vm.Config = cfg
+			state := ui.NewSignal(&vm)
+
+			var (
+				savedCfg    config.Config
+				savedTab    SettingsTab
+				savedRescan bool
+				saveCount   int
+			)
+			act := Actions{
+				SaveConfig: func(next config.Config, tab SettingsTab, rescan bool) error {
+					savedCfg, savedTab, savedRescan = next, tab, rescan
+					saveCount++
+					return nil
+				},
+			}
+
+			tester := ui.NewTester(func() { LiveRoot(state, act, NewSplitState()) }, 1440, 840)
+			panel, ok := tester.AccessByRole(ui.RoleDialog, "Settings")
+			if !ok {
+				t.Fatalf("[%s] Settings dialog not rendered", modeName)
+			}
+			tester.Scroll(ui.Point{X: panel.Bounds.X + panel.Bounds.W - 30, Y: panel.Bounds.Y + panel.Bounds.H/2}, 0, 1500)
+			if !tester.HasText("Hidden Directories") {
+				t.Fatalf("[%s] Hidden Directories field not rendered in SettingsWorkspace", modeName)
+			}
+			v6Click(t, tester, "Hidden Directories")
+			tester.Type("archive, ~/work/legacy")
+			v6Click(t, tester, "Save & Rescan")
+
+			want := []string{"archive", "~/work/legacy"}
+			if saveCount != 1 || savedTab != SettingsWorkspace || !savedRescan || !slices.Equal(savedCfg.Groups.HiddenDirs, want) {
+				t.Fatalf("[%s] SaveConfig got count=%d tab=%v rescan=%v hiddenDirs=%v, want rescan=true hiddenDirs=%v",
+					modeName, saveCount, savedTab, savedRescan, savedCfg.Groups.HiddenDirs, want)
+			}
+		})
+	}
+}
+
+func TestRemoteRootsHelpersCrossPlatform(t *testing.T) {
+	roots := ui.NewSignalFunc([]string(nil), slices.Equal)
+	appendRemoteRoots(roots, " /srv/repos , ~/work\r\nD:\\work\n/srv/repos, ")
+	want := []string{"/srv/repos", "~/work", `D:\work`}
+	if got := roots.Peek(); !slices.Equal(got, want) {
+		t.Fatalf("appendRemoteRoots = %v, want %v", got, want)
+	}
+
+	draft := ui.NewSignal(`E:\games, ~/work, /opt/code`)
+	got := collectRemoteRoots(roots, draft)
+	wantCollected := []string{"/srv/repos", "~/work", `D:\work`, `E:\games`, "/opt/code"}
+	if !slices.Equal(got, wantCollected) {
+		t.Fatalf("collectRemoteRoots = %v, want %v", got, wantCollected)
+	}
+	if err := validateRemoteRoots(got); err != nil {
+		t.Fatalf("validateRemoteRoots valid paths: %v", err)
+	}
+	for _, bad := range []string{"/srv/a\x00b", "/srv/a\x1fb", "/srv/a\x7fb", "\t/srv/a"} {
+		if err := validateRemoteRoots([]string{bad}); err == nil {
+			t.Fatalf("validateRemoteRoots(%q) = nil, want error", bad)
 		}
 	}
 }
