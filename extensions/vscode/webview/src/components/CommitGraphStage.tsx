@@ -1,0 +1,437 @@
+import { useEffect, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { BranchIcon, ExternalIcon, SearchIcon } from '../icons/GroveIcons';
+import { DiffLensRouter } from '../lenses/DiffLensRouter';
+import {
+  patchWorkbenchState,
+  updateDiffOptions,
+  useWorkbenchSlice,
+} from '../store/useWorkbenchStore';
+import type { CommitGraphRow, CommitItem, FileChange } from '../types';
+import { isAbortError, notify, openWorkingFile, rpc } from '../vscodeApi';
+
+export interface CommitGraphStageProps {
+  onRefresh: () => void;
+  onReloadDiffOptions: (opts: { tableFormat?: string; tableKeyColumn?: string }) => void;
+}
+
+const LANE_PITCH = 13;
+const ROW_HEIGHT = 24;
+
+function laneColorVar(colorIdx: number): string {
+  return `var(--g-lane-${((colorIdx % 8) + 8) % 8})`;
+}
+
+function CommitGraphCell({ graph }: { graph?: CommitGraphRow | null }) {
+  if (!graph) return <div style={{ width: 40, flexShrink: 0 }} />;
+  const lanes = Math.max(1, graph.ActiveLanes || graph.Lane + 1);
+  const width = Math.max(40, Math.min(196, lanes * LANE_PITCH + 14));
+  const cy = ROW_HEIGHT / 2;
+  const cx = (lane: number) => 10 + lane * LANE_PITCH;
+
+  return (
+    <svg
+      width={width}
+      height={ROW_HEIGHT}
+      viewBox={`0 0 ${width} ${ROW_HEIGHT}`}
+      style={{ flexShrink: 0, display: 'block' }}
+      aria-hidden="true"
+    >
+      {(graph.Passing ?? []).map((e, i) => (
+        <path
+          key={`p-${i}`}
+          d={`M ${cx(e.FromLane)} 0 C ${cx(e.FromLane)} ${cy}, ${cx(e.ToLane)} ${cy}, ${cx(e.ToLane)} ${ROW_HEIGHT}`}
+          fill="none"
+          stroke={laneColorVar(e.Color)}
+          strokeWidth={1.5}
+        />
+      ))}
+      {(graph.Incoming ?? []).map((e, i) => (
+        <path
+          key={`in-${i}`}
+          d={`M ${cx(e.FromLane)} 0 C ${cx(e.FromLane)} ${cy * 0.6}, ${cx(e.ToLane)} ${cy * 0.6}, ${cx(e.ToLane)} ${cy}`}
+          fill="none"
+          stroke={laneColorVar(e.Color)}
+          strokeWidth={1.5}
+        />
+      ))}
+      {(graph.Outgoing ?? []).map((e, i) => (
+        <path
+          key={`out-${i}`}
+          d={`M ${cx(e.FromLane)} ${cy} C ${cx(e.FromLane)} ${cy * 1.4}, ${cx(e.ToLane)} ${cy * 1.4}, ${cx(e.ToLane)} ${ROW_HEIGHT}`}
+          fill="none"
+          stroke={laneColorVar(e.Color)}
+          strokeWidth={1.5}
+        />
+      ))}
+      <circle
+        cx={cx(graph.Lane)}
+        cy={cy}
+        r={graph.IsHead ? 4.2 : 3.2}
+        fill={graph.IsMerge ? 'var(--g-bg-canvas)' : laneColorVar(graph.Color)}
+        stroke={laneColorVar(graph.Color)}
+        strokeWidth={graph.IsMerge ? 1.8 : 1.2}
+      />
+    </svg>
+  );
+}
+
+export function CommitGraphStage({
+  onRefresh,
+  onReloadDiffOptions,
+}: CommitGraphStageProps) {
+  const repoPath = useWorkbenchSlice('repoPath');
+  const selectedCommit = useWorkbenchSlice('selectedCommit');
+  const selectedTarget = useWorkbenchSlice('selectedTarget');
+  const compareA = useWorkbenchSlice('compareA');
+  const compareB = useWorkbenchSlice('compareB');
+  const diff = useWorkbenchSlice('diff');
+  const diffLoading = useWorkbenchSlice('diffLoading');
+  const diffError = useWorkbenchSlice('diffError');
+  const diffOptions = useWorkbenchSlice('diffOptions');
+
+  const [sortOrder, setSortOrder] = useState<'date' | 'topo'>('date');
+  const [query, setQuery] = useState('');
+  const [commits, setCommits] = useState<CommitItem[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [commitFiles, setCommitFiles] = useState<FileChange[]>([]);
+  const [filesLoading, setFilesLoading] = useState(false);
+
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!repoPath) return;
+    const ctrl = new AbortController();
+    setLoading(true);
+    const trimmed = query.trim();
+    const method = trimmed ? 'history.searchCommits' : 'history.listCommits';
+    rpc<{ commits?: CommitItem[]; items?: CommitItem[]; hasMore?: boolean } | CommitItem[]>(
+      method,
+      { repoPath, sort: sortOrder, query: trimmed || undefined, limit: 200, offset: 0 },
+      ctrl.signal,
+    )
+      .then((res) => {
+        const items = Array.isArray(res) ? res : (res?.commits ?? res?.items ?? []);
+        setCommits(items);
+        setHasMore(Array.isArray(res) ? items.length >= 200 : Boolean(res?.hasMore));
+        if (items.length > 0 && !selectedCommit) {
+          patchWorkbenchState({ selectedCommit: items[0] });
+        }
+      })
+      .catch((err) => {
+        if (!isAbortError(err)) {
+          notify('error', 'Load commits failed', err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => setLoading(false));
+
+    return () => ctrl.abort();
+  }, [repoPath, sortOrder, query]);
+
+  useEffect(() => {
+    if (!repoPath || !selectedCommit) {
+      setCommitFiles([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    setFilesLoading(true);
+    rpc<{ files?: FileChange[] } | FileChange[]>(
+      'diff.getCommitFiles',
+      { repoPath, commitHash: selectedCommit.Hash },
+      ctrl.signal,
+    )
+      .then((res) => {
+        const list = Array.isArray(res) ? res : (res?.files ?? []);
+        setCommitFiles(list);
+        if (list.length > 0) {
+          patchWorkbenchState({
+            selectedTarget: { filePath: list[0].Path, commitHash: selectedCommit.Hash },
+          });
+        } else {
+          patchWorkbenchState({ selectedTarget: null });
+        }
+      })
+      .catch((err) => {
+        if (!isAbortError(err)) {
+          notify('error', 'Load commit files failed', err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => setFilesLoading(false));
+    return () => ctrl.abort();
+  }, [repoPath, selectedCommit?.Hash]);
+
+  async function loadMore() {
+    if (!repoPath || loading) return;
+    setLoading(true);
+    try {
+      const res = await rpc<{ commits?: CommitItem[]; hasMore?: boolean } | CommitItem[]>(
+        'history.listCommits',
+        { repoPath, sort: sortOrder, limit: 200, offset: commits.length },
+      );
+      const next = Array.isArray(res) ? res : (res?.commits ?? []);
+      setCommits((prev) => [...prev, ...next]);
+      setHasMore(Array.isArray(res) ? next.length >= 200 : Boolean(res?.hasMore));
+    } catch (err) {
+      notify('error', 'Load more failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function handleCommitClick(commit: CommitItem, e: React.MouseEvent) {
+    if (e.shiftKey || e.metaKey || e.ctrlKey) {
+      if (selectedCommit && selectedCommit.Hash !== commit.Hash) {
+        patchWorkbenchState({
+          compareA: selectedCommit,
+          compareB: commit,
+          mode: 'compare',
+        });
+        return;
+      }
+    }
+    patchWorkbenchState({ selectedCommit: commit });
+  }
+
+  async function handleCherryPick(commit: CommitItem) {
+    try {
+      await rpc('branch.cherryPick', { repoPath, commitHash: commit.Hash });
+      notify('info', `Cherry-picked ${commit.ShortHash}`);
+      onRefresh();
+    } catch (err) {
+      notify('error', 'Cherry-pick failed', err instanceof Error ? err.message : String(err));
+      onRefresh();
+    }
+  }
+
+  async function handleCreateWorktree(commit: CommitItem) {
+    try {
+      await rpc('worktree.create', { repoPath, ref: commit.Hash });
+      notify('info', `Created worktree at ${commit.ShortHash}`);
+      onRefresh();
+    } catch (err) {
+      notify('error', 'Create worktree failed', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  const rowVirtualizer = useVirtualizer({
+    count: commits.length + (hasMore ? 1 : 0),
+    getScrollElement: () => listRef.current,
+    estimateSize: () => ROW_HEIGHT,
+    overscan: 16,
+  });
+
+  return (
+    <div className="g-split-v">
+      {/* Top 52%: 8-lane Virtualized Commit Graph */}
+      <div style={{ flex: '1 1 52%', minHeight: 160, display: 'flex', flexDirection: 'column', borderBottom: '1px solid var(--g-border-strong)' }}>
+        <div className="g-lens-bar">
+          <div className="g-toolbar-group" style={{ gap: 8 }}>
+            <div className="g-segmented" role="group" aria-label="Commit sort order">
+              <button
+                type="button"
+                className={sortOrder === 'date' ? 'is-active' : ''}
+                onClick={() => setSortOrder('date')}
+              >
+                Date
+              </button>
+              <button
+                type="button"
+                className={sortOrder === 'topo' ? 'is-active' : ''}
+                onClick={() => setSortOrder('topo')}
+              >
+                Topo
+              </button>
+            </div>
+            <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+              <SearchIcon size={11} className="g-search-ic" />
+              <input
+                aria-label="Search commits by SHA or message"
+                className="g-input"
+                style={{ width: 220, marginLeft: 4 }}
+                placeholder="Search SHA or message..."
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
+          </div>
+          <span style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
+            ⇧/⌘+Click two commits to Compare A↔B
+          </span>
+        </div>
+
+        <div ref={listRef} style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
+          {commits.length === 0 && !loading ? (
+            <div className="g-empty">No commits found.</div>
+          ) : (
+            <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}>
+              {rowVirtualizer.getVirtualItems().map((vItem) => {
+                if (vItem.index >= commits.length) {
+                  return (
+                    <div
+                      key="load-more"
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: vItem.size,
+                        transform: `translateY(${vItem.start}px)`,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <button type="button" className="g-toolbar-btn" onClick={loadMore} disabled={loading}>
+                        {loading ? 'Loading...' : 'Load More Commits'}
+                      </button>
+                    </div>
+                  );
+                }
+
+                const c = commits[vItem.index];
+                const isSelected = selectedCommit?.Hash === c.Hash;
+                const isCompare = compareA?.Hash === c.Hash || compareB?.Hash === c.Hash;
+                const visibleRefs = (c.Refs ?? []).filter((r) => !r.startsWith('refs/orca/'));
+
+                return (
+                  <div
+                    key={c.Hash}
+                    className={`g-tree-row ${isSelected || isCompare ? 'is-selected' : ''}`}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      height: vItem.size,
+                      transform: `translateY(${vItem.start}px)`,
+                      paddingRight: 10,
+                    }}
+                    onClick={(e) => handleCommitClick(c, e)}
+                  >
+                    <CommitGraphCell graph={c.Graph} />
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5, flex: 1, minWidth: 0 }}>
+                      {visibleRefs.slice(0, 3).map((ref) => (
+                        <span key={ref} className="g-badge g-badge--pine">
+                          {ref}
+                        </span>
+                      ))}
+                      <span className="g-truncate">{c.Subject}</span>
+                    </div>
+                    <span className="g-truncate" style={{ width: 110, fontSize: 11, color: 'var(--g-fg-2)', flexShrink: 0 }}>
+                      {c.Author}
+                    </span>
+                    <span className="g-mono" style={{ width: 64, fontSize: 11, color: 'var(--g-fg-3)', flexShrink: 0 }}>
+                      {c.ShortHash || c.Hash.slice(0, 7)}
+                    </span>
+                    <span className="g-mono" style={{ width: 92, fontSize: 11, color: 'var(--g-fg-3)', textAlign: 'right', flexShrink: 0 }}>
+                      {c.Date ? c.Date.slice(0, 10) : ''}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom 48%: Commit Detail Drawer + Inline Diff Lens */}
+      <div style={{ flex: '1 1 48%', minHeight: 160, display: 'flex', flexDirection: 'column' }}>
+        {selectedCommit ? (
+          <>
+            <div className="g-subheader" style={{ background: 'var(--g-bg-panel)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <span className="g-badge g-mono">{selectedCommit.ShortHash || selectedCommit.Hash.slice(0, 7)}</span>
+                <strong className="g-truncate">{selectedCommit.Subject}</strong>
+                <span style={{ fontSize: 11, color: 'var(--g-fg-3)', flexShrink: 0 }}>
+                  {selectedCommit.Author}
+                </span>
+              </div>
+              <div className="g-toolbar-group" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="g-toolbar-btn"
+                  onClick={() => handleCherryPick(selectedCommit)}
+                >
+                  Cherry-Pick
+                </button>
+                <button
+                  type="button"
+                  className="g-toolbar-btn"
+                  onClick={() => handleCreateWorktree(selectedCommit)}
+                >
+                  <BranchIcon size={11} />
+                  <span>Create Worktree Here</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="g-split-h">
+              <div className="g-files-pane" style={{ width: 224 }}>
+                <div style={{ padding: '4px 8px', fontSize: 10.5, fontWeight: 600, color: 'var(--g-fg-3)' }}>
+                  FILES ({commitFiles.length})
+                </div>
+                <div style={{ flex: 1, overflowY: 'auto', padding: '0 4px 4px' }}>
+                  {filesLoading ? (
+                    <div style={{ padding: 8, color: 'var(--g-fg-3)' }}>Loading files...</div>
+                  ) : (
+                    commitFiles.map((f) => {
+                      const active = selectedTarget?.filePath === f.Path && selectedTarget?.commitHash === selectedCommit.Hash;
+                      return (
+                        <div
+                          key={f.Path}
+                          className={`g-tree-row ${active ? 'is-selected' : ''}`}
+                          style={{ paddingLeft: 8 }}
+                          onClick={() =>
+                            patchWorkbenchState({
+                              selectedTarget: { filePath: f.Path, commitHash: selectedCommit.Hash },
+                            })
+                          }
+                        >
+                          <span className="g-mono" style={{ width: 14, fontWeight: 700 }}>
+                            {f.Status}
+                          </span>
+                          <span className="g-truncate" style={{ flex: 1 }} title={f.Path}>
+                            {f.Path}
+                          </span>
+                          <button
+                            type="button"
+                            className="g-icon-btn"
+                            title="Open Working Copy"
+                            aria-label={`Open Working Copy for ${f.Path}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openWorkingFile(repoPath, f.Path);
+                            }}
+                          >
+                            <ExternalIcon size={11} />
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div className="g-diff-pane">
+                <DiffLensRouter
+                  repoPath={repoPath}
+                  target={selectedTarget}
+                  diff={diff}
+                  loading={diffLoading}
+                  error={diffError}
+                  options={diffOptions}
+                  onUpdateOptions={updateDiffOptions}
+                  onReloadOptions={onReloadDiffOptions}
+                  onRefresh={onRefresh}
+                />
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="g-empty">Select a commit to inspect its files and diff.</div>
+        )}
+      </div>
+    </div>
+  );
+}

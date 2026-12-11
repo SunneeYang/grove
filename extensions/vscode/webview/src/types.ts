@@ -1,0 +1,527 @@
+// Exact Host <-> Webview message contract (matches extensions/vscode/shared/protocol.ts verbatim)
+
+export type WebviewKind =
+  | 'workbench'
+  | 'tableLens'
+  | 'imageLens'
+  | 'semanticLens'
+  | 'auth';
+
+export type WorkbenchMode = 'changes' | 'graph' | 'compare';
+
+export type QuickPickKind = 'repo' | 'branch' | 'worktree' | 'gitflow' | 'command';
+
+export type LensKind = 'table' | 'image' | 'semantic';
+
+export type WebviewToHostMessage =
+  | { type: 'ready' }
+  | { type: 'rpc'; id: string; method: string; params?: Record<string, unknown> }
+  | { type: 'cancelRpc'; id: string }
+  | {
+      type: 'openNativeDiff';
+      repoPath: string;
+      filePath: string;
+      staged?: boolean;
+      commitHash?: string;
+      refA?: string;
+      refB?: string;
+    }
+  | { type: 'openWorkingFile'; repoPath: string; filePath: string; line?: number }
+  | { type: 'openMergeEditor'; repoPath: string; filePath?: string }
+  | { type: 'openQuickPick'; kind: QuickPickKind }
+  | {
+      type: 'confirmAction';
+      id: string;
+      title: string;
+      detail?: string;
+      confirmLabel: string;
+    }
+  | {
+      type: 'popOutLens';
+      repoPath: string;
+      filePath: string;
+      kind: LensKind;
+      staged?: boolean;
+      commitHash?: string;
+      refA?: string;
+      refB?: string;
+    }
+  | { type: 'copyText'; text: string; label?: string }
+  | {
+      type: 'notify';
+      level: 'info' | 'warn' | 'error';
+      message: string;
+      detail?: string;
+    };
+
+export type InitMessage = {
+  type: 'init';
+  view: WebviewKind;
+  repoPath: string;
+  worktreePath: string;
+  repoName: string;
+  filePath?: string;
+  staged?: boolean;
+  commitHash?: string;
+  refA?: string;
+  refB?: string;
+  initialMode?: WorkbenchMode;
+};
+
+export type ContextChangedMessage = {
+  type: 'contextChanged';
+  repoPath: string;
+  worktreePath: string;
+  repoName: string;
+  preferredMode?: WorkbenchMode;
+};
+
+export type BatchProgressMessage = {
+  type: 'batchProgress';
+  done: number;
+  total: number;
+  repo: string;
+  status: string;
+};
+
+export type HostToWebviewMessage =
+  | InitMessage
+  | ContextChangedMessage
+  | { type: 'rpcResult'; id: string; result?: unknown; error?: { code: number; message: string } }
+  | { type: 'confirmResult'; id: string; confirmed: boolean }
+  | { type: 'repoChanged'; path: string }
+  | BatchProgressMessage;
+
+// Go model/app RPC payloads (mirrors internal/core/model/model.go & internal/app/loader.go)
+
+export type HealthStatus = 'ok' | 'warn' | 'error';
+
+export type FileChange = {
+  Path: string;
+  OldPath?: string;
+  Status: string;
+  Staged: boolean;
+  Additions?: number;
+  Deletions?: number;
+  IsBinary?: boolean;
+};
+
+export type BranchInfo = {
+  Name: string;
+  FullRef: string;
+  Upstream?: string;
+  UpstreamRef?: string;
+  IsCurrent: boolean;
+  IsRemote: boolean;
+  Ahead: number;
+  Behind: number;
+  HeadSHA: string;
+  LastCommit?: string;
+};
+
+export type TagInfo = {
+  Name: string;
+  HeadSHA: string;
+  Date?: string;
+  Subject?: string;
+};
+
+export type StashItem = {
+  Ref: string;
+  Index: number;
+  Branch: string;
+  Message: string;
+  Hash: string;
+  Date?: string;
+};
+
+export type GitFlowKind = 'feature' | 'release' | 'hotfix';
+
+export type GitFlowConfig = {
+  Initialized: boolean;
+  ProductionBranch: string;
+  DevelopBranch: string;
+  FeaturePrefix: string;
+  ReleasePrefix: string;
+  HotfixPrefix: string;
+  TagPrefix: string;
+};
+
+export type ActiveGitFlow = {
+  kind: GitFlowKind;
+  name: string;
+  branch: string;
+};
+
+export type LFSStatus = {
+  Installed: boolean;
+  Enabled: boolean;
+  TrackedPatterns?: string[];
+  TotalFiles: number;
+  PointerCount: number;
+};
+
+export type LFSFile = {
+  Path: string;
+  OID: string;
+  SizeBytes: number;
+  Downloaded: boolean;
+};
+
+export type LFSLock = {
+  ID: string;
+  Path: string;
+  Owner: string;
+};
+
+export type LFSPointer = {
+  OID: string;
+  SizeBytes: number;
+  Downloaded?: boolean;
+  Locked?: boolean;
+  LockOwner?: string;
+  LockID?: string;
+};
+
+export type RepoOperationKind = '' | 'merge' | 'rebase' | 'cherry-pick' | 'revert';
+
+export type RepoOperationState = {
+  Kind: RepoOperationKind;
+  InProgress: boolean;
+  HasConflicts: boolean;
+  ConflictFiles?: string[];
+};
+
+export type RebaseProgress = {
+  Current?: number;
+  Total?: number;
+};
+
+export type RepoSnapshot = {
+  Branches: BranchInfo[];
+  Stashes: StashItem[];
+  Changes: FileChange[];
+  Operation: RepoOperationState;
+  Progress?: RebaseProgress;
+  Flow: GitFlowConfig;
+  LFS: LFSStatus;
+  HasFlowBranch?: boolean;
+  FlowKind?: GitFlowKind;
+  FlowName?: string;
+};
+
+export type DiffLineKind = 'context' | 'addition' | 'deletion' | 'meta';
+
+export type HighlightToken = {
+  Text: string;
+  Type: string;
+  ColorHex?: string;
+  Changed?: boolean;
+};
+
+export type DiffLine = {
+  Kind: DiffLineKind;
+  Text: string;
+  OldLine: number;
+  NewLine: number;
+  Tokens?: HighlightToken[];
+  IndexContext?: string;
+};
+
+export type DiffHunk = {
+  IgnoreWhitespace?: boolean;
+  Header: string;
+  Scope?: string;
+  OldStart: number;
+  OldCount: number;
+  NewStart: number;
+  NewCount: number;
+  Lines: DiffLine[];
+};
+
+export type DiffKind = 'text' | 'image' | 'table';
+
+export type ImageSide = {
+  Format: string;
+  Width: number;
+  Height: number;
+  ByteSize: number;
+};
+
+export type ImageDiff = {
+  Old?: ImageSide | null;
+  New?: ImageSide | null;
+  OldUri?: string;
+  NewUri?: string;
+  DiffPNGUri?: string;
+  ChangedPixels?: number;
+  TotalPixels?: number;
+  ChangedPercent?: number;
+  TooLarge?: boolean;
+  Error?: string;
+};
+
+export type TableCell = {
+  Old: string;
+  New: string;
+  Changed: boolean;
+};
+
+export type TableRow = {
+  Key: string;
+  OldRow: number;
+  NewRow: number;
+  Status: string; // "" | "added" | "removed" | "modified"
+  Moved?: boolean;
+  Cells: TableCell[];
+};
+
+export type TableColumn = {
+  Name: string;
+  ColumnDesc?: string;
+  HeaderRows?: string[];
+  OldHeaderRows?: string[];
+  Status?: string; // "" | "added" | "removed" | "modified"
+};
+
+export type TableSheetDiff = {
+  Name: string;
+  HeaderMode?: string;
+  KeyColumn?: string;
+  Status?: string;
+  HeaderNameRow?: number;
+  Columns: TableColumn[];
+  AddedColumns?: string[];
+  RemovedColumns?: string[];
+  Rows: TableRow[];
+  Added: number;
+  Removed: number;
+  Modified: number;
+  Moved: number;
+  SkippedBlankRows?: number;
+};
+
+export type TableDiff = {
+  Sheets: TableSheetDiff[];
+  OldBytes?: number;
+  NewBytes?: number;
+  TooLarge?: boolean;
+  Error?: string;
+};
+
+export type StructuralScope = {
+  Kind: string;
+  Name: string;
+  OldStart: number;
+  OldEnd: number;
+  NewStart: number;
+  NewEnd: number;
+};
+
+export type MovedBlock = {
+  Kind: string;
+  Name: string;
+  OldStart: number;
+  OldEnd: number;
+  NewStart: number;
+  NewEnd: number;
+  Modified?: boolean;
+  HunkLines?: DiffLine[];
+};
+
+export type StructuralDiff = {
+  Mode?: string;
+  Language?: string;
+  Reason?: string;
+  FormattingOnly?: boolean;
+  CommentOnly?: boolean;
+  FormattingHunks?: number[];
+  CommentHunks?: number[];
+  Scopes?: StructuralScope[];
+  Moves?: MovedBlock[];
+};
+
+export type SemanticDataEntry = {
+  Path: string;
+  Status: string; // "added" | "removed" | "modified"
+  OldValue: string;
+  NewValue: string;
+  OldLine?: number;
+  NewLine?: number;
+};
+
+export type SemanticDataDiff = {
+  Format: string;
+  FormattingOnly?: boolean;
+  Added: number;
+  Removed: number;
+  Modified: number;
+  Entries: SemanticDataEntry[];
+  Error?: string;
+};
+
+export type FileDiff = {
+  Kind: DiffKind;
+  Image?: ImageDiff | null;
+  Table?: TableDiff | null;
+  LFS?: LFSPointer | null;
+  Path: string;
+  OldPath?: string;
+  Status?: string;
+  IsBinary?: boolean;
+  Truncated?: boolean;
+  TooLarge?: boolean;
+  FileBytes?: number;
+  TotalLines?: number;
+  Hunks?: DiffHunk[];
+  Raw?: string;
+  Structure?: StructuralDiff | null;
+  SemanticData?: SemanticDataDiff | null;
+  OldLines?: string[];
+  NewLines?: string[];
+  OldTokens?: HighlightToken[][];
+  NewTokens?: HighlightToken[][];
+};
+
+export type GraphEdge = {
+  FromLane: number;
+  ToLane: number;
+  Color: number;
+  IsMerge?: boolean;
+};
+
+export type CommitGraphRow = {
+  Lane: number;
+  Color: number;
+  Passing?: GraphEdge[];
+  Incoming?: GraphEdge[];
+  Outgoing?: GraphEdge[];
+  ActiveLanes: number;
+  IsHead?: boolean;
+  IsMerge?: boolean;
+};
+
+export type CommitItem = {
+  Hash: string;
+  ShortHash: string;
+  Author: string;
+  Email?: string;
+  Date: string;
+  Subject: string;
+  Refs?: string[];
+  Parents?: string[];
+  Body?: string;
+  HasBody?: boolean;
+  Graph?: CommitGraphRow | null;
+};
+
+export type HealthReport = {
+  RepoPath: string;
+  RepoName: string;
+  GitObjectsBytes: number;
+  LFSBytes: number;
+  PrunableWorktrees: number;
+  CleanableRefs?: string[];
+  CleanableRefCounts?: Record<string, number>;
+  FileCount: number;
+  MissingPerfConfig?: string[];
+  Status: HealthStatus;
+  Issues?: string[];
+};
+
+export type ToolchainInfo = {
+  Source: string;
+  GitPath: string;
+  GitVersion: string;
+  LFSPath?: string;
+  LFSVersion?: string;
+  BundledAvailable?: boolean;
+  BundledPath?: string;
+  SystemPath?: string;
+  CredentialHelper?: string;
+  GCMVersion?: string;
+  Error?: string;
+};
+
+export type GitIdentity = {
+  Name: string;
+  Email: string;
+};
+
+export type CredentialHelperInfo = {
+  Helper: string;
+  DefaultHelper: string;
+  OSStoreDetected: boolean;
+};
+
+export type CredentialCheckResult = {
+  Found: boolean;
+  Host: string;
+  Username: string;
+  Helper: string;
+};
+
+export type SSHKeyInfo = {
+  Name: string;
+  PrivateKeyPath?: string;
+  PublicKeyPath: string;
+  KeyType: string;
+  Comment?: string;
+  PublicKey: string;
+};
+
+export type SSHTestResult = {
+  Authenticated: boolean;
+  Host: string;
+  Output: string;
+};
+
+export type DiffViewOptions = {
+  ignoreWhitespace: boolean;
+  showInvisibles: boolean;
+  wordWrap: boolean;
+  contextLines: number;
+  fullFile: boolean;
+  sideBySide: boolean;
+  hideFormatting: boolean;
+  hideComments: boolean;
+};
+
+export type DiffTarget = {
+  filePath: string;
+  staged?: boolean;
+  commitHash?: string;
+  refA?: string;
+  refB?: string;
+  stashRef?: string;
+};
+
+export function matchGitFlowBranch(
+  cfg: GitFlowConfig | null | undefined,
+  branchName: string,
+): ActiveGitFlow | null {
+  if (!cfg || !cfg.Initialized || !branchName) return null;
+  const checks: Array<[GitFlowKind, string]> = [
+    ['feature', cfg.FeaturePrefix || 'feature/'],
+    ['release', cfg.ReleasePrefix || 'release/'],
+    ['hotfix', cfg.HotfixPrefix || 'hotfix/'],
+  ];
+  for (const [kind, prefix] of checks) {
+    if (prefix && branchName.startsWith(prefix) && branchName.length > prefix.length) {
+      return { kind, name: branchName.slice(prefix.length), branch: branchName };
+    }
+  }
+  return null;
+}
+
+export function formatBytes(bytes: number | undefined): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB'];
+  let v = bytes;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${i === 0 ? v : v.toFixed(1)} ${units[i]}`;
+}

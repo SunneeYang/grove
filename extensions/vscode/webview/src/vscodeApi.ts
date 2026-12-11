@@ -1,0 +1,320 @@
+import type {
+  HostToWebviewMessage,
+  LensKind,
+  QuickPickKind,
+  WebviewToHostMessage,
+} from './types';
+
+interface VsCodeApi {
+  postMessage(message: WebviewToHostMessage): void;
+  getState<T = unknown>(): T | undefined;
+  setState<T = unknown>(state: T): void;
+}
+
+declare global {
+  interface Window {
+    acquireVsCodeApi?: () => VsCodeApi;
+  }
+}
+
+type PendingRpc = {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+};
+
+type HostListener = (msg: HostToWebviewMessage) => void;
+
+let cachedApi: VsCodeApi | null = null;
+let listenerAttached = false;
+let nextId = 1;
+
+const pendingRpcs = new Map<string, PendingRpc>();
+const pendingConfirms = new Map<string, (confirmed: boolean) => void>();
+const hostListeners = new Set<HostListener>();
+
+function createAbortError(): Error {
+  const err = new Error('Request cancelled');
+  err.name = 'AbortError';
+  return err;
+}
+
+export function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function createDevMockApi(): VsCodeApi {
+  let state: unknown;
+  return {
+    postMessage(msg) {
+      if (msg.type === 'rpc') {
+        queueMicrotask(() => {
+          const result = handleDevMockRpc(msg.method, msg.params);
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              data: { type: 'rpcResult', id: msg.id, result } satisfies HostToWebviewMessage,
+            }),
+          );
+        });
+      } else if (msg.type === 'confirmAction') {
+        queueMicrotask(() => {
+          const confirmed =
+            typeof window.confirm === 'function'
+              ? window.confirm(`${msg.title}${msg.detail ? `\n\n${msg.detail}` : ''}`)
+              : true;
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              data: {
+                type: 'confirmResult',
+                id: msg.id,
+                confirmed,
+              } satisfies HostToWebviewMessage,
+            }),
+          );
+        });
+      }
+    },
+    getState<T>() {
+      return state as T | undefined;
+    },
+    setState<T>(next: T) {
+      state = next;
+    },
+  };
+}
+
+function handleDevMockRpc(method: string, params?: Record<string, unknown>): unknown {
+  switch (method) {
+    case 'repo.loadSnapshot':
+      return {
+        Branches: [
+          {
+            Name: 'feature/mooneye',
+            FullRef: 'refs/heads/feature/mooneye',
+            Upstream: 'origin/feature/mooneye',
+            IsCurrent: true,
+            IsRemote: false,
+            Ahead: 1,
+            Behind: 0,
+            HeadSHA: '5b25aae',
+            LastCommit: 'Implement Plan C workbench layout',
+          },
+          {
+            Name: 'develop',
+            FullRef: 'refs/heads/develop',
+            IsCurrent: false,
+            IsRemote: false,
+            Ahead: 0,
+            Behind: 0,
+            HeadSHA: '64e80ff',
+            LastCommit: 'Merge release v0.4.0',
+          },
+          {
+            Name: 'main',
+            FullRef: 'refs/heads/main',
+            IsCurrent: false,
+            IsRemote: false,
+            Ahead: 0,
+            Behind: 0,
+            HeadSHA: '64e80ff',
+            LastCommit: 'Release v0.4.0',
+          },
+        ],
+        Stashes: [],
+        Changes: [
+          { Path: 'src/app.ts', Status: 'M', Staged: false, Additions: 12, Deletions: 4 },
+          { Path: 'config/items.csv', Status: 'M', Staged: true, Additions: 3, Deletions: 1 },
+        ],
+        Operation: { Kind: '', InProgress: false, HasConflicts: false },
+        Flow: {
+          Initialized: true,
+          ProductionBranch: 'main',
+          DevelopBranch: 'develop',
+          FeaturePrefix: 'feature/',
+          ReleasePrefix: 'release/',
+          HotfixPrefix: 'hotfix/',
+          TagPrefix: 'v',
+        },
+        LFS: { Installed: true, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+      };
+    case 'repo.loadTags':
+      return [];
+    case 'history.listCommits':
+      return { commits: [], hasMore: false };
+    case 'diff.getFile':
+      return {
+        Kind: 'text',
+        Path: String(params?.filePath ?? ''),
+        Hunks: [],
+      };
+    default:
+      return {};
+  }
+}
+
+export function getVsCodeApi(): VsCodeApi {
+  if (!cachedApi) {
+    cachedApi =
+      typeof window !== 'undefined' && typeof window.acquireVsCodeApi === 'function'
+        ? window.acquireVsCodeApi()
+        : createDevMockApi();
+  }
+  ensureMessageListener();
+  return cachedApi;
+}
+
+function handleWindowMessage(event: MessageEvent<HostToWebviewMessage>): void {
+  const msg = event.data;
+  if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
+
+  if (msg.type === 'rpcResult') {
+    const pending = pendingRpcs.get(msg.id);
+    if (pending) {
+      pendingRpcs.delete(msg.id);
+      if (msg.error) {
+        pending.reject(new Error(msg.error.message || `RPC error ${msg.error.code}`));
+      } else {
+        pending.resolve(msg.result);
+      }
+    }
+    return;
+  }
+
+  if (msg.type === 'confirmResult') {
+    const resolve = pendingConfirms.get(msg.id);
+    if (resolve) {
+      pendingConfirms.delete(msg.id);
+      resolve(msg.confirmed);
+    }
+    return;
+  }
+
+  for (const listener of hostListeners) {
+    listener(msg);
+  }
+}
+
+function ensureMessageListener(): void {
+  if (listenerAttached || typeof window === 'undefined') return;
+  window.addEventListener('message', handleWindowMessage);
+  listenerAttached = true;
+}
+
+export function postToHost(msg: WebviewToHostMessage): void {
+  getVsCodeApi().postMessage(msg);
+}
+
+export function onHostMessage(listener: HostListener): () => void {
+  ensureMessageListener();
+  hostListeners.add(listener);
+  return () => {
+    hostListeners.delete(listener);
+  };
+}
+
+export function sendReady(): void {
+  postToHost({ type: 'ready' });
+}
+
+export function rpc<T = unknown>(
+  method: string,
+  params?: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+
+  const id = `rpc_${nextId++}`;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      if (pendingRpcs.delete(id)) {
+        postToHost({ type: 'cancelRpc', id });
+        reject(createAbortError());
+      }
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    pendingRpcs.set(id, {
+      resolve: (value) => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve(value as T);
+      },
+      reject: (err) => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    });
+
+    postToHost({ type: 'rpc', id, method, params });
+  });
+}
+
+export function confirmAction(
+  title: string,
+  confirmLabel: string,
+  detail?: string,
+): Promise<boolean> {
+  const id = `confirm_${nextId++}`;
+  return new Promise<boolean>((resolve) => {
+    pendingConfirms.set(id, resolve);
+    postToHost({ type: 'confirmAction', id, title, detail, confirmLabel });
+  });
+}
+
+export function openNativeDiff(args: {
+  repoPath: string;
+  filePath: string;
+  staged?: boolean;
+  commitHash?: string;
+  refA?: string;
+  refB?: string;
+}): void {
+  postToHost({ type: 'openNativeDiff', ...args });
+}
+
+export function openWorkingFile(repoPath: string, filePath: string, line?: number): void {
+  postToHost({ type: 'openWorkingFile', repoPath, filePath, line });
+}
+
+export function openMergeEditor(repoPath: string, filePath?: string): void {
+  postToHost({ type: 'openMergeEditor', repoPath, filePath });
+}
+
+export function openQuickPick(kind: QuickPickKind): void {
+  postToHost({ type: 'openQuickPick', kind });
+}
+
+export function popOutLens(args: {
+  repoPath: string;
+  filePath: string;
+  kind: LensKind;
+  staged?: boolean;
+  commitHash?: string;
+  refA?: string;
+  refB?: string;
+}): void {
+  postToHost({ type: 'popOutLens', ...args });
+}
+
+export function copyText(text: string, label?: string): void {
+  postToHost({ type: 'copyText', text, label });
+}
+
+export function notify(
+  level: 'info' | 'warn' | 'error',
+  message: string,
+  detail?: string,
+): void {
+  postToHost({ type: 'notify', level, message, detail });
+}
+
+// Test helper: resets singleton API cache between unit tests
+export function __resetVsCodeApiForTests(): void {
+  cachedApi = null;
+  pendingRpcs.clear();
+  pendingConfirms.clear();
+  hostListeners.clear();
+}
