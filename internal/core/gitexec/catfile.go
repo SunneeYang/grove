@@ -271,6 +271,7 @@ func startCatFileWorker(repo, repoKey string, mode catFileMode, paths *pathCache
 	configureCommand(cmd)
 	cmd.Dir = repo
 	buildGitEnv(cmd, repo, paths.searchPath)
+	applyBundledGitEnv(cmd, paths)
 	cmd.Stderr = io.Discard
 	cmd.WaitDelay = time.Second
 	stdin, err := cmd.StdinPipe()

@@ -19,13 +19,15 @@ import (
 var fallbackPath = defaultFallbackPath()
 
 type pathCache struct {
-	rawPATH    string
-	searchPath string
-	source     string
-	gitPath    string
-	gitErr     error
-	lfsPath    string
-	lfsErr     error
+	rawPATH     string
+	searchPath  string
+	source      string
+	gitPath     string
+	gitErr      error
+	lfsPath     string
+	lfsErr      error
+	execPath    string
+	templateDir string
 }
 
 type GitError struct {
@@ -360,6 +362,23 @@ func (r *Runner) HasLFS() bool {
 	return r.resolvePaths().lfsErr == nil
 }
 
+// HasHelper reports whether a Git helper executable (such as
+// "git-credential-osxkeychain" or "git-credential-manager") is resolvable from
+// this runner's bundled exec-path or search PATH.
+func (r *Runner) HasHelper(name string) bool {
+	if r == nil || name == "" {
+		return false
+	}
+	paths := r.resolvePaths()
+	if paths.execPath != "" {
+		if _, err := lookPath(name, paths.execPath); err == nil {
+			return true
+		}
+	}
+	_, err := lookPath(name, paths.searchPath)
+	return err == nil
+}
+
 func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, maxBytes int64, dst io.Writer, args []string) ([]byte, error) {
 	if err := r.sem.acquire(ctx, IsBackground(ctx)); err != nil {
 		return nil, err
@@ -384,6 +403,7 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 	configureCommand(cmd)
 	cmd.Dir = dir
 	buildGitEnv(cmd, dir, paths.searchPath)
+	applyBundledGitEnv(cmd, paths)
 	noAskPass := IsNoAskPass(ctx) || IsBackground(ctx)
 	var askPass *AskPassServer
 	if !noAskPass {
@@ -473,6 +493,23 @@ func buildGitEnv(cmd *exec.Cmd, dir, searchPath string) {
 	cmd.Env = env
 }
 
+func applyBundledGitEnv(cmd *exec.Cmd, paths *pathCache) {
+	if paths == nil || (paths.execPath == "" && paths.templateDir == "") {
+		return
+	}
+	env := cmd.Env
+	if env == nil {
+		env = cmd.Environ()
+	}
+	if paths.execPath != "" {
+		env = setEnvVar(env, "GIT_EXEC_PATH", paths.execPath)
+	}
+	if paths.templateDir != "" {
+		env = setEnvVar(env, "GIT_TEMPLATE_DIR", paths.templateDir)
+	}
+	cmd.Env = env
+}
+
 func applyRunEnv(cmd *exec.Cmd, sshKeyPath string, askPass *AskPassServer, noAskPass bool) {
 	env := cmd.Env
 	if env == nil {
@@ -484,6 +521,7 @@ func applyRunEnv(cmd *exec.Cmd, sshKeyPath string, askPass *AskPassServer, noAsk
 	if noAskPass {
 		env = slices.DeleteFunc(env, isGroveAskPassEnv)
 		env = setEnvVar(env, "GIT_TERMINAL_PROMPT", "0")
+		env = setEnvVar(env, "GCM_INTERACTIVE", "never")
 	} else if askPass != nil {
 		for _, entry := range askPass.Env() {
 			if k, v, ok := strings.Cut(entry, "="); ok {

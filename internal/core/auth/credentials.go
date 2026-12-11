@@ -126,10 +126,16 @@ func (s *Service) EnsureCredentialHelper(ctx context.Context) (CredentialHelperI
 	if info.Helper != "" || info.DefaultHelper == "" {
 		return info, nil
 	}
-	if _, err := s.runner.Run(ctx, "", "config", "--global", "--add", "--", "credential.helper", info.DefaultHelper); err != nil {
+	helper := info.DefaultHelper
+	if runtime.GOOS == "darwin" && helper == "osxkeychain" &&
+		!s.runner.HasHelper("git-credential-osxkeychain") &&
+		s.runner.HasHelper("git-credential-manager") {
+		helper = "manager"
+	}
+	if _, err := s.runner.Run(ctx, "", "config", "--global", "--add", "--", "credential.helper", helper); err != nil {
 		return CredentialHelperInfo{}, fmt.Errorf("configure global credential.helper: %w", err)
 	}
-	info.Helper = info.DefaultHelper
+	info.Helper = helper
 	info.OSStoreDetected = true
 	return info, nil
 }

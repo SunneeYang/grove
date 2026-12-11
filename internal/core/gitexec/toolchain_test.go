@@ -2,6 +2,7 @@ package gitexec
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -108,6 +109,32 @@ func TestFindBundledGitWindowsLayouts(t *testing.T) {
 		}
 		if !slices.Contains(extra, `C:\Program Files\Grove\git\cmd`) || !slices.Contains(extra, `C:\Program Files\Grove\git\mingw64\bin`) {
 			t.Fatalf("extra = %v", extra)
+		}
+	})
+
+	t.Run("dugite-native windows x64 ucrt64 and arm64 clangarm64 layouts", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			subdir string
+		}{
+			{"x64-ucrt64", "ucrt64"},
+			{"arm64-clangarm64", "clangarm64"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				wantGit := `C:\Grove\git\cmd\git.exe`
+				wantLFS := `C:\Grove\git\` + tc.subdir + `\libexec\git-core\git-lfs.exe`
+				files := map[string]bool{wantGit: true, wantLFS: true}
+				gitPath, lfsPath, extra := findBundledGitForOS("windows", `C:\Grove\grove-gui.exe`, "", "", func(p string) bool {
+					return files[p]
+				})
+				if gitPath != wantGit || lfsPath != wantLFS {
+					t.Fatalf("got git=%q lfs=%q, want git=%q lfs=%q", gitPath, lfsPath, wantGit, wantLFS)
+				}
+				if !slices.Contains(extra, `C:\Grove\git\`+tc.subdir+`\bin`) ||
+					!slices.Contains(extra, `C:\Grove\git\`+tc.subdir+`\libexec\git-core`) {
+					t.Fatalf("missing %s helper dirs in extra=%v", tc.subdir, extra)
+				}
+			})
 		}
 	})
 
@@ -337,5 +364,63 @@ func TestRunnerSSHKeyInjectionOverridesInherited(t *testing.T) {
 	want := FormatGITSSHCommand(keyPath)
 	if got != want {
 		t.Fatalf("GIT_SSH_COMMAND = %q, want %q", got, want)
+	}
+}
+
+func TestBundledGitEnvPathsAndNoAskPassGCM(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bundled GIT_EXEC_PATH override is Unix-only")
+	}
+
+	root := t.TempDir()
+	gitPath := filepath.Join(root, "bin", "git")
+	execDir := filepath.Join(root, "libexec", "git-core")
+	tmplDir := filepath.Join(root, "share", "git-core", "templates")
+	for _, dir := range []string{filepath.Dir(gitPath), execDir, tmplDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(execDir, "git-credential-manager"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	gotExec, gotTmpl := bundledGitEnvPaths(gitPath)
+	if gotExec != execDir || gotTmpl != tmplDir {
+		t.Fatalf("bundledGitEnvPaths = (%q, %q), want (%q, %q)", gotExec, gotTmpl, execDir, tmplDir)
+	}
+
+	cmd := exec.Command(gitPath, "--version")
+	cmd.Env = []string{"PATH=/usr/bin", "GIT_EXEC_PATH=/old", "GIT_TEMPLATE_DIR=/old-tmpl"}
+	applyBundledGitEnv(cmd, &pathCache{execPath: gotExec, templateDir: gotTmpl})
+	applyRunEnv(cmd, "", nil, true)
+
+	env := make(map[string]string, len(cmd.Env))
+	for _, e := range cmd.Env {
+		if k, v, ok := strings.Cut(e, "="); ok {
+			env[k] = v
+		}
+	}
+	if env["GIT_EXEC_PATH"] != execDir {
+		t.Fatalf("GIT_EXEC_PATH = %q, want %q", env["GIT_EXEC_PATH"], execDir)
+	}
+	if env["GIT_TEMPLATE_DIR"] != tmplDir {
+		t.Fatalf("GIT_TEMPLATE_DIR = %q, want %q", env["GIT_TEMPLATE_DIR"], tmplDir)
+	}
+	if env["GCM_INTERACTIVE"] != "never" {
+		t.Fatalf("GCM_INTERACTIVE = %q, want never", env["GCM_INTERACTIVE"])
+	}
+
+	origFind := findBundledGit
+	t.Cleanup(func() { findBundledGit = origFind })
+	findBundledGit = func() (string, string, []string) {
+		return gitPath, "", []string{filepath.Dir(gitPath), execDir}
+	}
+	r := NewRunnerWithOptions(1, RunnerOptions{GitSource: "bundled"})
+	if !r.HasHelper("git-credential-manager") {
+		t.Fatal("HasHelper(git-credential-manager) = false, want true")
+	}
+	if r.HasHelper("git-credential-nonexistent-xyz") {
+		t.Fatal("HasHelper(nonexistent) = true, want false")
 	}
 }

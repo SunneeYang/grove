@@ -87,6 +87,8 @@ func findBundledGitForOS(goos, exePath, home, localAppData string, isFile func(s
 			exeDir := dirOS(goos, exePath)
 			candidates = append(candidates,
 				joinOS(goos, exeDir, "git", "cmd", "git.exe"),
+				joinOS(goos, exeDir, "git", "ucrt64", "bin", "git.exe"),
+				joinOS(goos, exeDir, "git", "clangarm64", "bin", "git.exe"),
 				joinOS(goos, exeDir, "git", "mingw64", "bin", "git.exe"),
 				joinOS(goos, exeDir, "git", "bin", "git.exe"),
 			)
@@ -124,8 +126,11 @@ func findBundledGitForOS(goos, exePath, home, localAppData string, isFile func(s
 
 	gitBinDir := dirOS(goos, gitPath)
 	gitRoot := dirOS(goos, gitBinDir)
-	if goos == "windows" && strings.EqualFold(baseOS(goos, gitBinDir), "bin") && strings.EqualFold(baseOS(goos, gitRoot), "mingw64") {
-		gitRoot = dirOS(goos, gitRoot)
+	if goos == "windows" && strings.EqualFold(baseOS(goos, gitBinDir), "bin") {
+		parentBase := strings.ToLower(baseOS(goos, gitRoot))
+		if parentBase == "mingw64" || parentBase == "ucrt64" || parentBase == "clangarm64" {
+			gitRoot = dirOS(goos, gitRoot)
+		}
 	}
 
 	var lfsCandidates []string
@@ -133,6 +138,11 @@ func findBundledGitForOS(goos, exePath, home, localAppData string, isFile func(s
 		lfsCandidates = []string{
 			joinOS(goos, gitBinDir, "git-lfs.exe"),
 			joinOS(goos, gitRoot, "cmd", "git-lfs.exe"),
+			joinOS(goos, gitRoot, "ucrt64", "libexec", "git-core", "git-lfs.exe"),
+			joinOS(goos, gitRoot, "ucrt64", "bin", "git-lfs.exe"),
+			joinOS(goos, gitRoot, "clangarm64", "libexec", "git-core", "git-lfs.exe"),
+			joinOS(goos, gitRoot, "clangarm64", "bin", "git-lfs.exe"),
+			joinOS(goos, gitRoot, "mingw64", "libexec", "git-core", "git-lfs.exe"),
 			joinOS(goos, gitRoot, "mingw64", "bin", "git-lfs.exe"),
 			joinOS(goos, gitRoot, "bin", "git-lfs.exe"),
 			joinOS(goos, gitRoot, "git-lfs", "git-lfs.exe"),
@@ -160,9 +170,13 @@ func findBundledGitForOS(goos, exePath, home, localAppData string, isFile func(s
 	addDir(gitBinDir)
 	if goos == "windows" {
 		addDir(joinOS(goos, gitRoot, "cmd"))
+		addDir(joinOS(goos, gitRoot, "ucrt64", "bin"))
+		addDir(joinOS(goos, gitRoot, "ucrt64", "libexec", "git-core"))
+		addDir(joinOS(goos, gitRoot, "clangarm64", "bin"))
+		addDir(joinOS(goos, gitRoot, "clangarm64", "libexec", "git-core"))
 		addDir(joinOS(goos, gitRoot, "mingw64", "bin"))
-		addDir(joinOS(goos, gitRoot, "bin"))
 		addDir(joinOS(goos, gitRoot, "mingw64", "libexec", "git-core"))
+		addDir(joinOS(goos, gitRoot, "bin"))
 		addDir(joinOS(goos, gitRoot, "libexec", "git-core"))
 	} else {
 		addDir(joinOS(goos, gitRoot, "bin"))
@@ -188,6 +202,58 @@ func isExecutableFile(p string) bool {
 	return info.Mode()&0o111 != 0
 }
 
+func bundledGitEnvPaths(gitPath string) (execPath, templateDir string) {
+	if runtime.GOOS == "windows" || gitPath == "" {
+		return "", ""
+	}
+	gitRoot := filepath.Dir(filepath.Dir(gitPath))
+	if info, err := os.Stat(filepath.Join(gitRoot, "libexec", "git-core")); err == nil && info.IsDir() {
+		execPath = filepath.Join(gitRoot, "libexec", "git-core")
+	}
+	if info, err := os.Stat(filepath.Join(gitRoot, "share", "git-core", "templates")); err == nil && info.IsDir() {
+		templateDir = filepath.Join(gitRoot, "share", "git-core", "templates")
+	}
+	return execPath, templateDir
+}
+
+// darwinSystemCredentialHelperDirs returns macOS system git-core directories
+// that provide git-credential-osxkeychain. Appended after bundled paths so
+// users with existing `credential.helper = osxkeychain` continue working when
+// Grove runs its bundled dugite-native Git.
+func darwinSystemCredentialHelperDirs() []string {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	var dirs []string
+	for _, dir := range []string{
+		"/Library/Developer/CommandLineTools/usr/libexec/git-core",
+		"/Applications/Xcode.app/Contents/Developer/usr/libexec/git-core",
+	} {
+		if isExecutableFile(filepath.Join(dir, "git-credential-osxkeychain")) {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
+}
+
+func appendPathDirs(basePath string, extra []string) string {
+	if len(extra) == 0 {
+		return basePath
+	}
+	var dirs []string
+	for _, dir := range filepath.SplitList(basePath) {
+		if dir != "" && filepath.IsAbs(dir) && !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	for _, dir := range extra {
+		if dir != "" && filepath.IsAbs(dir) && !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	return strings.Join(dirs, string(os.PathListSeparator))
+}
+
 func resolveRunnerPaths(opts RunnerOptions, rawPATH string) *pathCache {
 	opts = normalizeRunnerOptions(opts)
 	sysSearchPath := augmentedPath(rawPATH)
@@ -195,18 +261,21 @@ func resolveRunnerPaths(opts RunnerOptions, rawPATH string) *pathCache {
 	switch opts.GitSource {
 	case gitSourceAuto:
 		if bundledGit, bundledLFS, extraDirs := findBundledGit(); bundledGit != "" {
-			searchPath := prependPathDirs(extraDirs, sysSearchPath)
+			searchPath := appendPathDirs(prependPathDirs(extraDirs, sysSearchPath), darwinSystemCredentialHelperDirs())
 			lfsPath, lfsErr := bundledLFS, error(nil)
 			if lfsPath == "" {
 				lfsPath, lfsErr = lookPath("git-lfs", searchPath)
 			}
+			execPath, templateDir := bundledGitEnvPaths(bundledGit)
 			return &pathCache{
-				rawPATH:    rawPATH,
-				searchPath: searchPath,
-				source:     gitSourceBundled,
-				gitPath:    bundledGit,
-				lfsPath:    lfsPath,
-				lfsErr:     lfsErr,
+				rawPATH:     rawPATH,
+				searchPath:  searchPath,
+				source:      gitSourceBundled,
+				gitPath:     bundledGit,
+				lfsPath:     lfsPath,
+				lfsErr:      lfsErr,
+				execPath:    execPath,
+				templateDir: templateDir,
 			}
 		}
 		gitPath, gitErr := lookPath("git", sysSearchPath)
@@ -233,18 +302,21 @@ func resolveRunnerPaths(opts RunnerOptions, rawPATH string) *pathCache {
 				lfsErr:     err,
 			}
 		}
-		searchPath := prependPathDirs(extraDirs, sysSearchPath)
+		searchPath := appendPathDirs(prependPathDirs(extraDirs, sysSearchPath), darwinSystemCredentialHelperDirs())
 		lfsPath, lfsErr := bundledLFS, error(nil)
 		if lfsPath == "" {
 			lfsPath, lfsErr = lookPath("git-lfs", searchPath)
 		}
+		execPath, templateDir := bundledGitEnvPaths(bundledGit)
 		return &pathCache{
-			rawPATH:    rawPATH,
-			searchPath: searchPath,
-			source:     gitSourceBundled,
-			gitPath:    bundledGit,
-			lfsPath:    lfsPath,
-			lfsErr:     lfsErr,
+			rawPATH:     rawPATH,
+			searchPath:  searchPath,
+			source:      gitSourceBundled,
+			gitPath:     bundledGit,
+			lfsPath:     lfsPath,
+			lfsErr:      lfsErr,
+			execPath:    execPath,
+			templateDir: templateDir,
 		}
 
 	case gitSourceSystem:

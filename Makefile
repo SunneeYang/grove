@@ -1,8 +1,10 @@
 GRAMMAR_TAGS := grammar_subset gotreesitter_no_copyleft grammar_subset_bash grammar_subset_c grammar_subset_c_sharp grammar_subset_cpp grammar_subset_css grammar_subset_go grammar_subset_html grammar_subset_javascript grammar_subset_json grammar_subset_lua grammar_subset_proto grammar_subset_python grammar_subset_rust grammar_subset_sql grammar_subset_toml grammar_subset_tsx grammar_subset_typescript grammar_subset_yaml
 WIN_ARCH ?= amd64
-VERSION ?= 0.3.0
+VERSION ?= 0.4.0
+BUILD_NUMBER ?= 4
+BUNDLE_GIT ?= 1
 
-.PHONY: build build-windows package-windows app icon test bench
+.PHONY: build build-windows package-windows app release icon test bench
 
 build:
 	mkdir -p bin
@@ -15,13 +17,22 @@ build-windows:
 	GOOS=windows GOARCH=$(WIN_ARCH) CGO_ENABLED=0 go build -trimpath -tags "$(GRAMMAR_TAGS) mygo_noinspector" -ldflags="-H=windowsgui -s -w -X github.com/egoist/mygo.production=1" -o bin/windows-$(WIN_ARCH)/grove-gui.exe ./cmd/grove-gui
 
 package-windows: build-windows
-	mkdir -p dist
+	mkdir -p dist .cache/win-stage-$(WIN_ARCH)/Grove-v$(VERSION)-windows-$(WIN_ARCH)
+	cp bin/windows-$(WIN_ARCH)/grove-gui.exe bin/windows-$(WIN_ARCH)/grove.exe LICENSE README.md .cache/win-stage-$(WIN_ARCH)/Grove-v$(VERSION)-windows-$(WIN_ARCH)/
+	if [ "$(BUNDLE_GIT)" = "1" ]; then \
+		./scripts/fetch-bundled-git.sh windows $(WIN_ARCH) .cache/win-stage-$(WIN_ARCH)/Grove-v$(VERSION)-windows-$(WIN_ARCH)/git && \
+		cp .cache/win-stage-$(WIN_ARCH)/Grove-v$(VERSION)-windows-$(WIN_ARCH)/git/THIRD_PARTY_GIT_NOTICE.txt .cache/win-stage-$(WIN_ARCH)/Grove-v$(VERSION)-windows-$(WIN_ARCH)/; \
+	fi
 	rm -f dist/Grove-v$(VERSION)-windows-$(WIN_ARCH).zip dist/grove-cli-v$(VERSION)-windows-$(WIN_ARCH).zip
-	zip -j -q dist/Grove-v$(VERSION)-windows-$(WIN_ARCH).zip bin/windows-$(WIN_ARCH)/grove-gui.exe LICENSE README.md
+	(cd .cache/win-stage-$(WIN_ARCH) && zip -r -q ../../dist/Grove-v$(VERSION)-windows-$(WIN_ARCH).zip Grove-v$(VERSION)-windows-$(WIN_ARCH))
 	zip -j -q dist/grove-cli-v$(VERSION)-windows-$(WIN_ARCH).zip bin/windows-$(WIN_ARCH)/grove.exe LICENSE README.md
+	rm -rf .cache/win-stage-$(WIN_ARCH)
 
 app: build
-	./scripts/package-app.sh
+	VERSION=$(VERSION) BUILD_NUMBER=$(BUILD_NUMBER) BUNDLE_GIT=$(BUNDLE_GIT) ./scripts/package-app.sh
+
+release:
+	VERSION=$(VERSION) BUILD_NUMBER=$(BUILD_NUMBER) BUNDLE_GIT=$(BUNDLE_GIT) GRAMMAR_TAGS="$(GRAMMAR_TAGS)" ./scripts/package-release.sh
 
 icon:
 	./scripts/build-icon.sh
