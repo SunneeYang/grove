@@ -122,6 +122,7 @@ type LFSService interface {
 	Pull(ctx context.Context, repoPath, includePath string) (string, error)
 	Fetch(ctx context.Context, repoPath string) (string, error)
 	Prune(ctx context.Context, repoPath string, dryRun bool) (string, error)
+	CheckDiffPresence(ctx context.Context, target string, d model.FileDiff) lfs.Presence
 }
 
 type HealthService interface {

@@ -1,0 +1,353 @@
+// Package client provides RPC proxies implementing all 10 app.*Service interfaces
+// over a multiplexed *rpc.Conn with causal AskPass guarding, heartbeats, and reconnect backoff.
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"grove/internal/app"
+	"grove/internal/core/eventbus"
+	"grove/internal/core/gitexec"
+	"grove/internal/core/model"
+	"grove/internal/remote/rpc"
+	"grove/internal/remote/server"
+)
+
+const (
+	DefaultHelloTimeout      = 10 * time.Second
+	DefaultHeartbeatInterval = 15 * time.Second
+	DefaultHeartbeatTimeout  = 5 * time.Second
+)
+
+// ErrRemoteUnsupported is returned locally when a local-only operation (such as launching
+// external desktop applications) is invoked on a remote host.
+var ErrRemoteUnsupported = errors.New("operation is not supported on a remote host")
+
+// AskPassHandler handles reverse AskPass credential prompts causally bound to an active
+// user-initiated remote network Git RPC.
+type AskPassHandler func(ctx context.Context, hostAction string, req gitexec.AskPassRequest) (gitexec.AskPassResponse, error)
+
+// ClientOptions configures a remote RPC client session.
+type ClientOptions struct {
+	HostID            string
+	HostName          string
+	HostKind          app.HostKind
+	Address           string
+	ClientVersion     string
+	ClientName        string
+	Roots             []string
+	Bus               *eventbus.Bus
+	OnWatcherChange   func(repoPath string)
+	OnDisconnect      func(err error)
+	AskPass           AskPassHandler
+	HelloTimeout      time.Duration
+	HeartbeatInterval time.Duration
+	HeartbeatTimeout  time.Duration
+}
+
+// Session manages the lifecycle, metadata, heartbeat, and event routing of a remote RPC connection.
+type Session struct {
+	conn  *rpc.Conn
+	meta  app.HostMeta
+	hello rpc.HelloResponse
+	bus   *eventbus.Bus
+
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	done                chan struct{}
+	intentionallyClosed atomic.Bool
+	disconnectOnce      sync.Once
+	onDisconnect        func(err error)
+
+	errMu sync.Mutex
+	err   error
+}
+
+// NewServices performs the session.Hello handshake over conn, wires all 10 app.*Service
+// RPC proxies, installs the causal AskPass guard, routes remote events & watcher notifications,
+// and starts the 15s heartbeat loop.
+func NewServices(conn *rpc.Conn, opts ClientOptions) (*Session, *app.Services, error) {
+	if conn == nil {
+		return nil, nil, errors.New("rpc conn is nil")
+	}
+	bus := opts.Bus
+	if bus == nil {
+		bus = eventbus.New()
+	}
+	clientVer := opts.ClientVersion
+	if clientVer == "" {
+		clientVer = server.DefaultVersion
+	}
+	clientName := opts.ClientName
+	if clientName == "" {
+		if h, err := os.Hostname(); err == nil && h != "" {
+			clientName = h
+		} else {
+			clientName = "grove-client"
+		}
+	}
+	helloTimeout := opts.HelloTimeout
+	if helloTimeout <= 0 {
+		helloTimeout = DefaultHelloTimeout
+	}
+	hbInterval := opts.HeartbeatInterval
+	if hbInterval <= 0 {
+		hbInterval = DefaultHeartbeatInterval
+	}
+	hbTimeout := opts.HeartbeatTimeout
+	if hbTimeout <= 0 {
+		hbTimeout = DefaultHeartbeatTimeout
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sess := &Session{
+		conn:         conn,
+		bus:          bus,
+		ctx:          ctx,
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		onDisconnect: opts.OnDisconnect,
+	}
+
+	wsProxy := &WorkspaceProxy{conn: conn, sessionCtx: ctx}
+
+	// Causal AskPass guard: strictly allow reverse prompts ONLY when ParentRequestID
+	// matches an in-flight user-initiated network Git RPC on this connection.
+	conn.Handle(rpc.MethodAskPassPrompt, func(reqCtx context.Context, req *rpc.Request) (any, error) {
+		var p rpc.AskPassPromptRequest
+		if len(req.Params) > 0 && string(req.Params) != "null" {
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				return nil, fmt.Errorf("%w: invalid askpass prompt payload", rpc.ErrPermissionDenied)
+			}
+		}
+		method, active := conn.ActiveCallMethod(p.ParentRequestID)
+		if !active {
+			return nil, fmt.Errorf("%w: unsolicited askpass prompt (parent_request_id=%d not in flight)",
+				rpc.ErrPermissionDenied, p.ParentRequestID)
+		}
+		action, allowed := server.NetworkOpAction(method)
+		if !allowed {
+			return nil, fmt.Errorf("%w: askpass prompt disallowed for method %q",
+				rpc.ErrPermissionDenied, method)
+		}
+		if opts.AskPass == nil {
+			return rpc.AskPassPromptResponse{Cancelled: true}, nil
+		}
+		hostAction := p.HostAction
+		if hostAction == "" {
+			hostAction = action
+		}
+		resp, err := opts.AskPass(reqCtx, hostAction, gitexec.AskPassRequest{
+			Prompt:   p.Prompt,
+			Kind:     p.Kind,
+			IsSecret: p.IsSecret,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return rpc.AskPassPromptResponse{
+			Value:     resp.Value,
+			Cancelled: resp.Cancelled,
+		}, nil
+	})
+
+	// Route server-pushed events to local bus and watcher notifications to callback.
+	conn.OnEvent(func(topic string, payload json.RawMessage) {
+		switch topic {
+		case rpc.TopicEvent:
+			var wireEv rpc.WireEvent
+			if err := json.Unmarshal(payload, &wireEv); err != nil {
+				return
+			}
+			ev := wireEv.Decode()
+			if ev.Type == model.EventRepoUpdated && ev.Repo != nil {
+				wsProxy.upsertCached(*ev.Repo)
+			}
+			bus.Publish(ev)
+		case rpc.TopicWatcher:
+			var we server.WatcherEvent
+			if err := json.Unmarshal(payload, &we); err != nil || we.RepoPath == "" {
+				return
+			}
+			if opts.OnWatcherChange != nil {
+				opts.OnWatcherChange(we.RepoPath)
+			}
+		}
+	})
+
+	helloCtx, helloCancel := context.WithTimeout(ctx, helloTimeout)
+	var hello rpc.HelloResponse
+	err := conn.Call(helloCtx, rpc.MethodSessionHello, rpc.HelloRequest{
+		ProtocolVersion: rpc.ProtocolVersion,
+		ClientVersion:   clientVer,
+		ClientName:      clientName,
+		Roots:           opts.Roots,
+	}, &hello)
+	helloCancel()
+	if err != nil {
+		cancel()
+		close(sess.done)
+		return nil, nil, fmt.Errorf("session hello: %w", err)
+	}
+	if hello.ProtocolVersion != rpc.ProtocolVersion {
+		cancel()
+		close(sess.done)
+		return nil, nil, fmt.Errorf("%w: server protocol %d != client protocol %d",
+			rpc.ErrProtocolMismatch, hello.ProtocolVersion, rpc.ProtocolVersion)
+	}
+
+	hostName := opts.HostName
+	if hostName == "" {
+		hostName = hello.Hostname
+	}
+	sess.hello = hello
+	sess.meta = app.HostMeta{
+		ID:              opts.HostID,
+		Name:            hostName,
+		Kind:            opts.HostKind,
+		OS:              hello.HostOS,
+		Arch:            hello.HostArch,
+		PathSep:         hello.PathSep,
+		Version:         hello.ServerVersion,
+		ProtocolVersion: hello.ProtocolVersion,
+		DaemonManaged:   hello.DaemonManaged,
+		Address:         opts.Address,
+	}
+
+	go sess.heartbeatLoop(hbInterval, hbTimeout)
+
+	services := &app.Services{
+		Workspace: wsProxy,
+		External:  wsProxy,
+		Worktree:  &WorktreeProxy{conn: conn},
+		Diff:      &DiffProxy{conn: conn},
+		History:   &HistoryProxy{conn: conn},
+		Health:    &HealthProxy{conn: conn},
+		Stash:     &StashProxy{conn: conn},
+		Branch:    &BranchProxy{conn: conn},
+		GitFlow:   &GitFlowProxy{conn: conn},
+		LFS:       &LFSProxy{conn: conn},
+		Auth:      &AuthProxy{conn: conn},
+		CloseFunc: func() {
+			_ = sess.Close()
+		},
+	}
+
+	return sess, services, nil
+}
+
+func (s *Session) heartbeatLoop(interval, timeout time.Duration) {
+	defer close(s.done)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-s.conn.Done():
+			err := s.conn.Err()
+			if err == nil {
+				err = rpc.ErrConnClosed
+			}
+			s.recordAndNotifyDisconnect(err)
+			return
+		case <-ticker.C:
+			pingCtx, cancel := context.WithTimeout(s.ctx, timeout)
+			err := s.conn.Call(pingCtx, rpc.MethodSessionPing, nil, nil)
+			cancel()
+			if err != nil {
+				if s.ctx.Err() != nil {
+					return
+				}
+				_ = s.conn.Close()
+				s.recordAndNotifyDisconnect(err)
+				return
+			}
+		}
+	}
+}
+
+func (s *Session) recordAndNotifyDisconnect(err error) {
+	s.errMu.Lock()
+	if s.err == nil {
+		s.err = err
+	}
+	s.errMu.Unlock()
+
+	if s.intentionallyClosed.Load() {
+		return
+	}
+	s.disconnectOnce.Do(func() {
+		if s.onDisconnect != nil {
+			s.onDisconnect(err)
+		}
+	})
+}
+
+// Meta returns the remote host metadata negotiated during session.Hello.
+func (s *Session) Meta() app.HostMeta {
+	return s.meta
+}
+
+// Hello returns the full HelloResponse received from the server.
+func (s *Session) Hello() rpc.HelloResponse {
+	return s.hello
+}
+
+// Bus returns the local eventbus receiving forwarded remote model.Events.
+func (s *Session) Bus() *eventbus.Bus {
+	return s.bus
+}
+
+// Conn returns the underlying multiplexed *rpc.Conn.
+func (s *Session) Conn() *rpc.Conn {
+	return s.conn
+}
+
+// Done is closed when the session's heartbeat/connection monitor exits.
+func (s *Session) Done() <-chan struct{} {
+	return s.done
+}
+
+// Err returns the disconnect error if the session terminated unexpectedly.
+func (s *Session) Err() error {
+	s.errMu.Lock()
+	defer s.errMu.Unlock()
+	return s.err
+}
+
+// Toolchain queries the remote host's read-only Git/LFS toolchain version and source info.
+func (s *Session) Toolchain(ctx context.Context) (gitexec.ToolchainInfo, error) {
+	var resp server.WireToolchainInfo
+	if err := s.conn.Call(ctx, server.MethodSessionToolchain, nil, &resp); err != nil {
+		return gitexec.ToolchainInfo{}, err
+	}
+	return resp.ToToolchainInfo(), nil
+}
+
+// ShutdownDaemon requests graceful shutdown of a remote Unix socket daemon.
+func (s *Session) ShutdownDaemon(ctx context.Context, reason string) (bool, error) {
+	var resp rpc.DaemonShutdownResponse
+	if err := s.conn.Call(ctx, rpc.MethodDaemonShutdown, rpc.DaemonShutdownRequest{Reason: reason}, &resp); err != nil {
+		return false, err
+	}
+	return resp.Accepted, nil
+}
+
+// Close intentionally closes the RPC session without triggering OnDisconnect.
+func (s *Session) Close() error {
+	s.intentionallyClosed.Store(true)
+	s.cancel()
+	err := s.conn.Close()
+	<-s.done
+	return err
+}
