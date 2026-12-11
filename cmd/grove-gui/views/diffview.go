@@ -306,7 +306,13 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 		}
 		ui.Row().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.MinWidth(0), s.Align(s.Stretch), s.Overflow(s.Clip)).Children(func() {
 			scroll := ui.NewScrollState()
-			var list *ui.ListElement[diffRow, diffRowKey]
+			// Include finding in the row key so closed-FindBar scrolling mounts zero
+			// overlay/group nodes per row while toggling FindBar remounts only visible rows.
+			type diffRowFindKey struct {
+				key     diffRowKey
+				finding bool
+			}
+			var list *ui.ListElement[diffRow, diffRowFindKey]
 			lineOpts := diffLineOpts{wordWrap: vm.WordWrap, showInvisibles: vm.ShowInvisibles}
 			var rawLines map[ui.Element]invisibleLine
 			box := ui.Box().Selectable().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0), s.Overflow(s.Clip))
@@ -321,7 +327,12 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 				})
 			}
 			box.Children(func() {
-				list = ui.List(func() []diffRow { return layout.Get().Rows }, diffRow.Key, func(r diffRow, lr ui.ListRow) {
+				list = ui.List(func() []diffRow {
+					_ = finding.Get()
+					return layout.Get().Rows
+				}, func(r diffRow) diffRowFindKey {
+					return diffRowFindKey{key: r.Key(), finding: finding.Peek()}
+				}, func(r diffRow, lr ui.ListRow) {
 					if r.Kind == diffRowGap {
 						diffGapRow(p, r, expansions, func(line int) {
 							for i, row := range layout.Get().Rows {
@@ -362,13 +373,10 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 					} else {
 						renderRow(ui.Untrack(display.current))
 					}
-					if r.Kind != diffRowHunk {
+					if finding.Peek() && r.Kind != diffRowHunk {
 						ui.Box().IgnoreInput(true).Style(
 							s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(s.Fill), s.Height(s.Fill),
 							s.Background(func() s.Color {
-								if !finding.Get() {
-									return s.Transparent
-								}
 								idx := lr.Index()
 								if activeMatchSel.Is(idx) {
 									return p.Accent.Alpha(0.14)
@@ -504,7 +512,9 @@ func lfsPointerCard(p theme.Palette, vm ViewModel, path string, old, next *model
 					ui.Text(status).Style(s.FontSize(p.FontCaption), s.TextColor(fg))
 					ui.Row().Style(s.Gap(8), s.MarginTop(4), s.Align(s.Center), s.Wrap(true)).Children(func() {
 						actionButton(func() theme.Palette { return p }, "Pull LFS File", func() ButtonVariant { return BtnPrimary },
-							func() bool { return blocked() || vm.LFSDiffLocalPresence == LFSLocalDownloaded || act.LFSPullFile == nil },
+							func() bool {
+								return blocked() || vm.LFSDiffLocalPresence == LFSLocalDownloaded || act.LFSPullFile == nil
+							},
 							func() { act.LFSPullFile(path) })
 						ActionButton(p, "Manage LFS…", BtnSecondary, act.OpenLFSModal == nil, act.OpenLFSModal)
 					})
@@ -800,7 +810,7 @@ func diffBreadcrumb(p theme.Palette, oldPath, path string, act Actions) {
 		copyPath = tip
 	}
 	context := ui.Current()
-	button := ui.ButtonBase().Label(tip).Tooltip(tip + " — click to copy path").OnClick(func() {
+	button := ui.ButtonBase().Label(tip).Tooltip(tip+" — click to copy path").OnClick(func() {
 		context.WriteClipboard(copyPath)
 		if act.ShowCopied != nil {
 			act.ShowCopied("relative path")
