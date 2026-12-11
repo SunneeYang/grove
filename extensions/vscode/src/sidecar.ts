@@ -6,12 +6,14 @@ import type { Readable, Writable } from 'node:stream';
 import type {
   AskPassPromptParams,
   AskPassResponse,
+  FileDiff,
   InitializeResult,
   JsonRpcError,
   JsonRpcMessage,
   JsonRpcNotification,
   JsonRpcRequest,
   JsonRpcResponse,
+  RepoSummary,
 } from '../shared/protocol.js';
 
 const MAX_FRAME_BYTES = 64 * 1024 * 1024; // 64 MiB guard against corrupt headers
@@ -40,43 +42,45 @@ export function encodeContentLengthFrame(message: object): Buffer {
 
 /**
  * Incremental LSP-style Content-Length JSON-RPC 2.0 stream framer.
- * Operates strictly on UTF-8 byte lengths so multi-byte payloads and
- * arbitrary chunk boundaries parse cleanly.
+ * Uses an O(1) chunk queue so multi-MB frames copy at most once on completion,
+ * operating strictly on UTF-8 byte lengths across arbitrary chunk boundaries.
  */
 export class ContentLengthFramer {
-  private buffer: Buffer = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private headIdx = 0;
+  private headOffset = 0;
+  private bufferedBytes = 0;
   private expectedLength: number | null = null;
 
   push(chunk: Buffer): JsonRpcMessage[] {
     if (chunk.byteLength === 0) {
       return [];
     }
-    this.buffer = this.buffer.byteLength === 0 ? Buffer.from(chunk) : Buffer.concat([this.buffer, chunk]);
+    this.chunks.push(chunk);
+    this.bufferedBytes += chunk.byteLength;
     const messages: JsonRpcMessage[] = [];
 
     while (true) {
       if (this.expectedLength === null) {
-        const sep = findHeaderEnd(this.buffer);
+        const sep = this.findHeaderEnd();
         if (!sep) {
           break;
         }
-        const headerText = this.buffer.subarray(0, sep.index).toString('ascii');
+        const headerText = this.consumeBytes(sep.index).toString('ascii');
+        this.advance(sep.length);
         const contentLength = parseContentLength(headerText);
         if (contentLength === null || contentLength < 0 || contentLength > MAX_FRAME_BYTES) {
-          this.buffer = Buffer.alloc(0);
-          this.expectedLength = null;
+          this.reset();
           throw new Error(`Invalid Content-Length header: ${headerText}`);
         }
-        this.buffer = this.buffer.subarray(sep.index + sep.length);
         this.expectedLength = contentLength;
       }
 
-      if (this.buffer.byteLength < this.expectedLength) {
+      if (this.bufferedBytes < this.expectedLength) {
         break;
       }
 
-      const bodySlice = this.buffer.subarray(0, this.expectedLength);
-      this.buffer = this.buffer.subarray(this.expectedLength);
+      const bodySlice = this.consumeBytes(this.expectedLength);
       this.expectedLength = null;
 
       const parsed = JSON.parse(bodySlice.toString('utf8')) as JsonRpcMessage;
@@ -87,21 +91,89 @@ export class ContentLengthFramer {
   }
 
   reset(): void {
-    this.buffer = Buffer.alloc(0);
+    this.chunks = [];
+    this.headIdx = 0;
+    this.headOffset = 0;
+    this.bufferedBytes = 0;
     this.expectedLength = null;
   }
-}
 
-function findHeaderEnd(buf: Buffer): { index: number; length: number } | null {
-  const crlf = buf.indexOf('\r\n\r\n');
-  const lf = buf.indexOf('\n\n');
-  if (crlf === -1 && lf === -1) {
+  private findHeaderEnd(): { index: number; length: number } | null {
+    let pos = 0;
+    let b0 = -1;
+    let b1 = -1;
+    let b2 = -1;
+    for (let ci = this.headIdx; ci < this.chunks.length; ci++) {
+      const chunk = this.chunks[ci];
+      let i = ci === this.headIdx ? this.headOffset : 0;
+      const len = chunk.byteLength;
+      for (; i < len; i++) {
+        const b = chunk[i];
+        if (b === 0x0a) {
+          if (b2 === 0x0a) {
+            return { index: pos - 1, length: 2 };
+          }
+          if (b2 === 0x0d && b1 === 0x0a && b0 === 0x0d) {
+            return { index: pos - 3, length: 4 };
+          }
+        }
+        b0 = b1;
+        b1 = b2;
+        b2 = b;
+        pos += 1;
+      }
+    }
     return null;
   }
-  if (crlf !== -1 && (lf === -1 || crlf < lf)) {
-    return { index: crlf, length: 4 };
+
+  private consumeBytes(count: number): Buffer {
+    if (count === 0) {
+      return Buffer.alloc(0);
+    }
+    const first = this.chunks[this.headIdx];
+    const firstAvail = first.byteLength - this.headOffset;
+    if (firstAvail >= count) {
+      const slice = first.subarray(this.headOffset, this.headOffset + count);
+      this.advance(count);
+      return slice;
+    }
+    const out = Buffer.allocUnsafe(count);
+    let written = 0;
+    while (written < count) {
+      const cur = this.chunks[this.headIdx];
+      const avail = cur.byteLength - this.headOffset;
+      const take = Math.min(avail, count - written);
+      cur.copy(out, written, this.headOffset, this.headOffset + take);
+      written += take;
+      this.advance(take);
+    }
+    return out;
   }
-  return { index: lf, length: 2 };
+
+  private advance(count: number): void {
+    let remaining = count;
+    this.bufferedBytes -= count;
+    while (remaining > 0) {
+      const cur = this.chunks[this.headIdx];
+      const avail = cur.byteLength - this.headOffset;
+      if (remaining < avail) {
+        this.headOffset += remaining;
+        remaining = 0;
+      } else {
+        remaining -= avail;
+        this.headIdx += 1;
+        this.headOffset = 0;
+      }
+    }
+    if (this.headIdx >= this.chunks.length) {
+      this.chunks = [];
+      this.headIdx = 0;
+      this.headOffset = 0;
+    } else if (this.headIdx >= 64 && this.headIdx * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headIdx);
+      this.headIdx = 0;
+    }
+  }
 }
 
 function parseContentLength(headerText: string): number | null {
@@ -209,6 +281,13 @@ export interface BatchProgressNotification {
   total: number;
   repo: string;
   status: string;
+}
+
+export interface DiffPreviewNotification {
+  requestId: string;
+  repoPath: string;
+  path: string;
+  diff: FileDiff;
 }
 
 export class GroveSidecar extends EventEmitter {
@@ -562,6 +641,38 @@ export class GroveSidecar extends EventEmitter {
       case 'batch.progress': {
         const progress = normalizeBatchProgress(params);
         this.emit('batchProgress', progress);
+        break;
+      }
+      case 'diff.preview': {
+        const diff = params.diff;
+        if (diff && typeof diff === 'object' && !Array.isArray(diff)) {
+          const preview: DiffPreviewNotification = {
+            requestId: params.requestId != null ? String(params.requestId) : '',
+            repoPath: typeof params.repoPath === 'string' ? params.repoPath : '',
+            path: typeof params.path === 'string' ? params.path : '',
+            diff: diff as FileDiff,
+          };
+          this.emit('diffPreview', preview);
+        }
+        break;
+      }
+      case 'workspace.discovered': {
+        const repos = Array.isArray(params)
+          ? (params as RepoSummary[])
+          : Array.isArray(params.repos)
+            ? (params.repos as RepoSummary[])
+            : [];
+        this.emit('workspaceDiscovered', repos);
+        break;
+      }
+      case 'workspace.repoUpdated': {
+        const candidate =
+          params.repo && typeof params.repo === 'object'
+            ? (params.repo as RepoSummary)
+            : (params as unknown as RepoSummary);
+        if (candidate && typeof candidate.Path === 'string' && candidate.Path) {
+          this.emit('workspaceRepoUpdated', candidate);
+        }
         break;
       }
       case 'askpass.prompt': {

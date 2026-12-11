@@ -4,15 +4,22 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type {
   ActiveRepoContext,
+  FileDiff,
   HostToWebviewMessage,
   LensKind,
   QuickPickKind,
+  RepoSnapshot,
   ViewKind,
   WebviewToHostMessage,
   WorkbenchMode,
 } from '../shared/protocol.js';
 import { openNativeDiff } from './contentProvider.js';
-import { JsonRpcClientError, type BatchProgressNotification, type GroveSidecar } from './sidecar.js';
+import {
+  JsonRpcClientError,
+  type BatchProgressNotification,
+  type DiffPreviewNotification,
+  type GroveSidecar,
+} from './sidecar.js';
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -215,10 +222,61 @@ export interface LensPanelTarget {
   refB?: string;
 }
 
+export const MUTATING_RPC_METHODS: ReadonlySet<string> = new Set([
+  'diff.stage',
+  'diff.unstage',
+  'diff.stageHunk',
+  'diff.discardHunk',
+  'diff.discardFiles',
+  'diff.commit',
+  'diff.push',
+  'branch.checkout',
+  'branch.stashAndSwitch',
+  'branch.create',
+  'branch.rename',
+  'branch.delete',
+  'branch.merge',
+  'branch.rebase',
+  'branch.fastForward',
+  'branch.pull',
+  'branch.continueOp',
+  'branch.abortOp',
+  'branch.cherryPick',
+  'branch.tagCreate',
+  'branch.tagDelete',
+  'branch.tagPush',
+  'worktree.create',
+  'worktree.safeRemove',
+  'gitflow.init',
+  'gitflow.start',
+  'gitflow.finish',
+  'stash.create',
+  'stash.apply',
+  'stash.pop',
+  'stash.drop',
+  'lfs.pull',
+  'lfs.track',
+  'lfs.untrack',
+  'lfs.lock',
+  'lfs.unlock',
+  'lfs.prune',
+  'health.apply',
+  'workspace.batchFetch',
+  'workspace.batchPullFF',
+]);
+
+function isMutatingRpc(method: string, params?: Record<string, unknown>): boolean {
+  if (MUTATING_RPC_METHODS.has(method)) {
+    return true;
+  }
+  return method === 'workspace.refreshRepo' && params?.fetch === true;
+}
+
 export interface WorkbenchHostHooks {
   onOpenQuickPick: (kind: QuickPickKind) => Promise<void>;
   onOpenMergeEditor: (repoPath: string, filePath?: string) => Promise<void>;
   getActiveContext: () => ActiveRepoContext | undefined;
+  onRepoMutated?: (repoPath: string) => void | Promise<void>;
 }
 
 interface ManagedWebview {
@@ -249,11 +307,32 @@ export class WorkbenchManager {
   private readonly activeWebviews = new Set<ManagedWebview>();
   private currentContext: ActiveRepoContext = { repoPath: '', worktreePath: '', repoName: '' };
 
+  private readonly handleDiffPreview = (evt: DiffPreviewNotification): void => {
+    for (const managed of this.activeWebviews) {
+      const rewritten = rewriteMediaPathsInResult('diff.getFile', { diff: evt.diff }, (p) =>
+        managed.webview.asWebviewUri(vscode.Uri.file(p)).toString(),
+      );
+      const diff =
+        isRecord(rewritten) && isRecord(rewritten.diff)
+          ? (rewritten.diff as unknown as FileDiff)
+          : evt.diff;
+      this.postToWebview(managed.webview, {
+        type: 'diffPreview',
+        requestId: evt.requestId,
+        repoPath: evt.repoPath,
+        path: evt.path,
+        diff,
+      });
+    }
+  };
+
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly sidecar: GroveSidecar,
     private readonly hooks: WorkbenchHostHooks,
-  ) {}
+  ) {
+    this.sidecar.on('diffPreview', this.handleDiffPreview);
+  }
 
   get distWebviewDir(): string {
     return path.join(this.extensionUri.fsPath, 'dist', 'webview');
@@ -276,6 +355,7 @@ export class WorkbenchManager {
   }
 
   openWorkbench(ctx?: ActiveRepoContext, initialMode?: WorkbenchMode): void {
+    const prev = this.currentContext;
     const target = ctx ?? this.hooks.getActiveContext() ?? this.currentContext;
     if (target.repoPath) {
       this.currentContext = target;
@@ -283,6 +363,13 @@ export class WorkbenchManager {
 
     if (this.workbenchPanel) {
       this.workbenchPanel.reveal(vscode.ViewColumn.Active);
+      if (
+        target.repoPath === prev.repoPath &&
+        target.worktreePath === prev.worktreePath &&
+        !initialMode
+      ) {
+        return;
+      }
       this.updateWebviewResourceRoots(this.workbenchPanel.webview, [
         this.currentContext.repoPath,
         this.currentContext.worktreePath,
@@ -315,21 +402,74 @@ export class WorkbenchManager {
     panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'media', 'grove-icon.png');
     this.workbenchPanel = panel;
 
+    // Prefetch repo snapshot in parallel with Chromium webview spinup.
+    let prefetchedSnapshot: RepoSnapshot | undefined;
+    let webviewReady = false;
+    let disposed = false;
+    const prefetchRepoPath = this.currentContext.repoPath;
+    const prefetchWorktreePath = this.currentContext.worktreePath;
+    const prefetchController = new AbortController();
+
+    if (prefetchRepoPath) {
+      void this.sidecar
+        .request<RepoSnapshot>(
+          'repo.loadSnapshot',
+          { repoPath: prefetchRepoPath, worktreePath: prefetchWorktreePath },
+          { signal: prefetchController.signal },
+        )
+        .then((snapshot) => {
+          if (
+            disposed ||
+            this.workbenchPanel !== panel ||
+            this.currentContext.repoPath !== prefetchRepoPath ||
+            this.currentContext.worktreePath !== prefetchWorktreePath
+          ) {
+            return;
+          }
+          if (webviewReady) {
+            this.postToWebview(panel.webview, {
+              type: 'snapshotPrefetched',
+              repoPath: prefetchRepoPath,
+              worktreePath: prefetchWorktreePath,
+              snapshot,
+            });
+          } else {
+            prefetchedSnapshot = snapshot;
+          }
+        })
+        .catch(() => {
+          // Best-effort prefetch; webview falls back to on-demand loadSnapshot.
+        });
+    }
+
     const managed = this.bindWebview(
       panel.webview,
-      () => ({
-        type: 'init',
-        view: 'workbench',
-        repoPath: this.currentContext.repoPath,
-        worktreePath: this.currentContext.worktreePath,
-        repoName: this.currentContext.repoName,
-        ...(initialMode ? { initialMode } : {}),
-      }),
+      () => {
+        webviewReady = true;
+        const initialSnapshot =
+          prefetchedSnapshot !== undefined &&
+          this.currentContext.repoPath === prefetchRepoPath &&
+          this.currentContext.worktreePath === prefetchWorktreePath
+            ? prefetchedSnapshot
+            : undefined;
+        prefetchedSnapshot = undefined;
+        return {
+          type: 'init',
+          view: 'workbench',
+          repoPath: this.currentContext.repoPath,
+          worktreePath: this.currentContext.worktreePath,
+          repoName: this.currentContext.repoName,
+          ...(initialMode ? { initialMode } : {}),
+          ...(initialSnapshot ? { initialSnapshot } : {}),
+        };
+      },
       'Grove Workbench',
       'workbench',
     );
 
     panel.onDidDispose(() => {
+      disposed = true;
+      prefetchController.abort();
       managed.dispose();
       if (this.workbenchPanel === panel) {
         this.workbenchPanel = null;
@@ -338,6 +478,13 @@ export class WorkbenchManager {
   }
 
   syncContext(ctx: ActiveRepoContext, preferredMode?: WorkbenchMode): void {
+    if (
+      ctx.repoPath === this.currentContext.repoPath &&
+      ctx.worktreePath === this.currentContext.worktreePath &&
+      !preferredMode
+    ) {
+      return;
+    }
     this.currentContext = ctx;
     if (!this.workbenchPanel) {
       return;
@@ -503,6 +650,20 @@ export class WorkbenchManager {
     this.broadcast({ type: 'repoChanged', path: repoPath });
   }
 
+  /**
+   * Notifies other open webviews (e.g., standalone lens panels / custom editors)
+   * without double-refreshing the originating Workbench panel.
+   */
+  notifyRepoChanged(repoPath: string, exclude?: vscode.Webview): void {
+    const skip = exclude ?? this.workbenchPanel?.webview;
+    for (const managed of this.activeWebviews) {
+      if (managed.webview === skip) {
+        continue;
+      }
+      this.postToWebview(managed.webview, { type: 'repoChanged', path: repoPath });
+    }
+  }
+
   broadcastBatchProgress(progress: BatchProgressNotification): void {
     this.broadcast({
       type: 'batchProgress',
@@ -523,6 +684,7 @@ export class WorkbenchManager {
   }
 
   dispose(): void {
+    this.sidecar.off('diffPreview', this.handleDiffPreview);
     this.workbenchPanel?.dispose();
     this.authPanel?.dispose();
     for (const panel of this.lensPanels.values()) {
@@ -569,6 +731,18 @@ export class WorkbenchManager {
             id: msg.id,
             result: rewritten,
           });
+          if (isMutatingRpc(msg.method, msg.params) && this.hooks.onRepoMutated) {
+            const isFleetBatch =
+              msg.method === 'workspace.batchFetch' || msg.method === 'workspace.batchPullFF';
+            const paramRepo =
+              typeof msg.params?.repoPath === 'string' && msg.params.repoPath
+                ? msg.params.repoPath
+                : '';
+            const targetRepo = isFleetBatch
+              ? ''
+              : paramRepo || this.currentContext.worktreePath || this.currentContext.repoPath;
+            void Promise.resolve(this.hooks.onRepoMutated(targetRepo)).catch(() => {});
+          }
         } catch (err) {
           const code = err instanceof JsonRpcClientError ? err.code : -32000;
           const message = err instanceof Error ? err.message : String(err);

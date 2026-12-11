@@ -85,6 +85,39 @@ describe('ContentLengthFramer', () => {
       /Invalid Content-Length/,
     );
   });
+
+  it('parses a 1 MB+ frame delivered in 4 KB chunks accurately and quickly', () => {
+    const framer = new ContentLengthFramer();
+    const bigText = 'x'.repeat(1_200_000);
+    const payload = { jsonrpc: '2.0', id: 'big-frame', result: { data: bigText } };
+    const encoded = encodeContentLengthFrame(payload);
+    const chunkSize = 4 * 1024;
+    expect(Math.ceil(encoded.byteLength / chunkSize)).toBeGreaterThanOrEqual(256);
+
+    const start = performance.now();
+    const parsed: JsonRpcMessage[] = [];
+    for (let offset = 0; offset < encoded.byteLength; offset += chunkSize) {
+      parsed.push(...framer.push(encoded.subarray(offset, offset + chunkSize)));
+    }
+    const elapsedMs = performance.now() - start;
+
+    expect(parsed).toEqual([payload]);
+    expect(elapsedMs).toBeLessThan(1_000);
+  });
+
+  it('handles LF-only header separators and reset()', () => {
+    const framer = new ContentLengthFramer();
+    const partial = encodeContentLengthFrame({ jsonrpc: '2.0', id: 1, result: 'stale' });
+    expect(framer.push(partial.subarray(0, 10))).toEqual([]);
+    framer.reset();
+
+    const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 2, result: 'fresh' }), 'utf8');
+    const lfFrame = Buffer.concat([
+      Buffer.from(`Content-Length: ${body.byteLength}\n\n`, 'ascii'),
+      body,
+    ]);
+    expect(framer.push(lfFrame)).toEqual([{ jsonrpc: '2.0', id: 2, result: 'fresh' }]);
+  });
 });
 
 describe('GroveSidecar JSON-RPC runtime', () => {
@@ -250,6 +283,96 @@ describe('GroveSidecar JSON-RPC runtime', () => {
         repo: 'grove',
         status: 'ok',
       });
+    });
+
+    sidecar.dispose();
+  });
+
+  it('emits diffPreview, workspaceDiscovered, and workspaceRepoUpdated notifications', async () => {
+    let mockProc!: MockSidecarProcess;
+    const sidecar = new GroveSidecar({
+      resolveBinary: () => '/fake/grove',
+      autoRestart: false,
+      spawnProcess: () => {
+        mockProc = new MockSidecarProcess((msg, proc) => {
+          if ('id' in msg && 'method' in msg && msg.method === 'initialize') {
+            proc.sendToClient({ jsonrpc: '2.0', id: msg.id, result: {} });
+          }
+        });
+        return mockProc;
+      },
+    });
+
+    await sidecar.start();
+
+    const diffPreview = vi.fn();
+    const workspaceDiscovered = vi.fn();
+    const workspaceRepoUpdated = vi.fn();
+    sidecar.on('diffPreview', diffPreview);
+    sidecar.on('workspaceDiscovered', workspaceDiscovered);
+    sidecar.on('workspaceRepoUpdated', workspaceRepoUpdated);
+
+    const sampleDiff = {
+      Kind: 'text',
+      Path: 'src/app.ts',
+      OldPath: '',
+      Status: 'M',
+      IsBinary: false,
+      Truncated: false,
+      TooLarge: false,
+      FileBytes: 120,
+      TotalLines: 10,
+      Raw: '',
+    };
+    const sampleRepo = {
+      ID: 'r1',
+      Name: 'grove',
+      Group: 'core',
+      Path: '/work/grove',
+      Branch: 'main',
+      Detached: false,
+      HeadSHA: 'abc1234',
+      StagedCount: 0,
+      UnstagedCount: 1,
+      UntrackedCount: 0,
+      Ahead: 2,
+      Behind: 0,
+      WorktreeCount: 1,
+      HealthStatus: 'ok',
+      LastError: '',
+      ScannedAt: '2026-12-11T00:00:00Z',
+    };
+
+    mockProc.sendToClient({
+      jsonrpc: '2.0',
+      method: 'diff.preview',
+      params: {
+        requestId: 'req-9',
+        repoPath: '/work/grove',
+        path: 'src/app.ts',
+        diff: sampleDiff,
+      },
+    });
+    mockProc.sendToClient({
+      jsonrpc: '2.0',
+      method: 'workspace.discovered',
+      params: { repos: [sampleRepo] },
+    });
+    mockProc.sendToClient({
+      jsonrpc: '2.0',
+      method: 'workspace.repoUpdated',
+      params: { repo: sampleRepo },
+    });
+
+    await vi.waitFor(() => {
+      expect(diffPreview).toHaveBeenCalledWith({
+        requestId: 'req-9',
+        repoPath: '/work/grove',
+        path: 'src/app.ts',
+        diff: sampleDiff,
+      });
+      expect(workspaceDiscovered).toHaveBeenCalledWith([sampleRepo]);
+      expect(workspaceRepoUpdated).toHaveBeenCalledWith(sampleRepo);
     });
 
     sidecar.dispose();

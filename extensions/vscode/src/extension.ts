@@ -119,13 +119,16 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   const setActiveContext = (ctx: ActiveRepoContext, syncWorkbench = true): void => {
+    const sameContext =
+      activeContext?.repoPath === ctx.repoPath &&
+      activeContext?.worktreePath === ctx.worktreePath;
     activeContext = ctx;
     fleet.setActiveWorktree(ctx.worktreePath);
     updateStatusBar();
-    if (syncWorkbench) {
+    if (syncWorkbench && !sameContext) {
       workbench.syncContext(ctx);
     }
-    if (treeView.visible) {
+    if (treeView.visible && !sameContext) {
       const node = fleet.findNodeForWorktree(ctx.worktreePath);
       if (node) {
         void treeView.reveal(node, { select: true, focus: false, expand: false }).then(
@@ -485,6 +488,16 @@ export function activate(context: vscode.ExtensionContext): void {
     onOpenQuickPick: openQuickPick,
     onOpenMergeEditor: openMergeEditor,
     getActiveContext: () => activeContext,
+    onRepoMutated: async (repoPath) => {
+      if (!repoPath) {
+        await scanFleet();
+        workbench.broadcastRepoChanged('');
+        return;
+      }
+      const ownerPath = findOwningRepoForPath([...fleet.allRepos], repoPath)?.repoPath ?? repoPath;
+      await refreshSingleRepo(ownerPath);
+      workbench.notifyRepoChanged(repoPath);
+    },
   });
   context.subscriptions.push(workbench);
 
@@ -493,13 +506,34 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     const owner = findOwningRepoForPath([...fleet.allRepos], editor.document.uri.fsPath);
-    if (owner && owner.worktreePath !== activeContext?.worktreePath) {
+    if (
+      owner &&
+      (owner.repoPath !== activeContext?.repoPath ||
+        owner.worktreePath !== activeContext?.worktreePath)
+    ) {
       setActiveContext(owner);
     }
   };
 
+  let activeEditorTimer: ReturnType<typeof setTimeout> | undefined;
   context.subscriptions.push(
-    vscode.window.onDidChangeActiveTextEditor((editor) => syncFromEditor(editor)),
+    vscode.window.onDidChangeActiveTextEditor((editor) => {
+      if (activeEditorTimer) {
+        clearTimeout(activeEditorTimer);
+      }
+      activeEditorTimer = setTimeout(() => {
+        activeEditorTimer = undefined;
+        syncFromEditor(editor);
+      }, 80);
+    }),
+    {
+      dispose: () => {
+        if (activeEditorTimer) {
+          clearTimeout(activeEditorTimer);
+          activeEditorTimer = undefined;
+        }
+      },
+    },
   );
 
   // Sidecar event wiring
@@ -508,6 +542,24 @@ export function activate(context: vscode.ExtensionContext): void {
     workbench.refreshResourceRoots();
     void loadToolchainBadge();
     void scanFleet();
+  });
+  sidecar.on('workspaceDiscovered', (repos: RepoSummary[]) => {
+    if (fleet.allRepos.length === 0) {
+      fleet.setRepos(repos, repos.length > 0);
+      if (followActiveEditor && vscode.window.activeTextEditor) {
+        syncFromEditor(vscode.window.activeTextEditor);
+      } else if (!activeContext && repos.length > 0) {
+        setActiveContext(
+          { repoPath: repos[0].Path, worktreePath: repos[0].Path, repoName: repos[0].Name },
+          false,
+        );
+      }
+      updateStatusBar();
+    }
+  });
+  sidecar.on('workspaceRepoUpdated', (repo: RepoSummary) => {
+    fleet.updateRepo(repo);
+    updateStatusBar();
   });
   sidecar.on('repoChanged', (repoPath: string) => {
     workbench.broadcastRepoChanged(repoPath);
