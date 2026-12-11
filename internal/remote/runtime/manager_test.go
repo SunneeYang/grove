@@ -745,3 +745,170 @@ func TestHelpersRescanAndCleanCloseNoLeaks(t *testing.T) {
 		return goruntime.NumGoroutine() <= baseline+2
 	})
 }
+
+func addBareOrigin(t *testing.T, repoDir string) {
+	t.Helper()
+	bareDir := filepath.Join(t.TempDir(), "origin.git")
+	if err := os.MkdirAll(filepath.Join(bareDir, "objects"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(bareDir, "refs", "heads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, bareDir, "HEAD", "ref: refs/heads/main\n")
+	writeTestFile(t, bareDir, "config", "[core]\n\trepositoryformatversion = 0\n\tbare = true\n")
+	gitCfgPath := filepath.Join(repoDir, ".git", "config")
+	raw, err := os.ReadFile(gitCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = append(raw, []byte("\n[remote \"origin\"]\n\turl = "+bareDir+"\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n")...)
+	if err := os.WriteFile(gitCfgPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFetchHostVisibilityFilteringAndSyncConfigNoReconnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	rootA, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepRepo := filepath.Join(rootA, "group-a", "keep-repo")
+	hiddenRepo := filepath.Join(rootA, "group-a", "hidden-repo")
+	hiddenGroupRepo := filepath.Join(rootA, "group-b", "hidden-group-repo")
+	hiddenPathDir := filepath.Join(rootA, "group-c", "secret-dir")
+	hiddenPathRepo := filepath.Join(hiddenPathDir, "hidden-path-repo")
+
+	for _, dir := range []string{keepRepo, hiddenRepo, hiddenGroupRepo, hiddenPathRepo} {
+		initGitRepo(t, dir)
+		addBareOrigin(t, dir)
+	}
+
+	cfgA := config.Default()
+	cfgA.Roots = []string{rootA}
+	svcsA := app.NewServices(cfgA, eventbus.New())
+	defer svcsA.Close()
+
+	mgrA := runtime.NewManager(runtime.Options{
+		Config:        cfgA,
+		LocalServices: svcsA,
+		AuthStoreDir:  filepath.Join(t.TempDir(), "auth-srv"),
+	})
+	defer mgrA.Close()
+	mgrA.Start(ctx)
+
+	if _, err := mgrA.SetPeerServerEnabled(true, 0, []string{"127.0.0.1:0"}); err != nil {
+		t.Fatalf("SetPeerServerEnabled: %v", err)
+	}
+	pw, err := mgrA.GeneratePairingInvite("", 30*time.Second)
+	if err != nil {
+		t.Fatalf("GeneratePairingInvite: %v", err)
+	}
+
+	localRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	localKeep := filepath.Join(localRoot, "local-a", "local-keep")
+	localHidden := filepath.Join(localRoot, "local-b", "local-hidden")
+	for _, dir := range []string{localKeep, localHidden} {
+		initGitRepo(t, dir)
+		addBareOrigin(t, dir)
+	}
+
+	cfgB := config.Default()
+	cfgB.Roots = []string{localRoot}
+	// Configure local visibility filter in Manager config while workspace service itself sees both repos
+	// to test FetchHost's Discover fallback filtering.
+	svcsCfg := cfgB.Clone()
+	svcsB := app.NewServices(&svcsCfg, eventbus.New())
+	defer svcsB.Close()
+	cfgB.Groups.HiddenDirs = []string{"local-b"}
+
+	mgrB := runtime.NewManager(runtime.Options{
+		Config:        cfgB,
+		LocalServices: svcsB,
+		AuthStoreDir:  filepath.Join(t.TempDir(), "auth-cli"),
+	})
+	defer mgrB.Close()
+	mgrB.Start(ctx)
+
+	// Verify Discover fallback filters hidden repos on local host.
+	localRes, err := mgrB.FetchHost(ctx, app.LocalHostID)
+	if err != nil {
+		t.Fatalf("local FetchHost(Discover fallback): %v", err)
+	}
+	if len(localRes.Items) != 1 || localRes.Items[0].RepoPath != localKeep {
+		t.Fatalf("local FetchHost items = %+v, want only %q", localRes.Items, localKeep)
+	}
+
+	hc, err := mgrB.PairPeer(ctx, pw.InviteURI, "Filter Peer", nil)
+	if err != nil {
+		t.Fatalf("PairPeer: %v", err)
+	}
+	hc.HiddenRepos = []string{hiddenRepo}
+	hc.HiddenDirs = []string{"group-b", hiddenPathDir}
+
+	cfg1 := cfgB.Clone()
+	cfg1.Hosts = []config.HostConfig{hc}
+	mgrB.SyncConfig(&cfg1)
+
+	waitUntil(t, 5*time.Second, "Filter Peer online with 4 repos", func() bool {
+		snap, ok := mgrB.Snapshot(hc.ID)
+		return ok && snap.Status == app.HostOnline && len(snap.Repos) == 4
+	})
+
+	// FetchHost must skip HiddenRepos, group-name HiddenDirs, and path-prefix HiddenDirs.
+	res, err := mgrB.FetchHost(ctx, hc.ID)
+	if err != nil {
+		t.Fatalf("remote FetchHost: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].RepoPath != keepRepo {
+		t.Fatalf("remote FetchHost items = %+v, want only %q", res.Items, keepRepo)
+	}
+
+	// Updating only HiddenRepos/HiddenDirs/PinnedRepos/CollapsedGroups via SyncConfig must NOT reconnect.
+	prevSvcs := mgrB.ServicesForHost(hc.ID)
+	if prevSvcs == nil {
+		t.Fatal("expected live ServicesForHost before SyncConfig")
+	}
+	cfg2 := cfg1.Clone()
+	cfg2.Hosts[0].HiddenRepos = []string{hiddenRepo, keepRepo}
+	cfg2.Hosts[0].PinnedRepos = []string{keepRepo}
+	cfg2.Hosts[0].CollapsedGroups = []string{"group-a"}
+	mgrB.SyncConfig(&cfg2)
+
+	if curSvcs := mgrB.ServicesForHost(hc.ID); curSvcs != prevSvcs {
+		t.Fatal("SyncConfig reconnected host when only visibility/pin/collapse metadata changed")
+	}
+	gotHC, ok := mgrB.HostConfig(hc.ID)
+	if !ok {
+		t.Fatal("HostConfig missing after SyncConfig")
+	}
+	if !slices.Equal(gotHC.HiddenRepos, cfg2.Hosts[0].HiddenRepos) ||
+		!slices.Equal(gotHC.HiddenDirs, cfg2.Hosts[0].HiddenDirs) ||
+		!slices.Equal(gotHC.PinnedRepos, cfg2.Hosts[0].PinnedRepos) ||
+		!slices.Equal(gotHC.CollapsedGroups, cfg2.Hosts[0].CollapsedGroups) {
+		t.Fatalf("HostConfig metadata not updated: %+v", gotHC)
+	}
+	// Mutating cloned slices must not leak into Manager config.
+	gotHC.HiddenRepos[0] = "mutated"
+	gotHC.PinnedRepos[0] = "mutated"
+	gotHC.CollapsedGroups[0] = "mutated"
+	againHC, _ := mgrB.HostConfig(hc.ID)
+	if againHC.HiddenRepos[0] == "mutated" || againHC.PinnedRepos[0] == "mutated" || againHC.CollapsedGroups[0] == "mutated" {
+		t.Fatal("cloneHostConfig leaked slice mutation into Manager")
+	}
+
+	// When all repos on the host are hidden, FetchHost returns empty result without calling BatchFetch.
+	emptyRes, err := mgrB.FetchHost(ctx, hc.ID)
+	if err != nil {
+		t.Fatalf("FetchHost(all hidden): %v", err)
+	}
+	if emptyRes.Operation != "fetch" || len(emptyRes.Items) != 0 || emptyRes.Succeeded != 0 || emptyRes.Failed != 0 {
+		t.Fatalf("FetchHost(all hidden) = %+v, want empty fetch result", emptyRes)
+	}
+}

@@ -74,6 +74,13 @@ type GroupSection struct {
 	DirtyCount int
 }
 
+type PinnedRepoItem struct {
+	HostID   string
+	HostName string
+	HostKind app.HostKind
+	Repo     model.RepoSummary
+}
+
 // HostSection represents one host (Local or Remote) in the 4-level workspace tree.
 type HostSection struct {
 	Meta           app.HostMeta
@@ -121,8 +128,10 @@ type AddComputerModal struct {
 	StatusText   string
 	Error        string
 	Name         string
+	Address      string
 	InviteURI    string
 	SSHTarget    string
+	Roots        []string
 	RemoteRoots  string
 	RemoteBin    string
 	UploadSource string
@@ -243,11 +252,15 @@ type ViewModel struct {
 
 	SearchQuery     string
 	Filter          FilterMode
+	HostScope       string
+	RepoSort        string
 	CollapsedHosts  map[string]bool
 	CollapsedGroups map[string]bool
 	ExpandedRepos   map[string]bool
 	Hosts           []HostSection
 	Groups          []GroupSection
+	PinnedRepos     []PinnedRepoItem
+	HiddenEntries   []app.HiddenEntry
 	TotalRepos      int
 	DirtyRepos      int
 	WarnRepos       int
@@ -483,6 +496,14 @@ func (vm ViewModel) IsSelectedWorktree(hostID, repoPath, wtPath string) bool {
 type Actions struct {
 	SetSearch        func(q string, edit ...uint64)
 	SetFilter        func(f FilterMode)
+	SetHostScope     func(hostID string)
+	SetRepoSort      func(mode string)
+	CollapseAllSidebar func()
+	ExpandAllSidebar   func()
+	HideRepo         func(hostID, repoPath string)
+	HideDir          func(hostID, dirOrGroup string)
+	UnhideEntry      func(entry app.HiddenEntry)
+	TogglePinRepo    func(hostID, repoPath string)
 	ToggleGroup      func(name string)
 	ReorderGroup     func(source, target string)
 	ToggleRepoExpand func(repoPath string)
@@ -661,6 +682,8 @@ type Actions struct {
 	OpenEditComputer        func(hostID string)
 	CloseAddComputer        func()
 	PairPeerHost            func(inviteURI, displayName string)
+	PairPeerHostWithRoots   func(inviteURI, displayName string, roots []string)
+	SavePeerHost            func(hostID, displayName string, roots []string)
 	ProbeSSHHost            func(cfg config.HostConfig)
 	SubmitSSHConsent        func(id uint64, resp SSHConsentResponse)
 	ToggleRemoteServer      func(enabled bool)

@@ -41,11 +41,14 @@ const (
 )
 
 type groupsCacheEntry struct {
-	valid        bool
-	reposVersion uint64
-	filter       views.FilterMode
-	searchQuery  string
-	groups       []views.GroupSection
+	valid             bool
+	reposVersion      uint64
+	visibilityVersion uint64
+	opsVersion        uint64
+	filter            views.FilterMode
+	searchQuery       string
+	repoSort          string
+	groups            []views.GroupSection
 }
 
 type silentRefreshState struct {
@@ -56,9 +59,11 @@ type silentRefreshState struct {
 type Controller struct {
 	mu                    sync.Mutex
 	vm                    views.ViewModel
-	repos                 []model.RepoSummary
-	reposVersion          uint64
-	groupsCache           groupsCacheEntry
+	repos             []model.RepoSummary
+	reposVersion      uint64
+	visibilityVersion uint64
+	opsVersion        uint64
+	groupsCache       groupsCacheEntry
 	healthStatus          map[string]model.HealthStatus
 	worktreeCache    app.WorktreeCache
 	commitFilesCache app.CommitFilesCache
@@ -171,6 +176,7 @@ func newControllerWithServices(cfg *config.Config, bus *eventbus.Bus, svcs *app.
 	if initialConfig.UI.HistorySort == "" {
 		initialConfig.UI.HistorySort = "date"
 	}
+	collapsedHosts, collapsedGroups := hydrateCollapseState(&initialConfig)
 	c := &Controller{
 		cfgPath: cfgPath, configSaver: app.NewConfigSaver(), bus: bus,
 		ctx: ctx, cancel: cancel, onChange: onChange, onDirtyCountChange: onDirtyCountChange,
@@ -179,7 +185,7 @@ func newControllerWithServices(cfg *config.Config, bus *eventbus.Bus, svcs *app.
 		healthStatus:    make(map[string]model.HealthStatus),
 		silentRefreshes: make(map[string]silentRefreshState),
 		vm: views.ViewModel{
-			CollapsedGroups: make(map[string]bool), ExpandedRepos: make(map[string]bool),
+			CollapsedHosts: collapsedHosts, CollapsedGroups: collapsedGroups, ExpandedRepos: make(map[string]bool),
 			MiddleTab:    views.TabHistory,
 			InspectorTab: views.TabInspectorChanges, MaintenanceOpts: model.MaintenanceOptions{DryRun: true},
 			RepoOperations: make(map[string]model.RepoOperationKind),
@@ -408,15 +414,19 @@ func (c *Controller) syncHostReposLocked(hostID string, repos []model.RepoSummar
 	}
 	c.applyHealthOverridesLocked(hostID, repos)
 	if hostID == app.LocalHostID {
+		repos = app.FilterVisibleRepos(app.LocalHostID, repos, c.vm.Config)
 		c.repos = repos
 		c.reposVersion++
-		c.watcher.QueueRepos(c.repos, c.vm.Scanning)
+		if c.watcher != nil {
+			c.watcher.QueueRepos(c.repos, c.vm.Scanning)
+		}
 		c.syncLocalHostStateLocked(true, false, false)
 	} else {
 		c.updateRemoteSnapshotReposLocked(hostID, repos)
 	}
 	c.vm.SidebarRevision++
-	c.recomputeTotalsLocked()
+	c.recomputeSidebarMetaLocked()
+	c.vm.Groups = c.groupsLocked()
 	c.vm.Hosts = c.buildHostSectionsLocked()
 
 	if c.vm.SelectedRepoPath == "" || c.selectedHostIDLocked() != hostID {
@@ -450,6 +460,10 @@ func (c *Controller) setHostRepoOperationLocked(hostID, path string, kind model.
 		next := maps.Clone(c.vm.RepoOperations)
 		delete(next, key)
 		c.vm.RepoOperations = next
+		c.opsVersion++
+		if c.vm.RepoSort == config.RepoSortActive {
+			c.recomputeSidebarMetaLocked()
+		}
 		c.vm.SidebarRevision++
 		if hostID == app.LocalHostID {
 			c.syncLocalHostStateLocked(false, false, true)
@@ -465,6 +479,10 @@ func (c *Controller) setHostRepoOperationLocked(hostID, path string, kind model.
 	}
 	next[key] = kind
 	c.vm.RepoOperations = next
+	c.opsVersion++
+	if c.vm.RepoSort == config.RepoSortActive {
+		c.recomputeSidebarMetaLocked()
+	}
 	c.vm.SidebarRevision++
 	if hostID == app.LocalHostID {
 		c.syncLocalHostStateLocked(false, false, true)
@@ -479,25 +497,33 @@ func (c *Controller) setFileFilterLocked(query string) {
 }
 
 func (c *Controller) groupsLocked() []views.GroupSection {
+	sortMode := cmp.Or(c.vm.RepoSort, config.RepoSortGroup)
 	if c.groupsCache.valid &&
 		c.groupsCache.reposVersion == c.reposVersion &&
+		c.groupsCache.visibilityVersion == c.visibilityVersion &&
 		c.groupsCache.filter == c.vm.Filter &&
-		c.groupsCache.searchQuery == c.vm.SearchQuery {
+		c.groupsCache.searchQuery == c.vm.SearchQuery &&
+		c.groupsCache.repoSort == sortMode &&
+		(sortMode != config.RepoSortActive || c.groupsCache.opsVersion == c.opsVersion) {
 		return c.groupsCache.groups
 	}
-	groups := buildGroups(c.repos, c.vm.Filter, c.vm.SearchQuery)
+	visible := app.FilterVisibleRepos(app.LocalHostID, c.repos, c.vm.Config)
+	groups := buildGroups(visible, c.vm.Filter, c.vm.SearchQuery, sortMode == config.RepoSortActive, c.vm.RepoOperations, app.LocalHostID)
 	c.groupsCache = groupsCacheEntry{
-		valid:        true,
-		reposVersion: c.reposVersion,
-		filter:       c.vm.Filter,
-		searchQuery:  c.vm.SearchQuery,
-		groups:       groups,
+		valid:             true,
+		reposVersion:      c.reposVersion,
+		visibilityVersion: c.visibilityVersion,
+		opsVersion:        c.opsVersion,
+		filter:            c.vm.Filter,
+		searchQuery:       c.vm.SearchQuery,
+		repoSort:          sortMode,
+		groups:            groups,
 	}
 	return groups
 }
 
-func buildGroups(repos []model.RepoSummary, filter views.FilterMode, searchQuery string) []views.GroupSection {
-	sections := app.BuildRepoGroups(repos, filter, searchQuery)
+func buildGroups(repos []model.RepoSummary, filter views.FilterMode, searchQuery string, sortByActivity bool, ops map[string]model.RepoOperationKind, hostID string) []views.GroupSection {
+	sections := app.BuildRepoGroupsWithSort(repos, filter, searchQuery, sortByActivity, ops, hostID)
 	if len(sections) == 0 {
 		return nil
 	}
@@ -538,6 +564,9 @@ func (c *Controller) repoOnHostLocked(hostID, path string) *model.RepoSummary {
 	if hostID == app.LocalHostID {
 		for i := range c.repos {
 			if c.repos[i].Path == path {
+				if app.RepoHidden(app.LocalHostID, c.repos[i], c.vm.Config) {
+					return nil
+				}
 				return &c.repos[i]
 			}
 		}
@@ -549,6 +578,9 @@ func (c *Controller) repoOnHostLocked(hostID, path string) *model.RepoSummary {
 	}
 	for i := range snap.Repos {
 		if snap.Repos[i].Path == path {
+			if app.RepoHidden(hostID, snap.Repos[i], c.vm.Config) {
+				return nil
+			}
 			r := snap.Repos[i]
 			return &r
 		}
@@ -609,7 +641,19 @@ func (c *Controller) Snapshot() views.ViewModel {
 	vm.RemoteServer.ActiveClients = slices.Clone(vm.RemoteServer.ActiveClients)
 	vm.RemoteServer.TrustedClients = slices.Clone(vm.RemoteServer.TrustedClients)
 	vm.AddComputer = copyPointer(vm.AddComputer)
+	if vm.AddComputer != nil {
+		vm.AddComputer.Roots = slices.Clone(vm.AddComputer.Roots)
+	}
 	vm.SSHConsent = copyPointer(vm.SSHConsent)
+	if len(vm.PinnedRepos) > 0 {
+		pinned := make([]views.PinnedRepoItem, len(vm.PinnedRepos))
+		for i, item := range vm.PinnedRepos {
+			item.Repo = cloneRepo(item.Repo)
+			pinned[i] = item
+		}
+		vm.PinnedRepos = pinned
+	}
+	vm.HiddenEntries = slices.Clone(vm.HiddenEntries)
 
 	// Published service results are replaced as a whole. Copy them outside the
 	// lock so a forced large diff never stalls action or result delivery.
@@ -617,7 +661,8 @@ func (c *Controller) Snapshot() views.ViewModel {
 		cfg := vm.Config.Clone()
 		vm.Config = &cfg
 	}
-	sections := app.BuildRepoGroups(repos, vm.Filter, vm.SearchQuery)
+	visibleRepos := app.FilterVisibleRepos(app.LocalHostID, repos, vm.Config)
+	sections := app.BuildRepoGroupsWithSort(visibleRepos, vm.Filter, vm.SearchQuery, vm.RepoSort == config.RepoSortActive, vm.RepoOperations, app.LocalHostID)
 	if len(sections) > 0 {
 		vm.Groups = make([]views.GroupSection, len(sections))
 		for i, section := range sections {
@@ -744,6 +789,7 @@ func (c *Controller) Actions() views.Actions {
 		SetSearch: func(q string, edit ...uint64) {
 			c.change(func() {
 				if setInput(&c.vm.SearchQuery, &c.vm.InputEdits.RepoSearch, q, edit) {
+					c.recomputeSidebarMetaLocked()
 					c.vm.SidebarRevision++
 				}
 			})
@@ -752,18 +798,32 @@ func (c *Controller) Actions() views.Actions {
 			c.change(func() {
 				if c.vm.Filter != f {
 					c.vm.Filter = f
+					c.recomputeSidebarMetaLocked()
 					c.vm.SidebarRevision++
 				}
 			})
 		},
+		SetHostScope:       c.setHostScope,
+		SetRepoSort:        c.setRepoSort,
+		CollapseAllSidebar: c.collapseAllSidebar,
+		ExpandAllSidebar:   c.expandAllSidebar,
+		HideRepo:           c.hideRepo,
+		HideDir:            c.hideDir,
+		UnhideEntry:        c.unhideEntry,
+		TogglePinRepo:      c.togglePinRepo,
 		ToggleGroup: func(name string) {
 			c.change(func() {
 				next := maps.Clone(c.vm.CollapsedGroups)
 				if next == nil {
 					next = make(map[string]bool, 1)
 				}
-				next[name] = !next[name]
+				if next[name] {
+					delete(next, name)
+				} else {
+					next[name] = true
+				}
 				c.vm.CollapsedGroups = next
+				c.persistCollapseStateLocked()
 				c.vm.SidebarRevision++
 			})
 		},
@@ -991,8 +1051,13 @@ func (c *Controller) Actions() views.Actions {
 				if next == nil {
 					next = make(map[string]bool, 1)
 				}
-				next[key] = !next[key]
+				if next[key] {
+					delete(next, key)
+				} else {
+					next[key] = true
+				}
 				c.vm.CollapsedGroups = next
+				c.persistCollapseStateLocked()
 				c.vm.SidebarRevision++
 			})
 		},
@@ -1015,6 +1080,8 @@ func (c *Controller) Actions() views.Actions {
 		OpenEditComputer:        c.openEditComputer,
 		CloseAddComputer:        c.closeAddComputer,
 		PairPeerHost:            c.pairPeerHost,
+		PairPeerHostWithRoots:   c.pairPeerHostWithRoots,
+		SavePeerHost:            c.savePeerHost,
 		ProbeSSHHost:            c.probeSSHHost,
 		SubmitSSHConsent:        c.submitSSHConsent,
 		ToggleRemoteServer:      c.toggleRemoteServer,
@@ -1306,6 +1373,7 @@ func (c *Controller) refreshLocked(all bool) bool {
 					}
 				}
 				c.vm.RepoOperations = nextOps
+				c.opsVersion++
 				c.syncLocalHostStateLocked(false, false, true)
 			}
 			if sameWS {
@@ -2659,11 +2727,15 @@ func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesO
 }
 
 func (c *Controller) batch(group, operation string) {
+	c.mu.Lock()
+	var hostID string
 	if group != "" {
-		c.batchHost(c.selectedHostIDLocked(), group, operation)
-		return
+		hostID = c.selectedHostIDLocked()
+	} else {
+		hostID = c.vm.HostScope
 	}
-	c.batchHost("", "", operation)
+	c.mu.Unlock()
+	c.batchHost(hostID, group, operation)
 }
 
 func (c *Controller) batchHost(hostID, group, operation string) {
@@ -2684,8 +2756,9 @@ func (c *Controller) batchHost(hostID, group, operation string) {
 			if svcs == nil || svcs.Workspace == nil {
 				return
 			}
+			visible := app.FilterVisibleRepos(hid, repos, c.vm.Config)
 			var paths []string
-			for _, repo := range repos {
+			for _, repo := range visible {
 				if group == "" || repo.Group == group {
 					paths = append(paths, repo.Path)
 				}
@@ -2749,8 +2822,6 @@ func (c *Controller) batchHost(hostID, group, operation string) {
 					var err error
 					if operation == "pull" {
 						res, err = t.ws.BatchPullFF(ctx, t.paths)
-					} else if group == "" && c.remoteMgr != nil {
-						res, err = c.remoteMgr.FetchHost(ctx, t.hostID)
 					} else {
 						res, err = t.ws.BatchFetch(ctx, t.paths)
 					}
