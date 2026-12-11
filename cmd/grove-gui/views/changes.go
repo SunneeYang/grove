@@ -101,7 +101,7 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 					},
 					func() []fileGroup {
 						files := shown.Get()
-						return []fileGroup{{title: "Conflicts", files: files.conflicts}, {files: files.unstaged, editable: true}}
+						return []fileGroup{{Title: "Conflicts", Files: files.conflicts}, {Files: files.unstaged, Editable: true}}
 					})
 			}, func() {
 				stagedHandle = changesSection(read, palette, act, "Staged", "Unstage All",
@@ -115,7 +115,7 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 					},
 					act.UnstageAll,
 					func() (int, int) { return len(all.Get().staged), 0 },
-					func() []fileGroup { return []fileGroup{{files: shown.Get().staged, editable: true, staged: true}} })
+					func() []fileGroup { return []fileGroup{{Files: shown.Get().staged, Editable: true, Staged: true}} })
 			}).Limits(ui.SplitLimits{FirstMin: 110, SecondMin: 110}).Reset(theme.ChangesUnstagedDefaultPct).Style(paneStyle...)
 			changesMultiSelectBar(read, palette, act)
 		})
@@ -250,7 +250,7 @@ func changesSection(read func() *ViewModel, palette func() theme.Palette, act Ac
 			}, onClick).Tooltip(tooltip)
 		})
 		handle = fileTreeList(read, palette, act, newCollapsedFolders(), func() bool {
-			return slices.ContainsFunc(groups(), func(group fileGroup) bool { return len(group.files) != 0 })
+			return slices.ContainsFunc(groups(), func(group fileGroup) bool { return len(group.Files) != 0 })
 		}, func(*ViewModel) []fileGroup { return groups() }, func() {
 			n, conflicts := counts()
 			label := "No matching files"
@@ -267,7 +267,7 @@ func changesSection(read func() *ViewModel, palette func() theme.Palette, act Ac
 }
 
 func ungroupedFiles(_ *ViewModel, files []model.FileChange) []fileGroup {
-	return []fileGroup{{files: files}}
+	return []fileGroup{{Files: files}}
 }
 
 type workingFiles struct {

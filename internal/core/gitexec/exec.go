@@ -16,37 +16,18 @@ import (
 	"time"
 )
 
-var fallbackPath = []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"}
+var fallbackPath = defaultFallbackPath()
 
 type pathCache struct {
-	rawPATH    string
-	searchPath string
-	gitPath    string
-	gitErr     error
-	lfsPath    string
-	lfsErr     error
-}
-
-var cachedPaths atomic.Pointer[pathCache]
-
-func resolvedPaths() *pathCache {
-	raw := os.Getenv("PATH")
-	if cached := cachedPaths.Load(); cached != nil && cached.rawPATH == raw {
-		return cached
-	}
-	searchPath := augmentedPath(raw)
-	gitPath, gitErr := lookPath("git", searchPath)
-	lfsPath, lfsErr := lookPath("git-lfs", searchPath)
-	cached := &pathCache{
-		rawPATH:    raw,
-		searchPath: searchPath,
-		gitPath:    gitPath,
-		gitErr:     gitErr,
-		lfsPath:    lfsPath,
-		lfsErr:     lfsErr,
-	}
-	cachedPaths.Store(cached)
-	return cached
+	rawPATH     string
+	searchPath  string
+	source      string
+	gitPath     string
+	gitErr      error
+	lfsPath     string
+	lfsErr      error
+	execPath    string
+	templateDir string
 }
 
 type GitError struct {
@@ -99,6 +80,29 @@ func IsBackground(ctx context.Context) bool {
 	}
 	bg, _ := ctx.Value(backgroundCtxKey{}).(bool)
 	return bg
+}
+
+type noAskPassCtxKey struct{}
+
+// WithNoAskPass disables interactive AskPass prompts and sets
+// GIT_TERMINAL_PROMPT=0 for Git operations using ctx.
+func WithNoAskPass(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.WithValue(context.Background(), noAskPassCtxKey{}, true)
+	}
+	if IsNoAskPass(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, noAskPassCtxKey{}, true)
+}
+
+// IsNoAskPass reports whether ctx was tagged by WithNoAskPass.
+func IsNoAskPass(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	noAsk, _ := ctx.Value(noAskPassCtxKey{}).(bool)
+	return noAsk
 }
 
 type semWaiter struct {
@@ -230,17 +234,59 @@ func removeSemWaiter(queue []*semWaiter, target *semWaiter) []*semWaiter {
 }
 
 // Runner limits the total number of Git and Git LFS commands in flight.
-// Create one with NewRunner and share it across services that need the same limit.
+// Create one with NewRunner or NewRunnerWithOptions and share it across
+// services that need the same limit and toolchain configuration.
 type Runner struct {
 	sem     *prioritySem
 	catfile *catFilePool
+	opts    RunnerOptions
+	askPass atomic.Pointer[AskPassServer]
+	cached  atomic.Pointer[pathCache]
 }
 
 func NewRunner(maxConcurrent int) *Runner {
-	return &Runner{
+	return NewRunnerWithOptions(maxConcurrent, RunnerOptions{})
+}
+
+func NewRunnerWithOptions(maxConcurrent int, opts RunnerOptions) *Runner {
+	ap := opts.AskPass
+	opts.AskPass = nil
+	r := &Runner{
 		sem:     newPrioritySem(maxConcurrent),
 		catfile: newCatFilePool(),
+		opts:    normalizeRunnerOptions(opts),
 	}
+	r.askPass.Store(ap)
+	return r
+}
+
+// Options returns a snapshot of the runner's configuration including any
+// currently attached AskPassServer.
+func (r *Runner) Options() RunnerOptions {
+	if r == nil {
+		return RunnerOptions{}
+	}
+	opts := r.opts
+	opts.AskPass = r.askPass.Load()
+	return opts
+}
+
+// SetAskPass attaches or detaches an interactive AskPassServer safely across goroutines.
+func (r *Runner) SetAskPass(ap *AskPassServer) {
+	if r == nil {
+		return
+	}
+	r.askPass.Store(ap)
+}
+
+func (r *Runner) resolvePaths() *pathCache {
+	raw := os.Getenv("PATH")
+	if cached := r.cached.Load(); cached != nil && cached.rawPATH == raw {
+		return cached
+	}
+	cached := resolveRunnerPaths(r.opts, raw)
+	r.cached.Store(cached)
+	return cached
 }
 
 // Close shuts down any pooled persistent Git helper processes.
@@ -313,7 +359,24 @@ func (r *Runner) RunLFSBytes(ctx context.Context, dir string, args ...string) ([
 }
 
 func (r *Runner) HasLFS() bool {
-	return resolvedPaths().lfsErr == nil
+	return r.resolvePaths().lfsErr == nil
+}
+
+// HasHelper reports whether a Git helper executable (such as
+// "git-credential-osxkeychain" or "git-credential-manager") is resolvable from
+// this runner's bundled exec-path or search PATH.
+func (r *Runner) HasHelper(name string) bool {
+	if r == nil || name == "" {
+		return false
+	}
+	paths := r.resolvePaths()
+	if paths.execPath != "" {
+		if _, err := lookPath(name, paths.execPath); err == nil {
+			return true
+		}
+	}
+	_, err := lookPath(name, paths.searchPath)
+	return err == nil
 }
 
 func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, maxBytes int64, dst io.Writer, args []string) ([]byte, error) {
@@ -322,7 +385,7 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 	}
 	defer r.sem.release()
 
-	paths := resolvedPaths()
+	paths := r.resolvePaths()
 	var path string
 	var err error
 	switch executable {
@@ -337,8 +400,16 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 		return nil, &GitError{Cmd: append([]string{executable}, args...), Dir: dir, ExitCode: -1, cause: err}
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
+	configureCommand(cmd)
 	cmd.Dir = dir
 	buildGitEnv(cmd, dir, paths.searchPath)
+	applyBundledGitEnv(cmd, paths)
+	noAskPass := IsNoAskPass(ctx) || IsBackground(ctx)
+	var askPass *AskPassServer
+	if !noAskPass {
+		askPass = r.askPass.Load()
+	}
+	applyRunEnv(cmd, r.opts.SSHKeyPath, askPass, noAskPass)
 	// Git subprocesses can keep the output pipes open after the parent exits.
 	cmd.WaitDelay = time.Second
 	if len(stdin) > 0 {
@@ -406,8 +477,9 @@ func buildGitEnv(cmd *exec.Cmd, dir, searchPath string) {
 	env := cmd.Environ()
 	replaced := false
 	for i, entry := range env {
-		if strings.HasPrefix(entry, "PATH=") {
-			env[i] = "PATH=" + searchPath
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(key, "PATH") {
+			env[i] = key + "=" + searchPath
 			replaced = true
 			break
 		}
@@ -419,6 +491,74 @@ func buildGitEnv(cmd *exec.Cmd, dir, searchPath string) {
 		env = slices.DeleteFunc(env, isLocalGitEnv)
 	}
 	cmd.Env = env
+}
+
+func applyBundledGitEnv(cmd *exec.Cmd, paths *pathCache) {
+	if paths == nil || (paths.execPath == "" && paths.templateDir == "") {
+		return
+	}
+	env := cmd.Env
+	if env == nil {
+		env = cmd.Environ()
+	}
+	if paths.execPath != "" {
+		env = setEnvVar(env, "GIT_EXEC_PATH", paths.execPath)
+	}
+	if paths.templateDir != "" {
+		env = setEnvVar(env, "GIT_TEMPLATE_DIR", paths.templateDir)
+	}
+	cmd.Env = env
+}
+
+func applyRunEnv(cmd *exec.Cmd, sshKeyPath string, askPass *AskPassServer, noAskPass bool) {
+	env := cmd.Env
+	if env == nil {
+		env = cmd.Environ()
+	}
+	if sshCmd := FormatGITSSHCommand(sshKeyPath); sshCmd != "" {
+		env = setEnvVar(env, "GIT_SSH_COMMAND", sshCmd)
+	}
+	if noAskPass {
+		env = slices.DeleteFunc(env, isGroveAskPassEnv)
+		env = setEnvVar(env, "GIT_TERMINAL_PROMPT", "0")
+		env = setEnvVar(env, "GCM_INTERACTIVE", "never")
+	} else if askPass != nil {
+		for _, entry := range askPass.Env() {
+			if k, v, ok := strings.Cut(entry, "="); ok {
+				env = setEnvVar(env, k, v)
+			}
+		}
+	}
+	cmd.Env = env
+}
+
+func isGroveAskPassEnv(entry string) bool {
+	key, _, _ := strings.Cut(entry, "=")
+	switch strings.ToUpper(key) {
+	case "GROVE_ASKPASS_MODE", "GROVE_ASKPASS_ADDR", "GROVE_ASKPASS_TOKEN":
+		return true
+	}
+	return false
+}
+
+func setEnvVar(env []string, key, value string) []string {
+	replaced := false
+	out := env[:0]
+	for _, entry := range env {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(k, key) {
+			if !replaced {
+				out = append(out, key+"="+value)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+	if !replaced {
+		out = append(out, key+"="+value)
+	}
+	return out
 }
 
 // ResolveGitDir resolves the absolute Git directory for a standard repo or
@@ -512,7 +652,7 @@ func ResolveCommonDir(repoPath string) (string, bool) {
 // redirect commands away from the repository chosen by the caller.
 func isLocalGitEnv(entry string) bool {
 	key, _, _ := strings.Cut(entry, "=")
-	switch key {
+	switch strings.ToUpper(key) {
 	case "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
 		"GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
 		"GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE",

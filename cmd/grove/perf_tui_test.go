@@ -23,6 +23,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 
+	groveapp "grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/diff"
 	"grove/internal/core/model"
@@ -195,10 +196,10 @@ func TestPerfTUIImageAndCSVPreview(t *testing.T) {
 		oldPNG := perfPNGBytes(t, 256, 256, false)
 		newPNG := perfPNGBytes(t, 256, 256, true)
 		writeFile(t, w.clean, "sprite.png", string(oldPNG))
-		if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{"sprite.png"}); err != nil {
+		if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"sprite.png"}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Base sprite"}); err != nil {
+		if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Base sprite"}); err != nil {
 			t.Fatal(err)
 		}
 		writeFile(t, w.clean, "sprite.png", string(newPNG))
@@ -258,10 +259,10 @@ func TestPerfTUIImageAndCSVPreview(t *testing.T) {
 		oldCSV := "id,name,val\n1,Blade,10\n2,Staff,20\n"
 		newCSV := "id,name,val\n1,Sword,10\n2,Staff,20\n"
 		writeFile(t, w.clean, "items.csv", oldCSV)
-		if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{"items.csv"}); err != nil {
+		if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"items.csv"}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Base CSV"}); err != nil {
+		if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Base CSV"}); err != nil {
 			t.Fatal(err)
 		}
 		writeFile(t, w.clean, "items.csv", newCSV)
@@ -319,10 +320,10 @@ func TestPerfTUICommitDiffCacheHit(t *testing.T) {
 	writeFile(t, w.clean, "a.go", "package baseline\n\nconst Alpha = 1\n")
 	writeFile(t, w.clean, "b.go", "package baseline\n\nconst Beta = 2\n")
 	writeFile(t, w.clean, "icon.png", string(perfPNGBytes(t, 32, 32, false)))
-	if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{"a.go", "b.go", "icon.png"}); err != nil {
+	if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"a.go", "b.go", "icon.png"}); err != nil {
 		t.Fatal(err)
 	}
-	commitHash, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Add a, b, and icon"})
+	commitHash, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Add a, b, and icon"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,8 +359,9 @@ func TestPerfTUICommitDiffCacheHit(t *testing.T) {
 	}
 
 	// Recreate services after installing shim so runner resolves our counting git binary.
-	svc := newServices(w.cfg)
-	m := newApp(t.Context(), w.cfg, svc, "")
+	svc := groveapp.NewServices(w.cfg, nil)
+	t.Cleanup(svc.Close)
+	m := newApp(t.Context(), w.cfg, svc, nil, "")
 	m.busy, m.toastTimer = "", nil
 	m.active = repoRow{repo: &model.RepoSummary{Path: w.clean, Name: "clean-repo", HeadSHA: commitHash}}
 	m.focus, m.width, m.height = paneStage, 120, 36
@@ -422,35 +424,35 @@ func TestPerfTUICommitDiffCacheHit(t *testing.T) {
 	}
 
 	// Bounded LRU eviction: 16-entry cap, 16 MiB byte budget, and config-limit invalidation.
-	var c tuiDiffCache
-	for i := range tuiDiffCacheMaxEntries + 1 {
-		k := tuiDiffCacheKey{target: w.clean, mode: stageCommits, commit: commitHash, path: fmt.Sprintf("f%02d.go", i)}
-		c.put(k, model.FileDiff{Path: k.path, Hunks: []model.DiffHunk{{Header: "@@ -1 +1 @@"}}}, imagePreviews{})
+	c := groveapp.NewDiffCache[imagePreviews](groveapp.DiffCacheMaxEntries, groveapp.DiffCacheMaxBytes)
+	for i := range groveapp.DiffCacheMaxEntries + 1 {
+		k := groveapp.MakeDiffCacheKey(w.clean, "commits", commitHash, "", "", fmt.Sprintf("f%02d.go", i), false, "", nil, false, false)
+		c.Put(k, &model.FileDiff{Path: k.Path, Hunks: []model.DiffHunk{{Header: "@@ -1 +1 @@"}}}, imagePreviews{})
 	}
-	if len(c.entries) != tuiDiffCacheMaxEntries {
-		t.Fatalf("diffCache len = %d, want %d", len(c.entries), tuiDiffCacheMaxEntries)
+	if c.Len() != groveapp.DiffCacheMaxEntries {
+		t.Fatalf("diffCache len = %d, want %d", c.Len(), groveapp.DiffCacheMaxEntries)
 	}
-	if _, ok := c.get(tuiDiffCacheKey{target: w.clean, mode: stageCommits, commit: commitHash, path: "f00.go"}); ok {
+	if _, ok := c.Get(groveapp.MakeDiffCacheKey(w.clean, "commits", commitHash, "", "", "f00.go", false, "", nil, false, false)); ok {
 		t.Fatal("diffCache did not evict oldest entry past 16-entry cap")
 	}
-	big1 := tuiDiffCacheKey{target: w.clean, mode: stageCommits, commit: commitHash, path: "big1.txt"}
-	big2 := tuiDiffCacheKey{target: w.clean, mode: stageCommits, commit: commitHash, path: "big2.txt"}
-	c.put(big1, model.FileDiff{Path: "big1.txt", OldLines: []string{strings.Repeat("x", 10<<20)}}, imagePreviews{})
-	c.put(big2, model.FileDiff{Path: "big2.txt", OldLines: []string{strings.Repeat("y", 10<<20)}}, imagePreviews{})
-	if _, ok := c.get(big1); ok {
+	big1 := groveapp.MakeDiffCacheKey(w.clean, "commits", commitHash, "", "", "big1.txt", false, "", nil, false, false)
+	big2 := groveapp.MakeDiffCacheKey(w.clean, "commits", commitHash, "", "", "big2.txt", false, "", nil, false, false)
+	c.Put(big1, &model.FileDiff{Path: "big1.txt", OldLines: []string{strings.Repeat("x", 10<<20)}}, imagePreviews{})
+	c.Put(big2, &model.FileDiff{Path: "big2.txt", OldLines: []string{strings.Repeat("y", 10<<20)}}, imagePreviews{})
+	if _, ok := c.Get(big1); ok {
 		t.Fatal("diffCache did not evict first oversized entry to stay within 16 MiB budget")
 	}
-	if _, ok := c.get(big2); !ok || c.bytes > tuiDiffCacheMaxBytes {
-		t.Fatalf("diffCache byte budget state unexpected: ok=%v bytes=%d", ok, c.bytes)
+	if _, ok := c.Get(big2); !ok || c.Bytes() > groveapp.DiffCacheMaxBytes {
+		t.Fatalf("diffCache byte budget state unexpected: ok=%v bytes=%d", ok, c.Bytes())
 	}
-	c.syncLimits(config.DiffConfig{MaxFileBytes: 1234, MaxFileLines: 56})
-	if len(c.entries) != 0 || c.bytes != 0 {
-		t.Fatalf("syncLimits did not clear diffCache: len=%d bytes=%d", len(c.entries), c.bytes)
+	c.SyncLimits(config.DiffConfig{MaxFileBytes: 1234, MaxFileLines: 56})
+	if c.Len() != 0 || c.Bytes() != 0 {
+		t.Fatalf("SyncLimits did not clear diffCache: len=%d bytes=%d", c.Len(), c.Bytes())
 	}
 
 	// Repo switch via resetStage clears stage diffCache.
 	m.resetStage()
-	if len(m.stage.diffCache.entries) != 0 {
+	if m.stage.diffCache.Len() != 0 {
 		t.Fatal("resetStage did not clear stage diffCache")
 	}
 }
@@ -498,6 +500,137 @@ func TestPerfTUITableMetaAndGridCache(t *testing.T) {
 	_ = m.patchLines(100, 20)
 	if m.stage.metaKeyCol != "col1" || m.stage.gridKeyCol != "col1" {
 		t.Fatalf("mutated KeyColumn did not refresh caches: meta=%q grid=%q", m.stage.metaKeyCol, m.stage.gridKeyCol)
+	}
+}
+
+func TestPerfTUIRefRowsCache(t *testing.T) {
+	m := makeBenchRefApp(t)
+
+	rows1 := m.refRows()
+	if len(rows1) == 0 {
+		t.Fatal("expected non-empty refRows")
+	}
+
+	// Repeated calls and cursor navigation reuse the cached slice without rebuilding.
+	rows2 := m.refRows()
+	if &rows2[0] != &rows1[0] {
+		t.Fatal("second refRows() call rebuilt instead of hitting cache")
+	}
+	m.refsKey("j")
+	m.refsKey("k")
+	rows3 := m.refRows()
+	if &rows3[0] != &rows1[0] {
+		t.Fatal("cursor navigation invalidated refRows cache")
+	}
+
+	// Direct refFold mutation invalidates immediately.
+	m.refFold["Branches"] = true
+	folded := m.refRows()
+	if &folded[0] == &rows1[0] || len(folded) >= len(rows1) {
+		t.Fatalf("refFold mutation did not invalidate cache: before=%d after=%d", len(rows1), len(folded))
+	}
+	m.refFold["Branches"] = false
+	unfolded := m.refRows()
+	if len(unfolded) != len(rows1) {
+		t.Fatalf("unfolding did not restore row count: got %d want %d", len(unfolded), len(rows1))
+	}
+
+	// Direct query mutation invalidates immediately.
+	m.queries[1] = "task-01"
+	filtered := m.refRows()
+	if len(filtered) == 0 || len(filtered) >= len(unfolded) {
+		t.Fatalf("query mutation did not invalidate cache: got %d rows", len(filtered))
+	}
+	m.queries[1] = ""
+	restored := m.refRows()
+	if len(restored) != len(unfolded) {
+		t.Fatalf("clearing query did not restore rows: got %d want %d", len(restored), len(unfolded))
+	}
+
+	// Direct showTags mutation invalidates immediately (60 tags > 50 cap).
+	if !slices.ContainsFunc(restored, func(r refRow) bool { return r.kind == "more-tags" }) {
+		t.Fatal("expected more-tags row when showTags is false")
+	}
+	m.showTags = true
+	withAllTags := m.refRows()
+	if slices.ContainsFunc(withAllTags, func(r refRow) bool { return r.kind == "more-tags" }) {
+		t.Fatal("showTags=true did not invalidate cache")
+	}
+
+	// Direct data.branches replacement (even with identical length) invalidates immediately.
+	replacement := slices.Clone(m.data.branches)
+	replacement[0].Name = "renamed/root-branch"
+	replacement[0].FullRef = "refs/heads/renamed/root-branch"
+	m.data.branches = replacement
+	afterBranch := m.refRows()
+	if !slices.ContainsFunc(afterBranch, func(r refRow) bool { return r.kind == "branch" && r.name == "renamed/root-branch" }) {
+		t.Fatal("m.data.branches replacement did not invalidate cache")
+	}
+
+	// Direct data.changes length change updates Local Changes count.
+	m.data.changes = append(m.data.changes, model.FileChange{Path: "pkg/extra.go", Status: "A"})
+	afterChanges := m.refRows()
+	if afterChanges[0].count != len(m.data.changes) {
+		t.Fatalf("m.data.changes mutation did not invalidate cache: count=%d want %d", afterChanges[0].count, len(m.data.changes))
+	}
+
+	// Direct active target change invalidates immediately.
+	m.active = repoRow{repo: &model.RepoSummary{Path: "/bench/other-repo", Name: "other"}}
+	afterTarget := m.refRows()
+	if &afterTarget[0] == &afterChanges[0] {
+		t.Fatal("m.active target change did not invalidate cache")
+	}
+	m.active = repoRow{}
+	if got := m.refRows(); got != nil {
+		t.Fatalf("empty active target returned %d rows, want nil", len(got))
+	}
+}
+
+func TestPerfTUIFitAndAlign(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	setTestRenderer(t, true, termenv.TrueColor)
+	styles := NewStyles()
+	rs := styles.WithRowBg(tuiSelectedBg)
+
+	if fit("abc", 0) != "" || fitStyled("abc", 0, rs.RowSpace) != "" || fitRightStyled("abc", -1, rs.RowSpace) != "" {
+		t.Fatal("non-positive width must return empty string")
+	}
+
+	styledShort := rs.RepoName.Render("grove")
+	styledLong := rs.Branch.Render("feature/very-long-branch-name")
+	styledCJK := rs.RepoRow.Render("核心模块渲染引擎")
+
+	for _, tc := range []struct {
+		name string
+		got  string
+		want int
+	}{
+		{"fit-short", fit(styledShort, 12), 12},
+		{"fit-exact", fit(styledShort, 5), 5},
+		{"fit-trunc", fit(styledLong, 10), 10},
+		{"fit-cjk-odd", fit(styledCJK, 7), 7},
+		{"fitStyled-short", fitStyled(styledShort, 12, rs.RowSpace), 12},
+		{"fitStyled-trunc", fitStyled(styledLong, 10, rs.RowSpace), 10},
+		{"fitStyled-cjk-odd", fitStyled(styledCJK, 7, rs.RowSpace), 7},
+		{"fitRightStyled-short", fitRightStyled(styledShort, 12, rs.RowSpace), 12},
+		{"fitRightStyled-trunc", fitRightStyled(styledLong, 10, rs.RowSpace), 10},
+		{"fitRightStyled-cjk-odd", fitRightStyled(styledCJK, 7, rs.RowSpace), 7},
+		{"alignStyled-normal", alignStyled(styledShort, rs.RenderAheadBehind(2, 1), 24, rs.RowSpace), 24},
+		{"alignStyled-empty-right", alignStyled(styledShort, "", 16, rs.RowSpace), 16},
+		{"alignStyled-wide-right", alignStyled(styledShort, styledLong, 8, rs.RowSpace), 8},
+	} {
+		if w := lipgloss.Width(tc.got); w != tc.want {
+			t.Errorf("%s width = %d, want %d (%q)", tc.name, w, tc.want, ansi.Strip(tc.got))
+		}
+	}
+
+	hints := fitHints(styles, []keyHint{{"j/k", "move"}, {"Space", "checkout"}}, []keyHint{{"?", "help"}, {"q", "quit"}}, 60)
+	if w := lipgloss.Width(hints); w != 60 {
+		t.Fatalf("fitHints width = %d, want 60 (%q)", w, ansi.Strip(hints))
+	}
+	tailOnly := fitHints(styles, nil, []keyHint{{"q", "quit"}}, 20)
+	if w := lipgloss.Width(tailOnly); w != 20 {
+		t.Fatalf("fitHints tail-only width = %d, want 20 (%q)", w, ansi.Strip(tailOnly))
 	}
 }
 
@@ -566,7 +699,7 @@ func BenchmarkTUIDecodeImagePreviews2K(b *testing.B) {
 	}
 }
 
-func benchStageRepo(b *testing.B) (*config.Config, services, string, string) {
+func benchStageRepo(b *testing.B) (*config.Config, *groveapp.Services, string, string) {
 	b.Helper()
 	b.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	b.Setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -605,11 +738,12 @@ func benchStageRepo(b *testing.B) (*config.Config, services, string, string) {
 
 	cfg := config.Default()
 	cfg.Roots = []string{root}
-	svc := newServices(cfg)
-	if err := svc.diff.StageFiles(b.Context(), repo, []string{"app.go", "other.go"}); err != nil {
+	svc := groveapp.NewServices(cfg, nil)
+	b.Cleanup(svc.Close)
+	if err := svc.Diff.StageFiles(b.Context(), repo, []string{"app.go", "other.go"}); err != nil {
 		b.Fatal(err)
 	}
-	commitHash, err := svc.diff.Commit(b.Context(), repo, diff.CommitOptions{Message: "Bench commit"})
+	commitHash, err := svc.Diff.Commit(b.Context(), repo, diff.CommitOptions{Message: "Bench commit"})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -622,7 +756,7 @@ func BenchmarkTUIStageDiffLoad(b *testing.B) {
 	cfg, svc, repo, commitHash := benchStageRepo(b)
 
 	b.Run("WorkingTreeKnownStatus", func(b *testing.B) {
-		m := newApp(context.Background(), cfg, svc, "")
+		m := newApp(context.Background(), cfg, svc, nil, "")
 		m.busy, m.toastTimer = "", nil
 		m.active = repoRow{repo: &model.RepoSummary{Path: repo, Name: "bench-repo", HeadSHA: commitHash}}
 		m.stage.mode, m.stage.flat = stageChanges, true
@@ -641,7 +775,7 @@ func BenchmarkTUIStageDiffLoad(b *testing.B) {
 	})
 
 	b.Run("CommitDiffCacheHit", func(b *testing.B) {
-		m := newApp(context.Background(), cfg, svc, "")
+		m := newApp(context.Background(), cfg, svc, nil, "")
 		m.busy, m.toastTimer = "", nil
 		m.active = repoRow{repo: &model.RepoSummary{Path: repo, Name: "bench-repo", HeadSHA: commitHash}}
 		m.stage.mode, m.stage.flat = stageCommits, true
@@ -666,4 +800,145 @@ func BenchmarkTUIStageDiffLoad(b *testing.B) {
 			}
 		}
 	})
+}
+
+func makeBenchRefApp(tb testing.TB) *app {
+	tb.Helper()
+	m := newApp(tb.Context(), config.Default(), nil, nil, "")
+	m.busy, m.toastTimer = "", nil
+	m.width, m.height, m.focus = 140, 40, paneRefs
+	m.active = repoRow{repo: &model.RepoSummary{Path: "/bench/repo", Name: "bench"}}
+
+	groups := []string{"feature", "fix", "release", "chore", "perf"}
+	teams := []string{"core", "ui", "sync", "diff", "ops"}
+	branches := make([]model.BranchInfo, 0, 150)
+	for i := range 100 {
+		name := fmt.Sprintf("%s/%s/task-%02d", groups[i%len(groups)], teams[(i/len(groups))%len(teams)], i)
+		branches = append(branches, model.BranchInfo{
+			Name:      name,
+			FullRef:   "refs/heads/" + name,
+			IsCurrent: i == 0,
+			Ahead:     i % 4,
+			Behind:    i % 3,
+		})
+	}
+	for i := range 50 {
+		remote := "origin"
+		if i >= 35 {
+			remote = "upstream"
+		}
+		name := fmt.Sprintf("%s/%s/branch-%02d", remote, groups[i%len(groups)], i)
+		branches = append(branches, model.BranchInfo{
+			Name:     name,
+			FullRef:  "refs/remotes/" + name,
+			IsRemote: true,
+		})
+	}
+	tags := make([]model.TagInfo, 60)
+	for i := range tags {
+		tags[i] = model.TagInfo{Name: fmt.Sprintf("v1.%d.0", i)}
+	}
+	stashes := make([]model.StashItem, 10)
+	for i := range stashes {
+		stashes[i] = model.StashItem{
+			Ref:     fmt.Sprintf("stash@{%d}", i),
+			Hash:    fmt.Sprintf("deadbeef%02d", i),
+			Message: fmt.Sprintf("WIP change %d", i),
+		}
+	}
+	changes := make([]model.FileChange, 5)
+	for i := range changes {
+		changes[i] = model.FileChange{Path: fmt.Sprintf("pkg/file%d.go", i), Status: "M"}
+	}
+	m.data = repoData{
+		branches: branches,
+		tags:     tags,
+		stashes:  stashes,
+		changes:  changes,
+		branch:   branches[0].Name,
+		dirty:    true,
+	}
+	return m
+}
+
+func BenchmarkTUIRefRowsNav(b *testing.B) {
+	m := makeBenchRefApp(b)
+	// Warm once so steady-state navigation is measured.
+	if len(m.refRows()) == 0 {
+		b.Fatal("empty refRows")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; b.Loop(); i++ {
+		if i&1 == 0 {
+			m.refsKey("j")
+		} else {
+			m.refsKey("k")
+		}
+		// Mirror the pane render call that follows every navigation keypress.
+		if rows := m.refRows(); len(rows) == 0 {
+			b.Fatal("empty refRows")
+		}
+	}
+}
+
+func BenchmarkTUIFitStyled(b *testing.B) {
+	b.Setenv("NO_COLOR", "")
+	setTestRenderer(b, true, termenv.TrueColor)
+	styles := NewStyles()
+	rs := styles.WithRowBg(tuiSelectedBg)
+
+	shortName := rs.RepoName.Render("grove-platform")
+	shortBranch := rs.Branch.Render("feature/opt-tui")
+	longBranch := rs.Branch.Render("feature/very-long-branch-name-that-truncates-in-narrow-column")
+	cjkName := rs.RepoRow.Render("核心模块/渲染引擎")
+	counts := rs.RenderGitStatus(2, 5, 1)
+	upstream := rs.RenderAheadBehind(3, 1)
+	primary := []keyHint{{"j/k", "move"}, {"Space", "checkout"}, {"Enter", "jump"}, {"M", "merge"}, {"r", "rebase"}, {"f", "ff"}}
+	tail := []keyHint{{"^K", "palette"}, {",", "settings"}, {"?", "help"}, {"q", "quit"}}
+
+	var sink string
+	b.Run("FitStyled", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sink = fitStyled(shortName, 24, rs.RowSpace)
+			sink = fitStyled(shortBranch, 28, rs.RowSpace)
+			sink = fitStyled(longBranch, 24, rs.RowSpace)
+			sink = fitStyled(cjkName, 20, rs.RowSpace)
+		}
+	})
+	b.Run("FitRightStyled", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sink = fitRightStyled(counts, 12, rs.RowSpace)
+			sink = fitRightStyled(upstream, 8, rs.RowSpace)
+		}
+	})
+	b.Run("Fit", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sink = fit(shortName, 24)
+			sink = fit(longBranch, 24)
+			sink = fit(cjkName, 20)
+		}
+	})
+	b.Run("AlignStyled", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sink = alignStyled(shortBranch, upstream, 36, rs.RowSpace)
+			sink = alignStyled(longBranch, counts, 36, rs.RowSpace)
+		}
+	})
+	b.Run("FitHints", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sink = fitHints(styles, primary, tail, 120)
+		}
+	})
+	_ = sink
 }

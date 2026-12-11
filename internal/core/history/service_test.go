@@ -509,3 +509,16 @@ func TestParseCommitsCompactSlabNoBodyRetention(t *testing.T) {
 	}
 	assertDetached("Body", withBody[0].Body)
 }
+
+func TestNewServiceWithDiff(t *testing.T) {
+	t.Parallel()
+	runner := gitexec.NewRunner(1)
+	t.Cleanup(runner.Close)
+	shared := diff.NewService(runner, nil, nil)
+	if svc := NewServiceWithDiff(runner, shared); svc.diffs != shared {
+		t.Fatal("NewServiceWithDiff did not retain provided diff.Service")
+	}
+	if svc := NewServiceWithDiff(runner, nil); svc.diffs == nil {
+		t.Fatal("NewServiceWithDiff(runner, nil) left diffs nil")
+	}
+}

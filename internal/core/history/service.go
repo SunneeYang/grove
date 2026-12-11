@@ -26,7 +26,14 @@ type Service struct {
 }
 
 func NewService(runner *gitexec.Runner, cfg *config.Config, hl *highlight.Highlighter) *Service {
-	return &Service{runner: runner, diffs: diff.NewService(runner, cfg, hl)}
+	return NewServiceWithDiff(runner, diff.NewService(runner, cfg, hl))
+}
+
+func NewServiceWithDiff(runner *gitexec.Runner, diffs *diff.Service) *Service {
+	if diffs == nil {
+		diffs = diff.NewService(runner, nil, nil)
+	}
+	return &Service{runner: runner, diffs: diffs}
 }
 
 type CommitQuery struct {

@@ -19,6 +19,7 @@ import (
 
 	"grove/cmd/grove-gui/theme"
 	"grove/cmd/grove-gui/views"
+	"grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/branch"
 	"grove/internal/core/diff"
@@ -2160,7 +2161,7 @@ func TestReorderGroupUsesCachedReposAndPersists(t *testing.T) {
 	cfg.Groups.Order = []string{"alpha", "other", "missing-z", "missing-a"}
 	h := testController(t, cfg)
 	initial := h.scan(t, 3)
-	ws := h.services.Load().workspace
+	ws := h.services.Load().Workspace
 	events, unsubscribe := h.bus.Subscribe(32)
 	defer unsubscribe()
 	assertOrder := func(want []string) {
@@ -2169,7 +2170,7 @@ func TestReorderGroupUsesCachedReposAndPersists(t *testing.T) {
 		if got := visiblePaths(vm); !slices.Equal(got, want) {
 			t.Fatalf("reordered paths = %v, want %v", got, want)
 		}
-		if vm.Scanning || vm.LastScanAt != initial.LastScanAt || ws != h.services.Load().workspace {
+		if vm.Scanning || vm.LastScanAt != initial.LastScanAt || ws != h.services.Load().Workspace {
 			t.Fatalf("reorder changed the workspace scan: scanning = %v, last scan = %v", vm.Scanning, vm.LastScanAt)
 		}
 		cached := ws.GetCached()
@@ -2988,7 +2989,6 @@ func TestRenderSnapshotSharingRevisionsAndCaches(t *testing.T) {
 	cfg := config.Default()
 	c := &Controller{
 		ctx: ctx, cancel: cancel,
-		suppressWatcherUntil: make(map[string]time.Time),
 		vm: views.ViewModel{
 			Config:          cfg,
 			CollapsedGroups: make(map[string]bool),
@@ -3417,11 +3417,11 @@ exec "$GROVE_TEST_GIT" "$@"
 	h.clearDiffCacheLocked()
 	for i := range 17 {
 		k := makeDiffCacheKey(repo, newer, "", fmt.Sprintf("f%02d.go", i), false, "", nil, false, false)
-		h.cacheDiffLocked(k, &model.FileDiff{Path: k.path, Raw: "diff"})
+		h.cacheDiffLocked(k, &model.FileDiff{Path: k.Path, Raw: "diff"})
 	}
-	if len(h.diffCache) != diffCacheMaxEntries {
+	if h.diffCache.Len() != app.DiffCacheMaxEntries {
 		h.mu.Unlock()
-		t.Fatalf("diffCache len = %d, want %d", len(h.diffCache), diffCacheMaxEntries)
+		t.Fatalf("diffCache len = %d, want %d", h.diffCache.Len(), app.DiffCacheMaxEntries)
 	}
 	if h.hasCachedDiffLocked(makeDiffCacheKey(repo, newer, "", "f00.go", false, "", nil, false, false)) {
 		h.mu.Unlock()
@@ -3431,9 +3431,9 @@ exec "$GROVE_TEST_GIT" "$@"
 	h.cacheDiffLocked(bigKey, &model.FileDiff{Path: "big.txt", Raw: strings.Repeat("x", 10<<20)})
 	bigKey2 := makeDiffCacheKey(repo, newer, "", "big2.txt", false, "", nil, false, false)
 	h.cacheDiffLocked(bigKey2, &model.FileDiff{Path: "big2.txt", Raw: strings.Repeat("y", 10<<20)})
-	if h.hasCachedDiffLocked(bigKey) || !h.hasCachedDiffLocked(bigKey2) || h.diffCacheBytes > diffCacheMaxBytes {
+	if h.hasCachedDiffLocked(bigKey) || !h.hasCachedDiffLocked(bigKey2) || h.diffCache.Bytes() > app.DiffCacheMaxBytes {
 		h.mu.Unlock()
-		t.Fatalf("diffCache byte budget failed: has1=%v has2=%v bytes=%d", h.hasCachedDiffLocked(bigKey), h.hasCachedDiffLocked(bigKey2), h.diffCacheBytes)
+		t.Fatalf("diffCache byte budget failed: has1=%v has2=%v bytes=%d", h.hasCachedDiffLocked(bigKey), h.hasCachedDiffLocked(bigKey2), h.diffCache.Bytes())
 	}
 	h.mu.Unlock()
 
@@ -3460,13 +3460,14 @@ exec "$GROVE_TEST_GIT" "$@"
 		}
 	})
 
-	// Verify rebuildSettingsServices rebuilds branch, gitFlow, and lfs on concurrency change.
+	// Verify app.RebuildServices rebuilds Branch, GitFlow, and LFS on concurrency change.
 	oldSvc := h.services.Load()
 	nextCfg := h.Snapshot().Config.Clone()
 	nextCfg.ScanConcurrency++
-	rebuilt := h.rebuildSettingsServices(h.Snapshot().Config, &nextCfg)
-	if rebuilt.branch == oldSvc.branch || rebuilt.gitFlow == oldSvc.gitFlow || rebuilt.lfs == oldSvc.lfs {
-		t.Fatal("rebuildSettingsServices did not rebuild branch/gitFlow/lfs on concurrency change")
+	rebuilt, _ := app.RebuildServices(oldSvc, h.Snapshot().Config, &nextCfg, h.bus)
+	defer rebuilt.CloseReplaced(oldSvc)
+	if rebuilt.Branch == oldSvc.Branch || rebuilt.GitFlow == oldSvc.GitFlow || rebuilt.LFS == oldSvc.LFS {
+		t.Fatal("app.RebuildServices did not rebuild Branch/GitFlow/LFS on concurrency change")
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/core/model"
 
 	s "github.com/egoist/mygo/style"
@@ -456,80 +457,34 @@ func explorerRows(vm *ViewModel, query string, collapsed map[string]bool, showTa
 }
 
 func appendBranchTree(rows []explorerEntry, branches []model.BranchInfo, prefix, idPrefix string, baseDepth int, query string, collapsed map[string]bool) []explorerEntry {
-	type leaf struct {
-		label  string
-		branch model.BranchInfo
-	}
-	type folder struct {
-		children map[string]*folder
-		leaves   []leaf
-		count    int
-	}
-	root := &folder{}
-	for _, b := range branches {
-		rel := strings.TrimPrefix(b.Name, prefix)
-		parts := strings.Split(rel, "/")
-		if len(parts) > 1 && !slices.Contains(parts, "") {
-			node := root
-			for _, seg := range parts[:len(parts)-1] {
-				if node.children == nil {
-					node.children = make(map[string]*folder)
-				}
-				child := node.children[seg]
-				if child == nil {
-					child = &folder{}
-					node.children[seg] = child
-				}
-				child.count++
-				node = child
-			}
-			node.leaves = append(node.leaves, leaf{label: parts[len(parts)-1], branch: b})
+	for _, row := range app.BuildBranchTreeRows(branches, prefix, idPrefix, baseDepth, query, collapsed, false) {
+		if row.IsDir {
+			rows = append(rows, explorerEntry{
+				id:      row.Key,
+				label:   row.Label,
+				glyph:   refFolder,
+				count:   row.Count,
+				depth:   row.Depth + 1,
+				section: true,
+				open:    row.Open,
+			})
 			continue
 		}
-		root.leaves = append(root.leaves, leaf{label: rel, branch: b})
-	}
-	var visit func(node *folder, dir string, depth int)
-	visit = func(node *folder, dir string, depth int) {
-		for _, item := range node.leaves {
-			glyph := refBranch
-			if item.branch.IsRemote {
-				glyph = refRemote
-			} else if item.branch.IsCurrent {
-				glyph = refCurrent
-			}
-			rows = append(rows, explorerEntry{
-				id:      item.branch.FullRef,
-				label:   item.label,
-				glyph:   glyph,
-				depth:   depth,
-				current: !item.branch.IsRemote && item.branch.IsCurrent,
-				branch:  item.branch,
-			})
+		glyph := refBranch
+		if row.Branch.IsRemote {
+			glyph = refRemote
+		} else if row.Branch.IsCurrent {
+			glyph = refCurrent
 		}
-		for _, name := range slices.Sorted(maps.Keys(node.children)) {
-			child := node.children[name]
-			path := name
-			if dir != "" {
-				path = dir + "/" + name
-			}
-			id := idPrefix + path
-			// Keep matching folders expanded while filtering so search hits stay visible.
-			open := query != "" || !collapsed[id]
-			rows = append(rows, explorerEntry{
-				id:      id,
-				label:   name,
-				glyph:   refFolder,
-				count:   child.count,
-				depth:   depth + 1,
-				section: true,
-				open:    open,
-			})
-			if open {
-				visit(child, path, depth+1)
-			}
-		}
+		rows = append(rows, explorerEntry{
+			id:      row.Key,
+			label:   row.Label,
+			glyph:   glyph,
+			depth:   row.Depth,
+			current: !row.Branch.IsRemote && row.Branch.IsCurrent,
+			branch:  row.Branch,
+		})
 	}
-	visit(root, "", baseDepth)
 	return rows
 }
 

@@ -34,11 +34,15 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 		ui.Row().DragWindow().Style(
 			s.Width(s.Fill), s.Height(s.Fill),
 			s.Padding(func() s.Edges {
-				left := float32(12)
-				if inset := titleBar.Get().Left; inset > 0 {
-					left = inset + 10
+				tb := titleBar.Get()
+				left, right := float32(12), float32(12)
+				if tb.Left > 0 {
+					left = tb.Left + 10
 				}
-				return s.Pad(0, 12, 0, left)
+				if tb.Right > 0 {
+					right = tb.Right + 10
+				}
+				return s.Pad(0, right, 0, left)
 			}),
 			s.Gap(8), s.Align(s.Center),
 		).Children(func() {
@@ -458,7 +462,7 @@ func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, tip string, disa
 			menu.Item("lazygit").OnClick(open(workspace.ToolLazygit))
 			menu.Item(cmp.Or(gitGUI, "Git GUI")).Disabled(gitGUI == "").OnClick(open(workspace.ToolGitGUI))
 			menu.Item(cmp.Or(terminal, "Terminal")).Disabled(terminal == "").OnClick(open(workspace.ToolTerminal))
-			menu.Item("Finder").OnClick(open(workspace.ToolFinder))
+			menu.Item(workspace.FileManagerName()).OnClick(open(workspace.ToolFinder))
 			menu.Separator()
 			menu.Item("Configure Apps…").OnClick(configure)
 		}, toolbarMenu(p))

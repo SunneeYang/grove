@@ -19,6 +19,11 @@ const (
 	DiffSideBySide = "side_by_side"
 	DiffUnified    = "unified"
 
+	GitSourceAuto    = "auto"
+	GitSourceBundled = "bundled"
+	GitSourceSystem  = "system"
+	GitSourceCustom  = "custom"
+
 	WorkspaceDefaultWidth   float32 = 300
 	WorkspaceMinWidth       float32 = 180
 	WorkspaceMaxWidth       float32 = 440
@@ -52,7 +57,14 @@ type Config struct {
 	Health           HealthConfig   `toml:"health"`
 	External         ExternalConfig    `toml:"external"`
 	Groups           GroupsConfig      `toml:"groups"`
+	Git              GitConfig         `toml:"git"`
 	Shortcuts        map[string]string `toml:"shortcuts,omitempty"`
+}
+
+type GitConfig struct {
+	Source     string `toml:"source,omitempty"`
+	GitPath    string `toml:"git_path,omitempty"`
+	SSHKeyPath string `toml:"ssh_key_path,omitempty"`
 }
 
 type UIConfig struct {
@@ -132,6 +144,7 @@ func Default() *Config {
 		},
 		External: ExternalConfig{Editor: "Cursor", GitGUI: "Fork", Terminal: "Terminal"},
 		Groups:   GroupsConfig{Order: []string{"pineapple", "miwu", "common", "other"}, HiddenRepos: []string{}},
+		Git:      GitConfig{Source: GitSourceAuto},
 	}
 }
 
@@ -189,7 +202,10 @@ func (c *Config) Normalize() error {
 			}
 		}
 	}
-	for _, value := range []*string{&c.WorktreeTemplate, &c.External.Editor, &c.External.GitGUI, &c.External.Terminal} {
+	for _, value := range []*string{
+		&c.WorktreeTemplate, &c.External.Editor, &c.External.GitGUI, &c.External.Terminal,
+		&c.Git.GitPath, &c.Git.SSHKeyPath,
+	} {
 		*value, err = expandHome(*value)
 		if err != nil {
 			return err
@@ -263,6 +279,25 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(root) == "" {
 			return errors.New("roots must not contain an empty path")
 		}
+	}
+	c.Git.Source = strings.ToLower(strings.TrimSpace(c.Git.Source))
+	c.Git.GitPath = strings.TrimSpace(c.Git.GitPath)
+	c.Git.SSHKeyPath = strings.TrimSpace(c.Git.SSHKeyPath)
+	switch c.Git.Source {
+	case "":
+		c.Git.Source = GitSourceAuto
+	case GitSourceAuto, GitSourceBundled, GitSourceSystem, GitSourceCustom:
+	default:
+		return errors.New("git.source must be auto, bundled, system, or custom")
+	}
+	if strings.IndexByte(c.Git.GitPath, 0) >= 0 {
+		return errors.New("git.git_path must not contain NUL bytes")
+	}
+	if strings.IndexByte(c.Git.SSHKeyPath, 0) >= 0 {
+		return errors.New("git.ssh_key_path must not contain NUL bytes")
+	}
+	if c.Git.Source == GitSourceCustom && c.Git.GitPath == "" {
+		return errors.New("git.git_path is required when git.source is custom")
 	}
 	if c.UI.Appearance == "" {
 		c.UI.Appearance = "system"

@@ -250,6 +250,16 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 					discardConfirmModal(read, palette, act)
 				}
 			})
+			ui.DynamicOn(func() uint64 {
+				if p := read().AskPassPrompt; p != nil {
+					return p.ID
+				}
+				return 0
+			}, func(id uint64) {
+				if id != 0 {
+					askPassModal(read, palette, act)
+				}
+			})
 			notificationOverlays(read, palette, act)
 		})
 }
@@ -341,7 +351,7 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Actions) {
 	tableSheet := ui.NewSignal("")
 	gaps := ui.NewSignalFunc(map[int]gapExpansion{}, nil)
-	diffCtx := ui.NewSignal(diffContextState{lines: defaultDiffContext})
+	diffCtx := ui.NewSignal(diffContextState{Lines: defaultDiffContext})
 	var gapRevision uint64
 	var gapDiff *model.FileDiff
 	type selection struct {

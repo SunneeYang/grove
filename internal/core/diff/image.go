@@ -22,7 +22,86 @@ import (
 	"grove/internal/core/model"
 )
 
-const maxImageDimension = 4096
+const (
+	maxImageDimension = 4096
+	dimmedOpaqueAlpha = uint8(uint16(0xff) * 28 / 100)
+)
+
+type pngBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *pngBufferPool) Get() *png.EncoderBuffer {
+	if v := p.pool.Get(); v != nil {
+		return v.(*png.EncoderBuffer)
+	}
+	return nil
+}
+
+func (p *pngBufferPool) Put(b *png.EncoderBuffer) {
+	p.pool.Put(b)
+}
+
+var diffPNGBufferPool = &pngBufferPool{}
+
+func encodeDiffPNG(canvas *image.NRGBA, hint int) ([]byte, error) {
+	var out bytes.Buffer
+	if hint > 0 {
+		out.Grow(hint)
+	}
+	encoder := png.Encoder{
+		CompressionLevel: png.BestSpeed,
+		BufferPool:       diffPNGBufferPool,
+	}
+	if err := encoder.Encode(&out, canvas); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func diffPNGSizeHint(diff *model.ImageDiff) int {
+	base := max(len(diff.Old.Data), len(diff.New.Data))
+	return max(base+base/4, 4096)
+}
+
+func reuseCanvas(img image.Image, bounds image.Rectangle, width, height int) *image.NRGBA {
+	if bounds.Min != (image.Point{}) || bounds.Dx() < width || bounds.Dy() < height {
+		return nil
+	}
+	switch src := img.(type) {
+	case *image.NRGBA:
+		return src
+	case *image.RGBA:
+		return &image.NRGBA{Pix: src.Pix, Stride: src.Stride, Rect: image.Rect(0, 0, width, height)}
+	default:
+		return nil
+	}
+}
+
+func dimRGBARow(dst, src []byte, inPlace bool) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	_, _ = src[n-1], dst[n-1]
+	for i := 0; i < n; i += 4 {
+		switch a := src[i+3]; a {
+		case 0xff:
+			if !inPlace {
+				dst[i], dst[i+1], dst[i+2] = src[i], src[i+1], src[i+2]
+			}
+			dst[i+3] = dimmedOpaqueAlpha
+		case 0:
+			dst[i], dst[i+1], dst[i+2], dst[i+3] = 0, 0, 0, 0
+		default:
+			a32 := uint32(a)
+			dst[i] = uint8(((uint32(src[i]) * 0xffff) / a32) >> 8)
+			dst[i+1] = uint8(((uint32(src[i+1]) * 0xffff) / a32) >> 8)
+			dst[i+2] = uint8(((uint32(src[i+2]) * 0xffff) / a32) >> 8)
+			dst[i+3] = uint8(uint16(a) * 28 / 100)
+		}
+	}
+}
 
 func imageSide(data []byte, size int64, path string) *model.ImageSide {
 	format := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
@@ -141,6 +220,17 @@ func parallelStripes(height int, work func(y0, y1 int) int) int {
 	return total
 }
 
+// ComputePixelDiff populates DiffPNG and changed-pixel metrics for img in place.
+func ComputePixelDiff(ctx context.Context, img *model.ImageDiff) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if img == nil || img.TooLarge || img.Error != "" || !canComparePixels(img) {
+		return
+	}
+	comparePixels(ctx, img)
+}
+
 func comparePixels(ctx context.Context, diff *model.ImageDiff) {
 	if ctx.Err() != nil || !canComparePixels(diff) {
 		return
@@ -154,34 +244,50 @@ func comparePixels(ctx context.Context, diff *model.ImageDiff) {
 		a := before.Bounds()
 		width, height := a.Dx(), a.Dy()
 		var canvas *image.NRGBA
-		if bn, ok := before.(*image.NRGBA); ok && a.Min == (image.Point{}) {
-			canvas = bn
+		if br, ok := before.(*image.RGBA); ok && a.Min == (image.Point{}) {
+			canvas = &image.NRGBA{Pix: br.Pix, Stride: br.Stride, Rect: image.Rect(0, 0, width, height)}
+			before = nil
+			parallelStripes(height, func(y0, y1 int) int {
+				n := width * 4
+				for y := y0; y < y1; y++ {
+					if (y-y0)&63 == 0 && ctx.Err() != nil {
+						return 0
+					}
+					row := canvas.Pix[y*canvas.Stride : y*canvas.Stride+n]
+					dimRGBARow(row, row, true)
+				}
+				return 0
+			})
 		} else {
-			canvas = toNRGBA(before)
-		}
-		before = nil
-		parallelStripes(height, func(y0, y1 int) int {
-			for y := y0; y < y1; y++ {
-				if (y-y0)&63 == 0 && ctx.Err() != nil {
-					return 0
-				}
-				row := canvas.Pix[y*canvas.Stride : y*canvas.Stride+width*4]
-				for x := 0; x < len(row); x += 4 {
-					row[x+3] = uint8(uint16(row[x+3]) * 28 / 100)
-				}
+			if bn, ok := before.(*image.NRGBA); ok && a.Min == (image.Point{}) {
+				canvas = bn
+			} else {
+				canvas = toNRGBA(before)
 			}
-			return 0
-		})
+			before = nil
+			parallelStripes(height, func(y0, y1 int) int {
+				n := width * 4
+				for y := y0; y < y1; y++ {
+					if (y-y0)&63 == 0 && ctx.Err() != nil {
+						return 0
+					}
+					row := canvas.Pix[y*canvas.Stride : y*canvas.Stride+n]
+					for x := 3; x < len(row); x += 4 {
+						row[x] = uint8(uint16(row[x]) * 28 / 100)
+					}
+				}
+				return 0
+			})
+		}
 		if ctx.Err() != nil {
 			return
 		}
-		var out bytes.Buffer
-		encoder := png.Encoder{CompressionLevel: png.BestSpeed}
-		if err := encoder.Encode(&out, canvas); err != nil {
+		encoded, err := encodeDiffPNG(canvas, diffPNGSizeHint(diff))
+		if err != nil {
 			diff.Error = err.Error()
 			return
 		}
-		diff.DiffPNG = out.Bytes()
+		diff.DiffPNG = encoded
 		diff.TotalPixels = width * height
 		diff.ChangedPixels = 0
 		diff.ChangedPercent = 0
@@ -205,18 +311,21 @@ func comparePixels(ctx context.Context, diff *model.ImageDiff) {
 	width, height := max(a.Dx(), b.Dx()), max(a.Dy(), b.Dy())
 	overlapW, overlapH := min(a.Dx(), b.Dx()), min(a.Dy(), b.Dy())
 
-	var canvas *image.NRGBA
-	if bn, ok := before.(*image.NRGBA); ok && a.Dx() >= b.Dx() && a.Dy() >= b.Dy() && a.Min == (image.Point{}) {
-		canvas = bn
-	} else {
+	canvas := reuseCanvas(before, a, width, height)
+	if canvas == nil {
+		canvas = reuseCanvas(after, b, width, height)
+	}
+	if canvas == nil {
 		canvas = image.NewNRGBA(image.Rect(0, 0, width, height))
 	}
 
 	changedPixels := 0
 	if beforeRGBA, okA := before.(*image.RGBA); okA {
 		if afterRGBA, okB := after.(*image.RGBA); okB {
+			inPlace := len(canvas.Pix) > 0 && len(beforeRGBA.Pix) > 0 && &canvas.Pix[0] == &beforeRGBA.Pix[0]
 			changedPixels = parallelStripes(overlapH, func(y0, y1 int) int {
 				localChanged := 0
+				n := overlapW * 4
 				for y := y0; y < y1; y++ {
 					if (y-y0)&63 == 0 && ctx.Err() != nil {
 						return 0
@@ -224,32 +333,42 @@ func comparePixels(ctx context.Context, diff *model.ImageDiff) {
 					bOff := (a.Min.Y+y-beforeRGBA.Rect.Min.Y)*beforeRGBA.Stride + (a.Min.X-beforeRGBA.Rect.Min.X)*4
 					aOff := (b.Min.Y+y-afterRGBA.Rect.Min.Y)*afterRGBA.Stride + (b.Min.X-afterRGBA.Rect.Min.X)*4
 					cOff := y * canvas.Stride
-					bp := beforeRGBA.Pix[bOff : bOff+overlapW*4]
-					ap := afterRGBA.Pix[aOff : aOff+overlapW*4]
+					bp := beforeRGBA.Pix[bOff : bOff+n]
+					ap := afterRGBA.Pix[aOff : aOff+n]
 					cp := canvas.Pix[cOff : cOff+width*4]
-					for i := 0; i < overlapW*4; i += 4 {
-						r1, g1, b1, a1 := bp[i], bp[i+1], bp[i+2], bp[i+3]
-						r2, g2, b2, a2 := ap[i], ap[i+1], ap[i+2], ap[i+3]
-						if (a1 == 0 && a2 == 0) || (r1 == r2 && g1 == g2 && b1 == b2 && a1 == a2) {
-							switch a1 {
-							case 0:
-								cp[i], cp[i+1], cp[i+2], cp[i+3] = 0, 0, 0, 0
-							case 0xff:
-								cp[i], cp[i+1], cp[i+2], cp[i+3] = r1, g1, b1, uint8(uint16(0xff)*28/100)
-							default:
-								a32 := uint32(a1)
-								cp[i] = uint8(((uint32(r1) * 0xffff) / a32) >> 8)
-								cp[i+1] = uint8(((uint32(g1) * 0xffff) / a32) >> 8)
-								cp[i+2] = uint8(((uint32(b1) * 0xffff) / a32) >> 8)
-								cp[i+3] = uint8(uint16(a1) * 28 / 100)
+					if n > 0 {
+						_, _, _ = bp[n-1], ap[n-1], cp[n-1]
+					}
+					if bytes.Equal(bp, ap) {
+						dimRGBARow(cp[:n], bp, inPlace)
+					} else {
+						for i := 0; i < n; i += 4 {
+							r1, g1, b1, a1 := bp[i], bp[i+1], bp[i+2], bp[i+3]
+							r2, g2, b2, a2 := ap[i], ap[i+1], ap[i+2], ap[i+3]
+							if (a1 == 0 && a2 == 0) || (r1 == r2 && g1 == g2 && b1 == b2 && a1 == a2) {
+								switch a1 {
+								case 0xff:
+									if !inPlace {
+										cp[i], cp[i+1], cp[i+2] = r1, g1, b1
+									}
+									cp[i+3] = dimmedOpaqueAlpha
+								case 0:
+									cp[i], cp[i+1], cp[i+2], cp[i+3] = 0, 0, 0, 0
+								default:
+									a32 := uint32(a1)
+									cp[i] = uint8(((uint32(r1) * 0xffff) / a32) >> 8)
+									cp[i+1] = uint8(((uint32(g1) * 0xffff) / a32) >> 8)
+									cp[i+2] = uint8(((uint32(b1) * 0xffff) / a32) >> 8)
+									cp[i+3] = uint8(uint16(a1) * 28 / 100)
+								}
+							} else {
+								cp[i], cp[i+1], cp[i+2], cp[i+3] = 0xf4, 0x3f, 0x5e, 0xff
+								localChanged++
 							}
-						} else {
-							cp[i], cp[i+1], cp[i+2], cp[i+3] = 0xf4, 0x3f, 0x5e, 0xff
-							localChanged++
 						}
 					}
 					if overlapW < width {
-						fillChangedSpan(cp[overlapW*4:], width-overlapW)
+						fillChangedSpan(cp[n:], width-overlapW)
 						localChanged += width - overlapW
 					}
 				}
@@ -285,8 +404,10 @@ func comparePixels(ctx context.Context, diff *model.ImageDiff) {
 		}
 		sameBefore := beforeN == before
 		sameAfter := afterN == after
+		inPlace := sameBefore && canvas == beforeN
 		changedPixels = parallelStripes(overlapH, func(y0, y1 int) int {
 			localChanged := 0
+			n := overlapW * 4
 			for y := y0; y < y1; y++ {
 				if (y-y0)&63 == 0 && ctx.Err() != nil {
 					return 0
@@ -300,21 +421,36 @@ func comparePixels(ctx context.Context, diff *model.ImageDiff) {
 					aOff = (b.Min.Y+y-afterN.Rect.Min.Y)*afterN.Stride + (b.Min.X-afterN.Rect.Min.X)*4
 				}
 				cOff := y * canvas.Stride
-				bp := beforeN.Pix[bOff : bOff+overlapW*4]
-				ap := afterN.Pix[aOff : aOff+overlapW*4]
+				bp := beforeN.Pix[bOff : bOff+n]
+				ap := afterN.Pix[aOff : aOff+n]
 				cp := canvas.Pix[cOff : cOff+width*4]
-				for i := 0; i < overlapW*4; i += 4 {
-					r1, g1, b1, a1 := bp[i], bp[i+1], bp[i+2], bp[i+3]
-					r2, g2, b2, a2 := ap[i], ap[i+1], ap[i+2], ap[i+3]
-					if (a1 == 0 && a2 == 0) || (r1 == r2 && g1 == g2 && b1 == b2 && a1 == a2) {
-						cp[i], cp[i+1], cp[i+2], cp[i+3] = r1, g1, b1, uint8(uint16(a1)*28/100)
-					} else {
-						cp[i], cp[i+1], cp[i+2], cp[i+3] = 0xf4, 0x3f, 0x5e, 0xff
-						localChanged++
+				if n > 0 {
+					_, _, _ = bp[n-1], ap[n-1], cp[n-1]
+				}
+				if bytes.Equal(bp, ap) {
+					if !inPlace {
+						copy(cp[:n], bp)
+					}
+					for i := 3; i < n; i += 4 {
+						cp[i] = uint8(uint16(cp[i]) * 28 / 100)
+					}
+				} else {
+					for i := 0; i < n; i += 4 {
+						r1, g1, b1, a1 := bp[i], bp[i+1], bp[i+2], bp[i+3]
+						r2, g2, b2, a2 := ap[i], ap[i+1], ap[i+2], ap[i+3]
+						if (a1 == 0 && a2 == 0) || (r1 == r2 && g1 == g2 && b1 == b2 && a1 == a2) {
+							if !inPlace {
+								cp[i], cp[i+1], cp[i+2] = r1, g1, b1
+							}
+							cp[i+3] = uint8(uint16(a1) * 28 / 100)
+						} else {
+							cp[i], cp[i+1], cp[i+2], cp[i+3] = 0xf4, 0x3f, 0x5e, 0xff
+							localChanged++
+						}
 					}
 				}
 				if overlapW < width {
-					fillChangedSpan(cp[overlapW*4:], width-overlapW)
+					fillChangedSpan(cp[n:], width-overlapW)
 					localChanged += width - overlapW
 				}
 			}
@@ -346,13 +482,12 @@ fillBottom:
 	if ctx.Err() != nil {
 		return
 	}
-	var out bytes.Buffer
-	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
-	if err := encoder.Encode(&out, canvas); err != nil {
+	encoded, err := encodeDiffPNG(canvas, diffPNGSizeHint(diff))
+	if err != nil {
 		diff.Error = err.Error()
 		return
 	}
-	diff.DiffPNG = out.Bytes()
+	diff.DiffPNG = encoded
 	diff.ChangedPixels = changedPixels
 	diff.TotalPixels = width * height
 	diff.ChangedPercent = 100 * float64(diff.ChangedPixels) / float64(diff.TotalPixels)

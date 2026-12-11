@@ -52,6 +52,7 @@ type DiffOptions struct {
 	ContextLines     int  // Zero uses Git's normal three lines of context.
 	Highlight        bool // Enhance with full-document context, syntax and semantic analysis.
 	IgnoreWhitespace bool
+	SkipPixelDiff    bool // Defer comparePixels; callers can invoke ComputePixelDiff on demand.
 	// KnownStatus and KnownOldPath let callers that already have a FileChange skip
 	// the redundant pre-diff git status / name-status lookup.
 	KnownStatus  string

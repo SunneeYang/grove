@@ -1,5 +1,6 @@
 /bin/
 /dist/
+/.cache/
 *.app/
 coverage.out
 coverage.html

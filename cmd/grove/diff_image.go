@@ -27,25 +27,6 @@ type imagePreviews struct {
 	old, next, pixels image.Image
 }
 
-func imagePreviewBytes(imgs imagePreviews) int64 {
-	var total int64
-	for _, img := range []image.Image{imgs.old, imgs.next, imgs.pixels} {
-		if img == nil {
-			continue
-		}
-		switch v := img.(type) {
-		case *image.NRGBA:
-			total += int64(len(v.Pix))
-		case *image.RGBA:
-			total += int64(len(v.Pix))
-		default:
-			b := img.Bounds()
-			total += int64(b.Dx() * b.Dy() * 4)
-		}
-	}
-	return total
-}
-
 func imageColorEnabled() bool {
 	return lipgloss.ColorProfile() == termenv.TrueColor && os.Getenv("NO_COLOR") == ""
 }

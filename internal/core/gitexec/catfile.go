@@ -268,8 +268,10 @@ func startCatFileWorker(repo, repoKey string, mode catFileMode, paths *pathCache
 		return nil, &GitError{Cmd: append([]string{"git"}, args...), Dir: repo, ExitCode: -1, cause: paths.gitErr}
 	}
 	cmd := exec.Command(paths.gitPath, args...)
+	configureCommand(cmd)
 	cmd.Dir = repo
 	buildGitEnv(cmd, repo, paths.searchPath)
+	applyBundledGitEnv(cmd, paths)
 	cmd.Stderr = io.Discard
 	cmd.WaitDelay = time.Second
 	stdin, err := cmd.StdinPipe()
@@ -343,7 +345,7 @@ func (r *Runner) catFileBatchCheckPersistent(ctx context.Context, repo, gitDir s
 	}
 	defer r.sem.release()
 
-	paths := resolvedPaths()
+	paths := r.resolvePaths()
 	repoKey := filepath.Clean(repo)
 	var curIndexInfo fs.FileInfo
 	if hasGitDir && needsIndexCheck {
@@ -514,7 +516,7 @@ func (r *Runner) CatFileBatch(ctx context.Context, repo string, oids []string, m
 	}
 	defer r.sem.release()
 
-	paths := resolvedPaths()
+	paths := r.resolvePaths()
 	repoKey := filepath.Clean(repo)
 	w := r.catfile.take(repoKey, catFileModeBatch)
 	if w != nil && w.gitPath != paths.gitPath {

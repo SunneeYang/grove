@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
+	groveapp "grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/branch"
 	"grove/internal/core/diff"
@@ -76,7 +78,7 @@ func keys(t *testing.T, m *app, values ...string) {
 func appFixture(t *testing.T, group string) (testWorkspace, *app) {
 	t.Helper()
 	w := newTestWorkspace(t)
-	m := newApp(t.Context(), w.cfg, w.svc, group)
+	m := newApp(t.Context(), w.cfg, w.svc, w.bus, group)
 	drain(t, m, m.Init())
 	return w, m
 }
@@ -116,7 +118,7 @@ func TestTUILandingSearchCompareAndFocus(t *testing.T) {
 	if m.active.target() != w.dirty || m.stage.mode != stageCommits || m.stage.sort != model.SortByDate {
 		t.Fatalf("initial target/stage: %q, %+v", m.active.target(), m.stage)
 	}
-	head, err := w.svc.branch.ResolveRefSHA(t.Context(), w.dirty, "HEAD")
+	head, err := w.svc.Branch.ResolveRefSHA(t.Context(), w.dirty, "HEAD")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,10 +157,10 @@ func TestTUILandingSearchCompareAndFocus(t *testing.T) {
 	}
 
 	writeFile(t, w.clean, "baseline.go", "package baseline\n\nconst second=true\n")
-	if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{"baseline.go"}); err != nil {
+	if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"baseline.go"}); err != nil {
 		t.Fatal(err)
 	}
-	second, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Second commit"})
+	second, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Second commit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,10 +185,10 @@ func TestTUILandingSearchCompareAndFocus(t *testing.T) {
 
 func TestTUICheckoutStashAndWorktreeGuards(t *testing.T) {
 	w, m := appFixture(t, "alpha")
-	if _, err := w.svc.branch.CreateBranch(t.Context(), w.dirty, "topic", "HEAD", false); err != nil {
+	if _, err := w.svc.Branch.CreateBranch(t.Context(), w.dirty, "topic", "HEAD", false); err != nil {
 		t.Fatal(err)
 	}
-	tree, err := w.svc.worktree.Create(t.Context(), w.dirty, worktree.CreateOptions{Branch: "feature/sidebar", NewBranch: true})
+	tree, err := w.svc.Worktree.Create(t.Context(), w.dirty, worktree.CreateOptions{Branch: "feature/sidebar", NewBranch: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +256,7 @@ func TestTUILocalChangesHunksCommitAmendAndStash(t *testing.T) {
 		t.Fatalf("amend did not preload the HEAD message: %+v", m.dialog)
 	}
 	keys(t, m, "ctrl+u", "Amended subject", "enter", "esc")
-	detail, err := w.svc.history.GetCommitDetail(t.Context(), w.dirty, "HEAD")
+	detail, err := w.svc.History.GetCommitDetail(t.Context(), w.dirty, "HEAD")
 	if err != nil || detail.Subject != "Amended subject" {
 		t.Fatalf("amend: %+v %v", detail, err)
 	}
@@ -267,7 +269,9 @@ func TestTUILocalChangesHunksCommitAmendAndStash(t *testing.T) {
 func TestTUIDiffLargeAndStaleRepoLoad(t *testing.T) {
 	w := newTestWorkspace(t)
 	w.cfg.Diff.MaxFileBytes = 16
-	m := newApp(t.Context(), w.cfg, newServices(w.cfg), "alpha")
+	svc := groveapp.NewServices(w.cfg, nil)
+	t.Cleanup(svc.Close)
+	m := newApp(t.Context(), w.cfg, svc, nil, "alpha")
 	drain(t, m, m.Init())
 	chooseRef(t, m, "changes", "Local Changes")
 	keys(t, m, "enter")
@@ -432,14 +436,14 @@ func TestTUICommitPagination(t *testing.T) {
 	w := newTestWorkspace(t)
 	for i := range commitPage {
 		writeFile(t, w.clean, "count.txt", strconv.Itoa(i)+"\n")
-		if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{"count.txt"}); err != nil {
+		if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"count.txt"}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Count " + strconv.Itoa(i)}); err != nil {
+		if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Count " + strconv.Itoa(i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	m := newApp(t.Context(), w.cfg, w.svc, "beta")
+	m := newApp(t.Context(), w.cfg, w.svc, w.bus, "beta")
 	drain(t, m, m.Init())
 	if len(m.stage.commits) != commitPage || !m.stage.more || m.selectedCommit().Subject != "Count 199" {
 		t.Fatalf("initial graph page: %d more=%v HEAD=%q", len(m.stage.commits), m.stage.more, m.selectedCommit().Subject)
@@ -459,10 +463,10 @@ func TestCompactCommitInspectorShowsDiffCode(t *testing.T) {
 		writeFile(t, w.clean, name, "test\n")
 		paths = append(paths, name)
 	}
-	if err := w.svc.diff.StageFiles(t.Context(), w.clean, paths); err != nil {
+	if err := w.svc.Diff.StageFiles(t.Context(), w.clean, paths); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Six file changes"}); err != nil {
+	if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Six file changes"}); err != nil {
 		t.Fatal(err)
 	}
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
@@ -535,6 +539,9 @@ func TestMediumRailTogglesAndFocusRestores(t *testing.T) {
 }
 
 func TestOpenMRURLResolvesLaunchersOnPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake shell launcher requires POSIX sh")
+	}
 	dir := t.TempDir()
 	record := filepath.Join(dir, "launcher.log")
 	t.Setenv("PATH", dir)
@@ -603,7 +610,7 @@ func TestTUILazygitAlignedDefaults(t *testing.T) {
 	keys(t, m, "esc")
 
 	// Refs: R renames local branch, r opens Rebase; Ctrl+R rescans workspaces.
-	if _, err := w.svc.branch.CreateBranch(t.Context(), w.dirty, "side", "HEAD", false); err != nil {
+	if _, err := w.svc.Branch.CreateBranch(t.Context(), w.dirty, "side", "HEAD", false); err != nil {
 		t.Fatal(err)
 	}
 	keys(t, m, "R")
@@ -645,27 +652,26 @@ func runBatchConcurrent(cmd tea.Cmd) []tea.Msg {
 
 func TestTUIParallelLoadRepoAndDecoupledTags(t *testing.T) {
 	w := newTestWorkspace(t)
-	t.Cleanup(w.svc.close)
 
-	if _, err := w.svc.branch.CreateBranch(t.Context(), w.dirty, "topic", "HEAD", false); err != nil {
+	if _, err := w.svc.Branch.CreateBranch(t.Context(), w.dirty, "topic", "HEAD", false); err != nil {
 		t.Fatal(err)
 	}
 	for _, tag := range []string{"v1.0", "v2.0"} {
-		if _, err := w.svc.branch.CreateTag(t.Context(), w.dirty, tag, "HEAD", ""); err != nil {
+		if _, err := w.svc.Branch.CreateTag(t.Context(), w.dirty, tag, "HEAD", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
 	writeFile(t, w.dirty, "stashed.txt", "stash me\n")
-	if _, err := w.svc.stash.Save(t.Context(), w.dirty, stash.SaveOptions{Message: "wip stash", IncludeUntracked: true, Paths: []string{"stashed.txt"}}); err != nil {
+	if _, err := w.svc.Stash.Save(t.Context(), w.dirty, stash.SaveOptions{Message: "wip stash", IncludeUntracked: true, Paths: []string{"stashed.txt"}}); err != nil {
 		t.Fatal(err)
 	}
 
-	m := newApp(t.Context(), w.cfg, w.svc, "alpha")
+	m := newApp(t.Context(), w.cfg, w.svc, w.bus, "alpha")
 	m.toastTimer = nil
 	scan := m.Init()()
 	// Stop before draining loadRepo so we can drive repoCmd and tagsCmd independently.
 	m.Update(scan)
-	m.repoCache.clear()
+	m.repoCache.Clear()
 	m.data = repoData{}
 
 	batch, ok := m.loadRepo()().(tea.BatchMsg)
@@ -713,7 +719,7 @@ func TestTUIParallelLoadRepoAndDecoupledTags(t *testing.T) {
 	}
 
 	// 2. Reverse arrival order: tagsMsg arrives before repoMsg for the same generation.
-	m.repoCache.clear()
+	m.repoCache.Clear()
 	m.data = repoData{}
 	batch2 := m.loadRepo()().(tea.BatchMsg)
 	m.Update(batch2[1]())
@@ -724,7 +730,7 @@ func TestTUIParallelLoadRepoAndDecoupledTags(t *testing.T) {
 	if len(m.data.tags) != 2 {
 		t.Fatalf("repoMsg clobbered earlier tagsMsg: %+v", m.data.tags)
 	}
-	if cached, ok := m.repoCache.get(w.dirty); !ok || len(cached.tags) != 2 || len(cached.branches) < 2 {
+	if cached, ok := m.repoCache.Get(w.dirty, ""); !ok || len(cached.Tags) != 2 || len(cached.Branches) < 2 {
 		t.Fatalf("repoCache missing combined repo+tags data: ok=%v cached=%+v", ok, cached)
 	}
 
@@ -743,41 +749,71 @@ func TestTUIParallelLoadRepoAndDecoupledTags(t *testing.T) {
 }
 
 func TestServicesCloseAndWithConfigRunnerCleanup(t *testing.T) {
-	// Zero-value services close is nil-safe.
-	(services{}).close()
+	// Nil and zero-value Services.Close are nil-safe.
+	(*groveapp.Services)(nil).Close()
+	(&groveapp.Services{}).Close()
 
 	w, m := appFixture(t, "alpha")
-	t.Cleanup(func() { m.svc.close() })
+	t.Cleanup(func() { m.svc.Close() })
 	m.configPath = w.configPath
 
-	oldRunner := m.svc.runner
-	if oldRunner == nil {
-		t.Fatal("newServices did not retain gitexec.Runner")
-	}
-	// Warm the persistent cat-file worker pool on the old runner before replacing config.
-	meta, err := oldRunner.CatFileBatchCheck(t.Context(), w.dirty, []string{"HEAD"})
-	if err != nil || len(meta) != 1 || meta[0].Missing {
-		t.Fatalf("warm cat-file check failed: meta=%+v err=%v", meta, err)
+	oldSvc := m.svc
+	oldBranch := m.svc.Branch
+	oldHL := m.svc.Highlighter
+	if oldBranch == nil || oldHL == nil {
+		t.Fatal("NewServices did not initialize core services")
 	}
 
 	next := m.cfg.Clone()
 	next.ScanConcurrency = max(2, next.ScanConcurrency+1)
 	drain(t, m, m.saveConfig(next, "Updated"))
-	if m.svc.runner == nil || m.svc.runner == oldRunner {
-		t.Fatal("saveConfig did not replace runner with a new instance")
+	if m.svc == nil || m.svc == oldSvc || m.svc.Branch == oldBranch {
+		t.Fatal("saveConfig did not replace services with a new runner on concurrency change")
 	}
-	// Closing oldRunner again is idempotent; the new runner continues serving Git reads.
-	oldRunner.Close()
-	if branches, err := m.svc.branch.ListBranches(t.Context(), w.dirty); err != nil || len(branches) == 0 {
-		t.Fatalf("new runner failed after old runner closed: branches=%+v err=%v", branches, err)
+	if m.svc.Highlighter != oldHL {
+		t.Fatal("saveConfig did not reuse syntax highlighter")
 	}
-	m.svc.close()
-	m.svc.close()
+	if branches, err := m.svc.Branch.ListBranches(t.Context(), w.dirty); err != nil || len(branches) == 0 {
+		t.Fatalf("new services failed after old runner closed: branches=%+v err=%v", branches, err)
+	}
+	fake := &blockingRepoSetter{started: make(chan struct{}), release: make(chan struct{})}
+	m.setWatcher(fake)
+	m.quit()
+	if !fake.closed {
+		t.Fatal("quit() did not close watcher coordinator")
+	}
+	m.svc.Close()
+	m.svc.Close()
+}
+
+type blockingRepoSetter struct {
+	mu      sync.Mutex
+	calls   [][]model.RepoSummary
+	closed  bool
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingRepoSetter) SetRepos(repos []model.RepoSummary) {
+	b.mu.Lock()
+	first := len(b.calls) == 0
+	b.calls = append(b.calls, slices.Clone(repos))
+	b.mu.Unlock()
+	if first {
+		close(b.started)
+		<-b.release
+	}
+}
+
+func (b *blockingRepoSetter) Close() {
+	b.mu.Lock()
+	b.closed = true
+	b.mu.Unlock()
 }
 
 func TestTUIWatcherAsyncAndEchoSuppression(t *testing.T) {
 	w, m := appFixture(t, "")
-	t.Cleanup(func() { m.svc.close() })
+	t.Cleanup(func() { m.svc.Close() })
 
 	// Perform a real TUI write (stage baseline.go) and verify 450ms echo suppression on w.dirty.
 	chooseRef(t, m, "changes", "Local Changes")
@@ -785,9 +821,8 @@ func TestTUIWatcherAsyncAndEchoSuppression(t *testing.T) {
 	selectFile(t, m, "baseline.go", false)
 	keys(t, m, "space")
 
-	until, ok := m.suppressWatcherUntil[w.dirty]
-	if !ok || !time.Now().Before(until) {
-		t.Fatalf("write did not arm watcher echo suppression: ok=%v until=%v", ok, until)
+	if !m.watchCoord.IsSuppressed(w.dirty) {
+		t.Fatal("write did not arm watcher echo suppression")
 	}
 	if _, cmd := m.Update(watcherRepoMsg{path: w.dirty}); cmd != nil {
 		t.Fatal("watcher echo within 450ms window was not suppressed")
@@ -799,47 +834,60 @@ func TestTUIWatcherAsyncAndEchoSuppression(t *testing.T) {
 	}
 	drain(t, m, cleanCmd)
 
-	// Once the suppression window expires, watcher events refresh normally and clear the entry.
-	m.suppressWatcherUntil[w.dirty] = time.Now().Add(-time.Millisecond)
+	// Once the suppression window expires, watcher events refresh normally.
+	m.watchCoord = groveapp.NewWatcherCoordinator(nil, 15*time.Millisecond)
+	m.suppressWatcher(w.dirty)
+	time.Sleep(25 * time.Millisecond)
 	_, dirtyCmd := m.Update(watcherRepoMsg{path: w.dirty})
 	if dirtyCmd == nil {
 		t.Fatal("watcher did not resume after suppression window expired")
 	}
-	if _, stillTracked := m.suppressWatcherUntil[w.dirty]; stillTracked {
-		t.Fatal("expired suppression entry was not cleaned up")
+	if m.watchCoord.IsSuppressed(w.dirty) {
+		t.Fatal("expired suppression entry was not cleared")
 	}
 	drain(t, m, dirtyCmd)
 
-	// Async watchRepos offloads SetRepos into a coalescing tea.Cmd instead of blocking Update.
+	// Async watchRepos offloads SetRepos onto a coalescing background worker instead of blocking Update.
+	fake := &blockingRepoSetter{started: make(chan struct{}), release: make(chan struct{})}
+	m.setWatcher(fake)
+	m.repos = []model.RepoSummary{{Path: w.dirty}}
+	m.watchRepos()
+	<-fake.started
+	m.repos = []model.RepoSummary{{Path: w.dirty}, {Path: "/tmp/intermediate"}}
+	m.watchRepos()
+	m.repos = []model.RepoSummary{{Path: w.dirty}, {Path: w.clean}}
+	m.watchRepos()
+	close(fake.release)
+	m.watchCoord.Flush()
+	fake.mu.Lock()
+	calls := len(fake.calls)
+	var lastPaths []string
+	if calls > 0 {
+		for _, r := range fake.calls[calls-1] {
+			lastPaths = append(lastPaths, r.Path)
+		}
+	}
+	fake.mu.Unlock()
+	if calls != 2 || !slices.Equal(lastPaths, []string{w.dirty, w.clean}) {
+		t.Fatalf("watchRepos coalescing unexpected: calls=%d last=%v", calls, lastPaths)
+	}
+
+	// Real RepoWatcher closes cleanly via WatcherCoordinator.
 	watcher, err := workspace.NewRepoWatcher(50*time.Millisecond, func(string) {})
 	if err != nil {
 		t.Fatalf("NewRepoWatcher: %v", err)
 	}
-	t.Cleanup(watcher.Close)
-	m.watcher = watcher
-
-	cmd1 := m.watchRepos()
-	if cmd1 == nil {
-		t.Fatal("watchRepos did not return an async tea.Cmd")
-	}
-	if cmd2 := m.watchRepos(); cmd2 != nil {
-		t.Fatal("concurrent watchRepos call did not coalesce onto the active dispatch")
-	}
-	if msg := cmd1(); msg != nil {
-		t.Fatalf("watchRepos command returned unexpected msg: %T", msg)
-	}
-	cmd3 := m.watchRepos()
-	if cmd3 == nil {
-		t.Fatal("watchRepos did not schedule a new dispatch after the previous one finished")
-	}
-	cmd3()
+	m.setWatcher(watcher)
+	t.Cleanup(m.watchCoord.Close)
+	m.watchRepos()
+	m.watchCoord.Flush()
 }
 
 func TestTUIRepoCacheHydrationEvictionAndInvalidation(t *testing.T) {
 	w, m := appFixture(t, "")
-	t.Cleanup(func() { m.svc.close() })
+	t.Cleanup(func() { m.svc.Close() })
 
-	if _, err := w.svc.branch.CreateTag(t.Context(), w.dirty, "v1.0", "HEAD", ""); err != nil {
+	if _, err := w.svc.Branch.CreateTag(t.Context(), w.dirty, "v1.0", "HEAD", ""); err != nil {
 		t.Fatal(err)
 	}
 	keys(t, m, "R")
@@ -872,51 +920,51 @@ func TestTUIRepoCacheHydrationEvictionAndInvalidation(t *testing.T) {
 	drain(t, m, refreshCmd)
 
 	// Watcher refresh invalidates cached entry for that repo.
-	if _, ok := m.repoCache.get(w.clean); !ok {
+	if _, ok := m.repoCache.Get(w.clean, ""); !ok {
 		t.Fatal("w.clean should be cached before watcher invalidation")
 	}
 	m.Update(watcherRefreshMsg{path: w.clean, loads: m.watchLoadsID, repo: model.RepoSummary{Path: w.clean, Name: "clean-repo", Group: "beta", Branch: "main"}})
-	if _, ok := m.repoCache.get(w.clean); ok {
+	if _, ok := m.repoCache.Get(w.clean, ""); ok {
 		t.Fatal("watcherRefreshMsg did not invalidate repoCache")
 	}
 
 	// Write action invalidates cached entry for the mutated repo (including linked worktrees).
-	m.repoCache.put(w.dirty+"-wt", w.dirty, repoData{head: "abc", branch: "wt"})
+	storeRepoSnapshot(&m.repoCache, w.dirty+"-wt", w.dirty, repoData{head: "abc", branch: "wt"})
 	m.Update(actionMsg{repoPath: w.dirty, write: true})
-	if _, ok := m.repoCache.get(w.dirty); ok {
+	if _, ok := m.repoCache.Get(w.dirty, ""); ok {
 		t.Fatal("actionMsg did not invalidate main worktree cache entry")
 	}
-	if _, ok := m.repoCache.get(w.dirty + "-wt"); ok {
+	if _, ok := m.repoCache.Get(w.dirty+"-wt", ""); ok {
 		t.Fatal("actionMsg did not invalidate linked worktree cache entry")
 	}
 
 	// Ctrl+R rescan clears entire repoCache.
-	m.repoCache.put(w.dirty, w.dirty, repoData{head: "abc"})
+	storeRepoSnapshot(&m.repoCache, w.dirty, w.dirty, repoData{head: "abc"})
 	_ = special(m, tea.KeyCtrlR)
-	if _, ok := m.repoCache.get(w.dirty); ok {
+	if _, ok := m.repoCache.Get(w.dirty, ""); ok {
 		t.Fatal("Ctrl+R rescan did not clear repoCache")
 	}
 
 	// Bounded 16-entry LRU eviction preserves recently accessed entry and evicts oldest.
-	var cache repoCache
-	for i := range repoCacheCapacity {
+	var cache groveapp.WorktreeCache
+	for i := range groveapp.WorktreeCacheCapacity {
 		key := fmt.Sprintf("/repo/%02d", i)
-		cache.put(key, key, repoData{head: fmt.Sprintf("sha-%02d", i)})
+		storeRepoSnapshot(&cache, key, key, repoData{head: fmt.Sprintf("sha-%02d", i)})
 	}
-	if _, ok := cache.get("/repo/00"); !ok {
+	if _, ok := cache.Get("/repo/00", ""); !ok {
 		t.Fatal("expected /repo/00 in cache")
 	}
-	cache.put("/repo/16", "/repo/16", repoData{head: "sha-16"})
-	if len(cache.entries) != repoCacheCapacity {
-		t.Fatalf("cache size = %d, want %d", len(cache.entries), repoCacheCapacity)
+	storeRepoSnapshot(&cache, "/repo/16", "/repo/16", repoData{head: "sha-16"})
+	if cache.Len() != groveapp.WorktreeCacheCapacity {
+		t.Fatalf("cache size = %d, want %d", cache.Len(), groveapp.WorktreeCacheCapacity)
 	}
-	if _, ok := cache.get("/repo/01"); ok {
+	if _, ok := cache.Get("/repo/01", ""); ok {
 		t.Fatal("oldest LRU entry /repo/01 was not evicted")
 	}
-	if _, ok := cache.get("/repo/00"); !ok {
+	if _, ok := cache.Get("/repo/00", ""); !ok {
 		t.Fatal("recently accessed /repo/00 was unexpectedly evicted")
 	}
-	if _, ok := cache.get("/repo/16"); !ok {
+	if _, ok := cache.Get("/repo/16", ""); !ok {
 		t.Fatal("newly inserted /repo/16 missing")
 	}
 }
@@ -935,8 +983,8 @@ func BenchmarkTUILoadRepo(b *testing.B) {
 	repo := filepath.Join(root, "bench", "repo")
 	cfg := config.Default()
 	cfg.Roots = []string{root}
-	svc := newServices(cfg)
-	b.Cleanup(svc.close)
+	svc := groveapp.NewServices(cfg, nil)
+	b.Cleanup(svc.Close)
 
 	for _, dir := range []string{".git/objects", ".git/refs/heads"} {
 		if err := os.MkdirAll(filepath.Join(repo, dir), 0o755); err != nil {
@@ -958,10 +1006,10 @@ func BenchmarkTUILoadRepo(b *testing.B) {
 	var head string
 	for i := range 10 {
 		writeBenchFile("file.go", fmt.Sprintf("package bench\n\nconst Version = %d\n", i))
-		if err := svc.diff.StageFiles(b.Context(), repo, []string{"file.go"}); err != nil {
+		if err := svc.Diff.StageFiles(b.Context(), repo, []string{"file.go"}); err != nil {
 			b.Fatal(err)
 		}
-		head, err = svc.diff.Commit(b.Context(), repo, diff.CommitOptions{Message: fmt.Sprintf("Commit %d", i)})
+		head, err = svc.Diff.Commit(b.Context(), repo, diff.CommitOptions{Message: fmt.Sprintf("Commit %d", i)})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -975,14 +1023,16 @@ func BenchmarkTUILoadRepo(b *testing.B) {
 	for i := range 100 {
 		fmt.Fprintf(&refs, "create refs/tags/v0.%d.0 %s\n", i, head)
 	}
-	if _, err := svc.runner.RunWithStdin(b.Context(), repo, []byte(refs.String()), "update-ref", "--stdin"); err != nil {
+	seedRunner := gitexec.NewRunner(1)
+	b.Cleanup(seedRunner.Close)
+	if _, err := seedRunner.RunWithStdin(b.Context(), repo, []byte(refs.String()), "update-ref", "--stdin"); err != nil {
 		b.Fatal(err)
 	}
 
 	for i := range 2 {
 		name := fmt.Sprintf("stash-%d.txt", i)
 		writeBenchFile(name, fmt.Sprintf("stash payload %d\n", i))
-		if _, err := svc.stash.Save(b.Context(), repo, stash.SaveOptions{
+		if _, err := svc.Stash.Save(b.Context(), repo, stash.SaveOptions{
 			Message:          fmt.Sprintf("bench stash %d", i),
 			IncludeUntracked: true,
 			Paths:            []string{name},
@@ -994,15 +1044,15 @@ func BenchmarkTUILoadRepo(b *testing.B) {
 	writeBenchFile("file.go", "package bench\n\nconst Version = 999\n")
 	writeBenchFile("staged.go", "package bench\n\nvar Staged = true\n")
 	writeBenchFile("untracked.go", "package bench\n\nvar Untracked = true\n")
-	if err := svc.diff.StageFiles(b.Context(), repo, []string{"staged.go"}); err != nil {
+	if err := svc.Diff.StageFiles(b.Context(), repo, []string{"staged.go"}); err != nil {
 		b.Fatal(err)
 	}
 
-	repos, err := svc.workspace.ScanAll(b.Context())
+	repos, err := svc.Workspace.ScanAll(b.Context())
 	if err != nil || len(repos) != 1 {
 		b.Fatalf("ScanAll: repos=%d err=%v", len(repos), err)
 	}
-	m := newApp(b.Context(), cfg, svc, "")
+	m := newApp(b.Context(), cfg, svc, nil, "")
 	m.toastTimer = nil
 	m.repos = repos
 	m.rebuildRows()
@@ -1011,7 +1061,7 @@ func BenchmarkTUILoadRepo(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		m.repoCache.clear()
+		m.repoCache.Clear()
 		m.data = repoData{}
 		for _, msg := range runBatchConcurrent(m.loadRepo()) {
 			m.Update(msg)
@@ -1026,6 +1076,7 @@ func BenchmarkTUILoadRepo(b *testing.B) {
 func TestTUIDeleteBranchWithRemote(t *testing.T) {
 	w := newTestWorkspace(t)
 	runner := gitexec.NewRunner(1)
+	t.Cleanup(runner.Close)
 	run := func(dir string, args ...string) string {
 		t.Helper()
 		out, err := runner.Run(t.Context(), dir, args...)
@@ -1042,7 +1093,7 @@ func TestTUIDeleteBranchWithRemote(t *testing.T) {
 	run(w.clean, "push", "-u", "origin", "feat/tui-remote")
 	run(w.clean, "switch", "main")
 
-	m := newApp(t.Context(), w.cfg, w.svc, "beta")
+	m := newApp(t.Context(), w.cfg, w.svc, w.bus, "beta")
 	drain(t, m, m.Init())
 	chooseRef(t, m, "branch", "feat/tui-remote")
 	keys(t, m, "d")

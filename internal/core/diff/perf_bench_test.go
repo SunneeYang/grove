@@ -624,6 +624,86 @@ func TestImagePublishPreviewBeforeComparePixels(t *testing.T) {
 	}
 }
 
+func TestSkipPixelDiffAndComputePixelDiff(t *testing.T) {
+	repo, git, svc := testRepo(t, nil)
+	makePNG := func(w, h int, fill color.NRGBA, markDelta bool) []byte {
+		img := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := range h {
+			for x := range w {
+				c := fill
+				if markDelta && x < 4 && y < 4 {
+					c.R ^= 0xff
+				}
+				img.SetNRGBA(x, y, c)
+			}
+		}
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	oldPNG := makePNG(16, 16, color.NRGBA{R: 30, G: 60, B: 90, A: 255}, false)
+	newPNG := makePNG(16, 16, color.NRGBA{R: 30, G: 60, B: 90, A: 255}, true)
+	writeFile(t, repo, "icon.png", string(oldPNG))
+	git("add", "icon.png")
+	git("commit", "-m", "base icon")
+	writeFile(t, repo, "icon.png", string(newPNG))
+
+	previewCalls := 0
+	skipped, err := svc.GetFileDiff(t.Context(), repo, "icon.png", DiffOptions{
+		SkipPixelDiff: true,
+		PublishPreview: func(model.FileDiff) {
+			previewCalls++
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if previewCalls != 0 {
+		t.Fatalf("SkipPixelDiff unexpectedly triggered PublishPreview %d times", previewCalls)
+	}
+	if skipped.Kind != model.DiffKindImage || skipped.Image == nil || skipped.Image.Old == nil || skipped.Image.New == nil {
+		t.Fatalf("SkipPixelDiff missing image sides: %+v", skipped)
+	}
+	if len(skipped.Image.DiffPNG) != 0 || skipped.Image.TotalPixels != 0 || skipped.Image.ChangedPixels != 0 {
+		t.Fatalf("SkipPixelDiff unexpectedly computed pixel diff: %+v", skipped.Image)
+	}
+
+	ComputePixelDiff(t.Context(), skipped.Image)
+	if skipped.Image.TotalPixels != 256 || skipped.Image.ChangedPixels != 16 || len(skipped.Image.DiffPNG) == 0 {
+		t.Fatalf("ComputePixelDiff unexpected result: total=%d changed=%d png=%d",
+			skipped.Image.TotalPixels, skipped.Image.ChangedPixels, len(skipped.Image.DiffPNG))
+	}
+
+	// Guard cases: nil, TooLarge, and Error are safe no-ops.
+	ComputePixelDiff(t.Context(), nil)
+	tooLarge := &model.ImageDiff{Old: skipped.Image.Old, New: skipped.Image.New, TooLarge: true}
+	ComputePixelDiff(t.Context(), tooLarge)
+	if len(tooLarge.DiffPNG) != 0 {
+		t.Fatal("ComputePixelDiff ran on TooLarge image")
+	}
+	errored := &model.ImageDiff{Old: skipped.Image.Old, New: skipped.Image.New, Error: "boom"}
+	ComputePixelDiff(t.Context(), errored)
+	if len(errored.DiffPNG) != 0 {
+		t.Fatal("ComputePixelDiff ran on errored image")
+	}
+
+	// Identical opaque RGBA fast path (reuses *image.RGBA buffer in-place).
+	sameOpaque := model.ImageDiff{Old: imageSide(oldPNG, int64(len(oldPNG)), "a.png"), New: imageSide(oldPNG, int64(len(oldPNG)), "b.png")}
+	ComputePixelDiff(t.Context(), &sameOpaque)
+	if sameOpaque.TotalPixels != 256 || sameOpaque.ChangedPixels != 0 || len(sameOpaque.DiffPNG) == 0 {
+		t.Fatalf("identical opaque RGBA diff failed: %+v", sameOpaque)
+	}
+	decoded, err := png.Decode(bytes.NewReader(sameOpaque.DiffPNG))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := color.NRGBAModel.Convert(decoded.At(0, 0)); got != (color.NRGBA{R: 30, G: 60, B: 90, A: dimmedOpaqueAlpha}) {
+		t.Fatalf("identical opaque dimmed pixel = %+v", got)
+	}
+}
+
 func TestCSVPublishPreviewBeforeRawTextDiff(t *testing.T) {
 	repo, git, svc := testRepo(t, nil)
 	oldCSV := "id,name,val\n1,alpha,10\n2,beta,20\n"

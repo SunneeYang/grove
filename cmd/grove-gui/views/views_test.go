@@ -2751,7 +2751,7 @@ func TestV4AsymmetricFontBounds(t *testing.T) {
 							hashPill(p, "parent1", "Copy parent", p.TextMuted, s.Transparent, p.Accent, func() {})
 						})
 						ui.Column().Label("File row").Children(func() {
-							fileChangeRow(func() theme.Palette { return p }, func() *ViewModel { return &ViewModel{} }, fileTreeEntry{label: "code.go", file: model.FileChange{Path: "code.go", Status: "M"}}, func() float32 { return 240 }, Actions{})
+							fileChangeRow(func() theme.Palette { return p }, func() *ViewModel { return &ViewModel{} }, fileTreeEntry{Label: "code.go", File: model.FileChange{Path: "code.go", Status: "M"}}, func() float32 { return 240 }, Actions{})
 						})
 						ui.Column().Label("Hunk row").Children(func() {
 							diffHunkHeaderRow(p, vm, vm.CurrentDiff.Hunks[0], Actions{
@@ -4043,7 +4043,7 @@ func TestSelectedFileActionsKeepSemanticGlyphsAndPointerStates(t *testing.T) {
 						if staged {
 							path = "staged.go"
 						}
-						entry := fileTreeEntry{label: path, editable: true, file: model.FileChange{Path: path, Status: "M", Staged: staged}}
+						entry := fileTreeEntry{Label: path, Editable: true, File: model.FileChange{Path: path, Status: "M", Staged: staged}}
 						fileChangeRow(func() theme.Palette { return p }, func() *ViewModel {
 							return &ViewModel{FileTreeMode: true, SelectedFilePath: path, SelectedFileStaged: staged}
 						}, entry, func() float32 { return 280 }, Actions{

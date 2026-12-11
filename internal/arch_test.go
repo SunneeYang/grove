@@ -12,18 +12,29 @@ import (
 	"testing"
 )
 
+var uiPackages = []string{
+	"github.com/egoist/mygo",
+	"github.com/charmbracelet/bubbletea",
+	"github.com/charmbracelet/lipgloss",
+}
+
 func TestCoreDoesNotImportUI(t *testing.T) {
-	uiPackages := []string{
-		"github.com/egoist/mygo",
-		"github.com/charmbracelet/bubbletea",
-		"github.com/charmbracelet/lipgloss",
-	}
-	checkGoFiles(t, "core", parser.ImportsOnly, func(fset *token.FileSet, file *ast.File) {
+	checkForbiddenImports(t, "core", uiPackages)
+}
+
+func TestAppDoesNotImportUI(t *testing.T) {
+	forbidden := append(append([]string(nil), uiPackages...), "grove/cmd")
+	checkForbiddenImports(t, "app", forbidden)
+}
+
+func checkForbiddenImports(t *testing.T, root string, forbidden []string) {
+	t.Helper()
+	checkGoFiles(t, root, parser.ImportsOnly, func(fset *token.FileSet, file *ast.File) {
 		for _, spec := range file.Imports {
 			path, _ := strconv.Unquote(spec.Path.Value)
-			for _, pkg := range uiPackages {
+			for _, pkg := range forbidden {
 				if path == pkg || strings.HasPrefix(path, pkg+"/") {
-					t.Errorf("%s: core imports UI package %q", fset.Position(spec.Pos()), path)
+					t.Errorf("%s: %s imports forbidden package %q", fset.Position(spec.Pos()), root, path)
 				}
 			}
 		}
@@ -31,7 +42,7 @@ func TestCoreDoesNotImportUI(t *testing.T) {
 }
 
 func TestCommandsUseCoreForGit(t *testing.T) {
-	for _, root := range []string{"../cmd/grove", "../cmd/grove-gui"} {
+	for _, root := range []string{"../cmd/grove", "../cmd/grove-gui", "app"} {
 		checkGoFiles(t, root, 0, func(fset *token.FileSet, file *ast.File) {
 			for _, spec := range file.Imports {
 				path, _ := strconv.Unquote(spec.Path.Value)

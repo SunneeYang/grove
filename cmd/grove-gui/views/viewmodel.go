@@ -5,18 +5,21 @@ import (
 	"slices"
 	"time"
 
+	"grove/internal/app"
 	"grove/internal/config"
+	"grove/internal/core/auth"
+	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
 )
 
-type FilterMode uint8
+type FilterMode = app.WorkspaceFilter
 
 const (
-	FilterAll FilterMode = iota
-	FilterDirty
-	FilterMultiWT
-	FilterHealth
+	FilterAll     = app.FilterAll
+	FilterDirty   = app.FilterDirty
+	FilterMultiWT = app.FilterWorktree
+	FilterHealth  = app.FilterHealth
 )
 
 type MiddleTab uint8
@@ -34,6 +37,7 @@ const (
 	SettingsToolsDiff
 	SettingsHealth
 	SettingsShortcuts
+	SettingsGitAuth
 )
 
 type CommitInspectorTab uint8
@@ -105,6 +109,35 @@ type ActionInput struct {
 	DeleteRemote        bool
 	ResetMode           model.ResetMode
 	FlowConfig          model.GitFlowConfig
+}
+
+// AskPassPrompt describes an in-flight interactive Git/SSH credential prompt.
+// User responses are sent directly via SubmitAskPass and never stored here.
+type AskPassPrompt struct {
+	ID       uint64
+	Prompt   string
+	Kind     gitexec.AskPassKind
+	IsSecret bool
+}
+
+// AuthSettingsState holds non-secret Git toolchain, identity, keychain, and SSH status.
+type AuthSettingsState struct {
+	Loaded         bool
+	Loading        bool
+	Busy           bool
+	Error          string
+	Toolchain      gitexec.ToolchainInfo
+	GlobalIdentity auth.GitIdentity
+	IdentityStatus string
+	IdentityOK     bool
+	CredHelper     auth.CredentialHelperInfo
+	CredCheck      *auth.CredentialCheckResult
+	CredStatus     string
+	CredStatusOK   bool
+	SSHKeys        []auth.SSHKeyInfo
+	SSHTestResult  *auth.SSHTestResult
+	SSHStatus      string
+	SSHStatusOK    bool
 }
 
 // ViewModel is an immutable snapshot for one render. Selection paths are
@@ -238,15 +271,17 @@ type ViewModel struct {
 
 	DiscardConfirmPaths []string
 	DiscardConfirmLabel string
+	AskPassPrompt       *AskPassPrompt
+	AuthSettings        AuthSettingsState
 	Toast               *ToastMessage
 }
 
-type LFSPresence uint8
+type LFSPresence = app.LFSPresence
 
 const (
-	LFSLocalUnknown LFSPresence = iota
-	LFSLocalPointer
-	LFSLocalDownloaded
+	LFSLocalUnknown    = app.LFSLocalUnknown
+	LFSLocalPointer    = app.LFSLocalPointer
+	LFSLocalDownloaded = app.LFSLocalDownloaded
 )
 
 func (vm *ViewModel) IsLFSPatternTracked(pattern string) bool {
@@ -411,4 +446,15 @@ type Actions struct {
 
 	DismissToast    func()
 	CancelOperation func()
+
+	SubmitAskPass       func(id uint64, value string)
+	CancelAskPass       func(id uint64)
+	RefreshAuthSettings func()
+	SetGlobalIdentity   func(name, email string)
+	EnsureCredHelper    func()
+	CheckHTTPSCred      func(host string)
+	SaveHTTPSCred       func(host, username, secret string)
+	DeleteHTTPSCred     func(host, username string)
+	GenerateSSHKey      func(name, comment, passphrase string)
+	TestSSHConnection   func(host string)
 }

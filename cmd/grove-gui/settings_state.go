@@ -9,36 +9,11 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"grove/cmd/grove-gui/views"
+	"grove/internal/app"
 	"grove/internal/config"
-	"grove/internal/core/branch"
-	"grove/internal/core/diff"
-	"grove/internal/core/gitexec"
-	"grove/internal/core/gitflow"
-	"grove/internal/core/health"
-	"grove/internal/core/highlight"
-	"grove/internal/core/history"
-	"grove/internal/core/lfs"
 	"grove/internal/core/model"
-	"grove/internal/core/stash"
 	"grove/internal/core/workspace"
-	"grove/internal/core/worktree"
 )
-
-// The core services retain their config or copy its limits at construction.
-// Publish new instances so in-flight operations can finish on immutable config.
-type settingsServices struct {
-	workspace, external *workspace.Service
-	worktree            *worktree.Service
-	diff                *diff.Service
-	history             *history.Service
-	health              *health.Service
-	stash               *stash.Service
-	branch              *branch.Service
-	gitFlow             *gitflow.Service
-	lfs                 *lfs.Service
-	highlighter         *highlight.Highlighter
-	scanConcurrency     int
-}
 
 type settingsSave struct {
 	config           config.Config
@@ -72,11 +47,14 @@ func (c *Controller) discoverInstalledAppsLocked() {
 
 func (c *Controller) OpenSettings(tab views.SettingsTab) {
 	c.update(func() bool {
-		if c.vm.OnboardingOpen || tab > views.SettingsShortcuts || c.vm.SettingsOpen && c.vm.SettingsTab == tab {
+		if c.vm.OnboardingOpen || tab > views.SettingsGitAuth || c.vm.SettingsOpen && c.vm.SettingsTab == tab {
 			return false
 		}
 		if !c.vm.SettingsOpen {
 			c.discoverInstalledAppsLocked()
+			c.loadAuthSettingsLocked()
+		} else if tab == views.SettingsGitAuth {
+			c.loadAuthSettingsLocked()
 		}
 		c.vm.SettingsOpen, c.vm.SettingsTab = true, tab
 		return true
@@ -95,10 +73,13 @@ func (c *Controller) CloseSettings() {
 
 func (c *Controller) SetSettingsTab(tab views.SettingsTab) {
 	c.update(func() bool {
-		if tab > views.SettingsShortcuts || c.vm.SettingsTab == tab {
+		if tab > views.SettingsGitAuth || c.vm.SettingsTab == tab {
 			return false
 		}
 		c.vm.SettingsTab = tab
+		if tab == views.SettingsGitAuth {
+			c.loadAuthSettingsLocked()
+		}
 		return true
 	})
 }
@@ -412,7 +393,7 @@ func (c *Controller) reorderGroup(source, target string) {
 			workspace.SortRepos(sorted, order)
 			c.syncReposLocked(sorted)
 			c.queueConfigSaveLocked()
-			ws, newOrder, changed = c.services.Load().workspace, order, true
+			ws, newOrder, changed = c.services.Load().Workspace, order, true
 		}
 	}
 	c.mu.Unlock()
@@ -521,6 +502,9 @@ func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, resca
 		if tab != views.SettingsWorkspace {
 			next.Groups.Order = c.vm.Config.Groups.Order
 		}
+		if tab != views.SettingsGitAuth {
+			next.Git = c.vm.Config.Git
+		}
 		if validationErr = next.Validate(); validationErr != nil {
 			return false
 		}
@@ -565,22 +549,32 @@ func (c *Controller) saveSettings() {
 			if draft.tab != views.SettingsWorkspace || !slices.Equal(draft.groupOrderBefore, current.Groups.Order) {
 				saved.Groups.Order = current.Groups.Order
 			}
+			if draft.tab != views.SettingsGitAuth {
+				saved.Git = current.Git
+			}
 		}
+		if c.configSaver == nil {
+			c.configSaver = app.NewConfigSaver()
+		}
+		saveRev := c.configSaver.NextRevision()
 		c.mu.Unlock()
 
 		live := saved.Clone()
 		err := live.Normalize()
-		if err == nil && c.cfgPath != "" {
-			err = config.Save(c.cfgPath, &saved)
+		if err == nil {
+			err = c.configSaver.Save(saveRev, c.cfgPath, &saved)
 		}
 		var (
-			services *settingsServices
-			repos    []model.RepoSummary
+			services    *app.Services
+			oldServices *app.Services
+			unusedNext  *app.Services
+			keptCurrent *app.Services
+			repos       []model.RepoSummary
 		)
 		if draft != nil && err == nil {
-			services = c.rebuildSettingsServices(current, &live)
-			services.workspace.SetGroupOrder(live.Groups.Order)
-			repos = services.workspace.GetCached()
+			services, _ = app.RebuildServices(c.services.Load(), current, &live, c.bus)
+			services.Workspace.SetGroupOrder(live.Groups.Order)
+			repos = services.Workspace.GetCached()
 		}
 
 		var (
@@ -604,14 +598,15 @@ func (c *Controller) saveSettings() {
 				if !slices.Equal(current.Groups.Order, c.vm.Config.Groups.Order) {
 					live.Groups.Order = c.vm.Config.Groups.Order
 					workspace.SortRepos(repos, live.Groups.Order)
-					syncWS, syncGroupOrder = services.workspace, slices.Clone(live.Groups.Order)
+					syncWS, syncGroupOrder = services.Workspace, slices.Clone(live.Groups.Order)
 				}
 				if active {
 					if draft.onboarding {
 						c.vm.OnboardingOpen = false
 					}
-					c.applySettingsLocked(current, &live, services, repos, draft.rescan)
+					oldServices = c.applySettingsLocked(current, &live, services, repos, draft.rescan)
 				} else {
+					unusedNext, keptCurrent = services, c.services.Load()
 					c.publishConfigLocked(&live)
 				}
 			}
@@ -621,6 +616,12 @@ func (c *Controller) saveSettings() {
 			changed = true
 		}
 		c.mu.Unlock()
+		if oldServices != nil {
+			oldServices.CloseReplaced(services)
+		}
+		if unusedNext != nil {
+			unusedNext.CloseReplaced(keptCurrent)
+		}
 		if syncWS != nil {
 			syncWS.SetGroupOrder(syncGroupOrder)
 		}
@@ -633,96 +634,15 @@ func (c *Controller) saveSettings() {
 	}
 }
 
-func workspaceConfigChanged(before, next *config.Config) bool {
-	return before.MaxScanDepth != next.MaxScanDepth || before.ScanConcurrency != next.ScanConcurrency ||
-		before.FetchConcurrency != next.FetchConcurrency || !slices.Equal(before.Roots, next.Roots) ||
-		!slices.Equal(before.SkipDirs, next.SkipDirs) ||
-		!slices.Equal(before.Groups.HiddenRepos, next.Groups.HiddenRepos)
-}
-
-func healthConfigChanged(before, next *config.Config) bool {
-	return before.Health.WarnGitMB != next.Health.WarnGitMB ||
-		before.Health.WarnLFSmb != next.Health.WarnLFSmb ||
-		before.Health.FSMonitorMinFiles != next.Health.FSMonitorMinFiles ||
-		!slices.Equal(before.Health.CleanableRefPrefixes, next.Health.CleanableRefPrefixes) ||
-		!slices.Equal(before.Health.ProtectedRefPrefixes, next.Health.ProtectedRefPrefixes)
-}
-
-func externalConfigChanged(before, next *config.Config) bool {
-	return before.External.Editor != next.External.Editor ||
-		before.External.GitGUI != next.External.GitGUI ||
-		before.External.Terminal != next.External.Terminal ||
-		!slices.Equal(before.External.ExtraEditors, next.External.ExtraEditors)
-}
-
-func (c *Controller) rebuildSettingsServices(before, next *config.Config) *settingsServices {
-	old := c.services.Load()
-	concurrencyChanged := before.ScanConcurrency != next.ScanConcurrency || before.FetchConcurrency != next.FetchConcurrency
-	wsChanged := workspaceConfigChanged(before, next)
-	diffChanged := before.Diff != next.Diff
-	healthChanged := healthConfigChanged(before, next)
-	extChanged := externalConfigChanged(before, next)
-	wtChanged := before.WorktreeTemplate != next.WorktreeTemplate || concurrencyChanged
-
-	var runner *gitexec.Runner
-	getRunner := func() *gitexec.Runner {
-		if runner == nil {
-			runner = gitexec.NewRunner(max(next.ScanConcurrency, next.FetchConcurrency))
-		}
-		return runner
-	}
-
-	hl := old.highlighter
-	wt := old.worktree
-	if wtChanged {
-		wt = worktree.NewService(getRunner(), next)
-	}
-	ws := old.workspace
-	if wsChanged {
-		ws = workspace.NewService(getRunner(), next, c.bus, wt)
-	}
-	ext := old.external
-	if extChanged || wsChanged || wtChanged {
-		ext = workspace.NewService(getRunner(), next, c.bus, wt)
-	}
-	diffs, hist, stashes := old.diff, old.history, old.stash
-	if diffChanged || concurrencyChanged {
-		if hl == nil {
-			hl = highlight.NewDefault()
-		}
-		r := getRunner()
-		diffs = diff.NewService(r, next, hl)
-		hist = history.NewService(r, next, hl)
-		stashes = stash.NewService(r, next, hl)
-	}
-	healthSvc := old.health
-	if healthChanged || concurrencyChanged {
-		healthSvc = health.NewService(getRunner(), next, c.bus)
-	}
-	branchSvc, flowSvc, lfsSvc := old.branch, old.gitFlow, old.lfs
-	if concurrencyChanged {
-		r := getRunner()
-		branchSvc = branch.NewService(r, c.bus)
-		flowSvc = gitflow.NewService(r, c.bus)
-		lfsSvc = lfs.NewService(r, c.bus)
-	}
-	return &settingsServices{
-		workspace: ws, external: ext, worktree: wt,
-		diff: diffs, history: hist,
-		health: healthSvc, stash: stashes,
-		branch: branchSvc, gitFlow: flowSvc, lfs: lfsSvc,
-		highlighter:     hl,
-		scanConcurrency: next.ScanConcurrency,
-	}
-}
-
-func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *settingsServices, repos []model.RepoSummary, rescan bool) {
-	wsChanged := c.services.Swap(services).workspace != services.workspace
+func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *app.Services, repos []model.RepoSummary, rescan bool) *app.Services {
+	old := c.services.Swap(services)
+	wsChanged := old.Workspace != services.Workspace
 	if wsChanged {
 		c.keepRepoCache = true
 	}
-	diffChanged := before == nil || before.Diff != cfg.Diff
-	healthChanged := before == nil || healthConfigChanged(before, cfg)
+	diffChanged := app.DiffConfigChanged(before, cfg)
+	healthChanged := app.HealthConfigChanged(before, cfg)
+	gitChanged := app.GitConfigChanged(before, cfg)
 	if rescan || wsChanged {
 		c.invalidateWorktreeCacheLocked("")
 	}
@@ -732,6 +652,9 @@ func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *s
 	c.publishConfigLocked(cfg)
 	c.vm.SettingsSaved++
 	c.vm.SettingsError = ""
+	if gitChanged {
+		c.loadAuthSettingsLocked()
+	}
 	if rescan || wsChanged || healthChanged {
 		clear(c.healthStatus)
 	}
@@ -748,4 +671,5 @@ func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *s
 		}
 		c.toastLocked(views.ToastSuccess, "Settings saved")
 	}
+	return old
 }

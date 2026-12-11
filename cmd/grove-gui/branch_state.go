@@ -3,44 +3,18 @@ package main
 import (
 	"context"
 	"errors"
-	"math"
 	"slices"
 	"strings"
-	"sync"
 
 	"grove/cmd/grove-gui/views"
+	"grove/internal/app"
 	"grove/internal/core/branch"
-	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
-
-	"golang.org/x/sync/errgroup"
 )
 
 func (c *Controller) scanRepoOperations(repos []model.RepoSummary) map[string]model.RepoOperationKind {
-	kinds := make([]model.RepoOperationKind, len(repos))
 	services := c.services.Load()
-	var readers errgroup.Group
-	readers.SetLimit(max(1, services.scanConcurrency))
-	for i, repo := range repos {
-		if repo.Path == "" || c.ctx.Err() != nil {
-			continue
-		}
-		readers.Go(func() error {
-			state, err := services.branch.InProgressOperation(c.ctx, repo.Path)
-			if err == nil && state.InProgress {
-				kinds[i] = state.Kind
-			}
-			return nil
-		})
-	}
-	_ = readers.Wait()
-	operations := make(map[string]model.RepoOperationKind)
-	for i, kind := range kinds {
-		if kind != model.OpNone {
-			operations[repos[i].Path] = kind
-		}
-	}
-	return operations
+	return app.ScanRepoOperations(c.ctx, services.Branch, repos, services.ScanConcurrency)
 }
 
 func (c *Controller) loadBranchStateLocked() {
@@ -50,43 +24,23 @@ func (c *Controller) loadBranchStateLocked() {
 	if target == "" {
 		return
 	}
-	type branchState struct {
-		branches  []model.BranchInfo
-		stashes   []model.StashItem
-		stashErr  error
-		operation model.RepoOperationState
-		progress  branch.RebaseProgress
-	}
 	services := c.services.Load()
-	loadLocked(c, &c.branchStateRequest, func(ctx context.Context) (branchState, error) {
-		var state branchState
-		var operationErr, branchErr error
-		var reads sync.WaitGroup
-		reads.Go(func() {
-			state.operation, state.progress, operationErr = services.branch.OperationStateWithProgress(ctx, target)
-		})
-		reads.Go(func() {
-			state.branches, branchErr = services.branch.ListBranches(ctx, target)
-		})
-		reads.Go(func() {
-			state.stashes, state.stashErr = services.stash.List(ctx, target)
-		})
-		reads.Wait()
-		return state, errors.Join(operationErr, branchErr, state.stashErr)
-	}, func(state branchState, err error) {
+	loadLocked(c, &c.branchStateRequest, func(ctx context.Context) (app.BranchStateSnapshot, error) {
+		return app.LoadBranchState(ctx, services.Branch, services.Stash, target)
+	}, func(state app.BranchStateSnapshot, err error) {
 		prevConflicts := c.vm.OperationState.ConflictFiles
 		c.vm.BranchesLoading = false
-		c.vm.Branches, c.vm.OperationState = state.branches, state.operation
+		c.vm.Branches, c.vm.OperationState = state.Branches, state.Operation
 		c.vm.RefsRevision++
-		if !slices.Equal(prevConflicts, state.operation.ConflictFiles) {
+		if !slices.Equal(prevConflicts, state.Operation.ConflictFiles) {
 			c.updateStagedChangeCountLocked()
 			c.vm.ChangesRevision++
 		}
 		c.highlightCurrentBranchLocked()
-		if state.stashErr == nil {
-			c.vm.Stashes = state.stashes
+		if state.StashErr == nil {
+			c.vm.Stashes = state.Stashes
 			if selected := c.vm.SelectedStash; selected != nil {
-				if item, ok := matchingStash(state.stashes, *selected); ok {
+				if item, ok := matchingStash(state.Stashes, *selected); ok {
 					c.vm.SelectedStash = &item
 					c.loadStashFilesLocked()
 				} else {
@@ -94,14 +48,14 @@ func (c *Controller) loadBranchStateLocked() {
 				}
 			}
 		}
-		c.vm.RebaseStep, c.vm.RebaseTotal = state.progress.Step, state.progress.Total
+		c.vm.RebaseStep, c.vm.RebaseTotal = state.Progress.Step, state.Progress.Total
 		if err == nil {
 			entry := c.cacheTargetLocked()
-			entry.branches, entry.stashes, entry.operation = state.branches, state.stashes, state.operation
-			entry.step, entry.total = state.progress.Step, state.progress.Total
+			entry.Branches, entry.Stashes, entry.Operation = state.Branches, state.Stashes, state.Operation
+			entry.RebaseStep, entry.RebaseTotal = state.Progress.Step, state.Progress.Total
 		}
-		if state.operation.InProgress {
-			c.setRepoOperationLocked(target, state.operation.Kind)
+		if state.Operation.InProgress {
+			c.setRepoOperationLocked(target, state.Operation.Kind)
 		} else {
 			c.setRepoOperationLocked(target, model.OpNone)
 		}
@@ -118,13 +72,13 @@ func (c *Controller) loadTagsLocked() {
 	}
 	branchSvc := c.branchService()
 	loadLocked(c, &c.tagsRequest, func(ctx context.Context) ([]model.TagInfo, error) {
-		return branchSvc.ListTags(gitexec.WithBackground(ctx), target, math.MaxInt32)
+		return app.LoadRepoTags(ctx, branchSvc, target)
 	}, func(tags []model.TagInfo, err error) {
 		c.vm.TagsLoading = false
 		if err == nil {
 			c.vm.Tags = tags
 			c.vm.RefsRevision++
-			c.cacheTargetLocked().tags = tags
+			c.worktreeCache.PutTags(target, tags)
 		}
 		c.showErrorLocked(err)
 	})
@@ -169,7 +123,7 @@ func (c *Controller) fetchRepo(path string) {
 		repo := c.vm.SelectedRepoPath
 		c.vm.SyncRunning = true
 		c.writeLocked(repo, "Fetching…", func(ctx context.Context) error {
-			return c.services.Load().workspace.Fetch(ctx, repo)
+			return c.services.Load().Workspace.Fetch(ctx, repo)
 		}, func(err error) {
 			c.vm.SyncRunning = false
 			if err == nil {

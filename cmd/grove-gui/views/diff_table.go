@@ -3,13 +3,16 @@ package views
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/core/model"
 )
 
@@ -82,18 +85,9 @@ func tableChip(p theme.Palette, label string, active func() bool, click func()) 
 	}))
 }
 
-var tableFormats = []struct{ value, title string }{
-	{"auto", "Auto"}, {"mova", "Mova 4-row"}, {"vertical", "Vertical"}, {"standard", "Standard"}, {"headerless", "Headerless"},
-}
+var tableFormats = app.TableFormats
 
-func tableFormatTitle(value string) string {
-	for _, format := range tableFormats {
-		if value == format.value {
-			return format.title
-		}
-	}
-	return "Auto"
-}
+func tableFormatTitle(value string) string { return app.TableFormatTitle(value) }
 
 type tableCellRef struct {
 	valid     bool
@@ -177,9 +171,9 @@ func tableDiffOptions(p theme.Palette, sheet *model.TableSheetDiff, vm ViewModel
 	style := s.Of(s.Height(max(20, p.SearchHeight-4)), s.FontSize(p.FontCaption), s.NoShrink(true))
 	ui.PopoverMenuButton("Format: "+tableFormatTitle(format), func(m *ui.Menu) {
 		for _, item := range tableFormats {
-			m.Item(item.title).Radio(item.value == format).OnClick(func() {
-				if item.value != format {
-					act.SetTableDiffOptions(item.value, nil, vm.TableAlignByRow)
+			m.Item(item.Title).Radio(item.Value == format).OnClick(func() {
+				if item.Value != format {
+					act.SetTableDiffOptions(item.Value, nil, vm.TableAlignByRow)
 				}
 			})
 		}
@@ -216,37 +210,26 @@ type tableDisplayRow struct {
 	data       *model.TableRow
 }
 
-func tableDataRowKey(row *model.TableRow) int {
-	if row.NewRow > 0 {
-		return row.NewRow
-	}
-	return -row.OldRow
-}
+func tableDataRowKey(row *model.TableRow) int { return app.TableDataRowKey(row) }
 
-func columnHeaderRows(col model.TableColumn) []string {
-	if len(col.HeaderRows) > 0 {
-		return col.HeaderRows
-	}
-	if col.ColumnDesc != "" {
-		return append([]string{col.Name}, strings.Split(col.ColumnDesc, "\n")...)
-	}
-	return []string{col.Name}
-}
+func columnHeaderRows(col model.TableColumn) []string { return app.ColumnHeaderRows(col) }
 
 func columnOldHeaderRow(col model.TableColumn, r int) (string, bool) {
-	if len(col.OldHeaderRows) == 0 {
-		return "", false
-	}
-	if r < len(col.OldHeaderRows) {
-		return col.OldHeaderRows[r], true
-	}
-	return "", true
+	return app.ColumnOldHeaderRow(col, r)
 }
 
 func tableMaxHeaderRows(sheet *model.TableSheetDiff) int {
 	n := 1
-	for _, col := range sheet.Columns {
-		n = max(n, len(columnHeaderRows(col)))
+	if sheet == nil {
+		return n
+	}
+	for i := range sheet.Columns {
+		col := &sheet.Columns[i]
+		if len(col.HeaderRows) > 0 {
+			n = max(n, len(col.HeaderRows))
+		} else if col.ColumnDesc != "" {
+			n = max(n, 2+strings.Count(col.ColumnDesc, "\n"))
+		}
 	}
 	return n
 }
@@ -260,6 +243,26 @@ type changedColsKey struct {
 	added   int
 	removed int
 	mod     int
+	moved   int
+}
+
+func makeChangedColsKey(sheet *model.TableSheetDiff) changedColsKey {
+	key := changedColsKey{
+		sheet:   sheet,
+		nCols:   len(sheet.Columns),
+		nRows:   len(sheet.Rows),
+		added:   sheet.Added,
+		removed: sheet.Removed,
+		mod:     sheet.Modified,
+		moved:   sheet.Moved,
+	}
+	if len(sheet.Columns) > 0 {
+		key.colPtr = &sheet.Columns[0]
+	}
+	if len(sheet.Rows) > 0 {
+		key.rowPtr = &sheet.Rows[0]
+	}
+	return key
 }
 
 type changedColsEntry struct {
@@ -278,20 +281,7 @@ func computeChangedColumns(sheet *model.TableSheetDiff) ([]bool, int) {
 	if sheet == nil {
 		return nil, 0
 	}
-	key := changedColsKey{
-		sheet:   sheet,
-		nCols:   len(sheet.Columns),
-		nRows:   len(sheet.Rows),
-		added:   sheet.Added,
-		removed: sheet.Removed,
-		mod:     sheet.Modified,
-	}
-	if len(sheet.Columns) > 0 {
-		key.colPtr = &sheet.Columns[0]
-	}
-	if len(sheet.Rows) > 0 {
-		key.rowPtr = &sheet.Rows[0]
-	}
+	key := makeChangedColsKey(sheet)
 	changedColsMu.Lock()
 	for i := range changedColsCache {
 		if changedColsCache[i].key == key && changedColsCache[i].changed != nil {
@@ -312,47 +302,134 @@ func computeChangedColumns(sheet *model.TableSheetDiff) ([]bool, int) {
 }
 
 func computeChangedColumnsUncached(sheet *model.TableSheetDiff) ([]bool, int) {
-	nCols := len(sheet.Columns)
-	changed := make([]bool, nCols)
-	count := 0
-	remaining := make([]int, 0, nCols)
-	for i := range sheet.Columns {
-		if sheet.Columns[i].Status != "" {
-			changed[i] = true
-			count++
-		} else {
-			remaining = append(remaining, i)
+	return app.ComputeChangedColumns(sheet)
+}
+
+type tableLayoutKey struct {
+	sheet       changedColsKey
+	mode        tableViewMode
+	fontCaption float32
+}
+
+type tableLayout struct {
+	visibleCols  []int
+	displayRows  []tableDisplayRow
+	keyW         float32
+	colWidths    []float32
+	maxHeaders   int
+	dataRowCount int
+}
+
+type tableLayoutEntry struct {
+	key    tableLayoutKey
+	layout *tableLayout
+}
+
+var (
+	tableLayoutMu    sync.Mutex
+	tableLayoutCache [8]tableLayoutEntry
+	tableLayoutNext  int
+)
+
+func computeTableLayout(sheet *model.TableSheetDiff, mode tableViewMode, changedCols []bool, fontCaption float32) *tableLayout {
+	key := tableLayoutKey{
+		sheet:       makeChangedColsKey(sheet),
+		mode:        mode,
+		fontCaption: fontCaption,
+	}
+	tableLayoutMu.Lock()
+	for i := range tableLayoutCache {
+		if tableLayoutCache[i].layout != nil && tableLayoutCache[i].key == key {
+			res := tableLayoutCache[i].layout
+			tableLayoutMu.Unlock()
+			return res
 		}
 	}
-	if len(remaining) == 0 {
-		return changed, count
+	tableLayoutMu.Unlock()
+
+	layout := computeTableLayoutUncached(sheet, mode, changedCols, fontCaption)
+
+	tableLayoutMu.Lock()
+	tableLayoutCache[tableLayoutNext] = tableLayoutEntry{key: key, layout: layout}
+	tableLayoutNext = (tableLayoutNext + 1) % len(tableLayoutCache)
+	tableLayoutMu.Unlock()
+	return layout
+}
+
+func computeTableLayoutUncached(sheet *model.TableSheetDiff, mode tableViewMode, changedCols []bool, fontCaption float32) *tableLayout {
+	rowCap := len(sheet.Rows)
+	if mode.changedRows {
+		rowCap = min(len(sheet.Rows), sheet.Added+sheet.Removed+sheet.Modified+sheet.Moved)
 	}
+	dataRows := make([]*model.TableRow, 0, rowCap)
+	dataRowIdxs := make([]int, 0, rowCap)
 	for i := range sheet.Rows {
-		cells := sheet.Rows[i].Cells
-		nCells := len(cells)
-		for j := 0; j < len(remaining); {
-			colIdx := remaining[j]
-			if colIdx < nCells && cells[colIdx].Changed {
-				changed[colIdx] = true
-				count++
-				last := len(remaining) - 1
-				remaining[j] = remaining[last]
-				remaining = remaining[:last]
-			} else {
-				j++
+		row := &sheet.Rows[i]
+		if !mode.changedRows || row.Status != "=" || row.Moved {
+			dataRows = append(dataRows, row)
+			dataRowIdxs = append(dataRowIdxs, i)
+		}
+	}
+	visibleCols := make([]int, 0, len(sheet.Columns))
+	for i := range sheet.Columns {
+		if !mode.changedCols || (i < len(changedCols) && changedCols[i]) {
+			visibleCols = append(visibleCols, i)
+		}
+	}
+	if len(visibleCols) == 0 {
+		for i := range sheet.Columns {
+			visibleCols = append(visibleCols, i)
+		}
+	}
+
+	maxHeaders := tableMaxHeaderRows(sheet)
+	displayRows := make([]tableDisplayRow, 0, len(dataRows)+maxHeaders)
+	if mode.showHeaders && maxHeaders > 1 {
+		metaRows := make([]int, 0, maxHeaders)
+		for r := range maxHeaders {
+			if r != sheet.HeaderNameRow {
+				metaRows = append(metaRows, r)
 			}
 		}
-		if len(remaining) == 0 {
-			break
+		for i, r := range metaRows {
+			displayRows = append(displayRows, tableDisplayRow{
+				key:        -1_000_000 - r,
+				rowIdx:     -1,
+				headerRow:  r,
+				lastHeader: i == len(metaRows)-1,
+			})
 		}
 	}
-	return changed, count
+	for idx, row := range dataRows {
+		displayRows = append(displayRows, tableDisplayRow{
+			key:       tableDataRowKey(row),
+			rowIdx:    dataRowIdxs[idx],
+			headerRow: -1,
+			data:      row,
+		})
+	}
+
+	keyW, colWidths := computeTableColumnWidths(sheet, visibleCols, dataRows, fontCaption)
+	return &tableLayout{
+		visibleCols:  visibleCols,
+		displayRows:  displayRows,
+		keyW:         keyW,
+		colWidths:    colWidths,
+		maxHeaders:   maxHeaders,
+		dataRowCount: len(dataRows),
+	}
 }
 
 // columnStickySubtitle picks a concise secondary identifier from the other Mova header rows
 // (preferring human descriptions/names over type/export scope tokens) so scrolled tables stay readable.
 func columnStickySubtitle(col model.TableColumn, nameRow int) string {
-	rows := columnHeaderRows(col)
+	if len(col.HeaderRows) == 0 && col.ColumnDesc == "" {
+		return ""
+	}
+	return columnStickySubtitleFromRows(col.Name, columnHeaderRows(col), nameRow)
+}
+
+func columnStickySubtitleFromRows(name string, rows []string, nameRow int) string {
 	if len(rows) <= 1 {
 		return ""
 	}
@@ -362,7 +439,7 @@ func columnStickySubtitle(col model.TableColumn, nameRow int) string {
 			continue
 		}
 		v := strings.TrimSpace(cell)
-		if v == "" || v == col.Name {
+		if v == "" || v == name {
 			continue
 		}
 		if fallback == "" {
@@ -376,11 +453,14 @@ func columnStickySubtitle(col model.TableColumn, nameRow int) string {
 }
 
 func isHeaderScopeOrTypeToken(v string) bool {
-	lower := strings.ToLower(strings.TrimRight(strings.TrimSpace(v), "[]?"))
-	if i := strings.IndexAny(lower, "<{("); i >= 0 {
-		lower = strings.TrimSpace(lower[:i])
+	token := strings.TrimRight(strings.TrimSpace(v), "[]?")
+	if i := strings.IndexAny(token, "<{("); i >= 0 {
+		token = strings.TrimSpace(token[:i])
 	}
-	switch lower {
+	if len(token) == 0 || len(token) > 7 {
+		return false
+	}
+	switch strings.ToLower(token) {
 	case "all", "client", "server", "none", "both", "c", "s", "cs", "sc",
 		"int", "integer", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64",
 		"float", "float32", "float64", "string", "bool", "boolean", "long", "short", "double", "number",
@@ -391,19 +471,30 @@ func isHeaderScopeOrTypeToken(v string) bool {
 }
 
 func visualTextUnits(text string) int {
-	best := 0
-	for line := range strings.SplitSeq(text, "\n") {
-		units := 0
-		for _, r := range line {
-			if r >= 0x1100 {
-				units += 2
+	best, units := 0, 0
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if b == '\n' {
+				if units > best {
+					best = units
+				}
+				units = 0
 			} else {
 				units++
 			}
+			i++
+			continue
 		}
-		best = max(best, units)
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r >= 0x1100 {
+			units += 2
+		} else {
+			units++
+		}
+		i += size
 	}
-	return best
+	return max(best, units)
 }
 
 func computeTableColumnWidths(sheet *model.TableSheetDiff, visibleCols []int, rows []*model.TableRow, fontSize float32) (float32, []float32) {
@@ -414,7 +505,7 @@ func computeTableColumnWidths(sheet *model.TableSheetDiff, visibleCols []int, ro
 	}
 	sample := min(len(rows), 200)
 	for i := range sample {
-		label, _, _ := tableRowLabel(rows[i])
+		label, _ := tableRowDisplayLabel(rows[i])
 		keyUnits = max(keyUnits, visualTextUnits(label))
 	}
 	keyWidth := min(float32(220), max(float32(92), float32(keyUnits)*unitPx+26))
@@ -422,12 +513,16 @@ func computeTableColumnWidths(sheet *model.TableSheetDiff, visibleCols []int, ro
 	widths := make([]float32, len(visibleCols))
 	for i, colIdx := range visibleCols {
 		col := sheet.Columns[colIdx]
-		units := visualTextUnits(col.Name)
-		if sub := columnStickySubtitle(col, sheet.HeaderNameRow); sub != "" {
-			units = max(units, visualTextUnits(col.Name)+visualTextUnits(sub)+2)
-		}
-		for _, h := range columnHeaderRows(col) {
-			units = max(units, visualTextUnits(h))
+		nameUnits := visualTextUnits(col.Name)
+		units := nameUnits
+		if len(col.HeaderRows) > 0 || col.ColumnDesc != "" {
+			headerRows := columnHeaderRows(col)
+			if sub := columnStickySubtitleFromRows(col.Name, headerRows, sheet.HeaderNameRow); sub != "" {
+				units = max(units, nameUnits+visualTextUnits(sub)+2)
+			}
+			for _, h := range headerRows {
+				units = max(units, visualTextUnits(h))
+			}
 		}
 		hasModified := false
 		for r := range sample {
@@ -456,67 +551,22 @@ func computeTableColumnWidths(sheet *model.TableSheetDiff, visibleCols []int, ro
 }
 
 func tableRows(p theme.Palette, sheet *model.TableSheetDiff, mode tableViewMode, changedCols []bool, selectedCell *ui.Signal[tableCellRef]) {
-	dataRows := make([]*model.TableRow, 0, len(sheet.Rows))
-	dataRowIdxs := make([]int, 0, len(sheet.Rows))
-	for i := range sheet.Rows {
-		row := &sheet.Rows[i]
-		if !mode.changedRows || row.Status != "=" || row.Moved {
-			dataRows = append(dataRows, row)
-			dataRowIdxs = append(dataRowIdxs, i)
-		}
-	}
-	visibleCols := make([]int, 0, len(sheet.Columns))
-	for i := range sheet.Columns {
-		if !mode.changedCols || (i < len(changedCols) && changedCols[i]) {
-			visibleCols = append(visibleCols, i)
-		}
-	}
-	if len(visibleCols) == 0 {
-		for i := range sheet.Columns {
-			visibleCols = append(visibleCols, i)
-		}
-	}
-
-	maxHeaders := tableMaxHeaderRows(sheet)
-	displayRows := make([]tableDisplayRow, 0, len(dataRows)+maxHeaders)
-	if mode.showHeaders && maxHeaders > 1 {
-		var metaRows []int
-		for r := range maxHeaders {
-			if r != sheet.HeaderNameRow {
-				metaRows = append(metaRows, r)
-			}
-		}
-		for i, r := range metaRows {
-			displayRows = append(displayRows, tableDisplayRow{
-				key:        -1_000_000 - r,
-				rowIdx:     -1,
-				headerRow:  r,
-				lastHeader: i == len(metaRows)-1,
-			})
-		}
-	}
-	for idx, row := range dataRows {
-		displayRows = append(displayRows, tableDisplayRow{
-			key:       tableDataRowKey(row),
-			rowIdx:    dataRowIdxs[idx],
-			headerRow: -1,
-			data:      row,
-		})
-	}
+	layout := computeTableLayout(sheet, mode, changedCols, p.FontCaption)
+	visibleCols := layout.visibleCols
+	displayRows := layout.displayRows
 
 	label := sheet.KeyColumn
 	if label == "" {
 		label = "Row"
 	}
-	keyW, colWidths := computeTableColumnWidths(sheet, visibleCols, dataRows, p.FontCaption)
 	columns := make([]ui.TableColumn, 0, len(visibleCols)+1)
 	columns = append(columns, ui.TableColumn{
-		Title: label, ID: "row", Width: keyW, MinWidth: 80, MaxWidth: 320, Frozen: true, RowHeader: true,
+		Title: label, ID: "row", Width: layout.keyW, MinWidth: 80, MaxWidth: 320, Frozen: true, RowHeader: true,
 	})
 	for i, colIdx := range visibleCols {
 		col := sheet.Columns[colIdx]
 		columns = append(columns, ui.TableColumn{
-			Title: col.Name, ID: fmt.Sprint(colIdx), Width: colWidths[i], MinWidth: 88, MaxWidth: 720,
+			Title: col.Name, ID: strconv.Itoa(colIdx), Width: layout.colWidths[i], MinWidth: 88, MaxWidth: 720,
 		})
 	}
 
@@ -582,7 +632,7 @@ func tableRows(p theme.Palette, sheet *model.TableSheetDiff, mode tableViewMode,
 		header.Tooltip(tip).Style(s.Background(bg), s.BorderWidth(0, 1, 0, 0), s.BorderColor(p.BorderHairline))
 	}).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(p.BgCanvas))
 	grid.Rows.Overscan(4)
-	if len(dataRows) == 0 {
+	if layout.dataRowCount == 0 {
 		grid.Label("No rows to show")
 	}
 }
@@ -813,7 +863,7 @@ func tableCellInspector(p theme.Palette, sheet *model.TableSheetDiff, sel tableC
 	})
 }
 
-func tableRowLabel(row *model.TableRow) (label, tip, status string) {
+func tableRowDisplayLabel(row *model.TableRow) (label, status string) {
 	label, status = row.Key, row.Status
 	if row.Moved && status == "=" {
 		status = "moved"
@@ -825,6 +875,11 @@ func tableRowLabel(row *model.TableRow) (label, tip, status string) {
 	if mark != "" {
 		label = mark + "  " + label
 	}
+	return label, status
+}
+
+func tableRowLabel(row *model.TableRow) (label, tip, status string) {
+	label, status = tableRowDisplayLabel(row)
 	tip = label
 	switch {
 	case row.OldRow > 0 && row.NewRow > 0:

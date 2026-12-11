@@ -527,7 +527,7 @@ func (s *Service) loadStructured(ctx context.Context, repo string, result *model
 		}
 		result.Image = img
 		result.FileBytes, result.IsBinary = max(oldSize, nextSize), ext != ".svg"
-		if !tooLarge && message == "" {
+		if !tooLarge && message == "" && !opts.SkipPixelDiff {
 			if opts.PublishPreview != nil && ctx.Err() == nil && canComparePixels(img) {
 				// Snapshot before comparePixels mutates DiffPNG/ChangedPercent in Phase 2.
 				preview := *result

@@ -21,6 +21,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 
+	groveapp "grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/diff"
 	"grove/internal/core/gitexec"
@@ -32,7 +33,7 @@ func v24DiffApp(t *testing.T, name string) *app {
 	cfg := config.Default()
 	cfg.Roots = []string{"/fixtures"}
 	cfg.UI.DiffMode = config.DiffUnified
-	m := newApp(t.Context(), cfg, services{}, "")
+	m := newApp(t.Context(), cfg, &groveapp.Services{}, nil, "")
 	m.busy, m.toastTimer = "", nil
 	m.active = repoRow{repo: &model.RepoSummary{Path: "/fixtures/repo", Name: "repo"}}
 	m.focus, m.width, m.height = paneStage, 144, 40
@@ -76,10 +77,10 @@ func TestV24BPreviewLifecycleAndOriginalHunkStaging(t *testing.T) {
 		fmt.Fprintf(&before, "var Line%03d = %d\n", i, i)
 	}
 	writeFile(t, w.clean, "large.go", before.String())
-	if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{"large.go"}); err != nil {
+	if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"large.go"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Large text fixture"}); err != nil {
+	if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Large text fixture"}); err != nil {
 		t.Fatal(err)
 	}
 	after := strings.NewReplacer("var Line025 = 25", "var FirstEdit = 25", "var Line500 = 500", "var SecondEdit = 500").Replace(before.String())
@@ -169,14 +170,14 @@ func TestV24BHiddenHunkIsReconciledOnPatchLoad(t *testing.T) {
 			const name = "filtered.txt"
 			contextLines := strings.Repeat("context\n", 15)
 			writeFile(t, w.clean, name, "first\n"+contextLines+"second\n")
-			if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{name}); err != nil {
+			if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{name}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Filtered hunk fixture"}); err != nil {
+			if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Filtered hunk fixture"}); err != nil {
 				t.Fatal(err)
 			}
 			writeFile(t, w.clean, name, "FirstEdit\n"+contextLines+"SecondEdit\n")
-			p, err := w.svc.diff.GetFileDiff(t.Context(), w.clean, name, diff.DiffOptions{})
+			p, err := w.svc.Diff.GetFileDiff(t.Context(), w.clean, name, diff.DiffOptions{})
 			if err != nil || len(p.Hunks) != 2 {
 				t.Fatalf("expected two hunks, got %d: %v", len(p.Hunks), err)
 			}
@@ -386,10 +387,10 @@ func TestV24BSemanticFormatsThroughGit(t *testing.T) {
 		t.Run(tc.ext, func(t *testing.T) {
 			name := "balance." + tc.ext
 			writeFile(t, w.clean, name, tc.old)
-			if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{name}); err != nil {
+			if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{name}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Semantic fixture"}); err != nil {
+			if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Semantic fixture"}); err != nil {
 				t.Fatal(err)
 			}
 			writeFile(t, w.clean, name, tc.next)
@@ -514,10 +515,10 @@ func TestV24BTableFormatsThroughGit(t *testing.T) {
 	} {
 		t.Run(fixture.name, func(t *testing.T) {
 			writeFile(t, w.clean, fixture.name, fixture.old)
-			if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{fixture.name}); err != nil {
+			if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{fixture.name}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Table fixture"}); err != nil {
+			if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Table fixture"}); err != nil {
 				t.Fatal(err)
 			}
 			writeFile(t, w.clean, fixture.name, fixture.next)
