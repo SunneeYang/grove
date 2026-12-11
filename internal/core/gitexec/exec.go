@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-var fallbackPath = []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"}
+var fallbackPath = defaultFallbackPath()
 
 type pathCache struct {
 	rawPATH    string
@@ -337,6 +337,7 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 		return nil, &GitError{Cmd: append([]string{executable}, args...), Dir: dir, ExitCode: -1, cause: err}
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
+	configureCommand(cmd)
 	cmd.Dir = dir
 	buildGitEnv(cmd, dir, paths.searchPath)
 	// Git subprocesses can keep the output pipes open after the parent exits.
@@ -406,8 +407,9 @@ func buildGitEnv(cmd *exec.Cmd, dir, searchPath string) {
 	env := cmd.Environ()
 	replaced := false
 	for i, entry := range env {
-		if strings.HasPrefix(entry, "PATH=") {
-			env[i] = "PATH=" + searchPath
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(key, "PATH") {
+			env[i] = key + "=" + searchPath
 			replaced = true
 			break
 		}
@@ -512,7 +514,7 @@ func ResolveCommonDir(repoPath string) (string, bool) {
 // redirect commands away from the repository chosen by the caller.
 func isLocalGitEnv(entry string) bool {
 	key, _, _ := strings.Cut(entry, "=")
-	switch key {
+	switch strings.ToUpper(key) {
 	case "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
 		"GIT_CONFIG_COUNT", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
 		"GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE",

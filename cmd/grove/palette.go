@@ -509,7 +509,7 @@ func (m *app) openInItems() []openInItem {
 	if cfg.Terminal != "" {
 		items = append(items, openInItem{cfg.Terminal, "Terminal", workspace.ToolTerminal})
 	}
-	return append(items, openInItem{"Finder", "", workspace.ToolFinder}, openInItem{"Copy Path", "", ""},
+	return append(items, openInItem{workspace.FileManagerName(), "", workspace.ToolFinder}, openInItem{"Copy Path", "", ""},
 		openInItem{"Open MR / PR in Browser", "", ""}, openInItem{"Configure Apps…", "", ""})
 }
 

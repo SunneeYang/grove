@@ -8,7 +8,6 @@ import (
 	"log"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -2838,7 +2837,7 @@ func (c *Controller) OpenMR() {
 		if err != nil {
 			return err
 		}
-		return exec.CommandContext(ctx, "open", url).Run()
+		return workspace.OpenURL(ctx, url)
 	})
 }
 

@@ -496,3 +496,30 @@ func TestRunnerRunBytesWithStdin(t *testing.T) {
 		t.Fatalf("RunBytesWithStdin cat-file = %q, err = %v", out, err)
 	}
 }
+
+func TestBuildGitEnvCaseInsensitivePATH(t *testing.T) {
+	cmd := exec.Command("git")
+	cmd.Env = []string{
+		"HOME=/tmp/home",
+		"Path=/old/path",
+		"GIT_DIR=/tmp/repo/.git",
+		"git_work_tree=/tmp/repo",
+	}
+	buildGitEnv(cmd, "/tmp/target", "/new/path")
+	pathEntries := 0
+	for _, entry := range cmd.Env {
+		key, val, _ := strings.Cut(entry, "=")
+		if strings.EqualFold(key, "PATH") {
+			pathEntries++
+			if val != "/new/path" {
+				t.Fatalf("PATH entry = %q, want value /new/path", entry)
+			}
+		}
+		if strings.EqualFold(key, "GIT_DIR") || strings.EqualFold(key, "GIT_WORK_TREE") {
+			t.Fatalf("local git env was not stripped: %q", entry)
+		}
+	}
+	if pathEntries != 1 {
+		t.Fatalf("expected 1 PATH entry, got %d in %v", pathEntries, cmd.Env)
+	}
+}

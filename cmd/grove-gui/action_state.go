@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -69,7 +68,7 @@ func (c *Controller) openFile(path string, reveal bool) {
 	c.openTarget(func(ctx context.Context, root string) error {
 		file := filepath.Join(root, path)
 		if reveal {
-			return exec.CommandContext(ctx, "/usr/bin/open", "-R", file).Run()
+			return workspace.RevealInFileManager(ctx, file)
 		}
 		return c.services.Load().External.OpenExternal(ctx, file, workspace.ToolEditor)
 	})

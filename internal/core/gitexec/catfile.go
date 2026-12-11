@@ -268,6 +268,7 @@ func startCatFileWorker(repo, repoKey string, mode catFileMode, paths *pathCache
 		return nil, &GitError{Cmd: append([]string{"git"}, args...), Dir: repo, ExitCode: -1, cause: paths.gitErr}
 	}
 	cmd := exec.Command(paths.gitPath, args...)
+	configureCommand(cmd)
 	cmd.Dir = repo
 	buildGitEnv(cmd, repo, paths.searchPath)
 	cmd.Stderr = io.Discard

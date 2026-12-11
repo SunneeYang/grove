@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -538,6 +539,9 @@ func TestMediumRailTogglesAndFocusRestores(t *testing.T) {
 }
 
 func TestOpenMRURLResolvesLaunchersOnPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake shell launcher requires POSIX sh")
+	}
 	dir := t.TempDir()
 	record := filepath.Join(dir, "launcher.log")
 	t.Setenv("PATH", dir)

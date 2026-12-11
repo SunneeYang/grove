@@ -520,7 +520,7 @@ func (m *app) settingsContent(d *dialog, w int) (string, string, []string, int, 
 		hint = "Ctrl+S Save & Rescan · r Revert · Esc close"
 	}
 	path := m.configPath
-	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(path, home+"/") {
+	if home, err := os.UserHomeDir(); err == nil && (strings.HasPrefix(path, home+"/") || strings.HasPrefix(path, home+string(filepath.Separator))) {
 		path = "~" + strings.TrimPrefix(path, home)
 	}
 	if path != "" {

@@ -721,12 +721,7 @@ func (m *app) repoKey(k string) tea.Cmd {
 }
 
 func openMRURL(ctx context.Context, url string) error {
-	for _, name := range []string{"open", "xdg-open"} {
-		if path, err := exec.LookPath(name); err == nil {
-			return exec.CommandContext(ctx, path, url).Run()
-		}
-	}
-	return errors.New("open merge request URL: neither open nor xdg-open found on PATH")
+	return workspace.OpenURL(ctx, url)
 }
 
 func (m *app) guardOperation() bool {

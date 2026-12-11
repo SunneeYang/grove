@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -35,21 +34,6 @@ func pooledWorkerPID(r *Runner, repo string, mode catFileMode) int {
 		}
 	}
 	return 0
-}
-
-func waitProcessGone(t *testing.T, pid int) {
-	t.Helper()
-	if runtime.GOOS == "windows" || pid <= 0 {
-		return
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("process %d still alive", pid)
 }
 
 func TestCatFileBatchCheckAndIndexInvalidation(t *testing.T) {
@@ -197,7 +181,7 @@ func TestCatFileBatchReuseLimitsRestartAndConcurrency(t *testing.T) {
 
 	// Kill pooled worker externally to simulate unexpected EOF/death -> must auto-restart and reap cleanly.
 	if runtime.GOOS != "windows" {
-		_ = syscall.Kill(pid1, syscall.SIGKILL)
+		killProcessForTest(pid1)
 		got3, err := runner.CatFileBatch(t.Context(), repo, oids[:2], 64<<10)
 		if err != nil || !bytes.Equal(got3[1], payloads[1]) {
 			t.Fatalf("auto-restart after kill failed: %v", err)

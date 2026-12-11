@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -585,83 +584,3 @@ func parallel(count, limit int, work func(int)) {
 	}
 	_ = group.Wait()
 }
-
-func (s *Service) OpenExternalApp(ctx context.Context, targetPath, appName string) error {
-	appName = strings.TrimSpace(appName)
-	if appName == "" || strings.HasPrefix(appName, "-") || strings.ContainsRune(appName, 0) {
-		return fmt.Errorf("invalid application name %q", appName)
-	}
-	path, err := cleanPath(targetPath)
-	if err != nil {
-		return err
-	}
-	if _, err := os.Stat(path); err != nil {
-		return err
-	}
-	if output, err := exec.CommandContext(ctx, "/usr/bin/open", "-a", appName, path).CombinedOutput(); err != nil {
-		return fmt.Errorf("open %q with %q: %w: %s", path, appName, err, strings.TrimSpace(string(output)))
-	}
-	return nil
-}
-
-func (s *Service) OpenExternal(ctx context.Context, targetPath string, tool ExternalTool) error {
-	var appName string
-	switch tool {
-	case ToolEditor:
-		appName = s.cfg.External.Editor
-	case ToolGitGUI:
-		appName = s.cfg.External.GitGUI
-	case ToolTerminal:
-		appName = s.cfg.External.Terminal
-	}
-	if tool == ToolEditor || tool == ToolGitGUI || tool == ToolTerminal {
-		if strings.TrimSpace(appName) == "" {
-			return fmt.Errorf("no application configured for %q", tool)
-		}
-		return s.OpenExternalApp(ctx, targetPath, appName)
-	}
-	path, err := cleanPath(targetPath)
-	if err != nil {
-		return err
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	executable := "/usr/bin/open"
-	var args []string
-	switch tool {
-	case ToolFinder:
-	case ToolLazygit:
-		if !info.IsDir() {
-			return fmt.Errorf("lazygit requires a directory: %q", path)
-		}
-		lazygit, err := exec.LookPath("lazygit")
-		if err != nil || !filepath.IsAbs(lazygit) {
-			for _, candidate := range []string{"/opt/homebrew/bin/lazygit", "/usr/local/bin/lazygit"} {
-				if lazygit, err = exec.LookPath(candidate); err == nil {
-					break
-				}
-			}
-			if err != nil {
-				return fmt.Errorf("find lazygit executable: %w", err)
-			}
-		}
-		executable = "/usr/bin/osascript"
-		args = []string{"-e", lazygitScript, lazygit}
-	default:
-		return fmt.Errorf("unknown external tool %q", tool)
-	}
-	if output, err := exec.CommandContext(ctx, executable, append(args, path)...).CombinedOutput(); err != nil {
-		return fmt.Errorf("open %q with %s: %w: %s", path, tool, err, strings.TrimSpace(string(output)))
-	}
-	return nil
-}
-
-const lazygitScript = `on run argv
-	set launchCommand to (quoted form of item 1 of argv) & " -p " & (quoted form of item 2 of argv)
-	tell application id "com.apple.Terminal"
-		do script launchCommand
-		activate
-	end tell
-end run`

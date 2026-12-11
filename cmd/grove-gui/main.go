@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -39,12 +40,12 @@ func loadGUIConfig(path string) (*config.Config, error) {
 		return nil, err
 	}
 	resolved := path
-	if path == "~" || strings.HasPrefix(path, "~/") {
+	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, "~"+string(filepath.Separator)) {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return nil, err
 		}
-		resolved = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(path, "~"), "/"))
+		resolved = home + filepath.FromSlash(path[1:])
 	}
 	if _, err := os.Stat(resolved); os.IsNotExist(err) {
 		cfg.Roots = nil
@@ -344,11 +345,27 @@ func groveMenu(commands []views.WorkspaceCommand) *mygo.Menu {
 		}
 		return menu
 	}
+	fileMenu := append(items("File"), mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleClose, Label: "Close Window"})
+	if runtime.GOOS != "darwin" {
+		if appItems := items("App"); len(appItems) > 0 {
+			fileMenu = append(fileMenu, mygo.Separator())
+			fileMenu = append(fileMenu, appItems...)
+		}
+		fileMenu = append(fileMenu, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleQuit})
+		helpMenu := append(items("Help"), mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleAbout})
+		return mygo.NewMenu([]*mygo.MenuItem{
+			{Label: "File", Submenu: fileMenu},
+			{Role: mygo.RoleEditMenu},
+			{Label: "View", Submenu: items("View")},
+			{Label: "Repository", Submenu: items("Repository")},
+			{Label: "Branch", Submenu: items("Branch")},
+			{Role: mygo.RoleHelp, Label: "Help", Submenu: helpMenu},
+		})
+	}
 	appMenu := append([]*mygo.MenuItem{{Role: mygo.RoleAbout}, mygo.Separator()}, items("App")...)
 	appMenu = append(appMenu, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleServices}, mygo.Separator(),
 		&mygo.MenuItem{Role: mygo.RoleHide}, &mygo.MenuItem{Role: mygo.RoleHideOthers}, &mygo.MenuItem{Role: mygo.RoleUnhide},
 		mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleQuit})
-	fileMenu := append(items("File"), mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleClose, Label: "Close Window"})
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Role: mygo.RoleAppMenu, Submenu: appMenu},
 		{Label: "File", Submenu: fileMenu},

@@ -846,7 +846,7 @@ func sidebarWorktreeRow(palette func() theme.Palette, read func() *ViewModel, re
 			m.Item("Open in " + vm.editorLabel()).Disabled(noOpen || apps.Editor == "").OnClick(openTool(workspace.ToolEditor))
 			m.Item("Open in " + cmp.Or(apps.Terminal, "Terminal")).Disabled(noOpen || apps.Terminal == "").OnClick(openTool(workspace.ToolTerminal))
 			m.Item("Open in " + vm.gitGUILabel()).Disabled(noOpen || apps.GitGUI == "").OnClick(openTool(workspace.ToolGitGUI))
-			m.Item("Reveal in Finder").Disabled(noOpen).OnClick(openTool(workspace.ToolFinder))
+			m.Item("Reveal in " + workspace.FileManagerName()).Disabled(noOpen).OnClick(openTool(workspace.ToolFinder))
 			m.Separator()
 			m.Item("Copy Worktree Path").OnClick(copyPath)
 			if !wt.IsMain {

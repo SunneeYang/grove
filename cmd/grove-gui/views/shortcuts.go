@@ -134,7 +134,7 @@ var shortcutDefs = []ShortcutSpec{
 	{ID: CmdOpenEditor, Section: "External Tools", Menu: "File", Label: "Open in Editor", Default: "Shift+CmdOrCtrl+O"},
 	{ID: CmdOpenGitGUI, Section: "External Tools", Menu: "File", Label: "Open in External Git GUI", Default: ""},
 	{ID: CmdOpenTerminal, Section: "External Tools", Menu: "File", Label: "Open in Terminal", Default: "Ctrl+CmdOrCtrl+T"},
-	{ID: CmdRevealFinder, Section: "External Tools", Menu: "File", Label: "Reveal in Finder", Default: "Ctrl+CmdOrCtrl+O"},
+	{ID: CmdRevealFinder, Section: "External Tools", Menu: "File", Label: "Reveal in " + workspace.FileManagerName(), Default: "Ctrl+CmdOrCtrl+O"},
 
 	// App, Help & Global
 	{ID: CmdSettings, Section: "App & Help", Menu: "App", Label: "Settings…", Default: "CmdOrCtrl+,"},

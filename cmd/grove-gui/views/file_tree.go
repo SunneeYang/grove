@@ -10,6 +10,7 @@ import (
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/app"
 	"grove/internal/core/model"
+	"grove/internal/core/workspace"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -798,7 +799,7 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 		m.Separator()
 		m.Item("Copy Relative Path").OnClick(copyPath)
 		m.Item("Open in " + vm.editorLabel()).Disabled(act.OpenFileExternal == nil || vm.externalApps().Editor == "").OnClick(func() { act.OpenFileExternal(f.Path) })
-		m.Item("Reveal in Finder").Disabled(act.RevealFileInFinder == nil).OnClick(func() { act.RevealFileInFinder(f.Path) })
+		m.Item("Reveal in " + workspace.FileManagerName()).Disabled(act.RevealFileInFinder == nil).OnClick(func() { act.RevealFileInFinder(f.Path) })
 	})
 	row.Children(func() {
 		activated := false
