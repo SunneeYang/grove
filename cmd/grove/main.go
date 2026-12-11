@@ -43,6 +43,9 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		_, err := io.WriteString(stdout, usage)
 		return err
 	}
+	if options.command == "serve" {
+		return runServe(ctx, options.config, os.Stdin, stdout, os.Stderr)
+	}
 	systemDark := lipgloss.HasDarkBackground()
 	if options.command != "" {
 		cfg, err := loadConfig(options.config)
