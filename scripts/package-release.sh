@@ -1,8 +1,9 @@
 #!/bin/sh
 set -eu
 
-# Builds and packages all macOS (arm64, amd64) and Windows (amd64, arm64)
-# release archives with bundled portable Git + Git LFS + GCM, plus SHA256SUMS.txt.
+# Builds and packages all macOS (arm64, amd64), Windows (amd64, arm64), and
+# Linux CLI/Agent (amd64, arm64) release archives, plus SHA256SUMS.txt (and
+# optional Ed25519 SHA256SUMS.txt.sig when GROVE_RELEASE_SIGN_KEY is set).
 
 cd "$(dirname "$0")/.."
 
@@ -68,10 +69,23 @@ build_windows() {
     (cd "$pkg_dir" && zip -q "../../../../${OUT_DIR}/grove-cli-v${VERSION}-windows-${arch}.zip" grove.exe LICENSE README.md)
 }
 
+build_linux() {
+    arch=$1
+    echo "==> Building linux/${arch}..."
+    mkdir -p "${STAGE_DIR}/linux-${arch}"
+    GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -trimpath \
+        -tags "$GRAMMAR_TAGS" -ldflags="-s -w" \
+        -o "${STAGE_DIR}/linux-${arch}/grove" ./cmd/grove
+    tar -C "${STAGE_DIR}/linux-${arch}" -czf \
+        "${OUT_DIR}/grove-cli-v${VERSION}-linux-${arch}.tar.gz" grove
+}
+
 build_darwin arm64
 build_darwin amd64
 build_windows amd64
 build_windows arm64
+build_linux amd64
+build_linux arm64
 
 if [ "$INCLUDE_VSCODE" = "1" ]; then
     echo "==> Packaging VS Code extension (.vsix) for 4 targets..."
@@ -96,6 +110,8 @@ fi
             "Grove-v${VERSION}-windows-arm64.zip" \
             "grove-cli-v${VERSION}-windows-amd64.zip" \
             "grove-cli-v${VERSION}-windows-arm64.zip" \
+            "grove-cli-v${VERSION}-linux-amd64.tar.gz" \
+            "grove-cli-v${VERSION}-linux-arm64.tar.gz" \
             "grove-vscode-v${VERSION}-darwin-arm64.vsix" \
             "grove-vscode-v${VERSION}-darwin-x64.vsix" \
             "grove-vscode-v${VERSION}-win32-x64.vsix" \
@@ -111,9 +127,18 @@ fi
             "Grove-v${VERSION}-windows-arm64.zip" \
             "grove-cli-v${VERSION}-windows-amd64.zip" \
             "grove-cli-v${VERSION}-windows-arm64.zip" \
+            "grove-cli-v${VERSION}-linux-amd64.tar.gz" \
+            "grove-cli-v${VERSION}-linux-arm64.tar.gz" \
             > SHA256SUMS.txt
     fi
 )
+
+if [ -n "${GROVE_RELEASE_SIGN_KEY:-}" ]; then
+    echo "==> Signing SHA256SUMS.txt with Ed25519 key..."
+    openssl pkeyutl -sign -inkey "$GROVE_RELEASE_SIGN_KEY" -rawin \
+        -in "${OUT_DIR}/SHA256SUMS.txt" \
+        -out "${OUT_DIR}/SHA256SUMS.txt.sig"
+fi
 
 rm -rf "$STAGE_DIR"
 ls -lh "$OUT_DIR"
