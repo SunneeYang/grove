@@ -1,0 +1,324 @@
+package pathguard
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestAllowRepoAndSymlinkEscapes(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "work")
+	sibling := filepath.Join(base, "work2")
+	outside := filepath.Join(base, "outside")
+	repo := filepath.Join(root, "app")
+	outsideRepo := filepath.Join(outside, "secret")
+	siblingRepo := filepath.Join(sibling, "app")
+	linkedWT := filepath.Join(outside, "linked-wt")
+
+	for _, dir := range []string{repo, outsideRepo, siblingRepo, linkedWT} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	escapeLink := filepath.Join(root, "escape-link")
+	if err := os.Symlink(outsideRepo, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	insideLink := filepath.Join(root, "inside-link")
+	if err := os.Symlink(repo, insideLink); err != nil {
+		t.Fatal(err)
+	}
+
+	g, err := New([]string{root})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Normal repo inside root succeeds.
+	got, err := g.AllowRepo(repo)
+	if err != nil {
+		t.Fatalf("AllowRepo(repo): %v", err)
+	}
+	wantRepo, _ := filepath.EvalSymlinks(repo)
+	if got != wantRepo {
+		t.Fatalf("AllowRepo(repo) = %q, want %q", got, wantRepo)
+	}
+
+	// Symlink staying inside root succeeds and returns canonical target.
+	got, err = g.AllowRepo(insideLink)
+	if err != nil || got != wantRepo {
+		t.Fatalf("AllowRepo(insideLink) = %q, %v; want %q", got, err, wantRepo)
+	}
+
+	// Symlink escaping outside root must be rejected.
+	if _, err := g.AllowRepo(escapeLink); !errors.Is(err, ErrPathOutsideRoots) {
+		t.Fatalf("AllowRepo(escapeLink) err = %v, want ErrPathOutsideRoots", err)
+	}
+
+	// ".." traversal escaping root must be rejected.
+	if _, err := g.AllowRepo(filepath.Join(root, "..", "outside", "secret")); !errors.Is(err, ErrPathOutsideRoots) {
+		t.Fatalf("AllowRepo(traversal) err = %v, want ErrPathOutsideRoots", err)
+	}
+
+	// Prefix trap (/work2 vs /work) must be rejected.
+	if _, err := g.AllowRepo(siblingRepo); !errors.Is(err, ErrPathOutsideRoots) {
+		t.Fatalf("AllowRepo(siblingRepo) err = %v, want ErrPathOutsideRoots", err)
+	}
+
+	// Relative path and NUL byte must be rejected.
+	if _, err := g.AllowRepo("relative/repo"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("AllowRepo(relative) err = %v, want ErrInvalidPath", err)
+	}
+	if _, err := g.AllowRepo(repo + "\x00bad"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("AllowRepo(NUL) err = %v, want ErrInvalidPath", err)
+	}
+
+	// Linked worktree outside roots is rejected until registered as known.
+	if _, err := g.AllowRepo(linkedWT); !errors.Is(err, ErrPathOutsideRoots) {
+		t.Fatalf("AllowRepo(unregistered linkedWT) err = %v, want ErrPathOutsideRoots", err)
+	}
+	g.SetKnownWorktrees([]string{linkedWT})
+	gotWT, err := g.AllowRepo(linkedWT)
+	wantWT, _ := filepath.EvalSymlinks(linkedWT)
+	if err != nil || gotWT != wantWT {
+		t.Fatalf("AllowRepo(registered linkedWT) = %q, %v; want %q", gotWT, err, wantWT)
+	}
+	// Sibling of linked worktree must still be rejected.
+	if _, err := g.AllowRepo(outsideRepo); !errors.Is(err, ErrPathOutsideRoots) {
+		t.Fatalf("AllowRepo(outsideRepo) err = %v, want ErrPathOutsideRoots", err)
+	}
+}
+
+func TestAllowWorktreeTargetNonExistentAndSymlinks(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "work")
+	outside := filepath.Join(base, "outside")
+	repo := filepath.Join(root, "repo")
+	for _, dir := range []string{repo, outside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	escapeDir := filepath.Join(root, "link-out")
+	if err := os.Symlink(outside, escapeDir); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(root, "dangling")
+	if err := os.Symlink(filepath.Join(outside, "not-there"), dangling); err != nil {
+		t.Fatal(err)
+	}
+
+	g, err := New([]string{root})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Multi-level non-existent path inside roots is allowed.
+	target := filepath.Join(root, "wt-group", "feature-a")
+	got, err := g.AllowWorktreeTarget(repo, target)
+	if err != nil {
+		t.Fatalf("AllowWorktreeTarget(nested new): %v", err)
+	}
+	resolvedRoot, _ := filepath.EvalSymlinks(root)
+	want := filepath.Join(resolvedRoot, "wt-group", "feature-a")
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	// Relative target staying inside roots is allowed.
+	gotRel, err := g.AllowWorktreeTarget(repo, "../repo-wt")
+	if err != nil || gotRel != filepath.Join(resolvedRoot, "repo-wt") {
+		t.Fatalf("AllowWorktreeTarget(relative inside) = %q, %v", gotRel, err)
+	}
+
+	// Relative target escaping roots via .. is rejected.
+	if _, err := g.AllowWorktreeTarget(repo, "../../outside/wt"); !errors.Is(err, ErrPathOutsideRoots) {
+		t.Fatalf("AllowWorktreeTarget(relative escape) err = %v, want ErrPathOutsideRoots", err)
+	}
+
+	// Target equal to root itself is rejected (must be strictly inside roots).
+	if _, err := g.AllowWorktreeTarget(repo, root); !errors.Is(err, ErrPathOutsideRoots) {
+		t.Fatalf("AllowWorktreeTarget(root itself) err = %v, want ErrPathOutsideRoots", err)
+	}
+
+	// Non-existent target under a symlink pointing outside roots is rejected.
+	if _, err := g.AllowWorktreeTarget(repo, filepath.Join(escapeDir, "nested", "new-wt")); !errors.Is(err, ErrPathOutsideRoots) {
+		t.Fatalf("AllowWorktreeTarget(symlink ancestor escape) err = %v, want ErrPathOutsideRoots", err)
+	}
+
+	// Dangling symlink pointing outside roots must be rejected.
+	if _, err := g.AllowWorktreeTarget(repo, dangling); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("AllowWorktreeTarget(dangling) err = %v, want ErrInvalidPath", err)
+	}
+
+	// Target under a non-allowed repo is rejected.
+	if _, err := g.AllowWorktreeTarget(outside, target); !errors.Is(err, ErrPathOutsideRoots) {
+		t.Fatalf("AllowWorktreeTarget(outside repo) err = %v, want ErrPathOutsideRoots", err)
+	}
+}
+
+type fakeFileInfo struct {
+	name string
+	mode fs.FileMode
+}
+
+func (f fakeFileInfo) Name() string       { return f.name }
+func (f fakeFileInfo) Size() int64        { return 0 }
+func (f fakeFileInfo) Mode() fs.FileMode  { return f.mode }
+func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f fakeFileInfo) Sys() any           { return nil }
+
+func TestWindowsHardeningCrossPlatform(t *testing.T) {
+	// Simulated Windows filesystem so all Windows security rules run on macOS/Linux CI too.
+	existing := map[string]string{
+		`C:\Work`:          `C:\Work`,
+		`C:\Work\Repo`:     `C:\Work\Repo`,
+		`C:\Work\LinkOut`:  `D:\Secret`,
+		`C:\Work\LinkUNC`:  `\\evil\share`,
+		`C:\Work2\Repo`:    `C:\Work2\Repo`,
+		`D:\Secret`:        `D:\Secret`,
+		`C:\Work\Dangling`: "", // sentinel for dangling symlink below
+		`C:\External\WT`:   `C:\External\WT`,
+	}
+	hooks := fsHooks{
+		evalSymlinks: func(p string) (string, error) {
+			for k, v := range existing {
+				if equalFold(k, p) {
+					if v == "" {
+						return "", fs.ErrNotExist
+					}
+					return v, nil
+				}
+			}
+			return "", fs.ErrNotExist
+		},
+		lstat: func(p string) (os.FileInfo, error) {
+			if equalFold(p, `C:\Work\Dangling`) {
+				return fakeFileInfo{name: "Dangling", mode: os.ModeSymlink}, nil
+			}
+			return nil, fs.ErrNotExist
+		},
+	}
+
+	g, err := newWithHooks([]string{`c:\Work`}, "windows", hooks)
+	if err != nil {
+		t.Fatalf("newWithHooks: %v", err)
+	}
+
+	// Case-insensitive match and slash normalization work on Windows.
+	got, err := g.AllowRepo(`c:/work/repo`)
+	if err != nil || got != `C:\Work\Repo` {
+		t.Fatalf("AllowRepo(case-insensitive) = %q, %v; want C:\\Work\\Repo", got, err)
+	}
+
+	// Linked worktree registered case-insensitively.
+	g.SetKnownWorktrees([]string{`C:\External\WT`})
+	if gotWT, err := g.AllowRepo(`c:\external\wt`); err != nil || gotWT != `C:\External\WT` {
+		t.Fatalf("AllowRepo(known WT) = %q, %v", gotWT, err)
+	}
+
+	// Non-existent nested worktree target inside C:\Work (case-insensitive) succeeds.
+	gotTarget, err := g.AllowWorktreeTarget(`c:\work\repo`, `c:\WORK\new-wt\sub`)
+	if err != nil || gotTarget != `C:\Work\new-wt\sub` {
+		t.Fatalf("AllowWorktreeTarget(new nested) = %q, %v", gotTarget, err)
+	}
+
+	// Relative target staying inside C:\Work succeeds.
+	gotRel, err := g.AllowWorktreeTarget(`C:\Work\Repo`, `..\repo-feat`)
+	if err != nil || gotRel != `C:\Work\repo-feat` {
+		t.Fatalf("AllowWorktreeTarget(relative) = %q, %v", gotRel, err)
+	}
+
+	invalidCases := []struct {
+		name string
+		path string
+	}{
+		{"UNC backslash", `\\server\share\repo`},
+		{"UNC forward slash", `//server/share/repo`},
+		{"UNC mixed slash", `/\server\share`},
+		{"device dot", `\\.\C:\Work\Repo`},
+		{"device question", `\\?\C:\Work\Repo`},
+		{"drive-relative", `C:Work\Repo`},
+		{"drive-only", `C:`},
+		{"root-relative", `\Work\Repo`},
+		{"NTFS ADS on file", `C:\Work\Repo:hidden`},
+		{"NTFS ADS nested", `C:\Work\Repo\file.txt:Zone.Identifier`},
+		{"NUL byte", "C:\\Work\\Repo\x00"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("AllowRepo/"+tc.name, func(t *testing.T) {
+			if _, err := g.AllowRepo(tc.path); !errors.Is(err, ErrInvalidPath) {
+				t.Fatalf("AllowRepo(%q) err = %v, want ErrInvalidPath", tc.path, err)
+			}
+		})
+		t.Run("AllowWorktreeTarget/"+tc.name, func(t *testing.T) {
+			if _, err := g.AllowWorktreeTarget(`C:\Work\Repo`, tc.path); !errors.Is(err, ErrInvalidPath) {
+				t.Fatalf("AllowWorktreeTarget(%q) err = %v, want ErrInvalidPath", tc.path, err)
+			}
+		})
+	}
+
+	// Relative ADS in AllowWorktreeTarget rejected.
+	if _, err := g.AllowWorktreeTarget(`C:\Work\Repo`, `sub:stream`); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("AllowWorktreeTarget(relative ADS) err = %v, want ErrInvalidPath", err)
+	}
+
+	// Sibling prefix trap (C:\Work2 vs C:\Work), drive mismatch (D:\Secret), symlink escapes.
+	outsideCases := []string{
+		`C:\Work2\Repo`,
+		`D:\Secret`,
+		`C:\Work\LinkOut`,
+		`C:\Work\..\Work2\Repo`,
+	}
+	for _, p := range outsideCases {
+		if _, err := g.AllowRepo(p); !errors.Is(err, ErrPathOutsideRoots) {
+			t.Fatalf("AllowRepo(%q) err = %v, want ErrPathOutsideRoots", p, err)
+		}
+	}
+
+	// Symlink resolving to UNC path is rejected as invalid.
+	if _, err := g.AllowRepo(`C:\Work\LinkUNC`); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("AllowRepo(LinkUNC) err = %v, want ErrInvalidPath", err)
+	}
+
+	// Non-existent worktree target under symlink pointing to D:\Secret is rejected.
+	if _, err := g.AllowWorktreeTarget(`C:\Work\Repo`, `C:\Work\LinkOut\new-wt`); !errors.Is(err, ErrPathOutsideRoots) {
+		t.Fatalf("AllowWorktreeTarget(LinkOut/new-wt) err = %v, want ErrPathOutsideRoots", err)
+	}
+
+	// Dangling symlink on Windows rejected.
+	if _, err := g.AllowWorktreeTarget(`C:\Work\Repo`, `C:\Work\Dangling`); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("AllowWorktreeTarget(Dangling) err = %v, want ErrInvalidPath", err)
+	}
+
+	// Invalid root rejected in NewForOS.
+	if _, err := NewForOS([]string{`\\server\share`}, "windows"); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("NewForOS(UNC root) err = %v, want ErrInvalidPath", err)
+	}
+}
+
+func equalFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
