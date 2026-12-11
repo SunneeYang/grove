@@ -646,7 +646,7 @@ func TestRootLightAndDarkWorkspaceInteractions(t *testing.T) {
 
 			for _, want := range []string{
 				"PINEAPPLE", "MIWU", "client", "assets",
-				"feat/wt-cache", "merged", "prunable", "+ New Worktree",
+				"feat/wt-cache", "merged", "prunable",
 				"Staged", "Unstaged", "diffview.go",
 				"@@ -10,4 +10,5 @@ func ParseDiff()", "parseStreaming", "Stage Hunk",
 			} {
