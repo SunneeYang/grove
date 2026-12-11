@@ -5,28 +5,32 @@
 <h1 align="center">Grove for VS Code</h1>
 
 <p align="center">
-  <strong>Calm, high-density multi-repo &amp; worktree control plane, rich spreadsheet/image/AST diffs, 8-color Commit Graph, and Git Flow — powered by Grove's pure-Go sidecar.</strong><br />
+  <strong>Calm, high-density multi-host &amp; multi-repo Git control plane, rich spreadsheet/image/AST diffs, 8-color Commit Graph, and Git Flow — powered by Grove's pure-Go sidecar.</strong><br />
   Works seamlessly in VS Code, Cursor, Windsurf, and Antigravity.
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/SunneeYang/grove/main/docs/images/vscode-dark.png" alt="Grove for VS Code — Plan C 1+2 Commit Graph and Semantic AST Diff" width="100%" />
+  <img src="https://raw.githubusercontent.com/SunneeYang/grove/main/docs/images/vscode-dark.png" alt="Grove for VS Code — Commit Graph and Semantic AST Diff" width="100%" />
 </p>
 
 <p align="center">
-  <sub>Plan C (1 + 2) seamless three-column workbench · <a href="https://raw.githubusercontent.com/SunneeYang/grove/main/docs/images/vscode-dark.png">Dark (Commit Graph &amp; Semantic AST)</a> · <a href="https://raw.githubusercontent.com/SunneeYang/grove/main/docs/images/vscode-light.png">Light (Local Changes &amp; Mova Table Diff)</a></sub>
+  <sub>Seamless three-column workbench · <a href="https://raw.githubusercontent.com/SunneeYang/grove/main/docs/images/vscode-dark.png">Dark (Commit Graph &amp; Semantic AST)</a> · <a href="https://raw.githubusercontent.com/SunneeYang/grove/main/docs/images/vscode-light.png">Light (Local Changes &amp; Mova Table Diff)</a></sub>
 </p>
 
 ---
 
-## Plan C (1 + 2) Seamless Three-Column Layout
+## Seamless Three-Column Workbench
 
 Grove coexists peacefully with VS Code's built-in Source Control — zero duplicate sidebars, zero teleporting trees:
 
-- **Col 1 · Native Primary Sidebar (`Workspaces & Worktrees`)**: Scans 20+ repositories grouped by folder with `All / Dirty / WT / Health` filtering, **Follow Active Editor** auto-sync, cancellable `Fetch All` / `Pull All FF`, and one-click **Open Worktree in New Window** or safe removal.
-- **Col 2 + Col 3 · Singleton `Grove Workbench` Tab (`⌥⇧G` / `Alt+Shift+G`)**:
-  - **Col 2 (`Repo Navigator`)**: `[repo] [LFS] [Flow ▾]` sub-header, collapsible slash-delimited branch folders, drag-to-branch Merge/Rebase, Remotes, Tags, and Stashes.
-  - **Col 3 (`Main Stage`)**: `Local Changes` (Unstaged/Staged split + `50/72` Commit Composer), virtualized **8-color Commit Graph**, `A ↔ B` range compare, and a non-blocking Conflict Banner that opens VS Code's native Merge Editor.
+- **Native Primary Sidebar (`Workspaces & Worktrees`)**: Scans 20+ local and remote repositories grouped by host and folder with `All / Dirty / WT / Health` filtering, **Host Scope** switching, **Group / Activity** sorting, **Pinned** repos, **Hide Repo / Dir** with a collapsible **Hidden** drawer, **Follow Active Editor** auto-sync, scoped `Fetch All` / `Pull All FF`, host actions (`Refresh`, `Fetch All on Host`, `Reconnect / Disconnect`, `Upgrade Remote Grove`, `Copy Remote Path`), and one-click **Open Worktree in New Window** or safe removal.
+- **Singleton `Grove Workbench` Tab (`⌥⇧G` / `Alt+Shift+G`)**:
+  - **Repo Navigator**: `[repo] [LFS] [Flow ▾]` sub-header, collapsible slash-delimited branch folders, drag-to-branch Merge/Rebase, Remotes, Tags, and Stashes.
+  - **Main Stage**: `Local Changes` (Unstaged/Staged split + `50/72` Commit Composer), virtualized **8-color Commit Graph**, `A ↔ B` range compare, and a non-blocking Conflict Banner that opens VS Code's native Merge Editor.
+
+## Multi-Host Remote Computers
+
+Manage repositories across your local machine, **LAN Peer computers** (macOS / Windows via mTLS pairing with a 6-digit invite and multi-directory root subset scoping), and **Linux SSH servers** (auto-bootstrapped or reused `grove` agent with `inotify` watching and multi-directory remote roots) directly from the sidebar and **Grove: Remote Computers & Access**.
 
 ## Rich & Semantic Diff Lenses
 

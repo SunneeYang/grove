@@ -1,9 +1,8 @@
 # Grove — 多主机远程控制面架构与实现方案
 
-> **文档状态**：Proposed（设计草案）  
-> **目标版本**：`v0.5.0+`  
-> **适用范围**：`cmd/grove-gui`（macOS/Windows 原生 GUI）、`cmd/grove`（TUI + CLI）、`internal/app`、`internal/remote`、`internal/core`  
-> **设计原则**：沿用 Grove「纯 Go · 零 cgo · 零额外重依赖 · 逻辑与 UI 彻底分离」基线，**不修改 `internal/core` 的 Git/Diff 业务语义**，用一套统一 RPC 协议同时承载桌面端直连与 Linux SSH 接入。
+> **文档状态**：已实现（Shipped · 已合并至 `main`）  
+> **适用范围**：`cmd/grove-gui`（macOS/Windows 原生 GUI）、`cmd/grove`（TUI + CLI + `serve` / `remote-serve`）、`extensions/vscode`（VS Code 系扩展）、`internal/app`、`internal/remote`、`internal/core`  
+> **设计原则**：沿用 Grove「纯 Go · 零 cgo · 零额外重依赖 · 逻辑与 UI 彻底分离」基线，**不修改 `internal/core` 的 Git/Diff 业务语义**，用一套统一 RPC 协议与共享 `internal/remote/runtime` 控制层同时承载桌面端直连与 Linux SSH 接入。
 
 ---
 
@@ -397,3 +396,12 @@ allow_auto_start = false            # 默认每次启动远端服务均询问；
 2. **大图片 / 表格 Diff 单帧体积过大**：复用现有 `diff.max_file_bytes` 阈值保护，并强制限制 RPC 单帧上限（`32 MiB`）与超时；后续如遇超大资产可扩展分块流式帧。
 3. **内网/无外网环境无法从 GitHub 下载 Linux 二进制**：SSH 配置支持 `upload_source` 指向内网 HTTP 镜像或本地文件路径，并允许管理员手工预置 `remote_bin`。
 4. **Linux `inotify` watch 数量耗尽**：在 `watcher_linux.go` 中监控 `ENOSPC`，超限时自动停止继续注册新 watch 并通过 `event` 告知客户端该主机降级为焦点/手动刷新模式，避免静默失灵。
+
+---
+
+## 11. 落地演进与架构补充（Shipped）
+
+1. **共享运行时控制层（`internal/remote/runtime`）**：抽取桌面 GUI、TUI、CLI 与 VS Code Sidecar 共用的多主机运行时管理器，由 `internal/arch_test.go`（`TestFrontendsUseRemoteRuntime` / `TestCoreDoesNotImportRemote` / `TestRemoteDoesNotImportUI`）强守卫，避免前端重复维护传输与会话生命周期。
+2. **Peer / Daemon 多目录子集收窄（`pathguard.Guard.RestrictToSubset`）**：`LockedRoots=true` 的 Peer 与 Unix Daemon 会话支持接收客户端 `HelloRequest.Roots`，先在服务端展开 `~/` 并校验为服务端允许根目录的合法子集，同时所有仓访问、Worktree 创建与扫描仍持续校验 `Handler` 的实时共享 Guard，确保 `Handler.UpdateRoots` 撤权立即生效（并保留主仓仍在有效根目录下的关联 Worktree）。
+3. **JumpServer 与上传稳定性加固**：SSH 引导链路隔离登录 banner / JumpServer stdout 噪声并加固远端 Linux Agent 上传重试与校验。
+4. **每主机可见性与共享过滤**：`config.HostConfig` 支持独立的 `hidden_repos`、`hidden_dirs`、`pinned_repos` 与 `collapsed_groups`；`internal/app/workspace_filter.go` 与 `internal/remote/runtime.Manager.FetchHost` 共享跨 OS 可见性过滤逻辑，避免对已过滤为空的仓库列表回退重扫。

@@ -1,8 +1,8 @@
 # Grove for VS Code — 需求、UX/UI 与架构设计规范
 
-> **文档状态**：已实现并端到端验证（`v0.5.0` · Plan C `1 + 2` 无缝三栏 + Git Flow + 真实 Grove 图标体系 + React 19 Webview + 全链路性能优化）  
-> **配套文档**：[DESIGN.md](DESIGN.md)（纯 Go 核心与无头应用层）· [DESIGN_VISUAL.md](DESIGN_VISUAL.md)（macOS/Windows GUI）· [DESIGN_TUI.md](DESIGN_TUI.md)（终端驾驶舱 TUI）  
-> **适用宿主**：VS Code 系全家族（Visual Studio Code / Cursor / Windsurf / Antigravity），统一一套 VSIX + 平台对应 `grove` 纯 Go Sidecar。
+> **文档状态**：已实现并端到端验证（`sunneeyang.grove-git` · Plan C `1 + 2` 无缝三栏 + 多主机远程控制面 + Git Flow + React 19 Webview + GitHub Actions OIDC Trusted Publishing）  
+> **配套文档**：[DESIGN.md](DESIGN.md)（纯 Go 核心与无头应用层）· [DESIGN_VISUAL.md](DESIGN_VISUAL.md)（macOS/Windows GUI）· [DESIGN_TUI.md](DESIGN_TUI.md)（终端驾驶舱 TUI）· [docs/DESIGN_REMOTE_HOSTS.md](docs/DESIGN_REMOTE_HOSTS.md)（多主机远程架构）  
+> **适用宿主**：VS Code 系全家族（Visual Studio Code / Cursor / Windsurf / Antigravity），按平台发布 4 个专属 VSIX（内置对应平台 `grove` 纯 Go Sidecar）。
 
 ---
 
@@ -52,12 +52,14 @@ Plan C 将 VS Code 原生 Primary Sidebar 直接作为 Grove 经典三栏布局�
 ### 2.1 Col 1：VS Code 原生 Primary Sidebar（唯一归属：`Workspaces & Worktrees`）
 - **API**：原生 `TreeView`（零 Webview 内存开销、秒开、切回写代码时依然常驻）。
 - **View Title Actions**：
+  - `Switch Host Scope`（`grove.selectHostScope`，多主机时切换 `All Hosts` 或聚焦单台主机）
+  - `Toggle Sort (Group / Activity)`（`grove.toggleRepoSort`，持久化 `[ui].repo_sort`）
   - `Filter`（`All` / `Dirty` / `WT` / `Health` 切换）
   - `Follow Active Editor` 开关（默认开启：切换任意代码 Tab 自动高亮所属 repo/worktree 并同步状态栏；点击锁定后固定焦点仓）
-  - `Fetch All` / `Pull All FF`（走 `vscode.window.withProgress` 可取消进度通知，失败项汇总为可点击直跳列表）
+  - `Fetch All` / `Pull All FF`（按当前 Host Scope 并排除隐藏项，走 `vscode.window.withProgress` 可取消进度通知，失败项汇总为可点击直跳列表）
   - `Open Grove Workbench`（一键聚焦/打开主 Tab）
-- **单行态势信息**：仓库名 + 分支名（`TreeItem.description` 弱化显示）+ 仅在脏/冲突/健康告警时显色的状态徽章；展开直接显示 Linked Worktrees（含 `WT` / `merged` / `prunable` 标签）。
-- **行内与右键动作**：点击仓库同步主 Tab 上下文；Worktree 行内支持 **Open in New Window**（`vscode.openFolder(..., { forceNewWindow: true })`）、**Create Worktree**、**Safe Remove**（脏 Worktree 强制弹原生模态确认，禁止删主仓）。
+- **单行态势信息与减噪分区**：顶部渲染当前 Host Scope 内的 **Pinned** 置顶区（支持 `Pin / Unpin Repository`），仓库行弱化展示分支名与状态徽章并收敛展示 Linked Worktrees，底部提供可折叠 **`Hidden (N)`** 抽屉（支持 `Hide Repository` / `Hide Group` 与一键 `Unhide`）。
+- **行内与右键动作**：点击仓库同步主 Tab 上下文；Worktree 行内支持 **Open in New Window**（`vscode.openFolder(..., { forceNewWindow: true })`）、**Create Worktree**、**Safe Remove**（脏 Worktree 强制弹原生模态确认，禁止删主仓）；配置远端主机时树自动升维为 `Host → Group → Repo → Worktree`，提供主机级 `Refresh Host`、`Fetch All on Host`、`Reconnect / Disconnect`、`Upgrade Remote Grove…`、`Remove Remote Host` 与 `Copy Remote Path`，并在 Webview 内集成 **`Grove: Remote Computers & Access`** 设置面板（支持 Peer 与 SSH 多目录远端根路径原样编辑）。
 - **收起侧栏时的无缝兜底**：当用户按 `⌘B` 隐藏 VS Code 侧栏（或单仓专注模式）时，主 Tab 顶栏中央的状态胶囊（`grove / feature/mooneye · ⌘K`）仍可通过原生 `QuickPick` 秒切仓库与 Worktree。
 
 ### 2.2 主编辑区：Grove Workbench（单例 `WebviewPanel`，可拆屏/固定）
@@ -164,7 +166,7 @@ Webview 严禁硬编码独立深色/浅色背景；全部中性表面、边框�
 
 | 命名空间 | Request（Extension → Sidecar） | Notification（Sidecar → Extension） | 对应后端模块 |
 | :--- | :--- | :--- | :--- |
-| `workspace.*` | `scan`, `refreshRepo`（含 `fetch`）, `addRoot`, `batchFetch`, `batchPullFF`, `cancelBatch` | `workspace.discovered`, `workspace.repoUpdated`, `watcher.repoChanged`, `batch.progress` | [runtime.go](internal/app/runtime.go), [watcher_coord.go](internal/app/watcher_coord.go) |
+| `workspace.*` | `scan`, `refreshRepo`（含 `fetch`）, `addRoot`, `batchFetch`（支持 `hostScope`）, `batchPullFF`（支持 `hostScope`）, `cancelBatch`, `setRepoSort`, `togglePinRepo`, `hideRepo`, `hideDir`, `unhideEntry` | `workspace.discovered`, `workspace.repoUpdated`, `watcher.repoChanged`, `batch.progress` | [runtime.go](internal/app/runtime.go), [watcher_coord.go](internal/app/watcher_coord.go), [workspace_filter.go](internal/app/workspace_filter.go) |
 | `repo.*` | `loadSnapshot`（含 `forceRefresh`/`includeTags`）, `loadTags`, `scanOperations` | — | [loader.go](internal/app/loader.go), [cache.go](internal/app/cache.go) |
 | `diff.*` | `listChanges`, `getFile`（含 `fullFile`/`status`/`oldPath`）, `computePixel`, `getCommitFiles`, `getRangeFiles`, `getContent`, `stage`, `unstage`, `stageHunk`, `discardHunk`, `discardFiles`, `commit`, `push`, `buildMRURL` | `diff.preview`（Phase 1 两阶段渐进推送） | `internal/core/diff`, [diff_layout.go](internal/app/diff_layout.go), [table_view.go](internal/app/table_view.go) |
 | `history.*` | `listCommits`, `searchCommits` | — | `internal/core/history` |
@@ -173,6 +175,7 @@ Webview 严禁硬编码独立深色/浅色背景；全部中性表面、边框�
 | `gitflow.*` | `detect`, `init`, `start`, `finish` | — | `internal/core/gitflow`, [branch_ops.go](internal/app/branch_ops.go) |
 | `stash.*` / `lfs.*` / `health.*` | `stash.{list,create,apply,pop,drop,files}`, `lfs.{status,files,locks,lock,unlock,pull,track,untrack,prune}`, `health.{inspect,apply}` | — | `internal/core/{stash,lfs,health}`, [lfs.go](internal/app/lfs.go) |
 | `auth.*` / `config.*` | `config.{get,save}`, `auth.{toolchainStatus,identityGet,identitySet,credentialsList,credentialsStore,credentialsDelete,sshKeysList,sshKeyGenerate,sshKeyTest}` | `askpass.prompt`（双向 JSON-RPC 请求） | `internal/core/auth`, [config_store.go](internal/app/config_store.go), [askpass.go](internal/core/gitexec/askpass.go) |
+| `remote.*` | `listHosts`, `refreshHost`, `fetchHost`, `reconnectHost`, `disconnectHost`, `upgradeHost`, `pairPeer`, `probeSSH`, `saveHost`, `removeHost`, `toggleHost`, `serverStatus`, `rescanInterfaces`, `toggleServer`, `saveServer`, `generatePairingInvite`, `cancelPairingInvite`, `revokeClient` | 主机状态与远端仓库流式变更通知 | `internal/remote/runtime` |
 
 ### 7.3 仓库目录规划与分发策略
 ```text
@@ -182,15 +185,18 @@ grove/
 │   ├── serve_handlers.go        # 全命名空间方法分发、非全文件载荷裁剪、16 槽热缓存与写操作精确失效
 │   └── serve_test.go            # -race 单元与真实临时仓集成测试
 ├── scripts/
-│   └── package-vscode.sh        # 多平台 VSIX 打包脚本（内置 bin/<platform>-<arch>/grove[.exe]）
+│   ├── package-vscode.sh        # 多平台 VSIX 打包脚本（内置 bin/<platform>-<arch>/grove[.exe]）
+│   └── publish-vscode.sh        # VSIX 校验与 GitHub Actions OIDC Trusted Publishing 发布脚本
+├── .github/workflows/
+│   └── publish-vscode.yml       # tag / 手动触发：测试、打包 4 平台 VSIX 并并行发布至 Marketplace & Open VSX
 └── extensions/vscode/
-    ├── package.json             # Extension 清单、contributes (Activity Bar/TreeView/Commands/Keybindings/CustomEditors/Settings)
-    ├── media/                   # Grove.svg 导出图标 + Activity Bar 单色模板 SVG + icons.go 共享 SVG Sprite
+    ├── package.json             # Extension 清单（sunneeyang.grove-git）、contributes (Activity Bar/TreeView/Commands/Keybindings/CustomEditors/Settings)
+    ├── media/                   # Grove.svg 导出图标 (grove-icon.png) + Activity Bar 单色模板 SVG (grove-activity.svg)
     ├── shared/protocol.ts       # 前后端共享 JSON-RPC 与 Host↔Webview 消息契约
     ├── src/
     │   ├── extension.ts         # 激活入口、Follow Active Editor（80ms 防抖）、Status Bar、QuickPick、AskPass 桥接、写后回刷
     │   ├── sidecar.ts           # grove serve 子进程管理、O(1) 分块帧解析器、断线自愈与流式事件分发
-    │   ├── fleetTree.ts         # Col 1 原生 Workspaces & Worktrees TreeView
+    │   ├── fleetTree.ts         # Col 1 原生多主机 Workspaces & Worktrees TreeView
     │   ├── contentProvider.ts   # `grove-git://` 虚拟文档（驱动原生 vscode.diff）
     │   ├── customEditors.ts     # 独立 Table / Image / Semantic Diff 页签注册
     │   ├── gitFlowCommands.ts   # 原生 QuickPick/InputBox Git Flow 命令族
@@ -198,8 +204,9 @@ grove/
     ├── test/                    # Vitest 单元测试 + 真实 `bin/grove serve --stdio` 端到端套件 (`e2e_sidecar.test.ts`)
     └── webview/                 # React 19 + TypeScript + Vite 单 bundle（@tanstack/react-virtual + 原生 CSS 变量）
         ├── src/tokens.css       # --vscode-* → --g-* 宿主融合桥接与 Quiet Precision 样式
+        ├── src/icons/           # GroveIcons.tsx（内联对齐 cmd/grove-gui/views/icons.go 的 1.25px 线性图标）
         ├── src/store/           # 细粒度 `useSyncExternalStore` 切片（含 `snapshotRevision` 实时驱动提交图同步）
-        ├── src/components/      # TopToolbar / RepoNavigator (含 Flow▾) / ChangesStage / CommitGraphStage / CompareStage / GitFlowDialog / HealthDialog / AuthSettingsView
+        ├── src/components/      # TopToolbar / RepoNavigator (含 Flow▾) / ChangesStage / CommitGraphStage / CompareStage / GitFlowDialog / HealthDialog / AuthSettingsView / RemoteSettingsView
         └── src/lenses/          # TableLens (Mova + Inspector) / ImageLens (Onion + Pixel) / SemanticAstLens / LfsPointerCard
 ```
 
@@ -213,14 +220,14 @@ grove/
   5. **流式首屏编队树**：`workspace.scan` 先推 `workspace.discovered` 秒出仓库骨架（26 仓 **`0.5 ms`**），再经 `workspace.repoUpdated` 逐仓流式回填。
 
 **分发与 Bundled Git 协同**：
-- 通过 `make vscode-vsix`（`scripts/package-vscode.sh`）产出平台专属 VSIX（`darwin-arm64` / `darwin-x64` / `win32-x64` / `win32-arm64`，约 `9.9 MB`），内置对应平台的 `grove` 可执行文件；自动探测系统 Git 或已安装的 `Grove.app` 内置 Git，与桌面端共享 `~/.config/grove/config.toml`。
+- 通过 `make vscode-vsix`（`scripts/package-vscode.sh`）产出 4 个平台专属 VSIX（`darwin-arm64` / `darwin-x64` / `win32-x64` / `win32-arm64`，约 `10 MB`），内置对应平台的 `grove` 可执行文件；由 `.github/workflows/publish-vscode.yml` 经 GitHub Actions OIDC Trusted Publishing（零长期 PAT）并行发布至 **VS Code Marketplace** 与 **Open VSX**（扩展 ID `sunneeyang.grove-git`）；自动探测系统 Git 或已安装的 `Grove.app` 内置 Git，与桌面端共享 `~/.config/grove/config.toml`。
 
 ---
 
-## 8. 交付状态与实测基线（v0.5.0）
+## 8. 交付状态与实测基线
 
 | 里程碑 / 指标 | 状态 | 实测结果 |
 | :--- | :--- | :--- |
-| **M1–M4 全链路功能与打包** | 已完成 | `cmd/grove/serve*.go` + `extensions/vscode`（Col 1 树、Plan C 主工作台、Git Flow、4 大 Diff 透镜、Git & Auth、`scripts/package-vscode.sh`）全量落地并产出 `grove-vscode-v0.4.0-darwin-arm64.vsix`（14 文件，9.89 MB） |
-| **自动化验证** | 全绿 | `go test -race ./cmd/grove/... ./internal`（含 `arch_test`）、Windows `go vet`、`make vscode-test`（Host + 真实 Sidecar E2E `34/34`，Webview `15/15`） |
+| **全链路功能、多主机远端与 OIDC 发布** | 已完成 | `cmd/grove/serve*.go` + `extensions/vscode`（Col 1 多主机树、Plan C 主工作台、Remote Settings、Git Flow、4 大 Diff 透镜、Git & Auth、OIDC Trusted Publishing CI）全量落地，4 平台 VSIX 均通过校验并发布为 `sunneeyang.grove-git` |
+| **自动化验证** | 全绿 | `go test -race ./...`（含 `arch_test`）、`make vscode-test`（Host + 真实 Sidecar E2E `39/39`，Webview `20/20`） |
 | **性能基线（26 仓实测）** | 已达标 | Col 1 侧栏首屏 `0.5 ms`（原 `241.3 ms`，**480×**）；热切仓 `0.6 ms`（原 `22.0 ms`，**36×**）；单文件 Diff 体积 `104 KB`（原 `2.76 MB`，**-96.2%**）；热切文件 `0.6 ms`（原 `80.0 ms`，**133×**） |

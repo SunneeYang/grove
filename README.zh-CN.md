@@ -11,14 +11,14 @@
 <h1 align="center">Grove</h1>
 
 <p align="center">
-  <strong>一套无头纯 Go Git 引擎，驱动四端精密工作面。</strong><br />
-  面向多仓库、并发 AI Worktree、策划配置表与美术资产的工程控制面——<br />
+  <strong>一套无头纯 Go Git 引擎，驱动四端精密工作面，贯通本机与多台远端主机。</strong><br />
+  面向多主机、多仓库、并发 AI Worktree、策划配置表与美术资产的工程控制面——<br />
   统一交付原生桌面 GUI、VS Code 系扩展、终端驾驶舱 TUI 与脚本化 CLI。
 </p>
 
 <p align="center">
   <a href="https://github.com/SunneeYang/grove/releases/latest"><img src="https://img.shields.io/github/v/release/SunneeYang/grove?style=flat-square&amp;color=14B8A6&amp;labelColor=181A1F" alt="最新版本" /></a>
-  <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS%20%C2%B7%20Windows-0D9488?style=flat-square&amp;labelColor=181A1F" alt="macOS 与 Windows" />
+  <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20CLI-0D9488?style=flat-square&amp;labelColor=181A1F" alt="macOS、Windows 与 Linux CLI" />
   <img src="https://img.shields.io/badge/%E5%9B%9B%E7%AB%AF-GUI%20%C2%B7%20VS%20Code%20%C2%B7%20TUI%20%C2%B7%20CLI-0F766E?style=flat-square&amp;labelColor=181A1F" alt="四端形态" />
   <img src="https://img.shields.io/badge/%E7%BA%AF%20Go-CGO__ENABLED%3D0-334155?style=flat-square&amp;labelColor=181A1F" alt="纯 Go 零 cgo" />
   <img src="https://img.shields.io/badge/Tree--sitter-18%20%E7%A7%8D%20MIT%20%E8%AF%AD%E6%B3%95-334155?style=flat-square&amp;labelColor=181A1F" alt="18 种 MIT Tree-sitter 语法" />
@@ -54,35 +54,35 @@
 
 ## 为什么做 Grove？
 
-AI Agent 深度参与编码后，本地开发早已从单仓库演变为 **20+ 关联仓库并行**、**十余 GB 美术/配置大仓**，以及持续创建和切换的 **并发 Git Worktree**。传统单仓 GUI 依赖常驻轮询、容易被隐藏 Agent refs 污染提交图，面对 `.xlsx` 配置表和图片更是只剩一句 `Binary files differ`。
+AI Agent 深度参与编码后，日常开发早已从单仓库演变为 **20+ 关联仓库并行**、**十余 GB 美术/配置大仓**、**并发 Git Worktree**，以及**分布在 macOS、Windows 与 Linux 多台机器上的研发环境**。传统单仓 GUI 依赖常驻轮询、容易被隐藏 Agent refs 污染提交图，面对 `.xlsx` 配置表和图片更是只剩一句 `Binary files differ`。
 
-Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、零 `libgit2`，以一套彻底无头化的纯 Go 引擎（`internal/app` + `internal/core`）驱动四端，桌面版开箱内置 `Git 2.56.1` · `Git LFS 3.8.1` · `GCM 2.9.1`。
+Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、零 `libgit2`，以一套彻底无头化的纯 Go 引擎（`internal/app` + `internal/core` + `internal/remote`）驱动四端，桌面版开箱内置 `Git 2.56.1` · `Git LFS 3.8.1` · `GCM 2.9.1`。
 
 ---
 
 ## 四端形态，一套核心
 
-四端共享同一套 `internal/app` 工作流、有界热缓存、`~/.config/grove/config.toml`、系统钥匙串凭证与零额外二进制交互式 AskPass IPC。
+四端共享同一套 `internal/app` 工作流、`internal/remote/runtime` 多主机远程引擎、有界热缓存、`~/.config/grove/config.toml`、系统钥匙串凭证与零额外二进制交互式 AskPass IPC。
 
 <table>
   <tr>
     <td width="50%" valign="top">
       <strong>原生桌面 GUI</strong> <sub>macOS Metal · Windows 预览</sub><br />
-      <p>基于 <a href="https://github.com/egoist/mygo">MyGo</a> 原生 GPU 直绘（零 WebView），配备 macOS 侧边栏毛玻璃、Fork 风格三栏工作台、<code>⌘K</code> 全局命令面板、分支拖拽 Merge/Rebase 与内置 Git/LFS/GCM。</p>
+      <p>基于 <a href="https://github.com/egoist/mygo">MyGo</a> 原生 GPU 直绘（零 WebView），配备 macOS 侧边栏毛玻璃、多主机侧栏（Host Scope 聚焦、置顶、活跃度排序与隐藏抽屉）、<code>⌘K</code> 全局命令面板、分支拖拽 Merge/Rebase 与内置 Git/LFS/GCM。</p>
     </td>
     <td width="50%" valign="top">
       <strong>VS Code 系扩展</strong> <sub>VS Code · Cursor · Windsurf · Antigravity</sub><br />
-      <p><strong>Plan C（1 + 2）</strong>无缝三栏：Col 1 独占原生侧边栏（<code>Workspaces &amp; Worktrees</code>），主编辑区 React 19 工作台承载 Col 2（<code>Repo Navigator + Flow ▾</code>）与 Col 3（<code>Main Stage</code>），底层由 <code>grove serve --stdio</code> 驱动。</p>
+      <p>原生侧栏 + 主工作台无缝三栏：原生 Primary Sidebar 承载本机与远端 <code>Workspaces &amp; Worktrees</code> 编队树（支持 Host Scope、置顶、活跃度排序与隐藏抽屉），主编辑区 React 19 工作台承载 <code>Repo Navigator + Flow ▾</code> 与 <code>Main Stage</code>，底层由 <code>grove serve --stdio</code> 驱动。</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>Grove 2.0 终端驾驶舱 TUI</strong> <sub>Bubble Tea · 全量鼠标</sub><br />
-      <p>三档响应式终端工作台（<code>Wide ≥132</code> / <code>Medium 96–131</code> / <code>Narrow &lt;96</code>），1:1 对齐 GUI 能力：<code>Ctrl+K</code> 命令面板、斜杠分支树、终端内设置与 AskPass、Minimap 拖拽及半块图片/表格 Diff。</p>
+      <strong>终端驾驶舱 TUI</strong> <sub>Bubble Tea · 全量鼠标</sub><br />
+      <p>三档响应式终端工作台（<code>Wide ≥132</code> / <code>Medium 96–131</code> / <code>Narrow &lt;96</code>），完整支持多主机树（Host Scope、置顶、活跃度排序与隐藏抽屉）、<code>Ctrl+K</code> 命令面板、斜杠分支树、终端内远程/凭证设置与 AskPass、Minimap 拖拽及半块图片/表格 Diff。</p>
     </td>
     <td width="50%" valign="top">
-      <strong>脚本化 CLI 与 JSON-RPC Sidecar</strong> <sub>自动化 · 生态扩展</sub><br />
-      <p>直接调用 <code>grove status / dirty / fetch / health / clean</code> 融入脚本流水线，或通过 <code>grove serve --stdio</code> 的 Content-Length JSON-RPC 2.0 协议接入任意前端。</p>
+      <strong>脚本化 CLI 与远端 Agent</strong> <sub>自动化 · Linux SSH</sub><br />
+      <p>调用 <code>grove [--host &lt;id&gt;] status / dirty / fetch / health / clean</code> 融入脚本流水线，通过 <code>grove serve --stdio</code> 驱动 VS Code 扩展，或通过 <code>grove remote-serve</code> 提供远端托管服务。</p>
     </td>
   </tr>
 </table>
@@ -95,9 +95,9 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
   <tr>
     <td width="50%">
       <a href="docs/images/vscode-dark.png">
-        <img src="docs/images/vscode-dark.png" alt="Grove VS Code 扩展深色模式 — Plan C 1+2 提交图与语义 AST Diff" />
+        <img src="docs/images/vscode-dark.png" alt="Grove VS Code 扩展深色模式 — 提交图与语义 AST Diff" />
       </a>
-      <p align="center"><strong>VS Code 扩展 — 提交图与语义 AST Diff</strong><br /><sub>Plan C（1+2）原生编队侧栏、Git Flow、8 色 SVG 提交图、移动块对照与 Minimap。</sub></p>
+      <p align="center"><strong>VS Code 扩展 — 提交图与语义 AST Diff</strong><br /><sub>原生编队侧栏、Git Flow、8 色 SVG 提交图、移动块对照与 Minimap。</sub></p>
     </td>
     <td width="50%">
       <a href="docs/images/vscode-light.png">
@@ -133,9 +133,9 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/tui-dark.png" />
         <source media="(prefers-color-scheme: light)" srcset="docs/images/tui-light.png" />
-        <img src="docs/images/tui-dark.png" alt="Grove 2.0 TUI 三栏终端驾驶舱深浅色预览" />
+        <img src="docs/images/tui-dark.png" alt="Grove 终端驾驶舱三栏深浅色预览" />
       </picture>
-      <p align="center"><strong>Grove 2.0 终端驾驶舱</strong><br /><sub>1:1 Quiet Precision 终端体验，支持分支折叠树、鼠标 Minimap 拖拽与富 Diff（<a href="docs/images/tui-dark.png">深色</a> · <a href="docs/images/tui-light.png">浅色</a>）。</sub></p>
+      <p align="center"><strong>终端驾驶舱 TUI</strong><br /><sub>Quiet Precision 终端工作台，支持分支折叠树、鼠标 Minimap 拖拽与富 Diff（<a href="docs/images/tui-dark.png">深色</a> · <a href="docs/images/tui-light.png">浅色</a>）。</sub></p>
     </td>
   </tr>
   <tr>
@@ -158,13 +158,14 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
 
 ## 核心能力
 
-### 1. 多仓编队与 Worktree 一等公民
-- **跨平台事件驱动零轮询** — macOS `kqueue` 与 Windows `ReadDirectoryChangesW` 监听 `.git` 变更，自动过滤 `refs/orca/*` 等 Agent 检查点噪声，只刷受影响仓库，交互操作始终优先于后台扫描。
-- **Worktree 全生命周期** — 仓库下树形展开关联 Worktree 与 `merged / prunable` 徽章，内置 16 槽热缓存极速切换，自定义路径模板，安全删除拦截脏 Worktree 且禁删主仓。
-- **可取消批量同步** — 工作区级 `Fetch All` 与 `Pull All FF`，支持实时进度、一键 `Stop` 中止及可点击直跳失败/跳过项的批量报告。
+### 1. 多主机编队、侧栏减噪与 Worktree 一等公民
+- **多主机远程控制面** — 在同一棵 `Host → Group → Repo → Worktree` 树中纳管本机仓库、**macOS / Windows 局域网 Peer 主机**（6 位邀请码 mTLS 配对，支持多目录子集收窄）以及 **Linux SSH 服务器**（纯 Go 探测、Ed25519 验签自动上传/复用 Agent、`inotify` 实时监听、Unix 守护进程复用，兼容 `~/.ssh/config`、`ProxyJump` 与 JumpServer），GUI / VS Code / TUI / CLI（`--host`）全端贯通。
+- **高信噪比侧栏管理（GUI · VS Code · TUI 全端一致）** — 支持 **Host Scope** 切换（查看全部或聚焦单台主机）、按主机**置顶常用仓**、**分组 / 活跃度**一键切换排序、一键全折叠/展开、**隐藏单仓或整个目录**（`hidden_repos` / `hidden_dirs`，附底部可折叠隐藏抽屉随时恢复），以及多目录远端根路径编辑（原样兼容 POSIX、`~/` 与 Windows 盘符路径）。
+- **跨平台事件驱动零轮询** — macOS `kqueue`、Windows `ReadDirectoryChangesW` 与 Linux `inotify` 监听 `.git` 变更，自动过滤 `refs/orca/*` 等 Agent 检查点噪声，只刷受影响仓库，交互操作始终优先于后台扫描。
+- **Worktree 全生命周期与可取消批量同步** — 仓库下收敛展示关联 Worktree 与 `merged / prunable` 徽章，内置 16 槽热缓存极速切换、自定义路径模板与脏 Worktree 安全保护；支持按当前 Host Scope 执行 `Fetch All` / `Pull All FF`、实时进度、一键 `Stop` 中止及失败直跳报告。
 
 ### 2. 全内置纯 Go 富媒体与语义 Diff 引擎
-全部 Diff 在后台异步执行并支持随时取消，底层依托**持久 `git cat-file --batch` 连接池**、单次解析 Tree-sitter 池化、字节限额 LRU 缓存与**两阶段渐进管线**——首屏秒出原始预览，后台叠加高亮与结构分析且**不重置滚动位置**。
+全部 Diff 在后台异步执行并支持随时取消，底层依托**持久 `git cat-file --batch` 连接池**、单次解析 Tree-sitter 池化、字节限额 LRU 缓存与**渐进渲染管线**——首屏秒出原始预览，后台叠加高亮与结构分析且**不重置滚动位置**。
 
 | 差异透镜 | 零外部依赖内置能力 |
 | :--- | :--- |
@@ -183,13 +184,13 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
 
 ## VS Code 系扩展
 
-专为 **VS Code / Cursor / Windsurf / Antigravity** 打造的 **Plan C（1 + 2）无缝三栏**架构——零重复侧栏、零导航瞬移（详参见 [DESIGN_VSCODE.md](DESIGN_VSCODE.md)）：
+专为 **VS Code / Cursor / Windsurf / Antigravity** 打造（扩展 ID `sunneeyang.grove-git`，已上架 [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=sunneeyang.grove-git) 与 [Open VSX](https://open-vsx.org/extension/sunneeyang/grove-git)），采用原生侧栏 + 主工作台无缝三栏布局，零重复侧栏、零导航瞬移：
 
 ```text
 ┌──────────┬────────────────────────────────────────────────────────────────┐
-│ Col 1    │ 主编辑区 · Grove Workbench（React 19 + @tanstack/react-virtual） │
-│ 原生侧栏  ├─────────────────────┬──────────────────────────────────────────┤
-│          │ Col 2 · Repo Nav    │ Col 3 · Main Stage                       │
+│ 原生侧栏  │ 主编辑区 · Grove Workbench（React 19 虚拟化工作台）             │
+│          ├─────────────────────┬──────────────────────────────────────────┤
+│ 本机与远端│ Repo Navigator      │ Main Stage                               │
 │ 多仓编队  │ [repo] [LFS] [Flow▾]│ • Local Changes + 50/72 Composer + 透镜   │
 │ 与       │ • Local Changes (N) │ • All Commits（8 色 SVG 提交图）          │
 │ Worktree │ • All Commits       │ • Compare A ↔ B                          │
@@ -199,21 +200,22 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
 ```
 
 - **代码 Diff 原生优先 + 一键语义透镜**：普通代码默认走可编辑的 `vscode.diff`（保留 LSP 跳转、断点与 AI 行内对话），标题栏一键切 Grove AST/移动块/Minimap 透镜；`.xlsx` / `.csv` / `.png` / `.svg` 直接进 Grove 表格与图片透镜。
-- **100% 宿主皮肤融合**：底色、边框、滚动条与字体全量映射 `--vscode-*` 变量，完美适配 Dark+、Light+、Catppuccin 等任意主题，同时保留松青焦点与 8 色矿物泳道辨识度。
-- **亚毫秒热路径与即时同步**：非全文件 Diff 体积直降 **96.2%**（`2.76 MB → 104 KB`）、图片 `asWebviewUri` 零 Base64、O(1) 分块帧解析、16 槽 Sidecar 热缓存、`0.5 ms` 流式侧栏首屏，且 Push / Commit / Git Flow 后提交图、Col 1 与状态栏即时同步刷新。
+- **编辑器内直管多台远端主机**：原生编队树支持本机、局域网 Peer 与 Linux SSH 主机，内置 **Grove: Remote Computers & Access** 面板完成配对、增删、重连与升级。
+- **100% 宿主皮肤融合与亚毫秒热路径**：底色、边框、滚动条与字体全量映射 `--vscode-*` 变量，配合 `104 KB` 紧凑 Diff 帧、`asWebviewUri` 零 Base64 图片直读、16 槽热缓存与 `0.5 ms` 流式侧栏首屏。
 
 ---
 
 ## 快速开始
 
-### 下载预编译发布包（[GitHub Releases](https://github.com/SunneeYang/grove/releases/latest)）
+### 安装与下载预编译发布包（[GitHub Releases](https://github.com/SunneeYang/grove/releases/latest)）
 
-| 目标平台 / 形态 | 安装包 | 使用方式 |
+| 目标平台 / 形态 | 安装包 / 插件 | 使用方式 |
 | :--- | :--- | :--- |
 | **macOS 桌面 GUI** | `Grove-v*-darwin-{arm64,amd64}.dmg` | 打开 `.dmg` 并将 `Grove.app` 拖入 `Applications` *（内置 Git + LFS + GCM）* |
 | **Windows 桌面 GUI** *（预览版）* | `Grove-v*-windows-{amd64,arm64}.zip` | 解压后直接运行 `grove-gui.exe` *（内置 Git + LFS + GCM）* |
 | **终端 TUI / CLI** | `grove-cli-v*-{darwin,windows}-{arch}.{tar.gz,zip}` | 解压并将 `grove` / `grove.exe` 放入 `$PATH` |
-| **VS Code 系扩展** | `grove-vscode-v*-{target}.vsix` | 执行 `code --install-extension grove-vscode-v*.vsix` *（同样支持 `cursor` / `windsurf` / `antigravity-ide`）* |
+| **Linux CLI / 远端 Agent** | `grove-cli-v*-linux-{amd64,arm64}.tar.gz` | 解压并将 `grove` 放入 `$PATH`（或由 Grove SSH 自动引导部署） |
+| **VS Code 系扩展** | `sunneeyang.grove-git` *（Marketplace · Open VSX · `.vsix`）* | 在扩展市场搜索 **`Grove`**（`sunneeyang.grove-git`），或执行 `code --install-extension sunneeyang.grove-git` *（同样支持 `cursor` / `windsurf` / `antigravity-ide`）* |
 
 > **macOS 首次启动提示**：预编译 `.app` 为 ad-hoc 签名，若遇系统拦截可执行 `xattr -dr com.apple.quarantine /Applications/Grove.app`。
 
@@ -243,12 +245,16 @@ make vscode-vsix            # 打包 dist/grove-vscode-v*-<platform>.vsix
 flowchart LR
     GUI["cmd/grove-gui\nMyGo 原生桌面 GUI\nmacOS Metal · Windows 预览"]
     TUI["cmd/grove\nBubble Tea TUI + CLI\n鼠标 · 命令面板 · AskPass"]
-    VSC["extensions/vscode\nVS Code 宿主 + React 19 Webview\nPlan C 1+2 · 表格/图片/AST 透镜"]
+    VSC["extensions/vscode\nVS Code 宿主 + React 19 Webview\n三栏工作台 · 表格/图片/AST 透镜"]
+
+    subgraph REMOTE["internal/remote（多主机远程控制面）"]
+        RRT["runtime · peer (mTLS) · ssh (Linux 引导)\nrpc · pathguard · server/client"]
+    end
 
     subgraph APP["internal/app（无头应用编排层 · 零 UI 依赖）"]
-        RT["runtime · config_store · watcher_coord"]
+        RT["runtime · services · config_store · watcher_coord"]
         CA["16 槽 WorktreeCache · DiffCache · CommitFilesCache"]
-        WF["loader · checkout · branch_ops · lfs · 纯投影"]
+        WF["loader · checkout · branch_ops · lfs · 可见性 · 纯投影"]
     end
 
     subgraph CORE["internal/core（纯 Go · CGO_ENABLED=0 · 零 libgit2）"]
@@ -256,23 +262,26 @@ flowchart LR
         EXEC["gitexec & eventbus\n优先级队列 · 持久 cat-file 池 · 内置 Git · AskPass IPC"]
     end
 
+    GUI --> REMOTE
+    TUI --> REMOTE
+    VSC -- "JSON-RPC 2.0\ngrove serve --stdio" --> REMOTE
     GUI --> APP
     TUI --> APP
-    VSC -- "JSON-RPC 2.0\ngrove serve --stdio" --> APP
+    REMOTE --> APP
     APP --> CORE
     SVC --> EXEC
 ```
 
-| 实测关键路径 | 优化后实测 | 核心机制 |
+| 关键路径 | 实测表现 | 核心机制 |
 | :--- | :--- | :--- |
-| **VS Code Col 1 首屏出树（26 仓）** | **`0.5 ms`** *（原 `241.3 ms`，**480×**）* | `workspace.discovered` 秒出骨架 + `workspace.repoUpdated` 流式回填 |
-| **VS Code 热切仓 / 热切文件** | **`0.6 ms`** *（原 `22–80 ms`）* | Sidecar 16 槽 `WorktreeCache` / `DiffCache` + 前 3 文件后台预取 + SWR |
-| **VS Code 高亮 Diff 单帧体积** | **`104 KB`** *（原 `2.76 MB`，**-96.2%**）* | 非 `fullFile` 裁剪整文件数组 + O(1) 分块帧解析 + `asWebviewUri` 图片直读 |
-| **核心 2K 图片像素差** | **`91.7 ms`** *（原 `145.6 ms`）* | 原地 RGBA/NRGBA 复用、未变行快路径与池化 PNG 编码器 |
-| **应用层 Diff 查找 / 展平** | **`13.3 ns`** / **提速 5–6×** | O(1) `BuildDiffLowerCache`、零分配 ASCII 大小写折叠与预分配展平 |
+| **VS Code 编队树首屏（26 仓）** | **`0.5 ms`** | `workspace.discovered` 秒出骨架 + `workspace.repoUpdated` 流式回填 |
+| **VS Code 热切仓 / 热切文件** | **`0.6 ms`** | Sidecar 16 槽 `WorktreeCache` / `DiffCache` + 前 3 文件后台预取 |
+| **VS Code 高亮 Diff 单帧体积** | **`104 KB`** | 紧凑 Diff 帧裁剪 + O(1) 分块帧解析 + `asWebviewUri` 图片直读 |
+| **核心 2K 图片像素差** | **`91.7 ms`** | 原地 RGBA/NRGBA 复用、未变行快路径与池化 PNG 编码器 |
+| **应用层 Diff 查找** | **`13.3 ns`** | O(1) `BuildDiffLowerCache`、零分配 ASCII 大小写折叠与预分配展平 |
 | **GUI 表格布局 / TUI 引用行** | **`18.2 ns`** / **`19.3 ns`**（`0 allocs`） | GUI 8 槽布局环缓存 + TUI 校验型 `refRowsCache` |
 
-分层红线由 [`internal/arch_test.go`](internal/arch_test.go) 自动化守卫：`internal/core/*` 与 `internal/app/*` 严禁依赖 UI 框架；`cmd/*` 与 `internal/app/*` 严禁直接 `os/exec` 调用 `git`/`git-lfs`；严禁引入 `libgit2`；全部 18 种内置 `gotreesitter` 语法均严格锁定 MIT 许可（`gotreesitter_no_copyleft`）。
+分层红线由 [`internal/arch_test.go`](internal/arch_test.go) 自动化守卫：`internal/core/*`、`internal/app/*` 与 `internal/remote/*` 严禁依赖 UI 框架；`internal/core/*` 严禁反向依赖 `internal/remote/*`；各前端统一委托 `internal/remote/runtime` 管理远程连接；`cmd/*` 与 `internal/app/*` 严禁直接 `os/exec` 调用 `git`/`git-lfs`；严禁引入 `libgit2`；全部 18 种内置 `gotreesitter` 语法均严格锁定 MIT 许可（`gotreesitter_no_copyleft`）。
 
 ---
 
@@ -283,19 +292,19 @@ flowchart LR
 
 | 快捷键 / 入口 | 作用 |
 | :--- | :--- |
-| `⌥⇧G`（`Alt+Shift+G`） | 打开 / 聚焦单例 **Grove Workbench**（Col 2 + Col 3） |
+| `⌥⇧G`（`Alt+Shift+G`） | 打开 / 聚焦单例 **Grove Workbench** |
 | `⌘K G`（`Ctrl+K G`） | QuickPick 秒切仓库、分支、关联 Worktree、Git Flow 与工作区命令 |
 | Diff 编辑器标题栏 `Grove Semantic Diff` | 一键将原生 `vscode.diff` 切入 AST / 移动块 / Minimap 语义透镜 |
-| Col 1 编队树（`grove.fleet`） | `All / Dirty / WT / Health` 过滤、`Follow Active Editor` 锁定、`Fetch All`、`Pull All FF`、Worktree 新窗打开与安全清理 |
-| Col 2 `Flow ▾` / QuickPick | `Initialize / Configure Git Flow`、`Start Feature / Release / Hotfix`、`Finish Current Branch` |
-| 命令面板 `Grove: Git & Auth Settings` | 切换 `auto / bundled / system / custom` Git、配置全局身份、系统钥匙串 HTTPS 凭证与 SSH Key |
+| 编队侧栏（`grove.fleet`） | `All / Dirty / WT / Health` 过滤、`Host Scope` 聚焦、`Group / Activity` 排序、置顶区、隐藏仓/目录与折叠隐藏抽屉、`Follow Active Editor` 锁定、`Fetch All`、`Pull All FF`、远端主机操作（刷新/拉取/重连/升级/复制路径）、Worktree 新窗打开与安全清理 |
+| Repo Navigator `Flow ▾` / QuickPick | `Initialize / Configure Git Flow`、`Start Feature / Release / Hotfix`、`Finish Current Branch` |
+| 命令面板 `Grove: Remote Computers & Access` / `Git & Auth Settings` | 配对局域网 Peer、管理 Linux SSH 主机、切换 `auto / bundled / system / custom` Git、配置全局身份、系统钥匙串 HTTPS 凭证与 SSH Key |
 
 配置项：`grove.binaryPath`（自定义 Sidecar 路径）· `grove.followActiveEditor`（默认 `true`）。
 
 </details>
 
 <details>
-<summary><strong>GUI 键盘快捷键（对齐 Fork 2.72 默认 · 支持实时自定义）</strong></summary>
+<summary><strong>GUI 键盘快捷键（Fork 风格默认 · 支持实时自定义）</strong></summary>
 
 可在 **Settings → Keyboard Shortcuts**（`⌘/`）中点击录制改绑或清空，实时同步菜单栏、托盘与 Tooltip，并以差量 `[shortcuts]` 写入 `config.toml`。
 
@@ -323,12 +332,13 @@ flowchart LR
 | 命令 | 作用 |
 | :--- | :--- |
 | `grove [group]` | 启动 Bubble Tea 终端驾驶舱 |
-| `grove status [group]` | 输出仓库状态、上游领先/落后计数与 Worktree |
-| `grove dirty [group]` | 仅输出含本地改动或上下游分歧的仓库 |
-| `grove fetch [group]` | 批量 Fetch 并清理失效远程追踪引用 |
-| `grove health [group]` | 检查 `.git`/LFS 体积、Worktree、refs 与大仓提速配置 |
-| `grove clean [options] [group]` | 执行保养（`--dry-run` / `--prune-lfs` / `--prune-worktrees` / `--perf-config` / `--clean-agent-refs` / `--full-gc`） |
+| `grove [--host <id>] status [group]` | 输出本机或指定远端主机的仓库状态、上下游计数与 Worktree |
+| `grove [--host <id>] dirty [group]` | 仅输出含本地改动或上下游分歧的仓库 |
+| `grove [--host <id>] fetch [group]` | 批量 Fetch 并清理失效远程追踪引用 |
+| `grove [--host <id>] health [group]` | 检查 `.git`/LFS 体积、Worktree、refs 与大仓提速配置 |
+| `grove [--host <id>] clean [options] [group]` | 执行保养（`--dry-run` / `--prune-lfs` / `--prune-worktrees` / `--perf-config` / `--clean-agent-refs` / `--full-gc`） |
 | `grove serve [--config <path>] --stdio` | 启动 Content-Length JSON-RPC 2.0 Sidecar（供 VS Code 扩展调用） |
+| `grove remote-serve (--stdio \| --daemon \| --listen <addr>... \| --protocol-info)` | 运行多主机远端 Agent / Peer 服务 |
 
 #### TUI 键位（对齐 Lazygit 习惯）
 | 按键 | 范围 | 作用 |
@@ -338,6 +348,7 @@ flowchart LR
 | `[` / `]` / `z` / `/` / `y` / `Esc` | 驾驶舱 | 显隐侧栏 / 放大窗格 / 查找（`n`/`N`）/ 统一复制 / 关闭 |
 | `j` / `k` / `Space` / `Enter` | 列表 | 上下移动 / 检出·应用·暂存 / 折叠·打开·跳转 |
 | `g` / `0` / `d` / `W` / `w` / `B` | 工作区 | 切分组 / 全部 / 仅脏仓 / 多 Worktree / Worktree 管理 / 批量同步 |
+| `@` / `*` / `s` / `x` / `-` / `+` | 工作区 | 切 Host Scope / 置顶仓 / 分组·活跃度排序 / 隐藏仓·分组 / 全折叠·展开 |
 | `M` / `r` / `f` / `R` / `d` / `T` | 引用 | Merge / Rebase / Fast-forward / 重命名 / 删除 *（可选删远端）* / 标签 |
 | `v` / `X` / `g` / `C` / `t` / `T` | 提交 | 区间对比 `A ↔ B` / 交换对比 / Reset / Cherry-pick / Revert / 打标签 |
 | `a` / `c` / `A` / `d` / `D` / `s` / `` ` `` | 改动 | 全部暂存（`u` 取消）/ 提交（`Ctrl+P` 并推送）/ Amend / 丢弃 / Stash / 树·平铺 |
@@ -359,7 +370,7 @@ worktree_template = "{repo}-{branch}"
 
 [git]
 source = "auto"                 # auto, bundled, system, custom
-custom_path = ""
+git_path = ""
 ssh_key_path = ""
 
 [ui]
@@ -367,6 +378,7 @@ font_size = 12                  # 10–18
 mono_font_size = 12             # 10–20
 appearance = "system"           # system, light, dark
 history_sort = "date"           # date, topo
+repo_sort = "group"             # group, active
 diff_mode = "side_by_side"      # side_by_side, unified
 ignore_whitespace = false
 ignore_comments = false
@@ -398,6 +410,24 @@ terminal = "Ghostty"
 [groups]
 order = ["projects", "tools", "other"]
 hidden_repos = []
+hidden_dirs = []
+pinned_repos = []
+collapsed_groups = []
+collapsed_hosts = []
+
+[remote_server]
+enabled = false
+port = 29418
+listen_addrs = []
+
+# [[hosts]]
+# id = "linux-dev"
+# name = "Linux Build Box"
+# kind = "ssh"                  # peer, ssh
+# enabled = true
+# ssh_target = "dev@build-box"
+# roots = ["~/work"]
+# allow_auto_start = false
 ```
 
 </details>
@@ -408,11 +438,13 @@ hidden_repos = []
 ```sh
 GIT_EDITOR=true make test             # Go 全量 -race 套件（18 种 MIT 语法 + arch_test）
 make vscode-test                      # Extension Host + 真实 Sidecar 端到端 + React 19 Webview 测试
-make release                          # 打包 macOS / Windows 桌面与 CLI 发布包（含内置 Git）
+make release                          # 打包 macOS / Windows 桌面与 Linux CLI/Agent 发布包及 VSIX
 make vscode-vsix                      # 打包平台 VSIX（VSCODE_TARGET=darwin-arm64|darwin-x64|win32-x64|win32-arm64）
 ```
 
 - [核心架构与需求总文档（`DESIGN.md`）](DESIGN.md)
+- [多主机远程架构规范（`docs/DESIGN_REMOTE_HOSTS.md`）](docs/DESIGN_REMOTE_HOSTS.md)
+- [多主机远程 UI/UX 规范（`docs/DESIGN_REMOTE_UI.md`）](docs/DESIGN_REMOTE_UI.md)
 - [VS Code 系扩展设计规范（`DESIGN_VSCODE.md`）](DESIGN_VSCODE.md)
 - [桌面 GUI 视觉规范（`DESIGN_VISUAL.md`）](DESIGN_VISUAL.md)
 - [终端 TUI 规范（`DESIGN_TUI.md`）](DESIGN_TUI.md)

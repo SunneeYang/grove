@@ -11,14 +11,14 @@
 <h1 align="center">Grove</h1>
 
 <p align="center">
-  <strong>One headless Go Git engine. Four precision surfaces.</strong><br />
-  Multi-repo &amp; worktree control plane with built-in spreadsheet, image, and semantic AST diffs —<br />
+  <strong>One headless Go Git engine. Four precision surfaces. Local &amp; Remote.</strong><br />
+  Multi-host, multi-repo &amp; worktree control plane with built-in spreadsheet, image, and semantic AST diffs —<br />
   delivered as a native Desktop GUI, VS Code family extension, Terminal TUI, and scriptable CLI.
 </p>
 
 <p align="center">
   <a href="https://github.com/SunneeYang/grove/releases/latest"><img src="https://img.shields.io/github/v/release/SunneeYang/grove?style=flat-square&amp;color=14B8A6&amp;labelColor=181A1F" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Platforms-macOS%20%C2%B7%20Windows-0D9488?style=flat-square&amp;labelColor=181A1F" alt="macOS and Windows" />
+  <img src="https://img.shields.io/badge/Platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20CLI-0D9488?style=flat-square&amp;labelColor=181A1F" alt="macOS, Windows, and Linux CLI" />
   <img src="https://img.shields.io/badge/Surfaces-GUI%20%C2%B7%20VS%20Code%20%C2%B7%20TUI%20%C2%B7%20CLI-0F766E?style=flat-square&amp;labelColor=181A1F" alt="Four Surfaces" />
   <img src="https://img.shields.io/badge/Pure%20Go-CGO__ENABLED%3D0-334155?style=flat-square&amp;labelColor=181A1F" alt="Pure Go Zero cgo" />
   <img src="https://img.shields.io/badge/Tree--sitter-18%20MIT%20Grammars-334155?style=flat-square&amp;labelColor=181A1F" alt="18 MIT Tree-sitter Grammars" />
@@ -28,7 +28,7 @@
 <p align="center">
   <a href="#four-surfaces-one-core">Surfaces</a> ·
   <a href="#visual-tour">Tour</a> ·
-  <a href="#rich--semantic-diff-engine">Rich Diff</a> ·
+  <a href="#core-capabilities">Capabilities</a> ·
   <a href="#vs-code-family-extension">VS Code</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#architecture--performance">Architecture</a> ·
@@ -54,35 +54,35 @@
 
 ## Why Grove?
 
-AI-assisted engineering turns a single checkout into **20+ active repositories**, **multi-GB asset and spreadsheet repos**, and **concurrent agent worktrees** spinning across feature branches. Traditional single-repo GUIs poll continuously, drown in agent checkpoint refs, and stop at `Binary files differ`.
+AI-assisted engineering turns a single checkout into **20+ active repositories**, **multi-GB asset and spreadsheet repos**, **concurrent agent worktrees**, and **repositories spread across macOS, Windows, and Linux machines**. Traditional single-repo GUIs poll continuously, drown in agent checkpoint refs, and stop at `Binary files differ`.
 
-Grove is built from first principles around **Quiet Precision**: zero idle polling, zero `cgo`, zero `libgit2`, one headless Go application core (`internal/app` + `internal/core`), and an out-of-the-box bundled Git toolchain (`Git 2.56.1` · `Git LFS 3.8.1` · `GCM 2.9.1`).
+Grove is built from first principles around **Quiet Precision**: zero idle polling, zero `cgo`, zero `libgit2`, one headless Go application core (`internal/app` + `internal/core` + `internal/remote`), and an out-of-the-box bundled Git toolchain (`Git 2.56.1` · `Git LFS 3.8.1` · `GCM 2.9.1`).
 
 ---
 
 ## Four Surfaces, One Core
 
-Every surface shares the same `internal/app` workflows, bounded caches, `~/.config/grove/config.toml`, OS-keychain credentials, and interactive zero-extra-binary AskPass IPC.
+Every surface shares the same `internal/app` workflows, `internal/remote/runtime` multi-host engine, bounded caches, `~/.config/grove/config.toml`, OS-keychain credentials, and interactive zero-extra-binary AskPass IPC.
 
 <table>
   <tr>
     <td width="50%" valign="top">
       <strong>Native Desktop GUI</strong> <sub>macOS Metal · Windows Preview</sub><br />
-      <p>Pure-Go <a href="https://github.com/egoist/mygo">MyGo</a> native GPU interface with zero WebView, macOS sidebar vibrancy, Fork-style 3-column workbench, <code>⌘K</code> palette, drag-to-branch Merge/Rebase, and bundled Git/LFS/GCM.</p>
+      <p>Pure-Go <a href="https://github.com/egoist/mygo">MyGo</a> native GPU interface with zero WebView, macOS sidebar vibrancy, multi-host sidebar with host scope, pinning, activity sort &amp; hidden drawer, <code>⌘K</code> palette, drag-to-branch Merge/Rebase, and bundled Git/LFS/GCM.</p>
     </td>
     <td width="50%" valign="top">
       <strong>VS Code Family Extension</strong> <sub>VS Code · Cursor · Windsurf · Antigravity</sub><br />
-      <p><strong>Plan C (1 + 2)</strong> seamless three-column layout: Col 1 lives natively in the Primary Sidebar (<code>Workspaces &amp; Worktrees</code>) while the React 19 Workbench tab owns Col 2 (<code>Repo Navigator + Flow ▾</code>) and Col 3 (<code>Main Stage</code>), backed by <code>grove serve --stdio</code>.</p>
+      <p>Seamless three-column workbench: a native Primary Sidebar (<code>Workspaces &amp; Worktrees</code> across local and remote hosts with host scope, pinning, activity sort &amp; hidden drawer) paired with a React 19 Workbench tab for <code>Repo Navigator + Flow ▾</code> and <code>Main Stage</code>, powered by <code>grove serve --stdio</code>.</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>Grove 2.0 Terminal TUI</strong> <sub>Bubble Tea · Full Mouse</sub><br />
-      <p>3-tier responsive cockpit (<code>Wide ≥132</code> / <code>Medium 96–131</code> / <code>Narrow &lt;96</code>) with 1:1 GUI parity: <code>Ctrl+K</code> palette, slash branch folders, in-TUI Settings &amp; AskPass, minimap drag scrubbing, and half-block image &amp; table diffs.</p>
+      <strong>Terminal Cockpit TUI</strong> <sub>Bubble Tea · Full Mouse</sub><br />
+      <p>3-tier responsive cockpit (<code>Wide ≥132</code> / <code>Medium 96–131</code> / <code>Narrow &lt;96</code>) with multi-host support, host scope, pinning, activity sort &amp; hidden drawer, <code>Ctrl+K</code> palette, slash branch folders, in-TUI Remote/Auth Settings &amp; AskPass, minimap drag scrubbing, and half-block image &amp; table diffs.</p>
     </td>
     <td width="50%" valign="top">
-      <strong>Scriptable CLI &amp; JSON-RPC Sidecar</strong> <sub>Automation · Integrations</sub><br />
-      <p>Run <code>grove status</code>, <code>dirty</code>, <code>fetch</code>, <code>health</code>, and <code>clean</code> in shell pipelines, or drive the entire engine over Content-Length framed JSON-RPC 2.0 via <code>grove serve --stdio</code>.</p>
+      <strong>Scriptable CLI &amp; Remote Agent</strong> <sub>Automation · Linux SSH</sub><br />
+      <p>Run <code>grove [--host &lt;id&gt;] status / dirty / fetch / health / clean</code> in shell pipelines, serve VS Code via <code>grove serve --stdio</code>, or host remote sessions via <code>grove remote-serve</code>.</p>
     </td>
   </tr>
 </table>
@@ -95,9 +95,9 @@ Every surface shares the same `internal/app` workflows, bounded caches, `~/.conf
   <tr>
     <td width="50%">
       <a href="docs/images/vscode-dark.png">
-        <img src="docs/images/vscode-dark.png" alt="Grove for VS Code Dark mode — Plan C 1+2 Commit Graph and Semantic AST Diff" />
+        <img src="docs/images/vscode-dark.png" alt="Grove for VS Code Dark mode — Commit Graph and Semantic AST Diff" />
       </a>
-      <p align="center"><strong>VS Code Extension — Commit Graph &amp; Semantic AST</strong><br /><sub>Plan C (1+2) native fleet sidebar, Git Flow, 8-lane SVG graph, moved-block card &amp; minimap.</sub></p>
+      <p align="center"><strong>VS Code Extension — Commit Graph &amp; Semantic AST</strong><br /><sub>Native fleet sidebar, Git Flow, 8-lane SVG graph, moved-block card &amp; minimap.</sub></p>
     </td>
     <td width="50%">
       <a href="docs/images/vscode-light.png">
@@ -133,9 +133,9 @@ Every surface shares the same `internal/app` workflows, bounded caches, `~/.conf
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/tui-dark.png" />
         <source media="(prefers-color-scheme: light)" srcset="docs/images/tui-light.png" />
-        <img src="docs/images/tui-dark.png" alt="Grove 2.0 TUI 3-column cockpit in Dark and Light mode" />
+        <img src="docs/images/tui-dark.png" alt="Grove TUI 3-column cockpit in Dark and Light mode" />
       </picture>
-      <p align="center"><strong>Grove 2.0 Terminal Cockpit</strong><br /><sub>1:1 Quiet Precision TUI with branch folders, mouse minimap scrubbing, and rich diffs (<a href="docs/images/tui-dark.png">Dark</a> · <a href="docs/images/tui-light.png">Light</a>).</sub></p>
+      <p align="center"><strong>Terminal Cockpit TUI</strong><br /><sub>Quiet Precision terminal workbench with branch folders, mouse minimap scrubbing, and rich diffs (<a href="docs/images/tui-dark.png">Dark</a> · <a href="docs/images/tui-light.png">Light</a>).</sub></p>
     </td>
   </tr>
   <tr>
@@ -158,13 +158,14 @@ Every surface shares the same `internal/app` workflows, bounded caches, `~/.conf
 
 ## Core Capabilities
 
-### 1. Multi-Repo Fleet & First-Class Worktrees
-- **Zero-Polling Event Watchers** — Native macOS `kqueue` and Windows `ReadDirectoryChangesW` `.git` watchers filter noisy agent checkpoint refs (`refs/orca/*`), refresh only touched repos, and schedule interactive Git ops ahead of background scans.
-- **Worktree Lifecycle** — Expands linked worktrees under each repo with `merged` / `prunable` badges, 16-slot warm switch cache, custom path templates, and safe removal that blocks dirty worktrees unless explicitly forced.
-- **Cancellable Fleet Sync** — Workspace-wide `Fetch All` and `Pull All FF` with live progress, one-click `Stop`, and a clickable failure/skip report.
+### 1. Multi-Host Fleet, Sidebar Declutter & First-Class Worktrees
+- **Multi-Host Remote Control Plane** — Manage local checkouts alongside **macOS / Windows LAN Peers** (mTLS pairing with 6-digit invite code and validated multi-directory root subset scoping) and **Linux SSH servers** (pure-Go probe, Ed25519-verified agent bootstrap/reuse, `inotify` watching, Unix daemon reuse, and `~/.ssh/config` / `ProxyJump` / JumpServer support) from one unified `Host → Group → Repo → Worktree` tree across GUI, VS Code, TUI, and CLI (`--host`).
+- **High-Signal Sidebar Organization** — Switch **Host Scope** (`All Hosts` or a single machine), **pin** frequent repos per host, toggle **Group vs. Activity** sorting, collapse/expand all groups, hide low-priority repos or entire directories (`hidden_repos` / `hidden_dirs`) with a collapsible recovery drawer, and edit multiple remote scan directories directly (preserving POSIX, `~/`, and Windows paths verbatim).
+- **Zero-Polling Event Watchers** — Native macOS `kqueue`, Windows `ReadDirectoryChangesW`, and Linux `inotify` `.git` watchers filter noisy agent checkpoint refs (`refs/orca/*`), refresh only touched repos, and prioritize interactive Git ops ahead of background scans.
+- **Worktree Lifecycle & Cancellable Fleet Sync** — Converged linked-worktree rows with `merged` / `prunable` badges, 16-slot warm switch cache, custom path templates, safe removal that guards dirty worktrees, plus scoped `Fetch All` / `Pull All FF` with live progress, one-click `Stop`, and clickable failure reports.
 
 ### 2. Rich & Semantic Diff Engine
-Every diff runs asynchronously off the UI thread with cancellation, backed by a **persistent `git cat-file --batch` pool**, single-parse Tree-sitter pooling, bounded LRU caches, and a **two-phase progressive pipeline** that shows raw previews immediately without shifting scroll position.
+Every diff runs asynchronously off the UI thread with cancellation, backed by a **persistent `git cat-file --batch` pool**, single-parse Tree-sitter pooling, bounded LRU caches, and a **progressive rendering pipeline** that shows raw previews immediately without shifting scroll position.
 
 | Diff Lens | Zero-Dependency Built-In Engine |
 | :--- | :--- |
@@ -183,37 +184,38 @@ Every diff runs asynchronously off the UI thread with cancellation, backed by a 
 
 ## VS Code Family Extension
 
-Built for **VS Code, Cursor, Windsurf, and Antigravity** with zero sidebar duplication and zero navigation teleporting ([DESIGN_VSCODE.md](DESIGN_VSCODE.md)):
+Built for **VS Code, Cursor, Windsurf, and Antigravity** (`sunneeyang.grove-git` on [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=sunneeyang.grove-git) and [Open VSX](https://open-vsx.org/extension/sunneeyang/grove-git)) with a clean three-column layout and zero sidebar duplication:
 
 ```text
 ┌──────────┬────────────────────────────────────────────────────────────────┐
-│ Col 1    │ Main Editor Area · Grove Workbench (React 19 + @tanstack/virt) │
-│ Native   ├─────────────────────┬──────────────────────────────────────────┤
-│ Sidebar  │ Col 2 · Repo Nav    │ Col 3 · Main Stage                       │
-│          │ [repo] [LFS] [Flow▾]│ • Local Changes + 50/72 Composer + Lens  │
-│ Fleet &  │ • Local Changes (N) │ • All Commits (8-lane SVG Graph)         │
-│ Worktree │ • All Commits       │ • Compare A ↔ B                          │
-│ TreeView │ • Branches / Tags / │ • Non-blocking Conflict Banner           │
+│ Native   │ Main Editor Area · Grove Workbench (React 19 + Virtualized)    │
+│ Sidebar  ├─────────────────────┬──────────────────────────────────────────┤
+│          │ Repo Navigator      │ Main Stage                               │
+│ Local &  │ [repo] [LFS] [Flow▾]│ • Local Changes + 50/72 Composer + Lens  │
+│ Remote   │ • Local Changes (N) │ • All Commits (8-lane SVG Graph)         │
+│ Fleet &  │ • All Commits       │ • Compare A ↔ B                          │
+│ Worktree │ • Branches / Tags / │ • Non-blocking Conflict Banner           │
 │ (Follow) │   Stashes / LFS     │   (→ Native VS Code Merge Editor)        │
 └──────────┴─────────────────────┴──────────────────────────────────────────┘
 ```
 
 - **Native-First Code Diff + 1-Click Semantic Lens** — Ordinary code opens in editable `vscode.diff` (preserving LSP, breakpoints, and inline AI chat) with a titlebar switch to Grove's AST/Moved-Block/Minimap lens; `.xlsx`/`.csv`/`.png`/`.svg` open straight into Grove's Table & Image lenses.
-- **100% Host Theme Bridge** — All surfaces, borders, scrollbars, and typography bind to `--vscode-*` CSS tokens while preserving Grove's pine-teal focus and muted 8-lane palette.
-- **Sub-Millisecond Hot Path** — Compact non-`fullFile` diff framing (`2.76 MB → 104 KB`, `-96.2%`), zero-base64 `asWebviewUri` image streaming, O(1) chunked JSON-RPC framing, 16-slot Sidecar caches, `0.5 ms` streaming Fleet first-paint, and live Push → Commit Graph sync.
+- **Multi-Host Remote Control Inside Your Editor** — Browse and operate repositories across local, LAN Peer, and Linux SSH hosts from the native sidebar and **Grove: Remote Computers & Access** settings panel.
+- **100% Host Theme Bridge & Sub-Millisecond Hot Path** — All surfaces, borders, scrollbars, and typography bind to `--vscode-*` CSS tokens, backed by compact `104 KB` highlighted diff framing, zero-base64 `asWebviewUri` image streaming, 16-slot sidecar caches, and `0.5 ms` streaming fleet first-paint.
 
 ---
 
 ## Quick Start
 
-### Prebuilt Downloads ([GitHub Releases](https://github.com/SunneeYang/grove/releases/latest))
+### Install & Prebuilt Downloads ([GitHub Releases](https://github.com/SunneeYang/grove/releases/latest))
 
-| Target | Artifact | Install / Launch |
+| Target | Artifact / Package | Install / Launch |
 | :--- | :--- | :--- |
 | **macOS Desktop GUI** | `Grove-v*-darwin-{arm64,amd64}.dmg` | Open `.dmg` and drag `Grove.app` to `Applications` *(bundles Git + LFS + GCM)* |
 | **Windows Desktop GUI** *(Preview)* | `Grove-v*-windows-{amd64,arm64}.zip` | Unzip and run `grove-gui.exe` *(bundles Git + LFS + GCM)* |
 | **Terminal TUI / CLI** | `grove-cli-v*-{darwin,windows}-{arch}.{tar.gz,zip}` | Extract `grove` / `grove.exe` onto your `PATH` |
-| **VS Code Family Extension** | `grove-vscode-v*-{target}.vsix` | Run `code --install-extension grove-vscode-v*.vsix` *(also works with `cursor` / `windsurf` / `antigravity-ide`)* |
+| **Linux CLI / Remote Agent** | `grove-cli-v*-linux-{amd64,arm64}.tar.gz` | Extract `grove` onto your `PATH` (or let Grove SSH bootstrap it automatically) |
+| **VS Code Family Extension** | `sunneeyang.grove-git` *(Marketplace · Open VSX · `.vsix`)* | Search **`Grove`** (`sunneeyang.grove-git`) in Extensions, or run `code --install-extension sunneeyang.grove-git` *(also works with `cursor` / `windsurf` / `antigravity-ide`)* |
 
 > **macOS Gatekeeper note**: Prebuilt `.app` bundles are ad-hoc signed. If blocked on first launch, run `xattr -dr com.apple.quarantine /Applications/Grove.app`.
 
@@ -243,12 +245,16 @@ make vscode-vsix            # Package dist/grove-vscode-v*-<platform>.vsix
 flowchart LR
     GUI["cmd/grove-gui\nMyGo Native GUI\nmacOS Metal · Windows Preview"]
     TUI["cmd/grove\nBubble Tea TUI + CLI\nMouse · Palette · AskPass"]
-    VSC["extensions/vscode\nVS Code Host + React 19 Webview\nPlan C 1+2 · Table/Image/AST Lenses"]
+    VSC["extensions/vscode\nVS Code Host + React 19 Webview\n3-Column Workbench · Table/Image/AST Lenses"]
+
+    subgraph REMOTE["internal/remote (Multi-Host Control Plane)"]
+        RRT["runtime · peer (mTLS) · ssh (Linux Bootstrap)\nrpc · pathguard · server/client"]
+    end
 
     subgraph APP["internal/app (UI-Free Headless Application Layer)"]
-        RT["runtime · config_store · watcher_coord"]
+        RT["runtime · services · config_store · watcher_coord"]
         CA["16-Slot WorktreeCache · DiffCache · CommitFilesCache"]
-        WF["loader · checkout · branch_ops · lfs · projections"]
+        WF["loader · checkout · branch_ops · lfs · visibility · projections"]
     end
 
     subgraph CORE["internal/core (Pure Go · CGO_ENABLED=0 · Zero libgit2)"]
@@ -256,23 +262,26 @@ flowchart LR
         EXEC["gitexec & eventbus\nPriority Pool · Persistent cat-file · Bundled Git · AskPass IPC"]
     end
 
+    GUI --> REMOTE
+    TUI --> REMOTE
+    VSC -- "JSON-RPC 2.0\ngrove serve --stdio" --> REMOTE
     GUI --> APP
     TUI --> APP
-    VSC -- "JSON-RPC 2.0\ngrove serve --stdio" --> APP
+    REMOTE --> APP
     APP --> CORE
     SVC --> EXEC
 ```
 
-| Measured Path | Result | How It's Achieved |
+| Measured Path | Benchmark | How It's Achieved |
 | :--- | :--- | :--- |
-| **VS Code Col 1 Fleet First Paint (26 repos)** | **`0.5 ms`** *(from `241.3 ms`)* | Instant `workspace.discovered` streaming + incremental `workspace.repoUpdated` |
-| **VS Code Warm Repo / File Switch** | **`0.6 ms`** *(from `22–80 ms`)* | Sidecar 16-slot `WorktreeCache` & `DiffCache` + 3-file background prefetch + SWR |
-| **VS Code Highlighted Diff Payload** | **`104 KB`** *(from `2.76 MB`, `-96.2%`)* | Non-`fullFile` array stripping + O(1) chunked framer + zero-base64 `asWebviewUri` images |
-| **Core 2K Image Pixel Diff** | **`91.7 ms`** *(from `145.6 ms`)* | In-place RGBA/NRGBA canvas reuse, unchanged-row fast paths & pooled PNG encoder |
-| **Core Diff Find / Flatten (`internal/app`)** | **`13.3 ns`** / **5–6× faster** | O(1) `BuildDiffLowerCache`, zero-alloc ASCII fold, pre-sized row flattening |
+| **VS Code Fleet First Paint (26 repos)** | **`0.5 ms`** | Instant `workspace.discovered` streaming + incremental `workspace.repoUpdated` |
+| **VS Code Warm Repo / File Switch** | **`0.6 ms`** | Sidecar 16-slot `WorktreeCache` & `DiffCache` + 3-file background prefetch |
+| **VS Code Highlighted Diff Payload** | **`104 KB`** | Compact diff framing + O(1) chunked JSON-RPC framer + zero-base64 `asWebviewUri` images |
+| **Core 2K Image Pixel Diff** | **`91.7 ms`** | In-place RGBA/NRGBA canvas reuse, unchanged-row fast paths & pooled PNG encoder |
+| **Core Diff Find / Flatten (`internal/app`)** | **`13.3 ns`** | O(1) `BuildDiffLowerCache`, zero-alloc ASCII fold & pre-sized row flattening |
 | **GUI Table Layout / TUI Ref Rows** | **`18.2 ns`** / **`19.3 ns`** (`0 allocs`) | 8-slot mutex ring cache in GUI + validated `refRowsCache` in TUI |
 
-Architecture boundaries are continuously enforced by [`internal/arch_test.go`](internal/arch_test.go): `internal/core/*` and `internal/app/*` never import UI packages; `cmd/*` and `internal/app/*` never spawn `git`/`git-lfs` directly; `libgit2` is banned; all 18 bundled `gotreesitter` grammars are strictly MIT (`gotreesitter_no_copyleft`).
+Architecture boundaries are continuously enforced by [`internal/arch_test.go`](internal/arch_test.go): `internal/core/*`, `internal/app/*`, and `internal/remote/*` never import UI packages; `internal/core/*` never imports `internal/remote/*`; all frontends delegate remote transport to `internal/remote/runtime`; `cmd/*` and `internal/app/*` never spawn `git`/`git-lfs` directly; `libgit2` is banned; all 18 bundled `gotreesitter` grammars are strictly MIT (`gotreesitter_no_copyleft`).
 
 ---
 
@@ -283,19 +292,19 @@ Architecture boundaries are continuously enforced by [`internal/arch_test.go`](i
 
 | Shortcut / Entry | Action |
 | :--- | :--- |
-| `⌥⇧G` (`Alt+Shift+G`) | Open / focus singleton **Grove Workbench** (Col 2 + Col 3) |
+| `⌥⇧G` (`Alt+Shift+G`) | Open / focus singleton **Grove Workbench** |
 | `⌘K G` (`Ctrl+K G`) | QuickPick across repos, branches, linked worktrees, Git Flow, and commands |
 | Editor Title Bar `Grove Semantic Diff` | Switch current `vscode.diff` into Grove's AST / Moved-Block / Minimap lens |
-| Col 1 Fleet Tree (`grove.fleet`) | Filter (`All / Dirty / WT / Health`), `Follow Active Editor` pin toggle, `Fetch All`, `Pull All FF`, Worktree `Open in New Window` / `Safe Remove` |
-| Col 2 `Flow ▾` / QuickPick | `Initialize / Configure Git Flow`, `Start Feature / Release / Hotfix`, `Finish Current Branch` |
-| Command Palette `Grove: Git & Auth Settings` | Configure `auto / bundled / system / custom` Git, global identity, OS keychain HTTPS credentials, and SSH keys |
+| Fleet Sidebar (`grove.fleet`) | Filter (`All / Dirty / WT / Health`), `Host Scope` switcher, `Group / Activity` sort, `Pinned` section, `Hide Repo / Dir` + collapsible `Hidden` drawer, `Follow Active Editor`, `Fetch All`, `Pull All FF`, host actions (`Refresh / Fetch / Reconnect / Upgrade / Copy Remote Path`), Worktree `Open in New Window` / `Safe Remove` |
+| Repo Navigator `Flow ▾` / QuickPick | `Initialize / Configure Git Flow`, `Start Feature / Release / Hotfix`, `Finish Current Branch` |
+| Command Palette `Grove: Remote Computers & Access` / `Git & Auth Settings` | Pair LAN Peers, configure Linux SSH hosts, switch `auto / bundled / system / custom` Git, manage identity, OS keychain HTTPS credentials, and SSH keys |
 
 Settings: `grove.binaryPath` (explicit sidecar path override) · `grove.followActiveEditor` (default `true`).
 
 </details>
 
 <details>
-<summary><strong>GUI Keyboard Shortcuts (Fork 2.72 Defaults · Customizable)</strong></summary>
+<summary><strong>GUI Keyboard Shortcuts (Fork-Aligned Defaults · Customizable)</strong></summary>
 
 All in-app commands and the global hotkey can be rebound or unbound in **Settings → Keyboard Shortcuts** (`⌘/`), syncing live across menus, tray, and tooltips as diff-only `[shortcuts]` overrides in `config.toml`.
 
@@ -323,12 +332,13 @@ All in-app commands and the global hotkey can be rebound or unbound in **Setting
 | Command | Action |
 | :--- | :--- |
 | `grove [group]` | Open the Bubble Tea terminal cockpit |
-| `grove status [group]` | Show repository status, upstream counts, and worktrees |
-| `grove dirty [group]` | Show repositories with local changes or upstream divergence |
-| `grove fetch [group]` | Fetch and prune stale remote-tracking refs |
-| `grove health [group]` | Inspect `.git`/LFS storage, worktrees, refs, and Git perf config |
-| `grove clean [options] [group]` | Run maintenance (`--dry-run`, `--prune-lfs`, `--prune-worktrees`, `--perf-config`, `--clean-agent-refs`, `--full-gc`) |
+| `grove [--host <id>] status [group]` | Show repository status, upstream counts, and worktrees (local or remote host) |
+| `grove [--host <id>] dirty [group]` | Show repositories with local changes or upstream divergence |
+| `grove [--host <id>] fetch [group]` | Fetch and prune stale remote-tracking refs |
+| `grove [--host <id>] health [group]` | Inspect `.git`/LFS storage, worktrees, refs, and Git perf config |
+| `grove [--host <id>] clean [options] [group]` | Run maintenance (`--dry-run`, `--prune-lfs`, `--prune-worktrees`, `--perf-config`, `--clean-agent-refs`, `--full-gc`) |
 | `grove serve [--config <path>] --stdio` | Start the Content-Length JSON-RPC 2.0 sidecar (used by the VS Code extension) |
+| `grove remote-serve (--stdio \| --daemon \| --listen <addr>... \| --protocol-info)` | Run the multi-host remote agent / Peer server |
 
 #### TUI Keymap (Lazygit-Aligned Defaults)
 | Keys | Scope | Action |
@@ -338,6 +348,7 @@ All in-app commands and the global hotkey can be rebound or unbound in **Setting
 | `[` / `]` / `z` / `/` / `y` / `Esc` | Cockpit | Toggle rails / zoom pane / search (`n`/`N`) / unified copy / dismiss |
 | `j` / `k` / `Space` / `Enter` | Lists | Move / Checkout·Apply·Stage / Fold·Open·Jump |
 | `g` / `0` / `d` / `W` / `w` / `B` | Workspaces | Cycle groups / all / dirty / multi-WT / Worktree manager / Batch sync |
+| `@` / `*` / `s` / `x` / `-` / `+` | Workspaces | Cycle Host Scope / Pin repo / Group·Activity sort / Hide repo·group / Collapse·Expand all |
 | `M` / `r` / `f` / `R` / `d` / `T` | Refs | Merge / Rebase / Fast-forward / Rename / Delete *(optional remote)* / Tag |
 | `v` / `X` / `g` / `C` / `t` / `T` | Commits | Compare `A ↔ B` / swap / Reset / Cherry-pick / Revert / Tag |
 | `a` / `c` / `A` / `d` / `D` / `s` / `` ` `` | Changes | Stage all (`u` unstage) / Commit (`Ctrl+P` push) / Amend / Discard / Stash / Tree·flat |
@@ -359,7 +370,7 @@ worktree_template = "{repo}-{branch}"
 
 [git]
 source = "auto"                 # auto, bundled, system, custom
-custom_path = ""
+git_path = ""
 ssh_key_path = ""
 
 [ui]
@@ -367,6 +378,7 @@ font_size = 12                  # 10–18
 mono_font_size = 12             # 10–20
 appearance = "system"           # system, light, dark
 history_sort = "date"           # date, topo
+repo_sort = "group"             # group, active
 diff_mode = "side_by_side"      # side_by_side, unified
 ignore_whitespace = false
 ignore_comments = false
@@ -398,6 +410,24 @@ terminal = "Ghostty"
 [groups]
 order = ["projects", "tools", "other"]
 hidden_repos = []
+hidden_dirs = []
+pinned_repos = []
+collapsed_groups = []
+collapsed_hosts = []
+
+[remote_server]
+enabled = false
+port = 29418
+listen_addrs = []
+
+# [[hosts]]
+# id = "linux-dev"
+# name = "Linux Build Box"
+# kind = "ssh"                  # peer, ssh
+# enabled = true
+# ssh_target = "dev@build-box"
+# roots = ["~/work"]
+# allow_auto_start = false
 ```
 
 </details>
@@ -408,11 +438,13 @@ hidden_repos = []
 ```sh
 GIT_EDITOR=true make test             # Full Go -race suite (18 MIT grammars + arch_test)
 make vscode-test                      # Extension Host + live Sidecar E2E + React 19 Webview tests
-make release                          # Multi-platform macOS & Windows archives with bundled Git
+make release                          # Multi-platform macOS, Windows, and Linux CLI/Agent archives + VSIXs
 make vscode-vsix                      # Package platform VSIX (VSCODE_TARGET=darwin-arm64|darwin-x64|win32-x64|win32-arm64)
 ```
 
 - [Core Architecture & PRD (`DESIGN.md`)](DESIGN.md)
+- [Multi-Host Remote Architecture (`docs/DESIGN_REMOTE_HOSTS.md`)](docs/DESIGN_REMOTE_HOSTS.md)
+- [Multi-Host Remote UI/UX (`docs/DESIGN_REMOTE_UI.md`)](docs/DESIGN_REMOTE_UI.md)
 - [VS Code Family Extension Spec (`DESIGN_VSCODE.md`)](DESIGN_VSCODE.md)
 - [Desktop GUI Visual Spec (`DESIGN_VISUAL.md`)](DESIGN_VISUAL.md)
 - [Terminal TUI Spec (`DESIGN_TUI.md`)](DESIGN_TUI.md)

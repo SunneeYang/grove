@@ -1,6 +1,7 @@
 # Grove — 多主机远程控制面 UI / UX 设计规范
 
-> **适用范围**：`cmd/grove-gui`（MyGo Native UI，Quiet Precision 视觉体系）与 `cmd/grove`（Bubble Tea TUI，`80×24`–`160×48`）。  
+> **文档状态**：已实现（Shipped · GUI / TUI / VS Code 三端均已支持侧栏减噪与多目录远端根编辑）  
+> **适用范围**：`cmd/grove-gui`（MyGo Native UI，Quiet Precision 视觉体系）、`cmd/grove`（Bubble Tea TUI，`80×24`–`160×48`）与 `extensions/vscode`（VS Code 扩展远端树与 Remote Settings）。  
 > **设计语言**：严格沿用 [theme.go](../cmd/grove-gui/theme/theme.go) 的 *Quiet Precision* 色板、字号梯度、`1.25px` 线性矢量图标语法（[icons.go](../cmd/grove-gui/views/icons.go)）与无阴影细边层次；绝不引入与主工作台割裂的新色系或厚重卡片堆叠。
 
 ---
@@ -122,3 +123,15 @@
    - `Pane 1` 中在 `Host` 行按 `Enter`/`Space` 折叠展开、`r` 刷新该主机、`R` 重连该主机；
    - `Ctrl+K` 命令面板结果带 `[host]` 后缀；
    - `,` 设置弹窗新增第 6 项 `Remote`（查看/开关本机 Peer 服务、勾选网卡、生成并复制配对邀请串、添加/删改远端主机；SSH 探测确认与旧版升级复用现有居中确认 Dialog 体系）。
+
+---
+
+## 7. 三端侧栏减噪与多目录远端根编辑（Shipped）
+
+当仓库规模扩大并叠加多台远端主机时，桌面 GUI（`cmd/grove-gui/views/sidebar.go`）、终端 TUI（`cmd/grove/views.go` / `app.go` / `remote_tui.go`）与 VS Code 扩展（`extensions/vscode/src/fleetTree.ts` / `RemoteSettingsView.tsx`）在保持单机零退化与多主机路径隔离的前提下，统一落地五项减噪能力与多目录编辑器，并共享 `~/.config/grove/config.toml`：
+
+1. **Host Scope 聚焦选择器**：多主机场景下可一键切换 `All Hosts` 或聚焦单台主机；`ViewModel.Hosts` 始终保留完整主机列表供切换，而仓库计数、置顶区、隐藏抽屉、全折叠/展开与批量 Fetch/Pull 严格限定在当前 `HostScope` 且排除隐藏仓/目录。
+2. **置顶仓库（Pinned Repos）**：支持按主机维度置顶常用仓库（持久化至 `[groups].pinned_repos` / `[[hosts]].pinned_repos`），在侧栏顶部形成独立紧凑置顶区。
+3. **排序模式切换（`[ui].repo_sort`）**：支持在按分组（`group`）与按活跃度（`active`）之间一键切换，新增 `1.25px` 线性图标（Pin、Activity Sort、Collapse/Expand All、Eye-Off）。
+4. **隐藏仓库 / 隐藏目录与隐藏抽屉**：支持按单仓（`hidden_repos`）或整个目录（`hidden_dirs`，在 `workspace` 发现与监听阶段即生效）隐藏低频项，并在侧栏底部提供可折叠的隐藏抽屉随时恢复。
+5. **收敛式 Worktree 行与多目录远端根编辑器**：优化 Worktree 在侧栏的视觉收敛密度；`Settings → Remote` 与主机编辑弹层支持逐条增删多个远端扫描目录（提交时自动包含未确认草稿行），并保持客户端输入原样透传（不做本机 `filepath.Abs` 或 `~/` 展开），兼容 POSIX、`~/` 与 Windows 盘符路径。
