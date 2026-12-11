@@ -67,6 +67,10 @@ func FuzzyMatch(value, term string) bool {
 }
 
 func MatchesRepo(repo model.RepoSummary, filter WorkspaceFilter, terms []string) bool {
+	return MatchesHostRepo("", repo, filter, terms)
+}
+
+func MatchesHostRepo(hostName string, repo model.RepoSummary, filter WorkspaceFilter, terms []string) bool {
 	switch filter {
 	case FilterDirty:
 		if !RepoDirty(repo) {
@@ -82,7 +86,8 @@ func MatchesRepo(repo model.RepoSummary, filter WorkspaceFilter, terms []string)
 		}
 	}
 	for _, term := range terms {
-		matches := FuzzyMatch(repo.Group, term) || FuzzyMatch(repo.Name, term) || FuzzyMatch(repo.Branch, term) ||
+		matches := (hostName != "" && FuzzyMatch(hostName, term)) ||
+			FuzzyMatch(repo.Group, term) || FuzzyMatch(repo.Name, term) || FuzzyMatch(repo.Branch, term) ||
 			slices.ContainsFunc(repo.Worktrees, func(wt model.WorktreeInfo) bool { return FuzzyMatch(wt.Branch, term) })
 		if !matches {
 			return false

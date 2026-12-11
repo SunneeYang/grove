@@ -129,6 +129,61 @@ func (c *WorktreeCache) Clear() {
 	clear(c.entries)
 }
 
+func (c *WorktreeCache) GetKey(target, repo RepoKey) (*WorktreeSnapshot, bool) {
+	if target.Path == "" {
+		return nil, false
+	}
+	var repoKey string
+	if repo.Path != "" {
+		repoKey = repo.String()
+	}
+	return c.Get(target.String(), repoKey)
+}
+
+func (c *WorktreeCache) TouchOrCreateKey(target, repo RepoKey) *WorktreeSnapshot {
+	if target.Path == "" {
+		return nil
+	}
+	var repoKey string
+	if repo.Path != "" {
+		repoKey = repo.String()
+	}
+	return c.TouchOrCreate(target.String(), repoKey)
+}
+
+func (c *WorktreeCache) PutTagsKey(target RepoKey, tags []model.TagInfo) bool {
+	if target.Path == "" {
+		return false
+	}
+	return c.PutTags(target.String(), tags)
+}
+
+func (c *WorktreeCache) InvalidateChangesKey(repo RepoKey) {
+	if repo.Path == "" {
+		return
+	}
+	c.InvalidateChanges(repo.String())
+}
+
+func (c *WorktreeCache) InvalidateRepoKey(repo RepoKey) {
+	if repo.Path == "" {
+		return
+	}
+	c.InvalidateRepo(repo.String())
+}
+
+func (c *WorktreeCache) InvalidateHost(hostID string) {
+	if hostID == "" {
+		return
+	}
+	prefix := hostID + "\x00"
+	for target, entry := range c.entries {
+		if strings.HasPrefix(target, prefix) || (entry != nil && strings.HasPrefix(entry.Repo, prefix)) {
+			delete(c.entries, target)
+		}
+	}
+}
+
 func (c *WorktreeCache) Len() int {
 	return len(c.entries)
 }
@@ -200,6 +255,39 @@ func (c *CommitFilesCache) Clear() {
 	clear(c.entries)
 }
 
+func (c *CommitFilesCache) GetKey(repo RepoKey, hash string) ([]model.FileChange, bool) {
+	if repo.Path == "" {
+		return nil, false
+	}
+	return c.Get(repo.String(), hash)
+}
+
+func (c *CommitFilesCache) HasKey(repo RepoKey, hash string) bool {
+	if repo.Path == "" {
+		return false
+	}
+	return c.Has(repo.String(), hash)
+}
+
+func (c *CommitFilesCache) PutKey(repo RepoKey, hash string, files []model.FileChange) {
+	if repo.Path == "" {
+		return
+	}
+	c.Put(repo.String(), hash, files)
+}
+
+func (c *CommitFilesCache) InvalidateHost(hostID string) {
+	if hostID == "" {
+		return
+	}
+	prefix := hostID + "\x00"
+	for k := range c.entries {
+		if strings.HasPrefix(k.Repo, prefix) {
+			delete(c.entries, k)
+		}
+	}
+}
+
 func (c *CommitFilesCache) Len() int {
 	return len(c.entries)
 }
@@ -232,6 +320,10 @@ func MakeDiffCacheKey(target, mode, commitHash, compareHash, stashRef, path stri
 		AlignByRow:       alignByRow,
 		Force:            force,
 	}
+}
+
+func MakeHostDiffCacheKey(target RepoKey, mode, commitHash, compareHash, stashRef, path string, ignoreWhitespace bool, tableFormat string, tableKeys []string, alignByRow, force bool) DiffCacheKey {
+	return MakeDiffCacheKey(target.String(), mode, commitHash, compareHash, stashRef, path, ignoreWhitespace, tableFormat, tableKeys, alignByRow, force)
 }
 
 type DiffCacheEntry[M any] struct {
@@ -354,6 +446,19 @@ func (c *DiffCache[M]) Put(key DiffCacheKey, d *model.FileDiff, meta M) {
 func (c *DiffCache[M]) Clear() {
 	clear(c.entries)
 	c.bytes = 0
+}
+
+func (c *DiffCache[M]) InvalidateHost(hostID string) {
+	if hostID == "" {
+		return
+	}
+	prefix := hostID + "\x00"
+	for k, slot := range c.entries {
+		if strings.HasPrefix(k.Target, prefix) {
+			c.bytes -= slot.bytes
+			delete(c.entries, k)
+		}
+	}
 }
 
 func (c *DiffCache[M]) Len() int {

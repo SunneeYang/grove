@@ -365,7 +365,7 @@ func (c *Controller) reorderGroup(source, target string) {
 		return
 	}
 	var (
-		ws       *workspace.Service
+		ws       app.WorkspaceService
 		newOrder []string
 		changed  bool
 	)
@@ -578,7 +578,7 @@ func (c *Controller) saveSettings() {
 		}
 
 		var (
-			syncWS         *workspace.Service
+			syncWS         app.WorkspaceService
 			syncGroupOrder []string
 		)
 		c.mu.Lock()

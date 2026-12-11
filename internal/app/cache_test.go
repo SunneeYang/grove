@@ -278,3 +278,60 @@ func TestCanCacheDiffAndEstimateBytes(t *testing.T) {
 		t.Fatal("CanCacheDiff(lfsDiff) = true, want false")
 	}
 }
+
+func TestCachesIsolateIdenticalPathsAcrossHosts(t *testing.T) {
+	localKey := RepoKey{HostID: LocalHostID, Path: "/work/app"}
+	winKey := RepoKey{HostID: "win", Path: "/work/app"}
+
+	// WorktreeCache isolation and per-host invalidation.
+	var wtCache WorktreeCache
+	localSnap := wtCache.TouchOrCreateKey(localKey, localKey)
+	localSnap.Branch = "main"
+	winSnap := wtCache.TouchOrCreateKey(winKey, winKey)
+	winSnap.Branch = "feature/win"
+
+	gotLocal, ok1 := wtCache.GetKey(localKey, localKey)
+	gotWin, ok2 := wtCache.GetKey(winKey, winKey)
+	if !ok1 || !ok2 || gotLocal.Branch != "main" || gotWin.Branch != "feature/win" {
+		t.Fatalf("WorktreeCache collision: local=(%v,%+v) win=(%v,%+v)", ok1, gotLocal, ok2, gotWin)
+	}
+	wtCache.InvalidateHost("win")
+	if _, ok := wtCache.GetKey(winKey, winKey); ok {
+		t.Fatal("InvalidateHost did not evict win worktree entry")
+	}
+	if _, ok := wtCache.GetKey(localKey, localKey); !ok {
+		t.Fatal("InvalidateHost(win) evicted local worktree entry")
+	}
+
+	// CommitFilesCache isolation and per-host invalidation.
+	var cfCache CommitFilesCache
+	cfCache.PutKey(localKey, "abc123", []model.FileChange{{Path: "local.go"}})
+	cfCache.PutKey(winKey, "abc123", []model.FileChange{{Path: "win.go"}})
+
+	fLocal, ok1 := cfCache.GetKey(localKey, "abc123")
+	fWin, ok2 := cfCache.GetKey(winKey, "abc123")
+	if !ok1 || !ok2 || fLocal[0].Path != "local.go" || fWin[0].Path != "win.go" {
+		t.Fatalf("CommitFilesCache collision: local=%+v win=%+v", fLocal, fWin)
+	}
+	cfCache.InvalidateHost("win")
+	if cfCache.HasKey(winKey, "abc123") || !cfCache.HasKey(localKey, "abc123") {
+		t.Fatal("CommitFilesCache.InvalidateHost did not isolate hosts")
+	}
+
+	// DiffCache isolation and per-host invalidation.
+	dCache := NewDiffCache[string](8, 1<<20)
+	kLocal := MakeHostDiffCacheKey(localKey, "working", "", "", "", "main.go", false, "", nil, false, false)
+	kWin := MakeHostDiffCacheKey(winKey, "working", "", "", "", "main.go", false, "", nil, false, false)
+	dCache.Put(kLocal, &model.FileDiff{Path: "main.go", Raw: "local-diff"}, "local")
+	dCache.Put(kWin, &model.FileDiff{Path: "main.go", Raw: "win-diff"}, "win")
+
+	eLocal, ok1 := dCache.Get(kLocal)
+	eWin, ok2 := dCache.Get(kWin)
+	if !ok1 || !ok2 || eLocal.Diff.Raw != "local-diff" || eWin.Diff.Raw != "win-diff" {
+		t.Fatalf("DiffCache collision: local=%+v win=%+v", eLocal, eWin)
+	}
+	dCache.InvalidateHost("win")
+	if dCache.Has(kWin) || !dCache.Has(kLocal) || dCache.Len() != 1 {
+		t.Fatalf("DiffCache.InvalidateHost failed: hasWin=%v hasLocal=%v len=%d", dCache.Has(kWin), dCache.Has(kLocal), dCache.Len())
+	}
+}

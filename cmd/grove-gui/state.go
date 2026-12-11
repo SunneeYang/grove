@@ -21,16 +21,13 @@ import (
 	"grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/auth"
-	"grove/internal/core/branch"
 	"grove/internal/core/diff"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/gitflow"
-	"grove/internal/core/health"
 	"grove/internal/core/history"
 	"grove/internal/core/lfs"
 	"grove/internal/core/model"
-	"grove/internal/core/stash"
 	"grove/internal/core/workspace"
 	"grove/internal/core/worktree"
 )
@@ -118,16 +115,16 @@ type Controller struct {
 	diffForced                                                             bool
 }
 
-func (c *Controller) branchService() *branch.Service   { return c.services.Load().Branch }
-func (c *Controller) gitFlowService() *gitflow.Service { return c.services.Load().GitFlow }
-func (c *Controller) lfsService() *lfs.Service         { return c.services.Load().LFS }
+func (c *Controller) branchService() app.BranchService   { return c.services.Load().Branch }
+func (c *Controller) gitFlowService() app.GitFlowService { return c.services.Load().GitFlow }
+func (c *Controller) lfsService() app.LFSService         { return c.services.Load().LFS }
 
 type repoFeatureServices struct {
-	flow *gitflow.Service
-	lfs  *lfs.Service
+	flow app.GitFlowService
+	lfs  app.LFSService
 }
 
-func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service, wt *worktree.Service, diffs *diff.Service, hist *history.Service, h *health.Service, branches *branch.Service, stashes *stash.Service, cfgPath string, onChange func(), onDirtyCountChange func(int), services ...repoFeatureServices) *Controller {
+func NewController(cfg *config.Config, bus *eventbus.Bus, ws app.WorkspaceService, wt app.WorktreeService, diffs app.DiffService, hist app.HistoryService, h app.HealthService, branches app.BranchService, stashes app.StashService, cfgPath string, onChange func(), onDirtyCountChange func(int), services ...repoFeatureServices) *Controller {
 	var features repoFeatureServices
 	if len(services) > 0 {
 		features = services[0]
