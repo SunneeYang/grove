@@ -285,3 +285,110 @@ func TestWatcherCoordinatorDuplicatePathsEdgeCase(t *testing.T) {
 		t.Fatalf("duplicate path set with missing repo was wrongly deduplicated: calls=%v", calls)
 	}
 }
+
+func TestWatcherCoordinatorHandleExternalChange(t *testing.T) {
+	var nilCoord *WatcherCoordinator
+	called := 0
+	if nilCoord.HandleExternalChange("/repo/a", func(string) { called++ }) {
+		t.Fatal("nil coordinator accepted external change")
+	}
+
+	coord := NewWatcherCoordinator(nil, 200*time.Millisecond)
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	coord.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	// Empty path is ignored.
+	if coord.HandleExternalChange("", func(string) { called++ }) || called != 0 {
+		t.Fatalf("empty path should return false without invoking callback (called=%d)", called)
+	}
+
+	// Unsuppressed event invokes callback and returns true.
+	var got []string
+	if !coord.HandleExternalChange("/repo/a", func(p string) { got = append(got, p) }) {
+		t.Fatal("unsuppressed external change should return true")
+	}
+	if !slices.Equal(got, []string{"/repo/a"}) {
+		t.Fatalf("onChange got %v, want [/repo/a]", got)
+	}
+
+	// Nil callback on unsuppressed active coordinator returns true safely.
+	if !coord.HandleExternalChange("/repo/a", nil) {
+		t.Fatal("unsuppressed external change with nil callback should return true")
+	}
+
+	// Suppressed event is dropped until the window expires.
+	coord.Suppress("/repo/a", 0)
+	if coord.HandleExternalChange("/repo/a", func(p string) { got = append(got, p) }) {
+		t.Fatal("suppressed external change should return false")
+	}
+	if len(got) != 1 {
+		t.Fatalf("suppressed event unexpectedly invoked callback: %v", got)
+	}
+
+	// Different unsuppressed repo still fires while /repo/a is suppressed.
+	if !coord.HandleExternalChange("/repo/b", func(p string) { got = append(got, p) }) {
+		t.Fatal("unrelated unsuppressed repo should return true")
+	}
+
+	// After window expires, /repo/a fires again.
+	advance(200 * time.Millisecond)
+	if !coord.HandleExternalChange("/repo/a", func(p string) { got = append(got, p) }) {
+		t.Fatal("expired suppression should allow external change")
+	}
+	if !slices.Equal(got, []string{"/repo/a", "/repo/b", "/repo/a"}) {
+		t.Fatalf("onChange got %v, want [/repo/a /repo/b /repo/a]", got)
+	}
+
+	// Closed coordinator rejects external changes.
+	coord.Close()
+	if coord.HandleExternalChange("/repo/a", func(p string) { got = append(got, p) }) {
+		t.Fatal("closed coordinator should reject external change")
+	}
+	if len(got) != 3 {
+		t.Fatalf("closed coordinator unexpectedly invoked callback: %v", got)
+	}
+}
+
+func TestWatcherCoordinatorHandleExternalChangeRaceFree(t *testing.T) {
+	coord := NewWatcherCoordinator(nil, 20*time.Millisecond)
+	var mu sync.Mutex
+	var events int
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		path := fmt.Sprintf("/repo/%d", i%3)
+		wg.Go(func() {
+			for range 50 {
+				coord.HandleExternalChange(path, func(string) {
+					mu.Lock()
+					events++
+					mu.Unlock()
+				})
+			}
+		})
+		wg.Go(func() {
+			for range 50 {
+				coord.Suppress(path, time.Millisecond)
+			}
+		})
+	}
+	wg.Go(func() {
+		coord.Close()
+	})
+	wg.Wait()
+
+	if coord.HandleExternalChange("/repo/0", func(string) { t.Error("callback fired after Close") }) {
+		t.Fatal("HandleExternalChange returned true after Close")
+	}
+	_ = events
+}
