@@ -76,7 +76,8 @@ func WorkspaceConfigChanged(before, next *config.Config) bool {
 		before.FetchConcurrency != next.FetchConcurrency ||
 		!slices.Equal(before.Roots, next.Roots) ||
 		!slices.Equal(before.SkipDirs, next.SkipDirs) ||
-		!slices.Equal(before.Groups.HiddenRepos, next.Groups.HiddenRepos)
+		!slices.Equal(before.Groups.HiddenRepos, next.Groups.HiddenRepos) ||
+		!slices.Equal(before.Groups.HiddenDirs, next.Groups.HiddenDirs)
 }
 
 func HealthConfigChanged(before, next *config.Config) bool {

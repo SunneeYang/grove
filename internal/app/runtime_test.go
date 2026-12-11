@@ -67,6 +67,11 @@ func TestConfigChangedPredicates(t *testing.T) {
 	if !WorkspaceConfigChanged(base, &wsHidden) {
 		t.Fatal("WorkspaceConfigChanged missed HiddenRepos change")
 	}
+	wsHiddenDirs := base.Clone()
+	wsHiddenDirs.Groups.HiddenDirs = []string{"/tmp/archive"}
+	if !WorkspaceConfigChanged(base, &wsHiddenDirs) {
+		t.Fatal("WorkspaceConfigChanged missed HiddenDirs change")
+	}
 	wsDepth := base.Clone()
 	wsDepth.MaxScanDepth++
 	if !WorkspaceConfigChanged(base, &wsDepth) {
