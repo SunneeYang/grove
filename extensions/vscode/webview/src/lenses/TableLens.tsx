@@ -141,14 +141,15 @@ export function TableLens({
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
       {/* Lens controls bar */}
-      <div className="g-lens-bar" role="toolbar" aria-label="Table diff controls">
-        <div className="g-toolbar-group" style={{ gap: 6, flexWrap: 'nowrap', overflow: 'hidden' }}>
+      <div className="g-lens-bar" role="toolbar" aria-label="Table diff controls" style={{ gap: 6 }}>
+        <div className="g-toolbar-group" style={{ gap: 5, flexWrap: 'nowrap', overflow: 'hidden' }}>
           {sheets.length > 0 ? (
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--g-fg-2)' }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11, color: 'var(--g-fg-2)', flexShrink: 1, minWidth: 0 }}>
               <span>Sheet</span>
               <select
                 aria-label="Sheet"
                 className="g-select"
+                style={{ maxWidth: 94 }}
                 value={sheetIdx}
                 onChange={(e) => {
                   setSheetIdx(Number(e.target.value));
@@ -164,11 +165,12 @@ export function TableLens({
             </label>
           ) : null}
 
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--g-fg-2)' }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11, color: 'var(--g-fg-2)', flexShrink: 1, minWidth: 0 }}>
             <span>Format</span>
             <select
               aria-label="Format"
               className="g-select"
+              style={{ maxWidth: 74 }}
               value={format}
               onChange={(e) => {
                 const next = e.target.value;
@@ -185,11 +187,12 @@ export function TableLens({
           </label>
 
           {activeSheet ? (
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--g-fg-2)' }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11, color: 'var(--g-fg-2)', flexShrink: 1, minWidth: 0 }}>
               <span>Key</span>
               <select
                 aria-label="Key column"
                 className="g-select"
+                style={{ maxWidth: 82 }}
                 value={effectiveKey}
                 onChange={(e) => {
                   const next = e.target.value;

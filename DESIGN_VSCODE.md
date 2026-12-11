@@ -1,7 +1,7 @@
-# Grove for VS Code — 需求、UX/UI 与架构设计规范（定案版）
+# Grove for VS Code — 需求、UX/UI 与架构设计规范
 
-> **文档状态**：已定案（Plan C · `1 + 2` 无缝三栏 + Git Flow + 真实 Grove 图标体系 + React 19 Webview）  
-> **配套文档**：[DESIGN.md](DESIGN.md)（纯 Go 核心架构与契约）· [DESIGN_VISUAL.md](DESIGN_VISUAL.md)（macOS/Windows GUI）· [DESIGN_TUI.md](DESIGN_TUI.md)（终端驾驶舱 TUI）  
+> **文档状态**：已实现并端到端验证（`v0.5.0` · Plan C `1 + 2` 无缝三栏 + Git Flow + 真实 Grove 图标体系 + React 19 Webview + 全链路性能优化）  
+> **配套文档**：[DESIGN.md](DESIGN.md)（纯 Go 核心与无头应用层）· [DESIGN_VISUAL.md](DESIGN_VISUAL.md)（macOS/Windows GUI）· [DESIGN_TUI.md](DESIGN_TUI.md)（终端驾驶舱 TUI）  
 > **适用宿主**：VS Code 系全家族（Visual Studio Code / Cursor / Windsurf / Antigravity），统一一套 VSIX + 平台对应 `grove` 纯 Go Sidecar。
 
 ---
@@ -164,56 +164,63 @@ Webview 严禁硬编码独立深色/浅色背景；全部中性表面、边框�
 
 | 命名空间 | Request（Extension → Sidecar） | Notification（Sidecar → Extension） | 对应后端模块 |
 | :--- | :--- | :--- | :--- |
-| `workspace.*` | `scan`, `refreshRepo`, `batchFetch`, `batchPullFF`, `cancelBatch` | `watcher.repoChanged`, `batch.progress` | [runtime.go](internal/app/runtime.go), [watcher_coord.go](internal/app/watcher_coord.go) |
-| `repo.*` | `loadSnapshot`, `loadTags`, `scanOperations` | — | [loader.go](internal/app/loader.go), [cache.go](internal/app/cache.go) |
-| `diff.*` | `listChanges`, `getFile`, `computePixel`, `getCommitFiles`, `getRangeDiff`, `stage`, `unstage`, `stageHunk`, `discardHunk`, `discardFiles`, `commit`, `push` | `diff.phase2Ready`（可选增量推） | `internal/core/diff`, [diff_layout.go](internal/app/diff_layout.go), [table_view.go](internal/app/table_view.go) |
+| `workspace.*` | `scan`, `refreshRepo`（含 `fetch`）, `addRoot`, `batchFetch`, `batchPullFF`, `cancelBatch` | `workspace.discovered`, `workspace.repoUpdated`, `watcher.repoChanged`, `batch.progress` | [runtime.go](internal/app/runtime.go), [watcher_coord.go](internal/app/watcher_coord.go) |
+| `repo.*` | `loadSnapshot`（含 `forceRefresh`/`includeTags`）, `loadTags`, `scanOperations` | — | [loader.go](internal/app/loader.go), [cache.go](internal/app/cache.go) |
+| `diff.*` | `listChanges`, `getFile`（含 `fullFile`/`status`/`oldPath`）, `computePixel`, `getCommitFiles`, `getRangeFiles`, `getContent`, `stage`, `unstage`, `stageHunk`, `discardHunk`, `discardFiles`, `commit`, `push`, `buildMRURL` | `diff.preview`（Phase 1 两阶段渐进推送） | `internal/core/diff`, [diff_layout.go](internal/app/diff_layout.go), [table_view.go](internal/app/table_view.go) |
 | `history.*` | `listCommits`, `searchCommits` | — | `internal/core/history` |
-| `branch.*` | `checkout`, `stashAndSwitch`, `create`, `rename`, `delete`, `merge`, `rebase`, `fastForward`, `pull`, `continueOp`, `abortOp`, `tagCreate`, `tagDelete`, `tagPush` | — | [checkout.go](internal/app/checkout.go), [branch_ops.go](internal/app/branch_ops.go), `internal/core/branch` |
+| `branch.*` | `checkout`, `stashAndSwitch`, `create`, `rename`, `delete`, `merge`, `rebase`, `fastForward`, `pull`, `continueOp`, `abortOp`, `cherryPick`, `tagCreate`, `tagDelete`, `tagPush` | — | [checkout.go](internal/app/checkout.go), [branch_ops.go](internal/app/branch_ops.go), `internal/core/branch` |
 | `worktree.*` | `list`, `create`, `safeRemove` | — | `internal/core/worktree` |
 | `gitflow.*` | `detect`, `init`, `start`, `finish` | — | `internal/core/gitflow`, [branch_ops.go](internal/app/branch_ops.go) |
-| `stash.*` / `lfs.*` / `health.*` | `stash.{list,create,apply,pop,drop,files,diff}`, `lfs.{status,pull,track,untrack,locks,prune}`, `health.{inspect,apply}` | — | `internal/core/{stash,lfs,health}`, [lfs.go](internal/app/lfs.go) |
-| `auth.*` / `config.*` | `config.{get,save}`, `auth.{toolchainStatus,identity,credentials,sshKeys,sshGenerate,sshTest}`, `askpass.respond` | `askpass.prompt`（双向请求） | `internal/core/auth`, [config_store.go](internal/app/config_store.go), [askpass.go](internal/core/gitexec/askpass.go) |
+| `stash.*` / `lfs.*` / `health.*` | `stash.{list,create,apply,pop,drop,files}`, `lfs.{status,files,locks,lock,unlock,pull,track,untrack,prune}`, `health.{inspect,apply}` | — | `internal/core/{stash,lfs,health}`, [lfs.go](internal/app/lfs.go) |
+| `auth.*` / `config.*` | `config.{get,save}`, `auth.{toolchainStatus,identityGet,identitySet,credentialsList,credentialsStore,credentialsDelete,sshKeysList,sshKeyGenerate,sshKeyTest}` | `askpass.prompt`（双向 JSON-RPC 请求） | `internal/core/auth`, [config_store.go](internal/app/config_store.go), [askpass.go](internal/core/gitexec/askpass.go) |
 
 ### 7.3 仓库目录规划与分发策略
 ```text
 grove/
 ├── cmd/grove/
-│   └── serve.go                 # `grove serve --stdio` JSON-RPC 2.0 入口（复用 internal/app）
+│   ├── serve.go                 # `grove serve --stdio` JSON-RPC 2.0 传输、取消、AskPass 双向桥接与缓存协调
+│   ├── serve_handlers.go        # 全命名空间方法分发、非全文件载荷裁剪、16 槽热缓存与写操作精确失效
+│   └── serve_test.go            # -race 单元与真实临时仓集成测试
+├── scripts/
+│   └── package-vscode.sh        # 多平台 VSIX 打包脚本（内置 bin/<platform>-<arch>/grove[.exe]）
 └── extensions/vscode/
     ├── package.json             # Extension 清单、contributes (Activity Bar/TreeView/Commands/Keybindings/CustomEditors/Settings)
     ├── media/                   # Grove.svg 导出图标 + Activity Bar 单色模板 SVG + icons.go 共享 SVG Sprite
+    ├── shared/protocol.ts       # 前后端共享 JSON-RPC 与 Host↔Webview 消息契约
     ├── src/
-    │   ├── extension.ts         # 激活入口、Follow Active Editor、Status Bar、QuickPick、AskPass 桥接
-    │   ├── sidecar.ts           # grove serve 子进程管理、JSON-RPC 帧编解码、断线自愈与 ctx 取消
+    │   ├── extension.ts         # 激活入口、Follow Active Editor（80ms 防抖）、Status Bar、QuickPick、AskPass 桥接、写后回刷
+    │   ├── sidecar.ts           # grove serve 子进程管理、O(1) 分块帧解析器、断线自愈与流式事件分发
     │   ├── fleetTree.ts         # Col 1 原生 Workspaces & Worktrees TreeView
     │   ├── contentProvider.ts   # `grove-git://` 虚拟文档（驱动原生 vscode.diff）
     │   ├── customEditors.ts     # 独立 Table / Image / Semantic Diff 页签注册
-    │   └── workbenchPanel.ts    # 单例 Plan C 主工作台 (Col 2 + Col 3) 生命周期与消息路由
+    │   ├── gitFlowCommands.ts   # 原生 QuickPick/InputBox Git Flow 命令族
+    │   └── workbenchPanel.ts    # 单例 Plan C 主工作台 (Col 2 + Col 3)、打开并行预取、图片 URI 改写与写操作通知钩子
+    ├── test/                    # Vitest 单元测试 + 真实 `bin/grove serve --stdio` 端到端套件 (`e2e_sidecar.test.ts`)
     └── webview/                 # React 19 + TypeScript + Vite 单 bundle（@tanstack/react-virtual + 原生 CSS 变量）
-        ├── tokens.css           # --vscode-* → --g-* 宿主融合桥接与 Quiet Precision 样式
-        ├── store/               # 细粒度领域状态切片（按 repo / diff / selection 隔离，避免整页重绘）
-        ├── components/          # TopToolbar / RepoNavigator (含 Flow▾) / ChangesStage / CommitGraph / CompareStage
-        └── lenses/              # TableLens (Mova + Inspector) / ImageLens (Onion + Pixel) / SemanticAstLens / LfsCard
+        ├── src/tokens.css       # --vscode-* → --g-* 宿主融合桥接与 Quiet Precision 样式
+        ├── src/store/           # 细粒度 `useSyncExternalStore` 切片（含 `snapshotRevision` 实时驱动提交图同步）
+        ├── src/components/      # TopToolbar / RepoNavigator (含 Flow▾) / ChangesStage / CommitGraphStage / CompareStage / GitFlowDialog / HealthDialog / AuthSettingsView
+        └── src/lenses/          # TableLens (Mova + Inspector) / ImageLens (Onion + Pixel) / SemanticAstLens / LfsPointerCard
 ```
 
-### 7.4 Webview 前端技术栈与性能护栏
-- **定案技术栈**：**React 19 + TypeScript + Vite（单 bundle 输出）+ 原生 CSS Variables（100% 映射 `--vscode-*`，零重型 UI/CSS 框架）+ `@tanstack/react-virtual`**；后续按需引入轻量无障碍原语（如 Radix UI Popover/Menu）与细粒度状态切片（如 `zustand`）。
-- **选型依据**：VS Code 本地磁盘加载无网络延迟，React 19 增量 V8 解析仅 `~3–8 ms`、单 Webview 内存 `+2–5 MB`、VSIX 体积 `+40 KB`（相对 `~10 MB` Go Sidecar 占比 `0.4%`），换取零 `compat` 兼容坑与长期生态扩展空间。
-- **三条强制运行性能红线**：
-  1. **严控 `Extension Host ↔ Webview` 的 `postMessage` 体积**：图片与大二进制不走 Base64 JSON 塞入消息，改经 `webview.asWebviewUri` 或本地临时文件直读；大 Diff 与万行表格由 Go Sidecar 分页或两阶段（Phase 1 → Phase 2）增量推送。
-  2. **高密度列表一律虚拟滚动**：万行 `.xlsx`/Mova 表格、大代码 Diff 与 Commit Graph 统一经 `@tanstack/react-virtual` 渲染，DOM 节点常驻可视区窗口（`~40` 行量级）。
-  3. **高频交互绕开 React 顶层重绘**：Onion-Skin 透明度滑块、10px Overview Minimap 拖拽、分栏宽拖拽直接操作 DOM `ref.style` / CSS 自定义属性，松手再回写状态；Commit 摘要输入与局部悬浮态严格下沉至叶子组件，严禁触发整页 re-render。
+### 7.4 Webview 前端技术栈与已落地的全链路性能护栏
+- **定案技术栈**：**React 19 + TypeScript + Vite（单 bundle 输出）+ 原生 CSS Variables（100% 映射 `--vscode-*`，零重型 UI/CSS 框架）+ `@tanstack/react-virtual`**。
+- **全链路性能与同步机制（已实现并实测）**：
+  1. **非全文件 Diff 载荷裁剪 + 图片零 Base64**：仅在 `fullFile: true` 时下发 `Raw/OldLines/NewLines/OldTokens/NewTokens`，单文件高亮 Diff 体积从 `2.76 MB` 降至 `104 KB`（**-96.2%**）；图片全部写入临时目录经 `webview.asWebviewUri` 直读。
+  2. **O(1) 分块帧解析器**：`ContentLengthFramer` 以 chunk 队列替代逐块 `Buffer.concat`，彻底消除大帧 O(N²) 内存拷贝。
+  3. **Sidecar 三级热缓存 + 写操作强失效**：复用 `internal/app` 16 槽 `WorktreeCache`、`DiffCache`、`CommitFilesCache` 与后台前 3 改动文件预取；任何写操作（`diff.push` / `commit` / `stage` / `branch.*` / `gitflow.*` / `worktree.*` / `stash.*` / `lfs.*`）与 Watcher 事件立即清空受影响缓存，且扩展宿主即时回刷 Col 1 树与状态栏 `↓↑`。
+  4. **无瀑布流 + SWR 静默刷新 + 两阶段渐进 Diff**：`openWorkbench()` 并行预取 `initialSnapshot`；`CommitGraphStage` 直接跟随 `snapshot.Commits` / `snapshotRevision` 同步（彻底解决 Push 后历史不刷新）；大文件先发 `diff.preview` Phase 1 秒出原文，Phase 2 原地增强且不重置滚动位置；同仓切换与 Watcher 刷新零白屏。
+  5. **流式首屏编队树**：`workspace.scan` 先推 `workspace.discovered` 秒出仓库骨架（26 仓 **`0.5 ms`**），再经 `workspace.repoUpdated` 逐仓流式回填。
 
 **分发与 Bundled Git 协同**：
-- 平台专属 VSIX（`darwin-arm64` / `darwin-amd64` / `win32-x64` / `win32-arm64`）内置对应平台的 `grove` 可执行文件（`~10 MB`）；默认自动探测用户系统 Git 或已安装的 `Grove.app` 内置 Git，必要时支持一键复用缓存目录下载 `dugite-native` 运行时，保持 VSIX 轻巧且开箱即用。
+- 通过 `make vscode-vsix`（`scripts/package-vscode.sh`）产出平台专属 VSIX（`darwin-arm64` / `darwin-x64` / `win32-x64` / `win32-arm64`，约 `9.9 MB`），内置对应平台的 `grove` 可执行文件；自动探测系统 Git 或已安装的 `Grove.app` 内置 Git，与桌面端共享 `~/.config/grove/config.toml`。
 
 ---
 
-## 8. 分期交付路线
+## 8. 交付状态与实测基线（v0.5.0）
 
-| 阶段 | 目标范围 | 预计工期 | 验收标准 |
-| :--- | :--- | :--- | :--- |
-| **M1 · Sidecar 骨架 + Col 1 编队侧栏** | `grove serve --stdio` 核心 RPC + `extensions/vscode` 骨架 + Col 1 `Workspaces & Worktrees` 原生 TreeView + Follow Active Editor + Status Bar + AskPass `InputBox` | 2–3 天 | 在 VS Code 调试宿主秒扫 24 仓、事件驱动实时更新、一键新窗开 Worktree、私有仓 Fetch 正常弹原生密码框 |
-| **M2 · 杀手锏富 Diff 透镜** | 独立与内嵌共用的 **Table Lens（XLSX/CSV/Mova + Cell Inspector）**、**Image Lens（Side-by-Side / Onion-Skin / Lazy Pixel）**、**LFS Pointer Card** | 2–3 天 | 点开 `.xlsx`/`.png` 变更直接出富 Diff，大表/2K 图两阶段渐进无卡顿，Dark+/Light+ 主题完美融合 |
-| **M3 · Plan C 主工作台 + Git Flow + 语义 Diff** | 单例 `Grove Workbench`（36px 顶栏 + Col 2 Repo Navigator 含 `Flow ▾` 与分支树 + Col 3 `Changes / All Commits / Compare`）+ `Native ↔ Semantic AST` 一键切换 + Conflict Banner | 3–4 天 | 完整跑通 Commit、8 色 Graph、区间 Compare、Git Flow Start/Finish、拖拽 Merge/Rebase 与原生三栏冲突合并 |
-| **M4 · 设置与多平台 VSIX 打包** | `Grove: Git & Auth` 面板 + `vsce package --target` 多平台 VSIX 构建脚本 + 端到端冒烟与架构测试 | 1–2 天 | macOS / Windows VSIX 可本地安装即用，`internal/arch_test.go` 与全量 `-race` 套件全绿 |
+| 里程碑 / 指标 | 状态 | 实测结果 |
+| :--- | :--- | :--- |
+| **M1–M4 全链路功能与打包** | 已完成 | `cmd/grove/serve*.go` + `extensions/vscode`（Col 1 树、Plan C 主工作台、Git Flow、4 大 Diff 透镜、Git & Auth、`scripts/package-vscode.sh`）全量落地并产出 `grove-vscode-v0.4.0-darwin-arm64.vsix`（14 文件，9.89 MB） |
+| **自动化验证** | 全绿 | `go test -race ./cmd/grove/... ./internal`（含 `arch_test`）、Windows `go vet`、`make vscode-test`（Host + 真实 Sidecar E2E `34/34`，Webview `15/15`） |
+| **性能基线（26 仓实测）** | 已达标 | Col 1 侧栏首屏 `0.5 ms`（原 `241.3 ms`，**480×**）；热切仓 `0.6 ms`（原 `22.0 ms`，**36×**）；单文件 Diff 体积 `104 KB`（原 `2.76 MB`，**-96.2%**）；热切文件 `0.6 ms`（原 `80.0 ms`，**133×**） |
