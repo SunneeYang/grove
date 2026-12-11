@@ -3538,15 +3538,6 @@ func effectiveRepoSort(cfg *config.Config) string {
 	return config.RepoSortGroup
 }
 
-func hasControlChars(s string) bool {
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
-			return true
-		}
-	}
-	return false
-}
-
 func cleanRemoteRoots(roots []string) ([]string, error) {
 	var cleaned []string
 	for _, raw := range roots {
@@ -3560,27 +3551,6 @@ func cleanRemoteRoots(roots []string) ([]string, error) {
 		cleaned = append(cleaned, trimmed)
 	}
 	return cleaned, nil
-}
-
-func hostVisibilityList(cfg *config.Config, hostID string, isDir bool) (*[]string, bool) {
-	if cfg == nil {
-		return nil, false
-	}
-	if hostID == groveapp.LocalHostID {
-		if isDir {
-			return &cfg.Groups.HiddenDirs, true
-		}
-		return &cfg.Groups.HiddenRepos, true
-	}
-	for i := range cfg.Hosts {
-		if cfg.Hosts[i].ID == hostID {
-			if isDir {
-				return &cfg.Hosts[i].HiddenDirs, true
-			}
-			return &cfg.Hosts[i].HiddenRepos, true
-		}
-	}
-	return nil, false
 }
 
 func hostPinnedList(cfg *config.Config, hostID string) (*[]string, bool) {
