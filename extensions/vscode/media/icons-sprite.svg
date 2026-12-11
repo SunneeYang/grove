@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none">
+  <symbol id="grove-icon-down" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3.5 L5 6.5 L8 3.5"/></symbol>
+  <symbol id="grove-icon-right" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 2 L6.5 5 L3.5 8"/></symbol>
+  <symbol id="grove-icon-refresh" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 A4.7 4.7 0 1 0 11 8.5 M11.3 1.8 V5.2 H7.9"/></symbol>
+  <symbol id="grove-icon-fetch" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M6 1.3 V7.1 M3.8 5 L6 7.2 L8.2 5 M2 8.2 V10.5 H10 V8.2"/></symbol>
+  <symbol id="grove-icon-pull" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M6 1.5 V10 M2.8 6.8 L6 10 L9.2 6.8"/></symbol>
+  <symbol id="grove-icon-push" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M6 10.5 V2 M2.8 5.2 L6 2 L9.2 5.2"/></symbol>
+  <symbol id="grove-icon-stash" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M1 2 H11 V4.3 H1 Z M2.2 4.3 V10.4 H9.8 V4.3 M4.7 6.6 H7.3"/></symbol>
+  <symbol id="grove-icon-external" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2 H1.7 V10.3 H10 V6.8 M7.1 1.6 H10.6 V5.1 M10.6 1.6 L5.6 6.6"/></symbol>
+  <symbol id="grove-icon-stop" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2 H8 V8 H2 Z"/></symbol>
+  <symbol id="grove-icon-repoFolder" viewBox="0 0 13 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M1 3 Q1 2 2 2 H5 L6.5 3.7 H11 Q12 3.7 12 4.7 V9.5 Q12 10.5 11 10.5 H2 Q1 10.5 1 9.5 Z"/></symbol>
+  <symbol id="grove-icon-treeView" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 2.5 H6.5 M3 2.5 V9.5 M3 6 H10.5 M3 9.5 H8.5"/></symbol>
+  <symbol id="grove-icon-flatView" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 2.5 H10.5 M1.5 6 H10.5 M1.5 9.5 H10.5"/></symbol>
+  <symbol id="grove-icon-localChanges" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M3 1 H7.5 L10.5 4 V12 H3 Z M7.5 1 V4 H10.5 M5.2 6.6 H8.2 M5.2 9.2 H8.2"/></symbol>
+  <symbol id="grove-icon-allCommits" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M1 6.5 H4 M9 6.5 H12 M9 6.5 C9 9.8 4 9.8 4 6.5 C4 3.2 9 3.2 9 6.5 Z"/></symbol>
+  <symbol id="grove-icon-search" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5.5 A3.5 3.5 0 1 1 2 5.5 A3.5 3.5 0 1 1 9 5.5 Z M8 8 L11.5 11.5"/></symbol>
+  <symbol id="grove-icon-close" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2 L8 8 M8 2 L2 8"/></symbol>
+  <symbol id="grove-icon-check" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 5.2 L3.8 7.5 L8.6 2.8"/></symbol>
+  <symbol id="grove-icon-warnTriangle" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M6 1.5 L10.9 10.5 H1.1 Z M6 4.5 V7 M6 8.6 V8.7"/></symbol>
+  <symbol id="grove-icon-plus" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2 V8 M2 5 H8"/></symbol>
+  <symbol id="grove-icon-minus" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5 H8"/></symbol>
+  <symbol id="grove-icon-arrowUp" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8 V2 M2.5 4.5 L5 2 L7.5 4.5"/></symbol>
+  <symbol id="grove-icon-arrowDown" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2 V8 M2.5 5.5 L5 8 L7.5 5.5"/></symbol>
+  <symbol id="grove-icon-grip" viewBox="0 0 10 11" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 2.5 V2.6 M6.5 2.5 V2.6 M3.5 5.5 V5.6 M6.5 5.5 V5.6 M3.5 8.5 V8.6 M6.5 8.5 V8.6"/></symbol>
+  <symbol id="grove-icon-tag" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2 H6.2 L10.6 6.4 L6.4 10.6 L2 6.2 Z M4.5 4.5 V4.6"/></symbol>
+  <symbol id="grove-icon-trash" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3.4 H10 M4.4 3.4 V2.2 H7.6 V3.4 M3.2 3.4 L3.7 10.2 H8.3 L8.8 3.4 M5.1 5.5 V8.4 M6.9 5.5 V8.4"/></symbol>
+  <symbol id="grove-icon-reset" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 5.2 A4.2 4.2 0 1 1 3.2 8.7 M2.2 2.4 V5.4 H5.2"/></symbol>
+  <symbol id="grove-icon-key" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M6.2 6 A2.2 2.2 0 1 1 1.8 6 A2.2 2.2 0 1 1 6.2 6 M6.2 6 H10.8 V7.8 M8.8 6 V7.4"/></symbol>
+  <symbol id="grove-icon-ignoreWhitespace" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2.2 7.5 V9.6 H10.8 V7.5"/></symbol>
+  <symbol id="grove-icon-invisibles" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M10.2 2.5 H6.2 C4.2 2.5 3.6 3.7 3.6 5 C3.6 6.3 4.2 7.5 6.2 7.5 H7.2 M7.2 2.5 V10.8 M9.6 2.5 V10.8"/></symbol>
+  <symbol id="grove-icon-wordWrap" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2.8 H11 M2 6.2 H8.6 A2 2 0 0 1 8.6 10.2 H5.6 M7.3 8.6 L5.6 10.2 L7.3 11.8"/></symbol>
+  <symbol id="grove-icon-contextLess" viewBox="0 0 14 13" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M1.6 6.5 H5.6 M8 3 H12.4 M8 5.3 H12.4 M8 7.7 H12.4 M8 10 H12.4"/></symbol>
+  <symbol id="grove-icon-contextMore" viewBox="0 0 14 13" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M1.6 6.5 H5.6 M3.6 4.5 V8.5 M8 3 H12.4 M8 5.3 H12.4 M8 7.7 H12.4 M8 10 H12.4"/></symbol>
+  <symbol id="grove-icon-contextFull" viewBox="0 0 14 13" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M3.6 2.4 V10.6 M1.9 4.1 L3.6 2.4 L5.3 4.1 M1.9 8.9 L3.6 10.6 L5.3 8.9 M8 3 H12.4 M8 5.3 H12.4 M8 7.7 H12.4 M8 10 H12.4"/></symbol>
+  <symbol id="grove-icon-sideBySide" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><path d="M2 2.5 H11 V10.5 H2 Z M6.5 2.5 V10.5"/></symbol>
+  <symbol id="grove-icon-branch" viewBox="0 0 11 10">
+    <path d="M3 2 V8 M3 6 C3 4 8 5 8 2" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>
+    <circle cx="3" cy="2" r="1.1" fill="currentColor"/>
+    <circle cx="3" cy="8" r="1.1" fill="currentColor"/>
+    <circle cx="8" cy="2" r="1.1" fill="currentColor"/>
+  </symbol>
+  <symbol id="grove-icon-merge" viewBox="0 0 13 13">
+    <path d="M3.5 2.5 L3.5 10.5 M9.5 9.5 C9.5 5.5 3.5 6.2 3.5 2.5" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="3.5" cy="2.5" r="1.25" fill="currentColor"/>
+    <circle cx="3.5" cy="10.5" r="1.25" fill="currentColor"/>
+    <circle cx="9.5" cy="9.5" r="1.25" fill="currentColor"/>
+  </symbol>
+  <symbol id="grove-icon-rebase" viewBox="0 0 13 13">
+    <path d="M3.5 2.5 L3.5 10.5 M9.5 9.5 C10.5 6.5 9.2 3.8 6.2 2.8 M7.8 1.8 L5.9 2.7 L7.0 4.4" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="3.5" cy="2.5" r="1.15" fill="currentColor"/>
+    <circle cx="3.5" cy="6.5" r="1.15" fill="currentColor"/>
+    <circle cx="3.5" cy="10.5" r="1.15" fill="currentColor"/>
+    <circle cx="9.5" cy="9.5" r="1.15" fill="currentColor"/>
+  </symbol>
+</svg>

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="190 175 644 644" width="24" height="24" fill="none">
+  <defs>
+    <!-- 28px cutout channel preserving companion pine overhang from assets/icon/Grove.svg -->
+    <mask id="grove-twin-cutout" maskUnits="userSpaceOnUse" x="190" y="175" width="644" height="644">
+      <rect x="190" y="175" width="644" height="644" fill="#FFFFFF"/>
+      <path d="M 398 222 C 413 222 423 246 431 270 L 546 610 C 559 646 540 656 508 656 L 288 656 C 256 656 237 646 250 610 L 365 270 C 373 246 383 222 398 222 Z"
+            fill="#000000" stroke="#000000" stroke-width="56" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <!-- Upper-right Sun -->
+  <circle cx="696" cy="262" r="50" fill="currentColor"/>
+  <!-- Back-Right Companion Pine -->
+  <g mask="url(#grove-twin-cutout)">
+    <path d="M 650 336 C 663 336 671 356 679 378 L 770 612 C 782 644 764 656 734 656 L 566 656 C 536 656 518 644 530 612 L 621 378 C 629 356 637 336 650 336 Z"
+          fill="currentColor"/>
+    <rect x="614" y="624" width="72" height="136" rx="18" fill="currentColor"/>
+  </g>
+  <!-- Front-Left Hero Pine -->
+  <path d="M 398 222 C 413 222 423 246 431 270 L 546 610 C 559 646 540 656 508 656 L 288 656 C 256 656 237 646 250 610 L 365 270 C 373 246 383 222 398 222 Z"
+        fill="currentColor"/>
+  <rect x="356" y="624" width="84" height="136" rx="20" fill="currentColor"/>
+  <!-- Unified Ground Base Pill -->
+  <rect x="260" y="728" width="504" height="64" rx="32" fill="currentColor"/>
+</svg>
