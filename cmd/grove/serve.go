@@ -289,8 +289,9 @@ func (s *serveServer) ensureRemoteManager() *remoteruntime.Manager {
 				if s.shuttingDown.Load() {
 					return
 				}
+				_, cfg, _ := s.snapshotState()
 				_ = s.sendNotification("remote/hostsChanged", map[string]any{
-					"hosts": toHostSnapshotDTOs(snapshots),
+					"hosts": toHostSnapshotDTOs(snapshots, cfg),
 				})
 			},
 			OnRepoChanged: func(hostID, repoPath string) {

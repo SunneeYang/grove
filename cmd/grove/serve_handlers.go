@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,12 +13,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
 	"golang.org/x/sync/errgroup"
 
 	groveapp "grove/internal/app"
+	"grove/internal/app/remotepath"
 	"grove/internal/config"
 	"grove/internal/core/auth"
 	"grove/internal/core/branch"
@@ -27,6 +30,7 @@ import (
 	"grove/internal/core/history"
 	"grove/internal/core/model"
 	"grove/internal/core/stash"
+	"grove/internal/core/workspace"
 	"grove/internal/core/worktree"
 	"grove/internal/remote/netscan"
 	"grove/internal/remote/peer"
@@ -63,6 +67,16 @@ func (s *serveServer) dispatch(ctx context.Context, method string, rawParams jso
 		return s.handleWorkspaceBatch(ctx, rawParams, true)
 	case "workspace.cancelBatch":
 		return map[string]any{"cancelled": s.cancelAllBatches()}, nil
+	case "workspace.setRepoSort":
+		return s.handleWorkspaceSetRepoSort(rawParams)
+	case "workspace.togglePinRepo":
+		return s.handleWorkspaceTogglePinRepo(rawParams)
+	case "workspace.hideRepo":
+		return s.handleWorkspaceHideEntry(rawParams, false)
+	case "workspace.hideDir":
+		return s.handleWorkspaceHideEntry(rawParams, true)
+	case "workspace.unhideEntry":
+		return s.handleWorkspaceUnhideEntry(rawParams)
 
 	// Repo
 	case "repo.loadSnapshot":
@@ -203,7 +217,13 @@ func (s *serveServer) dispatch(ctx context.Context, method string, rawParams jso
 	// Config
 	case "config.get":
 		_, cfg, _ := s.snapshotState()
-		return map[string]any{"config": cfg, "configPath": s.configPath}, nil
+		return map[string]any{
+			"config":        cfg,
+			"configPath":    s.configPath,
+			"repoSort":      effectiveRepoSort(cfg),
+			"pinnedRepos":   nonNilSlice(pinnedReposForHost(groveapp.LocalHostID, cfg)),
+			"hiddenEntries": nonNilSlice(allHiddenEntryDTOs(cfg)),
+		}, nil
 	case "config.save":
 		return s.handleConfigSave(rawParams)
 
@@ -312,18 +332,28 @@ func (s *serveServer) handleWorkspaceScan(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(discovered) > 0 {
+	filteredLocations := make([]workspace.RepoLocation, 0, len(discovered))
+	for _, loc := range discovered {
+		if groveapp.RepoHidden(groveapp.LocalHostID, model.RepoSummary{Name: loc.Name, Group: loc.Group, Path: loc.Path}, cfg) {
+			continue
+		}
+		filteredLocations = append(filteredLocations, loc)
+	}
+	if len(filteredLocations) > 0 {
 		_ = s.sendNotification("workspace.discovered", map[string]any{
-			"repos": discovered,
+			"repos": filteredLocations,
 		})
 	}
 
-	events, unsubscribe := s.bus.Subscribe(max(16, len(discovered)+4))
+	events, unsubscribe := s.bus.Subscribe(max(16, len(filteredLocations)+4))
 	doneForward := make(chan struct{})
 	go func() {
 		defer close(doneForward)
 		for event := range events {
 			if event.Type != model.EventRepoUpdated || event.Repo == nil {
+				continue
+			}
+			if groveapp.RepoHidden(groveapp.LocalHostID, *event.Repo, cfg) {
 				continue
 			}
 			_ = s.sendNotification("workspace.repoUpdated", map[string]any{
@@ -338,13 +368,17 @@ func (s *serveServer) handleWorkspaceScan(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	repos = groveapp.FilterVisibleRepos(groveapp.LocalHostID, repos, cfg)
 	if s.watchCoord != nil {
 		s.watchCoord.QueueRepos(repos, false)
 	}
 	s.ensureRemoteManager().SetLocalRepos(repos)
 	return map[string]any{
-		"repos":  nonNilSlice(repos),
-		"config": cfg,
+		"repos":         nonNilSlice(repos),
+		"config":        cfg,
+		"repoSort":      effectiveRepoSort(cfg),
+		"pinnedRepos":   nonNilSlice(pinnedReposForHost(groveapp.LocalHostID, cfg)),
+		"hiddenEntries": nonNilSlice(allHiddenEntryDTOs(cfg)),
 	}, nil
 }
 
@@ -418,19 +452,95 @@ func (s *serveServer) handleWorkspaceAddRoot(_ context.Context, raw json.RawMess
 	return map[string]any{"config": &next}, nil
 }
 
+func (s *serveServer) visibleBatchPathsForHost(
+	ctx context.Context,
+	hid string,
+	svc *groveapp.Services,
+	rm *remoteruntime.Manager,
+	cfg *config.Config,
+	explicitPaths []string,
+) ([]string, error) {
+	var (
+		candidates []model.RepoSummary
+		hadSource  bool
+	)
+	if rm != nil {
+		if snap, ok := rm.Snapshot(hid); ok && len(snap.Repos) > 0 {
+			candidates = snap.Repos
+			hadSource = true
+		}
+	}
+	if !hadSource {
+		if cached := svc.Workspace.GetCached(); len(cached) > 0 {
+			candidates = cached
+			hadSource = true
+		}
+	}
+	if !hadSource && len(explicitPaths) == 0 {
+		discovered, err := svc.Workspace.Discover(ctx)
+		if err != nil {
+			return nil, err
+		}
+		candidates = make([]model.RepoSummary, len(discovered))
+		for i, loc := range discovered {
+			candidates[i] = model.RepoSummary{Name: loc.Name, Group: loc.Group, Path: loc.Path}
+		}
+	}
+
+	if len(explicitPaths) > 0 {
+		byPath := make(map[string]model.RepoSummary, len(candidates))
+		for _, r := range candidates {
+			byPath[cleanHostCachePath(hid, r.Path)] = r
+		}
+		paths := make([]string, 0, len(explicitPaths))
+		for _, rawPath := range explicitPaths {
+			p := strings.TrimSpace(rawPath)
+			if p == "" {
+				continue
+			}
+			repo, ok := byPath[cleanHostCachePath(hid, p)]
+			if !ok {
+				repo = model.RepoSummary{Path: p, Name: remotepath.Base(p)}
+			}
+			if groveapp.RepoHidden(hid, repo, cfg) {
+				continue
+			}
+			paths = append(paths, p)
+		}
+		return paths, nil
+	}
+
+	visible := groveapp.FilterVisibleRepos(hid, candidates, cfg)
+	paths := make([]string, 0, len(visible))
+	for _, repo := range visible {
+		paths = append(paths, repo.Path)
+	}
+	return paths, nil
+}
+
 func (s *serveServer) handleWorkspaceBatch(ctx context.Context, raw json.RawMessage, pullFF bool) (any, error) {
 	p, err := decodeParams[struct {
-		HostID string   `json:"hostId"`
-		Paths  []string `json:"paths"`
+		HostID    string   `json:"hostId"`
+		HostScope string   `json:"hostScope"`
+		Paths     []string `json:"paths"`
 	}](raw)
 	if err != nil {
 		return nil, err
 	}
 
-	svc, hid, err := s.servicesForHost(p.HostID)
-	if err != nil {
-		return nil, err
+	op := "fetch"
+	if pullFF {
+		op = "pull"
 	}
+
+	scope := strings.TrimSpace(p.HostScope)
+	if strings.EqualFold(scope, "all") {
+		scope = ""
+	}
+	explicitHost := strings.TrimSpace(p.HostID)
+
+	_, cfg, _ := s.snapshotState()
+	rm := s.ensureRemoteManager()
 
 	batchCtx, batchCancel := context.WithCancel(ctx)
 	batchID := s.registerBatchCancel(batchCancel)
@@ -439,87 +549,329 @@ func (s *serveServer) handleWorkspaceBatch(ctx context.Context, raw json.RawMess
 		batchCancel()
 	}()
 
-	paths := p.Paths
-	if len(paths) == 0 {
-		cached := svc.Workspace.GetCached()
-		if len(cached) > 0 {
-			paths = make([]string, 0, len(cached))
-			for _, repo := range cached {
-				paths = append(paths, repo.Path)
-			}
-		} else {
-			discovered, err := svc.Workspace.Discover(batchCtx)
+	type hostBatchTarget struct {
+		hostID string
+		svc    *groveapp.Services
+		paths  []string
+	}
+	var targets []hostBatchTarget
+
+	if explicitHost != "" || scope != "" || len(p.Paths) > 0 {
+		targetHost := cmp.Or(explicitHost, scope)
+		svc, hid, err := s.servicesForHost(targetHost)
+		if err != nil {
+			return nil, err
+		}
+		paths, err := s.visibleBatchPathsForHost(batchCtx, hid, svc, rm, cfg, p.Paths)
+		if err != nil {
+			return nil, err
+		}
+		if len(paths) > 0 {
+			targets = append(targets, hostBatchTarget{hostID: hid, svc: svc, paths: paths})
+		}
+	} else {
+		snaps := rm.Snapshots()
+		if len(snaps) == 0 {
+			svc, hid, err := s.servicesForHost(groveapp.LocalHostID)
 			if err != nil {
 				return nil, err
 			}
-			paths = make([]string, 0, len(discovered))
-			for _, repo := range discovered {
-				paths = append(paths, repo.Path)
+			paths, err := s.visibleBatchPathsForHost(batchCtx, hid, svc, rm, cfg, nil)
+			if err != nil {
+				return nil, err
+			}
+			if len(paths) > 0 {
+				targets = append(targets, hostBatchTarget{hostID: hid, svc: svc, paths: paths})
+			}
+		} else {
+			for _, snap := range snaps {
+				if !snap.IsLocal && snap.Status != groveapp.HostOnline {
+					continue
+				}
+				svc, hid, svcErr := s.servicesForHost(snap.Meta.ID)
+				if svcErr != nil || svc == nil {
+					continue
+				}
+				paths, pathErr := s.visibleBatchPathsForHost(batchCtx, hid, svc, rm, cfg, nil)
+				if pathErr != nil {
+					if snap.IsLocal {
+						return nil, pathErr
+					}
+					continue
+				}
+				if len(paths) > 0 {
+					targets = append(targets, hostBatchTarget{hostID: hid, svc: svc, paths: paths})
+				}
 			}
 		}
 	}
 
-	op := "fetch"
-	if pullFF {
-		op = "pull"
+	if len(targets) == 0 {
+		return map[string]any{
+			"result": model.BatchResult{Operation: op, Items: []model.BatchItemResult{}},
+		}, nil
 	}
 
-	bus := s.bus
-	if hid != groveapp.LocalHostID {
-		bus = s.ensureRemoteManager().BusForHost(hid)
+	totalRepos := 0
+	for _, t := range targets {
+		totalRepos += len(t.paths)
 	}
-	events, unsubscribe := bus.Subscribe(max(16, len(paths)+2))
-	doneForward := make(chan struct{})
-	go func() {
-		defer close(doneForward)
-		for event := range events {
-			if event.Type != model.EventBatchProgress || event.Batch == nil {
-				continue
-			}
-			bp := *event.Batch
-			if bp.Operation != op {
-				continue
-			}
-			status := "succeeded"
-			switch {
-			case bp.Item.Skipped:
-				status = "skipped"
-			case bp.Item.Error != "":
-				status = "failed"
-			}
-			repo := bp.Item.RepoPath
-			if repo == "" {
-				repo = bp.Item.RepoName
-			}
-			_ = s.sendNotification("batch.progress", map[string]any{
-				"hostId":    hid,
-				"done":      bp.Completed,
-				"total":     bp.Total,
-				"repo":      repo,
-				"repoName":  bp.Item.RepoName,
-				"operation": bp.Operation,
-				"status":    status,
-				"output":    bp.Item.Output,
-				"error":     bp.Item.Error,
-			})
-		}
-	}()
+	var completed atomic.Int64
+	singleTarget := len(targets) == 1
 
-	var res model.BatchResult
-	if pullFF {
-		res, err = svc.Workspace.BatchPullFF(batchCtx, paths)
-	} else {
-		res, err = svc.Workspace.BatchFetch(batchCtx, paths)
+	var (
+		mu       sync.Mutex
+		combined = model.BatchResult{Operation: op, Items: make([]model.BatchItemResult, 0, totalRepos)}
+		eg, gctx = errgroup.WithContext(batchCtx)
+	)
+	for _, target := range targets {
+		t := target
+		eg.Go(func() error {
+			bus := s.bus
+			if t.hostID != groveapp.LocalHostID {
+				bus = rm.BusForHost(t.hostID)
+			}
+			events, unsubscribe := bus.Subscribe(max(16, len(t.paths)+2))
+			doneForward := make(chan struct{})
+			go func() {
+				defer close(doneForward)
+				for event := range events {
+					if event.Type != model.EventBatchProgress || event.Batch == nil {
+						continue
+					}
+					bp := *event.Batch
+					if bp.Operation != op {
+						continue
+					}
+					status := "succeeded"
+					switch {
+					case bp.Item.Skipped:
+						status = "skipped"
+					case bp.Item.Error != "":
+						status = "failed"
+					}
+					repo := bp.Item.RepoPath
+					if repo == "" {
+						repo = bp.Item.RepoName
+					}
+					doneVal := bp.Completed
+					totalVal := bp.Total
+					if !singleTarget {
+						doneVal = int(completed.Add(1))
+						totalVal = totalRepos
+					}
+					_ = s.sendNotification("batch.progress", map[string]any{
+						"hostId":    t.hostID,
+						"done":      doneVal,
+						"total":     totalVal,
+						"repo":      repo,
+						"repoName":  bp.Item.RepoName,
+						"operation": bp.Operation,
+						"status":    status,
+						"output":    bp.Item.Output,
+						"error":     bp.Item.Error,
+					})
+				}
+			}()
+
+			var (
+				res    model.BatchResult
+				runErr error
+			)
+			if pullFF {
+				res, runErr = t.svc.Workspace.BatchPullFF(gctx, t.paths)
+			} else {
+				res, runErr = t.svc.Workspace.BatchFetch(gctx, t.paths)
+			}
+			unsubscribe()
+			<-doneForward
+			s.invalidateHostRepoCaches(t.hostID, t.paths...)
+			if runErr != nil {
+				return runErr
+			}
+
+			mu.Lock()
+			combined.Items = append(combined.Items, res.Items...)
+			combined.Succeeded += res.Succeeded
+			combined.Failed += res.Failed
+			combined.Skipped += res.Skipped
+			mu.Unlock()
+			return nil
+		})
 	}
-	unsubscribe()
-	<-doneForward
-	if len(paths) > 0 {
-		s.invalidateHostRepoCaches(hid, paths...)
+	if err := eg.Wait(); err != nil {
+		return nil, err
 	}
+	return map[string]any{"result": combined}, nil
+}
+
+func (s *serveServer) handleWorkspaceSetRepoSort(raw json.RawMessage) (any, error) {
+	p, err := decodeParams[struct {
+		Mode string `json:"mode"`
+	}](raw)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"result": res}, nil
+	mode := strings.TrimSpace(p.Mode)
+	if mode != config.RepoSortGroup && mode != config.RepoSortActive {
+		return nil, invalidParams("mode must be 'group' or 'active'")
+	}
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	_, curCfg, _ := s.snapshotState()
+	next := curCfg.Clone()
+	next.UI.RepoSort = mode
+	if err := s.saveAndSyncConfigLocked(next); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"repoSort": next.UI.RepoSort,
+		"config":   &next,
+	}, nil
+}
+
+func (s *serveServer) handleWorkspaceTogglePinRepo(raw json.RawMessage) (any, error) {
+	p, err := decodeParams[struct {
+		HostID   string `json:"hostId"`
+		RepoPath string `json:"repoPath"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	repoPath := strings.TrimSpace(p.RepoPath)
+	if repoPath == "" || hasControlChars(repoPath) {
+		return nil, invalidParams("repoPath is required and must not contain control characters")
+	}
+	hid := remoteruntime.FormatHostIDOrLocal(p.HostID)
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	_, curCfg, _ := s.snapshotState()
+	next := curCfg.Clone()
+	list, ok := hostPinnedList(&next, hid)
+	if !ok {
+		return nil, invalidParams(fmt.Sprintf("host %q not found", hid))
+	}
+
+	beforeLen := len(*list)
+	*list = slices.DeleteFunc(*list, func(v string) bool {
+		return strings.TrimSpace(v) == repoPath ||
+			groveapp.RepoPinned(groveapp.LocalHostID, repoPath, &config.Config{Groups: config.GroupsConfig{PinnedRepos: []string{v}}})
+	})
+	pinned := len(*list) == beforeLen
+	if pinned {
+		*list = append(*list, repoPath)
+	}
+	if err := s.saveAndSyncConfigLocked(next); err != nil {
+		return nil, err
+	}
+	rm := s.ensureRemoteManager()
+	return map[string]any{
+		"hostId":      hid,
+		"pinned":      pinned,
+		"pinnedRepos": nonNilSlice(pinnedReposForHost(hid, &next)),
+		"hosts":       toHostSnapshotDTOs(rm.Snapshots(), &next),
+		"config":      &next,
+	}, nil
+}
+
+func (s *serveServer) handleWorkspaceHideEntry(raw json.RawMessage, isDir bool) (any, error) {
+	p, err := decodeParams[struct {
+		HostID     string `json:"hostId"`
+		RepoPath   string `json:"repoPath"`
+		DirOrGroup string `json:"dirOrGroup"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	value := strings.TrimSpace(p.RepoPath)
+	if isDir {
+		value = strings.TrimSpace(p.DirOrGroup)
+	}
+	if value == "" || hasControlChars(value) {
+		if isDir {
+			return nil, invalidParams("dirOrGroup is required and must not contain control characters")
+		}
+		return nil, invalidParams("repoPath is required and must not contain control characters")
+	}
+	hid := remoteruntime.FormatHostIDOrLocal(p.HostID)
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	_, curCfg, _ := s.snapshotState()
+	next := curCfg.Clone()
+	list, ok := hostVisibilityList(&next, hid, isDir)
+	if !ok {
+		return nil, invalidParams(fmt.Sprintf("host %q not found", hid))
+	}
+	exists := false
+	for _, existing := range *list {
+		if strings.TrimSpace(existing) == value {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		*list = append(*list, value)
+		if err := s.saveAndSyncConfigLocked(next); err != nil {
+			return nil, err
+		}
+	}
+	rm := s.ensureRemoteManager()
+	return map[string]any{
+		"hostId":        hid,
+		"hiddenEntries": nonNilSlice(allHiddenEntryDTOs(&next)),
+		"hosts":         toHostSnapshotDTOs(rm.Snapshots(), &next),
+		"config":        &next,
+	}, nil
+}
+
+func (s *serveServer) handleWorkspaceUnhideEntry(raw json.RawMessage) (any, error) {
+	p, err := decodeParams[struct {
+		HostID string `json:"hostId"`
+		Value  string `json:"value"`
+		IsDir  bool   `json:"isDir"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	val := strings.TrimSpace(p.Value)
+	if val == "" {
+		return nil, invalidParams("value is required")
+	}
+	hid := remoteruntime.FormatHostIDOrLocal(p.HostID)
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	_, curCfg, _ := s.snapshotState()
+	next := curCfg.Clone()
+	list, ok := hostVisibilityList(&next, hid, p.IsDir)
+	if !ok {
+		return nil, invalidParams(fmt.Sprintf("host %q not found", hid))
+	}
+	beforeLen := len(*list)
+	*list = slices.DeleteFunc(*list, func(v string) bool {
+		return strings.TrimSpace(v) == val
+	})
+	removed := len(*list) != beforeLen
+	if removed {
+		if err := s.saveAndSyncConfigLocked(next); err != nil {
+			return nil, err
+		}
+	}
+	rm := s.ensureRemoteManager()
+	return map[string]any{
+		"hostId":        hid,
+		"removed":       removed,
+		"hiddenEntries": nonNilSlice(allHiddenEntryDTOs(&next)),
+		"hosts":         toHostSnapshotDTOs(rm.Snapshots(), &next),
+		"config":        &next,
+	}, nil
 }
 
 // --- Repo ---
@@ -2758,14 +3110,42 @@ func (s *serveServer) handleConfigSave(raw json.RawMessage) (any, error) {
 	if p.Config == nil {
 		return nil, invalidParams("config is required")
 	}
-	next := p.Config.Clone()
-	if err := next.Normalize(); err != nil {
-		return nil, err
-	}
 
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
+	_, curCfg, _ := s.snapshotState()
+	next := p.Config.Clone()
+	if curCfg != nil {
+		// Preserve sidebar-owned visibility, pinning, sort, and collapse fields when unrelated settings save.
+		if curCfg.UI.RepoSort != "" {
+			next.UI.RepoSort = curCfg.UI.RepoSort
+		}
+		next.Groups.HiddenRepos = slices.Clone(curCfg.Groups.HiddenRepos)
+		next.Groups.HiddenDirs = slices.Clone(curCfg.Groups.HiddenDirs)
+		next.Groups.PinnedRepos = slices.Clone(curCfg.Groups.PinnedRepos)
+		next.Groups.CollapsedGroups = slices.Clone(curCfg.Groups.CollapsedGroups)
+		next.Groups.CollapsedHosts = slices.Clone(curCfg.Groups.CollapsedHosts)
+		if p.Config.Hosts == nil && len(curCfg.Hosts) > 0 {
+			next.Hosts = curCfg.Clone().Hosts
+		} else if len(next.Hosts) > 0 && len(curCfg.Hosts) > 0 {
+			curByID := make(map[string]config.HostConfig, len(curCfg.Hosts))
+			for _, h := range curCfg.Hosts {
+				curByID[h.ID] = h
+			}
+			for i := range next.Hosts {
+				if existing, ok := curByID[next.Hosts[i].ID]; ok {
+					next.Hosts[i].HiddenRepos = slices.Clone(existing.HiddenRepos)
+					next.Hosts[i].HiddenDirs = slices.Clone(existing.HiddenDirs)
+					next.Hosts[i].PinnedRepos = slices.Clone(existing.PinnedRepos)
+					next.Hosts[i].CollapsedGroups = slices.Clone(existing.CollapsedGroups)
+				}
+			}
+		}
+	}
+	if err := next.Normalize(); err != nil {
+		return nil, err
+	}
 	if err := s.configSaver.SaveNow(s.configPath, &next); err != nil {
 		return nil, err
 	}
@@ -3018,6 +3398,13 @@ type HostMetaDTO struct {
 	Address         string `json:"address,omitempty"`
 }
 
+type HiddenEntryDTO struct {
+	HostID string `json:"hostId"`
+	Value  string `json:"value"`
+	Label  string `json:"label"`
+	IsDir  bool   `json:"isDir"`
+}
+
 type HostConfigDTO struct {
 	ID              string   `json:"id"`
 	Name            string   `json:"name"`
@@ -3030,6 +3417,10 @@ type HostConfigDTO struct {
 	AllowAutoStart  bool     `json:"allowAutoStart,omitempty"`
 	RemoteBin       string   `json:"remoteBin,omitempty"`
 	UploadSource    string   `json:"uploadSource,omitempty"`
+	HiddenRepos     []string `json:"hiddenRepos,omitempty"`
+	HiddenDirs      []string `json:"hiddenDirs,omitempty"`
+	PinnedRepos     []string `json:"pinnedRepos,omitempty"`
+	CollapsedGroups []string `json:"collapsedGroups,omitempty"`
 }
 
 type HostSnapshotDTO struct {
@@ -3040,6 +3431,8 @@ type HostSnapshotDTO struct {
 	RetryInSec     int                                `json:"retryInSec,omitempty"`
 	VersionBehind  bool                               `json:"versionBehind"`
 	Repos          []model.RepoSummary                `json:"repos"`
+	PinnedRepos    []string                           `json:"pinnedRepos"`
+	HiddenEntries  []HiddenEntryDTO                   `json:"hiddenEntries"`
 	HealthStatus   map[string]model.HealthStatus      `json:"healthStatus,omitempty"`
 	RepoOperations map[string]model.RepoOperationKind `json:"repoOperations,omitempty"`
 	IsLocal        bool                               `json:"isLocal"`
@@ -3138,6 +3531,111 @@ func formatTimeRFC3339(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
+func effectiveRepoSort(cfg *config.Config) string {
+	if cfg != nil && cfg.UI.RepoSort == config.RepoSortActive {
+		return config.RepoSortActive
+	}
+	return config.RepoSortGroup
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanRemoteRoots(roots []string) ([]string, error) {
+	var cleaned []string
+	for _, raw := range roots {
+		if hasControlChars(raw) {
+			return nil, errors.New("remote directories must not contain control characters")
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || slices.Contains(cleaned, trimmed) {
+			continue
+		}
+		cleaned = append(cleaned, trimmed)
+	}
+	return cleaned, nil
+}
+
+func hostVisibilityList(cfg *config.Config, hostID string, isDir bool) (*[]string, bool) {
+	if cfg == nil {
+		return nil, false
+	}
+	if hostID == groveapp.LocalHostID {
+		if isDir {
+			return &cfg.Groups.HiddenDirs, true
+		}
+		return &cfg.Groups.HiddenRepos, true
+	}
+	for i := range cfg.Hosts {
+		if cfg.Hosts[i].ID == hostID {
+			if isDir {
+				return &cfg.Hosts[i].HiddenDirs, true
+			}
+			return &cfg.Hosts[i].HiddenRepos, true
+		}
+	}
+	return nil, false
+}
+
+func hostPinnedList(cfg *config.Config, hostID string) (*[]string, bool) {
+	if cfg == nil {
+		return nil, false
+	}
+	if hostID == groveapp.LocalHostID {
+		return &cfg.Groups.PinnedRepos, true
+	}
+	for i := range cfg.Hosts {
+		if cfg.Hosts[i].ID == hostID {
+			return &cfg.Hosts[i].PinnedRepos, true
+		}
+	}
+	return nil, false
+}
+
+func pinnedReposForHost(hostID string, cfg *config.Config) []string {
+	list, ok := hostPinnedList(cfg, remoteruntime.FormatHostIDOrLocal(hostID))
+	if !ok || list == nil {
+		return nil
+	}
+	return slices.Clone(*list)
+}
+
+func toHiddenEntryDTOs(entries []groveapp.HiddenEntry) []HiddenEntryDTO {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]HiddenEntryDTO, len(entries))
+	for i, e := range entries {
+		out[i] = HiddenEntryDTO{
+			HostID: e.HostID,
+			Value:  e.Value,
+			Label:  e.Label,
+			IsDir:  e.IsDir,
+		}
+	}
+	return out
+}
+
+func allHiddenEntryDTOs(cfg *config.Config) []HiddenEntryDTO {
+	if cfg == nil {
+		return nil
+	}
+	out := toHiddenEntryDTOs(groveapp.HiddenEntriesForHost(groveapp.LocalHostID, cfg))
+	for _, hc := range cfg.Hosts {
+		if hc.ID == "" || hc.ID == groveapp.LocalHostID {
+			continue
+		}
+		out = append(out, toHiddenEntryDTOs(groveapp.HiddenEntriesForHost(hc.ID, cfg))...)
+	}
+	return out
+}
+
 func toHostConfigDTO(hc config.HostConfig) HostConfigDTO {
 	return HostConfigDTO{
 		ID:              hc.ID,
@@ -3151,16 +3649,15 @@ func toHostConfigDTO(hc config.HostConfig) HostConfigDTO {
 		AllowAutoStart:  hc.AllowAutoStart,
 		RemoteBin:       hc.RemoteBin,
 		UploadSource:    hc.UploadSource,
+		HiddenRepos:     slices.Clone(hc.HiddenRepos),
+		HiddenDirs:      slices.Clone(hc.HiddenDirs),
+		PinnedRepos:     slices.Clone(hc.PinnedRepos),
+		CollapsedGroups: slices.Clone(hc.CollapsedGroups),
 	}
 }
 
 func fromHostConfigDTO(dto HostConfigDTO) config.HostConfig {
-	roots := make([]string, 0, len(dto.Roots))
-	for _, r := range dto.Roots {
-		if trimmed := strings.TrimSpace(r); trimmed != "" {
-			roots = append(roots, trimmed)
-		}
-	}
+	roots, _ := cleanRemoteRoots(dto.Roots)
 	return config.HostConfig{
 		ID:              strings.TrimSpace(dto.ID),
 		Name:            strings.TrimSpace(dto.Name),
@@ -3176,7 +3673,9 @@ func fromHostConfigDTO(dto HostConfigDTO) config.HostConfig {
 	}
 }
 
-func toHostSnapshotDTO(snap remoteruntime.HostSnapshot) HostSnapshotDTO {
+func toHostSnapshotDTO(snap remoteruntime.HostSnapshot, cfg *config.Config) HostSnapshotDTO {
+	hid := remoteruntime.FormatHostIDOrLocal(snap.Meta.ID)
+	visibleRepos := groveapp.FilterVisibleRepos(hid, snap.Repos, cfg)
 	dto := HostSnapshotDTO{
 		Meta: HostMetaDTO{
 			ID:              snap.Meta.ID,
@@ -3194,7 +3693,9 @@ func toHostSnapshotDTO(snap remoteruntime.HostSnapshot) HostSnapshotDTO {
 		LastError:      snap.LastError,
 		RetryInSec:     snap.RetryInSec,
 		VersionBehind:  snap.VersionBehind,
-		Repos:          nonNilSlice(snap.Repos),
+		Repos:          nonNilSlice(visibleRepos),
+		PinnedRepos:    nonNilSlice(pinnedReposForHost(hid, cfg)),
+		HiddenEntries:  nonNilSlice(toHiddenEntryDTOs(groveapp.HiddenEntriesForHost(hid, cfg))),
 		HealthStatus:   snap.HealthStatus,
 		RepoOperations: snap.RepoOperations,
 		IsLocal:        snap.IsLocal,
@@ -3206,10 +3707,10 @@ func toHostSnapshotDTO(snap remoteruntime.HostSnapshot) HostSnapshotDTO {
 	return dto
 }
 
-func toHostSnapshotDTOs(snaps []remoteruntime.HostSnapshot) []HostSnapshotDTO {
+func toHostSnapshotDTOs(snaps []remoteruntime.HostSnapshot, cfg *config.Config) []HostSnapshotDTO {
 	out := make([]HostSnapshotDTO, len(snaps))
 	for i, s := range snaps {
-		out[i] = toHostSnapshotDTO(s)
+		out[i] = toHostSnapshotDTO(s, cfg)
 	}
 	return out
 }
@@ -3335,7 +3836,12 @@ func (s *serveServer) saveAndSyncConfigLocked(next config.Config) error {
 
 func (s *serveServer) handleRemoteListHosts() (any, error) {
 	rm := s.ensureRemoteManager()
-	return map[string]any{"hosts": toHostSnapshotDTOs(rm.Snapshots())}, nil
+	_, cfg, _ := s.snapshotState()
+	return map[string]any{
+		"hosts":         toHostSnapshotDTOs(rm.Snapshots(), cfg),
+		"repoSort":      effectiveRepoSort(cfg),
+		"hiddenEntries": nonNilSlice(allHiddenEntryDTOs(cfg)),
+	}, nil
 }
 
 func (s *serveServer) handleRemoteRefreshHost(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -3352,9 +3858,11 @@ func (s *serveServer) handleRemoteRefreshHost(ctx context.Context, raw json.RawM
 	if err != nil {
 		return nil, err
 	}
-	resp := map[string]any{"repos": nonNilSlice(repos)}
+	_, cfg, _ := s.snapshotState()
+	visibleRepos := groveapp.FilterVisibleRepos(hid, repos, cfg)
+	resp := map[string]any{"repos": nonNilSlice(visibleRepos)}
 	if snap, ok := rm.Snapshot(hid); ok {
-		resp["host"] = toHostSnapshotDTO(snap)
+		resp["host"] = toHostSnapshotDTO(snap, cfg)
 	}
 	return resp, nil
 }
@@ -3425,14 +3933,19 @@ func (s *serveServer) handleRemoteUpgradeHost(ctx context.Context, raw json.RawM
 
 func (s *serveServer) handleRemotePairPeer(ctx context.Context, raw json.RawMessage) (any, error) {
 	p, err := decodeParams[struct {
-		InviteURI   string `json:"inviteUri"`
-		DisplayName string `json:"displayName"`
+		InviteURI   string   `json:"inviteUri"`
+		DisplayName string   `json:"displayName"`
+		Roots       []string `json:"roots"`
 	}](raw)
 	if err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(p.InviteURI) == "" {
 		return nil, invalidParams("inviteUri is required")
+	}
+	cleanedRoots, err := cleanRemoteRoots(p.Roots)
+	if err != nil {
+		return nil, invalidParams(err.Error())
 	}
 
 	rm := s.ensureRemoteManager()
@@ -3441,6 +3954,7 @@ func (s *serveServer) handleRemotePairPeer(ctx context.Context, raw json.RawMess
 	if err != nil {
 		return nil, err
 	}
+	hc.Roots = slices.Clone(cleanedRoots)
 
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
@@ -3453,7 +3967,7 @@ func (s *serveServer) handleRemotePairPeer(ctx context.Context, raw json.RawMess
 	}
 	return map[string]any{
 		"host":  toHostConfigDTO(hc),
-		"hosts": toHostSnapshotDTOs(rm.Snapshots()),
+		"hosts": toHostSnapshotDTOs(rm.Snapshots(), &next),
 	}, nil
 }
 
@@ -3485,21 +3999,98 @@ func (s *serveServer) handleRemoteProbeSSH(ctx context.Context, raw json.RawMess
 
 func (s *serveServer) handleRemoteSaveHost(raw json.RawMessage) (any, error) {
 	p, err := decodeParams[struct {
-		Host HostConfigDTO `json:"host"`
+		Host struct {
+			ID              string   `json:"id"`
+			Name            string   `json:"name"`
+			Kind            string   `json:"kind"`
+			Enabled         *bool    `json:"enabled"`
+			Address         string   `json:"address"`
+			CertFingerprint string   `json:"certFingerprint"`
+			SSHTarget       string   `json:"sshTarget"`
+			Roots           []string `json:"roots"`
+			AllowAutoStart  *bool    `json:"allowAutoStart"`
+			RemoteBin       string   `json:"remoteBin"`
+			UploadSource    string   `json:"uploadSource"`
+		} `json:"host"`
 	}](raw)
 	if err != nil {
 		return nil, err
 	}
-	hc := fromHostConfigDTO(p.Host)
-	if hc.Kind != config.HostKindPeer && hc.Kind != config.HostKindSSH {
-		return nil, invalidParams("host.kind must be 'peer' or 'ssh'")
+	cleanedRoots, err := cleanRemoteRoots(p.Host.Roots)
+	if err != nil {
+		return nil, invalidParams(err.Error())
+	}
+	hc := config.HostConfig{
+		ID:              strings.TrimSpace(p.Host.ID),
+		Name:            strings.TrimSpace(p.Host.Name),
+		Kind:            strings.ToLower(strings.TrimSpace(p.Host.Kind)),
+		Address:         strings.TrimSpace(p.Host.Address),
+		CertFingerprint: strings.TrimSpace(p.Host.CertFingerprint),
+		SSHTarget:       strings.TrimSpace(p.Host.SSHTarget),
+		Roots:           cleanedRoots,
+		RemoteBin:       strings.TrimSpace(p.Host.RemoteBin),
+		UploadSource:    strings.TrimSpace(p.Host.UploadSource),
 	}
 	if hc.ID == groveapp.LocalHostID {
 		return nil, invalidParams("host.id cannot be 'local'")
 	}
+	if hasControlChars(hc.Name) {
+		return nil, invalidParams("host.name must not contain control characters")
+	}
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	_, curCfg, _ := s.snapshotState()
+	next := curCfg.Clone()
+
+	existingIdx := -1
+	if hc.ID != "" {
+		existingIdx = slices.IndexFunc(next.Hosts, func(h config.HostConfig) bool { return h.ID == hc.ID })
+	}
+	if existingIdx >= 0 {
+		existing := next.Hosts[existingIdx]
+		if hc.Kind == "" {
+			hc.Kind = existing.Kind
+		}
+		if p.Host.Enabled != nil {
+			hc.Enabled = *p.Host.Enabled
+		} else {
+			hc.Enabled = existing.Enabled
+		}
+		if p.Host.AllowAutoStart != nil {
+			hc.AllowAutoStart = *p.Host.AllowAutoStart
+		} else {
+			hc.AllowAutoStart = existing.AllowAutoStart
+		}
+		if hc.Kind == config.HostKindPeer {
+			hc.Address = cmp.Or(hc.Address, existing.Address)
+			hc.CertFingerprint = cmp.Or(hc.CertFingerprint, existing.CertFingerprint)
+		}
+		// Always preserve sidebar-owned visibility, pinning, and collapse fields when editing host config.
+		hc.HiddenRepos = slices.Clone(existing.HiddenRepos)
+		hc.HiddenDirs = slices.Clone(existing.HiddenDirs)
+		hc.PinnedRepos = slices.Clone(existing.PinnedRepos)
+		hc.CollapsedGroups = slices.Clone(existing.CollapsedGroups)
+	} else {
+		if p.Host.Enabled != nil {
+			hc.Enabled = *p.Host.Enabled
+		} else {
+			hc.Enabled = true
+		}
+		if p.Host.AllowAutoStart != nil {
+			hc.AllowAutoStart = *p.Host.AllowAutoStart
+		}
+	}
+
+	if hc.Kind != config.HostKindPeer && hc.Kind != config.HostKindSSH {
+		return nil, invalidParams("host.kind must be 'peer' or 'ssh'")
+	}
 	if hc.Name == "" {
 		if hc.Kind == config.HostKindSSH {
 			hc.Name = hc.SSHTarget
+		} else if existingIdx >= 0 {
+			hc.Name = cmp.Or(next.Hosts[existingIdx].Name, hc.Address, hc.ID)
 		} else {
 			hc.Name = hc.Address
 		}
@@ -3511,25 +4102,16 @@ func (s *serveServer) handleRemoteSaveHost(raw json.RawMessage) (any, error) {
 		if err := remoteruntime.ValidateSSHHostConfig(hc); err != nil {
 			return nil, invalidParams(err.Error())
 		}
+	} else if hc.Address == "" {
+		return nil, invalidParams("host.address is required for peer host")
 	}
 
-	s.configMu.Lock()
-	defer s.configMu.Unlock()
-
-	_, curCfg, _ := s.snapshotState()
-	next := curCfg.Clone()
-	if hc.ID == "" {
-		hc.ID = remoteruntime.GenerateHostID(hc.Name, next.Hosts)
-	}
-	replaced := false
-	for i := range next.Hosts {
-		if next.Hosts[i].ID == hc.ID {
-			next.Hosts[i] = hc
-			replaced = true
-			break
+	if existingIdx >= 0 {
+		next.Hosts[existingIdx] = hc
+	} else {
+		if hc.ID == "" {
+			hc.ID = remoteruntime.GenerateHostID(hc.Name, next.Hosts)
 		}
-	}
-	if !replaced {
 		next.Hosts = append(next.Hosts, hc)
 	}
 	if err := s.saveAndSyncConfigLocked(next); err != nil {
@@ -3538,7 +4120,7 @@ func (s *serveServer) handleRemoteSaveHost(raw json.RawMessage) (any, error) {
 	rm := s.ensureRemoteManager()
 	return map[string]any{
 		"host":  toHostConfigDTO(hc),
-		"hosts": toHostSnapshotDTOs(rm.Snapshots()),
+		"hosts": toHostSnapshotDTOs(rm.Snapshots(), &next),
 	}, nil
 }
 
@@ -3562,6 +4144,9 @@ func (s *serveServer) handleRemoteRemoveHost(raw json.RawMessage) (any, error) {
 	next.Hosts = slices.DeleteFunc(next.Hosts, func(h config.HostConfig) bool {
 		return h.ID == hid
 	})
+	next.Groups.CollapsedHosts = slices.DeleteFunc(next.Groups.CollapsedHosts, func(id string) bool {
+		return id == hid
+	})
 	if err := s.saveAndSyncConfigLocked(next); err != nil {
 		return nil, err
 	}
@@ -3569,7 +4154,7 @@ func (s *serveServer) handleRemoteRemoveHost(raw json.RawMessage) (any, error) {
 	rm := s.ensureRemoteManager()
 	return map[string]any{
 		"ok":    true,
-		"hosts": toHostSnapshotDTOs(rm.Snapshots()),
+		"hosts": toHostSnapshotDTOs(rm.Snapshots(), &next),
 	}, nil
 }
 
@@ -3610,7 +4195,7 @@ func (s *serveServer) handleRemoteToggleHost(raw json.RawMessage) (any, error) {
 	rm := s.ensureRemoteManager()
 	return map[string]any{
 		"host":  toHostConfigDTO(updated),
-		"hosts": toHostSnapshotDTOs(rm.Snapshots()),
+		"hosts": toHostSnapshotDTOs(rm.Snapshots(), &next),
 	}, nil
 }
 

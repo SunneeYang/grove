@@ -82,6 +82,42 @@
         "icon": "$(filter)"
       },
       {
+        "command": "grove.selectHostScope",
+        "title": "Switch Host Scope",
+        "category": "Grove",
+        "icon": "$(server-environment)"
+      },
+      {
+        "command": "grove.toggleRepoSort",
+        "title": "Toggle Sort (Group / Activity)",
+        "category": "Grove",
+        "icon": "$(sort-precedence)"
+      },
+      {
+        "command": "grove.togglePinRepo",
+        "title": "Pin / Unpin Repository",
+        "category": "Grove",
+        "icon": "$(pin)"
+      },
+      {
+        "command": "grove.hideRepo",
+        "title": "Hide Repository",
+        "category": "Grove",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "grove.hideDir",
+        "title": "Hide Group",
+        "category": "Grove",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "grove.unhideEntry",
+        "title": "Unhide",
+        "category": "Grove",
+        "icon": "$(eye)"
+      },
+      {
         "command": "grove.toggleFollowEditor",
         "title": "Toggle Follow Active Editor",
         "category": "Grove",
@@ -255,34 +291,44 @@
     "menus": {
       "view/title": [
         {
-          "command": "grove.filterFleet",
+          "command": "grove.selectHostScope",
+          "when": "view == grove.fleet && grove.multiHost",
+          "group": "navigation@0"
+        },
+        {
+          "command": "grove.toggleRepoSort",
           "when": "view == grove.fleet",
           "group": "navigation@1"
         },
         {
-          "command": "grove.toggleFollowEditor",
+          "command": "grove.filterFleet",
           "when": "view == grove.fleet",
           "group": "navigation@2"
         },
         {
-          "command": "grove.batchFetch",
+          "command": "grove.toggleFollowEditor",
           "when": "view == grove.fleet",
           "group": "navigation@3"
         },
         {
-          "command": "grove.batchPullFF",
+          "command": "grove.batchFetch",
           "when": "view == grove.fleet",
           "group": "navigation@4"
         },
         {
-          "command": "grove.openWorkbench",
+          "command": "grove.batchPullFF",
           "when": "view == grove.fleet",
           "group": "navigation@5"
         },
         {
-          "command": "grove.openRemoteSettings",
+          "command": "grove.openWorkbench",
           "when": "view == grove.fleet",
           "group": "navigation@6"
+        },
+        {
+          "command": "grove.openRemoteSettings",
+          "when": "view == grove.fleet",
+          "group": "navigation@7"
         },
         {
           "command": "grove.refreshFleet",
@@ -348,13 +394,18 @@
         },
         {
           "command": "grove.openWorkbench",
-          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveWorktree || viewItem == groveWorktreeMain || viewItem == grove.repo.remote || viewItem == grove.worktree.remote || viewItem == grove.worktree.main.remote)",
+          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveRepo.pinned || viewItem == groveWorktree || viewItem == groveWorktreeMain || viewItem == grove.repo.remote || viewItem == grove.repo.remote.pinned || viewItem == grove.worktree.remote || viewItem == grove.worktree.main.remote)",
           "group": "inline@1"
         },
         {
-          "command": "grove.createWorktree",
-          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == grove.repo.remote)",
+          "command": "grove.togglePinRepo",
+          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveRepo.pinned || viewItem == grove.repo.remote || viewItem == grove.repo.remote.pinned)",
           "group": "inline@2"
+        },
+        {
+          "command": "grove.createWorktree",
+          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveRepo.pinned || viewItem == grove.repo.remote || viewItem == grove.repo.remote.pinned)",
+          "group": "inline@3"
         },
         {
           "command": "grove.openWorktreeNewWindow",
@@ -363,8 +414,8 @@
         },
         {
           "command": "grove.copyRemotePath",
-          "when": "view == grove.fleet && (viewItem == grove.repo.remote || viewItem == grove.worktree.remote || viewItem == grove.worktree.main.remote)",
-          "group": "inline@3"
+          "when": "view == grove.fleet && (viewItem == grove.repo.remote || viewItem == grove.repo.remote.pinned || viewItem == grove.worktree.remote || viewItem == grove.worktree.main.remote)",
+          "group": "inline@4"
         },
         {
           "command": "grove.safeRemoveWorktree",
@@ -372,24 +423,49 @@
           "group": "inline@4"
         },
         {
+          "command": "grove.unhideEntry",
+          "when": "view == grove.fleet && viewItem == groveHiddenEntry",
+          "group": "inline@1"
+        },
+        {
           "command": "grove.openWorktreeNewWindow",
-          "when": "view == grove.fleet && viewItem == groveRepo",
+          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveRepo.pinned)",
           "group": "1_workspace@1"
         },
         {
           "command": "grove.copyRemotePath",
-          "when": "view == grove.fleet && (viewItem == grove.repo.remote || viewItem == grove.worktree.remote || viewItem == grove.worktree.main.remote)",
+          "when": "view == grove.fleet && (viewItem == grove.repo.remote || viewItem == grove.repo.remote.pinned || viewItem == grove.worktree.remote || viewItem == grove.worktree.main.remote)",
           "group": "1_workspace@1"
         },
         {
           "command": "grove.createWorktree",
-          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveWorktreeMain || viewItem == grove.repo.remote || viewItem == grove.worktree.main.remote)",
+          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveRepo.pinned || viewItem == groveWorktreeMain || viewItem == grove.repo.remote || viewItem == grove.repo.remote.pinned || viewItem == grove.worktree.main.remote)",
           "group": "1_workspace@2"
+        },
+        {
+          "command": "grove.togglePinRepo",
+          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveRepo.pinned || viewItem == grove.repo.remote || viewItem == grove.repo.remote.pinned)",
+          "group": "1_workspace@3"
+        },
+        {
+          "command": "grove.hideRepo",
+          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveRepo.pinned || viewItem == grove.repo.remote || viewItem == grove.repo.remote.pinned)",
+          "group": "2_visibility@1"
+        },
+        {
+          "command": "grove.hideDir",
+          "when": "view == grove.fleet && viewItem == groveGroup",
+          "group": "2_visibility@1"
+        },
+        {
+          "command": "grove.unhideEntry",
+          "when": "view == grove.fleet && viewItem == groveHiddenEntry",
+          "group": "1_visibility@1"
         },
         {
           "command": "grove.safeRemoveWorktree",
           "when": "view == grove.fleet && (viewItem == groveWorktree || viewItem == grove.worktree.remote)",
-          "group": "2_danger@1"
+          "group": "3_danger@1"
         }
       ],
       "editor/title": [

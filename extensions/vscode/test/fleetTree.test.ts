@@ -8,6 +8,7 @@ import {
   formatWorktreeBadges,
   matchesFleetFilter,
   remoteBasename,
+  repoActivityRank,
 } from '../src/fleetTree.js';
 
 function makeRepo(overrides: Partial<RepoSummary> = {}): RepoSummary {
@@ -276,5 +277,126 @@ describe('fleetTree filtering, grouping, and badges', () => {
     // Composite (hostId, repoPath) lookup isolates identical paths across hosts
     expect(provider.getRepoByPath('/work/grove', 'local')?.Branch).toBe('main');
     expect(provider.getRepoByPath('/work/grove', 'win-dev')?.Branch).toBe('remote-branch');
+  });
+
+  it('ranks repos and groups accurately by activity mode (op > dirty > behind > ahead > health > clean)', () => {
+    const clean = makeRepo({ Name: 'clean', Group: 'alpha', Path: '/work/clean' });
+    const warn = makeRepo({ Name: 'warn', Group: 'alpha', Path: '/work/warn', HealthStatus: 'warn' });
+    const ahead = makeRepo({ Name: 'ahead', Group: 'beta', Path: '/work/ahead', Ahead: 2 });
+    const behind = makeRepo({ Name: 'behind', Group: 'beta', Path: '/work/behind', Behind: 1 });
+    const dirty = makeRepo({ Name: 'dirty', Group: 'gamma', Path: '/work/dirty', UnstagedCount: 1 });
+    const opRepo = makeRepo({ Name: 'rebasing', Group: 'alpha', Path: '/work/rebasing' });
+
+    const ops = { '/work/rebasing': 'rebase' as const };
+    expect(repoActivityRank(opRepo, 'rebase')).toBe(16);
+    expect(repoActivityRank(dirty)).toBe(8);
+    expect(repoActivityRank(behind)).toBe(4);
+    expect(repoActivityRank(ahead)).toBe(2);
+    expect(repoActivityRank(warn)).toBe(1);
+    expect(repoActivityRank(clean)).toBe(0);
+
+    const activeGroups = buildFleetGroups(
+      [clean, warn, ahead, behind, dirty, opRepo],
+      'all',
+      ['beta', 'alpha', 'gamma'],
+      'active',
+      ops,
+    );
+    // alpha has opRepo (16), gamma has dirty (8), beta has behind (4)
+    expect(activeGroups.map((g) => g.name)).toEqual(['alpha', 'gamma', 'beta']);
+    expect(activeGroups[0].repos.map((r) => r.Name)).toEqual(['rebasing', 'warn', 'clean']);
+    expect(activeGroups[2].repos.map((r) => r.Name)).toEqual(['behind', 'ahead']);
+  });
+
+  it('renders Pinned section, collapsible Hidden drawer, and scopes them cleanly by Host Scope', () => {
+    const provider = new FleetTreeProvider();
+    const localRepo = makeRepo({ Name: 'grove', Group: 'core', Path: '/work/grove', UnstagedCount: 1 });
+    const winRepo = makeRepo({
+      Name: 'game',
+      Group: 'other',
+      Path: 'D:\\work\\game',
+      Behind: 2,
+    });
+    const localHost: HostSnapshot = {
+      meta: {
+        id: 'local',
+        name: 'This Mac',
+        kind: 'local',
+        os: 'darwin',
+        arch: 'arm64',
+        pathSep: '/',
+        version: '0.5.0',
+        protocolVersion: 1,
+      },
+      status: 'online',
+      versionBehind: false,
+      repos: [localRepo],
+      pinnedRepos: ['/work/grove'],
+      hiddenEntries: [{ hostId: 'local', value: '/work/legacy', label: 'legacy', isDir: false }],
+      isLocal: true,
+    };
+    const winHost: HostSnapshot = {
+      meta: {
+        id: 'win-dev',
+        name: 'Windows Box',
+        kind: 'peer',
+        os: 'windows',
+        arch: 'amd64',
+        pathSep: '\\',
+        version: '0.5.0',
+        protocolVersion: 1,
+      },
+      status: 'online',
+      versionBehind: false,
+      repos: [winRepo],
+      pinnedRepos: ['d:/work/game'], // case-insensitive Windows match
+      hiddenEntries: [{ hostId: 'win-dev', value: 'archive', label: 'archive', isDir: true }],
+      isLocal: false,
+    };
+
+    provider.setHosts([localHost, winHost]);
+
+    // All Hosts: Pinned (2), 2 Host nodes, Hidden (2)
+    const rootAll = provider.getChildren();
+    expect(rootAll.map((n) => n.kind)).toEqual(['pinnedSection', 'host', 'host', 'hiddenSection']);
+
+    const pinnedChildren = provider.getChildren(rootAll[0]);
+    expect(pinnedChildren).toHaveLength(2);
+    const pinnedLocalItem = provider.getTreeItem(pinnedChildren[0]);
+    expect(pinnedLocalItem.id).toBe('pinned:repo:/work/grove');
+    expect(pinnedLocalItem.contextValue).toBe('groveRepo.pinned');
+    expect(pinnedLocalItem.description).toContain('[This Mac]');
+
+    const pinnedWinItem = provider.getTreeItem(pinnedChildren[1]);
+    expect(pinnedWinItem.id).toBe('pinned:repo:win-dev:D:\\work\\game');
+    expect(pinnedWinItem.contextValue).toBe('grove.repo.remote.pinned');
+    expect(provider.getParent(pinnedChildren[1])?.kind).toBe('pinnedSection');
+
+    // Hidden section is collapsed by default and lists both entries
+    const hiddenItem = provider.getTreeItem(rootAll[3]);
+    expect(hiddenItem.label).toBe('Hidden (2)');
+    expect(hiddenItem.collapsibleState).toBe(1); // Collapsed
+    const hiddenChildren = provider.getChildren(rootAll[3]);
+    expect(hiddenChildren).toHaveLength(2);
+    const hiddenEntryItem = provider.getTreeItem(hiddenChildren[0]);
+    expect(hiddenEntryItem.contextValue).toBe('groveHiddenEntry');
+    expect(hiddenEntryItem.command?.command).toBe('grove.unhideEntry');
+
+    // Scope to win-dev: keeps allHosts populated, scopes Pinned, tree body, and Hidden drawer
+    provider.setHostScope('win-dev');
+    expect(provider.allHosts).toHaveLength(2);
+    const scopedRoot = provider.getChildren();
+    expect(scopedRoot.map((n) => n.kind)).toEqual(['pinnedSection', 'repo', 'hiddenSection']);
+    expect(provider.getChildren(scopedRoot[0])).toHaveLength(1);
+    expect(provider.getTreeItem(scopedRoot[2]).label).toBe('Hidden (1)');
+    expect(provider.scopedHiddenEntries().map((e) => e.value)).toEqual(['archive']);
+
+    // Single-host all-hidden edge case: shows Hidden drawer instead of onboarding
+    const singleProvider = new FleetTreeProvider();
+    singleProvider.setRepos([], true, [], {
+      hiddenEntries: [{ hostId: 'local', value: '/work/only', label: 'only', isDir: false }],
+    });
+    const singleNodes = singleProvider.getChildren();
+    expect(singleNodes.map((n) => n.kind)).toEqual(['hiddenSection']);
   });
 });

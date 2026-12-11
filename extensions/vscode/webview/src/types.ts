@@ -155,6 +155,10 @@ export type HostConfig = {
   allowAutoStart?: boolean;
   remoteBin?: string;
   uploadSource?: string;
+  hiddenRepos?: string[];
+  hiddenDirs?: string[];
+  pinnedRepos?: string[];
+  collapsedGroups?: string[];
 };
 
 export type HostSnapshot = {

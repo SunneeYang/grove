@@ -7,6 +7,14 @@ export type WorkbenchMode = 'changes' | 'graph' | 'compare';
 export type LensKind = 'table' | 'image' | 'semantic';
 export type QuickPickKind = 'repo' | 'branch' | 'worktree' | 'gitflow' | 'command';
 export type FleetFilter = 'all' | 'dirty' | 'worktree' | 'health';
+export type RepoSortMode = 'group' | 'active';
+
+export interface HiddenEntry {
+  hostId: string;
+  value: string;
+  label: string;
+  isDir: boolean;
+}
 
 export type HostKind = 'local' | 'peer' | 'ssh';
 export type HostStatus =
@@ -230,6 +238,10 @@ export interface HostConfig {
   allowAutoStart?: boolean;
   remoteBin?: string;
   uploadSource?: string;
+  hiddenRepos?: string[];
+  hiddenDirs?: string[];
+  pinnedRepos?: string[];
+  collapsedGroups?: string[];
 }
 
 export interface HostSnapshot {
@@ -240,6 +252,8 @@ export interface HostSnapshot {
   retryInSec?: number;
   versionBehind: boolean;
   repos: RepoSummary[];
+  pinnedRepos?: string[];
+  hiddenEntries?: HiddenEntry[];
   healthStatus?: Record<string, HealthStatus>;
   repoOperations?: Record<string, RepoOperationKind>;
   isLocal: boolean;
@@ -756,6 +770,10 @@ export interface GroveConfig {
   ScanConcurrency?: number;
   FetchConcurrency?: number;
   WorktreeTemplate?: string;
+  UI?: {
+    RepoSort?: RepoSortMode;
+    [key: string]: unknown;
+  };
   Git?: {
     Source?: string;
     GitPath?: string;
@@ -764,6 +782,10 @@ export interface GroveConfig {
   Groups?: {
     Order?: string[];
     HiddenRepos?: string[];
+    HiddenDirs?: string[];
+    PinnedRepos?: string[];
+    CollapsedGroups?: string[];
+    CollapsedHosts?: string[];
   };
   [key: string]: unknown;
 }
