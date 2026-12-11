@@ -121,6 +121,35 @@ export const commands = {
   registerCommand: (_id: string, _cb: (...args: unknown[]) => unknown) => ({ dispose: () => {} }),
 };
 
+export interface MockWebview {
+  html: string;
+  cspSource: string;
+  options: Record<string, unknown>;
+  postedMessages: unknown[];
+  asWebviewUri: (uri: Uri) => Uri;
+  postMessage: (msg: unknown) => Promise<boolean>;
+  onDidReceiveMessage: (listener: (msg: unknown) => void) => { dispose: () => void };
+  emitMessage: (msg: unknown) => void;
+}
+
+export interface MockWebviewPanel {
+  viewType: string;
+  title: string;
+  iconPath?: Uri;
+  webview: MockWebview;
+  revealCount: number;
+  disposed: boolean;
+  reveal: (column?: ViewColumn) => void;
+  onDidDispose: (listener: () => void) => { dispose: () => void };
+  dispose: () => void;
+}
+
+export const createdWebviewPanels: MockWebviewPanel[] = [];
+
+export function resetCreatedWebviewPanels(): void {
+  createdWebviewPanels.length = 0;
+}
+
 export const window = {
   showInformationMessage: async (..._args: unknown[]): Promise<string | undefined> => undefined,
   showWarningMessage: async (..._args: unknown[]): Promise<string | undefined> => undefined,
@@ -128,6 +157,54 @@ export const window = {
   showInputBox: async (..._args: unknown[]): Promise<string | undefined> => undefined,
   showQuickPick: async (..._args: unknown[]): Promise<unknown> => undefined,
   setStatusBarMessage: (_text: string, _hideAfterTimeout?: number) => ({ dispose: () => {} }),
+  createWebviewPanel: (
+    viewType: string,
+    title: string,
+    _showOptions: unknown,
+    options: Record<string, unknown> = {},
+  ): MockWebviewPanel => {
+    const msgEmitter = new EventEmitter<unknown>();
+    const disposeEmitter = new EventEmitter<void>();
+    const postedMessages: unknown[] = [];
+
+    const webview: MockWebview = {
+      html: '',
+      cspSource: 'https://vscode-cdn.test',
+      options,
+      postedMessages,
+      asWebviewUri: (uri: Uri) =>
+        Uri.from({ scheme: 'https', authority: 'vscode-cdn.test', path: uri.path }),
+      postMessage: async (msg: unknown) => {
+        postedMessages.push(msg);
+        return true;
+      },
+      onDidReceiveMessage: msgEmitter.event,
+      emitMessage: (msg: unknown) => msgEmitter.fire(msg),
+    };
+
+    const panel: MockWebviewPanel = {
+      viewType,
+      title,
+      webview,
+      revealCount: 0,
+      disposed: false,
+      reveal: () => {
+        panel.revealCount += 1;
+      },
+      onDidDispose: disposeEmitter.event,
+      dispose: () => {
+        if (panel.disposed) {
+          return;
+        }
+        panel.disposed = true;
+        disposeEmitter.fire();
+        msgEmitter.dispose();
+        disposeEmitter.dispose();
+      },
+    };
+    createdWebviewPanels.push(panel);
+    return panel;
+  },
 };
 
 export const env = {

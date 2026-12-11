@@ -42,26 +42,42 @@ export type WebviewToHostMessage =
   | { type: 'copyText'; text: string; label?: string }
   | { type: 'notify'; level: 'info' | 'warn' | 'error'; message: string; detail?: string };
 
+export type InitMessage = {
+  type: 'init';
+  view: ViewKind;
+  repoPath: string;
+  worktreePath: string;
+  repoName: string;
+  filePath?: string;
+  staged?: boolean;
+  commitHash?: string;
+  refA?: string;
+  refB?: string;
+  initialMode?: WorkbenchMode;
+  initialSnapshot?: RepoSnapshot;
+};
+
 export type HostToWebviewMessage =
-  | {
-      type: 'init';
-      view: ViewKind;
-      repoPath: string;
-      worktreePath: string;
-      repoName: string;
-      filePath?: string;
-      staged?: boolean;
-      commitHash?: string;
-      refA?: string;
-      refB?: string;
-      initialMode?: WorkbenchMode;
-    }
+  | InitMessage
   | {
       type: 'contextChanged';
       repoPath: string;
       worktreePath: string;
       repoName: string;
       preferredMode?: WorkbenchMode;
+    }
+  | {
+      type: 'snapshotPrefetched';
+      repoPath: string;
+      worktreePath: string;
+      snapshot: RepoSnapshot;
+    }
+  | {
+      type: 'diffPreview';
+      requestId: string;
+      repoPath: string;
+      path: string;
+      diff: FileDiff;
     }
   | {
       type: 'rpcResult';
