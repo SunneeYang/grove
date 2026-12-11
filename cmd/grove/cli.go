@@ -13,6 +13,8 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	groveapp "grove/internal/app"
+	"grove/internal/core/eventbus"
 	"grove/internal/core/model"
 )
 
@@ -131,17 +133,17 @@ func isDirty(repo model.RepoSummary) bool {
 	return repo.StagedCount+repo.UnstagedCount+repo.UntrackedCount+repo.Ahead+repo.Behind > 0
 }
 
-func runCLI(ctx context.Context, svc services, opts cliOptions, out io.Writer) error {
+func runCLI(ctx context.Context, svc *groveapp.Services, bus *eventbus.Bus, opts cliOptions, out io.Writer) error {
 	s := NewStyles()
 	if opts.command == "status" || opts.command == "dirty" {
-		repos, err := svc.workspace.ScanAll(ctx)
+		repos, err := svc.Workspace.ScanAll(ctx)
 		if err != nil {
 			return err
 		}
 		return printStatus(out, s, repos, opts.group, opts.command == "dirty")
 	}
 
-	repos, err := svc.workspace.Discover(ctx)
+	repos, err := svc.Workspace.Discover(ctx)
 	if err != nil {
 		return err
 	}
@@ -158,9 +160,9 @@ func runCLI(ctx context.Context, svc services, opts cliOptions, out io.Writer) e
 	}
 	switch opts.command {
 	case "fetch":
-		return fetchCLI(ctx, svc, paths, names, out)
+		return fetchCLI(ctx, svc, bus, paths, names, out)
 	case "health":
-		reports, err := svc.health.CheckAll(ctx, paths)
+		reports, err := svc.Health.CheckAll(ctx, paths)
 		return errors.Join(err, printHealth(out, s, reports))
 	case "clean":
 		var failed int
@@ -168,7 +170,7 @@ func runCLI(ctx context.Context, svc services, opts cliOptions, out io.Writer) e
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			result, err := svc.health.RunMaintenance(ctx, path, opts.maintenance)
+			result, err := svc.Health.RunMaintenance(ctx, path, opts.maintenance)
 			lines := maintenanceLines(result)
 			if err != nil {
 				lines = append(lines, "✕ "+terminalText(err.Error()))
@@ -202,8 +204,8 @@ func runCLI(ctx context.Context, svc services, opts cliOptions, out io.Writer) e
 	return nil
 }
 
-func fetchCLI(ctx context.Context, svc services, paths []string, names map[string]string, out io.Writer) error {
-	events, unsubscribe := svc.bus.Subscribe(len(paths) + 1)
+func fetchCLI(ctx context.Context, svc *groveapp.Services, bus *eventbus.Bus, paths []string, names map[string]string, out io.Writer) error {
+	events, unsubscribe := bus.Subscribe(len(paths) + 1)
 	printed := make(chan error, 1)
 	s := NewStyles()
 	countWidth, nameWidth := len(strconv.Itoa(max(1, len(paths)))), 0
@@ -228,7 +230,7 @@ func fetchCLI(ctx context.Context, svc services, paths []string, names map[strin
 		}
 		printed <- err
 	}()
-	result, err := svc.workspace.BatchFetch(ctx, paths)
+	result, err := svc.Workspace.BatchFetch(ctx, paths)
 	unsubscribe()
 	if printErr := <-printed; printErr != nil {
 		return errors.Join(err, printErr)

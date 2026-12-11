@@ -14,66 +14,11 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	groveapp "grove/internal/app"
 	"grove/internal/config"
-	"grove/internal/core/branch"
-	"grove/internal/core/diff"
 	"grove/internal/core/eventbus"
-	"grove/internal/core/gitexec"
-	"grove/internal/core/gitflow"
-	"grove/internal/core/health"
-	"grove/internal/core/highlight"
-	"grove/internal/core/history"
-	"grove/internal/core/lfs"
-	"grove/internal/core/stash"
 	"grove/internal/core/workspace"
-	"grove/internal/core/worktree"
 )
-
-type services struct {
-	runner    *gitexec.Runner
-	workspace *workspace.Service
-	worktree  *worktree.Service
-	branch    *branch.Service
-	diff      *diff.Service
-	history   *history.Service
-	stash     *stash.Service
-	gitflow   *gitflow.Service
-	lfs       *lfs.Service
-	health    *health.Service
-	highlight *highlight.Highlighter
-	bus       *eventbus.Bus
-}
-
-func (s services) close() {
-	if s.runner != nil {
-		s.runner.Close()
-	}
-}
-
-func newServices(cfg *config.Config) services {
-	return services{highlight: highlight.NewDefault(), bus: eventbus.New()}.withConfig(cfg)
-}
-
-func (old services) withConfig(cfg *config.Config) services {
-	runner := gitexec.NewRunner(max(cfg.ScanConcurrency, cfg.FetchConcurrency))
-	bus := old.bus
-	trees := worktree.NewService(runner, cfg)
-	svc := services{
-		runner:    runner,
-		workspace: workspace.NewService(runner, cfg, bus, trees),
-		worktree:  trees,
-		branch:    branch.NewService(runner, bus),
-		gitflow:   gitflow.NewService(runner, bus),
-		lfs:       lfs.NewService(runner, bus),
-		health:    health.NewService(runner, cfg, bus),
-		highlight: old.highlight,
-		bus:       bus,
-	}
-	svc.diff = diff.NewService(runner, cfg, svc.highlight)
-	svc.history = history.NewService(runner, cfg, svc.highlight)
-	svc.stash = stash.NewService(runner, cfg, svc.highlight)
-	return svc
-}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -101,9 +46,10 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 			return err
 		}
 		applyAppearance(cfg.UI.Appearance, systemDark)
-		svc := newServices(cfg)
-		defer svc.close()
-		return runCLI(ctx, svc, options, stdout)
+		bus := eventbus.New()
+		svc := groveapp.NewServices(cfg, bus)
+		defer svc.Close()
+		return runCLI(ctx, svc, bus, options, stdout)
 	}
 	path, cfg, err := loadInteractiveConfig(options.config)
 	if err != nil {
@@ -112,8 +58,9 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	ctx, cancel := context.WithCancel(ctx)
 	_ = lipgloss.ColorProfile()
 	applyAppearance(cfg.UI.Appearance, systemDark)
-	m := newApp(ctx, cfg, newServices(cfg), options.group)
-	defer func() { m.svc.close() }()
+	bus := eventbus.New()
+	m := newApp(ctx, cfg, groveapp.NewServices(cfg, bus), bus, options.group)
+	defer func() { m.svc.Close() }()
 	defer cancel()
 	m.output, m.configPath, m.systemDark = stdout, path, systemDark
 	prog := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithOutput(stdout), tea.WithMouseCellMotion())
@@ -121,10 +68,10 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		prog.Send(watcherRepoMsg{path: path})
 	})
 	if err == nil && watcher != nil {
-		m.watcher = watcher
+		m.setWatcher(watcher)
 		defer func() {
 			cancel()
-			watcher.Close()
+			m.watchCoord.Close()
 		}()
 	}
 	finalModel, err := prog.Run()

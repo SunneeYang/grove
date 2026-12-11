@@ -13,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	groveapp "grove/internal/app"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
 )
@@ -213,47 +214,23 @@ type watcherRefreshMsg struct {
 	err   error
 }
 
-const watcherEchoWindow = 450 * time.Millisecond
-
-func (m *app) suppressWatcher(path string) {
-	if path == "" {
-		return
+func (m *app) setWatcher(w groveapp.RepoSetter) {
+	if m.watchCoord != nil {
+		m.watchCoord.Close()
 	}
-	if m.suppressWatcherUntil == nil {
-		m.suppressWatcherUntil = make(map[string]time.Time)
-	}
-	m.suppressWatcherUntil[path] = time.Now().Add(watcherEchoWindow)
+	m.watchCoord = groveapp.NewWatcherCoordinator(w, groveapp.WatcherEchoWindow)
 }
 
-func (m *app) watchRepos() tea.Cmd {
-	w := m.watcher
-	if w == nil {
-		return nil
+func (m *app) suppressWatcher(path string) {
+	if m.watchCoord == nil {
+		m.watchCoord = groveapp.NewWatcherCoordinator(nil, groveapp.WatcherEchoWindow)
 	}
-	repos := slices.Clone(m.repos)
-	m.watchSyncMu.Lock()
-	m.watchSyncNext = repos
-	m.watchSyncPending = true
-	if m.watchSyncActive {
-		m.watchSyncMu.Unlock()
-		return nil
-	}
-	m.watchSyncActive = true
-	m.watchSyncMu.Unlock()
-	return func() tea.Msg {
-		for {
-			m.watchSyncMu.Lock()
-			if !m.watchSyncPending {
-				m.watchSyncActive = false
-				m.watchSyncMu.Unlock()
-				return nil
-			}
-			next := m.watchSyncNext
-			m.watchSyncNext = nil
-			m.watchSyncPending = false
-			m.watchSyncMu.Unlock()
-			w.SetRepos(next)
-		}
+	m.watchCoord.Suppress(path, 0)
+}
+
+func (m *app) watchRepos() {
+	if m.watchCoord != nil {
+		m.watchCoord.QueueRepos(m.repos, false)
 	}
 }
 
@@ -267,11 +244,8 @@ func (m *app) invalidateWatchLoads() {
 }
 
 func (m *app) refreshWatchedRepo(path string) tea.Cmd {
-	if until, ok := m.suppressWatcherUntil[path]; ok {
-		if time.Now().Before(until) {
-			return nil
-		}
-		delete(m.suppressWatcherUntil, path)
+	if m.watchCoord != nil && m.watchCoord.IsSuppressed(path) {
+		return nil
 	}
 	if m.busy != "" || m.watchLoads[path] ||
 		!slices.ContainsFunc(m.repos, func(repo model.RepoSummary) bool { return repo.Path == path }) {
@@ -281,7 +255,7 @@ func (m *app) refreshWatchedRepo(path string) tea.Cmd {
 		m.watchCtx, m.watchCancel = context.WithCancel(m.ctx)
 	}
 	m.watchLoads[path] = true
-	ctx, ws, id := m.watchCtx, m.svc.workspace, m.watchLoadsID
+	ctx, ws, id := m.watchCtx, m.svc.Workspace, m.watchLoadsID
 	return func() tea.Msg {
 		repo, err := ws.RefreshRepo(gitexec.WithBackground(ctx), path)
 		return watcherRefreshMsg{path, id, repo, err}

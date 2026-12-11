@@ -9,6 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	groveapp "grove/internal/app"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
 )
@@ -243,7 +244,7 @@ func (m *app) diffActions() []paletteAction {
 		if s.tableSheet() != nil && !s.patch.Table.TooLarge && s.patch.Table.Error == "" {
 			add("Toggle changed-only table rows", "d")
 			add("Toggle changed-only table columns", "D")
-			if tuiTableMaxHeaderRows(s.tableSheet()) > 1 {
+			if groveapp.TableMaxHeaderRows(s.tableSheet()) > 1 {
 				add("Toggle multi-row table headers", "m")
 			}
 			add("Choose table format", "f")
@@ -302,7 +303,7 @@ func filterActions(actions []paletteAction, query string) []paletteAction {
 			prefix = append(prefix, action)
 		case strings.Contains(haystack, query):
 			exact = append(exact, action)
-		case fuzzyMatch(query, catLabel):
+		case groveapp.FuzzyMatch(catLabel, query):
 			fuzzy = append(fuzzy, action)
 		}
 	}
@@ -541,7 +542,7 @@ func (m *app) openInKey(d *dialog, k string) tea.Cmd {
 	case item.hint == "Git TUI":
 		return m.lazygit()
 	default:
-		ctx, svc, path := m.ctx, m.svc.workspace, m.active.target()
+		ctx, svc, path := m.ctx, m.svc.External, m.active.target()
 		if item.hint == "File" {
 			path = m.openInFile()
 		}

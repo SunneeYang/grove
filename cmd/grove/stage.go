@@ -12,7 +12,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"grove/internal/config"
+	groveapp "grove/internal/app"
 	"grove/internal/core/diff"
 	"grove/internal/core/history"
 	"grove/internal/core/lfs"
@@ -68,151 +68,16 @@ type stageState struct {
 	splitRows                                []splitRow
 	splitMarks                               []int
 	offset, horizontal, hunk, metadataOffset int
-	diffCache                                tuiDiffCache
+	diffCache                                *groveapp.DiffCache[imagePreviews]
 	diffCanvas
 }
 
-const (
-	tuiDiffCacheMaxEntries = 16
-	tuiDiffCacheMaxBytes   = 16 << 20 // 16 MiB
-)
-
-type tuiDiffCacheKey struct {
-	target           string
-	mode             stageMode
-	a, b, commit     string
-	path             string
-	ignoreWhitespace bool
-	tableFormat      string
-	tableKeys        string
-	alignByRow       bool
-	force            bool
-	imageColor       bool
-}
-
-type tuiDiffCacheEntry struct {
-	used   uint64
-	bytes  int64
-	patch  model.FileDiff
-	images imagePreviews
-}
-
-type tuiDiffCache struct {
-	entries map[tuiDiffCacheKey]tuiDiffCacheEntry
-	clock   uint64
-	bytes   int64
-	limits  config.DiffConfig
-}
-
-func (c *tuiDiffCache) syncLimits(limits config.DiffConfig) {
-	if c.limits != limits {
-		c.clear()
-		c.limits = limits
-	}
-}
-
-func (c *tuiDiffCache) clear() {
-	clear(c.entries)
-	c.bytes = 0
-}
-
-func (c *tuiDiffCache) get(key tuiDiffCacheKey) (tuiDiffCacheEntry, bool) {
-	if c.entries == nil {
-		return tuiDiffCacheEntry{}, false
-	}
-	entry, ok := c.entries[key]
-	if !ok {
-		return tuiDiffCacheEntry{}, false
-	}
-	c.clock++
-	entry.used = c.clock
-	c.entries[key] = entry
-	return entry, true
-}
-
-func (c *tuiDiffCache) put(key tuiDiffCacheKey, patch model.FileDiff, images imagePreviews) {
-	size := estimateTUIDiffBytes(&patch, images)
-	if size > tuiDiffCacheMaxBytes {
-		return
-	}
-	if c.entries == nil {
-		c.entries = make(map[tuiDiffCacheKey]tuiDiffCacheEntry)
-	}
-	if existing, ok := c.entries[key]; ok {
-		c.bytes -= existing.bytes
-		delete(c.entries, key)
-	}
-	for len(c.entries) > 0 && (len(c.entries) >= tuiDiffCacheMaxEntries || c.bytes+size > tuiDiffCacheMaxBytes) {
-		var oldest tuiDiffCacheKey
-		var oldestUsed uint64
-		first := true
-		for k, item := range c.entries {
-			if first || item.used < oldestUsed {
-				oldest, oldestUsed, first = k, item.used, false
-			}
-		}
-		c.bytes -= c.entries[oldest].bytes
-		delete(c.entries, oldest)
-	}
-	c.clock++
-	c.entries[key] = tuiDiffCacheEntry{used: c.clock, bytes: size, patch: patch, images: images}
-	c.bytes += size
-}
-
-func estimateTUIDiffBytes(d *model.FileDiff, imgs imagePreviews) int64 {
-	size := int64(256+len(d.Raw)+len(d.Path)+len(d.OldPath)) + imagePreviewBytes(imgs)
-	for i := range d.Hunks {
-		h := &d.Hunks[i]
-		size += int64(64 + len(h.Header) + len(h.Scope))
-		for j := range h.Lines {
-			line := &h.Lines[j]
-			size += int64(64 + len(line.Text) + len(line.Tokens)*48)
-			if line.IndexContext != nil {
-				size += int64(len(*line.IndexContext))
-			}
-		}
-	}
-	for _, s := range d.OldLines {
-		size += int64(16 + len(s))
-	}
-	for _, s := range d.NewLines {
-		size += int64(16 + len(s))
-	}
-	for _, toks := range d.OldTokens {
-		size += int64(len(toks) * 48)
-	}
-	for _, toks := range d.NewTokens {
-		size += int64(len(toks) * 48)
-	}
-	if d.Image != nil {
-		size += int64(len(d.Image.DiffPNG))
-		if d.Image.Old != nil {
-			size += int64(len(d.Image.Old.Data))
-		}
-		if d.Image.New != nil {
-			size += int64(len(d.Image.New.Data))
-		}
-	}
-	if d.Table != nil {
-		size += d.Table.OldBytes + d.Table.NewBytes
-		for i := range d.Table.Sheets {
-			sh := &d.Table.Sheets[i]
-			for j := range sh.Rows {
-				size += int64(48 + len(sh.Rows[j].Cells)*48)
-			}
-		}
-	}
-	if d.Structure != nil {
-		size += int64(len(d.Structure.Scopes)*64 + len(d.Structure.Moves)*128)
-	}
-	if d.SemanticData != nil {
-		size += int64(len(d.SemanticData.Entries) * 96)
-	}
-	return size
-}
-
 func newStage() stageState {
-	return stageState{sort: model.SortByDate, folders: make(map[string]bool)}
+	return stageState{
+		sort:      model.SortByDate,
+		folders:   make(map[string]bool),
+		diffCache: groveapp.NewDiffCache[imagePreviews](groveapp.DiffCacheMaxEntries, groveapp.DiffCacheMaxBytes),
+	}
 }
 
 type graphMsg struct {
@@ -235,7 +100,7 @@ type patchMsg struct {
 	oldPtr, newPtr *model.LFSPointer
 	downloaded     bool
 	images         imagePreviews
-	cacheKey       tuiDiffCacheKey
+	cacheKey       groveapp.DiffCacheKey
 	cacheable      bool
 	err            error
 }
@@ -276,7 +141,7 @@ func (m *app) loadGraph(appendPage bool) tea.Cmd {
 		previous = slices.Clone(s.commits)
 	}
 	query := history.CommitQuery{AllBranches: true, Limit: commitPage, Skip: len(previous), Search: m.queries[2], FilePath: s.filePath, SortOrder: s.sort}
-	svc := m.svc.history
+	svc := m.svc.History
 	return func() tea.Msg {
 		if err := requireCheckout(target); err != nil {
 			return graphMsg{id: id, err: err}
@@ -355,13 +220,13 @@ func (m *app) inspect() tea.Cmd {
 		msg := inspectorMsg{id: id}
 		switch {
 		case mode == stageStash:
-			msg.files, msg.err = svc.stash.GetFiles(ctx, path, st)
+			msg.files, msg.err = svc.Stash.GetFiles(ctx, path, st)
 		case b != "":
-			msg.files, msg.err = svc.diff.GetRangeDiff(ctx, path, a, b)
+			msg.files, msg.err = svc.Diff.GetRangeDiff(ctx, path, a, b)
 		default:
-			detail, err := svc.history.GetCommitDetail(ctx, path, commit)
+			detail, err := svc.History.GetCommitDetail(ctx, path, commit)
 			msg.detail = detail
-			msg.files, msg.err = svc.history.GetCommitFiles(ctx, path, commit)
+			msg.files, msg.err = svc.History.GetCommitFiles(ctx, path, commit)
 			msg.err = errors.Join(msg.err, err)
 		}
 		return msg
@@ -525,38 +390,29 @@ func (m *app) filterFiles(prefer *model.FileChange) tea.Cmd {
 	return m.loadPatch(false)
 }
 
-func (m *app) stageDiffCacheKey(target, filePath string, force bool) (tuiDiffCacheKey, bool) {
+func (m *app) stageDiffCacheKey(target, filePath string, force bool) (groveapp.DiffCacheKey, bool) {
 	s := &m.stage
 	if s.mode != stageCommits || target == "" || filePath == "" {
-		return tuiDiffCacheKey{}, false
+		return groveapp.DiffCacheKey{}, false
 	}
-	a, b, commit := s.a.sha, s.b.sha, m.selectedCommit().Hash
-	if b != "" {
-		if a == "" {
-			return tuiDiffCacheKey{}, false
+	commitHash, compareHash := m.selectedCommit().Hash, ""
+	if s.b.sha != "" {
+		if s.a.sha == "" {
+			return groveapp.DiffCacheKey{}, false
 		}
-		commit = ""
-	} else {
-		if commit == "" {
-			return tuiDiffCacheKey{}, false
-		}
-		a = ""
+		commitHash, compareHash = s.a.sha, s.b.sha
+	} else if commitHash == "" {
+		return groveapp.DiffCacheKey{}, false
+	}
+	mode := "commits"
+	if imageColorEnabled() {
+		mode = "commits:color"
 	}
 	ignoreWS := m.cfg != nil && m.cfg.UI.IgnoreWhitespace
-	return tuiDiffCacheKey{
-		target:           target,
-		mode:             s.mode,
-		a:                a,
-		b:                b,
-		commit:           commit,
-		path:             filePath,
-		ignoreWhitespace: ignoreWS,
-		tableFormat:      s.tableOpts.Format,
-		tableKeys:        strings.Join(s.tableOpts.Keys, "\x00"),
-		alignByRow:       s.tableOpts.AlignByRow,
-		force:            force,
-		imageColor:       imageColorEnabled(),
-	}, true
+	return groveapp.MakeDiffCacheKey(
+		target, mode, commitHash, compareHash, "", filePath,
+		ignoreWS, s.tableOpts.Format, s.tableOpts.Keys, s.tableOpts.AlignByRow, force,
+	), true
 }
 
 func (m *app) loadPatch(force bool) tea.Cmd {
@@ -580,13 +436,16 @@ func (m *app) loadPatch(force bool) tea.Cmd {
 	if !ok || target == "" {
 		return nil
 	}
+	if s.diffCache == nil {
+		s.diffCache = groveapp.NewDiffCache[imagePreviews](groveapp.DiffCacheMaxEntries, groveapp.DiffCacheMaxBytes)
+	}
 	if m.cfg != nil {
-		s.diffCache.syncLimits(m.cfg.Diff)
+		s.diffCache.SyncLimits(m.cfg.Diff)
 	}
 	cacheKey, cacheable := m.stageDiffCacheKey(target, f.Path, force)
 	if cacheable {
-		if cached, hit := s.diffCache.get(cacheKey); hit {
-			m.applyPatch(patchMsg{id: id, patch: cached.patch, images: cached.images})
+		if cached, hit := s.diffCache.Get(cacheKey); hit && cached.Diff != nil {
+			m.applyPatch(patchMsg{id: id, patch: *cached.Diff, images: cached.Meta})
 			return nil
 		}
 	}
@@ -607,33 +466,26 @@ func (m *app) loadPatch(force bool) tea.Cmd {
 		opts.KnownStatus = f.Status
 		opts.KnownOldPath = f.OldPath
 	}
-	svc, mode, a, b, st, commit, hasLFS := m.svc, s.mode, s.a.sha, s.b.sha, s.stash.Ref, m.selectedCommit().Hash, m.data.lfs.Enabled
+	svc, mode, a, b, st, commit := m.svc, s.mode, s.a.sha, s.b.sha, s.stash.Ref, m.selectedCommit().Hash
 	loadFinal := func() tea.Msg {
 		defer close(previewCh)
 		msg := patchMsg{id: id}
 		switch {
 		case mode == stageChanges:
-			msg.patch, msg.err = svc.diff.GetFileDiff(ctx, target, f.Path, opts)
+			msg.patch, msg.err = svc.Diff.GetFileDiff(ctx, target, f.Path, opts)
 		case mode == stageStash:
-			msg.patch, msg.err = svc.stash.GetFileDiff(ctx, target, st, f.Path, opts)
+			msg.patch, msg.err = svc.Stash.GetFileDiff(ctx, target, st, f.Path, opts)
 		case b != "":
-			msg.patch, msg.err = svc.diff.GetRangeFileDiff(ctx, target, a, b, f.Path, opts)
+			msg.patch, msg.err = svc.Diff.GetRangeFileDiff(ctx, target, a, b, f.Path, opts)
 		default:
-			msg.patch, msg.err = svc.history.GetCommitFileDiff(ctx, target, commit, f.Path, opts)
+			msg.patch, msg.err = svc.History.GetCommitFileDiff(ctx, target, commit, f.Path, opts)
 		}
 		if msg.err != nil {
 			return msg
 		}
 		msg.oldPtr, msg.newPtr, _ = lfs.ParseDiffPointers(msg.patch)
-		if hasLFS && (msg.oldPtr != nil || msg.newPtr != nil) {
-			files, _ := svc.lfs.ListTrackedFiles(ctx, target)
-			ptr := msg.newPtr
-			if ptr == nil {
-				ptr = msg.oldPtr
-			}
-			msg.downloaded = slices.ContainsFunc(files, func(file model.LFSFile) bool {
-				return file.Path == f.Path && file.Downloaded && strings.TrimPrefix(file.OID, "sha256:") == ptr.OID
-			})
+		if msg.oldPtr != nil || msg.newPtr != nil {
+			msg.downloaded = groveapp.CheckLFSDiffLocalPresence(target, msg.patch) == groveapp.LFSLocalDownloaded
 		}
 		msg.images = decodeImagePreviews(ctx, msg.patch.Image)
 		msg.patch.Raw = ""
@@ -706,8 +558,12 @@ func (m *app) applyPatch(msg patchMsg) {
 	}
 	s.patch, s.patchErr, s.patchBusy, s.enhancing = msg.patch, msg.err, false, false
 	s.oldPtr, s.newPtr, s.downloaded, s.images = msg.oldPtr, msg.newPtr, msg.downloaded, msg.images
-	if msg.err == nil && msg.cacheable && msg.oldPtr == nil && msg.newPtr == nil {
-		s.diffCache.put(msg.cacheKey, msg.patch, msg.images)
+	if msg.err == nil && msg.cacheable && groveapp.CanCacheDiff(&msg.patch) {
+		if s.diffCache == nil {
+			s.diffCache = groveapp.NewDiffCache[imagePreviews](groveapp.DiffCacheMaxEntries, groveapp.DiffCacheMaxBytes)
+		}
+		p := msg.patch
+		s.diffCache.Put(msg.cacheKey, &p, msg.images)
 	}
 	m.rebuildDiffRows()
 	if len(s.visibleHunks) > 0 && !slices.Contains(s.visibleHunks, s.hunk) {
@@ -863,7 +719,7 @@ func (m *app) graphKey(k string) tea.Cmd {
 	if m.busy != "" && k != "v" && k != "enter" {
 		return nil
 	}
-	svc, target := m.svc.branch, m.active.target()
+	svc, target := m.svc.Branch, m.active.target()
 	switch k {
 	case "enter":
 		if s.metadata && s.b.sha == "" {
@@ -1038,7 +894,7 @@ func (m *app) fileAction(k string, row stageFileRow, file model.FileChange, ok b
 			result = fmt.Sprintf("Discarded %d unstaged changes in %s/", n, row.label)
 		}
 		if len(paths) != 0 {
-			svc, target := m.svc.diff, m.active.target()
+			svc, target := m.svc.Diff, m.active.target()
 			m.openConfirm("Discard Changes", prompt, true, "", func(ctx context.Context, _ bool) (string, error) {
 				return result, svc.DiscardFiles(ctx, target, paths)
 			})
@@ -1051,7 +907,7 @@ func (m *app) stagePaths(unstage bool, paths []string) tea.Cmd {
 	if len(paths) == 0 {
 		return nil
 	}
-	svc, target := m.svc.diff, m.active.target()
+	svc, target := m.svc.Diff, m.active.target()
 	m.stage.wantFile, _ = m.stage.file()
 	return m.repoAction("Updating index…", nil, func(ctx context.Context) (string, error) {
 		if unstage {
