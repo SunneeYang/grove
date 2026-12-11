@@ -9,11 +9,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	groveapp "grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/workspace"
 )
@@ -77,8 +77,11 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 		return nil
 	}
 	if m.configPath != "" {
-		m.configWrites.id++
-		if err := m.configWrites.save(m.configWrites.id, m.configPath, &next); err != nil {
+		if m.configSaver == nil {
+			m.configSaver = groveapp.NewConfigSaver()
+		}
+		m.configRev = m.configSaver.NextRevision()
+		if err := m.configSaver.Save(m.configRev, m.configPath, &next); err != nil {
 			m.configError(err)
 			return nil
 		}
@@ -86,15 +89,20 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 	old := m.cfg
 	m.cfg = &next
 	oldSvc := m.svc
-	m.svc = oldSvc.withConfig(m.cfg)
-	oldSvc.close()
+	nextSvc, changes := groveapp.RebuildServices(oldSvc, old, m.cfg, m.bus)
+	m.svc = nextSvc
+	oldSvc.CloseReplaced(nextSvc)
+	groupOrderChanged := old != nil && !slices.Equal(old.Groups.Order, next.Groups.Order)
+	if !changes.Workspace && groupOrderChanged && m.svc.Workspace != nil {
+		m.svc.Workspace.SetGroupOrder(next.Groups.Order)
+	}
 	if old.UI.Appearance != next.UI.Appearance {
 		applyAppearance(next.UI.Appearance, m.systemDark)
 		m.styles = NewStyles()
 	}
 	m.invalidateWatchLoads()
-	m.repoCache.clear()
-	watchCmd := m.watchRepos()
+	m.repoCache.Clear()
+	m.watchRepos()
 	m.groups = slices.Clone(next.Groups.Order)
 	if old.UI.DiffMode != next.UI.DiffMode {
 		if m.stage.split != (next.UI.DiffMode == config.DiffSideBySide) {
@@ -102,41 +110,22 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 		}
 	}
 	m.setNotice(message, nil)
-	if workspaceSettingsChanged(old, &next) {
+	if groveapp.WorkspaceConfigChanged(old, &next) || changes.Worktree || changes.Health || groupOrderChanged {
 		m.busy = "Scanning repositories…"
 		m.stopLoads()
-		return tea.Batch(watchCmd, m.Init())
+		return m.Init()
 	}
-	if old.Diff != next.Diff || old.UI.IgnoreWhitespace != next.UI.IgnoreWhitespace {
-		return tea.Batch(watchCmd, m.loadPatch(false))
+	if changes.Diff || old.UI.IgnoreWhitespace != next.UI.IgnoreWhitespace {
+		return m.loadPatch(false)
 	}
 	if old.UI.HideFormatting != next.UI.HideFormatting || old.UI.IgnoreComments != next.UI.IgnoreComments {
 		m.applyDiffFilters()
 	}
-	return watchCmd
-}
-
-type configWrites struct {
-	id    int
-	mu    sync.Mutex
-	saved int
-}
-
-func (w *configWrites) save(id int, path string, cfg *config.Config) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.saved >= id {
-		return nil
-	}
-	if err := config.Save(path, cfg); err != nil {
-		return err
-	}
-	w.saved = id
 	return nil
 }
 
 type diffConfigMsg struct {
-	id  int
+	rev uint64
 	err error
 }
 
@@ -160,11 +149,15 @@ func (m *app) toggleDiffPreference(key string) tea.Cmd {
 	if m.configPath == "" {
 		return load
 	}
-	m.configWrites.id++
-	id, path, writes := m.configWrites.id, m.configPath, &m.configWrites
+	if m.configSaver == nil {
+		m.configSaver = groveapp.NewConfigSaver()
+	}
+	rev := m.configSaver.NextRevision()
+	m.configRev = rev
+	path, saver := m.configPath, m.configSaver
 	snapshot := next.Clone()
 	return tea.Batch(load, func() tea.Msg {
-		return diffConfigMsg{id, writes.save(id, path, &snapshot)}
+		return diffConfigMsg{rev, saver.Save(rev, path, &snapshot)}
 	})
 }
 
@@ -186,13 +179,6 @@ func (m *app) applyDiffFilters() {
 	} else {
 		s.offset = 0
 	}
-}
-
-func workspaceSettingsChanged(old, next *config.Config) bool {
-	return !slices.Equal(old.Roots, next.Roots) || old.MaxScanDepth != next.MaxScanDepth ||
-		old.ScanConcurrency != next.ScanConcurrency || old.FetchConcurrency != next.FetchConcurrency ||
-		old.WorktreeTemplate != next.WorktreeTemplate || !slices.Equal(old.Groups.Order, next.Groups.Order) ||
-		!reflect.DeepEqual(old.Health, next.Health)
 }
 
 func (m *app) configError(err error) {

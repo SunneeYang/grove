@@ -23,6 +23,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 
+	groveapp "grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/diff"
 	"grove/internal/core/model"
@@ -195,10 +196,10 @@ func TestPerfTUIImageAndCSVPreview(t *testing.T) {
 		oldPNG := perfPNGBytes(t, 256, 256, false)
 		newPNG := perfPNGBytes(t, 256, 256, true)
 		writeFile(t, w.clean, "sprite.png", string(oldPNG))
-		if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{"sprite.png"}); err != nil {
+		if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"sprite.png"}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Base sprite"}); err != nil {
+		if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Base sprite"}); err != nil {
 			t.Fatal(err)
 		}
 		writeFile(t, w.clean, "sprite.png", string(newPNG))
@@ -258,10 +259,10 @@ func TestPerfTUIImageAndCSVPreview(t *testing.T) {
 		oldCSV := "id,name,val\n1,Blade,10\n2,Staff,20\n"
 		newCSV := "id,name,val\n1,Sword,10\n2,Staff,20\n"
 		writeFile(t, w.clean, "items.csv", oldCSV)
-		if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{"items.csv"}); err != nil {
+		if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"items.csv"}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Base CSV"}); err != nil {
+		if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Base CSV"}); err != nil {
 			t.Fatal(err)
 		}
 		writeFile(t, w.clean, "items.csv", newCSV)
@@ -319,10 +320,10 @@ func TestPerfTUICommitDiffCacheHit(t *testing.T) {
 	writeFile(t, w.clean, "a.go", "package baseline\n\nconst Alpha = 1\n")
 	writeFile(t, w.clean, "b.go", "package baseline\n\nconst Beta = 2\n")
 	writeFile(t, w.clean, "icon.png", string(perfPNGBytes(t, 32, 32, false)))
-	if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{"a.go", "b.go", "icon.png"}); err != nil {
+	if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"a.go", "b.go", "icon.png"}); err != nil {
 		t.Fatal(err)
 	}
-	commitHash, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Add a, b, and icon"})
+	commitHash, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Add a, b, and icon"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,8 +359,9 @@ func TestPerfTUICommitDiffCacheHit(t *testing.T) {
 	}
 
 	// Recreate services after installing shim so runner resolves our counting git binary.
-	svc := newServices(w.cfg)
-	m := newApp(t.Context(), w.cfg, svc, "")
+	svc := groveapp.NewServices(w.cfg, nil)
+	t.Cleanup(svc.Close)
+	m := newApp(t.Context(), w.cfg, svc, nil, "")
 	m.busy, m.toastTimer = "", nil
 	m.active = repoRow{repo: &model.RepoSummary{Path: w.clean, Name: "clean-repo", HeadSHA: commitHash}}
 	m.focus, m.width, m.height = paneStage, 120, 36
@@ -422,35 +424,35 @@ func TestPerfTUICommitDiffCacheHit(t *testing.T) {
 	}
 
 	// Bounded LRU eviction: 16-entry cap, 16 MiB byte budget, and config-limit invalidation.
-	var c tuiDiffCache
-	for i := range tuiDiffCacheMaxEntries + 1 {
-		k := tuiDiffCacheKey{target: w.clean, mode: stageCommits, commit: commitHash, path: fmt.Sprintf("f%02d.go", i)}
-		c.put(k, model.FileDiff{Path: k.path, Hunks: []model.DiffHunk{{Header: "@@ -1 +1 @@"}}}, imagePreviews{})
+	c := groveapp.NewDiffCache[imagePreviews](groveapp.DiffCacheMaxEntries, groveapp.DiffCacheMaxBytes)
+	for i := range groveapp.DiffCacheMaxEntries + 1 {
+		k := groveapp.MakeDiffCacheKey(w.clean, "commits", commitHash, "", "", fmt.Sprintf("f%02d.go", i), false, "", nil, false, false)
+		c.Put(k, &model.FileDiff{Path: k.Path, Hunks: []model.DiffHunk{{Header: "@@ -1 +1 @@"}}}, imagePreviews{})
 	}
-	if len(c.entries) != tuiDiffCacheMaxEntries {
-		t.Fatalf("diffCache len = %d, want %d", len(c.entries), tuiDiffCacheMaxEntries)
+	if c.Len() != groveapp.DiffCacheMaxEntries {
+		t.Fatalf("diffCache len = %d, want %d", c.Len(), groveapp.DiffCacheMaxEntries)
 	}
-	if _, ok := c.get(tuiDiffCacheKey{target: w.clean, mode: stageCommits, commit: commitHash, path: "f00.go"}); ok {
+	if _, ok := c.Get(groveapp.MakeDiffCacheKey(w.clean, "commits", commitHash, "", "", "f00.go", false, "", nil, false, false)); ok {
 		t.Fatal("diffCache did not evict oldest entry past 16-entry cap")
 	}
-	big1 := tuiDiffCacheKey{target: w.clean, mode: stageCommits, commit: commitHash, path: "big1.txt"}
-	big2 := tuiDiffCacheKey{target: w.clean, mode: stageCommits, commit: commitHash, path: "big2.txt"}
-	c.put(big1, model.FileDiff{Path: "big1.txt", OldLines: []string{strings.Repeat("x", 10<<20)}}, imagePreviews{})
-	c.put(big2, model.FileDiff{Path: "big2.txt", OldLines: []string{strings.Repeat("y", 10<<20)}}, imagePreviews{})
-	if _, ok := c.get(big1); ok {
+	big1 := groveapp.MakeDiffCacheKey(w.clean, "commits", commitHash, "", "", "big1.txt", false, "", nil, false, false)
+	big2 := groveapp.MakeDiffCacheKey(w.clean, "commits", commitHash, "", "", "big2.txt", false, "", nil, false, false)
+	c.Put(big1, &model.FileDiff{Path: "big1.txt", OldLines: []string{strings.Repeat("x", 10<<20)}}, imagePreviews{})
+	c.Put(big2, &model.FileDiff{Path: "big2.txt", OldLines: []string{strings.Repeat("y", 10<<20)}}, imagePreviews{})
+	if _, ok := c.Get(big1); ok {
 		t.Fatal("diffCache did not evict first oversized entry to stay within 16 MiB budget")
 	}
-	if _, ok := c.get(big2); !ok || c.bytes > tuiDiffCacheMaxBytes {
-		t.Fatalf("diffCache byte budget state unexpected: ok=%v bytes=%d", ok, c.bytes)
+	if _, ok := c.Get(big2); !ok || c.Bytes() > groveapp.DiffCacheMaxBytes {
+		t.Fatalf("diffCache byte budget state unexpected: ok=%v bytes=%d", ok, c.Bytes())
 	}
-	c.syncLimits(config.DiffConfig{MaxFileBytes: 1234, MaxFileLines: 56})
-	if len(c.entries) != 0 || c.bytes != 0 {
-		t.Fatalf("syncLimits did not clear diffCache: len=%d bytes=%d", len(c.entries), c.bytes)
+	c.SyncLimits(config.DiffConfig{MaxFileBytes: 1234, MaxFileLines: 56})
+	if c.Len() != 0 || c.Bytes() != 0 {
+		t.Fatalf("SyncLimits did not clear diffCache: len=%d bytes=%d", c.Len(), c.Bytes())
 	}
 
 	// Repo switch via resetStage clears stage diffCache.
 	m.resetStage()
-	if len(m.stage.diffCache.entries) != 0 {
+	if m.stage.diffCache.Len() != 0 {
 		t.Fatal("resetStage did not clear stage diffCache")
 	}
 }
@@ -566,7 +568,7 @@ func BenchmarkTUIDecodeImagePreviews2K(b *testing.B) {
 	}
 }
 
-func benchStageRepo(b *testing.B) (*config.Config, services, string, string) {
+func benchStageRepo(b *testing.B) (*config.Config, *groveapp.Services, string, string) {
 	b.Helper()
 	b.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	b.Setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -605,11 +607,12 @@ func benchStageRepo(b *testing.B) (*config.Config, services, string, string) {
 
 	cfg := config.Default()
 	cfg.Roots = []string{root}
-	svc := newServices(cfg)
-	if err := svc.diff.StageFiles(b.Context(), repo, []string{"app.go", "other.go"}); err != nil {
+	svc := groveapp.NewServices(cfg, nil)
+	b.Cleanup(svc.Close)
+	if err := svc.Diff.StageFiles(b.Context(), repo, []string{"app.go", "other.go"}); err != nil {
 		b.Fatal(err)
 	}
-	commitHash, err := svc.diff.Commit(b.Context(), repo, diff.CommitOptions{Message: "Bench commit"})
+	commitHash, err := svc.Diff.Commit(b.Context(), repo, diff.CommitOptions{Message: "Bench commit"})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -622,7 +625,7 @@ func BenchmarkTUIStageDiffLoad(b *testing.B) {
 	cfg, svc, repo, commitHash := benchStageRepo(b)
 
 	b.Run("WorkingTreeKnownStatus", func(b *testing.B) {
-		m := newApp(context.Background(), cfg, svc, "")
+		m := newApp(context.Background(), cfg, svc, nil, "")
 		m.busy, m.toastTimer = "", nil
 		m.active = repoRow{repo: &model.RepoSummary{Path: repo, Name: "bench-repo", HeadSHA: commitHash}}
 		m.stage.mode, m.stage.flat = stageChanges, true
@@ -641,7 +644,7 @@ func BenchmarkTUIStageDiffLoad(b *testing.B) {
 	})
 
 	b.Run("CommitDiffCacheHit", func(b *testing.B) {
-		m := newApp(context.Background(), cfg, svc, "")
+		m := newApp(context.Background(), cfg, svc, nil, "")
 		m.busy, m.toastTimer = "", nil
 		m.active = repoRow{repo: &model.RepoSummary{Path: repo, Name: "bench-repo", HeadSHA: commitHash}}
 		m.stage.mode, m.stage.flat = stageCommits, true

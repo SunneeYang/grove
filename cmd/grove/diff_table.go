@@ -8,6 +8,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	groveapp "grove/internal/app"
 	"grove/internal/core/diff"
 	"grove/internal/core/model"
 )
@@ -81,7 +82,7 @@ func (s *stageState) selectSheet(index int) {
 	s.tableCursor, s.colOffset = 0, 0
 	s.changedOnly = sheet.Added+sheet.Removed+sheet.Modified+sheet.Moved > 0
 	s.changedCols = false
-	s.showHeaders = tuiTableMaxHeaderRows(sheet) > 1
+	s.showHeaders = groveapp.TableMaxHeaderRows(sheet) > 1
 	s.rebuildTable()
 }
 
@@ -109,34 +110,8 @@ func (s *stageState) ensureTableMeta(sheet *model.TableSheetDiff) {
 		return
 	}
 	numCols := len(sheet.Columns)
-	colChanged := make([]bool, numCols)
-	remaining := 0
-	maxHeaders := 1
-	for i, col := range sheet.Columns {
-		maxHeaders = max(maxHeaders, len(tuiTableColumnHeaderRows(col)))
-		if col.Status != "" {
-			colChanged[i] = true
-		} else {
-			remaining++
-		}
-	}
-	// Single row-major pass across rows; exits early once every column has a changed cell.
-	for r := range sheet.Rows {
-		if remaining == 0 {
-			break
-		}
-		cells := sheet.Rows[r].Cells
-		limit := min(numCols, len(cells))
-		for c := range limit {
-			if !colChanged[c] && cells[c].Changed {
-				colChanged[c] = true
-				remaining--
-				if remaining == 0 {
-					break
-				}
-			}
-		}
-	}
+	colChanged, _ := groveapp.ComputeChangedColumns(sheet)
+	maxHeaders := groveapp.TableMaxHeaderRows(sheet)
 	keys := tableResolvedKeys(sheet, s.tableOpts)
 	changedCount, totalCount := 0, 0
 	for i, col := range sheet.Columns {
@@ -196,29 +171,8 @@ func (s *stageState) rebuildTable() {
 	s.gridValid = false
 }
 
-func tuiTableColumnHeaderRows(col model.TableColumn) []string {
-	if len(col.HeaderRows) > 0 {
-		return col.HeaderRows
-	}
-	if col.ColumnDesc != "" {
-		return append([]string{col.Name}, strings.Split(col.ColumnDesc, "\n")...)
-	}
-	return []string{col.Name}
-}
-
-func tuiTableMaxHeaderRows(sheet *model.TableSheetDiff) int {
-	if sheet == nil {
-		return 1
-	}
-	n := 1
-	for _, col := range sheet.Columns {
-		n = max(n, len(tuiTableColumnHeaderRows(col)))
-	}
-	return n
-}
-
 func tuiTableHeaderSubtitle(col model.TableColumn, nameRow int) string {
-	rows := tuiTableColumnHeaderRows(col)
+	rows := groveapp.ColumnHeaderRows(col)
 	if len(rows) <= 1 {
 		return ""
 	}
@@ -256,18 +210,7 @@ func tuiIsScopeOrTypeToken(v string) bool {
 	return false
 }
 
-var tableFormats = []struct{ value, label string }{
-	{"auto", "Auto"}, {"standard", "Standard"}, {"mova", "Mova 4-row"}, {"vertical", "Vertical"}, {"headerless", "Headerless"},
-}
-
-func tableFormatLabel(v string) string {
-	for _, f := range tableFormats {
-		if f.value == v {
-			return f.label
-		}
-	}
-	return "Auto"
-}
+var tableFormats = []string{"auto", "standard", "mova", "vertical", "headerless"}
 
 type tablePicker struct {
 	keys   []string
@@ -300,7 +243,7 @@ func (m *app) tableKey(k string) tea.Cmd {
 		s.changedCols = !s.changedCols
 		s.rebuildTable()
 	case "m":
-		if tuiTableMaxHeaderRows(sheet) > 1 {
+		if groveapp.TableMaxHeaderRows(sheet) > 1 {
 			s.showHeaders = !s.showHeaders
 		}
 	case "left":
@@ -310,7 +253,7 @@ func (m *app) tableKey(k string) tea.Cmd {
 	case "^":
 		s.colOffset = 0
 	case "f":
-		i := slices.IndexFunc(tableFormats, func(f struct{ value, label string }) bool { return f.value == s.tableOpts.Format })
+		i := slices.Index(tableFormats, s.tableOpts.Format)
 		m.dialog = &dialog{kind: "table-format", index: max(0, i)}
 	case "K":
 		i := 0
@@ -335,7 +278,7 @@ func (m *app) tableKey(k string) tea.Cmd {
 				return m.copyText(cell.Old, "previous cell value")
 			}
 			fields := []inputField{{"Old", cell.Old}, {"New", cell.New}}
-			if headers := tuiTableColumnHeaderRows(col); len(headers) > 1 {
+			if headers := groveapp.ColumnHeaderRows(col); len(headers) > 1 {
 				var lines []string
 				for i, h := range headers {
 					val := h
@@ -400,7 +343,7 @@ func (m *app) tableDialogKey(d *dialog, k string) tea.Cmd {
 		d.index, _ = listMove(k, d.index, max(1, len(lines)-max(1, m.height-7)+1), max(4, m.height/3))
 	case "table-format":
 		if k == "enter" {
-			s.tableOpts.Format, s.tableOpts.Keys = tableFormats[d.index].value, nil
+			s.tableOpts.Format, s.tableOpts.Keys = tableFormats[d.index], nil
 			m.dialog = nil
 			return m.loadPatch(false)
 		}
@@ -447,7 +390,7 @@ func (m *app) tableDialogContent(d *dialog, w int) (string, string, []string, in
 	case "table-format":
 		var labels []string
 		for _, f := range tableFormats {
-			labels = append(labels, f.label)
+			labels = append(labels, groveapp.TableFormatTitle(f))
 		}
 		return "Table Format", "", stringChoices(labels, d.index, w, m.styles), d.index, "[Enter] Apply · [Esc] Cancel"
 	case "table-key":
@@ -570,7 +513,7 @@ func (s *stageState) tableGrid(w int) tableGrid {
 	for idx, colIdx := range remaining {
 		col := sheet.Columns[colIdx]
 		want := lipgloss.Width(terminalText(col.Name)) + 3
-		for _, h := range tuiTableColumnHeaderRows(col) {
+		for _, h := range groveapp.ColumnHeaderRows(col) {
 			want = max(want, lipgloss.Width(terminalText(h))+2)
 		}
 		for r := range sample {
@@ -682,7 +625,7 @@ func (m *app) tableLines(w, h int) []string {
 		controls = append(controls, modeChip(fmt.Sprintf("m %d-Row", maxHeaders), s.showHeaders))
 	}
 	controls = append(controls,
-		modeChip("f "+tableFormatLabel(format), false),
+		modeChip("f "+groveapp.TableFormatTitle(format), false),
 		modeChip("K Key: "+terminalText(name), false),
 	)
 	var chips []string
@@ -761,15 +704,15 @@ func (m *app) renderTableHeaderMetaRow(sheet *model.TableSheetDiff, grid tableGr
 	line.WriteString(m.styles.Muted.Render(fit(fmt.Sprintf(" H%d", headerRow+1), grid.pinned)))
 	for ci, colIdx := range grid.cols {
 		col := sheet.Columns[colIdx]
-		headers := tuiTableColumnHeaderRows(col)
+		headers := groveapp.ColumnHeaderRows(col)
 		val := ""
 		if headerRow < len(headers) {
 			val = headers[headerRow]
 		}
 		cellStyle := m.styles.Muted
 		text := cellInline(val)
-		if col.Status == "M" && headerRow < len(col.OldHeaderRows) && col.OldHeaderRows[headerRow] != val {
-			text = defaultText(cellInline(col.OldHeaderRows[headerRow]), "⟨empty⟩") + " → " + defaultText(text, "⟨empty⟩")
+		if oldVal, ok := groveapp.ColumnOldHeaderRow(col, headerRow); col.Status == "M" && ok && oldVal != val {
+			text = defaultText(cellInline(oldVal), "⟨empty⟩") + " → " + defaultText(text, "⟨empty⟩")
 			cellStyle = modStyle
 		} else if text == "" {
 			text = "—"

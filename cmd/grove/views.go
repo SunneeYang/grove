@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -11,6 +10,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 
+	groveapp "grove/internal/app"
 	"grove/internal/core/diff"
 	"grove/internal/core/model"
 )
@@ -725,68 +725,16 @@ type refRow struct {
 }
 
 func appendBranchTreeRows(rows []refRow, branches []model.BranchInfo, prefix, keyPrefix string, baseDepth int, query string, folded map[string]bool) []refRow {
-	if query != "" {
-		for _, b := range branches {
-			if strings.Contains(strings.ToLower(b.Name), query) {
-				rows = append(rows, refRow{kind: "branch", ref: b.FullRef, name: b.Name, display: b.Name, branch: b})
-			}
-		}
-		return rows
-	}
-	type leaf struct {
-		label  string
-		branch model.BranchInfo
-	}
-	type folder struct {
-		children map[string]*folder
-		leaves   []leaf
-		count    int
-	}
-	root := &folder{}
-	for _, b := range branches {
-		rel := strings.TrimPrefix(b.Name, prefix)
-		parts := strings.Split(rel, "/")
-		if len(parts) > 1 && !slices.Contains(parts, "") {
-			node := root
-			for _, seg := range parts[:len(parts)-1] {
-				if node.children == nil {
-					node.children = make(map[string]*folder)
-				}
-				child := node.children[seg]
-				if child == nil {
-					child = &folder{}
-					node.children[seg] = child
-				}
-				child.count++
-				node = child
-			}
-			node.leaves = append(node.leaves, leaf{label: parts[len(parts)-1], branch: b})
+	for _, row := range groveapp.BuildBranchTreeRows(branches, prefix, keyPrefix, baseDepth, query, folded, true) {
+		if row.IsDir {
+			rows = append(rows, refRow{kind: "branch-dir", key: row.Key, name: row.Label, count: row.Count, depth: row.Depth})
 			continue
 		}
-		root.leaves = append(root.leaves, leaf{label: rel, branch: b})
+		rows = append(rows, refRow{
+			kind: "branch", ref: row.Key, name: row.Branch.Name,
+			display: row.Label, depth: row.Depth, branch: row.Branch,
+		})
 	}
-	var visit func(node *folder, dir string, depth int)
-	visit = func(node *folder, dir string, depth int) {
-		for _, item := range node.leaves {
-			rows = append(rows, refRow{
-				kind: "branch", ref: item.branch.FullRef, name: item.branch.Name,
-				display: item.label, depth: depth, branch: item.branch,
-			})
-		}
-		for _, name := range slices.Sorted(maps.Keys(node.children)) {
-			child := node.children[name]
-			dirPath := name
-			if dir != "" {
-				dirPath = dir + "/" + name
-			}
-			key := keyPrefix + dirPath
-			rows = append(rows, refRow{kind: "branch-dir", key: key, name: name, count: child.count, depth: depth})
-			if !folded[key] {
-				visit(child, dirPath, depth+1)
-			}
-		}
-	}
-	visit(root, "", baseDepth)
 	return rows
 }
 
@@ -1008,7 +956,7 @@ func (m *app) resolveRef(r refRow, compare bool) tea.Cmd {
 	if r.ref == "" {
 		return nil
 	}
-	ctx, svc, path := m.ctx, m.svc.branch, m.active.target()
+	ctx, svc, path := m.ctx, m.svc.Branch, m.active.target()
 	id := m.repoLoad.id
 	return func() tea.Msg {
 		sha, err := svc.ResolveRefSHA(ctx, path, r.ref)

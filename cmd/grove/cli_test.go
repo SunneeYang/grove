@@ -12,8 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	groveapp "grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/diff"
+	"grove/internal/core/eventbus"
 )
 
 type testWorkspace struct {
@@ -21,7 +23,8 @@ type testWorkspace struct {
 	configPath string
 	dirty      string
 	clean      string
-	svc        services
+	svc        *groveapp.Services
+	bus        *eventbus.Bus
 }
 
 func newTestWorkspace(t *testing.T) testWorkspace {
@@ -38,11 +41,15 @@ func newTestWorkspace(t *testing.T) testWorkspace {
 	}
 	cfg := config.Default()
 	cfg.Roots, cfg.Groups.Order = []string{root}, []string{"alpha", "beta"}
+	bus := eventbus.New()
+	svc := groveapp.NewServices(cfg, bus)
+	t.Cleanup(svc.Close)
 	w := testWorkspace{
 		cfg: cfg, configPath: filepath.Join(root, "grove.toml"),
 		dirty: filepath.Join(root, "alpha", "dirty-repo"),
 		clean: filepath.Join(root, "beta", "clean-repo"),
-		svc:   newServices(cfg),
+		svc:   svc,
+		bus:   bus,
 	}
 	if err := config.Save(w.configPath, cfg); err != nil {
 		t.Fatal(err)
@@ -54,7 +61,7 @@ func newTestWorkspace(t *testing.T) testWorkspace {
 	writeFile(t, w.dirty, "baseline.go", "package baseline\n\nvar Unstaged = true\n")
 	writeFile(t, w.dirty, "staged.go", "package baseline\n\nvar Staged = true\n")
 	writeFile(t, w.dirty, "untracked.go", "package baseline\n\nvar Untracked = true\n")
-	if err := w.svc.diff.StageFiles(t.Context(), w.dirty, []string{"staged.go"}); err != nil {
+	if err := w.svc.Diff.StageFiles(t.Context(), w.dirty, []string{"staged.go"}); err != nil {
 		t.Fatal(err)
 	}
 	return w
@@ -71,7 +78,7 @@ func writeFile(t *testing.T, root, name, content string) {
 	}
 }
 
-func seedRepo(t *testing.T, svc services, path string) string {
+func seedRepo(t *testing.T, svc *groveapp.Services, path string) string {
 	t.Helper()
 	// Seed the empty repository layout, then use the normal services for Git operations.
 	for _, dir := range []string{".git/objects", ".git/refs/heads"} {
@@ -82,10 +89,10 @@ func seedRepo(t *testing.T, svc services, path string) string {
 	writeFile(t, path, ".git/HEAD", "ref: refs/heads/main\n")
 	writeFile(t, path, ".git/config", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[user]\n\tname = Grove Test\n\temail = grove@example.invalid\n")
 	writeFile(t, path, "baseline.go", "package baseline\n")
-	if err := svc.diff.StageFiles(t.Context(), path, []string{"baseline.go"}); err != nil {
+	if err := svc.Diff.StageFiles(t.Context(), path, []string{"baseline.go"}); err != nil {
 		t.Fatal(err)
 	}
-	hash, err := svc.diff.Commit(t.Context(), path, diff.CommitOptions{Message: "Initial commit"})
+	hash, err := svc.Diff.Commit(t.Context(), path, diff.CommitOptions{Message: "Initial commit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,10 +182,10 @@ func TestCLIFetchAndDivergence(t *testing.T) {
 	remote := filepath.Join(t.TempDir(), "upstream")
 	seedRepo(t, w.svc, remote)
 	writeFile(t, remote, "baseline.go", "package baseline\n\nvar Advance = true\n")
-	if err := w.svc.diff.StageFiles(t.Context(), remote, []string{"baseline.go"}); err != nil {
+	if err := w.svc.Diff.StageFiles(t.Context(), remote, []string{"baseline.go"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.svc.diff.Commit(t.Context(), remote, diff.CommitOptions{Message: "Advance upstream"}); err != nil {
+	if _, err := w.svc.Diff.Commit(t.Context(), remote, diff.CommitOptions{Message: "Advance upstream"}); err != nil {
 		t.Fatal(err)
 	}
 	localConfig := filepath.Join(w.clean, ".git/config")

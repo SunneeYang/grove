@@ -16,6 +16,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
+	groveapp "grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/diff"
 	"grove/internal/core/model"
@@ -44,10 +45,13 @@ func TestCompositeModalKeepsWideGlyphBoundariesAndStripsControls(t *testing.T) {
 
 func TestV24PaletteAndDynamicOpenIn(t *testing.T) {
 	_, m := appFixture(t, "alpha")
+	oldCfg := m.cfg
 	cfg := m.cfg.Clone()
 	cfg.External = config.ExternalConfig{Editor: "My Editor", ExtraEditors: []string{"Extra Editor"}, GitGUI: "My Git", Terminal: "My Terminal"}
 	m.cfg = &cfg
-	m.svc = m.svc.withConfig(&cfg)
+	nextSvc, _ := groveapp.RebuildServices(m.svc, oldCfg, &cfg, m.bus)
+	m.svc.CloseReplaced(nextSvc)
+	m.svc = nextSvc
 	var clipboard bytes.Buffer
 	m.output = &clipboard
 
@@ -93,7 +97,7 @@ func TestV24SettingsSaveAndOnboarding(t *testing.T) {
 	useDarkTrueColor(t)
 	w, m := appFixture(t, "alpha")
 	m.configPath, m.systemDark = w.configPath, true
-	highlight, bus := m.svc.highlight, m.svc.bus
+	highlight, bus := m.svc.Highlighter, m.bus
 	m.width = 80
 	keys(t, m, ",")
 	drain(t, m, special(m, tea.KeyRight))
@@ -110,7 +114,7 @@ func TestV24SettingsSaveAndOnboarding(t *testing.T) {
 	if err != nil || !slices.Equal(saved.Groups.Order, []string{"beta", "alpha"}) || m.dialog != nil {
 		t.Fatalf("workspace save = %+v, %v, dialog=%+v", saved, err, m.dialog)
 	}
-	if m.svc.highlight != highlight || m.svc.bus != bus || m.toast.text != "Settings saved" || len(m.repos) != 2 {
+	if m.svc.Highlighter != highlight || m.bus != bus || m.toast.text != "Settings saved" || len(m.repos) != 2 {
 		t.Fatal("settings did not reuse shared services, rescan, and report success")
 	}
 	keys(t, m, ",", "]", "]")
@@ -129,7 +133,9 @@ func TestV24SettingsSaveAndOnboarding(t *testing.T) {
 	if err != nil || path != newPath || len(empty.Roots) != 0 {
 		t.Fatalf("fresh config = %q %+v %v", path, empty, err)
 	}
-	emptyApp := newApp(t.Context(), empty, newServices(empty), "")
+	emptySvc := groveapp.NewServices(empty, nil)
+	t.Cleanup(emptySvc.Close)
+	emptyApp := newApp(t.Context(), empty, emptySvc, nil, "")
 	emptyApp.configPath = newPath
 	if emptyApp.Init() != nil || emptyApp.dialog.kind != "onboarding" {
 		t.Fatal("initial scan was not deferred")
@@ -211,7 +217,7 @@ func TestV24CommitSubjectDescriptionAndAmend(t *testing.T) {
 	assertContains(t, ansi.Strip(m.View()), "51/50 ▲")
 	keys(t, m, "tab", "first line", "enter", "second line")
 	drain(t, m, special(m, tea.KeyCtrlS))
-	detail, err := w.svc.history.GetCommitDetail(t.Context(), w.dirty, "HEAD")
+	detail, err := w.svc.History.GetCommitDetail(t.Context(), w.dirty, "HEAD")
 	if err != nil || detail.Subject != subject || strings.TrimSpace(detail.Body) != "first line\nsecond line" {
 		t.Fatalf("commit message = %+v %v", detail, err)
 	}
@@ -221,7 +227,7 @@ func TestV24CommitSubjectDescriptionAndAmend(t *testing.T) {
 	}
 	keys(t, m, "tab", "ctrl+u", "Changed subject")
 	drain(t, m, special(m, tea.KeyCtrlD))
-	detail, err = w.svc.history.GetCommitDetail(t.Context(), w.dirty, "HEAD")
+	detail, err = w.svc.History.GetCommitDetail(t.Context(), w.dirty, "HEAD")
 	if err != nil || detail.Subject != "Changed subject" || strings.TrimSpace(detail.Body) != "first line\nsecond line" {
 		t.Fatalf("amended message = %+v %v", detail, err)
 	}
@@ -389,7 +395,9 @@ func TestV24ChromeRespectsNoColor(t *testing.T) {
 	t.Cleanup(func() { lipgloss.SetDefaultRenderer(previous) })
 	lipgloss.SetDefaultRenderer(lipgloss.NewRenderer(io.Discard))
 	cfg := config.Default()
-	m := newApp(t.Context(), cfg, newServices(cfg), "")
+	svc := groveapp.NewServices(cfg, nil)
+	t.Cleanup(svc.Close)
+	m := newApp(t.Context(), cfg, svc, nil, "")
 	m.busy = ""
 	drain(t, m, m.openSettings(settingsAppearance))
 	for _, size := range []tea.WindowSizeMsg{{Width: 1, Height: 1}, {Width: 19, Height: 6}, {Width: 80, Height: 24}, {Width: 144, Height: 40}} {
@@ -409,10 +417,10 @@ func TestTUIWorkflowAndVisualUpgrades(t *testing.T) {
 	m.output = &clipboard
 
 	// 1. Slash-delimited branch folder tree, Healthy=Silence on clean Local Changes, and ref copy (y).
-	if _, err := w.svc.branch.CreateBranch(t.Context(), w.dirty, "feature/alpha", "HEAD", false); err != nil {
+	if _, err := w.svc.Branch.CreateBranch(t.Context(), w.dirty, "feature/alpha", "HEAD", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.svc.branch.CreateBranch(t.Context(), w.dirty, "feature/beta", "HEAD", false); err != nil {
+	if _, err := w.svc.Branch.CreateBranch(t.Context(), w.dirty, "feature/beta", "HEAD", false); err != nil {
 		t.Fatal(err)
 	}
 	keys(t, m, "R")
@@ -484,10 +492,10 @@ func TestTUIWorkflowAndVisualUpgrades(t *testing.T) {
 		fmt.Fprintf(&baseSrc, "var Line%02d = %d\n", i, i)
 	}
 	writeFile(t, w.clean, "hunks.go", baseSrc.String())
-	if err := w.svc.diff.StageFiles(t.Context(), w.clean, []string{"hunks.go"}); err != nil {
+	if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"hunks.go"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.svc.diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Multi-hunk fixture"}); err != nil {
+	if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Multi-hunk fixture"}); err != nil {
 		t.Fatal(err)
 	}
 	edited := strings.NewReplacer("var Line02 = 2", "var NeedleOne = 2", "var Line35 = 35", "var NeedleTwo = 35").Replace(baseSrc.String())

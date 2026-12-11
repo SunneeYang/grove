@@ -480,7 +480,7 @@ func (m *app) patchKey(k string) tea.Cmd {
 			if !ok {
 				return nil
 			}
-			hunk, svc, target := s.patch.Hunks[s.hunk], m.svc.diff, m.active.target()
+			hunk, svc, target := s.patch.Hunks[s.hunk], m.svc.Diff, m.active.target()
 			s.wantFile = file
 			return m.repoAction("Updating hunk…", nil, func(ctx context.Context) (string, error) {
 				return "Updated index hunk", svc.StageHunk(ctx, target, file.Path, hunk, file.Staged)
@@ -489,7 +489,7 @@ func (m *app) patchKey(k string) tea.Cmd {
 	case "d":
 		if s.mode == stageChanges && s.textDiff() && m.busy == "" && slices.Contains(s.visibleHunks, s.hunk) {
 			if file, ok := s.file(); ok && !file.Staged && file.Status != "?" {
-				hunk, svc, target := s.patch.Hunks[s.hunk], m.svc.diff, m.active.target()
+				hunk, svc, target := s.patch.Hunks[s.hunk], m.svc.Diff, m.active.target()
 				s.wantFile = file
 				m.openConfirm("Discard Hunk", "Discard hunk "+hunk.Header+" in "+file.Path+"?", true, "", func(ctx context.Context, _ bool) (string, error) {
 					return "Discarded hunk in " + file.Path, svc.DiscardHunk(ctx, target, file.Path, hunk)
