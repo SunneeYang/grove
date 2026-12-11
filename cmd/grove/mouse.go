@@ -574,7 +574,7 @@ func (m *app) mouseDialog(x, y, wheel int) tea.Cmd {
 		}
 		return nil
 	}
-	if m.busy != "" || d.loading {
+	if (m.busy != "" && d.kind != "askpass") || d.loading {
 		return nil
 	}
 	if wheel != 0 {
@@ -735,6 +735,9 @@ func (m *app) mouseSettings(d *dialog, row, col, w int) tea.Cmd {
 			if row < len(settingsTabs) {
 				setSettingsTab(s, row)
 				s.rail = false
+				if s.tab == settingsGitAuth && !m.gitAuth.loaded && !m.gitAuth.loading {
+					return m.loadGitAuth()
+				}
 			}
 			return nil
 		}
@@ -744,6 +747,9 @@ func (m *app) mouseSettings(d *dialog, row, col, w int) tea.Cmd {
 			for i, name := range compactSettingsTabs {
 				if col >= 0 && col < len(name)+2 {
 					setSettingsTab(s, i)
+					if s.tab == settingsGitAuth && !m.gitAuth.loaded && !m.gitAuth.loading {
+						return m.loadGitAuth()
+					}
 					break
 				}
 				col -= len(name) + 3

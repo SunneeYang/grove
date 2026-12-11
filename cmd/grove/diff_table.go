@@ -277,7 +277,7 @@ func (m *app) tableKey(k string) tea.Cmd {
 			if k == "Y" {
 				return m.copyText(cell.Old, "previous cell value")
 			}
-			fields := []inputField{{"Old", cell.Old}, {"New", cell.New}}
+			fields := []inputField{{label: "Old", value: cell.Old}, {label: "New", value: cell.New}}
 			if headers := groveapp.ColumnHeaderRows(col); len(headers) > 1 {
 				var lines []string
 				for i, h := range headers {
@@ -287,7 +287,7 @@ func (m *app) tableKey(k string) tea.Cmd {
 					}
 					lines = append(lines, fmt.Sprintf("H%d: %s", i+1, val))
 				}
-				fields = append([]inputField{{"Column Header", strings.Join(lines, "\n")}}, fields...)
+				fields = append([]inputField{{label: "Column Header", value: strings.Join(lines, "\n")}}, fields...)
 			}
 			m.dialog = &dialog{kind: "table-cell", title: "Cell · " + row.Key + " · " + col.Name, fields: fields}
 		}
