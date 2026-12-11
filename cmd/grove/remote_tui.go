@@ -1984,6 +1984,164 @@ func (m *app) hostRepoCounts(hostID string) (total, dirty int) {
 	return total, dirty
 }
 
+func hostStatusDot(rs Styles, status groveapp.HostStatus) string {
+	switch status {
+	case groveapp.HostOnline:
+		return rs.HealthOK.Render("●")
+	case groveapp.HostConnecting, groveapp.HostBootstrapping, groveapp.HostReconnecting:
+		return rs.HealthWarn.Render("◌")
+	case groveapp.HostError:
+		return rs.HealthErr.Render("×")
+	default:
+		return rs.Muted.Render("○")
+	}
+}
+
+func (m *app) hostKindTag(hostID string) string {
+	hid := hostIDOrLocal(hostID)
+	if hid == groveapp.LocalHostID {
+		return string(groveapp.HostKindLocal)
+	}
+	if kind := strings.ToLower(strings.TrimSpace(string(m.hostMeta(hid).Kind))); kind != "" {
+		return kind
+	}
+	if hc, ok := m.hostConfigByID(hid); ok {
+		if kind := strings.ToLower(strings.TrimSpace(hc.Kind)); kind != "" {
+			return kind
+		}
+	}
+	return string(groveapp.HostKindPeer)
+}
+
+func (m *app) hostScopeBadge(maxWidth int) string {
+	if !m.hasRemoteHosts() || maxWidth < 5 {
+		return ""
+	}
+	if m.hostScope == "" {
+		n := max(0, len(m.scopeHostIDs())-1)
+		if n > 0 {
+			badge := fmt.Sprintf("[@All · %dh]", n)
+			if cellWidth(badge) <= maxWidth {
+				return badge
+			}
+			compact := fmt.Sprintf("[@%dh]", n)
+			if cellWidth(compact) <= maxWidth {
+				return compact
+			}
+		}
+		if cellWidth("[@All]") <= maxWidth {
+			return "[@All]"
+		}
+		return ""
+	}
+	nameW := min(11, maxWidth-3)
+	if nameW < 2 {
+		return ""
+	}
+	return "[@" + clip(terminalText(m.hostDisplayName(m.hostScope)), nameW) + "]"
+}
+
+func renderRepoDirtyCount(rs Styles, total, dirty int, showZeroDirty bool) string {
+	if dirty > 0 {
+		return rs.Muted.Render(fmt.Sprintf("%d·", total)) + rs.UnstagedCount.Render(fmt.Sprintf("%d", dirty))
+	}
+	if showZeroDirty {
+		return rs.Muted.Render(fmt.Sprintf("%d·0", total))
+	}
+	return rs.Muted.Render(fmt.Sprintf("%d", total))
+}
+
+func (m *app) openHostScopePicker() {
+	ids := m.scopeHostIDs()
+	if len(ids) <= 2 {
+		return
+	}
+	idx := slices.Index(ids, m.hostScope)
+	if idx < 0 {
+		idx = 0
+	}
+	m.dialog = &dialog{kind: "host-scope", index: idx}
+}
+
+func (m *app) hostScopeKey(d *dialog, k string) tea.Cmd {
+	ids := m.scopeHostIDs()
+	if len(ids) <= 2 {
+		return m.closeDialog(d)
+	}
+	d.index = clamp(d.index, 0, len(ids)-1)
+	if index, ok := listMove(k, d.index, len(ids), 8); ok {
+		d.index = index
+		return nil
+	}
+	switch k {
+	case "q":
+		return m.closeDialog(d)
+	case "0":
+		m.dialog = nil
+		m.setHostScope("")
+	case "enter", " ":
+		m.dialog = nil
+		m.setHostScope(ids[d.index])
+	}
+	return nil
+}
+
+func (m *app) hostScopeContent(d *dialog, w int) (string, string, []string, int, string) {
+	ids := m.scopeHostIDs()
+	if len(ids) == 0 {
+		return "Host Scope", "", []string{m.styles.Muted.Render("No remote hosts configured.")}, 0, "Esc/q close"
+	}
+	d.index = clamp(d.index, 0, len(ids)-1)
+
+	type hostItem struct {
+		id    string
+		total int
+		dirty int
+	}
+	hostCount := max(0, len(ids)-1)
+	items := make([]hostItem, 0, len(ids))
+	items = append(items, hostItem{})
+	totalRepos, totalDirty := 0, 0
+	for _, hid := range ids[1:] {
+		t, dr := m.hostRepoCounts(hid)
+		totalRepos += t
+		totalDirty += dr
+		items = append(items, hostItem{id: hid, total: t, dirty: dr})
+	}
+	items[0].total, items[0].dirty = totalRepos, totalDirty
+
+	lines := choiceRows(items, d.index, w, m.styles, func(rs Styles, item hostItem) string {
+		sp := rs.RowSpace.Render(" ")
+		check := rs.RowSpace.Render(" ")
+		if m.hostScope == item.id {
+			check = rs.HealthOK.Render("✓")
+		}
+		if item.id == "" {
+			left := check + sp + rs.Brand.Render("◆") + sp + rs.RepoName.Render("All Hosts") + sp + rs.Muted.Render(fmt.Sprintf("(%d hosts)", hostCount))
+			right := renderRepoDirtyCount(rs, item.total, item.dirty, true)
+			return alignStyled(left, right, w-2, rs.RowSpace)
+		}
+		status := groveapp.HostOffline
+		if item.id == groveapp.LocalHostID {
+			status = groveapp.HostOnline
+		}
+		if snap, ok := m.hostSnapshot(item.id); ok {
+			status = snap.Status
+		}
+		dot := hostStatusDot(rs, status)
+		name := rs.RepoName.Render(terminalText(m.hostDisplayName(item.id)))
+		kind := rs.Muted.Render(fmt.Sprintf("%-5s", m.hostKindTag(item.id)))
+		counts := renderRepoDirtyCount(rs, item.total, item.dirty, false)
+		if pad := 5 - cellWidth(counts); pad > 0 {
+			counts = rs.RowSpace.Render(spaces(pad)) + counts
+		}
+		return alignStyled(check+sp+dot+sp+name, kind+sp+counts, w-2, rs.RowSpace)
+	})
+
+	ctx := fmt.Sprintf("%d/%d · %dh", d.index+1, len(ids), hostCount)
+	return "Host Scope", ctx, lines, d.index, "j/k move · Enter select · 0 all · Esc/q close"
+}
+
 func (m *app) renderHostRow(row repoRow, selected bool, width int) string {
 	rs, marker := rowStyle(m.styles, selected, m.focus == paneWorkspaces)
 	sp := rs.RowSpace.Render(" ")
@@ -1995,21 +2153,11 @@ func (m *app) renderHostRow(row repoRow, selected bool, width int) string {
 		fold = GlyphFoldClosed
 	}
 
-	var statusDot string
 	status := groveapp.HostOnline
 	if ok {
 		status = snap.Status
 	}
-	switch status {
-	case groveapp.HostOnline:
-		statusDot = rs.HealthOK.Render("●")
-	case groveapp.HostConnecting, groveapp.HostBootstrapping, groveapp.HostReconnecting:
-		statusDot = rs.HealthWarn.Render("◌")
-	case groveapp.HostError:
-		statusDot = rs.HealthErr.Render("×")
-	default:
-		statusDot = rs.Muted.Render("○")
-	}
+	statusDot := hostStatusDot(rs, status)
 
 	name := rs.RepoName.Render(terminalText(m.hostDisplayName(hid)))
 	var rightParts []string
