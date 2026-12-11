@@ -119,10 +119,8 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 	oldSvc := m.svc
 	nextSvc, changes := groveapp.RebuildServices(oldSvc, old, m.cfg, m.bus)
 	m.svc = nextSvc
-	if m.hosts != nil {
-		m.hosts.Update(groveapp.LocalHostID, func(s *groveapp.HostSession) {
-			s.Services = nextSvc
-		})
+	if m.remoteMgr != nil {
+		m.remoteMgr.SetLocalServices(nextSvc, m.cfg)
 	}
 	oldSvc.CloseReplaced(nextSvc)
 	groupOrderChanged := old != nil && !slices.Equal(old.Groups.Order, next.Groups.Order)

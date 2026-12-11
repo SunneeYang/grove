@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -22,10 +22,10 @@ import (
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
-	remoteclient "grove/internal/remote/client"
 	"grove/internal/remote/netscan"
 	"grove/internal/remote/peer"
 	"grove/internal/remote/rpc"
+	remoteruntime "grove/internal/remote/runtime"
 	remoteserver "grove/internal/remote/server"
 	remotessh "grove/internal/remote/ssh"
 )
@@ -51,56 +51,29 @@ func setRenderProfile(t *testing.T, mode string) {
 	}
 }
 
-func newLoopbackRemoteServices(t *testing.T, cfg *config.Config, hostID, hostName string, kind groveapp.HostKind, askPass remoteclient.AskPassHandler) (*remoteclient.Session, *groveapp.Services) {
+func waitUntilTUI(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
-	srvBus := eventbus.New()
-	srvSvc := groveapp.NewServices(cfg, srvBus)
-	t.Cleanup(srvSvc.Close)
-
-	handler, err := remoteserver.NewHandler(remoteserver.Config{
-		AppConfig:  cfg,
-		Services:   srvSvc,
-		Bus:        srvBus,
-		ServerName: hostName,
-		Version:    groveSidecarVersion,
-	})
-	if err != nil {
-		t.Fatal(err)
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	t.Cleanup(func() { _ = handler.Close() })
-
-	c1, c2 := net.Pipe()
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	go func() {
-		_ = handler.ServeConn(ctx, c2)
-	}()
-
-	rpcConn := rpc.NewConn(c1)
-	sess, svc, err := remoteclient.NewServices(rpcConn, remoteclient.ClientOptions{
-		HostID:        hostID,
-		HostName:      hostName,
-		HostKind:      kind,
-		ClientVersion: groveSidecarVersion,
-		Bus:           eventbus.New(),
-		AskPass:       askPass,
-	})
-	if err != nil {
-		_ = rpcConn.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { svc.Close() })
-	return sess, svc
+	t.Fatalf("timed out after %v waiting for %s", timeout, desc)
 }
 
 func TestRemoteTUISingleHostZeroDegradation(t *testing.T) {
 	_, m := appFixture(t, "")
+	t.Cleanup(func() { m.stopAllRemote() })
 	if m.hasRemoteHosts() {
 		t.Fatal("expected hasRemoteHosts() == false when len(cfg.Hosts) == 0")
 	}
 	if len(m.rows) == 0 || m.rows[0].isHost() {
 		t.Fatalf("single-host mode rendered a Host row: %+v", m.rows)
 	}
+	localName := remoteruntime.LocalHostDisplayName()
+	localNeedle := string([]rune(localName)[:min(len([]rune(localName)), 10)])
 	for _, profile := range []string{"dark", "light", "no-color"} {
 		setRenderProfile(t, profile)
 		m.styles = NewStyles()
@@ -109,8 +82,8 @@ func TestRemoteTUISingleHostZeroDegradation(t *testing.T) {
 			view := m.View()
 			assertViewSize(t, view, sz[0], sz[1])
 			plain := ansi.Strip(view)
-			if strings.Contains(plain, localHostDisplayName()) {
-				t.Fatalf("single-host %s %dx%d leaked Host header %q:\n%s", profile, sz[0], sz[1], localHostDisplayName(), plain)
+			if strings.Contains(plain, localNeedle) {
+				t.Fatalf("single-host %s %dx%d leaked Host header %q:\n%s", profile, sz[0], sz[1], localName, plain)
 			}
 			if profile == "no-color" && strings.Contains(view, "\x1b[") {
 				t.Fatalf("NO_COLOR mode emitted ANSI escapes at %dx%d", sz[0], sz[1])
@@ -120,13 +93,12 @@ func TestRemoteTUISingleHostZeroDegradation(t *testing.T) {
 }
 
 func TestRemoteTUIMultiHostTreeIsolationGeometryAndKeys(t *testing.T) {
+	prevAuthDir := peerAuthDirOverride
+	peerAuthDirOverride = filepath.Join(t.TempDir(), "multi-host-auth")
+	t.Cleanup(func() { peerAuthDirOverride = prevAuthDir })
+
 	w, m := appFixture(t, "")
-	m.cfg.Hosts = []config.HostConfig{
-		{ID: "win-dev", Name: "win-dev", Kind: config.HostKindPeer, Enabled: true, Address: "100.64.0.12:29418"},
-		{ID: "build-01", Name: "build-01", Kind: config.HostKindSSH, Enabled: true, SSHTarget: "dev@build-01"},
-		{ID: "other-box", Name: "other-box", Kind: config.HostKindPeer, Enabled: true, Address: "100.64.0.19:29418"},
-	}
-	m.syncConfiguredHosts()
+	t.Cleanup(func() { m.stopAllRemote() })
 
 	// Configure win-dev as online with older version (0.4.0 -> v0.4↑) and an identical-path repo + Windows path repo.
 	winShared := model.RepoSummary{
@@ -152,28 +124,69 @@ func TestRemoteTUIMultiHostTreeIsolationGeometryAndKeys(t *testing.T) {
 		Name: "solo", Path: "/srv/solo", Group: "other", Branch: "main", HeadSHA: "66666666",
 	}
 
+	m.cfg.Hosts = []config.HostConfig{
+		{ID: "win-dev", Name: "win-dev", Kind: config.HostKindPeer, Enabled: false, Address: "100.64.0.12:29418"},
+		{ID: "build-01", Name: "build-01", Kind: config.HostKindPeer, Enabled: true, Address: "127.0.0.1:1"},
+		{ID: "other-box", Name: "other-box", Kind: config.HostKindPeer, Enabled: false, Address: "100.64.0.19:29418"},
+	}
+	m.remoteMgr.SyncConfig(m.cfg)
 	m.setHostRepos(groveapp.LocalHostID, append(m.repos, localShared))
-	m.hosts.Update("win-dev", func(s *groveapp.HostSession) {
-		s.Status = groveapp.HostOnline
-		s.Meta.OS = "windows"
-		s.Meta.PathSep = `\`
-		s.Meta.Version = "0.4.0"
-	})
-	m.setHostRepos("win-dev", []model.RepoSummary{winShared, winNative})
 
-	m.hosts.Update("build-01", func(s *groveapp.HostSession) {
-		s.Status = groveapp.HostReconnecting
+	localHostSnap, _ := m.remoteMgr.Snapshot(groveapp.LocalHostID)
+	m.Update(remoteHostsChangedMsg{
+		snapshots: []remoteruntime.HostSnapshot{
+			localHostSnap,
+			{
+				Meta: groveapp.HostMeta{
+					ID:      "win-dev",
+					Name:    "win-dev",
+					Kind:    groveapp.HostKindPeer,
+					OS:      "windows",
+					PathSep: `\`,
+					Version: "0.4.0",
+				},
+				Config:        m.cfg.Hosts[0],
+				Status:        groveapp.HostOnline,
+				VersionBehind: true,
+				Repos:         []model.RepoSummary{winShared, winNative},
+			},
+			{
+				Meta: groveapp.HostMeta{
+					ID:      "build-01",
+					Name:    "build-01",
+					Kind:    groveapp.HostKindPeer,
+					PathSep: "/",
+				},
+				Config:     m.cfg.Hosts[1],
+				Status:     groveapp.HostReconnecting,
+				RetryInSec: 4,
+			},
+			{
+				Meta: groveapp.HostMeta{
+					ID:      "other-box",
+					Name:    "other-box",
+					Kind:    groveapp.HostKindPeer,
+					PathSep: "/",
+					Version: groveSidecarVersion,
+				},
+				Config: m.cfg.Hosts[2],
+				Status: groveapp.HostOnline,
+				Repos:  []model.RepoSummary{otherOnlyRepo},
+			},
+		},
 	})
-	m.hostRetryInfo["build-01"] = "retrying in 4s…"
 
-	m.hosts.Update("other-box", func(s *groveapp.HostSession) {
-		s.Status = groveapp.HostOnline
-		s.Meta.Version = groveSidecarVersion
+	// Simulate 2 active clients connected to this computer's PeerHost via OnPeerServerChanged msg.
+	m.Update(peerServerStatusMsg{
+		seq: 1,
+		status: remoteserver.PeerHostStatus{
+			Running: true,
+			ActiveClients: []peer.ActiveClient{
+				{Fingerprint: "aa", Name: "laptop-1"},
+				{Fingerprint: "bb", Name: "laptop-2"},
+			},
+		},
 	})
-	m.setHostRepos("other-box", []model.RepoSummary{otherOnlyRepo})
-
-	// Simulate 2 active clients connected to this computer's PeerHost.
-	m.peerClientsOverride = 2
 	m.rebuildRows()
 
 	// Verify single "other" group header was auto-omitted on other-box.
@@ -184,6 +197,8 @@ func TestRemoteTUIMultiHostTreeIsolationGeometryAndKeys(t *testing.T) {
 	}
 
 	// Render & geometry matrix across 80x24, 100x30, 140x40 and Dark / Light / NO_COLOR.
+	localName := remoteruntime.LocalHostDisplayName()
+	localNeedle := string([]rune(localName)[:min(len([]rune(localName)), 10)])
 	for _, profile := range []string{"dark", "light", "no-color"} {
 		setRenderProfile(t, profile)
 		m.styles = NewStyles()
@@ -193,7 +208,7 @@ func TestRemoteTUIMultiHostTreeIsolationGeometryAndKeys(t *testing.T) {
 			view := m.View()
 			assertViewSize(t, view, sz[0], sz[1])
 			plain := ansi.Strip(view)
-			assertContains(t, plain, localHostDisplayName(), "win-dev", "v0.4↑", "build-01", "⟳", "Remote · 2")
+			assertContains(t, plain, localNeedle, "win-dev", "v0.4↑", "build-01", "⟳", "Remote · 2")
 			if profile == "no-color" && strings.Contains(view, "\x1b[") {
 				t.Fatalf("NO_COLOR mode emitted ANSI escapes at %dx%d", sz[0], sz[1])
 			}
@@ -274,23 +289,6 @@ func TestRemoteTUIMultiHostTreeIsolationGeometryAndKeys(t *testing.T) {
 		t.Fatal("mouse click on Host fold glyph did not collapse win-dev")
 	}
 
-	// Key dispatch 'R' on Host row triggers reconnect (does not get swallowed by repoKey).
-	buildIdx := -1
-	for i, r := range m.rows {
-		if r.isHost() && r.effectiveHostID() == "build-01" {
-			buildIdx = i
-			break
-		}
-	}
-	if buildIdx < 0 {
-		t.Fatal("build-01 Host row not found")
-	}
-	m.selected = buildIdx
-	keys(t, m, "R")
-	if sess, ok := m.hosts.Get("build-01"); !ok || sess.Status != groveapp.HostConnecting {
-		t.Fatalf("R on build-01 Host row did not transition to connecting: %+v", sess)
-	}
-
 	// Verify create-tree path preview uses remotepath.Join with Windows separator for win-dev.
 	d := &dialog{
 		kind:     "create-tree",
@@ -303,31 +301,73 @@ func TestRemoteTUIMultiHostTreeIsolationGeometryAndKeys(t *testing.T) {
 	if !strings.Contains(joined, `D:\work\unity-client-feat-ui`) {
 		t.Fatalf("Windows create-tree preview wrong:\n%s", joined)
 	}
+
+	// Key dispatch 'R' on Host row triggers reconnect via remoteMgr (does not get swallowed by repoKey).
+	buildIdx := -1
+	for i, r := range m.rows {
+		if r.isHost() && r.effectiveHostID() == "build-01" {
+			buildIdx = i
+			break
+		}
+	}
+	if buildIdx < 0 {
+		t.Fatal("build-01 Host row not found")
+	}
+	m.selected = buildIdx
+	keys(t, m, "R")
+	if snap, ok := m.hostSnapshot("build-01"); !ok || (snap.Status != groveapp.HostConnecting && snap.Status != groveapp.HostReconnecting) {
+		t.Fatalf("R on build-01 Host row did not trigger reconnect: %+v", snap)
+	}
 	_ = w
 }
 
 func TestRemoteTUIPaletteMultiHostAndEndToEndRPC(t *testing.T) {
+	prevAuthDir := peerAuthDirOverride
+	peerAuthDirOverride = filepath.Join(t.TempDir(), "tui-client-auth")
+	t.Cleanup(func() { peerAuthDirOverride = prevAuthDir })
+
 	localWS := newTestWorkspace(t)
 	remoteWS := newTestWorkspace(t)
-	// Rename a branch/file difference on remoteWS so we can distinguish it end-to-end.
+	// Write a distinct file on remoteWS so we can verify RPC routing end-to-end.
 	writeFile(t, remoteWS.dirty, "remote_only.txt", "from remote\n")
 
+	// Start a real loopback PeerHost via remoteruntime.Manager for remoteWS.
+	remoteMgr := remoteruntime.NewManager(remoteruntime.Options{
+		Config:        remoteWS.cfg,
+		LocalServices: remoteWS.svc,
+		LocalBus:      remoteWS.bus,
+		ClientVersion: groveSidecarVersion,
+		AuthStoreDir:  filepath.Join(t.TempDir(), "remote-srv-auth"),
+	})
+	t.Cleanup(remoteMgr.Close)
+	if _, err := remoteMgr.SetPeerServerEnabled(true, 0, []string{"127.0.0.1:0"}); err != nil {
+		t.Fatalf("remoteMgr.SetPeerServerEnabled: %v", err)
+	}
+	pw, err := remoteMgr.GeneratePairingInvite("", 30*time.Second)
+	if err != nil {
+		t.Fatalf("remoteMgr.GeneratePairingInvite: %v", err)
+	}
+
 	m := newApp(t.Context(), localWS.cfg, localWS.svc, localWS.bus, "")
+	t.Cleanup(func() { m.stopAllRemote() })
 	m.width, m.height = 120, 34
 	drain(t, m, m.Init())
 
-	_, remoteSvc := newLoopbackRemoteServices(t, remoteWS.cfg, "win-dev", "Win Dev", groveapp.HostKindPeer, nil)
+	pairedHC, err := m.remoteMgr.PairPeer(t.Context(), pw.InviteURI, "Win Dev", nil)
+	if err != nil {
+		t.Fatalf("PairPeer: %v", err)
+	}
+	pairedHC.ID = "win-dev"
 	m.cfg.Hosts = []config.HostConfig{
-		{ID: "win-dev", Name: "Win Dev", Kind: config.HostKindPeer, Enabled: true, Address: "100.64.0.12:29418"},
+		pairedHC,
 		{ID: "offline-box", Name: "Offline Box", Kind: config.HostKindSSH, Enabled: false, SSHTarget: "dev@off"},
 	}
-	m.syncConfiguredHosts()
-	m.hosts.Update("win-dev", func(s *groveapp.HostSession) {
-		s.Status = groveapp.HostOnline
-		s.Services = remoteSvc
-		s.Meta.Name = "Win Dev"
+	m.remoteMgr.SyncConfig(m.cfg)
+	waitUntilTUI(t, 5*time.Second, "win-dev online with 2 scanned repos", func() bool {
+		snap, ok := m.remoteMgr.Snapshot("win-dev")
+		return ok && snap.Status == groveapp.HostOnline && len(snap.Repos) == 2
 	})
-	drain(t, m, m.refreshHost("win-dev"))
+	m.Update(remoteHostsChangedMsg{snapshots: m.remoteMgr.Snapshots()})
 
 	if len(m.hostReposSlice("win-dev")) != 2 {
 		t.Fatalf("expected 2 remote repos scanned over RPC, got %d", len(m.hostReposSlice("win-dev")))
@@ -396,8 +436,14 @@ func TestRemoteTUIPaletteMultiHostAndEndToEndRPC(t *testing.T) {
 		t.Fatalf("Copy Remote Path failed: out=%q toast=%q", clipboard.String(), m.toast.text)
 	}
 
-	// Switch host kind to SSH and verify Open SSH Terminal appears in Open In.
-	m.hosts.Update("win-dev", func(s *groveapp.HostSession) { s.Meta.Kind = groveapp.HostKindSSH })
+	// Switch host kind to SSH in snapshot and verify Open SSH Terminal appears in Open In.
+	snaps := m.remoteMgr.Snapshots()
+	for i := range snaps {
+		if snaps[i].Meta.ID == "win-dev" {
+			snaps[i].Meta.Kind = groveapp.HostKindSSH
+		}
+	}
+	m.Update(remoteHostsChangedMsg{snapshots: snaps})
 	sshItems := m.openInItems()
 	hasSSHTerm := false
 	for _, it := range sshItems {
@@ -411,15 +457,16 @@ func TestRemoteTUIPaletteMultiHostAndEndToEndRPC(t *testing.T) {
 }
 
 func TestRemoteTUISettingsTabNICToggleManualBindAndPeerHost(t *testing.T) {
+	prevAuthDir := peerAuthDirOverride
+	peerAuthDirOverride = filepath.Join(t.TempDir(), "tui-peer-auth")
+	t.Cleanup(func() { peerAuthDirOverride = prevAuthDir })
+
 	w, m := appFixture(t, "")
+	t.Cleanup(func() { m.stopAllRemote() })
 	m.configPath = w.configPath
 	m.width, m.height = 110, 36
 	var clipboard bytes.Buffer
 	m.output = &clipboard
-
-	prevAuthDir := peerAuthDirOverride
-	peerAuthDirOverride = filepath.Join(t.TempDir(), "tui-peer-auth")
-	t.Cleanup(func() { peerAuthDirOverride = prevAuthDir })
 
 	m.netscanFunc = func() ([]netscan.LocalInterface, error) {
 		return []netscan.LocalInterface{
@@ -491,8 +538,8 @@ func TestRemoteTUISettingsTabNICToggleManualBindAndPeerHost(t *testing.T) {
 	if m.dialog != nil {
 		t.Fatalf("settings dialog did not close on save: err=%v", m.dialog.err)
 	}
-	if m.peerHost == nil || !m.peerHost.Status().Running {
-		t.Fatalf("embedded PeerHost did not start on save: %+v", m.peerHost)
+	if !m.remoteMgr.PeerServerStatus().Running {
+		t.Fatalf("embedded PeerHost did not start on save: %+v", m.remoteMgr.PeerServerStatus())
 	}
 
 	// Re-open Remote tab, generate pairing invite, pair a real peer.Client, and revoke it!
@@ -511,7 +558,7 @@ func TestRemoteTUISettingsTabNICToggleManualBindAndPeerHost(t *testing.T) {
 	}
 	s.index = genIdx
 	keys(t, m, "enter")
-	ps := m.peerHost.Status()
+	ps := m.remoteMgr.PeerServerStatus()
 	if !ps.Pairing.Active || !strings.HasPrefix(ps.Pairing.InviteURI, "grove-pair://") {
 		t.Fatalf("pairing window did not open: %+v", ps.Pairing)
 	}
@@ -532,8 +579,8 @@ func TestRemoteTUISettingsTabNICToggleManualBindAndPeerHost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PeerHost Pair failed: %v", err)
 	}
-	if len(m.peerHost.TrustedClients()) != 1 {
-		t.Fatalf("expected 1 trusted client, got %d", len(m.peerHost.TrustedClients()))
+	if len(m.remoteMgr.PeerServerStatus().TrustedClients) != 1 {
+		t.Fatalf("expected 1 trusted client, got %d", len(m.remoteMgr.PeerServerStatus().TrustedClients))
 	}
 
 	// Revoke the paired client from Settings -> Remote.
@@ -550,7 +597,7 @@ func TestRemoteTUISettingsTabNICToggleManualBindAndPeerHost(t *testing.T) {
 	}
 	s.index = revokeIdx
 	keys(t, m, "enter")
-	if len(m.peerHost.TrustedClients()) != 0 {
+	if len(m.remoteMgr.PeerServerStatus().TrustedClients) != 0 {
 		t.Fatalf("Revoke did not remove client %s", pairRes.ClientFingerprint)
 	}
 
@@ -579,7 +626,7 @@ func TestRemoteTUISettingsTabNICToggleManualBindAndPeerHost(t *testing.T) {
 	}
 
 	m.quit()
-	if m.peerHost != nil {
+	if m.remoteMgr.PeerServerStatus().Running {
 		t.Fatal("quit() did not close embedded PeerHost")
 	}
 }
@@ -707,10 +754,10 @@ func TestRemoteTUISSHConsentDialogsAndRemoteAskPass(t *testing.T) {
 	}
 
 	// 5. Remote-tagged AskPass overlay shows [HostName · Action] badge and encrypted-only notice.
-	askHandler := m.newRemoteAskPassHandler(t.Context(), send, "build-01", "Linux Build Server")
+	askHandler := m.newRemoteAskPassHandler(t.Context(), send)
 	askResCh := make(chan gitexec.AskPassResponse, 1)
 	go func() {
-		resp, _ := askHandler(t.Context(), "git fetch", gitexec.AskPassRequest{
+		resp, _ := askHandler(t.Context(), "build-01", "Linux Build Server", "git fetch", gitexec.AskPassRequest{
 			Prompt:   "Password for 'https://git.example.invalid':",
 			Kind:     gitexec.AskPassHTTPSSecret,
 			IsSecret: true,

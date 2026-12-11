@@ -5,11 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,33 +21,15 @@ import (
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
-	remoteclient "grove/internal/remote/client"
 	"grove/internal/remote/netscan"
 	"grove/internal/remote/peer"
-	"grove/internal/remote/rpc"
+	remoteruntime "grove/internal/remote/runtime"
 	remoteserver "grove/internal/remote/server"
 	remotessh "grove/internal/remote/ssh"
 )
 
-func localHostDisplayName() string {
-	switch runtime.GOOS {
-	case "darwin":
-		return "This Mac"
-	case "windows":
-		return "This PC"
-	default:
-		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
-			return strings.TrimSpace(h)
-		}
-		return "This Computer"
-	}
-}
-
 func hostIDOrLocal(hostID string) string {
-	if hostID == "" {
-		return groveapp.LocalHostID
-	}
-	return hostID
+	return remoteruntime.FormatHostIDOrLocal(hostID)
 }
 
 // repoStateKey namespaces cache/UI state keys per host while keeping local paths
@@ -76,165 +55,164 @@ func isRemoteAbsPath(p string) bool {
 	return strings.HasPrefix(p, "/") || remotepath.IsWindowsPath(p)
 }
 
-func (m *app) initHosts() {
-	m.hosts = groveapp.NewHostManager()
-	m.hostFolded = make(map[string]bool)
-	m.hostCancels = make(map[string]context.CancelFunc)
-	m.hostSessions = make(map[string]*remoteclient.Session)
-	m.hostBuses = make(map[string]*eventbus.Bus)
-	m.hostRetryInfo = make(map[string]string)
-	m.remoteRepos = make(map[string][]model.RepoSummary)
-	m.sshConsentDone = make(chan struct{})
+// ── Manager Initialization & Callbacks ────────────────────────────────────────
 
-	m.hosts.Register(&groveapp.HostSession{
-		Meta: groveapp.HostMeta{
-			ID:              groveapp.LocalHostID,
-			Name:            localHostDisplayName(),
-			Kind:            groveapp.HostKindLocal,
-			OS:              runtime.GOOS,
-			Arch:            runtime.GOARCH,
-			PathSep:         string(filepath.Separator),
-			Version:         groveSidecarVersion,
-			ProtocolVersion: rpc.ProtocolVersion,
-		},
-		Status:   groveapp.HostOnline,
-		Services: m.svc,
-	})
-	m.syncConfiguredHosts()
-}
-
-func (m *app) syncConfiguredHosts() {
-	if m.hosts == nil || m.cfg == nil {
+func (m *app) setSendMsg(fn func(tea.Msg)) {
+	if fn == nil {
+		m.sendMsg.Store(nil)
 		return
 	}
-	want := make(map[string]config.HostConfig, len(m.cfg.Hosts))
-	for _, hc := range m.cfg.Hosts {
-		want[hc.ID] = hc
-		existing, ok := m.hosts.Get(hc.ID)
-		kind := groveapp.HostKind(strings.ToLower(strings.TrimSpace(hc.Kind)))
-		addr := hc.Address
-		if kind == groveapp.HostKindSSH {
-			addr = hc.SSHTarget
-		}
-		if !ok {
-			st := groveapp.HostOffline
-			if hc.Enabled {
-				st = groveapp.HostConnecting
-			}
-			m.hosts.Register(&groveapp.HostSession{
-				Meta: groveapp.HostMeta{
-					ID:      hc.ID,
-					Name:    defaultText(hc.Name, hc.ID),
-					Kind:    kind,
-					PathSep: "/",
-					Address: addr,
-				},
-				Status: st,
-			})
-		} else {
-			m.hosts.Update(hc.ID, func(s *groveapp.HostSession) {
-				s.Meta.Name = defaultText(hc.Name, hc.ID)
-				s.Meta.Kind = kind
-				s.Meta.Address = addr
-				if !hc.Enabled {
-					s.Status = groveapp.HostOffline
-					s.LastError = ""
-				} else if existing.Status == groveapp.HostOffline {
-					s.Status = groveapp.HostConnecting
-				}
-			})
-		}
+	m.sendMsg.Store(&fn)
+}
+
+func (m *app) hasSendMsg() bool {
+	fn := m.sendMsg.Load()
+	return fn != nil && *fn != nil
+}
+
+// postMsg delivers asynchronous runtime events to Bubble Tea without blocking
+// callers that may be executing synchronously inside Update().
+func (m *app) postMsg(msg tea.Msg) {
+	if fn := m.sendMsg.Load(); fn != nil && *fn != nil {
+		send := *fn
+		go send(msg)
 	}
-	for _, id := range m.hosts.IDs() {
-		if id == groveapp.LocalHostID {
-			continue
-		}
-		if _, ok := want[id]; !ok {
-			m.disconnectRemoteHost(id)
-			m.hosts.Remove(id)
-			delete(m.remoteRepos, id)
-			delete(m.hostFolded, id)
-			delete(m.hostRetryInfo, id)
-			m.invalidateHostCache(id)
-		}
+}
+
+func (m *app) initHosts() {
+	m.hostFolded = make(map[string]bool)
+	m.localOps = make(map[string]model.RepoOperationKind)
+	m.sshConsentDone = make(chan struct{})
+	m.remoteMgr = remoteruntime.NewManager(remoteruntime.Options{
+		Config:        m.cfg,
+		LocalServices: m.svc,
+		LocalBus:      m.bus,
+		ClientVersion: groveSidecarVersion,
+		AuthStoreDir:  peerAuthDirOverride,
+		Callbacks: remoteruntime.Callbacks{
+			OnHostsChanged: func(snapshots []remoteruntime.HostSnapshot) {
+				seq := m.hostEventSeq.Add(1)
+				m.postMsg(remoteHostsChangedMsg{seq: seq, snapshots: snapshots})
+			},
+			OnRepoChanged: func(hostID, repoPath string) {
+				m.postMsg(watcherRepoMsg{hostID: hostID, path: repoPath})
+			},
+			OnPeerServerChanged: func(status remoteserver.PeerHostStatus) {
+				seq := m.peerEventSeq.Add(1)
+				m.postMsg(peerServerStatusMsg{seq: seq, status: status})
+			},
+			OnPersistAutoStart: func(hostID string) {
+				m.postMsg(persistAutoStartMsg{hostID: hostID})
+			},
+			AskPass: m.remoteAskPassFunc(),
+			SSHConsent: &tuiSSHConsentPrompter{
+				appCtx: m.ctx,
+				done:   m.sshConsentDone,
+				send:   m.postMsg,
+				ready:  m.hasSendMsg,
+			},
+		},
+	})
+	m.hostSnapshots = m.remoteMgr.Snapshots()
+}
+
+// ── Host Queries & Routing (delegated to remoteMgr) ───────────────────────────
+
+func (m *app) allHostSnapshots() []remoteruntime.HostSnapshot {
+	if len(m.hostSnapshots) > 0 {
+		return m.hostSnapshots
 	}
+	if m.remoteMgr != nil {
+		return m.remoteMgr.Snapshots()
+	}
+	return nil
+}
+
+func (m *app) hostSnapshot(hostID string) (remoteruntime.HostSnapshot, bool) {
+	hid := hostIDOrLocal(hostID)
+	if i := slices.IndexFunc(m.hostSnapshots, func(s remoteruntime.HostSnapshot) bool { return s.Meta.ID == hid }); i >= 0 {
+		return m.hostSnapshots[i], true
+	}
+	if m.remoteMgr != nil {
+		return m.remoteMgr.Snapshot(hid)
+	}
+	return remoteruntime.HostSnapshot{}, false
 }
 
 func (m *app) hasRemoteHosts() bool {
-	return m.hosts != nil && m.hosts.HasRemoteHosts()
+	return (m.remoteMgr != nil && m.remoteMgr.HasRemoteHosts()) ||
+		slices.ContainsFunc(m.hostSnapshots, func(s remoteruntime.HostSnapshot) bool {
+			return !s.IsLocal && s.Meta.ID != groveapp.LocalHostID
+		})
 }
 
 func (m *app) isRemoteHost(hostID string) bool {
-	hid := hostIDOrLocal(hostID)
-	return hid != groveapp.LocalHostID
+	if m.remoteMgr != nil {
+		return m.remoteMgr.IsRemoteHost(hostID)
+	}
+	return hostIDOrLocal(hostID) != groveapp.LocalHostID
 }
 
-func (m *app) activeHostID() string {
-	return hostIDOrLocal(m.active.hostID)
+func (m *app) activeHostID() string                { return hostIDOrLocal(m.active.hostID) }
+func (m *app) activeServices() *groveapp.Services  { return m.servicesForHost(m.activeHostID()) }
+func (m *app) hostDisplayName(hostID string) string {
+	meta := m.hostMeta(hostID)
+	return defaultText(meta.Name, meta.ID)
 }
 
 func (m *app) servicesForHost(hostID string) *groveapp.Services {
 	hid := hostIDOrLocal(hostID)
-	if hid == groveapp.LocalHostID {
+	if hid == groveapp.LocalHostID && m.svc != nil {
 		return m.svc
 	}
-	if m.hosts == nil {
-		return nil
+	if m.remoteMgr != nil {
+		return m.remoteMgr.ServicesForHost(hid)
 	}
-	return m.hosts.Services(hid)
-}
-
-func (m *app) activeServices() *groveapp.Services {
-	return m.servicesForHost(m.activeHostID())
+	return nil
 }
 
 func (m *app) busForHost(hostID string) *eventbus.Bus {
 	hid := hostIDOrLocal(hostID)
-	if hid == groveapp.LocalHostID {
+	if hid == groveapp.LocalHostID && m.bus != nil {
 		return m.bus
 	}
-	if b := m.hostBuses[hid]; b != nil {
-		return b
+	if m.remoteMgr != nil {
+		return m.remoteMgr.BusForHost(hid)
 	}
 	return m.bus
 }
 
 func (m *app) hostMeta(hostID string) groveapp.HostMeta {
 	hid := hostIDOrLocal(hostID)
-	if m.hosts != nil {
-		if sess, ok := m.hosts.Get(hid); ok {
-			return sess.Meta
-		}
+	if snap, ok := m.hostSnapshot(hid); ok {
+		return snap.Meta
 	}
-	return groveapp.HostMeta{
-		ID:      groveapp.LocalHostID,
-		Name:    localHostDisplayName(),
-		Kind:    groveapp.HostKindLocal,
-		OS:      runtime.GOOS,
-		Arch:    runtime.GOARCH,
-		PathSep: string(filepath.Separator),
+	if m.remoteMgr != nil {
+		return m.remoteMgr.HostMeta(hid)
 	}
+	return groveapp.HostMeta{ID: groveapp.LocalHostID, Name: remoteruntime.LocalHostDisplayName(), Kind: groveapp.HostKindLocal, PathSep: "/"}
 }
 
 func (m *app) hostPathSep(hostID string) string {
-	if sep := m.hostMeta(hostID).PathSep; sep != "" {
-		return sep
+	hid := hostIDOrLocal(hostID)
+	if snap, ok := m.hostSnapshot(hid); ok && snap.Meta.PathSep != "" {
+		return snap.Meta.PathSep
+	}
+	if m.remoteMgr != nil {
+		return m.remoteMgr.HostPathSep(hid)
 	}
 	return "/"
 }
 
-func (m *app) hostDisplayName(hostID string) string {
-	meta := m.hostMeta(hostID)
-	return defaultText(meta.Name, meta.ID)
-}
-
 func (m *app) hostConfigByID(hostID string) (config.HostConfig, bool) {
-	if m.cfg == nil {
-		return config.HostConfig{}, false
-	}
-	for _, hc := range m.cfg.Hosts {
-		if hc.ID == hostID {
+	if m.remoteMgr != nil {
+		if hc, ok := m.remoteMgr.HostConfig(hostID); ok {
 			return hc, true
+		}
+	}
+	if m.cfg != nil {
+		if i := slices.IndexFunc(m.cfg.Hosts, func(h config.HostConfig) bool { return h.ID == hostID }); i >= 0 {
+			return m.cfg.Hosts[i], true
 		}
 	}
 	return config.HostConfig{}, false
@@ -245,19 +223,63 @@ func (m *app) hostReposSlice(hostID string) []model.RepoSummary {
 	if hid == groveapp.LocalHostID {
 		return m.repos
 	}
-	return m.remoteRepos[hid]
+	for i := range m.hostSnapshots {
+		if m.hostSnapshots[i].Meta.ID == hid {
+			return m.hostSnapshots[i].Repos
+		}
+	}
+	return nil
 }
 
 func (m *app) setHostRepos(hostID string, repos []model.RepoSummary) {
 	hid := hostIDOrLocal(hostID)
 	if hid == groveapp.LocalHostID {
 		m.repos = repos
+		if m.remoteMgr != nil {
+			m.remoteMgr.SetLocalRepos(repos)
+		}
+	}
+	for i := range m.hostSnapshots {
+		if m.hostSnapshots[i].Meta.ID == hid {
+			m.hostSnapshots[i].Repos = repos
+			break
+		}
+	}
+}
+
+func (m *app) syncLocalHealth() {
+	if m.remoteMgr == nil {
+		return
+	}
+	localHealth := make(map[string]model.HealthStatus)
+	for k, v := range m.health {
+		if !strings.ContainsRune(k, '\x00') {
+			localHealth[k] = v
+		}
+	}
+	m.remoteMgr.SetLocalHealth(localHealth)
+}
+
+func (m *app) syncLocalOperation(repoPath string, op model.RepoOperationState) {
+	if m.remoteMgr == nil || repoPath == "" {
+		return
+	}
+	if m.localOps == nil {
+		m.localOps = make(map[string]model.RepoOperationKind)
+	}
+	prev, had := m.localOps[repoPath]
+	if op.InProgress {
+		if had && prev == op.Kind {
+			return
+		}
+		m.localOps[repoPath] = op.Kind
 	} else {
-		m.remoteRepos[hid] = repos
+		if !had {
+			return
+		}
+		delete(m.localOps, repoPath)
 	}
-	if m.hosts != nil {
-		m.hosts.SetRepos(hid, repos)
-	}
+	m.remoteMgr.SetLocalOperations(m.localOps)
 }
 
 func (m *app) invalidateHostCache(hostID string) {
@@ -279,6 +301,7 @@ func (m *app) clearHostHealth(hostID string) {
 				delete(m.health, k)
 			}
 		}
+		m.syncLocalHealth()
 		return
 	}
 	prefix := hid + "\x00"
@@ -289,18 +312,34 @@ func (m *app) clearHostHealth(hostID string) {
 	}
 }
 
-// ── Background remote connectors & PeerHost lifecycle ─────────────────────────
+func (m *app) pruneRemovedHostUIState() {
+	active := make(map[string]bool, len(m.hostSnapshots))
+	for _, snap := range m.hostSnapshots {
+		active[snap.Meta.ID] = true
+	}
+	for id := range m.hostFolded {
+		if id != groveapp.LocalHostID && !active[id] {
+			delete(m.hostFolded, id)
+			m.invalidateHostCache(id)
+			m.clearHostHealth(id)
+		}
+	}
+}
 
-type remoteHostStateMsg struct {
-	hostID            string
-	status            groveapp.HostStatus
-	meta              *groveapp.HostMeta
-	session           *remoteclient.Session
-	svc               *groveapp.Services
-	bus               *eventbus.Bus
-	err               error
-	retryIn           time.Duration
-	rememberAutoStart bool
+// ── Bubble Tea Messages & Runtime Lifecycle ───────────────────────────────────
+
+type remoteHostsChangedMsg struct {
+	seq       uint64
+	snapshots []remoteruntime.HostSnapshot
+}
+
+type peerServerStatusMsg struct {
+	seq    uint64
+	status remoteserver.PeerHostStatus
+}
+
+type persistAutoStartMsg struct {
+	hostID string
 }
 
 type remoteScanMsg struct {
@@ -310,295 +349,116 @@ type remoteScanMsg struct {
 }
 
 type remoteNetscanMsg struct {
-	ifaces []netscan.LocalInterface
-	err    error
+	ifaces     []netscan.LocalInterface
+	err        error
+	peerStatus *remoteserver.PeerHostStatus
 }
 
 type peerActionMsg struct {
-	notice    string
-	status    string
-	err       error
-	inviteURI string
-	expiresAt time.Time
-	paired    *peer.PairResult
-	hostName  string
-	origin    *dialog
+	notice     string
+	status     string
+	err        error
+	inviteURI  string
+	expiresAt  time.Time
+	pairedHost *config.HostConfig
+	peerStatus *remoteserver.PeerHostStatus
+	origin     *dialog
 }
 
 func (m *app) startRemoteRuntime() tea.Cmd {
-	var cmds []tea.Cmd
-	if m.cfg != nil && m.cfg.RemoteServer.Enabled {
-		cmds = append(cmds, m.syncPeerHostCmd(m.cfg.Clone()))
+	if m.remoteMgr == nil || m.cfg == nil {
+		return nil
 	}
-	if m.cfg != nil && m.sendMsg != nil {
-		for _, hc := range m.cfg.Hosts {
-			if hc.Enabled {
-				m.startRemoteHostConnector(hc)
-			}
-		}
+	hasEnabledHosts := slices.ContainsFunc(m.cfg.Hosts, func(h config.HostConfig) bool { return h.Enabled })
+	if !m.cfg.RemoteServer.Enabled && !hasEnabledHosts {
+		return nil
 	}
-	return tea.Batch(cmds...)
-}
-
-func (m *app) startRemoteHostConnector(hc config.HostConfig) {
-	if m.sendMsg == nil || hc.ID == "" || hc.ID == groveapp.LocalHostID {
-		return
-	}
-	m.disconnectRemoteHost(hc.ID)
-
-	hostCtx, cancel := context.WithCancel(m.ctx)
-	m.hostCancels[hc.ID] = cancel
-	m.hosts.SetStatus(hc.ID, groveapp.HostConnecting, "")
-	delete(m.hostRetryInfo, hc.ID)
-
-	send := m.sendMsg
-	kind := strings.ToLower(strings.TrimSpace(hc.Kind))
-	askPass := m.newRemoteAskPassHandler(hostCtx, send, hc.ID, defaultText(hc.Name, hc.ID))
-
-	switch kind {
-	case config.HostKindPeer:
-		go m.runPeerConnector(hostCtx, hc, askPass, send)
-	case config.HostKindSSH:
-		go m.runSSHConnector(hostCtx, hc, askPass, send)
-	default:
-		m.hosts.SetStatus(hc.ID, groveapp.HostError, "unsupported host kind: "+hc.Kind)
-	}
-}
-
-func (m *app) runPeerConnector(ctx context.Context, hc config.HostConfig, askPass remoteclient.AskPassHandler, send func(tea.Msg)) {
-	_ = remoteclient.ReconnectLoop(ctx, remoteclient.ReconnectConfig{
-		Connect: func(dialCtx context.Context) (*remoteclient.Session, *groveapp.Services, error) {
-			store, err := peer.OpenStore(peerAuthDirOverride)
-			if err != nil {
-				return nil, nil, err
-			}
-			pc, err := peer.NewClient(store)
-			if err != nil {
-				return nil, nil, err
-			}
-			tlsConn, err := pc.Dial(dialCtx, hc.Address, hc.CertFingerprint)
-			if err != nil {
-				return nil, nil, err
-			}
-			rpcConn := rpc.NewConn(tlsConn)
-			bus := eventbus.New()
-			sess, svc, err := remoteclient.NewServices(rpcConn, remoteclient.ClientOptions{
-				HostID:        hc.ID,
-				HostName:      defaultText(hc.Name, hc.ID),
-				HostKind:      groveapp.HostKindPeer,
-				Address:       hc.Address,
-				ClientVersion: groveSidecarVersion,
-				Bus:           bus,
-				AskPass:       askPass,
-				OnWatcherChange: func(repoPath string) {
-					send(watcherRepoMsg{hostID: hc.ID, path: repoPath})
-				},
-			})
-			if err != nil {
-				_ = rpcConn.Close()
-				return nil, nil, err
-			}
-			return sess, svc, nil
-		},
-		OnConnected: func(sess *remoteclient.Session, svc *groveapp.Services) {
-			meta := sess.Meta()
-			send(remoteHostStateMsg{
-				hostID:  hc.ID,
-				status:  groveapp.HostOnline,
-				meta:    &meta,
-				session: sess,
-				svc:     svc,
-				bus:     sess.Bus(),
-			})
-		},
-		OnDisconnected: func(err error, nextDelay time.Duration) {
-			send(remoteHostStateMsg{
-				hostID:  hc.ID,
-				status:  groveapp.HostReconnecting,
-				err:     err,
-				retryIn: nextDelay,
-			})
-		},
-	})
-}
-
-func (m *app) runSSHConnector(ctx context.Context, hc config.HostConfig, askPass remoteclient.AskPassHandler, send func(tea.Msg)) {
-	send(remoteHostStateMsg{
-		hostID: hc.ID,
-		status: groveapp.HostBootstrapping,
-	})
-	prompter := &tuiSSHConsentPrompter{
-		appCtx: ctx,
-		done:   m.sshConsentDone,
-		send:   send,
-	}
-	var boot *remotessh.Bootstrapper
-	if m.sshBootstrapperFactory != nil {
-		boot = m.sshBootstrapperFactory(hc, prompter)
-	} else {
-		boot = &remotessh.Bootstrapper{
-			ClientVersion:  groveSidecarVersion,
-			ClientProtocol: rpc.ProtocolVersion,
-			Prompter:       prompter,
-		}
-	}
-	res, err := boot.Connect(ctx, hc)
-	if err != nil {
-		if ctx.Err() != nil {
-			return
-		}
-		st := groveapp.HostError
-		if errors.Is(err, remotessh.ErrConsentDeclined) {
-			st = groveapp.HostOffline
-		}
-		send(remoteHostStateMsg{
-			hostID: hc.ID,
-			status: st,
-			err:    err,
-		})
-		return
-	}
-	rpcConn := rpc.NewConn(res.Pipe)
-	bus := eventbus.New()
-	sess, svc, err := remoteclient.NewServices(rpcConn, remoteclient.ClientOptions{
-		HostID:        hc.ID,
-		HostName:      defaultText(hc.Name, hc.ID),
-		HostKind:      groveapp.HostKindSSH,
-		Address:       hc.SSHTarget,
-		Roots:         hc.Roots,
-		ClientVersion: groveSidecarVersion,
-		Bus:           bus,
-		AskPass:       askPass,
-		OnWatcherChange: func(repoPath string) {
-			send(watcherRepoMsg{hostID: hc.ID, path: repoPath})
-		},
-	})
-	if err != nil {
-		_ = rpcConn.Close()
-		send(remoteHostStateMsg{
-			hostID: hc.ID,
-			status: groveapp.HostError,
-			err:    err,
-		})
-		return
-	}
-	meta := sess.Meta()
-	send(remoteHostStateMsg{
-		hostID:            hc.ID,
-		status:            groveapp.HostOnline,
-		meta:              &meta,
-		session:           sess,
-		svc:               svc,
-		bus:               bus,
-		rememberAutoStart: res.RememberAutoStart,
-	})
-	select {
-	case <-sess.Done():
-		if ctx.Err() != nil {
-			return
-		}
-		send(remoteHostStateMsg{
-			hostID: hc.ID,
-			status: groveapp.HostError,
-			err:    sess.Err(),
-		})
-	case <-ctx.Done():
-		_ = sess.Close()
-	}
-}
-
-func (m *app) disconnectRemoteHost(hostID string) {
-	if cancel, ok := m.hostCancels[hostID]; ok {
-		cancel()
-		delete(m.hostCancels, hostID)
-	}
-	if sess, ok := m.hostSessions[hostID]; ok {
-		if sess != nil {
-			_ = sess.Close()
-		}
-		delete(m.hostSessions, hostID)
-	}
-	delete(m.hostBuses, hostID)
-	if m.hosts != nil {
-		m.hosts.Update(hostID, func(s *groveapp.HostSession) {
-			s.Services = nil
-			s.Status = groveapp.HostOffline
-		})
+	mgr, ctx := m.remoteMgr, m.ctx
+	return func() tea.Msg {
+		mgr.Start(ctx)
+		return nil
 	}
 }
 
 func (m *app) stopAllRemote() {
 	m.closeSSHConsent()
-	for id := range m.hostCancels {
-		m.disconnectRemoteHost(id)
+	if m.remoteMgr != nil {
+		m.remoteMgr.Close()
 	}
-	if m.peerHost != nil {
-		_ = m.peerHost.Close()
-		m.peerHost = nil
-	}
+	m.peerStatus = remoteserver.PeerHostStatus{}
 }
 
-func (m *app) applyRemoteHostState(msg remoteHostStateMsg) tea.Cmd {
-	if m.hosts == nil {
+func (m *app) applyHostsSnapshot(msg remoteHostsChangedMsg) tea.Cmd {
+	if msg.seq > 0 && msg.seq < m.appliedHostSeq {
 		return nil
 	}
-	var cmds []tea.Cmd
-	if msg.status == groveapp.HostOnline {
-		delete(m.hostRetryInfo, msg.hostID)
-		if old := m.hostSessions[msg.hostID]; old != nil && old != msg.session {
-			_ = old.Close()
-		}
-		m.hostSessions[msg.hostID] = msg.session
-		if msg.bus != nil {
-			m.hostBuses[msg.hostID] = msg.bus
-		}
-		m.hosts.Update(msg.hostID, func(s *groveapp.HostSession) {
-			if msg.meta != nil {
-				s.Meta = *msg.meta
-			}
-			s.Status = groveapp.HostOnline
-			s.LastError = ""
-			s.Services = msg.svc
-		})
-		if msg.rememberAutoStart && m.cfg != nil {
-			next := m.cfg.Clone()
-			for i := range next.Hosts {
-				if next.Hosts[i].ID == msg.hostID && !next.Hosts[i].AllowAutoStart {
-					next.Hosts[i].AllowAutoStart = true
-					m.cfg = &next
-					if m.configPath != "" {
-						if m.configSaver == nil {
-							m.configSaver = groveapp.NewConfigSaver()
-						}
-						rev := m.configSaver.NextRevision()
-						m.configRev = rev
-						_ = m.configSaver.Save(rev, m.configPath, &next)
-					}
-					break
-				}
-			}
-		}
-		cmds = append(cmds, m.refreshHost(msg.hostID))
-	} else {
-		if msg.status == groveapp.HostReconnecting && msg.retryIn > 0 {
-			m.hostRetryInfo[msg.hostID] = fmt.Sprintf("retrying in %ds…", max(1, int(msg.retryIn.Round(time.Second).Seconds())))
-		} else {
-			delete(m.hostRetryInfo, msg.hostID)
-		}
-		errText := ""
-		if msg.err != nil {
-			errText = msg.err.Error()
-		}
-		m.hosts.Update(msg.hostID, func(s *groveapp.HostSession) {
-			s.Status = msg.status
-			s.LastError = errText
-			if msg.status != groveapp.HostOnline {
-				s.Services = nil
-			}
-		})
+	if msg.seq > 0 {
+		m.appliedHostSeq = msg.seq
 	}
+
+	prevRepos := make(map[string][]model.RepoSummary, len(m.hostSnapshots))
+	for _, snap := range m.hostSnapshots {
+		if !snap.IsLocal {
+			prevRepos[snap.Meta.ID] = snap.Repos
+		}
+	}
+
+	activeHost := m.activeHostID()
+	reloadActive := false
+	for _, snap := range msg.snapshots {
+		if snap.IsLocal {
+			continue
+		}
+		if !reflect.DeepEqual(prevRepos[snap.Meta.ID], snap.Repos) {
+			m.invalidateHostCache(snap.Meta.ID)
+			m.clearHostHealth(snap.Meta.ID)
+			if snap.Meta.ID == activeHost {
+				reloadActive = true
+			}
+		}
+	}
+
+	m.hostSnapshots = msg.snapshots
+	m.pruneRemovedHostUIState()
 	m.rebuildRows()
-	return tea.Batch(cmds...)
+	m.syncActive()
+
+	if reloadActive && m.active.target() != "" && m.servicesForHost(activeHost) != nil {
+		return m.loadRepo()
+	}
+	return nil
+}
+
+func (m *app) applyPeerServerStatus(msg peerServerStatusMsg) {
+	if msg.seq > 0 && msg.seq < m.appliedPeerSeq {
+		return
+	}
+	if msg.seq > 0 {
+		m.appliedPeerSeq = msg.seq
+	}
+	m.peerStatus = msg.status
+}
+
+func (m *app) persistAutoStart(hostID string) {
+	if m.cfg == nil {
+		return
+	}
+	next := m.cfg.Clone()
+	for i := range next.Hosts {
+		if next.Hosts[i].ID == hostID && !next.Hosts[i].AllowAutoStart {
+			next.Hosts[i].AllowAutoStart = true
+			m.cfg = &next
+			if m.configPath != "" {
+				if m.configSaver == nil {
+					m.configSaver = groveapp.NewConfigSaver()
+				}
+				rev := m.configSaver.NextRevision()
+				m.configRev = rev
+				_ = m.configSaver.Save(rev, m.configPath, &next)
+			}
+			return
+		}
+	}
 }
 
 func (m *app) applyRemoteScan(msg remoteScanMsg) tea.Cmd {
@@ -625,21 +485,42 @@ func (m *app) refreshHost(hostID string) tea.Cmd {
 		}
 		m.busy = "Scanning repositories…"
 		m.invalidateHostCache(groveapp.LocalHostID)
-		ctx, ws := m.ctx, m.svc.Workspace
+		ctx, mgr, ws := m.ctx, m.remoteMgr, m.svc.Workspace
 		return func() tea.Msg {
+			if mgr != nil {
+				repos, err := mgr.RefreshHost(ctx, groveapp.LocalHostID)
+				return scanMsg{repos, err}
+			}
 			repos, err := ws.ScanAll(ctx)
 			return scanMsg{repos, err}
 		}
 	}
-	svc := m.servicesForHost(hid)
-	if svc == nil || svc.Workspace == nil {
+	if m.remoteMgr == nil || m.servicesForHost(hid) == nil {
 		return m.reconnectHost(hid)
 	}
-	ctx, ws := m.ctx, svc.Workspace
+	ctx, mgr := m.ctx, m.remoteMgr
 	return func() tea.Msg {
-		repos, err := ws.ScanAll(ctx)
+		repos, err := mgr.RefreshHost(ctx, hid)
 		return remoteScanMsg{hostID: hid, repos: repos, err: err}
 	}
+}
+
+func (m *app) fetchHost(hostID string) tea.Cmd {
+	hid := hostIDOrLocal(hostID)
+	svc := m.servicesForHost(hid)
+	if m.remoteMgr == nil || svc == nil || svc.Workspace == nil {
+		m.setNotice("Host "+m.hostDisplayName(hid)+" is offline.", nil)
+		return nil
+	}
+	ctx, mgr := m.ctx, m.remoteMgr
+	stream, unsubscribe := m.busForHost(hid).Subscribe(16)
+	m.fetchStream = stream
+	m.busy = "Fetching " + m.hostDisplayName(hid) + "…"
+	return tea.Batch(listenFetch(stream), func() tea.Msg {
+		defer unsubscribe()
+		result, err := mgr.FetchHost(ctx, hid)
+		return fetchDoneMsg{hostID: hid, repos: svc.Workspace.GetCached(), result: result, err: err}
+	})
 }
 
 func (m *app) reconnectHost(hostID string) tea.Cmd {
@@ -656,36 +537,160 @@ func (m *app) reconnectHost(hostID string) tea.Cmd {
 		m.setNotice(defaultText(hc.Name, hc.ID)+" is disabled — enable it in Settings → Remote", nil)
 		return nil
 	}
-	if m.sendMsg == nil {
-		m.hosts.SetStatus(hid, groveapp.HostConnecting, "")
-		m.rebuildRows()
-		return nil
+	if m.remoteMgr != nil {
+		m.remoteMgr.ReconnectHost(hid)
+		m.hostSnapshots = m.remoteMgr.Snapshots()
 	}
-	m.startRemoteHostConnector(hc)
 	m.rebuildRows()
 	m.setNotice("Reconnecting to "+defaultText(hc.Name, hc.ID)+"…", nil)
 	return nil
 }
 
-func (m *app) hostStatusText(s *groveapp.HostSession) string {
-	if s == nil {
-		return ""
+func (m *app) disconnectHost(hostID string) tea.Cmd {
+	hid := hostIDOrLocal(hostID)
+	if !m.isRemoteHost(hid) || m.remoteMgr == nil {
+		return nil
 	}
-	switch s.Status {
+	m.remoteMgr.DisconnectHost(hid)
+	m.hostSnapshots = m.remoteMgr.Snapshots()
+	m.rebuildRows()
+	m.setNotice("Disconnected "+m.hostDisplayName(hid), nil)
+	return nil
+}
+
+func (m *app) upgradeHost(hostID string) tea.Cmd {
+	hid := hostIDOrLocal(hostID)
+	if m.remoteMgr == nil {
+		return nil
+	}
+	ctx, mgr, name := m.ctx, m.remoteMgr, m.hostDisplayName(hid)
+	return func() tea.Msg {
+		if err := mgr.UpgradeHost(ctx, hid); err != nil {
+			return peerActionMsg{err: err}
+		}
+		return peerActionMsg{notice: "Upgraded " + name, status: "Upgraded " + name}
+	}
+}
+
+func (m *app) probeSSHHost(hc config.HostConfig) tea.Cmd {
+	if m.remoteMgr == nil {
+		return nil
+	}
+	ctx, mgr := m.ctx, m.remoteMgr
+	return func() tea.Msg {
+		probe, plan, err := mgr.ProbeSSH(ctx, hc)
+		if err != nil {
+			return peerActionMsg{err: err}
+		}
+		summary := fmt.Sprintf("SSH OK (%s/%s)", defaultText(probe.OS, "linux"), defaultText(probe.Arch, "amd64"))
+		remoteVer := defaultText(probe.DaemonVersion, probe.DiskVersion)
+		if remoteVer != "" {
+			summary += " · remote v" + strings.TrimPrefix(remoteVer, "v")
+		} else if plan.NeedsUploadConsent {
+			summary += " · grove binary not installed"
+		}
+		return peerActionMsg{notice: summary, status: summary}
+	}
+}
+
+func (m *app) applyRemoteConfigChanges(old, next *config.Config) tea.Cmd {
+	if m.remoteMgr == nil || next == nil {
+		return nil
+	}
+	remoteSrvChanged := old == nil || !reflect.DeepEqual(old.RemoteServer, next.RemoteServer)
+	hostsChanged := old == nil || !reflect.DeepEqual(old.Hosts, next.Hosts)
+	rootsChanged := old == nil || !slices.Equal(old.Roots, next.Roots)
+
+	var cmds []tea.Cmd
+	if remoteSrvChanged {
+		if hostsChanged || rootsChanged {
+			hostsOnly := next.Clone()
+			if old != nil {
+				hostsOnly.RemoteServer = old.RemoteServer
+				hostsOnly.RemoteServer.ListenAddrs = slices.Clone(old.RemoteServer.ListenAddrs)
+			} else {
+				hostsOnly.RemoteServer = config.RemoteServerConfig{}
+			}
+			m.remoteMgr.SyncConfig(&hostsOnly)
+		}
+		prevEnabled := old != nil && old.RemoteServer.Enabled
+		rs := next.RemoteServer
+		addrs := slices.Clone(rs.ListenAddrs)
+		mgr := m.remoteMgr
+		cmds = append(cmds, func() tea.Msg {
+			var (
+				st  remoteserver.PeerHostStatus
+				err error
+			)
+			if rs.Enabled != prevEnabled {
+				st, err = mgr.SetPeerServerEnabled(rs.Enabled, rs.Port, addrs)
+			} else {
+				st, err = mgr.ReconfigurePeerServer(rs.Port, addrs)
+			}
+			if err != nil {
+				return peerActionMsg{err: err, peerStatus: &st}
+			}
+			if !rs.Enabled {
+				if prevEnabled {
+					return peerActionMsg{status: "Remote access server stopped", peerStatus: &st}
+				}
+				return peerActionMsg{peerStatus: &st}
+			}
+			active := 0
+			for _, bs := range st.BindStatuses {
+				if bs.Active {
+					active++
+				}
+			}
+			return peerActionMsg{
+				notice:     fmt.Sprintf("Peer server listening on %d address(es)", active),
+				status:     fmt.Sprintf("Listening on %d address(es)", active),
+				peerStatus: &st,
+			}
+		})
+	} else if hostsChanged || rootsChanged {
+		m.remoteMgr.SyncConfig(next)
+	}
+
+	if hostsChanged {
+		m.hostSnapshots = m.remoteMgr.Snapshots()
+		m.pruneRemovedHostUIState()
+		m.rebuildRows()
+		m.syncActive()
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *app) currentPeerStatus() remoteserver.PeerHostStatus {
+	if m.remoteMgr != nil && (m.peerStatus.Running || m.peerStatus.ServerFP != "") {
+		return m.remoteMgr.PeerServerStatus()
+	}
+	return m.peerStatus
+}
+
+func (m *app) peerActiveClientCount() int {
+	if len(m.peerStatus.ActiveClients) > 0 {
+		return len(m.peerStatus.ActiveClients)
+	}
+	return m.peerClientsOverride
+}
+
+func (m *app) hostStatusText(snap remoteruntime.HostSnapshot) string {
+	switch snap.Status {
 	case groveapp.HostConnecting:
 		return "Connecting…"
 	case groveapp.HostBootstrapping:
 		return "Probing Linux server…"
 	case groveapp.HostReconnecting:
-		if info := m.hostRetryInfo[s.Meta.ID]; info != "" {
-			return "Connection lost · " + info + "  [R] Retry"
+		if snap.RetryInSec > 0 {
+			return fmt.Sprintf("Connection lost · retrying in %ds…  [R] Retry", snap.RetryInSec)
 		}
 		return "Reconnecting…  [R] Retry"
 	case groveapp.HostOffline:
 		return "Offline · [R] Connect"
 	case groveapp.HostError:
-		if s.LastError != "" {
-			return terminalText(s.LastError) + "  [R] Retry"
+		if snap.LastError != "" {
+			return terminalText(snap.LastError) + "  [R] Retry"
 		}
 		return "Connection error · [R] Retry"
 	default:
@@ -693,112 +698,21 @@ func (m *app) hostStatusText(s *groveapp.HostSession) string {
 	}
 }
 
-func (m *app) peerActiveClientCount() int {
-	if m.peerHost != nil {
-		return len(m.peerHost.ActiveClients())
-	}
-	return m.peerClientsOverride
-}
-
-func (m *app) ensurePeerHost() (*remoteserver.PeerHost, error) {
-	if m.peerHost != nil {
-		return m.peerHost, nil
-	}
-	store, err := peer.OpenStore(peerAuthDirOverride)
-	if err != nil {
-		return nil, err
-	}
-	host, err := remoteserver.NewPeerHost(remoteserver.PeerHostConfig{
-		Config:     m.cfg,
-		Store:      store,
-		Services:   m.svc,
-		Bus:        m.bus,
-		ServerName: localHostDisplayName(),
-		Version:    groveSidecarVersion,
-	})
-	if err != nil {
-		return nil, err
-	}
-	m.peerHost = host
-	return host, nil
-}
-
-func (m *app) syncPeerHostCmd(cfg config.Config) tea.Cmd {
-	return func() tea.Msg {
-		if !cfg.RemoteServer.Enabled {
-			if m.peerHost != nil {
-				if err := m.peerHost.Stop(); err != nil {
-					return peerActionMsg{err: err}
-				}
-			}
-			return peerActionMsg{status: "Remote access server stopped"}
-		}
-		host, err := m.ensurePeerHost()
-		if err != nil {
-			return peerActionMsg{err: err}
-		}
-		_ = host.UpdateRoots(cfg.Roots)
-		addrs := cfg.RemoteServer.ListenAddrs
-		port := cfg.RemoteServer.Port
-		if port <= 0 {
-			port = config.DefaultRemoteServerPort
-		}
-		if len(addrs) == 0 {
-			return peerActionMsg{err: errors.New("select at least one listen address in Settings → Remote")}
-		}
-		statuses, err := host.Reconfigure(addrs, port)
-		if err != nil {
-			return peerActionMsg{err: err}
-		}
-		active := 0
-		for _, st := range statuses {
-			if st.Active {
-				active++
-			}
-		}
-		return peerActionMsg{
-			notice: fmt.Sprintf("Peer server listening on %d address(es)", active),
-			status: fmt.Sprintf("Listening on %d address(es)", active),
-		}
-	}
-}
-
-func (m *app) applyRemoteConfigChanges(old, next *config.Config) tea.Cmd {
-	var cmds []tea.Cmd
-	if old == nil || !reflect.DeepEqual(old.RemoteServer, next.RemoteServer) || !slices.Equal(old.Roots, next.Roots) {
-		if next.RemoteServer.Enabled || (old != nil && old.RemoteServer.Enabled) {
-			cmds = append(cmds, m.syncPeerHostCmd(next.Clone()))
-		}
-	}
-	if old == nil || !reflect.DeepEqual(old.Hosts, next.Hosts) {
-		m.syncConfiguredHosts()
-		if m.sendMsg != nil {
-			oldByID := make(map[string]config.HostConfig)
-			if old != nil {
-				for _, h := range old.Hosts {
-					oldByID[h.ID] = h
-				}
-			}
-			for _, h := range next.Hosts {
-				prev, existed := oldByID[h.ID]
-				if !h.Enabled {
-					m.disconnectRemoteHost(h.ID)
-				} else if !existed || !reflect.DeepEqual(prev, h) {
-					m.startRemoteHostConnector(h)
-				}
-			}
-		}
-		m.rebuildRows()
-		m.syncActive()
-	}
-	return tea.Batch(cmds...)
-}
-
 // ── Remote AskPass bridge ─────────────────────────────────────────────────────
 
-func (m *app) newRemoteAskPassHandler(hostCtx context.Context, send func(tea.Msg), hostID, hostName string) remoteclient.AskPassHandler {
+func (m *app) remoteAskPassFunc() remoteruntime.AskPassFunc {
+	handler := m.newRemoteAskPassHandler(m.ctx, m.postMsg)
+	return func(reqCtx context.Context, hostID, hostName, hostAction string, req gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
+		if !m.hasSendMsg() {
+			return gitexec.AskPassResponse{Cancelled: true}, nil
+		}
+		return handler(reqCtx, hostID, hostName, hostAction, req)
+	}
+}
+
+func (m *app) newRemoteAskPassHandler(hostCtx context.Context, send func(tea.Msg)) remoteruntime.AskPassFunc {
 	done := m.askPassDone
-	return func(reqCtx context.Context, hostAction string, req gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
+	return func(reqCtx context.Context, hostID, hostName, hostAction string, req gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
 		if send == nil {
 			return gitexec.AskPassResponse{Cancelled: true}, nil
 		}
@@ -812,14 +726,7 @@ func (m *app) newRemoteAskPassHandler(hostCtx context.Context, send func(tea.Msg
 		default:
 		}
 		reply := make(chan gitexec.AskPassResponse, 1)
-		send(askPassPromptMsg{
-			ctx:      reqCtx,
-			req:      req,
-			reply:    reply,
-			hostID:   hostID,
-			hostName: hostName,
-			action:   hostAction,
-		})
+		send(askPassPromptMsg{ctx: reqCtx, req: req, reply: reply, hostID: hostID, hostName: hostName, action: hostAction})
 		select {
 		case resp := <-reply:
 			return resp, nil
@@ -874,12 +781,23 @@ func (m *app) loadRemoteSettings() tea.Cmd {
 	}
 	m.remoteSettings.loading = true
 	scanFn := m.netscanFunc
-	if scanFn == nil {
-		scanFn = netscan.Scan
-	}
+	mgr := m.remoteMgr
 	return func() tea.Msg {
-		ifaces, err := scanFn()
-		return remoteNetscanMsg{ifaces: ifaces, err: err}
+		var (
+			ifaces []netscan.LocalInterface
+			err    error
+		)
+		if scanFn != nil {
+			ifaces, err = scanFn()
+		} else if mgr != nil {
+			ifaces, err = mgr.RescanInterfaces()
+		}
+		var ps *remoteserver.PeerHostStatus
+		if mgr != nil {
+			st := mgr.PeerServerStatus()
+			ps = &st
+		}
+		return remoteNetscanMsg{ifaces: ifaces, err: err, peerStatus: ps}
 	}
 }
 
@@ -891,11 +809,17 @@ func (m *app) applyRemoteNetscan(msg remoteNetscanMsg) {
 	m.remoteSettings.loading = false
 	m.remoteSettings.ifaces = msg.ifaces
 	m.remoteSettings.scanErr = msg.err
+	if msg.peerStatus != nil {
+		m.peerStatus = *msg.peerStatus
+	}
 }
 
 func (m *app) applyPeerAction(msg peerActionMsg) tea.Cmd {
 	if m.remoteSettings == nil {
 		m.remoteSettings = &remoteSettingsState{}
+	}
+	if msg.peerStatus != nil {
+		m.peerStatus = *msg.peerStatus
 	}
 	if msg.err != nil {
 		m.remoteSettings.statusMsg = msg.err.Error()
@@ -913,26 +837,16 @@ func (m *app) applyPeerAction(msg peerActionMsg) tea.Cmd {
 	if msg.notice != "" {
 		m.setNotice(msg.notice, nil)
 	}
-	if msg.paired != nil {
+	if msg.pairedHost != nil {
 		if msg.origin != nil && m.dialog == msg.origin {
 			m.dialog = msg.origin.parent
 		}
 		if m.dialog != nil && m.dialog.kind == "settings" && m.dialog.settings != nil {
 			s := m.dialog.settings
-			name := strings.TrimSpace(msg.hostName)
-			if name == "" {
-				name = defaultText(msg.paired.ServerName, msg.paired.Address)
-			}
-			id := uniqueHostID(name, s.next.Hosts)
-			s.next.Hosts = append(s.next.Hosts, config.HostConfig{
-				ID:              id,
-				Name:            name,
-				Kind:            config.HostKindPeer,
-				Enabled:         true,
-				Address:         msg.paired.Address,
-				CertFingerprint: msg.paired.ServerFingerprint,
-			})
-			m.remoteSettings.statusMsg = "Paired with " + name + " — press Ctrl+S to save & connect"
+			hc := *msg.pairedHost
+			hc.ID = remoteruntime.GenerateHostID(defaultText(hc.Name, hc.ID), s.next.Hosts)
+			s.next.Hosts = append(s.next.Hosts, hc)
+			m.remoteSettings.statusMsg = "Paired with " + defaultText(hc.Name, hc.ID) + " — press Ctrl+S to save & connect"
 			m.remoteSettings.statusErr = false
 		}
 	}
@@ -940,51 +854,6 @@ func (m *app) applyPeerAction(msg peerActionMsg) tea.Cmd {
 		return m.copyText(msg.inviteURI, "pairing invite")
 	}
 	return nil
-}
-
-func uniqueHostID(name string, existing []config.HostConfig) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		case r == '-' || r == '_' || r == ' ' || r == '.':
-			if b.Len() > 0 && b.String()[b.Len()-1] != '-' {
-				b.WriteByte('-')
-			}
-		}
-	}
-	base := strings.Trim(b.String(), "-")
-	if base == "" || base == groveapp.LocalHostID {
-		base = "remote-host"
-	}
-	taken := func(id string) bool {
-		if id == groveapp.LocalHostID {
-			return true
-		}
-		return slices.ContainsFunc(existing, func(h config.HostConfig) bool { return h.ID == id })
-	}
-	if !taken(base) {
-		return base
-	}
-	for i := 2; i < 1000; i++ {
-		cand := fmt.Sprintf("%s-%d", base, i)
-		if !taken(cand) {
-			return cand
-		}
-	}
-	return base + "-x"
-}
-
-func listenAddrMatchesIP(entry, ip string) bool {
-	trimmed := strings.TrimSpace(entry)
-	if trimmed == ip {
-		return true
-	}
-	if host, _, err := net.SplitHostPort(trimmed); err == nil && host == ip {
-		return true
-	}
-	return false
 }
 
 func (m *app) remoteSettingsFields(d *dialog, s *settingsState) []settingField {
@@ -996,10 +865,7 @@ func (m *app) remoteSettingsFields(d *dialog, s *settingsState) []settingField {
 		m.remoteSettings = &remoteSettingsState{}
 	}
 
-	var peerStatus remoteserver.PeerHostStatus
-	if m.peerHost != nil {
-		peerStatus = m.peerHost.Status()
-	}
+	peerStatus := m.currentPeerStatus()
 	bindErrByIP := make(map[string]string)
 	for _, bs := range peerStatus.BindStatuses {
 		if !bs.Active && bs.Error != "" {
@@ -1050,7 +916,7 @@ func (m *app) remoteSettingsFields(d *dialog, s *settingsState) []settingField {
 		iface := iface
 		scannedIPs[iface.IP] = true
 		selected := slices.ContainsFunc(c.RemoteServer.ListenAddrs, func(a string) bool {
-			return listenAddrMatchesIP(a, iface.IP)
+			return remoteruntime.ListenAddrMatchesIP(a, iface.IP, c.RemoteServer.Port)
 		})
 		label := iface.IP + " (" + iface.Label + ")"
 		if errMsg := bindErrByIP[iface.IP]; errMsg != "" {
@@ -1063,7 +929,7 @@ func (m *app) remoteSettingsFields(d *dialog, s *settingsState) []settingField {
 			set: func(v string) error {
 				want := v == "true"
 				c.RemoteServer.ListenAddrs = slices.DeleteFunc(c.RemoteServer.ListenAddrs, func(a string) bool {
-					return listenAddrMatchesIP(a, iface.IP)
+					return remoteruntime.ListenAddrMatchesIP(a, iface.IP, c.RemoteServer.Port)
 				})
 				if want {
 					c.RemoteServer.ListenAddrs = append(c.RemoteServer.ListenAddrs, iface.IP)
@@ -1133,11 +999,9 @@ func (m *app) remoteSettingsFields(d *dialog, s *settingsState) []settingField {
 		inviteVal = fmt.Sprintf("active %02d:%02d", rem/60, rem%60)
 	}
 	fields = append(fields, settingField{
-		label: "Generate pairing invite",
-		value: inviteVal,
-		action: func() tea.Cmd {
-			return m.generatePairingInviteCmd(s)
-		},
+		label:  "Generate pairing invite",
+		value:  inviteVal,
+		action: func() tea.Cmd { return m.generatePairingInviteCmd(s) },
 	})
 	if peerStatus.Pairing.Active {
 		fields = append(fields,
@@ -1150,8 +1014,8 @@ func (m *app) remoteSettingsFields(d *dialog, s *settingsState) []settingField {
 				label: "Cancel pairing window",
 				value: "",
 				action: func() tea.Cmd {
-					if m.peerHost != nil {
-						m.peerHost.CancelPairingWindow()
+					if m.remoteMgr != nil {
+						m.peerStatus = m.remoteMgr.CancelPairingInvite()
 					}
 					m.remoteSettings.statusMsg = "Pairing window cancelled"
 					m.remoteSettings.statusErr = false
@@ -1176,16 +1040,20 @@ func (m *app) remoteSettingsFields(d *dialog, s *settingsState) []settingField {
 			label: "Revoke device: " + defaultText(tc.Name, "client"),
 			value: val,
 			action: func() tea.Cmd {
+				mgr := m.remoteMgr
+				fp, name := tc.Fingerprint, defaultText(tc.Name, tc.Fingerprint)
 				return func() tea.Msg {
-					if m.peerHost == nil {
+					if mgr == nil {
 						return peerActionMsg{err: errors.New("peer server not initialized")}
 					}
-					if err := m.peerHost.RevokeClient(tc.Fingerprint); err != nil {
-						return peerActionMsg{err: err}
+					st, err := mgr.RevokePairedClient(fp)
+					if err != nil {
+						return peerActionMsg{err: err, peerStatus: &st}
 					}
 					return peerActionMsg{
-						notice: "Revoked " + defaultText(tc.Name, tc.Fingerprint),
-						status: "Revoked device " + defaultText(tc.Name, tc.Fingerprint),
+						notice:     "Revoked " + name,
+						status:     "Revoked device " + name,
+						peerStatus: &st,
 					}
 				}
 			},
@@ -1216,10 +1084,8 @@ func (m *app) remoteSettingsFields(d *dialog, s *settingsState) []settingField {
 		stateStr := "disabled"
 		if hc.Enabled {
 			stateStr = "enabled"
-			if m.hosts != nil {
-				if hs, ok := m.hosts.Get(hc.ID); ok {
-					stateStr = string(hs.Status)
-				}
+			if snap, ok := m.hostSnapshot(hc.ID); ok {
+				stateStr = string(snap.Status)
 			}
 		}
 		fields = append(fields, settingField{
@@ -1233,44 +1099,29 @@ func (m *app) remoteSettingsFields(d *dialog, s *settingsState) []settingField {
 }
 
 func (m *app) generatePairingInviteCmd(s *settingsState) tea.Cmd {
-	c := s.next
-	if m.peerHost == nil || !m.peerHost.Status().Running {
+	mgr := m.remoteMgr
+	ps := m.currentPeerStatus()
+	if mgr == nil || !ps.Running {
 		return func() tea.Msg {
 			return peerActionMsg{err: errors.New("enable remote access and press Ctrl+S to start listening before generating an invite")}
 		}
 	}
-	st := m.peerHost.Status()
-	inviteAddr := ""
-	for _, bs := range st.BindStatuses {
-		if bs.Active && bs.Address != "" {
-			inviteAddr = bs.Address
-			break
-		}
-	}
-	if inviteAddr == "" && len(c.RemoteServer.ListenAddrs) > 0 {
-		port := c.RemoteServer.Port
-		if port <= 0 {
-			port = config.DefaultRemoteServerPort
-		}
-		if hp, _, err := netscan.ParseBindAddress(c.RemoteServer.ListenAddrs[0], port); err == nil {
-			inviteAddr = hp
-		}
-	}
-	if inviteAddr == "" {
-		return func() tea.Msg {
-			return peerActionMsg{err: errors.New("no active listen address available for pairing invite")}
-		}
+	addr := ""
+	if len(ps.BindStatuses) == 0 && len(s.next.RemoteServer.ListenAddrs) > 0 {
+		addr = s.next.RemoteServer.ListenAddrs[0]
 	}
 	return func() tea.Msg {
-		pw, err := m.peerHost.OpenPairingWindow(inviteAddr, peer.DefaultPairingTTL)
+		pw, err := mgr.GeneratePairingInvite(addr, peer.DefaultPairingTTL)
 		if err != nil {
 			return peerActionMsg{err: err}
 		}
+		st := mgr.PeerServerStatus()
 		return peerActionMsg{
-			notice:    "Pairing invite generated (120s)",
-			status:    "Pairing invite active for 120s — copied to clipboard",
-			inviteURI: pw.InviteURI,
-			expiresAt: pw.ExpiresAt,
+			notice:     "Pairing invite generated (120s)",
+			status:     "Pairing invite active for 120s — copied to clipboard",
+			inviteURI:  pw.InviteURI,
+			expiresAt:  pw.ExpiresAt,
+			peerStatus: &st,
 		}
 	}
 }
@@ -1291,30 +1142,25 @@ func (m *app) openAddPeerHostDialog(parent *dialog, s *settingsState) {
 			return nil
 		}
 		inviteURI := c.value(0)
-		if _, err := peer.ParseInvite(inviteURI); err != nil {
+		if _, err := remoteruntime.ParseInvite(inviteURI); err != nil {
 			c.err = err
 			return nil
 		}
 		displayName := c.value(1)
-		ctx := m.ctx
+		existing := slices.Clone(s.next.Hosts)
+		ctx, mgr := m.ctx, m.remoteMgr
 		return func() tea.Msg {
-			store, err := peer.OpenStore(peerAuthDirOverride)
-			if err != nil {
-				return peerActionMsg{origin: c, err: err}
+			if mgr == nil {
+				return peerActionMsg{origin: c, err: errors.New("remote runtime not initialized")}
 			}
-			pc, err := peer.NewClient(store)
-			if err != nil {
-				return peerActionMsg{origin: c, err: err}
-			}
-			res, err := pc.Pair(ctx, inviteURI, localHostDisplayName())
+			hc, err := mgr.PairPeer(ctx, inviteURI, displayName, existing)
 			if err != nil {
 				return peerActionMsg{origin: c, err: err}
 			}
 			return peerActionMsg{
-				origin:   c,
-				notice:   "Paired with " + defaultText(displayName, res.ServerName),
-				paired:   &res,
-				hostName: displayName,
+				origin:     c,
+				notice:     "Paired with " + defaultText(hc.Name, hc.ID),
+				pairedHost: &hc,
 			}
 		}
 	}
@@ -1341,7 +1187,7 @@ func (m *app) openAddSSHHostDialog(parent *dialog, s *settingsState) {
 		target := c.value(1)
 		name := defaultText(c.value(0), target)
 		hc := config.HostConfig{
-			ID:        uniqueHostID(name, s.next.Hosts),
+			ID:        remoteruntime.GenerateHostID(name, s.next.Hosts),
 			Name:      name,
 			Kind:      config.HostKindSSH,
 			Enabled:   true,
@@ -1349,7 +1195,7 @@ func (m *app) openAddSSHHostDialog(parent *dialog, s *settingsState) {
 			Roots:     csvValues(c.value(2)),
 			RemoteBin: c.value(3),
 		}
-		if err := remotessh.ValidateHostConfig(hc); err != nil {
+		if err := remoteruntime.ValidateSSHHostConfig(hc); err != nil {
 			c.err = err
 			return nil
 		}
@@ -1369,11 +1215,17 @@ func (m *app) openRemoteHostActions(parent *dialog, s *settingsState, idx int) {
 		return
 	}
 	hc := s.next.Hosts[idx]
+	isSSH := strings.EqualFold(strings.TrimSpace(hc.Kind), config.HostKindSSH)
 	toggleLabel := "Disable host"
 	if !hc.Enabled {
 		toggleLabel = "Enable host"
 	}
-	options := []string{toggleLabel, "Reconnect now", "Remove host"}
+	options := []string{toggleLabel, "Reconnect now", "Disconnect", "Fetch all repos"}
+	if isSSH {
+		options = append(options, "Test SSH connection", "Upgrade remote binary")
+	}
+	options = append(options, "Remove host")
+
 	m.dialog = &dialog{
 		kind:   "settings-app",
 		title:  defaultText(hc.Name, hc.ID),
@@ -1381,16 +1233,25 @@ func (m *app) openRemoteHostActions(parent *dialog, s *settingsState, idx int) {
 		paths:  options,
 		submit: func(picker *dialog) tea.Cmd {
 			m.dialog = parent
-			if idx >= len(s.next.Hosts) {
+			if idx >= len(s.next.Hosts) || picker.index < 0 || picker.index >= len(options) {
 				return nil
 			}
-			switch picker.index {
-			case 0:
+			cur := s.next.Hosts[idx]
+			switch options[picker.index] {
+			case toggleLabel:
 				s.next.Hosts[idx].Enabled = !s.next.Hosts[idx].Enabled
-			case 1:
-				return m.reconnectHost(s.next.Hosts[idx].ID)
-			case 2:
-				removed := s.next.Hosts[idx].Name
+			case "Reconnect now":
+				return m.reconnectHost(cur.ID)
+			case "Disconnect":
+				return m.disconnectHost(cur.ID)
+			case "Fetch all repos":
+				return m.fetchHost(cur.ID)
+			case "Test SSH connection":
+				return m.probeSSHHost(cur)
+			case "Upgrade remote binary":
+				return m.upgradeHost(cur.ID)
+			case "Remove host":
+				removed := cur.Name
 				s.next.Hosts = slices.Delete(s.next.Hosts, idx, idx+1)
 				s.index = max(0, s.index-1)
 				if m.remoteSettings != nil {
@@ -1406,24 +1267,21 @@ func (m *app) openRemoteHostActions(parent *dialog, s *settingsState, idx int) {
 func (m *app) remoteSettingsSummaryLines(s *settingsState, w int) []string {
 	st := m.styles
 	lines := []string{"", st.GroupHeader.Render("REMOTE STATUS")}
-	if m.peerHost != nil {
-		ps := m.peerHost.Status()
-		if ps.Running {
-			desc := fmt.Sprintf("Listening (%d addr · %d connected) · %s",
-				len(ps.BindStatuses), len(ps.ActiveClients), peer.ShortFingerprint(ps.ServerFP))
-			lines = append(lines, st.HealthOK.Render(clip("● "+desc, w)))
-		} else {
-			lines = append(lines, st.Muted.Render(clip("○ Peer server off · "+peer.ShortFingerprint(ps.ServerFP), w)))
-		}
-		if ps.Pairing.Active {
-			for _, line := range wrapText(terminalText(ps.Pairing.InviteURI), w) {
-				lines = append(lines, st.Brand.Render(line))
-			}
-		}
+	ps := m.currentPeerStatus()
+	if ps.Running {
+		desc := fmt.Sprintf("Listening (%d addr · %d connected) · %s",
+			len(ps.BindStatuses), len(ps.ActiveClients), peer.ShortFingerprint(ps.ServerFP))
+		lines = append(lines, st.HealthOK.Render(clip("● "+desc, w)))
+	} else if ps.ServerFP != "" {
+		lines = append(lines, st.Muted.Render(clip("○ Peer server off · "+peer.ShortFingerprint(ps.ServerFP), w)))
 	} else {
 		lines = append(lines, st.Muted.Render("○ Peer server off"))
 	}
-	// Warn if any configured listen address is a wildcard bind.
+	if ps.Pairing.Active {
+		for _, line := range wrapText(terminalText(ps.Pairing.InviteURI), w) {
+			lines = append(lines, st.Brand.Render(line))
+		}
+	}
 	for _, raw := range s.next.RemoteServer.ListenAddrs {
 		if _, wc, err := netscan.ParseBindAddress(raw, max(1, s.next.RemoteServer.Port)); err == nil && wc {
 			lines = append(lines, st.HealthWarn.Render(clip("▲ Wildcard bind ("+raw+") exposes TLS on all interfaces.", w)))
@@ -1483,60 +1341,43 @@ type tuiSSHConsentPrompter struct {
 	appCtx context.Context
 	done   chan struct{}
 	send   func(tea.Msg)
+	ready  func() bool
+}
+
+func (p *tuiSSHConsentPrompter) canPrompt() bool {
+	return p != nil && p.send != nil && (p.ready == nil || p.ready())
+}
+
+func awaitConsent[T any](ctx context.Context, p *tuiSSHConsentPrompter, zero T, msg sshConsentPromptMsg, reply <-chan T) (T, error) {
+	if !p.canPrompt() {
+		return zero, remotessh.ErrConsentRequired
+	}
+	p.send(msg)
+	select {
+	case v := <-reply:
+		return v, nil
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case <-p.appCtx.Done():
+		return zero, p.appCtx.Err()
+	case <-p.done:
+		return zero, remotessh.ErrConsentDeclined
+	}
 }
 
 func (p *tuiSSHConsentPrompter) ConfirmUpload(ctx context.Context, req remotessh.UploadConsentRequest) (bool, error) {
-	if p == nil || p.send == nil {
-		return false, remotessh.ErrConsentRequired
-	}
 	reply := make(chan bool, 1)
-	p.send(sshConsentPromptMsg{ctx: ctx, kind: sshConsentUpload, upload: req, uploadReply: reply})
-	select {
-	case ok := <-reply:
-		return ok, nil
-	case <-ctx.Done():
-		return false, ctx.Err()
-	case <-p.appCtx.Done():
-		return false, p.appCtx.Err()
-	case <-p.done:
-		return false, remotessh.ErrConsentDeclined
-	}
+	return awaitConsent(ctx, p, false, sshConsentPromptMsg{ctx: ctx, kind: sshConsentUpload, upload: req, uploadReply: reply}, reply)
 }
 
 func (p *tuiSSHConsentPrompter) ConfirmStart(ctx context.Context, req remotessh.StartConsentRequest) (remotessh.StartConsentDecision, error) {
-	if p == nil || p.send == nil {
-		return remotessh.StartConsentDecision{}, remotessh.ErrConsentRequired
-	}
 	reply := make(chan remotessh.StartConsentDecision, 1)
-	p.send(sshConsentPromptMsg{ctx: ctx, kind: sshConsentStart, start: req, startReply: reply})
-	select {
-	case dec := <-reply:
-		return dec, nil
-	case <-ctx.Done():
-		return remotessh.StartConsentDecision{}, ctx.Err()
-	case <-p.appCtx.Done():
-		return remotessh.StartConsentDecision{}, p.appCtx.Err()
-	case <-p.done:
-		return remotessh.StartConsentDecision{}, remotessh.ErrConsentDeclined
-	}
+	return awaitConsent(ctx, p, remotessh.StartConsentDecision{}, sshConsentPromptMsg{ctx: ctx, kind: sshConsentStart, start: req, startReply: reply}, reply)
 }
 
 func (p *tuiSSHConsentPrompter) ConfirmUpgrade(ctx context.Context, req remotessh.UpgradeConsentRequest) (remotessh.UpgradeDecision, error) {
-	if p == nil || p.send == nil {
-		return remotessh.UpgradeDecisionCancel, remotessh.ErrConsentRequired
-	}
 	reply := make(chan remotessh.UpgradeDecision, 1)
-	p.send(sshConsentPromptMsg{ctx: ctx, kind: sshConsentUpgrade, upgrade: req, upgradeReply: reply})
-	select {
-	case dec := <-reply:
-		return dec, nil
-	case <-ctx.Done():
-		return remotessh.UpgradeDecisionCancel, ctx.Err()
-	case <-p.appCtx.Done():
-		return remotessh.UpgradeDecisionCancel, p.appCtx.Err()
-	case <-p.done:
-		return remotessh.UpgradeDecisionCancel, remotessh.ErrConsentDeclined
-	}
+	return awaitConsent(ctx, p, remotessh.UpgradeDecisionCancel, sshConsentPromptMsg{ctx: ctx, kind: sshConsentUpgrade, upgrade: req, upgradeReply: reply}, reply)
 }
 
 func (m *app) openSSHConsent(msg sshConsentPromptMsg) {
@@ -1576,25 +1417,21 @@ func (m *app) newSSHConsentDialog(msg sshConsentPromptMsg, parent *dialog) *dial
 	return d
 }
 
+func sendConsentReply[T any](ch *chan T, v T) {
+	if ch == nil || *ch == nil {
+		return
+	}
+	select {
+	case *ch <- v:
+	default:
+	}
+	*ch = nil
+}
+
 func cancelSSHConsentMsg(msg sshConsentPromptMsg) {
-	if msg.uploadReply != nil {
-		select {
-		case msg.uploadReply <- false:
-		default:
-		}
-	}
-	if msg.startReply != nil {
-		select {
-		case msg.startReply <- remotessh.StartConsentDecision{Allowed: false}:
-		default:
-		}
-	}
-	if msg.upgradeReply != nil {
-		select {
-		case msg.upgradeReply <- remotessh.UpgradeDecisionCancel:
-		default:
-		}
-	}
+	sendConsentReply(&msg.uploadReply, false)
+	sendConsentReply(&msg.startReply, remotessh.StartConsentDecision{Allowed: false})
+	sendConsentReply(&msg.upgradeReply, remotessh.UpgradeDecisionCancel)
 }
 
 func (m *app) popNextSSHConsent(parent *dialog) {
@@ -1618,14 +1455,10 @@ func (m *app) closeSSHConsent() {
 		}
 	})
 	for d := m.dialog; d != nil; d = d.parent {
-		if d.sshConsent != nil {
-			c := d.sshConsent
-			cancelSSHConsentMsg(sshConsentPromptMsg{
-				uploadReply:  c.uploadReply,
-				startReply:   c.startReply,
-				upgradeReply: c.upgradeReply,
-			})
-			c.uploadReply, c.startReply, c.upgradeReply = nil, nil, nil
+		if c := d.sshConsent; c != nil {
+			sendConsentReply(&c.uploadReply, false)
+			sendConsentReply(&c.startReply, remotessh.StartConsentDecision{Allowed: false})
+			sendConsentReply(&c.upgradeReply, remotessh.UpgradeDecisionCancel)
 		}
 	}
 	for _, queued := range m.sshConsentQueue {
@@ -1645,26 +1478,14 @@ func (m *app) sshConsentKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 	case sshConsentUpload:
 		switch k {
 		case "enter", "u", "U":
-			if c.uploadReply != nil {
-				select {
-				case c.uploadReply <- true:
-				default:
-				}
-				c.uploadReply = nil
-			}
+			sendConsentReply(&c.uploadReply, true)
 			m.popNextSSHConsent(d.parent)
 		case "y":
 			if c.upload.ManualCommand != "" {
 				return m.copyText(c.upload.ManualCommand, "manual install command")
 			}
 		case "esc", "c", "C":
-			if c.uploadReply != nil {
-				select {
-				case c.uploadReply <- false:
-				default:
-				}
-				c.uploadReply = nil
-			}
+			sendConsentReply(&c.uploadReply, false)
 			manual := c.upload.ManualCommand
 			m.popNextSSHConsent(d.parent)
 			if manual != "" {
@@ -1678,23 +1499,10 @@ func (m *app) sshConsentKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 				d.toggles[0].checked = !d.toggles[0].checked
 			}
 		case "enter":
-			dec := remotessh.StartConsentDecision{Allowed: true, Remember: d.checked(0)}
-			if c.startReply != nil {
-				select {
-				case c.startReply <- dec:
-				default:
-				}
-				c.startReply = nil
-			}
+			sendConsentReply(&c.startReply, remotessh.StartConsentDecision{Allowed: true, Remember: d.checked(0)})
 			m.popNextSSHConsent(d.parent)
 		case "esc":
-			if c.startReply != nil {
-				select {
-				case c.startReply <- remotessh.StartConsentDecision{Allowed: false}:
-				default:
-				}
-				c.startReply = nil
-			}
+			sendConsentReply(&c.startReply, remotessh.StartConsentDecision{Allowed: false})
 			m.popNextSSHConsent(d.parent)
 		}
 	case sshConsentUpgrade:
@@ -1723,13 +1531,7 @@ func (m *app) sshConsentKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 			dec = remotessh.UpgradeDecisionCancel
 		}
 		if dec != "" {
-			if c.upgradeReply != nil {
-				select {
-				case c.upgradeReply <- dec:
-				default:
-				}
-				c.upgradeReply = nil
-			}
+			sendConsentReply(&c.upgradeReply, dec)
 			m.popNextSSHConsent(d.parent)
 		}
 	}
@@ -1872,7 +1674,7 @@ func (m *app) renderHostRow(row repoRow, selected bool, width int) string {
 	rs, marker := rowStyle(m.styles, selected, m.focus == paneWorkspaces)
 	sp := rs.RowSpace.Render(" ")
 	hid := row.effectiveHostID()
-	sess, _ := m.hosts.Get(hid)
+	snap, ok := m.hostSnapshot(hid)
 
 	fold := GlyphFoldOpen
 	if m.hostFolded[hid] {
@@ -1881,8 +1683,8 @@ func (m *app) renderHostRow(row repoRow, selected bool, width int) string {
 
 	var statusDot string
 	status := groveapp.HostOnline
-	if sess != nil {
-		status = sess.Status
+	if ok {
+		status = snap.Status
 	}
 	switch status {
 	case groveapp.HostOnline:
@@ -1897,8 +1699,8 @@ func (m *app) renderHostRow(row repoRow, selected bool, width int) string {
 
 	name := rs.RepoName.Render(terminalText(m.hostDisplayName(hid)))
 	var rightParts []string
-	if sess != nil && sess.IsVersionBehind(groveSidecarVersion) {
-		if tag := shortVersionTag(sess.Meta.Version); tag != "" {
+	if ok && snap.VersionBehind {
+		if tag := shortVersionTag(snap.Meta.Version); tag != "" {
 			rightParts = append(rightParts, rs.HealthWarn.Render(tag))
 		}
 	}
@@ -1923,8 +1725,8 @@ func (m *app) renderHostStatusRow(row repoRow, selected bool, width int) string 
 	rs, marker := rowStyle(m.styles, selected, m.focus == paneWorkspaces)
 	hid := row.effectiveHostID()
 	st := rs.Muted
-	if sess, ok := m.hosts.Get(hid); ok {
-		switch sess.Status {
+	if snap, ok := m.hostSnapshot(hid); ok {
+		switch snap.Status {
 		case groveapp.HostError:
 			st = rs.HealthErr
 		case groveapp.HostConnecting, groveapp.HostBootstrapping, groveapp.HostReconnecting:
