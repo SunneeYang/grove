@@ -100,6 +100,47 @@ func (g *Guard) Roots() []string {
 	return slices.Clone(g.roots)
 }
 
+// RestrictToSubset returns a narrower Guard whose roots are the validated subset of requested paths.
+// Every requested path must resolve to a directory equal to or inside one of g's existing roots.
+// Symlinks, "..", non-absolute paths, and paths outside g's roots are rejected with ErrInvalidPath or ErrPathOutsideRoots.
+func (g *Guard) RestrictToSubset(requested []string) (*Guard, error) {
+	if g == nil || len(g.roots) == 0 {
+		return nil, ErrPathOutsideRoots
+	}
+	sub := &Guard{
+		goos:           g.goos,
+		fs:             g.fs,
+		knownWorktrees: make(map[string]struct{}),
+	}
+	seen := make(map[string]struct{}, len(requested))
+	for _, raw := range requested {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		cleaned, err := g.cleanAbsPath(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid root %q: %w", raw, err)
+		}
+		resolved, err := g.resolveWithAncestor(cleaned)
+		if err != nil {
+			return nil, err
+		}
+		if !g.withinAnyRoot(resolved, false) {
+			return nil, fmt.Errorf("%w: %s", ErrPathOutsideRoots, raw)
+		}
+		key := g.normKey(resolved)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		sub.roots = append(sub.roots, resolved)
+	}
+	if len(sub.roots) == 0 {
+		return nil, fmt.Errorf("%w: empty requested roots", ErrInvalidPath)
+	}
+	return sub, nil
+}
+
 // SetKnownWorktrees replaces the set of linked worktree paths discovered from repos inside roots.
 func (g *Guard) SetKnownWorktrees(paths []string) {
 	if g == nil {

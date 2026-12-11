@@ -16,6 +16,7 @@ import (
 	"grove/internal/core/diff"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/model"
+	"grove/internal/core/workspace"
 	"grove/internal/core/worktree"
 	"grove/internal/remote/peer"
 	"grove/internal/remote/rpc"
@@ -99,14 +100,22 @@ func TestHelloProtocolAndRootsLocking(t *testing.T) {
 		t.Fatalf("expected ErrProtocolMismatch, got %v", err)
 	}
 
-	// 2. LockedRoots=true (Peer mode) strictly ignores client Hello.Roots.
+	// 2. LockedRoots=true (Peer mode) rejects client Hello.Roots outside server roots,
+	// and preserves server roots when Hello.Roots is empty.
 	err = conn.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
 		ProtocolVersion: rpc.ProtocolVersion,
 		ClientVersion:   "0.5.0",
 		Roots:           []string{rootB},
 	}, &hello)
+	if !errors.Is(err, rpc.ErrPermissionDenied) {
+		t.Fatalf("locked hello outside root = %v, want ErrPermissionDenied", err)
+	}
+	err = conn.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
+		ProtocolVersion: rpc.ProtocolVersion,
+		ClientVersion:   "0.5.0",
+	}, &hello)
 	if err != nil {
-		t.Fatalf("locked hello: %v", err)
+		t.Fatalf("locked hello empty roots: %v", err)
 	}
 	if len(hello.Roots) != 1 || hello.Roots[0] != rootA {
 		t.Fatalf("locked hello roots = %v, want [%s]", hello.Roots, rootA)
@@ -418,5 +427,178 @@ func TestPeerHostLifecycle(t *testing.T) {
 	statuses2, err := host.Start([]string{"127.0.0.1:0"}, 0)
 	if err != nil || len(statuses2) != 1 || !statuses2[0].Active {
 		t.Fatalf("restart Start: statuses=%+v err=%v", statuses2, err)
+	}
+}
+
+func TestLockedRootsSubsetMultiDirAndRevocation(t *testing.T) {
+	base, _ := filepath.EvalSymlinks(t.TempDir())
+	rootA := filepath.Join(base, "root-a")
+	rootB := filepath.Join(base, "root-b")
+	outside := filepath.Join(base, "outside")
+
+	subA1 := filepath.Join(rootA, "team-a")
+	subA2 := filepath.Join(rootA, "team-b")
+	subASibling := filepath.Join(rootA, "team-c")
+	subB := filepath.Join(rootB, "proj")
+
+	repoA1 := filepath.Join(subA1, "repo-a1")
+	repoA2 := filepath.Join(subA2, "repo-a2")
+	repoSibling := filepath.Join(subASibling, "repo-sibling")
+	repoB := filepath.Join(subB, "repo-b")
+	repoOutside := filepath.Join(outside, "repo-outside")
+
+	for _, r := range []string{repoA1, repoA2, repoSibling, repoB, repoOutside} {
+		seedGitRepo(t, r)
+	}
+
+	escapeLink := filepath.Join(rootA, "escape-link")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	danglingLink := filepath.Join(rootA, "dangling-link")
+	if err := os.Symlink(filepath.Join(outside, "nope"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Roots = []string{rootA, rootB}
+	conn, h := startPipeHandler(t, server.Config{AppConfig: cfg, LockedRoots: true})
+
+	// 1. Multiple valid subset roots succeed and narrow HelloResponse.Roots, ScanAll, and Discover.
+	var hello rpc.HelloResponse
+	err := conn.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
+		ProtocolVersion: rpc.ProtocolVersion,
+		Roots:           []string{subA1, subB},
+	}, &hello)
+	if err != nil {
+		t.Fatalf("subset hello: %v", err)
+	}
+	if len(hello.Roots) != 2 || hello.Roots[0] != subA1 || hello.Roots[1] != subB {
+		t.Fatalf("subset hello.Roots = %v, want [%s %s]", hello.Roots, subA1, subB)
+	}
+
+	var scanned []model.RepoSummary
+	if err := conn.Call(t.Context(), server.MethodWorkspaceScanAll, nil, &scanned); err != nil {
+		t.Fatalf("subset ScanAll: %v", err)
+	}
+	gotNames := map[string]bool{}
+	for _, r := range scanned {
+		gotNames[r.Name] = true
+	}
+	if len(scanned) != 2 || !gotNames["repo-a1"] || !gotNames["repo-b"] {
+		t.Fatalf("subset ScanAll = %+v, want only repo-a1 and repo-b", scanned)
+	}
+
+	var discovered []workspace.RepoLocation
+	if err := conn.Call(t.Context(), server.MethodWorkspaceDiscover, nil, &discovered); err != nil {
+		t.Fatalf("subset Discover: %v", err)
+	}
+	discNames := map[string]bool{}
+	for _, loc := range discovered {
+		discNames[loc.Name] = true
+	}
+	if len(discovered) != 2 || !discNames["repo-a1"] || !discNames["repo-b"] {
+		t.Fatalf("subset Discover = %+v, want only repo-a1 and repo-b", discovered)
+	}
+
+	// Excluded sibling repo under server root is blocked by the session's narrowed guard.
+	if err := conn.Call(t.Context(), server.MethodDiffListChanges, server.RepoPathReq{RepoPath: repoSibling}, nil); !errors.Is(err, rpc.ErrPermissionDenied) {
+		t.Fatalf("excluded sibling ListChanges = %v, want ErrPermissionDenied", err)
+	}
+	// Allowed repo inside subset succeeds.
+	var changes []model.FileChange
+	if err := conn.Call(t.Context(), server.MethodDiffListChanges, server.RepoPathReq{RepoPath: repoB}, &changes); err != nil {
+		t.Fatalf("allowed subset repoB ListChanges: %v", err)
+	}
+
+	// 2. Reject Hello with ErrPermissionDenied if ANY requested root escapes server roots.
+	escapeAttempts := []struct {
+		name  string
+		roots []string
+	}{
+		{"mixed valid and outside", []string{subA1, outside}},
+		{"dotdot traversal", []string{filepath.Join(rootA, "..", "outside")}},
+		{"symlink outside", []string{escapeLink}},
+		{"dangling symlink", []string{danglingLink}},
+	}
+	for _, tc := range escapeAttempts {
+		t.Run("escape/"+tc.name, func(t *testing.T) {
+			c, _ := startPipeHandler(t, server.Config{AppConfig: cfg, LockedRoots: true})
+			var resp rpc.HelloResponse
+			err := c.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
+				ProtocolVersion: rpc.ProtocolVersion,
+				Roots:           tc.roots,
+			}, &resp)
+			if !errors.Is(err, rpc.ErrPermissionDenied) {
+				t.Fatalf("Hello(%v) = %v, want ErrPermissionDenied", tc.roots, err)
+			}
+		})
+	}
+
+	// 3. Revoking rootB via UpdateRoots immediately blocks repoB on the already-narrowed session.
+	if err := h.UpdateRoots([]string{rootA}); err != nil {
+		t.Fatalf("UpdateRoots: %v", err)
+	}
+	if err := conn.Call(t.Context(), server.MethodDiffListChanges, server.RepoPathReq{RepoPath: repoB}, nil); !errors.Is(err, rpc.ErrPermissionDenied) {
+		t.Fatalf("revoked repoB ListChanges = %v, want ErrPermissionDenied", err)
+	}
+	if err := conn.Call(t.Context(), server.MethodWorkspaceCheckPathExists, server.PathReq{Path: filepath.Join(subB, "missing")}, nil); !errors.Is(err, rpc.ErrPermissionDenied) {
+		t.Fatalf("revoked CheckPathExists = %v, want ErrPermissionDenied", err)
+	}
+	if err := conn.Call(t.Context(), server.MethodWorktreeCreate, server.WorktreeCreateReq{
+		RepoPath: repoA1,
+		Opts: worktree.CreateOptions{
+			Branch:     "wt-revoked",
+			NewBranch:  true,
+			TargetPath: filepath.Join(subB, "wt-revoked"),
+		},
+	}, nil); !errors.Is(err, rpc.ErrPermissionDenied) {
+		t.Fatalf("worktree.Create into revoked root = %v, want ErrPermissionDenied", err)
+	}
+	// Non-revoked subset root remains accessible, and ScanAll filters out revoked rootB.
+	if err := conn.Call(t.Context(), server.MethodDiffListChanges, server.RepoPathReq{RepoPath: repoA1}, &changes); err != nil {
+		t.Fatalf("remaining repoA1 ListChanges: %v", err)
+	}
+	var scannedAfter []model.RepoSummary
+	if err := conn.Call(t.Context(), server.MethodWorkspaceScanAll, nil, &scannedAfter); err != nil {
+		t.Fatalf("ScanAll after revoke: %v", err)
+	}
+	if len(scannedAfter) != 1 || scannedAfter[0].Name != "repo-a1" {
+		t.Fatalf("ScanAll after revoke = %+v, want only repo-a1", scannedAfter)
+	}
+
+	// 4. Leading "~/" expands against server home dir before subset validation.
+	t.Setenv("HOME", base)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", base)
+	}
+	connTilde, _ := startPipeHandler(t, server.Config{AppConfig: cfg, LockedRoots: true})
+	var helloTilde rpc.HelloResponse
+	if err := connTilde.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
+		ProtocolVersion: rpc.ProtocolVersion,
+		Roots:           []string{"~/root-a/team-a", "~/root-a/team-b"},
+	}, &helloTilde); err != nil {
+		t.Fatalf("tilde subset hello: %v", err)
+	}
+	if len(helloTilde.Roots) != 2 || helloTilde.Roots[0] != subA1 || helloTilde.Roots[1] != subA2 {
+		t.Fatalf("tilde subset hello.Roots = %v, want [%s %s]", helloTilde.Roots, subA1, subA2)
+	}
+
+	// 5. Empty p.Roots keeps existing behavior and tracks live server roots.
+	connDefault, hDefault := startPipeHandler(t, server.Config{AppConfig: cfg, LockedRoots: true})
+	var helloDef rpc.HelloResponse
+	if err := connDefault.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
+		ProtocolVersion: rpc.ProtocolVersion,
+	}, &helloDef); err != nil {
+		t.Fatalf("default hello: %v", err)
+	}
+	if len(helloDef.Roots) != 2 || helloDef.Roots[0] != rootA || helloDef.Roots[1] != rootB {
+		t.Fatalf("default hello.Roots = %v, want [%s %s]", helloDef.Roots, rootA, rootB)
+	}
+	if err := hDefault.UpdateRoots([]string{rootA}); err != nil {
+		t.Fatalf("default UpdateRoots: %v", err)
+	}
+	if err := connDefault.Call(t.Context(), server.MethodDiffListChanges, server.RepoPathReq{RepoPath: repoB}, nil); !errors.Is(err, rpc.ErrPermissionDenied) {
+		t.Fatalf("default session revoked repoB = %v, want ErrPermissionDenied", err)
 	}
 }
