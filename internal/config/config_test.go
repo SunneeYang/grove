@@ -38,6 +38,7 @@ func TestLoadDefaultMissing(t *testing.T) {
 		},
 		External: ExternalConfig{Editor: "Cursor", GitGUI: "Fork", Terminal: "Terminal"},
 		Groups:   GroupsConfig{Order: []string{"pineapple", "miwu", "common", "other"}, HiddenRepos: []string{}},
+		Git:      GitConfig{Source: GitSourceAuto},
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("LoadDefault() = %+v, want %+v", cfg, want)
@@ -446,5 +447,88 @@ func TestShortcutsRoundTripAndClone(t *testing.T) {
 	}
 	if _, exists := loaded.Shortcuts["push"]; exists {
 		t.Fatal("Clone aliased Shortcuts map insertion")
+	}
+}
+
+func TestGitConfigNormalizeValidateAndRoundTrip(t *testing.T) {
+	home := testHome(t)
+	path := filepath.Join(home, "grove.toml")
+
+	// Empty source defaults to auto; whitespace and casing normalize; ~ expands.
+	raw := `
+[git]
+source = "  CUSTOM "
+git_path = " ~/bin/git "
+ssh_key_path = " ~/.ssh/id_ed25519 "
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantGit := GitConfig{
+		Source:     GitSourceCustom,
+		GitPath:    filepath.Join(home, "bin", "git"),
+		SSHKeyPath: filepath.Join(home, ".ssh", "id_ed25519"),
+	}
+	if loaded.Git != wantGit {
+		t.Fatalf("loaded.Git = %+v, want %+v", loaded.Git, wantGit)
+	}
+
+	// Save & reload round-trip, and Clone copies Git independently.
+	if err := Save(path, loaded); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(path)
+	if err != nil || reloaded.Git != wantGit {
+		t.Fatalf("reloaded.Git = %+v, err = %v", reloaded, err)
+	}
+	clone := reloaded.Clone()
+	clone.Git.Source = GitSourceSystem
+	clone.Git.GitPath = "/other/git"
+	clone.Git.SSHKeyPath = "/other/key"
+	if reloaded.Git != wantGit {
+		t.Fatalf("Clone mutated original GitConfig: %+v", reloaded.Git)
+	}
+
+	// Empty source defaults to auto across valid sources.
+	for _, tc := range []struct {
+		source string
+		path   string
+		want   string
+	}{
+		{"", "", GitSourceAuto},
+		{"auto", "", GitSourceAuto},
+		{"bundled", "", GitSourceBundled},
+		{"system", "", GitSourceSystem},
+		{"custom", "/usr/bin/git", GitSourceCustom},
+	} {
+		cfg := Default()
+		cfg.Git = GitConfig{Source: tc.source, GitPath: tc.path}
+		if err := cfg.Normalize(); err != nil || cfg.Git.Source != tc.want {
+			t.Errorf("Normalize(%q) = %q, %v; want %q", tc.source, cfg.Git.Source, err, tc.want)
+		}
+	}
+
+	// Invalid cases rejected.
+	for _, tc := range []struct {
+		name string
+		git  GitConfig
+		sub  string
+	}{
+		{"invalid_source", GitConfig{Source: "portable"}, "git.source"},
+		{"custom_missing_path", GitConfig{Source: GitSourceCustom, GitPath: "   "}, "git.git_path"},
+		{"nul_git_path", GitConfig{Source: GitSourceAuto, GitPath: "/bin/git\x00x"}, "git.git_path"},
+		{"nul_ssh_key_path", GitConfig{Source: GitSourceAuto, SSHKeyPath: "~/.ssh/id\x00key"}, "git.ssh_key_path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.Git = tc.git
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.sub) {
+				t.Fatalf("Validate(%+v) = %v, want error containing %q", tc.git, err, tc.sub)
+			}
+		})
 	}
 }
