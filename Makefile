@@ -5,7 +5,7 @@ VERSION ?= 0.5.0
 BUILD_NUMBER ?= 5
 BUNDLE_GIT ?= 1
 
-.PHONY: build build-linux build-windows package-windows app release icon test bench vscode-build vscode-test vscode-vsix vscode-publish
+.PHONY: build build-linux build-windows package-windows app dmg release icon test bench vscode-build vscode-test vscode-vsix vscode-publish
 
 build:
 	mkdir -p bin
@@ -35,6 +35,9 @@ package-windows: build-windows
 
 app: build
 	VERSION=$(VERSION) BUILD_NUMBER=$(BUILD_NUMBER) BUNDLE_GIT=$(BUNDLE_GIT) ./scripts/package-app.sh
+
+dmg: app
+	APP_OUT=dist/Grove.app DMG_OUT=dist/Grove-v$(VERSION)-darwin-$$(go env GOARCH).dmg ./scripts/package-dmg.sh
 
 release:
 	VERSION=$(VERSION) BUILD_NUMBER=$(BUILD_NUMBER) BUNDLE_GIT=$(BUNDLE_GIT) GRAMMAR_TAGS="$(GRAMMAR_TAGS)" ./scripts/package-release.sh

@@ -210,7 +210,7 @@ Built for **VS Code, Cursor, Windsurf, and Antigravity** with zero sidebar dupli
 
 | Target | Artifact | Install / Launch |
 | :--- | :--- | :--- |
-| **macOS Desktop GUI** | `Grove-v*-darwin-{arm64,amd64}.zip` | Unzip and drag `Grove.app` to `/Applications` *(bundles Git + LFS + GCM)* |
+| **macOS Desktop GUI** | `Grove-v*-darwin-{arm64,amd64}.dmg` | Open `.dmg` and drag `Grove.app` to `Applications` *(bundles Git + LFS + GCM)* |
 | **Windows Desktop GUI** *(Preview)* | `Grove-v*-windows-{amd64,arm64}.zip` | Unzip and run `grove-gui.exe` *(bundles Git + LFS + GCM)* |
 | **Terminal TUI / CLI** | `grove-cli-v*-{darwin,windows}-{arch}.{tar.gz,zip}` | Extract `grove` / `grove.exe` onto your `PATH` |
 | **VS Code Family Extension** | `grove-vscode-v*-{target}.vsix` | Run `code --install-extension grove-vscode-v*.vsix` *(also works with `cursor` / `windsurf` / `antigravity-ide`)* |

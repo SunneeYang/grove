@@ -36,9 +36,9 @@ build_darwin() {
         BUNDLE_GIT="$BUNDLE_GIT" \
         ./scripts/package-app.sh
 
-    ditto -c -k --sequesterRsrc --keepParent \
-        "${STAGE_DIR}/darwin-${arch}/Grove.app" \
-        "${OUT_DIR}/Grove-v${VERSION}-darwin-${arch}.zip"
+    APP_OUT="${STAGE_DIR}/darwin-${arch}/Grove.app" \
+        DMG_OUT="${OUT_DIR}/Grove-v${VERSION}-darwin-${arch}.dmg" \
+        ./scripts/package-dmg.sh
 
     tar -C "${STAGE_DIR}/darwin-${arch}" -czf \
         "${OUT_DIR}/grove-cli-v${VERSION}-darwin-${arch}.tar.gz" grove
@@ -102,8 +102,8 @@ fi
     cd "$OUT_DIR"
     if [ "$INCLUDE_VSCODE" = "1" ]; then
         shasum -a 256 \
-            "Grove-v${VERSION}-darwin-arm64.zip" \
-            "Grove-v${VERSION}-darwin-amd64.zip" \
+            "Grove-v${VERSION}-darwin-arm64.dmg" \
+            "Grove-v${VERSION}-darwin-amd64.dmg" \
             "grove-cli-v${VERSION}-darwin-arm64.tar.gz" \
             "grove-cli-v${VERSION}-darwin-amd64.tar.gz" \
             "Grove-v${VERSION}-windows-amd64.zip" \
@@ -119,8 +119,8 @@ fi
             > SHA256SUMS.txt
     else
         shasum -a 256 \
-            "Grove-v${VERSION}-darwin-arm64.zip" \
-            "Grove-v${VERSION}-darwin-amd64.zip" \
+            "Grove-v${VERSION}-darwin-arm64.dmg" \
+            "Grove-v${VERSION}-darwin-amd64.dmg" \
             "grove-cli-v${VERSION}-darwin-arm64.tar.gz" \
             "grove-cli-v${VERSION}-darwin-amd64.tar.gz" \
             "Grove-v${VERSION}-windows-amd64.zip" \

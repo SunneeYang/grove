@@ -210,7 +210,7 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
 
 | 目标平台 / 形态 | 安装包 | 使用方式 |
 | :--- | :--- | :--- |
-| **macOS 桌面 GUI** | `Grove-v*-darwin-{arm64,amd64}.zip` | 解压并将 `Grove.app` 拖入 `/Applications` *（内置 Git + LFS + GCM）* |
+| **macOS 桌面 GUI** | `Grove-v*-darwin-{arm64,amd64}.dmg` | 打开 `.dmg` 并将 `Grove.app` 拖入 `Applications` *（内置 Git + LFS + GCM）* |
 | **Windows 桌面 GUI** *（预览版）* | `Grove-v*-windows-{amd64,arm64}.zip` | 解压后直接运行 `grove-gui.exe` *（内置 Git + LFS + GCM）* |
 | **终端 TUI / CLI** | `grove-cli-v*-{darwin,windows}-{arch}.{tar.gz,zip}` | 解压并将 `grove` / `grove.exe` 放入 `$PATH` |
 | **VS Code 系扩展** | `grove-vscode-v*-{target}.vsix` | 执行 `code --install-extension grove-vscode-v*.vsix` *（同样支持 `cursor` / `windsurf` / `antigravity-ide`）* |
