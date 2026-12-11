@@ -71,7 +71,7 @@ func TestPerfLiveDiffViewSurvivesBlockedAndSideBySide(t *testing.T) {
 	snap := ui.NewSignal(&vm)
 	stagedCalls := 0
 	act := Actions{
-		StageHunk:        func(model.DiffHunk, bool) { stagedCalls++ },
+		StageHunk: func(model.DiffHunk, bool) { stagedCalls++ },
 		ToggleSideBySide: func() {
 			next := *snap.Peek()
 			next.SideBySide = !next.SideBySide
@@ -775,4 +775,135 @@ func BenchmarkGUIFileFilterCommitTyping(b *testing.B) {
 	b.StopTimer()
 	b.ReportMetric(float64(tester.Stats().Made-made0)/float64(b.N), "made/op")
 	b.ReportMetric(float64(tester.Stats().Painted-painted0)/float64(b.N), "painted/op")
+}
+
+func BenchmarkGUIDiffListFrame(b *testing.B) {
+	p := theme.Dark()
+	vm := perfBenchmarkViewModel(true)
+	lines := make([]model.DiffLine, 300)
+	for i := range lines {
+		lines[i] = model.DiffLine{
+			Kind:    model.DiffAddition,
+			NewLine: i + 1,
+			Text:    fmt.Sprintf("func handler%03d(ctx context.Context) error { return nil }", i),
+			Tokens: []model.HighlightToken{
+				{Text: "func", Type: "KeywordDeclaration"},
+				{Text: " ", Type: "Text"},
+				{Text: fmt.Sprintf("handler%03d", i), Type: "NameFunction"},
+				{Text: "(ctx context.Context) error { return nil }", Type: "Text"},
+			},
+		}
+	}
+	vm.CurrentDiff = &model.FileDiff{
+		Path:   vm.SelectedFilePath,
+		Status: "M",
+		Hunks:  []model.DiffHunk{{Header: "@@ -1,300 +1,300 @@", OldStart: 1, OldCount: 300, NewStart: 1, NewCount: 300, Lines: lines}},
+	}
+	tester := ui.NewTester(func() {
+		ui.Themed(p.UITheme()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				DiffView(p, vm, Actions{})
+			})
+		})
+	}, 960, 480)
+	rowRect, ok := tester.Find(lines[5].Text)
+	if !ok {
+		b.Fatalf("expected diff row visible, texts=%v", tester.Texts())
+	}
+	scrollPt := rowRect.Center()
+
+	made0, painted0 := tester.Stats().Made, tester.Stats().Painted
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		dy := float32(1200)
+		if i%2 == 1 {
+			dy = -1200
+		}
+		tester.Scroll(scrollPt, 0, dy)
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(tester.Stats().Made-made0)/float64(b.N), "made/op")
+	b.ReportMetric(float64(tester.Stats().Painted-painted0)/float64(b.N), "painted/op")
+}
+
+func BenchmarkGUITableLayout(b *testing.B) {
+	sheet := perfBenchmarkTableSheet(5000, 20)
+	changedCols, _ := computeChangedColumns(sheet)
+	modeAll := tableViewMode{changedRows: false, changedCols: false, showHeaders: true}
+	modeChanged := tableViewMode{changedRows: true, changedCols: true, showHeaders: true}
+	const fontCaption = float32(12)
+
+	b.Run("Cold", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		var sink *tableLayout
+		for i := range b.N {
+			m := modeAll
+			if i%2 == 1 {
+				m = modeChanged
+			}
+			sink = computeTableLayoutUncached(sheet, m, changedCols, fontCaption)
+		}
+		_ = sink
+	})
+
+	b.Run("Cached", func(b *testing.B) {
+		computeTableLayout(sheet, modeAll, changedCols, fontCaption)
+		computeTableLayout(sheet, modeChanged, changedCols, fontCaption)
+		b.ReportAllocs()
+		b.ResetTimer()
+		var sink *tableLayout
+		for i := range b.N {
+			m := modeAll
+			if i%2 == 1 {
+				m = modeChanged
+			}
+			sink = computeTableLayout(sheet, m, changedCols, fontCaption)
+		}
+		_ = sink
+	})
+}
+
+func TestPerfTableLayoutCacheAndTextUnits(t *testing.T) {
+	sheet := perfBenchmarkTableSheet(200, 10)
+	sheet.Columns[0].HeaderRows = []string{"id", "int", "主键描述"}
+	sheet.HeaderNameRow = 0
+	changedCols, _ := computeChangedColumns(sheet)
+
+	modeAll := tableViewMode{changedRows: false, changedCols: false, showHeaders: true}
+	modeChanged := tableViewMode{changedRows: true, changedCols: true, showHeaders: false}
+
+	l1 := computeTableLayout(sheet, modeAll, changedCols, 12)
+	l2 := computeTableLayout(sheet, modeAll, changedCols, 12)
+	if l1 != l2 {
+		t.Fatal("computeTableLayout did not return cached pointer on repeat call")
+	}
+	if l1.maxHeaders != 3 || l1.dataRowCount != 200 || len(l1.visibleCols) != 10 {
+		t.Fatalf("unexpected layout for modeAll: maxHeaders=%d dataRowCount=%d visibleCols=%d", l1.maxHeaders, l1.dataRowCount, len(l1.visibleCols))
+	}
+
+	lChanged := computeTableLayout(sheet, modeChanged, changedCols, 12)
+	if lChanged == l1 || lChanged.dataRowCount != 2 || len(lChanged.visibleCols) != 3 {
+		t.Fatalf("unexpected layout for modeChanged: dataRowCount=%d visibleCols=%d", lChanged.dataRowCount, len(lChanged.visibleCols))
+	}
+	if lChanged2 := computeTableLayout(sheet, modeChanged, changedCols, 12); lChanged2 != lChanged {
+		t.Fatal("computeTableLayout did not hit cache after mode toggle")
+	}
+	if lFont := computeTableLayout(sheet, modeAll, changedCols, 14); lFont == l1 {
+		t.Fatal("computeTableLayout ignored fontCaption key change")
+	}
+
+	if got := visualTextUnits(""); got != 0 {
+		t.Fatalf("visualTextUnits(empty) = %d, want 0", got)
+	}
+	if got := visualTextUnits("ab\n中文1"); got != 5 {
+		t.Fatalf("visualTextUnits(multiline CJK) = %d, want 5", got)
+	}
+	if got := columnStickySubtitle(sheet.Columns[0], 0); got != "主键描述" {
+		t.Fatalf("columnStickySubtitle = %q, want %q", got, "主键描述")
+	}
+	if got := columnStickySubtitle(sheet.Columns[1], 0); got != "" {
+		t.Fatalf("columnStickySubtitle(plain) = %q, want empty", got)
+	}
 }
