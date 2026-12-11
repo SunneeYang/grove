@@ -2,21 +2,16 @@
 set -euo pipefail
 
 # Verifies and publishes all 4 platform VSIXs for sunneeyang.grove-git to
-# VS Code Marketplace and/or Open VSX without ever persisting tokens.
+# VS Code Marketplace and/or Open VSX via GitHub Actions OIDC Trusted Publishing.
 #
 # Usage:
-#   scripts/publish-vscode.sh [--publish marketplace|openvsx|all] [--dir dist/release-v0.5.0] [--azure-credential]
-#
-# Environment variables (only required for matching --publish target):
-#   VSCE_PAT  Personal Access Token for VS Code Marketplace (omit when using --azure-credential)
-#   OVSX_PAT  Personal Access Token for Open VSX (open-vsx.org)
+#   scripts/publish-vscode.sh [--publish marketplace|openvsx|all] [--dir dist/release-v0.5.0]
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 EXT_DIR="$ROOT_DIR/extensions/vscode"
 VERSION="${VERSION:-0.5.0}"
 RELEASE_DIR="${RELEASE_DIR:-$ROOT_DIR/dist/release-v${VERSION}}"
 PUBLISH_TARGET=""
-AZURE_CREDENTIAL=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -28,12 +23,8 @@ while [ $# -gt 0 ]; do
       RELEASE_DIR="${2:-}"
       shift 2
       ;;
-    --azure-credential)
-      AZURE_CREDENTIAL=1
-      shift
-      ;;
     -h|--help)
-      sed -n '4,13p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '4,8p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -45,11 +36,6 @@ done
 
 if [ -n "$PUBLISH_TARGET" ] && [ "$PUBLISH_TARGET" != "marketplace" ] && [ "$PUBLISH_TARGET" != "openvsx" ] && [ "$PUBLISH_TARGET" != "all" ]; then
   echo "Invalid --publish target: $PUBLISH_TARGET (expected marketplace, openvsx, or all)" >&2
-  exit 1
-fi
-
-if [ "$AZURE_CREDENTIAL" = "1" ] && [ "$PUBLISH_TARGET" != "marketplace" ] && [ "$PUBLISH_TARGET" != "all" ]; then
-  echo "--azure-credential can only be used with --publish marketplace or all" >&2
   exit 1
 fi
 
@@ -89,45 +75,32 @@ if [ -f "$RELEASE_DIR/SHA256SUMS.txt" ]; then
 fi
 
 if [ -z "$PUBLISH_TARGET" ]; then
-  echo "Verification passed (dry check — nothing uploaded). Pass --publish marketplace|openvsx|all to upload."
+  echo "Verification passed (dry check — nothing uploaded). Pass --publish marketplace|openvsx|all in GitHub Actions to upload."
   exit 0
 fi
 
-if [ "$PUBLISH_TARGET" = "marketplace" ] || [ "$PUBLISH_TARGET" = "all" ]; then
-  if [ "$AZURE_CREDENTIAL" != "1" ] && [ -z "${VSCE_PAT:-}" ]; then
-    echo "VSCE_PAT is not set (or pass --azure-credential). Refusing interactive prompt." >&2
-    exit 1
-  fi
-fi
-
-if [ "$PUBLISH_TARGET" = "openvsx" ] || [ "$PUBLISH_TARGET" = "all" ]; then
-  if [ -z "${OVSX_PAT:-}" ]; then
-    echo "OVSX_PAT is not set. Refusing interactive prompt." >&2
-    exit 1
-  fi
+if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+  echo "Trusted publishing requires GitHub Actions OIDC env vars (ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN; grant permissions: id-token: write)." >&2
+  exit 1
 fi
 
 if [ "$PUBLISH_TARGET" = "marketplace" ] || [ "$PUBLISH_TARGET" = "all" ]; then
-  echo "==> Publishing 4 platform VSIXs to VS Code Marketplace (sunneeyang.grove-git v${VERSION})..."
+  echo "==> Publishing 4 platform VSIXs to VS Code Marketplace via OIDC (sunneeyang.grove-git v${VERSION})..."
   for f in "${VSIX_FILES[@]}"; do
     echo " -> $(basename "$f")"
-    if [ "$AZURE_CREDENTIAL" = "1" ]; then
-      env -u VSCE_PAT -u OVSX_PAT npx --yes @vscode/vsce publish --azure-credential --packagePath "$f"
-    else
-      env -u OVSX_PAT VSCE_PAT="$VSCE_PAT" npx --yes @vscode/vsce publish --packagePath "$f"
-    fi
+    env -u VSCE_PAT -u OVSX_PAT npx --yes @vscode/vsce publish --oidc --skip-duplicate --packagePath "$f"
   done
 fi
 
 if [ "$PUBLISH_TARGET" = "openvsx" ] || [ "$PUBLISH_TARGET" = "all" ]; then
   OVSX_TIMEOUT_MS="${OVSX_TIMEOUT:-180000}"
-  echo "==> Publishing 4 platform VSIXs to Open VSX (sunneeyang.grove-git v${VERSION}, timeout=${OVSX_TIMEOUT_MS}ms)..."
+  echo "==> Publishing 4 platform VSIXs to Open VSX via OIDC (sunneeyang.grove-git v${VERSION}, timeout=${OVSX_TIMEOUT_MS}ms)..."
   for f in "${VSIX_FILES[@]}"; do
     echo " -> $(basename "$f")"
     attempt=1
     while true; do
-      if env -u VSCE_PAT OVSX_PAT="$OVSX_PAT" OVSX_TIMEOUT="$OVSX_TIMEOUT_MS" NODE_USE_ENV_PROXY=1 \
-        npx --yes ovsx --registryUrl https://open-vsx.org publish --skip-duplicate "$f"; then
+      if env -u VSCE_PAT -u OVSX_PAT OVSX_TIMEOUT="$OVSX_TIMEOUT_MS" NODE_USE_ENV_PROXY=1 \
+        npx --yes ovsx --registryUrl https://open-vsx.org publish --trusted-publishing --skip-duplicate "$f"; then
         break
       fi
       if [ "$attempt" -ge 3 ]; then

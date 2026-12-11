@@ -1,0 +1,130 @@
+name: Publish VS Code Extension
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Registry to publish to
+        type: choice
+        default: all
+        options:
+          - all
+          - marketplace
+          - openvsx
+
+permissions: {}
+
+concurrency:
+  group: publish-vscode-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            extensions/vscode/package-lock.json
+            extensions/vscode/webview/package-lock.json
+
+      - name: Resolve version
+        id: meta
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(node -p "require('./extensions/vscode/package.json').version")"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies and test
+        run: |
+          npm --prefix extensions/vscode ci
+          npm --prefix extensions/vscode/webview ci
+          make vscode-test
+
+      - name: Package platform VSIXs
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          OUT_DIR="$PWD/dist/release-v${VERSION}"
+          mkdir -p "$OUT_DIR"
+          for target in darwin-arm64 darwin-x64 win32-x64 win32-arm64; do
+            VERSION="$VERSION" OUT_DIR="$OUT_DIR" SKIP_WEB_BUILD=1 ./scripts/package-vscode.sh "$target"
+          done
+          (cd "$OUT_DIR" && shasum -a 256 grove-vscode-v${VERSION}-*.vsix > SHA256SUMS.txt)
+          VERSION="$VERSION" ./scripts/publish-vscode.sh --dir "$OUT_DIR"
+
+      - name: Upload VSIX bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: grove-vscode-v${{ steps.meta.outputs.version }}
+          path: dist/release-v${{ steps.meta.outputs.version }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-marketplace:
+    needs: build
+    if: inputs.target != 'openvsx'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download VSIX bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: grove-vscode-v${{ needs.build.outputs.version }}
+          path: dist/release-v${{ needs.build.outputs.version }}
+
+      - name: Publish to VS Code Marketplace (OIDC)
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: ./scripts/publish-vscode.sh --publish marketplace --dir "dist/release-v${VERSION}"
+
+  publish-openvsx:
+    needs: build
+    if: inputs.target != 'marketplace'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Download VSIX bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: grove-vscode-v${{ needs.build.outputs.version }}
+          path: dist/release-v${{ needs.build.outputs.version }}
+
+      - name: Publish to Open VSX (OIDC)
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: ./scripts/publish-vscode.sh --publish openvsx --dir "dist/release-v${VERSION}"

@@ -2,6 +2,7 @@
 /dist/
 /.cache/
 *.app/
+.DS_Store
 coverage.out
 coverage.html
 *.coverprofile

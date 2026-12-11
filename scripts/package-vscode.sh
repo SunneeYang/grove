@@ -11,7 +11,6 @@ set -euo pipefail
 #   darwin-x64   (default on Intel macOS)
 #   win32-x64
 #   win32-arm64
-#   universal    (bundles darwin-arm64, darwin-x64, win32-x64, win32-arm64 into one VSIX)
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 EXT_DIR="$ROOT_DIR/extensions/vscode"
@@ -35,61 +34,43 @@ default_target() {
 
 TARGET="${1:-$(default_target)}"
 
-build_sidecar() {
-  local goos="$1" goarch="$2" node_dir="$3" bin_name="$4"
-  echo "==> Building Grove sidecar binary for ${goos}/${goarch}..."
-  mkdir -p "$EXT_DIR/bin/$node_dir"
-  (
-    cd "$ROOT_DIR"
-    GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
-      go build -trimpath -tags "$GRAMMAR_TAGS" -ldflags="-s -w" \
-      -o "$EXT_DIR/bin/$node_dir/$bin_name" ./cmd/grove
-  )
-  if [ "$goos" != "windows" ]; then
-    chmod +x "$EXT_DIR/bin/$node_dir/$bin_name"
-  fi
-}
-
-rm -rf "$EXT_DIR/bin"
-mkdir -p "$DIST_DIR"
-
-VSCE_TARGET_ARGS=()
 case "$TARGET" in
-  universal)
-    build_sidecar darwin  arm64 darwin-arm64 grove
-    build_sidecar darwin  amd64 darwin-x64   grove
-    build_sidecar windows amd64 win32-x64    grove.exe
-    build_sidecar windows arm64 win32-arm64  grove.exe
-    ;;
   darwin-arm64)
-    build_sidecar darwin arm64 darwin-arm64 grove
-    VSCE_TARGET_ARGS=(--target "$TARGET")
+    GOOS=darwin; GOARCH=arm64; NODE_DIR="darwin-arm64"; BIN_NAME="grove"
     ;;
   darwin-x64)
-    build_sidecar darwin amd64 darwin-x64 grove
-    VSCE_TARGET_ARGS=(--target "$TARGET")
+    GOOS=darwin; GOARCH=amd64; NODE_DIR="darwin-x64"; BIN_NAME="grove"
     ;;
   win32-x64)
-    build_sidecar windows amd64 win32-x64 grove.exe
-    VSCE_TARGET_ARGS=(--target "$TARGET")
+    GOOS=windows; GOARCH=amd64; NODE_DIR="win32-x64"; BIN_NAME="grove.exe"
     ;;
   win32-arm64)
-    build_sidecar windows arm64 win32-arm64 grove.exe
-    VSCE_TARGET_ARGS=(--target "$TARGET")
+    GOOS=windows; GOARCH=arm64; NODE_DIR="win32-arm64"; BIN_NAME="grove.exe"
     ;;
   linux-x64)
-    build_sidecar linux amd64 linux-x64 grove
-    VSCE_TARGET_ARGS=(--target "$TARGET")
+    GOOS=linux; GOARCH=amd64; NODE_DIR="linux-x64"; BIN_NAME="grove"
     ;;
   linux-arm64)
-    build_sidecar linux arm64 linux-arm64 grove
-    VSCE_TARGET_ARGS=(--target "$TARGET")
+    GOOS=linux; GOARCH=arm64; NODE_DIR="linux-arm64"; BIN_NAME="grove"
     ;;
   *)
     echo "Unsupported VS Code target: $TARGET" >&2
     exit 1
     ;;
 esac
+
+echo "==> Building Grove sidecar binary for $GOOS/$GOARCH..."
+rm -rf "$EXT_DIR/bin"
+mkdir -p "$EXT_DIR/bin/$NODE_DIR" "$DIST_DIR"
+(
+  cd "$ROOT_DIR"
+  GOOS="$GOOS" GOARCH="$GOARCH" CGO_ENABLED=0 \
+    go build -trimpath -tags "$GRAMMAR_TAGS" -ldflags="-s -w" \
+    -o "$EXT_DIR/bin/$NODE_DIR/$BIN_NAME" ./cmd/grove
+)
+if [ "$GOOS" != "windows" ]; then
+  chmod +x "$EXT_DIR/bin/$NODE_DIR/$BIN_NAME"
+fi
 
 if [ "$SKIP_WEB_BUILD" != "1" ]; then
   echo "==> Building Extension Host and React 19 Webview..."
@@ -109,7 +90,7 @@ echo "==> Packaging VSIX -> $OUT_VSIX"
 (
   cd "$EXT_DIR"
   npx --yes @vscode/vsce package \
-    ${VSCE_TARGET_ARGS[@]+"${VSCE_TARGET_ARGS[@]}"} \
+    --target "$TARGET" \
     --no-dependencies \
     --out "$OUT_VSIX"
 )
