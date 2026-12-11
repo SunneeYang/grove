@@ -11,6 +11,7 @@ import (
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/config"
 	"grove/internal/remote/peer"
+	remoteruntime "grove/internal/remote/runtime"
 	"grove/internal/remote/ssh"
 )
 
@@ -51,7 +52,7 @@ func addComputerModal(read func() *ViewModel, palette func() theme.Palette, act 
 
 	submitPeer := func() {
 		raw := strings.TrimSpace(invite.Peek())
-		if _, err := peer.ParseInvite(raw); err != nil {
+		if _, err := remoteruntime.ParseInvite(raw); err != nil {
 			localErr.Set(err.Error())
 			return
 		}
@@ -81,7 +82,7 @@ func addComputerModal(read func() *ViewModel, palette func() theme.Palette, act 
 			RemoteBin:    bin,
 			UploadSource: src,
 		}
-		if err := ssh.ValidateHostConfig(hc); err != nil {
+		if err := remoteruntime.ValidateSSHHostConfig(hc); err != nil {
 			localErr.Set(err.Error())
 			return
 		}
@@ -149,7 +150,7 @@ func addComputerModal(read func() *ViewModel, palette func() theme.Palette, act 
 									if raw == "" {
 										return
 									}
-									parsed, err := peer.ParseInvite(raw)
+									parsed, err := remoteruntime.ParseInvite(raw)
 									if err != nil {
 										ui.Text(err.Error()).Style(s.FontSize(p.FontCaption), s.TextColor(p.Danger))
 										return
@@ -293,7 +294,7 @@ func addComputerModal(read func() *ViewModel, palette func() theme.Palette, act 
 							ssh.ValidateUploadSource(strings.TrimSpace(uploadSource.Get())) != nil
 						modalActionButton(p, "Probe Server", BtnPrimary, disabled, submitSSH)
 					} else {
-						_, parseErr := peer.ParseInvite(strings.TrimSpace(invite.Get()))
+						_, parseErr := remoteruntime.ParseInvite(strings.TrimSpace(invite.Get()))
 						modalActionButton(p, "Pair & Connect", BtnPrimary, busy() || parseErr != nil, submitPeer)
 					}
 				})

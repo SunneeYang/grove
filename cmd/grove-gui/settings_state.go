@@ -633,6 +633,9 @@ func (c *Controller) saveSettings() {
 			changed = true
 		}
 		c.mu.Unlock()
+		if oldServices != nil && c.remoteMgr != nil {
+			c.remoteMgr.SetLocalServices(services, &live)
+		}
 		if oldServices != nil {
 			oldServices.CloseReplaced(services)
 		}
@@ -653,15 +656,8 @@ func (c *Controller) saveSettings() {
 
 func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *app.Services, repos []model.RepoSummary, rescan bool) *app.Services {
 	old := c.services.Swap(services)
-	if c.hosts != nil {
-		c.hosts.Update(app.LocalHostID, func(s *app.HostSession) {
-			s.Services = services
-		})
-	}
-	if c.peerHost != nil && !slices.Equal(before.Roots, cfg.Roots) {
-		ph := c.peerHost
-		roots := slices.Clone(cfg.Roots)
-		c.startLocked(func() { _ = ph.UpdateRoots(roots) })
+	if c.remoteMgr != nil {
+		c.remoteMgr.SetLocalServices(services, nil)
 	}
 	wsChanged := old.Workspace != services.Workspace
 	if wsChanged {
@@ -688,6 +684,7 @@ func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *a
 				delete(c.healthStatus, k)
 			}
 		}
+		c.syncLocalHostStateLocked(false, true, false)
 	}
 	c.syncReposLocked(repos)
 	if rescan {

@@ -16,6 +16,7 @@ import (
 	"grove/internal/config"
 	"grove/internal/remote/netscan"
 	"grove/internal/remote/peer"
+	remoteruntime "grove/internal/remote/runtime"
 )
 
 var settingsRemoteSearch = [][]string{
@@ -220,15 +221,7 @@ func settingsRemote(read func() *ViewModel, palette settingsPalette, act Actions
 									for _, iface := range rs.Interfaces {
 										ifc := iface
 										checked := slices.ContainsFunc(addrs, func(a string) bool {
-											if a == ifc.IP {
-												return true
-											}
-											hp, _, err := netscan.ParseBindAddress(a, port)
-											if err != nil {
-												return false
-											}
-											want, _, _ := netscan.ParseBindAddress(ifc.IP, port)
-											return hp == want
+											return remoteruntime.ListenAddrMatchesIP(a, ifc.IP, port)
 										})
 										hp, _, _ := netscan.ParseBindAddress(ifc.IP, port)
 										bs, hasBind := bindByAddr[hp]
@@ -238,11 +231,7 @@ func settingsRemote(read func() *ViewModel, palette settingsPalette, act Actions
 												next := currentAddrs()
 												if checked {
 													next = slices.DeleteFunc(next, func(a string) bool {
-														if a == ifc.IP {
-															return true
-														}
-														ahp, _, err := netscan.ParseBindAddress(a, port)
-														return err == nil && ahp == hp
+														return remoteruntime.ListenAddrMatchesIP(a, ifc.IP, port)
 													})
 												} else {
 													next = append(next, ifc.IP)

@@ -28,9 +28,7 @@ import (
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
 	"grove/internal/core/worktree"
-	"grove/internal/remote/peer"
-	"grove/internal/remote/server"
-	"grove/internal/remote/ssh"
+	remoteruntime "grove/internal/remote/runtime"
 )
 
 const (
@@ -115,21 +113,18 @@ type Controller struct {
 	maintenanceModalID                                                     uint64
 	diffForced                                                             bool
 
-	hosts                  *app.HostManager
-	hostRuntimes           map[string]*remoteHostRuntime
-	hostRetrySec           map[string]int
-	hostReposVer           uint64
-	peerAuthDir            string
-	peerStore              *peer.Store
-	peerClient             *peer.Client
-	peerHost               *server.PeerHost
-	peerStatusStop         context.CancelFunc
-	pairingStop            context.CancelFunc
-	sshConsentSem          chan struct{}
-	sshConsentID           uint64
-	sshConsentWait         *sshConsentWaiter
-	sshBootstrapperFactory func(prompter ssh.ConsentPrompter) *ssh.Bootstrapper
-	addComputerID          uint64
+	remoteMgr        *remoteruntime.Manager
+	hostSnapshots    []remoteruntime.HostSnapshot
+	lastSnapRepoOps  map[string]map[string]model.RepoOperationKind
+	localSyncRepos   bool
+	localSyncHealth  bool
+	localSyncOps     bool
+	localSyncRunning bool
+	pairingStop      context.CancelFunc
+	sshConsentSem    chan struct{}
+	sshConsentID     uint64
+	sshConsentWait   *sshConsentWaiter
+	addComputerID    uint64
 }
 
 func (c *Controller) branchService() app.BranchService   { return c.services.Load().Branch }
@@ -167,7 +162,7 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws app.WorkspaceServic
 	return newControllerWithServices(cfg, bus, svcs, cfgPath, onChange, onDirtyCountChange)
 }
 
-func newControllerWithServices(cfg *config.Config, bus *eventbus.Bus, svcs *app.Services, cfgPath string, onChange func(), onDirtyCountChange func(int)) *Controller {
+func newControllerWithServices(cfg *config.Config, bus *eventbus.Bus, svcs *app.Services, cfgPath string, onChange func(), onDirtyCountChange func(int), remoteOpts ...func(*remoteruntime.Options)) *Controller {
 	ctx, cancel := context.WithCancel(context.Background())
 	initialConfig := cfg.Clone()
 	if initialConfig.UI.Appearance == "" {
@@ -206,7 +201,7 @@ func newControllerWithServices(cfg *config.Config, bus *eventbus.Bus, svcs *app.
 		})
 	}
 	c.services.Store(svcs)
-	c.initMultiHostLocked(&initialConfig, svcs)
+	c.initMultiHostLocked(&initialConfig, svcs, remoteOpts...)
 	if repoWatcher, err := workspace.NewRepoWatcher(250*time.Millisecond, c.onRepoChanged); err != nil {
 		log.Printf("Grove repository watcher: %v", err)
 	} else {
@@ -232,10 +227,13 @@ func (c *Controller) Close() {
 	c.closeAskPassLocked()
 	c.closeRemoteLocked()
 	c.cancel()
+	rm := c.remoteMgr
 	c.mu.Unlock()
+	if rm != nil {
+		rm.Close()
+	}
 	c.watcher.Close()
 	c.jobs.Wait()
-	c.closePeerHostAfterWait()
 	c.services.Load().Close()
 }
 
@@ -408,31 +406,18 @@ func (c *Controller) syncHostReposLocked(hostID string, repos []model.RepoSummar
 		}
 		workspace.SortRepos(repos, c.vm.Config.Groups.Order)
 	}
-	for i := range repos {
-		repo := &repos[i]
-		if repo.HealthStatus != model.HealthError {
-			if status, ok := c.healthStatus[views.HostScopedKey(hostID, repo.Path)]; ok {
-				repo.HealthStatus = status
-			}
-			if repo.HealthStatus == model.HealthOK &&
-				slices.ContainsFunc(repo.Worktrees, func(wt model.WorktreeInfo) bool { return wt.IsPrunable }) {
-				repo.HealthStatus = model.HealthWarn
-			}
-		}
-	}
+	c.applyHealthOverridesLocked(hostID, repos)
 	if hostID == app.LocalHostID {
 		c.repos = repos
 		c.reposVersion++
-		if c.hosts != nil {
-			c.hosts.SetRepos(app.LocalHostID, repos)
-		}
 		c.watcher.QueueRepos(c.repos, c.vm.Scanning)
-	} else if c.hosts != nil {
-		c.hosts.SetRepos(hostID, repos)
+		c.syncLocalHostStateLocked(true, false, false)
+	} else {
+		c.updateRemoteSnapshotReposLocked(hostID, repos)
 	}
-	c.hostReposVer++
 	c.vm.SidebarRevision++
 	c.recomputeTotalsLocked()
+	c.vm.Hosts = c.buildHostSectionsLocked()
 
 	if c.vm.SelectedRepoPath == "" || c.selectedHostIDLocked() != hostID {
 		return
@@ -455,6 +440,7 @@ func (c *Controller) setRepoOperationLocked(path string, kind model.RepoOperatio
 }
 
 func (c *Controller) setHostRepoOperationLocked(hostID, path string, kind model.RepoOperationKind) {
+	hostID = cmp.Or(hostID, app.LocalHostID)
 	key := views.HostScopedKey(hostID, path)
 	prev, exists := c.vm.RepoOperations[key]
 	if kind == model.OpNone {
@@ -465,6 +451,9 @@ func (c *Controller) setHostRepoOperationLocked(hostID, path string, kind model.
 		delete(next, key)
 		c.vm.RepoOperations = next
 		c.vm.SidebarRevision++
+		if hostID == app.LocalHostID {
+			c.syncLocalHostStateLocked(false, false, true)
+		}
 		return
 	}
 	if exists && prev == kind {
@@ -477,6 +466,9 @@ func (c *Controller) setHostRepoOperationLocked(hostID, path string, kind model.
 	next[key] = kind
 	c.vm.RepoOperations = next
 	c.vm.SidebarRevision++
+	if hostID == app.LocalHostID {
+		c.syncLocalHostStateLocked(false, false, true)
+	}
 }
 
 func (c *Controller) setFileFilterLocked(query string) {
@@ -551,16 +543,13 @@ func (c *Controller) repoOnHostLocked(hostID, path string) *model.RepoSummary {
 		}
 		return nil
 	}
-	if c.hosts == nil {
-		return nil
-	}
-	sess, ok := c.hosts.Get(hostID)
+	snap, ok := c.hostSnapshotLocked(hostID)
 	if !ok {
 		return nil
 	}
-	for i := range sess.Repos {
-		if sess.Repos[i].Path == path {
-			r := sess.Repos[i]
+	for i := range snap.Repos {
+		if snap.Repos[i].Path == path {
+			r := snap.Repos[i]
 			return &r
 		}
 	}
@@ -1269,13 +1258,13 @@ func (c *Controller) refreshLocked(all bool) bool {
 		c.invalidateWorktreeCacheLocked(targetHostID, path)
 	}
 	ws := targetSvcs.Workspace
-	if all && c.hosts != nil {
-		for _, sess := range c.hosts.List() {
-			if sess.Meta.ID == app.LocalHostID || sess.Services == nil || sess.Status != app.HostOnline {
+	if all && c.remoteMgr != nil {
+		for _, snap := range c.hostSnapshots {
+			if snap.IsLocal || snap.Status != app.HostOnline {
 				continue
 			}
-			rid, rsvcs := sess.Meta.ID, sess.Services
-			c.startLocked(func() { c.scanRemoteHost(c.ctx, rid, rsvcs) })
+			rid := snap.Meta.ID
+			c.startLocked(func() { _, _ = c.remoteMgr.RefreshHost(c.ctx, rid) })
 		}
 	}
 	c.startLocked(func() {
@@ -1317,6 +1306,7 @@ func (c *Controller) refreshLocked(all bool) bool {
 					}
 				}
 				c.vm.RepoOperations = nextOps
+				c.syncLocalHostStateLocked(false, false, true)
 			}
 			if sameWS {
 				c.syncHostReposLocked(targetHostID, cached)
@@ -1366,11 +1356,11 @@ func (c *Controller) selectHostTarget(hostID, repoPath, worktreePath string) {
 			hostID = c.selectedHostIDLocked()
 		}
 		repo := c.repoOnHostLocked(hostID, repoPath)
-		if repo == nil && c.hosts != nil {
+		if repo == nil {
 			// Fallback: search other hosts if caller didn't specify hostID (e.g. batch report jump).
-			for _, sess := range c.hosts.List() {
-				if r := c.repoOnHostLocked(sess.Meta.ID, repoPath); r != nil {
-					hostID = sess.Meta.ID
+			for _, snap := range c.hostSnapshots {
+				if r := c.repoOnHostLocked(snap.Meta.ID, repoPath); r != nil {
+					hostID = snap.Meta.ID
 					repo = r
 					break
 				}
@@ -2708,20 +2698,16 @@ func (c *Controller) batchHost(hostID, group, operation string) {
 
 		if hostID == "" {
 			collectHost(app.LocalHostID, c.repos)
-			if c.hosts != nil {
-				for _, sess := range c.hosts.List() {
-					if sess.Meta.ID == app.LocalHostID || sess.Status != app.HostOnline {
-						continue
-					}
-					collectHost(sess.Meta.ID, sess.Repos)
+			for _, snap := range c.hostSnapshots {
+				if snap.IsLocal || snap.Status != app.HostOnline {
+					continue
 				}
+				collectHost(snap.Meta.ID, snap.Repos)
 			}
 		} else if hostID == app.LocalHostID {
 			collectHost(app.LocalHostID, c.repos)
-		} else if c.hosts != nil {
-			if sess, ok := c.hosts.Get(hostID); ok && sess.Status == app.HostOnline {
-				collectHost(hostID, sess.Repos)
-			}
+		} else if snap, ok := c.hostSnapshotLocked(hostID); ok && snap.Status == app.HostOnline {
+			collectHost(hostID, snap.Repos)
 		}
 
 		if totalPaths == 0 {
@@ -2763,6 +2749,8 @@ func (c *Controller) batchHost(hostID, group, operation string) {
 					var err error
 					if operation == "pull" {
 						res, err = t.ws.BatchPullFF(ctx, t.paths)
+					} else if group == "" && c.remoteMgr != nil {
+						res, err = c.remoteMgr.FetchHost(ctx, t.hostID)
 					} else {
 						res, err = t.ws.BatchFetch(ctx, t.paths)
 					}
@@ -3292,8 +3280,9 @@ func (c *Controller) loadHealthLocked() {
 		c.healthStatus[views.HostScopedKey(hostID, repo)] = report.Status
 		if hostID == app.LocalHostID {
 			c.syncReposLocked(slices.Clone(c.repos))
-		} else if sess, ok := c.hosts.Get(hostID); ok {
-			c.syncHostReposLocked(hostID, sess.Repos)
+			c.syncLocalHostStateLocked(false, true, false)
+		} else if snap, ok := c.hostSnapshotLocked(hostID); ok {
+			c.syncHostReposLocked(hostID, slices.Clone(snap.Repos))
 		}
 		c.showErrorLocked(err)
 	})

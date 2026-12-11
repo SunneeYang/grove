@@ -13,6 +13,7 @@ import (
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
 	"grove/internal/remote/peer"
+	remoteruntime "grove/internal/remote/runtime"
 	"grove/internal/remote/server"
 	"grove/internal/remote/ssh"
 )
@@ -98,10 +99,10 @@ func TestControllerPeerHostPairConnectAndIsolation(t *testing.T) {
 	localBus := eventbus.New()
 	localSvcs := app.NewServices(localCfg, localBus)
 
-	ctrl := newControllerWithServices(localCfg, localBus, localSvcs, cfgPath, nil, nil)
-	ctrl.mu.Lock()
-	ctrl.peerAuthDir = filepath.Join(t.TempDir(), "client-auth")
-	ctrl.mu.Unlock()
+	clientAuthDir := filepath.Join(t.TempDir(), "client-auth")
+	ctrl := newControllerWithServices(localCfg, localBus, localSvcs, cfgPath, nil, nil, func(opts *remoteruntime.Options) {
+		opts.AuthStoreDir = clientAuthDir
+	})
 	t.Cleanup(ctrl.Close)
 
 	act := ctrl.Actions()
@@ -209,8 +210,7 @@ func TestControllerPeerHostPairConnectAndIsolation(t *testing.T) {
 	// Remote AskPass context propagation round-trip.
 	askPassDone := make(chan gitexec.AskPassResponse, 1)
 	go func() {
-		handler := ctrl.makeRemoteAskPass("Remote Workstation")
-		resp, err := handler(context.Background(), "git fetch", gitexec.AskPassRequest{
+		resp, err := ctrl.handleRemoteAskPass(context.Background(), remoteHostID, "Remote Workstation", "git fetch", gitexec.AskPassRequest{
 			Prompt:   "Password:",
 			Kind:     gitexec.AskPassHTTPSSecret,
 			IsSecret: true,
@@ -227,6 +227,34 @@ func TestControllerPeerHostPairConnectAndIsolation(t *testing.T) {
 	if resp := <-askPassDone; resp.Cancelled || resp.Value != "secret-token" {
 		t.Fatalf("remote AskPass resp = %+v", resp)
 	}
+
+	// Disconnect, Reconnect, FetchHost, and RemoveRemoteHost round-trip via remoteruntime.Manager.
+	act.DisconnectHost(remoteHostID)
+	waitForVM(t, ctrl, "remote peer host disconnected", func(vm views.ViewModel) bool {
+		for _, h := range vm.Hosts {
+			if h.Meta.ID == remoteHostID {
+				return h.Status == app.HostOffline
+			}
+		}
+		return false
+	})
+	act.ReconnectHost(remoteHostID)
+	waitForVM(t, ctrl, "remote peer host reconnected", func(vm views.ViewModel) bool {
+		for _, h := range vm.Hosts {
+			if h.Meta.ID == remoteHostID {
+				return h.Status == app.HostOnline && h.RepoCount == 1
+			}
+		}
+		return false
+	})
+	act.FetchHost(remoteHostID)
+	waitForVM(t, ctrl, "remote host fetch completed", func(vm views.ViewModel) bool {
+		return !vm.BatchRunning && vm.LastBatch != nil && vm.LastBatch.Operation == "fetch"
+	})
+	act.RemoveRemoteHost(remoteHostID)
+	waitForVM(t, ctrl, "remote peer host removed", func(vm views.ViewModel) bool {
+		return len(vm.Hosts) == 1 && vm.TotalRepos == 1
+	})
 }
 
 func containsSubstr(s, sub string) bool {
