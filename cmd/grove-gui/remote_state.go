@@ -956,6 +956,10 @@ func (c *Controller) applyHealthOverridesLocked(hostID string, repos []model.Rep
 }
 
 func (c *Controller) applyHostSnapshotsLocked(snapshots []remoteruntime.HostSnapshot) {
+	prevByID := make(map[string]remoteruntime.HostSnapshot, len(c.hostSnapshots))
+	for _, prev := range c.hostSnapshots {
+		prevByID[prev.Meta.ID] = prev
+	}
 	present := make(map[string]bool, len(snapshots))
 	for i := range snapshots {
 		snap := &snapshots[i]
@@ -963,6 +967,12 @@ func (c *Controller) applyHostSnapshotsLocked(snapshots []remoteruntime.HostSnap
 		present[hid] = true
 		if snap.IsLocal {
 			continue
+		}
+		if snap.Status == app.HostError && strings.TrimSpace(snap.LastError) != "" {
+			prev := prevByID[hid]
+			if prev.Status != app.HostError || prev.LastError != snap.LastError {
+				c.toastLocked(views.ToastError, cmp.Or(snap.Meta.Name, hid)+": "+snap.LastError)
+			}
 		}
 		c.applyHealthOverridesLocked(hid, snap.Repos)
 		if snap.RepoOperations != nil {

@@ -929,3 +929,91 @@ func TestPlanReuseRunningAndRootsCoverage(t *testing.T) {
 		t.Fatalf("expected PlanStartStdio without consent for uncovered root, got %+v", p2)
 	}
 }
+
+func TestDefaultReleaseBaseURL(t *testing.T) {
+	want := "https://github.com/SunneeYang/grove/releases/download"
+	if DefaultReleaseBaseURL != want {
+		t.Fatalf("DefaultReleaseBaseURL = %q, want %q", DefaultReleaseBaseURL, want)
+	}
+}
+
+func TestNoisyShellStdoutDuringProbeAndSelfCheck(t *testing.T) {
+	localeNoise := "/etc/profile.d/lang.sh: line 29: warning: setlocale: LC_TIME: cannot change locale (en_US.UTF-8)\nmanpath: can't set the locale; make sure $LC_* and $LANG are correct\n"
+
+	// 1) Leading and trailing shell warnings around uname -sm must still detect Linux/arch (and Darwin).
+	osName, arch, err := parseUnameSM(localeNoise + "Linux x86_64\n" + localeNoise)
+	if err != nil || osName != "linux" || arch != "amd64" {
+		t.Fatalf("parseUnameSM with noise = (%q, %q, %v), want (linux, amd64, nil)", osName, arch, err)
+	}
+	if _, _, err := parseUnameSM(localeNoise + "Darwin arm64\n"); !errors.Is(err, ErrNonLinuxHost) {
+		t.Fatalf("parseUnameSM Darwin with noise = %v, want ErrNonLinuxHost", err)
+	}
+
+	// 2) Probe with real remote-serve --protocol-info output + JumpServer trailing stdout warnings
+	// must parse DiskVersion AND NOT falsely report DaemonRunning when no socket exists.
+	cacheDir := t.TempDir()
+	binPayload := []byte("ELF-fake-v0.5.0-binary")
+	if err := writeFileAtomic(filepath.Join(cacheDir, "v0.5.0", "grove-linux-amd64"), binPayload, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	uploaded := false
+	runner := &fakeRunner{
+		onRun: func(_ context.Context, _ string, args []string, stdin []byte) (CommandResult, error) {
+			cmd := args[len(args)-1]
+			switch {
+			case cmd == "uname -sm":
+				return CommandResult{Stdout: []byte("Linux x86_64\n" + localeNoise)}, nil
+			case strings.Contains(cmd, "command -v grove"):
+				if !uploaded {
+					return CommandResult{Stdout: []byte(localeNoise)}, nil
+				}
+				return CommandResult{Stdout: []byte("BIN:/home/dev/.grove/bin/grove-v0.5.0\n" + localeNoise)}, nil
+			case strings.Contains(cmd, "mv -f ~/.grove/bin/.grove-v0.5.0.tmp.$$ ~/.grove/bin/grove-v0.5.0"):
+				if !bytes.Equal(stdin, binPayload) {
+					t.Fatalf("uploaded payload mismatch")
+				}
+				uploaded = true
+				return CommandResult{Stdout: []byte(localeNoise)}, nil
+			case strings.Contains(cmd, "remote-serve --protocol-info"):
+				// Real `grove remote-serve --protocol-info` outputs daemon_managed and socket_path defaults even without a daemon.
+				return CommandResult{Stdout: []byte(`{"version":"0.5.0","protocol_version":1,"daemon_managed":"self","socket_path":"/home/dev/.grove/run/grove.sock","roots":["/home/dev/work"]}` + "\n" + localeNoise)}, nil
+			default:
+				t.Fatalf("unexpected remote command: %s", cmd)
+				return CommandResult{}, nil
+			}
+		},
+	}
+
+	b := &Bootstrapper{
+		ClientVersion:  "0.5.0",
+		ClientProtocol: 1,
+		Runner:         runner,
+		Prompter:       &fakePrompter{uploadDecision: true},
+		CacheDir:       cacheDir,
+	}
+	cfg := config.HostConfig{ID: "dev", Name: "dev", Kind: config.HostKindSSH, SSHTarget: "dev", Roots: []string{"/home/dev"}}
+
+	// Upload + self-check must succeed despite trailing locale warnings on stdout.
+	res, err := b.Connect(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Connect with noisy stdout upload failed: %v", err)
+	}
+	_ = res.Pipe.Close()
+	if !res.Uploaded {
+		t.Fatalf("expected res.Uploaded = true")
+	}
+
+	// Subsequent Probe on the uploaded host (still no daemon socket) must recognize DiskVersion
+	// and MUST report DaemonRunning=false even though --protocol-info emitted default socket_path.
+	probe, err := b.Probe(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("Probe after upload failed: %v", err)
+	}
+	if probe.ResolvedBin != "/home/dev/.grove/bin/grove-v0.5.0" || probe.DiskVersion != "0.5.0" || probe.DiskProtocol != 1 {
+		t.Fatalf("unexpected probe after upload: %+v", probe)
+	}
+	if probe.DaemonRunning {
+		t.Fatalf("probe falsely reported DaemonRunning=true when no socket existed: %+v", probe)
+	}
+}

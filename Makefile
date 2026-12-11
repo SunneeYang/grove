@@ -5,7 +5,7 @@ VERSION ?= 0.5.0
 BUILD_NUMBER ?= 5
 BUNDLE_GIT ?= 1
 
-.PHONY: build build-linux build-windows package-windows app dmg release icon test bench vscode-build vscode-test vscode-vsix vscode-publish
+.PHONY: build build-linux stage-linux-agent build-windows package-windows app dmg release icon test bench vscode-build vscode-test vscode-vsix vscode-publish
 
 build:
 	mkdir -p bin
@@ -15,6 +15,11 @@ build:
 build-linux:
 	mkdir -p bin/linux-$(LINUX_ARCH)
 	GOOS=linux GOARCH=$(LINUX_ARCH) CGO_ENABLED=0 go build -trimpath -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w" -o bin/linux-$(LINUX_ARCH)/grove ./cmd/grove
+
+stage-linux-agent: build-linux
+	mkdir -p "$$HOME/.cache/grove/agents/v$(VERSION)"
+	cp bin/linux-$(LINUX_ARCH)/grove "$$HOME/.cache/grove/agents/v$(VERSION)/grove-linux-$(LINUX_ARCH)"
+	chmod 700 "$$HOME/.cache/grove/agents/v$(VERSION)/grove-linux-$(LINUX_ARCH)"
 
 build-windows:
 	mkdir -p bin/windows-$(WIN_ARCH)

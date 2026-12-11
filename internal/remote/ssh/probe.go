@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -120,7 +121,7 @@ func (b *Bootstrapper) Probe(ctx context.Context, cfg config.HostConfig) (ProbeR
 		result.DiskProtocol = bestInfo.ProtocolVersion
 	}
 
-	// Step 4: if ~/.grove/run/grove.sock exists (or protocol-info reported a live daemon), query daemon status.
+	// Step 4: if ~/.grove/run/grove.sock exists, query the running daemon status.
 	if sockPath != "" && bestBin != "" {
 		if dInfo, ok := b.probeBinaryProtocolInfo(ctx, cfg.SSHTarget, bestBin, sockPath); ok {
 			result.DaemonRunning = true
@@ -133,14 +134,6 @@ func (b *Bootstrapper) Probe(ctx context.Context, cfg config.HostConfig) (ProbeR
 				result.SocketPath = dInfo.SocketPath
 			}
 		}
-	}
-	if !result.DaemonRunning && haveBest && bestInfo.DaemonManaged != "" && bestInfo.SocketPath != "" {
-		result.DaemonRunning = true
-		result.DaemonVersion = bestInfo.Version
-		result.DaemonProtocol = bestInfo.ProtocolVersion
-		result.DaemonManaged = normalizeDaemonManaged(bestInfo.DaemonManaged)
-		result.DaemonRoots = slices.Clone(bestInfo.Roots)
-		result.SocketPath = bestInfo.SocketPath
 	}
 
 	return result, nil
@@ -198,8 +191,8 @@ func (b *Bootstrapper) probeBinaryProtocolInfo(ctx context.Context, target, binP
 	if err != nil {
 		return rpc.ProtocolInfo{}, false
 	}
-	var info rpc.ProtocolInfo
-	if err := json.Unmarshal(bytesTrimSpace(res.Stdout), &info); err != nil {
+	info, err := parseProtocolInfoOutput(res.Stdout)
+	if err != nil {
 		return rpc.ProtocolInfo{}, false
 	}
 	if info.Version == "" && info.ProtocolVersion == 0 {
@@ -208,22 +201,63 @@ func (b *Bootstrapper) probeBinaryProtocolInfo(ctx context.Context, target, binP
 	return info, true
 }
 
+// parseProtocolInfoOutput decodes rpc.ProtocolInfo from remote stdout, tolerating
+// leading or trailing non-JSON shell/JumpServer warnings (e.g. locale or MOTD lines).
+func parseProtocolInfoOutput(out []byte) (rpc.ProtocolInfo, error) {
+	trimmed := bytes.TrimSpace(out)
+	var info rpc.ProtocolInfo
+	firstErr := json.Unmarshal(trimmed, &info)
+	if firstErr == nil {
+		return info, nil
+	}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") || !strings.HasSuffix(line, "}") {
+			continue
+		}
+		var cand rpc.ProtocolInfo
+		if err := json.Unmarshal([]byte(line), &cand); err == nil && (cand.Version != "" || cand.ProtocolVersion != 0) {
+			return cand, nil
+		}
+	}
+	return rpc.ProtocolInfo{}, firstErr
+}
+
 func parseUnameSM(out string) (string, string, error) {
+	var firstPair []string
+	for line := range strings.SplitSeq(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) != 2 {
+			continue
+		}
+		if f[0] == "Linux" {
+			return mapLinuxArch(f[1])
+		}
+		if len(firstPair) == 0 {
+			firstPair = f
+		}
+	}
+	if len(firstPair) == 2 {
+		return "", "", &NonLinuxHostError{OS: firstPair[0]}
+	}
 	fields := strings.Fields(out)
 	if len(fields) < 2 {
 		return "", "", fmt.Errorf("unexpected uname -sm output: %q", strings.TrimSpace(out))
 	}
-	osName := fields[0]
-	if osName != "Linux" {
-		return "", "", &NonLinuxHostError{OS: osName}
+	if fields[0] != "Linux" {
+		return "", "", &NonLinuxHostError{OS: fields[0]}
 	}
-	switch fields[1] {
+	return mapLinuxArch(fields[1])
+}
+
+func mapLinuxArch(raw string) (string, string, error) {
+	switch raw {
 	case "x86_64", "amd64":
 		return "linux", "amd64", nil
 	case "aarch64", "arm64":
 		return "linux", "arm64", nil
 	default:
-		return "", "", fmt.Errorf("%w: %q", ErrUnsupportedArch, fields[1])
+		return "", "", fmt.Errorf("%w: %q", ErrUnsupportedArch, raw)
 	}
 }
 
@@ -261,10 +295,6 @@ func normalizeDaemonManaged(v string) string {
 	default:
 		return strings.TrimSpace(v)
 	}
-}
-
-func bytesTrimSpace(b []byte) []byte {
-	return []byte(strings.TrimSpace(string(b)))
 }
 
 func formatSSHError(op string, err error, stderr []byte) error {

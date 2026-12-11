@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +21,7 @@ import (
 )
 
 const (
-	DefaultReleaseBaseURL = "https://github.com/grove-git/grove/releases/download"
+	DefaultReleaseBaseURL = "https://github.com/SunneeYang/grove/releases/download"
 
 	maxSumsDownloadBytes   = 1 << 20   // 1 MiB
 	maxBinaryDownloadBytes = 256 << 20 // 256 MiB
@@ -91,13 +90,18 @@ func (b *Bootstrapper) resolveArtifact(ctx context.Context, cfg config.HostConfi
 		return nil, err
 	}
 
+	cacheHint := ""
+	if cachePath, cacheErr := b.cachedBinaryPath(ver, arch); cacheErr == nil {
+		cacheHint = fmt.Sprintf(" (for local/unreleased builds, place a Linux %s grove binary at %s or set upload_source in Edit Host)", arch, cachePath)
+	}
+
 	sumsBytes, err := b.httpsGetBytes(ctx, sumsURL, maxSumsDownloadBytes)
 	if err != nil {
-		return nil, fmt.Errorf("download SHA256SUMS.txt: %w", err)
+		return nil, fmt.Errorf("download SHA256SUMS.txt: %w%s", err, cacheHint)
 	}
 	sigBytes, err := b.httpsGetBytes(ctx, sigURL, maxSumsDownloadBytes)
 	if err != nil {
-		return nil, fmt.Errorf("download SHA256SUMS.txt.sig: %w", err)
+		return nil, fmt.Errorf("download SHA256SUMS.txt.sig: %w%s", err, cacheHint)
 	}
 	if err := VerifyChecksumsSignature(sumsBytes, sigBytes, b.releasePublicKey()); err != nil {
 		return nil, err
@@ -109,7 +113,7 @@ func (b *Bootstrapper) resolveArtifact(ctx context.Context, cfg config.HostConfi
 	}
 	archiveBytes, err := b.httpsGetBytes(ctx, archiveURL, maxBinaryDownloadBytes)
 	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", archiveName, err)
+		return nil, fmt.Errorf("download %s: %w%s", archiveName, err, cacheHint)
 	}
 	if err := VerifyFileSHA256(archiveBytes, expectedSHA); err != nil {
 		return nil, err
@@ -221,8 +225,8 @@ func (b *Bootstrapper) selfCheckRemoteBinary(ctx context.Context, target, binPat
 	if err != nil {
 		return rpc.ProtocolInfo{}, fmt.Errorf("%w: %v", ErrSelfCheckFailed, formatSSHError("protocol-info", err, res.Stderr))
 	}
-	var info rpc.ProtocolInfo
-	if err := json.Unmarshal(bytesTrimSpace(res.Stdout), &info); err != nil {
+	info, err := parseProtocolInfoOutput(res.Stdout)
+	if err != nil {
 		return rpc.ProtocolInfo{}, fmt.Errorf("%w: decode protocol-info: %v", ErrSelfCheckFailed, err)
 	}
 	wantProto := b.clientProtocol()
