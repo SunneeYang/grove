@@ -1064,3 +1064,390 @@ func TestServeWorkspaceRepoDiffHistoryBranchWorktreeFlowStashHealthConfigAuth(t 
 		t.Fatalf("expected tempMediaDir removed on shutdown, err=%v", err)
 	}
 }
+
+func seedBareRemote(t *testing.T, path string) {
+	t.Helper()
+	for _, dir := range []string{"objects", "refs/heads"} {
+		if err := os.MkdirAll(filepath.Join(path, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, path, "HEAD", "ref: refs/heads/main\n")
+	writeFile(t, path, "config", "[core]\n\trepositoryformatversion = 0\n\tbare = true\n")
+}
+
+func TestServeDiffFullFileAndPreview(t *testing.T) {
+	w := newTestWorkspace(t)
+	client := startTestServe(t, w.configPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+
+	// Build a >= 550 line Go file so PublishPreview fires before Tree-sitter highlighting.
+	var oldSrc, newSrc strings.Builder
+	oldSrc.WriteString("package large\n\n")
+	newSrc.WriteString("package large\n\n")
+	for i := 1; i <= 560; i++ {
+		line := fmt.Sprintf("func fn%03d() int { return %d }\n", i, i)
+		oldSrc.WriteString(line)
+		if i == 280 {
+			newSrc.WriteString("func fn280() int { return 99999 }\n")
+		} else {
+			newSrc.WriteString(line)
+		}
+	}
+	writeFile(t, w.clean, "large.go", oldSrc.String())
+	client.call("diff.stage", map[string]any{"repoPath": w.clean, "paths": []string{"large.go"}}, nil)
+	client.call("diff.commit", map[string]any{"repoPath": w.clean, "message": "Add large.go"}, nil)
+	writeFile(t, w.clean, "large.go", newSrc.String())
+
+	// Drain any prior notifications.
+	for len(client.notifCh) > 0 {
+		<-client.notifCh
+	}
+
+	// 1. highlight=true, fullFile=false: emits diff.preview and strips full-file fields & Raw.
+	reqID := "diff-preview-1"
+	ch, _ := client.sendRequestAsync(reqID, "diff.getFile", map[string]any{
+		"repoPath":  w.clean,
+		"path":      "large.go",
+		"kind":      "working",
+		"staged":    false,
+		"highlight": true,
+		"fullFile":  false,
+	})
+	var resp rpcMessage
+	select {
+	case resp = <-ch:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for diff.getFile")
+	}
+	if resp.Error != nil {
+		t.Fatalf("diff.getFile failed: %+v", resp.Error)
+	}
+
+	rawCompact := string(resp.Result)
+	for _, forbidden := range []string{`"OldLines"`, `"NewLines"`, `"OldTokens"`, `"NewTokens"`, `"Raw"`} {
+		if strings.Contains(rawCompact, forbidden) {
+			t.Fatalf("compact diff.getFile JSON must omit %s (size=%d)", forbidden, len(rawCompact))
+		}
+	}
+	var compactRes struct {
+		Diff FileDiffDTO `json:"diff"`
+	}
+	if err := json.Unmarshal(resp.Result, &compactRes); err != nil {
+		t.Fatalf("unmarshal compact diff: %v", err)
+	}
+	if len(compactRes.Diff.Hunks) == 0 {
+		t.Fatal("expected hunks in compact diff")
+	}
+	hasTokens := false
+	for _, h := range compactRes.Diff.Hunks {
+		for _, l := range h.Lines {
+			if len(l.Tokens) > 0 {
+				hasTokens = true
+				break
+			}
+		}
+	}
+	if !hasTokens {
+		t.Fatal("expected syntax tokens on hunk lines in compact diff")
+	}
+
+	// Verify diff.preview notification was emitted for this requestId with stripped DTO.
+	sawPreview := false
+	for len(client.notifCh) > 0 {
+		n := <-client.notifCh
+		if n.Method != "diff.preview" {
+			continue
+		}
+		var preview struct {
+			RequestID string      `json:"requestId"`
+			RepoPath  string      `json:"repoPath"`
+			Path      string      `json:"path"`
+			Diff      FileDiffDTO `json:"diff"`
+		}
+		if err := json.Unmarshal(n.Params, &preview); err != nil {
+			t.Fatalf("unmarshal diff.preview: %v", err)
+		}
+		if preview.RequestID == reqID && preview.RepoPath == w.clean && preview.Path == "large.go" && len(preview.Diff.Hunks) > 0 {
+			if len(preview.Diff.OldLines) != 0 || len(preview.Diff.NewLines) != 0 || preview.Diff.Raw != "" {
+				t.Fatalf("diff.preview must strip full-file fields when fullFile=false: %+v", preview.Diff)
+			}
+			sawPreview = true
+		}
+	}
+	if !sawPreview {
+		t.Fatal("expected diff.preview notification for uncached large highlighted diff")
+	}
+
+	// 2. Second identical call hits diffCache and must NOT emit another diff.preview.
+	var cachedRes struct {
+		Diff FileDiffDTO `json:"diff"`
+	}
+	client.call("diff.getFile", map[string]any{
+		"repoPath":  w.clean,
+		"path":      "large.go",
+		"kind":      "working",
+		"staged":    false,
+		"highlight": true,
+		"fullFile":  false,
+	}, &cachedRes)
+	if len(cachedRes.Diff.Hunks) != len(compactRes.Diff.Hunks) {
+		t.Fatalf("cached diff hunk count mismatch: got %d want %d", len(cachedRes.Diff.Hunks), len(compactRes.Diff.Hunks))
+	}
+	for len(client.notifCh) > 0 {
+		if n := <-client.notifCh; n.Method == "diff.preview" {
+			t.Fatal("unexpected diff.preview notification on cache hit")
+		}
+	}
+
+	// 3. highlight=true, fullFile=true includes OldLines/NewLines/OldTokens/NewTokens/Raw.
+	var fullRes struct {
+		Diff FileDiffDTO `json:"diff"`
+	}
+	client.call("diff.getFile", map[string]any{
+		"repoPath":  w.clean,
+		"path":      "large.go",
+		"kind":      "working",
+		"staged":    false,
+		"highlight": true,
+		"fullFile":  true,
+	}, &fullRes)
+	if len(fullRes.Diff.OldLines) < 560 || len(fullRes.Diff.NewLines) < 560 || len(fullRes.Diff.OldTokens) == 0 || len(fullRes.Diff.NewTokens) == 0 || fullRes.Diff.Raw == "" {
+		t.Fatalf("expected fullFile=true diff to include OldLines/NewLines/OldTokens/NewTokens/Raw, got old=%d new=%d oldTok=%d newTok=%d rawLen=%d",
+			len(fullRes.Diff.OldLines), len(fullRes.Diff.NewLines), len(fullRes.Diff.OldTokens), len(fullRes.Diff.NewTokens), len(fullRes.Diff.Raw))
+	}
+
+	// 4. contextLines >= 100000 also acts as fullFile=true.
+	var hugeCtxRes struct {
+		Diff FileDiffDTO `json:"diff"`
+	}
+	client.call("diff.getFile", map[string]any{
+		"repoPath":     w.clean,
+		"path":         "large.go",
+		"kind":         "working",
+		"staged":       false,
+		"highlight":    true,
+		"fullFile":     false,
+		"contextLines": 100000,
+	}, &hugeCtxRes)
+	if len(hugeCtxRes.Diff.OldLines) < 560 || len(hugeCtxRes.Diff.NewLines) < 560 {
+		t.Fatalf("expected contextLines>=100000 to include full-file lines, got old=%d new=%d", len(hugeCtxRes.Diff.OldLines), len(hugeCtxRes.Diff.NewLines))
+	}
+}
+
+func TestServeCachesAndInvalidation(t *testing.T) {
+	w := newTestWorkspace(t)
+	client := startTestServe(t, w.configPath, func(s *serveServer) {
+		// Disable FS watcher so disk mutations test explicit cache hit & invalidation deterministically.
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+
+	// Configure a local bare remote on w.clean and push main so ahead/behind tracking works.
+	bareRemote := filepath.Join(t.TempDir(), "origin.git")
+	seedBareRemote(t, bareRemote)
+	cfgBytes, err := os.ReadFile(filepath.Join(w.clean, ".git", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, w.clean, ".git/config", string(cfgBytes)+fmt.Sprintf(
+		"[remote \"origin\"]\n\turl = %s\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n", bareRemote))
+	client.call("diff.push", map[string]any{"repoPath": w.clean, "remote": "origin", "branch": "main", "setUpstream": true}, nil)
+
+	// Create a tag, then verify includeTags=false skips loading tags on cold snapshot.
+	client.call("branch.tagCreate", map[string]any{"repoPath": w.clean, "name": "v0.1.0", "message": "init tag"}, nil)
+
+	type snapshotResp struct {
+		Branches []model.BranchInfo `json:"Branches"`
+		Tags     []model.TagInfo    `json:"Tags"`
+		Commits  []model.CommitItem `json:"Commits"`
+		Changes  []model.FileChange `json:"Changes"`
+	}
+	var snap snapshotResp
+	client.call("repo.loadSnapshot", map[string]any{"repoPath": w.clean, "sort": "date", "limit": 50}, &snap)
+	if len(snap.Tags) != 0 {
+		t.Fatalf("expected empty tags when includeTags=false and tagCache cold, got %+v", snap.Tags)
+	}
+	if len(snap.Changes) != 0 {
+		t.Fatalf("expected clean repo changes=0, got %+v", snap.Changes)
+	}
+
+	// Load tags -> populates tagCache -> subsequent repo.loadSnapshot returns cached tags immediately.
+	var tagsRes struct {
+		Tags []model.TagInfo `json:"tags"`
+	}
+	client.call("repo.loadTags", map[string]any{"repoPath": w.clean}, &tagsRes)
+	if len(tagsRes.Tags) != 1 || tagsRes.Tags[0].Name != "v0.1.0" {
+		t.Fatalf("unexpected tags: %+v", tagsRes.Tags)
+	}
+
+	// Mutate working tree directly on disk (bypassing RPC & watcher) to prove snapshot cache hit does not spawn Git.
+	writeFile(t, w.clean, "cache-probe.txt", "version-1\n")
+	snap = snapshotResp{}
+	client.call("repo.loadSnapshot", map[string]any{"repoPath": w.clean, "sort": "date", "limit": 50}, &snap)
+	if len(snap.Changes) != 0 {
+		t.Fatalf("expected cached snapshot (0 changes) without Git call, got %d changes", len(snap.Changes))
+	}
+	if len(snap.Tags) != 1 || snap.Tags[0].Name != "v0.1.0" {
+		t.Fatalf("expected cached tags returned immediately on snapshot hit, got %+v", snap.Tags)
+	}
+
+	// forceRefresh=true bypasses cache and picks up the on-disk change.
+	snap = snapshotResp{}
+	client.call("repo.loadSnapshot", map[string]any{"repoPath": w.clean, "sort": "date", "limit": 50, "forceRefresh": true}, &snap)
+	if len(snap.Changes) != 1 || snap.Changes[0].Path != "cache-probe.txt" {
+		t.Fatalf("expected forceRefresh snapshot to see cache-probe.txt, got %+v", snap.Changes)
+	}
+
+	// diff.getFile caches result; mutating disk directly still returns cached diff until invalidated.
+	var diffRes struct {
+		Diff FileDiffDTO `json:"diff"`
+	}
+	client.call("diff.getFile", map[string]any{"repoPath": w.clean, "path": "cache-probe.txt", "highlight": true}, &diffRes)
+	if len(diffRes.Diff.Hunks) == 0 || !strings.Contains(diffRes.Diff.Hunks[0].Lines[0].Text, "version-1") {
+		t.Fatalf("unexpected initial diff: %+v", diffRes.Diff)
+	}
+	writeFile(t, w.clean, "cache-probe.txt", "version-2\n")
+	diffRes = struct {
+		Diff FileDiffDTO `json:"diff"`
+	}{}
+	client.call("diff.getFile", map[string]any{"repoPath": w.clean, "path": "cache-probe.txt", "highlight": true}, &diffRes)
+	if len(diffRes.Diff.Hunks) == 0 || !strings.Contains(diffRes.Diff.Hunks[0].Lines[0].Text, "version-1") {
+		t.Fatalf("expected diff cache hit returning version-1, got %+v", diffRes.Diff)
+	}
+
+	// Watcher onRepoChanged invalidates caches BEFORE emitting watcher.repoChanged.
+	client.srv.onRepoChanged(w.clean)
+	diffRes = struct {
+		Diff FileDiffDTO `json:"diff"`
+	}{}
+	client.call("diff.getFile", map[string]any{"repoPath": w.clean, "path": "cache-probe.txt", "highlight": true}, &diffRes)
+	if len(diffRes.Diff.Hunks) == 0 || !strings.Contains(diffRes.Diff.Hunks[0].Lines[0].Text, "version-2") {
+		t.Fatalf("expected fresh diff version-2 after onRepoChanged invalidation, got %+v", diffRes.Diff)
+	}
+
+	// Stage & commit -> invalidates caches immediately so new commit and Ahead==1 appear in snapshot.
+	client.call("diff.stage", map[string]any{"repoPath": w.clean, "paths": []string{"cache-probe.txt"}}, nil)
+	var commitRes struct {
+		Hash string `json:"hash"`
+	}
+	client.call("diff.commit", map[string]any{"repoPath": w.clean, "message": "Add cache-probe"}, &commitRes)
+	if commitRes.Hash == "" {
+		t.Fatal("expected commit hash")
+	}
+
+	// Populate commitFilesCache and verify hit.
+	var cfRes struct {
+		Files []model.FileChange `json:"files"`
+	}
+	client.call("diff.getCommitFiles", map[string]any{"repoPath": w.clean, "commitHash": commitRes.Hash}, &cfRes)
+	if len(cfRes.Files) != 1 || cfRes.Files[0].Path != "cache-probe.txt" {
+		t.Fatalf("unexpected commit files: %+v", cfRes.Files)
+	}
+	client.srv.cacheMu.Lock()
+	hasCF := client.srv.commitFilesCache.Has(cleanCachePath(w.clean), commitRes.Hash)
+	client.srv.cacheMu.Unlock()
+	if !hasCF {
+		t.Fatal("expected diff.getCommitFiles to populate commitFilesCache")
+	}
+
+	snap = snapshotResp{}
+	client.call("repo.loadSnapshot", map[string]any{"repoPath": w.clean, "sort": "date", "limit": 50}, &snap)
+	if len(snap.Commits) == 0 || snap.Commits[0].Hash != commitRes.Hash {
+		t.Fatalf("expected snapshot after diff.commit to show %s at HEAD, got %+v", commitRes.Hash, snap.Commits)
+	}
+	findMainAhead := func(branches []model.BranchInfo) int {
+		for _, b := range branches {
+			if !b.IsRemote && b.Name == "main" {
+				return b.Ahead
+			}
+		}
+		return -1
+	}
+	if ahead := findMainAhead(snap.Branches); ahead != 1 {
+		t.Fatalf("expected main Ahead=1 before push, got %d", ahead)
+	}
+
+	// diff.push -> invalidates caches immediately so Ahead drops to 0.
+	client.call("diff.push", map[string]any{"repoPath": w.clean, "remote": "origin", "branch": "main"}, nil)
+	snap = snapshotResp{}
+	client.call("repo.loadSnapshot", map[string]any{"repoPath": w.clean, "sort": "date", "limit": 50}, &snap)
+	if ahead := findMainAhead(snap.Branches); ahead != 0 {
+		t.Fatalf("expected main Ahead=0 immediately after diff.push, got %d", ahead)
+	}
+
+	// branch.create -> invalidates caches immediately so new branch appears in snapshot.
+	client.call("branch.create", map[string]any{"repoPath": w.clean, "name": "feat/cache-invalidation", "checkout": false}, nil)
+	snap = snapshotResp{}
+	client.call("repo.loadSnapshot", map[string]any{"repoPath": w.clean, "sort": "date", "limit": 50}, &snap)
+	foundBranch := false
+	for _, b := range snap.Branches {
+		if !b.IsRemote && b.Name == "feat/cache-invalidation" {
+			foundBranch = true
+			break
+		}
+	}
+	if !foundBranch {
+		t.Fatalf("expected feat/cache-invalidation immediately after branch.create, got %+v", snap.Branches)
+	}
+}
+
+func TestServeWorkspaceScanProgressiveNotifications(t *testing.T) {
+	w := newTestWorkspace(t)
+	client := startTestServe(t, w.configPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+
+	var scanRes struct {
+		Repos  []model.RepoSummary `json:"repos"`
+		Config config.Config       `json:"config"`
+	}
+	client.call("workspace.scan", map[string]any{}, &scanRes)
+	if len(scanRes.Repos) != 2 {
+		t.Fatalf("expected 2 repos from workspace.scan, got %d", len(scanRes.Repos))
+	}
+
+	var discoveredPaths []string
+	updatedPaths := make(map[string]bool)
+	for len(client.notifCh) > 0 {
+		n := <-client.notifCh
+		switch n.Method {
+		case "workspace.discovered":
+			var p struct {
+				Repos []struct {
+					Path string `json:"Path"`
+				} `json:"repos"`
+			}
+			if err := json.Unmarshal(n.Params, &p); err != nil {
+				t.Fatalf("unmarshal workspace.discovered: %v", err)
+			}
+			for _, r := range p.Repos {
+				discoveredPaths = append(discoveredPaths, r.Path)
+			}
+		case "workspace.repoUpdated":
+			var p struct {
+				Repo model.RepoSummary `json:"repo"`
+			}
+			if err := json.Unmarshal(n.Params, &p); err != nil {
+				t.Fatalf("unmarshal workspace.repoUpdated: %v", err)
+			}
+			updatedPaths[p.Repo.Path] = true
+		}
+	}
+
+	if len(discoveredPaths) != 2 {
+		t.Fatalf("expected 2 repos in workspace.discovered, got %v", discoveredPaths)
+	}
+	if !updatedPaths[w.dirty] || !updatedPaths[w.clean] {
+		t.Fatalf("expected workspace.repoUpdated for %q and %q, got %v", w.dirty, w.clean, updatedPaths)
+	}
+}
