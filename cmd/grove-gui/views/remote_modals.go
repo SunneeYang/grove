@@ -3,17 +3,171 @@ package views
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app/remotepath"
 	"grove/internal/config"
 	"grove/internal/remote/peer"
 	remoteruntime "grove/internal/remote/runtime"
 	"grove/internal/remote/ssh"
 )
+
+const (
+	peerRootsCaption = "Optional. Limit to one or more directories inside this computer's shared roots. Leave empty to include all shared roots."
+	sshRootsCaption  = "Optional. Add one or more remote directories to scan. Leave empty to reuse the server's config.toml or running daemon roots."
+)
+
+func parseRemoteRoots(raw string) []string {
+	normalized := strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\n", ",")
+	var out []string
+	for part := range strings.SplitSeq(normalized, ",") {
+		part = strings.Trim(part, " ")
+		if part == "" || slices.Contains(out, part) {
+			continue
+		}
+		out = append(out, part)
+	}
+	return out
+}
+
+func initialRemoteRoots(roots []string, legacy string) []string {
+	if len(roots) > 0 {
+		var out []string
+		for _, r := range roots {
+			r = strings.Trim(r, " ")
+			if r == "" || slices.Contains(out, r) {
+				continue
+			}
+			out = append(out, r)
+		}
+		return out
+	}
+	return parseRemoteRoots(legacy)
+}
+
+func appendRemoteRoots(roots *ui.Signal[[]string], raw string) {
+	parsed := parseRemoteRoots(raw)
+	if len(parsed) == 0 {
+		return
+	}
+	next := slices.Clone(roots.Peek())
+	changed := false
+	for _, p := range parsed {
+		if !slices.Contains(next, p) {
+			next = append(next, p)
+			changed = true
+		}
+	}
+	if changed {
+		roots.Set(next)
+	}
+}
+
+func collectRemoteRoots(roots *ui.Signal[[]string], draft *ui.Signal[string]) []string {
+	out := slices.Clone(roots.Peek())
+	if draft == nil {
+		return out
+	}
+	for _, p := range parseRemoteRoots(draft.Peek()) {
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func validateRemoteRoots(roots []string) error {
+	for _, dir := range roots {
+		for _, r := range dir {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("remote directories must not contain control characters")
+			}
+		}
+	}
+	return nil
+}
+
+func remoteRootsEditor(palette settingsPalette, roots *ui.Signal[[]string], draft, localErr *ui.Signal[string], busy func() bool, caption string) {
+	addDraft := func() {
+		if busy() {
+			return
+		}
+		raw := draft.Peek()
+		parsed := parseRemoteRoots(raw)
+		if err := validateRemoteRoots(parsed); err != nil {
+			localErr.Set(err.Error())
+			return
+		}
+		if len(parsed) == 0 {
+			return
+		}
+		localErr.Set("")
+		appendRemoteRoots(roots, raw)
+		draft.Set("")
+	}
+
+	ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+		ui.DynamicOn(palette, func(p theme.Palette) { sheetFieldLabel(p, "Remote Directories (optional)") })
+
+		ui.Dynamic(func() {
+			items := roots.Get()
+			if len(items) == 0 {
+				return
+			}
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				for i, dir := range items {
+					idx, path := i, dir
+					ui.Row().Style(s.Width(s.Fill), s.Radius(theme.RadiusMd), s.BorderWidth(1), s.Padding(7, 10), s.Align(s.Center), s.Gap(10),
+						palette.style(func(p theme.Palette) s.Attr {
+							bg := s.Hex("#F5F7FA")
+							if p.Dark {
+								bg = s.Hex("#16181E")
+							}
+							return s.Of(s.Background(bg), s.BorderColor(p.BorderHairline), s.Shadow(insetShadowFor(p)))
+						})).Children(func() {
+						ui.Box().Style(s.Width(26), s.Height(26), s.NoShrink(true), s.Radius(6), s.Align(s.Center), s.Justify(s.Center),
+							s.Background(func() s.Color { return palette().AccentSubtle })).Children(func() {
+							ui.DynamicOn(func() s.Color { return palette().Accent }, func(color s.Color) { vecRepoFolder(color) })
+						})
+						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+							ui.Text(remotepath.Base(path)).Style(s.FontWeight(s.Semibold), s.SingleLine(true), s.Ellipsis("…"),
+								s.FontSize(func() float32 { return palette().FontBodySm }), s.TextColor(func() s.Color { return palette().TextPrimary }))
+							settingsCaption(palette, path).Tooltip(path).
+								Style(s.Font(theme.FontMono), s.FontSize(11), s.SingleLine(true), s.Ellipsis("…"))
+						})
+						settingsCloseButton(palette, "Remove directory "+path, true, func() {
+							if !busy() {
+								roots.Set(slices.Delete(slices.Clone(roots.Peek()), idx, idx+1))
+							}
+						}).Disabled(busy).Style(s.Width(24), s.Height(24))
+					})
+				}
+			})
+		})
+
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.TextInput(draft).
+				Placeholder(`/home/dev/work or D:\work`).
+				OnSubmit(addDraft).
+				Label("Remote Roots").Disabled(busy).
+				Style(s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.Dynamic(func() s.Attr {
+					return sheetInputStyle(palette())
+				}))
+			actionButton(palette, "+ Add", func() ButtonVariant { return BtnSecondary },
+				func() bool { return busy() || strings.TrimSpace(draft.Get()) == "" }, addDraft).
+				Style(s.Height(func() float32 { return max(30, palette().SearchHeight+6) }))
+		})
+
+		ui.DynamicOn(palette, func(p theme.Palette) {
+			ui.Text(caption).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
+		})
+	})
+}
 
 func addComputerModal(read func() *ViewModel, palette func() theme.Palette, act Actions) {
 	initial := ui.Untrack(read).AddComputer
@@ -26,7 +180,8 @@ func addComputerModal(read func() *ViewModel, palette func() theme.Palette, act 
 	invite := ui.NewSignal(modal.InviteURI)
 	displayName := ui.NewSignal(modal.Name)
 	sshTarget := ui.NewSignal(modal.SSHTarget)
-	remoteRoots := ui.NewSignal(modal.RemoteRoots)
+	rootsList := ui.NewSignalFunc(initialRemoteRoots(modal.Roots, modal.RemoteRoots), slices.Equal)
+	rootDraft := ui.NewSignal("")
 	remoteBin := ui.NewSignal(modal.RemoteBin)
 	uploadSource := ui.NewSignal(modal.UploadSource)
 	showAdvanced := ui.NewSignal(modal.RemoteBin != "" || modal.UploadSource != "")
@@ -51,27 +206,45 @@ func addComputerModal(read func() *ViewModel, palette func() theme.Palette, act 
 	}
 
 	submitPeer := func() {
+		roots := collectRemoteRoots(rootsList, rootDraft)
+		name := strings.TrimSpace(displayName.Peek())
+		if modal.EditHostID != "" {
+			if err := validateRemoteRoots(roots); err != nil {
+				localErr.Set(err.Error())
+				return
+			}
+			localErr.Set("")
+			if act.SavePeerHost != nil {
+				act.SavePeerHost(modal.EditHostID, name, roots)
+			}
+			return
+		}
 		raw := strings.TrimSpace(invite.Peek())
 		if _, err := remoteruntime.ParseInvite(raw); err != nil {
 			localErr.Set(err.Error())
 			return
 		}
+		if err := validateRemoteRoots(roots); err != nil {
+			localErr.Set(err.Error())
+			return
+		}
 		localErr.Set("")
-		if act.PairPeerHost != nil {
-			act.PairPeerHost(raw, strings.TrimSpace(displayName.Peek()))
+		if act.PairPeerHostWithRoots != nil {
+			act.PairPeerHostWithRoots(raw, name, roots)
+		} else if act.PairPeerHost != nil {
+			act.PairPeerHost(raw, name)
 		}
 	}
 
 	submitSSH := func() {
+		roots := collectRemoteRoots(rootsList, rootDraft)
+		if err := validateRemoteRoots(roots); err != nil {
+			localErr.Set(err.Error())
+			return
+		}
 		target := strings.TrimSpace(sshTarget.Peek())
 		bin := strings.TrimSpace(remoteBin.Peek())
 		src := strings.TrimSpace(uploadSource.Peek())
-		var roots []string
-		for part := range strings.SplitSeq(strings.ReplaceAll(remoteRoots.Peek(), "\n", ","), ",") {
-			if part = strings.TrimSpace(part); part != "" {
-				roots = append(roots, part)
-			}
-		}
 		hc := config.HostConfig{
 			ID:           modal.EditHostID,
 			Name:         strings.TrimSpace(displayName.Peek()),
@@ -131,54 +304,75 @@ func addComputerModal(read func() *ViewModel, palette func() theme.Palette, act 
 						if activeMode == AddComputerPeer {
 							// Tab 1: Grove Peer (macOS / Windows)
 							ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-								ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-									ui.DynamicOn(palette, func(p theme.Palette) { sheetFieldLabel(p, "Pairing Invite") })
-									ui.TextInput(invite).
-										Placeholder("Paste grove-pair://… invite string from the other computer").
-										OnSubmit(submitPeer).
-										Label("Pairing Invite").Disabled(busy).
-										AutoFocus().
-										Style(s.Width(s.Fill), s.Font(theme.FontMono), s.Dynamic(func() s.Attr {
-											return sheetInputStyle(palette())
-										}))
-								})
-
-								// Live parsed invite preview
-								ui.Dynamic(func() {
-									p := palette()
-									raw := strings.TrimSpace(invite.Get())
-									if raw == "" {
-										return
-									}
-									parsed, err := remoteruntime.ParseInvite(raw)
-									if err != nil {
-										ui.Text(err.Error()).Style(s.FontSize(p.FontCaption), s.TextColor(p.Danger))
-										return
-									}
-									dialogTargetCard(p, func() {
-										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-											vecShieldCheck(p.HealthOK)
-											ui.Text("Verified Invite").Style(s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.TextColor(p.HealthOK))
-											ui.Spacer()
-											Badge(p, parsed.Address, p.TextPrimary, p.BgControl)
-										})
-										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-											ui.Text("Server Fingerprint").Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
-											ui.Text(peer.ShortFingerprint(parsed.Fingerprint)).Tooltip(parsed.Fingerprint).Style(
-												s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary),
-											)
+								if modal.EditHostID != "" {
+									ui.DynamicOn(palette, func(p theme.Palette) {
+										dialogTargetCard(p, func() {
+											ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+												ui.Text("Peer Address").Style(s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.TextColor(p.TextMuted))
+												ui.Spacer()
+												Badge(p, cmp.Or(modal.Address, modal.EditHostID), p.TextPrimary, p.BgControl)
+											})
 										})
 									})
-								})
+								} else {
+									ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+										ui.DynamicOn(palette, func(p theme.Palette) { sheetFieldLabel(p, "Pairing Invite") })
+										ui.TextInput(invite).
+											Placeholder("Paste grove-pair://… invite string from the other computer").
+											OnSubmit(submitPeer).
+											Label("Pairing Invite").Disabled(busy).
+											AutoFocus().
+											Style(s.Width(s.Fill), s.Font(theme.FontMono), s.Dynamic(func() s.Attr {
+												return sheetInputStyle(palette())
+											}))
+									})
+
+									// Live parsed invite preview
+									ui.Dynamic(func() {
+										p := palette()
+										raw := strings.TrimSpace(invite.Get())
+										if raw == "" {
+											return
+										}
+										parsed, err := remoteruntime.ParseInvite(raw)
+										if err != nil {
+											ui.Text(err.Error()).Style(s.FontSize(p.FontCaption), s.TextColor(p.Danger))
+											return
+										}
+										dialogTargetCard(p, func() {
+											ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+												vecShieldCheck(p.HealthOK)
+												ui.Text("Verified Invite").Style(s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.TextColor(p.HealthOK))
+												ui.Spacer()
+												Badge(p, parsed.Address, p.TextPrimary, p.BgControl)
+											})
+											ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+												ui.Text("Server Fingerprint").Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
+												ui.Text(peer.ShortFingerprint(parsed.Fingerprint)).Tooltip(parsed.Fingerprint).Style(
+													s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary),
+												)
+											})
+										})
+									})
+								}
 
 								ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-									ui.DynamicOn(palette, func(p theme.Palette) { sheetFieldLabel(p, "Display Name (optional)") })
-									ui.TextInput(displayName).
+									nameLabel := "Display Name (optional)"
+									if modal.EditHostID != "" {
+										nameLabel = "Display Name"
+									}
+									ui.DynamicOn(palette, func(p theme.Palette) { sheetFieldLabel(p, nameLabel) })
+									nameInput := ui.TextInput(displayName).
 										Placeholder("e.g. Windows Workstation").
 										OnSubmit(submitPeer).
 										Label("Display Name").Disabled(busy).
 										Style(s.Width(s.Fill), s.Dynamic(func() s.Attr { return sheetInputStyle(palette()) }))
+									if modal.EditHostID != "" {
+										nameInput.AutoFocus()
+									}
 								})
+
+								remoteRootsEditor(palette, rootsList, rootDraft, localErr, busy, peerRootsCaption)
 							})
 							return
 						}
@@ -212,17 +406,7 @@ func addComputerModal(read func() *ViewModel, palette func() theme.Palette, act 
 								})
 							})
 
-							ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-								ui.DynamicOn(palette, func(p theme.Palette) { sheetFieldLabel(p, "Remote Roots (optional)") })
-								ui.TextInput(remoteRoots).
-									Placeholder("/home/dev/work, /srv/repos").
-									Label("Remote Roots").Disabled(busy).
-									Style(s.Width(s.Fill), s.Font(theme.FontMono), s.Dynamic(func() s.Attr { return sheetInputStyle(palette()) }))
-								ui.DynamicOn(palette, func(p theme.Palette) {
-									ui.Text("Comma-separated remote paths. Leave empty to reuse the remote server's config.toml or running daemon roots.").
-										Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
-								})
-							})
+							remoteRootsEditor(palette, rootsList, rootDraft, localErr, busy, sshRootsCaption)
 
 							// Collapsible Advanced section
 							ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
@@ -292,7 +476,13 @@ func addComputerModal(read func() *ViewModel, palette func() theme.Palette, act 
 					if isSSH {
 						disabled := busy() || ssh.ValidateTarget(strings.TrimSpace(sshTarget.Get())) != nil ||
 							ssh.ValidateUploadSource(strings.TrimSpace(uploadSource.Get())) != nil
-						modalActionButton(p, "Probe Server", BtnPrimary, disabled, submitSSH)
+						label := "Probe Server"
+						if modal.EditHostID != "" {
+							label = "Save & Probe"
+						}
+						modalActionButton(p, label, BtnPrimary, disabled, submitSSH)
+					} else if modal.EditHostID != "" {
+						modalActionButton(p, "Save Changes", BtnPrimary, busy(), submitPeer)
 					} else {
 						_, parseErr := remoteruntime.ParseInvite(strings.TrimSpace(invite.Get()))
 						modalActionButton(p, "Pair & Connect", BtnPrimary, busy() || parseErr != nil, submitPeer)

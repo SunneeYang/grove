@@ -129,6 +129,10 @@ func ValidateSSHHostConfig(hc config.HostConfig) error {
 
 func cloneHostConfig(hc config.HostConfig) config.HostConfig {
 	hc.Roots = slices.Clone(hc.Roots)
+	hc.HiddenRepos = slices.Clone(hc.HiddenRepos)
+	hc.HiddenDirs = slices.Clone(hc.HiddenDirs)
+	hc.PinnedRepos = slices.Clone(hc.PinnedRepos)
+	hc.CollapsedGroups = slices.Clone(hc.CollapsedGroups)
 	return hc
 }
 

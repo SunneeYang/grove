@@ -304,6 +304,166 @@ func TestWindowsHardeningCrossPlatform(t *testing.T) {
 	}
 }
 
+func TestRestrictToSubset(t *testing.T) {
+	base := t.TempDir()
+	rootA := filepath.Join(base, "work")
+	rootB := filepath.Join(base, "extra")
+	sibling := filepath.Join(base, "work2")
+	outside := filepath.Join(base, "outside")
+	subA1 := filepath.Join(rootA, "team-a")
+	subA2 := filepath.Join(rootA, "team-b", "nested")
+	subB := filepath.Join(rootB, "proj")
+
+	for _, dir := range []string{subA1, subA2, subB, sibling, outside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	escapeLink := filepath.Join(rootA, "escape-link")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	insideLink := filepath.Join(rootA, "inside-link")
+	if err := os.Symlink(subA1, insideLink); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(rootA, "dangling")
+	if err := os.Symlink(filepath.Join(outside, "missing"), dangling); err != nil {
+		t.Fatal(err)
+	}
+
+	// Nil or empty-root guard must reject with ErrPathOutsideRoots.
+	var nilGuard *Guard
+	if _, err := nilGuard.RestrictToSubset([]string{subA1}); !errors.Is(err, ErrPathOutsideRoots) {
+		t.Fatalf("nil.RestrictToSubset err = %v, want ErrPathOutsideRoots", err)
+	}
+	emptyGuard, err := New(nil)
+	if err != nil {
+		t.Fatalf("New(nil): %v", err)
+	}
+	if _, err := emptyGuard.RestrictToSubset([]string{subA1}); !errors.Is(err, ErrPathOutsideRoots) {
+		t.Fatalf("empty.RestrictToSubset err = %v, want ErrPathOutsideRoots", err)
+	}
+
+	g, err := New([]string{rootA, rootB})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Empty or whitespace-only requested slice returns ErrInvalidPath.
+	for _, req := range [][]string{nil, {}, {"", "   ", "\t"}} {
+		if _, err := g.RestrictToSubset(req); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("RestrictToSubset(%q) err = %v, want ErrInvalidPath", req, err)
+		}
+	}
+
+	// Single equal-to-root subset succeeds.
+	same, err := g.RestrictToSubset([]string{rootA})
+	if err != nil {
+		t.Fatalf("RestrictToSubset(rootA): %v", err)
+	}
+	wantRootA, _ := filepath.EvalSymlinks(rootA)
+	if got := same.Roots(); len(got) != 1 || got[0] != wantRootA {
+		t.Fatalf("same.Roots() = %v, want [%s]", got, wantRootA)
+	}
+
+	// Multiple subsets + inside symlink + deduplication + whitespace skip.
+	sub, err := g.RestrictToSubset([]string{" ", subA1, insideLink, subA2, subB, subA1})
+	if err != nil {
+		t.Fatalf("RestrictToSubset(multi): %v", err)
+	}
+	wantSubA1, _ := filepath.EvalSymlinks(subA1)
+	wantSubA2, _ := filepath.EvalSymlinks(subA2)
+	wantSubB, _ := filepath.EvalSymlinks(subB)
+	gotRoots := sub.Roots()
+	wantRoots := []string{wantSubA1, wantSubA2, wantSubB}
+	if len(gotRoots) != len(wantRoots) {
+		t.Fatalf("sub.Roots() = %v, want %v", gotRoots, wantRoots)
+	}
+	for i := range wantRoots {
+		if gotRoots[i] != wantRoots[i] {
+			t.Fatalf("sub.Roots()[%d] = %q, want %q", i, gotRoots[i], wantRoots[i])
+		}
+	}
+	// Narrowed guard allows paths inside subset and rejects excluded dirs under parent root.
+	if _, err := sub.AllowRepo(subA1); err != nil {
+		t.Fatalf("sub.AllowRepo(subA1): %v", err)
+	}
+	if _, err := sub.AllowRepo(rootA); !errors.Is(err, ErrPathOutsideRoots) {
+		t.Fatalf("sub.AllowRepo(rootA) err = %v, want ErrPathOutsideRoots", err)
+	}
+
+	// Reject paths outside roots, sibling prefix, traversal, and escaping symlinks.
+	outsideCases := []struct {
+		name string
+		req  []string
+	}{
+		{"outside", []string{outside}},
+		{"sibling prefix", []string{sibling}},
+		{"dotdot traversal", []string{filepath.Join(rootA, "..", "outside")}},
+		{"mixed valid and outside", []string{subA1, outside}},
+		{"symlink outside", []string{escapeLink}},
+		{"nested under symlink outside", []string{filepath.Join(escapeLink, "sub")}},
+	}
+	for _, tc := range outsideCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := g.RestrictToSubset(tc.req); !errors.Is(err, ErrPathOutsideRoots) {
+				t.Fatalf("RestrictToSubset(%v) err = %v, want ErrPathOutsideRoots", tc.req, err)
+			}
+		})
+	}
+
+	// Reject dangling symlink, relative path, and NUL byte as ErrInvalidPath.
+	invalidCases := []struct {
+		name string
+		req  []string
+	}{
+		{"dangling symlink", []string{dangling}},
+		{"nested under dangling symlink", []string{filepath.Join(dangling, "child")}},
+		{"relative path", []string{"team-a"}},
+		{"NUL byte", []string{subA1 + "\x00"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := g.RestrictToSubset(tc.req); !errors.Is(err, ErrInvalidPath) {
+				t.Fatalf("RestrictToSubset(%v) err = %v, want ErrInvalidPath", tc.req, err)
+			}
+		})
+	}
+}
+
+func TestRestrictToSubsetWindows(t *testing.T) {
+	g, err := NewForOS([]string{`C:\Work`, `D:\Projects`}, "windows")
+	if err != nil {
+		t.Fatalf("NewForOS: %v", err)
+	}
+
+	// Case-insensitive match, slash normalization, and deduplication.
+	sub, err := g.RestrictToSubset([]string{`c:/work/TeamA`, `C:\WORK\teama`, `d:\projects\app`})
+	if err != nil {
+		t.Fatalf("RestrictToSubset(windows valid): %v", err)
+	}
+	got := sub.Roots()
+	if len(got) != 2 || got[0] != `C:\work\TeamA` || got[1] != `D:\projects\app` {
+		t.Fatalf("windows subset roots = %v", got)
+	}
+
+	// Cross-drive, sibling prefix, and traversal must fail with ErrPathOutsideRoots.
+	for _, p := range []string{`E:\Work\TeamA`, `C:\Work2\TeamA`, `C:\Work\..\Other`} {
+		if _, err := g.RestrictToSubset([]string{p}); !errors.Is(err, ErrPathOutsideRoots) {
+			t.Fatalf("RestrictToSubset(%q) err = %v, want ErrPathOutsideRoots", p, err)
+		}
+	}
+
+	// UNC, ADS, drive-relative, and relative paths must fail with ErrInvalidPath.
+	for _, p := range []string{`\\server\share`, `C:\Work\sub:ads`, `C:Work\sub`, `Work\sub`} {
+		if _, err := g.RestrictToSubset([]string{p}); !errors.Is(err, ErrInvalidPath) {
+			t.Fatalf("RestrictToSubset(%q) err = %v, want ErrInvalidPath", p, err)
+		}
+	}
+}
+
 func equalFold(a, b string) bool {
 	if len(a) != len(b) {
 		return false

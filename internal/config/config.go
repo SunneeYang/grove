@@ -20,6 +20,9 @@ const (
 	DiffSideBySide = "side_by_side"
 	DiffUnified    = "unified"
 
+	RepoSortGroup  = "group"
+	RepoSortActive = "active"
+
 	GitSourceAuto    = "auto"
 	GitSourceBundled = "bundled"
 	GitSourceSystem  = "system"
@@ -86,6 +89,10 @@ type HostConfig struct {
 	AllowAutoStart  bool     `toml:"allow_auto_start,omitempty"`
 	RemoteBin       string   `toml:"remote_bin,omitempty"`
 	UploadSource    string   `toml:"upload_source,omitempty"`
+	HiddenRepos     []string `toml:"hidden_repos,omitempty"`
+	HiddenDirs      []string `toml:"hidden_dirs,omitempty"`
+	PinnedRepos     []string `toml:"pinned_repos,omitempty"`
+	CollapsedGroups []string `toml:"collapsed_groups,omitempty"`
 }
 
 type GitConfig struct {
@@ -104,6 +111,7 @@ type UIConfig struct {
 	MonoFontSize      int     `toml:"mono_font_size"`
 	Appearance        string  `toml:"appearance,omitempty"`
 	HistorySort       string  `toml:"history_sort,omitempty"`
+	RepoSort          string  `toml:"repo_sort,omitempty"`
 	DiffMode          string  `toml:"diff_mode,omitempty"`
 	PullStrategy      string  `toml:"pull_strategy,omitempty"`
 	FileTreeMode      bool    `toml:"file_tree_mode"`
@@ -139,8 +147,12 @@ type ExternalConfig struct {
 }
 
 type GroupsConfig struct {
-	Order       []string `toml:"order"`
-	HiddenRepos []string `toml:"hidden_repos"`
+	Order           []string `toml:"order"`
+	HiddenRepos     []string `toml:"hidden_repos"`
+	HiddenDirs      []string `toml:"hidden_dirs,omitempty"`
+	PinnedRepos     []string `toml:"pinned_repos,omitempty"`
+	CollapsedGroups []string `toml:"collapsed_groups,omitempty"`
+	CollapsedHosts  []string `toml:"collapsed_hosts,omitempty"`
 }
 
 func Default() *Config {
@@ -155,7 +167,7 @@ func Default() *Config {
 		ScanConcurrency:  12,
 		FetchConcurrency: 8,
 		UI: UIConfig{
-			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date",
+			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date", RepoSort: RepoSortGroup,
 			DiffMode: DiffSideBySide, PullStrategy: "rebase", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
 			WorkspaceWidth: WorkspaceDefaultWidth, RepoNavWidth: RepoNavDefaultWidth,
 			ChangesWidth: ChangesDefaultWidth, ChangesUnstagedPct: ChangesUnstagedDefaultPct,
@@ -212,12 +224,20 @@ func (c Config) Clone() Config {
 	c.Health.ProtectedRefPrefixes = slices.Clone(c.Health.ProtectedRefPrefixes)
 	c.Groups.Order = slices.Clone(c.Groups.Order)
 	c.Groups.HiddenRepos = slices.Clone(c.Groups.HiddenRepos)
+	c.Groups.HiddenDirs = slices.Clone(c.Groups.HiddenDirs)
+	c.Groups.PinnedRepos = slices.Clone(c.Groups.PinnedRepos)
+	c.Groups.CollapsedGroups = slices.Clone(c.Groups.CollapsedGroups)
+	c.Groups.CollapsedHosts = slices.Clone(c.Groups.CollapsedHosts)
 	c.Shortcuts = maps.Clone(c.Shortcuts)
 	c.RemoteServer.ListenAddrs = slices.Clone(c.RemoteServer.ListenAddrs)
 	if c.Hosts != nil {
 		hosts := make([]HostConfig, len(c.Hosts))
 		for i, h := range c.Hosts {
 			h.Roots = slices.Clone(h.Roots)
+			h.HiddenRepos = slices.Clone(h.HiddenRepos)
+			h.HiddenDirs = slices.Clone(h.HiddenDirs)
+			h.PinnedRepos = slices.Clone(h.PinnedRepos)
+			h.CollapsedGroups = slices.Clone(h.CollapsedGroups)
 			hosts[i] = h
 		}
 		c.Hosts = hosts
@@ -231,7 +251,7 @@ func (c *Config) Normalize() error {
 		return err
 	}
 	var err error
-	for _, paths := range [][]string{c.Roots, c.Groups.HiddenRepos} {
+	for _, paths := range [][]string{c.Roots, c.Groups.HiddenRepos, c.Groups.HiddenDirs, c.Groups.PinnedRepos} {
 		for i := range paths {
 			paths[i], err = expandHome(paths[i])
 			if err != nil {
@@ -303,6 +323,8 @@ func (c *Config) Validate() error {
 		return errors.New("ui.appearance must be system, light, or dark")
 	case c.UI.HistorySort != "" && c.UI.HistorySort != "date" && c.UI.HistorySort != "topo":
 		return errors.New("ui.history_sort must be date or topo")
+	case c.UI.RepoSort != "" && c.UI.RepoSort != RepoSortGroup && c.UI.RepoSort != RepoSortActive:
+		return errors.New("ui.repo_sort must be group or active")
 	case c.UI.DiffMode != "" && c.UI.DiffMode != DiffSideBySide && c.UI.DiffMode != DiffUnified:
 		return errors.New("ui.diff_mode must be side_by_side or unified")
 	case c.UI.PullStrategy != "" && c.UI.PullStrategy != "rebase" && c.UI.PullStrategy != "ff_only" && c.UI.PullStrategy != "merge":
@@ -344,6 +366,9 @@ func (c *Config) Validate() error {
 	}
 	if c.UI.HistorySort == "" {
 		c.UI.HistorySort = "date"
+	}
+	if c.UI.RepoSort == "" {
+		c.UI.RepoSort = RepoSortGroup
 	}
 	if c.UI.DiffMode == "" {
 		c.UI.DiffMode = DiffSideBySide
@@ -453,6 +478,26 @@ func (c *Config) validateRemote() error {
 			}
 			if strings.TrimSpace(h.Roots[j]) == "" {
 				return fmt.Errorf("hosts[%d].roots must not contain an empty path", i)
+			}
+		}
+		for _, list := range []struct {
+			name   string
+			values []string
+		}{
+			{"hidden_repos", h.HiddenRepos},
+			{"hidden_dirs", h.HiddenDirs},
+			{"pinned_repos", h.PinnedRepos},
+			{"collapsed_groups", h.CollapsedGroups},
+		} {
+			for j := range list.values {
+				if hasControlChar(list.values[j]) {
+					return fmt.Errorf("hosts[%d].%s[%d] must not contain control characters", i, list.name, j)
+				}
+				trimmed := strings.TrimSpace(list.values[j])
+				if trimmed == "" {
+					return fmt.Errorf("hosts[%d].%s must not contain an empty value", i, list.name)
+				}
+				list.values[j] = trimmed
 			}
 		}
 	}

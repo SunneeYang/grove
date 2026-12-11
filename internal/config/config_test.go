@@ -23,7 +23,7 @@ func TestLoadDefaultMissing(t *testing.T) {
 		ScanConcurrency:  12,
 		FetchConcurrency: 8,
 		UI: UIConfig{
-			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date",
+			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date", RepoSort: RepoSortGroup,
 			DiffMode: "side_by_side", PullStrategy: "rebase", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
 			WorkspaceWidth: 300, RepoNavWidth: 245, ChangesWidth: 260, CommitFilesWidth: 260, HistoryTopPct: 52,
 			ChangesUnstagedPct: 52,
@@ -659,6 +659,14 @@ func TestRemoteConfigValidation(t *testing.T) {
 		{"upload_source_ctrl", func(c *Config) { h := validSSH; h.UploadSource = "https://x\n"; c.Hosts = []HostConfig{h} }, "upload_source"},
 		{"host_root_empty", func(c *Config) { h := validSSH; h.Roots = []string{""}; c.Hosts = []HostConfig{h} }, "roots"},
 		{"host_root_ctrl", func(c *Config) { h := validSSH; h.Roots = []string{"/work\x00a"}; c.Hosts = []HostConfig{h} }, "roots"},
+		{"host_hidden_repo_empty", func(c *Config) { h := validSSH; h.HiddenRepos = []string{"  "}; c.Hosts = []HostConfig{h} }, "hidden_repos"},
+		{"host_hidden_repo_ctrl", func(c *Config) { h := validSSH; h.HiddenRepos = []string{"/repo\n"}; c.Hosts = []HostConfig{h} }, "hidden_repos"},
+		{"host_hidden_dir_empty", func(c *Config) { h := validSSH; h.HiddenDirs = []string{""}; c.Hosts = []HostConfig{h} }, "hidden_dirs"},
+		{"host_hidden_dir_ctrl", func(c *Config) { h := validSSH; h.HiddenDirs = []string{"archive\x00"}; c.Hosts = []HostConfig{h} }, "hidden_dirs"},
+		{"host_pinned_repo_empty", func(c *Config) { h := validSSH; h.PinnedRepos = []string{"\t"}; c.Hosts = []HostConfig{h} }, "pinned_repos"},
+		{"host_pinned_repo_ctrl", func(c *Config) { h := validSSH; h.PinnedRepos = []string{"/repo\x1b"}; c.Hosts = []HostConfig{h} }, "pinned_repos"},
+		{"host_collapsed_group_empty", func(c *Config) { h := validSSH; h.CollapsedGroups = []string{" "}; c.Hosts = []HostConfig{h} }, "collapsed_groups"},
+		{"host_collapsed_group_ctrl", func(c *Config) { h := validSSH; h.CollapsedGroups = []string{"core\r"}; c.Hosts = []HostConfig{h} }, "collapsed_groups"},
 	}
 
 	for _, tc := range cases {
@@ -669,5 +677,132 @@ func TestRemoteConfigValidation(t *testing.T) {
 				t.Fatalf("Validate() = %v, want error containing %q", err, tc.sub)
 			}
 		})
+	}
+}
+
+func TestRepoSortGroupsAndHostStateRoundTrip(t *testing.T) {
+	home := testHome(t)
+	path := filepath.Join(home, "grove.toml")
+
+	// Empty omitempty slices are omitted on save.
+	base := Default()
+	if err := Save(path, base); err != nil {
+		t.Fatal(err)
+	}
+	rawBase, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"hidden_dirs", "pinned_repos", "collapsed_groups", "collapsed_hosts"} {
+		if strings.Contains(string(rawBase), key) {
+			t.Errorf("empty config wrote omitempty key %q:\n%s", key, rawBase)
+		}
+	}
+
+	// RepoSort validation & round-trip.
+	for _, mode := range []string{"", RepoSortGroup, RepoSortActive} {
+		cfg := Default()
+		cfg.UI.RepoSort = mode
+		if err := Save(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := mode
+		if want == "" {
+			want = RepoSortGroup
+		}
+		if loaded.UI.RepoSort != want {
+			t.Errorf("repo_sort %q loaded as %q, want %q", mode, loaded.UI.RepoSort, want)
+		}
+	}
+	invalid := Default()
+	invalid.UI.RepoSort = "alpha"
+	if err := invalid.Validate(); err == nil || !strings.Contains(err.Error(), "ui.repo_sort") {
+		t.Fatalf("invalid repo_sort error = %v", err)
+	}
+
+	// Local groups and remote host slices: expansion, trimming, round-trip, and Clone isolation.
+	raw := `
+[ui]
+repo_sort = "active"
+
+[groups]
+order = ["core", "other"]
+hidden_repos = ["~/work/secret"]
+hidden_dirs = ["~/work/archive", "legacy"]
+pinned_repos = ["~/work/core/grove"]
+collapsed_groups = ["legacy"]
+collapsed_hosts = ["win-box"]
+
+[[hosts]]
+id = "win-box"
+name = "Win Box"
+kind = "peer"
+enabled = true
+address = "10.0.0.2:29418"
+hidden_repos = ["  ~/remote/secret  ", "skip-me"]
+hidden_dirs = ["  C:\\Work\\Archive  ", " old "]
+pinned_repos = ["  ~/remote/pinned  "]
+collapsed_groups = [" old "]
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.UI.RepoSort != RepoSortActive {
+		t.Fatalf("loaded.UI.RepoSort = %q, want %q", loaded.UI.RepoSort, RepoSortActive)
+	}
+	wantDirs := []string{filepath.Join(home, "work", "archive"), "legacy"}
+	wantPinned := []string{filepath.Join(home, "work", "core", "grove")}
+	if !reflect.DeepEqual(loaded.Groups.HiddenDirs, wantDirs) || !reflect.DeepEqual(loaded.Groups.PinnedRepos, wantPinned) {
+		t.Fatalf("local groups expansion mismatch: dirs=%v pinned=%v", loaded.Groups.HiddenDirs, loaded.Groups.PinnedRepos)
+	}
+	if !reflect.DeepEqual(loaded.Groups.CollapsedGroups, []string{"legacy"}) || !reflect.DeepEqual(loaded.Groups.CollapsedHosts, []string{"win-box"}) {
+		t.Fatalf("local collapsed mismatch: groups=%v hosts=%v", loaded.Groups.CollapsedGroups, loaded.Groups.CollapsedHosts)
+	}
+	h := loaded.Hosts[0]
+	// Remote entries are trimmed and never home-expanded.
+	if !reflect.DeepEqual(h.HiddenRepos, []string{"~/remote/secret", "skip-me"}) ||
+		!reflect.DeepEqual(h.HiddenDirs, []string{`C:\Work\Archive`, "old"}) ||
+		!reflect.DeepEqual(h.PinnedRepos, []string{"~/remote/pinned"}) ||
+		!reflect.DeepEqual(h.CollapsedGroups, []string{"old"}) {
+		t.Fatalf("remote host slices = %+v", h)
+	}
+
+	if err := Save(path, loaded); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(reloaded, loaded) {
+		t.Fatalf("round-trip mismatch:\ngot  %+v\nwant %+v", reloaded, loaded)
+	}
+
+	clone := reloaded.Clone()
+	clone.Groups.HiddenDirs[0] = "mutated"
+	clone.Groups.PinnedRepos[0] = "mutated"
+	clone.Groups.CollapsedGroups[0] = "mutated"
+	clone.Groups.CollapsedHosts[0] = "mutated"
+	clone.Hosts[0].HiddenRepos[0] = "mutated"
+	clone.Hosts[0].HiddenDirs[0] = "mutated"
+	clone.Hosts[0].PinnedRepos[0] = "mutated"
+	clone.Hosts[0].CollapsedGroups[0] = "mutated"
+	if reloaded.Groups.HiddenDirs[0] == "mutated" ||
+		reloaded.Groups.PinnedRepos[0] == "mutated" ||
+		reloaded.Groups.CollapsedGroups[0] == "mutated" ||
+		reloaded.Groups.CollapsedHosts[0] == "mutated" ||
+		reloaded.Hosts[0].HiddenRepos[0] == "mutated" ||
+		reloaded.Hosts[0].HiddenDirs[0] == "mutated" ||
+		reloaded.Hosts[0].PinnedRepos[0] == "mutated" ||
+		reloaded.Hosts[0].CollapsedGroups[0] == "mutated" {
+		t.Fatalf("Clone aliased new group or host slices: %+v", reloaded)
 	}
 }

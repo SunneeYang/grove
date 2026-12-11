@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -264,4 +265,236 @@ func containsSubstr(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func startLoopbackPeerHost(t *testing.T, roots []string, serverName string) (string, string) {
+	t.Helper()
+	remoteCfg := config.Default()
+	remoteCfg.Roots = slices.Clone(roots)
+	remoteBus := eventbus.New()
+	remoteSvcs := app.NewServices(remoteCfg, remoteBus)
+	t.Cleanup(remoteSvcs.Close)
+
+	remoteStore, err := peer.OpenStore(filepath.Join(t.TempDir(), "remote-auth"))
+	if err != nil {
+		t.Fatalf("OpenStore remote: %v", err)
+	}
+	peerHost, err := server.NewPeerHost(server.PeerHostConfig{
+		Config:     remoteCfg,
+		Store:      remoteStore,
+		Services:   remoteSvcs,
+		Bus:        remoteBus,
+		ServerName: serverName,
+		Version:    server.DefaultVersion,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerHost: %v", err)
+	}
+	t.Cleanup(func() { _ = peerHost.Close() })
+
+	statuses, err := peerHost.Start([]string{"127.0.0.1:0"}, 0)
+	if err != nil || len(statuses) != 1 || !statuses[0].Active {
+		t.Fatalf("PeerHost.Start = %+v, err=%v", statuses, err)
+	}
+	boundAddr := statuses[0].Address
+	pairingState, err := peerHost.OpenPairingWindow(boundAddr, peer.DefaultPairingTTL)
+	if err != nil || !pairingState.Active {
+		t.Fatalf("OpenPairingWindow = %+v, err=%v", pairingState, err)
+	}
+	return boundAddr, pairingState.InviteURI
+}
+
+func TestControllerRemoteVisibilityPinScopeCollapseAndBatch(t *testing.T) {
+	remoteRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteKeep := initTempGitRepo(t, filepath.Join(remoteRoot, "rgroup-a"), "remote-keep", "rk.txt", "rk\n")
+	remoteHide := initTempGitRepo(t, filepath.Join(remoteRoot, "rgroup-b"), "remote-hide", "rh.txt", "rh\n")
+	attachBareRemote(t, remoteKeep)
+	attachBareRemote(t, remoteHide)
+	_, inviteURI := startLoopbackPeerHost(t, []string{remoteRoot}, "Remote Peer")
+
+	localRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	localKeep := initTempGitRepo(t, filepath.Join(localRoot, "lgroup"), "local-keep", "lk.txt", "lk\n")
+	localHide := initTempGitRepo(t, filepath.Join(localRoot, "lgroup"), "local-hide", "lh.txt", "lh\n")
+	attachBareRemote(t, localKeep)
+	attachBareRemote(t, localHide)
+
+	localCfg := config.Default()
+	localCfg.Roots = []string{localRoot}
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	localBus := eventbus.New()
+	localSvcs := app.NewServices(localCfg, localBus)
+	clientAuthDir := filepath.Join(t.TempDir(), "client-auth")
+	ctrl := newControllerWithServices(localCfg, localBus, localSvcs, cfgPath, nil, nil, func(opts *remoteruntime.Options) {
+		opts.AuthStoreDir = clientAuthDir
+	})
+	t.Cleanup(ctrl.Close)
+
+	act := ctrl.Actions()
+	act.RefreshAll()
+	waitForVM(t, ctrl, "local repos scanned", func(vm views.ViewModel) bool {
+		return !vm.Scanning && vm.TotalRepos == 2
+	})
+
+	act.PairPeerHost(inviteURI, "Remote Peer")
+	vm := waitForVM(t, ctrl, "remote peer online with 2 repos", func(vm views.ViewModel) bool {
+		return len(vm.Hosts) == 2 && vm.Hosts[1].Status == app.HostOnline && vm.Hosts[1].RepoCount == 2 && vm.TotalRepos == 4
+	})
+	remoteID := vm.Config.Hosts[0].ID
+
+	// Select remoteHide then hide it -> clears selection, updates HostSection/TotalRepos/HiddenEntries.
+	act.SelectHostRepo(remoteID, remoteHide)
+	waitForVM(t, ctrl, "remoteHide selected", func(vm views.ViewModel) bool {
+		return vm.SelectedHostID == remoteID && vm.SelectedRepoPath == remoteHide
+	})
+	act.HideRepo(remoteID, remoteHide)
+	vm = waitForVM(t, ctrl, "remoteHide hidden", func(vm views.ViewModel) bool {
+		return vm.TotalRepos == 3 && vm.SelectedRepoPath == "" && len(vm.HiddenEntries) == 1
+	})
+	if vm.Hosts[1].RepoCount != 1 {
+		t.Fatalf("remote HostSection.RepoCount = %d, want 1", vm.Hosts[1].RepoCount)
+	}
+
+	// Unhide remote entry -> immediately reappears from cached snap.Repos.
+	act.UnhideEntry(vm.HiddenEntries[0])
+	vm = waitForVM(t, ctrl, "remoteHide unhidden immediately", func(vm views.ViewModel) bool {
+		return vm.TotalRepos == 4 && len(vm.HiddenEntries) == 0 && vm.Hosts[1].RepoCount == 2
+	})
+
+	// Hide remote group "rgroup-b" and local repo localHide.
+	act.HideDir(remoteID, "rgroup-b")
+	act.HideRepo(app.LocalHostID, localHide)
+	vm = waitForVM(t, ctrl, "remote dir and local repo hidden", func(vm views.ViewModel) bool {
+		return vm.TotalRepos == 2 && len(vm.HiddenEntries) == 2
+	})
+
+	// Pin both visible repos and verify HostScope filters TotalRepos, PinnedRepos, HiddenEntries, and BatchFetch.
+	act.TogglePinRepo(app.LocalHostID, localKeep)
+	act.TogglePinRepo(remoteID, remoteKeep)
+	vm = waitForVM(t, ctrl, "both hosts pinned", func(vm views.ViewModel) bool { return len(vm.PinnedRepos) == 2 })
+
+	act.SetHostScope(remoteID)
+	vm = ctrl.Snapshot()
+	if vm.TotalRepos != 1 || len(vm.PinnedRepos) != 1 || vm.PinnedRepos[0].HostID != remoteID ||
+		len(vm.HiddenEntries) != 1 || vm.HiddenEntries[0].HostID != remoteID {
+		t.Fatalf("remote HostScope projection mismatch: total=%d pinned=%+v hidden=%+v", vm.TotalRepos, vm.PinnedRepos, vm.HiddenEntries)
+	}
+	act.BatchFetch("")
+	vm = waitForVM(t, ctrl, "scoped remote batch fetch", func(vm views.ViewModel) bool {
+		return !vm.BatchRunning && vm.LastBatch != nil && vm.LastBatch.Operation == "fetch"
+	})
+	if len(vm.LastBatch.Items) != 1 || vm.LastBatch.Items[0].RepoPath != remoteKeep {
+		t.Fatalf("remote-scoped BatchFetch items = %+v, want only %q", vm.LastBatch.Items, remoteKeep)
+	}
+
+	// All-hosts scope BatchFetch fetches both visible repos and skips hidden ones.
+	act.SetHostScope("")
+	act.BatchFetch("")
+	vm = waitForVM(t, ctrl, "all-hosts batch fetch skips hidden", func(vm views.ViewModel) bool {
+		return !vm.BatchRunning && vm.LastBatch != nil && len(vm.LastBatch.Items) == 2
+	})
+	gotPaths := []string{vm.LastBatch.Items[0].RepoPath, vm.LastBatch.Items[1].RepoPath}
+	if !slices.Contains(gotPaths, localKeep) || !slices.Contains(gotPaths, remoteKeep) {
+		t.Fatalf("all-hosts BatchFetch items = %v, want [%q, %q]", gotPaths, localKeep, remoteKeep)
+	}
+
+	// Remote collapse persistence across fresh Controller reload.
+	act.ToggleHost(remoteID)
+	act.ToggleHostGroup(remoteID, "rgroup-a")
+	ctrl.mu.Lock()
+	ctrl.flushSettingsLocked()
+	ctrl.mu.Unlock()
+
+	reloadedCfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	bus2 := eventbus.New()
+	svcs2 := app.NewServices(reloadedCfg, bus2)
+	ctrl2 := newControllerWithServices(reloadedCfg, bus2, svcs2, cfgPath, nil, nil, func(opts *remoteruntime.Options) {
+		opts.AuthStoreDir = clientAuthDir
+	})
+	t.Cleanup(ctrl2.Close)
+
+	vm2 := ctrl2.Snapshot()
+	if !vm2.CollapsedHosts[remoteID] || !vm2.IsGroupCollapsed(remoteID, "rgroup-a") {
+		t.Fatalf("reloaded remote collapse state missing: hosts=%v groups=%v", vm2.CollapsedHosts, vm2.CollapsedGroups)
+	}
+}
+
+func TestControllerPeerMultiDirectoryRootsAndSavePeerHost(t *testing.T) {
+	baseDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirA := filepath.Join(baseDir, "ws-a")
+	dirB := filepath.Join(baseDir, "ws-b")
+	repoA := initTempGitRepo(t, dirA, "repo-a", "a.txt", "a\n")
+	repoB := initTempGitRepo(t, dirB, "repo-b", "b.txt", "b\n")
+
+	boundAddr, inviteURI := startLoopbackPeerHost(t, []string{dirA, dirB}, "Multi-Root Peer")
+
+	localCfg := config.Default()
+	localCfg.Roots = []string{t.TempDir()}
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	localBus := eventbus.New()
+	localSvcs := app.NewServices(localCfg, localBus)
+	clientAuthDir := filepath.Join(t.TempDir(), "client-auth")
+	ctrl := newControllerWithServices(localCfg, localBus, localSvcs, cfgPath, nil, nil, func(opts *remoteruntime.Options) {
+		opts.AuthStoreDir = clientAuthDir
+	})
+	t.Cleanup(ctrl.Close)
+
+	act := ctrl.Actions()
+
+	// Pair with subset root [dirA] -> only repoA should be discovered.
+	act.OpenAddComputer(views.AddComputerPeer)
+	act.PairPeerHostWithRoots(inviteURI, "Scoped Peer", []string{dirA, dirA, " "})
+	vm := waitForVM(t, ctrl, "peer paired with dirA subset", func(vm views.ViewModel) bool {
+		return len(vm.Hosts) == 2 && vm.Hosts[1].Status == app.HostOnline &&
+			vm.Hosts[1].RepoCount == 1 && len(vm.Hosts[1].Groups) == 1 &&
+			vm.Hosts[1].Groups[0].Repos[0].Path == repoA
+	})
+	remoteID := vm.Config.Hosts[0].ID
+	if !slices.Equal(vm.Config.Hosts[0].Roots, []string{dirA}) {
+		t.Fatalf("saved peer roots = %v, want [%q]", vm.Config.Hosts[0].Roots, dirA)
+	}
+
+	// OpenEditComputer populates read-only Address and structured Roots.
+	act.OpenEditComputer(remoteID)
+	editVM := ctrl.Snapshot()
+	if editVM.AddComputer == nil || editVM.AddComputer.Address != boundAddr || !slices.Equal(editVM.AddComputer.Roots, []string{dirA}) {
+		t.Fatalf("OpenEditComputer modal = %+v, want address=%q roots=[%q]", editVM.AddComputer, boundAddr, dirA)
+	}
+
+	// SavePeerHost updates display name + switches roots to [dirB], triggering reconnect to subset dirB.
+	act.SavePeerHost(remoteID, "Renamed Peer", []string{dirB})
+	vm = waitForVM(t, ctrl, "peer reconnected with dirB subset", func(vm views.ViewModel) bool {
+		return vm.AddComputer == nil && len(vm.Hosts) == 2 && vm.Hosts[1].Status == app.HostOnline &&
+			vm.Hosts[1].Meta.Name == "Renamed Peer" && vm.Hosts[1].RepoCount == 1 &&
+			len(vm.Hosts[1].Groups) == 1 && vm.Hosts[1].Groups[0].Repos[0].Path == repoB
+	})
+
+	ctrl.mu.Lock()
+	ctrl.flushSettingsLocked()
+	ctrl.mu.Unlock()
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if len(loaded.Hosts) != 1 || loaded.Hosts[0].Name != "Renamed Peer" || !slices.Equal(loaded.Hosts[0].Roots, []string{dirB}) {
+		t.Fatalf("persisted SavePeerHost config = %+v", loaded.Hosts)
+	}
+
+	// Clearing roots reconnects to all shared server roots [dirA, dirB], preserving name when empty.
+	act.SavePeerHost(remoteID, "", nil)
+	waitForVM(t, ctrl, "peer reconnected with all roots", func(vm views.ViewModel) bool {
+		return len(vm.Hosts) == 2 && vm.Hosts[1].Status == app.HostOnline &&
+			vm.Hosts[1].Meta.Name == "Renamed Peer" && vm.Hosts[1].RepoCount == 2
+	})
 }

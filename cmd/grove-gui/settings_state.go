@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"maps"
 	"slices"
@@ -428,9 +429,15 @@ func (c *Controller) publishConfigLocked(cfg *config.Config) {
 	prevCfg := c.vm.Config
 	uiConfig := cfg.UI
 	c.vm.Config = cfg
+	if prevCfg == nil ||
+		!slices.Equal(prevCfg.Groups.HiddenRepos, cfg.Groups.HiddenRepos) ||
+		!slices.Equal(prevCfg.Groups.HiddenDirs, cfg.Groups.HiddenDirs) {
+		c.visibilityVersion++
+	}
 	if prevCfg != nil && !maps.Equal(prevCfg.Shortcuts, cfg.Shortcuts) {
 		c.vm.ShortcutsRevision++
 	}
+	c.vm.RepoSort = cmp.Or(uiConfig.RepoSort, config.RepoSortGroup)
 	c.vm.IgnoreComments, c.vm.HideFormatting = uiConfig.IgnoreComments, uiConfig.HideFormatting
 	c.vm.ShowInvisibles, c.vm.WordWrap = uiConfig.ShowInvisibles, uiConfig.WordWrap
 	if c.vm.IgnoreWhitespace != uiConfig.IgnoreWhitespace {
@@ -506,8 +513,13 @@ func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, resca
 		// The other tabs can carry stale snapshots.
 		next.UI = c.vm.Config.UI
 		next.Shortcuts = maps.Clone(c.vm.Config.Shortcuts)
+		next.Groups.PinnedRepos = slices.Clone(c.vm.Config.Groups.PinnedRepos)
+		next.Groups.CollapsedGroups = slices.Clone(c.vm.Config.Groups.CollapsedGroups)
+		next.Groups.CollapsedHosts = slices.Clone(c.vm.Config.Groups.CollapsedHosts)
 		if tab != views.SettingsWorkspace {
-			next.Groups.Order = c.vm.Config.Groups.Order
+			next.Groups.Order = slices.Clone(c.vm.Config.Groups.Order)
+			next.Groups.HiddenRepos = slices.Clone(c.vm.Config.Groups.HiddenRepos)
+			next.Groups.HiddenDirs = slices.Clone(c.vm.Config.Groups.HiddenDirs)
 		}
 		if tab != views.SettingsGitAuth {
 			next.Git = c.vm.Config.Git
@@ -558,7 +570,14 @@ func (c *Controller) saveSettings() {
 			saved = draft.config.Clone()
 			saved.UI = current.UI
 			saved.Shortcuts = maps.Clone(current.Shortcuts)
-			if draft.tab != views.SettingsWorkspace || !slices.Equal(draft.groupOrderBefore, current.Groups.Order) {
+			saved.Groups.PinnedRepos = slices.Clone(current.Groups.PinnedRepos)
+			saved.Groups.CollapsedGroups = slices.Clone(current.Groups.CollapsedGroups)
+			saved.Groups.CollapsedHosts = slices.Clone(current.Groups.CollapsedHosts)
+			if draft.tab != views.SettingsWorkspace {
+				saved.Groups.Order = slices.Clone(current.Groups.Order)
+				saved.Groups.HiddenRepos = slices.Clone(current.Groups.HiddenRepos)
+				saved.Groups.HiddenDirs = slices.Clone(current.Groups.HiddenDirs)
+			} else if !slices.Equal(draft.groupOrderBefore, current.Groups.Order) {
 				saved.Groups.Order = slices.Clone(current.Groups.Order)
 			}
 			if draft.tab != views.SettingsGitAuth {
@@ -612,6 +631,9 @@ func (c *Controller) saveSettings() {
 			} else {
 				live.UI = c.vm.Config.UI
 				live.Shortcuts = maps.Clone(c.vm.Config.Shortcuts)
+				live.Groups.PinnedRepos = slices.Clone(c.vm.Config.Groups.PinnedRepos)
+				live.Groups.CollapsedGroups = slices.Clone(c.vm.Config.Groups.CollapsedGroups)
+				live.Groups.CollapsedHosts = slices.Clone(c.vm.Config.Groups.CollapsedHosts)
 				if !slices.Equal(current.Groups.Order, c.vm.Config.Groups.Order) {
 					live.Groups.Order = c.vm.Config.Groups.Order
 					workspace.SortRepos(repos, live.Groups.Order)
@@ -635,6 +657,9 @@ func (c *Controller) saveSettings() {
 		c.mu.Unlock()
 		if oldServices != nil && c.remoteMgr != nil {
 			c.remoteMgr.SetLocalServices(services, &live)
+		}
+		if draft != nil && err == nil && active && c.remoteMgr != nil {
+			c.remoteMgr.SyncConfig(&live)
 		}
 		if oldServices != nil {
 			oldServices.CloseReplaced(services)

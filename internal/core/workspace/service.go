@@ -81,6 +81,21 @@ func (s *Service) walkRepos(ctx context.Context, emit func(RepoLocation)) error 
 			hidden[path] = true
 		}
 	}
+	hiddenDirPaths := make(map[string]bool, len(s.cfg.Groups.HiddenDirs))
+	hiddenGroups := make(map[string]bool, len(s.cfg.Groups.HiddenDirs))
+	for _, raw := range s.cfg.Groups.HiddenDirs {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if filepath.IsAbs(entry) || strings.ContainsAny(entry, `/\`) {
+			if path, err := cleanPath(entry); err == nil {
+				hiddenDirPaths[path] = true
+			}
+			continue
+		}
+		hiddenGroups[entry] = true
+	}
 	roots := make([]string, 0, len(s.cfg.Roots))
 	seenRoots := make(map[string]bool, len(s.cfg.Roots))
 	for _, configuredRoot := range s.cfg.Roots {
@@ -88,7 +103,7 @@ func (s *Service) walkRepos(ctx context.Context, emit func(RepoLocation)) error 
 		if err != nil {
 			return err
 		}
-		if seenRoots[root] {
+		if seenRoots[root] || isUnderHiddenDir(root, hiddenDirPaths) {
 			continue
 		}
 		seenRoots[root] = true
@@ -112,6 +127,9 @@ func (s *Service) walkRepos(ctx context.Context, emit func(RepoLocation)) error 
 			if !entry.IsDir() {
 				return nil
 			}
+			if hiddenDirPaths[path] {
+				return fs.SkipDir
+			}
 			name := entry.Name()
 			if name == ".git" || slices.Contains(s.cfg.SkipDirs, name) {
 				return fs.SkipDir
@@ -124,18 +142,20 @@ func (s *Service) walkRepos(ctx context.Context, emit func(RepoLocation)) error 
 			switch {
 			case err == nil:
 				if marker.IsDir() && !hidden[path] && !hidden[name] {
-					seenMu.Lock()
-					alreadySeen := seen[path]
-					if !alreadySeen {
-						seen[path] = true
+					group := groupFor(segments)
+					if len(roots) > 1 {
+						group = s.groupForRoots(roots, path)
 					}
-					seenMu.Unlock()
-					if !alreadySeen {
-						group := groupFor(segments)
-						if len(roots) > 1 {
-							group = s.groupForRoots(roots, path)
+					if !hiddenGroups[group] {
+						seenMu.Lock()
+						alreadySeen := seen[path]
+						if !alreadySeen {
+							seen[path] = true
 						}
-						emit(RepoLocation{Path: path, Name: name, Group: group})
+						seenMu.Unlock()
+						if !alreadySeen {
+							emit(RepoLocation{Path: path, Name: name, Group: group})
+						}
 					}
 				}
 				return fs.SkipDir
@@ -208,6 +228,22 @@ func cleanPath(path string) (string, error) {
 		return real, nil
 	}
 	return path, nil
+}
+
+func isUnderHiddenDir(path string, hidden map[string]bool) bool {
+	if len(hidden) == 0 {
+		return false
+	}
+	for cur := path; ; {
+		if hidden[cur] {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
 }
 
 // SetGroupOrder changes the order returned by workspace reads without scanning.

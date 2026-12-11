@@ -581,7 +581,7 @@ func (m *Manager) RefreshHost(ctx context.Context, hostID string) ([]model.RepoS
 	return cloneRepoSummaries(repos), nil
 }
 
-// FetchHost runs BatchFetch across all discovered repositories on hostID.
+// FetchHost runs BatchFetch across all visible discovered repositories on hostID.
 func (m *Manager) FetchHost(ctx context.Context, hostID string) (model.BatchResult, error) {
 	hid := FormatHostIDOrLocal(hostID)
 	svcs := m.ServicesForHost(hid)
@@ -591,31 +591,47 @@ func (m *Manager) FetchHost(ctx context.Context, hostID string) (model.BatchResu
 	if ctx == nil {
 		ctx = m.ctx
 	}
+	m.mu.RLock()
+	cfg := m.cfg.Clone()
+	m.mu.RUnlock()
 
-	var paths []string
+	var (
+		paths     []string
+		hadSource bool
+	)
 	if sess, ok := m.hosts.Get(hid); ok && len(sess.Repos) > 0 {
-		paths = make([]string, 0, len(sess.Repos))
-		for _, r := range sess.Repos {
+		hadSource = true
+		visible := app.FilterVisibleRepos(hid, sess.Repos, &cfg)
+		paths = make([]string, 0, len(visible))
+		for _, r := range visible {
 			paths = append(paths, r.Path)
 		}
 	}
-	if len(paths) == 0 {
+	if !hadSource {
 		if cached := svcs.Workspace.GetCached(); len(cached) > 0 {
-			paths = make([]string, 0, len(cached))
-			for _, r := range cached {
+			hadSource = true
+			visible := app.FilterVisibleRepos(hid, cached, &cfg)
+			paths = make([]string, 0, len(visible))
+			for _, r := range visible {
 				paths = append(paths, r.Path)
 			}
 		}
 	}
-	if len(paths) == 0 {
+	if !hadSource {
 		locs, err := svcs.Workspace.Discover(ctx)
 		if err != nil {
 			return model.BatchResult{}, err
 		}
 		paths = make([]string, 0, len(locs))
 		for _, loc := range locs {
+			if app.RepoHidden(hid, model.RepoSummary{Path: loc.Path, Name: loc.Name, Group: loc.Group}, &cfg) {
+				continue
+			}
 			paths = append(paths, loc.Path)
 		}
+	}
+	if len(paths) == 0 {
+		return model.BatchResult{Operation: "fetch"}, nil
 	}
 	return svcs.Workspace.BatchFetch(ctx, paths)
 }

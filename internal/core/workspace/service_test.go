@@ -290,6 +290,57 @@ func TestScanAllStreamingMultiRootAndSingleWorktreeFastPath(t *testing.T) {
 	}
 }
 
+func TestDiscoverAndScanAllHiddenDirs(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.Groups.Order = []string{"keep", "archive", "other"}
+
+	kept := f.init("keep/app")
+	keptPrefix := f.init("archive-extra/tool")
+	f.init("archive/old-a")
+	f.init("archive/old-b")
+	f.init("by-path/sub-a")
+	f.init("by-path/sub-b")
+	standalone := f.init("standalone")
+	f.init("other/nested-other")
+	// A direct-child repo named "solo" belongs to group "other", so hiding group "solo" must not hide it.
+	soloRepo := f.init("solo")
+
+	// 1. Hide by directory path and by group names "archive" and "solo".
+	f.cfg.Groups.HiddenDirs = []string{
+		filepath.Join(f.root, "by-path", "."),
+		"archive",
+		"solo",
+	}
+	got, err := f.svc.Discover(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotPaths := make([]string, len(got))
+	for i, loc := range got {
+		gotPaths[i] = loc.Path
+	}
+	wantPaths := []string{
+		kept,
+		keptPrefix,
+		filepath.Join(f.root, "other", "nested-other"),
+		soloRepo,
+		standalone,
+	}
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Fatalf("Discover with HiddenDirs = %v, want %v", gotPaths, wantPaths)
+	}
+
+	// 2. Hide group "other" too: excludes direct-child repos and "other/" group repos.
+	f.cfg.Groups.HiddenDirs = append(f.cfg.Groups.HiddenDirs, "other")
+	scanned, err := f.svc.ScanAll(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scanned) != 2 || scanned[0].Path != kept || scanned[1].Path != keptPrefix {
+		t.Fatalf("ScanAll with hidden other group = %+v, want only [%s, %s]", scanned, kept, keptPrefix)
+	}
+}
+
 type fixture struct {
 	t            *testing.T
 	parent, root string

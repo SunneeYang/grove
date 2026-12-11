@@ -51,6 +51,8 @@ var settingsFieldGroups = map[SettingsTab][]settingFieldsGroup{
 			groupOrderSetting,
 			listSetting("Hidden Repositories", "Comma-separated repository paths excluded from the Workspace Tree.", "~/work/archived-repo, /path/to/repo",
 				func(c *config.Config) *[]string { return &c.Groups.HiddenRepos }),
+			listSetting("Hidden Directories", "Comma-separated group names or directory paths excluded from the Workspace Tree.", "archive, ~/work/legacy",
+				func(c *config.Config) *[]string { return &c.Groups.HiddenDirs }),
 		}},
 	},
 	SettingsToolsDiff: {
@@ -514,7 +516,8 @@ func (d *settingsDrafts) needsRescan(cfg *config.Config, tab SettingsTab) bool {
 	}
 	for _, group := range settingsFieldGroups[tab] {
 		for _, field := range group.fields {
-			scans := group.title == "SCANNING & CONCURRENCY" && field.label != "Fetch Concurrency" || field.label == "Hidden Repositories"
+			scans := group.title == "SCANNING & CONCURRENCY" && field.label != "Fetch Concurrency" ||
+				field.label == "Hidden Repositories" || field.label == "Hidden Directories"
 			if scans && d.values[field.label].Get() != field.value(cfg) {
 				return true
 			}

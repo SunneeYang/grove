@@ -3504,3 +3504,184 @@ func TestDeleteBranchWithRemote(t *testing.T) {
 		t.Fatalf("remote branch survived GUI delete: %q", got)
 	}
 }
+
+func attachBareRemote(t *testing.T, repoDir string) string {
+	t.Helper()
+	remote := filepath.Join(t.TempDir(), "origin.git")
+	gitFixture(t, repoDir, "init", "--bare", "--initial-branch=main", remote)
+	gitFixture(t, repoDir, "remote", "add", "origin", remote)
+	gitFixture(t, repoDir, "push", "-u", "origin", "main")
+	return remote
+}
+
+func TestSidebarHideUnhideAndBatchSkipsHidden(t *testing.T) {
+	root := testRoot(t)
+	keep := initRepo(t, filepath.Join(root, "alpha"), "keep")
+	hideMe := initRepo(t, filepath.Join(root, "alpha"), "hide-me")
+	dirRepo := initRepo(t, filepath.Join(root, "beta"), "dir-repo")
+	for _, r := range []string{keep, hideMe, dirRepo} {
+		attachBareRemote(t, r)
+	}
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 3)
+
+	// Select hideMe, then hide it -> selection clears, removed from Groups/Hosts/TotalRepos, added to HiddenEntries.
+	h.act.SelectRepo(hideMe)
+	h.await(t, "select hideMe", func(vm views.ViewModel) bool { return vm.SelectedRepoPath == hideMe })
+
+	h.act.HideRepo(app.LocalHostID, hideMe)
+	vm := h.await(t, "hideMe hidden", func(vm views.ViewModel) bool {
+		return vm.TotalRepos == 2 && vm.SelectedRepoPath == "" && len(vm.HiddenEntries) == 1
+	})
+	if repoIn(vm, hideMe) != nil {
+		t.Fatalf("hidden repo %q still present in Groups", hideMe)
+	}
+	if len(vm.Hosts) == 0 || vm.Hosts[0].RepoCount != 2 {
+		t.Fatalf("local HostSection.RepoCount = %+v, want 2", vm.Hosts)
+	}
+	if vm.HiddenEntries[0].IsDir || vm.HiddenEntries[0].Value != hideMe {
+		t.Fatalf("unexpected HiddenEntries after HideRepo: %+v", vm.HiddenEntries)
+	}
+
+	// Hide group "beta" -> dirRepo removed too.
+	h.act.HideDir(app.LocalHostID, "beta")
+	vm = h.await(t, "beta dir hidden", func(vm views.ViewModel) bool {
+		return vm.TotalRepos == 1 && len(vm.HiddenEntries) == 2
+	})
+	if repoIn(vm, dirRepo) != nil || repoIn(vm, keep) == nil {
+		t.Fatalf("unexpected visible repos after HideDir: %v", visiblePaths(vm))
+	}
+
+	// BatchFetch("") must strictly skip hidden repos and hidden dirs.
+	h.act.BatchFetch("")
+	vm = h.await(t, "batch fetch visible only", func(vm views.ViewModel) bool {
+		return !vm.BatchRunning && vm.LastBatch != nil && vm.LastBatch.Operation == "fetch"
+	})
+	if len(vm.LastBatch.Items) != 1 || vm.LastBatch.Items[0].RepoPath != keep {
+		t.Fatalf("BatchFetch items = %+v, want only %q", vm.LastBatch.Items, keep)
+	}
+
+	// Verify persistence to config.toml.
+	h.mu.Lock()
+	h.flushSettingsLocked()
+	cfgPath := h.cfgPath
+	h.mu.Unlock()
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if !slices.Contains(loaded.Groups.HiddenRepos, hideMe) || !slices.Contains(loaded.Groups.HiddenDirs, "beta") {
+		t.Fatalf("persisted hidden lists mismatch: repos=%v dirs=%v", loaded.Groups.HiddenRepos, loaded.Groups.HiddenDirs)
+	}
+
+	// Unhide both entries -> local rescan restores all 3 repos.
+	entries := slices.Clone(vm.HiddenEntries)
+	for _, entry := range entries {
+		h.act.UnhideEntry(entry)
+	}
+	vm = h.await(t, "all local repos restored after unhide", func(vm views.ViewModel) bool {
+		return !vm.Scanning && vm.TotalRepos == 3 && len(vm.HiddenEntries) == 0
+	})
+	if repoIn(vm, hideMe) == nil || repoIn(vm, dirRepo) == nil {
+		t.Fatalf("unhidden repos missing from Groups: %v", visiblePaths(vm))
+	}
+}
+
+func TestSidebarPinRepoSortAndCollapsePersistence(t *testing.T) {
+	root := testRoot(t)
+	cleanA := initRepo(t, filepath.Join(root, "alpha"), "clean-a")
+	dirtyA := initRepo(t, filepath.Join(root, "alpha"), "dirty-a")
+	cleanB := initRepo(t, filepath.Join(root, "beta"), "clean-b")
+	writeFixture(t, dirtyA, "dirty.txt", "modified\n")
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 3)
+
+	// Pin cleanA then dirtyA; verify PinnedRepos respects Filter and SearchQuery.
+	h.act.TogglePinRepo(app.LocalHostID, cleanA)
+	h.act.TogglePinRepo(app.LocalHostID, dirtyA)
+	vm := h.await(t, "two pinned repos", func(vm views.ViewModel) bool { return len(vm.PinnedRepos) == 2 })
+	if vm.PinnedRepos[0].Repo.Path != cleanA || vm.PinnedRepos[1].Repo.Path != dirtyA {
+		t.Fatalf("unexpected PinnedRepos order in group sort: %+v", vm.PinnedRepos)
+	}
+
+	h.act.SetFilter(views.FilterDirty)
+	vm = h.Snapshot()
+	if len(vm.PinnedRepos) != 1 || vm.PinnedRepos[0].Repo.Path != dirtyA {
+		t.Fatalf("PinnedRepos under FilterDirty = %+v, want only dirtyA", vm.PinnedRepos)
+	}
+	h.act.SetFilter(views.FilterAll)
+	h.act.SetSearch("clean-a")
+	vm = h.Snapshot()
+	if len(vm.PinnedRepos) != 1 || vm.PinnedRepos[0].Repo.Path != cleanA {
+		t.Fatalf("PinnedRepos under SearchQuery = %+v, want only cleanA", vm.PinnedRepos)
+	}
+	h.act.SetSearch("")
+
+	// Switch to active sort -> dirtyA sorts first in both Groups and PinnedRepos.
+	h.act.SetRepoSort(config.RepoSortActive)
+	vm = h.Snapshot()
+	if vm.RepoSort != config.RepoSortActive {
+		t.Fatalf("RepoSort = %q, want %q", vm.RepoSort, config.RepoSortActive)
+	}
+	if len(vm.Groups) < 2 || vm.Groups[0].Name != "alpha" || vm.Groups[0].Repos[0].Path != dirtyA {
+		t.Fatalf("Groups under active sort = %+v, want alpha with dirtyA first", vm.Groups)
+	}
+	if len(vm.PinnedRepos) != 2 || vm.PinnedRepos[0].Repo.Path != dirtyA {
+		t.Fatalf("PinnedRepos under active sort = %+v, want dirtyA first", vm.PinnedRepos)
+	}
+
+	// CollapseAllSidebar collapses all visible groups and clears ExpandedRepos.
+	h.act.ToggleRepoExpand(cleanB)
+	h.act.CollapseAllSidebar()
+	vm = h.Snapshot()
+	if !vm.CollapsedGroups["alpha"] || !vm.CollapsedGroups["beta"] || len(vm.ExpandedRepos) != 0 {
+		t.Fatalf("CollapseAllSidebar state: collapsed=%v expanded=%v", vm.CollapsedGroups, vm.ExpandedRepos)
+	}
+
+	// ExpandAllSidebar clears CollapsedHosts and CollapsedGroups.
+	h.act.ToggleHost(app.LocalHostID)
+	if !h.Snapshot().CollapsedHosts[app.LocalHostID] {
+		t.Fatal("ToggleHost did not collapse local host")
+	}
+	h.act.ExpandAllSidebar()
+	vm = h.Snapshot()
+	if len(vm.CollapsedHosts) != 0 || len(vm.CollapsedGroups) != 0 {
+		t.Fatalf("ExpandAllSidebar did not clear collapse maps: hosts=%v groups=%v", vm.CollapsedHosts, vm.CollapsedGroups)
+	}
+
+	// Collapse specific host & group, flush to config.toml, and reload in a fresh Controller.
+	h.act.ToggleHost(app.LocalHostID)
+	h.act.ToggleGroup("beta")
+	h.mu.Lock()
+	h.flushSettingsLocked()
+	cfgPath := h.cfgPath
+	h.mu.Unlock()
+
+	reloadedCfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if reloadedCfg.UI.RepoSort != config.RepoSortActive {
+		t.Fatalf("reloaded ui.repo_sort = %q, want %q", reloadedCfg.UI.RepoSort, config.RepoSortActive)
+	}
+	if !slices.Contains(reloadedCfg.Groups.CollapsedHosts, app.LocalHostID) || !slices.Contains(reloadedCfg.Groups.CollapsedGroups, "beta") {
+		t.Fatalf("reloaded collapse config = hosts:%v groups:%v", reloadedCfg.Groups.CollapsedHosts, reloadedCfg.Groups.CollapsedGroups)
+	}
+
+	bus2 := eventbus.New()
+	svcs2 := app.NewServices(reloadedCfg, bus2)
+	ctrl2 := newControllerWithServices(reloadedCfg, bus2, svcs2, cfgPath, nil, nil)
+	defer ctrl2.Close()
+
+	vm2 := ctrl2.Snapshot()
+	if vm2.RepoSort != config.RepoSortActive || !vm2.CollapsedHosts[app.LocalHostID] || !vm2.CollapsedGroups["beta"] {
+		t.Fatalf("reloaded Controller did not hydrate sort/collapse state: sort=%q hosts=%v groups=%v",
+			vm2.RepoSort, vm2.CollapsedHosts, vm2.CollapsedGroups)
+	}
+}

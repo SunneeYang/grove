@@ -16,6 +16,7 @@ import (
 
 	"grove/cmd/grove-gui/views"
 	"grove/internal/app"
+	"grove/internal/app/remotepath"
 	"grove/internal/config"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
@@ -63,6 +64,18 @@ func (c *Controller) hostPathSepLocked(hostID string) string {
 }
 
 func (c *Controller) hostConfigLocked(hostID string) (config.HostConfig, bool) {
+	if c.vm.Config != nil {
+		for _, hc := range c.vm.Config.Hosts {
+			if hc.ID == hostID {
+				hc.Roots = slices.Clone(hc.Roots)
+				hc.HiddenRepos = slices.Clone(hc.HiddenRepos)
+				hc.HiddenDirs = slices.Clone(hc.HiddenDirs)
+				hc.PinnedRepos = slices.Clone(hc.PinnedRepos)
+				hc.CollapsedGroups = slices.Clone(hc.CollapsedGroups)
+				return hc, true
+			}
+		}
+	}
 	if c.remoteMgr != nil {
 		return c.remoteMgr.HostConfig(hostID)
 	}
@@ -73,7 +86,9 @@ func (c *Controller) initMultiHostLocked(cfg *config.Config, localSvcs *app.Serv
 	c.sshConsentSem = make(chan struct{}, 1)
 	c.lastSnapRepoOps = make(map[string]map[string]model.RepoOperationKind)
 	c.vm.SelectedHostID = app.LocalHostID
-	c.vm.CollapsedHosts = make(map[string]bool)
+	if c.vm.CollapsedHosts == nil {
+		c.vm.CollapsedHosts = make(map[string]bool)
+	}
 	c.vm.RemoteServer = views.RemoteServerState{
 		Supported:   runtime.GOOS == "darwin" || runtime.GOOS == "windows",
 		Port:        cmp.Or(cfg.RemoteServer.Port, config.DefaultRemoteServerPort),
@@ -101,6 +116,7 @@ func (c *Controller) initMultiHostLocked(cfg *config.Config, localSvcs *app.Serv
 	}
 	c.remoteMgr = remoteruntime.NewManager(opts)
 	c.hostSnapshots = c.remoteMgr.Snapshots()
+	c.recomputeSidebarMetaLocked()
 	c.vm.Hosts = c.buildHostSectionsLocked()
 
 	c.startLocked(func() {
@@ -523,6 +539,8 @@ func (c *Controller) openEditComputer(hostID string) {
 			Mode:         mode,
 			EditHostID:   hc.ID,
 			Name:         hc.Name,
+			Address:      hc.Address,
+			Roots:        slices.Clone(hc.Roots),
 			SSHTarget:    hc.SSHTarget,
 			RemoteRoots:  strings.Join(hc.Roots, ", "),
 			RemoteBin:    hc.RemoteBin,
@@ -543,6 +561,15 @@ func (c *Controller) closeAddComputer() {
 }
 
 func (c *Controller) pairPeerHost(inviteURI, displayName string) {
+	c.pairPeerHostWithRoots(inviteURI, displayName, nil)
+}
+
+func (c *Controller) pairPeerHostWithRoots(inviteURI, displayName string, roots []string) {
+	cleanedRoots, err := cleanHostRoots(roots)
+	if err != nil {
+		c.setAddComputerError(0, err)
+		return
+	}
 	if _, parseErr := remoteruntime.ParseInvite(inviteURI); parseErr != nil {
 		c.setAddComputerError(0, parseErr)
 		return
@@ -571,6 +598,7 @@ func (c *Controller) pairPeerHost(inviteURI, displayName string) {
 				c.setAddComputerError(modalID, err)
 				return
 			}
+			savedHost.Roots = slices.Clone(cleanedRoots)
 
 			var nextCfg config.Config
 			if c.update(func() bool {
@@ -593,6 +621,58 @@ func (c *Controller) pairPeerHost(inviteURI, displayName string) {
 		})
 		return true
 	})
+}
+
+func (c *Controller) savePeerHost(hostID, displayName string, roots []string) {
+	hostID = strings.TrimSpace(hostID)
+	if hostID == "" || hostID == app.LocalHostID {
+		c.setAddComputerError(0, errors.New("invalid peer host"))
+		return
+	}
+	if hasControlChar(displayName) {
+		c.setAddComputerError(0, errors.New("computer name must not contain control characters"))
+		return
+	}
+	cleanedRoots, err := cleanHostRoots(roots)
+	if err != nil {
+		c.setAddComputerError(0, err)
+		return
+	}
+
+	var (
+		nextCfg config.Config
+		saved   bool
+	)
+	c.update(func() bool {
+		next := c.vm.Config.Clone()
+		idx := slices.IndexFunc(next.Hosts, func(h config.HostConfig) bool { return h.ID == hostID })
+		if idx < 0 || !strings.EqualFold(strings.TrimSpace(next.Hosts[idx].Kind), config.HostKindPeer) {
+			c.setAddComputerErrorLocked(0, errors.New("peer host not found"))
+			return true
+		}
+		name := strings.TrimSpace(displayName)
+		if name == "" {
+			name = cmp.Or(next.Hosts[idx].Name, hostID)
+		}
+		next.Hosts[idx].Name = name
+		next.Hosts[idx].Roots = slices.Clone(cleanedRoots)
+		if err := next.Validate(); err != nil {
+			c.setAddComputerErrorLocked(0, err)
+			return true
+		}
+		c.publishConfigLocked(&next)
+		c.queueConfigSaveLocked()
+		if c.vm.AddComputer != nil && (c.vm.AddComputer.EditHostID == "" || c.vm.AddComputer.EditHostID == hostID) {
+			c.vm.AddComputer = nil
+		}
+		c.toastLocked(views.ToastSuccess, "Updated "+name)
+		nextCfg = next
+		saved = true
+		return true
+	})
+	if saved && c.remoteMgr != nil {
+		c.remoteMgr.SyncConfig(&nextCfg)
+	}
 }
 
 func (c *Controller) probeSSHHost(hcfg config.HostConfig) {
@@ -640,6 +720,10 @@ func (c *Controller) probeSSHHost(hcfg config.HostConfig) {
 					for i := range next.Hosts {
 						if next.Hosts[i].ID == hcfg.ID {
 							hcfg.AllowAutoStart = next.Hosts[i].AllowAutoStart
+							hcfg.HiddenRepos = slices.Clone(next.Hosts[i].HiddenRepos)
+							hcfg.HiddenDirs = slices.Clone(next.Hosts[i].HiddenDirs)
+							hcfg.PinnedRepos = slices.Clone(next.Hosts[i].PinnedRepos)
+							hcfg.CollapsedGroups = slices.Clone(next.Hosts[i].CollapsedGroups)
 							next.Hosts[i] = hcfg
 							updated = true
 							break
@@ -671,17 +755,21 @@ func (c *Controller) probeSSHHost(hcfg config.HostConfig) {
 
 func (c *Controller) setAddComputerError(modalID uint64, err error) {
 	c.update(func() bool {
-		if c.vm.AddComputer != nil && (modalID == 0 || c.vm.AddComputer.ID == modalID) {
-			next := *c.vm.AddComputer
-			next.Busy = false
-			next.StatusText = ""
-			next.Error = err.Error()
-			c.vm.AddComputer = &next
-			return true
-		}
-		c.showErrorLocked(err)
+		c.setAddComputerErrorLocked(modalID, err)
 		return true
 	})
+}
+
+func (c *Controller) setAddComputerErrorLocked(modalID uint64, err error) {
+	if c.vm.AddComputer != nil && (modalID == 0 || c.vm.AddComputer.ID == modalID) {
+		next := *c.vm.AddComputer
+		next.Busy = false
+		next.StatusText = ""
+		next.Error = err.Error()
+		c.vm.AddComputer = &next
+		return
+	}
+	c.showErrorLocked(err)
 }
 
 func (c *Controller) removeRemoteHost(hostID string) {
@@ -697,16 +785,34 @@ func (c *Controller) removeRemoteHost(hostID string) {
 		}
 		name := next.Hosts[idx].Name
 		next.Hosts = slices.Delete(next.Hosts, idx, idx+1)
+		next.Groups.CollapsedHosts = slices.DeleteFunc(next.Groups.CollapsedHosts, func(id string) bool {
+			return id == hostID
+		})
 		c.worktreeCache.InvalidateHost(hostID)
 		c.commitFilesCache.InvalidateHost(hostID)
 		c.diffCache.InvalidateHost(hostID)
-		delete(c.vm.CollapsedHosts, hostID)
+		nextCollapsedHosts := maps.Clone(c.vm.CollapsedHosts)
+		delete(nextCollapsedHosts, hostID)
+		c.vm.CollapsedHosts = nextCollapsedHosts
+		nextCollapsedGroups := maps.Clone(c.vm.CollapsedGroups)
+		for k := range nextCollapsedGroups {
+			if app.ParseRepoKey(k).HostID == hostID {
+				delete(nextCollapsedGroups, k)
+			}
+		}
+		c.vm.CollapsedGroups = nextCollapsedGroups
+		if c.vm.HostScope == hostID {
+			c.vm.HostScope = ""
+		}
 		if c.selectedHostIDLocked() == hostID {
 			c.vm.SelectedHostID = app.LocalHostID
 			c.setTargetLocked(nil, "")
 		}
 		c.publishConfigLocked(&next)
 		c.queueConfigSaveLocked()
+		c.recomputeSidebarMetaLocked()
+		c.vm.Hosts = c.buildHostSectionsLocked()
+		c.vm.SidebarRevision++
 		c.toastLocked(views.ToastInfo, "Removed "+cmp.Or(name, hostID))
 		nextCfg = next
 		return true
@@ -739,13 +845,19 @@ func (c *Controller) toggleRemoteHostEnabled(hostID string, enabled bool) {
 // ── Host Actions (Toggle, Refresh, Fetch, Reconnect, Disconnect, Upgrade) ───
 
 func (c *Controller) toggleHost(hostID string) {
+	hostID = cmp.Or(strings.TrimSpace(hostID), app.LocalHostID)
 	c.change(func() {
 		next := maps.Clone(c.vm.CollapsedHosts)
 		if next == nil {
 			next = make(map[string]bool, 1)
 		}
-		next[hostID] = !next[hostID]
+		if next[hostID] {
+			delete(next, hostID)
+		} else {
+			next[hostID] = true
+		}
 		c.vm.CollapsedHosts = next
+		c.persistCollapseStateLocked()
 		c.vm.SidebarRevision++
 	})
 }
@@ -993,6 +1105,7 @@ func (c *Controller) applyHostSnapshotsLocked(snapshots []remoteruntime.HostSnap
 					}
 				}
 				c.vm.RepoOperations = nextOps
+				c.opsVersion++
 				c.lastSnapRepoOps[hid] = maps.Clone(snap.RepoOperations)
 			}
 		}
@@ -1007,12 +1120,13 @@ func (c *Controller) applyHostSnapshotsLocked(snapshots []remoteruntime.HostSnap
 				}
 			}
 			c.vm.RepoOperations = nextOps
+			c.opsVersion++
 		}
 	}
 
 	c.hostSnapshots = snapshots
 	c.vm.SidebarRevision++
-	c.recomputeTotalsLocked()
+	c.recomputeSidebarMetaLocked()
 	c.vm.Groups = c.groupsLocked()
 	c.vm.Hosts = c.buildHostSectionsLocked()
 
@@ -1051,21 +1165,28 @@ func (c *Controller) hostSnapshotLocked(hostID string) (remoteruntime.HostSnapsh
 	return remoteruntime.HostSnapshot{}, false
 }
 
+func hostMatchesSearch(meta app.HostMeta, lowerQuery string) bool {
+	return lowerQuery != "" && (strings.Contains(strings.ToLower(meta.Name), lowerQuery) ||
+		strings.Contains(strings.ToLower(meta.ID), lowerQuery) ||
+		strings.Contains(strings.ToLower(meta.Address), lowerQuery))
+}
+
 func (c *Controller) buildHostSectionsLocked() []views.HostSection {
 	if len(c.hostSnapshots) == 0 {
 		return nil
 	}
+	sortByActivity := c.vm.RepoSort == config.RepoSortActive
 	out := make([]views.HostSection, 0, len(c.hostSnapshots))
 	q := strings.ToLower(strings.TrimSpace(c.vm.SearchQuery))
 	for _, snap := range c.hostSnapshots {
-		repos := snap.Repos
+		hid := snap.Meta.ID
+		rawRepos := snap.Repos
 		if snap.IsLocal {
-			repos = c.repos
+			rawRepos = c.repos
 		}
+		repos := app.FilterVisibleRepos(hid, rawRepos, c.vm.Config)
 		hostQuery := c.vm.SearchQuery
-		if q != "" && (strings.Contains(strings.ToLower(snap.Meta.Name), q) ||
-			strings.Contains(strings.ToLower(snap.Meta.ID), q) ||
-			strings.Contains(strings.ToLower(snap.Meta.Address), q)) {
+		if hostMatchesSearch(snap.Meta, q) {
 			// When the search matches the host name itself, include all repos on this host matching the filter.
 			hostQuery = ""
 		}
@@ -1073,7 +1194,7 @@ func (c *Controller) buildHostSectionsLocked() []views.HostSection {
 		if snap.IsLocal && hostQuery == c.vm.SearchQuery {
 			groups = c.groupsLocked()
 		} else {
-			groups = buildGroups(repos, c.vm.Filter, hostQuery)
+			groups = buildGroups(repos, c.vm.Filter, hostQuery, sortByActivity, c.vm.RepoOperations, hid)
 		}
 		dirty := 0
 		for _, r := range repos {
@@ -1096,25 +1217,81 @@ func (c *Controller) buildHostSectionsLocked() []views.HostSection {
 }
 
 func (c *Controller) recomputeTotalsLocked() {
+	c.recomputeSidebarMetaLocked()
+}
+
+func (c *Controller) recomputeSidebarMetaLocked() {
+	scope := c.vm.HostScope
+	q := strings.ToLower(strings.TrimSpace(c.vm.SearchQuery))
+	searchTerms := strings.Fields(q)
 	total, dirty, warns := 0, 0, 0
-	countRepos := func(repos []model.RepoSummary) {
-		total += len(repos)
-		for _, r := range repos {
+	var pinned []views.PinnedRepoItem
+
+	processHost := func(meta app.HostMeta, rawRepos []model.RepoSummary) {
+		hid := cmp.Or(meta.ID, app.LocalHostID)
+		if scope != "" && hid != scope {
+			return
+		}
+		visible := app.FilterVisibleRepos(hid, rawRepos, c.vm.Config)
+		total += len(visible)
+		terms := searchTerms
+		if hostMatchesSearch(meta, q) {
+			terms = nil
+		}
+		for _, r := range visible {
 			if app.RepoDirty(r) {
 				dirty++
 			}
 			if app.RepoWarns(r) {
 				warns++
 			}
+			if app.RepoPinned(hid, r.Path, c.vm.Config) && app.MatchesHostRepo(meta.Name, r, c.vm.Filter, terms) {
+				pinned = append(pinned, views.PinnedRepoItem{
+					HostID:   hid,
+					HostName: meta.Name,
+					HostKind: meta.Kind,
+					Repo:     r,
+				})
+			}
 		}
 	}
-	countRepos(c.repos)
+
+	localProcessed := false
 	for _, snap := range c.hostSnapshots {
 		if snap.IsLocal {
-			continue
+			localProcessed = true
+			processHost(snap.Meta, c.repos)
+		} else {
+			processHost(snap.Meta, snap.Repos)
 		}
-		countRepos(snap.Repos)
 	}
+	if !localProcessed {
+		processHost(c.hostMetaLocked(app.LocalHostID), c.repos)
+	}
+
+	if c.vm.RepoSort == config.RepoSortActive && len(pinned) > 1 {
+		slices.SortStableFunc(pinned, func(a, b views.PinnedRepoItem) int {
+			ra := app.RepoActivityRank(a.Repo, c.vm.RepoOperation(a.HostID, a.Repo.Path))
+			rb := app.RepoActivityRank(b.Repo, c.vm.RepoOperation(b.HostID, b.Repo.Path))
+			return cmp.Compare(rb, ra)
+		})
+	}
+
+	var hidden []app.HiddenEntry
+	if c.vm.Config != nil {
+		if scope != "" {
+			hidden = app.HiddenEntriesForHost(scope, c.vm.Config)
+		} else {
+			hidden = app.HiddenEntriesForHost(app.LocalHostID, c.vm.Config)
+			for _, hc := range c.vm.Config.Hosts {
+				if hc.ID == "" || hc.ID == app.LocalHostID {
+					continue
+				}
+				hidden = append(hidden, app.HiddenEntriesForHost(hc.ID, c.vm.Config)...)
+			}
+		}
+	}
+
 	if c.vm.DirtyRepos != dirty {
 		select {
 		case c.dirtyChanged <- struct{}{}:
@@ -1122,6 +1299,464 @@ func (c *Controller) recomputeTotalsLocked() {
 		}
 	}
 	c.vm.TotalRepos, c.vm.DirtyRepos, c.vm.WarnRepos = total, dirty, warns
+	c.vm.PinnedRepos = pinned
+	c.vm.HiddenEntries = hidden
+}
+
+// ── Sidebar Scope, Sort, Collapse, Visibility & Pinning ──────────────────────
+
+func hydrateCollapseState(cfg *config.Config) (map[string]bool, map[string]bool) {
+	hosts := make(map[string]bool)
+	groups := make(map[string]bool)
+	if cfg == nil {
+		return hosts, groups
+	}
+	for _, hid := range cfg.Groups.CollapsedHosts {
+		if hid = strings.TrimSpace(hid); hid != "" {
+			hosts[hid] = true
+		}
+	}
+	for _, g := range cfg.Groups.CollapsedGroups {
+		if g = strings.TrimSpace(g); g != "" {
+			groups[views.HostScopedKey(app.LocalHostID, g)] = true
+		}
+	}
+	for _, hc := range cfg.Hosts {
+		if hc.ID == "" || hc.ID == app.LocalHostID {
+			continue
+		}
+		for _, g := range hc.CollapsedGroups {
+			if g = strings.TrimSpace(g); g != "" {
+				groups[views.HostScopedKey(hc.ID, g)] = true
+			}
+		}
+	}
+	return hosts, groups
+}
+
+func (c *Controller) persistCollapseStateLocked() {
+	if c.vm.Config == nil {
+		return
+	}
+	next := c.vm.Config.Clone()
+
+	var collapsedHosts []string
+	for hid, collapsed := range c.vm.CollapsedHosts {
+		if collapsed && strings.TrimSpace(hid) != "" {
+			collapsedHosts = append(collapsedHosts, strings.TrimSpace(hid))
+		}
+	}
+	slices.Sort(collapsedHosts)
+	next.Groups.CollapsedHosts = collapsedHosts
+
+	var localGroups []string
+	remoteGroups := make(map[string][]string)
+	for key, collapsed := range c.vm.CollapsedGroups {
+		if !collapsed {
+			continue
+		}
+		rk := app.ParseRepoKey(key)
+		g := strings.TrimSpace(rk.Path)
+		if g == "" {
+			continue
+		}
+		if rk.HostID == app.LocalHostID {
+			localGroups = append(localGroups, g)
+		} else {
+			remoteGroups[rk.HostID] = append(remoteGroups[rk.HostID], g)
+		}
+	}
+	slices.Sort(localGroups)
+	next.Groups.CollapsedGroups = localGroups
+
+	for i := range next.Hosts {
+		groups := remoteGroups[next.Hosts[i].ID]
+		slices.Sort(groups)
+		next.Hosts[i].CollapsedGroups = groups
+	}
+
+	c.publishConfigLocked(&next)
+	c.scheduleLayoutSaveLocked()
+}
+
+func (c *Controller) setHostScope(hostID string) {
+	hostID = strings.TrimSpace(hostID)
+	c.update(func() bool {
+		if hostID != "" && hostID != app.LocalHostID {
+			_, inSnaps := c.hostSnapshotLocked(hostID)
+			inCfg := c.vm.Config != nil && slices.ContainsFunc(c.vm.Config.Hosts, func(h config.HostConfig) bool { return h.ID == hostID })
+			if !inSnaps && !inCfg {
+				return false
+			}
+		}
+		if c.vm.HostScope == hostID {
+			return false
+		}
+		c.vm.HostScope = hostID
+		c.recomputeSidebarMetaLocked()
+		c.vm.Groups = c.groupsLocked()
+		c.vm.Hosts = c.buildHostSectionsLocked()
+		c.vm.SidebarRevision++
+		return true
+	})
+}
+
+func (c *Controller) setRepoSort(mode string) {
+	mode = strings.TrimSpace(mode)
+	if mode != config.RepoSortGroup && mode != config.RepoSortActive {
+		return
+	}
+	c.update(func() bool {
+		if c.vm.RepoSort == mode {
+			return false
+		}
+		next := c.vm.Config.Clone()
+		next.UI.RepoSort = mode
+		c.publishConfigLocked(&next)
+		c.saveUILocked()
+		c.groupsCache.valid = false
+		c.recomputeSidebarMetaLocked()
+		c.vm.Groups = c.groupsLocked()
+		c.vm.Hosts = c.buildHostSectionsLocked()
+		c.vm.SidebarRevision++
+		return true
+	})
+}
+
+func (c *Controller) collapseAllSidebar() {
+	c.update(func() bool {
+		scope := c.vm.HostScope
+		nextGroups := maps.Clone(c.vm.CollapsedGroups)
+		if nextGroups == nil {
+			nextGroups = make(map[string]bool)
+		}
+		nextExpanded := maps.Clone(c.vm.ExpandedRepos)
+
+		collapseHost := func(hid string, rawRepos []model.RepoSummary) {
+			if scope != "" && hid != scope {
+				return
+			}
+			for _, r := range app.FilterVisibleRepos(hid, rawRepos, c.vm.Config) {
+				if r.Group != "" {
+					nextGroups[views.HostScopedKey(hid, r.Group)] = true
+				}
+			}
+		}
+
+		collapseHost(app.LocalHostID, c.repos)
+		for _, snap := range c.hostSnapshots {
+			if !snap.IsLocal {
+				collapseHost(snap.Meta.ID, snap.Repos)
+			}
+		}
+		for k := range nextExpanded {
+			if scope == "" || app.ParseRepoKey(k).HostID == scope {
+				delete(nextExpanded, k)
+			}
+		}
+
+		if maps.Equal(c.vm.CollapsedGroups, nextGroups) && maps.Equal(c.vm.ExpandedRepos, nextExpanded) {
+			return false
+		}
+		c.vm.CollapsedGroups = nextGroups
+		c.vm.ExpandedRepos = nextExpanded
+		c.persistCollapseStateLocked()
+		c.vm.SidebarRevision++
+		return true
+	})
+}
+
+func (c *Controller) expandAllSidebar() {
+	c.update(func() bool {
+		scope := c.vm.HostScope
+		nextHosts := make(map[string]bool)
+		nextGroups := make(map[string]bool)
+		if scope != "" {
+			for hid, v := range c.vm.CollapsedHosts {
+				if v && hid != scope {
+					nextHosts[hid] = true
+				}
+			}
+			for k, v := range c.vm.CollapsedGroups {
+				if v && app.ParseRepoKey(k).HostID != scope {
+					nextGroups[k] = true
+				}
+			}
+		}
+		if maps.Equal(c.vm.CollapsedHosts, nextHosts) && maps.Equal(c.vm.CollapsedGroups, nextGroups) {
+			return false
+		}
+		c.vm.CollapsedHosts = nextHosts
+		c.vm.CollapsedGroups = nextGroups
+		c.persistCollapseStateLocked()
+		c.vm.SidebarRevision++
+		return true
+	})
+}
+
+func (c *Controller) hideRepo(hostID, repoPath string) {
+	c.hideEntry(hostID, repoPath, false)
+}
+
+func (c *Controller) hideDir(hostID, dirOrGroup string) {
+	c.hideEntry(hostID, dirOrGroup, true)
+}
+
+func (c *Controller) hideEntry(hostID, value string, isDir bool) {
+	hostID = cmp.Or(strings.TrimSpace(hostID), app.LocalHostID)
+	value = strings.TrimSpace(value)
+	if value == "" || hasControlChar(value) {
+		return
+	}
+
+	var (
+		nextCfg config.Config
+		oldSvcs *app.Services
+		newSvcs *app.Services
+		changed bool
+	)
+	c.update(func() bool {
+		if c.vm.Config == nil {
+			return false
+		}
+		prevCfg := c.vm.Config.Clone()
+		next := c.vm.Config.Clone()
+		list, ok := hostVisibilitySlice(&next, hostID, isDir)
+		if !ok {
+			return false
+		}
+		for _, existing := range *list {
+			if strings.TrimSpace(existing) == value {
+				return false
+			}
+		}
+
+		label := value
+		if !isDir {
+			if repo := c.repoOnHostLocked(hostID, value); repo != nil && repo.Name != "" {
+				label = repo.Name
+			} else if strings.ContainsAny(value, `/\`) {
+				label = remotepath.Base(value)
+			}
+		} else if strings.ContainsAny(value, `/\`) {
+			label = remotepath.Base(value)
+		}
+
+		*list = append(*list, value)
+		c.publishConfigLocked(&next)
+		c.queueConfigSaveLocked()
+
+		if hostID == app.LocalHostID {
+			oldSvcs, newSvcs = c.rebuildLocalWorkspaceServiceLocked(&prevCfg, &next)
+			c.repos = app.FilterVisibleRepos(app.LocalHostID, c.repos, &next)
+			c.reposVersion++
+			if c.watcher != nil {
+				c.watcher.QueueRepos(c.repos, c.vm.Scanning)
+			}
+			c.syncLocalHostStateLocked(true, false, false)
+		}
+
+		if c.vm.SelectedRepo != nil && c.selectedHostIDLocked() == hostID && app.RepoHidden(hostID, *c.vm.SelectedRepo, &next) {
+			c.setHostTargetLocked(hostID, nil, "")
+		}
+
+		c.recomputeSidebarMetaLocked()
+		c.vm.Groups = c.groupsLocked()
+		c.vm.Hosts = c.buildHostSectionsLocked()
+		c.vm.SidebarRevision++
+		c.toastLocked(views.ToastInfo, "Hidden "+label)
+		nextCfg = next
+		changed = true
+		return true
+	})
+
+	if changed {
+		if oldSvcs != nil {
+			if c.remoteMgr != nil {
+				c.remoteMgr.SetLocalServices(newSvcs, &nextCfg)
+			}
+			oldSvcs.CloseReplaced(newSvcs)
+		}
+		if c.remoteMgr != nil {
+			c.remoteMgr.SyncConfig(&nextCfg)
+		}
+	}
+}
+
+func (c *Controller) unhideEntry(entry app.HiddenEntry) {
+	hostID := cmp.Or(strings.TrimSpace(entry.HostID), app.LocalHostID)
+	val := strings.TrimSpace(entry.Value)
+	if val == "" {
+		return
+	}
+
+	var (
+		nextCfg config.Config
+		oldSvcs *app.Services
+		newSvcs *app.Services
+		changed bool
+	)
+	c.update(func() bool {
+		if c.vm.Config == nil {
+			return false
+		}
+		prevCfg := c.vm.Config.Clone()
+		next := c.vm.Config.Clone()
+		list, ok := hostVisibilitySlice(&next, hostID, entry.IsDir)
+		if !ok {
+			return false
+		}
+		beforeLen := len(*list)
+		*list = slices.DeleteFunc(*list, func(v string) bool {
+			return strings.TrimSpace(v) == val
+		})
+		if len(*list) == beforeLen {
+			return false
+		}
+
+		c.publishConfigLocked(&next)
+		c.queueConfigSaveLocked()
+
+		if hostID == app.LocalHostID {
+			oldSvcs, newSvcs = c.rebuildLocalWorkspaceServiceLocked(&prevCfg, &next)
+			c.pendingRescan = !c.refreshLocked(true)
+		}
+
+		c.recomputeSidebarMetaLocked()
+		c.vm.Groups = c.groupsLocked()
+		c.vm.Hosts = c.buildHostSectionsLocked()
+		c.vm.SidebarRevision++
+		label := cmp.Or(strings.TrimSpace(entry.Label), val)
+		c.toastLocked(views.ToastInfo, "Unhid "+label)
+		nextCfg = next
+		changed = true
+		return true
+	})
+
+	if changed {
+		if oldSvcs != nil {
+			if c.remoteMgr != nil {
+				c.remoteMgr.SetLocalServices(newSvcs, &nextCfg)
+			}
+			oldSvcs.CloseReplaced(newSvcs)
+		}
+		if c.remoteMgr != nil {
+			c.remoteMgr.SyncConfig(&nextCfg)
+		}
+	}
+}
+
+func (c *Controller) togglePinRepo(hostID, repoPath string) {
+	hostID = cmp.Or(strings.TrimSpace(hostID), app.LocalHostID)
+	repoPath = strings.TrimSpace(repoPath)
+	if repoPath == "" || hasControlChar(repoPath) {
+		return
+	}
+
+	var (
+		nextCfg config.Config
+		changed bool
+	)
+	c.update(func() bool {
+		if c.vm.Config == nil {
+			return false
+		}
+		next := c.vm.Config.Clone()
+		var list *[]string
+		if hostID == app.LocalHostID {
+			list = &next.Groups.PinnedRepos
+		} else {
+			idx := slices.IndexFunc(next.Hosts, func(h config.HostConfig) bool { return h.ID == hostID })
+			if idx < 0 {
+				return false
+			}
+			list = &next.Hosts[idx].PinnedRepos
+		}
+
+		beforeLen := len(*list)
+		*list = slices.DeleteFunc(*list, func(v string) bool {
+			return strings.TrimSpace(v) == repoPath ||
+				app.RepoPinned(app.LocalHostID, repoPath, &config.Config{Groups: config.GroupsConfig{PinnedRepos: []string{v}}})
+		})
+		if len(*list) == beforeLen {
+			*list = append(*list, repoPath)
+		}
+
+		c.publishConfigLocked(&next)
+		c.queueConfigSaveLocked()
+		c.recomputeSidebarMetaLocked()
+		c.vm.SidebarRevision++
+		nextCfg = next
+		changed = true
+		return true
+	})
+	if changed && c.remoteMgr != nil {
+		c.remoteMgr.SyncConfig(&nextCfg)
+	}
+}
+
+func hostVisibilitySlice(cfg *config.Config, hostID string, isDir bool) (*[]string, bool) {
+	if hostID == app.LocalHostID {
+		if isDir {
+			return &cfg.Groups.HiddenDirs, true
+		}
+		return &cfg.Groups.HiddenRepos, true
+	}
+	idx := slices.IndexFunc(cfg.Hosts, func(h config.HostConfig) bool { return h.ID == hostID })
+	if idx < 0 {
+		return nil, false
+	}
+	if isDir {
+		return &cfg.Hosts[idx].HiddenDirs, true
+	}
+	return &cfg.Hosts[idx].HiddenRepos, true
+}
+
+func (c *Controller) rebuildLocalWorkspaceServiceLocked(prevCfg, nextCfg *config.Config) (*app.Services, *app.Services) {
+	cur := c.services.Load()
+	if cur == nil {
+		return nil, nil
+	}
+	live := nextCfg.Clone()
+	if err := live.Normalize(); err != nil {
+		return nil, nil
+	}
+	nextSvcs, changes := app.RebuildServices(cur, prevCfg, &live, c.bus)
+	if !changes.Workspace {
+		nextSvcs.CloseReplaced(cur)
+		return nil, nil
+	}
+	nextSvcs.Workspace.SetGroupOrder(live.Groups.Order)
+	old := c.services.Swap(nextSvcs)
+	c.keepRepoCache = true
+	c.invalidateWorktreeCacheLocked(app.LocalHostID, "")
+	return old, nextSvcs
+}
+
+func cleanHostRoots(roots []string) ([]string, error) {
+	var cleaned []string
+	for _, raw := range roots {
+		if hasControlChar(raw) {
+			return nil, errors.New("workspace directories must not contain control characters")
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if !slices.Contains(cleaned, trimmed) {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	return cleaned, nil
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // ── Host-Aware Open In Degradation ───────────────────────────────────────────
