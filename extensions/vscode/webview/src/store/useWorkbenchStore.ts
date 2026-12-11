@@ -7,6 +7,7 @@ import type {
   DiffViewOptions,
   FileDiff,
   GitFlowKind,
+  HostKind,
   InitMessage,
   RepoSnapshot,
   TagInfo,
@@ -25,6 +26,9 @@ export interface WorkbenchState {
   repoPath: string;
   worktreePath: string;
   repoName: string;
+  hostId: string;
+  hostName: string;
+  hostKind: HostKind;
   mode: WorkbenchMode;
 
   snapshot: RepoSnapshot | null;
@@ -59,6 +63,9 @@ const initialState: WorkbenchState = {
   repoPath: '',
   worktreePath: '',
   repoName: '',
+  hostId: 'local',
+  hostName: '',
+  hostKind: 'local',
   mode: 'changes',
 
   snapshot: null,

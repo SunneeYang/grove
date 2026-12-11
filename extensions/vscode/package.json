@@ -112,6 +112,60 @@
         "icon": "$(key)"
       },
       {
+        "command": "grove.openRemoteSettings",
+        "title": "Remote Computers & Access",
+        "category": "Grove",
+        "icon": "$(remote)"
+      },
+      {
+        "command": "grove.addRemoteComputer",
+        "title": "Add Remote Computer",
+        "category": "Grove",
+        "icon": "$(add)"
+      },
+      {
+        "command": "grove.refreshHost",
+        "title": "Refresh Host",
+        "category": "Grove",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "grove.fetchHost",
+        "title": "Fetch All on Host",
+        "category": "Grove",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "grove.reconnectHost",
+        "title": "Reconnect Host",
+        "category": "Grove",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "grove.disconnectHost",
+        "title": "Disconnect Host",
+        "category": "Grove",
+        "icon": "$(debug-disconnect)"
+      },
+      {
+        "command": "grove.upgradeHost",
+        "title": "Upgrade Remote Grove…",
+        "category": "Grove",
+        "icon": "$(arrow-circle-up)"
+      },
+      {
+        "command": "grove.removeHost",
+        "title": "Remove Remote Host",
+        "category": "Grove",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "grove.copyRemotePath",
+        "title": "Copy Remote Path",
+        "category": "Grove",
+        "icon": "$(copy)"
+      },
+      {
         "command": "grove.restartSidecar",
         "title": "Restart Grove Sidecar",
         "category": "Grove",
@@ -226,6 +280,11 @@
           "group": "navigation@5"
         },
         {
+          "command": "grove.openRemoteSettings",
+          "when": "view == grove.fleet",
+          "group": "navigation@6"
+        },
+        {
           "command": "grove.refreshFleet",
           "when": "view == grove.fleet",
           "group": "1_secondary@1"
@@ -236,20 +295,65 @@
           "group": "2_config@1"
         },
         {
-          "command": "grove.openConfig",
+          "command": "grove.addRemoteComputer",
           "when": "view == grove.fleet",
           "group": "2_config@2"
+        },
+        {
+          "command": "grove.openConfig",
+          "when": "view == grove.fleet",
+          "group": "2_config@3"
         }
       ],
       "view/item/context": [
         {
+          "command": "grove.refreshHost",
+          "when": "view == grove.fleet && viewItem =~ /^grove\\.host\\./",
+          "group": "inline@1"
+        },
+        {
+          "command": "grove.reconnectHost",
+          "when": "view == grove.fleet && (viewItem == grove.host.peer || viewItem == grove.host.ssh || viewItem == grove.host.ssh.behind)",
+          "group": "inline@2"
+        },
+        {
+          "command": "grove.upgradeHost",
+          "when": "view == grove.fleet && viewItem == grove.host.ssh.behind",
+          "group": "1_host@1"
+        },
+        {
+          "command": "grove.refreshHost",
+          "when": "view == grove.fleet && viewItem =~ /^grove\\.host\\./",
+          "group": "1_host@2"
+        },
+        {
+          "command": "grove.fetchHost",
+          "when": "view == grove.fleet && viewItem =~ /^grove\\.host\\./",
+          "group": "1_host@3"
+        },
+        {
+          "command": "grove.reconnectHost",
+          "when": "view == grove.fleet && (viewItem == grove.host.peer || viewItem == grove.host.ssh || viewItem == grove.host.ssh.behind)",
+          "group": "1_host@4"
+        },
+        {
+          "command": "grove.disconnectHost",
+          "when": "view == grove.fleet && (viewItem == grove.host.peer || viewItem == grove.host.ssh || viewItem == grove.host.ssh.behind)",
+          "group": "1_host@5"
+        },
+        {
+          "command": "grove.removeHost",
+          "when": "view == grove.fleet && (viewItem == grove.host.peer || viewItem == grove.host.ssh || viewItem == grove.host.ssh.behind)",
+          "group": "2_danger@1"
+        },
+        {
           "command": "grove.openWorkbench",
-          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveWorktree || viewItem == groveWorktreeMain)",
+          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveWorktree || viewItem == groveWorktreeMain || viewItem == grove.repo.remote || viewItem == grove.worktree.remote || viewItem == grove.worktree.main.remote)",
           "group": "inline@1"
         },
         {
           "command": "grove.createWorktree",
-          "when": "view == grove.fleet && viewItem == groveRepo",
+          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == grove.repo.remote)",
           "group": "inline@2"
         },
         {
@@ -258,9 +362,14 @@
           "group": "inline@2"
         },
         {
-          "command": "grove.safeRemoveWorktree",
-          "when": "view == grove.fleet && viewItem == groveWorktree",
+          "command": "grove.copyRemotePath",
+          "when": "view == grove.fleet && (viewItem == grove.repo.remote || viewItem == grove.worktree.remote || viewItem == grove.worktree.main.remote)",
           "group": "inline@3"
+        },
+        {
+          "command": "grove.safeRemoveWorktree",
+          "when": "view == grove.fleet && (viewItem == groveWorktree || viewItem == grove.worktree.remote)",
+          "group": "inline@4"
         },
         {
           "command": "grove.openWorktreeNewWindow",
@@ -268,13 +377,18 @@
           "group": "1_workspace@1"
         },
         {
+          "command": "grove.copyRemotePath",
+          "when": "view == grove.fleet && (viewItem == grove.repo.remote || viewItem == grove.worktree.remote || viewItem == grove.worktree.main.remote)",
+          "group": "1_workspace@1"
+        },
+        {
           "command": "grove.createWorktree",
-          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveWorktreeMain)",
+          "when": "view == grove.fleet && (viewItem == groveRepo || viewItem == groveWorktreeMain || viewItem == grove.repo.remote || viewItem == grove.worktree.main.remote)",
           "group": "1_workspace@2"
         },
         {
           "command": "grove.safeRemoveWorktree",
-          "when": "view == grove.fleet && viewItem == groveWorktree",
+          "when": "view == grove.fleet && (viewItem == groveWorktree || viewItem == grove.worktree.remote)",
           "group": "2_danger@1"
         }
       ],

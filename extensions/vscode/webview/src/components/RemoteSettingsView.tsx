@@ -1,0 +1,1221 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  CheckIcon,
+  CloseIcon,
+  CopyIcon,
+  HostLinuxIcon,
+  HostMacIcon,
+  HostWindowsIcon,
+  LinkIcon,
+  RemoteGlobeIcon,
+  ShieldCheckIcon,
+  TrashIcon,
+  WarnTriangleIcon,
+} from '../icons/GroveIcons';
+import type {
+  HostConfig,
+  HostSnapshot,
+  LocalInterface,
+  PeerHostStatus,
+  RemoteServerConfig,
+  SSHBootstrapPlan,
+  SSHProbeResult,
+} from '../types';
+import { confirmAction, copyText, notify, onHostMessage, rpc } from '../vscodeApi';
+
+export interface RemoteSettingsViewProps {
+  onClose?: () => void;
+}
+
+type AddMode = 'peer' | 'ssh';
+
+export interface ParsedInvitePreview {
+  address: string;
+  fingerprint: string;
+  valid: boolean;
+  error?: string;
+}
+
+export function parseGrovePairUri(raw: string): ParsedInvitePreview | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!trimmed.startsWith('grove-pair://')) {
+    return { address: '', fingerprint: '', valid: false, error: 'Invite must start with grove-pair://' };
+  }
+  try {
+    const normalized = `http://${trimmed.slice('grove-pair://'.length)}`;
+    const parsed = new URL(normalized);
+    const fp = parsed.searchParams.get('fp') ?? '';
+    const secret = parsed.searchParams.get('s') ?? '';
+    if (!parsed.host || !fp || !secret) {
+      return {
+        address: parsed.host,
+        fingerprint: fp,
+        valid: false,
+        error: 'Invite is missing host, fingerprint (fp), or secret (s)',
+      };
+    }
+    return {
+      address: parsed.host,
+      fingerprint: fp,
+      valid: true,
+    };
+  } catch {
+    return { address: '', fingerprint: '', valid: false, error: 'Malformed grove-pair:// URI' };
+  }
+}
+
+function isWildcardBind(addr: string): boolean {
+  const t = addr.trim();
+  return (
+    t === '0.0.0.0' ||
+    t.startsWith('0.0.0.0:') ||
+    t === '::' ||
+    t === '[::]' ||
+    t.startsWith('[::]:')
+  );
+}
+
+function addrMatchesIp(entry: string, ip: string): boolean {
+  const trimmed = entry.trim();
+  if (trimmed === ip || trimmed === `[${ip}]`) return true;
+  if (trimmed.startsWith(`${ip}:`)) return true;
+  if (trimmed.startsWith(`[${ip}]:`)) return true;
+  return false;
+}
+
+function shortFingerprint(fp?: string): string {
+  if (!fp) return '—';
+  const clean = fp.startsWith('sha256:') ? fp.slice('sha256:'.length) : fp;
+  if (clean.length <= 14) return fp;
+  return `sha256:${clean.slice(0, 6)}…${clean.slice(-6)}`;
+}
+
+function formatCountdown(expiresAt?: string, nowMs = Date.now()): string | null {
+  if (!expiresAt) return null;
+  const target = Date.parse(expiresAt);
+  if (!Number.isFinite(target)) return null;
+  const remSec = Math.max(0, Math.ceil((target - nowMs) / 1000));
+  const mins = Math.floor(remSec / 60);
+  const secs = remSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatIfaceKind(kind: LocalInterface['kind']): string {
+  switch (kind) {
+    case 'tailscale':
+      return 'Tailscale';
+    case 'lan':
+      return 'LAN';
+    case 'loopback':
+      return 'Loopback';
+    default:
+      return 'Other';
+  }
+}
+
+function HostOsIcon({ os, kind }: { os?: string; kind?: string }) {
+  const low = (os || '').toLowerCase();
+  if (kind === 'ssh' || low === 'linux') return <HostLinuxIcon size={13} />;
+  if (low === 'windows') return <HostWindowsIcon size={13} />;
+  return <HostMacIcon size={13} />;
+}
+
+function statusBadgeClass(status: HostSnapshot['status']): string {
+  switch (status) {
+    case 'online':
+      return 'g-badge g-badge--add';
+    case 'connecting':
+    case 'bootstrapping':
+    case 'reconnecting':
+      return 'g-badge g-badge--mod';
+    case 'error':
+      return 'g-badge g-badge--del';
+    default:
+      return 'g-badge';
+  }
+}
+
+export function RemoteSettingsView({ onClose }: RemoteSettingsViewProps) {
+  const [serverStatus, setServerStatus] = useState<PeerHostStatus | null>(null);
+  const [serverConfig, setServerConfig] = useState<RemoteServerConfig>({
+    enabled: false,
+    port: 29418,
+    listenAddrs: [],
+  });
+  const [portInput, setPortInput] = useState('29418');
+  const [interfaces, setInterfaces] = useState<LocalInterface[]>([]);
+  const [manualAddr, setManualAddr] = useState('');
+  const [inviteAddr, setInviteAddr] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const [hosts, setHosts] = useState<HostSnapshot[]>([]);
+  const [addOpen, setAddOpen] = useState(false);
+  const [addMode, setAddMode] = useState<AddMode>('peer');
+
+  // Add Peer state
+  const [inviteInput, setInviteInput] = useState('');
+  const [peerDisplayName, setPeerDisplayName] = useState('');
+
+  // Add SSH state
+  const [sshName, setSshName] = useState('');
+  const [sshTarget, setSshTarget] = useState('');
+  const [sshRoots, setSshRoots] = useState('');
+  const [sshAdvancedOpen, setSshAdvancedOpen] = useState(false);
+  const [sshRemoteBin, setSshRemoteBin] = useState('');
+  const [sshUploadSource, setSshUploadSource] = useState('');
+  const [probeResult, setProbeResult] = useState<{
+    probe: SSHProbeResult;
+    plan: SSHBootstrapPlan;
+  } | null>(null);
+
+  const [busy, setBusy] = useState<string | null>(null);
+
+  const loadAll = async () => {
+    const [srvRes, hostsRes] = await Promise.allSettled([
+      rpc<{
+        status?: PeerHostStatus;
+        interfaces?: LocalInterface[];
+        config?: RemoteServerConfig;
+      }>('remote.serverStatus'),
+      rpc<{ hosts?: HostSnapshot[] }>('remote.listHosts'),
+    ]);
+
+    if (srvRes.status === 'fulfilled' && srvRes.value) {
+      if (srvRes.value.status) setServerStatus(srvRes.value.status);
+      if (Array.isArray(srvRes.value.interfaces)) setInterfaces(srvRes.value.interfaces);
+      if (srvRes.value.config) {
+        setServerConfig(srvRes.value.config);
+        setPortInput(String(srvRes.value.config.port || 29418));
+      }
+    }
+    if (hostsRes.status === 'fulfilled' && Array.isArray(hostsRes.value?.hosts)) {
+      setHosts(hostsRes.value.hosts);
+    }
+  };
+
+  useEffect(() => {
+    void loadAll();
+    return onHostMessage((msg) => {
+      if (msg.type === 'hostsChanged') {
+        setHosts(msg.hosts);
+      } else if (msg.type === 'peerServerChanged') {
+        setServerStatus(msg.status);
+      }
+    });
+  }, []);
+
+  // Live 1s countdown ticker while pairing window is active
+  const pairingActive = Boolean(serverStatus?.pairing?.active && serverStatus.pairing.expiresAt);
+  useEffect(() => {
+    if (!pairingActive) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [pairingActive]);
+
+  const parsedInvite = useMemo(() => parseGrovePairUri(inviteInput), [inviteInput]);
+  const remoteHosts = useMemo(() => hosts.filter((h) => !h.isLocal), [hosts]);
+  const hasWildcardWarning = useMemo(
+    () =>
+      isWildcardBind(manualAddr) ||
+      serverConfig.listenAddrs.some((a) => isWildcardBind(a)),
+    [manualAddr, serverConfig.listenAddrs],
+  );
+  const sshTargetError =
+    sshTarget.trim().startsWith('-') ? 'SSH target must not start with "-"' : '';
+
+  const activeClientMap = useMemo(() => {
+    const map = new Map<string, { remoteIp: string; connCount: number }>();
+    for (const c of serverStatus?.activeClients ?? []) {
+      map.set(c.fingerprint, { remoteIp: c.remoteIp, connCount: c.connCount });
+    }
+    return map;
+  }, [serverStatus?.activeClients]);
+
+  const bindStatusByAddr = useMemo(() => {
+    const map = new Map<string, { active: boolean; error?: string }>();
+    for (const b of serverStatus?.bindStatuses ?? []) {
+      map.set(b.address, { active: b.active, error: b.error });
+    }
+    return map;
+  }, [serverStatus?.bindStatuses]);
+
+  async function toggleServer() {
+    setBusy('toggle-server');
+    try {
+      const nextEnabled = !serverConfig.enabled;
+      const res = await rpc<{ status?: PeerHostStatus; config?: RemoteServerConfig }>(
+        'remote.toggleServer',
+        { enabled: nextEnabled },
+      );
+      if (res?.status) setServerStatus(res.status);
+      if (res?.config) {
+        setServerConfig(res.config);
+        setPortInput(String(res.config.port || 29418));
+      }
+      notify('info', nextEnabled ? 'Remote access enabled' : 'Remote access disabled');
+    } catch (err) {
+      notify('error', 'Failed to toggle remote access', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function saveServerConfig(nextPort: number, nextAddrs: string[]) {
+    setBusy('save-server');
+    try {
+      const res = await rpc<{ status?: PeerHostStatus; config?: RemoteServerConfig }>(
+        'remote.saveServer',
+        { port: nextPort, listenAddrs: nextAddrs },
+      );
+      if (res?.status) setServerStatus(res.status);
+      if (res?.config) {
+        setServerConfig(res.config);
+        setPortInput(String(res.config.port || 29418));
+      }
+    } catch (err) {
+      notify('error', 'Failed to update remote server', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function applyPort() {
+    const parsed = Number.parseInt(portInput, 10);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 65535) {
+      notify('warn', 'Port must be between 1 and 65535');
+      return;
+    }
+    await saveServerConfig(parsed, serverConfig.listenAddrs);
+    notify('info', `Remote server port set to ${parsed}`);
+  }
+
+  async function toggleInterfaceIp(ip: string) {
+    const exists = serverConfig.listenAddrs.some((a) => addrMatchesIp(a, ip));
+    const nextAddrs = exists
+      ? serverConfig.listenAddrs.filter((a) => !addrMatchesIp(a, ip))
+      : [...serverConfig.listenAddrs, ip];
+    await saveServerConfig(serverConfig.port || 29418, nextAddrs);
+  }
+
+  async function addManualAddress() {
+    const trimmed = manualAddr.trim();
+    if (!trimmed) return;
+    if (serverConfig.listenAddrs.includes(trimmed)) {
+      setManualAddr('');
+      return;
+    }
+    const nextAddrs = [...serverConfig.listenAddrs, trimmed];
+    setManualAddr('');
+    await saveServerConfig(serverConfig.port || 29418, nextAddrs);
+  }
+
+  async function removeListenAddress(addr: string) {
+    const nextAddrs = serverConfig.listenAddrs.filter((a) => a !== addr);
+    await saveServerConfig(serverConfig.port || 29418, nextAddrs);
+  }
+
+  async function rescanInterfaces() {
+    setBusy('rescan');
+    try {
+      const res = await rpc<{ interfaces?: LocalInterface[] }>('remote.rescanInterfaces');
+      if (Array.isArray(res?.interfaces)) {
+        setInterfaces(res.interfaces);
+      }
+    } catch (err) {
+      notify('error', 'Rescan interfaces failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function generateInvite() {
+    setBusy('invite');
+    try {
+      const res = await rpc<{ status?: PeerHostStatus }>('remote.generatePairingInvite', {
+        address: inviteAddr,
+        ttlSec: 120,
+      });
+      if (res?.status) setServerStatus(res.status);
+    } catch (err) {
+      notify('error', 'Generate pairing invite failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function cancelInvite() {
+    setBusy('cancel-invite');
+    try {
+      const res = await rpc<{ status?: PeerHostStatus }>('remote.cancelPairingInvite');
+      if (res?.status) setServerStatus(res.status);
+    } catch (err) {
+      notify('error', 'Cancel invite failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function revokeClient(fingerprint: string, name: string) {
+    const ok = await confirmAction(
+      `Revoke paired device "${name || shortFingerprint(fingerprint)}"?`,
+      'Revoke Device',
+      'Active sessions from this device will be disconnected immediately.',
+    );
+    if (!ok) return;
+    setBusy(`revoke:${fingerprint}`);
+    try {
+      const res = await rpc<{ status?: PeerHostStatus }>('remote.revokeClient', { fingerprint });
+      if (res?.status) setServerStatus(res.status);
+      notify('info', `Revoked ${name || shortFingerprint(fingerprint)}`);
+    } catch (err) {
+      notify('error', 'Revoke failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function pairPeer() {
+    if (!parsedInvite?.valid) return;
+    setBusy('pair-peer');
+    try {
+      const res = await rpc<{ hosts?: HostSnapshot[] }>('remote.pairPeer', {
+        inviteUri: inviteInput.trim(),
+        displayName: peerDisplayName.trim(),
+      });
+      if (Array.isArray(res?.hosts)) setHosts(res.hosts);
+      setInviteInput('');
+      setPeerDisplayName('');
+      setAddOpen(false);
+      notify('info', 'Paired remote computer successfully');
+    } catch (err) {
+      notify('error', 'Pairing failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function buildSshHostConfig(): HostConfig {
+    const roots = sshRoots
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return {
+      id: '',
+      name: sshName.trim() || sshTarget.trim(),
+      kind: 'ssh',
+      enabled: true,
+      sshTarget: sshTarget.trim(),
+      roots,
+      remoteBin: sshRemoteBin.trim() || undefined,
+      uploadSource: sshUploadSource.trim() || undefined,
+    };
+  }
+
+  async function probeSsh() {
+    if (!sshTarget.trim() || sshTargetError) return;
+    setBusy('probe-ssh');
+    setProbeResult(null);
+    try {
+      const res = await rpc<{ probe: SSHProbeResult; plan: SSHBootstrapPlan }>('remote.probeSSH', {
+        host: buildSshHostConfig(),
+      });
+      if (res?.probe && res?.plan) {
+        setProbeResult(res);
+      }
+    } catch (err) {
+      notify('error', 'SSH probe failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function saveSshHost() {
+    if (!sshTarget.trim() || sshTargetError) return;
+    setBusy('save-ssh');
+    try {
+      const res = await rpc<{ hosts?: HostSnapshot[] }>('remote.saveHost', {
+        host: buildSshHostConfig(),
+      });
+      if (Array.isArray(res?.hosts)) setHosts(res.hosts);
+      setSshName('');
+      setSshTarget('');
+      setSshRoots('');
+      setSshRemoteBin('');
+      setSshUploadSource('');
+      setProbeResult(null);
+      setAddOpen(false);
+      notify('info', 'Saved Linux SSH host');
+    } catch (err) {
+      notify('error', 'Save SSH host failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function toggleHostEnabled(host: HostSnapshot) {
+    const nextEnabled = !(host.config?.enabled ?? host.status !== 'offline');
+    setBusy(`toggle:${host.meta.id}`);
+    try {
+      const res = await rpc<{ hosts?: HostSnapshot[] }>('remote.toggleHost', {
+        hostId: host.meta.id,
+        enabled: nextEnabled,
+      });
+      if (Array.isArray(res?.hosts)) setHosts(res.hosts);
+    } catch (err) {
+      notify('error', 'Toggle host failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function runHostAction(
+    hostId: string,
+    method: 'remote.reconnectHost' | 'remote.disconnectHost' | 'remote.upgradeHost',
+    label: string,
+  ) {
+    setBusy(`${method}:${hostId}`);
+    try {
+      await rpc(method, { hostId });
+      notify('info', `${label} requested`);
+    } catch (err) {
+      notify('error', `${label} failed`, err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function removeHost(host: HostSnapshot) {
+    const ok = await confirmAction(
+      `Remove remote computer "${host.meta.name}"?`,
+      'Remove Computer',
+      'The host will be disconnected and removed from config.toml.',
+    );
+    if (!ok) return;
+    setBusy(`remove:${host.meta.id}`);
+    try {
+      const res = await rpc<{ hosts?: HostSnapshot[] }>('remote.removeHost', {
+        hostId: host.meta.id,
+      });
+      if (Array.isArray(res?.hosts)) setHosts(res.hosts);
+      notify('info', `Removed ${host.meta.name}`);
+    } catch (err) {
+      notify('error', 'Remove host failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const countdown = formatCountdown(serverStatus?.pairing?.expiresAt, nowMs);
+  const activeCount = serverStatus?.activeClients?.length ?? 0;
+  const manualOnlyAddrs = serverConfig.listenAddrs.filter(
+    (a) => !interfaces.some((iface) => addrMatchesIp(a, iface.ip)),
+  );
+
+  return (
+    <div
+      style={{
+        width: '100%',
+        height: '100%',
+        overflowY: 'auto',
+        padding: 18,
+        background: 'var(--g-bg-canvas)',
+      }}
+    >
+      <div
+        style={{
+          maxWidth: 720,
+          margin: '0 auto',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 16,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <RemoteGlobeIcon size={15} />
+            <h1 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>
+              Grove: Remote Computers &amp; Access
+            </h1>
+          </div>
+          {onClose ? (
+            <button
+              type="button"
+              className="g-icon-btn"
+              aria-label="Close Remote Settings"
+              onClick={onClose}
+            >
+              <CloseIcon size={11} />
+            </button>
+          ) : null}
+        </div>
+
+        {/* Section 1: This Computer · Remote Access */}
+        <section
+          aria-label="This Computer Remote Access"
+          style={{
+            padding: 14,
+            borderRadius: 'var(--g-radius-md)',
+            border: '1px solid var(--g-border)',
+            background: 'var(--g-bg-panel)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 12,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+            <div>
+              <strong>This Computer · Remote Access</strong>
+              <div style={{ fontSize: 11, color: 'var(--g-fg-3)', marginTop: 2 }}>
+                Allow trusted Grove instances to manage repositories under your configured roots using this machine&apos;s Git credentials.
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+              <span
+                className={
+                  serverStatus?.running ? 'g-badge g-badge--add g-nums' : 'g-badge g-nums'
+                }
+              >
+                {serverStatus?.running ? `Listening · ${activeCount} connected` : 'Off'}
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={serverConfig.enabled}
+                aria-label="Allow remote connections"
+                className={serverConfig.enabled ? 'g-btn-primary' : 'g-btn-secondary'}
+                disabled={busy !== null}
+                onClick={toggleServer}
+              >
+                {serverConfig.enabled ? 'Enabled' : 'Disabled'}
+              </button>
+            </div>
+          </div>
+
+          {/* Port & Apply */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <label htmlFor="grove-remote-port" style={{ fontSize: 11.5, color: 'var(--g-fg-2)', width: 52 }}>
+              Port
+            </label>
+            <input
+              id="grove-remote-port"
+              aria-label="Remote access port"
+              type="number"
+              min={1}
+              max={65535}
+              className="g-input g-mono"
+              style={{ width: 96 }}
+              value={portInput}
+              onChange={(e) => setPortInput(e.target.value)}
+            />
+            <button
+              type="button"
+              className="g-btn-secondary"
+              disabled={busy !== null}
+              onClick={applyPort}
+            >
+              Apply
+            </button>
+          </div>
+
+          {/* Local Network Interfaces */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--g-fg-2)' }}>
+                Local Network Interfaces
+              </span>
+              <button
+                type="button"
+                className="g-btn-secondary"
+                disabled={busy !== null}
+                onClick={rescanInterfaces}
+              >
+                Rescan
+              </button>
+            </div>
+
+            {interfaces.length === 0 ? (
+              <span style={{ fontSize: 11.5, color: 'var(--g-fg-3)' }}>
+                No bindable network interfaces detected.
+              </span>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {interfaces.map((iface) => {
+                  const checked = serverConfig.listenAddrs.some((a) => addrMatchesIp(a, iface.ip));
+                  const bindKey = `${iface.isIPv6 ? `[${iface.ip}]` : iface.ip}:${serverConfig.port || 29418}`;
+                  const bind = bindStatusByAddr.get(bindKey) ?? bindStatusByAddr.get(iface.ip);
+                  return (
+                    <label
+                      key={`${iface.interfaceName}-${iface.ip}`}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '4px 6px',
+                        borderRadius: 'var(--g-radius-sm)',
+                        border: '1px solid var(--g-border)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                        <input
+                          type="checkbox"
+                          aria-label={`Bind ${iface.ip} (${iface.label})`}
+                          checked={checked}
+                          disabled={busy !== null}
+                          onChange={() => void toggleInterfaceIp(iface.ip)}
+                        />
+                        <span className="g-mono">{iface.ip}</span>
+                        <span className="g-badge">{formatIfaceKind(iface.kind)}</span>
+                        <span className="g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
+                          {iface.interfaceName}
+                        </span>
+                      </span>
+                      {bind ? (
+                        bind.active ? (
+                          <span className="g-badge g-badge--add">Active</span>
+                        ) : (
+                          <span className="g-badge g-badge--del" title={bind.error}>
+                            {bind.error || 'Error'}
+                          </span>
+                        )
+                      ) : null}
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Manual bind addresses */}
+            {manualOnlyAddrs.length > 0 ? (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 2 }}>
+                {manualOnlyAddrs.map((addr) => {
+                  const bind = bindStatusByAddr.get(addr);
+                  return (
+                    <span
+                      key={addr}
+                      className={bind && !bind.active ? 'g-badge g-badge--del g-mono' : 'g-badge g-mono'}
+                      title={bind?.error}
+                    >
+                      {addr}
+                      <button
+                        type="button"
+                        aria-label={`Remove bind address ${addr}`}
+                        style={{ minHeight: 16, padding: '0 2px' }}
+                        onClick={() => void removeListenAddress(addr)}
+                      >
+                        <CloseIcon size={9} />
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            <div style={{ display: 'flex', gap: 8, marginTop: 2 }}>
+              <input
+                aria-label="Manual bind address"
+                className="g-input g-mono"
+                placeholder="192.168.1.5 or 192.168.1.5:29418"
+                value={manualAddr}
+                onChange={(e) => setManualAddr(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void addManualAddress();
+                }}
+              />
+              <button
+                type="button"
+                className="g-btn-secondary"
+                disabled={busy !== null || !manualAddr.trim()}
+                onClick={addManualAddress}
+              >
+                + Add
+              </button>
+            </div>
+
+            {hasWildcardWarning ? (
+              <div className="g-callout-warn" role="alert">
+                <WarnTriangleIcon size={12} />
+                <span>
+                  Binding <code>0.0.0.0</code> or <code>::</code> exposes the TLS port on all network interfaces, including public Wi-Fi.
+                </span>
+              </div>
+            ) : null}
+          </div>
+
+          {/* mTLS Fingerprint & Pairing Invite */}
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              paddingTop: 8,
+              borderTop: '1px solid var(--g-border)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
+                <ShieldCheckIcon size={12} />
+                <span style={{ color: 'var(--g-fg-2)' }}>mTLS Fingerprint:</span>
+                <code className="g-mono" title={serverStatus?.serverFp}>
+                  {shortFingerprint(serverStatus?.serverFp)}
+                </code>
+              </span>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                {serverConfig.listenAddrs.length > 1 ? (
+                  <select
+                    aria-label="Invite address"
+                    className="g-select g-mono"
+                    value={inviteAddr}
+                    onChange={(e) => setInviteAddr(e.target.value)}
+                  >
+                    <option value="">Auto address</option>
+                    {serverConfig.listenAddrs.map((a) => (
+                      <option key={a} value={a}>
+                        {a}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+                <button
+                  type="button"
+                  className="g-btn-primary"
+                  disabled={busy !== null || !serverStatus?.running}
+                  onClick={generateInvite}
+                >
+                  <LinkIcon size={11} />
+                  <span>Generate Pairing Invite</span>
+                </button>
+              </div>
+            </div>
+
+            {serverStatus?.pairing?.active && serverStatus.pairing.inviteUri ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <input
+                  readOnly
+                  aria-label="Pairing invite URI"
+                  className="g-input g-mono"
+                  value={serverStatus.pairing.inviteUri}
+                  onFocus={(e) => e.currentTarget.select()}
+                />
+                {countdown ? (
+                  <span className="g-badge g-badge--pine g-nums" data-testid="pairing-countdown">
+                    {countdown}
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  className="g-btn-secondary"
+                  onClick={() => copyText(serverStatus.pairing.inviteUri ?? '', 'pairing invite')}
+                >
+                  <CopyIcon size={11} />
+                  <span>Copy Invite</span>
+                </button>
+                <button
+                  type="button"
+                  className="g-btn-secondary"
+                  disabled={busy !== null}
+                  onClick={cancelInvite}
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Paired Devices */}
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+              paddingTop: 8,
+              borderTop: '1px solid var(--g-border)',
+            }}
+          >
+            <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--g-fg-2)' }}>
+              Paired Devices ({serverStatus?.trustedClients?.length ?? 0})
+            </span>
+            {!serverStatus?.trustedClients?.length ? (
+              <span style={{ fontSize: 11.5, color: 'var(--g-fg-3)' }}>
+                No paired devices yet. Generate a pairing invite to trust another computer.
+              </span>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {serverStatus.trustedClients.map((client) => {
+                  const live = activeClientMap.get(client.fingerprint);
+                  return (
+                    <div
+                      key={client.fingerprint}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '6px 8px',
+                        borderRadius: 'var(--g-radius-sm)',
+                        border: '1px solid var(--g-border)',
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontWeight: 600 }}>{client.name || client.clientId}</span>
+                          {live ? (
+                            <span className="g-badge g-badge--add">Connected</span>
+                          ) : null}
+                        </div>
+                        <div className="g-mono g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
+                          {shortFingerprint(client.fingerprint)}
+                          {live?.remoteIp || client.lastRemoteIp
+                            ? ` · ${live?.remoteIp || client.lastRemoteIp}`
+                            : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="g-btn-danger"
+                        disabled={busy !== null}
+                        onClick={() => void revokeClient(client.fingerprint, client.name)}
+                      >
+                        Revoke
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Section 2: Remote Computers */}
+        <section
+          aria-label="Remote Computers"
+          style={{
+            padding: 14,
+            borderRadius: 'var(--g-radius-md)',
+            border: '1px solid var(--g-border)',
+            background: 'var(--g-bg-panel)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 12,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <strong>Remote Computers ({remoteHosts.length})</strong>
+            <button
+              type="button"
+              className="g-btn-primary"
+              onClick={() => {
+                setAddOpen((v) => !v);
+                setProbeResult(null);
+              }}
+            >
+              {addOpen ? 'Close Add Form' : '+ Add Computer'}
+            </button>
+          </div>
+
+          {/* Inline Add Computer panel */}
+          {addOpen ? (
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+                padding: '10px 0',
+                borderTop: '1px solid var(--g-border)',
+                borderBottom: '1px solid var(--g-border)',
+              }}
+            >
+              <div className="g-segmented" role="tablist" aria-label="Remote connection type">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={addMode === 'peer'}
+                  className={addMode === 'peer' ? 'is-active' : ''}
+                  onClick={() => setAddMode('peer')}
+                >
+                  Grove Peer (macOS / Windows)
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={addMode === 'ssh'}
+                  className={addMode === 'ssh' ? 'is-active' : ''}
+                  onClick={() => setAddMode('ssh')}
+                >
+                  Linux Server (SSH)
+                </button>
+              </div>
+
+              {addMode === 'peer' ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <input
+                    aria-label="Pairing Invite URI"
+                    className="g-input g-mono"
+                    placeholder="Paste grove-pair://… invite string from the other computer"
+                    value={inviteInput}
+                    onChange={(e) => setInviteInput(e.target.value)}
+                  />
+                  {parsedInvite ? (
+                    parsedInvite.valid ? (
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                          gap: 8,
+                          fontSize: 11.5,
+                          color: 'var(--g-fg-2)',
+                        }}
+                      >
+                        <CheckIcon size={12} />
+                        <span>
+                          Address: <code className="g-mono">{parsedInvite.address}</code>
+                        </span>
+                        <span>
+                          Fingerprint: <code className="g-mono">{shortFingerprint(parsedInvite.fingerprint)}</code>
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="g-callout-warn" role="alert">
+                        <WarnTriangleIcon size={12} />
+                        <span>{parsedInvite.error}</span>
+                      </div>
+                    )
+                  ) : null}
+                  <input
+                    aria-label="Peer Display Name"
+                    className="g-input"
+                    placeholder="Display Name (optional, defaults to remote hostname)"
+                    value={peerDisplayName}
+                    onChange={(e) => setPeerDisplayName(e.target.value)}
+                  />
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="g-btn-primary"
+                      disabled={busy !== null || !parsedInvite?.valid}
+                      onClick={pairPeer}
+                    >
+                      Pair &amp; Connect
+                    </button>
+                    <button type="button" className="g-btn-secondary" onClick={() => setAddOpen(false)}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                    <input
+                      aria-label="SSH Display Name"
+                      className="g-input"
+                      placeholder="Display Name (e.g. Linux Build Server)"
+                      value={sshName}
+                      onChange={(e) => setSshName(e.target.value)}
+                    />
+                    <input
+                      aria-label="SSH Target"
+                      className="g-input g-mono"
+                      placeholder="dev@build-01 or ~/.ssh/config alias"
+                      value={sshTarget}
+                      onChange={(e) => {
+                        setSshTarget(e.target.value);
+                        setProbeResult(null);
+                      }}
+                    />
+                  </div>
+                  {sshTargetError ? (
+                    <div className="g-callout-warn" role="alert">
+                      <WarnTriangleIcon size={12} />
+                      <span>{sshTargetError}</span>
+                    </div>
+                  ) : null}
+                  <input
+                    aria-label="Remote Roots"
+                    className="g-input g-mono"
+                    placeholder="Remote Roots (comma-separated, leave blank to use remote config)"
+                    value={sshRoots}
+                    onChange={(e) => setSshRoots(e.target.value)}
+                  />
+                  <div>
+                    <button
+                      type="button"
+                      className="g-btn-secondary"
+                      onClick={() => setSshAdvancedOpen((v) => !v)}
+                    >
+                      {sshAdvancedOpen ? 'Hide Advanced Options' : 'Advanced Options'}
+                    </button>
+                  </div>
+                  {sshAdvancedOpen ? (
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                      <input
+                        aria-label="Remote Binary Path"
+                        className="g-input g-mono"
+                        placeholder="Remote Binary Path (optional)"
+                        value={sshRemoteBin}
+                        onChange={(e) => setSshRemoteBin(e.target.value)}
+                      />
+                      <input
+                        aria-label="Upload Source Mirror"
+                        className="g-input g-mono"
+                        placeholder="Upload Source URL or local archive (optional)"
+                        value={sshUploadSource}
+                        onChange={(e) => setSshUploadSource(e.target.value)}
+                      />
+                    </div>
+                  ) : null}
+
+                  {probeResult ? (
+                    <div
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 'var(--g-radius-sm)',
+                        border: '1px solid var(--g-border)',
+                        fontSize: 11.5,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 4,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span className="g-badge g-badge--pine g-mono">
+                          {probeResult.probe.os}/{probeResult.probe.arch}
+                        </span>
+                        <span className="g-badge">{probeResult.plan.action}</span>
+                        {probeResult.plan.effectiveVersion ? (
+                          <span className="g-mono">v{probeResult.plan.effectiveVersion}</span>
+                        ) : null}
+                      </div>
+                      <div style={{ color: 'var(--g-fg-2)' }}>{probeResult.plan.reason}</div>
+                    </div>
+                  ) : null}
+
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="g-btn-secondary"
+                      disabled={busy !== null || !sshTarget.trim() || Boolean(sshTargetError)}
+                      onClick={probeSsh}
+                    >
+                      Probe Server
+                    </button>
+                    <button
+                      type="button"
+                      className="g-btn-primary"
+                      disabled={busy !== null || !sshTarget.trim() || Boolean(sshTargetError)}
+                      onClick={saveSshHost}
+                    >
+                      Save &amp; Connect
+                    </button>
+                    <button type="button" className="g-btn-secondary" onClick={() => setAddOpen(false)}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          {/* Configured Remote Hosts List */}
+          {remoteHosts.length === 0 ? (
+            <span style={{ fontSize: 11.5, color: 'var(--g-fg-3)' }}>
+              No remote computers configured. Add a macOS/Windows Peer or a Linux SSH server to manage its repositories alongside local ones.
+            </span>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {remoteHosts.map((host) => {
+                const enabled = host.config?.enabled ?? host.status !== 'offline';
+                const osLabel = host.meta.os
+                  ? `${host.meta.os}${host.meta.arch ? `/${host.meta.arch}` : ''}`
+                  : host.meta.kind.toUpperCase();
+                return (
+                  <div
+                    key={host.meta.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      padding: '8px 10px',
+                      borderRadius: 'var(--g-radius-sm)',
+                      border: '1px solid var(--g-border)',
+                    }}
+                  >
+                    <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <HostOsIcon os={host.meta.os} kind={host.meta.kind} />
+                        <span style={{ fontWeight: 600 }}>{host.meta.name}</span>
+                        <span className="g-badge">{host.meta.kind.toUpperCase()}</span>
+                        <span className="g-badge g-mono">{osLabel}</span>
+                        <span className={statusBadgeClass(host.status)}>{host.status}</span>
+                        {host.versionBehind && host.meta.version ? (
+                          <span className="g-badge g-badge--mod g-mono">
+                            v{host.meta.version.replace(/^v/, '')} ↑
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="g-mono g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
+                        {host.meta.address || host.config?.sshTarget || host.config?.address || host.meta.id}
+                        {host.status === 'online' ? ` · ${host.repos.length} repos` : ''}
+                        {host.lastError ? ` · ${host.lastError}` : ''}
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                      {host.meta.kind === 'ssh' && host.versionBehind ? (
+                        <button
+                          type="button"
+                          className="g-btn-primary"
+                          disabled={busy !== null}
+                          onClick={() => void runHostAction(host.meta.id, 'remote.upgradeHost', 'Upgrade')}
+                        >
+                          Upgrade
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="g-btn-secondary"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          void runHostAction(
+                            host.meta.id,
+                            host.status === 'online' ? 'remote.disconnectHost' : 'remote.reconnectHost',
+                            host.status === 'online' ? 'Disconnect' : 'Reconnect',
+                          )
+                        }
+                      >
+                        {host.status === 'online' ? 'Disconnect' : 'Reconnect'}
+                      </button>
+                      <button
+                        type="button"
+                        className="g-btn-secondary"
+                        aria-label={`${enabled ? 'Disable' : 'Enable'} ${host.meta.name}`}
+                        disabled={busy !== null}
+                        onClick={() => void toggleHostEnabled(host)}
+                      >
+                        {enabled ? 'Disable' : 'Enable'}
+                      </button>
+                      <button
+                        type="button"
+                        className="g-btn-danger"
+                        aria-label={`Remove ${host.meta.name}`}
+                        disabled={busy !== null}
+                        onClick={() => void removeHost(host)}
+                      >
+                        <TrashIcon size={11} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

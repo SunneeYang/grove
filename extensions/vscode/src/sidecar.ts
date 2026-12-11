@@ -7,13 +7,17 @@ import type {
   AskPassPromptParams,
   AskPassResponse,
   FileDiff,
+  HostSnapshot,
   InitializeResult,
   JsonRpcError,
   JsonRpcMessage,
   JsonRpcNotification,
   JsonRpcRequest,
   JsonRpcResponse,
+  PeerHostStatus,
   RepoSummary,
+  SSHConsentPromptParams,
+  SSHConsentPromptResponse,
 } from '../shared/protocol.js';
 
 const MAX_FRAME_BYTES = 64 * 1024 * 1024; // 64 MiB guard against corrupt headers
@@ -258,11 +262,15 @@ export interface SidecarProcessLike {
 }
 
 export type AskPassHandler = (params: AskPassPromptParams) => Promise<AskPassResponse>;
+export type SSHConsentHandler = (
+  params: SSHConsentPromptParams,
+) => Promise<SSHConsentPromptResponse>;
 
 export interface SidecarOptions {
   resolveBinary: () => string;
   cwd?: string;
   onAskPassPrompt?: AskPassHandler;
+  onSSHConsentPrompt?: SSHConsentHandler;
   logger?: (line: string) => void;
   spawnProcess?: (binary: string, args: string[], cwd?: string) => SidecarProcessLike;
   autoRestart?: boolean;
@@ -285,6 +293,7 @@ export interface BatchProgressNotification {
 
 export interface DiffPreviewNotification {
   requestId: string;
+  hostId?: string;
   repoPath: string;
   path: string;
   diff: FileDiff;
@@ -323,6 +332,10 @@ export class GroveSidecar extends EventEmitter {
 
   setAskPassHandler(handler: AskPassHandler): void {
     this.opts.onAskPassPrompt = handler;
+  }
+
+  setSSHConsentHandler(handler: SSHConsentHandler): void {
+    this.opts.onSSHConsentPrompt = handler;
   }
 
   async start(): Promise<InitializeResult> {
@@ -590,11 +603,35 @@ export class GroveSidecar extends EventEmitter {
 
   private async handleServerRequest(child: SidecarProcessLike, req: JsonRpcRequest): Promise<void> {
     if (req.method === 'askpass.prompt') {
-      const params = (req.params ?? {}) as AskPassPromptParams;
+      const params = (req.params ?? {}) as unknown as AskPassPromptParams;
       try {
         const answer = this.opts.onAskPassPrompt
           ? await this.opts.onAskPassPrompt(params)
           : { value: '', cancelled: true };
+        this.writeMessage(child, {
+          jsonrpc: '2.0',
+          id: req.id,
+          result: answer,
+        });
+      } catch (err) {
+        this.writeMessage(child, {
+          jsonrpc: '2.0',
+          id: req.id,
+          error: {
+            code: -32000,
+            message: err instanceof Error ? err.message : String(err),
+          },
+        });
+      }
+      return;
+    }
+
+    if (req.method === 'ssh.consentPrompt') {
+      const params = (req.params ?? {}) as unknown as SSHConsentPromptParams;
+      try {
+        const answer: SSHConsentPromptResponse = this.opts.onSSHConsentPrompt
+          ? await this.opts.onSSHConsentPrompt(params)
+          : { allowed: false, decision: 'cancel' };
         this.writeMessage(child, {
           jsonrpc: '2.0',
           id: req.id,
@@ -626,15 +663,32 @@ export class GroveSidecar extends EventEmitter {
   private handleServerNotification(note: JsonRpcNotification): void {
     const params = note.params ?? {};
     switch (note.method) {
-      case 'watcher.repoChanged': {
+      case 'watcher.repoChanged':
+      case 'repo/changed': {
         const repoPath =
           typeof params.path === 'string'
             ? params.path
             : typeof params.repoPath === 'string'
               ? params.repoPath
               : '';
+        const hostId = typeof params.hostId === 'string' && params.hostId ? params.hostId : undefined;
         if (repoPath) {
-          this.emit('repoChanged', repoPath);
+          if (hostId && hostId !== 'local') {
+            this.emit('repoChanged', repoPath, hostId);
+          } else {
+            this.emit('repoChanged', repoPath);
+          }
+        }
+        break;
+      }
+      case 'remote/hostsChanged': {
+        const hosts = Array.isArray(params.hosts) ? (params.hosts as HostSnapshot[]) : [];
+        this.emit('hostsChanged', hosts);
+        break;
+      }
+      case 'remote/peerServerChanged': {
+        if (params.status && typeof params.status === 'object') {
+          this.emit('peerServerChanged', params.status as PeerHostStatus);
         }
         break;
       }
@@ -646,8 +700,11 @@ export class GroveSidecar extends EventEmitter {
       case 'diff.preview': {
         const diff = params.diff;
         if (diff && typeof diff === 'object' && !Array.isArray(diff)) {
+          const hostId =
+            typeof params.hostId === 'string' && params.hostId ? params.hostId : undefined;
           const preview: DiffPreviewNotification = {
             requestId: params.requestId != null ? String(params.requestId) : '',
+            ...(hostId ? { hostId } : {}),
             repoPath: typeof params.repoPath === 'string' ? params.repoPath : '',
             path: typeof params.path === 'string' ? params.path : '',
             diff: diff as FileDiff,

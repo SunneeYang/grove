@@ -6,6 +6,7 @@ import { CompareStage } from './components/CompareStage';
 import { ConflictBanner } from './components/ConflictBanner';
 import { GitFlowDialog } from './components/GitFlowDialog';
 import { HealthDialog } from './components/HealthDialog';
+import { RemoteSettingsView } from './components/RemoteSettingsView';
 import { RepoNavigator } from './components/RepoNavigator';
 import { TopToolbar } from './components/TopToolbar';
 import { DiffLensRouter } from './lenses/DiffLensRouter';
@@ -34,6 +35,7 @@ export function App() {
   const init = useWorkbenchSlice('init');
   const repoPath = useWorkbenchSlice('repoPath');
   const worktreePath = useWorkbenchSlice('worktreePath');
+  const hostId = useWorkbenchSlice('hostId');
   const mode = useWorkbenchSlice('mode');
   const railOpen = useWorkbenchSlice('railOpen');
   const selectedTarget = useWorkbenchSlice('selectedTarget');
@@ -119,6 +121,9 @@ export function App() {
         repoPath: msg.repoPath,
         worktreePath: msg.worktreePath,
         repoName: msg.repoName,
+        hostId: msg.hostId || 'local',
+        hostName: msg.hostName || '',
+        hostKind: msg.hostKind || 'local',
         mode: msg.initialMode ?? 'changes',
         snapshot: null,
         snapshotError: null,
@@ -139,7 +144,7 @@ export function App() {
 
       if (msg.initialSnapshot) {
         const normEff = normalizePath(msg.worktreePath || msg.repoPath);
-        prefetchedKeyRef.current = `${msg.view}|${normEff}|${refreshTickRef.current}`;
+        prefetchedKeyRef.current = `${msg.view}|${msg.hostId || 'local'}|${normEff}|${refreshTickRef.current}`;
         applySnapshot(msg.initialSnapshot, msg);
       } else {
         prefetchedKeyRef.current = null;
@@ -157,16 +162,19 @@ export function App() {
           break;
         case 'snapshotPrefetched': {
           const cur = getWorkbenchState();
+          const curHost = cur.hostId || 'local';
+          const msgHost = msg.hostId || 'local';
           const curEff = normalizePath(cur.worktreePath || cur.repoPath);
           const curRepo = normalizePath(cur.repoPath);
           const msgEff = normalizePath(msg.worktreePath || msg.repoPath);
           const msgRepo = normalizePath(msg.repoPath);
           const matches =
-            (Boolean(msgEff) && (msgEff === curEff || msgEff === curRepo)) ||
-            (Boolean(msgRepo) && (msgRepo === curEff || msgRepo === curRepo));
+            curHost === msgHost &&
+            ((Boolean(msgEff) && (msgEff === curEff || msgEff === curRepo)) ||
+              (Boolean(msgRepo) && (msgRepo === curEff || msgRepo === curRepo)));
           if (matches) {
             snapshotAbortRef.current?.abort();
-            prefetchedKeyRef.current = `${cur.init?.view ?? ''}|${curEff}|${refreshTickRef.current}`;
+            prefetchedKeyRef.current = `${cur.init?.view ?? ''}|${curHost}|${curEff}|${refreshTickRef.current}`;
             applySnapshot(msg.snapshot);
           }
           break;
@@ -184,12 +192,16 @@ export function App() {
         }
         case 'contextChanged': {
           const cur = getWorkbenchState();
+          const nextHostId = msg.hostId || 'local';
           const sameContext =
+            (cur.hostId || 'local') === nextHostId &&
             normalizePath(msg.repoPath) === normalizePath(cur.repoPath) &&
             normalizePath(msg.worktreePath) === normalizePath(cur.worktreePath);
           if (sameContext) {
             patchWorkbenchState({
               repoName: msg.repoName || cur.repoName,
+              hostName: msg.hostName ?? cur.hostName,
+              hostKind: msg.hostKind ?? cur.hostKind,
               ...(msg.preferredMode ? { mode: msg.preferredMode } : {}),
             });
           } else {
@@ -198,6 +210,9 @@ export function App() {
               repoPath: msg.repoPath,
               worktreePath: msg.worktreePath,
               repoName: msg.repoName,
+              hostId: nextHostId,
+              hostName: msg.hostName || '',
+              hostKind: msg.hostKind || 'local',
               mode: msg.preferredMode ?? cur.mode,
               snapshot: null,
               snapshotError: null,
@@ -217,14 +232,18 @@ export function App() {
         }
         case 'repoChanged': {
           const cur = getWorkbenchState();
+          const curHost = cur.hostId || 'local';
+          const msgHost = msg.hostId || 'local';
           const incoming = normalizePath(msg.path);
           const curRepo = normalizePath(cur.repoPath);
           const curWorktree = normalizePath(cur.worktreePath);
+          const hostMatches = !msg.hostId || curHost === msgHost;
           if (
-            !incoming ||
-            (!curRepo && !curWorktree) ||
-            incoming === curRepo ||
-            incoming === curWorktree
+            hostMatches &&
+            (!incoming ||
+              (!curRepo && !curWorktree) ||
+              incoming === curRepo ||
+              incoming === curWorktree)
           ) {
             if (repoChangedTimerRef.current !== null) {
               clearTimeout(repoChangedTimerRef.current);
@@ -256,7 +275,7 @@ export function App() {
   useEffect(() => {
     if (!init || init.view !== 'workbench' || !effectivePath) return;
 
-    const effectKey = `${init.view}|${normalizePath(effectivePath)}|${refreshTick}`;
+    const effectKey = `${init.view}|${hostId || 'local'}|${normalizePath(effectivePath)}|${refreshTick}`;
     if (prefetchedKeyRef.current === effectKey && !forceRefreshRef.current) {
       prefetchedKeyRef.current = null;
       return;
@@ -292,11 +311,11 @@ export function App() {
       });
 
     return () => ctrl.abort();
-  }, [init?.view, effectivePath, refreshTick, applySnapshot]);
+  }, [init?.view, hostId, effectivePath, refreshTick, applySnapshot]);
 
   // Load selected file diff (works for both Workbench and standalone Lens views)
   useEffect(() => {
-    if (!init || init.view === 'auth' || !effectivePath || !selectedTarget?.filePath) return;
+    if (!init || init.view === 'auth' || init.view === 'remote' || !effectivePath || !selectedTarget?.filePath) return;
 
     diffAbortRef.current?.abort();
     const ctrl = new AbortController();
@@ -419,6 +438,14 @@ export function App() {
     return (
       <div className="g-shell" data-view="auth">
         <AuthSettingsView />
+      </div>
+    );
+  }
+
+  if (init.view === 'remote') {
+    return (
+      <div className="g-shell" data-view="remote">
+        <RemoteSettingsView />
       </div>
     );
   }

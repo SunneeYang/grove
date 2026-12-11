@@ -24,11 +24,15 @@ import (
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
+	remoteruntime "grove/internal/remote/runtime"
+	"grove/internal/remote/server"
+	"grove/internal/remote/ssh"
 )
 
 type rpcRequestIDKey struct{}
 
 type commitListCacheKey struct {
+	hostID    string
 	target    string
 	sortOrder model.CommitSortOrder
 	limit     int
@@ -161,16 +165,22 @@ type serveServer struct {
 
 	bus        *eventbus.Bus
 	askPass    *gitexec.AskPassServer
+	watcher    *workspace.RepoWatcher
 	watchCoord *groveapp.WatcherCoordinator
+
+	remoteMu            sync.Mutex
+	remoteMgr           *remoteruntime.Manager
+	remoteAuthDir       string
+	bootstrapperFactory func() *ssh.Bootstrapper
 
 	cacheMu          sync.Mutex
 	cacheGen         uint64
 	repoCache        *groveapp.WorktreeCache
 	diffCache        *groveapp.DiffCache[FileDiffDTO]
 	commitFilesCache *groveapp.CommitFilesCache
-	tagCache         map[string][]model.TagInfo
+	tagCache         map[groveapp.RepoKey][]model.TagInfo
 	commitListCache  map[commitListCacheKey]commitListCacheEntry
-	worktreeOwners   map[string]string
+	worktreeOwners   map[groveapp.RepoKey]groveapp.RepoKey
 
 	prefetchMu     sync.Mutex
 	prefetchCancel context.CancelFunc
@@ -231,9 +241,9 @@ func newServeServer(configPath string, stdin io.Reader, stdout, stderr io.Writer
 		repoCache:         &groveapp.WorktreeCache{},
 		diffCache:         groveapp.NewDiffCache[FileDiffDTO](groveapp.DiffCacheMaxEntries, groveapp.DiffCacheMaxBytes),
 		commitFilesCache:  &groveapp.CommitFilesCache{},
-		tagCache:          make(map[string][]model.TagInfo),
+		tagCache:          make(map[groveapp.RepoKey][]model.TagInfo),
 		commitListCache:   make(map[commitListCacheKey]commitListCacheEntry),
-		worktreeOwners:    make(map[string]string),
+		worktreeOwners:    make(map[groveapp.RepoKey]groveapp.RepoKey),
 		inFlight:          make(map[string]context.CancelFunc),
 		pendingClientReqs: make(map[string]chan rpcMessage),
 		batchCancels:      make(map[uint64]context.CancelFunc),
@@ -250,6 +260,7 @@ func newServeServer(configPath string, stdin io.Reader, stdout, stderr io.Writer
 	s.rawRunner = gitexec.NewRunnerWithOptions(max(cfg.ScanConcurrency, cfg.FetchConcurrency), groveapp.RunnerOptionsFor(cfg, s.askPass))
 
 	if watcher, err := workspace.NewRepoWatcher(300*time.Millisecond, s.onRepoChanged); err == nil && watcher != nil {
+		s.watcher = watcher
 		s.watchCoord = groveapp.NewWatcherCoordinator(watcher, groveapp.WatcherEchoWindow)
 	} else if err != nil {
 		fmt.Fprintf(s.stderr, "grove serve: watcher disabled: %v\n", err)
@@ -258,8 +269,108 @@ func newServeServer(configPath string, stdin io.Reader, stdout, stderr io.Writer
 	return s, nil
 }
 
+func (s *serveServer) ensureRemoteManager() *remoteruntime.Manager {
+	s.remoteMu.Lock()
+	defer s.remoteMu.Unlock()
+	if s.remoteMgr != nil {
+		return s.remoteMgr
+	}
+	svc, cfg, _ := s.snapshotState()
+	s.remoteMgr = remoteruntime.NewManager(remoteruntime.Options{
+		Config:              cfg,
+		LocalServices:       svc,
+		LocalBus:            s.bus,
+		LocalWatcher:        s.watcher,
+		ClientVersion:       groveSidecarVersion,
+		AuthStoreDir:        s.remoteAuthDir,
+		BootstrapperFactory: s.bootstrapperFactory,
+		Callbacks: remoteruntime.Callbacks{
+			OnHostsChanged: func(snapshots []remoteruntime.HostSnapshot) {
+				if s.shuttingDown.Load() {
+					return
+				}
+				_ = s.sendNotification("remote/hostsChanged", map[string]any{
+					"hosts": toHostSnapshotDTOs(snapshots),
+				})
+			},
+			OnRepoChanged: func(hostID, repoPath string) {
+				if s.shuttingDown.Load() || repoPath == "" {
+					return
+				}
+				hid := remoteruntime.FormatHostIDOrLocal(hostID)
+				s.invalidateHostRepoCaches(hid, repoPath)
+				_ = s.sendNotification("repo/changed", map[string]string{
+					"hostId": hid,
+					"path":   repoPath,
+				})
+			},
+			OnPeerServerChanged: func(status server.PeerHostStatus) {
+				if s.shuttingDown.Load() {
+					return
+				}
+				_ = s.sendNotification("remote/peerServerChanged", map[string]any{
+					"status": toPeerHostStatusDTO(status),
+				})
+			},
+			OnPersistAutoStart: s.persistHostAutoStart,
+			AskPass:            s.handleRemoteAskPass,
+			SSHConsent:         &serveSSHConsentPrompter{srv: s},
+		},
+	})
+	return s.remoteMgr
+}
+
+func (s *serveServer) persistHostAutoStart(hostID string) {
+	if s.shuttingDown.Load() || strings.TrimSpace(hostID) == "" {
+		return
+	}
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	_, curCfg, _ := s.snapshotState()
+	if curCfg == nil {
+		return
+	}
+	next := curCfg.Clone()
+	changed := false
+	for i := range next.Hosts {
+		if next.Hosts[i].ID == hostID {
+			if !next.Hosts[i].AllowAutoStart {
+				next.Hosts[i].AllowAutoStart = true
+				changed = true
+			}
+			break
+		}
+	}
+	if !changed {
+		return
+	}
+	if err := s.configSaver.SaveNow(s.configPath, &next); err != nil {
+		fmt.Fprintf(s.stderr, "grove serve: persist allow_auto_start for %s: %v\n", hostID, err)
+		return
+	}
+	s.stateMu.Lock()
+	s.cfg = &next
+	s.stateMu.Unlock()
+}
+
+func (s *serveServer) servicesForHost(hostID string) (*groveapp.Services, string, error) {
+	hid := remoteruntime.FormatHostIDOrLocal(hostID)
+	if hid == groveapp.LocalHostID {
+		svc, _, _ := s.snapshotState()
+		return svc, hid, nil
+	}
+	rm := s.ensureRemoteManager()
+	svc := rm.ServicesForHost(hid)
+	if svc == nil {
+		return nil, hid, fmt.Errorf("remote host %q is not connected", hid)
+	}
+	return svc, hid, nil
+}
+
 func (s *serveServer) serve(ctx context.Context) error {
 	serverCtx, serverCancel := context.WithCancel(ctx)
+	s.ensureRemoteManager().Start(serverCtx)
 	defer func() {
 		serverCancel()
 		s.signalDone()
@@ -457,6 +568,13 @@ func (s *serveServer) cancelAllBatches() bool {
 
 func (s *serveServer) closeResources() {
 	s.closeOnce.Do(func() {
+		s.remoteMu.Lock()
+		rm := s.remoteMgr
+		s.remoteMgr = nil
+		s.remoteMu.Unlock()
+		if rm != nil {
+			rm.Close()
+		}
 		if s.watchCoord != nil {
 			s.watchCoord.Close()
 		}
@@ -513,7 +631,14 @@ func (s *serveServer) applyConfigLocked(next *config.Config) {
 	}
 	s.cacheMu.Unlock()
 	if changes.Git {
-		s.invalidateRepoCaches("")
+		s.invalidateHostRepoCaches("", "")
+	}
+	s.remoteMu.Lock()
+	rm := s.remoteMgr
+	s.remoteMu.Unlock()
+	if rm != nil {
+		rm.SetLocalServices(nextSvc, next)
+		rm.SyncConfig(next)
 	}
 }
 
@@ -529,6 +654,18 @@ func cleanCachePath(p string) string {
 	return cleaned
 }
 
+func cleanHostCachePath(hostID, p string) string {
+	if remoteruntime.FormatHostIDOrLocal(hostID) == groveapp.LocalHostID {
+		return cleanCachePath(p)
+	}
+	return strings.TrimSpace(p)
+}
+
+func makeRepoKey(hostID, p string) groveapp.RepoKey {
+	hid := remoteruntime.FormatHostIDOrLocal(hostID)
+	return groveapp.RepoKey{HostID: hid, Path: cleanHostCachePath(hid, p)}
+}
+
 func (s *serveServer) cancelPrefetch() {
 	s.prefetchMu.Lock()
 	cancel := s.prefetchCancel
@@ -540,6 +677,10 @@ func (s *serveServer) cancelPrefetch() {
 }
 
 func (s *serveServer) invalidateRepoCaches(repoPaths ...string) {
+	s.invalidateHostRepoCaches(groveapp.LocalHostID, repoPaths...)
+}
+
+func (s *serveServer) invalidateHostRepoCaches(hostID string, repoPaths ...string) {
 	if len(repoPaths) == 0 {
 		return
 	}
@@ -556,31 +697,53 @@ func (s *serveServer) invalidateRepoCaches(repoPaths ...string) {
 		s.commitFilesCache.Clear()
 	}
 
-	clearAll := false
-	targets := make(map[string]struct{}, len(repoPaths))
+	clearHost := false
+	hid := remoteruntime.FormatHostIDOrLocal(hostID)
+	targets := make(map[groveapp.RepoKey]struct{}, len(repoPaths))
 	for _, raw := range repoPaths {
 		if strings.TrimSpace(raw) == "" {
-			clearAll = true
+			clearHost = true
 			break
 		}
-		clean := cleanCachePath(raw)
-		if clean != "" {
-			targets[clean] = struct{}{}
+		key := makeRepoKey(hid, raw)
+		if key.Path != "" {
+			targets[key] = struct{}{}
 		}
 	}
-	if clearAll {
-		if s.repoCache != nil {
-			s.repoCache.Clear()
+	if clearHost {
+		if strings.TrimSpace(hostID) == "" {
+			if s.repoCache != nil {
+				s.repoCache.Clear()
+			}
+			clear(s.tagCache)
+			clear(s.commitListCache)
+			clear(s.worktreeOwners)
+			return
 		}
-		clear(s.tagCache)
-		clear(s.commitListCache)
-		clear(s.worktreeOwners)
+		if s.repoCache != nil {
+			s.repoCache.InvalidateHost(hid)
+		}
+		for k := range s.tagCache {
+			if k.HostID == hid {
+				delete(s.tagCache, k)
+			}
+		}
+		for k := range s.commitListCache {
+			if k.hostID == hid {
+				delete(s.commitListCache, k)
+			}
+		}
+		for wt, owner := range s.worktreeOwners {
+			if wt.HostID == hid || owner.HostID == hid {
+				delete(s.worktreeOwners, wt)
+			}
+		}
 		return
 	}
 
-	// Expand targets to include linked worktrees and their shared parent repo.
-	for path := range targets {
-		if owner := s.worktreeOwners[path]; owner != "" {
+	// Expand targets to include linked worktrees and their shared parent repo on the same host.
+	for key := range targets {
+		if owner, ok := s.worktreeOwners[key]; ok && owner.Path != "" {
 			targets[owner] = struct{}{}
 		}
 	}
@@ -590,15 +753,15 @@ func (s *serveServer) invalidateRepoCaches(repoPaths ...string) {
 		}
 	}
 
-	for path := range targets {
+	for key := range targets {
 		if s.repoCache != nil {
-			s.repoCache.InvalidateRepo(path)
+			s.repoCache.InvalidateRepoKey(key)
 		}
-		delete(s.tagCache, path)
+		delete(s.tagCache, key)
 	}
-	for key := range s.commitListCache {
-		if _, ok := targets[key.target]; ok {
-			delete(s.commitListCache, key)
+	for ck := range s.commitListCache {
+		if _, ok := targets[groveapp.RepoKey{HostID: ck.hostID, Path: ck.target}]; ok {
+			delete(s.commitListCache, ck)
 		}
 	}
 }
@@ -626,15 +789,18 @@ func (s *serveServer) onRepoChanged(repoPath string) {
 	if s.watchCoord != nil && s.watchCoord.IsSuppressed(repoPath) {
 		return
 	}
-	s.invalidateRepoCaches(repoPath)
-	_ = s.sendNotification("watcher.repoChanged", map[string]string{"path": repoPath})
+	s.invalidateHostRepoCaches(groveapp.LocalHostID, repoPath)
+	_ = s.sendNotification("watcher.repoChanged", map[string]string{
+		"hostId": groveapp.LocalHostID,
+		"path":   repoPath,
+	})
 }
 
-func (s *serveServer) handleAskPassPrompt(ctx context.Context, req gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
+func (s *serveServer) callClient(ctx context.Context, idPrefix, method string, params any) (json.RawMessage, error) {
 	if s.shuttingDown.Load() {
-		return gitexec.AskPassResponse{Cancelled: true}, context.Canceled
+		return nil, context.Canceled
 	}
-	id := fmt.Sprintf("askpass-%d", s.nextServerReqID.Add(1))
+	id := fmt.Sprintf("%s-%d", idPrefix, s.nextServerReqID.Add(1))
 	key := "s:" + id
 	ch := make(chan rpcMessage, 1)
 
@@ -647,32 +813,146 @@ func (s *serveServer) handleAskPassPrompt(ctx context.Context, req gitexec.AskPa
 		s.pendingMu.Unlock()
 	}()
 
-	err := s.sendServerRequest(id, "askpass.prompt", map[string]any{
-		"prompt": req.Prompt,
-		"secret": req.IsSecret,
-		"kind":   string(req.Kind),
-	})
-	if err != nil {
-		return gitexec.AskPassResponse{Cancelled: true}, err
+	if err := s.sendServerRequest(id, method, params); err != nil {
+		return nil, err
 	}
 
 	select {
 	case resp := <-ch:
 		if resp.Error != nil {
-			return gitexec.AskPassResponse{Cancelled: true}, fmt.Errorf("askpass prompt error: %s", resp.Error.Message)
+			return nil, fmt.Errorf("%s error: %s", method, resp.Error.Message)
 		}
-		var out struct {
-			Value     string `json:"value"`
-			Cancelled bool   `json:"cancelled"`
-		}
-		if err := json.Unmarshal(resp.Result, &out); err != nil {
-			return gitexec.AskPassResponse{Cancelled: true}, fmt.Errorf("decode askpass response: %w", err)
-		}
-		return gitexec.AskPassResponse{Value: out.Value, Cancelled: out.Cancelled}, nil
+		return resp.Result, nil
 	case <-ctx.Done():
-		return gitexec.AskPassResponse{Cancelled: true}, ctx.Err()
+		return nil, ctx.Err()
 	case <-s.done:
-		return gitexec.AskPassResponse{Cancelled: true}, context.Canceled
+		return nil, context.Canceled
+	}
+}
+
+func (s *serveServer) handleAskPassPrompt(ctx context.Context, req gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
+	return s.handleRemoteAskPass(ctx, "", "", "", req)
+}
+
+func (s *serveServer) handleRemoteAskPass(ctx context.Context, hostID, hostName, hostAction string, req gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
+	params := map[string]any{
+		"prompt": req.Prompt,
+		"secret": req.IsSecret,
+		"kind":   string(req.Kind),
+	}
+	if hostID != "" {
+		params["hostId"] = hostID
+	}
+	if hostName != "" {
+		params["hostName"] = hostName
+	}
+	if hostAction != "" {
+		params["hostAction"] = hostAction
+	}
+	raw, err := s.callClient(ctx, "askpass", "askpass.prompt", params)
+	if err != nil {
+		return gitexec.AskPassResponse{Cancelled: true}, err
+	}
+	var out struct {
+		Value     string `json:"value"`
+		Cancelled bool   `json:"cancelled"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return gitexec.AskPassResponse{Cancelled: true}, fmt.Errorf("decode askpass response: %w", err)
+	}
+	return gitexec.AskPassResponse{Value: out.Value, Cancelled: out.Cancelled}, nil
+}
+
+type serveSSHConsentPrompter struct {
+	srv *serveServer
+}
+
+func (p *serveSSHConsentPrompter) ConfirmUpload(ctx context.Context, req ssh.UploadConsentRequest) (bool, error) {
+	raw, err := p.srv.callClient(ctx, "ssh-consent", "ssh.consentPrompt", map[string]any{
+		"kind":          "upload",
+		"hostId":        req.HostID,
+		"hostName":      req.HostName,
+		"sshTarget":     req.SSHTarget,
+		"arch":          req.Arch,
+		"oldVersion":    req.OldVersion,
+		"newVersion":    req.NewVersion,
+		"source":        req.Source,
+		"destination":   req.Destination,
+		"manualCommand": req.ManualCommand,
+	})
+	if err != nil {
+		return false, err
+	}
+	var out struct {
+		Allowed bool `json:"allowed"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return false, nil
+	}
+	return out.Allowed, nil
+}
+
+func (p *serveSSHConsentPrompter) ConfirmStart(ctx context.Context, req ssh.StartConsentRequest) (ssh.StartConsentDecision, error) {
+	raw, err := p.srv.callClient(ctx, "ssh-consent", "ssh.consentPrompt", map[string]any{
+		"kind":            "start",
+		"hostId":          req.HostID,
+		"hostName":        req.HostName,
+		"sshTarget":       req.SSHTarget,
+		"version":         req.Version,
+		"command":         req.Command,
+		"lifecycle":       req.Lifecycle,
+		"useDaemonBridge": req.UseDaemonBridge,
+		"socketPath":      req.SocketPath,
+	})
+	if err != nil {
+		return ssh.StartConsentDecision{}, err
+	}
+	var out struct {
+		Allowed  bool `json:"allowed"`
+		Remember bool `json:"remember"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return ssh.StartConsentDecision{}, nil
+	}
+	return ssh.StartConsentDecision{
+		Allowed:  out.Allowed,
+		Remember: out.Allowed && out.Remember,
+	}, nil
+}
+
+func (p *serveSSHConsentPrompter) ConfirmUpgrade(ctx context.Context, req ssh.UpgradeConsentRequest) (ssh.UpgradeDecision, error) {
+	raw, err := p.srv.callClient(ctx, "ssh-consent", "ssh.consentPrompt", map[string]any{
+		"kind":                "upgrade",
+		"hostId":              req.HostID,
+		"hostName":            req.HostName,
+		"sshTarget":           req.SSHTarget,
+		"arch":                req.Arch,
+		"oldVersion":          req.OldVersion,
+		"newVersion":          req.NewVersion,
+		"daemonRunning":       req.DaemonRunning,
+		"daemonManaged":       req.DaemonManaged,
+		"canRestartDaemon":    req.CanRestartDaemon,
+		"bypassSystemdDaemon": req.BypassSystemdDaemon,
+		"source":              req.Source,
+		"destination":         req.Destination,
+	})
+	if err != nil {
+		return ssh.UpgradeDecisionCancel, err
+	}
+	var out struct {
+		Decision string `json:"decision"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return ssh.UpgradeDecisionCancel, nil
+	}
+	switch ssh.UpgradeDecision(out.Decision) {
+	case ssh.UpgradeDecisionUpgradeRestart,
+		ssh.UpgradeDecisionContinueOld,
+		ssh.UpgradeDecisionBypassSystemd,
+		ssh.UpgradeDecisionCancel:
+		return ssh.UpgradeDecision(out.Decision), nil
+	default:
+		return ssh.UpgradeDecisionCancel, nil
 	}
 }
 
