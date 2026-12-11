@@ -6,9 +6,10 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-0.4.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-4}"
+VERSION="${VERSION:-0.5.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-5}"
 BUNDLE_GIT="${BUNDLE_GIT:-1}"
+INCLUDE_VSCODE="${INCLUDE_VSCODE:-1}"
 GRAMMAR_TAGS="${GRAMMAR_TAGS:-grammar_subset gotreesitter_no_copyleft grammar_subset_bash grammar_subset_c grammar_subset_c_sharp grammar_subset_cpp grammar_subset_css grammar_subset_go grammar_subset_html grammar_subset_javascript grammar_subset_json grammar_subset_lua grammar_subset_proto grammar_subset_python grammar_subset_rust grammar_subset_sql grammar_subset_toml grammar_subset_tsx grammar_subset_typescript grammar_subset_yaml}"
 
 OUT_DIR="dist/release-v${VERSION}"
@@ -72,18 +73,46 @@ build_darwin amd64
 build_windows amd64
 build_windows arm64
 
+if [ "$INCLUDE_VSCODE" = "1" ]; then
+    echo "==> Packaging VS Code extension (.vsix) for 4 targets..."
+    abs_out_dir="$(pwd)/${OUT_DIR}"
+    VERSION="$VERSION" OUT_DIR="$abs_out_dir" GRAMMAR_TAGS="$GRAMMAR_TAGS" \
+        ./scripts/package-vscode.sh darwin-arm64
+    for target in darwin-x64 win32-x64 win32-arm64; do
+        VERSION="$VERSION" OUT_DIR="$abs_out_dir" SKIP_WEB_BUILD=1 GRAMMAR_TAGS="$GRAMMAR_TAGS" \
+            ./scripts/package-vscode.sh "$target"
+    done
+fi
+
 (
     cd "$OUT_DIR"
-    shasum -a 256 \
-        "Grove-v${VERSION}-darwin-arm64.zip" \
-        "Grove-v${VERSION}-darwin-amd64.zip" \
-        "grove-cli-v${VERSION}-darwin-arm64.tar.gz" \
-        "grove-cli-v${VERSION}-darwin-amd64.tar.gz" \
-        "Grove-v${VERSION}-windows-amd64.zip" \
-        "Grove-v${VERSION}-windows-arm64.zip" \
-        "grove-cli-v${VERSION}-windows-amd64.zip" \
-        "grove-cli-v${VERSION}-windows-arm64.zip" \
-        > SHA256SUMS.txt
+    if [ "$INCLUDE_VSCODE" = "1" ]; then
+        shasum -a 256 \
+            "Grove-v${VERSION}-darwin-arm64.zip" \
+            "Grove-v${VERSION}-darwin-amd64.zip" \
+            "grove-cli-v${VERSION}-darwin-arm64.tar.gz" \
+            "grove-cli-v${VERSION}-darwin-amd64.tar.gz" \
+            "Grove-v${VERSION}-windows-amd64.zip" \
+            "Grove-v${VERSION}-windows-arm64.zip" \
+            "grove-cli-v${VERSION}-windows-amd64.zip" \
+            "grove-cli-v${VERSION}-windows-arm64.zip" \
+            "grove-vscode-v${VERSION}-darwin-arm64.vsix" \
+            "grove-vscode-v${VERSION}-darwin-x64.vsix" \
+            "grove-vscode-v${VERSION}-win32-x64.vsix" \
+            "grove-vscode-v${VERSION}-win32-arm64.vsix" \
+            > SHA256SUMS.txt
+    else
+        shasum -a 256 \
+            "Grove-v${VERSION}-darwin-arm64.zip" \
+            "Grove-v${VERSION}-darwin-amd64.zip" \
+            "grove-cli-v${VERSION}-darwin-arm64.tar.gz" \
+            "grove-cli-v${VERSION}-darwin-amd64.tar.gz" \
+            "Grove-v${VERSION}-windows-amd64.zip" \
+            "Grove-v${VERSION}-windows-arm64.zip" \
+            "grove-cli-v${VERSION}-windows-amd64.zip" \
+            "grove-cli-v${VERSION}-windows-arm64.zip" \
+            > SHA256SUMS.txt
+    fi
 )
 
 rm -rf "$STAGE_DIR"

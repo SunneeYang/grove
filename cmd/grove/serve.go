@@ -41,7 +41,7 @@ type commitListCacheEntry struct {
 
 const (
 	serveProtocolVersion = "1"
-	groveSidecarVersion  = "0.4.0"
+	groveSidecarVersion  = "0.5.0"
 	maxRPCFrameBytes     = 64 << 20
 	maxContentReadBytes  = 16 << 20
 

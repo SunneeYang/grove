@@ -2,9 +2,13 @@
   "name": "grove",
   "displayName": "Grove",
   "description": "Multi-repo & Worktree control plane, rich Table/Image/Semantic AST diffs, Commit Graph, and Git Flow for VS Code",
-  "version": "0.4.0",
-  "publisher": "grove",
+  "version": "0.5.0",
+  "publisher": "sunneeyang",
   "license": "MIT",
+  "homepage": "https://github.com/SunneeYang/grove#readme",
+  "bugs": {
+    "url": "https://github.com/SunneeYang/grove/issues"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/SunneeYang/grove.git"
