@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -22,6 +23,9 @@ import (
 	"grove/internal/core/eventbus"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
+	"grove/internal/remote/netscan"
+	remoteruntime "grove/internal/remote/runtime"
+	remoteserver "grove/internal/remote/server"
 )
 
 type paneFocus int
@@ -33,11 +37,22 @@ const (
 )
 
 type repoRow struct {
-	group string
-	repo  *model.RepoSummary
-	tree  *model.WorktreeInfo
-	last  bool
+	hostID   string
+	hostRow  bool
+	hostInfo string
+	group    string
+	repo     *model.RepoSummary
+	tree     *model.WorktreeInfo
+	last     bool
 }
+
+func (r repoRow) effectiveHostID() string {
+	return hostIDOrLocal(r.hostID)
+}
+
+func (r repoRow) isHost() bool       { return r.hostRow }
+func (r repoRow) isHostStatus() bool { return r.hostInfo != "" }
+func (r repoRow) isGroup() bool      { return !r.hostRow && r.hostInfo == "" && r.repo == nil && r.group != "" }
 
 func (r repoRow) repoPath() string {
 	if r.repo == nil {
@@ -57,7 +72,8 @@ func (r repoRow) target() string {
 }
 
 func (r repoRow) matches(other repoRow) bool {
-	return r.group == other.group && r.repoPath() == other.repoPath() && r.target() == other.target() &&
+	return r.effectiveHostID() == other.effectiveHostID() && r.hostRow == other.hostRow && r.hostInfo == other.hostInfo &&
+		r.group == other.group && r.repoPath() == other.repoPath() && r.target() == other.target() &&
 		(r.tree == nil) == (other.tree == nil)
 }
 
@@ -124,8 +140,9 @@ type app struct {
 	watchCancel  context.CancelFunc
 	toast        toast
 	toastTimer   func(int) tea.Cmd
-	lastErr      *errorDetail
-	lastBatch    []model.BatchItemResult
+	lastErr       *errorDetail
+	lastBatch     []model.BatchItemResult
+	lastBatchHost string
 	apps         *workspace.InstalledApps
 	appsBusy     bool
 	askPassDone  chan struct{}
@@ -136,6 +153,23 @@ type app struct {
 	sshDir       string
 	lastClick    clickState
 	viewports    [viewportCount]listViewport
+
+	remoteMgr           *remoteruntime.Manager
+	hostSnapshots       []remoteruntime.HostSnapshot
+	hostEventSeq        atomic.Uint64
+	appliedHostSeq      uint64
+	hostFolded          map[string]bool
+	localOps            map[string]model.RepoOperationKind
+	sendMsg             atomic.Pointer[func(tea.Msg)]
+	peerStatus          remoteserver.PeerHostStatus
+	peerEventSeq        atomic.Uint64
+	appliedPeerSeq      uint64
+	peerClientsOverride int
+	remoteSettings      *remoteSettingsState
+	netscanFunc         func() ([]netscan.LocalInterface, error)
+	sshConsentDone      chan struct{}
+	sshConsentOnce      sync.Once
+	sshConsentQueue     []sshConsentPromptMsg
 }
 
 type request struct {
@@ -165,6 +199,7 @@ type scanMsg struct {
 
 type repoMsg struct {
 	id          int
+	hostID      string
 	path        string
 	repoPath    string
 	checkoutErr bool
@@ -172,13 +207,15 @@ type repoMsg struct {
 }
 
 type tagsMsg struct {
-	id   int
-	path string
-	tags []model.TagInfo
-	err  error
+	id     int
+	hostID string
+	path   string
+	tags   []model.TagInfo
+	err    error
 }
 
 type actionMsg struct {
+	hostID   string
 	repoPath string
 	repo     model.RepoSummary
 	lines    []string
@@ -202,6 +239,7 @@ type fetchEventMsg struct {
 	progress model.BatchProgress
 }
 type fetchDoneMsg struct {
+	hostID string
 	repos  []model.RepoSummary
 	result model.BatchResult
 	err    error
@@ -221,8 +259,9 @@ func newApp(ctx context.Context, cfg *config.Config, svc *groveapp.Services, bus
 		toastTimer:  expireToast,
 		askPassDone: make(chan struct{}),
 	}
+	m.initHosts()
 	m.resetStage()
-	if len(cfg.Roots) == 0 {
+	if len(cfg.Roots) == 0 && len(cfg.Hosts) == 0 {
 		m.dialog = &dialog{kind: "onboarding", settings: &settingsState{next: cfg.Clone()}}
 	} else {
 		m.busy = "Scanning repositories…"
@@ -235,10 +274,14 @@ func (m *app) Init() tea.Cmd {
 		return nil
 	}
 	ctx, ws := m.ctx, m.svc.Workspace
-	return func() tea.Msg {
+	scanCmd := func() tea.Msg {
 		repos, err := ws.ScanAll(ctx)
 		return scanMsg{repos, err}
 	}
+	if remoteCmd := m.startRemoteRuntime(); remoteCmd != nil {
+		return tea.Batch(scanCmd, remoteCmd)
+	}
+	return scanCmd
 }
 
 func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -262,19 +305,34 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.apps, m.appsBusy = &msg.apps, false
 	case askPassPromptMsg:
 		m.openAskPass(msg)
+	case sshConsentPromptMsg:
+		m.openSSHConsent(msg)
+	case remoteHostsChangedMsg:
+		cmd = m.applyHostsSnapshot(msg)
+	case peerServerStatusMsg:
+		m.applyPeerServerStatus(msg)
+	case persistAutoStartMsg:
+		m.persistAutoStart(msg.hostID)
+	case remoteScanMsg:
+		cmd = m.applyRemoteScan(msg)
+	case remoteNetscanMsg:
+		m.applyRemoteNetscan(msg)
+	case peerActionMsg:
+		cmd = m.applyPeerAction(msg)
 	case gitAuthMsg:
 		m.applyGitAuth(msg)
 	case authActionMsg:
 		cmd = m.applyAuthAction(msg)
 	case watcherRepoMsg:
-		cmd = m.refreshWatchedRepo(msg.path)
+		cmd = m.refreshWatchedRepoHost(msg.hostID, msg.path)
 	case watcherRefreshMsg:
 		if msg.loads == m.watchLoadsID {
-			delete(m.watchLoads, msg.path)
+			hid := hostIDOrLocal(msg.hostID)
+			delete(m.watchLoads, repoStateKey(hid, msg.path))
 			if m.busy == "" {
 				m.setNotice("", msg.err)
-				m.repoCache.InvalidateRepo(msg.path)
-				if m.replaceRepo(msg.repo, false) && msg.err == nil && msg.path == m.active.repoPath() {
+				m.repoCache.InvalidateRepo(repoStateKey(hid, msg.path))
+				if m.replaceRepoForHost(hid, msg.repo, false) && msg.err == nil && hid == m.activeHostID() && msg.path == m.active.repoPath() {
 					cmd = m.loadRepo()
 				}
 			}
@@ -282,10 +340,10 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case scanMsg:
 		m.busy = ""
 		if msg.err == nil {
-			m.repoCache.Clear()
-			m.repos = msg.repos
+			m.invalidateHostCache(groveapp.LocalHostID)
+			m.setHostRepos(groveapp.LocalHostID, msg.repos)
 			m.watchRepos()
-			clear(m.health)
+			m.clearHostHealth(groveapp.LocalHostID)
 			m.rebuildRows()
 			m.syncActive()
 			if m.active.target() == "" {
@@ -303,16 +361,21 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case repoMsg:
 		if msg.id == m.repoLoad.id {
+			hid := hostIDOrLocal(msg.hostID)
 			enteredConflict := msg.data.op.HasConflicts && !m.data.op.HasConflicts
 			prevTags := m.data.tags
 			m.data = msg.data
 			if m.tagsLoadedID == msg.id || !msg.checkoutErr {
 				m.data.tags = prevTags
 			}
+			targetKey, repoKey := repoStateKey(hid, msg.path), repoStateKey(hid, msg.repoPath)
 			if msg.data.err == nil && msg.data.changeErr == nil {
-				storeRepoSnapshot(&m.repoCache, msg.path, msg.repoPath, m.data)
+				storeRepoSnapshot(&m.repoCache, targetKey, repoKey, m.data)
 			} else if msg.checkoutErr {
-				m.repoCache.InvalidateRepo(msg.path)
+				m.repoCache.InvalidateRepo(targetKey)
+			}
+			if hid == groveapp.LocalHostID && msg.repoPath != "" {
+				m.syncLocalOperation(msg.repoPath, msg.data.op)
 			}
 			m.setNotice("", errors.Join(msg.data.err, msg.data.changeErr))
 			if enteredConflict {
@@ -343,7 +406,7 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.tagsLoadedID = msg.id
 			prevRows := m.refRows()
 			m.data.tags = msg.tags
-			m.repoCache.PutTags(msg.path, msg.tags)
+			m.repoCache.PutTags(repoStateKey(msg.hostID, msg.path), msg.tags)
 			m.syncRefIndex(prevRows)
 		}
 	case graphMsg:
@@ -394,17 +457,22 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case fetchDoneMsg:
 		m.busy, m.fetchStream = "", nil
+		hid := hostIDOrLocal(msg.hostID)
 		for _, repo := range msg.repos {
-			m.repoCache.InvalidateRepo(repo.Path)
+			m.repoCache.InvalidateRepo(repoStateKey(hid, repo.Path))
 		}
 		for _, item := range msg.result.Items {
 			if !item.Skipped && item.Error == "" && item.RepoPath != "" {
-				m.repoCache.InvalidateRepo(item.RepoPath)
-				m.suppressWatcher(item.RepoPath)
+				m.repoCache.InvalidateRepo(repoStateKey(hid, item.RepoPath))
+				if hid == groveapp.LocalHostID {
+					m.suppressWatcher(item.RepoPath)
+				}
 			}
 		}
-		m.mergeBatchRepos(msg.repos)
-		m.watchRepos()
+		m.mergeBatchReposForHost(hid, msg.repos)
+		if hid == groveapp.LocalHostID {
+			m.watchRepos()
+		}
 		m.finishBatch(msg)
 		cmd = m.loadRepo()
 	case lazygitReady:
@@ -415,18 +483,19 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmd = tea.ExecProcess(msg.cmd, func(err error) tea.Msg { return lazygitExited{msg.path, err} })
 		}
 	case lazygitExited:
-		cmd = m.mutate(msg.path, "Refreshing repository…", nil, func(context.Context) ([]string, error) { return nil, msg.err })
+		cmd = m.mutateHost(groveapp.LocalHostID, msg.path, "Refreshing repository…", nil, func(context.Context) ([]string, error) { return nil, msg.err })
 	case actionMsg:
 		m.busy = ""
+		hid := hostIDOrLocal(msg.hostID)
 		repoPath := defaultText(msg.repoPath, msg.repo.Path)
 		if repoPath != "" {
-			m.repoCache.InvalidateRepo(repoPath)
-			if msg.write {
+			m.repoCache.InvalidateRepo(repoStateKey(hid, repoPath))
+			if msg.write && hid == groveapp.LocalHostID {
 				m.suppressWatcher(repoPath)
 			}
 		}
 		m.applyAction(msg)
-		if msg.repo.Path == m.active.repoPath() && msg.repo.Path != "" {
+		if hid == m.activeHostID() && msg.repo.Path == m.active.repoPath() && msg.repo.Path != "" {
 			cmd = m.loadRepo()
 		}
 	case externalErrorMsg:
@@ -447,7 +516,10 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.dialog.loading, m.dialog.report, m.dialog.err = false, msg.report, msg.err
 			m.setNotice("", msg.err)
 			if msg.report.Status != "" {
-				m.health[msg.origin.repoPath] = msg.report.Status
+				m.health[repoStateKey(msg.origin.hostID, msg.origin.repoPath)] = msg.report.Status
+				if hostIDOrLocal(msg.origin.hostID) == groveapp.LocalHostID {
+					m.syncLocalHealth()
+				}
 			}
 		}
 	case checkoutMsg:
@@ -561,7 +633,13 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 		m.busy = "Scanning repositories…"
 		m.repoCache.Clear()
 		m.stopLoads()
-		return m.Init()
+		cmds := []tea.Cmd{m.refreshHost(groveapp.LocalHostID)}
+		for _, snap := range m.allHostSnapshots() {
+			if !snap.IsLocal && snap.Status == groveapp.HostOnline {
+				cmds = append(cmds, m.refreshHost(snap.Meta.ID))
+			}
+		}
+		return tea.Batch(cmds...)
 	case "tab", "shift+tab":
 		delta := 1
 		if k == "shift+tab" {
@@ -575,6 +653,9 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 	case "h", "l", "left", "right":
 		return m.horizontal(k)
 	case "R", "F", "p", "P", "S", "H", "L", "G", "E", "O", "C", "A":
+		if k == "R" && m.focus == paneWorkspaces && (m.current().isHost() || m.current().isHostStatus()) {
+			return m.workspaceKey(k)
+		}
 		if m.busy != "" || m.active.target() == "" {
 			return nil
 		}
@@ -659,7 +740,11 @@ func (m *app) cycleStage(delta int) {
 }
 
 func (m *app) repoKey(k string) tea.Cmd {
-	svc, path := m.svc, m.active.target()
+	svc, path := m.activeServices(), m.active.target()
+	if svc == nil {
+		m.setNotice("Host "+m.hostDisplayName(m.activeHostID())+" is offline.", nil)
+		return nil
+	}
 	switch k {
 	case "R":
 		if m.focus == paneRefs {
@@ -672,7 +757,7 @@ func (m *app) repoKey(k string) tea.Cmd {
 	case "F":
 		return m.batch([]string{m.active.repoPath()}, false)
 	case "p":
-		m.dialog = &dialog{kind: "pull"}
+		m.dialog = &dialog{kind: "pull", hostID: m.activeHostID()}
 	case "P":
 		if m.focus == paneRefs {
 			rows := m.refRows()
@@ -754,6 +839,7 @@ func (m *app) stopLoads() {
 
 func (m *app) quit() tea.Cmd {
 	m.closeAskPass()
+	m.stopAllRemote()
 	m.stopLoads()
 	m.invalidateWatchLoads()
 	if m.watchCoord != nil {
@@ -777,12 +863,14 @@ func (m *app) syncActive() {
 	if old.repo == nil {
 		return
 	}
-	for i := range m.repos {
-		r := &m.repos[i]
+	hid := old.effectiveHostID()
+	repos := m.hostReposSlice(hid)
+	for i := range repos {
+		r := &repos[i]
 		if r.Path != old.repo.Path {
 			continue
 		}
-		m.active = repoRow{group: r.Group, repo: r}
+		m.active = repoRow{hostID: hid, group: r.Group, repo: r}
 		if old.tree != nil {
 			for j := range r.Worktrees {
 				if r.Worktrees[j].Path == old.tree.Path && !r.Worktrees[j].IsPrunable {
@@ -899,22 +987,27 @@ func (m *app) loadRepo() tea.Cmd {
 	if path == "" {
 		return nil
 	}
+	hid := row.effectiveHostID()
+	svc := m.servicesForHost(hid)
+	if svc == nil {
+		m.setNotice("Host "+m.hostDisplayName(hid)+" is offline.", nil)
+		return nil
+	}
 	ctx, id := m.repoLoad.start(m.ctx)
-	svc := m.svc
 	repoPath := row.repoPath()
 	head, branchName := row.repo.HeadSHA, row.repo.Branch
 	if row.tree != nil {
 		head, branchName = row.tree.HeadSHA, row.tree.Branch
 	}
 	prevHead := m.data.head
-	if cached, ok := m.repoCache.Get(path, repoPath); ok && (cached.Head == head || m.data.head == "") {
+	if cached, ok := m.repoCache.Get(repoStateKey(hid, path), repoStateKey(hid, repoPath)); ok && (cached.Head == head || m.data.head == "") {
 		m.data = snapshotToRepoData(cached)
 	}
 	repoCmd := func() tea.Msg {
 		var d repoData
-		if err := requireCheckout(path); err != nil {
+		if err := requireCheckout(ctx, svc.Workspace, path); err != nil {
 			d.err = err
-			return repoMsg{id: id, path: path, repoPath: repoPath, checkoutErr: true, data: d}
+			return repoMsg{id: id, hostID: hid, path: path, repoPath: repoPath, checkoutErr: true, data: d}
 		}
 		snap := groveapp.LoadRepoSnapshot(ctx, groveapp.RepoLoaderServices{
 			Branch:  svc.Branch,
@@ -937,14 +1030,14 @@ func (m *app) loadRepo() tea.Cmd {
 			lfs:       snap.LFS,
 			err:       snap.Err,
 		}
-		return repoMsg{id: id, path: path, repoPath: repoPath, data: d}
+		return repoMsg{id: id, hostID: hid, path: path, repoPath: repoPath, data: d}
 	}
 	tagsCmd := func() tea.Msg {
-		if err := requireCheckout(path); err != nil {
-			return tagsMsg{id: id, path: path, err: err}
+		if err := requireCheckout(ctx, svc.Workspace, path); err != nil {
+			return tagsMsg{id: id, hostID: hid, path: path, err: err}
 		}
 		tags, err := groveapp.LoadRepoTags(ctx, svc.Branch, path)
-		return tagsMsg{id: id, path: path, tags: tags, err: err}
+		return tagsMsg{id: id, hostID: hid, path: path, tags: tags, err: err}
 	}
 	if prevHead != head && m.queries[2] == "" && m.stage.filePath == "" {
 		m.stage.selectSHA = head
@@ -953,12 +1046,22 @@ func (m *app) loadRepo() tea.Cmd {
 }
 
 func (m *app) batch(paths []string, pull bool) tea.Cmd {
+	return m.batchForHost(m.activeHostID(), paths, pull)
+}
+
+func (m *app) batchForHost(hostID string, paths []string, pull bool) tea.Cmd {
 	if len(paths) == 0 {
 		m.setNotice("No matching repositories.", nil)
 		return nil
 	}
-	ctx, svc := m.ctx, m.svc
-	stream, unsubscribe := m.bus.Subscribe(len(paths) + 1)
+	hid := hostIDOrLocal(hostID)
+	svc := m.servicesForHost(hid)
+	if svc == nil || svc.Workspace == nil {
+		m.setNotice("Host "+m.hostDisplayName(hid)+" is offline.", nil)
+		return nil
+	}
+	ctx := m.ctx
+	stream, unsubscribe := m.busForHost(hid).Subscribe(len(paths) + 1)
 	m.fetchStream = stream
 	m.busy = "Fetching repositories…"
 	run := svc.Workspace.BatchFetch
@@ -969,7 +1072,7 @@ func (m *app) batch(paths []string, pull bool) tea.Cmd {
 	return tea.Batch(listenFetch(stream), func() tea.Msg {
 		defer unsubscribe()
 		result, err := run(ctx, paths)
-		return fetchDoneMsg{svc.Workspace.GetCached(), result, err}
+		return fetchDoneMsg{hostID: hid, repos: svc.Workspace.GetCached(), result: result, err: err}
 	})
 }
 
@@ -985,10 +1088,14 @@ func listenFetch(stream <-chan model.Event) tea.Cmd {
 }
 
 func (m *app) lazygit() tea.Cmd {
-	target, repoPath, ctx := m.active.target(), m.active.repoPath(), m.ctx
+	if m.isRemoteHost(m.activeHostID()) {
+		m.setNotice("lazygit is only available for local repositories.", nil)
+		return nil
+	}
+	target, repoPath, ctx, ws := m.active.target(), m.active.repoPath(), m.ctx, m.svc.Workspace
 	m.busy = "Opening lazygit…"
 	return func() tea.Msg {
-		if err := requireCheckout(target); err != nil {
+		if err := requireCheckout(ctx, ws, target); err != nil {
 			return lazygitReady{err: err}
 		}
 		path, err := exec.LookPath("lazygit")
@@ -1009,19 +1116,43 @@ func (m *app) lazygit() tea.Cmd {
 	}
 }
 
-func requireCheckout(path string) error {
-	if _, err := os.Stat(filepath.Join(path, ".git")); err != nil {
+func requireCheckout(ctx context.Context, ws groveapp.WorkspaceService, path string) error {
+	if path == "" {
+		return fmt.Errorf("checkout %q: %w", path, os.ErrNotExist)
+	}
+	if ws == nil {
+		return fmt.Errorf("checkout %q: workspace service unavailable", path)
+	}
+	exists, err := ws.CheckPathExists(ctx, path)
+	if err != nil {
 		return fmt.Errorf("checkout %q: %w", path, err)
+	}
+	if !exists {
+		return fmt.Errorf("checkout %q: %w", path, os.ErrNotExist)
 	}
 	return nil
 }
 
 func (m *app) mutate(repoPath, label string, origin *dialog, run func(context.Context) ([]string, error)) tea.Cmd {
+	hid := m.activeHostID()
+	if origin != nil && origin.hostID != "" {
+		hid = origin.hostID
+	}
+	return m.mutateHost(hid, repoPath, label, origin, run)
+}
+
+func (m *app) mutateHost(hostID, repoPath, label string, origin *dialog, run func(context.Context) ([]string, error)) tea.Cmd {
+	hid := hostIDOrLocal(hostID)
+	svc := m.servicesForHost(hid)
+	if svc == nil || svc.Workspace == nil {
+		m.setNotice("Host "+m.hostDisplayName(hid)+" is offline.", nil)
+		return nil
+	}
 	m.busy = label
-	ctx, ws := m.ctx, m.svc.Workspace
+	ctx, ws := m.ctx, svc.Workspace
 	isWrite := run != nil
 	return func() tea.Msg {
-		result := actionMsg{repoPath: repoPath, origin: origin, write: isWrite}
+		result := actionMsg{hostID: hid, repoPath: repoPath, origin: origin, write: isWrite}
 		if run != nil {
 			result.lines, result.err = run(ctx)
 		}
@@ -1032,9 +1163,15 @@ func (m *app) mutate(repoPath, label string, origin *dialog, run func(context.Co
 }
 
 func (m *app) repoAction(label string, origin *dialog, run func(context.Context) (string, error)) tea.Cmd {
-	path := m.active.target()
-	return m.mutate(m.active.repoPath(), label, origin, func(ctx context.Context) ([]string, error) {
-		if err := requireCheckout(path); err != nil {
+	hid, path := m.activeHostID(), m.active.target()
+	svc := m.servicesForHost(hid)
+	if svc == nil || svc.Workspace == nil {
+		m.setNotice("Host "+m.hostDisplayName(hid)+" is offline.", nil)
+		return nil
+	}
+	ws := svc.Workspace
+	return m.mutateHost(hid, m.active.repoPath(), label, origin, func(ctx context.Context) ([]string, error) {
+		if err := requireCheckout(ctx, ws, path); err != nil {
 			return nil, err
 		}
 		output, err := run(ctx)
@@ -1059,7 +1196,7 @@ func (m *app) branchAction(label string, origin *dialog, run func(context.Contex
 }
 
 func (m *app) applyAction(msg actionMsg) {
-	m.replaceRepo(msg.repo, true)
+	m.replaceRepoForHost(msg.hostID, msg.repo, true)
 	if msg.origin != nil && m.dialog == msg.origin {
 		m.dialog.finish(msg)
 	}
@@ -1067,32 +1204,52 @@ func (m *app) applyAction(msg actionMsg) {
 }
 
 func (m *app) mergeBatchRepos(refreshed []model.RepoSummary) {
-	byPath := make(map[string]int, len(m.repos))
-	for i, repo := range m.repos {
+	m.mergeBatchReposForHost(groveapp.LocalHostID, refreshed)
+}
+
+func (m *app) mergeBatchReposForHost(hostID string, refreshed []model.RepoSummary) {
+	hid := hostIDOrLocal(hostID)
+	repos := m.hostReposSlice(hid)
+	byPath := make(map[string]int, len(repos))
+	for i, repo := range repos {
 		byPath[repo.Path] = i
 	}
 	for _, repo := range refreshed {
 		if i, ok := byPath[repo.Path]; ok {
-			m.repos[i] = repo
+			repos[i] = repo
 		}
-		delete(m.health, repo.Path)
+		delete(m.health, repoStateKey(hid, repo.Path))
 	}
+	if hid == groveapp.LocalHostID {
+		m.syncLocalHealth()
+	}
+	m.setHostRepos(hid, repos)
 	m.rebuildRows()
 	m.syncActive()
 }
 
 func (m *app) replaceRepo(repo model.RepoSummary, allowNew bool) bool {
+	return m.replaceRepoForHost(groveapp.LocalHostID, repo, allowNew)
+}
+
+func (m *app) replaceRepoForHost(hostID string, repo model.RepoSummary, allowNew bool) bool {
 	if repo.Path == "" {
 		return false
 	}
-	if i := slices.IndexFunc(m.repos, func(r model.RepoSummary) bool { return r.Path == repo.Path }); i >= 0 {
-		m.repos[i] = repo
+	hid := hostIDOrLocal(hostID)
+	repos := m.hostReposSlice(hid)
+	if i := slices.IndexFunc(repos, func(r model.RepoSummary) bool { return r.Path == repo.Path }); i >= 0 {
+		repos[i] = repo
 	} else if allowNew {
-		m.repos = append(m.repos, repo)
+		repos = append(repos, repo)
 	} else {
 		return false
 	}
-	delete(m.health, repo.Path)
+	m.setHostRepos(hid, repos)
+	delete(m.health, repoStateKey(hid, repo.Path))
+	if hid == groveapp.LocalHostID {
+		m.syncLocalHealth()
+	}
 	m.rebuildRows()
 	m.syncActive()
 	return true
@@ -1185,9 +1342,17 @@ func (m *app) applySearch(query string) tea.Cmd {
 
 func (m *app) groupOptions() []string {
 	groups := slices.Clone(m.groups)
-	for _, repo := range m.repos {
-		if repo.Group != "" && !slices.Contains(groups, repo.Group) {
-			groups = append(groups, repo.Group)
+	collect := func(repos []model.RepoSummary) {
+		for _, repo := range repos {
+			if repo.Group != "" && !slices.Contains(groups, repo.Group) {
+				groups = append(groups, repo.Group)
+			}
+		}
+	}
+	collect(m.repos)
+	for _, snap := range m.allHostSnapshots() {
+		if !snap.IsLocal {
+			collect(snap.Repos)
 		}
 	}
 	return groups
@@ -1196,30 +1361,84 @@ func (m *app) groupOptions() []string {
 func (m *app) rebuildRows() {
 	previous := m.current()
 	var rows []repoRow
-	var lastGroup string
-	for i := range m.repos {
-		repo := &m.repos[i]
-		if !m.matchesFilters(*repo) {
-			continue
+	if !m.hasRemoteHosts() {
+		var lastGroup string
+		for i := range m.repos {
+			repo := &m.repos[i]
+			if !m.matchesFilters(*repo) {
+				continue
+			}
+			if len(rows) == 0 || lastGroup != repo.Group {
+				lastGroup = repo.Group
+				rows = append(rows, repoRow{hostID: groveapp.LocalHostID, group: repo.Group})
+			}
+			if m.folded[repo.Group] {
+				continue
+			}
+			rows = append(rows, repoRow{hostID: groveapp.LocalHostID, group: repo.Group, repo: repo})
+			if m.expanded[repo.Path] {
+				for j := range repo.Worktrees {
+					rows = append(rows, repoRow{hostID: groveapp.LocalHostID, group: repo.Group, repo: repo, tree: &repo.Worktrees[j], last: j == len(repo.Worktrees)-1})
+				}
+			}
 		}
-		if len(rows) == 0 || lastGroup != repo.Group {
-			lastGroup = repo.Group
-			rows = append(rows, repoRow{group: repo.Group})
-		}
-		if m.folded[repo.Group] {
-			continue
-		}
-		rows = append(rows, repoRow{group: repo.Group, repo: repo})
-		if m.expanded[repo.Path] {
-			for j := range repo.Worktrees {
-				rows = append(rows, repoRow{group: repo.Group, repo: repo, tree: &repo.Worktrees[j], last: j == len(repo.Worktrees)-1})
+	} else {
+		filtered := m.group != "" || m.dirtyOnly || m.multiOnly || m.queries[0] != ""
+		for _, snap := range m.allHostSnapshots() {
+			hid := snap.Meta.ID
+			repos := m.hostReposSlice(hid)
+			var matched []int
+			onlyOther := true
+			for i := range repos {
+				if m.matchesFiltersForHost(snap.Meta, repos[i]) {
+					matched = append(matched, i)
+					if repos[i].Group != "" && repos[i].Group != "other" {
+						onlyOther = false
+					}
+				}
+			}
+			hostNameMatch := m.queries[0] != "" && (groveapp.FuzzyMatch(snap.Meta.Name, m.queries[0]) || groveapp.FuzzyMatch(hid, m.queries[0]))
+			if filtered && len(matched) == 0 && !hostNameMatch {
+				continue
+			}
+			rows = append(rows, repoRow{hostID: hid, hostRow: true})
+			if m.hostFolded[hid] {
+				continue
+			}
+			if snap.Status != groveapp.HostOnline {
+				if statusText := m.hostStatusText(snap); statusText != "" {
+					rows = append(rows, repoRow{hostID: hid, hostInfo: statusText})
+				}
+			}
+			var lastGroup string
+			firstInHost := true
+			for _, idx := range matched {
+				repo := &repos[idx]
+				if !onlyOther {
+					if firstInHost || lastGroup != repo.Group {
+						firstInHost = false
+						lastGroup = repo.Group
+						rows = append(rows, repoRow{hostID: hid, group: repo.Group})
+					}
+					if m.folded[groupFoldKey(hid, repo.Group)] {
+						continue
+					}
+				}
+				rows = append(rows, repoRow{hostID: hid, group: repo.Group, repo: repo})
+				if m.expanded[repoStateKey(hid, repo.Path)] {
+					for j := range repo.Worktrees {
+						rows = append(rows, repoRow{hostID: hid, group: repo.Group, repo: repo, tree: &repo.Worktrees[j], last: j == len(repo.Worktrees)-1})
+					}
+				}
 			}
 		}
 	}
 	m.rows, m.selected = rows, 0
 	for _, match := range []func(repoRow) bool{
 		previous.matches,
-		func(r repoRow) bool { return r.repo != nil && r.tree == nil && r.repoPath() == previous.repoPath() },
+		func(r repoRow) bool {
+			return r.repo != nil && r.tree == nil && r.effectiveHostID() == previous.effectiveHostID() && r.repoPath() == previous.repoPath()
+		},
 		func(r repoRow) bool { return r.repo != nil },
 	} {
 		if i := slices.IndexFunc(rows, match); i >= 0 {
@@ -1230,10 +1449,17 @@ func (m *app) rebuildRows() {
 }
 
 func (m *app) matchesFilters(repo model.RepoSummary) bool {
+	return m.matchesFiltersForHost(m.hostMeta(groveapp.LocalHostID), repo)
+}
+
+func (m *app) matchesFiltersForHost(meta groveapp.HostMeta, repo model.RepoSummary) bool {
 	if !inGroup(m.group, repo.Group) || m.dirtyOnly && !isDirty(repo) || m.multiOnly && repo.WorktreeCount < 2 {
 		return false
 	}
 	fields := []string{repo.Group, repo.Name, repo.Branch}
+	if meta.ID != "" && meta.ID != groveapp.LocalHostID {
+		fields = append(fields, meta.Name, meta.ID)
+	}
 	for _, tree := range repo.Worktrees {
 		fields = append(fields, tree.Branch, tree.Path)
 	}
@@ -1271,24 +1497,46 @@ func (m *app) workspaceKey(k string) tea.Cmd {
 		return nil
 	}
 	row := m.current()
+	hid := row.effectiveHostID()
 	switch k {
 	case " ":
 		if len(m.rows) == 0 {
 			return nil
 		}
-		if row.repo == nil {
-			m.folded[row.group] = !m.folded[row.group]
-		} else {
-			m.expanded[row.repoPath()] = !m.expanded[row.repoPath()]
+		switch {
+		case row.isHost():
+			m.hostFolded[hid] = !m.hostFolded[hid]
+		case row.isHostStatus():
+			return nil
+		case row.repo == nil:
+			m.folded[groupFoldKey(hid, row.group)] = !m.folded[groupFoldKey(hid, row.group)]
+		default:
+			key := repoStateKey(hid, row.repoPath())
+			m.expanded[key] = !m.expanded[key]
 		}
 		m.rebuildRows()
 	case "enter":
-		if row.repo == nil && row.group != "" {
-			m.folded[row.group] = !m.folded[row.group]
+		switch {
+		case row.isHost():
+			m.hostFolded[hid] = !m.hostFolded[hid]
+			m.rebuildRows()
+			return nil
+		case row.isHostStatus():
+			return m.reconnectHost(hid)
+		case row.repo == nil && row.group != "":
+			m.folded[groupFoldKey(hid, row.group)] = !m.folded[groupFoldKey(hid, row.group)]
 			m.rebuildRows()
 			return nil
 		}
 		return m.activate(row, true)
+	case "r":
+		if row.isHost() || row.isHostStatus() {
+			return m.refreshHost(hid)
+		}
+	case "R":
+		if row.isHost() || row.isHostStatus() {
+			return m.reconnectHost(hid)
+		}
 	case "g", "0":
 		oldGroup := m.group
 		m.group = ""
@@ -1301,8 +1549,13 @@ func (m *app) workspaceKey(k string) tea.Cmd {
 		}
 		m.rebuildRows()
 	case "f":
-		if m.busy == "" && m.active.target() != "" {
-			return m.batch([]string{m.active.repoPath()}, false)
+		if m.busy == "" {
+			if row.isHost() {
+				return m.fetchHost(hid)
+			}
+			if m.active.target() != "" {
+				return m.batch([]string{m.active.repoPath()}, false)
+			}
 		}
 	case "d":
 		m.dirtyOnly = !m.dirtyOnly
@@ -1315,13 +1568,18 @@ func (m *app) workspaceKey(k string) tea.Cmd {
 			return m.openWorktrees(row)
 		}
 	case "B":
+		batchHost := hid
+		if len(m.rows) == 0 {
+			batchHost = m.activeHostID()
+		}
+		meta := m.hostMeta(batchHost)
 		var paths []string
-		for _, repo := range m.repos {
-			if m.matchesFilters(repo) {
+		for _, repo := range m.hostReposSlice(batchHost) {
+			if m.matchesFiltersForHost(meta, repo) {
 				paths = append(paths, repo.Path)
 			}
 		}
-		m.dialog = &dialog{kind: "batch", paths: paths}
+		m.dialog = &dialog{kind: "batch", hostID: batchHost, paths: paths}
 	}
 	return nil
 }

@@ -188,13 +188,13 @@ func TestSettingsGitAuthTabEditAndSave(t *testing.T) {
 	m.sshDir = t.TempDir()
 	m.width, m.height = 110, 36
 
-	if settingsGitAuth != 5 || len(settingsTabs) != 6 {
-		t.Fatalf("unexpected settings tab layout: gitAuth=%d len=%d", settingsGitAuth, len(settingsTabs))
+	if settingsGitAuth != 5 || settingsRemote != 6 || len(settingsTabs) != 7 {
+		t.Fatalf("unexpected settings tab layout: gitAuth=%d remote=%d len=%d", settingsGitAuth, settingsRemote, len(settingsTabs))
 	}
 
-	// Open settings and wrap backwards via '[' to Git & Auth tab.
+	// Open settings and wrap backwards via '[' twice to reach Git & Auth tab (past Remote).
 	drain(t, m, m.openSettings(settingsAppearance))
-	keys(t, m, "[")
+	keys(t, m, "[", "[")
 	if m.dialog == nil || m.dialog.kind != "settings" || m.dialog.settings.tab != settingsGitAuth {
 		t.Fatalf("failed to navigate to Git & Auth tab: %+v", m.dialog)
 	}

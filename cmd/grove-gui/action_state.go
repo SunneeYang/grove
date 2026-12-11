@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -13,6 +12,7 @@ import (
 	"grove/cmd/grove-gui/theme"
 	"grove/cmd/grove-gui/views"
 	"grove/internal/app"
+	"grove/internal/app/remotepath"
 	"grove/internal/core/branch"
 	"grove/internal/core/gitflow"
 	"grove/internal/core/model"
@@ -62,21 +62,30 @@ func (c *Controller) setCommitFileFilter(path string) {
 }
 
 func (c *Controller) openFile(path string, reveal bool) {
-	if !filepath.IsLocal(path) || path == "." {
+	if !isValidRelativeGitPath(path) {
 		return
 	}
-	c.openTarget(func(ctx context.Context, root string) error {
-		file := filepath.Join(root, path)
+	c.openTargetWithHost(func(ctx context.Context, hostID, root string, svcs *app.Services) error {
+		c.mu.Lock()
+		pathSep := c.hostPathSepLocked(hostID)
+		c.mu.Unlock()
+		file := remotepath.Join(pathSep, root, path)
+		if hostID != app.LocalHostID {
+			if reveal {
+				return errors.New("Reveal in file manager is only available for local repositories.")
+			}
+			return c.openRemoteExternal(ctx, hostID, file, workspace.ToolEditor, "")
+		}
 		if reveal {
 			return workspace.RevealInFileManager(ctx, file)
 		}
-		return c.services.Load().External.OpenExternal(ctx, file, workspace.ToolEditor)
+		return svcs.External.OpenExternal(ctx, file, workspace.ToolEditor)
 	})
 }
 
 func (c *Controller) copyCommitMessage(hash string, copyText func(string)) {
-	c.openTarget(func(ctx context.Context, target string) error {
-		commit, err := c.services.Load().History.GetCommitDetail(ctx, target, hash)
+	c.openTargetWithHost(func(ctx context.Context, _ string, target string, svcs *app.Services) error {
+		commit, err := svcs.History.GetCommitDetail(ctx, target, hash)
 		if err != nil {
 			return err
 		}
@@ -148,13 +157,17 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 			message = "Saving stash…"
 		}
 		target := c.vm.SelectedWorktreePath
+		hostID := c.selectedHostIDLocked()
+		services := c.servicesForHost(hostID)
+		if services == nil {
+			return false
+		}
 		branches := slices.Clone(c.vm.Branches)
 		defaultRemote := c.vm.DefaultRemote
 		var deleteResult app.DeleteBranchResult
 		var tagPushError error
 		var flowConflict bool
 		c.writeLocked(target, message, func(ctx context.Context) error {
-			services := c.services.Load()
 			state, err := services.Branch.InProgressOperation(ctx, target)
 			if err != nil {
 				return err
@@ -175,7 +188,7 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 					operation = model.RepoOperationState{Kind: model.OpMerge, InProgress: true, HasConflicts: true, ConflictFiles: result.ConflictFiles}
 				}
 				c.update(func() bool {
-					if c.vm.SelectedWorktreePath != target {
+					if c.selectedHostIDLocked() != hostID || c.vm.SelectedWorktreePath != target {
 						return false
 					}
 					c.branchStateRequest.stop()
@@ -184,7 +197,7 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 					c.updateStagedChangeCountLocked()
 					c.vm.RefsRevision++
 					c.vm.ChangesRevision++
-					c.setRepoOperationLocked(target, operation.Kind)
+					c.setHostRepoOperationLocked(hostID, target, operation.Kind)
 					if active := c.vm.ActionDialog; active != nil && active.ID == id {
 						c.vm.ActionDialog = nil
 					}
@@ -193,7 +206,7 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 				})
 				return nil
 			}
-			if err := c.executeAction(ctx, target, *d, input, name, branches, defaultRemote, &deleteResult); err != nil {
+			if err := c.executeAction(ctx, services, target, *d, input, name, branches, defaultRemote, &deleteResult); err != nil {
 				return err
 			}
 			if d.Kind == views.ActionCreateTag && input.Option {
@@ -262,8 +275,7 @@ func actionSuccess(kind views.ActionKind) string {
 	return "Git action complete."
 }
 
-func (c *Controller) executeAction(ctx context.Context, repo string, d views.ActionDialog, in views.ActionInput, name string, branches []model.BranchInfo, defaultRemote string, deleteResult *app.DeleteBranchResult) error {
-	services := c.services.Load()
+func (c *Controller) executeAction(ctx context.Context, services *app.Services, repo string, d views.ActionDialog, in views.ActionInput, name string, branches []model.BranchInfo, defaultRemote string, deleteResult *app.DeleteBranchResult) error {
 	switch d.Kind {
 	case views.ActionNewBranch:
 		_, err := services.Branch.CreateBranch(ctx, repo, name, d.Base, in.Option)
@@ -314,7 +326,7 @@ func (c *Controller) executeAction(ctx context.Context, repo string, d views.Act
 		_, err := services.Stash.Save(ctx, repo, opts)
 		return err
 	case views.ActionDropStash:
-		ref, err := c.resolveStash(ctx, repo, d.Stash)
+		ref, err := c.resolveStash(ctx, services.Stash, repo, d.Stash)
 		if err != nil {
 			return err
 		}
@@ -325,20 +337,20 @@ func (c *Controller) executeAction(ctx context.Context, repo string, d views.Act
 }
 
 func (c *Controller) pushBranch(name string) {
-	c.runBranch("", "Pushing branch…", "Pushed branch.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
-		return c.branchService().PushBranch(ctx, target, name)
+	c.runBranch("", "Pushing branch…", "Pushed branch.", false, func(ctx context.Context, svc app.BranchService, target string) (model.BranchOpResult, error) {
+		return svc.PushBranch(ctx, target, name)
 	})
 }
 
 func (c *Controller) cherryPick(hash string) {
-	c.runBranch("", "Cherry-picking commit…", "Cherry-picked commit.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
-		return c.branchService().CherryPick(ctx, target, hash)
+	c.runBranch("", "Cherry-picking commit…", "Cherry-picked commit.", false, func(ctx context.Context, svc app.BranchService, target string) (model.BranchOpResult, error) {
+		return svc.CherryPick(ctx, target, hash)
 	})
 }
 
 func (c *Controller) revert(hash string) {
-	c.runBranch("", "Reverting commit…", "Reverted commit.", false, func(ctx context.Context, target string) (model.BranchOpResult, error) {
-		return c.branchService().Revert(ctx, target, hash)
+	c.runBranch("", "Reverting commit…", "Reverted commit.", false, func(ctx context.Context, svc app.BranchService, target string) (model.BranchOpResult, error) {
+		return svc.Revert(ctx, target, hash)
 	})
 }
 
@@ -395,13 +407,19 @@ func (c *Controller) closeMatchingStashLocked(item model.StashItem) {
 
 func (c *Controller) loadStashFilesLocked() {
 	item, target := *c.vm.SelectedStash, c.vm.SelectedWorktreePath
+	svcs := c.activeServicesLocked()
+	if svcs == nil || svcs.Stash == nil {
+		c.vm.StashFilesLoading = false
+		return
+	}
+	stashSvc := svcs.Stash
 	c.vm.StashFilesLoading = true
 	loadLocked(c, &c.stashFilesRequest, func(ctx context.Context) ([]model.FileChange, error) {
-		ref, err := c.resolveStash(ctx, target, item)
+		ref, err := c.resolveStash(ctx, stashSvc, target, item)
 		if err != nil {
 			return nil, err
 		}
-		return c.services.Load().Stash.GetFiles(ctx, target, ref)
+		return stashSvc.GetFiles(ctx, target, ref)
 	}, func(files []model.FileChange, err error) {
 		c.vm.StashFiles, c.vm.StashFilesLoading = files, false
 		c.reloadDiffLocked(files)
@@ -425,8 +443,8 @@ func matchingStash(items []model.StashItem, wanted model.StashItem) (model.Stash
 }
 
 // Stash indexes move when another stash is saved or removed.
-func (c *Controller) resolveStash(ctx context.Context, target string, wanted model.StashItem) (string, error) {
-	items, err := c.services.Load().Stash.List(ctx, target)
+func (c *Controller) resolveStash(ctx context.Context, stashSvc app.StashService, target string, wanted model.StashItem) (string, error) {
+	items, err := stashSvc.List(ctx, target)
 	if err != nil {
 		return "", err
 	}
@@ -441,20 +459,24 @@ func (c *Controller) runStash(item model.StashItem, pop bool) {
 		if !c.canWriteLocked() || c.vm.OperationState.InProgress {
 			return false
 		}
+		svcs := c.activeServicesLocked()
+		if svcs == nil || svcs.Stash == nil || svcs.Branch == nil {
+			return false
+		}
 		target := c.vm.SelectedWorktreePath
-		message, success, run := "Applying stash…", "Applied stash.", c.services.Load().Stash.Apply
+		message, success, run := "Applying stash…", "Applied stash.", svcs.Stash.Apply
 		if pop {
-			message, success, run = "Popping stash…", "Popped stash.", c.services.Load().Stash.Pop
+			message, success, run = "Popping stash…", "Popped stash.", svcs.Stash.Pop
 		}
 		c.writeLocked(target, message, func(ctx context.Context) error {
-			state, err := c.branchService().InProgressOperation(ctx, target)
+			state, err := svcs.Branch.InProgressOperation(ctx, target)
 			if err != nil {
 				return err
 			}
 			if state.InProgress {
 				return errors.New("Continue or abort the current operation first.")
 			}
-			ref, err := c.resolveStash(ctx, target, item)
+			ref, err := c.resolveStash(ctx, svcs.Stash, target, item)
 			if err != nil {
 				return err
 			}

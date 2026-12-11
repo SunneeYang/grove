@@ -1,0 +1,747 @@
+package runtime_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	goruntime "runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"grove/internal/app"
+	"grove/internal/config"
+	"grove/internal/core/diff"
+	"grove/internal/core/eventbus"
+	"grove/internal/core/model"
+	"grove/internal/remote/rpc"
+	"grove/internal/remote/runtime"
+	"grove/internal/remote/server"
+	"grove/internal/remote/ssh"
+)
+
+func writeTestFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func initGitRepo(t *testing.T, repoDir string) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+	t.Setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+
+	for _, d := range []string{".git/objects", ".git/refs/heads"} {
+		if err := os.MkdirAll(filepath.Join(repoDir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTestFile(t, repoDir, ".git/HEAD", "ref: refs/heads/main\n")
+	writeTestFile(t, repoDir, ".git/config", "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[user]\n\tname = Grove Test\n\temail = test@example.invalid\n")
+	writeTestFile(t, repoDir, "README.md", "hello grove\n")
+
+	cfg := config.Default()
+	cfg.Roots = []string{filepath.Dir(repoDir)}
+	svc := app.NewServices(cfg, eventbus.New())
+	defer svc.Close()
+
+	if err := svc.Diff.StageFiles(t.Context(), repoDir, []string{"README.md"}); err != nil {
+		t.Fatalf("StageFiles: %v", err)
+	}
+	if _, err := svc.Diff.Commit(t.Context(), repoDir, diff.CommitOptions{Message: "Initial commit"}); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if _, err := svc.Branch.CreateBranch(t.Context(), repoDir, "feature/runtime", "", false); err != nil {
+		t.Fatalf("CreateBranch: %v", err)
+	}
+}
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+}
+
+func TestPeerEndToEndPairingDiscoveryAndRevocation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// Create a real temp Git repository on Manager A.
+	rootA, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoA := filepath.Join(rootA, "work", "alpha-repo")
+	initGitRepo(t, repoA)
+	writeTestFile(t, repoA, "README.md", "hello grove\nmodified line\n")
+
+	cfgA := config.Default()
+	cfgA.Roots = []string{rootA}
+	busA := eventbus.New()
+	svcsA := app.NewServices(cfgA, busA)
+	defer svcsA.Close()
+
+	var peerEventsA atomic.Int32
+	mgrA := runtime.NewManager(runtime.Options{
+		Config:                 cfgA,
+		LocalServices:          svcsA,
+		LocalBus:               busA,
+		AuthStoreDir:           filepath.Join(t.TempDir(), "auth-a"),
+		PeerStatusPollInterval: 50 * time.Millisecond,
+		Callbacks: runtime.Callbacks{
+			OnPeerServerChanged: func(_ server.PeerHostStatus) {
+				peerEventsA.Add(1)
+			},
+		},
+	})
+	defer mgrA.Close()
+	mgrA.Start(ctx)
+
+	// Start PeerHost on 127.0.0.1:0.
+	stA, err := mgrA.SetPeerServerEnabled(true, 0, []string{"127.0.0.1:0"})
+	if err != nil {
+		t.Fatalf("SetPeerServerEnabled(true): %v", err)
+	}
+	if !stA.Running || len(stA.BindStatuses) != 1 || !stA.BindStatuses[0].Active {
+		t.Fatalf("unexpected PeerHost status: %+v", stA)
+	}
+
+	// Generate pairing invite and validate via re-exported helper.
+	pw, err := mgrA.GeneratePairingInvite("", 30*time.Second)
+	if err != nil {
+		t.Fatalf("GeneratePairingInvite: %v", err)
+	}
+	if !pw.Active || pw.InviteURI == "" {
+		t.Fatalf("expected active pairing window, got %+v", pw)
+	}
+	parsed, err := runtime.ParseInvite(pw.InviteURI)
+	if err != nil {
+		t.Fatalf("ParseInvite: %v", err)
+	}
+	if parsed.Address != stA.BindStatuses[0].Address {
+		t.Fatalf("parsed.Address = %q, want %q", parsed.Address, stA.BindStatuses[0].Address)
+	}
+
+	// Manager B pairs with Manager A, syncs config, connects over mTLS 1.3.
+	cfgB := config.Default()
+	cfgB.Roots = []string{t.TempDir()}
+	busB := eventbus.New()
+	svcsB := app.NewServices(cfgB, busB)
+	defer svcsB.Close()
+
+	var hostUpdatesB atomic.Int32
+	mgrB := runtime.NewManager(runtime.Options{
+		Config:        cfgB,
+		LocalServices: svcsB,
+		LocalBus:      busB,
+		AuthStoreDir:  filepath.Join(t.TempDir(), "auth-b"),
+		Callbacks: runtime.Callbacks{
+			OnHostsChanged: func(_ []runtime.HostSnapshot) {
+				hostUpdatesB.Add(1)
+			},
+		},
+	})
+	defer mgrB.Close()
+	mgrB.Start(ctx)
+
+	pairedHost, err := mgrB.PairPeer(ctx, pw.InviteURI, "Workstation A", nil)
+	if err != nil {
+		t.Fatalf("PairPeer: %v", err)
+	}
+	if pairedHost.ID != "workstation-a" || pairedHost.Kind != config.HostKindPeer || !pairedHost.Enabled {
+		t.Fatalf("unexpected pairedHost: %+v", pairedHost)
+	}
+	if pairedHost.CertFingerprint != parsed.Fingerprint {
+		t.Fatalf("CertFingerprint = %q, want %q", pairedHost.CertFingerprint, parsed.Fingerprint)
+	}
+	if strings.Contains(pairedHost.Address, "s=") || strings.Contains(pairedHost.CertFingerprint, "s=") {
+		t.Fatalf("secret leaked into HostConfig: %+v", pairedHost)
+	}
+
+	// SyncConfig starts connection to Workstation A.
+	nextCfgB := cfgB.Clone()
+	nextCfgB.Hosts = []config.HostConfig{pairedHost}
+	mgrB.SyncConfig(&nextCfgB)
+
+	waitUntil(t, 5*time.Second, "Manager B online with discovered repo", func() bool {
+		snap, ok := mgrB.Snapshot(pairedHost.ID)
+		return ok && snap.Status == app.HostOnline && len(snap.Repos) == 1 && snap.Repos[0].Path == repoA
+	})
+	if hostUpdatesB.Load() == 0 {
+		t.Fatal("expected OnHostsChanged callback on Manager B")
+	}
+
+	// Verify ServicesForHost reads branches and diff from Manager A's repo.
+	remoteSvcs := mgrB.ServicesForHost(pairedHost.ID)
+	if remoteSvcs == nil {
+		t.Fatal("ServicesForHost returned nil for online host")
+	}
+	branches, err := remoteSvcs.Branch.ListBranches(ctx, repoA)
+	if err != nil {
+		t.Fatalf("remote ListBranches: %v", err)
+	}
+	if !slices.ContainsFunc(branches, func(b model.BranchInfo) bool { return b.Name == "feature/runtime" }) {
+		t.Fatalf("expected branch feature/runtime in %+v", branches)
+	}
+	changes, err := remoteSvcs.Diff.ListChanges(ctx, repoA)
+	if err != nil {
+		t.Fatalf("remote ListChanges: %v", err)
+	}
+	if !slices.ContainsFunc(changes, func(c model.FileChange) bool { return c.Path == "README.md" }) {
+		t.Fatalf("expected README.md change in %+v", changes)
+	}
+	fileDiff, err := remoteSvcs.Diff.GetFileDiff(ctx, repoA, "README.md", diff.DiffOptions{})
+	if err != nil || len(fileDiff.Hunks) == 0 {
+		t.Fatalf("remote GetFileDiff: hunks=%d err=%v", len(fileDiff.Hunks), err)
+	}
+
+	// Verify RefreshHost and ConnectOneShot work against the Peer host.
+	refreshed, err := mgrB.RefreshHost(ctx, pairedHost.ID)
+	if err != nil || len(refreshed) != 1 {
+		t.Fatalf("RefreshHost: len=%d err=%v", len(refreshed), err)
+	}
+	oneShotSvcs, oneShotMeta, oneShotClose, err := mgrB.ConnectOneShot(ctx, pairedHost)
+	if err != nil {
+		t.Fatalf("ConnectOneShot(peer): %v", err)
+	}
+	if oneShotMeta.ID != pairedHost.ID || oneShotMeta.Kind != app.HostKindPeer {
+		t.Fatalf("unexpected oneShotMeta: %+v", oneShotMeta)
+	}
+	if oneShotRepos, err := oneShotSvcs.Workspace.Discover(ctx); err != nil || len(oneShotRepos) != 1 {
+		oneShotClose()
+		t.Fatalf("oneShot Discover: %+v err=%v", oneShotRepos, err)
+	}
+	oneShotClose()
+
+	// Verify Manager A sees the paired trusted client, then revokes it.
+	waitUntil(t, 3*time.Second, "Manager A records trusted client", func() bool {
+		return len(mgrA.PeerServerStatus().TrustedClients) == 1
+	})
+	clientFP := mgrA.PeerServerStatus().TrustedClients[0].Fingerprint
+	revokedStatus, err := mgrA.RevokePairedClient(clientFP)
+	if err != nil {
+		t.Fatalf("RevokePairedClient: %v", err)
+	}
+	if len(revokedStatus.TrustedClients) != 0 {
+		t.Fatalf("expected 0 trusted clients after revoke, got %+v", revokedStatus.TrustedClients)
+	}
+
+	// Manager B must disconnect cleanly and clear live services.
+	waitUntil(t, 5*time.Second, "Manager B disconnects after revocation", func() bool {
+		snap, ok := mgrB.Snapshot(pairedHost.ID)
+		return ok && snap.Status != app.HostOnline && mgrB.ServicesForHost(pairedHost.ID) == nil
+	})
+
+	// CancelPairingInvite & stop PeerHost cleanly.
+	_, _ = mgrA.GeneratePairingInvite("", 30*time.Second)
+	cancelled := mgrA.CancelPairingInvite()
+	if cancelled.Pairing.Active {
+		t.Fatal("expected pairing window inactive after CancelPairingInvite")
+	}
+	stopped, err := mgrA.SetPeerServerEnabled(false, 0, nil)
+	if err != nil || stopped.Running {
+		t.Fatalf("SetPeerServerEnabled(false): running=%v err=%v", stopped.Running, err)
+	}
+	if peerEventsA.Load() < 2 {
+		t.Fatalf("expected multiple OnPeerServerChanged callbacks, got %d", peerEventsA.Load())
+	}
+}
+
+func TestMultiHostIsolationAndSyncConfigLifecycle(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// Spin up a PeerHost serving a real repo so we can test identical path isolation
+	// between Local host and Remote host as well as full SyncConfig add/disable/remove lifecycle.
+	rootA, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedPath := filepath.Join(rootA, "work", "same-path-repo")
+	initGitRepo(t, sharedPath)
+
+	cfgA := config.Default()
+	cfgA.Roots = []string{rootA}
+	svcsA := app.NewServices(cfgA, eventbus.New())
+	defer svcsA.Close()
+
+	mgrA := runtime.NewManager(runtime.Options{
+		Config:        cfgA,
+		LocalServices: svcsA,
+		AuthStoreDir:  filepath.Join(t.TempDir(), "auth-srv"),
+	})
+	defer mgrA.Close()
+	mgrA.Start(ctx)
+
+	if _, err := mgrA.SetPeerServerEnabled(true, 0, []string{"127.0.0.1:0"}); err != nil {
+		t.Fatalf("start PeerHost A: %v", err)
+	}
+	pw, err := mgrA.GeneratePairingInvite("", 30*time.Second)
+	if err != nil {
+		t.Fatalf("GeneratePairingInvite: %v", err)
+	}
+
+	cfgB := config.Default()
+	cfgB.Roots = []string{t.TempDir()}
+	svcsB := app.NewServices(cfgB, eventbus.New())
+	defer svcsB.Close()
+
+	mgrB := runtime.NewManager(runtime.Options{
+		Config:        cfgB,
+		LocalServices: svcsB,
+		AuthStoreDir:  filepath.Join(t.TempDir(), "auth-cli"),
+	})
+	defer mgrB.Close()
+	mgrB.Start(ctx)
+
+	// Populate local host with a repo that has the EXACT same path as remote host's repo.
+	mgrB.SetLocalRepos([]model.RepoSummary{{Path: sharedPath, Name: "local-copy", Branch: "local-branch"}})
+	mgrB.SetLocalHealth(map[string]model.HealthStatus{sharedPath: model.HealthWarn})
+	mgrB.SetLocalOperations(map[string]model.RepoOperationKind{sharedPath: model.OpRebase})
+
+	hc, err := mgrB.PairPeer(ctx, pw.InviteURI, "Peer Alpha", nil)
+	if err != nil {
+		t.Fatalf("PairPeer: %v", err)
+	}
+
+	// 1. Add host via SyncConfig.
+	cfg1 := cfgB.Clone()
+	cfg1.Hosts = []config.HostConfig{hc}
+	mgrB.SyncConfig(&cfg1)
+
+	if !mgrB.HasRemoteHosts() || !mgrB.IsRemoteHost(hc.ID) || mgrB.IsRemoteHost("") || mgrB.IsRemoteHost(app.LocalHostID) {
+		t.Fatal("unexpected HasRemoteHosts/IsRemoteHost state")
+	}
+
+	waitUntil(t, 5*time.Second, "Peer Alpha online with repo", func() bool {
+		snap, ok := mgrB.Snapshot(hc.ID)
+		return ok && snap.Status == app.HostOnline && len(snap.Repos) == 1
+	})
+
+	// Verify Local is first, followed by configured host order, and identical paths are isolated.
+	snaps := mgrB.Snapshots()
+	if len(snaps) != 2 || !snaps[0].IsLocal || snaps[0].Meta.ID != app.LocalHostID || snaps[1].Meta.ID != hc.ID {
+		t.Fatalf("unexpected Snapshots order: %+v", snaps)
+	}
+	if snaps[0].Repos[0].Branch != "local-branch" || snaps[1].Repos[0].Branch != "main" {
+		t.Fatalf("identical path state leaked across hosts: local=%+v remote=%+v", snaps[0].Repos, snaps[1].Repos)
+	}
+	if snaps[0].HealthStatus[sharedPath] != model.HealthWarn || snaps[1].HealthStatus[sharedPath] == model.HealthWarn {
+		t.Fatalf("health status leaked across hosts: local=%v remote=%v", snaps[0].HealthStatus, snaps[1].HealthStatus)
+	}
+	if snaps[0].RepoOperations[sharedPath] != model.OpRebase || snaps[1].RepoOperations[sharedPath] == model.OpRebase {
+		t.Fatalf("operations leaked across hosts: local=%v remote=%v", snaps[0].RepoOperations, snaps[1].RepoOperations)
+	}
+
+	// Verify immutability of HostSnapshot copies.
+	snaps[0].Repos[0].Branch = "mutated"
+	snaps[0].HealthStatus[sharedPath] = model.HealthError
+	localSnap, _ := mgrB.Snapshot(app.LocalHostID)
+	if localSnap.Repos[0].Branch != "local-branch" || localSnap.HealthStatus[sharedPath] != model.HealthWarn {
+		t.Fatal("HostSnapshot mutation leaked into Manager internal state")
+	}
+
+	// 2. Disable host via SyncConfig -> disconnects and clears repos.
+	cfg2 := cfg1.Clone()
+	cfg2.Hosts[0].Enabled = false
+	mgrB.SyncConfig(&cfg2)
+
+	disabledSnap, ok := mgrB.Snapshot(hc.ID)
+	if !ok || disabledSnap.Status != app.HostOffline || mgrB.ServicesForHost(hc.ID) != nil || len(disabledSnap.Repos) != 0 {
+		t.Fatalf("expected offline cleared host after disable, got %+v", disabledSnap)
+	}
+
+	// 3. Re-enable host via SyncConfig -> reconnects.
+	cfg3 := cfg2.Clone()
+	cfg3.Hosts[0].Enabled = true
+	mgrB.SyncConfig(&cfg3)
+
+	waitUntil(t, 5*time.Second, "Peer Alpha reconnected", func() bool {
+		snap, ok := mgrB.Snapshot(hc.ID)
+		return ok && snap.Status == app.HostOnline && len(snap.Repos) == 1
+	})
+
+	// 4. Remove host via SyncConfig -> unregistered completely.
+	cfg4 := cfg3.Clone()
+	cfg4.Hosts = nil
+	mgrB.SyncConfig(&cfg4)
+
+	if mgrB.HasRemoteHosts() {
+		t.Fatal("expected HasRemoteHosts=false after removing all remote hosts")
+	}
+	if _, ok := mgrB.Snapshot(hc.ID); ok {
+		t.Fatal("removed host still returned by Snapshot")
+	}
+	if len(mgrB.Snapshots()) != 1 || !mgrB.Snapshots()[0].IsLocal {
+		t.Fatalf("expected only Local snapshot remaining, got %+v", mgrB.Snapshots())
+	}
+}
+
+type fakeSSHRunner struct {
+	mu             sync.Mutex
+	remoteVersion  string
+	remoteProtocol int
+	handler        *server.Handler
+	runCommands    []string
+	startCommands  []string
+	wg             sync.WaitGroup
+}
+
+func (f *fakeSSHRunner) Run(_ context.Context, _ string, args []string, _ io.Reader) (ssh.CommandResult, error) {
+	cmd := ""
+	if len(args) > 0 {
+		cmd = args[len(args)-1]
+	}
+	f.mu.Lock()
+	f.runCommands = append(f.runCommands, cmd)
+	ver := f.remoteVersion
+	proto := f.remoteProtocol
+	f.mu.Unlock()
+
+	switch {
+	case strings.Contains(cmd, "uname -sm"):
+		return ssh.CommandResult{Stdout: []byte("Linux x86_64\n")}, nil
+	case strings.Contains(cmd, "command -v grove") || strings.Contains(cmd, "grove.sock"):
+		return ssh.CommandResult{Stdout: []byte("BIN:/usr/local/bin/grove\n")}, nil
+	case strings.Contains(cmd, "--protocol-info"):
+		payload, _ := json.Marshal(rpc.ProtocolInfo{
+			Version:         ver,
+			ProtocolVersion: proto,
+		})
+		return ssh.CommandResult{Stdout: payload}, nil
+	default:
+		return ssh.CommandResult{}, nil
+	}
+}
+
+func (f *fakeSSHRunner) Start(ctx context.Context, _ string, args []string) (*ssh.SessionPipe, error) {
+	cmd := ""
+	if len(args) > 0 {
+		cmd = args[len(args)-1]
+	}
+	f.mu.Lock()
+	f.startCommands = append(f.startCommands, cmd)
+	h := f.handler
+	f.mu.Unlock()
+
+	cClient, cServer := net.Pipe()
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	f.wg.Add(1)
+	go func() {
+		defer f.wg.Done()
+		_ = h.ServeConn(serveCtx, cServer)
+	}()
+	stop := func() error {
+		cancelServe()
+		_ = cServer.Close()
+		return nil
+	}
+	return ssh.NewSessionPipe(cClient, cClient, strings.NewReader(""), stop, stop), nil
+}
+
+func (f *fakeSSHRunner) wait() {
+	f.wg.Wait()
+}
+
+type mockSSHPrompter struct {
+	mu              sync.Mutex
+	startCalls      int
+	upgradeCalls    int
+	uploadCalls     int
+	startDecision   ssh.StartConsentDecision
+	upgradeDecision ssh.UpgradeDecision
+	uploadAllowed   bool
+}
+
+func (p *mockSSHPrompter) ConfirmUpload(_ context.Context, _ ssh.UploadConsentRequest) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.uploadCalls++
+	return p.uploadAllowed, nil
+}
+
+func (p *mockSSHPrompter) ConfirmStart(_ context.Context, _ ssh.StartConsentRequest) (ssh.StartConsentDecision, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.startCalls++
+	return p.startDecision, nil
+}
+
+func (p *mockSSHPrompter) ConfirmUpgrade(_ context.Context, _ ssh.UpgradeConsentRequest) (ssh.UpgradeDecision, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.upgradeCalls++
+	return p.upgradeDecision, nil
+}
+
+func TestSSHFlowProbeConsentPersistUpgradeAndOneShot(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	remoteRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteRepo := filepath.Join(remoteRoot, "srv", "linux-repo")
+	initGitRepo(t, remoteRepo)
+
+	remoteCfg := config.Default()
+	remoteCfg.Roots = []string{remoteRoot}
+	h, err := server.NewHandler(server.Config{
+		AppConfig:   remoteCfg,
+		LockedRoots: false,
+		ServerName:  "linux-build-01",
+		Version:     "0.5.0",
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	defer h.Close()
+
+	runner := &fakeSSHRunner{
+		remoteVersion:  "0.5.0",
+		remoteProtocol: rpc.ProtocolVersion,
+		handler:        h,
+	}
+	defer runner.wait()
+
+	sshHost := config.HostConfig{
+		ID:             "linux-build-01",
+		Name:           "Linux Build 01",
+		Kind:           config.HostKindSSH,
+		Enabled:        true,
+		SSHTarget:      "dev@linux-build-01",
+		Roots:          []string{remoteRoot},
+		AllowAutoStart: false,
+	}
+
+	// 1. ConnectOneShot MUST fail closed when SSHConsent is nil and AllowAutoStart is false.
+	nonInteractiveMgr := runtime.NewManager(runtime.Options{
+		Config:        config.Default(),
+		ClientVersion: "0.5.0",
+		BootstrapperFactory: func() *ssh.Bootstrapper {
+			return &ssh.Bootstrapper{Runner: runner}
+		},
+	})
+	defer nonInteractiveMgr.Close()
+
+	if _, _, _, err := nonInteractiveMgr.ConnectOneShot(ctx, sshHost); !errors.Is(err, ssh.ErrConsentRequired) {
+		t.Fatalf("ConnectOneShot(nil SSHConsent) = %v, want ssh.ErrConsentRequired", err)
+	}
+	if len(runner.startCommands) != 0 {
+		t.Fatalf("fail-closed ConnectOneShot must not start remote process, starts=%v", runner.startCommands)
+	}
+
+	// 2. Read-only ProbeSSH: zero starts, returns valid ProbeResult and PlanStartStdio.
+	probe, plan, err := nonInteractiveMgr.ProbeSSH(ctx, sshHost)
+	if err != nil {
+		t.Fatalf("ProbeSSH: %v", err)
+	}
+	if probe.OS != "linux" || probe.Arch != "amd64" || plan.Action != ssh.PlanStartStdio || !plan.NeedsStartConsent {
+		t.Fatalf("unexpected ProbeSSH result: probe=%+v plan=%+v", probe, plan)
+	}
+	if len(runner.startCommands) != 0 {
+		t.Fatalf("ProbeSSH must be strictly read-only, starts=%v", runner.startCommands)
+	}
+
+	// 3. Interactive Manager with SSHConsent returning Remember=true triggers OnPersistAutoStart.
+	prompter := &mockSSHPrompter{
+		startDecision:   ssh.StartConsentDecision{Allowed: true, Remember: true},
+		upgradeDecision: ssh.UpgradeDecisionContinueOld,
+	}
+	persistedCh := make(chan string, 2)
+	cfg := config.Default()
+	cfg.Hosts = []config.HostConfig{sshHost}
+
+	mgr := runtime.NewManager(runtime.Options{
+		Config:        cfg,
+		ClientVersion: "0.5.0",
+		Callbacks: runtime.Callbacks{
+			SSHConsent: prompter,
+			OnPersistAutoStart: func(hostID string) {
+				persistedCh <- hostID
+			},
+		},
+		BootstrapperFactory: func() *ssh.Bootstrapper {
+			return &ssh.Bootstrapper{Runner: runner}
+		},
+	})
+	defer mgr.Close()
+	mgr.Start(ctx)
+
+	select {
+	case gotID := <-persistedCh:
+		if gotID != sshHost.ID {
+			t.Fatalf("OnPersistAutoStart got %q, want %q", gotID, sshHost.ID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OnPersistAutoStart")
+	}
+
+	waitUntil(t, 5*time.Second, "SSH host online with discovered repo", func() bool {
+		snap, ok := mgr.Snapshot(sshHost.ID)
+		return ok && snap.Status == app.HostOnline && len(snap.Repos) == 1 && snap.Repos[0].Path == remoteRepo
+	})
+
+	prompter.mu.Lock()
+	startCalls := prompter.startCalls
+	prompter.mu.Unlock()
+	if startCalls != 1 {
+		t.Fatalf("expected 1 ConfirmStart call, got %d", startCalls)
+	}
+	updatedCfg, ok := mgr.HostConfig(sshHost.ID)
+	if !ok || !updatedCfg.AllowAutoStart {
+		t.Fatalf("expected AllowAutoStart persisted in Manager config, got %+v", updatedCfg)
+	}
+
+	// 4. UpgradeHost forces a fresh SSH probe/upgrade flow (simulate older remote binary 0.4.0 < 0.5.0).
+	runner.mu.Lock()
+	runner.remoteVersion = "0.4.0"
+	runner.mu.Unlock()
+
+	if err := mgr.UpgradeHost(ctx, sshHost.ID); err != nil {
+		t.Fatalf("UpgradeHost: %v", err)
+	}
+	prompter.mu.Lock()
+	upgradeCalls := prompter.upgradeCalls
+	prompter.mu.Unlock()
+	if upgradeCalls != 1 {
+		t.Fatalf("expected 1 ConfirmUpgrade call during UpgradeHost, got %d", upgradeCalls)
+	}
+	if mgr.ServicesForHost(sshHost.ID) == nil {
+		t.Fatal("expected live ServicesForHost after UpgradeHost")
+	}
+
+	// 5. ConnectOneShot succeeds with AllowAutoStart=true when remote binary is compatible.
+	runner.mu.Lock()
+	runner.remoteVersion = "0.5.0"
+	runner.mu.Unlock()
+
+	autoHost := sshHost
+	autoHost.AllowAutoStart = true
+	svcs, meta, cleanup, err := nonInteractiveMgr.ConnectOneShot(ctx, autoHost)
+	if err != nil {
+		t.Fatalf("ConnectOneShot(ssh, AllowAutoStart=true): %v", err)
+	}
+	defer cleanup()
+	if meta.Kind != app.HostKindSSH || meta.ID != sshHost.ID {
+		t.Fatalf("unexpected SSH one-shot meta: %+v", meta)
+	}
+	repos, err := svcs.Workspace.Discover(ctx)
+	if err != nil || len(repos) != 1 || repos[0].Path != remoteRepo {
+		t.Fatalf("SSH one-shot Discover: %+v err=%v", repos, err)
+	}
+}
+
+func TestHelpersRescanAndCleanCloseNoLeaks(t *testing.T) {
+	// GenerateHostID
+	existing := []config.HostConfig{
+		{ID: "win-box"},
+		{ID: "win-box-2"},
+	}
+	if got := runtime.GenerateHostID("Win Box!", existing); got != "win-box-3" {
+		t.Fatalf("GenerateHostID collision = %q, want win-box-3", got)
+	}
+	if got := runtime.GenerateHostID("local", nil); got != "remote-host" {
+		t.Fatalf("GenerateHostID(local) = %q, want remote-host", got)
+	}
+	if got := runtime.GenerateHostID("   ", nil); got != "remote-host" {
+		t.Fatalf("GenerateHostID(blank) = %q, want remote-host", got)
+	}
+	if got := runtime.GenerateHostID("My MacBook Pro", nil); got != "my-macbook-pro" {
+		t.Fatalf("GenerateHostID = %q, want my-macbook-pro", got)
+	}
+
+	// ListenAddrMatchesIP
+	cases := []struct {
+		entry, ip string
+		want      bool
+	}{
+		{"192.168.1.5", "192.168.1.5", true},
+		{"192.168.1.5:29418", "192.168.1.5", true},
+		{"192.168.1.5:30000", "192.168.1.5", true},
+		{"[::1]:29418", "::1", true},
+		{"[::1]", "::1", true},
+		{"::1", "::1", true},
+		{"0.0.0.0:29418", "192.168.1.5", false},
+		{"192.168.1.6:29418", "192.168.1.5", false},
+		{"", "192.168.1.5", false},
+	}
+	for _, tc := range cases {
+		if got := runtime.ListenAddrMatchesIP(tc.entry, tc.ip, config.DefaultRemoteServerPort); got != tc.want {
+			t.Errorf("ListenAddrMatchesIP(%q, %q) = %v, want %v", tc.entry, tc.ip, got, tc.want)
+		}
+	}
+
+	// FormatHostIDOrLocal, LocalHostDisplayName, ValidateSSHHostConfig
+	if got := runtime.FormatHostIDOrLocal(""); got != app.LocalHostID {
+		t.Fatalf("FormatHostIDOrLocal('') = %q, want %q", got, app.LocalHostID)
+	}
+	if got := runtime.FormatHostIDOrLocal("prod-1"); got != "prod-1" {
+		t.Fatalf("FormatHostIDOrLocal('prod-1') = %q", got)
+	}
+	if runtime.LocalHostDisplayName() == "" {
+		t.Fatal("LocalHostDisplayName returned empty string")
+	}
+	if err := runtime.ValidateSSHHostConfig(config.HostConfig{SSHTarget: "-oProxyCommand=evil"}); err == nil {
+		t.Fatal("expected ValidateSSHHostConfig to reject leading '-' target")
+	}
+	if err := runtime.ValidateSSHHostConfig(config.HostConfig{SSHTarget: "dev@build-01"}); err != nil {
+		t.Fatalf("ValidateSSHHostConfig valid target failed: %v", err)
+	}
+
+	// RescanInterfaces & clean Close() with zero goroutine leaks / idempotent concurrent Close.
+	baseline := goruntime.NumGoroutine()
+
+	mgr := runtime.NewManager(runtime.Options{
+		Config:                 config.Default(),
+		AuthStoreDir:           filepath.Join(t.TempDir(), "auth-leak"),
+		PeerStatusPollInterval: 30 * time.Millisecond,
+	})
+	ifaces, err := mgr.RescanInterfaces()
+	if err != nil {
+		t.Fatalf("RescanInterfaces: %v", err)
+	}
+	_ = ifaces
+
+	mgr.Start(t.Context())
+	if _, err := mgr.SetPeerServerEnabled(true, 0, []string{"127.0.0.1:0"}); err != nil {
+		t.Fatalf("SetPeerServerEnabled: %v", err)
+	}
+
+	// Concurrent idempotent Close calls must not race or panic.
+	var closeWG sync.WaitGroup
+	for range 4 {
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			mgr.Close()
+		}()
+	}
+	closeWG.Wait()
+
+	// Allow runtime scheduler a short window to reclaim exited goroutines.
+	waitUntil(t, 2*time.Second, "goroutines return to baseline after Close", func() bool {
+		return goruntime.NumGoroutine() <= baseline+2
+	})
+}

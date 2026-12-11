@@ -1,6 +1,7 @@
 package internal_test
 
 import (
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -20,6 +21,87 @@ var uiPackages = []string{
 
 func TestCoreDoesNotImportUI(t *testing.T) {
 	checkForbiddenImports(t, "core", uiPackages)
+}
+
+func TestCoreDoesNotImportRemote(t *testing.T) {
+	checkForbiddenImports(t, "core", []string{"grove/internal/remote"})
+}
+
+func TestRemoteDoesNotImportUI(t *testing.T) {
+	if _, err := os.Stat("remote"); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("internal/remote not yet present")
+	}
+	forbidden := append(append([]string(nil), uiPackages...), "grove/cmd")
+	checkForbiddenImports(t, "remote", forbidden)
+}
+
+func TestFrontendsUseRemoteRuntime(t *testing.T) {
+	forbiddenImports := []string{
+		"grove/internal/remote/client",
+		"grove/internal/remote/rpc",
+		"grove/internal/remote/pathguard",
+	}
+	forbiddenCalls := map[string]map[string]bool{
+		"grove/internal/remote/peer":   {"OpenStore": true, "NewClient": true, "Dial": true},
+		"grove/internal/remote/server": {"NewPeerHost": true, "NewHandler": true},
+		"grove/internal/remote/ssh":    {"NewBootstrapper": true},
+	}
+	for _, root := range []string{"../cmd/grove-gui", "../cmd/grove"} {
+		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() || filepath.Ext(path) != ".go" {
+				return err
+			}
+			base := filepath.Base(path)
+			if strings.HasSuffix(base, "_test.go") || base == "remote_serve.go" {
+				return nil
+			}
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				return err
+			}
+			aliases := make(map[string]string)
+			for _, spec := range file.Imports {
+				imp, _ := strconv.Unquote(spec.Path.Value)
+				for _, bad := range forbiddenImports {
+					if imp == bad || strings.HasPrefix(imp, bad+"/") {
+						t.Errorf("%s: frontend must use internal/remote/runtime instead of %q", fset.Position(spec.Pos()), imp)
+					}
+				}
+				if _, watched := forbiddenCalls[imp]; watched {
+					alias := filepath.Base(imp)
+					if spec.Name != nil {
+						alias = spec.Name.Name
+					}
+					aliases[alias] = imp
+				}
+			}
+			if len(aliases) == 0 {
+				return nil
+			}
+			for node := range ast.Preorder(file) {
+				call, ok := node.(*ast.CallExpr)
+				if !ok {
+					continue
+				}
+				sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+				if !ok {
+					continue
+				}
+				ident, ok := sel.X.(*ast.Ident)
+				if !ok || ident.Obj != nil {
+					continue
+				}
+				if imp, ok := aliases[ident.Name]; ok && forbiddenCalls[imp][sel.Sel.Name] {
+					t.Errorf("%s: frontend must delegate %s.%s to internal/remote/runtime", fset.Position(call.Pos()), filepath.Base(imp), sel.Sel.Name)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestAppDoesNotImportUI(t *testing.T) {

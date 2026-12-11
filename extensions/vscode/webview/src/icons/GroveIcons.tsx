@@ -117,6 +117,33 @@ export const KeyIcon = makeLineIcon(
   12,
   'M6.2 6 A2.2 2.2 0 1 1 1.8 6 A2.2 2.2 0 1 1 6.2 6 M6.2 6 H10.8 V7.8 M8.8 6 V7.4',
 );
+export const HostMacIcon = makeLineIcon(13, 13, 'M2 3 H11 V9 H2 Z M1 10.5 H12');
+export const HostWindowsIcon = makeLineIcon(
+  13,
+  13,
+  'M2 2.5 H6 V6 H2 Z M7 2.5 H11 V6 H7 Z M2 7 H6 V10.5 H2 Z M7 7 H11 V10.5 H7 Z',
+);
+export const HostLinuxIcon = makeLineIcon(
+  13,
+  13,
+  'M1.8 2.5 H11.2 V10.5 H1.8 Z M4 5.2 L5.8 6.7 L4 8.2 M6.8 8.2 H9',
+);
+export const RemoteGlobeIcon = makeLineIcon(
+  13,
+  13,
+  'M6.5 1.5 A5 5 0 1 0 6.5 11.5 A5 5 0 1 0 6.5 1.5 M1.8 6.5 H11.2 M6.5 1.5 C8.2 3.2 8.2 9.8 6.5 11.5 C4.8 9.8 4.8 3.2 6.5 1.5',
+);
+export const CopyIcon = makeLineIcon(12, 12, 'M4.2 4.2 H10 V10 H4.2 Z M2 7.8 V2 H7.8');
+export const ShieldCheckIcon = makeLineIcon(
+  12,
+  12,
+  'M6 1.5 L10 3 V6.3 C10 8.6 8.2 10.1 6 10.8 C3.8 10.1 2 8.6 2 6.3 V3 Z M4.3 6.2 L5.6 7.5 L8 4.8',
+);
+export const LinkIcon = makeLineIcon(
+  12,
+  12,
+  'M5 7.5 L7 5.5 M4.8 8.8 L3.6 10 A2 2 0 1 1 0.8 7.2 L2 6 M7.2 3.2 L8.4 2 A2 2 0 1 1 11.2 4.8 L10 6',
+);
 export const TrashIcon = makeLineIcon(
   12,
   12,

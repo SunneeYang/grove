@@ -24,14 +24,20 @@ var gitSourceChoices = []string{
 }
 
 type askPassPromptMsg struct {
-	ctx   context.Context
-	req   gitexec.AskPassRequest
-	reply chan gitexec.AskPassResponse
+	ctx      context.Context
+	req      gitexec.AskPassRequest
+	reply    chan gitexec.AskPassResponse
+	hostID   string
+	hostName string
+	action   string
 }
 
 type askPassState struct {
-	req   gitexec.AskPassRequest
-	reply chan gitexec.AskPassResponse
+	req      gitexec.AskPassRequest
+	reply    chan gitexec.AskPassResponse
+	hostID   string
+	hostName string
+	action   string
 }
 
 type gitAuthState struct {
@@ -130,8 +136,15 @@ func (m *app) newAskPassDialog(msg askPassPromptMsg, parent *dialog) *dialog {
 	return &dialog{
 		kind:    "askpass",
 		parent:  parent,
+		warning: msg.hostName != "",
 		fields:  []inputField{{label: label, secret: msg.req.IsSecret}},
-		askPass: &askPassState{req: msg.req, reply: msg.reply},
+		askPass: &askPassState{
+			req:      msg.req,
+			reply:    msg.reply,
+			hostID:   msg.hostID,
+			hostName: msg.hostName,
+			action:   msg.action,
+		},
 	}
 }
 
@@ -236,6 +249,16 @@ func (m *app) askPassContent(d *dialog, w int) (string, string, []string, int, s
 	}
 
 	var lines []string
+	if d.askPass != nil && d.askPass.hostName != "" {
+		badgeText := terminalText(d.askPass.hostName)
+		if d.askPass.action != "" {
+			badgeText += " · " + terminalText(d.askPass.action)
+		}
+		badge := "[" + badgeText + "]"
+		ctxLabel = badge
+		tip = "Sent encrypted to remote host only — never stored locally."
+		lines = append(lines, s.HealthWarn.Bold(true).Render(badge), "")
+	}
 	lines = append(lines, wrapText(terminalText(prompt), w)...)
 	lines = append(lines, "")
 

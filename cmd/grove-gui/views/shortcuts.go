@@ -746,7 +746,9 @@ func localChangesOpen(vm *ViewModel) bool {
 }
 
 func workspaceModalOpen(vm *ViewModel) bool {
-	return vm.OnboardingOpen || vm.ActionDialog != nil || vm.HealthModalOpen || vm.LFSModalOpen || vm.WorktreeModalOpen || len(vm.DiscardConfirmPaths) != 0
+	return vm.OnboardingOpen || vm.ActionDialog != nil || vm.HealthModalOpen || vm.LFSModalOpen ||
+		vm.WorktreeModalOpen || len(vm.DiscardConfirmPaths) != 0 || vm.AskPassPrompt != nil ||
+		(vm.AddComputer != nil && vm.AddComputer.Open) || vm.SSHConsent != nil
 }
 
 func (s *SplitState) commandPaletteOpen() bool {

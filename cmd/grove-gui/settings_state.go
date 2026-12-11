@@ -47,14 +47,19 @@ func (c *Controller) discoverInstalledAppsLocked() {
 
 func (c *Controller) OpenSettings(tab views.SettingsTab) {
 	c.update(func() bool {
-		if c.vm.OnboardingOpen || tab > views.SettingsGitAuth || c.vm.SettingsOpen && c.vm.SettingsTab == tab {
+		if c.vm.OnboardingOpen || tab > views.SettingsRemote || c.vm.SettingsOpen && c.vm.SettingsTab == tab {
 			return false
 		}
 		if !c.vm.SettingsOpen {
 			c.discoverInstalledAppsLocked()
 			c.loadAuthSettingsLocked()
+			if tab == views.SettingsRemote {
+				c.refreshRemoteSettingsLocked()
+			}
 		} else if tab == views.SettingsGitAuth {
 			c.loadAuthSettingsLocked()
+		} else if tab == views.SettingsRemote {
+			c.refreshRemoteSettingsLocked()
 		}
 		c.vm.SettingsOpen, c.vm.SettingsTab = true, tab
 		return true
@@ -73,12 +78,14 @@ func (c *Controller) CloseSettings() {
 
 func (c *Controller) SetSettingsTab(tab views.SettingsTab) {
 	c.update(func() bool {
-		if tab > views.SettingsGitAuth || c.vm.SettingsTab == tab {
+		if tab > views.SettingsRemote || c.vm.SettingsTab == tab {
 			return false
 		}
 		c.vm.SettingsTab = tab
 		if tab == views.SettingsGitAuth {
 			c.loadAuthSettingsLocked()
+		} else if tab == views.SettingsRemote {
+			c.refreshRemoteSettingsLocked()
 		}
 		return true
 	})
@@ -365,7 +372,7 @@ func (c *Controller) reorderGroup(source, target string) {
 		return
 	}
 	var (
-		ws       *workspace.Service
+		ws       app.WorkspaceService
 		newOrder []string
 		changed  bool
 	)
@@ -505,6 +512,11 @@ func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, resca
 		if tab != views.SettingsGitAuth {
 			next.Git = c.vm.Config.Git
 		}
+		if tab != views.SettingsRemote {
+			next.RemoteServer = c.vm.Config.RemoteServer
+			next.RemoteServer.ListenAddrs = slices.Clone(c.vm.Config.RemoteServer.ListenAddrs)
+			next.Hosts = c.vm.Config.Clone().Hosts
+		}
 		if validationErr = next.Validate(); validationErr != nil {
 			return false
 		}
@@ -541,16 +553,21 @@ func (c *Controller) saveSettings() {
 		current, revision := c.vm.Config, c.configRevision
 		draft := c.pendingConfig
 		c.pendingConfig = nil
-		saved := *current
+		saved := current.Clone()
 		if draft != nil {
-			saved = draft.config
+			saved = draft.config.Clone()
 			saved.UI = current.UI
 			saved.Shortcuts = maps.Clone(current.Shortcuts)
 			if draft.tab != views.SettingsWorkspace || !slices.Equal(draft.groupOrderBefore, current.Groups.Order) {
-				saved.Groups.Order = current.Groups.Order
+				saved.Groups.Order = slices.Clone(current.Groups.Order)
 			}
 			if draft.tab != views.SettingsGitAuth {
 				saved.Git = current.Git
+			}
+			if draft.tab != views.SettingsRemote {
+				saved.RemoteServer = current.RemoteServer
+				saved.RemoteServer.ListenAddrs = slices.Clone(current.RemoteServer.ListenAddrs)
+				saved.Hosts = current.Clone().Hosts
 			}
 		}
 		if c.configSaver == nil {
@@ -578,7 +595,7 @@ func (c *Controller) saveSettings() {
 		}
 
 		var (
-			syncWS         *workspace.Service
+			syncWS         app.WorkspaceService
 			syncGroupOrder []string
 		)
 		c.mu.Lock()
@@ -616,6 +633,9 @@ func (c *Controller) saveSettings() {
 			changed = true
 		}
 		c.mu.Unlock()
+		if oldServices != nil && c.remoteMgr != nil {
+			c.remoteMgr.SetLocalServices(services, &live)
+		}
 		if oldServices != nil {
 			oldServices.CloseReplaced(services)
 		}
@@ -636,6 +656,9 @@ func (c *Controller) saveSettings() {
 
 func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *app.Services, repos []model.RepoSummary, rescan bool) *app.Services {
 	old := c.services.Swap(services)
+	if c.remoteMgr != nil {
+		c.remoteMgr.SetLocalServices(services, nil)
+	}
 	wsChanged := old.Workspace != services.Workspace
 	if wsChanged {
 		c.keepRepoCache = true
@@ -644,7 +667,7 @@ func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *a
 	healthChanged := app.HealthConfigChanged(before, cfg)
 	gitChanged := app.GitConfigChanged(before, cfg)
 	if rescan || wsChanged {
-		c.invalidateWorktreeCacheLocked("")
+		c.invalidateWorktreeCacheLocked(app.LocalHostID, "")
 	}
 	if diffChanged {
 		c.clearDiffCacheLocked()
@@ -656,7 +679,12 @@ func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *a
 		c.loadAuthSettingsLocked()
 	}
 	if rescan || wsChanged || healthChanged {
-		clear(c.healthStatus)
+		for k := range c.healthStatus {
+			if app.ParseRepoKey(k).HostID == app.LocalHostID {
+				delete(c.healthStatus, k)
+			}
+		}
+		c.syncLocalHostStateLocked(false, true, false)
 	}
 	c.syncReposLocked(repos)
 	if rescan {

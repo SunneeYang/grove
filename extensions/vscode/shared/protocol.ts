@@ -2,11 +2,20 @@
 // Keep WebviewToHostMessage and HostToWebviewMessage discriminants stable;
 // extensions/vscode/webview/ depends directly on this contract.
 
-export type ViewKind = 'workbench' | 'tableLens' | 'imageLens' | 'semanticLens' | 'auth';
+export type ViewKind = 'workbench' | 'tableLens' | 'imageLens' | 'semanticLens' | 'auth' | 'remote';
 export type WorkbenchMode = 'changes' | 'graph' | 'compare';
 export type LensKind = 'table' | 'image' | 'semantic';
 export type QuickPickKind = 'repo' | 'branch' | 'worktree' | 'gitflow' | 'command';
 export type FleetFilter = 'all' | 'dirty' | 'worktree' | 'health';
+
+export type HostKind = 'local' | 'peer' | 'ssh';
+export type HostStatus =
+  | 'online'
+  | 'connecting'
+  | 'bootstrapping'
+  | 'reconnecting'
+  | 'offline'
+  | 'error';
 
 // ---------------------------------------------------------------------------
 // Host <-> Webview Messages (Exact Contract)
@@ -18,6 +27,7 @@ export type WebviewToHostMessage =
   | { type: 'cancelRpc'; id: string }
   | {
       type: 'openNativeDiff';
+      hostId?: string;
       repoPath: string;
       filePath: string;
       staged?: boolean;
@@ -25,12 +35,13 @@ export type WebviewToHostMessage =
       refA?: string;
       refB?: string;
     }
-  | { type: 'openWorkingFile'; repoPath: string; filePath: string; line?: number }
-  | { type: 'openMergeEditor'; repoPath: string; filePath?: string }
+  | { type: 'openWorkingFile'; hostId?: string; repoPath: string; filePath: string; line?: number }
+  | { type: 'openMergeEditor'; hostId?: string; repoPath: string; filePath?: string }
   | { type: 'openQuickPick'; kind: QuickPickKind }
   | { type: 'confirmAction'; id: string; title: string; detail?: string; confirmLabel: string }
   | {
       type: 'popOutLens';
+      hostId?: string;
       repoPath: string;
       filePath: string;
       kind: LensKind;
@@ -48,6 +59,11 @@ export type InitMessage = {
   repoPath: string;
   worktreePath: string;
   repoName: string;
+  hostId?: string;
+  hostName?: string;
+  hostKind?: HostKind;
+  hostOs?: string;
+  pathSep?: string;
   filePath?: string;
   staged?: boolean;
   commitHash?: string;
@@ -64,17 +80,24 @@ export type HostToWebviewMessage =
       repoPath: string;
       worktreePath: string;
       repoName: string;
+      hostId?: string;
+      hostName?: string;
+      hostKind?: HostKind;
+      hostOs?: string;
+      pathSep?: string;
       preferredMode?: WorkbenchMode;
     }
   | {
       type: 'snapshotPrefetched';
       repoPath: string;
       worktreePath: string;
+      hostId?: string;
       snapshot: RepoSnapshot;
     }
   | {
       type: 'diffPreview';
       requestId: string;
+      hostId?: string;
       repoPath: string;
       path: string;
       diff: FileDiff;
@@ -86,7 +109,9 @@ export type HostToWebviewMessage =
       error?: { code: number; message: string };
     }
   | { type: 'confirmResult'; id: string; confirmed: boolean }
-  | { type: 'repoChanged'; path: string }
+  | { type: 'repoChanged'; hostId?: string; path: string }
+  | { type: 'hostsChanged'; hosts: HostSnapshot[] }
+  | { type: 'peerServerChanged'; status: PeerHostStatus }
   | { type: 'batchProgress'; done: number; total: number; repo: string; status: string };
 
 // ---------------------------------------------------------------------------
@@ -136,12 +161,174 @@ export interface AskPassPromptParams {
   prompt?: string;
   title?: string;
   secret?: boolean;
+  kind?: string;
   repoPath?: string;
+  hostId?: string;
+  hostName?: string;
+  hostAction?: string;
 }
 
 export interface AskPassResponse {
   value: string;
   cancelled?: boolean;
+}
+
+export interface SSHConsentPromptParams {
+  kind: 'upload' | 'start' | 'upgrade';
+  hostId: string;
+  hostName: string;
+  sshTarget: string;
+  arch?: string;
+  oldVersion?: string;
+  newVersion?: string;
+  source?: string;
+  destination?: string;
+  manualCommand?: string;
+  version?: string;
+  command?: string;
+  lifecycle?: string;
+  useDaemonBridge?: boolean;
+  socketPath?: string;
+  daemonRunning?: boolean;
+  daemonManaged?: string;
+  canRestartDaemon?: boolean;
+  bypassSystemdDaemon?: boolean;
+}
+
+export interface SSHConsentPromptResponse {
+  allowed?: boolean;
+  remember?: boolean;
+  decision?: 'upgrade_restart' | 'continue_old' | 'bypass_systemd' | 'cancel';
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Host Remote DTOs (mirroring cmd/grove/serve_handlers.go)
+// ---------------------------------------------------------------------------
+
+export interface HostMeta {
+  id: string;
+  name: string;
+  kind: HostKind;
+  os: string;
+  arch: string;
+  pathSep: string;
+  version: string;
+  protocolVersion: number;
+  daemonManaged?: string;
+  address?: string;
+}
+
+export interface HostConfig {
+  id: string;
+  name: string;
+  kind: 'peer' | 'ssh';
+  enabled: boolean;
+  address?: string;
+  certFingerprint?: string;
+  sshTarget?: string;
+  roots?: string[];
+  allowAutoStart?: boolean;
+  remoteBin?: string;
+  uploadSource?: string;
+}
+
+export interface HostSnapshot {
+  meta: HostMeta;
+  config?: HostConfig;
+  status: HostStatus;
+  lastError?: string;
+  retryInSec?: number;
+  versionBehind: boolean;
+  repos: RepoSummary[];
+  healthStatus?: Record<string, HealthStatus>;
+  repoOperations?: Record<string, RepoOperationKind>;
+  isLocal: boolean;
+}
+
+export interface LocalInterface {
+  ip: string;
+  interfaceName: string;
+  kind: 'tailscale' | 'lan' | 'loopback' | 'other';
+  label: string;
+  isIPv6: boolean;
+}
+
+export interface BindStatus {
+  address: string;
+  active: boolean;
+  error?: string;
+}
+
+export interface TrustedClient {
+  clientId: string;
+  name: string;
+  fingerprint: string;
+  pairedAt: string;
+  lastSeenAt: string;
+  lastRemoteIp?: string;
+}
+
+export interface ActiveClient {
+  fingerprint: string;
+  name: string;
+  remoteIp: string;
+  connectedAt: string;
+  connCount: number;
+}
+
+export interface PairingWindowState {
+  active: boolean;
+  inviteUri?: string;
+  expiresAt?: string;
+}
+
+export interface PeerHostStatus {
+  running: boolean;
+  serverFp?: string;
+  bindStatuses: BindStatus[];
+  activeClients: ActiveClient[];
+  trustedClients: TrustedClient[];
+  pairing: PairingWindowState;
+}
+
+export interface RemoteServerConfig {
+  enabled: boolean;
+  port: number;
+  listenAddrs: string[];
+}
+
+export interface SSHProbeResult {
+  os: string;
+  arch: string;
+  resolvedBin?: string;
+  diskVersion?: string;
+  diskProtocol?: number;
+  daemonRunning: boolean;
+  daemonVersion?: string;
+  daemonProtocol?: number;
+  daemonManaged?: string;
+  daemonRoots?: string[];
+  socketPath?: string;
+}
+
+export interface SSHBootstrapPlan {
+  action: 'reuse_running' | 'start_stdio' | 'offer_upgrade' | 'require_upload' | string;
+  reason: string;
+  resolvedBin?: string;
+  effectiveVersion?: string;
+  effectiveProtocol?: number;
+  clientVersion: string;
+  clientProtocol: number;
+  needsUploadConsent: boolean;
+  needsStartConsent: boolean;
+  needsUpgradeConsent: boolean;
+  canRestartDaemon: boolean;
+  bypassSystemdDaemon: boolean;
+  useDaemonBridge: boolean;
+  daemonManaged?: string;
+  socketPath?: string;
+  targetUploadPath?: string;
+  manualInstallCommand?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -589,4 +776,9 @@ export interface ActiveRepoContext {
   repoPath: string;
   worktreePath: string;
   repoName: string;
+  hostId?: string;
+  hostName?: string;
+  hostKind?: HostKind;
+  hostOs?: string;
+  pathSep?: string;
 }

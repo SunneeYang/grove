@@ -14,7 +14,7 @@ import (
 
 const settingsDefaultPath = "~/.config/grove/config.toml"
 
-var settingsTitles = [...]string{"Appearance", "Workspace", "Tools & Diff", "Health & Maintenance", "Keyboard Shortcuts", "Git & Auth"}
+var settingsTitles = [...]string{"Appearance", "Workspace", "Tools & Diff", "Health & Maintenance", "Keyboard Shortcuts", "Git & Auth", "Remote"}
 var settingsSubtitles = [...]string{
 	"Customize theme, typography scale, commit graph order, and live diff preview.",
 	"Manage scanned directories, discovery concurrency, worktrees, and repository groups.",
@@ -22,6 +22,7 @@ var settingsSubtitles = [...]string{
 	"Set repository size alerts, fsmonitor thresholds, and automated ref cleanup rules.",
 	"Fork-aligned defaults. Click a shortcut to record, or press Backspace to clear.",
 	"Select Git toolchain, global identity, HTTPS keychain credentials, and SSH keys.",
+	"Share this computer's repositories via mTLS and manage connected remote computers.",
 }
 
 func (sp *SplitState) openSettings(tab SettingsTab, act Actions) {
@@ -162,7 +163,7 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 			if strings.TrimSpace(value) == "" || settingsSearchCount(read, splits.settingsTab.Peek(), value) > 0 {
 				return
 			}
-			for tab := SettingsAppearance; tab <= SettingsGitAuth; tab++ {
+			for tab := SettingsAppearance; tab <= SettingsRemote; tab++ {
 				if settingsSearchCount(read, tab, value) > 0 {
 					splits.setSettingsTab(tab, act)
 					return
@@ -224,6 +225,8 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 									settingsShortcuts(read, palette, act, recordingShortcut, value)
 								case SettingsGitAuth:
 									settingsGitAuth(read, palette, act, value)
+								case SettingsRemote:
+									settingsRemote(read, palette, act, value)
 								default:
 									settingsFields(read, palette, act, drafts, tab, closeSheet, value, contentWidth)
 								}
@@ -353,7 +356,7 @@ func settingsRail(read func() *ViewModel, palette settingsPalette, act Actions, 
 				ui.DynamicOn(func() s.Color { return palette().TextMuted }, func(c s.Color) { vecSearch(c) })
 			})
 		})
-		for tab := SettingsAppearance; tab <= SettingsGitAuth; tab++ {
+		for tab := SettingsAppearance; tab <= SettingsRemote; tab++ {
 			if tab == SettingsAppearance {
 				settingsCaption(palette, "PREFERENCES").Style(s.Margin(14, 0, 4, 6), s.FontSize(10), s.FontWeight(s.Semibold), s.LetterSpacing(.8))
 			}
@@ -384,10 +387,14 @@ func settingsRail(read func() *ViewModel, palette settingsPalette, act Actions, 
 					}
 					return palette().TextMuted
 				}
-				icon := ui.Box().Style(s.Width(14), s.Height(14), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
-					drawSettingsGlyph(p, r, tab, fg())
-				})
-				ui.Watch(fg, func(_, _ s.Color) { icon.Repaint() })
+				if tab == SettingsRemote {
+					ui.DynamicOn(fg, func(c s.Color) { vecRemoteGlobe(c) })
+				} else {
+					icon := ui.Box().Style(s.Width(14), s.Height(14), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+						drawSettingsGlyph(p, r, tab, fg())
+					})
+					ui.Watch(fg, func(_, _ s.Color) { icon.Repaint() })
+				}
 				ui.Text(settingsTitles[tab]).Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"), palette.style(func(p theme.Palette) s.Attr {
 					color, weight := p.TextSecondary, s.Medium
 					if active() {

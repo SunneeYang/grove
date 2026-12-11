@@ -2,8 +2,10 @@ package views
 
 import (
 	"fmt"
+	"strings"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -57,6 +59,21 @@ var (
 	icRepoFolder = makeIcon(13, 12, "M1 3 Q1 2 2 2 H5 L6.5 3.7 H11 Q12 3.7 12 4.7 V9.5 Q12 10.5 11 10.5 H2 Q1 10.5 1 9.5 Z")
 	icTreeView   = makeIcon(12, 12, "M1.5 2.5 H6.5 M3 2.5 V9.5 M3 6 H10.5 M3 9.5 H8.5")
 
+	icHostMac     = makeIcon(13, 13, "M2 3 H11 V9 H2 Z M1 10.5 H12")
+	icHostWindows = makeIcon(13, 13, "M2 2.5 H6 V6 H2 Z M7 2.5 H11 V6 H7 Z M2 7 H6 V10.5 H2 Z M7 7 H11 V10.5 H7 Z")
+	icHostLinux   = makeIcon(13, 13, "M1.8 2.5 H11.2 V10.5 H1.8 Z M4 5.2 L5.8 6.7 L4 8.2 M6.8 8.2 H9")
+	icRemoteGlobe = makeIcon(13, 13, "M6.5 1.5 A5 5 0 1 0 6.5 11.5 A5 5 0 1 0 6.5 1.5 M1.8 6.5 H11.2 M6.5 1.5 C8.2 3.2 8.2 9.8 6.5 11.5 C4.8 9.8 4.8 3.2 6.5 1.5")
+	icCopy        = makeIcon(12, 12, "M4.2 4.2 H10 V10 H4.2 Z M2 7.8 V2 H7.8")
+	icShieldCheck = makeIcon(12, 12, "M6 1.5 L10 3 V6.3 C10 8.6 8.2 10.1 6 10.8 C3.8 10.1 2 8.6 2 6.3 V3 Z M4.3 6.2 L5.6 7.5 L8 4.8")
+	icLink        = makeIcon(12, 12, "M5 7.5 L7 5.5 M4.8 8.8 L3.6 10 A2 2 0 1 1 0.8 7.2 L2 6 M7.2 3.2 L8.4 2 A2 2 0 1 1 11.2 4.8 L10 6")
+
+	vecHostMac      = icHostMac.fixed()
+	vecHostWindows  = icHostWindows.fixed()
+	vecHostLinux    = icHostLinux.fixed()
+	vecRemoteGlobe  = icRemoteGlobe.fixed()
+	vecCopy         = icCopy.fixed()
+	vecShieldCheck  = icShieldCheck.fixed()
+	vecLink         = icLink.fixed()
 	vecRepoFolder   = icRepoFolder.fixed()
 	vecLocalChanges = lineIcon(13, 13, "M3 1 H7.5 L10.5 4 V12 H3 Z M7.5 1 V4 H10.5 M5.2 6.6 H8.2 M5.2 9.2 H8.2")
 	vecAllCommits   = lineIcon(13, 13, "M1 6.5 H4 M9 6.5 H12 M9 6.5 C9 9.8 4 9.8 4 6.5 C4 3.2 9 3.2 9 6.5 Z")
@@ -95,6 +112,22 @@ var (
 )
 
 func vecBranch(color s.Color) ui.Element { return scaledBranchIcon(12, color) }
+
+func hostOSIcon(osName string, kind app.HostKind) vectorIcon {
+	switch strings.ToLower(strings.TrimSpace(osName)) {
+	case "windows":
+		return vecHostWindows
+	case "linux":
+		return vecHostLinux
+	case "darwin", "macos":
+		return vecHostMac
+	default:
+		if kind == app.HostKindSSH {
+			return vecHostLinux
+		}
+		return vecHostMac
+	}
+}
 
 func vecChevron(open bool, color s.Color) ui.Element {
 	if open {

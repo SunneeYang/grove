@@ -212,6 +212,14 @@ func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
 	}
 	if y == 0 && wheel == 0 && m.busy == "" {
 		slotW := lipgloss.Width(m.statusSlot())
+		remoteW := lipgloss.Width(m.topBarRemoteBadge())
+		if remoteW > 0 {
+			remoteEnd := m.width - slotW - 3
+			remoteStart := remoteEnd - remoteW
+			if x >= remoteStart && x < remoteEnd {
+				return m.openSettings(settingsRemote)
+			}
+		}
 		if slotW+1 < m.width && x >= m.width-slotW-1 {
 			if m.lastErr != nil {
 				m.openFeedback()
@@ -269,10 +277,26 @@ func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
 				m.selected = selected
 				cur := m.rows[selected]
 				col := x - inner.x
-				if cur.repo == nil && col == 2 {
+				foldCol := 2
+				if m.hasRemoteHosts() && !cur.isHost() {
+					foldCol = 3
+				}
+				if cur.isHost() {
+					if col == 2 || m.doubleClick(viewportRepos, selected) {
+						return m.workspaceKey(" ")
+					}
+					return nil
+				}
+				if cur.isHostStatus() {
+					if m.doubleClick(viewportRepos, selected) {
+						return m.workspaceKey("R")
+					}
+					return nil
+				}
+				if cur.repo == nil && col == foldCol {
 					return m.workspaceKey(" ")
 				}
-				if cur.repo != nil && cur.tree == nil && len(cur.repo.Worktrees) > 0 && col == 2 {
+				if cur.repo != nil && cur.tree == nil && len(cur.repo.Worktrees) > 0 && col == foldCol {
 					return m.workspaceKey(" ")
 				}
 				if m.doubleClick(viewportRepos, selected) {
@@ -574,7 +598,7 @@ func (m *app) mouseDialog(x, y, wheel int) tea.Cmd {
 		}
 		return nil
 	}
-	if (m.busy != "" && d.kind != "askpass") || d.loading {
+	if (m.busy != "" && d.kind != "askpass" && !isSSHConsentDialog(d)) || d.loading {
 		return nil
 	}
 	if wheel != 0 {
@@ -735,9 +759,7 @@ func (m *app) mouseSettings(d *dialog, row, col, w int) tea.Cmd {
 			if row < len(settingsTabs) {
 				setSettingsTab(s, row)
 				s.rail = false
-				if s.tab == settingsGitAuth && !m.gitAuth.loaded && !m.gitAuth.loading {
-					return m.loadGitAuth()
-				}
+				return m.onSettingsTabEntered(s.tab)
 			}
 			return nil
 		}
@@ -747,10 +769,7 @@ func (m *app) mouseSettings(d *dialog, row, col, w int) tea.Cmd {
 			for i, name := range compactSettingsTabs {
 				if col >= 0 && col < len(name)+2 {
 					setSettingsTab(s, i)
-					if s.tab == settingsGitAuth && !m.gitAuth.loaded && !m.gitAuth.loading {
-						return m.loadGitAuth()
-					}
-					break
+					return m.onSettingsTabEntered(s.tab)
 				}
 				col -= len(name) + 3
 			}

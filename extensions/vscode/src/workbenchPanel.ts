@@ -5,8 +5,11 @@ import * as vscode from 'vscode';
 import type {
   ActiveRepoContext,
   FileDiff,
+  HostKind,
+  HostSnapshot,
   HostToWebviewMessage,
   LensKind,
+  PeerHostStatus,
   QuickPickKind,
   RepoSnapshot,
   ViewKind,
@@ -14,6 +17,7 @@ import type {
   WorkbenchMode,
 } from '../shared/protocol.js';
 import { openNativeDiff } from './contentProvider.js';
+import { isRemoteHostId, normalizeHostId, remoteBasename } from './fleetTree.js';
 import {
   JsonRpcClientError,
   type BatchProgressNotification,
@@ -214,6 +218,11 @@ export interface LensPanelTarget {
   repoPath: string;
   worktreePath?: string;
   repoName: string;
+  hostId?: string;
+  hostName?: string;
+  hostKind?: HostKind;
+  hostOs?: string;
+  pathSep?: string;
   filePath: string;
   kind: LensKind;
   staged?: boolean;
@@ -274,9 +283,45 @@ function isMutatingRpc(method: string, params?: Record<string, unknown>): boolea
 
 export interface WorkbenchHostHooks {
   onOpenQuickPick: (kind: QuickPickKind) => Promise<void>;
-  onOpenMergeEditor: (repoPath: string, filePath?: string) => Promise<void>;
+  onOpenMergeEditor: (repoPath: string, filePath?: string, hostId?: string) => Promise<void>;
   getActiveContext: () => ActiveRepoContext | undefined;
-  onRepoMutated?: (repoPath: string) => void | Promise<void>;
+  getHost?: (hostId?: string) => HostSnapshot | undefined;
+  onRepoMutated?: (repoPath: string, hostId?: string) => void | Promise<void>;
+}
+
+function hostContextFields(ctx: Partial<ActiveRepoContext>): Partial<ActiveRepoContext> {
+  if (!ctx.hostId || ctx.hostId === 'local') {
+    return {};
+  }
+  return {
+    hostId: ctx.hostId,
+    ...(ctx.hostName ? { hostName: ctx.hostName } : {}),
+    ...(ctx.hostKind ? { hostKind: ctx.hostKind } : {}),
+    ...(ctx.hostOs ? { hostOs: ctx.hostOs } : {}),
+    ...(ctx.pathSep ? { pathSep: ctx.pathSep } : {}),
+  };
+}
+
+function joinRemoteFilePath(repoPath: string, filePath: string, pathSep = '/'): string {
+  const sep = pathSep === '\\' ? '\\' : '/';
+  const base = repoPath.replace(/[\\/]+$/, '');
+  const rel = filePath.replace(/^[\\/]+/, '').replace(/[\\/]/g, sep);
+  return `${base}${sep}${rel}`;
+}
+
+function quotePOSIXShell(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function shouldInjectHostId(method: string): boolean {
+  return (
+    !method.startsWith('remote.') &&
+    !method.startsWith('config.') &&
+    method !== 'initialize' &&
+    method !== 'workspace.scan' &&
+    method !== 'workspace.addRoot' &&
+    method !== 'workspace.cancelBatch'
+  );
 }
 
 interface ManagedWebview {
@@ -303,6 +348,7 @@ export function lensKindToViewKind(kind: LensKind): ViewKind {
 export class WorkbenchManager {
   private workbenchPanel: vscode.WebviewPanel | null = null;
   private authPanel: vscode.WebviewPanel | null = null;
+  private remotePanel: vscode.WebviewPanel | null = null;
   private readonly lensPanels = new Map<string, vscode.WebviewPanel>();
   private readonly activeWebviews = new Set<ManagedWebview>();
   private currentContext: ActiveRepoContext = { repoPath: '', worktreePath: '', repoName: '' };
@@ -319,11 +365,20 @@ export class WorkbenchManager {
       this.postToWebview(managed.webview, {
         type: 'diffPreview',
         requestId: evt.requestId,
+        ...(evt.hostId && evt.hostId !== 'local' ? { hostId: evt.hostId } : {}),
         repoPath: evt.repoPath,
         path: evt.path,
         diff,
       });
     }
+  };
+
+  private readonly handleHostsChanged = (hosts: HostSnapshot[]): void => {
+    this.broadcast({ type: 'hostsChanged', hosts });
+  };
+
+  private readonly handlePeerServerChanged = (status: PeerHostStatus): void => {
+    this.broadcast({ type: 'peerServerChanged', status });
   };
 
   constructor(
@@ -332,6 +387,8 @@ export class WorkbenchManager {
     private readonly hooks: WorkbenchHostHooks,
   ) {
     this.sidecar.on('diffPreview', this.handleDiffPreview);
+    this.sidecar.on('hostsChanged', this.handleHostsChanged);
+    this.sidecar.on('peerServerChanged', this.handlePeerServerChanged);
   }
 
   get distWebviewDir(): string {
@@ -361,25 +418,29 @@ export class WorkbenchManager {
       this.currentContext = target;
     }
 
+    const sameHost = normalizeHostId(target.hostId) === normalizeHostId(prev.hostId);
+    const localExtraDirs = isRemoteHostId(this.currentContext.hostId)
+      ? []
+      : [this.currentContext.repoPath, this.currentContext.worktreePath];
+
     if (this.workbenchPanel) {
       this.workbenchPanel.reveal(vscode.ViewColumn.Active);
       if (
+        sameHost &&
         target.repoPath === prev.repoPath &&
         target.worktreePath === prev.worktreePath &&
         !initialMode
       ) {
         return;
       }
-      this.updateWebviewResourceRoots(this.workbenchPanel.webview, [
-        this.currentContext.repoPath,
-        this.currentContext.worktreePath,
-      ]);
+      this.updateWebviewResourceRoots(this.workbenchPanel.webview, localExtraDirs);
       if (this.currentContext.repoPath) {
         this.postToWebview(this.workbenchPanel.webview, {
           type: 'contextChanged',
           repoPath: this.currentContext.repoPath,
           worktreePath: this.currentContext.worktreePath,
           repoName: this.currentContext.repoName,
+          ...hostContextFields(this.currentContext),
           ...(initialMode ? { preferredMode: initialMode } : {}),
         });
       }
@@ -393,10 +454,7 @@ export class WorkbenchManager {
       {
         enableScripts: true,
         retainContextWhenHidden: true,
-        localResourceRoots: this.localResourceRoots([
-          this.currentContext.repoPath,
-          this.currentContext.worktreePath,
-        ]),
+        localResourceRoots: this.localResourceRoots(localExtraDirs),
       },
     );
     panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'media', 'grove-icon.png');
@@ -406,21 +464,28 @@ export class WorkbenchManager {
     let prefetchedSnapshot: RepoSnapshot | undefined;
     let webviewReady = false;
     let disposed = false;
+    const prefetchHostId = this.currentContext.hostId;
     const prefetchRepoPath = this.currentContext.repoPath;
     const prefetchWorktreePath = this.currentContext.worktreePath;
     const prefetchController = new AbortController();
 
     if (prefetchRepoPath) {
+      const prefetchParams: Record<string, unknown> = {
+        repoPath: prefetchRepoPath,
+        worktreePath: prefetchWorktreePath,
+      };
+      if (isRemoteHostId(prefetchHostId)) {
+        prefetchParams.hostId = prefetchHostId;
+      }
       void this.sidecar
-        .request<RepoSnapshot>(
-          'repo.loadSnapshot',
-          { repoPath: prefetchRepoPath, worktreePath: prefetchWorktreePath },
-          { signal: prefetchController.signal },
-        )
+        .request<RepoSnapshot>('repo.loadSnapshot', prefetchParams, {
+          signal: prefetchController.signal,
+        })
         .then((snapshot) => {
           if (
             disposed ||
             this.workbenchPanel !== panel ||
+            normalizeHostId(this.currentContext.hostId) !== normalizeHostId(prefetchHostId) ||
             this.currentContext.repoPath !== prefetchRepoPath ||
             this.currentContext.worktreePath !== prefetchWorktreePath
           ) {
@@ -431,6 +496,7 @@ export class WorkbenchManager {
               type: 'snapshotPrefetched',
               repoPath: prefetchRepoPath,
               worktreePath: prefetchWorktreePath,
+              ...(isRemoteHostId(prefetchHostId) ? { hostId: prefetchHostId } : {}),
               snapshot,
             });
           } else {
@@ -448,6 +514,7 @@ export class WorkbenchManager {
         webviewReady = true;
         const initialSnapshot =
           prefetchedSnapshot !== undefined &&
+          normalizeHostId(this.currentContext.hostId) === normalizeHostId(prefetchHostId) &&
           this.currentContext.repoPath === prefetchRepoPath &&
           this.currentContext.worktreePath === prefetchWorktreePath
             ? prefetchedSnapshot
@@ -459,12 +526,14 @@ export class WorkbenchManager {
           repoPath: this.currentContext.repoPath,
           worktreePath: this.currentContext.worktreePath,
           repoName: this.currentContext.repoName,
+          ...hostContextFields(this.currentContext),
           ...(initialMode ? { initialMode } : {}),
           ...(initialSnapshot ? { initialSnapshot } : {}),
         };
       },
       'Grove Workbench',
       'workbench',
+      () => this.currentContext.hostId,
     );
 
     panel.onDidDispose(() => {
@@ -479,6 +548,7 @@ export class WorkbenchManager {
 
   syncContext(ctx: ActiveRepoContext, preferredMode?: WorkbenchMode): void {
     if (
+      normalizeHostId(ctx.hostId) === normalizeHostId(this.currentContext.hostId) &&
       ctx.repoPath === this.currentContext.repoPath &&
       ctx.worktreePath === this.currentContext.worktreePath &&
       !preferredMode
@@ -489,12 +559,14 @@ export class WorkbenchManager {
     if (!this.workbenchPanel) {
       return;
     }
-    this.updateWebviewResourceRoots(this.workbenchPanel.webview, [ctx.repoPath, ctx.worktreePath]);
+    const localExtraDirs = isRemoteHostId(ctx.hostId) ? [] : [ctx.repoPath, ctx.worktreePath];
+    this.updateWebviewResourceRoots(this.workbenchPanel.webview, localExtraDirs);
     this.postToWebview(this.workbenchPanel.webview, {
       type: 'contextChanged',
       repoPath: ctx.repoPath,
       worktreePath: ctx.worktreePath,
       repoName: ctx.repoName,
+      ...hostContextFields(ctx),
       ...(preferredMode ? { preferredMode } : {}),
     });
   }
@@ -503,6 +575,7 @@ export class WorkbenchManager {
     const viewKind = lensKindToViewKind(target.kind);
     const key = [
       viewKind,
+      normalizeHostId(target.hostId),
       target.repoPath,
       target.filePath,
       target.staged ? 'staged' : 'wt',
@@ -517,14 +590,18 @@ export class WorkbenchManager {
       return;
     }
 
-    const fileName = path.basename(target.filePath) || target.filePath;
+    const fileName = remoteBasename(target.filePath) || target.filePath;
     const lensLabel =
       target.kind === 'table'
         ? 'Table Diff'
         : target.kind === 'image'
           ? 'Image Diff'
           : 'Semantic Diff';
-    const title = `${fileName} — Grove ${lensLabel}`;
+    const hostPrefix = target.hostName && isRemoteHostId(target.hostId) ? `[${target.hostName}] ` : '';
+    const title = `${hostPrefix}${fileName} — Grove ${lensLabel}`;
+    const localExtraDirs = isRemoteHostId(target.hostId)
+      ? []
+      : [target.repoPath, target.worktreePath ?? target.repoPath];
 
     const panel = vscode.window.createWebviewPanel(
       `grove.${viewKind}`,
@@ -533,10 +610,7 @@ export class WorkbenchManager {
       {
         enableScripts: true,
         retainContextWhenHidden: true,
-        localResourceRoots: this.localResourceRoots([
-          target.repoPath,
-          target.worktreePath ?? target.repoPath,
-        ]),
+        localResourceRoots: this.localResourceRoots(localExtraDirs),
       },
     );
     panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'media', 'grove-icon.png');
@@ -550,6 +624,7 @@ export class WorkbenchManager {
         repoPath: target.repoPath,
         worktreePath: target.worktreePath ?? target.repoPath,
         repoName: target.repoName,
+        ...hostContextFields(target),
         filePath: target.filePath,
         staged: target.staged,
         commitHash: target.commitHash,
@@ -558,6 +633,7 @@ export class WorkbenchManager {
       }),
       title,
       viewKind,
+      () => target.hostId,
     );
 
     panel.onDidDispose(() => {
@@ -606,6 +682,46 @@ export class WorkbenchManager {
     });
   }
 
+  openRemotePanel(): void {
+    if (this.remotePanel) {
+      this.remotePanel.reveal(vscode.ViewColumn.Active);
+      return;
+    }
+
+    const panel = vscode.window.createWebviewPanel(
+      'grove.remote',
+      'Grove: Remote Computers & Access',
+      vscode.ViewColumn.Active,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: this.localResourceRoots(),
+      },
+    );
+    panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'media', 'grove-icon.png');
+    this.remotePanel = panel;
+
+    const managed = this.bindWebview(
+      panel.webview,
+      () => ({
+        type: 'init',
+        view: 'remote',
+        repoPath: this.currentContext.repoPath,
+        worktreePath: this.currentContext.worktreePath,
+        repoName: this.currentContext.repoName,
+      }),
+      'Grove: Remote Computers & Access',
+      'remote',
+    );
+
+    panel.onDidDispose(() => {
+      managed.dispose();
+      if (this.remotePanel === panel) {
+        this.remotePanel = null;
+      }
+    });
+  }
+
   /**
    * Wires HTML, strict CSP, RPC proxy, image URI rewriting, and native VS Code
    * actions onto any Webview (used by Workbench, standalone Lens panels, and Custom Editors).
@@ -615,6 +731,7 @@ export class WorkbenchManager {
     getInitMessage: () => Extract<HostToWebviewMessage, { type: 'init' }>,
     title: string,
     viewKind: ViewKind,
+    getPanelHostId?: () => string | undefined,
   ): ManagedWebview {
     webview.html = buildWebviewHtml({
       cspSource: webview.cspSource,
@@ -626,7 +743,7 @@ export class WorkbenchManager {
 
     const controllers = new Map<string, AbortController>();
     const messageSub = webview.onDidReceiveMessage((raw: WebviewToHostMessage) => {
-      void this.handleWebviewMessage(webview, controllers, raw, getInitMessage);
+      void this.handleWebviewMessage(webview, controllers, raw, getInitMessage, getPanelHostId);
     });
 
     const managed: ManagedWebview = {
@@ -646,21 +763,29 @@ export class WorkbenchManager {
     return managed;
   }
 
-  broadcastRepoChanged(repoPath: string): void {
-    this.broadcast({ type: 'repoChanged', path: repoPath });
+  broadcastRepoChanged(repoPath: string, hostId?: string): void {
+    this.broadcast({
+      type: 'repoChanged',
+      path: repoPath,
+      ...(isRemoteHostId(hostId) ? { hostId } : {}),
+    });
   }
 
   /**
    * Notifies other open webviews (e.g., standalone lens panels / custom editors)
    * without double-refreshing the originating Workbench panel.
    */
-  notifyRepoChanged(repoPath: string, exclude?: vscode.Webview): void {
+  notifyRepoChanged(repoPath: string, exclude?: vscode.Webview, hostId?: string): void {
     const skip = exclude ?? this.workbenchPanel?.webview;
     for (const managed of this.activeWebviews) {
       if (managed.webview === skip) {
         continue;
       }
-      this.postToWebview(managed.webview, { type: 'repoChanged', path: repoPath });
+      this.postToWebview(managed.webview, {
+        type: 'repoChanged',
+        path: repoPath,
+        ...(isRemoteHostId(hostId) ? { hostId } : {}),
+      });
     }
   }
 
@@ -675,18 +800,21 @@ export class WorkbenchManager {
   }
 
   refreshResourceRoots(): void {
+    const extraDirs = isRemoteHostId(this.currentContext.hostId)
+      ? []
+      : [this.currentContext.repoPath, this.currentContext.worktreePath];
     for (const managed of this.activeWebviews) {
-      this.updateWebviewResourceRoots(managed.webview, [
-        this.currentContext.repoPath,
-        this.currentContext.worktreePath,
-      ]);
+      this.updateWebviewResourceRoots(managed.webview, extraDirs);
     }
   }
 
   dispose(): void {
     this.sidecar.off('diffPreview', this.handleDiffPreview);
+    this.sidecar.off('hostsChanged', this.handleHostsChanged);
+    this.sidecar.off('peerServerChanged', this.handlePeerServerChanged);
     this.workbenchPanel?.dispose();
     this.authPanel?.dispose();
+    this.remotePanel?.dispose();
     for (const panel of this.lensPanels.values()) {
       panel.dispose();
     }
@@ -701,7 +829,19 @@ export class WorkbenchManager {
     controllers: Map<string, AbortController>,
     msg: WebviewToHostMessage,
     getInitMessage: () => Extract<HostToWebviewMessage, { type: 'init' }>,
+    getPanelHostId?: () => string | undefined,
   ): Promise<void> {
+    const resolveHostId = (explicit?: string): string | undefined => {
+      if (explicit && explicit !== 'local') {
+        return explicit;
+      }
+      const panelHost = getPanelHostId?.();
+      if (panelHost && panelHost !== 'local') {
+        return panelHost;
+      }
+      return undefined;
+    };
+
     switch (msg.type) {
       case 'ready': {
         this.postToWebview(webview, getInitMessage());
@@ -711,17 +851,24 @@ export class WorkbenchManager {
       case 'rpc': {
         const controller = new AbortController();
         controllers.set(msg.id, controller);
+        const activeHostId = resolveHostId(
+          typeof msg.params?.hostId === 'string' ? msg.params.hostId : undefined,
+        );
+        const rpcParams =
+          activeHostId && shouldInjectHostId(msg.method) && !msg.params?.hostId
+            ? { ...(msg.params ?? {}), hostId: activeHostId }
+            : msg.params;
         try {
-          const rawResult = await this.sidecar.request(msg.method, msg.params, {
+          const rawResult = await this.sidecar.request(msg.method, rpcParams, {
             id: msg.id,
             signal: controller.signal,
           });
           // Ensure sidecar's tempMediaDir is whitelisted in localResourceRoots after initialize.
           if (this.sidecar.tempMediaDir) {
-            this.updateWebviewResourceRoots(webview, [
-              this.currentContext.repoPath,
-              this.currentContext.worktreePath,
-            ]);
+            const extraDirs = isRemoteHostId(this.currentContext.hostId)
+              ? []
+              : [this.currentContext.repoPath, this.currentContext.worktreePath];
+            this.updateWebviewResourceRoots(webview, extraDirs);
           }
           const rewritten = rewriteMediaPathsInResult(msg.method, rawResult, (p) =>
             webview.asWebviewUri(vscode.Uri.file(p)).toString(),
@@ -731,17 +878,20 @@ export class WorkbenchManager {
             id: msg.id,
             result: rewritten,
           });
-          if (isMutatingRpc(msg.method, msg.params) && this.hooks.onRepoMutated) {
+          if (isMutatingRpc(msg.method, rpcParams) && this.hooks.onRepoMutated) {
             const isFleetBatch =
               msg.method === 'workspace.batchFetch' || msg.method === 'workspace.batchPullFF';
             const paramRepo =
-              typeof msg.params?.repoPath === 'string' && msg.params.repoPath
-                ? msg.params.repoPath
+              typeof rpcParams?.repoPath === 'string' && rpcParams.repoPath
+                ? rpcParams.repoPath
                 : '';
             const targetRepo = isFleetBatch
               ? ''
               : paramRepo || this.currentContext.worktreePath || this.currentContext.repoPath;
-            void Promise.resolve(this.hooks.onRepoMutated(targetRepo)).catch(() => {});
+            const res = activeHostId
+              ? this.hooks.onRepoMutated(targetRepo, activeHostId)
+              : this.hooks.onRepoMutated(targetRepo);
+            void Promise.resolve(res).catch(() => {});
           }
         } catch (err) {
           const code = err instanceof JsonRpcClientError ? err.code : -32000;
@@ -769,9 +919,11 @@ export class WorkbenchManager {
       }
 
       case 'openNativeDiff': {
+        const hostId = resolveHostId(msg.hostId);
         await openNativeDiff({
           repoPath: msg.repoPath,
           filePath: msg.filePath,
+          ...(hostId ? { hostId } : {}),
           staged: msg.staged,
           commitHash: msg.commitHash,
           refA: msg.refA,
@@ -781,6 +933,18 @@ export class WorkbenchManager {
       }
 
       case 'openWorkingFile': {
+        const hostId = resolveHostId(msg.hostId);
+        if (hostId && isRemoteHostId(hostId)) {
+          const host = this.hooks.getHost?.(hostId);
+          const remoteFile = joinRemoteFilePath(msg.repoPath, msg.filePath, host?.meta.pathSep);
+          await this.showRemoteLocalActionFallback(
+            'Cannot open a remote working file directly in a local editor.',
+            remoteFile,
+            msg.repoPath,
+            host,
+          );
+          break;
+        }
         const fileUri = vscode.Uri.file(path.join(msg.repoPath, msg.filePath));
         const doc = await vscode.workspace.openTextDocument(fileUri);
         const editor = await vscode.window.showTextDocument(doc, { preview: false });
@@ -793,7 +957,21 @@ export class WorkbenchManager {
       }
 
       case 'openMergeEditor': {
-        await this.hooks.onOpenMergeEditor(msg.repoPath, msg.filePath);
+        const hostId = resolveHostId(msg.hostId);
+        if (hostId && isRemoteHostId(hostId)) {
+          const host = this.hooks.getHost?.(hostId);
+          const remoteTarget = msg.filePath
+            ? joinRemoteFilePath(msg.repoPath, msg.filePath, host?.meta.pathSep)
+            : msg.repoPath;
+          await this.showRemoteLocalActionFallback(
+            'VS Code Merge Editor requires a local filesystem path.',
+            remoteTarget,
+            msg.repoPath,
+            host,
+          );
+          break;
+        }
+        await this.hooks.onOpenMergeEditor(msg.repoPath, msg.filePath, hostId);
         break;
       }
 
@@ -817,10 +995,21 @@ export class WorkbenchManager {
       }
 
       case 'popOutLens': {
+        const hostId = resolveHostId(msg.hostId);
+        const host = hostId ? this.hooks.getHost?.(hostId) : undefined;
         this.openLensPanel({
           repoPath: msg.repoPath,
           worktreePath: msg.repoPath,
-          repoName: path.basename(msg.repoPath),
+          repoName: remoteBasename(msg.repoPath),
+          ...(hostId
+            ? {
+                hostId,
+                hostName: host?.meta.name ?? this.currentContext.hostName,
+                hostKind: host?.meta.kind ?? this.currentContext.hostKind,
+                hostOs: host?.meta.os ?? this.currentContext.hostOs,
+                pathSep: host?.meta.pathSep ?? this.currentContext.pathSep,
+              }
+            : {}),
           filePath: msg.filePath,
           kind: msg.kind,
           staged: msg.staged,
@@ -850,6 +1039,35 @@ export class WorkbenchManager {
         }
         break;
       }
+    }
+  }
+
+  private async showRemoteLocalActionFallback(
+    reason: string,
+    remoteTargetPath: string,
+    remoteRepoPath: string,
+    host?: HostSnapshot,
+  ): Promise<void> {
+    const sshTarget = host?.config?.sshTarget || (host?.meta.kind === 'ssh' ? host.meta.address : '');
+    const actions = sshTarget
+      ? ['Copy Remote Path', 'Open SSH Terminal']
+      : ['Copy Remote Path'];
+    const hostLabel = host?.meta.name ? `[${host.meta.name}] ` : '';
+    const picked = await vscode.window.showInformationMessage(
+      `${hostLabel}${reason}`,
+      ...actions,
+    );
+    if (picked === 'Copy Remote Path') {
+      await vscode.env.clipboard.writeText(remoteTargetPath);
+      vscode.window.setStatusBarMessage('Copied remote path', 2000);
+    } else if (picked === 'Open SSH Terminal' && sshTarget) {
+      const terminal = vscode.window.createTerminal({
+        name: `SSH: ${host?.meta.name || sshTarget}`,
+      });
+      terminal.show();
+      terminal.sendText(
+        `ssh -t -- ${quotePOSIXShell(sshTarget)} ${quotePOSIXShell(`cd ${quotePOSIXShell(remoteRepoPath)} && exec \${SHELL:-sh} -l`)}`,
+      );
     }
   }
 

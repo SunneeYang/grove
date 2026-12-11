@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
@@ -125,6 +126,7 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 					busy           bool
 					canCancel      bool
 					hasRepo        bool
+					remoteHost     string
 					repoName       string
 					repoGroup      string
 					branch         string
@@ -153,6 +155,9 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 					shortcuts := ResolveShortcutsFor(vm)
 					key.paletteKey = shortcuts.Display(CmdCommandPalette)
 					if vm.SelectedRepo != nil {
+						if vm.IsRemoteSelected() {
+							key.remoteHost = vm.SelectedHostName()
+						}
 						key.repoName = vm.SelectedRepo.Name
 						key.repoGroup = vm.SelectedRepo.Group
 						key.branch = vm.SelectedRepo.Branch
@@ -174,7 +179,7 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 					}
 					return key
 				}, func(key capsuleKey) {
-					toolbarStatusCapsule(key.palette, read, key.busy, key.canCancel, key.hasRepo, key.repoName, key.repoGroup,
+					toolbarStatusCapsule(key.palette, read, key.busy, key.canCancel, key.hasRepo, key.remoteHost, key.repoName, key.repoGroup,
 						key.branch, key.detached, key.headSHA, key.linkedWT, key.health, key.warnRepos,
 						key.narrow, key.showPaletteKey, key.paletteKey, key.healthTip, act, splits)
 				})
@@ -185,6 +190,8 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 					palette      theme.Palette
 					padX         float32
 					disabled     bool
+					hostKind     app.HostKind
+					remotePath   string
 					editor       string
 					gitGUI       string
 					terminal     string
@@ -195,15 +202,24 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 					p, vm := palette(), read()
 					apps := vm.externalApps()
 					shortcuts := ResolveShortcutsFor(vm)
+					kind := vm.SelectedHostKind()
+					tip := shortcuts.TooltipWithShortcut(fmt.Sprintf("Open in %s…", cmp.Or(apps.Editor, "editor")), CmdOpenEditor)
+					if kind == app.HostKindPeer {
+						tip = "Copy remote path…"
+					} else if kind == app.HostKindSSH {
+						tip = "Open remote via SSH or copy path…"
+					}
 					return openInKey{
 						palette:      p,
 						padX:         forkActionPadX(p, width()),
 						disabled:     vm.SelectedWorktreePath == "",
+						hostKind:     kind,
+						remotePath:   vm.SelectedWorktreePath,
 						editor:       apps.Editor,
 						gitGUI:       apps.GitGUI,
 						terminal:     apps.Terminal,
 						extraEditors: strings.Join(apps.ExtraEditors, "\x00"),
-						tip:          shortcuts.TooltipWithShortcut(fmt.Sprintf("Open in %s…", cmp.Or(apps.Editor, "editor")), CmdOpenEditor),
+						tip:          tip,
 					}
 				}, func(key openInKey) {
 					var extras []string
@@ -216,9 +232,39 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 						Terminal:     key.terminal,
 						ExtraEditors: extras,
 					}
-					toolbarOpenIn(key.palette, apps, key.tip, key.disabled, act, func() {
+					toolbarOpenIn(key.palette, apps, key.hostKind, key.remotePath, key.tip, key.disabled, act, func() {
 						splits.openSettings(SettingsToolsDiff, act)
 					}, key.padX)
+				})
+				type remotePillKey struct {
+					palette theme.Palette
+					clients int
+				}
+				ui.DynamicOn(func() remotePillKey {
+					return remotePillKey{
+						palette: palette(),
+						clients: read().RemoteServer.ActiveClientCount,
+					}
+				}, func(key remotePillKey) {
+					if key.clients <= 0 {
+						return
+					}
+					p := key.palette
+					label := fmt.Sprintf("Remote · %d", key.clients)
+					ui.ButtonBase().Label(label).Tooltip("Active remote connections — open Remote settings").
+						OnClick(func() { splits.openSettings(SettingsRemote, act) }).
+						Style(
+							s.Height(24), s.Padding(0, 8), s.Gap(5), s.Align(s.Center), s.Radius(999),
+							s.NoShrink(true), s.Background(p.HealthOK.Alpha(0.12)),
+							s.BorderWidth(1), s.BorderColor(p.HealthOK.Alpha(0.28)),
+							s.Cursor(s.CursorPointer), s.Hover(s.Background(p.HealthOK.Alpha(0.20))),
+						).Children(func() {
+						ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(p.HealthOK), s.NoShrink(true))
+						ui.Text(label).Style(
+							s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
+							s.FontFeatures("tnum"), s.TextColor(p.HealthOK), s.SingleLine(true),
+						)
+					})
 				})
 				type settingsKey struct {
 					palette theme.Palette
@@ -433,7 +479,8 @@ func (vm ViewModel) gitGUILabel() string {
 	return cmp.Or(vm.externalApps().GitGUI, "Git GUI")
 }
 
-func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, tip string, disabled bool, act Actions, configure func(), padX float32) {
+func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, hostKind app.HostKind, remotePath, tip string, disabled bool, act Actions, configure func(), padX float32) {
+	ctx := ui.Current()
 	editor, gitGUI, terminal := apps.Editor, apps.GitGUI, apps.Terminal
 	open := func(tool workspace.ExternalTool) func() {
 		return func() {
@@ -442,11 +489,45 @@ func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, tip string, disa
 			}
 		}
 	}
+	copyRemote := func() {
+		if remotePath == "" {
+			return
+		}
+		ctx.WriteClipboard(remotePath)
+		if act.CopyRemotePath != nil {
+			act.CopyRemotePath(remotePath)
+		} else if act.ShowCopied != nil {
+			act.ShowCopied("remote path")
+		}
+	}
 	forkActionButton(p, "Open In", icExternal, p.TextPrimary, "", s.Transparent, s.Transparent, disabled, nil, padX, func(fg s.Color) {
 		icDown.at(max(9, p.FontCaption-2), fg)
 	}).Label("Open In").
 		Tooltip(tip).
 		PopoverMenuButton(func(menu *ui.Menu) {
+			switch hostKind {
+			case app.HostKindPeer:
+				menu.Item("Copy Remote Path").Disabled(remotePath == "").OnClick(copyRemote)
+				return
+			case app.HostKindSSH:
+				if isRemoteSSHEditorName(editor) {
+					menu.Item(editor).Subtitle("Remote SSH").OnClick(open(workspace.ToolEditor))
+				}
+				seen := map[string]bool{strings.ToLower(editor): true}
+				for _, name := range apps.ExtraEditors {
+					name = strings.TrimSpace(name)
+					key := strings.ToLower(name)
+					if name == "" || seen[key] || !isRemoteSSHEditorName(name) {
+						continue
+					}
+					seen[key] = true
+					menu.Item(name).Subtitle("Remote SSH").Disabled(act.OpenExternalApp == nil).OnClick(func() { act.OpenExternalApp(name) })
+				}
+				menu.Item("Terminal (SSH)").Subtitle("ssh -t").OnClick(open(workspace.ToolTerminal))
+				menu.Separator()
+				menu.Item("Copy Remote Path").Disabled(remotePath == "").OnClick(copyRemote)
+				return
+			}
 			menu.Item(cmp.Or(editor, "Default editor")).Subtitle("Default editor").Disabled(editor == "").OnClick(open(workspace.ToolEditor))
 			seen := map[string]bool{strings.ToLower(editor): true}
 			for _, name := range apps.ExtraEditors {
@@ -607,7 +688,7 @@ func hasToolbarHealthAlert(vm ViewModel) bool {
 	return vm.WarnRepos > 0
 }
 
-func toolbarStatusCapsule(p theme.Palette, read func() *ViewModel, busy, canCancel, hasRepo bool, repoName, repoGroup, branch string, detached bool, headSHA string, linkedWT bool, health model.HealthStatus, warnRepos int, narrow, showPaletteKey bool, paletteKey, healthTip string, act Actions, splits *SplitState) {
+func toolbarStatusCapsule(p theme.Palette, read func() *ViewModel, busy, canCancel, hasRepo bool, remoteHost, repoName, repoGroup, branch string, detached bool, headSHA string, linkedWT bool, health model.HealthStatus, warnRepos int, narrow, showPaletteKey bool, paletteKey, healthTip string, act Actions, splits *SplitState) {
 	if busy {
 		ui.Row().Tooltip(func() string { return toolbarBusyText(*read()) }).Style(
 			s.Width(s.Fill), s.MaxWidth(440), s.MinWidth(140), s.Height(p.ToolbarCapsuleHeight),
@@ -702,6 +783,9 @@ func toolbarStatusCapsule(p theme.Palette, read func() *ViewModel, busy, canCanc
 			}
 
 			scaledBranchIcon(max(13, p.ToolbarIconSize-2), p.Accent)
+			if remoteHost != "" {
+				Badge(p, remoteHost, p.Accent, p.AccentSubtle)
+			}
 			if !narrow {
 				ui.Text(repoName+" /").Style(
 					s.MinWidth(0), s.Shrink(3), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),

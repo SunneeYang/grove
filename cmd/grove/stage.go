@@ -141,12 +141,17 @@ func (m *app) loadGraph(appendPage bool) tea.Cmd {
 		previous = slices.Clone(s.commits)
 	}
 	query := history.CommitQuery{AllBranches: true, Limit: commitPage, Skip: len(previous), Search: m.queries[2], FilePath: s.filePath, SortOrder: s.sort}
-	svc := m.svc.History
+	svc := m.activeServices()
+	if svc == nil || svc.History == nil || svc.Workspace == nil {
+		s.graphBusy = false
+		return nil
+	}
+	ws, histSvc := svc.Workspace, svc.History
 	return func() tea.Msg {
-		if err := requireCheckout(target); err != nil {
+		if err := requireCheckout(ctx, ws, target); err != nil {
 			return graphMsg{id: id, err: err}
 		}
-		items, err := svc.ListCommits(ctx, target, query)
+		items, err := histSvc.ListCommits(ctx, target, query)
 		if err != nil {
 			return graphMsg{id: id, err: err}
 		}
@@ -207,12 +212,12 @@ func (m *app) inspect() tea.Cmd {
 	if path == "" {
 		return nil
 	}
-	svc, mode, a, b, st, commit := m.svc, s.mode, s.a.sha, s.b.sha, s.stash.Ref, m.selectedCommit().Hash
+	svc, mode, a, b, st, commit := m.activeServices(), s.mode, s.a.sha, s.b.sha, s.stash.Ref, m.selectedCommit().Hash
 	if mode == stageChanges {
 		s.allFiles, s.fileErr = m.data.changes, m.data.changeErr
 		return m.filterFiles(nil)
 	}
-	if mode == stageCommits && b == "" && commit == "" {
+	if svc == nil || (mode == stageCommits && b == "" && commit == "") {
 		return nil
 	}
 	s.filesBusy = true
@@ -409,8 +414,8 @@ func (m *app) stageDiffCacheKey(target, filePath string, force bool) (groveapp.D
 		mode = "commits:color"
 	}
 	ignoreWS := m.cfg != nil && m.cfg.UI.IgnoreWhitespace
-	return groveapp.MakeDiffCacheKey(
-		target, mode, commitHash, compareHash, "", filePath,
+	return groveapp.MakeHostDiffCacheKey(
+		groveapp.RepoKey{HostID: m.activeHostID(), Path: target}, mode, commitHash, compareHash, "", filePath,
 		ignoreWS, s.tableOpts.Format, s.tableOpts.Keys, s.tableOpts.AlignByRow, force,
 	), true
 }
@@ -466,7 +471,11 @@ func (m *app) loadPatch(force bool) tea.Cmd {
 		opts.KnownStatus = f.Status
 		opts.KnownOldPath = f.OldPath
 	}
-	svc, mode, a, b, st, commit := m.svc, s.mode, s.a.sha, s.b.sha, s.stash.Ref, m.selectedCommit().Hash
+	svc, mode, a, b, st, commit := m.activeServices(), s.mode, s.a.sha, s.b.sha, s.stash.Ref, m.selectedCommit().Hash
+	if svc == nil {
+		s.patchBusy = false
+		return nil
+	}
 	loadFinal := func() tea.Msg {
 		defer close(previewCh)
 		msg := patchMsg{id: id}
@@ -485,7 +494,7 @@ func (m *app) loadPatch(force bool) tea.Cmd {
 		}
 		msg.oldPtr, msg.newPtr, _ = lfs.ParseDiffPointers(msg.patch)
 		if msg.oldPtr != nil || msg.newPtr != nil {
-			msg.downloaded = groveapp.CheckLFSDiffLocalPresence(target, msg.patch) == groveapp.LFSLocalDownloaded
+			msg.downloaded = groveapp.CheckLFSDiffPresence(ctx, svc.LFS, target, msg.patch) == groveapp.LFSLocalDownloaded
 		}
 		msg.images = decodeImagePreviews(ctx, msg.patch.Image)
 		msg.patch.Raw = ""
@@ -719,7 +728,11 @@ func (m *app) graphKey(k string) tea.Cmd {
 	if m.busy != "" && k != "v" && k != "enter" {
 		return nil
 	}
-	svc, target := m.svc.Branch, m.active.target()
+	activeSvc := m.activeServices()
+	if activeSvc == nil {
+		return nil
+	}
+	svc, target := activeSvc.Branch, m.active.target()
 	switch k {
 	case "enter":
 		if s.metadata && s.b.sha == "" {
@@ -894,7 +907,11 @@ func (m *app) fileAction(k string, row stageFileRow, file model.FileChange, ok b
 			result = fmt.Sprintf("Discarded %d unstaged changes in %s/", n, row.label)
 		}
 		if len(paths) != 0 {
-			svc, target := m.svc.Diff, m.active.target()
+			activeSvc := m.activeServices()
+			if activeSvc == nil {
+				return nil
+			}
+			svc, target := activeSvc.Diff, m.active.target()
 			m.openConfirm("Discard Changes", prompt, true, "", func(ctx context.Context, _ bool) (string, error) {
 				return result, svc.DiscardFiles(ctx, target, paths)
 			})
@@ -907,7 +924,11 @@ func (m *app) stagePaths(unstage bool, paths []string) tea.Cmd {
 	if len(paths) == 0 {
 		return nil
 	}
-	svc, target := m.svc.Diff, m.active.target()
+	activeSvc := m.activeServices()
+	if activeSvc == nil {
+		return nil
+	}
+	svc, target := activeSvc.Diff, m.active.target()
 	m.stage.wantFile, _ = m.stage.file()
 	return m.repoAction("Updating index…", nil, func(ctx context.Context) (string, error) {
 		if unstage {

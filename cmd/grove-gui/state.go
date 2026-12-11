@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"log"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,18 +19,16 @@ import (
 	"grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/auth"
-	"grove/internal/core/branch"
 	"grove/internal/core/diff"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/gitflow"
-	"grove/internal/core/health"
 	"grove/internal/core/history"
 	"grove/internal/core/lfs"
 	"grove/internal/core/model"
-	"grove/internal/core/stash"
 	"grove/internal/core/workspace"
 	"grove/internal/core/worktree"
+	remoteruntime "grove/internal/remote/runtime"
 )
 
 const (
@@ -116,18 +112,31 @@ type Controller struct {
 	actionDialogID                                                         uint64
 	maintenanceModalID                                                     uint64
 	diffForced                                                             bool
+
+	remoteMgr        *remoteruntime.Manager
+	hostSnapshots    []remoteruntime.HostSnapshot
+	lastSnapRepoOps  map[string]map[string]model.RepoOperationKind
+	localSyncRepos   bool
+	localSyncHealth  bool
+	localSyncOps     bool
+	localSyncRunning bool
+	pairingStop      context.CancelFunc
+	sshConsentSem    chan struct{}
+	sshConsentID     uint64
+	sshConsentWait   *sshConsentWaiter
+	addComputerID    uint64
 }
 
-func (c *Controller) branchService() *branch.Service   { return c.services.Load().Branch }
-func (c *Controller) gitFlowService() *gitflow.Service { return c.services.Load().GitFlow }
-func (c *Controller) lfsService() *lfs.Service         { return c.services.Load().LFS }
+func (c *Controller) branchService() app.BranchService   { return c.services.Load().Branch }
+func (c *Controller) gitFlowService() app.GitFlowService { return c.services.Load().GitFlow }
+func (c *Controller) lfsService() app.LFSService         { return c.services.Load().LFS }
 
 type repoFeatureServices struct {
-	flow *gitflow.Service
-	lfs  *lfs.Service
+	flow app.GitFlowService
+	lfs  app.LFSService
 }
 
-func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service, wt *worktree.Service, diffs *diff.Service, hist *history.Service, h *health.Service, branches *branch.Service, stashes *stash.Service, cfgPath string, onChange func(), onDirtyCountChange func(int), services ...repoFeatureServices) *Controller {
+func NewController(cfg *config.Config, bus *eventbus.Bus, ws app.WorkspaceService, wt app.WorktreeService, diffs app.DiffService, hist app.HistoryService, h app.HealthService, branches app.BranchService, stashes app.StashService, cfgPath string, onChange func(), onDirtyCountChange func(int), services ...repoFeatureServices) *Controller {
 	var features repoFeatureServices
 	if len(services) > 0 {
 		features = services[0]
@@ -153,7 +162,7 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service,
 	return newControllerWithServices(cfg, bus, svcs, cfgPath, onChange, onDirtyCountChange)
 }
 
-func newControllerWithServices(cfg *config.Config, bus *eventbus.Bus, svcs *app.Services, cfgPath string, onChange func(), onDirtyCountChange func(int)) *Controller {
+func newControllerWithServices(cfg *config.Config, bus *eventbus.Bus, svcs *app.Services, cfgPath string, onChange func(), onDirtyCountChange func(int), remoteOpts ...func(*remoteruntime.Options)) *Controller {
 	ctx, cancel := context.WithCancel(context.Background())
 	initialConfig := cfg.Clone()
 	if initialConfig.UI.Appearance == "" {
@@ -192,6 +201,7 @@ func newControllerWithServices(cfg *config.Config, bus *eventbus.Bus, svcs *app.
 		})
 	}
 	c.services.Store(svcs)
+	c.initMultiHostLocked(&initialConfig, svcs, remoteOpts...)
 	if repoWatcher, err := workspace.NewRepoWatcher(250*time.Millisecond, c.onRepoChanged); err != nil {
 		log.Printf("Grove repository watcher: %v", err)
 	} else {
@@ -215,8 +225,13 @@ func (c *Controller) Close() {
 	c.authRequest.stop()
 	c.dismissToastLocked()
 	c.closeAskPassLocked()
+	c.closeRemoteLocked()
 	c.cancel()
+	rm := c.remoteMgr
 	c.mu.Unlock()
+	if rm != nil {
+		rm.Close()
+	}
 	c.watcher.Close()
 	c.jobs.Wait()
 	c.services.Load().Close()
@@ -371,9 +386,14 @@ func (c *Controller) handleBusEvent(ev model.Event) {
 }
 
 func (c *Controller) syncReposLocked(repos []model.RepoSummary) {
+	c.syncHostReposLocked(app.LocalHostID, repos)
+}
+
+func (c *Controller) syncHostReposLocked(hostID string, repos []model.RepoSummary) {
+	hostID = cmp.Or(hostID, app.LocalHostID)
 	// Callers prefetch repos from workspace.Service.GetCached() outside c.mu
 	// to avoid Controller.mu -> workspace.Service.mu lock nesting.
-	if c.keepRepoCache {
+	if hostID == app.LocalHostID && c.keepRepoCache {
 		// Keep existing selections until the replacement scanner completes a full scan.
 		replaced := make(map[string]bool, len(repos))
 		for _, repo := range repos {
@@ -386,63 +406,54 @@ func (c *Controller) syncReposLocked(repos []model.RepoSummary) {
 		}
 		workspace.SortRepos(repos, c.vm.Config.Groups.Order)
 	}
-	c.repos = repos
-	c.reposVersion++
+	c.applyHealthOverridesLocked(hostID, repos)
+	if hostID == app.LocalHostID {
+		c.repos = repos
+		c.reposVersion++
+		c.watcher.QueueRepos(c.repos, c.vm.Scanning)
+		c.syncLocalHostStateLocked(true, false, false)
+	} else {
+		c.updateRemoteSnapshotReposLocked(hostID, repos)
+	}
 	c.vm.SidebarRevision++
-	dirty, warns := 0, 0
-	for i := range c.repos {
-		repo := &c.repos[i]
-		if repo.HealthStatus != model.HealthError {
-			if status, ok := c.healthStatus[repo.Path]; ok {
-				repo.HealthStatus = status
-			}
-			if repo.HealthStatus == model.HealthOK &&
-				slices.ContainsFunc(repo.Worktrees, func(wt model.WorktreeInfo) bool { return wt.IsPrunable }) {
-				repo.HealthStatus = model.HealthWarn
-			}
-		}
-		if app.RepoDirty(*repo) {
-			dirty++
-		}
-		if app.RepoWarns(*repo) {
-			warns++
-		}
-	}
-	c.watcher.QueueRepos(c.repos, c.vm.Scanning)
-	if c.vm.DirtyRepos != dirty {
-		select {
-		case c.dirtyChanged <- struct{}{}:
-		default:
-		}
-	}
-	c.vm.TotalRepos, c.vm.DirtyRepos, c.vm.WarnRepos = len(c.repos), dirty, warns
+	c.recomputeTotalsLocked()
+	c.vm.Hosts = c.buildHostSectionsLocked()
 
-	if c.vm.SelectedRepoPath == "" {
+	if c.vm.SelectedRepoPath == "" || c.selectedHostIDLocked() != hostID {
 		return
 	}
-	repo := c.repoLocked(c.vm.SelectedRepoPath)
+	repo := c.repoOnHostLocked(hostID, c.vm.SelectedRepoPath)
 	if repo == nil {
-		c.setTargetLocked(nil, "")
+		c.setHostTargetLocked(hostID, nil, "")
 		return
 	}
 	path := c.vm.SelectedWorktreePath
 	if path != repo.Path && findWorktree(repo, path) == nil {
-		c.setTargetLocked(repo, repo.Path)
+		c.setHostTargetLocked(hostID, repo, repo.Path)
 		return
 	}
 	c.vm.SelectedRepo, c.vm.SelectedWorktree = repo, findWorktree(repo, path)
 }
 
 func (c *Controller) setRepoOperationLocked(path string, kind model.RepoOperationKind) {
-	prev, exists := c.vm.RepoOperations[path]
+	c.setHostRepoOperationLocked(c.selectedHostIDLocked(), path, kind)
+}
+
+func (c *Controller) setHostRepoOperationLocked(hostID, path string, kind model.RepoOperationKind) {
+	hostID = cmp.Or(hostID, app.LocalHostID)
+	key := views.HostScopedKey(hostID, path)
+	prev, exists := c.vm.RepoOperations[key]
 	if kind == model.OpNone {
 		if !exists {
 			return
 		}
 		next := maps.Clone(c.vm.RepoOperations)
-		delete(next, path)
+		delete(next, key)
 		c.vm.RepoOperations = next
 		c.vm.SidebarRevision++
+		if hostID == app.LocalHostID {
+			c.syncLocalHostStateLocked(false, false, true)
+		}
 		return
 	}
 	if exists && prev == kind {
@@ -452,9 +463,12 @@ func (c *Controller) setRepoOperationLocked(path string, kind model.RepoOperatio
 	if next == nil {
 		next = make(map[string]model.RepoOperationKind, 1)
 	}
-	next[path] = kind
+	next[key] = kind
 	c.vm.RepoOperations = next
 	c.vm.SidebarRevision++
+	if hostID == app.LocalHostID {
+		c.syncLocalHostStateLocked(false, false, true)
+	}
 }
 
 func (c *Controller) setFileFilterLocked(query string) {
@@ -510,14 +524,33 @@ func (c *Controller) RenderSnapshot() views.ViewModel {
 	c.mu.Lock()
 	vm := c.vm
 	vm.Groups = c.groupsLocked()
+	vm.Hosts = c.buildHostSectionsLocked()
 	c.mu.Unlock()
 	return vm
 }
 
 func (c *Controller) repoLocked(path string) *model.RepoSummary {
-	for i := range c.repos {
-		if c.repos[i].Path == path {
-			return &c.repos[i]
+	return c.repoOnHostLocked(c.selectedHostIDLocked(), path)
+}
+
+func (c *Controller) repoOnHostLocked(hostID, path string) *model.RepoSummary {
+	hostID = cmp.Or(hostID, app.LocalHostID)
+	if hostID == app.LocalHostID {
+		for i := range c.repos {
+			if c.repos[i].Path == path {
+				return &c.repos[i]
+			}
+		}
+		return nil
+	}
+	snap, ok := c.hostSnapshotLocked(hostID)
+	if !ok {
+		return nil
+	}
+	for i := range snap.Repos {
+		if snap.Repos[i].Path == path {
+			r := snap.Repos[i]
+			return &r
 		}
 	}
 	return nil
@@ -544,10 +577,39 @@ func (c *Controller) shortcutState() *views.ViewModel {
 func (c *Controller) Snapshot() views.ViewModel {
 	c.mu.Lock()
 	vm, repos := c.vm, c.repos
+	vm.CollapsedHosts = maps.Clone(vm.CollapsedHosts)
 	vm.CollapsedGroups = maps.Clone(vm.CollapsedGroups)
 	vm.ExpandedRepos = maps.Clone(vm.ExpandedRepos)
 	vm.RepoOperations = maps.Clone(vm.RepoOperations)
+	hosts := c.buildHostSectionsLocked()
 	c.mu.Unlock()
+
+	if len(hosts) > 0 {
+		clonedHosts := make([]views.HostSection, len(hosts))
+		for i, h := range hosts {
+			if len(h.Groups) > 0 {
+				groups := make([]views.GroupSection, len(h.Groups))
+				for gi, g := range h.Groups {
+					reposCopy := make([]model.RepoSummary, len(g.Repos))
+					for ri, r := range g.Repos {
+						reposCopy[ri] = cloneRepo(r)
+					}
+					g.Repos = reposCopy
+					groups[gi] = g
+				}
+				h.Groups = groups
+			}
+			clonedHosts[i] = h
+		}
+		vm.Hosts = clonedHosts
+	}
+	vm.RemoteServer.ListenAddrs = slices.Clone(vm.RemoteServer.ListenAddrs)
+	vm.RemoteServer.Interfaces = slices.Clone(vm.RemoteServer.Interfaces)
+	vm.RemoteServer.BindStatuses = slices.Clone(vm.RemoteServer.BindStatuses)
+	vm.RemoteServer.ActiveClients = slices.Clone(vm.RemoteServer.ActiveClients)
+	vm.RemoteServer.TrustedClients = slices.Clone(vm.RemoteServer.TrustedClients)
+	vm.AddComputer = copyPointer(vm.AddComputer)
+	vm.SSHConsent = copyPointer(vm.SSHConsent)
 
 	// Published service results are replaced as a whole. Copy them outside the
 	// lock so a forced large diff never stalls action or result delivery.
@@ -880,8 +942,8 @@ func (c *Controller) Actions() views.Actions {
 		LFSPull:         func() { c.pullLFS("") },
 		LFSPullFile:     c.pullLFS,
 		LFSFetch: func() {
-			c.runLFS("Fetching LFS files…", "LFS fetch complete.", true, func(ctx context.Context, target string) (string, error) {
-				return c.lfsService().Fetch(ctx, target)
+			c.runLFS("Fetching LFS files…", "LFS fetch complete.", true, func(ctx context.Context, svc app.LFSService, target string) (string, error) {
+				return svc.Fetch(ctx, target)
 			}, nil)
 		},
 		LFSPrune:        c.pruneLFS,
@@ -911,6 +973,64 @@ func (c *Controller) Actions() views.Actions {
 		DeleteHTTPSCred:     c.deleteHTTPSCred,
 		GenerateSSHKey:      c.generateSSHKey,
 		TestSSHConnection:   c.testSSHConnection,
+
+		ToggleHost:     c.toggleHost,
+		RefreshHost:    c.refreshHost,
+		FetchHost:      c.fetchHost,
+		ReconnectHost:  c.reconnectHost,
+		DisconnectHost: c.disconnectHost,
+		UpgradeHost:    c.upgradeHost,
+		SelectHostRepo: func(hostID, repoPath string) {
+			c.selectHostTarget(hostID, repoPath, "")
+		},
+		SelectHostWorktree: c.selectHostTarget,
+		ToggleHostGroup: func(hostID, name string) {
+			c.change(func() {
+				key := views.HostScopedKey(hostID, name)
+				next := maps.Clone(c.vm.CollapsedGroups)
+				if next == nil {
+					next = make(map[string]bool, 1)
+				}
+				next[key] = !next[key]
+				c.vm.CollapsedGroups = next
+				c.vm.SidebarRevision++
+			})
+		},
+		ToggleHostRepoExpand: func(hostID, repoPath string) {
+			c.change(func() {
+				key := views.HostScopedKey(hostID, repoPath)
+				next := maps.Clone(c.vm.ExpandedRepos)
+				if next == nil {
+					next = make(map[string]bool, 1)
+				}
+				next[key] = !next[key]
+				c.vm.ExpandedRepos = next
+				c.vm.SidebarRevision++
+			})
+		},
+		FetchHostRepo:           c.fetchHostRepo,
+		PullHostRepo:            c.pullHostRepo,
+		BatchFetchHostGroup:     func(hostID, group string) { c.batchHost(hostID, group, "fetch") },
+		OpenAddComputer:         c.openAddComputer,
+		OpenEditComputer:        c.openEditComputer,
+		CloseAddComputer:        c.closeAddComputer,
+		PairPeerHost:            c.pairPeerHost,
+		ProbeSSHHost:            c.probeSSHHost,
+		SubmitSSHConsent:        c.submitSSHConsent,
+		ToggleRemoteServer:      c.toggleRemoteServer,
+		RescanRemoteInterfaces:  c.rescanRemoteInterfaces,
+		SaveRemoteServer:        c.saveRemoteServerConfig,
+		GeneratePairingInvite:   c.generatePairingInvite,
+		CancelPairingInvite:     c.cancelPairingInvite,
+		RevokePairedClient:      c.revokePairedClient,
+		RemoveRemoteHost:        c.removeRemoteHost,
+		ToggleRemoteHostEnabled: c.toggleRemoteHostEnabled,
+		CopyRemotePath: func(path string) {
+			c.change(func() { c.toastLocked(views.ToastSuccess, "Copied remote path") })
+		},
+		CopyText: func(_, label string) {
+			c.change(func() { c.toastLocked(views.ToastSuccess, "Copied "+cmp.Or(label, "text")) })
+		},
 	}
 }
 
@@ -966,7 +1086,7 @@ func (c *Controller) OnWindowFocus() {
 			c.pendingFocus = &path
 			return false
 		}
-		c.refreshRepoSilentlyLocked(c.vm.SelectedRepoPath, true)
+		c.refreshHostRepoSilentlyLocked(c.selectedHostIDLocked(), c.vm.SelectedRepoPath, true)
 		c.scanOnFocusLocked()
 		return false
 	})
@@ -977,25 +1097,34 @@ func (c *Controller) onRepoChanged(path string) {
 		if c.watcher.IsSuppressed(path) {
 			return false
 		}
-		c.refreshRepoSilentlyLocked(path, false)
+		c.refreshHostRepoSilentlyLocked(app.LocalHostID, path, false)
 		return false
 	})
 }
 
 func (c *Controller) refreshRepoSilentlyLocked(path string, fromFocus bool) {
-	if path == "" || c.vm.BusyMessage != "" || c.vm.BatchRunning || c.repoLocked(path) == nil {
+	c.refreshHostRepoSilentlyLocked(c.selectedHostIDLocked(), path, fromFocus)
+}
+
+func (c *Controller) refreshHostRepoSilentlyLocked(hostID, path string, fromFocus bool) {
+	hostID = cmp.Or(hostID, app.LocalHostID)
+	if path == "" || c.vm.BusyMessage != "" || c.vm.BatchRunning || c.repoOnHostLocked(hostID, path) == nil {
 		return
 	}
-	if state, running := c.silentRefreshes[path]; running {
+	srKey := views.HostScopedKey(hostID, path)
+	if state, running := c.silentRefreshes[srKey]; running {
 		state.again = true
 		if !fromFocus {
 			state.forceReload = true
 		}
-		c.silentRefreshes[path] = state
+		c.silentRefreshes[srKey] = state
 		return
 	}
-	c.silentRefreshes[path] = silentRefreshState{forceReload: !fromFocus}
-	services := c.services.Load()
+	services := c.servicesForHost(hostID)
+	if services == nil || services.Workspace == nil || services.Branch == nil {
+		return
+	}
+	c.silentRefreshes[srKey] = silentRefreshState{forceReload: !fromFocus}
 	ws, branchSvc := services.Workspace, services.Branch
 	c.startLocked(func() {
 		var (
@@ -1015,39 +1144,41 @@ func (c *Controller) refreshRepoSilentlyLocked(path string, fromFocus bool) {
 		reads.Wait()
 		repos := ws.GetCached()
 		c.update(func() bool {
-			state := c.silentRefreshes[path]
-			delete(c.silentRefreshes, path)
+			state := c.silentRefreshes[srKey]
+			delete(c.silentRefreshes, srKey)
 			if state.again {
-				c.refreshRepoSilentlyLocked(path, !state.forceReload)
+				c.refreshHostRepoSilentlyLocked(hostID, path, !state.forceReload)
 			}
-			prevRepo := c.repoLocked(path)
-			if ws != c.services.Load().Workspace || prevRepo == nil {
+			prevRepo := c.repoOnHostLocked(hostID, path)
+			curSvcs := c.servicesForHost(hostID)
+			if curSvcs == nil || ws != curSvcs.Workspace || prevRepo == nil {
 				return false
 			}
+			isSelected := c.selectedHostIDLocked() == hostID && path == c.vm.SelectedRepoPath
 			summaryUnchanged := refreshErr == nil && repoSummaryEqual(*prevRepo, refreshed)
 			opKind := model.OpNone
 			if operationErr == nil && operation.InProgress {
 				opKind = operation.Kind
 			}
-			prevKind := c.vm.RepoOperations[path]
-			opUnchanged := operationErr != nil || (prevKind == opKind && (path != c.vm.SelectedRepoPath || operationStateEqual(c.vm.OperationState, operation)))
+			prevKind := c.vm.RepoOperation(hostID, path)
+			opUnchanged := operationErr != nil || (prevKind == opKind && (!isSelected || operationStateEqual(c.vm.OperationState, operation)))
 			if fromFocus && !state.forceReload && summaryUnchanged && opUnchanged {
-				if path != c.vm.SelectedRepoPath || (!selectedWorktreeDirty(refreshed, c.vm.SelectedWorktreePath) && len(c.vm.Changes) == 0) {
+				if !isSelected || (!selectedWorktreeDirty(refreshed, c.vm.SelectedWorktreePath) && len(c.vm.Changes) == 0) {
 					return false
 				}
 				// A dirty worktree (or linked worktree with boolean IsDirty) may have edited or
 				// added files without changing summary counts. Refresh only changes + active diff
 				// while keeping branches, history, and CurrentDiff intact.
-				c.syncReposLocked(repos)
+				c.syncHostReposLocked(hostID, repos)
 				c.loadChangesLocked(true)
 				return true
 			}
 			if operationErr == nil {
-				c.setRepoOperationLocked(path, opKind)
+				c.setHostRepoOperationLocked(hostID, path, opKind)
 			}
-			c.invalidateWorktreeCacheLocked(path)
-			c.syncReposLocked(repos)
-			if path == c.vm.SelectedRepoPath {
+			c.invalidateWorktreeCacheLocked(hostID, path)
+			c.syncHostReposLocked(hostID, repos)
+			if isSelected {
 				c.reloadTargetWithOptionsLocked(true)
 				if c.vm.HealthModalOpen {
 					c.loadHealthLocked()
@@ -1088,12 +1219,12 @@ func (c *Controller) scanOnFocusLocked() {
 			}
 			for path, prev := range prevByPath {
 				if curr, ok := currByPath[path]; !ok || !repoSummaryEqual(prev, curr) {
-					c.invalidateWorktreeCacheLocked(path)
+					c.invalidateWorktreeCacheLocked(app.LocalHostID, path)
 				}
 			}
 			for path := range currByPath {
 				if _, ok := prevByPath[path]; !ok {
-					c.invalidateWorktreeCacheLocked(path)
+					c.invalidateWorktreeCacheLocked(app.LocalHostID, path)
 				}
 			}
 			return true
@@ -1107,17 +1238,35 @@ func (c *Controller) refresh(all bool) {
 
 func (c *Controller) refreshLocked(all bool) bool {
 	path := c.vm.SelectedRepoPath
+	hostID := c.selectedHostIDLocked()
 	if c.vm.OnboardingOpen || c.vm.BusyMessage != "" || (!all && path == "") {
+		return false
+	}
+	targetHostID := hostID
+	if all {
+		targetHostID = app.LocalHostID
+	}
+	targetSvcs := c.servicesForHost(targetHostID)
+	if targetSvcs == nil || targetSvcs.Workspace == nil {
 		return false
 	}
 	c.vm.Scanning, c.vm.BusyMessage = true, "Refreshing repository…"
 	if all {
 		c.vm.BusyMessage = "Scanning repositories…"
-		c.invalidateWorktreeCacheLocked("")
+		c.invalidateWorktreeCacheLocked("", "")
 	} else {
-		c.invalidateWorktreeCacheLocked(path)
+		c.invalidateWorktreeCacheLocked(targetHostID, path)
 	}
-	ws := c.services.Load().Workspace
+	ws := targetSvcs.Workspace
+	if all && c.remoteMgr != nil {
+		for _, snap := range c.hostSnapshots {
+			if snap.IsLocal || snap.Status != app.HostOnline {
+				continue
+			}
+			rid := snap.Meta.ID
+			c.startLocked(func() { _, _ = c.remoteMgr.RefreshHost(c.ctx, rid) })
+		}
+	}
 	c.startLocked(func() {
 		var err error
 		var operations map[string]model.RepoOperationKind
@@ -1134,23 +1283,38 @@ func (c *Controller) refreshLocked(all bool) bool {
 		c.change(func() {
 			c.vm.Scanning, c.vm.BusyMessage, c.vm.LastScanAt = false, "", time.Now()
 			if all {
-				c.invalidateWorktreeCacheLocked("")
+				c.invalidateWorktreeCacheLocked("", "")
 			} else {
-				c.invalidateWorktreeCacheLocked(path)
+				c.invalidateWorktreeCacheLocked(targetHostID, path)
 			}
-			if all && err == nil && ws == c.services.Load().Workspace {
+			curSvcs := c.servicesForHost(targetHostID)
+			sameWS := curSvcs != nil && ws == curSvcs.Workspace
+			if all && err == nil && sameWS {
 				c.keepRepoCache = false
 			}
 			if operations != nil {
-				c.vm.RepoOperations = operations
+				// Preserve remote host RepoOperations while replacing local host operations.
+				nextOps := make(map[string]model.RepoOperationKind, len(operations))
+				for k, v := range c.vm.RepoOperations {
+					if app.ParseRepoKey(k).HostID != app.LocalHostID {
+						nextOps[k] = v
+					}
+				}
+				for k, v := range operations {
+					if v != model.OpNone {
+						nextOps[k] = v
+					}
+				}
+				c.vm.RepoOperations = nextOps
+				c.syncLocalHostStateLocked(false, false, true)
 			}
-			if ws == c.services.Load().Workspace {
-				c.syncReposLocked(cached)
-			} else {
+			if sameWS {
+				c.syncHostReposLocked(targetHostID, cached)
+			} else if targetHostID == app.LocalHostID {
 				c.watcher.Resume()
 			}
 			c.showErrorLocked(err)
-			if c.vm.SelectedRepoPath != "" && (all || c.vm.SelectedRepoPath == path) {
+			if c.vm.SelectedRepoPath != "" && (all || (c.selectedHostIDLocked() == targetHostID && c.vm.SelectedRepoPath == path)) {
 				c.reloadTargetLocked()
 				if c.vm.HealthModalOpen {
 					c.loadHealthLocked()
@@ -1183,8 +1347,25 @@ func (c *Controller) refreshAfterFocusLocked(refreshed []string) {
 }
 
 func (c *Controller) selectTarget(repoPath, worktreePath string) {
+	c.selectHostTarget("", repoPath, worktreePath)
+}
+
+func (c *Controller) selectHostTarget(hostID, repoPath, worktreePath string) {
 	c.update(func() bool {
-		repo := c.repoLocked(repoPath)
+		if hostID == "" {
+			hostID = c.selectedHostIDLocked()
+		}
+		repo := c.repoOnHostLocked(hostID, repoPath)
+		if repo == nil {
+			// Fallback: search other hosts if caller didn't specify hostID (e.g. batch report jump).
+			for _, snap := range c.hostSnapshots {
+				if r := c.repoOnHostLocked(snap.Meta.ID, repoPath); r != nil {
+					hostID = snap.Meta.ID
+					repo = r
+					break
+				}
+			}
+		}
 		if repo == nil {
 			return false
 		}
@@ -1194,15 +1375,20 @@ func (c *Controller) selectTarget(repoPath, worktreePath string) {
 		if worktreePath != repo.Path && findWorktree(repo, worktreePath) == nil {
 			return false
 		}
-		if c.vm.SelectedRepoPath == repo.Path && c.vm.SelectedWorktreePath == worktreePath {
+		if c.selectedHostIDLocked() == hostID && c.vm.SelectedRepoPath == repo.Path && c.vm.SelectedWorktreePath == worktreePath {
 			return false
 		}
-		c.setTargetLocked(repo, worktreePath)
+		c.setHostTargetLocked(hostID, repo, worktreePath)
 		return true
 	})
 }
 
 func (c *Controller) setTargetLocked(repo *model.RepoSummary, worktreePath string) {
+	c.setHostTargetLocked(c.selectedHostIDLocked(), repo, worktreePath)
+}
+
+func (c *Controller) setHostTargetLocked(hostID string, repo *model.RepoSummary, worktreePath string) {
+	hostID = cmp.Or(hostID, app.LocalHostID)
 	c.stopCommitSearchTimerLocked()
 	c.stopPrefetchLocked()
 	c.tagsRequest.stop()
@@ -1210,6 +1396,7 @@ func (c *Controller) setTargetLocked(repo *model.RepoSummary, worktreePath strin
 	c.changesSkipped = false
 	c.tagDetailRequest.stop()
 	c.resetRepoFeaturesLocked()
+	c.vm.SelectedHostID = hostID
 	c.vm.SelectedRepo, c.vm.SelectedWorktreePath = repo, worktreePath
 	c.vm.SelectedRepoPath, c.vm.SelectedWorktree = "", nil
 	if repo != nil {
@@ -1293,6 +1480,10 @@ func (c *Controller) reloadChangesOnlyLocked() {
 func (c *Controller) loadChangesLocked(keepDiff bool) {
 	c.changesSkipped = false
 	target := c.vm.SelectedWorktreePath
+	svcs := c.activeServicesLocked()
+	if svcs == nil || svcs.Diff == nil {
+		return
+	}
 	speculative := c.vm.MiddleTab == views.TabChanges && c.vm.SelectedStash == nil && c.vm.SelectedFilePath != ""
 	specPath, specStaged := c.vm.SelectedFilePath, c.vm.SelectedFileStaged
 	var specGen uint64
@@ -1301,7 +1492,7 @@ func (c *Controller) loadChangesLocked(keepDiff bool) {
 		specGen = c.diffRequest.generation
 	}
 	loadLocked(c, &c.changesRequest, func(ctx context.Context) ([]model.FileChange, error) {
-		return c.services.Load().Diff.ListChanges(ctx, target)
+		return svcs.Diff.ListChanges(ctx, target)
 	}, func(changes []model.FileChange, err error) {
 		c.vm.Changes = changes
 		c.updateStagedChangeCountLocked()
@@ -1546,6 +1737,10 @@ func (c *Controller) loadHistoryLocked(reset bool, tip string) {
 		previous = c.vm.Commits
 	}
 	cacheable := reset && query.Search == "" && query.Author == "" && query.FilePath == ""
+	svcs := c.activeServicesLocked()
+	if svcs == nil || svcs.History == nil {
+		return
+	}
 	loadLocked(c, &c.historyRequest, func(ctx context.Context) (historyPage, error) {
 		commits := slices.Clone(previous)
 		pages := 1
@@ -1556,7 +1751,7 @@ func (c *Controller) loadHistoryLocked(reset bool, tip string) {
 		fetchedPages := 0
 		for range pages {
 			query.Skip = len(commits)
-			items, err := c.services.Load().History.ListCommits(ctx, path, query)
+			items, err := svcs.History.ListCommits(ctx, path, query)
 			if err != nil {
 				return historyPage{}, err
 			}
@@ -1988,14 +2183,17 @@ func (c *Controller) loadDiffWithOptionsLocked(keepExisting bool) {
 			}
 		}
 	}
-	services := c.services.Load()
-	c.loadDiffPhasesWithCacheLocked(target, keepExisting, cacheable, cacheKey, func(ctx context.Context, publish func(model.FileDiff)) (model.FileDiff, error) {
+	services := c.activeServicesLocked()
+	if services == nil {
+		return
+	}
+	c.loadDiffPhasesWithCacheLocked(target, services.LFS, keepExisting, cacheable, cacheKey, func(ctx context.Context, publish func(model.FileDiff)) (model.FileDiff, error) {
 		options.PublishPreview = publish
 		var result model.FileDiff
 		var err error
 		if stashed != nil {
 			var ref string
-			ref, err = c.resolveStash(ctx, target, *stashed)
+			ref, err = c.resolveStash(ctx, services.Stash, target, *stashed)
 			if err != nil {
 				return model.FileDiff{}, err
 			}
@@ -2015,10 +2213,14 @@ func (c *Controller) loadDiffWithOptionsLocked(keepExisting bool) {
 }
 
 func (c *Controller) loadDiffPhasesLocked(target string, work func(context.Context, func(model.FileDiff)) (model.FileDiff, error)) {
-	c.loadDiffPhasesWithCacheLocked(target, false, false, diffCacheKey{}, work)
+	var lfsSvc app.LFSService
+	if svcs := c.activeServicesLocked(); svcs != nil {
+		lfsSvc = svcs.LFS
+	}
+	c.loadDiffPhasesWithCacheLocked(target, lfsSvc, false, false, diffCacheKey{}, work)
 }
 
-func (c *Controller) loadDiffPhasesWithCacheLocked(target string, keepExisting, cacheable bool, cacheKey diffCacheKey, work func(context.Context, func(model.FileDiff)) (model.FileDiff, error)) {
+func (c *Controller) loadDiffPhasesWithCacheLocked(target string, lfsSvc app.LFSService, keepExisting, cacheable bool, cacheKey diffCacheKey, work func(context.Context, func(model.FileDiff)) (model.FileDiff, error)) {
 	if !keepExisting {
 		c.vm.CurrentDiff = nil
 	}
@@ -2029,7 +2231,7 @@ func (c *Controller) loadDiffPhasesWithCacheLocked(target string, keepExisting, 
 	previewPublished := false
 	loadLocked(c, &c.diffRequest, func(ctx context.Context) (model.FileDiff, error) {
 		result, err := work(ctx, func(preview model.FileDiff) {
-			previewPresence := lfsDiffLocalPresence(target, preview)
+			previewPresence := lfsDiffPresence(ctx, lfsSvc, target, preview)
 			c.update(func() bool {
 				if c.diffRequest.generation != generation || ctx.Err() != nil {
 					return false
@@ -2043,7 +2245,7 @@ func (c *Controller) loadDiffPhasesWithCacheLocked(target string, keepExisting, 
 		})
 		if err == nil {
 			canCache = cacheable && app.CanCacheDiff(&result)
-			presence = lfsDiffLocalPresence(target, result)
+			presence = lfsDiffPresence(ctx, lfsSvc, target, result)
 		}
 		return result, err
 	}, func(result model.FileDiff, err error) {
@@ -2108,7 +2310,8 @@ func (c *Controller) runIdlePrefetchLocked() {
 		c.compareRequest.cancel != nil || c.historyRequest.cancel != nil || c.changesRequest.cancel != nil {
 		return
 	}
-	services := c.services.Load()
+	hostID := c.selectedHostIDLocked()
+	services := c.servicesForHost(hostID)
 	if services == nil {
 		return
 	}
@@ -2122,7 +2325,7 @@ func (c *Controller) runIdlePrefetchLocked() {
 		if idx := slices.IndexFunc(files, func(f model.FileChange) bool { return f.Path == vm.SelectedFilePath }); idx >= 0 && idx+1 < len(files) {
 			next := files[idx+1]
 			if !next.IsBinary && next.Additions+next.Deletions <= prefetchMaxDiffLines {
-				key := makeDiffCacheKey(target, vm.SelectedCommitHash, vm.CompareCommitHash, next.Path, vm.IgnoreWhitespace, "", nil, false, false)
+				key := makeHostDiffCacheKey(hostID, target, vm.SelectedCommitHash, vm.CompareCommitHash, next.Path, vm.IgnoreWhitespace, "", nil, false, false)
 				if !c.hasCachedDiffLocked(key) {
 					commit, compare, path := vm.SelectedCommitHash, vm.CompareCommitHash, next.Path
 					opts := diff.DiffOptions{Highlight: true, IgnoreWhitespace: vm.IgnoreWhitespace}
@@ -2152,13 +2355,13 @@ func (c *Controller) runIdlePrefetchLocked() {
 		if idx := commitIndex(vm.Commits, vm.SelectedCommitHash); idx >= 0 && idx+1 < len(vm.Commits) {
 			nextHash := vm.Commits[idx+1].Hash
 			repoKey := cmp.Or(vm.SelectedRepoPath, target)
-			if nextHash != "" && !c.hasCachedCommitFilesLocked(repoKey, nextHash) {
+			if nextHash != "" && !c.hasCachedHostCommitFilesLocked(hostID, repoKey, nextHash) {
 				c.startPrefetchLocked(func(ctx context.Context) (func(), error) {
 					files, err := services.History.GetCommitFiles(ctx, target, nextHash)
 					if err != nil {
 						return nil, err
 					}
-					return func() { c.cacheCommitFilesLocked(repoKey, nextHash, files) }, nil
+					return func() { c.cacheHostCommitFilesLocked(hostID, repoKey, nextHash, files) }, nil
 				})
 			}
 		}
@@ -2320,18 +2523,29 @@ func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesO
 	c.vm.BusyMessage = message
 	ctx, cancel := context.WithCancel(c.ctx)
 	c.opCancel = cancel
+	hostID := c.selectedHostIDLocked()
+	svcs := c.servicesForHost(hostID)
 	cacheRepo := refreshRepo
 	if cacheRepo == "" {
 		cacheRepo = target
 	}
 	if changesOnly {
-		c.invalidateWorktreeChangesLocked(cacheRepo)
+		c.invalidateWorktreeChangesLocked(hostID, cacheRepo)
 	} else {
-		c.invalidateWorktreeCacheLocked(cacheRepo)
+		c.invalidateWorktreeCacheLocked(hostID, cacheRepo)
 	}
 	c.startLocked(func() {
 		defer cancel()
-		_, err := os.Stat(filepath.Join(target, ".git"))
+		var err error
+		if svcs == nil || svcs.Workspace == nil {
+			err = errors.New("host is not connected")
+		} else {
+			var exists bool
+			exists, err = svcs.Workspace.CheckPathExists(ctx, target)
+			if err == nil && !exists {
+				err = fmt.Errorf("repository path not found: %s", target)
+			}
+		}
 		if err == nil {
 			err = work(ctx)
 		}
@@ -2340,9 +2554,9 @@ func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesO
 				c.opCancel = nil
 				c.vm.BusyMessage = ""
 				if changesOnly {
-					c.invalidateWorktreeChangesLocked(cacheRepo)
+					c.invalidateWorktreeChangesLocked(hostID, cacheRepo)
 				} else {
-					c.invalidateWorktreeCacheLocked(cacheRepo)
+					c.invalidateWorktreeCacheLocked(hostID, cacheRepo)
 				}
 				if complete != nil {
 					complete(err)
@@ -2358,29 +2572,31 @@ func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesO
 		}
 
 		// Kick off pane reload in parallel with workspace.RefreshRepo when the active
-		// worktree still exists on disk (removed worktrees wait for syncReposLocked).
+		// worktree still exists (removed worktrees wait for syncHostReposLocked).
 		c.mu.Lock()
 		selectedWT := ""
-		if c.vm.SelectedRepoPath == refreshRepo {
+		if c.selectedHostIDLocked() == hostID && c.vm.SelectedRepoPath == refreshRepo {
 			selectedWT = c.vm.SelectedWorktreePath
 		}
 		c.mu.Unlock()
 		canEarlyReload := false
-		if selectedWT != "" {
-			_, statErr := os.Stat(selectedWT)
-			canEarlyReload = statErr == nil
+		if selectedWT != "" && svcs != nil && svcs.Workspace != nil {
+			exists, statErr := svcs.Workspace.CheckPathExists(c.ctx, selectedWT)
+			canEarlyReload = statErr == nil && exists
 		}
 
 		reloadedEarly := false
 		if canEarlyReload {
 			c.change(func() {
 				if changesOnly {
-					c.invalidateWorktreeChangesLocked(cacheRepo)
+					c.invalidateWorktreeChangesLocked(hostID, cacheRepo)
 				} else {
-					c.invalidateWorktreeCacheLocked(cacheRepo)
+					c.invalidateWorktreeCacheLocked(hostID, cacheRepo)
 				}
-				c.watcher.Suppress(refreshRepo, app.WatcherEchoWindow)
-				if c.vm.SelectedRepoPath == refreshRepo && c.vm.SelectedWorktreePath == selectedWT {
+				if hostID == app.LocalHostID {
+					c.watcher.Suppress(refreshRepo, app.WatcherEchoWindow)
+				}
+				if c.selectedHostIDLocked() == hostID && c.vm.SelectedRepoPath == refreshRepo && c.vm.SelectedWorktreePath == selectedWT {
 					reloadedEarly = true
 					c.vm.Changes = nil
 					c.vm.StagedChangeCount = 0
@@ -2394,25 +2610,32 @@ func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesO
 			})
 		}
 
-		ws := c.services.Load().Workspace
-		_, refreshErr := ws.RefreshRepo(c.ctx, refreshRepo)
-		repos := ws.GetCached()
+		var refreshErr error
+		var repos []model.RepoSummary
+		var ws app.WorkspaceService
+		if svcs != nil && svcs.Workspace != nil {
+			ws = svcs.Workspace
+			_, refreshErr = ws.RefreshRepo(c.ctx, refreshRepo)
+			repos = ws.GetCached()
+		}
 		c.change(func() {
 			c.opCancel = nil
 			c.vm.BusyMessage = ""
 			if !reloadedEarly {
 				if changesOnly {
-					c.invalidateWorktreeChangesLocked(cacheRepo)
+					c.invalidateWorktreeChangesLocked(hostID, cacheRepo)
 				} else {
-					c.invalidateWorktreeCacheLocked(cacheRepo)
+					c.invalidateWorktreeCacheLocked(hostID, cacheRepo)
 				}
 			}
-			c.watcher.Suppress(refreshRepo, app.WatcherEchoWindow)
-			prevWT := c.vm.SelectedWorktreePath
-			if ws == c.services.Load().Workspace {
-				c.syncReposLocked(repos)
+			if hostID == app.LocalHostID {
+				c.watcher.Suppress(refreshRepo, app.WatcherEchoWindow)
 			}
-			if !reloadedEarly && c.vm.SelectedRepoPath == refreshRepo && c.vm.SelectedWorktreePath == prevWT {
+			prevWT := c.vm.SelectedWorktreePath
+			if cur := c.servicesForHost(hostID); cur != nil && ws == cur.Workspace {
+				c.syncHostReposLocked(hostID, repos)
+			}
+			if !reloadedEarly && c.selectedHostIDLocked() == hostID && c.vm.SelectedRepoPath == refreshRepo && c.vm.SelectedWorktreePath == prevWT {
 				c.vm.Changes = nil
 				c.vm.StagedChangeCount = 0
 				c.vm.ChangesRevision++
@@ -2436,53 +2659,145 @@ func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesO
 }
 
 func (c *Controller) batch(group, operation string) {
+	if group != "" {
+		c.batchHost(c.selectedHostIDLocked(), group, operation)
+		return
+	}
+	c.batchHost("", "", operation)
+}
+
+func (c *Controller) batchHost(hostID, group, operation string) {
 	c.update(func() bool {
 		if c.vm.BusyMessage != "" {
 			return false
 		}
-		var paths []string
-		for _, repo := range c.repos {
-			if group == "" || repo.Group == group {
-				paths = append(paths, repo.Path)
+		type hostTarget struct {
+			hostID string
+			ws     app.WorkspaceService
+			paths  []string
+		}
+		var targets []hostTarget
+		totalPaths := 0
+
+		collectHost := func(hid string, repos []model.RepoSummary) {
+			svcs := c.servicesForHost(hid)
+			if svcs == nil || svcs.Workspace == nil {
+				return
+			}
+			var paths []string
+			for _, repo := range repos {
+				if group == "" || repo.Group == group {
+					paths = append(paths, repo.Path)
+				}
+			}
+			if len(paths) > 0 {
+				targets = append(targets, hostTarget{hostID: hid, ws: svcs.Workspace, paths: paths})
+				totalPaths += len(paths)
 			}
 		}
-		if len(paths) == 0 {
+
+		if hostID == "" {
+			collectHost(app.LocalHostID, c.repos)
+			for _, snap := range c.hostSnapshots {
+				if snap.IsLocal || snap.Status != app.HostOnline {
+					continue
+				}
+				collectHost(snap.Meta.ID, snap.Repos)
+			}
+		} else if hostID == app.LocalHostID {
+			collectHost(app.LocalHostID, c.repos)
+		} else if snap, ok := c.hostSnapshotLocked(hostID); ok && snap.Status == app.HostOnline {
+			collectHost(hostID, snap.Repos)
+		}
+
+		if totalPaths == 0 {
 			return false
 		}
-		for _, repo := range paths {
-			c.invalidateWorktreeCacheLocked(repo)
+		for _, t := range targets {
+			for _, repo := range t.paths {
+				c.invalidateWorktreeCacheLocked(t.hostID, repo)
+			}
 		}
 		if c.vm.Toast != nil && c.vm.Toast.BatchReport {
 			c.dismissToastLocked()
 		}
 		c.batchStarted = time.Now()
 		c.vm.BatchRunning, c.vm.LastBatch = true, nil
-		c.vm.BatchProgress = &model.BatchProgress{Operation: operation, Total: len(paths)}
+		c.vm.BatchProgress = &model.BatchProgress{Operation: operation, Total: totalPaths}
 		c.vm.BusyMessage = "Fetching repositories…"
-		ws := c.services.Load().Workspace
-		work := ws.BatchFetch
 		if operation == "pull" {
 			c.vm.BusyMessage = "Pulling repositories…"
-			work = ws.BatchPullFF
 		}
 		ctx, cancel := context.WithCancel(c.ctx)
 		c.opCancel = cancel
 		c.startLocked(func() {
 			defer cancel()
-			result, err := work(ctx, paths)
-			repos := ws.GetCached()
+			type hostOutcome struct {
+				hostID string
+				ws     app.WorkspaceService
+				paths  []string
+				res    model.BatchResult
+				repos  []model.RepoSummary
+				err    error
+			}
+			outcomes := make([]hostOutcome, len(targets))
+			var wg sync.WaitGroup
+			for i, t := range targets {
+				i, t := i, t
+				wg.Go(func() {
+					var res model.BatchResult
+					var err error
+					if operation == "pull" {
+						res, err = t.ws.BatchPullFF(ctx, t.paths)
+					} else if group == "" && c.remoteMgr != nil {
+						res, err = c.remoteMgr.FetchHost(ctx, t.hostID)
+					} else {
+						res, err = t.ws.BatchFetch(ctx, t.paths)
+					}
+					outcomes[i] = hostOutcome{
+						hostID: t.hostID,
+						ws:     t.ws,
+						paths:  t.paths,
+						res:    res,
+						repos:  t.ws.GetCached(),
+						err:    err,
+					}
+				})
+			}
+			wg.Wait()
+
+			merged := model.BatchResult{
+				Operation: operation,
+			}
+			var errs []error
+			for _, o := range outcomes {
+				merged.Succeeded += o.res.Succeeded
+				merged.Failed += o.res.Failed
+				merged.Skipped += o.res.Skipped
+				merged.Items = append(merged.Items, o.res.Items...)
+				if o.err != nil {
+					errs = append(errs, o.err)
+				}
+			}
+			err := errors.Join(errs...)
 			c.change(func() {
 				c.opCancel = nil
-				for _, repo := range paths {
-					c.invalidateWorktreeCacheLocked(repo)
+				reloadedSelected := false
+				for _, o := range outcomes {
+					for _, repo := range o.paths {
+						c.invalidateWorktreeCacheLocked(o.hostID, repo)
+					}
+					if cur := c.servicesForHost(o.hostID); cur != nil && o.ws == cur.Workspace {
+						c.syncHostReposLocked(o.hostID, o.repos)
+					}
+					if c.selectedHostIDLocked() == o.hostID && slices.Contains(o.paths, c.vm.SelectedRepoPath) {
+						reloadedSelected = true
+					}
 				}
 				c.vm.BatchRunning, c.vm.BusyMessage = false, ""
-				c.vm.BatchProgress = &model.BatchProgress{Operation: operation, Completed: len(result.Items), Total: len(paths)}
-				c.vm.LastBatch = &result
-				if ws == c.services.Load().Workspace {
-					c.syncReposLocked(repos)
-				}
-				if slices.Contains(paths, c.vm.SelectedRepoPath) {
+				c.vm.BatchProgress = &model.BatchProgress{Operation: operation, Completed: len(merged.Items), Total: totalPaths}
+				c.vm.LastBatch = &merged
+				if reloadedSelected {
 					c.vm.Changes = nil
 					c.vm.StagedChangeCount = 0
 					c.vm.ChangesRevision++
@@ -2498,12 +2813,12 @@ func (c *Controller) batch(group, operation string) {
 					return
 				}
 				kind := views.ToastSuccess
-				if result.Failed > 0 || result.Skipped > 0 {
+				if merged.Failed > 0 || merged.Skipped > 0 {
 					kind = views.ToastWarn
 				}
 				c.setToastLocked(views.ToastMessage{Kind: kind, BatchReport: kind == views.ToastWarn,
 					Text: fmt.Sprintf("Batch %s finished (%d succeeded, %d failed, %d skipped).",
-						operation, result.Succeeded, result.Failed, result.Skipped)})
+						operation, merged.Succeeded, merged.Failed, merged.Skipped)})
 			})
 		})
 		return true
@@ -2541,9 +2856,13 @@ func (c *Controller) stagePaths(paths []string, unstage bool) {
 		if len(matched) == 0 {
 			return false
 		}
-		target, service, message := c.vm.SelectedWorktreePath, c.services.Load().Diff.StageFiles, "Staging files…"
+		svcs := c.activeServicesLocked()
+		if svcs == nil || svcs.Diff == nil {
+			return false
+		}
+		target, service, message := c.vm.SelectedWorktreePath, svcs.Diff.StageFiles, "Staging files…"
 		if unstage {
-			service, message = c.services.Load().Diff.UnstageFiles, "Unstaging files…"
+			service, message = svcs.Diff.UnstageFiles, "Unstaging files…"
 		}
 		c.writeChangesLocked(target, message, func(ctx context.Context) error { return service(ctx, target, matched) }, nil)
 		return true
@@ -2573,9 +2892,13 @@ func (c *Controller) stage(path *string, dir string, unstage bool) {
 		if len(paths) == 0 {
 			return false
 		}
-		target, service, message := c.vm.SelectedWorktreePath, c.services.Load().Diff.StageFiles, "Staging files…"
+		svcs := c.activeServicesLocked()
+		if svcs == nil || svcs.Diff == nil {
+			return false
+		}
+		target, service, message := c.vm.SelectedWorktreePath, svcs.Diff.StageFiles, "Staging files…"
 		if unstage {
-			service, message = c.services.Load().Diff.UnstageFiles, "Unstaging files…"
+			service, message = svcs.Diff.UnstageFiles, "Unstaging files…"
 		}
 		c.writeChangesLocked(target, message, func(ctx context.Context) error { return service(ctx, target, paths) }, nil)
 		return true
@@ -2594,10 +2917,14 @@ func (c *Controller) stageHunk(hunk model.DiffHunk, unstage bool) {
 		if index < 0 {
 			return false
 		}
+		svcs := c.activeServicesLocked()
+		if svcs == nil || svcs.Diff == nil {
+			return false
+		}
 		target, path := c.vm.SelectedWorktreePath, c.vm.SelectedFilePath
 		currentHunk := c.vm.CurrentDiff.Hunks[index]
 		c.writeChangesLocked(target, "Applying hunk to the index…", func(ctx context.Context) error {
-			return c.services.Load().Diff.StageHunk(ctx, target, path, currentHunk, unstage)
+			return svcs.Diff.StageHunk(ctx, target, path, currentHunk, unstage)
 		}, nil)
 		return true
 	})
@@ -2615,10 +2942,14 @@ func (c *Controller) discardHunk(hunk model.DiffHunk) {
 		if index < 0 {
 			return false
 		}
+		svcs := c.activeServicesLocked()
+		if svcs == nil || svcs.Diff == nil {
+			return false
+		}
 		target, path := c.vm.SelectedWorktreePath, c.vm.SelectedFilePath
 		currentHunk := c.vm.CurrentDiff.Hunks[index]
 		c.writeChangesLocked(target, "Discarding hunk…", func(ctx context.Context) error {
-			return c.services.Load().Diff.DiscardHunk(ctx, target, path, currentHunk)
+			return svcs.Diff.DiscardHunk(ctx, target, path, currentHunk)
 		}, func(err error) {
 			if err == nil {
 				c.toastLocked(views.ToastSuccess, "Discarded hunk.")
@@ -2725,9 +3056,13 @@ func (c *Controller) confirmDiscard() {
 				return true
 			}
 		}
+		svcs := c.activeServicesLocked()
+		if svcs == nil || svcs.Diff == nil {
+			return false
+		}
 		target := c.vm.SelectedWorktreePath
 		c.writeChangesLocked(target, "Discarding changes…", func(ctx context.Context) error {
-			return c.services.Load().Diff.DiscardFiles(ctx, target, paths)
+			return svcs.Diff.DiscardFiles(ctx, target, paths)
 		}, nil)
 		return true
 	})
@@ -2793,10 +3128,14 @@ func (c *Controller) commitWithPush(pushAfter bool) {
 				c.vm.Amend = false
 			}
 		}
+		svcs := c.activeServicesLocked()
+		if svcs == nil || svcs.Diff == nil {
+			return false
+		}
 		c.vm.Committing = true
 		committed, pushed := false, false
 		c.writeLocked(target, "Committing…", func(ctx context.Context) error {
-			if _, err := c.services.Load().Diff.Commit(ctx, target, opts); err != nil {
+			if _, err := svcs.Diff.Commit(ctx, target, opts); err != nil {
 				return err
 			}
 			committed = true
@@ -2817,7 +3156,7 @@ func (c *Controller) commitWithPush(pushAfter bool) {
 				return nil
 			}
 			pushed = true
-			_, err := c.services.Load().Diff.Push(ctx, target, diff.PushOptions{})
+			_, err := svcs.Diff.Push(ctx, target, diff.PushOptions{})
 			return err
 		}, func(err error) {
 			c.vm.Committing, c.vm.Pushing, c.vm.SyncRunning = false, false, false
@@ -2844,10 +3183,14 @@ func (c *Controller) pushLocked() bool {
 	if !c.canWriteLocked() {
 		return false
 	}
+	svcs := c.activeServicesLocked()
+	if svcs == nil || svcs.Diff == nil {
+		return false
+	}
 	target := c.vm.SelectedWorktreePath
 	c.vm.Pushing, c.vm.SyncRunning = true, true
 	c.writeLocked(target, "Pushing…", func(ctx context.Context) error {
-		_, err := c.services.Load().Diff.Push(ctx, target, diff.PushOptions{})
+		_, err := svcs.Diff.Push(ctx, target, diff.PushOptions{})
 		return err
 	}, func(err error) {
 		c.vm.Pushing, c.vm.SyncRunning = false, false
@@ -2859,8 +3202,8 @@ func (c *Controller) pushLocked() bool {
 }
 
 func (c *Controller) OpenMR() {
-	c.openTarget(func(ctx context.Context, target string) error {
-		url, err := c.services.Load().Diff.BuildMRURL(ctx, target, "")
+	c.openTargetWithHost(func(ctx context.Context, _ string, target string, svcs *app.Services) error {
+		url, err := svcs.Diff.BuildMRURL(ctx, target, "")
 		if err != nil {
 			return err
 		}
@@ -2869,22 +3212,31 @@ func (c *Controller) OpenMR() {
 }
 
 func (c *Controller) openExternalApp(appName string) {
-	c.openTarget(func(ctx context.Context, target string) error {
-		return c.services.Load().External.OpenExternalApp(ctx, target, appName)
+	c.openTargetWithHost(func(ctx context.Context, hostID, target string, svcs *app.Services) error {
+		if hostID != app.LocalHostID {
+			return c.openRemoteExternal(ctx, hostID, target, workspace.ToolEditor, appName)
+		}
+		return svcs.External.OpenExternalApp(ctx, target, appName)
 	})
 }
 
 func (c *Controller) openExternal(tool workspace.ExternalTool) {
-	c.openTarget(func(ctx context.Context, target string) error {
-		return c.services.Load().External.OpenExternal(ctx, target, tool)
+	c.openTargetWithHost(func(ctx context.Context, hostID, target string, svcs *app.Services) error {
+		if hostID != app.LocalHostID {
+			return c.openRemoteExternal(ctx, hostID, target, tool, "")
+		}
+		return svcs.External.OpenExternal(ctx, target, tool)
 	})
 }
 
-func (c *Controller) openTarget(open func(context.Context, string) error) {
+func (c *Controller) openTargetWithHost(open func(context.Context, string, string, *app.Services) error) {
 	c.update(func() bool {
-		if path := c.vm.SelectedWorktreePath; path != "" {
+		path := c.vm.SelectedWorktreePath
+		hostID := c.selectedHostIDLocked()
+		svcs := c.servicesForHost(hostID)
+		if path != "" && svcs != nil {
 			c.startLocked(func() {
-				if err := open(c.ctx, path); err != nil {
+				if err := open(c.ctx, hostID, path, svcs); err != nil {
 					c.change(func() { c.showErrorLocked(err) })
 				}
 			})
@@ -2914,13 +3266,24 @@ func (c *Controller) closeHealthLocked() {
 
 func (c *Controller) loadHealthLocked() {
 	repo := c.vm.SelectedRepoPath
+	hostID := c.selectedHostIDLocked()
+	svcs := c.servicesForHost(hostID)
+	if svcs == nil || svcs.Health == nil {
+		c.vm.HealthLoading = false
+		return
+	}
 	c.vm.HealthLoading = true
 	loadLocked(c, &c.healthRequest, func(ctx context.Context) (model.HealthReport, error) {
-		return c.services.Load().Health.CheckRepo(gitexec.WithBackground(ctx), repo)
+		return svcs.Health.CheckRepo(gitexec.WithBackground(ctx), repo)
 	}, func(report model.HealthReport, err error) {
 		c.vm.HealthLoading, c.vm.HealthReport = false, &report
-		c.healthStatus[repo] = report.Status
-		c.syncReposLocked(slices.Clone(c.repos))
+		c.healthStatus[views.HostScopedKey(hostID, repo)] = report.Status
+		if hostID == app.LocalHostID {
+			c.syncReposLocked(slices.Clone(c.repos))
+			c.syncLocalHostStateLocked(false, true, false)
+		} else if snap, ok := c.hostSnapshotLocked(hostID); ok {
+			c.syncHostReposLocked(hostID, slices.Clone(snap.Repos))
+		}
 		c.showErrorLocked(err)
 	})
 }
@@ -2928,6 +3291,10 @@ func (c *Controller) loadHealthLocked() {
 func (c *Controller) runMaintenance() {
 	c.update(func() bool {
 		if !c.canWriteLocked() || !c.vm.HealthModalOpen || c.vm.HealthLoading || c.vm.HealthReport == nil {
+			return false
+		}
+		svcs := c.activeServicesLocked()
+		if svcs == nil || svcs.Health == nil {
 			return false
 		}
 		repo, id, opts := c.vm.SelectedRepoPath, c.healthModalID, c.vm.MaintenanceOpts
@@ -2939,7 +3306,7 @@ func (c *Controller) runMaintenance() {
 		}
 		var result *model.MaintenanceResult
 		c.runLocked(repo, "Running repository maintenance…", refreshRepo, func(ctx context.Context) error {
-			value, err := c.services.Load().Health.RunMaintenance(ctx, repo, opts)
+			value, err := svcs.Health.RunMaintenance(ctx, repo, opts)
 			result = &value
 			return err
 		}, func(err error) {
@@ -2997,10 +3364,14 @@ func (c *Controller) createWorktree(branch, baseRef, targetPath string, newBranc
 		if !c.canWriteLocked() || c.vm.WorktreeModalMode != "create" {
 			return false
 		}
+		svcs := c.activeServicesLocked()
+		if svcs == nil || svcs.Worktree == nil {
+			return false
+		}
 		repo, id := c.vm.SelectedRepoPath, c.worktreeModalID
 		c.vm.WorktreeError = ""
 		c.writeLocked(repo, "Creating worktree…", func(ctx context.Context) error {
-			_, err := c.services.Load().Worktree.Create(ctx, repo, worktree.CreateOptions{
+			_, err := svcs.Worktree.Create(ctx, repo, worktree.CreateOptions{
 				Branch: branch, NewBranch: newBranch, BaseRef: baseRef, TargetPath: targetPath,
 			})
 			return err
@@ -3015,13 +3386,17 @@ func (c *Controller) removeWorktree(force, deleteBranch bool) {
 		if !c.canWriteLocked() || c.vm.WorktreeModalMode != "remove" || target == nil {
 			return false
 		}
+		svcs := c.activeServicesLocked()
+		if svcs == nil || svcs.Worktree == nil {
+			return false
+		}
 		// The first attempt always asks Git to check safety. Only a dirty
 		// rejection can enable the destructive confirmation on retry.
 		force = force && c.vm.WorktreeForceConfirm
 		repo, id := c.vm.SelectedRepoPath, c.worktreeModalID
 		c.vm.WorktreeError = ""
 		c.writeLocked(repo, "Removing worktree…", func(ctx context.Context) error {
-			return c.services.Load().Worktree.SafeRemove(ctx, repo, target.Path, worktree.RemoveOptions{
+			return svcs.Worktree.SafeRemove(ctx, repo, target.Path, worktree.RemoveOptions{
 				Force: force, DeleteBranch: deleteBranch, DeleteOnlyIfMerged: true,
 			})
 		}, func(err error) { c.finishWorktreeLocked(id, "Worktree removed.", err) })

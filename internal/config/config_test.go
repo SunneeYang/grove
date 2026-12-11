@@ -36,9 +36,10 @@ func TestLoadDefaultMissing(t *testing.T) {
 			CleanableRefPrefixes: []string{"refs/t3/", "refs/jj/", "refs/codex/", "refs/codex-backup/"},
 			ProtectedRefPrefixes: []string{"refs/heads/", "refs/remotes/", "refs/tags/", "refs/stash", "refs/orca/", "refs/archive/"},
 		},
-		External: ExternalConfig{Editor: "Cursor", GitGUI: "Fork", Terminal: "Terminal"},
-		Groups:   GroupsConfig{Order: []string{"pineapple", "miwu", "common", "other"}, HiddenRepos: []string{}},
-		Git:      GitConfig{Source: GitSourceAuto},
+		External:     ExternalConfig{Editor: "Cursor", GitGUI: "Fork", Terminal: "Terminal"},
+		Groups:       GroupsConfig{Order: []string{"pineapple", "miwu", "common", "other"}, HiddenRepos: []string{}},
+		Git:          GitConfig{Source: GitSourceAuto},
+		RemoteServer: RemoteServerConfig{Port: DefaultRemoteServerPort},
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("LoadDefault() = %+v, want %+v", cfg, want)
@@ -528,6 +529,144 @@ ssh_key_path = " ~/.ssh/id_ed25519 "
 			cfg.Git = tc.git
 			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.sub) {
 				t.Fatalf("Validate(%+v) = %v, want error containing %q", tc.git, err, tc.sub)
+			}
+		})
+	}
+}
+
+func TestRemoteConfigRoundTripCloneAndNoRemoteHomeExpansion(t *testing.T) {
+	home := testHome(t)
+	path := filepath.Join(home, "grove.toml")
+
+	// Omitted [remote_server] and [[hosts]] keep full backward compatibility.
+	if err := os.WriteFile(path, []byte("roots = [\"~/work\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy.RemoteServer.Enabled || legacy.RemoteServer.Port != DefaultRemoteServerPort || len(legacy.RemoteServer.ListenAddrs) != 0 || len(legacy.Hosts) != 0 {
+		t.Fatalf("legacy load remote config = server:%+v hosts:%+v", legacy.RemoteServer, legacy.Hosts)
+	}
+
+	raw := `
+roots = ["~/local-work"]
+
+[remote_server]
+enabled = true
+port = 0
+listen_addrs = ["100.64.0.12", "192.168.1.5:29418"]
+
+[[hosts]]
+id = "win-workstation"
+name = "Windows Workstation"
+kind = "PEER"
+enabled = true
+address = "100.64.0.12:29418"
+cert_fingerprint = "sha256:9a3f"
+
+[[hosts]]
+id = "linux-build-01"
+name = "Linux Build Server"
+kind = "ssh"
+enabled = true
+ssh_target = "dev@build-01"
+roots = ["~/work", "/srv/repos"]
+allow_auto_start = true
+remote_bin = "~/.grove/bin/grove"
+upload_source = "https://mirror.internal/grove.tar.gz"
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.RemoteServer.Port != DefaultRemoteServerPort || !loaded.RemoteServer.Enabled {
+		t.Fatalf("loaded.RemoteServer = %+v", loaded.RemoteServer)
+	}
+	if len(loaded.Hosts) != 2 {
+		t.Fatalf("len(loaded.Hosts) = %d, want 2", len(loaded.Hosts))
+	}
+	if loaded.Hosts[0].Kind != HostKindPeer || loaded.Hosts[0].Address != "100.64.0.12:29418" {
+		t.Fatalf("peer host = %+v", loaded.Hosts[0])
+	}
+	sshHost := loaded.Hosts[1]
+	// Remote tildes MUST NOT be expanded using local HOME.
+	if sshHost.Roots[0] != "~/work" || sshHost.RemoteBin != "~/.grove/bin/grove" {
+		t.Fatalf("remote tilde paths were expanded: roots=%v remote_bin=%q", sshHost.Roots, sshHost.RemoteBin)
+	}
+	if loaded.Roots[0] != filepath.Join(home, "local-work") {
+		t.Fatalf("local root was not expanded: %q", loaded.Roots[0])
+	}
+
+	// Save & reload round-trip.
+	if err := Save(path, loaded); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(reloaded.RemoteServer, loaded.RemoteServer) || !reflect.DeepEqual(reloaded.Hosts, loaded.Hosts) {
+		t.Fatalf("round-trip mismatch:\ngot  server=%+v hosts=%+v\nwant server=%+v hosts=%+v",
+			reloaded.RemoteServer, reloaded.Hosts, loaded.RemoteServer, loaded.Hosts)
+	}
+
+	// Clone deep-copies ListenAddrs, Hosts, and each HostConfig.Roots.
+	clone := reloaded.Clone()
+	clone.RemoteServer.ListenAddrs[0] = "127.0.0.1"
+	clone.Hosts[0].Name = "Mutated"
+	clone.Hosts[1].Roots[0] = "/mutated"
+	if reloaded.RemoteServer.ListenAddrs[0] != "100.64.0.12" {
+		t.Fatalf("Clone aliased RemoteServer.ListenAddrs: %v", reloaded.RemoteServer.ListenAddrs)
+	}
+	if reloaded.Hosts[0].Name != "Windows Workstation" || reloaded.Hosts[1].Roots[0] != "~/work" {
+		t.Fatalf("Clone aliased Hosts: %+v", reloaded.Hosts)
+	}
+}
+
+func TestRemoteConfigValidation(t *testing.T) {
+	validPeer := HostConfig{ID: "win", Name: "Win", Kind: HostKindPeer, Enabled: true, Address: "100.64.0.12:29418"}
+	validSSH := HostConfig{ID: "lin", Name: "Lin", Kind: HostKindSSH, Enabled: true, SSHTarget: "dev@build-01"}
+
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+		sub    string
+	}{
+		{"port_negative", func(c *Config) { c.RemoteServer.Port = -1 }, "remote_server.port"},
+		{"port_too_high", func(c *Config) { c.RemoteServer.Port = 65536 }, "remote_server.port"},
+		{"listen_addr_empty", func(c *Config) { c.RemoteServer.ListenAddrs = []string{"  "} }, "remote_server.listen_addrs"},
+		{"listen_addr_ctrl", func(c *Config) { c.RemoteServer.ListenAddrs = []string{"127.0.0.1\n"} }, "remote_server.listen_addrs"},
+		{"host_empty_id", func(c *Config) { h := validPeer; h.ID = " "; c.Hosts = []HostConfig{h} }, "hosts[0].id"},
+		{"host_local_id", func(c *Config) { h := validPeer; h.ID = "local"; c.Hosts = []HostConfig{h} }, "local"},
+		{"host_dup_id", func(c *Config) { c.Hosts = []HostConfig{validPeer, validPeer} }, "duplicated"},
+		{"host_ctrl_id", func(c *Config) { h := validPeer; h.ID = "win\x001"; c.Hosts = []HostConfig{h} }, "hosts[0].id"},
+		{"host_ctrl_name", func(c *Config) { h := validPeer; h.Name = "Win\x1b"; c.Hosts = []HostConfig{h} }, "hosts[0].name"},
+		{"host_bad_kind", func(c *Config) { h := validPeer; h.Kind = "rdp"; c.Hosts = []HostConfig{h} }, "hosts[0].kind"},
+		{"peer_missing_addr", func(c *Config) { h := validPeer; h.Address = ""; c.Hosts = []HostConfig{h} }, "hosts[0].address"},
+		{"peer_ctrl_addr", func(c *Config) { h := validPeer; h.Address = "1.2.3.4\r"; c.Hosts = []HostConfig{h} }, "hosts[0].address"},
+		{"peer_ctrl_fp", func(c *Config) { h := validPeer; h.CertFingerprint = "sha256:ab\x00"; c.Hosts = []HostConfig{h} }, "cert_fingerprint"},
+		{"ssh_missing_target", func(c *Config) { h := validSSH; h.SSHTarget = ""; c.Hosts = []HostConfig{h} }, "ssh_target"},
+		{"ssh_dash_target", func(c *Config) { h := validSSH; h.SSHTarget = "-oProxyCommand=evil"; c.Hosts = []HostConfig{h} }, "ssh_target"},
+		{"ssh_space_target", func(c *Config) { h := validSSH; h.SSHTarget = "dev@host extra"; c.Hosts = []HostConfig{h} }, "ssh_target"},
+		{"ssh_tab_target", func(c *Config) { h := validSSH; h.SSHTarget = "dev@host\t"; c.Hosts = []HostConfig{h} }, "ssh_target"},
+		{"ssh_ctrl_target", func(c *Config) { h := validSSH; h.SSHTarget = "dev@host\x00"; c.Hosts = []HostConfig{h} }, "ssh_target"},
+		{"remote_bin_nul", func(c *Config) { h := validSSH; h.RemoteBin = "/usr/bin/grove\x00"; c.Hosts = []HostConfig{h} }, "remote_bin"},
+		{"upload_source_ctrl", func(c *Config) { h := validSSH; h.UploadSource = "https://x\n"; c.Hosts = []HostConfig{h} }, "upload_source"},
+		{"host_root_empty", func(c *Config) { h := validSSH; h.Roots = []string{""}; c.Hosts = []HostConfig{h} }, "roots"},
+		{"host_root_ctrl", func(c *Config) { h := validSSH; h.Roots = []string{"/work\x00a"}; c.Hosts = []HostConfig{h} }, "roots"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			tc.mutate(cfg)
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.sub) {
+				t.Fatalf("Validate() = %v, want error containing %q", err, tc.sub)
 			}
 		})
 	}

@@ -37,8 +37,12 @@ func (c *Controller) activateTag(tag model.TagInfo) {
 		}
 		d := *c.vm.ActionDialog
 		target := c.vm.SelectedWorktreePath
+		svcs := c.activeServicesLocked()
+		if svcs == nil || svcs.History == nil {
+			return true
+		}
 		loadLocked(c, &c.tagDetailRequest, func(ctx context.Context) (model.CommitItem, error) {
-			return c.services.Load().History.GetCommitDetail(ctx, target, d.Base)
+			return svcs.History.GetCommitDetail(ctx, target, d.Base)
 		}, func(detail model.CommitItem, err error) {
 			if err != nil {
 				return
@@ -85,11 +89,14 @@ func (c *Controller) activateRef(b model.BranchInfo) {
 
 func (c *Controller) runCheckoutLocked(d views.ActionDialog, saveStash bool) {
 	target := c.vm.SelectedWorktreePath
+	services := c.activeServicesLocked()
+	if services == nil {
+		return
+	}
 	var outcome app.CheckoutOutcome
 	var guard views.ActionDialog
 	c.vm.SyncRunning = true
 	c.writeLocked(target, "Checking out…", func(ctx context.Context) error {
-		services := c.services.Load()
 		var err error
 		outcome, err = app.ExecuteCheckout(ctx, services.Branch, services.Worktree, app.CheckoutRequest{
 			TargetPath: target,

@@ -109,3 +109,22 @@ func TestMatchesRepoAndBuildRepoGroups(t *testing.T) {
 		t.Fatalf("expected 0 groups, got %+v", empty)
 	}
 }
+
+func TestMatchesHostRepo(t *testing.T) {
+	repo := model.RepoSummary{
+		Group:         "Core",
+		Name:          "grove",
+		Branch:        "main",
+		StagedCount:   1,
+		WorktreeCount: 2,
+	}
+	if !MatchesHostRepo("Windows Workstation", repo, FilterDirty, []string{"win", "grove"}) {
+		t.Fatal("expected MatchesHostRepo to match host name + repo name")
+	}
+	if MatchesHostRepo("Windows Workstation", repo, FilterDirty, []string{"linux", "grove"}) {
+		t.Fatal("expected MatchesHostRepo to reject non-matching host term")
+	}
+	if MatchesHostRepo("Windows Workstation", repo, FilterHealth, []string{"win"}) {
+		t.Fatal("expected FilterHealth to still gate MatchesHostRepo")
+	}
+}

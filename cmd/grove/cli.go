@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,17 +13,68 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	groveapp "grove/internal/app"
+	"grove/internal/app/remotepath"
+	"grove/internal/config"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/model"
+	remoteruntime "grove/internal/remote/runtime"
+	remotessh "grove/internal/remote/ssh"
 )
+
+// cliSSHBootstrapperFactory allows tests to inject a mock SSH runner/bootstrapper for CLI --host tests.
+var cliSSHBootstrapperFactory func(config.HostConfig) *remotessh.Bootstrapper
+
+func dialHostForCLI(ctx context.Context, cfg *config.Config, hostID string, bus *eventbus.Bus) (*groveapp.Services, func(), error) {
+	var target *config.HostConfig
+	for i := range cfg.Hosts {
+		if cfg.Hosts[i].ID == hostID {
+			target = &cfg.Hosts[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, nil, fmt.Errorf("remote host %q not found in config", hostID)
+	}
+	var bootFactory func() *remotessh.Bootstrapper
+	if cliSSHBootstrapperFactory != nil {
+		hc := *target
+		bootFactory = func() *remotessh.Bootstrapper {
+			return cliSSHBootstrapperFactory(hc)
+		}
+	}
+	mgr := remoteruntime.NewManager(remoteruntime.Options{
+		Config:              cfg,
+		LocalBus:            bus,
+		ClientVersion:       groveSidecarVersion,
+		AuthStoreDir:        peerAuthDirOverride,
+		BootstrapperFactory: bootFactory,
+		// Callbacks.SSHConsent is nil so CLI fails closed on unapproved SSH upload/start.
+	})
+	svc, _, closeSession, err := mgr.ConnectOneShot(ctx, *target)
+	if err != nil {
+		mgr.Close()
+		if errors.Is(err, remotessh.ErrConsentRequired) {
+			return nil, nil, fmt.Errorf("ssh host %q requires interactive confirmation before uploading or starting grove remote-serve; approve in Grove TUI/GUI or set allow_auto_start = true once a compatible remote binary is installed: %w", target.ID, err)
+		}
+		return nil, nil, err
+	}
+	cleanup := func() {
+		if closeSession != nil {
+			closeSession()
+		}
+		mgr.Close()
+	}
+	return svc, cleanup, nil
+}
 
 const usage = `Grove manages Git repositories and worktrees.
 
 Usage
   grove [--config <path>] [group]
-  grove status|dirty|fetch|health [group]
-  grove clean [options] [group]
+  grove [--host <id>] status|dirty|fetch|health [group]
+  grove [--host <id>] clean [options] [group]
   grove [--config <path>] serve --stdio
+  grove [--config <path>] remote-serve (--stdio | --daemon | --listen <addr>... | --protocol-info) [--socket <path>]
   grove -h | --help
 
 Commands
@@ -34,6 +84,10 @@ Commands
   health             Check repository storage, worktrees, refs and config
   clean              Run repository maintenance
   serve              Run JSON-RPC 2.0 sidecar over stdio (--stdio)
+  remote-serve       Run multi-host remote control plane (--stdio, --daemon, --listen, --protocol-info)
+
+Remote options
+  --host <id>        Run CLI command against a configured remote host
 
 Clean options
   --dry-run          Preview maintenance and list refs eligible for deletion
@@ -49,18 +103,23 @@ settings and runs automatic GC. Supplying any of --prune-lfs,
 `
 
 type cliOptions struct {
-	command     string
-	group       string
-	config      string
-	help        bool
-	stdio       bool
-	maintenance model.MaintenanceOptions
+	command      string
+	group        string
+	config       string
+	host         string
+	help         bool
+	stdio        bool
+	daemon       bool
+	protocolInfo bool
+	socket       string
+	listenAddrs  []string
+	maintenance  model.MaintenanceOptions
 }
 
 func parseArgs(args []string) (cliOptions, error) {
 	var options cliOptions
 	var words []string
-	var cleanFlags []string
+	var extraFlags []string
 	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
@@ -80,20 +139,103 @@ func parseArgs(args []string) (cliOptions, error) {
 			if options.config == "" {
 				return options, errors.New("--config requires a path")
 			}
+		case arg == "--host":
+			if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
+				return options, errors.New("--host requires a host ID")
+			}
+			options.host, args = args[0], args[1:]
+		case strings.HasPrefix(arg, "--host="):
+			options.host = strings.TrimPrefix(arg, "--host=")
+			if options.host == "" {
+				return options, errors.New("--host requires a host ID")
+			}
+		case arg == "--socket":
+			if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
+				return options, errors.New("--socket requires a path")
+			}
+			options.socket, args = args[0], args[1:]
+		case strings.HasPrefix(arg, "--socket="):
+			options.socket = strings.TrimPrefix(arg, "--socket=")
+			if options.socket == "" {
+				return options, errors.New("--socket requires a path")
+			}
+		case arg == "--listen":
+			if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
+				return options, errors.New("--listen requires an address")
+			}
+			options.listenAddrs = append(options.listenAddrs, args[0])
+			args = args[1:]
+		case strings.HasPrefix(arg, "--listen="):
+			addr := strings.TrimPrefix(arg, "--listen=")
+			if addr == "" {
+				return options, errors.New("--listen requires an address")
+			}
+			options.listenAddrs = append(options.listenAddrs, addr)
 		case !strings.HasPrefix(arg, "-"):
 			words = append(words, arg)
 		default:
-			cleanFlags = append(cleanFlags, arg)
+			extraFlags = append(extraFlags, arg)
 		}
 	}
-	if len(words) > 0 && slices.Contains([]string{"status", "dirty", "fetch", "health", "clean", "serve"}, words[0]) {
+	if len(words) > 0 && slices.Contains([]string{"status", "dirty", "fetch", "health", "clean", "serve", "remote-serve"}, words[0]) {
 		options.command, words = words[0], words[1:]
+	}
+	if options.command == "remote-serve" {
+		if len(words) > 0 {
+			return options, errors.New("remote-serve does not accept positional arguments; see grove --help")
+		}
+		if options.host != "" {
+			return options, errors.New("remote-serve does not accept --host; see grove --help")
+		}
+		for _, flag := range extraFlags {
+			switch flag {
+			case "--stdio":
+				options.stdio = true
+			case "--daemon":
+				options.daemon = true
+			case "--protocol-info":
+				options.protocolInfo = true
+			default:
+				return options, fmt.Errorf("unknown remote-serve option %q; see grove --help", flag)
+			}
+		}
+		if !options.help {
+			modes := 0
+			if options.stdio {
+				modes++
+			}
+			if options.daemon {
+				modes++
+			}
+			if options.protocolInfo {
+				modes++
+			}
+			if len(options.listenAddrs) > 0 {
+				modes++
+			}
+			if modes == 0 {
+				return options, errors.New("remote-serve requires one of --stdio, --daemon, --listen, or --protocol-info; see grove --help")
+			}
+			if modes > 1 {
+				return options, errors.New("remote-serve accepts only one of --stdio, --daemon, --listen, or --protocol-info; see grove --help")
+			}
+		}
+		return options, nil
+	}
+	if options.socket != "" {
+		return options, errors.New("unknown option \"--socket\"; see grove --help")
+	}
+	if len(options.listenAddrs) > 0 {
+		return options, errors.New("unknown option \"--listen\"; see grove --help")
 	}
 	if options.command == "serve" {
 		if len(words) > 0 {
 			return options, errors.New("serve does not accept positional arguments; see grove --help")
 		}
-		for _, flag := range cleanFlags {
+		if options.host != "" {
+			return options, errors.New("serve does not accept --host; see grove --help")
+		}
+		for _, flag := range extraFlags {
 			if flag == "--stdio" {
 				options.stdio = true
 				continue
@@ -105,13 +247,16 @@ func parseArgs(args []string) (cliOptions, error) {
 		}
 		return options, nil
 	}
+	if options.command == "" && options.host != "" && !options.help {
+		return options, errors.New("--host requires a CLI command (status, dirty, fetch, health, clean); see grove --help")
+	}
 	if len(words) > 1 {
 		return options, errors.New("expected at most one group; see grove --help")
 	}
 	if len(words) == 1 {
 		options.group = words[0]
 	}
-	for _, flag := range cleanFlags {
+	for _, flag := range extraFlags {
 		if options.command != "clean" {
 			return options, fmt.Errorf("unknown option %q; see grove --help", flag)
 		}
@@ -204,7 +349,7 @@ func runCLI(ctx context.Context, svc *groveapp.Services, bus *eventbus.Bus, opts
 					lines[i] = s.HealthErr.Render(line)
 				}
 			}
-			heading := s.Brand.Render("◆ "+terminalText(filepath.Base(path))) + "  " + s.Muted.Render(terminalText(path))
+			heading := s.Brand.Render("◆ "+terminalText(remotepath.Base(path))) + "  " + s.Muted.Render(terminalText(path))
 			if _, err := fmt.Fprintf(out, "%s\n  %s\n", heading, strings.Join(lines, "\n  ")); err != nil {
 				return err
 			}

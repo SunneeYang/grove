@@ -3,21 +3,68 @@ import * as vscode from 'vscode';
 import type {
   ActiveRepoContext,
   FleetFilter,
+  HostSnapshot,
   RepoOperationKind,
   RepoSummary,
   WorktreeInfo,
 } from '../shared/protocol.js';
+
+export const LOCAL_HOST_ID = 'local';
+
+export function normalizeHostId(hostId?: string): string {
+  const trimmed = hostId?.trim();
+  return trimmed ? trimmed : LOCAL_HOST_ID;
+}
+
+export function isRemoteHostId(hostId?: string): boolean {
+  return normalizeHostId(hostId) !== LOCAL_HOST_ID;
+}
+
+/**
+ * Cross-OS path basename helper that splits on both `/` and `\` so Windows
+ * paths like `D:\work\app` display `app` cleanly on macOS and Linux.
+ */
+export function remoteBasename(p: string): string {
+  const trimmed = p.replace(/[\\/]+$/, '');
+  if (!trimmed) {
+    return p;
+  }
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || trimmed;
+}
+
+export function repoCompositeKey(hostId: string | undefined, repoPath: string): string {
+  const hid = normalizeHostId(hostId);
+  if (hid === LOCAL_HOST_ID) {
+    return `${LOCAL_HOST_ID}\0${normalizePathForCompare(repoPath)}`;
+  }
+  return `${hid}\0${repoPath.trim()}`;
+}
 
 export interface FleetGroupSection {
   name: string;
   repos: RepoSummary[];
 }
 
+export interface HostRepoEntry {
+  repo: RepoSummary;
+  host?: HostSnapshot;
+  hostId: string;
+}
+
 export type FleetTreeNode =
   | { kind: 'onboarding'; action: 'addRoot' | 'openConfig' }
-  | { kind: 'group'; name: string; repos: RepoSummary[] }
-  | { kind: 'repo'; repo: RepoSummary; groupName: string }
-  | { kind: 'worktree'; repo: RepoSummary; worktree: WorktreeInfo };
+  | { kind: 'host'; host: HostSnapshot }
+  | { kind: 'hostStatus'; host: HostSnapshot }
+  | { kind: 'group'; name: string; repos: RepoSummary[]; hostId?: string; host?: HostSnapshot }
+  | { kind: 'repo'; repo: RepoSummary; groupName: string; hostId?: string; host?: HostSnapshot }
+  | {
+      kind: 'worktree';
+      repo: RepoSummary;
+      worktree: WorktreeInfo;
+      hostId?: string;
+      host?: HostSnapshot;
+    };
 
 export function repoIsDirty(repo: RepoSummary): boolean {
   const localDirty = repo.StagedCount + repo.UnstagedCount + repo.UntrackedCount > 0;
@@ -199,24 +246,75 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
   private readonly _onDidChangeTreeData = new vscode.EventEmitter<FleetTreeNode | undefined>();
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
+  private hosts: HostSnapshot[] = [];
   private repos: RepoSummary[] = [];
   private operations: Record<string, RepoOperationKind> = {};
   private filter: FleetFilter = 'all';
   private groupOrder: string[] = [];
   private hasConfiguredRoots = true;
+  private activeHostId = LOCAL_HOST_ID;
   private activeWorktreePath = '';
 
   get currentFilter(): FleetFilter {
     return this.filter;
   }
 
+  get allHosts(): readonly HostSnapshot[] {
+    return this.hosts;
+  }
+
+  get isMultiHost(): boolean {
+    return this.hosts.length > 1;
+  }
+
   get allRepos(): readonly RepoSummary[] {
     return this.repos;
   }
 
-  getRepoByPath(repoPath: string): RepoSummary | undefined {
-    const target = normalizePathForCompare(repoPath);
-    return this.repos.find((r) => normalizePathForCompare(r.Path) === target);
+  allRepoEntries(): HostRepoEntry[] {
+    if (this.hosts.length === 0) {
+      return this.repos.map((repo) => ({ repo, hostId: LOCAL_HOST_ID }));
+    }
+    const entries: HostRepoEntry[] = [];
+    for (const host of this.hosts) {
+      const hostRepos = host.isLocal && host.repos.length === 0 ? this.repos : host.repos;
+      for (const repo of hostRepos) {
+        entries.push({ repo, host, hostId: host.meta.id });
+      }
+    }
+    return entries;
+  }
+
+  getHost(hostId?: string): HostSnapshot | undefined {
+    const hid = normalizeHostId(hostId);
+    return this.hosts.find((h) => h.meta.id === hid);
+  }
+
+  getRepoByPath(repoPath: string, hostId?: string): RepoSummary | undefined {
+    const hid = normalizeHostId(hostId);
+    const targetKey = repoCompositeKey(hid, repoPath);
+    if (hid === LOCAL_HOST_ID) {
+      const localMatch = this.repos.find(
+        (r) => repoCompositeKey(LOCAL_HOST_ID, r.Path) === targetKey,
+      );
+      if (localMatch) {
+        return localMatch;
+      }
+    }
+    const host = this.getHost(hid);
+    if (host) {
+      return host.repos.find((r) => repoCompositeKey(hid, r.Path) === targetKey);
+    }
+    return undefined;
+  }
+
+  setHosts(hosts: HostSnapshot[]): void {
+    this.hosts = hosts;
+    const localHost = hosts.find((h) => h.isLocal || h.meta.id === LOCAL_HOST_ID);
+    if (localHost && localHost.repos.length > 0) {
+      this.repos = localHost.repos;
+    }
+    this._onDidChangeTreeData.fire(undefined);
   }
 
   setRepos(repos: RepoSummary[], hasConfiguredRoots = true, groupOrder?: string[]): void {
@@ -225,22 +323,53 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
     if (groupOrder) {
       this.groupOrder = groupOrder;
     }
-    this._onDidChangeTreeData.fire(undefined);
-  }
-
-  updateRepo(updated: RepoSummary): void {
-    const target = normalizePathForCompare(updated.Path);
-    const idx = this.repos.findIndex((r) => normalizePathForCompare(r.Path) === target);
-    if (idx >= 0) {
-      this.repos = [...this.repos.slice(0, idx), updated, ...this.repos.slice(idx + 1)];
-    } else {
-      this.repos = [...this.repos, updated];
+    if (this.hosts.length > 0) {
+      this.hosts = this.hosts.map((h) =>
+        h.isLocal || h.meta.id === LOCAL_HOST_ID ? { ...h, repos } : h,
+      );
     }
     this._onDidChangeTreeData.fire(undefined);
   }
 
-  setOperations(operations: Record<string, RepoOperationKind>): void {
-    this.operations = operations;
+  updateRepo(updated: RepoSummary, hostId?: string): void {
+    const hid = normalizeHostId(hostId);
+    const targetKey = repoCompositeKey(hid, updated.Path);
+    if (hid === LOCAL_HOST_ID) {
+      const idx = this.repos.findIndex(
+        (r) => repoCompositeKey(LOCAL_HOST_ID, r.Path) === targetKey,
+      );
+      if (idx >= 0) {
+        this.repos = [...this.repos.slice(0, idx), updated, ...this.repos.slice(idx + 1)];
+      } else {
+        this.repos = [...this.repos, updated];
+      }
+    }
+    if (this.hosts.length > 0) {
+      this.hosts = this.hosts.map((h) => {
+        if (h.meta.id !== hid) {
+          return h;
+        }
+        const idx = h.repos.findIndex((r) => repoCompositeKey(hid, r.Path) === targetKey);
+        const nextRepos =
+          idx >= 0
+            ? [...h.repos.slice(0, idx), updated, ...h.repos.slice(idx + 1)]
+            : [...h.repos, updated];
+        return { ...h, repos: nextRepos };
+      });
+    }
+    this._onDidChangeTreeData.fire(undefined);
+  }
+
+  setOperations(operations: Record<string, RepoOperationKind>, hostId?: string): void {
+    const hid = normalizeHostId(hostId);
+    if (hid === LOCAL_HOST_ID) {
+      this.operations = operations;
+    }
+    if (this.hosts.length > 0) {
+      this.hosts = this.hosts.map((h) =>
+        h.meta.id === hid ? { ...h, repoOperations: operations } : h,
+      );
+    }
     this._onDidChangeTreeData.fire(undefined);
   }
 
@@ -252,24 +381,43 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
     this._onDidChangeTreeData.fire(undefined);
   }
 
-  setActiveWorktree(worktreePath: string): void {
-    if (this.activeWorktreePath === worktreePath) {
+  setActiveWorktree(worktreePath: string, hostId?: string): void {
+    const hid = normalizeHostId(hostId);
+    if (this.activeWorktreePath === worktreePath && this.activeHostId === hid) {
       return;
     }
+    this.activeHostId = hid;
     this.activeWorktreePath = worktreePath;
     this._onDidChangeTreeData.fire(undefined);
   }
 
-  findNodeForWorktree(worktreePath: string): FleetTreeNode | undefined {
-    const target = normalizePathForCompare(worktreePath);
-    for (const group of buildFleetGroups(this.repos, this.filter, this.groupOrder)) {
+  findNodeForWorktree(worktreePath: string, hostId?: string): FleetTreeNode | undefined {
+    const hid = normalizeHostId(hostId);
+    const targetKey = repoCompositeKey(hid, worktreePath);
+    const host = this.getHost(hid);
+    const sourceRepos =
+      hid === LOCAL_HOST_ID
+        ? this.repos
+        : (host?.repos ?? []);
+
+    for (const group of buildFleetGroups(sourceRepos, this.filter, this.groupOrder)) {
       for (const repo of group.repos) {
-        if (normalizePathForCompare(repo.Path) === target) {
-          return { kind: 'repo', repo, groupName: group.name };
+        if (repoCompositeKey(hid, repo.Path) === targetKey) {
+          return {
+            kind: 'repo',
+            repo,
+            groupName: group.name,
+            ...(this.isMultiHost ? { hostId: hid, host } : {}),
+          };
         }
         for (const wt of linkedWorktrees(repo)) {
-          if (normalizePathForCompare(wt.Path) === target) {
-            return { kind: 'worktree', repo, worktree: wt };
+          if (repoCompositeKey(hid, wt.Path) === targetKey) {
+            return {
+              kind: 'worktree',
+              repo,
+              worktree: wt,
+              ...(this.isMultiHost ? { hostId: hid, host } : {}),
+            };
           }
         }
       }
@@ -278,26 +426,62 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
   }
 
   getParent(element: FleetTreeNode): FleetTreeNode | undefined {
+    if (element.kind === 'host' || element.kind === 'onboarding') {
+      return undefined;
+    }
+    if (element.kind === 'hostStatus') {
+      return { kind: 'host', host: element.host };
+    }
     if (element.kind === 'worktree') {
       return {
         kind: 'repo',
         repo: element.repo,
         groupName: element.repo.Group?.trim() || 'other',
+        ...(element.hostId ? { hostId: element.hostId } : {}),
+        ...(element.host ? { host: element.host } : {}),
       };
     }
     if (element.kind === 'repo') {
-      const groups = buildFleetGroups(this.repos, this.filter, this.groupOrder);
-      if (groups.length <= 1) {
+      const hid = normalizeHostId(element.hostId);
+      const host = element.host ?? this.getHost(hid);
+      const sourceRepos = hid === LOCAL_HOST_ID ? this.repos : (host?.repos ?? []);
+      const groups = buildFleetGroups(sourceRepos, this.filter, this.groupOrder);
+      if (groups.length === 1 && groups[0].name === 'other') {
+        return this.isMultiHost && host ? { kind: 'host', host } : undefined;
+      }
+      if (groups.length <= 1 && !this.isMultiHost) {
         return undefined;
       }
       const match = groups.find((g) => g.name === element.groupName);
-      return match ? { kind: 'group', name: match.name, repos: match.repos } : undefined;
+      if (match) {
+        return {
+          kind: 'group',
+          name: match.name,
+          repos: match.repos,
+          ...(element.hostId ? { hostId: element.hostId } : {}),
+          ...(host ? { host } : {}),
+        };
+      }
+      return this.isMultiHost && host ? { kind: 'host', host } : undefined;
+    }
+    if (element.kind === 'group') {
+      if (this.isMultiHost) {
+        const host = element.host ?? this.getHost(element.hostId);
+        return host ? { kind: 'host', host } : undefined;
+      }
+      return undefined;
     }
     return undefined;
   }
 
   getChildren(element?: FleetTreeNode): FleetTreeNode[] {
     if (!element) {
+      // Multi-host mode: render top-level Host nodes (Local first, then configured remotes).
+      if (this.isMultiHost) {
+        return this.hosts.map((host) => ({ kind: 'host', host }));
+      }
+
+      // Single-host zero-degradation: exact existing group -> repo -> worktree layout.
       if (this.repos.length === 0 && !this.hasConfiguredRoots) {
         return [
           { kind: 'onboarding', action: 'addRoot' },
@@ -318,11 +502,45 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
       return groups.map((g) => ({ kind: 'group', name: g.name, repos: g.repos }));
     }
 
+    if (element.kind === 'host') {
+      const host = element.host;
+      const children: FleetTreeNode[] = [];
+      if (host.status !== 'online') {
+        children.push({ kind: 'hostStatus', host });
+      }
+      const hostRepos = host.isLocal && host.repos.length === 0 ? this.repos : host.repos;
+      const groups = buildFleetGroups(hostRepos, this.filter, this.groupOrder);
+      if (groups.length === 1 && groups[0].name === 'other') {
+        for (const repo of groups[0].repos) {
+          children.push({
+            kind: 'repo',
+            repo,
+            groupName: groups[0].name,
+            hostId: host.meta.id,
+            host,
+          });
+        }
+        return children;
+      }
+      for (const g of groups) {
+        children.push({
+          kind: 'group',
+          name: g.name,
+          repos: g.repos,
+          hostId: host.meta.id,
+          host,
+        });
+      }
+      return children;
+    }
+
     if (element.kind === 'group') {
       return element.repos.map((repo) => ({
         kind: 'repo',
         repo,
         groupName: element.name,
+        ...(element.hostId ? { hostId: element.hostId } : {}),
+        ...(element.host ? { host: element.host } : {}),
       }));
     }
 
@@ -331,6 +549,8 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
         kind: 'worktree',
         repo: element.repo,
         worktree,
+        ...(element.hostId ? { hostId: element.hostId } : {}),
+        ...(element.host ? { host: element.host } : {}),
       }));
     }
 
@@ -365,12 +585,45 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
       return item;
     }
 
+    if (element.kind === 'host') {
+      const { host } = element;
+      const item = new vscode.TreeItem(
+        host.meta.name || host.meta.id,
+        vscode.TreeItemCollapsibleState.Expanded,
+      );
+      item.id = `host:${host.meta.id}`;
+      item.contextValue = resolveHostContextValue(host);
+      item.description = formatHostDescription(host, host.isLocal && host.repos.length === 0 ? this.repos : host.repos);
+      item.tooltip = buildHostTooltip(host);
+      item.iconPath = resolveHostIcon(host);
+      return item;
+    }
+
+    if (element.kind === 'hostStatus') {
+      const { host } = element;
+      const label = formatHostStatusInlineLabel(host);
+      const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
+      item.id = `hostStatus:${host.meta.id}`;
+      item.contextValue = 'grove.host.status';
+      item.tooltip = host.lastError || label;
+      item.iconPath = resolveHostStatusInlineIcon(host);
+      if (host.status === 'error' || host.status === 'offline' || host.status === 'reconnecting') {
+        item.description = 'Click to reconnect';
+        item.command = {
+          command: 'grove.reconnectHost',
+          title: 'Reconnect Host',
+          arguments: [{ kind: 'host', host } satisfies FleetTreeNode],
+        };
+      }
+      return item;
+    }
+
     if (element.kind === 'group') {
       const item = new vscode.TreeItem(
         element.name,
         vscode.TreeItemCollapsibleState.Expanded,
       );
-      item.id = `group:${element.name}`;
+      item.id = element.hostId ? `group:${element.hostId}:${element.name}` : `group:${element.name}`;
       item.contextValue = 'groveGroup';
       item.description = `${element.repos.length}`;
       item.iconPath = new vscode.ThemeIcon('folder');
@@ -379,51 +632,56 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
 
     if (element.kind === 'repo') {
       const { repo } = element;
+      const hid = normalizeHostId(element.hostId);
+      const isRemote = isRemoteHostId(hid);
+      const host = element.host ?? this.getHost(hid);
       const wts = linkedWorktrees(repo);
       const collapsible =
         wts.length > 0
           ? vscode.TreeItemCollapsibleState.Collapsed
           : vscode.TreeItemCollapsibleState.None;
-      const item = new vscode.TreeItem(repo.Name, collapsible);
-      item.id = `repo:${repo.Path}`;
-      item.contextValue = 'groveRepo';
-      const op = this.operations[repo.Path];
+      const displayName = repo.Name || remoteBasename(repo.Path);
+      const item = new vscode.TreeItem(displayName, collapsible);
+      item.id = isRemote ? `repo:${hid}:${repo.Path}` : `repo:${repo.Path}`;
+      item.contextValue = isRemote ? 'grove.repo.remote' : 'groveRepo';
+      const op = isRemote ? host?.repoOperations?.[repo.Path] : this.operations[repo.Path];
       item.description = formatRepoDescription(repo, op);
-      item.tooltip = buildRepoTooltip(repo, op);
-      item.iconPath = resolveRepoIcon(repo, op, this.isActivePath(repo.Path));
+      item.tooltip = buildRepoTooltip(repo, op, host);
+      item.iconPath = resolveRepoIcon(repo, op, this.isActivePath(repo.Path, hid));
       item.command = {
         command: 'grove.openWorkbench',
         title: 'Open in Grove Workbench',
         arguments: [
-          {
-            repoPath: repo.Path,
-            worktreePath: repo.Path,
-            repoName: repo.Name,
-          } satisfies ActiveRepoContext,
+          buildActiveRepoContext(repo, repo.Path, isRemote ? host : undefined),
         ],
       };
       return item;
     }
 
     const { repo, worktree } = element;
+    const hid = normalizeHostId(element.hostId);
+    const isRemote = isRemoteHostId(hid);
+    const host = element.host ?? this.getHost(hid);
     const label =
       worktree.Branch ||
-      (worktree.HeadSHA ? `@${worktree.HeadSHA.slice(0, 7)}` : path.basename(worktree.Path));
+      (worktree.HeadSHA ? `@${worktree.HeadSHA.slice(0, 7)}` : remoteBasename(worktree.Path));
     const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
-    item.id = `wt:${worktree.Path}`;
-    item.contextValue = worktree.IsMain ? 'groveWorktreeMain' : 'groveWorktree';
+    item.id = isRemote ? `wt:${hid}:${worktree.Path}` : `wt:${worktree.Path}`;
+    item.contextValue = isRemote
+      ? worktree.IsMain
+        ? 'grove.worktree.main.remote'
+        : 'grove.worktree.remote'
+      : worktree.IsMain
+        ? 'groveWorktreeMain'
+        : 'groveWorktree';
     item.description = formatWorktreeBadges(worktree).join(' · ');
-    item.tooltip = `${repo.Name} · ${label}\n${worktree.Path}`;
-    item.iconPath = resolveWorktreeIcon(worktree, this.isActivePath(worktree.Path));
+    item.tooltip = `${host && isRemote ? `[${host.meta.name}] ` : ''}${repo.Name || remoteBasename(repo.Path)} · ${label}\n${worktree.Path}`;
+    item.iconPath = resolveWorktreeIcon(worktree, this.isActivePath(worktree.Path, hid));
     item.command = {
       command: 'grove.openWorkbench',
       title: 'Open Worktree in Grove Workbench',
       arguments: [
-        {
-          repoPath: repo.Path,
-          worktreePath: worktree.Path,
-          repoName: repo.Name,
-        } satisfies ActiveRepoContext,
+        buildActiveRepoContext(repo, worktree.Path, isRemote ? host : undefined),
       ],
     };
     return item;
@@ -433,12 +691,145 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
     this._onDidChangeTreeData.dispose();
   }
 
-  private isActivePath(p: string): boolean {
+  private isActivePath(p: string, hostId?: string): boolean {
     if (!this.activeWorktreePath) {
       return false;
     }
-    return normalizePathForCompare(this.activeWorktreePath) === normalizePathForCompare(p);
+    return (
+      repoCompositeKey(this.activeHostId, this.activeWorktreePath) ===
+      repoCompositeKey(hostId, p)
+    );
   }
+}
+
+export function buildActiveRepoContext(
+  repo: RepoSummary,
+  worktreePath: string,
+  host?: HostSnapshot,
+): ActiveRepoContext {
+  const ctx: ActiveRepoContext = {
+    repoPath: repo.Path,
+    worktreePath,
+    repoName: repo.Name || remoteBasename(repo.Path),
+  };
+  if (host && !host.isLocal && host.meta.id !== LOCAL_HOST_ID) {
+    ctx.hostId = host.meta.id;
+    ctx.hostName = host.meta.name || host.meta.id;
+    ctx.hostKind = host.meta.kind;
+    ctx.hostOs = host.meta.os;
+    ctx.pathSep = host.meta.pathSep || '/';
+  }
+  return ctx;
+}
+
+function resolveHostContextValue(host: HostSnapshot): string {
+  if (host.isLocal || host.meta.id === LOCAL_HOST_ID) {
+    return 'grove.host.local';
+  }
+  if (host.meta.kind === 'ssh') {
+    return host.versionBehind ? 'grove.host.ssh.behind' : 'grove.host.ssh';
+  }
+  return 'grove.host.peer';
+}
+
+function resolveHostIcon(host: HostSnapshot): vscode.ThemeIcon {
+  if (
+    host.status === 'connecting' ||
+    host.status === 'bootstrapping' ||
+    host.status === 'reconnecting'
+  ) {
+    return new vscode.ThemeIcon('sync~spin', new vscode.ThemeColor('list.warningForeground'));
+  }
+  const os = (host.meta.os || '').toLowerCase();
+  const baseIcon =
+    host.meta.kind === 'ssh' || os === 'linux'
+      ? 'terminal-linux'
+      : os === 'windows' || (!host.isLocal && host.meta.kind === 'peer')
+        ? 'vm'
+        : 'laptop';
+
+  if (host.status === 'error') {
+    return new vscode.ThemeIcon(baseIcon, new vscode.ThemeColor('list.errorForeground'));
+  }
+  if (host.status === 'offline') {
+    return new vscode.ThemeIcon(baseIcon, new vscode.ThemeColor('disabledForeground'));
+  }
+  if (host.versionBehind) {
+    return new vscode.ThemeIcon(baseIcon, new vscode.ThemeColor('list.warningForeground'));
+  }
+  return new vscode.ThemeIcon(baseIcon, new vscode.ThemeColor('testing.iconPassed'));
+}
+
+function formatHostDescription(host: HostSnapshot, repos: RepoSummary[]): string {
+  const parts: string[] = [];
+  if (host.status === 'online') {
+    const dirtyCount = repos.filter((r) => repoIsDirty(r)).length;
+    parts.push(dirtyCount > 0 ? `${repos.length} · *${dirtyCount}` : `${repos.length}`);
+  } else if (host.status === 'reconnecting') {
+    parts.push(host.retryInSec ? `Reconnecting (${host.retryInSec}s)…` : 'Reconnecting…');
+  } else if (host.status === 'bootstrapping') {
+    parts.push('Bootstrapping…');
+  } else if (host.status === 'connecting') {
+    parts.push('Connecting…');
+  } else if (host.status === 'error') {
+    parts.push('Error');
+  } else {
+    parts.push('Offline');
+  }
+
+  if (host.versionBehind && host.meta.version) {
+    const shortVer = host.meta.version.replace(/^v/, '').split('.').slice(0, 2).join('.');
+    parts.push(`v${shortVer} ↑`);
+  }
+  return parts.join(' · ');
+}
+
+function formatHostStatusInlineLabel(host: HostSnapshot): string {
+  switch (host.status) {
+    case 'bootstrapping':
+      return 'Probing Linux server…';
+    case 'connecting':
+      return 'Connecting…';
+    case 'reconnecting':
+      return host.retryInSec
+        ? `Connection lost · retrying in ${host.retryInSec}s…`
+        : 'Connection lost · reconnecting…';
+    case 'error':
+      return host.lastError || 'Connection error';
+    case 'offline':
+    default:
+      return host.lastError || 'Disconnected';
+  }
+}
+
+function resolveHostStatusInlineIcon(host: HostSnapshot): vscode.ThemeIcon {
+  if (host.status === 'error') {
+    return new vscode.ThemeIcon('error', new vscode.ThemeColor('list.errorForeground'));
+  }
+  if (host.status === 'offline') {
+    return new vscode.ThemeIcon('debug-disconnect', new vscode.ThemeColor('disabledForeground'));
+  }
+  return new vscode.ThemeIcon('warning', new vscode.ThemeColor('list.warningForeground'));
+}
+
+function buildHostTooltip(host: HostSnapshot): string {
+  const lines = [
+    `${host.meta.name || host.meta.id} (${host.isLocal ? 'Local' : host.meta.kind.toUpperCase()})`,
+    `Status: ${host.status}`,
+  ];
+  if (host.meta.os || host.meta.arch) {
+    lines.push(`Platform: ${[host.meta.os, host.meta.arch].filter(Boolean).join('/')}`);
+  }
+  if (host.meta.address) {
+    lines.push(`Address: ${host.meta.address}`);
+  }
+  if (host.meta.version) {
+    lines.push(`Grove: v${host.meta.version.replace(/^v/, '')}${host.versionBehind ? ' (upgrade available)' : ''}`);
+  }
+  if (host.lastError) {
+    lines.push(`Error: ${host.lastError}`);
+  }
+  return lines.join('\n');
 }
 
 function resolveRepoIcon(
@@ -480,9 +871,11 @@ function resolveWorktreeIcon(wt: WorktreeInfo, active: boolean): vscode.ThemeIco
   return new vscode.ThemeIcon('git-branch');
 }
 
-function buildRepoTooltip(repo: RepoSummary, op?: RepoOperationKind): string {
+function buildRepoTooltip(repo: RepoSummary, op?: RepoOperationKind, host?: HostSnapshot): string {
+  const name = repo.Name || remoteBasename(repo.Path);
+  const hostPrefix = host && !host.isLocal ? `[${host.meta.name}] ` : '';
   const lines = [
-    `${repo.Name} (${repo.Detached ? `detached @ ${repo.HeadSHA.slice(0, 7)}` : repo.Branch || 'HEAD'})`,
+    `${hostPrefix}${name} (${repo.Detached ? `detached @ ${repo.HeadSHA.slice(0, 7)}` : repo.Branch || 'HEAD'})`,
     repo.Path,
     `Staged: ${repo.StagedCount} · Unstaged: ${repo.UnstagedCount} · Untracked: ${repo.UntrackedCount}`,
   ];

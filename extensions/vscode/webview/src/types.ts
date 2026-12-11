@@ -5,7 +5,17 @@ export type WebviewKind =
   | 'tableLens'
   | 'imageLens'
   | 'semanticLens'
-  | 'auth';
+  | 'auth'
+  | 'remote';
+
+export type HostKind = 'local' | 'peer' | 'ssh';
+export type HostStatus =
+  | 'online'
+  | 'connecting'
+  | 'bootstrapping'
+  | 'reconnecting'
+  | 'offline'
+  | 'error';
 
 export type WorkbenchMode = 'changes' | 'graph' | 'compare';
 
@@ -60,6 +70,11 @@ export type InitMessage = {
   repoPath: string;
   worktreePath: string;
   repoName: string;
+  hostId?: string;
+  hostName?: string;
+  hostKind?: HostKind;
+  hostOs?: string;
+  pathSep?: string;
   filePath?: string;
   staged?: boolean;
   commitHash?: string;
@@ -74,6 +89,11 @@ export type ContextChangedMessage = {
   repoPath: string;
   worktreePath: string;
   repoName: string;
+  hostId?: string;
+  hostName?: string;
+  hostKind?: HostKind;
+  hostOs?: string;
+  pathSep?: string;
   preferredMode?: WorkbenchMode;
 };
 
@@ -90,10 +110,149 @@ export type HostToWebviewMessage =
   | ContextChangedMessage
   | { type: 'rpcResult'; id: string; result?: unknown; error?: { code: number; message: string } }
   | { type: 'confirmResult'; id: string; confirmed: boolean }
-  | { type: 'repoChanged'; path: string }
-  | { type: 'snapshotPrefetched'; repoPath: string; worktreePath: string; snapshot: RepoSnapshot }
-  | { type: 'diffPreview'; requestId: string; repoPath: string; path: string; diff: FileDiff }
+  | { type: 'repoChanged'; hostId?: string; path: string }
+  | {
+      type: 'snapshotPrefetched';
+      repoPath: string;
+      worktreePath: string;
+      hostId?: string;
+      snapshot: RepoSnapshot;
+    }
+  | {
+      type: 'diffPreview';
+      requestId: string;
+      hostId?: string;
+      repoPath: string;
+      path: string;
+      diff: FileDiff;
+    }
+  | { type: 'hostsChanged'; hosts: HostSnapshot[] }
+  | { type: 'peerServerChanged'; status: PeerHostStatus }
   | BatchProgressMessage;
+
+export type HostMeta = {
+  id: string;
+  name: string;
+  kind: HostKind;
+  os: string;
+  arch: string;
+  pathSep: string;
+  version: string;
+  protocolVersion: number;
+  daemonManaged?: string;
+  address?: string;
+};
+
+export type HostConfig = {
+  id: string;
+  name: string;
+  kind: 'peer' | 'ssh';
+  enabled: boolean;
+  address?: string;
+  certFingerprint?: string;
+  sshTarget?: string;
+  roots?: string[];
+  allowAutoStart?: boolean;
+  remoteBin?: string;
+  uploadSource?: string;
+};
+
+export type HostSnapshot = {
+  meta: HostMeta;
+  config?: HostConfig;
+  status: HostStatus;
+  lastError?: string;
+  retryInSec?: number;
+  versionBehind: boolean;
+  repos: Array<{ Path: string; Name: string; Branch?: string }>;
+  isLocal: boolean;
+};
+
+export type LocalInterface = {
+  ip: string;
+  interfaceName: string;
+  kind: 'tailscale' | 'lan' | 'loopback' | 'other';
+  label: string;
+  isIPv6: boolean;
+};
+
+export type BindStatus = {
+  address: string;
+  active: boolean;
+  error?: string;
+};
+
+export type TrustedClient = {
+  clientId: string;
+  name: string;
+  fingerprint: string;
+  pairedAt: string;
+  lastSeenAt: string;
+  lastRemoteIp?: string;
+};
+
+export type ActiveClient = {
+  fingerprint: string;
+  name: string;
+  remoteIp: string;
+  connectedAt: string;
+  connCount: number;
+};
+
+export type PairingWindowState = {
+  active: boolean;
+  inviteUri?: string;
+  expiresAt?: string;
+};
+
+export type PeerHostStatus = {
+  running: boolean;
+  serverFp?: string;
+  bindStatuses: BindStatus[];
+  activeClients: ActiveClient[];
+  trustedClients: TrustedClient[];
+  pairing: PairingWindowState;
+};
+
+export type RemoteServerConfig = {
+  enabled: boolean;
+  port: number;
+  listenAddrs: string[];
+};
+
+export type SSHProbeResult = {
+  os: string;
+  arch: string;
+  resolvedBin?: string;
+  diskVersion?: string;
+  diskProtocol?: number;
+  daemonRunning: boolean;
+  daemonVersion?: string;
+  daemonProtocol?: number;
+  daemonManaged?: string;
+  daemonRoots?: string[];
+  socketPath?: string;
+};
+
+export type SSHBootstrapPlan = {
+  action: string;
+  reason: string;
+  resolvedBin?: string;
+  effectiveVersion?: string;
+  effectiveProtocol?: number;
+  clientVersion: string;
+  clientProtocol: number;
+  needsUploadConsent: boolean;
+  needsStartConsent: boolean;
+  needsUpgradeConsent: boolean;
+  canRestartDaemon: boolean;
+  bypassSystemdDaemon: boolean;
+  useDaemonBridge: boolean;
+  daemonManaged?: string;
+  socketPath?: string;
+  targetUploadPath?: string;
+  manualInstallCommand?: string;
+};
 
 // Go model/app RPC payloads (mirrors internal/core/model/model.go & internal/app/loader.go)
 

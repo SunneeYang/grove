@@ -2,7 +2,12 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { LensKind } from '../shared/protocol.js';
 import { GROVE_GIT_SCHEME, parseGroveGitUri } from './contentProvider.js';
-import { findOwningRepoForPath, type FleetTreeProvider } from './fleetTree.js';
+import {
+  findOwningRepoForPath,
+  isRemoteHostId,
+  remoteBasename,
+  type FleetTreeProvider,
+} from './fleetTree.js';
 import {
   lensKindToViewKind,
   type LensPanelTarget,
@@ -35,15 +40,15 @@ class GroveDiffCustomEditorProvider
   ): void {
     const target = resolveTargetFromUri(document.uri, this.kind, this.fleet);
     const viewKind = lensKindToViewKind(this.kind);
+    const localExtraDirs = isRemoteHostId(target.hostId)
+      ? []
+      : [target.repoPath, target.worktreePath ?? target.repoPath];
     webviewPanel.webview.options = {
       enableScripts: true,
-      localResourceRoots: this.workbench.localResourceRoots([
-        target.repoPath,
-        target.worktreePath ?? target.repoPath,
-      ]),
+      localResourceRoots: this.workbench.localResourceRoots(localExtraDirs),
     };
 
-    const fileName = path.basename(target.filePath) || target.filePath;
+    const fileName = remoteBasename(target.filePath) || target.filePath;
     const managed = this.workbench.bindWebview(
       webviewPanel.webview,
       () => ({
@@ -52,6 +57,12 @@ class GroveDiffCustomEditorProvider
         repoPath: target.repoPath,
         worktreePath: target.worktreePath ?? target.repoPath,
         repoName: target.repoName,
+        ...(isRemoteHostId(target.hostId)
+          ? {
+              hostId: target.hostId,
+              ...(target.hostName ? { hostName: target.hostName } : {}),
+            }
+          : {}),
         filePath: target.filePath,
         staged: target.staged,
         commitHash: target.commitHash,
@@ -60,6 +71,7 @@ class GroveDiffCustomEditorProvider
       }),
       `${fileName} — Grove`,
       viewKind,
+      () => target.hostId,
     );
 
     webviewPanel.onDidDispose(() => {
@@ -152,10 +164,17 @@ function resolveActiveDiffOrFileTarget(
       const left = parseGroveGitUri(original);
       const right = parseGroveGitUri(modified);
       if (left.repoPath) {
-        const repoName = path.basename(left.repoPath);
+        const repoName = remoteBasename(left.repoPath);
+        const hostId = left.hostId ?? right.hostId;
+        const host = hostId ? fleet.getHost(hostId) : undefined;
+        const hostFields =
+          hostId && isRemoteHostId(hostId)
+            ? { hostId, ...(host?.meta.name ? { hostName: host.meta.name } : {}) }
+            : {};
         if (left.ref === 'HEAD' && right.ref === 'INDEX') {
           return {
             kind,
+            ...hostFields,
             repoPath: left.repoPath,
             worktreePath: left.repoPath,
             repoName,
@@ -166,6 +185,7 @@ function resolveActiveDiffOrFileTarget(
         if (left.ref === `${right.ref}^`) {
           return {
             kind,
+            ...hostFields,
             repoPath: left.repoPath,
             worktreePath: left.repoPath,
             repoName,
@@ -175,6 +195,7 @@ function resolveActiveDiffOrFileTarget(
         }
         return {
           kind,
+          ...hostFields,
           repoPath: left.repoPath,
           worktreePath: left.repoPath,
           repoName,
@@ -202,15 +223,19 @@ function resolveTargetFromUri(
 ): LensPanelTarget {
   if (uri.scheme === GROVE_GIT_SCHEME) {
     const parsed = parseGroveGitUri(uri);
+    const host = parsed.hostId ? fleet.getHost(parsed.hostId) : undefined;
     return {
       kind,
+      ...(parsed.hostId && isRemoteHostId(parsed.hostId)
+        ? { hostId: parsed.hostId, ...(host?.meta.name ? { hostName: host.meta.name } : {}) }
+        : {}),
       repoPath: parsed.repoPath,
       worktreePath: parsed.repoPath,
-      repoName: path.basename(parsed.repoPath),
+      repoName: remoteBasename(parsed.repoPath),
       filePath: parsed.filePath,
       staged: parsed.ref === 'INDEX',
       commitHash:
-        parsed.ref !== 'HEAD' && parsed.ref !== 'INDEX' && parsed.ref !== 'EMPTY'
+        parsed.ref !== 'HEAD' && parsed.ref !== 'INDEX' && parsed.ref !== 'EMPTY' && parsed.ref !== 'WORKTREE'
           ? parsed.ref
           : undefined,
     };

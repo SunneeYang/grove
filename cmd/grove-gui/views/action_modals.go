@@ -3,10 +3,10 @@ package views
 import (
 	"cmp"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app/remotepath"
 	"grove/internal/core/branch"
 	"grove/internal/core/model"
 
@@ -301,7 +301,7 @@ func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d Acti
 					vecBranch(p.Accent)
 					ui.Text(label).Tooltip(label).Style(s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontBodySm),
 						s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
-					Badge(p, filepath.Base(d.WorktreePath), p.WorktreeBadge, p.WorktreeBadgeBg)
+					Badge(p, remotepath.Base(d.WorktreePath), p.WorktreeBadge, p.WorktreeBadgeBg)
 				})
 				ui.Text(d.WorktreePath).Tooltip(d.WorktreePath).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption),
 					s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
@@ -411,7 +411,7 @@ func BatchReportModal(palette func() theme.Palette, result *model.BatchResult, o
 	operationReportModal(palette, open, "Batch Report", toneWarn, vecWarnTriangle, nil, false, func(p theme.Palette, closeDialog func()) {
 		ui.List(items, func(entry reportItem) int { return entry.idx }, func(entry reportItem, _ ui.ListRow) {
 			item := entry.item
-			name := cmp.Or(item.RepoName, filepath.Base(item.RepoPath))
+			name := cmp.Or(item.RepoName, remotepath.Base(item.RepoPath))
 			status, reason, color := "Failed", item.Error, p.Danger
 			if item.Skipped {
 				status, reason, color = "Skipped", item.Output, p.HealthWarn
@@ -569,7 +569,7 @@ func QuickInputModal(p theme.Palette, read func() *ViewModel, d ActionDialog, va
 		checkLabel = "Include untracked files (-u)"
 		icon = vecStash
 		if d.File != "" {
-			context = filepath.Base(d.File)
+			context = remotepath.Base(d.File)
 		}
 	}
 	canSubmit := func() bool {

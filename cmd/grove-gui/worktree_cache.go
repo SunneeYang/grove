@@ -12,24 +12,51 @@ type diffCacheKey = app.DiffCacheKey
 
 // Cache only successful, current request results. Both the cache and the live
 // model may share these immutable results; Snapshot still copies for readers.
+func (c *Controller) selectedRepoKeyLocked() app.RepoKey {
+	return app.RepoKey{HostID: c.selectedHostIDLocked(), Path: c.vm.SelectedRepoPath}
+}
+
+func (c *Controller) selectedWorktreeKeyLocked() app.RepoKey {
+	return app.RepoKey{HostID: c.selectedHostIDLocked(), Path: c.vm.SelectedWorktreePath}
+}
+
 func (c *Controller) cacheTargetLocked() *worktreeSnapshot {
-	return c.worktreeCache.TouchOrCreate(c.vm.SelectedWorktreePath, c.vm.SelectedRepoPath)
+	return c.worktreeCache.TouchOrCreateKey(c.selectedWorktreeKeyLocked(), c.selectedRepoKeyLocked())
 }
 
 func (c *Controller) cachedCommitFilesLocked(repo, hash string) ([]model.FileChange, bool) {
-	return c.commitFilesCache.Get(repo, hash)
+	return c.cachedHostCommitFilesLocked(c.selectedHostIDLocked(), repo, hash)
+}
+
+func (c *Controller) cachedHostCommitFilesLocked(hostID, repo, hash string) ([]model.FileChange, bool) {
+	return c.commitFilesCache.GetKey(app.RepoKey{HostID: hostID, Path: repo}, hash)
 }
 
 func (c *Controller) hasCachedCommitFilesLocked(repo, hash string) bool {
-	return c.commitFilesCache.Has(repo, hash)
+	return c.hasCachedHostCommitFilesLocked(c.selectedHostIDLocked(), repo, hash)
+}
+
+func (c *Controller) hasCachedHostCommitFilesLocked(hostID, repo, hash string) bool {
+	return c.commitFilesCache.HasKey(app.RepoKey{HostID: hostID, Path: repo}, hash)
 }
 
 func (c *Controller) cacheCommitFilesLocked(repo, hash string, files []model.FileChange) {
-	c.commitFilesCache.Put(repo, hash, files)
+	c.cacheHostCommitFilesLocked(c.selectedHostIDLocked(), repo, hash, files)
+}
+
+func (c *Controller) cacheHostCommitFilesLocked(hostID, repo, hash string, files []model.FileChange) {
+	c.commitFilesCache.PutKey(app.RepoKey{HostID: hostID, Path: repo}, hash, files)
 }
 
 func makeDiffCacheKey(target, commitHash, compareHash, path string, ignoreWhitespace bool, tableFormat string, tableKeys []string, alignByRow, force bool) diffCacheKey {
 	return app.MakeDiffCacheKey(target, "history", commitHash, compareHash, "", path, ignoreWhitespace, tableFormat, tableKeys, alignByRow, force)
+}
+
+func makeHostDiffCacheKey(hostID, target, commitHash, compareHash, path string, ignoreWhitespace bool, tableFormat string, tableKeys []string, alignByRow, force bool) diffCacheKey {
+	if hostID == "" || hostID == app.LocalHostID {
+		return makeDiffCacheKey(target, commitHash, compareHash, path, ignoreWhitespace, tableFormat, tableKeys, alignByRow, force)
+	}
+	return app.MakeHostDiffCacheKey(app.RepoKey{HostID: hostID, Path: target}, "history", commitHash, compareHash, "", path, ignoreWhitespace, tableFormat, tableKeys, alignByRow, force)
 }
 
 func (c *Controller) diffCacheKeyLocked() (diffCacheKey, bool) {
@@ -37,7 +64,8 @@ func (c *Controller) diffCacheKeyLocked() (diffCacheKey, bool) {
 	if vm.MiddleTab != views.TabHistory || vm.SelectedStash != nil || vm.SelectedCommitHash == "" || vm.SelectedFilePath == "" {
 		return diffCacheKey{}, false
 	}
-	return makeDiffCacheKey(
+	return makeHostDiffCacheKey(
+		c.selectedHostIDLocked(),
 		vm.SelectedWorktreePath,
 		vm.SelectedCommitHash,
 		vm.CompareCommitHash,
@@ -72,7 +100,7 @@ func (c *Controller) clearDiffCacheLocked() {
 
 func (c *Controller) hydrateTargetLocked() bool {
 	vm := &c.vm
-	entry, ok := c.worktreeCache.Get(vm.SelectedWorktreePath, vm.SelectedRepoPath)
+	entry, ok := c.worktreeCache.GetKey(c.selectedWorktreeKeyLocked(), c.selectedRepoKeyLocked())
 	if !ok {
 		return false
 	}
@@ -96,7 +124,7 @@ func (c *Controller) hydrateTargetLocked() bool {
 
 func (c *Controller) cachedHistoryPageLocked() (historyPage, bool) {
 	vm := &c.vm
-	entry, ok := c.worktreeCache.Get(vm.SelectedWorktreePath, vm.SelectedRepoPath)
+	entry, ok := c.worktreeCache.GetKey(c.selectedWorktreeKeyLocked(), c.selectedRepoKeyLocked())
 	if !ok {
 		return historyPage{}, false
 	}
@@ -133,12 +161,28 @@ func (c *Controller) applyCachedHistoryLocked(tip string) bool {
 	return true
 }
 
-func (c *Controller) invalidateWorktreeChangesLocked(repo string) {
-	c.worktreeCache.InvalidateChanges(repo)
+func (c *Controller) invalidateWorktreeChangesLocked(hostID, repo string) {
+	if repo == "" {
+		if hostID == "" {
+			c.worktreeCache.InvalidateChanges("")
+		} else {
+			c.worktreeCache.InvalidateHost(hostID)
+		}
+		return
+	}
+	c.worktreeCache.InvalidateChangesKey(app.RepoKey{HostID: hostID, Path: repo})
 }
 
-func (c *Controller) invalidateWorktreeCacheLocked(repo string) {
-	c.worktreeCache.InvalidateRepo(repo)
+func (c *Controller) invalidateWorktreeCacheLocked(hostID, repo string) {
+	if repo == "" {
+		if hostID == "" {
+			c.worktreeCache.Clear()
+		} else {
+			c.worktreeCache.InvalidateHost(hostID)
+		}
+		return
+	}
+	c.worktreeCache.InvalidateRepoKey(app.RepoKey{HostID: hostID, Path: repo})
 }
 
 func (c *Controller) setHistoryPageLocked(page historyPage) {

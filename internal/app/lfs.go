@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,6 +17,22 @@ const (
 	LFSLocalPointer
 	LFSLocalDownloaded
 )
+
+// CheckLFSDiffPresence inspects the target worktree file via svc so both local
+// and remote hosts evaluate LFS pointer presence without local FS access in UI layers.
+func CheckLFSDiffPresence(ctx context.Context, svc LFSService, target string, d model.FileDiff) LFSPresence {
+	if svc == nil || target == "" {
+		return LFSLocalUnknown
+	}
+	switch svc.CheckDiffPresence(ctx, target, d) {
+	case lfs.PresencePointer:
+		return LFSLocalPointer
+	case lfs.PresenceDownloaded:
+		return LFSLocalDownloaded
+	default:
+		return LFSLocalUnknown
+	}
+}
 
 func CheckLFSDiffLocalPresence(target string, d model.FileDiff) LFSPresence {
 	if target == "" {

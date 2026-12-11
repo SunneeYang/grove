@@ -91,8 +91,12 @@ function capitalize(s: string): string {
 
 export interface GitFlowHostHooks {
   resolveTargetRepo: () => Promise<ActiveRepoContext | undefined>;
-  onOpenMergeEditor: (repoPath: string, filePath?: string) => Promise<void>;
-  onRepoMutated: (repoPath: string) => Promise<void>;
+  onOpenMergeEditor: (repoPath: string, filePath?: string, hostId?: string) => Promise<void>;
+  onRepoMutated: (repoPath: string, hostId?: string) => Promise<void>;
+}
+
+function hostParam(hostId?: string): Record<string, unknown> {
+  return hostId && hostId !== 'local' ? { hostId } : {};
 }
 
 export function registerGitFlowCommands(
@@ -106,7 +110,7 @@ export function registerGitFlowCommands(
       return false;
     }
 
-    const current = await detectGitFlow(sidecar, target.worktreePath);
+    const current = await detectGitFlow(sidecar, target.worktreePath, target.hostId);
     const prod = await vscode.window.showInputBox({
       title: `Git Flow (${target.repoName}) — Step 1/6: Production Branch`,
       value: current.ProductionBranch || 'main',
@@ -181,10 +185,11 @@ export function registerGitFlowCommands(
 
     try {
       await sidecar.request('gitflow.init', {
+        ...hostParam(target.hostId),
         repoPath: target.worktreePath,
         config,
       });
-      await hooks.onRepoMutated(target.worktreePath);
+      await hooks.onRepoMutated(target.worktreePath, target.hostId);
       void vscode.window.showInformationMessage(
         `Git Flow configured for ${target.repoName} (${config.ProductionBranch} / ${config.DevelopBranch}).`,
       );
@@ -203,7 +208,7 @@ export function registerGitFlowCommands(
       return;
     }
 
-    let cfg = await detectGitFlow(sidecar, target.worktreePath);
+    let cfg = await detectGitFlow(sidecar, target.worktreePath, target.hostId);
     if (!cfg.Initialized) {
       const choice = await vscode.window.showInformationMessage(
         `Git Flow is not initialized in ${target.repoName}. Initialize it now?`,
@@ -217,7 +222,7 @@ export function registerGitFlowCommands(
       if (!ok) {
         return;
       }
-      cfg = await detectGitFlow(sidecar, target.worktreePath);
+      cfg = await detectGitFlow(sidecar, target.worktreePath, target.hostId);
     }
 
     const { base, prefix } = flowBaseAndPrefix(cfg, kind);
@@ -233,11 +238,19 @@ export function registerGitFlowCommands(
     }
 
     const shortName = name.trim();
-    const startParams = { repoPath: target.worktreePath, kind, name: shortName };
+    const startParams = {
+      ...hostParam(target.hostId),
+      repoPath: target.worktreePath,
+      kind,
+      name: shortName,
+    };
 
     try {
       const snap = await sidecar
-        .request<RepoSnapshot>('repo.loadSnapshot', { repoPath: target.worktreePath })
+        .request<RepoSnapshot>('repo.loadSnapshot', {
+          ...hostParam(target.hostId),
+          repoPath: target.worktreePath,
+        })
         .catch(() => undefined);
       if (snap?.Changes && snap.Changes.length > 0) {
         const picked = await vscode.window.showWarningMessage(
@@ -249,6 +262,7 @@ export function registerGitFlowCommands(
           return;
         }
         await sidecar.request('stash.create', {
+          ...hostParam(target.hostId),
           repoPath: target.worktreePath,
           message: `grove: autostash before ${prefix}${shortName}`,
           includeUntracked: true,
@@ -261,7 +275,7 @@ export function registerGitFlowCommands(
       );
       const res =
         rawRes && 'result' in rawRes && rawRes.result ? rawRes.result : (rawRes as BranchOpResult);
-      await hooks.onRepoMutated(target.worktreePath);
+      await hooks.onRepoMutated(target.worktreePath, target.hostId);
       void vscode.window.showInformationMessage(
         `Started ${res?.Target || `${prefix}${shortName}`} from ${base}.`,
       );
@@ -275,6 +289,7 @@ export function registerGitFlowCommands(
         if (picked === 'Stash Changes & Start') {
           try {
             await sidecar.request('stash.create', {
+              ...hostParam(target.hostId),
               repoPath: target.worktreePath,
               message: `grove: autostash before ${prefix}${shortName}`,
               includeUntracked: true,
@@ -287,7 +302,7 @@ export function registerGitFlowCommands(
               rawRes && 'result' in rawRes && rawRes.result
                 ? rawRes.result
                 : (rawRes as BranchOpResult);
-            await hooks.onRepoMutated(target.worktreePath);
+            await hooks.onRepoMutated(target.worktreePath, target.hostId);
             void vscode.window.showInformationMessage(
               `Stashed changes and started ${res?.Target || `${prefix}${shortName}`}.`,
             );
@@ -312,8 +327,11 @@ export function registerGitFlowCommands(
     }
 
     const [cfg, snap] = await Promise.all([
-      detectGitFlow(sidecar, target.worktreePath),
-      sidecar.request<RepoSnapshot>('repo.loadSnapshot', { repoPath: target.worktreePath }),
+      detectGitFlow(sidecar, target.worktreePath, target.hostId),
+      sidecar.request<RepoSnapshot>('repo.loadSnapshot', {
+        ...hostParam(target.hostId),
+        repoPath: target.worktreePath,
+      }),
     ]);
 
     if (!cfg.Initialized) {
@@ -414,6 +432,7 @@ export function registerGitFlowCommands(
       const rawRes = await sidecar.request<BranchOpResult | { result?: BranchOpResult }>(
         'gitflow.finish',
         {
+          ...hostParam(target.hostId),
           repoPath: target.worktreePath,
           kind: match.kind,
           name: match.shortName,
@@ -424,14 +443,14 @@ export function registerGitFlowCommands(
       );
       const res =
         rawRes && 'result' in rawRes && rawRes.result ? rawRes.result : (rawRes as BranchOpResult);
-      await hooks.onRepoMutated(target.worktreePath);
+      await hooks.onRepoMutated(target.worktreePath, target.hostId);
       if (res?.HasConflicts) {
         const action = await vscode.window.showWarningMessage(
           `Git Flow finish hit merge conflicts in ${target.repoName}.`,
           'Open Merge Editor',
         );
         if (action === 'Open Merge Editor') {
-          await hooks.onOpenMergeEditor(target.worktreePath, res.ConflictFiles?.[0]);
+          await hooks.onOpenMergeEditor(target.worktreePath, res.ConflictFiles?.[0], target.hostId);
         }
         return;
       }
@@ -446,7 +465,7 @@ export function registerGitFlowCommands(
           'Open Merge Editor',
         );
         if (action === 'Open Merge Editor') {
-          await hooks.onOpenMergeEditor(target.worktreePath);
+          await hooks.onOpenMergeEditor(target.worktreePath, undefined, target.hostId);
         }
         return;
       }
@@ -463,8 +482,13 @@ export function registerGitFlowCommands(
   );
 }
 
-async function detectGitFlow(sidecar: GroveSidecar, repoPath: string): Promise<GitFlowConfig> {
+async function detectGitFlow(
+  sidecar: GroveSidecar,
+  repoPath: string,
+  hostId?: string,
+): Promise<GitFlowConfig> {
   const res = await sidecar.request<GitFlowConfig | { config?: GitFlowConfig }>('gitflow.detect', {
+    ...hostParam(hostId),
     repoPath,
   });
   if (res && typeof res === 'object' && 'config' in res && res.config) {

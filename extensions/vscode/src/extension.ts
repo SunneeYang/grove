@@ -9,19 +9,28 @@ import type {
   BranchInfo,
   FleetFilter,
   GroveConfig,
+  HostSnapshot,
+  PeerHostStatus,
   QuickPickKind,
   RepoOperationKind,
   RepoSnapshot,
   RepoSummary,
+  SSHConsentPromptParams,
+  SSHConsentPromptResponse,
   ToolchainInfo,
   WorktreeInfo,
 } from '../shared/protocol.js';
 import { GROVE_GIT_SCHEME, GroveContentProvider } from './contentProvider.js';
 import { registerCustomEditors } from './customEditors.js';
 import {
+  buildActiveRepoContext,
   findOwningRepoForPath,
   FleetTreeProvider,
+  isRemoteHostId,
   linkedWorktrees,
+  LOCAL_HOST_ID,
+  normalizeHostId,
+  remoteBasename,
   type FleetTreeNode,
 } from './fleetTree.js';
 import { registerGitFlowCommands } from './gitFlowCommands.js';
@@ -54,6 +63,7 @@ export function activate(context: vscode.ExtensionContext): void {
     cwd: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
     logger: (line) => output.appendLine(line),
     onAskPassPrompt: handleAskPassPrompt,
+    onSSHConsentPrompt: handleSSHConsentPrompt,
   });
   activeSidecar = sidecar;
   context.subscriptions.push(sidecar);
@@ -78,12 +88,28 @@ export function activate(context: vscode.ExtensionContext): void {
     .get<boolean>('followActiveEditor', true);
   let activeContext: ActiveRepoContext | undefined;
   let toolchainLabel = 'Git';
+  let peerServerStatus: PeerHostStatus | undefined;
 
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 90);
   statusBar.command = 'grove.openQuickPick';
   statusBar.tooltip = 'Grove — Click to switch repo, branch, worktree, or run command (Cmd/Ctrl+K G)';
   statusBar.show();
   context.subscriptions.push(statusBar);
+
+  const remoteStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 89);
+  remoteStatusBar.command = 'grove.openRemoteSettings';
+  remoteStatusBar.tooltip = 'Grove Remote Access — Click to manage connected clients and remote computers';
+  context.subscriptions.push(remoteStatusBar);
+
+  const updateRemoteStatusBar = (): void => {
+    const activeCount = peerServerStatus?.activeClients?.length ?? 0;
+    if (peerServerStatus?.running && activeCount > 0) {
+      remoteStatusBar.text = `$(radio-tower) Remote · ${activeCount}`;
+      remoteStatusBar.show();
+    } else {
+      remoteStatusBar.hide();
+    }
+  };
 
   const updateStatusBar = (): void => {
     const state: SidecarState = sidecar.currentState;
@@ -99,7 +125,10 @@ export function activate(context: vscode.ExtensionContext): void {
     }
 
     statusBar.backgroundColor = undefined;
-    const repo = activeContext ? fleet.getRepoByPath(activeContext.repoPath) : fleet.allRepos[0];
+    const activeHostId = normalizeHostId(activeContext?.hostId);
+    const repo = activeContext
+      ? fleet.getRepoByPath(activeContext.repoPath, activeHostId)
+      : fleet.allRepos[0];
     const followTag = followActiveEditor ? 'Follow: Active' : 'Follow: Pinned';
     if (!repo) {
       statusBar.text = `$(git-branch) Grove · ${followTag} · ${toolchainLabel}`;
@@ -115,21 +144,26 @@ export function activate(context: vscode.ExtensionContext): void {
       : repo.Detached
         ? `@${repo.HeadSHA.slice(0, 7)}`
         : repo.Branch || 'HEAD';
-    statusBar.text = `$(git-branch) ${repo.Name} (${branchName}) ↓${repo.Behind} ↑${repo.Ahead} · ${followTag} · ${toolchainLabel}`;
+    const hostBadge =
+      activeContext && isRemoteHostId(activeContext.hostId)
+        ? `[${activeContext.hostName || activeContext.hostId}] · `
+        : '';
+    statusBar.text = `$(git-branch) ${hostBadge}${repo.Name || remoteBasename(repo.Path)} (${branchName}) ↓${repo.Behind} ↑${repo.Ahead} · ${followTag} · ${toolchainLabel}`;
   };
 
   const setActiveContext = (ctx: ActiveRepoContext, syncWorkbench = true): void => {
     const sameContext =
+      normalizeHostId(activeContext?.hostId) === normalizeHostId(ctx.hostId) &&
       activeContext?.repoPath === ctx.repoPath &&
       activeContext?.worktreePath === ctx.worktreePath;
     activeContext = ctx;
-    fleet.setActiveWorktree(ctx.worktreePath);
+    fleet.setActiveWorktree(ctx.worktreePath, ctx.hostId);
     updateStatusBar();
     if (syncWorkbench && !sameContext) {
       workbench.syncContext(ctx);
     }
     if (treeView.visible && !sameContext) {
-      const node = fleet.findNodeForWorktree(ctx.worktreePath);
+      const node = fleet.findNodeForWorktree(ctx.worktreePath, ctx.hostId);
       if (node) {
         void treeView.reveal(node, { select: true, focus: false, expand: false }).then(
           () => {},
@@ -143,26 +177,27 @@ export function activate(context: vscode.ExtensionContext): void {
     if (activeContext) {
       return activeContext;
     }
-    const repos = fleet.allRepos;
-    if (repos.length === 1) {
-      return { repoPath: repos[0].Path, worktreePath: repos[0].Path, repoName: repos[0].Name };
+    const entries = fleet.allRepoEntries();
+    if (entries.length === 1) {
+      return buildActiveRepoContext(entries[0].repo, entries[0].repo.Path, entries[0].host);
     }
-    if (repos.length > 1) {
+    if (entries.length > 1) {
       const picked = await vscode.window.showQuickPick(
-        repos.map((r) => ({
-          label: r.Name,
-          description: r.Branch,
-          detail: r.Path,
-          repo: r,
-        })),
+        entries.map(({ repo, host, hostId }) => {
+          const isRemote = isRemoteHostId(hostId);
+          const hostBadge = isRemote ? `[${host?.meta.name || hostId}] ` : '';
+          return {
+            label: `${hostBadge}${repo.Name || remoteBasename(repo.Path)}`,
+            description: repo.Branch,
+            detail: repo.Path,
+            repo,
+            host,
+          };
+        }),
         { placeHolder: 'Select a Grove repository' },
       );
       if (picked) {
-        const ctx: ActiveRepoContext = {
-          repoPath: picked.repo.Path,
-          worktreePath: picked.repo.Path,
-          repoName: picked.repo.Name,
-        };
+        const ctx = buildActiveRepoContext(picked.repo, picked.repo.Path, picked.host);
         setActiveContext(ctx);
         return ctx;
       }
@@ -172,7 +207,35 @@ export function activate(context: vscode.ExtensionContext): void {
     return undefined;
   };
 
-  const openMergeEditor = async (repoPath: string, filePath?: string): Promise<void> => {
+  const openMergeEditor = async (
+    repoPath: string,
+    filePath?: string,
+    hostId?: string,
+  ): Promise<void> => {
+    if (isRemoteHostId(hostId)) {
+      const host = fleet.getHost(hostId);
+      const sep = host?.meta.pathSep === '\\' ? '\\' : '/';
+      const remoteTarget = filePath
+        ? `${repoPath.replace(/[\\/]+$/, '')}${sep}${filePath.replace(/^[\\/]+/, '')}`
+        : repoPath;
+      const sshTarget = host?.config?.sshTarget || (host?.meta.kind === 'ssh' ? host.meta.address : '');
+      const actions = sshTarget ? ['Copy Remote Path', 'Open SSH Terminal'] : ['Copy Remote Path'];
+      const picked = await vscode.window.showInformationMessage(
+        `[${host?.meta.name || hostId}] VS Code Merge Editor requires a local filesystem path.`,
+        ...actions,
+      );
+      if (picked === 'Copy Remote Path') {
+        await vscode.env.clipboard.writeText(remoteTarget);
+        vscode.window.setStatusBarMessage('Copied remote path', 2000);
+      } else if (picked === 'Open SSH Terminal' && sshTarget) {
+        const terminal = vscode.window.createTerminal({ name: `SSH: ${host?.meta.name || sshTarget}` });
+        terminal.show();
+        terminal.sendText(
+          `ssh -t -- '${sshTarget.replace(/'/g, "'\\''")}' 'cd '\''${repoPath.replace(/'/g, "'\\''")}'\'' && exec \${SHELL:-sh} -l'`,
+        );
+      }
+      return;
+    }
     let targetFile = filePath;
     if (!targetFile) {
       try {
@@ -208,19 +271,46 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  const refreshSingleRepo = async (repoPath: string): Promise<void> => {
+  const refreshSingleRepo = async (repoPath: string, hostId?: string): Promise<void> => {
     try {
+      const params: Record<string, unknown> = { repoPath };
+      if (isRemoteHostId(hostId)) {
+        params.hostId = hostId;
+      }
       const res = await sidecar.request<RepoSummary | { repo?: RepoSummary }>(
         'workspace.refreshRepo',
-        { repoPath },
+        params,
       );
       const updated = res && 'repo' in res && res.repo ? res.repo : (res as RepoSummary);
       if (updated?.Path) {
-        fleet.updateRepo(updated);
+        fleet.updateRepo(updated, hostId);
       }
       updateStatusBar();
     } catch (err) {
       output.appendLine(`refreshRepo(${repoPath}) failed: ${String(err)}`);
+    }
+  };
+
+  const loadRemoteState = async (): Promise<void> => {
+    try {
+      const [hostsRes, srvRes] = await Promise.all([
+        sidecar
+          .request<{ hosts?: HostSnapshot[] }>('remote.listHosts')
+          .catch(() => undefined),
+        sidecar
+          .request<{ status?: PeerHostStatus }>('remote.serverStatus')
+          .catch(() => undefined),
+      ]);
+      if (hostsRes?.hosts) {
+        fleet.setHosts(hostsRes.hosts);
+      }
+      if (srvRes?.status) {
+        peerServerStatus = srvRes.status;
+        updateRemoteStatusBar();
+      }
+      updateStatusBar();
+    } catch (err) {
+      output.appendLine(`loadRemoteState failed: ${String(err)}`);
     }
   };
 
@@ -275,6 +365,7 @@ export function activate(context: vscode.ExtensionContext): void {
           false,
         );
       }
+      await loadRemoteState();
       updateStatusBar();
     } catch (err) {
       output.appendLine(`workspace.scan failed: ${String(err)}`);
@@ -337,26 +428,27 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   const pickRepo = async (): Promise<void> => {
-    const repos = fleet.allRepos;
-    if (repos.length === 0) {
+    const entries = fleet.allRepoEntries();
+    if (entries.length === 0) {
       void vscode.window.showInformationMessage('No Grove repositories available.');
       return;
     }
     const picked = await vscode.window.showQuickPick(
-      repos.map((r) => ({
-        label: r.Name,
-        description: `${r.Branch || 'HEAD'} · ↓${r.Behind} ↑${r.Ahead}`,
-        detail: r.Path,
-        repo: r,
-      })),
+      entries.map(({ repo, host, hostId }) => {
+        const isRemote = isRemoteHostId(hostId);
+        const hostBadge = isRemote ? `[${host?.meta.name || hostId}] ` : '';
+        return {
+          label: `${hostBadge}${repo.Name || remoteBasename(repo.Path)}`,
+          description: `${repo.Branch || 'HEAD'} · ↓${repo.Behind} ↑${repo.Ahead}`,
+          detail: repo.Path,
+          repo,
+          host,
+        };
+      }),
       { title: 'Switch Grove Repository', placeHolder: 'Filter repositories…' },
     );
     if (picked) {
-      const ctx: ActiveRepoContext = {
-        repoPath: picked.repo.Path,
-        worktreePath: picked.repo.Path,
-        repoName: picked.repo.Name,
-      };
+      const ctx = buildActiveRepoContext(picked.repo, picked.repo.Path, picked.host);
       setActiveContext(ctx);
       workbench.openWorkbench(ctx);
     }
@@ -367,11 +459,15 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!target) {
       return;
     }
+    const hostExtra = isRemoteHostId(target.hostId) ? { hostId: target.hostId } : {};
     try {
       const snap = await sidecar.request<RepoSnapshot>('repo.loadSnapshot', {
+        ...hostExtra,
         repoPath: target.worktreePath,
       });
       const branches: BranchInfo[] = snap.Branches ?? [];
+      const hostPrefix =
+        isRemoteHostId(target.hostId) && target.hostName ? `[${target.hostName}] ` : '';
       const picked = await vscode.window.showQuickPick(
         branches.map((b) => ({
           label: `${b.IsCurrent ? '$(check) ' : ''}${b.Name}`,
@@ -379,17 +475,21 @@ export function activate(context: vscode.ExtensionContext): void {
           detail: b.LastCommit,
           branch: b,
         })),
-        { title: `Switch Branch (${target.repoName})`, placeHolder: 'Select branch to checkout…' },
+        {
+          title: `Switch Branch (${hostPrefix}${target.repoName})`,
+          placeHolder: 'Select branch to checkout…',
+        },
       );
       if (!picked || picked.branch.IsCurrent) {
         return;
       }
       try {
         await sidecar.request('branch.checkout', {
+          ...hostExtra,
           repoPath: target.worktreePath,
           target: picked.branch.Name,
         });
-        await refreshSingleRepo(target.repoPath);
+        await refreshSingleRepo(target.repoPath, target.hostId);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (/working tree|dirty|local changes|overwrite/i.test(msg)) {
@@ -400,10 +500,11 @@ export function activate(context: vscode.ExtensionContext): void {
           );
           if (action === 'Stash & Switch') {
             await sidecar.request('branch.stashAndSwitch', {
+              ...hostExtra,
               repoPath: target.worktreePath,
               target: picked.branch.Name,
             });
-            await refreshSingleRepo(target.repoPath);
+            await refreshSingleRepo(target.repoPath, target.hostId);
           }
           return;
         }
@@ -417,17 +518,21 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   const pickWorktree = async (): Promise<void> => {
-    const items: Array<vscode.QuickPickItem & { repo: RepoSummary; wt: WorktreeInfo }> = [];
-    for (const repo of fleet.allRepos) {
+    const items: Array<
+      vscode.QuickPickItem & { repo: RepoSummary; wt: WorktreeInfo; host?: HostSnapshot }
+    > = [];
+    for (const { repo, host, hostId } of fleet.allRepoEntries()) {
+      const hostBadge = isRemoteHostId(hostId) ? `[${host?.meta.name || hostId}] ` : '';
       for (const wt of linkedWorktrees(repo)) {
         items.push({
-          label: `${repo.Name} / ${wt.Branch || `@${wt.HeadSHA.slice(0, 7)}`}`,
+          label: `${hostBadge}${repo.Name || remoteBasename(repo.Path)} / ${wt.Branch || `@${wt.HeadSHA.slice(0, 7)}`}`,
           description: [wt.IsDirty ? 'dirty' : 'clean', wt.IsMerged ? 'merged' : '']
             .filter(Boolean)
             .join(' · '),
           detail: wt.Path,
           repo,
           wt,
+          host,
         });
       }
     }
@@ -442,11 +547,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!picked) {
       return;
     }
-    const ctx: ActiveRepoContext = {
-      repoPath: picked.repo.Path,
-      worktreePath: picked.wt.Path,
-      repoName: picked.repo.Name,
-    };
+    const ctx = buildActiveRepoContext(picked.repo, picked.wt.Path, picked.host);
     setActiveContext(ctx);
     workbench.openWorkbench(ctx);
   };
@@ -471,6 +572,8 @@ export function activate(context: vscode.ExtensionContext): void {
     const picked = await vscode.window.showQuickPick(
       [
         { label: '$(layout) Open Grove Workbench', command: 'grove.openWorkbench' },
+        { label: '$(remote) Remote Computers & Access', command: 'grove.openRemoteSettings' },
+        { label: '$(add) Add Remote Computer', command: 'grove.addRemoteComputer' },
         { label: '$(cloud-download) Fetch All Repositories', command: 'grove.batchFetch' },
         { label: '$(repo-pull) Pull All Fast-Forward', command: 'grove.batchPullFF' },
         { label: '$(key) Git & Auth Settings', command: 'grove.openGitAuth' },
@@ -488,10 +591,16 @@ export function activate(context: vscode.ExtensionContext): void {
     onOpenQuickPick: openQuickPick,
     onOpenMergeEditor: openMergeEditor,
     getActiveContext: () => activeContext,
-    onRepoMutated: async (repoPath) => {
+    getHost: (hostId) => fleet.getHost(hostId),
+    onRepoMutated: async (repoPath, hostId) => {
       if (!repoPath) {
         await scanFleet();
-        workbench.broadcastRepoChanged('');
+        workbench.broadcastRepoChanged('', hostId);
+        return;
+      }
+      if (isRemoteHostId(hostId)) {
+        await refreshSingleRepo(repoPath, hostId);
+        workbench.notifyRepoChanged(repoPath, undefined, hostId);
         return;
       }
       const ownerPath = findOwningRepoForPath([...fleet.allRepos], repoPath)?.repoPath ?? repoPath;
@@ -561,9 +670,17 @@ export function activate(context: vscode.ExtensionContext): void {
     fleet.updateRepo(repo);
     updateStatusBar();
   });
-  sidecar.on('repoChanged', (repoPath: string) => {
-    workbench.broadcastRepoChanged(repoPath);
-    void refreshSingleRepo(repoPath);
+  sidecar.on('repoChanged', (repoPath: string, hostId?: string) => {
+    workbench.broadcastRepoChanged(repoPath, hostId);
+    void refreshSingleRepo(repoPath, hostId);
+  });
+  sidecar.on('hostsChanged', (hosts: HostSnapshot[]) => {
+    fleet.setHosts(hosts);
+    updateStatusBar();
+  });
+  sidecar.on('peerServerChanged', (status: PeerHostStatus) => {
+    peerServerStatus = status;
+    updateRemoteStatusBar();
   });
   sidecar.on('batchProgress', (progress: BatchProgressNotification) => {
     workbench.broadcastBatchProgress(progress);
@@ -574,9 +691,9 @@ export function activate(context: vscode.ExtensionContext): void {
   registerGitFlowCommands(context, sidecar, {
     resolveTargetRepo,
     onOpenMergeEditor: openMergeEditor,
-    onRepoMutated: async (repoPath) => {
-      await refreshSingleRepo(repoPath);
-      workbench.broadcastRepoChanged(repoPath);
+    onRepoMutated: async (repoPath, hostId) => {
+      await refreshSingleRepo(repoPath, hostId);
+      workbench.broadcastRepoChanged(repoPath, hostId);
     },
   });
 
@@ -703,6 +820,117 @@ export function activate(context: vscode.ExtensionContext): void {
       openQuickPick(kind),
     ),
     vscode.commands.registerCommand('grove.openGitAuth', () => workbench.openAuthPanel()),
+    vscode.commands.registerCommand('grove.openRemoteSettings', () => workbench.openRemotePanel()),
+    vscode.commands.registerCommand('grove.addRemoteComputer', () => workbench.openRemotePanel()),
+    vscode.commands.registerCommand('grove.refreshHost', async (node?: FleetTreeNode) => {
+      const hostId = extractHostIdArg(node);
+      if (!hostId) {
+        return;
+      }
+      try {
+        await sidecar.request('remote.refreshHost', { hostId });
+        await loadRemoteState();
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `Refresh host failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }),
+    vscode.commands.registerCommand('grove.fetchHost', async (node?: FleetTreeNode) => {
+      const hostId = extractHostIdArg(node);
+      if (!hostId) {
+        return;
+      }
+      const hostName = fleet.getHost(hostId)?.meta.name || hostId;
+      try {
+        const res = await sidecar.request<{ result?: BatchResult }>('remote.fetchHost', { hostId });
+        await loadRemoteState();
+        const batch = res?.result;
+        void vscode.window.showInformationMessage(
+          `Fetch ${hostName}: ${batch?.Succeeded ?? 0} succeeded, ${batch?.Failed ?? 0} failed.`,
+        );
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `Fetch host failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }),
+    vscode.commands.registerCommand('grove.reconnectHost', async (node?: FleetTreeNode) => {
+      const hostId = extractHostIdArg(node);
+      if (!hostId || !isRemoteHostId(hostId)) {
+        return;
+      }
+      try {
+        await sidecar.request('remote.reconnectHost', { hostId });
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `Reconnect host failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }),
+    vscode.commands.registerCommand('grove.disconnectHost', async (node?: FleetTreeNode) => {
+      const hostId = extractHostIdArg(node);
+      if (!hostId || !isRemoteHostId(hostId)) {
+        return;
+      }
+      try {
+        await sidecar.request('remote.disconnectHost', { hostId });
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `Disconnect host failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }),
+    vscode.commands.registerCommand('grove.upgradeHost', async (node?: FleetTreeNode) => {
+      const hostId = extractHostIdArg(node);
+      if (!hostId || !isRemoteHostId(hostId)) {
+        return;
+      }
+      try {
+        await sidecar.request('remote.upgradeHost', { hostId });
+        void vscode.window.showInformationMessage(`Upgraded remote Grove on ${fleet.getHost(hostId)?.meta.name || hostId}.`);
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `Upgrade remote Grove failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }),
+    vscode.commands.registerCommand('grove.removeHost', async (node?: FleetTreeNode) => {
+      const hostId = extractHostIdArg(node);
+      if (!hostId || !isRemoteHostId(hostId)) {
+        return;
+      }
+      const hostName = fleet.getHost(hostId)?.meta.name || hostId;
+      const picked = await vscode.window.showWarningMessage(
+        `Remove remote computer "${hostName}"?`,
+        { modal: true, detail: 'This disconnects the host and removes it from config.toml.' },
+        'Remove Host',
+      );
+      if (picked !== 'Remove Host') {
+        return;
+      }
+      try {
+        await sidecar.request('remote.removeHost', { hostId });
+        await loadRemoteState();
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `Remove host failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }),
+    vscode.commands.registerCommand('grove.copyRemotePath', async (node?: FleetTreeNode) => {
+      const targetPath =
+        node?.kind === 'worktree'
+          ? node.worktree.Path
+          : node?.kind === 'repo'
+            ? node.repo.Path
+            : activeContext?.worktreePath;
+      if (!targetPath) {
+        return;
+      }
+      await vscode.env.clipboard.writeText(targetPath);
+      vscode.window.setStatusBarMessage(`Copied remote path: ${targetPath}`, 2500);
+    }),
     vscode.commands.registerCommand('grove.restartSidecar', async () => {
       try {
         await sidecar.restart();
@@ -748,6 +976,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.commands.registerCommand('grove.openWorktreeNewWindow', async (node?: FleetTreeNode) => {
+      const hostId = extractHostIdArg(node) ?? activeContext?.hostId;
       const targetPath =
         node?.kind === 'worktree'
           ? node.worktree.Path
@@ -757,11 +986,17 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!targetPath) {
         return;
       }
+      if (isRemoteHostId(hostId)) {
+        await vscode.env.clipboard.writeText(targetPath);
+        vscode.window.setStatusBarMessage(`Copied remote path: ${targetPath}`, 2500);
+        return;
+      }
       await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(targetPath), {
         forceNewWindow: true,
       });
     }),
     vscode.commands.registerCommand('grove.createWorktree', async (node?: FleetTreeNode) => {
+      const hostId = extractHostIdArg(node) ?? activeContext?.hostId;
       const repoPath =
         node?.kind === 'repo'
           ? node.repo.Path
@@ -772,7 +1007,7 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       const branch = await vscode.window.showInputBox({
-        title: `Create Worktree (${path.basename(repoPath)})`,
+        title: `Create Worktree (${remoteBasename(repoPath)})`,
         prompt: 'Branch name for the new worktree',
         placeHolder: 'feature/my-worktree',
         validateInput: (v) => (v.trim() ? undefined : 'Branch name is required'),
@@ -782,8 +1017,12 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       try {
-        await sidecar.request('worktree.create', { repoPath, branch: branch.trim() });
-        await refreshSingleRepo(repoPath);
+        await sidecar.request('worktree.create', {
+          ...(isRemoteHostId(hostId) ? { hostId } : {}),
+          repoPath,
+          branch: branch.trim(),
+        });
+        await refreshSingleRepo(repoPath, hostId);
       } catch (err) {
         void vscode.window.showErrorMessage(
           `Create worktree failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -801,7 +1040,7 @@ export function activate(context: vscode.ExtensionContext): void {
       let force = false;
       if (node.worktree.IsDirty) {
         const picked = await vscode.window.showWarningMessage(
-          `Worktree "${node.worktree.Branch || path.basename(node.worktree.Path)}" has uncommitted changes.`,
+          `Worktree "${node.worktree.Branch || remoteBasename(node.worktree.Path)}" has uncommitted changes.`,
           {
             modal: true,
             detail: `Removing ${node.worktree.Path} will permanently discard uncommitted changes.`,
@@ -814,7 +1053,7 @@ export function activate(context: vscode.ExtensionContext): void {
         force = true;
       } else {
         const picked = await vscode.window.showWarningMessage(
-          `Remove worktree "${node.worktree.Branch || path.basename(node.worktree.Path)}"?`,
+          `Remove worktree "${node.worktree.Branch || remoteBasename(node.worktree.Path)}"?`,
           { modal: true, detail: node.worktree.Path },
           'Remove Worktree',
         );
@@ -824,11 +1063,12 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       try {
         await sidecar.request('worktree.safeRemove', {
+          ...(isRemoteHostId(node.hostId) ? { hostId: node.hostId } : {}),
           repoPath: node.repo.Path,
           worktreePath: node.worktree.Path,
           force,
         });
-        await refreshSingleRepo(node.repo.Path);
+        await refreshSingleRepo(node.repo.Path, node.hostId);
       } catch (err) {
         void vscode.window.showErrorMessage(
           `Remove worktree failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -842,7 +1082,7 @@ export function activate(context: vscode.ExtensionContext): void {
         if (!targetRepo) {
           return;
         }
-        await openMergeEditor(targetRepo, filePath);
+        await openMergeEditor(targetRepo, filePath, activeContext?.hostId);
       },
     ),
   );
@@ -860,10 +1100,20 @@ export function deactivate(): void {
   activeSidecar = undefined;
 }
 
-async function handleAskPassPrompt(params: AskPassPromptParams): Promise<AskPassResponse> {
+export async function handleAskPassPrompt(
+  params: AskPassPromptParams,
+): Promise<AskPassResponse> {
+  const isRemote = Boolean(params.hostId && params.hostId !== LOCAL_HOST_ID);
+  const hostTag = isRemote
+    ? `[${params.hostName || params.hostId}${params.hostAction ? ` · ${params.hostAction}` : ''}] `
+    : '';
+  const basePrompt = params.prompt || 'Enter password, token, or passphrase';
+  const prompt = isRemote
+    ? `${hostTag}${basePrompt} (Sent encrypted to remote host only — never stored locally.)`
+    : basePrompt;
   const value = await vscode.window.showInputBox({
-    title: params.title || 'Grove Git Credentials',
-    prompt: params.prompt || 'Enter password, token, or passphrase',
+    title: `${hostTag}${params.title || 'Grove Git Credentials'}`,
+    prompt,
     password: params.secret !== false,
     ignoreFocusOut: true,
   });
@@ -871,6 +1121,104 @@ async function handleAskPassPrompt(params: AskPassPromptParams): Promise<AskPass
     return { value: '', cancelled: true };
   }
   return { value, cancelled: false };
+}
+
+export async function handleSSHConsentPrompt(
+  params: SSHConsentPromptParams,
+): Promise<SSHConsentPromptResponse> {
+  const hostLabel = params.hostName || params.sshTarget || params.hostId;
+
+  if (params.kind === 'upload') {
+    const dest = params.destination || `~/.grove/bin/grove-v${params.newVersion || ''}`;
+    const detailLines = [
+      `Target: ${params.sshTarget} (Linux/${params.arch || 'amd64'})`,
+      `Version: ${params.oldVersion ? `v${params.oldVersion} → ` : ''}v${params.newVersion || 'latest'}`,
+      `Source: ${params.source || 'GitHub Release (Ed25519 verified)'}`,
+      `Destination: ${dest}`,
+    ];
+    const picked = await vscode.window.showWarningMessage(
+      `Upload Grove to ${hostLabel}?`,
+      { modal: true, detail: detailLines.join('\n') },
+      'Upload & Start Service',
+      'Copy Manual Command',
+    );
+    if (picked === 'Upload & Start Service') {
+      return { allowed: true };
+    }
+    if (picked === 'Copy Manual Command' && params.manualCommand) {
+      await vscode.env.clipboard.writeText(params.manualCommand);
+      vscode.window.setStatusBarMessage('Copied manual Linux install command', 3000);
+    }
+    return { allowed: false };
+  }
+
+  if (params.kind === 'start') {
+    const lifecycle =
+      params.lifecycle ||
+      (params.useDaemonBridge
+        ? `Bridge to running daemon socket (${params.socketPath || '~/.grove/run/grove.sock'})`
+        : 'Runs over SSH stdio and exits automatically when disconnected');
+    const detailLines = [
+      `Target: ${params.sshTarget}${params.version ? ` (v${params.version})` : ''}`,
+      `Command: ${params.command || 'grove remote-serve --stdio'}`,
+      `Lifecycle: ${lifecycle}`,
+    ];
+    const picked = await vscode.window.showInformationMessage(
+      `Start Grove remote service on ${hostLabel}?`,
+      { modal: true, detail: detailLines.join('\n') },
+      'Allow Once',
+      'Allow & Remember for Host',
+    );
+    if (picked === 'Allow Once') {
+      return { allowed: true, remember: false };
+    }
+    if (picked === 'Allow & Remember for Host') {
+      return { allowed: true, remember: true };
+    }
+    return { allowed: false, remember: false };
+  }
+
+  if (params.kind === 'upgrade') {
+    const oldVer = params.oldVersion || 'unknown';
+    const newVer = params.newVersion || 'latest';
+    const managedLabel = params.daemonManaged
+      ? `${params.daemonManaged}-managed daemon`
+      : params.daemonRunning
+        ? 'running daemon'
+        : 'disk binary';
+    const primaryLabel = params.bypassSystemdDaemon
+      ? 'Upload & Bypass systemd'
+      : 'Upload & Restart Service';
+    const continueLabel = `Continue with v${oldVer}`;
+    const detailLines = [
+      `Target: ${params.sshTarget} (Linux/${params.arch || 'amd64'})`,
+      `Upgrade: v${oldVer} (${managedLabel}) → v${newVer}`,
+      `Source: ${params.source || 'GitHub Release (Ed25519 verified)'}`,
+      `Destination: ${params.destination || `~/.grove/bin/grove-v${newVer}`}`,
+    ];
+    if (params.bypassSystemdDaemon) {
+      detailLines.push(
+        'Daemon is managed by systemd; bypassing will start a dedicated serve --stdio session with the new binary.',
+      );
+    }
+    const picked = await vscode.window.showWarningMessage(
+      `Upgrade Grove on ${hostLabel} (v${oldVer} → v${newVer})?`,
+      { modal: true, detail: detailLines.join('\n') },
+      primaryLabel,
+      continueLabel,
+    );
+    if (picked === primaryLabel) {
+      return {
+        decision: params.bypassSystemdDaemon ? 'bypass_systemd' : 'upgrade_restart',
+      };
+    }
+    if (picked === continueLabel) {
+      return { decision: 'continue_old' };
+    }
+    return { decision: 'cancel' };
+  }
+
+  return { allowed: false, decision: 'cancel' };
 }
 
 function unwrapField<T extends object>(value: unknown, key: string): T | undefined {
@@ -885,6 +1233,19 @@ function unwrapField<T extends object>(value: unknown, key: string): T | undefin
   return value as T;
 }
 
+function extractHostIdArg(arg: FleetTreeNode | undefined): string | undefined {
+  if (!arg) {
+    return undefined;
+  }
+  if (arg.kind === 'host' || arg.kind === 'hostStatus') {
+    return arg.host.meta.id;
+  }
+  if (arg.kind === 'group' || arg.kind === 'repo' || arg.kind === 'worktree') {
+    return arg.hostId;
+  }
+  return undefined;
+}
+
 function extractContextArg(
   arg: ActiveRepoContext | FleetTreeNode | undefined,
 ): ActiveRepoContext | undefined {
@@ -893,14 +1254,18 @@ function extractContextArg(
   }
   if ('kind' in arg) {
     if (arg.kind === 'repo') {
-      return { repoPath: arg.repo.Path, worktreePath: arg.repo.Path, repoName: arg.repo.Name };
+      return buildActiveRepoContext(
+        arg.repo,
+        arg.repo.Path,
+        isRemoteHostId(arg.hostId) ? arg.host : undefined,
+      );
     }
     if (arg.kind === 'worktree') {
-      return {
-        repoPath: arg.repo.Path,
-        worktreePath: arg.worktree.Path,
-        repoName: arg.repo.Name,
-      };
+      return buildActiveRepoContext(
+        arg.repo,
+        arg.worktree.Path,
+        isRemoteHostId(arg.hostId) ? arg.host : undefined,
+      );
     }
     return undefined;
   }
