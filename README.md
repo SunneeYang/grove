@@ -241,36 +241,11 @@ make vscode-vsix            # Package dist/grove-vscode-v*-<platform>.vsix
 
 ## Architecture & Performance
 
-```mermaid
-flowchart LR
-    GUI["cmd/grove-gui\nMyGo Native GUI\nmacOS Metal · Windows Preview"]
-    TUI["cmd/grove\nBubble Tea TUI + CLI\nMouse · Palette · AskPass"]
-    VSC["extensions/vscode\nVS Code Host + React 19 Webview\n3-Column Workbench · Table/Image/AST Lenses"]
-
-    subgraph REMOTE["internal/remote (Multi-Host Control Plane)"]
-        RRT["runtime · peer (mTLS) · ssh (Linux Bootstrap)\nrpc · pathguard · server/client"]
-    end
-
-    subgraph APP["internal/app (UI-Free Headless Application Layer)"]
-        RT["runtime · services · config_store · watcher_coord"]
-        CA["16-Slot WorktreeCache · DiffCache · CommitFilesCache"]
-        WF["loader · checkout · branch_ops · lfs · visibility · projections"]
-    end
-
-    subgraph CORE["internal/core (Pure Go · CGO_ENABLED=0 · Zero libgit2)"]
-        SVC["workspace · worktree · branch · diff · highlight\nhistory · stash · gitflow · lfs · health · auth"]
-        EXEC["gitexec & eventbus\nPriority Pool · Persistent cat-file · Bundled Git · AskPass IPC"]
-    end
-
-    GUI --> REMOTE
-    TUI --> REMOTE
-    VSC -- "JSON-RPC 2.0\ngrove serve --stdio" --> REMOTE
-    GUI --> APP
-    TUI --> APP
-    REMOTE --> APP
-    APP --> CORE
-    SVC --> EXEC
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/architecture-light.svg" />
+  <img src="docs/images/architecture-dark.svg" alt="Grove Architecture — Four Surfaces over Headless App, Multi-Host Remote Control Plane, and Pure Go Core" width="1040" />
+</picture>
 
 | Measured Path | Benchmark | How It's Achieved |
 | :--- | :--- | :--- |

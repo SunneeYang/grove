@@ -241,36 +241,11 @@ make vscode-vsix            # 打包 dist/grove-vscode-v*-<platform>.vsix
 
 ## 架构与实测性能
 
-```mermaid
-flowchart LR
-    GUI["cmd/grove-gui\nMyGo 原生桌面 GUI\nmacOS Metal · Windows 预览"]
-    TUI["cmd/grove\nBubble Tea TUI + CLI\n鼠标 · 命令面板 · AskPass"]
-    VSC["extensions/vscode\nVS Code 宿主 + React 19 Webview\n三栏工作台 · 表格/图片/AST 透镜"]
-
-    subgraph REMOTE["internal/remote（多主机远程控制面）"]
-        RRT["runtime · peer (mTLS) · ssh (Linux 引导)\nrpc · pathguard · server/client"]
-    end
-
-    subgraph APP["internal/app（无头应用编排层 · 零 UI 依赖）"]
-        RT["runtime · services · config_store · watcher_coord"]
-        CA["16 槽 WorktreeCache · DiffCache · CommitFilesCache"]
-        WF["loader · checkout · branch_ops · lfs · 可见性 · 纯投影"]
-    end
-
-    subgraph CORE["internal/core（纯 Go · CGO_ENABLED=0 · 零 libgit2）"]
-        SVC["workspace · worktree · branch · diff · highlight\nhistory · stash · gitflow · lfs · health · auth"]
-        EXEC["gitexec & eventbus\n优先级队列 · 持久 cat-file 池 · 内置 Git · AskPass IPC"]
-    end
-
-    GUI --> REMOTE
-    TUI --> REMOTE
-    VSC -- "JSON-RPC 2.0\ngrove serve --stdio" --> REMOTE
-    GUI --> APP
-    TUI --> APP
-    REMOTE --> APP
-    APP --> CORE
-    SVC --> EXEC
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/architecture-light.svg" />
+  <img src="docs/images/architecture-dark.svg" alt="Grove 架构图 — 四端形态、无头应用层、多主机远程控制面与纯 Go 核心引擎" width="1040" />
+</picture>
 
 | 关键路径 | 实测表现 | 核心机制 |
 | :--- | :--- | :--- |
