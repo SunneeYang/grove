@@ -1,6 +1,6 @@
 # Grove for VS Code — 需求、UX/UI 与架构设计规范（定案版）
 
-> **文档状态**：已定案（Plan C · `1 + 2` 无缝三栏 + Git Flow + 真实 Grove 图标体系）  
+> **文档状态**：已定案（Plan C · `1 + 2` 无缝三栏 + Git Flow + 真实 Grove 图标体系 + React 19 Webview）  
 > **配套文档**：[DESIGN.md](DESIGN.md)（纯 Go 核心架构与契约）· [DESIGN_VISUAL.md](DESIGN_VISUAL.md)（macOS/Windows GUI）· [DESIGN_TUI.md](DESIGN_TUI.md)（终端驾驶舱 TUI）  
 > **适用宿主**：VS Code 系全家族（Visual Studio Code / Cursor / Windsurf / Antigravity），统一一套 VSIX + 平台对应 `grove` 纯 Go Sidecar。
 
@@ -189,11 +189,20 @@ grove/
     │   ├── contentProvider.ts   # `grove-git://` 虚拟文档（驱动原生 vscode.diff）
     │   ├── customEditors.ts     # 独立 Table / Image / Semantic Diff 页签注册
     │   └── workbenchPanel.ts    # 单例 Plan C 主工作台 (Col 2 + Col 3) 生命周期与消息路由
-    └── webview/                 # 轻量前端包（Vite 单 bundle，待定 Preact / React / Vanilla TS）
+    └── webview/                 # React 19 + TypeScript + Vite 单 bundle（@tanstack/react-virtual + 原生 CSS 变量）
         ├── tokens.css           # --vscode-* → --g-* 宿主融合桥接与 Quiet Precision 样式
+        ├── store/               # 细粒度领域状态切片（按 repo / diff / selection 隔离，避免整页重绘）
         ├── components/          # TopToolbar / RepoNavigator (含 Flow▾) / ChangesStage / CommitGraph / CompareStage
         └── lenses/              # TableLens (Mova + Inspector) / ImageLens (Onion + Pixel) / SemanticAstLens / LfsCard
 ```
+
+### 7.4 Webview 前端技术栈与性能护栏
+- **定案技术栈**：**React 19 + TypeScript + Vite（单 bundle 输出）+ 原生 CSS Variables（100% 映射 `--vscode-*`，零重型 UI/CSS 框架）+ `@tanstack/react-virtual`**；后续按需引入轻量无障碍原语（如 Radix UI Popover/Menu）与细粒度状态切片（如 `zustand`）。
+- **选型依据**：VS Code 本地磁盘加载无网络延迟，React 19 增量 V8 解析仅 `~3–8 ms`、单 Webview 内存 `+2–5 MB`、VSIX 体积 `+40 KB`（相对 `~10 MB` Go Sidecar 占比 `0.4%`），换取零 `compat` 兼容坑与长期生态扩展空间。
+- **三条强制运行性能红线**：
+  1. **严控 `Extension Host ↔ Webview` 的 `postMessage` 体积**：图片与大二进制不走 Base64 JSON 塞入消息，改经 `webview.asWebviewUri` 或本地临时文件直读；大 Diff 与万行表格由 Go Sidecar 分页或两阶段（Phase 1 → Phase 2）增量推送。
+  2. **高密度列表一律虚拟滚动**：万行 `.xlsx`/Mova 表格、大代码 Diff 与 Commit Graph 统一经 `@tanstack/react-virtual` 渲染，DOM 节点常驻可视区窗口（`~40` 行量级）。
+  3. **高频交互绕开 React 顶层重绘**：Onion-Skin 透明度滑块、10px Overview Minimap 拖拽、分栏宽拖拽直接操作 DOM `ref.style` / CSS 自定义属性，松手再回写状态；Commit 摘要输入与局部悬浮态严格下沉至叶子组件，严禁触发整页 re-render。
 
 **分发与 Bundled Git 协同**：
 - 平台专属 VSIX（`darwin-arm64` / `darwin-amd64` / `win32-x64` / `win32-arm64`）内置对应平台的 `grove` 可执行文件（`~10 MB`）；默认自动探测用户系统 Git 或已安装的 `Grove.app` 内置 Git，必要时支持一键复用缓存目录下载 `dugite-native` 运行时，保持 VSIX 轻巧且开箱即用。
