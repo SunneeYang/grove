@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -24,9 +25,14 @@ func TestSidebarDeclutterVisibilityPinSortHideAndPersistence(t *testing.T) {
 	m.configPath = w.configPath
 	m.width, m.height = 120, 34
 
-	// Single-host mode must never render Host Scope badge.
-	if plain := ansi.Strip(m.View()); strings.Contains(plain, "[@All]") {
+	// Single-host mode must never render Host Scope badge and '@' must stay a no-op.
+	if plain := ansi.Strip(m.View()); strings.Contains(plain, "[@") {
 		t.Fatalf("single-host mode unexpectedly rendered host scope badge:\n%s", plain)
+	}
+	m.focus = paneWorkspaces
+	keys(t, m, "@")
+	if m.dialog != nil || m.hostScope != "" {
+		t.Fatalf("single-host '@' unexpectedly opened picker or changed scope: dialog=%+v scope=%q", m.dialog, m.hostScope)
 	}
 
 	// Converged worktree rows: single-worktree repo does not expand on Space.
@@ -269,7 +275,7 @@ func TestSidebarDeclutterMultiHostScopePinHiddenAndBatch(t *testing.T) {
 		},
 	})
 	m.focus = paneWorkspaces
-	assertContains(t, ansi.Strip(m.View()), "[@All]")
+	assertContains(t, ansi.Strip(m.View()), "[@All · 3h]")
 
 	// Pin win-dev:/work/shared-app only; local:/work/shared-app must NOT be pinned.
 	winSharedIdx := slices.IndexFunc(m.rows, func(r repoRow) bool {
@@ -305,10 +311,26 @@ func TestSidebarDeclutterMultiHostScopePinHiddenAndBatch(t *testing.T) {
 	m.selected = localDirtyIdx
 	keys(t, m, "*")
 
-	// Cycle Host Scope with '@' -> local -> win-dev -> offline-box -> All Hosts.
+	// '@' opens Host Switcher Picker; Esc and q cancel without changing scope.
 	keys(t, m, "@")
-	if m.hostScope != groveapp.LocalHostID {
-		t.Fatalf("first @ scope = %q, want local", m.hostScope)
+	if m.dialog == nil || m.dialog.kind != "host-scope" {
+		t.Fatalf("expected host-scope picker dialog on @, got %+v", m.dialog)
+	}
+	pickerView := ansi.Strip(m.View())
+	assertContains(t, pickerView, "Host Scope", "All Hosts", "(3 hosts)", "Win Dev", "Offline Box", "local", "peer", "ssh", "✓")
+	keys(t, m, "esc")
+	if m.dialog != nil || m.hostScope != "" {
+		t.Fatalf("Esc did not cancel host-scope picker cleanly: dialog=%+v scope=%q", m.dialog, m.hostScope)
+	}
+	keys(t, m, "@", "j", "q")
+	if m.dialog != nil || m.hostScope != "" {
+		t.Fatalf("q did not cancel host-scope picker cleanly: dialog=%+v scope=%q", m.dialog, m.hostScope)
+	}
+
+	// Open picker, move to local with 'j' and select with Enter.
+	keys(t, m, "@", "j", "enter")
+	if m.dialog != nil || m.hostScope != groveapp.LocalHostID {
+		t.Fatalf("picker select local failed: dialog=%+v scope=%q", m.dialog, m.hostScope)
 	}
 	// Scoped to local: Pinned shows only local dirty-repo, Hidden drawer is empty (win-dev's hidden entry is out of scope).
 	if slices.ContainsFunc(m.rows, func(r repoRow) bool { return r.effectiveHostID() == "win-dev" }) {
@@ -326,10 +348,10 @@ func TestSidebarDeclutterMultiHostScopePinHiddenAndBatch(t *testing.T) {
 		t.Fatal("collapse all in local scope folded win-dev group")
 	}
 
-	// Next '@' -> win-dev: shows [@Win Dev], Pinned has only win-tool, Hidden (1) has win-dev's shared-app, no host row!
-	keys(t, m, "@")
-	if m.hostScope != "win-dev" {
-		t.Fatalf("second @ scope = %q, want win-dev", m.hostScope)
+	// Open picker (starts at active scope: local), move down to win-dev and select with Space.
+	keys(t, m, "@", "j", "space")
+	if m.dialog != nil || m.hostScope != "win-dev" {
+		t.Fatalf("picker select win-dev failed: dialog=%+v scope=%q", m.dialog, m.hostScope)
 	}
 	if slices.ContainsFunc(m.rows, func(r repoRow) bool { return r.isHost() }) {
 		t.Fatal("single-host scope rendered redundant Host header row")
@@ -342,19 +364,167 @@ func TestSidebarDeclutterMultiHostScopePinHiddenAndBatch(t *testing.T) {
 	}
 	keys(t, m, "esc")
 
-	// Next '@' -> offline-box (configured offline host stays selectable in scope switcher!).
-	keys(t, m, "@")
-	if m.hostScope != "offline-box" {
-		t.Fatalf("third @ scope = %q, want offline-box", m.hostScope)
+	// Open picker, move down to offline-box (configured offline host stays selectable in picker).
+	keys(t, m, "@", "j", "enter")
+	if m.dialog != nil || m.hostScope != "offline-box" {
+		t.Fatalf("picker select offline-box failed: dialog=%+v scope=%q", m.dialog, m.hostScope)
 	}
 	if !slices.ContainsFunc(m.rows, func(r repoRow) bool { return r.isHostStatus() && r.effectiveHostID() == "offline-box" }) {
 		t.Fatalf("offline-box scope missing host status row: %+v", m.rows)
 	}
 
-	// Next '@' wraps back to All Hosts ("").
-	keys(t, m, "@")
+	// Open picker and press '0' to immediately restore All Hosts.
+	keys(t, m, "@", "0")
+	if m.dialog != nil || m.hostScope != "" {
+		t.Fatalf("'0' in host picker did not restore All Hosts: dialog=%+v scope=%q", m.dialog, m.hostScope)
+	}
+
+	// Ctrl+K Command Palette "Scope: <host>" actions continue working identically.
+	drain(t, m, special(m, tea.KeyCtrlK))
+	if m.dialog == nil || m.dialog.kind != "palette" {
+		t.Fatalf("expected palette dialog on Ctrl+K, got %+v", m.dialog)
+	}
+	m.dialog.query = "Scope: Win Dev"
+	keys(t, m, "enter")
+	if m.hostScope != "win-dev" {
+		t.Fatalf("palette Scope: Win Dev failed, scope = %q", m.hostScope)
+	}
+	drain(t, m, special(m, tea.KeyCtrlK))
+	m.dialog.query = "Scope: All Hosts"
+	keys(t, m, "enter")
 	if m.hostScope != "" {
-		t.Fatalf("fourth @ scope = %q, want empty (All Hosts)", m.hostScope)
+		t.Fatalf("palette Scope: All Hosts failed, scope = %q", m.hostScope)
+	}
+}
+
+func TestHostSwitcherPickerTwelveHostsViewportAndBadges(t *testing.T) {
+	prevAuthDir := peerAuthDirOverride
+	peerAuthDirOverride = filepath.Join(t.TempDir(), "picker-12-hosts-auth")
+	t.Cleanup(func() { peerAuthDirOverride = prevAuthDir })
+
+	w, m := appFixture(t, "")
+	t.Cleanup(func() { m.stopAllRemote() })
+	m.configPath = w.configPath
+
+	// Build 12 hosts total: Local + 11 remote hosts across online/connecting/error/offline and peer/ssh.
+	type remoteSpec struct {
+		id     string
+		name   string
+		kind   string
+		metaK  groveapp.HostKind
+		status groveapp.HostStatus
+		repos  int
+		dirty  int
+	}
+	specs := []remoteSpec{
+		{"win-workstation", "Win Workstation", config.HostKindPeer, groveapp.HostKindPeer, groveapp.HostOnline, 4, 2},
+		{"linux-build-01", "Linux Build 01", config.HostKindSSH, groveapp.HostKindSSH, groveapp.HostConnecting, 0, 0},
+		{"gpu-cluster-east", "GPU Cluster East", config.HostKindSSH, groveapp.HostKindSSH, groveapp.HostError, 0, 0},
+		{"offline-archive", "Offline Archive", config.HostKindSSH, groveapp.HostKindSSH, groveapp.HostOffline, 0, 0},
+		{"peer-studio-05", "Studio Mac 05", config.HostKindPeer, groveapp.HostKindPeer, groveapp.HostOnline, 3, 1},
+		{"ssh-edge-06", "Edge Node 06", config.HostKindSSH, groveapp.HostKindSSH, groveapp.HostOnline, 2, 0},
+		{"peer-lab-07", "Lab Rig 07", config.HostKindPeer, groveapp.HostKindPeer, groveapp.HostOnline, 1, 1},
+		{"ssh-ci-08", "CI Runner 08", config.HostKindSSH, groveapp.HostKindSSH, groveapp.HostOnline, 5, 0},
+		{"peer-qa-09", "QA Box 09", config.HostKindPeer, groveapp.HostKindPeer, groveapp.HostOnline, 2, 1},
+		{"ssh-prod-10", "Prod Bastion 10", config.HostKindSSH, groveapp.HostKindSSH, groveapp.HostOnline, 1, 0},
+		{"peer-render-11", "Render Farm Workstation 11", config.HostKindPeer, groveapp.HostKindPeer, groveapp.HostOnline, 3, 2},
+	}
+
+	localSnap, _ := m.remoteMgr.Snapshot(groveapp.LocalHostID)
+	snaps := []remoteruntime.HostSnapshot{localSnap}
+	for _, sp := range specs {
+		hc := config.HostConfig{ID: sp.id, Name: sp.name, Kind: sp.kind, Enabled: false}
+		if sp.kind == config.HostKindPeer {
+			hc.Address = "100.64.0.10:29418"
+		} else {
+			hc.SSHTarget = "dev@" + sp.id
+		}
+		m.cfg.Hosts = append(m.cfg.Hosts, hc)
+		var repos []model.RepoSummary
+		for i := range sp.repos {
+			r := model.RepoSummary{
+				Name:   fmt.Sprintf("%s-repo-%d", sp.id, i+1),
+				Path:   fmt.Sprintf("/srv/%s/repo-%d", sp.id, i+1),
+				Group:  "work",
+				Branch: "main",
+			}
+			if i < sp.dirty {
+				r.UnstagedCount = 1
+			}
+			repos = append(repos, r)
+		}
+		snaps = append(snaps, remoteruntime.HostSnapshot{
+			Meta:   groveapp.HostMeta{ID: sp.id, Name: sp.name, Kind: sp.metaK, PathSep: "/"},
+			Config: hc,
+			Status: sp.status,
+			Repos:  repos,
+		})
+	}
+	m.remoteMgr.SyncConfig(m.cfg)
+	m.Update(remoteHostsChangedMsg{snapshots: snaps})
+	m.focus = paneWorkspaces
+
+	sizes := [][2]int{{80, 24}, {100, 30}, {144, 38}, {160, 48}}
+	checkAllProfilesAndSizes := func(label string, assertView func(t *testing.T, profile string, sz [2]int, plain string)) {
+		t.Helper()
+		for _, profile := range []string{"dark", "light", "no-color"} {
+			setRenderProfile(t, profile)
+			m.styles = NewStyles()
+			for _, sz := range sizes {
+				m.width, m.height = sz[0], sz[1]
+				view := m.View()
+				assertViewSize(t, view, sz[0], sz[1])
+				if profile == "no-color" && strings.Contains(view, "\x1b[") {
+					t.Fatalf("%s: NO_COLOR emitted ANSI escapes at %dx%d", label, sz[0], sz[1])
+				}
+				if assertView != nil {
+					assertView(t, profile, sz, ansi.Strip(view))
+				}
+			}
+		}
+	}
+
+	// 1. Multi-host workspace (All Hosts) shows compact [@All · 12h] badge without border overflow.
+	checkAllProfilesAndSizes("all-hosts-workspace", func(t *testing.T, _ string, _ [2]int, plain string) {
+		assertContains(t, plain, "[@All · 12h]")
+	})
+
+	// 2. Open Host Switcher Picker at 12 hosts: verify status dots, kind tags, counts, and scrolling viewport.
+	m.width, m.height = 80, 24
+	keys(t, m, "@")
+	if m.dialog == nil || m.dialog.kind != "host-scope" {
+		t.Fatalf("expected host-scope picker, got %+v", m.dialog)
+	}
+	checkAllProfilesAndSizes("picker-top", func(t *testing.T, _ string, _ [2]int, plain string) {
+		assertContains(t, plain, "Host Scope", "All Hosts", "(12 hosts)", "●", "◌", "×", "○", "local", "peer", "ssh", "4·2")
+	})
+
+	// Scroll to the last host ("Render Farm Workstation 11") and verify scrolled picker fits all viewports.
+	keys(t, m, "end")
+	if m.dialog.index != 12 {
+		t.Fatalf("end key in 12-host picker index = %d, want 12", m.dialog.index)
+	}
+	checkAllProfilesAndSizes("picker-scrolled-bottom", func(t *testing.T, _ string, _ [2]int, plain string) {
+		assertContains(t, plain, "13/13 · 12h", "Render Farm Workstation 11", "3·2")
+	})
+
+	// Select "Win Workstation" (index 2) to verify truncated border badge ([@Win Workst…]) across all sizes.
+	keys(t, m, "home", "j", "j", "enter")
+	if m.dialog != nil || m.hostScope != "win-workstation" {
+		t.Fatalf("selecting win-workstation failed: dialog=%+v scope=%q", m.dialog, m.hostScope)
+	}
+	checkAllProfilesAndSizes("scoped-long-host-workspace", func(t *testing.T, _ string, sz [2]int, plain string) {
+		assertContains(t, plain, "[@Win Workst…]")
+		if sz[0] == 144 {
+			// Wide paneWorkspaces (31 cols) renders a truncated host badge right in the pane border without corruption.
+			assertContains(t, plain, "[@Win Work")
+		}
+	})
+
+	// Re-open picker and press '0' to jump back to All Hosts.
+	keys(t, m, "@", "0")
+	if m.dialog != nil || m.hostScope != "" {
+		t.Fatalf("0 did not restore All Hosts: dialog=%+v scope=%q", m.dialog, m.hostScope)
 	}
 }
 
