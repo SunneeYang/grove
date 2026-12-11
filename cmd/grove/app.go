@@ -103,6 +103,7 @@ type app struct {
 	repoCache    groveapp.WorktreeCache
 	refIndex     int
 	refFold      map[string]bool
+	refCache     refRowsCache
 	showTags     bool
 	stage        stageState
 	searching    bool

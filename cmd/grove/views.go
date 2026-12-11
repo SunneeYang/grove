@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -27,24 +28,59 @@ func (s Styles) renderBranch(branch string, detached bool, head string) string {
 	return s.Branch.Render(terminalText(defaultText(branch, "–")))
 }
 
+const spaceBuf = "                                                                                                                                                                                                                                                                "
+
+func spaces(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n <= len(spaceBuf) {
+		return spaceBuf[:n]
+	}
+	return strings.Repeat(" ", n)
+}
+
+func cellWidth(s string) int {
+	if !strings.ContainsRune(s, '\n') {
+		return ansi.StringWidth(s)
+	}
+	w := 0
+	for line := range strings.SplitSeq(s, "\n") {
+		w = max(w, ansi.StringWidth(line))
+	}
+	return w
+}
+
 func clip(text string, width int) string {
 	return ansi.Truncate(text, max(0, width), "…")
 }
 
 func fit(text string, width int) string {
-	text = clip(text, width)
-	return text + strings.Repeat(" ", max(0, width-lipgloss.Width(text)))
+	if width <= 0 {
+		return ""
+	}
+	w := cellWidth(text)
+	if w > width {
+		text = ansi.Truncate(text, width, "…")
+		w = cellWidth(text)
+	}
+	if pad := width - w; pad > 0 {
+		return text + spaces(pad)
+	}
+	return text
 }
 
 func fitStyled(text string, width int, sp lipgloss.Style) string {
 	if width <= 0 {
 		return ""
 	}
-	if lipgloss.Width(text) > width {
+	w := cellWidth(text)
+	if w > width {
 		text = ansi.Truncate(text, width, sp.Foreground(tuiTextMuted).Render("…"))
+		w = cellWidth(text)
 	}
-	if pad := width - lipgloss.Width(text); pad > 0 {
-		text += sp.Render(strings.Repeat(" ", pad))
+	if pad := width - w; pad > 0 {
+		text += sp.Render(spaces(pad))
 	}
 	return text
 }
@@ -53,11 +89,13 @@ func fitRightStyled(text string, width int, sp lipgloss.Style) string {
 	if width <= 0 {
 		return ""
 	}
-	if lipgloss.Width(text) > width {
+	w := cellWidth(text)
+	if w > width {
 		text = ansi.Truncate(text, width, sp.Foreground(tuiTextMuted).Render("…"))
+		w = cellWidth(text)
 	}
-	if pad := width - lipgloss.Width(text); pad > 0 {
-		return sp.Render(strings.Repeat(" ", pad)) + text
+	if pad := width - w; pad > 0 {
+		return sp.Render(spaces(pad)) + text
 	}
 	return text
 }
@@ -70,30 +108,32 @@ func visibleStart(index, count, capacity int) int {
 // anchoring tail hints (e.g. ? help · q quit) on the right when space allows.
 func fitHints(s Styles, primary, tail []keyHint, width int) string {
 	sep := s.KeyHintSep.Render(" · ")
-	sepW := lipgloss.Width(sep)
+	sepW := cellWidth(sep)
 
 	var tailStr string
+	tailW := 0
 	if len(tail) > 0 {
 		parts := make([]string, 0, len(tail))
 		for _, h := range tail {
 			parts = append(parts, s.RenderKeyHint(h.key, h.label))
 		}
 		candidate := strings.Join(parts, sep)
-		if lipgloss.Width(candidate) <= width {
+		if w := cellWidth(candidate); w <= width {
 			tailStr = candidate
+			tailW = w
 		}
 	}
 
 	leftBudget := width
 	if tailStr != "" {
-		leftBudget = width - lipgloss.Width(tailStr) - 2
+		leftBudget = width - tailW - 2
 	}
 
 	var leftParts []string
 	used := 0
 	for _, h := range primary {
 		rendered := s.RenderKeyHint(h.key, h.label)
-		w := lipgloss.Width(rendered)
+		w := cellWidth(rendered)
 		add := w
 		if len(leftParts) > 0 {
 			add += sepW
@@ -113,10 +153,10 @@ func fitHints(s Styles, primary, tail []keyHint, width int) string {
 		return leftStr
 	}
 	if leftStr == "" {
-		return strings.Repeat(" ", max(0, width-lipgloss.Width(tailStr))) + tailStr
+		return spaces(width-tailW) + tailStr
 	}
-	gap := max(2, width-lipgloss.Width(leftStr)-lipgloss.Width(tailStr))
-	return leftStr + strings.Repeat(" ", gap) + tailStr
+	gap := max(2, width-used-tailW)
+	return leftStr + spaces(gap) + tailStr
 }
 
 func (m *app) groupCounts(group string) (total, dirty int) {
@@ -164,7 +204,7 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 		text = rs.FoldGlyph.Render(fold) + sp + rs.GroupHeader.Render(terminalText(row.group)) + sp + count
 	case row.tree != nil:
 		prefix := rs.RowSpace.Render("  ") + rs.RenderWorktreeRail(row.last) + sp
-		avail := max(0, width-lipgloss.Width(marker+prefix)-1)
+		avail := max(0, width-cellWidth(marker+prefix)-1)
 		treeStyles := rs
 		if active {
 			treeStyles.Branch = rs.SelectionBar
@@ -188,7 +228,7 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 		if status == model.HealthWarn || status == model.HealthError {
 			health = sp + rs.RenderHealthDot(status)
 		}
-		rowW := max(0, width-lipgloss.Width(health))
+		rowW := max(0, width-cellWidth(health))
 		counts := rs.RenderGitStatus(repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount)
 		upstream := rs.RenderAheadBehind(repo.Ahead, repo.Behind)
 		trees := rs.RenderWorktreeBadge(repo.WorktreeCount)
@@ -198,7 +238,7 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 		}
 		name := nameStyle.Render(terminalText(repo.Name))
 		branch := rs.renderBranch(repo.Branch, repo.Detached, repo.HeadSHA)
-		available := rowW - lipgloss.Width(marker+prefix) - 1
+		available := rowW - cellWidth(marker+prefix) - 1
 		if available >= 34 {
 			const statW, upW, wtW = 9, 6, 4
 			textW := available - (statW + upW + wtW + 3)
@@ -217,7 +257,7 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 					telemetry = append(telemetry, part)
 				}
 			}
-			text = prefix + alignStyled(name+sp+branch, strings.Join(telemetry, sp), max(0, rowW-lipgloss.Width(marker+prefix)-1), rs.RowSpace)
+			text = prefix + alignStyled(name+sp+branch, strings.Join(telemetry, sp), max(0, available), rs.RowSpace)
 		}
 		return fitStyled(marker+text, rowW, rs.RowSpace) + health
 	}
@@ -255,7 +295,7 @@ func (s Styles) treeStatusFit(tree model.WorktreeInfo, maxWidth int) string {
 	}
 	badgeStr := strings.Join(badges, sp)
 	if maxWidth > 0 {
-		branchBudget := maxWidth - lipgloss.Width(badgeStr) - 2
+		branchBudget := maxWidth - cellWidth(badgeStr) - 2
 		if branchBudget >= 6 {
 			return fitStyled(branch, branchBudget, s.RowSpace) + s.RowSpace.Render("  ") + badgeStr
 		}
@@ -305,10 +345,14 @@ func alignBar(left, right string, w int) string {
 }
 
 func alignStyled(left, right string, w int, style lipgloss.Style) string {
-	if right == "" || lipgloss.Width(right) >= w {
+	if right == "" {
 		return fitStyled(left, w, style)
 	}
-	return fitStyled(left, w-lipgloss.Width(right)-1, style) + style.Render(" ") + right
+	rw := cellWidth(right)
+	if rw >= w {
+		return fitStyled(left, w, style)
+	}
+	return fitStyled(left, w-rw-1, style) + style.Render(" ") + right
 }
 
 func fillLines(lines []string, w, h int) []string {
@@ -316,11 +360,12 @@ func fillLines(lines []string, w, h int) []string {
 		return nil
 	}
 	result := make([]string, h)
+	blank := spaces(w)
 	for i := range result {
 		if i < len(lines) {
 			result[i] = fit(lines[i], w)
 		} else {
-			result[i] = strings.Repeat(" ", max(0, w))
+			result[i] = blank
 		}
 	}
 	return result
@@ -368,7 +413,7 @@ func compositeModal(base, modal string, w, h int, dimStyle lipgloss.Style) strin
 	if modal != "" {
 		modalLines = strings.Split(modal, "\n")
 	}
-	modalW := min(w, lipgloss.Width(modal))
+	modalW := min(w, cellWidth(modal))
 	top, left := max(0, (h-len(modalLines))/2), (w-modalW)/2
 	out := make([]string, h)
 	for y := range out {
@@ -387,12 +432,14 @@ func compositeModal(base, modal string, w, h int, dimStyle lipgloss.Style) strin
 		end := left + modalW
 		rightText := ansi.TruncateLeft(plain, end, "")
 		// TruncateLeft retains a cluster that straddles its boundary.
-		for lipgloss.Width(rightText) > rightW {
+		rw := cellWidth(rightText)
+		for rw > rightW {
 			end++
 			rightText = ansi.TruncateLeft(plain, end, "")
+			rw = cellWidth(rightText)
 		}
-		leftText += strings.Repeat(" ", left-lipgloss.Width(leftText))
-		rightText = strings.Repeat(" ", rightW-lipgloss.Width(rightText)) + rightText
+		leftText += spaces(left - cellWidth(leftText))
+		rightText = spaces(rightW-rw) + rightText
 		out[y] = dimStyle.Render(leftText) + middle + dimStyle.Render(rightText)
 	}
 	return strings.Join(out, "\n")
@@ -629,7 +676,7 @@ func (m *app) footer() string {
 	if w < narrowWidth {
 		tail = []keyHint{{":", "cmd"}, {",", "prefs"}, {"?", ""}, {"q", ""}}
 	}
-	for len(tail) > 2 && lipgloss.Width(fitHints(s, nil, tail, max(0, w-2))) == 0 {
+	for len(tail) > 2 && cellWidth(fitHints(s, nil, tail, max(0, w-2))) == 0 {
 		tail = tail[1:]
 	}
 	return onSurface(fit(" "+fitHints(s, hints, tail, max(0, w-2)), w), tuiBgPane)
@@ -724,6 +771,30 @@ type refRow struct {
 	stash                                model.StashItem
 }
 
+type refRowsCache struct {
+	valid       bool
+	target      string
+	query       string
+	showTags    bool
+	branchesPtr *model.BranchInfo
+	branchesLen int
+	tagsPtr     *model.TagInfo
+	tagsLen     int
+	stashesPtr  *model.StashItem
+	stashesLen  int
+	changesPtr  *model.FileChange
+	changesLen  int
+	refFold     map[string]bool
+	rows        []refRow
+}
+
+func sliceHead[T any](s []T) (*T, int) {
+	if len(s) == 0 {
+		return nil, 0
+	}
+	return &s[0], len(s)
+}
+
 func appendBranchTreeRows(rows []refRow, branches []model.BranchInfo, prefix, keyPrefix string, baseDepth int, query string, folded map[string]bool) []refRow {
 	for _, row := range groveapp.BuildBranchTreeRows(branches, prefix, keyPrefix, baseDepth, query, folded, true) {
 		if row.IsDir {
@@ -739,10 +810,27 @@ func appendBranchTreeRows(rows []refRow, branches []model.BranchInfo, prefix, ke
 }
 
 func (m *app) refRows() []refRow {
-	if m.active.target() == "" {
+	target := m.active.target()
+	if target == "" {
 		return nil
 	}
 	d := &m.data
+	bPtr, bLen := sliceHead(d.branches)
+	tPtr, tLen := sliceHead(d.tags)
+	sPtr, sLen := sliceHead(d.stashes)
+	cPtr, cLen := sliceHead(d.changes)
+	c := &m.refCache
+	if c.valid &&
+		c.target == target &&
+		c.query == m.queries[1] &&
+		c.showTags == m.showTags &&
+		c.branchesPtr == bPtr && c.branchesLen == bLen &&
+		c.tagsPtr == tPtr && c.tagsLen == tLen &&
+		c.stashesPtr == sPtr && c.stashesLen == sLen &&
+		c.changesPtr == cPtr && c.changesLen == cLen &&
+		maps.Equal(c.refFold, m.refFold) {
+		return c.rows
+	}
 	rows := []refRow{{kind: "changes", name: "Local Changes", count: len(d.changes)}, {kind: "commits", name: "All Commits"}}
 	addSection := func(name string, n int) {
 		rows = append(rows, refRow{kind: "section", key: name, name: name, count: n})
@@ -808,6 +896,22 @@ func (m *app) refRows() []refRow {
 			return row.kind == "section" || row.kind == "remote" || row.kind == "branch-dir" ||
 				(row.kind == "commits" || row.kind == "changes") && !strings.Contains(strings.ToLower(row.name), query)
 		})
+	}
+	var foldSnap map[string]bool
+	if len(m.refFold) > 0 {
+		foldSnap = maps.Clone(m.refFold)
+	}
+	*c = refRowsCache{
+		valid:       true,
+		target:      target,
+		query:       m.queries[1],
+		showTags:    m.showTags,
+		branchesPtr: bPtr, branchesLen: bLen,
+		tagsPtr: tPtr, tagsLen: tLen,
+		stashesPtr: sPtr, stashesLen: sLen,
+		changesPtr: cPtr, changesLen: cLen,
+		refFold: foldSnap,
+		rows:    rows,
 	}
 	return rows
 }

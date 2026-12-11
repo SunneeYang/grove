@@ -503,6 +503,137 @@ func TestPerfTUITableMetaAndGridCache(t *testing.T) {
 	}
 }
 
+func TestPerfTUIRefRowsCache(t *testing.T) {
+	m := makeBenchRefApp(t)
+
+	rows1 := m.refRows()
+	if len(rows1) == 0 {
+		t.Fatal("expected non-empty refRows")
+	}
+
+	// Repeated calls and cursor navigation reuse the cached slice without rebuilding.
+	rows2 := m.refRows()
+	if &rows2[0] != &rows1[0] {
+		t.Fatal("second refRows() call rebuilt instead of hitting cache")
+	}
+	m.refsKey("j")
+	m.refsKey("k")
+	rows3 := m.refRows()
+	if &rows3[0] != &rows1[0] {
+		t.Fatal("cursor navigation invalidated refRows cache")
+	}
+
+	// Direct refFold mutation invalidates immediately.
+	m.refFold["Branches"] = true
+	folded := m.refRows()
+	if &folded[0] == &rows1[0] || len(folded) >= len(rows1) {
+		t.Fatalf("refFold mutation did not invalidate cache: before=%d after=%d", len(rows1), len(folded))
+	}
+	m.refFold["Branches"] = false
+	unfolded := m.refRows()
+	if len(unfolded) != len(rows1) {
+		t.Fatalf("unfolding did not restore row count: got %d want %d", len(unfolded), len(rows1))
+	}
+
+	// Direct query mutation invalidates immediately.
+	m.queries[1] = "task-01"
+	filtered := m.refRows()
+	if len(filtered) == 0 || len(filtered) >= len(unfolded) {
+		t.Fatalf("query mutation did not invalidate cache: got %d rows", len(filtered))
+	}
+	m.queries[1] = ""
+	restored := m.refRows()
+	if len(restored) != len(unfolded) {
+		t.Fatalf("clearing query did not restore rows: got %d want %d", len(restored), len(unfolded))
+	}
+
+	// Direct showTags mutation invalidates immediately (60 tags > 50 cap).
+	if !slices.ContainsFunc(restored, func(r refRow) bool { return r.kind == "more-tags" }) {
+		t.Fatal("expected more-tags row when showTags is false")
+	}
+	m.showTags = true
+	withAllTags := m.refRows()
+	if slices.ContainsFunc(withAllTags, func(r refRow) bool { return r.kind == "more-tags" }) {
+		t.Fatal("showTags=true did not invalidate cache")
+	}
+
+	// Direct data.branches replacement (even with identical length) invalidates immediately.
+	replacement := slices.Clone(m.data.branches)
+	replacement[0].Name = "renamed/root-branch"
+	replacement[0].FullRef = "refs/heads/renamed/root-branch"
+	m.data.branches = replacement
+	afterBranch := m.refRows()
+	if !slices.ContainsFunc(afterBranch, func(r refRow) bool { return r.kind == "branch" && r.name == "renamed/root-branch" }) {
+		t.Fatal("m.data.branches replacement did not invalidate cache")
+	}
+
+	// Direct data.changes length change updates Local Changes count.
+	m.data.changes = append(m.data.changes, model.FileChange{Path: "pkg/extra.go", Status: "A"})
+	afterChanges := m.refRows()
+	if afterChanges[0].count != len(m.data.changes) {
+		t.Fatalf("m.data.changes mutation did not invalidate cache: count=%d want %d", afterChanges[0].count, len(m.data.changes))
+	}
+
+	// Direct active target change invalidates immediately.
+	m.active = repoRow{repo: &model.RepoSummary{Path: "/bench/other-repo", Name: "other"}}
+	afterTarget := m.refRows()
+	if &afterTarget[0] == &afterChanges[0] {
+		t.Fatal("m.active target change did not invalidate cache")
+	}
+	m.active = repoRow{}
+	if got := m.refRows(); got != nil {
+		t.Fatalf("empty active target returned %d rows, want nil", len(got))
+	}
+}
+
+func TestPerfTUIFitAndAlign(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	setTestRenderer(t, true, termenv.TrueColor)
+	styles := NewStyles()
+	rs := styles.WithRowBg(tuiSelectedBg)
+
+	if fit("abc", 0) != "" || fitStyled("abc", 0, rs.RowSpace) != "" || fitRightStyled("abc", -1, rs.RowSpace) != "" {
+		t.Fatal("non-positive width must return empty string")
+	}
+
+	styledShort := rs.RepoName.Render("grove")
+	styledLong := rs.Branch.Render("feature/very-long-branch-name")
+	styledCJK := rs.RepoRow.Render("核心模块渲染引擎")
+
+	for _, tc := range []struct {
+		name string
+		got  string
+		want int
+	}{
+		{"fit-short", fit(styledShort, 12), 12},
+		{"fit-exact", fit(styledShort, 5), 5},
+		{"fit-trunc", fit(styledLong, 10), 10},
+		{"fit-cjk-odd", fit(styledCJK, 7), 7},
+		{"fitStyled-short", fitStyled(styledShort, 12, rs.RowSpace), 12},
+		{"fitStyled-trunc", fitStyled(styledLong, 10, rs.RowSpace), 10},
+		{"fitStyled-cjk-odd", fitStyled(styledCJK, 7, rs.RowSpace), 7},
+		{"fitRightStyled-short", fitRightStyled(styledShort, 12, rs.RowSpace), 12},
+		{"fitRightStyled-trunc", fitRightStyled(styledLong, 10, rs.RowSpace), 10},
+		{"fitRightStyled-cjk-odd", fitRightStyled(styledCJK, 7, rs.RowSpace), 7},
+		{"alignStyled-normal", alignStyled(styledShort, rs.RenderAheadBehind(2, 1), 24, rs.RowSpace), 24},
+		{"alignStyled-empty-right", alignStyled(styledShort, "", 16, rs.RowSpace), 16},
+		{"alignStyled-wide-right", alignStyled(styledShort, styledLong, 8, rs.RowSpace), 8},
+	} {
+		if w := lipgloss.Width(tc.got); w != tc.want {
+			t.Errorf("%s width = %d, want %d (%q)", tc.name, w, tc.want, ansi.Strip(tc.got))
+		}
+	}
+
+	hints := fitHints(styles, []keyHint{{"j/k", "move"}, {"Space", "checkout"}}, []keyHint{{"?", "help"}, {"q", "quit"}}, 60)
+	if w := lipgloss.Width(hints); w != 60 {
+		t.Fatalf("fitHints width = %d, want 60 (%q)", w, ansi.Strip(hints))
+	}
+	tailOnly := fitHints(styles, nil, []keyHint{{"q", "quit"}}, 20)
+	if w := lipgloss.Width(tailOnly); w != 20 {
+		t.Fatalf("fitHints tail-only width = %d, want 20 (%q)", w, ansi.Strip(tailOnly))
+	}
+}
+
 func BenchmarkTUIImageThumbnail(b *testing.B) {
 	b.Setenv("NO_COLOR", "")
 	setTestRenderer(b, true, termenv.TrueColor)
@@ -669,4 +800,145 @@ func BenchmarkTUIStageDiffLoad(b *testing.B) {
 			}
 		}
 	})
+}
+
+func makeBenchRefApp(tb testing.TB) *app {
+	tb.Helper()
+	m := newApp(tb.Context(), config.Default(), nil, nil, "")
+	m.busy, m.toastTimer = "", nil
+	m.width, m.height, m.focus = 140, 40, paneRefs
+	m.active = repoRow{repo: &model.RepoSummary{Path: "/bench/repo", Name: "bench"}}
+
+	groups := []string{"feature", "fix", "release", "chore", "perf"}
+	teams := []string{"core", "ui", "sync", "diff", "ops"}
+	branches := make([]model.BranchInfo, 0, 150)
+	for i := range 100 {
+		name := fmt.Sprintf("%s/%s/task-%02d", groups[i%len(groups)], teams[(i/len(groups))%len(teams)], i)
+		branches = append(branches, model.BranchInfo{
+			Name:      name,
+			FullRef:   "refs/heads/" + name,
+			IsCurrent: i == 0,
+			Ahead:     i % 4,
+			Behind:    i % 3,
+		})
+	}
+	for i := range 50 {
+		remote := "origin"
+		if i >= 35 {
+			remote = "upstream"
+		}
+		name := fmt.Sprintf("%s/%s/branch-%02d", remote, groups[i%len(groups)], i)
+		branches = append(branches, model.BranchInfo{
+			Name:     name,
+			FullRef:  "refs/remotes/" + name,
+			IsRemote: true,
+		})
+	}
+	tags := make([]model.TagInfo, 60)
+	for i := range tags {
+		tags[i] = model.TagInfo{Name: fmt.Sprintf("v1.%d.0", i)}
+	}
+	stashes := make([]model.StashItem, 10)
+	for i := range stashes {
+		stashes[i] = model.StashItem{
+			Ref:     fmt.Sprintf("stash@{%d}", i),
+			Hash:    fmt.Sprintf("deadbeef%02d", i),
+			Message: fmt.Sprintf("WIP change %d", i),
+		}
+	}
+	changes := make([]model.FileChange, 5)
+	for i := range changes {
+		changes[i] = model.FileChange{Path: fmt.Sprintf("pkg/file%d.go", i), Status: "M"}
+	}
+	m.data = repoData{
+		branches: branches,
+		tags:     tags,
+		stashes:  stashes,
+		changes:  changes,
+		branch:   branches[0].Name,
+		dirty:    true,
+	}
+	return m
+}
+
+func BenchmarkTUIRefRowsNav(b *testing.B) {
+	m := makeBenchRefApp(b)
+	// Warm once so steady-state navigation is measured.
+	if len(m.refRows()) == 0 {
+		b.Fatal("empty refRows")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; b.Loop(); i++ {
+		if i&1 == 0 {
+			m.refsKey("j")
+		} else {
+			m.refsKey("k")
+		}
+		// Mirror the pane render call that follows every navigation keypress.
+		if rows := m.refRows(); len(rows) == 0 {
+			b.Fatal("empty refRows")
+		}
+	}
+}
+
+func BenchmarkTUIFitStyled(b *testing.B) {
+	b.Setenv("NO_COLOR", "")
+	setTestRenderer(b, true, termenv.TrueColor)
+	styles := NewStyles()
+	rs := styles.WithRowBg(tuiSelectedBg)
+
+	shortName := rs.RepoName.Render("grove-platform")
+	shortBranch := rs.Branch.Render("feature/opt-tui")
+	longBranch := rs.Branch.Render("feature/very-long-branch-name-that-truncates-in-narrow-column")
+	cjkName := rs.RepoRow.Render("核心模块/渲染引擎")
+	counts := rs.RenderGitStatus(2, 5, 1)
+	upstream := rs.RenderAheadBehind(3, 1)
+	primary := []keyHint{{"j/k", "move"}, {"Space", "checkout"}, {"Enter", "jump"}, {"M", "merge"}, {"r", "rebase"}, {"f", "ff"}}
+	tail := []keyHint{{"^K", "palette"}, {",", "settings"}, {"?", "help"}, {"q", "quit"}}
+
+	var sink string
+	b.Run("FitStyled", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sink = fitStyled(shortName, 24, rs.RowSpace)
+			sink = fitStyled(shortBranch, 28, rs.RowSpace)
+			sink = fitStyled(longBranch, 24, rs.RowSpace)
+			sink = fitStyled(cjkName, 20, rs.RowSpace)
+		}
+	})
+	b.Run("FitRightStyled", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sink = fitRightStyled(counts, 12, rs.RowSpace)
+			sink = fitRightStyled(upstream, 8, rs.RowSpace)
+		}
+	})
+	b.Run("Fit", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sink = fit(shortName, 24)
+			sink = fit(longBranch, 24)
+			sink = fit(cjkName, 20)
+		}
+	})
+	b.Run("AlignStyled", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sink = alignStyled(shortBranch, upstream, 36, rs.RowSpace)
+			sink = alignStyled(longBranch, counts, 36, rs.RowSpace)
+		}
+	})
+	b.Run("FitHints", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sink = fitHints(styles, primary, tail, 120)
+		}
+	})
+	_ = sink
 }
