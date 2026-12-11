@@ -19,7 +19,7 @@ cd "$(dirname "$0")/.."
 
 DUGITE_TAG="${DUGITE_TAG:-v2.56.1}"
 DUGITE_REV="${DUGITE_REV:-238326e}"
-CACHE_DIR="${DUGITE_CACHE_DIR:-.cache/dugite}"
+CACHE_DIR="${DUGITE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/grove/dugite}"
 
 case "${goos}-${goarch}" in
     darwin-arm64)  platform="macOS-arm64" ;;

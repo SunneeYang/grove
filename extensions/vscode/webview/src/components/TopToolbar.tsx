@@ -1,0 +1,349 @@
+import { useState } from 'react';
+import {
+  ChevronDownIcon,
+  ContextFullIcon,
+  ContextLessIcon,
+  ContextMoreIcon,
+  FetchIcon,
+  GroveLogo,
+  IgnoreWhitespaceIcon,
+  InvisiblesIcon,
+  MoreIcon,
+  PullIcon,
+  PushIcon,
+  RailToggleIcon,
+  SideBySideIcon,
+  StashIcon,
+  WordWrapIcon,
+} from '../icons/GroveIcons';
+import {
+  getActiveGitFlow,
+  getCurrentBranch,
+  patchWorkbenchState,
+  updateDiffOptions,
+  useEffectiveRepoPath,
+  useWorkbenchSlice,
+} from '../store/useWorkbenchStore';
+import { notify, openQuickPick, rpc } from '../vscodeApi';
+
+export interface TopToolbarProps {
+  onRefresh: () => void;
+}
+
+function nextContext(cur: number): number {
+  if (cur < 1) return 1;
+  if (cur < 3) return 3;
+  if (cur < 6) return 6;
+  if (cur < 12) return 12;
+  if (cur < 25) return 25;
+  return cur * 2;
+}
+
+function prevContext(cur: number): number {
+  if (cur <= 1) return 0;
+  if (cur <= 3) return 1;
+  if (cur <= 6) return 3;
+  if (cur <= 12) return 6;
+  if (cur <= 25) return 12;
+  return Math.floor(cur / 2);
+}
+
+export function TopToolbar({ onRefresh }: TopToolbarProps) {
+  const repoPath = useEffectiveRepoPath();
+  const repoName = useWorkbenchSlice('repoName');
+  const snapshot = useWorkbenchSlice('snapshot');
+  const railOpen = useWorkbenchSlice('railOpen');
+  const diffOptions = useWorkbenchSlice('diffOptions');
+  const batchProgress = useWorkbenchSlice('batchProgress');
+
+  const [pullMenuOpen, setPullMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  const currentBranch = getCurrentBranch(snapshot);
+  const activeFlow = getActiveGitFlow(snapshot);
+  const branchLabel = currentBranch?.Name || 'HEAD';
+
+  const flowColor =
+    activeFlow?.kind === 'feature'
+      ? 'var(--g-pine)'
+      : activeFlow?.kind === 'release'
+        ? 'var(--g-mod)'
+        : activeFlow?.kind === 'hotfix'
+          ? 'var(--g-danger)'
+          : undefined;
+
+  async function runAction(label: string, method: string, params: Record<string, unknown>) {
+    setBusyAction(label);
+    try {
+      await rpc(method, params);
+      notify('info', `${label} succeeded`);
+      onRefresh();
+    } catch (err) {
+      notify('error', `${label} failed`, err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  return (
+    <header className="g-toolbar" role="banner">
+      {/* Left: Rail toggle + Git remote/stash actions */}
+      <div className="g-toolbar-group">
+        <button
+          type="button"
+          className={`g-icon-btn ${railOpen ? 'is-active' : ''}`}
+          aria-label="Toggle Repo Navigator"
+          title="Toggle Repo Navigator (Col 2)"
+          onClick={() => patchWorkbenchState({ railOpen: !railOpen })}
+        >
+          <RailToggleIcon size={13} />
+        </button>
+
+        <span className="g-divider-v" />
+
+        <button
+          type="button"
+          className="g-toolbar-btn"
+          disabled={!repoPath || busyAction !== null}
+          onClick={() => runAction('Fetch', 'workspace.refreshRepo', { repoPath, fetch: true })}
+        >
+          <FetchIcon size={12} />
+          <span>Fetch</span>
+        </button>
+
+        <div style={{ position: 'relative' }}>
+          <button
+            type="button"
+            className="g-toolbar-btn"
+            aria-haspopup="menu"
+            aria-expanded={pullMenuOpen}
+            disabled={!repoPath || busyAction !== null}
+            onClick={() => {
+              setPullMenuOpen((v) => !v);
+              setMoreMenuOpen(false);
+            }}
+          >
+            <PullIcon size={12} />
+            <span>Pull</span>
+            <ChevronDownIcon size={9} />
+          </button>
+          {pullMenuOpen ? (
+            <div className="g-popover" role="menu" style={{ top: 'calc(100% + 4px)', left: 0 }}>
+              {(
+                [
+                  ['ff-only', 'Pull (Fast-Forward Only)'],
+                  ['rebase', 'Pull (Rebase)'],
+                  ['merge', 'Pull (Merge)'],
+                ] as const
+              ).map(([strategy, label]) => (
+                <button
+                  key={strategy}
+                  type="button"
+                  role="menuitem"
+                  className="g-menu-item"
+                  onClick={() => {
+                    setPullMenuOpen(false);
+                    runAction(label, 'branch.pull', { repoPath, strategy });
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+
+        <button
+          type="button"
+          className="g-toolbar-btn"
+          disabled={!repoPath || busyAction !== null}
+          onClick={() => runAction('Push', 'diff.push', { repoPath })}
+        >
+          <PushIcon size={12} />
+          <span>Push</span>
+          {currentBranch && currentBranch.Ahead > 0 ? (
+            <span className="g-badge g-badge--pine g-nums">↑{currentBranch.Ahead}</span>
+          ) : null}
+        </button>
+
+        <button
+          type="button"
+          className="g-toolbar-btn"
+          disabled={!repoPath || busyAction !== null}
+          onClick={() => runAction('Stash', 'stash.create', { repoPath, message: '' })}
+        >
+          <StashIcon size={12} />
+          <span>Stash</span>
+        </button>
+      </div>
+
+      {/* Center: Inset Status Capsule */}
+      <button
+        type="button"
+        className="g-status-capsule"
+        title="Switch repository, worktree, or branch"
+        onClick={() => openQuickPick('repo')}
+      >
+        <GroveLogo size={14} />
+        <span className="g-truncate" style={{ fontWeight: 600 }}>
+          {repoName || 'No Repository'}
+        </span>
+        <span style={{ color: 'var(--g-fg-3)' }}>/</span>
+        <span className="g-truncate g-mono" style={{ color: flowColor, fontSize: 11 }}>
+          {branchLabel}
+        </span>
+        {currentBranch && (currentBranch.Behind > 0 || currentBranch.Ahead > 0) ? (
+          <span className="g-mono" style={{ fontSize: 10.5, color: 'var(--g-fg-2)' }}>
+            ↓{currentBranch.Behind} ↑{currentBranch.Ahead}
+          </span>
+        ) : null}
+        {batchProgress && batchProgress.done < batchProgress.total ? (
+          <span className="g-badge g-badge--pine g-nums">
+            {batchProgress.done}/{batchProgress.total}
+          </span>
+        ) : null}
+        <span className="g-kbd">⌘K</span>
+      </button>
+
+      {/* Right: Fork-style 7-icon Diff Toolbar + Overflow Menu */}
+      <div className="g-toolbar-group">
+        <button
+          type="button"
+          className={`g-icon-btn ${diffOptions.ignoreWhitespace ? 'is-active' : ''}`}
+          aria-label="Ignore Whitespace"
+          aria-pressed={diffOptions.ignoreWhitespace}
+          title="Ignore Whitespace"
+          onClick={() => updateDiffOptions({ ignoreWhitespace: !diffOptions.ignoreWhitespace })}
+        >
+          <IgnoreWhitespaceIcon size={13} />
+        </button>
+        <button
+          type="button"
+          className={`g-icon-btn ${diffOptions.showInvisibles ? 'is-active' : ''}`}
+          aria-label="Show Invisibles"
+          aria-pressed={diffOptions.showInvisibles}
+          title="Show Invisibles"
+          onClick={() => updateDiffOptions({ showInvisibles: !diffOptions.showInvisibles })}
+        >
+          <InvisiblesIcon size={13} />
+        </button>
+        <button
+          type="button"
+          className={`g-icon-btn ${diffOptions.wordWrap ? 'is-active' : ''}`}
+          aria-label="Word Wrap"
+          aria-pressed={diffOptions.wordWrap}
+          title="Word Wrap"
+          onClick={() => updateDiffOptions({ wordWrap: !diffOptions.wordWrap })}
+        >
+          <WordWrapIcon size={13} />
+        </button>
+        <button
+          type="button"
+          className="g-icon-btn"
+          aria-label="Less Context Lines"
+          title={`Less Context (${diffOptions.contextLines})`}
+          onClick={() =>
+            updateDiffOptions({
+              fullFile: false,
+              contextLines: prevContext(diffOptions.contextLines),
+            })
+          }
+        >
+          <ContextLessIcon size={13} />
+        </button>
+        <button
+          type="button"
+          className="g-icon-btn"
+          aria-label="More Context Lines"
+          title={`More Context (${diffOptions.contextLines})`}
+          onClick={() =>
+            updateDiffOptions({
+              fullFile: false,
+              contextLines: nextContext(diffOptions.contextLines),
+            })
+          }
+        >
+          <ContextMoreIcon size={13} />
+        </button>
+        <button
+          type="button"
+          className={`g-icon-btn ${diffOptions.fullFile ? 'is-active' : ''}`}
+          aria-label="Full File Context"
+          aria-pressed={diffOptions.fullFile}
+          title="Full File Context"
+          onClick={() => updateDiffOptions({ fullFile: !diffOptions.fullFile })}
+        >
+          <ContextFullIcon size={13} />
+        </button>
+        <button
+          type="button"
+          className={`g-icon-btn ${diffOptions.sideBySide ? 'is-active' : ''}`}
+          aria-label="Side by Side Diff"
+          aria-pressed={diffOptions.sideBySide}
+          title="Side-by-Side Diff"
+          onClick={() => updateDiffOptions({ sideBySide: !diffOptions.sideBySide })}
+        >
+          <SideBySideIcon size={13} />
+        </button>
+
+        <span className="g-divider-v" />
+
+        <div style={{ position: 'relative' }}>
+          <button
+            type="button"
+            className="g-icon-btn"
+            aria-label="More repository actions"
+            aria-haspopup="menu"
+            aria-expanded={moreMenuOpen}
+            title="Health & Settings"
+            onClick={() => {
+              setMoreMenuOpen((v) => !v);
+              setPullMenuOpen(false);
+            }}
+          >
+            <MoreIcon size={13} />
+          </button>
+          {moreMenuOpen ? (
+            <div className="g-popover" role="menu" style={{ top: 'calc(100% + 4px)', right: 0 }}>
+              <button
+                type="button"
+                role="menuitem"
+                className="g-menu-item"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  patchWorkbenchState({ healthOpen: true });
+                }}
+              >
+                Repository Health Check...
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="g-menu-item"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  patchWorkbenchState({ authModalOpen: true });
+                }}
+              >
+                Git &amp; Auth Settings...
+              </button>
+              <div className="g-menu-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="g-menu-item"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  openQuickPick('command');
+                }}
+              >
+                Grove Command Palette...
+              </button>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </header>
+  );
+}

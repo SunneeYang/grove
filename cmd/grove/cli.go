@@ -24,6 +24,7 @@ Usage
   grove [--config <path>] [group]
   grove status|dirty|fetch|health [group]
   grove clean [options] [group]
+  grove [--config <path>] serve --stdio
   grove -h | --help
 
 Commands
@@ -32,6 +33,7 @@ Commands
   fetch              Fetch repositories and prune stale remote-tracking refs
   health             Check repository storage, worktrees, refs and config
   clean              Run repository maintenance
+  serve              Run JSON-RPC 2.0 sidecar over stdio (--stdio)
 
 Clean options
   --dry-run          Preview maintenance and list refs eligible for deletion
@@ -51,6 +53,7 @@ type cliOptions struct {
 	group       string
 	config      string
 	help        bool
+	stdio       bool
 	maintenance model.MaintenanceOptions
 }
 
@@ -83,8 +86,24 @@ func parseArgs(args []string) (cliOptions, error) {
 			cleanFlags = append(cleanFlags, arg)
 		}
 	}
-	if len(words) > 0 && slices.Contains([]string{"status", "dirty", "fetch", "health", "clean"}, words[0]) {
+	if len(words) > 0 && slices.Contains([]string{"status", "dirty", "fetch", "health", "clean", "serve"}, words[0]) {
 		options.command, words = words[0], words[1:]
+	}
+	if options.command == "serve" {
+		if len(words) > 0 {
+			return options, errors.New("serve does not accept positional arguments; see grove --help")
+		}
+		for _, flag := range cleanFlags {
+			if flag == "--stdio" {
+				options.stdio = true
+				continue
+			}
+			return options, fmt.Errorf("unknown serve option %q; see grove --help", flag)
+		}
+		if !options.stdio && !options.help {
+			return options, errors.New("serve requires --stdio; see grove --help")
+		}
+		return options, nil
 	}
 	if len(words) > 1 {
 		return options, errors.New("expected at most one group; see grove --help")

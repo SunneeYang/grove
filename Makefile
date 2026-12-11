@@ -1,10 +1,10 @@
 GRAMMAR_TAGS := grammar_subset gotreesitter_no_copyleft grammar_subset_bash grammar_subset_c grammar_subset_c_sharp grammar_subset_cpp grammar_subset_css grammar_subset_go grammar_subset_html grammar_subset_javascript grammar_subset_json grammar_subset_lua grammar_subset_proto grammar_subset_python grammar_subset_rust grammar_subset_sql grammar_subset_toml grammar_subset_tsx grammar_subset_typescript grammar_subset_yaml
 WIN_ARCH ?= amd64
-VERSION ?= 0.4.0
-BUILD_NUMBER ?= 4
+VERSION ?= 0.5.0
+BUILD_NUMBER ?= 5
 BUNDLE_GIT ?= 1
 
-.PHONY: build build-windows package-windows app release icon test bench
+.PHONY: build build-windows package-windows app release icon test bench vscode-build vscode-test vscode-vsix vscode-publish
 
 build:
 	mkdir -p bin
@@ -42,3 +42,20 @@ test:
 
 bench:
 	go test -tags "$(GRAMMAR_TAGS)" -run='^$$' -bench=BenchmarkScan -benchtime=1x ./internal/core/workspace/...
+
+vscode-build:
+	mkdir -p bin
+	CGO_ENABLED=0 go build -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w" -o bin/grove ./cmd/grove
+	npm --prefix extensions/vscode run build
+
+vscode-test: vscode-build
+	npm --prefix extensions/vscode run typecheck
+	npm --prefix extensions/vscode/webview run typecheck
+	npm --prefix extensions/vscode test
+	npm --prefix extensions/vscode/webview test
+
+vscode-vsix:
+	VERSION=$(VERSION) GRAMMAR_TAGS="$(GRAMMAR_TAGS)" ./scripts/package-vscode.sh $(VSCODE_TARGET)
+
+vscode-publish:
+	VERSION=$(VERSION) ./scripts/publish-vscode.sh $(VSCODE_PUBLISH_ARGS)
