@@ -146,6 +146,25 @@ func (c *WatcherCoordinator) IsSuppressed(repoPath string) bool {
 	return false
 }
 
+// HandleExternalChange routes a host-provided file-change event (e.g. from a
+// non-macOS IDE FileSystemWatcher) through the coordinator's closed state and
+// echo suppression window, invoking onChange only when the event is active.
+func (c *WatcherCoordinator) HandleExternalChange(repoPath string, onChange func(string)) bool {
+	if c == nil || repoPath == "" {
+		return false
+	}
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed || c.IsSuppressed(repoPath) {
+		return false
+	}
+	if onChange != nil {
+		onChange(repoPath)
+	}
+	return true
+}
+
 // Flush waits for any in-flight or unpaused pending SetRepos calls to complete.
 func (c *WatcherCoordinator) Flush() {
 	if c == nil || c.watcher == nil {

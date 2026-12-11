@@ -93,7 +93,7 @@ type DiffRowLayout struct {
 }
 
 type DiffLowerCache struct {
-	hunks    [][]string
+	hunks    []model.DiffHunk
 	newLines []string
 	newCtx   map[int]string
 }
@@ -102,15 +102,7 @@ func BuildDiffLowerCache(diff *model.FileDiff) *DiffLowerCache {
 	if diff == nil {
 		return nil
 	}
-	hunks := make([][]string, len(diff.Hunks))
-	for i, h := range diff.Hunks {
-		lines := make([]string, len(h.Lines))
-		for j, l := range h.Lines {
-			lines[j] = strings.ToLower(l.Text)
-		}
-		hunks[i] = lines
-	}
-	return &DiffLowerCache{hunks: hunks, newLines: diff.NewLines}
+	return &DiffLowerCache{hunks: diff.Hunks, newLines: diff.NewLines}
 }
 
 func (c *DiffLowerCache) LowerForLine(idx int) string {
@@ -128,27 +120,132 @@ func (c *DiffLowerCache) LowerForLine(idx int) string {
 	return v
 }
 
+func isASCII(s string) bool {
+	i := 0
+	for ; i+8 <= len(s); i += 8 {
+		if (s[i] | s[i+1] | s[i+2] | s[i+3] | s[i+4] | s[i+5] | s[i+6] | s[i+7]) >= utf8.RuneSelf {
+			return false
+		}
+	}
+	for ; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func containsFoldASCII(s, lowerQuery string) bool {
+	n := len(lowerQuery)
+	if n == 0 {
+		return true
+	}
+	if n > len(s) {
+		return false
+	}
+	c0 := lowerQuery[0]
+	if c0 >= 'A' && c0 <= 'Z' {
+		return false
+	}
+	if containsFoldASCIIFirst(s, lowerQuery, c0) {
+		return true
+	}
+	if c0 >= 'a' && c0 <= 'z' {
+		return containsFoldASCIIFirst(s, lowerQuery, c0-('a'-'A'))
+	}
+	return false
+}
+
+func containsFoldASCIIFirst(s, lowerQuery string, first byte) bool {
+	n := len(lowerQuery)
+	cLast := lowerQuery[n-1]
+	if cLast >= 'A' && cLast <= 'Z' {
+		return false
+	}
+	lastIsLetter := cLast >= 'a' && cLast <= 'z'
+	limit := len(s) - n
+	for i := 0; i <= limit; {
+		idx := strings.IndexByte(s[i:limit+1], first)
+		if idx < 0 {
+			return false
+		}
+		i += idx
+		if n == 1 {
+			return true
+		}
+		okLast := s[i+n-1] == cLast
+		if lastIsLetter {
+			okLast = s[i+n-1]|0x20 == cLast
+		}
+		if okLast && (n == 2 || equalFoldASCIILower(s[i+1:i+n-1], lowerQuery[1:n-1])) {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
+func equalFoldASCIILower(s, lowerQuery string) bool {
+	for i := 0; i < len(lowerQuery); i++ {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != lowerQuery[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func diffLineMatchesLower(s, lowerQuery string) bool {
+	if lowerQuery == "" {
+		return true
+	}
+	if isASCII(lowerQuery) {
+		if containsFoldASCII(s, lowerQuery) {
+			return true
+		}
+		if isASCII(s) {
+			return false
+		}
+	}
+	return strings.Contains(strings.ToLower(s), lowerQuery)
+}
+
 func DiffRowMatchesLower(cache *DiffLowerCache, r DiffRow, lowerQuery string) bool {
 	if cache == nil {
 		return false
 	}
 	switch r.Kind {
 	case DiffRowUnified:
-		if r.Hunk >= 0 && r.Hunk < len(cache.hunks) && r.Left >= 0 && r.Left < len(cache.hunks[r.Hunk]) {
-			return strings.Contains(cache.hunks[r.Hunk][r.Left], lowerQuery)
+		if r.Hunk >= 0 && r.Hunk < len(cache.hunks) && r.Left >= 0 && r.Left < len(cache.hunks[r.Hunk].Lines) {
+			return diffLineMatchesLower(cache.hunks[r.Hunk].Lines[r.Left].Text, lowerQuery)
 		}
 	case DiffRowSplit:
 		if r.Hunk >= 0 && r.Hunk < len(cache.hunks) {
-			lines := cache.hunks[r.Hunk]
-			if r.Left >= 0 && r.Left < len(lines) && strings.Contains(lines[r.Left], lowerQuery) {
+			lines := cache.hunks[r.Hunk].Lines
+			if r.Left >= 0 && r.Left < len(lines) && diffLineMatchesLower(lines[r.Left].Text, lowerQuery) {
 				return true
 			}
-			if r.Right >= 0 && r.Right < len(lines) && strings.Contains(lines[r.Right], lowerQuery) {
+			if r.Right >= 0 && r.Right < len(lines) && diffLineMatchesLower(lines[r.Right].Text, lowerQuery) {
 				return true
 			}
 		}
 	case DiffRowContext:
 		if r.Right > 0 && r.Right <= len(cache.newLines) {
+			if lowerQuery == "" {
+				return true
+			}
+			s := cache.newLines[r.Right-1]
+			if isASCII(lowerQuery) {
+				if containsFoldASCII(s, lowerQuery) {
+					return true
+				}
+				if isASCII(s) {
+					return false
+				}
+			}
 			return strings.Contains(cache.LowerForLine(r.Right-1), lowerQuery)
 		}
 	}
@@ -240,56 +337,137 @@ func HunkVisibleLines(lines []model.DiffLine, contextLines int) (keep []bool, le
 	return keep, leadTrim, trailTrim
 }
 
+func updateMaxChars(cur int, s string) int {
+	if len(s) <= cur {
+		return cur
+	}
+	return max(cur, utf8.RuneCountInString(s))
+}
+
 func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters, diffCtx DiffContextState, expansions map[int]GapExpansion) *DiffRowLayout {
 	data := &DiffRowLayout{}
 	if diff == nil {
 		return data
 	}
-	hidden := make(map[int]bool)
-	var movedOld, movedNew []int
+	var hidden map[int]bool
+	var smallMoves []model.MovedBlock
+	var movedOld, movedNew []int32
 	if diff.Structure != nil {
-		if filters.Formatting {
-			for _, h := range diff.Structure.FormattingHunks {
-				if h >= 0 && h < len(diff.Hunks) {
-					hidden[h] = true
+		if filters.Formatting || filters.Comments {
+			capHint := 0
+			if filters.Formatting {
+				capHint += len(diff.Structure.FormattingHunks)
+			}
+			if filters.Comments {
+				capHint += len(diff.Structure.CommentHunks)
+			}
+			if capHint > 0 {
+				hidden = make(map[int]bool, capHint)
+				if filters.Formatting {
+					for _, h := range diff.Structure.FormattingHunks {
+						if h >= 0 && h < len(diff.Hunks) {
+							hidden[h] = true
+						}
+					}
+				}
+				if filters.Comments {
+					for _, h := range diff.Structure.CommentHunks {
+						if h >= 0 && h < len(diff.Hunks) {
+							hidden[h] = true
+						}
+					}
 				}
 			}
 		}
-		if filters.Comments {
-			for _, h := range diff.Structure.CommentHunks {
-				if h >= 0 && h < len(diff.Hunks) {
-					hidden[h] = true
+		if moves := diff.Structure.Moves; len(moves) > 0 {
+			if len(moves) <= 8 {
+				smallMoves = moves
+			} else {
+				maxOld, maxNew := 0, 0
+				for _, move := range moves {
+					if move.OldStart > 0 && move.OldEnd >= move.OldStart && move.OldEnd <= len(diff.OldLines) && move.OldEnd > maxOld {
+						maxOld = move.OldEnd
+					}
+					if move.NewStart > 0 && move.NewEnd >= move.NewStart && move.NewEnd <= len(diff.NewLines) && move.NewEnd > maxNew {
+						maxNew = move.NewEnd
+					}
 				}
-			}
-		}
-		if len(diff.Structure.Moves) > 0 {
-			movedOld, movedNew = make([]int, len(diff.OldLines)+2), make([]int, len(diff.NewLines)+2)
-			for _, move := range diff.Structure.Moves {
-				if move.OldStart > 0 && move.OldEnd >= move.OldStart && move.OldEnd+1 < len(movedOld) {
-					movedOld[move.OldStart]++
-					movedOld[move.OldEnd+1]--
+				if maxOld > 0 {
+					movedOld = make([]int32, maxOld+2)
 				}
-				if move.NewStart > 0 && move.NewEnd >= move.NewStart && move.NewEnd+1 < len(movedNew) {
-					movedNew[move.NewStart]++
-					movedNew[move.NewEnd+1]--
+				if maxNew > 0 {
+					movedNew = make([]int32, maxNew+2)
 				}
-			}
-			for i := 1; i < len(movedOld); i++ {
-				movedOld[i] += movedOld[i-1]
-			}
-			for i := 1; i < len(movedNew); i++ {
-				movedNew[i] += movedNew[i-1]
+				for _, move := range moves {
+					if move.OldStart > 0 && move.OldEnd >= move.OldStart && move.OldEnd+1 < len(movedOld) {
+						movedOld[move.OldStart]++
+						movedOld[move.OldEnd+1]--
+					}
+					if move.NewStart > 0 && move.NewEnd >= move.NewStart && move.NewEnd+1 < len(movedNew) {
+						movedNew[move.NewStart]++
+						movedNew[move.NewEnd+1]--
+					}
+				}
+				for i := 1; i < len(movedOld); i++ {
+					movedOld[i] += movedOld[i-1]
+				}
+				for i := 1; i < len(movedNew); i++ {
+					movedNew[i] += movedNew[i-1]
+				}
 			}
 		}
 	}
 	if len(hidden) == len(diff.Hunks) {
 		return data
 	}
+
+	visibleHunks := len(diff.Hunks) - len(hidden)
+	rowCap := visibleHunks*2 + 1
+	hunkNewLines := 0
+	for h := range diff.Hunks {
+		if hidden[h] {
+			continue
+		}
+		rowCap += len(diff.Hunks[h].Lines)
+		hunkNewLines += diff.Hunks[h].NewCount
+	}
+	extraGapCap := 0
+	if diffCtx.FullFile {
+		extraGapCap = max(0, len(diff.NewLines)-hunkNewLines)
+	} else {
+		if diffCtx.Lines > DefaultDiffContext {
+			extraGapCap += (diffCtx.Lines - DefaultDiffContext) * 2 * visibleHunks
+		}
+		for _, exp := range expansions {
+			extraGapCap += exp.Head + exp.Tail
+		}
+		if maxGap := max(0, len(diff.NewLines)-hunkNewLines); extraGapCap > maxGap {
+			extraGapCap = maxGap
+		}
+	}
+	rowCap += extraGapCap
+	data.Hunks = make([]int, 0, visibleHunks)
+	data.Rows = make([]DiffRow, 0, rowCap)
+
+	oldLen, newLen := len(diff.OldLines), len(diff.NewLines)
+	isMoved := func(oldLine, newLine int) bool {
+		if len(smallMoves) > 0 {
+			for _, m := range smallMoves {
+				if m.OldStart > 0 && oldLine >= m.OldStart && oldLine <= m.OldEnd && m.OldEnd <= oldLen {
+					return true
+				}
+				if m.NewStart > 0 && newLine >= m.NewStart && newLine <= m.NewEnd && m.NewEnd <= newLen {
+					return true
+				}
+			}
+			return false
+		}
+		return (oldLine > 0 && oldLine < len(movedOld) && movedOld[oldLine] > 0) ||
+			(newLine > 0 && newLine < len(movedNew) && movedNew[newLine] > 0)
+	}
 	lineMarks := func(line model.DiffLine) DiffMarks {
-		var marks DiffMarks
-		marks = marks.WithKind(line.Kind)
-		if line.OldLine > 0 && line.OldLine < len(movedOld) && movedOld[line.OldLine] > 0 ||
-			line.NewLine > 0 && line.NewLine < len(movedNew) && movedNew[line.NewLine] > 0 {
+		marks := DiffMarks(0).WithKind(line.Kind)
+		if isMoved(line.OldLine, line.NewLine) {
 			marks |= MarkMove
 		}
 		return marks
@@ -313,16 +491,20 @@ func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters,
 		}
 		appendContext := func(offset int) {
 			oldLine, newLine := oldAt+offset, newAt+offset
+			var marks DiffMarks
+			if isMoved(oldLine, newLine) {
+				marks = MarkMove
+			}
 			data.Rows = append(data.Rows, DiffRow{
 				Kind:  DiffRowContext,
 				Hunk:  i,
 				Left:  oldLine,
 				Right: newLine,
-				Marks: lineMarks(model.DiffLine{OldLine: oldLine, NewLine: newLine}),
+				Marks: marks,
 				Split: sideBySide,
 			})
 			if !sideBySide {
-				data.MaxChars = max(data.MaxChars, utf8.RuneCountInString(diff.NewLines[newLine-1]))
+				data.MaxChars = updateMaxChars(data.MaxChars, diff.NewLines[newLine-1])
 			}
 		}
 		if diffCtx.FullFile {
@@ -365,7 +547,8 @@ func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters,
 		}
 	}
 	prevVisible := false
-	for h, hunk := range diff.Hunks {
+	for h := range diff.Hunks {
+		hunk := &diff.Hunks[h]
 		nextOld := max(1, hunk.OldStart)
 		nextNew := max(1, hunk.NewStart)
 		if hunk.OldCount == 0 && hunk.OldStart > 0 {
@@ -406,7 +589,7 @@ func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters,
 				continue
 			}
 			if !sideBySide {
-				data.MaxChars = max(data.MaxChars, utf8.RuneCountInString(lines[i].Text))
+				data.MaxChars = updateMaxChars(data.MaxChars, lines[i].Text)
 				appendRow(DiffRowUnified, i, -1)
 				i++
 				continue
@@ -442,9 +625,19 @@ func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters,
 	}
 	appendGap(len(diff.Hunks), len(diff.OldLines)+1, len(diff.NewLines)+1, prevVisible, false)
 	// Bounded overview buffer keeps scrollbar/rail painting O(1) memory even for large diffs.
-	data.Overview = make([]DiffMarks, min(len(data.Rows), 1024))
-	for i, row := range data.Rows {
-		data.Overview[i*len(data.Overview)/len(data.Rows)] |= row.Marks
+	n := len(data.Rows)
+	ovLen := min(n, 1024)
+	data.Overview = make([]DiffMarks, ovLen)
+	if ovLen == n {
+		for i, row := range data.Rows {
+			data.Overview[i] = row.Marks
+		}
+	} else {
+		for i, row := range data.Rows {
+			if row.Marks != 0 {
+				data.Overview[i*ovLen/n] |= row.Marks
+			}
+		}
 	}
 	return data
 }
