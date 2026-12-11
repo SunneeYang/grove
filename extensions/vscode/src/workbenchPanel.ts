@@ -1,0 +1,700 @@
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as vscode from 'vscode';
+import type {
+  ActiveRepoContext,
+  HostToWebviewMessage,
+  LensKind,
+  QuickPickKind,
+  ViewKind,
+  WebviewToHostMessage,
+  WorkbenchMode,
+} from '../shared/protocol.js';
+import { openNativeDiff } from './contentProvider.js';
+import { JsonRpcClientError, type BatchProgressNotification, type GroveSidecar } from './sidecar.js';
+
+type UnknownRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Transparently converts local image paths returned by `diff.getFile` or
+ * `diff.computePixel` into Webview URIs (`OldUri`, `NewUri`, `DiffPNGUri`,
+ * `diffPngUri`) so images stream from local disk instead of base64 JSON.
+ */
+export function rewriteMediaPathsInResult(
+  method: string,
+  result: unknown,
+  toWebviewUri: (localPath: string) => string,
+): unknown {
+  if (!isRecord(result)) {
+    return result;
+  }
+
+  if (method === 'diff.getFile') {
+    const nestedDiff = isRecord(result.diff) ? result.diff : undefined;
+    if (nestedDiff && isRecord(nestedDiff.Image)) {
+      return {
+        ...result,
+        diff: {
+          ...nestedDiff,
+          Image: rewriteImageRecord(nestedDiff.Image, toWebviewUri),
+        },
+      };
+    }
+    if (isRecord(result.Image)) {
+      return {
+        ...result,
+        Image: rewriteImageRecord(result.Image, toWebviewUri),
+      };
+    }
+    return result;
+  }
+
+  if (method === 'diff.computePixel') {
+    const next: UnknownRecord = { ...result };
+    if (typeof result.diffPngPath === 'string' && result.diffPngPath) {
+      next.diffPngUri = toWebviewUri(result.diffPngPath);
+    }
+    if (typeof result.DiffPNGPath === 'string' && result.DiffPNGPath) {
+      next.DiffPNGUri = toWebviewUri(result.DiffPNGPath);
+      if (!next.diffPngUri) {
+        next.diffPngUri = next.DiffPNGUri;
+      }
+    }
+    return next;
+  }
+
+  return result;
+}
+
+function rewriteImageRecord(
+  image: UnknownRecord,
+  toWebviewUri: (localPath: string) => string,
+): UnknownRecord {
+  const next: UnknownRecord = { ...image };
+  if (typeof image.OldPath === 'string' && image.OldPath) {
+    next.OldUri = toWebviewUri(image.OldPath);
+  }
+  if (typeof image.NewPath === 'string' && image.NewPath) {
+    next.NewUri = toWebviewUri(image.NewPath);
+  }
+  if (typeof image.DiffPNGPath === 'string' && image.DiffPNGPath) {
+    next.DiffPNGUri = toWebviewUri(image.DiffPNGPath);
+  }
+  return next;
+}
+
+export interface BuildWebviewHtmlOptions {
+  cspSource: string;
+  distWebviewDir: string;
+  toResourceUri: (filePath: string) => string;
+  title: string;
+  viewKind: ViewKind;
+  nonce?: string;
+}
+
+export function buildWebviewHtml(opts: BuildWebviewHtmlOptions): string {
+  const nonce = opts.nonce ?? crypto.randomBytes(16).toString('base64');
+  const csp = [
+    `default-src 'none'`,
+    `style-src ${opts.cspSource} 'unsafe-inline'`,
+    `script-src 'nonce-${nonce}' ${opts.cspSource}`,
+    `img-src ${opts.cspSource} data: blob:`,
+    `font-src ${opts.cspSource}`,
+  ].join('; ');
+
+  const indexPath = path.join(opts.distWebviewDir, 'index.html');
+  if (fs.existsSync(indexPath)) {
+    const rawHtml = fs.readFileSync(indexPath, 'utf8');
+    return transformBuiltIndexHtml(rawHtml, opts.distWebviewDir, opts.toResourceUri, csp, nonce);
+  }
+
+  return buildFallbackHtml(opts.title, opts.viewKind, csp, nonce);
+}
+
+function transformBuiltIndexHtml(
+  rawHtml: string,
+  distDir: string,
+  toResourceUri: (filePath: string) => string,
+  csp: string,
+  nonce: string,
+): string {
+  let html = rawHtml.replace(
+    /(src|href)="(\.?\/[^"]+)"/g,
+    (_match, attr: string, rel: string) => {
+      const cleanRel = rel.replace(/^\.?\//, '');
+      const absPath = path.join(distDir, cleanRel);
+      return `${attr}="${toResourceUri(absPath)}"`;
+    },
+  );
+
+  // Attach CSP nonce to every script tag.
+  html = html.replace(/<script\b(?![^>]*\bnonce=)/gi, `<script nonce="${nonce}"`);
+
+  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
+  if (/<meta[^>]+http-equiv=["']Content-Security-Policy["']/i.test(html)) {
+    html = html.replace(/<meta[^>]+http-equiv=["']Content-Security-Policy["'][^>]*>/i, cspMeta);
+  } else if (html.includes('</head>')) {
+    html = html.replace('</head>', `  ${cspMeta}\n</head>`);
+  } else {
+    html = `${cspMeta}\n${html}`;
+  }
+  return html;
+}
+
+function buildFallbackHtml(title: string, viewKind: ViewKind, csp: string, nonce: string): string {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="${csp}" />
+  <title>${escapeHtml(title)}</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: var(--vscode-font-family);
+      font-size: 12px;
+      color: var(--vscode-editor-foreground);
+      background: var(--vscode-editor-background);
+    }
+    .card {
+      max-width: 520px;
+      border: 1px solid var(--vscode-panel-border);
+      border-radius: 6px;
+      padding: 16px 20px;
+      background: var(--vscode-sideBar-background);
+    }
+    h1 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
+    p { margin: 6px 0; color: var(--vscode-descriptionForeground); line-height: 1.5; }
+    code {
+      font-family: var(--vscode-editor-font-family);
+      padding: 2px 5px;
+      border-radius: 4px;
+      background: var(--vscode-input-background);
+      color: var(--vscode-editor-foreground);
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>${escapeHtml(title)}</h1>
+    <p>The Grove webview bundle (<code>dist/webview/</code>) has not been built yet for view <code>${escapeHtml(viewKind)}</code>.</p>
+    <p>Run <code>npm run build</code> inside <code>extensions/vscode</code>, then reload this panel.</p>
+  </div>
+  <script nonce="${nonce}">
+    const vscode = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : null;
+    if (vscode) { vscode.postMessage({ type: 'ready' }); }
+  </script>
+</body>
+</html>`;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export interface LensPanelTarget {
+  repoPath: string;
+  worktreePath?: string;
+  repoName: string;
+  filePath: string;
+  kind: LensKind;
+  staged?: boolean;
+  commitHash?: string;
+  refA?: string;
+  refB?: string;
+}
+
+export interface WorkbenchHostHooks {
+  onOpenQuickPick: (kind: QuickPickKind) => Promise<void>;
+  onOpenMergeEditor: (repoPath: string, filePath?: string) => Promise<void>;
+  getActiveContext: () => ActiveRepoContext | undefined;
+}
+
+interface ManagedWebview {
+  webview: vscode.Webview;
+  controllers: Map<string, AbortController>;
+  dispose(): void;
+}
+
+export function lensKindToViewKind(kind: LensKind): ViewKind {
+  switch (kind) {
+    case 'table':
+      return 'tableLens';
+    case 'image':
+      return 'imageLens';
+    case 'semantic':
+      return 'semanticLens';
+  }
+}
+
+/**
+ * Owns the singleton Plan C Grove Workbench panel (Col 2 + Col 3),
+ * on-demand standalone Rich Diff Lens panels, and the Git & Auth panel.
+ */
+export class WorkbenchManager {
+  private workbenchPanel: vscode.WebviewPanel | null = null;
+  private authPanel: vscode.WebviewPanel | null = null;
+  private readonly lensPanels = new Map<string, vscode.WebviewPanel>();
+  private readonly activeWebviews = new Set<ManagedWebview>();
+  private currentContext: ActiveRepoContext = { repoPath: '', worktreePath: '', repoName: '' };
+
+  constructor(
+    private readonly extensionUri: vscode.Uri,
+    private readonly sidecar: GroveSidecar,
+    private readonly hooks: WorkbenchHostHooks,
+  ) {}
+
+  get distWebviewDir(): string {
+    return path.join(this.extensionUri.fsPath, 'dist', 'webview');
+  }
+
+  localResourceRoots(extraDirs: string[] = []): vscode.Uri[] {
+    const roots: vscode.Uri[] = [
+      vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview'),
+      vscode.Uri.joinPath(this.extensionUri, 'media'),
+    ];
+    if (this.sidecar.tempMediaDir) {
+      roots.push(vscode.Uri.file(this.sidecar.tempMediaDir));
+    }
+    for (const dir of extraDirs) {
+      if (dir) {
+        roots.push(vscode.Uri.file(dir));
+      }
+    }
+    return roots;
+  }
+
+  openWorkbench(ctx?: ActiveRepoContext, initialMode?: WorkbenchMode): void {
+    const target = ctx ?? this.hooks.getActiveContext() ?? this.currentContext;
+    if (target.repoPath) {
+      this.currentContext = target;
+    }
+
+    if (this.workbenchPanel) {
+      this.workbenchPanel.reveal(vscode.ViewColumn.Active);
+      this.updateWebviewResourceRoots(this.workbenchPanel.webview, [
+        this.currentContext.repoPath,
+        this.currentContext.worktreePath,
+      ]);
+      if (this.currentContext.repoPath) {
+        this.postToWebview(this.workbenchPanel.webview, {
+          type: 'contextChanged',
+          repoPath: this.currentContext.repoPath,
+          worktreePath: this.currentContext.worktreePath,
+          repoName: this.currentContext.repoName,
+          ...(initialMode ? { preferredMode: initialMode } : {}),
+        });
+      }
+      return;
+    }
+
+    const panel = vscode.window.createWebviewPanel(
+      'grove.workbench',
+      'Grove Workbench',
+      vscode.ViewColumn.Active,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: this.localResourceRoots([
+          this.currentContext.repoPath,
+          this.currentContext.worktreePath,
+        ]),
+      },
+    );
+    panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'media', 'grove-icon.png');
+    this.workbenchPanel = panel;
+
+    const managed = this.bindWebview(
+      panel.webview,
+      () => ({
+        type: 'init',
+        view: 'workbench',
+        repoPath: this.currentContext.repoPath,
+        worktreePath: this.currentContext.worktreePath,
+        repoName: this.currentContext.repoName,
+        ...(initialMode ? { initialMode } : {}),
+      }),
+      'Grove Workbench',
+      'workbench',
+    );
+
+    panel.onDidDispose(() => {
+      managed.dispose();
+      if (this.workbenchPanel === panel) {
+        this.workbenchPanel = null;
+      }
+    });
+  }
+
+  syncContext(ctx: ActiveRepoContext, preferredMode?: WorkbenchMode): void {
+    this.currentContext = ctx;
+    if (!this.workbenchPanel) {
+      return;
+    }
+    this.updateWebviewResourceRoots(this.workbenchPanel.webview, [ctx.repoPath, ctx.worktreePath]);
+    this.postToWebview(this.workbenchPanel.webview, {
+      type: 'contextChanged',
+      repoPath: ctx.repoPath,
+      worktreePath: ctx.worktreePath,
+      repoName: ctx.repoName,
+      ...(preferredMode ? { preferredMode } : {}),
+    });
+  }
+
+  openLensPanel(target: LensPanelTarget): void {
+    const viewKind = lensKindToViewKind(target.kind);
+    const key = [
+      viewKind,
+      target.repoPath,
+      target.filePath,
+      target.staged ? 'staged' : 'wt',
+      target.commitHash ?? '',
+      target.refA ?? '',
+      target.refB ?? '',
+    ].join('|');
+
+    const existing = this.lensPanels.get(key);
+    if (existing) {
+      existing.reveal(vscode.ViewColumn.Active);
+      return;
+    }
+
+    const fileName = path.basename(target.filePath) || target.filePath;
+    const lensLabel =
+      target.kind === 'table'
+        ? 'Table Diff'
+        : target.kind === 'image'
+          ? 'Image Diff'
+          : 'Semantic Diff';
+    const title = `${fileName} — Grove ${lensLabel}`;
+
+    const panel = vscode.window.createWebviewPanel(
+      `grove.${viewKind}`,
+      title,
+      vscode.ViewColumn.Active,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: this.localResourceRoots([
+          target.repoPath,
+          target.worktreePath ?? target.repoPath,
+        ]),
+      },
+    );
+    panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'media', 'grove-icon.png');
+    this.lensPanels.set(key, panel);
+
+    const managed = this.bindWebview(
+      panel.webview,
+      () => ({
+        type: 'init',
+        view: viewKind,
+        repoPath: target.repoPath,
+        worktreePath: target.worktreePath ?? target.repoPath,
+        repoName: target.repoName,
+        filePath: target.filePath,
+        staged: target.staged,
+        commitHash: target.commitHash,
+        refA: target.refA,
+        refB: target.refB,
+      }),
+      title,
+      viewKind,
+    );
+
+    panel.onDidDispose(() => {
+      managed.dispose();
+      this.lensPanels.delete(key);
+    });
+  }
+
+  openAuthPanel(): void {
+    if (this.authPanel) {
+      this.authPanel.reveal(vscode.ViewColumn.Active);
+      return;
+    }
+
+    const panel = vscode.window.createWebviewPanel(
+      'grove.auth',
+      'Grove: Git & Auth',
+      vscode.ViewColumn.Active,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: this.localResourceRoots(),
+      },
+    );
+    panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'media', 'grove-icon.png');
+    this.authPanel = panel;
+
+    const managed = this.bindWebview(
+      panel.webview,
+      () => ({
+        type: 'init',
+        view: 'auth',
+        repoPath: this.currentContext.repoPath,
+        worktreePath: this.currentContext.worktreePath,
+        repoName: this.currentContext.repoName,
+      }),
+      'Grove: Git & Auth',
+      'auth',
+    );
+
+    panel.onDidDispose(() => {
+      managed.dispose();
+      if (this.authPanel === panel) {
+        this.authPanel = null;
+      }
+    });
+  }
+
+  /**
+   * Wires HTML, strict CSP, RPC proxy, image URI rewriting, and native VS Code
+   * actions onto any Webview (used by Workbench, standalone Lens panels, and Custom Editors).
+   */
+  bindWebview(
+    webview: vscode.Webview,
+    getInitMessage: () => Extract<HostToWebviewMessage, { type: 'init' }>,
+    title: string,
+    viewKind: ViewKind,
+  ): ManagedWebview {
+    webview.html = buildWebviewHtml({
+      cspSource: webview.cspSource,
+      distWebviewDir: this.distWebviewDir,
+      toResourceUri: (filePath) => webview.asWebviewUri(vscode.Uri.file(filePath)).toString(),
+      title,
+      viewKind,
+    });
+
+    const controllers = new Map<string, AbortController>();
+    const messageSub = webview.onDidReceiveMessage((raw: WebviewToHostMessage) => {
+      void this.handleWebviewMessage(webview, controllers, raw, getInitMessage);
+    });
+
+    const managed: ManagedWebview = {
+      webview,
+      controllers,
+      dispose: () => {
+        messageSub.dispose();
+        for (const [id, ctrl] of controllers) {
+          ctrl.abort();
+          this.sidecar.cancelRequest(id);
+        }
+        controllers.clear();
+        this.activeWebviews.delete(managed);
+      },
+    };
+    this.activeWebviews.add(managed);
+    return managed;
+  }
+
+  broadcastRepoChanged(repoPath: string): void {
+    this.broadcast({ type: 'repoChanged', path: repoPath });
+  }
+
+  broadcastBatchProgress(progress: BatchProgressNotification): void {
+    this.broadcast({
+      type: 'batchProgress',
+      done: progress.done,
+      total: progress.total,
+      repo: progress.repo,
+      status: progress.status,
+    });
+  }
+
+  refreshResourceRoots(): void {
+    for (const managed of this.activeWebviews) {
+      this.updateWebviewResourceRoots(managed.webview, [
+        this.currentContext.repoPath,
+        this.currentContext.worktreePath,
+      ]);
+    }
+  }
+
+  dispose(): void {
+    this.workbenchPanel?.dispose();
+    this.authPanel?.dispose();
+    for (const panel of this.lensPanels.values()) {
+      panel.dispose();
+    }
+    this.lensPanels.clear();
+    for (const managed of [...this.activeWebviews]) {
+      managed.dispose();
+    }
+  }
+
+  private async handleWebviewMessage(
+    webview: vscode.Webview,
+    controllers: Map<string, AbortController>,
+    msg: WebviewToHostMessage,
+    getInitMessage: () => Extract<HostToWebviewMessage, { type: 'init' }>,
+  ): Promise<void> {
+    switch (msg.type) {
+      case 'ready': {
+        this.postToWebview(webview, getInitMessage());
+        break;
+      }
+
+      case 'rpc': {
+        const controller = new AbortController();
+        controllers.set(msg.id, controller);
+        try {
+          const rawResult = await this.sidecar.request(msg.method, msg.params, {
+            id: msg.id,
+            signal: controller.signal,
+          });
+          // Ensure sidecar's tempMediaDir is whitelisted in localResourceRoots after initialize.
+          if (this.sidecar.tempMediaDir) {
+            this.updateWebviewResourceRoots(webview, [
+              this.currentContext.repoPath,
+              this.currentContext.worktreePath,
+            ]);
+          }
+          const rewritten = rewriteMediaPathsInResult(msg.method, rawResult, (p) =>
+            webview.asWebviewUri(vscode.Uri.file(p)).toString(),
+          );
+          this.postToWebview(webview, {
+            type: 'rpcResult',
+            id: msg.id,
+            result: rewritten,
+          });
+        } catch (err) {
+          const code = err instanceof JsonRpcClientError ? err.code : -32000;
+          const message = err instanceof Error ? err.message : String(err);
+          this.postToWebview(webview, {
+            type: 'rpcResult',
+            id: msg.id,
+            error: { code, message },
+          });
+        } finally {
+          controllers.delete(msg.id);
+        }
+        break;
+      }
+
+      case 'cancelRpc': {
+        const controller = controllers.get(msg.id);
+        if (controller) {
+          controllers.delete(msg.id);
+          controller.abort();
+        } else {
+          this.sidecar.cancelRequest(msg.id);
+        }
+        break;
+      }
+
+      case 'openNativeDiff': {
+        await openNativeDiff({
+          repoPath: msg.repoPath,
+          filePath: msg.filePath,
+          staged: msg.staged,
+          commitHash: msg.commitHash,
+          refA: msg.refA,
+          refB: msg.refB,
+        });
+        break;
+      }
+
+      case 'openWorkingFile': {
+        const fileUri = vscode.Uri.file(path.join(msg.repoPath, msg.filePath));
+        const doc = await vscode.workspace.openTextDocument(fileUri);
+        const editor = await vscode.window.showTextDocument(doc, { preview: false });
+        if (typeof msg.line === 'number' && msg.line > 0) {
+          const pos = new vscode.Position(Math.max(0, msg.line - 1), 0);
+          editor.selection = new vscode.Selection(pos, pos);
+          editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+        }
+        break;
+      }
+
+      case 'openMergeEditor': {
+        await this.hooks.onOpenMergeEditor(msg.repoPath, msg.filePath);
+        break;
+      }
+
+      case 'openQuickPick': {
+        await this.hooks.onOpenQuickPick(msg.kind);
+        break;
+      }
+
+      case 'confirmAction': {
+        const picked = await vscode.window.showWarningMessage(
+          msg.title,
+          { modal: true, detail: msg.detail },
+          msg.confirmLabel,
+        );
+        this.postToWebview(webview, {
+          type: 'confirmResult',
+          id: msg.id,
+          confirmed: picked === msg.confirmLabel,
+        });
+        break;
+      }
+
+      case 'popOutLens': {
+        this.openLensPanel({
+          repoPath: msg.repoPath,
+          worktreePath: msg.repoPath,
+          repoName: path.basename(msg.repoPath),
+          filePath: msg.filePath,
+          kind: msg.kind,
+          staged: msg.staged,
+          commitHash: msg.commitHash,
+          refA: msg.refA,
+          refB: msg.refB,
+        });
+        break;
+      }
+
+      case 'copyText': {
+        await vscode.env.clipboard.writeText(msg.text);
+        if (msg.label) {
+          vscode.window.setStatusBarMessage(`Copied ${msg.label}`, 2000);
+        }
+        break;
+      }
+
+      case 'notify': {
+        const full = msg.detail ? `${msg.message}: ${msg.detail}` : msg.message;
+        if (msg.level === 'error') {
+          void vscode.window.showErrorMessage(full);
+        } else if (msg.level === 'warn') {
+          void vscode.window.showWarningMessage(full);
+        } else {
+          void vscode.window.showInformationMessage(full);
+        }
+        break;
+      }
+    }
+  }
+
+  private updateWebviewResourceRoots(webview: vscode.Webview, extraDirs: string[]): void {
+    const roots = this.localResourceRoots(extraDirs);
+    webview.options = {
+      ...webview.options,
+      enableScripts: true,
+      localResourceRoots: roots,
+    };
+  }
+
+  private broadcast(msg: HostToWebviewMessage): void {
+    for (const managed of this.activeWebviews) {
+      this.postToWebview(managed.webview, msg);
+    }
+  }
+
+  private postToWebview(webview: vscode.Webview, msg: HostToWebviewMessage): void {
+    void webview.postMessage(msg);
+  }
+}

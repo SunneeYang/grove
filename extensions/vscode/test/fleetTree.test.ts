@@ -1,0 +1,155 @@
+import { describe, expect, it } from 'vitest';
+import type { RepoSummary, WorktreeInfo } from '../shared/protocol.js';
+import {
+  buildFleetGroups,
+  findOwningRepoForPath,
+  FleetTreeProvider,
+  formatRepoDescription,
+  formatWorktreeBadges,
+  matchesFleetFilter,
+} from '../src/fleetTree.js';
+
+function makeRepo(overrides: Partial<RepoSummary> = {}): RepoSummary {
+  return {
+    ID: 'repo-1',
+    Name: 'grove',
+    Group: 'pineapple',
+    Path: '/work/grove',
+    Branch: 'main',
+    Detached: false,
+    HeadSHA: 'abcdef1234567890',
+    StagedCount: 0,
+    UnstagedCount: 0,
+    UntrackedCount: 0,
+    Ahead: 0,
+    Behind: 0,
+    WorktreeCount: 1,
+    HealthStatus: 'ok',
+    LastError: '',
+    ScannedAt: '2026-12-11T00:00:00Z',
+    Worktrees: [],
+    ...overrides,
+  };
+}
+
+function makeWorktree(overrides: Partial<WorktreeInfo> = {}): WorktreeInfo {
+  return {
+    Path: '/work/grove-wt',
+    Branch: 'feature/mooneye',
+    HeadSHA: '1234567890abcdef',
+    IsMain: false,
+    IsDetached: false,
+    IsDirty: false,
+    IsMerged: false,
+    IsPrunable: false,
+    Locked: false,
+    ...overrides,
+  };
+}
+
+describe('fleetTree filtering, grouping, and badges', () => {
+  const cleanRepo = makeRepo({ Name: 'clean', Group: 'common', Path: '/work/clean' });
+  const dirtyRepo = makeRepo({
+    Name: 'dirty-repo',
+    Group: 'pineapple',
+    Path: '/work/dirty',
+    UnstagedCount: 2,
+    Ahead: 1,
+    Behind: 3,
+  });
+  const wtRepo = makeRepo({
+    Name: 'grove',
+    Group: 'pineapple',
+    Path: '/work/grove',
+    WorktreeCount: 2,
+    Worktrees: [
+      makeWorktree({ Path: '/work/grove', Branch: 'main', IsMain: true }),
+      makeWorktree({
+        Path: '/work/orca/grove/mooneye',
+        Branch: 'feature/mooneye',
+        IsDirty: true,
+        IsMerged: true,
+      }),
+    ],
+  });
+  const warnRepo = makeRepo({
+    Name: 'bloated',
+    Group: 'miwu',
+    Path: '/work/bloated',
+    HealthStatus: 'warn',
+  });
+
+  const all = [cleanRepo, dirtyRepo, wtRepo, warnRepo];
+
+  it('filters correctly by all / dirty / worktree / health', () => {
+    expect(all.filter((r) => matchesFleetFilter(r, 'all'))).toHaveLength(4);
+    // dirty matches both dirtyRepo (UnstagedCount > 0) and wtRepo (dirty linked worktree)
+    expect(all.filter((r) => matchesFleetFilter(r, 'dirty')).map((r) => r.Name)).toEqual([
+      'dirty-repo',
+      'grove',
+    ]);
+    expect(all.filter((r) => matchesFleetFilter(r, 'worktree')).map((r) => r.Name)).toEqual([
+      'grove',
+    ]);
+    expect(all.filter((r) => matchesFleetFilter(r, 'health')).map((r) => r.Name)).toEqual([
+      'bloated',
+    ]);
+  });
+
+  it('builds groups respecting configured order', () => {
+    const groups = buildFleetGroups(all, 'all', ['pineapple', 'miwu', 'common']);
+    expect(groups.map((g) => g.name)).toEqual(['pineapple', 'miwu', 'common']);
+    expect(groups[0].repos.map((r) => r.Name)).toEqual(['dirty-repo', 'grove']);
+  });
+
+  it('formats repo descriptions and worktree badges without emojis', () => {
+    expect(formatRepoDescription(dirtyRepo, 'rebase')).toBe('main · *2 · -3/+1 · REBASE');
+    expect(formatRepoDescription(warnRepo)).toBe('main · health:warn');
+
+    const wt = makeWorktree({ IsDirty: true, IsMerged: true, IsPrunable: true, Locked: true });
+    expect(formatWorktreeBadges(wt)).toEqual(['WT', 'dirty', 'merged', 'prunable', 'locked']);
+  });
+
+  it('matches owning repo/worktree by longest path prefix with boundary safety', () => {
+    const sibling = makeRepo({ Name: 'grove-2', Path: '/work/grove-2' });
+    const list = [wtRepo, sibling];
+
+    expect(findOwningRepoForPath(list, '/work/orca/grove/mooneye/src/main.go')).toEqual({
+      repoPath: '/work/grove',
+      worktreePath: '/work/orca/grove/mooneye',
+      repoName: 'grove',
+    });
+
+    // Must not falsely match /work/grove when path is inside /work/grove-2
+    expect(findOwningRepoForPath(list, '/work/grove-2/README.md')).toEqual({
+      repoPath: '/work/grove-2',
+      worktreePath: '/work/grove-2',
+      repoName: 'grove-2',
+    });
+  });
+
+  it('shows onboarding items when fleet has no roots and only Workspaces & Worktrees when populated', () => {
+    const provider = new FleetTreeProvider();
+    provider.setRepos([], false);
+
+    const onboarding = provider.getChildren();
+    expect(onboarding.map((n) => n.kind)).toEqual(['onboarding', 'onboarding']);
+    expect(provider.getTreeItem(onboarding[0]).label).toBe('Add Current Workspace Folder');
+    expect(provider.getTreeItem(onboarding[1]).label).toBe('Open ~/.config/grove/config.toml');
+
+    provider.setRepos([wtRepo, warnRepo], true, ['pineapple', 'miwu']);
+    const topGroups = provider.getChildren();
+    expect(topGroups.map((n) => (n.kind === 'group' ? n.name : ''))).toEqual(['pineapple', 'miwu']);
+
+    const reposInPineapple = provider.getChildren(topGroups[0]);
+    expect(reposInPineapple).toHaveLength(1);
+    const repoItem = provider.getTreeItem(reposInPineapple[0]);
+    expect(repoItem.contextValue).toBe('groveRepo');
+
+    const linkedWts = provider.getChildren(reposInPineapple[0]);
+    expect(linkedWts).toHaveLength(1);
+    const wtItem = provider.getTreeItem(linkedWts[0]);
+    expect(wtItem.contextValue).toBe('groveWorktree');
+    expect(wtItem.description).toBe('WT · dirty · merged');
+  });
+});
