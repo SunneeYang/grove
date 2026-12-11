@@ -1767,3 +1767,312 @@ func TestServeSSHConsentPromptRoundTrip(t *testing.T) {
 		t.Fatalf("expected fail-closed cancel decision, got %q", d)
 	}
 }
+
+func TestServeSidebarDeclutterAndConfigPreservation(t *testing.T) {
+	w := newTestWorkspace(t)
+	client := startTestServe(t, w.configPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+
+	// Initial scan returns both local repos + default repoSort=group.
+	var scanRes struct {
+		Repos         []model.RepoSummary `json:"repos"`
+		RepoSort      string              `json:"repoSort"`
+		PinnedRepos   []string            `json:"pinnedRepos"`
+		HiddenEntries []HiddenEntryDTO    `json:"hiddenEntries"`
+	}
+	client.call("workspace.scan", map[string]any{}, &scanRes)
+	if len(scanRes.Repos) != 2 || scanRes.RepoSort != config.RepoSortGroup {
+		t.Fatalf("unexpected initial scan: repos=%d sort=%q", len(scanRes.Repos), scanRes.RepoSort)
+	}
+
+	// Capture stale config snapshot before sidebar mutations to test config.save preservation later.
+	var staleCfgRes struct {
+		Config config.Config `json:"config"`
+	}
+	client.call("config.get", map[string]any{}, &staleCfgRes)
+
+	// 1. workspace.setRepoSort toggles to active and rejects invalid mode.
+	badSort := client.callRaw("workspace.setRepoSort", map[string]any{"mode": "invalid"})
+	if badSort.Error == nil {
+		t.Fatal("expected invalidParams error for invalid repoSort mode")
+	}
+	var sortRes struct {
+		RepoSort string `json:"repoSort"`
+	}
+	client.call("workspace.setRepoSort", map[string]any{"mode": "active"}, &sortRes)
+	if sortRes.RepoSort != config.RepoSortActive {
+		t.Fatalf("expected repoSort=active, got %q", sortRes.RepoSort)
+	}
+
+	// 2. workspace.togglePinRepo pins and unpins a local repo.
+	var pinRes struct {
+		Pinned      bool     `json:"pinned"`
+		PinnedRepos []string `json:"pinnedRepos"`
+	}
+	client.call("workspace.togglePinRepo", map[string]any{"repoPath": w.dirty}, &pinRes)
+	if !pinRes.Pinned || !slices.Contains(pinRes.PinnedRepos, w.dirty) {
+		t.Fatalf("expected dirty repo pinned, got %+v", pinRes)
+	}
+
+	// 3. workspace.hideRepo hides w.clean from workspace.scan, remote.listHosts, and batchFetch.
+	var hideRes struct {
+		HiddenEntries []HiddenEntryDTO `json:"hiddenEntries"`
+	}
+	client.call("workspace.hideRepo", map[string]any{"repoPath": w.clean}, &hideRes)
+	if len(hideRes.HiddenEntries) != 1 || hideRes.HiddenEntries[0].Value != w.clean || hideRes.HiddenEntries[0].IsDir {
+		t.Fatalf("unexpected hiddenEntries after hideRepo: %+v", hideRes.HiddenEntries)
+	}
+
+	scanRes = struct {
+		Repos         []model.RepoSummary `json:"repos"`
+		RepoSort      string              `json:"repoSort"`
+		PinnedRepos   []string            `json:"pinnedRepos"`
+		HiddenEntries []HiddenEntryDTO    `json:"hiddenEntries"`
+	}{}
+	client.call("workspace.scan", map[string]any{}, &scanRes)
+	if len(scanRes.Repos) != 1 || scanRes.Repos[0].Path != w.dirty {
+		t.Fatalf("expected only dirty repo visible after hideRepo, got %+v", scanRes.Repos)
+	}
+	if scanRes.RepoSort != config.RepoSortActive || len(scanRes.PinnedRepos) != 1 || len(scanRes.HiddenEntries) != 1 {
+		t.Fatalf("expected sidebar metadata in workspace.scan, got sort=%q pinned=%v hidden=%+v", scanRes.RepoSort, scanRes.PinnedRepos, scanRes.HiddenEntries)
+	}
+
+	var listHostsRes struct {
+		Hosts         []HostSnapshotDTO `json:"hosts"`
+		RepoSort      string            `json:"repoSort"`
+		HiddenEntries []HiddenEntryDTO  `json:"hiddenEntries"`
+	}
+	client.call("remote.listHosts", map[string]any{}, &listHostsRes)
+	if len(listHostsRes.Hosts) != 1 || len(listHostsRes.Hosts[0].Repos) != 1 || listHostsRes.Hosts[0].Repos[0].Path != w.dirty {
+		t.Fatalf("expected filtered local repos in remote.listHosts, got %+v", listHostsRes.Hosts)
+	}
+	if len(listHostsRes.Hosts[0].PinnedRepos) != 1 || len(listHostsRes.Hosts[0].HiddenEntries) != 1 {
+		t.Fatalf("expected pinnedRepos and hiddenEntries on local HostSnapshotDTO, got %+v", listHostsRes.Hosts[0])
+	}
+
+	// 4. workspace.hideDir hides the remaining group; batchFetch scoped to local must skip all hidden repos cleanly.
+	dirtyGroup := scanRes.Repos[0].Group
+	client.call("workspace.hideDir", map[string]any{"dirOrGroup": dirtyGroup}, &hideRes)
+	var batchRes struct {
+		Result model.BatchResult `json:"result"`
+	}
+	client.call("workspace.batchFetch", map[string]any{"hostScope": "local"}, &batchRes)
+	if len(batchRes.Result.Items) != 0 {
+		t.Fatalf("expected batchFetch to skip all hidden repos without falling through, got %+v", batchRes.Result)
+	}
+
+	// 5. config.save from stale snapshot must preserve sidebar-owned sort, pinned, and hidden fields.
+	staleCfgRes.Config.MaxScanDepth = 6
+	var saveCfgRes struct {
+		Config config.Config `json:"config"`
+	}
+	client.call("config.save", map[string]any{"config": staleCfgRes.Config}, &saveCfgRes)
+	if saveCfgRes.Config.MaxScanDepth != 6 {
+		t.Fatalf("expected MaxScanDepth=6 persisted, got %d", saveCfgRes.Config.MaxScanDepth)
+	}
+	if saveCfgRes.Config.UI.RepoSort != config.RepoSortActive {
+		t.Fatalf("config.save clobbered UI.RepoSort: got %q", saveCfgRes.Config.UI.RepoSort)
+	}
+	if !slices.Contains(saveCfgRes.Config.Groups.PinnedRepos, w.dirty) {
+		t.Fatalf("config.save clobbered PinnedRepos: %+v", saveCfgRes.Config.Groups.PinnedRepos)
+	}
+	if !slices.Contains(saveCfgRes.Config.Groups.HiddenRepos, w.clean) || !slices.Contains(saveCfgRes.Config.Groups.HiddenDirs, dirtyGroup) {
+		t.Fatalf("config.save clobbered hidden entries: repos=%v dirs=%v", saveCfgRes.Config.Groups.HiddenRepos, saveCfgRes.Config.Groups.HiddenDirs)
+	}
+
+	// 6. workspace.unhideEntry restores both hidden group and repo; persisted to disk.
+	var unhideRes struct {
+		Removed       bool             `json:"removed"`
+		HiddenEntries []HiddenEntryDTO `json:"hiddenEntries"`
+	}
+	client.call("workspace.unhideEntry", map[string]any{"hostId": "local", "value": dirtyGroup, "isDir": true}, &unhideRes)
+	if !unhideRes.Removed {
+		t.Fatal("expected unhideEntry to remove hidden dir")
+	}
+	client.call("workspace.unhideEntry", map[string]any{"hostId": "local", "value": w.clean, "isDir": false}, &unhideRes)
+	if !unhideRes.Removed || len(unhideRes.HiddenEntries) != 0 {
+		t.Fatalf("expected all hidden entries cleared, got %+v", unhideRes)
+	}
+
+	client.call("workspace.scan", map[string]any{}, &scanRes)
+	if len(scanRes.Repos) != 2 {
+		t.Fatalf("expected both repos visible again after unhide, got %d", len(scanRes.Repos))
+	}
+
+	// Unpin restores empty pinned list and survives config reload.
+	client.call("workspace.togglePinRepo", map[string]any{"repoPath": w.dirty}, &pinRes)
+	if pinRes.Pinned || len(pinRes.PinnedRepos) != 0 {
+		t.Fatalf("expected dirty repo unpinned, got %+v", pinRes)
+	}
+	reloaded, err := config.Load(w.configPath)
+	if err != nil {
+		t.Fatalf("reload config.toml: %v", err)
+	}
+	if reloaded.UI.RepoSort != config.RepoSortActive || len(reloaded.Groups.HiddenRepos) != 0 || len(reloaded.Groups.HiddenDirs) != 0 || len(reloaded.Groups.PinnedRepos) != 0 {
+		t.Fatalf("unexpected reloaded config.toml state: %+v", reloaded)
+	}
+}
+
+func TestServeRemoteMultiRootsPeerAndSSH(t *testing.T) {
+	localWS := newTestWorkspace(t)
+	remoteWS := newTestWorkspace(t)
+	remoteCfg, err := config.Load(remoteWS.configPath)
+	if err != nil {
+		t.Fatalf("load remote config: %v", err)
+	}
+	remoteBus := eventbus.New()
+	remoteSvc := groveapp.NewServices(remoteCfg, remoteBus)
+	t.Cleanup(remoteSvc.Close)
+
+	remoteStore, err := peer.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("open remote peer store: %v", err)
+	}
+	ph, err := server.NewPeerHost(server.PeerHostConfig{
+		Config:     remoteCfg,
+		Store:      remoteStore,
+		Services:   remoteSvc,
+		Bus:        remoteBus,
+		ServerName: "MultiRoot Peer",
+		Version:    groveSidecarVersion,
+	})
+	if err != nil {
+		t.Fatalf("NewPeerHost: %v", err)
+	}
+	t.Cleanup(func() { _ = ph.Close() })
+
+	statuses, err := ph.Start([]string{"127.0.0.1:0"}, 0)
+	if err != nil || len(statuses) == 0 || !statuses[0].Active {
+		t.Fatalf("PeerHost.Start: statuses=%+v err=%v", statuses, err)
+	}
+	pw, err := ph.OpenPairingWindow(statuses[0].Address, 2*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenPairingWindow: %v", err)
+	}
+
+	client := startTestServe(t, localWS.configPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+
+	// 1. Pair Peer with scoped subset root (only w.dirty parent / repo subdir).
+	var pairRes struct {
+		Host  HostConfigDTO     `json:"host"`
+		Hosts []HostSnapshotDTO `json:"hosts"`
+	}
+	client.call("remote.pairPeer", map[string]any{
+		"inviteUri":   pw.InviteURI,
+		"displayName": "Peer Subset",
+		"roots":       []string{remoteWS.dirty},
+	}, &pairRes)
+	peerID := pairRes.Host.ID
+	if !slices.Equal(pairRes.Host.Roots, []string{remoteWS.dirty}) {
+		t.Fatalf("expected pairPeer to persist roots=%v, got %v", []string{remoteWS.dirty}, pairRes.Host.Roots)
+	}
+
+	// Wait until Peer connects and verify only scoped root repo is discovered.
+	deadline := time.Now().Add(8 * time.Second)
+	var listRes struct {
+		Hosts []HostSnapshotDTO `json:"hosts"`
+	}
+	online := false
+	for time.Now().Before(deadline) {
+		listRes.Hosts = nil
+		client.call("remote.listHosts", map[string]any{}, &listRes)
+		for _, h := range listRes.Hosts {
+			if h.Meta.ID == peerID && h.Status == string(groveapp.HostOnline) {
+				online = true
+				break
+			}
+		}
+		if online {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !online {
+		t.Fatalf("timed out waiting for scoped peer %q online; hosts=%+v", peerID, listRes.Hosts)
+	}
+
+	var refreshRes struct {
+		Repos []model.RepoSummary `json:"repos"`
+	}
+	client.call("remote.refreshHost", map[string]any{"hostId": peerID}, &refreshRes)
+	if len(refreshRes.Repos) != 1 || refreshRes.Repos[0].Path != remoteWS.dirty {
+		t.Fatalf("expected Peer session scoped to %q only, got %+v", remoteWS.dirty, refreshRes.Repos)
+	}
+
+	// 2. Pin & hide entries on the Peer host, then edit Peer name & unnormalized multi-directory roots via remote.saveHost.
+	client.call("workspace.togglePinRepo", map[string]any{"hostId": peerID, "repoPath": remoteWS.dirty}, nil)
+	client.call("workspace.hideRepo", map[string]any{"hostId": peerID, "repoPath": remoteWS.clean}, nil)
+	client.call("workspace.hideDir", map[string]any{"hostId": peerID, "dirOrGroup": "archive"}, nil)
+
+	unnormalizedPeerRoots := []string{"~/work/games", `D:\work\client`, "/srv/repos"}
+	var saveHostRes struct {
+		Host HostConfigDTO `json:"host"`
+	}
+	client.call("remote.saveHost", map[string]any{
+		"host": map[string]any{
+			"id":    peerID,
+			"kind":  "peer",
+			"name":  "Peer Renamed",
+			"roots": unnormalizedPeerRoots,
+		},
+	}, &saveHostRes)
+	if saveHostRes.Host.Name != "Peer Renamed" {
+		t.Fatalf("expected Peer name updated, got %q", saveHostRes.Host.Name)
+	}
+	if !slices.Equal(saveHostRes.Host.Roots, unnormalizedPeerRoots) {
+		t.Fatalf("expected unnormalized Peer roots verbatim %v, got %v", unnormalizedPeerRoots, saveHostRes.Host.Roots)
+	}
+	if saveHostRes.Host.Address == "" || saveHostRes.Host.CertFingerprint == "" || !saveHostRes.Host.Enabled {
+		t.Fatalf("expected Peer address/fingerprint/enabled preserved on partial edit, got %+v", saveHostRes.Host)
+	}
+	if !slices.Contains(saveHostRes.Host.PinnedRepos, remoteWS.dirty) ||
+		!slices.Contains(saveHostRes.Host.HiddenRepos, remoteWS.clean) ||
+		!slices.Contains(saveHostRes.Host.HiddenDirs, "archive") {
+		t.Fatalf("expected Peer sidebar-owned fields preserved on remote.saveHost, got %+v", saveHostRes.Host)
+	}
+
+	// 3. Create & edit SSH host with unnormalized multi-directory roots while preserving sidebar-owned fields.
+	sshRootsV1 := []string{"~/src", "/var/repos"}
+	client.call("remote.saveHost", map[string]any{
+		"host": map[string]any{
+			"name":      "Linux Box",
+			"kind":      "ssh",
+			"enabled":   false,
+			"sshTarget": "dev@linux-box",
+			"roots":     sshRootsV1,
+		},
+	}, &saveHostRes)
+	sshID := saveHostRes.Host.ID
+	if !slices.Equal(saveHostRes.Host.Roots, sshRootsV1) {
+		t.Fatalf("expected unnormalized SSH roots %v, got %v", sshRootsV1, saveHostRes.Host.Roots)
+	}
+	client.call("workspace.togglePinRepo", map[string]any{"hostId": sshID, "repoPath": "/var/repos/app"}, nil)
+	client.call("workspace.hideRepo", map[string]any{"hostId": sshID, "repoPath": "/var/repos/legacy"}, nil)
+
+	sshRootsV2 := []string{"~/src", "/opt/code", `C:\win\mirror`}
+	client.call("remote.saveHost", map[string]any{
+		"host": map[string]any{
+			"id":        sshID,
+			"name":      "Linux Box v2",
+			"kind":      "ssh",
+			"enabled":   false,
+			"sshTarget": "dev@linux-box",
+			"roots":     sshRootsV2,
+		},
+	}, &saveHostRes)
+	if !slices.Equal(saveHostRes.Host.Roots, sshRootsV2) {
+		t.Fatalf("expected updated SSH roots verbatim %v, got %v", sshRootsV2, saveHostRes.Host.Roots)
+	}
+	if !slices.Contains(saveHostRes.Host.PinnedRepos, "/var/repos/app") || !slices.Contains(saveHostRes.Host.HiddenRepos, "/var/repos/legacy") {
+		t.Fatalf("expected SSH sidebar-owned fields preserved on remote.saveHost, got %+v", saveHostRes.Host)
+	}
+}

@@ -1,7 +1,13 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { App } from '../App';
-import { RemoteSettingsView, parseGrovePairUri } from '../components/RemoteSettingsView';
+import {
+  RemoteSettingsView,
+  collectRemoteRoots,
+  parseGrovePairUri,
+  parseRemoteRoots,
+  validateRemoteRoots,
+} from '../components/RemoteSettingsView';
 import type {
   HostSnapshot,
   HostToWebviewMessage,
@@ -306,6 +312,155 @@ describe('RemoteSettingsView and remote host UI', () => {
 
     await waitFor(() => {
       expect(screen.getByTestId('remote-host-pill').textContent).toBe('Windows Workstation');
+    });
+  });
+
+  it('parses and collects unnormalized POSIX, tilde, and Windows remote roots verbatim', () => {
+    expect(parseRemoteRoots('~/work, /srv/repos\nD:\\code\\game, ~/work')).toEqual([
+      '~/work',
+      '/srv/repos',
+      'D:\\code\\game',
+    ]);
+    expect(collectRemoteRoots(['~/work'], '\\\\server\\share, /srv/repos')).toEqual([
+      '~/work',
+      '\\\\server\\share',
+      '/srv/repos',
+    ]);
+    expect(validateRemoteRoots(['~/work', 'D:\\code\\game'])).toBeNull();
+    expect(validateRemoteRoots(['/bad\x07path'])).toContain('control characters');
+  });
+
+  it('supports multi-directory roots for Peer pairing, Peer editing, and SSH editing with uncommitted drafts', async () => {
+    const peerHost: HostSnapshot = {
+      meta: {
+        id: 'win-peer',
+        name: 'Windows Peer',
+        kind: 'peer',
+        os: 'windows',
+        arch: 'amd64',
+        pathSep: '\\',
+        version: '0.5.0',
+        protocolVersion: 1,
+        address: '100.64.0.22:29418',
+      },
+      config: {
+        id: 'win-peer',
+        name: 'Windows Peer',
+        kind: 'peer',
+        enabled: true,
+        address: '100.64.0.22:29418',
+        certFingerprint: 'sha256:11223344',
+        roots: ['D:\\work\\game'],
+      },
+      status: 'online',
+      versionBehind: false,
+      repos: [{ Path: 'D:\\work\\game\\client', Name: 'client' }],
+      isLocal: false,
+    };
+    const hostsWithPeer: HostSnapshot[] = [...sampleHosts, peerHost];
+
+    const rpcCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    installMockHost((method, params) => {
+      rpcCalls.push({ method, params });
+      if (method === 'remote.serverStatus') {
+        return {
+          status: sampleServerStatus,
+          interfaces: [],
+          config: { enabled: true, port: 29418, listenAddrs: [] },
+        };
+      }
+      if (method === 'remote.listHosts') {
+        return { hosts: hostsWithPeer };
+      }
+      if (method === 'remote.pairPeer' || method === 'remote.saveHost') {
+        return { hosts: hostsWithPeer };
+      }
+      return { ok: true };
+    });
+
+    render(<RemoteSettingsView />);
+    await waitFor(() => {
+      expect(screen.getByText('Windows Peer')).toBeTruthy();
+      expect(screen.getByText('Linux Build Server')).toBeTruthy();
+    });
+
+    // 1. Pair Peer with added root + uncommitted draft included verbatim on submit
+    fireEvent.click(screen.getByText('+ Add Computer'));
+    fireEvent.change(screen.getByLabelText('Pairing Invite URI'), {
+      target: { value: 'grove-pair://100.64.0.30:29418?fp=sha256:abcdef1234567890&s=secret123' },
+    });
+    fireEvent.change(screen.getByLabelText('Peer Display Name'), {
+      target: { value: 'Mac Studio' },
+    });
+    fireEvent.change(screen.getByLabelText('Remote Directory'), {
+      target: { value: '~/Documents/work' },
+    });
+    fireEvent.click(screen.getByLabelText('Add remote directory'));
+    fireEvent.change(screen.getByLabelText('Remote Directory'), {
+      target: { value: 'D:\\repos\\engine' },
+    });
+    fireEvent.click(screen.getByText('Pair & Connect'));
+
+    await waitFor(() => {
+      const pairCall = rpcCalls.find((c) => c.method === 'remote.pairPeer');
+      expect(pairCall?.params).toEqual({
+        inviteUri: 'grove-pair://100.64.0.30:29418?fp=sha256:abcdef1234567890&s=secret123',
+        displayName: 'Mac Studio',
+        roots: ['~/Documents/work', 'D:\\repos\\engine'],
+      });
+    });
+
+    // 2. Edit existing Peer host: pre-populated roots, remove old, add new + draft -> remote.saveHost
+    fireEvent.click(screen.getByLabelText('Edit Windows Peer'));
+    expect(screen.getByText('D:\\work\\game')).toBeTruthy();
+    fireEvent.click(screen.getByLabelText('Remove remote directory D:\\work\\game'));
+    fireEvent.change(screen.getByLabelText('Peer Display Name'), {
+      target: { value: 'Windows Peer Updated' },
+    });
+    fireEvent.change(screen.getByLabelText('Remote Directory'), {
+      target: { value: 'E:\\projects, ~/shared' },
+    });
+    fireEvent.click(screen.getByText('Save Changes'));
+
+    await waitFor(() => {
+      const peerSave = rpcCalls.find(
+        (c) =>
+          c.method === 'remote.saveHost' &&
+          (c.params?.host as { id?: string } | undefined)?.id === 'win-peer',
+      );
+      expect(peerSave?.params?.host).toMatchObject({
+        id: 'win-peer',
+        name: 'Windows Peer Updated',
+        kind: 'peer',
+        address: '100.64.0.22:29418',
+        certFingerprint: 'sha256:11223344',
+        roots: ['E:\\projects', '~/shared'],
+      });
+    });
+
+    // 3. Edit existing SSH host: add multi-directory roots + uncommitted draft -> remote.saveHost
+    fireEvent.click(screen.getByLabelText('Edit Linux Build Server'));
+    fireEvent.change(screen.getByLabelText('Remote Directory'), {
+      target: { value: '~/src' },
+    });
+    fireEvent.click(screen.getByLabelText('Add remote directory'));
+    fireEvent.change(screen.getByLabelText('Remote Directory'), {
+      target: { value: '/opt/builds' },
+    });
+    fireEvent.click(screen.getByText('Save Changes'));
+
+    await waitFor(() => {
+      const sshSave = rpcCalls.find(
+        (c) =>
+          c.method === 'remote.saveHost' &&
+          (c.params?.host as { id?: string } | undefined)?.id === 'linux-01',
+      );
+      expect(sshSave?.params?.host).toMatchObject({
+        id: 'linux-01',
+        kind: 'ssh',
+        sshTarget: 'dev@build-01',
+        roots: ['~/src', '/opt/builds'],
+      });
     });
   });
 });

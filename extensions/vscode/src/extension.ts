@@ -9,11 +9,13 @@ import type {
   BranchInfo,
   FleetFilter,
   GroveConfig,
+  HiddenEntry,
   HostSnapshot,
   PeerHostStatus,
   QuickPickKind,
   RepoOperationKind,
   RepoSnapshot,
+  RepoSortMode,
   RepoSummary,
   SSHConsentPromptParams,
   SSHConsentPromptResponse,
@@ -109,6 +111,23 @@ export function activate(context: vscode.ExtensionContext): void {
     } else {
       remoteStatusBar.hide();
     }
+  };
+
+  const syncFleetViewChrome = (): void => {
+    void vscode.commands.executeCommand('setContext', 'grove.multiHost', fleet.isMultiHost);
+    void vscode.commands.executeCommand('setContext', 'grove.repoSort', fleet.currentRepoSort);
+    const chips: string[] = [];
+    if (fleet.isMultiHost && fleet.currentHostScope) {
+      const scoped = fleet.getHost(fleet.currentHostScope);
+      chips.push(scoped?.meta.name || fleet.currentHostScope);
+    }
+    if (fleet.currentRepoSort === 'active') {
+      chips.push('Active');
+    }
+    if (fleet.currentFilter !== 'all') {
+      chips.push(fleet.currentFilter);
+    }
+    treeView.description = chips.join(' · ') || undefined;
   };
 
   const updateStatusBar = (): void => {
@@ -295,19 +314,30 @@ export function activate(context: vscode.ExtensionContext): void {
     try {
       const [hostsRes, srvRes] = await Promise.all([
         sidecar
-          .request<{ hosts?: HostSnapshot[] }>('remote.listHosts')
+          .request<{
+            hosts?: HostSnapshot[];
+            repoSort?: RepoSortMode;
+            hiddenEntries?: HiddenEntry[];
+          }>('remote.listHosts')
           .catch(() => undefined),
         sidecar
           .request<{ status?: PeerHostStatus }>('remote.serverStatus')
           .catch(() => undefined),
       ]);
+      if (hostsRes?.repoSort === 'group' || hostsRes?.repoSort === 'active') {
+        fleet.setRepoSort(hostsRes.repoSort);
+      }
       if (hostsRes?.hosts) {
         fleet.setHosts(hostsRes.hosts);
+      }
+      if (Array.isArray(hostsRes?.hiddenEntries)) {
+        fleet.setHiddenEntries(hostsRes.hiddenEntries);
       }
       if (srvRes?.status) {
         peerServerStatus = srvRes.status;
         updateRemoteStatusBar();
       }
+      syncFleetViewChrome();
       updateStatusBar();
     } catch (err) {
       output.appendLine(`loadRemoteState failed: ${String(err)}`);
@@ -318,14 +348,39 @@ export function activate(context: vscode.ExtensionContext): void {
     try {
       const [cfgRes, scanRes] = await Promise.all([
         sidecar
-          .request<GroveConfig | { config?: GroveConfig }>('config.get')
+          .request<
+            GroveConfig | { config?: GroveConfig; repoSort?: RepoSortMode; hiddenEntries?: HiddenEntry[] }
+          >('config.get')
           .catch(() => undefined),
-        sidecar.request<RepoSummary[] | { repos?: RepoSummary[] }>('workspace.scan'),
+        sidecar.request<
+          | RepoSummary[]
+          | {
+              repos?: RepoSummary[];
+              config?: GroveConfig;
+              repoSort?: RepoSortMode;
+              pinnedRepos?: string[];
+              hiddenEntries?: HiddenEntry[];
+            }
+        >('workspace.scan'),
       ]);
-      const cfg = unwrapField<GroveConfig>(cfgRes, 'config');
+      const cfg =
+        unwrapField<GroveConfig>(cfgRes, 'config') ??
+        (!Array.isArray(scanRes) ? scanRes?.config : undefined);
       const repos = Array.isArray(scanRes) ? scanRes : (scanRes?.repos ?? []);
+      const repoSort =
+        (!Array.isArray(scanRes) ? scanRes?.repoSort : undefined) ??
+        cfg?.UI?.RepoSort;
+      const pinnedRepos =
+        (!Array.isArray(scanRes) ? scanRes?.pinnedRepos : undefined) ??
+        cfg?.Groups?.PinnedRepos;
+      const hiddenEntries = !Array.isArray(scanRes) ? scanRes?.hiddenEntries : undefined;
       const hasRoots = (cfg?.Roots?.length ?? 0) > 0 || repos.length > 0;
-      fleet.setRepos(repos, hasRoots, cfg?.Groups?.Order);
+      fleet.setRepos(repos, hasRoots, cfg?.Groups?.Order, {
+        repoSort,
+        pinnedRepos,
+        hiddenEntries,
+      });
+      syncFleetViewChrome();
 
       if (repos.length > 0) {
         void sidecar
@@ -569,19 +624,21 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   const pickGroveCommand = async (): Promise<void> => {
-    const picked = await vscode.window.showQuickPick(
-      [
-        { label: '$(layout) Open Grove Workbench', command: 'grove.openWorkbench' },
-        { label: '$(remote) Remote Computers & Access', command: 'grove.openRemoteSettings' },
-        { label: '$(add) Add Remote Computer', command: 'grove.addRemoteComputer' },
-        { label: '$(cloud-download) Fetch All Repositories', command: 'grove.batchFetch' },
-        { label: '$(repo-pull) Pull All Fast-Forward', command: 'grove.batchPullFF' },
-        { label: '$(key) Git & Auth Settings', command: 'grove.openGitAuth' },
-        { label: '$(refresh) Refresh Workspaces', command: 'grove.refreshFleet' },
-        { label: '$(debug-restart) Restart Grove Sidecar', command: 'grove.restartSidecar' },
-      ],
-      { title: 'Grove Commands' },
-    );
+    const items = [
+      { label: '$(layout) Open Grove Workbench', command: 'grove.openWorkbench' },
+      ...(fleet.isMultiHost
+        ? [{ label: '$(server-environment) Switch Host Scope', command: 'grove.selectHostScope' }]
+        : []),
+      { label: '$(sort-precedence) Toggle Sort (Group / Activity)', command: 'grove.toggleRepoSort' },
+      { label: '$(remote) Remote Computers & Access', command: 'grove.openRemoteSettings' },
+      { label: '$(add) Add Remote Computer', command: 'grove.addRemoteComputer' },
+      { label: '$(cloud-download) Fetch All Repositories', command: 'grove.batchFetch' },
+      { label: '$(repo-pull) Pull All Fast-Forward', command: 'grove.batchPullFF' },
+      { label: '$(key) Git & Auth Settings', command: 'grove.openGitAuth' },
+      { label: '$(refresh) Refresh Workspaces', command: 'grove.refreshFleet' },
+      { label: '$(debug-restart) Restart Grove Sidecar', command: 'grove.restartSidecar' },
+    ];
+    const picked = await vscode.window.showQuickPick(items, { title: 'Grove Commands' });
     if (picked) {
       await vscode.commands.executeCommand(picked.command);
     }
@@ -676,6 +733,7 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   sidecar.on('hostsChanged', (hosts: HostSnapshot[]) => {
     fleet.setHosts(hosts);
+    syncFleetViewChrome();
     updateStatusBar();
   });
   sidecar.on('peerServerChanged', (status: PeerHostStatus) => {
@@ -702,10 +760,14 @@ export function activate(context: vscode.ExtensionContext): void {
     method: 'workspace.batchFetch' | 'workspace.batchPullFF',
     title: string,
   ): Promise<void> => {
+    const scope = fleet.isMultiHost ? fleet.currentHostScope : '';
+    const scopedHost = scope ? fleet.getHost(scope) : undefined;
+    const effectiveTitle = scopedHost ? `${title} (${scopedHost.meta.name || scope})` : title;
+
     await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
-        title,
+        title: effectiveTitle,
         cancellable: true,
       },
       async (progress, token) => {
@@ -724,43 +786,58 @@ export function activate(context: vscode.ExtensionContext): void {
           void sidecar.request('workspace.cancelBatch').catch(() => {});
         });
         try {
-          const res = await sidecar.request<BatchResult>(method, {});
+          const rawRes = await sidecar.request<BatchResult | { result?: BatchResult }>(
+            method,
+            scope ? { hostScope: scope } : {},
+          );
+          const res = unwrapField<BatchResult>(rawRes, 'result') ?? (rawRes as BatchResult);
           await scanFleet();
           const failedItems = (res?.Items ?? []).filter((item) => Boolean(item.Error));
           if (failedItems.length > 0) {
             const action = await vscode.window.showWarningMessage(
-              `${title}: ${res.Succeeded} succeeded, ${failedItems.length} failed.`,
+              `${effectiveTitle}: ${res.Succeeded} succeeded, ${failedItems.length} failed.`,
               'Inspect Failures',
             );
             if (action === 'Inspect Failures') {
               const picked = await vscode.window.showQuickPick(
                 failedItems.map((item) => ({
-                  label: item.RepoName || path.basename(item.RepoPath),
+                  label: item.RepoName || remoteBasename(item.RepoPath),
                   description: item.Error,
                   detail: item.RepoPath,
                   item,
                 })),
-                { title: `${title} — Failed Repositories` },
+                { title: `${effectiveTitle} — Failed Repositories` },
               );
               if (picked) {
-                const ctx: ActiveRepoContext = {
-                  repoPath: picked.item.RepoPath,
-                  worktreePath: picked.item.RepoPath,
-                  repoName: picked.item.RepoName || path.basename(picked.item.RepoPath),
-                };
+                const ctx = scopedHost && !scopedHost.isLocal
+                  ? {
+                      repoPath: picked.item.RepoPath,
+                      worktreePath: picked.item.RepoPath,
+                      repoName: picked.item.RepoName || remoteBasename(picked.item.RepoPath),
+                      hostId: scopedHost.meta.id,
+                      hostName: scopedHost.meta.name || scopedHost.meta.id,
+                      hostKind: scopedHost.meta.kind,
+                      hostOs: scopedHost.meta.os,
+                      pathSep: scopedHost.meta.pathSep || '/',
+                    }
+                  : {
+                      repoPath: picked.item.RepoPath,
+                      worktreePath: picked.item.RepoPath,
+                      repoName: picked.item.RepoName || remoteBasename(picked.item.RepoPath),
+                    };
                 setActiveContext(ctx);
                 workbench.openWorkbench(ctx);
               }
             }
           } else {
             void vscode.window.showInformationMessage(
-              `${title} complete (${res?.Succeeded ?? 0} succeeded, ${res?.Skipped ?? 0} skipped).`,
+              `${effectiveTitle} complete (${res?.Succeeded ?? 0} succeeded, ${res?.Skipped ?? 0} skipped).`,
             );
           }
         } catch (err) {
           if (!token.isCancellationRequested) {
             void vscode.window.showErrorMessage(
-              `${title} failed: ${err instanceof Error ? err.message : String(err)}`,
+              `${effectiveTitle} failed: ${err instanceof Error ? err.message : String(err)}`,
             );
           }
         } finally {
@@ -783,6 +860,193 @@ export function activate(context: vscode.ExtensionContext): void {
       },
     ),
     vscode.commands.registerCommand('grove.refreshFleet', () => scanFleet()),
+    vscode.commands.registerCommand('grove.selectHostScope', async () => {
+      if (!fleet.isMultiHost) {
+        return;
+      }
+      const totalRepos = fleet.allHosts.reduce(
+        (sum, h) => sum + (h.isLocal && h.repos.length === 0 ? fleet.allRepos.length : h.repos.length),
+        0,
+      );
+      const choices: Array<vscode.QuickPickItem & { hostId: string }> = [
+        {
+          label: `${fleet.currentHostScope === '' ? '$(check) ' : ''}All Hosts`,
+          description: `${totalRepos} repos · ${fleet.allHosts.length} hosts`,
+          hostId: '',
+        },
+        ...fleet.allHosts.map((h) => {
+          const count = h.isLocal && h.repos.length === 0 ? fleet.allRepos.length : h.repos.length;
+          return {
+            label: `${fleet.currentHostScope === h.meta.id ? '$(check) ' : ''}${h.meta.name || h.meta.id}`,
+            description: `${h.status} · ${count} repos`,
+            detail: h.meta.address || h.config?.sshTarget || h.meta.os,
+            hostId: h.meta.id,
+          };
+        }),
+      ];
+      const picked = await vscode.window.showQuickPick(choices, {
+        title: 'Switch Host Scope',
+        placeHolder: 'Filter sidebar and batch actions to a host…',
+      });
+      if (picked) {
+        fleet.setHostScope(picked.hostId);
+        syncFleetViewChrome();
+      }
+    }),
+    vscode.commands.registerCommand('grove.toggleRepoSort', async () => {
+      const next: RepoSortMode = fleet.currentRepoSort === 'active' ? 'group' : 'active';
+      try {
+        await sidecar.request('workspace.setRepoSort', { mode: next });
+        fleet.setRepoSort(next);
+        syncFleetViewChrome();
+        vscode.window.setStatusBarMessage(
+          next === 'active' ? 'Grove: Sorted by activity' : 'Grove: Sorted by group',
+          2500,
+        );
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `Failed to change sort mode: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }),
+    vscode.commands.registerCommand('grove.togglePinRepo', async (node?: FleetTreeNode) => {
+      const repoPath =
+        node?.kind === 'repo'
+          ? node.repo.Path
+          : node?.kind === 'worktree'
+            ? node.repo.Path
+            : activeContext?.repoPath;
+      const hostId = extractHostIdArg(node) ?? activeContext?.hostId;
+      if (!repoPath) {
+        return;
+      }
+      try {
+        const res = await sidecar.request<{
+          pinned?: boolean;
+          pinnedRepos?: string[];
+          hosts?: HostSnapshot[];
+        }>('workspace.togglePinRepo', {
+          ...(isRemoteHostId(hostId) ? { hostId } : {}),
+          repoPath,
+        });
+        if (Array.isArray(res?.hosts) && res.hosts.length > 0) {
+          fleet.setHosts(res.hosts);
+        } else if (Array.isArray(res?.pinnedRepos)) {
+          fleet.setPinnedRepos(res.pinnedRepos, hostId);
+        }
+        syncFleetViewChrome();
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `Pin repository failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }),
+    vscode.commands.registerCommand('grove.hideRepo', async (node?: FleetTreeNode) => {
+      if (!node || node.kind !== 'repo') {
+        return;
+      }
+      const hostId = normalizeHostId(node.hostId);
+      try {
+        const res = await sidecar.request<{
+          hiddenEntries?: HiddenEntry[];
+          hosts?: HostSnapshot[];
+        }>('workspace.hideRepo', {
+          ...(isRemoteHostId(hostId) ? { hostId } : {}),
+          repoPath: node.repo.Path,
+        });
+        if (Array.isArray(res?.hosts) && res.hosts.length > 0) {
+          fleet.setHosts(res.hosts);
+        }
+        if (Array.isArray(res?.hiddenEntries)) {
+          fleet.setHiddenEntries(res.hiddenEntries);
+        }
+        if (!isRemoteHostId(hostId)) {
+          await scanFleet();
+        }
+        syncFleetViewChrome();
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `Hide repository failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }),
+    vscode.commands.registerCommand('grove.hideDir', async (node?: FleetTreeNode) => {
+      if (!node || node.kind !== 'group') {
+        return;
+      }
+      const hostId = normalizeHostId(node.hostId);
+      try {
+        const res = await sidecar.request<{
+          hiddenEntries?: HiddenEntry[];
+          hosts?: HostSnapshot[];
+        }>('workspace.hideDir', {
+          ...(isRemoteHostId(hostId) ? { hostId } : {}),
+          dirOrGroup: node.name,
+        });
+        if (Array.isArray(res?.hosts) && res.hosts.length > 0) {
+          fleet.setHosts(res.hosts);
+        }
+        if (Array.isArray(res?.hiddenEntries)) {
+          fleet.setHiddenEntries(res.hiddenEntries);
+        }
+        if (!isRemoteHostId(hostId)) {
+          await scanFleet();
+        }
+        syncFleetViewChrome();
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `Hide group failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }),
+    vscode.commands.registerCommand('grove.unhideEntry', async (node?: FleetTreeNode) => {
+      let entry: HiddenEntry | undefined = node?.kind === 'hiddenEntry' ? node.entry : undefined;
+      if (!entry) {
+        const entries = fleet.scopedHiddenEntries();
+        if (entries.length === 0) {
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          entries.map((e) => ({
+            label: e.label || e.value,
+            description: `${e.isDir ? 'group/dir' : 'repo'} · ${e.hostId}`,
+            detail: e.value,
+            entry: e,
+          })),
+          { title: 'Unhide Repository or Group' },
+        );
+        entry = picked?.entry;
+      }
+      if (!entry) {
+        return;
+      }
+      try {
+        const res = await sidecar.request<{
+          hiddenEntries?: HiddenEntry[];
+          hosts?: HostSnapshot[];
+        }>('workspace.unhideEntry', {
+          hostId: entry.hostId,
+          value: entry.value,
+          isDir: entry.isDir,
+        });
+        if (Array.isArray(res?.hosts) && res.hosts.length > 0) {
+          fleet.setHosts(res.hosts);
+        }
+        if (Array.isArray(res?.hiddenEntries)) {
+          fleet.setHiddenEntries(res.hiddenEntries);
+        }
+        if (!isRemoteHostId(entry.hostId)) {
+          await scanFleet();
+        } else {
+          await loadRemoteState();
+        }
+        syncFleetViewChrome();
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `Unhide failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }),
     vscode.commands.registerCommand('grove.filterFleet', async () => {
       const choices: Array<vscode.QuickPickItem & { filter: FleetFilter }> = [
         { label: 'All Repositories', description: 'Show full fleet', filter: 'all' },
@@ -795,6 +1059,7 @@ export function activate(context: vscode.ExtensionContext): void {
       });
       if (picked) {
         fleet.setFilter(picked.filter);
+        syncFleetViewChrome();
       }
     }),
     vscode.commands.registerCommand('grove.toggleFollowEditor', () => {
