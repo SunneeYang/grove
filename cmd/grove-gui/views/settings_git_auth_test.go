@@ -1,0 +1,221 @@
+package views
+
+import (
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+
+	"grove/internal/config"
+	"grove/internal/core/auth"
+	"grove/internal/core/gitexec"
+)
+
+func TestSettingsGitAuthRendersAndDispatchesActions(t *testing.T) {
+	vm := sampleViewModel()
+	vm.SettingsOpen = true
+	vm.SettingsTab = SettingsGitAuth
+	vm.Config = config.Default()
+	vm.Config.Roots = []string{"/work"}
+	vm.AuthSettings = AuthSettingsState{
+		Loaded: true,
+		Toolchain: gitexec.ToolchainInfo{
+			Source:           "system",
+			GitPath:          "/usr/bin/git",
+			GitVersion:       "git version 2.47.0",
+			LFSPath:          "/usr/local/bin/git-lfs",
+			LFSVersion:       "git-lfs/3.6.0",
+			BundledAvailable: false,
+		},
+		GlobalIdentity: auth.GitIdentity{
+			Name:  "Ada Lovelace",
+			Email: "ada@example.com",
+		},
+		CredHelper: auth.CredentialHelperInfo{
+			Helper:        "",
+			DefaultHelper: "osxkeychain",
+		},
+		SSHKeys: []auth.SSHKeyInfo{
+			{
+				Name:           "id_ed25519",
+				PrivateKeyPath: "/Users/ada/.ssh/id_ed25519",
+				PublicKeyPath:  "/Users/ada/.ssh/id_ed25519.pub",
+				KeyType:        "ssh-ed25519",
+				Comment:        "ada@example.com",
+				PublicKey:      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest ada@example.com",
+			},
+		},
+	}
+
+	state := ui.NewSignal(&vm)
+	update := func(fn func(*ViewModel)) {
+		next := *state.Peek()
+		fn(&next)
+		state.Set(&next)
+	}
+
+	var (
+		savedGit       config.GitConfig
+		savedTab       SettingsTab
+		savedIdentity  [2]string
+		ensuredHelper  int
+		savedCred      [3]string
+		copiedLabels   []string
+		testedHost     string
+	)
+	act := Actions{
+		OpenSettings:   func(tab SettingsTab) { update(func(v *ViewModel) { v.SettingsOpen, v.SettingsTab = true, tab }) },
+		CloseSettings:  func() { update(func(v *ViewModel) { v.SettingsOpen = false }) },
+		SetSettingsTab: func(tab SettingsTab) { update(func(v *ViewModel) { v.SettingsTab = tab }) },
+		ShowCopied:     func(label string) { copiedLabels = append(copiedLabels, label) },
+		SaveConfig: func(cfg config.Config, tab SettingsTab, _ bool) error {
+			savedGit = cfg.Git
+			savedTab = tab
+			update(func(v *ViewModel) {
+				v.Config = &cfg
+				v.SettingsSaved++
+			})
+			return nil
+		},
+		SetGlobalIdentity: func(name, email string) {
+			savedIdentity = [2]string{name, email}
+		},
+		EnsureCredHelper: func() {
+			ensuredHelper++
+		},
+		SaveHTTPSCred: func(host, user, secret string) {
+			savedCred = [3]string{host, user, secret}
+		},
+		TestSSHConnection: func(host string) {
+			testedHost = host
+		},
+	}
+
+	tester := ui.NewTester(func() { LiveRoot(state, act, NewSplitState()) }, 1440, 840)
+	panel, ok := tester.AccessByRole(ui.RoleDialog, "Settings")
+	if !ok {
+		t.Fatal("Settings dialog not rendered")
+	}
+
+	// Verify Git Toolchain section renders.
+	for _, want := range []string{"GIT TOOLCHAIN", "git version 2.47.0", "git-lfs/3.6.0", "Bundled Git Not Installed"} {
+		if !tester.HasText(want) {
+			t.Fatalf("missing toolchain text %q", want)
+		}
+	}
+
+	// Verify Global Identity section and Save Identity button.
+	scrollSettings := func(dy float32) {
+		tester.Scroll(ui.Point{X: panel.Bounds.X + panel.Bounds.W - 30, Y: panel.Bounds.Y + panel.Bounds.H/2}, 0, dy)
+	}
+	scrollSettings(220)
+	v6Click(t, tester, "Save Identity")
+	if savedIdentity != ([2]string{"Ada Lovelace", "ada@example.com"}) {
+		t.Fatalf("savedIdentity = %v, want Ada Lovelace / ada@example.com", savedIdentity)
+	}
+
+	// Verify HTTPS Credentials controls and immediate secret clearing on submit.
+	scrollSettings(280)
+	v6Click(t, tester, "Enable OS Keychain")
+	if ensuredHelper != 1 {
+		t.Fatalf("ensuredHelper = %d, want 1", ensuredHelper)
+	}
+	v6Click(t, tester, "Host / URL")
+	tester.Type("github.com")
+	v6Click(t, tester, "HTTPS Username")
+	tester.Type("octocat")
+	v6Click(t, tester, "Token / Password")
+	tester.Type("ghp_secret_value")
+	v6Click(t, tester, "Save to Keychain")
+	if savedCred != ([3]string{"github.com", "octocat", "ghp_secret_value"}) {
+		t.Fatalf("savedCred = %v, want github.com / octocat / ghp_secret_value", savedCred)
+	}
+	// Secret signal must be cleared immediately, so Save to Keychain becomes disabled.
+	if btn, ok := tester.AccessByRole(ui.RoleButton, "Save to Keychain"); !ok || !btn.Disabled {
+		t.Fatalf("Save to Keychain should be disabled after clearing secret, ok=%v disabled=%v", ok, btn.Disabled)
+	}
+
+	// Verify SSH Keys section: copy public key, set default, and test connection.
+	scrollSettings(520)
+	if !tester.HasText("id_ed25519") || !tester.HasText("ssh-ed25519") {
+		t.Fatal("SSH key entry not rendered")
+	}
+	tester.SetClipboard("")
+	v6Click(t, tester, "Copy Public Key id_ed25519")
+	if got := tester.Clipboard(); got != vm.AuthSettings.SSHKeys[0].PublicKey {
+		t.Fatalf("clipboard = %q, want %q", got, vm.AuthSettings.SSHKeys[0].PublicKey)
+	}
+	if len(copiedLabels) != 1 || copiedLabels[0] != "SSH public key" {
+		t.Fatalf("copiedLabels = %v, want [SSH public key]", copiedLabels)
+	}
+	v6Click(t, tester, "Use as Default id_ed25519")
+	if savedTab != SettingsGitAuth || savedGit.SSHKeyPath != "/Users/ada/.ssh/id_ed25519" {
+		t.Fatalf("Use as Default saved tab=%v git=%+v", savedTab, savedGit)
+	}
+	scrollSettings(400)
+	v6Click(t, tester, "Test")
+	if testedHost != "github.com" {
+		t.Fatalf("testedHost = %q, want github.com", testedHost)
+	}
+}
+
+func TestAskPassModalSubmitAndCancel(t *testing.T) {
+	vm := sampleViewModel()
+	vm.AskPassPrompt = &AskPassPrompt{
+		ID:       7,
+		Prompt:   "Password for 'https://github.com':",
+		Kind:     gitexec.AskPassHTTPSSecret,
+		IsSecret: true,
+	}
+	state := ui.NewSignal(&vm)
+	var (
+		submittedID  uint64
+		submittedVal string
+		submitCalls  int
+		cancelledID  uint64
+		cancelCalls  int
+	)
+	act := Actions{
+		SubmitAskPass: func(id uint64, val string) {
+			submitCalls++
+			submittedID, submittedVal = id, val
+			next := *state.Peek()
+			next.AskPassPrompt = nil
+			state.Set(&next)
+		},
+		CancelAskPass: func(id uint64) {
+			cancelCalls++
+			cancelledID = id
+			next := *state.Peek()
+			next.AskPassPrompt = nil
+			state.Set(&next)
+		},
+	}
+
+	tester := ui.NewTester(func() { LiveRoot(state, act, NewSplitState()) }, 1280, 800)
+	if !tester.HasText("Password for 'https://github.com':") {
+		t.Fatal("AskPass prompt text not rendered")
+	}
+	tester.Type("tok_12345")
+	tester.Key(0, ui.KeyEnter)
+	if submitCalls != 1 || submittedID != 7 || submittedVal != "tok_12345" || cancelCalls != 0 {
+		t.Fatalf("submitCalls=%d id=%d val=%q cancelCalls=%d", submitCalls, submittedID, submittedVal, cancelCalls)
+	}
+
+	// Non-secret prompt cancelled via Escape.
+	next := *state.Peek()
+	next.AskPassPrompt = &AskPassPrompt{
+		ID:       8,
+		Prompt:   "Are you sure you want to continue connecting (yes/no)?",
+		Kind:     gitexec.AskPassSSHHostKey,
+		IsSecret: false,
+	}
+	state.Set(&next)
+	tester.Frame()
+	if !tester.HasText("Verify SSH Host Key") {
+		t.Fatal("SSH host key AskPass modal not rendered")
+	}
+	tester.Key(0, ui.KeyEscape)
+	if cancelCalls != 1 || cancelledID != 8 || submitCalls != 1 {
+		t.Fatalf("cancelCalls=%d cancelledID=%d submitCalls=%d", cancelCalls, cancelledID, submitCalls)
+	}
+}

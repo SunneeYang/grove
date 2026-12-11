@@ -47,11 +47,14 @@ func (c *Controller) discoverInstalledAppsLocked() {
 
 func (c *Controller) OpenSettings(tab views.SettingsTab) {
 	c.update(func() bool {
-		if c.vm.OnboardingOpen || tab > views.SettingsShortcuts || c.vm.SettingsOpen && c.vm.SettingsTab == tab {
+		if c.vm.OnboardingOpen || tab > views.SettingsGitAuth || c.vm.SettingsOpen && c.vm.SettingsTab == tab {
 			return false
 		}
 		if !c.vm.SettingsOpen {
 			c.discoverInstalledAppsLocked()
+			c.loadAuthSettingsLocked()
+		} else if tab == views.SettingsGitAuth {
+			c.loadAuthSettingsLocked()
 		}
 		c.vm.SettingsOpen, c.vm.SettingsTab = true, tab
 		return true
@@ -70,10 +73,13 @@ func (c *Controller) CloseSettings() {
 
 func (c *Controller) SetSettingsTab(tab views.SettingsTab) {
 	c.update(func() bool {
-		if tab > views.SettingsShortcuts || c.vm.SettingsTab == tab {
+		if tab > views.SettingsGitAuth || c.vm.SettingsTab == tab {
 			return false
 		}
 		c.vm.SettingsTab = tab
+		if tab == views.SettingsGitAuth {
+			c.loadAuthSettingsLocked()
+		}
 		return true
 	})
 }
@@ -496,6 +502,9 @@ func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, resca
 		if tab != views.SettingsWorkspace {
 			next.Groups.Order = c.vm.Config.Groups.Order
 		}
+		if tab != views.SettingsGitAuth {
+			next.Git = c.vm.Config.Git
+		}
 		if validationErr = next.Validate(); validationErr != nil {
 			return false
 		}
@@ -539,6 +548,9 @@ func (c *Controller) saveSettings() {
 			saved.Shortcuts = maps.Clone(current.Shortcuts)
 			if draft.tab != views.SettingsWorkspace || !slices.Equal(draft.groupOrderBefore, current.Groups.Order) {
 				saved.Groups.Order = current.Groups.Order
+			}
+			if draft.tab != views.SettingsGitAuth {
+				saved.Git = current.Git
 			}
 		}
 		if c.configSaver == nil {
@@ -630,6 +642,7 @@ func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *a
 	}
 	diffChanged := app.DiffConfigChanged(before, cfg)
 	healthChanged := app.HealthConfigChanged(before, cfg)
+	gitChanged := app.GitConfigChanged(before, cfg)
 	if rescan || wsChanged {
 		c.invalidateWorktreeCacheLocked("")
 	}
@@ -639,6 +652,9 @@ func (c *Controller) applySettingsLocked(before, cfg *config.Config, services *a
 	c.publishConfigLocked(cfg)
 	c.vm.SettingsSaved++
 	c.vm.SettingsError = ""
+	if gitChanged {
+		c.loadAuthSettingsLocked()
+	}
 	if rescan || wsChanged || healthChanged {
 		clear(c.healthStatus)
 	}

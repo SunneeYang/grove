@@ -20,6 +20,7 @@ import (
 	"grove/cmd/grove-gui/views"
 	"grove/internal/app"
 	"grove/internal/config"
+	"grove/internal/core/auth"
 	"grove/internal/core/branch"
 	"grove/internal/core/diff"
 	"grove/internal/core/eventbus"
@@ -104,6 +105,10 @@ type Controller struct {
 	branchStateRequest, tagsRequest, prefetchRequest                       request
 	stashFilesRequest, tagDetailRequest                                    request
 	flowRequest, lfsStatusRequest, lfsFilesRequest, lfsLocksRequest        request
+	authRequest                                                            request
+	askPassSem                                                             chan struct{}
+	askPassID                                                              uint64
+	askPassWaiter                                                          *askPassWaiter
 	lfsTargetGeneration                                                    uint64
 	batchStarted, maintenanceStarted                                       time.Time
 	worktreeModalID, healthModalID                                         uint64
@@ -127,8 +132,9 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service,
 	if len(services) > 0 {
 		features = services[0]
 	}
+	var runner *gitexec.Runner
 	if features.flow == nil || features.lfs == nil {
-		runner := gitexec.NewRunner(max(cfg.ScanConcurrency, cfg.FetchConcurrency))
+		runner = gitexec.NewRunnerWithOptions(max(cfg.ScanConcurrency, cfg.FetchConcurrency), app.RunnerOptionsFor(cfg, nil))
 		if features.flow == nil {
 			features.flow = gitflow.NewService(runner, bus)
 		}
@@ -136,9 +142,12 @@ func NewController(cfg *config.Config, bus *eventbus.Bus, ws *workspace.Service,
 			features.lfs = lfs.NewService(runner, bus)
 		}
 	}
+	if runner == nil {
+		runner = gitexec.NewRunnerWithOptions(max(cfg.ScanConcurrency, cfg.FetchConcurrency), app.RunnerOptionsFor(cfg, nil))
+	}
 	svcs := &app.Services{
 		Workspace: ws, External: ws, Worktree: wt, Diff: diffs, History: hist, Health: h, Stash: stashes,
-		Branch: branches, GitFlow: features.flow, LFS: features.lfs,
+		Branch: branches, GitFlow: features.flow, LFS: features.lfs, Auth: auth.NewService(runner),
 		ScanConcurrency: cfg.ScanConcurrency,
 	}
 	return newControllerWithServices(cfg, bus, svcs, cfgPath, onChange, onDirtyCountChange)
@@ -156,6 +165,7 @@ func newControllerWithServices(cfg *config.Config, bus *eventbus.Bus, svcs *app.
 	c := &Controller{
 		cfgPath: cfgPath, configSaver: app.NewConfigSaver(), bus: bus,
 		ctx: ctx, cancel: cancel, onChange: onChange, onDirtyCountChange: onDirtyCountChange,
+		askPassSem:      make(chan struct{}, 1),
 		dirtyChanged:    make(chan struct{}, 1),
 		healthStatus:    make(map[string]model.HealthStatus),
 		silentRefreshes: make(map[string]silentRefreshState),
@@ -202,7 +212,9 @@ func (c *Controller) Close() {
 	c.stopCommitSearchTimerLocked()
 	c.stopPrefetchLocked()
 	c.tagsRequest.stop()
+	c.authRequest.stop()
 	c.dismissToastLocked()
+	c.closeAskPassLocked()
 	c.cancel()
 	c.mu.Unlock()
 	c.watcher.Close()
@@ -571,6 +583,10 @@ func (c *Controller) Snapshot() views.ViewModel {
 	vm.SelectedChangeFiles = slices.Clone(vm.SelectedChangeFiles)
 	vm.SelectedChangeFolders = slices.Clone(vm.SelectedChangeFolders)
 	vm.DiscardConfirmPaths = slices.Clone(vm.DiscardConfirmPaths)
+	vm.AskPassPrompt = copyPointer(vm.AskPassPrompt)
+	vm.AuthSettings.SSHKeys = slices.Clone(vm.AuthSettings.SSHKeys)
+	vm.AuthSettings.CredCheck = copyPointer(vm.AuthSettings.CredCheck)
+	vm.AuthSettings.SSHTestResult = copyPointer(vm.AuthSettings.SSHTestResult)
 	vm.CompareFiles = slices.Clone(vm.CompareFiles)
 	vm.Commits = slices.Clone(vm.Commits)
 	for i := range vm.Commits {
@@ -884,6 +900,17 @@ func (c *Controller) Actions() views.Actions {
 
 		DismissToast:    func() { c.change(c.dismissToastLocked) },
 		CancelOperation: c.cancelOperation,
+
+		SubmitAskPass:       c.SubmitAskPass,
+		CancelAskPass:       c.CancelAskPass,
+		RefreshAuthSettings: c.refreshAuthSettings,
+		SetGlobalIdentity:   c.setGlobalIdentity,
+		EnsureCredHelper:    c.ensureCredHelper,
+		CheckHTTPSCred:      c.checkHTTPSCred,
+		SaveHTTPSCred:       c.saveHTTPSCred,
+		DeleteHTTPSCred:     c.deleteHTTPSCred,
+		GenerateSSHKey:      c.generateSSHKey,
+		TestSSHConnection:   c.testSSHConnection,
 	}
 }
 

@@ -250,6 +250,16 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 					discardConfirmModal(read, palette, act)
 				}
 			})
+			ui.DynamicOn(func() uint64 {
+				if p := read().AskPassPrompt; p != nil {
+					return p.ID
+				}
+				return 0
+			}, func(id uint64) {
+				if id != 0 {
+					askPassModal(read, palette, act)
+				}
+			})
 			notificationOverlays(read, palette, act)
 		})
 }

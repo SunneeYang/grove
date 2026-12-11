@@ -83,6 +83,7 @@ var (
 	vecTag          = lineIcon(12, 12, "M2 2 H6.2 L10.6 6.4 L6.4 10.6 L2 6.2 Z M4.5 4.5 V4.6")
 	vecTrash        = lineIcon(12, 12, "M2 3.4 H10 M4.4 3.4 V2.2 H7.6 V3.4 M3.2 3.4 L3.7 10.2 H8.3 L8.8 3.4 M5.1 5.5 V8.4 M6.9 5.5 V8.4")
 	vecReset        = lineIcon(12, 12, "M2.6 5.2 A4.2 4.2 0 1 1 3.2 8.7 M2.2 2.4 V5.4 H5.2")
+	vecKey          = lineIcon(12, 12, "M6.2 6 A2.2 2.2 0 1 1 1.8 6 A2.2 2.2 0 1 1 6.2 6 M6.2 6 H10.8 V7.8 M8.8 6 V7.4")
 
 	vecIgnoreWhitespace = lineIcon(13, 13, "M2.2 7.5 V9.6 H10.8 V7.5")
 	vecInvisibles       = lineIcon(13, 13, "M10.2 2.5 H6.2 C4.2 2.5 3.6 3.7 3.6 5 C3.6 6.3 4.2 7.5 6.2 7.5 H7.2 M7.2 2.5 V10.8 M9.6 2.5 V10.8")

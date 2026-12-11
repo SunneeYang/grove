@@ -24,9 +24,13 @@ import (
 	"grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/eventbus"
+	"grove/internal/core/gitexec"
 )
 
 func main() {
+	if handled, code := gitexec.RunAskPassHelper(os.Args[1:], os.Getenv, os.Stdout); handled {
+		os.Exit(code)
+	}
 	cfgPath := flag.String("config", "", "path to the Grove configuration file")
 	flag.Parse()
 	if err := runApp(*cfgPath); err != nil {
@@ -77,6 +81,12 @@ func runApp(cfgPath string) error {
 	}
 	controller := newControllerWithServices(cfg, bus, app.NewServices(cfg, bus), cfgPath, notify, nil)
 	defer controller.Close()
+	if askPass, apErr := gitexec.NewAskPassServer(controller.HandleAskPass); apErr != nil {
+		log.Printf("Grove askpass server: %v", apErr)
+	} else {
+		defer askPass.Close()
+		controller.SetAskPass(askPass)
+	}
 	// MyGo can exit after OnQuit. Only wait for config writes on its UI thread.
 	removeQuit := mygo.App.OnQuit(func() {
 		controller.mu.Lock()
