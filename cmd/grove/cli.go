@@ -17,15 +17,14 @@ import (
 	"grove/internal/config"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/model"
-	remoteclient "grove/internal/remote/client"
-	"grove/internal/remote/rpc"
+	remoteruntime "grove/internal/remote/runtime"
 	remotessh "grove/internal/remote/ssh"
 )
 
 // cliSSHBootstrapperFactory allows tests to inject a mock SSH runner/bootstrapper for CLI --host tests.
 var cliSSHBootstrapperFactory func(config.HostConfig) *remotessh.Bootstrapper
 
-func dialHostForCLI(ctx context.Context, cfg *config.Config, hostID string, bus *eventbus.Bus) (*groveapp.Services, error) {
+func dialHostForCLI(ctx context.Context, cfg *config.Config, hostID string, bus *eventbus.Bus) (*groveapp.Services, func(), error) {
 	var target *config.HostConfig
 	for i := range cfg.Hosts {
 		if cfg.Hosts[i].ID == hostID {
@@ -33,48 +32,39 @@ func dialHostForCLI(ctx context.Context, cfg *config.Config, hostID string, bus 
 			break
 		}
 	}
-	if target != nil && strings.EqualFold(strings.TrimSpace(target.Kind), config.HostKindSSH) {
-		return dialSSHHostCLI(ctx, *target, bus)
+	if target == nil {
+		return nil, nil, fmt.Errorf("remote host %q not found in config", hostID)
 	}
-	return dialRemoteHostCLI(ctx, cfg, hostID, bus)
-}
-
-func dialSSHHostCLI(ctx context.Context, target config.HostConfig, bus *eventbus.Bus) (*groveapp.Services, error) {
-	var boot *remotessh.Bootstrapper
+	var bootFactory func() *remotessh.Bootstrapper
 	if cliSSHBootstrapperFactory != nil {
-		boot = cliSSHBootstrapperFactory(target)
-	} else {
-		boot = &remotessh.Bootstrapper{
-			ClientVersion:  groveSidecarVersion,
-			ClientProtocol: rpc.ProtocolVersion,
-			Prompter:       nil, // Non-interactive CLI must never silently upload or start remote services.
+		hc := *target
+		bootFactory = func() *remotessh.Bootstrapper {
+			return cliSSHBootstrapperFactory(hc)
 		}
 	}
-	// Guarantee fail-closed non-interactive behavior even if a factory forgot to clear Prompter.
-	boot.Prompter = nil
-
-	res, err := boot.Connect(ctx, target)
-	if err != nil {
-		if errors.Is(err, remotessh.ErrConsentRequired) {
-			return nil, fmt.Errorf("ssh host %q requires interactive confirmation before uploading or starting grove remote-serve; approve in Grove TUI/GUI or set allow_auto_start = true once a compatible remote binary is installed: %w", target.ID, err)
-		}
-		return nil, fmt.Errorf("connect to ssh host %q (%s): %w", target.ID, target.SSHTarget, err)
-	}
-	rpcConn := rpc.NewConn(res.Pipe)
-	_, svc, err := remoteclient.NewServices(rpcConn, remoteclient.ClientOptions{
-		HostID:        target.ID,
-		HostName:      defaultText(target.Name, target.ID),
-		HostKind:      groveapp.HostKindSSH,
-		Address:       target.SSHTarget,
-		Roots:         target.Roots,
-		ClientVersion: groveSidecarVersion,
-		Bus:           bus,
+	mgr := remoteruntime.NewManager(remoteruntime.Options{
+		Config:              cfg,
+		LocalBus:            bus,
+		ClientVersion:       groveSidecarVersion,
+		AuthStoreDir:        peerAuthDirOverride,
+		BootstrapperFactory: bootFactory,
+		// Callbacks.SSHConsent is nil so CLI fails closed on unapproved SSH upload/start.
 	})
+	svc, _, closeSession, err := mgr.ConnectOneShot(ctx, *target)
 	if err != nil {
-		_ = rpcConn.Close()
-		return nil, fmt.Errorf("handshake with ssh host %q: %w", target.ID, err)
+		mgr.Close()
+		if errors.Is(err, remotessh.ErrConsentRequired) {
+			return nil, nil, fmt.Errorf("ssh host %q requires interactive confirmation before uploading or starting grove remote-serve; approve in Grove TUI/GUI or set allow_auto_start = true once a compatible remote binary is installed: %w", target.ID, err)
+		}
+		return nil, nil, err
 	}
-	return svc, nil
+	cleanup := func() {
+		if closeSession != nil {
+			closeSession()
+		}
+		mgr.Close()
+	}
+	return svc, cleanup, nil
 }
 
 const usage = `Grove manages Git repositories and worktrees.

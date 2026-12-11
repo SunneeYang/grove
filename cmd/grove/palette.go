@@ -174,8 +174,8 @@ func (m *app) hasAnyRepos() bool {
 	if len(m.repos) > 0 {
 		return true
 	}
-	for _, repos := range m.remoteRepos {
-		if len(repos) > 0 {
+	for _, snap := range m.allHostSnapshots() {
+		if !snap.IsLocal && len(snap.Repos) > 0 {
 			return true
 		}
 	}
@@ -229,12 +229,12 @@ func (m *app) paletteTargets() []paletteAction {
 	if !m.hasRemoteHosts() {
 		addHostRepos(groveapp.LocalHostID, "", false, m.repos)
 	} else {
-		for _, sess := range m.hosts.List() {
-			if sess.Status != groveapp.HostOnline {
+		for _, snap := range m.allHostSnapshots() {
+			if snap.Status != groveapp.HostOnline {
 				continue
 			}
-			hid := sess.Meta.ID
-			addHostRepos(hid, defaultText(sess.Meta.Name, hid), hid != groveapp.LocalHostID, m.hostReposSlice(hid))
+			hid := snap.Meta.ID
+			addHostRepos(hid, defaultText(snap.Meta.Name, hid), !snap.IsLocal, m.hostReposSlice(hid))
 		}
 	}
 	for _, b := range m.data.branches {

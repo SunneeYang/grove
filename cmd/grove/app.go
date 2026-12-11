@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -22,10 +23,9 @@ import (
 	"grove/internal/core/eventbus"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
-	remoteclient "grove/internal/remote/client"
 	"grove/internal/remote/netscan"
+	remoteruntime "grove/internal/remote/runtime"
 	remoteserver "grove/internal/remote/server"
-	remotessh "grove/internal/remote/ssh"
 )
 
 type paneFocus int
@@ -154,22 +154,22 @@ type app struct {
 	lastClick    clickState
 	viewports    [viewportCount]listViewport
 
-	hosts                  *groveapp.HostManager
-	hostFolded             map[string]bool
-	hostCancels            map[string]context.CancelFunc
-	hostSessions           map[string]*remoteclient.Session
-	hostBuses              map[string]*eventbus.Bus
-	hostRetryInfo          map[string]string
-	remoteRepos            map[string][]model.RepoSummary
-	sendMsg                func(tea.Msg)
-	peerHost               *remoteserver.PeerHost
-	peerClientsOverride    int
-	remoteSettings         *remoteSettingsState
-	netscanFunc            func() ([]netscan.LocalInterface, error)
-	sshBootstrapperFactory func(config.HostConfig, remotessh.ConsentPrompter) *remotessh.Bootstrapper
-	sshConsentDone         chan struct{}
-	sshConsentOnce         sync.Once
-	sshConsentQueue        []sshConsentPromptMsg
+	remoteMgr           *remoteruntime.Manager
+	hostSnapshots       []remoteruntime.HostSnapshot
+	hostEventSeq        atomic.Uint64
+	appliedHostSeq      uint64
+	hostFolded          map[string]bool
+	localOps            map[string]model.RepoOperationKind
+	sendMsg             atomic.Pointer[func(tea.Msg)]
+	peerStatus          remoteserver.PeerHostStatus
+	peerEventSeq        atomic.Uint64
+	appliedPeerSeq      uint64
+	peerClientsOverride int
+	remoteSettings      *remoteSettingsState
+	netscanFunc         func() ([]netscan.LocalInterface, error)
+	sshConsentDone      chan struct{}
+	sshConsentOnce      sync.Once
+	sshConsentQueue     []sshConsentPromptMsg
 }
 
 type request struct {
@@ -307,8 +307,12 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.openAskPass(msg)
 	case sshConsentPromptMsg:
 		m.openSSHConsent(msg)
-	case remoteHostStateMsg:
-		cmd = m.applyRemoteHostState(msg)
+	case remoteHostsChangedMsg:
+		cmd = m.applyHostsSnapshot(msg)
+	case peerServerStatusMsg:
+		m.applyPeerServerStatus(msg)
+	case persistAutoStartMsg:
+		m.persistAutoStart(msg.hostID)
 	case remoteScanMsg:
 		cmd = m.applyRemoteScan(msg)
 	case remoteNetscanMsg:
@@ -369,6 +373,9 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				storeRepoSnapshot(&m.repoCache, targetKey, repoKey, m.data)
 			} else if msg.checkoutErr {
 				m.repoCache.InvalidateRepo(targetKey)
+			}
+			if hid == groveapp.LocalHostID && msg.repoPath != "" {
+				m.syncLocalOperation(msg.repoPath, msg.data.op)
 			}
 			m.setNotice("", errors.Join(msg.data.err, msg.data.changeErr))
 			if enteredConflict {
@@ -510,6 +517,9 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setNotice("", msg.err)
 			if msg.report.Status != "" {
 				m.health[repoStateKey(msg.origin.hostID, msg.origin.repoPath)] = msg.report.Status
+				if hostIDOrLocal(msg.origin.hostID) == groveapp.LocalHostID {
+					m.syncLocalHealth()
+				}
 			}
 		}
 	case checkoutMsg:
@@ -624,11 +634,9 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 		m.repoCache.Clear()
 		m.stopLoads()
 		cmds := []tea.Cmd{m.refreshHost(groveapp.LocalHostID)}
-		if m.hosts != nil {
-			for _, s := range m.hosts.List() {
-				if s.Meta.ID != groveapp.LocalHostID && s.Status == groveapp.HostOnline {
-					cmds = append(cmds, m.refreshHost(s.Meta.ID))
-				}
+		for _, snap := range m.allHostSnapshots() {
+			if !snap.IsLocal && snap.Status == groveapp.HostOnline {
+				cmds = append(cmds, m.refreshHost(snap.Meta.ID))
 			}
 		}
 		return tea.Batch(cmds...)
@@ -1212,6 +1220,9 @@ func (m *app) mergeBatchReposForHost(hostID string, refreshed []model.RepoSummar
 		}
 		delete(m.health, repoStateKey(hid, repo.Path))
 	}
+	if hid == groveapp.LocalHostID {
+		m.syncLocalHealth()
+	}
 	m.setHostRepos(hid, repos)
 	m.rebuildRows()
 	m.syncActive()
@@ -1236,6 +1247,9 @@ func (m *app) replaceRepoForHost(hostID string, repo model.RepoSummary, allowNew
 	}
 	m.setHostRepos(hid, repos)
 	delete(m.health, repoStateKey(hid, repo.Path))
+	if hid == groveapp.LocalHostID {
+		m.syncLocalHealth()
+	}
 	m.rebuildRows()
 	m.syncActive()
 	return true
@@ -1336,11 +1350,9 @@ func (m *app) groupOptions() []string {
 		}
 	}
 	collect(m.repos)
-	if m.hosts != nil {
-		for _, id := range m.hosts.IDs() {
-			if id != groveapp.LocalHostID {
-				collect(m.remoteRepos[id])
-			}
+	for _, snap := range m.allHostSnapshots() {
+		if !snap.IsLocal {
+			collect(snap.Repos)
 		}
 	}
 	return groups
@@ -1372,20 +1384,20 @@ func (m *app) rebuildRows() {
 		}
 	} else {
 		filtered := m.group != "" || m.dirtyOnly || m.multiOnly || m.queries[0] != ""
-		for _, sess := range m.hosts.List() {
-			hid := sess.Meta.ID
+		for _, snap := range m.allHostSnapshots() {
+			hid := snap.Meta.ID
 			repos := m.hostReposSlice(hid)
 			var matched []int
 			onlyOther := true
 			for i := range repos {
-				if m.matchesFiltersForHost(sess.Meta, repos[i]) {
+				if m.matchesFiltersForHost(snap.Meta, repos[i]) {
 					matched = append(matched, i)
 					if repos[i].Group != "" && repos[i].Group != "other" {
 						onlyOther = false
 					}
 				}
 			}
-			hostNameMatch := m.queries[0] != "" && (groveapp.FuzzyMatch(sess.Meta.Name, m.queries[0]) || groveapp.FuzzyMatch(hid, m.queries[0]))
+			hostNameMatch := m.queries[0] != "" && (groveapp.FuzzyMatch(snap.Meta.Name, m.queries[0]) || groveapp.FuzzyMatch(hid, m.queries[0]))
 			if filtered && len(matched) == 0 && !hostNameMatch {
 				continue
 			}
@@ -1393,8 +1405,8 @@ func (m *app) rebuildRows() {
 			if m.hostFolded[hid] {
 				continue
 			}
-			if sess.Status != groveapp.HostOnline {
-				if statusText := m.hostStatusText(sess); statusText != "" {
+			if snap.Status != groveapp.HostOnline {
+				if statusText := m.hostStatusText(snap); statusText != "" {
 					rows = append(rows, repoRow{hostID: hid, hostInfo: statusText})
 				}
 			}
@@ -1537,8 +1549,13 @@ func (m *app) workspaceKey(k string) tea.Cmd {
 		}
 		m.rebuildRows()
 	case "f":
-		if m.busy == "" && m.active.target() != "" {
-			return m.batch([]string{m.active.repoPath()}, false)
+		if m.busy == "" {
+			if row.isHost() {
+				return m.fetchHost(hid)
+			}
+			if m.active.target() != "" {
+				return m.batch([]string{m.active.repoPath()}, false)
+			}
 		}
 	case "d":
 		m.dirtyOnly = !m.dirtyOnly

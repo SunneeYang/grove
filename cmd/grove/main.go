@@ -59,10 +59,12 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		bus := eventbus.New()
 		var svc *groveapp.Services
 		if options.host != "" && options.host != groveapp.LocalHostID {
-			svc, err = dialHostForCLI(ctx, cfg, options.host, bus)
+			var cleanup func()
+			svc, cleanup, err = dialHostForCLI(ctx, cfg, options.host, bus)
 			if err != nil {
 				return err
 			}
+			defer cleanup()
 		} else {
 			svc = groveapp.NewServices(cfg, bus)
 		}
@@ -85,7 +87,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	defer cancel()
 	m.output, m.configPath, m.systemDark = stdout, path, systemDark
 	prog := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithOutput(stdout), tea.WithMouseCellMotion())
-	m.sendMsg = prog.Send
+	m.setSendMsg(prog.Send)
 	if askPass, err := gitexec.NewAskPassServer(m.newAskPassHandler(ctx, prog.Send)); err == nil && askPass != nil {
 		m.svc.SetAskPass(askPass)
 		defer askPass.Close()

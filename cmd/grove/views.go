@@ -496,8 +496,8 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 				}
 			}
 		} else {
-			for _, sess := range m.hosts.List() {
-				t, d := m.hostRepoCounts(sess.Meta.ID)
+			for _, snap := range m.allHostSnapshots() {
+				t, d := m.hostRepoCounts(snap.Meta.ID)
 				repos += t
 				dirty += d
 			}
