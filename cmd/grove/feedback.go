@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	groveapp "grove/internal/app"
+	"grove/internal/app/remotepath"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
 )
@@ -59,6 +59,7 @@ func (m *app) setNotice(text string, err error) {
 func (m *app) finishBatch(msg fetchDoneMsg) {
 	r := msg.result
 	m.lastBatch = nil
+	m.lastBatchHost = hostIDOrLocal(msg.hostID)
 	if m.lastErr != nil && m.lastErr.batch {
 		m.lastErr = nil
 	}
@@ -115,19 +116,22 @@ func (m *app) feedbackKey(d *dialog, k string) tea.Cmd {
 			return nil
 		}
 		path := m.lastBatch[d.index].RepoPath
-		i := slices.IndexFunc(m.repos, func(repo model.RepoSummary) bool { return repo.Path == path })
+		hid := hostIDOrLocal(m.lastBatchHost)
+		repos := m.hostReposSlice(hid)
+		i := slices.IndexFunc(repos, func(repo model.RepoSummary) bool { return repo.Path == path })
 		if i < 0 {
 			return nil
 		}
 		m.dialog = nil
 		m.group, m.queries[0], m.dirtyOnly, m.multiOnly = "", "", false, false
-		repo := &m.repos[i]
-		m.folded[repo.Group] = false
+		repo := &repos[i]
+		m.hostFolded[hid] = false
+		m.folded[groupFoldKey(hid, repo.Group)] = false
 		m.rebuildRows()
-		if j := slices.IndexFunc(m.rows, func(r repoRow) bool { return r.tree == nil && r.repoPath() == path }); j >= 0 {
+		if j := slices.IndexFunc(m.rows, func(r repoRow) bool { return r.tree == nil && r.effectiveHostID() == hid && r.repoPath() == path }); j >= 0 {
 			m.selected = j
 		}
-		return m.activate(repoRow{repo: repo, group: repo.Group}, true)
+		return m.activate(repoRow{hostID: hid, repo: repo, group: repo.Group}, true)
 	default:
 		d.index, _ = listMove(k, d.index, len(m.lastBatch), 8)
 	}
@@ -162,7 +166,7 @@ func (m *app) feedbackContent(d *dialog, w int) (string, string, []string, int, 
 		if item.Skipped {
 			glyph = s.HealthWarn.Render("○")
 		}
-		name := defaultText(item.RepoName, filepath.Base(item.RepoPath))
+		name := defaultText(item.RepoName, remotepath.Base(item.RepoPath))
 		return glyph + " " + terminalText(name) + " · " + terminalText(defaultText(item.Error, item.Output))
 	})
 	if d.index < len(m.lastBatch) {
@@ -205,13 +209,17 @@ func (m *app) statusSlot() string {
 	}
 }
 
-type watcherRepoMsg struct{ path string }
+type watcherRepoMsg struct {
+	hostID string
+	path   string
+}
 
 type watcherRefreshMsg struct {
-	path  string
-	loads int
-	repo  model.RepoSummary
-	err   error
+	hostID string
+	path   string
+	loads  int
+	repo   model.RepoSummary
+	err    error
 }
 
 func (m *app) setWatcher(w groveapp.RepoSetter) {
@@ -244,20 +252,31 @@ func (m *app) invalidateWatchLoads() {
 }
 
 func (m *app) refreshWatchedRepo(path string) tea.Cmd {
-	if m.watchCoord != nil && m.watchCoord.IsSuppressed(path) {
+	return m.refreshWatchedRepoHost(groveapp.LocalHostID, path)
+}
+
+func (m *app) refreshWatchedRepoHost(hostID, path string) tea.Cmd {
+	hid := hostIDOrLocal(hostID)
+	if hid == groveapp.LocalHostID && m.watchCoord != nil && m.watchCoord.IsSuppressed(path) {
 		return nil
 	}
-	if m.busy != "" || m.watchLoads[path] ||
-		!slices.ContainsFunc(m.repos, func(repo model.RepoSummary) bool { return repo.Path == path }) {
+	loadKey := repoStateKey(hid, path)
+	repos := m.hostReposSlice(hid)
+	if m.busy != "" || m.watchLoads[loadKey] ||
+		!slices.ContainsFunc(repos, func(repo model.RepoSummary) bool { return repo.Path == path }) {
+		return nil
+	}
+	svc := m.servicesForHost(hid)
+	if svc == nil || svc.Workspace == nil {
 		return nil
 	}
 	if m.watchCtx == nil {
 		m.watchCtx, m.watchCancel = context.WithCancel(m.ctx)
 	}
-	m.watchLoads[path] = true
-	ctx, ws, id := m.watchCtx, m.svc.Workspace, m.watchLoadsID
+	m.watchLoads[loadKey] = true
+	ctx, ws, id := m.watchCtx, svc.Workspace, m.watchLoadsID
 	return func() tea.Msg {
 		repo, err := ws.RefreshRepo(gitexec.WithBackground(ctx), path)
-		return watcherRefreshMsg{path, id, repo, err}
+		return watcherRefreshMsg{hostID: hid, path: path, loads: id, repo: repo, err: err}
 	}
 }

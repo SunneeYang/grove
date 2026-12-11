@@ -10,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	groveapp "grove/internal/app"
+	"grove/internal/app/remotepath"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
 )
@@ -17,6 +18,7 @@ import (
 type paletteAction struct {
 	category, label, key, scope    string
 	detail, target, subtarget, kw string
+	hostID                        string
 }
 
 func pal(category, label, key, scope string) paletteAction {
@@ -40,7 +42,11 @@ func (m *app) paletteActions() []paletteAction {
 			pal("Tools", "Health maintenance", "H", ""),
 			pal("Tools", "Manage Git LFS", "L", ""),
 			pal("Tools", "Git Flow", "G", ""),
-			pal("Tools", "Open lazygit", "E", ""),
+		)
+		if !m.isRemoteHost(m.activeHostID()) {
+			actions = append(actions, pal("Tools", "Open lazygit", "E", ""))
+		}
+		actions = append(actions,
 			pal("Tools", "Open MR / PR in browser", "O", ""),
 			pal("View", "Toggle Local Changes / All Commits", "\\", ""),
 			pal("View", "Show Local Changes", "", "changes"),
@@ -128,7 +134,7 @@ func (m *app) paletteActions() []paletteAction {
 			)
 		}
 	}
-	if len(m.repos) > 0 {
+	if m.hasAnyRepos() {
 		actions = append(actions,
 			pal("Repo", "Batch fetch / fast-forward pull", "B", "workspace"),
 			pal("Tools", "Worktree manager", "w", "worktrees"),
@@ -164,34 +170,71 @@ func (m *app) paletteActions() []paletteAction {
 	return append(actions, m.paletteTargets()...)
 }
 
+func (m *app) hasAnyRepos() bool {
+	if len(m.repos) > 0 {
+		return true
+	}
+	for _, repos := range m.remoteRepos {
+		if len(repos) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *app) paletteTargets() []paletteAction {
 	var out []paletteAction
-	for _, repo := range m.repos {
-		if repo.Path == "" {
-			continue
-		}
-		branch := defaultText(repo.Branch, "–")
-		if repo.Detached {
-			branch = "@" + shortSHA(repo.HeadSHA)
-		}
-		detail := branch
-		if repo.Group != "" {
-			detail = repo.Group + " · " + branch
-		}
-		out = append(out, paletteAction{
-			category: "Repo", label: repo.Name, detail: detail, scope: "select-repo", target: repo.Path,
-			kw: "repo repository switch " + repo.Group + " " + branch,
-		})
-		for _, wt := range repo.Worktrees {
-			if wt.IsMain || wt.IsPrunable || wt.Path == "" {
+	addHostRepos := func(hostID, hostName string, isRemote bool, repos []model.RepoSummary) {
+		for _, repo := range repos {
+			if repo.Path == "" {
 				continue
 			}
-			wtBranch := defaultText(wt.Branch, "@"+shortSHA(wt.HeadSHA))
+			branch := defaultText(repo.Branch, "–")
+			if repo.Detached {
+				branch = "@" + shortSHA(repo.HeadSHA)
+			}
+			detail := branch
+			if repo.Group != "" {
+				detail = repo.Group + " · " + branch
+			}
+			kw := "repo repository switch " + repo.Group + " " + branch
+			if isRemote {
+				detail += " [" + hostName + "]"
+				kw += " " + hostName + " " + hostID
+			}
 			out = append(out, paletteAction{
-				category: "WT", label: repo.Name + " / " + wtBranch, detail: filepath.Base(wt.Path),
-				scope: "select-worktree", target: repo.Path, subtarget: wt.Path,
-				kw: "worktree wt " + repo.Name + " " + wtBranch + " " + filepath.Base(wt.Path),
+				category: "Repo", label: repo.Name, detail: detail, scope: "select-repo", target: repo.Path,
+				hostID: hostID, kw: kw,
 			})
+			for _, wt := range repo.Worktrees {
+				if wt.IsMain || wt.IsPrunable || wt.Path == "" {
+					continue
+				}
+				wtBranch := defaultText(wt.Branch, "@"+shortSHA(wt.HeadSHA))
+				wtBase := remotepath.Base(wt.Path)
+				wtDetail := wtBase
+				wtKW := "worktree wt " + repo.Name + " " + wtBranch + " " + wtBase
+				if isRemote {
+					wtDetail += " [" + hostName + "]"
+					wtKW += " " + hostName + " " + hostID
+				}
+				out = append(out, paletteAction{
+					category: "WT", label: repo.Name + " / " + wtBranch, detail: wtDetail,
+					scope: "select-worktree", target: repo.Path, subtarget: wt.Path,
+					hostID: hostID, kw: wtKW,
+				})
+			}
+		}
+	}
+	if !m.hasRemoteHosts() {
+		addHostRepos(groveapp.LocalHostID, "", false, m.repos)
+	} else {
+		for _, sess := range m.hosts.List() {
+			if sess.Status != groveapp.HostOnline {
+				continue
+			}
+			hid := sess.Meta.ID
+			addHostRepos(hid, defaultText(sess.Meta.Name, hid), hid != groveapp.LocalHostID, m.hostReposSlice(hid))
 		}
 	}
 	for _, b := range m.data.branches {
@@ -303,7 +346,7 @@ func filterActions(actions []paletteAction, query string) []paletteAction {
 			prefix = append(prefix, action)
 		case strings.Contains(haystack, query):
 			exact = append(exact, action)
-		case groveapp.FuzzyMatch(catLabel, query):
+		case groveapp.FuzzyMatch(catLabel, query) || (action.hostID != "" && action.hostID != groveapp.LocalHostID && groveapp.FuzzyMatch(haystack, query)):
 			fuzzy = append(fuzzy, action)
 		}
 	}
@@ -396,27 +439,33 @@ func (m *app) runPaletteAction(action paletteAction) tea.Cmd {
 	case "batch-report":
 		m.dialog = &dialog{kind: "batch-report"}
 	case "select-repo":
-		if i := slices.IndexFunc(m.repos, func(r model.RepoSummary) bool { return r.Path == action.target }); i >= 0 {
-			repo := &m.repos[i]
+		hid := hostIDOrLocal(action.hostID)
+		repos := m.hostReposSlice(hid)
+		if i := slices.IndexFunc(repos, func(r model.RepoSummary) bool { return r.Path == action.target }); i >= 0 {
+			repo := &repos[i]
 			m.group, m.queries[0], m.dirtyOnly, m.multiOnly = "", "", false, false
-			m.folded[repo.Group] = false
+			m.hostFolded[hid] = false
+			m.folded[groupFoldKey(hid, repo.Group)] = false
 			m.rebuildRows()
-			if j := slices.IndexFunc(m.rows, func(r repoRow) bool { return r.tree == nil && r.repoPath() == repo.Path }); j >= 0 {
+			if j := slices.IndexFunc(m.rows, func(r repoRow) bool { return r.tree == nil && r.effectiveHostID() == hid && r.repoPath() == repo.Path }); j >= 0 {
 				m.selected = j
 			}
-			return m.activate(repoRow{group: repo.Group, repo: repo}, true)
+			return m.activate(repoRow{hostID: hid, group: repo.Group, repo: repo}, true)
 		}
 	case "select-worktree":
-		if i := slices.IndexFunc(m.repos, func(r model.RepoSummary) bool { return r.Path == action.target }); i >= 0 {
-			repo := &m.repos[i]
+		hid := hostIDOrLocal(action.hostID)
+		repos := m.hostReposSlice(hid)
+		if i := slices.IndexFunc(repos, func(r model.RepoSummary) bool { return r.Path == action.target }); i >= 0 {
+			repo := &repos[i]
 			if wtIdx := slices.IndexFunc(repo.Worktrees, func(wt model.WorktreeInfo) bool { return wt.Path == action.subtarget && !wt.IsPrunable }); wtIdx >= 0 {
 				m.group, m.queries[0], m.dirtyOnly, m.multiOnly = "", "", false, false
-				m.folded[repo.Group], m.expanded[repo.Path] = false, true
+				m.hostFolded[hid] = false
+				m.folded[groupFoldKey(hid, repo.Group)], m.expanded[repoStateKey(hid, repo.Path)] = false, true
 				m.rebuildRows()
-				if j := slices.IndexFunc(m.rows, func(r repoRow) bool { return r.tree != nil && r.tree.Path == action.subtarget }); j >= 0 {
+				if j := slices.IndexFunc(m.rows, func(r repoRow) bool { return r.tree != nil && r.effectiveHostID() == hid && r.tree.Path == action.subtarget }); j >= 0 {
 					m.selected = j
 				}
-				return m.activate(repoRow{group: repo.Group, repo: repo, tree: &repo.Worktrees[wtIdx]}, true)
+				return m.activate(repoRow{hostID: hid, group: repo.Group, repo: repo, tree: &repo.Worktrees[wtIdx]}, true)
 			}
 		}
 	case "jump-branch":
@@ -472,9 +521,13 @@ func (m *app) paletteContent(d *dialog, w int) (string, string, []string, int, s
 type openInItem struct {
 	label, hint string
 	tool        workspace.ExternalTool
+	action      string
 }
 
 func (m *app) openInLabel() string {
+	if m.isRemoteHost(m.activeHostID()) {
+		return "Remote Actions"
+	}
 	if m.cfg != nil {
 		return terminalText(defaultText(strings.TrimSpace(m.cfg.External.GitGUI), "Open In"))
 	}
@@ -482,6 +535,9 @@ func (m *app) openInLabel() string {
 }
 
 func (m *app) openInFile() string {
+	if m.isRemoteHost(m.activeHostID()) {
+		return ""
+	}
 	s := &m.stage
 	file, ok := s.file()
 	if m.focus == paneStage && s.focus == stageDiff && ok && filepath.IsLocal(file.Path) &&
@@ -492,25 +548,40 @@ func (m *app) openInFile() string {
 }
 
 func (m *app) openInItems() []openInItem {
+	if m.isRemoteHost(m.activeHostID()) {
+		items := []openInItem{{label: "Copy Remote Path", hint: m.hostDisplayName(m.activeHostID()), action: "copy-remote"}}
+		if m.hostMeta(m.activeHostID()).Kind == groveapp.HostKindSSH {
+			items = append(items, openInItem{label: "Open SSH Terminal", hint: "SSH", action: "ssh-term"})
+		}
+		items = append(items,
+			openInItem{label: "Open MR / PR in Browser", action: "mr"},
+			openInItem{label: "Remote Settings…", action: "remote-settings"},
+		)
+		return items
+	}
 	cfg := m.cfg.External
-	items := []openInItem{{defaultText(cfg.Editor, "Default Editor"), "Default Editor", workspace.ToolEditor}}
+	items := []openInItem{{label: defaultText(cfg.Editor, "Default Editor"), hint: "Default Editor", tool: workspace.ToolEditor}}
 	for _, name := range cfg.ExtraEditors {
 		if name = strings.TrimSpace(name); name != "" {
-			items = append(items, openInItem{name, "Editor", ""})
+			items = append(items, openInItem{label: name, hint: "Editor"})
 		}
 	}
 	if m.openInFile() != "" {
-		items = append(items, openInItem{"Open File in Default App", "File", workspace.ToolFinder})
+		items = append(items, openInItem{label: "Open File in Default App", hint: "File", tool: workspace.ToolFinder})
 	}
-	items = append(items, openInItem{"lazygit", "Git TUI", ""})
+	items = append(items, openInItem{label: "lazygit", hint: "Git TUI"})
 	if cfg.GitGUI != "" {
-		items = append(items, openInItem{cfg.GitGUI, "Git GUI", workspace.ToolGitGUI})
+		items = append(items, openInItem{label: cfg.GitGUI, hint: "Git GUI", tool: workspace.ToolGitGUI})
 	}
 	if cfg.Terminal != "" {
-		items = append(items, openInItem{cfg.Terminal, "Terminal", workspace.ToolTerminal})
+		items = append(items, openInItem{label: cfg.Terminal, hint: "Terminal", tool: workspace.ToolTerminal})
 	}
-	return append(items, openInItem{workspace.FileManagerName(), "", workspace.ToolFinder}, openInItem{"Copy Path", "", ""},
-		openInItem{"Open MR / PR in Browser", "", ""}, openInItem{"Configure Apps…", "", ""})
+	return append(items,
+		openInItem{label: workspace.FileManagerName(), tool: workspace.ToolFinder},
+		openInItem{label: "Copy Path", action: "copy"},
+		openInItem{label: "Open MR / PR in Browser", action: "mr"},
+		openInItem{label: "Configure Apps…", action: "settings-tools"},
+	)
 }
 
 func (m *app) openInKey(d *dialog, k string) tea.Cmd {
@@ -530,30 +601,39 @@ func (m *app) openInKey(d *dialog, k string) tea.Cmd {
 	}
 	item := items[i]
 	m.dialog = nil
-	switch {
-	case i == len(items)-1:
+	switch item.action {
+	case "settings-tools":
 		return m.openSettings(settingsTools)
-	case m.active.target() == "":
-		m.setNotice("Select a repository or worktree first.", nil)
-	case i == len(items)-2:
-		return m.repoKey("O")
-	case i == len(items)-3:
-		return m.copyText(m.active.target(), "path")
-	case item.hint == "Git TUI":
-		return m.lazygit()
-	default:
-		ctx, svc, path := m.ctx, m.svc.External, m.active.target()
-		if item.hint == "File" {
-			path = m.openInFile()
-		}
-		return func() tea.Msg {
-			if item.tool != "" {
-				return externalErrorMsg{svc.OpenExternal(ctx, path, item.tool)}
-			}
-			return externalErrorMsg{svc.OpenExternalApp(ctx, path, item.label)}
-		}
+	case "remote-settings":
+		return m.openSettings(settingsRemote)
 	}
-	return nil
+	if m.active.target() == "" {
+		m.setNotice("Select a repository or worktree first.", nil)
+		return nil
+	}
+	switch item.action {
+	case "mr":
+		return m.repoKey("O")
+	case "copy":
+		return m.copyText(m.active.target(), "path")
+	case "copy-remote":
+		return m.copyText(m.active.target(), "remote path")
+	case "ssh-term":
+		return m.openSSHTerminal()
+	}
+	if item.hint == "Git TUI" {
+		return m.lazygit()
+	}
+	ctx, svc, path := m.ctx, m.svc.External, m.active.target()
+	if item.hint == "File" {
+		path = m.openInFile()
+	}
+	return func() tea.Msg {
+		if item.tool != "" {
+			return externalErrorMsg{svc.OpenExternal(ctx, path, item.tool)}
+		}
+		return externalErrorMsg{svc.OpenExternalApp(ctx, path, item.label)}
+	}
 }
 
 func (m *app) openInContent(d *dialog, w int) (string, string, []string, int, string) {

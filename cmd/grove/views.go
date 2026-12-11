@@ -160,8 +160,13 @@ func fitHints(s Styles, primary, tail []keyHint, width int) string {
 }
 
 func (m *app) groupCounts(group string) (total, dirty int) {
-	for _, repo := range m.repos {
-		if repo.Group == group && m.matchesFilters(repo) {
+	return m.groupCountsForHost(groveapp.LocalHostID, group)
+}
+
+func (m *app) groupCountsForHost(hostID, group string) (total, dirty int) {
+	meta := m.hostMeta(hostID)
+	for _, repo := range m.hostReposSlice(hostID) {
+		if repo.Group == group && m.matchesFiltersForHost(meta, repo) {
 			total++
 			if isDirty(repo) {
 				dirty++
@@ -175,33 +180,49 @@ func (m *app) isActiveRow(row repoRow) bool {
 	if row.repo == nil || m.active.target() == "" {
 		return false
 	}
+	if row.effectiveHostID() != m.active.effectiveHostID() {
+		return false
+	}
 	if row.tree != nil {
 		return m.active.tree != nil && row.tree.Path == m.active.tree.Path
 	}
 	if m.active.tree == nil {
 		return row.repo.Path == m.active.repoPath()
 	}
-	return !m.expanded[row.repo.Path] && row.repo.Path == m.active.repoPath()
+	return !m.expanded[repoStateKey(row.effectiveHostID(), row.repo.Path)] && row.repo.Path == m.active.repoPath()
 }
 
 func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
+	if row.isHost() {
+		return m.renderHostRow(row, selected, width)
+	}
+	if row.isHostStatus() {
+		return m.renderHostStatusRow(row, selected, width)
+	}
 	rs, marker := rowStyle(m.styles, selected, m.focus == paneWorkspaces)
 	sp := rs.RowSpace.Render(" ")
 	active := m.isActiveRow(row)
+	hid := row.effectiveHostID()
+	multiHost := m.hasRemoteHosts()
+	hostIndent := ""
+	if multiHost {
+		hostIndent = rs.RowSpace.Render(" ")
+	}
 
 	var text string
 	switch {
 	case row.repo == nil:
+		foldKey := groupFoldKey(hid, row.group)
 		fold := GlyphFoldOpen
-		if m.folded[row.group] {
+		if m.folded[foldKey] {
 			fold = GlyphFoldClosed
 		}
-		total, dirty := m.groupCounts(row.group)
+		total, dirty := m.groupCountsForHost(hid, row.group)
 		count := rs.Muted.Render(fmt.Sprintf("(%d)", total))
-		if m.folded[row.group] && dirty > 0 {
+		if m.folded[foldKey] && dirty > 0 {
 			count = rs.Muted.Render(fmt.Sprintf("(%d · ", total)) + rs.UnstagedCount.Render(fmt.Sprintf("%d dirty", dirty)) + rs.Muted.Render(")")
 		}
-		text = rs.FoldGlyph.Render(fold) + sp + rs.GroupHeader.Render(terminalText(row.group)) + sp + count
+		text = hostIndent + rs.FoldGlyph.Render(fold) + sp + rs.GroupHeader.Render(terminalText(row.group)) + sp + count
 	case row.tree != nil:
 		prefix := rs.RowSpace.Render("  ") + rs.RenderWorktreeRail(row.last) + sp
 		avail := max(0, width-cellWidth(marker+prefix)-1)
@@ -212,18 +233,19 @@ func (m *app) workspaceRow(row repoRow, selected bool, width int) string {
 		text = prefix + treeStyles.treeStatusFit(*row.tree, avail)
 	default:
 		repo := row.repo
+		repoKey := repoStateKey(hid, repo.Path)
 		fold := " "
 		if len(repo.Worktrees) > 0 {
 			fold = GlyphFoldClosed
-			if m.expanded[repo.Path] {
+			if m.expanded[repoKey] {
 				fold = GlyphFoldOpen
 			}
 		}
-		status := m.health[repo.Path]
+		status := m.health[repoKey]
 		if status == "" {
 			status = repo.HealthStatus
 		}
-		prefix := rs.FoldGlyph.Render(fold) + sp
+		prefix := hostIndent + rs.FoldGlyph.Render(fold) + sp
 		var health string
 		if status == model.HealthWarn || status == model.HealthError {
 			health = sp + rs.RenderHealthDot(status)
@@ -464,12 +486,20 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 	case paneWorkspaces:
 		left = "Workspaces"
 		repos, dirty := 0, 0
-		for _, repo := range m.repos {
-			if m.matchesFilters(repo) {
-				repos++
-				if isDirty(repo) {
-					dirty++
+		if !m.hasRemoteHosts() {
+			for _, repo := range m.repos {
+				if m.matchesFilters(repo) {
+					repos++
+					if isDirty(repo) {
+						dirty++
+					}
 				}
+			}
+		} else {
+			for _, sess := range m.hosts.List() {
+				t, d := m.hostRepoCounts(sess.Meta.ID)
+				repos += t
+				dirty += d
 			}
 		}
 		left += fmt.Sprintf(" (%d · %d)", repos, dirty)
@@ -572,6 +602,9 @@ func (m *app) topBar() string {
 	s := m.styles
 	left := s.Brand.Render(" ◆ grove")
 	if r := m.active.repo; r != nil {
+		if hb := m.hostBadgeInline(m.active.effectiveHostID()); hb != "" {
+			left += "  " + hb
+		}
 		name := terminalText(r.Name)
 		if m.width >= narrowWidth && r.Group != "" {
 			name = terminalText(r.Group) + " / " + name
@@ -618,7 +651,7 @@ func (m *app) topBar() string {
 			if caps := m.capabilities(); caps != "" {
 				left += "  " + caps
 			}
-			status := m.health[r.Path]
+			status := m.health[repoStateKey(m.active.effectiveHostID(), r.Path)]
 			if status == "" {
 				status = r.HealthStatus
 			}
@@ -633,7 +666,11 @@ func (m *app) topBar() string {
 	if m.focus == paneWorkspaces && m.group != "" {
 		left += "  " + s.FilterBadge.Render("["+terminalText(m.group)+"]")
 	}
-	return onSurface(alignBar(left, m.statusSlot()+" ", m.width), tuiBgPane)
+	right := m.statusSlot() + " "
+	if remoteBadge := m.topBarRemoteBadge(); remoteBadge != "" {
+		right = remoteBadge + "  " + right
+	}
+	return onSurface(alignBar(left, right, m.width), tuiBgPane)
 }
 
 func (m *app) footer() string {
@@ -653,7 +690,11 @@ func (m *app) footer() string {
 	case m.data.op.InProgress:
 		hints = []keyHint{{"C", "continue"}, {"A", "abort"}, {"E", "lazygit"}, {"o", m.openInLabel()}, {"Tab", "inspect"}}
 	case m.focus == paneWorkspaces:
-		hints = []keyHint{{"j/k", "move"}, {"Enter", "open"}, {"Space", "expand"}, {"w", "worktrees"}, {"d", "dirty"}, {"g", "group"}, {"f", "fetch"}, {"B", "batch"}, {"/", "search"}}
+		if m.current().isHost() || m.current().isHostStatus() {
+			hints = []keyHint{{"j/k", "move"}, {"Enter/Space", "fold"}, {"r", "refresh host"}, {"R", "reconnect"}, {"/", "search"}}
+		} else {
+			hints = []keyHint{{"j/k", "move"}, {"Enter", "open"}, {"Space", "expand"}, {"w", "worktrees"}, {"d", "dirty"}, {"g", "group"}, {"f", "fetch"}, {"B", "batch"}, {"/", "search"}}
+		}
 	case m.focus == paneRefs:
 		hints = []keyHint{{"j/k", "move"}, {"Space", "checkout"}, {"Enter", "jump"}, {"M", "merge"}, {"r", "rebase"}, {"f", "ff"}, {"n", "branch"}, {"T", "tag"}, {"R", "rename"}, {"d", "del"}}
 	case m.stage.focus == stageDiff:
@@ -814,6 +855,7 @@ func (m *app) refRows() []refRow {
 	if target == "" {
 		return nil
 	}
+	cacheTarget := repoStateKey(m.activeHostID(), target)
 	d := &m.data
 	bPtr, bLen := sliceHead(d.branches)
 	tPtr, tLen := sliceHead(d.tags)
@@ -821,7 +863,7 @@ func (m *app) refRows() []refRow {
 	cPtr, cLen := sliceHead(d.changes)
 	c := &m.refCache
 	if c.valid &&
-		c.target == target &&
+		c.target == cacheTarget &&
 		c.query == m.queries[1] &&
 		c.showTags == m.showTags &&
 		c.branchesPtr == bPtr && c.branchesLen == bLen &&
@@ -903,7 +945,7 @@ func (m *app) refRows() []refRow {
 	}
 	*c = refRowsCache{
 		valid:       true,
-		target:      target,
+		target:      cacheTarget,
 		query:       m.queries[1],
 		showTags:    m.showTags,
 		branchesPtr: bPtr, branchesLen: bLen,
@@ -1060,7 +1102,11 @@ func (m *app) resolveRef(r refRow, compare bool) tea.Cmd {
 	if r.ref == "" {
 		return nil
 	}
-	ctx, svc, path := m.ctx, m.svc.Branch, m.active.target()
+	activeSvc := m.activeServices()
+	if activeSvc == nil || activeSvc.Branch == nil {
+		return nil
+	}
+	ctx, svc, path := m.ctx, activeSvc.Branch, m.active.target()
 	id := m.repoLoad.id
 	return func() tea.Msg {
 		sha, err := svc.ResolveRefSHA(ctx, path, r.ref)

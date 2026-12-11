@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -14,6 +13,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	groveapp "grove/internal/app"
+	"grove/internal/app/remotepath"
 	"grove/internal/core/branch"
 	"grove/internal/core/diff"
 	"grove/internal/core/gitexec"
@@ -26,7 +26,7 @@ import (
 type dialog struct {
 	tablePicker                       *tablePicker
 	kind, title, description, context string
-	repoPath, target, ref             string
+	hostID, repoPath, target, ref     string
 	err                               error
 	loading, destructive, warning     bool
 	index, field                      int
@@ -51,6 +51,7 @@ type dialog struct {
 	flowName       string
 	settings       *settingsState
 	askPass        *askPassState
+	sshConsent     *sshConsentState
 	query          string
 }
 
@@ -92,11 +93,17 @@ type checkoutMsg struct {
 }
 
 func (m *app) openWorktrees(row repoRow) tea.Cmd {
-	d := &dialog{kind: "worktrees", repoPath: row.repoPath(), target: row.target(), loading: true}
+	hid := row.effectiveHostID()
+	svc := m.servicesForHost(hid)
+	if svc == nil || svc.Worktree == nil {
+		m.setNotice("Host "+m.hostDisplayName(hid)+" is offline.", nil)
+		return nil
+	}
+	d := &dialog{kind: "worktrees", hostID: hid, repoPath: row.repoPath(), target: row.target(), loading: true}
 	m.dialog = d
-	ctx, svc, path := m.ctx, m.svc.Worktree, d.repoPath
+	ctx, wtSvc, path := m.ctx, svc.Worktree, d.repoPath
 	return func() tea.Msg {
-		trees, err := svc.List(ctx, path)
+		trees, err := wtSvc.List(ctx, path)
 		return worktreesMsg{d, trees, err}
 	}
 }
@@ -109,11 +116,17 @@ func (d *dialog) loadTrees(trees []model.WorktreeInfo, err error) {
 }
 
 func (m *app) openHealth(path string) tea.Cmd {
-	d := &dialog{kind: "health", repoPath: path, loading: true, options: defaultMaintenance()}
+	hid := m.activeHostID()
+	svc := m.servicesForHost(hid)
+	if svc == nil || svc.Health == nil {
+		m.setNotice("Host "+m.hostDisplayName(hid)+" is offline.", nil)
+		return nil
+	}
+	d := &dialog{kind: "health", hostID: hid, repoPath: path, loading: true, options: defaultMaintenance()}
 	m.dialog = d
-	ctx, svc := gitexec.WithBackground(m.ctx), m.svc.Health
+	ctx, healthSvc := gitexec.WithBackground(m.ctx), svc.Health
 	return func() tea.Msg {
-		report, err := svc.CheckRepo(ctx, path)
+		report, err := healthSvc.CheckRepo(ctx, path)
 		return healthMsg{d, report, err}
 	}
 }
@@ -133,7 +146,12 @@ func (d *dialog) maintenanceChoices() []maintenanceChoice {
 }
 
 func (m *app) maintain(d *dialog) tea.Cmd {
-	opts, path, svc := d.options, d.repoPath, m.svc.Health
+	activeSvc := m.servicesForHost(d.hostID)
+	if activeSvc == nil || activeSvc.Health == nil {
+		d.err = errors.New("host is offline")
+		return nil
+	}
+	opts, path, svc := d.options, d.repoPath, activeSvc.Health
 	if !opts.PruneLFS && !opts.PruneWorktrees && !opts.CleanAgentRefs && !opts.PackRefs && !opts.EnablePerfConfig && !opts.GC {
 		d.err = errors.New("Select at least one maintenance action")
 		return nil
@@ -145,9 +163,9 @@ func (m *app) maintain(d *dialog) tea.Cmd {
 	if opts.DryRun {
 		m.busy = "Previewing maintenance…"
 		ctx := m.ctx
-		return func() tea.Msg { lines, err := run(ctx); return actionMsg{origin: d, lines: lines, err: err} }
+		return func() tea.Msg { lines, err := run(ctx); return actionMsg{hostID: d.hostID, origin: d, lines: lines, err: err} }
 	}
-	return m.mutate(path, "Running maintenance…", d, run)
+	return m.mutateHost(d.hostID, path, "Running maintenance…", d, run)
 }
 
 func (d *dialog) finish(msg actionMsg) {
@@ -214,8 +232,14 @@ func stagedTally(files []model.FileChange) (staged, added, removed int) {
 }
 
 func (m *app) openCommit(amend bool) tea.Cmd {
+	hid := m.activeHostID()
+	activeSvc := m.servicesForHost(hid)
+	if activeSvc == nil {
+		m.setNotice("Host "+m.hostDisplayName(hid)+" is offline.", nil)
+		return nil
+	}
 	staged, added, removed := stagedTally(m.data.changes)
-	d := &dialog{kind: "commit", title: "Commit Changes", target: m.active.target(),
+	d := &dialog{kind: "commit", title: "Commit Changes", hostID: hid, target: m.active.target(),
 		context: fmt.Sprintf("%s · %d staged (+%d −%d)", m.data.branch, staged, added, removed),
 		fields:  []inputField{{label: "Subject"}, {label: "Description"}},
 		toggles: []dialogToggle{{"Amend previous commit", "ctrl+a", amend}},
@@ -225,7 +249,7 @@ func (m *app) openCommit(amend bool) tea.Cmd {
 	}
 	m.dialog = d
 	if amend {
-		ctx, svc, path := gitexec.WithBackground(m.ctx), m.svc.History, d.target
+		ctx, svc, path := gitexec.WithBackground(m.ctx), activeSvc.History, d.target
 		return func() tea.Msg {
 			c, err := svc.GetCommitDetail(ctx, path, "HEAD")
 			return amendSubjectMsg{d, c.Subject, c.Body, err}
@@ -242,9 +266,14 @@ func (m *app) submitCommit(d *dialog, staged int, push bool) tea.Cmd {
 	if !d.require(0) {
 		return nil
 	}
+	activeSvc := m.servicesForHost(d.hostID)
+	if activeSvc == nil || activeSvc.Diff == nil {
+		d.err = errors.New("host is offline")
+		return nil
+	}
 	message := groveapp.FormatCommitMessage(d.value(0), d.value(1))
 	opts := diff.CommitOptions{Message: message, Amend: d.checked(0)}
-	svc, path, branches := m.svc.Diff, d.target, m.data.branches
+	svc, path, branches := activeSvc.Diff, d.target, m.data.branches
 	label := "Committing…"
 	if push {
 		label = "Committing and pushing…"
@@ -277,7 +306,12 @@ func (m *app) openStash(file string) {
 			break
 		}
 	}
-	svc, target := m.svc.Stash, m.active.target()
+	activeSvc := m.activeServices()
+	if activeSvc == nil {
+		m.setNotice("Host "+m.hostDisplayName(m.activeHostID())+" is offline.", nil)
+		return
+	}
+	svc, target := activeSvc.Stash, m.active.target()
 	d.submit = func(d *dialog) tea.Cmd {
 		opts := stash.SaveOptions{Message: d.value(0), IncludeUntracked: d.checked(0)}
 		if file != "" {
@@ -295,7 +329,12 @@ func (m *app) newBranch(ref, name string) tea.Cmd {
 	ref = defaultText(ref, "HEAD")
 	d := &dialog{kind: "form", title: "New Branch", context: "from " + defaultText(name, "HEAD"),
 		fields: []inputField{{label: "Branch"}}, toggles: []dialogToggle{{"Checkout new branch", "tab", true}}}
-	svc, target := m.svc.Branch, m.active.target()
+	activeSvc := m.activeServices()
+	if activeSvc == nil {
+		m.setNotice("Host "+m.hostDisplayName(m.activeHostID())+" is offline.", nil)
+		return nil
+	}
+	svc, target := activeSvc.Branch, m.active.target()
 	d.submit = func(d *dialog) tea.Cmd {
 		if !d.require(0) {
 			return nil
@@ -317,7 +356,12 @@ func (m *app) newTag(ref, name string) tea.Cmd {
 	d := &dialog{kind: "tag", title: "Create Tag", context: "at " + defaultText(name, "HEAD"),
 		fields:  []inputField{{label: "Tag"}, {label: "Message (optional)"}},
 		toggles: []dialogToggle{{"Push tag to origin", "tab", false}}}
-	svc, target := m.svc.Branch, m.active.target()
+	activeSvc := m.activeServices()
+	if activeSvc == nil {
+		m.setNotice("Host "+m.hostDisplayName(m.activeHostID())+" is offline.", nil)
+		return nil
+	}
+	svc, target := activeSvc.Branch, m.active.target()
 	d.submit = func(d *dialog) tea.Cmd {
 		if !d.require(0) {
 			return nil
@@ -345,7 +389,12 @@ func (m *app) checkoutDetached(ref, name, kind string) tea.Cmd {
 	if m.guardOperation() {
 		return nil
 	}
-	svc, target := m.svc.Branch, m.active.target()
+	activeSvc := m.activeServices()
+	if activeSvc == nil {
+		m.setNotice("Host "+m.hostDisplayName(m.activeHostID())+" is offline.", nil)
+		return nil
+	}
+	svc, target := activeSvc.Branch, m.active.target()
 	m.openConfirm("Checkout "+kind, name+" · Checks out detached HEAD.", false, "", func(ctx context.Context, _ bool) (string, error) {
 		r, err := svc.CheckoutCommit(ctx, target, ref)
 		return r.Output, err
@@ -373,13 +422,18 @@ func (m *app) checkoutBranch(r refRow) tea.Cmd {
 			}
 		}
 	}
-	target, repoPath, ctx, svc := m.active.target(), m.active.repoPath(), m.ctx, m.svc
+	hid := m.activeHostID()
+	target, repoPath, ctx, svc := m.active.target(), m.active.repoPath(), m.ctx, m.servicesForHost(hid)
+	if svc == nil {
+		m.setNotice("Host "+m.hostDisplayName(hid)+" is offline.", nil)
+		return nil
+	}
 	branches, currentBranch := m.data.branches, m.data.branch
-	d := &dialog{kind: "checkout-wait", title: "Checkout Branch", description: r.name, loading: true}
+	d := &dialog{kind: "checkout-wait", hostID: hid, title: "Checkout Branch", description: r.name, loading: true}
 	m.dialog = d
 	return func() tea.Msg {
 		msg := checkoutMsg{origin: d, ref: ref, name: r.name, target: target, branch: targetBranch}
-		if err := requireCheckout(target); err != nil {
+		if err := requireCheckout(ctx, svc.Workspace, target); err != nil {
 			msg.err = err
 			return msg
 		}
@@ -418,7 +472,11 @@ func (m *app) applyCheckout(msg checkoutMsg) tea.Cmd {
 	if msg.err != nil {
 		return nil
 	}
-	svc, target := m.svc, msg.target
+	svc, target := m.servicesForHost(d.hostID), msg.target
+	if svc == nil {
+		d.err = errors.New("host is offline")
+		return nil
+	}
 	if msg.plan.Kind == groveapp.CheckoutAlreadyCurrent {
 		m.dialog = nil
 		return nil
@@ -496,7 +554,12 @@ func (m *app) refAction(k string, r refRow) tea.Cmd {
 	if m.guardOperation() {
 		return nil
 	}
-	svc, target := m.svc.Branch, m.active.target()
+	activeSvc := m.activeServices()
+	if activeSvc == nil {
+		m.setNotice("Host "+m.hostDisplayName(m.activeHostID())+" is offline.", nil)
+		return nil
+	}
+	svc, target := activeSvc.Branch, m.active.target()
 	branchRow, tagRow := r.kind == "branch", r.kind == "tag"
 	switch k {
 	case "n":
@@ -610,7 +673,12 @@ func (r refRow) nameIfRef() string {
 }
 
 func (m *app) applyStash(op string, item model.StashItem) tea.Cmd {
-	svc, path := m.svc.Stash, m.active.target()
+	activeSvc := m.activeServices()
+	if activeSvc == nil {
+		m.setNotice("Host "+m.hostDisplayName(m.activeHostID())+" is offline.", nil)
+		return nil
+	}
+	svc, path := activeSvc.Stash, m.active.target()
 	if m.guardOperation() {
 		return nil
 	}
@@ -635,7 +703,12 @@ func (m *app) applyStash(op string, item model.StashItem) tea.Cmd {
 }
 
 func (m *app) dropStash(item model.StashItem) {
-	svc, path := m.svc.Stash, m.active.target()
+	activeSvc := m.activeServices()
+	if activeSvc == nil {
+		m.setNotice("Host "+m.hostDisplayName(m.activeHostID())+" is offline.", nil)
+		return
+	}
+	svc, path := activeSvc.Stash, m.active.target()
 	m.openConfirm("Drop Stash", "Permanently drop "+item.Ref+" · "+item.Message+"?", true, "", func(ctx context.Context, _ bool) (string, error) {
 		list, err := svc.List(ctx, path)
 		if err != nil {
@@ -652,8 +725,13 @@ func (m *app) openFlow() tea.Cmd {
 	if m.guardOperation() {
 		return nil
 	}
-	d := &dialog{kind: "flow", flow: m.data.flow}
-	d.flowKind, d.flowName, _ = m.svc.GitFlow.MatchBranch(d.flow, m.data.branch)
+	activeSvc := m.activeServices()
+	if activeSvc == nil {
+		m.setNotice("Host "+m.hostDisplayName(m.activeHostID())+" is offline.", nil)
+		return nil
+	}
+	d := &dialog{kind: "flow", hostID: m.activeHostID(), flow: m.data.flow}
+	d.flowKind, d.flowName, _ = activeSvc.GitFlow.MatchBranch(d.flow, m.data.branch)
 	m.dialog = d
 	if !d.flow.Initialized {
 		m.flowConfig(d)
@@ -686,7 +764,12 @@ func (m *app) flowConfig(parent *dialog) {
 	if parent.flow.Initialized {
 		d.parent = parent
 	}
-	svc, target := m.svc.GitFlow, m.active.target()
+	d.hostID = parent.hostID
+	activeSvc := m.servicesForHost(parent.hostID)
+	if activeSvc == nil {
+		return
+	}
+	svc, target := activeSvc.GitFlow, m.active.target()
 	d.submit = func(d *dialog) tea.Cmd {
 		for i := range 5 {
 			if !d.require(i) {
@@ -728,9 +811,13 @@ func (m *app) flowSelect(parent *dialog) tea.Cmd {
 	kinds := [3]model.GitFlowKind{model.FlowFeature, model.FlowRelease, model.FlowHotfix}
 	prefixes := [3]string{parent.flow.FeaturePrefix, parent.flow.ReleasePrefix, parent.flow.HotfixPrefix}
 	kind := kinds[i]
-	d := &dialog{kind: "form", title: strings.TrimSuffix(parent.flowOptions()[parent.index], "…"), context: prefixes[i],
+	d := &dialog{kind: "form", hostID: parent.hostID, title: strings.TrimSuffix(parent.flowOptions()[parent.index], "…"), context: prefixes[i],
 		parent: parent, fields: []inputField{{label: "Name"}}}
-	svc, target := m.svc.GitFlow, m.active.target()
+	activeSvc := m.servicesForHost(parent.hostID)
+	if activeSvc == nil {
+		return nil
+	}
+	svc, target := activeSvc.GitFlow, m.active.target()
 	d.submit = func(d *dialog) tea.Cmd {
 		if !d.require(0) {
 			return nil
@@ -750,7 +837,12 @@ func (m *app) finishFlow(parent *dialog) {
 		d.fields = []inputField{{label: "Tag message (optional)"}}
 		d.toggles = append(d.toggles, dialogToggle{"Skip tag", "t", false})
 	}
-	svc, target := m.svc.GitFlow, m.active.target()
+	d.hostID = parent.hostID
+	activeSvc := m.servicesForHost(parent.hostID)
+	if activeSvc == nil {
+		return
+	}
+	svc, target := activeSvc.GitFlow, m.active.target()
 	d.submit = func(d *dialog) tea.Cmd {
 		opts := gitflow.FinishOptions{DeleteBranch: d.checked(0), NoTag: d.checked(1)}
 		if len(d.fields) > 0 {
@@ -764,7 +856,7 @@ func (m *app) finishFlow(parent *dialog) {
 }
 
 func (m *app) openLFS() tea.Cmd {
-	d := &dialog{kind: "lfs", target: m.active.target(), lfs: m.data.lfs}
+	d := &dialog{kind: "lfs", hostID: m.activeHostID(), target: m.active.target(), lfs: m.data.lfs}
 	m.dialog = d
 	return m.loadLFSDialog(d, false)
 }
@@ -773,10 +865,15 @@ func (m *app) loadLFSDialog(d *dialog, locks bool) tea.Cmd {
 	d.locks, d.loading, d.index, d.err = locks, true, 0, nil
 	d.loadID++
 	id := d.loadID
-	ctx, svc, target := gitexec.WithBackground(m.ctx), m.svc.LFS, d.target
+	activeSvc := m.servicesForHost(d.hostID)
+	if activeSvc == nil {
+		d.loading, d.err = false, errors.New("host is offline")
+		return nil
+	}
+	ctx, ws, svc, target := gitexec.WithBackground(m.ctx), activeSvc.Workspace, activeSvc.LFS, d.target
 	return func() tea.Msg {
 		msg := lfsDialogMsg{origin: d, id: id, locks: locks}
-		if err := requireCheckout(target); err != nil {
+		if err := requireCheckout(ctx, ws, target); err != nil {
 			msg.err = err
 			return msg
 		}
@@ -807,12 +904,25 @@ func (m *app) applyLFSDialog(msg lfsDialogMsg) tea.Cmd {
 }
 
 func (m *app) pullLFS(path string, d *dialog) tea.Cmd {
-	svc, target := m.svc.LFS, m.active.target()
+	hid := m.activeHostID()
+	if d != nil && d.hostID != "" {
+		hid = d.hostID
+	}
+	activeSvc := m.servicesForHost(hid)
+	if activeSvc == nil {
+		return nil
+	}
+	svc, target := activeSvc.LFS, m.active.target()
 	return m.repoAction("Pulling LFS objects…", d, func(ctx context.Context) (string, error) { return svc.Pull(ctx, target, path) })
 }
 
 func (m *app) lfsKey(d *dialog, k string) tea.Cmd {
-	svc, target := m.svc.LFS, d.target
+	activeSvc := m.servicesForHost(d.hostID)
+	if activeSvc == nil {
+		d.err = errors.New("host is offline")
+		return nil
+	}
+	svc, target := activeSvc.LFS, d.target
 	if k == "tab" && d.lfs.Installed && d.lfs.Enabled {
 		return m.loadLFSDialog(d, !d.locks)
 	}
@@ -898,16 +1008,21 @@ func (m *app) worktreeKey(d *dialog, k string) tea.Cmd {
 		d.index = index
 		return nil
 	}
-	svc, path := m.svc.Worktree, d.repoPath
+	activeSvc := m.servicesForHost(d.hostID)
+	if activeSvc == nil {
+		d.err = errors.New("host is offline")
+		return nil
+	}
+	svc, path := activeSvc.Worktree, d.repoPath
 	if k == "c" {
-		child := &dialog{kind: "create-tree", title: "Create Worktree", parent: d, repoPath: path,
+		child := &dialog{kind: "create-tree", hostID: d.hostID, title: "Create Worktree", parent: d, repoPath: path,
 			fields: []inputField{{label: "Branch"}}, toggles: []dialogToggle{{"Create a new branch", "tab", true}}}
 		child.submit = func(c *dialog) tea.Cmd {
 			if !c.require(0) {
 				return nil
 			}
 			opts := worktree.CreateOptions{Branch: c.value(0), NewBranch: c.checked(0)}
-			return m.mutate(path, "Creating worktree…", c, func(ctx context.Context) ([]string, error) {
+			return m.mutateHost(d.hostID, path, "Creating worktree…", c, func(ctx context.Context) ([]string, error) {
 				info, err := svc.Create(ctx, path, opts)
 				if err != nil {
 					return nil, err
@@ -924,13 +1039,15 @@ func (m *app) worktreeKey(d *dialog, k string) tea.Cmd {
 	tree := d.trees[d.index]
 	switch k {
 	case "enter":
-		index := slices.IndexFunc(m.repos, func(r model.RepoSummary) bool { return r.Path == path })
+		hid := hostIDOrLocal(d.hostID)
+		repos := m.hostReposSlice(hid)
+		index := slices.IndexFunc(repos, func(r model.RepoSummary) bool { return r.Path == path })
 		if index < 0 || tree.IsPrunable {
 			return nil
 		}
-		repo := &m.repos[index]
+		repo := &repos[index]
 		m.dialog = nil
-		return m.activate(repoRow{group: repo.Group, repo: repo, tree: &tree}, true)
+		return m.activate(repoRow{hostID: hid, group: repo.Group, repo: repo, tree: &tree}, true)
 	case "y":
 		return m.copyText(tree.Path, "worktree path")
 	case "D":
@@ -938,7 +1055,7 @@ func (m *app) worktreeKey(d *dialog, k string) tea.Cmd {
 			d.err = errors.New("Select a linked worktree to remove")
 			return nil
 		}
-		child := &dialog{kind: "remove-tree", title: "Remove Worktree", description: tree.Path, parent: d, destructive: true, tree: tree,
+		child := &dialog{kind: "remove-tree", hostID: d.hostID, title: "Remove Worktree", description: tree.Path, parent: d, destructive: true, tree: tree,
 			toggles: []dialogToggle{{"Force removal", "F", false}}}
 		if tree.IsMerged && !tree.IsDetached {
 			child.toggles = append(child.toggles, dialogToggle{"Delete merged branch", "b", false})
@@ -949,7 +1066,7 @@ func (m *app) worktreeKey(d *dialog, k string) tea.Cmd {
 				return nil
 			}
 			opts := worktree.RemoveOptions{Force: c.checked(0), DeleteBranch: c.checked(1), DeleteOnlyIfMerged: true}
-			return m.mutate(path, "Removing worktree…", c, func(ctx context.Context) ([]string, error) {
+			return m.mutateHost(d.hostID, path, "Removing worktree…", c, func(ctx context.Context) ([]string, error) {
 				if err := svc.SafeRemove(ctx, path, tree.Path, opts); err != nil {
 					return nil, err
 				}
@@ -969,9 +1086,11 @@ func (m *app) closeDialog(d *dialog) tea.Cmd {
 			return m.loadLFSDialog(d.parent, false)
 		}
 		if d.parent.kind == "worktrees" {
-			for i := range m.repos {
-				if m.repos[i].Path == d.parent.repoPath {
-					return m.openWorktrees(repoRow{repo: &m.repos[i], group: m.repos[i].Group})
+			hid := hostIDOrLocal(d.parent.hostID)
+			repos := m.hostReposSlice(hid)
+			for i := range repos {
+				if repos[i].Path == d.parent.repoPath {
+					return m.openWorktrees(repoRow{hostID: hid, repo: &repos[i], group: repos[i].Group})
 				}
 			}
 		}
@@ -983,6 +1102,9 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 	d, k := m.dialog, key.String()
 	if d.kind == "askpass" {
 		return m.askPassKey(d, key)
+	}
+	if isSSHConsentDialog(d) {
+		return m.sshConsentKey(d, key)
 	}
 	if k == "esc" && m.busy == "" {
 		if m.cancelSettingsInput(d) {
@@ -1030,7 +1152,7 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 	case "batch":
 		if k == "enter" {
 			m.dialog = nil
-			return m.batch(d.paths, d.index == 1)
+			return m.batchForHost(d.hostID, d.paths, d.index == 1)
 		}
 		d.index, _ = listMove(k, d.index, 2, 2)
 	case "pull":
@@ -1038,7 +1160,12 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 			if m.guardOperation() {
 				return nil
 			}
-			svc, path, strategy := m.svc.Branch, m.active.target(), d.index
+			activeSvc := m.servicesForHost(d.hostID)
+			if activeSvc == nil {
+				d.err = errors.New("host is offline")
+				return nil
+			}
+			svc, path, strategy := activeSvc.Branch, m.active.target(), d.index
 			return m.branchAction("Updating branch…", d, func(ctx context.Context) (model.BranchOpResult, error) {
 				if strategy == 3 {
 					return svc.FastForward(ctx, path, "@{upstream}")
@@ -1049,7 +1176,12 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 		d.index, _ = listMove(k, d.index, 4, 4)
 	case "reset":
 		if k == "enter" {
-			svc, path, ref, mode := m.svc.Branch, m.active.target(), d.ref, []model.ResetMode{model.ResetSoft, model.ResetMixed, model.ResetHard}[d.index]
+			activeSvc := m.activeServices()
+			if activeSvc == nil {
+				d.err = errors.New("host is offline")
+				return nil
+			}
+			svc, path, ref, mode := activeSvc.Branch, m.active.target(), d.ref, []model.ResetMode{model.ResetSoft, model.ResetMixed, model.ResetHard}[d.index]
 			return m.branchAction("Resetting branch…", d, func(ctx context.Context) (model.BranchOpResult, error) { return svc.Reset(ctx, path, ref, mode) })
 		}
 		d.index, _ = listMove(k, d.index, 3, 3)
@@ -1145,7 +1277,11 @@ func (m *app) commitKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 		d.toggles[0].checked = !d.checked(0)
 		d.err = nil
 		if d.checked(0) && d.value(0) == "" && d.value(1) == "" {
-			ctx, svc, path := gitexec.WithBackground(m.ctx), m.svc.History, d.target
+			activeSvc := m.servicesForHost(d.hostID)
+			if activeSvc == nil {
+				return nil
+			}
+			ctx, svc, path := gitexec.WithBackground(m.ctx), activeSvc.History, d.target
 			return func() tea.Msg {
 				c, err := svc.GetCommitDetail(ctx, path, "HEAD")
 				return amendSubjectMsg{d, c.Subject, c.Body, err}
@@ -1243,7 +1379,7 @@ func (m *app) dialogLayout(w, h int) modalLayout {
 		width = 64
 	case "flow", "fields", "finish-flow":
 		width = 60
-	case "askpass":
+	case "askpass", string(sshConsentUpload), string(sshConsentStart), string(sshConsentUpgrade):
 		width = 62
 	case "open-in":
 		width = 52
@@ -1259,7 +1395,7 @@ func (m *app) dialogLayout(w, h int) modalLayout {
 		lines = append(lines, m.styles.HealthErr.Render("✕ "+terminalText(d.err.Error())))
 		active = len(lines) - 1
 	}
-	if m.busy != "" && d.kind != "askpass" {
+	if m.busy != "" && d.kind != "askpass" && !isSSHConsentDialog(d) {
 		hint = m.busy
 	}
 	chrome := 3
@@ -1350,6 +1486,8 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 		return m.commitContent(d, w)
 	case "askpass":
 		return m.askPassContent(d, w)
+	case string(sshConsentUpload), string(sshConsentStart), string(sshConsentUpgrade):
+		return m.sshConsentContent(d, w)
 	case "palette":
 		return m.paletteContent(d, w)
 	case "table-format", "table-key", "table-cell":
@@ -1363,11 +1501,11 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 	case "error-details", "batch-report":
 		return m.feedbackContent(d, w)
 	case "worktrees":
-		return "Worktree Manager", filepath.Base(d.repoPath), choiceRows(d.trees, d.index, w, s, func(rs Styles, tree model.WorktreeInfo) string {
+		return "Worktree Manager", remotepath.Base(d.repoPath), choiceRows(d.trees, d.index, w, s, func(rs Styles, tree model.WorktreeInfo) string {
 			return rs.treeStatus(tree) + rs.RowSpace.Render("  ") + rs.Muted.Render(terminalText(tree.Path))
 		}), d.index, "j/k select · Enter jump · c create · y copy · D remove · Esc close"
 	case "health":
-		title, context = "Health Maintenance", filepath.Base(d.repoPath)
+		title, context = "Health Maintenance", remotepath.Base(d.repoPath)
 		r := d.report
 		lines = []string{s.renderHealthLabel(r.Status) + " · .git/objects " + FormatBytes(r.GitObjectsBytes) + " · .git/lfs " + FormatBytes(r.LFSBytes),
 			fmt.Sprintf("%d prunable worktrees · %d cleanable refs", r.PrunableWorktrees, len(r.CleanableRefs)),
@@ -1441,9 +1579,9 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 		}
 		if d.kind == "create-tree" {
 			template := defaultText(m.cfg.WorktreeTemplate, "{repo}-{branch}")
-			preview := strings.NewReplacer("{repo}", filepath.Base(d.repoPath), "{branch}", strings.ReplaceAll(d.value(0), "/", "-")).Replace(template)
-			if !filepath.IsAbs(preview) {
-				preview = filepath.Join(filepath.Dir(d.repoPath), preview)
+			preview := strings.NewReplacer("{repo}", remotepath.Base(d.repoPath), "{branch}", strings.ReplaceAll(d.value(0), "/", "-")).Replace(template)
+			if !isRemoteAbsPath(preview) {
+				preview = remotepath.Join(m.hostPathSep(d.hostID), remotepath.Dir(d.repoPath), preview)
 			}
 			lines = append(lines, s.Muted.Render("Path  "+terminalText(preview)))
 			hint = "Enter create · Tab switch mode · Esc back"
@@ -1498,7 +1636,7 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 
 func (m *app) lfsContent(d *dialog, w int) (string, string, []string, int, string) {
 	s := m.styles
-	title, context := "Git LFS · "+filepath.Base(d.target), fmt.Sprintf("%d files · %d pointers", d.lfs.TotalFiles, d.lfs.PointerCount)
+	title, context := "Git LFS · "+remotepath.Base(d.target), fmt.Sprintf("%d files · %d pointers", d.lfs.TotalFiles, d.lfs.PointerCount)
 	if !d.lfs.Installed {
 		return title, "", []string{s.HealthWarn.Render("▲ git-lfs not found on PATH (brew install git-lfs)")}, 0, "Esc close"
 	}

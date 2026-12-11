@@ -14,9 +14,68 @@ import (
 
 	groveapp "grove/internal/app"
 	"grove/internal/app/remotepath"
+	"grove/internal/config"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/model"
+	remoteclient "grove/internal/remote/client"
+	"grove/internal/remote/rpc"
+	remotessh "grove/internal/remote/ssh"
 )
+
+// cliSSHBootstrapperFactory allows tests to inject a mock SSH runner/bootstrapper for CLI --host tests.
+var cliSSHBootstrapperFactory func(config.HostConfig) *remotessh.Bootstrapper
+
+func dialHostForCLI(ctx context.Context, cfg *config.Config, hostID string, bus *eventbus.Bus) (*groveapp.Services, error) {
+	var target *config.HostConfig
+	for i := range cfg.Hosts {
+		if cfg.Hosts[i].ID == hostID {
+			target = &cfg.Hosts[i]
+			break
+		}
+	}
+	if target != nil && strings.EqualFold(strings.TrimSpace(target.Kind), config.HostKindSSH) {
+		return dialSSHHostCLI(ctx, *target, bus)
+	}
+	return dialRemoteHostCLI(ctx, cfg, hostID, bus)
+}
+
+func dialSSHHostCLI(ctx context.Context, target config.HostConfig, bus *eventbus.Bus) (*groveapp.Services, error) {
+	var boot *remotessh.Bootstrapper
+	if cliSSHBootstrapperFactory != nil {
+		boot = cliSSHBootstrapperFactory(target)
+	} else {
+		boot = &remotessh.Bootstrapper{
+			ClientVersion:  groveSidecarVersion,
+			ClientProtocol: rpc.ProtocolVersion,
+			Prompter:       nil, // Non-interactive CLI must never silently upload or start remote services.
+		}
+	}
+	// Guarantee fail-closed non-interactive behavior even if a factory forgot to clear Prompter.
+	boot.Prompter = nil
+
+	res, err := boot.Connect(ctx, target)
+	if err != nil {
+		if errors.Is(err, remotessh.ErrConsentRequired) {
+			return nil, fmt.Errorf("ssh host %q requires interactive confirmation before uploading or starting grove remote-serve; approve in Grove TUI/GUI or set allow_auto_start = true once a compatible remote binary is installed: %w", target.ID, err)
+		}
+		return nil, fmt.Errorf("connect to ssh host %q (%s): %w", target.ID, target.SSHTarget, err)
+	}
+	rpcConn := rpc.NewConn(res.Pipe)
+	_, svc, err := remoteclient.NewServices(rpcConn, remoteclient.ClientOptions{
+		HostID:        target.ID,
+		HostName:      defaultText(target.Name, target.ID),
+		HostKind:      groveapp.HostKindSSH,
+		Address:       target.SSHTarget,
+		Roots:         target.Roots,
+		ClientVersion: groveSidecarVersion,
+		Bus:           bus,
+	})
+	if err != nil {
+		_ = rpcConn.Close()
+		return nil, fmt.Errorf("handshake with ssh host %q: %w", target.ID, err)
+	}
+	return svc, nil
+}
 
 const usage = `Grove manages Git repositories and worktrees.
 

@@ -59,7 +59,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		bus := eventbus.New()
 		var svc *groveapp.Services
 		if options.host != "" && options.host != groveapp.LocalHostID {
-			svc, err = dialRemoteHostCLI(ctx, cfg, options.host, bus)
+			svc, err = dialHostForCLI(ctx, cfg, options.host, bus)
 			if err != nil {
 				return err
 			}
@@ -78,16 +78,20 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	applyAppearance(cfg.UI.Appearance, systemDark)
 	bus := eventbus.New()
 	m := newApp(ctx, cfg, groveapp.NewServices(cfg, bus), bus, options.group)
-	defer func() { m.svc.Close() }()
+	defer func() {
+		m.stopAllRemote()
+		m.svc.Close()
+	}()
 	defer cancel()
 	m.output, m.configPath, m.systemDark = stdout, path, systemDark
 	prog := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithOutput(stdout), tea.WithMouseCellMotion())
+	m.sendMsg = prog.Send
 	if askPass, err := gitexec.NewAskPassServer(m.newAskPassHandler(ctx, prog.Send)); err == nil && askPass != nil {
 		m.svc.SetAskPass(askPass)
 		defer askPass.Close()
 	}
 	watcher, err := workspace.NewRepoWatcher(300*time.Millisecond, func(path string) {
-		prog.Send(watcherRepoMsg{path: path})
+		prog.Send(watcherRepoMsg{hostID: groveapp.LocalHostID, path: path})
 	})
 	if err == nil && watcher != nil {
 		m.setWatcher(watcher)

@@ -25,10 +25,11 @@ const (
 	settingsHealth
 	settingsShortcuts
 	settingsGitAuth
+	settingsRemote
 )
 
-var settingsTabs = [...]string{"Appearance", "Workspace", "Tools & Diff", "Health", "Shortcuts", "Git & Auth"}
-var compactSettingsTabs = [...]string{"Appear", "Work", "Tools", "Health", "Keys", "Git"}
+var settingsTabs = [...]string{"Appearance", "Workspace", "Tools & Diff", "Health", "Shortcuts", "Git & Auth", "Remote"}
+var compactSettingsTabs = [...]string{"Appear", "Work", "Tools", "Health", "Keys", "Git", "Remote"}
 var appearanceModes = []string{"system", "light", "dark"}
 
 type settingsState struct {
@@ -63,7 +64,7 @@ func settingsWidth(w int) int {
 
 func (m *app) openSettings(tab int) tea.Cmd {
 	m.dialog = &dialog{kind: "settings", settings: &settingsState{next: m.cfg.Clone(), tab: tab, rail: settingsWidth(m.width) >= 62}}
-	if tab == settingsTools || tab == settingsGitAuth {
+	if tab == settingsTools || tab == settingsGitAuth || tab == settingsRemote {
 		m.dialog.settings.rail = false
 	}
 	var cmds []tea.Cmd
@@ -76,7 +77,26 @@ func (m *app) openSettings(tab int) tea.Cmd {
 			cmds = append(cmds, cmd)
 		}
 	}
+	if tab == settingsRemote {
+		if cmd := m.loadRemoteSettings(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
 	return tea.Batch(cmds...)
+}
+
+func (m *app) onSettingsTabEntered(tab int) tea.Cmd {
+	switch tab {
+	case settingsGitAuth:
+		if !m.gitAuth.loaded && !m.gitAuth.loading {
+			return m.loadGitAuth()
+		}
+	case settingsRemote:
+		if m.remoteSettings == nil || (!m.remoteSettings.loaded && !m.remoteSettings.loading) {
+			return m.loadRemoteSettings()
+		}
+	}
+	return nil
 }
 
 func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
@@ -99,6 +119,11 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 	oldSvc := m.svc
 	nextSvc, changes := groveapp.RebuildServices(oldSvc, old, m.cfg, m.bus)
 	m.svc = nextSvc
+	if m.hosts != nil {
+		m.hosts.Update(groveapp.LocalHostID, func(s *groveapp.HostSession) {
+			s.Services = nextSvc
+		})
+	}
 	oldSvc.CloseReplaced(nextSvc)
 	groupOrderChanged := old != nil && !slices.Equal(old.Groups.Order, next.Groups.Order)
 	if !changes.Workspace && groupOrderChanged && m.svc.Workspace != nil {
@@ -118,6 +143,7 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 		}
 	}
 	m.setNotice(message, nil)
+	remoteCmd := m.applyRemoteConfigChanges(old, &next)
 	gitChanged := changes.Git || groveapp.GitConfigChanged(old, &next)
 	if gitChanged {
 		m.gitAuth.loaded = false
@@ -125,18 +151,19 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 	if groveapp.WorkspaceConfigChanged(old, &next) || changes.Worktree || changes.Health || groupOrderChanged || gitChanged {
 		m.busy = "Scanning repositories…"
 		m.stopLoads()
+		cmds := []tea.Cmd{m.refreshHost(groveapp.LocalHostID), remoteCmd}
 		if gitChanged {
-			return tea.Batch(m.Init(), m.loadGitAuth())
+			cmds = append(cmds, m.loadGitAuth())
 		}
-		return m.Init()
+		return tea.Batch(cmds...)
 	}
 	if changes.Diff || old.UI.IgnoreWhitespace != next.UI.IgnoreWhitespace {
-		return m.loadPatch(false)
+		return tea.Batch(m.loadPatch(false), remoteCmd)
 	}
 	if old.UI.HideFormatting != next.UI.HideFormatting || old.UI.IgnoreComments != next.UI.IgnoreComments {
 		m.applyDiffFilters()
 	}
-	return nil
+	return remoteCmd
 }
 
 type diffConfigMsg struct {
@@ -299,6 +326,8 @@ func (m *app) settingsFields(state *settingsState) []settingField {
 		}
 	case settingsGitAuth:
 		return m.gitAuthFields(m.dialog, state)
+	case settingsRemote:
+		return m.remoteSettingsFields(m.dialog, state)
 	}
 	return nil
 }
@@ -351,14 +380,10 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 	switch k {
 	case "[":
 		setSettingsTab(s, s.tab-1)
-		if s.tab == settingsGitAuth && !m.gitAuth.loaded && !m.gitAuth.loading {
-			return m.loadGitAuth()
-		}
+		return m.onSettingsTabEntered(s.tab)
 	case "]":
 		setSettingsTab(s, s.tab+1)
-		if s.tab == settingsGitAuth && !m.gitAuth.loaded && !m.gitAuth.loading {
-			return m.loadGitAuth()
-		}
+		return m.onSettingsTabEntered(s.tab)
 	case "tab", "shift+tab":
 		if settingsWidth(m.width) < 62 {
 			step := 1
@@ -366,9 +391,7 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 				step = -1
 			}
 			setSettingsTab(s, s.tab+step)
-			if s.tab == settingsGitAuth && !m.gitAuth.loaded && !m.gitAuth.loading {
-				return m.loadGitAuth()
-			}
+			return m.onSettingsTabEntered(s.tab)
 		} else {
 			s.rail = !s.rail
 		}
@@ -378,6 +401,9 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 			s.index, d.err = 0, nil
 			if s.tab == settingsGitAuth {
 				return m.loadGitAuth()
+			}
+			if s.tab == settingsRemote {
+				return m.loadRemoteSettings()
 			}
 		}
 	}
@@ -408,9 +434,7 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 	if s.rail && settingsWidth(m.width) >= 62 {
 		if tab, ok := listMove(k, s.tab, len(settingsTabs), 5); ok {
 			setSettingsTab(s, tab)
-			if s.tab == settingsGitAuth && !m.gitAuth.loaded && !m.gitAuth.loading {
-				return m.loadGitAuth()
-			}
+			return m.onSettingsTabEntered(s.tab)
 		} else if k == "enter" || k == "right" {
 			s.rail = false
 		}
@@ -644,6 +668,8 @@ func (m *app) settingsFieldRows(s *settingsState, w, h int) ([]string, int) {
 		}
 	case settingsGitAuth:
 		lines = append(lines, m.gitAuthSummaryLines(w)...)
+	case settingsRemote:
+		lines = append(lines, m.remoteSettingsSummaryLines(s, w)...)
 	}
 	start := visibleStart(s.index, len(lines), h)
 	return lines[start:min(len(lines), start+h)], s.index - start
