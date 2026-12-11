@@ -1,0 +1,1066 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"grove/internal/config"
+	"grove/internal/core/diff"
+	"grove/internal/core/gitexec"
+	"grove/internal/core/model"
+)
+
+type rpcTestClient struct {
+	t      *testing.T
+	srv    *serveServer
+	stdinW *io.PipeWriter
+	stderr bytes.Buffer
+	done   chan error
+
+	writeMu sync.Mutex
+	nextID  atomic.Int64
+
+	pendingMu sync.Mutex
+	pending   map[string]chan rpcMessage
+
+	notifCh     chan rpcMessage
+	serverReqCh chan rpcMessage
+}
+
+func startTestServe(t *testing.T, configPath string, configure func(*serveServer)) *rpcTestClient {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	c := &rpcTestClient{
+		t:           t,
+		stdinW:      inW,
+		done:        make(chan error, 1),
+		pending:     make(map[string]chan rpcMessage),
+		notifCh:     make(chan rpcMessage, 128),
+		serverReqCh: make(chan rpcMessage, 16),
+	}
+
+	srv, err := newServeServer(configPath, inR, outW, &c.stderr)
+	if err != nil {
+		t.Fatalf("newServeServer: %v", err)
+	}
+	if configure != nil {
+		configure(srv)
+	}
+	c.srv = srv
+
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		err := srv.serve(ctx)
+		_ = outW.Close()
+		c.done <- err
+	}()
+
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		br := bufio.NewReader(outR)
+		for {
+			frame, err := readRPCFrame(br)
+			if err != nil {
+				return
+			}
+			var msg rpcMessage
+			if err := json.Unmarshal(frame, &msg); err != nil {
+				continue
+			}
+			switch {
+			case msg.Method == "" && hasRPCID(msg.ID):
+				if key, ok := canonicalRPCID(msg.ID); ok {
+					c.pendingMu.Lock()
+					ch := c.pending[key]
+					delete(c.pending, key)
+					c.pendingMu.Unlock()
+					if ch != nil {
+						ch <- msg
+					}
+				}
+			case msg.Method != "" && hasRPCID(msg.ID):
+				c.serverReqCh <- msg
+			case msg.Method != "":
+				select {
+				case c.notifCh <- msg:
+				default:
+				}
+			}
+		}
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		_ = inW.Close()
+		<-c.done
+		_ = outR.Close()
+		<-readerDone
+	})
+
+	return c
+}
+
+func (c *rpcTestClient) writeRawFrame(payload []byte) {
+	c.t.Helper()
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(payload))
+	if _, err := io.WriteString(c.stdinW, header); err != nil {
+		c.t.Fatalf("write frame header: %v", err)
+	}
+	if _, err := c.stdinW.Write(payload); err != nil {
+		c.t.Fatalf("write frame payload: %v", err)
+	}
+}
+
+func (c *rpcTestClient) sendRequestAsync(id any, method string, params any) (chan rpcMessage, string) {
+	c.t.Helper()
+	rawID, err := json.Marshal(id)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	key, ok := canonicalRPCID(rawID)
+	if !ok {
+		c.t.Fatalf("invalid id %v", id)
+	}
+	ch := make(chan rpcMessage, 1)
+	c.pendingMu.Lock()
+	c.pending[key] = ch
+	c.pendingMu.Unlock()
+
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	})
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.writeRawFrame(payload)
+	return ch, key
+}
+
+func (c *rpcTestClient) sendNotification(method string, params any) {
+	c.t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  params,
+	})
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.writeRawFrame(payload)
+}
+
+func (c *rpcTestClient) sendClientResponse(id json.RawMessage, result any, rpcErr *rpcError) {
+	c.t.Helper()
+	resp := rpcResponseOut{JSONRPC: "2.0", ID: id, Result: result, Error: rpcErr}
+	payload, err := json.Marshal(resp)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.writeRawFrame(payload)
+}
+
+func (c *rpcTestClient) callRaw(method string, params any) rpcMessage {
+	c.t.Helper()
+	id := c.nextID.Add(1)
+	ch, _ := c.sendRequestAsync(id, method, params)
+	select {
+	case resp := <-ch:
+		return resp
+	case <-time.After(15 * time.Second):
+		c.t.Fatalf("timed out waiting for RPC %s", method)
+		return rpcMessage{}
+	}
+}
+
+func (c *rpcTestClient) call(method string, params any, out any) json.RawMessage {
+	c.t.Helper()
+	resp := c.callRaw(method, params)
+	if resp.Error != nil {
+		c.t.Fatalf("RPC %s failed (code=%d): %s", method, resp.Error.Code, resp.Error.Message)
+	}
+	if out != nil {
+		if err := json.Unmarshal(resp.Result, out); err != nil {
+			c.t.Fatalf("decode %s result %s: %v", method, string(resp.Result), err)
+		}
+	}
+	return resp.Result
+}
+
+func makePNGBytes(t *testing.T, w, h int, c color.RGBA, changedPixel *image.Point, changedColor color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	if changedPixel != nil {
+		img.SetRGBA(changedPixel.X, changedPixel.Y, changedColor)
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestParseArgsServe(t *testing.T) {
+	opts, err := parseArgs([]string{"serve", "--stdio"})
+	if err != nil || opts.command != "serve" || !opts.stdio {
+		t.Fatalf("parseArgs serve --stdio: opts=%+v err=%v", opts, err)
+	}
+
+	opts, err = parseArgs([]string{"--config", "/tmp/custom.toml", "serve", "--stdio"})
+	if err != nil || opts.command != "serve" || !opts.stdio || opts.config != "/tmp/custom.toml" {
+		t.Fatalf("parseArgs --config serve --stdio: opts=%+v err=%v", opts, err)
+	}
+
+	opts, err = parseArgs([]string{"serve", "--help"})
+	if err != nil || !opts.help {
+		t.Fatalf("parseArgs serve --help: opts=%+v err=%v", opts, err)
+	}
+
+	for _, bad := range [][]string{
+		{"serve"},
+		{"serve", "--stdio", "extra"},
+		{"serve", "--unknown"},
+	} {
+		if _, err := parseArgs(bad); err == nil {
+			t.Errorf("parseArgs(%v) succeeded unexpectedly", bad)
+		}
+	}
+}
+
+func TestReadRPCFrame(t *testing.T) {
+	var stream bytes.Buffer
+	msg1 := `{"jsonrpc":"2.0","id":1,"method":"initialize"}`
+	msg2 := `{"jsonrpc":"2.0","id":"two","method":"config.get"}`
+	fmt.Fprintf(&stream, "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", len(msg1), msg1)
+	fmt.Fprintf(&stream, "content-length: %d\n\n%s", len(msg2), msg2)
+
+	r := bufio.NewReader(&stream)
+	got1, err := readRPCFrame(r)
+	if err != nil || string(got1) != msg1 {
+		t.Fatalf("frame 1: got=%q err=%v", string(got1), err)
+	}
+	got2, err := readRPCFrame(r)
+	if err != nil || string(got2) != msg2 {
+		t.Fatalf("frame 2: got=%q err=%v", string(got2), err)
+	}
+	if _, err := readRPCFrame(r); err != io.EOF {
+		t.Fatalf("expected EOF, got %v", err)
+	}
+
+	bad := bufio.NewReader(strings.NewReader("Content-Length: notanumber\r\n\r\n{}"))
+	if _, err := readRPCFrame(bad); err == nil {
+		t.Fatal("expected error for invalid Content-Length")
+	}
+}
+
+func TestServeConcurrentAndCancelRequest(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "grove.toml")
+	started := make(chan struct{})
+	client := startTestServe(t, cfgPath, func(s *serveServer) {
+		s.beforeDispatch = func(ctx context.Context, method string) error {
+			if method == "workspace.scan" {
+				close(started)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}
+	})
+
+	slowCh, _ := client.sendRequestAsync("slow-1", "workspace.scan", map[string]any{})
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow request did not enter handler")
+	}
+
+	// Fast request must complete concurrently while slow-1 is blocked.
+	var initRes struct {
+		ProtocolVersion string `json:"protocolVersion"`
+		TempMediaDir    string `json:"tempMediaDir"`
+	}
+	client.call("initialize", map[string]any{}, &initRes)
+	if initRes.ProtocolVersion != "1" || initRes.TempMediaDir == "" {
+		t.Fatalf("unexpected initialize result: %+v", initRes)
+	}
+
+	// Cancel slow-1 via $/cancelRequest.
+	client.sendNotification("$/cancelRequest", map[string]any{"id": "slow-1"})
+	select {
+	case resp := <-slowCh:
+		if resp.Error == nil || resp.Error.Code != rpcCodeCancelled {
+			t.Fatalf("expected cancelled error (-32800), got %+v", resp)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled request did not reply")
+	}
+
+	// Shutdown must remove tempMediaDir and reject subsequent requests.
+	client.call("shutdown", map[string]any{}, nil)
+	if _, err := os.Stat(initRes.TempMediaDir); !os.IsNotExist(err) {
+		t.Fatalf("expected tempMediaDir %q removed on shutdown, err=%v", initRes.TempMediaDir, err)
+	}
+	afterShutdown := client.callRaw("config.get", map[string]any{})
+	if afterShutdown.Error == nil {
+		t.Fatal("expected error for request after shutdown")
+	}
+}
+
+func TestServeAskPassRoundTrip(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "grove.toml")
+	client := startTestServe(t, cfgPath, nil)
+	if client.srv.askPass == nil {
+		t.Fatal("expected askPass server to be initialized")
+	}
+
+	envMap := make(map[string]string)
+	for _, kv := range client.srv.askPass.Env() {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok {
+			envMap[k] = v
+		}
+	}
+	getenv := func(k string) string { return envMap[k] }
+
+	// 1. Successful secret prompt.
+	type helperRes struct {
+		handled bool
+		code    int
+		stdout  string
+	}
+	done := make(chan helperRes, 1)
+	go func() {
+		var out bytes.Buffer
+		handled, code := gitexec.RunAskPassHelper([]string{"Password for 'https://example.invalid':"}, getenv, &out)
+		done <- helperRes{handled: handled, code: code, stdout: out.String()}
+	}()
+
+	select {
+	case req := <-client.serverReqCh:
+		if req.Method != "askpass.prompt" {
+			t.Fatalf("expected askpass.prompt, got %q", req.Method)
+		}
+		var p struct {
+			Prompt string `json:"prompt"`
+			Secret bool   `json:"secret"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			t.Fatal(err)
+		}
+		if !p.Secret || !strings.Contains(p.Prompt, "Password") {
+			t.Fatalf("unexpected askpass params: %+v", p)
+		}
+		client.sendClientResponse(req.ID, map[string]any{"value": "super-secret-token", "cancelled": false}, nil)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for askpass.prompt server request")
+	}
+
+	res := <-done
+	if !res.handled || res.code != 0 || res.stdout != "super-secret-token\n" {
+		t.Fatalf("unexpected askpass helper result: %+v", res)
+	}
+	if strings.Contains(client.stderr.String(), "super-secret-token") {
+		t.Fatal("secret leaked into stderr")
+	}
+
+	// 2. Cancelled prompt.
+	go func() {
+		var out bytes.Buffer
+		handled, code := gitexec.RunAskPassHelper([]string{"Enter passphrase for key:"}, getenv, &out)
+		done <- helperRes{handled: handled, code: code, stdout: out.String()}
+	}()
+	select {
+	case req := <-client.serverReqCh:
+		client.sendClientResponse(req.ID, map[string]any{"value": "", "cancelled": true}, nil)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for second askpass.prompt")
+	}
+	res = <-done
+	if !res.handled || res.code == 0 || res.stdout != "" {
+		t.Fatalf("expected non-zero exit for cancelled askpass, got %+v", res)
+	}
+}
+
+func TestServeWorkspaceRepoDiffHistoryBranchWorktreeFlowStashHealthConfigAuth(t *testing.T) {
+	w := newTestWorkspace(t)
+	globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+
+	// Start with an empty config file to also exercise workspace.addRoot & config.save.
+	emptyCfgPath := filepath.Join(t.TempDir(), "serve-config.toml")
+	client := startTestServe(t, emptyCfgPath, nil)
+
+	var initRes struct {
+		ProtocolVersion string `json:"protocolVersion"`
+		GroveVersion    string `json:"groveVersion"`
+		ConfigPath      string `json:"configPath"`
+		TempMediaDir    string `json:"tempMediaDir"`
+	}
+	client.call("initialize", map[string]any{}, &initRes)
+	if initRes.ProtocolVersion != "1" || initRes.ConfigPath != emptyCfgPath {
+		t.Fatalf("unexpected initialize: %+v", initRes)
+	}
+
+	// workspace.addRoot -> workspace.scan -> workspace.refreshRepo
+	rootDir := filepath.Dir(filepath.Dir(w.dirty))
+	var addRootRes struct {
+		Config config.Config `json:"config"`
+	}
+	client.call("workspace.addRoot", map[string]any{"path": rootDir}, &addRootRes)
+	if !slices.Contains(addRootRes.Config.Roots, rootDir) {
+		t.Fatalf("root %q not added: %+v", rootDir, addRootRes.Config.Roots)
+	}
+
+	var scanRes struct {
+		Repos  []model.RepoSummary `json:"repos"`
+		Config config.Config       `json:"config"`
+	}
+	client.call("workspace.scan", map[string]any{}, &scanRes)
+	if len(scanRes.Repos) != 2 {
+		t.Fatalf("expected 2 repos from scan, got %d", len(scanRes.Repos))
+	}
+
+	var refreshRes struct {
+		Repo model.RepoSummary `json:"repo"`
+	}
+	client.call("workspace.refreshRepo", map[string]any{"repoPath": w.dirty}, &refreshRes)
+	if refreshRes.Repo.Path != w.dirty || refreshRes.Repo.StagedCount != 1 {
+		t.Fatalf("unexpected refreshRepo: %+v", refreshRes.Repo)
+	}
+
+	// Watcher notification test (on darwin/windows where RepoWatcher is active).
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		if client.srv.watchCoord != nil {
+			client.srv.watchCoord.Flush()
+		}
+		writeFile(t, w.clean, "watch-probe.txt", "hello watcher\n")
+		client.call("diff.stage", map[string]any{"repoPath": w.clean, "paths": []string{"watch-probe.txt"}}, nil)
+		deadline := time.After(4 * time.Second)
+		gotWatch := false
+		for !gotWatch {
+			select {
+			case n := <-client.notifCh:
+				if n.Method == "watcher.repoChanged" {
+					var wp struct {
+						Path string `json:"path"`
+					}
+					if json.Unmarshal(n.Params, &wp) == nil && wp.Path == w.clean {
+						gotWatch = true
+					}
+				}
+			case <-deadline:
+				t.Log("watcher.repoChanged did not fire within 4s (non-fatal on slow FS)")
+				gotWatch = true
+			}
+		}
+		client.call("diff.unstage", map[string]any{"repoPath": w.clean, "paths": []string{"watch-probe.txt"}}, nil)
+		client.call("diff.discardFiles", map[string]any{"repoPath": w.clean, "paths": []string{"watch-probe.txt"}}, nil)
+	}
+
+	// Setup local upstream remote for batchFetch, batchPullFF, diff.push, branch.pull, branch.tagPush.
+	remoteDir := filepath.Join(t.TempDir(), "upstream.git")
+	seedRepo(t, w.svc, remoteDir)
+	// Put remote on a detached HEAD or separate branch so we can push main cleanly, and advance main first.
+	writeFile(t, remoteDir, "baseline.go", "package baseline\n\nvar FromRemote = true\n")
+	if err := w.svc.Diff.StageFiles(t.Context(), remoteDir, []string{"baseline.go"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.Diff.Commit(t.Context(), remoteDir, diff.CommitOptions{Message: "Upstream advance"}); err != nil {
+		t.Fatal(err)
+	}
+	cleanCfgPath := filepath.Join(w.clean, ".git", "config")
+	curCfgBytes, err := os.ReadFile(cleanCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, w.clean, ".git/config", string(curCfgBytes)+fmt.Sprintf(
+		"[remote \"origin\"]\n\turl = %s\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n", remoteDir))
+
+	var batchFetchRes struct {
+		Result model.BatchResult `json:"result"`
+	}
+	client.call("workspace.batchFetch", map[string]any{"paths": []string{w.clean}}, &batchFetchRes)
+	if batchFetchRes.Result.Succeeded != 1 {
+		t.Fatalf("unexpected batchFetch result: %+v", batchFetchRes.Result)
+	}
+	// Verify batch.progress notification was emitted.
+	gotBatchNotif := false
+	for len(client.notifCh) > 0 {
+		n := <-client.notifCh
+		if n.Method == "batch.progress" {
+			var bp struct {
+				Done   int    `json:"done"`
+				Total  int    `json:"total"`
+				Repo   string `json:"repo"`
+				Status string `json:"status"`
+			}
+			if json.Unmarshal(n.Params, &bp) == nil && bp.Done == 1 && bp.Total == 1 && bp.Repo == w.clean && bp.Status == "succeeded" {
+				gotBatchNotif = true
+			}
+		}
+	}
+	if !gotBatchNotif {
+		t.Fatal("expected batch.progress notification from workspace.batchFetch")
+	}
+
+	var batchPullRes struct {
+		Result model.BatchResult `json:"result"`
+	}
+	client.call("workspace.batchPullFF", map[string]any{"paths": []string{w.clean}}, &batchPullRes)
+	if batchPullRes.Result.Succeeded != 1 {
+		t.Fatalf("unexpected batchPullFF result: %+v", batchPullRes.Result)
+	}
+
+	var cancelBatchRes struct {
+		Cancelled bool `json:"cancelled"`
+	}
+	client.call("workspace.cancelBatch", map[string]any{}, &cancelBatchRes)
+
+	// repo.loadSnapshot, repo.loadTags, repo.scanOperations
+	var snapRes struct {
+		Branches      []model.BranchInfo       `json:"Branches"`
+		Tags          []model.TagInfo          `json:"Tags"`
+		Commits       []model.CommitItem       `json:"Commits"`
+		HasMore       bool                     `json:"HasMore"`
+		Changes       []model.FileChange       `json:"Changes"`
+		Stashes       []model.StashItem        `json:"Stashes"`
+		Operation     model.RepoOperationState `json:"Operation"`
+		LFS           model.LFSStatus          `json:"LFS"`
+		Flow          model.GitFlowConfig      `json:"Flow"`
+		HasFlowBranch bool                     `json:"HasFlowBranch"`
+		FlowKind      model.GitFlowKind        `json:"FlowKind"`
+		FlowName      string                   `json:"FlowName"`
+	}
+	client.call("repo.loadSnapshot", map[string]any{"repoPath": w.dirty, "sort": "date", "limit": 10}, &snapRes)
+	if len(snapRes.Branches) == 0 || len(snapRes.Commits) == 0 || len(snapRes.Changes) < 3 {
+		t.Fatalf("unexpected repo.loadSnapshot: branches=%d commits=%d changes=%d", len(snapRes.Branches), len(snapRes.Commits), len(snapRes.Changes))
+	}
+
+	var opsRes struct {
+		Operations map[string]model.RepoOperationState `json:"operations"`
+	}
+	client.call("repo.scanOperations", map[string]any{"paths": []string{w.dirty, w.clean}}, &opsRes)
+	if len(opsRes.Operations) != 0 {
+		t.Fatalf("expected no active operations, got %+v", opsRes.Operations)
+	}
+
+	// diff.listChanges + text diff + diff.stageHunk / diff.discardHunk / diff.commit / diff.getContent
+	var changesRes struct {
+		Changes []model.FileChange `json:"changes"`
+	}
+	client.call("diff.listChanges", map[string]any{"repoPath": w.dirty}, &changesRes)
+	if len(changesRes.Changes) < 3 {
+		t.Fatalf("expected >= 3 changes, got %d", len(changesRes.Changes))
+	}
+
+	var textDiffRes struct {
+		Diff FileDiffDTO `json:"diff"`
+	}
+	client.call("diff.getFile", map[string]any{
+		"repoPath":  w.dirty,
+		"path":      "baseline.go",
+		"kind":      "working",
+		"staged":    false,
+		"highlight": true,
+	}, &textDiffRes)
+	if textDiffRes.Diff.Kind != model.DiffKindText || len(textDiffRes.Diff.Hunks) == 0 {
+		t.Fatalf("unexpected text diff: %+v", textDiffRes.Diff)
+	}
+
+	// Stage hunk then unstage hunk, then discard hunk.
+	hunk := textDiffRes.Diff.Hunks[0]
+	client.call("diff.stageHunk", map[string]any{"repoPath": w.dirty, "path": "baseline.go", "hunk": hunk, "staged": false}, nil)
+	var stagedTextDiff struct {
+		Diff FileDiffDTO `json:"diff"`
+	}
+	client.call("diff.getFile", map[string]any{"repoPath": w.dirty, "path": "baseline.go", "staged": true}, &stagedTextDiff)
+	if len(stagedTextDiff.Diff.Hunks) == 0 {
+		t.Fatal("expected staged hunk after diff.stageHunk")
+	}
+	client.call("diff.stageHunk", map[string]any{"repoPath": w.dirty, "path": "baseline.go", "hunk": stagedTextDiff.Diff.Hunks[0], "staged": true}, nil)
+	client.call("diff.discardHunk", map[string]any{"repoPath": w.dirty, "path": "baseline.go", "hunk": hunk}, nil)
+
+	// diff.getContent (HEAD, index, worktree, and binary)
+	var contentRes struct {
+		Content  string `json:"content"`
+		IsBinary bool   `json:"isBinary"`
+	}
+	client.call("diff.getContent", map[string]any{"repoPath": w.dirty, "ref": "HEAD", "path": "baseline.go"}, &contentRes)
+	if contentRes.IsBinary || !strings.Contains(contentRes.Content, "package baseline") {
+		t.Fatalf("unexpected HEAD content: %+v", contentRes)
+	}
+	client.call("diff.getContent", map[string]any{"repoPath": w.dirty, "ref": ":", "path": "staged.go"}, &contentRes)
+	if contentRes.IsBinary || !strings.Contains(contentRes.Content, "Staged = true") {
+		t.Fatalf("unexpected index content: %+v", contentRes)
+	}
+	client.call("diff.getContent", map[string]any{"repoPath": w.dirty, "ref": "", "path": "untracked.go"}, &contentRes)
+	if contentRes.IsBinary || !strings.Contains(contentRes.Content, "Untracked = true") {
+		t.Fatalf("unexpected worktree content: %+v", contentRes)
+	}
+
+	// CSV table diff + PNG image diff (zero base64!) + lazy diff.computePixel.
+	writeFile(t, w.clean, "items.csv", "id,name,cost\n1,sword,10\n2,shield,20\n")
+	oldPNG := makePNGBytes(t, 4, 4, color.RGBA{R: 10, G: 20, B: 30, A: 255}, nil, color.RGBA{})
+	if err := os.WriteFile(filepath.Join(w.clean, "sprite.png"), oldPNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	client.call("diff.stage", map[string]any{"repoPath": w.clean, "paths": []string{"items.csv", "sprite.png"}}, nil)
+	var c1Res struct {
+		Hash string `json:"hash"`
+	}
+	client.call("diff.commit", map[string]any{"repoPath": w.clean, "message": "Add media fixtures"}, &c1Res)
+	if c1Res.Hash == "" {
+		t.Fatal("expected commit hash")
+	}
+
+	// Binary check on sprite.png via diff.getContent
+	client.call("diff.getContent", map[string]any{"repoPath": w.clean, "ref": "HEAD", "path": "sprite.png"}, &contentRes)
+	if !contentRes.IsBinary || contentRes.Content != "" {
+		t.Fatalf("expected binary content indicator, got %+v", contentRes)
+	}
+
+	// Modify CSV and PNG in worktree.
+	writeFile(t, w.clean, "items.csv", "id,name,cost\n1,sword,15\n2,shield,20\n3,potion,5\n")
+	newPNG := makePNGBytes(t, 4, 4, color.RGBA{R: 10, G: 20, B: 30, A: 255}, &image.Point{X: 1, Y: 1}, color.RGBA{R: 250, G: 0, B: 0, A: 255})
+	if err := os.WriteFile(filepath.Join(w.clean, "sprite.png"), newPNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// CSV table diff
+	var csvDiffRes struct {
+		Diff FileDiffDTO `json:"diff"`
+	}
+	client.call("diff.getFile", map[string]any{"repoPath": w.clean, "path": "items.csv"}, &csvDiffRes)
+	if csvDiffRes.Diff.Kind != model.DiffKindTable || csvDiffRes.Diff.Table == nil || len(csvDiffRes.Diff.Table.Sheets) == 0 {
+		t.Fatalf("expected table diff for CSV, got %+v", csvDiffRes.Diff)
+	}
+
+	// PNG image diff: default skipPixelDiff=true, ZERO base64 in JSON, files inside tempMediaDir.
+	var imgDiffRes struct {
+		Diff FileDiffDTO `json:"diff"`
+	}
+	rawImgJSON := client.call("diff.getFile", map[string]any{"repoPath": w.clean, "path": "sprite.png"}, &imgDiffRes)
+	if strings.Contains(string(rawImgJSON), `"Data"`) || strings.Contains(string(rawImgJSON), `"DiffPNG"`) {
+		t.Fatalf("image diff JSON must not embed raw bytes/base64: %s", string(rawImgJSON))
+	}
+	if imgDiffRes.Diff.Kind != model.DiffKindImage || imgDiffRes.Diff.Image == nil {
+		t.Fatalf("expected image diff, got %+v", imgDiffRes.Diff)
+	}
+	img := imgDiffRes.Diff.Image
+	if img.OldPath == "" || img.NewPath == "" || img.DiffPNGPath != "" {
+		t.Fatalf("expected OldPath & NewPath set and lazy DiffPNGPath empty, got %+v", img)
+	}
+	if !strings.HasPrefix(img.OldPath, initRes.TempMediaDir) || !strings.HasPrefix(img.NewPath, initRes.TempMediaDir) {
+		t.Fatalf("image temp paths outside tempMediaDir %q: old=%q new=%q", initRes.TempMediaDir, img.OldPath, img.NewPath)
+	}
+	if gotOld, err := os.ReadFile(img.OldPath); err != nil || !bytes.Equal(gotOld, oldPNG) {
+		t.Fatalf("old media file mismatch: err=%v", err)
+	}
+	if gotNew, err := os.ReadFile(img.NewPath); err != nil || !bytes.Equal(gotNew, newPNG) {
+		t.Fatalf("new media file mismatch: err=%v", err)
+	}
+	if img.Old == nil || img.Old.Width != 4 || img.Old.Height != 4 || img.New == nil || img.New.Format != "png" {
+		t.Fatalf("unexpected image side metadata: old=%+v new=%+v", img.Old, img.New)
+	}
+
+	// Lazy diff.computePixel
+	var pixelRes struct {
+		DiffPNGPath    string  `json:"diffPngPath"`
+		ChangedPixels  int     `json:"changedPixels"`
+		TotalPixels    int     `json:"totalPixels"`
+		ChangedPercent float64 `json:"changedPercent"`
+	}
+	client.call("diff.computePixel", map[string]any{"repoPath": w.clean, "path": "sprite.png"}, &pixelRes)
+	if pixelRes.ChangedPixels != 1 || pixelRes.TotalPixels != 16 || pixelRes.DiffPNGPath == "" {
+		t.Fatalf("unexpected computePixel result: %+v", pixelRes)
+	}
+	if !strings.HasPrefix(pixelRes.DiffPNGPath, initRes.TempMediaDir) {
+		t.Fatalf("diffPngPath outside tempMediaDir: %q", pixelRes.DiffPNGPath)
+	}
+	if diffBytes, err := os.ReadFile(pixelRes.DiffPNGPath); err != nil || !bytes.HasPrefix(diffBytes, []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatalf("diffPngPath is not a valid PNG: err=%v", err)
+	}
+
+	// Stage & commit media edits, then test commit files & range files & commit/range diff & history.
+	client.call("diff.stage", map[string]any{"repoPath": w.clean, "paths": []string{"items.csv", "sprite.png"}}, nil)
+	var c2Res struct {
+		Hash string `json:"hash"`
+	}
+	client.call("diff.commit", map[string]any{"repoPath": w.clean, "message": "Update CSV and sprite"}, &c2Res)
+
+	var commitFilesRes struct {
+		Files []model.FileChange `json:"files"`
+	}
+	client.call("diff.getCommitFiles", map[string]any{"repoPath": w.clean, "commitHash": c2Res.Hash}, &commitFilesRes)
+	if len(commitFilesRes.Files) != 2 {
+		t.Fatalf("expected 2 commit files, got %d", len(commitFilesRes.Files))
+	}
+
+	var rangeFilesRes struct {
+		Files []model.FileChange `json:"files"`
+	}
+	client.call("diff.getRangeFiles", map[string]any{"repoPath": w.clean, "refA": c1Res.Hash, "refB": c2Res.Hash}, &rangeFilesRes)
+	if len(rangeFilesRes.Files) != 2 {
+		t.Fatalf("expected 2 range files, got %d", len(rangeFilesRes.Files))
+	}
+
+	// diff.getFile kind=commit & kind=range
+	client.call("diff.getFile", map[string]any{"repoPath": w.clean, "path": "items.csv", "kind": "commit", "commitHash": c2Res.Hash}, &csvDiffRes)
+	if csvDiffRes.Diff.Kind != model.DiffKindTable {
+		t.Fatalf("expected table diff for commit CSV, got %+v", csvDiffRes.Diff)
+	}
+	client.call("diff.getFile", map[string]any{"repoPath": w.clean, "path": "items.csv", "kind": "range", "refA": c1Res.Hash, "refB": c2Res.Hash}, &csvDiffRes)
+	if csvDiffRes.Diff.Kind != model.DiffKindTable {
+		t.Fatalf("expected table diff for range CSV, got %+v", csvDiffRes.Diff)
+	}
+
+	// history.listCommits (pagination) & history.searchCommits
+	var histRes struct {
+		Commits []model.CommitItem `json:"commits"`
+		HasMore bool               `json:"hasMore"`
+	}
+	client.call("history.listCommits", map[string]any{"repoPath": w.clean, "sort": "topo", "limit": 1, "skip": 0}, &histRes)
+	if len(histRes.Commits) != 1 || !histRes.HasMore {
+		t.Fatalf("expected paginated history (1 commit, hasMore=true), got len=%d hasMore=%v", len(histRes.Commits), histRes.HasMore)
+	}
+	var searchRes struct {
+		Commits []model.CommitItem `json:"commits"`
+	}
+	client.call("history.searchCommits", map[string]any{"repoPath": w.clean, "query": "sprite"}, &searchRes)
+	if len(searchRes.Commits) != 1 || searchRes.Commits[0].Hash != c2Res.Hash {
+		t.Fatalf("unexpected history search: %+v", searchRes.Commits)
+	}
+
+	// diff.buildMRURL (using an https remote in a temp repo)
+	mrRepo := filepath.Join(t.TempDir(), "mr-repo")
+	seedRepo(t, w.svc, mrRepo)
+	mrCfgBytes, err := os.ReadFile(filepath.Join(mrRepo, ".git", "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, mrRepo, ".git/config", string(mrCfgBytes)+"[remote \"origin\"]\n\turl = https://github.com/acme/grove.git\n")
+	client.call("branch.create", map[string]any{"repoPath": mrRepo, "name": "feat/rpc", "checkout": true}, nil)
+	var mrRes struct {
+		URL string `json:"url"`
+	}
+	client.call("diff.buildMRURL", map[string]any{"repoPath": mrRepo, "branch": "main"}, &mrRes)
+	if !strings.Contains(mrRes.URL, "github.com/acme/grove/compare/main...feat%2Frpc") {
+		t.Fatalf("unexpected MR URL: %q", mrRes.URL)
+	}
+
+	// Branches: create, checkout, stashAndSwitch, rename, merge, rebase, fastForward, cherryPick, tags, delete.
+	client.call("branch.create", map[string]any{"repoPath": w.clean, "name": "topic-a", "checkout": true}, nil)
+	writeFile(t, w.clean, "topic.txt", "from topic\n")
+	client.call("diff.stage", map[string]any{"repoPath": w.clean, "paths": []string{"topic.txt"}}, nil)
+	var topicCommit struct {
+		Hash string `json:"hash"`
+	}
+	client.call("diff.commit", map[string]any{"repoPath": w.clean, "message": "Topic commit"}, &topicCommit)
+
+	// Make worktree dirty, then stashAndSwitch back to main.
+	writeFile(t, w.clean, "dirty-switch.txt", "wip\n")
+	client.call("branch.stashAndSwitch", map[string]any{"repoPath": w.clean, "target": "main", "stashMessage": "auto switch wip"}, nil)
+
+	// Stash list, files, apply, pop, drop, create.
+	var stashListRes struct {
+		Stashes []model.StashItem `json:"stashes"`
+	}
+	client.call("stash.list", map[string]any{"repoPath": w.clean}, &stashListRes)
+	if len(stashListRes.Stashes) != 1 {
+		t.Fatalf("expected 1 stash after stashAndSwitch, got %d", len(stashListRes.Stashes))
+	}
+	var stashFilesRes struct {
+		Files []model.FileChange `json:"files"`
+	}
+	client.call("stash.files", map[string]any{"repoPath": w.clean, "ref": "stash@{0}"}, &stashFilesRes)
+	if len(stashFilesRes.Files) == 0 {
+		t.Fatal("expected stash files")
+	}
+	var stashDiffRes struct {
+		Diff FileDiffDTO `json:"diff"`
+	}
+	client.call("diff.getFile", map[string]any{"repoPath": w.clean, "path": "dirty-switch.txt", "kind": "stash", "stashRef": "stash@{0}"}, &stashDiffRes)
+	client.call("stash.pop", map[string]any{"repoPath": w.clean, "ref": "stash@{0}"}, nil)
+	client.call("stash.create", map[string]any{"repoPath": w.clean, "message": "manual stash", "includeUntracked": true}, nil)
+	client.call("stash.apply", map[string]any{"repoPath": w.clean, "ref": "stash@{0}"}, nil)
+	client.call("stash.drop", map[string]any{"repoPath": w.clean, "ref": "stash@{0}"}, nil)
+	client.call("diff.discardFiles", map[string]any{"repoPath": w.clean, "paths": []string{"dirty-switch.txt"}}, nil)
+
+	// Rename, fastForward, merge, cherryPick, delete, tagCreate/loadTags/tagDelete.
+	client.call("branch.rename", map[string]any{"repoPath": w.clean, "oldName": "topic-a", "newName": "topic-renamed"}, nil)
+	client.call("branch.create", map[string]any{"repoPath": w.clean, "name": "ff-target", "checkout": false}, nil)
+	client.call("branch.fastForward", map[string]any{"repoPath": w.clean, "branch": "ff-target", "target": "topic-renamed"}, nil)
+	client.call("branch.merge", map[string]any{"repoPath": w.clean, "source": "topic-renamed", "noFF": true}, nil)
+	client.call("branch.delete", map[string]any{"repoPath": w.clean, "name": "topic-renamed"}, nil)
+	client.call("branch.delete", map[string]any{"repoPath": w.clean, "name": "ff-target"}, nil)
+
+	// Create branch for rebase + cherryPick.
+	client.call("branch.create", map[string]any{"repoPath": w.clean, "name": "side", "checkout": true}, nil)
+	writeFile(t, w.clean, "side.txt", "side line\n")
+	client.call("diff.stage", map[string]any{"repoPath": w.clean, "paths": []string{"side.txt"}}, nil)
+	var sideCommit struct {
+		Hash string `json:"hash"`
+	}
+	client.call("diff.commit", map[string]any{"repoPath": w.clean, "message": "Side commit"}, &sideCommit)
+	client.call("branch.checkout", map[string]any{"repoPath": w.clean, "target": "main"}, nil)
+	client.call("branch.rebase", map[string]any{"repoPath": w.clean, "branch": "side", "onto": "main"}, nil)
+	client.call("branch.checkout", map[string]any{"repoPath": w.clean, "target": "main"}, nil)
+	client.call("branch.cherryPick", map[string]any{"repoPath": w.clean, "commitHash": sideCommit.Hash}, nil)
+	client.call("branch.delete", map[string]any{"repoPath": w.clean, "name": "side", "force": true}, nil)
+
+	// Conflict -> abortOp check.
+	client.call("branch.create", map[string]any{"repoPath": w.clean, "name": "conflict-branch", "checkout": true}, nil)
+	writeFile(t, w.clean, "conflict.txt", "branch version\n")
+	client.call("diff.stage", map[string]any{"repoPath": w.clean, "paths": []string{"conflict.txt"}}, nil)
+	client.call("diff.commit", map[string]any{"repoPath": w.clean, "message": "Conflict branch change"}, nil)
+	client.call("branch.checkout", map[string]any{"repoPath": w.clean, "target": "main"}, nil)
+	writeFile(t, w.clean, "conflict.txt", "main version\n")
+	client.call("diff.stage", map[string]any{"repoPath": w.clean, "paths": []string{"conflict.txt"}}, nil)
+	client.call("diff.commit", map[string]any{"repoPath": w.clean, "message": "Main change"}, nil)
+	var mergeConflictRes struct {
+		Result model.BranchOpResult `json:"result"`
+	}
+	client.call("branch.merge", map[string]any{"repoPath": w.clean, "source": "conflict-branch"}, &mergeConflictRes)
+	if !mergeConflictRes.Result.HasConflicts {
+		t.Fatalf("expected merge conflict, got %+v", mergeConflictRes.Result)
+	}
+	client.call("repo.scanOperations", map[string]any{"paths": []string{w.clean}}, &opsRes)
+	if !opsRes.Operations[w.clean].InProgress || !opsRes.Operations[w.clean].HasConflicts {
+		t.Fatalf("expected merge conflict in scanOperations, got %+v", opsRes.Operations)
+	}
+	client.call("branch.abortOp", map[string]any{"repoPath": w.clean}, nil)
+	client.call("branch.delete", map[string]any{"repoPath": w.clean, "name": "conflict-branch", "force": true}, nil)
+
+	// Tags
+	client.call("branch.tagCreate", map[string]any{"repoPath": w.clean, "name": "v0.1.0", "message": "Release 0.1.0"}, nil)
+	var tagsRes struct {
+		Tags []model.TagInfo `json:"tags"`
+	}
+	client.call("repo.loadTags", map[string]any{"repoPath": w.clean}, &tagsRes)
+	if len(tagsRes.Tags) != 1 || tagsRes.Tags[0].Name != "v0.1.0" {
+		t.Fatalf("unexpected tags: %+v", tagsRes.Tags)
+	}
+	client.call("branch.tagDelete", map[string]any{"repoPath": w.clean, "name": "v0.1.0"}, nil)
+
+	// Worktree: list, create, safeRemove.
+	wtPath := filepath.Join(t.TempDir(), "wt-feature")
+	var wtCreateRes struct {
+		Worktree model.WorktreeInfo `json:"worktree"`
+	}
+	client.call("worktree.create", map[string]any{
+		"repoPath":  w.clean,
+		"branch":    "wt-branch",
+		"path":      wtPath,
+		"newBranch": true,
+	}, &wtCreateRes)
+	var wtListRes struct {
+		Worktrees []model.WorktreeInfo `json:"worktrees"`
+	}
+	client.call("worktree.list", map[string]any{"repoPath": w.clean}, &wtListRes)
+	if len(wtListRes.Worktrees) != 2 {
+		t.Fatalf("expected 2 worktrees, got %d", len(wtListRes.Worktrees))
+	}
+	client.call("worktree.safeRemove", map[string]any{"repoPath": w.clean, "worktreePath": wtCreateRes.Worktree.Path, "deleteBranch": true}, nil)
+
+	// Git Flow: detect, init, start, finish.
+	var flowDetect struct {
+		Config model.GitFlowConfig `json:"config"`
+	}
+	client.call("gitflow.detect", map[string]any{"repoPath": w.clean}, &flowDetect)
+	if flowDetect.Config.Initialized {
+		t.Fatal("expected gitflow uninitialized initially")
+	}
+	client.call("gitflow.init", map[string]any{
+		"repoPath": w.clean,
+		"config": model.GitFlowConfig{
+			ProductionBranch: "main",
+			DevelopBranch:    "develop",
+			FeaturePrefix:    "feature/",
+			ReleasePrefix:    "release/",
+			HotfixPrefix:     "hotfix/",
+			TagPrefix:        "v",
+		},
+	}, &flowDetect)
+	if !flowDetect.Config.Initialized {
+		t.Fatalf("expected gitflow initialized: %+v", flowDetect.Config)
+	}
+	client.call("gitflow.start", map[string]any{"repoPath": w.clean, "kind": "feature", "name": "demo"}, nil)
+	client.call("repo.loadSnapshot", map[string]any{"repoPath": w.clean}, &snapRes)
+	if !snapRes.HasFlowBranch || snapRes.FlowKind != model.FlowFeature || snapRes.FlowName != "demo" {
+		t.Fatalf("expected active flow feature/demo in snapshot, got has=%v kind=%q name=%q", snapRes.HasFlowBranch, snapRes.FlowKind, snapRes.FlowName)
+	}
+	writeFile(t, w.clean, "flow.txt", "gitflow feature\n")
+	client.call("diff.stage", map[string]any{"repoPath": w.clean, "paths": []string{"flow.txt"}}, nil)
+	client.call("diff.commit", map[string]any{"repoPath": w.clean, "message": "Feature work"}, nil)
+	client.call("gitflow.finish", map[string]any{"repoPath": w.clean, "kind": "feature", "name": "demo", "deleteBranch": true}, nil)
+
+	// LFS: status (always works whether or not git-lfs is installed; track/untrack/files/locks/prune when installed).
+	var lfsStatusRes struct {
+		Status model.LFSStatus `json:"status"`
+	}
+	client.call("lfs.status", map[string]any{"repoPath": w.clean}, &lfsStatusRes)
+	if lfsStatusRes.Status.Installed {
+		client.call("lfs.track", map[string]any{"repoPath": w.clean, "pattern": "*.psd"}, nil)
+		client.call("lfs.status", map[string]any{"repoPath": w.clean}, &lfsStatusRes)
+		if !lfsStatusRes.Status.Enabled || !slices.Contains(lfsStatusRes.Status.TrackedPatterns, "*.psd") {
+			t.Fatalf("expected *.psd tracked in LFS status: %+v", lfsStatusRes.Status)
+		}
+		client.call("lfs.files", map[string]any{"repoPath": w.clean}, nil)
+		client.call("lfs.prune", map[string]any{"repoPath": w.clean, "dryRun": true}, nil)
+		client.call("lfs.untrack", map[string]any{"repoPath": w.clean, "pattern": "*.psd"}, nil)
+		client.call("diff.discardFiles", map[string]any{"repoPath": w.clean, "paths": []string{".gitattributes"}}, nil)
+	}
+
+	// Health: inspect & apply (dryRun).
+	var healthInspect struct {
+		Report model.HealthReport `json:"report"`
+	}
+	client.call("health.inspect", map[string]any{"repoPath": w.dirty}, &healthInspect)
+	if healthInspect.Report.RepoPath != w.dirty {
+		t.Fatalf("unexpected health.inspect: %+v", healthInspect.Report)
+	}
+	var healthApply struct {
+		Result model.MaintenanceResult `json:"result"`
+	}
+	client.call("health.apply", map[string]any{
+		"repoPath": w.dirty,
+		"options":  model.MaintenanceOptions{DryRun: true, CleanAgentRefs: true},
+	}, &healthApply)
+	if !healthApply.Result.DryRun {
+		t.Fatalf("unexpected health.apply: %+v", healthApply.Result)
+	}
+
+	// Config: get & save.
+	var cfgGetRes struct {
+		Config     config.Config `json:"config"`
+		ConfigPath string        `json:"configPath"`
+	}
+	client.call("config.get", map[string]any{}, &cfgGetRes)
+	cfgGetRes.Config.MaxScanDepth = 5
+	var cfgSaveRes struct {
+		Config config.Config `json:"config"`
+	}
+	client.call("config.save", map[string]any{"config": cfgGetRes.Config}, &cfgSaveRes)
+	if cfgSaveRes.Config.MaxScanDepth != 5 {
+		t.Fatalf("config.save did not persist MaxScanDepth=5: %+v", cfgSaveRes.Config)
+	}
+
+	// Auth: toolchainStatus, identityGet/Set, credentialsStore/List/Delete (file store in isolated temp GIT_CONFIG_GLOBAL), sshKeyGenerate/List/Test.
+	var tcRes struct {
+		Toolchain toolchainStatusDTO `json:"toolchain"`
+	}
+	client.call("auth.toolchainStatus", map[string]any{}, &tcRes)
+	if tcRes.Toolchain.GitPath == "" {
+		t.Fatalf("expected resolved GitPath in toolchainStatus: %+v", tcRes.Toolchain)
+	}
+
+	client.call("auth.identitySet", map[string]any{"name": "Sidecar Tester", "email": "sidecar@example.invalid"}, nil)
+	var idRes struct {
+		Identity struct {
+			Name  string `json:"Name"`
+			Email string `json:"Email"`
+		} `json:"identity"`
+	}
+	client.call("auth.identityGet", map[string]any{}, &idRes)
+	if idRes.Identity.Name != "Sidecar Tester" || idRes.Identity.Email != "sidecar@example.invalid" {
+		t.Fatalf("unexpected identity: %+v", idRes.Identity)
+	}
+
+	// Configure an isolated file-backed git credential helper in the temp global gitconfig.
+	credFile := filepath.Join(t.TempDir(), "git-credentials")
+	if err := os.WriteFile(globalCfg, []byte(fmt.Sprintf("[user]\n\tname = Sidecar Tester\n\temail = sidecar@example.invalid\n[credential]\n\thelper = store --file=%s\n", filepath.ToSlash(credFile))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client.call("auth.credentialsStore", map[string]any{
+		"url":      "https://git.example.invalid",
+		"username": "alice",
+		"password": "pat-secret-value",
+	}, nil)
+	var credListRes struct {
+		Helper struct {
+			Helper string `json:"Helper"`
+		} `json:"helper"`
+		Entries []struct {
+			Found    bool   `json:"Found"`
+			Host     string `json:"Host"`
+			Username string `json:"Username"`
+		} `json:"entries"`
+	}
+	client.call("auth.credentialsList", map[string]any{"host": "git.example.invalid"}, &credListRes)
+	if len(credListRes.Entries) != 1 || !credListRes.Entries[0].Found || credListRes.Entries[0].Username != "alice" {
+		t.Fatalf("unexpected credentialsList after store: %+v", credListRes)
+	}
+	client.call("auth.credentialsDelete", map[string]any{"url": "https://git.example.invalid", "username": "alice"}, nil)
+	client.call("auth.credentialsList", map[string]any{"host": "git.example.invalid"}, &credListRes)
+	if len(credListRes.Entries) != 1 || credListRes.Entries[0].Found {
+		t.Fatalf("expected credential deleted, got %+v", credListRes)
+	}
+
+	sshDir := t.TempDir()
+	var sshGenRes struct {
+		Key struct {
+			Name      string `json:"Name"`
+			KeyType   string `json:"KeyType"`
+			PublicKey string `json:"PublicKey"`
+		} `json:"key"`
+	}
+	client.call("auth.sshKeyGenerate", map[string]any{
+		"name":    "id_test_ed25519",
+		"comment": "sidecar@example.invalid",
+		"dir":     sshDir,
+	}, &sshGenRes)
+	if sshGenRes.Key.Name != "id_test_ed25519" || sshGenRes.Key.KeyType != "ssh-ed25519" {
+		t.Fatalf("unexpected generated SSH key: %+v", sshGenRes.Key)
+	}
+	var sshListRes struct {
+		Keys []struct {
+			Name string `json:"Name"`
+		} `json:"keys"`
+	}
+	client.call("auth.sshKeysList", map[string]any{"dir": sshDir}, &sshListRes)
+	if len(sshListRes.Keys) != 1 || sshListRes.Keys[0].Name != "id_test_ed25519" {
+		t.Fatalf("unexpected sshKeysList: %+v", sshListRes.Keys)
+	}
+	if resp := client.callRaw("auth.sshKeyTest", map[string]any{"host": "-invalid-host"}); resp.Error == nil {
+		t.Fatal("expected error for invalid ssh host")
+	}
+
+	// Unknown method returns -32601.
+	if resp := client.callRaw("does.notExist", map[string]any{}); resp.Error == nil || resp.Error.Code != rpcCodeMethodNotFound {
+		t.Fatalf("expected method not found (-32601), got %+v", resp)
+	}
+
+	// Clean shutdown cleans tempMediaDir.
+	client.call("shutdown", map[string]any{}, nil)
+	if _, err := os.Stat(initRes.TempMediaDir); !os.IsNotExist(err) {
+		t.Fatalf("expected tempMediaDir removed on shutdown, err=%v", err)
+	}
+}
