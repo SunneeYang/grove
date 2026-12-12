@@ -17,6 +17,7 @@ const (
 	frameLengthMask     uint32 = ^frameFlagCompressed
 
 	minCompressBytes = 512
+	writeChunkBytes  = 4 << 10
 )
 
 var flateWriterPool = sync.Pool{
@@ -84,16 +85,20 @@ func compressDeflate(src []byte) ([]byte, error) {
 }
 
 func writeFrameBodyWithFlags(w io.Writer, body []byte, compressed bool) error {
+	return writeFrameBodyWithProgress(w, body, compressed, nil)
+}
+
+func writeFrameBodyWithProgress(w io.Writer, body []byte, compressed bool, onProgress func()) error {
 	hdrVal := uint32(len(body))
 	if compressed {
 		hdrVal |= frameFlagCompressed
 	}
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], hdrVal)
-	if err := writeAll(w, hdr[:]); err != nil {
+	if err := writeAllProgress(w, hdr[:], onProgress); err != nil {
 		return err
 	}
-	return writeAll(w, body)
+	return writeAllProgress(w, body, onProgress)
 }
 
 // ReadFrame reads a single length-prefixed JSON frame from r, enforcing frame size limits before allocation.
@@ -118,7 +123,8 @@ func ReadFrame(r io.Reader) (Frame, error) {
 	}
 	payload := buf
 	if compressed {
-		zr := flate.NewReader(bytes.NewReader(buf))
+		br := bytes.NewReader(buf)
+		zr := flate.NewReader(br)
 		decompressed, err := io.ReadAll(io.LimitReader(zr, int64(MaxPayloadFrameBytes)+1))
 		closeErr := zr.Close()
 		if err != nil {
@@ -129,6 +135,9 @@ func ReadFrame(r io.Reader) (Frame, error) {
 		}
 		if closeErr != nil {
 			return Frame{}, fmt.Errorf("%w: decompress frame: %v", ErrInvalidFrame, closeErr)
+		}
+		if br.Len() != 0 {
+			return Frame{}, fmt.Errorf("%w: trailing bytes after compressed frame", ErrInvalidFrame)
 		}
 		payload = decompressed
 	}
@@ -146,9 +155,16 @@ func ReadFrame(r io.Reader) (Frame, error) {
 	return frame, nil
 }
 
-func writeAll(w io.Writer, data []byte) error {
+func writeAllProgress(w io.Writer, data []byte, onProgress func()) error {
 	for len(data) > 0 {
-		n, err := w.Write(data)
+		chunk := data
+		if len(chunk) > writeChunkBytes {
+			chunk = chunk[:writeChunkBytes]
+		}
+		n, err := w.Write(chunk)
+		if n > 0 && onProgress != nil {
+			onProgress()
+		}
 		if err != nil {
 			return err
 		}

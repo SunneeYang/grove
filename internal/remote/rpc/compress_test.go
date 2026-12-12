@@ -265,6 +265,45 @@ func TestCorruptCompressedPayloadFailsWithErrInvalidFrame(t *testing.T) {
 	}
 }
 
+func TestCompressedFrameRejectsTrailingBytes(t *testing.T) {
+	frame := Frame{
+		Type:   FrameResponse,
+		ID:     12,
+		Result: json.RawMessage(`"` + strings.Repeat("valid-compressible-payload-", 40) + `"`),
+	}
+	body, compressed, err := encodeFrame(frame, true)
+	if err != nil {
+		t.Fatalf("encodeFrame: %v", err)
+	}
+	if !compressed {
+		t.Fatal("expected frame to be compressed")
+	}
+
+	// Valid compressed frame with zero trailing bytes succeeds.
+	var validWire bytes.Buffer
+	if err := writeFrameBodyWithFlags(&validWire, body, true); err != nil {
+		t.Fatalf("writeFrameBodyWithFlags: %v", err)
+	}
+	got, err := ReadFrame(&validWire)
+	if err != nil {
+		t.Fatalf("ReadFrame valid compressed frame: %v", err)
+	}
+	if got.ID != frame.ID || !bytes.Equal(got.Result, frame.Result) {
+		t.Fatalf("decoded frame mismatch: got id=%d len=%d, want id=%d len=%d", got.ID, len(got.Result), frame.ID, len(frame.Result))
+	}
+
+	// Appending 1 trailing byte and bumping header length by 1 must fail with ErrInvalidFrame.
+	var junkWire bytes.Buffer
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], frameFlagCompressed|uint32(len(body)+1))
+	junkWire.Write(hdr[:])
+	junkWire.Write(body)
+	junkWire.WriteByte(0x00)
+	if _, err := ReadFrame(&junkWire); !errors.Is(err, ErrInvalidFrame) || !strings.Contains(err.Error(), "trailing") {
+		t.Fatalf("trailing junk err = %v, want ErrInvalidFrame with trailing error", err)
+	}
+}
+
 func TestHelloAndAskPassNeverCompressed(t *testing.T) {
 	bigText := strings.Repeat("compressible-secret-payload-", 128)
 
