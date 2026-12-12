@@ -632,9 +632,9 @@ func (m *app) openInKey(d *dialog, k string) tea.Cmd {
 	m.dialog = nil
 	switch item.action {
 	case "settings-tools":
-		return m.openSettings(settingsTools)
+		return m.openSettings(settingsWorkflow)
 	case "remote-settings":
-		return m.openSettings(settingsRemote)
+		return m.openSettings(settingsHosts)
 	}
 	if m.active.target() == "" {
 		m.setNotice("Select a repository or worktree first.", nil)

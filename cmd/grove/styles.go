@@ -30,6 +30,8 @@ var (
 	tuiAccent         = adaptive("#0D9488", "#14B8A6")
 	tuiAccentText     = adaptive("#071715", "#071715")
 	tuiAccentSubtle   = adaptive("#E7F5F3", "#132B2B")
+	tuiHostRemote     = adaptive("#1D4ED8", "#60A5FA")
+	tuiHostRemoteBg   = adaptive("#EFF6FF", "#162033")
 	tuiSelectedBg     = adaptive("#E7F5F3", "#132B2B")
 	tuiSelectedBgDim  = adaptive("#F0F1F3", "#1C1E23")
 	tuiAdded          = adaptive("#1A7F37", "#34D399")
@@ -95,6 +97,8 @@ type Styles struct {
 	TabInactive       lipgloss.Style
 	HeaderMeta        lipgloss.Style
 	FilterBadge       lipgloss.Style
+	HostRemoteBadge   lipgloss.Style
+	HostRemoteAccent  lipgloss.Style
 	HeaderRule        lipgloss.Style
 	PaneDivider       lipgloss.Style
 	PaneDividerActive lipgloss.Style
@@ -152,6 +156,8 @@ func NewStyles() Styles {
 		TabInactive:       lipgloss.NewStyle().Foreground(tuiTextSecondary),
 		HeaderMeta:        lipgloss.NewStyle().Foreground(tuiTextSecondary),
 		FilterBadge:       lipgloss.NewStyle().Bold(true).Foreground(tuiAccent),
+		HostRemoteBadge:   lipgloss.NewStyle().Bold(true).Foreground(tuiHostRemote).Background(tuiHostRemoteBg),
+		HostRemoteAccent:  lipgloss.NewStyle().Bold(true).Foreground(tuiHostRemote),
 		HeaderRule:        lipgloss.NewStyle().Foreground(tuiBorderSubtle),
 		PaneDivider:       lipgloss.NewStyle().Foreground(tuiBorderSubtle),
 		PaneDividerActive: lipgloss.NewStyle().Foreground(tuiAccent),
@@ -210,6 +216,7 @@ func (s Styles) WithRowBg(bg lipgloss.AdaptiveColor) Styles {
 	s.FoldGlyph = s.FoldGlyph.Background(bg)
 	s.GraftRail = s.GraftRail.Background(bg)
 	s.RepoName = s.RepoName.Background(bg)
+	s.HostRemoteAccent = s.HostRemoteAccent.Background(bg)
 	s.Branch = s.Branch.Background(bg)
 	s.BranchDetached = s.BranchDetached.Background(bg)
 	s.StagedCount = s.StagedCount.Background(bg)

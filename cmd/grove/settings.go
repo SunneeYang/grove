@@ -15,22 +15,33 @@ import (
 
 	groveapp "grove/internal/app"
 	"grove/internal/config"
+	"grove/internal/core/model"
 	"grove/internal/core/workspace"
 )
 
 const (
-	settingsAppearance = iota
-	settingsWorkspace
-	settingsTools
-	settingsHealth
-	settingsShortcuts
+	settingsHosts = iota
 	settingsGitAuth
-	settingsRemote
+	settingsWorkflow
+	settingsHealth
+	settingsAppearance
+	settingsShortcuts
 )
 
-var settingsTabs = [...]string{"Appearance", "Workspace", "Tools & Diff", "Health", "Shortcuts", "Git & Auth", "Remote"}
-var compactSettingsTabs = [...]string{"Appear", "Work", "Tools", "Health", "Keys", "Git", "Remote"}
+var settingsTabs = [...]string{"Hosts & Roots", "Git & Auth", "Workflow & Diff", "Health & Scan", "Appearance", "Shortcuts"}
+var compactSettingsTabs = [...]string{"Hosts", "Git", "Flow", "Health", "Appear", "Keys"}
 var appearanceModes = []string{"system", "light", "dark"}
+var pullStrategyChoices = []string{"rebase", "ff_only", "merge"}
+var historySortChoices = []string{"date", "topo"}
+
+var settingsNavGroups = [...]struct {
+	title string
+	tabs  []int
+}{
+	{"Workspace", []int{settingsHosts, settingsGitAuth}},
+	{"Workflow", []int{settingsWorkflow, settingsHealth}},
+	{"App", []int{settingsAppearance, settingsShortcuts}},
+}
 
 type settingsState struct {
 	next       config.Config
@@ -45,6 +56,7 @@ type settingEdit struct {
 }
 
 type settingField struct {
+	section      string
 	label, value string
 	set          func(string) error
 	action       func() tea.Cmd
@@ -64,7 +76,7 @@ func settingsWidth(w int) int {
 
 func (m *app) openSettings(tab int) tea.Cmd {
 	m.dialog = &dialog{kind: "settings", settings: &settingsState{next: m.cfg.Clone(), tab: tab, rail: settingsWidth(m.width) >= 62}}
-	if tab == settingsTools || tab == settingsGitAuth || tab == settingsRemote {
+	if tab == settingsHosts || tab == settingsGitAuth || tab == settingsWorkflow {
 		m.dialog.settings.rail = false
 	}
 	var cmds []tea.Cmd
@@ -77,7 +89,7 @@ func (m *app) openSettings(tab int) tea.Cmd {
 			cmds = append(cmds, cmd)
 		}
 	}
-	if tab == settingsRemote {
+	if tab == settingsHosts {
 		if cmd := m.loadRemoteSettings(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -91,7 +103,7 @@ func (m *app) onSettingsTabEntered(tab int) tea.Cmd {
 		if !m.gitAuth.loaded && !m.gitAuth.loading {
 			return m.loadGitAuth()
 		}
-	case settingsRemote:
+	case settingsHosts:
 		if m.remoteSettings == nil || (!m.remoteSettings.loaded && !m.remoteSettings.loading) {
 			return m.loadRemoteSettings()
 		}
@@ -140,6 +152,14 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 			m.toggleSplit()
 		}
 	}
+	historySortChanged := old != nil && old.UI.HistorySort != next.UI.HistorySort
+	if historySortChanged {
+		if next.UI.HistorySort == "topo" {
+			m.stage.sort = model.SortByTopo
+		} else {
+			m.stage.sort = model.SortByDate
+		}
+	}
 	if old == nil || old.UI.RepoSort != next.UI.RepoSort ||
 		!slices.Equal(old.Groups.HiddenRepos, next.Groups.HiddenRepos) ||
 		!slices.Equal(old.Groups.HiddenDirs, next.Groups.HiddenDirs) ||
@@ -163,10 +183,17 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 		return tea.Batch(cmds...)
 	}
 	if changes.Diff || old.UI.IgnoreWhitespace != next.UI.IgnoreWhitespace {
-		return tea.Batch(m.loadPatch(false), remoteCmd)
+		cmds := []tea.Cmd{m.loadPatch(false), remoteCmd}
+		if historySortChanged && m.active.target() != "" {
+			cmds = append(cmds, m.loadGraph(false))
+		}
+		return tea.Batch(cmds...)
 	}
 	if old.UI.HideFormatting != next.UI.HideFormatting || old.UI.IgnoreComments != next.UI.IgnoreComments {
 		m.applyDiffFilters()
+	}
+	if historySortChanged && m.active.target() != "" {
+		return tea.Batch(m.loadGraph(false), remoteCmd)
 	}
 	return remoteCmd
 }
@@ -278,22 +305,27 @@ func (m *app) settingsFields(state *settingsState) []settingField {
 			set: func(s string) error { *value = s == "true"; return nil }}
 	}
 	switch state.tab {
-	case settingsAppearance:
-		return []settingField{{label: "Theme", value: c.UI.Appearance, choices: appearanceModes}}
-	case settingsWorkspace:
-		fields := make([]settingField, 0, len(c.Roots)+7)
+	case settingsHosts:
+		fields := make([]settingField, 0, len(c.Roots)+10)
 		for i := range c.Roots {
 			fields = append(fields, text("Workspace root", &c.Roots[i]))
 		}
-		return append(fields,
-			number("Max scan depth", &c.MaxScanDepth),
-			number("Scan concurrency", &c.ScanConcurrency),
-			number("Fetch concurrency", &c.FetchConcurrency),
-			text("Worktree template", &c.WorktreeTemplate),
+		fields = append(fields,
 			list("Hidden repos", &c.Groups.HiddenRepos),
 			list("Hidden dirs", &c.Groups.HiddenDirs),
-			list("Group order", &c.Groups.Order))
-	case settingsTools:
+			list("Group order", &c.Groups.Order),
+		)
+		if len(fields) > 0 {
+			fields[0].section = "This computer"
+		}
+		return append(fields, m.remoteSettingsFields(m.dialog, state)...)
+	case settingsGitAuth:
+		fields := m.gitAuthFields(m.dialog, state)
+		if defaultText(c.Git.Source, config.GitSourceAuto) != config.GitSourceCustom {
+			fields = slices.DeleteFunc(fields, func(f settingField) bool { return f.label == "Custom git path" })
+		}
+		return fields
+	case settingsWorkflow:
 		var apps workspace.InstalledApps
 		if m.apps != nil {
 			apps = *m.apps
@@ -303,17 +335,37 @@ func (m *app) settingsFields(state *settingsState) []settingField {
 			field.app, field.apps = true, installed
 			return field
 		}
+		editor := app("Default editor", &c.External.Editor, apps.Editors)
+		editor.section = "External apps"
+		pull := settingField{
+			section: "Sync & history",
+			label:   "Default pull mode",
+			value:   defaultText(c.UI.PullStrategy, "rebase"),
+			choices: pullStrategyChoices,
+			set:     func(s string) error { c.UI.PullStrategy = s; return nil },
+		}
+		sortOrder := settingField{
+			label:   "Commit sort order",
+			value:   defaultText(c.UI.HistorySort, "date"),
+			choices: historySortChoices,
+			set:     func(s string) error { c.UI.HistorySort = s; return nil },
+		}
 		mode := text("Default diff mode", &c.UI.DiffMode)
+		mode.section = "Diff display"
+		mode.value = defaultText(c.UI.DiffMode, config.DiffSideBySide)
 		mode.choices = []string{config.DiffUnified, config.DiffSideBySide}
 		return []settingField{
-			app("Default editor", &c.External.Editor, apps.Editors),
+			editor,
 			app("External Git GUI", &c.External.GitGUI, apps.GitGUIs),
 			app("Terminal", &c.External.Terminal, apps.Terminals),
 			list("Extra editors", &c.External.ExtraEditors),
+			pull,
+			sortOrder,
+			text("Worktree template", &c.WorktreeTemplate),
+			mode,
 			flag("Ignore whitespace (-w)", &c.UI.IgnoreWhitespace),
 			flag("Hide formatting hunks", &c.UI.HideFormatting),
 			flag("Ignore comment hunks", &c.UI.IgnoreComments),
-			mode,
 			{label: "Max file bytes", value: strconv.FormatInt(c.Diff.MaxFileBytes, 10), set: func(s string) error {
 				n, err := strconv.ParseInt(s, 10, 64)
 				if err != nil || n <= 0 {
@@ -325,16 +377,22 @@ func (m *app) settingsFields(state *settingsState) []settingField {
 			number("Max file lines", &c.Diff.MaxFileLines),
 		}
 	case settingsHealth:
+		depth := number("Max scan depth", &c.MaxScanDepth)
+		depth.section = "Scanning"
+		warnGit := number("Warn .git size (MB)", &c.Health.WarnGitMB)
+		warnGit.section = "Health thresholds"
 		return []settingField{
-			number("Warn .git size (MB)", &c.Health.WarnGitMB),
+			depth,
+			number("Scan concurrency", &c.ScanConcurrency),
+			number("Fetch concurrency", &c.FetchConcurrency),
+			list("Skip dirs", &c.SkipDirs),
+			warnGit,
 			number("Warn LFS size (MB)", &c.Health.WarnLFSmb),
 			number("fsmonitor min files", &c.Health.FSMonitorMinFiles),
 			list("Cleanable ref prefixes", &c.Health.CleanableRefPrefixes),
 		}
-	case settingsGitAuth:
-		return m.gitAuthFields(m.dialog, state)
-	case settingsRemote:
-		return m.remoteSettingsFields(m.dialog, state)
+	case settingsAppearance:
+		return []settingField{{label: "Theme", value: c.UI.Appearance, choices: appearanceModes}}
 	}
 	return nil
 }
@@ -419,12 +477,12 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 			if s.tab == settingsGitAuth {
 				return m.loadGitAuth()
 			}
-			if s.tab == settingsRemote {
+			if s.tab == settingsHosts {
 				return m.loadRemoteSettings()
 			}
 		}
 	}
-	if d.kind == "onboarding" || s.tab == settingsWorkspace && !s.rail {
+	if d.kind == "onboarding" || s.tab == settingsHosts && !s.rail {
 		switch k {
 		case "a":
 			s.edit = &settingEdit{label: "Workspace path", apply: s.addRoot}
@@ -462,6 +520,9 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	fields := m.settingsFields(s)
+	if len(fields) > 0 && s.index >= len(fields) {
+		s.index = len(fields) - 1
+	}
 	if index, ok := listMove(k, s.index, len(fields), 8); ok {
 		s.index = index
 		return nil
@@ -480,6 +541,9 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 			return m.setAppearance(next)
 		}
 		d.err = field.set(next)
+		if nextFields := m.settingsFields(s); len(nextFields) > 0 && s.index >= len(nextFields) {
+			s.index = len(nextFields) - 1
+		}
 	} else if k == "enter" {
 		if field.action != nil {
 			return field.action()
@@ -580,11 +644,9 @@ func (m *app) settingsContent(d *dialog, w int) (string, string, []string, int, 
 	if d.err != nil {
 		capacity = max(0, capacity-1)
 	}
-	lines, selected := m.settingsFieldRows(s, max(1, fieldW), capacity)
+	lines, selected, _ := m.settingsFieldRows(s, max(1, fieldW), capacity)
 	if wide {
-		nav := choiceRows(settingsTabs[:], s.tab, 18, styles, func(rs Styles, label string) string {
-			return rs.RepoRow.Render(label)
-		})
+		nav, _ := settingsNavRows(s.tab, capacity, styles)
 		h := min(capacity, max(len(nav), len(lines)))
 		nav, lines = fillLines(nav, 18, h), fillLines(lines, fieldW, h)
 		for i := range lines {
@@ -629,15 +691,90 @@ func settingsLabelWidth(tab, w int) int {
 	return min(25, max(12, w/2))
 }
 
-func (m *app) settingsFieldRows(s *settingsState, w, h int) ([]string, int) {
+func settingsNavRows(selected, capacity int, s Styles) ([]string, []int) {
+	const w = 18
+	if capacity > 0 && capacity < len(settingsTabs)+len(settingsNavGroups) {
+		rows := choiceRows(settingsTabs[:], selected, w, s, func(rs Styles, label string) string {
+			return rs.RepoRow.Render(label)
+		})
+		tabs := make([]int, len(settingsTabs))
+		for i := range tabs {
+			tabs[i] = i
+		}
+		return rows, tabs
+	}
+	gaps := capacity <= 0 || capacity >= len(settingsTabs)+len(settingsNavGroups)*2-1
+	rows := make([]string, 0, len(settingsTabs)+len(settingsNavGroups)*2)
+	tabs := make([]int, 0, len(settingsTabs)+len(settingsNavGroups)*2)
+	for gi, g := range settingsNavGroups {
+		if gi > 0 && gaps {
+			rows = append(rows, fit("", w))
+			tabs = append(tabs, -1)
+		}
+		rows = append(rows, fitStyled("  "+s.Muted.Render(g.title), w, s.RowSpace))
+		tabs = append(tabs, -1)
+		for _, tab := range g.tabs {
+			rs, mark := rowStyle(s, tab == selected, true)
+			rows = append(rows, fitStyled(mark+rs.RepoRow.Render(settingsTabs[tab]), w, rs.RowSpace))
+			tabs = append(tabs, tab)
+		}
+	}
+	return rows, tabs
+}
+
+func settingsChoiceLabel(v string) string {
+	switch v {
+	case config.DiffSideBySide:
+		return "Side by side"
+	case config.DiffUnified:
+		return "Unified"
+	case "rebase":
+		return "Rebase"
+	case "ff_only":
+		return "Fast-forward only"
+	case "merge":
+		return "Merge"
+	case "date":
+		return "By date"
+	case "topo":
+		return "Topological"
+	default:
+		return terminalText(v)
+	}
+}
+
+func (m *app) settingsFieldRows(s *settingsState, w, h int) ([]string, int, []int) {
 	if s.tab == settingsShortcuts {
 		lines := helpRows(w)
 		start := min(s.index, max(0, len(lines)-h))
-		return lines[start:min(len(lines), start+h)], 0
+		visible := lines[start:min(len(lines), start+h)]
+		lineFields := make([]int, len(visible))
+		for i := range lineFields {
+			lineFields[i] = -1
+		}
+		return visible, 0, lineFields
 	}
 	fields, styles := m.settingsFields(s), m.styles
-	lines := make([]string, 0, len(fields)+4)
+	lines := make([]string, 0, len(fields)+12)
+	lineFields := make([]int, 0, len(fields)+12)
+	appendLine := func(line string, fieldIdx int) {
+		lines = append(lines, line)
+		lineFields = append(lineFields, fieldIdx)
+	}
+	if s.tab == settingsGitAuth {
+		appendLine(styles.Muted.Render(clip("Local computer Git toolchain & auth", w)), -1)
+	}
+	selectedLine := 0
 	for i, field := range fields {
+		if field.section != "" {
+			if len(lines) > 0 {
+				appendLine("", -1)
+			}
+			appendLine(styles.GroupHeader.Render(clip(field.section, w)), -1)
+		}
+		if i == s.index {
+			selectedLine = len(lines)
+		}
 		rs, mark := rowStyle(styles, i == s.index, !s.rail || settingsWidth(m.width) < 62)
 		label, display := field.label, terminalText(field.value)
 		if s.tab == settingsAppearance {
@@ -649,17 +786,15 @@ func (m *app) settingsFieldRows(s *settingsState, w, h int) ([]string, int) {
 			display = strings.Join(parts, "  ")
 		} else if field.value == "true" || field.value == "false" {
 			label, display = checkLabel(rs, field.value == "true", label), ""
-		} else if field.value == config.DiffSideBySide && len(field.choices) == 2 {
-			display = "Side by side"
-		} else if field.value == config.DiffUnified && len(field.choices) == 2 {
-			display = "Unified"
+		} else if len(field.choices) > 0 {
+			display = settingsChoiceLabel(field.value)
 		}
 		prefix := mark + rs.RepoName.Render(label)
 		column := settingsLabelWidth(s.tab, w)
 		if display != "" {
 			prefix = fitStyled(prefix, column, rs.RowSpace) + rs.RowSpace.Render(" ") + display
 		}
-		lines = append(lines, fitStyled(prefix, w, rs.RowSpace))
+		appendLine(fitStyled(prefix, w, rs.RowSpace), i)
 	}
 	switch s.tab {
 	case settingsAppearance:
@@ -668,12 +803,19 @@ func (m *app) settingsFieldRows(s *settingsState, w, h int) ([]string, int) {
 			lipgloss.NewStyle().Foreground(tuiSynFunction).Render("LoadConfig(") +
 			lipgloss.NewStyle().Foreground(tuiSynString).Background(tuiAddedWordBg).Render("\"config.toml\"") + ")"
 		preview = onSurface(fit(preview, w), tuiAddedBg)
-		lines = append(lines, "", styles.GroupHeader.Render("LIVE PREVIEW"),
-			onSurface(fit(styles.RepoName.Render(" grove / main")+"   "+styles.Muted.Render("3 changed files")+"   "+styles.RenderAheadBehind(2, 0), w), tuiBgCanvas), preview)
-	case settingsWorkspace:
-		lines = append(lines, "", styles.Muted.Render("[a] Add path   [.] Current dir   [d] Remove"))
+		appendLine("", -1)
+		appendLine(styles.GroupHeader.Render("LIVE PREVIEW"), -1)
+		appendLine(onSurface(fit(styles.RepoName.Render(" grove / main")+"   "+styles.Muted.Render("3 changed files")+"   "+styles.RenderAheadBehind(2, 0), w), tuiBgCanvas), -1)
+		appendLine(preview, -1)
+	case settingsHosts:
+		appendLine("", -1)
+		appendLine(styles.Muted.Render(clip("[a] Add path   [.] Current dir   [d] Remove", w)), -1)
+		for _, line := range m.remoteSettingsSummaryLines(s, w) {
+			appendLine(line, -1)
+		}
 	case settingsHealth:
-		lines = append(lines, "", styles.GroupHeader.Render("PROTECTED REFS"))
+		appendLine("", -1)
+		appendLine(styles.GroupHeader.Render("PROTECTED REFS"), -1)
 		protected := config.Default().Health.ProtectedRefPrefixes
 		for _, prefix := range s.next.Health.ProtectedRefPrefixes {
 			if !slices.Contains(protected, prefix) {
@@ -681,13 +823,17 @@ func (m *app) settingsFieldRows(s *settingsState, w, h int) ([]string, int) {
 			}
 		}
 		for _, line := range wrapText(terminalText(strings.Join(protected, ", ")), w) {
-			lines = append(lines, styles.Muted.Render(line))
+			appendLine(styles.Muted.Render(line), -1)
 		}
 	case settingsGitAuth:
-		lines = append(lines, m.gitAuthSummaryLines(w)...)
-	case settingsRemote:
-		lines = append(lines, m.remoteSettingsSummaryLines(s, w)...)
+		for _, line := range m.gitAuthSummaryLines(w) {
+			appendLine(line, -1)
+		}
 	}
-	start := visibleStart(s.index, len(lines), h)
-	return lines[start:min(len(lines), start+h)], s.index - start
+	start := visibleStart(selectedLine, len(lines), h)
+	if s.index == 0 && selectedLine < h {
+		start = 0
+	}
+	end := min(len(lines), start+h)
+	return lines[start:end], selectedLine - start, lineFields[start:end]
 }

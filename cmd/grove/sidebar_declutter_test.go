@@ -194,11 +194,11 @@ func TestSidebarDeclutterVisibilityPinSortHideAndPersistence(t *testing.T) {
 		t.Fatalf("saving unrelated Settings tab clobbered sidebar fields: %+v", reloaded)
 	}
 
-	// Verify Settings -> Workspace exposes Hidden dirs field.
-	drain(t, m, m.openSettings(settingsWorkspace))
+	// Verify Settings -> Hosts & Roots exposes Hidden dirs field.
+	drain(t, m, m.openSettings(settingsHosts))
 	wsFields := m.settingsFields(m.dialog.settings)
 	if !slices.ContainsFunc(wsFields, func(f settingField) bool { return f.label == "Hidden dirs" }) {
-		t.Fatalf("Settings -> Workspace missing Hidden dirs field: %+v", wsFields)
+		t.Fatalf("Settings -> Hosts & Roots missing Hidden dirs field: %+v", wsFields)
 	}
 	keys(t, m, "esc")
 
@@ -421,11 +421,11 @@ func TestRemoteTUIMultiDirectoryRootsEditorPeerAndSSH(t *testing.T) {
 	m.configPath = w.configPath
 	m.width, m.height = 120, 36
 
-	// Open Settings -> Remote and add Peer computer with initial subset root [rootA] via uncommitted draft on submit!
-	drain(t, m, m.openSettings(settingsRemote))
+	// Open Settings -> Hosts & Roots and add Peer computer with initial subset root [rootA] via uncommitted draft on submit!
+	drain(t, m, m.openSettings(settingsHosts))
 	s := m.dialog.settings
 	s.rail = false
-	fields := m.remoteSettingsFields(m.dialog, s)
+	fields := m.settingsFields(s)
 	addPeerIdx := slices.IndexFunc(fields, func(f settingField) bool { return f.label == "+ Add Peer computer…" })
 	if addPeerIdx < 0 {
 		t.Fatal("+ Add Peer computer field not found")
@@ -463,11 +463,11 @@ func TestRemoteTUIMultiDirectoryRootsEditorPeerAndSSH(t *testing.T) {
 		return ok && snap.Status == groveapp.HostOnline && len(snap.Repos) == 1 && snap.Repos[0].Path == repoA
 	})
 
-	// Now re-open Settings -> Remote -> select Peer Box -> Edit host… -> add rootB via uncommitted draft -> Ctrl+S!
-	drain(t, m, m.openSettings(settingsRemote))
+	// Now re-open Settings -> Hosts & Roots -> select Peer Box -> Edit host… -> add rootB via uncommitted draft -> Ctrl+S!
+	drain(t, m, m.openSettings(settingsHosts))
 	s = m.dialog.settings
 	s.rail = false
-	fields = m.remoteSettingsFields(m.dialog, s)
+	fields = m.settingsFields(s)
 	peerFieldIdx := slices.IndexFunc(fields, func(f settingField) bool { return strings.Contains(f.label, "Peer Box") })
 	if peerFieldIdx < 0 {
 		t.Fatalf("Peer Box row not found in Remote settings: %+v", fields)
@@ -510,10 +510,10 @@ func TestRemoteTUIMultiDirectoryRootsEditorPeerAndSSH(t *testing.T) {
 	})
 
 	// 3. Test SSH Add + Multi-dir list operations (Ctrl+A add, Tab to list, 'e' edit, 'd' remove) + Edit SSH preserving sidebar fields & unnormalized paths.
-	drain(t, m, m.openSettings(settingsRemote))
+	drain(t, m, m.openSettings(settingsHosts))
 	s = m.dialog.settings
 	s.rail = false
-	fields = m.remoteSettingsFields(m.dialog, s)
+	fields = m.settingsFields(s)
 	addSSHIdx := slices.IndexFunc(fields, func(f settingField) bool { return f.label == "+ Add Linux SSH host…" })
 	s.index = addSSHIdx
 	keys(t, m, "enter")
@@ -546,7 +546,7 @@ func TestRemoteTUIMultiDirectoryRootsEditorPeerAndSSH(t *testing.T) {
 	s.next.Hosts[sshIdx].HiddenDirs = []string{"legacy"}
 	s.next.Hosts[sshIdx].PinnedRepos = []string{"~/work/a/core"}
 	s.next.Hosts[sshIdx].CollapsedGroups = []string{"tools"}
-	fields = m.remoteSettingsFields(m.dialog, s)
+	fields = m.settingsFields(s)
 	sshFieldIdx := slices.IndexFunc(fields, func(f settingField) bool { return strings.Contains(f.label, "Linux Build") })
 	s.index = sshFieldIdx
 	keys(t, m, "enter", "enter") // actions -> Edit host…

@@ -217,7 +217,7 @@ func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			remoteEnd := m.width - slotW - 3
 			remoteStart := remoteEnd - remoteW
 			if x >= remoteStart && x < remoteEnd {
-				return m.openSettings(settingsRemote)
+				return m.openSettings(settingsHosts)
 			}
 		}
 		if slotW+1 < m.width && x >= m.width-slotW-1 {
@@ -784,10 +784,14 @@ func (m *app) mouseSettings(d *dialog, row, col, w int) tea.Cmd {
 		return nil
 	}
 	capacity := m.settingsCapacity()
+	if d.err != nil {
+		capacity = max(0, capacity-1)
+	}
 	if w+6 >= 62 {
 		if col < 18 {
-			if row < len(settingsTabs) {
-				setSettingsTab(s, row)
+			_, rowTab := settingsNavRows(s.tab, capacity, m.styles)
+			if row >= 0 && row < len(rowTab) && rowTab[row] >= 0 {
+				setSettingsTab(s, rowTab[row])
 				s.rail = false
 				return m.onSettingsTabEntered(s.tab)
 			}
@@ -805,15 +809,15 @@ func (m *app) mouseSettings(d *dialog, row, col, w int) tea.Cmd {
 			}
 			return nil
 		}
-		row, capacity = row-2, capacity-2
-	}
-	if d.err != nil {
-		capacity--
+		row, capacity = row-2, max(0, capacity-2)
 	}
 	fields := m.settingsFields(s)
-	_, selected := m.settingsFieldRows(s, w, max(0, capacity))
-	index := s.index - selected + row
-	if row < 0 || index >= len(fields) {
+	_, _, lineFields := m.settingsFieldRows(s, w, max(0, capacity))
+	if row < 0 || row >= len(lineFields) {
+		return nil
+	}
+	index := lineFields[row]
+	if index < 0 || index >= len(fields) {
 		return nil
 	}
 	s.rail, s.index = false, index

@@ -476,32 +476,62 @@ func TestRemoteTUISettingsTabNICToggleManualBindAndPeerHost(t *testing.T) {
 		}, nil
 	}
 
-	// Open Settings and navigate directly to Remote tab (index 6 via '[' wrap from Appearance).
+	// Open Settings -> Hosts & Roots (tab 0; also reachable via ']' twice from Appearance).
 	drain(t, m, m.openSettings(settingsAppearance))
-	keys(t, m, "[")
-	if m.dialog == nil || m.dialog.kind != "settings" || m.dialog.settings.tab != settingsRemote {
-		t.Fatalf("expected settingsRemote tab (6), got %+v", m.dialog)
+	keys(t, m, "]", "]")
+	if m.dialog == nil || m.dialog.kind != "settings" || m.dialog.settings.tab != settingsHosts {
+		t.Fatalf("expected settingsHosts tab (0), got %+v", m.dialog)
 	}
 	m.dialog.settings.rail = false
+	s := m.dialog.settings
 
-	// Render Settings -> Remote at 80x24 and 110x36 without geometry overflow.
-	for _, sz := range [][2]int{{80, 24}, {110, 36}} {
-		m.width, m.height = sz[0], sz[1]
-		view := m.View()
-		assertViewSize(t, view, sz[0], sz[1])
-		plain := ansi.Strip(view)
-		assertContains(t, plain, "Remote", "Allow remote connections", "100.64.0.12")
+	findField := func(match func(settingField) bool) int {
+		t.Helper()
+		for i, f := range m.settingsFields(s) {
+			if match(f) {
+				return i
+			}
+		}
+		return -1
 	}
 
-	// Toggle Allow remote connections (index 0) and Loopback NIC (index 5: 0=enable, 1=port, 2=rescan, 3=tailscale, 4=lan, 5=loopback).
-	s := m.dialog.settings
-	s.index = 0
+	// Progressive disclosure: Remote Computers appear above Peer sharing, and Peer sharing is collapsed when Off.
+	addPeerIdx := findField(func(f settingField) bool { return f.label == "+ Add Peer computer…" })
+	allowIdx := findField(func(f settingField) bool { return f.label == "Allow remote connections" })
+	if addPeerIdx < 0 || allowIdx < 0 || addPeerIdx >= allowIdx {
+		t.Fatalf("expected Remote Computers above Allow remote connections: addPeer=%d allow=%d", addPeerIdx, allowIdx)
+	}
+	if portIdx := findField(func(f settingField) bool { return f.label == "Listen port" }); portIdx >= 0 {
+		t.Fatalf("Listen port should be collapsed when Peer sharing is Off (idx=%d)", portIdx)
+	}
+	if nicIdx := findField(func(f settingField) bool { return strings.HasPrefix(f.label, "100.64.0.12") }); nicIdx >= 0 {
+		t.Fatalf("NIC toggles should be collapsed when Peer sharing is Off (idx=%d)", nicIdx)
+	}
+
+	// Toggle Allow remote connections ON -> expands Listen port, NICs, Invite, etc.
+	s.index = allowIdx
 	keys(t, m, " ")
 	if !s.next.RemoteServer.Enabled {
 		t.Fatal("Space did not enable RemoteServer")
 	}
-	// Toggle Tailscale NIC on (index 3) and off, then Loopback on (index 5).
-	s.index = 3
+
+	// Render Settings -> Hosts & Roots at 80x24, 110x36, and 160x48 without geometry overflow.
+	tsIdx := findField(func(f settingField) bool { return strings.HasPrefix(f.label, "100.64.0.12") })
+	if tsIdx < 0 {
+		t.Fatalf("Tailscale NIC missing after enabling Peer sharing: %+v", m.settingsFields(s))
+	}
+	s.index = tsIdx
+	for _, sz := range [][2]int{{80, 24}, {110, 36}, {160, 48}} {
+		m.width, m.height = sz[0], sz[1]
+		view := m.View()
+		assertViewSize(t, view, sz[0], sz[1])
+		plain := ansi.Strip(view)
+		assertContains(t, plain, "Hosts", "Allow remote connections", "100.64.0.12")
+	}
+	m.width, m.height = 110, 36
+
+	// Toggle Tailscale NIC on and off.
+	s.index = tsIdx
 	keys(t, m, " ")
 	if len(s.next.RemoteServer.ListenAddrs) != 1 || s.next.RemoteServer.ListenAddrs[0] != "100.64.0.12" {
 		t.Fatalf("NIC toggle failed: %v", s.next.RemoteServer.ListenAddrs)
@@ -511,15 +541,8 @@ func TestRemoteTUISettingsTabNICToggleManualBindAndPeerHost(t *testing.T) {
 		t.Fatalf("NIC uncheck failed: %v", s.next.RemoteServer.ListenAddrs)
 	}
 
-	// Add manual bind address "0.0.0.0" -> wildcard warning, then remove and add ephemeral "127.0.0.1:0".
-	fields := m.remoteSettingsFields(m.dialog, s)
-	manualIdx := -1
-	for i, f := range fields {
-		if f.label == "Add manual bind address…" {
-			manualIdx = i
-			break
-		}
-	}
+	// Add manual bind address "0.0.0.0" -> wildcard warning, then replace with ephemeral "127.0.0.1:0".
+	manualIdx := findField(func(f settingField) bool { return f.label == "Add manual bind address…" })
 	if manualIdx < 0 {
 		t.Fatal("Add manual bind address field not found")
 	}
@@ -528,8 +551,10 @@ func TestRemoteTUISettingsTabNICToggleManualBindAndPeerHost(t *testing.T) {
 	if !strings.Contains(strings.Join(s.next.RemoteServer.ListenAddrs, ","), "0.0.0.0") {
 		t.Fatalf("manual bind address not added: %v", s.next.RemoteServer.ListenAddrs)
 	}
+	// Scroll to bottom so summary warning is in viewport.
+	s.index = len(m.settingsFields(s)) - 1
 	if !strings.Contains(ansi.Strip(m.View()), "Wildcard bind") {
-		t.Fatalf("expected wildcard warning in Remote tab:\n%s", ansi.Strip(m.View()))
+		t.Fatalf("expected wildcard warning in Hosts & Roots tab:\n%s", ansi.Strip(m.View()))
 	}
 
 	// Replace with 127.0.0.1:0 so PeerHost starts cleanly on an ephemeral port.
@@ -542,17 +567,10 @@ func TestRemoteTUISettingsTabNICToggleManualBindAndPeerHost(t *testing.T) {
 		t.Fatalf("embedded PeerHost did not start on save: %+v", m.remoteMgr.PeerServerStatus())
 	}
 
-	// Re-open Remote tab, generate pairing invite, pair a real peer.Client, and revoke it!
-	drain(t, m, m.openSettings(settingsRemote))
+	// Re-open Hosts & Roots tab, generate pairing invite, pair a real peer.Client, and revoke it!
+	drain(t, m, m.openSettings(settingsHosts))
 	s = m.dialog.settings
-	fields = m.remoteSettingsFields(m.dialog, s)
-	genIdx := -1
-	for i, f := range fields {
-		if f.label == "Generate pairing invite" {
-			genIdx = i
-			break
-		}
-	}
+	genIdx := findField(func(f settingField) bool { return f.label == "Generate pairing invite" })
 	if genIdx < 0 {
 		t.Fatal("Generate pairing invite field not found")
 	}
@@ -583,17 +601,10 @@ func TestRemoteTUISettingsTabNICToggleManualBindAndPeerHost(t *testing.T) {
 		t.Fatalf("expected 1 trusted client, got %d", len(m.remoteMgr.PeerServerStatus().TrustedClients))
 	}
 
-	// Revoke the paired client from Settings -> Remote.
-	fields = m.remoteSettingsFields(m.dialog, s)
-	revokeIdx := -1
-	for i, f := range fields {
-		if strings.HasPrefix(f.label, "Revoke device:") {
-			revokeIdx = i
-			break
-		}
-	}
+	// Revoke the paired client from Settings -> Hosts & Roots.
+	revokeIdx := findField(func(f settingField) bool { return strings.HasPrefix(f.label, "Revoke device:") })
 	if revokeIdx < 0 {
-		t.Fatalf("Revoke device row missing from fields: %+v", fields)
+		t.Fatalf("Revoke device row missing from fields: %+v", m.settingsFields(s))
 	}
 	s.index = revokeIdx
 	keys(t, m, "enter")
@@ -602,14 +613,7 @@ func TestRemoteTUISettingsTabNICToggleManualBindAndPeerHost(t *testing.T) {
 	}
 
 	// Test adding Linux SSH host rejects '-' prefix target.
-	fields = m.remoteSettingsFields(m.dialog, s)
-	addSSHIdx := -1
-	for i, f := range fields {
-		if f.label == "+ Add Linux SSH host…" {
-			addSSHIdx = i
-			break
-		}
-	}
+	addSSHIdx := findField(func(f settingField) bool { return f.label == "+ Add Linux SSH host…" })
 	if addSSHIdx < 0 {
 		t.Fatal("+ Add Linux SSH host field missing")
 	}

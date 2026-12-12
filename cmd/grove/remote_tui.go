@@ -550,7 +550,7 @@ func (m *app) reconnectHost(hostID string) tea.Cmd {
 		return nil
 	}
 	if !hc.Enabled {
-		m.setNotice(defaultText(hc.Name, hc.ID)+" is disabled — enable it in Settings → Remote", nil)
+		m.setNotice(defaultText(hc.Name, hc.ID)+" is disabled — enable it in Settings → Hosts & Roots", nil)
 		return nil
 	}
 	if m.remoteMgr != nil {
@@ -881,6 +881,57 @@ func (m *app) remoteSettingsFields(d *dialog, s *settingsState) []settingField {
 		m.remoteSettings = &remoteSettingsState{}
 	}
 
+	// Remote Computers section (placed above Peer sharing).
+	fields := []settingField{
+		{
+			section: "Remote computers",
+			label:   "+ Add Peer computer…",
+			value:   "grove-pair://",
+			action:  func() tea.Cmd { m.openAddPeerHostDialog(d, s); return nil },
+		},
+		{
+			label:  "+ Add Linux SSH host…",
+			value:  "ssh",
+			action: func() tea.Cmd { m.openAddSSHHostDialog(d, s); return nil },
+		},
+	}
+
+	for i := range c.Hosts {
+		idx := i
+		hc := c.Hosts[idx]
+		tag := "Peer"
+		if strings.ToLower(hc.Kind) == config.HostKindSSH {
+			tag = "SSH"
+		}
+		stateStr := "disabled"
+		if hc.Enabled {
+			stateStr = "enabled"
+			if snap, ok := m.hostSnapshot(hc.ID); ok {
+				stateStr = string(snap.Status)
+			}
+		}
+		fields = append(fields, settingField{
+			label:  fmt.Sprintf("[%s] %s", tag, defaultText(hc.Name, hc.ID)),
+			value:  stateStr,
+			action: func() tea.Cmd { m.openRemoteHostActions(d, s, idx); return nil },
+		})
+	}
+
+	// Share This Computer (Peer mTLS) — collapsed to a single toggle when Off.
+	fields = append(fields, settingField{
+		section: "Share this computer (Peer mTLS)",
+		label:   "Allow remote connections",
+		value:   strconv.FormatBool(c.RemoteServer.Enabled),
+		choices: []string{"false", "true"},
+		set: func(v string) error {
+			c.RemoteServer.Enabled = v == "true"
+			return nil
+		},
+	})
+	if !c.RemoteServer.Enabled {
+		return fields
+	}
+
 	peerStatus := m.currentPeerStatus()
 	bindErrByIP := make(map[string]string)
 	for _, bs := range peerStatus.BindStatuses {
@@ -893,29 +944,18 @@ func (m *app) remoteSettingsFields(d *dialog, s *settingsState) []settingField {
 		}
 	}
 
-	fields := []settingField{
-		{
-			label:   "Allow remote connections",
-			value:   strconv.FormatBool(c.RemoteServer.Enabled),
-			choices: []string{"false", "true"},
-			set: func(v string) error {
-				c.RemoteServer.Enabled = v == "true"
-				return nil
-			},
+	fields = append(fields, settingField{
+		label: "Listen port",
+		value: strconv.Itoa(c.RemoteServer.Port),
+		set: func(v string) error {
+			p, err := strconv.Atoi(v)
+			if err != nil || p < 1 || p > 65535 {
+				return errors.New("Port must be between 1 and 65535")
+			}
+			c.RemoteServer.Port = p
+			return nil
 		},
-		{
-			label: "Listen port",
-			value: strconv.Itoa(c.RemoteServer.Port),
-			set: func(v string) error {
-				p, err := strconv.Atoi(v)
-				if err != nil || p < 1 || p > 65535 {
-					return errors.New("Port must be between 1 and 65535")
-				}
-				c.RemoteServer.Port = p
-				return nil
-			},
-		},
-	}
+	})
 
 	nicHint := fmt.Sprintf("%d found", len(m.remoteSettings.ifaces))
 	if m.remoteSettings.loading {
@@ -1073,41 +1113,6 @@ func (m *app) remoteSettingsFields(d *dialog, s *settingsState) []settingField {
 					}
 				}
 			},
-		})
-	}
-
-	// Remote Computers section.
-	fields = append(fields,
-		settingField{
-			label:  "+ Add Peer computer…",
-			value:  "grove-pair://",
-			action: func() tea.Cmd { m.openAddPeerHostDialog(d, s); return nil },
-		},
-		settingField{
-			label:  "+ Add Linux SSH host…",
-			value:  "ssh",
-			action: func() tea.Cmd { m.openAddSSHHostDialog(d, s); return nil },
-		},
-	)
-
-	for i := range c.Hosts {
-		idx := i
-		hc := c.Hosts[idx]
-		tag := "Peer"
-		if strings.ToLower(hc.Kind) == config.HostKindSSH {
-			tag = "SSH"
-		}
-		stateStr := "disabled"
-		if hc.Enabled {
-			stateStr = "enabled"
-			if snap, ok := m.hostSnapshot(hc.ID); ok {
-				stateStr = string(snap.Status)
-			}
-		}
-		fields = append(fields, settingField{
-			label:  fmt.Sprintf("[%s] %s", tag, defaultText(hc.Name, hc.ID)),
-			value:  stateStr,
-			action: func() tea.Cmd { m.openRemoteHostActions(d, s, idx); return nil },
 		})
 	}
 
@@ -2011,7 +2016,11 @@ func (m *app) renderHostRow(row repoRow, selected bool, width int) string {
 		statusDot = rs.Muted.Render("○")
 	}
 
-	name := rs.RepoName.Render(terminalText(m.hostDisplayName(hid)))
+	nameStyle := rs.RepoName
+	if m.isRemoteHost(hid) {
+		nameStyle = rs.HostRemoteAccent
+	}
+	name := nameStyle.Render(terminalText(m.hostDisplayName(hid)))
 	var rightParts []string
 	if ok && snap.VersionBehind {
 		if tag := shortVersionTag(snap.Meta.Version); tag != "" {
@@ -2023,11 +2032,11 @@ func (m *app) renderHostRow(row repoRow, selected bool, width int) string {
 		rightParts = append(rightParts, rs.HealthWarn.Render("⟳"))
 	default:
 		total, dirty := m.hostRepoCounts(hid)
-		if m.hostFolded[hid] && dirty > 0 {
-			rightParts = append(rightParts, rs.Muted.Render(fmt.Sprintf("(%d·", total))+rs.UnstagedCount.Render(fmt.Sprintf("%d", dirty))+rs.Muted.Render(")"))
-		} else {
-			rightParts = append(rightParts, rs.Muted.Render(fmt.Sprintf("(%d)", total)))
+		countStr := rs.Muted.Render(fmt.Sprintf("%d", total))
+		if dirty > 0 {
+			countStr += sp + rs.UnstagedCount.Render(fmt.Sprintf("●%d", dirty))
 		}
+		rightParts = append(rightParts, countStr)
 	}
 
 	left := marker + rs.FoldGlyph.Render(fold) + sp + statusDot + sp + name
@@ -2062,5 +2071,5 @@ func (m *app) hostBadgeInline(hostID string) string {
 	if !m.isRemoteHost(hostID) {
 		return ""
 	}
-	return lipgloss.NewStyle().Foreground(tuiAccent).Render("[" + terminalText(m.hostDisplayName(hostID)) + "]")
+	return m.styles.HostRemoteBadge.Render("[" + terminalText(m.hostDisplayName(hostID)) + "]")
 }
