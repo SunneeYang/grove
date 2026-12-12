@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"grove/internal/config"
@@ -29,7 +30,7 @@ func DefaultSocketPath() (string, error) {
 }
 
 // ServeDaemon listens on a local Unix domain socket (default ~/.grove/run/grove.sock,
-// dir 0700, socket 0600) sharing one warm *app.Services and OS RepoWatcher across clients.
+// new dirs 0700, socket 0600) sharing one warm *app.Services and OS RepoWatcher across clients.
 // Graceful shutdown via ctx cancellation or daemon.Shutdown stops accepting new connections,
 // drains active RPCs up to 5s, removes the socket, and exits cleanly.
 func ServeDaemon(ctx context.Context, cfg *config.Config, socketPath string) error {
@@ -47,33 +48,44 @@ func ServeDaemon(ctx context.Context, cfg *config.Config, socketPath string) err
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create daemon socket dir %q: %w", dir, err)
 	}
-	_ = os.Chmod(dir, 0o700)
 
 	// Detect an already-running daemon vs stale socket file.
-	if _, statErr := os.Lstat(socketPath); statErr == nil {
+	if info, statErr := os.Lstat(socketPath); statErr == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("refusing to replace non-socket %q", socketPath)
+		}
 		probe, dialErr := net.DialTimeout("unix", socketPath, 300*time.Millisecond)
 		if dialErr == nil {
 			_ = probe.Close()
 			return fmt.Errorf("grove daemon already running on %s", socketPath)
 		}
-		if err := os.Remove(socketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if !errors.Is(dialErr, syscall.ECONNREFUSED) {
+			return fmt.Errorf("probe daemon socket %q: %w", socketPath, dialErr)
+		}
+		if err := removeOwnSocket(socketPath, info); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove stale socket %q: %w", socketPath, err)
 		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("inspect daemon socket %q: %w", socketPath, statErr)
 	}
 
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
 		return fmt.Errorf("listen unix socket %q: %w", socketPath, err)
 	}
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	defer ln.Close()
+	own, err := os.Lstat(socketPath)
+	if err != nil {
+		return fmt.Errorf("inspect new socket %q: %w", socketPath, err)
+	}
+	if own.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("daemon socket %q replaced after listen", socketPath)
+	}
+	defer removeOwnSocket(socketPath, own)
 	if err := os.Chmod(socketPath, 0o600); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(socketPath)
 		return fmt.Errorf("chmod unix socket %q: %w", socketPath, err)
 	}
-	defer func() {
-		_ = ln.Close()
-		_ = os.Remove(socketPath)
-	}()
 
 	shutdownCh := make(chan struct{})
 	var shutdownOnce sync.Once
@@ -150,6 +162,17 @@ func ServeDaemon(ctx context.Context, cfg *config.Config, socketPath string) err
 	_ = h.Close()
 	connWG.Wait()
 	return nil
+}
+
+func removeOwnSocket(path string, own os.FileInfo) error {
+	cur, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if cur.Mode()&os.ModeSocket == 0 || !os.SameFile(own, cur) {
+		return fmt.Errorf("socket path %q was replaced", path)
+	}
+	return os.Remove(path)
 }
 
 // BridgeOrServeStdio probes socketPath (default ~/.grove/run/grove.sock). If a live,

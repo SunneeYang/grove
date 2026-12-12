@@ -161,7 +161,16 @@ func TestRemoteServeDaemonAndStdioBridge(t *testing.T) {
 		t.Skip("unix socket daemon tests run on unix")
 	}
 	w := newTestWorkspace(t)
-	sockPath := filepath.Join(t.TempDir(), "run", "grove.sock")
+	dir, err := os.MkdirTemp("/tmp", "grv-*")
+	if err != nil {
+		dir = t.TempDir()
+	} else {
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	}
+	sockPath := filepath.Join(dir, "run", "grove.sock")
+	if len(sockPath) >= 100 {
+		t.Fatalf("unix socket path too long (%d bytes): %q", len(sockPath), sockPath)
+	}
 
 	daemonCtx, cancelDaemon := context.WithCancel(t.Context())
 	defer cancelDaemon()
@@ -176,18 +185,19 @@ func TestRemoteServeDaemonAndStdioBridge(t *testing.T) {
 		daemonDone <- runRemoteServe(daemonCtx, opts, bytes.NewReader(nil), &out, &errBuf)
 	}()
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.After(5 * time.Second)
 	for {
-		if _, err := os.Stat(sockPath); err == nil {
-			if c, err := net.DialTimeout("unix", sockPath, 100*time.Millisecond); err == nil {
-				_ = c.Close()
-				break
-			}
-		}
-		if time.Now().After(deadline) {
+		select {
+		case err := <-daemonDone:
+			t.Fatalf("remote-serve --daemon exited before listening: %v", err)
+		case <-deadline:
 			t.Fatal("timed out waiting for remote-serve --daemon socket")
+		case <-time.After(20 * time.Millisecond):
 		}
-		time.Sleep(20 * time.Millisecond)
+		if c, err := net.DialTimeout("unix", sockPath, 100*time.Millisecond); err == nil {
+			_ = c.Close()
+			break
+		}
 	}
 
 	// Pipe stdio into `runRemoteServe --stdio --socket <sockPath>` which bridges to the warm daemon.
