@@ -294,7 +294,7 @@ func inGroup(wanted, group string) bool {
 }
 
 func isDirty(repo model.RepoSummary) bool {
-	return repo.StagedCount+repo.UnstagedCount+repo.UntrackedCount+repo.Ahead+repo.Behind > 0
+	return groveapp.RepoDirty(repo) || repo.Ahead+repo.Behind > 0
 }
 
 func runCLI(ctx context.Context, svc *groveapp.Services, bus *eventbus.Bus, opts cliOptions, out io.Writer) error {
@@ -445,6 +445,9 @@ func printStatus(out io.Writer, s Styles, repos []model.RepoSummary, group strin
 		wt := s.Muted.Render(strconv.Itoa(repo.WorktreeCount))
 		if repo.WorktreeCount > 1 {
 			wt = s.RenderWorktreeBadge(repo.WorktreeCount)
+		}
+		if slices.ContainsFunc(repo.Worktrees, func(wt model.WorktreeInfo) bool { return !wt.IsMain && wt.IsDirty }) {
+			wt += " " + s.UnstagedCount.Render("●")
 		}
 		health := s.Muted.Render(GlyphHealthOK)
 		if repo.HealthStatus == model.HealthWarn || repo.HealthStatus == model.HealthError {

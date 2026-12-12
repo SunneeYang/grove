@@ -1198,17 +1198,29 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		svc, _, _ := s.current()
 		return svc.Branch.ListTags(ctx, resolved, p.Limit)
 	})
+	inProgressOperation := func(ctx context.Context, path string) (model.RepoOperationState, error) {
+		resolved, err := s.allowRepo(path)
+		if err != nil {
+			return model.RepoOperationState{}, err
+		}
+		svc, _, _ := s.current()
+		return svc.Branch.InProgressOperation(ctx, resolved)
+	}
 	wrap(MethodBranchInProgressOperation, func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[RepoPathReq](req)
 		if err != nil {
 			return nil, err
 		}
-		resolved, err := s.allowRepo(p.RepoPath)
+		return inProgressOperation(ctx, p.RepoPath)
+	})
+	wrap(rpc.MethodBranchInProgressOperations, func(ctx context.Context, req *rpc.Request) (any, error) {
+		p, err := decodeParams[RepoPathsReq](req)
 		if err != nil {
 			return nil, err
 		}
 		svc, _, _ := s.current()
-		return svc.Branch.InProgressOperation(ctx, resolved)
+		results := app.ReadRepoOperations(ctx, p.RepoPaths, svc.ScanConcurrency, inProgressOperation)
+		return results, ctx.Err()
 	})
 	wrap(MethodBranchOperationState, func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[RepoPathReq](req)
@@ -1976,7 +1988,7 @@ func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, e
 		PathSep:         string(os.PathSeparator),
 		Hostname:        s.handler.serverName,
 		DaemonManaged:   s.handler.daemonManaged,
-		Capabilities:    []string{"watcher", "lfs", "askpass", "health"},
+		Capabilities:    []string{"watcher", "lfs", "askpass", "health", rpc.CapabilityBatchOps},
 		Roots:           g.Roots(),
 	}, nil
 }

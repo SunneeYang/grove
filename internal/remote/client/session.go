@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"grove/internal/app"
+	"grove/internal/config"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
@@ -231,10 +233,12 @@ func NewServices(conn *rpc.Conn, opts ClientOptions) (*Session, *app.Services, e
 		History:   &HistoryProxy{conn: conn},
 		Health:    &HealthProxy{conn: conn},
 		Stash:     &StashProxy{conn: conn},
-		Branch:    &BranchProxy{conn: conn},
+		Branch:    &BranchProxy{conn: conn, batchOps: slices.Contains(hello.Capabilities, rpc.CapabilityBatchOps)},
 		GitFlow:   &GitFlowProxy{conn: conn},
 		LFS:       &LFSProxy{conn: conn},
 		Auth:      &AuthProxy{conn: conn},
+
+		ScanConcurrency: config.Default().ScanConcurrency,
 		CloseFunc: func() {
 			_ = sess.Close()
 		},

@@ -1,10 +1,12 @@
 package app
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 
 	"grove/internal/config"
 	"grove/internal/core/branch"
@@ -189,4 +191,22 @@ func TestScanRepoOperations(t *testing.T) {
 	if _, ok := ops[cleanRepo]; ok {
 		t.Fatalf("cleanRepo should not appear in ops: %+v", ops)
 	}
+}
+
+func TestReadRepoOperationsStopsQueuedReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		calls := 0
+		go ReadRepoOperations(ctx, []string{"first", "queued", "last"}, 1, func(context.Context, string) (model.RepoOperationState, error) {
+			calls++
+			<-ctx.Done()
+			return model.RepoOperationState{}, ctx.Err()
+		})
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if calls != 1 {
+			t.Fatalf("started %d reads, want only the first", calls)
+		}
+	})
 }

@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -326,7 +327,8 @@ func (p *HistoryProxy) GetCommitFileDiff(ctx context.Context, repoPath, commitHa
 
 // BranchProxy implements app.BranchService over RPC.
 type BranchProxy struct {
-	conn *rpc.Conn
+	conn     *rpc.Conn
+	batchOps bool
 }
 
 func (p *BranchProxy) ListBranches(ctx context.Context, repoPath string) ([]model.BranchInfo, error) {
@@ -345,6 +347,21 @@ func (p *BranchProxy) InProgressOperation(ctx context.Context, repoPath string) 
 	var out model.RepoOperationState
 	err := p.conn.Call(ctx, server.MethodBranchInProgressOperation, server.RepoPathReq{RepoPath: repoPath}, &out)
 	return out, err
+}
+
+func (p *BranchProxy) InProgressOperations(ctx context.Context, paths []string) ([]app.RepoOperationResult, error) {
+	if !p.batchOps {
+		return nil, errors.ErrUnsupported
+	}
+	var results []app.RepoOperationResult
+	err := p.conn.Call(ctx, rpc.MethodBranchInProgressOperations, server.RepoPathsReq{RepoPaths: paths}, &results)
+	if errors.Is(err, rpc.ErrMethodNotFound) {
+		return nil, errors.ErrUnsupported
+	}
+	if err == nil && len(results) != len(paths) {
+		return nil, fmt.Errorf("received %d operation results for %d repositories", len(results), len(paths))
+	}
+	return results, err
 }
 
 func (p *BranchProxy) OperationState(ctx context.Context, repoPath string) (model.RepoOperationState, error) {
