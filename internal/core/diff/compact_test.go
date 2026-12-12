@@ -1,0 +1,501 @@
+package diff
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"grove/internal/core/model"
+)
+
+func TestChangedOnly(t *testing.T) {
+	t.Parallel()
+	repo, git, service := testRepo(t, nil)
+
+	var oldCSV strings.Builder
+	oldCSV.WriteString("id,name,score\n")
+	for i := 1; i <= 200; i++ {
+		fmt.Fprintf(&oldCSV, "row-%03d,Item %d,%d\n", i, i, i*10)
+	}
+	writeFile(t, repo, "items.csv", oldCSV.String())
+	git("add", "items.csv")
+	git("commit", "-m", "initial csv")
+
+	// Build updated CSV:
+	// - row-010 modified (M)
+	// - row-020 and row-021 swapped, with row-020 also modified (M + Moved, and = + Moved)
+	// - row-050 removed (D)
+	// - row-201 added (A)
+	// Total changed/moved rows: 5 (row-010, row-021, row-020, row-201, row-050).
+	var newCSV strings.Builder
+	newCSV.WriteString("id,name,score\n")
+	for i := 1; i <= 200; i++ {
+		switch i {
+		case 10:
+			fmt.Fprintf(&newCSV, "row-%03d,Item %d,%d\n", i, i, 9999)
+		case 20:
+			fmt.Fprintf(&newCSV, "row-021,Item 21,%d\n", 21*10)
+		case 21:
+			fmt.Fprintf(&newCSV, "row-020,Item 20 updated,%d\n", 20*10)
+		case 50:
+			continue
+		default:
+			fmt.Fprintf(&newCSV, "row-%03d,Item %d,%d\n", i, i, i*10)
+		}
+	}
+	newCSV.WriteString("row-201,Item 201,2010\n")
+	writeFile(t, repo, "items.csv", newCSV.String())
+
+	// Query compact first to ensure cached table sheets are never mutated.
+	compact, err := service.GetFileDiff(t.Context(), repo, "items.csv", DiffOptions{
+		TableDiffOptions: TableDiffOptions{ChangedOnly: true},
+	})
+	if err != nil {
+		t.Fatalf("compact GetFileDiff: %v", err)
+	}
+	full, err := service.GetFileDiff(t.Context(), repo, "items.csv", DiffOptions{})
+	if err != nil {
+		t.Fatalf("full GetFileDiff: %v", err)
+	}
+	if compact.Table == nil || full.Table == nil || len(compact.Table.Sheets) != 1 || len(full.Table.Sheets) != 1 {
+		t.Fatalf("unexpected table diff structure: compact=%#v full=%#v", compact.Table, full.Table)
+	}
+
+	cs, fs := compact.Table.Sheets[0], full.Table.Sheets[0]
+	if len(fs.Rows) != 201 {
+		t.Fatalf("full rows = %d, want 201", len(fs.Rows))
+	}
+	if len(cs.Rows) != 5 {
+		t.Fatalf("compact rows = %d, want 5: %#v", len(cs.Rows), cs.Rows)
+	}
+	for _, row := range cs.Rows {
+		if row.Status == "=" && !row.Moved {
+			t.Fatalf("unchanged unmoved row leaked into ChangedOnly result: %#v", row)
+		}
+	}
+	if cs.Added != 1 || cs.Removed != 1 || cs.Modified != 2 || cs.Moved != 2 {
+		t.Fatalf("unexpected compact counts: +%d -%d ~%d moved=%d", cs.Added, cs.Removed, cs.Modified, cs.Moved)
+	}
+	if cs.Added != fs.Added || cs.Removed != fs.Removed || cs.Modified != fs.Modified || cs.Moved != fs.Moved ||
+		cs.Status != fs.Status || cs.KeyColumn != fs.KeyColumn ||
+		cs.HeaderMode != fs.HeaderMode || cs.HeaderNameRow != fs.HeaderNameRow ||
+		cs.SkippedBlankRows != fs.SkippedBlankRows ||
+		!reflect.DeepEqual(cs.Columns, fs.Columns) ||
+		!reflect.DeepEqual(cs.AddedColumns, fs.AddedColumns) ||
+		!reflect.DeepEqual(cs.RemovedColumns, fs.RemovedColumns) {
+		t.Fatalf("sheet metadata mismatch:\ncompact=%#v\nfull=%#v", cs, fs)
+	}
+
+	// Verify identical sheet (both pointer-identical fast path and separate-slice compare).
+	sheets, err := readTable(t.Context(), []byte(oldCSV.String()), "items.csv")
+	if err != nil {
+		t.Fatalf("readTable: %v", err)
+	}
+	fastFull, err := compareTables(t.Context(), sheets, sheets, TableDiffOptions{})
+	if err != nil {
+		t.Fatalf("compareTables identical full: %v", err)
+	}
+	fastCompact, err := compareTables(t.Context(), sheets, sheets, TableDiffOptions{ChangedOnly: true})
+	if err != nil {
+		t.Fatalf("compareTables identical compact: %v", err)
+	}
+	if len(fastCompact) != 1 || fastCompact[0].Status != "=" || len(fastCompact[0].Rows) != 0 {
+		t.Fatalf("identical fast path compact = %#v", fastCompact)
+	}
+	if fastCompact[0].KeyColumn != fastFull[0].KeyColumn ||
+		fastCompact[0].HeaderMode != fastFull[0].HeaderMode ||
+		fastCompact[0].HeaderNameRow != fastFull[0].HeaderNameRow ||
+		fastCompact[0].SkippedBlankRows != fastFull[0].SkippedBlankRows ||
+		!reflect.DeepEqual(fastCompact[0].Columns, fastFull[0].Columns) {
+		t.Fatalf("identical fast path metadata mismatch: compact=%#v full=%#v", fastCompact[0], fastFull[0])
+	}
+
+	sheetsCopy, err := readTable(t.Context(), []byte(oldCSV.String()), "items.csv")
+	if err != nil {
+		t.Fatalf("readTable copy: %v", err)
+	}
+	slowCompact, err := compareTables(t.Context(), sheets, sheetsCopy, TableDiffOptions{ChangedOnly: true})
+	if err != nil {
+		t.Fatalf("compareTables equal-content compact: %v", err)
+	}
+	if len(slowCompact) != 1 || slowCompact[0].Status != "=" || len(slowCompact[0].Rows) != 0 {
+		t.Fatalf("identical slow path compact = %#v", slowCompact)
+	}
+}
+
+func TestOmitFullDocument(t *testing.T) {
+	t.Parallel()
+	repo, git, service := testRepo(t, nil)
+
+	oldGo := strings.Join([]string{
+		"package sample",
+		"",
+		"func Compute(x int) int {",
+		"\ta := x + 1",
+		"\tb := a + 2",
+		"\tc := b + 3",
+		"\td := c + 4",
+		"\tbase := d + 1",
+		"\treturn base * 2",
+		"}",
+		"",
+	}, "\n")
+	newGo := strings.Join([]string{
+		"package sample",
+		"",
+		"func Compute(x int) int {",
+		"\ta := x + 1",
+		"\tb := a + 2",
+		"\tc := b + 3",
+		"\td := c + 4",
+		"\tbase := d + 10",
+		"\treturn base * 3",
+		"}",
+		"",
+	}, "\n")
+
+	oldJSON := "{\n  \"name\": \"grove\",\n  \"version\": 1,\n  \"enabled\": true\n}\n"
+	newJSON := "{\n  \"name\": \"grove\",\n  \"version\": 2,\n  \"enabled\": false\n}\n"
+
+	// Large Go file (>= 500 lines) to exercise PublishPreview path as well.
+	var bigOld, bigNew strings.Builder
+	bigOld.WriteString("package sample\n\nfunc Big() int {\n\tsum := 0\n")
+	bigNew.WriteString("package sample\n\nfunc Big() int {\n\tsum := 1\n")
+	for i := range 520 {
+		fmt.Fprintf(&bigOld, "\tsum += %d\n", i)
+		fmt.Fprintf(&bigNew, "\tsum += %d\n", i)
+	}
+	bigOld.WriteString("\treturn sum\n}\n")
+	bigNew.WriteString("\treturn sum\n}\n")
+
+	writeFile(t, repo, "sample.go", oldGo)
+	writeFile(t, repo, "config.json", oldJSON)
+	writeFile(t, repo, "big.go", bigOld.String())
+	git("add", "sample.go", "config.json", "big.go")
+	git("commit", "-m", "initial files")
+
+	writeFile(t, repo, "sample.go", newGo)
+	writeFile(t, repo, "config.json", newJSON)
+	writeFile(t, repo, "big.go", bigNew.String())
+
+	fullGo, err := service.GetFileDiff(t.Context(), repo, "sample.go", DiffOptions{Highlight: true})
+	if err != nil {
+		t.Fatalf("full Go diff: %v", err)
+	}
+	compactGo, err := service.GetFileDiff(t.Context(), repo, "sample.go", DiffOptions{
+		Highlight:        true,
+		OmitFullDocument: true,
+	})
+	if err != nil {
+		t.Fatalf("compact Go diff: %v", err)
+	}
+
+	if compactGo.Raw != "" || compactGo.OldLines != nil || compactGo.NewLines != nil ||
+		compactGo.OldTokens != nil || compactGo.NewTokens != nil {
+		t.Fatalf("OmitFullDocument did not clear full-document fields: raw=%d oldLines=%d newLines=%d oldTok=%d newTok=%d",
+			len(compactGo.Raw), len(compactGo.OldLines), len(compactGo.NewLines), len(compactGo.OldTokens), len(compactGo.NewTokens))
+	}
+	if fullGo.Raw == "" || len(fullGo.OldLines) == 0 || len(fullGo.NewLines) == 0 ||
+		len(fullGo.OldTokens) == 0 || len(fullGo.NewTokens) == 0 {
+		t.Fatalf("baseline full Go diff missing expected document fields")
+	}
+	if compactGo.FileBytes != fullGo.FileBytes || compactGo.TotalLines != fullGo.TotalLines || compactGo.FileBytes == 0 {
+		t.Fatalf("file metrics mismatch: compact=(%d,%d) full=(%d,%d)",
+			compactGo.FileBytes, compactGo.TotalLines, fullGo.FileBytes, fullGo.TotalLines)
+	}
+	if !reflect.DeepEqual(compactGo.Hunks, fullGo.Hunks) {
+		t.Fatalf("hunks differ between OmitFullDocument and full")
+	}
+	if len(compactGo.Hunks) == 0 {
+		t.Fatalf("expected non-empty hunks")
+	}
+	if fullGo.Structure != nil && fullGo.Structure.Mode == "structural" && compactGo.Hunks[0].Scope == "" {
+		t.Fatalf("expected hunk with AST scope in structural mode, got %#v", compactGo.Hunks[0])
+	}
+	hasTokens, hasWordDiff := false, false
+	for _, line := range compactGo.Hunks[0].Lines {
+		if len(line.Tokens) > 0 {
+			hasTokens = true
+		}
+		for _, tok := range line.Tokens {
+			if tok.Changed {
+				hasWordDiff = true
+			}
+		}
+	}
+	if !hasTokens || !hasWordDiff {
+		t.Fatalf("expected syntax tokens (%v) and word diff (%v) on hunk lines", hasTokens, hasWordDiff)
+	}
+	if compactGo.Structure == nil || !reflect.DeepEqual(compactGo.Structure, fullGo.Structure) {
+		t.Fatalf("structure mismatch: compact=%#v full=%#v", compactGo.Structure, fullGo.Structure)
+	}
+
+	// JSON file preserves SemanticData while clearing full-document fields.
+	fullJSON, err := service.GetFileDiff(t.Context(), repo, "config.json", DiffOptions{Highlight: true})
+	if err != nil {
+		t.Fatalf("full JSON diff: %v", err)
+	}
+	compactJSON, err := service.GetFileDiff(t.Context(), repo, "config.json", DiffOptions{
+		Highlight:        true,
+		OmitFullDocument: true,
+	})
+	if err != nil {
+		t.Fatalf("compact JSON diff: %v", err)
+	}
+	if compactJSON.Raw != "" || compactJSON.OldLines != nil || compactJSON.NewLines != nil ||
+		compactJSON.OldTokens != nil || compactJSON.NewTokens != nil {
+		t.Fatalf("JSON OmitFullDocument did not clear full-document fields")
+	}
+	if compactJSON.SemanticData == nil || !reflect.DeepEqual(compactJSON.SemanticData, fullJSON.SemanticData) {
+		t.Fatalf("SemanticData mismatch: compact=%#v full=%#v", compactJSON.SemanticData, fullJSON.SemanticData)
+	}
+
+	// Large file PublishPreview also respects OmitFullDocument.
+	var previews []model.FileDiff
+	bigCompact, err := service.GetFileDiff(t.Context(), repo, "big.go", DiffOptions{
+		Highlight:        true,
+		OmitFullDocument: true,
+		PublishPreview: func(preview model.FileDiff) {
+			previews = append(previews, preview)
+		},
+	})
+	if err != nil {
+		t.Fatalf("big compact diff: %v", err)
+	}
+	if len(previews) == 0 {
+		t.Fatalf("expected PublishPreview to be invoked for >500-line file")
+	}
+	for i, p := range previews {
+		if p.Raw != "" || p.OldLines != nil || p.NewLines != nil || p.OldTokens != nil || p.NewTokens != nil {
+			t.Fatalf("preview %d leaked full-document fields: raw=%d", i, len(p.Raw))
+		}
+		if len(p.Hunks) == 0 {
+			t.Fatalf("preview %d missing hunks", i)
+		}
+	}
+	if bigCompact.Raw != "" || bigCompact.OldLines != nil || bigCompact.NewLines != nil {
+		t.Fatalf("final big compact diff leaked full-document fields")
+	}
+}
+
+func makePatternPNG(t *testing.T, w, h int, transparent bool, mutateRect *image.Rectangle) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	// Deterministic high-entropy pattern so PNG size is large and downscaling shrinks it.
+	var state uint32 = 0x9e3779b9
+	for y := range h {
+		for x := range w {
+			state = state*1664525 + 1013904223
+			r := uint8((x*3 + y*5 + int(state>>24)) & 0xff)
+			g := uint8((x*7 + y*2 + int(state>>16)) & 0xff)
+			b := uint8((x*11 + y*13 + int(state>>8)) & 0xff)
+			a := uint8(0xff)
+			if transparent && (x+y)%3 == 0 {
+				a = uint8((x + y) & 0x7f)
+			}
+			if mutateRect != nil && image.Pt(x, y).In(*mutateRect) {
+				r ^= 0xff
+				g ^= 0xff
+				b ^= 0xff
+			}
+			img.SetNRGBA(x, y, color.NRGBA{R: r, G: g, B: b, A: a})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func writeBytes(t *testing.T, repo, name string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(repo, name), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMaxImageDim(t *testing.T) {
+	t.Parallel()
+	repo, git, service := testRepo(t, nil)
+
+	patchRect := image.Rect(100, 100, 200, 200)
+	opaqueOld := makePatternPNG(t, 2000, 1000, false, nil)
+	opaqueNew := makePatternPNG(t, 2000, 1000, false, &patchRect)
+	transparentNew := makePatternPNG(t, 1600, 1200, true, nil)
+	smallNew := makePatternPNG(t, 200, 200, false, nil)
+	svgNew := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="1000"><rect width="2000" height="1000" fill="red"/></svg>`)
+
+	writeBytes(t, repo, "opaque.png", opaqueOld)
+	git("add", "opaque.png")
+	git("commit", "-m", "initial opaque image")
+
+	writeBytes(t, repo, "opaque.png", opaqueNew)
+	writeBytes(t, repo, "transparent.png", transparentNew)
+	writeBytes(t, repo, "small.png", smallNew)
+	writeBytes(t, repo, "vector.svg", svgNew)
+
+	// 1. Large opaque 2000x1000 PNG with SkipPixelDiff: true.
+	opaqueCompact, err := service.GetFileDiff(t.Context(), repo, "opaque.png", DiffOptions{
+		SkipPixelDiff: true,
+		MaxImageDim:   512,
+	})
+	if err != nil {
+		t.Fatalf("opaque compact diff: %v", err)
+	}
+	if opaqueCompact.Image == nil || opaqueCompact.Image.Old == nil || opaqueCompact.Image.New == nil {
+		t.Fatalf("missing image sides: %#v", opaqueCompact.Image)
+	}
+	for _, tc := range []struct {
+		label string
+		side  *model.ImageSide
+		orig  []byte
+	}{
+		{"old", opaqueCompact.Image.Old, opaqueOld},
+		{"new", opaqueCompact.Image.New, opaqueNew},
+	} {
+		if len(tc.side.Data) >= len(tc.orig)/2 {
+			t.Fatalf("%s opaque data not significantly smaller: got %d vs orig %d", tc.label, len(tc.side.Data), len(tc.orig))
+		}
+		cfg, fmtName, err := image.DecodeConfig(bytes.NewReader(tc.side.Data))
+		if err != nil {
+			t.Fatalf("%s decode downscaled opaque: %v", tc.label, err)
+		}
+		if fmtName != "jpeg" {
+			t.Fatalf("%s opaque downscaled format = %q, want jpeg", tc.label, fmtName)
+		}
+		if cfg.Width != 512 || cfg.Height != 256 {
+			t.Fatalf("%s opaque downscaled dims = %dx%d, want 512x256", tc.label, cfg.Width, cfg.Height)
+		}
+		if tc.side.Width != 2000 || tc.side.Height != 1000 || tc.side.ByteSize != int64(len(tc.orig)) || tc.side.Format != "png" {
+			t.Fatalf("%s opaque metadata mutated: %dx%d size=%d format=%q",
+				tc.label, tc.side.Width, tc.side.Height, tc.side.ByteSize, tc.side.Format)
+		}
+	}
+
+	// 2. Large transparent 1600x1200 PNG stays PNG with transparency and original metadata.
+	transCompact, err := service.GetFileDiff(t.Context(), repo, "transparent.png", DiffOptions{
+		SkipPixelDiff: true,
+		MaxImageDim:   512,
+	})
+	if err != nil {
+		t.Fatalf("transparent compact diff: %v", err)
+	}
+	ts := transCompact.Image.New
+	if len(ts.Data) >= len(transparentNew) {
+		t.Fatalf("transparent data not smaller: got %d vs orig %d", len(ts.Data), len(transparentNew))
+	}
+	decodedTrans, fmtName, err := image.Decode(bytes.NewReader(ts.Data))
+	if err != nil {
+		t.Fatalf("decode downscaled transparent: %v", err)
+	}
+	if fmtName != "png" {
+		t.Fatalf("transparent downscaled format = %q, want png", fmtName)
+	}
+	tb := decodedTrans.Bounds()
+	if tb.Dx() != 512 || tb.Dy() != 384 {
+		t.Fatalf("transparent downscaled dims = %dx%d, want 512x384", tb.Dx(), tb.Dy())
+	}
+	foundTransparent := false
+	for y := tb.Min.Y; y < tb.Max.Y && !foundTransparent; y++ {
+		for x := tb.Min.X; x < tb.Max.X; x++ {
+			if _, _, _, a := decodedTrans.At(x, y).RGBA(); a < 0xffff {
+				foundTransparent = true
+				break
+			}
+		}
+	}
+	if !foundTransparent {
+		t.Fatalf("downscaled transparent PNG lost transparency")
+	}
+	if ts.Width != 1600 || ts.Height != 1200 || ts.ByteSize != int64(len(transparentNew)) || ts.Format != "png" {
+		t.Fatalf("transparent metadata mutated: %dx%d size=%d format=%q", ts.Width, ts.Height, ts.ByteSize, ts.Format)
+	}
+
+	// 3. Small 200x200 PNG with MaxImageDim: 512 stays untouched.
+	smallCompact, err := service.GetFileDiff(t.Context(), repo, "small.png", DiffOptions{
+		SkipPixelDiff: true,
+		MaxImageDim:   512,
+	})
+	if err != nil {
+		t.Fatalf("small image diff: %v", err)
+	}
+	if !bytes.Equal(smallCompact.Image.New.Data, smallNew) {
+		t.Fatalf("small image bytes were modified")
+	}
+
+	// 4. SVG with MaxImageDim: 512 stays untouched.
+	svgCompact, err := service.GetFileDiff(t.Context(), repo, "vector.svg", DiffOptions{
+		SkipPixelDiff: true,
+		MaxImageDim:   512,
+	})
+	if err != nil {
+		t.Fatalf("svg image diff: %v", err)
+	}
+	if !bytes.Equal(svgCompact.Image.New.Data, svgNew) {
+		t.Fatalf("svg bytes were modified")
+	}
+
+	// 5. SkipPixelDiff: false with MaxImageDim: 512 and PublishPreview:
+	// Pixel metrics must match full-res comparePixels, preview receives downscaled sides,
+	// and DiffPNG is downscaled PNG <= 512.
+	fullPixel, err := service.GetFileDiff(t.Context(), repo, "opaque.png", DiffOptions{})
+	if err != nil {
+		t.Fatalf("full pixel diff: %v", err)
+	}
+	var imgPreviews []model.FileDiff
+	compactPixel, err := service.GetFileDiff(t.Context(), repo, "opaque.png", DiffOptions{
+		MaxImageDim: 512,
+		PublishPreview: func(preview model.FileDiff) {
+			imgPreviews = append(imgPreviews, preview)
+		},
+	})
+	if err != nil {
+		t.Fatalf("compact pixel diff: %v", err)
+	}
+	if len(imgPreviews) != 1 {
+		t.Fatalf("expected 1 image preview, got %d", len(imgPreviews))
+	}
+	prevImg := imgPreviews[0].Image
+	if len(prevImg.DiffPNG) != 0 {
+		t.Fatalf("preview unexpectedly included DiffPNG")
+	}
+	if len(prevImg.Old.Data) >= len(opaqueOld) || len(prevImg.New.Data) >= len(opaqueNew) {
+		t.Fatalf("preview did not downscale Old/New images: old=%d/%d new=%d/%d",
+			len(prevImg.Old.Data), len(opaqueOld), len(prevImg.New.Data), len(opaqueNew))
+	}
+	if prevImg.Old.Width != 2000 || prevImg.New.Width != 2000 {
+		t.Fatalf("preview metadata mutated: old=%dx%d new=%dx%d",
+			prevImg.Old.Width, prevImg.Old.Height, prevImg.New.Width, prevImg.New.Height)
+	}
+
+	cp, fp := compactPixel.Image, fullPixel.Image
+	if cp.ChangedPixels != 100*100 || cp.TotalPixels != 2000*1000 ||
+		cp.ChangedPixels != fp.ChangedPixels || cp.TotalPixels != fp.TotalPixels || cp.ChangedPercent != fp.ChangedPercent {
+		t.Fatalf("pixel metrics mismatch: compact=(%d/%d %.4f%%) full=(%d/%d %.4f%%)",
+			cp.ChangedPixels, cp.TotalPixels, cp.ChangedPercent,
+			fp.ChangedPixels, fp.TotalPixels, fp.ChangedPercent)
+	}
+	diffImg, err := png.Decode(bytes.NewReader(cp.DiffPNG))
+	if err != nil {
+		t.Fatalf("decode downscaled DiffPNG as PNG: %v", err)
+	}
+	db := diffImg.Bounds()
+	if db.Dx() != 512 || db.Dy() != 256 {
+		t.Fatalf("downscaled DiffPNG dims = %dx%d, want 512x256", db.Dx(), db.Dy())
+	}
+	if len(cp.DiffPNG) >= len(fp.DiffPNG) {
+		t.Fatalf("downscaled DiffPNG not smaller than full: %d vs %d", len(cp.DiffPNG), len(fp.DiffPNG))
+	}
+	if cp.Old.Width != 2000 || cp.Old.Height != 1000 || cp.Old.ByteSize != int64(len(opaqueOld)) ||
+		cp.New.Width != 2000 || cp.New.Height != 1000 || cp.New.ByteSize != int64(len(opaqueNew)) {
+		t.Fatalf("final pixel-diff image metadata mutated")
+	}
+}
