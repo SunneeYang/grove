@@ -59,11 +59,13 @@ func callDiff(
 	getHighlighter func() *highlight.Highlighter,
 ) (model.FileDiff, error) {
 	var (
-		out           model.FileDiff
-		previewOldImg []byte
-		previewNewImg []byte
-		previewTable  *model.TableDiff
-		onStream      rpc.StreamHandler
+		out              model.FileDiff
+		slim             server.SlimFileDiff
+		previewOldImg    []byte
+		previewNewImg    []byte
+		previewTable     *model.TableDiff
+		previewDecodeErr error
+		onStream         rpc.StreamHandler
 	)
 	if opts.PublishPreview != nil {
 		onStream = func(kind string, payload json.RawMessage) {
@@ -72,6 +74,9 @@ func callDiff(
 			}
 			var preview model.FileDiff
 			if err := json.Unmarshal(payload, &preview); err != nil {
+				if slimWire && previewDecodeErr == nil {
+					previewDecodeErr = fmt.Errorf("decode %s preview: %w", method, err)
+				}
 				return
 			}
 			if slimWire {
@@ -90,46 +95,85 @@ func callDiff(
 			opts.PublishPreview(preview)
 		}
 	}
-	err := conn.CallStream(ctx, method, params, &out, onStream)
-	if err != nil || !slimWire {
+	if !slimWire {
+		err := conn.CallStream(ctx, method, params, &out, onStream)
 		return out, err
 	}
-	if out.Image != nil {
-		if out.Image.Old != nil && len(out.Image.Old.Data) == 0 && len(previewOldImg) > 0 {
-			out.Image.Old.Data = previewOldImg
-		}
-		if out.Image.New != nil && len(out.Image.New.Data) == 0 && len(previewNewImg) > 0 {
-			out.Image.New.Data = previewNewImg
-		}
+	if err := conn.CallStream(ctx, method, params, &slim, onStream); err != nil {
+		return model.FileDiff{}, err
 	}
-	if out.Table == nil && previewTable != nil {
+	out = slim.Diff
+	if slim.OmitImageOld {
+		if out.Image == nil || out.Image.Old == nil || len(previewOldImg) == 0 {
+			if previewDecodeErr != nil {
+				return model.FileDiff{}, fmt.Errorf("missing preview image old data for %s: %w", method, previewDecodeErr)
+			}
+			return model.FileDiff{}, fmt.Errorf("missing preview image old data for %s", method)
+		}
+		out.Image.Old.Data = previewOldImg
+	}
+	if slim.OmitImageNew {
+		if out.Image == nil || out.Image.New == nil || len(previewNewImg) == 0 {
+			if previewDecodeErr != nil {
+				return model.FileDiff{}, fmt.Errorf("missing preview image new data for %s: %w", method, previewDecodeErr)
+			}
+			return model.FileDiff{}, fmt.Errorf("missing preview image new data for %s", method)
+		}
+		out.Image.New.Data = previewNewImg
+	}
+	if slim.OmitTable {
+		if previewTable == nil {
+			if previewDecodeErr != nil {
+				return model.FileDiff{}, fmt.Errorf("missing preview table data for %s: %w", method, previewDecodeErr)
+			}
+			return model.FileDiff{}, fmt.Errorf("missing preview table data for %s", method)
+		}
 		out.Table = previewTable
 	}
 	if opts.Highlight && !opts.OmitFullDocument &&
 		len(out.OldTokens) == 0 && len(out.NewTokens) == 0 &&
-		(len(out.OldLines) > 0 || len(out.NewLines) > 0) &&
+		(slim.OldTokenRows > 0 || slim.NewTokenRows > 0) &&
 		getHighlighter != nil {
 		hl := getHighlighter()
 		oldPath := out.OldPath
 		if oldPath == "" {
 			oldPath = out.Path
 		}
-		if len(out.OldLines) > 0 && len(out.NewLines) > 0 {
+		if slim.OldTokenRows > 0 && slim.NewTokenRows > 0 {
 			var wg sync.WaitGroup
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				out.OldTokens = hl.HighlightDocumentContext(ctx, oldPath, []byte(strings.Join(out.OldLines, "\n")))
+				out.OldTokens = hydrateDocTokens(ctx, hl, oldPath, out.OldLines, slim.OldTokenRows)
 			}()
-			out.NewTokens = hl.HighlightDocumentContext(ctx, out.Path, []byte(strings.Join(out.NewLines, "\n")))
+			out.NewTokens = hydrateDocTokens(ctx, hl, out.Path, out.NewLines, slim.NewTokenRows)
 			wg.Wait()
-		} else if len(out.OldLines) > 0 {
-			out.OldTokens = hl.HighlightDocumentContext(ctx, oldPath, []byte(strings.Join(out.OldLines, "\n")))
+		} else if slim.OldTokenRows > 0 {
+			out.OldTokens = hydrateDocTokens(ctx, hl, oldPath, out.OldLines, slim.OldTokenRows)
 		} else {
-			out.NewTokens = hl.HighlightDocumentContext(ctx, out.Path, []byte(strings.Join(out.NewLines, "\n")))
+			out.NewTokens = hydrateDocTokens(ctx, hl, out.Path, out.NewLines, slim.NewTokenRows)
 		}
 	}
 	return out, nil
+}
+
+func hydrateDocTokens(ctx context.Context, hl *highlight.Highlighter, path string, lines []string, wantRows int) [][]model.HighlightToken {
+	if wantRows <= 0 || hl == nil {
+		return nil
+	}
+	var src []byte
+	if len(lines) > 0 {
+		text := strings.Join(lines, "\n")
+		if wantRows > len(lines) {
+			text += "\n"
+		}
+		src = []byte(text)
+	}
+	toks := hl.HighlightDocumentContext(ctx, path, src)
+	if len(toks) > wantRows {
+		toks = toks[:wantRows]
+	}
+	return toks
 }
 
 func stripHunkTokens(h model.DiffHunk) model.DiffHunk {
@@ -736,33 +780,29 @@ func (p *LFSProxy) Prune(ctx context.Context, repoPath string, dryRun bool) (str
 }
 
 func (p *LFSProxy) CheckDiffPresence(ctx context.Context, target string, d model.FileDiff) lfs.Presence {
-	if _, _, ok := lfs.ParseDiffPointers(d); !ok {
+	oldPtr, newPtr, ok := lfs.ParseDiffPointers(d)
+	if !ok {
 		return lfs.PresenceUnknown
 	}
-	stripped := model.FileDiff{
-		Path:  d.Path,
-		Hunks: make([]model.DiffHunk, len(d.Hunks)),
+	ptr, kind := newPtr, model.DiffAddition
+	if ptr == nil {
+		ptr, kind = oldPtr, model.DiffDeletion
 	}
-	for i, h := range d.Hunks {
-		lines := make([]model.DiffLine, len(h.Lines))
-		for j, ln := range h.Lines {
-			lines[j] = model.DiffLine{
-				Kind:    ln.Kind,
-				Text:    ln.Text,
-				OldLine: ln.OldLine,
-				NewLine: ln.NewLine,
-			}
-		}
-		stripped.Hunks[i] = model.DiffHunk{
-			OldStart: h.OldStart,
-			OldCount: h.OldCount,
-			NewStart: h.NewStart,
-			NewCount: h.NewCount,
-			Lines:    lines,
-		}
+	hunk := model.DiffHunk{
+		Lines: []model.DiffLine{
+			{Kind: kind, Text: "version https://git-lfs.github.com/spec/v1"},
+			{Kind: kind, Text: fmt.Sprintf("oid sha256:%s", ptr.OID)},
+			{Kind: kind, Text: fmt.Sprintf("size %d", ptr.SizeBytes)},
+		},
 	}
+	if kind == model.DiffAddition {
+		hunk.NewStart, hunk.NewCount = 1, 3
+	} else {
+		hunk.OldStart, hunk.OldCount = 1, 3
+	}
+	minimal := model.FileDiff{Path: d.Path, Hunks: []model.DiffHunk{hunk}}
 	var resp server.LFSCheckDiffPresenceResp
-	if err := p.conn.Call(ctx, server.MethodLFSCheckDiffPresence, server.LFSCheckDiffPresenceReq{Target: target, Diff: stripped}, &resp); err != nil {
+	if err := p.conn.Call(ctx, server.MethodLFSCheckDiffPresence, server.LFSCheckDiffPresenceReq{Target: target, Diff: minimal}, &resp); err != nil {
 		return lfs.PresenceUnknown
 	}
 	return resp.Presence

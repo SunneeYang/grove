@@ -203,9 +203,13 @@ func TestSlimWireDiffHydrationAndWireReduction(t *testing.T) {
 	if len(got.OldLines) < 500 || len(got.NewLines) < 500 {
 		t.Fatalf("expected >= 500 lines, got %d/%d", len(got.OldLines), len(got.NewLines))
 	}
-	if len(got.OldTokens) != len(got.OldLines) || len(got.NewTokens) != len(got.NewLines) {
-		t.Fatalf("expected hydrated OldTokens/NewTokens matching line counts: old=%d/%d new=%d/%d",
-			len(got.OldTokens), len(got.OldLines), len(got.NewTokens), len(got.NewLines))
+	wantLocal, err := env.localSvc.Diff.GetFileDiff(ctx, env.repo, "large.go", diff.DiffOptions{Highlight: true})
+	if err != nil {
+		t.Fatalf("local GetFileDiff: %v", err)
+	}
+	if !reflect.DeepEqual(got.OldTokens, wantLocal.OldTokens) || !reflect.DeepEqual(got.NewTokens, wantLocal.NewTokens) {
+		t.Fatalf("hydrated tokens mismatch local: old=%d/%d new=%d/%d",
+			len(got.OldTokens), len(wantLocal.OldTokens), len(got.NewTokens), len(wantLocal.NewTokens))
 	}
 	if len(got.NewTokens[0]) == 0 || got.NewTokens[0][0].Text == "" {
 		t.Fatalf("expected non-empty hydrated highlight tokens on line 0, got %+v", got.NewTokens[0])
@@ -245,7 +249,7 @@ func TestSlimWireDiffHydrationAndWireReduction(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
-		if len(d.OldTokens) != len(d.OldLines) || len(d.NewTokens) != len(d.NewLines) || len(d.NewTokens) == 0 {
+		if len(d.OldTokens) < len(d.OldLines) || len(d.NewTokens) < len(d.NewLines) || len(d.NewTokens) == 0 {
 			t.Fatalf("%s: tokens not hydrated: old=%d/%d new=%d/%d", tc.name, len(d.OldTokens), len(d.OldLines), len(d.NewTokens), len(d.NewLines))
 		}
 	}
@@ -258,7 +262,7 @@ func TestSlimWireDiffHydrationAndWireReduction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stash.GetFileDiff: %v", err)
 	}
-	if len(stashDiff.OldTokens) != len(stashDiff.OldLines) || len(stashDiff.NewTokens) != len(stashDiff.NewLines) || len(stashDiff.NewTokens) == 0 {
+	if len(stashDiff.OldTokens) < len(stashDiff.OldLines) || len(stashDiff.NewTokens) < len(stashDiff.NewLines) || len(stashDiff.NewTokens) == 0 {
 		t.Fatalf("Stash.GetFileDiff tokens not hydrated: old=%d/%d new=%d/%d", len(stashDiff.OldTokens), len(stashDiff.OldLines), len(stashDiff.NewTokens), len(stashDiff.NewLines))
 	}
 }
@@ -472,6 +476,246 @@ func TestSlimLFSCheckDiffPresenceUploadCleanup(t *testing.T) {
 	wroteFull := env.wire.writeBytes.Load() - beforeWrite
 	if wroteFull == 0 || wroteFull >= 1024 {
 		t.Fatalf("LFS full CheckDiffPresence wrote %d bytes, want (0, 1024)", wroteFull)
+	}
+
+	// 3. One-sided LFS pointer diffs with 500 KB HTML (lots of <>&" that JSON-escape past 1 MiB)
+	// in BOTH directions (pointer -> HTML and HTML -> pointer), plus context-line pointer diffs.
+	htmlChunk := `<div data-k="v">&amp;<span>hello</span></div>`
+	htmlLines := make([]model.DiffLine, 0, 12000)
+	for range 12000 {
+		htmlLines = append(htmlLines, model.DiffLine{Kind: model.DiffAddition, Text: htmlChunk})
+	}
+	htmlDelLines := make([]model.DiffLine, len(htmlLines))
+	for i, ln := range htmlLines {
+		ln.Kind = model.DiffDeletion
+		htmlDelLines[i] = ln
+	}
+	ptrDelLines := []model.DiffLine{
+		{Kind: model.DiffDeletion, Text: "version https://git-lfs.github.com/spec/v1"},
+		{Kind: model.DiffDeletion, Text: "oid sha256:" + oid},
+		{Kind: model.DiffDeletion, Text: "size 2048"},
+	}
+	ptrAddLines := []model.DiffLine{
+		{Kind: model.DiffAddition, Text: "version https://git-lfs.github.com/spec/v1"},
+		{Kind: model.DiffAddition, Text: "oid sha256:" + oid},
+		{Kind: model.DiffAddition, Text: "size 2048"},
+	}
+	ctxPtrLines := []model.DiffLine{
+		{Kind: model.DiffContext, Text: "version https://git-lfs.github.com/spec/v1"},
+		{Kind: model.DiffContext, Text: "oid sha256:" + oid},
+		{Kind: model.DiffDeletion, Text: "size 1024"},
+		{Kind: model.DiffAddition, Text: "size 2048"},
+	}
+
+	for _, tc := range []struct {
+		name  string
+		hunks []model.DiffHunk
+	}{
+		{
+			name: "pointer_to_500KB_html",
+			hunks: []model.DiffHunk{{
+				OldStart: 1, OldCount: 3, NewStart: 1, NewCount: len(htmlLines),
+				Lines: append(slices.Clone(ptrDelLines), htmlLines...),
+			}},
+		},
+		{
+			name: "500KB_html_to_pointer",
+			hunks: []model.DiffHunk{{
+				OldStart: 1, OldCount: len(htmlDelLines), NewStart: 1, NewCount: 3,
+				Lines: append(slices.Clone(htmlDelLines), ptrAddLines...),
+			}},
+		},
+		{
+			name: "context_line_pointer",
+			hunks: []model.DiffHunk{{
+				OldStart: 1, OldCount: 3, NewStart: 1, NewCount: 3,
+				Lines: ctxPtrLines,
+			}},
+		},
+	} {
+		for _, targetFile := range []struct {
+			path string
+			want lfs.Presence
+		}{
+			{"assets/ptr.bin", lfs.PresencePointer},
+			{"assets/full.bin", lfs.PresenceDownloaded},
+		} {
+			d := model.FileDiff{Path: targetFile.path, Hunks: tc.hunks}
+			before := env.wire.writeBytes.Load()
+			got := env.remoteSvc.LFS.CheckDiffPresence(ctx, env.repo, d)
+			wrote := env.wire.writeBytes.Load() - before
+			if got != targetFile.want {
+				t.Fatalf("%s (%s): presence = %v, want %v", tc.name, targetFile.path, got, targetFile.want)
+			}
+			if wrote == 0 || wrote >= 1024 {
+				t.Fatalf("%s (%s): wrote %d bytes, want (0, 1024)", tc.name, targetFile.path, wrote)
+			}
+		}
+	}
+}
+
+func TestSlimHighlightParityEOFNewlineEmptyCRLFAndRename(t *testing.T) {
+	env := newSlimEnv(t)
+	ctx := t.Context()
+
+	// Seed initial files for Markdown, empty-file transition, CRLF, and no-trailing-LF.
+	writeFile(t, env.repo, "doc.md", "plain text\n")
+	writeFile(t, env.repo, "emptied.go", "package p\n")
+	writeFile(t, env.repo, "crlf.md", "old line\r\n")
+	writeFile(t, env.repo, "nolf.md", "before")
+	if err := env.remoteSvc.Diff.StageFiles(ctx, env.repo, []string{"doc.md", "emptied.go", "crlf.md", "nolf.md"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.remoteSvc.Diff.Commit(ctx, env.repo, diff.CommitOptions{Message: "seed highlight parity fixtures"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Modify files to cover every EOF/empty edge case.
+	writeFile(t, env.repo, "doc.md", "# heading\n")
+	writeFile(t, env.repo, "emptied.go", "")
+	writeFile(t, env.repo, "crlf.md", "# heading\r\nbody\r\n")
+	writeFile(t, env.repo, "nolf.md", "# heading")
+
+	checkParity := func(name, path string, staged bool) model.FileDiff {
+		t.Helper()
+		opts := diff.DiffOptions{Highlight: true, Staged: staged}
+		want, err := env.localSvc.Diff.GetFileDiff(ctx, env.repo, path, opts)
+		if err != nil {
+			t.Fatalf("%s local: %v", name, err)
+		}
+		got, err := env.remoteSvc.Diff.GetFileDiff(ctx, env.repo, path, opts)
+		if err != nil {
+			t.Fatalf("%s remote: %v", name, err)
+		}
+		if !reflect.DeepEqual(got.OldTokens, want.OldTokens) {
+			t.Fatalf("%s OldTokens mismatch:\ngot  %+v\nwant %+v", name, got.OldTokens, want.OldTokens)
+		}
+		if !reflect.DeepEqual(got.NewTokens, want.NewTokens) {
+			t.Fatalf("%s NewTokens mismatch:\ngot  %+v\nwant %+v", name, got.NewTokens, want.NewTokens)
+		}
+		return got
+	}
+
+	// 1. Markdown "# heading\n" must produce heading token Type & Text matching server exactly.
+	md := checkParity("markdown_trailing_lf", "doc.md", false)
+	if len(md.NewTokens) != 2 || len(md.NewTokens[0]) == 0 {
+		t.Fatalf("markdown expected 2 token rows with tokens on row 0, got %+v", md.NewTokens)
+	}
+	if !slices.ContainsFunc(md.NewTokens[0], func(tok model.HighlightToken) bool {
+		return strings.Contains(tok.Type, "Heading") && strings.Contains(tok.Text, "heading")
+	}) {
+		t.Fatalf("markdown row 0 missing heading token: %+v", md.NewTokens[0])
+	}
+
+	// 2. Empty file "" must produce 1 token row matching server.
+	emptied := checkParity("empty_new_file", "emptied.go", false)
+	if len(emptied.NewTokens) != 1 {
+		t.Fatalf("empty file expected 1 token row, got %d (%+v)", len(emptied.NewTokens), emptied.NewTokens)
+	}
+
+	// 3. CRLF file.
+	checkParity("crlf_markdown", "crlf.md", false)
+
+	// 4. File without trailing LF.
+	nolf := checkParity("no_trailing_lf", "nolf.md", false)
+	if len(nolf.NewTokens) != 1 {
+		t.Fatalf("no-trailing-LF file expected 1 token row, got %d", len(nolf.NewTokens))
+	}
+
+	// 5. Renamed file with different extension so OldPath (".txt") differs from Path (".go").
+	baseRename := "package p\n\nfunc alpha() int { return 1 }\nfunc beta() int { return 2 }\nfunc gamma() int { return 3 }\nfunc hello() int { return 42 }\n"
+	writeFile(t, env.repo, "rename_src.txt", baseRename)
+	if err := env.remoteSvc.Diff.StageFiles(ctx, env.repo, []string{"rename_src.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.remoteSvc.Diff.Commit(ctx, env.repo, diff.CommitOptions{Message: "add rename_src.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(env.repo, "rename_src.txt")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, env.repo, "rename_dst.go", strings.Replace(baseRename, "42", "43", 1))
+	if err := env.remoteSvc.Diff.StageFiles(ctx, env.repo, []string{"rename_src.txt", "rename_dst.go"}); err != nil {
+		t.Fatal(err)
+	}
+	renamed := checkParity("renamed_ext", "rename_dst.go", true)
+	if renamed.OldPath != "rename_src.txt" {
+		t.Fatalf("expected OldPath=rename_src.txt, got %q", renamed.OldPath)
+	}
+}
+
+func TestSlimPreviewDecodeErrorAndMissingOmittedData(t *testing.T) {
+	runCase := func(t *testing.T, emitMalformed bool, resp server.SlimFileDiff) error {
+		t.Helper()
+		cClient, cServer := net.Pipe()
+		defer cClient.Close()
+		defer cServer.Close()
+
+		mux := rpc.NewMux()
+		mux.Handle(rpc.MethodSessionHello, func(context.Context, *rpc.Request) (any, error) {
+			return rpc.HelloResponse{
+				ProtocolVersion: rpc.ProtocolVersion,
+				Capabilities:    []string{rpc.CapabilitySlimWire},
+			}, nil
+		})
+		mux.Handle(server.MethodDiffGetFileDiff, func(_ context.Context, req *rpc.Request) (any, error) {
+			if emitMalformed {
+				// Emit a valid JSON string as preview payload that fails decoding into model.FileDiff.
+				_ = req.EmitStream(server.StreamDiffPreview, "not-a-file-diff-object")
+			}
+			return resp, nil
+		})
+		srvConn := rpc.NewConn(cServer, rpc.WithMux(mux))
+		defer srvConn.Close()
+
+		sess, svc, err := client.NewServices(rpc.NewConn(cClient), client.ClientOptions{})
+		if err != nil {
+			t.Fatalf("NewServices: %v", err)
+		}
+		defer sess.Close()
+
+		_, err = svc.Diff.GetFileDiff(t.Context(), "/repo", "pic.png", diff.DiffOptions{
+			PublishPreview: func(model.FileDiff) {},
+		})
+		return err
+	}
+
+	// Malformed preview frame + OmitImageOld: must return error instead of empty image data.
+	err := runCase(t, true, server.SlimFileDiff{
+		OmitImageOld: true,
+		Diff: model.FileDiff{
+			Kind:  model.DiffKindImage,
+			Path:  "pic.png",
+			Image: &model.ImageDiff{Old: &model.ImageSide{Format: "png"}},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "missing preview image old") {
+		t.Fatalf("expected missing preview image old error, got %v", err)
+	}
+
+	// Missing preview frame + OmitImageNew: must return error.
+	err = runCase(t, false, server.SlimFileDiff{
+		OmitImageNew: true,
+		Diff: model.FileDiff{
+			Kind:  model.DiffKindImage,
+			Path:  "pic.png",
+			Image: &model.ImageDiff{New: &model.ImageSide{Format: "png"}},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "missing preview image new") {
+		t.Fatalf("expected missing preview image new error, got %v", err)
+	}
+
+	// Malformed preview frame + OmitTable: must return error instead of nil table.
+	err = runCase(t, true, server.SlimFileDiff{
+		OmitTable: true,
+		Diff: model.FileDiff{
+			Kind: model.DiffKindTable,
+			Path: "sheet.csv",
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "missing preview table") {
+		t.Fatalf("expected missing preview table error, got %v", err)
 	}
 }
 

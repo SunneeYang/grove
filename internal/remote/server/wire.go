@@ -295,6 +295,17 @@ func (w WireDiffOptions) ToDiffOptions(publish func(model.FileDiff)) diff.DiffOp
 	}
 }
 
+// SlimFileDiff wraps FileDiff when CapabilitySlimWire is negotiated, carrying
+// exact omission flags and source token row counts for faithful local hydration.
+type SlimFileDiff struct {
+	Diff         model.FileDiff `json:"diff"`
+	OmitImageOld bool           `json:"omit_image_old,omitempty"`
+	OmitImageNew bool           `json:"omit_image_new,omitempty"`
+	OmitTable    bool           `json:"omit_table,omitempty"`
+	OldTokenRows int            `json:"old_token_rows,omitempty"`
+	NewTokenRows int            `json:"new_token_rows,omitempty"`
+}
+
 // Wire request/response payloads.
 
 type RepoPathReq struct {

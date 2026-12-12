@@ -15,6 +15,16 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// fileOptionsForTarget adapts persisted view options for opening next, resetting
+// per-file Force when navigating to a different file or commit.
+func fileOptionsForTarget(st *UIState, current, next mobile.File, base mobile.Options) mobile.Options {
+	opts := fileOptionsFor(st, base)
+	if current.Path != next.Path || current.Commit != next.Commit {
+		opts.Force = false
+	}
+	return opts
+}
+
 func diffPaneView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, unfolded, focus bool, canvasWidth float32) {
 	readonly := state.File.Commit != ""
 	ui.Column().Style(
@@ -146,7 +156,7 @@ func renderDiffFileHeader(
 							if act.ShowFile != nil {
 								next := state.File
 								next.Staged = !next.Staged
-								act.ShowFile(state.Target, next, fileOptionsFor(st, state.Options))
+								act.ShowFile(state.Target, next, fileOptionsForTarget(st, state.File, next, state.Options))
 							}
 						}).Style(s.Padding(1, 5), s.Radius(4), s.Background(p.AccentSubtle)).Children(func() {
 							ui.Text(label+" ⇄").Style(s.Font(theme.FontMono), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(p.Accent))
@@ -959,7 +969,8 @@ func renderDiffBottomDock(p theme.Palette, st *UIState, state mobile.State, act 
 		iconBtn(p, icBackChevron, 18, p.TextSecondary, "上一个文件", !ok || idx <= 0, func() {
 			if act.ShowFile != nil && idx > 0 {
 				prev := state.Changes[idx-1]
-				act.ShowFile(state.Target, mobile.File{Path: prev.Path, Staged: prev.Unstaged == nil}, fileOptionsFor(st, state.Options))
+				file := mobile.File{Path: prev.Path, Staged: prev.Unstaged == nil}
+				act.ShowFile(state.Target, file, fileOptionsForTarget(st, state.File, file, state.Options))
 			}
 		})
 		posText := "—"
@@ -973,7 +984,8 @@ func renderDiffBottomDock(p theme.Palette, st *UIState, state mobile.State, act 
 		iconBtn(p, icRightChevron, 18, p.TextSecondary, "下一个文件", !ok || idx >= total-1, func() {
 			if act.ShowFile != nil && idx >= 0 && idx < total-1 {
 				next := state.Changes[idx+1]
-				act.ShowFile(state.Target, mobile.File{Path: next.Path, Staged: next.Unstaged == nil}, fileOptionsFor(st, state.Options))
+				file := mobile.File{Path: next.Path, Staged: next.Unstaged == nil}
+				act.ShowFile(state.Target, file, fileOptionsForTarget(st, state.File, file, state.Options))
 			}
 		})
 		ui.Box().Style(s.Grow(1)).Children(func() {
