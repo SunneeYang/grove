@@ -426,7 +426,11 @@ func commitGraphRowWithRemotes(palette func() theme.Palette, c model.CommitItem,
 		graph := ui.Box().Style(s.Width(width), s.Height(func() s.Length { return s.Px(palette().CommitRowHeight) }),
 			s.NoShrink(true), s.Margin(0, -2, 0, 0)).Draw(func(painter *ui.Painter, r ui.Rect) {
 			if c.Graph != nil {
-				paintCommitGraph(painter, r, c.Graph, background(hovered.Get()), palette().GraphLanes)
+				pitch := theme.CommitGraphLanePitch
+				if vm := read(); vm.CommitMaxLanes > 1 && (vm.CommitSearch != "" || vm.CommitFileFilter != "") {
+					pitch = min(pitch, (r.W-20)/float32(vm.CommitMaxLanes-1))
+				}
+				paintCommitGraph(painter, r, c.Graph, pitch, background(hovered.Get()), palette().GraphLanes)
 			}
 		})
 		ui.Watch(func() s.Color { return background(hovered.Get()) }, func(_, _ s.Color) { graph.Repaint() })
@@ -471,11 +475,11 @@ func commitGraphRowWithRemotes(palette func() theme.Palette, c model.CommitItem,
 					if selected() && (endpoint() != "" || active()) {
 						return p.Accent
 					}
-					return p.TextMuted
+					return p.TextSecondary
 				}), s.SingleLine(true))
 			ui.Text(historyDate(c.Date, now)).Tooltip(c.Date.Format(time.RFC3339)).
 				Style(s.Width(func() s.Length { return s.Px(dateWidth()) }), s.NoShrink(true), s.TextAlign(s.End), s.FontFeatures("tnum"),
-					s.FontSize(p.FontCaption), s.TextColor(p.TextMuted), s.SingleLine(true))
+					s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary), s.SingleLine(true))
 		})
 		selectionRail(0, func() s.Color {
 			p := palette()
@@ -493,8 +497,8 @@ func commitGraphRowWithRemotes(palette func() theme.Palette, c model.CommitItem,
 	})
 }
 
-func paintCommitGraph(p *ui.Painter, r ui.Rect, row *model.CommitGraphRow, bg s.Color, colors [8]s.Color) {
-	x := func(lane int) float32 { return r.X + 10 + float32(lane)*theme.CommitGraphLanePitch }
+func paintCommitGraph(p *ui.Painter, r ui.Rect, row *model.CommitGraphRow, pitch float32, bg s.Color, colors [8]s.Color) {
+	x := func(lane int) float32 { return r.X + 10 + float32(lane)*pitch }
 	top, mid, bottom := r.Y, r.Y+r.H/2, r.Y+r.H
 	p.Clip(r, 0, func() {
 		// The straight rails stay behind all curves, and nodes cover their junctions.
@@ -526,6 +530,10 @@ func paintCommitGraph(p *ui.Painter, r ui.Rect, row *model.CommitGraphRow, bg s.
 			return
 		}
 		cx, color := x(row.Lane), colors[row.Color%len(colors)]
+		if row.Disconnected {
+			p.Line(cx+4, mid+4, cx+5.5, mid+5.5, 1.5, color.Alpha(.65))
+			p.Line(cx+7, mid+7, cx+8.5, mid+8.5, 1.5, color.Alpha(.65))
+		}
 		circle := func(radius float32) ui.Rect {
 			return ui.Rect{X: cx - radius, Y: mid - radius, W: 2 * radius, H: 2 * radius}
 		}

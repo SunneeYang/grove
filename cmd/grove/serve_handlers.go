@@ -121,6 +121,8 @@ func (s *serveServer) dispatch(ctx context.Context, method string, rawParams jso
 		return s.handleHistoryListCommits(ctx, rawParams)
 	case "history.searchCommits":
 		return s.handleHistorySearchCommits(ctx, rawParams)
+	case "history.getCommitDetail":
+		return s.handleHistoryGetCommitDetail(ctx, rawParams)
 
 	// Branch
 	case "branch.list":
@@ -2060,6 +2062,7 @@ func (s *serveServer) handleHistorySearchCommits(ctx context.Context, raw json.R
 		Sort     string `json:"sort"`
 		Limit    int    `json:"limit"`
 		Skip     int    `json:"skip"`
+		Offset   int    `json:"offset"`
 		Ref      string `json:"ref"`
 	}](raw)
 	if err != nil {
@@ -2076,13 +2079,17 @@ func (s *serveServer) handleHistorySearchCommits(ctx context.Context, raw json.R
 	if limit <= 0 {
 		limit = 200
 	}
+	skip := p.Skip
+	if skip == 0 && p.Offset > 0 {
+		skip = p.Offset
+	}
 	sortOrder := model.SortByDate
 	if p.Sort == string(model.SortByTopo) {
 		sortOrder = model.SortByTopo
 	}
 	commits, err := svc.History.ListCommits(ctx, p.RepoPath, history.CommitQuery{
-		Skip:        p.Skip,
-		Limit:       limit,
+		Skip:        skip,
+		Limit:       limit + 1,
 		Search:      p.Query,
 		Ref:         p.Ref,
 		AllBranches: p.Ref == "",
@@ -2091,7 +2098,37 @@ func (s *serveServer) handleHistorySearchCommits(ctx context.Context, raw json.R
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"commits": nonNilSlice(commits)}, nil
+	hasMore := len(commits) > limit
+	if hasMore {
+		commits = commits[:limit]
+	}
+	return map[string]any{
+		"commits": nonNilSlice(commits),
+		"hasMore": hasMore,
+	}, nil
+}
+
+func (s *serveServer) handleHistoryGetCommitDetail(ctx context.Context, raw json.RawMessage) (any, error) {
+	p, err := decodeParams[struct {
+		HostID   string `json:"hostId"`
+		RepoPath string `json:"repoPath"`
+		Hash     string `json:"hash"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.RepoPath) == "" {
+		return nil, invalidParams("repoPath is required")
+	}
+	svc, _, err := s.servicesForHost(p.HostID)
+	if err != nil {
+		return nil, err
+	}
+	hash := strings.TrimSpace(p.Hash)
+	if hash == "" {
+		hash = "HEAD"
+	}
+	return svc.History.GetCommitDetail(ctx, p.RepoPath, hash)
 }
 
 // --- Branch ---

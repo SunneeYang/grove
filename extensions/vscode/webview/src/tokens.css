@@ -750,6 +750,7 @@ button:disabled {
 .g-btn-primary {
   height: 26px;
   padding: 0 12px;
+  max-width: 100%;
   background: var(--g-pine-fill);
   color: var(--g-pine-fg);
   font-weight: 600;
@@ -820,6 +821,7 @@ button:disabled {
   flex-direction: column;
   border-right: 1px solid var(--g-border);
   background: var(--g-bg-panel);
+  overflow: hidden;
 }
 
 .g-diff-pane {

@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"image"
 	"image/color"
@@ -1048,7 +1049,9 @@ func TestParallelListChangesWithManyUntracked(t *testing.T) {
 	}
 }
 
-func buildMultiSheetXLSXPair(b *testing.B, sheetCount, rows, cols int) ([]byte, []byte) {
+var sharedStringCases = []string{"Identical", "Append", "Reordered", "Modified"}
+
+func buildMultiSheetXLSXPair(b testing.TB, sheetCount, rows, cols int, mode string) ([]byte, []byte) {
 	b.Helper()
 	makeBook := func(mutateSheet, mutateRow int) []byte {
 		var buf bytes.Buffer
@@ -1075,7 +1078,7 @@ func buildMultiSheetXLSXPair(b *testing.B, sheetCount, rows, cols int) ([]byte, 
 		writePart("xl/_rels/workbook.xml.rels", rels.String())
 
 		var sst strings.Builder
-		sst.WriteString(fmt.Sprintf(`<sst uniqueCount="%d">`, cols+32))
+		sst.WriteString(`<sst>`)
 		sharedIndex := map[string]int{}
 		intern := func(s string) int {
 			if idx, ok := sharedIndex[s]; ok {
@@ -1095,7 +1098,16 @@ func buildMultiSheetXLSXPair(b *testing.B, sheetCount, rows, cols int) ([]byte, 
 		}
 		pool := make([]int, 24)
 		for i := range pool {
-			pool[i] = intern(fmt.Sprintf("val_%02d", i))
+			value := fmt.Sprintf("val_%02d", i)
+			if mutateSheet >= 0 {
+				switch {
+				case mode == "Reordered" && i < 2:
+					value = fmt.Sprintf("val_%02d", 1-i)
+				case mode == "Modified" && i == 0:
+					value = "revised"
+				}
+			}
+			pool[i] = intern(value)
 		}
 		colRef := func(c int) string { return string(rune('A' + c)) }
 		sheetXMLs := make([]string, sheetCount)
@@ -1114,6 +1126,9 @@ func buildMultiSheetXLSXPair(b *testing.B, sheetCount, rows, cols int) ([]byte, 
 						idx := pool[(s+r+c)%len(pool)]
 						if s == mutateSheet && r == mutateRow && c == 1 {
 							idx = pool[(s+r+c+1)%len(pool)]
+							if mode == "Append" {
+								idx = intern("added")
+							}
 						}
 						fmt.Fprintf(&sb, `<c r="%s%d" t="s"><v>%d</v></c>`, colRef(c), rn, idx)
 					} else {
@@ -1143,19 +1158,68 @@ func buildMultiSheetXLSXPair(b *testing.B, sheetCount, rows, cols int) ([]byte, 
 }
 
 func BenchmarkXLSXMultiSheet20_1Changed(b *testing.B) {
-	ctx := b.Context()
-	oldXLSX, newXLSX := buildMultiSheetXLSXPair(b, 20, 500, 10)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		oldSheets, newSheets, err := readXLSXPair(ctx, oldXLSX, newXLSX)
-		if err != nil {
-			b.Fatal(err)
-		}
-		sheets, err := compareTables(ctx, oldSheets, newSheets, TableDiffOptions{})
-		if err != nil || len(sheets) != 20 || sheets[0].Modified != 1 || sheets[1].Status != "=" {
-			b.Fatalf("sheets=%d err=%v", len(sheets), err)
-		}
+	for _, mode := range sharedStringCases {
+		b.Run(mode, func(b *testing.B) {
+			ctx := b.Context()
+			oldXLSX, newXLSX := buildMultiSheetXLSXPair(b, 20, 500, 10, mode)
+			b.ReportAllocs()
+			var parses, parsedRows, rows int
+			for b.Loop() {
+				oldSheets, newSheets, err := readXLSXPair(ctx, oldXLSX, newXLSX)
+				if err != nil {
+					b.Fatal(err)
+				}
+				sheets, err := compareTables(ctx, oldSheets, newSheets, TableDiffOptions{})
+				if err != nil || len(sheets) != 20 || sheets[0].Modified == 0 {
+					b.Fatalf("sheets=%d err=%v", len(sheets), err)
+				}
+				parses, parsedRows = worksheetCounts(oldSheets, newSheets)
+				rows = 0
+				for _, sheet := range sheets {
+					rows += len(sheet.Rows)
+				}
+			}
+			b.ReportMetric(float64(parses), "parses/op")
+			b.ReportMetric(float64(parsedRows), "parsed-rows/op")
+			b.ReportMetric(float64(rows), "diff-rows/op")
+		})
+	}
+}
+
+// Isolate tokenization cost. RawToken omits XML nesting and namespace checks.
+func BenchmarkXLSXTokens(b *testing.B) {
+	data, _ := buildMultiSheetXLSXPair(b, 1, 500, 10, "Identical")
+	book, err := openXLSXArchive(b.Context(), data)
+	if err != nil {
+		b.Fatal(err)
+	}
+	file, err := book.files["xl/worksheets/s1.xml"].Open()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer file.Close()
+	sheet, err := io.ReadAll(file)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, method := range []string{"Token", "RawToken"} {
+		b.Run(method, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				d := xml.NewDecoder(bytes.NewReader(sheet))
+				next := d.Token
+				if method == "RawToken" {
+					next = d.RawToken
+				}
+				for {
+					if _, err := next(); err == io.EOF {
+						break
+					} else if err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
 	}
 }
 

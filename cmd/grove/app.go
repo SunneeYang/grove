@@ -118,16 +118,17 @@ type repoData struct {
 }
 
 type app struct {
-	ctx           context.Context
-	cfg           *config.Config
-	svc           *groveapp.Services
-	bus           *eventbus.Bus
-	styles        Styles
-	output        io.Writer
-	width, height int
-	focus, rail   paneFocus
-	hidden        [2]bool
-	zoom          bool
+	ctx            context.Context
+	cfg            *config.Config
+	svc            *groveapp.Services
+	bus            *eventbus.Bus
+	styles         Styles
+	output         io.Writer
+	width, height  int
+	focus, rail    paneFocus
+	hidden         [2]bool
+	zoom           bool
+	diffModeManual bool
 
 	groups               []string
 	group                string
@@ -156,30 +157,30 @@ type app struct {
 	busy         string
 	fetchStream  <-chan model.Event
 
-	configPath   string
-	configSaver  *groveapp.ConfigSaver
-	configRev    uint64
-	systemDark   bool
-	watchCoord   *groveapp.WatcherCoordinator
-	watchLoads   map[string]bool
-	watchLoadsID int
-	watchCtx     context.Context
-	watchCancel  context.CancelFunc
-	toast        toast
-	toastTimer   func(int) tea.Cmd
+	configPath    string
+	configSaver   *groveapp.ConfigSaver
+	configRev     uint64
+	systemDark    bool
+	watchCoord    *groveapp.WatcherCoordinator
+	watchLoads    map[string]bool
+	watchLoadsID  int
+	watchCtx      context.Context
+	watchCancel   context.CancelFunc
+	toast         toast
+	toastTimer    func(int) tea.Cmd
 	lastErr       *errorDetail
 	lastBatch     []model.BatchItemResult
 	lastBatchHost string
-	apps         *workspace.InstalledApps
-	appsBusy     bool
-	askPassDone  chan struct{}
-	askPassOnce  sync.Once
-	askPassQueue []askPassPromptMsg
-	gitAuth      gitAuthState
-	gitAuthGen   int
-	sshDir       string
-	lastClick    clickState
-	viewports    [viewportCount]listViewport
+	apps          *workspace.InstalledApps
+	appsBusy      bool
+	askPassDone   chan struct{}
+	askPassOnce   sync.Once
+	askPassQueue  []askPassPromptMsg
+	gitAuth       gitAuthState
+	gitAuthGen    int
+	sshDir        string
+	lastClick     clickState
+	viewports     [viewportCount]listViewport
 
 	remoteMgr           *remoteruntime.Manager
 	hostSnapshots       []remoteruntime.HostSnapshot
@@ -323,6 +324,9 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = max(1, msg.Width), max(1, msg.Height)
+		if !m.diffModeManual && m.cfg.UI.DiffMode == config.DiffAuto {
+			m.setSplit(m.defaultSplitForWidth())
+		}
 	case tea.KeyMsg:
 		if m.dialog == nil {
 			clear(m.viewports[:])
@@ -950,8 +954,13 @@ func (m *app) activate(row repoRow, jump bool) tea.Cmd {
 func (m *app) resetStage() {
 	m.stopLoads()
 	graphLoad, previewLoad := m.stage.graphLoad, m.stage.previewLoad
+	prevSplit := m.stage.split
 	m.stage = newStage()
-	m.stage.split = m.cfg.UI.DiffMode == config.DiffSideBySide
+	if m.diffModeManual {
+		m.stage.split = prevSplit
+	} else {
+		m.stage.split = m.defaultSplitForWidth()
+	}
 	m.stage.flat = !m.cfg.UI.FileTreeMode
 	if m.cfg.UI.HistorySort == "topo" {
 		m.stage.sort = model.SortByTopo

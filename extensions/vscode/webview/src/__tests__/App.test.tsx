@@ -561,4 +561,463 @@ describe('App view routing and RPC bridge', () => {
       expect(screen.getByText('typescript')).toBeTruthy();
     });
   });
+
+  it('shows loading then error+Retry (never clean/empty) on failed initial load in Changes and All Commits, and recovers cleanly', async () => {
+    let attempt = 0;
+    const pendingSnapIds: string[] = [];
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        if (msg.type === 'rpc' && msg.method === 'repo.loadSnapshot') {
+          attempt++;
+          pendingSnapIds.push(msg.id);
+        }
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    render(<App />);
+    sendHostMessage({
+      type: 'init',
+      view: 'workbench',
+      repoPath: '/repos/offline',
+      worktreePath: '/repos/offline',
+      repoName: 'offline',
+      initialMode: 'changes',
+    });
+
+    // First load in progress: shows loading, never "Working tree is clean" or "No commits found."
+    await waitFor(() => {
+      expect(pendingSnapIds).toHaveLength(1);
+      expect(screen.getByText('Loading repository...')).toBeTruthy();
+    });
+    expect(screen.queryByText('Working tree is clean')).toBeNull();
+    expect(screen.queryByText('No commits found.')).toBeNull();
+
+    // First load fails with offline error.
+    sendHostMessage({
+      type: 'rpcResult',
+      id: pendingSnapIds[0],
+      error: { code: -32000, message: 'remote host "build-box" is not connected' },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Failed to load repository')).toBeTruthy();
+      expect(screen.getByText('remote host "build-box" is not connected')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    });
+    expect(screen.queryByText('Working tree is clean')).toBeNull();
+
+    // Switching to All Commits while failed still shows error+Retry, never "No commits found."
+    fireEvent.click(screen.getByRole('button', { name: /All Commits/i }));
+    expect(screen.getByText('Failed to load repository')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect(screen.queryByText('No commits found.')).toBeNull();
+
+    // Switch back to Local Changes, click Retry, and resolve with a clean snapshot (0 changes).
+    fireEvent.click(screen.getByRole('button', { name: /Local Changes/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => {
+      expect(attempt).toBe(2);
+      expect(pendingSnapIds).toHaveLength(2);
+    });
+
+    sendHostMessage({
+      type: 'rpcResult',
+      id: pendingSnapIds[1],
+      result: {
+        Branches: [],
+        Stashes: [],
+        Changes: [],
+        Commits: [],
+        Operation: { Kind: '', InProgress: false, HasConflicts: false },
+        Flow: {
+          Initialized: false,
+          ProductionBranch: 'main',
+          DevelopBranch: 'develop',
+          FeaturePrefix: 'feature/',
+          ReleasePrefix: 'release/',
+          HotfixPrefix: 'hotfix/',
+          TagPrefix: 'v',
+        },
+        LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+      } satisfies RepoSnapshot,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Working tree is clean')).toBeTruthy();
+    });
+  });
+
+  it('retains snapshot with persistent stale banner on same-repo refresh failure, but clears snapshot when switching to another failing repo', async () => {
+    const repoASnapshot: RepoSnapshot = {
+      Branches: [
+        {
+          Name: 'main',
+          FullRef: 'refs/heads/main',
+          IsCurrent: true,
+          IsRemote: false,
+          Ahead: 0,
+          Behind: 0,
+          HeadSHA: '111aaaa',
+        },
+      ],
+      Stashes: [],
+      Changes: [{ Path: 'repo-a-file.ts', Status: 'M', Staged: false }],
+      Operation: { Kind: '', InProgress: false, HasConflicts: false },
+      Flow: {
+        Initialized: false,
+        ProductionBranch: 'main',
+        DevelopBranch: 'develop',
+        FeaturePrefix: 'feature/',
+        ReleasePrefix: 'release/',
+        HotfixPrefix: 'hotfix/',
+        TagPrefix: 'v',
+      },
+      LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+    };
+
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        if (msg.type !== 'rpc') return;
+        if (msg.method === 'repo.loadSnapshot') {
+          queueMicrotask(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: {
+                  type: 'rpcResult',
+                  id: msg.id,
+                  error: { code: -32000, message: `failed for ${String(msg.params?.repoPath ?? '')}` },
+                } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        } else if (msg.method === 'diff.getFile') {
+          queueMicrotask(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: {
+                  type: 'rpcResult',
+                  id: msg.id,
+                  result: { Kind: 'text', Path: 'repo-a-file.ts', Hunks: [] },
+                } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        }
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    render(<App />);
+    sendHostMessage({
+      type: 'init',
+      view: 'workbench',
+      repoPath: '/repos/repo-a',
+      worktreePath: '/repos/repo-a',
+      repoName: 'repo-a',
+      initialMode: 'changes',
+      initialSnapshot: repoASnapshot,
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByText('repo-a-file.ts').length).toBeGreaterThan(0);
+    });
+
+    // Trigger same-repo refresh that fails -> retains repo-a snapshot + shows persistent stale banner.
+    sendHostMessage({
+      type: 'contextChanged',
+      repoPath: '/repos/repo-a',
+      worktreePath: '/repos/repo-a',
+      repoName: 'repo-a',
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Showing stale data')).toBeTruthy();
+      expect(screen.getByText(/failed for \/repos\/repo-a/)).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    });
+    expect(screen.getAllByText('repo-a-file.ts').length).toBeGreaterThan(0);
+
+    // Switching to another repo whose load fails must NOT show repo-a's snapshot.
+    sendHostMessage({
+      type: 'contextChanged',
+      repoPath: '/repos/repo-b',
+      worktreePath: '/repos/repo-b',
+      repoName: 'repo-b',
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Failed to load repository')).toBeTruthy();
+      expect(screen.getByText('failed for /repos/repo-b')).toBeTruthy();
+    });
+    expect(screen.queryByText('repo-a-file.ts')).toBeNull();
+    expect(screen.queryByText('Showing stale data')).toBeNull();
+    expect(screen.queryByText('Working tree is clean')).toBeNull();
+  });
+
+  it('isolates selection across History and Local Changes for same-name and different-name files (repeated twice)', async () => {
+    const snap: RepoSnapshot = {
+      Branches: [
+        {
+          Name: 'main',
+          FullRef: 'refs/heads/main',
+          IsCurrent: true,
+          IsRemote: false,
+          Ahead: 0,
+          Behind: 0,
+          HeadSHA: 'c1111111',
+        },
+      ],
+      Commits: [
+        {
+          Hash: 'c1111111',
+          ShortHash: 'c111111',
+          Author: 'Alice',
+          Date: '2026-12-11',
+          Subject: 'Touch README and history-only file',
+          Refs: ['HEAD -> main'],
+        },
+      ],
+      HasMore: false,
+      Stashes: [],
+      Changes: [
+        { Path: 'README.md', Status: 'M', Staged: false },
+        { Path: 'local-only.ts', Status: 'M', Staged: false },
+      ],
+      Operation: { Kind: '', InProgress: false, HasConflicts: false },
+      Flow: {
+        Initialized: false,
+        ProductionBranch: 'main',
+        DevelopBranch: 'develop',
+        FeaturePrefix: 'feature/',
+        ReleasePrefix: 'release/',
+        HotfixPrefix: 'hotfix/',
+        TagPrefix: 'v',
+      },
+      LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+    };
+
+    const diffRequests: Array<Record<string, unknown>> = [];
+    installMockHost((method, params) => {
+      if (method === 'diff.getCommitFiles') {
+        return {
+          files: [
+            { Path: 'README.md', Status: 'M', Staged: false },
+            { Path: 'history-only.ts', Status: 'A', Staged: false },
+          ],
+        };
+      }
+      if (method === 'diff.getFile') {
+        diffRequests.push(params ?? {});
+        const kind = String(params?.kind ?? 'working');
+        const path = String(params?.path ?? '');
+        return {
+          Kind: 'text',
+          Path: path,
+          Hunks: [
+            {
+              Header: '@@ -1,1 +1,1 @@',
+              OldStart: 1,
+              OldCount: 1,
+              NewStart: 1,
+              NewCount: 1,
+              Lines: [
+                {
+                  Kind: 'addition',
+                  Text: `${kind}:${path}:${String(params?.commitHash ?? '')}`,
+                  OldLine: 0,
+                  NewLine: 1,
+                },
+              ],
+            },
+          ],
+        } satisfies FileDiff;
+      }
+      return {};
+    });
+
+    const { container } = render(<App />);
+    sendHostMessage({
+      type: 'init',
+      view: 'workbench',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      initialMode: 'changes',
+      initialSnapshot: snap,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('working:README.md:')).toBeTruthy();
+    });
+
+    // Repeat twice: same-name file (README.md) on pass 1, different-name file (history-only.ts) on pass 2
+    for (const commitFile of ['README.md', 'history-only.ts']) {
+      fireEvent.click(screen.getByRole('button', { name: /All Commits/i }));
+
+      let fileRow: Element | null = null;
+      await waitFor(() => {
+        fileRow =
+          Array.from(container.querySelectorAll('.g-files-pane .g-tree-row')).find((el) =>
+            el.textContent?.includes(commitFile),
+          ) ?? null;
+        expect(fileRow).toBeTruthy();
+      });
+      fireEvent.click(fileRow!);
+
+      await waitFor(() => {
+        expect(screen.getByText(`commit:${commitFile}:c1111111`)).toBeTruthy();
+      });
+
+      const beforeSwitch = diffRequests.length;
+      fireEvent.click(screen.getByRole('button', { name: /Local Changes/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText('working:README.md:')).toBeTruthy();
+      });
+
+      expect(getWorkbenchState().selectedTarget).toEqual({
+        filePath: 'README.md',
+        staged: false,
+      });
+      const workingReq = diffRequests.slice(beforeSwitch).at(-1);
+      expect(workingReq).toMatchObject({
+        kind: 'working',
+        path: 'README.md',
+        staged: false,
+      });
+      expect(workingReq?.commitHash).toBeUndefined();
+
+      const selectedRows = container.querySelectorAll('.g-files-pane .g-tree-row.is-selected');
+      expect(selectedRows).toHaveLength(1);
+      expect(selectedRows[0].textContent).toContain('README.md');
+      const diffHeaderTitle = container.querySelector('.g-diff-pane .g-subheader .g-mono');
+      expect(diffHeaderTitle?.textContent).toBe('README.md');
+    }
+  });
+
+  it('clears stale compare diff when switching from Compare to Local Changes (with and without working changes)', async () => {
+    const makeSnap = (changes: RepoSnapshot['Changes']): RepoSnapshot => ({
+      Branches: [
+        {
+          Name: 'main',
+          FullRef: 'refs/heads/main',
+          IsCurrent: true,
+          IsRemote: false,
+          Ahead: 0,
+          Behind: 0,
+          HeadSHA: 'bbb22222',
+        },
+      ],
+      Commits: [
+        {
+          Hash: 'bbb22222',
+          ShortHash: 'bbb2222',
+          Author: 'Alice',
+          Date: '2026-12-11',
+          Subject: 'Commit B',
+          Refs: ['HEAD -> main'],
+        },
+        {
+          Hash: 'aaa11111',
+          ShortHash: 'aaa1111',
+          Author: 'Alice',
+          Date: '2026-12-10',
+          Subject: 'Commit A',
+        },
+      ],
+      HasMore: false,
+      Stashes: [],
+      Changes: changes,
+      Operation: { Kind: '', InProgress: false, HasConflicts: false },
+      Flow: {
+        Initialized: false,
+        ProductionBranch: 'main',
+        DevelopBranch: 'develop',
+        FeaturePrefix: 'feature/',
+        ReleasePrefix: 'release/',
+        HotfixPrefix: 'hotfix/',
+        TagPrefix: 'v',
+      },
+      LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+    });
+
+    installMockHost((method, params) => {
+      if (method === 'diff.getRangeDiff') {
+        return { files: [{ Path: 'compare.ts', Status: 'M', Staged: false }] };
+      }
+      if (method === 'diff.getFile') {
+        return {
+          Kind: 'text',
+          Path: String(params?.path ?? ''),
+          Hunks: [
+            {
+              Header: '@@ -1,1 +1,1 @@',
+              OldStart: 1,
+              OldCount: 1,
+              NewStart: 1,
+              NewCount: 1,
+              Lines: [
+                {
+                  Kind: 'addition',
+                  Text: `${String(params?.kind)}:${String(params?.path)}`,
+                  OldLine: 0,
+                  NewLine: 1,
+                },
+              ],
+            },
+          ],
+        } satisfies FileDiff;
+      }
+      return {};
+    });
+
+    render(<App />);
+    sendHostMessage({
+      type: 'init',
+      view: 'workbench',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      initialMode: 'compare',
+      refA: 'aaa11111',
+      refB: 'bbb22222',
+      initialSnapshot: makeSnap([{ Path: 'local.ts', Status: 'M', Staged: false }]),
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('range:compare.ts')).toBeTruthy();
+    });
+
+    // Switch to Local Changes with a working-tree file -> loads working diff, drops compare refA/refB
+    fireEvent.click(screen.getByRole('button', { name: /Local Changes/i }));
+    await waitFor(() => {
+      expect(screen.getByText('working:local.ts')).toBeTruthy();
+    });
+    expect(getWorkbenchState().selectedTarget).toEqual({ filePath: 'local.ts', staged: false });
+
+    // Switch back to Compare, then refresh snapshot to clean working tree and switch to Local Changes
+    fireEvent.click(screen.getByRole('button', { name: /Compare A↔B/i }));
+    await waitFor(() => {
+      expect(screen.getByText('range:compare.ts')).toBeTruthy();
+    });
+
+    sendHostMessage({
+      type: 'snapshotPrefetched',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      snapshot: makeSnap([]),
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Local Changes/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Working tree is clean')).toBeTruthy();
+    });
+    expect(getWorkbenchState().selectedTarget).toBeNull();
+    expect(getWorkbenchState().diff).toBeNull();
+    expect(screen.queryByText('range:compare.ts')).toBeNull();
+  });
 });

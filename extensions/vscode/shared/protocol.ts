@@ -601,6 +601,7 @@ export interface CommitGraphRow {
   ActiveLanes: number;
   IsHead: boolean;
   IsMerge: boolean;
+  Disconnected?: boolean;
 }
 
 export interface CommitItem {

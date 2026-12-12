@@ -17,6 +17,7 @@ import (
 const defaultPath = "~/.config/grove/config.toml"
 
 const (
+	DiffAuto       = ""
 	DiffSideBySide = "side_by_side"
 	DiffUnified    = "unified"
 
@@ -54,17 +55,17 @@ const (
 )
 
 type Config struct {
-	Roots            []string       `toml:"roots"`
-	MaxScanDepth     int            `toml:"max_scan_depth"`
-	SkipDirs         []string       `toml:"skip_dirs"`
-	ScanConcurrency  int            `toml:"scan_concurrency"`
-	FetchConcurrency int            `toml:"fetch_concurrency"`
-	WorktreeTemplate string         `toml:"worktree_template,omitempty"`
-	UI               UIConfig       `toml:"ui"`
-	Diff             DiffConfig     `toml:"diff"`
-	Health           HealthConfig   `toml:"health"`
-	External         ExternalConfig    `toml:"external"`
-	Groups           GroupsConfig      `toml:"groups"`
+	Roots            []string           `toml:"roots"`
+	MaxScanDepth     int                `toml:"max_scan_depth"`
+	SkipDirs         []string           `toml:"skip_dirs"`
+	ScanConcurrency  int                `toml:"scan_concurrency"`
+	FetchConcurrency int                `toml:"fetch_concurrency"`
+	WorktreeTemplate string             `toml:"worktree_template,omitempty"`
+	UI               UIConfig           `toml:"ui"`
+	Diff             DiffConfig         `toml:"diff"`
+	Health           HealthConfig       `toml:"health"`
+	External         ExternalConfig     `toml:"external"`
+	Groups           GroupsConfig       `toml:"groups"`
 	Git              GitConfig          `toml:"git"`
 	Shortcuts        map[string]string  `toml:"shortcuts,omitempty"`
 	RemoteServer     RemoteServerConfig `toml:"remote_server,omitempty"`
@@ -168,7 +169,7 @@ func Default() *Config {
 		FetchConcurrency: 8,
 		UI: UIConfig{
 			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date", RepoSort: RepoSortGroup,
-			DiffMode: DiffSideBySide, PullStrategy: "rebase", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
+			DiffMode: DiffAuto, PullStrategy: "rebase", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
 			WorkspaceWidth: WorkspaceDefaultWidth, RepoNavWidth: RepoNavDefaultWidth,
 			ChangesWidth: ChangesDefaultWidth, ChangesUnstagedPct: ChangesUnstagedDefaultPct,
 			CommitFilesWidth: CommitFilesDefaultWidth, HistoryTopPct: HistoryTopDefaultPct,
@@ -308,6 +309,9 @@ func Save(path string, cfg *Config) error {
 
 // Validate checks configuration values and fills in omitted preferences.
 func (c *Config) Validate() error {
+	if c != nil && c.UI.DiffMode == "auto" {
+		c.UI.DiffMode = DiffAuto
+	}
 	switch {
 	case c == nil:
 		return errors.New("config is nil")
@@ -325,8 +329,8 @@ func (c *Config) Validate() error {
 		return errors.New("ui.history_sort must be date or topo")
 	case c.UI.RepoSort != "" && c.UI.RepoSort != RepoSortGroup && c.UI.RepoSort != RepoSortActive:
 		return errors.New("ui.repo_sort must be group or active")
-	case c.UI.DiffMode != "" && c.UI.DiffMode != DiffSideBySide && c.UI.DiffMode != DiffUnified:
-		return errors.New("ui.diff_mode must be side_by_side or unified")
+	case c.UI.DiffMode != DiffAuto && c.UI.DiffMode != DiffSideBySide && c.UI.DiffMode != DiffUnified:
+		return errors.New("ui.diff_mode must be auto, side_by_side, or unified")
 	case c.UI.PullStrategy != "" && c.UI.PullStrategy != "rebase" && c.UI.PullStrategy != "ff_only" && c.UI.PullStrategy != "merge":
 		return errors.New("ui.pull_strategy must be rebase, ff_only, or merge")
 	case c.Diff.MaxFileBytes < 1 || c.Diff.MaxFileLines < 1:
@@ -369,9 +373,6 @@ func (c *Config) Validate() error {
 	}
 	if c.UI.RepoSort == "" {
 		c.UI.RepoSort = RepoSortGroup
-	}
-	if c.UI.DiffMode == "" {
-		c.UI.DiffMode = DiffSideBySide
 	}
 	if c.UI.PullStrategy == "" {
 		c.UI.PullStrategy = "rebase"

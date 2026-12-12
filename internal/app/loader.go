@@ -115,32 +115,71 @@ func LoadRepoTags(ctx context.Context, branchSvc BranchService, target string) (
 	return branchSvc.ListTags(gitexec.WithBackground(ctx), target, math.MaxInt32)
 }
 
+type RepoOperationResult struct {
+	Op    model.RepoOperationKind `json:"op"`
+	Error string                  `json:"error,omitempty"`
+}
+
+type operationBatcher interface {
+	InProgressOperations(context.Context, []string) ([]RepoOperationResult, error)
+}
+
 // ScanRepoOperations scans repositories for in-progress Git operations with bounded concurrency.
 func ScanRepoOperations(ctx context.Context, branchSvc BranchService, repos []model.RepoSummary, concurrency int) map[string]model.RepoOperationKind {
 	operations := make(map[string]model.RepoOperationKind)
 	if branchSvc == nil || len(repos) == 0 {
 		return operations
 	}
-	kinds := make([]model.RepoOperationKind, len(repos))
+	paths := make([]string, 0, len(repos))
+	for _, repo := range repos {
+		if ctx.Err() != nil {
+			return operations
+		}
+		if repo.Path != "" {
+			paths = append(paths, repo.Path)
+		}
+	}
+	var results []RepoOperationResult
+	if batch, ok := branchSvc.(operationBatcher); ok && len(paths) > 1 {
+		var err error
+		results, err = batch.InProgressOperations(ctx, paths)
+		if err != nil && !errors.Is(err, errors.ErrUnsupported) {
+			return operations
+		}
+	}
+	if results == nil {
+		results = ReadRepoOperations(ctx, paths, concurrency, branchSvc.InProgressOperation)
+	}
+	for i, result := range results {
+		if result.Error == "" && result.Op != model.OpNone {
+			operations[paths[i]] = result.Op
+		}
+	}
+	return operations
+}
+
+// ReadRepoOperations preserves request order and individual failures for both local and remote scans.
+func ReadRepoOperations(ctx context.Context, paths []string, concurrency int, read func(context.Context, string) (model.RepoOperationState, error)) []RepoOperationResult {
+	results := make([]RepoOperationResult, len(paths))
 	var readers errgroup.Group
 	readers.SetLimit(max(1, concurrency))
-	for i, repo := range repos {
-		if repo.Path == "" || ctx.Err() != nil {
-			continue
+	for i, path := range paths {
+		if ctx.Err() != nil {
+			break
 		}
 		readers.Go(func() error {
-			state, err := branchSvc.InProgressOperation(ctx, repo.Path)
-			if err == nil && state.InProgress {
-				kinds[i] = state.Kind
+			if ctx.Err() != nil {
+				return nil
+			}
+			state, err := read(ctx, path)
+			if err != nil {
+				results[i].Error = err.Error()
+			} else if state.InProgress {
+				results[i].Op = state.Kind
 			}
 			return nil
 		})
 	}
 	_ = readers.Wait()
-	for i, kind := range kinds {
-		if kind != model.OpNone {
-			operations[repos[i].Path] = kind
-		}
-	}
-	return operations
+	return results
 }

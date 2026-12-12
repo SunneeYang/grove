@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Ensure Git LFS
+        run: |
+          if ! command -v git-lfs >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y git-lfs
+          fi
+          git lfs --version
+
+      - name: Vet and test
+        run: |
+          make vet
+          make test
+
+  vscode:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            extensions/vscode/package-lock.json
+            extensions/vscode/webview/package-lock.json
+
+      - name: Install dependencies and test
+        run: |
+          npm --prefix extensions/vscode ci
+          npm --prefix extensions/vscode/webview ci
+          make vscode-test

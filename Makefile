@@ -5,7 +5,7 @@ VERSION ?= 0.6.1
 BUILD_NUMBER ?= 7
 BUNDLE_GIT ?= 1
 
-.PHONY: build build-linux stage-linux-agent build-windows package-windows app dmg release icon test bench vscode-build vscode-test vscode-vsix vscode-publish
+.PHONY: build build-linux stage-linux-agent build-windows package-windows app dmg release icon vet test bench vscode-build vscode-test vscode-vsix vscode-publish
 
 build:
 	mkdir -p bin
@@ -49,6 +49,9 @@ release:
 
 icon:
 	./scripts/build-icon.sh
+
+vet:
+	go vet -tags "$(GRAMMAR_TAGS)" ./...
 
 test:
 	go test -tags "$(GRAMMAR_TAGS)" -race ./...

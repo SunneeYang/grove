@@ -658,7 +658,10 @@ func TestSelfVsSystemdDaemonUpgradePlansAndGracefulSequence(t *testing.T) {
 
 		daemonUpgraded := false
 		runner := &fakeRunner{
-			onRun: func(_ context.Context, _ string, args []string, stdin []byte) (CommandResult, error) {
+			onRun: func(ctx context.Context, _ string, args []string, stdin []byte) (CommandResult, error) {
+				if ctx.Done() == nil {
+					t.Fatal("short SSH command lost cancellation")
+				}
 				assertDelimiterBeforeTarget(t, args, "dev@build-01")
 				cmd := args[len(args)-1]
 				switch {
@@ -708,10 +711,13 @@ func TestSelfVsSystemdDaemonUpgradePlansAndGracefulSequence(t *testing.T) {
 					return CommandResult{}, nil
 				}
 			},
-			onStart: func(_ context.Context, _ string, args []string) (*SessionPipe, error) {
+			onStart: func(ctx context.Context, _ string, args []string) (*SessionPipe, error) {
 				assertDelimiterBeforeTarget(t, args, "dev@build-01")
 				cmd := args[len(args)-1]
 				if strings.Contains(cmd, "grove-v0.4.0") {
+					if ctx.Done() == nil {
+						t.Fatal("daemon shutdown lost cancellation")
+					}
 					// Temporary RPC channel to old daemon: spin up an in-memory rpc.Conn server handling daemon.Shutdown.
 					clientEnd, serverEnd := net.Pipe()
 					mux := rpc.NewMux()
@@ -728,6 +734,9 @@ func TestSelfVsSystemdDaemonUpgradePlansAndGracefulSequence(t *testing.T) {
 					return NewSessionPipe(clientEnd, clientEnd, nil, func() error { return srvConn.Close() }, func() error { return serverEnd.Close() }), nil
 				}
 				if strings.Contains(cmd, "grove-v0.5.0") && strings.Contains(cmd, "remote-serve --stdio") {
+					if ctx.Done() != nil {
+						t.Fatal("steady-state session still bound to dial context")
+					}
 					record("steady_state_stdio")
 					if !slices.Contains(args, "ServerAliveInterval=15") || !slices.Contains(args, "ServerAliveCountMax=3") {
 						t.Fatalf("missing ServerAlive keepalive options: %v", args)
@@ -748,7 +757,7 @@ func TestSelfVsSystemdDaemonUpgradePlansAndGracefulSequence(t *testing.T) {
 			CacheDir:        cacheDir,
 			ShutdownTimeout: 2 * time.Second,
 		}
-		res, err := b.Connect(context.Background(), config.HostConfig{
+		res, err := b.Connect(t.Context(), config.HostConfig{
 			ID:        "build-01",
 			Kind:      config.HostKindSSH,
 			SSHTarget: "dev@build-01",

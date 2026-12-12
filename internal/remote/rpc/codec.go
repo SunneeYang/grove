@@ -9,20 +9,32 @@ import (
 
 // WriteFrame encodes frame as [4-byte big-endian uint32 len][JSON body] and writes it to w.
 func WriteFrame(w io.Writer, frame Frame) error {
-	limit, err := frameLimit(frame.Type)
+	body, err := encodeFrame(frame)
 	if err != nil {
 		return err
 	}
+	return writeFrameBody(w, body)
+}
+
+func encodeFrame(frame Frame) ([]byte, error) {
+	limit, err := frameLimit(frame.Type)
+	if err != nil {
+		return nil, err
+	}
 	body, err := json.Marshal(frame)
 	if err != nil {
-		return fmt.Errorf("marshal rpc frame: %w", err)
+		return nil, fmt.Errorf("marshal rpc frame: %w", err)
 	}
 	if len(body) == 0 {
-		return fmt.Errorf("%w: empty frame", ErrInvalidFrame)
+		return nil, fmt.Errorf("%w: empty frame", ErrInvalidFrame)
 	}
 	if len(body) > limit {
-		return fmt.Errorf("%w: %s frame %d bytes exceeds limit %d", ErrFrameTooLarge, frame.Type, len(body), limit)
+		return nil, fmt.Errorf("%w: %s frame %d bytes exceeds limit %d", ErrFrameTooLarge, frame.Type, len(body), limit)
 	}
+	return body, nil
+}
+
+func writeFrameBody(w io.Writer, body []byte) error {
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(body)))
 	if err := writeAll(w, hdr[:]); err != nil {

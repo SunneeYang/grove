@@ -21,6 +21,50 @@ export type GitFlowDialogState =
   | { mode: 'start'; kind: GitFlowKind }
   | { mode: 'finish'; kind: GitFlowKind; name: string; branch: string };
 
+export type SelectionContext = {
+  hostId: string;
+  repoPath: string;
+};
+
+export type SavedModeTarget = {
+  target: DiffTarget;
+  hostId: string;
+  repoPath: string;
+};
+
+export function normalizeRepoPath(p?: string): string {
+  return p ? p.replace(/\\/g, '/').replace(/\/+$/, '') : '';
+}
+
+export function isWorkingTreeTarget(target: DiffTarget | null | undefined): target is DiffTarget {
+  return Boolean(
+    target?.filePath &&
+      !target.commitHash &&
+      !target.refA &&
+      !target.refB &&
+      !target.stashRef,
+  );
+}
+
+export function emptyModeTargets(): Record<WorkbenchMode, SavedModeTarget | null> {
+  return { changes: null, graph: null, compare: null };
+}
+
+function isTargetValidForMode(
+  mode: WorkbenchMode,
+  target: DiffTarget | null | undefined,
+): target is DiffTarget {
+  if (!target?.filePath) return false;
+  switch (mode) {
+    case 'changes':
+      return isWorkingTreeTarget(target);
+    case 'graph':
+      return Boolean(target.commitHash);
+    case 'compare':
+      return Boolean(target.refA && target.refB);
+  }
+}
+
 export interface WorkbenchState {
   init: InitMessage | null;
   repoPath: string;
@@ -32,12 +76,15 @@ export interface WorkbenchState {
   mode: WorkbenchMode;
 
   snapshot: RepoSnapshot | null;
+  snapshotContextKey: string | null;
   snapshotRevision: number;
   snapshotLoading: boolean;
   snapshotError: string | null;
   tags: TagInfo[];
 
   selectedTarget: DiffTarget | null;
+  selectedTargetContext: SelectionContext | null;
+  selectedTargetsByMode: Record<WorkbenchMode, SavedModeTarget | null>;
   selectedCommit: CommitItem | null;
   compareA: CommitItem | null;
   compareB: CommitItem | null;
@@ -69,12 +116,15 @@ const initialState: WorkbenchState = {
   mode: 'changes',
 
   snapshot: null,
+  snapshotContextKey: null,
   snapshotRevision: 0,
   snapshotLoading: false,
   snapshotError: null,
   tags: [],
 
   selectedTarget: null,
+  selectedTargetContext: null,
+  selectedTargetsByMode: emptyModeTargets(),
   selectedCommit: null,
   compareA: null,
   compareB: null,
@@ -129,15 +179,164 @@ export function getWorkbenchState(): WorkbenchState {
   return state;
 }
 
+function resolveModeTarget(
+  nextMode: WorkbenchMode,
+  prevState: WorkbenchState,
+  partial: Partial<WorkbenchState>,
+  modeTargets: Record<WorkbenchMode, SavedModeTarget | null>,
+  hostId: string,
+  repoPath: string,
+): DiffTarget | null {
+  const saved = modeTargets[nextMode];
+  const savedMatchesContext = Boolean(
+    saved && saved.hostId === hostId && saved.repoPath === repoPath,
+  );
+
+  if (nextMode === 'changes') {
+    const changes = (partial.snapshot ?? prevState.snapshot)?.Changes ?? [];
+    if (
+      savedMatchesContext &&
+      saved &&
+      isWorkingTreeTarget(saved.target) &&
+      changes.some(
+        (c) =>
+          c.Path === saved.target.filePath &&
+          c.Staged === Boolean(saved.target.staged),
+      )
+    ) {
+      return saved.target;
+    }
+    return changes.length > 0
+      ? { filePath: changes[0].Path, staged: changes[0].Staged }
+      : null;
+  }
+
+  if (nextMode === 'graph') {
+    const commit =
+      partial.selectedCommit !== undefined ? partial.selectedCommit : prevState.selectedCommit;
+    if (
+      savedMatchesContext &&
+      saved &&
+      saved.target.filePath &&
+      saved.target.commitHash &&
+      (!commit || saved.target.commitHash === commit.Hash)
+    ) {
+      return saved.target;
+    }
+    return null;
+  }
+
+  const refA =
+    (partial.compareA !== undefined ? partial.compareA : prevState.compareA)?.Hash ?? '';
+  const refB =
+    (partial.compareB !== undefined ? partial.compareB : prevState.compareB)?.Hash ?? '';
+  if (
+    savedMatchesContext &&
+    saved &&
+    saved.target.filePath &&
+    refA &&
+    refB &&
+    saved.target.refA === refA &&
+    saved.target.refB === refB
+  ) {
+    return saved.target;
+  }
+  return null;
+}
+
 export function patchWorkbenchState(partial: Partial<WorkbenchState>): void {
+  const prevHost = state.hostId || 'local';
+  const prevEff = normalizeRepoPath(state.worktreePath || state.repoPath);
+  const nextHost = (partial.hostId ?? state.hostId) || 'local';
+  const nextEff = normalizeRepoPath(
+    (partial.worktreePath ?? state.worktreePath) || (partial.repoPath ?? state.repoPath),
+  );
+  const contextChanged = nextHost !== prevHost || nextEff !== prevEff;
+
+  const nextPartial: Partial<WorkbenchState> = { ...partial };
+  const nextModeTargets = partial.selectedTargetsByMode
+    ? { ...partial.selectedTargetsByMode }
+    : contextChanged
+      ? emptyModeTargets()
+      : { ...state.selectedTargetsByMode };
+
+  if (contextChanged && partial.selectedTargetsByMode === undefined) {
+    nextPartial.selectedTargetsByMode = nextModeTargets;
+  }
+
+  if (partial.mode !== undefined && partial.mode !== state.mode) {
+    // Persist the leaving mode's valid selection before switching.
+    if (
+      !contextChanged &&
+      isTargetValidForMode(state.mode, state.selectedTarget) &&
+      (!state.selectedTargetContext ||
+        (state.selectedTargetContext.hostId === prevHost &&
+          state.selectedTargetContext.repoPath === prevEff))
+    ) {
+      nextModeTargets[state.mode] = {
+        target: state.selectedTarget,
+        hostId: prevHost,
+        repoPath: prevEff,
+      };
+      nextPartial.selectedTargetsByMode = nextModeTargets;
+    }
+
+    if (!contextChanged && partial.selectedTarget === undefined) {
+      const restored = resolveModeTarget(
+        partial.mode,
+        state,
+        nextPartial,
+        nextModeTargets,
+        nextHost,
+        nextEff,
+      );
+      nextPartial.selectedTarget = restored;
+      nextPartial.selectedTargetContext = restored
+        ? { hostId: nextHost, repoPath: nextEff }
+        : null;
+      if (isTargetValidForMode(partial.mode, restored)) {
+        nextModeTargets[partial.mode] = {
+          target: restored,
+          hostId: nextHost,
+          repoPath: nextEff,
+        };
+        nextPartial.selectedTargetsByMode = nextModeTargets;
+      }
+      if (partial.diff === undefined) {
+        nextPartial.diff = null;
+        nextPartial.diffLoading = false;
+        nextPartial.diffEnhancing = false;
+        nextPartial.diffError = null;
+      }
+    }
+  }
+
+  if (partial.selectedTarget !== undefined) {
+    const targetMode = partial.mode ?? state.mode;
+    nextPartial.selectedTargetContext = partial.selectedTarget
+      ? { hostId: nextHost, repoPath: nextEff }
+      : null;
+    if (partial.selectedTarget === null) {
+      nextModeTargets[targetMode] = null;
+      nextPartial.selectedTargetsByMode = nextModeTargets;
+    } else if (isTargetValidForMode(targetMode, partial.selectedTarget)) {
+      nextModeTargets[targetMode] = {
+        target: partial.selectedTarget,
+        hostId: nextHost,
+        repoPath: nextEff,
+      };
+      nextPartial.selectedTargetsByMode = nextModeTargets;
+    }
+  }
+
   const changed: SliceKey[] = [];
-  for (const key of Object.keys(partial) as SliceKey[]) {
-    if (!Object.is(state[key], partial[key])) {
+  for (const key of Object.keys(nextPartial) as SliceKey[]) {
+    if (!Object.is(state[key], nextPartial[key])) {
       changed.push(key);
     }
   }
   if (changed.length === 0) return;
-  state = { ...state, ...partial };
+  state = { ...state, ...nextPartial };
   emit(changed);
 }
 
@@ -148,7 +347,11 @@ export function updateDiffOptions(partial: Partial<DiffViewOptions>): void {
 }
 
 export function resetWorkbenchStore(): void {
-  state = { ...initialState, diffOptions: { ...initialState.diffOptions } };
+  state = {
+    ...initialState,
+    selectedTargetsByMode: emptyModeTargets(),
+    diffOptions: { ...initialState.diffOptions },
+  };
   emit(Object.keys(initialState) as SliceKey[]);
 }
 

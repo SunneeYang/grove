@@ -411,7 +411,7 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 								showHidden.Set(!showHidden.Peek())
 							})
 						case sidebarHiddenItem:
-							sidebarHiddenItemRow(palette, n.hiddenEntry, n.hostName, act)
+							sidebarHiddenItemRow(palette, n.hiddenEntry, n.hostName, act, width)
 						}
 					}).EstimatedRowHeight(ui.Untrack(palette).RepoRowHeight).Overscan(12).
 						Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(4, 0, 8, 0))
@@ -1324,7 +1324,7 @@ func sidebarHostRow(palette func() theme.Palette, read func() *ViewModel, host H
 					if host.Meta.Kind == app.HostKindSSH {
 						tip += " — click to upgrade and restart"
 					}
-					pill := ui.ButtonBase().Label("Upgrade " + name).Tooltip(tip).
+					pill := ui.ButtonBase().Label("Upgrade "+name).Tooltip(tip).
 						Style(
 							s.Padding(1, 5), s.Radius(theme.RadiusSm), s.NoShrink(true),
 							s.Background(p.HealthWarn.Alpha(0.14)), s.Cursor(s.CursorPointer),
@@ -1633,12 +1633,34 @@ func sidebarHiddenHeaderRow(palette func() theme.Palette, count int, open bool, 
 	})
 }
 
-func sidebarHiddenItemRow(palette func() theme.Palette, entry app.HiddenEntry, hostBadge string, act Actions) {
+func sidebarHostBadgeMaxWidth(p theme.Palette, paneW float32, wrapped bool) float32 {
+	if wrapped {
+		w := max(108, p.FontCaption*10)
+		if paneW > 0 {
+			w = min(w, max(64, paneW-72))
+		}
+		return w
+	}
+	w := max(76, p.FontCaption*7)
+	if paneW > 0 {
+		w = min(w, max(48, paneW*0.38))
+	}
+	return w
+}
+
+func sidebarHiddenItemRow(palette func() theme.Palette, entry app.HiddenEntry, hostBadge string, act Actions, width func() float32) {
 	kindLabel := "Repo"
 	if entry.IsDir {
 		kindLabel = "Dir"
 	}
-	ui.DynamicOn(palette, func(p theme.Palette) {
+	type hiddenItemKey struct {
+		palette theme.Palette
+		paneW   float32
+	}
+	ui.DynamicOn(func() hiddenItemKey {
+		return hiddenItemKey{palette: palette(), paneW: float32(int(width()))}
+	}, func(key hiddenItemKey) {
+		p := key.palette
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Height(p.WorktreeRowHeight),
@@ -1659,7 +1681,7 @@ func sidebarHiddenItemRow(palette func() theme.Palette, entry app.HiddenEntry, h
 				s.Ellipsis("…"),
 			)
 			if hostBadge != "" {
-				Badge(p, hostBadge, p.TextMuted, p.BgControl, s.MaxWidth(72), s.Ellipsis("…"))
+				Badge(p, hostBadge, p.TextMuted, p.BgControl, s.MaxWidth(sidebarHostBadgeMaxWidth(p, key.paneW, false)), s.Ellipsis("…")).Tooltip(hostBadge)
 			}
 			MiniAction(p, "Unhide", "Unhide "+entry.Label, false, func() {
 				if act.UnhideEntry != nil {
@@ -1687,20 +1709,47 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 	}
 	active := func() bool { return paneActive(activePane...) }
 	hasWorktrees := !pinned && repoHasWorktrees(repo)
+	showWorktreeCount := !pinned && repo.WorktreeCount > 1
 	isCleanSynced := repo.StagedCount == 0 && repo.UnstagedCount == 0 && repo.UntrackedCount == 0 &&
-		repo.Ahead == 0 && repo.Behind == 0 && repo.WorktreeCount <= 1
+		repo.Ahead == 0 && repo.Behind == 0 && !showWorktreeCount
 	var tokens int
-	for _, count := range []int{repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount, repo.Ahead, repo.Behind, repo.WorktreeCount - 1} {
+	for _, count := range []int{repo.StagedCount, repo.UnstagedCount, repo.UntrackedCount, repo.Ahead, repo.Behind} {
 		if count > 0 {
 			tokens++
 		}
 	}
+	if showWorktreeCount {
+		tokens++
+	}
 	compact := func() bool {
+		p := palette()
+		paneW := width()
 		telemetryWidth := 18 * float32(tokens)
 		if read().RepoOperation(hostID, repo.Path) != model.OpNone {
 			telemetryWidth += 56
 		}
-		return width() < 140+telemetryWidth
+		baseWidth := float32(140)
+		if hostBadge != "" {
+			baseWidth += sidebarHostBadgeMaxWidth(p, paneW, false) + 16 + max(0, (p.FontBody-13)*6)
+		}
+		return paneW < baseWidth+telemetryWidth
+	}
+	wrappedHost := func() bool { return hostBadge != "" && compact() }
+	topRowHeight := func(p theme.Palette, wrapped bool) float32 {
+		if wrapped {
+			return max(18, p.RepoRowHeight-6)
+		}
+		return p.RepoRowHeight
+	}
+	secondRowHeight := func(p theme.Palette) float32 {
+		return max(20, p.FontCaption+8)
+	}
+	rowHeight := func() float32 {
+		p := palette()
+		if wrappedHost() {
+			return topRowHeight(p, true) + secondRowHeight(p)
+		}
+		return p.RepoRowHeight
 	}
 
 	hovered := ui.NewSignal(false)
@@ -1762,14 +1811,46 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 		leftPad = 10
 	}
 
-	ui.Row().Style(
+	renderHostBadge := func(p theme.Palette, paneW float32, wrapped bool) {
+		badgeFg, badgeBg := p.TextMuted, p.BgControl
+		if isRemote {
+			badgeFg, badgeBg = p.HostRemote, p.HostRemoteSubtle
+		}
+		Badge(p, hostBadge, badgeFg, badgeBg, s.MaxWidth(sidebarHostBadgeMaxWidth(p, paneW, wrapped)), s.Ellipsis("…")).
+			Label("Host " + hostBadge).
+			Tooltip(hostBadge)
+	}
+	renderBranchText := func(p theme.Palette, minW float32) {
+		branchCol := p.TextSecondary
+		if detached {
+			branchCol = p.Modified
+		} else if isCleanSynced {
+			branchCol = p.TextMuted
+		}
+		branchText := ui.Text(branch).Style(
+			s.MinWidth(minW),
+			s.MaxWidth(max(96, p.FontCaption*9)),
+			s.Shrink(1),
+			s.Font(theme.FontMono),
+			s.FontSize(p.FontCaption),
+			s.TextColor(branchCol),
+			s.SingleLine(true),
+			s.Ellipsis("…"),
+		)
+		if detached && branchTip != "" && branchTip != branch {
+			branchText.Tooltip(branchTip)
+		} else {
+			branchText.TooltipTruncated()
+		}
+	}
+
+	ui.Column().Style(
 		s.Width(s.Fill),
-		s.Height(func() s.Length { return s.Px(palette().RepoRowHeight) }),
+		s.Height(func() s.Length { return s.Px(rowHeight()) }),
 		s.Overflow(s.Clip),
 		s.Padding(0, 6, 0, leftPad),
 		s.Margin(0, 4),
-		s.Gap(5),
-		s.Align(s.Center),
+		s.Justify(s.Center),
 		s.Radius(theme.RadiusMd),
 		s.Background(background),
 	).OnHover(hovered.Set).ContextMenu(func(m *ui.Menu) {
@@ -1824,182 +1905,206 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 			m.Item("Copy Remote Path").OnClick(copyRemote)
 		}
 	}).Children(func() {
-		// Worktree expand chevron (always reserves 16px so repo names align vertically).
-		type disclosure struct {
-			palette theme.Palette
-			open    bool
-		}
-		ui.DynamicOn(func() disclosure { return disclosure{palette(), hasWorktrees && read().IsRepoExpanded(hostID, repo.Path)} }, func(key disclosure) {
-			if hasWorktrees {
-				MiniAction(key.palette, "", "Toggle worktrees", false, toggleThisExpand, func(color s.Color) ui.Element { return vecChevron(key.open, color) }).
-					Style(s.Width(16), s.MinWidth(16), s.Padding(0))
-			} else if pinned {
-				ui.Row().Style(s.Width(16), s.Height(16), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-					vecPin(key.palette.TextMuted)
-				})
-			} else {
-				ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true))
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(func() s.Length { return s.Px(topRowHeight(palette(), wrappedHost())) }),
+			s.Overflow(s.Clip),
+			s.Gap(5),
+			s.Align(s.Center),
+		).Children(func() {
+			// Worktree expand chevron (always reserves 16px so repo names align vertically).
+			type disclosure struct {
+				palette theme.Palette
+				open    bool
 			}
-		})
+			ui.DynamicOn(func() disclosure {
+				return disclosure{palette(), hasWorktrees && read().IsRepoExpanded(hostID, repo.Path)}
+			}, func(key disclosure) {
+				if hasWorktrees {
+					MiniAction(key.palette, "", "Toggle worktrees", false, toggleThisExpand, func(color s.Color) ui.Element { return vecChevron(key.open, color) }).
+						Style(s.Width(16), s.MinWidth(16), s.Padding(0))
+				} else if pinned {
+					ui.Row().Style(s.Width(16), s.Height(16), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+						vecPin(key.palette.TextMuted)
+					})
+				} else {
+					ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true))
+				}
+			})
 
-		// Clickable repo body.
-		rowLabel := "Repository " + repo.Name
-		if pinned {
-			rowLabel = "Pinned repository " + repo.Name
-		}
-		rowBtn := ui.ButtonBase().
-			Label(rowLabel).
-			Tooltip(func() string {
-				if compact() {
-					return repo.Name + " · " + branchTip
+			// Clickable repo body.
+			rowLabel := "Repository " + repo.Name
+			if pinned {
+				rowLabel = "Pinned repository " + repo.Name
+				if hostBadge != "" {
+					rowLabel += " (" + hostBadge + ")"
 				}
-				return ""
-			}).
-			AccessSelected(selected).
-			OnPointer(func(ev ui.PointerEvent) {
-				if doubleClick(ev) && hasWorktrees {
-					toggleThisExpand()
-				}
-			}).
-			Style(
-				s.Grow(1),
-				s.MinWidth(0),
-				s.Height(s.Fill),
-				s.Overflow(s.Clip),
-				s.Gap(5),
-				s.Align(s.Center),
-				s.Cursor(s.CursorPointer),
-			)
-		if act.SelectRepo != nil || act.SelectHostRepo != nil {
-			rowBtn = rowBtn.OnClick(selectThisRepo)
-		}
-		type repoRowBodyKey struct {
-			palette theme.Palette
-			compact bool
-		}
-		rowBtn.Children(func() {
-			ui.DynamicOn(func() repoRowBodyKey {
-				return repoRowBodyKey{palette: palette(), compact: compact()}
-			}, func(key repoRowBodyKey) {
-				p, narrow := key.palette, key.compact
-				if !narrow {
-					ui.Icon(icRepoFolder.path).Style(
-						s.Width(icRepoFolder.width), s.Height(icRepoFolder.height), s.NoShrink(true),
-						s.TextColor(func() s.Color {
-							if selected() && active() {
-								if isRemote {
-									return p.HostRemote
-								}
-								return p.Accent
-							}
-							return p.TextMuted
-						}),
-					)
-				}
-
-				nameMin := float32(44)
-				if narrow {
-					nameMin = 0
-				}
-				ui.Text(repo.Name).TooltipTruncated().Style(
+			}
+			rowBtn := ui.ButtonBase().
+				Label(rowLabel).
+				Tooltip(func() string {
+					if compact() {
+						if hostBadge != "" {
+							return repo.Name + " · " + hostBadge + " · " + branchTip
+						}
+						return repo.Name + " · " + branchTip
+					}
+					return ""
+				}).
+				AccessSelected(selected).
+				OnPointer(func(ev ui.PointerEvent) {
+					if doubleClick(ev) && hasWorktrees {
+						toggleThisExpand()
+					}
+				}).
+				Style(
 					s.Grow(1),
-					s.MinWidth(nameMin),
-					s.FontSize(p.FontBody),
-					s.FontWeight(s.Medium),
-					s.TextColor(p.TextPrimary),
-					s.SingleLine(true),
-					s.Ellipsis("…"),
+					s.MinWidth(0),
+					s.Height(s.Fill),
+					s.Overflow(s.Clip),
+					s.Gap(5),
+					s.Align(s.Center),
+					s.Cursor(s.CursorPointer),
 				)
+			if act.SelectRepo != nil || act.SelectHostRepo != nil {
+				rowBtn = rowBtn.OnClick(selectThisRepo)
+			}
+			type repoRowBodyKey struct {
+				palette theme.Palette
+				compact bool
+				paneW   float32
+			}
+			rowBtn.Children(func() {
+				ui.DynamicOn(func() repoRowBodyKey {
+					return repoRowBodyKey{palette: palette(), compact: compact(), paneW: float32(int(width()))}
+				}, func(key repoRowBodyKey) {
+					p, narrow := key.palette, key.compact
+					if !narrow {
+						ui.Icon(icRepoFolder.path).Style(
+							s.Width(icRepoFolder.width), s.Height(icRepoFolder.height), s.NoShrink(true),
+							s.TextColor(func() s.Color {
+								if selected() && active() {
+									if isRemote {
+										return p.HostRemote
+									}
+									return p.Accent
+								}
+								return p.TextMuted
+							}),
+						)
+					}
 
-				if repo.HealthStatus == model.HealthWarn || repo.HealthStatus == model.HealthError {
-					StatusDot(p, repo.HealthStatus)
-				}
-				if narrow {
+					nameMin := float32(44)
+					if narrow {
+						nameMin = 0
+					}
+					ui.Text(repo.Name).TooltipTruncated().Style(
+						s.Grow(1),
+						s.MinWidth(nameMin),
+						s.FontSize(p.FontBody),
+						s.FontWeight(s.Medium),
+						s.TextColor(p.TextPrimary),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
+					)
+
+					if repo.HealthStatus == model.HealthWarn || repo.HealthStatus == model.HealthError {
+						StatusDot(p, repo.HealthStatus)
+					}
+					if narrow {
+						return
+					}
+					if hostBadge != "" {
+						renderHostBadge(p, key.paneW, false)
+					}
+					renderBranchText(p, 28)
+				})
+			})
+			type telemetry struct {
+				palette   theme.Palette
+				operation model.RepoOperationKind
+			}
+			ui.DynamicOn(func() telemetry { return telemetry{palette(), read().RepoOperation(hostID, repo.Path)} }, func(key telemetry) {
+				if isCleanSynced && key.operation == model.OpNone {
 					return
 				}
-				if hostBadge != "" {
-					badgeFg, badgeBg := p.TextMuted, p.BgControl
-					if isRemote {
-						badgeFg, badgeBg = p.HostRemote, p.HostRemoteSubtle
+				p := key.palette
+				p.FontCaption = min(p.FontCaption, 11)
+				ui.Row().Style(s.NoShrink(true), s.Align(s.Center), s.Gap(4)).Children(func() {
+					for _, badge := range []struct {
+						prefix string
+						count  int
+						color  s.Color
+					}{{"S", repo.StagedCount, p.StagedBadge}, {"U", repo.UnstagedCount, p.Modified},
+						{"?", repo.UntrackedCount, p.Untracked}, {"↑", repo.Ahead, p.Ahead}} {
+						if badge.count > 0 {
+							telemetryNum(p, fmt.Sprintf("%s%d", badge.prefix, badge.count), badge.color)
+						}
 					}
-					Badge(p, hostBadge, badgeFg, badgeBg, s.MaxWidth(76), s.Ellipsis("…"))
+					if key.operation != model.OpNone {
+						Badge(p, string(key.operation), p.HealthWarn, p.HealthWarn.Alpha(0.14))
+					}
+					if showWorktreeCount {
+						telemetryNum(p, fmt.Sprintf("%dwt", repo.WorktreeCount), p.WorktreeBadge)
+					}
+					if repo.Behind > 0 {
+						label := fmt.Sprintf("↓%d", repo.Behind)
+						button := ui.ButtonBase().Label(label).Disabled(busy).OnClick(func() { pull(read().defaultPullStrategy()) }).
+							Tooltip(func() string {
+								return fmt.Sprintf("%d commits behind · click to Pull (%s)", repo.Behind, pullModeName(read().defaultPullStrategy()))
+							}).
+							Style(s.Height(max(18, p.SearchHeight-6)), s.Padding(0, 3), s.Radius(4), s.Align(s.Center), s.Background(p.BehindBg),
+								s.Hover(s.Background(p.Behind.Alpha(0.22))), s.Pressed(s.Background(p.Behind.Alpha(0.30))),
+								s.Cursor(s.CursorPointer), s.NoShrink(true))
+						button.Children(func() { telemetryNum(p, label, p.Behind) })
+					}
+				})
+			})
+			type newWorktreeKey struct {
+				palette theme.Palette
+				show    bool
+			}
+			ui.DynamicOn(func() newWorktreeKey {
+				return newWorktreeKey{palette: palette(), show: hovered.Get() && !compact()}
+			}, func(key newWorktreeKey) {
+				if !key.show {
+					return
 				}
-				branchCol := p.TextSecondary
-				if detached {
-					branchCol = p.Modified
-				} else if isCleanSynced {
-					branchCol = p.TextMuted
+				MiniAction(key.palette, "", "New Worktree…", false, withRepo(act.OpenCreateWorktreeModal), vecPlus).
+					Style(s.Width(18), s.MinWidth(18), s.Padding(0))
+			})
+		})
+		if hostBadge != "" {
+			type wrappedHostKey struct {
+				palette theme.Palette
+				wrapped bool
+				paneW   float32
+			}
+			ui.DynamicOn(func() wrappedHostKey {
+				return wrappedHostKey{palette: palette(), wrapped: wrappedHost(), paneW: float32(int(width()))}
+			}, func(key wrappedHostKey) {
+				if !key.wrapped {
+					return
 				}
-				branchText := ui.Text(branch).Style(
-					s.MinWidth(28),
-					s.MaxWidth(max(96, p.FontCaption*9)),
-					s.Shrink(1),
-					s.Font(theme.FontMono),
-					s.FontSize(p.FontCaption),
-					s.TextColor(branchCol),
-					s.SingleLine(true),
-					s.Ellipsis("…"),
+				p := key.palette
+				subRow := ui.Row().Style(
+					s.Width(s.Fill),
+					s.Height(secondRowHeight(p)),
+					s.Padding(0, 0, 2, 21),
+					s.Gap(5),
+					s.Align(s.Center),
+					s.Overflow(s.Clip),
+					s.Cursor(s.CursorPointer),
 				)
-				if detached && branchTip != "" && branchTip != branch {
-					branchText.Tooltip(branchTip)
-				} else {
-					branchText.TooltipTruncated()
+				if act.SelectRepo != nil || act.SelectHostRepo != nil {
+					subRow = subRow.OnClick(selectThisRepo)
 				}
+				subRow.Children(func() {
+					renderHostBadge(p, key.paneW, true)
+					renderBranchText(p, 0)
+				})
 			})
-		})
-		type telemetry struct {
-			palette   theme.Palette
-			operation model.RepoOperationKind
 		}
-		ui.DynamicOn(func() telemetry { return telemetry{palette(), read().RepoOperation(hostID, repo.Path)} }, func(key telemetry) {
-			if isCleanSynced && key.operation == model.OpNone {
-				return
-			}
-			p := key.palette
-			p.FontCaption = min(p.FontCaption, 11)
-			ui.Row().Style(s.NoShrink(true), s.Align(s.Center), s.Gap(4)).Children(func() {
-				for _, badge := range []struct {
-					prefix string
-					count  int
-					color  s.Color
-				}{{"S", repo.StagedCount, p.StagedBadge}, {"U", repo.UnstagedCount, p.Modified},
-					{"?", repo.UntrackedCount, p.Untracked}, {"↑", repo.Ahead, p.Ahead}} {
-					if badge.count > 0 {
-						telemetryNum(p, fmt.Sprintf("%s%d", badge.prefix, badge.count), badge.color)
-					}
-				}
-				if key.operation != model.OpNone {
-					Badge(p, string(key.operation), p.HealthWarn, p.HealthWarn.Alpha(0.14))
-				}
-				if repo.WorktreeCount > 1 {
-					telemetryNum(p, fmt.Sprintf("%dwt", repo.WorktreeCount), p.WorktreeBadge)
-				}
-				if repo.Behind > 0 {
-					label := fmt.Sprintf("↓%d", repo.Behind)
-					button := ui.ButtonBase().Label(label).Disabled(busy).OnClick(func() { pull(read().defaultPullStrategy()) }).
-						Tooltip(func() string {
-							return fmt.Sprintf("%d commits behind · click to Pull (%s)", repo.Behind, pullModeName(read().defaultPullStrategy()))
-						}).
-						Style(s.Height(max(18, p.SearchHeight-6)), s.Padding(0, 3), s.Radius(4), s.Align(s.Center), s.Background(p.BehindBg),
-							s.Hover(s.Background(p.Behind.Alpha(0.22))), s.Pressed(s.Background(p.Behind.Alpha(0.30))),
-							s.Cursor(s.CursorPointer), s.NoShrink(true))
-					button.Children(func() { telemetryNum(p, label, p.Behind) })
-				}
-			})
-		})
-		type newWorktreeKey struct {
-			palette theme.Palette
-			show    bool
-		}
-		ui.DynamicOn(func() newWorktreeKey {
-			return newWorktreeKey{palette: palette(), show: hovered.Get() && !compact()}
-		}, func(key newWorktreeKey) {
-			if !key.show {
-				return
-			}
-			MiniAction(key.palette, "", "New Worktree…", false, withRepo(act.OpenCreateWorktreeModal), vecPlus).
-				Style(s.Width(18), s.MinWidth(18), s.Padding(0))
-		})
 		selectionRail(3, func() s.Color {
 			if selected() && active() {
 				if isRemote {

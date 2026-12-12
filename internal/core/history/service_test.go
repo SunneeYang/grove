@@ -60,13 +60,19 @@ func TestListCommitsPaginationAndFilters(t *testing.T) {
 		if !slices.Equal(subjects, tc.want) {
 			t.Fatalf("ListCommits(%#v) = %q, want %q", tc.query, subjects, tc.want)
 		}
+		if (tc.query.Search != "" || tc.query.Author != "" || tc.query.FilePath != "") && len(items) > 0 {
+			assertGraphRails(t, items)
+			if !items[0].Graph.Disconnected || len(items[0].Graph.Outgoing) != 0 || len(items[0].Parents) != 1 {
+				t.Fatalf("expected a gap for %+v: %+v", tc.query, items[0])
+			}
+		}
 	}
 	items, err = service.ListCommits(t.Context(), repo, CommitQuery{Limit: 1})
 	if err != nil || len(items) != 1 || !slices.Contains(items[0].Refs, "HEAD -> main") ||
 		!slices.Contains(items[0].Refs, "tag: latest,test") {
 		t.Fatalf("decorated log = %#v, err = %v", items, err)
 	}
-	if items[0].Graph == nil || !items[0].Graph.IsHead || len(items[0].Parents) != 1 || items[0].Body != "" {
+	if items[0].Graph == nil || !items[0].Graph.IsHead || len(items[0].Parents) != 1 || len(items[0].Graph.Outgoing) != 1 || items[0].Body != "" {
 		t.Fatalf("commit graph and parents = %#v", items[0])
 	}
 	if _, err := service.ListCommits(t.Context(), t.TempDir(), CommitQuery{}); err == nil {
@@ -184,6 +190,7 @@ func TestListCommitsSearchBySHA(t *testing.T) {
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("commits = %v, want %v", got, tc.want)
 			}
+			assertGraphRails(t, items)
 			if len(items) > 0 && items[0].Hash == hash && tc.q.Search != "fix" {
 				if item := items[0]; item.Subject != "Fix old bug" || item.Author != "Alice" || item.Email != "alice@example.test" ||
 					item.Date.IsZero() || !item.HasBody || item.Body != "Detailed body.\n" || !slices.Contains(item.Refs, "tag: annotated") {

@@ -8,9 +8,13 @@ import { GitFlowDialog } from './components/GitFlowDialog';
 import { HealthDialog } from './components/HealthDialog';
 import { RepoNavigator } from './components/RepoNavigator';
 import { TopToolbar } from './components/TopToolbar';
+import { WarnTriangleIcon } from './icons/GroveIcons';
 import { DiffLensRouter } from './lenses/DiffLensRouter';
 import {
+  emptyModeTargets,
   getWorkbenchState,
+  isWorkingTreeTarget,
+  normalizeRepoPath,
   patchWorkbenchState,
   updateDiffOptions,
   useWorkbenchSlice,
@@ -26,8 +30,10 @@ import { isAbortError, onHostMessage, rpc, sendReady } from './vscodeApi';
 
 const REPO_CHANGED_DEBOUNCE_MS = 120;
 
-function normalizePath(p?: string): string {
-  return p ? p.replace(/\\/g, '/').replace(/\/+$/, '') : '';
+const normalizePath = normalizeRepoPath;
+
+function makeContextKey(hostId?: string, repoPath?: string, worktreePath?: string): string {
+  return `${hostId || 'local'}\0${normalizePath(worktreePath || repoPath)}`;
 }
 
 export function App() {
@@ -37,6 +43,10 @@ export function App() {
   const hostId = useWorkbenchSlice('hostId');
   const mode = useWorkbenchSlice('mode');
   const railOpen = useWorkbenchSlice('railOpen');
+  const snapshot = useWorkbenchSlice('snapshot');
+  const snapshotContextKey = useWorkbenchSlice('snapshotContextKey');
+  const snapshotLoading = useWorkbenchSlice('snapshotLoading');
+  const snapshotError = useWorkbenchSlice('snapshotError');
   const selectedTarget = useWorkbenchSlice('selectedTarget');
   const diff = useWorkbenchSlice('diff');
   const diffLoading = useWorkbenchSlice('diffLoading');
@@ -68,9 +78,13 @@ export function App() {
   const applySnapshot = useCallback((snap: RepoSnapshot, initMsg?: InitMessage | null) => {
     const cur = getWorkbenchState();
     const activeInit = initMsg ?? cur.init;
+    const contextKey = initMsg
+      ? makeContextKey(initMsg.hostId, initMsg.repoPath, initMsg.worktreePath)
+      : makeContextKey(cur.hostId, cur.repoPath, cur.worktreePath);
     const changes = snap?.Changes ?? [];
     const patch: Partial<WorkbenchState> = {
       snapshot: snap,
+      snapshotContextKey: contextKey,
       snapshotRevision: cur.snapshotRevision + 1,
       snapshotLoading: false,
       snapshotError: null,
@@ -85,18 +99,49 @@ export function App() {
       patch.mode = 'graph';
     }
 
-    // Auto-select first changed file when in Local Changes and none selected
-    if (
-      (patch.mode ?? cur.mode) === 'changes' &&
-      changes.length > 0 &&
-      (!cur.selectedTarget ||
-        !changes.some(
+    // Validate or auto-select working-tree target when in Local Changes (never preserve version-scoped targets)
+    const nextMode = patch.mode ?? cur.mode;
+    if (nextMode === 'changes') {
+      const curHost = cur.hostId || 'local';
+      const curEff = normalizePath(cur.worktreePath || cur.repoPath);
+      const targetContextMatches =
+        cur.selectedTargetContext?.hostId === curHost &&
+        cur.selectedTargetContext?.repoPath === curEff;
+      const hasLiveWorkingTarget =
+        isWorkingTreeTarget(cur.selectedTarget) &&
+        targetContextMatches &&
+        changes.some(
           (c) =>
-            c.Path === cur.selectedTarget?.filePath &&
-            c.Staged === Boolean(cur.selectedTarget?.staged),
-        ))
-    ) {
-      patch.selectedTarget = { filePath: changes[0].Path, staged: changes[0].Staged };
+            c.Path === cur.selectedTarget!.filePath &&
+            c.Staged === Boolean(cur.selectedTarget!.staged),
+        );
+
+      if (!hasLiveWorkingTarget) {
+        const saved = cur.selectedTargetsByMode.changes;
+        const savedLive =
+          saved &&
+          saved.hostId === curHost &&
+          saved.repoPath === curEff &&
+          isWorkingTreeTarget(saved.target) &&
+          changes.some(
+            (c) =>
+              c.Path === saved.target.filePath &&
+              c.Staged === Boolean(saved.target.staged),
+          )
+            ? saved.target
+            : null;
+        if (savedLive) {
+          patch.selectedTarget = savedLive;
+        } else if (changes.length > 0) {
+          patch.selectedTarget = { filePath: changes[0].Path, staged: changes[0].Staged };
+        } else {
+          patch.selectedTarget = null;
+          patch.diff = null;
+          patch.diffLoading = false;
+          patch.diffEnhancing = false;
+          patch.diffError = null;
+        }
+      }
     }
 
     patchWorkbenchState(patch);
@@ -114,6 +159,10 @@ export function App() {
           }
         : null;
 
+      const needsInitialLoad =
+        msg.view === 'workbench' &&
+        !msg.initialSnapshot &&
+        Boolean(msg.worktreePath || msg.repoPath);
       prevDiffTargetKeyRef.current = '';
       patchWorkbenchState({
         init: msg,
@@ -125,9 +174,12 @@ export function App() {
         hostKind: msg.hostKind || 'local',
         mode: msg.initialMode ?? 'changes',
         snapshot: null,
+        snapshotContextKey: null,
+        snapshotLoading: needsInitialLoad,
         snapshotError: null,
         tags: [],
         selectedTarget: target,
+        selectedTargetsByMode: emptyModeTargets(),
         selectedCommit: null,
         compareA: msg.refA
           ? { Hash: msg.refA, ShortHash: msg.refA.slice(0, 7), Author: '', Date: '', Subject: msg.refA }
@@ -214,9 +266,12 @@ export function App() {
               hostKind: msg.hostKind || 'local',
               mode: msg.preferredMode ?? cur.mode,
               snapshot: null,
+              snapshotContextKey: null,
+              snapshotLoading: Boolean(msg.worktreePath || msg.repoPath),
               snapshotError: null,
               tags: [],
               selectedTarget: null,
+              selectedTargetsByMode: emptyModeTargets(),
               selectedCommit: null,
               compareA: null,
               compareB: null,
@@ -287,10 +342,14 @@ export function App() {
     snapshotAbortRef.current?.abort();
     const ctrl = new AbortController();
     snapshotAbortRef.current = ctrl;
+    const reqContextKey = makeContextKey(hostId, repoPath, worktreePath);
 
-    // SWR: only show loading state when switching to a brand-new repo without cached snapshot
+    // SWR: only retain previous snapshot when it belongs to the same host and repo/worktree.
+    const cur = getWorkbenchState();
+    const hasSameRepoSnapshot = Boolean(cur.snapshot) && cur.snapshotContextKey === reqContextKey;
     patchWorkbenchState({
-      snapshotLoading: !getWorkbenchState().snapshot,
+      ...(hasSameRepoSnapshot ? {} : { snapshot: null, snapshotContextKey: null }),
+      snapshotLoading: !hasSameRepoSnapshot,
       snapshotError: null,
     });
     rpc<RepoSnapshot>(
@@ -299,22 +358,48 @@ export function App() {
       ctrl.signal,
     )
       .then((snap) => {
+        if (ctrl.signal.aborted) return;
+        const latest = getWorkbenchState();
+        if (makeContextKey(latest.hostId, latest.repoPath, latest.worktreePath) !== reqContextKey) {
+          return;
+        }
         applySnapshot(snap);
       })
       .catch((err) => {
-        if (isAbortError(err)) return;
+        if (ctrl.signal.aborted || isAbortError(err)) return;
+        const latest = getWorkbenchState();
+        if (makeContextKey(latest.hostId, latest.repoPath, latest.worktreePath) !== reqContextKey) {
+          return;
+        }
+        const retainSnapshot =
+          Boolean(latest.snapshot) && latest.snapshotContextKey === reqContextKey;
         patchWorkbenchState({
+          ...(retainSnapshot ? {} : { snapshot: null, snapshotContextKey: null }),
           snapshotLoading: false,
           snapshotError: err instanceof Error ? err.message : String(err),
         });
       });
 
     return () => ctrl.abort();
-  }, [init?.view, hostId, effectivePath, refreshTick, applySnapshot]);
+  }, [init?.view, hostId, repoPath, worktreePath, effectivePath, refreshTick, applySnapshot]);
 
   // Load selected file diff (works for both Workbench and standalone Lens views)
   useEffect(() => {
-    if (!init || init.view === 'auth' || init.view === 'remote' || !effectivePath || !selectedTarget?.filePath) return;
+    if (!init || init.view === 'auth' || init.view === 'remote' || !effectivePath) return;
+
+    if (!selectedTarget?.filePath) {
+      diffAbortRef.current?.abort();
+      diffAbortRef.current = null;
+      diffRequestIdRef.current = null;
+      prevDiffTargetKeyRef.current = '';
+      patchWorkbenchState({
+        diff: null,
+        diffLoading: false,
+        diffEnhancing: false,
+        diffError: null,
+      });
+      return;
+    }
 
     diffAbortRef.current?.abort();
     const ctrl = new AbortController();
@@ -329,6 +414,7 @@ export function App() {
           : 'working';
 
     const targetKey = [
+      hostId || 'local',
       normalizePath(effectivePath),
       selectedTarget.filePath,
       selectedTarget.staged ? '1' : '0',
@@ -387,6 +473,7 @@ export function App() {
         if (diffRequestIdRef.current === reqId) {
           diffRequestIdRef.current = null;
         }
+        if (ctrl.signal.aborted) return;
         const fileDiff = res && 'diff' in res && res.diff ? res.diff : (res as FileDiff);
         patchWorkbenchState({ diff: fileDiff, diffLoading: false, diffEnhancing: false });
       })
@@ -410,6 +497,7 @@ export function App() {
     };
   }, [
     init?.view,
+    hostId,
     effectivePath,
     selectedTarget?.filePath,
     selectedTarget?.staged,
@@ -469,16 +557,48 @@ export function App() {
     );
   }
 
+  const currentContextKey = makeContextKey(hostId, repoPath, worktreePath);
+  const hasCurrentSnapshot =
+    Boolean(snapshot) && (!snapshotContextKey || snapshotContextKey === currentContextKey);
+
   return (
     <div className="g-shell" data-view="workbench">
       <TopToolbar onRefresh={triggerRefresh} />
       <ConflictBanner onRefresh={triggerRefresh} />
+      {hasCurrentSnapshot && snapshotError ? (
+        <div className="g-conflict-banner" role="alert">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <WarnTriangleIcon size={13} />
+            <strong style={{ fontSize: 11.5, flexShrink: 0 }}>Showing stale data</strong>
+            <span className="g-truncate" title={snapshotError}>
+              Refresh failed: {snapshotError}
+            </span>
+          </div>
+          <button type="button" className="g-btn-secondary" onClick={triggerRefresh}>
+            Retry
+          </button>
+        </div>
+      ) : null}
 
       <div className="g-body">
         {railOpen ? <RepoNavigator onRefresh={triggerRefresh} /> : null}
 
         <main className="g-stage" aria-label="Main Stage">
-          {mode === 'changes' ? (
+          {(mode === 'changes' || mode === 'graph') && !hasCurrentSnapshot ? (
+            snapshotError ? (
+              <div className="g-empty" role="alert">
+                <strong style={{ fontSize: 13 }}>Failed to load repository</strong>
+                <span style={{ color: 'var(--g-fg-3)' }}>{snapshotError}</span>
+                <button type="button" className="g-btn-primary" onClick={triggerRefresh}>
+                  Retry
+                </button>
+              </div>
+            ) : (
+              <div className="g-empty" role="status">
+                <span>{snapshotLoading ? 'Loading repository...' : 'No repository loaded.'}</span>
+              </div>
+            )
+          ) : mode === 'changes' ? (
             <ChangesStage onRefresh={triggerRefresh} onReloadDiffOptions={setTableOpts} />
           ) : mode === 'graph' ? (
             <CommitGraphStage onRefresh={triggerRefresh} onReloadDiffOptions={setTableOpts} />

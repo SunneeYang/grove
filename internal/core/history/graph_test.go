@@ -1,6 +1,7 @@
 package history
 
 import (
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -8,6 +9,74 @@ import (
 
 	"grove/internal/core/model"
 )
+
+func TestBuildGraphFilteredMergeAndGaps(t *testing.T) {
+	for _, parents := range [][]string{{"visible", "missing"}, {"missing", "visible"}} {
+		commits := []model.CommitItem{
+			{Hash: "merge", Parents: slices.Clone(parents)},
+			{Hash: "unrelated", Parents: []string{"a", "b"}},
+			{Hash: "visible", Parents: []string{"base"}},
+			{Hash: "base"},
+		}
+		if width := BuildGraphFiltered(commits, "merge"); width != 2 {
+			t.Fatalf("width = %d, want 2", width)
+		}
+		if !slices.Equal(commits[0].Parents, parents) || !slices.Equal(commits[1].Parents, []string{"a", "b"}) {
+			t.Fatal("filter rewrote real merge parents")
+		}
+		assertGraphRow(t, commits[0], model.CommitGraphRow{
+			ActiveLanes: 1, IsMerge: true, IsHead: true, Disconnected: true, Outgoing: []model.GraphEdge{{}},
+		})
+		assertGraphRow(t, commits[1], model.CommitGraphRow{
+			Lane: 1, Color: 1, ActiveLanes: 2, IsMerge: true, Disconnected: true, Passing: []model.GraphEdge{{}},
+		})
+		assertGraphRow(t, commits[2], model.CommitGraphRow{
+			ActiveLanes: 1, Incoming: []model.GraphEdge{{}}, Outgoing: []model.GraphEdge{{}},
+		})
+		assertGraphRails(t, commits)
+	}
+}
+
+func TestBuildGraphFilteredPaginationAndReset(t *testing.T) {
+	commits := []model.CommitItem{
+		{Hash: "tip", Parents: []string{"middle"}},
+		{Hash: "middle", Parents: []string{"base"}},
+		{Hash: "base"},
+	}
+	BuildGraphFiltered(commits[:1], "")
+	assertGraphRow(t, commits[0], model.CommitGraphRow{ActiveLanes: 1, Disconnected: true})
+	BuildGraphFiltered(commits[:2], "")
+	assertGraphRow(t, commits[0], model.CommitGraphRow{ActiveLanes: 1, Outgoing: []model.GraphEdge{{}}})
+	assertGraphRow(t, commits[1], model.CommitGraphRow{ActiveLanes: 1, Incoming: []model.GraphEdge{{}}, Disconnected: true})
+	assertGraphRails(t, commits[:2])
+
+	// Clearing the filter restores the edge to the next, still unloaded page.
+	BuildGraph(commits[:2], "")
+	assertGraphRow(t, commits[1], model.CommitGraphRow{
+		ActiveLanes: 1, Incoming: []model.GraphEdge{{}}, Outgoing: []model.GraphEdge{{}},
+	})
+	BuildGraph(commits, "")
+	assertGraphRails(t, commits)
+}
+
+func TestBuildGraphFilteredSparseBranches(t *testing.T) {
+	commits := make([]model.CommitItem, 256)
+	for i := range commits {
+		commits[i] = model.CommitItem{
+			Hash:    fmt.Sprintf("hit-%d", i),
+			Parents: []string{fmt.Sprintf("branch-%d-gap-%d", i%16, i)},
+		}
+	}
+	if width := BuildGraphFiltered(commits, ""); width != 1 {
+		t.Fatalf("sparse graph width = %d, want 1", width)
+	}
+	for _, c := range commits {
+		g := c.Graph
+		if g.Lane != 0 || !g.Disconnected || len(g.Passing)+len(g.Incoming)+len(g.Outgoing) != 0 {
+			t.Fatalf("unexpected lane or fabricated edge at %s: %+v", c.Hash, g)
+		}
+	}
+}
 
 func TestBuildGraphLinearAndIndependentRoots(t *testing.T) {
 	t.Parallel()

@@ -32,7 +32,7 @@ func (c *Controller) loadRepoFeaturesLocked() {
 	c.vm.GitFlowLoading, c.vm.LFSStatusLoading = true, true
 	services := c.activeServicesLocked()
 	if services == nil {
-		c.vm.GitFlowLoading, c.vm.LFSStatusLoading = false, false
+		c.vm.GitFlowLoading, c.vm.LFSStatusLoading, c.vm.LFSFilesLoading = false, false, false
 		return
 	}
 	loadLocked(c, &c.flowRequest, func(ctx context.Context) (model.GitFlowConfig, error) {

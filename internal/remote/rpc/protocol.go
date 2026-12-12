@@ -18,6 +18,8 @@ import (
 const (
 	ProtocolVersion = 1
 
+	CapabilityBatchOps = "batch_ops"
+
 	// MaxControlFrameBytes caps requests, cancellations, and events at 1 MiB.
 	MaxControlFrameBytes = 1 << 20
 	// MaxPayloadFrameBytes caps large responses and streams (diffs, images) at 32 MiB.
@@ -36,6 +38,8 @@ const (
 
 // Standard RPC methods and event topics shared between remote clients and servers.
 const (
+	MethodBranchInProgressOperations = "branch.InProgressOperations"
+
 	MethodSessionHello   = "session.Hello"
 	MethodSessionPing    = "session.Ping"
 	MethodAskPassPrompt  = "askpass.Prompt"

@@ -1804,7 +1804,8 @@ func (c *Controller) loadHistoryLocked(reset bool, tip string) {
 	if !reset {
 		previous = c.vm.Commits
 	}
-	cacheable := reset && query.Search == "" && query.Author == "" && query.FilePath == ""
+	filtered := query.Filtered()
+	cacheable := reset && !filtered
 	svcs := c.activeServicesLocked()
 	if svcs == nil || svcs.History == nil {
 		return
@@ -1832,7 +1833,8 @@ func (c *Controller) loadHistoryLocked(reset bool, tip string) {
 			}
 		}
 		var maxLanes int
-		reusedGraph := len(previous) == 0 && fetchedPages == 1
+		// The lookahead item isn't visible yet and cannot anchor a filtered edge.
+		reusedGraph := !filtered && len(previous) == 0 && fetchedPages == 1
 		_, _, hasDecoratedHead := decoratedHeadInfo(commits)
 		graphHead := head
 		if hasDecoratedHead {
@@ -1853,7 +1855,9 @@ func (c *Controller) loadHistoryLocked(reset bool, tip string) {
 				}
 			}
 		}
-		if !reusedGraph {
+		if filtered {
+			maxLanes = history.BuildGraphFiltered(commits, graphHead)
+		} else if !reusedGraph {
 			maxLanes = history.BuildGraph(commits, graphHead)
 		}
 		return historyPage{Commits: commits, HasMore: hasMore, MaxLanes: maxLanes}, nil

@@ -24,7 +24,7 @@ func TestLoadDefaultMissing(t *testing.T) {
 		FetchConcurrency: 8,
 		UI: UIConfig{
 			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date", RepoSort: RepoSortGroup,
-			DiffMode: "side_by_side", PullStrategy: "rebase", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
+			DiffMode: DiffAuto, PullStrategy: "rebase", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
 			WorkspaceWidth: 300, RepoNavWidth: 245, ChangesWidth: 260, CommitFilesWidth: 260, HistoryTopPct: 52,
 			ChangesUnstagedPct: 52,
 		},
@@ -287,6 +287,15 @@ func TestValidateLayoutAndDiffMode(t *testing.T) {
 	want.FileTreeMode, want.ShowWorkspaceTree, want.ShowRepoNav = false, false, false
 	if cfg.UI != want {
 		t.Fatalf("normalized partial preferences = %+v; want %+v", cfg.UI, want)
+	}
+	for _, tc := range []struct{ raw, want string }{
+		{"", DiffAuto}, {"auto", DiffAuto}, {DiffUnified, DiffUnified}, {DiffSideBySide, DiffSideBySide},
+	} {
+		check := Default()
+		check.UI.DiffMode = tc.raw
+		if err := check.Validate(); err != nil || check.UI.DiffMode != tc.want {
+			t.Fatalf("diff_mode %q validated to %q (%v), want %q", tc.raw, check.UI.DiffMode, err, tc.want)
+		}
 	}
 	for _, tc := range []struct {
 		name   string

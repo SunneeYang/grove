@@ -10,7 +10,6 @@ import (
 
 	"grove/internal/app"
 	"grove/internal/config"
-	"grove/internal/core/eventbus"
 	"grove/internal/remote/client"
 	"grove/internal/remote/rpc"
 	"grove/internal/remote/ssh"
@@ -59,7 +58,7 @@ func (m *Manager) UpgradeHost(ctx context.Context, hostID string) error {
 	delete(m.hostRetrySec, hostID)
 	delete(m.hostBuses, hostID)
 	hostCtx, cancel := context.WithCancel(m.ctx)
-	rt := &hostRuntime{cancel: cancel}
+	rt := &hostRuntime{ctx: hostCtx, cancel: cancel}
 	m.hostRuntimes[hostID] = rt
 	m.hosts.Update(hostID, func(s *app.HostSession) {
 		s.Services = nil
@@ -73,35 +72,10 @@ func (m *Manager) UpgradeHost(ctx context.Context, hostID string) error {
 	}
 	m.notifyHostsChanged()
 
-	connectCtx, connectCancel := context.WithCancel(hostCtx)
-	stopWatch := context.AfterFunc(ctx, connectCancel)
 	bs := m.newBootstrapper(m.callbacks.SSHConsent)
-	res, err := bs.Connect(connectCtx, hc)
-	stopWatch()
-	connectCancel()
+	sess, err := m.connectSSHHost(ctx, rt, hc, bs)
 	if err != nil {
-		if hostCtx.Err() == nil {
-			status := app.HostError
-			if errors.Is(err, ssh.ErrConsentDeclined) || errors.Is(err, ssh.ErrInvalidTarget) {
-				status = app.HostOffline
-			}
-			m.setRemoteHostStatusIfCurrent(hostID, rt, status, err.Error(), 0)
-		}
 		return err
-	}
-	if res.RememberAutoStart {
-		m.persistAutoStart(hostID)
-	}
-
-	sess, svcs, err := m.handshakeSSH(hc, res.Pipe)
-	if err != nil {
-		if hostCtx.Err() == nil {
-			m.setRemoteHostStatusIfCurrent(hostID, rt, app.HostError, err.Error(), 0)
-		}
-		return err
-	}
-	if !m.onRemoteHostConnected(hostCtx, hostID, rt, sess, svcs) {
-		return context.Canceled
 	}
 
 	// Continue monitoring the upgraded SSH session for disconnects/reconnects.
@@ -170,23 +144,8 @@ func (m *Manager) ConnectOneShot(ctx context.Context, hc config.HostConfig) (*ap
 		if err != nil {
 			return nil, app.HostMeta{}, nil, err
 		}
-		if res.RememberAutoStart {
-			m.persistAutoStart(hc.ID)
-		}
-		rpcConn := rpc.NewConn(res.Pipe)
-		sess, svcs, err := client.NewServices(rpcConn, client.ClientOptions{
-			HostID:        hc.ID,
-			HostName:      hostName,
-			HostKind:      app.HostKindSSH,
-			Address:       hc.SSHTarget,
-			Roots:         hc.Roots,
-			ClientVersion: m.clientVersion,
-			ClientName:    LocalHostDisplayName(),
-			Bus:           m.localBus,
-			AskPass:       m.makeAskPass(hc.ID, hostName),
-		})
+		sess, svcs, err := m.handshakeSSH(ctx, hc, res, true)
 		if err != nil {
-			_ = rpcConn.Close()
 			return nil, app.HostMeta{}, nil, fmt.Errorf("handshake with ssh host %q: %w", hc.ID, err)
 		}
 		cleanup := func() { _ = sess.Close() }
@@ -221,11 +180,40 @@ func (m *Manager) newBootstrapper(prompter ssh.ConsentPrompter) *ssh.Bootstrappe
 	}
 }
 
-func (m *Manager) handshakeSSH(hc config.HostConfig, pipe *ssh.SessionPipe) (*client.Session, *app.Services, error) {
-	rpcConn := rpc.NewConn(pipe)
-	hostBus := eventbus.New()
+func (m *Manager) connectSSHHost(ctx context.Context, rt *hostRuntime, hc config.HostConfig, bs *ssh.Bootstrapper) (*client.Session, error) {
+	connectCtx, connectCancel := context.WithCancel(ctx)
+	defer connectCancel()
+	stopHostWatch := context.AfterFunc(rt.ctx, connectCancel)
+	defer stopHostWatch()
+	res, err := bs.Connect(connectCtx, hc)
+	var sess *client.Session
+	var svcs *app.Services
+	if err == nil {
+		sess, svcs, err = m.handshakeSSH(connectCtx, hc, res, false)
+	}
+	if err == nil {
+		err = m.onRemoteHostConnected(ctx, hc.ID, rt, sess, svcs)
+	}
+	if err != nil {
+		if rt.ctx.Err() == nil {
+			status := app.HostError
+			if errors.Is(err, ssh.ErrConsentDeclined) || errors.Is(err, ssh.ErrInvalidTarget) {
+				status = app.HostOffline
+			}
+			m.setRemoteHostStatusIfCurrent(hc.ID, rt, status, err.Error(), 0)
+		}
+		return nil, err
+	}
+	return sess, nil
+}
+
+func (m *Manager) handshakeSSH(ctx context.Context, hc config.HostConfig, res *ssh.ConnectResult, oneShot bool) (*client.Session, *app.Services, error) {
+	stopWatch := context.AfterFunc(ctx, func() { _ = res.Pipe.Close() })
+	if res.RememberAutoStart {
+		m.persistAutoStart(hc.ID)
+	}
 	hostName := cmp.Or(strings.TrimSpace(hc.Name), hc.ID)
-	sess, svcs, err := client.NewServices(rpcConn, client.ClientOptions{
+	opts := client.ClientOptions{
 		HostID:        hc.ID,
 		HostName:      hostName,
 		HostKind:      app.HostKindSSH,
@@ -233,14 +221,27 @@ func (m *Manager) handshakeSSH(hc config.HostConfig, pipe *ssh.SessionPipe) (*cl
 		ClientVersion: m.clientVersion,
 		ClientName:    LocalHostDisplayName(),
 		Roots:         hc.Roots,
-		Bus:           hostBus,
-		OnWatcherChange: func(repoPath string) {
-			m.onWatcherChange(hc.ID, repoPath)
-		},
-		AskPass: m.makeAskPass(hc.ID, hostName),
-	})
+		AskPass:       m.makeAskPass(hc.ID, hostName),
+	}
+	if oneShot {
+		opts.Bus = m.localBus
+	} else {
+		opts.OnWatcherChange = func(repoPath string) { m.onWatcherChange(hc.ID, repoPath) }
+	}
+	rpcConn := rpc.NewConn(res.Pipe)
+	sess, svcs, err := client.NewServices(rpcConn, opts)
+	// A racing cancellation may already own the pipe even if Hello succeeded.
+	if !stopWatch() || ctx.Err() != nil {
+		err = cmp.Or(ctx.Err(), context.Canceled)
+	} else if err == nil && oneShot {
+		err = rpcConn.Err()
+	}
 	if err != nil {
-		_ = rpcConn.Close()
+		if sess != nil {
+			_ = sess.Close()
+		} else {
+			_ = rpcConn.Close()
+		}
 		return nil, nil, err
 	}
 	return sess, svcs, nil
@@ -273,36 +274,12 @@ func (m *Manager) sshConnectAndMonitorLoop(ctx context.Context, rt *hostRuntime,
 				hc = latest
 			}
 
-			res, err := bs.Connect(ctx, hc)
+			var err error
+			sess, err = m.connectSSHHost(ctx, rt, hc, bs)
 			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				status := app.HostError
-				if errors.Is(err, ssh.ErrConsentDeclined) || errors.Is(err, ssh.ErrInvalidTarget) {
-					status = app.HostOffline
-				}
-				m.setRemoteHostStatusIfCurrent(hc.ID, rt, status, err.Error(), 0)
 				return
 			}
-			if res.RememberAutoStart {
-				m.persistAutoStart(hc.ID)
-			}
-
-			var svcs *app.Services
-			sess, svcs, err = m.handshakeSSH(hc, res.Pipe)
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				m.setRemoteHostStatusIfCurrent(hc.ID, rt, app.HostError, err.Error(), 0)
-				return
-			}
-
 			backoff = client.DefaultInitialBackoff
-			if !m.onRemoteHostConnected(ctx, hc.ID, rt, sess, svcs) {
-				return
-			}
 		}
 
 		select {

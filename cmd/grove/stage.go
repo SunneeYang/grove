@@ -157,7 +157,11 @@ func (m *app) loadGraph(appendPage bool) tea.Cmd {
 		}
 		count := len(items)
 		items = append(previous, items...)
-		return graphMsg{id: id, commits: items, lanes: history.BuildGraph(items, head), count: count}
+		lanes := history.BuildGraph(items, head)
+		if query.Filtered() {
+			lanes = history.BuildGraphFiltered(items, head)
+		}
+		return graphMsg{id: id, commits: items, lanes: lanes, count: count}
 	}
 }
 

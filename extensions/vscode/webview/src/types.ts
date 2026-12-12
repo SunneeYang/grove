@@ -568,6 +568,7 @@ export type CommitGraphRow = {
   ActiveLanes: number;
   IsHead?: boolean;
   IsMerge?: boolean;
+  Disconnected?: boolean;
 };
 
 export type CommitItem = {

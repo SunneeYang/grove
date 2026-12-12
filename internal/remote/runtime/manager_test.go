@@ -402,12 +402,16 @@ type fakeSSHRunner struct {
 	remoteVersion  string
 	remoteProtocol int
 	handler        *server.Handler
+	start          func(context.Context) *ssh.SessionPipe
 	runCommands    []string
 	startCommands  []string
 	wg             sync.WaitGroup
 }
 
-func (f *fakeSSHRunner) Run(_ context.Context, _ string, args []string, _ io.Reader) (ssh.CommandResult, error) {
+func (f *fakeSSHRunner) Run(ctx context.Context, _ string, args []string, _ io.Reader) (ssh.CommandResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ssh.CommandResult{}, err
+	}
 	cmd := ""
 	if len(args) > 0 {
 		cmd = args[len(args)-1]
@@ -435,6 +439,9 @@ func (f *fakeSSHRunner) Run(_ context.Context, _ string, args []string, _ io.Rea
 }
 
 func (f *fakeSSHRunner) Start(ctx context.Context, _ string, args []string) (*ssh.SessionPipe, error) {
+	if f.start != nil {
+		return f.start(ctx), nil
+	}
 	cmd := ""
 	if len(args) > 0 {
 		cmd = args[len(args)-1]
@@ -445,7 +452,7 @@ func (f *fakeSSHRunner) Start(ctx context.Context, _ string, args []string) (*ss
 	f.mu.Unlock()
 
 	cClient, cServer := net.Pipe()
-	serveCtx, cancelServe := context.WithCancel(context.Background())
+	serveCtx, cancelServe := context.WithCancel(ctx)
 	f.wg.Add(1)
 	go func() {
 		defer f.wg.Done()
@@ -619,7 +626,10 @@ func TestSSHFlowProbeConsentPersistUpgradeAndOneShot(t *testing.T) {
 	runner.remoteVersion = "0.4.0"
 	runner.mu.Unlock()
 
-	if err := mgr.UpgradeHost(ctx, sshHost.ID); err != nil {
+	upgradeCtx, cancelUpgrade := context.WithCancel(ctx)
+	err = mgr.UpgradeHost(upgradeCtx, sshHost.ID)
+	cancelUpgrade()
+	if err != nil {
 		t.Fatalf("UpgradeHost: %v", err)
 	}
 	prompter.mu.Lock()
@@ -628,8 +638,12 @@ func TestSSHFlowProbeConsentPersistUpgradeAndOneShot(t *testing.T) {
 	if upgradeCalls != 1 {
 		t.Fatalf("expected 1 ConfirmUpgrade call during UpgradeHost, got %d", upgradeCalls)
 	}
-	if mgr.ServicesForHost(sshHost.ID) == nil {
+	upgraded := mgr.ServicesForHost(sshHost.ID)
+	if upgraded == nil {
 		t.Fatal("expected live ServicesForHost after UpgradeHost")
+	}
+	if _, err := upgraded.Workspace.ScanAll(ctx); err != nil {
+		t.Fatalf("scan after upgrade context canceled: %v", err)
 	}
 
 	// 5. ConnectOneShot succeeds with AllowAutoStart=true when remote binary is compatible.
@@ -639,7 +653,9 @@ func TestSSHFlowProbeConsentPersistUpgradeAndOneShot(t *testing.T) {
 
 	autoHost := sshHost
 	autoHost.AllowAutoStart = true
-	svcs, meta, cleanup, err := nonInteractiveMgr.ConnectOneShot(ctx, autoHost)
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	svcs, meta, cleanup, err := nonInteractiveMgr.ConnectOneShot(dialCtx, autoHost)
+	cancelDial()
 	if err != nil {
 		t.Fatalf("ConnectOneShot(ssh, AllowAutoStart=true): %v", err)
 	}
@@ -910,5 +926,128 @@ func TestFetchHostVisibilityFilteringAndSyncConfigNoReconnect(t *testing.T) {
 	}
 	if emptyRes.Operation != "fetch" || len(emptyRes.Items) != 0 || emptyRes.Succeeded != 0 || emptyRes.Failed != 0 {
 		t.Fatalf("FetchHost(all hidden) = %+v, want empty fetch result", emptyRes)
+	}
+}
+
+func sshTestManager(t *testing.T, factory func() *ssh.Bootstrapper) (*runtime.Manager, config.HostConfig) {
+	t.Helper()
+	hc := config.HostConfig{ID: "linux", Kind: config.HostKindSSH, SSHTarget: "linux", AllowAutoStart: true}
+	cfg := config.Default()
+	cfg.Hosts = []config.HostConfig{hc}
+	mgr := runtime.NewManager(runtime.Options{Config: cfg, ClientVersion: "0.5.0", BootstrapperFactory: factory})
+	t.Cleanup(mgr.Close)
+	return mgr, hc
+}
+
+func sshTestPipe(ctx context.Context, hello func(), wait func() error) *ssh.SessionPipe {
+	local, remote := net.Pipe()
+	mux := rpc.NewMux()
+	mux.Handle(rpc.MethodSessionHello, func(context.Context, *rpc.Request) (any, error) {
+		hello()
+		return rpc.HelloResponse{ProtocolVersion: rpc.ProtocolVersion}, nil
+	})
+	mux.Handle(server.MethodWorkspaceScanAll, func(context.Context, *rpc.Request) (any, error) {
+		return []model.RepoSummary{}, nil
+	})
+	conn := rpc.NewConn(remote, rpc.WithMux(mux))
+	context.AfterFunc(ctx, func() { _ = conn.Close() })
+	return ssh.NewSessionPipe(local, local, nil, wait, conn.Close)
+}
+
+func TestDisconnectDoesNotOverwriteReconnect(t *testing.T) {
+	closing, release, disconnected := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var starts atomic.Int32
+	runner := &fakeSSHRunner{remoteVersion: "0.5.0", remoteProtocol: rpc.ProtocolVersion}
+	runner.start = func(ctx context.Context) *ssh.SessionPipe {
+		first := starts.Add(1) == 1
+		return sshTestPipe(ctx, func() {}, func() error {
+			if first {
+				close(closing)
+				<-release
+			}
+			return nil
+		})
+	}
+	mgr, hc := sshTestManager(t, func() *ssh.Bootstrapper { return &ssh.Bootstrapper{Runner: runner} })
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	if err := mgr.UpgradeHost(t.Context(), hc.ID); err != nil {
+		t.Fatal(err)
+	}
+	old := mgr.ServicesForHost(hc.ID)
+	go func() {
+		mgr.DisconnectHost(hc.ID)
+		close(disconnected)
+	}()
+	select {
+	case <-closing:
+	case <-time.After(2 * time.Second):
+		t.Fatal("old session did not enter Close")
+	}
+	mgr.ReconnectHost(hc.ID)
+	waitUntil(t, 2*time.Second, "new session online", func() bool {
+		svc := mgr.ServicesForHost(hc.ID)
+		return svc != nil && svc != old
+	})
+	live := mgr.ServicesForHost(hc.ID)
+	unblock()
+	<-disconnected
+	snap, ok := mgr.Snapshot(hc.ID)
+	if !ok || snap.Status != app.HostOnline || mgr.ServicesForHost(hc.ID) != live {
+		t.Fatalf("stale disconnect overwrote new session: %+v", snap)
+	}
+	if _, err := live.Workspace.ScanAll(t.Context()); err != nil {
+		t.Fatalf("new session unusable: %v", err)
+	}
+}
+
+// Cancel on the first handoff check after the server has answered Hello.
+type handoffContext struct {
+	context.Context
+	hello  atomic.Bool
+	cancel context.CancelFunc
+}
+
+func (c *handoffContext) Err() error {
+	if c.hello.Load() {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestSSHCancelAtHandoff(t *testing.T) {
+	for _, path := range []string{"upgrade", "one-shot"} {
+		t.Run(path, func(t *testing.T) {
+			base, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx := &handoffContext{Context: base, cancel: cancel}
+			var reaped atomic.Bool
+			runner := &fakeSSHRunner{remoteVersion: "0.5.0", remoteProtocol: rpc.ProtocolVersion}
+			runner.start = func(startCtx context.Context) *ssh.SessionPipe {
+				return sshTestPipe(startCtx, func() { ctx.hello.Store(true) }, func() error {
+					reaped.Store(true)
+					return nil
+				})
+			}
+			mgr, hc := sshTestManager(t, func() *ssh.Bootstrapper { return &ssh.Bootstrapper{Runner: runner} })
+			var err error
+			if path == "upgrade" {
+				err = mgr.UpgradeHost(ctx, hc.ID)
+			} else {
+				var svc *app.Services
+				var cleanup func()
+				svc, _, cleanup, err = mgr.ConnectOneShot(ctx, hc)
+				if cleanup != nil {
+					defer cleanup()
+				}
+				if svc != nil || cleanup != nil {
+					t.Fatal("returned a canceled session")
+				}
+			}
+			snap, _ := mgr.Snapshot(hc.ID)
+			if !errors.Is(err, context.Canceled) || !reaped.Load() || snap.Status == app.HostOnline || mgr.ServicesForHost(hc.ID) != nil {
+				t.Fatalf("handoff: err=%v reaped=%t status=%s", err, reaped.Load(), snap.Status)
+			}
+		})
 	}
 }

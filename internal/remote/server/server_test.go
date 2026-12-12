@@ -259,6 +259,62 @@ func TestDetectDaemonManaged(t *testing.T) {
 	}
 }
 
+func daemonSocketPath(t *testing.T, subdir string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "grv-*")
+	if err != nil {
+		dir = t.TempDir()
+	} else {
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	}
+	path := filepath.Join(dir, subdir, "grove.sock")
+	if len(path) >= 100 {
+		t.Fatalf("unix socket path too long (%d bytes): %q", len(path), path)
+	}
+	return path
+}
+
+func startTestDaemon(t *testing.T, cfg *config.Config, sockPath string) (context.CancelFunc, <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	daemonErr := make(chan error, 1)
+	go func() {
+		daemonErr <- server.ServeDaemon(ctx, cfg, sockPath)
+	}()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case err := <-daemonErr:
+			t.Fatalf("ServeDaemon exited before listening: %v", err)
+		case <-deadline:
+			t.Fatal("timed out waiting for daemon to listen with socket mode 0600")
+		case <-time.After(20 * time.Millisecond):
+			// The path can accept connections before ServeDaemon records its identity.
+			if info, err := os.Lstat(sockPath); err != nil || info.Mode().Perm() != 0o600 {
+				continue
+			}
+			if c, err := net.DialTimeout("unix", sockPath, 100*time.Millisecond); err == nil {
+				_ = c.Close()
+				return cancel, daemonErr
+			}
+		}
+	}
+}
+
+func waitForDaemonExit(t *testing.T, daemonErr <-chan error) {
+	t.Helper()
+	select {
+	case err := <-daemonErr:
+		if err != nil {
+			t.Fatalf("ServeDaemon returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ServeDaemon to exit")
+	}
+}
+
 func TestUnixSocketDaemonBridgeAndShutdown(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix socket daemon tests run on unix")
@@ -268,40 +324,19 @@ func TestUnixSocketDaemonBridgeAndShutdown(t *testing.T) {
 	seedGitRepo(t, filepath.Join(rootA, "daemon-repo"))
 	seedGitRepo(t, filepath.Join(rootB, "standalone-repo"))
 
-	sockDir := filepath.Join(t.TempDir(), "run")
-	sockPath := filepath.Join(sockDir, "grove.sock")
+	sockPath := daemonSocketPath(t, "run")
+	sockDir := filepath.Dir(sockPath)
 
 	cfg := config.Default()
 	cfg.Roots = []string{rootA}
-
-	daemonCtx, daemonCancel := context.WithCancel(t.Context())
-	defer daemonCancel()
-	daemonErr := make(chan error, 1)
-	go func() {
-		daemonErr <- server.ServeDaemon(daemonCtx, cfg, sockPath)
-	}()
-
-	// Wait until socket appears and accepts connections.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(sockPath); err == nil {
-			if c, err := net.DialTimeout("unix", sockPath, 100*time.Millisecond); err == nil {
-				_ = c.Close()
-				break
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for unix socket daemon to listen")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	_, daemonErr := startTestDaemon(t, cfg, sockPath)
 
 	// Verify 0700 dir and 0600 socket permissions.
 	if info, err := os.Stat(sockDir); err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatalf("socket dir perm = %v (err=%v), want 0700", info.Mode().Perm(), err)
+		t.Fatalf("socket dir = %v (err=%v), want 0700", info, err)
 	}
 	if info, err := os.Stat(sockPath); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("socket file perm = %v (err=%v), want 0600", info.Mode().Perm(), err)
+		t.Fatalf("socket file = %v (err=%v), want 0600", info, err)
 	}
 
 	// 1. BridgeOrServeStdio with empty requestedRoots bridges transparently to warm daemon.
@@ -358,14 +393,7 @@ func TestUnixSocketDaemonBridgeAndShutdown(t *testing.T) {
 		t.Fatal("expected daemon.Shutdown Accepted=true")
 	}
 
-	select {
-	case err := <-daemonErr:
-		if err != nil {
-			t.Fatalf("ServeDaemon returned error: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for ServeDaemon to exit after daemon.Shutdown")
-	}
+	waitForDaemonExit(t, daemonErr)
 
 	_ = rpcBridge.Close()
 	<-bridgeDone

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { BranchIcon, ExternalIcon, SearchIcon } from '../icons/GroveIcons';
 import { DiffLensRouter } from '../lenses/DiffLensRouter';
@@ -24,10 +24,16 @@ function laneColorVar(colorIdx: number): string {
   return `var(--g-lane-${((colorIdx % 8) + 8) % 8})`;
 }
 
-function CommitGraphCell({ graph }: { graph?: CommitGraphRow | null }) {
-  if (!graph) return <div style={{ width: 40, flexShrink: 0 }} />;
-  const lanes = Math.max(1, graph.ActiveLanes || graph.Lane + 1);
+function CommitGraphCell({
+  graph,
+  maxLanes,
+}: {
+  graph?: CommitGraphRow | null;
+  maxLanes: number;
+}) {
+  const lanes = Math.max(1, maxLanes, graph ? Math.max(graph.ActiveLanes || 0, graph.Lane + 1) : 1);
   const width = Math.max(40, Math.min(196, lanes * LANE_PITCH + 14));
+  if (!graph) return <div style={{ width, flexShrink: 0 }} />;
   const cy = ROW_HEIGHT / 2;
   const cx = (lane: number) => 10 + lane * LANE_PITCH;
 
@@ -66,6 +72,19 @@ function CommitGraphCell({ graph }: { graph?: CommitGraphRow | null }) {
           strokeWidth={1.5}
         />
       ))}
+      {graph.Disconnected ? (
+        <line
+          x1={cx(graph.Lane)}
+          y1={cy + 4}
+          x2={cx(graph.Lane)}
+          y2={ROW_HEIGHT}
+          stroke={laneColorVar(graph.Color)}
+          strokeWidth={1.5}
+          strokeDasharray="2 2"
+          strokeOpacity={0.6}
+          data-disconnected="true"
+        />
+      ) : null}
       <circle
         cx={cx(graph.Lane)}
         cy={cy}
@@ -83,6 +102,7 @@ export function CommitGraphStage({
   onReloadDiffOptions,
 }: CommitGraphStageProps) {
   const repoPath = useEffectiveRepoPath();
+  const hostId = useWorkbenchSlice('hostId');
   const snapshot = useWorkbenchSlice('snapshot');
   const snapshotRevision = useWorkbenchSlice('snapshotRevision');
   const selectedCommit = useWorkbenchSlice('selectedCommit');
@@ -100,13 +120,44 @@ export function CommitGraphStage({
   const [commits, setCommits] = useState<CommitItem[]>(() => snapshot?.Commits ?? []);
   const [hasMore, setHasMore] = useState(() => Boolean(snapshot?.HasMore));
   const [loading, setLoading] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+  const [listRetryTick, setListRetryTick] = useState(0);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [commitFiles, setCommitFiles] = useState<FileChange[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
+  const [filesError, setFilesError] = useState<string | null>(null);
+  const [filesRetryTick, setFilesRetryTick] = useState(0);
 
   const listRef = useRef<HTMLDivElement>(null);
   const commitsRef = useRef<CommitItem[]>(commits);
   const prevRepoRef = useRef<string>(repoPath);
+  const prevHostRef = useRef<string>(hostId);
   const prevDefaultViewRef = useRef<boolean>(true);
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
+  const loadMoreGenRef = useRef(0);
+
+  const maxLanes = useMemo(() => {
+    let max = 1;
+    for (const c of commits) {
+      const g = c.Graph;
+      if (!g) continue;
+      const rowLanes = Math.max(g.ActiveLanes || 0, g.Lane + 1);
+      if (rowLanes > max) max = rowLanes;
+    }
+    return max;
+  }, [commits]);
+
+  useEffect(() => {
+    // Invalidate any in-flight pagination when query, sort, repo, host, or mount lifecycle changes.
+    loadMoreGenRef.current += 1;
+    loadMoreAbortRef.current?.abort();
+    loadMoreAbortRef.current = null;
+    return () => {
+      loadMoreGenRef.current += 1;
+      loadMoreAbortRef.current?.abort();
+      loadMoreAbortRef.current = null;
+    };
+  }, [repoPath, hostId, sortOrder, query]);
 
   useEffect(() => {
     if (!repoPath) return;
@@ -115,13 +166,16 @@ export function CommitGraphStage({
     // Default view consumes snapshot.Commits directly — zero redundant history.listCommits waterfall
     // and live ref updates after Push / Commit / Pull / Git Flow / watcher.
     if (!trimmed && sortOrder === 'date') {
+      setListError(null);
+      setLoadMoreError(null);
       if (!snapshot) return;
       const snapCommits = snapshot.Commits ?? [];
       const snapHasMore = Boolean(snapshot.HasMore);
       const prev = commitsRef.current;
-      const repoChanged = prevRepoRef.current !== repoPath;
+      const repoChanged = prevRepoRef.current !== repoPath || prevHostRef.current !== hostId;
       const wasDefaultView = prevDefaultViewRef.current;
       prevRepoRef.current = repoPath;
+      prevHostRef.current = hostId;
       prevDefaultViewRef.current = true;
 
       const preserveTail =
@@ -154,9 +208,12 @@ export function CommitGraphStage({
     }
 
     prevRepoRef.current = repoPath;
+    prevHostRef.current = hostId;
     prevDefaultViewRef.current = false;
     const ctrl = new AbortController();
     setLoading(true);
+    setListError(null);
+    setLoadMoreError(null);
     const method = trimmed ? 'history.searchCommits' : 'history.listCommits';
     rpc<{ commits?: CommitItem[]; items?: CommitItem[]; hasMore?: boolean } | CommitItem[]>(
       method,
@@ -164,10 +221,12 @@ export function CommitGraphStage({
       ctrl.signal,
     )
       .then((res) => {
+        if (ctrl.signal.aborted) return;
         const items = Array.isArray(res) ? res : (res?.commits ?? res?.items ?? []);
         commitsRef.current = items;
         setCommits(items);
         setHasMore(Array.isArray(res) ? items.length >= 200 : Boolean(res?.hasMore));
+        setListError(null);
         const curSelected = getWorkbenchState().selectedCommit;
         if (curSelected) {
           const matched = items.find((c) => c.Hash === curSelected.Hash);
@@ -179,30 +238,48 @@ export function CommitGraphStage({
         }
       })
       .catch((err) => {
-        if (!isAbortError(err)) {
-          notify('error', 'Load commits failed', err instanceof Error ? err.message : String(err));
+        if (!ctrl.signal.aborted && !isAbortError(err)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setListError(msg);
+          notify('error', 'Load commits failed', msg);
         }
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!ctrl.signal.aborted) {
+          setLoading(false);
+        }
+      });
 
     return () => ctrl.abort();
-  }, [repoPath, sortOrder, query, snapshot, snapshotRevision]);
+  }, [repoPath, hostId, sortOrder, query, snapshot, snapshotRevision, listRetryTick]);
 
   useEffect(() => {
     if (!repoPath || !selectedCommit) {
       setCommitFiles([]);
+      setFilesError(null);
       return;
     }
     const ctrl = new AbortController();
     setFilesLoading(true);
+    setFilesError(null);
+    setCommitFiles([]);
     rpc<{ files?: FileChange[] } | FileChange[]>(
       'diff.getCommitFiles',
       { repoPath, commitHash: selectedCommit.Hash },
       ctrl.signal,
     )
       .then((res) => {
+        if (ctrl.signal.aborted || getWorkbenchState().mode !== 'graph') return;
         const list = Array.isArray(res) ? res : (res?.files ?? []);
         setCommitFiles(list);
+        setFilesError(null);
+        const curTarget = getWorkbenchState().selectedTarget;
+        if (
+          curTarget?.commitHash === selectedCommit.Hash &&
+          list.some((f) => f.Path === curTarget.filePath)
+        ) {
+          return;
+        }
         if (list.length > 0) {
           patchWorkbenchState({
             selectedTarget: { filePath: list[0].Path, commitHash: selectedCommit.Hash },
@@ -212,31 +289,65 @@ export function CommitGraphStage({
         }
       })
       .catch((err) => {
-        if (!isAbortError(err)) {
-          notify('error', 'Load commit files failed', err instanceof Error ? err.message : String(err));
+        if (!ctrl.signal.aborted && !isAbortError(err)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setFilesError(msg);
+          notify('error', 'Load commit files failed', msg);
         }
       })
-      .finally(() => setFilesLoading(false));
+      .finally(() => {
+        if (!ctrl.signal.aborted) {
+          setFilesLoading(false);
+        }
+      });
     return () => ctrl.abort();
-  }, [repoPath, selectedCommit?.Hash]);
+  }, [repoPath, selectedCommit?.Hash, filesRetryTick]);
 
   async function loadMore() {
     if (!repoPath || loading) return;
+    loadMoreAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    loadMoreAbortRef.current = ctrl;
+    const gen = ++loadMoreGenRef.current;
+
+    const trimmed = query.trim();
+    const method = trimmed ? 'history.searchCommits' : 'history.listCommits';
+    const params: Record<string, unknown> = {
+      repoPath,
+      sort: sortOrder,
+      limit: 200,
+      skip: commitsRef.current.length,
+    };
+    if (trimmed) {
+      params.query = trimmed;
+    }
+
     setLoading(true);
+    setLoadMoreError(null);
     try {
-      const res = await rpc<{ commits?: CommitItem[]; hasMore?: boolean } | CommitItem[]>(
-        'history.listCommits',
-        { repoPath, sort: sortOrder, limit: 200, skip: commits.length },
+      const res = await rpc<{ commits?: CommitItem[]; items?: CommitItem[]; hasMore?: boolean } | CommitItem[]>(
+        method,
+        params,
+        ctrl.signal,
       );
-      const next = Array.isArray(res) ? res : (res?.commits ?? []);
+      if (gen !== loadMoreGenRef.current || ctrl.signal.aborted) return;
+      const next = Array.isArray(res) ? res : (res?.commits ?? res?.items ?? []);
       const combined = [...commitsRef.current, ...next];
       commitsRef.current = combined;
       setCommits(combined);
       setHasMore(Array.isArray(res) ? next.length >= 200 : Boolean(res?.hasMore));
     } catch (err) {
-      notify('error', 'Load more failed', err instanceof Error ? err.message : String(err));
+      if (gen !== loadMoreGenRef.current || ctrl.signal.aborted || isAbortError(err)) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      setLoadMoreError(msg);
+      notify('error', 'Load more failed', msg);
     } finally {
-      setLoading(false);
+      if (gen === loadMoreGenRef.current) {
+        if (loadMoreAbortRef.current === ctrl) {
+          loadMoreAbortRef.current = null;
+        }
+        setLoading(false);
+      }
     }
   }
 
@@ -328,7 +439,21 @@ export function CommitGraphStage({
         </div>
 
         <div ref={listRef} style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
-          {commits.length === 0 && !loading ? (
+          {listError ? (
+            <div className="g-empty" role="alert">
+              <strong style={{ fontSize: 12.5 }}>Failed to load commits</strong>
+              <span style={{ color: 'var(--g-fg-3)' }}>{listError}</span>
+              <button
+                type="button"
+                className="g-btn-primary"
+                onClick={() => setListRetryTick((n) => n + 1)}
+              >
+                Retry
+              </button>
+            </div>
+          ) : commits.length === 0 && loading ? (
+            <div className="g-empty" role="status">Loading commits...</div>
+          ) : commits.length === 0 ? (
             <div className="g-empty">No commits found.</div>
           ) : (
             <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}>
@@ -347,10 +472,16 @@ export function CommitGraphStage({
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
+                        gap: 8,
                       }}
                     >
+                      {loadMoreError ? (
+                        <span role="alert" style={{ fontSize: 11, color: 'var(--g-danger)' }}>
+                          Load more failed: {loadMoreError}
+                        </span>
+                      ) : null}
                       <button type="button" className="g-toolbar-btn" onClick={loadMore} disabled={loading}>
-                        {loading ? 'Loading...' : 'Load More Commits'}
+                        {loading ? 'Loading...' : loadMoreError ? 'Retry' : 'Load More Commits'}
                       </button>
                     </div>
                   );
@@ -376,7 +507,7 @@ export function CommitGraphStage({
                     }}
                     onClick={(e) => handleCommitClick(c, e)}
                   >
-                    <CommitGraphCell graph={c.Graph} />
+                    <CommitGraphCell graph={c.Graph} maxLanes={maxLanes} />
                     <div style={{ display: 'flex', alignItems: 'center', gap: 5, flex: 1, minWidth: 0 }}>
                       {visibleRefs.slice(0, 3).map((ref) => (
                         <span key={ref} className="g-badge g-badge--pine">
@@ -441,6 +572,19 @@ export function CommitGraphStage({
                 <div style={{ flex: 1, overflowY: 'auto', padding: '0 4px 4px' }}>
                   {filesLoading ? (
                     <div style={{ padding: 8, color: 'var(--g-fg-3)' }}>Loading files...</div>
+                  ) : filesError ? (
+                    <div className="g-empty" role="alert" style={{ padding: 12 }}>
+                      <span style={{ fontSize: 11.5, color: 'var(--g-danger)' }}>
+                        Failed to load files: {filesError}
+                      </span>
+                      <button
+                        type="button"
+                        className="g-btn-secondary"
+                        onClick={() => setFilesRetryTick((n) => n + 1)}
+                      >
+                        Retry
+                      </button>
+                    </div>
                   ) : (
                     commitFiles.map((f) => {
                       const active = selectedTarget?.filePath === f.Path && selectedTarget?.commitHash === selectedCommit.Hash;

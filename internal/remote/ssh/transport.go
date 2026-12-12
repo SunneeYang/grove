@@ -425,7 +425,11 @@ func (b *Bootstrapper) openStdioSession(ctx context.Context, target, binPath, so
 	if err != nil {
 		return nil, err
 	}
-	pipe, err := b.runner().Start(ctx, b.sshBin(), args)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// The session outlives the dial. SessionPipe.Close owns process termination.
+	pipe, err := b.runner().Start(context.WithoutCancel(ctx), b.sshBin(), args)
 	if err != nil {
 		return nil, fmt.Errorf("start remote-serve stdio session: %w", err)
 	}

@@ -91,7 +91,7 @@ func Badge(p theme.Palette, label string, fg, bg s.Color, textStyle ...s.Attr) u
 			s.NoShrink(true),
 		).
 		Children(func() {
-			ui.Text(label).Style(
+			ui.Text(label).TooltipTruncated().Style(
 				s.Font(theme.FontMono),
 				s.FontSize(p.FontCaption),
 				s.FontWeight(s.Medium),

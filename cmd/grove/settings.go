@@ -148,9 +148,8 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 	m.watchRepos()
 	m.groups = slices.Clone(next.Groups.Order)
 	if old.UI.DiffMode != next.UI.DiffMode {
-		if m.stage.split != (next.UI.DiffMode == config.DiffSideBySide) {
-			m.toggleSplit()
-		}
+		m.diffModeManual = false
+		m.setSplit(m.defaultSplitForWidth())
 	}
 	historySortChanged := old != nil && old.UI.HistorySort != next.UI.HistorySort
 	if historySortChanged {
@@ -352,8 +351,8 @@ func (m *app) settingsFields(state *settingsState) []settingField {
 		}
 		mode := text("Default diff mode", &c.UI.DiffMode)
 		mode.section = "Diff display"
-		mode.value = defaultText(c.UI.DiffMode, config.DiffSideBySide)
-		mode.choices = []string{config.DiffUnified, config.DiffSideBySide}
+		mode.value = c.UI.DiffMode
+		mode.choices = []string{config.DiffAuto, config.DiffUnified, config.DiffSideBySide}
 		return []settingField{
 			editor,
 			app("External Git GUI", &c.External.GitGUI, apps.GitGUIs),
@@ -724,6 +723,8 @@ func settingsNavRows(selected, capacity int, s Styles) ([]string, []int) {
 
 func settingsChoiceLabel(v string) string {
 	switch v {
+	case config.DiffAuto:
+		return "Auto (by width)"
 	case config.DiffSideBySide:
 		return "Side by side"
 	case config.DiffUnified:
