@@ -220,3 +220,21 @@ func groveWatermark(p theme.Palette) ui.Element {
 		})
 	})
 }
+
+var icSliders = makeIcon(12, 12, "M1.5 3 H4.5 M6.5 3 H10.5 M4.5 1.8 V4.2 M1.5 6 H7.5 M9.5 6 H10.5 M7.5 4.8 V7.2 M1.5 9 H3.5 M5.5 9 H10.5 M3.5 7.8 V10.2")
+
+func hostOSScaledIcon(osName string, kind app.HostKind) scaledIcon {
+	switch strings.ToLower(strings.TrimSpace(osName)) {
+	case "windows":
+		return icHostWindows
+	case "linux":
+		return icHostLinux
+	case "darwin", "macos":
+		return icHostMac
+	default:
+		if kind == app.HostKindSSH {
+			return icHostLinux
+		}
+		return icHostMac
+	}
+}

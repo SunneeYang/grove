@@ -32,6 +32,23 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 		s.Height(func() s.Length { return s.Px(max(palette().ToolbarHeight, titleBar.Get().Height)) }),
 		s.Background(func() s.Color { return palette().BgToolbar }),
 	).Children(func() {
+		ui.Column().HitTest(func(float32, float32, ui.Rect) bool { return false }).
+			Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0)).Children(func() {
+			type remoteBarKey struct {
+				palette theme.Palette
+				remote  bool
+			}
+			ui.DynamicOn(func() remoteBarKey {
+				return remoteBarKey{palette: palette(), remote: read().IsRemoteSelected()}
+			}, func(key remoteBarKey) {
+				if !key.remote {
+					return
+				}
+				ui.Box().Label("Remote host context").Style(
+					s.Width(s.Fill), s.Height(2), s.Background(key.palette.HostRemote), s.NoShrink(true),
+				)
+			})
+		})
 		ui.Row().DragWindow().Style(
 			s.Width(s.Fill), s.Height(s.Fill),
 			s.Padding(func() s.Edges {
@@ -127,6 +144,8 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 					canCancel      bool
 					hasRepo        bool
 					remoteHost     string
+					remoteOS       string
+					remoteKind     app.HostKind
 					repoName       string
 					repoGroup      string
 					branch         string
@@ -157,6 +176,10 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 					if vm.SelectedRepo != nil {
 						if vm.IsRemoteSelected() {
 							key.remoteHost = vm.SelectedHostName()
+							key.remoteKind = vm.SelectedHostKind()
+							if sec := vm.SelectedHostSection(); sec != nil {
+								key.remoteOS = sec.Meta.OS
+							}
 						}
 						key.repoName = vm.SelectedRepo.Name
 						key.repoGroup = vm.SelectedRepo.Group
@@ -179,7 +202,7 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 					}
 					return key
 				}, func(key capsuleKey) {
-					toolbarStatusCapsule(key.palette, read, key.busy, key.canCancel, key.hasRepo, key.remoteHost, key.repoName, key.repoGroup,
+					toolbarStatusCapsule(key.palette, read, key.busy, key.canCancel, key.hasRepo, key.remoteHost, key.remoteOS, key.remoteKind, key.repoName, key.repoGroup,
 						key.branch, key.detached, key.headSHA, key.linkedWT, key.health, key.warnRepos,
 						key.narrow, key.showPaletteKey, key.paletteKey, key.healthTip, act, splits)
 				})
@@ -205,7 +228,7 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 					kind := vm.SelectedHostKind()
 					tip := shortcuts.TooltipWithShortcut(fmt.Sprintf("Open in %s…", cmp.Or(apps.Editor, "editor")), CmdOpenEditor)
 					if kind == app.HostKindPeer {
-						tip = "Copy remote path…"
+						tip = "Copy remote path"
 					} else if kind == app.HostKindSSH {
 						tip = "Open remote via SSH or copy path…"
 					}
@@ -237,34 +260,47 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 					}, key.padX)
 				})
 				type remotePillKey struct {
-					palette theme.Palette
-					clients int
+					palette        theme.Palette
+					show           bool
+					totalRemote    int
+					onlineRemote   int
+					anyWarning     bool
+					sharingRunning bool
+					activeClients  int
 				}
 				ui.DynamicOn(func() remotePillKey {
+					vm := read()
+					var totalRemote, onlineRemote int
+					anyWarning := vm.RemoteServer.LastError != ""
+					for _, h := range vm.Hosts {
+						hid := cmp.Or(h.Meta.ID, app.LocalHostID)
+						if hid == app.LocalHostID || h.Meta.Kind == app.HostKindLocal {
+							continue
+						}
+						totalRemote++
+						if h.Status == app.HostOnline || h.Status == "" {
+							onlineRemote++
+						} else {
+							anyWarning = true
+						}
+						if h.VersionBehind {
+							anyWarning = true
+						}
+					}
 					return remotePillKey{
-						palette: palette(),
-						clients: read().RemoteServer.ActiveClientCount,
+						palette:        palette(),
+						show:           len(vm.Hosts) > 1 || vm.RemoteServer.Running || vm.RemoteServer.ActiveClientCount > 0,
+						totalRemote:    totalRemote,
+						onlineRemote:   onlineRemote,
+						anyWarning:     anyWarning,
+						sharingRunning: vm.RemoteServer.Running,
+						activeClients:  vm.RemoteServer.ActiveClientCount,
 					}
 				}, func(key remotePillKey) {
-					if key.clients <= 0 {
+					if !key.show {
 						return
 					}
-					p := key.palette
-					label := fmt.Sprintf("Remote · %d", key.clients)
-					ui.ButtonBase().Label(label).Tooltip("Active remote connections — open Remote settings").
-						OnClick(func() { splits.openSettings(SettingsRemote, act) }).
-						Style(
-							s.Height(24), s.Padding(0, 8), s.Gap(5), s.Align(s.Center), s.Radius(999),
-							s.NoShrink(true), s.Background(p.HealthOK.Alpha(0.12)),
-							s.BorderWidth(1), s.BorderColor(p.HealthOK.Alpha(0.28)),
-							s.Cursor(s.CursorPointer), s.Hover(s.Background(p.HealthOK.Alpha(0.20))),
-						).Children(func() {
-						ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(p.HealthOK), s.NoShrink(true))
-						ui.Text(label).Style(
-							s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
-							s.FontFeatures("tnum"), s.TextColor(p.HealthOK), s.SingleLine(true),
-						)
-					})
+					toolbarRemoteQuickPopover(key.palette, key.totalRemote, key.onlineRemote, key.anyWarning, key.sharingRunning, key.activeClients, read, act, splits)
 				})
 				type settingsKey struct {
 					palette theme.Palette
@@ -500,16 +536,18 @@ func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, hostKind app.Hos
 			act.ShowCopied("remote path")
 		}
 	}
-	forkActionButton(p, "Open In", icExternal, p.TextPrimary, "", s.Transparent, s.Transparent, disabled, nil, padX, func(fg s.Color) {
-		icDown.at(max(9, p.FontCaption-2), fg)
-	}).Label("Open In").
-		Tooltip(tip).
-		PopoverMenuButton(func(menu *ui.Menu) {
-			switch hostKind {
-			case app.HostKindPeer:
-				menu.Item("Copy Remote Path").Disabled(remotePath == "").OnClick(copyRemote)
-				return
-			case app.HostKindSSH:
+	if hostKind == app.HostKindPeer {
+		forkActionButton(p, "Copy Path", icCopy, p.HostRemote, "", s.Transparent, s.Transparent, disabled || remotePath == "", copyRemote, padX).
+			Label("Copy Path").
+			Tooltip(tip)
+		return
+	}
+	if hostKind == app.HostKindSSH {
+		forkActionButton(p, "Remote SSH", icExternal, p.HostRemote, "", s.Transparent, s.Transparent, disabled, nil, padX, func(fg s.Color) {
+			icDown.at(max(9, p.FontCaption-2), fg)
+		}).Label("Remote SSH").
+			Tooltip(tip).
+			PopoverMenuButton(func(menu *ui.Menu) {
 				if isRemoteSSHEditorName(editor) {
 					menu.Item(editor).Subtitle("Remote SSH").OnClick(open(workspace.ToolEditor))
 				}
@@ -526,8 +564,14 @@ func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, hostKind app.Hos
 				menu.Item("Terminal (SSH)").Subtitle("ssh -t").OnClick(open(workspace.ToolTerminal))
 				menu.Separator()
 				menu.Item("Copy Remote Path").Disabled(remotePath == "").OnClick(copyRemote)
-				return
-			}
+			}, toolbarMenu(p))
+		return
+	}
+	forkActionButton(p, "Open In", icExternal, p.TextPrimary, "", s.Transparent, s.Transparent, disabled, nil, padX, func(fg s.Color) {
+		icDown.at(max(9, p.FontCaption-2), fg)
+	}).Label("Open In").
+		Tooltip(tip).
+		PopoverMenuButton(func(menu *ui.Menu) {
 			menu.Item(cmp.Or(editor, "Default editor")).Subtitle("Default editor").Disabled(editor == "").OnClick(open(workspace.ToolEditor))
 			seen := map[string]bool{strings.ToLower(editor): true}
 			for _, name := range apps.ExtraEditors {
@@ -547,6 +591,124 @@ func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, hostKind app.Hos
 			menu.Separator()
 			menu.Item("Configure Apps…").OnClick(configure)
 		}, toolbarMenu(p))
+}
+
+func toolbarRemoteQuickPopover(p theme.Palette, totalRemote, onlineRemote int, anyWarning, sharingRunning bool, activeClients int, read func() *ViewModel, act Actions, splits *SplitState) {
+	dotCol, fgCol, bgCol, borderCol, hoverBg := p.TextMuted, p.TextSecondary, p.BgControl, p.BorderHairline, p.BgHover
+	if anyWarning {
+		dotCol = p.HealthWarn
+		fgCol = p.HealthWarn
+		bgCol = p.HealthWarn.Alpha(0.12)
+		borderCol = p.HealthWarn.Alpha(0.28)
+		hoverBg = p.HealthWarn.Alpha(0.20)
+	} else if onlineRemote > 0 || sharingRunning || activeClients > 0 {
+		dotCol = p.HealthOK
+		if activeClients > 0 {
+			fgCol = p.HealthOK
+			bgCol = p.HealthOK.Alpha(0.12)
+			borderCol = p.HealthOK.Alpha(0.28)
+			hoverBg = p.HealthOK.Alpha(0.20)
+		}
+	}
+
+	var countText, tip string
+	switch {
+	case activeClients > 0:
+		countText = fmt.Sprintf("Remote · %d", activeClients)
+		tip = fmt.Sprintf("%d active remote connection(s) — manage remote hosts & sharing", activeClients)
+	case totalRemote > 0:
+		countText = fmt.Sprintf("%d/%d", onlineRemote, totalRemote)
+		tip = fmt.Sprintf("%d of %d remote hosts online — manage remote hosts & sharing", onlineRemote, totalRemote)
+	default:
+		countText = "Sharing"
+		tip = "Remote sharing active — manage remote hosts & sharing"
+	}
+
+	ui.ButtonBase().Label("Remote status").Tooltip(tip).
+		Style(
+			s.Height(24), s.Padding(0, 8), s.Gap(5), s.Align(s.Center), s.Radius(999),
+			s.NoShrink(true), s.Background(bgCol),
+			s.BorderWidth(1), s.BorderColor(borderCol),
+			s.Cursor(s.CursorPointer), s.Hover(s.Background(hoverBg)), s.Pressed(s.Background(p.BgPressed)),
+		).
+		PopoverMenuButton(func(menu *ui.Menu) {
+			vm := read()
+			hasRemote := false
+			for _, h := range vm.Hosts {
+				hid := cmp.Or(h.Meta.ID, app.LocalHostID)
+				if hid == app.LocalHostID || h.Meta.Kind == app.HostKindLocal {
+					continue
+				}
+				hasRemote = true
+				name := cmp.Or(h.Meta.Name, hid)
+				isOnline := h.Status == app.HostOnline || h.Status == ""
+				sub := hostStatusLabel(h)
+				if isOnline && !h.VersionBehind {
+					sub = fmt.Sprintf("Online · %s", formatRepoDirtyCount(h.RepoCount, h.DirtyCount))
+				}
+				item := menu.Item(name).Subtitle(sub)
+				if isOnline {
+					trailing := "Focus"
+					if vm.HostScope == hid {
+						trailing = "Focused"
+					}
+					item.Trailing(trailing).Disabled(act.SetHostScope == nil).OnClick(func() {
+						if act.SetHostScope != nil {
+							act.SetHostScope(hid)
+						}
+					})
+				} else {
+					item.Trailing("Reconnect").Disabled(act.ReconnectHost == nil).OnClick(func() {
+						if act.ReconnectHost != nil {
+							act.ReconnectHost(hid)
+						}
+					})
+				}
+			}
+			if hasRemote {
+				menu.Separator()
+			}
+
+			sharingSub := "This Computer · Sharing off"
+			toggleLabel := "Start Remote Sharing"
+			nextEnabled := true
+			if vm.RemoteServer.Running {
+				sharingSub = "This Computer · Sharing active"
+				if vm.RemoteServer.ActiveClientCount > 0 {
+					sharingSub = fmt.Sprintf("This Computer · %d connected", vm.RemoteServer.ActiveClientCount)
+				}
+				toggleLabel = "Stop Remote Sharing"
+				nextEnabled = false
+			}
+			menu.Item(toggleLabel).
+				Subtitle(sharingSub).
+				Disabled(vm.RemoteServer.Busy || act.ToggleRemoteServer == nil).
+				OnClick(func() {
+					if act.ToggleRemoteServer != nil {
+						act.ToggleRemoteServer(nextEnabled)
+					}
+				})
+
+			menu.Separator()
+			menu.Item("+ Add Computer…").Disabled(act.OpenAddComputer == nil).OnClick(func() {
+				if act.OpenAddComputer != nil {
+					act.OpenAddComputer(AddComputerPeer)
+				}
+			})
+			menu.Item("Remote Settings…").OnClick(func() {
+				if splits != nil {
+					splits.openSettings(SettingsRemote, act)
+				}
+			})
+		}, toolbarMenu(p)).
+		Children(func() {
+			icRemoteGlobe.at(max(11, p.FontCaption), fgCol)
+			ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(dotCol), s.NoShrink(true))
+			ui.Text(countText).Style(
+				s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
+				s.FontFeatures("tnum"), s.TextColor(fgCol), s.SingleLine(true),
+			)
+		})
 }
 
 func toolbarMenu(p theme.Palette) ui.PopoverMenuButtonOptions {
@@ -688,12 +850,16 @@ func hasToolbarHealthAlert(vm ViewModel) bool {
 	return vm.WarnRepos > 0
 }
 
-func toolbarStatusCapsule(p theme.Palette, read func() *ViewModel, busy, canCancel, hasRepo bool, remoteHost, repoName, repoGroup, branch string, detached bool, headSHA string, linkedWT bool, health model.HealthStatus, warnRepos int, narrow, showPaletteKey bool, paletteKey, healthTip string, act Actions, splits *SplitState) {
+func toolbarStatusCapsule(p theme.Palette, read func() *ViewModel, busy, canCancel, hasRepo bool, remoteHost, remoteOS string, remoteKind app.HostKind, repoName, repoGroup, branch string, detached bool, headSHA string, linkedWT bool, health model.HealthStatus, warnRepos int, narrow, showPaletteKey bool, paletteKey, healthTip string, act Actions, splits *SplitState) {
+	baseBorder := p.BorderHairline
+	if remoteHost != "" {
+		baseBorder = p.HostRemote.Alpha(0.35)
+	}
 	if busy {
 		ui.Row().Tooltip(func() string { return toolbarBusyText(*read()) }).Style(
 			s.Width(s.Fill), s.MaxWidth(440), s.MinWidth(140), s.Height(p.ToolbarCapsuleHeight),
 			s.Padding(0, 10), s.Gap(6), s.Align(s.Center), s.Justify(s.Start),
-			s.Radius(8), s.Background(p.BgInput), s.BorderWidth(1), s.BorderColor(p.BorderHairline),
+			s.Radius(8), s.Background(p.BgInput), s.BorderWidth(1), s.BorderColor(baseBorder),
 			s.Overflow(s.Clip),
 		).Children(func() {
 			spinSz := max(12, p.ToolbarIconSize-3)
@@ -722,6 +888,9 @@ func toolbarStatusCapsule(p theme.Palette, read func() *ViewModel, busy, canCanc
 		if repoGroup != "" {
 			tip = repoGroup + " / " + tip
 		}
+		if remoteHost != "" {
+			tip = remoteHost + " · " + tip
+		}
 	}
 	capsuleTip := cmp.Or(tip, "Command Palette")
 	if paletteKey != "" {
@@ -735,15 +904,19 @@ func toolbarStatusCapsule(p theme.Palette, read func() *ViewModel, busy, canCanc
 	if hasAlert {
 		padRight = 4
 	}
+	hoverBorder := p.BorderStrong
+	if remoteHost != "" {
+		hoverBorder = p.HostRemote.Alpha(0.55)
+	}
 
 	ui.Row().Style(
 		s.Width(s.Fill), s.MaxWidth(440), s.MinWidth(140), s.Height(p.ToolbarCapsuleHeight),
 		s.Align(s.Center), s.Radius(8), s.Background(p.BgInput), s.BorderWidth(1),
 		s.BorderColor(func() s.Color {
 			if hovered.Get() {
-				return p.BorderStrong
+				return hoverBorder
 			}
-			return p.BorderHairline
+			return baseBorder
 		}),
 		s.Overflow(s.Clip), capsuleColorTransitionAttr,
 	).Children(func() {
@@ -764,7 +937,7 @@ func toolbarStatusCapsule(p theme.Palette, read func() *ViewModel, busy, canCanc
 		}).Style(
 			s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Padding(0, padRight, 0, 10), s.Gap(6),
 			s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
-			s.Hover(s.Background(p.BgControl), s.BorderColor(p.BorderStrong)),
+			s.Hover(s.Background(p.BgControl), s.BorderColor(hoverBorder)),
 			s.Pressed(s.Background(p.BgPressed)),
 			capsuleColorTransitionAttr,
 		).Children(func() {
@@ -782,9 +955,24 @@ func toolbarStatusCapsule(p theme.Palette, read func() *ViewModel, busy, canCanc
 				shownBranch, fg = shortDetached(headSHA), p.Modified
 			}
 
-			scaledBranchIcon(max(13, p.ToolbarIconSize-2), p.Accent)
+			branchIconCol := p.Accent
 			if remoteHost != "" {
-				Badge(p, remoteHost, p.Accent, p.AccentSubtle)
+				branchIconCol = p.HostRemote
+			}
+			scaledBranchIcon(max(13, p.ToolbarIconSize-2), branchIconCol)
+			if remoteHost != "" {
+				ui.Row().Style(
+					s.Align(s.Center), s.Justify(s.Center), s.Gap(4),
+					s.Padding(1, 5), s.Radius(theme.RadiusSm),
+					s.Background(p.HostRemoteSubtle), s.NoShrink(true),
+				).Children(func() {
+					hostOSScaledIcon(remoteOS, remoteKind).at(max(10, p.FontCaption), p.HostRemote)
+					ui.Text(remoteHost).Style(
+						s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
+						s.FontFeatures("tnum"), s.TextColor(p.HostRemote), s.SingleLine(true),
+						s.MaxWidth(110), s.Ellipsis("…"),
+					)
+				})
 			}
 			if !narrow {
 				ui.Text(repoName+" /").Style(

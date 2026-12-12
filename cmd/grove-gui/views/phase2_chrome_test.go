@@ -6,7 +6,9 @@ import (
 	"testing"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/core/model"
+	"grove/internal/core/workspace"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -242,5 +244,265 @@ func TestPhase2StageAllUnstageAllAndSettingsToggle(t *testing.T) {
 	}
 	if wsToggles != 1 {
 		t.Fatalf("Ignore Whitespace toggles = %d, want 1", wsToggles)
+	}
+}
+
+func TestPhase3RemoteContextGuardrailToolbarAndNavigator(t *testing.T) {
+	localRepo := model.RepoSummary{Name: "grove", Path: "/work/grove", Group: "core", Branch: "main"}
+	peerRepo := model.RepoSummary{Name: "grove", Path: `C:\work\grove`, Group: "other", Branch: "win-feat"}
+	sshRepo := model.RepoSummary{Name: "grove", Path: "/srv/grove", Group: "other", Branch: "linux-rel"}
+
+	hosts := []HostSection{
+		{
+			Meta:      app.HostMeta{ID: app.LocalHostID, Name: "This Mac", Kind: app.HostKindLocal, OS: "darwin"},
+			Status:    app.HostOnline,
+			Groups:    []GroupSection{{Name: "core", Repos: []model.RepoSummary{localRepo}}},
+			RepoCount: 1,
+		},
+		{
+			Meta:      app.HostMeta{ID: "win-ws", Name: "Windows Box", Kind: app.HostKindPeer, OS: "windows"},
+			Status:    app.HostOnline,
+			Groups:    []GroupSection{{Name: "other", Repos: []model.RepoSummary{peerRepo}}},
+			RepoCount: 1,
+		},
+		{
+			Meta:      app.HostMeta{ID: "linux-01", Name: "Build 01", Kind: app.HostKindSSH, OS: "linux"},
+			Status:    app.HostOnline,
+			Groups:    []GroupSection{{Name: "other", Repos: []model.RepoSummary{sshRepo}}},
+			RepoCount: 1,
+		},
+	}
+
+	for _, dark := range []bool{false, true} {
+		mode := "light"
+		if dark {
+			mode = "dark"
+		}
+		t.Run(mode, func(t *testing.T) {
+			p := theme.ForAppearance(dark)
+			vm := sampleViewModel()
+			vm.DarkMode = dark
+			vm.Hosts = hosts
+			vm.SelectedHostID = app.LocalHostID
+			vm.SelectedRepoPath = localRepo.Path
+			vm.SelectedWorktreePath = localRepo.Path
+			vm.SelectedRepo = &localRepo
+			vm.SelectedWorktree = &model.WorktreeInfo{Path: localRepo.Path, Branch: localRepo.Branch, IsMain: true}
+			vm.LFSStatus = model.LFSStatus{Enabled: true, PointerCount: 2}
+
+			snapshot := ui.NewSignal(&vm)
+			splits := NewSplitState()
+			var copiedPath string
+			var openedTool workspace.ExternalTool
+			act := Actions{
+				CopyRemotePath: func(path string) { copiedPath = path },
+				OpenExternal:   func(tool workspace.ExternalTool) { openedTool = tool },
+			}
+			tester := ui.NewTester(func() { LiveRoot(snapshot, act, splits) }, 1440, 840)
+
+			// Local selection: no remote guardrail bar, Open In dropdown, no remote host badge in Col 2.
+			if _, ok := tester.AccessNamed("Remote host context"); ok {
+				t.Fatalf("[%s] local selection must not render 2px remote guardrail bar", mode)
+			}
+			if _, ok := tester.AccessNamed("Open In"); !ok {
+				t.Fatalf("[%s] local selection missing Open In dropdown", mode)
+			}
+			if _, ok := tester.AccessNamed("Remote host Windows Box"); ok {
+				t.Fatalf("[%s] local selection must not show remote host badge in Col 2", mode)
+			}
+
+			// Switch to Peer remote host: 2px Uplink Blue guardrail, blue capsule/Col 2 badge, direct 1-click Copy Path.
+			peerVM := vm
+			peerVM.SelectedHostID = "win-ws"
+			peerVM.SelectedRepoPath = peerRepo.Path
+			peerVM.SelectedWorktreePath = peerRepo.Path
+			peerVM.SelectedRepo = &peerRepo
+			peerVM.SelectedWorktree = &model.WorktreeInfo{Path: peerRepo.Path, Branch: peerRepo.Branch, IsMain: true}
+			peerVM.SidebarRevision++
+			snapshot.Set(&peerVM)
+			tester.Frame()
+
+			bar, ok := tester.AccessNamed("Remote host context")
+			if !ok || bar.Bounds.Y != 0 || bar.Bounds.H != 2 || bar.Bounds.W < 1439 {
+				t.Fatalf("[%s] remote guardrail bar = %+v (ok=%v), want 2px full-width at Y=0", mode, bar, ok)
+			}
+			if !hasPixelColor(tester, bar.Bounds, p.HostRemote) {
+				t.Fatalf("[%s] remote guardrail bar did not render in HostRemote %v", mode, p.HostRemote)
+			}
+
+			// Peer host renders direct 1-click Copy Path button (no Open In / Remote SSH dropdown).
+			if _, ok := tester.AccessNamed("Open In"); ok {
+				t.Fatalf("[%s] peer host should not render Open In button", mode)
+			}
+			if _, ok := tester.AccessNamed("Remote SSH"); ok {
+				t.Fatalf("[%s] peer host should not render Remote SSH button", mode)
+			}
+			v6Click(t, tester, "Copy Path")
+			if copiedPath != peerRepo.Path {
+				t.Fatalf("[%s] direct Copy Path got %q, want %q", mode, copiedPath, peerRepo.Path)
+			}
+
+			// Col 2 Repo Navigator shows remote host indicator even when Col 1 is collapsed and Col 2 is narrow (200px) with LFS.
+			splits.Col1Visible.Set(false)
+			splits.RepoNavWidth.Set(200)
+			tester.Frame()
+
+			col2Host, ok := tester.AccessNamed("Remote host Windows Box")
+			if !ok || col2Host.Bounds.W == 0 {
+				t.Fatalf("[%s] Col 2 missing Remote host Windows Box indicator when Col 1 collapsed", mode)
+			}
+			if !hasPixelColor(tester, col2Host.Bounds, p.HostRemote) {
+				t.Fatalf("[%s] Col 2 remote host indicator did not render in HostRemote %v", mode, p.HostRemote)
+			}
+			lfsBtn, ok := tester.AccessNamed("LFS")
+			if !ok || lfsBtn.Bounds.X+lfsBtn.Bounds.W > 200.5 {
+				t.Fatalf("[%s] LFS pill clipped at 200px Col 2 width: %+v", mode, lfsBtn.Bounds)
+			}
+			flowBtn, ok := tester.AccessNamed("Flow ▾")
+			if !ok || flowBtn.Bounds.X+flowBtn.Bounds.W > 200.5 || flowBtn.Bounds.X < lfsBtn.Bounds.X+lfsBtn.Bounds.W-0.5 {
+				t.Fatalf("[%s] Flow pill clipped or overlapped at 200px Col 2 width: flow=%+v lfs=%+v", mode, flowBtn.Bounds, lfsBtn.Bounds)
+			}
+
+			// Switch to SSH remote host: Remote SSH dropdown with Terminal (SSH) & Copy Remote Path.
+			sshVM := peerVM
+			sshVM.SelectedHostID = "linux-01"
+			sshVM.SelectedRepoPath = sshRepo.Path
+			sshVM.SelectedWorktreePath = sshRepo.Path
+			sshVM.SelectedRepo = &sshRepo
+			sshVM.SelectedWorktree = &model.WorktreeInfo{Path: sshRepo.Path, Branch: sshRepo.Branch, IsMain: true}
+			sshVM.SidebarRevision++
+			snapshot.Set(&sshVM)
+			tester.Frame()
+
+			if _, ok := tester.AccessNamed("Copy Path"); ok {
+				t.Fatalf("[%s] SSH host should render Remote SSH dropdown, not direct Copy Path", mode)
+			}
+			v6Click(t, tester, "Remote SSH")
+			if !tester.HasExactText("Terminal (SSH)") || !tester.HasExactText("Copy Remote Path") {
+				t.Fatalf("[%s] Remote SSH menu missing expected items: %v", mode, tester.Texts())
+			}
+			v6Click(t, tester, "Terminal (SSH)")
+			if openedTool != workspace.ToolTerminal {
+				t.Fatalf("[%s] Remote SSH Terminal action got %q, want %q", mode, openedTool, workspace.ToolTerminal)
+			}
+
+			if untracked := tester.Untracked(); len(untracked) > 0 {
+				t.Fatalf("[%s] untracked signal reads: %v", mode, untracked)
+			}
+		})
+	}
+}
+
+func TestPhase3RemoteQuickPopover(t *testing.T) {
+	// Single-host with sharing off must NOT mount Remote status pill.
+	singleVM := sampleViewModel()
+	singleVM.Hosts = []HostSection{{
+		Meta:   app.HostMeta{ID: app.LocalHostID, Name: "This Mac", Kind: app.HostKindLocal, OS: "darwin"},
+		Status: app.HostOnline,
+		Groups: singleVM.Groups,
+	}}
+	singleVM.RemoteServer.Running = false
+	singleVM.RemoteServer.ActiveClientCount = 0
+	singleTester := ui.NewTester(func() { Root(singleVM, Actions{}) }, 1360, 860)
+	if _, ok := singleTester.AccessNamed("Remote status"); ok {
+		t.Fatal("single-host with sharing off should not render Remote status pill")
+	}
+
+	// Multi-host with 0 inbound clients and sharing off MUST render Remote status pill with online/total count.
+	vm := sampleViewModel()
+	vm.Hosts = []HostSection{
+		{
+			Meta:      app.HostMeta{ID: app.LocalHostID, Name: "This Mac", Kind: app.HostKindLocal, OS: "darwin"},
+			Status:    app.HostOnline,
+			RepoCount: 2,
+		},
+		{
+			Meta:      app.HostMeta{ID: "win-ws", Name: "Windows Box", Kind: app.HostKindPeer, OS: "windows"},
+			Status:    app.HostOnline,
+			RepoCount: 3,
+		},
+		{
+			Meta:   app.HostMeta{ID: "linux-01", Name: "Build 01", Kind: app.HostKindSSH, OS: "linux"},
+			Status: app.HostOffline,
+		},
+	}
+	vm.RemoteServer.Running = false
+	vm.RemoteServer.ActiveClientCount = 0
+
+	snapshot := ui.NewSignal(&vm)
+	var focusedHost, reconnectedHost string
+	var toggledSharing []bool
+	var addOpened bool
+	var openedTab SettingsTab
+	act := Actions{
+		SetHostScope:       func(id string) { focusedHost = id },
+		ReconnectHost:      func(id string) { reconnectedHost = id },
+		ToggleRemoteServer: func(on bool) { toggledSharing = append(toggledSharing, on) },
+		OpenAddComputer:    func(AddComputerMode) { addOpened = true },
+		OpenSettings:       func(tab SettingsTab) { openedTab = tab },
+	}
+	tester := ui.NewTester(func() { LiveRoot(snapshot, act, NewSplitState()) }, 1440, 840)
+
+	pill, ok := tester.AccessNamed("Remote status")
+	if !ok {
+		t.Fatal("multi-host should render Remote status quick popover pill")
+	}
+	if !tester.HasExactText("1/2") {
+		t.Fatalf("expected 1/2 online remote count, texts=%v", tester.Texts())
+	}
+	p := theme.ForAppearance(vm.DarkMode)
+	if !hasPixelColor(tester, pill.Bounds, p.HealthWarn) {
+		t.Fatalf("offline host should render amber warning dot %v on Remote status pill", p.HealthWarn)
+	}
+
+	// Clicking online host focuses it.
+	v6Click(t, tester, "Remote status")
+	v6Click(t, tester, "Windows Box")
+	if focusedHost != "win-ws" {
+		t.Fatalf("focusedHost = %q, want win-ws", focusedHost)
+	}
+
+	// Clicking offline host reconnects it.
+	v6Click(t, tester, "Remote status")
+	v6Click(t, tester, "Build 01")
+	if reconnectedHost != "linux-01" {
+		t.Fatalf("reconnectedHost = %q, want linux-01", reconnectedHost)
+	}
+
+	// Start Remote Sharing toggle fires ToggleRemoteServer(true).
+	v6Click(t, tester, "Remote status")
+	v6Click(t, tester, "Start Remote Sharing")
+	if len(toggledSharing) != 1 || !toggledSharing[0] {
+		t.Fatalf("toggledSharing = %v, want [true]", toggledSharing)
+	}
+
+	// When sharing is running and all hosts online, Stop Remote Sharing fires ToggleRemoteServer(false) and dot turns green.
+	onlineVM := vm
+	onlineVM.Hosts = slices.Clone(vm.Hosts)
+	onlineVM.Hosts[2].Status = app.HostOnline
+	onlineVM.RemoteServer.Running = true
+	snapshot.Set(&onlineVM)
+	tester.Frame()
+
+	pill, _ = tester.AccessNamed("Remote status")
+	if !hasPixelColor(tester, pill.Bounds, p.HealthOK) {
+		t.Fatalf("all online remote hosts should render green status dot %v", p.HealthOK)
+	}
+	v6Click(t, tester, "Remote status")
+	v6Click(t, tester, "Stop Remote Sharing")
+	if len(toggledSharing) != 2 || toggledSharing[1] {
+		t.Fatalf("toggledSharing = %v, want [true false]", toggledSharing)
+	}
+
+	// + Add Computer… and Remote Settings… shortcuts work from the popover.
+	v6Click(t, tester, "Remote status")
+	v6Click(t, tester, "+ Add Computer…")
+	if !addOpened {
+		t.Fatal("+ Add Computer… did not invoke OpenAddComputer")
+	}
+	v6Click(t, tester, "Remote status")
+	v6Click(t, tester, "Remote Settings…")
+	if openedTab != SettingsRemote {
+		t.Fatalf("openedTab = %v, want SettingsRemote", openedTab)
 	}
 }

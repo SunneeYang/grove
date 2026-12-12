@@ -851,10 +851,16 @@ func TestMinimumWindowKeepsDiffAndToolbarActionsVisible(t *testing.T) {
 	if r, ok := tester.Find("target.go"); !ok || r.W == 0 || r.X+r.W > 960 {
 		t.Errorf("diff filename is outside the minimum window: %+v", r)
 	}
-	for _, label := range []string{"Stage Hunk", "Tree", "Refresh all repositories"} {
+	for _, label := range []string{"Stage Hunk", "Tree"} {
 		if err := tester.Click(label); err != nil {
 			t.Errorf("click %q at minimum size: %v", label, err)
 		}
+	}
+	if err := tester.Click("Sync"); err != nil {
+		t.Errorf("click Sync at minimum size: %v", err)
+	}
+	if err := tester.Click("Refresh All Repositories"); err != nil {
+		t.Errorf("click Refresh All Repositories at minimum size: %v", err)
 	}
 	if !staged || !toggled || !refreshed {
 		t.Errorf("minimum-size actions fired: stage=%v tree=%v refresh=%v", staged, toggled, refreshed)
@@ -911,9 +917,11 @@ func TestSettingsToolbarFitsWithMacTrafficLights(t *testing.T) {
 					t.Errorf("%q is clipped or too narrow at 960×600: %+v (toolbarH=%.1f)", want.label, r, p.ToolbarHeight)
 				}
 			}
-			refresh, ok := tester.AccessNamed("Refresh all repositories")
-			if !ok || refresh.Bounds.Y < p.ToolbarHeight || refresh.Bounds.Y+refresh.Bounds.H > p.ToolbarHeight+p.SubHeaderHeight+.01 || refresh.Bounds.W < 24 {
-				t.Errorf("workspace refresh outside Col 1 header: %+v", refresh.Bounds)
+			for _, col1Label := range []string{"Sync", "View options"} {
+				btn, ok := tester.AccessNamed(col1Label)
+				if !ok || btn.Bounds.Y < p.ToolbarHeight || btn.Bounds.Y+btn.Bounds.H > p.ToolbarHeight+p.SubHeaderHeight+.01 || btn.Bounds.W < 24 {
+					t.Errorf("workspace %q outside Col 1 header: %+v", col1Label, btn.Bounds)
+				}
 			}
 			health, hasHealth := tester.AccessNamed("Health")
 			if tester.HasExactText("Aa ▾") || hasHealth && health.Bounds.Y < p.ToolbarHeight {
@@ -1002,7 +1010,7 @@ func TestSplitTitlebarLayout(t *testing.T) {
 						subTop, subBot := p.ToolbarHeight, p.ToolbarHeight+p.SubHeaderHeight
 						left := float32(0)
 						if visible[0] {
-							checkRow(subTop, subBot, 0, edges[0], "Fetch All", "Pull FF", "Refresh all repositories")
+							checkRow(subTop, subBot, 0, edges[0], "Sync", "View options")
 							left, edges = edges[0], edges[1:]
 						}
 						if visible[1] {
@@ -1646,7 +1654,7 @@ func TestResizableWorkspaceKeepsDividersMounted(t *testing.T) {
 	if len(ds) != 4 || ds[2].Now > ds[2].Max || ds[3].Now != min(295, ds[3].Max) {
 		t.Fatalf("history panes did not clamp at minimum window size: %+v", ds)
 	}
-	for _, label := range []string{"GRAPH", "HASH", "Branches", "Refresh all repositories", "Filter commit history"} {
+	for _, label := range []string{"GRAPH", "HASH", "Branches", "Sync", "View options", "Filter commit history"} {
 		r, ok := tester.Find(label)
 		if !ok || r.X < 0 || r.X+r.W > 960 {
 			t.Errorf("%s overflows the minimum window: %+v", label, r)
