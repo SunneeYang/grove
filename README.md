@@ -40,12 +40,12 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/workspace-light.png" />
-  <img src="docs/images/workspace-dark.png" alt="Grove three-column workspace in Dark and Light mode" width="1440" />
+  <img src="docs/images/workspace-dark.png" alt="Grove multi-host three-column workspace in Dark and Light mode" width="1440" />
 </picture>
 
 <p align="center">
-  <sub>Three-column Quiet Precision workspace (Workspace Fleet × Repo Navigator × Main Stage) · Collapsible branch folders · 8-color commit graph · Fork-style 7-icon diff bar<br />
-  <a href="docs/images/workspace-dark.png">Dark — All Commits &amp; Split Diff</a> · <a href="docs/images/workspace-light.png">Light — Local Changes &amp; Composer</a></sub>
+  <sub>Three-column Quiet Precision workspace (Multi-Host Fleet × Repo Navigator × Main Stage) · Uplink Blue remote context guardrails · Compressed <code>All Hosts ▾</code> switcher · 8-color commit graph<br />
+  <a href="docs/images/workspace-dark.png">Dark — Multi-Host Workspace, Commit Graph &amp; Split Diff</a> · <a href="docs/images/workspace-light.png">Light — Local Changes, Commit Composer &amp; 7-Icon Diff Toolbar</a></sub>
 </p>
 
 <br />
@@ -68,17 +68,17 @@ Every surface shares the same `internal/app` workflows, `internal/remote/runtime
   <tr>
     <td width="50%" valign="top">
       <strong>Native Desktop GUI</strong> <sub>macOS Metal · Windows Preview</sub><br />
-      <p>Pure-Go <a href="https://github.com/egoist/mygo">MyGo</a> native GPU interface with zero WebView, macOS sidebar vibrancy, multi-host sidebar with host scope, pinning, activity sort &amp; hidden drawer, <code>⌘K</code> palette, drag-to-branch Merge/Rebase, and bundled Git/LFS/GCM.</p>
+      <p>Pure-Go <a href="https://github.com/egoist/mygo">MyGo</a> native GPU interface with zero WebView, macOS sidebar vibrancy, single-line searchable <code>All Hosts ▾</code> scope switcher, Uplink Blue remote guardrails, 3-group 6-tab Settings with in-pane host detail, <code>⌘K</code> palette, drag-to-branch Merge/Rebase, and bundled Git/LFS/GCM.</p>
     </td>
     <td width="50%" valign="top">
       <strong>VS Code Family Extension</strong> <sub>VS Code · Cursor · Windsurf · Antigravity</sub><br />
-      <p>Seamless three-column workbench: a native Primary Sidebar (<code>Workspaces &amp; Worktrees</code> across local and remote hosts with host scope, pinning, activity sort &amp; hidden drawer) paired with a React 19 Workbench tab for <code>Repo Navigator + Flow ▾</code> and <code>Main Stage</code>, powered by <code>grove serve --stdio</code>.</p>
+      <p>Seamless three-column workbench: a native Primary Sidebar (<code>Workspaces &amp; Worktrees</code> across local and remote hosts with host scope, pinning, activity sort &amp; hidden drawer) paired with a React 19 Workbench tab featuring Uplink Blue remote guardrails, unified 2-tab Control Settings (<code>Hosts &amp; Sharing</code> | <code>Git &amp; Auth</code>), <code>Repo Navigator + Flow ▾</code>, and <code>Main Stage</code>, powered by <code>grove serve --stdio</code>.</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <strong>Terminal Cockpit TUI</strong> <sub>Bubble Tea · Full Mouse</sub><br />
-      <p>3-tier responsive cockpit (<code>Wide ≥132</code> / <code>Medium 96–131</code> / <code>Narrow &lt;96</code>) with multi-host support, host scope, pinning, activity sort &amp; hidden drawer, <code>Ctrl+K</code> palette, slash branch folders, in-TUI Remote/Auth Settings &amp; AskPass, minimap drag scrubbing, and half-block image &amp; table diffs.</p>
+      <p>3-tier responsive cockpit (<code>Wide ≥132</code> / <code>Medium 96–131</code> / <code>Narrow &lt;96</code>) with multi-host support, scrollable <code>@</code> Host Switcher Picker &amp; <code>[@All · Nh]</code> scope badge, Uplink Blue remote cues, 6-tab Settings aligned with GUI, <code>Ctrl+K</code> palette, slash branch folders, AskPass, minimap drag scrubbing, and half-block image &amp; table diffs.</p>
     </td>
     <td width="50%" valign="top">
       <strong>Scriptable CLI &amp; Remote Agent</strong> <sub>Automation · Linux SSH</sub><br />
@@ -95,15 +95,15 @@ Every surface shares the same `internal/app` workflows, `internal/remote/runtime
   <tr>
     <td width="50%">
       <a href="docs/images/vscode-dark.png">
-        <img src="docs/images/vscode-dark.png" alt="Grove for VS Code Dark mode — Commit Graph and Semantic AST Diff" />
+        <img src="docs/images/vscode-dark.png" alt="VS Code Workbench Dark — Commit Graph and Semantic AST Diff" />
       </a>
-      <p align="center"><strong>VS Code Extension — Commit Graph &amp; Semantic AST</strong><br /><sub>Native fleet sidebar, Git Flow, 8-lane SVG graph, moved-block card &amp; minimap.</sub></p>
+      <p align="center"><strong>VS Code Workbench — Commit Graph &amp; Semantic AST</strong><br /><sub>Native fleet sidebar, Git Flow, 8-lane SVG graph, moved-block card &amp; minimap.</sub></p>
     </td>
     <td width="50%">
       <a href="docs/images/vscode-light.png">
-        <img src="docs/images/vscode-light.png" alt="Grove for VS Code Light mode — Local Changes and Mova 4-row Table Diff" />
+        <img src="docs/images/vscode-light.png" alt="VS Code Workbench Light — Remote Peer with Uplink Blue guardrail and Mova 4-row Table Diff" />
       </a>
-      <p align="center"><strong>VS Code Extension — Local Changes &amp; Table Diff</strong><br /><sub>100% VS Code Light+ token bridge, Unstaged/Staged composer &amp; Mova 4-row <code>.xlsx</code> lens.</sub></p>
+      <p align="center"><strong>VS Code Workbench — Remote Peer &amp; Mova Table Diff</strong><br /><sub>Remote Peer with Uplink Blue guardrail, 100% VS Code Light+ token bridge &amp; Mova 4-row <code>.xlsx</code> lens.</sub></p>
     </td>
   </tr>
   <tr>
@@ -115,9 +115,9 @@ Every surface shares the same `internal/app` workflows, `internal/remote/runtime
     </td>
     <td width="50%">
       <a href="docs/images/workspace-light.png">
-        <img src="docs/images/workspace-light.png" alt="Light mode Local Changes with Fork-style 7-icon diff toolbar" />
+        <img src="docs/images/workspace-light.png" alt="Light — Local Changes, Commit Composer and 7-icon Diff Toolbar" />
       </a>
-      <p align="center"><strong>Local Changes &amp; Diff Workbench</strong><br /><sub>Full-height Unstaged/Staged split, folder/hunk actions, gap expanders, and Commit composer.</sub></p>
+      <p align="center"><strong>Local Changes, Composer &amp; 7-Icon Diff Toolbar</strong><br /><sub>Full-height Unstaged/Staged split, Commit Composer, gap expanders &amp; 7-icon diff bar.</sub></p>
     </td>
   </tr>
   <tr>
@@ -125,25 +125,25 @@ Every surface shares the same `internal/app` workflows, `internal/remote/runtime
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png" />
         <source media="(prefers-color-scheme: light)" srcset="docs/images/settings-light.png" />
-        <img src="docs/images/settings-dark.png" alt="Settings Appearance & Git Auth in Dark and Light mode" />
+        <img src="docs/images/settings-dark.png" alt="3-group 6-tab Settings — Hosts and Roots (Dark) and Appearance (Light)" />
       </picture>
-      <p align="center"><strong>Settings, Git Toolchain &amp; Auth</strong><br /><sub>Visual theme cards, live diff preview, Bundled/System/Custom Git, OS Keychain &amp; SSH keys (<a href="docs/images/settings-dark.png">Dark</a> · <a href="docs/images/settings-light.png">Light</a>).</sub></p>
+      <p align="center"><strong>3-Group 6-Tab Settings &amp; In-Pane Host Detail</strong><br /><sub><code>Hosts &amp; Roots</code> (<a href="docs/images/settings-dark.png">Dark</a>) &amp; <code>Appearance</code> (<a href="docs/images/settings-light.png">Light</a>) with progressive disclosure, flush rows &amp; live diff preview.</sub></p>
     </td>
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/tui-dark.png" />
         <source media="(prefers-color-scheme: light)" srcset="docs/images/tui-light.png" />
-        <img src="docs/images/tui-dark.png" alt="Grove TUI 3-column cockpit in Dark and Light mode" />
+        <img src="docs/images/tui-dark.png" alt="Terminal Cockpit TUI with Host Switcher Picker scope badge [@All · 3h] and Uplink Blue remote cues" />
       </picture>
-      <p align="center"><strong>Terminal Cockpit TUI</strong><br /><sub>Quiet Precision terminal workbench with branch folders, mouse minimap scrubbing, and rich diffs (<a href="docs/images/tui-dark.png">Dark</a> · <a href="docs/images/tui-light.png">Light</a>).</sub></p>
+      <p align="center"><strong>Terminal Cockpit TUI — Multi-Host &amp; Rich Diffs</strong><br /><sub>Host Switcher Picker scope badge (<code>[@All · 3h]</code>), Uplink Blue remote cues &amp; mouse minimap (<a href="docs/images/tui-dark.png">Dark</a> · <a href="docs/images/tui-light.png">Light</a>).</sub></p>
     </td>
   </tr>
   <tr>
     <td width="50%">
       <a href="docs/images/tools-dark.png">
-        <img src="docs/images/tools-dark.png" alt="Auto-detected external apps and diff preferences" />
+        <img src="docs/images/tools-dark.png" alt="Workflow and Diff Settings tab — Sync defaults, Diff display and auto-detected Open In apps" />
       </a>
-      <p align="center"><strong>Configurable Open In &amp; Diff Limits</strong><br /><sub>Auto-detected editors, terminals, and Git GUIs on macOS &amp; Windows with live menu sync.</sub></p>
+      <p align="center"><strong><code>Workflow &amp; Diff</code> — Sync, Diff &amp; Open In Apps</strong><br /><sub>Pull &amp; history defaults, unified Diff display controls &amp; auto-detected macOS/Windows apps.</sub></p>
     </td>
     <td width="50%">
       <a href="docs/images/onboarding-dark.png">
@@ -200,7 +200,7 @@ Built for **VS Code, Cursor, Windsurf, and Antigravity** (`sunneeyang.grove-git`
 ```
 
 - **Native-First Code Diff + 1-Click Semantic Lens** — Ordinary code opens in editable `vscode.diff` (preserving LSP, breakpoints, and inline AI chat) with a titlebar switch to Grove's AST/Moved-Block/Minimap lens; `.xlsx`/`.csv`/`.png`/`.svg` open straight into Grove's Table & Image lenses.
-- **Multi-Host Remote Control Inside Your Editor** — Browse and operate repositories across local, LAN Peer, and Linux SSH hosts from the native sidebar and **Grove: Remote Computers & Access** settings panel.
+- **Multi-Host Remote Control Inside Your Editor** — Browse and operate repositories across local, LAN Peer, and Linux SSH hosts from the native sidebar, Uplink Blue remote context guardrails in the Workbench, and the unified 2-tab Control Settings panel (**`Hosts & Sharing`** | **`Git & Auth`**).
 - **100% Host Theme Bridge & Sub-Millisecond Hot Path** — All surfaces, borders, scrollbars, and typography bind to `--vscode-*` CSS tokens, backed by compact `104 KB` highlighted diff framing, zero-base64 `asWebviewUri` image streaming, 16-slot sidecar caches, and `0.5 ms` streaming fleet first-paint.
 
 ---
@@ -272,7 +272,7 @@ Architecture boundaries are continuously enforced by [`internal/arch_test.go`](i
 | Editor Title Bar `Grove Semantic Diff` | Switch current `vscode.diff` into Grove's AST / Moved-Block / Minimap lens |
 | Fleet Sidebar (`grove.fleet`) | Filter (`All / Dirty / WT / Health`), `Host Scope` switcher, `Group / Activity` sort, `Pinned` section, `Hide Repo / Dir` + collapsible `Hidden` drawer, `Follow Active Editor`, `Fetch All`, `Pull All FF`, host actions (`Refresh / Fetch / Reconnect / Upgrade / Copy Remote Path`), Worktree `Open in New Window` / `Safe Remove` |
 | Repo Navigator `Flow ▾` / QuickPick | `Initialize / Configure Git Flow`, `Start Feature / Release / Hotfix`, `Finish Current Branch` |
-| Command Palette `Grove: Remote Computers & Access` / `Git & Auth Settings` | Pair LAN Peers, configure Linux SSH hosts, switch `auto / bundled / system / custom` Git, manage identity, OS keychain HTTPS credentials, and SSH keys |
+| Command Palette `Grove: Remote Computers & Access` / `Git & Auth Settings` | Open unified 2-tab Control Settings (`Hosts & Sharing` \| `Git & Auth`) to pair LAN Peers, configure Linux SSH hosts, switch `auto / bundled / system / custom` Git, manage identity, OS keychain HTTPS credentials, and SSH keys |
 
 Settings: `grove.binaryPath` (explicit sidecar path override) · `grove.followActiveEditor` (default `true`).
 
@@ -281,7 +281,7 @@ Settings: `grove.binaryPath` (explicit sidecar path override) · `grove.followAc
 <details>
 <summary><strong>GUI Keyboard Shortcuts (Fork-Aligned Defaults · Customizable)</strong></summary>
 
-All in-app commands and the global hotkey can be rebound or unbound in **Settings → Keyboard Shortcuts** (`⌘/`), syncing live across menus, tray, and tooltips as diff-only `[shortcuts]` overrides in `config.toml`.
+All in-app commands and the global hotkey can be rebound or unbound in **Settings → Shortcuts** (`⌘/`), syncing live across menus, tray, and tooltips as diff-only `[shortcuts]` overrides in `config.toml`.
 
 | Default Shortcut | Action |
 | :--- | :--- |
@@ -323,7 +323,7 @@ All in-app commands and the global hotkey can be rebound or unbound in **Setting
 | `[` / `]` / `z` / `/` / `y` / `Esc` | Cockpit | Toggle rails / zoom pane / search (`n`/`N`) / unified copy / dismiss |
 | `j` / `k` / `Space` / `Enter` | Lists | Move / Checkout·Apply·Stage / Fold·Open·Jump |
 | `g` / `0` / `d` / `W` / `w` / `B` | Workspaces | Cycle groups / all / dirty / multi-WT / Worktree manager / Batch sync |
-| `@` / `*` / `s` / `x` / `-` / `+` | Workspaces | Cycle Host Scope / Pin repo / Group·Activity sort / Hide repo·group / Collapse·Expand all |
+| `@` / `*` / `s` / `x` / `-` / `+` | Workspaces | Open Host Switcher Picker / Pin repo / Group·Activity sort / Hide repo·group / Collapse·Expand all |
 | `M` / `r` / `f` / `R` / `d` / `T` | Refs | Merge / Rebase / Fast-forward / Rename / Delete *(optional remote)* / Tag |
 | `v` / `X` / `g` / `C` / `t` / `T` | Commits | Compare `A ↔ B` / swap / Reset / Cherry-pick / Revert / Tag |
 | `a` / `c` / `A` / `d` / `D` / `s` / `` ` `` | Changes | Stage all (`u` unstage) / Commit (`Ctrl+P` push) / Amend / Discard / Stash / Tree·flat |

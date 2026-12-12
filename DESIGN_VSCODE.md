@@ -59,16 +59,17 @@ Plan C 将 VS Code 原生 Primary Sidebar 直接作为 Grove 经典三栏布局�
   - `Fetch All` / `Pull All FF`（按当前 Host Scope 并排除隐藏项，走 `vscode.window.withProgress` 可取消进度通知，失败项汇总为可点击直跳列表）
   - `Open Grove Workbench`（一键聚焦/打开主 Tab）
 - **单行态势信息与减噪分区**：顶部渲染当前 Host Scope 内的 **Pinned** 置顶区（支持 `Pin / Unpin Repository`），仓库行弱化展示分支名与状态徽章并收敛展示 Linked Worktrees，底部提供可折叠 **`Hidden (N)`** 抽屉（支持 `Hide Repository` / `Hide Group` 与一键 `Unhide`）。
-- **行内与右键动作**：点击仓库同步主 Tab 上下文；Worktree 行内支持 **Open in New Window**（`vscode.openFolder(..., { forceNewWindow: true })`）、**Create Worktree**、**Safe Remove**（脏 Worktree 强制弹原生模态确认，禁止删主仓）；配置远端主机时树自动升维为 `Host → Group → Repo → Worktree`，提供主机级 `Refresh Host`、`Fetch All on Host`、`Reconnect / Disconnect`、`Upgrade Remote Grove…`、`Remove Remote Host` 与 `Copy Remote Path`，并在 Webview 内集成 **`Grove: Remote Computers & Access`** 设置面板（支持 Peer 与 SSH 多目录远端根路径原样编辑）。
+- **行内与右键动作**：点击仓库同步主 Tab 上下文；Worktree 行内支持 **Open in New Window**（`vscode.openFolder(..., { forceNewWindow: true })`）、**Create Worktree**、**Safe Remove**（脏 Worktree 强制弹原生模态确认，禁止删主仓）；配置远端主机时树自动升维为 `Host → Group → Repo → Worktree`，提供主机级 `Refresh Host`、`Fetch All on Host`、`Reconnect / Disconnect`、`Upgrade Remote Grove…`、`Remove Remote Host` 与 `Copy Remote Path`，并在 Webview 内集成统一双标签控制设置 **`ControlSettingsPanel`**（`Hosts & Sharing` | `Git & Auth`，支持 Peer 与 SSH 多目录远端根路径原样编辑）。
 - **收起侧栏时的无缝兜底**：当用户按 `⌘B` 隐藏 VS Code 侧栏（或单仓专注模式）时，主 Tab 顶栏中央的状态胶囊（`grove / feature/mooneye · ⌘K`）仍可通过原生 `QuickPick` 秒切仓库与 Worktree。
 
 ### 2.2 主编辑区：Grove Workbench（单例 `WebviewPanel`，可拆屏/固定）
 1. **36px 统一顶栏（对齐 `cmd/grove-gui/views/toolbar.go`）**
+   - **Uplink Blue 远端上下文护栏**：当当前工作台聚焦远端主机仓库（`hostId && hostId !== 'local'`）时，顶栏附加 `.is-remote-host` 样式绘制全宽 **`2px` `--g-host-remote` 顶部护栏线**（`box-shadow: inset 0 2px 0 var(--g-host-remote)`），状态胶囊切换 `--g-host-remote-border` 边框并在仓库名前嵌入蓝色远端主机胶囊（OS 图标 + 主机名）。
    - **左区**：`Toggle Repo Navigator (Col 2)` 按钮（左右分屏写代码时一键折叠 Col 2 释放主舞台宽度，绝不触碰外部 VS Code 侧栏）| 分隔线 | `Fetch`、`Pull ▾`（支持 Rebase/FF/Merge 策略选择）、`Push`（带 `↑N` 计数）、`Stash`。
-   - **中区**：凹陷式 **状态胶囊**（`Grove Logo · repo / branch · ↑↓ · ⌘K`），点击唤起跨仓/分支/Worktree `QuickPick`；后台刷新或健康告警时原地展示轻量指示。
-   - **右区**：Fork 式 **7 图标 Diff 工具栏**（上下文位于 Diff 视图时激活）+ `···` 菜单（仓库 Health 体检、Git & Auth 设置页）。
-2. **Col 2 · Repo Navigator（默认 `232px`，宽 `180–340px` 可拖，分屏自动/手动折叠）**
-   - **子顶栏（32px）**：`[repo name]` + `[LFS (N)]`（LFS 启用时出现）+ **`[Flow ▾]`**（Git Flow 主入口，详见 §3）。
+   - **中区**：凹陷式 **状态胶囊**（`Grove Logo · [remote host] · repo / branch · ↑↓ · ⌘K`），点击唤起跨仓/分支/Worktree `QuickPick`；后台刷新或健康告警时原地展示轻量指示。
+   - **右区**：Fork 式 **7 图标 Diff 工具栏**（上下文位于 Diff 视图时激活）+ `···` 菜单（仓库 Health 体检、统一控制设置 `Hosts & Sharing` | `Git & Auth`）。
+2. **Col 2 · Repo Navigator（默认 `224px`，宽 `180–340px` 可拖，分屏自动/手动折叠）**
+   - **子顶栏（32px）**：`[remote host 蓝色徽章]`（仅远端主机态展示，`max-width: 108px` 自动截断）+ `[repo name]` + `[LFS (N)]`（LFS 启用时出现）+ **`[Flow ▾]`**（Git Flow 主入口，详见 §3）。
    - **模式导航**：`Local Changes (N)`、`All Commits`、`Compare A↔B`（当通过 `⇧/⌘+Click` 选中双提交时高亮）。**自适应落点**：打开或切换仓库时，若有未提交改动默认进入 `Local Changes`，工作区干净则自动进入 `All Commits`。
    - **Ref 树**：`Filter refs…` 即时过滤 + 斜杠分隔折叠分支目录树（`feature/`、`release/`、`hotfix/`）+ `Remotes`、`Tags`、`Stashes`。支持分支双击检出（脏工作区弹出 `Stash & Switch` / `Jump to Worktree`）、分支拖拽至目标分支触发锚定式 **Merge / Rebase Popover**、右键含删除本地分支时可选同步删同名远端分支。
 3. **Col 3 · Main Stage**
@@ -132,6 +133,7 @@ Webview 严禁硬编码独立深色/浅色背景；全部中性表面、边框�
 | 极细分隔线 | `--g-border` | `var(--vscode-panel-border)`（辅以 `rgba` 弱化，禁粗框） |
 | 4 级文本明度 | `--g-fg-1..4` | `editor-foreground` / `descriptionForeground` / `disabledForeground` |
 | Grove 松青焦点 | `--g-pine` / `--g-pine-soft` | Dark `#14B8A6` (`14%`) · Light `#0D9488` (`11%`) |
+| Uplink Blue 远端护栏 | `--g-host-remote` / `--g-host-remote-soft` / `--g-host-remote-border` | Dark `#60A5FA` (`13%` / `36%`) · Light `#1D4ED8` (`10%` / `30%`)；高对比度自动衔接 `--vscode-contrastActiveBorder` |
 | 8 组矿物泳道色 | `--g-lane-0..7` | 直接同步 [cmd/grove-gui/theme/theme.go](cmd/grove-gui/theme/theme.go#L286-L295) |
 | 增删改位移语义 | `--g-add` / `--g-del` / `--g-mod` / `--g-move` | 同步 `theme.go` 深浅色校准值（含词级高亮底色） |
 
@@ -139,7 +141,9 @@ Webview 严禁硬编码独立深色/浅色背景；全部中性表面、边框�
 - **字体**：UI 继承 `var(--vscode-font-family)`（`12px` 基准，靠 `400 / 500 / 600` 字重与明度分层）；代码、SHA、表格、计数强制 `var(--vscode-editor-font-family)` + `font-variant-numeric: tabular-nums`。
 - **空间网格**：`4px` 基准格；列表行高 `24px`，顶栏 `36px`，子栏/透镜条 `32px`，圆角 `4px / 6px / 8px`（遵循同心圆角 `outer = inner + padding`）。
 - **动效**：高频操作（切文件、切模式、Stage/Unstage、`⌘K`）**0ms 瞬切**；抽屉/横幅/Popover 使用 `150–200ms cubic-bezier(0.23, 1, 0.32, 1)` 仅动画 `transform`/`opacity`；按钮 `:active` `scale(0.97)`；严格遵循 `prefers-reduced-motion`。
-- **减法边界**：不重做桌面端的 Appearance 主题页、Shortcuts 快捷键录制页、Onboarding 独立窗口与外部 Editor 发现页——分别交由 VS Code 原生主题、Keybindings、侧栏空态引导与当前 IDE 自身接管；仅保留按需打开的 **`Grove: Git & Auth`** 配置面板（管理 Bundled/System/Custom Git、全局身份、OS Keychain HTTPS 凭证与 SSH Key）。
+- **减法边界与统一双标签控制设置（`ControlSettingsPanel.tsx`）**：不重做桌面端的 Appearance 主题页、Shortcuts 快捷键录制页、Onboarding 独立窗口与外部 Editor 发现页——分别交由 VS Code 原生主题、Keybindings、侧栏空态引导与当前 IDE 自身接管；将远端与认证收敛为一个统一双标签控制设置面板 **`ControlSettingsPanel`**（`Hosts & Sharing` | `Git & Auth`），采用单一外框 `.g-settings-surface` + 齐平细线行 `.g-settings-row`（严禁卡片套卡片）与渐进式披露：
+  - **`Hosts & Sharing`（`RemoteSettingsView.tsx`）**：优先置顶 **`Remote computers`**（含内联 Add/Edit Peer & SSH 抽屉与齐平主机列表），将 **`Share this computer`** 置于下方且关闭态折叠为单行（开启后经 `.g-disclosure-btn` 按需展开 `Network & port` 与 `Paired devices`）。
+  - **`Git & Auth`（`AuthSettingsView.tsx`）**：顶部静默说明本机作用域（`Applies to Git commands on this computer.`）；`Custom Git path` 仅在选中 `Custom` 时显示；`HTTPS credentials`（`Manage credentials`）、`Generate Ed25519 key` 与 `Test SSH connection` 均采用按需展开抽屉 `.g-settings-drawer` 与齐平 `~/.ssh` 密钥列表。
 
 ---
 
@@ -206,7 +210,7 @@ grove/
         ├── src/tokens.css       # --vscode-* → --g-* 宿主融合桥接与 Quiet Precision 样式
         ├── src/icons/           # GroveIcons.tsx（内联对齐 cmd/grove-gui/views/icons.go 的 1.25px 线性图标）
         ├── src/store/           # 细粒度 `useSyncExternalStore` 切片（含 `snapshotRevision` 实时驱动提交图同步）
-        ├── src/components/      # TopToolbar / RepoNavigator (含 Flow▾) / ChangesStage / CommitGraphStage / CompareStage / GitFlowDialog / HealthDialog / AuthSettingsView / RemoteSettingsView
+        ├── src/components/      # TopToolbar / RepoNavigator (含 Flow▾) / ChangesStage / CommitGraphStage / CompareStage / GitFlowDialog / HealthDialog / ControlSettingsPanel / AuthSettingsView / RemoteSettingsView
         └── src/lenses/          # TableLens (Mova + Inspector) / ImageLens (Onion + Pixel) / SemanticAstLens / LfsPointerCard
 ```
 

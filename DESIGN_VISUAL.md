@@ -1,7 +1,7 @@
 # Grove — Visual Design System & UI/UX Architecture
 
 > **Single Source of Truth for Visual Craft (`cmd/grove-gui` + `cmd/grove`)**
-> Grounded in `DESIGN.md`. Sections 1–12 capture the foundational MyGo/Fork design evolution (V1–V10); **Sections 13–14 are the authoritative current spec for Grove 2.0 macOS GUI (V15–V27)**, covering the shipped Variant D Twin-Pine icon, Grove 2.0 *"Quiet Precision"* palette, macOS sidebar vibrancy & GPU motion, Fork-style responsive unified top bar & aligned pane sub-headers, global `⌘K` Command Palette, collapsible branch folders, anchored Merge/Rebase branch-drop popover, optional matching remote branch deletion, Fork-style Local Changes, V20–V21 feedback & destructive guards, V22–V27 rich/semantic Diff Workbench (including the Fork-style 7-icon diff toolbar & clickable gap rows), GUI rendering/state performance architecture, and the redesigned `980×700` Settings & First-Launch Onboarding sheets. For the matching **Grove 2.0 TUI (V24+)** terminal realization of this exact visual system, see [`DESIGN_TUI.md`](DESIGN_TUI.md) §8.
+> Grounded in `DESIGN.md`. Sections 1–12 capture the foundational MyGo/Fork design evolution (V1–V10); **Sections 13–14 are the authoritative current spec for Grove macOS/Windows Desktop GUI**, covering the shipped Variant D Twin-Pine icon, *"Quiet Precision"* + Uplink Blue palette, macOS sidebar vibrancy & GPU motion, Fork-style responsive unified top bar & compressed multi-host sidebar header, global `⌘K` Command Palette, collapsible branch folders, anchored Merge/Rebase branch-drop popover, optional matching remote branch deletion, Fork-style Local Changes, V20–V21 feedback & destructive guards, rich/semantic Diff Workbench (including the Fork-style 7-icon diff toolbar & clickable gap rows), GUI rendering/state performance architecture, and the 3-group 6-tab `980×700` Settings (with in-pane Master-Detail host detail) & First-Launch Onboarding sheets. For the matching **TUI** terminal realization of this exact visual system, see [`DESIGN_TUI.md`](DESIGN_TUI.md) §8.
 
 ---
 
@@ -104,7 +104,11 @@ All surfaces share **one neutral hue family** (subtle warm stone in Light; cool 
 | `BgPressed` | Active pointer press on rows/buttons | `rgba(24, 24, 27, 0.09)` (`#E5E5E1`) | `rgba(255, 255, 255, 0.10)` (`#2C2E34`) | `Theme.SurfacePressed` |
 | `BgSelected` | Selected repo / worktree / file row (active window) | `rgba(15, 118, 110, 0.11)` | `rgba(46, 196, 182, 0.16)` | Custom row fill |
 | `BgSelectedInactive` | Selected row when `!c.WindowActive()` | `rgba(24, 24, 27, 0.07)` | `rgba(255, 255, 255, 0.08)` | `Theme.InactiveAccent` |
-| `BgInput` | Recessed search field, commit textarea, segmented track | `#EDEDEA` | `#101113` | Custom input fill |
+| `BgInput` | Recessed search field, commit textarea, segmented track | `#EEEFF2` | `#0D0E11` | Custom input fill |
+| `BgSettingsRail` | Settings sheet left navigation rail | `#F1F3F6` | `#14161B` | Custom Settings surface |
+| `BgSettingsCanvas` | Settings sheet scrollable right canvas & header/footer | `#F7F8FA` | `#191B21` | Custom Settings surface |
+| `BgCard` | Settings flush-row group container & active rail pill | `#FFFFFF` | `#1F222A` | Custom Settings surface |
+| `BgInset` | Recessed Settings disclosure drawers & summary strips | `#EEF0F4` | `#13151A` | Custom Settings surface |
 | `BorderHairline` | `1px` pane dividers, toolbar rule, row separators | `rgba(24, 24, 27, 0.09)` | `rgba(255, 255, 255, 0.08)` | `Theme.Border` |
 | `BorderStrong` | Input outlines, button borders, modal outer ring | `rgba(24, 24, 27, 0.16)` | `rgba(255, 255, 255, 0.15)` | — |
 | `BorderFocus` | Keyboard focus ring (`FocusRingWidth: 2`, `Offset: 1`) | `rgba(15, 118, 110, 0.55)` | `rgba(46, 196, 182, 0.60)` | `Theme.Focus` |
@@ -124,7 +128,10 @@ Brand accent is **Grove Pine-Teal** — distinctive, calm, high-contrast, and cl
 | `Accent` | Active icons, links, active tab/border, focus cues | `#0F766E` | `#2EC4B6` |
 | `AccentFill` | Primary button fill (`Commit`, `Run Maintenance`) | `#0F766E` | `#168074` |
 | `AccentHover` | Primary button hover | `#0D645D` | `#1C9688` |
-| `AccentPressed` | Primary button pressed | `#0A524C` | `#116A60` |
+| `AccentPressed` | Primary button pressed | `#096960` | `#0D7D72` |
+| `AccentSubtle` | Subtle pine-teal wash for local active chips & badges | `rgba(13, 148, 136, 0.10)` | `rgba(20, 184, 166, 0.14)` |
+| `HostRemote` | **Uplink Blue** remote context guardrail (`2px` top bar, remote icons, pills & links) | `#1D4ED8` | `#60A5FA` |
+| `HostRemoteSubtle` | Translucent Uplink Blue wash for remote host capsules, Col 2 prefix & scope button | `rgba(29, 78, 216, 0.10)` | `rgba(96, 165, 250, 0.13)` |
 | `Selection` | Text selection highlight (`Theme.Selection`) | `rgba(15, 118, 110, 0.22)` | `rgba(46, 196, 182, 0.30)` |
 | `Added` | `+` sign, `A` status badge, `+N` counter, gutter bar | `#1A7F37` | `#3FB950` |
 | `AddedBg` | Added diff line full-row tint | `rgba(26, 127, 55, 0.10)` (`#EAF7EE`) | `rgba(63, 185, 80, 0.13)` (`#17291E`) |
@@ -1719,6 +1726,7 @@ Inside `fileChangeRow`'s `.ContextMenu(func(m *ui.Menu) { ... })`, add a single 
 
 ## 12. V8 Dedicated Settings Sheet (`⌘,`) & Ultra-Clean 7-Control Main Toolbar (`cmd/grove-gui`)
 
+> **Historical Note**: Section 12 documents the initial V8 5-tab Settings sheet and 7-control toolbar. For the authoritative shipped 3-group 6-tab Settings IA, surface tokens, and multi-host workbench toolbar/sidebar chrome, see **§14.1, §14.6, and §14.8** below.
 > **Target**: Move all appearance, typography, workspace scan, external tool, diff limit, health threshold, and shortcut reference controls out of the main chrome into a native macOS **Settings (`⌘,`)** sheet (`views/settings_modal.go`), leaving the `36px` main toolbar ultra-calm and focused exclusively on high-frequency Git actions.
 > Every `mygo@v1.0.0-beta.4` API below is verified directly against `$(go env GOMODCACHE)/github.com/egoist/mygo@v1.0.0-beta.4/`.
 
@@ -1970,21 +1978,25 @@ Mounted below `HairlineH(p)` at the bottom of the right pane whenever the active
 
 ---
 
-## 14. Grove 2.0 "Quiet Precision", Responsive Top Bar, Rich/Semantic Diff & Settings (V18–V27 Authoritative Spec)
+## 14. "Quiet Precision" Palette, Responsive Multi-Host Workbench, Rich/Semantic Diff & 6-Tab Settings (Authoritative Spec)
 
-Sections 14.1–14.8 supersede conflicting earlier V1–V9 layout/color details and match the shipped codebase 1:1.
+Sections 14.1–14.8 supersede conflicting earlier V1–V12 layout/color details and match the shipped codebase 1:1.
 
-### 14.1 Grove 2.0 Palette, Fork-Style Responsive Unified Top Bar & Vector Chrome (V19, V21, V25)
-- **60/30/10 Neutral Restraint + Single Jade-Teal Accent (`cmd/grove-gui/theme/theme.go`)**:
-  - **Dark**: Neutral graphite surfaces (`BgCanvas #111215`, `BgPane #15171B`, `BgSidebar #181A1F`, `BgElevated #1D1F25`, `BgControl #20232A`, `BgInput #0D0E11`) with single accent `Accent #14B8A6` (`AccentSubtle rgba(20,184,166,0.14)`).
-  - **Light**: Crisp porcelain surfaces (`BgCanvas #FFFFFF`, `BgPane #F8F9FA`, `BgSidebar #F2F3F5`, `BgElevated #FFFFFF`, `BgControl #E9EBEE`, `BgInput #EEEFF2`) with single accent `Accent #0D9488` (`AccentSubtle rgba(13,148,136,0.10)`).
-  - Eliminated clashing `#1D6FD8` blue selection fills and green healthy-dot noise across clean repo rows (*healthy = silence*; dots appear only for warnings/errors/dirty states).
-- **Fork-Style Responsive Unified Top Bar & Aligned Pane Sub-Headers (`cmd/grove-gui/views/toolbar.go`, `root.go`, `main.go`)**:
-  - Single full-width macOS unified toolbar (`TitleBarHiddenInset`) scaling cleanly with `UISize (10–18px)` via `MetricsForFontSize`: `ToolbarHeight` (`48→64px`, `52px` default), `ToolbarIconSize` (`14→19px`), `ToolbarCapsuleHeight` (`29→41px`), and un-capped `FontCaption`/`FontBodySm` labels (superseding the earlier fixed `44px` 3-column split titlebars).
-  - **Left Zone**: Stable non-teleporting Col 1 & Col 2 rail toggles (strictly one each across all `[Col1Visible, Col2Visible]` combinations) plus borderless Fork-style icon-above-label primary actions (`Fetch`, `Pull ▾` with split strategy menu, `Push`, `Stash`) with compact numeric count badges (`Pull ↓N` / `Push ↑N` preserved on `.Label()`/`.Tooltip()`).
-  - **Center Zone**: Inset **Status Capsule** (`BgInput`, `MaxWidth(440)`) displaying `repo / branch [wt]` and alert-only health dot when idle, transitioning in-place to spinner + progress message + `Stop` cancel button while busy (zero layout shift even at `960×600` with `UISize=18`).
-  - **Right Zone**: Fork-style `Open In ▾` and `Settings` (`⌘,`).
-  - **Aligned `SubHeaderHeight` Strip Beneath**: Col 1 (`REPOS` + scaled `Fetch All` / `Pull FF` / `Refresh`), Col 2 (`repo name` + `LFS` badge when enabled + `Flow ▾`, narrow `<210px` clamp only when LFS active), and Col 3 (`ALL COMMITS` + in-pane `Filter commit history (⌘F)` search, matching `Filter repositories…`, `Filter refs…`, and `Filter files…`).
+### 14.1 Quiet Precision Palette, Uplink Blue Guardrails, Responsive Top Bar & Vector Chrome
+- **60/30/10 Neutral Restraint + Pine-Teal Accent + Uplink Blue Remote Guardrail (`cmd/grove-gui/theme/theme.go`)**:
+  - **Dark**: Neutral graphite surfaces (`BgCanvas #111215`, `BgPane #15171B`, `BgSidebar #181A1F`, `BgElevated #1D1F25`, `BgControl #20232A`, `BgInput #0D0E11`, `BgSettingsRail #14161B`, `BgSettingsCanvas #191B21`, `BgCard #1F222A`, `BgInset #13151A`) with primary accent `Accent #14B8A6` (`AccentSubtle rgba(20,184,166,0.14)`) and remote context guardrail `HostRemote #60A5FA` (`HostRemoteSubtle rgba(96,165,250,0.13)`).
+  - **Light**: Crisp porcelain surfaces (`BgCanvas #FFFFFF`, `BgPane #F8F9FA`, `BgSidebar #F2F3F5`, `BgElevated #FFFFFF`, `BgControl #E9EBEE`, `BgInput #EEEFF2`, `BgSettingsRail #F1F3F6`, `BgSettingsCanvas #F7F8FA`, `BgCard #FFFFFF`, `BgInset #EEF0F4`) with primary accent `Accent #0D9488` (`AccentSubtle rgba(13,148,136,0.10)`) and remote context guardrail `HostRemote #1D4ED8` (`HostRemoteSubtle rgba(29,78,216,0.10)`).
+  - Healthy repos stay visually silent (dots appear only for warnings/errors/dirty states); remote host context uses `HostRemote` exclusively so local vs. remote state is unmistakable without clashing with Pine-Teal selection or Git diff hues.
+- **Fork-Style Responsive Unified Top Bar & Remote Guardrails (`cmd/grove-gui/views/toolbar.go`, `root.go`, `main.go`)**:
+  - Single full-width macOS unified toolbar (`TitleBarHiddenInset`) scaling cleanly with `UISize (10–18px)` via `MetricsForFontSize`: `ToolbarHeight` (`48→64px`, `52px` default), `ToolbarIconSize` (`14→19px`), `ToolbarCapsuleHeight` (`29→41px`), and un-capped `FontCaption`/`FontBodySm` labels.
+  - **Remote Top Guardrail**: When `vm.IsRemoteSelected()` is true, renders a full-width non-interactive **`2px` `HostRemote` bar** along the top edge of the toolbar.
+  - **Left Zone**: Stable non-teleporting Col 1 & Col 2 rail toggles plus borderless Fork-style icon-above-label primary actions (`Fetch`, `Pull ▾` with split strategy menu, `Push`, `Stash`) with compact numeric count badges.
+  - **Center Zone**: Inset **Status Capsule** (`BgInput`, `MaxWidth(440)`) displaying `repo / branch [wt]` and alert-only health dot when idle — and adding a `HostRemote` border tint (`0.35` / `0.55` hover), blue branch icon, and **`HostRemoteSubtle` remote host pill** (`OS icon + host name`) whenever a remote repo is active — transitioning in-place to spinner + progress message + `Stop` cancel button while busy.
+  - **Right Zone**: Host-aware **`Open In ▾`** (Local) / **`Remote SSH ▾`** (SSH, Uplink Blue icon) / direct **`Copy Path`** (LAN Peer, Uplink Blue icon), persistent **Remote Quick Popover** pill (`Remote · N` / `online/total` / `Sharing`, showing per-host `Focus`/`Reconnect`, `Start / Stop Remote Sharing`, `+ Add Computer…`, and `Remote Settings…`), and `Settings` (`⌘,`).
+  - **Aligned `SubHeaderHeight` Strip Beneath**:
+    - **Col 1 (`sidebar.go`)**: Single-line `SubHeaderHeight` header holding either quiet `REPOS` (single host) or the persistent `ui.PopoverBase` **Host Scope Switcher** (`All Hosts ▾` or scoped host pill with `Clear host scope` `×` and 6+ host search filter) paired with consolidated **`Sync`** (`Fetch / Pull FF / Refresh`) and **`View`** (`Sort by Group / Activity` + `Collapse / Expand All`) popover buttons.
+    - **Col 2 (`repo_explorer.go`)**: `[remote host prefix pill]` (Uplink Blue `HostRemoteSubtle` when remote, `MaxWidth(88)` / `54px` tight) + `repo name` + `LFS` badge when enabled + `Flow ▾`.
+    - **Col 3**: `ALL COMMITS` + in-pane `Filter commit history (⌘F)` search.
 - **100% Native Scaled Vector Icons (`cmd/grove-gui/views/icons.go`)**: All toolbar, sidebar, modal, Compare Clear, and LFS status glyphs draw crisp `ui.Painter` stroke paths (`ui.Scaling` for responsive toolbar icons, zero fallback Unicode `✕`/`○`/`●`), plus a muted Twin-Pine watermark in empty Diff states.
 - **Native 8-Menu macOS App Menu Bar (`cmd/grove-gui/main.go`)**: `Grove | File | Edit | View | Repository | Branch | Window | Help`.
 - **Fixed-Height Sidebar Rows (`views/sidebar.go`)**: Strict single-line `RepoRowHeight` (no wrapping/phantom blank lines across narrow splits).
@@ -2000,7 +2012,7 @@ Sections 14.1–14.8 supersede conflicting earlier V1–V9 layout/color details 
 
 ### 14.4 Configurable `Open In` & Zero Hardcoded App Labels (V22)
 - `internal/core/workspace/apps.go` scans `/Applications`, `~/Applications`, and `/System/Applications/Utilities` for installed Editors, Terminals, and Git GUIs.
-- Every UI surface (`toolbar.go`, `sidebar.go`, `file_tree.go`, `diffview.go`, `branch_helpers.go`, `history_graph.go`) renders configured app names dynamically; `Open In ▾` lists default editor, `ExtraEditors`, `lazygit`, configured Git GUI, configured Terminal, `Finder`, and `Configure Apps…` (jumping straight to `Settings → Tools & Diff`).
+- Every UI surface (`toolbar.go`, `sidebar.go`, `file_tree.go`, `diffview.go`, `branch_helpers.go`, `history_graph.go`) renders configured app names dynamically; `Open In ▾` lists default editor, `ExtraEditors`, `lazygit`, configured Git GUI, configured Terminal, `Finder`, and `Configure Apps…` (jumping straight to `Settings → Workflow & Diff`).
 
 ### 14.5 Pure-Go Rich & Semantic Diff Canvas (V22–V23)
 - **Two-Phase Async Diff Pipeline**: Background goroutine execution with `ctx` cancellation; large text diffs render raw text immediately in Phase 1 and overlay Tree-sitter full-document highlighting, intra-line word diff (`AddedWordBg`/`RemovedWordBg`), and AST structural analysis in Phase 2 without losing scroll position.
@@ -2013,8 +2025,14 @@ Sections 14.1–14.8 supersede conflicting earlier V1–V9 layout/color details 
 - **Native Metal Image Diff (`views/diff_image.go`)**: Off-UI-thread decoding for `.png/.jpg/.webp/.gif/.bmp/.svg`, checkerboard backdrop, `Side-by-Side` / `Onion Skin` (opacity slider) / `Pixel Diff` heatmap modes, dimensions & byte delta badges.
 - **Pure-Go Spreadsheet / Table Diff (`views/diff_table.go`)**: Virtualized `ui.Table` (rows + columns) for `.xlsx`/`.csv`/`.tsv`, sheet selector chips, `Changed Only`, `Table | Raw Text`, automatic `Standard` / `Mova 4-row` / `Vertical` / `Headerless` detection, composite primary keys, and interactive `Format` & `Key` popover pickers.
 
-### 14.6 Redesigned `980×700` Settings & First-Launch Onboarding (V22.5)
-- **Settings Sheet (`views/settings_modal.go`, `settings_appearance.go`, `settings_fields.go`)**: Responsive `980×700` (`888×536` at `960×600`), `220px`/`196px` grouped rail (`PREFERENCES` / `REFERENCE`) with live `Filter settings…` search, `64px` editorial header, clipped 50/50 `System` + `Light` + `Dark` Theme Preview Cards, 2-column Typography scale-track cards + live 3-line Diff Preview, Installed Apps selector pills, native `Choose Folder…` (`mygo.Dialog.Open`) root directory cards, tactile `Ignore Whitespace` toggle switch, 2-column Shortcuts cards, and a floating contextual save bar switching between `Save Changes` and `Save & Rescan`.
+### 14.6 Redesigned 3-Group 6-Tab `980×700` Settings & First-Launch Onboarding
+- **3-Group 6-Tab Information Architecture (`views/settings_modal.go`, `settings_remote.go`, `settings_git_auth.go`, `settings_appearance.go`, `settings_fields.go`, `remote_modals.go`)**:
+  - Responsive `980×700` (`888×536` at `960×600`) sheet with dedicated surface hierarchy: `BgSettingsRail` (`220px`/`196px` left nav rail with real build version footer `"Grove v" + cmp.Or(vm.AppVersion, server.DefaultVersion)` + config path tooltip), `BgSettingsCanvas` scrollable right pane (`MaxWidth(720 + 2*pad)`), `BgCard` single-layer section surfaces (zero card-in-card), and `BgInset` recessed disclosure drawers/summary strips.
+  - **3 Nav Groups / 6 Tabs** (with live cross-tab `Filter settings…` search and sentence-case section titles):
+    1. **`Workspace`**: **`Hosts & Roots`** (`This computer` flush hairline workspace folders, collapsed-when-Off `Share this computer` with collapsible `Network & port` & `Paired devices`, collapsible `Hidden items & group order`, plus `Remote computers` with in-pane Master-Detail `settingsHostDetailPane` drill-down & per-host `Hidden on this host` unhide) and **`Git & Auth`** (local-scope notice strip, `Git toolchain` with `Custom Git Path` hidden unless `Custom`, `Global Git identity`, `HTTPS credentials (OS Keychain)` with collapsible `+ Manage Credential` drawer, `SSH keys` with collapsible `+ Generate Key` / `Test Connection` drawers and flush hairline `~/.ssh` key list).
+    2. **`Workflow`**: **`Workflow & Diff`** (`Sync & history` pull/sort defaults & worktree template, single `Diff Layout` control + whitespace/formatting/comment switches + collapsible `Large-file safeguards`, and `External apps (Open In)` auto-detected selector chips) and **`Health & Scanning`** (`Discovery & concurrency` tagged `Triggers rescan`, `Health thresholds`, `Agent ref cleanup` + protected refs).
+    3. **`App`**: **`Appearance`** (`Auto-saved`, clipped 50/50 `System` + `Light` + `Dark` Theme Preview Cards, 2-column Typography scale-track sliders, live 3-line Diff Preview) and **`Shortcuts`** (`Auto-saved`, click-to-record Fork-aligned defaults + `Reset All`).
+  - Floating contextual save bar (`Discard` + `Save Changes` / `Save & Rescan`) appears only on draft-backed tabs when dirty/saving/errored.
 - **First-Launch Workspace Onboarding (`views/onboarding_modal.go`)**: Triggered on startup when `config.toml` is absent or `roots` is empty; defers initial scan until at least one folder is chosen via native macOS `NSOpenPanel` (`Choose Folder…`) or manual path entry, then saves `config.toml` and starts scanning.
 
 ### 14.7 Native macOS Craft, Global Command Palette & Diff Workbench Elevations (V26 / v0.2.0)
@@ -2041,10 +2059,10 @@ Sections 14.1–14.8 supersede conflicting earlier V1–V9 layout/color details 
   - **Domain Revisions & Narrow Subscriptions**: Gates sidebar, repo explorer, history branch refs, changes, file tree, and Command Palette memos on `SidebarRevision`, `RefsRevision`, `ChangesRevision`, and `ShortcutsRevision`; replaces bare `ui.Dynamic` blocks with narrow `ui.DynamicOn` keys and `ui.NewSelector` (diff FindBar, table cells), and keys the commit subject counter on severity bucket for 0 widget rebuilds per keystroke.
   - **Scroll & Paint Fast Paths**: Pre-parses vector icons as `*ui.SVG` via `ui.Icon` (`Transform.Set == false`) to restore MyGo's `Painter.copyMoved` scroll fast-path; routes `diffSpans` through allocation-free `Palette.SyntaxStyle`; splits `diffOverview` into static marks + thumb overlay; caches lowercased diff lines, checkerboard bitmaps, and O(1) `StagedChangeCount` / `tableCellInspector` lookups.
   - **Async Concurrency, Caches & Production Build**: Uses structural sharing in `RenderSnapshot()`, decouples `ListTags` (`TagsLoading`), overlaps post-write pane reloads with `workspace.RefreshRepo`, runs zero-subprocess `InProgressOperation`, tags background work with `gitexec.WithBackground`, caches immutable commit/compare diffs in a 16-entry / 16 MiB LRU (excluding LFS pointers) with 100ms cancellable idle prefetch, decodes Old/New images concurrently with lazy `DiffPNG` on Pixel Diff selection, and builds `bin/grove-gui` with `-trimpath -tags mygo_noinspector -ldflags="-X github.com/egoist/mygo.production=1"`.
-- **Multi-Host Remote Control Plane & Sidebar Declutter (`views/sidebar.go`, `views/remote_modals.go`, `views/settings_remote.go`, see [`docs/DESIGN_REMOTE_UI.md`](docs/DESIGN_REMOTE_UI.md))**:
-  - **4-Level Multi-Host Tree & Host Scope**: Renders `Host → Group → Repo → Worktree` with zero single-host regression when `len(cfg.Hosts) == 0`; adds a Host Scope selector (`All Hosts` or focused host) scoping counts, pinned repos, hidden drawer, collapse/expand all, and batch fetch/pull to the active scope while keeping all configured hosts selectable.
-  - **Sidebar Declutter Controls**: Adds `1.25px` linear icons (pin, activity sort, collapse/expand all, eye-off), per-host **Pinned Repos**, **Group vs. Activity** sort (`[ui].repo_sort`), **Hidden Repos & Hidden Directories** (`hidden_repos` / `hidden_dirs`) with a collapsible recovery drawer, and visually converged worktree rows.
-  - **Remote Settings & Multi-Directory Roots Editor**: Adds `Settings → Remote` (LAN Peer mTLS server + pairing invite + client revocation, Peer/SSH host management, SSH probe/upload consent modal) and a multi-directory remote roots editor that passes POSIX, tilde, and Windows drive paths verbatim without local path normalization.
+- **Multi-Host Remote Control Plane & Compressed Sidebar Chrome (`views/sidebar.go`, `views/toolbar.go`, `views/repo_explorer.go`, `views/remote_modals.go`, `views/settings_remote.go`, see [`docs/DESIGN_REMOTE_UI.md`](docs/DESIGN_REMOTE_UI.md))**:
+  - **Compressed Multi-Host Header & Persistent Host Scope Switcher**: Single-line `SubHeaderHeight` Col 1 header combining a persistent `ui.PopoverBase` Host Scope Switcher (`All Hosts ▾` / scoped host pill with `Clear host scope` and 6+ host search filter) with consolidated `Sync` and `View` popovers; zero single-host regression when `len(cfg.Hosts) == 0`.
+  - **Host Row Rhythm & Sidebar Declutter**: L1 `sidebarHost` rows use Uplink Blue OS icons, separated total (muted tabular) + amber dirty count badges, hover-revealed `Focus` and refresh/reconnect mini-actions, per-host **Pinned Repos**, **Group vs. Activity** sort (`[ui].repo_sort`), **Hidden Repos & Hidden Directories** (`hidden_repos` / `hidden_dirs`) with a collapsible recovery drawer, and visually converged worktree rows.
+  - **Uplink Blue Remote Context Guardrails & In-Pane Host Detail**: Active remote selection paints a `2px` `HostRemote` top toolbar guardrail, blue remote host capsule, Col 2 remote host prefix, host-aware `Copy Path` (Peer) / `Remote SSH ▾` (SSH) / `Open In ▾` (Local) action, and a persistent Remote Quick Popover; host configuration lives inside `Settings → Hosts & Roots` with in-pane Master-Detail drill-down (`settingsHostDetailPane`) and verbatim multi-directory remote roots editing.
 
 
 

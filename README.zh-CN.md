@@ -40,12 +40,12 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/images/workspace-light.png" />
-  <img src="docs/images/workspace-dark.png" alt="Grove 三栏工作台深浅色预览" width="1440" />
+  <img src="docs/images/workspace-dark.png" alt="Grove 多主机三栏工作台深浅色预览" width="1440" />
 </picture>
 
 <p align="center">
-  <sub>Quiet Precision 三栏工作台（工作区编队 × 仓库导航 × 主舞台）· 斜杠分支折叠树 · 8 色提交图 · Fork 风格 7 图标 Diff 栏<br />
-  <a href="docs/images/workspace-dark.png">深色 — All Commits 与并排 Diff</a> · <a href="docs/images/workspace-light.png">浅色 — Local Changes 与提交面板</a></sub>
+  <sub>Quiet Precision 多主机三栏工作台（多主机编队 × 仓库导航 × 主舞台）· Uplink Blue 远端护栏 · 紧凑 <code>All Hosts ▾</code> 切换器 · 8 色提交图<br />
+  <a href="docs/images/workspace-dark.png">深色 — 多主机工作台、提交图与并排 Diff</a> · <a href="docs/images/workspace-light.png">浅色 — Local Changes、Commit Composer 与 7 图标 Diff 工具栏</a></sub>
 </p>
 
 <br />
@@ -68,17 +68,17 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
   <tr>
     <td width="50%" valign="top">
       <strong>原生桌面 GUI</strong> <sub>macOS Metal · Windows 预览</sub><br />
-      <p>基于 <a href="https://github.com/egoist/mygo">MyGo</a> 原生 GPU 直绘（零 WebView），配备 macOS 侧边栏毛玻璃、多主机侧栏（Host Scope 聚焦、置顶、活跃度排序与隐藏抽屉）、<code>⌘K</code> 全局命令面板、分支拖拽 Merge/Rebase 与内置 Git/LFS/GCM。</p>
+      <p>基于 <a href="https://github.com/egoist/mygo">MyGo</a> 原生 GPU 直绘（零 WebView），配备 macOS 侧边栏毛玻璃、单行可搜索 <code>All Hosts ▾</code> 切换器、Uplink Blue 远端上下文护栏、3 组 6 页设置中心与面板内主机详情、<code>⌘K</code> 全局命令面板、分支拖拽 Merge/Rebase 与内置 Git/LFS/GCM。</p>
     </td>
     <td width="50%" valign="top">
       <strong>VS Code 系扩展</strong> <sub>VS Code · Cursor · Windsurf · Antigravity</sub><br />
-      <p>原生侧栏 + 主工作台无缝三栏：原生 Primary Sidebar 承载本机与远端 <code>Workspaces &amp; Worktrees</code> 编队树（支持 Host Scope、置顶、活跃度排序与隐藏抽屉），主编辑区 React 19 工作台承载 <code>Repo Navigator + Flow ▾</code> 与 <code>Main Stage</code>，底层由 <code>grove serve --stdio</code> 驱动。</p>
+      <p>原生侧栏 + 主工作台无缝三栏：原生 Primary Sidebar 承载本机与远端 <code>Workspaces &amp; Worktrees</code> 编队树（支持 Host Scope、置顶、活跃度排序与隐藏抽屉），主编辑区 React 19 工作台配备 Uplink Blue 远端护栏、统一双标签控制设置（<code>Hosts &amp; Sharing</code> | <code>Git &amp; Auth</code>）、<code>Repo Navigator + Flow ▾</code> 与 <code>Main Stage</code>，底层由 <code>grove serve --stdio</code> 驱动。</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <strong>终端驾驶舱 TUI</strong> <sub>Bubble Tea · 全量鼠标</sub><br />
-      <p>三档响应式终端工作台（<code>Wide ≥132</code> / <code>Medium 96–131</code> / <code>Narrow &lt;96</code>），完整支持多主机树（Host Scope、置顶、活跃度排序与隐藏抽屉）、<code>Ctrl+K</code> 命令面板、斜杠分支树、终端内远程/凭证设置与 AskPass、Minimap 拖拽及半块图片/表格 Diff。</p>
+      <p>三档响应式终端工作台（<code>Wide ≥132</code> / <code>Medium 96–131</code> / <code>Narrow &lt;96</code>），完整支持多主机树、<code>@</code> 可滚动 Host Switcher 弹窗与 <code>[@All · Nh]</code> 作用域徽章、Uplink Blue 远端提示、对齐 GUI 的 6 页设置中心、<code>Ctrl+K</code> 命令面板、斜杠分支树、AskPass、Minimap 拖拽及半块图片/表格 Diff。</p>
     </td>
     <td width="50%" valign="top">
       <strong>脚本化 CLI 与远端 Agent</strong> <sub>自动化 · Linux SSH</sub><br />
@@ -95,15 +95,15 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
   <tr>
     <td width="50%">
       <a href="docs/images/vscode-dark.png">
-        <img src="docs/images/vscode-dark.png" alt="Grove VS Code 扩展深色模式 — 提交图与语义 AST Diff" />
+        <img src="docs/images/vscode-dark.png" alt="VS Code 工作台深色模式 — 提交图与语义 AST Diff" />
       </a>
-      <p align="center"><strong>VS Code 扩展 — 提交图与语义 AST Diff</strong><br /><sub>原生编队侧栏、Git Flow、8 色 SVG 提交图、移动块对照与 Minimap。</sub></p>
+      <p align="center"><strong>VS Code 工作台 — 提交图与语义 AST Diff</strong><br /><sub>原生编队侧栏、Git Flow、8 色 SVG 提交图、移动块对照与 Minimap。</sub></p>
     </td>
     <td width="50%">
       <a href="docs/images/vscode-light.png">
-        <img src="docs/images/vscode-light.png" alt="Grove VS Code 扩展浅色模式 — Local Changes 与 Mova 四行表格 Diff" />
+        <img src="docs/images/vscode-light.png" alt="VS Code 工作台浅色模式 — 远端 Peer Uplink Blue 护栏与 Mova 四行表格 Diff" />
       </a>
-      <p align="center"><strong>VS Code 扩展 — 本地变更与 Mova 表格 Diff</strong><br /><sub>100% 映射 VS Code Light+ 主题变量、暂存区提交编排与 Mova 四行 <code>.xlsx</code> 透镜。</sub></p>
+      <p align="center"><strong>VS Code 工作台 — 远端 Peer 与 Mova 表格 Diff</strong><br /><sub>远端 Peer 的 Uplink Blue 顶部护栏、100% VS Code Light+ 主题桥接与 Mova 四行 <code>.xlsx</code> 透镜。</sub></p>
     </td>
   </tr>
   <tr>
@@ -115,9 +115,9 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
     </td>
     <td width="50%">
       <a href="docs/images/workspace-light.png">
-        <img src="docs/images/workspace-light.png" alt="浅色模式 Local Changes 与 7 图标 Diff 工具栏" />
+        <img src="docs/images/workspace-light.png" alt="浅色模式 Local Changes、Commit Composer 与 7 图标 Diff 工具栏" />
       </a>
-      <p align="center"><strong>Local Changes 与 Diff 工作台</strong><br /><sub>全高 Unstaged/Staged 分栏、目录/Hunk 级操作、未变区展开与 Commit 编排。</sub></p>
+      <p align="center"><strong>Local Changes、提交面板与 7 图标 Diff 栏</strong><br /><sub>全高 Unstaged/Staged 分栏、Commit Composer、未变区展开与 7 图标 Diff 工具栏。</sub></p>
     </td>
   </tr>
   <tr>
@@ -125,25 +125,25 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png" />
         <source media="(prefers-color-scheme: light)" srcset="docs/images/settings-light.png" />
-        <img src="docs/images/settings-dark.png" alt="设置中心深浅色预览" />
+        <img src="docs/images/settings-dark.png" alt="3 组 6 页设置中心 — Hosts & Roots（深色）与 Appearance（浅色）" />
       </picture>
-      <p align="center"><strong>设置中心、Git 工具链与凭证</strong><br /><sub>可视化主题卡、实时 Diff 预览、Bundled/System/Custom Git、系统钥匙串与 SSH 管理（<a href="docs/images/settings-dark.png">深色</a> · <a href="docs/images/settings-light.png">浅色</a>）。</sub></p>
+      <p align="center"><strong>3 组 6 页设置中心与面板内主机详情</strong><br /><sub><code>Hosts &amp; Roots</code>（<a href="docs/images/settings-dark.png">深色</a>）与 <code>Appearance</code>（<a href="docs/images/settings-light.png">浅色</a>），渐进式披露、齐平细线行与实时 Diff 预览。</sub></p>
     </td>
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/tui-dark.png" />
         <source media="(prefers-color-scheme: light)" srcset="docs/images/tui-light.png" />
-        <img src="docs/images/tui-dark.png" alt="Grove 终端驾驶舱三栏深浅色预览" />
+        <img src="docs/images/tui-dark.png" alt="终端驾驶舱 TUI — Host Switcher 作用域徽章 [@All · 3h] 与 Uplink Blue 远端提示" />
       </picture>
-      <p align="center"><strong>终端驾驶舱 TUI</strong><br /><sub>Quiet Precision 终端工作台，支持分支折叠树、鼠标 Minimap 拖拽与富 Diff（<a href="docs/images/tui-dark.png">深色</a> · <a href="docs/images/tui-light.png">浅色</a>）。</sub></p>
+      <p align="center"><strong>终端驾驶舱 TUI — 多主机与富 Diff</strong><br /><sub>Host Switcher 作用域徽章（<code>[@All · 3h]</code>）、Uplink Blue 远端提示与鼠标 Minimap（<a href="docs/images/tui-dark.png">深色</a> · <a href="docs/images/tui-light.png">浅色</a>）。</sub></p>
     </td>
   </tr>
   <tr>
     <td width="50%">
       <a href="docs/images/tools-dark.png">
-        <img src="docs/images/tools-dark.png" alt="本机应用自动发现与 Diff 偏好" />
+        <img src="docs/images/tools-dark.png" alt="Workflow & Diff 设置页 — 同步默认项、统一 Diff 显示与自动发现外部应用" />
       </a>
-      <p align="center"><strong>可配置 Open In 与大文件保护</strong><br /><sub>自动发现 macOS / Windows 本机 IDE、终端与 Git GUI，实时同步多编辑器菜单。</sub></p>
+      <p align="center"><strong><code>Workflow &amp; Diff</code> — 同步、Diff 与外部应用</strong><br /><sub>Pull / 历史默认策略、单一 Diff 显示控制及 macOS / Windows 自动发现外部应用。</sub></p>
     </td>
     <td width="50%">
       <a href="docs/images/onboarding-dark.png">
@@ -200,7 +200,7 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
 ```
 
 - **代码 Diff 原生优先 + 一键语义透镜**：普通代码默认走可编辑的 `vscode.diff`（保留 LSP 跳转、断点与 AI 行内对话），标题栏一键切 Grove AST/移动块/Minimap 透镜；`.xlsx` / `.csv` / `.png` / `.svg` 直接进 Grove 表格与图片透镜。
-- **编辑器内直管多台远端主机**：原生编队树支持本机、局域网 Peer 与 Linux SSH 主机，内置 **Grove: Remote Computers & Access** 面板完成配对、增删、重连与升级。
+- **编辑器内直管多台远端主机**：原生编队树支持本机、局域网 Peer 与 Linux SSH 主机，工作台配备 Uplink Blue 远端上下文护栏，内置统一双标签控制设置面板（**`Hosts & Sharing`** | **`Git & Auth`**）完成配对、增删、重连、升级与凭证配置。
 - **100% 宿主皮肤融合与亚毫秒热路径**：底色、边框、滚动条与字体全量映射 `--vscode-*` 变量，配合 `104 KB` 紧凑 Diff 帧、`asWebviewUri` 零 Base64 图片直读、16 槽热缓存与 `0.5 ms` 流式侧栏首屏。
 
 ---
@@ -272,7 +272,7 @@ make vscode-vsix            # 打包 dist/grove-vscode-v*-<platform>.vsix
 | Diff 编辑器标题栏 `Grove Semantic Diff` | 一键将原生 `vscode.diff` 切入 AST / 移动块 / Minimap 语义透镜 |
 | 编队侧栏（`grove.fleet`） | `All / Dirty / WT / Health` 过滤、`Host Scope` 聚焦、`Group / Activity` 排序、置顶区、隐藏仓/目录与折叠隐藏抽屉、`Follow Active Editor` 锁定、`Fetch All`、`Pull All FF`、远端主机操作（刷新/拉取/重连/升级/复制路径）、Worktree 新窗打开与安全清理 |
 | Repo Navigator `Flow ▾` / QuickPick | `Initialize / Configure Git Flow`、`Start Feature / Release / Hotfix`、`Finish Current Branch` |
-| 命令面板 `Grove: Remote Computers & Access` / `Git & Auth Settings` | 配对局域网 Peer、管理 Linux SSH 主机、切换 `auto / bundled / system / custom` Git、配置全局身份、系统钥匙串 HTTPS 凭证与 SSH Key |
+| 命令面板 `Grove: Remote Computers & Access` / `Git & Auth Settings` | 打开统一双标签控制设置（`Hosts & Sharing` \| `Git & Auth`），配对局域网 Peer、管理 Linux SSH 主机、切换 `auto / bundled / system / custom` Git、配置全局身份、系统钥匙串 HTTPS 凭证与 SSH Key |
 
 配置项：`grove.binaryPath`（自定义 Sidecar 路径）· `grove.followActiveEditor`（默认 `true`）。
 
@@ -281,7 +281,7 @@ make vscode-vsix            # 打包 dist/grove-vscode-v*-<platform>.vsix
 <details>
 <summary><strong>GUI 键盘快捷键（Fork 风格默认 · 支持实时自定义）</strong></summary>
 
-可在 **Settings → Keyboard Shortcuts**（`⌘/`）中点击录制改绑或清空，实时同步菜单栏、托盘与 Tooltip，并以差量 `[shortcuts]` 写入 `config.toml`。
+可在 **Settings → Shortcuts**（`⌘/`）中点击录制改绑或清空，实时同步菜单栏、托盘与 Tooltip，并以差量 `[shortcuts]` 写入 `config.toml`。
 
 | 默认快捷键 | 作用 |
 | :--- | :--- |
@@ -323,7 +323,7 @@ make vscode-vsix            # 打包 dist/grove-vscode-v*-<platform>.vsix
 | `[` / `]` / `z` / `/` / `y` / `Esc` | 驾驶舱 | 显隐侧栏 / 放大窗格 / 查找（`n`/`N`）/ 统一复制 / 关闭 |
 | `j` / `k` / `Space` / `Enter` | 列表 | 上下移动 / 检出·应用·暂存 / 折叠·打开·跳转 |
 | `g` / `0` / `d` / `W` / `w` / `B` | 工作区 | 切分组 / 全部 / 仅脏仓 / 多 Worktree / Worktree 管理 / 批量同步 |
-| `@` / `*` / `s` / `x` / `-` / `+` | 工作区 | 切 Host Scope / 置顶仓 / 分组·活跃度排序 / 隐藏仓·分组 / 全折叠·展开 |
+| `@` / `*` / `s` / `x` / `-` / `+` | 工作区 | 打开 Host Switcher 弹窗 / 置顶仓 / 分组·活跃度排序 / 隐藏仓·分组 / 全折叠·展开 |
 | `M` / `r` / `f` / `R` / `d` / `T` | 引用 | Merge / Rebase / Fast-forward / 重命名 / 删除 *（可选删远端）* / 标签 |
 | `v` / `X` / `g` / `C` / `t` / `T` | 提交 | 区间对比 `A ↔ B` / 交换对比 / Reset / Cherry-pick / Revert / 打标签 |
 | `a` / `c` / `A` / `d` / `D` / `s` / `` ` `` | 改动 | 全部暂存（`u` 取消）/ 提交（`Ctrl+P` 并推送）/ Amend / 丢弃 / Stash / 树·平铺 |
