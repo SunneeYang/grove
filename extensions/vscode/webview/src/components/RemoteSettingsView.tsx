@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CloseIcon,
   CopyIcon,
   HostLinuxIcon,
@@ -25,6 +27,7 @@ import { confirmAction, copyText, notify, onHostMessage, rpc } from '../vscodeAp
 
 export interface RemoteSettingsViewProps {
   onClose?: () => void;
+  embedded?: boolean;
 }
 
 type AddMode = 'peer' | 'ssh';
@@ -120,20 +123,9 @@ function RemoteRootsEditor({
         Remote Directories (optional)
       </span>
       {roots.length > 0 ? (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <div style={{ display: 'flex', flexDirection: 'column' }}>
           {roots.map((dir) => (
-            <div
-              key={dir}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                padding: '4px 8px',
-                borderRadius: 'var(--g-radius-sm)',
-                border: '1px solid var(--g-border)',
-              }}
-            >
+            <div key={dir} className="g-settings-list-row">
               <span className="g-mono g-truncate" style={{ fontSize: 11.5 }}>
                 {dir}
               </span>
@@ -293,7 +285,7 @@ function statusBadgeClass(status: HostSnapshot['status']): string {
   }
 }
 
-export function RemoteSettingsView({ onClose }: RemoteSettingsViewProps) {
+export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettingsViewProps) {
   const [serverStatus, setServerStatus] = useState<PeerHostStatus | null>(null);
   const [serverConfig, setServerConfig] = useState<RemoteServerConfig>({
     enabled: false,
@@ -305,6 +297,8 @@ export function RemoteSettingsView({ onClose }: RemoteSettingsViewProps) {
   const [manualAddr, setManualAddr] = useState('');
   const [inviteAddr, setInviteAddr] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [networkOpen, setNetworkOpen] = useState(false);
+  const [pairedDevicesOpen, setPairedDevicesOpen] = useState(false);
 
   const [hosts, setHosts] = useState<HostSnapshot[]>([]);
   const [addOpen, setAddOpen] = useState(false);
@@ -747,430 +741,51 @@ export function RemoteSettingsView({ onClose }: RemoteSettingsViewProps) {
 
   const countdown = formatCountdown(serverStatus?.pairing?.expiresAt, nowMs);
   const activeCount = serverStatus?.activeClients?.length ?? 0;
+  const trustedCount = serverStatus?.trustedClients?.length ?? 0;
   const manualOnlyAddrs = serverConfig.listenAddrs.filter(
     (a) => !interfaces.some((iface) => addrMatchesIp(a, iface.ip)),
   );
+  const activeBinds = (serverStatus?.bindStatuses ?? [])
+    .filter((b) => b.active)
+    .map((b) => b.address);
+  const listenSummary =
+    activeBinds.length > 0
+      ? activeBinds.join(', ')
+      : serverConfig.listenAddrs.length > 0
+        ? serverConfig.listenAddrs
+            .map((a) => (a.includes(':') ? a : `${a}:${serverConfig.port || 29418}`))
+            .join(', ')
+        : `Port ${serverConfig.port || 29418}`;
 
-  return (
-    <div
-      style={{
-        width: '100%',
-        height: '100%',
-        overflowY: 'auto',
-        padding: 18,
-        background: 'var(--g-bg-canvas)',
-      }}
-    >
-      <div
-        style={{
-          maxWidth: 720,
-          margin: '0 auto',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 16,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <RemoteGlobeIcon size={15} />
-            <h1 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>
-              Grove: Remote Computers &amp; Access
-            </h1>
-          </div>
-          {onClose ? (
-            <button
-              type="button"
-              className="g-icon-btn"
-              aria-label="Close Remote Settings"
-              onClick={onClose}
-            >
-              <CloseIcon size={11} />
-            </button>
-          ) : null}
+  const sections = (
+    <>
+      {/* Section 1: Remote computers */}
+      <section className="g-settings-section" aria-label="Remote computers">
+        <div className="g-settings-section-bar">
+          <h2 className="g-section-heading">
+            <span>Remote computers</span>
+            <span className="g-badge g-nums">{remoteHosts.length}</span>
+          </h2>
+          <button
+            type="button"
+            className="g-btn-primary"
+            onClick={() => {
+              if (addOpen) {
+                resetHostForm();
+                setAddOpen(false);
+              } else {
+                openAddForm();
+              }
+            }}
+          >
+            {addOpen ? (editingHost ? 'Close edit form' : 'Close add form') : '+ Add computer'}
+          </button>
         </div>
 
-        {/* Section 1: This Computer · Remote Access */}
-        <section
-          aria-label="This Computer Remote Access"
-          style={{
-            padding: 14,
-            borderRadius: 'var(--g-radius-md)',
-            border: '1px solid var(--g-border)',
-            background: 'var(--g-bg-panel)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 12,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-            <div>
-              <strong>This Computer · Remote Access</strong>
-              <div style={{ fontSize: 11, color: 'var(--g-fg-3)', marginTop: 2 }}>
-                Allow trusted Grove instances to manage repositories under your configured roots using this machine&apos;s Git credentials.
-              </div>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-              <span
-                className={
-                  serverStatus?.running ? 'g-badge g-badge--add g-nums' : 'g-badge g-nums'
-                }
-              >
-                {serverStatus?.running ? `Listening · ${activeCount} connected` : 'Off'}
-              </span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={serverConfig.enabled}
-                aria-label="Allow remote connections"
-                className={serverConfig.enabled ? 'g-btn-primary' : 'g-btn-secondary'}
-                disabled={busy !== null}
-                onClick={toggleServer}
-              >
-                {serverConfig.enabled ? 'Enabled' : 'Disabled'}
-              </button>
-            </div>
-          </div>
-
-          {/* Port & Apply */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <label htmlFor="grove-remote-port" style={{ fontSize: 11.5, color: 'var(--g-fg-2)', width: 52 }}>
-              Port
-            </label>
-            <input
-              id="grove-remote-port"
-              aria-label="Remote access port"
-              type="number"
-              min={1}
-              max={65535}
-              className="g-input g-mono"
-              style={{ width: 96 }}
-              value={portInput}
-              onChange={(e) => setPortInput(e.target.value)}
-            />
-            <button
-              type="button"
-              className="g-btn-secondary"
-              disabled={busy !== null}
-              onClick={applyPort}
-            >
-              Apply
-            </button>
-          </div>
-
-          {/* Local Network Interfaces */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--g-fg-2)' }}>
-                Local Network Interfaces
-              </span>
-              <button
-                type="button"
-                className="g-btn-secondary"
-                disabled={busy !== null}
-                onClick={rescanInterfaces}
-              >
-                Rescan
-              </button>
-            </div>
-
-            {interfaces.length === 0 ? (
-              <span style={{ fontSize: 11.5, color: 'var(--g-fg-3)' }}>
-                No bindable network interfaces detected.
-              </span>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                {interfaces.map((iface) => {
-                  const checked = serverConfig.listenAddrs.some((a) => addrMatchesIp(a, iface.ip));
-                  const bindKey = `${iface.isIPv6 ? `[${iface.ip}]` : iface.ip}:${serverConfig.port || 29418}`;
-                  const bind = bindStatusByAddr.get(bindKey) ?? bindStatusByAddr.get(iface.ip);
-                  return (
-                    <label
-                      key={`${iface.interfaceName}-${iface.ip}`}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                        padding: '4px 6px',
-                        borderRadius: 'var(--g-radius-sm)',
-                        border: '1px solid var(--g-border)',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                        <input
-                          type="checkbox"
-                          aria-label={`Bind ${iface.ip} (${iface.label})`}
-                          checked={checked}
-                          disabled={busy !== null}
-                          onChange={() => void toggleInterfaceIp(iface.ip)}
-                        />
-                        <span className="g-mono">{iface.ip}</span>
-                        <span className="g-badge">{formatIfaceKind(iface.kind)}</span>
-                        <span className="g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
-                          {iface.interfaceName}
-                        </span>
-                      </span>
-                      {bind ? (
-                        bind.active ? (
-                          <span className="g-badge g-badge--add">Active</span>
-                        ) : (
-                          <span className="g-badge g-badge--del" title={bind.error}>
-                            {bind.error || 'Error'}
-                          </span>
-                        )
-                      ) : null}
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Manual bind addresses */}
-            {manualOnlyAddrs.length > 0 ? (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 2 }}>
-                {manualOnlyAddrs.map((addr) => {
-                  const bind = bindStatusByAddr.get(addr);
-                  return (
-                    <span
-                      key={addr}
-                      className={bind && !bind.active ? 'g-badge g-badge--del g-mono' : 'g-badge g-mono'}
-                      title={bind?.error}
-                    >
-                      {addr}
-                      <button
-                        type="button"
-                        aria-label={`Remove bind address ${addr}`}
-                        style={{ minHeight: 16, padding: '0 2px' }}
-                        onClick={() => void removeListenAddress(addr)}
-                      >
-                        <CloseIcon size={9} />
-                      </button>
-                    </span>
-                  );
-                })}
-              </div>
-            ) : null}
-
-            <div style={{ display: 'flex', gap: 8, marginTop: 2 }}>
-              <input
-                aria-label="Manual bind address"
-                className="g-input g-mono"
-                placeholder="192.168.1.5 or 192.168.1.5:29418"
-                value={manualAddr}
-                onChange={(e) => setManualAddr(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void addManualAddress();
-                }}
-              />
-              <button
-                type="button"
-                className="g-btn-secondary"
-                disabled={busy !== null || !manualAddr.trim()}
-                onClick={addManualAddress}
-              >
-                + Add
-              </button>
-            </div>
-
-            {hasWildcardWarning ? (
-              <div className="g-callout-warn" role="alert">
-                <WarnTriangleIcon size={12} />
-                <span>
-                  Binding <code>0.0.0.0</code> or <code>::</code> exposes the TLS port on all network interfaces, including public Wi-Fi.
-                </span>
-              </div>
-            ) : null}
-          </div>
-
-          {/* mTLS Fingerprint & Pairing Invite */}
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-              paddingTop: 8,
-              borderTop: '1px solid var(--g-border)',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
-                <ShieldCheckIcon size={12} />
-                <span style={{ color: 'var(--g-fg-2)' }}>mTLS Fingerprint:</span>
-                <code className="g-mono" title={serverStatus?.serverFp}>
-                  {shortFingerprint(serverStatus?.serverFp)}
-                </code>
-              </span>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                {serverConfig.listenAddrs.length > 1 ? (
-                  <select
-                    aria-label="Invite address"
-                    className="g-select g-mono"
-                    value={inviteAddr}
-                    onChange={(e) => setInviteAddr(e.target.value)}
-                  >
-                    <option value="">Auto address</option>
-                    {serverConfig.listenAddrs.map((a) => (
-                      <option key={a} value={a}>
-                        {a}
-                      </option>
-                    ))}
-                  </select>
-                ) : null}
-                <button
-                  type="button"
-                  className="g-btn-primary"
-                  disabled={busy !== null || !serverStatus?.running}
-                  onClick={generateInvite}
-                >
-                  <LinkIcon size={11} />
-                  <span>Generate Pairing Invite</span>
-                </button>
-              </div>
-            </div>
-
-            {serverStatus?.pairing?.active && serverStatus.pairing.inviteUri ? (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <input
-                  readOnly
-                  aria-label="Pairing invite URI"
-                  className="g-input g-mono"
-                  value={serverStatus.pairing.inviteUri}
-                  onFocus={(e) => e.currentTarget.select()}
-                />
-                {countdown ? (
-                  <span className="g-badge g-badge--pine g-nums" data-testid="pairing-countdown">
-                    {countdown}
-                  </span>
-                ) : null}
-                <button
-                  type="button"
-                  className="g-btn-secondary"
-                  onClick={() => copyText(serverStatus.pairing.inviteUri ?? '', 'pairing invite')}
-                >
-                  <CopyIcon size={11} />
-                  <span>Copy Invite</span>
-                </button>
-                <button
-                  type="button"
-                  className="g-btn-secondary"
-                  disabled={busy !== null}
-                  onClick={cancelInvite}
-                >
-                  Cancel
-                </button>
-              </div>
-            ) : null}
-          </div>
-
-          {/* Paired Devices */}
-          <div
-            style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 6,
-              paddingTop: 8,
-              borderTop: '1px solid var(--g-border)',
-            }}
-          >
-            <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--g-fg-2)' }}>
-              Paired Devices ({serverStatus?.trustedClients?.length ?? 0})
-            </span>
-            {!serverStatus?.trustedClients?.length ? (
-              <span style={{ fontSize: 11.5, color: 'var(--g-fg-3)' }}>
-                No paired devices yet. Generate a pairing invite to trust another computer.
-              </span>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {serverStatus.trustedClients.map((client) => {
-                  const live = activeClientMap.get(client.fingerprint);
-                  return (
-                    <div
-                      key={client.fingerprint}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                        padding: '6px 8px',
-                        borderRadius: 'var(--g-radius-sm)',
-                        border: '1px solid var(--g-border)',
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          <span style={{ fontWeight: 600 }}>{client.name || client.clientId}</span>
-                          {live ? (
-                            <span className="g-badge g-badge--add">Connected</span>
-                          ) : null}
-                        </div>
-                        <div className="g-mono g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
-                          {shortFingerprint(client.fingerprint)}
-                          {live?.remoteIp || client.lastRemoteIp
-                            ? ` · ${live?.remoteIp || client.lastRemoteIp}`
-                            : ''}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="g-btn-danger"
-                        disabled={busy !== null}
-                        onClick={() => void revokeClient(client.fingerprint, client.name)}
-                      >
-                        Revoke
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </section>
-
-        {/* Section 2: Remote Computers */}
-        <section
-          aria-label="Remote Computers"
-          style={{
-            padding: 14,
-            borderRadius: 'var(--g-radius-md)',
-            border: '1px solid var(--g-border)',
-            background: 'var(--g-bg-panel)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 12,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <strong>Remote Computers ({remoteHosts.length})</strong>
-            <button
-              type="button"
-              className="g-btn-primary"
-              onClick={() => {
-                if (addOpen) {
-                  resetHostForm();
-                  setAddOpen(false);
-                } else {
-                  openAddForm();
-                }
-              }}
-            >
-              {addOpen ? (editingHost ? 'Close Edit Form' : 'Close Add Form') : '+ Add Computer'}
-            </button>
-          </div>
-
-          {/* Inline Add / Edit Computer panel */}
+        <div className="g-settings-surface">
+          {/* Inline Add / Edit Computer drawer */}
           {addOpen ? (
-            <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 10,
-                padding: '10px 0',
-                borderTop: '1px solid var(--g-border)',
-                borderBottom: '1px solid var(--g-border)',
-              }}
-            >
+            <div className="g-settings-drawer">
               {editingHost ? (
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                   <strong style={{ fontSize: 12.5 }}>
@@ -1362,9 +977,8 @@ export function RemoteSettingsView({ onClose }: RemoteSettingsViewProps) {
                   {probeResult ? (
                     <div
                       style={{
-                        padding: '8px 10px',
-                        borderRadius: 'var(--g-radius-sm)',
-                        border: '1px solid var(--g-border)',
+                        paddingTop: 8,
+                        borderTop: '1px solid var(--g-border)',
                         fontSize: 11.5,
                         display: 'flex',
                         flexDirection: 'column',
@@ -1372,7 +986,7 @@ export function RemoteSettingsView({ onClose }: RemoteSettingsViewProps) {
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <span className="g-badge g-badge--pine g-mono">
+                        <span className="g-badge g-badge--remote g-mono">
                           {probeResult.probe.os}/{probeResult.probe.arch}
                         </span>
                         <span className="g-badge">{probeResult.plan.action}</span>
@@ -1427,113 +1041,510 @@ export function RemoteSettingsView({ onClose }: RemoteSettingsViewProps) {
             </div>
           ) : null}
 
-          {/* Configured Remote Hosts List */}
+          {/* Configured Remote Hosts List (flush hairline rows) */}
           {remoteHosts.length === 0 ? (
-            <span style={{ fontSize: 11.5, color: 'var(--g-fg-3)' }}>
-              No remote computers configured. Add a macOS/Windows Peer or a Linux SSH server to manage its repositories alongside local ones.
-            </span>
+            <div className="g-settings-row">
+              <span style={{ fontSize: 11.5, color: 'var(--g-fg-3)' }}>
+                No remote computers configured. Add a macOS/Windows Peer or a Linux SSH server to manage its repositories alongside local ones.
+              </span>
+            </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {remoteHosts.map((host) => {
-                const enabled = host.config?.enabled ?? host.status !== 'offline';
-                const osLabel = host.meta.os
-                  ? `${host.meta.os}${host.meta.arch ? `/${host.meta.arch}` : ''}`
-                  : host.meta.kind.toUpperCase();
-                return (
-                  <div
-                    key={host.meta.id}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                      padding: '8px 10px',
-                      borderRadius: 'var(--g-radius-sm)',
-                      border: '1px solid var(--g-border)',
-                    }}
-                  >
-                    <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <HostOsIcon os={host.meta.os} kind={host.meta.kind} />
-                        <span style={{ fontWeight: 600 }}>{host.meta.name}</span>
-                        <span className="g-badge">{host.meta.kind.toUpperCase()}</span>
-                        <span className="g-badge g-mono">{osLabel}</span>
-                        <span className={statusBadgeClass(host.status)}>{host.status}</span>
-                        {host.versionBehind && host.meta.version ? (
-                          <span className="g-badge g-badge--mod g-mono">
-                            v{host.meta.version.replace(/^v/, '')} ↑
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="g-mono g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
-                        {host.meta.address || host.config?.sshTarget || host.config?.address || host.meta.id}
-                        {host.status === 'online' ? ` · ${host.repos.length} repos` : ''}
-                        {host.config?.roots?.length
-                          ? ` · ${host.config.roots.length} ${host.config.roots.length === 1 ? 'dir' : 'dirs'}`
-                          : ''}
-                        {host.lastError ? ` · ${host.lastError}` : ''}
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="g-btn-secondary"
-                        aria-label={`Edit ${host.meta.name}`}
-                        disabled={busy !== null}
-                        onClick={() => openEditHost(host)}
-                      >
-                        Edit
-                      </button>
-                      {host.meta.kind === 'ssh' && host.versionBehind ? (
-                        <button
-                          type="button"
-                          className="g-btn-primary"
-                          disabled={busy !== null}
-                          onClick={() => void runHostAction(host.meta.id, 'remote.upgradeHost', 'Upgrade')}
-                        >
-                          Upgrade
-                        </button>
+            remoteHosts.map((host) => {
+              const enabled = host.config?.enabled ?? host.status !== 'offline';
+              const kindLabel = host.meta.kind === 'peer' ? 'Peer' : 'SSH';
+              const osLabel = host.meta.os
+                ? `${host.meta.os}${host.meta.arch ? `/${host.meta.arch}` : ''}`
+                : kindLabel;
+              return (
+                <div key={host.meta.id} className="g-settings-row g-settings-row--interactive">
+                  <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <HostOsIcon os={host.meta.os} kind={host.meta.kind} />
+                      <span style={{ fontWeight: 600 }}>{host.meta.name}</span>
+                      <span className="g-badge">{kindLabel}</span>
+                      <span className="g-badge g-mono">{osLabel}</span>
+                      <span className={statusBadgeClass(host.status)}>{host.status}</span>
+                      {host.versionBehind && host.meta.version ? (
+                        <span className="g-badge g-badge--mod g-mono">
+                          v{host.meta.version.replace(/^v/, '')} ↑
+                        </span>
                       ) : null}
-                      <button
-                        type="button"
-                        className="g-btn-secondary"
-                        disabled={busy !== null}
-                        onClick={() =>
-                          void runHostAction(
-                            host.meta.id,
-                            host.status === 'online' ? 'remote.disconnectHost' : 'remote.reconnectHost',
-                            host.status === 'online' ? 'Disconnect' : 'Reconnect',
-                          )
-                        }
-                      >
-                        {host.status === 'online' ? 'Disconnect' : 'Reconnect'}
-                      </button>
-                      <button
-                        type="button"
-                        className="g-btn-secondary"
-                        aria-label={`${enabled ? 'Disable' : 'Enable'} ${host.meta.name}`}
-                        disabled={busy !== null}
-                        onClick={() => void toggleHostEnabled(host)}
-                      >
-                        {enabled ? 'Disable' : 'Enable'}
-                      </button>
-                      <button
-                        type="button"
-                        className="g-btn-danger"
-                        aria-label={`Remove ${host.meta.name}`}
-                        disabled={busy !== null}
-                        onClick={() => void removeHost(host)}
-                      >
-                        <TrashIcon size={11} />
-                      </button>
+                    </div>
+                    <div className="g-mono g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
+                      {host.meta.address || host.config?.sshTarget || host.config?.address || host.meta.id}
+                      {host.status === 'online' ? ` · ${host.repos.length} repos` : ''}
+                      {host.config?.roots?.length
+                        ? ` · ${host.config.roots.length} ${host.config.roots.length === 1 ? 'dir' : 'dirs'}`
+                        : ''}
+                      {host.lastError ? ` · ${host.lastError}` : ''}
                     </div>
                   </div>
-                );
-              })}
-            </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="g-btn-secondary"
+                      aria-label={`Edit ${host.meta.name}`}
+                      disabled={busy !== null}
+                      onClick={() => openEditHost(host)}
+                    >
+                      Edit
+                    </button>
+                    {host.meta.kind === 'ssh' && host.versionBehind ? (
+                      <button
+                        type="button"
+                        className="g-btn-primary"
+                        disabled={busy !== null}
+                        onClick={() => void runHostAction(host.meta.id, 'remote.upgradeHost', 'Upgrade')}
+                      >
+                        Upgrade
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="g-btn-secondary"
+                      disabled={busy !== null}
+                      onClick={() =>
+                        void runHostAction(
+                          host.meta.id,
+                          host.status === 'online' ? 'remote.disconnectHost' : 'remote.reconnectHost',
+                          host.status === 'online' ? 'Disconnect' : 'Reconnect',
+                        )
+                      }
+                    >
+                      {host.status === 'online' ? 'Disconnect' : 'Reconnect'}
+                    </button>
+                    <button
+                      type="button"
+                      className="g-btn-secondary"
+                      aria-label={`${enabled ? 'Disable' : 'Enable'} ${host.meta.name}`}
+                      disabled={busy !== null}
+                      onClick={() => void toggleHostEnabled(host)}
+                    >
+                      {enabled ? 'Disable' : 'Enable'}
+                    </button>
+                    <button
+                      type="button"
+                      className="g-btn-danger"
+                      aria-label={`Remove ${host.meta.name}`}
+                      disabled={busy !== null}
+                      onClick={() => void removeHost(host)}
+                    >
+                      <TrashIcon size={11} />
+                    </button>
+                  </div>
+                </div>
+              );
+            })
           )}
-        </section>
+        </div>
+      </section>
+
+      {/* Section 2: Share this computer (Peer mTLS) */}
+      <section className="g-settings-section" aria-label="Share this computer">
+        <div className="g-settings-section-bar">
+          <h2 className="g-section-heading">Share this computer (Peer mTLS)</h2>
+        </div>
+
+        <div className="g-settings-surface">
+          {/* Compact master toggle row (only visible row when sharing is Off) */}
+          <div className="g-settings-row">
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 600 }}>Allow remote connections</div>
+              <div style={{ fontSize: 11, color: 'var(--g-fg-3)', marginTop: 2 }}>
+                Allow trusted Grove instances to manage repositories under your configured roots using this machine&apos;s Git credentials.
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              {serverConfig.enabled ? (
+                serverStatus?.running ? (
+                  <>
+                    <span className="g-badge g-badge--add">Listening</span>
+                    <span className="g-badge g-nums">{activeCount} active</span>
+                  </>
+                ) : (
+                  <span className="g-badge g-badge--mod">Starting</span>
+                )
+              ) : (
+                <span className="g-badge">Off</span>
+              )}
+              <button
+                type="button"
+                role="switch"
+                aria-checked={serverConfig.enabled}
+                aria-label="Allow remote connections"
+                className={serverConfig.enabled ? 'g-btn-primary' : 'g-btn-secondary'}
+                disabled={busy !== null}
+                onClick={toggleServer}
+              >
+                {serverConfig.enabled ? 'Enabled' : 'Disabled'}
+              </button>
+            </div>
+          </div>
+
+          {serverConfig.enabled ? (
+            <>
+              {/* Compact listening summary + Generate pairing invite */}
+              <div className="g-settings-row g-settings-row--stack">
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', minWidth: 0 }}>
+                    <span className="g-mono" style={{ fontSize: 11.5, color: 'var(--g-fg-1)' }}>
+                      {listenSummary}
+                    </span>
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        fontSize: 11.5,
+                        color: 'var(--g-fg-2)',
+                      }}
+                    >
+                      <ShieldCheckIcon size={12} />
+                      <code className="g-mono" title={serverStatus?.serverFp}>
+                        {shortFingerprint(serverStatus?.serverFp)}
+                      </code>
+                    </span>
+                  </div>
+
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    {serverConfig.listenAddrs.length > 1 ? (
+                      <select
+                        aria-label="Invite address"
+                        className="g-select g-mono"
+                        value={inviteAddr}
+                        onChange={(e) => setInviteAddr(e.target.value)}
+                      >
+                        <option value="">Auto address</option>
+                        {serverConfig.listenAddrs.map((a) => (
+                          <option key={a} value={a}>
+                            {a}
+                          </option>
+                        ))}
+                      </select>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="g-btn-primary"
+                      disabled={busy !== null || !serverStatus?.running}
+                      onClick={generateInvite}
+                    >
+                      <LinkIcon size={11} />
+                      <span>Generate pairing invite</span>
+                    </button>
+                  </div>
+                </div>
+
+                {serverStatus?.pairing?.active && serverStatus.pairing.inviteUri ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <input
+                      readOnly
+                      aria-label="Pairing invite URI"
+                      className="g-input g-mono"
+                      value={serverStatus.pairing.inviteUri}
+                      onFocus={(e) => e.currentTarget.select()}
+                    />
+                    {countdown ? (
+                      <span className="g-badge g-badge--pine g-nums" data-testid="pairing-countdown">
+                        {countdown}
+                      </span>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="g-btn-secondary"
+                      onClick={() => copyText(serverStatus.pairing.inviteUri ?? '', 'pairing invite')}
+                    >
+                      <CopyIcon size={11} />
+                      <span>Copy invite</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="g-btn-secondary"
+                      disabled={busy !== null}
+                      onClick={cancelInvite}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Collapsible Disclosure: Network & port */}
+              <div className="g-settings-row" style={{ padding: 0 }}>
+                <button
+                  type="button"
+                  className="g-disclosure-btn"
+                  aria-expanded={networkOpen}
+                  onClick={() => setNetworkOpen((v) => !v)}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    {networkOpen ? <ChevronDownIcon size={10} /> : <ChevronRightIcon size={10} />}
+                    <span>Network &amp; port</span>
+                  </span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    {hasWildcardWarning ? (
+                      <span className="g-badge g-badge--mod">Wildcard bind</span>
+                    ) : null}
+                    <span className="g-mono" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
+                      Port {serverConfig.port || 29418}
+                    </span>
+                    <span className="g-badge g-nums">
+                      {interfaces.length} {interfaces.length === 1 ? 'interface' : 'interfaces'}
+                    </span>
+                  </span>
+                </button>
+              </div>
+
+              {networkOpen ? (
+                <div className="g-settings-drawer">
+                  {/* Port & Apply */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <label
+                      htmlFor="grove-remote-port"
+                      style={{ fontSize: 11.5, color: 'var(--g-fg-2)', width: 52 }}
+                    >
+                      Port
+                    </label>
+                    <input
+                      id="grove-remote-port"
+                      aria-label="Remote access port"
+                      type="number"
+                      min={1}
+                      max={65535}
+                      className="g-input g-mono"
+                      style={{ width: 96 }}
+                      value={portInput}
+                      onChange={(e) => setPortInput(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="g-btn-secondary"
+                      disabled={busy !== null}
+                      onClick={applyPort}
+                    >
+                      Apply
+                    </button>
+                  </div>
+
+                  {/* Local Network Interfaces */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--g-fg-2)' }}>
+                        Local network interfaces
+                      </span>
+                      <button
+                        type="button"
+                        className="g-btn-secondary"
+                        disabled={busy !== null}
+                        onClick={rescanInterfaces}
+                      >
+                        Rescan
+                      </button>
+                    </div>
+
+                    {interfaces.length === 0 ? (
+                      <span style={{ fontSize: 11.5, color: 'var(--g-fg-3)' }}>
+                        No bindable network interfaces detected.
+                      </span>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column' }}>
+                        {interfaces.map((iface) => {
+                          const checked = serverConfig.listenAddrs.some((a) => addrMatchesIp(a, iface.ip));
+                          const bindKey = `${iface.isIPv6 ? `[${iface.ip}]` : iface.ip}:${serverConfig.port || 29418}`;
+                          const bind = bindStatusByAddr.get(bindKey) ?? bindStatusByAddr.get(iface.ip);
+                          return (
+                            <label
+                              key={`${iface.interfaceName}-${iface.ip}`}
+                              className="g-settings-list-row"
+                              style={{ cursor: 'pointer' }}
+                            >
+                              <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Bind ${iface.ip} (${iface.label})`}
+                                  checked={checked}
+                                  disabled={busy !== null}
+                                  onChange={() => void toggleInterfaceIp(iface.ip)}
+                                />
+                                <span className="g-mono">{iface.ip}</span>
+                                <span className="g-badge">{formatIfaceKind(iface.kind)}</span>
+                                <span className="g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
+                                  {iface.interfaceName}
+                                </span>
+                              </span>
+                              {bind ? (
+                                bind.active ? (
+                                  <span className="g-badge g-badge--add">Active</span>
+                                ) : (
+                                  <span className="g-badge g-badge--del" title={bind.error}>
+                                    {bind.error || 'Error'}
+                                  </span>
+                                )
+                              ) : null}
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Manual bind addresses */}
+                    {manualOnlyAddrs.length > 0 ? (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 2 }}>
+                        {manualOnlyAddrs.map((addr) => {
+                          const bind = bindStatusByAddr.get(addr);
+                          return (
+                            <span
+                              key={addr}
+                              className={bind && !bind.active ? 'g-badge g-badge--del g-mono' : 'g-badge g-mono'}
+                              title={bind?.error}
+                            >
+                              {addr}
+                              <button
+                                type="button"
+                                aria-label={`Remove bind address ${addr}`}
+                                style={{ minHeight: 16, padding: '0 2px' }}
+                                onClick={() => void removeListenAddress(addr)}
+                              >
+                                <CloseIcon size={9} />
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+
+                    <div style={{ display: 'flex', gap: 8, marginTop: 2 }}>
+                      <input
+                        aria-label="Manual bind address"
+                        className="g-input g-mono"
+                        placeholder="192.168.1.5 or 192.168.1.5:29418"
+                        value={manualAddr}
+                        onChange={(e) => setManualAddr(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void addManualAddress();
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="g-btn-secondary"
+                        disabled={busy !== null || !manualAddr.trim()}
+                        onClick={addManualAddress}
+                      >
+                        + Add
+                      </button>
+                    </div>
+
+                    {hasWildcardWarning ? (
+                      <div className="g-callout-warn" role="alert">
+                        <WarnTriangleIcon size={12} />
+                        <span>
+                          Binding <code>0.0.0.0</code> or <code>::</code> exposes the TLS port on all network interfaces, including public Wi-Fi.
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Collapsible Disclosure: Paired devices */}
+              <div className="g-settings-row" style={{ padding: 0 }}>
+                <button
+                  type="button"
+                  className="g-disclosure-btn"
+                  aria-expanded={pairedDevicesOpen}
+                  onClick={() => setPairedDevicesOpen((v) => !v)}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    {pairedDevicesOpen ? <ChevronDownIcon size={10} /> : <ChevronRightIcon size={10} />}
+                    <span>Paired devices</span>
+                  </span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    {activeCount > 0 ? (
+                      <span className="g-badge g-badge--add g-nums">{activeCount} connected</span>
+                    ) : null}
+                    <span className="g-badge g-nums">{trustedCount}</span>
+                  </span>
+                </button>
+              </div>
+
+              {pairedDevicesOpen ? (
+                <div className="g-settings-drawer">
+                  {!serverStatus?.trustedClients?.length ? (
+                    <span style={{ fontSize: 11.5, color: 'var(--g-fg-3)' }}>
+                      No paired devices yet. Generate a pairing invite to trust another computer.
+                    </span>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column' }}>
+                      {serverStatus.trustedClients.map((client) => {
+                        const live = activeClientMap.get(client.fingerprint);
+                        return (
+                          <div key={client.fingerprint} className="g-settings-list-row">
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                <span style={{ fontWeight: 600 }}>{client.name || client.clientId}</span>
+                                {live ? <span className="g-badge g-badge--add">Connected</span> : null}
+                              </div>
+                              <div className="g-mono g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
+                                {shortFingerprint(client.fingerprint)}
+                                {live?.remoteIp || client.lastRemoteIp
+                                  ? ` · ${live?.remoteIp || client.lastRemoteIp}`
+                                  : ''}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="g-btn-danger"
+                              disabled={busy !== null}
+                              onClick={() => void revokeClient(client.fingerprint, client.name)}
+                            >
+                              Revoke
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      </section>
+    </>
+  );
+
+  if (embedded) {
+    return <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>{sections}</div>;
+  }
+
+  return (
+    <div className="g-settings-page">
+      <div className="g-settings-container">
+        <div className="g-settings-header">
+          <div className="g-settings-title">
+            <RemoteGlobeIcon size={15} />
+            <h1>Grove: Remote Computers &amp; Access</h1>
+          </div>
+          {onClose ? (
+            <button
+              type="button"
+              className="g-icon-btn"
+              aria-label="Close Remote Settings"
+              onClick={onClose}
+            >
+              <CloseIcon size={11} />
+            </button>
+          ) : null}
+        </div>
+        {sections}
       </div>
     </div>
   );

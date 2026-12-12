@@ -6,12 +6,16 @@ import {
   ContextMoreIcon,
   FetchIcon,
   GroveLogo,
+  HostLinuxIcon,
+  HostMacIcon,
+  HostWindowsIcon,
   IgnoreWhitespaceIcon,
   InvisiblesIcon,
   MoreIcon,
   PullIcon,
   PushIcon,
   RailToggleIcon,
+  RemoteGlobeIcon,
   SideBySideIcon,
   StashIcon,
   WordWrapIcon,
@@ -48,16 +52,27 @@ function prevContext(cur: number): number {
   return Math.floor(cur / 2);
 }
 
+function RemoteHostIcon({ kind, os, size = 10 }: { kind?: string; os?: string; size?: number }) {
+  const low = (os || '').toLowerCase();
+  if (kind === 'ssh' || low === 'linux') return <HostLinuxIcon size={size} />;
+  if (low === 'windows') return <HostWindowsIcon size={size} />;
+  if (low === 'darwin' || low === 'macos') return <HostMacIcon size={size} />;
+  return <RemoteGlobeIcon size={size} />;
+}
+
 export function TopToolbar({ onRefresh }: TopToolbarProps) {
   const repoPath = useEffectiveRepoPath();
   const repoName = useWorkbenchSlice('repoName');
   const hostId = useWorkbenchSlice('hostId');
   const hostName = useWorkbenchSlice('hostName');
+  const hostKind = useWorkbenchSlice('hostKind');
+  const init = useWorkbenchSlice('init');
   const snapshot = useWorkbenchSlice('snapshot');
   const railOpen = useWorkbenchSlice('railOpen');
   const diffOptions = useWorkbenchSlice('diffOptions');
   const batchProgress = useWorkbenchSlice('batchProgress');
   const isRemoteHost = Boolean(hostId && hostId !== 'local');
+  const hostOs = init && (init.hostId || 'local') === (hostId || 'local') ? init.hostOs : undefined;
 
   const [pullMenuOpen, setPullMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -90,7 +105,11 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
   }
 
   return (
-    <header className="g-toolbar" role="banner">
+    <header
+      className={`g-toolbar${isRemoteHost ? ' is-remote-host' : ''}`}
+      role="banner"
+      data-remote-host={isRemoteHost ? 'true' : undefined}
+    >
       {/* Left: Rail toggle + Git remote/stash actions */}
       <div className="g-toolbar-group">
         <button
@@ -184,17 +203,18 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
       {/* Center: Inset Status Capsule */}
       <button
         type="button"
-        className="g-status-capsule"
+        className={`g-status-capsule${isRemoteHost ? ' is-remote-host' : ''}`}
         title="Switch repository, worktree, or branch"
         onClick={() => openQuickPick('repo')}
       >
         <GroveLogo size={14} />
         {isRemoteHost ? (
           <span
-            className="g-badge g-badge--pine"
+            className="g-badge g-badge--remote"
             title={`Remote host: ${hostName || hostId}`}
             data-testid="remote-host-pill"
           >
+            <RemoteHostIcon kind={hostKind} os={hostOs} size={10} />
             {hostName || hostId}
           </span>
         ) : null}

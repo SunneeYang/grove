@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AuthSettingsView } from './components/AuthSettingsView';
 import { ChangesStage } from './components/ChangesStage';
 import { CommitGraphStage } from './components/CommitGraphStage';
 import { CompareStage } from './components/CompareStage';
 import { ConflictBanner } from './components/ConflictBanner';
+import { ControlSettingsPanel } from './components/ControlSettingsPanel';
 import { GitFlowDialog } from './components/GitFlowDialog';
 import { HealthDialog } from './components/HealthDialog';
-import { RemoteSettingsView } from './components/RemoteSettingsView';
 import { RepoNavigator } from './components/RepoNavigator';
 import { TopToolbar } from './components/TopToolbar';
 import { DiffLensRouter } from './lenses/DiffLensRouter';
@@ -437,7 +436,7 @@ export function App() {
   if (init.view === 'auth') {
     return (
       <div className="g-shell" data-view="auth">
-        <AuthSettingsView />
+        <ControlSettingsPanel initialTab="auth" />
       </div>
     );
   }
@@ -445,7 +444,7 @@ export function App() {
   if (init.view === 'remote') {
     return (
       <div className="g-shell" data-view="remote">
-        <RemoteSettingsView />
+        <ControlSettingsPanel initialTab="remote" />
       </div>
     );
   }
@@ -504,7 +503,10 @@ export function App() {
             style={{ maxWidth: 740, height: '85vh' }}
             onClick={(e) => e.stopPropagation()}
           >
-            <AuthSettingsView onClose={() => patchWorkbenchState({ authModalOpen: false })} />
+            <ControlSettingsPanel
+              initialTab="auth"
+              onClose={() => patchWorkbenchState({ authModalOpen: false })}
+            />
           </div>
         </div>
       ) : null}

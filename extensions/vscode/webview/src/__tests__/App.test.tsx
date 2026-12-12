@@ -111,6 +111,12 @@ describe('App view routing and RPC bridge', () => {
     await waitFor(() => {
       expect(container.querySelector('[data-view="auth"]')).toBeTruthy();
       expect(screen.getByText('Grove: Git & Auth')).toBeTruthy();
+      expect(screen.getByRole('tab', { name: /Git & Auth/i }).getAttribute('aria-selected')).toBe(
+        'true',
+      );
+      expect(
+        screen.getByRole('tab', { name: /Hosts & Sharing/i }).getAttribute('aria-selected'),
+      ).toBe('false');
     });
   });
 

@@ -37,6 +37,11 @@
   --g-pine-border: rgba(20, 184, 166, 0.48);
   --g-selection: rgba(20, 184, 166, 0.26);
 
+  /* Remote host guardrail tokens (Uplink Blue, synced with GUI/TUI) */
+  --g-host-remote: #60a5fa;
+  --g-host-remote-soft: rgba(96, 165, 250, 0.13);
+  --g-host-remote-border: rgba(96, 165, 250, 0.36);
+
   /* Diff & Git semantic accents (synced with cmd/grove-gui/theme/theme.go darkPalette) */
   --g-add: #34d399;
   --g-add-bg: rgba(52, 211, 153, 0.13);
@@ -110,6 +115,11 @@ body.vscode-light {
   --g-pine-border: rgba(13, 148, 136, 0.45);
   --g-selection: rgba(13, 148, 136, 0.22);
 
+  /* Remote host guardrail tokens (Uplink Blue, light theme) */
+  --g-host-remote: #1d4ed8;
+  --g-host-remote-soft: rgba(29, 78, 216, 0.10);
+  --g-host-remote-border: rgba(29, 78, 216, 0.30);
+
   /* Light semantic accents (lightPalette in theme.go) */
   --g-add: #1a7f37;
   --g-add-bg: rgba(26, 127, 55, 0.1);
@@ -170,6 +180,7 @@ body.vscode-high-contrast-light {
   --g-border-strong: var(--vscode-contrastBorder, currentColor);
   --g-border-input: var(--vscode-contrastBorder, currentColor);
   --g-pine-border: var(--vscode-contrastActiveBorder, var(--g-pine));
+  --g-host-remote-border: var(--vscode-contrastActiveBorder, var(--g-host-remote));
 }
 
 *,
@@ -257,7 +268,9 @@ button:active:not(:disabled) {
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
-textarea:focus-visible {
+textarea:focus-visible,
+summary:focus-visible,
+[tabindex]:focus-visible {
   outline: 1px solid var(--g-pine);
   outline-offset: -1px;
 }
@@ -311,6 +324,10 @@ button:disabled {
   background: var(--g-bg-toolbar);
   border-bottom: 1px solid var(--g-border);
   user-select: none;
+}
+
+.g-toolbar.is-remote-host {
+  box-shadow: inset 0 2px 0 var(--g-host-remote);
 }
 
 .g-toolbar-group {
@@ -374,6 +391,14 @@ button:disabled {
   background: var(--g-bg-input);
 }
 
+.g-status-capsule.is-remote-host {
+  border-color: var(--g-host-remote-border);
+}
+
+.g-status-capsule.is-remote-host:hover {
+  border-color: var(--g-host-remote);
+}
+
 .g-kbd {
   font-family: var(--g-font-mono);
   font-size: 10px;
@@ -403,6 +428,12 @@ button:disabled {
   background: var(--g-pine-soft);
   color: var(--g-pine);
   border: 1px solid var(--g-pine-border);
+}
+
+.g-badge--remote {
+  background: var(--g-host-remote-soft);
+  color: var(--g-host-remote);
+  border: 1px solid var(--g-host-remote-border);
 }
 
 .g-badge--add {
@@ -1035,6 +1066,194 @@ button:disabled {
   background: var(--g-pine-soft);
   border: 1px solid var(--g-pine-border);
   pointer-events: none;
+}
+
+/* Unified Control Settings (Flush Hairline Surfaces — zero card-in-card) */
+.g-settings-page {
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  padding: 18px;
+  background: var(--g-bg-canvas);
+}
+
+.g-settings-container {
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.g-settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.g-settings-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.g-settings-title h1 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--g-fg-1);
+}
+
+.g-settings-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--g-bg-panel);
+  border: 1px solid var(--g-border);
+  border-radius: var(--g-radius-md);
+  align-self: flex-start;
+}
+
+.g-settings-tabs > button {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 11px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: var(--g-radius-sm);
+  color: var(--g-fg-2);
+  transition: background-color 120ms var(--g-ease), color 120ms var(--g-ease), border-color 120ms var(--g-ease);
+}
+
+.g-settings-tabs > button:hover:not(:disabled) {
+  color: var(--g-fg-1);
+}
+
+.g-settings-tabs > button.is-active {
+  background: var(--g-pine-soft);
+  color: var(--g-pine);
+  border-color: var(--g-pine-border);
+  font-weight: 600;
+}
+
+.g-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.g-settings-section-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.g-section-heading {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--g-fg-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.g-settings-scope-note {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--g-fg-3);
+}
+
+.g-settings-surface {
+  border: 1px solid var(--g-border);
+  border-radius: var(--g-radius-lg);
+  background: var(--g-bg-panel);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.g-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  min-width: 0;
+}
+
+.g-settings-row + .g-settings-row,
+.g-settings-row + .g-settings-drawer,
+.g-settings-drawer + .g-settings-row,
+.g-settings-drawer + .g-settings-drawer {
+  border-top: 1px solid var(--g-border);
+}
+
+.g-settings-row--interactive {
+  transition: background-color 120ms var(--g-ease);
+}
+
+.g-settings-row--interactive:hover {
+  background: var(--g-bg-hover);
+}
+
+.g-settings-row--stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.g-settings-drawer {
+  padding: 12px 14px;
+  background: var(--g-bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.g-disclosure-btn {
+  width: 100%;
+  min-height: 36px;
+  padding: 8px 14px;
+  border-radius: 0;
+  border: 0;
+  justify-content: space-between;
+  color: var(--g-fg-1);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color 120ms var(--g-ease);
+}
+
+.g-disclosure-btn:active:not(:disabled) {
+  transform: none;
+}
+
+.g-settings-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 0;
+  min-width: 0;
+}
+
+.g-settings-list-row + .g-settings-list-row {
+  border-top: 1px solid var(--g-border);
+}
+
+.g-callout-ok {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--g-radius-sm);
+  background: var(--g-add-bg);
+  color: var(--g-add);
+  font-size: 11.5px;
 }
 
 /* Respect reduced motion */

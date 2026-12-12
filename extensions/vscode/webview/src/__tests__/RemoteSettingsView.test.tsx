@@ -198,28 +198,45 @@ describe('RemoteSettingsView and remote host UI', () => {
     render(<RemoteSettingsView />);
 
     await waitFor(() => {
-      expect(screen.getByText('Listening · 1 connected')).toBeTruthy();
-      expect(screen.getByText('100.64.0.12')).toBeTruthy();
-      expect(screen.getByText('MacBook Air')).toBeTruthy();
+      expect(screen.getByText('Listening')).toBeTruthy();
+      expect(screen.getByText('1 active')).toBeTruthy();
+      expect(screen.getByText('100.64.0.12:29418')).toBeTruthy();
       expect(screen.getByText('Linux Build Server')).toBeTruthy();
       expect(screen.getByText('Upgrade')).toBeTruthy();
     });
 
-    // Manual bind 0.0.0.0 shows wildcard warning banner
+    // Section order: Remote computers renders BEFORE Share this computer
+    const remoteSection = screen.getByRole('region', { name: 'Remote computers' });
+    const shareSection = screen.getByRole('region', { name: 'Share this computer' });
+    expect(
+      Boolean(remoteSection.compareDocumentPosition(shareSection) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+
+    // Progressive disclosure: Network & port and Paired devices start collapsed when On
+    expect(screen.queryByLabelText('Manual bind address')).toBeNull();
+    expect(screen.queryByText('MacBook Air')).toBeNull();
+
+    // Expand Network & port disclosure -> verify interface and 0.0.0.0 wildcard warning
+    fireEvent.click(screen.getByRole('button', { name: /Network & port/i }));
+    expect(screen.getByText('100.64.0.12')).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Manual bind address'), {
       target: { value: '0.0.0.0' },
     });
     expect(screen.getByRole('alert').textContent).toContain('0.0.0.0');
 
+    // Expand Paired devices disclosure -> verify trusted client is listed
+    fireEvent.click(screen.getByRole('button', { name: /Paired devices/i }));
+    expect(screen.getByText('MacBook Air')).toBeTruthy();
+
     // Generate pairing invite shows invite URI + countdown
-    fireEvent.click(screen.getByText('Generate Pairing Invite'));
+    fireEvent.click(screen.getByText('Generate pairing invite'));
     await waitFor(() => {
       expect(screen.getByLabelText('Pairing invite URI')).toBeTruthy();
       expect(screen.getByTestId('pairing-countdown')).toBeTruthy();
     });
 
-    // Open Add Computer -> Linux Server (SSH) -> validate '-' target -> Probe Server
-    fireEvent.click(screen.getByText('+ Add Computer'));
+    // Open Add computer -> Linux Server (SSH) -> validate '-' target -> Probe Server
+    fireEvent.click(screen.getByText('+ Add computer'));
     fireEvent.click(screen.getByRole('tab', { name: /Linux Server \(SSH\)/i }));
 
     const sshInput = screen.getByLabelText('SSH Target');
@@ -295,9 +312,30 @@ describe('RemoteSettingsView and remote host UI', () => {
     await waitFor(() => {
       expect(container.querySelector('[data-view="remote"]')).toBeTruthy();
       expect(screen.getByText('Grove: Remote Computers & Access')).toBeTruthy();
+      expect(screen.getByRole('tab', { name: /Hosts & Sharing/i }).getAttribute('aria-selected')).toBe(
+        'true',
+      );
     });
 
-    // Switch to remote workbench view and verify host pill renders
+    // Peer sharing is Off (enabled: false) -> collapsed to 1 toggle row
+    expect(screen.getByText('Off')).toBeTruthy();
+    expect(screen.queryByText('Generate pairing invite')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Network & port/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Paired devices/i })).toBeNull();
+    expect(screen.queryByLabelText('Remote access port')).toBeNull();
+
+    // Seamless 2-tab switching between Hosts & Sharing and Git & Auth
+    fireEvent.click(screen.getByRole('tab', { name: /Git & Auth/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Grove: Git & Auth')).toBeTruthy();
+      expect(screen.getByText('Applies to Git commands on this computer.')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('tab', { name: /Hosts & Sharing/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Grove: Remote Computers & Access')).toBeTruthy();
+    });
+
+    // Switch to remote workbench view and verify Uplink Blue guardrail on TopToolbar + RepoNavigator
     sendHostMessage({
       type: 'init',
       view: 'workbench',
@@ -307,11 +345,20 @@ describe('RemoteSettingsView and remote host UI', () => {
       hostId: 'win-dev',
       hostName: 'Windows Workstation',
       hostKind: 'peer',
+      hostOs: 'windows',
       initialMode: 'graph',
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId('remote-host-pill').textContent).toBe('Windows Workstation');
+      const pill = screen.getByTestId('remote-host-pill');
+      expect(pill.textContent).toBe('Windows Workstation');
+      expect(pill.className).toContain('g-badge--remote');
+      expect(pill.className).not.toContain('g-badge--pine');
+      expect(container.querySelector('header.g-toolbar.is-remote-host')).toBeTruthy();
+      expect(container.querySelector('button.g-status-capsule.is-remote-host')).toBeTruthy();
+      const railBadge = screen.getByTestId('rail-remote-host-badge');
+      expect(railBadge.className).toContain('g-badge--remote');
+      expect(railBadge.textContent).toBe('Windows Workstation');
     });
   });
 
@@ -385,7 +432,7 @@ describe('RemoteSettingsView and remote host UI', () => {
     });
 
     // 1. Pair Peer with added root + uncommitted draft included verbatim on submit
-    fireEvent.click(screen.getByText('+ Add Computer'));
+    fireEvent.click(screen.getByText('+ Add computer'));
     fireEvent.change(screen.getByLabelText('Pairing Invite URI'), {
       target: { value: 'grove-pair://100.64.0.30:29418?fp=sha256:abcdef1234567890&s=secret123' },
     });

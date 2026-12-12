@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { RepoNavigator } from '../components/RepoNavigator';
 import { getWorkbenchState, patchWorkbenchState } from '../store/useWorkbenchStore';
@@ -114,5 +114,33 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
     const initItem = screen.getByRole('menuitem', { name: /Initialize Git Flow/i });
     fireEvent.click(initItem);
     expect(getWorkbenchState().gitFlowDialog).toEqual({ mode: 'init' });
+  });
+
+  it('shows compact remote host badge in Col 2 header only for remote repositories', () => {
+    patchWorkbenchState({
+      repoPath: '/repos/grove',
+      repoName: 'grove',
+      hostId: 'local',
+      hostName: '',
+      hostKind: 'local',
+    });
+
+    const { rerender } = render(<RepoNavigator onRefresh={vi.fn()} />);
+    expect(screen.queryByTestId('rail-remote-host-badge')).toBeNull();
+
+    act(() => {
+      patchWorkbenchState({
+        repoPath: '/srv/grove',
+        repoName: 'grove',
+        hostId: 'linux-01',
+        hostName: 'build-01',
+        hostKind: 'ssh',
+      });
+    });
+    rerender(<RepoNavigator onRefresh={vi.fn()} />);
+
+    const badge = screen.getByTestId('rail-remote-host-badge');
+    expect(badge.className).toContain('g-badge--remote');
+    expect(badge.textContent).toBe('build-01');
   });
 });

@@ -1,5 +1,13 @@
 import { useEffect, useState } from 'react';
-import { CheckIcon, CloseIcon, KeyIcon, TrashIcon, WarnTriangleIcon } from '../icons/GroveIcons';
+import {
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CloseIcon,
+  KeyIcon,
+  TrashIcon,
+  WarnTriangleIcon,
+} from '../icons/GroveIcons';
 import type {
   CredentialHelperInfo,
   GitIdentity,
@@ -11,23 +19,28 @@ import { confirmAction, copyText, notify, rpc } from '../vscodeApi';
 
 export interface AuthSettingsViewProps {
   onClose?: () => void;
+  embedded?: boolean;
 }
 
 type GitSource = 'auto' | 'bundled' | 'system' | 'custom';
 
-export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
+export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsViewProps) {
   const [fullConfig, setFullConfig] = useState<Record<string, unknown> | null>(null);
   const [gitSource, setGitSource] = useState<GitSource>('auto');
   const [customGitPath, setCustomGitPath] = useState('');
   const [toolchain, setToolchain] = useState<ToolchainInfo | null>(null);
 
   const [identity, setIdentity] = useState<GitIdentity>({ Name: '', Email: '' });
+  const [savedIdentity, setSavedIdentity] = useState<GitIdentity>({ Name: '', Email: '' });
   const [credHelper, setCredHelper] = useState<CredentialHelperInfo | null>(null);
+  const [credDrawerOpen, setCredDrawerOpen] = useState(false);
   const [credHost, setCredHost] = useState('github.com');
   const [credUser, setCredUser] = useState('');
   const [credSecret, setCredSecret] = useState('');
 
   const [sshKeys, setSshKeys] = useState<SSHKeyInfo[]>([]);
+  const [sshGenOpen, setSshGenOpen] = useState(false);
+  const [sshTestOpen, setSshTestOpen] = useState(false);
   const [newKeyName, setNewKeyName] = useState('id_ed25519');
   const [newKeyComment, setNewKeyComment] = useState('');
   const [sshTestHost, setSshTestHost] = useState('git@github.com');
@@ -70,7 +83,9 @@ export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
         'identity' in idRes.value && idRes.value.identity
           ? idRes.value.identity
           : (idRes.value as GitIdentity);
-      setIdentity({ Name: id.Name ?? '', Email: id.Email ?? '' });
+      const nextId = { Name: id.Name ?? '', Email: id.Email ?? '' };
+      setIdentity(nextId);
+      setSavedIdentity(nextId);
       if (id.Email && !newKeyComment) setNewKeyComment(id.Email);
     }
     if (credRes.status === 'fulfilled' && credRes.value) {
@@ -89,10 +104,10 @@ export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
   }
 
   useEffect(() => {
-    loadAll();
+    void loadAll();
   }, []);
 
-  async function saveToolchain() {
+  async function saveToolchain(nextSource: GitSource, nextCustomPath: string) {
     setBusy('toolchain');
     try {
       const base = fullConfig ?? {};
@@ -104,8 +119,8 @@ export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
         ...base,
         Git: {
           ...prevGit,
-          Source: gitSource,
-          CustomPath: gitSource === 'custom' ? customGitPath.trim() : '',
+          Source: nextSource,
+          CustomPath: nextSource === 'custom' ? nextCustomPath.trim() : '',
         },
       };
       const saved = await rpc<{ config?: Record<string, unknown> }>('config.save', {
@@ -126,13 +141,22 @@ export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
     }
   }
 
+  function handleSelectGitSource(src: GitSource) {
+    setGitSource(src);
+    if (src !== 'custom') {
+      void saveToolchain(src, '');
+    }
+  }
+
   async function saveIdentity() {
     setBusy('identity');
     try {
+      const trimmed = { Name: identity.Name.trim(), Email: identity.Email.trim() };
       await rpc('auth.identitySet', {
-        name: identity.Name.trim(),
-        email: identity.Email.trim(),
+        name: trimmed.Name,
+        email: trimmed.Email,
       });
+      setSavedIdentity(trimmed);
       notify('info', 'Global Git identity saved');
     } catch (err) {
       notify('error', 'Save identity failed', err instanceof Error ? err.message : String(err));
@@ -193,6 +217,7 @@ export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
       const res = await rpc<SSHKeyInfo[] | { keys?: SSHKeyInfo[] }>('auth.sshKeysList');
       const keys = Array.isArray(res) ? res : (res?.keys ?? []);
       setSshKeys(keys);
+      setSshGenOpen(false);
       notify('info', `Generated SSH key ${newKeyName.trim()}`);
     } catch (err) {
       notify('error', 'Generate SSH key failed', err instanceof Error ? err.message : String(err));
@@ -217,326 +242,387 @@ export function AuthSettingsView({ onClose }: AuthSettingsViewProps) {
     }
   }
 
+  const identityDirty =
+    identity.Name.trim() !== savedIdentity.Name.trim() ||
+    identity.Email.trim() !== savedIdentity.Email.trim();
+
+  const sections = (
+    <>
+      <p className="g-settings-scope-note">Applies to Git commands on this computer.</p>
+
+      {/* Section 1: Git toolchain */}
+      <section className="g-settings-section" aria-label="Git toolchain">
+        <div className="g-settings-section-bar">
+          <h2 className="g-section-heading">Git toolchain</h2>
+          {busy === 'toolchain' ? (
+            <span className="g-badge">Saving…</span>
+          ) : null}
+        </div>
+
+        <div className="g-settings-surface">
+          <div className="g-settings-row">
+            <div>
+              <div style={{ fontWeight: 500 }}>Git binary source</div>
+              <div style={{ fontSize: 11, color: 'var(--g-fg-3)', marginTop: 2 }}>
+                Auto, Bundled, and System apply immediately when selected.
+              </div>
+            </div>
+            <div className="g-segmented" role="radiogroup" aria-label="Git source">
+              {(['auto', 'bundled', 'system', 'custom'] as const).map((src) => (
+                <button
+                  key={src}
+                  type="button"
+                  role="radio"
+                  aria-checked={gitSource === src}
+                  className={gitSource === src ? 'is-active' : ''}
+                  disabled={busy !== null}
+                  onClick={() => handleSelectGitSource(src)}
+                >
+                  {src[0].toUpperCase() + src.slice(1)}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {gitSource === 'custom' ? (
+            <div className="g-settings-drawer">
+              <label
+                htmlFor="grove-custom-git-path"
+                style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--g-fg-2)' }}
+              >
+                Custom Git path
+              </label>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  id="grove-custom-git-path"
+                  aria-label="Custom Git executable path"
+                  className="g-input g-mono"
+                  placeholder="/usr/local/bin/git"
+                  value={customGitPath}
+                  onChange={(e) => setCustomGitPath(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && customGitPath.trim()) {
+                      void saveToolchain('custom', customGitPath);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="g-btn-primary"
+                  disabled={busy !== null || !customGitPath.trim()}
+                  onClick={() => void saveToolchain('custom', customGitPath)}
+                >
+                  Apply
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {toolchain ? (
+            <div className="g-settings-row" style={{ flexWrap: 'wrap', gap: 6 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: 11.5 }}>
+                <span className="g-badge g-badge--pine g-mono">
+                  Git {toolchain.GitVersion || 'unknown'} ({toolchain.Source})
+                </span>
+                <span className="g-badge g-mono">
+                  LFS: {toolchain.LFSVersion || 'not detected'}
+                </span>
+                <span className="g-badge g-mono">
+                  Helper: {credHelper?.Helper || toolchain.CredentialHelper || 'none'}
+                </span>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </section>
+
+      {/* Section 2: Global Git identity */}
+      <section className="g-settings-section" aria-label="Global Git identity">
+        <div className="g-settings-section-bar">
+          <h2 className="g-section-heading">Global Git identity</h2>
+        </div>
+
+        <div className="g-settings-surface">
+          <div className="g-settings-row g-settings-row--stack">
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span style={{ fontSize: 11, color: 'var(--g-fg-2)' }}>user.name</span>
+                <input
+                  aria-label="Global user.name"
+                  className="g-input"
+                  value={identity.Name}
+                  onChange={(e) => setIdentity((prev) => ({ ...prev, Name: e.target.value }))}
+                />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span style={{ fontSize: 11, color: 'var(--g-fg-2)' }}>user.email</span>
+                <input
+                  aria-label="Global user.email"
+                  className="g-input"
+                  value={identity.Email}
+                  onChange={(e) => setIdentity((prev) => ({ ...prev, Email: e.target.value }))}
+                />
+              </label>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className={identityDirty ? 'g-btn-primary' : 'g-btn-secondary'}
+                disabled={busy !== null}
+                onClick={saveIdentity}
+              >
+                Save identity
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 3: HTTPS credentials (OS keychain) */}
+      <section className="g-settings-section" aria-label="HTTPS credentials">
+        <div className="g-settings-section-bar">
+          <h2 className="g-section-heading">HTTPS credentials</h2>
+        </div>
+
+        <div className="g-settings-surface">
+          <div className="g-settings-row">
+            <div style={{ minWidth: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontWeight: 500 }}>OS keychain</span>
+                {credHelper ? (
+                  <span className={credHelper.OSStoreDetected ? 'g-badge g-badge--add' : 'g-badge'}>
+                    {credHelper.OSStoreDetected ? `Keychain: ${credHelper.Helper}` : 'No helper configured'}
+                  </span>
+                ) : null}
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--g-fg-3)', marginTop: 2 }}>
+                Tokens are written directly to the OS credential store and never persisted in plaintext config.
+              </div>
+            </div>
+            <button
+              type="button"
+              className="g-btn-secondary"
+              aria-expanded={credDrawerOpen}
+              onClick={() => setCredDrawerOpen((v) => !v)}
+            >
+              {credDrawerOpen ? <ChevronDownIcon size={9} /> : <ChevronRightIcon size={9} />}
+              <span>Manage credentials</span>
+            </button>
+          </div>
+
+          {credDrawerOpen ? (
+            <div className="g-settings-drawer">
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+                <input
+                  aria-label="HTTPS host"
+                  className="g-input"
+                  placeholder="github.com"
+                  value={credHost}
+                  onChange={(e) => setCredHost(e.target.value)}
+                />
+                <input
+                  aria-label="HTTPS username"
+                  className="g-input"
+                  placeholder="Username"
+                  value={credUser}
+                  onChange={(e) => setCredUser(e.target.value)}
+                />
+                <input
+                  aria-label="HTTPS token or password"
+                  type="password"
+                  autoComplete="off"
+                  className="g-input"
+                  placeholder="PAT / Password"
+                  value={credSecret}
+                  onChange={(e) => setCredSecret(e.target.value)}
+                />
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  type="button"
+                  className="g-btn-primary"
+                  disabled={busy !== null || !credHost.trim() || !credUser.trim() || !credSecret}
+                  onClick={storeCredential}
+                >
+                  Store in Keychain
+                </button>
+                <button
+                  type="button"
+                  className="g-btn-danger"
+                  disabled={busy !== null || !credHost.trim()}
+                  onClick={deleteCredential}
+                >
+                  <TrashIcon size={11} />
+                  <span>Delete</span>
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </section>
+
+      {/* Section 4: SSH keys (~/.ssh) */}
+      <section className="g-settings-section" aria-label="SSH keys">
+        <div className="g-settings-section-bar">
+          <h2 className="g-section-heading">
+            <span>SSH keys (~/.ssh)</span>
+            <span className="g-badge g-nums">{sshKeys.length}</span>
+          </h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <button
+              type="button"
+              className="g-btn-secondary"
+              aria-expanded={sshGenOpen}
+              onClick={() => setSshGenOpen((v) => !v)}
+            >
+              {sshGenOpen ? <ChevronDownIcon size={9} /> : <ChevronRightIcon size={9} />}
+              <span>Generate Ed25519 key</span>
+            </button>
+            <button
+              type="button"
+              className="g-btn-secondary"
+              aria-expanded={sshTestOpen}
+              onClick={() => setSshTestOpen((v) => !v)}
+            >
+              {sshTestOpen ? <ChevronDownIcon size={9} /> : <ChevronRightIcon size={9} />}
+              <span>Test SSH connection</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="g-settings-surface">
+          {sshKeys.length === 0 ? (
+            <div className="g-settings-row">
+              <span style={{ fontSize: 11.5, color: 'var(--g-fg-3)' }}>
+                No SSH public keys found.
+              </span>
+            </div>
+          ) : (
+            sshKeys.map((k) => (
+              <div key={k.PublicKeyPath} className="g-settings-row g-settings-row--interactive">
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span className="g-mono" style={{ fontWeight: 600 }}>
+                      {k.Name}
+                    </span>
+                    <span className="g-badge">{k.KeyType}</span>
+                  </div>
+                  <div className="g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
+                    {k.Comment || k.PublicKeyPath}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="g-btn-secondary"
+                  onClick={() => copyText(k.PublicKey, `${k.Name} public key`)}
+                >
+                  Copy public key
+                </button>
+              </div>
+            ))
+          )}
+
+          {sshGenOpen ? (
+            <div className="g-settings-drawer">
+              <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--g-fg-2)' }}>
+                Generate Ed25519 key
+              </span>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  aria-label="New SSH key name"
+                  className="g-input g-mono"
+                  placeholder="id_ed25519"
+                  value={newKeyName}
+                  onChange={(e) => setNewKeyName(e.target.value)}
+                />
+                <input
+                  aria-label="New SSH key comment"
+                  className="g-input"
+                  placeholder="email@example.com"
+                  value={newKeyComment}
+                  onChange={(e) => setNewKeyComment(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="g-btn-primary"
+                  style={{ flexShrink: 0 }}
+                  disabled={busy !== null || !newKeyName.trim()}
+                  onClick={generateKey}
+                >
+                  Generate Ed25519
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {sshTestOpen ? (
+            <div className="g-settings-drawer">
+              <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--g-fg-2)' }}>
+                Test SSH connection
+              </span>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <input
+                  aria-label="SSH test host"
+                  className="g-input g-mono"
+                  placeholder="git@github.com"
+                  value={sshTestHost}
+                  onChange={(e) => setSshTestHost(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="g-btn-secondary"
+                  style={{ flexShrink: 0 }}
+                  disabled={busy !== null || !sshTestHost.trim()}
+                  onClick={testSsh}
+                >
+                  Test SSH
+                </button>
+              </div>
+
+              {sshTestResult ? (
+                <div className={sshTestResult.Authenticated ? 'g-callout-ok' : 'g-callout-warn'}>
+                  {sshTestResult.Authenticated ? (
+                    <CheckIcon size={12} />
+                  ) : (
+                    <WarnTriangleIcon size={12} />
+                  )}
+                  <span className="g-mono">
+                    {sshTestResult.Output ||
+                      (sshTestResult.Authenticated ? 'Authenticated' : 'Authentication failed')}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </section>
+    </>
+  );
+
+  if (embedded) {
+    return <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>{sections}</div>;
+  }
+
   return (
-    <div
-      style={{
-        width: '100%',
-        height: '100%',
-        overflowY: 'auto',
-        padding: 18,
-        background: 'var(--g-bg-canvas)',
-      }}
-    >
-      <div style={{ maxWidth: 680, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 16 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+    <div className="g-settings-page">
+      <div className="g-settings-container">
+        <div className="g-settings-header">
+          <div className="g-settings-title">
             <KeyIcon size={15} />
-            <h1 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>Grove: Git &amp; Auth</h1>
+            <h1>Grove: Git &amp; Auth</h1>
           </div>
           {onClose ? (
-            <button type="button" className="g-icon-btn" aria-label="Close Git & Auth" onClick={onClose}>
+            <button
+              type="button"
+              className="g-icon-btn"
+              aria-label="Close Git & Auth"
+              onClick={onClose}
+            >
               <CloseIcon size={11} />
             </button>
           ) : null}
         </div>
-
-        {/* Section 1: Git Toolchain */}
-        <section
-          style={{
-            padding: 14,
-            borderRadius: 'var(--g-radius-md)',
-            border: '1px solid var(--g-border)',
-            background: 'var(--g-bg-panel)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-          }}
-        >
-          <strong>Git Toolchain</strong>
-          <div className="g-segmented" role="radiogroup" aria-label="Git source">
-            {(['auto', 'bundled', 'system', 'custom'] as const).map((src) => (
-              <button
-                key={src}
-                type="button"
-                role="radio"
-                aria-checked={gitSource === src}
-                className={gitSource === src ? 'is-active' : ''}
-                onClick={() => setGitSource(src)}
-              >
-                {src[0].toUpperCase() + src.slice(1)}
-              </button>
-            ))}
-          </div>
-
-          {gitSource === 'custom' ? (
-            <input
-              aria-label="Custom Git executable path"
-              className="g-input g-mono"
-              placeholder="/usr/local/bin/git"
-              value={customGitPath}
-              onChange={(e) => setCustomGitPath(e.target.value)}
-            />
-          ) : null}
-
-          {toolchain ? (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: 11.5 }}>
-              <span className="g-badge g-badge--pine g-mono">
-                Git {toolchain.GitVersion || 'unknown'} ({toolchain.Source})
-              </span>
-              <span className="g-badge g-mono">
-                LFS: {toolchain.LFSVersion || 'not detected'}
-              </span>
-              <span className="g-badge g-mono">
-                Helper: {credHelper?.Helper || toolchain.CredentialHelper || 'none'}
-              </span>
-            </div>
-          ) : null}
-
-          <div>
-            <button
-              type="button"
-              className="g-btn-primary"
-              disabled={busy !== null}
-              onClick={saveToolchain}
-            >
-              Save Toolchain
-            </button>
-          </div>
-        </section>
-
-        {/* Section 2: Global Git Identity */}
-        <section
-          style={{
-            padding: 14,
-            borderRadius: 'var(--g-radius-md)',
-            border: '1px solid var(--g-border)',
-            background: 'var(--g-bg-panel)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-          }}
-        >
-          <strong>Global Git Identity</strong>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <span style={{ fontSize: 11, color: 'var(--g-fg-2)' }}>user.name</span>
-              <input
-                aria-label="Global user.name"
-                className="g-input"
-                value={identity.Name}
-                onChange={(e) => setIdentity((prev) => ({ ...prev, Name: e.target.value }))}
-              />
-            </label>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <span style={{ fontSize: 11, color: 'var(--g-fg-2)' }}>user.email</span>
-              <input
-                aria-label="Global user.email"
-                className="g-input"
-                value={identity.Email}
-                onChange={(e) => setIdentity((prev) => ({ ...prev, Email: e.target.value }))}
-              />
-            </label>
-          </div>
-          <div>
-            <button
-              type="button"
-              className="g-btn-primary"
-              disabled={busy !== null}
-              onClick={saveIdentity}
-            >
-              Save Identity
-            </button>
-          </div>
-        </section>
-
-        {/* Section 3: OS-Keychain HTTPS Credentials */}
-        <section
-          style={{
-            padding: 14,
-            borderRadius: 'var(--g-radius-md)',
-            border: '1px solid var(--g-border)',
-            background: 'var(--g-bg-panel)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <strong>HTTPS Credentials (OS Keychain)</strong>
-            {credHelper ? (
-              <span className="g-badge">
-                {credHelper.OSStoreDetected ? `Keychain: ${credHelper.Helper}` : 'No helper configured'}
-              </span>
-            ) : null}
-          </div>
-          <div style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
-            Tokens are written directly to the OS credential store and never persisted in plaintext config.
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
-            <input
-              aria-label="HTTPS host"
-              className="g-input"
-              placeholder="github.com"
-              value={credHost}
-              onChange={(e) => setCredHost(e.target.value)}
-            />
-            <input
-              aria-label="HTTPS username"
-              className="g-input"
-              placeholder="Username"
-              value={credUser}
-              onChange={(e) => setCredUser(e.target.value)}
-            />
-            <input
-              aria-label="HTTPS token or password"
-              type="password"
-              autoComplete="off"
-              className="g-input"
-              placeholder="PAT / Password"
-              value={credSecret}
-              onChange={(e) => setCredSecret(e.target.value)}
-            />
-          </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button
-              type="button"
-              className="g-btn-primary"
-              disabled={busy !== null || !credHost.trim() || !credUser.trim() || !credSecret}
-              onClick={storeCredential}
-            >
-              Store in Keychain
-            </button>
-            <button
-              type="button"
-              className="g-btn-danger"
-              disabled={busy !== null || !credHost.trim()}
-              onClick={deleteCredential}
-            >
-              <TrashIcon size={11} />
-              <span>Delete</span>
-            </button>
-          </div>
-        </section>
-
-        {/* Section 4: SSH Keys */}
-        <section
-          style={{
-            padding: 14,
-            borderRadius: 'var(--g-radius-md)',
-            border: '1px solid var(--g-border)',
-            background: 'var(--g-bg-panel)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-          }}
-        >
-          <strong>SSH Keys (~/.ssh)</strong>
-          {sshKeys.length === 0 ? (
-            <span style={{ fontSize: 11.5, color: 'var(--g-fg-3)' }}>No SSH public keys found.</span>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {sshKeys.map((k) => (
-                <div
-                  key={k.PublicKeyPath}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    padding: '6px 8px',
-                    borderRadius: 'var(--g-radius-sm)',
-                    border: '1px solid var(--g-border)',
-                    background: 'var(--g-bg-canvas)',
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div className="g-mono" style={{ fontWeight: 600 }}>
-                      {k.Name} <span className="g-badge">{k.KeyType}</span>
-                    </div>
-                    <div className="g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
-                      {k.Comment || k.PublicKeyPath}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="g-btn-secondary"
-                    onClick={() => copyText(k.PublicKey, `${k.Name} public key`)}
-                  >
-                    Copy Public Key
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div style={{ display: 'flex', gap: 8 }}>
-            <input
-              aria-label="New SSH key name"
-              className="g-input g-mono"
-              placeholder="id_ed25519"
-              value={newKeyName}
-              onChange={(e) => setNewKeyName(e.target.value)}
-            />
-            <input
-              aria-label="New SSH key comment"
-              className="g-input"
-              placeholder="email@example.com"
-              value={newKeyComment}
-              onChange={(e) => setNewKeyComment(e.target.value)}
-            />
-            <button
-              type="button"
-              className="g-btn-primary"
-              style={{ flexShrink: 0 }}
-              disabled={busy !== null || !newKeyName.trim()}
-              onClick={generateKey}
-            >
-              Generate Ed25519
-            </button>
-          </div>
-
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <input
-              aria-label="SSH test host"
-              className="g-input g-mono"
-              placeholder="git@github.com"
-              value={sshTestHost}
-              onChange={(e) => setSshTestHost(e.target.value)}
-            />
-            <button
-              type="button"
-              className="g-btn-secondary"
-              style={{ flexShrink: 0 }}
-              disabled={busy !== null || !sshTestHost.trim()}
-              onClick={testSsh}
-            >
-              Test SSH
-            </button>
-          </div>
-
-          {sshTestResult ? (
-            <div
-              className={sshTestResult.Authenticated ? '' : 'g-callout-warn'}
-              style={
-                sshTestResult.Authenticated
-                  ? {
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      padding: '6px 10px',
-                      borderRadius: 'var(--g-radius-sm)',
-                      background: 'var(--g-add-bg)',
-                      color: 'var(--g-add)',
-                      fontSize: 11.5,
-                    }
-                  : undefined
-              }
-            >
-              {sshTestResult.Authenticated ? <CheckIcon size={12} /> : <WarnTriangleIcon size={12} />}
-              <span className="g-mono">{sshTestResult.Output || (sshTestResult.Authenticated ? 'Authenticated' : 'Authentication failed')}</span>
-            </div>
-          ) : null}
-        </section>
+        {sections}
       </div>
     </div>
   );
