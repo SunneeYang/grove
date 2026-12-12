@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 
+	"grove/internal/config"
 	"grove/internal/core/model"
 )
 
@@ -283,9 +284,69 @@ func (m *app) setPatchOffset(index int) {
 	}
 }
 
+const (
+	splitDividerCols    = 1
+	splitSideGutterCols = 9 // "%4d" + " │" + " + " in renderDiffLine(singleGutter=true)
+	minSplitSideCols    = 36
+)
+
+func splitSideCodeCols(diffInnerW int) int {
+	codeW := diffInnerW
+	if diffInnerW >= 48 {
+		codeW-- // 1-col minimap reserved by textDiffLayout
+	}
+	leftW := (codeW - splitDividerCols) / 2
+	return max(0, leftW-splitSideGutterCols)
+}
+
+func (m *app) diffPaneInnerWidth() int {
+	if m.width <= 0 {
+		return 0
+	}
+	stagePane := m.layoutRects().panes[paneStage]
+	if stagePane.w <= 0 {
+		stagePane = rect{w: m.width, h: max(0, m.height-2)}
+	}
+	innerW := stagePane.inner().w
+	if innerW <= 0 {
+		return 0
+	}
+	if m.zoom || m.stage.mode == stageCommits && m.stage.metadata && m.stage.b.sha == "" {
+		return innerW
+	}
+	if m.width >= narrowWidth && innerW >= 78 {
+		fileW := clamp(innerW*32/100, 24, 34)
+		return innerW - fileW - 1
+	}
+	return innerW
+}
+
+func (m *app) defaultSplitForWidth() bool {
+	if m.cfg != nil {
+		switch m.cfg.UI.DiffMode {
+		case config.DiffSideBySide:
+			return true
+		case config.DiffUnified:
+			return false
+		}
+	}
+	if m.width <= 0 {
+		return false
+	}
+	return splitSideCodeCols(m.diffPaneInnerWidth()) >= minSplitSideCols
+}
+
 func (m *app) toggleSplit() {
+	m.diffModeManual = true
+	m.setSplit(!m.stage.split)
+}
+
+func (m *app) setSplit(split bool) {
 	s := &m.stage
-	s.split = !s.split
+	if s.split == split {
+		return
+	}
+	s.split = split
 	i, _ := slices.BinarySearch(s.visibleHunks, s.hunk)
 	s.offset = 0
 	if marks := s.marks(); i < len(marks) {

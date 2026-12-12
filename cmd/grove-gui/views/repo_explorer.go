@@ -31,6 +31,7 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 			lfsEnabled   bool
 			pointerCount int
 			tight        bool
+			paneWidth    float32
 			flowActive   bool
 			disabled     bool
 		}
@@ -63,6 +64,7 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 				}
 				cfg := vm.GitFlow
 				_, _, flowMatch := matchGitFlowBranch(cfg, checkedOutBranch(*vm))
+				paneW := float32(int(width()))
 				return explorerHeaderKey{
 					palette:      palette(),
 					title:        title,
@@ -73,12 +75,13 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 					hasRepo:      vm.SelectedRepo != nil,
 					lfsEnabled:   vm.LFSStatus.Enabled,
 					pointerCount: vm.LFSStatus.PointerCount,
-					tight:        width() > 0 && width() < 210 && (vm.LFSStatus.Enabled || remoteHost != ""),
+					tight:        paneW > 0 && paneW < 210 && (vm.LFSStatus.Enabled || remoteHost != ""),
+					paneWidth:    paneW,
 					flowActive:   cfg.Initialized && flowMatch,
 					disabled:     vm.SelectedWorktreePath == "",
 				}
 			}, func(key explorerHeaderKey) {
-				repoNavigatorHeader(key.palette, read, act, key.title, key.tip, key.remoteHost, key.remoteOS, key.remoteKind, key.hasRepo, key.lfsEnabled, key.pointerCount, key.tight, key.flowActive, key.disabled)
+				repoNavigatorHeader(key.palette, read, act, key.title, key.tip, key.remoteHost, key.remoteOS, key.remoteKind, key.hasRepo, key.lfsEnabled, key.pointerCount, key.tight, key.paneWidth, key.flowActive, key.disabled)
 			})
 		})
 		type explorerNavKey struct {
@@ -256,7 +259,22 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 	})
 }
 
-func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, title, tip, remoteHost, remoteOS string, remoteKind app.HostKind, hasRepo, lfsEnabled bool, pointerCount int, tight, flowActive, disabled bool) {
+func explorerHostBadgeMaxWidth(p theme.Palette, paneW float32, tight, lfsEnabled bool) float32 {
+	w := max(88, p.FontCaption*8)
+	if tight {
+		w = max(54, p.FontCaption*5.5)
+	}
+	if paneW > 0 {
+		ratio := float32(0.42)
+		if lfsEnabled {
+			ratio = 0.32
+		}
+		w = min(w, max(48, paneW*ratio))
+	}
+	return w
+}
+
+func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, title, tip, remoteHost, remoteOS string, remoteKind app.HostKind, hasRepo, lfsEnabled bool, pointerCount int, tight bool, paneWidth float32, flowActive, disabled bool) {
 	titleColor := p.TextMuted
 	if hasRepo {
 		titleColor = p.TextPrimary
@@ -267,10 +285,7 @@ func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, t
 	}
 	pillH := max(22, p.SearchHeight-2)
 	if remoteHost != "" {
-		hostMaxW := float32(88)
-		if tight {
-			hostMaxW = 54
-		}
+		hostMaxW := explorerHostBadgeMaxWidth(p, paneWidth, tight, lfsEnabled)
 		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Overflow(s.Clip)).Children(func() {
 			ui.Row().Label("Remote host "+remoteHost).Tooltip("Remote host: "+remoteHost).Style(
 				s.Align(s.Center), s.Gap(3), s.Padding(1, 5), s.Radius(theme.RadiusSm),
