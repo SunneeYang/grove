@@ -48,6 +48,7 @@ type TrustedClient struct {
 
 // Store persists Grove Peer Ed25519 certificates and trusted client fingerprints under a 0700 directory.
 type Store struct {
+	keys    KeyStore
 	mu      sync.RWMutex
 	dir     string
 	server  *tls.Certificate
@@ -65,7 +66,16 @@ func DefaultAuthDir() (string, error) {
 }
 
 // OpenStore opens or initializes a peer auth store rooted at dir (defaults to DefaultAuthDir when empty).
-func OpenStore(dir string) (*Store, error) {
+func OpenStore(dir string) (*Store, error) { return OpenStoreWithKeys(dir, nil) }
+
+// KeyStore stores the client private key in a platform credential vault.
+type KeyStore interface {
+	Get(string) ([]byte, error)
+	Set(string, []byte) error
+}
+
+// OpenStoreWithKeys never writes the client private key to disk when keys is set.
+func OpenStoreWithKeys(dir string, keys KeyStore) (*Store, error) {
 	if strings.TrimSpace(dir) == "" {
 		var err error
 		dir, err = DefaultAuthDir()
@@ -80,6 +90,7 @@ func OpenStore(dir string) (*Store, error) {
 	_ = os.Chmod(dir, 0o700)
 
 	s := &Store{
+		keys:    keys,
 		dir:     dir,
 		trusted: make(map[string]TrustedClient),
 	}
@@ -124,12 +135,12 @@ func NormalizeFingerprint(fp string) (string, error) {
 
 // ServerCertificate loads or auto-generates the server's Ed25519 self-signed certificate.
 func (s *Store) ServerCertificate() (tls.Certificate, error) {
-	return s.loadOrCreateCert(&s.server, serverCertFile, serverKeyFile, "grove-peer-server", x509.ExtKeyUsageServerAuth)
+	return s.loadOrCreateCert(&s.server, serverCertFile, serverKeyFile, "grove-peer-server", x509.ExtKeyUsageServerAuth, false)
 }
 
 // ClientCertificate loads or auto-generates the client's Ed25519 self-signed certificate.
 func (s *Store) ClientCertificate() (tls.Certificate, error) {
-	return s.loadOrCreateCert(&s.client, clientCertFile, clientKeyFile, "grove-peer-client", x509.ExtKeyUsageClientAuth)
+	return s.loadOrCreateCert(&s.client, clientCertFile, clientKeyFile, "grove-peer-client", x509.ExtKeyUsageClientAuth, false)
 }
 
 // ServerFingerprint returns the canonical SHA-256 fingerprint of the server certificate.
@@ -150,7 +161,18 @@ func (s *Store) ClientFingerprint() (string, error) {
 	return CertFingerprint(cert.Leaf), nil
 }
 
-func (s *Store) loadOrCreateCert(slot **tls.Certificate, certName, keyName, commonName string, extUsage x509.ExtKeyUsage) (tls.Certificate, error) {
+// ErrClientIdentity never wraps credential provider messages. These can
+// contain key material and the error is also visible on reconnect.
+var ErrClientIdentity = errors.New("设备密钥存储异常")
+
+// preparePairing permits replacing a lost identity only as part of an
+// explicit pairing. Background reconnects must leave an orphaned cert alone.
+func (s *Store) preparePairing() error {
+	_, err := s.loadOrCreateCert(&s.client, clientCertFile, clientKeyFile, "grove-peer-client", x509.ExtKeyUsageClientAuth, true)
+	return err
+}
+
+func (s *Store) loadOrCreateCert(slot **tls.Certificate, certName, keyName, commonName string, extUsage x509.ExtKeyUsage, pairing bool) (tls.Certificate, error) {
 	s.mu.RLock()
 	if *slot != nil {
 		c := **slot
@@ -169,10 +191,31 @@ func (s *Store) loadOrCreateCert(slot **tls.Certificate, certName, keyName, comm
 	keyPath := filepath.Join(s.dir, keyName)
 
 	certPEM, certErr := os.ReadFile(certPath)
-	keyPEM, keyErr := os.ReadFile(keyPath)
+	var keyPEM []byte
+	var keyErr error
+	secure := keyName == clientKeyFile && s.keys != nil
+	if secure {
+		if certErr != nil && !errors.Is(certErr, fs.ErrNotExist) {
+			return tls.Certificate{}, fmt.Errorf("%w，无法读取设备证书", ErrClientIdentity)
+		}
+		keyPEM, keyErr = s.keys.Get(keyName)
+		if keyErr != nil {
+			if !errors.Is(keyErr, fs.ErrNotExist) {
+				return tls.Certificate{}, fmt.Errorf("%w，无法读取私钥，请解锁设备后重试", ErrClientIdentity)
+			}
+			if certErr == nil && !pairing {
+				return tls.Certificate{}, fmt.Errorf("%w，私钥已丢失，请重新扫码配对", ErrClientIdentity)
+			}
+		}
+	} else {
+		keyPEM, keyErr = os.ReadFile(keyPath)
+	}
 	if certErr == nil && keyErr == nil {
 		pair, err := parseTLSCertPair(certPEM, keyPEM)
 		if err != nil {
+			if secure {
+				return tls.Certificate{}, fmt.Errorf("%w，证书与私钥不匹配", ErrClientIdentity)
+			}
 			return tls.Certificate{}, fmt.Errorf("load %s: %w", certName, err)
 		}
 		*slot = &pair
@@ -182,14 +225,37 @@ func (s *Store) loadOrCreateCert(slot **tls.Certificate, certName, keyName, comm
 		return tls.Certificate{}, fmt.Errorf("read %s/%s: %w", certName, keyName, errors.Join(certErr, keyErr))
 	}
 
-	certPEM, keyPEM, pair, err := generateEd25519Cert(commonName, extUsage)
+	// The vault may survive an uninstall. Reissue the missing public
+	// certificate from that key without ever overwriting a live identity.
+	var priv ed25519.PrivateKey
+	if secure && keyErr == nil {
+		block, _ := pem.Decode(keyPEM)
+		if block != nil {
+			key, _ := x509.ParsePKCS8PrivateKey(block.Bytes)
+			priv, _ = key.(ed25519.PrivateKey)
+		}
+		if len(priv) != ed25519.PrivateKeySize {
+			return tls.Certificate{}, fmt.Errorf("%w，私钥格式无效", ErrClientIdentity)
+		}
+	}
+	certPEM, keyPEM, pair, err := generateEd25519Cert(commonName, extUsage, priv)
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	if err := writeFileAtomic(keyPath, keyPEM, 0o600); err != nil {
+	if secure {
+		if priv == nil && s.keys.Set(keyName, keyPEM) != nil {
+			return tls.Certificate{}, fmt.Errorf("%w，无法保存私钥，请检查系统安全存储", ErrClientIdentity)
+		}
+	} else {
+		err = writeFileAtomic(keyPath, keyPEM, 0o600)
+	}
+	if err != nil {
 		return tls.Certificate{}, fmt.Errorf("write %s: %w", keyName, err)
 	}
 	if err := writeFileAtomic(certPath, certPEM, 0o600); err != nil {
+		if secure {
+			return tls.Certificate{}, fmt.Errorf("%w，无法保存设备证书", ErrClientIdentity)
+		}
 		return tls.Certificate{}, fmt.Errorf("write %s: %w", certName, err)
 	}
 	*slot = &pair
@@ -212,11 +278,14 @@ func parseTLSCertPair(certPEM, keyPEM []byte) (tls.Certificate, error) {
 	return pair, nil
 }
 
-func generateEd25519Cert(commonName string, extUsage x509.ExtKeyUsage) (certPEM, keyPEM []byte, pair tls.Certificate, err error) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, nil, tls.Certificate{}, fmt.Errorf("generate ed25519 key: %w", err)
+func generateEd25519Cert(commonName string, extUsage x509.ExtKeyUsage, priv ed25519.PrivateKey) (certPEM, keyPEM []byte, pair tls.Certificate, err error) {
+	if priv == nil {
+		_, priv, err = ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, nil, tls.Certificate{}, fmt.Errorf("generate ed25519 key: %w", err)
+		}
 	}
+	pub := priv.Public()
 	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
 	serial, err := rand.Int(rand.Reader, serialLimit)
 	if err != nil {

@@ -65,6 +65,9 @@ func (c *Client) Pair(ctx context.Context, inviteURI, localClientName string) (P
 	if err != nil {
 		return PairResult{}, err
 	}
+	if err := c.store.preparePairing(); err != nil {
+		return PairResult{}, err
+	}
 	clientFP, err := c.store.ClientFingerprint()
 	if err != nil {
 		return PairResult{}, fmt.Errorf("load client fingerprint: %w", err)
@@ -75,6 +78,8 @@ func (c *Client) Pair(ctx context.Context, inviteURI, localClientName string) (P
 		return PairResult{}, err
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	deadline := time.Now().Add(DefaultPairingTimeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {

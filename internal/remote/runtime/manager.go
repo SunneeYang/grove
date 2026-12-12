@@ -34,6 +34,9 @@ type hostRuntime struct {
 // Manager coordinates the local host, all configured Peer and SSH remote hosts,
 // and the optional embedded PeerHost server behind one concurrency-safe API.
 type Manager struct {
+	remoteOnly          bool
+	clientKeys          peer.KeyStore
+	paused              bool
 	clientVersion       string
 	authStoreDir        string
 	peerPollInterval    time.Duration
@@ -70,7 +73,7 @@ type Manager struct {
 	wg sync.WaitGroup
 }
 
-// NewManager creates a multi-host runtime Manager with the local host always registered first.
+// NewManager creates a multi-host runtime Manager with the local host first unless RemoteOnly is set.
 // Network connections and the embedded PeerHost are not started until Start (or explicit action calls).
 func NewManager(opts Options) *Manager {
 	var cfg config.Config
@@ -85,29 +88,36 @@ func NewManager(opts Options) *Manager {
 	if pollInterval <= 0 {
 		pollInterval = defaultPeerStatusPollInterval
 	}
+	if opts.RemoteOnly {
+		peerOnly(&cfg)
+		opts.LocalServices, opts.LocalWatcher, opts.LocalBus = nil, nil, nil
+	}
 	localBus := opts.LocalBus
-	if localBus == nil {
+	if localBus == nil && !opts.RemoteOnly {
 		localBus = eventbus.New()
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	hosts := app.NewHostManager()
-	hosts.Register(&app.HostSession{
-		Meta: app.HostMeta{
-			ID:              app.LocalHostID,
-			Name:            LocalHostDisplayName(),
-			Kind:            app.HostKindLocal,
-			OS:              runtime.GOOS,
-			Arch:            runtime.GOARCH,
-			PathSep:         string(filepath.Separator),
-			Version:         clientVer,
-			ProtocolVersion: rpc.ProtocolVersion,
-		},
-		Status:   app.HostOnline,
-		Services: opts.LocalServices,
-	})
-
+	if !opts.RemoteOnly {
+		hosts.Register(&app.HostSession{
+			Meta: app.HostMeta{
+				ID:              app.LocalHostID,
+				Name:            LocalHostDisplayName(),
+				Kind:            app.HostKindLocal,
+				OS:              runtime.GOOS,
+				Arch:            runtime.GOARCH,
+				PathSep:         string(filepath.Separator),
+				Version:         clientVer,
+				ProtocolVersion: rpc.ProtocolVersion,
+			},
+			Status:   app.HostOnline,
+			Services: opts.LocalServices,
+		})
+	}
 	m := &Manager{
+		remoteOnly:          opts.RemoteOnly,
+		clientKeys:          opts.ClientKeys,
 		clientVersion:       clientVer,
 		authStoreDir:        opts.AuthStoreDir,
 		peerPollInterval:    pollInterval,
@@ -228,6 +238,9 @@ func (m *Manager) goLocked(fn func()) bool {
 // SetLocalServices updates the local host Services reference and propagates any root changes
 // to the embedded PeerHost if initialized.
 func (m *Manager) SetLocalServices(svcs *app.Services, cfg *config.Config) {
+	if m.remoteOnly {
+		return
+	}
 	m.mu.Lock()
 	m.localServices = svcs
 	var (
@@ -283,6 +296,9 @@ func (m *Manager) SyncConfig(cfg *config.Config) {
 		return
 	}
 	next := cfg.Clone()
+	if m.remoteOnly {
+		peerOnly(&next)
+	}
 
 	var (
 		sessionsToClose  []*client.Session
@@ -444,6 +460,9 @@ func (m *Manager) HostMeta(hostID string) app.HostMeta {
 	if sess, ok := m.hosts.Get(hid); ok {
 		return sess.Meta
 	}
+	if m.remoteOnly {
+		return app.HostMeta{}
+	}
 	return app.HostMeta{
 		ID:              app.LocalHostID,
 		Name:            LocalHostDisplayName(),
@@ -461,6 +480,9 @@ func (m *Manager) HostPathSep(hostID string) string {
 	hid := FormatHostIDOrLocal(hostID)
 	if sep := m.HostMeta(hid).PathSep; sep != "" {
 		return sep
+	}
+	if m.remoteOnly {
+		return ""
 	}
 	if hid == app.LocalHostID {
 		return string(filepath.Separator)
@@ -638,7 +660,9 @@ func (m *Manager) FetchHost(ctx context.Context, hostID string) (model.BatchResu
 }
 
 // ReconnectHost cancels any existing connection loop for hostID and starts a fresh connection.
-func (m *Manager) ReconnectHost(hostID string) {
+func (m *Manager) ReconnectHost(hostID string) { m.reconnect(hostID, nil) }
+
+func (m *Manager) reconnect(hostID string, expected *client.Session) {
 	hid := FormatHostIDOrLocal(hostID)
 	if hid == app.LocalHostID {
 		return
@@ -650,7 +674,7 @@ func (m *Manager) ReconnectHost(hostID string) {
 		return
 	}
 	hc, ok := m.hostConfigLocked(hid)
-	if !ok {
+	if !ok || m.paused || (expected != nil && m.remoteSessions[hid] != expected) {
 		m.mu.Unlock()
 		return
 	}
@@ -738,7 +762,7 @@ func (m *Manager) stopHostLocked(hostID string) *client.Session {
 }
 
 func (m *Manager) startHostLocked(hc config.HostConfig) {
-	if m.closed || hc.ID == "" || hc.ID == app.LocalHostID {
+	if m.paused || m.closed || hc.ID == "" || hc.ID == app.LocalHostID {
 		return
 	}
 	if old, ok := m.hostRuntimes[hc.ID]; ok {
@@ -1044,4 +1068,64 @@ func remoteServerConfigEqual(a, b config.RemoteServerConfig) bool {
 	return a.Enabled == b.Enabled &&
 		a.Port == b.Port &&
 		slices.Equal(a.ListenAddrs, b.ListenAddrs)
+}
+
+var errPeerOnly = errors.New("remote-only runtime supports managed Peer clients only")
+
+func peerOnly(cfg *config.Config) {
+	cfg.RemoteServer = config.RemoteServerConfig{}
+	cfg.Roots = nil
+	cfg.Hosts = slices.DeleteFunc(cfg.Hosts, func(h config.HostConfig) bool {
+		return h.Kind != config.HostKindPeer || h.ID == "" || FormatHostIDOrLocal(h.ID) == app.LocalHostID
+	})
+}
+
+// Pause detaches connectors, including heartbeat and retry timers, keeping cached repos.
+func (m *Manager) Pause() {
+	m.mu.Lock()
+	if m.closed || m.paused {
+		m.mu.Unlock()
+		return
+	}
+	m.paused = true
+	for id := range m.hostRuntimes {
+		if sess := m.stopHostLocked(id); sess != nil {
+			m.goLocked(func() { _ = sess.Close() })
+		}
+		delete(m.hostBuses, id)
+		delete(m.hostRetrySec, id)
+		m.hosts.Update(id, func(s *app.HostSession) { s.Services = nil; s.Status = app.HostOffline })
+	}
+	m.mu.Unlock()
+	m.notifyHostsChanged()
+}
+
+// ResumeNow skips any remaining backoff and probes existing sessions immediately.
+func (m *Manager) ResumeNow() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
+	m.paused = false
+	if !m.started {
+		return
+	}
+	for _, hc := range m.cfg.Hosts {
+		if !hc.Enabled {
+			continue
+		}
+		sess := m.remoteSessions[hc.ID]
+		if sess == nil {
+			m.startHostLocked(hc)
+			continue
+		}
+		m.goLocked(func() {
+			ctx, cancel := context.WithTimeout(m.ctx, 3*time.Second)
+			defer cancel()
+			if sess.Conn().Call(ctx, rpc.MethodSessionPing, nil, nil) != nil {
+				m.reconnect(hc.ID, sess)
+			}
+		})
+	}
 }

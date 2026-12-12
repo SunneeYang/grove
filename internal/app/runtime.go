@@ -38,6 +38,7 @@ type Services struct {
 	Highlighter     *highlight.Highlighter
 	ScanConcurrency int
 	CloseFunc       func()
+	RemoteToolchain func(context.Context) (gitexec.ToolchainInfo, error)
 
 	askPass *gitexec.AskPassServer
 	slots   serviceRunnerSlots
@@ -332,6 +333,13 @@ func (s *Services) SetAskPass(ap *gitexec.AskPassServer) {
 
 // ResolveToolchain resolves active Git/Git LFS paths and versions for cfg.
 func (s *Services) ResolveToolchain(ctx context.Context, cfg *config.Config) gitexec.ToolchainInfo {
+	if s != nil && s.RemoteToolchain != nil {
+		info, err := s.RemoteToolchain(ctx)
+		if err != nil {
+			info.Err = err
+		}
+		return info
+	}
 	var ap *gitexec.AskPassServer
 	if s != nil {
 		ap = s.askPass

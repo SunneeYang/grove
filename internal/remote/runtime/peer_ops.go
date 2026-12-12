@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -28,6 +29,9 @@ func (m *Manager) RescanInterfaces() ([]netscan.LocalInterface, error) {
 
 // PeerServerStatus returns the current status of the embedded PeerHost (or store metadata when stopped).
 func (m *Manager) PeerServerStatus() server.PeerHostStatus {
+	if m.remoteOnly {
+		return server.PeerHostStatus{}
+	}
 	m.mu.RLock()
 	ph := m.peerHost
 	m.mu.RUnlock()
@@ -47,6 +51,9 @@ func (m *Manager) PeerServerStatus() server.PeerHostStatus {
 
 // SetPeerServerEnabled starts or stops the embedded PeerHost server and emits OnPeerServerChanged.
 func (m *Manager) SetPeerServerEnabled(enabled bool, port int, listenAddrs []string) (server.PeerHostStatus, error) {
+	if m.remoteOnly {
+		return server.PeerHostStatus{}, errPeerOnly
+	}
 	if !enabled {
 		m.mu.Lock()
 		m.cfg.RemoteServer.Enabled = false
@@ -64,6 +71,9 @@ func (m *Manager) SetPeerServerEnabled(enabled bool, port int, listenAddrs []str
 
 // ReconfigurePeerServer validates and updates listen addresses and port on the embedded PeerHost.
 func (m *Manager) ReconfigurePeerServer(port int, listenAddrs []string) (server.PeerHostStatus, error) {
+	if m.remoteOnly {
+		return server.PeerHostStatus{}, errPeerOnly
+	}
 	if port < 0 || port > 65535 {
 		return m.PeerServerStatus(), errors.New("port must be between 1 and 65535")
 	}
@@ -140,6 +150,9 @@ func (m *Manager) CancelPairingInvite() server.PeerHostStatus {
 
 // RevokePairedClient revokes fingerprint from the trust store and immediately disconnects live sessions.
 func (m *Manager) RevokePairedClient(fingerprint string) (server.PeerHostStatus, error) {
+	if m.remoteOnly {
+		return server.PeerHostStatus{}, errPeerOnly
+	}
 	m.peerOpMu.Lock()
 	defer m.peerOpMu.Unlock()
 
@@ -162,9 +175,17 @@ func (m *Manager) RevokePairedClient(fingerprint string) (server.PeerHostStatus,
 	return st, err
 }
 
+var ErrClientIdentity = peer.ErrClientIdentity
+
 // PairPeer parses inviteURI, verifies the remote server's TLS certificate fingerprint before
 // sending the one-time secret, and returns a ready-to-save HostConfig with no secret material.
 func (m *Manager) PairPeer(ctx context.Context, inviteURI, displayName string, existing []config.HostConfig) (config.HostConfig, error) {
+	m.mu.RLock()
+	blocked := m.paused || m.closed
+	m.mu.RUnlock()
+	if blocked {
+		return config.HostConfig{}, context.Canceled
+	}
 	parsed, err := peer.ParseInvite(inviteURI)
 	if err != nil {
 		return config.HostConfig{}, err
@@ -210,7 +231,10 @@ func (m *Manager) ensurePeerStore() (*peer.Store, *peer.Client, error) {
 	if m.peerStore != nil && m.peerClient != nil {
 		return m.peerStore, m.peerClient, nil
 	}
-	store, err := peer.OpenStore(m.authStoreDir)
+	if m.remoteOnly && !filepath.IsAbs(m.authStoreDir) {
+		return nil, nil, errors.New("absolute peer store directory required")
+	}
+	store, err := peer.OpenStoreWithKeys(m.authStoreDir, m.clientKeys)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -431,6 +455,8 @@ func (m *Manager) runPeerHostLoop(ctx context.Context, rt *hostRuntime, hc confi
 				return nil, nil, err
 			}
 			rpcConn := rpc.NewConn(tlsConn)
+			stop := context.AfterFunc(dialCtx, func() { _ = rpcConn.Close() })
+			defer stop()
 			hostBus := eventbus.New()
 			hostName := cmp.Or(strings.TrimSpace(hc.Name), hc.ID)
 			sess, svcs, err := client.NewServices(rpcConn, client.ClientOptions{

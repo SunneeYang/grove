@@ -16,6 +16,7 @@ import (
 
 	"grove/internal/app"
 	"grove/internal/config"
+	"grove/internal/core/diff"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
@@ -38,6 +39,8 @@ type Config struct {
 	FallbackAskPass gitexec.AskPassHandler
 }
 
+type netOpKey struct{}
+
 type activeNetOp struct {
 	conn            *rpc.Conn
 	parentRequestID uint64
@@ -54,7 +57,6 @@ type activeSession struct {
 	svc            *app.Services
 	bus            *eventbus.Bus
 	guard          *pathguard.Guard
-	askPass        *gitexec.AskPassServer
 	ownsServices   bool
 	knownWorktrees map[string][]string
 }
@@ -75,14 +77,10 @@ type Handler struct {
 	bus            *eventbus.Bus
 	watcher        *workspace.RepoWatcher
 	guard          *pathguard.Guard
-	askPass        *gitexec.AskPassServer
 	ownsServices   bool
 	knownWorktrees map[string][]string
 	sessions       map[*activeSession]struct{}
 	closed         bool
-
-	netOpMu      sync.Mutex
-	activeNetOps []*activeNetOp
 
 	activeRPCs sync.WaitGroup
 }
@@ -133,11 +131,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if cfg.Services != nil {
 		h.svc = cfg.Services
 	} else {
-		ap, err := gitexec.NewAskPassServer(h.handleAskPass)
-		if err == nil {
-			h.askPass = ap
-		}
-		h.svc = app.NewServicesWithAskPass(appCfg, bus, h.askPass)
+		h.svc = app.NewServices(appCfg, bus)
 		h.ownsServices = true
 	}
 
@@ -221,14 +215,10 @@ func (h *Handler) Close() error {
 	}
 	owns := h.ownsServices
 	svc := h.svc
-	ap := h.askPass
 	h.mu.Unlock()
 
 	for _, s := range sessions {
 		_ = s.conn.Close()
-	}
-	if ap != nil {
-		_ = ap.Close()
 	}
 	if owns && svc != nil {
 		svc.Close()
@@ -325,14 +315,9 @@ func (s *activeSession) cleanup() {
 	s.mu.Lock()
 	owns := s.ownsServices
 	svc := s.svc
-	ap := s.askPass
 	s.ownsServices = false
-	s.askPass = nil
 	s.mu.Unlock()
 
-	if ap != nil {
-		_ = ap.Close()
-	}
 	if owns && svc != nil {
 		svc.Close()
 	}
@@ -502,35 +487,8 @@ func (s *activeSession) applyKnownWorktreesLocked() {
 	s.guard.SetKnownWorktrees(all)
 }
 
-func (h *Handler) pushNetOp(op *activeNetOp) func() {
-	h.netOpMu.Lock()
-	h.activeNetOps = append(h.activeNetOps, op)
-	h.netOpMu.Unlock()
-	return func() {
-		h.netOpMu.Lock()
-		for i := len(h.activeNetOps) - 1; i >= 0; i-- {
-			if h.activeNetOps[i] == op {
-				h.activeNetOps = slices.Delete(h.activeNetOps, i, i+1)
-				break
-			}
-		}
-		h.netOpMu.Unlock()
-	}
-}
-
-func (h *Handler) latestNetOp() *activeNetOp {
-	h.netOpMu.Lock()
-	defer h.netOpMu.Unlock()
-	for i := len(h.activeNetOps) - 1; i >= 0; i-- {
-		if h.activeNetOps[i].ctx.Err() == nil {
-			return h.activeNetOps[i]
-		}
-	}
-	return nil
-}
-
 func (h *Handler) handleAskPass(ctx context.Context, req gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
-	op := h.latestNetOp()
+	op, _ := ctx.Value(netOpKey{}).(*activeNetOp)
 	if op == nil {
 		if h.fallbackAskPass != nil {
 			return h.fallbackAskPass(ctx, req)
@@ -680,13 +638,24 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 				if reqID == 0 {
 					reqID = req.ID
 				}
-				pop := s.handler.pushNetOp(&activeNetOp{
+				op := &activeNetOp{
 					conn:            s.conn,
 					parentRequestID: reqID,
 					hostAction:      action,
 					ctx:             ctx,
+				}
+				// The Git helper is a subprocess. Carry this exact parent RPC
+				// across its loopback request even when several clients fetch.
+				ap, err := gitexec.NewAskPassServer(func(call context.Context, prompt gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
+					return s.handler.handleAskPass(context.WithValue(call, netOpKey{}, op), prompt)
 				})
-				defer pop()
+				if err != nil {
+					return nil, err
+				}
+				defer ap.Close()
+				ctx = gitexec.WithAskPass(context.WithValue(ctx, netOpKey{}, op), ap)
+			} else {
+				ctx = gitexec.WithNoAskPass(ctx)
 			}
 			return fn(ctx, req)
 		})
@@ -891,10 +860,13 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		}
 		return wt, err
 	})
-	wrap(MethodWorktreeSafeRemove, func(ctx context.Context, req *rpc.Request) (any, error) {
+	removeWorktree := func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[WorktreeSafeRemoveReq](req)
 		if err != nil {
 			return nil, err
+		}
+		if req.Method == MethodWorktreeRemoveChecked && (p.Opts.ExpectedBranch == "" || p.Opts.ExpectedHead == "" || p.Opts.Force || p.Opts.DeleteBranch) {
+			return nil, errors.New("checked removal requires a branch and HEAD without force or branch deletion")
 		}
 		resolvedRepo, err := s.allowRepo(p.RepoPath)
 		if err != nil {
@@ -906,7 +878,9 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		}
 		svc, _, _ := s.current()
 		return struct{}{}, svc.Worktree.SafeRemove(ctx, resolvedRepo, resolvedWT, p.Opts)
-	})
+	}
+	wrap(MethodWorktreeSafeRemove, removeWorktree)
+	wrap(MethodWorktreeRemoveChecked, removeWorktree)
 
 	// Diff methods.
 	streamPublish := func(req *rpc.Request, opts WireDiffOptions) func(model.FileDiff) {
@@ -918,6 +892,22 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		}
 	}
 
+	wrap(MethodDiffReviewChanges, func(ctx context.Context, req *rpc.Request) (any, error) {
+		p, err := decodeParams[ReviewChangesReq](req)
+		if err != nil {
+			return nil, err
+		}
+		resolved, err := s.allowRepo(p.RepoPath)
+		if err != nil {
+			return nil, err
+		}
+		svc, _, _ := s.current()
+		reviewer, ok := svc.Diff.(diff.Reviewer)
+		if !ok {
+			return nil, rpc.ErrMethodNotFound
+		}
+		return reviewer.ReviewChanges(ctx, resolved, p.Options)
+	})
 	wrap(MethodDiffListChanges, func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[RepoPathReq](req)
 		if err != nil {
@@ -1958,22 +1948,17 @@ func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, e
 		s.handler.mu.RUnlock()
 		newCfg.Roots = newGuard.Roots()
 
-		ap, _ := gitexec.NewAskPassServer(s.handler.handleAskPass)
-		newSvc := app.NewServicesWithAskPass(&newCfg, s.handler.bus, ap)
+		newSvc := app.NewServices(&newCfg, s.handler.bus)
 
 		s.mu.Lock()
-		oldOwns, oldSvc, oldAP := s.ownsServices, s.svc, s.askPass
+		oldOwns, oldSvc := s.ownsServices, s.svc
 		s.cfg = &newCfg
 		s.svc = newSvc
 		s.guard = newGuard
-		s.askPass = ap
 		s.ownsServices = true
 		s.knownWorktrees = make(map[string][]string)
 		s.mu.Unlock()
 
-		if oldAP != nil {
-			_ = oldAP.Close()
-		}
 		if oldOwns && oldSvc != nil {
 			oldSvc.Close()
 		}

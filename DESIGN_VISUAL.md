@@ -39,7 +39,10 @@ Grove is built for engineers managing **20+ local repositories**, **multi-GB ass
 
 ## 2. MyGo Native UI Capability Mapping
 
-### 2.0 Verified `github.com/egoist/mygo@v1.0.0-beta.4` API Delta (Pinned in `go.mod`)
+### 2.0 MyGo v1 API migration
+
+The desktop and mobile apps share the [Go module pin](go.mod). The versioned API notes below record the original checks against `v1.0.0-beta.4`. Run `make bin/mygo` for a project-local CLI matching the current dependency.
+
 The module pinned in `go.mod` uses MyGo's reactive v1 API (replacing `v0.10.x` immediate-mode `c *ui.Context` signatures):
 - **Styling & Colors**: Import `s "github.com/egoist/mygo/style"`. Colors use `s.Color` (`s.Hex`, `s.RGB`, `s.RGBA`, `s.Transparent`, `c.Alpha(...)`, `c.Over(...)`), and all layout/visual styles are passed via `.Style(s.Width(...), s.Background(...), s.Hover(...), s.Pressed(...))`.
 - **Reactive Tree Builders**: Constructors take no `*ui.Context` — e.g. `ui.Row()`, `ui.Column()`, `ui.Box()`, `ui.Spacer()`, `ui.Text(v)`, `ui.Button(label)`, `ui.PrimaryButton(label)`, `ui.ButtonBase()`, `ui.Spans(spans)`, `ui.RichText(func())`, `ui.Themed(t)`. Nested children mount inside `.Children(func() { ... })`.

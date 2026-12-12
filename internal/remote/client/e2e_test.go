@@ -480,6 +480,33 @@ func TestE2ERemoteServicesOverPipeAndPeerMTLS(t *testing.T) {
 	}
 }
 
+func TestCheckedRemovalNeverFallsBackToLegacyPath(t *testing.T) {
+	local, remote := net.Pipe()
+	mux := rpc.NewMux()
+	mux.Handle(rpc.MethodSessionHello, func(context.Context, *rpc.Request) (any, error) {
+		return rpc.HelloResponse{ProtocolVersion: rpc.ProtocolVersion}, nil
+	})
+	var calls atomic.Int32
+	mux.Handle(server.MethodWorktreeSafeRemove, func(context.Context, *rpc.Request) (any, error) {
+		calls.Add(1)
+		return struct{}{}, nil
+	})
+	legacy := rpc.NewConn(remote, rpc.WithMux(mux))
+	defer legacy.Close()
+	sess, svc, err := client.NewServices(rpc.NewConn(local), client.ClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	err = svc.Worktree.SafeRemove(t.Context(), "/repo", "/wt", worktree.RemoveOptions{ExpectedBranch: "other", ExpectedHead: "123"})
+	if err == nil || !strings.Contains(err.Error(), "升级") || calls.Load() != 0 {
+		t.Fatalf("unsafe legacy removal: %v, calls %d", err, calls.Load())
+	}
+	if err := svc.Worktree.SafeRemove(t.Context(), "/repo", "/wt", worktree.RemoveOptions{}); err != nil || calls.Load() != 1 {
+		t.Fatalf("legacy desktop removal broken: %v, calls %d", err, calls.Load())
+	}
+}
+
 func TestAskPassCausalGuardAndValidNetworkOp(t *testing.T) {
 	cClient, cServer := net.Pipe()
 	defer cClient.Close()
@@ -587,6 +614,10 @@ func TestAskPassCausalGuardAndValidNetworkOp(t *testing.T) {
 		fetchDone <- svc.Workspace.Fetch(t.Context(), "/repo")
 	}()
 	fetchReqID := <-allowPrompt
+	err = serverConn.Call(t.Context(), rpc.MethodAskPassPrompt, rpc.AskPassPromptRequest{ParentRequestID: fetchReqID, HostAction: "Push"}, &resp)
+	if !errors.Is(err, rpc.ErrPermissionDenied) || askPassCalls.Load() != 0 {
+		t.Fatal("allowed action spoofing")
+	}
 	err = serverConn.Call(t.Context(), rpc.MethodAskPassPrompt, rpc.AskPassPromptRequest{
 		ParentRequestID: fetchReqID,
 		HostAction:      "Fetch",

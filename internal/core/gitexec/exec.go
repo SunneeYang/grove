@@ -82,6 +82,14 @@ func IsBackground(ctx context.Context) bool {
 	return bg
 }
 
+type askPassCtxKey struct{}
+
+// WithAskPass binds one remote operation to its own credential bridge without
+// changing the default prompt handler of shared desktop runners.
+func WithAskPass(ctx context.Context, ap *AskPassServer) context.Context {
+	return context.WithValue(ctx, askPassCtxKey{}, ap)
+}
+
 type noAskPassCtxKey struct{}
 
 // WithNoAskPass disables interactive AskPass prompts and sets
@@ -407,7 +415,10 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 	noAskPass := IsNoAskPass(ctx) || IsBackground(ctx)
 	var askPass *AskPassServer
 	if !noAskPass {
-		askPass = r.askPass.Load()
+		askPass, _ = ctx.Value(askPassCtxKey{}).(*AskPassServer)
+		if askPass == nil {
+			askPass = r.askPass.Load()
+		}
 	}
 	applyRunEnv(cmd, r.opts.SSHKeyPath, askPass, noAskPass)
 	// Git subprocesses can keep the output pipes open after the parent exits.
