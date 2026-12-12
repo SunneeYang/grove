@@ -1,6 +1,7 @@
 /bin/
 /dist/
 /.cache/
+/cmd/grove-mobile/.mygo/
 *.app/
 .DS_Store
 coverage.out

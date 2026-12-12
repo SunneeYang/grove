@@ -1,0 +1,37 @@
+{
+  "name": "Grove",
+  "slug": "grove-mobile",
+  "identifier": "dev.grove.mobile",
+  "version": "0.7.0",
+  "icon": "resources/icon.png",
+  "main": ".",
+  "urlSchemes": [
+    "grove-pair"
+  ],
+  "ios": {
+    "minimumSystemVersion": "17.0",
+    "multipleWindows": true,
+    "launchScreen": {
+      "background": "#111215",
+      "image": "resources/launch.png"
+    },
+    "infoPlist": {
+      "NSCameraUsageDescription": "用于扫描桌面端 Grove 的配对二维码以建立加密连接。",
+      "NSLocalNetworkUsageDescription": "用于连接同一局域网或私网中的桌面端 Grove 与远端服务器。",
+      "NSFaceIDUsageDescription": "用于在执行丢弃改动或移除工作树等高危操作前确认本人身份。"
+    }
+  },
+  "android": {
+    "minSdk": 26,
+    "permissions": [
+      "CAMERA",
+      "INTERNET",
+      "ACCESS_NETWORK_STATE"
+    ],
+    "adaptiveIcon": {
+      "foreground": "resources/icon-foreground.png",
+      "background": "#09897E"
+    },
+    "splash": "#111215"
+  }
+}

@@ -43,11 +43,13 @@ const (
 	MethodWorkspaceOpenURL             = "workspace.OpenURL"
 
 	// Worktree methods.
-	MethodWorktreeList       = "worktree.List"
-	MethodWorktreeCreate     = "worktree.Create"
-	MethodWorktreeSafeRemove = "worktree.SafeRemove"
+	MethodWorktreeList          = "worktree.List"
+	MethodWorktreeCreate        = "worktree.Create"
+	MethodWorktreeSafeRemove    = "worktree.SafeRemove"
+	MethodWorktreeRemoveChecked = "worktree.RemoveChecked"
 
 	// Diff methods.
+	MethodDiffReviewChanges     = "diff.ReviewChanges"
 	MethodDiffListChanges       = "diff.ListChanges"
 	MethodDiffGetFileDiff       = "diff.GetFileDiff"
 	MethodDiffGetCommitFiles    = "diff.GetCommitFiles"
@@ -549,4 +551,9 @@ type LFSCheckDiffPresenceResp struct {
 type RunMaintenanceReq struct {
 	RepoPath string                   `json:"repo_path"`
 	Opts     model.MaintenanceOptions `json:"opts"`
+}
+
+type ReviewChangesReq struct {
+	RepoPath string
+	Options  diff.ReviewOptions
 }

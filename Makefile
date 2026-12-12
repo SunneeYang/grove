@@ -12,6 +12,9 @@ build:
 	CGO_ENABLED=0 go build -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w" -o bin/grove ./cmd/grove
 	CGO_ENABLED=0 go build -trimpath -tags "$(GRAMMAR_TAGS) mygo_noinspector" -ldflags="-s -w -X github.com/egoist/mygo.production=1" -o bin/grove-gui ./cmd/grove-gui
 
+bin/mygo: go.mod
+	GOBIN="$(CURDIR)/bin" go install github.com/egoist/mygo/cmd/mygo@$$(go list -m -f '{{.Version}}' github.com/egoist/mygo)
+
 build-linux:
 	mkdir -p bin/linux-$(LINUX_ARCH)
 	GOOS=linux GOARCH=$(LINUX_ARCH) CGO_ENABLED=0 go build -trimpath -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w" -o bin/linux-$(LINUX_ARCH)/grove ./cmd/grove

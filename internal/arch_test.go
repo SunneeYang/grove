@@ -42,17 +42,17 @@ func TestFrontendsUseRemoteRuntime(t *testing.T) {
 		"grove/internal/remote/pathguard",
 	}
 	forbiddenCalls := map[string]map[string]bool{
-		"grove/internal/remote/peer":   {"OpenStore": true, "NewClient": true, "Dial": true},
+		"grove/internal/remote/peer":   {"OpenStore": true, "OpenStoreWithKeys": true, "NewClient": true, "Dial": true},
 		"grove/internal/remote/server": {"NewPeerHost": true, "NewHandler": true},
 		"grove/internal/remote/ssh":    {"NewBootstrapper": true},
 	}
-	for _, root := range []string{"../cmd/grove-gui", "../cmd/grove"} {
+	for _, root := range []string{"../cmd/grove-gui", "../cmd/grove", "../cmd/grove-mobile", "mobile"} {
 		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil || entry.IsDir() || filepath.Ext(path) != ".go" {
 				return err
 			}
 			base := filepath.Base(path)
-			if strings.HasSuffix(base, "_test.go") || base == "remote_serve.go" {
+			if strings.HasSuffix(base, "_test.go") || path == filepath.Join("../cmd/grove", "remote_serve.go") {
 				return nil
 			}
 			fset := token.NewFileSet()
@@ -67,6 +67,9 @@ func TestFrontendsUseRemoteRuntime(t *testing.T) {
 					if imp == bad || strings.HasPrefix(imp, bad+"/") {
 						t.Errorf("%s: frontend must use internal/remote/runtime instead of %q", fset.Position(spec.Pos()), imp)
 					}
+				}
+				if (root == "mobile" || root == "../cmd/grove-mobile") && (imp == "os/exec" || strings.HasPrefix(imp, "grove/internal/remote/") && imp != "grove/internal/remote/runtime") {
+					t.Errorf("%s: mobile must use the Peer runtime, found %q", fset.Position(spec.Pos()), imp)
 				}
 				if _, watched := forbiddenCalls[imp]; watched {
 					alias := filepath.Base(imp)
@@ -107,6 +110,7 @@ func TestFrontendsUseRemoteRuntime(t *testing.T) {
 func TestAppDoesNotImportUI(t *testing.T) {
 	forbidden := append(append([]string(nil), uiPackages...), "grove/cmd")
 	checkForbiddenImports(t, "app", forbidden)
+	checkForbiddenImports(t, "mobile", forbidden)
 }
 
 func checkForbiddenImports(t *testing.T, root string, forbidden []string) {
@@ -124,7 +128,7 @@ func checkForbiddenImports(t *testing.T, root string, forbidden []string) {
 }
 
 func TestCommandsUseCoreForGit(t *testing.T) {
-	for _, root := range []string{"../cmd/grove", "../cmd/grove-gui", "app"} {
+	for _, root := range []string{"../cmd/grove", "../cmd/grove-gui", "../cmd/grove-mobile", "mobile", "app"} {
 		checkGoFiles(t, root, 0, func(fset *token.FileSet, file *ast.File) {
 			for _, spec := range file.Imports {
 				path, _ := strconv.Unquote(spec.Path.Value)

@@ -191,16 +191,35 @@ func (p *WorktreeProxy) Create(ctx context.Context, repoPath string, opts worktr
 }
 
 func (p *WorktreeProxy) SafeRemove(ctx context.Context, repoPath, worktreePath string, opts worktree.RemoveOptions) error {
-	return p.conn.Call(ctx, server.MethodWorktreeSafeRemove, server.WorktreeSafeRemoveReq{
+	method := server.MethodWorktreeSafeRemove
+	if opts.ExpectedHead != "" || opts.ExpectedBranch != "" {
+		// An older peer may silently ignore unknown JSON fields. Never
+		// downgrade a confirmed checkout to removal by path alone.
+		method = server.MethodWorktreeRemoveChecked
+	}
+	err := p.conn.Call(ctx, method, server.WorktreeSafeRemoveReq{
 		RepoPath:     repoPath,
 		WorktreePath: worktreePath,
 		Opts:         opts,
 	}, nil)
+	if method == server.MethodWorktreeRemoveChecked && errors.Is(err, rpc.ErrMethodNotFound) {
+		return errors.New("无法核对工作树，请升级桌面端后再移除")
+	}
+	return err
 }
 
 // DiffProxy implements app.DiffService over RPC.
 type DiffProxy struct {
 	conn *rpc.Conn
+}
+
+func (p *DiffProxy) ReviewChanges(ctx context.Context, repoPath string, opts diff.ReviewOptions) (diff.Review, error) {
+	var out diff.Review
+	err := p.conn.Call(ctx, server.MethodDiffReviewChanges, server.ReviewChangesReq{RepoPath: repoPath, Options: opts}, &out)
+	if errors.Is(err, rpc.ErrMethodNotFound) {
+		return diff.Review{}, errors.ErrUnsupported
+	}
+	return out, err
 }
 
 func (p *DiffProxy) ListChanges(ctx context.Context, repoPath string) ([]model.FileChange, error) {

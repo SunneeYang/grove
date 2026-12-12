@@ -142,17 +142,19 @@ func NewServices(conn *rpc.Conn, opts ClientOptions) (*Session, *app.Services, e
 		if opts.AskPass == nil {
 			return rpc.AskPassPromptResponse{Cancelled: true}, nil
 		}
-		hostAction := p.HostAction
-		if hostAction == "" {
-			hostAction = action
+		if p.HostAction != "" && p.HostAction != action {
+			return nil, fmt.Errorf("%w: askpass action mismatch", rpc.ErrPermissionDenied)
 		}
-		resp, err := opts.AskPass(reqCtx, hostAction, gitexec.AskPassRequest{
+		resp, err := opts.AskPass(reqCtx, action, gitexec.AskPassRequest{
 			Prompt:   p.Prompt,
 			Kind:     p.Kind,
 			IsSecret: p.IsSecret,
 		})
 		if err != nil {
 			return nil, err
+		}
+		if current, ok := conn.ActiveCallMethod(p.ParentRequestID); !ok || current != method || resp.Cancelled {
+			return rpc.AskPassPromptResponse{Cancelled: true}, nil
 		}
 		return rpc.AskPassPromptResponse{
 			Value:     resp.Value,
@@ -239,6 +241,7 @@ func NewServices(conn *rpc.Conn, opts ClientOptions) (*Session, *app.Services, e
 		Auth:      &AuthProxy{conn: conn},
 
 		ScanConcurrency: config.Default().ScanConcurrency,
+		RemoteToolchain: sess.Toolchain,
 		CloseFunc: func() {
 			_ = sess.Close()
 		},

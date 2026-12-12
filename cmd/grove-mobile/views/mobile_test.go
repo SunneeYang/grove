@@ -1,0 +1,918 @@
+package views_test
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"grove/cmd/grove-mobile/views"
+	"grove/internal/app"
+	"grove/internal/config"
+	"grove/internal/core/lfs"
+	"grove/internal/core/model"
+	"grove/internal/mobile"
+	"grove/internal/remote/runtime"
+
+	"github.com/egoist/mygo/ui"
+)
+
+func makeSamplePNG(bg, accent color.NRGBA) []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, 96, 96))
+	for y := range 96 {
+		for x := range 96 {
+			c := bg
+			if x >= 20 && x < 76 && y >= 20 && y < 76 {
+				c = accent
+			}
+			img.SetNRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	return buf.Bytes()
+}
+
+func makeFixtureState() mobile.State {
+	keyWT := app.RepoKey{HostID: "mac-1", Path: "/Users/dev/grove-wt-reconnect"}
+	now := time.Now()
+	return mobile.State{
+		Hosts: []runtime.HostSnapshot{
+			{
+				Meta:   app.HostMeta{ID: "mac-1", Name: "MacBook Pro", OS: "darwin", Arch: "arm64", Address: "macbook.local:7342", Version: "0.7.0"},
+				Status: app.HostOnline,
+				Repos: []model.RepoSummary{
+					{
+						ID: "r1", Name: "grove", Path: "/Users/dev/grove", Branch: "main", Behind: 1, WorktreeCount: 3,
+						Worktrees: []model.WorktreeInfo{
+							{Path: "/Users/dev/grove", Branch: "main", IsMain: true},
+							{Path: "/Users/dev/grove-wt-reconnect", Branch: "feat/reconnect", IsDirty: true},
+							{Path: "/Users/dev/grove-wt-clean", Branch: "fix/scroll", IsDirty: false},
+						},
+					},
+					{ID: "r2", Name: "gridiff", Path: "/Users/dev/gridiff", Branch: "main", UnstagedCount: 2, Ahead: 1},
+				},
+			},
+			{
+				Meta:   app.HostMeta{ID: "lin-1", Name: "dev-linux", OS: "linux", Arch: "amd64", Address: "dev-linux.local:7342", Version: "0.7.0"},
+				Status: app.HostOnline,
+				Repos: []model.RepoSummary{
+					{ID: "r3", Name: "grove", Path: "/srv/grove", Branch: "main", Behind: 2},
+				},
+			},
+			{
+				Meta:      app.HostMeta{ID: "win-1", Name: "Studio-PC", OS: "windows", Arch: "amd64", Address: "studio.local:7342"},
+				Status:    app.HostOffline,
+				LastError: "connection refused",
+				Repos: []model.RepoSummary{
+					{ID: "r4", Name: "design", Path: `D:\design`, Branch: "master", UnstagedCount: 1},
+				},
+			},
+		},
+		Pinned: map[app.RepoKey]bool{keyWT: true},
+		Target: mobile.Target{Key: keyWT, Branch: "feat/reconnect", Head: "d83fa52abcdef", Version: 7},
+		Repo: model.RepoSummary{
+			ID: "r1-wt", Name: "grove", Path: keyWT.Path, Branch: "feat/reconnect", Ahead: 2, Behind: 0,
+			StagedCount: 2, UnstagedCount: 4,
+			Worktrees: []model.WorktreeInfo{
+				{Path: "/Users/dev/grove", Branch: "main", IsMain: true},
+				{Path: keyWT.Path, Branch: "feat/reconnect", IsDirty: true},
+				{Path: "/Users/dev/grove-wt-clean", Branch: "fix/scroll", IsDirty: false},
+			},
+		},
+		Changes: []mobile.Change{
+			{
+				Path:        "internal/remote/backoff.go",
+				Staged:      &model.FileChange{Path: "internal/remote/backoff.go", Status: "A", Staged: true, Additions: 20},
+				StagedHunks: 1, UnstagedHunks: 0,
+			},
+			{
+				Path:        "internal/remote/client.go",
+				Staged:      &model.FileChange{Path: "internal/remote/client.go", Status: "M", Staged: true, Additions: 5, Deletions: 3},
+				Unstaged:    &model.FileChange{Path: "internal/remote/client.go", Status: "M", Staged: false, Additions: 2, Deletions: 1},
+				StagedHunks: 1, UnstagedHunks: 2,
+			},
+			{
+				Path:        "internal/remote/session.go",
+				Unstaged:    &model.FileChange{Path: "internal/remote/session.go", Status: "M", Staged: false, Additions: 8, Deletions: 3},
+				StagedHunks: 0, UnstagedHunks: 2,
+			},
+			{
+				Path:        "config/hosts.csv",
+				Unstaged:    &model.FileChange{Path: "config/hosts.csv", Status: "M", Staged: false, Additions: 3, Deletions: 3},
+				StagedHunks: 0, UnstagedHunks: 1,
+			},
+			{
+				Path:        "assets/icon/grove.png",
+				Unstaged:    &model.FileChange{Path: "assets/icon/grove.png", Status: "M", Staged: false, IsBinary: true},
+				StagedHunks: 0, UnstagedHunks: 1,
+			},
+			{
+				Path:        "notes/scratch.txt",
+				Unstaged:    &model.FileChange{Path: "notes/scratch.txt", Status: "??", Staged: false, Additions: 4},
+				StagedHunks: 0, UnstagedHunks: 1,
+			},
+		},
+		Branches: []model.BranchInfo{
+			{Name: "feat/reconnect", IsCurrent: true, Upstream: "origin/feat/reconnect", Ahead: 2, HeadSHA: "d83fa52"},
+			{Name: "main", Upstream: "origin/main", HeadSHA: "8a239f0"},
+		},
+		Upstream: "origin/feat/reconnect",
+		CanWrite: true,
+		CanPush:  true,
+		Updated:  now,
+		Graph: []model.CommitItem{
+			{
+				Hash: "d83fa52000000001", ShortHash: "d83fa52", Author: "Lin", Date: now.Add(-8 * time.Minute),
+				Subject: "调整连接超时与错误提示", Refs: []string{"HEAD -> feat/reconnect"},
+				Graph: &model.CommitGraphRow{Lane: 0, Color: 0, IsHead: true, ActiveLanes: 2, Outgoing: []model.GraphEdge{{FromLane: 0, ToLane: 0, Color: 0}}},
+			},
+			{
+				Hash: "8a239f0000000002", ShortHash: "8a239f0", Author: "Lin", Date: now.Add(-26 * time.Minute),
+				Subject: "支持远端主机自动重连", Refs: []string{"origin/feat/reconnect"},
+				Graph: &model.CommitGraphRow{Lane: 0, Color: 0, ActiveLanes: 2, Incoming: []model.GraphEdge{{FromLane: 0, ToLane: 0, Color: 0}}, Outgoing: []model.GraphEdge{{FromLane: 0, ToLane: 0, Color: 0}, {FromLane: 0, ToLane: 1, Color: 1}}},
+			},
+			{
+				Hash: "d2e35b6000000003", ShortHash: "d2e35b6", Author: "Yang", Date: now.Add(-1 * time.Hour),
+				Subject: "合并分支 feat/peer", Refs: []string{"tag: v0.6.2"},
+				Graph: nil, // explicitly test nil Graph resilience
+			},
+		},
+		More: true,
+	}
+}
+
+func makeCodeDiff() *model.FileDiff {
+	return &model.FileDiff{
+		Kind:   model.DiffKindText,
+		Path:   "internal/remote/session.go",
+		Status: "M",
+		Structure: &model.StructuralDiff{
+			Mode:            "structural",
+			Language:        "go",
+			FormattingHunks: []int{1},
+			Moves: []model.MovedBlock{
+				{Kind: "func", Name: "wait", OldStart: 67, OldEnd: 72, NewStart: 70, NewEnd: 75, Modified: true},
+			},
+		},
+		Hunks: []model.DiffHunk{
+			{
+				Header:   "@@ -38,8 +38,11 @@ func (s *Session) Connect() error",
+				Scope:    "Connect()",
+				OldStart: 38, OldCount: 8, NewStart: 38, NewCount: 11,
+				Lines: []model.DiffLine{
+					{Kind: model.DiffContext, OldLine: 38, NewLine: 38, Text: "func (s *Session) Connect() error {"},
+					{Kind: model.DiffAddition, NewLine: 39, Text: "    ctx, cancel := s.timeout()"},
+					{Kind: model.DiffAddition, NewLine: 40, Text: "    defer cancel()"},
+					{Kind: model.DiffDeletion, OldLine: 39, Text: "    conn, err := s.dial()"},
+					{Kind: model.DiffAddition, NewLine: 41, Text: "    conn, err := s.dial(ctx)"},
+					{Kind: model.DiffContext, OldLine: 40, NewLine: 42, Text: "    if err != nil {"},
+					{Kind: model.DiffDeletion, OldLine: 41, Text: "        return err"},
+					{Kind: model.DiffAddition, NewLine: 43, Text: "        return s.retry(ctx, err)"},
+					{Kind: model.DiffContext, OldLine: 42, NewLine: 44, Text: "    }"},
+				},
+			},
+			{
+				Header:   "@@ -67,5 +70,6 @@ func (s *Session) wait()",
+				Scope:    "wait()",
+				OldStart: 67, OldCount: 5, NewStart: 70, NewCount: 6,
+				Lines: []model.DiffLine{
+					{Kind: model.DiffContext, OldLine: 67, NewLine: 70, Text: "func (s *Session) wait() {"},
+					{Kind: model.DiffDeletion, OldLine: 68, Text: "    time.Sleep(time.Second)"},
+					{Kind: model.DiffAddition, NewLine: 71, Text: "    delay := s.backoff.Next()"},
+					{Kind: model.DiffAddition, NewLine: 72, Text: "    time.Sleep(delay)"},
+					{Kind: model.DiffContext, OldLine: 69, NewLine: 73, Text: "}"},
+				},
+			},
+		},
+	}
+}
+
+func makeTableDiff() *model.FileDiff {
+	return &model.FileDiff{
+		Kind: model.DiffKindTable,
+		Path: "config/hosts.csv",
+		Hunks: []model.DiffHunk{
+			{Header: "@@ -1,4 +1,4 @@", OldStart: 1, OldCount: 4, NewStart: 1, NewCount: 4, Lines: []model.DiffLine{
+				{Kind: model.DiffDeletion, OldLine: 2, Text: "macbook,5,2,true"},
+				{Kind: model.DiffAddition, NewLine: 2, Text: "macbook,15,5,true"},
+			}},
+		},
+		Table: &model.TableDiff{
+			Sheets: []model.TableSheetDiff{
+				{
+					Name: "hosts", KeyColumn: "name", Status: "~", HeaderMode: "standard",
+					Added: 1, Removed: 1, Modified: 2,
+					Columns: []model.TableColumn{
+						{Name: "name"}, {Name: "timeout"}, {Name: "maxRetry"}, {Name: "enabled"},
+					},
+					Rows: []model.TableRow{
+						{Key: "macbook", Status: "~", OldRow: 2, NewRow: 2, Cells: []model.TableCell{{Old: "macbook", New: "macbook"}, {Old: "5", New: "15", Changed: true}, {Old: "2", New: "5", Changed: true}, {Old: "true", New: "true"}}},
+						{Key: "linux", Status: "~", OldRow: 3, NewRow: 3, Cells: []model.TableCell{{Old: "linux", New: "linux"}, {Old: "10", New: "20", Changed: true}, {Old: "3", New: "6", Changed: true}, {Old: "true", New: "true"}}},
+						{Key: "studio", Status: "=", OldRow: 4, NewRow: 4, Cells: []model.TableCell{{Old: "studio", New: "studio"}, {Old: "30", New: "30"}, {Old: "3", New: "3"}, {Old: "false", New: "false"}}},
+						{Key: "legacy", Status: "-", OldRow: 5, Cells: []model.TableCell{{Old: "legacy"}, {Old: "15"}, {Old: "2"}, {Old: "false"}}},
+						{Key: "mini", Status: "+", NewRow: 5, Cells: []model.TableCell{{New: "mini"}, {New: "12"}, {New: "4"}, {New: "true"}}},
+					},
+				},
+				{Name: "routes", KeyColumn: "id", Status: "=", Columns: []model.TableColumn{{Name: "id"}}},
+			},
+		},
+	}
+}
+
+func makeImageDiff() *model.FileDiff {
+	oldPNG := makeSamplePNG(color.NRGBA{0x0F, 0x4C, 0x46, 0xFF}, color.NRGBA{0x14, 0xB8, 0xA6, 0xFF})
+	newPNG := makeSamplePNG(color.NRGBA{0x0A, 0x39, 0x36, 0xFF}, color.NRGBA{0x5E, 0xEA, 0xD4, 0xFF})
+	diffPNG := makeSamplePNG(color.NRGBA{0x11, 0x12, 0x15, 0xFF}, color.NRGBA{0xF8, 0x71, 0x71, 0xFF})
+	return &model.FileDiff{
+		Kind: model.DiffKindImage,
+		Path: "assets/icon/grove.png",
+		Image: &model.ImageDiff{
+			Old:            &model.ImageSide{Data: oldPNG, Format: "png", Width: 96, Height: 96, ByteSize: 69632},
+			New:            &model.ImageSide{Data: newPNG, Format: "png", Width: 96, Height: 96, ByteSize: 62464},
+			DiffPNG:        diffPNG,
+			ChangedPixels:  2048,
+			TotalPixels:    9216,
+			ChangedPercent: 22.22,
+		},
+	}
+}
+
+func TestAdaptiveLayoutMath(t *testing.T) {
+	if views.IsUnfolded(390) || views.IsUnfolded(599) {
+		t.Fatal("width < 600 must be Compact")
+	}
+	if !views.IsUnfolded(600) || !views.IsUnfolded(733) || !views.IsUnfolded(838) || !views.IsUnfolded(945) {
+		t.Fatal("width >= 600 must be Unfolded")
+	}
+
+	// Narrow 600–682dp clamps to 210dp without clobbering preferred width
+	if got := views.ConstrainMasterWidth(320, 600); got != 210 {
+		t.Fatalf("width=600 master = %v, want 210", got)
+	}
+	// 733dp: max master = min(360, 733 - 473) = 260
+	if got := views.ConstrainMasterWidth(340, 733); got != 260 {
+		t.Fatalf("width=733 master = %v, want 260", got)
+	}
+	// 838dp: default 260 leaves 838 - 52 - 260 - 1 = 525dp (< 560 => no split)
+	cw838 := views.DiffCanvasWidth(838, 260, true, false)
+	if cw838 != 525 || views.CanSideBySide(cw838) {
+		t.Fatalf("838 split canvas = %v, should not allow side-by-side", cw838)
+	}
+	// 838dp Focus Diff: 838 - 52 = 786dp (>= 560 => allows split)
+	if !views.CanSideBySide(views.DiffCanvasWidth(838, 260, true, true)) {
+		t.Fatal("838 focus diff must allow side-by-side")
+	}
+	// 733dp Focus Diff: 733 - 52 = 681dp (>= 560 => allows split)
+	if !views.CanSideBySide(views.DiffCanvasWidth(733, 260, true, true)) {
+		t.Fatal("733 focus diff must allow side-by-side")
+	}
+	// 945dp default split: 945 - 52 - 260 - 1 = 632dp (>= 560 => allows split)
+	if cw945 := views.DiffCanvasWidth(945, 260, true, false); cw945 != 632 || !views.CanSideBySide(cw945) {
+		t.Fatalf("945 split canvas = %v, must allow side-by-side", cw945)
+	}
+}
+
+func TestCompactToUnfoldedPreservesSelectionDraftAndPreferredWidth(t *testing.T) {
+	sig := ui.NewSignalFunc(makeFixtureState(), nil)
+	st := views.NewUIState(true)
+	st.Tab.Set(views.TabChanges)
+	st.SaveDraft(sig.Peek().Target.Key, "修复重连退避抖动")
+	st.PreferredMaster.Set(310)
+
+	tt := ui.NewTester(func() {
+		views.Root(sig.Get, mobile.Actions{}, st, views.PlatformHooks{})
+	}, 390, 844)
+	tt.Frame()
+
+	// Compact must NOT show 52dp nav rail, must show 4-tab bar
+	if _, ok := tt.Find("导航轨"); ok {
+		t.Fatal("Compact 390x844 must not render unfolded rail")
+	}
+
+	// Resize to Unfolded 838x945
+	tt.Resize(838, 945)
+	tt.Frame()
+	if _, ok := tt.Find("导航轨"); !ok {
+		t.Fatal("Unfolded 838x945 must render 52dp nav rail")
+	}
+	masterRect, ok := tt.Find("主列表栏")
+	if !ok || masterRect.W != 310 {
+		t.Fatalf("838x945 master rect = %+v (ok=%v), want width 310", masterRect, ok)
+	}
+
+	// Temporary narrow resize to 600x800 must clamp visual width to 210 WITHOUT overwriting PreferredMaster (310)
+	tt.Resize(600, 800)
+	tt.Frame()
+	narrowRect, ok := tt.Find("主列表栏")
+	if !ok || narrowRect.W != 210 {
+		t.Fatalf("600x800 master rect = %+v (ok=%v), want width 210", narrowRect, ok)
+	}
+	if st.PreferredMaster.Peek() != 310 {
+		t.Fatalf("PreferredMaster clobbered on narrow resize: got %v, want 310", st.PreferredMaster.Peek())
+	}
+
+	// Restoring 838x945 restores user's preferred 310dp width and preserves draft
+	tt.Resize(838, 945)
+	tt.Frame()
+	restoredRect, _ := tt.Find("主列表栏")
+	if restoredRect.W != 310 {
+		t.Fatalf("restored 838x945 master width = %v, want 310", restoredRect.W)
+	}
+	if st.DraftFor(sig.Peek().Target.Key) != "修复重连退避抖动" {
+		t.Fatalf("commit draft lost across resizes: %q", st.DraftFor(sig.Peek().Target.Key))
+	}
+}
+
+func TestUnfoldedReposTreeAndSplitterDragCollapseAndReset(t *testing.T) {
+	s0 := makeFixtureState()
+	s0.File = mobile.File{Path: "internal/remote/session.go"}
+	s0.Diff = makeCodeDiff()
+	sig := ui.NewSignalFunc(s0, nil)
+	st := views.NewUIState(true)
+	st.Tab.Set(views.TabRepos)
+
+	var selectedRepo app.RepoKey
+	var openedFile mobile.File
+	var haptics int
+	act := mobile.Actions{
+		Select:   func(k app.RepoKey) { selectedRepo = k },
+		ShowFile: func(_ mobile.Target, f mobile.File, _ mobile.Options) { openedFile = f },
+	}
+	hooks := views.PlatformHooks{
+		HapticLight: func() { haptics++ },
+	}
+
+	tt := ui.NewTester(func() {
+		views.Root(sig.Get, act, st, hooks)
+	}, 838, 945)
+	tt.Frame()
+
+	// Unfolded Repos: tapping another repo calls Select, hides old repo content until settled,
+	// and STAYS on TabRepos (left tree + right changes).
+	if err := tt.Click("gridiff main"); err != nil {
+		t.Fatalf("click repo gridiff: %v", err)
+	}
+	tt.Frame()
+	if selectedRepo.Path != "/Users/dev/gridiff" {
+		t.Fatalf("Select not called with gridiff, got %+v", selectedRepo)
+	}
+	if st.Tab.Peek() != views.TabRepos {
+		t.Fatalf("Unfolded repo tap should stay on TabRepos, got %v", st.Tab.Peek())
+	}
+	if _, staleVisible := tt.Find("查看差异 internal/remote/session.go"); staleVisible {
+		t.Fatal("stale repo file must stay hidden while target switch is pending")
+	}
+
+	// Simulate Select settling to gridiff so right pane shows the selected repo's changes.
+	sGridiff := s0
+	sGridiff.Target = mobile.Target{Key: selectedRepo, Branch: "main", Head: "abc1234", Version: 8}
+	sGridiff.Repo.Name = "gridiff"
+	sGridiff.Repo.Path = selectedRepo.Path
+	sig.Set(sGridiff)
+	tt.Frame()
+
+	// Clicking a file in right Changes pane enters TabChanges + Diff review!
+	if err := tt.Click("查看差异 internal/remote/session.go"); err != nil {
+		t.Fatalf("click file in right pane: %v", err)
+	}
+	tt.Frame()
+	if openedFile.Path != "internal/remote/session.go" || st.Tab.Peek() != views.TabChanges {
+		t.Fatalf("expected file diff on TabChanges, got file=%+v tab=%v", openedFile, st.Tab.Peek())
+	}
+
+	// Drag touch splitter right to 320dp
+	splitRect, ok := tt.Find("调整列表宽度")
+	if !ok {
+		t.Fatal("splitter separator not found")
+	}
+	mid := ui.Point{X: splitRect.X + splitRect.W/2, Y: splitRect.Y + splitRect.H/2}
+	tt.Drag(mid, ui.Point{X: mid.X + 60, Y: mid.Y})
+	tt.Frame()
+	if st.PreferredMaster.Peek() != 320 {
+		t.Fatalf("after drag +60, PreferredMaster = %v, want 320", st.PreferredMaster.Peek())
+	}
+
+	// Double-click splitter resets to 260dp
+	splitRect, _ = tt.Find("调整列表宽度")
+	mid = ui.Point{X: splitRect.X + splitRect.W/2, Y: splitRect.Y + splitRect.H/2}
+	tt.PressButton(mid, 0, 2)
+	tt.ReleaseButton(mid, 0)
+	tt.Frame()
+	if st.PreferredMaster.Peek() != 260 {
+		t.Fatalf("after double-click reset, PreferredMaster = %v, want 260", st.PreferredMaster.Peek())
+	}
+
+	// Drag left past < 160dp threshold triggers haptic and snaps into Focus Diff mode!
+	splitRect, _ = tt.Find("调整列表宽度")
+	mid = ui.Point{X: splitRect.X + splitRect.W/2, Y: splitRect.Y + splitRect.H/2}
+	tt.Drag(mid, ui.Point{X: mid.X - 130, Y: mid.Y})
+	tt.Frame()
+	if !st.FocusDiff.Peek() {
+		t.Fatal("dragging splitter < 160dp must snap into FocusDiff mode")
+	}
+	if haptics == 0 {
+		t.Fatal("crossing < 160dp collapse threshold must trigger haptic light")
+	}
+	// Clicking rail icon exits FocusDiff
+	if err := tt.Click("改动"); err != nil {
+		t.Fatalf("click rail tab: %v", err)
+	}
+	tt.Frame()
+	if st.FocusDiff.Peek() {
+		t.Fatal("clicking rail icon must exit FocusDiff mode")
+	}
+}
+
+func TestStagingBulkCommitDraftBehindGuardAndDiscardProtection(t *testing.T) {
+	s0 := makeFixtureState()
+	s0.File = mobile.File{Path: "internal/remote/session.go"}
+	s0.Diff = makeCodeDiff()
+	sig := ui.NewSignalFunc(s0, nil)
+	st := views.NewUIState(true)
+	st.Tab.Set(views.TabChanges)
+
+	var (
+		stageAllCalls []bool
+		hunkIdx       = -1
+		discardTarget mobile.Target
+		discardPath   string
+		commitMsg     string
+		commitPush    bool
+		commitTarget  mobile.Target
+	)
+	act := mobile.Actions{
+		StageAll: func(_ mobile.Target, unstage bool) { stageAllCalls = append(stageAllCalls, unstage) },
+		Hunk:     func(_ mobile.Target, _ mobile.File, idx int) { hunkIdx = idx },
+		Discard:  func(tgt mobile.Target, p string) { discardTarget, discardPath = tgt, p },
+		Commit: func(tgt mobile.Target, msg string, _, push bool) {
+			commitTarget, commitMsg, commitPush = tgt, msg, push
+		},
+	}
+
+	tt := ui.NewTester(func() {
+		views.Root(sig.Get, act, st, views.PlatformHooks{})
+	}, 838, 945)
+	tt.Frame()
+
+	// Bulk StageAll buttons display affected counts (2 staged, 5 unstaged)
+	if err := tt.Click("全部暂存 (5)"); err != nil {
+		t.Fatalf("click bulk stage all: %v", err)
+	}
+	if len(stageAllCalls) != 1 || stageAllCalls[0] != false {
+		t.Fatalf("StageAll calls = %v, want [false]", stageAllCalls)
+	}
+
+	// Hunk staging button
+	if err := tt.Click("暂存此段 #1"); err != nil {
+		t.Fatalf("click stage hunk: %v", err)
+	}
+	if hunkIdx != 0 {
+		t.Fatalf("Hunk index = %d, want 0", hunkIdx)
+	}
+
+	// Open Commit sheet -> default push is OFF, draft is preserved, submits captured target
+	if err := tt.Click("提交…"); err != nil {
+		t.Fatalf("open commit sheet: %v", err)
+	}
+	tt.Frame()
+	st.SaveDraft(s0.Target.Key, "完善远端断线重试与超时")
+	tt.Frame()
+	if err := tt.Click("仅提交到 MacBook Pro"); err != nil {
+		t.Fatalf("submit commit: %v", err)
+	}
+	if commitMsg != "完善远端断线重试与超时" || commitPush || commitTarget != s0.Target {
+		t.Fatalf("commit call = (%q, push=%v, tgt=%+v)", commitMsg, commitPush, commitTarget)
+	}
+
+	// Simulate commit completion -> draft for that target clears automatically!
+	s1 := sig.Peek()
+	committed := s0.Target
+	s1.Committed = &committed
+	sig.Set(s1)
+	tt.Frame()
+	if got := st.DraftFor(s0.Target.Key); got != "" {
+		t.Fatalf("draft should clear after State.Committed matches, got %q", got)
+	}
+
+	// Verify behind disables push in Commit sheet
+	s2 := sig.Peek()
+	s2.Repo.Behind = 3
+	sig.Set(s2)
+	st.SaveDraft(s2.Target.Key, "测试落后禁推")
+	st.CommitPush.Set(true) // even if toggled on previously, behind must block push!
+	st.OpenSheet(views.SheetCommit, s2.Target)
+	tt.Frame()
+	if _, ok := tt.Find("提交并推送 · MacBook Pro"); ok {
+		t.Fatal("push button must NOT be active when Behind > 0")
+	}
+	st.CloseSheet()
+	tt.Frame()
+
+	// File menu -> Discard 2nd confirmation captures target and only allows tracked unstaged files
+	if err := tt.Click("文件操作"); err != nil {
+		t.Fatalf("open file menu: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("丢弃未暂存改动…"); err != nil {
+		t.Fatalf("open discard confirm: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("确认丢弃 · MacBook Pro"); err != nil {
+		t.Fatalf("confirm discard: %v", err)
+	}
+	if discardPath != "internal/remote/session.go" || discardTarget != s2.Target {
+		t.Fatalf("discard = (%q, %+v)", discardPath, discardTarget)
+	}
+
+	// Verify untracked file and fully staged file cannot be discarded
+	if ok, _ := views.CanDiscardChange(s2, s2.Changes[0]); ok {
+		t.Fatal("fully staged file must disable discard")
+	}
+	if ok, _ := views.CanDiscardChange(s2, s2.Changes[5]); ok {
+		t.Fatal("untracked file must disable discard")
+	}
+	// Verify biometric protection blocks discard if biometric fails
+	st.BiometricForDanger.Set(true)
+	discardPath = ""
+	hooksFailBio := views.PlatformHooks{
+		AuthenticateBiometric: func(_ string, done func(error)) { done(errors.New("canceled")) },
+	}
+	ttBio := ui.NewTester(func() {
+		views.Root(sig.Get, act, st, hooksFailBio)
+	}, 390, 844)
+	st.SheetFilePath = "internal/remote/session.go"
+	st.OpenSheet(views.SheetDiscardConfirm, s2.Target)
+	ttBio.Frame()
+	_ = ttBio.Click("确认丢弃 · MacBook Pro")
+	ttBio.Frame()
+	if discardPath != "" {
+		t.Fatal("failed biometric check must block discard")
+	}
+}
+
+func TestHistoryReadOnlyLFSAskPassAndPairing(t *testing.T) {
+	s0 := makeFixtureState()
+	s0.Commit = &s0.Graph[0]
+	s0.CommitFiles = []model.FileChange{{Path: "internal/remote/session.go", Status: "M", Additions: 8, Deletions: 3}}
+	s0.File = mobile.File{Path: "internal/remote/session.go", Commit: s0.Graph[0].Hash}
+	s0.Diff = makeCodeDiff()
+	sig := ui.NewSignalFunc(s0, nil)
+	st := views.NewUIState(true)
+	st.Tab.Set(views.TabHistory)
+
+	var (
+		answeredID uint64
+		answeredV  string
+		pairedID   uint64
+		lfsPulled  string
+	)
+	act := mobile.Actions{
+		Answer:  func(id uint64, val string, _ bool) { answeredID, answeredV = id, val },
+		Pair:    func(id uint64, _ string, _ []string) { pairedID = id },
+		LFSPull: func(_ mobile.Target, p string) { lfsPulled = p },
+	}
+
+	tt := ui.NewTester(func() {
+		views.Root(sig.Get, act, st, views.PlatformHooks{})
+	}, 390, 844)
+	tt.Frame()
+
+	// History read-only diff MUST omit write actions (file menu, stage hunk, bottom stage dock)
+	if _, ok := tt.Find("文件操作"); ok {
+		t.Fatal("read-only history diff must hide File More menu")
+	}
+	if _, ok := tt.Find("暂存此段 #1"); ok {
+		t.Fatal("read-only history diff must hide Stage Hunk button")
+	}
+
+	// Test LFS pointer card (working-copy diff belongs on TabChanges)
+	st.Tab.Set(views.TabChanges)
+	sLFS := s0
+	sLFS.File = mobile.File{Path: "assets/hero.psd"}
+	sLFS.Presence = lfs.PresencePointer
+	sLFS.Diff = &model.FileDiff{
+		Kind: model.DiffKindText,
+		Path: "assets/hero.psd",
+		Hunks: []model.DiffHunk{{Lines: []model.DiffLine{
+			{Kind: model.DiffAddition, Text: "version https://git-lfs.github.com/spec/v1"},
+			{Kind: model.DiffAddition, Text: "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393"},
+			{Kind: model.DiffAddition, Text: "size 12345678"},
+		}}},
+	}
+	sig.Set(sLFS)
+	tt.Frame()
+	if err := tt.Click("拉取远端 LFS 文件"); err != nil {
+		t.Fatalf("click LFS pull: %v", err)
+	}
+	if lfsPulled != "assets/hero.psd" {
+		t.Fatalf("LFSPull = %q, want assets/hero.psd", lfsPulled)
+	}
+
+	// Test Invitation fingerprint confirmation overlay
+	sInv := s0
+	sInv.Invitation = &mobile.Invitation{ID: 42, Address: "mac-mini.local:7342", Fingerprint: "9F7C8B40AC61523E"}
+	sig.Set(sInv)
+	tt.Frame()
+	if err := tt.Click("确认配对"); err != nil {
+		t.Fatalf("confirm pair: %v", err)
+	}
+	if pairedID != 42 {
+		t.Fatalf("Pair ID = %d, want 42", pairedID)
+	}
+
+	// Test Reverse AskPass overlay
+	sAP := s0
+	sAP.Prompt = &mobile.Prompt{ID: 99, HostID: "mac-1", HostName: "MacBook Pro", Action: "git push", Text: "Password for https://github.com:", Secret: true}
+	sig.Set(sAP)
+	tt.Frame()
+	st.AskPassInput.Set("ghp_secret_token")
+	tt.Frame()
+	if err := tt.Click("提交凭据"); err != nil {
+		t.Fatalf("submit askpass: %v", err)
+	}
+	if answeredID != 99 || answeredV != "ghp_secret_token" {
+		t.Fatalf("AskPass answer = (%d, %q)", answeredID, answeredV)
+	}
+	if st.AskPassInput.Peek() != "" {
+		t.Fatal("AskPass input must be wiped immediately after submission")
+	}
+}
+
+func TestViewportMatrixDarkAndLightAndOptionalCaptures(t *testing.T) {
+	captureDir := os.Getenv("GROVE_MOBILE_CAPTURE_DIR")
+
+	type scenario struct {
+		name  string
+		w, h  float32
+		dark  bool
+		setup func(*mobile.State, *views.UIState)
+	}
+
+	scenarios := []scenario{
+		{
+			name: "compact-390x844-dark-repos",
+			w:    390, h: 844, dark: true,
+			setup: func(s *mobile.State, st *views.UIState) {
+				st.Tab.Set(views.TabRepos)
+				s.File = mobile.File{}
+			},
+		},
+		{
+			name: "compact-390x844-light-changes",
+			w:    390, h: 844, dark: false,
+			setup: func(s *mobile.State, st *views.UIState) {
+				st.Tab.Set(views.TabChanges)
+				s.File = mobile.File{}
+			},
+		},
+		{
+			name: "cover-390x916-dark-code-diff",
+			w:    390, h: 916, dark: true,
+			setup: func(s *mobile.State, st *views.UIState) {
+				st.Tab.Set(views.TabChanges)
+				s.File = mobile.File{Path: "internal/remote/session.go"}
+				s.Diff = makeCodeDiff()
+			},
+		},
+		{
+			name: "cover-390x916-dark-table-diff",
+			w:    390, h: 916, dark: true,
+			setup: func(s *mobile.State, st *views.UIState) {
+				st.Tab.Set(views.TabChanges)
+				s.File = mobile.File{Path: "config/hosts.csv"}
+				s.Diff = makeTableDiff()
+			},
+		},
+		{
+			name: "cover-390x916-dark-image-diff",
+			w:    390, h: 916, dark: true,
+			setup: func(s *mobile.State, st *views.UIState) {
+				st.Tab.Set(views.TabChanges)
+				s.File = mobile.File{Path: "assets/icon/grove.png"}
+				s.Diff = makeImageDiff()
+			},
+		},
+		{
+			name: "narrow-split-600x800-light",
+			w:    600, h: 800, dark: false,
+			setup: func(s *mobile.State, st *views.UIState) {
+				st.Tab.Set(views.TabChanges)
+				s.File = mobile.File{Path: "internal/remote/session.go"}
+				s.Diff = makeCodeDiff()
+			},
+		},
+		{
+			name: "fold-733x827-dark-repos-split",
+			w:    733, h: 827, dark: true,
+			setup: func(s *mobile.State, st *views.UIState) {
+				st.Tab.Set(views.TabRepos)
+				s.File = mobile.File{}
+			},
+		},
+		{
+			name: "fold-838x945-light-changes-diff",
+			w:    838, h: 945, dark: false,
+			setup: func(s *mobile.State, st *views.UIState) {
+				st.Tab.Set(views.TabChanges)
+				s.File = mobile.File{Path: "internal/remote/session.go"}
+				s.Diff = makeCodeDiff()
+			},
+		},
+		{
+			name: "fold-945x838-dark-side-by-side",
+			w:    945, h: 838, dark: true,
+			setup: func(s *mobile.State, st *views.UIState) {
+				st.Tab.Set(views.TabChanges)
+				st.SplitMode.Set(true)
+				s.File = mobile.File{Path: "internal/remote/session.go"}
+				s.Diff = makeCodeDiff()
+			},
+		},
+		{
+			name: "compact-390x844-light-commit-sheet",
+			w:    390, h: 844, dark: false,
+			setup: func(s *mobile.State, st *views.UIState) {
+				st.Tab.Set(views.TabChanges)
+				s.File = mobile.File{}
+				st.SaveDraft(s.Target.Key, "修复远程连接超时后的重试逻辑")
+				st.OpenSheet(views.SheetCommit, s.Target)
+			},
+		},
+		{
+			name: "compact-390x844-light-history",
+			w:    390, h: 844, dark: false,
+			setup: func(s *mobile.State, st *views.UIState) {
+				st.Tab.Set(views.TabHistory)
+				s.File = mobile.File{}
+				s.Commit = nil
+			},
+		},
+	}
+
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			s := makeFixtureState()
+			st := views.NewUIState(sc.dark)
+			sc.setup(&s, st)
+			sig := ui.NewSignalFunc(s, nil)
+
+			tt := ui.NewTester(func() {
+				views.Root(sig.Get, mobile.Actions{}, st, views.PlatformHooks{})
+			}, sc.w, sc.h)
+			tt.SetInsets(12, 0, 10, 0)
+			tt.Frame()
+
+			img := tt.Image()
+			if img == nil || img.Bounds().Dx() <= 0 || img.Bounds().Dy() <= 0 {
+				t.Fatalf("empty rendered frame for %s", sc.name)
+			}
+			// Verify frame is non-blank (contains multiple distinct colors)
+			first := img.RGBAAt(0, 0)
+			varied := false
+			for y := 0; y < img.Bounds().Dy() && !varied; y += 8 {
+				for x := 0; x < img.Bounds().Dx(); x += 8 {
+					if img.RGBAAt(x, y) != first {
+						varied = true
+						break
+					}
+				}
+			}
+			if !varied {
+				t.Fatalf("rendered frame for %s appears flat/blank", sc.name)
+			}
+
+			if captureDir != "" {
+				out := filepath.Join(captureDir, "neon-"+sc.name+".png")
+				var buf bytes.Buffer
+				if err := png.Encode(&buf, img); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(out, buf.Bytes(), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestViewportBoundsSafeAreaAndTouchTargets(t *testing.T) {
+	// 1. Compact 390x844 Repos: top guardrail respects safe area top=12, bottom tab bar fills down to y=844
+	{
+		s := makeFixtureState()
+		st := views.NewUIState(true)
+		st.Tab.Set(views.TabRepos)
+		sig := ui.NewSignalFunc(s, nil)
+		tt := ui.NewTester(func() {
+			views.Root(sig.Get, mobile.Actions{}, st, views.PlatformHooks{})
+		}, 390, 844)
+		tt.SetInsets(12, 0, 10, 0)
+		tt.Frame()
+
+		rail, ok := tt.Find("远端主机护栏")
+		if !ok || rail.Y < 11.5 || rail.Y > 12.5 || rail.H < 1.5 {
+			t.Fatalf("390x844 guardrail rect = %+v (ok=%v), want y=12, h=2", rail, ok)
+		}
+		tabBar, ok := tt.Find("底部导航栏")
+		// SafeArea bottom=10 means usable bottom edge is 844 - 10 = 834!
+		if !ok || tabBar.Y+tabBar.H < 833 || tabBar.Y+tabBar.H > 835 {
+			t.Fatalf("390x844 bottom tab bar rect = %+v (ok=%v), want bottom flush at 834", tabBar, ok)
+		}
+		// Check >= 44dp touch targets on worktree row, tab buttons, toolbar icons
+		for _, lbl := range []string{"grove feat/reconnect", "改动", "历史", "主机", "搜索仓库和分支", "刷新仓库"} {
+			r, ok := tt.Find(lbl)
+			if !ok || r.H < 44 {
+				t.Fatalf("touch target %q rect = %+v (ok=%v), want H >= 44", lbl, r, ok)
+			}
+		}
+	}
+
+	// 2. Compact 390x916 Code Diff: short content MUST NOT float bottom dock; long content MUST NOT push dock off-screen
+	for _, longDiff := range []bool{false, true} {
+		s := makeFixtureState()
+		s.File = mobile.File{Path: "internal/remote/session.go"}
+		d := makeCodeDiff()
+		if longDiff {
+			var lines []model.DiffLine
+			for i := 1; i <= 120; i++ {
+				lines = append(lines, model.DiffLine{Kind: model.DiffAddition, NewLine: i, Text: fmt.Sprintf("    line_%03d := computeValue(%d)", i, i)})
+			}
+			d.Hunks = append(d.Hunks, model.DiffHunk{Header: "@@ -100,0 +100,120 @@ long()", OldStart: 100, NewStart: 100, NewCount: 120, Lines: lines})
+		}
+		s.Diff = d
+		st := views.NewUIState(true)
+		st.Tab.Set(views.TabChanges)
+		sig := ui.NewSignalFunc(s, nil)
+		tt := ui.NewTester(func() {
+			views.Root(sig.Get, mobile.Actions{}, st, views.PlatformHooks{})
+		}, 390, 916)
+		tt.SetInsets(12, 0, 10, 0)
+		tt.Frame()
+
+		dock, ok := tt.Find("差异底栏")
+		// Bottom inset=10 sits below dock so dock.Y+dock.H must be 916 - 10 = 906!
+		if !ok || dock.Y+dock.H < 905 || dock.Y+dock.H > 907 {
+			t.Fatalf("390x916 (long=%v) diff dock rect = %+v (ok=%v), want bottom flush at 906", longDiff, dock, ok)
+		}
+		for _, lbl := range []string{"暂存此段 #1", "+ 暂存文件", "上一个文件", "下一个文件", "文件操作"} {
+			r, ok := tt.Find(lbl)
+			if !ok || r.H < 44 {
+				t.Fatalf("390x916 (long=%v) touch target %q rect = %+v (ok=%v), want H >= 44", longDiff, lbl, r, ok)
+			}
+		}
+	}
+
+	// 3. Unfolded 838x945 Changes + Diff: 52dp rail & commit dock fill down to 945 - bottomInset (935)
+	{
+		s := makeFixtureState()
+		s.File = mobile.File{Path: "internal/remote/session.go"}
+		s.Diff = makeCodeDiff()
+		st := views.NewUIState(false)
+		st.Tab.Set(views.TabChanges)
+		sig := ui.NewSignalFunc(s, nil)
+		tt := ui.NewTester(func() {
+			views.Root(sig.Get, mobile.Actions{}, st, views.PlatformHooks{})
+		}, 838, 945)
+		tt.SetInsets(12, 0, 10, 0)
+		tt.Frame()
+
+		navRail, ok := tt.Find("导航轨")
+		if !ok || navRail.W < 51.5 || navRail.W > 52.5 || navRail.Y+navRail.H < 934 || navRail.Y+navRail.H > 936 {
+			t.Fatalf("838x945 nav rail rect = %+v (ok=%v), want w=52 bottom=935", navRail, ok)
+		}
+		commitDock, ok := tt.Find("提交底栏")
+		if !ok || commitDock.Y+commitDock.H < 934 || commitDock.Y+commitDock.H > 936 {
+			t.Fatalf("838x945 commit dock rect = %+v (ok=%v), want bottom=935", commitDock, ok)
+		}
+		// Partial group must NOT show misleading duplicate "取消暂存 (2)" when Staged group already shows "取消全部暂存 (2)"
+		if _, ok := tt.Find("取消暂存 (2)"); ok {
+			t.Fatal("partial staged header must not display misleading repo-wide '取消暂存 (2)'")
+		}
+		if _, ok := tt.Find("全部取消 (2)"); !ok {
+			t.Fatal("staged header must display clear repo-wide '全部取消 (2)'")
+		}
+	}
+}
+
+func TestConfigHelpersAndFormatters(t *testing.T) {
+	if got := views.FormatFingerprint("9f7c:8b40:ac61:523e"); got != "9F7C · 8B40 · AC61 · 523E" {
+		t.Fatalf("FormatFingerprint = %q", got)
+	}
+	if base, dir := views.FileBaseAndDir("README.md"); base != "README.md" || dir != "仓库根目录" {
+		t.Fatalf("FileBaseAndDir root = (%q, %q)", base, dir)
+	}
+	h := &runtime.HostSnapshot{Config: config.HostConfig{Name: "build-box"}, Status: app.HostReconnecting, RetryInSec: 4}
+	if got := views.HostStatusLabel(h); !strings.Contains(got, "4s") {
+		t.Fatalf("HostStatusLabel = %q", got)
+	}
+	if got := fmt.Sprint(views.FormatBytes(2048)); got != "2.0 KB" {
+		t.Fatalf("FormatBytes = %q", got)
+	}
+}

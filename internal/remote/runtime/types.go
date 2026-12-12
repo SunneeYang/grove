@@ -12,6 +12,7 @@ import (
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
+	"grove/internal/remote/peer"
 	"grove/internal/remote/server"
 	"grove/internal/remote/ssh"
 )
@@ -47,6 +48,8 @@ type Callbacks struct {
 
 // Options configures a multi-host runtime Manager.
 type Options struct {
+	RemoteOnly             bool // Peer clients only, with an explicit auth directory.
+	ClientKeys             peer.KeyStore
 	Config                 *config.Config
 	LocalServices          *app.Services
 	LocalBus               *eventbus.Bus

@@ -18,6 +18,9 @@ import (
 // ProbeSSH performs a strictly read-only inspection of a Linux SSH host and returns the
 // probe details along with the resulting BootstrapPlan. Never writes files or starts remote services.
 func (m *Manager) ProbeSSH(ctx context.Context, hc config.HostConfig) (ssh.ProbeResult, ssh.BootstrapPlan, error) {
+	if m.remoteOnly {
+		return ssh.ProbeResult{}, ssh.BootstrapPlan{}, errPeerOnly
+	}
 	if err := ssh.ValidateHostConfig(hc); err != nil {
 		return ssh.ProbeResult{}, ssh.BootstrapPlan{}, err
 	}
@@ -94,6 +97,9 @@ func (m *Manager) UpgradeHost(ctx context.Context, hostID string) error {
 // ConnectOneShot opens a single direct RPC connection for CLI `--host <id>` (supporting both Peer and SSH).
 // For SSH hosts, if consent is required and Callbacks.SSHConsent is nil, it fails closed with ssh.ErrConsentRequired.
 func (m *Manager) ConnectOneShot(ctx context.Context, hc config.HostConfig) (*app.Services, app.HostMeta, func(), error) {
+	if m.remoteOnly {
+		return nil, app.HostMeta{}, nil, errPeerOnly
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}

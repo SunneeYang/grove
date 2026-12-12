@@ -34,6 +34,9 @@ type RemoveOptions struct {
 	Force              bool
 	DeleteBranch       bool
 	DeleteOnlyIfMerged bool
+	// Optional checkout observed by a remote caller before confirmation.
+	ExpectedBranch string `json:",omitempty"`
+	ExpectedHead   string `json:",omitempty"`
 }
 
 func NewService(runner *gitexec.Runner, cfg *config.Config) *Service {
@@ -401,6 +404,25 @@ func (s *Service) SafeRemove(ctx context.Context, repoPath, worktreePath string,
 		}
 		if info.IsMain {
 			return errors.New("cannot remove the main worktree")
+		}
+		if opts.ExpectedBranch != "" || opts.ExpectedHead != "" {
+			if info.Path != worktreePath || info.Locked || info.IsPrunable || info.IsDetached || info.Branch != opts.ExpectedBranch || info.HeadSHA != opts.ExpectedHead {
+				return errors.New("worktree checkout changed since confirmation")
+			}
+			// The registration can survive a directory being moved aside and
+			// another repository taking its place, even at the same commit.
+			common, err := s.runner.Run(ctx, repoPath, "rev-parse", "--path-format=absolute", "--git-common-dir")
+			if err != nil {
+				return err
+			}
+			target, err := s.runner.Run(ctx, info.Path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+			if err != nil {
+				return err
+			}
+			common, target = strings.TrimSuffix(common, "\n"), strings.TrimSuffix(target, "\n")
+			if !filepath.IsAbs(common) || !filepath.IsAbs(target) || !samePath(common, target) {
+				return errors.New("worktree no longer belongs to this repository")
+			}
 		}
 		args := []string{"worktree", "remove"}
 		if opts.Force {

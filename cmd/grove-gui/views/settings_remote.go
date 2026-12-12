@@ -11,6 +11,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/skip2/go-qrcode"
 
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/app"
@@ -22,7 +23,7 @@ import (
 
 var settingsRemoteSearch = [][]string{
 	{"This computer", "Workspace folders roots directories scan repositories choose"},
-	{"Share this computer", "Allow remote connections mTLS TLS port bind listen", "Local Network Interfaces Tailscale LAN Loopback Rescan", "Manual Bind Address 0.0.0.0", "Pairing Invite Fingerprint Copy Invite", "Paired Devices Revoke"},
+	{"Share this computer", "Allow remote connections mTLS TLS port bind listen", "Local Network Interfaces Tailscale LAN Loopback Rescan", "Manual Bind Address 0.0.0.0", "Pairing Invite QR Fingerprint Copy Invite", "Paired Devices Revoke"},
 	{"Remote computers", "Add Computer Peer SSH macOS Windows Linux Reconnect Upgrade"},
 }
 
@@ -362,10 +363,18 @@ func settingsRemote(read func() *ViewModel, palette settingsPalette, act Actions
 							// Expanded active summary + progressive disclosures ONLY when sharing is ON
 							ui.Show(sharingOn, func() {
 								ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-									// Active summary & Pairing Invite
+									// One decoded image per active invitation. The timer also hides
+									// the secret between the final countdown tick and the next poll.
+									var qr pairingImage
+									expired := ui.NewSignal(time.Time{})
+									ui.OnCleanup(qr.clear)
 									ui.Dynamic(func() {
 										p := palette()
 										rs := read().RemoteServer
+										if rs.Pairing.ExpiresAt == expired.Get() || !time.Now().Before(rs.Pairing.ExpiresAt) {
+											rs.Pairing = peer.PairingWindowState{}
+										}
+										qr.update(rs.Pairing, time.Now(), ctx.After, expired.Set)
 										var activeBinds []string
 										for _, bs := range rs.BindStatuses {
 											if bs.Active && bs.Address != "" {
@@ -421,7 +430,7 @@ func settingsRemote(read func() *ViewModel, palette settingsPalette, act Actions
 											}
 										})
 
-										if rs.Pairing.Active {
+										if rs.Pairing.Active && time.Now().Before(rs.Pairing.ExpiresAt) {
 											ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(8), s.Radius(theme.RadiusMd),
 												s.BorderWidth(1), s.BorderColor(p.Accent.Alpha(0.35)), s.Background(p.AccentSubtle)).Children(func() {
 												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -429,6 +438,9 @@ func settingsRemote(read func() *ViewModel, palette settingsPalette, act Actions
 													ui.Text("Single-use Pairing Invite").Style(s.Grow(1), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary))
 													Badge(p, formatCountdown(rs.PairingRemaining), p.Accent, p.BgCard)
 												})
+												if qr.source != nil {
+													staticImage(qr.source).Label("Scan to pair Grove Mobile").Style(s.Width(212), s.Height(212), s.NoShrink(true))
+												}
 												ui.Text(rs.Pairing.InviteURI).Tooltip(rs.Pairing.InviteURI).Style(
 													s.Width(s.Fill), s.Padding(7, 9), s.Radius(theme.RadiusSm),
 													s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextPrimary),
@@ -437,6 +449,9 @@ func settingsRemote(read func() *ViewModel, palette settingsPalette, act Actions
 												)
 												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 													styledActionButton(palette, func() ButtonVariant { return BtnPrimary }, func() bool { return false }, func() {
+														if !time.Now().Before(rs.Pairing.ExpiresAt) || qr.window != rs.Pairing {
+															return
+														}
 														ctx.WriteClipboard(rs.Pairing.InviteURI)
 														if act.CopyText != nil {
 															act.CopyText(rs.Pairing.InviteURI, "pairing invite")
@@ -449,7 +464,7 @@ func settingsRemote(read func() *ViewModel, palette settingsPalette, act Actions
 													})
 													actionButton(palette, "Cancel", func() ButtonVariant { return BtnGhost },
 														func() bool { return act.CancelPairingInvite == nil },
-														func() { act.CancelPairingInvite() }).Style(s.Height(28))
+														func() { qr.clear(); expired.Set(rs.Pairing.ExpiresAt); act.CancelPairingInvite() }).Style(s.Height(28))
 												})
 											})
 										}
@@ -911,4 +926,49 @@ func settingsRemote(read func() *ViewModel, palette settingsPalette, act Actions
 			})
 		})
 	}
+}
+
+func pairingQR(w peer.PairingWindowState, now time.Time) ([]byte, error) {
+	if !w.Active || !now.Before(w.ExpiresAt) {
+		return nil, peer.ErrInvalidInvite
+	}
+	if _, err := peer.ParseInvite(w.InviteURI); err != nil {
+		return nil, peer.ErrInvalidInvite
+	}
+	return qrcode.Encode(w.InviteURI, qrcode.Medium, -8)
+}
+
+type pairingImage struct {
+	window peer.PairingWindowState
+	source ui.ImageSource
+	cancel func()
+}
+
+func (q *pairingImage) clear() {
+	if q.cancel != nil {
+		q.cancel()
+	}
+	*q = pairingImage{}
+}
+
+func (q *pairingImage) update(w peer.PairingWindowState, now time.Time, after func(time.Duration, func()) func(), expire func(time.Time)) {
+	if !w.Active || !now.Before(w.ExpiresAt) {
+		q.clear()
+		return
+	}
+	if q.window == w {
+		return
+	}
+	q.clear()
+	q.window = w
+	if b, err := pairingQR(w, now); err == nil {
+		q.source, _ = ui.DecodeImage(b)
+	}
+	until := w.ExpiresAt
+	q.cancel = after(until.Sub(now), func() {
+		if q.window.ExpiresAt == until {
+			*q = pairingImage{}
+			expire(until)
+		}
+	})
 }
