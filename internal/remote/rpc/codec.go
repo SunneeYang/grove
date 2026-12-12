@@ -16,8 +16,9 @@ const (
 	frameFlagCompressed uint32 = 1 << 31
 	frameLengthMask     uint32 = ^frameFlagCompressed
 
-	minCompressBytes = 512
-	writeChunkBytes  = 4 << 10
+	minCompressBytes   = 512
+	minWriteChunkBytes = 512
+	maxWriteChunkBytes = 16 << 10
 )
 
 var flateWriterPool = sync.Pool{
@@ -155,13 +156,18 @@ func ReadFrame(r io.Reader) (Frame, error) {
 	return frame, nil
 }
 
+func writeProgressChunkSize(total int) int {
+	// At the 4x frame deadline, an eighth of the frame takes half an idle window.
+	return min(max(total/8, minWriteChunkBytes), maxWriteChunkBytes)
+}
+
 func writeAllProgress(w io.Writer, data []byte, onProgress func()) error {
+	chunkSize := writeProgressChunkSize(len(data))
+	if chunkSize <= 0 {
+		chunkSize = minWriteChunkBytes
+	}
 	for len(data) > 0 {
-		chunk := data
-		if len(chunk) > writeChunkBytes {
-			chunk = chunk[:writeChunkBytes]
-		}
-		n, err := w.Write(chunk)
+		n, err := w.Write(data[:min(len(data), chunkSize)])
 		if n > 0 && onProgress != nil {
 			onProgress()
 		}

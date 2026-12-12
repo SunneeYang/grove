@@ -102,7 +102,10 @@ func callDiff(
 	if err := conn.CallStream(ctx, method, params, &slim, onStream); err != nil {
 		return model.FileDiff{}, err
 	}
-	out = slim.Diff
+	if slim.Diff == nil {
+		return model.FileDiff{}, fmt.Errorf("missing diff payload in slim response for %s", method)
+	}
+	out = *slim.Diff
 	if slim.OmitImageOld {
 		if out.Image == nil || out.Image.Old == nil || len(previewOldImg) == 0 {
 			if previewDecodeErr != nil {

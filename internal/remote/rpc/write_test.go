@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -135,7 +136,60 @@ func TestCloseWithFullWriteQueue(t *testing.T) {
 	})
 }
 
+type pacedReadConn struct {
+	net.Conn
+	bytesPerSecond int
+	remaining      int
+}
+
+func (c *pacedReadConn) Read(p []byte) (int, error) {
+	if c.remaining == 0 {
+		time.Sleep(time.Second)
+		c.remaining = c.bytesPerSecond
+	}
+	n, err := c.Conn.Read(p[:min(len(p), c.remaining)])
+	c.remaining -= n
+	return n, err
+}
+
+func TestWriteProgressChunkSize(t *testing.T) {
+	for _, tc := range []struct{ size, want int }{{3000, 512}, {8100, 1012}, {1 << 20, 16 << 10}} {
+		if got := writeProgressChunkSize(tc.size); got != tc.want {
+			t.Errorf("writeProgressChunkSize(%d) = %d, want %d", tc.size, got, tc.want)
+		}
+	}
+}
+
 func TestWriteProgressStallTimer(t *testing.T) {
+	for _, tc := range []struct{ size, rate, seconds int }{{3000, 128, 24}, {8100, 256, 32}} {
+		t.Run(fmt.Sprintf("%d bytes at %d Bps", tc.size, tc.rate), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local, peer := net.Pipe()
+				server := NewConn(peer)
+				defer server.Close()
+				client := NewConn(&pacedReadConn{Conn: local, bytesPerSecond: tc.rate})
+				defer client.Close()
+
+				// Include the JSON envelope in the target response body length.
+				empty, _, err := encodeFrame(Frame{Type: FrameResponse, ID: 1, Result: json.RawMessage(`""`)}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := strings.Repeat("a", tc.size-len(empty))
+				server.Handle("slow", func(context.Context, *Request) (any, error) { return want, nil })
+				start := time.Now()
+				var got string
+				if err := client.Call(t.Context(), "slow", nil, &got); err != nil {
+					t.Fatalf("Call after %s: %v (server: %v)", time.Since(start), err, server.Err())
+				}
+				elapsed := time.Since(start)
+				if got != want || elapsed != time.Duration(tc.seconds)*time.Second {
+					t.Fatalf("got %d bytes in %s, want %d in %ds", len(got), elapsed, len(want), tc.seconds)
+				}
+			})
+		})
+	}
+
 	t.Run("slow trickling reader succeeds beyond stall timeout", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			local, peer := net.Pipe()
@@ -196,14 +250,19 @@ func TestWriteProgressStallTimer(t *testing.T) {
 			defer conn.Close()
 
 			payload := strings.Repeat("b", 10<<10)
+			start := time.Now()
 			notifyDone := make(chan error, 1)
 			go func() { notifyDone <- conn.Notify(TopicEvent, payload) }()
 
-			synctest.Wait()
-			// Wait 3s before making initial progress (reading header + partial chunk).
+			var hdr [4]byte
+			if _, err := io.ReadFull(peer, hdr[:]); err != nil {
+				t.Fatalf("read header: %v", err)
+			}
+			bodyLen := int(binary.BigEndian.Uint32(hdr[:]) & frameLengthMask)
+			// Only a completed body write at t=3s can renew the header's deadline.
 			time.Sleep(3 * time.Second)
-			if _, err := io.ReadFull(peer, make([]byte, 256)); err != nil {
-				t.Fatalf("initial read: %v", err)
+			if _, err := io.ReadFull(peer, make([]byte, writeProgressChunkSize(bodyLen))); err != nil {
+				t.Fatalf("read first body chunk: %v", err)
 			}
 			// Now stall completely. Connection must survive past the original 5s deadline (t=6s)...
 			time.Sleep(3 * time.Second)
@@ -217,6 +276,9 @@ func TestWriteProgressStallTimer(t *testing.T) {
 			case <-conn.Done():
 			case <-time.After(3 * time.Second):
 				t.Fatal("stalled connection did not close after idle timeout")
+			}
+			if elapsed := time.Since(start); elapsed != 8*time.Second {
+				t.Fatalf("connection closed at %s, want 8s", elapsed)
 			}
 			if err := <-notifyDone; !errors.Is(err, ErrConnClosed) || conn.Err() == nil || !strings.Contains(conn.Err().Error(), "stalled") {
 				t.Fatalf("Notify=%v, conn.Err=%v", err, conn.Err())
@@ -243,7 +305,8 @@ func TestWriteProgressStallTimer(t *testing.T) {
 				if _, err := io.ReadFull(peer, hdr[:]); err != nil {
 					return
 				}
-				buf := make([]byte, writeChunkBytes)
+				bodyLen := int(binary.BigEndian.Uint32(hdr[:]) & frameLengthMask)
+				buf := make([]byte, writeProgressChunkSize(bodyLen))
 				for {
 					select {
 					case <-time.After(3 * time.Second):
@@ -271,4 +334,32 @@ func TestWriteProgressStallTimer(t *testing.T) {
 			}
 		})
 	})
+}
+
+func BenchmarkWriteFrameBodyWithProgressLarge(b *testing.B) {
+	local, peer := net.Pipe()
+	drained := make(chan error, 1)
+	go func() {
+		defer peer.Close()
+		_, err := io.Copy(io.Discard, peer)
+		drained <- err
+	}()
+	defer func() {
+		local.Close()
+		if err := <-drained; err != nil {
+			b.Error(err)
+		}
+	}()
+
+	body := make([]byte, 1<<20)
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	writes := 0
+	progress := func() { writes++ }
+	for b.Loop() {
+		if err := writeFrameBodyWithProgress(local, body, false, progress); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(writes)/float64(b.N), "writes/op")
 }

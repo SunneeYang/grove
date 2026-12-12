@@ -20,7 +20,8 @@ const (
 
 	CapabilityBatchOps = "batch_ops"
 	CapabilityDeflate  = "deflate"
-	CapabilitySlimWire = "slim_wire"
+	// Only v2 unambiguously identifies the SlimFileDiff envelope.
+	CapabilitySlimWire = "slim_wire_v2"
 
 	// MaxControlFrameBytes caps requests, cancellations, and events at 1 MiB.
 	MaxControlFrameBytes = 1 << 20

@@ -2087,7 +2087,7 @@ func (s *activeSession) prepareDiffStream(req *rpc.Request, opts WireDiffOptions
 			omitTable = true
 		}
 		return SlimFileDiff{
-			Diff:         res,
+			Diff:         &res,
 			OmitImageOld: omitImgOld,
 			OmitImageNew: omitImgNew,
 			OmitTable:    omitTable,

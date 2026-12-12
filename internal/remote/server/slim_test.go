@@ -190,7 +190,8 @@ func TestSlimWireServerNegotiationAndStripping(t *testing.T) {
 	}
 	defer h.Close()
 
-	dial := func(caps []string) (*rpc.Conn, *spyConn, rpc.HelloResponse) {
+	dial := func(t *testing.T, caps []string) (*rpc.Conn, *spyConn, rpc.HelloResponse) {
+		t.Helper()
 		cClient, cServer := net.Pipe()
 		spy := &spyConn{Conn: cServer}
 		done := make(chan struct{})
@@ -217,9 +218,9 @@ func TestSlimWireServerNegotiationAndStripping(t *testing.T) {
 	}
 
 	// 1. Slim + deflate session: verify stripping across all 5 diff RPCs, preview dedup, and history graph.
-	slimConn, slimSpy, slimHello := dial([]string{rpc.CapabilityDeflate, rpc.CapabilitySlimWire})
+	slimConn, slimSpy, slimHello := dial(t, []string{rpc.CapabilityDeflate, rpc.CapabilitySlimWire})
 	if !slices.Contains(slimHello.Capabilities, rpc.CapabilityDeflate) || !slices.Contains(slimHello.Capabilities, rpc.CapabilitySlimWire) {
-		t.Fatalf("expected deflate + slim_wire in capabilities, got %v", slimHello.Capabilities)
+		t.Fatalf("expected deflate + slim_wire_v2 in capabilities, got %v", slimHello.Capabilities)
 	}
 
 	checkStrippedTokens := func(name string, method string, params any) {
@@ -229,6 +230,9 @@ func TestSlimWireServerNegotiationAndStripping(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 		out := env.Diff
+		if out == nil {
+			t.Fatalf("%s: missing diff payload", name)
+		}
 		if len(out.OldLines) == 0 || len(out.NewLines) == 0 {
 			t.Fatalf("%s: expected OldLines/NewLines present, got %d/%d", name, len(out.OldLines), len(out.NewLines))
 		}
@@ -262,8 +266,8 @@ func TestSlimWireServerNegotiationAndStripping(t *testing.T) {
 		t.Fatalf("slim image diff: %v", err)
 	}
 	imgFinal := imgFinalEnv.Diff
-	if !imgFinalEnv.OmitImageOld || !imgFinalEnv.OmitImageNew {
-		t.Fatalf("expected OmitImageOld && OmitImageNew, got %+v", imgFinalEnv)
+	if imgFinal == nil || !imgFinalEnv.OmitImageOld || !imgFinalEnv.OmitImageNew {
+		t.Fatalf("expected diff with OmitImageOld && OmitImageNew, got %+v", imgFinalEnv)
 	}
 	if imgPreview.Image == nil || imgPreview.Image.Old == nil || len(imgPreview.Image.Old.Data) == 0 || imgPreview.Image.New == nil || len(imgPreview.Image.New.Data) == 0 {
 		t.Fatalf("expected image preview to carry Old/New data, got %+v", imgPreview.Image)
@@ -293,8 +297,8 @@ func TestSlimWireServerNegotiationAndStripping(t *testing.T) {
 		t.Fatalf("slim csv diff: %v", err)
 	}
 	csvFinal := csvFinalEnv.Diff
-	if !csvFinalEnv.OmitTable {
-		t.Fatalf("expected OmitTable=true for identical preview/final table, got %+v", csvFinalEnv)
+	if csvFinal == nil || !csvFinalEnv.OmitTable {
+		t.Fatalf("expected diff with OmitTable=true for identical preview/final table, got %+v", csvFinalEnv)
 	}
 	if csvPreview.Table == nil || len(csvPreview.Table.Sheets) != 1 {
 		t.Fatalf("expected csv preview to carry Table, got %+v", csvPreview.Table)
@@ -334,11 +338,34 @@ func TestSlimWireServerNegotiationAndStripping(t *testing.T) {
 		t.Fatal("expected server to emit compressed frames after deflate negotiation")
 	}
 
-	// 2. Legacy client (no deflate, no slim_wire) on the SAME Handler still gets uncompressed full responses
+	t.Run("legacy slim_wire with deflate", func(t *testing.T) {
+		conn, spy, hello := dial(t, []string{"deflate", "slim_wire"})
+		if !conn.DeflateEnabled() || slices.Contains(hello.Capabilities, "slim_wire") || slices.Contains(hello.Capabilities, "slim_wire_v2") {
+			t.Fatalf("expected deflate without either slim capability, got %v", hello.Capabilities)
+		}
+		var got model.FileDiff
+		if err := conn.Call(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
+			RepoPath: repo, FilePath: "sample.go", Opts: hlOpts,
+		}, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Path != "sample.go" || len(got.Hunks) == 0 || len(got.OldTokens) == 0 || len(got.NewTokens) == 0 {
+			t.Fatalf("incomplete plain diff: path=%q hunks=%d tokens=%d/%d", got.Path, len(got.Hunks), len(got.OldTokens), len(got.NewTokens))
+		}
+		// Ensure the spy has recorded the full diff before checking its header.
+		if err := conn.Call(t.Context(), rpc.MethodSessionPing, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(spy.serverHeaders(), func(h uint32) bool { return h&frameFlagCompressed != 0 }) {
+			t.Fatal("expected compressed plain diff")
+		}
+	})
+
+	// 2. Legacy client without capabilities on the SAME Handler still gets uncompressed full responses
 	// and proves server did not mutate shared caches in internal/core/diff.
-	legacyConn, legacySpy, legacyHello := dial(nil)
+	legacyConn, legacySpy, legacyHello := dial(t, nil)
 	if slices.Contains(legacyHello.Capabilities, rpc.CapabilityDeflate) || slices.Contains(legacyHello.Capabilities, rpc.CapabilitySlimWire) {
-		t.Fatalf("legacy client should not receive deflate/slim_wire caps, got %v", legacyHello.Capabilities)
+		t.Fatalf("legacy client should not receive deflate/slim_wire_v2 caps, got %v", legacyHello.Capabilities)
 	}
 
 	var legacyDiff model.FileDiff
@@ -426,7 +453,7 @@ func TestHelloRenegotiationDisablesDeflateAndSlimWire(t *testing.T) {
 		<-done
 	})
 
-	// First Hello enables deflate + slim_wire.
+	// First Hello enables deflate + slim_wire_v2.
 	var hello1 rpc.HelloResponse
 	if err := conn.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
 		ProtocolVersion: rpc.ProtocolVersion,
@@ -435,11 +462,11 @@ func TestHelloRenegotiationDisablesDeflateAndSlimWire(t *testing.T) {
 		t.Fatalf("Hello1: %v", err)
 	}
 	if !slices.Contains(hello1.Capabilities, rpc.CapabilityDeflate) || !slices.Contains(hello1.Capabilities, rpc.CapabilitySlimWire) {
-		t.Fatalf("Hello1 capabilities = %v, want deflate + slim_wire", hello1.Capabilities)
+		t.Fatalf("Hello1 capabilities = %v, want deflate + slim_wire_v2", hello1.Capabilities)
 	}
 	conn.SetDeflate(true)
 
-	// Confirm deflate + slim_wire are active.
+	// Confirm deflate + slim_wire_v2 are active.
 	var slimEnv server.SlimFileDiff
 	if err := conn.Call(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
 		RepoPath: repo,
@@ -448,11 +475,11 @@ func TestHelloRenegotiationDisablesDeflateAndSlimWire(t *testing.T) {
 	}, &slimEnv); err != nil {
 		t.Fatalf("slim GetFileDiff: %v", err)
 	}
-	if slimEnv.OldTokenRows == 0 || len(slimEnv.Diff.OldTokens) != 0 {
-		t.Fatalf("expected slim response before renegotiation, got rows=%d tokens=%d", slimEnv.OldTokenRows, len(slimEnv.Diff.OldTokens))
+	if slimEnv.Diff == nil || slimEnv.OldTokenRows == 0 || len(slimEnv.Diff.OldTokens) != 0 {
+		t.Fatalf("expected slim response before renegotiation, got %+v", slimEnv)
 	}
 
-	// Second Hello with empty Capabilities must turn off both deflate and slim_wire.
+	// Second Hello with empty Capabilities must turn off both deflate and slim_wire_v2.
 	headersBefore := len(spy.serverHeaders())
 	var hello2 rpc.HelloResponse
 	if err := conn.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
@@ -462,7 +489,7 @@ func TestHelloRenegotiationDisablesDeflateAndSlimWire(t *testing.T) {
 	}
 	conn.SetDeflate(false)
 	if slices.Contains(hello2.Capabilities, rpc.CapabilityDeflate) || slices.Contains(hello2.Capabilities, rpc.CapabilitySlimWire) {
-		t.Fatalf("Hello2 should not advertise deflate/slim_wire, got %v", hello2.Capabilities)
+		t.Fatalf("Hello2 should not advertise deflate/slim_wire_v2, got %v", hello2.Capabilities)
 	}
 
 	// Subsequent GetFileDiff returns plain model.FileDiff with server-populated tokens and uncompressed frames.
@@ -475,7 +502,7 @@ func TestHelloRenegotiationDisablesDeflateAndSlimWire(t *testing.T) {
 		t.Fatalf("plain GetFileDiff after renegotiation: %v", err)
 	}
 	if len(plainDiff.OldTokens) == 0 || len(plainDiff.NewTokens) == 0 {
-		t.Fatalf("expected server-populated tokens after disabling slim_wire, got %d/%d", len(plainDiff.OldTokens), len(plainDiff.NewTokens))
+		t.Fatalf("expected server-populated tokens after disabling slim_wire_v2, got %d/%d", len(plainDiff.OldTokens), len(plainDiff.NewTokens))
 	}
 	for i, hdr := range spy.serverHeaders()[headersBefore:] {
 		if hdr&frameFlagCompressed != 0 {
@@ -568,7 +595,7 @@ func TestSlimPreviewDifferentFinalTableNotDropped(t *testing.T) {
 	if gotFinal.OmitTable {
 		t.Fatal("expected OmitTable=false when final table differs from preview pointer")
 	}
-	if gotFinal.Diff.Table == nil || len(gotFinal.Diff.Table.Sheets) != 1 || gotFinal.Diff.Table.Sheets[0].Name != "complete" {
-		t.Fatalf("expected complete final table preserved, got %+v", gotFinal.Diff.Table)
+	if gotFinal.Diff == nil || gotFinal.Diff.Table == nil || len(gotFinal.Diff.Table.Sheets) != 1 || gotFinal.Diff.Table.Sheets[0].Name != "complete" {
+		t.Fatalf("expected complete final table preserved, got %+v", gotFinal.Diff)
 	}
 }

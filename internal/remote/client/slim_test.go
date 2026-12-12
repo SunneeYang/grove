@@ -179,7 +179,7 @@ func TestSlimWireDiffHydrationAndWireReduction(t *testing.T) {
 
 	caps := env.sess.Hello().Capabilities
 	if !slices.Contains(caps, rpc.CapabilityDeflate) || !slices.Contains(caps, rpc.CapabilitySlimWire) {
-		t.Fatalf("expected deflate + slim_wire capabilities, got %v", caps)
+		t.Fatalf("expected deflate + slim_wire_v2 capabilities, got %v", caps)
 	}
 	if !env.sess.Conn().DeflateEnabled() {
 		t.Fatal("expected client Conn.DeflateEnabled() == true")
@@ -644,8 +644,53 @@ func TestSlimHighlightParityEOFNewlineEmptyCRLFAndRename(t *testing.T) {
 	}
 }
 
+func TestSlimWireLegacyServer(t *testing.T) {
+	want := model.FileDiff{
+		Path: "src/demo.go",
+		Hunks: []model.DiffHunk{{
+			Header: "@@ -1 +1 @@",
+			Lines: []model.DiffLine{
+				{Kind: model.DiffDeletion, Text: "old"},
+				{Kind: model.DiffAddition, Text: "new"},
+			},
+		}},
+		OldTokens: [][]model.HighlightToken{{{Text: "old"}}},
+		NewTokens: [][]model.HighlightToken{{{Text: "new"}}},
+	}
+	cClient, cServer := net.Pipe()
+	peer := rpc.NewConn(cServer)
+	defer peer.Close()
+	peer.Handle(rpc.MethodSessionHello, func(_ context.Context, req *rpc.Request) (any, error) {
+		var hello rpc.HelloRequest
+		if err := json.Unmarshal(req.Params, &hello); err != nil {
+			return nil, err
+		}
+		caps := hello.Capabilities
+		if !slices.Contains(caps, "deflate") || !slices.Contains(caps, "slim_wire_v2") || slices.Contains(caps, "slim_wire") {
+			t.Errorf("unexpected client capabilities: %v", caps)
+		}
+		peer.SetDeflate(slices.Contains(caps, "deflate"))
+		return rpc.HelloResponse{ProtocolVersion: rpc.ProtocolVersion, Capabilities: []string{"deflate", "slim_wire"}}, nil
+	})
+	peer.Handle(server.MethodDiffGetFileDiff, func(context.Context, *rpc.Request) (any, error) {
+		return want, nil
+	})
+	sess, svc, err := client.NewServices(rpc.NewConn(cClient), client.ClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	if !sess.Conn().DeflateEnabled() || !peer.DeflateEnabled() || slices.Contains(sess.Hello().Capabilities, rpc.CapabilitySlimWire) {
+		t.Fatalf("expected deflate without slim_wire_v2, got %v", sess.Hello().Capabilities)
+	}
+	got, err := svc.Diff.GetFileDiff(t.Context(), "/repo", want.Path, diff.DiffOptions{Highlight: true})
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("legacy GetFileDiff = %+v, %v, want %+v", got, err, want)
+	}
+}
+
 func TestSlimPreviewDecodeErrorAndMissingOmittedData(t *testing.T) {
-	runCase := func(t *testing.T, emitMalformed bool, resp server.SlimFileDiff) error {
+	runCase := func(t *testing.T, emitMalformed bool, resp any) error {
 		t.Helper()
 		cClient, cServer := net.Pipe()
 		defer cClient.Close()
@@ -680,10 +725,22 @@ func TestSlimPreviewDecodeErrorAndMissingOmittedData(t *testing.T) {
 		return err
 	}
 
+	for name, resp := range map[string]any{
+		"bare FileDiff": model.FileDiff{Path: "pic.png"},
+		"null diff":     json.RawMessage(`{"diff":null}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := runCase(t, false, resp)
+			if err == nil || !strings.Contains(err.Error(), "missing diff payload") || !strings.Contains(err.Error(), server.MethodDiffGetFileDiff) {
+				t.Fatalf("expected missing diff error for GetFileDiff, got %v", err)
+			}
+		})
+	}
+
 	// Malformed preview frame + OmitImageOld: must return error instead of empty image data.
 	err := runCase(t, true, server.SlimFileDiff{
 		OmitImageOld: true,
-		Diff: model.FileDiff{
+		Diff: &model.FileDiff{
 			Kind:  model.DiffKindImage,
 			Path:  "pic.png",
 			Image: &model.ImageDiff{Old: &model.ImageSide{Format: "png"}},
@@ -696,7 +753,7 @@ func TestSlimPreviewDecodeErrorAndMissingOmittedData(t *testing.T) {
 	// Missing preview frame + OmitImageNew: must return error.
 	err = runCase(t, false, server.SlimFileDiff{
 		OmitImageNew: true,
-		Diff: model.FileDiff{
+		Diff: &model.FileDiff{
 			Kind:  model.DiffKindImage,
 			Path:  "pic.png",
 			Image: &model.ImageDiff{New: &model.ImageSide{Format: "png"}},
@@ -709,7 +766,7 @@ func TestSlimPreviewDecodeErrorAndMissingOmittedData(t *testing.T) {
 	// Malformed preview frame + OmitTable: must return error instead of nil table.
 	err = runCase(t, true, server.SlimFileDiff{
 		OmitTable: true,
-		Diff: model.FileDiff{
+		Diff: &model.FileDiff{
 			Kind: model.DiffKindTable,
 			Path: "sheet.csv",
 		},
