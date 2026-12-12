@@ -47,6 +47,11 @@ type CommitQuery struct {
 	SortOrder   model.CommitSortOrder // Defaults to SortByDate.
 }
 
+// Filtered reports whether the query can omit intermediate commits.
+func (q CommitQuery) Filtered() bool {
+	return q.Search != "" || q.Author != "" || q.FilePath != ""
+}
+
 const commitFormat = "--format=%H%x00%h%x00%an%x00%ae%x00%aI%x00%s%x00%D%x00%P%x00%b"
 
 var commitDecorationArgs = []string{
@@ -125,7 +130,7 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 			cancelGrep()
 			grepWG.Wait()
 			items := matches[skip : skip+limit]
-			BuildGraph(items, "")
+			BuildGraphFiltered(items, "")
 			return items, nil
 		}
 
@@ -151,7 +156,7 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 		}
 		start := min(skip, len(items))
 		items = items[start : start+min(limit, len(items)-start)]
-		BuildGraph(items, "")
+		BuildGraphFiltered(items, "")
 		return items, nil
 	}
 	if search != "" {
@@ -167,7 +172,11 @@ func (s *Service) ListCommits(ctx context.Context, repoPath string, query Commit
 	if err != nil {
 		return nil, err
 	}
-	BuildGraph(items, "")
+	if query.Filtered() {
+		BuildGraphFiltered(items, "")
+	} else {
+		BuildGraph(items, "")
+	}
 	return items, nil
 }
 

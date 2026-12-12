@@ -10,6 +10,7 @@ import (
 	"io"
 	"path"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -305,9 +306,8 @@ func sameZIPEntry(a *zip.File, aData []byte, b *zip.File, bData []byte) bool {
 	return bytes.Equal(aData[offA:offA+n], bData[offB:offB+n])
 }
 
-// readXLSXPair parses two XLSX workbooks, sharing unchanged sharedStrings.xml
-// and unchanged worksheets when ZIP entry CRC32, size, and raw bytes match,
-// and parsing differing sharedStrings and unique worksheets concurrently.
+// readXLSXPair shares byte-identical worksheets when their string indices
+// resolve identically, parsing other worksheets concurrently.
 func readXLSXPair(ctx context.Context, oldData, newData []byte) ([]tableSheet, []tableSheet, error) {
 	if bytes.Equal(oldData, newData) {
 		sheets, err := readXLSX(ctx, oldData)
@@ -333,10 +333,10 @@ func readXLSXPair(ctx context.Context, oldData, newData []byte) ([]tableSheet, [
 	oldSharedFile := oldBook.files[oldBook.sharedPath]
 	newSharedFile := newBook.files[newBook.sharedPath]
 	var oldShared, newShared []string
-	sameShared := false
+	canReuseSheets := false
 	switch {
 	case oldSharedFile == nil && newSharedFile == nil:
-		sameShared = true
+		canReuseSheets = true
 	case sameZIPEntry(oldSharedFile, oldData, newSharedFile, newData):
 		var err error
 		oldShared, err = oldBook.readSharedStrings(ctx)
@@ -347,7 +347,7 @@ func readXLSXPair(ctx context.Context, oldData, newData []byte) ([]tableSheet, [
 			return nil, nil, err
 		}
 		newShared = oldShared
-		sameShared = true
+		canReuseSheets = true
 	case oldSharedFile != nil && newSharedFile != nil:
 		g, gctx := errgroup.WithContext(ctx)
 		g.Go(func() error {
@@ -375,6 +375,11 @@ func readXLSXPair(ctx context.Context, oldData, newData []byte) ([]tableSheet, [
 		}
 	}
 
+	// readXLSXRow validates every old index against oldShared before reuse.
+	if !canReuseSheets && len(oldShared) <= len(newShared) {
+		canReuseSheets = slices.Equal(oldShared, newShared[:len(oldShared)])
+	}
+
 	// Pre-check relationships, deterministic UncompressedSize64 budgets, and ZIP matches
 	// before spawning parallel worksheet parsers.
 	type oldRef struct {
@@ -399,7 +404,7 @@ func readXLSXPair(ctx context.Context, oldData, newData []byte) ([]tableSheet, [
 			return nil, nil, fmt.Errorf("sheet %q: %w", sheet.name, err)
 		}
 		oldPlans[i] = sheetPlan{name: sheet.name, target: target, file: f, reuseFrom: -1}
-		if sameShared && f != nil {
+		if canReuseSheets && f != nil {
 			sig := zipEntrySig{f.CRC32, f.UncompressedSize64, f.CompressedSize64, f.Method}
 			oldBySig[sig] = append(oldBySig[sig], oldRef{idx: i, file: f})
 		}
@@ -417,7 +422,7 @@ func readXLSXPair(ctx context.Context, oldData, newData []byte) ([]tableSheet, [
 			return nil, nil, fmt.Errorf("sheet %q: %w", sheet.name, err)
 		}
 		reuseFrom := -1
-		if sameShared && f != nil {
+		if canReuseSheets && f != nil {
 			sig := zipEntrySig{f.CRC32, f.UncompressedSize64, f.CompressedSize64, f.Method}
 			for _, ref := range oldBySig[sig] {
 				if sameZIPEntry(ref.file, oldData, f, newData) {

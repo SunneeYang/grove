@@ -8,7 +8,21 @@ import (
 
 // BuildGraph lays out commits in descendants-first order and replaces their graph rows.
 // Call it again with the combined slice when appending pages.
-func BuildGraph(commits []model.CommitItem, headSHA string) (maxLanes int) {
+func BuildGraph(commits []model.CommitItem, headSHA string) int {
+	return buildGraph(commits, headSHA, nil)
+}
+
+// BuildGraphFiltered draws only direct parent links within the displayed results.
+// Rebuild with all loaded pages to reconnect newly visible parents.
+func BuildGraphFiltered(commits []model.CommitItem, headSHA string) int {
+	remaining := make(map[string]bool, len(commits))
+	for i := range commits {
+		remaining[commits[i].Hash] = true
+	}
+	return buildGraph(commits, headSHA, remaining)
+}
+
+func buildGraph(commits []model.CommitItem, headSHA string, remaining map[string]bool) (maxLanes int) {
 	const laneColorCount = 8
 	type lane struct {
 		parent string
@@ -17,6 +31,7 @@ func BuildGraph(commits []model.CommitItem, headSHA string) (maxLanes int) {
 	var lanes []lane
 	nextColor := 0
 	var byParent map[string]int
+	var visibleParents []string
 	rows := make([]model.CommitGraphRow, len(commits))
 	for i := range commits {
 		commit := &commits[i]
@@ -28,9 +43,24 @@ func BuildGraph(commits []model.CommitItem, headSHA string) (maxLanes int) {
 			row.IsHead = row.IsHead || ref == "HEAD" || strings.HasPrefix(ref, "HEAD -> ")
 		}
 
+		parents := commit.Parents
+		if remaining != nil {
+			// SHA search can put a matching parent before its child.
+			delete(remaining, commit.Hash)
+			visibleParents = visibleParents[:0]
+			for _, parent := range parents {
+				if remaining[parent] {
+					visibleParents = append(visibleParents, parent)
+				} else {
+					row.Disconnected = true
+				}
+			}
+			parents = visibleParents
+		}
+
 		if row.IsMerge {
 			if byParent == nil {
-				byParent = make(map[string]int, len(lanes)+len(commit.Parents))
+				byParent = make(map[string]int, len(lanes)+len(parents))
 			} else {
 				clear(byParent)
 			}
@@ -106,19 +136,19 @@ func BuildGraph(commits []model.CommitItem, headSHA string) (maxLanes int) {
 			row.Lane = allocate(commit.Hash)
 			row.Color = lanes[row.Lane].color
 		}
-		if len(commit.Parents) == 0 {
+		if len(parents) == 0 {
 			lanes[row.Lane] = lane{}
 		} else {
-			primary := commit.Parents[0]
+			primary := parents[0]
 			lanes[row.Lane].parent = primary
 			if row.IsMerge {
 				if column, exists := byParent[primary]; !exists || row.Lane < column {
 					byParent[primary] = row.Lane
 				}
 			}
-			row.Outgoing = make([]model.GraphEdge, 0, len(commit.Parents))
+			row.Outgoing = make([]model.GraphEdge, 0, len(parents))
 			row.Outgoing = append(row.Outgoing, model.GraphEdge{FromLane: row.Lane, ToLane: row.Lane, Color: row.Color})
-			for _, parent := range commit.Parents[1:] {
+			for _, parent := range parents[1:] {
 				column, exists := byParent[parent]
 				if !exists {
 					column = allocate(parent)

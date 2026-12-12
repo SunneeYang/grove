@@ -235,6 +235,8 @@ type CommitGraphRow struct {
 	ActiveLanes int         // Width in columns, including any gaps between lanes.
 	IsHead      bool
 	IsMerge     bool
+
+	Disconnected bool `json:"Disconnected,omitempty"` // A parent is outside the displayed graph.
 }
 
 type BranchInfo struct {
