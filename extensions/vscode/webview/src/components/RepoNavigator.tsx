@@ -6,9 +6,13 @@ import {
   ChevronRightIcon,
   CompareIcon,
   FolderIcon,
+  HostLinuxIcon,
+  HostMacIcon,
+  HostWindowsIcon,
   LocalChangesIcon,
   MergeIcon,
   RebaseIcon,
+  RemoteGlobeIcon,
   StashIcon,
   TagIcon,
   TrashIcon,
@@ -75,15 +79,29 @@ function capitalize(s: string): string {
   return s ? s[0].toUpperCase() + s.slice(1) : s;
 }
 
+function RailHostIcon({ kind, os }: { kind?: string; os?: string }) {
+  const low = (os || '').toLowerCase();
+  if (kind === 'ssh' || low === 'linux') return <HostLinuxIcon size={10} />;
+  if (low === 'windows') return <HostWindowsIcon size={10} />;
+  if (low === 'darwin' || low === 'macos') return <HostMacIcon size={10} />;
+  return <RemoteGlobeIcon size={10} />;
+}
+
 export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
   const repoPath = useEffectiveRepoPath();
   const repoName = useWorkbenchSlice('repoName');
+  const hostId = useWorkbenchSlice('hostId');
+  const hostName = useWorkbenchSlice('hostName');
+  const hostKind = useWorkbenchSlice('hostKind');
+  const init = useWorkbenchSlice('init');
   const mode = useWorkbenchSlice('mode');
   const snapshot = useWorkbenchSlice('snapshot');
   const snapshotRevision = useWorkbenchSlice('snapshotRevision');
   const tags = useWorkbenchSlice('tags');
   const compareA = useWorkbenchSlice('compareA');
   const compareB = useWorkbenchSlice('compareB');
+  const isRemoteHost = Boolean(hostId && hostId !== 'local');
+  const hostOs = init && (init.hostId || 'local') === (hostId || 'local') ? init.hostOs : undefined;
 
   const [filter, setFilter] = useState('');
   const [flowMenuOpen, setFlowMenuOpen] = useState(false);
@@ -355,9 +373,20 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
 
   return (
     <aside ref={railRef} className="g-rail" aria-label="Repo Navigator">
-      {/* 32px Sub-header: [repo name] + [LFS (N)] + [Flow ▾] */}
+      {/* 32px Sub-header: [remote host badge] + [repo name] + [LFS (N)] + [Flow ▾] */}
       <div className="g-subheader">
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+          {isRemoteHost ? (
+            <span
+              className="g-badge g-badge--remote g-truncate"
+              style={{ maxWidth: 108 }}
+              title={`Remote host: ${hostName || hostId}`}
+              data-testid="rail-remote-host-badge"
+            >
+              <RailHostIcon kind={hostKind} os={hostOs} />
+              <span className="g-truncate">{hostName || hostId}</span>
+            </span>
+          ) : null}
           <span className="g-truncate" style={{ fontWeight: 600 }} title={repoName}>
             {repoName || 'Repository'}
           </span>
