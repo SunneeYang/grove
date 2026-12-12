@@ -7,7 +7,7 @@ import (
 	"image"
 	"image/draw"
 	_ "image/gif"
-	_ "image/jpeg"
+	"image/jpeg"
 	"image/png"
 	"math"
 	"path/filepath"
@@ -17,6 +17,7 @@ import (
 	"sync"
 
 	_ "golang.org/x/image/bmp"
+	xdraw "golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
 	"grove/internal/core/model"
@@ -115,6 +116,61 @@ func imageSide(data []byte, size int64, path string) *model.ImageSide {
 		side.Width, side.Height, side.Format = cfg.Width, cfg.Height, actual
 	}
 	return side
+}
+
+func downscaleImageBytes(data []byte, format string, maxDim int) ([]byte, bool) {
+	return downscaleImage(data, format, maxDim, false)
+}
+
+func downscaleImage(data []byte, format string, maxDim int, forcePNG bool) ([]byte, bool) {
+	if maxDim <= 0 || len(data) == 0 || strings.EqualFold(format, "svg") {
+		return data, false
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || (cfg.Width <= maxDim && cfg.Height <= maxDim) {
+		return data, false
+	}
+	src, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return data, false
+	}
+	bounds := src.Bounds()
+	srcW, srcH := bounds.Dx(), bounds.Dy()
+	if srcW <= 0 || srcH <= 0 || (srcW <= maxDim && srcH <= maxDim) {
+		return data, false
+	}
+	var dstW, dstH int
+	if srcW >= srcH {
+		dstW = maxDim
+		dstH = min(maxDim, max(1, int(math.Round(float64(srcH)*float64(maxDim)/float64(srcW)))))
+	} else {
+		dstH = maxDim
+		dstW = min(maxDim, max(1, int(math.Round(float64(srcW)*float64(maxDim)/float64(srcH)))))
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	xdraw.BiLinear.Scale(dst, dst.Bounds(), src, bounds, xdraw.Over, nil)
+
+	hasAlpha := forcePNG
+	if !hasAlpha {
+		for i := 3; i < len(dst.Pix); i += 4 {
+			if dst.Pix[i] != 0xff {
+				hasAlpha = true
+				break
+			}
+		}
+	}
+	var encoded []byte
+	if hasAlpha {
+		encoded, err = encodeDiffPNG(dst, 0)
+	} else {
+		var out bytes.Buffer
+		err = jpeg.Encode(&out, dst, &jpeg.Options{Quality: 85})
+		encoded = out.Bytes()
+	}
+	if err != nil || len(encoded) >= len(data) {
+		return data, false
+	}
+	return encoded, true
 }
 
 func svgDimensions(data []byte) (int, int) {

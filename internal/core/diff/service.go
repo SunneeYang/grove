@@ -38,9 +38,10 @@ func NewService(runner *gitexec.Runner, cfg *config.Config, hl *highlight.Highli
 }
 
 type TableDiffOptions struct {
-	Format     string
-	Keys       []string
-	AlignByRow bool
+	Format      string
+	Keys        []string
+	AlignByRow  bool
+	ChangedOnly bool
 }
 
 type DiffOptions struct {
@@ -53,6 +54,8 @@ type DiffOptions struct {
 	Highlight        bool // Enhance with full-document context, syntax and semantic analysis.
 	IgnoreWhitespace bool
 	SkipPixelDiff    bool // Defer comparePixels; callers can invoke ComputePixelDiff on demand.
+	OmitFullDocument bool // Strip Raw/OldLines/NewLines/OldTokens/NewTokens after hunk enhancement.
+	MaxImageDim      int  // Downscale raster image payloads to fit MaxImageDim x MaxImageDim.
 	// KnownStatus and KnownOldPath let callers that already have a FileChange skip
 	// the redundant pre-diff git status / name-status lookup.
 	KnownStatus  string
