@@ -112,6 +112,20 @@ func TestPalettesContrastAndAppearance(t *testing.T) {
 			if ratio := contrastRatio(tc.p.AccentText, tc.p.AccentFill); ratio < 4.5 {
 				t.Errorf("AccentText/AccentFill contrast %.2f < 4.5 (WCAG AA)", ratio)
 			}
+			// Settings & remote-host semantic tokens must maintain WCAG AA contrast.
+			if ratio := contrastRatio(tc.p.TextPrimary, tc.p.BgCard); ratio < 10.0 {
+				t.Errorf("TextPrimary/BgCard contrast %.2f < 10.0", ratio)
+			}
+			if ratio := contrastRatio(tc.p.TextSecondary, tc.p.BgSettingsRail); ratio < 4.5 {
+				t.Errorf("TextSecondary/BgSettingsRail contrast %.2f < 4.5", ratio)
+			}
+			remoteChipBg := tc.p.HostRemoteSubtle.Over(tc.p.BgToolbar)
+			if ratio := contrastRatio(tc.p.HostRemote, remoteChipBg); ratio < 4.5 {
+				t.Errorf("HostRemote/HostRemoteSubtle contrast %.2f < 4.5 (WCAG AA)", ratio)
+			}
+			if tc.p.BgSettingsCanvas == (style.Color{}) || tc.p.BgInset == (style.Color{}) {
+				t.Errorf("settings surface tokens must be non-zero")
+			}
 			// Syntax tokens must remain legible on top of AddedBg and RemovedBg.
 			addCanvas := tc.p.AddedBg.Over(tc.p.BgCanvas)
 			remCanvas := tc.p.RemovedBg.Over(tc.p.BgCanvas)

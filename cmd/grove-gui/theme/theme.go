@@ -134,6 +134,10 @@ type Palette struct {
 	BgSelectedInactive style.Color
 	BgInput            style.Color
 	BgToolbar          style.Color
+	BgSettingsRail     style.Color
+	BgSettingsCanvas   style.Color
+	BgCard             style.Color
+	BgInset            style.Color
 	ToastBg            style.Color
 	ToastText          style.Color
 	Backdrop           style.Color
@@ -156,6 +160,8 @@ type Palette struct {
 	AccentHover                               style.Color
 	AccentPressed                             style.Color
 	AccentSubtle                              style.Color
+	HostRemote                                style.Color
+	HostRemoteSubtle                          style.Color
 	CompareBg, CompareBadgeB, CompareBadgeBBg style.Color
 	Selection                                 style.Color
 	Added                                     style.Color
@@ -238,6 +244,10 @@ var lightPalette = withGraphStrokes(Palette{
 	BgSelectedInactive: style.RGBA(15, 23, 42, 0.06),
 	BgInput:            style.Hex("#EEEFF2"),
 	BgToolbar:          style.Hex("#F8F9FA"),
+	BgSettingsRail:     style.Hex("#F1F3F6"),
+	BgSettingsCanvas:   style.Hex("#F7F8FA"),
+	BgCard:             style.Hex("#FFFFFF"),
+	BgInset:            style.Hex("#EEF0F4"),
 	ToastBg:            style.Hex("#1C1E22"),
 	ToastText:          style.Hex("#F4F5F7"),
 	Backdrop:           style.RGBA(15, 23, 42, 0.24),
@@ -256,8 +266,10 @@ var lightPalette = withGraphStrokes(Palette{
 	AccentText:      style.Hex("#071715"),
 	AccentHover:     style.Hex("#0B7F75"),
 	AccentPressed:   style.Hex("#096960"),
-	AccentSubtle:    style.RGBA(13, 148, 136, 0.1),
-	CompareBg:       style.RGBA(13, 148, 136, 0.14),
+	AccentSubtle:     style.RGBA(13, 148, 136, 0.1),
+	HostRemote:       style.Hex("#1D4ED8"),
+	HostRemoteSubtle: style.RGBA(29, 78, 216, 0.10),
+	CompareBg:        style.RGBA(13, 148, 136, 0.14),
 	CompareBadgeB:   style.Hex("#6D28D9"),
 	CompareBadgeBBg: style.RGBA(109, 40, 217, 0.12),
 	Selection:       style.RGBA(13, 148, 136, 0.22),
@@ -328,6 +340,10 @@ var darkPalette = withGraphStrokes(Palette{
 	BgSelectedInactive: style.RGBA(255, 255, 255, 0.06),
 	BgInput:            style.Hex("#0D0E11"),
 	BgToolbar:          style.Hex("#15171B"),
+	BgSettingsRail:     style.Hex("#14161B"),
+	BgSettingsCanvas:   style.Hex("#191B21"),
+	BgCard:             style.Hex("#1F222A"),
+	BgInset:            style.Hex("#13151A"),
 	ToastBg:            style.Hex("#282B31"),
 	ToastText:          style.Hex("#F2F4F8"),
 	Backdrop:           style.RGBA(4, 6, 10, 0.62),
@@ -346,8 +362,10 @@ var darkPalette = withGraphStrokes(Palette{
 	AccentText:      style.Hex("#071715"),
 	AccentHover:     style.Hex("#14A899"),
 	AccentPressed:   style.Hex("#0D7D72"),
-	AccentSubtle:    style.RGBA(20, 184, 166, 0.14),
-	CompareBg:       style.RGBA(20, 184, 166, 0.18),
+	AccentSubtle:     style.RGBA(20, 184, 166, 0.14),
+	HostRemote:       style.Hex("#60A5FA"),
+	HostRemoteSubtle: style.RGBA(96, 165, 250, 0.13),
+	CompareBg:        style.RGBA(20, 184, 166, 0.18),
 	CompareBadgeB:   style.Hex("#C4B5FD"),
 	CompareBadgeBBg: style.RGBA(167, 139, 250, 0.16),
 	Selection:       style.RGBA(20, 184, 166, 0.26),
