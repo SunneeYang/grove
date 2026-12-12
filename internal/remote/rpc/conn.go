@@ -48,12 +48,12 @@ func (r *Request) EmitStream(kind string, payload any) error {
 	if err != nil {
 		return fmt.Errorf("marshal stream payload: %w", err)
 	}
-	return r.conn.writeFrame(Frame{
+	return r.conn.writeFrameWithOptions(Frame{
 		Type:    FrameStream,
 		ID:      r.ID,
 		Kind:    kind,
 		Payload: raw,
-	})
+	}, true)
 }
 
 // Mux routes incoming RPC method calls to registered handlers.
@@ -167,17 +167,38 @@ type eventItem struct {
 }
 
 type frameWrite struct {
-	body      []byte
-	requestID uint64
-	done      chan struct{}
+	body       []byte
+	compressed bool
+	requestID  uint64
+	done       chan struct{}
+}
+
+type readTracker struct {
+	r                io.Reader
+	lastReadUnixNano *atomic.Int64
+}
+
+func (rt *readTracker) Read(p []byte) (int, error) {
+	n, err := rt.r.Read(p)
+	if n > 0 {
+		rt.lastReadUnixNano.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+func allowMethodCompression(method string) bool {
+	return method != MethodSessionHello && method != MethodAskPassPrompt
 }
 
 // Conn multiplexes bidirectional RPC calls, streams, cancellations, and events over rwc.
 type Conn struct {
 	rwc               io.ReadWriteCloser
+	reader            io.Reader
 	writes            chan frameWrite
 	writerDone        chan struct{}
 	writeStallTimeout time.Duration
+	deflate           atomic.Bool
+	lastReadUnixNano  atomic.Int64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -218,6 +239,8 @@ func NewConn(rwc io.ReadWriteCloser, opts ...Option) *Conn {
 		eventDone:         make(chan struct{}),
 		done:              make(chan struct{}),
 	}
+	c.lastReadUnixNano.Store(time.Now().UnixNano())
+	c.reader = &readTracker{r: rwc, lastReadUnixNano: &c.lastReadUnixNano}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
@@ -227,6 +250,21 @@ func NewConn(rwc io.ReadWriteCloser, opts ...Option) *Conn {
 	go c.eventLoop()
 	go c.readLoop()
 	return c
+}
+
+// SetDeflate enables or disables deflate compression for eligible outgoing frames.
+func (c *Conn) SetDeflate(enabled bool) {
+	c.deflate.Store(enabled)
+}
+
+// DeflateEnabled reports whether deflate compression is enabled for outgoing frames.
+func (c *Conn) DeflateEnabled() bool {
+	return c.deflate.Load()
+}
+
+// LastReadAt returns the timestamp of the most recent inbound read activity on this connection.
+func (c *Conn) LastReadAt() time.Time {
+	return time.Unix(0, c.lastReadUnixNano.Load())
 }
 
 // Handle registers a handler for incoming requests on this connection's mux.
@@ -273,7 +311,8 @@ func (c *Conn) CallStream(ctx context.Context, method string, params, result any
 	}
 
 	id := c.nextID.Add(1)
-	body, err := encodeFrame(Frame{Type: FrameRequest, ID: id, Method: method, Params: rawParams})
+	allowCompress := allowMethodCompression(method)
+	body, compressed, err := encodeFrame(Frame{Type: FrameRequest, ID: id, Method: method, Params: rawParams}, allowCompress && c.deflate.Load())
 	if err != nil {
 		return err
 	}
@@ -294,7 +333,7 @@ func (c *Conn) CallStream(ctx context.Context, method string, params, result any
 	c.mu.Unlock()
 
 	select {
-	case c.writes <- frameWrite{body: body, requestID: id}:
+	case c.writes <- frameWrite{body: body, compressed: compressed, requestID: id}:
 	case <-c.ctx.Done():
 		return ErrConnClosed
 	case <-ctx.Done():
@@ -323,7 +362,7 @@ func (c *Conn) CallStream(ctx context.Context, method string, params, result any
 			c.mu.Unlock()
 			if cancel {
 				// Use the same FIFO, but never wait behind a stalled peer to cancel.
-				body, _ := encodeFrame(Frame{Type: FrameCancel, ID: id})
+				body, _, _ := encodeFrame(Frame{Type: FrameCancel, ID: id}, false)
 				select {
 				case c.writes <- frameWrite{body: body}:
 				default:
@@ -351,11 +390,11 @@ func (c *Conn) Notify(topic string, payload any) error {
 	if err != nil {
 		return fmt.Errorf("marshal event payload: %w", err)
 	}
-	return c.writeFrame(Frame{
+	return c.writeFrameWithOptions(Frame{
 		Type:    FrameEvent,
 		Topic:   topic,
 		Payload: raw,
-	})
+	}, true)
 }
 
 // Done is closed once the connection loops and handlers have exited.
@@ -403,14 +442,14 @@ func (c *Conn) shutdown(cause error) error {
 	return closeErr
 }
 
-func (c *Conn) writeFrame(frame Frame) error {
-	body, err := encodeFrame(frame)
+func (c *Conn) writeFrameWithOptions(frame Frame, allowCompress bool) error {
+	body, compressed, err := encodeFrame(frame, allowCompress && c.deflate.Load())
 	if err != nil {
 		return err
 	}
 	done := make(chan struct{})
 	select {
-	case c.writes <- frameWrite{body: body, done: done}:
+	case c.writes <- frameWrite{body: body, compressed: compressed, done: done}:
 	case <-c.ctx.Done():
 		return ErrConnClosed
 	}
@@ -449,7 +488,7 @@ func (c *Conn) writeLoop() {
 		timer := time.AfterFunc(c.writeStallTimeout, func() {
 			_ = c.shutdown(fmt.Errorf("rpc write stalled for %s", c.writeStallTimeout))
 		})
-		err := writeFrameBody(c.rwc, w.body)
+		err := writeFrameBodyWithFlags(c.rwc, w.body, w.compressed)
 		if !timer.Stop() {
 			return
 		}
@@ -472,7 +511,7 @@ func (c *Conn) readLoop() {
 	}()
 
 	for {
-		frame, err := ReadFrame(c.rwc)
+		frame, err := ReadFrame(c.reader)
 		if err != nil {
 			_ = c.shutdown(err)
 			return
@@ -513,13 +552,14 @@ func (c *Conn) dispatchRequest(frame Frame) {
 			c.mu.Unlock()
 		}()
 
+		allowCompress := allowMethodCompression(frame.Method)
 		handler, ok := c.mux.lookup(frame.Method)
 		if !ok {
-			_ = c.writeFrame(Frame{
+			_ = c.writeFrameWithOptions(Frame{
 				Type:  FrameResponse,
 				ID:    frame.ID,
 				Error: EncodeError(fmt.Errorf("%w: %s", ErrMethodNotFound, frame.Method)),
-			})
+			}, allowCompress)
 			return
 		}
 
@@ -531,33 +571,33 @@ func (c *Conn) dispatchRequest(frame Frame) {
 		}
 		res, err := handler(reqCtx, req)
 		if err != nil {
-			_ = c.writeFrame(Frame{
+			_ = c.writeFrameWithOptions(Frame{
 				Type:  FrameResponse,
 				ID:    frame.ID,
 				Error: EncodeError(err),
-			})
+			}, allowCompress)
 			return
 		}
 
 		raw, err := marshalOptional(res)
 		if err != nil {
-			_ = c.writeFrame(Frame{
+			_ = c.writeFrameWithOptions(Frame{
 				Type:  FrameResponse,
 				ID:    frame.ID,
 				Error: EncodeError(fmt.Errorf("marshal rpc response: %w", err)),
-			})
+			}, allowCompress)
 			return
 		}
-		if err := c.writeFrame(Frame{
+		if err := c.writeFrameWithOptions(Frame{
 			Type:   FrameResponse,
 			ID:     frame.ID,
 			Result: raw,
-		}); err != nil && errors.Is(err, ErrFrameTooLarge) {
-			_ = c.writeFrame(Frame{
+		}, allowCompress); err != nil && errors.Is(err, ErrFrameTooLarge) {
+			_ = c.writeFrameWithOptions(Frame{
 				Type:  FrameResponse,
 				ID:    frame.ID,
 				Error: EncodeError(err),
-			})
+			}, allowCompress)
 		}
 	}()
 }
