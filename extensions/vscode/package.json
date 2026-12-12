@@ -2,7 +2,7 @@
   "name": "grove-git",
   "displayName": "Grove — Git & Worktree Workbench",
   "description": "Multi-host & multi-repo Git/Worktree control plane (LAN Peer & Linux SSH), rich Table/Image/Semantic AST diffs, Commit Graph, and Git Flow for VS Code",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "publisher": "sunneeyang",
   "license": "MIT",
   "homepage": "https://github.com/SunneeYang/grove#readme",

@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	DefaultVersion = "0.6.0"
+	DefaultVersion = "0.6.1"
 
 	StreamDiffPreview = "diff.preview"
 

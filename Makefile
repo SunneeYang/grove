@@ -1,8 +1,8 @@
 GRAMMAR_TAGS := grammar_subset gotreesitter_no_copyleft grammar_subset_bash grammar_subset_c grammar_subset_c_sharp grammar_subset_cpp grammar_subset_css grammar_subset_go grammar_subset_html grammar_subset_javascript grammar_subset_json grammar_subset_lua grammar_subset_proto grammar_subset_python grammar_subset_rust grammar_subset_sql grammar_subset_toml grammar_subset_tsx grammar_subset_typescript grammar_subset_yaml
 WIN_ARCH ?= amd64
 LINUX_ARCH ?= amd64
-VERSION ?= 0.6.0
-BUILD_NUMBER ?= 6
+VERSION ?= 0.6.1
+BUILD_NUMBER ?= 7
 BUNDLE_GIT ?= 1
 
 .PHONY: build build-linux stage-linux-agent build-windows package-windows app dmg release icon test bench vscode-build vscode-test vscode-vsix vscode-publish
