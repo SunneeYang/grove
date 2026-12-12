@@ -89,10 +89,11 @@ func (m *Mux) lookup(method string) (Handler, bool) {
 // Option configures a Conn before its loops start.
 type Option func(*Conn)
 
-// DefaultWriteStallTimeout allows a frame one heartbeat interval to finish.
+// DefaultWriteStallTimeout bounds how long a frame write may go without progress.
 const DefaultWriteStallTimeout = 15 * time.Second
 
-// WithWriteStallTimeout bounds a single frame write, independent of caller deadlines.
+// WithWriteStallTimeout sets the idle write stall timeout per frame (with a 4x overall frame cap),
+// independent of caller deadlines.
 func WithWriteStallTimeout(timeout time.Duration) Option {
 	return func(c *Conn) {
 		if timeout > 0 {
@@ -485,11 +486,59 @@ func (c *Conn) writeLoop() {
 		}
 
 		// Once a frame starts, only connection shutdown may interrupt it.
-		timer := time.AfterFunc(c.writeStallTimeout, func() {
+		var (
+			timerMu      sync.Mutex
+			done         bool
+			stalled      bool
+			idleDeadline = time.Now().Add(c.writeStallTimeout)
+			maxDuration  = 4 * c.writeStallTimeout
+			idleTimer    *time.Timer
+			capTimer     *time.Timer
+		)
+		timerMu.Lock()
+		idleTimer = time.AfterFunc(c.writeStallTimeout, func() {
+			timerMu.Lock()
+			if done || time.Now().Before(idleDeadline) {
+				timerMu.Unlock()
+				return
+			}
+			stalled = true
+			done = true
+			capTimer.Stop()
+			timerMu.Unlock()
 			_ = c.shutdown(fmt.Errorf("rpc write stalled for %s", c.writeStallTimeout))
 		})
-		err := writeFrameBodyWithFlags(c.rwc, w.body, w.compressed)
-		if !timer.Stop() {
+		capTimer = time.AfterFunc(maxDuration, func() {
+			timerMu.Lock()
+			if done {
+				timerMu.Unlock()
+				return
+			}
+			stalled = true
+			done = true
+			idleTimer.Stop()
+			timerMu.Unlock()
+			_ = c.shutdown(fmt.Errorf("rpc write stalled for %s (max frame duration)", maxDuration))
+		})
+		timerMu.Unlock()
+
+		onProgress := func() {
+			timerMu.Lock()
+			if !done {
+				idleDeadline = time.Now().Add(c.writeStallTimeout)
+				idleTimer.Reset(c.writeStallTimeout)
+			}
+			timerMu.Unlock()
+		}
+		err := writeFrameBodyWithProgress(c.rwc, w.body, w.compressed, onProgress)
+
+		timerMu.Lock()
+		wasStalled := stalled
+		done = true
+		idleTimer.Stop()
+		capTimer.Stop()
+		timerMu.Unlock()
+		if wasStalled {
 			return
 		}
 		if err != nil {

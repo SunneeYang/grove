@@ -1,8 +1,12 @@
 package rpc
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -128,5 +132,143 @@ func TestCloseWithFullWriteQueue(t *testing.T) {
 		if err := conn.Close(); err != nil || !errors.Is(conn.Err(), ErrConnClosed) {
 			t.Fatalf("Close: %v, connection: %v", err, conn.Err())
 		}
+	})
+}
+
+func TestWriteProgressStallTimer(t *testing.T) {
+	t.Run("slow trickling reader succeeds beyond stall timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			local, peer := net.Pipe()
+			defer peer.Close()
+			conn := NewConn(local, WithWriteStallTimeout(5*time.Second))
+			defer conn.Close()
+
+			payload := strings.Repeat("a", 10<<10)
+			start := time.Now()
+			notifyDone := make(chan error, 1)
+			go func() { notifyDone <- conn.Notify(TopicEvent, payload) }()
+
+			var wire bytes.Buffer
+			var hdr [4]byte
+			if _, err := io.ReadFull(peer, hdr[:]); err != nil {
+				t.Fatalf("read header: %v", err)
+			}
+			wire.Write(hdr[:])
+			remaining := int(binary.BigEndian.Uint32(hdr[:]) & frameLengthMask)
+
+			buf := make([]byte, 256)
+			for remaining > 0 {
+				time.Sleep(250 * time.Millisecond)
+				n := min(len(buf), remaining)
+				if _, err := io.ReadFull(peer, buf[:n]); err != nil {
+					t.Fatalf("read body chunk (remaining=%d): %v", remaining, err)
+				}
+				wire.Write(buf[:n])
+				remaining -= n
+			}
+
+			if err := <-notifyDone; err != nil {
+				t.Fatalf("Notify failed during active slow read: %v (conn err: %v)", err, conn.Err())
+			}
+			elapsed := time.Since(start)
+			if elapsed <= 10*time.Second || elapsed >= 20*time.Second {
+				t.Fatalf("elapsed = %s, want between 10s and 20s", elapsed)
+			}
+			if conn.Err() != nil {
+				t.Fatalf("connection closed unexpectedly: %v", conn.Err())
+			}
+			got, err := ReadFrame(&wire)
+			if err != nil {
+				t.Fatalf("ReadFrame: %v", err)
+			}
+			var decoded string
+			if err := json.Unmarshal(got.Payload, &decoded); err != nil || decoded != payload {
+				t.Fatalf("decoded payload mismatch: err=%v len=%d", err, len(decoded))
+			}
+		})
+	})
+
+	t.Run("initial progress resets idle timer then stall closes connection", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			local, peer := net.Pipe()
+			defer peer.Close()
+			conn := NewConn(local, WithWriteStallTimeout(5*time.Second))
+			defer conn.Close()
+
+			payload := strings.Repeat("b", 10<<10)
+			notifyDone := make(chan error, 1)
+			go func() { notifyDone <- conn.Notify(TopicEvent, payload) }()
+
+			synctest.Wait()
+			// Wait 3s before making initial progress (reading header + partial chunk).
+			time.Sleep(3 * time.Second)
+			if _, err := io.ReadFull(peer, make([]byte, 256)); err != nil {
+				t.Fatalf("initial read: %v", err)
+			}
+			// Now stall completely. Connection must survive past the original 5s deadline (t=6s)...
+			time.Sleep(3 * time.Second)
+			select {
+			case <-conn.Done():
+				t.Fatalf("connection closed before idle timeout after progress: %v", conn.Err())
+			default:
+			}
+			// ...and shut down once the 5s idle timer expires at t=8s.
+			select {
+			case <-conn.Done():
+			case <-time.After(3 * time.Second):
+				t.Fatal("stalled connection did not close after idle timeout")
+			}
+			if err := <-notifyDone; !errors.Is(err, ErrConnClosed) || conn.Err() == nil || !strings.Contains(conn.Err().Error(), "stalled") {
+				t.Fatalf("Notify=%v, conn.Err=%v", err, conn.Err())
+			}
+		})
+	})
+
+	t.Run("trickle exceeding max frame duration closes connection", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			local, peer := net.Pipe()
+			defer peer.Close()
+			conn := NewConn(local, WithWriteStallTimeout(5*time.Second))
+			defer conn.Close()
+
+			payload := strings.Repeat("c", 32<<10)
+			start := time.Now()
+			notifyDone := make(chan error, 1)
+			go func() { notifyDone <- conn.Notify(TopicEvent, payload) }()
+
+			readerDone := make(chan struct{})
+			go func() {
+				defer close(readerDone)
+				var hdr [4]byte
+				if _, err := io.ReadFull(peer, hdr[:]); err != nil {
+					return
+				}
+				buf := make([]byte, writeChunkBytes)
+				for {
+					select {
+					case <-time.After(3 * time.Second):
+					case <-conn.Done():
+						return
+					}
+					if _, err := io.ReadFull(peer, buf); err != nil {
+						return
+					}
+				}
+			}()
+
+			select {
+			case <-conn.Done():
+			case <-time.After(21 * time.Second):
+				t.Fatal("pathological trickle did not hit max frame duration cap")
+			}
+			<-readerDone
+			elapsed := time.Since(start)
+			if elapsed < 19*time.Second || elapsed > 21*time.Second {
+				t.Fatalf("cap elapsed = %s, want ~20s", elapsed)
+			}
+			if err := <-notifyDone; !errors.Is(err, ErrConnClosed) || conn.Err() == nil || !strings.Contains(conn.Err().Error(), "stalled") {
+				t.Fatalf("Notify=%v, conn.Err=%v", err, conn.Err())
+			}
+		})
 	})
 }
