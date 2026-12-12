@@ -1,10 +1,10 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChangesStage } from '../components/ChangesStage';
 import { patchWorkbenchState } from '../store/useWorkbenchStore';
-import type { HostToWebviewMessage, RepoSnapshot, WebviewToHostMessage } from '../types';
+import type { FileChange, HostToWebviewMessage, RepoSnapshot, WebviewToHostMessage } from '../types';
 
-function makeDirtySnapshot(staged = true): RepoSnapshot {
+function makeSnapshot(changes: FileChange[]): RepoSnapshot {
   return {
     Branches: [
       {
@@ -18,7 +18,7 @@ function makeDirtySnapshot(staged = true): RepoSnapshot {
       },
     ],
     Stashes: [],
-    Changes: [{ Path: 'src/app.ts', Status: 'M', Staged: staged }],
+    Changes: changes,
     Operation: { Kind: '', InProgress: false, HasConflicts: false },
     Flow: {
       Initialized: false,
@@ -33,6 +33,10 @@ function makeDirtySnapshot(staged = true): RepoSnapshot {
   };
 }
 
+function makeDirtySnapshot(staged = true): RepoSnapshot {
+  return makeSnapshot([{ Path: 'src/app.ts', Status: 'M', Staged: staged }]);
+}
+
 function respondRpc(id: string, result: unknown) {
   act(() => {
     window.dispatchEvent(
@@ -42,6 +46,23 @@ function respondRpc(id: string, result: unknown) {
     );
   });
 }
+
+const originalPlatform = Object.getOwnPropertyDescriptor(window.navigator, 'platform');
+const originalUserAgent = Object.getOwnPropertyDescriptor(window.navigator, 'userAgent');
+
+function setNavigatorPlatform(platform: string, userAgent: string) {
+  Object.defineProperty(window.navigator, 'platform', { configurable: true, value: platform });
+  Object.defineProperty(window.navigator, 'userAgent', { configurable: true, value: userAgent });
+}
+
+afterEach(() => {
+  if (originalPlatform) {
+    Object.defineProperty(window.navigator, 'platform', originalPlatform);
+  }
+  if (originalUserAgent) {
+    Object.defineProperty(window.navigator, 'userAgent', originalUserAgent);
+  }
+});
 
 describe('ChangesStage Amend backfill and submission (P1-01)', () => {
   it('backfills HEAD via history.getCommitDetail and sends empty message on unedited Amend', async () => {
@@ -120,9 +141,9 @@ describe('ChangesStage Amend backfill and submission (P1-01)', () => {
       hash: 'HEAD',
     });
 
-    const commitBtn = screen.getByRole('button', { name: /Commit/i }) as HTMLButtonElement;
-    expect(commitBtn.disabled).toBe(false);
-    fireEvent.click(commitBtn);
+    const amendBtn = screen.getByRole('button', { name: 'Amend' }) as HTMLButtonElement;
+    expect(amendBtn.disabled).toBe(false);
+    fireEvent.click(amendBtn);
 
     await waitFor(() => {
       const commitCall = sent.find(
@@ -197,16 +218,16 @@ describe('ChangesStage Amend backfill and submission (P1-01)', () => {
     });
 
     const summaryInput = screen.getByLabelText('Commit summary') as HTMLInputElement;
-    const commitBtn = screen.getByRole('button', { name: /Commit/i }) as HTMLButtonElement;
+    const amendBtn = screen.getByRole('button', { name: 'Amend' }) as HTMLButtonElement;
 
-    // Manually clearing summary disables Commit.
+    // Manually clearing summary disables Amend.
     fireEvent.change(summaryInput, { target: { value: '' } });
-    expect(commitBtn.disabled).toBe(true);
+    expect(amendBtn.disabled).toBe(true);
 
     // Editing to a new subject sends the edited subject + body.
     fireEvent.change(summaryInput, { target: { value: 'new subject' } });
-    expect(commitBtn.disabled).toBe(false);
-    fireEvent.click(commitBtn);
+    expect(amendBtn.disabled).toBe(false);
+    fireEvent.click(amendBtn);
 
     await waitFor(() => {
       const commitCall = sent.find(
@@ -299,5 +320,106 @@ describe('ChangesStage Amend backfill and submission (P1-01)', () => {
     respondRpc(req4, { Subject: 'stale subject 4', Body: 'stale body 4' });
     await Promise.resolve();
     expect(summaryInput.value).toBe('');
+  });
+});
+
+describe('ChangesStage working-tree target guard and commit action bar', () => {
+  it('never highlights or displays a non-working-tree target matching a working-tree filename', () => {
+    patchWorkbenchState({
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      mode: 'changes',
+      snapshot: makeSnapshot([{ Path: 'README.md', Status: 'M', Staged: false }]),
+      selectedTarget: { filePath: 'README.md', commitHash: 'deadbeef' },
+      diff: { Kind: 'text', Path: 'README.md', Hunks: [] },
+    });
+
+    const { container } = render(<ChangesStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
+
+    expect(container.querySelectorAll('.g-files-pane .g-tree-row.is-selected')).toHaveLength(0);
+    expect(screen.getByText('Select a file to inspect its diff.')).toBeTruthy();
+
+    // Selecting the working-tree row activates it cleanly
+    fireEvent.click(screen.getByText('README.md'));
+    expect(container.querySelectorAll('.g-files-pane .g-tree-row.is-selected')).toHaveLength(1);
+  });
+
+  it('renders concise Commit/Amend/Committing labels, platform-aware shortcut in title, and wrap styling', async () => {
+    setNavigatorPlatform('MacIntel', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)');
+
+    let resolveCommit: (() => void) | null = null;
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        if (msg.type === 'rpc' && msg.method === 'diff.commit') {
+          resolveCommit = () => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: { type: 'rpcResult', id: msg.id, result: {} } satisfies HostToWebviewMessage,
+              }),
+            );
+          };
+        } else if (msg.type === 'rpc' && msg.method === 'history.getCommitDetail') {
+          queueMicrotask(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: {
+                  type: 'rpcResult',
+                  id: msg.id,
+                  result: { Subject: 'Previous subject', Body: '' },
+                } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        }
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    patchWorkbenchState({
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      mode: 'changes',
+      snapshot: makeSnapshot([{ Path: 'README.md', Status: 'M', Staged: true }]),
+    });
+
+    const { unmount } = render(<ChangesStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
+
+    const actionBar = screen.getByTestId('commit-action-bar');
+    expect(actionBar.style.flexWrap).toBe('wrap');
+
+    const commitBtn = screen.getByRole('button', { name: 'Commit' });
+    expect(commitBtn.textContent).toBe('Commit');
+    expect(commitBtn.textContent).not.toContain('⌘');
+    expect(commitBtn.getAttribute('title')).toBe('Commit (⌘↩)');
+    expect(commitBtn.style.marginLeft).toBe('auto');
+
+    // Toggle Amend -> label switches to Amend and title updates
+    fireEvent.click(screen.getByLabelText('Amend'));
+    const amendBtn = await screen.findByRole('button', { name: 'Amend' });
+    expect(amendBtn.getAttribute('title')).toBe('Amend (⌘↩)');
+
+    // Submit -> shows Committing... while busy
+    fireEvent.change(screen.getByLabelText('Commit summary'), { target: { value: 'Fix layout' } });
+    fireEvent.click(amendBtn);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Committing...' })).toBeTruthy();
+    });
+    act(() => {
+      resolveCommit?.();
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Commit' })).toBeTruthy();
+    });
+
+    unmount();
+
+    // Non-macOS platform shows Ctrl+Enter in title
+    setNavigatorPlatform('Win32', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)');
+    render(<ChangesStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
+    const winCommitBtn = screen.getByRole('button', { name: 'Commit' });
+    expect(winCommitBtn.getAttribute('title')).toBe('Commit (Ctrl+Enter)');
   });
 });

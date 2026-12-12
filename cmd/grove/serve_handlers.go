@@ -2062,6 +2062,7 @@ func (s *serveServer) handleHistorySearchCommits(ctx context.Context, raw json.R
 		Sort     string `json:"sort"`
 		Limit    int    `json:"limit"`
 		Skip     int    `json:"skip"`
+		Offset   int    `json:"offset"`
 		Ref      string `json:"ref"`
 	}](raw)
 	if err != nil {
@@ -2078,13 +2079,17 @@ func (s *serveServer) handleHistorySearchCommits(ctx context.Context, raw json.R
 	if limit <= 0 {
 		limit = 200
 	}
+	skip := p.Skip
+	if skip == 0 && p.Offset > 0 {
+		skip = p.Offset
+	}
 	sortOrder := model.SortByDate
 	if p.Sort == string(model.SortByTopo) {
 		sortOrder = model.SortByTopo
 	}
 	commits, err := svc.History.ListCommits(ctx, p.RepoPath, history.CommitQuery{
-		Skip:        p.Skip,
-		Limit:       limit,
+		Skip:        skip,
+		Limit:       limit + 1,
 		Search:      p.Query,
 		Ref:         p.Ref,
 		AllBranches: p.Ref == "",
@@ -2093,7 +2098,14 @@ func (s *serveServer) handleHistorySearchCommits(ctx context.Context, raw json.R
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"commits": nonNilSlice(commits)}, nil
+	hasMore := len(commits) > limit
+	if hasMore {
+		commits = commits[:limit]
+	}
+	return map[string]any{
+		"commits": nonNilSlice(commits),
+		"hasMore": hasMore,
+	}, nil
 }
 
 func (s *serveServer) handleHistoryGetCommitDetail(ctx context.Context, raw json.RawMessage) (any, error) {

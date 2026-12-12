@@ -757,4 +757,267 @@ describe('App view routing and RPC bridge', () => {
     expect(screen.queryByText('Showing stale data')).toBeNull();
     expect(screen.queryByText('Working tree is clean')).toBeNull();
   });
+
+  it('isolates selection across History and Local Changes for same-name and different-name files (repeated twice)', async () => {
+    const snap: RepoSnapshot = {
+      Branches: [
+        {
+          Name: 'main',
+          FullRef: 'refs/heads/main',
+          IsCurrent: true,
+          IsRemote: false,
+          Ahead: 0,
+          Behind: 0,
+          HeadSHA: 'c1111111',
+        },
+      ],
+      Commits: [
+        {
+          Hash: 'c1111111',
+          ShortHash: 'c111111',
+          Author: 'Alice',
+          Date: '2026-12-11',
+          Subject: 'Touch README and history-only file',
+          Refs: ['HEAD -> main'],
+        },
+      ],
+      HasMore: false,
+      Stashes: [],
+      Changes: [
+        { Path: 'README.md', Status: 'M', Staged: false },
+        { Path: 'local-only.ts', Status: 'M', Staged: false },
+      ],
+      Operation: { Kind: '', InProgress: false, HasConflicts: false },
+      Flow: {
+        Initialized: false,
+        ProductionBranch: 'main',
+        DevelopBranch: 'develop',
+        FeaturePrefix: 'feature/',
+        ReleasePrefix: 'release/',
+        HotfixPrefix: 'hotfix/',
+        TagPrefix: 'v',
+      },
+      LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+    };
+
+    const diffRequests: Array<Record<string, unknown>> = [];
+    installMockHost((method, params) => {
+      if (method === 'diff.getCommitFiles') {
+        return {
+          files: [
+            { Path: 'README.md', Status: 'M', Staged: false },
+            { Path: 'history-only.ts', Status: 'A', Staged: false },
+          ],
+        };
+      }
+      if (method === 'diff.getFile') {
+        diffRequests.push(params ?? {});
+        const kind = String(params?.kind ?? 'working');
+        const path = String(params?.path ?? '');
+        return {
+          Kind: 'text',
+          Path: path,
+          Hunks: [
+            {
+              Header: '@@ -1,1 +1,1 @@',
+              OldStart: 1,
+              OldCount: 1,
+              NewStart: 1,
+              NewCount: 1,
+              Lines: [
+                {
+                  Kind: 'addition',
+                  Text: `${kind}:${path}:${String(params?.commitHash ?? '')}`,
+                  OldLine: 0,
+                  NewLine: 1,
+                },
+              ],
+            },
+          ],
+        } satisfies FileDiff;
+      }
+      return {};
+    });
+
+    const { container } = render(<App />);
+    sendHostMessage({
+      type: 'init',
+      view: 'workbench',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      initialMode: 'changes',
+      initialSnapshot: snap,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('working:README.md:')).toBeTruthy();
+    });
+
+    // Repeat twice: same-name file (README.md) on pass 1, different-name file (history-only.ts) on pass 2
+    for (const commitFile of ['README.md', 'history-only.ts']) {
+      fireEvent.click(screen.getByRole('button', { name: /All Commits/i }));
+
+      let fileRow: Element | null = null;
+      await waitFor(() => {
+        fileRow =
+          Array.from(container.querySelectorAll('.g-files-pane .g-tree-row')).find((el) =>
+            el.textContent?.includes(commitFile),
+          ) ?? null;
+        expect(fileRow).toBeTruthy();
+      });
+      fireEvent.click(fileRow!);
+
+      await waitFor(() => {
+        expect(screen.getByText(`commit:${commitFile}:c1111111`)).toBeTruthy();
+      });
+
+      const beforeSwitch = diffRequests.length;
+      fireEvent.click(screen.getByRole('button', { name: /Local Changes/i }));
+
+      await waitFor(() => {
+        expect(screen.getByText('working:README.md:')).toBeTruthy();
+      });
+
+      expect(getWorkbenchState().selectedTarget).toEqual({
+        filePath: 'README.md',
+        staged: false,
+      });
+      const workingReq = diffRequests.slice(beforeSwitch).at(-1);
+      expect(workingReq).toMatchObject({
+        kind: 'working',
+        path: 'README.md',
+        staged: false,
+      });
+      expect(workingReq?.commitHash).toBeUndefined();
+
+      const selectedRows = container.querySelectorAll('.g-files-pane .g-tree-row.is-selected');
+      expect(selectedRows).toHaveLength(1);
+      expect(selectedRows[0].textContent).toContain('README.md');
+      const diffHeaderTitle = container.querySelector('.g-diff-pane .g-subheader .g-mono');
+      expect(diffHeaderTitle?.textContent).toBe('README.md');
+    }
+  });
+
+  it('clears stale compare diff when switching from Compare to Local Changes (with and without working changes)', async () => {
+    const makeSnap = (changes: RepoSnapshot['Changes']): RepoSnapshot => ({
+      Branches: [
+        {
+          Name: 'main',
+          FullRef: 'refs/heads/main',
+          IsCurrent: true,
+          IsRemote: false,
+          Ahead: 0,
+          Behind: 0,
+          HeadSHA: 'bbb22222',
+        },
+      ],
+      Commits: [
+        {
+          Hash: 'bbb22222',
+          ShortHash: 'bbb2222',
+          Author: 'Alice',
+          Date: '2026-12-11',
+          Subject: 'Commit B',
+          Refs: ['HEAD -> main'],
+        },
+        {
+          Hash: 'aaa11111',
+          ShortHash: 'aaa1111',
+          Author: 'Alice',
+          Date: '2026-12-10',
+          Subject: 'Commit A',
+        },
+      ],
+      HasMore: false,
+      Stashes: [],
+      Changes: changes,
+      Operation: { Kind: '', InProgress: false, HasConflicts: false },
+      Flow: {
+        Initialized: false,
+        ProductionBranch: 'main',
+        DevelopBranch: 'develop',
+        FeaturePrefix: 'feature/',
+        ReleasePrefix: 'release/',
+        HotfixPrefix: 'hotfix/',
+        TagPrefix: 'v',
+      },
+      LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+    });
+
+    installMockHost((method, params) => {
+      if (method === 'diff.getRangeDiff') {
+        return { files: [{ Path: 'compare.ts', Status: 'M', Staged: false }] };
+      }
+      if (method === 'diff.getFile') {
+        return {
+          Kind: 'text',
+          Path: String(params?.path ?? ''),
+          Hunks: [
+            {
+              Header: '@@ -1,1 +1,1 @@',
+              OldStart: 1,
+              OldCount: 1,
+              NewStart: 1,
+              NewCount: 1,
+              Lines: [
+                {
+                  Kind: 'addition',
+                  Text: `${String(params?.kind)}:${String(params?.path)}`,
+                  OldLine: 0,
+                  NewLine: 1,
+                },
+              ],
+            },
+          ],
+        } satisfies FileDiff;
+      }
+      return {};
+    });
+
+    render(<App />);
+    sendHostMessage({
+      type: 'init',
+      view: 'workbench',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      initialMode: 'compare',
+      refA: 'aaa11111',
+      refB: 'bbb22222',
+      initialSnapshot: makeSnap([{ Path: 'local.ts', Status: 'M', Staged: false }]),
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('range:compare.ts')).toBeTruthy();
+    });
+
+    // Switch to Local Changes with a working-tree file -> loads working diff, drops compare refA/refB
+    fireEvent.click(screen.getByRole('button', { name: /Local Changes/i }));
+    await waitFor(() => {
+      expect(screen.getByText('working:local.ts')).toBeTruthy();
+    });
+    expect(getWorkbenchState().selectedTarget).toEqual({ filePath: 'local.ts', staged: false });
+
+    // Switch back to Compare, then refresh snapshot to clean working tree and switch to Local Changes
+    fireEvent.click(screen.getByRole('button', { name: /Compare A↔B/i }));
+    await waitFor(() => {
+      expect(screen.getByText('range:compare.ts')).toBeTruthy();
+    });
+
+    sendHostMessage({
+      type: 'snapshotPrefetched',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      snapshot: makeSnap([]),
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Local Changes/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Working tree is clean')).toBeTruthy();
+    });
+    expect(getWorkbenchState().selectedTarget).toBeNull();
+    expect(getWorkbenchState().diff).toBeNull();
+    expect(screen.queryByText('range:compare.ts')).toBeNull();
+  });
 });

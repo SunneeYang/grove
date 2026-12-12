@@ -14,6 +14,7 @@ import {
 } from '../icons/GroveIcons';
 import { DiffLensRouter } from '../lenses/DiffLensRouter';
 import {
+  isWorkingTreeTarget,
   patchWorkbenchState,
   updateDiffOptions,
   useEffectiveRepoPath,
@@ -84,6 +85,14 @@ function statusBadgeColor(status: string): string {
   }
 }
 
+function getCommitShortcutHint(): string {
+  const platform =
+    typeof navigator !== 'undefined'
+      ? `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`
+      : '';
+  return /mac/i.test(platform) ? '⌘↩' : 'Ctrl+Enter';
+}
+
 /** Leaf component so typing in summary/body never re-renders the file list or diff lens. */
 function CommitComposer({
   hostId,
@@ -130,6 +139,8 @@ function CommitComposer({
   const canCommit =
     !busy &&
     (amend && !messageEdited ? true : summary.trim().length > 0 && (stagedCount > 0 || amend));
+  const actionLabel = amend ? 'Amend' : 'Commit';
+  const shortcutHint = getCommitShortcutHint();
 
   function handleSummaryChange(next: string) {
     backfillAbortRef.current?.abort();
@@ -283,8 +294,26 @@ function CommitComposer({
         />
       ) : null}
 
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+      <div
+        data-testid="commit-action-bar"
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 6,
+          minWidth: 0,
+        }}
+      >
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            gap: 8,
+            minWidth: 0,
+          }}
+        >
           <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, cursor: 'pointer' }}>
             <input
               type="checkbox"
@@ -305,11 +334,13 @@ function CommitComposer({
         <button
           type="button"
           className="g-btn-primary"
+          style={{ marginLeft: 'auto' }}
+          title={`${actionLabel} (${shortcutHint})`}
           disabled={!canCommit}
           onClick={handleCommit}
         >
           <CheckIcon size={10} />
-          <span>{busy ? 'Committing...' : 'Commit ⌘↩'}</span>
+          <span>{busy ? 'Committing...' : actionLabel}</span>
         </button>
       </div>
     </div>
@@ -421,7 +452,9 @@ export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStagePro
 
   function renderFileRow(ch: FileChange, depth: number) {
     const selected =
-      selectedTarget?.filePath === ch.Path && Boolean(selectedTarget.staged) === ch.Staged;
+      isWorkingTreeTarget(selectedTarget) &&
+      selectedTarget.filePath === ch.Path &&
+      Boolean(selectedTarget.staged) === ch.Staged;
     const fileName = treeMode ? ch.Path.split('/').pop() ?? ch.Path : ch.Path;
 
     return (
@@ -649,7 +682,7 @@ export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStagePro
       <div className="g-diff-pane">
         <DiffLensRouter
           repoPath={repoPath}
-          target={selectedTarget}
+          target={isWorkingTreeTarget(selectedTarget) ? selectedTarget : null}
           diff={diff}
           loading={diffLoading}
           enhancing={diffEnhancing}

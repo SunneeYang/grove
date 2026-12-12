@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { CompareIcon } from '../icons/GroveIcons';
 import { DiffLensRouter } from '../lenses/DiffLensRouter';
 import {
+  getWorkbenchState,
   patchWorkbenchState,
   updateDiffOptions,
   useEffectiveRepoPath,
@@ -45,8 +46,17 @@ export function CompareStage({ onRefresh, onReloadDiffOptions }: CompareStagePro
       ctrl.signal,
     )
       .then((res) => {
+        if (ctrl.signal.aborted || getWorkbenchState().mode !== 'compare') return;
         const list = Array.isArray(res) ? res : (res?.files ?? []);
         setFiles(list);
+        const curTarget = getWorkbenchState().selectedTarget;
+        if (
+          curTarget?.refA === refA &&
+          curTarget?.refB === refB &&
+          list.some((f) => f.Path === curTarget.filePath)
+        ) {
+          return;
+        }
         if (list.length > 0) {
           patchWorkbenchState({
             selectedTarget: { filePath: list[0].Path, refA, refB },
@@ -56,11 +66,15 @@ export function CompareStage({ onRefresh, onReloadDiffOptions }: CompareStagePro
         }
       })
       .catch((err) => {
-        if (!isAbortError(err)) {
+        if (!ctrl.signal.aborted && !isAbortError(err)) {
           notify('error', 'Range diff failed', err instanceof Error ? err.message : String(err));
         }
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!ctrl.signal.aborted) {
+          setLoading(false);
+        }
+      });
     return () => ctrl.abort();
   }, [repoPath, refA, refB]);
 
@@ -130,7 +144,10 @@ export function CompareStage({ onRefresh, onReloadDiffOptions }: CompareStagePro
               <div style={{ padding: 8, color: 'var(--g-fg-3)' }}>Loading range files...</div>
             ) : (
               files.map((f) => {
-                const active = selectedTarget?.filePath === f.Path;
+                const active =
+                  selectedTarget?.filePath === f.Path &&
+                  selectedTarget?.refA === refA &&
+                  selectedTarget?.refB === refB;
                 return (
                   <div
                     key={f.Path}
@@ -158,7 +175,11 @@ export function CompareStage({ onRefresh, onReloadDiffOptions }: CompareStagePro
         <div className="g-diff-pane">
           <DiffLensRouter
             repoPath={repoPath}
-            target={selectedTarget}
+            target={
+              selectedTarget?.refA === refA && selectedTarget?.refB === refB
+                ? selectedTarget
+                : null
+            }
             diff={diff}
             loading={diffLoading}
             enhancing={diffEnhancing}

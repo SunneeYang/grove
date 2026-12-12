@@ -11,7 +11,10 @@ import { TopToolbar } from './components/TopToolbar';
 import { WarnTriangleIcon } from './icons/GroveIcons';
 import { DiffLensRouter } from './lenses/DiffLensRouter';
 import {
+  emptyModeTargets,
   getWorkbenchState,
+  isWorkingTreeTarget,
+  normalizeRepoPath,
   patchWorkbenchState,
   updateDiffOptions,
   useWorkbenchSlice,
@@ -27,9 +30,7 @@ import { isAbortError, onHostMessage, rpc, sendReady } from './vscodeApi';
 
 const REPO_CHANGED_DEBOUNCE_MS = 120;
 
-function normalizePath(p?: string): string {
-  return p ? p.replace(/\\/g, '/').replace(/\/+$/, '') : '';
-}
+const normalizePath = normalizeRepoPath;
 
 function makeContextKey(hostId?: string, repoPath?: string, worktreePath?: string): string {
   return `${hostId || 'local'}\0${normalizePath(worktreePath || repoPath)}`;
@@ -98,18 +99,49 @@ export function App() {
       patch.mode = 'graph';
     }
 
-    // Auto-select first changed file when in Local Changes and none selected
-    if (
-      (patch.mode ?? cur.mode) === 'changes' &&
-      changes.length > 0 &&
-      (!cur.selectedTarget ||
-        !changes.some(
+    // Validate or auto-select working-tree target when in Local Changes (never preserve version-scoped targets)
+    const nextMode = patch.mode ?? cur.mode;
+    if (nextMode === 'changes') {
+      const curHost = cur.hostId || 'local';
+      const curEff = normalizePath(cur.worktreePath || cur.repoPath);
+      const targetContextMatches =
+        cur.selectedTargetContext?.hostId === curHost &&
+        cur.selectedTargetContext?.repoPath === curEff;
+      const hasLiveWorkingTarget =
+        isWorkingTreeTarget(cur.selectedTarget) &&
+        targetContextMatches &&
+        changes.some(
           (c) =>
-            c.Path === cur.selectedTarget?.filePath &&
-            c.Staged === Boolean(cur.selectedTarget?.staged),
-        ))
-    ) {
-      patch.selectedTarget = { filePath: changes[0].Path, staged: changes[0].Staged };
+            c.Path === cur.selectedTarget!.filePath &&
+            c.Staged === Boolean(cur.selectedTarget!.staged),
+        );
+
+      if (!hasLiveWorkingTarget) {
+        const saved = cur.selectedTargetsByMode.changes;
+        const savedLive =
+          saved &&
+          saved.hostId === curHost &&
+          saved.repoPath === curEff &&
+          isWorkingTreeTarget(saved.target) &&
+          changes.some(
+            (c) =>
+              c.Path === saved.target.filePath &&
+              c.Staged === Boolean(saved.target.staged),
+          )
+            ? saved.target
+            : null;
+        if (savedLive) {
+          patch.selectedTarget = savedLive;
+        } else if (changes.length > 0) {
+          patch.selectedTarget = { filePath: changes[0].Path, staged: changes[0].Staged };
+        } else {
+          patch.selectedTarget = null;
+          patch.diff = null;
+          patch.diffLoading = false;
+          patch.diffEnhancing = false;
+          patch.diffError = null;
+        }
+      }
     }
 
     patchWorkbenchState(patch);
@@ -147,6 +179,7 @@ export function App() {
         snapshotError: null,
         tags: [],
         selectedTarget: target,
+        selectedTargetsByMode: emptyModeTargets(),
         selectedCommit: null,
         compareA: msg.refA
           ? { Hash: msg.refA, ShortHash: msg.refA.slice(0, 7), Author: '', Date: '', Subject: msg.refA }
@@ -238,6 +271,7 @@ export function App() {
               snapshotError: null,
               tags: [],
               selectedTarget: null,
+              selectedTargetsByMode: emptyModeTargets(),
               selectedCommit: null,
               compareA: null,
               compareB: null,
@@ -351,7 +385,21 @@ export function App() {
 
   // Load selected file diff (works for both Workbench and standalone Lens views)
   useEffect(() => {
-    if (!init || init.view === 'auth' || init.view === 'remote' || !effectivePath || !selectedTarget?.filePath) return;
+    if (!init || init.view === 'auth' || init.view === 'remote' || !effectivePath) return;
+
+    if (!selectedTarget?.filePath) {
+      diffAbortRef.current?.abort();
+      diffAbortRef.current = null;
+      diffRequestIdRef.current = null;
+      prevDiffTargetKeyRef.current = '';
+      patchWorkbenchState({
+        diff: null,
+        diffLoading: false,
+        diffEnhancing: false,
+        diffError: null,
+      });
+      return;
+    }
 
     diffAbortRef.current?.abort();
     const ctrl = new AbortController();
@@ -366,6 +414,7 @@ export function App() {
           : 'working';
 
     const targetKey = [
+      hostId || 'local',
       normalizePath(effectivePath),
       selectedTarget.filePath,
       selectedTarget.staged ? '1' : '0',
@@ -424,6 +473,7 @@ export function App() {
         if (diffRequestIdRef.current === reqId) {
           diffRequestIdRef.current = null;
         }
+        if (ctrl.signal.aborted) return;
         const fileDiff = res && 'diff' in res && res.diff ? res.diff : (res as FileDiff);
         patchWorkbenchState({ diff: fileDiff, diffLoading: false, diffEnhancing: false });
       })
@@ -447,6 +497,7 @@ export function App() {
     };
   }, [
     init?.view,
+    hostId,
     effectivePath,
     selectedTarget?.filePath,
     selectedTarget?.staged,
