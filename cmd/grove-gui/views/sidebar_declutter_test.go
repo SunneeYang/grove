@@ -1,6 +1,7 @@
 package views
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -22,6 +23,9 @@ func TestSidebarDeclutterHostScopeBarAndFlatten(t *testing.T) {
 		RepoCount: 2,
 	}}
 	singleTester := ui.NewTester(func() { Root(singleVM, Actions{}) }, 1360, 860)
+	if _, ok := singleTester.AccessNamed("Host Scope"); ok {
+		t.Fatal("host switcher should not render in single-host mode")
+	}
 	if _, ok := singleTester.AccessNamed("All Hosts"); ok {
 		t.Fatal("host scope switcher should not render in single-host mode")
 	}
@@ -112,7 +116,7 @@ func TestSidebarDeclutterHostScopeBarAndFlatten(t *testing.T) {
 
 			// Wrapping Host Scope Pills row must be gone; switcher sits in SubHeaderHeight bar.
 			if _, ok := tester.AccessNamed("Scope Windows Box"); ok {
-				t.Fatalf("[%s] legacy wrapping host scope pill should be removed", mode)
+				t.Fatalf("[%s] popover host options should not be mounted before opening trigger", mode)
 			}
 			if tester.HasExactText("1·1") {
 				t.Fatalf("[%s] host row should not concatenate total and dirty counts as 1·1", mode)
@@ -120,6 +124,12 @@ func TestSidebarDeclutterHostScopeBarAndFlatten(t *testing.T) {
 			switcher, ok := tester.AccessNamed("Host Scope")
 			if !ok {
 				t.Fatalf("[%s] missing Host Scope switcher button in sidebar header", mode)
+			}
+			if switcher.Bounds.H < 24 || switcher.Bounds.H > 32 {
+				t.Fatalf("[%s] Host Scope trigger height = %v, want single-line ~24-32px", mode, switcher.Bounds.H)
+			}
+			if _, ok := tester.AccessNamed("Clear host scope"); ok {
+				t.Fatalf("[%s] Clear host scope button should be hidden when unscoped", mode)
 			}
 			searchField, ok := tester.AccessNamed("Filter repositories")
 			if !ok {
@@ -129,16 +139,25 @@ func TestSidebarDeclutterHostScopeBarAndFlatten(t *testing.T) {
 				t.Fatalf("[%s] search field pushed too far down (switcher.Y=%.1f search.Y=%.1f)", mode, switcher.Bounds.Y, searchField.Bounds.Y)
 			}
 
-			// Clicking Host Scope switcher opens menu with human-readable counts & management actions.
+			// Clicking Host Scope switcher opens popover (<6 hosts omits filter input) with human-readable counts & management actions.
 			v6Click(t, tester, "Host Scope")
+			if _, ok := tester.AccessNamed("Filter hosts"); ok {
+				t.Fatalf("[%s] Filter hosts input should only render for 6+ hosts", mode)
+			}
 			for _, want := range []string{"All Hosts", "2 repos", "Windows Box", "1 repo, 1 dirty", "+ Add Computer…", "Remote Settings…"} {
 				if !tester.HasText(want) {
 					t.Fatalf("[%s] Host Scope popover missing %q (texts=%v)", mode, want, tester.Texts())
 				}
 			}
-			v6Click(t, tester, "Windows Box")
+			v6Click(t, tester, "Scope Windows Box")
 			if gotScope != "win-ws" || scopeCalls != 1 {
 				t.Fatalf("[%s] gotScope=%q calls=%d, want win-ws/1", mode, gotScope, scopeCalls)
+			}
+			if _, ok := tester.AccessNamed("Scope Windows Box"); ok {
+				t.Fatalf("[%s] popover should close after selecting a host", mode)
+			}
+			if _, ok := tester.AccessNamed("Clear host scope"); !ok {
+				t.Fatalf("[%s] Clear host scope button should appear when scoped", mode)
 			}
 
 			// Sync popover reflects scoped host batch labels.
@@ -159,6 +178,9 @@ func TestSidebarDeclutterHostScopeBarAndFlatten(t *testing.T) {
 			if gotScope != "" || scopeCalls != 2 {
 				t.Fatalf("[%s] gotScope=%q calls=%d, want ''/2", mode, gotScope, scopeCalls)
 			}
+			if _, ok := tester.AccessNamed("Clear host scope"); ok {
+				t.Fatalf("[%s] Clear host scope button should disappear after selecting All Hosts", mode)
+			}
 
 			// Hovering a host row in All Hosts mode reveals Focus action.
 			winHostBtn, ok := tester.AccessNamed("Host Windows Box")
@@ -171,7 +193,13 @@ func TestSidebarDeclutterHostScopeBarAndFlatten(t *testing.T) {
 				t.Fatalf("[%s] hover Focus gotScope=%q calls=%d, want win-ws/3", mode, gotScope, scopeCalls)
 			}
 
-			// Host Scope menu management shortcuts wire to Add Computer and Remote Settings.
+			// One-click clear button (×) returns from scoped host to All Hosts.
+			v6Click(t, tester, "Clear host scope")
+			if gotScope != "" || scopeCalls != 4 {
+				t.Fatalf("[%s] clear button gotScope=%q calls=%d, want ''/4", mode, gotScope, scopeCalls)
+			}
+
+			// Host Scope popover management shortcuts wire to Add Computer and Remote Settings.
 			v6Click(t, tester, "Host Scope")
 			v6Click(t, tester, "+ Add Computer…")
 			if addCalls != 1 || addMode != AddComputerPeer {
@@ -181,6 +209,9 @@ func TestSidebarDeclutterHostScopeBarAndFlatten(t *testing.T) {
 			v6Click(t, tester, "Remote Settings…")
 			if settingsCalls != 1 || settingsTab != SettingsRemote {
 				t.Fatalf("[%s] OpenSettings calls=%d tab=%v", mode, settingsCalls, settingsTab)
+			}
+			if untracked := tester.Untracked(); len(untracked) > 0 {
+				t.Fatalf("[%s] untracked signal reads after host switcher interactions: %v", mode, untracked)
 			}
 		})
 	}
@@ -208,6 +239,146 @@ func TestSidebarDeclutterHostScopeBarAndFlatten(t *testing.T) {
 	offlineNodes := flattenSidebarWithHidden(offlineScoped, false)
 	if len(offlineNodes) != 1 || offlineNodes[0].kind != sidebarHostStatus || offlineNodes[0].hostID != "linux-01" {
 		t.Fatalf("offline scoped nodes = %+v, want single sidebarHostStatus for linux-01", offlineNodes)
+	}
+}
+
+func TestSidebarHostSwitcherManyHostsAndFilter(t *testing.T) {
+	makeHosts := func(count int) []HostSection {
+		oses := []string{"darwin", "windows", "linux"}
+		kinds := []app.HostKind{app.HostKindLocal, app.HostKindPeer, app.HostKindSSH}
+		statuses := []app.HostStatus{app.HostOnline, app.HostOnline, app.HostReconnecting}
+		hosts := make([]HostSection, count)
+		for i := range count {
+			id := fmt.Sprintf("host-%02d", i+1)
+			name := fmt.Sprintf("Workstation %02d", i+1)
+			if i == 0 {
+				id = app.LocalHostID
+				name = "This Mac"
+			} else if i == 8 {
+				id = "tokyo-gpu-09"
+				name = "Tokyo GPU Rig"
+			}
+			repo := model.RepoSummary{Name: fmt.Sprintf("repo-%02d", i+1), Path: fmt.Sprintf("/work/repo-%02d", i+1), Group: "core", Branch: "main"}
+			dirty := 0
+			if i%3 == 1 {
+				repo.StagedCount = 1
+				dirty = 1
+			}
+			hosts[i] = HostSection{
+				Meta:       app.HostMeta{ID: id, Name: name, Kind: kinds[i%len(kinds)], OS: oses[i%len(oses)]},
+				Status:     statuses[i%len(statuses)],
+				Groups:     []GroupSection{{Name: "core", Repos: []model.RepoSummary{repo}}},
+				RepoCount:  1,
+				DirtyCount: dirty,
+			}
+		}
+		return hosts
+	}
+
+	// Verify 12 hosts occupies the exact same single fixed-height row as 2 hosts.
+	twoVM := sampleViewModel()
+	twoVM.Hosts = makeHosts(2)
+	twoVM.TotalRepos = 2
+	twoTester := ui.NewTester(func() { Root(twoVM, Actions{}) }, 1360, 860)
+	twoTrigger, ok := twoTester.AccessNamed("Host Scope")
+	if !ok {
+		t.Fatal("missing Host Scope trigger for 2 hosts")
+	}
+	twoSearch, ok := twoTester.AccessNamed("Filter repositories")
+	if !ok {
+		t.Fatal("missing Filter repositories input for 2 hosts")
+	}
+
+	twelveVM := sampleViewModel()
+	twelveVM.Hosts = makeHosts(12)
+	twelveVM.TotalRepos = 12
+	twelveTester := ui.NewTester(func() { Root(twelveVM, Actions{}) }, 1360, 860)
+	twelveTrigger, ok := twelveTester.AccessNamed("Host Scope")
+	if !ok {
+		t.Fatal("missing Host Scope trigger for 12 hosts")
+	}
+	twelveSearch, ok := twelveTester.AccessNamed("Filter repositories")
+	if !ok {
+		t.Fatal("missing Filter repositories input for 12 hosts")
+	}
+	if twelveTrigger.Bounds.H != twoTrigger.Bounds.H {
+		t.Fatalf("12-host trigger height = %v, 2-host trigger height = %v (must stay single fixed-height row)", twelveTrigger.Bounds.H, twoTrigger.Bounds.H)
+	}
+	if twelveSearch.Bounds.Y != twoSearch.Bounds.Y {
+		t.Fatalf("12-host search Y = %v, 2-host search Y = %v (host switcher must not push sidebar down)", twelveSearch.Bounds.Y, twoSearch.Bounds.Y)
+	}
+
+	for _, dark := range []bool{false, true} {
+		mode := "light"
+		if dark {
+			mode = "dark"
+		}
+		t.Run(mode, func(t *testing.T) {
+			vm := sampleViewModel()
+			vm.DarkMode = dark
+			vm.Hosts = makeHosts(12)
+			vm.TotalRepos = 12
+			state := ui.NewSignal(&vm)
+			var gotScope string
+			act := Actions{
+				SetHostScope: func(id string) {
+					gotScope = id
+					next := *state.Peek()
+					next.HostScope = id
+					next.SidebarRevision++
+					state.Set(&next)
+				},
+			}
+			tester := ui.NewTester(func() { LiveRoot(state, act, NewSplitState()) }, 1440, 840)
+			if untracked := tester.Untracked(); len(untracked) > 0 {
+				t.Fatalf("[%s] initial untracked reads: %v", mode, untracked)
+			}
+
+			// Open popover with 12 hosts: filter input renders and popover height is bounded.
+			v6Click(t, tester, "Host Scope")
+			if _, ok := tester.AccessNamed("Filter hosts"); !ok {
+				t.Fatalf("[%s] expected Filter hosts search field for 12 hosts", mode)
+			}
+			popup, ok := tester.AccessNamed("Host Scope menu")
+			if !ok {
+				t.Fatalf("[%s] missing Host Scope menu popup", mode)
+			}
+			if popup.Bounds.H > 380 {
+				t.Fatalf("[%s] Host Scope popover height = %v, want bounded scrollable popover", mode, popup.Bounds.H)
+			}
+
+			// Filter down to Tokyo GPU Rig and select it.
+			v6Click(t, tester, "Filter hosts")
+			tester.Type("tokyo")
+			if _, ok := tester.AccessNamed("Scope This Mac"); ok {
+				t.Fatalf("[%s] non-matching host should be filtered out", mode)
+			}
+			v6Click(t, tester, "Scope Tokyo GPU Rig")
+			if gotScope != "tokyo-gpu-09" {
+				t.Fatalf("[%s] gotScope = %q, want tokyo-gpu-09", mode, gotScope)
+			}
+			if _, ok := tester.AccessNamed("Host Scope menu"); ok {
+				t.Fatalf("[%s] popover should close after selecting filtered host", mode)
+			}
+
+			// Reopening popover resets filter so all hosts are listed again.
+			v6Click(t, tester, "Host Scope")
+			if _, ok := tester.AccessNamed("Scope This Mac"); !ok {
+				t.Fatalf("[%s] filter should reset on close so This Mac reappears", mode)
+			}
+
+			// Clicking Clear host scope (×) closes popover and returns to All Hosts.
+			v6Click(t, tester, "Clear host scope")
+			if gotScope != "" {
+				t.Fatalf("[%s] clear button gotScope = %q, want empty", mode, gotScope)
+			}
+			if _, ok := tester.AccessNamed("Host Scope menu"); ok {
+				t.Fatalf("[%s] clear button should close open popover", mode)
+			}
+			if untracked := tester.Untracked(); len(untracked) > 0 {
+				t.Fatalf("[%s] untracked reads after 12-host popover flow: %v", mode, untracked)
+			}
+		})
 	}
 }
 

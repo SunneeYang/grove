@@ -1546,16 +1546,6 @@ func (m *app) setHostScope(hostID string) {
 	}
 }
 
-func (m *app) cycleHostScope() {
-	ids := m.scopeHostIDs()
-	if len(ids) <= 2 {
-		return
-	}
-	idx := slices.Index(ids, m.hostScope)
-	next := ids[(idx+1)%len(ids)]
-	m.setHostScope(next)
-}
-
 func (m *app) hiddenEntriesForScope() []groveapp.HiddenEntry {
 	if m.cfg == nil {
 		return nil
@@ -2227,7 +2217,7 @@ func (m *app) workspaceKey(k string) tea.Cmd {
 	case "+", "=":
 		m.expandAllWorkspaces()
 	case "@":
-		m.cycleHostScope()
+		m.openHostScopePicker()
 	case "r":
 		if row.isHost() || row.isHostStatus() {
 			return m.refreshHost(hid)

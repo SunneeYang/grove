@@ -1133,6 +1133,8 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 		return m.tableDialogKey(d, k)
 	case "open-in":
 		return m.openInKey(d, k)
+	case "host-scope":
+		return m.hostScopeKey(d, k)
 	case "settings-app":
 		if k == "enter" {
 			return d.submit(d)
@@ -1392,6 +1394,8 @@ func (m *app) dialogLayout(w, h int) modalLayout {
 		width = 62
 	case "open-in":
 		width = 52
+	case "host-scope":
+		width, maxHeight = 60, min(18, maxHeight)
 	case "palette":
 		width, maxHeight = 68, min(18, maxHeight)
 	case "settings":
@@ -1505,6 +1509,8 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 		return m.tableDialogContent(d, w)
 	case "open-in":
 		return m.openInContent(d, w)
+	case "host-scope":
+		return m.hostScopeContent(d, w)
 	case "settings-app":
 		return d.title, "", stringChoices(d.paths, d.index, w, s), d.index, "Enter select · Esc back"
 	case "settings", "onboarding":

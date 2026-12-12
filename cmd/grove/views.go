@@ -528,11 +528,10 @@ func (m *app) activeRemoteHostBadge() string {
 
 func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 	var left, leftSuffix, right, bottom string
-	var lines []string
+	var lines, workspaceTags []string
 	focused := m.focus == p
 	switch p {
 	case paneWorkspaces:
-		left = "Workspaces"
 		repos, dirty := 0, 0
 		if !m.hasRemoteHosts() {
 			for _, repo := range m.visibleHostRepos(groveapp.LocalHostID) {
@@ -556,38 +555,31 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 		if dirty > 0 {
 			counts += " " + m.styles.UnstagedCount.Render(fmt.Sprintf("●%d", dirty))
 		}
-		var tags []string
-		if m.hasRemoteHosts() {
-			if m.hostScope != "" {
-				left = ""
-				scopeStyle := m.styles.FilterBadge
-				if m.isRemoteHost(m.hostScope) {
-					scopeStyle = m.styles.HostRemoteBadge
-				}
-				leftSuffix = " " + scopeStyle.Render("[@"+terminalText(m.hostDisplayName(m.hostScope))+"]") + " " + counts
-			} else {
+		if m.hasRemoteHosts() && !rail && !crumb {
+			left = "Repos"
+			// Append separated counts when wide enough to keep >=11 cells for the right host-scope badge.
+			if w-9-len("[1] Repos")-(cellWidth(counts)+1) >= 11 {
 				leftSuffix = " " + counts
-				tags = append(tags, "[@All]")
 			}
 		} else {
+			left = "Workspaces"
 			leftSuffix = " " + counts
 		}
 		if m.repoSortMode() == config.RepoSortActive {
-			tags = append(tags, "[Active]")
+			workspaceTags = append(workspaceTags, "[Active]")
 		}
 		if m.group != "" {
-			tags = append(tags, "["+terminalText(m.group)+"]")
+			workspaceTags = append(workspaceTags, "["+terminalText(m.group)+"]")
 		}
 		if m.dirtyOnly {
-			tags = append(tags, "[Dirty]")
+			workspaceTags = append(workspaceTags, "[Dirty]")
 		}
 		if m.multiOnly {
-			tags = append(tags, "[WT]")
+			workspaceTags = append(workspaceTags, "[WT]")
 		}
 		if m.queries[0] != "" {
-			tags = append(tags, "/"+terminalText(m.queries[0]))
+			workspaceTags = append(workspaceTags, "/"+terminalText(m.queries[0]))
 		}
-		right = strings.Join(tags, " ")
 		if len(m.rows) > 0 {
 			bottom = fmt.Sprintf("%d/%d", m.selected+1, len(m.rows))
 		}
@@ -660,6 +652,31 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 		if p == paneStage {
 			left += m.stageCompanionTab()
 		}
+	}
+	if p == paneWorkspaces && !rail && !m.zoom {
+		maxRight := w - 9 - cellWidth(left)
+		var tags []string
+		used := 0
+		if badge := m.hostScopeBadge(maxRight); badge != "" {
+			styledBadge := rightStyle.Render(badge)
+			if m.hostScope != "" && m.isRemoteHost(m.hostScope) {
+				styledBadge = m.styles.HostRemoteBadge.Render(badge)
+			}
+			tags = append(tags, styledBadge)
+			used = cellWidth(badge)
+		}
+		for _, tag := range workspaceTags {
+			need := cellWidth(tag)
+			if len(tags) > 0 {
+				need++
+			}
+			if used+need > maxRight {
+				break
+			}
+			tags = append(tags, rightStyle.Render(tag))
+			used += need
+		}
+		right = strings.Join(tags, " ")
 	}
 	if m.zoom {
 		right = rightStyle.Render("[ZOOM]")
@@ -759,16 +776,14 @@ func (m *app) topBar() string {
 			}
 		}
 	}
-	if m.focus == paneWorkspaces && m.hasRemoteHosts() {
-		scopeLabel := "@All"
-		scopeStyle := s.FilterBadge
-		if m.hostScope != "" {
-			scopeLabel = "@" + terminalText(m.hostDisplayName(m.hostScope))
-			if m.isRemoteHost(m.hostScope) {
+	if m.focus == paneWorkspaces {
+		if badge := m.hostScopeBadge(14); badge != "" {
+			scopeStyle := s.FilterBadge
+			if m.hostScope != "" && m.isRemoteHost(m.hostScope) {
 				scopeStyle = s.HostRemoteBadge
 			}
+			left += "  " + scopeStyle.Render(badge)
 		}
-		left += "  " + scopeStyle.Render("["+scopeLabel+"]")
 	}
 	if m.focus == paneWorkspaces && m.repoSortMode() == config.RepoSortActive {
 		left += "  " + s.FilterBadge.Render("[Active]")

@@ -149,7 +149,7 @@ func (m *app) paletteActions() []paletteAction {
 	}
 	if m.hasRemoteHosts() {
 		actions = append(actions,
-			pal("View", "Cycle host scope", "@", "workspace"),
+			pal("View", "Switch host scope", "@", "workspace"),
 			paletteAction{category: "Host", label: "Scope: All Hosts", scope: "host-scope", target: "", kw: "host scope all hosts"},
 		)
 		for _, hid := range m.scopeHostIDs() {

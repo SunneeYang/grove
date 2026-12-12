@@ -86,6 +86,28 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 		}
 		return reflect.DeepEqual(a, b)
 	})
+	hostScopeMemo := ui.NewMemoFunc(func() hostScopeKey {
+		p, vm := palette(), read()
+		if len(vm.Hosts) <= 1 {
+			return hostScopeKey{palette: p}
+		}
+		items := make([]hostScopeItem, len(vm.Hosts))
+		for i, h := range vm.Hosts {
+			hid := cmp.Or(h.Meta.ID, app.LocalHostID)
+			items[i] = hostScopeItem{
+				id:         hid,
+				name:       cmp.Or(h.Meta.Name, hid),
+				osName:     h.Meta.OS,
+				kind:       h.Meta.Kind,
+				status:     h.Status,
+				repoCount:  h.RepoCount,
+				dirtyCount: h.DirtyCount,
+			}
+		}
+		return hostScopeKey{palette: p, scope: vm.HostScope, items: items}
+	}, func(a, b hostScopeKey) bool {
+		return a.palette == b.palette && a.scope == b.scope && slices.Equal(a.items, b.items)
+	})
 	draggingGroup, dragOverGroup := ui.NewSignal(""), ui.NewSignal("")
 	vibrant := ui.Current().Vibrancy()
 	sidebarBg := func() s.Color {
@@ -109,12 +131,8 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 		Children(func() {
 			type sidebarHeaderKey struct {
 				palette         theme.Palette
-				multiHost       bool
 				hostScope       string
 				scopeName       string
-				scopeOS         string
-				scopeKind       app.HostKind
-				scopeRemote     bool
 				busy            bool
 				hasRepos        bool
 				hasCollapsible  bool
@@ -135,34 +153,21 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 				s.Background(sidebarBg),
 				s.BorderWidth(0, 0, 1, 0), s.BorderColor(func() s.Color { return palette().BorderHairline }),
 			).Children(func() {
+				// Keep the Host Switcher anchor mounted across background refreshes so an open
+				// popover (and its 6+ host filter input) never loses state.
+				sidebarHostSwitcher(hostScopeMemo.Get, palette, act, splits)
 				ui.DynamicOn(func() sidebarHeaderKey {
 					p, vm := palette(), read()
 					shortcuts := ResolveShortcutsFor(vm)
 					fetchBase, pullBase := scopedBatchLabels(vm)
-					multiHost := len(vm.Hosts) > 1
-					scopeName, scopeOS := "All Hosts", ""
-					var scopeKind app.HostKind
-					var scopeRemote bool
-					if multiHost && vm.HostScope != "" {
+					scopeName := "All Hosts"
+					if len(vm.Hosts) > 1 && vm.HostScope != "" {
 						scopeName = hostNameByID(vm.Hosts, vm.HostScope)
-						for _, h := range vm.Hosts {
-							hid := cmp.Or(h.Meta.ID, app.LocalHostID)
-							if hid == vm.HostScope {
-								scopeOS = h.Meta.OS
-								scopeKind = h.Meta.Kind
-								scopeRemote = hid != app.LocalHostID && h.Meta.Kind != app.HostKindLocal
-								break
-							}
-						}
 					}
 					return sidebarHeaderKey{
 						palette:         p,
-						multiHost:       multiHost,
 						hostScope:       vm.HostScope,
 						scopeName:       scopeName,
-						scopeOS:         scopeOS,
-						scopeKind:       scopeKind,
-						scopeRemote:     scopeRemote,
 						busy:            toolbarBusy(vm),
 						hasRepos:        vm.TotalRepos > 0,
 						hasCollapsible:  vm.TotalRepos > 0 || len(vm.Groups) > 0 || len(vm.Hosts) > 0,
@@ -180,15 +185,6 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 				}, func(key sidebarHeaderKey) {
 					p := key.palette
 					btnSz := max(24, min(32, p.SearchHeight))
-					if key.multiHost {
-						sidebarHostScopeSwitcher(p, key.hostScope, key.scopeName, key.scopeOS, key.scopeKind, key.scopeRemote, btnSz, read, act, splits)
-						ui.Spacer()
-					} else {
-						ui.Text("REPOS").Style(
-							s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Semibold),
-							s.LetterSpacing(0.6), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"),
-						)
-					}
 					workspaceToolbarActions(
 						p, key.busy, key.hasRepos, key.hasCollapsible, key.sortActive, key.anyExpanded,
 						key.scopeName, key.hostScope != "",
@@ -491,10 +487,37 @@ func sidebarAnyExpanded(vm *ViewModel) bool {
 	return false
 }
 
-func sidebarMenuStart(p theme.Palette) ui.PopoverMenuButtonOptions {
-	opts := toolbarMenu(p)
-	opts.Placement.Align = s.Start
-	return opts
+type hostScopeItem struct {
+	id         string
+	name       string
+	osName     string
+	kind       app.HostKind
+	status     app.HostStatus
+	repoCount  int
+	dirtyCount int
+}
+
+type hostScopeKey struct {
+	palette theme.Palette
+	scope   string
+	items   []hostScopeItem
+}
+
+func findHostScopeItem(items []hostScopeItem, id string) hostScopeItem {
+	for _, item := range items {
+		if item.id == id {
+			return item
+		}
+	}
+	return hostScopeItem{id: id, name: id}
+}
+
+func hostScopeTotals(items []hostScopeItem) (repos, dirty int) {
+	for _, item := range items {
+		repos += item.repoCount
+		dirty += item.dirtyCount
+	}
+	return repos, dirty
 }
 
 func hostStatusLabel(h HostSection) string {
@@ -531,74 +554,362 @@ func formatRepoDirtyCount(repos, dirty int) string {
 	return fmt.Sprintf("%d %s", repos, unit)
 }
 
-func sidebarHostScopeSwitcher(p theme.Palette, hostScope, scopeName, scopeOS string, scopeKind app.HostKind, scopeRemote bool, btnSz float32, read func() *ViewModel, act Actions, splits *SplitState) {
-	iconSz := max(11, p.FontCaption)
-	fg, iconCol, bg, hoverBg := p.TextPrimary, p.TextSecondary, s.Transparent, p.BgHover
-	if scopeRemote {
-		fg, iconCol, bg, hoverBg = p.HostRemote, p.HostRemote, p.HostRemoteSubtle, p.HostRemoteSubtle
-	}
-	tip := "Switch host scope (" + scopeName + ")"
-	btn := ui.ButtonBase().
-		Label("Host Scope").
-		Tooltip(tip).
-		Style(
-			s.MinWidth(0), s.Shrink(1), s.Height(btnSz), s.Padding(0, 6), s.Gap(5),
-			s.Align(s.Center), s.Radius(theme.RadiusMd), s.Background(bg),
-			s.Cursor(s.CursorPointer),
-			s.Hover(s.Background(hoverBg)), s.Pressed(s.Background(p.BgPressed)),
-			controlTransition(),
-		).
-		PopoverMenuButton(func(menu *ui.Menu) {
-			vm := read()
-			totalRepos := 0
-			for _, h := range vm.Hosts {
-				totalRepos += h.RepoCount
+func sidebarHostSwitcher(getHostScope func() hostScopeKey, palette func() theme.Palette, act Actions, splits *SplitState) {
+	popoverOpen := ui.NewSignal(false)
+	popoverFilter := ui.NewSignal("")
+	ui.Watch(popoverOpen.Get, func(open, _ bool) {
+		if !open {
+			popoverFilter.Set("")
+		}
+	})
+	hasMultipleHosts := ui.NewMemo(func() bool {
+		return len(getHostScope().items) > 1
+	})
+	ui.DynamicOn(hasMultipleHosts.Get, func(multiHost bool) {
+		if !multiHost {
+			if popoverOpen.Peek() {
+				popoverOpen.Set(false)
 			}
-			menu.Item("All Hosts").
-				Radio(vm.HostScope == "").
-				Trailing(formatRepoDirtyCount(totalRepos, 0)).
-				OnClick(func() {
-					if act.SetHostScope != nil {
-						act.SetHostScope("")
+			ui.DynamicOn(palette, func(p theme.Palette) {
+				ui.Text("REPOS").Style(
+					s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Semibold),
+					s.LetterSpacing(0.6), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"),
+				)
+			})
+			return
+		}
+		selectScope := func(id string) {
+			popoverFilter.Set("")
+			popoverOpen.Set(false)
+			if act.SetHostScope != nil {
+				act.SetHostScope(id)
+			}
+		}
+		btnH := func() float32 { return max(24, min(32, palette().SearchHeight)) }
+
+		anchor := ui.Row().Style(
+			s.Grow(1),
+			s.MinWidth(0),
+			s.Height(func() s.Length { return s.Px(btnH()) }),
+			s.Gap(3),
+			s.Align(s.Center),
+		)
+		anchor.Children(func() {
+			trigger := ui.ButtonBase().
+				Label("Host Scope").
+				Tooltip(func() string {
+					hk := getHostScope()
+					if hk.scope == "" {
+						return fmt.Sprintf("Host Scope: All Hosts (%d hosts) — click to switch", len(hk.items))
 					}
+					active := findHostScopeItem(hk.items, hk.scope)
+					return fmt.Sprintf("Host Scope: %s (%s) — click to switch", active.name, formatRepoDirtyCount(active.repoCount, active.dirtyCount))
+				}).
+				Expanded(popoverOpen.Get).
+				OnClick(func() {
+					popoverOpen.Set(!popoverOpen.Peek())
+				}).
+				Style(
+					s.MinWidth(0),
+					s.Shrink(1),
+					s.Height(s.Fill),
+					s.Padding(0, 6),
+					s.Gap(5),
+					s.Align(s.Center),
+					s.Radius(theme.RadiusMd),
+					s.Cursor(s.CursorPointer),
+					controlTransition(),
+					s.Dynamic(func() s.Attr {
+						hk := getHostScope()
+						p := hk.palette
+						bg, hoverBg := s.Transparent, p.BgHover
+						if hk.scope != "" {
+							active := findHostScopeItem(hk.items, hk.scope)
+							if active.id != app.LocalHostID && active.kind != app.HostKindLocal {
+								bg, hoverBg = p.HostRemoteSubtle, p.HostRemoteSubtle
+							} else {
+								bg, hoverBg = p.AccentSubtle, p.AccentSubtle
+							}
+						}
+						return s.Of(
+							s.Background(bg),
+							s.Hover(s.Background(hoverBg)),
+							s.Pressed(s.Background(p.BgPressed)),
+						)
+					}),
+				)
+			trigger.Children(func() {
+				ui.Dynamic(func() {
+					hk := getHostScope()
+					p := hk.palette
+					iconSz := max(11, p.FontCaption)
+					if hk.scope == "" {
+						icRemoteGlobe.at(iconSz, p.TextSecondary)
+						ui.Text("All Hosts").Style(
+							s.MinWidth(0),
+							s.Shrink(1),
+							s.FontSize(p.FontBodySm),
+							s.FontWeight(s.Semibold),
+							s.TextColor(p.TextPrimary),
+							s.SingleLine(true),
+							s.Ellipsis("…"),
+						)
+						icDown.at(max(9, p.FontCaption-2), p.TextMuted)
+						return
+					}
+					active := findHostScopeItem(hk.items, hk.scope)
+					isRemote := active.id != app.LocalHostID && active.kind != app.HostKindLocal
+					fg, iconCol := p.TextPrimary, p.TextSecondary
+					if isRemote {
+						fg, iconCol = p.HostRemote, p.HostRemote
+					}
+					ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(hostStatusColor(p, active.status)), s.NoShrink(true))
+					hostOSScaledIcon(active.osName, active.kind).at(iconSz, iconCol)
+					ui.Text(active.name).Style(
+						s.MinWidth(0),
+						s.Shrink(1),
+						s.FontSize(p.FontBodySm),
+						s.FontWeight(s.Semibold),
+						s.TextColor(fg),
+						s.SingleLine(true),
+						s.Ellipsis("…"),
+					)
+					icDown.at(max(9, p.FontCaption-2), iconCol)
 				})
-			for _, h := range vm.Hosts {
-				hid := cmp.Or(h.Meta.ID, app.LocalHostID)
-				name := cmp.Or(h.Meta.Name, hid)
-				menu.Item(name).
-					Radio(vm.HostScope == hid).
-					Subtitle(hostStatusLabel(h)).
-					Trailing(formatRepoDirtyCount(h.RepoCount, h.DirtyCount)).
-					OnClick(func() {
-						if act.SetHostScope != nil {
-							act.SetHostScope(hid)
+			})
+
+			ui.DynamicOn(func() bool { return getHostScope().scope != "" }, func(scoped bool) {
+				if !scoped {
+					return
+				}
+				ui.ButtonBase().
+					Label("Clear host scope").
+					Tooltip("Show all hosts").
+					OnClick(func() { selectScope("") }).
+					Style(
+						s.Width(20),
+						s.Height(20),
+						s.NoShrink(true),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Radius(theme.RadiusSm),
+						s.Cursor(s.CursorPointer),
+						controlTransition(),
+						s.Dynamic(func() s.Attr {
+							p := palette()
+							return s.Of(
+								s.Background(s.Transparent),
+								s.Hover(s.Background(p.BgHover)),
+								s.Pressed(s.Background(p.BgPressed)),
+							)
+						}),
+					).
+					Children(func() {
+						ui.DynamicOn(palette, func(p theme.Palette) {
+							vecClose(p.TextMuted)
+						})
+					})
+			})
+		})
+
+		ui.PopoverBase(anchor, popoverOpen, func(panel ui.Element) {
+			panel.Label("Host Scope menu").FocusGroup(ui.Vertical).TabStop(false).FocusRing(false).Style(
+				s.MinWidth(236),
+				s.Padding(4),
+				s.Gap(4),
+				s.Background(func() s.Color { return palette().BgElevated }),
+				s.Radius(theme.RadiusLg),
+				s.BorderWidth(1),
+				s.BorderColor(func() s.Color { return palette().BorderStrong }),
+				s.Shadow(func() []s.BoxShadow { return cardShadowFor(palette()) }),
+				s.Overflow(s.Clip),
+				popoverPanelTransition(),
+			)
+			ui.DynamicOn(func() bool { return len(getHostScope().items) >= 6 }, func(showFilter bool) {
+				if !showFilter {
+					return
+				}
+				ui.SearchField(popoverFilter).
+					Placeholder("Filter hosts…").
+					Label("Filter hosts").
+					AutoFocus().
+					Style(
+						s.Width(s.Fill),
+						s.Height(func() s.Length { return s.Px(max(26, palette().SearchHeight)) }),
+						s.Padding(0, 24, 0, 26),
+						s.FontSize(func() float32 { return palette().FontBodySm }),
+						s.Background(func() s.Color { return palette().BgInput }),
+						s.Radius(theme.RadiusMd),
+						s.NoShrink(true),
+					)
+			})
+			ui.ScrollView().Style(
+				s.Width(s.Fill),
+				s.MinWidth(0),
+				s.MinHeight(0),
+				s.MaxHeight(260),
+			).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(1)).Children(func() {
+					ui.Dynamic(func() {
+						hk := getHostScope()
+						p := hk.palette
+						q := strings.TrimSpace(popoverFilter.Get())
+						showAll := q == "" || app.FuzzyMatch("All Hosts", q)
+						var matched []hostScopeItem
+						for _, item := range hk.items {
+							if q == "" || app.FuzzyMatch(item.name, q) || app.FuzzyMatch(item.id, q) {
+								matched = append(matched, item)
+							}
+						}
+						if showAll {
+							totalRepos, totalDirty := hostScopeTotals(hk.items)
+							tip := fmt.Sprintf("Show all hosts (%d hosts, %s)", len(hk.items), formatRepoDirtyCount(totalRepos, totalDirty))
+							sidebarHostScopeOption(p, "All Hosts", "All Hosts", tip, hk.scope == "", false, s.Color{}, nil, totalRepos, 0, func() {
+								selectScope("")
+							})
+							if len(matched) > 0 {
+								HairlineH(p).Style(s.Margin(3, 6))
+							}
+						}
+						for _, item := range matched {
+							hid := item.id
+							isRemote := hid != app.LocalHostID && item.kind != app.HostKindLocal
+							tip := fmt.Sprintf("%s (%s)", item.name, formatRepoDirtyCount(item.repoCount, item.dirtyCount))
+							sidebarHostScopeOption(p, item.name, "Scope "+item.name, tip, hk.scope == hid, isRemote, hostStatusColor(p, item.status), hostOSIcon(item.osName, item.kind), item.repoCount, item.dirtyCount, func() {
+								selectScope(hid)
+							})
+						}
+						if !showAll && len(matched) == 0 {
+							ui.Text("No matching hosts").Style(
+								s.Padding(10, 8),
+								s.FontSize(p.FontCaption),
+								s.TextColor(p.TextMuted),
+								s.SingleLine(true),
+							)
 						}
 					})
-			}
-			menu.Separator()
-			menu.Item("+ Add Computer…").Disabled(act.OpenAddComputer == nil).OnClick(func() {
-				if act.OpenAddComputer != nil {
-					act.OpenAddComputer(AddComputerPeer)
-				}
+				})
 			})
-			menu.Item("Remote Settings…").OnClick(func() {
-				if splits != nil {
-					splits.openSettings(SettingsRemote, act)
-				}
+			ui.DynamicOn(palette, func(p theme.Palette) {
+				HairlineH(p).Style(s.Margin(2, 4))
+				ui.Column().Style(s.Width(s.Fill), s.Gap(1)).Children(func() {
+					sidebarHostScopeAction(p, "+ Add Computer…", act.OpenAddComputer == nil, func() {
+						popoverOpen.Set(false)
+						if act.OpenAddComputer != nil {
+							act.OpenAddComputer(AddComputerPeer)
+						}
+					})
+					sidebarHostScopeAction(p, "Remote Settings…", splits == nil, func() {
+						popoverOpen.Set(false)
+						if splits != nil {
+							splits.openSettings(SettingsRemote, act)
+						}
+					})
+				})
 			})
-		}, sidebarMenuStart(p))
+		}, ui.Placement{Side: ui.SideBottom, Align: s.Start, Offset: 4, EdgeMargin: 8})
+	})
+}
 
-	btn.Children(func() {
-		if hostScope == "" {
-			icRemoteGlobe.at(iconSz, iconCol)
+func sidebarHostScopeAction(p theme.Palette, label string, disabled bool, onClick func()) {
+	fg := p.TextSecondary
+	if disabled {
+		fg = p.TextMuted
+	}
+	ui.ButtonBase().
+		Label(label).
+		Disabled(disabled).
+		OnClick(onClick).
+		Style(
+			s.Width(s.Fill),
+			s.Height(26),
+			s.Padding(0, 8),
+			s.Align(s.Center),
+			s.Radius(theme.RadiusMd),
+			s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(p.BgHover)),
+			s.Pressed(s.Background(p.BgPressed)),
+		).
+		Children(func() {
+			ui.Text(label).Style(
+				s.FontSize(p.FontBodySm),
+				s.FontWeight(s.Medium),
+				s.TextColor(fg),
+				s.SingleLine(true),
+			)
+		})
+}
+
+func sidebarHostScopeOption(p theme.Palette, text, label, tip string, selected, isRemote bool, dotCol s.Color, osIcon vectorIcon, repoCount, dirtyCount int, onClick func()) {
+	bg, hoverBg, weight := s.Transparent, p.BgHover, s.Medium
+	iconCol, checkCol := p.TextSecondary, p.Accent
+	if isRemote {
+		iconCol = p.HostRemote
+		checkCol = p.HostRemote
+	}
+	if selected {
+		if isRemote {
+			bg, hoverBg = p.HostRemoteSubtle, p.HostRemoteSubtle
 		} else {
-			hostOSScaledIcon(scopeOS, scopeKind).at(iconSz, iconCol)
+			bg, hoverBg = p.AccentSubtle, p.AccentSubtle
 		}
-		ui.Text(scopeName).Style(
-			s.MinWidth(0), s.Shrink(1), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
-			s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"),
+		weight = s.Semibold
+		if osIcon == nil {
+			iconCol = p.Accent
+		}
+	}
+	btn := ui.ButtonBase().
+		Label(label).
+		Tooltip(tip).
+		AccessSelected(selected).
+		OnClick(onClick).
+		Style(
+			s.Width(s.Fill),
+			s.MinWidth(0),
+			s.Height(max(26, p.RepoRowHeight-2)),
+			s.Padding(0, 8),
+			s.Gap(6),
+			s.Align(s.Center),
+			s.Radius(theme.RadiusMd),
+			s.Background(bg),
+			s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(hoverBg)),
+			s.Pressed(s.Background(p.BgPressed)),
+			controlTransition(),
 		)
-		icDown.at(max(9, p.FontCaption-2), iconCol)
+	btn.Children(func() {
+		if osIcon != nil {
+			osIcon(iconCol)
+		} else {
+			icRemoteGlobe.at(12, iconCol)
+		}
+		if dotCol != (s.Color{}) {
+			ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(dotCol), s.NoShrink(true))
+		}
+		ui.Text(text).Style(
+			s.Grow(1),
+			s.MinWidth(0),
+			s.FontSize(p.FontBodySm),
+			s.FontWeight(weight),
+			s.TextColor(p.TextPrimary),
+			s.SingleLine(true),
+			s.Ellipsis("…"),
+		)
+		if repoCount > 0 || dirtyCount > 0 {
+			ui.Text(formatRepoDirtyCount(repoCount, dirtyCount)).Style(
+				s.Font(theme.FontMono),
+				s.FontSize(min(p.FontCaption, 10.5)),
+				s.FontFeatures("tnum"),
+				s.TextColor(p.TextMuted),
+				s.SingleLine(true),
+				s.NoShrink(true),
+			)
+		}
+		ui.Box().Style(s.Width(12), s.Height(12), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+			if selected {
+				vecCheck(checkCol)
+			}
+		})
 	})
 }
 

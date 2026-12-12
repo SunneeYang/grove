@@ -649,6 +649,8 @@ func (m *app) mouseDialog(x, y, wheel int) tea.Cmd {
 		}
 	case "open-in":
 		return m.mouseChoice(i, len(m.openInItems()), true)
+	case "host-scope":
+		return m.mouseChoice(i, len(m.scopeHostIDs()), true)
 	case "batch-report":
 		return m.mouseChoice(i, len(m.lastBatch), false)
 	case "settings":
