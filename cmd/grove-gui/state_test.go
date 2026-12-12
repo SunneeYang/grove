@@ -208,8 +208,21 @@ exec "$GROVE_TEST_LFS_BIN" "$@"
 	}
 	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
 	h := v6Controller(t, root, repo, 2)
+	// Suppress RepoWatcher 250ms debounce echoes from external gitFixture/writeFixture writes.
+	h.watcher.Suppress(repo, time.Minute)
 	workDone := func(vm views.ViewModel) bool {
 		return !vm.LFSBusy && vm.BusyMessage == "" && !vm.LFSStatusLoading && !vm.LFSFilesLoading
+	}
+	awaitLFSFiles := func(step string, minFilesGen uint64, matches func(views.ViewModel) bool) views.ViewModel {
+		t.Helper()
+		return h.await(t, step, func(vm views.ViewModel) bool {
+			if vm.LFSModalOpen && !vm.LFSFilesLoading && vm.LFSFilesError != "" {
+				if _, curFilesGen := h.lfsGenerations(); curFilesGen >= minFilesGen {
+					t.Fatalf("%s: LFS files load failed: %s", step, h.lfsDiagnostics(vm))
+				}
+			}
+			return matches(vm)
+		})
 	}
 	if vm := h.Snapshot(); !vm.LFSStatus.Installed || vm.LFSStatus.Enabled || vm.LFSFiles != nil {
 		t.Fatalf("fresh repository LFS status = %+v", vm.LFSStatus)
@@ -250,7 +263,8 @@ exec "$GROVE_TEST_LFS_BIN" "$@"
 		t.Fatalf("refresh should request only LFS summaries, got %q", calls)
 	}
 	h.act.OpenLFSModal()
-	h.await(t, "tracked file loaded on open", func(vm views.ViewModel) bool {
+	_, openFilesGen := h.lfsGenerations()
+	awaitLFSFiles("tracked file loaded on open", openFilesGen, func(vm views.ViewModel) bool {
 		return workDone(vm) && vm.LFSModalOpen && len(vm.LFSFiles) == 1 && vm.LFSFiles[0].SizeBytes == int64(len(content)) && !vm.LFSFiles[0].Downloaded
 	})
 	if calls := readCalls(); !strings.Contains(calls, "ls-files --json\n") && !strings.Contains(calls, "ls-files -l -s\n") {
@@ -268,8 +282,9 @@ exec "$GROVE_TEST_LFS_BIN" "$@"
 	if strings.Count(readCalls(), "locks --json\n") != 2 {
 		t.Fatal("expected a lock list request for each explicit load")
 	}
+	_, pullFilesGen := h.lfsGenerations()
 	h.act.LFSPullFile(file)
-	h.await(t, "pull checked out the asset", func(vm views.ViewModel) bool {
+	awaitLFSFiles("pull checked out the asset", pullFilesGen, func(vm views.ViewModel) bool {
 		return workDone(vm) && vm.LFSStatus.PointerCount == 0 && len(vm.LFSFiles) == 1 && vm.LFSFiles[0].Downloaded &&
 			vm.Toast != nil && vm.Toast.Text == "LFS pull complete."
 	})
@@ -365,6 +380,18 @@ func testController(t *testing.T, cfg *config.Config) *stateHarness {
 	return &stateHarness{Controller: c, act: c.Actions(), changed: changed, dirty: dirty}
 }
 
+func (h *stateHarness) lfsGenerations() (statusGen, filesGen uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.lfsStatusRequest.generation, h.lfsFilesRequest.generation
+}
+
+func (h *stateHarness) lfsDiagnostics(vm views.ViewModel) string {
+	statusGen, filesGen := h.lfsGenerations()
+	return fmt.Sprintf("lfs={modalOpen=%t enabled=%t statusLoading=%t filesLoading=%t files=%d filesErr=%q statusGen=%d filesGen=%d}",
+		vm.LFSModalOpen, vm.LFSStatus.Enabled, vm.LFSStatusLoading, vm.LFSFilesLoading, len(vm.LFSFiles), vm.LFSFilesError, statusGen, filesGen)
+}
+
 func (h *stateHarness) await(t *testing.T, step string, matches func(views.ViewModel) bool) views.ViewModel {
 	t.Helper()
 	timeout := time.NewTimer(8 * time.Second)
@@ -377,8 +404,8 @@ func (h *stateHarness) await(t *testing.T, step string, matches func(views.ViewM
 		select {
 		case <-h.changed:
 		case <-timeout.C:
-			t.Fatalf("%s: busy=%q, repos=%d, selected=%q, files=%v, commits=%d, toast=%+v",
-				step, vm.BusyMessage, vm.TotalRepos, vm.SelectedWorktreePath, vm.Changes, len(vm.Commits), vm.Toast)
+			t.Fatalf("%s: busy=%q, repos=%d, selected=%q, files=%v, commits=%d, toast=%+v, %s",
+				step, vm.BusyMessage, vm.TotalRepos, vm.SelectedWorktreePath, vm.Changes, len(vm.Commits), vm.Toast, h.lfsDiagnostics(vm))
 		}
 	}
 }

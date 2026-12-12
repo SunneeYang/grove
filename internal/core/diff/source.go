@@ -468,30 +468,35 @@ func (s *Service) loadStructured(ctx context.Context, repo string, result *model
 	var onSize func(oldSize, nextSize int64)
 	var skipBlobFetch func(oid string, size int64) bool
 	if result.Kind == model.DiffKindTable {
-		prefetchedTables = make(map[string][]tableSheet, 2)
-		needTextSources := ext != ".xlsx" && (opts.Highlight || (opts.IgnoreWhitespace && !opts.Staged))
-		var maxSize int64
-		if needTextSources {
-			prefetchedData = make(map[string][]byte, 2)
-			onSize = func(oldSize, nextSize int64) { maxSize = max(oldSize, nextSize) }
-		}
-		skipBlobFetch = func(oid string, size int64) bool {
-			sheets, ok := s.tableCache.get(tableCacheKey{repo: repo, oid: oid, ext: ext})
-			if !ok {
-				return false
-			}
+		// Cross-extension renames parse old and new sides under different extensions,
+		// so skipBlobFetch cannot look up both OIDs under the target ext alone.
+		crossExtRename := pair.old.path != "" && strings.ToLower(filepath.Ext(pair.old.path)) != ext
+		if !crossExtRename {
+			prefetchedTables = make(map[string][]tableSheet, 2)
+			needTextSources := ext != ".xlsx" && (opts.Highlight || (opts.IgnoreWhitespace && !opts.Staged))
+			var maxSize int64
 			if needTextSources {
-				if !opts.Highlight {
-					return false
-				}
-				data, ok := s.lookupCachedDocData(*result, pair, oid, maxSize)
+				prefetchedData = make(map[string][]byte, 2)
+				onSize = func(oldSize, nextSize int64) { maxSize = max(oldSize, nextSize) }
+			}
+			skipBlobFetch = func(oid string, size int64) bool {
+				sheets, ok := s.tableCache.get(tableCacheKey{repo: repo, oid: oid, ext: ext})
 				if !ok {
 					return false
 				}
-				prefetchedData[oid] = data
+				if needTextSources {
+					if !opts.Highlight {
+						return false
+					}
+					data, ok := s.lookupCachedDocData(*result, pair, oid, maxSize)
+					if !ok {
+						return false
+					}
+					prefetchedData[oid] = data
+				}
+				prefetchedTables[oid] = sheets
+				return true
 			}
-			prefetchedTables[oid] = sheets
-			return true
 		}
 	}
 	loaded := s.readSourcePair(ctx, repo, pair, maxStructuredBytes, onSize, skipBlobFetch)
