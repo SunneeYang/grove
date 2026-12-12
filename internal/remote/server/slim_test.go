@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"image"
@@ -223,15 +224,19 @@ func TestSlimWireServerNegotiationAndStripping(t *testing.T) {
 
 	checkStrippedTokens := func(name string, method string, params any) {
 		t.Helper()
-		var out model.FileDiff
-		if err := slimConn.Call(t.Context(), method, params, &out); err != nil {
+		var env server.SlimFileDiff
+		if err := slimConn.Call(t.Context(), method, params, &env); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
+		out := env.Diff
 		if len(out.OldLines) == 0 || len(out.NewLines) == 0 {
 			t.Fatalf("%s: expected OldLines/NewLines present, got %d/%d", name, len(out.OldLines), len(out.NewLines))
 		}
 		if len(out.OldTokens) != 0 || len(out.NewTokens) != 0 {
 			t.Fatalf("%s: expected OldTokens/NewTokens stripped on slim wire, got %d/%d", name, len(out.OldTokens), len(out.NewTokens))
+		}
+		if env.OldTokenRows == 0 || env.NewTokenRows == 0 {
+			t.Fatalf("%s: expected OldTokenRows/NewTokenRows > 0, got %d/%d", name, env.OldTokenRows, env.NewTokenRows)
 		}
 	}
 
@@ -244,17 +249,21 @@ func TestSlimWireServerNegotiationAndStripping(t *testing.T) {
 
 	// Image preview dedup on raw wire.
 	var imgPreview model.FileDiff
-	var imgFinal model.FileDiff
+	var imgFinalEnv server.SlimFileDiff
 	if err := slimConn.CallStream(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
 		RepoPath: repo,
 		FilePath: "pic.png",
 		Opts:     server.WireDiffOptions{StreamPreview: true},
-	}, &imgFinal, func(kind string, payload json.RawMessage) {
+	}, &imgFinalEnv, func(kind string, payload json.RawMessage) {
 		if kind == server.StreamDiffPreview {
 			_ = json.Unmarshal(payload, &imgPreview)
 		}
 	}); err != nil {
 		t.Fatalf("slim image diff: %v", err)
+	}
+	imgFinal := imgFinalEnv.Diff
+	if !imgFinalEnv.OmitImageOld || !imgFinalEnv.OmitImageNew {
+		t.Fatalf("expected OmitImageOld && OmitImageNew, got %+v", imgFinalEnv)
 	}
 	if imgPreview.Image == nil || imgPreview.Image.Old == nil || len(imgPreview.Image.Old.Data) == 0 || imgPreview.Image.New == nil || len(imgPreview.Image.New.Data) == 0 {
 		t.Fatalf("expected image preview to carry Old/New data, got %+v", imgPreview.Image)
@@ -271,17 +280,21 @@ func TestSlimWireServerNegotiationAndStripping(t *testing.T) {
 
 	// CSV table preview dedup on raw wire.
 	var csvPreview model.FileDiff
-	var csvFinal model.FileDiff
+	var csvFinalEnv server.SlimFileDiff
 	if err := slimConn.CallStream(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
 		RepoPath: repo,
 		FilePath: "data.csv",
 		Opts:     server.WireDiffOptions{StreamPreview: true, Highlight: true},
-	}, &csvFinal, func(kind string, payload json.RawMessage) {
+	}, &csvFinalEnv, func(kind string, payload json.RawMessage) {
 		if kind == server.StreamDiffPreview {
 			_ = json.Unmarshal(payload, &csvPreview)
 		}
 	}); err != nil {
 		t.Fatalf("slim csv diff: %v", err)
+	}
+	csvFinal := csvFinalEnv.Diff
+	if !csvFinalEnv.OmitTable {
+		t.Fatalf("expected OmitTable=true for identical preview/final table, got %+v", csvFinalEnv)
 	}
 	if csvPreview.Table == nil || len(csvPreview.Table.Sheets) != 1 {
 		t.Fatalf("expected csv preview to carry Table, got %+v", csvPreview.Table)
@@ -369,5 +382,193 @@ func TestSlimWireServerNegotiationAndStripping(t *testing.T) {
 		if hdr&frameFlagCompressed != 0 {
 			t.Fatalf("legacy server frame %d was compressed (hdr=0x%08x)", i, hdr)
 		}
+	}
+}
+
+func TestHelloRenegotiationDisablesDeflateAndSlimWire(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	repo := filepath.Join(root, "reneg-repo")
+	seedGitRepo(t, repo)
+
+	goV1 := "package demo\n\n" + strings.Repeat("var value = 1\n", 120)
+	goV2 := "package demo\n\n" + strings.Repeat("var value = 2\n", 120)
+	writeTestFile(t, repo, "sample.go", goV1)
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	svc := app.NewServices(cfg, eventbus.New())
+	defer svc.Close()
+
+	if err := svc.Diff.StageFiles(t.Context(), repo, []string{"sample.go"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Diff.Commit(t.Context(), repo, diff.CommitOptions{Message: "seed"}); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, repo, "sample.go", goV2)
+
+	h, err := server.NewHandler(server.Config{AppConfig: cfg, Services: svc, LockedRoots: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	cClient, cServer := net.Pipe()
+	spy := &spyConn{Conn: cServer}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = h.ServeConn(t.Context(), spy)
+	}()
+	conn := rpc.NewConn(cClient)
+	t.Cleanup(func() {
+		_ = conn.Close()
+		<-done
+	})
+
+	// First Hello enables deflate + slim_wire.
+	var hello1 rpc.HelloResponse
+	if err := conn.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
+		ProtocolVersion: rpc.ProtocolVersion,
+		Capabilities:    []string{rpc.CapabilityDeflate, rpc.CapabilitySlimWire},
+	}, &hello1); err != nil {
+		t.Fatalf("Hello1: %v", err)
+	}
+	if !slices.Contains(hello1.Capabilities, rpc.CapabilityDeflate) || !slices.Contains(hello1.Capabilities, rpc.CapabilitySlimWire) {
+		t.Fatalf("Hello1 capabilities = %v, want deflate + slim_wire", hello1.Capabilities)
+	}
+	conn.SetDeflate(true)
+
+	// Confirm deflate + slim_wire are active.
+	var slimEnv server.SlimFileDiff
+	if err := conn.Call(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
+		RepoPath: repo,
+		FilePath: "sample.go",
+		Opts:     server.FromDiffOptions(diff.DiffOptions{Highlight: true}),
+	}, &slimEnv); err != nil {
+		t.Fatalf("slim GetFileDiff: %v", err)
+	}
+	if slimEnv.OldTokenRows == 0 || len(slimEnv.Diff.OldTokens) != 0 {
+		t.Fatalf("expected slim response before renegotiation, got rows=%d tokens=%d", slimEnv.OldTokenRows, len(slimEnv.Diff.OldTokens))
+	}
+
+	// Second Hello with empty Capabilities must turn off both deflate and slim_wire.
+	headersBefore := len(spy.serverHeaders())
+	var hello2 rpc.HelloResponse
+	if err := conn.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
+		ProtocolVersion: rpc.ProtocolVersion,
+	}, &hello2); err != nil {
+		t.Fatalf("Hello2: %v", err)
+	}
+	conn.SetDeflate(false)
+	if slices.Contains(hello2.Capabilities, rpc.CapabilityDeflate) || slices.Contains(hello2.Capabilities, rpc.CapabilitySlimWire) {
+		t.Fatalf("Hello2 should not advertise deflate/slim_wire, got %v", hello2.Capabilities)
+	}
+
+	// Subsequent GetFileDiff returns plain model.FileDiff with server-populated tokens and uncompressed frames.
+	var plainDiff model.FileDiff
+	if err := conn.Call(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
+		RepoPath: repo,
+		FilePath: "sample.go",
+		Opts:     server.FromDiffOptions(diff.DiffOptions{Highlight: true}),
+	}, &plainDiff); err != nil {
+		t.Fatalf("plain GetFileDiff after renegotiation: %v", err)
+	}
+	if len(plainDiff.OldTokens) == 0 || len(plainDiff.NewTokens) == 0 {
+		t.Fatalf("expected server-populated tokens after disabling slim_wire, got %d/%d", len(plainDiff.OldTokens), len(plainDiff.NewTokens))
+	}
+	for i, hdr := range spy.serverHeaders()[headersBefore:] {
+		if hdr&frameFlagCompressed != 0 {
+			t.Fatalf("server frame %d after renegotiation was compressed (hdr=0x%08x)", i, hdr)
+		}
+	}
+}
+
+type tableSwapDiffService struct {
+	app.DiffService
+	previewTable *model.TableDiff
+	finalTable   *model.TableDiff
+}
+
+func (s *tableSwapDiffService) GetFileDiff(_ context.Context, _, filePath string, opts diff.DiffOptions) (model.FileDiff, error) {
+	if opts.PublishPreview != nil {
+		opts.PublishPreview(model.FileDiff{
+			Kind:  model.DiffKindTable,
+			Path:  filePath,
+			Table: s.previewTable,
+		})
+	}
+	return model.FileDiff{
+		Kind:  model.DiffKindTable,
+		Path:  filePath,
+		Table: s.finalTable,
+	}, nil
+}
+
+func TestSlimPreviewDifferentFinalTableNotDropped(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	repo := filepath.Join(root, "table-repo")
+	seedGitRepo(t, repo)
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	svc := app.NewServices(cfg, eventbus.New())
+	defer svc.Close()
+
+	previewTbl := &model.TableDiff{Sheets: []model.TableSheetDiff{{Name: "partial", Modified: 1}}}
+	finalTbl := &model.TableDiff{Sheets: []model.TableSheetDiff{{Name: "complete", Modified: 5}}}
+	svc.Diff = &tableSwapDiffService{
+		DiffService:  svc.Diff,
+		previewTable: previewTbl,
+		finalTable:   finalTbl,
+	}
+
+	h, err := server.NewHandler(server.Config{AppConfig: cfg, Services: svc, LockedRoots: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	cClient, cServer := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = h.ServeConn(t.Context(), cServer)
+	}()
+	conn := rpc.NewConn(cClient)
+	t.Cleanup(func() {
+		_ = conn.Close()
+		<-done
+	})
+
+	var hello rpc.HelloResponse
+	if err := conn.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
+		ProtocolVersion: rpc.ProtocolVersion,
+		Capabilities:    []string{rpc.CapabilitySlimWire},
+	}, &hello); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+
+	var gotPreview model.FileDiff
+	var gotFinal server.SlimFileDiff
+	if err := conn.CallStream(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
+		RepoPath: repo,
+		FilePath: "sheet.csv",
+		Opts:     server.WireDiffOptions{StreamPreview: true},
+	}, &gotFinal, func(kind string, payload json.RawMessage) {
+		if kind == server.StreamDiffPreview {
+			_ = json.Unmarshal(payload, &gotPreview)
+		}
+	}); err != nil {
+		t.Fatalf("GetFileDiff: %v", err)
+	}
+	if gotPreview.Table == nil || gotPreview.Table.Sheets[0].Name != "partial" {
+		t.Fatalf("expected partial preview table, got %+v", gotPreview.Table)
+	}
+	if gotFinal.OmitTable {
+		t.Fatal("expected OmitTable=false when final table differs from preview pointer")
+	}
+	if gotFinal.Diff.Table == nil || len(gotFinal.Diff.Table.Sheets) != 1 || gotFinal.Diff.Table.Sheets[0].Name != "complete" {
+		t.Fatalf("expected complete final table preserved, got %+v", gotFinal.Diff.Table)
 	}
 }

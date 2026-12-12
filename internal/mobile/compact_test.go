@@ -314,14 +314,14 @@ func TestCompactRenamedFilePassesKnownStatusAndOldPath(t *testing.T) {
 	s := f.reload(t)
 	a := f.Actions()
 
-	// Working-copy staged rename passes KnownStatus/KnownOldPath from s.Changes.
+	// Working-copy staged rename must NOT pass cached KnownStatus/KnownOldPath from s.Changes.
 	a.ShowFile(s.Target, File{Path: "new_name.txt", Staged: true}, Options{})
 	s = idle(t, f.Controller, false)
 	if s.Diff == nil || s.Diff.Path != "new_name.txt" || len(s.Diff.Hunks) == 0 {
 		t.Fatalf("expected rename diff with hunks, got %+v", s.Diff)
 	}
-	if got := f.diffSpy.opts(); got.KnownStatus != "R" || got.KnownOldPath != "old_name.txt" {
-		t.Fatalf("working-copy KnownStatus=%q KnownOldPath=%q, want R / old_name.txt", got.KnownStatus, got.KnownOldPath)
+	if got := f.diffSpy.opts(); got.KnownStatus != "" || got.KnownOldPath != "" {
+		t.Fatalf("working-copy KnownStatus=%q KnownOldPath=%q, want empty (fresh git status)", got.KnownStatus, got.KnownOldPath)
 	}
 
 	// Commit rename and verify history diff passes KnownStatus/KnownOldPath from s.CommitFiles.
@@ -339,5 +339,44 @@ func TestCompactRenamedFilePassesKnownStatusAndOldPath(t *testing.T) {
 	}
 	if got := f.histSpy.opts(); got.KnownStatus != "R" || got.KnownOldPath != "old_name.txt" {
 		t.Fatalf("history KnownStatus=%q KnownOldPath=%q, want R / old_name.txt", got.KnownStatus, got.KnownOldPath)
+	}
+}
+
+func TestWorkingTreeDiffIgnoresStaleCachedUntrackedStatus(t *testing.T) {
+	f := newCompactFixture(t)
+
+	// Start with an untracked file in initial review (cached status "?").
+	f.put("evolving.txt", []byte("line1\nline2\n"))
+	s := f.reload(t)
+
+	// Externally stage it and modify on disk without refreshing Mobile.
+	f.git("add", "evolving.txt")
+	f.put("evolving.txt", []byte("line1\nline2-modified\n"))
+
+	a := f.Actions()
+	a.ShowFile(s.Target, File{Path: "evolving.txt"}, Options{})
+	s = idle(t, f.Controller, false)
+	if got := f.diffSpy.opts(); got.KnownStatus != "" || got.KnownOldPath != "" {
+		t.Fatalf("working-tree ShowFile passed cached KnownStatus=%q KnownOldPath=%q, want empty", got.KnownStatus, got.KnownOldPath)
+	}
+	if s.Diff == nil {
+		t.Fatal("expected working-tree diff, got nil")
+	}
+	if s.Diff.Status != "M" {
+		t.Fatalf("diff Status = %q, want %q (working-tree modification against index, not untracked)", s.Diff.Status, "M")
+	}
+	var sawDel, sawAdd bool
+	for _, h := range s.Diff.Hunks {
+		for _, ln := range h.Lines {
+			if ln.Kind == model.DiffDeletion && ln.Text == "line2" {
+				sawDel = true
+			}
+			if ln.Kind == model.DiffAddition && ln.Text == "line2-modified" {
+				sawAdd = true
+			}
+		}
+	}
+	if !sawDel || !sawAdd {
+		t.Fatalf("expected index-vs-worktree modification hunk (-line2/+line2-modified), got %+v", s.Diff.Hunks)
 	}
 }

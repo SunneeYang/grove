@@ -1992,13 +1992,15 @@ func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, e
 	}
 
 	caps := []string{"watcher", "lfs", "askpass", "health", rpc.CapabilityBatchOps}
-	if slices.Contains(p.Capabilities, rpc.CapabilityDeflate) {
+	useDeflate := slices.Contains(p.Capabilities, rpc.CapabilityDeflate)
+	useSlimWire := slices.Contains(p.Capabilities, rpc.CapabilitySlimWire)
+	s.conn.SetDeflate(useDeflate)
+	s.slimWire.Store(useSlimWire)
+	if useDeflate {
 		caps = append(caps, rpc.CapabilityDeflate)
-		s.conn.SetDeflate(true)
 	}
-	if slices.Contains(p.Capabilities, rpc.CapabilitySlimWire) {
+	if useSlimWire {
 		caps = append(caps, rpc.CapabilitySlimWire)
-		s.slimWire.Store(true)
 	}
 
 	_, g, _ := s.current()
@@ -2015,7 +2017,7 @@ func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, e
 	}, nil
 }
 
-func (s *activeSession) prepareDiffStream(req *rpc.Request, opts WireDiffOptions) (func(model.FileDiff), func(model.FileDiff) model.FileDiff) {
+func (s *activeSession) prepareDiffStream(req *rpc.Request, opts WireDiffOptions) (func(model.FileDiff), func(model.FileDiff) any) {
 	if !s.slimWire.Load() {
 		var publish func(model.FileDiff)
 		if opts.StreamPreview {
@@ -2023,14 +2025,14 @@ func (s *activeSession) prepareDiffStream(req *rpc.Request, opts WireDiffOptions
 				_ = req.EmitStream(StreamDiffPreview, preview)
 			}
 		}
-		return publish, func(res model.FileDiff) model.FileDiff { return res }
+		return publish, func(res model.FileDiff) any { return res }
 	}
 
 	var (
 		mu           sync.Mutex
 		sentImageOld bool
 		sentImageNew bool
-		sentTable    bool
+		sentTablePtr *model.TableDiff
 	)
 	var publish func(model.FileDiff)
 	if opts.StreamPreview {
@@ -2050,35 +2052,48 @@ func (s *activeSession) prepareDiffStream(req *rpc.Request, opts WireDiffOptions
 				}
 			}
 			if preview.Table != nil {
-				sentTable = true
+				sentTablePtr = preview.Table
 			}
 			mu.Unlock()
 		}
 	}
-	finalize := func(res model.FileDiff) model.FileDiff {
+	finalize := func(res model.FileDiff) any {
+		oldTokenRows := len(res.OldTokens)
+		newTokenRows := len(res.NewTokens)
 		res.OldTokens = nil
 		res.NewTokens = nil
 		mu.Lock()
-		imgOld, imgNew, tbl := sentImageOld, sentImageNew, sentTable
+		imgOld, imgNew, tblPtr := sentImageOld, sentImageNew, sentTablePtr
 		mu.Unlock()
+		var omitImgOld, omitImgNew, omitTable bool
 		if (imgOld || imgNew) && res.Image != nil {
 			imgCopy := *res.Image
 			if imgOld && imgCopy.Old != nil {
 				oldCopy := *imgCopy.Old
 				oldCopy.Data = nil
 				imgCopy.Old = &oldCopy
+				omitImgOld = true
 			}
 			if imgNew && imgCopy.New != nil {
 				newCopy := *imgCopy.New
 				newCopy.Data = nil
 				imgCopy.New = &newCopy
+				omitImgNew = true
 			}
 			res.Image = &imgCopy
 		}
-		if tbl && res.Table != nil {
+		if tblPtr != nil && res.Table == tblPtr {
 			res.Table = nil
+			omitTable = true
 		}
-		return res
+		return SlimFileDiff{
+			Diff:         res,
+			OmitImageOld: omitImgOld,
+			OmitImageNew: omitImgNew,
+			OmitTable:    omitTable,
+			OldTokenRows: oldTokenRows,
+			NewTokenRows: newTokenRows,
+		}
 	}
 	return publish, finalize
 }

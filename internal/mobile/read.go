@@ -269,19 +269,6 @@ func (c *Controller) loadFile(f File, o Options) {
 				break
 			}
 		}
-	} else {
-		for _, ch := range s.Changes {
-			if ch.Path == f.Path {
-				fc := ch.Unstaged
-				if f.Staged {
-					fc = ch.Staged
-				}
-				if fc != nil {
-					knownStatus, knownOldPath = fc.Status, fc.OldPath
-				}
-				break
-			}
-		}
 	}
 	maxImageDim := 0
 	if !o.Force {
