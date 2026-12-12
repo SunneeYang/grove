@@ -321,7 +321,15 @@ func TestGroveMenuCmdSSavesSettingsWhenOpen(t *testing.T) {
 	}, 1100, 760)
 	tester.Frame()
 
-	// Edit a field on Tools & Diff so the draft is dirty.
+	// Expand Large-file safeguards and edit a field on Workflow & Diff so the draft is dirty.
+	panel, ok := tester.AccessByRole(ui.RoleDialog, "Settings")
+	if !ok {
+		t.Fatal("Settings dialog not rendered")
+	}
+	if err := tester.Click("Large-file safeguards"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Scroll(ui.Point{X: panel.Bounds.X + panel.Bounds.W - 30, Y: panel.Bounds.Y + panel.Bounds.H/2}, 0, 300)
 	if err := tester.Click("Large Diff Line Limit"); err != nil {
 		t.Fatal(err)
 	}

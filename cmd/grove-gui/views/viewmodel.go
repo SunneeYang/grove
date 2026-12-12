@@ -35,13 +35,19 @@ const (
 type SettingsTab uint8
 
 const (
-	SettingsAppearance SettingsTab = iota
-	SettingsWorkspace
-	SettingsToolsDiff
-	SettingsHealth
-	SettingsShortcuts
+	SettingsHosts SettingsTab = iota
 	SettingsGitAuth
-	SettingsRemote
+	SettingsWorkflowDiff
+	SettingsHealth
+	SettingsAppearance
+	SettingsShortcuts
+
+	SettingsTabCount = SettingsShortcuts + 1
+
+	// Source-compatible aliases for parallel branches and legacy callers.
+	SettingsWorkspace = SettingsHosts
+	SettingsRemote    = SettingsHosts
+	SettingsToolsDiff = SettingsWorkflowDiff
 )
 
 type CommitInspectorTab uint8
@@ -242,6 +248,7 @@ type ViewModel struct {
 	AppearanceMode           string
 	Config                   *config.Config
 	ConfigPath               string
+	AppVersion               string
 	SettingsOpen             bool
 	OnboardingOpen           bool
 	SettingsTab              SettingsTab

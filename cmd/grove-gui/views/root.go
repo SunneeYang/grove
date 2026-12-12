@@ -53,7 +53,7 @@ func NewSplitStateFor(cfg config.UIConfig) *SplitState {
 		Col2Visible:      ui.NewSignal(cfg.ShowRepoNav),
 		focusTarget:      ui.NewSignal(searchFocus{}),
 		settingsOpen:     ui.NewSignal(false),
-		settingsTab:      ui.NewSignal(SettingsAppearance),
+		settingsTab:      ui.NewSignal(SettingsHosts),
 		commandPalette:   newCommandPaletteState(),
 		refQuery:         ui.NewSignal(""),
 		refSections:      ui.NewSignalFunc(map[string]bool{}, maps.Equal),
@@ -261,7 +261,11 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 				}
 			})
 			ui.DynamicOn(func() uint64 {
-				if m := read().AddComputer; m != nil && m.Open {
+				vm := read()
+				if vm.SettingsOpen {
+					return 0
+				}
+				if m := vm.AddComputer; m != nil && m.Open {
 					return m.ID
 				}
 				return 0

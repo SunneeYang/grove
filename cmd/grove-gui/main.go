@@ -246,7 +246,7 @@ func runApp(cfgPath string) error {
 
 		openSettings := func() {
 			showWindow()
-			actions.OpenSettings(views.SettingsAppearance)
+			actions.OpenSettings(views.SettingsHosts)
 		}
 		tray, trayErr := mygo.NewTray(mygo.TrayOptions{
 			ID: "grove", Icon: trayIcon(), IconIsTemplate: true,

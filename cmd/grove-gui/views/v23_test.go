@@ -314,7 +314,7 @@ func checkV23Polish(t *testing.T, size [2]float32, vm ViewModel) {
 	if left.R <= 100 || right.R != want.R || right.G != want.G || right.B != want.B {
 		t.Fatalf("split mini-window titlebar pixels = light %v dark %v, dark expected %v", left, right, want)
 	}
-	v6Click(t, tester, "Workspace")
+	v6Click(t, tester, "Hosts & Roots")
 	checkPicker := func(tester *ui.Tester) {
 		t.Helper()
 		r, found := tester.Find("Choose Folder…")

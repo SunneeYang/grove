@@ -271,8 +271,10 @@ func TestLiveShortcutCustomizationAndTooltips(t *testing.T) {
 	// Settings keycap reflects live rebound shortcut and disappears when unbound.
 	tester.Key(ui.Cmd, ui.KeyComma)
 	tester.Frame()
+	v6Click(t, tester, "Workflow & Diff")
+	tester.Frame()
 	if !tester.HasExactText("⌥⌘D") {
-		t.Fatal("Appearance Settings keycap did not update to ⌥⌘D")
+		t.Fatal("Workflow & Diff Settings keycap did not update to ⌥⌘D")
 	}
 	setShortcuts(map[string]string{
 		CmdFetch:            "",
@@ -280,7 +282,7 @@ func TestLiveShortcutCustomizationAndTooltips(t *testing.T) {
 	})
 	tester.Frame()
 	if tester.HasExactText("⌥⌘D") || tester.HasExactText("⌘D") {
-		t.Fatal("unbound Toggle Side-by-Side Diff still rendered a keycap in Appearance Settings")
+		t.Fatal("unbound Toggle Side-by-Side Diff still rendered a keycap in Workflow & Diff Settings")
 	}
 	tester.Key(0, ui.KeyEscape)
 	tester.Frame()

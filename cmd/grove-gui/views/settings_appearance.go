@@ -3,7 +3,6 @@ package views
 import (
 	"fmt"
 	"math"
-	"slices"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -14,10 +13,9 @@ import (
 )
 
 var settingsAppearanceSearch = [][]string{
-	{"THEME", "system auto light porcelain dark graphite color macOS"},
-	{"TYPOGRAPHY", "UI Font Size", "Code & Diff Font Size", "Reset Typography"},
-	{"LIVE PREVIEW", "diff preview"},
-	{"WORKFLOW DEFAULTS", "Commit Sort Order", "Diff View Mode", "Default Pull Mode"},
+	{"Theme", "system auto light porcelain dark graphite color macOS"},
+	{"Typography", "UI Font Size", "Code & Diff Font Size", "Reset Typography"},
+	{"Live preview", "diff preview"},
 }
 
 func settingMatches(query string, terms ...string) bool {
@@ -42,6 +40,16 @@ func settingsSearchCount(read func() *ViewModel, tab SettingsTab, query string) 
 		}
 	}
 	switch tab {
+	case SettingsHosts:
+		count += settingsRemoteSearchCount(query)
+		for _, group := range settingsFieldGroups[SettingsHosts] {
+			for _, field := range group.fields {
+				add(settingsFieldMatches(query, SettingsHosts, group.title, field))
+			}
+		}
+		return count
+	case SettingsGitAuth:
+		return settingsGitAuthSearchCount(query)
 	case SettingsAppearance:
 		for i, group := range settingsAppearanceSearch {
 			for _, field := range group[1:] {
@@ -50,10 +58,6 @@ func settingsSearchCount(read func() *ViewModel, tab SettingsTab, query string) 
 		}
 	case SettingsShortcuts:
 		return settingsShortcutsSearchCount(read, query)
-	case SettingsGitAuth:
-		return settingsGitAuthSearchCount(query)
-	case SettingsRemote:
-		return settingsRemoteSearchCount(query)
 	default:
 		for _, group := range settingsFieldGroups[tab] {
 			for _, field := range group.fields {
@@ -61,14 +65,15 @@ func settingsSearchCount(read func() *ViewModel, tab SettingsTab, query string) 
 			}
 		}
 		switch tab {
-		case SettingsWorkspace:
-			add(settingsRootsMatch(query))
-		case SettingsToolsDiff:
-			add(settingsDiffMatches(query, "Diff Layout show side-by-side unified"))
+		case SettingsWorkflowDiff:
+			add(settingsWorkflowMatches(query, "Default Pull Mode rebase ff only merge strategy"))
+			add(settingsWorkflowMatches(query, "Commit Sort Order date topology graph"))
+			add(settingsDiffMatches(query, "Diff Layout Diff View Mode show side-by-side unified"))
 			add(settingsDiffMatches(query, "Ignore Whitespace suppress whitespace-only changes"))
+			add(settingsDiffMatches(query, "Hide Formatting collapse formatting-only changes"))
+			add(settingsDiffMatches(query, "Ignore Comments hide comment-only changes"))
 		case SettingsHealth:
 			add(settingsRefsMatch(query))
-			add(settingsInspectionMatch(query))
 		}
 	}
 	return count
@@ -76,7 +81,7 @@ func settingsSearchCount(read func() *ViewModel, tab SettingsTab, query string) 
 
 func settingsAppearance(read func() *ViewModel, palette settingsPalette, act Actions, query string, contentWidth func() float32) {
 	if appearanceMatches(query, 0, settingsAppearanceSearch[0][1]) {
-		settingsSection(palette, "THEME", "", func() {
+		settingsSection(palette, "Theme", "", func() {
 			ui.Row().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
 				for i, card := range [][4]string{
 					{"system", "System", "Match macOS", "System Auto"},
@@ -116,56 +121,10 @@ func settingsAppearance(read func() *ViewModel, palette settingsPalette, act Act
 			})
 		})
 	}
-	settingsGroup(palette, "TYPOGRAPHY", "", typography...)
+	settingsGroup(palette, "Typography", "", typography...)
 	if appearanceMatches(query, 2, settingsAppearanceSearch[2][1]) {
-		settingsSection(palette, "LIVE PREVIEW", "", func() { settingsPreview(palette) })
+		settingsSection(palette, "Live preview", "", func() { settingsPreview(palette) })
 	}
-
-	var workflow []func()
-	if appearanceMatches(query, 3, settingsAppearanceSearch[3][1]) {
-		workflow = append(workflow, func() {
-			settingsRow(palette, "Commit Sort Order", func() string {
-				return "Order commits by date (--date-order) or branch topology (--topo-order)."
-			}, func() {
-				orders := [...]model.CommitSortOrder{model.SortByDate, model.SortByTopo}
-				segmentedControl(palette, []string{"By Date", "Topology"}, func() int {
-					if read().HistorySortOrder == model.SortByTopo {
-						return 1
-					}
-					return 0
-				}, false, func(i int) {
-					if act.SetHistorySortOrder != nil {
-						act.SetHistorySortOrder(orders[i])
-					}
-				})
-			})
-		})
-	}
-	if appearanceMatches(query, 3, settingsAppearanceSearch[3][2]) {
-		workflow = append(workflow, func() {
-			settingsDiffLayout(read, palette, act, "Diff View Mode")
-		})
-	}
-	if appearanceMatches(query, 3, settingsAppearanceSearch[3][3]) {
-		workflow = append(workflow, func() {
-			settingsRow(palette, "Default Pull Mode", func() string {
-				if d := ResolveShortcutsFor(read()).Display(CmdPull); d != "" {
-					return "Strategy for single-repo Pull and " + d + " (batch Pull All stays FF-only)."
-				}
-				return "Strategy for single-repo Pull (batch Pull All stays FF-only)."
-			}, func() {
-				modes := [...]model.PullStrategy{model.PullRebase, model.PullFFOnly, model.PullMerge}
-				segmentedControl(palette, []string{"Rebase", "FF Only", "Merge"}, func() int {
-					return slices.Index(modes[:], read().defaultPullStrategy())
-				}, false, func(i int) {
-					if act.SetPullStrategy != nil {
-						act.SetPullStrategy(modes[i])
-					}
-				})
-			})
-		})
-	}
-	settingsGroup(palette, "WORKFLOW DEFAULTS", "", workflow...)
 }
 
 func settingsThemeCard(palette settingsPalette, read func() *ViewModel, act Actions, index int, card [4]string) {
@@ -181,11 +140,7 @@ func settingsThemeCard(palette settingsPalette, read func() *ViewModel, act Acti
 			if selected() {
 				return s.Of(s.BorderWidth(2), s.BorderColor(p.Accent), s.Shadow(cardShadowFor(p)))
 			}
-			border := s.RGBA(15, 23, 42, 0.09)
-			if p.Dark {
-				border = s.RGBA(255, 255, 255, 0.08)
-			}
-			return s.Of(s.BorderWidth(1), s.BorderColor(border), s.Shadow(controlShadowFor(p)), s.Hover(s.BorderColor(p.BorderStrong)))
+			return s.Of(s.BorderWidth(1), s.BorderColor(p.BorderHairline), s.Shadow(controlShadowFor(p)), s.Hover(s.BorderColor(p.BorderStrong)))
 		})).Children(func() {
 		ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Draw(func(painter *ui.Painter, r ui.Rect) {
 			if index == 0 {
@@ -204,9 +159,9 @@ func settingsThemeCard(palette settingsPalette, read func() *ViewModel, act Acti
 			s.Background(func() s.Color {
 				p := palette()
 				if selected() {
-					return p.AccentSubtle.Over(settingsCardBg(p))
+					return p.AccentSubtle.Over(p.BgCard)
 				}
-				return settingsCardBg(p)
+				return p.BgCard
 			})).Children(func() {
 			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(5)).Children(func() {
 				ui.Text(card[1]).Style(s.SingleLine(true), s.NoShrink(true), s.FontWeight(s.Semibold),
@@ -281,15 +236,11 @@ func settingsStepper(palette settingsPalette, label, caption string, size func()
 					w := max(1, r.W-12)
 					x := r.X + 6 + w*float32(size()-10)/float32(limit-10)
 					y := r.Y + r.H/2
-					trackBg := p.BgInput
-					if !p.Dark {
-						trackBg = s.Hex("#E4E7EC")
-					}
-					painter.Fill(ui.Rect{X: r.X + 6, Y: y - 2, W: w, H: 4}, trackBg, 2)
+					painter.Fill(ui.Rect{X: r.X + 6, Y: y - 2, W: w, H: 4}, p.BgControl, 2)
 					painter.Fill(ui.Rect{X: r.X + 6, Y: y - 2, W: x - r.X - 6, H: 4}, p.Accent, 2)
 					thumb := ui.Rect{X: x - 6, Y: y - 6, W: 12, H: 12}
 					painter.Fill(ui.Rect{X: thumb.X, Y: thumb.Y + 1, W: thumb.W, H: thumb.H}, s.RGBA(0, 0, 0, 0.18), 6)
-					painter.Fill(thumb, s.Hex("#FFFFFF"), 6)
+					painter.Fill(thumb, p.TextInverse, 6)
 					painter.Border(thumb, p.Accent, 1.75, 6)
 				})
 			dragging := false
@@ -351,14 +302,10 @@ func settingsPreview(palette settingsPalette) {
 	}
 	ui.Column().Style(s.Width(s.Fill), s.BorderWidth(1), s.Radius(theme.RadiusLg), s.Overflow(s.Clip),
 		palette.style(func(p theme.Palette) s.Attr {
-			border := s.RGBA(15, 23, 42, 0.08)
-			if p.Dark {
-				border = s.RGBA(255, 255, 255, 0.08)
-			}
-			return s.Of(s.BorderColor(border), s.Background(p.BgCanvas), s.Shadow(controlShadowFor(p)))
+			return s.Of(s.BorderColor(p.BorderHairline), s.Background(p.BgCanvas), s.Shadow(controlShadowFor(p)))
 		})).
 		Children(func() {
-			ui.Row().Style(s.Padding(9, 14), s.Gap(8), s.Align(s.Center), s.Background(func() s.Color { return settingsCardBg(palette()) })).Children(func() {
+			ui.Row().Style(s.Padding(9, 14), s.Gap(8), s.Align(s.Center), s.Background(func() s.Color { return palette().BgCard })).Children(func() {
 				ui.Dynamic(func() { StatusDot(palette(), model.HealthOK) })
 				ui.Text("grove").Style(s.FontWeight(s.Semibold), s.FontSize(func() float32 { return palette().FontBody }),
 					s.TextColor(func() s.Color { return palette().TextPrimary }))

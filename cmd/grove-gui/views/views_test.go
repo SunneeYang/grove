@@ -705,6 +705,9 @@ func TestRootLightAndDarkWorkspaceInteractions(t *testing.T) {
 			if err := tester.Click("Settings"); err != nil {
 				t.Fatal(err)
 			}
+			if err := tester.Click("Appearance"); err != nil {
+				t.Fatal(err)
+			}
 			if err := tester.Click(themeBtn); err != nil {
 				t.Fatalf("click theme toggle %q: %v", themeBtn, err)
 			}
@@ -3621,49 +3624,57 @@ func TestSettingsSheetLayoutAndKeyboard(t *testing.T) {
 					t.Errorf("%q is outside the settings sheet: %+v, present=%v", label, r, ok)
 				}
 			}
-			if splits.settingsTab.Peek() != SettingsAppearance {
-				t.Fatal("Cmd+, did not open Appearance")
+			if splits.settingsTab.Peek() != SettingsHosts {
+				t.Fatal("Cmd+, did not open Hosts & Roots")
 			}
-			for _, label := range []string{"THEME", "UI Font Size", "Code & Diff Font Size", "System Auto", "Light Porcelain", "Dark Graphite"} {
+			for _, label := range []string{"Workspace", "Hosts & Roots", "Git & Auth", "Workflow", "Workflow & Diff", "Health & Scanning", "App", "Appearance", "Shortcuts", "This computer", "Remote computers"} {
+				assertVisible(label)
+			}
+			if tester.HasExactText("Grove 2.0") || !tester.HasText("Grove v") {
+				t.Fatal("Settings rail should show real Grove version instead of hardcoded Grove 2.0")
+			}
+			v6Click(t, tester, "Appearance")
+			for _, label := range []string{"Theme", "UI Font Size", "Code & Diff Font Size", "System Auto", "Light Porcelain", "Dark Graphite"} {
 				assertVisible(label)
 			}
 			tester.Scroll(ui.Point{X: b.X + b.W - 30, Y: b.Y + b.H/2}, 0, 1500)
+			if !tester.HasText("func LoadConfig") {
+				t.Fatal("live diff preview is missing")
+			}
+			if tester.HasText("Diff View Mode") || tester.HasText("Diff Layout") || tester.HasText("Default Pull Mode") {
+				t.Fatal("Appearance tab should not duplicate workflow or diff controls")
+			}
+			v6Click(t, tester, "Workflow & Diff")
+			assertVisible("Sync & history")
 			v6Click(t, tester, "Topology")
 			if historySort != model.SortByTopo {
 				t.Fatalf("Settings selected %q, want topological sorting", historySort)
 			}
-			if !tester.HasText("func LoadConfig") {
-				t.Fatal("live diff preview is missing")
+			if tester.HasText("Diff View Mode") {
+				t.Fatal("duplicate Diff View Mode should not appear alongside Diff Layout")
 			}
-			for _, tab := range []struct {
-				nav, first, last string
-			}{
-				{"Workspace", "WORKSPACE ROOTS", "Hidden Repositories"},
-				{"Tools & Diff", "Default Editor", "Large Diff Line Limit"},
-				{"Health & Maintenance", "Warn .git Size (MB)", "Inspect Health…"},
-			} {
-				v6Click(t, tester, tab.nav)
-				assertVisible(tab.first)
-				if _, ok := tester.AccessNamed("Save & Rescan"); ok {
-					t.Fatal("clean tab displayed a contextual save button")
-				}
-				tester.Scroll(ui.Point{X: b.X + b.W - 30, Y: b.Y + b.H/2}, 0, 1500)
-				assertVisible(tab.last)
+			tester.Scroll(ui.Point{X: b.X + b.W - 30, Y: b.Y + b.H/2}, 0, 1500)
+			assertVisible("Default Editor")
+			v6Click(t, tester, "Health & Scanning")
+			assertVisible("Discovery & concurrency")
+			if _, ok := tester.AccessNamed("Save & Rescan"); ok {
+				t.Fatal("clean tab displayed a contextual save button")
 			}
-			v6Click(t, tester, "Inspect Health…")
-			if open() || inspections != 1 {
-				t.Fatal("health inspection did not close Settings and run its action")
+			tester.Scroll(ui.Point{X: b.X + b.W - 30, Y: b.Y + b.H/2}, 0, 1500)
+			assertVisible("Protected refs")
+			if tester.HasText("Inspect Health…") || inspections != 0 {
+				t.Fatal("Health & Scanning should not include active-repo Inspect Health button")
 			}
 			tester.Key(ui.Cmd, ui.KeySlash)
 			if !open() || splits.settingsTab.Peek() != SettingsShortcuts {
 				t.Fatal("Cmd+/ did not open Settings to Shortcuts")
 			}
-			assertVisible("GLOBAL HOTKEY")
+			assertVisible("Global hotkey")
 			assertVisible("Show / Hide Grove")
 			assertVisible("⌥⌘G")
-			assertVisible("NAVIGATION & VIEW")
+			assertVisible("Navigation & View")
 			tester.Scroll(ui.Point{X: b.X + b.W - 30, Y: b.Y + b.H/2}, 0, 5000)
-			assertVisible("DIRECT ACTIONS")
+			assertVisible("Direct actions")
 			assertVisible("Double-click")
 			tester.Key(ui.Cmd|ui.Shift, ui.KeyF)
 			if fetches != 0 {
@@ -3725,10 +3736,13 @@ func TestSettingsDiffAndPullModes(t *testing.T) {
 						if !ok {
 							t.Fatal("Settings did not open")
 						}
+						v6Click(t, tester, "Workflow & Diff")
 						b := panel.Bounds
-						tester.Scroll(ui.Point{X: b.X + b.W - 30, Y: b.Y + b.H/2}, 0, 1500)
-						if r, ok := tester.Find("Diff View Mode"); !ok || r.W <= 0 || r.H <= 0 {
-							t.Fatal("Diff View Mode is missing from Appearance")
+						if r, ok := tester.Find("Diff Layout"); !ok || r.W <= 0 || r.H <= 0 || r.Y+r.H > b.Y+b.H {
+							tester.Scroll(ui.Point{X: b.X + b.W - 30, Y: b.Y + b.H/2}, 0, 400)
+						}
+						if r, ok := tester.Find("Diff Layout"); !ok || r.W <= 0 || r.H <= 0 {
+							t.Fatal("Diff Layout is missing from Workflow & Diff")
 						}
 					}
 					assertSelected := func(sideBySide bool) {
@@ -3743,7 +3757,7 @@ func TestSettingsDiffAndPullModes(t *testing.T) {
 					}
 					openSettings()
 					if !tester.HasExactText("Default Pull Mode") {
-						t.Fatal("Default Pull Mode is missing from Appearance")
+						t.Fatal("Default Pull Mode is missing from Workflow & Diff")
 					}
 					assertPull := func(label string) {
 						t.Helper()
@@ -3818,23 +3832,25 @@ func TestSettingsDraftsAndLiveAppearance(t *testing.T) {
 		LiveRoot(snapshot, act, splits)
 	}, 960, 600)
 	tester.Key(ui.Cmd, ui.KeyComma)
-	v6Click(t, tester, "Workspace")
+	// Removing the last root is rejected inline without saving.
 	v6Click(t, tester, "Remove root")
-	v6Click(t, tester, "Save & Rescan")
 	if !tester.HasText("Add at least one workspace root") || saves != 0 {
 		t.Fatal("an empty root list was accepted")
 	}
+	// Adding a local workspace root trims and saves immediately with rescan.
 	v6Click(t, tester, "Add workspace root")
 	tester.Type("  ~/new-workspace  ")
 	tester.Key(0, ui.KeyEnter)
-	if !tester.HasExactText("~/new-workspace") {
-		t.Fatal("inline root add did not trim the path")
+	if saves != 1 || savedTab != SettingsHosts || !rescan || !slices.Equal(snapshot.Peek().Config.Roots, []string{"/work", "~/new-workspace"}) {
+		t.Fatalf("inline root add did not trim and save immediately: saves=%d tab=%v rescan=%v roots=%v", saves, savedTab, rescan, snapshot.Peek().Config.Roots)
 	}
+	// Draft validation & live appearance changes preserving drafts on Health & Scanning.
+	v6Click(t, tester, "Health & Scanning")
 	v6Click(t, tester, "Max Scan Depth")
 	tester.Key(ui.Cmd, ui.KeyA)
 	tester.Type("invalid")
 	v6Click(t, tester, "Save & Rescan")
-	if !tester.HasText("Max Scan Depth must be a whole number") || saves != 0 {
+	if !tester.HasText("Max Scan Depth must be a whole number") || saves != 1 {
 		t.Fatal("invalid scan depth was accepted")
 	}
 	v6Click(t, tester, "Appearance")
@@ -3844,10 +3860,10 @@ func TestSettingsDraftsAndLiveAppearance(t *testing.T) {
 	if next := snapshot.Peek(); !next.DarkMode || next.UIFontSize != 11 || next.MonoFontSize != 19 || !next.SettingsOpen {
 		t.Fatalf("live appearance change = dark:%v %d/%d open:%v", next.DarkMode, next.UIFontSize, next.MonoFontSize, next.SettingsOpen)
 	}
-	v6Click(t, tester, "Workspace")
+	v6Click(t, tester, "Health & Scanning")
 	field, ok := tester.AccessByRole(ui.RoleTextField, "Max Scan Depth")
-	if !ok || field.Value != "invalid" || !tester.HasExactText("~/new-workspace") {
-		t.Fatalf("live appearance discarded workspace drafts: %+v", field)
+	if !ok || field.Value != "invalid" {
+		t.Fatalf("live appearance discarded health drafts: %+v", field)
 	}
 	tester.ClickAt(field.Bounds.Center())
 	update(func(vm *ViewModel) { vm.UIFontSize, vm.MonoFontSize, vm.DarkMode = 18, 10, false })
@@ -3866,18 +3882,19 @@ func TestSettingsDraftsAndLiveAppearance(t *testing.T) {
 	})
 	tester.Frame()
 	v6Click(t, tester, "Save & Rescan")
-	if saves != 1 || savedTab != SettingsWorkspace || !rescan || snapshot.Peek().Config.MaxScanDepth != 5 ||
-		!slices.Equal(snapshot.Peek().Config.Groups.Order, reordered) ||
-		!slices.Equal(snapshot.Peek().Config.Roots, []string{"~/new-workspace"}) {
-		t.Fatalf("workspace save = %d rescan=%v config=%+v", saves, rescan, snapshot.Peek().Config)
+	if saves != 2 || savedTab != SettingsHealth || !rescan || snapshot.Peek().Config.MaxScanDepth != 5 ||
+		!slices.Equal(snapshot.Peek().Config.Groups.Order, reordered) {
+		t.Fatalf("health save = %d rescan=%v config=%+v", saves, rescan, snapshot.Peek().Config)
 	}
-	v6Click(t, tester, "Tools & Diff")
+	v6Click(t, tester, "Workflow & Diff")
+	panel, _ := tester.AccessByRole(ui.RoleDialog, "Settings")
+	tester.Scroll(ui.Point{X: panel.Bounds.X + panel.Bounds.W - 30, Y: panel.Bounds.Y + panel.Bounds.H/2}, 0, 1200)
 	v6Click(t, tester, "Default Editor")
 	tester.Key(ui.Cmd, ui.KeyA)
 	tester.Type("Zed")
 	v6Click(t, tester, "Save Changes")
-	if saves != 2 || savedTab != SettingsToolsDiff || rescan || snapshot.Peek().Config.External.Editor != "Zed" {
-		t.Fatalf("tool save = %d rescan=%v editor=%q", saves, rescan, snapshot.Peek().Config.External.Editor)
+	if saves != 3 || savedTab != SettingsWorkflowDiff || rescan || snapshot.Peek().Config.External.Editor != "Zed" {
+		t.Fatalf("workflow save = %d rescan=%v editor=%q", saves, rescan, snapshot.Peek().Config.External.Editor)
 	}
 	v6Click(t, tester, "Default Editor")
 	tester.Key(0, ui.KeyEscape)
@@ -4248,8 +4265,8 @@ func TestConfiguredAppLabelsAndActions(t *testing.T) {
 
 	v6Click(t, tester, "Open In")
 	v6Click(t, tester, "Configure Apps…")
-	if openTab == nil || *openTab != SettingsToolsDiff || !tester.HasExactText("EXTERNAL APPLICATIONS") {
-		t.Fatal("Configure Apps did not open Tools & Diff")
+	if openTab == nil || *openTab != SettingsWorkflowDiff || !tester.HasExactText("External apps (Open In)") {
+		t.Fatal("Configure Apps did not open Workflow & Diff")
 	}
 	tester.Key(0, ui.KeyEscape)
 	set(func(vm *ViewModel) {
@@ -4377,8 +4394,11 @@ func TestV22NativeDiffAndSettingsLayout(t *testing.T) {
 						t.Fatal("raw view did not expose hunk staging")
 					}
 
-					set(func(vm *ViewModel) { vm.SettingsOpen, vm.SettingsTab = true, SettingsToolsDiff })
+					set(func(vm *ViewModel) { vm.SettingsOpen, vm.SettingsTab = true, SettingsWorkflowDiff })
 					tester.Frame()
+					if panel, ok := tester.AccessByRole(ui.RoleDialog, "Settings"); ok {
+						tester.Scroll(ui.Point{X: panel.Bounds.X + panel.Bounds.W - 30, Y: panel.Bounds.Y + panel.Bounds.H/2}, 0, 1200)
+					}
 					check("Default Editor", "Additional Editors", "Antigravity IDE", "Visual Studio Code", "Sublime Text")
 					v6Click(t, tester, "Zed")
 					field, ok := tester.AccessByRole(ui.RoleTextField, "Default Editor")

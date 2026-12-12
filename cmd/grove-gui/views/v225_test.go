@@ -68,8 +68,8 @@ func TestSettingsFilterAndContextualSave(t *testing.T) {
 		tester.Type(query)
 	}
 	filter("whitespace")
-	if state.Peek().SettingsTab != SettingsToolsDiff || tester.HasExactText("Default Editor") {
-		t.Fatal("search did not switch and filter to Tools & Diff")
+	if state.Peek().SettingsTab != SettingsWorkflowDiff || tester.HasExactText("Default Editor") {
+		t.Fatal("search did not switch and filter to Workflow & Diff")
 	}
 	option, ok := tester.AccessByRole(ui.RoleButton, "Ignore Whitespace")
 	if !ok {
@@ -82,11 +82,11 @@ func TestSettingsFilterAndContextualSave(t *testing.T) {
 	}
 	filter("protected refs")
 	if state.Peek().SettingsTab != SettingsHealth || !tester.HasExactText("refs/heads/*") {
-		t.Fatal("protected ref search did not select Health")
+		t.Fatal("protected ref search did not select Health & Scanning")
 	}
 	filter("Fetch Concurrency")
-	if state.Peek().SettingsTab != SettingsWorkspace {
-		t.Fatal("fetch concurrency did not select Workspace")
+	if state.Peek().SettingsTab != SettingsHealth {
+		t.Fatal("fetch concurrency did not select Health & Scanning")
 	}
 	v6Click(t, tester, "Fetch Concurrency")
 	tester.Key(ui.Cmd, ui.KeyA)
@@ -95,7 +95,7 @@ func TestSettingsFilterAndContextualSave(t *testing.T) {
 		t.Fatal("fetch concurrency should use Save Changes")
 	}
 	tester.Key(ui.Cmd, ui.KeyS)
-	if selectedTab != SettingsWorkspace || !slices.Equal(counts, []bool{false}) || state.Peek().Config.FetchConcurrency != 3 {
+	if selectedTab != SettingsHealth || !slices.Equal(counts, []bool{false}) || state.Peek().Config.FetchConcurrency != 3 {
 		t.Fatalf("Cmd+S saved tab %d with rescans %v", selectedTab, counts)
 	}
 	v6Click(t, tester, "Filter settings")
@@ -103,13 +103,10 @@ func TestSettingsFilterAndContextualSave(t *testing.T) {
 	if !state.Peek().SettingsOpen {
 		t.Fatal("first Escape closed Settings instead of clearing search")
 	}
+	v6Click(t, tester, "Hosts & Roots")
 	v6Click(t, tester, "Choose Folder…")
-	if _, ok := tester.AccessNamed("Save & Rescan"); !ok || !tester.HasExactText("/projects/game") {
-		t.Fatal("folder selection did not enable Save & Rescan")
-	}
-	v6Click(t, tester, "Save & Rescan")
-	if picks != 1 || !slices.Equal(roots, []string{"/work", "/projects/game"}) || !slices.Equal(counts, []bool{false, true}) {
-		t.Fatalf("workspace options: picks=%d roots=%v rescans=%v", picks, roots, counts)
+	if picks != 1 || !slices.Equal(roots, []string{"/work", "/projects/game"}) || !slices.Equal(counts, []bool{false, true}) || !tester.HasExactText("/projects/game") {
+		t.Fatalf("workspace roots immediate save: picks=%d roots=%v rescans=%v", picks, roots, counts)
 	}
 	tester.Key(0, ui.KeyEscape)
 	if state.Peek().SettingsOpen {

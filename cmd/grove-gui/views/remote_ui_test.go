@@ -286,36 +286,51 @@ func TestSettingsRemoteTabLightAndDark(t *testing.T) {
 			}
 
 			for _, want := range []string{
-				"THIS COMPUTER · REMOTE ACCESS",
-				"Listening · 1 connected",
-				"100.64.0.12",
-				"Tailscale · utun4",
-				"192.168.1.5",
+				"This computer",
+				"Share this computer",
+				"Listening",
+				"1 active",
+				"01:58",
+				"Copy Invite",
 				"Binding 0.0.0.0 exposes the TLS port on all interfaces",
 			} {
 				if !tester.HasText(want) {
-					t.Fatalf("[%s] missing SettingsRemote text %q", mode, want)
+					t.Fatalf("[%s] missing Hosts & Roots text %q", mode, want)
 				}
-			}
-
-			v6Click(t, tester, "Rescan")
-			if !rescanned {
-				t.Fatal("Rescan button did not trigger RescanRemoteInterfaces")
 			}
 
 			scrollSettings := func(dy float32) {
 				tester.Scroll(ui.Point{X: panel.Bounds.X + panel.Bounds.W - 30, Y: panel.Bounds.Y + panel.Bounds.H/2}, 0, dy)
 			}
-			scrollSettings(360)
-			for _, want := range []string{"01:58", "Copy Invite", "MacBook Pro"} {
-				if !tester.HasText(want) {
-					t.Fatalf("[%s] missing pairing/paired text %q", mode, want)
-				}
-			}
+
 			tester.SetClipboard("")
 			v6Click(t, tester, "Copy Invite")
 			if got := tester.Clipboard(); got != inviteURI {
 				t.Fatalf("clipboard = %q, want %q", got, inviteURI)
+			}
+
+			// Expand Network & port disclosure
+			scrollSettings(220)
+			v6Click(t, tester, "Network & port")
+			scrollSettings(220)
+			for _, want := range []string{"100.64.0.12", "Tailscale · utun4", "192.168.1.5"} {
+				if !tester.HasText(want) {
+					t.Fatalf("[%s] missing Network & port text %q", mode, want)
+				}
+			}
+			v6Click(t, tester, "Rescan")
+			if !rescanned {
+				t.Fatal("Rescan button did not trigger RescanRemoteInterfaces")
+			}
+
+			// Collapse Network & port, expand Paired devices
+			scrollSettings(-220)
+			v6Click(t, tester, "Network & port")
+			scrollSettings(240)
+			v6Click(t, tester, "Paired devices")
+			scrollSettings(140)
+			if !tester.HasText("MacBook Pro") {
+				t.Fatalf("[%s] missing paired client MacBook Pro", mode)
 			}
 			v6Click(t, tester, "Revoke MacBook Pro")
 			if revokedFP != clientFP {
@@ -323,7 +338,7 @@ func TestSettingsRemoteTabLightAndDark(t *testing.T) {
 			}
 
 			scrollSettings(400)
-			for _, want := range []string{"REMOTE COMPUTERS", "Win Dev", "Build 01"} {
+			for _, want := range []string{"Remote computers", "Win Dev", "Build 01"} {
 				if !tester.HasText(want) {
 					t.Fatalf("[%s] missing remote computers text %q", mode, want)
 				}
@@ -835,20 +850,174 @@ func TestSettingsWorkspaceHiddenDirectories(t *testing.T) {
 			if !ok {
 				t.Fatalf("[%s] Settings dialog not rendered", modeName)
 			}
-			tester.Scroll(ui.Point{X: panel.Bounds.X + panel.Bounds.W - 30, Y: panel.Bounds.Y + panel.Bounds.H/2}, 0, 1500)
+			tester.Scroll(ui.Point{X: panel.Bounds.X + panel.Bounds.W - 30, Y: panel.Bounds.Y + panel.Bounds.H/2}, 0, 400)
+			v6Click(t, tester, "Hidden items & group order")
+			tester.Scroll(ui.Point{X: panel.Bounds.X + panel.Bounds.W - 30, Y: panel.Bounds.Y + panel.Bounds.H/2}, 0, 400)
 			if !tester.HasText("Hidden Directories") {
-				t.Fatalf("[%s] Hidden Directories field not rendered in SettingsWorkspace", modeName)
+				t.Fatalf("[%s] Hidden Directories field not rendered in SettingsHosts", modeName)
 			}
 			v6Click(t, tester, "Hidden Directories")
 			tester.Type("archive, ~/work/legacy")
 			v6Click(t, tester, "Save & Rescan")
 
 			want := []string{"archive", "~/work/legacy"}
-			if saveCount != 1 || savedTab != SettingsWorkspace || !savedRescan || !slices.Equal(savedCfg.Groups.HiddenDirs, want) {
+			if saveCount != 1 || savedTab != SettingsHosts || !savedRescan || !slices.Equal(savedCfg.Groups.HiddenDirs, want) {
 				t.Fatalf("[%s] SaveConfig got count=%d tab=%v rescan=%v hiddenDirs=%v, want rescan=true hiddenDirs=%v",
 					modeName, saveCount, savedTab, savedRescan, savedCfg.Groups.HiddenDirs, want)
 			}
 		})
+	}
+}
+
+func TestSettingsShareThisComputerCollapsedWhenOff(t *testing.T) {
+	cfg := config.Default()
+	cfg.Roots = []string{"/work"}
+	vm := sampleViewModel()
+	vm.SettingsOpen = true
+	vm.SettingsTab = SettingsHosts
+	vm.Config = cfg
+	vm.RemoteServer = RemoteServerState{
+		Supported: true,
+		Running:   false,
+		Port:      29418,
+		Interfaces: []netscan.LocalInterface{
+			{IP: "100.64.0.12", InterfaceName: "utun4", Kind: netscan.NetKindTailscale, Label: "Tailscale · utun4"},
+		},
+	}
+	state := ui.NewSignal(&vm)
+	act := Actions{
+		ToggleRemoteServer: func(enabled bool) {
+			next := *state.Peek()
+			nc := next.Config.Clone()
+			nc.RemoteServer.Enabled = enabled
+			next.Config = &nc
+			next.RemoteServer.Running = enabled
+			state.Set(&next)
+		},
+	}
+
+	tester := ui.NewTester(func() { LiveRoot(state, act, NewSplitState()) }, 1440, 840)
+	if !tester.HasText("Share this computer") || !tester.HasText("Off") {
+		t.Fatal("Share this computer compact row missing when off")
+	}
+	for _, hidden := range []string{"Listening Port", "Local Network Interfaces", "Manual Bind Address", "Generate Pairing Invite", "Network & port", "Paired devices"} {
+		if tester.HasText(hidden) {
+			t.Fatalf("Share this computer should collapse %q when off", hidden)
+		}
+	}
+
+	v6Click(t, tester, "Allow remote connections")
+	for _, shown := range []string{"Listening", "Generate Pairing Invite", "Network & port", "Paired devices"} {
+		if !tester.HasText(shown) {
+			t.Fatalf("Share this computer missing %q after turning on", shown)
+		}
+	}
+}
+
+func TestSettingsHostsInPaneMasterDetailNoStackedModal(t *testing.T) {
+	cfg := config.Default()
+	cfg.Roots = []string{"/work"}
+	cfg.Hosts = []config.HostConfig{
+		{ID: "build-01", Name: "Build 01", Kind: config.HostKindSSH, Enabled: true, SSHTarget: "dev@build-01", Roots: []string{"/srv/work"}},
+	}
+	vm := sampleViewModel()
+	vm.SettingsOpen = true
+	vm.SettingsTab = SettingsHosts
+	vm.Config = cfg
+	vm.Hosts = []HostSection{
+		{Meta: app.HostMeta{ID: app.LocalHostID, Name: "This Computer", Kind: app.HostKindLocal}, Status: app.HostOnline},
+		{Meta: app.HostMeta{ID: "build-01", Name: "Build 01", Kind: app.HostKindSSH, OS: "linux", Version: "0.5.0"}, Status: app.HostOnline, VersionBehind: true},
+	}
+	vm.HiddenEntries = []app.HiddenEntry{
+		{HostID: "build-01", Value: "/srv/work/legacy", Label: "legacy", IsDir: false},
+	}
+	state := ui.NewSignal(&vm)
+	var (
+		reconnected string
+		unhid       app.HiddenEntry
+		savedCfg    config.Config
+	)
+	act := Actions{
+		OpenAddComputer: func(mode AddComputerMode) {
+			next := *state.Peek()
+			next.AddComputer = &AddComputerModal{ID: 1, Open: true, Mode: mode}
+			state.Set(&next)
+		},
+		OpenEditComputer: func(hostID string) {
+			next := *state.Peek()
+			next.AddComputer = &AddComputerModal{
+				ID: 2, Open: true, Mode: AddComputerSSH, EditHostID: hostID,
+				Name: "Build 01", SSHTarget: "dev@build-01", Roots: []string{"/srv/work"},
+			}
+			state.Set(&next)
+		},
+		CloseAddComputer: func() {
+			next := *state.Peek()
+			next.AddComputer = nil
+			state.Set(&next)
+		},
+		CloseSettings: func() {
+			next := *state.Peek()
+			next.SettingsOpen = false
+			next.AddComputer = nil
+			state.Set(&next)
+		},
+		ReconnectHost: func(hostID string) { reconnected = hostID },
+		UnhideEntry:   func(e app.HiddenEntry) { unhid = e },
+		SaveConfig: func(c config.Config, _ SettingsTab, _ bool) error {
+			savedCfg = c
+			next := *state.Peek()
+			next.Config = &c
+			next.SettingsSaved++
+			state.Set(&next)
+			return nil
+		},
+	}
+
+	tester := ui.NewTester(func() { LiveRoot(state, act, NewSplitState()) }, 1440, 840)
+
+	// 1. Add Computer drills in-pane with zero stacked dialog.
+	v6Click(t, tester, "+ Add Computer")
+	if _, ok := tester.AccessByRole(ui.RoleDialog, "Add Computer"); ok {
+		t.Fatal("Add Computer opened a stacked dialog over Settings instead of in-pane detail")
+	}
+	if !tester.HasText("← Hosts & Roots") || !tester.HasText("Add computer") {
+		t.Fatal("in-pane Add computer breadcrumb missing")
+	}
+	// Escape pops detail back to Hosts & Roots without closing Settings.
+	tester.Key(0, ui.KeyEscape)
+	if !state.Peek().SettingsOpen || state.Peek().AddComputer != nil {
+		t.Fatalf("Escape in detail closed Settings or kept detail open: open=%v detail=%v", state.Peek().SettingsOpen, state.Peek().AddComputer)
+	}
+
+	// 2. Edit Computer drills in-pane, exposes Reconnect, Auto-start, and per-host Hidden entries.
+	v6Click(t, tester, "Edit build-01")
+	if _, ok := tester.AccessByRole(ui.RoleDialog, "Edit Computer"); ok {
+		t.Fatal("Edit Computer opened a stacked dialog over Settings instead of in-pane detail")
+	}
+	if !tester.HasText("← Hosts & Roots") || !tester.HasText("Build 01") {
+		t.Fatal("in-pane Edit host breadcrumb missing")
+	}
+	v6Click(t, tester, "Reconnect")
+	if reconnected != "build-01" {
+		t.Fatalf("Reconnect = %q, want build-01", reconnected)
+	}
+	panel, _ := tester.AccessByRole(ui.RoleDialog, "Settings")
+	tester.Scroll(ui.Point{X: panel.Bounds.X + panel.Bounds.W - 30, Y: panel.Bounds.Y + panel.Bounds.H/2}, 0, 500)
+	v6Click(t, tester, "Auto-start remote service")
+	if len(savedCfg.Hosts) != 1 || !savedCfg.Hosts[0].AllowAutoStart {
+		t.Fatalf("Auto-start toggle did not persist AllowAutoStart: %+v", savedCfg.Hosts)
+	}
+	if !tester.HasText("Hidden on this host") || !tester.HasText("legacy") {
+		t.Fatal("per-host Hidden on this host section missing")
+	}
+	v6Click(t, tester, "Unhide legacy")
+	if unhid.HostID != "build-01" || unhid.Value != "/srv/work/legacy" {
+		t.Fatalf("UnhideEntry = %+v, want build-01 /srv/work/legacy", unhid)
+	}
+	v6Click(t, tester, "Back to Hosts & Roots")
+	if state.Peek().AddComputer != nil {
+		t.Fatal("Back to Hosts & Roots did not pop detail view")
 	}
 }
 

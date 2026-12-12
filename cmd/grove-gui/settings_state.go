@@ -48,19 +48,22 @@ func (c *Controller) discoverInstalledAppsLocked() {
 
 func (c *Controller) OpenSettings(tab views.SettingsTab) {
 	c.update(func() bool {
-		if c.vm.OnboardingOpen || tab > views.SettingsRemote || c.vm.SettingsOpen && c.vm.SettingsTab == tab {
+		if c.vm.OnboardingOpen || tab >= views.SettingsTabCount || c.vm.SettingsOpen && c.vm.SettingsTab == tab {
 			return false
 		}
 		if !c.vm.SettingsOpen {
 			c.discoverInstalledAppsLocked()
 			c.loadAuthSettingsLocked()
-			if tab == views.SettingsRemote {
+			if tab == views.SettingsHosts {
 				c.refreshRemoteSettingsLocked()
 			}
 		} else if tab == views.SettingsGitAuth {
 			c.loadAuthSettingsLocked()
-		} else if tab == views.SettingsRemote {
+		} else if tab == views.SettingsHosts {
 			c.refreshRemoteSettingsLocked()
+		}
+		if tab != views.SettingsHosts {
+			c.vm.AddComputer = nil
 		}
 		c.vm.SettingsOpen, c.vm.SettingsTab = true, tab
 		return true
@@ -73,19 +76,23 @@ func (c *Controller) CloseSettings() {
 			return false
 		}
 		c.vm.SettingsOpen = false
+		c.vm.AddComputer = nil
 		return true
 	})
 }
 
 func (c *Controller) SetSettingsTab(tab views.SettingsTab) {
 	c.update(func() bool {
-		if tab > views.SettingsRemote || c.vm.SettingsTab == tab {
+		if tab >= views.SettingsTabCount || c.vm.SettingsTab == tab {
 			return false
 		}
 		c.vm.SettingsTab = tab
+		if tab != views.SettingsHosts {
+			c.vm.AddComputer = nil
+		}
 		if tab == views.SettingsGitAuth {
 			c.loadAuthSettingsLocked()
-		} else if tab == views.SettingsRemote {
+		} else if tab == views.SettingsHosts {
 			c.refreshRemoteSettingsLocked()
 		}
 		return true
@@ -516,18 +523,16 @@ func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, resca
 		next.Groups.PinnedRepos = slices.Clone(c.vm.Config.Groups.PinnedRepos)
 		next.Groups.CollapsedGroups = slices.Clone(c.vm.Config.Groups.CollapsedGroups)
 		next.Groups.CollapsedHosts = slices.Clone(c.vm.Config.Groups.CollapsedHosts)
-		if tab != views.SettingsWorkspace {
+		if tab != views.SettingsHosts {
 			next.Groups.Order = slices.Clone(c.vm.Config.Groups.Order)
 			next.Groups.HiddenRepos = slices.Clone(c.vm.Config.Groups.HiddenRepos)
 			next.Groups.HiddenDirs = slices.Clone(c.vm.Config.Groups.HiddenDirs)
-		}
-		if tab != views.SettingsGitAuth {
-			next.Git = c.vm.Config.Git
-		}
-		if tab != views.SettingsRemote {
 			next.RemoteServer = c.vm.Config.RemoteServer
 			next.RemoteServer.ListenAddrs = slices.Clone(c.vm.Config.RemoteServer.ListenAddrs)
 			next.Hosts = c.vm.Config.Clone().Hosts
+		}
+		if tab != views.SettingsGitAuth {
+			next.Git = c.vm.Config.Git
 		}
 		if validationErr = next.Validate(); validationErr != nil {
 			return false
@@ -573,20 +578,18 @@ func (c *Controller) saveSettings() {
 			saved.Groups.PinnedRepos = slices.Clone(current.Groups.PinnedRepos)
 			saved.Groups.CollapsedGroups = slices.Clone(current.Groups.CollapsedGroups)
 			saved.Groups.CollapsedHosts = slices.Clone(current.Groups.CollapsedHosts)
-			if draft.tab != views.SettingsWorkspace {
+			if draft.tab != views.SettingsHosts {
 				saved.Groups.Order = slices.Clone(current.Groups.Order)
 				saved.Groups.HiddenRepos = slices.Clone(current.Groups.HiddenRepos)
 				saved.Groups.HiddenDirs = slices.Clone(current.Groups.HiddenDirs)
+				saved.RemoteServer = current.RemoteServer
+				saved.RemoteServer.ListenAddrs = slices.Clone(current.RemoteServer.ListenAddrs)
+				saved.Hosts = current.Clone().Hosts
 			} else if !slices.Equal(draft.groupOrderBefore, current.Groups.Order) {
 				saved.Groups.Order = slices.Clone(current.Groups.Order)
 			}
 			if draft.tab != views.SettingsGitAuth {
 				saved.Git = current.Git
-			}
-			if draft.tab != views.SettingsRemote {
-				saved.RemoteServer = current.RemoteServer
-				saved.RemoteServer.ListenAddrs = slices.Clone(current.RemoteServer.ListenAddrs)
-				saved.Hosts = current.Clone().Hosts
 			}
 		}
 		if c.configSaver == nil {

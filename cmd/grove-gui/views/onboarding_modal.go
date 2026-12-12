@@ -50,7 +50,7 @@ func onboardingModal(read func() *ViewModel, palette settingsPalette, act Action
 									return
 								}
 								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-									settingsSectionTitle(palette, "SELECTED FOLDERS")
+									settingsSectionTitle(palette, "Selected folders")
 									settingsUnit(palette, func() string { return strconv.Itoa(len(roots.Get())) })
 									ui.Box().Style(s.Grow(1))
 									workspacePickerButton(palette, "+ Choose Folder…", BtnSecondary, func() bool { return busy() || act.PickWorkspaceFolders == nil }, pick)
@@ -85,26 +85,27 @@ func onboardingModal(read func() *ViewModel, palette settingsPalette, act Action
 }
 
 func workspaceRootList(palette settingsPalette, roots *ui.Signal[[]string], busy func() bool) {
-	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(0)).Children(func() {
 		ui.DynamicOn(func() string { return strings.Join(roots.Get(), "\x00") }, func(_ string) {
-			for i, root := range roots.Peek() {
-				ui.Row().Style(s.Width(s.Fill), s.Radius(8), s.BorderWidth(1), s.Padding(10, 12), s.Align(s.Center), s.Gap(12),
-					palette.style(func(p theme.Palette) s.Attr {
-						bg := s.Hex("#F5F7FA")
-						if p.Dark {
-							bg = s.Hex("#16181E")
-						}
-						return s.Of(s.Background(bg), s.BorderColor(p.BorderHairline), s.Shadow(insetShadowFor(p)))
+			items := roots.Peek()
+			for i, root := range items {
+				if i > 0 {
+					settingsHairline(palette)
+				}
+				idx := i
+				ui.Row().Style(s.Width(s.Fill), s.Padding(9, 4), s.Align(s.Center), s.Gap(10),
+					s.Radius(theme.RadiusSm), palette.style(func(p theme.Palette) s.Attr {
+						return s.Hover(s.Background(p.BgHover))
 					})).Children(func() {
-					workspaceFolderTile(palette, 30)
-					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+					workspaceFolderTile(palette, 28)
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 						ui.Text(filepath.Base(workspacePathKey(root))).Style(s.FontWeight(s.Semibold), s.SingleLine(true), s.Ellipsis("…"),
 							s.FontSize(func() float32 { return palette().FontBody }), s.TextColor(func() s.Color { return palette().TextPrimary }))
 						settingsCaption(palette, settingsDisplayPath(root)).Tooltip(root).
 							Style(s.Font(theme.FontMono), s.FontSize(11), s.SingleLine(true), s.Ellipsis("…"))
 					})
 					settingsCloseButton(palette, "Remove root", true, func() {
-						roots.Set(slices.Delete(slices.Clone(roots.Peek()), i, i+1))
+						roots.Set(slices.Delete(slices.Clone(roots.Peek()), idx, idx+1))
 					}).Disabled(busy).Style(s.Width(26), s.Height(26))
 				})
 			}

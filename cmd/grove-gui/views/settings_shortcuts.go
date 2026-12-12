@@ -2,7 +2,6 @@ package views
 
 import (
 	"fmt"
-	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -39,15 +38,15 @@ func shortcutCommandLabel(vm *ViewModel, spec ShortcutSpec) string {
 
 func shortcutMatches(query string, vm *ViewModel, resolved ResolvedShortcuts, spec ShortcutSpec) bool {
 	if spec.Global {
-		return settingMatches(query, "GLOBAL HOTKEY", spec.Label, "Toggle Grove from any app.",
+		return settingMatches(query, "Global hotkey", spec.Label, "Toggle Grove from any app.",
 			resolved.Display(spec.ID), resolved.Accelerator(spec.ID), "keyboard shortcuts", "global")
 	}
-	return settingMatches(query, strings.ToUpper(spec.Section), shortcutCommandLabel(vm, spec), spec.Label,
+	return settingMatches(query, spec.Section, shortcutCommandLabel(vm, spec), spec.Label,
 		resolved.Display(spec.ID), resolved.Accelerator(spec.ID), "keyboard shortcuts")
 }
 
 func directActionMatches(query string, row directActionRow) bool {
-	return settingMatches(query, "DIRECT ACTIONS", row.label, row.keys, "keyboard shortcuts")
+	return settingMatches(query, "Direct actions", row.label, row.keys, "keyboard shortcuts")
 }
 
 func settingsShortcutsSearchCount(read func() *ViewModel, query string) int {
@@ -72,7 +71,7 @@ func settingsShortcuts(read func() *ViewModel, palette settingsPalette, act Acti
 	resolved := ResolveShortcutsFor(vm)
 
 	if spec, ok := ShortcutDef(CmdGlobalToggleWindow); ok && shortcutMatches(query, vm, resolved, spec) {
-		settingsGroup(palette, "GLOBAL HOTKEY", "", func() {
+		settingsGroup(palette, "Global hotkey", "", func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12), s.Wrap(true)).Children(func() {
 				ui.Column().Style(s.Grow(1), s.Basis(220), s.MinWidth(180), s.Gap(2)).Children(func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
@@ -108,7 +107,7 @@ func settingsShortcuts(read func() *ViewModel, palette settingsPalette, act Acti
 		if spec.Global || !shortcutMatches(query, vm, resolved, spec) {
 			continue
 		}
-		title := strings.ToUpper(spec.Section)
+		title := spec.Section
 		idx, exists := groupIdx[title]
 		if !exists {
 			idx = len(groups)
@@ -155,7 +154,7 @@ func settingsShortcuts(read func() *ViewModel, palette settingsPalette, act Acti
 			})
 		})
 	}
-	settingsGroup(palette, "DIRECT ACTIONS", "", directRows...)
+	settingsGroup(palette, "Direct actions", "", directRows...)
 }
 
 func shortcutOverriddenDot(read func() *ViewModel, palette settingsPalette, id string) {

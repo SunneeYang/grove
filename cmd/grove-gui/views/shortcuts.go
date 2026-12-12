@@ -561,7 +561,7 @@ func workspaceCommands(splits *SplitState, read func() *ViewModel, act Actions, 
 	}
 
 	commands := []WorkspaceCommand{
-		cmd(CmdSettings, func() { splits.toggleSettings(SettingsAppearance, act) }),
+		cmd(CmdSettings, func() { splits.toggleSettings(SettingsHosts, act) }),
 
 		cmd(CmdRefreshRepo, act.RefreshSelected),
 		cmd(CmdRefreshAll, act.RefreshAll),
@@ -748,7 +748,7 @@ func localChangesOpen(vm *ViewModel) bool {
 func workspaceModalOpen(vm *ViewModel) bool {
 	return vm.OnboardingOpen || vm.ActionDialog != nil || vm.HealthModalOpen || vm.LFSModalOpen ||
 		vm.WorktreeModalOpen || len(vm.DiscardConfirmPaths) != 0 || vm.AskPassPrompt != nil ||
-		(vm.AddComputer != nil && vm.AddComputer.Open) || vm.SSHConsent != nil
+		(vm.AddComputer != nil && vm.AddComputer.Open && !vm.SettingsOpen) || vm.SSHConsent != nil
 }
 
 func (s *SplitState) commandPaletteOpen() bool {

@@ -10,19 +10,42 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/remote/server"
 )
 
 const settingsDefaultPath = "~/.config/grove/config.toml"
 
-var settingsTitles = [...]string{"Appearance", "Workspace", "Tools & Diff", "Health & Maintenance", "Keyboard Shortcuts", "Git & Auth", "Remote"}
-var settingsSubtitles = [...]string{
-	"Customize theme, typography scale, commit graph order, and live diff preview.",
-	"Manage scanned directories, discovery concurrency, worktrees, and repository groups.",
-	"Configure external editors, terminals, diff display preferences, and large-file safeguards.",
-	"Set repository size alerts, fsmonitor thresholds, and automated ref cleanup rules.",
-	"Fork-aligned defaults. Click a shortcut to record, or press Backspace to clear.",
-	"Select Git toolchain, global identity, HTTPS keychain credentials, and SSH keys.",
-	"Share this computer's repositories via mTLS and manage connected remote computers.",
+type settingsNavGroup struct {
+	title string
+	tabs  []SettingsTab
+}
+
+var settingsNavGroups = []settingsNavGroup{
+	{title: "Workspace", tabs: []SettingsTab{SettingsHosts, SettingsGitAuth}},
+	{title: "Workflow", tabs: []SettingsTab{SettingsWorkflowDiff, SettingsHealth}},
+	{title: "App", tabs: []SettingsTab{SettingsAppearance, SettingsShortcuts}},
+}
+
+var settingsTitles = [SettingsTabCount]string{
+	SettingsHosts:        "Hosts & Roots",
+	SettingsGitAuth:      "Git & Auth",
+	SettingsWorkflowDiff: "Workflow & Diff",
+	SettingsHealth:       "Health & Scanning",
+	SettingsAppearance:   "Appearance",
+	SettingsShortcuts:    "Shortcuts",
+}
+
+var settingsSubtitles = [SettingsTabCount]string{
+	SettingsHosts:        "Manage local workspace folders, peer sharing, and connected remote computers.",
+	SettingsGitAuth:      "Select local Git toolchain, global identity, OS keychain credentials, and SSH keys.",
+	SettingsWorkflowDiff: "Configure pull & history defaults, diff display, worktrees, and external apps.",
+	SettingsHealth:       "Tune discovery concurrency, repository health alerts, and agent ref cleanup.",
+	SettingsAppearance:   "Customize theme, typography scale, and live diff preview.",
+	SettingsShortcuts:    "Fork-aligned defaults. Click a shortcut to record, or press Backspace to clear.",
+}
+
+func settingsHasDrafts(tab SettingsTab) bool {
+	return len(settingsFieldGroups[tab]) > 0
 }
 
 func (sp *SplitState) openSettings(tab SettingsTab, act Actions) {
@@ -73,12 +96,17 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 		return selection{vm.SettingsOpen, vm.SettingsTab}
 	}, func(current, _ selection) {
 		if act.OpenSettings != nil || current.open {
-			splits.settingsTab.Set(current.tab)
+			if current.tab < SettingsTabCount {
+				splits.settingsTab.Set(current.tab)
+			}
 			splits.settingsOpen.Set(current.open)
 		}
 	})
 	ui.Watch(splits.settingsOpen.Get, func(open, wasOpen bool) {
 		if !open && wasOpen {
+			if read().AddComputer != nil {
+				safeCall(act.CloseAddComputer)
+			}
 			safeCall(act.CloseSettings)
 		}
 	})
@@ -136,23 +164,34 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 
 		backdrop.Style(s.Padding(24), s.Background(func() s.Color { return palette().Backdrop }))
 		query := ui.NewSignal("")
+		inHostDetail := func() bool {
+			m := read().AddComputer
+			return splits.settingsTab.Peek() == SettingsHosts && m != nil && m.Open
+		}
 		panel.Label("Settings").Style(settingsSheetStyle(palette),
 			s.Width(func() s.Length { return s.Px(width()) }),
 			s.Height(func() s.Length { return s.Px(min(700, max(500, size.Get().Height-64))) })).
 			OnKey(func(key ui.KeyEvent) bool {
-				if !recordingShortcut.Peek() && key.Key == ui.KeyEscape && key.Mods == 0 && query.Peek() != "" {
+				if recordingShortcut.Peek() || key.Key != ui.KeyEscape || key.Mods != 0 {
+					return false
+				}
+				if query.Peek() != "" {
 					query.Set("")
+					return true
+				}
+				if inHostDetail() {
+					safeCall(act.CloseAddComputer)
 					return true
 				}
 				return false
 			})
 		drafts := newSettingsDrafts(read)
 		saveCurrentTab := func() {
-			if recordingShortcut.Peek() {
+			if recordingShortcut.Peek() || inHostDetail() {
 				return
 			}
 			tab := splits.settingsTab.Peek()
-			if tab >= SettingsWorkspace && tab <= SettingsHealth {
+			if settingsHasDrafts(tab) {
 				drafts.save(read, act, tab)
 			}
 		}
@@ -163,7 +202,7 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 			if strings.TrimSpace(value) == "" || settingsSearchCount(read, splits.settingsTab.Peek(), value) > 0 {
 				return
 			}
-			for tab := SettingsAppearance; tab <= SettingsRemote; tab++ {
+			for tab := SettingsTab(0); tab < SettingsTabCount; tab++ {
 				if settingsSearchCount(read, tab, value) > 0 {
 					splits.setSettingsTab(tab, act)
 					return
@@ -183,17 +222,22 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 				return
 			}
 			cfg := settingsConfig(read)
-			for tab := SettingsWorkspace; tab <= SettingsHealth; tab++ {
+			for tab := SettingsTab(0); tab < SettingsTabCount; tab++ {
+				if !settingsHasDrafts(tab) {
+					continue
+				}
 				if tab == drafts.savingTab || !drafts.dirty(previousConfig, tab) {
 					drafts.reset(cfg, tab)
 				}
 			}
-			lastSaved, previousConfig, drafts.savingTab = saved, cfg, SettingsAppearance
+			lastSaved, previousConfig, drafts.savingTab = saved, cfg, SettingsTabCount
 		})
 		ui.Watch(func() string { return read().SettingsError }, func(message, _ string) {
-			if message != "" && drafts.savingTab != SettingsAppearance {
-				drafts.errors[drafts.savingTab].Set(message)
-				drafts.savingTab = SettingsAppearance
+			if message != "" && drafts.savingTab < SettingsTabCount {
+				if errSig := drafts.errors[drafts.savingTab]; errSig != nil {
+					errSig.Set(message)
+				}
+				drafts.savingTab = SettingsTabCount
 			}
 		})
 		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
@@ -201,12 +245,30 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 			ui.Box().Style(s.Width(1), s.Height(s.Fill), s.NoShrink(true),
 				s.Background(func() s.Color { return palette().BorderHairline }))
 			ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0),
-				s.Background(func() s.Color { return settingsCanvasBg(palette()) })).Children(func() {
-				ui.DynamicOn(splits.settingsTab.Get, func(tab SettingsTab) {
+				s.Background(func() s.Color { return palette().BgSettingsCanvas })).Children(func() {
+				type paneView struct {
+					tab      SettingsTab
+					detailID uint64
+				}
+				ui.DynamicOn(func() paneView {
+					tab := splits.settingsTab.Get()
+					var detailID uint64
+					if tab == SettingsHosts {
+						if m := read().AddComputer; m != nil && m.Open {
+							detailID = m.ID
+						}
+					}
+					return paneView{tab: tab, detailID: detailID}
+				}, func(view paneView) {
+					if view.tab == SettingsHosts && view.detailID != 0 {
+						settingsHostDetailPane(read, palette, act, canvasPadding, closeSheet)
+						return
+					}
+					tab := view.tab
 					settingsHeader(read, palette, act, drafts, tab, canvasPadding, closeSheet)
 					settingsHairline(palette)
 					ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-						ui.Column().Style(s.Width(s.Fill), s.AlignSelf(s.Center), s.MaxWidth(func() s.Length { return s.Px(720 + 2*canvasPadding()) }), s.Gap(24),
+						ui.Column().Style(s.Width(s.Fill), s.AlignSelf(s.Center), s.MaxWidth(func() s.Length { return s.Px(720 + 2*canvasPadding()) }), s.Gap(20),
 							s.Dynamic(func() s.Attr {
 								if width() < 900 {
 									return s.Padding(20, 24, 24, 24)
@@ -219,48 +281,27 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 									return
 								}
 								switch tab {
+								case SettingsHosts:
+									settingsRemote(read, palette, act, drafts, value)
+								case SettingsGitAuth:
+									settingsGitAuth(read, palette, act, value)
 								case SettingsAppearance:
 									settingsAppearance(read, palette, act, value, contentWidth)
 								case SettingsShortcuts:
 									settingsShortcuts(read, palette, act, recordingShortcut, value)
-								case SettingsGitAuth:
-									settingsGitAuth(read, palette, act, value)
-								case SettingsRemote:
-									settingsRemote(read, palette, act, value)
 								default:
-									settingsFields(read, palette, act, drafts, tab, closeSheet, value, contentWidth)
+									settingsFields(read, palette, act, drafts, tab, value, contentWidth)
 								}
 							})
 						})
 					})
-					if tab >= SettingsWorkspace && tab <= SettingsHealth {
+					if settingsHasDrafts(tab) {
 						settingsFooter(read, palette, act, drafts, tab)
 					}
 				})
 			})
 		})
 	})
-}
-
-func settingsRailBg(p theme.Palette) s.Color {
-	if p.Dark {
-		return s.Hex("#14161B")
-	}
-	return s.Hex("#F1F3F6")
-}
-
-func settingsCanvasBg(p theme.Palette) s.Color {
-	if p.Dark {
-		return s.Hex("#191B21")
-	}
-	return s.Hex("#F7F8FA")
-}
-
-func settingsCardBg(p theme.Palette) s.Color {
-	if p.Dark {
-		return s.Hex("#20232B")
-	}
-	return s.Hex("#FFFFFF")
 }
 
 func settingsSheetStyle(palette settingsPalette) s.Attr {
@@ -270,11 +311,7 @@ func settingsSheetStyle(palette settingsPalette) s.Attr {
 func settingsHeader(read func() *ViewModel, palette settingsPalette, act Actions, drafts *settingsDrafts, tab SettingsTab, pad func() float32, close func()) {
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.NoShrink(true),
 		palette.style(func(p theme.Palette) s.Attr {
-			bg := s.RGBA(255, 255, 255, 0.55)
-			if p.Dark {
-				bg = s.RGBA(255, 255, 255, 0.015)
-			}
-			return s.Of(s.Height(max(60, min(p.FontModalTitle*2+30, 72))), s.Padding(0, pad()), s.Background(bg))
+			return s.Of(s.Height(max(60, min(p.FontModalTitle*2+30, 72))), s.Padding(0, pad()), s.Background(p.BgSettingsCanvas))
 		})).Children(func() {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
 			ui.Text(settingsTitles[tab]).Style(s.SingleLine(true), s.Ellipsis("…"), s.FontWeight(s.Semibold),
@@ -289,9 +326,9 @@ func settingsHeader(read func() *ViewModel, palette settingsPalette, act Actions
 			p, cfg := palette(), settingsConfig(read)
 			switch {
 			case drafts.needsRescan(cfg, tab):
-				Badge(p, "• Rescan needed", p.Modified, p.Modified.Alpha(.12))
+				Badge(p, "Rescan needed", p.Modified, p.Modified.Alpha(.12))
 			case drafts.dirty(cfg, tab):
-				Badge(p, "• Unsaved", p.Accent, p.AccentSubtle)
+				Badge(p, "Unsaved", p.Accent, p.AccentSubtle)
 			case tab == SettingsAppearance || tab == SettingsShortcuts:
 				ui.Row().Style(s.Align(s.Center), s.Gap(5), s.NoShrink(true)).Children(func() {
 					vecCheck(p.HealthOK)
@@ -323,9 +360,14 @@ func settingsGroveMark(palette settingsPalette, size float32) {
 	ui.Watch(func() s.Color { return palette().Accent }, func(_, _ s.Color) { mark.Repaint() })
 }
 
+func settingsVersionLabel(vm *ViewModel) string {
+	ver := cmp.Or(vm.AppVersion, server.DefaultVersion)
+	return "Grove v" + strings.TrimPrefix(strings.TrimSpace(ver), "v")
+}
+
 func settingsRail(read func() *ViewModel, palette settingsPalette, act Actions, splits *SplitState, drafts *settingsDrafts, query *ui.Signal[string], width func() float32) {
-	ui.Column().Style(s.Width(func() s.Length { return s.Px(width()) }), s.Height(s.Fill), s.NoShrink(true), s.Padding(18, 12, 14, 12), s.Gap(4),
-		s.Background(func() s.Color { return settingsRailBg(palette()) })).Children(func() {
+	ui.Column().Style(s.Width(func() s.Length { return s.Px(width()) }), s.Height(s.Fill), s.NoShrink(true), s.Padding(18, 12, 14, 12), s.Gap(2),
+		s.Background(func() s.Color { return palette().BgSettingsRail })).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Padding(0, 4, 10, 4)).Children(func() {
 			settingsGroveMark(palette, 24)
 			ui.Text("Settings").Style(s.Grow(1), s.FontWeight(s.Semibold), palette.style(func(p theme.Palette) s.Attr {
@@ -338,92 +380,88 @@ func settingsRail(read func() *ViewModel, palette settingsPalette, act Actions, 
 			entry.Label("Filter settings").Style(s.Width(s.Fill), settingsInputStyle(palette, false),
 				s.Height(30), s.Padding(0, 8, 0, 26), s.Radius(7), s.FontSize(func() float32 { return min(palette().FontBodySm, 13) }),
 				palette.style(func(p theme.Palette) s.Attr {
-					focusBorder := s.RGBA(15, 23, 42, 0.24)
-					if p.Dark {
-						focusBorder = s.RGBA(255, 255, 255, 0.22)
-					}
-					return s.Focused(s.BorderColor(focusBorder))
+					return s.Focused(s.BorderColor(p.BorderStrong))
 				}))
 			ui.Effect(func() {
 				p := palette()
-				if p.Dark {
-					entry.FocusRingColor(s.RGBA(255, 255, 255, 0.14)).FocusRingOffset(0)
-				} else {
-					entry.FocusRingColor(s.RGBA(15, 23, 42, 0.14)).FocusRingOffset(0)
-				}
+				entry.FocusRingColor(p.BorderFocus.Alpha(0.35)).FocusRingOffset(0)
 			})
 			ui.Box().Style(s.Position(s.Absolute), s.Left(8), s.Top(8)).Children(func() {
 				ui.DynamicOn(func() s.Color { return palette().TextMuted }, func(c s.Color) { vecSearch(c) })
 			})
 		})
-		for tab := SettingsAppearance; tab <= SettingsRemote; tab++ {
-			if tab == SettingsAppearance {
-				settingsCaption(palette, "PREFERENCES").Style(s.Margin(14, 0, 4, 6), s.FontSize(10), s.FontWeight(s.Semibold), s.LetterSpacing(.8))
+		for gi, group := range settingsNavGroups {
+			topMargin := float32(14)
+			if gi == 0 {
+				topMargin = 12
 			}
-			active := func() bool { return splits.settingsTab.Get() == tab }
-			hits := func() int { return settingsSearchCount(read, tab, query.Get()) }
-			ui.ButtonBase().Label(settingsTitles[tab]).AccessSelected(active).OnClick(func() { splits.setSettingsTab(tab, act) }).
-				Style(s.Width(s.Fill), s.Padding(0, 9), s.Gap(8), s.Radius(7), s.BorderWidth(1), s.Align(s.Center), s.Justify(s.Start),
-					s.Cursor(s.CursorPointer), controlTransition(), palette.style(func(p theme.Palette) s.Attr {
-						bg, border, hover := s.Transparent, s.Transparent, p.BgHover
-						var shadow []s.BoxShadow
+			settingsCaption(palette, group.title).Style(s.Margin(topMargin, 0, 4, 8), s.FontSize(11), s.FontWeight(s.Medium))
+			for _, t := range group.tabs {
+				tab := t
+				active := func() bool { return splits.settingsTab.Get() == tab }
+				hits := func() int { return settingsSearchCount(read, tab, query.Get()) }
+				ui.ButtonBase().Label(settingsTitles[tab]).AccessSelected(active).OnClick(func() {
+					if tab != SettingsHosts && read().AddComputer != nil {
+						safeCall(act.CloseAddComputer)
+					}
+					splits.setSettingsTab(tab, act)
+				}).
+					Style(s.Width(s.Fill), s.Padding(0, 9), s.Gap(8), s.Radius(7), s.BorderWidth(1), s.Align(s.Center), s.Justify(s.Start),
+						s.Cursor(s.CursorPointer), controlTransition(), palette.style(func(p theme.Palette) s.Attr {
+							bg, border, hover := s.Transparent, s.Transparent, p.BgHover
+							var shadow []s.BoxShadow
+							if active() {
+								bg, hover = p.BgCard, p.BgCard
+								border = p.BorderHairline
+								shadow = controlShadowFor(p)
+							}
+							return s.Of(s.Height(max(32, min(p.RepoRowHeight+4, 36))), s.Background(bg), s.BorderColor(border),
+								s.Shadow(shadow), s.Hover(s.Background(hover)))
+						})).Children(func() {
+					fg := func() s.Color {
 						if active() {
-							if p.Dark {
-								bg, hover = s.Hex("#222630"), s.Hex("#222630")
-								border = s.RGBA(255, 255, 255, 0.09)
-								shadow = darkControlShadow
-							} else {
-								bg, hover = s.Hex("#FFFFFF"), s.Hex("#FFFFFF")
-								border = s.RGBA(15, 23, 42, 0.08)
-								shadow = lightControlShadow
-							}
+							return palette().Accent
 						}
-						return s.Of(s.Height(max(34, min(p.RepoRowHeight+6, 38))), s.Background(bg), s.BorderColor(border),
-							s.Shadow(shadow), s.Hover(s.Background(hover)))
-					})).Children(func() {
-				fg := func() s.Color {
-					if active() {
-						return palette().Accent
+						return palette().TextMuted
 					}
-					return palette().TextMuted
-				}
-				if tab == SettingsRemote {
-					ui.DynamicOn(fg, func(c s.Color) { vecRemoteGlobe(c) })
-				} else {
-					icon := ui.Box().Style(s.Width(14), s.Height(14), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
-						drawSettingsGlyph(p, r, tab, fg())
-					})
-					ui.Watch(fg, func(_, _ s.Color) { icon.Repaint() })
-				}
-				ui.Text(settingsTitles[tab]).Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"), palette.style(func(p theme.Palette) s.Attr {
-					color, weight := p.TextSecondary, s.Medium
-					if active() {
-						color, weight = p.TextPrimary, s.Semibold
-					} else if strings.TrimSpace(query.Get()) != "" && hits() == 0 {
-						color = p.TextMuted
-					}
-					return s.Of(s.FontSize(min(p.FontBodySm, 14)), s.TextColor(color), s.FontWeight(weight))
-				}))
-				ui.Show(func() bool { return drafts.dirty(settingsConfig(read), tab) }, func() {
-					ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.NoShrink(true), s.Background(func() s.Color { return palette().Accent }))
-				})
-				ui.DynamicOn(func() int {
-					if strings.TrimSpace(query.Get()) == "" {
-						return -1
-					}
-					return hits()
-				}, func(count int) {
-					if count > 0 {
-						settingsUnit(palette, func() string { return strconv.Itoa(count) }).Style(s.FontSize(10), s.Padding(1, 4))
-					} else if count < 0 && tab == SettingsShortcuts {
-						ui.DynamicOn(func() string { return ResolveShortcutsFor(read()).Display(CmdKeyboardShortcuts) }, func(keys string) {
-							if keys != "" {
-								settingsCaption(palette, keys).Style(s.FontSize(10), s.NoShrink(true))
-							}
+					if tab == SettingsHosts {
+						ui.DynamicOn(fg, func(c s.Color) { vecRemoteGlobe(c) })
+					} else {
+						icon := ui.Box().Style(s.Width(14), s.Height(14), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+							drawSettingsGlyph(p, r, tab, fg())
 						})
+						ui.Watch(fg, func(_, _ s.Color) { icon.Repaint() })
 					}
+					ui.Text(settingsTitles[tab]).Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.Ellipsis("…"), palette.style(func(p theme.Palette) s.Attr {
+						color, weight := p.TextSecondary, s.Medium
+						if active() {
+							color, weight = p.TextPrimary, s.Semibold
+						} else if strings.TrimSpace(query.Get()) != "" && hits() == 0 {
+							color = p.TextMuted
+						}
+						return s.Of(s.FontSize(min(p.FontBodySm, 14)), s.TextColor(color), s.FontWeight(weight))
+					}))
+					ui.Show(func() bool { return drafts.dirty(settingsConfig(read), tab) }, func() {
+						ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.NoShrink(true), s.Background(func() s.Color { return palette().Accent }))
+					})
+					ui.DynamicOn(func() int {
+						if strings.TrimSpace(query.Get()) == "" {
+							return -1
+						}
+						return hits()
+					}, func(count int) {
+						if count > 0 {
+							settingsUnit(palette, func() string { return strconv.Itoa(count) }).Style(s.FontSize(10), s.Padding(1, 4))
+						} else if count < 0 && tab == SettingsShortcuts {
+							ui.DynamicOn(func() string { return ResolveShortcutsFor(read()).Display(CmdKeyboardShortcuts) }, func(keys string) {
+								if keys != "" {
+									settingsCaption(palette, keys).Style(s.FontSize(10), s.NoShrink(true))
+								}
+							})
+						}
+					})
 				})
-			})
+			}
 		}
 		ui.Box().Style(s.Grow(1))
 		settingsHairline(palette)
@@ -431,7 +469,7 @@ func settingsRail(read func() *ViewModel, palette settingsPalette, act Actions, 
 			settingsCaption(palette, func() string { return settingsDisplayPath(read().ConfigPath) }).
 				Tooltip(func() string { return cmp.Or(read().ConfigPath, settingsDefaultPath) }).
 				Style(s.Font(theme.FontMono), s.FontSize(10.5), s.SingleLine(true), s.Ellipsis("…"))
-			settingsCaption(palette, "Grove 2.0").Style(s.FontSize(10.5))
+			settingsCaption(palette, func() string { return settingsVersionLabel(read()) }).Style(s.FontSize(10.5))
 		})
 	})
 }
@@ -445,11 +483,7 @@ func drawSettingsGlyph(p *ui.Painter, r ui.Rect, tab SettingsTab, fg s.Color) {
 		right.MoveTo(x+7, y).LineTo(x+14, y).LineTo(x+14, y+14).LineTo(x+7, y+14).Close()
 		p.ClipPath(&right, func() { p.Fill(circle, fg, 6) })
 		p.Border(circle, fg, 1.25, 6)
-	case SettingsWorkspace:
-		p.Border(ui.Rect{X: x + 1, Y: y + 4, W: 12, H: 8}, fg, 1.25, 2)
-		p.Line(x+2, y+2, x+6, y+2, 1.25, fg)
-		p.Line(x+2, y+2, x+2, y+4, 1.25, fg)
-	case SettingsToolsDiff:
+	case SettingsWorkflowDiff:
 		p.Border(ui.Rect{X: x + 1, Y: y + 2, W: 12, H: 10}, fg, 1.25, 2)
 		p.Line(x+6, y+3, x+6, y+11, 1, fg)
 		p.Line(x+8, y+5, x+11, y+5, 1, fg)
@@ -503,8 +537,8 @@ func settingsCloseButton(palette settingsPalette, label string, danger bool, cli
 }
 
 func settingsSectionTitle(palette settingsPalette, title string) {
-	settingsCaption(palette, title).Style(s.FontWeight(s.Semibold), s.LetterSpacing(.7), s.FontSize(func() float32 {
-		return min(palette().FontCaption, 12)
+	ui.Text(title).Style(s.FontWeight(s.Semibold), palette.style(func(p theme.Palette) s.Attr {
+		return s.Of(s.FontSize(min(max(p.FontCaption+1, 12), 13)), s.TextColor(p.TextSecondary))
 	}))
 }
 
@@ -532,8 +566,8 @@ func settingsCardStyle(palette settingsPalette) s.Attr {
 		palette.style(func(p theme.Palette) s.Attr {
 			if p.Dark {
 				return s.Of(
-					s.Background(settingsCardBg(p)),
-					s.BorderColor(s.RGBA(255, 255, 255, 0.075)),
+					s.Background(p.BgCard),
+					s.BorderColor(p.BorderHairline),
 					s.Shadow([]s.BoxShadow{
 						{Y: 1, Blur: 3, Color: s.RGBA(0, 0, 0, 0.22)},
 						{Y: 1, Blur: 0, Color: s.RGBA(255, 255, 255, 0.045), Inset: true},
@@ -541,8 +575,8 @@ func settingsCardStyle(palette settingsPalette) s.Attr {
 				)
 			}
 			return s.Of(
-				s.Background(settingsCardBg(p)),
-				s.BorderColor(s.RGBA(15, 23, 42, 0.08)),
+				s.Background(p.BgCard),
+				s.BorderColor(p.BorderHairline),
 				s.Shadow(lightControlShadow),
 			)
 		}))
@@ -558,7 +592,7 @@ func settingsGroup(palette settingsPalette, title, hint string, rows ...func()) 
 				if i > 0 {
 					settingsHairline(palette)
 				}
-				ui.Column().Style(s.Width(s.Fill), s.Padding(14, 0)).Children(row)
+				ui.Column().Style(s.Width(s.Fill), s.Padding(13, 0)).Children(row)
 			}
 		})
 	})
@@ -587,7 +621,7 @@ func settingsKeycap(palette settingsPalette, keys string) {
 			if p.Dark {
 				return s.Of(
 					s.FontSize(min(p.FontCaption, 12)), s.TextColor(p.TextPrimary),
-					s.Background(s.Hex("#262A34")), s.BorderColor(s.RGBA(255, 255, 255, 0.12)),
+					s.Background(p.BgControl), s.BorderColor(p.BorderStrong),
 					s.Shadow([]s.BoxShadow{
 						{Y: 1, Color: s.RGBA(0, 0, 0, 0.35)},
 						{Y: 1, Color: s.RGBA(255, 255, 255, 0.08), Inset: true},
@@ -596,7 +630,7 @@ func settingsKeycap(palette settingsPalette, keys string) {
 			}
 			return s.Of(
 				s.FontSize(min(p.FontCaption, 12)), s.TextColor(p.TextPrimary),
-				s.Background(s.Hex("#FFFFFF")), s.BorderColor(s.RGBA(15, 23, 42, 0.14)),
+				s.Background(p.BgCard), s.BorderColor(p.BorderStrong),
 				s.Shadow(s.BoxShadow{Y: 1, Color: s.RGBA(15, 23, 42, 0.10)}),
 			)
 		}))

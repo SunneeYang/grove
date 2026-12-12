@@ -96,29 +96,64 @@ func TestSettingsGitAuthRendersAndDispatchesActions(t *testing.T) {
 		t.Fatal("Settings dialog not rendered")
 	}
 
-	// Verify Git Toolchain section renders.
-	for _, want := range []string{"GIT TOOLCHAIN", "git version 2.47.0", "git-lfs/3.6.0", "Bundled Git Not Installed"} {
+	// Verify local-scope notice & Git toolchain section renders without Custom Git Path.
+	for _, want := range []string{
+		"Applies to Git commands on this computer",
+		"Git toolchain",
+		"git version 2.47.0",
+		"git-lfs/3.6.0",
+	} {
 		if !tester.HasText(want) {
 			t.Fatalf("missing toolchain text %q", want)
 		}
 	}
+	if _, ok := tester.AccessByRole(ui.RoleTextField, "Custom Git Path"); ok {
+		t.Fatal("Custom Git Path input should be hidden when Git Source is not Custom")
+	}
 
-	// Verify Global Identity section and Save Identity button.
+	// Clicking System saves immediately without needing an Apply button.
+	v6Click(t, tester, "System")
+	if savedTab != SettingsGitAuth || savedGit.Source != config.GitSourceSystem {
+		t.Fatalf("System source did not auto-save: tab=%v git=%+v", savedTab, savedGit)
+	}
+	// Clicking Custom reveals Custom Git Path + Apply without immediately saving.
+	v6Click(t, tester, "Custom")
+	if _, ok := tester.AccessByRole(ui.RoleTextField, "Custom Git Path"); !ok {
+		t.Fatal("Custom Git Path input did not appear when Custom selected")
+	}
+	v6Click(t, tester, "Custom Git Path")
+	tester.Type("/opt/homebrew/bin/git")
+	v6Click(t, tester, "Apply")
+	if savedTab != SettingsGitAuth || savedGit.Source != config.GitSourceCustom || savedGit.GitPath != "/opt/homebrew/bin/git" {
+		t.Fatalf("Custom source Apply saved tab=%v git=%+v", savedTab, savedGit)
+	}
+
+	// Verify Global Identity section: Save Identity disabled when unchanged, enabled on edit.
 	scrollSettings := func(dy float32) {
 		tester.Scroll(ui.Point{X: panel.Bounds.X + panel.Bounds.W - 30, Y: panel.Bounds.Y + panel.Bounds.H/2}, 0, dy)
 	}
-	scrollSettings(220)
+	scrollSettings(180)
+	if btn, ok := tester.AccessByRole(ui.RoleButton, "Save Identity"); !ok || !btn.Disabled {
+		t.Fatalf("Save Identity should be disabled when unchanged: ok=%v disabled=%v", ok, btn.Disabled)
+	}
+	v6Click(t, tester, "Global Git Name")
+	tester.Key(ui.Cmd, ui.KeyA)
+	tester.Type("Grace Hopper")
 	v6Click(t, tester, "Save Identity")
-	if savedIdentity != ([2]string{"Ada Lovelace", "ada@example.com"}) {
-		t.Fatalf("savedIdentity = %v, want Ada Lovelace / ada@example.com", savedIdentity)
+	if savedIdentity != ([2]string{"Grace Hopper", "ada@example.com"}) {
+		t.Fatalf("savedIdentity = %v, want Grace Hopper / ada@example.com", savedIdentity)
 	}
 
-	// Verify HTTPS Credentials controls and immediate secret clearing on submit.
-	scrollSettings(280)
+	// Verify HTTPS Credentials drawer is collapsed by default and clears secret on submit.
+	scrollSettings(220)
+	if _, ok := tester.AccessByRole(ui.RoleTextField, "Host / URL"); ok {
+		t.Fatal("HTTPS credentials drawer should be collapsed by default")
+	}
 	v6Click(t, tester, "Enable OS Keychain")
 	if ensuredHelper != 1 {
 		t.Fatalf("ensuredHelper = %d, want 1", ensuredHelper)
 	}
+	v6Click(t, tester, "Manage HTTPS Credentials")
 	v6Click(t, tester, "Host / URL")
 	tester.Type("github.com")
 	v6Click(t, tester, "HTTPS Username")
@@ -134,10 +169,13 @@ func TestSettingsGitAuthRendersAndDispatchesActions(t *testing.T) {
 		t.Fatalf("Save to Keychain should be disabled after clearing secret, ok=%v disabled=%v", ok, btn.Disabled)
 	}
 
-	// Verify SSH Keys section: copy public key, set default, and test connection.
-	scrollSettings(520)
+	// Verify SSH Keys section: copy public key, set default, and expandable Test Connection drawer.
+	scrollSettings(420)
 	if !tester.HasText("id_ed25519") || !tester.HasText("ssh-ed25519") {
 		t.Fatal("SSH key entry not rendered")
+	}
+	if _, ok := tester.AccessByRole(ui.RoleTextField, "SSH Test Host"); ok {
+		t.Fatal("Test Connection drawer should be collapsed by default")
 	}
 	tester.SetClipboard("")
 	v6Click(t, tester, "Copy Public Key id_ed25519")
@@ -151,7 +189,8 @@ func TestSettingsGitAuthRendersAndDispatchesActions(t *testing.T) {
 	if savedTab != SettingsGitAuth || savedGit.SSHKeyPath != "/Users/ada/.ssh/id_ed25519" {
 		t.Fatalf("Use as Default saved tab=%v git=%+v", savedTab, savedGit)
 	}
-	scrollSettings(400)
+	v6Click(t, tester, "Toggle Test SSH Connection")
+	scrollSettings(180)
 	v6Click(t, tester, "Test")
 	if testedHost != "github.com" {
 		t.Fatalf("testedHost = %q, want github.com", testedHost)
