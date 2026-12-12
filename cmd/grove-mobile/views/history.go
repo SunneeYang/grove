@@ -274,7 +274,8 @@ func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobi
 			ui.ButtonBase().Label("查看历史文件 "+file.Path).OnClick(func() {
 				hooks.selection()
 				if act.ShowFile != nil {
-					act.ShowFile(state.Target, mobile.File{Path: file.Path, Commit: c.Hash}, state.Options)
+					next := mobile.File{Path: file.Path, Commit: c.Hash}
+					act.ShowFile(state.Target, next, fileOptionsForTarget(st, state.File, next, state.Options))
 				}
 			}).Style(
 				s.Width(s.Fill), s.MinHeight(54), s.Padding(6, 14), s.Gap(10),

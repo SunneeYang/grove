@@ -477,6 +477,13 @@ func (s *Service) finishPatch(ctx context.Context, repoPath string, result model
 		for i := range preview.Hunks {
 			preview.Hunks[i].Lines = slices.Clone(hunks[i].Lines)
 		}
+		if opts.OmitFullDocument {
+			preview.Raw = ""
+			preview.OldLines = nil
+			preview.NewLines = nil
+			preview.OldTokens = nil
+			preview.NewTokens = nil
+		}
 		opts.PublishPreview(preview)
 		published = true
 	}
@@ -673,6 +680,13 @@ func (s *Service) finishPatch(ctx context.Context, repoPath string, result model
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
+	}
+	if opts.OmitFullDocument {
+		result.Raw = ""
+		result.OldLines = nil
+		result.NewLines = nil
+		result.OldTokens = nil
+		result.NewTokens = nil
 	}
 	return result, nil
 }

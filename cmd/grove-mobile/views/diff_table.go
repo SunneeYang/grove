@@ -13,6 +13,14 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func fileOptionsFor(st *UIState, base mobile.Options) mobile.Options {
+	opts := base
+	if st != nil {
+		opts.AllTableRows = !st.TableChangedOnly.Peek()
+	}
+	return opts
+}
+
 func renderTableDiffView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, diff *model.FileDiff) {
 	table := diff.Table
 	if table == nil {
@@ -105,7 +113,13 @@ func renderTableDiffView(p theme.Palette, st *UIState, state mobile.State, act m
 		}
 		ui.ButtonBase().Label("仅看变化").AccessSelected(changedOnly).OnClick(func() {
 			hooks.selection()
-			st.TableChangedOnly.Set(!changedOnly)
+			nextChangedOnly := !changedOnly
+			st.TableChangedOnly.Set(nextChangedOnly)
+			if !nextChangedOnly && !state.Options.AllTableRows && act.ShowFile != nil {
+				opts := state.Options
+				opts.AllTableRows = true
+				act.ShowFile(state.Target, state.File, opts)
+			}
 		}).Style(
 			s.MinHeight(MinTouchTarget), s.Padding(0, 6), s.Gap(4), s.Align(s.Center), s.NoShrink(true),
 		).Children(func() {

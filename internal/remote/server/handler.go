@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"grove/internal/app"
 	"grove/internal/config"
@@ -49,8 +50,9 @@ type activeNetOp struct {
 }
 
 type activeSession struct {
-	handler *Handler
-	conn    *rpc.Conn
+	handler  *Handler
+	conn     *rpc.Conn
+	slimWire atomic.Bool
 
 	mu             sync.RWMutex
 	cfg            *config.Config
@@ -251,8 +253,10 @@ func (h *Handler) ServeConn(ctx context.Context, rwc io.ReadWriteCloser) error {
 	mux := rpc.NewMux()
 	sess.registerHandlers(mux)
 
-	conn := rpc.NewConn(rwc, rpc.WithMux(mux))
-	sess.conn = conn
+	// Bind sess.conn before NewConn starts readLoop so the first RPC (session.Hello) cannot race with it.
+	conn := rpc.NewConn(rwc, rpc.WithMux(mux), func(c *rpc.Conn) {
+		sess.conn = c
+	})
 
 	h.mu.Lock()
 	if h.closed {
@@ -883,15 +887,6 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 	wrap(MethodWorktreeRemoveChecked, removeWorktree)
 
 	// Diff methods.
-	streamPublish := func(req *rpc.Request, opts WireDiffOptions) func(model.FileDiff) {
-		if !opts.StreamPreview {
-			return nil
-		}
-		return func(preview model.FileDiff) {
-			_ = req.EmitStream(StreamDiffPreview, preview)
-		}
-	}
-
 	wrap(MethodDiffReviewChanges, func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[ReviewChangesReq](req)
 		if err != nil {
@@ -933,7 +928,12 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 			return nil, err
 		}
 		svc, _, _ := s.current()
-		return svc.Diff.GetFileDiff(ctx, resolved, p.FilePath, p.Opts.ToDiffOptions(streamPublish(req, p.Opts)))
+		publish, finalize := s.prepareDiffStream(req, p.Opts)
+		res, err := svc.Diff.GetFileDiff(ctx, resolved, p.FilePath, p.Opts.ToDiffOptions(publish))
+		if err != nil {
+			return res, err
+		}
+		return finalize(res), nil
 	})
 	wrap(MethodDiffGetCommitFiles, func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[CommitHashReq](req)
@@ -960,7 +960,12 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 			return nil, err
 		}
 		svc, _, _ := s.current()
-		return svc.Diff.GetCommitFileDiff(ctx, resolved, p.CommitHash, p.FilePath, p.Opts.ToDiffOptions(streamPublish(req, p.Opts)))
+		publish, finalize := s.prepareDiffStream(req, p.Opts)
+		res, err := svc.Diff.GetCommitFileDiff(ctx, resolved, p.CommitHash, p.FilePath, p.Opts.ToDiffOptions(publish))
+		if err != nil {
+			return res, err
+		}
+		return finalize(res), nil
 	})
 	wrap(MethodDiffGetRangeDiff, func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[RangeDiffReq](req)
@@ -987,7 +992,12 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 			return nil, err
 		}
 		svc, _, _ := s.current()
-		return svc.Diff.GetRangeFileDiff(ctx, resolved, p.FromRef, p.ToRef, p.FilePath, p.Opts.ToDiffOptions(streamPublish(req, p.Opts)))
+		publish, finalize := s.prepareDiffStream(req, p.Opts)
+		res, err := svc.Diff.GetRangeFileDiff(ctx, resolved, p.FromRef, p.ToRef, p.FilePath, p.Opts.ToDiffOptions(publish))
+		if err != nil {
+			return res, err
+		}
+		return finalize(res), nil
 	})
 	wrap(MethodDiffStageFiles, func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[FilePathsReq](req)
@@ -1118,7 +1128,14 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 			return nil, err
 		}
 		svc, _, _ := s.current()
-		return svc.History.ListCommits(ctx, resolved, p.Query)
+		items, err := svc.History.ListCommits(ctx, resolved, p.Query)
+		if err == nil && s.slimWire.Load() && len(items) > 0 {
+			items = slices.Clone(items)
+			for i := range items {
+				items[i].Graph = nil
+			}
+		}
+		return items, err
 	})
 	wrap(MethodHistoryGetCommitDetail, func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[CommitHashReq](req)
@@ -1157,7 +1174,12 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 			return nil, err
 		}
 		svc, _, _ := s.current()
-		return svc.History.GetCommitFileDiff(ctx, resolved, p.CommitHash, p.FilePath, p.Opts.ToDiffOptions(streamPublish(req, p.Opts)))
+		publish, finalize := s.prepareDiffStream(req, p.Opts)
+		res, err := svc.History.GetCommitFileDiff(ctx, resolved, p.CommitHash, p.FilePath, p.Opts.ToDiffOptions(publish))
+		if err != nil {
+			return res, err
+		}
+		return finalize(res), nil
 	})
 
 	// Branch methods.
@@ -1639,7 +1661,12 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 			return nil, err
 		}
 		svc, _, _ := s.current()
-		return svc.Stash.GetFileDiff(ctx, resolved, p.StashRef, p.FilePath, p.Opts.ToDiffOptions(streamPublish(req, p.Opts)))
+		publish, finalize := s.prepareDiffStream(req, p.Opts)
+		res, err := svc.Stash.GetFileDiff(ctx, resolved, p.StashRef, p.FilePath, p.Opts.ToDiffOptions(publish))
+		if err != nil {
+			return res, err
+		}
+		return finalize(res), nil
 	})
 
 	// GitFlow methods.
@@ -1964,6 +1991,18 @@ func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, e
 		}
 	}
 
+	caps := []string{"watcher", "lfs", "askpass", "health", rpc.CapabilityBatchOps}
+	useDeflate := slices.Contains(p.Capabilities, rpc.CapabilityDeflate)
+	useSlimWire := slices.Contains(p.Capabilities, rpc.CapabilitySlimWire)
+	s.conn.SetDeflate(useDeflate)
+	s.slimWire.Store(useSlimWire)
+	if useDeflate {
+		caps = append(caps, rpc.CapabilityDeflate)
+	}
+	if useSlimWire {
+		caps = append(caps, rpc.CapabilitySlimWire)
+	}
+
 	_, g, _ := s.current()
 	return rpc.HelloResponse{
 		ProtocolVersion: rpc.ProtocolVersion,
@@ -1973,7 +2012,88 @@ func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, e
 		PathSep:         string(os.PathSeparator),
 		Hostname:        s.handler.serverName,
 		DaemonManaged:   s.handler.daemonManaged,
-		Capabilities:    []string{"watcher", "lfs", "askpass", "health", rpc.CapabilityBatchOps},
+		Capabilities:    caps,
 		Roots:           g.Roots(),
 	}, nil
+}
+
+func (s *activeSession) prepareDiffStream(req *rpc.Request, opts WireDiffOptions) (func(model.FileDiff), func(model.FileDiff) any) {
+	if !s.slimWire.Load() {
+		var publish func(model.FileDiff)
+		if opts.StreamPreview {
+			publish = func(preview model.FileDiff) {
+				_ = req.EmitStream(StreamDiffPreview, preview)
+			}
+		}
+		return publish, func(res model.FileDiff) any { return res }
+	}
+
+	var (
+		mu           sync.Mutex
+		sentImageOld bool
+		sentImageNew bool
+		sentTablePtr *model.TableDiff
+	)
+	var publish func(model.FileDiff)
+	if opts.StreamPreview {
+		publish = func(preview model.FileDiff) {
+			preview.OldTokens = nil
+			preview.NewTokens = nil
+			if err := req.EmitStream(StreamDiffPreview, preview); err != nil {
+				return
+			}
+			mu.Lock()
+			if preview.Image != nil {
+				if preview.Image.Old != nil && len(preview.Image.Old.Data) > 0 {
+					sentImageOld = true
+				}
+				if preview.Image.New != nil && len(preview.Image.New.Data) > 0 {
+					sentImageNew = true
+				}
+			}
+			if preview.Table != nil {
+				sentTablePtr = preview.Table
+			}
+			mu.Unlock()
+		}
+	}
+	finalize := func(res model.FileDiff) any {
+		oldTokenRows := len(res.OldTokens)
+		newTokenRows := len(res.NewTokens)
+		res.OldTokens = nil
+		res.NewTokens = nil
+		mu.Lock()
+		imgOld, imgNew, tblPtr := sentImageOld, sentImageNew, sentTablePtr
+		mu.Unlock()
+		var omitImgOld, omitImgNew, omitTable bool
+		if (imgOld || imgNew) && res.Image != nil {
+			imgCopy := *res.Image
+			if imgOld && imgCopy.Old != nil {
+				oldCopy := *imgCopy.Old
+				oldCopy.Data = nil
+				imgCopy.Old = &oldCopy
+				omitImgOld = true
+			}
+			if imgNew && imgCopy.New != nil {
+				newCopy := *imgCopy.New
+				newCopy.Data = nil
+				imgCopy.New = &newCopy
+				omitImgNew = true
+			}
+			res.Image = &imgCopy
+		}
+		if tblPtr != nil && res.Table == tblPtr {
+			res.Table = nil
+			omitTable = true
+		}
+		return SlimFileDiff{
+			Diff:         &res,
+			OmitImageOld: omitImgOld,
+			OmitImageNew: omitImgNew,
+			OmitTable:    omitTable,
+			OldTokenRows: oldTokenRows,
+			NewTokenRows: newTokenRows,
+		}
+	}
+	return publish, finalize
 }

@@ -423,6 +423,10 @@ func compareIdenticalTableSheet(ctx context.Context, sheet tableSheet, maxBudget
 		return result, 0, err
 	}
 	result.KeyColumn = strings.Join(keys, " + ")
+	if opts.ChangedOnly {
+		result.Rows = []model.TableRow{}
+		return result, worst, nil
+	}
 	totalRows := len(h.rows)
 	cellSlab := make([]model.TableCell, totalRows*colCount)
 	result.Rows = make([]model.TableRow, totalRows)
@@ -649,6 +653,16 @@ func compareTableSheet(ctx context.Context, old, next tableSheet, maxBudget int,
 	}
 	if result.Status == "=" && result.Added+result.Removed+result.Modified+result.Moved+len(result.AddedColumns)+len(result.RemovedColumns) > 0 {
 		result.Status = "M"
+	}
+	if opts.ChangedOnly {
+		filtered := make([]model.TableRow, 0, min(len(result.Rows), result.Added+result.Removed+result.Modified+result.Moved))
+		for _, row := range result.Rows {
+			if row.Status != "=" || row.Moved {
+				row.Cells = slices.Clone(row.Cells)
+				filtered = append(filtered, row)
+			}
+		}
+		result.Rows = filtered
 	}
 	return result, worst, nil
 }

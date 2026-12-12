@@ -15,6 +15,16 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// fileOptionsForTarget adapts persisted view options for opening next, resetting
+// per-file Force when navigating to a different file or commit.
+func fileOptionsForTarget(st *UIState, current, next mobile.File, base mobile.Options) mobile.Options {
+	opts := fileOptionsFor(st, base)
+	if current.Path != next.Path || current.Commit != next.Commit {
+		opts.Force = false
+	}
+	return opts
+}
+
 func diffPaneView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, unfolded, focus bool, canvasWidth float32) {
 	readonly := state.File.Commit != ""
 	ui.Column().Style(
@@ -67,7 +77,7 @@ func diffPaneView(p theme.Palette, st *UIState, state mobile.State, act mobile.A
 
 		// Workspace bottom navigation & stage dock (Compact or Unfolded Focus Diff only; never in history).
 		if !readonly && (!unfolded || focus) {
-			renderDiffBottomDock(p, state, act, hooks)
+			renderDiffBottomDock(p, st, state, act, hooks)
 		}
 	})
 }
@@ -146,7 +156,7 @@ func renderDiffFileHeader(
 							if act.ShowFile != nil {
 								next := state.File
 								next.Staged = !next.Staged
-								act.ShowFile(state.Target, next, state.Options)
+								act.ShowFile(state.Target, next, fileOptionsForTarget(st, state.File, next, state.Options))
 							}
 						}).Style(s.Padding(1, 5), s.Radius(4), s.Background(p.AccentSubtle)).Children(func() {
 							ui.Text(label+" ⇄").Style(s.Font(theme.FontMono), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(p.Accent))
@@ -937,7 +947,7 @@ func isWordRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
 }
 
-func renderDiffBottomDock(p theme.Palette, state mobile.State, act mobile.Actions, hooks PlatformHooks) {
+func renderDiffBottomDock(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks) {
 	change, idx, ok := ChangeByPath(state.Changes, state.File.Path)
 	total := len(state.Changes)
 	allStaged := ok && change.Staged != nil && change.Unstaged == nil
@@ -959,7 +969,8 @@ func renderDiffBottomDock(p theme.Palette, state mobile.State, act mobile.Action
 		iconBtn(p, icBackChevron, 18, p.TextSecondary, "上一个文件", !ok || idx <= 0, func() {
 			if act.ShowFile != nil && idx > 0 {
 				prev := state.Changes[idx-1]
-				act.ShowFile(state.Target, mobile.File{Path: prev.Path, Staged: prev.Unstaged == nil}, state.Options)
+				file := mobile.File{Path: prev.Path, Staged: prev.Unstaged == nil}
+				act.ShowFile(state.Target, file, fileOptionsForTarget(st, state.File, file, state.Options))
 			}
 		})
 		posText := "—"
@@ -973,7 +984,8 @@ func renderDiffBottomDock(p theme.Palette, state mobile.State, act mobile.Action
 		iconBtn(p, icRightChevron, 18, p.TextSecondary, "下一个文件", !ok || idx >= total-1, func() {
 			if act.ShowFile != nil && idx >= 0 && idx < total-1 {
 				next := state.Changes[idx+1]
-				act.ShowFile(state.Target, mobile.File{Path: next.Path, Staged: next.Unstaged == nil}, state.Options)
+				file := mobile.File{Path: next.Path, Staged: next.Unstaged == nil}
+				act.ShowFile(state.Target, file, fileOptionsForTarget(st, state.File, file, state.Options))
 			}
 		})
 		ui.Box().Style(s.Grow(1)).Children(func() {

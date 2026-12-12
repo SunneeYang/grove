@@ -36,6 +36,7 @@ type Options struct {
 	Format                             string // table format
 	Keys                               []string
 	AlignByRow                         bool
+	AllTableRows                       bool
 }
 
 type Invitation struct {
