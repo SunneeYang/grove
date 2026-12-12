@@ -8,6 +8,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Handler processes an incoming RPC request and returns a JSON-marshalable result or an error.
@@ -85,8 +86,20 @@ func (m *Mux) lookup(method string) (Handler, bool) {
 	return h, ok
 }
 
-// Option configures a Conn before its read loop starts.
+// Option configures a Conn before its loops start.
 type Option func(*Conn)
+
+// DefaultWriteStallTimeout allows a frame one heartbeat interval to finish.
+const DefaultWriteStallTimeout = 15 * time.Second
+
+// WithWriteStallTimeout bounds a single frame write, independent of caller deadlines.
+func WithWriteStallTimeout(timeout time.Duration) Option {
+	return func(c *Conn) {
+		if timeout > 0 {
+			c.writeStallTimeout = timeout
+		}
+	}
+}
 
 // WithMux attaches a shared method router to the connection.
 func WithMux(mux *Mux) Option {
@@ -115,6 +128,8 @@ type callResult struct {
 }
 
 type pendingCall struct {
+	ctx      context.Context
+	writing  bool // guarded by Conn.mu, true once the writer takes the request
 	method   string
 	hasHook  bool
 	done     chan callResult
@@ -151,10 +166,18 @@ type eventItem struct {
 	payload json.RawMessage
 }
 
+type frameWrite struct {
+	body      []byte
+	requestID uint64
+	done      chan struct{}
+}
+
 // Conn multiplexes bidirectional RPC calls, streams, cancellations, and events over rwc.
 type Conn struct {
-	rwc     io.ReadWriteCloser
-	writeMu sync.Mutex
+	rwc               io.ReadWriteCloser
+	writes            chan frameWrite
+	writerDone        chan struct{}
+	writeStallTimeout time.Duration
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -182,21 +205,25 @@ type Conn struct {
 func NewConn(rwc io.ReadWriteCloser, opts ...Option) *Conn {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Conn{
-		rwc:       rwc,
-		ctx:       ctx,
-		cancel:    cancel,
-		mux:       NewMux(),
-		pending:   make(map[uint64]*pendingCall),
-		incoming:  make(map[uint64]context.CancelFunc),
-		eventCh:   make(chan struct{}, 1),
-		eventDone: make(chan struct{}),
-		done:      make(chan struct{}),
+		rwc:               rwc,
+		writes:            make(chan frameWrite, 64),
+		writerDone:        make(chan struct{}),
+		writeStallTimeout: DefaultWriteStallTimeout,
+		ctx:               ctx,
+		cancel:            cancel,
+		mux:               NewMux(),
+		pending:           make(map[uint64]*pendingCall),
+		incoming:          make(map[uint64]context.CancelFunc),
+		eventCh:           make(chan struct{}, 1),
+		eventDone:         make(chan struct{}),
+		done:              make(chan struct{}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
 	}
+	go c.writeLoop()
 	go c.eventLoop()
 	go c.readLoop()
 	return c
@@ -220,7 +247,7 @@ func (c *Conn) ActiveCallMethod(id uint64) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	call, ok := c.pending[id]
-	if !ok {
+	if !ok || !call.writing {
 		return "", false
 	}
 	return call.method, true
@@ -246,7 +273,12 @@ func (c *Conn) CallStream(ctx context.Context, method string, params, result any
 	}
 
 	id := c.nextID.Add(1)
+	body, err := encodeFrame(Frame{Type: FrameRequest, ID: id, Method: method, Params: rawParams})
+	if err != nil {
+		return err
+	}
 	call := &pendingCall{
+		ctx:      ctx,
 		method:   method,
 		hasHook:  onStream != nil,
 		done:     make(chan callResult, 1),
@@ -261,16 +293,15 @@ func (c *Conn) CallStream(ctx context.Context, method string, params, result any
 	c.pending[id] = call
 	c.mu.Unlock()
 
-	if err := c.writeFrame(Frame{
-		Type:   FrameRequest,
-		ID:     id,
-		Method: method,
-		Params: rawParams,
-	}); err != nil {
+	select {
+	case c.writes <- frameWrite{body: body, requestID: id}:
+	case <-c.ctx.Done():
+		return ErrConnClosed
+	case <-ctx.Done():
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
-		return err
+		return ctx.Err()
 	}
 
 	var res callResult
@@ -287,11 +318,16 @@ func (c *Conn) CallStream(ctx context.Context, method string, params, result any
 			goto finished
 		case <-ctx.Done():
 			c.mu.Lock()
+			cancel := c.pending[id] != nil && call.writing
 			delete(c.pending, id)
-			closed := c.closed
 			c.mu.Unlock()
-			if !closed {
-				_ = c.writeFrame(Frame{Type: FrameCancel, ID: id})
+			if cancel {
+				// Use the same FIFO, but never wait behind a stalled peer to cancel.
+				body, _ := encodeFrame(Frame{Type: FrameCancel, ID: id})
+				select {
+				case c.writes <- frameWrite{body: body}:
+				default:
+				}
 			}
 			return ctx.Err()
 		}
@@ -322,7 +358,7 @@ func (c *Conn) Notify(topic string, payload any) error {
 	})
 }
 
-// Done is closed once the connection read loop and event loop have exited.
+// Done is closed once the connection loops and handlers have exited.
 func (c *Conn) Done() <-chan struct{} {
 	return c.done
 }
@@ -368,21 +404,70 @@ func (c *Conn) shutdown(cause error) error {
 }
 
 func (c *Conn) writeFrame(frame Frame) error {
-	c.mu.Lock()
-	closed := c.closed
-	c.mu.Unlock()
-	if closed {
+	body, err := encodeFrame(frame)
+	if err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	select {
+	case c.writes <- frameWrite{body: body, done: done}:
+	case <-c.ctx.Done():
 		return ErrConnClosed
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	return WriteFrame(c.rwc, frame)
+	select {
+	case <-done:
+		return nil
+	case <-c.ctx.Done():
+		return ErrConnClosed
+	}
+}
+
+func (c *Conn) writeLoop() {
+	defer close(c.writerDone)
+	for {
+		var w frameWrite
+		select {
+		case <-c.ctx.Done():
+			return
+		case w = <-c.writes:
+		}
+		if c.ctx.Err() != nil {
+			return
+		}
+		if w.requestID != 0 {
+			c.mu.Lock()
+			call := c.pending[w.requestID]
+			if call == nil || call.ctx.Err() != nil {
+				c.mu.Unlock()
+				continue
+			}
+			call.writing = true
+			c.mu.Unlock()
+		}
+
+		// Once a frame starts, only connection shutdown may interrupt it.
+		timer := time.AfterFunc(c.writeStallTimeout, func() {
+			_ = c.shutdown(fmt.Errorf("rpc write stalled for %s", c.writeStallTimeout))
+		})
+		err := writeFrameBody(c.rwc, w.body)
+		if !timer.Stop() {
+			return
+		}
+		if err != nil {
+			_ = c.shutdown(err)
+			return
+		}
+		if w.done != nil {
+			close(w.done)
+		}
+	}
 }
 
 func (c *Conn) readLoop() {
 	defer func() {
 		c.handlersWG.Wait()
 		<-c.eventDone
+		<-c.writerDone
 		close(c.done)
 	}()
 

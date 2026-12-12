@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	groveapp "grove/internal/app"
 	"grove/internal/config"
@@ -29,17 +30,26 @@ type stdioReadWriteCloser struct {
 	cancel    context.CancelFunc
 }
 
-func (s *stdioReadWriteCloser) Read(p []byte) (int, error)  { return s.r.Read(p) }
-func (s *stdioReadWriteCloser) Write(p []byte) (int, error) { return s.w.Write(p) }
+func (s *stdioReadWriteCloser) Read(p []byte) (int, error) { return s.r.Read(p) }
+func (s *stdioReadWriteCloser) Write(p []byte) (int, error) {
+	// The daemon bridge copies directly to stdout without an RPC writer.
+	if f, ok := s.w.(*os.File); ok {
+		if err := f.SetWriteDeadline(time.Now().Add(rpc.DefaultWriteStallTimeout)); err != nil && !errors.Is(err, os.ErrNoDeadline) {
+			return 0, err
+		}
+	}
+	return s.w.Write(p)
+}
+
 func (s *stdioReadWriteCloser) Close() error {
 	s.closeOnce.Do(func() {
 		if s.cancel != nil {
 			s.cancel()
 		}
-		if c, ok := s.r.(io.Closer); ok && c != os.Stdin {
+		if c, ok := s.r.(io.Closer); ok {
 			_ = c.Close()
 		}
-		if c, ok := s.w.(io.Closer); ok && c != os.Stdout {
+		if c, ok := s.w.(io.Closer); ok {
 			_ = c.Close()
 		}
 	})
@@ -79,6 +89,15 @@ func runRemoteServe(ctx context.Context, opts cliOptions, stdin io.Reader, stdou
 		stdioCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		rwc := &stdioReadWriteCloser{r: stdin, w: stdout, cancel: cancel}
+		if stdin == os.Stdin && stdout == os.Stdout {
+			if rwc.r, err = rpc.StdioFile(os.Stdin); err != nil {
+				return err
+			}
+			if rwc.w, err = rpc.StdioFile(os.Stdout); err != nil {
+				_ = rwc.Close()
+				return err
+			}
+		}
 		return server.BridgeOrServeStdio(stdioCtx, cfg, rwc, opts.socket, nil)
 	}
 

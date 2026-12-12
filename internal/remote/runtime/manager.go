@@ -27,6 +27,7 @@ import (
 )
 
 type hostRuntime struct {
+	ctx    context.Context
 	cancel context.CancelFunc
 }
 
@@ -678,19 +679,23 @@ func (m *Manager) DisconnectHost(hostID string) {
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	oldSess := m.stopHostLocked(hid)
 	delete(m.hostRetrySec, hid)
 	delete(m.hostBuses, hid)
-	m.mu.Unlock()
-
-	if oldSess != nil {
-		_ = oldSess.Close()
-	}
 	m.hosts.Update(hid, func(s *app.HostSession) {
 		s.Services = nil
 		s.Status = app.HostOffline
 		s.LastError = ""
 	})
+	m.mu.Unlock()
+
+	if oldSess != nil {
+		_ = oldSess.Close()
+	}
 	m.notifyHostsChanged()
 }
 
@@ -741,7 +746,7 @@ func (m *Manager) startHostLocked(hc config.HostConfig) {
 		delete(m.hostRuntimes, hc.ID)
 	}
 	hostCtx, cancel := context.WithCancel(m.ctx)
-	rt := &hostRuntime{cancel: cancel}
+	rt := &hostRuntime{ctx: hostCtx, cancel: cancel}
 	m.hostRuntimes[hc.ID] = rt
 	hcCopy := cloneHostConfig(hc)
 	kind := strings.ToLower(strings.TrimSpace(hcCopy.Kind))
@@ -758,14 +763,16 @@ func (m *Manager) startHostLocked(hc config.HostConfig) {
 	})
 }
 
-func (m *Manager) onRemoteHostConnected(hostCtx context.Context, hostID string, rt *hostRuntime, sess *client.Session, svcs *app.Services) bool {
+func (m *Manager) onRemoteHostConnected(connectCtx context.Context, hostID string, rt *hostRuntime, sess *client.Session, svcs *app.Services) error {
 	var oldSess *client.Session
+	hostCtx := rt.ctx
 
 	m.mu.Lock()
-	if m.closed || hostCtx.Err() != nil || m.hostRuntimes[hostID] != rt {
+	err := cmp.Or(connectCtx.Err(), hostCtx.Err(), sess.Conn().Err())
+	if m.closed || err != nil || m.hostRuntimes[hostID] != rt {
 		m.mu.Unlock()
 		_ = sess.Close()
-		return false
+		return cmp.Or(err, context.Canceled)
 	}
 	if prev := m.remoteSessions[hostID]; prev != nil && prev != sess {
 		oldSess = prev
@@ -825,7 +832,7 @@ func (m *Manager) onRemoteHostConnected(hostCtx context.Context, hostID string, 
 
 	// Perform initial scan for this host (updates Repos & RepoOperations).
 	m.scanRemoteHost(hostCtx, hostID, svcs)
-	return true
+	return nil
 }
 
 func (m *Manager) onRemoteHostDisconnected(hostID string, rt *hostRuntime, status app.HostStatus, err error, nextDelay time.Duration) {
