@@ -25,6 +25,8 @@ type Controller struct {
 	life                     sync.Mutex
 	tasks                    sync.WaitGroup
 	stopWrite, historyCancel context.CancelFunc
+	detailCancel             context.CancelFunc
+	headMsgCancel            context.CancelFunc
 	foreground               context.Context
 	stopForeground           context.CancelFunc
 	stopEdit                 context.CancelFunc
@@ -45,6 +47,11 @@ type Controller struct {
 	fileCancel               context.CancelFunc
 	watchID                  uint64
 	fileID, historyID        uint64
+	detailID, headMsgID      uint64
+	loadingGraph             bool
+	loadingDetail            bool
+	graphReady               bool
+	historyRawSkip           int
 }
 
 // Map only the provider's explicit missing-secret sentinel to a missing
@@ -130,8 +137,8 @@ func (c *Controller) Snapshot() State {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := c.state
-	if s.Commit != nil || s.File.Commit != "" || s.LoadingHistory || s.Busy != "" {
-		s.CanWrite, s.CanPush = false, false
+	if s.Busy != "" {
+		s.CanWrite, s.CanPush, s.CanAmend = false, false, false
 	}
 	return s
 }
@@ -148,16 +155,38 @@ func (c *Controller) invalidate() {
 	if c.historyCancel != nil {
 		c.historyCancel()
 	}
+	if c.detailCancel != nil {
+		c.detailCancel()
+	}
+	if c.headMsgCancel != nil {
+		c.headMsgCancel()
+	}
 	if c.readCancel != nil {
 		c.readCancel()
 	}
 	if c.fileCancel != nil {
 		c.fileCancel()
 	}
-	c.fileID, c.historyID, c.watchID = c.next(), c.next(), c.next()
+	c.fileID, c.historyID, c.detailID, c.headMsgID, c.watchID = c.next(), c.next(), c.next(), c.next(), c.next()
+	c.loadingGraph, c.loadingDetail = false, false
 	s.Target.Version = c.next()
 	s.Loading, s.LoadingDiff, s.LoadingHistory = false, false, false
-	s.CanWrite, s.CanPush = false, false
+	s.LoadingCommitSHA = ""
+	s.CanWrite, s.CanPush, s.CanAmend = false, false, false
+	c.cancelPrompt()
+}
+
+// invalidateReview revokes pending write confirmations on a same-HEAD
+// background refresh without canceling an in-flight history or detail load.
+func (c *Controller) invalidateReview() {
+	s := &c.state
+	if c.readCancel != nil {
+		c.readCancel()
+	}
+	c.watchID = c.next()
+	s.Target.Version = c.next()
+	s.Loading = false
+	s.CanWrite, s.CanPush, s.CanAmend = false, false, false
 	c.cancelPrompt()
 }
 

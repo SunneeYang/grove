@@ -127,6 +127,7 @@ func makeFixtureState() mobile.State {
 		Upstream: "origin/feat/reconnect",
 		CanWrite: true,
 		CanPush:  true,
+		CanAmend: true,
 		Updated:  now,
 		Graph: []model.CommitItem{
 			{
@@ -257,26 +258,26 @@ func TestAdaptiveLayoutMath(t *testing.T) {
 	if got := views.ConstrainMasterWidth(320, 600); got != 210 {
 		t.Fatalf("width=600 master = %v, want 210", got)
 	}
-	// 733dp: max master = min(360, 733 - 473) = 260
-	if got := views.ConstrainMasterWidth(340, 733); got != 260 {
-		t.Fatalf("width=733 master = %v, want 260", got)
+	// 733dp: max master = min(360, 733 - 56 - 1 - 420) = 256
+	if got := views.ConstrainMasterWidth(340, 733); got != 256 {
+		t.Fatalf("width=733 master = %v, want 256", got)
 	}
-	// 838dp: default 260 leaves 838 - 52 - 260 - 1 = 525dp (< 560 => no split)
-	cw838 := views.DiffCanvasWidth(838, 260, true, false)
-	if cw838 != 525 || views.CanSideBySide(cw838) {
-		t.Fatalf("838 split canvas = %v, should not allow side-by-side", cw838)
+	// 838dp: default master 220 leaves 838 - 56 - 220 - 1 = 561dp (>= 560 => unlocks Split Diff by default!)
+	cw838 := views.DiffCanvasWidth(838, views.DefaultMasterWidth, true, false)
+	if cw838 != 561 || !views.CanSideBySide(cw838) {
+		t.Fatalf("838 default split canvas = %v, want 561 (>=560 side-by-side)", cw838)
 	}
-	// 838dp Focus Diff: 838 - 52 = 786dp (>= 560 => allows split)
-	if !views.CanSideBySide(views.DiffCanvasWidth(838, 260, true, true)) {
+	// 838dp Focus Diff: 838 - 56 = 782dp (>= 560 => allows split)
+	if !views.CanSideBySide(views.DiffCanvasWidth(838, views.DefaultMasterWidth, true, true)) {
 		t.Fatal("838 focus diff must allow side-by-side")
 	}
-	// 733dp Focus Diff: 733 - 52 = 681dp (>= 560 => allows split)
-	if !views.CanSideBySide(views.DiffCanvasWidth(733, 260, true, true)) {
+	// 733dp Focus Diff: 733 - 56 = 677dp (>= 560 => allows split)
+	if !views.CanSideBySide(views.DiffCanvasWidth(733, views.DefaultMasterWidth, true, true)) {
 		t.Fatal("733 focus diff must allow side-by-side")
 	}
-	// 945dp default split: 945 - 52 - 260 - 1 = 632dp (>= 560 => allows split)
-	if cw945 := views.DiffCanvasWidth(945, 260, true, false); cw945 != 632 || !views.CanSideBySide(cw945) {
-		t.Fatalf("945 split canvas = %v, must allow side-by-side", cw945)
+	// 945dp default split: 945 - 56 - 220 - 1 = 668dp (>= 560 => allows split)
+	if cw945 := views.DiffCanvasWidth(945, views.DefaultMasterWidth, true, false); cw945 != 668 || !views.CanSideBySide(cw945) {
+		t.Fatalf("945 split canvas = %v, want 668 (>=560 side-by-side)", cw945)
 	}
 }
 
@@ -331,19 +332,19 @@ func TestCompactToUnfoldedPreservesSelectionDraftAndPreferredWidth(t *testing.T)
 	}
 }
 
-func TestUnfoldedReposTreeAndSplitterDragCollapseAndReset(t *testing.T) {
+func TestUnfoldedDrawerSelectionAndSplitterDragCollapseAndReset(t *testing.T) {
 	s0 := makeFixtureState()
 	s0.File = mobile.File{Path: "internal/remote/session.go"}
 	s0.Diff = makeCodeDiff()
 	sig := ui.NewSignalFunc(s0, nil)
 	st := views.NewUIState(true)
-	st.Tab.Set(views.TabRepos)
+	st.Tab.Set(views.TabChanges)
 
 	var selectedRepo app.RepoKey
 	var openedFile mobile.File
 	var haptics int
 	act := mobile.Actions{
-		Select:   func(k app.RepoKey) { selectedRepo = k },
+		Select:   func(k app.RepoKey) error { selectedRepo = k; return nil },
 		ShowFile: func(_ mobile.Target, f mobile.File, _ mobile.Options) { openedFile = f },
 	}
 	hooks := views.PlatformHooks{
@@ -355,8 +356,14 @@ func TestUnfoldedReposTreeAndSplitterDragCollapseAndReset(t *testing.T) {
 	}, 838, 945)
 	tt.Frame()
 
-	// Unfolded Repos: tapping another repo calls Select, hides old repo content until settled,
-	// and STAYS on TabRepos (left tree + right changes).
+	// Open Workspace Drawer and select gridiff -> closes Drawer and lands immediately on TabHistory!
+	if err := tt.Click("打开仓库抽屉"); err != nil {
+		t.Fatalf("open workspace drawer: %v", err)
+	}
+	tt.Frame()
+	if !st.DrawerOpen.Peek() {
+		t.Fatal("expected DrawerOpen=true after clicking top capsule")
+	}
 	if err := tt.Click("gridiff main"); err != nil {
 		t.Fatalf("click repo gridiff: %v", err)
 	}
@@ -364,31 +371,34 @@ func TestUnfoldedReposTreeAndSplitterDragCollapseAndReset(t *testing.T) {
 	if selectedRepo.Path != "/Users/dev/gridiff" {
 		t.Fatalf("Select not called with gridiff, got %+v", selectedRepo)
 	}
-	if st.Tab.Peek() != views.TabRepos {
-		t.Fatalf("Unfolded repo tap should stay on TabRepos, got %v", st.Tab.Peek())
+	if st.DrawerOpen.Peek() {
+		t.Fatal("selecting a repo in Workspace Drawer must close Drawer")
 	}
-	if _, staleVisible := tt.Find("查看差异 internal/remote/session.go"); staleVisible {
-		t.Fatal("stale repo file must stay hidden while target switch is pending")
+	if st.Tab.Peek() != views.TabHistory {
+		t.Fatalf("selecting a repo must land immediately on TabHistory, got %v", st.Tab.Peek())
+	}
+	if _, staleVisible := tt.Find("提交 d83fa52 调整连接超时与错误提示"); staleVisible {
+		t.Fatal("stale repo history must stay hidden while target switch is pending")
 	}
 
-	// Simulate Select settling to gridiff so right pane shows the selected repo's changes.
+	// Simulate Select settling to gridiff, switch to TabChanges, open file diff
 	sGridiff := s0
 	sGridiff.Target = mobile.Target{Key: selectedRepo, Branch: "main", Head: "abc1234", Version: 8}
 	sGridiff.Repo.Name = "gridiff"
 	sGridiff.Repo.Path = selectedRepo.Path
 	sig.Set(sGridiff)
+	st.Tab.Set(views.TabChanges)
 	tt.Frame()
 
-	// Clicking a file in right Changes pane enters TabChanges + Diff review!
 	if err := tt.Click("查看差异 internal/remote/session.go"); err != nil {
-		t.Fatalf("click file in right pane: %v", err)
+		t.Fatalf("click file in changes pane: %v", err)
 	}
 	tt.Frame()
 	if openedFile.Path != "internal/remote/session.go" || st.Tab.Peek() != views.TabChanges {
 		t.Fatalf("expected file diff on TabChanges, got file=%+v tab=%v", openedFile, st.Tab.Peek())
 	}
 
-	// Drag touch splitter right to 320dp
+	// Drag touch splitter right +60dp from DefaultMasterWidth (220 -> 280)
 	splitRect, ok := tt.Find("调整列表宽度")
 	if !ok {
 		t.Fatal("splitter separator not found")
@@ -396,24 +406,24 @@ func TestUnfoldedReposTreeAndSplitterDragCollapseAndReset(t *testing.T) {
 	mid := ui.Point{X: splitRect.X + splitRect.W/2, Y: splitRect.Y + splitRect.H/2}
 	tt.Drag(mid, ui.Point{X: mid.X + 60, Y: mid.Y})
 	tt.Frame()
-	if st.PreferredMaster.Peek() != 320 {
-		t.Fatalf("after drag +60, PreferredMaster = %v, want 320", st.PreferredMaster.Peek())
+	if st.PreferredMaster.Peek() != 280 {
+		t.Fatalf("after drag +60, PreferredMaster = %v, want 280", st.PreferredMaster.Peek())
 	}
 
-	// Double-click splitter resets to 260dp
+	// Double-click splitter resets to DefaultMasterWidth (220dp)
 	splitRect, _ = tt.Find("调整列表宽度")
 	mid = ui.Point{X: splitRect.X + splitRect.W/2, Y: splitRect.Y + splitRect.H/2}
 	tt.PressButton(mid, 0, 2)
 	tt.ReleaseButton(mid, 0)
 	tt.Frame()
-	if st.PreferredMaster.Peek() != 260 {
-		t.Fatalf("after double-click reset, PreferredMaster = %v, want 260", st.PreferredMaster.Peek())
+	if st.PreferredMaster.Peek() != views.DefaultMasterWidth {
+		t.Fatalf("after double-click reset, PreferredMaster = %v, want %v", st.PreferredMaster.Peek(), views.DefaultMasterWidth)
 	}
 
 	// Drag left past < 160dp threshold triggers haptic and snaps into Focus Diff mode!
 	splitRect, _ = tt.Find("调整列表宽度")
 	mid = ui.Point{X: splitRect.X + splitRect.W/2, Y: splitRect.Y + splitRect.H/2}
-	tt.Drag(mid, ui.Point{X: mid.X - 130, Y: mid.Y})
+	tt.Drag(mid, ui.Point{X: mid.X - 100, Y: mid.Y})
 	tt.Frame()
 	if !st.FocusDiff.Peek() {
 		t.Fatal("dragging splitter < 160dp must snap into FocusDiff mode")
@@ -478,15 +488,11 @@ func TestStagingBulkCommitDraftBehindGuardAndDiscardProtection(t *testing.T) {
 		t.Fatalf("Hunk index = %d, want 0", hunkIdx)
 	}
 
-	// Open Commit sheet -> default push is OFF, draft is preserved, submits captured target
-	if err := tt.Click("提交…"); err != nil {
-		t.Fatalf("open commit sheet: %v", err)
-	}
-	tt.Frame()
+	// Unfolded right-pane inline Commit Dock: default push is OFF, draft is preserved, submits target
 	st.SaveDraft(s0.Target.Key, "完善远端断线重试与超时")
 	tt.Frame()
-	if err := tt.Click("仅提交到 MacBook Pro"); err != nil {
-		t.Fatalf("submit commit: %v", err)
+	if err := tt.Click("仅提交 feat/reconnect · MacBook Pro"); err != nil {
+		t.Fatalf("submit commit via inline dock: %v", err)
 	}
 	if commitMsg != "完善远端断线重试与超时" || commitPush || commitTarget != s0.Target {
 		t.Fatalf("commit call = (%q, push=%v, tgt=%+v)", commitMsg, commitPush, commitTarget)
@@ -510,7 +516,7 @@ func TestStagingBulkCommitDraftBehindGuardAndDiscardProtection(t *testing.T) {
 	st.CommitPush.Set(true) // even if toggled on previously, behind must block push!
 	st.OpenSheet(views.SheetCommit, s2.Target)
 	tt.Frame()
-	if _, ok := tt.Find("提交并推送 · MacBook Pro"); ok {
+	if _, ok := tt.Find("提交并推送 MacBook Pro · origin/feat/reconnect (↑3)"); ok {
 		t.Fatal("push button must NOT be active when Behind > 0")
 	}
 	st.CloseSheet()
@@ -532,12 +538,12 @@ func TestStagingBulkCommitDraftBehindGuardAndDiscardProtection(t *testing.T) {
 		t.Fatalf("discard = (%q, %+v)", discardPath, discardTarget)
 	}
 
-	// Verify untracked file and fully staged file cannot be discarded
+	// Verify fully staged file cannot be discarded, while untracked file IS now discardable!
 	if ok, _ := views.CanDiscardChange(s2, s2.Changes[0]); ok {
 		t.Fatal("fully staged file must disable discard")
 	}
-	if ok, _ := views.CanDiscardChange(s2, s2.Changes[5]); ok {
-		t.Fatal("untracked file must disable discard")
+	if ok, _ := views.CanDiscardChange(s2, s2.Changes[5]); !ok {
+		t.Fatal("untracked file must allow discard in Proposal 2")
 	}
 	// Verify biometric protection blocks discard if biometric fails
 	st.BiometricForDanger.Set(true)
@@ -658,10 +664,11 @@ func TestViewportMatrixDarkAndLightAndOptionalCaptures(t *testing.T) {
 
 	scenarios := []scenario{
 		{
-			name: "compact-390x844-dark-repos",
+			name: "compact-390x844-dark-drawer",
 			w:    390, h: 844, dark: true,
 			setup: func(s *mobile.State, st *views.UIState) {
-				st.Tab.Set(views.TabRepos)
+				st.Tab.Set(views.TabHistory)
+				st.DrawerOpen.Set(true)
 				s.File = mobile.File{}
 			},
 		},
@@ -710,10 +717,10 @@ func TestViewportMatrixDarkAndLightAndOptionalCaptures(t *testing.T) {
 			},
 		},
 		{
-			name: "fold-733x827-dark-repos-split",
+			name: "fold-733x827-dark-refs-split",
 			w:    733, h: 827, dark: true,
 			setup: func(s *mobile.State, st *views.UIState) {
-				st.Tab.Set(views.TabRepos)
+				st.Tab.Set(views.TabRefs)
 				s.File = mobile.File{}
 			},
 		},
@@ -804,11 +811,10 @@ func TestViewportMatrixDarkAndLightAndOptionalCaptures(t *testing.T) {
 }
 
 func TestViewportBoundsSafeAreaAndTouchTargets(t *testing.T) {
-	// 1. Compact 390x844 Repos: top guardrail respects safe area top=12, bottom tab bar fills down to y=844
+	// 1. Compact 390x844 History (default tab): top guardrail respects safe area top=12, 3-tab bottom bar fills down to 834
 	{
 		s := makeFixtureState()
 		st := views.NewUIState(true)
-		st.Tab.Set(views.TabRepos)
 		sig := ui.NewSignalFunc(s, nil)
 		tt := ui.NewTester(func() {
 			views.Root(sig.Get, mobile.Actions{}, st, views.PlatformHooks{})
@@ -821,12 +827,10 @@ func TestViewportBoundsSafeAreaAndTouchTargets(t *testing.T) {
 			t.Fatalf("390x844 guardrail rect = %+v (ok=%v), want y=12, h=2", rail, ok)
 		}
 		tabBar, ok := tt.Find("底部导航栏")
-		// SafeArea bottom=10 means usable bottom edge is 844 - 10 = 834!
 		if !ok || tabBar.Y+tabBar.H < 833 || tabBar.Y+tabBar.H > 835 {
 			t.Fatalf("390x844 bottom tab bar rect = %+v (ok=%v), want bottom flush at 834", tabBar, ok)
 		}
-		// Check >= 44dp touch targets on worktree row, tab buttons, toolbar icons
-		for _, lbl := range []string{"grove feat/reconnect", "改动", "历史", "主机", "搜索仓库和分支", "刷新仓库"} {
+		for _, lbl := range []string{"打开仓库抽屉", "历史", "改动", "分支", "仓库同步操作", "刷新"} {
 			r, ok := tt.Find(lbl)
 			if !ok || r.H < 44 {
 				t.Fatalf("touch target %q rect = %+v (ok=%v), want H >= 44", lbl, r, ok)
@@ -884,19 +888,18 @@ func TestViewportBoundsSafeAreaAndTouchTargets(t *testing.T) {
 		tt.Frame()
 
 		navRail, ok := tt.Find("导航轨")
-		if !ok || navRail.W < 51.5 || navRail.W > 52.5 || navRail.Y+navRail.H < 934 || navRail.Y+navRail.H > 936 {
-			t.Fatalf("838x945 nav rail rect = %+v (ok=%v), want w=52 bottom=935", navRail, ok)
+		if !ok || navRail.W < 55.5 || navRail.W > 56.5 || navRail.Y+navRail.H < 934 || navRail.Y+navRail.H > 936 {
+			t.Fatalf("838x945 nav rail rect = %+v (ok=%v), want w=56 bottom=935", navRail, ok)
 		}
 		commitDock, ok := tt.Find("提交底栏")
 		if !ok || commitDock.Y+commitDock.H < 934 || commitDock.Y+commitDock.H > 936 {
 			t.Fatalf("838x945 commit dock rect = %+v (ok=%v), want bottom=935", commitDock, ok)
 		}
-		// Partial group must NOT show misleading duplicate "取消暂存 (2)" when Staged group already shows "取消全部暂存 (2)"
-		if _, ok := tt.Find("取消暂存 (2)"); ok {
-			t.Fatal("partial staged header must not display misleading repo-wide '取消暂存 (2)'")
-		}
 		if _, ok := tt.Find("全部取消 (2)"); !ok {
 			t.Fatal("staged header must display clear repo-wide '全部取消 (2)'")
+		}
+		if _, ok := tt.Find("全部暂存 (5)"); !ok {
+			t.Fatal("unstaged header must display clear repo-wide '全部暂存 (5)'")
 		}
 	}
 }

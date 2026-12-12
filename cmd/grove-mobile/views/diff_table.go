@@ -21,6 +21,21 @@ func fileOptionsFor(st *UIState, base mobile.Options) mobile.Options {
 	return opts
 }
 
+func activeTableSheet(table *model.TableDiff, chosen string) (int, *model.TableSheetDiff) {
+	if table == nil || len(table.Sheets) == 0 {
+		return -1, nil
+	}
+	sheetIdx := 0
+	if chosen != "" {
+		if idx := slices.IndexFunc(table.Sheets, func(sh model.TableSheetDiff) bool { return sh.Name == chosen }); idx >= 0 {
+			sheetIdx = idx
+		}
+	} else if idx := slices.IndexFunc(table.Sheets, func(sh model.TableSheetDiff) bool { return sh.Status != "=" }); idx >= 0 {
+		sheetIdx = idx
+	}
+	return sheetIdx, &table.Sheets[sheetIdx]
+}
+
 func renderTableDiffView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, diff *model.FileDiff) {
 	table := diff.Table
 	if table == nil {
@@ -40,16 +55,7 @@ func renderTableDiffView(p theme.Palette, st *UIState, state mobile.State, act m
 		return
 	}
 
-	// Pick active sheet
-	sheetIdx := 0
-	if chosen := st.TableSheet.Get(); chosen != "" {
-		if idx := slices.IndexFunc(table.Sheets, func(sh model.TableSheetDiff) bool { return sh.Name == chosen }); idx >= 0 {
-			sheetIdx = idx
-		}
-	} else if idx := slices.IndexFunc(table.Sheets, func(sh model.TableSheetDiff) bool { return sh.Status != "=" }); idx >= 0 {
-		sheetIdx = idx
-	}
-	sheet := &table.Sheets[sheetIdx]
+	sheetIdx, sheet := activeTableSheet(table, st.TableSheet.Get())
 
 	// Multi-sheet strip when workbook has >1 sheet
 	if len(table.Sheets) > 1 {

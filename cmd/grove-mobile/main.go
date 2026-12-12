@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"grove/cmd/grove-mobile/views"
+	"grove/internal/app"
 	"grove/internal/mobile"
 
 	"github.com/egoist/mygo"
@@ -58,6 +59,12 @@ func main() {
 		if err := os.MkdirAll(dataDir, 0o700); err != nil {
 			initErrSig.Set(fmt.Sprintf("无法创建应用私有数据目录：%v", err))
 			return
+		}
+		if saved := loadLastRepoKey(dataDir); saved.Path != "" {
+			uiState.LastRepoKey.Set(saved)
+		}
+		uiState.OnSaveLastRepo = func(key app.RepoKey) error {
+			return saveLastRepoKey(dataDir, key)
 		}
 
 		redraw := make(chan struct{}, 1)

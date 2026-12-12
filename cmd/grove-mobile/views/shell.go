@@ -39,9 +39,19 @@ func Root(read func() mobile.State, act mobile.Actions, st *UIState, hooks Platf
 			st.ShowToast(next)
 		}
 	})
+	ui.Watch(st.autoSelectExpired.Get, func(expired, _ bool) {
+		if expired {
+			st.SyncAndRunPending(ui.Untrack(read), act)
+		}
+	})
+	ui.Watch(st.resumeSeq.Get, func(seq, prev uint64) {
+		if seq != prev {
+			st.SyncAndRunPending(ui.Untrack(read), act)
+		}
+	})
 
 	// Track width only via Memo so height-only inset changes (Android/iOS soft keyboard IME)
-	// never trigger outer shell rebuilds or drop focus on inline inputs like RepoSearch.
+	// never trigger outer shell rebuilds or drop focus on inline inputs.
 	winW := ui.NewMemo(func() float32 {
 		w := size.Get().Width
 		if w <= 0 {
@@ -50,6 +60,15 @@ func Root(read func() mobile.State, act mobile.Actions, st *UIState, hooks Platf
 		return w
 	})
 	winWidth := winW.Get
+
+	// Memoized focus state so Unfolded root layout only rebuilds when focus actually flips,
+	// never on incoming Commit/Diff snapshots while typing in left-pane inputs.
+	unfoldedFocus := ui.NewMemo(func() bool {
+		if !IsUnfolded(winWidth()) || !st.FocusDiff.Get() {
+			return false
+		}
+		return tabShowsDiff(st.Tab.Get(), st.HasOpenFile.Get(), st.HasHistoryFile.Get())
+	})
 
 	root.Children(func() {
 		ui.Themed(func() *ui.Theme { return st.Palette().UITheme() }).
@@ -65,48 +84,50 @@ func Root(read func() mobile.State, act mobile.Actions, st *UIState, hooks Platf
 					})
 				})
 
-				// Structural shell: depends ONLY on layout mode, tab, focus, and navigation depth.
-				// Never calls read() directly so background snapshots and DraftText edits never
-				// destroy focused inputs or unmount overlays/splitters.
+				// Structural shell: on Unfolded, NEVER subscribes to detail/commit/file signals
+				// so delayed snapshots never rebuild left-pane search or commit inputs!
 				ui.Dynamic(func() {
 					p := st.Palette()
 					winW := winWidth()
 					unfolded := IsUnfolded(winW)
 					tab := st.Tab.Get()
-					hasFile := st.HasOpenFile.Get()
-					hasCommit := st.HasCommitDetail.Get()
-					hasHistFile := st.HasHistoryFile.Get()
-					activeDiff := tabShowsDiff(tab, hasFile, hasHistFile)
-					focus := unfolded && st.FocusDiff.Get() && activeDiff
-
-					masterWNow := func() float32 {
-						if !unfolded {
-							return 0
-						}
-						if st.DraggingSplit.Get() {
-							return ConstrainMasterWidth(st.MasterWidth.Get(), winW)
-						}
-						return ConstrainMasterWidth(st.PreferredMaster.Get(), winW)
-					}
 
 					ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
-						// Full-width 2dp Uplink Blue remote host guardrail (DESIGN_MOBILE.md §5.1)
+						// Full-width 2dp Uplink Blue remote host guardrail
 						ui.Box().Label("远端主机护栏").Style(
 							s.Width(s.Fill), s.Height(GuardrailHeight), s.Background(p.HostRemote), s.NoShrink(true),
 						)
 
 						if unfolded {
-							renderUnfoldedShell(p, read, act, st, hooks, tab, focus, hasHistFile, winW, masterWNow)
-						} else {
-							renderCompactShell(p, read, act, st, hooks, tab, activeDiff, hasCommit, winW)
+							focus := unfoldedFocus.Get()
+							masterWNow := func() float32 {
+								if st.DraggingSplit.Get() {
+									return ConstrainMasterWidth(st.MasterWidth.Get(), winW)
+								}
+								return ConstrainMasterWidth(st.PreferredMaster.Get(), winW)
+							}
+							renderUnfoldedShell(p, read, act, st, hooks, tab, focus, winW, masterWNow)
+							return
 						}
+
+						var inDiff, inCommitDetail bool
+						switch tab {
+						case TabHistory:
+							inDiff = st.HasHistoryFile.Get()
+							if !inDiff {
+								inCommitDetail = st.HasCommitDetail.Get() || st.HasLoadingCommit.Get()
+							}
+						case TabChanges:
+							inDiff = st.HasOpenFile.Get() && !st.HasHistoryFile.Get()
+						}
+						renderCompactShell(p, read, act, st, hooks, tab, inDiff, inCommitDetail, winW)
 					})
 				})
 
 				// Transient short-lived notice/local toast (mounted outside main Dynamic)
 				renderStatusToastHost(st)
 
-				// Modal sheets, invitation verification, and reverse AskPass overlays
+				// Workspace Drawer, modal sheets, invitation verification, and reverse AskPass overlays.
 				// Mounted in independent scopes so snapshots & typing NEVER drop focus!
 				renderAllOverlays(read, act, st, hooks)
 			})
@@ -116,7 +137,7 @@ func Root(read func() mobile.State, act mobile.Actions, st *UIState, hooks Platf
 }
 
 // tabShowsDiff scopes working-copy diffs strictly to TabChanges and history diffs strictly
-// to TabHistory so folding or switching to TabHosts/TabRepos never lets a cached file hijack them.
+// to TabHistory so folding or switching tabs never lets a cached file hijack them.
 func tabShowsDiff(tab Tab, hasFile, hasHistFile bool) bool {
 	switch tab {
 	case TabChanges:
@@ -129,13 +150,11 @@ func tabShowsDiff(tab Tab, hasFile, hasHistFile bool) bool {
 }
 
 func canSystemGoBack(st *UIState, winW float32) bool {
-	if st.RepoSearchOpen.Get() {
-		return true
-	}
 	unfolded := IsUnfolded(winW)
 	tab := st.Tab.Get()
 	hasFile := st.HasOpenFile.Get()
 	hasCommit := st.HasCommitDetail.Get()
+	hasLoadingCommit := st.HasLoadingCommit.Get()
 	hasHistFile := st.HasHistoryFile.Get()
 	activeDiff := tabShowsDiff(tab, hasFile, hasHistFile)
 
@@ -151,7 +170,7 @@ func canSystemGoBack(st *UIState, winW float32) bool {
 	if activeDiff {
 		return true
 	}
-	if tab == TabHistory && (hasCommit || st.historyDetailPending) {
+	if tab == TabHistory && (hasCommit || hasLoadingCommit) {
 		return true
 	}
 	return false
@@ -159,11 +178,6 @@ func canSystemGoBack(st *UIState, winW float32) bool {
 
 func performSystemBack(read func() mobile.State, act mobile.Actions, st *UIState, hooks PlatformHooks, winW float32) {
 	hooks.selection()
-	if st.RepoSearchOpen.Peek() {
-		st.RepoSearch.Set("")
-		st.RepoSearchOpen.Set(false)
-		return
-	}
 	state := ui.Untrack(read)
 	unfolded := IsUnfolded(winW)
 	tab := st.Tab.Peek()
@@ -190,8 +204,7 @@ func performSystemBack(read func() mobile.State, act mobile.Actions, st *UIState
 		}
 		return
 	}
-	if tab == TabHistory && (state.Commit != nil || st.historyDetailPending) {
-		st.historyDetailPending = false
+	if tab == TabHistory && (state.Commit != nil || state.LoadingCommitSHA != "") {
 		if act.Detail != nil {
 			act.Detail(state.Target, "")
 		}
@@ -202,11 +215,11 @@ func renderCompactShell(p theme.Palette, read func() mobile.State, act mobile.Ac
 	inCommitDetail := !inDiff && tab == TabHistory && hasCommit
 
 	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
-		// Top toolbar + global banners react to state snapshots
+		// Unified single-row 52dp top bar + global banners
 		ui.Dynamic(func() {
 			state := read()
 			renderToolbar(p, st, state, act, hooks, tab, false, inDiff, inCommitDetail)
-			renderGlobalBanners(p, st, state, act, tab, false)
+			renderGlobalBanners(p, st, state, act)
 		})
 
 		// Main content
@@ -226,36 +239,31 @@ func renderCompactShell(p theme.Palette, read func() mobile.State, act mobile.Ac
 					if renderTargetMismatchGuard(p, st, state, false) {
 						return
 					}
-					commitDetailView(p, st, state, act, hooks)
+					commitDetailView(p, st, state, act, hooks, false)
 				})
-			case tab == TabRepos:
-				// Mount search bar outside read() Dynamic so typing & snapshots never blur it!
-				renderReposPane(p, read, act, st, hooks, false)
+			case tab == TabHistory:
+				// Mount history search bar outside read() Dynamic so typing never drops focus!
+				renderHistoryPane(p, read, act, st, hooks, false)
 			case tab == TabChanges:
 				ui.Dynamic(func() {
 					state := read()
 					if renderTargetMismatchGuard(p, st, state, false) {
 						return
 					}
-					changesView(p, st, state, act, hooks, false, false)
+					changesView(p, st, state, act, hooks, false)
 				})
-			case tab == TabHistory:
+			case tab == TabRefs:
 				ui.Dynamic(func() {
 					state := read()
 					if renderTargetMismatchGuard(p, st, state, false) {
 						return
 					}
-					historyListView(p, st, state, act, hooks, false)
-				})
-			case tab == TabHosts:
-				ui.Dynamic(func() {
-					state := read()
-					hostsListView(p, st, state, act, hooks, false)
+					refsView(p, st, state, act, hooks, false)
 				})
 			}
 		})
 
-		// Bottom 4-Tab navigation bar (hidden when pushed into Diff for full-height reading!)
+		// Bottom 3-Tab single-repo navigation bar (hidden when pushed into Diff for full-height reading)
 		if !inDiff {
 			ui.Dynamic(func() {
 				state := read()
@@ -265,9 +273,9 @@ func renderCompactShell(p theme.Palette, read func() mobile.State, act mobile.Ac
 	})
 }
 
-func renderUnfoldedShell(p theme.Palette, read func() mobile.State, act mobile.Actions, st *UIState, hooks PlatformHooks, tab Tab, focus, hasHistFile bool, winW float32, masterWNow func() float32) {
+func renderUnfoldedShell(p theme.Palette, read func() mobile.State, act mobile.Actions, st *UIState, hooks PlatformHooks, tab Tab, focus bool, winW float32, masterWNow func() float32) {
 	ui.Row().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
-		// Full-height 52dp left navigation rail below the 2dp blue guardrail
+		// Full-height 56dp left navigation rail below the 2dp blue guardrail
 		ui.Dynamic(func() {
 			state := read()
 			renderUnfoldedRail(p, st, state, act, hooks, tab, focus)
@@ -282,36 +290,33 @@ func renderUnfoldedShell(p theme.Palette, read func() mobile.State, act mobile.A
 				ui.Dynamic(func() {
 					state := read()
 					renderToolbar(p, st, state, act, hooks, tab, true, false, false)
-					renderGlobalBanners(p, st, state, act, tab, true)
+					renderGlobalBanners(p, st, state, act)
 				})
-				switch tab {
-				case TabRepos:
-					renderReposPane(p, read, act, st, hooks, true)
-				case TabChanges:
-					ui.Dynamic(func() {
-						state := read()
-						if renderTargetMismatchGuard(p, st, state, false) {
-							return
-						}
-						changesView(p, st, state, act, hooks, true, false)
-					})
-				case TabHistory:
-					ui.Dynamic(func() {
-						state := read()
-						if renderTargetMismatchGuard(p, st, state, false) {
-							return
-						}
-						historyListView(p, st, state, act, hooks, true)
-					})
-				case TabHosts:
-					ui.Dynamic(func() {
-						state := read()
-						hostsListView(p, st, state, act, hooks, true)
-					})
-				}
+				// Right padding keeps trailing row action buttons clear of the 21dp splitter hit strip.
+				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(0, 10, 0, 0), s.Overflow(s.Clip)).Children(func() {
+					switch tab {
+					case TabHistory:
+						renderHistoryPane(p, read, act, st, hooks, true)
+					case TabChanges:
+						ui.Dynamic(func() {
+							state := read()
+							if renderTargetMismatchGuard(p, st, state, true) {
+								return
+							}
+							changesView(p, st, state, act, hooks, true)
+						})
+					case TabRefs:
+						ui.Dynamic(func() {
+							state := read()
+							if renderTargetMismatchGuard(p, st, state, true) {
+								return
+							}
+							refsView(p, st, state, act, hooks, true)
+						})
+					}
+				})
 			})
 
-			// Touch splitter with 1dp hairline, 3x32dp pill grabber, and 21dp horizontal axis-locked hit strip
 			renderTouchSplitter(p, read, act, st, hooks, winW, masterWNow)
 		}
 
@@ -319,43 +324,50 @@ func renderUnfoldedShell(p theme.Palette, read func() mobile.State, act mobile.A
 		ui.Column().Label("详情画布").Style(
 			s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0), s.Overflow(s.Clip),
 		).Children(func() {
-			ui.Dynamic(func() {
-				state := read()
-				canvasW := DiffCanvasWidth(winW, ConstrainMasterWidth(st.PreferredMaster.Get(), winW), true, focus)
-				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
-					switch {
-					case focus || (tab == TabChanges):
+			switch {
+			case focus || tab == TabChanges:
+				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
+					ui.Dynamic(func() {
+						state := read()
 						if renderTargetMismatchGuard(p, st, state, true) {
 							return
 						}
+						canvasW := DiffCanvasWidth(winW, ConstrainMasterWidth(st.PreferredMaster.Get(), winW), true, focus)
 						diffPaneView(p, st, state, act, hooks, true, focus, canvasW)
-					case tab == TabRepos:
-						// Unfolded Repos keeps repo tree on left and shows Changes on right!
-						if renderTargetMismatchGuard(p, st, state, true) {
-							return
-						}
-						changesView(p, st, state, act, hooks, true, true)
-					case tab == TabHistory:
-						if renderTargetMismatchGuard(p, st, state, true) {
-							return
-						}
-						if hasHistFile && state.File.Commit != "" && state.File.Path != "" {
-							diffPaneView(p, st, state, act, hooks, true, false, canvasW)
-						} else {
-							commitDetailView(p, st, state, act, hooks)
-						}
-					case tab == TabHosts:
-						hostDetailPane(p, st, state, act, hooks)
+					})
+				})
+				// Collapsible inline Commit Dock mounted outside read() Dynamic so TextArea keeps focus!
+				if !focus && tab == TabChanges {
+					renderInlineCommitDock(p, read, act, st, hooks)
+				}
+			case tab == TabHistory:
+				ui.Dynamic(func() {
+					state := read()
+					if renderTargetMismatchGuard(p, st, state, true) {
+						return
+					}
+					canvasW := DiffCanvasWidth(winW, ConstrainMasterWidth(st.PreferredMaster.Get(), winW), true, false)
+					if state.File.Commit != "" && state.File.Path != "" {
+						diffPaneView(p, st, state, act, hooks, true, false, canvasW)
+					} else {
+						commitDetailView(p, st, state, act, hooks, true)
 					}
 				})
-			})
+			case tab == TabRefs:
+				ui.Dynamic(func() {
+					state := read()
+					if renderTargetMismatchGuard(p, st, state, true) {
+						return
+					}
+					refsDetailPane(p, st, state, act, hooks)
+				})
+			}
 		})
 	})
 }
 
-// renderTargetMismatchGuard hides stale host/worktree content and disables writes whenever
-// HostScope or an in-flight Select does not yet match state.Target.
-func renderTargetMismatchGuard(p theme.Palette, st *UIState, state mobile.State, inDetailPane bool) bool {
+// renderTargetMismatchGuard hides stale repo content while a Select transition is in flight.
+func renderTargetMismatchGuard(p theme.Palette, st *UIState, state mobile.State, _ bool) bool {
 	mismatched, switching, hostName := st.TargetMismatch(state)
 	if !mismatched {
 		return false
@@ -368,36 +380,26 @@ func renderTargetMismatchGuard(p theme.Palette, st *UIState, state mobile.State,
 		emptyState(p, icSync, title, "等待远端快照同步完成后再显示内容并开放写操作。")
 		return true
 	}
-	// Host scope is set to host B, while state.Target still belongs to host A (e.g. B has 0 repos or is offline).
-	scopeID := st.HostScope.Peek()
-	h := HostByID(state.Hosts, scopeID)
-	title := "当前主机暂无可选仓库"
-	sub := "请从左侧仓库列表选择目标仓库，或切换到其他主机。"
-	if h != nil {
-		title = fmt.Sprintf("%s 暂无已打开仓库", HostDisplayName(h))
-		if len(h.Repos) == 0 {
-			sub = "该电脑当前未扫描到共享仓库，可在主机设置中检查共享目录或重新扫描。已隐藏其他主机的旧内容以防误写。"
-		} else if !HostIsOnline(h) {
-			sub = "该主机当前离线，已隐藏其他主机的旧内容以防误操作。"
-		} else {
-			sub = "请从左侧列表点选该主机上的仓库后再查看或操作。"
-		}
-	}
-	if inDetailPane && h != nil {
-		ui.Row().Style(
-			s.Width(s.Fill), s.MinHeight(40), s.Padding(0, 14), s.Gap(8),
-			s.Align(s.Center), s.NoShrink(true), s.Background(p.BgSidebar),
-			s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
-		).Children(func() {
-			hostIcon(h.Meta.OS, h.Meta.Kind).at(15, p.HostRemote)
-			ui.Text(HostDisplayName(h)).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(p.HostRemote), s.SingleLine(true))
-			statusDot(p, h.Status)
-			ui.Box().Style(s.Grow(1))
-			ui.Text(HostStatusLabel(h)).Style(s.Font(theme.FontMono), s.FontSize(11), s.TextColor(p.TextMuted), s.SingleLine(true))
+	return false
+}
+
+// renderNoRepoEmptyState renders a clear actionable empty screen when no repo is selected or no host is paired.
+func renderNoRepoEmptyState(p theme.Palette, st *UIState, state mobile.State, ic vecIcon, title string) {
+	if len(state.Hosts) == 0 {
+		emptyState(p, icQRScan, "尚未配对任何电脑", "配对桌面端 Grove 后即可查看仓库提交历史、改动与分支。")
+		ui.Row().Style(s.Width(s.Fill), s.Padding(0, 20, 20, 20), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+			primaryBtn(p, "配对新电脑", false, func() {
+				st.OpenSheet(SheetPair, state.Target)
+			})
 		})
+		return
 	}
-	emptyState(p, icRepoFolder, title, sub)
-	return true
+	emptyState(p, ic, title, "打开仓库抽屉选择任意已配对电脑上的仓库或工作树。")
+	ui.Row().Style(s.Width(s.Fill), s.Padding(0, 20, 20, 20), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+		primaryBtn(p, "打开仓库抽屉", false, func() {
+			st.DrawerOpen.Set(true)
+		})
+	})
 }
 
 func renderTouchSplitter(p theme.Palette, read func() mobile.State, act mobile.Actions, st *UIState, hooks PlatformHooks, winW float32, masterWNow func() float32) {
@@ -414,7 +416,6 @@ func renderTouchSplitter(p theme.Palette, read func() mobile.State, act mobile.A
 		return p.TextMuted
 	}
 
-	// Visual 1dp divider container holding a centered 21dp transparent touch hit target.
 	ui.Box().Style(s.Width(SplitterVisualWidth), s.Height(s.Fill), s.NoShrink(true), s.Background(lineCol)).Children(func() {
 		hit := ui.Box().Label("调整列表宽度").Role(ui.RoleSeparator).
 			DragAxis(s.Horizontal).
@@ -460,19 +461,13 @@ func renderTouchSplitter(p theme.Palette, read func() mobile.State, act mobile.A
 					if st.dragRawW < FocusCollapseSnap {
 						state := ui.Untrack(read)
 						mismatched, _, _ := st.TargetMismatch(state)
-						if !mismatched {
-							if state.File.Path != "" {
-								st.FocusDiff.Set(true)
-								return
-							}
-							if len(state.Changes) > 0 && act.ShowFile != nil {
-								first := state.Changes[0]
-								file := mobile.File{Path: first.Path, Staged: first.Unstaged == nil}
-								act.ShowFile(state.Target, file, fileOptionsForTarget(st, state.File, file, state.Options))
-								st.Tab.Set(TabChanges)
-								st.FocusDiff.Set(true)
-								return
-							}
+						tab := st.Tab.Peek()
+						hasFile := state.File.Path != ""
+						hasHistFile := state.File.Commit != "" && hasFile
+						// Only snap into FocusDiff when the detail pane is actually showing a Diff (never ghost FocusDiff on non-diff tabs!).
+						if !mismatched && tabShowsDiff(tab, hasFile, hasHistFile) {
+							st.FocusDiff.Set(true)
+							return
 						}
 					}
 					finalW := ConstrainMasterWidth(st.dragRawW, winW)
@@ -481,35 +476,42 @@ func renderTouchSplitter(p theme.Palette, read func() mobile.State, act mobile.A
 				}
 			})
 		hit.Children(func() {
-			// Centered 3x32dp vertical pill grabber
 			ui.Box().Style(s.Width(3), s.Height(32), s.Radius(2), s.Background(pillCol), s.NoShrink(true))
 		})
 	})
 }
 
 func renderToolbar(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, tab Tab, unfolded, inDiff, inCommitDetail bool) {
-	// Never show scope host when rendering an active Diff or Commit Detail; always show the real target host.
-	showScopeHost := !inDiff && !inCommitDetail && (tab == TabRepos || tab == TabHosts)
 	mismatched, _, _ := st.TargetMismatch(state)
 	var shownHost *runtime.HostSnapshot
-	if showScopeHost {
-		if scope := st.HostScope.Get(); scope != "" {
-			shownHost = HostByID(state.Hosts, scope)
-		}
-	} else if !mismatched {
+	if !mismatched {
 		shownHost = ActiveHost(state)
 	} else if pending := st.PendingTarget.Get(); pending.HostID != "" {
 		shownHost = HostByID(state.Hosts, pending.HostID)
-	} else if scope := st.HostScope.Get(); scope != "" {
-		shownHost = HostByID(state.Hosts, scope)
+	}
+
+	repoName := ""
+	branch := ""
+	if state.Target.Key.Path != "" && !mismatched {
+		repoName = state.Repo.Name
+		if repoName == "" {
+			repoName, _ = FileBaseAndDir(state.Target.Key.Path)
+		}
+		branch = state.Target.Branch
+		if branch == "" {
+			branch = state.Repo.Branch
+		}
+		if branch == "" && state.Repo.Detached {
+			branch = ShortSHA(state.Target.Head)
+		}
 	}
 
 	ui.Row().Style(
-		s.Width(s.Fill), s.MinHeight(ToolbarMinHeight), s.Padding(0, 6, 0, 10), s.Gap(4),
+		s.Width(s.Fill), s.MinHeight(ToolbarMinHeight), s.Padding(0, 6, 0, 8), s.Gap(4),
 		s.Align(s.Center), s.NoShrink(true), s.Background(p.BgPane),
 		s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 	).Children(func() {
-		// Compact back button when pushed into Diff or Commit Detail
+		// Left side: Back chevron when drilled in on Compact, else unified Drawer context capsule
 		if !unfolded && (inDiff || inCommitDetail) {
 			backLabel := "返回改动"
 			if inDiff && state.File.Commit != "" {
@@ -524,60 +526,87 @@ func renderToolbar(p theme.Palette, st *UIState, state mobile.State, act mobile.
 						act.ShowFile(state.Target, mobile.File{}, state.Options)
 					}
 				} else if inCommitDetail {
-					st.historyDetailPending = false
 					if act.Detail != nil {
 						act.Detail(state.Target, "")
 					}
 				}
 			})
+			ctxTitle := repoName
+			if branch != "" {
+				ctxTitle += " / " + branch
+			}
+			if shownHost != nil {
+				hostColorDot(p, shownHost.Meta.ID, 8)
+			}
+			ui.Text(ctxTitle).Style(
+				s.Grow(1), s.MinWidth(0), s.FontSize(13), s.FontWeight(s.Semibold),
+				s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"),
+			)
+		} else {
+			repoContextCapsule(p, shownHost, repoName, branch, len(state.Hosts) > 0, func() {
+				hooks.selection()
+				st.DrawerOpen.Set(true)
+			})
+			ui.Box().Style(s.Grow(1))
 		}
 
-		hostCapsule(p, shownHost, func() {
-			st.OpenSheet(SheetHostSwitch, state.Target)
-		})
-
-		ui.Box().Style(s.Grow(1))
-
-		if shownHost != nil {
-			ui.Row().Style(s.Gap(5), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-				statusDot(p, shownHost.Status)
-				ui.Text(HostStatusLabel(shownHost)).Style(
-					s.Font(theme.FontMono), s.FontSize(11), s.TextColor(p.TextMuted), s.SingleLine(true),
-				)
-			})
-		}
-
-		switch {
-		case tab == TabRepos && !inDiff:
-			iconBtn(p, icSearch, 18, p.TextSecondary, "搜索仓库和分支", false, func() {
-				open := !st.RepoSearchOpen.Peek()
-				st.RepoSearchOpen.Set(open)
-				if !open {
-					st.RepoSearch.Set("")
-				}
-			})
-			iconBtn(p, icRefresh, 18, p.TextSecondary, "刷新仓库", state.Loading, func() {
-				hooks.light()
-				if act.Refresh != nil {
-					act.Refresh(st.HostScope.Peek())
-				}
-			})
-		case tab == TabHosts && !inDiff:
-			iconBtn(p, icPlus, 19, p.Accent, "配对新电脑", false, func() {
+		// Right side: + 配对新电脑 when 0 hosts, else compact Sync capsule + Refresh
+		if len(state.Hosts) == 0 {
+			ui.ButtonBase().Label("配对新电脑").OnClick(func() {
 				hooks.light()
 				st.OpenSheet(SheetPair, state.Target)
+			}).Style(
+				s.MinHeight(MinTouchTarget), s.Padding(0, 10), s.Gap(5), s.Radius(8),
+				s.Align(s.Center), s.Justify(s.Center), s.Background(p.AccentSubtle), s.NoShrink(true),
+			).Children(func() {
+				icPlus.at(16, p.Accent)
+				ui.Text("配对新电脑").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.Accent), s.SingleLine(true))
 			})
-		case state.File.Commit == "" && !inCommitDetail:
-			iconBtn(p, icSync, 18, p.TextSecondary, "仓库同步操作", state.Target.Key.Path == "" || mismatched, func() {
+			return
+		}
+
+		if state.Target.Key.Path != "" && !mismatched && !inDiff && !inCommitDetail {
+			ui.ButtonBase().Label("仓库同步操作").OnClick(func() {
+				hooks.selection()
 				st.OpenSheet(SheetSync, state.Target)
+			}).Style(
+				s.MinHeight(MinTouchTarget), s.MinWidth(MinTouchTarget), s.Padding(0, 8), s.Gap(4),
+				s.Radius(8), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)),
+			).Children(func() {
+				if state.Repo.Ahead > 0 || state.Repo.Behind > 0 {
+					if state.Repo.Ahead > 0 {
+						ui.Text(fmt.Sprintf("↑%d", state.Repo.Ahead)).Style(
+							s.Font(theme.FontMono), s.FontSize(11.5), s.FontWeight(s.Semibold),
+							s.FontFeatures("tnum"), s.TextColor(p.Accent), s.SingleLine(true),
+						)
+					}
+					if state.Repo.Behind > 0 {
+						ui.Text(fmt.Sprintf("↓%d", state.Repo.Behind)).Style(
+							s.Font(theme.FontMono), s.FontSize(11.5), s.FontWeight(s.Semibold),
+							s.FontFeatures("tnum"), s.TextColor(p.Behind), s.SingleLine(true),
+						)
+					}
+				} else {
+					icSync.at(18, p.TextSecondary)
+				}
+			})
+		}
+
+		if !inDiff && !inCommitDetail && !unfolded {
+			iconBtn(p, icRefresh, 17, p.TextSecondary, "刷新", state.Loading, func() {
+				hooks.light()
+				if act.Refresh != nil {
+					act.Refresh(state.Target.Key.HostID)
+				}
 			})
 		}
 	})
 }
 
-func renderGlobalBanners(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, tab Tab, unfolded bool) {
+func renderGlobalBanners(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
 	mismatched, _, _ := st.TargetMismatch(state)
-	if tab != TabRepos && tab != TabHosts && !mismatched {
+	if !mismatched {
 		if h := ActiveHost(state); h != nil && !HostIsOnline(h) {
 			updated := ""
 			if !state.Updated.IsZero() {
@@ -590,6 +619,10 @@ func renderGlobalBanners(p theme.Palette, st *UIState, state mobile.State, act m
 			})
 		}
 	}
+	renderBusyAndErrorBanners(p, state)
+}
+
+func renderBusyAndErrorBanners(p theme.Palette, state mobile.State) {
 	if state.Busy != "" {
 		ui.Row().Style(
 			s.Width(s.Fill), s.MinHeight(34), s.Padding(0, 12), s.Gap(8),
@@ -623,10 +656,9 @@ func renderCompactTabBar(p theme.Palette, st *UIState, state mobile.State, act m
 		ic    vecIcon
 		badge int
 	}{
-		{TabRepos, "仓库", icTabRepos, 0},
-		{TabChanges, "改动", icTabChanges, changesBadge},
 		{TabHistory, "历史", icTabHistory, 0},
-		{TabHosts, "主机", icTabHosts, 0},
+		{TabChanges, "改动", icTabChanges, changesBadge},
+		{TabRefs, "分支", icBranch, 0},
 	}
 
 	ui.Row().Role(ui.RoleTabList).Label("底部导航栏").Style(
@@ -671,17 +703,23 @@ func renderUnfoldedRail(p theme.Palette, st *UIState, state mobile.State, act mo
 		ic    vecIcon
 		badge int
 	}{
-		{TabRepos, "仓库", icTabRepos, 0},
-		{TabChanges, "改动", icTabChanges, changesBadge},
 		{TabHistory, "历史", icTabHistory, 0},
-		{TabHosts, "主机", icTabHosts, 0},
+		{TabChanges, "改动", icTabChanges, changesBadge},
+		{TabRefs, "分支", icBranch, 0},
 	}
 
 	ui.Column().Role(ui.RoleTabList).Label("导航轨").Style(
 		s.Width(RailWidth), s.Height(s.Fill), s.NoShrink(true),
-		s.Padding(10, 0), s.Gap(4), s.Align(s.Center),
+		s.Padding(8, 0), s.Gap(4), s.Align(s.Center),
 		s.Background(p.BgSidebar), s.BorderWidth(0, 1, 0, 0), s.BorderColor(p.BorderHairline),
 	).Children(func() {
+		// Top ≡ button opens Workspace Drawer
+		iconBtn(p, icMenu, 20, p.HostRemote, "工作区抽屉按钮", false, func() {
+			hooks.selection()
+			st.DrawerOpen.Set(!st.DrawerOpen.Peek())
+		})
+		hairlineH(p)
+
 		for _, t := range tabs {
 			item := t
 			isSel := active == item.id && !focus
@@ -708,7 +746,15 @@ func renderUnfoldedRail(p theme.Palette, st *UIState, state mobile.State, act mo
 
 		ui.Box().Style(s.Grow(1))
 
-		// Quick appearance toggle at bottom of rail
+		// Bottom: Hosts, Settings, and Theme toggle
+		iconBtn(p, icTabHosts, 18, p.TextMuted, "主机管理与配对", false, func() {
+			hooks.selection()
+			st.OpenSheet(SheetHosts, state.Target)
+		})
+		iconBtn(p, icSettings, 18, p.TextMuted, "设置", false, func() {
+			hooks.selection()
+			st.OpenSheet(SheetSettings, state.Target)
+		})
 		dark := st.Dark.Get()
 		ic := icSun
 		lbl := "浅色模式"
@@ -728,23 +774,36 @@ func renderUnfoldedRail(p theme.Palette, st *UIState, state mobile.State, act mo
 
 func selectTab(st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, next Tab) {
 	hooks.selection()
-	prev := st.Tab.Peek()
 	st.Tab.Set(next)
 	if next != TabChanges && next != TabHistory {
 		st.FocusDiff.Set(false)
 	}
 	mismatched, _, _ := st.TargetMismatch(state)
+	if mismatched || state.Target.Key.Path == "" {
+		return
+	}
 
 	if next == TabHistory {
-		st.CancelHistoryExit()
-		if !mismatched && len(state.Graph) == 0 && !state.LoadingHistory && state.Target.Key.Path != "" && act.History != nil {
+		if len(state.Graph) == 0 && !state.LoadingHistory && act.History != nil {
 			act.History(state.Target, false)
 		}
 		return
 	}
-
-	// Leaving History (including fast exit before async Detail snapshot lands): record exit intent and clear Detail.
-	st.LeaveHistory(prev, state, act)
+	// Keep clearing history commit file active whenever entering TabChanges with File.Commit != "";
+	// dispatch only when target host is online & idle so offline -> reconnect converges cleanly.
+	if next == TabChanges && state.File.Commit != "" {
+		st.pendingClearHistoryFile = true
+		st.lastDispatchedClear = clearFileDispatchKey{}
+		if targetHostOnline(state) && !state.Loading && state.Busy == "" && act.ShowFile != nil {
+			st.lastDispatchedClear = clearFileDispatchKey{
+				Key:     state.Target.Key,
+				Version: state.Target.Version,
+				Commit:  state.File.Commit,
+				Online:  true,
+			}
+			act.ShowFile(state.Target, mobile.File{}, mobile.Options{})
+		}
+	}
 }
 
 func renderStatusToastHost(st *UIState) {

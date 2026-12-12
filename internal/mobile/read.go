@@ -23,14 +23,32 @@ var errStale = errors.New("目标或改动已变化，请重新审阅")
 const mobilePreviewMaxImageDim = 1280
 
 type review struct {
-	repo      model.RepoSummary
-	changes   []Change
-	branches  []model.BranchInfo
-	operation model.RepoOperationState
-	upstream  string
-	push      bool
-	digest    [32]byte
-	summary   diff.Review
+	repo               model.RepoSummary
+	changes            []Change
+	branches           []model.BranchInfo
+	stashes            []model.StashItem
+	stashErr           string
+	operation          model.RepoOperationState
+	upstream           string
+	headMessage        string
+	headMessageErr     string
+	push               bool
+	pushDisabledReason string
+	digest             [32]byte
+	summary            diff.Review
+}
+
+func canAmendState(s State) bool {
+	return s.CanWrite && s.CanPush && !s.Repo.Detached && s.Target.Branch != "" &&
+		s.Repo.Ahead >= 1 && s.Repo.Behind == 0 && !s.Operation.InProgress && !s.Operation.HasConflicts
+}
+
+func formatCommitMessage(item model.CommitItem) string {
+	body := strings.TrimRight(item.Body, "\r\n")
+	if strings.TrimSpace(body) == "" {
+		return item.Subject
+	}
+	return item.Subject + "\n\n" + body
 }
 
 func inspect(ctx context.Context, svc *app.Services, path string, scope checkScope) (review, error) {
@@ -40,6 +58,17 @@ func inspect(ctx context.Context, svc *app.Services, path string, scope checkSco
 	g.Go(func() error { var err error; r.repo, err = svc.Workspace.RefreshRepo(child, path); return err })
 	g.Go(func() error { var err error; r.operation, err = svc.Branch.OperationState(child, path); return err })
 	g.Go(func() error { var err error; r.branches, err = svc.Branch.ListBranches(child, path); return err })
+	if svc.Stash != nil {
+		g.Go(func() error {
+			items, err := svc.Stash.List(child, path)
+			if err != nil {
+				r.stashErr = err.Error()
+			} else {
+				r.stashes = items
+			}
+			return nil
+		})
+	}
 	if !scope.metadataOnly {
 		g.Go(func() error {
 			if v, ok := svc.Diff.(diff.Reviewer); ok {
@@ -64,15 +93,53 @@ func inspect(ctx context.Context, svc *app.Services, path string, scope checkSco
 	if r.repo.Path != path || r.repo.LastError != "" {
 		return r, errStale
 	}
-	for _, b := range r.branches {
+	if scope.headMessage && r.repo.HeadSHA != "" {
+		if svc.History == nil {
+			r.headMessageErr = "历史服务不可用，无法加载 HEAD 提交说明"
+		} else if item, err := svc.History.GetCommitDetail(ctx, path, r.repo.HeadSHA); err != nil {
+			r.headMessageErr = err.Error()
+		} else if item.Hash != r.repo.HeadSHA {
+			r.headMessageErr = errStale.Error()
+		} else {
+			r.headMessage = formatCommitMessage(item)
+		}
+	}
+	hasOrigin := slices.ContainsFunc(r.branches, func(ref model.BranchInfo) bool {
+		return ref.IsRemote && strings.HasPrefix(ref.FullRef, "refs/remotes/origin/")
+	})
+	var current *model.BranchInfo
+	for i := range r.branches {
+		b := &r.branches[i]
 		if b.IsCurrent {
 			if b.FullRef != "refs/heads/"+r.repo.Branch || !strings.HasPrefix(r.repo.HeadSHA, b.HeadSHA) {
 				return r, errStale
 			}
+			current = b
 			r.upstream = b.Upstream
-			r.push = b.UpstreamRef == "refs/remotes/origin/"+r.repo.Branch && r.repo.Behind == 0 && b.Behind == 0 &&
-				slices.ContainsFunc(r.branches, func(ref model.BranchInfo) bool { return ref.FullRef == b.UpstreamRef })
 		}
+	}
+	switch {
+	case r.operation.InProgress || r.operation.HasConflicts:
+		r.pushDisabledReason = "存在未完成的 Git 操作或冲突"
+	case r.repo.Detached || r.repo.Branch == "" || current == nil:
+		r.pushDisabledReason = "当前处于分离头指针状态，无法推送"
+	case current.UpstreamRef != "":
+		hasUpstream := current.UpstreamRef == "refs/remotes/origin/"+r.repo.Branch &&
+			slices.ContainsFunc(r.branches, func(ref model.BranchInfo) bool { return ref.FullRef == current.UpstreamRef })
+		switch {
+		case !hasUpstream:
+			r.pushDisabledReason = "当前分支未跟踪同名 origin 分支"
+		case r.repo.Behind > 0 || current.Behind > 0:
+			r.pushDisabledReason = "当前分支落后于远端，请先拉取"
+		default:
+			r.push = true
+		}
+	case !hasOrigin:
+		r.pushDisabledReason = "未检测到 origin 远端分支，本地仓库或空远端请先在桌面端首次推送"
+	case r.repo.Behind > 0 || current.Behind > 0:
+		r.pushDisabledReason = "当前分支落后于远端，请先拉取"
+	default:
+		r.push = true
 	}
 
 	byPath := map[string]int{}
@@ -94,18 +161,21 @@ func inspect(ctx context.Context, svc *app.Services, path string, scope checkSco
 	repo := r.repo
 	repo.ScannedAt = time.Time{}
 	h := sha256.New()
-	if err := json.NewEncoder(h).Encode([]any{repo, r.branches, r.operation, r.summary}); err != nil {
+	if err := json.NewEncoder(h).Encode([]any{repo, r.branches, r.stashes, r.stashErr, r.operation, r.summary}); err != nil {
 		return r, err
 	}
 	copy(r.digest[:], h.Sum(nil))
 	return r, nil
 }
 
-func (c *Controller) choose(key app.RepoKey) {
+func (c *Controller) choose(key app.RepoKey) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ctx.Err() != nil || c.state.Busy != "" {
-		return
+	if c.ctx.Err() != nil {
+		return errors.New("控制器已关闭")
+	}
+	if c.state.Busy != "" {
+		return errors.New("当前正在执行操作，请稍后再切换仓库")
 	}
 	for _, h := range c.state.Hosts {
 		if key.HostID != h.Meta.ID {
@@ -114,10 +184,20 @@ func (c *Controller) choose(key app.RepoKey) {
 		for _, r := range h.Repos {
 			if r.Path == key.Path || slices.ContainsFunc(r.Worktrees, func(w model.WorktreeInfo) bool { return w.Path == key.Path && !w.IsPrunable }) {
 				c.selectLocked(key)
-				return
+				return nil
+			}
+			if slices.ContainsFunc(r.Worktrees, func(w model.WorktreeInfo) bool { return w.Path == key.Path && w.IsPrunable }) {
+				err := errors.New("工作树已失效，无法切换")
+				c.state.Error = err.Error()
+				c.notify()
+				return err
 			}
 		}
 	}
+	err := errors.New("目标仓库或工作树不存在")
+	c.state.Error = err.Error()
+	c.notify()
+	return err
 }
 
 func (c *Controller) selectLocked(key app.RepoKey) {
@@ -125,6 +205,8 @@ func (c *Controller) selectLocked(key app.RepoKey) {
 	*s = State{Hosts: s.Hosts, Pinned: s.Pinned, Invitation: s.Invitation, Committed: s.Committed, Target: Target{Key: key}}
 	c.service = c.mgr.ServicesForHost(key.HostID)
 	c.review = review{}
+	c.graphReady = false
+	c.historyRawSkip = 0
 	c.reload()
 }
 
@@ -152,7 +234,7 @@ func (c *Controller) readReview(watch bool) {
 	t := s.Target
 	c.tasks.Go(func() {
 		defer cancel()
-		r, err := inspect(ctx, svc, t.Key.Path, checkScope{})
+		r, err := inspect(ctx, svc, t.Key.Path, checkScope{headMessage: true})
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if s.Target != t || svc != c.service || id != c.watchID {
@@ -162,7 +244,11 @@ func (c *Controller) readReview(watch bool) {
 			if s.Busy != "" || (err == nil && r.digest == c.review.digest) {
 				return
 			}
-			c.invalidate()
+			if err != nil || t.Head != r.repo.HeadSHA || t.Branch != r.repo.Branch {
+				c.invalidate()
+			} else {
+				c.invalidateReview()
+			}
 		}
 		s.Loading = false
 		defer c.notify()
@@ -174,21 +260,39 @@ func (c *Controller) readReview(watch bool) {
 		// The same checkout and content are required. LFS must recheck presence.
 		keepFile := s.Diff != nil && s.Presence == lfs.PresenceUnknown && t.Head == r.repo.HeadSHA && t.Branch == r.repo.Branch &&
 			s.File.Commit == "" && r.sameFile(c.review, s.File)
+		headChanged := t.Head != r.repo.HeadSHA || t.Branch != r.repo.Branch
+		branchesChanged := !slices.Equal(c.review.branches, r.branches)
 		c.review = r
-		if t.Head != r.repo.HeadSHA || t.Branch != r.repo.Branch {
+		if headChanged {
+			if c.headMsgCancel != nil {
+				c.headMsgCancel()
+			}
+			c.headMsgID = c.next()
 			c.clearDetail()
 			if s.File.Commit != "" {
 				c.loadFile(File{}, Options{})
 			}
 			s.Graph = nil
 			s.More = false
+			c.graphReady = false
+			c.historyRawSkip = 0
 		}
-		s.Repo, s.Branches, s.Changes, s.Operation = r.repo, r.branches, r.changes, r.operation
+		s.Repo, s.Branches, s.Stashes, s.StashError, s.Changes, s.Operation = r.repo, r.branches, r.stashes, r.stashErr, r.changes, r.operation
 		s.Target.Head, s.Target.Branch = r.repo.HeadSHA, r.repo.Branch
 		s.Upstream = r.upstream
+		s.HeadMessage, s.HeadMessageError = r.headMessage, r.headMessageErr
 		s.Updated = time.Now()
-		s.CanWrite = true
+		s.CanWrite = r.summary.Index != ""
 		s.CanPush = s.CanWrite && r.push && !r.operation.InProgress && !r.operation.HasConflicts
+		s.CanAmend = canAmendState(*s)
+		switch {
+		case s.CanPush:
+			s.PushDisabledReason = ""
+		case !s.CanWrite:
+			s.PushDisabledReason = "请升级桌面端以核对文件和暂存区"
+		default:
+			s.PushDisabledReason = r.pushDisabledReason
+		}
 		if r.summary.Index == "" {
 			s.Error = "请升级桌面端以核对文件和暂存区，文件写入已禁用"
 		}
@@ -200,6 +304,12 @@ func (c *Controller) readReview(watch bool) {
 				}
 			}
 			c.loadFile(f, s.Options)
+		}
+		needHistory := headChanged ||
+			(branchesChanged && (!c.loadingGraph || !s.HistoryFilter.CurrentBranchOnly)) ||
+			(s.Graph == nil && !c.graphReady && !c.loadingGraph && !watch)
+		if needHistory {
+			c.loadHistoryLocked(false)
 		}
 	})
 }
@@ -323,50 +433,208 @@ func (c *Controller) loadFile(f File, o Options) {
 	})
 }
 
-func (c *Controller) history(t Target, more bool) {
+func (c *Controller) refreshHeadMessage(t Target) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := &c.state
-	if !c.readable(t) || s.LoadingHistory || more && !s.More {
+	if !c.readable(t) || t.Head == "" {
 		return
 	}
-	s.Error = ""
+	if c.headMsgCancel != nil {
+		c.headMsgCancel()
+	}
+	c.headMsgID = c.next()
+	id, svc := c.headMsgID, c.service
+	s.HeadMessageError = ""
+	c.notify()
+	ctx, cancel := context.WithTimeout(c.ctx, time.Minute)
+	c.headMsgCancel = cancel
+	c.tasks.Go(func() {
+		defer cancel()
+		var msg, msgErr string
+		if svc.History == nil {
+			msgErr = "历史服务不可用，无法加载 HEAD 提交说明"
+		} else if item, err := svc.History.GetCommitDetail(ctx, t.Key.Path, t.Head); err != nil {
+			msgErr = err.Error()
+		} else if item.Hash != t.Head {
+			msgErr = errStale.Error()
+		} else {
+			msg = formatCommitMessage(item)
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if id != c.headMsgID || s.Target != t || svc != c.service {
+			return
+		}
+		if msgErr != "" {
+			s.HeadMessage, s.HeadMessageError = "", msgErr
+		} else {
+			s.HeadMessage, s.HeadMessageError = msg, ""
+		}
+		c.notify()
+	})
+}
+
+func isHexSHAQuery(q string) bool {
+	return len(q) >= 4 && len(q) <= 40 && strings.Trim(q, "0123456789abcdefABCDEF") == ""
+}
+
+func filterReachableSHA(ctx context.Context, svc *app.Services, repoPath, headSHA string, query history.CommitQuery, page []model.CommitItem) ([]model.CommitItem, error) {
+	hex := strings.ToLower(strings.TrimSpace(query.Search))
+	out := make([]model.CommitItem, 0, len(page))
+	for _, item := range page {
+		if item.Hash == headSHA || !strings.HasPrefix(strings.ToLower(item.Hash), hex) {
+			out = append(out, item)
+			continue
+		}
+		probe := history.CommitQuery{
+			Ref:         query.Ref,
+			AllBranches: false,
+			Author:      item.Email,
+			Limit:       200,
+		}
+		if sub := strings.TrimSpace(item.Subject); sub != "" && !isHexSHAQuery(sub) {
+			probe.Search = sub
+		}
+		reachable := false
+		for {
+			found, err := svc.History.ListCommits(ctx, repoPath, probe)
+			if err != nil {
+				return nil, err
+			}
+			if slices.ContainsFunc(found, func(c model.CommitItem) bool { return c.Hash == item.Hash }) {
+				reachable = true
+				break
+			}
+			if len(found) < probe.Limit {
+				break
+			}
+			probe.Skip += len(found)
+		}
+		if reachable {
+			out = append(out, item)
+		}
+	}
+	return out, nil
+}
+
+func (c *Controller) history(t Target, more bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.readable(t) || more && (c.state.LoadingHistory || c.loadingGraph || !c.graphReady || !c.state.More) {
+		return
+	}
+	c.state.Error = ""
+	c.loadHistoryLocked(more)
+}
+
+func (c *Controller) filterHistory(t Target, filter HistoryFilter) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.readable(t) {
+		return
+	}
+	c.state.HistoryFilter = filter
+	c.state.Graph = nil
+	c.state.More = false
+	c.state.Error = ""
+	c.graphReady = false
+	c.historyRawSkip = 0
+	c.loadHistoryLocked(false)
+}
+
+func (c *Controller) loadHistoryLocked(more bool) {
+	s := &c.state
+	if c.paused || c.ctx.Err() != nil || c.service == nil || s.Target.Key.Path == "" {
+		return
+	}
+	if more && (s.LoadingHistory || c.loadingGraph || !c.graphReady || !s.More) {
+		return
+	}
+	if c.historyCancel != nil {
+		c.historyCancel()
+	}
 	prev := s.Graph
+	rawSkip := c.historyRawSkip
 	if !more {
 		prev = nil
+		rawSkip = 0
+		s.More = false
+		c.graphReady = false
+		c.historyRawSkip = 0
 	}
+	filter := s.HistoryFilter
+	t := s.Target
+	detached := s.Repo.Detached
 	c.historyID = c.next()
 	id, svc := c.historyID, c.service
+	c.loadingGraph = true
 	s.LoadingHistory = true
 	c.notify()
 	ctx, cancel := context.WithTimeout(c.ctx, time.Minute)
 	c.historyCancel = cancel
 	c.tasks.Go(func() {
 		defer cancel()
-		page, err := svc.History.ListCommits(ctx, t.Key.Path, history.CommitQuery{Limit: 201, Skip: len(prev), AllBranches: true})
-		items := slices.Concat(prev, page[:min(200, len(page))])
-		history.BuildGraph(items, t.Head)
+		query := history.CommitQuery{
+			Limit:       201,
+			Skip:        rawSkip,
+			Search:      strings.TrimSpace(filter.Search),
+			AllBranches: !filter.CurrentBranchOnly,
+		}
+		if filter.CurrentBranchOnly && !detached && t.Branch != "" && t.Head != "" {
+			query.Ref = "refs/heads/" + t.Branch
+		}
+		page, err := svc.History.ListCommits(ctx, t.Key.Path, query)
+		hasMore := err == nil && len(page) > 200
+		rawPageLen := 0
+		if err == nil {
+			page = page[:min(200, len(page))]
+			rawPageLen = len(page)
+			if filter.CurrentBranchOnly && isHexSHAQuery(query.Search) && len(page) > 0 {
+				page, err = filterReachableSHA(ctx, svc, t.Key.Path, t.Head, query, page)
+			}
+		}
+		var items []model.CommitItem
+		if err == nil {
+			items = slices.Concat(prev, page)
+			if items == nil {
+				items = []model.CommitItem{}
+			}
+			if query.Filtered() {
+				history.BuildGraphFiltered(items, t.Head)
+			} else {
+				history.BuildGraph(items, t.Head)
+			}
+		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if id != c.historyID {
 			return
 		}
-		s.LoadingHistory = false
+		c.loadingGraph = false
+		s.LoadingHistory = c.loadingDetail
 		if err != nil {
-			s.Error = err.Error()
+			if s.Busy == "" {
+				s.Error = err.Error()
+			}
 		} else {
-			s.Graph, s.More = items, len(page) > 200
+			s.Graph, s.More = items, hasMore
+			c.historyRawSkip = rawSkip + rawPageLen
+			c.graphReady = true
 		}
 		c.notify()
 	})
 }
 
 func (c *Controller) clearDetail() {
-	if c.historyCancel != nil {
-		c.historyCancel()
+	if c.detailCancel != nil {
+		c.detailCancel()
 	}
-	c.historyID = c.next()
-	c.state.Commit, c.state.CommitFiles, c.state.LoadingHistory = nil, nil, false
+	c.detailID = c.next()
+	c.loadingDetail = false
+	c.state.Commit, c.state.CommitFiles = nil, nil
+	c.state.LoadingCommitSHA = ""
+	c.state.LoadingHistory = c.loadingGraph
 }
 
 func (c *Controller) detail(t Target, hash string) {
@@ -378,14 +646,16 @@ func (c *Controller) detail(t Target, hash string) {
 	}
 	c.clearDetail()
 	s.Error = ""
-	id, svc := c.historyID, c.service
-	s.LoadingHistory = hash != ""
+	id, svc := c.detailID, c.service
+	c.loadingDetail = hash != ""
+	s.LoadingCommitSHA = hash
+	s.LoadingHistory = c.loadingGraph || c.loadingDetail
 	c.loadFile(File{}, Options{})
 	if hash == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, time.Minute)
-	c.historyCancel = cancel
+	c.detailCancel = cancel
 	c.tasks.Go(func() {
 		defer cancel()
 		item, err := svc.History.GetCommitDetail(ctx, t.Key.Path, hash)
@@ -396,10 +666,12 @@ func (c *Controller) detail(t Target, hash string) {
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if id != c.historyID {
+		if id != c.detailID {
 			return
 		}
-		s.LoadingHistory = false
+		c.loadingDetail = false
+		s.LoadingCommitSHA = ""
+		s.LoadingHistory = c.loadingGraph
 		if err != nil {
 			s.Error = err.Error()
 		} else if item.Hash != hash {
