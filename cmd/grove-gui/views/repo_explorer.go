@@ -24,6 +24,9 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 			palette      theme.Palette
 			title        string
 			tip          string
+			remoteHost   string
+			remoteOS     string
+			remoteKind   app.HostKind
 			hasRepo      bool
 			lfsEnabled   bool
 			pointerCount int
@@ -40,10 +43,22 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 			ui.DynamicOn(func() explorerHeaderKey {
 				vm := read()
 				title, tip := "No repository", ""
+				var remoteHost, remoteOS string
+				var remoteKind app.HostKind
 				if repo := vm.SelectedRepo; repo != nil {
 					title, tip = repo.Name, repo.Name
 					if repo.Group != "" {
 						tip = repo.Group + " / " + title
+					}
+					if vm.IsRemoteSelected() {
+						remoteHost = vm.SelectedHostName()
+						remoteKind = vm.SelectedHostKind()
+						if sec := vm.SelectedHostSection(); sec != nil {
+							remoteOS = sec.Meta.OS
+						}
+						if remoteHost != "" {
+							tip = remoteHost + " · " + tip
+						}
 					}
 				}
 				cfg := vm.GitFlow
@@ -52,15 +67,18 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 					palette:      palette(),
 					title:        title,
 					tip:          tip,
+					remoteHost:   remoteHost,
+					remoteOS:     remoteOS,
+					remoteKind:   remoteKind,
 					hasRepo:      vm.SelectedRepo != nil,
 					lfsEnabled:   vm.LFSStatus.Enabled,
 					pointerCount: vm.LFSStatus.PointerCount,
-					tight:        width() > 0 && width() < 210 && vm.LFSStatus.Enabled,
+					tight:        width() > 0 && width() < 210 && (vm.LFSStatus.Enabled || remoteHost != ""),
 					flowActive:   cfg.Initialized && flowMatch,
 					disabled:     vm.SelectedWorktreePath == "",
 				}
 			}, func(key explorerHeaderKey) {
-				repoNavigatorHeader(key.palette, read, act, key.title, key.tip, key.hasRepo, key.lfsEnabled, key.pointerCount, key.tight, key.flowActive, key.disabled)
+				repoNavigatorHeader(key.palette, read, act, key.title, key.tip, key.remoteHost, key.remoteOS, key.remoteKind, key.hasRepo, key.lfsEnabled, key.pointerCount, key.tight, key.flowActive, key.disabled)
 			})
 		})
 		type explorerNavKey struct {
@@ -238,7 +256,7 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 	})
 }
 
-func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, title, tip string, hasRepo, lfsEnabled bool, pointerCount int, tight, flowActive, disabled bool) {
+func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, title, tip, remoteHost, remoteOS string, remoteKind app.HostKind, hasRepo, lfsEnabled bool, pointerCount int, tight, flowActive, disabled bool) {
 	titleColor := p.TextMuted
 	if hasRepo {
 		titleColor = p.TextPrimary
@@ -248,12 +266,39 @@ func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, t
 		pillFont, pillPad = min(p.FontCaption, 13), 4
 	}
 	pillH := max(22, p.SearchHeight-2)
-	titleEl := ui.Text(title).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
-		s.TextColor(titleColor), s.SingleLine(true), s.Ellipsis("…"))
-	if tip != "" && tip != title {
-		titleEl.Tooltip(tip)
-	} else if hasRepo {
-		titleEl.TooltipTruncated()
+	if remoteHost != "" {
+		hostMaxW := float32(88)
+		if tight {
+			hostMaxW = 54
+		}
+		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Overflow(s.Clip)).Children(func() {
+			ui.Row().Label("Remote host "+remoteHost).Tooltip("Remote host: "+remoteHost).Style(
+				s.Align(s.Center), s.Gap(3), s.Padding(1, 5), s.Radius(theme.RadiusSm),
+				s.Background(p.HostRemoteSubtle), s.MinWidth(0), s.Shrink(2), s.MaxWidth(hostMaxW),
+				s.Overflow(s.Clip),
+			).Children(func() {
+				hostOSScaledIcon(remoteOS, remoteKind).at(max(10, p.FontCaption-1), p.HostRemote)
+				ui.Text(remoteHost).Style(
+					s.MinWidth(0), s.Shrink(1), s.Font(theme.FontMono), s.FontSize(min(p.FontCaption, 11)),
+					s.FontWeight(s.Medium), s.TextColor(p.HostRemote), s.SingleLine(true), s.Ellipsis("…"),
+				)
+			})
+			titleEl := ui.Text(title).Style(s.Grow(1), s.MinWidth(0), s.Shrink(1), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
+				s.TextColor(titleColor), s.SingleLine(true), s.Ellipsis("…"))
+			if tip != "" && tip != title {
+				titleEl.Tooltip(tip)
+			} else if hasRepo {
+				titleEl.TooltipTruncated()
+			}
+		})
+	} else {
+		titleEl := ui.Text(title).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
+			s.TextColor(titleColor), s.SingleLine(true), s.Ellipsis("…"))
+		if tip != "" && tip != title {
+			titleEl.Tooltip(tip)
+		} else if hasRepo {
+			titleEl.TooltipTruncated()
+		}
 	}
 	if lfsEnabled {
 		repoLFSPill(p, pointerCount, act, pillH, pillFont, tight)

@@ -6,6 +6,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"grove/cmd/grove-gui/theme"
 	"grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/model"
@@ -22,7 +23,13 @@ func TestSidebarDeclutterHostScopeBarAndFlatten(t *testing.T) {
 	}}
 	singleTester := ui.NewTester(func() { Root(singleVM, Actions{}) }, 1360, 860)
 	if _, ok := singleTester.AccessNamed("All Hosts"); ok {
-		t.Fatal("host scope bar should not render in single-host mode")
+		t.Fatal("host scope switcher should not render in single-host mode")
+	}
+	if _, ok := singleTester.AccessNamed("Host Scope"); ok {
+		t.Fatal("host scope switcher should not render in single-host mode")
+	}
+	if !singleTester.HasExactText("REPOS") {
+		t.Fatal("single-host mode should keep REPOS header")
 	}
 	if untracked := singleTester.Untracked(); len(untracked) > 0 {
 		t.Fatalf("unexpected untracked signal reads in single-host mode: %v", untracked)
@@ -71,6 +78,10 @@ func TestSidebarDeclutterHostScopeBarAndFlatten(t *testing.T) {
 			state := ui.NewSignal(&vm)
 			var gotScope string
 			var scopeCalls int
+			var addMode AddComputerMode
+			var addCalls int
+			var settingsTab SettingsTab
+			var settingsCalls int
 			act := Actions{
 				SetHostScope: func(id string) {
 					gotScope = id
@@ -85,26 +96,91 @@ func TestSidebarDeclutterHostScopeBarAndFlatten(t *testing.T) {
 					next.SidebarRevision++
 					state.Set(&next)
 				},
+				OpenAddComputer: func(m AddComputerMode) {
+					addMode = m
+					addCalls++
+				},
+				OpenSettings: func(tab SettingsTab) {
+					settingsTab = tab
+					settingsCalls++
+				},
 			}
 			tester := ui.NewTester(func() { LiveRoot(state, act, NewSplitState()) }, 1440, 840)
 			if untracked := tester.Untracked(); len(untracked) > 0 {
 				t.Fatalf("[%s] untracked signal reads: %v", mode, untracked)
 			}
 
-			// Clicking a host scope pill invokes SetHostScope and scopes tooltips & list.
-			v6Click(t, tester, "Scope Windows Box")
+			// Wrapping Host Scope Pills row must be gone; switcher sits in SubHeaderHeight bar.
+			if _, ok := tester.AccessNamed("Scope Windows Box"); ok {
+				t.Fatalf("[%s] legacy wrapping host scope pill should be removed", mode)
+			}
+			if tester.HasExactText("1·1") {
+				t.Fatalf("[%s] host row should not concatenate total and dirty counts as 1·1", mode)
+			}
+			switcher, ok := tester.AccessNamed("Host Scope")
+			if !ok {
+				t.Fatalf("[%s] missing Host Scope switcher button in sidebar header", mode)
+			}
+			searchField, ok := tester.AccessNamed("Filter repositories")
+			if !ok {
+				t.Fatalf("[%s] missing Filter repositories search field", mode)
+			}
+			if searchField.Bounds.Y-switcher.Bounds.Y > 44 {
+				t.Fatalf("[%s] search field pushed too far down (switcher.Y=%.1f search.Y=%.1f)", mode, switcher.Bounds.Y, searchField.Bounds.Y)
+			}
+
+			// Clicking Host Scope switcher opens menu with human-readable counts & management actions.
+			v6Click(t, tester, "Host Scope")
+			for _, want := range []string{"All Hosts", "2 repos", "Windows Box", "1 repo, 1 dirty", "+ Add Computer…", "Remote Settings…"} {
+				if !tester.HasText(want) {
+					t.Fatalf("[%s] Host Scope popover missing %q (texts=%v)", mode, want, tester.Texts())
+				}
+			}
+			v6Click(t, tester, "Windows Box")
 			if gotScope != "win-ws" || scopeCalls != 1 {
 				t.Fatalf("[%s] gotScope=%q calls=%d, want win-ws/1", mode, gotScope, scopeCalls)
 			}
-			fetchBtn, ok := tester.AccessNamed("Fetch All")
-			if !ok || !strings.Contains(fetchBtn.Description, "Windows Box") {
-				t.Fatalf("[%s] scoped Fetch tooltip = %q (ok=%v), want Windows Box", mode, fetchBtn.Description, ok)
-			}
 
-			// Clicking All Hosts resets HostScope to "".
+			// Sync popover reflects scoped host batch labels.
+			syncBtn, ok := tester.AccessNamed("Sync")
+			if !ok || !strings.Contains(syncBtn.Description, "Windows Box") {
+				t.Fatalf("[%s] scoped Sync tooltip = %q (ok=%v), want Windows Box", mode, syncBtn.Description, ok)
+			}
+			v6Click(t, tester, "Sync")
+			if !tester.HasText("Fetch Windows Box (1)") || !tester.HasText("Pull Windows Box FF-Only (1)") {
+				t.Fatalf("[%s] Sync menu missing scoped batch items: %v", mode, tester.Texts())
+			}
+			tester.Key(0, ui.KeyEscape)
+			tester.Frame()
+
+			// Switching back to All Hosts via switcher resets HostScope to "".
+			v6Click(t, tester, "Host Scope")
 			v6Click(t, tester, "All Hosts")
 			if gotScope != "" || scopeCalls != 2 {
 				t.Fatalf("[%s] gotScope=%q calls=%d, want ''/2", mode, gotScope, scopeCalls)
+			}
+
+			// Hovering a host row in All Hosts mode reveals Focus action.
+			winHostBtn, ok := tester.AccessNamed("Host Windows Box")
+			if !ok {
+				t.Fatalf("[%s] missing Host Windows Box row", mode)
+			}
+			tester.MoveTo(winHostBtn.Bounds.Center())
+			v6Click(t, tester, "Focus Windows Box")
+			if gotScope != "win-ws" || scopeCalls != 3 {
+				t.Fatalf("[%s] hover Focus gotScope=%q calls=%d, want win-ws/3", mode, gotScope, scopeCalls)
+			}
+
+			// Host Scope menu management shortcuts wire to Add Computer and Remote Settings.
+			v6Click(t, tester, "Host Scope")
+			v6Click(t, tester, "+ Add Computer…")
+			if addCalls != 1 || addMode != AddComputerPeer {
+				t.Fatalf("[%s] OpenAddComputer calls=%d mode=%v", mode, addCalls, addMode)
+			}
+			v6Click(t, tester, "Host Scope")
+			v6Click(t, tester, "Remote Settings…")
+			if settingsCalls != 1 || settingsTab != SettingsRemote {
+				t.Fatalf("[%s] OpenSettings calls=%d tab=%v", mode, settingsCalls, settingsTab)
 			}
 		})
 	}
@@ -342,22 +418,32 @@ func TestSidebarDeclutterPinnedHiddenSortAndCollapse(t *testing.T) {
 				t.Fatalf("[%s] HideDir got (%q, %q)", mode, hidDirHost, dir)
 			}
 
-			// Sort toggle switches group -> active -> group.
-			v6Click(t, tester, "Sort by activity (dirty/behind first)")
+			// Consolidated View options popover: Sort by Activity -> Sort by Group, with accent selected indicator.
+			if viewBtn, ok := tester.AccessNamed("View options"); !ok || viewBtn.Selected {
+				t.Fatalf("[%s] initial View options = %+v (ok=%v), want unselected", mode, viewBtn, ok)
+			}
+			v6Click(t, tester, "View options")
+			v6Click(t, tester, "Sort by Activity")
 			if sortMode != config.RepoSortActive {
 				t.Fatalf("[%s] sortMode = %q, want %q", mode, sortMode, config.RepoSortActive)
 			}
-			v6Click(t, tester, "Sort by group (default)")
+			if viewBtn, ok := tester.AccessNamed("View options"); !ok || !viewBtn.Selected {
+				t.Fatalf("[%s] active sort View options = %+v (ok=%v), want selected indicator", mode, viewBtn, ok)
+			}
+			v6Click(t, tester, "View options")
+			v6Click(t, tester, "Sort by Group")
 			if sortMode != config.RepoSortGroup {
 				t.Fatalf("[%s] sortMode = %q, want %q", mode, sortMode, config.RepoSortGroup)
 			}
 
-			// Collapse All -> Expand All toggle.
-			v6Click(t, tester, "Collapse All Groups")
+			// Collapse All -> Expand All via View options popover.
+			v6Click(t, tester, "View options")
+			v6Click(t, tester, "Collapse All")
 			if !collapsedAll {
 				t.Fatalf("[%s] CollapseAllSidebar did not fire", mode)
 			}
-			v6Click(t, tester, "Expand All Groups")
+			v6Click(t, tester, "View options")
+			v6Click(t, tester, "Expand All")
 			if !expandedAll {
 				t.Fatalf("[%s] ExpandAllSidebar did not fire", mode)
 			}
@@ -394,5 +480,75 @@ func TestSidebarDeclutterPinnedHiddenSortAndCollapse(t *testing.T) {
 	allHiddenTester := ui.NewTester(func() { Root(allHiddenVM, Actions{}) }, 1360, 860)
 	if !allHiddenTester.HasText("HIDDEN (1)") {
 		t.Fatal("Hidden (1) drawer must remain accessible when all repos are hidden")
+	}
+}
+
+func TestSidebarRemoteSelectionUsesUplinkBlue(t *testing.T) {
+	localRepo := model.RepoSummary{Name: "alpha", Path: "/work/alpha", Group: "core", Branch: "main"}
+	remoteRepo := model.RepoSummary{Name: "beta", Path: `C:\work\beta`, Group: "other", Branch: "dev"}
+	hosts := []HostSection{
+		{
+			Meta:      app.HostMeta{ID: app.LocalHostID, Name: "This Mac", Kind: app.HostKindLocal, OS: "darwin"},
+			Status:    app.HostOnline,
+			Groups:    []GroupSection{{Name: "core", Repos: []model.RepoSummary{localRepo}}},
+			RepoCount: 1,
+		},
+		{
+			Meta:      app.HostMeta{ID: "win-ws", Name: "Windows Box", Kind: app.HostKindPeer, OS: "windows"},
+			Status:    app.HostOnline,
+			Groups:    []GroupSection{{Name: "other", Repos: []model.RepoSummary{remoteRepo}}},
+			RepoCount: 1,
+		},
+	}
+
+	for _, dark := range []bool{false, true} {
+		mode := "light"
+		if dark {
+			mode = "dark"
+		}
+		t.Run(mode, func(t *testing.T) {
+			p := theme.ForAppearance(dark)
+			vm := sampleViewModel()
+			vm.DarkMode = dark
+			vm.Hosts = hosts
+			vm.SelectedHostID = "win-ws"
+			vm.SelectedRepoPath = remoteRepo.Path
+			vm.SelectedWorktreePath = remoteRepo.Path
+			vm.SelectedRepo = &remoteRepo
+
+			snapshot := ui.NewSignal(&vm)
+			tester := ui.NewTester(func() { LiveRoot(snapshot, Actions{}, NewSplitState()) }, 1440, 840)
+
+			// Focus sidebar list so active selection rail renders.
+			v6Click(t, tester, "Repository beta")
+			betaBtn, ok := tester.AccessNamed("Repository beta")
+			if !ok {
+				t.Fatalf("[%s] missing Repository beta", mode)
+			}
+			rowRect := ui.Rect{X: 0, Y: betaBtn.Bounds.Y, W: betaBtn.Bounds.X + betaBtn.Bounds.W, H: betaBtn.Bounds.H}
+			if !hasPixelColor(tester, rowRect, p.HostRemote) {
+				t.Fatalf("[%s] selected remote repo row did not render HostRemote rail/icon %v", mode, p.HostRemote)
+			}
+
+			// Switch to local repo and confirm Pine Teal selection accent.
+			localVM := vm
+			localVM.SelectedHostID = app.LocalHostID
+			localVM.SelectedRepoPath = localRepo.Path
+			localVM.SelectedWorktreePath = localRepo.Path
+			localVM.SelectedRepo = &localRepo
+			localVM.SidebarRevision++
+			snapshot.Set(&localVM)
+			tester.Frame()
+
+			v6Click(t, tester, "Repository alpha")
+			alphaBtn, ok := tester.AccessNamed("Repository alpha")
+			if !ok {
+				t.Fatalf("[%s] missing Repository alpha", mode)
+			}
+			localRect := ui.Rect{X: 0, Y: alphaBtn.Bounds.Y, W: alphaBtn.Bounds.X + alphaBtn.Bounds.W, H: alphaBtn.Bounds.H}
+			if !hasPixelColor(tester, localRect, p.Accent) {
+				t.Fatalf("[%s] selected local repo row did not render Pine Teal Accent %v", mode, p.Accent)
+			}
+		})
 	}
 }

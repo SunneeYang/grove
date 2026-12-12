@@ -86,38 +86,6 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 		}
 		return reflect.DeepEqual(a, b)
 	})
-	type hostScopeItem struct {
-		id         string
-		name       string
-		status     app.HostStatus
-		repoCount  int
-		dirtyCount int
-	}
-	type hostScopeKey struct {
-		palette theme.Palette
-		scope   string
-		items   []hostScopeItem
-	}
-	hostScopeMemo := ui.NewMemoFunc(func() hostScopeKey {
-		p, vm := palette(), read()
-		if len(vm.Hosts) <= 1 {
-			return hostScopeKey{palette: p}
-		}
-		items := make([]hostScopeItem, len(vm.Hosts))
-		for i, h := range vm.Hosts {
-			hid := cmp.Or(h.Meta.ID, app.LocalHostID)
-			items[i] = hostScopeItem{
-				id:         hid,
-				name:       cmp.Or(h.Meta.Name, hid),
-				status:     h.Status,
-				repoCount:  h.RepoCount,
-				dirtyCount: h.DirtyCount,
-			}
-		}
-		return hostScopeKey{palette: p, scope: vm.HostScope, items: items}
-	}, func(a, b hostScopeKey) bool {
-		return a.palette == b.palette && a.scope == b.scope && slices.Equal(a.items, b.items)
-	})
 	draggingGroup, dragOverGroup := ui.NewSignal(""), ui.NewSignal("")
 	vibrant := ui.Current().Vibrancy()
 	sidebarBg := func() s.Color {
@@ -140,16 +108,26 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 		).
 		Children(func() {
 			type sidebarHeaderKey struct {
-				palette        theme.Palette
-				compact        bool
-				busy           bool
-				hasRepos       bool
-				hasCollapsible bool
-				sortActive     bool
-				anyExpanded    bool
-				fetchTip       string
-				pullTip        string
-				refreshTip     string
+				palette         theme.Palette
+				multiHost       bool
+				hostScope       string
+				scopeName       string
+				scopeOS         string
+				scopeKind       app.HostKind
+				scopeRemote     bool
+				busy            bool
+				hasRepos        bool
+				hasCollapsible  bool
+				sortActive      bool
+				anyExpanded     bool
+				fetchBase       string
+				pullBase        string
+				fetchShortcut   string
+				pullShortcut    string
+				refreshShortcut string
+				fetchTip        string
+				pullTip         string
+				refreshTip      string
 			}
 			ui.Row().Style(
 				s.Width(s.Fill), s.Height(func() s.Length { return s.Px(palette().SubHeaderHeight) }), s.NoShrink(true),
@@ -159,29 +137,64 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 			).Children(func() {
 				ui.DynamicOn(func() sidebarHeaderKey {
 					p, vm := palette(), read()
-					btnSz := max(24, min(32, p.SearchHeight))
 					shortcuts := ResolveShortcutsFor(vm)
 					fetchBase, pullBase := scopedBatchLabels(vm)
+					multiHost := len(vm.Hosts) > 1
+					scopeName, scopeOS := "All Hosts", ""
+					var scopeKind app.HostKind
+					var scopeRemote bool
+					if multiHost && vm.HostScope != "" {
+						scopeName = hostNameByID(vm.Hosts, vm.HostScope)
+						for _, h := range vm.Hosts {
+							hid := cmp.Or(h.Meta.ID, app.LocalHostID)
+							if hid == vm.HostScope {
+								scopeOS = h.Meta.OS
+								scopeKind = h.Meta.Kind
+								scopeRemote = hid != app.LocalHostID && h.Meta.Kind != app.HostKindLocal
+								break
+							}
+						}
+					}
 					return sidebarHeaderKey{
-						palette:        p,
-						compact:        width() < 5*btnSz+4*2+24,
-						busy:           toolbarBusy(vm),
-						hasRepos:       vm.TotalRepos > 0,
-						hasCollapsible: vm.TotalRepos > 0 || len(vm.Groups) > 0 || len(vm.Hosts) > 0,
-						sortActive:     vm.RepoSort == config.RepoSortActive,
-						anyExpanded:    sidebarAnyExpanded(vm),
-						fetchTip:       shortcuts.TooltipWithShortcut(fetchBase, CmdFetchAll),
-						pullTip:        shortcuts.TooltipWithShortcut(pullBase, CmdPullAll),
-						refreshTip:     shortcuts.TooltipWithShortcut("Refresh All Repositories", CmdRefreshAll),
+						palette:         p,
+						multiHost:       multiHost,
+						hostScope:       vm.HostScope,
+						scopeName:       scopeName,
+						scopeOS:         scopeOS,
+						scopeKind:       scopeKind,
+						scopeRemote:     scopeRemote,
+						busy:            toolbarBusy(vm),
+						hasRepos:        vm.TotalRepos > 0,
+						hasCollapsible:  vm.TotalRepos > 0 || len(vm.Groups) > 0 || len(vm.Hosts) > 0,
+						sortActive:      vm.RepoSort == config.RepoSortActive,
+						anyExpanded:     sidebarAnyExpanded(vm),
+						fetchBase:       fetchBase,
+						pullBase:        pullBase,
+						fetchShortcut:   shortcuts.Display(CmdFetchAll),
+						pullShortcut:    shortcuts.Display(CmdPullAll),
+						refreshShortcut: shortcuts.Display(CmdRefreshAll),
+						fetchTip:        shortcuts.TooltipWithShortcut(fetchBase, CmdFetchAll),
+						pullTip:         shortcuts.TooltipWithShortcut(pullBase, CmdPullAll),
+						refreshTip:      shortcuts.TooltipWithShortcut("Refresh All Repositories", CmdRefreshAll),
 					}
 				}, func(key sidebarHeaderKey) {
 					p := key.palette
-					ui.Text("REPOS").Style(
-						s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Semibold),
-						s.LetterSpacing(0.6), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"),
-					)
 					btnSz := max(24, min(32, p.SearchHeight))
-					workspaceToolbarActions(p, key.busy, key.hasRepos, key.hasCollapsible, key.sortActive, key.anyExpanded, key.fetchTip, key.pullTip, key.refreshTip, act, key.compact, btnSz)
+					if key.multiHost {
+						sidebarHostScopeSwitcher(p, key.hostScope, key.scopeName, key.scopeOS, key.scopeKind, key.scopeRemote, btnSz, read, act, splits)
+						ui.Spacer()
+					} else {
+						ui.Text("REPOS").Style(
+							s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Semibold),
+							s.LetterSpacing(0.6), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"),
+						)
+					}
+					workspaceToolbarActions(
+						p, key.busy, key.hasRepos, key.hasCollapsible, key.sortActive, key.anyExpanded,
+						key.scopeName, key.hostScope != "",
+						key.fetchBase, key.pullBase, key.fetchShortcut, key.pullShortcut, key.refreshShortcut,
+						key.fetchTip, key.pullTip, key.refreshTip, act, btnSz,
+					)
 				})
 			})
 			// Keep repository filters together above the list.
@@ -191,36 +204,6 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 				s.Gap(6),
 				s.NoShrink(true),
 			).Children(func() {
-				ui.Dynamic(func() {
-					hk := hostScopeMemo.Get()
-					if len(hk.items) <= 1 {
-						return
-					}
-					p := hk.palette
-					ui.Row().Style(s.Width(s.Fill), s.Gap(4), s.Wrap(true), s.Align(s.Center)).Children(func() {
-						sidebarHostScopePill(p, "All", "All Hosts", "Show all hosts", hk.scope == "", s.Color{}, "", func() {
-							if act.SetHostScope != nil {
-								act.SetHostScope("")
-							}
-						})
-						for _, item := range hk.items {
-							hid := item.id
-							countText := ""
-							if item.dirtyCount > 0 {
-								countText = fmt.Sprintf("%d·%d", item.repoCount, item.dirtyCount)
-							} else if item.repoCount > 0 {
-								countText = strconv.Itoa(item.repoCount)
-							}
-							tip := fmt.Sprintf("%s (%d repositories, %d dirty)", item.name, item.repoCount, item.dirtyCount)
-							sidebarHostScopePill(p, item.name, "Scope "+item.name, tip, hk.scope == hid, hostStatusColor(p, item.status), countText, func() {
-								if act.SetHostScope != nil {
-									act.SetHostScope(hid)
-								}
-							})
-						}
-					})
-				})
-
 				sf := ui.SearchField(searchSig).
 					Placeholder("Filter repositories…").
 					OnChange(searchChanged)
@@ -508,63 +491,125 @@ func sidebarAnyExpanded(vm *ViewModel) bool {
 	return false
 }
 
-func sidebarHostScopePill(p theme.Palette, text, label, tip string, selected bool, dotCol s.Color, countText string, onClick func()) {
-	bg, fg, border, weight := p.BgControl, p.TextSecondary, p.BorderHairline, s.Medium
-	hoverBg := p.BgHover
-	if selected {
-		bg, fg, border, weight = p.AccentSubtle, p.Accent, p.Accent.Alpha(0.28), s.Semibold
-		hoverBg = p.AccentSubtle
+func sidebarMenuStart(p theme.Palette) ui.PopoverMenuButtonOptions {
+	opts := toolbarMenu(p)
+	opts.Placement.Align = s.Start
+	return opts
+}
+
+func hostStatusLabel(h HostSection) string {
+	switch h.Status {
+	case app.HostOnline, "":
+		if h.VersionBehind {
+			return "Online · Update available"
+		}
+		return "Online"
+	case app.HostConnecting:
+		return "Connecting…"
+	case app.HostBootstrapping:
+		return "Probing server…"
+	case app.HostReconnecting:
+		if h.RetryInSeconds > 0 {
+			return fmt.Sprintf("Reconnecting in %ds…", h.RetryInSeconds)
+		}
+		return "Reconnecting…"
+	case app.HostError:
+		return "Error"
+	default:
+		return "Offline"
 	}
+}
+
+func formatRepoDirtyCount(repos, dirty int) string {
+	unit := "repos"
+	if repos == 1 {
+		unit = "repo"
+	}
+	if dirty > 0 {
+		return fmt.Sprintf("%d %s, %d dirty", repos, unit, dirty)
+	}
+	return fmt.Sprintf("%d %s", repos, unit)
+}
+
+func sidebarHostScopeSwitcher(p theme.Palette, hostScope, scopeName, scopeOS string, scopeKind app.HostKind, scopeRemote bool, btnSz float32, read func() *ViewModel, act Actions, splits *SplitState) {
+	iconSz := max(11, p.FontCaption)
+	fg, iconCol, bg, hoverBg := p.TextPrimary, p.TextSecondary, s.Transparent, p.BgHover
+	if scopeRemote {
+		fg, iconCol, bg, hoverBg = p.HostRemote, p.HostRemote, p.HostRemoteSubtle, p.HostRemoteSubtle
+	}
+	tip := "Switch host scope (" + scopeName + ")"
 	btn := ui.ButtonBase().
-		Label(label).
+		Label("Host Scope").
 		Tooltip(tip).
-		AccessSelected(selected).
-		OnClick(onClick).
 		Style(
-			s.Height(22),
-			s.Padding(0, 6),
-			s.Gap(4),
-			s.Align(s.Center),
-			s.Radius(theme.RadiusSm),
-			s.Background(bg),
-			s.BorderWidth(1),
-			s.BorderColor(border),
+			s.MinWidth(0), s.Shrink(1), s.Height(btnSz), s.Padding(0, 6), s.Gap(5),
+			s.Align(s.Center), s.Radius(theme.RadiusMd), s.Background(bg),
 			s.Cursor(s.CursorPointer),
-			s.NoShrink(true),
-			s.Hover(s.Background(hoverBg)),
-			s.Pressed(s.Background(p.BgPressed)),
+			s.Hover(s.Background(hoverBg)), s.Pressed(s.Background(p.BgPressed)),
 			controlTransition(),
-		)
-	btn.Children(func() {
-		if dotCol != (s.Color{}) {
-			ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(dotCol), s.NoShrink(true))
-		}
-		ui.Text(text).Style(
-			s.MaxWidth(96),
-			s.FontSize(min(p.FontCaption, 11)),
-			s.FontWeight(weight),
-			s.TextColor(fg),
-			s.SingleLine(true),
-			s.Ellipsis("…"),
-		)
-		if countText != "" {
-			countCol := p.TextMuted
-			if selected {
-				countCol = p.Accent.Alpha(0.85)
+		).
+		PopoverMenuButton(func(menu *ui.Menu) {
+			vm := read()
+			totalRepos := 0
+			for _, h := range vm.Hosts {
+				totalRepos += h.RepoCount
 			}
-			ui.Text(countText).Style(
-				s.Font(theme.FontMono),
-				s.FontSize(min(p.FontCaption, 10)),
-				s.FontFeatures("tnum"),
-				s.TextColor(countCol),
-				s.SingleLine(true),
-				s.NoShrink(true),
-			)
+			menu.Item("All Hosts").
+				Radio(vm.HostScope == "").
+				Trailing(formatRepoDirtyCount(totalRepos, 0)).
+				OnClick(func() {
+					if act.SetHostScope != nil {
+						act.SetHostScope("")
+					}
+				})
+			for _, h := range vm.Hosts {
+				hid := cmp.Or(h.Meta.ID, app.LocalHostID)
+				name := cmp.Or(h.Meta.Name, hid)
+				menu.Item(name).
+					Radio(vm.HostScope == hid).
+					Subtitle(hostStatusLabel(h)).
+					Trailing(formatRepoDirtyCount(h.RepoCount, h.DirtyCount)).
+					OnClick(func() {
+						if act.SetHostScope != nil {
+							act.SetHostScope(hid)
+						}
+					})
+			}
+			menu.Separator()
+			menu.Item("+ Add Computer…").Disabled(act.OpenAddComputer == nil).OnClick(func() {
+				if act.OpenAddComputer != nil {
+					act.OpenAddComputer(AddComputerPeer)
+				}
+			})
+			menu.Item("Remote Settings…").OnClick(func() {
+				if splits != nil {
+					splits.openSettings(SettingsRemote, act)
+				}
+			})
+		}, sidebarMenuStart(p))
+
+	btn.Children(func() {
+		if hostScope == "" {
+			icRemoteGlobe.at(iconSz, iconCol)
+		} else {
+			hostOSScaledIcon(scopeOS, scopeKind).at(iconSz, iconCol)
 		}
+		ui.Text(scopeName).Style(
+			s.MinWidth(0), s.Shrink(1), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
+			s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"),
+		)
+		icDown.at(max(9, p.FontCaption-2), iconCol)
 	})
 }
 
-func workspaceToolbarActions(p theme.Palette, busy, hasRepos, hasCollapsible, sortActive, anyExpanded bool, fetchLabel, pullLabel, refreshLabel string, act Actions, compact bool, btnSz float32) {
+func workspaceToolbarActions(
+	p theme.Palette,
+	busy, hasRepos, hasCollapsible, sortActive, anyExpanded bool,
+	scopeName string, scoped bool,
+	fetchBase, pullBase, fetchShortcut, pullShortcut, refreshShortcut string,
+	fetchTip, pullTip, refreshTip string,
+	act Actions, btnSz float32,
+) {
 	batchDisabled := busy || !hasRepos
 	fetchAll := func() {
 		if act.BatchFetch != nil {
@@ -576,52 +621,73 @@ func workspaceToolbarActions(p theme.Palette, busy, hasRepos, hasCollapsible, so
 			act.BatchPullFF("")
 		}
 	}
-	sortTip := "Sort by activity (dirty/behind first)"
-	nextSort := config.RepoSortActive
-	if sortActive {
-		sortTip = "Sort by group (default)"
-		nextSort = config.RepoSortGroup
-	}
-	toggleSort := func() {
-		if act.SetRepoSort != nil {
-			act.SetRepoSort(nextSort)
-		}
-	}
-	collapseLabel, collapseIcon := "Expand All Groups", icExpandAll
+	collapseLabel := "Expand All"
 	toggleCollapse := func() { safeCall(act.ExpandAllSidebar) }
 	if anyExpanded {
-		collapseLabel, collapseIcon = "Collapse All Groups", icCollapseAll
+		collapseLabel = "Collapse All"
 		toggleCollapse = func() { safeCall(act.CollapseAllSidebar) }
 	}
 	iconSz := max(12, p.ToolbarIconSize-2)
-	if compact {
-		toolbarScaledIconButton(p, "Workspace sync actions", "Workspace sync actions", icFetch, btnSz, iconSz, false, nil).
-			PopoverMenuButton(func(menu *ui.Menu) {
-				menu.Item(sortTip).OnClick(toggleSort)
-				menu.Item(collapseLabel).Disabled(!hasCollapsible).OnClick(toggleCollapse)
-				menu.Separator()
-				menu.Item(fetchLabel).Disabled(batchDisabled).OnClick(fetchAll)
-				menu.Item(pullLabel).Disabled(batchDisabled).OnClick(pullAll)
-				menu.Item(refreshLabel).Disabled(busy).OnClick(func() { safeCall(act.RefreshAll) })
-			}, toolbarMenu(p))
-		return
+	syncTip := "Sync repositories (Fetch, Pull FF, Refresh)"
+	if scoped && scopeName != "" {
+		syncTip = fmt.Sprintf("Sync %s (Fetch, Pull FF, Refresh)", scopeName)
 	}
+	viewTip := "View options"
+	if sortActive {
+		viewTip = "View options · Sorted by activity"
+	}
+
 	ui.Row().Style(s.Gap(2), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-		sortFg, sortBg, sortHover := p.TextSecondary, s.Transparent, p.BgHover
+		toolbarScaledIconButton(p, "Sync", syncTip, icFetch, btnSz, iconSz, busy, nil).
+			PopoverMenuButton(func(menu *ui.Menu) {
+				fi := menu.Item(fetchBase).Tooltip(fetchTip).Disabled(batchDisabled).OnClick(fetchAll)
+				if fetchShortcut != "" {
+					fi.Trailing(fetchShortcut)
+				}
+				pi := menu.Item(pullBase).Tooltip(pullTip).Disabled(batchDisabled).OnClick(pullAll)
+				if pullShortcut != "" {
+					pi.Trailing(pullShortcut)
+				}
+				menu.Separator()
+				ri := menu.Item("Refresh All Repositories").Tooltip(refreshTip).Disabled(busy).OnClick(func() { safeCall(act.RefreshAll) })
+				if refreshShortcut != "" {
+					ri.Trailing(refreshShortcut)
+				}
+			}, toolbarMenu(p))
+
+		viewFg, viewBg, viewHover := p.TextSecondary, s.Transparent, p.BgHover
 		if sortActive {
-			sortFg, sortBg, sortHover = p.Accent, p.AccentSubtle, p.AccentSubtle
+			viewFg, viewBg, viewHover = p.Accent, p.AccentSubtle, p.AccentSubtle
 		}
-		ui.ButtonBase().Label(sortTip).Tooltip(sortTip).AccessSelected(sortActive).OnClick(toggleSort).
+		ui.ButtonBase().Label("View options").Tooltip(viewTip).AccessSelected(sortActive).
 			Style(
 				s.Width(btnSz), s.Height(btnSz), s.Radius(theme.RadiusMd), s.NoShrink(true),
 				s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
-				s.Background(sortBg), s.Hover(s.Background(sortHover)), s.Pressed(s.Background(p.BgPressed)),
+				s.Background(viewBg), s.Hover(s.Background(viewHover)), s.Pressed(s.Background(p.BgPressed)),
 			).
-			Children(func() { icSortActive.at(iconSz, sortFg) })
-		toolbarScaledIconButton(p, collapseLabel, collapseLabel, collapseIcon, btnSz, iconSz, !hasCollapsible, toggleCollapse)
-		toolbarScaledIconButton(p, "Fetch All", fetchLabel, icFetch, btnSz, iconSz, batchDisabled, fetchAll)
-		toolbarScaledIconButton(p, "Pull FF", pullLabel, icPull, btnSz, iconSz, batchDisabled, pullAll)
-		toolbarScaledIconButton(p, "Refresh all repositories", refreshLabel, icRefresh, btnSz, iconSz, busy, act.RefreshAll)
+			PopoverMenuButton(func(menu *ui.Menu) {
+				menu.Item("Sort by Group").Radio(!sortActive).OnClick(func() {
+					if act.SetRepoSort != nil {
+						act.SetRepoSort(config.RepoSortGroup)
+					}
+				})
+				menu.Item("Sort by Activity").Subtitle("Dirty & behind first").Radio(sortActive).OnClick(func() {
+					if act.SetRepoSort != nil {
+						act.SetRepoSort(config.RepoSortActive)
+					}
+				})
+				menu.Separator()
+				menu.Item(collapseLabel).Disabled(!hasCollapsible).OnClick(toggleCollapse)
+			}, toolbarMenu(p)).
+			Children(func() {
+				icSliders.at(iconSz, viewFg)
+				if sortActive {
+					ui.Box().HitTest(func(float32, float32, ui.Rect) bool { return false }).Style(
+						s.Position(s.Absolute), s.Top(3), s.Right(3),
+						s.Width(4), s.Height(4), s.Radius(2), s.Background(p.Accent),
+					)
+				}
+			})
 	})
 }
 
@@ -882,15 +948,24 @@ func sidebarHostRow(palette func() theme.Palette, read func() *ViewModel, host H
 			ui.DynamicOn(palette, func(p theme.Palette) { HairlineH(p) })
 		}
 		ui.DynamicOn(palette, func(p theme.Palette) {
+			iconCol := p.TextSecondary
+			if !isLocal {
+				iconCol = p.HostRemote
+			}
 			bar := ui.Row().Style(
 				s.Width(s.Fill),
 				s.Height(30),
 				s.Padding(0, 8),
 				s.Gap(5),
 				s.Align(s.Center),
+				s.Background(p.BgPane),
+				s.BorderWidth(0, 0, 1, 0),
+				s.BorderColor(p.BorderHairline),
 				s.Hover(s.Background(p.BgHover)),
 				s.Cursor(s.CursorPointer),
 			).ContextMenu(func(m *ui.Menu) {
+				m.Item("Focus Host").Disabled(act.SetHostScope == nil).OnClick(func() { act.SetHostScope(hid) })
+				m.Separator()
 				m.Item("Refresh Host").Disabled(act.RefreshHost == nil).OnClick(func() { act.RefreshHost(hid) })
 				m.Item("Fetch All on Host").Disabled(!isOnline || act.FetchHost == nil).OnClick(func() { act.FetchHost(hid) })
 				if !isLocal {
@@ -920,7 +995,7 @@ func sidebarHostRow(palette func() theme.Palette, read func() *ViewModel, host H
 					)
 				toggleBtn.Children(func() {
 					vecChevron(open, p.TextMuted)
-					hostOSIcon(host.Meta.OS, host.Meta.Kind)(p.TextSecondary)
+					hostOSIcon(host.Meta.OS, host.Meta.Kind)(iconCol)
 					ui.Text(name).TooltipTruncated().Style(
 						s.Grow(1),
 						s.MinWidth(0),
@@ -962,39 +1037,39 @@ func sidebarHostRow(palette func() theme.Palette, read func() *ViewModel, host H
 					s.Background(hostStatusColor(p, host.Status)),
 				)
 
-				countText := strconv.Itoa(host.RepoCount)
-				if host.DirtyCount > 0 {
-					countText = fmt.Sprintf("%d·%d", host.RepoCount, host.DirtyCount)
-				}
-				ui.Text(countText).Tooltip(fmt.Sprintf("%d repositories (%d dirty)", host.RepoCount, host.DirtyCount)).Style(
-					s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.FontFeatures("tnum"),
-					s.TextColor(p.TextMuted), s.SingleLine(true), s.NoShrink(true),
-				)
+				ui.Row().Style(s.Gap(4), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+					ui.Text(strconv.Itoa(host.RepoCount)).Tooltip(fmt.Sprintf("%d repositories", host.RepoCount)).Style(
+						s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.FontFeatures("tnum"),
+						s.TextColor(p.TextMuted), s.SingleLine(true), s.NoShrink(true),
+					)
+					if host.DirtyCount > 0 {
+						Badge(p, strconv.Itoa(host.DirtyCount), p.Modified, p.Modified.Alpha(0.14)).
+							Tooltip(fmt.Sprintf("%d dirty repositories", host.DirtyCount))
+					}
+				})
 
-				actionTip := "Refresh " + name
-				actionFn := func() {
-					if act.RefreshHost != nil {
-						act.RefreshHost(hid)
-					}
-				}
-				if !isOnline && !isLocal {
-					actionTip = "Reconnect " + name
-					actionFn = func() {
-						if act.ReconnectHost != nil {
-							act.ReconnectHost(hid)
+				ui.Show(hovered.Get, func() {
+					ui.Row().Style(s.Gap(2), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+						if act.SetHostScope != nil {
+							MiniAction(p, "Focus", "Focus "+name, false, func() { act.SetHostScope(hid) })
 						}
-					}
-				}
-				MiniAction(p, "", actionTip, false, actionFn, vecRefresh).Style(
-					s.Opacity(func() float32 {
-						if hovered.Get() {
-							return 1
+						actionTip := "Refresh " + name
+						actionFn := func() {
+							if act.RefreshHost != nil {
+								act.RefreshHost(hid)
+							}
 						}
-						return 0
-					}),
-					s.FocusVisible(s.Opacity(1)),
-					miniActionTransition(),
-				)
+						if !isOnline && !isLocal {
+							actionTip = "Reconnect " + name
+							actionFn = func() {
+								if act.ReconnectHost != nil {
+									act.ReconnectHost(hid)
+								}
+							}
+						}
+						MiniAction(p, "", actionTip, false, actionFn, vecRefresh)
+					})
+				})
 			})
 		})
 	})
@@ -1322,6 +1397,9 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 		p := palette()
 		if selected() {
 			if active() {
+				if isRemote {
+					return p.HostRemoteSubtle
+				}
 				return p.BgSelected
 			}
 			return p.BgSelectedInactive
@@ -1498,6 +1576,9 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 						s.Width(icRepoFolder.width), s.Height(icRepoFolder.height), s.NoShrink(true),
 						s.TextColor(func() s.Color {
 							if selected() && active() {
+								if isRemote {
+									return p.HostRemote
+								}
 								return p.Accent
 							}
 							return p.TextMuted
@@ -1526,7 +1607,11 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 					return
 				}
 				if hostBadge != "" {
-					Badge(p, hostBadge, p.TextMuted, p.BgControl, s.MaxWidth(76), s.Ellipsis("…"))
+					badgeFg, badgeBg := p.TextMuted, p.BgControl
+					if isRemote {
+						badgeFg, badgeBg = p.HostRemote, p.HostRemoteSubtle
+					}
+					Badge(p, hostBadge, badgeFg, badgeBg, s.MaxWidth(76), s.Ellipsis("…"))
 				}
 				branchCol := p.TextSecondary
 				if detached {
@@ -1606,6 +1691,9 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 		})
 		selectionRail(3, func() s.Color {
 			if selected() && active() {
+				if isRemote {
+					return palette().HostRemote
+				}
 				return palette().Accent
 			}
 			return s.Transparent
@@ -1641,6 +1729,9 @@ func sidebarHostWorktreeRow(palette func() theme.Palette, read func() *ViewModel
 		p := palette()
 		if selected() {
 			if active() {
+				if isRemote {
+					return p.HostRemoteSubtle
+				}
 				return p.BgSelected
 			}
 			return p.BgSelectedInactive
@@ -1820,6 +1911,9 @@ func sidebarHostWorktreeRow(palette func() theme.Palette, read func() *ViewModel
 			}
 			selectionRail(3, func() s.Color {
 				if selected() && active() {
+					if isRemote {
+						return palette().HostRemote
+					}
 					return palette().Accent
 				}
 				return s.Transparent
