@@ -16,11 +16,15 @@ import (
 )
 
 // fileOptionsForTarget adapts persisted view options for opening next, resetting
-// per-file Force when navigating to a different file or commit.
+// per-file Force, PixelDiff, and table overrides when navigating to a different file or commit.
 func fileOptionsForTarget(st *UIState, current, next mobile.File, base mobile.Options) mobile.Options {
 	opts := fileOptionsFor(st, base)
 	if current.Path != next.Path || current.Commit != next.Commit {
 		opts.Force = false
+		opts.PixelDiff = false
+		opts.Format = ""
+		opts.Keys = nil
+		opts.AlignByRow = false
 	}
 	return opts
 }
@@ -31,7 +35,7 @@ func diffPaneView(p theme.Palette, st *UIState, state mobile.State, act mobile.A
 		s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0),
 		s.Background(p.BgCanvas), s.Overflow(s.Clip),
 	).Children(func() {
-		// In Unfolded Focus Diff mode, show offline banner above file header when host offline.
+		// In Unfolded Focus Diff mode, show offline, busy, and error banners above file header.
 		if unfolded && focus {
 			if h := ActiveHost(state); h != nil && !HostIsOnline(h) {
 				updated := ""
@@ -44,9 +48,11 @@ func diffPaneView(p theme.Palette, st *UIState, state mobile.State, act mobile.A
 					}
 				})
 			}
+			renderBusyAndErrorBanners(p, state)
 		}
 
-		if state.File.Path == "" {
+		// Never render a history commit file inside TabChanges while clear is in flight.
+		if state.File.Path == "" || (readonly && st.Tab.Peek() == TabChanges) {
 			emptyState(p, icFile, "没有待审阅的改动", "从改动列表选择文件，或在历史中查看提交快照。")
 			return
 		}
@@ -75,8 +81,12 @@ func diffPaneView(p theme.Palette, st *UIState, state mobile.State, act mobile.A
 			renderCodeDiffView(p, st, state, act, hooks, diff, readonly, splitActive, canvasWidth)
 		}
 
-		// Workspace bottom navigation & stage dock (Compact or Unfolded Focus Diff only; never in history).
-		if !readonly && (!unfolded || focus) {
+		// Bottom stepper dock:
+		// - History file Diff (readonly): read-only < i/N > CommitFiles stepper dock
+		// - Working-copy Diff (Compact or Unfolded Focus Diff): < i/N > + Stage + Commit(N) dock
+		if readonly {
+			renderHistoryDiffBottomDock(p, st, state, act, hooks)
+		} else if !unfolded || focus {
 			renderDiffBottomDock(p, st, state, act, hooks)
 		}
 	})
@@ -112,10 +122,10 @@ func renderDiffFileHeader(
 		s.Align(s.Center), s.NoShrink(true), s.Background(p.BgCanvas),
 		s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 	).Children(func() {
-		// In Unfolded Focus mode, host capsule moves into file header (DESIGN_MOBILE.md §4.3).
+		// In Unfolded Focus mode, context capsule moves into file header.
 		if unfolded && focus {
-			hostCapsule(p, ActiveHost(state), func() {
-				st.OpenSheet(SheetHostSwitch, state.Target)
+			repoContextCapsule(p, ActiveHost(state), repoName, branch, len(state.Hosts) > 0, func() {
+				st.DrawerOpen.Set(true)
 			})
 		}
 		// In Unfolded History Diff, keep explicit back-to-commit button.
@@ -148,18 +158,37 @@ func renderDiffFileHeader(
 						s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0), s.Shrink(1),
 					)
 					if isPartial {
-						label := "未暂存"
-						if state.File.Staged {
-							label = "已暂存"
-						}
-						ui.ButtonBase().Label("切换暂存视图").OnClick(func() {
-							if act.ShowFile != nil {
-								next := state.File
-								next.Staged = !next.Staged
-								act.ShowFile(state.Target, next, fileOptionsForTarget(st, state.File, next, state.Options))
+						// Proper >=36dp segmented touch target for switching staged/unstaged diff views.
+						ui.Row().Style(
+							s.Radius(7), s.Background(p.BgControl), s.Padding(2, 2), s.Gap(2), s.Align(s.Center), s.NoShrink(true),
+						).Children(func() {
+							seg := func(text string, targetStaged bool) {
+								active := state.File.Staged == targetStaged
+								lbl := text
+								if !active {
+									lbl = "切换暂存视图"
+								}
+								bg, fg := s.Transparent, p.TextSecondary
+								if active {
+									bg, fg = p.AccentSubtle, p.Accent
+								}
+								ui.ButtonBase().Label(lbl).AccessSelected(active).OnClick(func() {
+									if active || act.ShowFile == nil {
+										return
+									}
+									hooks.selection()
+									next := state.File
+									next.Staged = targetStaged
+									act.ShowFile(state.Target, next, fileOptionsForTarget(st, state.File, next, state.Options))
+								}).Style(
+									s.MinHeight(36), s.Padding(0, 8), s.Radius(5),
+									s.Align(s.Center), s.Justify(s.Center), s.Background(bg),
+								).Children(func() {
+									ui.Text(text).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(fg), s.SingleLine(true))
+								})
 							}
-						}).Style(s.Padding(1, 5), s.Radius(4), s.Background(p.AccentSubtle)).Children(func() {
-							ui.Text(label+" ⇄").Style(s.Font(theme.FontMono), s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(p.Accent))
+							seg("未暂存", false)
+							seg("已暂存", true)
 						})
 					}
 				}
@@ -188,20 +217,8 @@ func renderDiffFileHeader(
 			inlineDiffStats(p, adds, dels, false, false)
 		}
 
-		// Lens mode toggle (determined by file type, never switches file!)
-		if isImage {
-			imgMode := st.ImageMode.Get()
-			modeLabel := "并排"
-			nextMode := 1
-			if imgMode == 1 {
-				modeLabel = "叠层"
-				nextMode = 0
-			}
-			diffHeaderAction(p, modeLabel, func() {
-				hooks.selection()
-				st.ImageMode.Set(nextMode)
-			})
-		} else if isTable && len(diff.Hunks) > 0 {
+		// Lens mode toggle (images use the 3-chip mode bar directly inside renderImageDiffView!)
+		if isTable && len(diff.Hunks) > 0 {
 			label := "源码"
 			if !tableActive {
 				label = "表格"
@@ -547,7 +564,7 @@ func renderUnifiedCodeRows(
 			r := rows[i]
 			switch r.Kind {
 			case app.DiffRowHunk:
-				renderHunkHeader(p, state, act, hooks, diff, r.Hunk, readonly)
+				renderHunkHeader(p, st, state, act, hooks, diff, r.Hunk, readonly)
 				i++
 			case app.DiffRowGap:
 				renderGapRow(p, st, r)
@@ -634,7 +651,7 @@ func renderSplitCodeRows(
 				r := rows[i]
 				switch r.Kind {
 				case app.DiffRowHunk:
-					renderHunkHeader(p, state, act, hooks, diff, r.Hunk, readonly)
+					renderHunkHeader(p, st, state, act, hooks, diff, r.Hunk, readonly)
 					i++
 				case app.DiffRowGap:
 					renderGapRow(p, st, r)
@@ -669,7 +686,7 @@ func renderSplitCodeRows(
 	})
 }
 
-func renderHunkHeader(p theme.Palette, state mobile.State, act mobile.Actions, hooks PlatformHooks, diff *model.FileDiff, hunkIdx int, readonly bool) {
+func renderHunkHeader(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, diff *model.FileDiff, hunkIdx int, readonly bool) {
 	if hunkIdx < 0 || hunkIdx >= len(diff.Hunks) {
 		return
 	}
@@ -682,7 +699,7 @@ func renderHunkHeader(p theme.Palette, state mobile.State, act mobile.Actions, h
 		header += " " + h.Scope
 	}
 	ui.Row().Style(
-		s.Width(s.Fill), s.MinHeight(MinTouchTarget), s.Padding(0, 10, 0, 14), s.Gap(8),
+		s.Width(s.Fill), s.MinHeight(MinTouchTarget), s.Padding(0, 10, 0, 14), s.Gap(6),
 		s.Align(s.Center), s.NoShrink(true), s.Background(p.HunkHeaderBg),
 		s.BorderWidth(1, 0, 1, 0), s.BorderColor(p.BorderHairline),
 	).Children(func() {
@@ -691,19 +708,35 @@ func renderHunkHeader(p theme.Palette, state mobile.State, act mobile.Actions, h
 			s.TextColor(p.HunkHeaderText), s.SingleLine(true), s.Ellipsis("…"),
 		)
 		if !readonly {
+			hunkBlocked := !state.CanWrite || state.Busy != "" || diff.Truncated || diff.TooLarge || diff.IsBinary || diff.OldPath != ""
+			idx := hunkIdx
+			if !state.File.Staged {
+				ui.ButtonBase().Label(fmt.Sprintf("丢弃此段 #%d", idx+1)).Disabled(hunkBlocked).OnClick(func() {
+					hooks.light()
+					st.SheetHunkIndex = idx
+					st.SheetHunkFile = state.File
+					st.OpenSheet(SheetDiscardHunkConfirm, state.Target)
+				}).Style(
+					s.MinHeight(MinTouchTarget), s.Padding(0, 2), s.Align(s.Center), s.Justify(s.Center),
+					s.NoShrink(true), s.Disabled(s.Opacity(0.38)),
+				).Children(func() {
+					ui.Box().Style(s.Padding(5, 8), s.Radius(6), s.Background(p.DangerBg)).Children(func() {
+						ui.Text("丢弃").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.Danger), s.SingleLine(true))
+					})
+				})
+			}
+
 			btnLabel := "暂存此段"
 			if state.File.Staged {
 				btnLabel = "取消暂存"
 			}
-			disabled := !state.CanWrite || state.Busy != ""
-			idx := hunkIdx
-			ui.ButtonBase().Label(fmt.Sprintf("%s #%d", btnLabel, idx+1)).Disabled(disabled).OnClick(func() {
+			ui.ButtonBase().Label(fmt.Sprintf("%s #%d", btnLabel, idx+1)).Disabled(hunkBlocked).OnClick(func() {
 				hooks.light()
 				if act.Hunk != nil {
 					act.Hunk(state.Target, state.File, idx)
 				}
 			}).Style(
-				s.MinHeight(MinTouchTarget), s.Padding(0, 4), s.Align(s.Center), s.Justify(s.Center),
+				s.MinHeight(MinTouchTarget), s.Padding(0, 2), s.Align(s.Center), s.Justify(s.Center),
 				s.NoShrink(true), s.Disabled(s.Opacity(0.38)),
 			).Children(func() {
 				ui.Box().Style(s.Padding(5, 9), s.Radius(6), s.Background(p.AccentSubtle)).Children(func() {
@@ -947,11 +980,60 @@ func isWordRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
 }
 
+func renderHistoryDiffBottomDock(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks) {
+	files := state.CommitFiles
+	total := len(files)
+	idx := -1
+	for i, f := range files {
+		if f.Path == state.File.Path {
+			idx = i
+			break
+		}
+	}
+	ui.Row().Label("历史差异底栏").Style(
+		s.Width(s.Fill), s.MinHeight(56), s.Padding(6, 12), s.Gap(8),
+		s.Align(s.Center), s.NoShrink(true), s.Background(p.BgPane),
+		s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderStrong),
+	).Children(func() {
+		iconBtn(p, icBackChevron, 18, p.TextSecondary, "上一个历史文件", idx <= 0, func() {
+			hooks.selection()
+			if act.ShowFile != nil && idx > 0 {
+				next := mobile.File{Path: files[idx-1].Path, Commit: state.File.Commit}
+				act.ShowFile(state.Target, next, fileOptionsForTarget(st, state.File, next, state.Options))
+			}
+		})
+		posText := "—"
+		if idx >= 0 && total > 0 {
+			posText = fmt.Sprintf("%d / %d", idx+1, total)
+		}
+		ui.Text(posText).Style(
+			s.Font(theme.FontMono), s.FontSize(12.5), s.FontFeatures("tnum"),
+			s.TextColor(p.TextSecondary), s.NoShrink(true),
+		)
+		iconBtn(p, icRightChevron, 18, p.TextSecondary, "下一个历史文件", idx < 0 || idx >= total-1, func() {
+			hooks.selection()
+			if act.ShowFile != nil && idx >= 0 && idx < total-1 {
+				next := mobile.File{Path: files[idx+1].Path, Commit: state.File.Commit}
+				act.ShowFile(state.Target, next, fileOptionsForTarget(st, state.File, next, state.Options))
+			}
+		})
+		ui.Box().Style(s.Grow(1))
+		secondaryBtn(p, "返回提交", false, func() {
+			hooks.selection()
+			if act.ShowFile != nil {
+				act.ShowFile(state.Target, mobile.File{}, state.Options)
+			}
+		})
+	})
+}
+
 func renderDiffBottomDock(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks) {
-	change, idx, ok := ChangeByPath(state.Changes, state.File.Path)
-	total := len(state.Changes)
+	ordered := OrderedChanges(state.Changes)
+	change, idx, ok := ChangeByPath(ordered, state.File.Path)
+	total := len(ordered)
 	allStaged := ok && change.Staged != nil && change.Unstaged == nil
 	partial := ok && change.Staged != nil && change.Unstaged != nil
+	totalStaged := CountStagedFiles(state.Changes)
 
 	btnLabel := "+ 暂存文件"
 	if allStaged {
@@ -962,13 +1044,13 @@ func renderDiffBottomDock(p theme.Palette, st *UIState, state mobile.State, act 
 	disabled := !state.CanWrite || state.Busy != "" || !ok
 
 	ui.Row().Label("差异底栏").Style(
-		s.Width(s.Fill), s.MinHeight(60), s.Padding(8, 12), s.Gap(8),
+		s.Width(s.Fill), s.MinHeight(60), s.Padding(8, 10), s.Gap(6),
 		s.Align(s.Center), s.NoShrink(true), s.Background(p.BgPane),
 		s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderStrong),
 	).Children(func() {
 		iconBtn(p, icBackChevron, 18, p.TextSecondary, "上一个文件", !ok || idx <= 0, func() {
 			if act.ShowFile != nil && idx > 0 {
-				prev := state.Changes[idx-1]
+				prev := ordered[idx-1]
 				file := mobile.File{Path: prev.Path, Staged: prev.Unstaged == nil}
 				act.ShowFile(state.Target, file, fileOptionsForTarget(st, state.File, file, state.Options))
 			}
@@ -983,7 +1065,7 @@ func renderDiffBottomDock(p theme.Palette, st *UIState, state mobile.State, act 
 		)
 		iconBtn(p, icRightChevron, 18, p.TextSecondary, "下一个文件", !ok || idx >= total-1, func() {
 			if act.ShowFile != nil && idx >= 0 && idx < total-1 {
-				next := state.Changes[idx+1]
+				next := ordered[idx+1]
 				file := mobile.File{Path: next.Path, Staged: next.Unstaged == nil}
 				act.ShowFile(state.Target, file, fileOptionsForTarget(st, state.File, file, state.Options))
 			}
@@ -1005,5 +1087,11 @@ func renderDiffBottomDock(p theme.Palette, st *UIState, state mobile.State, act 
 				}).Style(s.Width(s.Fill))
 			}
 		})
+		if totalStaged > 0 {
+			secondaryBtn(p, fmt.Sprintf("提交 (%d)", totalStaged), !state.CanWrite || state.Busy != "", func() {
+				hooks.selection()
+				st.OpenSheet(SheetCommit, state.Target)
+			})
+		}
 	})
 }

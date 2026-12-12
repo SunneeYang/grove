@@ -256,17 +256,17 @@ func TestPeerWorkflow(t *testing.T) {
 	if s.Diff == nil || s.File.Commit == "" {
 		t.Fatal("missing historical diff")
 	}
+	a.Hunk(s.Target, s.File, 0)
+	s = idle(t, c, true)
+	a.DiscardHunk(s.Target, s.File, 0)
+	s = idle(t, c, true)
 	a.Push(s.Target)
-	idle(t, c, true)
-	if git("rev-parse", "origin/main") == s.Target.Head {
-		t.Fatal("history wrote")
+	s = idle(t, c, false)
+	if s.Repo.Ahead != 0 || git("rev-parse", "origin/main") != s.Target.Head {
+		t.Fatal("push while viewing history failed")
 	}
 	a.Detail(s.Target, "")
-	a.Push(c.Snapshot().Target)
 	s = idle(t, c, false)
-	if s.Repo.Ahead != 0 {
-		t.Fatal("push failed")
-	}
 	// A temporary file remote prompts via the real Git helper and mTLS RPC.
 	git("config", "remote.origin.uploadpack", `"$GIT_ASKPASS" "Password:" >/dev/null && git-upload-pack`)
 	a.Fetch(s.Target)
@@ -419,9 +419,9 @@ func TestPeerWorkflow(t *testing.T) {
 		t.Fatal("expected LFS pointer")
 	}
 	a.Discard(s.Target, "lfs.bin")
-	s = idle(t, c, true)
-	if _, err := os.Stat(filepath.Join(repo, "lfs.bin")); err != nil {
-		t.Fatal("untracked file discarded")
+	s = idle(t, c, false)
+	if _, err := os.Stat(filepath.Join(repo, "lfs.bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("untracked file was not discarded: %v", err)
 	}
 
 	a.Pin(key)

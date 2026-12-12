@@ -32,6 +32,10 @@ func statusDot(p theme.Palette, status app.HostStatus) ui.Element {
 	return ui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.Background(col), s.NoShrink(true))
 }
 
+func hostColorDot(p theme.Palette, hostID string, size float32) ui.Element {
+	return ui.Box().Style(s.Width(size), s.Height(size), s.Radius(size/2), s.Background(HostColor(p, hostID)), s.NoShrink(true))
+}
+
 func iconBtn(p theme.Palette, ic vecIcon, size float32, color s.Color, label string, disabled bool, onClick func()) ui.Element {
 	return ui.ButtonBase().Label(label).Disabled(disabled).OnClick(onClick).
 		Style(
@@ -99,24 +103,31 @@ func pillBadge(p theme.Palette, text string, fg, bg s.Color) ui.Element {
 	})
 }
 
-func hostCapsule(p theme.Palette, h *runtime.HostSnapshot, onClick func()) ui.Element {
-	label := HostDisplayName(h)
-	ic := icAllHosts
-	if h != nil {
-		ic = hostIcon(h.Meta.OS, h.Meta.Kind)
+func repoContextCapsule(p theme.Palette, h *runtime.HostSnapshot, repoName, branch string, hasHosts bool, onClick func()) ui.Element {
+	title := "选择仓库"
+	if !hasHosts {
+		title = "未配对电脑"
+	} else if repoName != "" {
+		title = repoName
+		if branch != "" {
+			title += " / " + branch
+		}
 	}
-	return ui.ButtonBase().Label("切换主机: "+label).OnClick(onClick).
+	return ui.ButtonBase().Label("打开仓库抽屉").OnClick(onClick).
 		Style(
 			s.MinHeight(MinTouchTarget), s.MinWidth(MinTouchTarget),
-			s.Align(s.Center), s.Shrink(1),
+			s.Align(s.Center), s.Shrink(1), s.MinWidth(0),
 		).
 		Children(func() {
 			ui.Row().Style(
-				s.Padding(5, 9), s.Radius(7), s.Gap(6), s.Align(s.Center),
-				s.Background(p.HostRemoteSubtle), s.MaxWidth(190),
+				s.Padding(5, 9), s.Radius(8), s.Gap(6), s.Align(s.Center),
+				s.Background(p.HostRemoteSubtle), s.MaxWidth(240), s.MinWidth(0), s.Shrink(1),
 			).Children(func() {
-				ic.at(15, p.HostRemote)
-				ui.Text(label).Style(
+				icMenu.at(15, p.HostRemote)
+				if h != nil {
+					hostColorDot(p, h.Meta.ID, 8)
+				}
+				ui.Text(title).Style(
 					s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(p.HostRemote),
 					s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0), s.Shrink(1),
 				)

@@ -170,12 +170,30 @@ func TestPeerScopedReview(t *testing.T) {
 	hash := s.Graph[0].Hash
 	a.Detail(s.Target, hash)
 	s = idle(t, c, false)
+	if !s.CanWrite || !s.CanPush {
+		t.Fatal("viewing commit detail disabled repo writes")
+	}
 	a.ShowFile(s.Target, File{Path: "a", Commit: hash}, Options{})
 	s = idle(t, c, false)
+	// History file diff mutations must stay strictly read-only.
+	a.Hunk(s.Target, s.File, 0)
+	s = idle(t, c, true)
+	a.DiscardHunk(s.Target, s.File, 0)
+	s = idle(t, c, true)
+	a.Stage(s.Target, "a", false)
+	s = idle(t, c, true)
+	a.Discard(s.Target, "a")
+	s = idle(t, c, true)
 	a.ShowFile(s.Target, File{}, Options{})
 	s = idle(t, c, false)
-	if s.Commit == nil || s.CanWrite || s.File.Path != "" {
-		t.Fatal("history back lost detail")
+	if s.Commit == nil || !s.CanWrite || s.File.Path != "" {
+		t.Fatal("history back lost detail or disabled writes")
+	}
+	// Working-tree and repo writes remain allowed while viewing Commit detail.
+	a.Fetch(s.Target)
+	s = idle(t, c, false)
+	if s.Commit == nil || !s.CanWrite {
+		t.Fatal("repo write while viewing commit detail failed")
 	}
 	a.ShowFile(s.Target, File{Path: "a", Staged: true}, Options{})
 	s = idle(t, c, false)
@@ -195,8 +213,8 @@ func TestPeerScopedReview(t *testing.T) {
 	f.git("commit", "-m", "new HEAD")
 	a.Refresh(f.key.HostID)
 	s = idle(t, c, false)
-	if s.Graph != nil || s.Commit != nil || s.File.Path != "" || s.Diff != nil || !s.CanWrite {
-		t.Fatal("HEAD change retained history")
+	if s.Commit != nil || s.File.Path != "" || s.Diff != nil || !s.CanWrite || len(s.Graph) == 0 || s.Graph[0].Hash != s.Target.Head || s.Graph[0].Hash == hash {
+		t.Fatalf("HEAD change did not clear stale detail or reload history: graph=%d commit=%v file=%v diff=%v canWrite=%v", len(s.Graph), s.Commit, s.File, s.Diff, s.CanWrite)
 	}
 }
 

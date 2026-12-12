@@ -2,6 +2,7 @@ package views
 
 import (
 	"fmt"
+	"hash/fnv"
 	"path"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"grove/internal/mobile"
 	"grove/internal/remote/runtime"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	mobileui "github.com/egoist/mygo/ui/mobile"
 )
@@ -19,8 +21,8 @@ import (
 const (
 	UnfoldedBreakpoint   float32 = 600
 	WideMasterBreakpoint float32 = 683
-	RailWidth            float32 = 52
-	DefaultMasterWidth   float32 = 260
+	RailWidth            float32 = 56
+	DefaultMasterWidth   float32 = 220
 	MinMasterWidth       float32 = 210
 	MaxMasterWidth       float32 = 360
 	MinDetailWidth       float32 = 420
@@ -36,35 +38,42 @@ const (
 	MinCodeFontSize      float32 = 10
 	MaxCodeFontSize      float32 = 18
 	ToastDuration                = 2800 * time.Millisecond
+	DefaultAutoSelectGrace       = 4 * time.Second
 )
 
 type Tab int
 
 const (
-	TabRepos Tab = iota
+	TabHistory Tab = iota
 	TabChanges
-	TabHistory
-	TabHosts
+	TabRefs
 )
 
 type SheetKind int
 
 const (
 	SheetNone SheetKind = iota
-	SheetHostSwitch
+	SheetHosts
+	SheetSettings
 	SheetHostDetail
-	SheetBranches
 	SheetCreateBranch
+	SheetCreateBranchAt
 	SheetCreateWorktree
 	SheetCommit
 	SheetSync
 	SheetFileMenu
 	SheetDiscardConfirm
+	SheetDiscardHunkConfirm
+	SheetAbortConfirm
 	SheetPushConfirm
 	SheetPullConfirm
 	SheetRemoveWorktreeConfirm
 	SheetDeleteBranchConfirm
 	SheetRemoveHostConfirm
+	SheetStashAndSwitchConfirm
+	SheetSaveStash
+	SheetDropStashConfirm
+	SheetCommitOpConfirm
 	SheetPair
 	SheetTableOptions
 	SheetRepoActions
@@ -76,12 +85,32 @@ const (
 	pendingRepoNone pendingRepoActionKind = iota
 	pendingRepoFetch
 	pendingRepoPullFF
-	pendingRepoBranches
+	pendingRepoRefs
 )
 
 type pendingRepoAction struct {
 	kind pendingRepoActionKind
 	key  app.RepoKey
+}
+
+type commitScope struct {
+	Key    app.RepoKey
+	Branch string
+	Head   string
+}
+
+type filterDispatchKey struct {
+	Key     app.RepoKey
+	Version uint64
+	Filter  mobile.HistoryFilter
+	Online  bool
+}
+
+type clearFileDispatchKey struct {
+	Key     app.RepoKey
+	Version uint64
+	Commit  string
+	Online  bool
 }
 
 // QRScanner is an optional live camera preview owned by the mobile host.
@@ -119,16 +148,16 @@ func (h PlatformHooks) cancelBiometric() {
 }
 
 // RestorableState is the strict whitelist handed to mygo.KeepState.
-// It contains ONLY non-sensitive navigation, display preferences, and commit drafts.
+// It contains ONLY non-sensitive navigation, display preferences, last selected repo key, and commit drafts.
 // Credentials (AskPass), pairing invites/secrets, host names/roots, prompt/invitation IDs,
 // open confirmation sheets, biometric nonces, and captured write targets are NEVER reachable here.
 type RestorableState struct {
 	Dark               *ui.Signal[bool]
 	Tab                *ui.Signal[Tab]
-	HostScope          *ui.Signal[string] // "" = all hosts
+	LastRepoKey        *ui.Signal[app.RepoKey]
+	HostScope          *ui.Signal[string] // "" = all hosts (drawer filter)
 	RepoFilter         *ui.Signal[int]    // 0=all, 1=dirty, 2=worktrees
 	CollapsedHosts     *ui.Signal[map[string]bool]
-	SelectedHostID     *ui.Signal[string]
 	PreferredMaster    *ui.Signal[float32]
 	FocusDiff          *ui.Signal[bool]
 	Drafts             map[app.RepoKey]string
@@ -156,10 +185,10 @@ type UIState struct {
 	// Safe persisted signals (aliased directly to persisted.* so zero sync drift)
 	Dark               *ui.Signal[bool]
 	Tab                *ui.Signal[Tab]
+	LastRepoKey        *ui.Signal[app.RepoKey]
 	HostScope          *ui.Signal[string]
 	RepoFilter         *ui.Signal[int]
 	CollapsedHosts     *ui.Signal[map[string]bool]
-	SelectedHostID     *ui.Signal[string]
 	PreferredMaster    *ui.Signal[float32]
 	FocusDiff          *ui.Signal[bool]
 	DraftText          *ui.Signal[string]
@@ -176,75 +205,110 @@ type UIState struct {
 	ImageOpacity       *ui.Signal[float64]
 	BiometricForDanger *ui.Signal[bool]
 
-	// Transient layout & diff view state (NOT persisted)
-	RepoSearchOpen      *ui.Signal[bool]
-	RepoSearch          *ui.Signal[string]
-	MasterWidth         *ui.Signal[float32]
-	DraggingSplit       *ui.Signal[bool]
-	dragStartX          float32
-	dragStartW          float32
-	dragRawW            float32
-	dragCrossedCollapse bool
-	MovesOpen           *ui.Signal[bool]
-	ImageZoom           *ui.Signal[mobileui.Zoom]
-	GapExpansions       *ui.Signal[map[int]app.GapExpansion]
-	LastDiffKey         string
-	LastTargetKey       app.RepoKey
-	LastCommitted       *mobile.Target
+	// Transient layout, drawer, history, refs, and diff view state (NOT persisted)
+	OnSaveLastRepo          func(app.RepoKey) error
+	Now                     func() time.Time
+	AutoSelectGrace         time.Duration
+	DrawerOpen              *ui.Signal[bool]
+	RepoSearch              *ui.Signal[string]
+	HistorySearchInput      *ui.Signal[string]
+	InlineCommitExpanded    *ui.Signal[bool]
+	SelectedRefKind         *ui.Signal[string] // "branch", "stash", "worktree"
+	SelectedRefID           *ui.Signal[string]
+	MasterWidth             *ui.Signal[float32]
+	DraggingSplit           *ui.Signal[bool]
+	dragStartX              float32
+	dragStartW              float32
+	dragRawW                float32
+	dragCrossedCollapse     bool
+	MovesOpen               *ui.Signal[bool]
+	ImageZoom               *ui.Signal[mobileui.Zoom]
+	GapExpansions           *ui.Signal[map[int]app.GapExpansion]
+	LastDiffKey             string
+	LastTargetKey           app.RepoKey
+	lastCommitScope         commitScope
+	lastHistoryFilter        mobile.HistoryFilter
+	pendingHistoryFilter     *mobile.HistoryFilter
+	pendingHistoryFilterRepo app.RepoKey
+	lastDispatchedFilter     filterDispatchKey
+	pendingClearHistoryFile  bool
+	lastDispatchedClear      clearFileDispatchKey
+	LastCommitted            *mobile.Target
+	autoSelected             bool
+	userSelectedRepo         bool
+	explicitSelectKey        app.RepoKey
+	lastSavedDiskRepo        app.RepoKey
+	autoSelectWaitStart      time.Time
+	autoSelectTimerStop      func()
+	autoSelectExpired        *ui.Signal[bool]
+	resumeSeq                *ui.Signal[uint64]
 
 	// Scroll states preserved across Compact <-> Unfolded switches (NOT persisted)
 	ReposScroll   *ui.ScrollState
 	ChangesScroll *ui.ScrollState
 	GraphScroll   *ui.ScrollState
+	RefsScroll    *ui.ScrollState
 	DiffScroll    *ui.ScrollState
 
 	// Pending selection & cross-repo action coordination (NOT persisted)
-	PendingTarget          *ui.Signal[app.RepoKey]
-	pendingRepo            pendingRepoAction
-	historyDetailPending   bool
-	pendingExitHistoryKey  app.RepoKey
-	lastExitHistoryVersion uint64
+	PendingTarget *ui.Signal[app.RepoKey]
+	pendingRepo   pendingRepoAction
 
 	// Submitted commit tracking to protect against stale/late completion wiping newer drafts
 	submittedCommitTarget  mobile.Target
 	submittedCommitMessage string
 	hasSubmittedCommit     bool
 
-	// Transient sheets, inputs, sensitive fields & confirmation tokens (NEVER persisted)
-	Sheet              *ui.Signal[SheetKind]
-	SheetOpen          *ui.Signal[bool]
-	SheetGen           *ui.Signal[uint64]
-	CapturedTarget     mobile.Target
-	SheetHostID        string
-	SheetRepoKey       app.RepoKey
-	SheetFilePath      string
-	SheetBranchName    string
-	SheetWorktreePath  string
-	PairURIInput       *ui.Signal[string]
-	HostNameInput      *ui.Signal[string]
-	HostRootsInput     *ui.Signal[string]
-	BranchNameInput    *ui.Signal[string]
-	WTBranchInput      *ui.Signal[string]
-	WTPathInput        *ui.Signal[string]
-	WTNewBranch        *ui.Signal[bool]
-	CommitAmend        *ui.Signal[bool]
-	CommitPush         *ui.Signal[bool]
-	AskPassInput       *ui.Signal[string]
-	ActivePromptID     *ui.Signal[uint64]
-	ActiveInvitationID *ui.Signal[uint64]
-	HasOpenFile        *ui.Signal[bool]
-	HasCommitDetail    *ui.Signal[bool]
-	HasHistoryFile     *ui.Signal[bool]
-	LastPromptID       uint64
-	LastInvitationID   uint64
-	LocalToast         *ui.Signal[string]
-	ActiveToast        *ui.Signal[string]
-	LocalError         *ui.Signal[string]
-	Refreshing         *ui.Signal[bool]
-	toastSeq           uint64
-	lastShownNotice    string
-	toastTimerStop     func()
-	scheduleAfter      func(time.Duration, func()) func()
+	// Transient sheets (stacked), inputs, sensitive fields & confirmation tokens (NEVER persisted)
+	SheetStack            []SheetKind
+	Sheet                 *ui.Signal[SheetKind]
+	SheetOpen             *ui.Signal[bool]
+	SheetGen              *ui.Signal[uint64]
+	CapturedTarget        mobile.Target
+	SheetHostID           string
+	SheetRepoKey          app.RepoKey
+	SheetFilePath         string
+	SheetBranchName       string
+	SheetBranchRef        string
+	SheetWorktreePath     string
+	SheetHunkIndex        int
+	SheetHunkFile         mobile.File
+	SheetPullStrategy     model.PullStrategy
+	SheetStashIndex       int
+	SheetStashLabel       string
+	SheetCommitSHA        string
+	SheetCommitOp         string // "checkout", "cherry-pick", "revert"
+	PairURIInput          *ui.Signal[string]
+	HostNameInput         *ui.Signal[string]
+	HostRootsInput        *ui.Signal[string]
+	BranchNameInput       *ui.Signal[string]
+	WTBranchInput         *ui.Signal[string]
+	WTBranchRef           *ui.Signal[string]
+	wtBranchRefLabel      string
+	WTPathInput           *ui.Signal[string]
+	WTNewBranch           *ui.Signal[bool]
+	StashMessageInput     *ui.Signal[string]
+	StashIncludeUntracked *ui.Signal[bool]
+	CommitAmend           *ui.Signal[bool]
+	CommitPush            *ui.Signal[bool]
+	AskPassInput          *ui.Signal[string]
+	ActivePromptID        *ui.Signal[uint64]
+	ActiveInvitationID    *ui.Signal[uint64]
+	HasTarget             *ui.Signal[bool]
+	HasOpenFile           *ui.Signal[bool]
+	HasCommitDetail       *ui.Signal[bool]
+	HasLoadingCommit      *ui.Signal[bool]
+	HasHistoryFile        *ui.Signal[bool]
+	LastPromptID          uint64
+	LastInvitationID      uint64
+	LocalToast            *ui.Signal[string]
+	ActiveToast           *ui.Signal[string]
+	LocalError            *ui.Signal[string]
+	Refreshing            *ui.Signal[bool]
+	toastSeq              uint64
+	lastShownNotice       string
+	toastTimerStop        func()
+	scheduleAfter         func(time.Duration, func()) func()
 
 	// One-time confirmation & biometric guard (NEVER persisted)
 	confirmSeq         uint64
@@ -263,16 +327,16 @@ type UIState struct {
 func NewUIState(dark bool) *UIState {
 	persisted := &RestorableState{
 		Dark:               ui.NewSignal(dark),
-		Tab:                ui.NewSignal(TabRepos),
+		Tab:                ui.NewSignal(TabHistory),
+		LastRepoKey:        ui.NewSignal(app.RepoKey{}),
 		HostScope:          ui.NewSignal(""),
 		RepoFilter:         ui.NewSignal(0),
 		CollapsedHosts:     ui.NewSignalFunc(map[string]bool{}, nil),
-		SelectedHostID:     ui.NewSignal(""),
 		PreferredMaster:    ui.NewSignal(DefaultMasterWidth),
 		FocusDiff:          ui.NewSignal(false),
 		Drafts:             make(map[app.RepoKey]string),
 		DraftText:          ui.NewSignal(""),
-		SplitMode:          ui.NewSignal(false),
+		SplitMode:          ui.NewSignal(true),
 		CodeFontSize:       ui.NewSignal(DefaultCodeFontSize),
 		HideFormatting:     ui.NewSignal(false),
 		HideComments:       ui.NewSignal(false),
@@ -289,10 +353,10 @@ func NewUIState(dark bool) *UIState {
 		persisted:          persisted,
 		Dark:               persisted.Dark,
 		Tab:                persisted.Tab,
+		LastRepoKey:        persisted.LastRepoKey,
 		HostScope:          persisted.HostScope,
 		RepoFilter:         persisted.RepoFilter,
 		CollapsedHosts:     persisted.CollapsedHosts,
-		SelectedHostID:     persisted.SelectedHostID,
 		PreferredMaster:    persisted.PreferredMaster,
 		FocusDiff:          persisted.FocusDiff,
 		DraftText:          persisted.DraftText,
@@ -309,41 +373,55 @@ func NewUIState(dark bool) *UIState {
 		ImageOpacity:       persisted.ImageOpacity,
 		BiometricForDanger: persisted.BiometricForDanger,
 
-		RepoSearchOpen:     ui.NewSignal(false),
-		RepoSearch:         ui.NewSignal(""),
-		MasterWidth:        ui.NewSignal(DefaultMasterWidth),
-		DraggingSplit:      ui.NewSignal(false),
-		MovesOpen:          ui.NewSignal(false),
-		ImageZoom:          ui.NewSignal(mobileui.Zoom{Scale: 1}),
-		GapExpansions:      ui.NewSignalFunc(map[int]app.GapExpansion{}, nil),
-		ReposScroll:        ui.NewScrollState(),
-		ChangesScroll:      ui.NewScrollState(),
-		GraphScroll:        ui.NewScrollState(),
-		DiffScroll:         ui.NewScrollState(),
-		PendingTarget:      ui.NewSignal(app.RepoKey{}),
-		Sheet:              ui.NewSignal(SheetNone),
-		SheetOpen:          ui.NewSignal(false),
-		SheetGen:           ui.NewSignal(uint64(0)),
-		PairURIInput:       ui.NewSignal(""),
-		HostNameInput:      ui.NewSignal(""),
-		HostRootsInput:     ui.NewSignal(""),
-		BranchNameInput:    ui.NewSignal(""),
-		WTBranchInput:      ui.NewSignal(""),
-		WTPathInput:        ui.NewSignal(""),
-		WTNewBranch:        ui.NewSignal(true),
-		CommitAmend:        ui.NewSignal(false),
-		CommitPush:         ui.NewSignal(false),
-		AskPassInput:       ui.NewSignal(""),
-		ActivePromptID:     ui.NewSignal(uint64(0)),
-		ActiveInvitationID: ui.NewSignal(uint64(0)),
-		HasOpenFile:        ui.NewSignal(false),
-		HasCommitDetail:    ui.NewSignal(false),
-		HasHistoryFile:     ui.NewSignal(false),
-		LocalToast:         ui.NewSignal(""),
-		ActiveToast:        ui.NewSignal(""),
-		LocalError:         ui.NewSignal(""),
-		Refreshing:         ui.NewSignal(false),
-		ConfirmPending:     ui.NewSignal(false),
+		DrawerOpen:            ui.NewSignal(false),
+		AutoSelectGrace:       DefaultAutoSelectGrace,
+		autoSelectExpired:     ui.NewSignal(false),
+		resumeSeq:             ui.NewSignal(uint64(0)),
+		RepoSearch:            ui.NewSignal(""),
+		HistorySearchInput:    ui.NewSignal(""),
+		InlineCommitExpanded:  ui.NewSignal(true),
+		SelectedRefKind:       ui.NewSignal(""),
+		SelectedRefID:         ui.NewSignal(""),
+		MasterWidth:           ui.NewSignal(DefaultMasterWidth),
+		DraggingSplit:         ui.NewSignal(false),
+		MovesOpen:             ui.NewSignal(false),
+		ImageZoom:             ui.NewSignal(mobileui.Zoom{Scale: 1}),
+		GapExpansions:         ui.NewSignalFunc(map[int]app.GapExpansion{}, nil),
+		ReposScroll:           ui.NewScrollState(),
+		ChangesScroll:         ui.NewScrollState(),
+		GraphScroll:           ui.NewScrollState(),
+		RefsScroll:            ui.NewScrollState(),
+		DiffScroll:            ui.NewScrollState(),
+		PendingTarget:         ui.NewSignal(app.RepoKey{}),
+		Sheet:                 ui.NewSignal(SheetNone),
+		SheetOpen:             ui.NewSignal(false),
+		SheetGen:              ui.NewSignal(uint64(0)),
+		SheetPullStrategy:     model.PullFFOnly,
+		PairURIInput:          ui.NewSignal(""),
+		HostNameInput:         ui.NewSignal(""),
+		HostRootsInput:        ui.NewSignal(""),
+		BranchNameInput:       ui.NewSignal(""),
+		WTBranchInput:         ui.NewSignal(""),
+		WTBranchRef:           ui.NewSignal(""),
+		WTPathInput:           ui.NewSignal(""),
+		WTNewBranch:           ui.NewSignal(true),
+		StashMessageInput:     ui.NewSignal(""),
+		StashIncludeUntracked: ui.NewSignal(true),
+		CommitAmend:           ui.NewSignal(false),
+		CommitPush:            ui.NewSignal(false),
+		AskPassInput:          ui.NewSignal(""),
+		ActivePromptID:        ui.NewSignal(uint64(0)),
+		ActiveInvitationID:    ui.NewSignal(uint64(0)),
+		HasTarget:             ui.NewSignal(false),
+		HasOpenFile:           ui.NewSignal(false),
+		HasCommitDetail:       ui.NewSignal(false),
+		HasLoadingCommit:      ui.NewSignal(false),
+		HasHistoryFile:        ui.NewSignal(false),
+		LocalToast:            ui.NewSignal(""),
+		ActiveToast:           ui.NewSignal(""),
+		LocalError:            ui.NewSignal(""),
+		Refreshing:            ui.NewSignal(false),
+		ConfirmPending:        ui.NewSignal(false),
 	}
 }
 
@@ -426,15 +504,34 @@ func (st *UIState) ShowToast(msg string) {
 	}
 }
 
-// ClearToastTimer cancels any active toast auto-dismiss timer on unmount or suspend.
+// ClearToastTimer cancels active toast and auto-select timers on unmount or suspend.
 func (st *UIState) ClearToastTimer() {
 	if st.toastTimerStop != nil {
 		st.toastTimerStop()
 		st.toastTimerStop = nil
 	}
+	if st.autoSelectTimerStop != nil {
+		st.autoSelectTimerStop()
+		st.autoSelectTimerStop = nil
+	}
 }
 
-// OnSuspend stops camera, invalidates pending confirmations, and clears sensitive transient inputs.
+func (st *UIState) nowTime() time.Time {
+	if st.Now != nil {
+		return st.Now()
+	}
+	return time.Now()
+}
+
+func (st *UIState) autoSelectGrace() time.Duration {
+	if st.AutoSelectGrace > 0 {
+		return st.AutoSelectGrace
+	}
+	return DefaultAutoSelectGrace
+}
+
+// OnSuspend stops camera, invalidates pending confirmations, closes drawer & stacked sheets,
+// clears sensitive inputs and transient targets/actions, while preserving per-repo commit drafts.
 func (st *UIState) OnSuspend() {
 	st.suspended = true
 	st.StopScanner()
@@ -443,17 +540,25 @@ func (st *UIState) OnSuspend() {
 	st.ActiveToast.Set("")
 	st.AskPassInput.Set("")
 	st.PairURIInput.Set("")
-	if st.Sheet.Peek() == SheetPair {
-		st.CloseSheet()
-	}
+	st.DrawerOpen.Set(false)
+	st.CloseAllSheets()
+	st.CapturedTarget = mobile.Target{}
+	st.PendingTarget.Set(app.RepoKey{})
+	st.pendingRepo = pendingRepoAction{}
+	st.pendingClearHistoryFile = false
+	st.lastDispatchedClear = clearFileDispatchKey{}
+	// Keep repo-bound read-only pendingHistoryFilter intact across suspend so resume/reconnect
+	// converges with HistorySearchInput; only reset its dispatch marker.
+	st.lastDispatchedFilter = filterDispatchKey{}
 }
 
-// OnResume marks the UI foreground again after suspension.
+// OnResume marks the UI foreground again after suspension and notifies Root to re-arm timers / flush read-only filters.
 func (st *UIState) OnResume() {
 	st.suspended = false
+	st.resumeSeq.Set(st.resumeSeq.Peek() + 1)
 }
 
-func (st *UIState) OpenSheet(kind SheetKind, target mobile.Target) {
+func (st *UIState) prepareSheetOpen(kind SheetKind, target mobile.Target) {
 	st.InvalidateConfirm()
 	if kind != SheetPair {
 		st.StopScanner()
@@ -465,6 +570,9 @@ func (st *UIState) OpenSheet(kind SheetKind, target mobile.Target) {
 		st.CommitAmend.Set(false)
 		st.CommitPush.Set(false)
 	}
+	if kind == SheetCreateWorktree {
+		st.ClearWTBranchRef()
+	}
 	st.CapturedTarget = target
 	st.LocalError.Set("")
 	st.Sheet.Set(kind)
@@ -472,109 +580,169 @@ func (st *UIState) OpenSheet(kind SheetKind, target mobile.Target) {
 	st.SheetOpen.Set(true)
 }
 
-func (st *UIState) CloseSheet() {
+// OpenSheet resets the sheet stack to a single root sheet.
+func (st *UIState) OpenSheet(kind SheetKind, target mobile.Target) {
+	st.SheetStack = []SheetKind{kind}
+	st.prepareSheetOpen(kind, target)
+}
+
+// PushSheet pushes a child sheet onto the stack so canceling returns cleanly to its parent.
+func (st *UIState) PushSheet(kind SheetKind, target mobile.Target) {
+	if len(st.SheetStack) == 0 || !st.SheetOpen.Peek() {
+		st.OpenSheet(kind, target)
+		return
+	}
+	st.SheetStack = append(st.SheetStack, kind)
+	st.prepareSheetOpen(kind, target)
+}
+
+// PopSheet closes the top sheet and restores the previous parent sheet when stacked.
+func (st *UIState) PopSheet() {
 	st.StopScanner()
 	st.InvalidateConfirm()
-	if st.Sheet.Peek() == SheetPair {
+	cur := st.Sheet.Peek()
+	if cur == SheetPair {
 		st.PairURIInput.Set("")
 	}
-	if st.Sheet.Peek() == SheetCommit {
+	if cur == SheetCommit {
 		st.CommitAmend.Set(false)
 		st.CommitPush.Set(false)
 	}
+	if cur == SheetCreateWorktree {
+		st.ClearWTBranchRef()
+	}
+	st.LocalError.Set("")
+	if len(st.SheetStack) > 1 {
+		st.SheetStack = st.SheetStack[:len(st.SheetStack)-1]
+		prev := st.SheetStack[len(st.SheetStack)-1]
+		st.Sheet.Set(prev)
+		st.SheetGen.Set(st.SheetGen.Peek() + 1)
+		st.SheetOpen.Set(true)
+		return
+	}
+	st.SheetStack = nil
+	st.SheetOpen.Set(false)
+	st.Sheet.Set(SheetNone)
+}
+
+// CloseAllSheets dismisses the entire sheet stack cleanly.
+func (st *UIState) CloseAllSheets() {
+	st.StopScanner()
+	st.InvalidateConfirm()
+	st.PairURIInput.Set("")
+	st.CommitAmend.Set(false)
+	st.CommitPush.Set(false)
+	st.ClearWTBranchRef()
+	st.SheetStack = nil
 	st.SheetOpen.Set(false)
 	st.Sheet.Set(SheetNone)
 	st.LocalError.Set("")
 }
 
-// LeaveHistory clears active or in-flight History detail when navigating away from TabHistory.
-// It records a RepoKey-scoped exit intent so that if an async Detail snapshot arrives after the
-// user already switched tabs (stale Target rejection on first attempt), SyncAndRunPending
-// compensates with the fresh readable snapshot without loosening Target version checks.
-func (st *UIState) LeaveHistory(prevTab Tab, state mobile.State, act mobile.Actions) {
-	needClear := prevTab == TabHistory ||
-		state.Commit != nil ||
-		state.File.Commit != "" ||
-		state.LoadingHistory ||
-		st.historyDetailPending
-	if !needClear || state.Target.Key.Path == "" {
-		return
-	}
-	st.historyDetailPending = false
-	st.pendingExitHistoryKey = state.Target.Key
-	st.lastExitHistoryVersion = 0
-	if act.Detail != nil && !state.Loading && state.Busy == "" {
-		st.lastExitHistoryVersion = state.Target.Version
-		act.Detail(state.Target, "")
-	}
+// ClearWTBranchRef clears any stored quick-select branch FullRef for SheetCreateWorktree.
+func (st *UIState) ClearWTBranchRef() {
+	st.WTBranchRef.Set("")
+	st.wtBranchRefLabel = ""
 }
 
-// CancelHistoryExit clears any pending history-exit intent (e.g. re-entering History or switching repos).
-func (st *UIState) CancelHistoryExit() {
-	st.pendingExitHistoryKey = app.RepoKey{}
-	st.lastExitHistoryVersion = 0
+// CloseSheet dismisses all active sheets.
+func (st *UIState) CloseSheet() {
+	st.CloseAllSheets()
 }
 
-// BeginSelect initiates a worktree/repo switch while hiding stale content until settled.
+// BeginSelect initiates a user-triggered worktree/repo switch while hiding stale content until settled.
 func (st *UIState) BeginSelect(key app.RepoKey, state mobile.State, act mobile.Actions) bool {
+	return st.beginSelect(key, state, act, true)
+}
+
+func (st *UIState) beginSelect(key app.RepoKey, state mobile.State, act mobile.Actions, userInitiated bool) bool {
 	if st.pendingRepo.kind != pendingRepoNone && st.pendingRepo.key != key {
 		st.pendingRepo = pendingRepoAction{}
 	}
 	if key == state.Target.Key {
 		st.PendingTarget.Set(app.RepoKey{})
-		// Re-selecting the same repo from Repos (e.g. entering Changes) must clear any stale History detail.
-		st.LeaveHistory(st.Tab.Peek(), state, act)
+		if userInitiated && key.Path != "" {
+			st.userSelectedRepo = true
+			st.explicitSelectKey = key
+			st.persistLastRepoKey(key)
+		}
 		return true
 	}
-	st.historyDetailPending = false
-	st.CancelHistoryExit()
 	if state.Busy != "" {
-		st.LocalToast.Set("正在执行其他操作，请稍后再切换仓库")
+		st.ShowToast("正在执行其他操作，请稍后再切换仓库")
 		return false
 	}
-	st.PendingTarget.Set(key)
 	if act.Select != nil {
-		act.Select(key)
+		if err := act.Select(key); err != nil {
+			st.PendingTarget.Set(app.RepoKey{})
+			st.pendingRepo = pendingRepoAction{}
+			st.ShowToast(err.Error())
+			return false
+		}
 	}
+	if userInitiated {
+		st.userSelectedRepo = true
+		st.explicitSelectKey = key
+	}
+	// Reset destructive/push commit toggles immediately when switching repositories.
+	st.CommitAmend.Set(false)
+	st.CommitPush.Set(false)
+	st.pendingClearHistoryFile = false
+	st.lastDispatchedClear = clearFileDispatchKey{}
+	st.pendingHistoryFilter = nil
+	st.pendingHistoryFilterRepo = app.RepoKey{}
+	st.lastDispatchedFilter = filterDispatchKey{}
+	st.PendingTarget.Set(key)
 	return true
 }
 
-// SelectHostScope is the unified entry point for switching host filter scope.
-// When scoping to a specific host whose repos differ from current target, it initiates
-// Select to that host's first repo (or leaves mismatch active if host has 0 repos or is busy).
-func (st *UIState) SelectHostScope(hostID string, state mobile.State, act mobile.Actions) {
-	prevTab := st.Tab.Peek()
-	st.HostScope.Set(hostID)
-	st.Tab.Set(TabRepos)
-	st.FocusDiff.Set(false)
-	if hostID == "" || state.Target.Key.HostID == hostID {
-		st.LeaveHistory(prevTab, state, act)
+func (st *UIState) persistLastRepoKey(key app.RepoKey) {
+	if key.HostID == "" || key.Path == "" {
 		return
 	}
-	h := HostByID(state.Hosts, hostID)
-	if h != nil && len(h.Repos) > 0 && state.Busy == "" {
-		firstKey := app.RepoKey{HostID: hostID, Path: h.Repos[0].Path}
-		st.BeginSelect(firstKey, state, act)
-		return
+	if st.LastRepoKey.Peek() != key {
+		st.LastRepoKey.Set(key)
 	}
-	// Empty, missing, or busy: cancel prior pending select and clear stale History detail on current target.
-	st.PendingTarget.Set(app.RepoKey{})
-	st.pendingRepo = pendingRepoAction{}
-	st.LeaveHistory(prevTab, state, act)
+	if st.OnSaveLastRepo != nil && st.lastSavedDiskRepo != key {
+		if err := st.OnSaveLastRepo(key); err == nil {
+			st.lastSavedDiskRepo = key
+		}
+	}
 }
 
-// TargetMismatch reports whether the displayed host scope or an in-flight repo selection
-// disagrees with state.Target, so stale content and writes must be hidden/blocked.
+func targetHostOnline(s mobile.State) bool {
+	return HostIsOnline(ActiveHost(s))
+}
+
+// QueueHistoryFilter records filter intent and dispatches FilterHistory only when target host is online & idle.
+// Intent is retained until controller snapshot confirms state.HistoryFilter matches (handling offline reconnects).
+func (st *UIState) QueueHistoryFilter(state mobile.State, act mobile.Actions, f mobile.HistoryFilter) {
+	if state.Target.Key.Path == "" {
+		return
+	}
+	st.GraphScroll.ScrollTo(0, 0)
+	cp := f
+	st.pendingHistoryFilter = &cp
+	st.pendingHistoryFilterRepo = state.Target.Key
+	st.lastDispatchedFilter = filterDispatchKey{}
+	if !st.suspended && targetHostOnline(state) && !state.Loading && state.Busy == "" && act.FilterHistory != nil {
+		st.lastDispatchedFilter = filterDispatchKey{
+			Key:     state.Target.Key,
+			Version: state.Target.Version,
+			Filter:  f,
+			Online:  true,
+		}
+		act.FilterHistory(state.Target, f)
+	}
+}
+
+// TargetMismatch reports whether an in-flight repo selection disagrees with state.Target,
+// so stale content and writes must be hidden/blocked until settled.
 func (st *UIState) TargetMismatch(s mobile.State) (mismatched bool, switching bool, hostName string) {
 	pending := st.PendingTarget.Get()
 	if pending.Path != "" && pending != s.Target.Key {
 		h := HostByID(s.Hosts, pending.HostID)
 		return true, true, HostDisplayName(h)
-	}
-	scope := st.HostScope.Get()
-	if scope != "" && s.Target.Key.HostID != scope {
-		h := HostByID(s.Hosts, scope)
-		return true, false, HostDisplayName(h)
 	}
 	return false, false, ""
 }
@@ -592,6 +760,51 @@ func (st *UIState) SyncFromState(s mobile.State) {
 func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 	if st.persisted.Drafts == nil {
 		st.persisted.Drafts = make(map[app.RepoKey]string)
+	}
+
+	// Persist LastRepoKey ONLY on explicit user selection (NEVER overwrite saved key on auto fallback!).
+	if s.Target.Key.Path != "" && st.explicitSelectKey == s.Target.Key {
+		st.explicitSelectKey = app.RepoKey{}
+		st.persistLastRepoKey(s.Target.Key)
+	}
+
+	// Auto-select persisted LastRepoKey (with bounded grace while saved host is connecting or
+	// online with empty Repos pending scan) or fall back to first ONLINE host's repo on cold start.
+	if s.Target.Key.Path == "" && !s.Loading && s.Busy == "" &&
+		st.PendingTarget.Peek().Path == "" && !st.autoSelected && !st.userSelectedRepo &&
+		act.Select != nil && len(s.Hosts) > 0 {
+		saved := st.LastRepoKey.Peek()
+		waited := st.autoSelectExpired.Peek()
+		if !waited && !st.autoSelectWaitStart.IsZero() && st.nowTime().Sub(st.autoSelectWaitStart) >= st.autoSelectGrace() {
+			waited = true
+		}
+		candidate, waiting := findAutoSelectRepo(s.Hosts, saved, waited)
+		if waiting {
+			if st.autoSelectWaitStart.IsZero() {
+				st.autoSelectWaitStart = st.nowTime()
+			}
+			remaining := st.autoSelectGrace() - st.nowTime().Sub(st.autoSelectWaitStart)
+			if remaining <= 0 {
+				st.autoSelectExpired.Set(true)
+				candidate, waiting = findAutoSelectRepo(s.Hosts, saved, true)
+			} else if !st.suspended && st.scheduleAfter != nil && st.autoSelectTimerStop == nil {
+				st.autoSelectTimerStop = st.scheduleAfter(remaining, func() {
+					st.autoSelectTimerStop = nil
+					st.autoSelectExpired.Set(true)
+				})
+			}
+		}
+		if !waiting && candidate.Path != "" {
+			if st.autoSelectTimerStop != nil {
+				st.autoSelectTimerStop()
+				st.autoSelectTimerStop = nil
+			}
+			st.autoSelected = true
+			st.Tab.Set(TabHistory)
+			if !st.beginSelect(candidate, s, act, false) {
+				st.autoSelected = false
+			}
+		}
 	}
 
 	// Clear commit draft ONLY when a new commit succeeded AND the draft still matches
@@ -623,7 +836,10 @@ func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 		if st.Sheet.Peek() == SheetCommit && st.CapturedTarget == cp {
 			st.CommitPush.Set(false)
 			st.CommitAmend.Set(false)
-			st.CloseSheet()
+			st.CloseAllSheets()
+		} else if cp.Key == s.Target.Key {
+			st.CommitPush.Set(false)
+			st.CommitAmend.Set(false)
 		}
 	}
 	if st.hasSubmittedCommit && s.Busy == "" && s.Error != "" {
@@ -631,7 +847,32 @@ func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 		st.submittedCommitMessage = ""
 	}
 
-	// Target switched: invalidate biometric confirms, reset per-repo scrolls, switch isolated draft.
+	// Bind CommitAmend & CommitPush strictly to (Key, Branch, Head): reset both whenever ANY changes.
+	curScope := commitScope{Key: s.Target.Key, Branch: s.Target.Branch, Head: s.Target.Head}
+	if curScope != st.lastCommitScope {
+		prevScope := st.lastCommitScope
+		st.lastCommitScope = curScope
+		if prevScope.Key.Path != "" || prevScope.Branch != "" || prevScope.Head != "" {
+			if st.CommitAmend.Peek() {
+				st.CommitAmend.Set(false)
+			}
+			if st.CommitPush.Peek() {
+				st.CommitPush.Set(false)
+			}
+		}
+	}
+	// Only re-evaluate CanAmend/CanPush on stable (idle, non-loading) snapshots so transient Busy
+	// never clears CommitAmend and resurrects CommitPush across hook failures.
+	if s.Busy == "" && !s.Loading {
+		if !s.CanAmend && st.CommitAmend.Peek() {
+			st.CommitAmend.Set(false)
+		}
+		if !s.CanPush && st.CommitPush.Peek() {
+			st.CommitPush.Set(false)
+		}
+	}
+
+	// Target switched: invalidate biometric confirms, reset per-repo scrolls & filters, switch isolated draft.
 	if s.Target.Key != st.LastTargetKey {
 		prev := st.LastTargetKey
 		st.LastTargetKey = s.Target.Key
@@ -639,8 +880,17 @@ func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 			st.InvalidateConfirm()
 			st.ChangesScroll.ScrollTo(0, 0)
 			st.GraphScroll.ScrollTo(0, 0)
+			st.RefsScroll.ScrollTo(0, 0)
+			st.HistorySearchInput.Set("")
+			st.lastHistoryFilter = mobile.HistoryFilter{}
+			st.pendingHistoryFilter = nil
+			st.pendingHistoryFilterRepo = app.RepoKey{}
+			st.lastDispatchedFilter = filterDispatchKey{}
+			st.pendingClearHistoryFile = false
+			st.lastDispatchedClear = clearFileDispatchKey{}
+			st.SelectedRefKind.Set("")
+			st.SelectedRefID.Set("")
 		}
-		st.historyDetailPending = false
 	}
 
 	// Keep draft isolated per worktree.
@@ -652,12 +902,67 @@ func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 		st.DraftText.Set(st.persisted.Drafts[s.Target.Key])
 	}
 
-	// Clear pending target once settled (or on explicit error when idle).
+	// Auto-prefill verified HeadMessage when Amend is active and draft is still blank (e.g. after Retry).
+	if st.CommitAmend.Peek() && s.CanAmend && strings.TrimSpace(st.DraftText.Peek()) == "" && strings.TrimSpace(s.HeadMessage) != "" {
+		st.SaveDraft(s.Target.Key, strings.TrimSpace(s.HeadMessage))
+	}
+
+	// Clear pending target once settled OR when controller reports an error (e.g. rejected/prunable Select).
 	if pending := st.PendingTarget.Peek(); pending.Path != "" {
 		if s.Target.Key == pending && !s.Loading {
 			st.PendingTarget.Set(app.RepoKey{})
-		} else if !s.Loading && s.Error != "" {
+		} else if s.Error != "" {
 			st.PendingTarget.Set(app.RepoKey{})
+		}
+	}
+
+	// Reset GraphScroll when backend HistoryFilter changes; retain pending filter until confirmed
+	// and dispatch ONLY when target host is online & idle (retries cleanly on reconnect at same HEAD).
+	if s.HistoryFilter != st.lastHistoryFilter {
+		st.lastHistoryFilter = s.HistoryFilter
+		st.GraphScroll.ScrollTo(0, 0)
+	}
+	online := targetHostOnline(s)
+	if st.pendingHistoryFilter != nil {
+		want := *st.pendingHistoryFilter
+		switch {
+		case st.pendingHistoryFilterRepo != s.Target.Key:
+			st.pendingHistoryFilter = nil
+			st.pendingHistoryFilterRepo = app.RepoKey{}
+			st.lastDispatchedFilter = filterDispatchKey{}
+		case s.HistoryFilter == want:
+			st.pendingHistoryFilter = nil
+			st.pendingHistoryFilterRepo = app.RepoKey{}
+			st.lastDispatchedFilter = filterDispatchKey{}
+		case st.suspended || !online:
+			st.lastDispatchedFilter = filterDispatchKey{}
+		case !s.Loading && s.Busy == "" && s.Target.Key.Path != "" && act.FilterHistory != nil:
+			attempt := filterDispatchKey{Key: s.Target.Key, Version: s.Target.Version, Filter: want, Online: true}
+			if attempt != st.lastDispatchedFilter {
+				st.lastDispatchedFilter = attempt
+				act.FilterHistory(s.Target, want)
+			}
+		}
+	}
+
+	// Keep clearing history commit file active whenever TabChanges is active with File.Commit != "";
+	// dispatch only when target host is online & idle so offline -> reconnect converges cleanly.
+	if st.Tab.Peek() == TabChanges && s.File.Commit != "" {
+		st.pendingClearHistoryFile = true
+	}
+	if st.pendingClearHistoryFile {
+		switch {
+		case s.File.Commit == "" || st.Tab.Peek() != TabChanges:
+			st.pendingClearHistoryFile = false
+			st.lastDispatchedClear = clearFileDispatchKey{}
+		case !online:
+			st.lastDispatchedClear = clearFileDispatchKey{}
+		case !s.Loading && s.Busy == "" && s.Target.Key.Path != "" && act.ShowFile != nil:
+			attempt := clearFileDispatchKey{Key: s.Target.Key, Version: s.Target.Version, Commit: s.File.Commit, Online: true}
+			if attempt != st.lastDispatchedClear {
+				st.lastDispatchedClear = attempt
+				act.ShowFile(s.Target, mobile.File{}, mobile.Options{})
+			}
 		}
 	}
 
@@ -667,11 +972,20 @@ func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 		diffKey += "|S"
 	}
 	if diffKey != st.LastDiffKey {
+		prevFilePath := ""
+		if parts := strings.SplitN(st.LastDiffKey, "|", 4); len(parts) >= 2 {
+			prevFilePath = parts[1]
+		}
 		st.LastDiffKey = diffKey
 		st.GapExpansions.Set(map[int]app.GapExpansion{})
 		st.MovesOpen.Set(false)
 		st.ImageZoom.Set(mobileui.Zoom{Scale: 1})
-		st.TableSheet.Set("")
+		if prevFilePath != s.File.Path {
+			st.TableSheet.Set("")
+			if st.ImageMode.Peek() == 2 {
+				st.ImageMode.Set(0)
+			}
+		}
 		st.DiffScroll.ScrollTo(0, 0)
 		if s.File.Path == "" {
 			st.FocusDiff.Set(false)
@@ -700,11 +1014,10 @@ func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 			st.HostRootsInput.Set("")
 		}
 	} else {
-		// Ensure camera and Pair sheet are immediately closed whenever an invitation is active.
 		st.StopScanner()
 		st.PairURIInput.Set("")
 		if st.Sheet.Peek() == SheetPair && st.SheetOpen.Peek() {
-			st.CloseSheet()
+			st.PopSheet()
 		}
 		if s.Invitation.ID != st.LastInvitationID {
 			st.LastInvitationID = s.Invitation.ID
@@ -714,26 +1027,10 @@ func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 		}
 	}
 
-	if s.Commit != nil {
-		st.historyDetailPending = false
-	}
-
-	// Compensate pending history-exit intent if an earlier Detail(t, "") used a stale Target
-	// while an async Detail snapshot was in flight; cancel on repo switch or re-entering History.
-	if st.pendingExitHistoryKey.Path != "" {
-		switch {
-		case st.Tab.Peek() == TabHistory || s.Target.Key != st.pendingExitHistoryKey:
-			st.CancelHistoryExit()
-		case s.Commit == nil && s.File.Commit == "" && !s.LoadingHistory:
-			st.CancelHistoryExit()
-		case !s.Loading && s.Busy == "" && act.Detail != nil && st.lastExitHistoryVersion != s.Target.Version:
-			st.lastExitHistoryVersion = s.Target.Version
-			act.Detail(s.Target, "")
-		}
-	}
-
+	st.HasTarget.Set(s.Target.Key.Path != "")
 	st.HasOpenFile.Set(s.File.Path != "")
 	st.HasCommitDetail.Set(s.Commit != nil)
+	st.HasLoadingCommit.Set(s.LoadingCommitSHA != "")
 	st.HasHistoryFile.Set(s.File.Commit != "" && s.File.Path != "")
 
 	// Surface each new controller Notice once as a short-lived toast;
@@ -749,7 +1046,7 @@ func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 		st.Refreshing.Set(false)
 	}
 
-	// Execute or cancel queued cross-repo long-press action once target B settles.
+	// Execute or cancel queued cross-repo action once target B settles.
 	if st.pendingRepo.kind != pendingRepoNone {
 		req := st.pendingRepo
 		targetHost := HostByID(s.Hosts, req.key.HostID)
@@ -770,15 +1067,52 @@ func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 				}
 			case pendingRepoPullFF:
 				if s.CanWrite && s.Busy == "" && s.Repo.Behind > 0 && len(s.Changes) == 0 && s.Repo.Ahead == 0 {
+					st.SheetPullStrategy = model.PullFFOnly
 					st.OpenSheet(SheetPullConfirm, s.Target)
 				} else {
 					st.LocalToast.Set("当前仓库不满足仅快进拉取条件")
 				}
-			case pendingRepoBranches:
-				st.OpenSheet(SheetBranches, s.Target)
+			case pendingRepoRefs:
+				st.Tab.Set(TabRefs)
 			}
 		}
 	}
+}
+
+func findAutoSelectRepo(hosts []runtime.HostSnapshot, last app.RepoKey, waited bool) (candidate app.RepoKey, waiting bool) {
+	if last.HostID != "" && last.Path != "" {
+		if h := HostByID(hosts, last.HostID); h != nil {
+			if HostIsOnline(h) {
+				for _, r := range h.Repos {
+					if r.Path == last.Path {
+						return last, false
+					}
+					for _, wt := range r.Worktrees {
+						if wt.Path == last.Path && !wt.IsPrunable {
+							return last, false
+						}
+					}
+				}
+				// Saved host just came online and scanRemoteHost hasn't populated Repos yet: wait within grace!
+				if len(h.Repos) == 0 && h.LastError == "" && !waited {
+					return app.RepoKey{}, true
+				}
+			} else if (h.Status == app.HostConnecting || h.Status == app.HostBootstrapping) && h.LastError == "" && !waited {
+				// Initial connection still in flight (not yet failed/reconnecting): wait within grace!
+				return app.RepoKey{}, true
+			}
+			// Otherwise (HostOffline / HostError / HostReconnecting / LastError != "" / scanned without match / grace expired):
+			// fall through immediately to online fallback (never accept offline cached repo!).
+		}
+	}
+	// Fallback strictly prefers ONLINE hosts' repos (never offline cached repos).
+	for i := range hosts {
+		h := &hosts[i]
+		if HostIsOnline(h) && len(h.Repos) > 0 {
+			return app.RepoKey{HostID: h.Meta.ID, Path: h.Repos[0].Path}, false
+		}
+	}
+	return app.RepoKey{}, false
 }
 
 func (st *UIState) SaveDraft(key app.RepoKey, text string) {
@@ -831,6 +1165,16 @@ func DiffCanvasWidth(windowWidth, masterWidth float32, unfolded, focus bool) flo
 
 func CanSideBySide(canvasWidth float32) bool {
 	return canvasWidth >= SideBySideMinCanvas
+}
+
+// HostColor returns a deterministic accent dot color for a host ID.
+func HostColor(p theme.Palette, hostID string) s.Color {
+	if hostID == "" {
+		return p.HostRemote
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(hostID))
+	return p.GraphLanes[int(h.Sum32())%len(p.GraphLanes)]
 }
 
 // Domain snapshot helpers.
@@ -895,19 +1239,37 @@ func ActiveHost(s mobile.State) *runtime.HostSnapshot {
 	return nil
 }
 
-func ChangeStatusChar(c mobile.Change) string {
-	fc := c.Unstaged
-	if fc == nil {
-		fc = c.Staged
-	}
-	if fc == nil || fc.Status == "" {
-		return "M"
-	}
-	switch fc.Status {
-	case "??", "?":
-		return "?"
+func IsUntrackedChange(c mobile.Change) bool {
+	return c.Unstaged != nil && (c.Unstaged.Status == "?" || c.Unstaged.Status == "??")
+}
+
+func amendDisabledReason(s mobile.State) string {
+	switch {
+	case s.Operation.InProgress || s.Operation.HasConflicts:
+		return "存在进行中的合并/变基操作，暂不可 Amend。"
+	case s.Repo.Behind > 0:
+		return "当前分支落后远端，已禁用 Amend。"
+	case s.Repo.Detached || s.Target.Branch == "":
+		return "分离头指针状态，不可 Amend。"
 	default:
-		return fc.Status[:1]
+		return "当前分支无可改写的未推送提交。"
+	}
+}
+
+func commitSubmitLabel(hostName, branch string, amend, pushOn, isNewBranch bool, ahead int) string {
+	br := strings.TrimSpace(branch)
+	if br == "" {
+		br = "HEAD"
+	}
+	switch {
+	case pushOn && isNewBranch:
+		return fmt.Sprintf("提交并发布 %s · origin/%s（推送整条分支历史）", hostName, br)
+	case pushOn:
+		return fmt.Sprintf("提交并推送 %s · origin/%s (↑%d)", hostName, br, ahead+1)
+	case amend:
+		return fmt.Sprintf("修改提交 %s · %s", br, hostName)
+	default:
+		return fmt.Sprintf("仅提交 %s · %s", br, hostName)
 	}
 }
 
@@ -934,18 +1296,35 @@ func ChangeByPath(changes []mobile.Change, p string) (mobile.Change, int, bool) 
 	return mobile.Change{}, -1, false
 }
 
-func PartitionChanges(changes []mobile.Change) (stagedOnly, partial, unstagedOnly []mobile.Change) {
+// SplitDesktopChanges returns files in Desktop section order:
+// unstaged (all files with Unstaged != nil, including partial) and staged (all files with Staged != nil, including partial).
+func SplitDesktopChanges(changes []mobile.Change) (unstaged, staged []mobile.Change) {
 	for _, c := range changes {
-		switch {
-		case c.Staged != nil && c.Unstaged == nil:
-			stagedOnly = append(stagedOnly, c)
-		case c.Staged != nil && c.Unstaged != nil:
-			partial = append(partial, c)
-		case c.Unstaged != nil:
-			unstagedOnly = append(unstagedOnly, c)
+		if c.Unstaged != nil {
+			unstaged = append(unstaged, c)
+		}
+		if c.Staged != nil {
+			staged = append(staged, c)
 		}
 	}
 	return
+}
+
+// OrderedChanges returns unique changes in visual Changes list order:
+// unstaged/partial files first, followed by staged-only files.
+func OrderedChanges(changes []mobile.Change) []mobile.Change {
+	out := make([]mobile.Change, 0, len(changes))
+	for _, c := range changes {
+		if c.Unstaged != nil {
+			out = append(out, c)
+		}
+	}
+	for _, c := range changes {
+		if c.Unstaged == nil && c.Staged != nil {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func CountStagedFiles(changes []mobile.Change) int {
@@ -993,10 +1372,12 @@ func CanDiscardChange(s mobile.State, c mobile.Change) (ok bool, reason string) 
 	if c.Unstaged == nil {
 		return false, "全部改动已暂存，没有可丢弃的未暂存内容。"
 	}
-	if c.Unstaged.Status == "?" || c.Unstaged.Status == "??" {
-		return false, "未跟踪文件不支持仅丢弃未暂存改动。"
+	switch c.Unstaged.Status {
+	case "M", "D", "?", "??":
+		return true, ""
+	default:
+		return false, "当前文件状态不支持直接丢弃。"
 	}
-	return true, ""
 }
 
 func FileBaseAndDir(p string) (base, dir string) {

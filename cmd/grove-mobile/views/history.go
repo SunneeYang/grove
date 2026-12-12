@@ -1,7 +1,6 @@
 package views
 
 import (
-	"fmt"
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
@@ -12,57 +11,111 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func historyListView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, unfolded bool) {
-	if state.Target.Key.Path == "" {
-		emptyState(p, icTabHistory, "选择仓库查看提交历史", "先在「仓库」中点选一个仓库。")
-		return
-	}
-
-	branch := state.Target.Branch
-	if branch == "" {
-		branch = state.Repo.Branch
-	}
-	repoName := state.Repo.Name
-	if repoName == "" {
-		repoName, _ = FileBaseAndDir(state.Target.Key.Path)
-	}
-
-	ui.Row().Style(
-		s.Width(s.Fill), s.MinHeight(44), s.Padding(0, 14), s.Gap(8),
-		s.Align(s.Center), s.Justify(s.SpaceBetween), s.NoShrink(true),
-	).Children(func() {
-		titleSize := float32(21)
-		if unfolded {
-			titleSize = 18
+func renderHistoryPane(p theme.Palette, read func() mobile.State, act mobile.Actions, st *UIState, hooks PlatformHooks, unfolded bool) {
+	// Keep search TextInput mounted outside read()-driven Dynamic so typing & snapshots never drop focus.
+	ui.Show(st.HasTarget.Get, func() {
+		applyFilter := func(curBranchOnly bool) {
+			state := ui.Untrack(read)
+			st.QueueHistoryFilter(state, act, mobile.HistoryFilter{
+				Search:            strings.TrimSpace(st.HistorySearchInput.Peek()),
+				CurrentBranchOnly: curBranchOnly,
+			})
 		}
-		ui.Text("提交历史").Style(s.FontSize(titleSize), s.FontWeight(s.Bold), s.TextColor(p.TextPrimary), s.SingleLine(true))
-		ui.ButtonBase().Label("分支 "+branch).OnClick(func() {
-			st.OpenSheet(SheetBranches, state.Target)
-		}).Style(s.MinHeight(MinTouchTarget), s.Padding(0, 4), s.Gap(4), s.Align(s.Center)).Children(func() {
-			icBranch.at(13, p.TextSecondary)
-			ui.Text(branch).Style(s.Font(theme.FontMono), s.FontSize(11.5), s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"), s.MaxWidth(130))
+
+		ui.Column().Style(
+			s.Width(s.Fill), s.Padding(6, 10, 6, 10), s.Gap(6), s.NoShrink(true),
+			s.Background(p.BgPane), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
+		).Children(func() {
+			// Search input row (mounted once)
+			ui.Row().Style(
+				s.Width(s.Fill), s.MinHeight(38), s.Padding(0, 4, 0, 10),
+				s.Gap(6), s.Align(s.Center), s.Radius(8), s.Background(p.BgInput),
+			).Children(func() {
+				icSearch.at(14, p.TextMuted)
+				ui.TextInput(st.HistorySearchInput).
+					Placeholder("搜索提交信息 / SHA…").
+					OnChange(func() {
+						applyFilter(ui.Untrack(read).HistoryFilter.CurrentBranchOnly)
+					}).
+					OnSubmit(func() {
+						applyFilter(ui.Untrack(read).HistoryFilter.CurrentBranchOnly)
+					}).
+					Label("搜索提交历史").
+					Style(s.Grow(1), s.MinWidth(0), s.FontSize(13), s.TextColor(p.TextPrimary), s.Background(s.Transparent))
+				ui.Show(func() bool { return st.HistorySearchInput.Get() != "" }, func() {
+					iconBtn(p, icClose, 14, p.TextSecondary, "清空历史搜索", false, func() {
+						st.HistorySearchInput.Set("")
+						applyFilter(ui.Untrack(read).HistoryFilter.CurrentBranchOnly)
+					})
+				})
+			})
+
+			// Branch scope chips (tiny reactive scope; disabled while Loading/Busy)
+			ui.Dynamic(func() {
+				state := read()
+				curOnly := state.HistoryFilter.CurrentBranchOnly
+				busy := state.Loading || state.Busy != ""
+				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
+					ui.Box().Disabled(busy).Style(s.Disabled(s.Opacity(0.42))).Children(func() {
+						controlChip(p, "全部分支", !curOnly, func() {
+							if busy {
+								return
+							}
+							hooks.selection()
+							applyFilter(false)
+						})
+					})
+					ui.Box().Disabled(busy).Style(s.Disabled(s.Opacity(0.42))).Children(func() {
+						controlChip(p, "当前分支", curOnly, func() {
+							if busy {
+								return
+							}
+							hooks.selection()
+							applyFilter(true)
+						})
+					})
+					if state.LoadingHistory {
+						ui.Box().Style(s.Grow(1))
+						ui.Text("加载中…").Style(s.FontSize(11), s.TextColor(p.TextMuted), s.SingleLine(true))
+					}
+				})
+			})
 		})
 	})
 
-	ui.Row().Style(
-		s.Width(s.Fill), s.MinHeight(40), s.Padding(0, 14), s.Gap(8),
-		s.Align(s.Center), s.NoShrink(true), s.Background(p.BgSidebar),
-		s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
-	).Children(func() {
-		icTabRepos.at(15, p.TextSecondary)
-		ui.Text(repoName).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(p.TextSecondary), s.SingleLine(true))
-		ui.Box().Style(s.Grow(1))
-		ui.Text(fmt.Sprintf("↑%d ↓%d", state.Repo.Ahead, state.Repo.Behind)).Style(
-			s.Font(theme.FontMono), s.FontSize(11), s.FontFeatures("tnum"), s.TextColor(p.TextMuted), s.SingleLine(true),
-		)
+	ui.Dynamic(func() {
+		state := read()
+		if renderTargetMismatchGuard(p, st, state, false) {
+			return
+		}
+		historyListView(p, st, state, act, hooks, unfolded)
 	})
+}
+
+func historyListView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, unfolded bool) {
+	if state.Target.Key.Path == "" {
+		renderNoRepoEmptyState(p, st, state, icTabHistory, "选择仓库查看提交历史")
+		return
+	}
 
 	if state.LoadingHistory && len(state.Graph) == 0 {
 		skeletonRows(p, 6)
 		return
 	}
 	if len(state.Graph) == 0 {
-		emptyState(p, icTabHistory, "暂无提交记录", "点击加载历史或切换分支。")
+		if strings.TrimSpace(state.HistoryFilter.Search) != "" || state.HistoryFilter.CurrentBranchOnly {
+			emptyState(p, icSearch, "没有匹配的提交记录", "尝试清空搜索词或切换为「全部分支」。")
+			if act.FilterHistory != nil {
+				ui.Row().Style(s.Width(s.Fill), s.Padding(0, 16, 16, 16), s.Justify(s.Center)).Children(func() {
+					secondaryBtn(p, "重置筛选", state.Loading || state.Busy != "", func() {
+						st.HistorySearchInput.Set("")
+						st.QueueHistoryFilter(state, act, mobile.HistoryFilter{})
+					})
+				})
+			}
+			return
+		}
+		emptyState(p, icTabHistory, "暂无提交记录", "点击加载历史或切换其他分支。")
 		if act.History != nil {
 			ui.Row().Style(s.Width(s.Fill), s.Padding(0, 16, 16, 16), s.Justify(s.Center)).Children(func() {
 				secondaryBtn(p, "加载提交历史", state.LoadingHistory, func() {
@@ -81,9 +134,9 @@ func historyListView(p theme.Palette, st *UIState, state mobile.State, act mobil
 	}
 	graphW := min(float32(64), max(float32(30), float32(maxLanes)*12+12))
 	if unfolded {
-		graphW = min(graphW, 44)
+		graphW = min(graphW, 42)
 	}
-	rowH := float32(68)
+	rowH := float32(64)
 	if unfolded {
 		rowH = 56
 	}
@@ -94,35 +147,32 @@ func historyListView(p theme.Palette, st *UIState, state mobile.State, act mobil
 			remoteRefs[b.Name] = true
 		}
 	}
+	loadingSHA := state.LoadingCommitSHA
 
 	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 		histList := ui.List(state.Graph, func(c model.CommitItem) string { return c.Hash }, func(c model.CommitItem, _ ui.ListRow) {
 			selected := state.Commit != nil && state.Commit.Hash == c.Hash
+			loadingThis := loadingSHA != "" && loadingSHA == c.Hash && !selected
 			bg := p.BgPane
-			if selected {
+			if selected || loadingThis {
 				bg = p.AccentSubtle
 			}
 			ui.ButtonBase().Label("提交 "+c.ShortHash+" "+c.Subject).AccessSelected(selected).
 				OnClick(func() {
 					hooks.selection()
-					// Call Detail directly; controller clears any previous history file itself
-					// without double-bumping Target.Version.
 					if act.Detail != nil {
-						st.CancelHistoryExit()
-						st.historyDetailPending = true
 						act.Detail(state.Target, c.Hash)
 					}
 				}).
 				Style(
-					s.Width(s.Fill), s.Height(rowH), s.Padding(0, 12, 0, 10), s.Gap(8),
+					s.Width(s.Fill), s.Height(rowH), s.Padding(0, 10, 0, 8), s.Gap(8),
 					s.Align(s.Center), s.Background(bg),
 					s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)),
 				).
 				Children(func() {
-					if selected {
+					if selected || loadingThis {
 						ui.Box().Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Bottom(0), s.Width(2), s.Background(p.Accent))
 					}
-					// 8-color vector commit graph column
 					gRow := c.Graph
 					ui.Box().Style(s.Width(graphW), s.Height(rowH), s.NoShrink(true)).Draw(func(painter *ui.Painter, r ui.Rect) {
 						paintMobileCommitGraph(painter, r, gRow, bg, p.GraphLanes)
@@ -131,10 +181,15 @@ func historyListView(p theme.Palette, st *UIState, state mobile.State, act mobil
 						s.Grow(1), s.MinWidth(0), s.Height(rowH), s.Justify(s.Center), s.Gap(4),
 						s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 					).Children(func() {
-						ui.Text(c.Subject).Style(
-							s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(p.TextPrimary),
-							s.SingleLine(true), s.Ellipsis("…"),
-						)
+						ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+							ui.Text(c.Subject).Style(
+								s.Grow(1), s.MinWidth(0), s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(p.TextPrimary),
+								s.SingleLine(true), s.Ellipsis("…"),
+							)
+							if loadingThis {
+								pillBadge(p, "加载中…", p.Accent, p.AccentSubtle)
+							}
+						})
 						ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.MinWidth(0)).Children(func() {
 							sha := c.ShortHash
 							if sha == "" {
@@ -223,45 +278,132 @@ func renderRefPill(p theme.Palette, ref string, laneColor int, remotes map[strin
 	})
 }
 
-func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks) {
+func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, unfolded bool) {
+	loadingSHA := state.LoadingCommitSHA
 	c := state.Commit
+	if loadingSHA != "" && (c == nil || c.Hash != loadingSHA) {
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(16, 16), s.Gap(8)).Children(func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+				pillBadge(p, "加载中…", p.Accent, p.AccentSubtle)
+				ui.Text("正在加载提交 "+ShortSHA(loadingSHA)+" 详情…").Style(
+					s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(p.TextSecondary),
+				)
+			})
+			skeletonRows(p, 4)
+		})
+		return
+	}
 	if c == nil {
-		emptyState(p, icTabHistory, "选择一次提交", "在左侧提交图中点击任意提交，查看详情和只读文件差异。")
+		desc := "点击提交记录查看详情和只读文件差异。"
+		if unfolded {
+			desc = "在左侧提交图中点击任意提交，查看详情和只读文件差异。"
+		}
+		emptyState(p, icTabHistory, "选择一次提交", desc)
 		return
 	}
 
-	sha := c.ShortHash
-	if sha == "" {
-		sha = ShortSHA(c.Hash)
+	ctx := ui.Current()
+	remoteRefs := map[string]bool{}
+	for _, b := range state.Branches {
+		if b.IsRemote {
+			remoteRefs[b.Name] = true
+		}
 	}
-	repoName := state.Repo.Name
-	if repoName == "" {
-		repoName, _ = FileBaseAndDir(state.Target.Key.Path)
-	}
-	branch := state.Target.Branch
-	if branch == "" {
-		branch = state.Repo.Branch
-	}
+	writeDisabled := !state.CanWrite || state.Busy != ""
 
 	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(8)).Children(func() {
-			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			// Full SHA + Copy button (never stamp checked-out branch onto unrelated commits!)
+			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
 				pillBadge(p, "只读", p.Accent, p.AccentSubtle)
-				ui.Text(fmt.Sprintf("%s · %s / %s", sha, repoName, branch)).Style(
-					s.Font(theme.FontMono), s.FontSize(11.5), s.TextColor(p.Accent), s.SingleLine(true), s.Ellipsis("…"),
+				ui.Text(c.Hash).Style(
+					s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(11.5),
+					s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"),
 				)
+				ui.ButtonBase().Label("复制 SHA").OnClick(func() {
+					hooks.selection()
+					ctx.WriteClipboard(c.Hash)
+					st.LocalToast.Set("已复制 SHA " + ShortSHA(c.Hash))
+				}).Style(
+					s.MinHeight(32), s.Padding(0, 8), s.Gap(4), s.Radius(6),
+					s.Align(s.Center), s.Justify(s.Center), s.Background(p.BgControl), s.NoShrink(true),
+					s.Hover(s.Background(p.BgHover)),
+				).Children(func() {
+					icCopy.at(12, p.TextSecondary)
+					ui.Text("复制 SHA").Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary), s.SingleLine(true))
+				})
 			})
+
+			// Commit refs (only refs belonging to this commit)
+			if len(c.Refs) > 0 {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+					laneColor := 0
+					if c.Graph != nil {
+						laneColor = c.Graph.Color
+					}
+					for _, ref := range c.Refs {
+						if strings.HasSuffix(ref, "/HEAD") || strings.Contains(ref, "/HEAD -> ") {
+							continue
+						}
+						renderRefPill(p, ref, laneColor, remoteRefs)
+					}
+				})
+			}
+
 			ui.Text(c.Subject).Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(p.TextPrimary))
 			if strings.TrimSpace(c.Body) != "" {
 				ui.Text(strings.TrimSpace(c.Body)).Style(s.FontSize(13), s.TextColor(p.TextSecondary))
 			}
+
 			meta := c.Author
 			if !c.Date.IsZero() {
-				meta += " · " + c.Date.Format("2006-01-02 15:04")
+				if meta != "" {
+					meta += " · " + c.Date.Format("2006-01-02 15:04")
+				} else {
+					meta = c.Date.Format("2006-01-02 15:04")
+				}
 			}
 			if meta != "" {
 				ui.Text(meta).Style(s.FontSize(12), s.TextColor(p.TextMuted))
 			}
+
+			if len(c.Parents) > 0 {
+				shortParents := make([]string, 0, len(c.Parents))
+				for _, pHash := range c.Parents {
+					shortParents = append(shortParents, ShortSHA(pHash))
+				}
+				ui.Text("父提交 · "+strings.Join(shortParents, ", ")).Style(
+					s.Font(theme.FontMono), s.FontSize(11), s.TextColor(p.TextMuted),
+				)
+			}
+
+			// Compact Commit Action chips (create branch at commit, checkout, cherry-pick, revert)
+			ui.Row().Style(s.Width(s.Fill), s.Padding(4, 0, 0, 0), s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
+				commitActionChip(p, "在此建分支", writeDisabled, func() {
+					hooks.selection()
+					st.SheetCommitSHA = c.Hash
+					st.BranchNameInput.Set("")
+					st.OpenSheet(SheetCreateBranchAt, state.Target)
+				})
+				commitActionChip(p, "Checkout", writeDisabled, func() {
+					hooks.selection()
+					st.SheetCommitSHA = c.Hash
+					st.SheetCommitOp = "checkout"
+					st.OpenSheet(SheetCommitOpConfirm, state.Target)
+				})
+				commitActionChip(p, "Cherry-Pick", writeDisabled, func() {
+					hooks.selection()
+					st.SheetCommitSHA = c.Hash
+					st.SheetCommitOp = "cherry-pick"
+					st.OpenSheet(SheetCommitOpConfirm, state.Target)
+				})
+				commitActionChip(p, "Revert", writeDisabled, func() {
+					hooks.selection()
+					st.SheetCommitSHA = c.Hash
+					st.SheetCommitOp = "revert"
+					st.OpenSheet(SheetCommitOpConfirm, state.Target)
+				})
+			})
 		})
 
 		sectionBar(p, "提交文件", len(state.CommitFiles), nil)
@@ -271,6 +413,7 @@ func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobi
 		}
 		for _, f := range state.CommitFiles {
 			file := f
+			base, dir := FileBaseAndDir(file.Path)
 			ui.ButtonBase().Label("查看历史文件 "+file.Path).OnClick(func() {
 				hooks.selection()
 				if act.ShowFile != nil {
@@ -278,12 +421,11 @@ func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobi
 					act.ShowFile(state.Target, next, fileOptionsForTarget(st, state.File, next, state.Options))
 				}
 			}).Style(
-				s.Width(s.Fill), s.MinHeight(54), s.Padding(6, 14), s.Gap(10),
+				s.Width(s.Fill), s.MinHeight(56), s.Padding(6, 14), s.Gap(10),
 				s.Align(s.Center), s.Background(p.BgPane),
 				s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)),
 				s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 			).Children(func() {
-				icFile.at(16, p.TextSecondary)
 				stChar := file.Status
 				if len(stChar) > 1 {
 					stChar = stChar[:1]
@@ -292,13 +434,19 @@ func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobi
 					stChar = "M"
 				}
 				ui.Text(stChar).Style(
-					s.Width(14), s.Font(theme.FontMono), s.FontSize(11.5), s.FontWeight(s.Bold),
+					s.Width(14), s.Font(theme.FontMono), s.FontSize(12), s.FontWeight(s.Bold),
 					s.TextColor(statusTypeColor(p, stChar)), s.NoShrink(true),
 				)
-				ui.Text(file.Path).Style(
-					s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(12.5),
-					s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"),
-				)
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+					ui.Text(base).Style(
+						s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary),
+						s.SingleLine(true), s.Ellipsis("…"),
+					)
+					ui.Text(dir).Style(
+						s.Font(theme.FontMono), s.FontSize(11), s.TextColor(p.TextMuted),
+						s.SingleLine(true), s.Ellipsis("…"),
+					)
+				})
 				inlineDiffStats(p, file.Additions, file.Deletions, file.IsBinary, false)
 				icRightChevron.at(13, p.TextMuted)
 			})
@@ -306,9 +454,18 @@ func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobi
 	})
 }
 
+func commitActionChip(p theme.Palette, label string, disabled bool, onClick func()) {
+	ui.ButtonBase().Label(label).Disabled(disabled).OnClick(onClick).Style(
+		s.MinHeight(34), s.Padding(0, 10), s.Radius(7), s.Align(s.Center), s.Justify(s.Center),
+		s.Background(p.BgControl), s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)),
+		s.Disabled(s.Opacity(0.38)), s.NoShrink(true),
+	).Children(func() {
+		ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true))
+	})
+}
+
 func paintMobileCommitGraph(painter *ui.Painter, r ui.Rect, row *model.CommitGraphRow, bg s.Color, colors [8]s.Color) {
 	if row == nil {
-		// Graceful fallback single vertical rail + dot when CommitGraphRow is absent.
 		cx, mid := r.X+12, r.Y+r.H/2
 		col := colors[0]
 		painter.Line(cx, r.Y, cx, r.Y+r.H, 1.75, col)

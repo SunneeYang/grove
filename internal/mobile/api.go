@@ -30,6 +30,11 @@ type File struct {
 	Commit string // full hash for read-only history, empty for working copy
 }
 
+type HistoryFilter struct {
+	Search            string
+	CurrentBranchOnly bool
+}
+
 type Options struct {
 	ContextLines                       int
 	IgnoreWhitespace, PixelDiff, Force bool
@@ -59,11 +64,17 @@ type State struct {
 	Repo                                 model.RepoSummary
 	Changes                              []Change
 	Branches                             []model.BranchInfo
+	Stashes                              []model.StashItem
+	StashError                           string
 	Operation                            model.RepoOperationState
 	Upstream                             string
-	CanWrite, CanPush                    bool // CanPush also governs commit + push
+	HeadMessage                          string
+	HeadMessageError                     string
+	CanWrite, CanPush, CanAmend          bool // CanPush also governs commit + push
+	PushDisabledReason                   string
 	Updated                              time.Time
 	Loading, LoadingDiff, LoadingHistory bool
+	LoadingCommitSHA                     string
 	Busy                                 string // active operation, empty when idle
 	Error, Notice                        string
 	Committed                            *Target // last successful commit's INPUT target, even if push failed
@@ -73,6 +84,7 @@ type State struct {
 	Presence                             lfs.Presence
 	Graph                                []model.CommitItem
 	More                                 bool
+	HistoryFilter                        HistoryFilter
 	Commit                               *model.CommitItem
 	CommitFiles                          []model.FileChange
 }
@@ -85,18 +97,31 @@ type Actions struct {
 	RemoveHost, Reconnect, Refresh       func(hostID string) // Refresh("") scans all
 	Pin                                  func(app.RepoKey)
 	Answer                               func(promptID uint64, value string, cancel bool)
-	Select                               func(app.RepoKey)
+	Select                               func(app.RepoKey) error
+	RefreshHeadMessage                   func(Target)
 	ShowFile                             func(Target, File, Options) // File{} closes
 	History                              func(Target, bool)          // true appends next 200
-	Detail                               func(Target, string)        // empty clears commit and its diff
+	FilterHistory                        func(Target, HistoryFilter)
+	Detail                               func(Target, string) // empty clears commit and its diff
 	Stage                                func(target Target, path string, unstage bool)
 	StageAll                             func(target Target, unstage bool)
 	Hunk                                 func(target Target, file File, index int) // zero based in Diff.Hunks, File.Staged = unstage
-	Discard                              func(Target, string)                      // unstaged only, tracked regular files
+	DiscardHunk                          func(target Target, file File, index int) // unstaged only, zero based in Diff.Hunks
+	Discard                              func(Target, string)                      // unstaged or untracked regular files
 	Commit                               func(target Target, message string, amend, push bool)
 	Fetch, PullFF, Push, Continue, Abort func(Target)
+	Pull                                 func(target Target, strategy model.PullStrategy)
 	LFSPull                              func(Target, string)
 	Switch, CreateBranch, DeleteBranch   func(Target, string) // create at HEAD, switch separately
+	StashAndSwitch                       func(target Target, branch string)
+	SaveStash                            func(target Target, message string, includeUntracked bool)
+	ApplyStash                           func(target Target, index int)
+	PopStash                             func(target Target, index int)
+	DropStash                            func(target Target, index int)
+	CreateBranchAt                       func(target Target, name, startPoint string)
+	CheckoutCommit                       func(target Target, hash string)
+	CherryPick                           func(target Target, hash string)
+	Revert                               func(target Target, hash string)
 	CreateWorktree                       func(target Target, branch, path string, newBranch bool)
 	RemoveWorktree                       func(Target, string) // clean, non-current, no branch deletion
 }

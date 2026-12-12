@@ -161,62 +161,18 @@ func TestP1_1_RestorableStateNeverLeaksSecretsInvitesOrTargets(t *testing.T) {
 }
 
 func TestP1_2_CrossHostSwitchHidesStaleContentAndBlocksMisWrites(t *testing.T) {
-	// Subcase A: Switching to empty host B (0 repos) from Hosts tab on 838x945
-	// MUST hide host A's stale Changes pane so "全部暂存" cannot write to host A!
-	t.Run("empty-host-hides-stale-writes", func(t *testing.T) {
-		s0 := makeFixtureState()
-		// Add an empty online host B with 0 repos
-		s0.Hosts = append(s0.Hosts, runtime.HostSnapshot{
-			Meta:   app.HostMeta{ID: "empty-b", Name: "Empty-B", OS: "linux", Kind: "peer", Address: "10.0.0.99:7443"},
-			Status: app.HostOnline,
-			Repos:  nil,
-		})
-		sig := ui.NewSignalFunc(s0, nil)
-		st := views.NewUIState(true)
-		st.Tab.Set(views.TabHosts)
-
-		var stageAllTargets []mobile.Target
-		act := mobile.Actions{
-			StageAll: func(tgt mobile.Target, _ bool) { stageAllTargets = append(stageAllTargets, tgt) },
-		}
-
-		tt := ui.NewTester(func() {
-			views.Root(sig.Get, act, st, views.PlatformHooks{})
-		}, 838, 945)
-		tt.Frame()
-
-		if err := tt.Click("主机 Empty-B"); err != nil {
-			t.Fatalf("select host Empty-B: %v", err)
-		}
-		tt.Frame()
-		if err := tt.Click("查看此主机仓库"); err != nil {
-			t.Fatalf("click 查看此主机仓库: %v", err)
-		}
-		tt.Frame()
-
-		if _, found := tt.Find("全部暂存 (2)"); found {
-			t.Fatal("stale host A's 全部暂存 button must be hidden when scoped to empty host B")
-		}
-		if _, found := tt.Find("提交…"); found {
-			t.Fatal("stale host A's commit dock must be hidden when scoped to empty host B")
-		}
-		if len(stageAllTargets) != 0 {
-			t.Fatalf("unexpected StageAll calls: %+v", stageAllTargets)
-		}
-	})
-
-	// Subcase B: Switching to host B (dev-linux, which has a same-name repo "grove")
+	// Selecting repo on host B (dev-linux, which has a same-name repo "grove") from Workspace Drawer
 	// calls Select(B), hides A's pane until B settles, then writes ONLY to B!
 	t.Run("populated-host-selects-B-and-writes-only-to-B", func(t *testing.T) {
 		s0 := makeFixtureState()
 		sig := ui.NewSignalFunc(s0, nil)
 		st := views.NewUIState(true)
-		st.Tab.Set(views.TabHosts)
+		st.Tab.Set(views.TabChanges)
 
 		var selectCalls []app.RepoKey
 		var stageAllTargets []mobile.Target
 		act := mobile.Actions{
-			Select: func(k app.RepoKey) { selectCalls = append(selectCalls, k) },
+			Select: func(k app.RepoKey) error { selectCalls = append(selectCalls, k); return nil },
 			StageAll: func(tgt mobile.Target, _ bool) {
 				stageAllTargets = append(stageAllTargets, tgt)
 			},
@@ -227,20 +183,27 @@ func TestP1_2_CrossHostSwitchHidesStaleContentAndBlocksMisWrites(t *testing.T) {
 		}, 838, 945)
 		tt.Frame()
 
-		if err := tt.Click("主机 dev-linux"); err != nil {
-			t.Fatalf("select dev-linux: %v", err)
+		// Open Workspace Drawer, filter to dev-linux, and tap its grove repo.
+		if err := tt.Click("打开仓库抽屉"); err != nil {
+			t.Fatalf("open workspace drawer: %v", err)
 		}
 		tt.Frame()
-		if err := tt.Click("查看此主机仓库"); err != nil {
-			t.Fatalf("click 查看此主机仓库: %v", err)
+		if err := tt.Click("筛选主机 dev-linux"); err != nil {
+			t.Fatalf("filter dev-linux: %v", err)
+		}
+		tt.Frame()
+		if err := tt.Click("grove main"); err != nil {
+			t.Fatalf("select dev-linux grove: %v", err)
 		}
 		tt.Frame()
 
 		if len(selectCalls) != 1 || selectCalls[0].HostID != "lin-1" {
 			t.Fatalf("expected Select for lin-1 (dev-linux), got %+v", selectCalls)
 		}
-		// Before dev-linux snapshot arrives, mac-1's stale changes MUST be hidden!
-		if _, found := tt.Find("全部暂存 (2)"); found {
+		// Switch to TabChanges while Select is still pending: mac-1's stale changes MUST be hidden!
+		st.Tab.Set(views.TabChanges)
+		tt.Frame()
+		if _, found := tt.Find("全部暂存 (5)"); found {
 			t.Fatal("mac-1 stale changes must be hidden while dev-linux Select is pending")
 		}
 
@@ -288,10 +251,12 @@ func TestP1_3_KeyByKeyTypingRetainsFocusAcrossTypingAndSnapshots(t *testing.T) {
 			}, vp.w, vp.h)
 			tt.Frame()
 
-			if err := tt.Click("提交…"); err != nil {
-				t.Fatalf("open commit sheet: %v", err)
+			if vp.w < views.UnfoldedBreakpoint {
+				if err := tt.Click("提交…"); err != nil {
+					t.Fatalf("open commit sheet: %v", err)
+				}
+				tt.Frame()
 			}
-			tt.Frame()
 			if err := tt.Click("提交说明"); err != nil {
 				t.Fatalf("focus commit textarea: %v", err)
 			}
@@ -310,7 +275,7 @@ func TestP1_3_KeyByKeyTypingRetainsFocusAcrossTypingAndSnapshots(t *testing.T) {
 			if got := st.DraftText.Peek(); got != "abc" {
 				t.Fatalf("expected DraftText \"abc\" after key-by-key typing + snapshot refresh, got %q", got)
 			}
-			if err := tt.Click("仅提交到 MacBook Pro"); err != nil {
+			if err := tt.Click("仅提交 feat/reconnect · MacBook Pro"); err != nil {
 				t.Fatalf("click commit submit: %v", err)
 			}
 			tt.Frame()
@@ -405,9 +370,8 @@ func TestP1_3_KeyByKeyTypingRetainsFocusAcrossTypingAndSnapshots(t *testing.T) {
 		st.CloseSheet()
 		tt.Frame()
 
-		// Test RepoSearch inline TextInput across typing + snapshot push
-		st.Tab.Set(views.TabRepos)
-		st.RepoSearchOpen.Set(true)
+		// Test Workspace Drawer RepoSearch TextInput across typing + snapshot push
+		st.DrawerOpen.Set(true)
 		tt.Frame()
 		if err := tt.Click("搜索仓库关键词"); err != nil {
 			t.Fatalf("focus RepoSearch: %v", err)
@@ -634,14 +598,14 @@ func TestP1_5_HistoryExitClearsDetailAndSwitchCommitCallsDetailDirectly(t *testi
 		t.Fatalf("back from history file diff must call ShowFile(File{}), got %v", calls)
 	}
 
-	// 3. Leaving TabHistory to TabChanges calls Detail(target, "") to restore CanWrite!
+	// 3. Leaving TabHistory to TabChanges while viewing a history file clears the history file!
 	calls = nil
 	if err := tt.Click("改动"); err != nil {
 		t.Fatalf("switch to TabChanges: %v", err)
 	}
 	tt.Frame()
-	if len(calls) != 1 || calls[0] != "Detail:" {
-		t.Fatalf("leaving TabHistory must call Detail(target, \"\"), got %v", calls)
+	if len(calls) != 1 || calls[0] != "ShowFile::" {
+		t.Fatalf("leaving TabHistory with open history file must call ShowFile(File{}), got %v", calls)
 	}
 }
 
@@ -656,7 +620,7 @@ func TestP2_6_CameraMutualExclusionDestroyAndStaleScanRejection(t *testing.T) {
 	s0 := makeFixtureState()
 	sig := ui.NewSignalFunc(s0, nil)
 	st := views.NewUIState(true)
-	st.Tab.Set(views.TabHosts)
+	st.OpenSheet(views.SheetHosts, s0.Target)
 
 	var starts, destroys int
 	var capturedOnCode func(string)
@@ -732,13 +696,13 @@ func TestP2_8_CrossRepoLongPressWaitsForTargetSnapshotAndPullFF(t *testing.T) {
 	keyB := app.RepoKey{HostID: "lin-1", Path: "/srv/grove"}
 	sig := ui.NewSignalFunc(s0, nil)
 	st := views.NewUIState(true)
-	st.Tab.Set(views.TabRepos)
+	st.Tab.Set(views.TabHistory)
 
 	var selects []app.RepoKey
 	var fetches []mobile.Target
 	var pulls []mobile.Target
 	act := mobile.Actions{
-		Select: func(k app.RepoKey) { selects = append(selects, k) },
+		Select: func(k app.RepoKey) error { selects = append(selects, k); return nil },
 		Fetch:  func(tgt mobile.Target) { fetches = append(fetches, tgt) },
 		PullFF: func(tgt mobile.Target) { pulls = append(pulls, tgt) },
 	}
@@ -775,29 +739,26 @@ func TestP2_8_CrossRepoLongPressWaitsForTargetSnapshotAndPullFF(t *testing.T) {
 		t.Fatalf("expected Fetch(B) after B settled, got %+v", fetches)
 	}
 
-	// 2. From B, open RepoActions for A and click Branches -> must NOT bind B's target!
+	// 2. From B, open RepoActions for A and click Refs -> switches to TabRefs after A settles!
 	keyA := s0.Target.Key
 	st.SheetRepoKey = keyA
 	st.SheetHostID = keyA.HostID
 	st.OpenSheet(views.SheetRepoActions, sB.Target)
 	tt.Frame()
-	if err := tt.Click("管理分支与工作树…"); err != nil {
-		t.Fatalf("click manage branches for A: %v", err)
+	if err := tt.Click("打开分支、贮藏与工作树"); err != nil {
+		t.Fatalf("click open refs for A: %v", err)
 	}
 	tt.Frame()
-	if st.SheetOpen.Peek() {
-		t.Fatal("Branches sheet must NOT open prematurely with stale target B")
+	if st.Tab.Peek() == views.TabRefs {
+		t.Fatal("TabRefs must wait until A settles")
 	}
-	// Publish A settled snapshot -> Branches sheet opens bound to A's real target!
 	sA := s0
 	sA.Target.Version = 42
 	sig.Set(sA)
 	tt.Frame()
-	if !st.SheetOpen.Peek() || st.Sheet.Peek() != views.SheetBranches || st.CapturedTarget != sA.Target {
-		t.Fatalf("expected SheetBranches bound to A, got open=%v sheet=%v target=%+v", st.SheetOpen.Peek(), st.Sheet.Peek(), st.CapturedTarget)
+	if st.Tab.Peek() != views.TabRefs {
+		t.Fatalf("expected TabRefs after A settled, got %v", st.Tab.Peek())
 	}
-	st.CloseSheet()
-	tt.Frame()
 
 	// 3. Open RepoActions for B (behind=2, clean) and click Pull FF -> opens SheetPullConfirm bound to B!
 	st.SheetRepoKey = keyB
@@ -868,7 +829,7 @@ func TestP2_9_CommitResetsAmendPerOpenAndLateCommitPreservesNewDraft(t *testing.
 	tt.Frame()
 	tt.Type("draft1")
 	tt.Frame()
-	if err := tt.Click("仅提交到 MacBook Pro"); err != nil {
+	if err := tt.Click("仅提交 fix/scroll · MacBook Pro"); err != nil {
 		t.Fatalf("submit draft1: %v", err)
 	}
 	tt.Frame()
@@ -1096,7 +1057,7 @@ func TestAndroidIME_SetInsetsMidTypingPreservesFocusAndScrollAvoidance(t *testin
 		// Scroll down inside the sheet so submit button is reachable even while IME is open.
 		tt.Scroll(ui.Point{X: dlg.X + dlg.W/2, Y: dlg.Y + dlg.H/2}, 0, 400)
 		tt.Frame()
-		if err := tt.Click("仅提交到 MacBook Pro"); err != nil {
+		if err := tt.Click("仅提交 feat/reconnect · MacBook Pro"); err != nil {
 			t.Fatalf("click commit submit while IME open: %v", err)
 		}
 		tt.Frame()
@@ -1222,9 +1183,8 @@ func TestAndroidIME_SetInsetsMidTypingPreservesFocusAndScrollAvoidance(t *testin
 		tt.SetInsets(44, 0, 24, 0)
 		tt.Frame()
 
-		// Repo inline search under repeated SetInsets (Root height shrinks while width stays 390)
-		st.Tab.Set(views.TabRepos)
-		st.RepoSearchOpen.Set(true)
+		// Workspace Drawer RepoSearch under repeated SetInsets
+		st.DrawerOpen.Set(true)
 		tt.Frame()
 		if err := tt.Click("搜索仓库关键词"); err != nil {
 			t.Fatalf("focus RepoSearch: %v", err)
@@ -1258,179 +1218,13 @@ func TestFormatFingerprint_StripsSHA256PrefixAndMatchesDesktop64Hex(t *testing.T
 	}
 }
 
-func TestP1_5_HistoryExitViaHostDrawerSameRepoReselectAndDelayedDetailSnapshot(t *testing.T) {
-	// Subtest A: Host drawer ("全部主机" & "管理与配对主机") from History detail clears Detail!
-	t.Run("host-drawer-clears-history-detail", func(t *testing.T) {
-		s0 := makeFixtureState()
-		c0 := s0.Graph[0]
-		s0.Commit = &c0
-		s0.CanWrite = false
-		sig := ui.NewSignalFunc(s0, nil)
-		st := views.NewUIState(true)
-		st.Tab.Set(views.TabHistory)
-
-		var detailCalls []string
-		act := mobile.Actions{
-			Detail: func(_ mobile.Target, hash string) { detailCalls = append(detailCalls, hash) },
-		}
-		tt := ui.NewTester(func() {
-			views.Root(sig.Get, act, st, views.PlatformHooks{})
-		}, 838, 945)
-		tt.Frame()
-
-		if err := tt.Click("切换主机: MacBook Pro"); err != nil {
-			t.Fatalf("open host switch sheet: %v", err)
-		}
-		tt.Frame()
-		if err := tt.Click("全部主机"); err != nil {
-			t.Fatalf("click 全部主机: %v", err)
-		}
-		tt.Frame()
-		if st.Tab.Peek() != views.TabRepos {
-			t.Fatalf("expected TabRepos, got %v", st.Tab.Peek())
-		}
-		if len(detailCalls) != 1 || detailCalls[0] != "" {
-			t.Fatalf("host drawer 全部主机 must call Detail(target, \"\"), got %v", detailCalls)
-		}
-
-		// Also test "管理与配对主机" from History detail
-		detailCalls = nil
-		st.Tab.Set(views.TabHistory)
-		tt.Frame()
-		if err := tt.Click("切换主机: MacBook Pro"); err != nil {
-			t.Fatalf("open host switch sheet 2: %v", err)
-		}
-		tt.Frame()
-		if err := tt.Click("管理与配对主机"); err != nil {
-			t.Fatalf("click 管理与配对主机: %v", err)
-		}
-		tt.Frame()
-		if st.Tab.Peek() != views.TabHosts || len(detailCalls) != 1 || detailCalls[0] != "" {
-			t.Fatalf("管理与配对主机 must clear Detail, tab=%v calls=%v", st.Tab.Peek(), detailCalls)
-		}
-	})
-
-	// Subtest B: Compact 390x844 re-selecting current repo when Commit != nil clears Detail!
-	t.Run("same-repo-reselect-clears-history-detail", func(t *testing.T) {
-		s0 := makeFixtureState()
-		c0 := s0.Graph[0]
-		s0.Commit = &c0
-		s0.CanWrite = false
-		sig := ui.NewSignalFunc(s0, nil)
-		st := views.NewUIState(true)
-		st.Tab.Set(views.TabRepos)
-
-		var detailCalls []string
-		act := mobile.Actions{
-			Detail: func(_ mobile.Target, hash string) { detailCalls = append(detailCalls, hash) },
-		}
-		tt := ui.NewTester(func() {
-			views.Root(sig.Get, act, st, views.PlatformHooks{})
-		}, 390, 844)
-		tt.Frame()
-
-		if err := tt.Click("grove feat/reconnect"); err != nil {
-			t.Fatalf("reselect current repo: %v", err)
-		}
-		tt.Frame()
-		if st.Tab.Peek() != views.TabChanges || len(detailCalls) != 1 || detailCalls[0] != "" {
-			t.Fatalf("reselecting current repo must clear stale Detail: tab=%v calls=%v", st.Tab.Peek(), detailCalls)
-		}
-	})
-
-	// Subtest C: Fast exit before async Detail snapshot arrives compensates with fresh Target.Version,
-	// without loosening Target validation; re-entering History cancels stale exit intent!
-	t.Run("fast-exit-compensates-on-fresh-snapshot-and-cancels-on-reenter", func(t *testing.T) {
-		s0 := makeFixtureState()
-		c0 := s0.Graph[0]
-		sig := ui.NewSignalFunc(s0, nil)
-		st := views.NewUIState(true)
-		st.Tab.Set(views.TabHistory)
-
-		type dcall struct {
-			ver  uint64
-			hash string
-		}
-		var calls []dcall
-		act := mobile.Actions{
-			Detail: func(tgt mobile.Target, hash string) {
-				calls = append(calls, dcall{ver: tgt.Version, hash: hash})
-			},
-		}
-		tt := ui.NewTester(func() {
-			views.Root(sig.Get, act, st, views.PlatformHooks{})
-		}, 838, 945)
-		tt.Frame()
-
-		// 1. Tap commit (calls Detail(v7, c0.Hash)), do NOT deliver controller snapshot yet!
-		if err := tt.Click("提交 " + c0.ShortHash + " " + c0.Subject); err != nil {
-			t.Fatalf("click commit: %v", err)
-		}
-		tt.Frame()
-		// 2. Immediately tap "改动" before v8 arrives (first Detail(v7, "") would be rejected by controller as stale).
-		if err := tt.Click("改动"); err != nil {
-			t.Fatalf("fast click 改动: %v", err)
-		}
-		tt.Frame()
-
-		// 3. Delayed controller snapshot v8 arrives with Commit=&c0, CanWrite=false.
-		// UI MUST compensate by calling Detail(v8, "")!
-		sLate := s0
-		sLate.Target.Version = s0.Target.Version + 1
-		sLate.Commit = &c0
-		sLate.CanWrite = false
-		sig.Set(sLate)
-		tt.Frame()
-
-		last := calls[len(calls)-1]
-		if last.ver != sLate.Target.Version || last.hash != "" {
-			t.Fatalf("expected compensating Detail(v%d, \"\"), got calls=%+v", sLate.Target.Version, calls)
-		}
-
-		// 4. Controller clears Commit and delivers v9 (CanWrite=true) -> exit intent settled.
-		sCleared := s0
-		sCleared.Target.Version = sLate.Target.Version + 1
-		sCleared.Commit = nil
-		sCleared.CanWrite = true
-		sig.Set(sCleared)
-		tt.Frame()
-
-		// 5. Verify re-entering History cancels any pending exit intent!
-		calls = nil
-		st.Tab.Set(views.TabHistory)
-		tt.Frame()
-		if err := tt.Click("提交 " + c0.ShortHash + " " + c0.Subject); err != nil {
-			t.Fatalf("click commit 2: %v", err)
-		}
-		tt.Frame()
-		if err := tt.Click("改动"); err != nil {
-			t.Fatalf("fast click 改动 2: %v", err)
-		}
-		tt.Frame()
-		if err := tt.Click("历史"); err != nil {
-			t.Fatalf("re-enter 历史: %v", err)
-		}
-		tt.Frame()
-		beforeCount := len(calls)
-		sLate2 := sCleared
-		sLate2.Target.Version++
-		sLate2.Commit = &c0
-		sLate2.CanWrite = false
-		sig.Set(sLate2)
-		tt.Frame()
-		if len(calls) != beforeCount {
-			t.Fatalf("re-entering History must cancel stale exit intent, got extra calls: %+v", calls[beforeCount:])
-		}
-	})
-}
-
-func TestP2_10_FoldedOldDiffNeverHijacksHostsOrReposTabsAndWritableDiffShowsHost(t *testing.T) {
+func TestP2_10_FoldedOldDiffNeverHijacksRefsOrHistoryTabsAndWritableDiffShowsHost(t *testing.T) {
 	s0 := makeFixtureState()
 	s0.File = mobile.File{Path: "internal/remote/session.go"}
 	s0.Diff = makeCodeDiff()
 	sig := ui.NewSignalFunc(s0, nil)
 	st := views.NewUIState(true)
-	st.HostScope.Set("") // All Hosts
+	st.HostScope.Set("")
 	st.Tab.Set(views.TabChanges)
 
 	var stageCalls int
@@ -1440,49 +1234,46 @@ func TestP2_10_FoldedOldDiffNeverHijacksHostsOrReposTabsAndWritableDiffShowsHost
 		ShowFile: func(mobile.Target, mobile.File, mobile.Options) { showFileCalls++ },
 	}
 
-	// Start Unfolded 838x945 viewing working-copy Diff in TabChanges, then switch to TabHosts and fold to 390x844!
+	// Start Unfolded 838x945 viewing working-copy Diff in TabChanges, then switch to TabRefs and fold to 390x844!
 	tt := ui.NewTester(func() {
 		views.Root(sig.Get, act, st, views.PlatformHooks{})
 	}, 838, 945)
 	tt.Frame()
 
-	if err := tt.Click("主机"); err != nil {
-		t.Fatalf("switch to TabHosts: %v", err)
+	if err := tt.Click("分支"); err != nil {
+		t.Fatalf("switch to TabRefs: %v", err)
 	}
 	tt.Frame()
 	tt.Resize(390, 844)
 	tt.Frame()
 
-	// Hosts tab MUST remain visible with bottom tab bar; old diff and "+ 暂存文件" MUST NOT hijack!
-	if _, ok := tt.Find("扫码配对新电脑"); !ok {
-		t.Fatal("folding on TabHosts hijacked Hosts screen with old diff")
-	}
+	// Refs tab MUST remain visible with bottom tab bar; old diff and "+ 暂存文件" MUST NOT hijack!
 	if _, ok := tt.Find("底部导航栏"); !ok {
-		t.Fatal("folding on TabHosts hid bottom tab bar")
+		t.Fatal("folding on TabRefs hid bottom tab bar")
 	}
 	if _, leaked := tt.Find("+ 暂存文件"); leaked {
-		t.Fatal("old diff '+ 暂存文件' write button leaked onto TabHosts after fold")
+		t.Fatal("old diff '+ 暂存文件' write button leaked onto TabRefs after fold")
 	}
 	if _, leaked := tt.Find("返回改动"); leaked {
-		t.Fatal("old diff '返回改动' button leaked onto TabHosts after fold")
+		t.Fatal("old diff '返回改动' button leaked onto TabRefs after fold")
 	}
-	// System KeyBack on TabHosts must NOT close the cached TabChanges file
+	// System KeyBack on TabRefs must NOT close the cached TabChanges file
 	tt.Key(0, ui.KeyBack)
 	tt.Frame()
 	if showFileCalls != 0 {
-		t.Fatalf("KeyBack on TabHosts must not close cached TabChanges file, got %d ShowFile calls", showFileCalls)
+		t.Fatalf("KeyBack on TabRefs must not close cached TabChanges file, got %d ShowFile calls", showFileCalls)
 	}
 
-	// Switching to TabRepos at 390x844 must ALSO keep Repos tab & bottom bar intact!
-	if err := tt.Click("仓库"); err != nil {
-		t.Fatalf("switch to TabRepos: %v", err)
+	// Switching to TabHistory at 390x844 must ALSO keep History tab & bottom bar intact!
+	if err := tt.Click("历史"); err != nil {
+		t.Fatalf("switch to TabHistory: %v", err)
 	}
 	tt.Frame()
 	if _, ok := tt.Find("底部导航栏"); !ok {
-		t.Fatal("TabRepos hid bottom tab bar due to cached File")
+		t.Fatal("TabHistory hid bottom tab bar due to cached working-copy File")
 	}
 	if _, leaked := tt.Find("+ 暂存文件"); leaked {
-		t.Fatal("old diff write button leaked onto TabRepos")
+		t.Fatal("old diff write button leaked onto TabHistory")
 	}
 
 	// Switching back to TabChanges at 390x844 restores cached Diff WITH explicit owning host attribution!
@@ -1492,9 +1283,6 @@ func TestP2_10_FoldedOldDiffNeverHijacksHostsOrReposTabsAndWritableDiffShowsHost
 	tt.Frame()
 	if _, ok := tt.Find("+ 暂存文件"); !ok {
 		t.Fatal("returning to TabChanges should show cached working-copy Diff")
-	}
-	if _, ok := tt.Find("切换主机: MacBook Pro"); !ok {
-		t.Fatal("writable Diff toolbar must display actual owning host MacBook Pro, never 全部主机")
 	}
 	if _, ok := tt.Find("MacBook Pro · grove · feat/reconnect"); !ok {
 		t.Fatal("writable Diff file header must explicitly stamp owning host MacBook Pro")
@@ -1540,10 +1328,10 @@ func TestToastAutoDismissAndDoesNotReshowOnSnapshotRefresh(t *testing.T) {
 		t.Fatal("real Error banner must remain visible after Notice toast dismisses")
 	}
 
-	// 3. Ordinary snapshot refresh still carrying the same old Notice MUST NOT re-show it (even on Hosts tab)!
+	// 3. Ordinary snapshot refresh still carrying the same old Notice MUST NOT re-show it (even on Refs tab)!
 	s2 := s1
 	s2.Target.Version++
-	st.Tab.Set(views.TabHosts)
+	st.Tab.Set(views.TabRefs)
 	sig.Set(s2)
 	tt.Frame()
 	if _, ok := tt.Find(notice); ok {
@@ -1568,7 +1356,7 @@ func TestReposEmptyStatesByHostConnectivityAndFilter(t *testing.T) {
 	t.Run("unpaired", func(t *testing.T) {
 		sig := ui.NewSignalFunc(mobile.State{}, nil)
 		st := views.NewUIState(true)
-		st.Tab.Set(views.TabRepos)
+		st.DrawerOpen.Set(true)
 		tt := ui.NewTester(func() {
 			views.Root(sig.Get, mobile.Actions{}, st, views.PlatformHooks{})
 		}, 390, 844)
@@ -1590,7 +1378,7 @@ func TestReposEmptyStatesByHostConnectivityAndFilter(t *testing.T) {
 		}
 		sig := ui.NewSignalFunc(sOffline, nil)
 		st := views.NewUIState(true)
-		st.Tab.Set(views.TabRepos)
+		st.DrawerOpen.Set(true)
 
 		var reconnected []string
 		act := mobile.Actions{
@@ -1614,16 +1402,17 @@ func TestReposEmptyStatesByHostConnectivityAndFilter(t *testing.T) {
 		if len(reconnected) != 1 || reconnected[0] != "mac-1" {
 			t.Fatalf("expected Reconnect(mac-1), got %v", reconnected)
 		}
-		if err := tt.Click("前往主机查看"); err != nil {
-			t.Fatalf("click 前往主机查看: %v", err)
+		if err := tt.Click("管理主机"); err != nil {
+			t.Fatalf("click 管理主机: %v", err)
 		}
 		tt.Frame()
-		if st.Tab.Peek() != views.TabHosts {
-			t.Fatalf("expected switch to TabHosts, got %v", st.Tab.Peek())
+		if st.Sheet.Peek() != views.SheetHosts {
+			t.Fatalf("expected SheetHosts to open, got %v", st.Sheet.Peek())
 		}
 
-		// Scoped offline host shows specific host name
-		st.Tab.Set(views.TabRepos)
+		// Scoped offline host shows specific host name inside Drawer
+		st.CloseAllSheets()
+		st.DrawerOpen.Set(true)
 		st.HostScope.Set("mac-1")
 		tt.Frame()
 		if _, ok := tt.Find("MacBook Pro 暂未连接"); !ok {
@@ -1644,7 +1433,7 @@ func TestReposEmptyStatesByHostConnectivityAndFilter(t *testing.T) {
 		}
 		sig := ui.NewSignalFunc(sOnlineEmpty, nil)
 		st := views.NewUIState(true)
-		st.Tab.Set(views.TabRepos)
+		st.DrawerOpen.Set(true)
 		tt := ui.NewTester(func() {
 			views.Root(sig.Get, mobile.Actions{}, st, views.PlatformHooks{})
 		}, 390, 844)
@@ -1663,8 +1452,7 @@ func TestReposEmptyStatesByHostConnectivityAndFilter(t *testing.T) {
 		s0 := makeFixtureState()
 		sig := ui.NewSignalFunc(s0, nil)
 		st := views.NewUIState(true)
-		st.Tab.Set(views.TabRepos)
-		st.RepoSearchOpen.Set(true)
+		st.DrawerOpen.Set(true)
 		st.RepoSearch.Set("no-such-repo-xyz")
 		tt := ui.NewTester(func() {
 			views.Root(sig.Get, mobile.Actions{}, st, views.PlatformHooks{})
