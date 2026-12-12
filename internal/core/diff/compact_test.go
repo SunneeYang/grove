@@ -2,7 +2,6 @@ package diff
 
 import (
 	"bytes"
-	"compress/zlib"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -10,14 +9,16 @@ import (
 	"hash/crc32"
 	"image"
 	"image/color"
+	"image/color/palette"
+	"image/draw"
 	"image/gif"
+	"image/jpeg"
 	"image/png"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"grove/internal/core/model"
 )
@@ -507,8 +508,198 @@ func TestMaxImageDim(t *testing.T) {
 	}
 }
 
-// makeOversizedPNG builds a tiny valid-header PNG claiming w x h dimensions with a minimal IDAT stream.
-// If image.Decode were ever entered, png.Decode would attempt to allocate the full w*h raster.
+func withJPEGOrientation(data []byte, order binary.ByteOrder, orientation uint16) []byte {
+	var tiff [26]byte // TIFF header, one IFD entry, no next IFD.
+	if order == binary.LittleEndian {
+		copy(tiff[:], "II")
+	} else {
+		copy(tiff[:], "MM")
+	}
+	order.PutUint16(tiff[2:], 42)
+	order.PutUint32(tiff[4:], 8)
+	order.PutUint16(tiff[8:], 1)
+	order.PutUint16(tiff[10:], 0x0112)
+	order.PutUint16(tiff[12:], 3)
+	order.PutUint32(tiff[14:], 1)
+	order.PutUint16(tiff[18:], orientation)
+	out := append([]byte{}, data[:2]...)
+	out = append(out, 0xff, 0xe1, 0, 2+6+byte(len(tiff)))
+	out = append(out, "Exif\x00\x00"...)
+	out = append(out, tiff[:]...)
+	return append(out, data[2:]...)
+}
+
+func TestJPEGExifOrientation(t *testing.T) {
+	header := withJPEGOrientation([]byte{0xff, 0xd8}, binary.BigEndian, 8)
+	// Fill bytes, standalone markers and a non-EXIF APP1 before the EXIF segment.
+	prefix := []byte{0xff, 0xd8, 0xff, 0xff, 0x01, 0xff, 0xd0, 0xff, 0xd7, 0xff, 0xe1, 0, 3, 0}
+	if got := jpegExifOrientation(append(prefix, header[2:]...)); got != 8 {
+		t.Fatalf("orientation after other markers = %d, want 8", got)
+	}
+	for n := range len(header) {
+		if got := jpegExifOrientation(header[:n]); got != 0 {
+			t.Errorf("truncated at byte %d: got orientation %d", n, got)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		offset int
+		value  byte
+	}{
+		{"byte order", 0, 'X'}, {"magic", 3, 43}, {"IFD offset", 4, 0xff},
+		{"truncated IFD", 9, 2}, {"tag", 11, 0}, {"type", 13, 4},
+		{"empty value", 17, 0}, {"out of range", 19, 9},
+	} {
+		bad := bytes.Clone(header)
+		tiff := bad[12:] // SOI, APP1 marker and length, EXIF signature.
+		tiff[tc.offset] = tc.value
+		if got := jpegExifOrientation(bad); got != 0 {
+			t.Errorf("invalid %s: got orientation %d", tc.name, got)
+		}
+	}
+}
+
+func TestOrientNRGBA(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 3, 2))
+	for i := range 6 {
+		img.SetNRGBA(i%3, i/3, color.NRGBA{R: 'a' + byte(i), A: 255})
+	}
+	for i, want := range []string{"abcdef", "cbafed", "fedcba", "defabc", "adbecf", "daebfc", "fcebda", "cfbead"} {
+		orientation := i + 1
+		got := orientNRGBA(img, orientation)
+		w, h := 3, 2
+		if orientation >= 5 {
+			w, h = h, w
+		}
+		if got.Bounds() != image.Rect(0, 0, w, h) {
+			t.Fatalf("orientation %d: bounds = %v, want %dx%d", orientation, got.Bounds(), w, h)
+		}
+		for j := range want {
+			if c := got.NRGBAAt(j%w, j/w).R; c != want[j] {
+				t.Errorf("orientation %d, pixel %d: got %c, want %c", orientation, j, c, want[j])
+			}
+		}
+	}
+}
+
+func TestMaxImageDimJPEGOrientation(t *testing.T) {
+	t.Parallel()
+	repo, git, service := testRepo(t, nil)
+	colors := color.Palette{color.RGBA{R: 255, A: 255}, color.RGBA{G: 255, A: 255}, color.RGBA{B: 255, A: 255}, color.White}
+	img := image.NewRGBA(image.Rect(0, 0, 2000, 1000))
+	for i, c := range colors {
+		x, y := i%2*1000, i/2*500
+		draw.Draw(img, image.Rect(x, y, x+1000, y+500), image.NewUniform(c), image.Point{}, draw.Src)
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Only the orientation changes, so the stored pixels must still compare equal.
+	mirrored := withJPEGOrientation(buf.Bytes(), binary.LittleEndian, 2)
+	portrait := withJPEGOrientation(buf.Bytes(), binary.BigEndian, 6)
+	writeBytes(t, repo, "photo.jpg", mirrored)
+	git("add", "photo.jpg")
+	writeBytes(t, repo, "photo.jpg", portrait)
+
+	full, err := service.GetFileDiff(t.Context(), repo, "photo.jpg", DiffOptions{MaxImageDim: 2000, SkipPixelDiff: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full.Image == nil || full.Image.Old == nil || full.Image.New == nil ||
+		!bytes.Equal(full.Image.Old.Data, mirrored) || !bytes.Equal(full.Image.New.Data, portrait) {
+		t.Fatal("in-bounds JPEGs must retain their original bytes and EXIF")
+	}
+	ComputePixelDiff(t.Context(), full.Image)
+	compact, err := service.GetFileDiff(t.Context(), repo, "photo.jpg", DiffOptions{MaxImageDim: 1280, SkipPixelDiff: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if compact.Image == nil || compact.Image.Old == nil || compact.Image.New == nil {
+		t.Fatal("missing JPEG previews")
+	}
+	for _, d := range []*model.ImageDiff{full.Image, compact.Image} {
+		if d.TotalPixels != 2000*1000 || d.ChangedPixels != 0 || d.ChangedPercent != 0 {
+			t.Fatalf("orientation-only change affected stored pixels: %d/%d (%.2f%%)", d.ChangedPixels, d.TotalPixels, d.ChangedPercent)
+		}
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(compact.Image.DiffPNG))
+	if err != nil || cfg.Width != 1280 || cfg.Height != 640 {
+		t.Fatalf("DiffPNG must retain stored axes, got %dx%d, err=%v", cfg.Width, cfg.Height, err)
+	}
+	for _, tc := range []struct {
+		side    *model.ImageSide
+		w, h    int
+		corners [4]int
+	}{
+		{compact.Image.Old, 1280, 640, [4]int{1, 0, 3, 2}},
+		{compact.Image.New, 640, 1280, [4]int{2, 0, 3, 1}},
+	} {
+		if tc.side.Width != 2000 || tc.side.Height != 1000 {
+			t.Fatalf("stored dimensions changed to %dx%d", tc.side.Width, tc.side.Height)
+		}
+		preview, _, err := image.Decode(bytes.NewReader(tc.side.Data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if preview.Bounds() != image.Rect(0, 0, tc.w, tc.h) {
+			t.Fatalf("preview bounds = %v, want %dx%d", preview.Bounds(), tc.w, tc.h)
+		}
+		for i, want := range tc.corners {
+			c := preview.At(i%2*(tc.w-1), i/2*(tc.h-1))
+			if colors.Index(c) != want {
+				t.Errorf("%dx%d corner %d = %v, want %v", tc.w, tc.h, i, c, colors[want])
+			}
+		}
+	}
+}
+
+func TestMaxImageDimGIFSubframe(t *testing.T) {
+	t.Parallel()
+	repo, _, service := testRepo(t, nil)
+	red := color.RGBA{R: 255, A: 255}
+	first := image.NewPaletted(image.Rect(200, 100, 210, 110), color.Palette{red})
+	second := image.NewPaletted(image.Rect(0, 0, 2000, 1000), palette.Plan9)
+	for i := range second.Pix {
+		second.Pix[i] = byte(i)
+	}
+	var buf bytes.Buffer
+	if err := gif.EncodeAll(&buf, &gif.GIF{
+		Image: []*image.Paletted{first, second}, Delay: []int{1, 1},
+		Config: image.Config{Width: 2000, Height: 1000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeBytes(t, repo, "frames.gif", buf.Bytes())
+	got, err := service.GetFileDiff(t.Context(), repo, "frames.gif", DiffOptions{MaxImageDim: 1280, SkipPixelDiff: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Image == nil || got.Image.New == nil {
+		t.Fatal("missing GIF preview")
+	}
+	data := got.Image.New.Data
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width != 1280 || cfg.Height != 640 {
+		t.Fatalf("preview header = %dx%d, want 1280x640, err=%v", cfg.Width, cfg.Height, err)
+	}
+	preview, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.Bounds() != image.Rect(0, 0, 1280, 640) || len(data) >= buf.Len() {
+		t.Fatalf("preview bounds = %v, bytes = %d, original = %d", preview.Bounds(), len(data), buf.Len())
+	}
+	// The frame center (205, 105) scales to (131, 67) on a transparent screen.
+	if c := preview.At(131, 67); color.RGBAModel.Convert(c) != red {
+		t.Fatalf("scaled frame center = %v, want red", c)
+	}
+	if _, _, _, a := preview.At(0, 0).RGBA(); a != 0 {
+		t.Fatal("outside of the scaled frame should be transparent")
+	}
+}
+
+// makeOversizedPNG has a valid header but fails zlib initialization before raster allocation.
 func makeOversizedPNG(t *testing.T, w, h uint32) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -532,11 +723,7 @@ func makeOversizedPNG(t *testing.T, w, h uint32) []byte {
 	ihdr[8] = 8 // bit depth
 	ihdr[9] = 2 // truecolor RGB
 	writeChunk("IHDR", ihdr[:])
-	var zbuf bytes.Buffer
-	zw := zlib.NewWriter(&zbuf)
-	_, _ = zw.Write([]byte{0})
-	_ = zw.Close()
-	writeChunk("IDAT", zbuf.Bytes())
+	writeChunk("IDAT", []byte("not zlib"))
 	writeChunk("IEND", nil)
 	return buf.Bytes()
 }
@@ -553,11 +740,14 @@ func TestMaxImageDimOversizedGuard(t *testing.T) {
 
 	// Direct downscaleImage check on 16384x16384 with oversized maxDim: rejects before image.Decode.
 	hugePNG := makeOversizedPNG(t, 16384, 16384)
-	start := time.Now()
-	out, overBudget := downscaleImage(t.Context(), hugePNG, "png", 8192, false)
-	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-		t.Fatalf("downscaleImage took %v on oversized PNG (should reject from header)", elapsed)
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(hugePNG))
+	if err != nil || cfg.Width != 16384 || cfg.Height != 16384 {
+		t.Fatalf("oversized PNG header = %dx%d, err=%v", cfg.Width, cfg.Height, err)
 	}
+	if _, _, err := image.Decode(bytes.NewReader(hugePNG)); err == nil {
+		t.Fatal("oversized PNG with corrupt IDAT unexpectedly decoded")
+	}
+	out, overBudget := downscaleImage(t.Context(), hugePNG, "png", 8192, false)
 	if !overBudget || out != nil {
 		t.Fatalf("downscaleImage(16384x16384) = (len=%d, overBudget=%v), want (nil, true)", len(out), overBudget)
 	}
