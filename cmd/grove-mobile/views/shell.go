@@ -467,7 +467,7 @@ func renderTouchSplitter(p theme.Palette, read func() mobile.State, act mobile.A
 							}
 							if len(state.Changes) > 0 && act.ShowFile != nil {
 								first := state.Changes[0]
-								act.ShowFile(state.Target, mobile.File{Path: first.Path, Staged: first.Unstaged == nil}, state.Options)
+								act.ShowFile(state.Target, mobile.File{Path: first.Path, Staged: first.Unstaged == nil}, fileOptionsFor(st, state.Options))
 								st.Tab.Set(TabChanges)
 								st.FocusDiff.Set(true)
 								return

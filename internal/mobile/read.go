@@ -20,6 +20,8 @@ import (
 
 var errStale = errors.New("目标或改动已变化，请重新审阅")
 
+const mobilePreviewMaxImageDim = 1280
+
 type review struct {
 	repo      model.RepoSummary
 	changes   []Change
@@ -259,11 +261,53 @@ func (c *Controller) loadFile(f File, o Options) {
 		return
 	}
 	svc, path, id := c.service, s.Target.Key.Path, c.fileID
+	var knownStatus, knownOldPath string
+	if f.Commit != "" {
+		for _, fc := range s.CommitFiles {
+			if fc.Path == f.Path {
+				knownStatus, knownOldPath = fc.Status, fc.OldPath
+				break
+			}
+		}
+	} else {
+		for _, ch := range s.Changes {
+			if ch.Path == f.Path {
+				fc := ch.Unstaged
+				if f.Staged {
+					fc = ch.Staged
+				}
+				if fc != nil {
+					knownStatus, knownOldPath = fc.Status, fc.OldPath
+				}
+				break
+			}
+		}
+	}
+	maxImageDim := 0
+	if !o.Force {
+		maxImageDim = mobilePreviewMaxImageDim
+	}
 	ctx, cancel := context.WithTimeout(c.ctx, time.Minute)
 	c.fileCancel = cancel
 	c.tasks.Go(func() {
 		defer cancel()
-		opts := diff.DiffOptions{Staged: f.Staged, Highlight: true, Force: o.Force, ContextLines: o.ContextLines, IgnoreWhitespace: o.IgnoreWhitespace, SkipPixelDiff: !o.PixelDiff, TableDiffOptions: diff.TableDiffOptions{Format: o.Format, Keys: o.Keys, AlignByRow: o.AlignByRow}}
+		opts := diff.DiffOptions{
+			Staged:           f.Staged,
+			Highlight:        true,
+			Force:            o.Force,
+			ContextLines:     o.ContextLines,
+			IgnoreWhitespace: o.IgnoreWhitespace,
+			SkipPixelDiff:    !o.PixelDiff,
+			MaxImageDim:      maxImageDim,
+			KnownStatus:      knownStatus,
+			KnownOldPath:     knownOldPath,
+			TableDiffOptions: diff.TableDiffOptions{
+				Format:      o.Format,
+				Keys:        o.Keys,
+				AlignByRow:  o.AlignByRow,
+				ChangedOnly: !o.AllTableRows,
+			},
+		}
 		var d model.FileDiff
 		var err error
 		presence := lfs.PresenceUnknown

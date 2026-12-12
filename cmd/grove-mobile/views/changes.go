@@ -278,7 +278,7 @@ func renderChangeRow(p theme.Palette, st *UIState, state mobile.State, act mobil
 			if act.ShowFile != nil {
 				// Open unstaged diff by default when unstaged hunks exist; staged diff when fully staged.
 				file := mobile.File{Path: c.Path, Staged: allStaged}
-				act.ShowFile(state.Target, file, state.Options)
+				act.ShowFile(state.Target, file, fileOptionsFor(st, state.Options))
 			}
 			// From Unfolded Repos right-side Changes pane, opening a file enters Changes + Diff split review!
 			if inDetailPane {
