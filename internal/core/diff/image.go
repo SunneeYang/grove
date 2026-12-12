@@ -25,6 +25,7 @@ import (
 
 const (
 	maxImageDimension = 4096
+	maxImagePixels    = int64(maxImageDimension) * int64(maxImageDimension)
 	dimmedOpaqueAlpha = uint8(uint16(0xff) * 28 / 100)
 )
 
@@ -118,25 +119,43 @@ func imageSide(data []byte, size int64, path string) *model.ImageSide {
 	return side
 }
 
-func downscaleImageBytes(data []byte, format string, maxDim int) ([]byte, bool) {
-	return downscaleImage(data, format, maxDim, false)
+func imageDimensionsOverBudget(w, h int) bool {
+	return w > maxImageDimension || h > maxImageDimension ||
+		(w > 0 && h > 0 && int64(w) > maxImagePixels/int64(h))
 }
 
-func downscaleImage(data []byte, format string, maxDim int, forcePNG bool) ([]byte, bool) {
+func downscaleImage(ctx context.Context, data []byte, format string, maxDim int, forcePNG bool) (out []byte, overBudget bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return data, false
+	}
 	if maxDim <= 0 || len(data) == 0 || strings.EqualFold(format, "svg") {
 		return data, false
 	}
+	maxDim = min(maxDim, maxImageDimension)
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || (cfg.Width <= maxDim && cfg.Height <= maxDim) {
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return data, false
+	}
+	// Reject oversized rasters from header dimensions before allocating full decoded pixels.
+	if imageDimensionsOverBudget(cfg.Width, cfg.Height) {
+		return nil, true
+	}
+	if cfg.Width <= maxDim && cfg.Height <= maxDim {
 		return data, false
 	}
 	src, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
+	if err != nil || (ctx != nil && ctx.Err() != nil) {
 		return data, false
 	}
 	bounds := src.Bounds()
 	srcW, srcH := bounds.Dx(), bounds.Dy()
-	if srcW <= 0 || srcH <= 0 || (srcW <= maxDim && srcH <= maxDim) {
+	if srcW <= 0 || srcH <= 0 {
+		return data, false
+	}
+	if imageDimensionsOverBudget(srcW, srcH) {
+		return nil, true
+	}
+	if srcW <= maxDim && srcH <= maxDim {
 		return data, false
 	}
 	var dstW, dstH int
@@ -159,18 +178,29 @@ func downscaleImage(data []byte, format string, maxDim int, forcePNG bool) ([]by
 			}
 		}
 	}
-	var encoded []byte
 	if hasAlpha {
-		encoded, err = encodeDiffPNG(dst, 0)
-	} else {
-		var out bytes.Buffer
-		err = jpeg.Encode(&out, dst, &jpeg.Options{Quality: 85})
-		encoded = out.Bytes()
+		encoded, err := encodeDiffPNG(dst, 0)
+		if err != nil {
+			return data, false
+		}
+		return encoded, false
 	}
-	if err != nil || len(encoded) >= len(data) {
+	var jpegBuf bytes.Buffer
+	jpegErr := jpeg.Encode(&jpegBuf, dst, &jpeg.Options{Quality: 85})
+	pngBytes, pngErr := encodeDiffPNG(dst, 0)
+	switch {
+	case jpegErr == nil && pngErr == nil:
+		if len(pngBytes) < jpegBuf.Len() {
+			return pngBytes, false
+		}
+		return jpegBuf.Bytes(), false
+	case jpegErr == nil:
+		return jpegBuf.Bytes(), false
+	case pngErr == nil:
+		return pngBytes, false
+	default:
 		return data, false
 	}
-	return encoded, true
 }
 
 func svgDimensions(data []byte) (int, int) {
@@ -240,9 +270,17 @@ func fillChangedSpan(pix []byte, count int) {
 func canComparePixels(diff *model.ImageDiff) bool {
 	canDecode := func(side *model.ImageSide) bool {
 		return side != nil && side.Format != "svg" &&
-			side.Width > 0 && side.Height > 0 && side.Width <= maxImageDimension && side.Height <= maxImageDimension
+			side.Width > 0 && side.Height > 0 && !imageDimensionsOverBudget(side.Width, side.Height)
 	}
 	return diff != nil && canDecode(diff.Old) && canDecode(diff.New)
+}
+
+func sideMatchesOriginalDimensions(side *model.ImageSide) bool {
+	if side == nil || len(side.Data) == 0 {
+		return false
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(side.Data))
+	return err == nil && cfg.Width == side.Width && cfg.Height == side.Height
 }
 
 func parallelStripes(height int, work func(y0, y1 int) int) int {
@@ -281,7 +319,8 @@ func ComputePixelDiff(ctx context.Context, img *model.ImageDiff) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if img == nil || img.TooLarge || img.Error != "" || !canComparePixels(img) {
+	if img == nil || img.TooLarge || img.Error != "" || !canComparePixels(img) ||
+		!sideMatchesOriginalDimensions(img.Old) || !sideMatchesOriginalDimensions(img.New) {
 		return
 	}
 	comparePixels(ctx, img)

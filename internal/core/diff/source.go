@@ -532,8 +532,37 @@ func (s *Service) loadStructured(ctx context.Context, repo string, result *model
 		}
 		result.Image = img
 		result.FileBytes, result.IsBinary = max(oldSize, nextSize), ext != ".svg"
+		markOverBudget := func() {
+			img.TooLarge = true
+			if img.Old != nil {
+				img.Old.Data = nil
+			}
+			if img.New != nil {
+				img.New.Data = nil
+			}
+			img.DiffPNG = nil
+		}
 		var downscaledOld, downscaledNew []byte
-		if !tooLarge && message == "" && !opts.SkipPixelDiff {
+		if opts.MaxImageDim > 0 && !tooLarge && message == "" && ctx.Err() == nil {
+			sideOverBudget := func(side *model.ImageSide) bool {
+				return side != nil && !strings.EqualFold(side.Format, "svg") && imageDimensionsOverBudget(side.Width, side.Height)
+			}
+			if sideOverBudget(img.Old) || sideOverBudget(img.New) {
+				markOverBudget()
+			} else {
+				var oldOver, newOver bool
+				if img.Old != nil {
+					downscaledOld, oldOver = downscaleImage(ctx, img.Old.Data, img.Old.Format, opts.MaxImageDim, false)
+				}
+				if !oldOver && img.New != nil && ctx.Err() == nil {
+					downscaledNew, newOver = downscaleImage(ctx, img.New.Data, img.New.Format, opts.MaxImageDim, false)
+				}
+				if oldOver || newOver {
+					markOverBudget()
+				}
+			}
+		}
+		if !img.TooLarge && message == "" && !opts.SkipPixelDiff {
 			if opts.PublishPreview != nil && ctx.Err() == nil && canComparePixels(img) {
 				// Snapshot before comparePixels mutates DiffPNG/ChangedPercent in Phase 2.
 				preview := *result
@@ -541,13 +570,11 @@ func (s *Service) loadStructured(ctx context.Context, repo string, result *model
 				if opts.MaxImageDim > 0 {
 					if imgCopy.Old != nil {
 						oldCopy := *imgCopy.Old
-						downscaledOld, _ = downscaleImageBytes(oldCopy.Data, oldCopy.Format, opts.MaxImageDim)
 						oldCopy.Data = downscaledOld
 						imgCopy.Old = &oldCopy
 					}
 					if imgCopy.New != nil {
 						newCopy := *imgCopy.New
-						downscaledNew, _ = downscaleImageBytes(newCopy.Data, newCopy.Format, opts.MaxImageDim)
 						newCopy.Data = downscaledNew
 						imgCopy.New = &newCopy
 					}
@@ -557,23 +584,20 @@ func (s *Service) loadStructured(ctx context.Context, repo string, result *model
 			}
 			comparePixels(ctx, img)
 		}
-		if opts.MaxImageDim > 0 {
-			if img.Old != nil {
-				if downscaledOld != nil {
-					img.Old.Data = downscaledOld
-				} else {
-					img.Old.Data, _ = downscaleImageBytes(img.Old.Data, img.Old.Format, opts.MaxImageDim)
-				}
+		if opts.MaxImageDim > 0 && !img.TooLarge && message == "" && ctx.Err() == nil {
+			if img.Old != nil && downscaledOld != nil {
+				img.Old.Data = downscaledOld
 			}
-			if img.New != nil {
-				if downscaledNew != nil {
-					img.New.Data = downscaledNew
-				} else {
-					img.New.Data, _ = downscaleImageBytes(img.New.Data, img.New.Format, opts.MaxImageDim)
-				}
+			if img.New != nil && downscaledNew != nil {
+				img.New.Data = downscaledNew
 			}
 			if len(img.DiffPNG) > 0 {
-				img.DiffPNG, _ = downscaleImage(img.DiffPNG, "png", opts.MaxImageDim, true)
+				diffPNG, overBudget := downscaleImage(ctx, img.DiffPNG, "png", opts.MaxImageDim, true)
+				if overBudget {
+					markOverBudget()
+				} else {
+					img.DiffPNG = diffPNG
+				}
 			}
 		}
 	} else {

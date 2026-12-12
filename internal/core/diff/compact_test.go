@@ -2,15 +2,22 @@ package diff
 
 import (
 	"bytes"
+	"compress/zlib"
+	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
+	"image/gif"
 	"image/png"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"grove/internal/core/model"
 )
@@ -497,5 +504,235 @@ func TestMaxImageDim(t *testing.T) {
 	if cp.Old.Width != 2000 || cp.Old.Height != 1000 || cp.Old.ByteSize != int64(len(opaqueOld)) ||
 		cp.New.Width != 2000 || cp.New.Height != 1000 || cp.New.ByteSize != int64(len(opaqueNew)) {
 		t.Fatalf("final pixel-diff image metadata mutated")
+	}
+}
+
+// makeOversizedPNG builds a tiny valid-header PNG claiming w x h dimensions with a minimal IDAT stream.
+// If image.Decode were ever entered, png.Decode would attempt to allocate the full w*h raster.
+func makeOversizedPNG(t *testing.T, w, h uint32) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	writeChunk := func(typ string, payload []byte) {
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(payload)))
+		buf.Write(lenBuf[:])
+		buf.WriteString(typ)
+		buf.Write(payload)
+		crc := crc32.NewIEEE()
+		crc.Write([]byte(typ))
+		crc.Write(payload)
+		var crcBuf [4]byte
+		binary.BigEndian.PutUint32(crcBuf[:], crc.Sum32())
+		buf.Write(crcBuf[:])
+	}
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:4], w)
+	binary.BigEndian.PutUint32(ihdr[4:8], h)
+	ihdr[8] = 8 // bit depth
+	ihdr[9] = 2 // truecolor RGB
+	writeChunk("IHDR", ihdr[:])
+	var zbuf bytes.Buffer
+	zw := zlib.NewWriter(&zbuf)
+	_, _ = zw.Write([]byte{0})
+	_ = zw.Close()
+	writeChunk("IDAT", zbuf.Bytes())
+	writeChunk("IEND", nil)
+	return buf.Bytes()
+}
+
+func TestMaxImageDimOversizedGuard(t *testing.T) {
+	t.Parallel()
+	repo, git, service := testRepo(t, nil)
+
+	bombPNG := makeOversizedPNG(t, 8192, 8192)
+	if len(bombPNG) >= 1024 {
+		t.Fatalf("expected tiny bomb PNG, got %d bytes", len(bombPNG))
+	}
+	smallOld := makePatternPNG(t, 200, 200, false, nil)
+
+	// Direct downscaleImage check on 16384x16384 with oversized maxDim: rejects before image.Decode.
+	hugePNG := makeOversizedPNG(t, 16384, 16384)
+	start := time.Now()
+	out, overBudget := downscaleImage(t.Context(), hugePNG, "png", 8192, false)
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("downscaleImage took %v on oversized PNG (should reject from header)", elapsed)
+	}
+	if !overBudget || out != nil {
+		t.Fatalf("downscaleImage(16384x16384) = (len=%d, overBudget=%v), want (nil, true)", len(out), overBudget)
+	}
+
+	// Single-sided added oversized image with SkipPixelDiff: true, MaxImageDim: 1280.
+	writeBytes(t, repo, "added-bomb.png", bombPNG)
+	added, err := service.GetFileDiff(t.Context(), repo, "added-bomb.png", DiffOptions{
+		SkipPixelDiff: true,
+		MaxImageDim:   1280,
+	})
+	if err != nil {
+		t.Fatalf("added-bomb GetFileDiff: %v", err)
+	}
+	if added.Image == nil || !added.Image.TooLarge {
+		t.Fatalf("expected TooLarge=true for added 8192x8192 PNG, got %#v", added.Image)
+	}
+	if added.Image.Old != nil || added.Image.New == nil {
+		t.Fatalf("unexpected sides for added image: old=%v new=%v", added.Image.Old, added.Image.New)
+	}
+	if added.Image.New.Data != nil || len(added.Image.DiffPNG) != 0 {
+		t.Fatalf("expected cleared image bytes for over-budget image, got new=%d diff=%d",
+			len(added.Image.New.Data), len(added.Image.DiffPNG))
+	}
+	if added.Image.New.Width != 8192 || added.Image.New.Height != 8192 ||
+		added.Image.New.ByteSize != int64(len(bombPNG)) || added.Image.New.Format != "png" {
+		t.Fatalf("over-budget metadata lost: %#v", added.Image.New)
+	}
+
+	// Two-sided modified image where new side is oversized: must mark TooLarge, clear both sides,
+	// and skip PublishPreview + comparePixels.
+	writeBytes(t, repo, "modified-bomb.png", smallOld)
+	git("add", "modified-bomb.png")
+	git("commit", "-m", "small base image")
+	writeBytes(t, repo, "modified-bomb.png", bombPNG)
+
+	previewCalls := 0
+	modified, err := service.GetFileDiff(t.Context(), repo, "modified-bomb.png", DiffOptions{
+		MaxImageDim: 1280,
+		PublishPreview: func(model.FileDiff) {
+			previewCalls++
+		},
+	})
+	if err != nil {
+		t.Fatalf("modified-bomb GetFileDiff: %v", err)
+	}
+	if previewCalls != 0 {
+		t.Fatalf("PublishPreview called %d times on over-budget image", previewCalls)
+	}
+	if modified.Image == nil || !modified.Image.TooLarge {
+		t.Fatalf("expected TooLarge=true for modified 8192x8192 PNG, got %#v", modified.Image)
+	}
+	if modified.Image.Old == nil || modified.Image.New == nil ||
+		modified.Image.Old.Data != nil || modified.Image.New.Data != nil || len(modified.Image.DiffPNG) != 0 {
+		t.Fatalf("expected both sides and DiffPNG cleared on over-budget diff: %#v", modified.Image)
+	}
+	if modified.Image.Old.Width != 200 || modified.Image.New.Width != 8192 || modified.Image.New.Height != 8192 {
+		t.Fatalf("metadata lost on modified over-budget diff: old=%dx%d new=%dx%d",
+			modified.Image.Old.Width, modified.Image.Old.Height, modified.Image.New.Width, modified.Image.New.Height)
+	}
+
+	// Cancelled context skips downscaling immediately.
+	cancelledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	unchanged, overBudget := downscaleImage(cancelledCtx, bombPNG, "png", 1280, false)
+	if overBudget || !bytes.Equal(unchanged, bombPNG) {
+		t.Fatalf("cancelled downscaleImage did not return original untouched: len=%d overBudget=%v", len(unchanged), overBudget)
+	}
+	if _, err := service.GetFileDiff(cancelledCtx, repo, "added-bomb.png", DiffOptions{
+		SkipPixelDiff: true,
+		MaxImageDim:   1280,
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled GetFileDiff err = %v, want context.Canceled", err)
+	}
+}
+
+func TestMaxImageDimStrictDimensionCap(t *testing.T) {
+	t.Parallel()
+	repo, _, service := testRepo(t, nil)
+
+	pal := color.Palette{color.RGBA{R: 0x22, G: 0x44, B: 0x88, A: 0xff}}
+	palImg := image.NewPaletted(image.Rect(0, 0, 2000, 1000), pal)
+
+	var solidPNGBuf bytes.Buffer
+	if err := png.Encode(&solidPNGBuf, palImg); err != nil {
+		t.Fatalf("png.Encode indexed: %v", err)
+	}
+	solidPNG := solidPNGBuf.Bytes()
+
+	var solidGIFBuf bytes.Buffer
+	if err := gif.Encode(&solidGIFBuf, palImg, nil); err != nil {
+		t.Fatalf("gif.Encode: %v", err)
+	}
+	solidGIF := solidGIFBuf.Bytes()
+
+	writeBytes(t, repo, "solid.png", solidPNG)
+	writeBytes(t, repo, "solid.gif", solidGIF)
+
+	for _, tc := range []struct {
+		name   string
+		orig   []byte
+		format string
+	}{
+		{"solid.png", solidPNG, "png"},
+		{"solid.gif", solidGIF, "gif"},
+	} {
+		got, err := service.GetFileDiff(t.Context(), repo, tc.name, DiffOptions{
+			SkipPixelDiff: true,
+			MaxImageDim:   1280,
+		})
+		if err != nil {
+			t.Fatalf("%s GetFileDiff: %v", tc.name, err)
+		}
+		if got.Image == nil || got.Image.New == nil {
+			t.Fatalf("%s missing image side: %#v", tc.name, got.Image)
+		}
+		side := got.Image.New
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(side.Data))
+		if err != nil {
+			t.Fatalf("%s DecodeConfig resized data: %v", tc.name, err)
+		}
+		if cfg.Width > 1280 || cfg.Height > 640 || cfg.Width != 1280 || cfg.Height != 640 {
+			t.Fatalf("%s resized dims = %dx%d, want 1280x640", tc.name, cfg.Width, cfg.Height)
+		}
+		if side.Width != 2000 || side.Height != 1000 || side.ByteSize != int64(len(tc.orig)) || side.Format != tc.format {
+			t.Fatalf("%s original metadata mutated: %dx%d size=%d format=%q",
+				tc.name, side.Width, side.Height, side.ByteSize, side.Format)
+		}
+	}
+}
+
+func TestMaxImageDimDeferredPixelDiffGuard(t *testing.T) {
+	t.Parallel()
+	repo, git, service := testRepo(t, nil)
+
+	patchRect := image.Rect(10, 10, 30, 30)
+	oldImg := makePatternPNG(t, 256, 128, false, nil)
+	newImg := makePatternPNG(t, 256, 128, false, &patchRect)
+
+	writeBytes(t, repo, "sample.png", oldImg)
+	git("add", "sample.png")
+	git("commit", "-m", "base sample")
+	writeBytes(t, repo, "sample.png", newImg)
+
+	// Deferred ComputePixelDiff must refuse downscaled preview payloads rather than reporting preview pixel counts.
+	skipped, err := service.GetFileDiff(t.Context(), repo, "sample.png", DiffOptions{
+		SkipPixelDiff: true,
+		MaxImageDim:   64,
+	})
+	if err != nil {
+		t.Fatalf("skipped GetFileDiff: %v", err)
+	}
+	ComputePixelDiff(t.Context(), skipped.Image)
+	if skipped.Image.TotalPixels != 0 || skipped.Image.ChangedPixels != 0 ||
+		skipped.Image.ChangedPercent != 0 || len(skipped.Image.DiffPNG) != 0 {
+		t.Fatalf("ComputePixelDiff ran on downscaled preview: total=%d changed=%d pct=%v diff=%d",
+			skipped.Image.TotalPixels, skipped.Image.ChangedPixels, skipped.Image.ChangedPercent, len(skipped.Image.DiffPNG))
+	}
+
+	// Non-deferred diff with MaxImageDim: 64 computes exact full-res metrics and downscales DiffPNG.
+	fullMetrics, err := service.GetFileDiff(t.Context(), repo, "sample.png", DiffOptions{
+		SkipPixelDiff: false,
+		MaxImageDim:   64,
+	})
+	if err != nil {
+		t.Fatalf("fullMetrics GetFileDiff: %v", err)
+	}
+	if fullMetrics.Image.TotalPixels != 256*128 || fullMetrics.Image.ChangedPixels != 20*20 {
+		t.Fatalf("pixel metrics = %d/%d, want %d/%d",
+			fullMetrics.Image.ChangedPixels, fullMetrics.Image.TotalPixels, 20*20, 256*128)
+	}
+	cfg, fmtName, err := image.DecodeConfig(bytes.NewReader(fullMetrics.Image.DiffPNG))
+	if err != nil {
+		t.Fatalf("decode downscaled DiffPNG: %v", err)
+	}
+	if fmtName != "png" || cfg.Width != 64 || cfg.Height != 32 {
+		t.Fatalf("downscaled DiffPNG = %s %dx%d, want png 64x32", fmtName, cfg.Width, cfg.Height)
 	}
 }
