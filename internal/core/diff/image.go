@@ -3,6 +3,7 @@ package diff
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/xml"
 	"image"
 	"image/draw"
@@ -132,7 +133,7 @@ func downscaleImage(ctx context.Context, data []byte, format string, maxDim int,
 		return data, false
 	}
 	maxDim = min(maxDim, maxImageDimension)
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	cfg, decodedFormat, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 		return data, false
 	}
@@ -148,15 +149,15 @@ func downscaleImage(ctx context.Context, data []byte, format string, maxDim int,
 		return data, false
 	}
 	bounds := src.Bounds()
-	srcW, srcH := bounds.Dx(), bounds.Dy()
-	if srcW <= 0 || srcH <= 0 {
-		return data, false
-	}
-	if imageDimensionsOverBudget(srcW, srcH) {
+	if imageDimensionsOverBudget(bounds.Dx(), bounds.Dy()) {
 		return nil, true
 	}
-	if srcW <= maxDim && srcH <= maxDim {
-		return data, false
+	// GIF decoding returns just the first frame, possibly offset within the logical screen.
+	srcW, srcH := cfg.Width, cfg.Height
+	if screen := image.Rect(0, 0, srcW, srcH); bounds != screen {
+		canvas := image.NewNRGBA(screen)
+		draw.Draw(canvas, bounds, src, bounds.Min, draw.Src)
+		src, bounds = canvas, screen
 	}
 	var dstW, dstH int
 	if srcW >= srcH {
@@ -168,6 +169,10 @@ func downscaleImage(ctx context.Context, data []byte, format string, maxDim int,
 	}
 	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
 	xdraw.BiLinear.Scale(dst, dst.Bounds(), src, bounds, xdraw.Over, nil)
+	// Re-encoding strips EXIF. Apply it only to the bounded preview.
+	if decodedFormat == "jpeg" {
+		dst = orientNRGBA(dst, jpegExifOrientation(data))
+	}
 
 	hasAlpha := forcePNG
 	if !hasAlpha {
@@ -201,6 +206,111 @@ func downscaleImage(ctx context.Context, data []byte, format string, maxDim int,
 	default:
 		return data, false
 	}
+}
+
+func jpegExifOrientation(data []byte) int {
+	if len(data) < 2 || data[0] != 0xff || data[1] != 0xd8 {
+		return 0
+	}
+	data = data[2:]
+	for len(data) >= 2 && data[0] == 0xff {
+		data = data[1:]
+		if data[0] == 0xff { // Marker fill byte.
+			continue
+		}
+		marker := data[0]
+		data = data[1:]
+		if marker == 0xda || marker == 0x00 { // Stop before entropy-coded data.
+			return 0
+		}
+		if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd9) {
+			continue
+		}
+		if len(data) < 2 {
+			return 0
+		}
+		size := int(binary.BigEndian.Uint16(data))
+		if size < 2 || size > len(data) {
+			return 0
+		}
+		segment := data[2:size]
+		if marker == 0xe1 && bytes.HasPrefix(segment, []byte("Exif\x00\x00")) {
+			if orientation := tiffOrientation(segment[6:]); orientation != 0 {
+				return orientation
+			}
+		}
+		data = data[size:]
+	}
+	return 0
+}
+
+func tiffOrientation(data []byte) int {
+	if len(data) < 8 {
+		return 0
+	}
+	var order binary.ByteOrder
+	switch string(data[:2]) {
+	case "II":
+		order = binary.LittleEndian
+	case "MM":
+		order = binary.BigEndian
+	default:
+		return 0
+	}
+	ifd := int(order.Uint32(data[4:]))
+	if order.Uint16(data[2:]) != 42 || ifd < 8 || ifd > len(data)-2 {
+		return 0
+	}
+	count := int(order.Uint16(data[ifd:]))
+	entries := data[ifd+2:]
+	if count > len(entries)/12 {
+		return 0
+	}
+	for range count {
+		if order.Uint16(entries) == 0x0112 && order.Uint16(entries[2:]) == 3 && order.Uint32(entries[4:]) >= 1 {
+			if o := int(order.Uint16(entries[8:])); o >= 1 && o <= 8 {
+				return o
+			}
+		}
+		entries = entries[12:]
+	}
+	return 0
+}
+
+func orientNRGBA(img *image.NRGBA, orientation int) *image.NRGBA {
+	if orientation < 2 || orientation > 8 {
+		return img
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dw, dh := w, h
+	if orientation >= 5 {
+		dw, dh = h, w
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, dw, dh))
+	for y := range dh {
+		for x := range dw {
+			var sx, sy int
+			switch orientation {
+			case 2:
+				sx, sy = w-1-x, y
+			case 3:
+				sx, sy = w-1-x, h-1-y
+			case 4:
+				sx, sy = x, h-1-y
+			case 5:
+				sx, sy = y, x
+			case 6:
+				sx, sy = y, h-1-x
+			case 7:
+				sx, sy = w-1-y, h-1-x
+			case 8:
+				sx, sy = w-1-y, x
+			}
+			dst.SetNRGBA(x, y, img.NRGBAAt(b.Min.X+sx, b.Min.Y+sy))
+		}
+	}
+	return dst
 }
 
 func svgDimensions(data []byte) (int, int) {
