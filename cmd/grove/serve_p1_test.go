@@ -4,26 +4,30 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
 )
 
 func runGitEnv(t *testing.T, dir string, extraEnv []string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), extraEnv...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	for _, kv := range extraEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			t.Setenv(k, v)
+		}
 	}
-	return string(out)
+	r := gitexec.NewRunner(2)
+	defer r.Close()
+	out, err := r.Run(t.Context(), dir, args...)
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return out
 }
 
 func TestP1_HistoryGetCommitDetailAndAmendNoEdit(t *testing.T) {
