@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"grove/internal/core/branch"
 	"grove/internal/core/diff"
 	"grove/internal/core/gitflow"
+	"grove/internal/core/highlight"
 	"grove/internal/core/history"
 	"grove/internal/core/lfs"
 	"grove/internal/core/model"
@@ -47,22 +49,99 @@ func callOpResult[T any](ctx context.Context, conn *rpc.Conn, method string, par
 	return env.Value, rpc.DecodeError(env.Err)
 }
 
-func callDiff(ctx context.Context, conn *rpc.Conn, method string, params any, publish func(model.FileDiff)) (model.FileDiff, error) {
-	var out model.FileDiff
-	var onStream rpc.StreamHandler
-	if publish != nil {
+func callDiff(
+	ctx context.Context,
+	conn *rpc.Conn,
+	method string,
+	params any,
+	opts diff.DiffOptions,
+	slimWire bool,
+	getHighlighter func() *highlight.Highlighter,
+) (model.FileDiff, error) {
+	var (
+		out           model.FileDiff
+		previewOldImg []byte
+		previewNewImg []byte
+		previewTable  *model.TableDiff
+		onStream      rpc.StreamHandler
+	)
+	if opts.PublishPreview != nil {
 		onStream = func(kind string, payload json.RawMessage) {
 			if kind != server.StreamDiffPreview {
 				return
 			}
 			var preview model.FileDiff
-			if err := json.Unmarshal(payload, &preview); err == nil {
-				publish(preview)
+			if err := json.Unmarshal(payload, &preview); err != nil {
+				return
 			}
+			if slimWire {
+				if preview.Image != nil {
+					if preview.Image.Old != nil && len(preview.Image.Old.Data) > 0 {
+						previewOldImg = preview.Image.Old.Data
+					}
+					if preview.Image.New != nil && len(preview.Image.New.Data) > 0 {
+						previewNewImg = preview.Image.New.Data
+					}
+				}
+				if preview.Table != nil {
+					previewTable = preview.Table
+				}
+			}
+			opts.PublishPreview(preview)
 		}
 	}
 	err := conn.CallStream(ctx, method, params, &out, onStream)
-	return out, err
+	if err != nil || !slimWire {
+		return out, err
+	}
+	if out.Image != nil {
+		if out.Image.Old != nil && len(out.Image.Old.Data) == 0 && len(previewOldImg) > 0 {
+			out.Image.Old.Data = previewOldImg
+		}
+		if out.Image.New != nil && len(out.Image.New.Data) == 0 && len(previewNewImg) > 0 {
+			out.Image.New.Data = previewNewImg
+		}
+	}
+	if out.Table == nil && previewTable != nil {
+		out.Table = previewTable
+	}
+	if opts.Highlight && !opts.OmitFullDocument &&
+		len(out.OldTokens) == 0 && len(out.NewTokens) == 0 &&
+		(len(out.OldLines) > 0 || len(out.NewLines) > 0) &&
+		getHighlighter != nil {
+		hl := getHighlighter()
+		oldPath := out.OldPath
+		if oldPath == "" {
+			oldPath = out.Path
+		}
+		if len(out.OldLines) > 0 && len(out.NewLines) > 0 {
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				out.OldTokens = hl.HighlightDocumentContext(ctx, oldPath, []byte(strings.Join(out.OldLines, "\n")))
+			}()
+			out.NewTokens = hl.HighlightDocumentContext(ctx, out.Path, []byte(strings.Join(out.NewLines, "\n")))
+			wg.Wait()
+		} else if len(out.OldLines) > 0 {
+			out.OldTokens = hl.HighlightDocumentContext(ctx, oldPath, []byte(strings.Join(out.OldLines, "\n")))
+		} else {
+			out.NewTokens = hl.HighlightDocumentContext(ctx, out.Path, []byte(strings.Join(out.NewLines, "\n")))
+		}
+	}
+	return out, nil
+}
+
+func stripHunkTokens(h model.DiffHunk) model.DiffHunk {
+	if len(h.Lines) == 0 {
+		return h
+	}
+	lines := slices.Clone(h.Lines)
+	for i := range lines {
+		lines[i].Tokens = nil
+	}
+	h.Lines = lines
+	return h
 }
 
 // WorkspaceProxy implements app.WorkspaceService over RPC.
@@ -210,7 +289,9 @@ func (p *WorktreeProxy) SafeRemove(ctx context.Context, repoPath, worktreePath s
 
 // DiffProxy implements app.DiffService over RPC.
 type DiffProxy struct {
-	conn *rpc.Conn
+	conn           *rpc.Conn
+	slimWire       bool
+	getHighlighter func() *highlight.Highlighter
 }
 
 func (p *DiffProxy) ReviewChanges(ctx context.Context, repoPath string, opts diff.ReviewOptions) (diff.Review, error) {
@@ -233,7 +314,7 @@ func (p *DiffProxy) GetFileDiff(ctx context.Context, repoPath, filePath string, 
 		RepoPath: repoPath,
 		FilePath: filePath,
 		Opts:     server.FromDiffOptions(opts),
-	}, opts.PublishPreview)
+	}, opts, p.slimWire, p.getHighlighter)
 }
 
 func (p *DiffProxy) GetCommitFiles(ctx context.Context, repoPath, commitHash string) ([]model.FileChange, error) {
@@ -248,7 +329,7 @@ func (p *DiffProxy) GetCommitFileDiff(ctx context.Context, repoPath, commitHash,
 		CommitHash: commitHash,
 		FilePath:   filePath,
 		Opts:       server.FromDiffOptions(opts),
-	}, opts.PublishPreview)
+	}, opts, p.slimWire, p.getHighlighter)
 }
 
 func (p *DiffProxy) GetRangeDiff(ctx context.Context, repoPath, fromRef, toRef string) ([]model.FileChange, error) {
@@ -264,7 +345,7 @@ func (p *DiffProxy) GetRangeFileDiff(ctx context.Context, repoPath, fromRef, toR
 		ToRef:    toRef,
 		FilePath: filePath,
 		Opts:     server.FromDiffOptions(opts),
-	}, opts.PublishPreview)
+	}, opts, p.slimWire, p.getHighlighter)
 }
 
 func (p *DiffProxy) StageFiles(ctx context.Context, repoPath string, paths []string) error {
@@ -279,7 +360,7 @@ func (p *DiffProxy) StageHunk(ctx context.Context, repoPath, filePath string, hu
 	return p.conn.Call(ctx, server.MethodDiffStageHunk, server.StageHunkReq{
 		RepoPath: repoPath,
 		FilePath: filePath,
-		Hunk:     hunk,
+		Hunk:     stripHunkTokens(hunk),
 		Unstage:  unstage,
 	}, nil)
 }
@@ -292,7 +373,7 @@ func (p *DiffProxy) DiscardHunk(ctx context.Context, repoPath, filePath string, 
 	return p.conn.Call(ctx, server.MethodDiffDiscardHunk, server.DiscardHunkReq{
 		RepoPath: repoPath,
 		FilePath: filePath,
-		Hunk:     hunk,
+		Hunk:     stripHunkTokens(hunk),
 	}, nil)
 }
 
@@ -314,12 +395,21 @@ func (p *DiffProxy) BuildMRURL(ctx context.Context, repoPath, baseBranch string)
 
 // HistoryProxy implements app.HistoryService over RPC.
 type HistoryProxy struct {
-	conn *rpc.Conn
+	conn           *rpc.Conn
+	slimWire       bool
+	getHighlighter func() *highlight.Highlighter
 }
 
 func (p *HistoryProxy) ListCommits(ctx context.Context, repoPath string, query history.CommitQuery) ([]model.CommitItem, error) {
 	var out []model.CommitItem
 	err := p.conn.Call(ctx, server.MethodHistoryListCommits, server.ListCommitsReq{RepoPath: repoPath, Query: query}, &out)
+	if err == nil && p.slimWire && len(out) > 0 {
+		if query.Filtered() {
+			history.BuildGraphFiltered(out, "")
+		} else {
+			history.BuildGraph(out, "")
+		}
+	}
 	return out, err
 }
 
@@ -341,7 +431,7 @@ func (p *HistoryProxy) GetCommitFileDiff(ctx context.Context, repoPath, commitHa
 		CommitHash: commitHash,
 		FilePath:   filePath,
 		Opts:       server.FromDiffOptions(opts),
-	}, opts.PublishPreview)
+	}, opts, p.slimWire, p.getHighlighter)
 }
 
 // BranchProxy implements app.BranchService over RPC.
@@ -517,7 +607,9 @@ func (p *BranchProxy) Reset(ctx context.Context, repoPath, commitHash string, mo
 
 // StashProxy implements app.StashService over RPC.
 type StashProxy struct {
-	conn *rpc.Conn
+	conn           *rpc.Conn
+	slimWire       bool
+	getHighlighter func() *highlight.Highlighter
 }
 
 func (p *StashProxy) List(ctx context.Context, repoPath string) ([]model.StashItem, error) {
@@ -556,7 +648,7 @@ func (p *StashProxy) GetFileDiff(ctx context.Context, repoPath, stashRef, filePa
 		StashRef: stashRef,
 		FilePath: filePath,
 		Opts:     server.FromDiffOptions(opts),
-	}, opts.PublishPreview)
+	}, opts, p.slimWire, p.getHighlighter)
 }
 
 // GitFlowProxy implements app.GitFlowService over RPC.
@@ -644,8 +736,33 @@ func (p *LFSProxy) Prune(ctx context.Context, repoPath string, dryRun bool) (str
 }
 
 func (p *LFSProxy) CheckDiffPresence(ctx context.Context, target string, d model.FileDiff) lfs.Presence {
+	if _, _, ok := lfs.ParseDiffPointers(d); !ok {
+		return lfs.PresenceUnknown
+	}
+	stripped := model.FileDiff{
+		Path:  d.Path,
+		Hunks: make([]model.DiffHunk, len(d.Hunks)),
+	}
+	for i, h := range d.Hunks {
+		lines := make([]model.DiffLine, len(h.Lines))
+		for j, ln := range h.Lines {
+			lines[j] = model.DiffLine{
+				Kind:    ln.Kind,
+				Text:    ln.Text,
+				OldLine: ln.OldLine,
+				NewLine: ln.NewLine,
+			}
+		}
+		stripped.Hunks[i] = model.DiffHunk{
+			OldStart: h.OldStart,
+			OldCount: h.OldCount,
+			NewStart: h.NewStart,
+			NewCount: h.NewCount,
+			Lines:    lines,
+		}
+	}
 	var resp server.LFSCheckDiffPresenceResp
-	if err := p.conn.Call(ctx, server.MethodLFSCheckDiffPresence, server.LFSCheckDiffPresenceReq{Target: target, Diff: d}, &resp); err != nil {
+	if err := p.conn.Call(ctx, server.MethodLFSCheckDiffPresence, server.LFSCheckDiffPresenceReq{Target: target, Diff: stripped}, &resp); err != nil {
 		return lfs.PresenceUnknown
 	}
 	return resp.Presence

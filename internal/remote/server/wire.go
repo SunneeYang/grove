@@ -239,6 +239,7 @@ type WireDiffOptions struct {
 	Format           string   `json:"format,omitempty"`
 	Keys             []string `json:"keys,omitempty"`
 	AlignByRow       bool     `json:"align_by_row,omitempty"`
+	ChangedOnly      bool     `json:"changed_only,omitempty"`
 	StreamPreview    bool     `json:"stream_preview,omitempty"`
 	Staged           bool     `json:"staged,omitempty"`
 	Force            bool     `json:"force,omitempty"`
@@ -246,6 +247,8 @@ type WireDiffOptions struct {
 	Highlight        bool     `json:"highlight,omitempty"`
 	IgnoreWhitespace bool     `json:"ignore_whitespace,omitempty"`
 	SkipPixelDiff    bool     `json:"skip_pixel_diff,omitempty"`
+	OmitFullDocument bool     `json:"omit_full_document,omitempty"`
+	MaxImageDim      int      `json:"max_image_dim,omitempty"`
 	KnownStatus      string   `json:"known_status,omitempty"`
 	KnownOldPath     string   `json:"known_old_path,omitempty"`
 }
@@ -255,6 +258,7 @@ func FromDiffOptions(opts diff.DiffOptions) WireDiffOptions {
 		Format:           opts.Format,
 		Keys:             opts.Keys,
 		AlignByRow:       opts.AlignByRow,
+		ChangedOnly:      opts.ChangedOnly,
 		StreamPreview:    opts.PublishPreview != nil,
 		Staged:           opts.Staged,
 		Force:            opts.Force,
@@ -262,6 +266,8 @@ func FromDiffOptions(opts diff.DiffOptions) WireDiffOptions {
 		Highlight:        opts.Highlight,
 		IgnoreWhitespace: opts.IgnoreWhitespace,
 		SkipPixelDiff:    opts.SkipPixelDiff,
+		OmitFullDocument: opts.OmitFullDocument,
+		MaxImageDim:      opts.MaxImageDim,
 		KnownStatus:      opts.KnownStatus,
 		KnownOldPath:     opts.KnownOldPath,
 	}
@@ -270,9 +276,10 @@ func FromDiffOptions(opts diff.DiffOptions) WireDiffOptions {
 func (w WireDiffOptions) ToDiffOptions(publish func(model.FileDiff)) diff.DiffOptions {
 	return diff.DiffOptions{
 		TableDiffOptions: diff.TableDiffOptions{
-			Format:     w.Format,
-			Keys:       w.Keys,
-			AlignByRow: w.AlignByRow,
+			Format:      w.Format,
+			Keys:        w.Keys,
+			AlignByRow:  w.AlignByRow,
+			ChangedOnly: w.ChangedOnly,
 		},
 		PublishPreview:   publish,
 		Staged:           w.Staged,
@@ -281,6 +288,8 @@ func (w WireDiffOptions) ToDiffOptions(publish func(model.FileDiff)) diff.DiffOp
 		Highlight:        w.Highlight,
 		IgnoreWhitespace: w.IgnoreWhitespace,
 		SkipPixelDiff:    w.SkipPixelDiff,
+		OmitFullDocument: w.OmitFullDocument,
+		MaxImageDim:      w.MaxImageDim,
 		KnownStatus:      w.KnownStatus,
 		KnownOldPath:     w.KnownOldPath,
 	}

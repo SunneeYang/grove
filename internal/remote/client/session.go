@@ -17,6 +17,7 @@ import (
 	"grove/internal/config"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
+	"grove/internal/core/highlight"
 	"grove/internal/core/model"
 	"grove/internal/remote/rpc"
 	"grove/internal/remote/server"
@@ -26,6 +27,7 @@ const (
 	DefaultHelloTimeout      = 10 * time.Second
 	DefaultHeartbeatInterval = 15 * time.Second
 	DefaultHeartbeatTimeout  = 5 * time.Second
+	maxHeartbeatGraceSkips   = 3
 )
 
 // ErrRemoteUnsupported is returned locally when a local-only operation (such as launching
@@ -192,6 +194,7 @@ func NewServices(conn *rpc.Conn, opts ClientOptions) (*Session, *app.Services, e
 		ProtocolVersion: rpc.ProtocolVersion,
 		ClientVersion:   clientVer,
 		ClientName:      clientName,
+		Capabilities:    []string{rpc.CapabilityDeflate, rpc.CapabilitySlimWire},
 		Roots:           opts.Roots,
 	}, &hello)
 	helloCancel()
@@ -205,6 +208,18 @@ func NewServices(conn *rpc.Conn, opts ClientOptions) (*Session, *app.Services, e
 		close(sess.done)
 		return nil, nil, fmt.Errorf("%w: server protocol %d != client protocol %d",
 			rpc.ErrProtocolMismatch, hello.ProtocolVersion, rpc.ProtocolVersion)
+	}
+	if slices.Contains(hello.Capabilities, rpc.CapabilityDeflate) {
+		conn.SetDeflate(true)
+	}
+	slimWire := slices.Contains(hello.Capabilities, rpc.CapabilitySlimWire)
+	var (
+		hlOnce sync.Once
+		hl     *highlight.Highlighter
+	)
+	getHighlighter := func() *highlight.Highlighter {
+		hlOnce.Do(func() { hl = highlight.NewDefault() })
+		return hl
 	}
 
 	hostName := opts.HostName
@@ -231,10 +246,10 @@ func NewServices(conn *rpc.Conn, opts ClientOptions) (*Session, *app.Services, e
 		Workspace: wsProxy,
 		External:  wsProxy,
 		Worktree:  &WorktreeProxy{conn: conn},
-		Diff:      &DiffProxy{conn: conn},
-		History:   &HistoryProxy{conn: conn},
+		Diff:      &DiffProxy{conn: conn, slimWire: slimWire, getHighlighter: getHighlighter},
+		History:   &HistoryProxy{conn: conn, slimWire: slimWire, getHighlighter: getHighlighter},
 		Health:    &HealthProxy{conn: conn},
-		Stash:     &StashProxy{conn: conn},
+		Stash:     &StashProxy{conn: conn, slimWire: slimWire, getHighlighter: getHighlighter},
 		Branch:    &BranchProxy{conn: conn, batchOps: slices.Contains(hello.Capabilities, rpc.CapabilityBatchOps)},
 		GitFlow:   &GitFlowProxy{conn: conn},
 		LFS:       &LFSProxy{conn: conn},
@@ -256,6 +271,7 @@ func (s *Session) heartbeatLoop(interval, timeout time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	graceSkips := 0
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -268,6 +284,7 @@ func (s *Session) heartbeatLoop(interval, timeout time.Duration) {
 			s.recordAndNotifyDisconnect(err)
 			return
 		case <-ticker.C:
+			pingStart := time.Now()
 			pingCtx, cancel := context.WithTimeout(s.ctx, timeout)
 			err := s.conn.Call(pingCtx, rpc.MethodSessionPing, nil, nil)
 			cancel()
@@ -275,10 +292,16 @@ func (s *Session) heartbeatLoop(interval, timeout time.Duration) {
 				if s.ctx.Err() != nil {
 					return
 				}
+				// Allow bounded grace skips while inbound bytes are actively arriving over a slow link.
+				if errors.Is(err, context.DeadlineExceeded) && s.conn.LastReadAt().After(pingStart) && graceSkips < maxHeartbeatGraceSkips {
+					graceSkips++
+					continue
+				}
 				_ = s.conn.Close()
 				s.recordAndNotifyDisconnect(err)
 				return
 			}
+			graceSkips = 0
 		}
 	}
 }
