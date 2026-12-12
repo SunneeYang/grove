@@ -324,9 +324,16 @@ function shouldInjectHostId(method: string): boolean {
   );
 }
 
+interface PendingWebviewRpc {
+  hostId: string;
+  localId: string;
+  managed: ManagedWebview;
+  controller: AbortController;
+}
+
 interface ManagedWebview {
   webview: vscode.Webview;
-  controllers: Map<string, AbortController>;
+  pendingByLocalId: Map<string, PendingWebviewRpc>;
   dispose(): void;
 }
 
@@ -351,26 +358,31 @@ export class WorkbenchManager {
   private remotePanel: vscode.WebviewPanel | null = null;
   private readonly lensPanels = new Map<string, vscode.WebviewPanel>();
   private readonly activeWebviews = new Set<ManagedWebview>();
+  private readonly pendingRpcs = new Map<string, PendingWebviewRpc>();
+  private rpcSeq = 0;
   private currentContext: ActiveRepoContext = { repoPath: '', worktreePath: '', repoName: '' };
 
   private readonly handleDiffPreview = (evt: DiffPreviewNotification): void => {
-    for (const managed of this.activeWebviews) {
-      const rewritten = rewriteMediaPathsInResult('diff.getFile', { diff: evt.diff }, (p) =>
-        managed.webview.asWebviewUri(vscode.Uri.file(p)).toString(),
-      );
-      const diff =
-        isRecord(rewritten) && isRecord(rewritten.diff)
-          ? (rewritten.diff as unknown as FileDiff)
-          : evt.diff;
-      this.postToWebview(managed.webview, {
-        type: 'diffPreview',
-        requestId: evt.requestId,
-        ...(evt.hostId && evt.hostId !== 'local' ? { hostId: evt.hostId } : {}),
-        repoPath: evt.repoPath,
-        path: evt.path,
-        diff,
-      });
+    const entry = evt.requestId ? this.pendingRpcs.get(evt.requestId) : undefined;
+    if (!entry || !this.activeWebviews.has(entry.managed)) {
+      return;
     }
+    const { webview } = entry.managed;
+    const rewritten = rewriteMediaPathsInResult('diff.getFile', { diff: evt.diff }, (p) =>
+      webview.asWebviewUri(vscode.Uri.file(p)).toString(),
+    );
+    const diff =
+      isRecord(rewritten) && isRecord(rewritten.diff)
+        ? (rewritten.diff as unknown as FileDiff)
+        : evt.diff;
+    this.postToWebview(webview, {
+      type: 'diffPreview',
+      requestId: entry.localId,
+      ...(evt.hostId && evt.hostId !== 'local' ? { hostId: evt.hostId } : {}),
+      repoPath: evt.repoPath,
+      path: evt.path,
+      diff,
+    });
   };
 
   private readonly handleHostsChanged = (hosts: HostSnapshot[]): void => {
@@ -741,24 +753,26 @@ export class WorkbenchManager {
       viewKind,
     });
 
-    const controllers = new Map<string, AbortController>();
-    const messageSub = webview.onDidReceiveMessage((raw: WebviewToHostMessage) => {
-      void this.handleWebviewMessage(webview, controllers, raw, getInitMessage, getPanelHostId);
-    });
-
+    const pendingByLocalId = new Map<string, PendingWebviewRpc>();
     const managed: ManagedWebview = {
       webview,
-      controllers,
+      pendingByLocalId,
       dispose: () => {
         messageSub.dispose();
-        for (const [id, ctrl] of controllers) {
-          ctrl.abort();
-          this.sidecar.cancelRequest(id);
+        for (const entry of pendingByLocalId.values()) {
+          if (this.pendingRpcs.get(entry.hostId) === entry) {
+            this.pendingRpcs.delete(entry.hostId);
+          }
+          entry.controller.abort();
+          this.sidecar.cancelRequest(entry.hostId);
         }
-        controllers.clear();
+        pendingByLocalId.clear();
         this.activeWebviews.delete(managed);
       },
     };
+    const messageSub = webview.onDidReceiveMessage((raw: WebviewToHostMessage) => {
+      void this.handleWebviewMessage(managed, raw, getInitMessage, getPanelHostId);
+    });
     this.activeWebviews.add(managed);
     return managed;
   }
@@ -825,12 +839,12 @@ export class WorkbenchManager {
   }
 
   private async handleWebviewMessage(
-    webview: vscode.Webview,
-    controllers: Map<string, AbortController>,
+    managed: ManagedWebview,
     msg: WebviewToHostMessage,
     getInitMessage: () => Extract<HostToWebviewMessage, { type: 'init' }>,
     getPanelHostId?: () => string | undefined,
   ): Promise<void> {
+    const { webview, pendingByLocalId } = managed;
     const resolveHostId = (explicit?: string): string | undefined => {
       if (explicit && explicit !== 'local') {
         return explicit;
@@ -849,8 +863,11 @@ export class WorkbenchManager {
       }
 
       case 'rpc': {
+        const hostId = `wv_${++this.rpcSeq}`;
         const controller = new AbortController();
-        controllers.set(msg.id, controller);
+        const entry: PendingWebviewRpc = { hostId, localId: msg.id, managed, controller };
+        this.pendingRpcs.set(hostId, entry);
+        pendingByLocalId.set(msg.id, entry);
         const activeHostId = resolveHostId(
           typeof msg.params?.hostId === 'string' ? msg.params.hostId : undefined,
         );
@@ -860,9 +877,12 @@ export class WorkbenchManager {
             : msg.params;
         try {
           const rawResult = await this.sidecar.request(msg.method, rpcParams, {
-            id: msg.id,
+            id: hostId,
             signal: controller.signal,
           });
+          if (!this.activeWebviews.has(managed)) {
+            return;
+          }
           // Ensure sidecar's tempMediaDir is whitelisted in localResourceRoots after initialize.
           if (this.sidecar.tempMediaDir) {
             const extraDirs = isRemoteHostId(this.currentContext.hostId)
@@ -875,7 +895,7 @@ export class WorkbenchManager {
           );
           this.postToWebview(webview, {
             type: 'rpcResult',
-            id: msg.id,
+            id: entry.localId,
             result: rewritten,
           });
           if (isMutatingRpc(msg.method, rpcParams) && this.hooks.onRepoMutated) {
@@ -894,27 +914,39 @@ export class WorkbenchManager {
             void Promise.resolve(res).catch(() => {});
           }
         } catch (err) {
+          if (!this.activeWebviews.has(managed)) {
+            return;
+          }
           const code = err instanceof JsonRpcClientError ? err.code : -32000;
           const message = err instanceof Error ? err.message : String(err);
           this.postToWebview(webview, {
             type: 'rpcResult',
-            id: msg.id,
+            id: entry.localId,
             error: { code, message },
           });
         } finally {
-          controllers.delete(msg.id);
+          if (this.pendingRpcs.get(hostId) === entry) {
+            this.pendingRpcs.delete(hostId);
+          }
+          if (pendingByLocalId.get(msg.id) === entry) {
+            pendingByLocalId.delete(msg.id);
+          }
         }
         break;
       }
 
       case 'cancelRpc': {
-        const controller = controllers.get(msg.id);
-        if (controller) {
-          controllers.delete(msg.id);
-          controller.abort();
-        } else {
-          this.sidecar.cancelRequest(msg.id);
+        const entry = pendingByLocalId.get(msg.id);
+        if (!entry) {
+          break;
         }
+        if (pendingByLocalId.get(msg.id) === entry) {
+          pendingByLocalId.delete(msg.id);
+        }
+        if (this.pendingRpcs.get(entry.hostId) === entry) {
+          this.pendingRpcs.delete(entry.hostId);
+        }
+        entry.controller.abort();
         break;
       }
 

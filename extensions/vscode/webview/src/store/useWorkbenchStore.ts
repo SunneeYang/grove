@@ -32,6 +32,7 @@ export interface WorkbenchState {
   mode: WorkbenchMode;
 
   snapshot: RepoSnapshot | null;
+  snapshotContextKey: string | null;
   snapshotRevision: number;
   snapshotLoading: boolean;
   snapshotError: string | null;
@@ -69,6 +70,7 @@ const initialState: WorkbenchState = {
   mode: 'changes',
 
   snapshot: null,
+  snapshotContextKey: null,
   snapshotRevision: 0,
   snapshotLoading: false,
   snapshotError: null,

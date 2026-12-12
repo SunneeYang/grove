@@ -330,8 +330,16 @@ describe('WorkbenchManager perf & sync behaviors', () => {
     manager.dispose();
   });
 
-  it('forwards diffPreview with rewritten image URIs and routes notifyRepoChanged only to other panels', () => {
-    const sidecar = new FakeSidecar();
+  it('routes diffPreview only to the owning panel with restored localId and rewritten image URIs, and routes notifyRepoChanged only to other panels', async () => {
+    const pendingResolvers: Array<{ id: string; resolve: (v: unknown) => void }> = [];
+    const sidecar = new FakeSidecar((method, _params, options) => {
+      if (method === 'diff.getFile') {
+        return new Promise((resolve) => {
+          pendingResolvers.push({ id: String(options?.id ?? ''), resolve });
+        });
+      }
+      return Promise.resolve({});
+    });
     const manager = new WorkbenchManager(
       Uri.file('/ext') as unknown as import('vscode').Uri,
       sidecar as unknown as GroveSidecar,
@@ -351,6 +359,19 @@ describe('WorkbenchManager perf & sync behaviors', () => {
     });
 
     const [wbPanel, lensPanel] = createdWebviewPanels;
+
+    lensPanel.webview.emitMessage({
+      type: 'rpc',
+      id: 'diff-1',
+      method: 'diff.getFile',
+      params: { repoPath: repoA.repoPath, path: 'assets/logo.png' },
+    });
+
+    await vi.waitFor(() => {
+      expect(pendingResolvers).toHaveLength(1);
+    });
+    const hostReqId = pendingResolvers[0].id;
+    expect(hostReqId).not.toBe('diff-1');
 
     const previewDiff: FileDiff = {
       Kind: 'image',
@@ -375,35 +396,219 @@ describe('WorkbenchManager perf & sync behaviors', () => {
     };
 
     sidecar.emit('diffPreview', {
-      requestId: 'diff-1',
+      requestId: hostReqId,
       repoPath: repoA.repoPath,
       path: 'assets/logo.png',
       diff: previewDiff,
     });
 
-    for (const panel of [wbPanel, lensPanel]) {
-      expect(panel.webview.postedMessages).toHaveLength(1);
-      expect(panel.webview.postedMessages[0]).toMatchObject({
-        type: 'diffPreview',
-        requestId: 'diff-1',
-        repoPath: repoA.repoPath,
-        path: 'assets/logo.png',
-        diff: {
-          Image: {
-            OldUri: 'https://vscode-cdn.test/tmp/grove-media/old.png',
-            NewUri: 'https://vscode-cdn.test/work/repo-a/assets/logo.png',
-          },
+    // Only owning lensPanel receives the preview, with requestId restored to local 'diff-1'.
+    expect(wbPanel.webview.postedMessages).toHaveLength(0);
+    expect(lensPanel.webview.postedMessages).toHaveLength(1);
+    expect(lensPanel.webview.postedMessages[0]).toMatchObject({
+      type: 'diffPreview',
+      requestId: 'diff-1',
+      repoPath: repoA.repoPath,
+      path: 'assets/logo.png',
+      diff: {
+        Image: {
+          OldUri: 'https://vscode-cdn.test/tmp/grove-media/old.png',
+          NewUri: 'https://vscode-cdn.test/work/repo-a/assets/logo.png',
         },
-      });
-    }
+      },
+    });
 
-    // notifyRepoChanged notifies lensPanel without double-refreshing wbPanel
+    // Finish the request so pending maps clean up cleanly.
+    pendingResolvers[0].resolve({ diff: previewDiff });
+    await vi.waitFor(() => {
+      expect(lensPanel.webview.postedMessages).toHaveLength(2);
+    });
+
+    // notifyRepoChanged notifies lensPanel without double-refreshing wbPanel.
     manager.notifyRepoChanged(repoA.repoPath);
-    expect(wbPanel.webview.postedMessages).toHaveLength(1);
-    expect(lensPanel.webview.postedMessages).toHaveLength(2);
-    expect(lensPanel.webview.postedMessages[1]).toEqual({
+    expect(wbPanel.webview.postedMessages).toHaveLength(0);
+    expect(lensPanel.webview.postedMessages).toHaveLength(3);
+    expect(lensPanel.webview.postedMessages[2]).toEqual({
       type: 'repoChanged',
       path: repoA.repoPath,
+    });
+
+    manager.dispose();
+  });
+
+  it('isolates concurrent identical webview RPC IDs across panels for previews, results, cancelRpc, and panel dispose', async () => {
+    type Deferred = {
+      id: string;
+      signal?: AbortSignal;
+      resolve: (v: unknown) => void;
+      reject: (e: Error) => void;
+    };
+    const deferredByHostId = new Map<string, Deferred>();
+    const sidecar = new FakeSidecar((method, _params, options) => {
+      if (method === 'diff.getFile') {
+        const hostId = String(options?.id ?? '');
+        return new Promise((resolve, reject) => {
+          const entry: Deferred = { id: hostId, signal: options?.signal, resolve, reject };
+          deferredByHostId.set(hostId, entry);
+          options?.signal?.addEventListener(
+            'abort',
+            () => {
+              sidecar.cancelRequest(hostId);
+              reject(new Error(`cancelled ${hostId}`));
+            },
+            { once: true },
+          );
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const manager = new WorkbenchManager(
+      Uri.file('/ext') as unknown as import('vscode').Uri,
+      sidecar as unknown as GroveSidecar,
+      {
+        onOpenQuickPick: async () => {},
+        onOpenMergeEditor: async () => {},
+        getActiveContext: () => repoA,
+      },
+    );
+
+    manager.openWorkbench(repoA);
+    manager.openLensPanel({
+      repoPath: repoA.repoPath,
+      repoName: repoA.repoName,
+      filePath: 'src/b.ts',
+      kind: 'semantic',
+    });
+
+    const [panelA, panelB] = createdWebviewPanels;
+
+    // Both panels concurrently emit the exact same local RPC id 'rpc_1'.
+    panelA.webview.emitMessage({
+      type: 'rpc',
+      id: 'rpc_1',
+      method: 'diff.getFile',
+      params: { repoPath: repoA.repoPath, path: 'src/a.ts' },
+    });
+    panelB.webview.emitMessage({
+      type: 'rpc',
+      id: 'rpc_1',
+      method: 'diff.getFile',
+      params: { repoPath: repoA.repoPath, path: 'src/b.ts' },
+    });
+
+    await vi.waitFor(() => {
+      expect(deferredByHostId.size).toBe(2);
+    });
+    const [hostIdA, hostIdB] = [...deferredByHostId.keys()];
+    expect(hostIdA).not.toBe(hostIdB);
+    expect(hostIdA).not.toBe('rpc_1');
+    expect(hostIdB).not.toBe('rpc_1');
+
+    // Emit previews out of order (panel B first, then panel A).
+    sidecar.emit('diffPreview', {
+      requestId: hostIdB,
+      repoPath: repoA.repoPath,
+      path: 'src/b.ts',
+      diff: { Kind: 'text', Path: 'src/b.ts' } as FileDiff,
+    });
+    sidecar.emit('diffPreview', {
+      requestId: hostIdA,
+      repoPath: repoA.repoPath,
+      path: 'src/a.ts',
+      diff: { Kind: 'text', Path: 'src/a.ts' } as FileDiff,
+    });
+
+    expect(panelA.webview.postedMessages).toEqual([
+      expect.objectContaining({ type: 'diffPreview', requestId: 'rpc_1', path: 'src/a.ts' }),
+    ]);
+    expect(panelB.webview.postedMessages).toEqual([
+      expect.objectContaining({ type: 'diffPreview', requestId: 'rpc_1', path: 'src/b.ts' }),
+    ]);
+
+    // Panel A cancels 'rpc_1' (and sends an extra duplicate cancelRpc for 'rpc_1' that must be ignored).
+    panelA.webview.emitMessage({ type: 'cancelRpc', id: 'rpc_1' });
+    panelA.webview.emitMessage({ type: 'cancelRpc', id: 'rpc_1' });
+
+    expect(deferredByHostId.get(hostIdA)?.signal?.aborted).toBe(true);
+    expect(deferredByHostId.get(hostIdB)?.signal?.aborted).toBe(false);
+    expect(sidecar.cancelled).toEqual([hostIdA]);
+
+    // Panel B still completes with its own rpcResult using restored local id 'rpc_1'.
+    deferredByHostId.get(hostIdB)?.resolve({ diff: { Kind: 'text', Path: 'src/b.ts' } });
+    await vi.waitFor(() => {
+      expect(
+        panelB.webview.postedMessages.some(
+          (m) => (m as { type?: string; id?: string }).type === 'rpcResult' && (m as { id?: string }).id === 'rpc_1',
+        ),
+      ).toBe(true);
+    });
+
+    // Now test panel A dispose while both panels have concurrent 'rpc_2' in flight.
+    deferredByHostId.clear();
+    sidecar.cancelled.length = 0;
+
+    panelA.webview.emitMessage({
+      type: 'rpc',
+      id: 'rpc_2',
+      method: 'diff.getFile',
+      params: { repoPath: repoA.repoPath, path: 'src/a2.ts' },
+    });
+    panelB.webview.emitMessage({
+      type: 'rpc',
+      id: 'rpc_2',
+      method: 'diff.getFile',
+      params: { repoPath: repoA.repoPath, path: 'src/b2.ts' },
+    });
+
+    await vi.waitFor(() => {
+      expect(deferredByHostId.size).toBe(2);
+    });
+    const [hostIdA2, hostIdB2] = [...deferredByHostId.keys()];
+
+    // Disposing panel A cancels only panel A's hostId, leaving panel B intact.
+    panelA.dispose();
+    expect(deferredByHostId.get(hostIdA2)?.signal?.aborted).toBe(true);
+    expect(deferredByHostId.get(hostIdB2)?.signal?.aborted).toBe(false);
+    expect(sidecar.cancelled).not.toContain('rpc_2');
+    expect(sidecar.cancelled).not.toContain(hostIdB2);
+    expect(sidecar.cancelled).toContain(hostIdA2);
+
+    // Panel B still receives its preview & result for 'rpc_2'.
+    sidecar.emit('diffPreview', {
+      requestId: hostIdB2,
+      repoPath: repoA.repoPath,
+      path: 'src/b2.ts',
+      diff: { Kind: 'text', Path: 'src/b2.ts' } as FileDiff,
+    });
+    deferredByHostId.get(hostIdB2)?.resolve({ diff: { Kind: 'text', Path: 'src/b2.ts' } });
+
+    await vi.waitFor(() => {
+      expect(
+        panelB.webview.postedMessages.some(
+          (m) => (m as { type?: string; id?: string }).type === 'rpcResult' && (m as { id?: string }).id === 'rpc_2',
+        ),
+      ).toBe(true);
+    });
+    expect(
+      panelB.webview.postedMessages.some(
+        (m) =>
+          (m as { type?: string; requestId?: string; path?: string }).type === 'diffPreview' &&
+          (m as { requestId?: string }).requestId === 'rpc_2' &&
+          (m as { path?: string }).path === 'src/b2.ts',
+      ),
+    ).toBe(true);
+
+    // Verify internal pending maps end completely empty.
+    const internals = manager as unknown as {
+      pendingRpcs: Map<string, unknown>;
+      activeWebviews: Set<{ pendingByLocalId: Map<string, unknown> }>;
+    };
+    await vi.waitFor(() => {
+      expect(internals.pendingRpcs.size).toBe(0);
+      for (const managed of internals.activeWebviews) {
+        expect(managed.pendingByLocalId.size).toBe(0);
+      }
     });
 
     manager.dispose();

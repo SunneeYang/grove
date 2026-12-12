@@ -8,6 +8,7 @@ import { GitFlowDialog } from './components/GitFlowDialog';
 import { HealthDialog } from './components/HealthDialog';
 import { RepoNavigator } from './components/RepoNavigator';
 import { TopToolbar } from './components/TopToolbar';
+import { WarnTriangleIcon } from './icons/GroveIcons';
 import { DiffLensRouter } from './lenses/DiffLensRouter';
 import {
   getWorkbenchState,
@@ -30,6 +31,10 @@ function normalizePath(p?: string): string {
   return p ? p.replace(/\\/g, '/').replace(/\/+$/, '') : '';
 }
 
+function makeContextKey(hostId?: string, repoPath?: string, worktreePath?: string): string {
+  return `${hostId || 'local'}\0${normalizePath(worktreePath || repoPath)}`;
+}
+
 export function App() {
   const init = useWorkbenchSlice('init');
   const repoPath = useWorkbenchSlice('repoPath');
@@ -37,6 +42,10 @@ export function App() {
   const hostId = useWorkbenchSlice('hostId');
   const mode = useWorkbenchSlice('mode');
   const railOpen = useWorkbenchSlice('railOpen');
+  const snapshot = useWorkbenchSlice('snapshot');
+  const snapshotContextKey = useWorkbenchSlice('snapshotContextKey');
+  const snapshotLoading = useWorkbenchSlice('snapshotLoading');
+  const snapshotError = useWorkbenchSlice('snapshotError');
   const selectedTarget = useWorkbenchSlice('selectedTarget');
   const diff = useWorkbenchSlice('diff');
   const diffLoading = useWorkbenchSlice('diffLoading');
@@ -68,9 +77,13 @@ export function App() {
   const applySnapshot = useCallback((snap: RepoSnapshot, initMsg?: InitMessage | null) => {
     const cur = getWorkbenchState();
     const activeInit = initMsg ?? cur.init;
+    const contextKey = initMsg
+      ? makeContextKey(initMsg.hostId, initMsg.repoPath, initMsg.worktreePath)
+      : makeContextKey(cur.hostId, cur.repoPath, cur.worktreePath);
     const changes = snap?.Changes ?? [];
     const patch: Partial<WorkbenchState> = {
       snapshot: snap,
+      snapshotContextKey: contextKey,
       snapshotRevision: cur.snapshotRevision + 1,
       snapshotLoading: false,
       snapshotError: null,
@@ -114,6 +127,10 @@ export function App() {
           }
         : null;
 
+      const needsInitialLoad =
+        msg.view === 'workbench' &&
+        !msg.initialSnapshot &&
+        Boolean(msg.worktreePath || msg.repoPath);
       prevDiffTargetKeyRef.current = '';
       patchWorkbenchState({
         init: msg,
@@ -125,6 +142,8 @@ export function App() {
         hostKind: msg.hostKind || 'local',
         mode: msg.initialMode ?? 'changes',
         snapshot: null,
+        snapshotContextKey: null,
+        snapshotLoading: needsInitialLoad,
         snapshotError: null,
         tags: [],
         selectedTarget: target,
@@ -214,6 +233,8 @@ export function App() {
               hostKind: msg.hostKind || 'local',
               mode: msg.preferredMode ?? cur.mode,
               snapshot: null,
+              snapshotContextKey: null,
+              snapshotLoading: Boolean(msg.worktreePath || msg.repoPath),
               snapshotError: null,
               tags: [],
               selectedTarget: null,
@@ -287,10 +308,14 @@ export function App() {
     snapshotAbortRef.current?.abort();
     const ctrl = new AbortController();
     snapshotAbortRef.current = ctrl;
+    const reqContextKey = makeContextKey(hostId, repoPath, worktreePath);
 
-    // SWR: only show loading state when switching to a brand-new repo without cached snapshot
+    // SWR: only retain previous snapshot when it belongs to the same host and repo/worktree.
+    const cur = getWorkbenchState();
+    const hasSameRepoSnapshot = Boolean(cur.snapshot) && cur.snapshotContextKey === reqContextKey;
     patchWorkbenchState({
-      snapshotLoading: !getWorkbenchState().snapshot,
+      ...(hasSameRepoSnapshot ? {} : { snapshot: null, snapshotContextKey: null }),
+      snapshotLoading: !hasSameRepoSnapshot,
       snapshotError: null,
     });
     rpc<RepoSnapshot>(
@@ -299,18 +324,30 @@ export function App() {
       ctrl.signal,
     )
       .then((snap) => {
+        if (ctrl.signal.aborted) return;
+        const latest = getWorkbenchState();
+        if (makeContextKey(latest.hostId, latest.repoPath, latest.worktreePath) !== reqContextKey) {
+          return;
+        }
         applySnapshot(snap);
       })
       .catch((err) => {
-        if (isAbortError(err)) return;
+        if (ctrl.signal.aborted || isAbortError(err)) return;
+        const latest = getWorkbenchState();
+        if (makeContextKey(latest.hostId, latest.repoPath, latest.worktreePath) !== reqContextKey) {
+          return;
+        }
+        const retainSnapshot =
+          Boolean(latest.snapshot) && latest.snapshotContextKey === reqContextKey;
         patchWorkbenchState({
+          ...(retainSnapshot ? {} : { snapshot: null, snapshotContextKey: null }),
           snapshotLoading: false,
           snapshotError: err instanceof Error ? err.message : String(err),
         });
       });
 
     return () => ctrl.abort();
-  }, [init?.view, hostId, effectivePath, refreshTick, applySnapshot]);
+  }, [init?.view, hostId, repoPath, worktreePath, effectivePath, refreshTick, applySnapshot]);
 
   // Load selected file diff (works for both Workbench and standalone Lens views)
   useEffect(() => {
@@ -469,16 +506,48 @@ export function App() {
     );
   }
 
+  const currentContextKey = makeContextKey(hostId, repoPath, worktreePath);
+  const hasCurrentSnapshot =
+    Boolean(snapshot) && (!snapshotContextKey || snapshotContextKey === currentContextKey);
+
   return (
     <div className="g-shell" data-view="workbench">
       <TopToolbar onRefresh={triggerRefresh} />
       <ConflictBanner onRefresh={triggerRefresh} />
+      {hasCurrentSnapshot && snapshotError ? (
+        <div className="g-conflict-banner" role="alert">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <WarnTriangleIcon size={13} />
+            <strong style={{ fontSize: 11.5, flexShrink: 0 }}>Showing stale data</strong>
+            <span className="g-truncate" title={snapshotError}>
+              Refresh failed: {snapshotError}
+            </span>
+          </div>
+          <button type="button" className="g-btn-secondary" onClick={triggerRefresh}>
+            Retry
+          </button>
+        </div>
+      ) : null}
 
       <div className="g-body">
         {railOpen ? <RepoNavigator onRefresh={triggerRefresh} /> : null}
 
         <main className="g-stage" aria-label="Main Stage">
-          {mode === 'changes' ? (
+          {(mode === 'changes' || mode === 'graph') && !hasCurrentSnapshot ? (
+            snapshotError ? (
+              <div className="g-empty" role="alert">
+                <strong style={{ fontSize: 13 }}>Failed to load repository</strong>
+                <span style={{ color: 'var(--g-fg-3)' }}>{snapshotError}</span>
+                <button type="button" className="g-btn-primary" onClick={triggerRefresh}>
+                  Retry
+                </button>
+              </div>
+            ) : (
+              <div className="g-empty" role="status">
+                <span>{snapshotLoading ? 'Loading repository...' : 'No repository loaded.'}</span>
+              </div>
+            )
+          ) : mode === 'changes' ? (
             <ChangesStage onRefresh={triggerRefresh} onReloadDiffOptions={setTableOpts} />
           ) : mode === 'graph' ? (
             <CommitGraphStage onRefresh={triggerRefresh} onReloadDiffOptions={setTableOpts} />

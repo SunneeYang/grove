@@ -146,6 +146,10 @@ type FileDiffDTO struct {
 	NewTokens    [][]model.HighlightToken `json:"NewTokens,omitempty"`
 }
 
+type inFlightRequest struct {
+	cancel context.CancelFunc
+}
+
 type serveServer struct {
 	configPath   string
 	tempMediaDir string
@@ -187,7 +191,7 @@ type serveServer struct {
 	prefetchWG     sync.WaitGroup
 
 	inFlightMu sync.Mutex
-	inFlight   map[string]context.CancelFunc
+	inFlight   map[string]*inFlightRequest
 	reqWG      sync.WaitGroup
 	shutdownWG sync.WaitGroup
 
@@ -244,7 +248,7 @@ func newServeServer(configPath string, stdin io.Reader, stdout, stderr io.Writer
 		tagCache:          make(map[groveapp.RepoKey][]model.TagInfo),
 		commitListCache:   make(map[commitListCacheKey]commitListCacheEntry),
 		worktreeOwners:    make(map[groveapp.RepoKey]groveapp.RepoKey),
-		inFlight:          make(map[string]context.CancelFunc),
+		inFlight:          make(map[string]*inFlightRequest),
 		pendingClientReqs: make(map[string]chan rpcMessage),
 		batchCancels:      make(map[uint64]context.CancelFunc),
 		done:              make(chan struct{}),
@@ -446,24 +450,27 @@ func (s *serveServer) serve(ctx context.Context) error {
 		}
 
 		reqCtx, reqCancel := context.WithCancel(serverCtx)
+		entry := &inFlightRequest{cancel: reqCancel}
 		s.inFlightMu.Lock()
 		if prev, exists := s.inFlight[idKey]; exists {
-			prev()
+			prev.cancel()
 		}
-		s.inFlight[idKey] = reqCancel
+		s.inFlight[idKey] = entry
 		s.inFlightMu.Unlock()
 
 		s.reqWG.Add(1)
-		go func(m rpcMessage, key string, rctx context.Context, rcancel context.CancelFunc) {
+		go func(m rpcMessage, key string, rctx context.Context, req *inFlightRequest) {
 			defer s.reqWG.Done()
 			defer func() {
-				rcancel()
+				req.cancel()
 				s.inFlightMu.Lock()
-				delete(s.inFlight, key)
+				if s.inFlight[key] == req {
+					delete(s.inFlight, key)
+				}
 				s.inFlightMu.Unlock()
 			}()
 			s.handleRequest(rctx, m)
-		}(msg, idKey, reqCtx, reqCancel)
+		}(msg, idKey, reqCtx, entry)
 	}
 }
 
@@ -476,10 +483,10 @@ func (s *serveServer) handleNotification(msg rpcMessage) (shouldExit bool) {
 		if err := json.Unmarshal(msg.Params, &params); err == nil {
 			if key, ok := canonicalRPCID(params.ID); ok {
 				s.inFlightMu.Lock()
-				cancel := s.inFlight[key]
+				req := s.inFlight[key]
 				s.inFlightMu.Unlock()
-				if cancel != nil {
-					cancel()
+				if req != nil {
+					req.cancel()
 				}
 			}
 		}
@@ -531,8 +538,8 @@ func (s *serveServer) signalDone() {
 func (s *serveServer) cancelAllInFlight() {
 	s.inFlightMu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(s.inFlight))
-	for _, cancel := range s.inFlight {
-		cancels = append(cancels, cancel)
+	for _, req := range s.inFlight {
+		cancels = append(cancels, req.cancel)
 	}
 	s.inFlightMu.Unlock()
 	for _, cancel := range cancels {

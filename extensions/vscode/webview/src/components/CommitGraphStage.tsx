@@ -100,8 +100,13 @@ export function CommitGraphStage({
   const [commits, setCommits] = useState<CommitItem[]>(() => snapshot?.Commits ?? []);
   const [hasMore, setHasMore] = useState(() => Boolean(snapshot?.HasMore));
   const [loading, setLoading] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+  const [listRetryTick, setListRetryTick] = useState(0);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const [commitFiles, setCommitFiles] = useState<FileChange[]>([]);
   const [filesLoading, setFilesLoading] = useState(false);
+  const [filesError, setFilesError] = useState<string | null>(null);
+  const [filesRetryTick, setFilesRetryTick] = useState(0);
 
   const listRef = useRef<HTMLDivElement>(null);
   const commitsRef = useRef<CommitItem[]>(commits);
@@ -115,6 +120,8 @@ export function CommitGraphStage({
     // Default view consumes snapshot.Commits directly — zero redundant history.listCommits waterfall
     // and live ref updates after Push / Commit / Pull / Git Flow / watcher.
     if (!trimmed && sortOrder === 'date') {
+      setListError(null);
+      setLoadMoreError(null);
       if (!snapshot) return;
       const snapCommits = snapshot.Commits ?? [];
       const snapHasMore = Boolean(snapshot.HasMore);
@@ -157,6 +164,8 @@ export function CommitGraphStage({
     prevDefaultViewRef.current = false;
     const ctrl = new AbortController();
     setLoading(true);
+    setListError(null);
+    setLoadMoreError(null);
     const method = trimmed ? 'history.searchCommits' : 'history.listCommits';
     rpc<{ commits?: CommitItem[]; items?: CommitItem[]; hasMore?: boolean } | CommitItem[]>(
       method,
@@ -164,10 +173,12 @@ export function CommitGraphStage({
       ctrl.signal,
     )
       .then((res) => {
+        if (ctrl.signal.aborted) return;
         const items = Array.isArray(res) ? res : (res?.commits ?? res?.items ?? []);
         commitsRef.current = items;
         setCommits(items);
         setHasMore(Array.isArray(res) ? items.length >= 200 : Boolean(res?.hasMore));
+        setListError(null);
         const curSelected = getWorkbenchState().selectedCommit;
         if (curSelected) {
           const matched = items.find((c) => c.Hash === curSelected.Hash);
@@ -179,30 +190,41 @@ export function CommitGraphStage({
         }
       })
       .catch((err) => {
-        if (!isAbortError(err)) {
-          notify('error', 'Load commits failed', err instanceof Error ? err.message : String(err));
+        if (!ctrl.signal.aborted && !isAbortError(err)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setListError(msg);
+          notify('error', 'Load commits failed', msg);
         }
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!ctrl.signal.aborted) {
+          setLoading(false);
+        }
+      });
 
     return () => ctrl.abort();
-  }, [repoPath, sortOrder, query, snapshot, snapshotRevision]);
+  }, [repoPath, sortOrder, query, snapshot, snapshotRevision, listRetryTick]);
 
   useEffect(() => {
     if (!repoPath || !selectedCommit) {
       setCommitFiles([]);
+      setFilesError(null);
       return;
     }
     const ctrl = new AbortController();
     setFilesLoading(true);
+    setFilesError(null);
+    setCommitFiles([]);
     rpc<{ files?: FileChange[] } | FileChange[]>(
       'diff.getCommitFiles',
       { repoPath, commitHash: selectedCommit.Hash },
       ctrl.signal,
     )
       .then((res) => {
+        if (ctrl.signal.aborted) return;
         const list = Array.isArray(res) ? res : (res?.files ?? []);
         setCommitFiles(list);
+        setFilesError(null);
         if (list.length > 0) {
           patchWorkbenchState({
             selectedTarget: { filePath: list[0].Path, commitHash: selectedCommit.Hash },
@@ -212,17 +234,24 @@ export function CommitGraphStage({
         }
       })
       .catch((err) => {
-        if (!isAbortError(err)) {
-          notify('error', 'Load commit files failed', err instanceof Error ? err.message : String(err));
+        if (!ctrl.signal.aborted && !isAbortError(err)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setFilesError(msg);
+          notify('error', 'Load commit files failed', msg);
         }
       })
-      .finally(() => setFilesLoading(false));
+      .finally(() => {
+        if (!ctrl.signal.aborted) {
+          setFilesLoading(false);
+        }
+      });
     return () => ctrl.abort();
-  }, [repoPath, selectedCommit?.Hash]);
+  }, [repoPath, selectedCommit?.Hash, filesRetryTick]);
 
   async function loadMore() {
     if (!repoPath || loading) return;
     setLoading(true);
+    setLoadMoreError(null);
     try {
       const res = await rpc<{ commits?: CommitItem[]; hasMore?: boolean } | CommitItem[]>(
         'history.listCommits',
@@ -234,7 +263,9 @@ export function CommitGraphStage({
       setCommits(combined);
       setHasMore(Array.isArray(res) ? next.length >= 200 : Boolean(res?.hasMore));
     } catch (err) {
-      notify('error', 'Load more failed', err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      setLoadMoreError(msg);
+      notify('error', 'Load more failed', msg);
     } finally {
       setLoading(false);
     }
@@ -328,7 +359,21 @@ export function CommitGraphStage({
         </div>
 
         <div ref={listRef} style={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
-          {commits.length === 0 && !loading ? (
+          {listError ? (
+            <div className="g-empty" role="alert">
+              <strong style={{ fontSize: 12.5 }}>Failed to load commits</strong>
+              <span style={{ color: 'var(--g-fg-3)' }}>{listError}</span>
+              <button
+                type="button"
+                className="g-btn-primary"
+                onClick={() => setListRetryTick((n) => n + 1)}
+              >
+                Retry
+              </button>
+            </div>
+          ) : commits.length === 0 && loading ? (
+            <div className="g-empty" role="status">Loading commits...</div>
+          ) : commits.length === 0 ? (
             <div className="g-empty">No commits found.</div>
           ) : (
             <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}>
@@ -347,10 +392,16 @@ export function CommitGraphStage({
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
+                        gap: 8,
                       }}
                     >
+                      {loadMoreError ? (
+                        <span role="alert" style={{ fontSize: 11, color: 'var(--g-danger)' }}>
+                          Load more failed: {loadMoreError}
+                        </span>
+                      ) : null}
                       <button type="button" className="g-toolbar-btn" onClick={loadMore} disabled={loading}>
-                        {loading ? 'Loading...' : 'Load More Commits'}
+                        {loading ? 'Loading...' : loadMoreError ? 'Retry' : 'Load More Commits'}
                       </button>
                     </div>
                   );
@@ -441,6 +492,19 @@ export function CommitGraphStage({
                 <div style={{ flex: 1, overflowY: 'auto', padding: '0 4px 4px' }}>
                   {filesLoading ? (
                     <div style={{ padding: 8, color: 'var(--g-fg-3)' }}>Loading files...</div>
+                  ) : filesError ? (
+                    <div className="g-empty" role="alert" style={{ padding: 12 }}>
+                      <span style={{ fontSize: 11.5, color: 'var(--g-danger)' }}>
+                        Failed to load files: {filesError}
+                      </span>
+                      <button
+                        type="button"
+                        className="g-btn-secondary"
+                        onClick={() => setFilesRetryTick((n) => n + 1)}
+                      >
+                        Retry
+                      </button>
+                    </div>
                   ) : (
                     commitFiles.map((f) => {
                       const active = selectedTarget?.filePath === f.Path && selectedTarget?.commitHash === selectedCommit.Hash;

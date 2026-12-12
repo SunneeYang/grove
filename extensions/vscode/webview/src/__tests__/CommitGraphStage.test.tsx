@@ -195,4 +195,107 @@ describe('CommitGraphStage snapshot sync and live Push refresh', () => {
     const topoCalls = sent.filter((m) => m.type === 'rpc' && m.method === 'history.listCommits');
     expect(topoCalls).toHaveLength(2);
   });
+
+  it('surfaces error+Retry on search and commit-files failures instead of collapsing to empty', async () => {
+    let searchFail = true;
+    let filesFail = true;
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        if (msg.type !== 'rpc') return;
+        queueMicrotask(() => {
+          if (msg.method === 'history.searchCommits') {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: searchFail
+                  ? ({
+                      type: 'rpcResult',
+                      id: msg.id,
+                      error: { code: -32000, message: 'search timed out' },
+                    } satisfies HostToWebviewMessage)
+                  : ({
+                      type: 'rpcResult',
+                      id: msg.id,
+                      result: {
+                        commits: [
+                          {
+                            Hash: 'dddd4444dddd4444',
+                            ShortHash: 'dddd444',
+                            Author: 'Alice',
+                            Date: '2026-12-11',
+                            Subject: 'Found after retry',
+                          },
+                        ],
+                      },
+                    } satisfies HostToWebviewMessage),
+              }),
+            );
+          } else if (msg.method === 'diff.getCommitFiles') {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: filesFail
+                  ? ({
+                      type: 'rpcResult',
+                      id: msg.id,
+                      error: { code: -32000, message: 'commit files unavailable' },
+                    } satisfies HostToWebviewMessage)
+                  : ({
+                      type: 'rpcResult',
+                      id: msg.id,
+                      result: {
+                        files: [{ Path: 'src/fixed.ts', Status: 'M', Staged: false }],
+                      },
+                    } satisfies HostToWebviewMessage),
+              }),
+            );
+          }
+        });
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    const initialCommit: CommitItem = {
+      Hash: 'aaaa1111aaaa1111',
+      ShortHash: 'aaaa111',
+      Author: 'Alice',
+      Date: '2026-12-11',
+      Subject: 'Initial commit',
+    };
+    patchWorkbenchState({
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      snapshot: makeSnapshot([initialCommit], false),
+      snapshotRevision: 1,
+    });
+
+    render(<CommitGraphStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
+
+    // Commit files failure displays inline error + Retry.
+    await waitFor(() => {
+      expect(screen.getByText(/Failed to load files: commit files unavailable/)).toBeTruthy();
+    });
+
+    filesFail = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.getByText('src/fixed.ts')).toBeTruthy();
+    });
+
+    // Search failure displays inline error + Retry, never "No commits found."
+    fireEvent.change(screen.getByLabelText('Search commits by SHA or message'), {
+      target: { value: 'retry' },
+    });
+    await waitFor(() => {
+      expect(screen.getByText('Failed to load commits')).toBeTruthy();
+      expect(screen.getByText('search timed out')).toBeTruthy();
+    });
+    expect(screen.queryByText('No commits found.')).toBeNull();
+
+    searchFail = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.getAllByText('Found after retry').length).toBeGreaterThan(0);
+    });
+  });
 });

@@ -561,4 +561,200 @@ describe('App view routing and RPC bridge', () => {
       expect(screen.getByText('typescript')).toBeTruthy();
     });
   });
+
+  it('shows loading then error+Retry (never clean/empty) on failed initial load in Changes and All Commits, and recovers cleanly', async () => {
+    let attempt = 0;
+    const pendingSnapIds: string[] = [];
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        if (msg.type === 'rpc' && msg.method === 'repo.loadSnapshot') {
+          attempt++;
+          pendingSnapIds.push(msg.id);
+        }
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    render(<App />);
+    sendHostMessage({
+      type: 'init',
+      view: 'workbench',
+      repoPath: '/repos/offline',
+      worktreePath: '/repos/offline',
+      repoName: 'offline',
+      initialMode: 'changes',
+    });
+
+    // First load in progress: shows loading, never "Working tree is clean" or "No commits found."
+    await waitFor(() => {
+      expect(pendingSnapIds).toHaveLength(1);
+      expect(screen.getByText('Loading repository...')).toBeTruthy();
+    });
+    expect(screen.queryByText('Working tree is clean')).toBeNull();
+    expect(screen.queryByText('No commits found.')).toBeNull();
+
+    // First load fails with offline error.
+    sendHostMessage({
+      type: 'rpcResult',
+      id: pendingSnapIds[0],
+      error: { code: -32000, message: 'remote host "build-box" is not connected' },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Failed to load repository')).toBeTruthy();
+      expect(screen.getByText('remote host "build-box" is not connected')).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    });
+    expect(screen.queryByText('Working tree is clean')).toBeNull();
+
+    // Switching to All Commits while failed still shows error+Retry, never "No commits found."
+    fireEvent.click(screen.getByRole('button', { name: /All Commits/i }));
+    expect(screen.getByText('Failed to load repository')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect(screen.queryByText('No commits found.')).toBeNull();
+
+    // Switch back to Local Changes, click Retry, and resolve with a clean snapshot (0 changes).
+    fireEvent.click(screen.getByRole('button', { name: /Local Changes/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => {
+      expect(attempt).toBe(2);
+      expect(pendingSnapIds).toHaveLength(2);
+    });
+
+    sendHostMessage({
+      type: 'rpcResult',
+      id: pendingSnapIds[1],
+      result: {
+        Branches: [],
+        Stashes: [],
+        Changes: [],
+        Commits: [],
+        Operation: { Kind: '', InProgress: false, HasConflicts: false },
+        Flow: {
+          Initialized: false,
+          ProductionBranch: 'main',
+          DevelopBranch: 'develop',
+          FeaturePrefix: 'feature/',
+          ReleasePrefix: 'release/',
+          HotfixPrefix: 'hotfix/',
+          TagPrefix: 'v',
+        },
+        LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+      } satisfies RepoSnapshot,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Working tree is clean')).toBeTruthy();
+    });
+  });
+
+  it('retains snapshot with persistent stale banner on same-repo refresh failure, but clears snapshot when switching to another failing repo', async () => {
+    const repoASnapshot: RepoSnapshot = {
+      Branches: [
+        {
+          Name: 'main',
+          FullRef: 'refs/heads/main',
+          IsCurrent: true,
+          IsRemote: false,
+          Ahead: 0,
+          Behind: 0,
+          HeadSHA: '111aaaa',
+        },
+      ],
+      Stashes: [],
+      Changes: [{ Path: 'repo-a-file.ts', Status: 'M', Staged: false }],
+      Operation: { Kind: '', InProgress: false, HasConflicts: false },
+      Flow: {
+        Initialized: false,
+        ProductionBranch: 'main',
+        DevelopBranch: 'develop',
+        FeaturePrefix: 'feature/',
+        ReleasePrefix: 'release/',
+        HotfixPrefix: 'hotfix/',
+        TagPrefix: 'v',
+      },
+      LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+    };
+
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        if (msg.type !== 'rpc') return;
+        if (msg.method === 'repo.loadSnapshot') {
+          queueMicrotask(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: {
+                  type: 'rpcResult',
+                  id: msg.id,
+                  error: { code: -32000, message: `failed for ${String(msg.params?.repoPath ?? '')}` },
+                } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        } else if (msg.method === 'diff.getFile') {
+          queueMicrotask(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: {
+                  type: 'rpcResult',
+                  id: msg.id,
+                  result: { Kind: 'text', Path: 'repo-a-file.ts', Hunks: [] },
+                } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        }
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    render(<App />);
+    sendHostMessage({
+      type: 'init',
+      view: 'workbench',
+      repoPath: '/repos/repo-a',
+      worktreePath: '/repos/repo-a',
+      repoName: 'repo-a',
+      initialMode: 'changes',
+      initialSnapshot: repoASnapshot,
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByText('repo-a-file.ts').length).toBeGreaterThan(0);
+    });
+
+    // Trigger same-repo refresh that fails -> retains repo-a snapshot + shows persistent stale banner.
+    sendHostMessage({
+      type: 'contextChanged',
+      repoPath: '/repos/repo-a',
+      worktreePath: '/repos/repo-a',
+      repoName: 'repo-a',
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Showing stale data')).toBeTruthy();
+      expect(screen.getByText(/failed for \/repos\/repo-a/)).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    });
+    expect(screen.getAllByText('repo-a-file.ts').length).toBeGreaterThan(0);
+
+    // Switching to another repo whose load fails must NOT show repo-a's snapshot.
+    sendHostMessage({
+      type: 'contextChanged',
+      repoPath: '/repos/repo-b',
+      worktreePath: '/repos/repo-b',
+      repoName: 'repo-b',
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Failed to load repository')).toBeTruthy();
+      expect(screen.getByText('failed for /repos/repo-b')).toBeTruthy();
+    });
+    expect(screen.queryByText('repo-a-file.ts')).toBeNull();
+    expect(screen.queryByText('Showing stale data')).toBeNull();
+    expect(screen.queryByText('Working tree is clean')).toBeNull();
+  });
 });

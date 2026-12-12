@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AllCommitsIcon,
   CheckIcon,
@@ -19,7 +19,7 @@ import {
   useEffectiveRepoPath,
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
-import type { FileChange } from '../types';
+import type { CommitItem, FileChange } from '../types';
 import { confirmAction, notify, rpc } from '../vscodeApi';
 
 export interface ChangesStageProps {
@@ -86,10 +86,12 @@ function statusBadgeColor(status: string): string {
 
 /** Leaf component so typing in summary/body never re-renders the file list or diff lens. */
 function CommitComposer({
+  hostId,
   repoPath,
   stagedCount,
   onCommitted,
 }: {
+  hostId: string;
   repoPath: string;
   stagedCount: number;
   onCommitted: () => void;
@@ -98,29 +100,103 @@ function CommitComposer({
   const [body, setBody] = useState('');
   const [bodyOpen, setBodyOpen] = useState(false);
   const [amend, setAmend] = useState(false);
+  const [messageEdited, setMessageEdited] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  const normalizedHostId = hostId || 'local';
+  const contextKey = `${normalizedHostId}\0${repoPath}`;
+  const summaryRef = useRef(summary);
+  const bodyRef = useRef(body);
+  const amendRef = useRef(amend);
+  const contextKeyRef = useRef(contextKey);
+  const editGenRef = useRef(0);
+  const backfillAbortRef = useRef<AbortController | null>(null);
+
+  if (contextKeyRef.current !== contextKey) {
+    contextKeyRef.current = contextKey;
+    editGenRef.current += 1;
+  }
+
+  useEffect(() => {
+    return () => {
+      backfillAbortRef.current?.abort();
+      backfillAbortRef.current = null;
+    };
+  }, [contextKey]);
 
   const len = summary.length;
   const meterColor =
     len > 72 ? 'var(--g-danger)' : len > 50 ? 'var(--g-mod)' : 'var(--g-fg-3)';
-  const canCommit = !busy && summary.trim().length > 0 && (stagedCount > 0 || amend);
+  const canCommit =
+    !busy &&
+    (amend && !messageEdited ? true : summary.trim().length > 0 && (stagedCount > 0 || amend));
+
+  function handleSummaryChange(next: string) {
+    backfillAbortRef.current?.abort();
+    backfillAbortRef.current = null;
+    editGenRef.current += 1;
+    summaryRef.current = next;
+    setSummary(next);
+    setMessageEdited(true);
+  }
+
+  function handleBodyChange(next: string) {
+    backfillAbortRef.current?.abort();
+    backfillAbortRef.current = null;
+    editGenRef.current += 1;
+    bodyRef.current = next;
+    setBody(next);
+    setMessageEdited(true);
+  }
 
   async function toggleAmend(checked: boolean) {
+    backfillAbortRef.current?.abort();
+    backfillAbortRef.current = null;
+    const reqGen = ++editGenRef.current;
+    amendRef.current = checked;
     setAmend(checked);
-    if (checked && !summary.trim()) {
-      try {
-        const res = await rpc<{ commits?: Array<{ Subject?: string; Body?: string }> }>(
-          'history.listCommits',
-          { repoPath, limit: 1 },
-        );
-        const head = res?.commits?.[0];
-        if (head?.Subject) setSummary(head.Subject);
-        if (head?.Body) {
-          setBody(head.Body);
-          setBodyOpen(true);
-        }
-      } catch {
-        // Non-fatal: user can still type amend message manually.
+
+    if (!checked || summaryRef.current.trim() || bodyRef.current.trim()) {
+      return;
+    }
+
+    setMessageEdited(false);
+    const reqHostId = normalizedHostId;
+    const reqRepoPath = repoPath;
+    const reqContextKey = contextKeyRef.current;
+    const ctrl = new AbortController();
+    backfillAbortRef.current = ctrl;
+
+    try {
+      const detail = await rpc<CommitItem>(
+        'history.getCommitDetail',
+        { hostId: reqHostId, repoPath: reqRepoPath, hash: 'HEAD' },
+        ctrl.signal,
+      );
+      if (
+        ctrl.signal.aborted ||
+        editGenRef.current !== reqGen ||
+        !amendRef.current ||
+        contextKeyRef.current !== reqContextKey ||
+        summaryRef.current.trim() ||
+        bodyRef.current.trim()
+      ) {
+        return;
+      }
+      if (detail?.Subject) {
+        summaryRef.current = detail.Subject;
+        setSummary(detail.Subject);
+      }
+      if (detail?.Body) {
+        bodyRef.current = detail.Body;
+        setBody(detail.Body);
+        setBodyOpen(true);
+      }
+    } catch {
+      // Non-fatal: unedited Amend still submits with --no-edit, or user can type manually.
+    } finally {
+      if (backfillAbortRef.current === ctrl) {
+        backfillAbortRef.current = null;
       }
     }
   }
@@ -129,11 +205,24 @@ function CommitComposer({
     if (!canCommit) return;
     setBusy(true);
     try {
-      const message = body.trim() ? `${summary.trim()}\n\n${body.trim()}` : summary.trim();
+      // Unedited Amend sends empty message so backend runs `git commit --amend --no-edit`.
+      const message =
+        amend && !messageEdited
+          ? ''
+          : body.trim()
+            ? `${summary.trim()}\n\n${body.trim()}`
+            : summary.trim();
       await rpc('diff.commit', { repoPath, message, amend });
+      backfillAbortRef.current?.abort();
+      backfillAbortRef.current = null;
+      editGenRef.current += 1;
+      summaryRef.current = '';
+      bodyRef.current = '';
+      amendRef.current = false;
       setSummary('');
       setBody('');
       setAmend(false);
+      setMessageEdited(false);
       notify('info', amend ? 'Amended last commit' : 'Commit created');
       onCommitted();
     } catch (err) {
@@ -160,7 +249,7 @@ function CommitComposer({
           className="g-input"
           placeholder="Commit summary..."
           value={summary}
-          onChange={(e) => setSummary(e.target.value)}
+          onChange={(e) => handleSummaryChange(e.target.value)}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
               e.preventDefault();
@@ -184,7 +273,7 @@ function CommitComposer({
           rows={3}
           placeholder="Optional description..."
           value={body}
-          onChange={(e) => setBody(e.target.value)}
+          onChange={(e) => handleBodyChange(e.target.value)}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
               e.preventDefault();
@@ -228,8 +317,11 @@ function CommitComposer({
 }
 
 export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStageProps) {
+  const hostId = useWorkbenchSlice('hostId');
   const repoPath = useEffectiveRepoPath();
   const snapshot = useWorkbenchSlice('snapshot');
+  const snapshotLoading = useWorkbenchSlice('snapshotLoading');
+  const snapshotError = useWorkbenchSlice('snapshotError');
   const selectedTarget = useWorkbenchSlice('selectedTarget');
   const diff = useWorkbenchSlice('diff');
   const diffLoading = useWorkbenchSlice('diffLoading');
@@ -250,6 +342,25 @@ export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStagePro
     }
     return { unstaged: u, staged: s };
   }, [changes]);
+
+  if (!snapshot) {
+    if (snapshotError) {
+      return (
+        <div className="g-empty" role="alert">
+          <strong style={{ fontSize: 13 }}>Failed to load repository</strong>
+          <span style={{ color: 'var(--g-fg-3)' }}>{snapshotError}</span>
+          <button type="button" className="g-btn-primary" onClick={onRefresh}>
+            Retry
+          </button>
+        </div>
+      );
+    }
+    return (
+      <div className="g-empty" role="status">
+        <span>{snapshotLoading ? 'Loading repository...' : 'No repository loaded.'}</span>
+      </div>
+    );
+  }
 
   if (changes.length === 0) {
     return (
@@ -527,6 +638,7 @@ export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStagePro
         </div>
 
         <CommitComposer
+          hostId={hostId}
           repoPath={repoPath}
           stagedCount={staged.length}
           onCommitted={onRefresh}

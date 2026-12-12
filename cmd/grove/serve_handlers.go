@@ -121,6 +121,8 @@ func (s *serveServer) dispatch(ctx context.Context, method string, rawParams jso
 		return s.handleHistoryListCommits(ctx, rawParams)
 	case "history.searchCommits":
 		return s.handleHistorySearchCommits(ctx, rawParams)
+	case "history.getCommitDetail":
+		return s.handleHistoryGetCommitDetail(ctx, rawParams)
 
 	// Branch
 	case "branch.list":
@@ -2092,6 +2094,29 @@ func (s *serveServer) handleHistorySearchCommits(ctx context.Context, raw json.R
 		return nil, err
 	}
 	return map[string]any{"commits": nonNilSlice(commits)}, nil
+}
+
+func (s *serveServer) handleHistoryGetCommitDetail(ctx context.Context, raw json.RawMessage) (any, error) {
+	p, err := decodeParams[struct {
+		HostID   string `json:"hostId"`
+		RepoPath string `json:"repoPath"`
+		Hash     string `json:"hash"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.RepoPath) == "" {
+		return nil, invalidParams("repoPath is required")
+	}
+	svc, _, err := s.servicesForHost(p.HostID)
+	if err != nil {
+		return nil, err
+	}
+	hash := strings.TrimSpace(p.Hash)
+	if hash == "" {
+		hash = "HEAD"
+	}
+	return svc.History.GetCommitDetail(ctx, p.RepoPath, hash)
 }
 
 // --- Branch ---
