@@ -12,7 +12,10 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 
+	groveapp "grove/internal/app"
+	"grove/internal/config"
 	"grove/internal/core/model"
+	remoteruntime "grove/internal/remote/runtime"
 )
 
 func useDarkTrueColor(t *testing.T) {
@@ -391,4 +394,111 @@ func TestSplitDiffPairsAndActiveHunk(t *testing.T) {
 	out := NewStyles().renderSplitDiff(rows, 54, 5, 0, 0, 1)
 	assertViewSize(t, strings.Join(out, "\n"), 54, 5)
 	assertContains(t, ansi.Strip(out[1]), "old1", "new1", "│")
+}
+
+func TestRemoteUplinkBlueCueAndSixTabSettings(t *testing.T) {
+	wantTabs := [6]string{"Hosts & Roots", "Git & Auth", "Workflow & Diff", "Health & Scan", "Appearance", "Shortcuts"}
+	wantCompact := [6]string{"Hosts", "Git", "Flow", "Health", "Appear", "Keys"}
+	if settingsTabs != wantTabs || compactSettingsTabs != wantCompact {
+		t.Fatalf("settings tabs = %v / %v, want %v / %v", settingsTabs, compactSettingsTabs, wantTabs, wantCompact)
+	}
+
+	_, m := appFixture(t, "")
+	t.Cleanup(func() { m.stopAllRemote() })
+	saved := lipgloss.DefaultRenderer()
+	t.Cleanup(func() { lipgloss.SetDefaultRenderer(saved) })
+
+	remoteRepo := model.RepoSummary{Name: "grove", Path: "/srv/grove", Group: "core", Branch: "main", UnstagedCount: 2}
+	cleanRemote := model.RepoSummary{Name: "api", Path: "/srv/api", Group: "core", Branch: "main"}
+	m.cfg.Hosts = []config.HostConfig{
+		{ID: "build-01", Name: "build-01", Kind: config.HostKindSSH, Enabled: false, SSHTarget: "dev@build-01"},
+	}
+	m.remoteMgr.SyncConfig(m.cfg)
+	localSnap, _ := m.remoteMgr.Snapshot(groveapp.LocalHostID)
+	m.Update(remoteHostsChangedMsg{
+		snapshots: []remoteruntime.HostSnapshot{
+			localSnap,
+			{
+				Meta:   groveapp.HostMeta{ID: "build-01", Name: "build-01", Kind: groveapp.HostKindSSH, OS: "linux", PathSep: "/"},
+				Config: m.cfg.Hosts[0],
+				Status: groveapp.HostOnline,
+				Repos:  []model.RepoSummary{remoteRepo, cleanRemote},
+			},
+		},
+	})
+	m.active = repoRow{hostID: "build-01", group: "core", repo: &remoteRepo}
+	m.hostFolded["build-01"] = true
+
+	for _, mode := range []string{"dark", "light", "NO_COLOR"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("NO_COLOR", "")
+			renderer := lipgloss.NewRenderer(io.Discard)
+			renderer.SetHasDarkBackground(mode == "dark")
+			if mode == "NO_COLOR" {
+				t.Setenv("NO_COLOR", "1")
+			} else {
+				renderer.SetColorProfile(termenv.TrueColor)
+			}
+			lipgloss.SetDefaultRenderer(renderer)
+			m.styles = NewStyles()
+
+			// 1. Verify Top Bar & Pane 2 (Refs) Uplink Blue remote host badge (and NO_COLOR bracketed prefix).
+			m.width, m.height = 160, 48
+			m.focus = paneRefs
+			m.hostScope = ""
+			bar := m.topBar()
+			refsHeader := strings.SplitN(m.renderPane(paneRefs, 28, 12, false, false), "\n", 2)[0]
+			refsNarrow := strings.SplitN(m.renderPane(paneRefs, 80, 12, false, true), "\n", 2)[0]
+			for _, rendered := range []string{bar, refsHeader, refsNarrow} {
+				plain := ansi.Strip(rendered)
+				if !strings.Contains(plain, "[build-01]") {
+					t.Fatalf("missing [build-01] badge in %q", plain)
+				}
+				if mode == "NO_COLOR" {
+					if strings.Contains(rendered, "\x1b[") {
+						t.Fatalf("NO_COLOR emitted ANSI escapes: %q", rendered)
+					}
+					continue
+				}
+				wantSample := glyphStyles(m.styles.HostRemoteBadge.Render("x"))[0]
+				tealSample := glyphStyles(lipgloss.NewStyle().Foreground(tuiAccent).Render("x"))[0]
+				if wantSample.fg == "" || wantSample.fg == tealSample.fg {
+					t.Fatalf("HostRemoteBadge fg %q should differ from Local Teal %q", wantSample.fg, tealSample.fg)
+				}
+				idx := strings.Index(plain, "[build-01]")
+				runesBefore := len([]rune(plain[:idx]))
+				got := glyphStyles(rendered)[runesBefore]
+				if got.fg != wantSample.fg || got.bg != wantSample.bg || !got.bold {
+					t.Fatalf("%s remote badge style = %+v, want fg=%s bg=%s bold=true (raw: %q)",
+						mode, got, wantSample.fg, wantSample.bg, rendered)
+				}
+			}
+
+			// 2. Verify host row & Pane 1 (Workspaces) header use separated counts (no ambiguous 2·1) and show Host Scope.
+			hostLine := ansi.Strip(m.renderHostRow(repoRow{hostID: "build-01", hostRow: true}, false, 32))
+			if strings.Contains(hostLine, "2·1") || !strings.Contains(hostLine, "2 ●1") {
+				t.Fatalf("expected separated counts '2 ●1' without dot-join in host row, got %q", hostLine)
+			}
+			m.hostScope = "build-01"
+			wsHeader := ansi.Strip(strings.SplitN(m.renderPane(paneWorkspaces, 34, 12, false, false), "\n", 2)[0])
+			if strings.Contains(wsHeader, "·") || !strings.Contains(wsHeader, "[@build-01]") || !strings.Contains(wsHeader, "2 ●1") {
+				t.Fatalf("Pane 1 scoped header = %q, want [@build-01] and separated '2 ●1' without '·'", wsHeader)
+			}
+			m.hostScope = ""
+
+			// 3. Verify all 6 Settings tabs render cleanly at 80x24 and 160x48 without overflow.
+			for tab := range len(settingsTabs) {
+				m.dialog = &dialog{kind: "settings", settings: &settingsState{next: m.cfg.Clone(), tab: tab}}
+				for _, sz := range [][2]int{{80, 24}, {160, 48}} {
+					m.width, m.height = sz[0], sz[1]
+					view := m.View()
+					assertViewSize(t, view, sz[0], sz[1])
+					if mode == "NO_COLOR" && strings.Contains(view, "\x1b[") {
+						t.Fatalf("NO_COLOR settings tab %d at %dx%d emitted ANSI escapes", tab, sz[0], sz[1])
+					}
+				}
+			}
+			m.dialog = nil
+		})
+	}
 }

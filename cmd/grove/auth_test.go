@@ -188,13 +188,15 @@ func TestSettingsGitAuthTabEditAndSave(t *testing.T) {
 	m.sshDir = t.TempDir()
 	m.width, m.height = 110, 36
 
-	if settingsGitAuth != 5 || settingsRemote != 6 || len(settingsTabs) != 7 {
-		t.Fatalf("unexpected settings tab layout: gitAuth=%d remote=%d len=%d", settingsGitAuth, settingsRemote, len(settingsTabs))
+	if settingsHosts != 0 || settingsGitAuth != 1 || settingsWorkflow != 2 ||
+		settingsHealth != 3 || settingsAppearance != 4 || settingsShortcuts != 5 || len(settingsTabs) != 6 {
+		t.Fatalf("unexpected 6-tab settings layout: hosts=%d gitAuth=%d workflow=%d health=%d appearance=%d shortcuts=%d len=%d",
+			settingsHosts, settingsGitAuth, settingsWorkflow, settingsHealth, settingsAppearance, settingsShortcuts, len(settingsTabs))
 	}
 
-	// Open settings and wrap backwards via '[' twice to reach Git & Auth tab (past Remote).
-	drain(t, m, m.openSettings(settingsAppearance))
-	keys(t, m, "[", "[")
+	// Open settings (starts on Hosts & Roots) and step right via ']' to reach Git & Auth.
+	drain(t, m, m.openSettings(settingsHosts))
+	keys(t, m, "]")
 	if m.dialog == nil || m.dialog.kind != "settings" || m.dialog.settings.tab != settingsGitAuth {
 		t.Fatalf("failed to navigate to Git & Auth tab: %+v", m.dialog)
 	}
@@ -205,10 +207,14 @@ func TestSettingsGitAuthTabEditAndSave(t *testing.T) {
 	// Leave the left rail to focus fields.
 	m.dialog.settings.rail = false
 	view := ansi.Strip(m.View())
-	for _, want := range []string{"Git & Auth", "Git source", "Custom git path", "SSH key path", "TOOLCHAIN & AUTH STATUS"} {
+	for _, want := range []string{"Git & Auth", "Local computer Git toolchain & auth", "Git source", "SSH key path", "TOOLCHAIN & AUTH STATUS"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("Git & Auth view missing %q:\n%s", want, view)
 		}
+	}
+	// Progressive disclosure: Custom git path must be hidden while Git.Source is auto.
+	if strings.Contains(view, "Custom git path") {
+		t.Fatalf("Custom git path should be hidden unless Git.Source == custom:\n%s", view)
 	}
 
 	// Field 0: Git source (auto -> bundled -> system -> custom).
@@ -216,9 +222,15 @@ func TestSettingsGitAuthTabEditAndSave(t *testing.T) {
 	if m.dialog.settings.next.Git.Source != config.GitSourceBundled {
 		t.Fatalf("expected bundled source, got %q", m.dialog.settings.next.Git.Source)
 	}
+	if slices.ContainsFunc(m.settingsFields(m.dialog.settings), func(f settingField) bool { return f.label == "Custom git path" }) {
+		t.Fatal("Custom git path should stay hidden when source is bundled")
+	}
 	keys(t, m, "space", "space")
 	if m.dialog.settings.next.Git.Source != config.GitSourceCustom {
 		t.Fatalf("expected custom source, got %q", m.dialog.settings.next.Git.Source)
+	}
+	if !slices.ContainsFunc(m.settingsFields(m.dialog.settings), func(f settingField) bool { return f.label == "Custom git path" }) {
+		t.Fatal("Custom git path must appear when source is custom")
 	}
 
 	// Saving custom source without git_path must fail validation and keep modal open.
@@ -227,14 +239,17 @@ func TestSettingsGitAuthTabEditAndSave(t *testing.T) {
 		t.Fatalf("expected validation error for empty custom git_path, dialog=%+v", m.dialog)
 	}
 
-	// Set Git.Source = system, Git.GitPath = /opt/custom/git, Git.SSHKeyPath = /tmp/id_test.
-	keys(t, m, "left") // custom -> system
-	if m.dialog.settings.next.Git.Source != config.GitSourceSystem {
-		t.Fatalf("expected system source, got %q", m.dialog.settings.next.Git.Source)
-	}
+	// While custom is selected, set Git.GitPath = /opt/custom/git, then switch back to system and set SSHKeyPath.
 	keys(t, m, "j", "enter", "/opt/custom/git", "enter")
 	if m.dialog.settings.next.Git.GitPath != "/opt/custom/git" {
 		t.Fatalf("expected custom git path set, got %q", m.dialog.settings.next.Git.GitPath)
+	}
+	keys(t, m, "k", "left") // custom -> system (hides Custom git path again)
+	if m.dialog.settings.next.Git.Source != config.GitSourceSystem {
+		t.Fatalf("expected system source, got %q", m.dialog.settings.next.Git.Source)
+	}
+	if slices.ContainsFunc(m.settingsFields(m.dialog.settings), func(f settingField) bool { return f.label == "Custom git path" }) {
+		t.Fatal("Custom git path should hide again when source returns to system")
 	}
 	keys(t, m, "j", "enter", "/tmp/id_test", "enter")
 	if m.dialog.settings.next.Git.SSHKeyPath != "/tmp/id_test" {

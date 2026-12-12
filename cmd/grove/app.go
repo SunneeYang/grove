@@ -626,7 +626,7 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 	case "ctrl+k", ":":
 		m.dialog = &dialog{kind: "palette"}
 	case ",":
-		return m.openSettings(settingsAppearance)
+		return m.openSettings(settingsHosts)
 	case "!":
 		m.openFeedback()
 	case "?":

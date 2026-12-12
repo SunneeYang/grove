@@ -519,8 +519,15 @@ func (m *app) cockpit() string {
 	return lipgloss.JoinHorizontal(lipgloss.Top, panes...)
 }
 
+func (m *app) activeRemoteHostBadge() string {
+	if m.active.repo == nil {
+		return ""
+	}
+	return m.hostBadgeInline(m.active.effectiveHostID())
+}
+
 func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
-	var left, right, bottom string
+	var left, leftSuffix, right, bottom string
 	var lines []string
 	focused := m.focus == p
 	switch p {
@@ -545,14 +552,25 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 				dirty += d
 			}
 		}
-		left += fmt.Sprintf(" (%d · %d)", repos, dirty)
+		counts := m.styles.Muted.Render(fmt.Sprintf("%d", repos))
+		if dirty > 0 {
+			counts += " " + m.styles.UnstagedCount.Render(fmt.Sprintf("●%d", dirty))
+		}
 		var tags []string
 		if m.hasRemoteHosts() {
 			if m.hostScope != "" {
-				tags = append(tags, "[@"+terminalText(m.hostDisplayName(m.hostScope))+"]")
+				left = ""
+				scopeStyle := m.styles.FilterBadge
+				if m.isRemoteHost(m.hostScope) {
+					scopeStyle = m.styles.HostRemoteBadge
+				}
+				leftSuffix = " " + scopeStyle.Render("[@"+terminalText(m.hostDisplayName(m.hostScope))+"]") + " " + counts
 			} else {
+				leftSuffix = " " + counts
 				tags = append(tags, "[@All]")
 			}
+		} else {
+			leftSuffix = " " + counts
 		}
 		if m.repoSortMode() == config.RepoSortActive {
 			tags = append(tags, "[Active]")
@@ -576,6 +594,9 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 		lines = m.workspaceLines(w-2, h-2)
 	case paneRefs:
 		left = "Refs"
+		if hb := m.activeRemoteHostBadge(); hb != "" {
+			leftSuffix = " " + hb
+		}
 		if m.queries[1] != "" {
 			right = "/" + terminalText(m.queries[1])
 		}
@@ -603,17 +624,39 @@ func (m *app) renderPane(p paneFocus, w, h int, rail, crumb bool) string {
 		left = m.paneBadge(paneWorkspaces, false) + " " + paneTitleStyle(m.focus == paneWorkspaces).Render("Repos") +
 			m.styles.TabInactive.Render(" │ ") + m.paneBadge(paneRefs, false) + " " + paneTitleStyle(m.focus == paneRefs).Render("Refs")
 		right = ""
+		if p == paneRefs {
+			if hb := m.activeRemoteHostBadge(); hb != "" {
+				right = hb
+			}
+		} else if p == paneWorkspaces && m.hasRemoteHosts() && m.hostScope != "" {
+			scopeStyle := m.styles.FilterBadge
+			if m.isRemoteHost(m.hostScope) {
+				scopeStyle = m.styles.HostRemoteBadge
+			}
+			right = scopeStyle.Render("[@" + terminalText(m.hostDisplayName(m.hostScope)) + "]")
+		}
 	} else if crumb {
 		labels := []string{"Repos", "Refs", "Stage"}
 		labels[p] = left
 		crumbs := make([]string, 3)
 		for i, label := range labels {
 			pane := paneFocus(i)
-			crumbs[i] = m.paneBadge(pane, true) + " " + paneTitleStyle(m.focus == pane).Render(label)
+			title := ""
+			if label != "" {
+				title = " " + paneTitleStyle(m.focus == pane).Render(label)
+			}
+			crumbs[i] = m.paneBadge(pane, true) + title
+			if pane == p && leftSuffix != "" {
+				crumbs[i] += leftSuffix
+			}
 		}
 		left = strings.Join(crumbs, m.styles.TabInactive.Render(" › "))
 	} else {
-		left = m.paneBadge(p, focused && lipgloss.ColorProfile() == termenv.Ascii) + " " + paneTitleStyle(focused).Render(left)
+		title := ""
+		if left != "" {
+			title = " " + paneTitleStyle(focused).Render(left)
+		}
+		left = m.paneBadge(p, focused && lipgloss.ColorProfile() == termenv.Ascii) + title + leftSuffix
 		if p == paneStage {
 			left += m.stageCompanionTab()
 		}
@@ -718,10 +761,14 @@ func (m *app) topBar() string {
 	}
 	if m.focus == paneWorkspaces && m.hasRemoteHosts() {
 		scopeLabel := "@All"
+		scopeStyle := s.FilterBadge
 		if m.hostScope != "" {
 			scopeLabel = "@" + terminalText(m.hostDisplayName(m.hostScope))
+			if m.isRemoteHost(m.hostScope) {
+				scopeStyle = s.HostRemoteBadge
+			}
 		}
-		left += "  " + s.FilterBadge.Render("["+scopeLabel+"]")
+		left += "  " + scopeStyle.Render("["+scopeLabel+"]")
 	}
 	if m.focus == paneWorkspaces && m.repoSortMode() == config.RepoSortActive {
 		left += "  " + s.FilterBadge.Render("[Active]")

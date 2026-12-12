@@ -78,7 +78,7 @@ func TestV24PaletteAndDynamicOpenIn(t *testing.T) {
 		t.Fatalf("copy path = %+v %q %q", m.dialog, clipboard.String(), m.toast.text)
 	}
 	keys(t, m, "o", "9")
-	if m.dialog.kind != "settings" || m.dialog.settings.tab != settingsTools || m.apps == nil {
+	if m.dialog.kind != "settings" || m.dialog.settings.tab != settingsWorkflow || m.apps == nil {
 		t.Fatalf("configure apps destination = %+v", m.dialog)
 	}
 	keys(t, m, "esc")
@@ -100,6 +100,14 @@ func TestV24SettingsSaveAndOnboarding(t *testing.T) {
 	highlight, bus := m.svc.Highlighter, m.bus
 	m.width = 80
 	keys(t, m, ",")
+	if m.dialog == nil || m.dialog.settings == nil || m.dialog.settings.tab != settingsHosts {
+		t.Fatalf("',' should open Hosts & Roots tab, got %+v", m.dialog)
+	}
+	// Wrap back twice to Appearance (0 -> 5 -> 4) and toggle light theme live.
+	keys(t, m, "[", "[")
+	if m.dialog.settings.tab != settingsAppearance {
+		t.Fatalf("expected Appearance tab, got %d", m.dialog.settings.tab)
+	}
 	drain(t, m, special(m, tea.KeyRight))
 	if lipgloss.HasDarkBackground() || m.cfg.UI.Appearance != "light" {
 		t.Fatalf("live appearance = %q, dark = %v", m.cfg.UI.Appearance, lipgloss.HasDarkBackground())
@@ -108,7 +116,14 @@ func TestV24SettingsSaveAndOnboarding(t *testing.T) {
 	if err != nil || saved.UI.Appearance != "light" {
 		t.Fatalf("saved appearance = %+v, %v", saved, err)
 	}
-	keys(t, m, "]", ">", "enter", "ctrl+u", "beta, alpha", "enter")
+	// Wrap forward twice to Hosts & Roots (4 -> 5 -> 0), edit Group order, and Ctrl+S save.
+	keys(t, m, "]", "]")
+	groupIdx := slices.IndexFunc(m.settingsFields(m.dialog.settings), func(f settingField) bool { return f.label == "Group order" })
+	if groupIdx < 0 {
+		t.Fatal("Group order field missing in Hosts & Roots")
+	}
+	m.dialog.settings.index = groupIdx
+	keys(t, m, "enter", "ctrl+u", "beta, alpha", "enter")
 	drain(t, m, special(m, tea.KeyCtrlS))
 	saved, err = config.Load(m.configPath)
 	if err != nil || !slices.Equal(saved.Groups.Order, []string{"beta", "alpha"}) || m.dialog != nil {
@@ -117,11 +132,31 @@ func TestV24SettingsSaveAndOnboarding(t *testing.T) {
 	if m.svc.Highlighter != highlight || m.bus != bus || m.toast.text != "Settings saved" || len(m.repos) != 2 {
 		t.Fatal("settings did not reuse shared services, rescan, and report success")
 	}
+	// Open Settings -> Workflow & Diff (0 -> 1 -> 2), test installed editor picker & Workflow/Health fields.
 	keys(t, m, ",", "]", "]")
+	if m.dialog.settings.tab != settingsWorkflow {
+		t.Fatalf("expected Workflow & Diff tab, got %d", m.dialog.settings.tab)
+	}
+	wfFields := m.settingsFields(m.dialog.settings)
+	for _, wantLabel := range []string{"Default editor", "Default pull mode", "Commit sort order", "Worktree template", "Default diff mode", "Max file bytes", "Max file lines"} {
+		if !slices.ContainsFunc(wfFields, func(f settingField) bool { return f.label == wantLabel }) {
+			t.Fatalf("Workflow & Diff missing %q: %+v", wantLabel, wfFields)
+		}
+	}
 	m.apps = &workspace.InstalledApps{Editors: []string{"Installed Test Editor"}}
 	keys(t, m, "enter", ">", "enter")
 	if m.dialog.settings.next.External.Editor != "Installed Test Editor" {
 		t.Fatal("installed app choice did not update the draft")
+	}
+	keys(t, m, "]")
+	if m.dialog.settings.tab != settingsHealth {
+		t.Fatalf("expected Health & Scan tab, got %d", m.dialog.settings.tab)
+	}
+	healthFields := m.settingsFields(m.dialog.settings)
+	for _, wantLabel := range []string{"Max scan depth", "Scan concurrency", "Fetch concurrency", "Skip dirs", "Warn .git size (MB)", "Warn LFS size (MB)", "fsmonitor min files", "Cleanable ref prefixes"} {
+		if !slices.ContainsFunc(healthFields, func(f settingField) bool { return f.label == wantLabel }) {
+			t.Fatalf("Health & Scan missing %q: %+v", wantLabel, healthFields)
+		}
 	}
 	keys(t, m, "r", "esc")
 	if m.cfg.External.Editor == "Installed Test Editor" {
@@ -331,9 +366,27 @@ func TestV24MouseRouting(t *testing.T) {
 	}
 	keys(t, m, ",")
 	modal := m.dialogLayout(m.width, m.height)
-	click(modal.x+4, modal.y+1+settingsTools)
-	if m.dialog.settings.tab != settingsTools {
-		t.Fatal("settings rail click did not select the tab")
+	_, navTabs := settingsNavRows(m.dialog.settings.tab, m.settingsCapacity(), m.styles)
+	workflowRow := slices.Index(navTabs, settingsWorkflow)
+	if workflowRow < 0 {
+		t.Fatalf("Workflow & Diff row missing from grouped settings nav: %v", navTabs)
+	}
+	click(modal.x+4, modal.y+1+workflowRow)
+	if m.dialog.settings.tab != settingsWorkflow {
+		t.Fatalf("settings rail click did not select Workflow & Diff tab: got %d", m.dialog.settings.tab)
+	}
+	// Clicking a section header row in Workflow & Diff should not panic or select an invalid index;
+	// clicking Default pull mode row should toggle its choice cleanly.
+	_, _, lineFields := m.settingsFieldRows(m.dialog.settings, modal.w-6-19, m.settingsCapacity())
+	pullFieldIdx := slices.IndexFunc(m.settingsFields(m.dialog.settings), func(f settingField) bool { return f.label == "Default pull mode" })
+	pullRow := slices.Index(lineFields, pullFieldIdx)
+	if pullRow < 0 {
+		t.Fatalf("Default pull mode row missing from lineFields: %v", lineFields)
+	}
+	prevPull := m.dialog.settings.next.UI.PullStrategy
+	click(modal.x+3+19+2, modal.y+1+pullRow)
+	if m.dialog.settings.next.UI.PullStrategy == prevPull {
+		t.Fatalf("clicking Default pull mode did not cycle pull strategy (still %q)", prevPull)
 	}
 	click(0, 0)
 	if m.dialog != nil {
