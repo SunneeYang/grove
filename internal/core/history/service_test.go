@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -380,6 +381,9 @@ func TestGetCommitFilesAndDiffOnRoot(t *testing.T) {
 	cfg.Diff.MaxFileLines = 12
 	repo, git, service := testRepo(t, cfg)
 	name := "root\tfile.go"
+	if runtime.GOOS == "windows" {
+		name = "root file.go"
+	}
 	writeFile(t, repo, name, "package p\nvar Root = 1")
 	writeFile(t, repo, "asset", "binary\x00bytes")
 	writeFile(t, repo, "large", strings.Repeat("line\n", 20))

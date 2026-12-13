@@ -3,6 +3,7 @@ package diff
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -430,7 +431,11 @@ func TestBranchDiffMergeBaseAndRename(t *testing.T) {
 func TestRangeDiff(t *testing.T) {
 	t.Parallel()
 	repo, git, service := testRepo(t, nil)
-	const oldPath, newPath = "old name.go", "new\t[name].go"
+	const oldPath = "old name.go"
+	newPath := "new\t[name].go"
+	if runtime.GOOS == "windows" {
+		newPath = "new [name].go"
+	}
 	const added, deleted = "--added.txt", "deleted.txt"
 	writeFile(t, repo, oldPath, "package p\n"+strings.Repeat("// context\n", 20)+"var Before = 1\n")
 	writeFile(t, repo, "modified.go", "package p\nvar Original = 1\n")
@@ -560,6 +565,7 @@ func testRepo(t *testing.T, cfg *config.Config) (string, func(...string) string,
 	t.Helper()
 	repo := t.TempDir()
 	runner := gitexec.NewRunner(2)
+	t.Cleanup(runner.Close)
 	git := func(args ...string) string {
 		t.Helper()
 		out, err := runner.Run(t.Context(), repo, args...)
@@ -572,6 +578,7 @@ func testRepo(t *testing.T, cfg *config.Config) (string, func(...string) string,
 	git("config", "user.name", "Grove Test")
 	git("config", "user.email", "grove@example.test")
 	git("config", "commit.gpgSign", "false")
+	git("config", "core.autocrlf", "false")
 	return repo, git, NewService(runner, cfg, highlight.NewDefault())
 }
 

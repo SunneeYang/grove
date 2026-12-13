@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -35,7 +36,11 @@ func TestCreateListAndSafeRemove(t *testing.T) {
 	git(feature.Path, "commit", "--allow-empty", "-m", "unmerged work")
 	git(feature.Path, "config", "status.showUntrackedFiles", "no")
 	writeTestFile(t, filepath.Join(feature.Path, "untracked"))
-	detachedPath := filepath.Join(filepath.Dir(repo), "detached 'new\nline")
+	detachedName := "detached 'new\nline"
+	if runtime.GOOS == "windows" {
+		detachedName = "detached 'new line"
+	}
+	detachedPath := filepath.Join(filepath.Dir(repo), detachedName)
 	git(repo, "worktree", "add", "--detach", "--", detachedPath, "develop")
 	git(repo, "worktree", "lock", "--reason", "temporarily unavailable", "--", detachedPath)
 	zombiePath := filepath.Join(filepath.Dir(repo), "zombie")
@@ -186,6 +191,7 @@ func newTestRepo(t *testing.T, branch string) (context.Context, *config.Config, 
 	}
 	ctx := t.Context()
 	runner := gitexec.NewRunner(4)
+	t.Cleanup(runner.Close)
 	git := func(dir string, args ...string) string {
 		t.Helper()
 		output, err := runner.Run(ctx, dir, args...)

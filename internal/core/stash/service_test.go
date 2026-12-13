@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -126,8 +127,12 @@ func TestStashFileDiffUsesCommitDiffLimitsAndHighlights(t *testing.T) {
 	t.Parallel()
 	f := newStashFixture(t)
 	ctx := t.Context()
+	specialName := "nested\tname\n.txt"
+	if runtime.GOOS == "windows" {
+		specialName = "nested name.txt"
+	}
 	f.write("code.go", "package stash\n\nconst result = 42\n")
-	f.write("nested\tname\n.txt", "one line\n")
+	f.write(specialName, "one line\n")
 	f.write("binary.bin", "binary\x00blob")
 	f.write("large.txt", strings.Repeat("large content\n", 1200))
 	if _, err := f.service.Save(ctx, f.repo, SaveOptions{IncludeUntracked: true}); err != nil {
@@ -136,7 +141,7 @@ func TestStashFileDiffUsesCommitDiffLimitsAndHighlights(t *testing.T) {
 	const ref = "stash@{0}"
 	files, err := f.service.GetFiles(ctx, f.repo, ref)
 	if err != nil || !slices.Contains(files, model.FileChange{Path: "binary.bin", Status: "A", IsBinary: true}) ||
-		!slices.Contains(files, model.FileChange{Path: "nested\tname\n.txt", Status: "A", Additions: 1}) {
+		!slices.Contains(files, model.FileChange{Path: specialName, Status: "A", Additions: 1}) {
 		t.Fatalf("stash file metadata = %+v, %v", files, err)
 	}
 	cfg := config.Default()
@@ -150,7 +155,7 @@ func TestStashFileDiffUsesCommitDiffLimitsAndHighlights(t *testing.T) {
 		}) {
 		t.Fatalf("highlighted tracked patch = %+v, %v", patch, err)
 	}
-	patch, err = svc.GetFileDiff(ctx, f.repo, ref, "nested\tname\n.txt", diff.DiffOptions{})
+	patch, err = svc.GetFileDiff(ctx, f.repo, ref, specialName, diff.DiffOptions{})
 	if err != nil || patch.Status != "A" || !strings.Contains(patch.Raw, "+one line") {
 		t.Fatalf("untracked patch = %+v, %v", patch, err)
 	}
@@ -265,11 +270,13 @@ type stashFixture struct {
 func newStashFixture(t *testing.T) stashFixture {
 	t.Helper()
 	runner := gitexec.NewRunner(2)
+	t.Cleanup(runner.Close)
 	f := stashFixture{t: t, repo: t.TempDir(), runner: runner, service: NewService(runner, nil, nil)}
 	f.git("init", "--initial-branch=main", "--template=")
 	f.git("config", "user.name", "Grove Test")
 	f.git("config", "user.email", "grove@example.test")
 	f.git("config", "commit.gpgSign", "false")
+	f.git("config", "core.autocrlf", "false")
 	f.git("config", "core.autocrlf", "false")
 	f.write("code.go", "package stash\n\nconst result = 10\n")
 	f.write("notes.txt", "original\n")

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -90,7 +91,11 @@ func TestScanAllAndRefresh(t *testing.T) {
 	f.write(repo, "new tracked", "index")
 	f.git(repo, "add", "--", "new tracked")
 	f.write(repo, "new tracked", "worktree")
-	f.write(repo, "untracked\nfile", "untracked")
+	untrackedName := "untracked\nfile"
+	if runtime.GOOS == "windows" {
+		untrackedName = "untracked file"
+	}
+	f.write(repo, untrackedName, "untracked")
 	f.init("unborn")
 	broken := filepath.Join(f.root, "broken")
 	if err := os.MkdirAll(filepath.Join(broken, ".git"), 0o700); err != nil {

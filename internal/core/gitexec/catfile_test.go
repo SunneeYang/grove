@@ -229,7 +229,9 @@ func TestCatFileBatchReuseLimitsRestartAndConcurrency(t *testing.T) {
 
 func TestCatFilePoolLRUEvictionAndIdleExpiry(t *testing.T) {
 	runner := NewRunner(4)
-	runner.catfile.idleTimeout = 100 * time.Millisecond
+	// Keep idleTimeout long while populating 5 repos so slow git startup under
+	// -race or Windows never expires earlier entries before LRU eviction runs.
+	runner.catfile.idleTimeout = 30 * time.Second
 	defer runner.Close()
 
 	repos := make([]string, 5)
@@ -269,15 +271,39 @@ func TestCatFilePoolLRUEvictionAndIdleExpiry(t *testing.T) {
 		t.Fatalf("pool entries = %d, want 4", poolLen)
 	}
 
-	// Wait for idle timer expiry -> all remaining pooled workers must exit cleanly.
-	for i := 1; i < 5; i++ {
-		waitProcessGone(t, pids[i])
+	// Explicit eviction closes that repo's worker immediately.
+	runner.EvictCatFile(repos[1])
+	waitProcessGone(t, pids[1])
+	if got := pooledWorkerPID(runner, repos[1], catFileModeBatch); got != 0 {
+		t.Fatalf("repo 1 worker still pooled after EvictCatFile: pid %d", got)
 	}
+
+	// Shorten idle timeout and touch remaining repos to arm fast expiry timers.
 	runner.catfile.mu.Lock()
-	poolLen = len(runner.catfile.entries)
+	runner.catfile.idleTimeout = 80 * time.Millisecond
 	runner.catfile.mu.Unlock()
+	for i := 2; i < 5; i++ {
+		if _, err := runner.CatFileBatch(t.Context(), repos[i], []string{oids[i]}, 1024); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Wait for idle timer expiry -> all remaining pooled workers must exit cleanly.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		runner.catfile.mu.Lock()
+		poolLen = len(runner.catfile.entries)
+		runner.catfile.mu.Unlock()
+		if poolLen == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	if poolLen != 0 {
 		t.Fatalf("pool entries after idle expiry = %d, want 0", poolLen)
+	}
+	for i := 2; i < 5; i++ {
+		waitProcessGone(t, pids[i])
 	}
 
 	// Cancelled context returns promptly.

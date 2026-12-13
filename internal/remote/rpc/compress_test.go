@@ -24,10 +24,16 @@ type wireRecorder struct {
 }
 
 func (w *wireRecorder) Write(p []byte) (int, error) {
+	// Record before writing so synchronous net.Pipe readers cannot unblock and
+	// inspect headers() before the written bytes are appended.
+	w.mu.Lock()
+	start := w.written.Len()
+	w.written.Write(p)
+	w.mu.Unlock()
 	n, err := w.ReadWriteCloser.Write(p)
-	if n > 0 {
+	if n < len(p) {
 		w.mu.Lock()
-		w.written.Write(p[:n])
+		w.written.Truncate(start + n)
 		w.mu.Unlock()
 	}
 	return n, err

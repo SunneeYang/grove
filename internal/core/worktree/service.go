@@ -196,7 +196,7 @@ func parseEntry(entry string) (model.WorktreeInfo, bool) {
 		key, value, _ := strings.Cut(field, " ")
 		switch key {
 		case "worktree":
-			info.Path = value
+			info.Path = filepath.Clean(value)
 		case "HEAD":
 			if strings.Trim(value, "0") != "" {
 				info.HeadSHA = value
@@ -473,6 +473,7 @@ func (s *Service) SafeRemove(ctx context.Context, repoPath, worktreePath string,
 			_, pruneErr := s.runner.Run(ctx, repoPath, "worktree", "prune")
 			err = errors.Join(err, pruneErr)
 		}()
+		s.runner.EvictCatFile(info.Path)
 		if _, err := s.runner.Run(ctx, repoPath, append(args, "--", info.Path)...); err != nil {
 			return err
 		}

@@ -232,6 +232,43 @@ func (p *catFilePool) expire(target *catFileRepoEntry, gen uint64) {
 	batchW.close(false)
 }
 
+func (p *catFilePool) evict(repoKey string) {
+	var toClose []*catFileWorker
+	p.mu.Lock()
+	targetInfo, targetErr := os.Stat(repoKey)
+	for i := len(p.entries) - 1; i >= 0; i-- {
+		e := p.entries[i]
+		match := e.repoKey == repoKey
+		if !match && targetErr == nil {
+			if info, err := os.Stat(e.repoKey); err == nil && os.SameFile(info, targetInfo) {
+				match = true
+			}
+		}
+		if !match {
+			continue
+		}
+		if e.timer != nil {
+			e.timer.Stop()
+			e.timer = nil
+		}
+		if e.check != nil {
+			toClose = append(toClose, e.check)
+			e.check = nil
+		}
+		if e.batch != nil {
+			toClose = append(toClose, e.batch)
+			e.batch = nil
+		}
+		copy(p.entries[i:], p.entries[i+1:])
+		p.entries[len(p.entries)-1] = nil
+		p.entries = p.entries[:len(p.entries)-1]
+	}
+	p.mu.Unlock()
+	for _, w := range toClose {
+		w.close(false)
+	}
+}
+
 func (p *catFilePool) closeAll() {
 	var toClose []*catFileWorker
 	p.mu.Lock()
@@ -297,6 +334,15 @@ func startCatFileWorker(repo, repoKey string, mode catFileMode, paths *pathCache
 		mode:      mode,
 		indexInfo: indexInfo,
 	}, nil
+}
+
+// EvictCatFile closes any idle pooled cat-file workers for repo so removing a
+// worktree or temporary directory on Windows is not blocked by an open CWD.
+func (r *Runner) EvictCatFile(repo string) {
+	if r == nil || r.catfile == nil || repo == "" {
+		return
+	}
+	r.catfile.evict(filepath.Clean(repo))
 }
 
 // CatFileBatchCheck queries object metadata using a pooled persistent

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -444,6 +445,9 @@ func TestMergeConflictInLinkedWorktree(t *testing.T) {
 	f := newBranchFixture(t)
 	repo := f.repo()
 	name := "file\twith\nwhitespace"
+	if runtime.GOOS == "windows" {
+		name = "file with whitespace"
+	}
 	f.commit(repo, name, "shared")
 	worktree := filepath.Join(t.TempDir(), "linked tree")
 	f.git(repo, "worktree", "add", "-b", "topic", worktree)
@@ -1097,6 +1101,7 @@ func TestDeleteTagReportsPartialFailure(t *testing.T) {
 func newBranchFixture(t *testing.T) branchFixture {
 	t.Helper()
 	runner := gitexec.NewRunner(2)
+	t.Cleanup(runner.Close)
 	bus := eventbus.New()
 	events, unsubscribe := bus.Subscribe(32)
 	t.Cleanup(unsubscribe)
@@ -1138,7 +1143,7 @@ func (f branchFixture) remotePair() (repo, upstream string) {
 	f.git(upstream, "remote", "add", "origin", bare)
 	f.git(upstream, "push", "origin", "main")
 	repo = f.t.TempDir()
-	f.git(repo, "clone", "--template=", bare, ".")
+	f.git(repo, "clone", "-c", "core.autocrlf=false", "--template=", bare, ".")
 	f.configure(repo)
 	f.git(repo, "config", "pull.ff", "true")
 	return repo, upstream
