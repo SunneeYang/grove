@@ -91,10 +91,10 @@ func TestDiffLimitsAndBinary(t *testing.T) {
 	cfg.Diff.MaxFileBytes = 512
 	cfg.Diff.MaxFileLines = 20
 	repo, git, service := testRepo(t, cfg)
-	for _, name := range []string{"many-lines.txt", "long-line.txt", "binary.bin", "nul.txt"} {
+	for _, name := range []string{"many-lines.txt", "long-line.txt", "binary.bin", "nulbyte.txt"} {
 		writeFile(t, repo, name, "old\n")
 	}
-	writeFile(t, repo, ".gitattributes", "nul.txt diff\n")
+	writeFile(t, repo, ".gitattributes", "nulbyte.txt diff\n")
 	git("add", ".")
 	git("commit", "-m", "initial")
 	writeFile(t, repo, "many-lines.txt", strings.Repeat("x\n", 40))
@@ -102,7 +102,7 @@ func TestDiffLimitsAndBinary(t *testing.T) {
 	writeFile(t, repo, "long-line.txt", long)
 	writeFile(t, repo, "new-long.txt", long)
 	writeFile(t, repo, "binary.bin", "\x00tracked binary")
-	writeFile(t, repo, "nul.txt", "\x00explicit text attribute")
+	writeFile(t, repo, "nulbyte.txt", "\x00explicit text attribute")
 	for _, name := range []string{"many-lines.txt", "long-line.txt", "new-long.txt"} {
 		collapsed, err := service.GetFileDiff(t.Context(), repo, name, DiffOptions{Highlight: true})
 		if err != nil || !collapsed.TooLarge || !collapsed.Truncated || len(collapsed.Hunks) != 0 || collapsed.Raw != "" {
@@ -118,7 +118,7 @@ func TestDiffLimitsAndBinary(t *testing.T) {
 			t.Fatalf("untracked long line size = %d/%d", forced.FileBytes, forced.TotalLines)
 		}
 	}
-	for _, name := range []string{"binary.bin", "nul.txt"} {
+	for _, name := range []string{"binary.bin", "nulbyte.txt"} {
 		got, err := service.GetFileDiff(t.Context(), repo, name, DiffOptions{Force: true, Highlight: true})
 		if err != nil || !got.IsBinary || len(got.Hunks) != 0 {
 			t.Fatalf("binary %s = %#v, err = %v", name, got, err)
@@ -190,6 +190,9 @@ func TestStageAndUnstageHunks(t *testing.T) {
 	repo, git, service := testRepo(t, nil)
 	ctx := t.Context()
 	name := "quoted café\tline\nname.txt"
+	if runtime.GOOS == "windows" {
+		name = "quoted café line name.txt"
+	}
 	middle := strings.Repeat("unchanged\n", 12)
 	base := "old first\n" + middle + "old last"
 	changed := "new first\n" + middle + "new last"

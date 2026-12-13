@@ -142,7 +142,7 @@ func TestScanAllAndRefresh(t *testing.T) {
 	}
 
 	f.git(repo, "reset", "--hard", "HEAD")
-	if err := os.Remove(filepath.Join(repo, "untracked\nfile")); err != nil {
+	if err := os.Remove(filepath.Join(repo, untrackedName)); err != nil {
 		t.Fatal(err)
 	}
 	f.git(repo, "checkout", "--detach")

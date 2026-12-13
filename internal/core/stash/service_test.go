@@ -173,7 +173,7 @@ func TestStashFileDiffUsesCommitDiffLimitsAndHighlights(t *testing.T) {
 		t.Fatalf("force load = %d bytes, too large %v, %v", forced.FileBytes, forced.TooLarge, err)
 	}
 	var previews []string
-	previewDiff, err := svc.GetFileDiff(ctx, f.repo, ref, "nested\tname\n.txt", diff.DiffOptions{
+	previewDiff, err := svc.GetFileDiff(ctx, f.repo, ref, specialName, diff.DiffOptions{
 		Highlight: true,
 		PublishPreview: func(d model.FileDiff) {
 			previews = append(previews, d.Status)
@@ -269,9 +269,12 @@ type stashFixture struct {
 
 func newStashFixture(t *testing.T) stashFixture {
 	t.Helper()
+	repo := t.TempDir()
 	runner := gitexec.NewRunner(2)
+	// Register after t.TempDir so LIFO cleanup closes pooled git processes
+	// before Windows removes the temp repo directory.
 	t.Cleanup(runner.Close)
-	f := stashFixture{t: t, repo: t.TempDir(), runner: runner, service: NewService(runner, nil, nil)}
+	f := stashFixture{t: t, repo: repo, runner: runner, service: NewService(runner, nil, nil)}
 	f.git("init", "--initial-branch=main", "--template=")
 	f.git("config", "user.name", "Grove Test")
 	f.git("config", "user.email", "grove@example.test")
