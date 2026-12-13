@@ -1,0 +1,71 @@
+name: Mobile Build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'cmd/grove-mobile/**'
+      - 'internal/mobile/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/mobile-build.yml'
+  pull_request:
+    paths:
+      - 'cmd/grove-mobile/**'
+      - 'internal/mobile/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/mobile-build.yml'
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: mobile-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  android-apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build Android ARM64 APK
+        run: |
+          make bin/mygo
+          ./bin/mygo doctor || true
+          ./bin/mygo build -platform android/arm64 -o "$PWD/dist/mobile" ./cmd/grove-mobile
+          ls -lh dist/mobile/android/grove-mobile-*.apk
+
+  ios-simulator:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build iOS Simulator app
+        run: |
+          make bin/mygo
+          ./bin/mygo doctor || true
+          ./bin/mygo build -platform ios/simulator -o "$PWD/dist/mobile" ./cmd/grove-mobile
+          test -d dist/mobile/ios-simulator/Grove.app
+          ls -lh dist/mobile/ios-simulator/

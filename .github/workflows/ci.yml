@@ -59,6 +59,28 @@ jobs:
           make vet
           make test TEST_PKGS='./cmd/grove-gui/...'
 
+  go-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet, test internal packages, and build Windows binaries
+        shell: bash
+        run: |
+          git lfs --version
+          GRAMMAR_TAGS="$(awk -F' := ' '/^GRAMMAR_TAGS :=/{print $2; exit}' Makefile)"
+          go vet -tags "$GRAMMAR_TAGS" ./...
+          go test -tags "$GRAMMAR_TAGS" ./internal/...
+          mkdir -p bin
+          CGO_ENABLED=0 go build -trimpath -tags "$GRAMMAR_TAGS" -ldflags="-s -w" -o bin/grove.exe ./cmd/grove
+          CGO_ENABLED=0 go build -trimpath -tags "$GRAMMAR_TAGS mygo_noinspector" -ldflags="-H=windowsgui -s -w -X github.com/egoist/mygo.production=1" -o bin/grove-gui.exe ./cmd/grove-gui
+
   vscode:
     runs-on: ubuntu-latest
     permissions:
