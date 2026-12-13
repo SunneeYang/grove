@@ -126,16 +126,7 @@ func historyListView(p theme.Palette, st *UIState, state mobile.State, act mobil
 		return
 	}
 
-	maxLanes := 1
-	for _, item := range state.Graph {
-		if item.Graph != nil && item.Graph.ActiveLanes > maxLanes {
-			maxLanes = item.Graph.ActiveLanes
-		}
-	}
-	graphW := min(float32(64), max(float32(30), float32(maxLanes)*12+12))
-	if unfolded {
-		graphW = min(graphW, 42)
-	}
+	graphW, graphPitch := mobileGraphMetrics(state.Graph, unfolded)
 	rowH := float32(64)
 	if unfolded {
 		rowH = 56
@@ -175,7 +166,7 @@ func historyListView(p theme.Palette, st *UIState, state mobile.State, act mobil
 					}
 					gRow := c.Graph
 					ui.Box().Style(s.Width(graphW), s.Height(rowH), s.NoShrink(true)).Draw(func(painter *ui.Painter, r ui.Rect) {
-						paintMobileCommitGraph(painter, r, gRow, bg, p.GraphLanes)
+						paintMobileCommitGraph(painter, r, gRow, graphPitch, bg, p.GraphLanes)
 					})
 					ui.Column().Style(
 						s.Grow(1), s.MinWidth(0), s.Height(rowH), s.Justify(s.Center), s.Gap(4),
@@ -464,71 +455,90 @@ func commitActionChip(p theme.Palette, label string, disabled bool, onClick func
 	})
 }
 
-func paintMobileCommitGraph(painter *ui.Painter, r ui.Rect, row *model.CommitGraphRow, bg s.Color, colors [8]s.Color) {
+func mobileGraphMetrics(graph []model.CommitItem, unfolded bool) (graphW, pitch float32) {
+	maxLanes := 1
+	for _, item := range graph {
+		if item.Graph != nil && item.Graph.ActiveLanes > maxLanes {
+			maxLanes = item.Graph.ActiveLanes
+		}
+	}
+	graphW = min(float32(64), max(float32(30), float32(maxLanes)*12+12))
+	if unfolded {
+		graphW = min(graphW, 42)
+	}
+	pitch = float32(12)
+	if maxLanes > 1 {
+		pitch = min(pitch, max(6, (graphW-16)/float32(maxLanes-1)))
+	}
+	return graphW, pitch
+}
+
+func paintMobileCommitGraph(painter *ui.Painter, r ui.Rect, row *model.CommitGraphRow, pitch float32, bg s.Color, colors [8]s.Color) {
 	if row == nil {
-		cx, mid := r.X+12, r.Y+r.H/2
+		cx, mid := r.X+8, r.Y+r.H/2
 		col := colors[0]
 		painter.Line(cx, r.Y, cx, r.Y+r.H, 1.75, col)
 		painter.Fill(ui.Rect{X: cx - 5, Y: mid - 5, W: 10, H: 10}, bg, 5)
 		painter.Fill(ui.Rect{X: cx - 3.5, Y: mid - 3.5, W: 7, H: 7}, col, 3.5)
 		return
 	}
-	pitch := float32(12)
-	if row.ActiveLanes > 1 {
-		pitch = min(pitch, max(6, (r.W-16)/float32(row.ActiveLanes-1)))
+	if pitch <= 0 {
+		pitch = 12
 	}
 	x := func(lane int) float32 { return r.X + 8 + float32(lane)*pitch }
 	mid := r.Y + r.H/2
 
-	type edgeGroup struct {
-		y0, y1 float32
-		items  []model.GraphEdge
-	}
-	groups := []edgeGroup{
-		{r.Y, r.Y + r.H, row.Passing},
-		{r.Y, mid, row.Incoming},
-		{mid, r.Y + r.H, row.Outgoing},
-	}
-	var curves [8]ui.Path
-	var drawn [8]bool
-	for _, g := range groups {
-		for _, e := range g.items {
-			x0, x1 := x(e.FromLane), x(e.ToLane)
-			ci := absInt(e.Color) % len(colors)
-			if x0 == x1 {
-				painter.Line(x0, g.y0-0.5, x0, g.y1+0.5, 1.75, colors[ci])
-				continue
+	painter.Clip(r, 0, func() {
+		type edgeGroup struct {
+			y0, y1 float32
+			items  []model.GraphEdge
+		}
+		groups := []edgeGroup{
+			{r.Y, r.Y + r.H, row.Passing},
+			{r.Y, mid, row.Incoming},
+			{mid, r.Y + r.H, row.Outgoing},
+		}
+		var curves [8]ui.Path
+		var drawn [8]bool
+		for _, g := range groups {
+			for _, e := range g.items {
+				x0, x1 := x(e.FromLane), x(e.ToLane)
+				ci := absInt(e.Color) % len(colors)
+				if x0 == x1 {
+					painter.Line(x0, g.y0-0.5, x0, g.y1+0.5, 1.75, colors[ci])
+					continue
+				}
+				bend := (g.y0 + g.y1) / 2
+				curves[ci].Cap(ui.RoundCap).MoveTo(x0, g.y0).CubeTo(x0, bend, x1, bend, x1, g.y1)
+				drawn[ci] = true
 			}
-			bend := (g.y0 + g.y1) / 2
-			curves[ci].Cap(ui.RoundCap).MoveTo(x0, g.y0).CubeTo(x0, bend, x1, bend, x1, g.y1)
-			drawn[ci] = true
 		}
-	}
-	for i, ok := range drawn {
-		if ok {
-			painter.StrokePath(&curves[i], 1.75, colors[i])
+		for i, ok := range drawn {
+			if ok {
+				painter.StrokePath(&curves[i], 1.75, colors[i])
+			}
 		}
-	}
-	if row.Lane < 0 {
-		return
-	}
-	cx := x(row.Lane)
-	col := colors[absInt(row.Color)%len(colors)]
-	circle := func(rad float32) ui.Rect {
-		return ui.Rect{X: cx - rad, Y: mid - rad, W: 2 * rad, H: 2 * rad}
-	}
-	switch {
-	case row.IsHead:
-		painter.Fill(circle(6.5), bg, 6.5)
-		painter.Border(circle(5.5), col, 1.75, 5.5)
-		painter.Fill(circle(2.5), col, 2.5)
-	case row.IsMerge:
-		painter.Fill(circle(5.5), bg, 5.5)
-		painter.Border(circle(4.2), col, 1.75, 4.2)
-	default:
-		painter.Fill(circle(5), bg, 5)
-		painter.Fill(circle(3.5), col, 3.5)
-	}
+		if row.Lane < 0 {
+			return
+		}
+		cx := x(row.Lane)
+		col := colors[absInt(row.Color)%len(colors)]
+		circle := func(rad float32) ui.Rect {
+			return ui.Rect{X: cx - rad, Y: mid - rad, W: 2 * rad, H: 2 * rad}
+		}
+		switch {
+		case row.IsHead:
+			painter.Fill(circle(6.5), bg, 6.5)
+			painter.Border(circle(5.5), col, 1.75, 5.5)
+			painter.Fill(circle(2.5), col, 2.5)
+		case row.IsMerge:
+			painter.Fill(circle(5.5), bg, 5.5)
+			painter.Border(circle(4.2), col, 1.75, 4.2)
+		default:
+			painter.Fill(circle(5), bg, 5)
+			painter.Fill(circle(3.5), col, 3.5)
+		}
+	})
 }
 
 func absInt(v int) int {
