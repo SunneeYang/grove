@@ -2,8 +2,8 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-APP_VERSION="${VERSION:-0.6.1}"
-APP_BUILD="${BUILD_NUMBER:-7}"
+APP_VERSION="${VERSION:-0.7.0}"
+APP_BUILD="${BUILD_NUMBER:-8}"
 APP_ARCH="${APP_ARCH:-$(go env GOARCH)}"
 APP_BIN="${APP_BIN:-bin/grove-gui}"
 APP_OUT="${APP_OUT:-dist/Grove.app}"
