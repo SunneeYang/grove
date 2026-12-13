@@ -90,9 +90,9 @@
 ## 4. 总体架构：无头应用层与多端展示彻底解耦
 
 ### 4.1 依赖方向规则（`internal/arch_test.go` 强制守卫）
-- `cmd/grove-gui`（桌面 GUI）、`cmd/grove`（TUI + CLI + `serve --stdio` Sidecar + `remote-serve`）与 `extensions/vscode`（经 JSON-RPC 2.0 调用 `grove serve`）共同建立在 `internal/app`、`internal/remote/runtime` 与 `internal/core/*` 之上。
+- `cmd/grove-gui`（桌面 GUI）、`cmd/grove-mobile`（iOS / Android 原生移动端，经 `internal/mobile` 控制器）、`cmd/grove`（TUI + CLI + `serve --stdio` Sidecar + `remote-serve`）与 `extensions/vscode`（经 JSON-RPC 2.0 调用 `grove serve`）共同建立在 `internal/app`、`internal/remote/runtime` 与 `internal/core/*` 之上。
 - `internal/core/*`、`internal/app/*` 与 `internal/remote/*` **严禁** `import` 任何 `mygo`、`bubbletea`、`lipgloss` 或 `grove/cmd` 包（`TestCoreDoesNotImportUI` / `TestAppDoesNotImportUI` / `TestRemoteDoesNotImportUI` 强制校验）。
-- `internal/core/*` **严禁**反向依赖 `internal/remote/*`（`TestCoreDoesNotImportRemote`）；前端层（GUI / TUI / CLI / Sidecar）**必须**经由共享控制层 `internal/remote/runtime` 管理远程连接，严禁直接耦合底层传输包（`TestFrontendsUseRemoteRuntime`）。
+- `internal/core/*` **严禁**反向依赖 `internal/remote/*`（`TestCoreDoesNotImportRemote`）；前端层（GUI / Mobile / TUI / CLI / Sidecar）**必须**经由共享控制层 `internal/remote/runtime` 管理远程连接，严禁直接耦合底层传输包（`TestFrontendsUseRemoteRuntime`）。
 - `cmd/*` 与 `internal/app/*` **严禁**直接通过 `os/exec` 调用 `"git"` 或 `"git-lfs"`，所有 Git/LFS 能力必须经由 `internal/core/*` 与 `gitexec.Runner` 执行（`TestCommandsUseCoreForGit`）。
 - 严禁引入 `libgit2`、`git2go` 或 cgo（`TestNoLibgit2Modules`）；桌面 GUI 保持零 WebView。
 
@@ -103,14 +103,16 @@ grove/
 ├── go.mod                              # module grove (Go 1.27.4+, mygo, gotreesitter, chroma, bubbletea)
 ├── Makefile                            # GRAMMAR_TAGS (18 MIT grammars), build, build-linux, build-windows, app, dmg, release, test, vscode-{build,test,vsix,publish}
 ├── .github/workflows/
+│   ├── ci.yml                          # Go vet/test (-race) 与 VS Code Extension 自动化 CI
 │   └── publish-vscode.yml              # GitHub Actions OIDC Trusted Publishing（4 平台 VSIX 自动发布至 Marketplace & Open VSX）
 ├── DESIGN.md / DESIGN_VISUAL.md / DESIGN_TUI.md / DESIGN_VSCODE.md
 ├── assets/icon/                        # Grove.svg & 10-slot Grove.icns (Vibrant Teal Twin-Pine + Amber Sun)
 ├── docs/
+│   ├── DESIGN_MOBILE.md                # Grove Mobile 移动端（iOS / Android / 折叠屏）交互、视觉与自适应架构规范（已实现）
 │   ├── DESIGN_REMOTE_HOSTS.md          # 多主机远程控制面架构与协议规范（已实现）
 │   ├── DESIGN_REMOTE_UI.md             # 多主机远程控制面 UI/UX 规范（已实现）
 │   ├── adr/                            # 架构决策记录（ADR）
-│   └── images/                         # Dark & Light showcase screenshots
+│   └── images/                         # Dark & Light showcase screenshots（Desktop / VS Code / TUI / Mobile）
 ├── scripts/                            # build-icon.sh, fetch-bundled-git.sh, package-app.sh, package-dmg.sh, package-release.sh, package-vscode.sh, publish-vscode.sh
 ├── internal/
 │   ├── arch_test.go                    # 架构边界、零 UI 依赖、远程控制层委托与 Git 执行守卫自动化测试
@@ -121,14 +123,15 @@ grove/
 │   │   ├── cache.go, loader.go         # WorktreeCache, DiffCache[M], CommitFilesCache, LoadRepoSnapshot/Tags/ScanOperations
 │   │   ├── diff_layout.go, table_view.go, trees.go, workspace_filter.go
 │   │   └── checkout.go, branch_ops.go, lfs.go
+│   ├── mobile/                         # 移动端纯 Go 远端控制器（沙盒配置、改动摘要核验、只读/写入操作与弱网紧凑选项）
 │   ├── remote/                         # 多主机远程控制面（纯 Go，零 UI 依赖）
-│   │   ├── rpc/                        # 双向多路复用帧协议、流式预览与 ctx 取消透传
+│   │   ├── rpc/                        # 双向多路复用帧协议、协商式帧级 Deflate 压缩、分片写超时重置、流式预览与 ctx 取消透传
 │   │   ├── pathguard/                  # 服务端根目录防逃逸守卫与 Peer 子集收窄（RestrictToSubset）
 │   │   ├── netscan/                    # 本机局域网可信网卡扫描
 │   │   ├── peer/                       # mTLS 配对邀请、证书指纹绑定与客户端撤销
 │   │   ├── ssh/                        # Linux SSH 探测、Ed25519 验签上传、复用与 JumpServer 兼容引导
-│   │   ├── server/ & client/           # 远端 RPC 服务端（含 Unix Daemon 与 live UpdateRoots）与代理客户端
-│   │   └── runtime/                    # 四端共享多主机运行时管理器（会话、重连、可见性过滤与批量同步）
+│   │   ├── server/ & client/           # 远端 RPC 服务端（含 Unix Daemon、Slim Wire 裁剪与 live UpdateRoots）与代理客户端（含本地水合与弱网心跳宽限）
+│   │   └── runtime/                    # 五端共享多主机运行时管理器（含 RemoteOnly、Pause()/ResumeNow() 移动生命周期、可见性过滤与批量同步）
 │   └── core/
 │       ├── model/                      # RepoSummary, WorktreeInfo, FileDiff, StructuralDiff, ImageDiff, TableDiff, Event
 │       ├── eventbus/                   # 线程安全异步发布/订阅总线
@@ -145,7 +148,8 @@ grove/
 │       ├── lfs/                        # git-lfs 状态、指针解析、单文件 Pull、Track/Untrack、Locks/Lock/Unlock 与 Prune
 │       └── health/                     # .git/LFS 体检、允许列表隐藏 Refs 清理、大仓提速配置与 GC
 ├── cmd/
-│   ├── grove-gui/                      # MyGo 原生桌面 GUI（macOS Metal + Windows 预览，多主机侧栏减噪、Remote/Git & Auth 设置页、AskPass 弹窗）
+│   ├── grove-gui/                      # MyGo 原生桌面 GUI（macOS Metal + Windows 预览，多主机侧栏减噪、Remote/Git & Auth 设置页、二维码配对与 AskPass 弹窗）
+│   ├── grove-mobile/                   # MyGo 原生移动端（Android / iOS 直板机与折叠屏自适应、工作区抽屉 + 历史优先 3-Tab 工作台、扫码 mTLS 配对与 4 套富媒体 Diff 透镜）
 │   └── grove/                          # Bubble Tea TUI + 脚本 CLI（含 --host）+ serve.go (VS Code Sidecar) + remote_serve.go (Peer/SSH 远端服务)
 └── extensions/vscode/                  # VS Code / Cursor / Windsurf / Antigravity 扩展（sunneeyang.grove-git：Col 1 多主机原生树 + React 19 Workbench & 4 Diff 透镜）
 ```
@@ -247,6 +251,7 @@ listen_addrs = []
 - **桌面 GUI（`cmd/grove-gui`，详参见 [DESIGN_VISUAL.md](DESIGN_VISUAL.md) 与 [docs/DESIGN_REMOTE_UI.md](docs/DESIGN_REMOTE_UI.md)）**：Grove *"Quiet Precision"* 3 栏布局（`Workspace Tree` × `Repo Navigator` × `Main Stage`），支持 macOS Metal 原生（含侧边栏 Vibrancy）与 Windows 预览，配备单行 `SubHeaderHeight` 持久化可搜索 `Host Scope` 切换器（6+ 主机筛选与 `Clear host scope`）、合并 `Sync` + `View` 操作按钮、分体式总数与琥珀脏数计数、悬停 `Focus`、Uplink Blue 远端上下文护栏（顶栏 `2px` 蓝条、蓝色远端主机胶囊、Col 2 远端主机前缀、Peer 直出 `Copy Path` / SSH `Remote SSH ▾` / Local `Open In ▾` 与持久化 Remote Quick Popover）、3 组 6 页设置中心（`Workspace` [`Hosts & Roots`, `Git & Auth`]、`Workflow` [`Workflow & Diff`, `Health & Scanning`]、`App` [`Appearance`, `Shortcuts`]）及面板内 Master-Detail 主机详情（含每主机隐藏项恢复）、渐进式披露与零卡片套卡片、全局 `⌘K` 命令面板、斜杠分支折叠树、锚定式分支拖拽 Merge/Rebase Popover、7 图标 Diff 工具栏、8 槽表格布局环缓存与懒加载 FindBar 渲染管线。
 - **终端 TUI + CLI（`cmd/grove`，详参见 [DESIGN_TUI.md](DESIGN_TUI.md)）**：3 档响应式 Quiet Precision 终端驾驶舱（Wide ≥132 / Medium 96–131 / Narrow <96），涵盖多主机 4 层树、可滚动 `@` Host Switcher 弹窗（`j/k` 移动、`Enter` 选择、`0` 重置全部、`Esc/q` 关闭）、紧凑 `Repos` + 防截断 `[@All · Nh]` / `[@Host…]` 作用域徽章、跨 Dark/Light/`NO_COLOR` 的 Uplink Blue `HostRemoteBadge` 远端提示、对齐 GUI 的 6 页设置中心（支持渐进式披露）、置顶 `*` / 分组与活跃度排序 `s` / 隐藏仓与组 `x` + 折叠隐藏抽屉 / 全折叠展开 `-`+`+`、`Ctrl+K`/`:` 命令面板、全量鼠标交互、validated `refRowsCache` 与单遍 ANSI 宽度拟合、SSH 显式同意确认框与 AskPass 遮罩浮层，以及支持 `--host <id>` 的 `status / dirty / fetch / health / clean` 与 `serve / remote-serve` 子命令。
 - **VS Code 系扩展（`extensions/vscode/`，详参见 [DESIGN_VSCODE.md](DESIGN_VSCODE.md)）**：以 `sunneeyang.grove-git` 发布至 Marketplace 与 Open VSX（GitHub Actions OIDC 自动发布 4 平台 VSIX），采用 Plan C「1 + 2」无缝三栏（Col 1 原生多主机 `Workspaces & Worktrees` 树，含 Host Scope、分组/活跃度排序、置顶区、隐藏仓/分组与折叠隐藏抽屉 + 主编辑区单例 React 19 `Grove Workbench` / 独立富 Diff 透镜），通过 `grove serve --stdio` JSON-RPC 2.0 驱动，配备 `--g-host-remote` Uplink Blue 顶部 `2px` 护栏与 `TopToolbar`/`RepoNavigator` 蓝色远端徽章、统一双标签 `ControlSettingsPanel`（`Hosts & Sharing` | `Git & Auth`，远端电脑优先、Peer 共享关闭态折叠、认证抽屉按需展开、齐平细线行）、非全文件 96.2% Diff 载荷裁剪、16 槽热缓存 + 写操作精确失效、O(1) 分块帧解析、两阶段 `diff.preview` 渐进渲染与流式首帧（`0.5 ms`）。
+- **原生移动端（`cmd/grove-mobile` + `internal/mobile`，详参见 [docs/DESIGN_MOBILE.md](docs/DESIGN_MOBILE.md)）**：全栈 Go + MyGo Native UI（零 WebView、零本地 `git` 执行、不启用本地 Tree-sitter），支持 Android / iOS 直板机（`Compact <600dp`）与折叠屏展开内屏（`Unfolded ≥600dp`，含可拖拽分隔条与一键全幅 Diff）。采用对齐桌面端的**工作区抽屉（Col 1）+ 历史优先单仓 3-Tab（历史 / 改动 / 分支）**交互，支持扫码 mTLS 配对、系统密钥存储保护私钥、前后台 `Pause()/ResumeNow()` 连接礼仪、帧级 Deflate + Slim Wire 弱网优化、统一列距 8 色提交图、按 Hunk 暂存/丢弃、Commit/Amend/Push、分支/工作树/Stash 管理与反向 AskPass。
 
 ## 8. 安全护栏与测试策略
 1. **隐藏 Refs 双重保护**：仅删除匹配 `cleanable_ref_prefixes` 且不在受保护集合中的引用；`refs/heads/*`、`refs/remotes/*`、`refs/tags/*`、`refs/stash`、`refs/orca/*`、`refs/archive/*` 代码层硬编码保护。

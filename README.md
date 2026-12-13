@@ -11,22 +11,22 @@
 <h1 align="center">Grove</h1>
 
 <p align="center">
-  <strong>One headless Go Git engine. Four precision surfaces. Local &amp; Remote.</strong><br />
+  <strong>One headless Go Git engine. Five precision surfaces. Local &amp; Remote.</strong><br />
   Multi-host, multi-repo &amp; worktree control plane with built-in spreadsheet, image, and semantic AST diffs —<br />
-  delivered as a native Desktop GUI, VS Code family extension, Terminal TUI, and scriptable CLI.
+  delivered as a native Desktop GUI, Native Mobile app (Android &amp; iOS), VS Code family extension, Terminal TUI, and scriptable CLI.
 </p>
 
 <p align="center">
   <a href="https://github.com/SunneeYang/grove/releases/latest"><img src="https://img.shields.io/github/v/release/SunneeYang/grove?style=flat-square&amp;color=14B8A6&amp;labelColor=181A1F" alt="Latest Release" /></a>
-  <img src="https://img.shields.io/badge/Platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20CLI-0D9488?style=flat-square&amp;labelColor=181A1F" alt="macOS, Windows, and Linux CLI" />
-  <img src="https://img.shields.io/badge/Surfaces-GUI%20%C2%B7%20VS%20Code%20%C2%B7%20TUI%20%C2%B7%20CLI-0F766E?style=flat-square&amp;labelColor=181A1F" alt="Four Surfaces" />
+  <img src="https://img.shields.io/badge/Platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Android%20%C2%B7%20iOS-0D9488?style=flat-square&amp;labelColor=181A1F" alt="macOS, Windows, Linux, Android, and iOS" />
+  <img src="https://img.shields.io/badge/Surfaces-GUI%20%C2%B7%20Mobile%20%C2%B7%20VS%20Code%20%C2%B7%20TUI%20%C2%B7%20CLI-0F766E?style=flat-square&amp;labelColor=181A1F" alt="Five Surfaces" />
   <img src="https://img.shields.io/badge/Pure%20Go-CGO__ENABLED%3D0-334155?style=flat-square&amp;labelColor=181A1F" alt="Pure Go Zero cgo" />
   <img src="https://img.shields.io/badge/Tree--sitter-18%20MIT%20Grammars-334155?style=flat-square&amp;labelColor=181A1F" alt="18 MIT Tree-sitter Grammars" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0D9488?style=flat-square&amp;labelColor=181A1F" alt="MIT License" /></a>
 </p>
 
 <p align="center">
-  <a href="#four-surfaces-one-core">Surfaces</a> ·
+  <a href="#five-surfaces-one-core">Surfaces</a> ·
   <a href="#visual-tour">Tour</a> ·
   <a href="#core-capabilities">Capabilities</a> ·
   <a href="#vs-code-family-extension">VS Code</a> ·
@@ -60,7 +60,7 @@ Grove is built from first principles around **Quiet Precision**: zero idle polli
 
 ---
 
-## Four Surfaces, One Core
+## Five Surfaces, One Core
 
 Every surface shares the same `internal/app` workflows, `internal/remote/runtime` multi-host engine, bounded caches, `~/.config/grove/config.toml`, OS-keychain credentials, and interactive zero-extra-binary AskPass IPC.
 
@@ -68,7 +68,7 @@ Every surface shares the same `internal/app` workflows, `internal/remote/runtime
   <tr>
     <td width="50%" valign="top">
       <strong>Native Desktop GUI</strong> <sub>macOS Metal · Windows Preview</sub><br />
-      <p>Pure-Go <a href="https://github.com/egoist/mygo">MyGo</a> native GPU interface with zero WebView, macOS sidebar vibrancy, single-line searchable <code>All Hosts ▾</code> scope switcher, Uplink Blue remote guardrails, 3-group 6-tab Settings with in-pane host detail, <code>⌘K</code> palette, drag-to-branch Merge/Rebase, and bundled Git/LFS/GCM.</p>
+      <p>Pure-Go <a href="https://github.com/egoist/mygo">MyGo</a> native GPU interface with zero WebView, macOS sidebar vibrancy, single-line searchable <code>All Hosts ▾</code> scope switcher, Uplink Blue remote guardrails, QR pairing invitations for mobile, 3-group 6-tab Settings with in-pane host detail, <code>⌘K</code> palette, drag-to-branch Merge/Rebase, and bundled Git/LFS/GCM.</p>
     </td>
     <td width="50%" valign="top">
       <strong>VS Code Family Extension</strong> <sub>VS Code · Cursor · Windsurf · Antigravity</sub><br />
@@ -83,6 +83,12 @@ Every surface shares the same `internal/app` workflows, `internal/remote/runtime
     <td width="50%" valign="top">
       <strong>Scriptable CLI &amp; Remote Agent</strong> <sub>Automation · Linux SSH</sub><br />
       <p>Run <code>grove [--host &lt;id&gt;] status / dirty / fetch / health / clean</code> in shell pipelines, serve VS Code via <code>grove serve --stdio</code>, or host remote sessions via <code>grove remote-serve</code>.</p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <strong>Native Mobile App</strong> <sub>Android &amp; iOS · Phones &amp; Foldables · Pure Remote</sub><br />
+      <p>Pure-Go <a href="https://github.com/egoist/mygo">MyGo</a> native Metal / OpenGL ES client with zero local Git execution. Adapts seamlessly between phones (<code>&lt;600dp</code>) and unfolded foldables (<code>≥600dp</code> draggable split + focus Diff) using a desktop-aligned <strong>Workspace Drawer + History-first 3-tab workbench</strong> (<code>History</code> · <code>Changes</code> · <code>Refs</code>). Supports QR mTLS pairing with OS keystore private keys, weak-network frame deflate &amp; slim-wire hydration, hunk-level staging/discard, Commit/Amend/Push, Branch/Worktree/Stash ops, Code/AST, Table &amp; Image lenses, and interactive AskPass.</p>
     </td>
   </tr>
 </table>
@@ -140,6 +146,22 @@ Every surface shares the same `internal/app` workflows, `internal/remote/runtime
   </tr>
   <tr>
     <td width="50%">
+      <a href="docs/images/mobile-phone.png">
+        <img src="docs/images/mobile-phone.png" alt="Grove Mobile Phone — Workspace Drawer, History-first 3-tab workbench, and Hunk Code Diff" />
+      </a>
+      <p align="center"><strong>Grove Mobile — Phone Drawer, History &amp; Code Diff</strong><br /><sub>Desktop-aligned Workspace Drawer, 3-tab workbench (History · Changes · Refs) &amp; hunk-level AST/Code diff.</sub></p>
+    </td>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/mobile-fold-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/images/mobile-fold-light.png" />
+        <img src="docs/images/mobile-fold-dark.png" alt="Grove Mobile Foldable — Adaptive Split Workbench with Side-by-Side Diff and Inline Commit Composer" />
+      </picture>
+      <p align="center"><strong>Grove Mobile — Foldable Adaptive Split Workbench</strong><br /><sub>52dp navigation rail, draggable master-detail split, Side-by-Side diff &amp; inline commit composer (<a href="docs/images/mobile-fold-dark.png">Dark</a> · <a href="docs/images/mobile-fold-light.png">Light</a>).</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
       <a href="docs/images/tools-dark.png">
         <img src="docs/images/tools-dark.png" alt="Workflow and Diff Settings tab — Sync defaults, Diff display and auto-detected Open In apps" />
       </a>
@@ -159,7 +181,7 @@ Every surface shares the same `internal/app` workflows, `internal/remote/runtime
 ## Core Capabilities
 
 ### 1. Multi-Host Fleet, Sidebar Declutter & First-Class Worktrees
-- **Multi-Host Remote Control Plane** — Manage local checkouts alongside **macOS / Windows LAN Peers** (mTLS pairing with 6-digit invite code and validated multi-directory root subset scoping) and **Linux SSH servers** (pure-Go probe, Ed25519-verified agent bootstrap/reuse, `inotify` watching, Unix daemon reuse, and `~/.ssh/config` / `ProxyJump` / JumpServer support) from one unified `Host → Group → Repo → Worktree` tree across GUI, VS Code, TUI, and CLI (`--host`).
+- **Multi-Host Remote Control Plane &amp; Weak-Network Wire** — Manage local checkouts alongside **macOS / Windows LAN Peers** (mTLS pairing via 6-digit invite code or QR scan with validated multi-directory root subset scoping) and **Linux SSH servers** (pure-Go probe, Ed25519-verified agent bootstrap/reuse, `inotify` watching, Unix daemon reuse, and `~/.ssh/config` / `ProxyJump` / JumpServer support) from one unified `Host → Group → Repo → Worktree` tree across GUI, Mobile, VS Code, TUI, and CLI (`--host`). Negotiates frame-level **deflate compression**, **slim-wire stripping** with local graph/token hydration, compact table/image previews, chunk-aware write timers, and weak-network heartbeat grace.
 - **High-Signal Sidebar Organization** — Switch **Host Scope** (`All Hosts` or a single machine), **pin** frequent repos per host, toggle **Group vs. Activity** sorting, collapse/expand all groups, hide low-priority repos or entire directories (`hidden_repos` / `hidden_dirs`) with a collapsible recovery drawer, and edit multiple remote scan directories directly (preserving POSIX, `~/`, and Windows paths verbatim).
 - **Zero-Polling Event Watchers** — Native macOS `kqueue`, Windows `ReadDirectoryChangesW`, and Linux `inotify` `.git` watchers filter noisy agent checkpoint refs (`refs/orca/*`), refresh only touched repos, and prioritize interactive Git ops ahead of background scans.
 - **Worktree Lifecycle & Cancellable Fleet Sync** — Converged linked-worktree rows with `merged` / `prunable` badges, 16-slot warm switch cache, custom path templates, safe removal that guards dirty worktrees, plus scoped `Fetch All` / `Pull All FF` with live progress, one-click `Stop`, and clickable failure reports.
@@ -216,6 +238,7 @@ Built for **VS Code, Cursor, Windsurf, and Antigravity** (`sunneeyang.grove-git`
 | **Terminal TUI / CLI** | `grove-cli-v*-{darwin,windows}-{arch}.{tar.gz,zip}` | Extract `grove` / `grove.exe` onto your `PATH` |
 | **Linux CLI / Remote Agent** | `grove-cli-v*-linux-{amd64,arm64}.tar.gz` | Extract `grove` onto your `PATH` (or let Grove SSH bootstrap it automatically) |
 | **VS Code Family Extension** | `sunneeyang.grove-git` *(Marketplace · Open VSX · `.vsix`)* | Search **`Grove`** (`sunneeyang.grove-git`) in Extensions, or run `code --install-extension sunneeyang.grove-git` *(also works with `cursor` / `windsurf` / `antigravity-ide`)* |
+| **Android Mobile App** *(Preview)* | `grove-mobile-v*-android-arm64.apk` | Sideload ARM64 preview APK *(debug-signed)* and scan your desktop Grove QR pairing code over LAN or Tailscale |
 
 > **macOS Gatekeeper note**: Prebuilt `.app` bundles are ad-hoc signed. If blocked on first launch, run `xattr -dr com.apple.quarantine /Applications/Grove.app`.
 
@@ -235,6 +258,11 @@ bin/grove                   # Launch terminal cockpit
 # VS Code Family Extension (.vsix)
 make vscode-test            # Build sidecar + Host + React 19 Webview and run unit + live E2E suites
 make vscode-vsix            # Package dist/grove-vscode-v*-<platform>.vsix
+
+# Mobile App (Android / iOS Simulator via locked MyGo CLI)
+make bin/mygo
+./bin/mygo build -platform android/arm64 -o "$PWD/dist/mobile" ./cmd/grove-mobile
+./bin/mygo build -platform ios/simulator -o "$PWD/dist/mobile" ./cmd/grove-mobile
 ```
 
 ---
@@ -418,6 +446,7 @@ make vscode-vsix                      # Package platform VSIX (VSCODE_TARGET=dar
 ```
 
 - [Core Architecture & PRD (`DESIGN.md`)](DESIGN.md)
+- [Grove Mobile Spec (`docs/DESIGN_MOBILE.md`)](docs/DESIGN_MOBILE.md)
 - [Multi-Host Remote Architecture (`docs/DESIGN_REMOTE_HOSTS.md`)](docs/DESIGN_REMOTE_HOSTS.md)
 - [Multi-Host Remote UI/UX (`docs/DESIGN_REMOTE_UI.md`)](docs/DESIGN_REMOTE_UI.md)
 - [VS Code Family Extension Spec (`DESIGN_VSCODE.md`)](DESIGN_VSCODE.md)

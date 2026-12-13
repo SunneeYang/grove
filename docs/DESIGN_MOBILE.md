@@ -1,7 +1,7 @@
 # Grove Mobile — 移动端交互、视觉与自适应架构设计规范
 
-> **设计定稿 · 2026-12-12**　[原生应用](../cmd/grove-mobile) 与 [远程控制器](../internal/mobile) 已进入集成验证。本文记录目标交互，当前实现范围见第 7 节。
-> **适用范围**：`cmd/grove-mobile`（iOS / iPadOS / Android 常规直板机与折叠屏，含 **vivo X Fold3 Pro** 外屏 `21:9` 与展开内屏 `2480×2200`）、`internal/remote/runtime`（`RemoteOnly` 移动生命周期扩展）、桌面端配对二维码增量（`cmd/grove-gui`）\
+> **设计定稿 · 2026-12-13（v0.7.0）**　[原生应用](../cmd/grove-mobile) 与 [远程控制器](../internal/mobile) 已完成「工作区抽屉 + 历史优先 3-Tab」工作台重构、弱网 Deflate/Slim 协议优化与提交图统一列距修复，进入 v0.7.0 发布。
+> **适用范围**：`cmd/grove-mobile`（iOS / iPadOS / Android 常规直板机与折叠屏，含 **vivo X Fold3 Pro** 外屏 `21:9` 与展开内屏 `2480×2200`）、`internal/remote/runtime`（`RemoteOnly` 移动生命周期扩展）、`internal/remote/rpc` & `server`（帧级 Deflate 压缩、Slim Wire 裁剪与弱网心跳宽限）、桌面端配对二维码增量（`cmd/grove-gui`）\
 > **技术栈基线**：全栈 Go + MyGo Native UI（`github.com/egoist/mygo` Metal / OpenGL ES 原生渲染 + `ui/mobile` + 官方插件），零 `gomobile` / FFI 胶水、零新增跨端语言。\
 > **视觉来源**：严格继承 [DESIGN_VISUAL.md](../DESIGN_VISUAL.md)、[DESIGN_REMOTE_UI.md](DESIGN_REMOTE_UI.md) 与 [theme.go](../cmd/grove-gui/theme/theme.go) 的 *Quiet Precision* + *Uplink Blue* 精密仪器视觉体系。
 
@@ -9,9 +9,9 @@
 
 ## 设计定稿与双版取舍
 
-[打开离线交互原型](mobile-prototype.html)　·　[手机三屏](images/mobile-preview.png)　·　[主机、提交与历史](images/mobile-actions.png)　·　[展开内屏](images/mobile-fold.png)　·　[表格和图片](images/mobile-media.png)
+[手机端实绘三屏](images/mobile-phone.png)　·　[折叠屏展开（深色并排）](images/mobile-fold-dark.png)　·　[折叠屏展开（浅色分栏）](images/mobile-fold-light.png)　·　[早期离线原型](mobile-prototype.html)
 
-**手机上单手完成一次审阅，展开后连续检查多个仓库。** 在手机上选择主机和工作树，点文件进入全屏差异。展开时保留选中项，左侧直接切文件，右侧继续读。所有写操作都指向远端电脑上的工作树，只有明确选择推送才会更新上游。
+**对齐桌面端「历史优先 + 抽屉选仓」心智，手机上单手完成一次审阅，展开后连续检查多个仓库。** 通过左上角工作区抽屉（对应桌面 Col 1）选择任意主机和工作树后，直接落到单仓 3-Tab 工作台（默认**历史**，同屏切**改动**与**分支**）。展开时保留选中项与侧轨，左侧直接切提交/文件/分支，右侧实时联动 Diff 与可折叠提交栏。所有写操作都指向远端电脑上的工作树，只有明确开启推送才会更新上游。
 
 | 同一任务 | 早期 v2 | 中文交互初稿 | 最终选择 |
 | --- | --- | --- | --- |
@@ -55,7 +55,7 @@
 flowchart LR
     subgraph Mobile["cmd/grove-mobile (iOS / Android · MyGo Native UI)"]
         SHELL["Adaptive Shell<br/>Compact (&lt;600dp) | Unfolded (&ge;600dp)"]
-        VIEWS["Mobile Views &amp; Lenses<br/>Repos / Changes / Graph / Hosts / Diff"]
+        VIEWS["Mobile Views &amp; Lenses<br/>Workspace Drawer / History / Changes / Refs / Diff"]
         CTRL["internal/mobile.Controller<br/>App Sandbox Store + 系统密钥存储"]
         PLUGINS["MyGo Plugins<br/>camera(QR) · biometrics · Haptics · Power"]
         SHELL --> VIEWS --> CTRL
@@ -74,8 +74,8 @@ flowchart LR
         LNX["Linux Server<br/>grove remote-serve --listen"]
     end
 
-    RTM <-->|"TLS 1.3 + Ed25519 mTLS + Framed RPC"| MAC
-    RTM <-->|"TLS 1.3 + Ed25519 mTLS + Framed RPC"| LNX
+    RTM <-->|"TLS 1.3 + Ed25519 mTLS + Framed RPC (Deflate + Slim Wire)"| MAC
+    RTM <-->|"TLS 1.3 + Ed25519 mTLS + Framed RPC (Deflate + Slim Wire)"| LNX
 ```
 
 ### 2.2 架构守卫与现有代码协同
@@ -87,8 +87,11 @@ flowchart LR
 3. **沙盒存储与安全**　配置和客户端公钥证书保存在应用私有目录。客户端 Ed25519 私钥由 `mygo.Secrets` 接入 iOS Keychain 或 Android Keystore 保护的存储。密钥服务出错时停止相关操作，禁止回退到明文私钥文件。
 4. **跨端构建与包体积**：
    - 移动端构建默认**不启用** `grammar_subset` tag，自动命中 [treesitter_disabled.go](../internal/core/highlight/treesitter_disabled.go)（因为 AST/语法高亮全部在远端计算完成，手机只需渲染传回的 `model.HighlightToken` 与 `model.StructuralDiff`），保持包体轻盈。
-   - 桌面端保持 `CGO_ENABLED=0`；移动端由 `mygo build -platform ios|android` 接管各自工具链（iOS 经 Xcode clang，Android 经 NDK 按 16 KB 页对齐打包 `.aab`）。
+   - 桌面端保持 `CGO_ENABLED=0`；移动端由 `mygo build -platform ios|android` 接管各自工具链（iOS 经 Xcode clang，Android 经 NDK 按 16 KB 页对齐打包 `.aab` 与 ARM64 `.apk`）。
    - 共享主题与无窗口依赖的状态/视图工具逐步沉淀至内部共享包，避免与 `cmd/grove-gui` 漂移。
+5. **弱网与移动端流量优化（`v0.7.0`）**：
+   - `session.Hello` 协商帧级 `deflate` 压缩与 `slim` 精简协议：剥离冗余高亮 Token、已由预览流下发的图片/表格原始字节与服务端预构 `CommitItem.Graph`，客户端按需本地水合提交图并保留旧版兼容。
+   - 移动端拉取 Diff 默认开启紧凑表格、缩放图片预览与已知状态裁剪选项；RPC 写超时随分片进度重置，弱网下若存在入站读取活跃，心跳允许最多连续 3 次 ping 超时宽限而不误断连。
 
 ---
 
@@ -144,18 +147,18 @@ flowchart LR
 | **vivo X Fold3 Pro 内屏（展开横握）** | `8.03"` `2200×2480` 转置 | 约 `827×733dp` 或 `945×838dp` | **`Unfolded`（`≥ 600dp`）** |
 
 ### 4.2 模式 A：`Compact`（`width < 600dp` — 外屏与直板机）
-- **顶层导航**　[自适应外壳](../cmd/grove-mobile/views/shell.go) 绘制 56dp 高的底栏并避让安全区。四个入口为「仓库」「改动」「历史」「主机」，改动页带文件数角标。
-- **单栈钻取**　用页签和选中项决定显示的页面。返回按钮与系统返回键逐层退出文件、提交详情或对话框。
-- **Diff 全高阅读**　从改动或历史进入文件时收起底栏。工作区差异底部提供前后文件与暂存操作，历史差异仅提供只读浏览和返回。
-- **单手控制重心**　主机切换、配对、凭据与提交使用[底部抽屉](../cmd/grove-mobile/views/sheets.go)。软键盘改变安全区时只调整可视区域，保留正在输入的内容和焦点。
+- **顶栏 + 工作区抽屉**　顶栏常驻 Uplink Blue 仓库/分支触发胶囊（`≡ · repo / branch ▾`）与领先/落后计数、刷新按钮；点击胶囊唤出覆盖式**工作区抽屉**（对应桌面 Col 1），内含主机筛选、搜索、`全部 / 有改动 / 工作树` 过滤、置顶区、`Host → Repo → Worktree` 树及底部「主机管理与配对」「设置」入口。抽屉独立挂载在快照驱动的 `ui.Dynamic` 之外以保持输入焦点与系统返回键一致响应。
+- **底部 3-Tab 导航**　[自适应外壳](../cmd/grove-mobile/views/shell.go) 绘制 56dp 高的底栏并避让安全区，聚焦当前选中仓库的三个工作面：**「历史」**（默认首页）、**「改动」**（带文件数角标）与**「分支」**（含分支、标签、工作树与 Stash）。
+- **单栈钻取与 Diff 全高阅读**　用页签和选中项决定显示的页面，返回按钮与系统返回键逐层退出抽屉、文件、提交详情或弹窗。进入代码/表格/图片 Diff 时收起底栏：工作区差异底部提供前后文件、整文件暂存与提交入口；历史差异保持只读浏览和返回。
+- **单手控制重心**　主机配对、提交、分支操作与 AskPass 凭据统一使用[底部抽屉](../cmd/grove-mobile/views/sheets.go)。软键盘改变安全区时只调整可视区域，保留正在输入的内容和焦点。
 
 ### 4.3 模式 B：`Unfolded`（`width ≥ 600dp` — 折叠屏展开内屏与平板）
 **核心原则：不在折痕处强行对半分栏，最大化利用展开大屏宽度服务 Diff 与宽表阅读。**
 
 1. **三段空间分配（工作台默认态）**：
-   - **导航轨**固定宽 `52dp`，在蓝色主机标识线下通顶，放置仓库、改动、历史、主机四个入口。
-   - **主列表**默认宽 `260dp`。顶端放主机切换，仓库页按主机分组，改动页在文件名下并排显示路径与增删统计，历史保留短 SHA 和 Ref。
-   - **右侧内容区**随选中项更新。分栏审阅时，文件切换和整文件暂存由左栏承担，右侧不再重复底栏。按 `屏宽 − 52 − 主列表 − 1` 计算画布宽度。默认布局在 `733 / 838 / 945dp` 下分别留出 `420 / 525 / 632dp`。
+   - **导航轨**固定宽 `52dp`，在蓝色主机标识线下通顶：顶部为工作区抽屉触发按钮（`≡`）与单仓 3-Tab（**历史 / 改动 / 分支**），底部放置「主机管理」「设置」与「深浅色切换」。
+   - **主列表**默认宽 `260dp`，顶部保留当前仓库/分支胶囊与同步计数，随左侧 3-Tab 切换显示提交图、改动文件列表或分支/标签/工作树/Stash 列表。
+   - **右侧内容区**随选中项实时联动（提交详情 + 文件、代码/表格/图片 Diff + 可折叠底部提交栏，或分支/工作树操作详情）。按 `屏宽 − 52 − 主列表 − 1` 计算画布宽度，在 `733 / 838 / 945dp` 下分别留出 `420 / 525 / 632dp`。
 2. **可拖拽触屏分隔条（Master ↔ Diff）**：
    - **视觉**：`1px` `BorderHairline` 竖线，中段绘制低饱和度 `3×32dp` 竖向胶囊抓手；手指按住时竖线与抓手高亮 `Accent` 松青。
    - **触控与手势隔离**：显式绑定 `DragAxis(style.Horizontal)` 与 **`20–24dp`** 居中透明触控热区（规避 `mygo/ui.Split` 默认 `6dp` 抓手无轴锁、易与列表上下滚动冲突的问题）。
@@ -171,7 +174,7 @@ flowchart LR
 ### 4.4 外屏 ↔ 内屏切换连续性
 当 vivo X Fold3 Pro 展开或合盖触发窗口尺寸变化时：
 - 同一进程中复用控制器和视图状态。尺寸变化时保留当前页签、文件与草稿，按可用宽度重排。主机页和仓库页不会因其他页签缓存了文件而进入差异视图。
-- 进程恢复由 `mygo.KeepState` 仅保存 [RestorableState](../cmd/grove-mobile/views/model.go) 中的偏好、筛选和按仓库区分的提交草稿。配对邀请、AskPass 内容、认证回调与写操作目标均不得进入恢复数据。重启后重新读取远端状态。
+- 进程恢复由 `mygo.KeepState` 仅保存 [RestorableState](../cmd/grove-mobile/views/model.go) 中的偏好、筛选和按仓库区分的提交草稿；冷启动时通过应用私有 `0600` 文件（[last_repo.go](../cmd/grove-mobile/last_repo.go)，仅记录 `HostID + Path`，不含任何凭据）配合有界启动宽限窗口恢复上次显式选中的仓库。配对邀请、AskPass 内容、认证回调与写操作目标均不得进入恢复数据。重启后重新读取远端状态。
 
 ---
 
@@ -183,23 +186,20 @@ flowchart LR
 2. 提交、推送、拉取、丢弃的最终确认按钮写出主机名，面板完整显示仓库、分支与影响范围。提交前核对工作树和暂存区，若电脑端已更改则保留草稿并要求重新审阅。
 3. 可选为丢弃单文件未暂存改动和移除干净工作树开启系统认证。取消、切换目标或切到后台后，迟到的认证成功回调不得执行写入。不提供强制推送、强删脏工作树或整目录丢弃。
 
-### 5.2 四大主视图交互细节
-1. **`Repos`（多主机 4 层树）**：
-   - 展开时左侧保留仓树，点仓库或工作树只更新右侧改动列表，点文件后才切到「改动」和 Diff。分支下拉只定位已检出的工作树。
-   - 复用桌面 `Host → Group → Repo → Worktree` 结构（单 `other` 组自动省略），保留 Grove 标志性 `1px` **Worktree Graft Rail** 与右对齐 `tnum` 遥测条（`M3 ↑1 2wt`）。
-   - 支持顶部 `All / Dirty / WT` 快速筛选胶囊、下拉 `Element.PullToRefresh` 刷新当前主机，以及长按行弹出 `ui/mobile.ActionSheet`（`Fetch` / `Pull FF` / `Pin` / `Create Worktree` / `Copy Remote Path`）。
-2. **`Changes`（改动审阅与提交）**：
-   - 按已暂存、部分暂存、未暂存三组列出，每个文件只出现一次。部分暂存显示已选段数，行尾按钮暂存剩余内容。点文件可独立切换各段。
-   - 两种布局均使用单行提交入口。抽屉列出文件、部分暂存标记及本次不提交的段数，按工作树保留草稿。首行超过 50 字提醒。默认仅提交至所选电脑。开启推送后显示 `origin/分支`、本次及此前未推送的提交总数。分支落后时禁推。
-   - 文件更多菜单内选择「丢弃未暂存改动」，再次核对主机、仓库、分支、完整路径及影响范围。保留已暂存段。全部已暂存时禁用此项并说明原因。滑动操作后续通过真机验证，不能直接触发丢弃。
-3. **`Graph`（8 色提交图）**：
-   - 保留 8 色矿石色矢量泳道（`theme.GraphLaneColors`）、Ref 胶囊与分页懒加载（200 条/页）。
-   - `Compact` 窄屏仅展示「泳道 + 提交摘要 + 短 SHA + Ref 胶囊」，点击提交进入详情页查看完整信息、作者时间与变更文件；`Unfolded` 内屏右侧直接联动显示该提交的文件列表与 Diff。
-   - 点历史文件只读查看对应提交的快照。文件头明确显示「只读」和短 SHA，隐藏暂存、丢弃及写入入口。返回仍定位原提交。
-4. **`Hosts`（主机管理与扫码配对）**：
-   - 齐平细线展示所有已配对主机（OS 图标、实时在线/重连/错误状态、地址与仓数摘要、独立重连与删除操作）。
-   - **扫码配对主路径**　点击「扫码配对新电脑」识别桌面设置里的二维码，核对地址和完整的 SHA-256 证书指纹。手机按四位分组显示 64 个十六进制字符，电脑上悬停在短指纹处可查看完整值。确认后通过 `runtime.Manager` 完成双向 mTLS 绑定。也可粘贴邀请或通过 `grove-pair://` 深链拉起应用。
-   - **桌面端配合增量**：桌面 [settings_remote.go](../cmd/grove-gui/views/settings_remote.go) 在生成 120s 配对邀请串时同步渲染对应二维码，供手机直接扫描。
+### 5.2 核心工作面交互细节
+1. **工作区抽屉（`Workspace Drawer` · 对应桌面 Col 1）**：
+   - 承载多主机 4 层树（`Host → Group → Repo → Worktree`，自动折叠单 `other` 组）、Grove 标志性 `1px` **Worktree Graft Rail** 与右对齐 `tnum` 遥测条（`M3 ↑1 2wt`）。
+   - 支持顶部主机筛选胶囊、实时搜索框、`全部 / 有改动 / 工作树` 过滤与置顶区；点选任意仓库或工作树后关闭抽屉并直接落到该仓「历史」页，不再跨页签跳转。
+   - 底部固定提供「主机管理与配对」与「设置」入口。主机管理面板支持扫码配对（识别桌面 [settings_remote.go](../cmd/grove-gui/views/settings_remote.go) 生成的 120s 二维码并按 4 位分组核对 64 位 SHA-256 指纹）、粘贴邀请、`grove-pair://` 深链、独立重连与删除主机。
+2. **`History`（默认首页 · 8 色提交图）**：
+   - 选仓即自动加载提交历史，顶栏内嵌搜索框（`搜索提交信息 / SHA…`）与 `全部分支 / 当前分支` 切换胶囊，支持 200 条/页增量加载。
+   - 保留 8 色矿石色矢量泳道（`theme.GraphLaneColors`）与 Ref 胶囊；列表层通过 `mobileGraphMetrics` 为整个列表计算统一列距 `pitch` 并裁切到图区，确保多分支并发轨道跨行严丝合缝对齐且不挤占提交标题。
+   - 点击提交展示完整 SHA（支持一键复制）、Ref、父提交、变更文件列表，以及轻量提交操作（`在此建分支` / `Checkout` / `Cherry-Pick` / `Revert`）；点击历史文件进入只读 Diff（明确标记「只读」并隐藏所有写入口）。
+3. **`Changes`（改动审阅与提交）**：
+   - 按未暂存、部分暂存、已暂存清晰分组，每个文件只出现一次；支持整文件暂存/取消、逐 Hunk 暂存/取消与单 Hunk 丢弃、未跟踪文件确认丢弃，以及带 `Amend` 和「提交并推送」（支持 `Push -u` 建立上游）的提交面板（手机端用底部抽屉，展开内屏在右栏底部提供可折叠提交栏）。
+   - 支持 `Fetch`、`Pull` 策略选择（`rebase` / `ff_only` / `merge`）与冲突横幅（`Continue` / `Abort`）。提交和丢弃前均由远端复核工作树与暂存区指纹，若电脑端已被改动则保留草稿并要求重新审阅。
+4. **`Refs`（分支、标签、工作树与 Stash）**：
+   - 聚合当前仓库的本地/远端分支（完整保留 `refs/heads/` 前缀避免同名标签冲突，支持 `Switch`、`Stash & Switch`、新建、重命名、安全删除、Merge、Rebase）、标签、关联 Worktree（新建与 `worktree.RemoveChecked` 安全移除）以及 Stash（`Create` / `Apply` / `Pop` / `Drop`）。
 
 ### 5.3 四套富媒体 Diff Lens 移动化
 
@@ -237,7 +237,7 @@ flowchart LR
 
 | 视口尺寸（dp） | 代表形态 | 验收要点 |
 | :--- | :--- | :--- |
-| `390 × 844` | 标准直板机（iOS / Android） | 底部 4-Tab 栏、单行遥测不溢出、钻入 Diff 隐藏底栏 |
+| `390 × 844` | 标准直板机（iOS / Android） | 顶部工作区抽屉胶囊 + 底部 3-Tab 栏（历史/改动/分支）、单行遥测不溢出、钻入 Diff 隐藏底栏 |
 | `390 × 916` | **vivo X Fold3 Pro 外屏（`21:9`）** | 单手顶部安全区 + 底栏贴底、Unified Diff 纵向高密度无留白浪费 |
 | `600 × 800` | 窄分栏边界 | 主栏 210dp，右侧允许横滚，缩放后恢复用户栏宽 |
 | `733 × 827` | **vivo X Fold3 Pro 内屏（3.0x）** | 默认主栏 260dp，Diff 420dp，全幅后可切并排 |
@@ -267,7 +267,7 @@ Android 命令生成 ARM64 测试包。iOS 模拟器构建需要 Xcode 和对应
 
 **写入边界**　创建工作树和移除其他干净工作树不受当前仓库无关二进制文件的影响。中止合并时，只有能核对内容且不与待恢复路径重叠的未跟踪二进制文件才可保留在原处。变基等操作的恢复目标不同，无法安全判断时会拒绝中止。请先在电脑上核对现场，保留自己的修改。
 
-1. 在电脑的 Grove 设置中选择共享目录，开启共享并生成一次性邀请。手机需要能访问邀请中的地址。进入「主机」，扫描二维码或粘贴邀请，核对地址与证书指纹后确认。邀请包含配对密钥，不要转发或写入日志。
-2. 从「仓库」选择工作树，打开文件并暂存需要的改动。提交默认只在该电脑上执行。推送要求当前分支有同名的 `origin` 上游且没有落后。手机不提供强制推送或强制删除工作树。
+1. 在电脑的 Grove 设置中选择共享目录，开启共享并生成一次性邀请（同步展示二维码）。手机需要能访问邀请中的地址（局域网或 Tailscale / WireGuard 私网）。打开工作区抽屉底部「主机管理与配对」，扫描二维码或粘贴邀请，核对地址与证书指纹后确认。邀请包含配对密钥，不要转发或写入日志。
+2. 从工作区抽屉选择仓库或工作树进入「历史」，切换「改动」打开文件并按文件或按 Hunk 暂存需要的改动，或切换「分支」管理分支、标签、工作树与 Stash。提交默认只在该电脑上执行；开启推送后按需同步远端上游。手机不提供强制推送或强制删除脏工作树。
 3. [控制器测试](../internal/mobile/controller_test.go) 使用临时 Peer 和测试仓库。[界面测试](../cmd/grove-mobile/views/mobile_test.go) 使用固定数据验证交互及实际布局。设置 `GROVE_MOBILE_CAPTURE_DIR` 后运行 `go test ./cmd/grove-mobile/views -run TestViewportMatrix -count=1` 可导出原生渲染图。
 4. 设备验收需覆盖相机、深链、系统密钥存储、生物识别、断网及前后台切换、手势与折叠屏开合。优先在临时仓库核对文件内容和暂存区。电脑上的其他进程仍可能在最后一次复核与执行之间改变工作树。

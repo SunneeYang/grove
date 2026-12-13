@@ -11,22 +11,22 @@
 <h1 align="center">Grove</h1>
 
 <p align="center">
-  <strong>一套无头纯 Go Git 引擎，驱动四端精密工作面，贯通本机与多台远端主机。</strong><br />
+  <strong>一套无头纯 Go Git 引擎，驱动五端精密工作面，贯通本机与多台远端主机。</strong><br />
   面向多主机、多仓库、并发 AI Worktree、策划配置表与美术资产的工程控制面——<br />
-  统一交付原生桌面 GUI、VS Code 系扩展、终端驾驶舱 TUI 与脚本化 CLI。
+  统一交付原生桌面 GUI、原生移动端（Android &amp; iOS）、VS Code 系扩展、终端驾驶舱 TUI 与脚本化 CLI。
 </p>
 
 <p align="center">
   <a href="https://github.com/SunneeYang/grove/releases/latest"><img src="https://img.shields.io/github/v/release/SunneeYang/grove?style=flat-square&amp;color=14B8A6&amp;labelColor=181A1F" alt="最新版本" /></a>
-  <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20CLI-0D9488?style=flat-square&amp;labelColor=181A1F" alt="macOS、Windows 与 Linux CLI" />
-  <img src="https://img.shields.io/badge/%E5%9B%9B%E7%AB%AF-GUI%20%C2%B7%20VS%20Code%20%C2%B7%20TUI%20%C2%B7%20CLI-0F766E?style=flat-square&amp;labelColor=181A1F" alt="四端形态" />
+  <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Android%20%C2%B7%20iOS-0D9488?style=flat-square&amp;labelColor=181A1F" alt="macOS、Windows、Linux、Android 与 iOS" />
+  <img src="https://img.shields.io/badge/%E4%BA%94%E7%AB%AF-GUI%20%C2%B7%20Mobile%20%C2%B7%20VS%20Code%20%C2%B7%20TUI%20%C2%B7%20CLI-0F766E?style=flat-square&amp;labelColor=181A1F" alt="五端形态" />
   <img src="https://img.shields.io/badge/%E7%BA%AF%20Go-CGO__ENABLED%3D0-334155?style=flat-square&amp;labelColor=181A1F" alt="纯 Go 零 cgo" />
   <img src="https://img.shields.io/badge/Tree--sitter-18%20%E7%A7%8D%20MIT%20%E8%AF%AD%E6%B3%95-334155?style=flat-square&amp;labelColor=181A1F" alt="18 种 MIT Tree-sitter 语法" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0D9488?style=flat-square&amp;labelColor=181A1F" alt="MIT 协议" /></a>
 </p>
 
 <p align="center">
-  <a href="#四端形态一套核心">四端形态</a> ·
+  <a href="#五端形态一套核心">五端形态</a> ·
   <a href="#界面预览">界面预览</a> ·
   <a href="#核心能力">核心能力</a> ·
   <a href="#vs-code-系扩展">VS Code 扩展</a> ·
@@ -56,19 +56,19 @@
 
 AI Agent 深度参与编码后，日常开发早已从单仓库演变为 **20+ 关联仓库并行**、**十余 GB 美术/配置大仓**、**并发 Git Worktree**，以及**分布在 macOS、Windows 与 Linux 多台机器上的研发环境**。传统单仓 GUI 依赖常驻轮询、容易被隐藏 Agent refs 污染提交图，面对 `.xlsx` 配置表和图片更是只剩一句 `Binary files differ`。
 
-Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、零 `libgit2`，以一套彻底无头化的纯 Go 引擎（`internal/app` + `internal/core` + `internal/remote`）驱动四端，桌面版开箱内置 `Git 2.56.1` · `Git LFS 3.8.1` · `GCM 2.9.1`。
+Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、零 `libgit2`，以一套彻底无头化的纯 Go 引擎（`internal/app` + `internal/core` + `internal/remote`）驱动五端，桌面版开箱内置 `Git 2.56.1` · `Git LFS 3.8.1` · `GCM 2.9.1`。
 
 ---
 
-## 四端形态，一套核心
+## 五端形态，一套核心
 
-四端共享同一套 `internal/app` 工作流、`internal/remote/runtime` 多主机远程引擎、有界热缓存、`~/.config/grove/config.toml`、系统钥匙串凭证与零额外二进制交互式 AskPass IPC。
+五端共享同一套 `internal/app` 工作流、`internal/remote/runtime` 多主机远程引擎、有界热缓存、`~/.config/grove/config.toml`、系统钥匙串凭证与零额外二进制交互式 AskPass IPC。
 
 <table>
   <tr>
     <td width="50%" valign="top">
       <strong>原生桌面 GUI</strong> <sub>macOS Metal · Windows 预览</sub><br />
-      <p>基于 <a href="https://github.com/egoist/mygo">MyGo</a> 原生 GPU 直绘（零 WebView），配备 macOS 侧边栏毛玻璃、单行可搜索 <code>All Hosts ▾</code> 切换器、Uplink Blue 远端上下文护栏、3 组 6 页设置中心与面板内主机详情、<code>⌘K</code> 全局命令面板、分支拖拽 Merge/Rebase 与内置 Git/LFS/GCM。</p>
+      <p>基于 <a href="https://github.com/egoist/mygo">MyGo</a> 原生 GPU 直绘（零 WebView），配备 macOS 侧边栏毛玻璃、单行可搜索 <code>All Hosts ▾</code> 切换器、Uplink Blue 远端上下文护栏、移动端二维码配对、3 组 6 页设置中心与面板内主机详情、<code>⌘K</code> 全局命令面板、分支拖拽 Merge/Rebase 与内置 Git/LFS/GCM。</p>
     </td>
     <td width="50%" valign="top">
       <strong>VS Code 系扩展</strong> <sub>VS Code · Cursor · Windsurf · Antigravity</sub><br />
@@ -83,6 +83,12 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
     <td width="50%" valign="top">
       <strong>脚本化 CLI 与远端 Agent</strong> <sub>自动化 · Linux SSH</sub><br />
       <p>调用 <code>grove [--host &lt;id&gt;] status / dirty / fetch / health / clean</code> 融入脚本流水线，通过 <code>grove serve --stdio</code> 驱动 VS Code 扩展，或通过 <code>grove remote-serve</code> 提供远端托管服务。</p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" valign="top">
+      <strong>原生移动端 App（Grove Mobile）</strong> <sub>Android &amp; iOS · 直板机与折叠屏 · 纯远端</sub><br />
+      <p>基于 <a href="https://github.com/egoist/mygo">MyGo</a> 原生 Metal / OpenGL ES 渲染、零本地 Git 执行。按屏宽自适应直板机（<code>&lt;600dp</code>）与折叠屏展开内屏（<code>≥600dp</code> 可拖拽主从分栏 + 全幅 Diff），采用对齐桌面端的<strong>工作区抽屉 + 历史优先单仓 3-Tab 工作台</strong>（<code>历史</code> · <code>改动</code> · <code>分支</code>）。支持桌面二维码 mTLS 配对与系统密钥库保护私钥、弱网帧级 Deflate 压缩与 Slim Wire 本地水合、按 Hunk 暂存/丢弃、Commit/Amend/Push、分支/工作树/Stash 操作、代码/表格/图片 Diff 透镜与反向 AskPass。</p>
     </td>
   </tr>
 </table>
@@ -140,6 +146,22 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
   </tr>
   <tr>
     <td width="50%">
+      <a href="docs/images/mobile-phone.png">
+        <img src="docs/images/mobile-phone.png" alt="Grove Mobile 手机端 — 工作区抽屉、历史优先三页签工作台与逐段代码 Diff" />
+      </a>
+      <p align="center"><strong>Grove Mobile — 手机端工作区抽屉、历史与代码 Diff</strong><br /><sub>对齐桌面端的工作区抽屉、单仓 3-Tab（历史 · 改动 · 分支）与逐 Hunk 暂存/丢弃。</sub></p>
+    </td>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/mobile-fold-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/images/mobile-fold-light.png" />
+        <img src="docs/images/mobile-fold-dark.png" alt="Grove Mobile 折叠屏展开内屏 — 自适应分栏工作台、并排 Diff 与内联提交栏" />
+      </picture>
+      <p align="center"><strong>Grove Mobile — 折叠屏展开分栏工作台</strong><br /><sub>52dp 侧轨、可拖拽主从分栏、并排 Diff 与可折叠提交栏（<a href="docs/images/mobile-fold-dark.png">深色</a> · <a href="docs/images/mobile-fold-light.png">浅色</a>）。</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
       <a href="docs/images/tools-dark.png">
         <img src="docs/images/tools-dark.png" alt="Workflow & Diff 设置页 — 同步默认项、统一 Diff 显示与自动发现外部应用" />
       </a>
@@ -159,7 +181,7 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
 ## 核心能力
 
 ### 1. 多主机编队、侧栏减噪与 Worktree 一等公民
-- **多主机远程控制面** — 在同一棵 `Host → Group → Repo → Worktree` 树中纳管本机仓库、**macOS / Windows 局域网 Peer 主机**（6 位邀请码 mTLS 配对，支持多目录子集收窄）以及 **Linux SSH 服务器**（纯 Go 探测、Ed25519 验签自动上传/复用 Agent、`inotify` 实时监听、Unix 守护进程复用，兼容 `~/.ssh/config`、`ProxyJump` 与 JumpServer），GUI / VS Code / TUI / CLI（`--host`）全端贯通。
+- **多主机远程控制面与弱网协议优化** — 在同一棵 `Host → Group → Repo → Worktree` 树中纳管本机仓库、**macOS / Windows 局域网 Peer 主机**（6 位邀请码或二维码扫描 mTLS 配对，支持多目录子集收窄）以及 **Linux SSH 服务器**（纯 Go 探测、Ed25519 验签自动上传/复用 Agent、`inotify` 实时监听、Unix 守护进程复用，兼容 `~/.ssh/config`、`ProxyJump` 与 JumpServer），GUI / 移动端 / VS Code / TUI / CLI（`--host`）全端贯通。通过能力协商支持帧级 **Deflate 压缩**、**Slim Wire** 精简载荷与本地提交图/高亮水合、紧凑表格/缩放图片预览、分片写超时重置及弱网心跳宽限。
 - **高信噪比侧栏管理（GUI · VS Code · TUI 全端一致）** — 支持 **Host Scope** 切换（查看全部或聚焦单台主机）、按主机**置顶常用仓**、**分组 / 活跃度**一键切换排序、一键全折叠/展开、**隐藏单仓或整个目录**（`hidden_repos` / `hidden_dirs`，附底部可折叠隐藏抽屉随时恢复），以及多目录远端根路径编辑（原样兼容 POSIX、`~/` 与 Windows 盘符路径）。
 - **跨平台事件驱动零轮询** — macOS `kqueue`、Windows `ReadDirectoryChangesW` 与 Linux `inotify` 监听 `.git` 变更，自动过滤 `refs/orca/*` 等 Agent 检查点噪声，只刷受影响仓库，交互操作始终优先于后台扫描。
 - **Worktree 全生命周期与可取消批量同步** — 仓库下收敛展示关联 Worktree 与 `merged / prunable` 徽章，内置 16 槽热缓存极速切换、自定义路径模板与脏 Worktree 安全保护；支持按当前 Host Scope 执行 `Fetch All` / `Pull All FF`、实时进度、一键 `Stop` 中止及失败直跳报告。
@@ -216,6 +238,7 @@ Grove 从底层出发坚持 **Quiet Precision**：零空闲轮询、零 `cgo`、
 | **终端 TUI / CLI** | `grove-cli-v*-{darwin,windows}-{arch}.{tar.gz,zip}` | 解压并将 `grove` / `grove.exe` 放入 `$PATH` |
 | **Linux CLI / 远端 Agent** | `grove-cli-v*-linux-{amd64,arm64}.tar.gz` | 解压并将 `grove` 放入 `$PATH`（或由 Grove SSH 自动引导部署） |
 | **VS Code 系扩展** | `sunneeyang.grove-git` *（Marketplace · Open VSX · `.vsix`）* | 在扩展市场搜索 **`Grove`**（`sunneeyang.grove-git`），或执行 `code --install-extension sunneeyang.grove-git` *（同样支持 `cursor` / `windsurf` / `antigravity-ide`）* |
+| **Android 移动端 App** *（预览版）* | `grove-mobile-v*-android-arm64.apk` | 安装 ARM64 预览版 APK *（debug 签名）*，通过局域网或 Tailscale 扫描桌面端 Grove 配对二维码接入 |
 
 > **macOS 首次启动提示**：预编译 `.app` 为 ad-hoc 签名，若遇系统拦截可执行 `xattr -dr com.apple.quarantine /Applications/Grove.app`。
 
@@ -235,6 +258,11 @@ bin/grove                   # 启动终端驾驶舱
 # VS Code 系扩展（.vsix）
 make vscode-test            # 编译 Sidecar + Host + React 19 Webview 并运行单元与真实端到端测试
 make vscode-vsix            # 打包 dist/grove-vscode-v*-<platform>.vsix
+
+# 移动端 App（使用 go.mod 锁定的 MyGo CLI 构建 Android / iOS 模拟器）
+make bin/mygo
+./bin/mygo build -platform android/arm64 -o "$PWD/dist/mobile" ./cmd/grove-mobile
+./bin/mygo build -platform ios/simulator -o "$PWD/dist/mobile" ./cmd/grove-mobile
 ```
 
 ---
@@ -418,6 +446,7 @@ make vscode-vsix                      # 打包平台 VSIX（VSCODE_TARGET=darwin
 ```
 
 - [核心架构与需求总文档（`DESIGN.md`）](DESIGN.md)
+- [Grove Mobile 移动端设计规范（`docs/DESIGN_MOBILE.md`）](docs/DESIGN_MOBILE.md)
 - [多主机远程架构规范（`docs/DESIGN_REMOTE_HOSTS.md`）](docs/DESIGN_REMOTE_HOSTS.md)
 - [多主机远程 UI/UX 规范（`docs/DESIGN_REMOTE_UI.md`）](docs/DESIGN_REMOTE_UI.md)
 - [VS Code 系扩展设计规范（`DESIGN_VSCODE.md`）](DESIGN_VSCODE.md)

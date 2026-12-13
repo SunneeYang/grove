@@ -1,7 +1,7 @@
 # Grove — 多主机远程控制面架构与实现方案
 
 > **文档状态**：已实现（Shipped · 已合并至 `main`）  
-> **适用范围**：`cmd/grove-gui`（macOS/Windows 原生 GUI）、`cmd/grove`（TUI + CLI + `serve` / `remote-serve`）、`extensions/vscode`（VS Code 系扩展）、`internal/app`、`internal/remote`、`internal/core`  
+> **适用范围**：`cmd/grove-gui`（macOS/Windows 原生 GUI）、`cmd/grove-mobile`（Android/iOS 原生移动端）、`cmd/grove`（TUI + CLI + `serve` / `remote-serve`）、`extensions/vscode`（VS Code 系扩展）、`internal/app`、`internal/mobile`、`internal/remote`、`internal/core`\
 > **设计原则**：沿用 Grove「纯 Go · 零 cgo · 零额外重依赖 · 逻辑与 UI 彻底分离」基线，**不修改 `internal/core` 的 Git/Diff 业务语义**，用一套统一 RPC 协议与共享 `internal/remote/runtime` 控制层同时承载桌面端直连与 Linux SSH 接入。
 
 ---
@@ -401,7 +401,9 @@ allow_auto_start = false            # 默认每次启动远端服务均询问；
 
 ## 11. 落地演进与架构补充（Shipped）
 
-1. **共享运行时控制层（`internal/remote/runtime`）**：抽取桌面 GUI、TUI、CLI 与 VS Code Sidecar 共用的多主机运行时管理器，由 `internal/arch_test.go`（`TestFrontendsUseRemoteRuntime` / `TestCoreDoesNotImportRemote` / `TestRemoteDoesNotImportUI`）强守卫，避免前端重复维护传输与会话生命周期。
+1. **共享运行时控制层（`internal/remote/runtime`）**：抽取桌面 GUI、原生移动端、TUI、CLI 与 VS Code Sidecar 共用的多主机运行时管理器，由 `internal/arch_test.go`（`TestFrontendsUseRemoteRuntime` / `TestCoreDoesNotImportRemote` / `TestRemoteDoesNotImportUI`）强守卫，避免前端重复维护传输与会话生命周期。
 2. **Peer / Daemon 多目录子集收窄（`pathguard.Guard.RestrictToSubset`）**：`LockedRoots=true` 的 Peer 与 Unix Daemon 会话支持接收客户端 `HelloRequest.Roots`，先在服务端展开 `~/` 并校验为服务端允许根目录的合法子集，同时所有仓访问、Worktree 创建与扫描仍持续校验 `Handler` 的实时共享 Guard，确保 `Handler.UpdateRoots` 撤权立即生效（并保留主仓仍在有效根目录下的关联 Worktree）。
 3. **JumpServer 与上传稳定性加固**：SSH 引导链路隔离登录 banner / JumpServer stdout 噪声并加固远端 Linux Agent 上传重试与校验。
 4. **每主机可见性与共享过滤**：`config.HostConfig` 支持独立的 `hidden_repos`、`hidden_dirs`、`pinned_repos` 与 `collapsed_groups`；`internal/app/workspace_filter.go` 与 `internal/remote/runtime.Manager.FetchHost` 共享跨 OS 可见性过滤逻辑，避免对已过滤为空的仓库列表回退重扫。
+5. **移动端生命周期与写前复核（`v0.7.0`）**：`runtime.Options.RemoteOnly` 跳过本机 Host 初始化，配合 `Pause()` / `ResumeNow()` 适配移动端前后台切换；新增 `diff.ReviewChanges` 与 `worktree.RemoveChecked` 供移动端写操作前核对远端文件摘要、暂存区与工作树身份。
+6. **弱网帧级 Deflate、Slim Wire 与心跳宽限（`v0.7.0`）**：`session.Hello` 按能力协商开启帧级 `deflate` 压缩与 `slim` 精简协议（剥离冗余高亮 Token、已由预览下发的图片/表格字节与 `CommitItem.Graph`，客户端按需本地水合，旧版客户端保持完整兼容）；RPC 写阻塞计时器随分片进度重置，心跳在持续有入站读取活跃时允许最多连续 3 次 ping 超时宽限。
