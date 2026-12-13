@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  go:
+  go-linux:
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -31,10 +31,33 @@ jobs:
           fi
           git lfs --version
 
-      - name: Vet and test
+      - name: Vet and test (core, CLI/TUI, mobile)
         run: |
           make vet
-          make test
+          make test TEST_PKGS='./internal/... ./cmd/grove ./cmd/grove-mobile/...'
+
+  go-macos-gui:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Ensure Git LFS
+        run: |
+          if ! command -v git-lfs >/dev/null 2>&1; then
+            brew install git-lfs
+          fi
+          git lfs --version
+
+      - name: Vet and test (desktop GUI)
+        run: |
+          make vet
+          make test TEST_PKGS='./cmd/grove-gui/...'
 
   vscode:
     runs-on: ubuntu-latest

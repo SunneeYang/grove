@@ -15,6 +15,7 @@ import (
 	groveapp "grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/model"
+	"grove/internal/core/workspace"
 	remoteruntime "grove/internal/remote/runtime"
 )
 
@@ -315,7 +316,7 @@ func TestV10Snapshots(t *testing.T) {
 						{"commit-modal", paneStage, func() { m.openCommit(false) }, []string{"Commit Changes", "Amend previous commit", "Esc cancel"}},
 						{"palette-modal", paneStage, func() { m.dialog = &dialog{kind: "palette", query: "settings"} }, []string{"Command Palette", "Settings"}},
 						{"settings-modal", paneStage, func() { m.openSettings(settingsAppearance) }, []string{"Settings", "Theme", "System", "Light", "Dark", "Ctrl+S"}},
-						{"open-in-modal", paneStage, func() { m.dialog = &dialog{kind: "open-in"} }, []string{"Open In", "Finder", "Configure Apps"}},
+						{"open-in-modal", paneStage, func() { m.dialog = &dialog{kind: "open-in"} }, []string{"Open In", workspace.FileManagerName(), "Configure Apps"}},
 						{"onboarding-modal", paneStage, func() { m.dialog = &dialog{kind: "onboarding", settings: &settingsState{}} }, []string{"Welcome to Grove", "Add Current Directory", "Save & Scan"}},
 					} {
 						t.Run(state.name, func(t *testing.T) {

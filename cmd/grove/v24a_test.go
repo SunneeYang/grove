@@ -69,7 +69,7 @@ func TestV24PaletteAndDynamicOpenIn(t *testing.T) {
 	for _, item := range items {
 		labels = append(labels, item.label)
 	}
-	expect := []string{"My Editor", "Extra Editor", "lazygit", "My Git", "My Terminal", "Finder", "Copy Path", "Open MR / PR in Browser", "Configure Apps…"}
+	expect := []string{"My Editor", "Extra Editor", "lazygit", "My Git", "My Terminal", workspace.FileManagerName(), "Copy Path", "Open MR / PR in Browser", "Configure Apps…"}
 	if m.dialog.kind != "open-in" || !slices.Equal(labels, expect) {
 		t.Fatalf("open in = %s %q", m.dialog.kind, labels)
 	}

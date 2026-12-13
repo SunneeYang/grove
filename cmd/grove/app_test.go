@@ -550,7 +550,11 @@ func TestOpenMRURLResolvesLaunchersOnPath(t *testing.T) {
 	if err := openMRURL(t.Context(), url); err == nil || !strings.Contains(err.Error(), "xdg-open") {
 		t.Fatalf("missing launcher returned %v", err)
 	}
-	for _, launcher := range []string{"xdg-open", "open"} {
+	launchers := []string{"xdg-open"}
+	if runtime.GOOS == "darwin" {
+		launchers = []string{"xdg-open", "open"}
+	}
+	for _, launcher := range launchers {
 		script := "#!/bin/sh\nprintf '%s %s' \"${0##*/}\" \"$1\" > \"$GROVE_TEST_MR_LOG\"\n"
 		if err := os.WriteFile(filepath.Join(dir, launcher), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
