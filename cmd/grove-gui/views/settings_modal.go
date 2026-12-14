@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/buildinfo"
 	"grove/internal/remote/server"
 )
 
@@ -23,7 +24,7 @@ type settingsNavGroup struct {
 var settingsNavGroups = []settingsNavGroup{
 	{title: "Workspace", tabs: []SettingsTab{SettingsHosts, SettingsGitAuth}},
 	{title: "Workflow", tabs: []SettingsTab{SettingsWorkflowDiff, SettingsHealth}},
-	{title: "App", tabs: []SettingsTab{SettingsAppearance, SettingsShortcuts}},
+	{title: "App", tabs: []SettingsTab{SettingsAppearance, SettingsShortcuts, SettingsUpdates}},
 }
 
 var settingsTitles = [SettingsTabCount]string{
@@ -33,6 +34,7 @@ var settingsTitles = [SettingsTabCount]string{
 	SettingsHealth:       "Health & Scanning",
 	SettingsAppearance:   "Appearance",
 	SettingsShortcuts:    "Shortcuts",
+	SettingsUpdates:      "Updates",
 }
 
 var settingsSubtitles = [SettingsTabCount]string{
@@ -42,6 +44,7 @@ var settingsSubtitles = [SettingsTabCount]string{
 	SettingsHealth:       "Tune discovery concurrency, repository health alerts, and agent ref cleanup.",
 	SettingsAppearance:   "Customize theme, typography scale, and live diff preview.",
 	SettingsShortcuts:    "Fork-aligned defaults. Click a shortcut to record, or press Backspace to clear.",
+	SettingsUpdates:      "Choose how Grove checks for and applies desktop updates.",
 }
 
 func settingsHasDrafts(tab SettingsTab) bool {
@@ -289,6 +292,8 @@ func settingsModal(read func() *ViewModel, palette settingsPalette, act Actions,
 									settingsAppearance(read, palette, act, value, contentWidth)
 								case SettingsShortcuts:
 									settingsShortcuts(read, palette, act, recordingShortcut, value)
+								case SettingsUpdates:
+									settingsUpdates(read, palette, act, value)
 								default:
 									settingsFields(read, palette, act, drafts, tab, value, contentWidth)
 								}
@@ -329,7 +334,7 @@ func settingsHeader(read func() *ViewModel, palette settingsPalette, act Actions
 				Badge(p, "Rescan needed", p.Modified, p.Modified.Alpha(.12))
 			case drafts.dirty(cfg, tab):
 				Badge(p, "Unsaved", p.Accent, p.AccentSubtle)
-			case tab == SettingsAppearance || tab == SettingsShortcuts:
+			case tab == SettingsAppearance || tab == SettingsShortcuts || tab == SettingsUpdates:
 				ui.Row().Style(s.Align(s.Center), s.Gap(5), s.NoShrink(true)).Children(func() {
 					vecCheck(p.HealthOK)
 					ui.Text("Auto-saved").Style(s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(p.TextMuted), s.SingleLine(true))
@@ -361,7 +366,7 @@ func settingsGroveMark(palette settingsPalette, size float32) {
 }
 
 func settingsVersionLabel(vm *ViewModel) string {
-	ver := cmp.Or(vm.AppVersion, server.DefaultVersion)
+	ver := cmp.Or(vm.AppVersion, buildinfo.NormalizedVersion(), server.DefaultVersion)
 	return "Grove v" + strings.TrimPrefix(strings.TrimSpace(ver), "v")
 }
 
@@ -501,6 +506,10 @@ func drawSettingsGlyph(p *ui.Painter, r ui.Rect, tab SettingsTab, fg s.Color) {
 		p.Line(x+6, y+6.5, x+13, y+6.5, 1.25, fg)
 		p.Line(x+11, y+6.5, x+11, y+9, 1.25, fg)
 		p.Line(x+9, y+6.5, x+9, y+8.5, 1.25, fg)
+	case SettingsUpdates:
+		p.Line(x+7, y+2, x+7, y+9.5, 1.25, fg)
+		p.StrokePolyline([][2]float32{{x + 4, y + 6.5}, {x + 7, y + 9.5}, {x + 10, y + 6.5}}, 1.25, fg)
+		p.Line(x+2.5, y+12, x+11.5, y+12, 1.25, fg)
 	}
 }
 

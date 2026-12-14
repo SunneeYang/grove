@@ -58,6 +58,8 @@ func settingsSearchCount(read func() *ViewModel, tab SettingsTab, query string) 
 		}
 	case SettingsShortcuts:
 		return settingsShortcutsSearchCount(read, query)
+	case SettingsUpdates:
+		return settingsUpdatesSearchCount(query)
 	default:
 		for _, group := range settingsFieldGroups[tab] {
 			for _, field := range group.fields {

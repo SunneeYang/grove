@@ -19,6 +19,7 @@ import (
 	"time"
 
 	groveapp "grove/internal/app"
+	"grove/internal/buildinfo"
 	"grove/internal/config"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
@@ -43,9 +44,10 @@ type commitListCacheEntry struct {
 	hasMore bool
 }
 
+var groveSidecarVersion = buildinfo.Version
+
 const (
 	serveProtocolVersion = "1"
-	groveSidecarVersion  = "0.7.0"
 	maxRPCFrameBytes     = 64 << 20
 	maxContentReadBytes  = 16 << 20
 

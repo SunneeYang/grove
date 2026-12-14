@@ -39,6 +39,7 @@ func TestLoadDefaultMissing(t *testing.T) {
 		External:     ExternalConfig{Editor: "Cursor", GitGUI: "Fork", Terminal: "Terminal"},
 		Groups:       GroupsConfig{Order: []string{"pineapple", "miwu", "common", "other"}, HiddenRepos: []string{}},
 		Git:          GitConfig{Source: GitSourceAuto},
+		Update:       UpdateConfig{Policy: UpdatePolicyNotify},
 		RemoteServer: RemoteServerConfig{Port: DefaultRemoteServerPort},
 	}
 	if !reflect.DeepEqual(cfg, want) {
@@ -838,5 +839,56 @@ func TestHostIDRejectsColonAndReservedRelayFormat(t *testing.T) {
 	}}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid host ID rejected: %v", err)
+	}
+}
+
+func TestUpdateConfigDefaultNormalizeAndRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "grove.toml")
+
+	// Default policy is notify with empty skipped_version.
+	def := Default()
+	if def.Update.Policy != UpdatePolicyNotify || def.Update.SkippedVersion != "" {
+		t.Fatalf("Default().Update = %+v, want policy=%q skipped=%q", def.Update, UpdatePolicyNotify, "")
+	}
+
+	// Valid policies and skipped_version round-trip cleanly.
+	for _, tc := range []struct {
+		rawPolicy, wantPolicy   string
+		rawSkipped, wantSkipped string
+	}{
+		{"", UpdatePolicyNotify, "", ""},
+		{"notify", UpdatePolicyNotify, "0.8.0", "0.8.0"},
+		{"auto", UpdatePolicyAuto, "  0.9.0  ", "0.9.0"},
+		{"  MANUAL ", UpdatePolicyManual, "\t1.0.0\n", "1.0.0"},
+		{"bogus-policy", UpdatePolicyNotify, " 0.8.1 ", "0.8.1"},
+	} {
+		raw := "[update]\npolicy = \"" + tc.rawPolicy + "\"\nskipped_version = \"" + strings.ReplaceAll(tc.rawSkipped, "\n", "\\n") + "\"\n"
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load(%q) error: %v", tc.rawPolicy, err)
+		}
+		if loaded.Update.Policy != tc.wantPolicy || loaded.Update.SkippedVersion != tc.wantSkipped {
+			t.Fatalf("Load(%q, %q) = %+v, want {%q %q}", tc.rawPolicy, tc.rawSkipped, loaded.Update, tc.wantPolicy, tc.wantSkipped)
+		}
+		if err := Save(path, loaded); err != nil {
+			t.Fatalf("Save(%+v) error: %v", loaded.Update, err)
+		}
+		reloaded, err := Load(path)
+		if err != nil || reloaded.Update != loaded.Update {
+			t.Fatalf("round-trip = %+v (%v), want %+v", reloaded, err, loaded.Update)
+		}
+	}
+
+	// Clone copies Update independently.
+	cfg := Default()
+	cfg.Update = UpdateConfig{Policy: UpdatePolicyAuto, SkippedVersion: "0.8.0"}
+	clone := cfg.Clone()
+	clone.Update.Policy = UpdatePolicyManual
+	clone.Update.SkippedVersion = "0.9.0"
+	if cfg.Update.Policy != UpdatePolicyAuto || cfg.Update.SkippedVersion != "0.8.0" {
+		t.Fatalf("Clone mutated original UpdateConfig: %+v", cfg.Update)
 	}
 }

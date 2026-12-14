@@ -90,4 +90,19 @@ func renderSettingsSheetContent(p theme.Palette, st *UIState, hooks PlatformHook
 	}, func() {
 		st.BiometricForDanger.Set(!bioOn)
 	})
+
+	if hooks.UpdateEnabled {
+		snap := st.UpdateState.Get()
+		sub, badge := updateRowSummary(snap)
+		showDot := ShouldShowUpdateBadge(snap)
+		sheetItemRow(p, icFetch, "App Updates", sub, showDot, false, false, func() {
+			if showDot && badge != "" {
+				pillBadge(p, badge, p.Accent, p.AccentSubtle)
+			}
+			icRightChevron.at(13, p.TextMuted)
+		}, func() {
+			hooks.selection()
+			st.PushSheet(SheetUpdate, st.CapturedTarget)
+		})
+	}
 }

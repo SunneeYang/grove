@@ -22,6 +22,7 @@ import (
 	"grove/cmd/grove-gui/theme"
 	"grove/cmd/grove-gui/views"
 	"grove/internal/app"
+	"grove/internal/buildinfo"
 	"grove/internal/config"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
@@ -81,6 +82,14 @@ func runApp(cfgPath string) error {
 	}
 	controller := newControllerWithServices(cfg, bus, app.NewServices(cfg, bus), cfgPath, notify, nil)
 	defer controller.Close()
+	// Set app identity before StartUpdater reads mygo.Updater.RolledBack() so user-data paths match.
+	mygo.App.SetName("Grove")
+	mygo.App.SetVersion(buildinfo.NormalizedVersion())
+	controller.StartUpdater(newMygoUpdateBackend())
+	removeNet := mygo.Network.OnChanged(func(ns mygo.NetworkStatus) {
+		controller.OnUpdateNetworkChanged(ns.Online, ns.Metered)
+	})
+	defer removeNet()
 	if askPass, apErr := gitexec.NewAskPassServer(controller.HandleAskPass); apErr != nil {
 		log.Printf("Grove askpass server: %v", apErr)
 	} else {
@@ -100,8 +109,12 @@ func runApp(cfgPath string) error {
 	// Keep the sidebar and workspace dividers independent of snapshot redraws.
 	splits := views.NewSplitStateFor(cfg.UI)
 
-	mygo.App.SetName("Grove")
 	mygo.App.WhenReady(func() {
+		// Seed initial network state on the main thread outside controller mutex
+		// so automatic update checks read cached metered state atomically.
+		ns := mygo.Network.Status()
+		controller.SeedUpdateNetworkStatus(ns.Online, ns.Metered)
+
 		updateTheme := func() {
 			if mygo.Theme.Source() == mygo.ThemeSystem {
 				controller.setSystemAppearance(mygo.Theme.IsDark())
@@ -233,6 +246,7 @@ func runApp(cfgPath string) error {
 			mygo.App.SetMenu(groveMenu(commands))
 		}
 		shownExternalLabels := current.ExternalMenuLabels()
+		shownUpdateLabel := current.UpdateMenuLabel()
 		shownShortcutsRev := current.ShortcutsRevision
 		shownResolved := views.ResolveShortcutsFor(&current)
 		shownShortcutSig := shownResolved.Signature()
@@ -253,12 +267,12 @@ func runApp(cfgPath string) error {
 			Title: "", ToolTip: "Grove repositories",
 		})
 		shownTotal, shownCount := current.TotalRepos, current.DirtyRepos
-		trayShortcutsDirty := false
+		trayMenuDirty := false
 		if trayErr != nil {
 			log.Printf("Grove menu bar item: %v", trayErr)
 		} else {
 			tray.SetTitle(groveTrayTitle(shownCount))
-			tray.SetMenu(groveTrayMenu(shownTotal, shownCount, showWindow, openSettings, mygo.App.Quit, actions, shownResolved))
+			tray.SetMenu(groveTrayMenu(shownTotal, shownCount, showWindow, openSettings, mygo.App.Quit, actions, shownUpdateLabel, shownResolved))
 		}
 		globalHotkeyDesired = shownResolved.Accelerator(views.CmdGlobalToggleWindow)
 		syncGlobalHotkey()
@@ -284,6 +298,7 @@ func runApp(cfgPath string) error {
 							}
 						}
 						labels := current.ExternalMenuLabels()
+						updateLabel := current.UpdateMenuLabel()
 						shortcutsChanged := false
 						if current.ShortcutsRevision != shownShortcutsRev {
 							shownShortcutsRev = current.ShortcutsRevision
@@ -298,21 +313,23 @@ func runApp(cfgPath string) error {
 								syncGlobalHotkey()
 							}
 						}
-						if labels != shownExternalLabels || shortcutsChanged {
+						updateLabelChanged := updateLabel != shownUpdateLabel
+						if labels != shownExternalLabels || updateLabelChanged || shortcutsChanged {
 							shownExternalLabels = labels
+							shownUpdateLabel = updateLabel
 							setMenu()
 						}
-						if shortcutsChanged {
-							trayShortcutsDirty = true
+						if shortcutsChanged || updateLabelChanged {
+							trayMenuDirty = true
 						}
 						total, count := current.TotalRepos, current.DirtyRepos
-						if tray != nil && !current.Scanning && (total != shownTotal || count != shownCount || trayShortcutsDirty) {
+						if tray != nil && !current.Scanning && (total != shownTotal || count != shownCount || trayMenuDirty) {
 							if count != shownCount {
 								tray.SetTitle(groveTrayTitle(count))
 							}
-							tray.SetMenu(groveTrayMenu(total, count, showWindow, openSettings, mygo.App.Quit, actions, shownResolved))
+							tray.SetMenu(groveTrayMenu(total, count, showWindow, openSettings, mygo.App.Quit, actions, shownUpdateLabel, shownResolved))
 							shownTotal, shownCount = total, count
-							trayShortcutsDirty = false
+							trayMenuDirty = false
 						}
 					})
 				}
@@ -357,12 +374,29 @@ func groveMenu(commands []views.WorkspaceCommand) *mygo.Menu {
 	}
 	fileMenu := append(items("File"), mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleClose, Label: "Close Window"})
 	if runtime.GOOS != "darwin" {
-		if appItems := items("App"); len(appItems) > 0 {
+		var appFileItems, helpUpdateItems []*mygo.MenuItem
+		for _, command := range commands {
+			if command.Menu != "App" || command.Label == "" {
+				continue
+			}
+			cmd := command
+			entry := &mygo.MenuItem{Label: cmd.Label, Accelerator: cmd.Accelerator(),
+				Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+					cmd.Run()
+				}}
+			if cmd.ID == views.CmdCheckForUpdates {
+				helpUpdateItems = append(helpUpdateItems, entry)
+			} else {
+				appFileItems = append(appFileItems, entry)
+			}
+		}
+		if len(appFileItems) > 0 {
 			fileMenu = append(fileMenu, mygo.Separator())
-			fileMenu = append(fileMenu, appItems...)
+			fileMenu = append(fileMenu, appFileItems...)
 		}
 		fileMenu = append(fileMenu, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleQuit})
-		helpMenu := append(items("Help"), mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleAbout})
+		helpMenu := append(items("Help"), helpUpdateItems...)
+		helpMenu = append(helpMenu, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleAbout})
 		return mygo.NewMenu([]*mygo.MenuItem{
 			{Label: "File", Submenu: fileMenu},
 			{Role: mygo.RoleEditMenu},
@@ -395,12 +429,15 @@ func groveTrayTitle(dirty int) string {
 	return strconv.FormatInt(int64(dirty), 10)
 }
 
-func groveTrayMenu(total, dirty int, showWindow, openSettings, quit func(), act views.Actions, shortcuts ...views.ResolvedShortcuts) *mygo.Menu {
+func groveTrayMenu(total, dirty int, showWindow, openSettings, quit func(), act views.Actions, updateLabel string, shortcuts ...views.ResolvedShortcuts) *mygo.Menu {
 	var resolved views.ResolvedShortcuts
 	if len(shortcuts) > 0 {
 		resolved = shortcuts[0]
 	} else {
 		resolved = views.ResolveShortcuts(nil)
+	}
+	if updateLabel == "" {
+		updateLabel = "Check for Updates…"
 	}
 	summary := "No repositories"
 	if total > 0 {
@@ -421,6 +458,20 @@ func groveTrayMenu(total, dirty int, showWindow, openSettings, quit func(), act 
 			}
 		}}
 	}
+	onUpdate := func() {
+		if showWindow != nil {
+			showWindow()
+		}
+		if strings.HasPrefix(updateLabel, "Restart to Update") {
+			if act.RequestRestartToUpdate != nil {
+				act.RequestRestartToUpdate()
+			}
+			return
+		}
+		if act.CheckForUpdates != nil {
+			act.CheckForUpdates()
+		}
+	}
 	return mygo.NewMenu([]*mygo.MenuItem{
 		item("Open Grove", resolved.Accelerator(views.CmdGlobalToggleWindow), showWindow),
 		{Label: summary, Disabled: true},
@@ -437,6 +488,7 @@ func groveTrayMenu(total, dirty int, showWindow, openSettings, quit func(), act 
 		}),
 		item("Refresh All", resolved.Accelerator(views.CmdRefreshAll), act.RefreshAll),
 		mygo.Separator(),
+		item(updateLabel, resolved.Accelerator(views.CmdCheckForUpdates), onUpdate),
 		item("Settings…", resolved.Accelerator(views.CmdSettings), openSettings),
 		item("Quit Grove", "CmdOrCtrl+Q", quit),
 	})

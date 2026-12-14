@@ -28,7 +28,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  android-apk:
+  android-apk-check:
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -44,12 +48,304 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Build Android ARM64 APK
+      - name: Build debug Android ARM64 APK
         run: |
+          set -euo pipefail
           make bin/mygo
           ./bin/mygo doctor || true
-          ./bin/mygo build -platform android/arm64 -o "$PWD/dist/mobile" ./cmd/grove-mobile
+
+          VERSION="$(jq -r '.version' cmd/grove-mobile/mygo.json)"
+          export MYGO_LDFLAGS="-X grove/internal/buildinfo.Version=${VERSION}"
+
+          echo "Building debug Android ARM64 APK for CI validation (v${VERSION})..."
+          ./bin/mygo build -platform android/arm64 -debug -version "${VERSION}" -o "$PWD/dist/mobile" ./cmd/grove-mobile
           ls -lh dist/mobile/android/grove-mobile-*.apk
+
+  android-release:
+    if: >-
+      github.event_name == 'release' &&
+      github.event.action == 'published' &&
+      github.ref_type == 'tag' &&
+      startsWith(github.ref_name, 'v') &&
+      !github.event.release.draft
+    environment: release-signing
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify release tag provenance on main
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --unshallow --no-tags origin
+          fi
+          git fetch --no-tags --prune origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "error: release tag ${GITHUB_REF_NAME} ($(git rev-parse HEAD)) is not reachable from origin/main ($(git rev-parse origin/main)); refusing to sign" >&2
+            exit 1
+          fi
+          echo "Verified ${GITHUB_REF_NAME} ($(git rev-parse --short HEAD)) is an ancestor of origin/main."
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build mygo CLI
+        run: |
+          set -euo pipefail
+          make bin/mygo
+          ./bin/mygo doctor || true
+
+      - name: Build and verify release Android ARM64 APK
+        id: build
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MYGO_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
+          GROVE_UPDATE_PUBLIC_KEY: ${{ secrets.GROVE_UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+
+          missing=()
+          [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] || missing+=("ANDROID_KEYSTORE_BASE64")
+          [ -n "${MYGO_ANDROID_KEYSTORE_PASSWORD:-}" ] || missing+=("ANDROID_KEYSTORE_PASSWORD")
+          [ -n "${ANDROID_KEY_ALIAS:-}" ] || missing+=("ANDROID_KEY_ALIAS")
+          [ -n "${ANDROID_CERT_SHA256:-}" ] || missing+=("ANDROID_CERT_SHA256")
+          [ -n "${GROVE_UPDATE_PUBLIC_KEY:-}" ] || missing+=("GROVE_UPDATE_PUBLIC_KEY")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "error: missing required Android release secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+
+          EXPECTED_CERT_SHA256="$(printf '%s' "${ANDROID_CERT_SHA256}" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+          if [[ ! "${EXPECTED_CERT_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "error: ANDROID_CERT_SHA256 must be a 64-character hex SHA-256 digest" >&2
+            exit 1
+          fi
+
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "${VERSION}" ] || [ "${VERSION}" = "${GITHUB_REF_NAME}" ]; then
+            echo "error: expected release tag name starting with v, got ${GITHUB_REF_NAME:-<empty>}" >&2
+            exit 1
+          fi
+
+          VERSION_CORE="${VERSION%%-*}"
+          VERSION_CORE="${VERSION_CORE%%+*}"
+          IFS='.' read -r V_MAJOR V_MINOR V_PATCH V_EXTRA <<< "${VERSION_CORE}"
+          if [ -n "${V_EXTRA:-}" ] || [[ ! "${V_MAJOR:-}" =~ ^[0-9]+$ || ! "${V_MINOR:-}" =~ ^[0-9]+$ || ! "${V_PATCH:-}" =~ ^[0-9]+$ ]]; then
+            echo "error: expected semantic version X.Y.Z for release tag, got ${VERSION}" >&2
+            exit 1
+          fi
+          EXPECTED_VERSION_CODE=$(( 10#${V_MAJOR} * 10000 + 10#${V_MINOR} * 100 + 10#${V_PATCH} ))
+          if [ "${EXPECTED_VERSION_CODE}" -lt 1 ]; then
+            EXPECTED_VERSION_CODE=1
+          fi
+
+          export MYGO_LDFLAGS="-X grove/internal/buildinfo.Version=${VERSION} -X grove/internal/buildinfo.BuildMode=release -X grove/internal/buildinfo.UpdatePublicKey=${GROVE_UPDATE_PUBLIC_KEY}"
+
+          KEYSTORE_PATH="$(mktemp "${RUNNER_TEMP}/grove-release-XXXXXX.keystore")"
+          MYGO_JSON_BACKUP="$(mktemp "${RUNNER_TEMP}/grove-mobile-mygo-XXXXXX.json")"
+          cleanup() {
+            rm -f "${KEYSTORE_PATH}"
+            if [ -f "${MYGO_JSON_BACKUP}" ]; then
+              mv "${MYGO_JSON_BACKUP}" cmd/grove-mobile/mygo.json
+            fi
+          }
+          trap cleanup EXIT
+
+          chmod 600 "${KEYSTORE_PATH}"
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n' | base64 --decode > "${KEYSTORE_PATH}"
+          cp cmd/grove-mobile/mygo.json "${MYGO_JSON_BACKUP}"
+          jq --arg ks "${KEYSTORE_PATH}" --arg alias "${ANDROID_KEY_ALIAS}" --argjson vc "${EXPECTED_VERSION_CODE}" \
+            '.android.keystore = $ks | .android.keyAlias = $alias | .android.versionCode = $vc' \
+            "${MYGO_JSON_BACKUP}" > cmd/grove-mobile/mygo.json
+
+          echo "Building release-signed Android ARM64 APK (v${VERSION})..."
+          ./bin/mygo build -platform android/arm64 -version "${VERSION}" -o "$PWD/dist/mobile" ./cmd/grove-mobile
+
+          shopt -s nullglob
+          apks=(dist/mobile/android/grove-mobile-*.apk)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "error: expected exactly 1 built APK in dist/mobile/android/, found ${#apks[@]}" >&2
+            exit 1
+          fi
+          APK_PATH="${apks[0]}"
+          ls -lh "${APK_PATH}"
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR="$(ls -d "${SDK_ROOT}"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
+
+          APKSIGNER="$(command -v apksigner || true)"
+          if [ -z "${APKSIGNER}" ] && [ -n "${BUILD_TOOLS_DIR}" ] && [ -x "${BUILD_TOOLS_DIR}/apksigner" ]; then
+            APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          fi
+          if [ -z "${APKSIGNER}" ]; then
+            echo "error: apksigner not found in PATH or ${SDK_ROOT}/build-tools" >&2
+            exit 1
+          fi
+          CERT_OUTPUT="$("${APKSIGNER}" verify --print-certs "${APK_PATH}")"
+          printf '%s\n' "${CERT_OUTPUT}"
+
+          ACTUAL_CERTS=()
+          while IFS= read -r line; do
+            digest="${line#*certificate SHA-256 digest:}"
+            digest="$(printf '%s' "${digest}" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+            if [ -n "${digest}" ]; then
+              ACTUAL_CERTS+=("${digest}")
+            fi
+          done < <(printf '%s\n' "${CERT_OUTPUT}" | grep -E -i '^Signer #[0-9]+ certificate SHA-256 digest:' || true)
+
+          if [ "${#ACTUAL_CERTS[@]}" -ne 1 ]; then
+            echo "error: expected exactly 1 APK signing certificate SHA-256 digest, found ${#ACTUAL_CERTS[@]}" >&2
+            exit 1
+          fi
+          if [ "${ACTUAL_CERTS[0]}" != "${EXPECTED_CERT_SHA256}" ]; then
+            echo "error: APK signing certificate SHA-256 mismatch: got ${ACTUAL_CERTS[0]}, want ${EXPECTED_CERT_SHA256}" >&2
+            exit 1
+          fi
+
+          AAPT_BIN="$(command -v aapt2 || command -v aapt || true)"
+          if [ -z "${AAPT_BIN}" ] && [ -n "${BUILD_TOOLS_DIR}" ]; then
+            if [ -x "${BUILD_TOOLS_DIR}/aapt2" ]; then
+              AAPT_BIN="${BUILD_TOOLS_DIR}/aapt2"
+            elif [ -x "${BUILD_TOOLS_DIR}/aapt" ]; then
+              AAPT_BIN="${BUILD_TOOLS_DIR}/aapt"
+            fi
+          fi
+          if [ -z "${AAPT_BIN}" ]; then
+            echo "error: aapt2/aapt not found in PATH or ${SDK_ROOT}/build-tools" >&2
+            exit 1
+          fi
+
+          BADGING="$("${AAPT_BIN}" dump badging "${APK_PATH}")"
+          if ! grep -Fq "package: name='dev.grove.mobile'" <<< "${BADGING}"; then
+            echo "error: unexpected APK package name in badging:" >&2
+            printf '%s\n' "${BADGING}" | head -n 5 >&2
+            exit 1
+          fi
+          if ! grep -Fq "versionName='${VERSION}'" <<< "${BADGING}"; then
+            echo "error: expected versionName='${VERSION}' in APK badging:" >&2
+            printf '%s\n' "${BADGING}" | head -n 5 >&2
+            exit 1
+          fi
+          if ! grep -Fq "versionCode='${EXPECTED_VERSION_CODE}'" <<< "${BADGING}"; then
+            echo "error: expected versionCode='${EXPECTED_VERSION_CODE}' in APK badging:" >&2
+            printf '%s\n' "${BADGING}" | head -n 5 >&2
+            exit 1
+          fi
+          if ! grep -Eq "^native-code:.*'arm64-v8a'" <<< "${BADGING}"; then
+            echo "error: expected native-code containing 'arm64-v8a' in APK badging:" >&2
+            printf '%s\n' "${BADGING}" | grep -E "^(package:|native-code:)" >&2 || true
+            exit 1
+          fi
+
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "version_code=${EXPECTED_VERSION_CODE}" >> "${GITHUB_OUTPUT}"
+          echo "apk_path=${APK_PATH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: grove-mobile-android-arm64-apk
+          path: ${{ steps.build.outputs.apk_path }}
+          if-no-files-found: error
+
+      - name: Sign Android update manifest
+        id: sign
+        env:
+          GROVE_UPDATE_PRIVATE_KEY: ${{ secrets.GROVE_UPDATE_PRIVATE_KEY }}
+          GROVE_UPDATE_PUBLIC_KEY: ${{ secrets.GROVE_UPDATE_PUBLIC_KEY }}
+          ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
+          VERSION: ${{ steps.build.outputs.version }}
+          VERSION_CODE: ${{ steps.build.outputs.version_code }}
+          APK_PATH: ${{ steps.build.outputs.apk_path }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "${GROVE_UPDATE_PRIVATE_KEY:-}" ] || missing+=("GROVE_UPDATE_PRIVATE_KEY")
+          [ -n "${GROVE_UPDATE_PUBLIC_KEY:-}" ] || missing+=("GROVE_UPDATE_PUBLIC_KEY")
+          [ -n "${ANDROID_CERT_SHA256:-}" ] || missing+=("ANDROID_CERT_SHA256")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "error: missing required Android manifest signing secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR="$(ls -d "${SDK_ROOT}"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "${BUILD_TOOLS_DIR}" ]; then
+            export PATH="${BUILD_TOOLS_DIR}:${PATH}"
+          fi
+
+          KEY_FILE="$(mktemp "${RUNNER_TEMP}/grove-update-key-XXXXXX")"
+          trap 'rm -f "${KEY_FILE}"' EXIT
+          chmod 600 "${KEY_FILE}"
+          printf '%s' "${GROVE_UPDATE_PRIVATE_KEY}" > "${KEY_FILE}"
+          unset GROVE_UPDATE_PRIVATE_KEY
+
+          DERIVED_PUB="$(go run ./cmd/grove-release pubkey --private-key-file "${KEY_FILE}")"
+          if [ "${DERIVED_PUB}" != "${GROVE_UPDATE_PUBLIC_KEY}" ]; then
+            echo "error: GROVE_UPDATE_PUBLIC_KEY does not match GROVE_UPDATE_PRIVATE_KEY" >&2
+            exit 1
+          fi
+
+          TAG_NAME="${GITHUB_REF_NAME}"
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}"
+
+          OUT_DIR="dist/mobile/release-android-arm64"
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}"
+
+          go run ./cmd/grove-release package \
+            --target android-arm64 \
+            --version "${VERSION}" \
+            --expected-version-code "${VERSION_CODE}" \
+            --input "${APK_PATH}" \
+            --out-dir "${OUT_DIR}" \
+            --base-url "${BASE_URL}" \
+            --expected-cert-sha256 "${ANDROID_CERT_SHA256}" \
+            --private-key-file "${KEY_FILE}"
+
+          test -f "${OUT_DIR}/update-android-arm64.json"
+          test -f "${OUT_DIR}/update-android-arm64.json.sig"
+
+          echo "signed=true" >> "${GITHUB_OUTPUT}"
+          echo "out_dir=${OUT_DIR}" >> "${GITHUB_OUTPUT}"
+          echo "apk_file=${OUT_DIR}/$(basename "${APK_PATH}")" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload signed Android update manifest artifacts
+        if: steps.sign.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: grove-mobile-android-arm64-manifest
+          path: |
+            ${{ steps.sign.outputs.out_dir }}/update-android-arm64.json
+            ${{ steps.sign.outputs.out_dir }}/update-android-arm64.json.sig
+          if-no-files-found: error
+
+      - name: Attach Android release assets to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT_DIR: ${{ steps.sign.outputs.out_dir }}
+          APK_FILE: ${{ steps.sign.outputs.apk_file }}
+        run: |
+          set -euo pipefail
+          gh release upload "${GITHUB_REF_NAME}" \
+            "${APK_FILE}" \
+            "${OUT_DIR}/update-android-arm64.json" \
+            "${OUT_DIR}/update-android-arm64.json.sig" \
+            --clobber
 
   ios-simulator:
     runs-on: macos-latest

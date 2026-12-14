@@ -468,6 +468,8 @@ func (c *Controller) publishConfigLocked(cfg *config.Config) {
 	prevCfg := c.vm.Config
 	uiConfig := cfg.UI
 	c.vm.Config = cfg
+	c.vm.Update.Snapshot.Policy = c.effectiveUpdatePolicyLocked()
+	c.vm.Update.Snapshot.SkippedVersion = cfg.Update.SkippedVersion
 	c.vm.RemoteServer.RelaySSHHosts = cfg.RemoteServer.RelaySSHHosts
 	if prevCfg == nil ||
 		!slices.Equal(prevCfg.Groups.HiddenRepos, cfg.Groups.HiddenRepos) ||
@@ -552,6 +554,7 @@ func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, resca
 		// Appearance and Keyboard Shortcuts actions own UI and shortcut preferences.
 		// The other tabs can carry stale snapshots.
 		next.UI = c.vm.Config.UI
+		next.Update = c.vm.Config.Update
 		next.Shortcuts = maps.Clone(c.vm.Config.Shortcuts)
 		next.Groups.PinnedRepos = slices.Clone(c.vm.Config.Groups.PinnedRepos)
 		next.Groups.CollapsedGroups = slices.Clone(c.vm.Config.Groups.CollapsedGroups)
@@ -614,6 +617,7 @@ func (c *Controller) saveSettings() {
 		if draft != nil {
 			saved = draft.config.Clone()
 			saved.UI = current.UI
+			saved.Update = current.Update
 			saved.Shortcuts = maps.Clone(current.Shortcuts)
 			saved.Groups.PinnedRepos = slices.Clone(current.Groups.PinnedRepos)
 			saved.Groups.CollapsedGroups = slices.Clone(current.Groups.CollapsedGroups)
@@ -676,6 +680,7 @@ func (c *Controller) saveSettings() {
 				c.vm.SettingsError = err.Error()
 			} else {
 				live.UI = c.vm.Config.UI
+				live.Update = c.vm.Config.Update
 				live.Shortcuts = maps.Clone(c.vm.Config.Shortcuts)
 				live.Groups.PinnedRepos = slices.Clone(c.vm.Config.Groups.PinnedRepos)
 				live.Groups.CollapsedGroups = slices.Clone(c.vm.Config.Groups.CollapsedGroups)

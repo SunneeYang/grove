@@ -75,6 +75,7 @@ Usage
   grove [--host <id>] clean [options] [group]
   grove [--config <path>] serve --stdio
   grove [--config <path>] remote-serve (--stdio | --daemon | --listen <addr>... | --protocol-info) [--socket <path>]
+  grove version | --version
   grove -h | --help
 
 Commands
@@ -85,6 +86,7 @@ Commands
   clean              Run repository maintenance
   serve              Run JSON-RPC 2.0 sidecar over stdio (--stdio)
   remote-serve       Run multi-host remote control plane (--stdio, --daemon, --listen, --protocol-info)
+  version            Show Grove version
 
 Remote options
   --host <id>        Run CLI command against a configured remote host
@@ -108,6 +110,7 @@ type cliOptions struct {
 	config       string
 	host         string
 	help         bool
+	version      bool
 	stdio        bool
 	daemon       bool
 	protocolInfo bool
@@ -129,6 +132,8 @@ func parseArgs(args []string) (cliOptions, error) {
 			args = nil
 		case arg == "-h" || arg == "--help":
 			options.help = true
+		case arg == "--version":
+			options.version = true
 		case arg == "--config":
 			if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
 				return options, errors.New("--config requires a path")
@@ -177,8 +182,21 @@ func parseArgs(args []string) (cliOptions, error) {
 			extraFlags = append(extraFlags, arg)
 		}
 	}
-	if len(words) > 0 && slices.Contains([]string{"status", "dirty", "fetch", "health", "clean", "serve", "remote-serve"}, words[0]) {
+	if len(words) > 0 && slices.Contains([]string{"status", "dirty", "fetch", "health", "clean", "serve", "remote-serve", "version"}, words[0]) {
 		options.command, words = words[0], words[1:]
+	}
+	if options.command == "version" {
+		if len(words) > 0 {
+			return options, errors.New("version does not accept positional arguments; see grove --help")
+		}
+		if options.host != "" {
+			return options, errors.New("version does not accept --host; see grove --help")
+		}
+		if len(extraFlags) > 0 {
+			return options, fmt.Errorf("unknown version option %q; see grove --help", extraFlags[0])
+		}
+		options.version = true
+		return options, nil
 	}
 	if options.command == "remote-serve" {
 		if len(words) > 0 {

@@ -169,6 +169,20 @@ func (m *app) paletteActions() []paletteAction {
 	if len(m.lastBatch) > 0 {
 		actions = append(actions, pal("Repo", "Show last batch sync report", "!", "batch-report"))
 	}
+	up := m.notifiableUpdate()
+	if up == nil && m.updateManualPending {
+		up = m.availableUpdate
+	}
+	if up != nil {
+		ver := formatUpdateVersion(up.Version)
+		actions = append(actions, paletteAction{
+			category: "App",
+			label:    fmt.Sprintf("View Update Details (%s)", ver),
+			detail:   "↑ Update",
+			scope:    "view-update",
+			kw:       "update upgrade release notes version " + ver,
+		})
+	}
 	actions = append(actions,
 		pal("Repo", "Rescan workspaces", "Ctrl+R", ""),
 		pal("View", "Focus Workspaces", "1", ""),
@@ -182,6 +196,7 @@ func (m *app) paletteActions() []paletteAction {
 		pal("View", "Search focused pane", "/", ""),
 		pal("Tools", "Open In…", "o", ""),
 		pal("App", "Settings", ",", ""),
+		paletteAction{category: "App", label: "Check for Updates", scope: "check-updates", kw: "update upgrade version release check"},
 		pal("App", "Use system appearance", "", "system"),
 		pal("App", "Use light appearance", "", "light"),
 		pal("App", "Use dark appearance", "", "dark"),
@@ -459,6 +474,10 @@ func (m *app) runPaletteAction(action paletteAction) tea.Cmd {
 		return m.newTag("HEAD", m.data.branch)
 	case "batch-report":
 		m.dialog = &dialog{kind: "batch-report"}
+	case "check-updates":
+		return m.checkForUpdatesManual()
+	case "view-update":
+		m.openUpdateDialog()
 	case "host-scope":
 		m.setHostScope(action.target)
 	case "select-repo":
@@ -532,12 +551,20 @@ func (m *app) paletteContent(d *dialog, w int) (string, string, []string, int, s
 		s.ModalRule.Render(strings.Repeat("─", w))}
 	start, end := m.paletteWindow(d, len(actions))
 	lines = append(lines, choiceRows(actions[start:end], d.index-start, w, s, func(rs Styles, action paletteAction) string {
-		left := rs.Muted.Render(fit(action.category, 7)) + rs.RepoRow.Render(terminalText(action.label))
+		labelStyle := rs.RepoRow
+		if action.scope == "view-update" {
+			labelStyle = rs.SelectionBar
+		}
+		left := rs.Muted.Render(fit(action.category, 7)) + labelStyle.Render(terminalText(action.label))
 		right := ""
 		if action.key != "" {
 			right = rs.KeyHintKey.Render(action.key)
 		} else if action.detail != "" {
-			right = rs.Muted.Render(terminalText(action.detail))
+			detailStyle := rs.Muted
+			if action.scope == "view-update" {
+				detailStyle = rs.SelectionBar
+			}
+			right = detailStyle.Render(terminalText(action.detail))
 		}
 		return alignStyled(left, right, w-2, rs.RowSpace)
 	})...)

@@ -15,6 +15,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	groveapp "grove/internal/app"
+	"grove/internal/buildinfo"
 	"grove/internal/config"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
@@ -43,6 +44,12 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 		_, err := io.WriteString(stdout, usage)
 		return err
 	}
+	if options.version {
+		_, err := fmt.Fprintf(stdout, "grove v%s\n", buildinfo.NormalizedVersion())
+		return err
+	}
+	// Non-interactive subcommands return before launching Bubble Tea so they never
+	// perform background update checks or print update banners.
 	if options.command == "serve" {
 		return runServe(ctx, options.config, os.Stdin, stdout, os.Stderr)
 	}
@@ -81,6 +88,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	bus := eventbus.New()
 	m := newApp(ctx, cfg, groveapp.NewServices(cfg, bus), bus, options.group)
 	defer func() {
+		m.stopUpdateScheduler()
 		m.stopAllRemote()
 		m.svc.Close()
 	}()
@@ -88,6 +96,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) error {
 	m.output, m.configPath, m.systemDark = stdout, path, systemDark
 	prog := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx), tea.WithOutput(stdout), tea.WithMouseCellMotion())
 	m.setSendMsg(prog.Send)
+	m.startUpdateScheduler()
 	if askPass, err := gitexec.NewAskPassServer(m.newAskPassHandler(ctx, prog.Send)); err == nil && askPass != nil {
 		m.svc.SetAskPass(askPass)
 		defer askPass.Close()

@@ -207,6 +207,7 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 			})
 			ui.Show(func() bool { return read().LFSModalOpen }, func() { lfsModal(read, palette, act) })
 			settingsModal(read, palette, act, splits)
+			ui.Show(func() bool { return read().Update.ModalOpen }, func() { updateModal(read, palette, act) })
 			commandPaletteModal(read, palette, act, splits)
 			onboardingModal(read, palette, act)
 			ui.Show(func() bool { return read().HealthModalOpen }, func() { healthModal(read, palette, act) })

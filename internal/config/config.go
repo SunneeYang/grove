@@ -29,6 +29,10 @@ const (
 	GitSourceSystem  = "system"
 	GitSourceCustom  = "custom"
 
+	UpdatePolicyNotify = "notify"
+	UpdatePolicyAuto   = "auto"
+	UpdatePolicyManual = "manual"
+
 	DefaultRemoteServerPort = 29418
 	HostKindPeer            = "peer"
 	HostKindSSH             = "ssh"
@@ -67,6 +71,7 @@ type Config struct {
 	External         ExternalConfig     `toml:"external"`
 	Groups           GroupsConfig       `toml:"groups"`
 	Git              GitConfig          `toml:"git"`
+	Update           UpdateConfig       `toml:"update,omitempty"`
 	Shortcuts        map[string]string  `toml:"shortcuts,omitempty"`
 	RemoteServer     RemoteServerConfig `toml:"remote_server,omitempty"`
 	Hosts            []HostConfig       `toml:"hosts,omitempty"`
@@ -101,6 +106,11 @@ type GitConfig struct {
 	Source     string `toml:"source,omitempty"`
 	GitPath    string `toml:"git_path,omitempty"`
 	SSHKeyPath string `toml:"ssh_key_path,omitempty"`
+}
+
+type UpdateConfig struct {
+	Policy         string `toml:"policy,omitempty"`
+	SkippedVersion string `toml:"skipped_version,omitempty"`
 }
 
 type UIConfig struct {
@@ -186,6 +196,7 @@ func Default() *Config {
 		External:     ExternalConfig{Editor: "Cursor", GitGUI: "Fork", Terminal: "Terminal"},
 		Groups:       GroupsConfig{Order: []string{"pineapple", "miwu", "common", "other"}, HiddenRepos: []string{}},
 		Git:          GitConfig{Source: GitSourceAuto},
+		Update:       UpdateConfig{Policy: UpdatePolicyNotify},
 		RemoteServer: RemoteServerConfig{Port: DefaultRemoteServerPort},
 	}
 }
@@ -363,6 +374,13 @@ func (c *Config) Validate() error {
 	if c.Git.Source == GitSourceCustom && c.Git.GitPath == "" {
 		return errors.New("git.git_path is required when git.source is custom")
 	}
+	c.Update.Policy = strings.ToLower(strings.TrimSpace(c.Update.Policy))
+	switch c.Update.Policy {
+	case UpdatePolicyNotify, UpdatePolicyAuto, UpdatePolicyManual:
+	default:
+		c.Update.Policy = UpdatePolicyNotify
+	}
+	c.Update.SkippedVersion = strings.TrimSpace(c.Update.SkippedVersion)
 	if err := c.validateRemote(); err != nil {
 		return err
 	}

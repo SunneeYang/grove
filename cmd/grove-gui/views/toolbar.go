@@ -11,6 +11,7 @@ import (
 	"grove/internal/config"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
+	"grove/internal/updater"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -301,6 +302,38 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 						return
 					}
 					toolbarRemoteQuickPopover(key.palette, key.totalRemote, key.onlineRemote, key.anyWarning, key.sharingRunning, key.activeClients, read, act, splits)
+				})
+				type updatePillKey struct {
+					palette       theme.Palette
+					show          bool
+					status        updater.Status
+					version       string
+					pct           int
+					meteredPaused bool
+				}
+				ui.DynamicOn(func() updatePillKey {
+					vm := read()
+					if !vm.ShouldShowUpdatePill() {
+						return updatePillKey{}
+					}
+					snap := vm.Update.Snapshot
+					pct := -1
+					if snap.Status == updater.StatusDownloading && snap.TotalBytes > 0 {
+						pct = int(min(100, max(0, snap.DownloadedBytes*100/snap.TotalBytes)))
+					}
+					return updatePillKey{
+						palette:       palette(),
+						show:          true,
+						status:        snap.Status,
+						version:       strings.TrimPrefix(strings.TrimSpace(snap.Available.Version), "v"),
+						pct:           pct,
+						meteredPaused: snap.MeteredPaused,
+					}
+				}, func(key updatePillKey) {
+					if !key.show {
+						return
+					}
+					toolbarUpdatePill(key.palette, key.status, key.version, key.pct, key.meteredPaused, act)
 				})
 				type settingsKey struct {
 					palette theme.Palette
@@ -1044,6 +1077,55 @@ func toolbarHealthAlert(p theme.Palette, hasRepo bool, health model.HealthStatus
 		Draw(func(painter *ui.Painter, r ui.Rect) {
 			x, y := r.X+r.W/2, r.Y+r.H/2
 			painter.Fill(ui.Rect{X: x - dot/2, Y: y - dot/2, W: dot, H: dot}, color, dot/2)
+		})
+}
+
+func toolbarUpdatePill(p theme.Palette, status updater.Status, version string, pct int, meteredPaused bool, act Actions) {
+	dotCol, fgCol, bgCol, borderCol, hoverBg := p.Accent, p.TextPrimary, p.BgControl, p.BorderHairline, p.BgHover
+	label := "Update v" + version
+	tip := fmt.Sprintf("Grove v%s is available — click to review release notes", version)
+	onClick := act.OpenUpdateModal
+
+	switch status {
+	case updater.StatusReadyToRestart:
+		dotCol = p.HealthOK
+		fgCol = p.Accent
+		bgCol = p.AccentSubtle
+		borderCol = p.Accent.Alpha(0.32)
+		hoverBg = p.Accent.Alpha(0.20)
+		label = "Restart to Update"
+		tip = fmt.Sprintf("Grove v%s is downloaded — click to restart and update", version)
+		onClick = act.RequestRestartToUpdate
+	case updater.StatusDownloading:
+		if pct >= 0 {
+			label = fmt.Sprintf("Downloading %d%%", pct)
+		} else {
+			label = "Downloading…"
+		}
+		tip = fmt.Sprintf("Downloading Grove v%s — click for progress", version)
+	case updater.StatusReadOnly:
+		dotCol = p.HealthWarn
+		tip = fmt.Sprintf("Grove v%s is available — open release page to download", version)
+	case updater.StatusAvailable:
+		if meteredPaused {
+			dotCol = p.HealthWarn
+			tip = fmt.Sprintf("Grove v%s is available (auto-download paused on metered network)", version)
+		}
+	}
+
+	ui.ButtonBase().Label(label).Tooltip(tip).OnClick(func() { safeCall(onClick) }).
+		Style(
+			s.Height(24), s.Padding(0, 8), s.Gap(5), s.Align(s.Center), s.Radius(999),
+			s.NoShrink(true), s.Background(bgCol),
+			s.BorderWidth(1), s.BorderColor(borderCol),
+			s.Cursor(s.CursorPointer), s.Hover(s.Background(hoverBg)), s.Pressed(s.Background(p.BgPressed)),
+		).
+		Children(func() {
+			ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(dotCol), s.NoShrink(true))
+			ui.Text(label).Style(
+				s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(fgCol),
+				s.FontFeatures("tnum"), s.SingleLine(true), s.NoShrink(true),
+			)
 		})
 }
 

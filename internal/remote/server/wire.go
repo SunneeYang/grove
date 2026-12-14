@@ -5,6 +5,7 @@ package server
 import (
 	"errors"
 
+	"grove/internal/buildinfo"
 	"grove/internal/core/branch"
 	"grove/internal/core/diff"
 	"grove/internal/core/gitexec"
@@ -17,9 +18,9 @@ import (
 	"grove/internal/remote/rpc"
 )
 
-const (
-	DefaultVersion = "0.7.0"
+var DefaultVersion = buildinfo.Version
 
+const (
 	StreamDiffPreview = "diff.preview"
 
 	// Session methods.

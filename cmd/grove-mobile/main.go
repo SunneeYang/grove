@@ -1,13 +1,18 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
 
 	"grove/cmd/grove-mobile/views"
 	"grove/internal/app"
 	"grove/internal/mobile"
+	"grove/internal/updater"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
@@ -27,6 +32,51 @@ func main() {
 
 	var win *mygo.Window
 	bio := &biometricCoordinator{}
+	var (
+		updMu     sync.Mutex
+		updMgr    *mobileUpdateManager
+		updBridge *updateUIBridge
+	)
+	getUpdater := func() *mobileUpdateManager {
+		updMu.Lock()
+		defer updMu.Unlock()
+		return updMgr
+	}
+	ensureUpdater := func(dataDir string) {
+		updMu.Lock()
+		if updMgr != nil {
+			updMu.Unlock()
+			return
+		}
+		cacheDir, err := mygo.App.Path(mygo.PathCache)
+		if err != nil || cacheDir == "" {
+			cacheDir = filepath.Join(dataDir, "cache")
+		}
+		// Seed initial network status on the main thread before starting workers
+		// so background goroutines never block on synchronous mygo.Network.Status().
+		ns := mygo.Network.Status()
+		bridge := newUpdateUIBridge()
+		cfg := defaultMobileUpdateConfig(
+			dataDir,
+			cacheDir,
+			func(updater.Snapshot) { bridge.Notify() },
+			bridge.Toast,
+		)
+		cfg.InitialOnline = ns.Online
+		cfg.InitialMetered = ns.Metered
+		mgr := newMobileUpdateManager(cfg)
+		updMgr = mgr
+		updBridge = bridge
+		updMu.Unlock()
+
+		go bridge.Run(
+			mygo.RunOnMain,
+			mgr.Snapshot,
+			func(snap updater.Snapshot) { uiState.UpdateState.Set(snap) },
+			func(msg string) { uiState.LocalToast.Set(msg) },
+		)
+		mgr.Start(context.Background())
+	}
 
 	life := newAppLifecycle(
 		func() {
@@ -66,6 +116,7 @@ func main() {
 		uiState.OnSaveLastRepo = func(key app.RepoKey) error {
 			return saveLastRepoKey(dataDir, key)
 		}
+		ensureUpdater(dataDir)
 
 		redraw := make(chan struct{}, 1)
 		done := make(chan struct{})
@@ -126,8 +177,21 @@ func main() {
 	})
 	mygo.Network.OnChanged(func(ns mygo.NetworkStatus) {
 		life.HandleNetworkChanged(ns.Online)
+		if u := getUpdater(); u != nil {
+			u.HandleNetworkChanged(ns.Online, ns.Metered)
+		}
 	})
 	mygo.App.OnQuit(func() {
+		updMu.Lock()
+		u, b := updMgr, updBridge
+		updMgr, updBridge = nil, nil
+		updMu.Unlock()
+		if b != nil {
+			b.Close()
+		}
+		if u != nil {
+			u.Close()
+		}
 		life.HandleQuit()
 	})
 
@@ -159,6 +223,47 @@ func main() {
 			HapticLight:     func() { mygo.Haptics.Light() },
 			HapticSelection: func() { mygo.Haptics.Selection() },
 			OnThemeToggle:   applySystemBars,
+			UpdateEnabled:   runtime.GOOS == "android",
+			CheckUpdate: func() {
+				if u := getUpdater(); u != nil {
+					u.CheckNow()
+				}
+			},
+			DownloadUpdate: func(allowMetered bool) {
+				if u := getUpdater(); u != nil {
+					u.DownloadNow(allowMetered)
+				}
+			},
+			InstallUpdate: func() {
+				if u := getUpdater(); u != nil {
+					u.InstallNow()
+				}
+			},
+			OpenUpdateRelease: func() {
+				if u := getUpdater(); u != nil {
+					u.OpenReleasePage()
+				}
+			},
+			SetUpdatePolicy: func(policy string) {
+				if u := getUpdater(); u != nil {
+					u.SetPolicy(policy)
+				}
+			},
+			RemindUpdateLater: func() {
+				if u := getUpdater(); u != nil {
+					u.RemindLater()
+				}
+			},
+			SkipUpdateVersion: func() {
+				if u := getUpdater(); u != nil {
+					u.SkipVersion()
+				}
+			},
+			ClearSkippedUpdate: func() {
+				if u := getUpdater(); u != nil {
+					u.ClearSkippedVersion()
+				}
+			},
 		}
 
 		win = mygo.NewWindow(mygo.WindowOptions{
