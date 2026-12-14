@@ -22,8 +22,10 @@ var newDefaultUpdateChecker = func() updateChecker {
 	return updater.NewClient()
 }
 
+const dialogUpdateDetails = "update-details"
+
 type updateCheckMsg struct {
-	seq    int
+	seq    uint64
 	manual bool
 	update *updater.AvailableUpdate
 	err    error
@@ -90,7 +92,34 @@ func (m *app) startUpdateScheduler() {
 	m.syncUpdateScheduler()
 }
 
+func (m *app) hasUpdateDialog() bool {
+	for d := m.dialog; d != nil; d = d.parent {
+		if d.kind == dialogUpdateDetails {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *app) syncUpdateDialogState() {
+	open := m.hasUpdateDialog()
+	m.updateMu.Lock()
+	m.updateDialogOpen = open
+	m.updateMu.Unlock()
+}
+
+func (m *app) beginBackgroundUpdateCheck() (uint64, bool) {
+	m.updateMu.Lock()
+	defer m.updateMu.Unlock()
+	if m.updateManualActive || m.updateDialogOpen {
+		return 0, false
+	}
+	m.updateReqSeq++
+	return m.updateReqSeq, true
+}
+
 func (m *app) syncUpdateScheduler() {
+	m.syncUpdateDialogState()
 	policy := config.UpdatePolicyNotify
 	if m.cfg != nil && m.cfg.Update.Policy != "" {
 		policy = m.cfg.Update.Policy
@@ -124,9 +153,13 @@ func (m *app) syncUpdateScheduler() {
 		CheckInterval: m.updateCheckInterval,
 		Policy:        m.updatePolicyValue,
 		Check: func(ctx context.Context) {
+			seq, ok := m.beginBackgroundUpdateCheck()
+			if !ok {
+				return
+			}
 			// TUI is strictly notify-only even when shared config.toml has policy = "auto".
 			up, err := checker.Check(ctx, defaultUpdateCheckOptions())
-			m.postMsg(updateCheckMsg{manual: false, update: up, err: err})
+			m.postMsg(updateCheckMsg{seq: seq, manual: false, update: up, err: err})
 		},
 	}
 	m.updateSched = sched
@@ -151,12 +184,15 @@ func (m *app) stopUpdateScheduler() {
 }
 
 func (m *app) checkForUpdatesManual() tea.Cmd {
-	if m.updateChecking {
+	m.updateMu.Lock()
+	if m.updateManualActive {
+		m.updateMu.Unlock()
 		return nil
 	}
-	m.updateChecking = true
-	m.updateCheckSeq++
-	seq := m.updateCheckSeq
+	m.updateManualActive = true
+	m.updateReqSeq++
+	seq := m.updateReqSeq
+	m.updateMu.Unlock()
 	checker := m.effectiveUpdateChecker()
 	ctx := m.ctx
 	if ctx == nil {
@@ -170,11 +206,18 @@ func (m *app) checkForUpdatesManual() tea.Cmd {
 }
 
 func (m *app) applyUpdateCheck(msg updateCheckMsg) {
-	if msg.manual {
-		if msg.seq != m.updateCheckSeq {
-			return
-		}
-		m.updateChecking = false
+	m.updateMu.Lock()
+	stale := msg.seq != m.updateReqSeq
+	if !stale && msg.manual {
+		m.updateManualActive = false
+	}
+	m.updateMu.Unlock()
+	if stale {
+		return
+	}
+	// Never let a background check clear or disrupt an open update details dialog.
+	if !msg.manual && m.hasUpdateDialog() {
+		return
 	}
 	if msg.err != nil {
 		if msg.manual {
@@ -198,7 +241,13 @@ func (m *app) applyUpdateCheck(msg updateCheckMsg) {
 	}
 	m.availableUpdate = msg.update.Clone()
 	if msg.manual {
-		m.openUpdateDialog()
+		if !m.openUpdateDialog() {
+			if ver := formatUpdateVersion(m.availableUpdate.Version); ver != "" {
+				m.setNotice("Update "+ver+" available — open Command Palette when ready", nil)
+			} else {
+				m.setNotice("Update available — open Command Palette when ready", nil)
+			}
+		}
 	}
 }
 
@@ -228,11 +277,16 @@ func (m *app) topBarUpdateBadge() string {
 	return m.styles.FilterBadge.Background(tuiAccentSubtle).Render(" ↑ " + ver + " ")
 }
 
-func (m *app) openUpdateDialog() {
+func (m *app) openUpdateDialog() bool {
 	if m.availableUpdate == nil {
-		return
+		return false
 	}
-	m.dialog = &dialog{kind: "update-details"}
+	if m.dialog != nil && m.dialog.kind != dialogUpdateDetails {
+		return false
+	}
+	m.dialog = &dialog{kind: dialogUpdateDetails}
+	m.syncUpdateDialogState()
+	return true
 }
 
 func (m *app) updateReleaseURL() string {
@@ -313,6 +367,7 @@ func (m *app) updateDialogContent(d *dialog, w int) (string, string, []string, i
 func (m *app) updateDialogKey(d *dialog, k string) tea.Cmd {
 	if m.availableUpdate == nil {
 		m.dialog = nil
+		m.syncUpdateDialogState()
 		return nil
 	}
 	switch k {
@@ -327,6 +382,7 @@ func (m *app) updateDialogKey(d *dialog, k string) tea.Cmd {
 	case "l":
 		m.updateDismissed = m.availableUpdate.Version
 		m.dialog = nil
+		m.syncUpdateDialogState()
 		m.setNotice("Update reminder dismissed for this session", nil)
 		return nil
 	case "s":
@@ -337,6 +393,7 @@ func (m *app) updateDialogKey(d *dialog, k string) tea.Cmd {
 		cmd := m.saveConfig(next, "Skipped Grove "+formatUpdateVersion(ver))
 		if d.err == nil {
 			m.dialog = nil
+			m.syncUpdateDialogState()
 		}
 		return cmd
 	default:

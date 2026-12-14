@@ -18,6 +18,8 @@ import (
 
 	"grove/internal/buildinfo"
 	"grove/internal/config"
+	"grove/internal/core/gitexec"
+	remotessh "grove/internal/remote/ssh"
 	"grove/internal/updater"
 )
 
@@ -438,4 +440,317 @@ func TestTUIUpdateDialogRenderScrollActionsAndSettings(t *testing.T) {
 	if reloaded.Update.Policy != config.UpdatePolicyManual || reloaded.Update.SkippedVersion != "" {
 		t.Fatalf("saved update settings = %+v, want manual + empty skipped_version", reloaded.Update)
 	}
+}
+
+type funcUpdateChecker struct {
+	fn func(ctx context.Context, opts updater.CheckOptions) (*updater.AvailableUpdate, error)
+}
+
+func (f funcUpdateChecker) Check(ctx context.Context, opts updater.CheckOptions) (*updater.AvailableUpdate, error) {
+	return f.fn(ctx, opts)
+}
+
+func TestTUIManualUpdateDoesNotOverwriteActiveDialogs(t *testing.T) {
+	t.Run("preserves active AskPass prompt and reply channel", func(t *testing.T) {
+		_, m := appFixture(t, "")
+		t.Cleanup(func() { m.stopAllRemote() })
+		m.width, m.height = 120, 32
+		m.updateChecker = &stubUpdateChecker{
+			update: &updater.AvailableUpdate{Version: "0.9.0", Notes: "Security fix"},
+		}
+
+		// Start manual check before AskPass opens; deliver result after AskPass is active.
+		checkCmd := m.checkForUpdatesManual()
+		if checkCmd == nil {
+			t.Fatal("expected non-nil manual update check cmd")
+		}
+
+		msgs := make(chan tea.Msg, 4)
+		handler := m.newAskPassHandler(t.Context(), func(msg tea.Msg) { msgs <- msg })
+		type askResult struct {
+			resp gitexec.AskPassResponse
+			err  error
+		}
+		resCh := make(chan askResult, 1)
+		go func() {
+			resp, err := handler(t.Context(), gitexec.AskPassRequest{
+				Prompt:   "Password for 'https://github.com':",
+				Kind:     gitexec.AskPassHTTPSSecret,
+				IsSecret: true,
+			})
+			resCh <- askResult{resp, err}
+		}()
+
+		select {
+		case msg := <-msgs:
+			m.Update(msg)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for askPassPromptMsg")
+		}
+		askDialog := m.dialog
+		if askDialog == nil || askDialog.kind != "askpass" {
+			t.Fatalf("expected askpass dialog, got %+v", askDialog)
+		}
+
+		// Deliver async manual check result while AskPass is open.
+		m.Update(checkCmd())
+
+		if m.dialog != askDialog || m.dialog.kind != "askpass" {
+			t.Fatalf("manual update check overwrote active AskPass dialog: got %+v", m.dialog)
+		}
+		if m.availableUpdate == nil || m.availableUpdate.Version != "0.9.0" {
+			t.Fatalf("availableUpdate = %+v, want v0.9.0", m.availableUpdate)
+		}
+		assertContains(t, ansi.Strip(m.topBar()), "↑ v0.9.0")
+		assertContains(t, m.toast.text, "Update v0.9.0 available")
+
+		// AskPass must still answer cleanly without hanging.
+		keys(t, m, "ghp_SecretToken123")
+		keys(t, m, "enter")
+		select {
+		case res := <-resCh:
+			if res.err != nil || res.resp.Cancelled || res.resp.Value != "ghp_SecretToken123" {
+				t.Fatalf("unexpected askpass reply after update arrival: %+v err=%v", res.resp, res.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("AskPass reply channel hung after manual update arrival")
+		}
+	})
+
+	t.Run("preserves active SSH consent prompt and reply channel", func(t *testing.T) {
+		_, m := appFixture(t, "")
+		t.Cleanup(func() { m.stopAllRemote() })
+		m.width, m.height = 120, 32
+		m.updateChecker = &stubUpdateChecker{
+			update: &updater.AvailableUpdate{Version: "0.9.1", Notes: "SSH fix"},
+		}
+
+		checkCmd := m.checkForUpdatesManual()
+		msgs := make(chan tea.Msg, 4)
+		prompter := &tuiSSHConsentPrompter{
+			appCtx: t.Context(),
+			done:   m.sshConsentDone,
+			send:   func(msg tea.Msg) { msgs <- msg },
+		}
+		uploadCh := make(chan bool, 1)
+		go func() {
+			ok, _ := prompter.ConfirmUpload(t.Context(), remotessh.UploadConsentRequest{
+				HostID:      "build-01",
+				HostName:    "Build Host",
+				SSHTarget:   "dev@build-01",
+				Arch:        "amd64",
+				NewVersion:  "0.9.1",
+				Destination: "~/.grove/bin/grove",
+			})
+			uploadCh <- ok
+		}()
+
+		select {
+		case msg := <-msgs:
+			m.Update(msg)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for sshConsentPromptMsg")
+		}
+		consentDialog := m.dialog
+		if !isSSHConsentDialog(consentDialog) {
+			t.Fatalf("expected SSH consent dialog, got %+v", consentDialog)
+		}
+
+		m.Update(checkCmd())
+
+		if m.dialog != consentDialog || !isSSHConsentDialog(m.dialog) {
+			t.Fatalf("manual update check overwrote active SSH consent dialog: got %+v", m.dialog)
+		}
+		if m.availableUpdate == nil || m.availableUpdate.Version != "0.9.1" {
+			t.Fatalf("availableUpdate = %+v, want v0.9.1", m.availableUpdate)
+		}
+		assertContains(t, ansi.Strip(m.topBar()), "↑ v0.9.1")
+		assertContains(t, m.toast.text, "Update v0.9.1 available")
+
+		keys(t, m, "enter")
+		select {
+		case ok := <-uploadCh:
+			if !ok {
+				t.Fatal("expected SSH consent confirmation == true")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("SSH consent reply channel hung after manual update arrival")
+		}
+	})
+
+	t.Run("preserves active Commit dialog and unsaved draft", func(t *testing.T) {
+		_, m := appFixture(t, "")
+		t.Cleanup(func() { m.stopAllRemote() })
+		m.width, m.height = 120, 32
+		m.updateChecker = &stubUpdateChecker{
+			update: &updater.AvailableUpdate{Version: "0.9.2", Notes: "Draft safe"},
+		}
+
+		checkCmd := m.checkForUpdatesManual()
+		m.openCommit(false)
+		commitDialog := m.dialog
+		if commitDialog == nil || commitDialog.kind != "commit" {
+			t.Fatalf("expected commit dialog, got %+v", commitDialog)
+		}
+		keys(t, m, "feat: keep unsaved draft")
+		if got := m.dialog.fields[0].value; got != "feat: keep unsaved draft" {
+			t.Fatalf("commit subject before update arrival = %q", got)
+		}
+
+		m.Update(checkCmd())
+
+		if m.dialog != commitDialog || m.dialog.kind != "commit" {
+			t.Fatalf("manual update check overwrote active Commit dialog: got %+v", m.dialog)
+		}
+		if got := m.dialog.fields[0].value; got != "feat: keep unsaved draft" {
+			t.Fatalf("commit draft lost after update arrival: got %q", got)
+		}
+		if m.availableUpdate == nil || m.availableUpdate.Version != "0.9.2" {
+			t.Fatalf("availableUpdate = %+v, want v0.9.2", m.availableUpdate)
+		}
+		assertContains(t, ansi.Strip(m.topBar()), "↑ v0.9.2")
+		assertContains(t, m.toast.text, "Update v0.9.2 available")
+	})
+}
+
+func TestTUIUpdateCheckSharedSeqAndBackgroundSerialization(t *testing.T) {
+	t.Run("stale delayed background nil never clears newer manual offer or dialog", func(t *testing.T) {
+		_, m := appFixture(t, "")
+		t.Cleanup(func() {
+			m.stopUpdateScheduler()
+			m.stopAllRemote()
+		})
+		m.width, m.height = 120, 32
+		m.cfg.Update.Policy = config.UpdatePolicyNotify
+		m.cfg.Update.SkippedVersion = "0.9.0"
+
+		bgStarted := make(chan struct{}, 1)
+		releaseBG := make(chan struct{})
+		var calls atomic.Int32
+		m.updateChecker = funcUpdateChecker{
+			fn: func(ctx context.Context, _ updater.CheckOptions) (*updater.AvailableUpdate, error) {
+				if calls.Add(1) == 1 {
+					// First call is the background check; hold it open until manual check completes.
+					bgStarted <- struct{}{}
+					select {
+					case <-releaseBG:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return nil, nil
+				}
+				return &updater.AvailableUpdate{Version: "0.9.0", Notes: "Skipped manual offer"}, nil
+			},
+		}
+		m.updateStartupDelay = 5 * time.Millisecond
+		m.updateCheckInterval = time.Hour
+
+		msgs := make(chan tea.Msg, 4)
+		m.setSendMsg(func(msg tea.Msg) { msgs <- msg })
+		m.startUpdateScheduler()
+
+		select {
+		case <-bgStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for background check to start")
+		}
+
+		// Manual check supersedes in-flight background check with a newer shared seq.
+		drain(t, m, m.checkForUpdatesManual())
+		if m.dialog == nil || m.dialog.kind != dialogUpdateDetails {
+			t.Fatalf("expected update-details dialog from manual check, got %+v", m.dialog)
+		}
+		if m.availableUpdate == nil || m.availableUpdate.Version != "0.9.0" {
+			t.Fatalf("availableUpdate = %+v, want v0.9.0", m.availableUpdate)
+		}
+
+		// Unblock stale background check returning nil and deliver its message.
+		close(releaseBG)
+		select {
+		case msg := <-msgs:
+			m.Update(msg)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for delayed background updateCheckMsg")
+		}
+		m.stopUpdateScheduler()
+
+		if m.availableUpdate == nil || m.availableUpdate.Version != "0.9.0" {
+			t.Fatalf("stale background nil cleared manual offer: got %+v", m.availableUpdate)
+		}
+		if m.dialog == nil || m.dialog.kind != dialogUpdateDetails {
+			t.Fatalf("stale background nil closed manual update dialog: got %+v", m.dialog)
+		}
+		assertContains(t, ansi.Strip(m.View()), "v0.9.0", "Skipped manual offer")
+	})
+
+	t.Run("background timer skips during active manual check and open update dialog", func(t *testing.T) {
+		_, m := appFixture(t, "")
+		t.Cleanup(func() {
+			m.stopUpdateScheduler()
+			m.stopAllRemote()
+		})
+		m.width, m.height = 120, 32
+		m.cfg.Update.Policy = config.UpdatePolicyNotify
+
+		checker := &stubUpdateChecker{
+			update:  &updater.AvailableUpdate{Version: "0.9.5", Notes: "Manual check result"},
+			checked: make(chan updater.CheckOptions, 4),
+		}
+		m.updateChecker = checker
+		m.updateStartupDelay = 5 * time.Millisecond
+		m.updateCheckInterval = 10 * time.Millisecond
+
+		msgs := make(chan tea.Msg, 8)
+		m.setSendMsg(func(msg tea.Msg) { msgs <- msg })
+
+		// 1. Manual check in flight blocks background timer ticks.
+		manualCmd := m.checkForUpdatesManual()
+		if manualCmd == nil {
+			t.Fatal("expected non-nil manual check cmd")
+		}
+		m.startUpdateScheduler()
+		time.Sleep(45 * time.Millisecond)
+		if got := checker.callCount(); got != 0 {
+			t.Fatalf("background scheduler ran %d checks while manual check was in flight, want 0", got)
+		}
+
+		// 2. Completing manual check opens update-details dialog, which also blocks background ticks.
+		m.Update(manualCmd())
+		if m.dialog == nil || m.dialog.kind != dialogUpdateDetails {
+			t.Fatalf("expected update-details dialog after manual check, got %+v", m.dialog)
+		}
+		if got := checker.callCount(); got != 1 {
+			t.Fatalf("checker calls = %d after manual check, want 1", got)
+		}
+		time.Sleep(45 * time.Millisecond)
+		if got := checker.callCount(); got != 1 {
+			t.Fatalf("background scheduler ran while update-details dialog was open: calls=%d, want 1", got)
+		}
+
+		// Even a same-seq background nil or error must not wipe the open manual dialog.
+		m.updateMu.Lock()
+		curSeq := m.updateReqSeq
+		m.updateMu.Unlock()
+		m.Update(updateCheckMsg{seq: curSeq, manual: false, update: nil})
+		m.Update(updateCheckMsg{seq: curSeq, manual: false, err: errors.New("transient")})
+		if m.availableUpdate == nil || m.availableUpdate.Version != "0.9.5" || m.dialog == nil || m.dialog.kind != dialogUpdateDetails {
+			t.Fatalf("background message disrupted open update-details dialog: avail=%+v dialog=%+v", m.availableUpdate, m.dialog)
+		}
+
+		// 3. Closing update-details allows background checks to resume.
+		keys(t, m, "esc")
+		if m.dialog != nil {
+			t.Fatalf("Esc did not close update-details dialog: %+v", m.dialog)
+		}
+		select {
+		case msg := <-msgs:
+			m.Update(msg)
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected background check to resume after closing update-details dialog")
+		}
+		m.stopUpdateScheduler()
+		if got := checker.callCount(); got < 2 {
+			t.Fatalf("checker calls = %d after closing dialog, want >= 2", got)
+		}
+	})
 }
