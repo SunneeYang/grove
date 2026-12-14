@@ -17,9 +17,24 @@ type updateChecker interface {
 	Check(ctx context.Context, opts updater.CheckOptions) (*updater.AvailableUpdate, error)
 }
 
+type defaultUpdateChecker struct {
+	client *updater.Client
+}
+
+func (c defaultUpdateChecker) Check(ctx context.Context, opts updater.CheckOptions) (*updater.AvailableUpdate, error) {
+	if err := buildinfo.ValidateUpdateKey(); err != nil {
+		return nil, err
+	}
+	client := c.client
+	if client == nil {
+		client = updater.NewClient()
+	}
+	return client.Check(ctx, opts)
+}
+
 // newDefaultUpdateChecker allows tests to verify CLI subcommands never initiate update checks.
 var newDefaultUpdateChecker = func() updateChecker {
-	return updater.NewClient()
+	return defaultUpdateChecker{client: updater.NewClient()}
 }
 
 const dialogUpdateDetails = "update-details"
@@ -36,12 +51,13 @@ type updateURLOpenedMsg struct{}
 func defaultUpdateCheckOptions() updater.CheckOptions {
 	target := runtime.GOOS + "-" + runtime.GOARCH
 	return updater.CheckOptions{
-		FeedURL:        buildinfo.ManifestURL(target),
-		Target:         target,
-		CurrentVersion: buildinfo.NormalizedVersion(),
-		PublicKey:      buildinfo.UpdatePublicKey,
-		AppID:          buildinfo.AppIdentifier,
-		ReleasePageURL: buildinfo.ReleasePageURL,
+		FeedURL:               buildinfo.ManifestURL(target),
+		Target:                target,
+		CurrentVersion:        buildinfo.NormalizedVersion(),
+		PublicKey:             buildinfo.UpdatePublicKey,
+		AllowUnsignedDevCheck: !buildinfo.HasConfiguredUpdateKey(),
+		AppID:                 buildinfo.AppIdentifier,
+		ReleasePageURL:        buildinfo.EffectiveReleasePageURL(),
 	}
 }
 
@@ -227,6 +243,7 @@ func (m *app) applyUpdateCheck(msg updateCheckMsg) {
 	}
 	if msg.update == nil {
 		m.availableUpdate = nil
+		m.updateManualPending = false
 		if msg.manual {
 			m.setNotice("Grove "+formatUpdateVersion(buildinfo.NormalizedVersion())+" is up to date", nil)
 		}
@@ -242,12 +259,15 @@ func (m *app) applyUpdateCheck(msg updateCheckMsg) {
 	m.availableUpdate = msg.update.Clone()
 	if msg.manual {
 		if !m.openUpdateDialog() {
+			m.updateManualPending = true
 			if ver := formatUpdateVersion(m.availableUpdate.Version); ver != "" {
 				m.setNotice("Update "+ver+" available — open Command Palette when ready", nil)
 			} else {
 				m.setNotice("Update available — open Command Palette when ready", nil)
 			}
 		}
+	} else {
+		m.updateManualPending = false
 	}
 }
 
@@ -284,6 +304,7 @@ func (m *app) openUpdateDialog() bool {
 	if m.dialog != nil && m.dialog.kind != dialogUpdateDetails {
 		return false
 	}
+	m.updateManualPending = false
 	m.dialog = &dialog{kind: dialogUpdateDetails}
 	m.syncUpdateDialogState()
 	return true
@@ -295,7 +316,7 @@ func (m *app) updateReleaseURL() string {
 			return u
 		}
 	}
-	return strings.TrimSpace(buildinfo.ReleasePageURL)
+	return strings.TrimSpace(buildinfo.EffectiveReleasePageURL())
 }
 
 func (m *app) openUpdateURL() tea.Cmd {
@@ -381,6 +402,7 @@ func (m *app) updateDialogKey(d *dialog, k string) tea.Cmd {
 		return nil
 	case "l":
 		m.updateDismissed = m.availableUpdate.Version
+		m.updateManualPending = false
 		m.dialog = nil
 		m.syncUpdateDialogState()
 		m.setNotice("Update reminder dismissed for this session", nil)
@@ -392,6 +414,7 @@ func (m *app) updateDialogKey(d *dialog, k string) tea.Cmd {
 		d.err = nil
 		cmd := m.saveConfig(next, "Skipped Grove "+formatUpdateVersion(ver))
 		if d.err == nil {
+			m.updateManualPending = false
 			m.dialog = nil
 			m.syncUpdateDialogState()
 		}

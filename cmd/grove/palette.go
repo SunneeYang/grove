@@ -169,7 +169,11 @@ func (m *app) paletteActions() []paletteAction {
 	if len(m.lastBatch) > 0 {
 		actions = append(actions, pal("Repo", "Show last batch sync report", "!", "batch-report"))
 	}
-	if up := m.notifiableUpdate(); up != nil {
+	up := m.notifiableUpdate()
+	if up == nil && m.updateManualPending {
+		up = m.availableUpdate
+	}
+	if up != nil {
 		ver := formatUpdateVersion(up.Version)
 		actions = append(actions, paletteAction{
 			category: "App",

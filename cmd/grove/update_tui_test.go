@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"slices"
 	"strings"
@@ -753,4 +757,253 @@ func TestTUIUpdateCheckSharedSeqAndBackgroundSerialization(t *testing.T) {
 			t.Fatalf("checker calls = %d after closing dialog, want >= 2", got)
 		}
 	})
+}
+
+func TestTUIDeferredManualUpdateVisibleInPaletteEvenIfSkippedOrDismissed(t *testing.T) {
+	t.Run("skipped version deferred behind Commit dialog remains viewable in Command Palette", func(t *testing.T) {
+		_, m := appFixture(t, "")
+		t.Cleanup(func() { m.stopAllRemote() })
+		m.width, m.height = 120, 32
+		m.cfg.Update.SkippedVersion = "1.0.0"
+		m.updateChecker = &stubUpdateChecker{
+			update: &updater.AvailableUpdate{
+				Version: "1.0.0",
+				Notes:   "Deferred skipped release notes",
+			},
+		}
+
+		// Start manual check for skipped 1.0.0, then open Commit dialog before result arrives.
+		checkCmd := m.checkForUpdatesManual()
+		if checkCmd == nil {
+			t.Fatal("expected non-nil manual check cmd")
+		}
+		m.openCommit(false)
+		commitDialog := m.dialog
+		if commitDialog == nil || commitDialog.kind != "commit" {
+			t.Fatalf("expected commit dialog, got %+v", commitDialog)
+		}
+		keys(t, m, "wip: keep commit draft")
+
+		// Deliver manual check result while Commit dialog is open.
+		m.Update(checkCmd())
+
+		if m.dialog != commitDialog || m.dialog.kind != "commit" {
+			t.Fatalf("manual check overwrote Commit dialog: got %+v", m.dialog)
+		}
+		if got := m.dialog.fields[0].value; got != "wip: keep commit draft" {
+			t.Fatalf("commit draft lost: got %q", got)
+		}
+		assertContains(t, m.toast.text, "Update v1.0.0 available", "Command Palette")
+		if strings.Contains(ansi.Strip(m.topBar()), "↑ v1.0.0") {
+			t.Fatal("top bar badge should stay suppressed for skipped version")
+		}
+
+		// Close Commit dialog and open Command Palette.
+		keys(t, m, "esc")
+		if m.dialog != nil {
+			t.Fatalf("Esc did not close Commit dialog: %+v", m.dialog)
+		}
+		keys(t, m, ":")
+		keys(t, m, "view update")
+		actions := filterActions(m.paletteActions(), m.dialog.query)
+		if !slices.ContainsFunc(actions, func(a paletteAction) bool {
+			return a.scope == "view-update" && strings.Contains(a.label, "View Update Details (v1.0.0)")
+		}) {
+			t.Fatalf("Command Palette missing deferred View Update Details (v1.0.0): %+v", actions)
+		}
+
+		// Selecting the palette action opens the 1.0.0 details dialog and clears pending state.
+		keys(t, m, "enter")
+		if m.dialog == nil || m.dialog.kind != dialogUpdateDetails {
+			t.Fatalf("expected update-details dialog, got %+v", m.dialog)
+		}
+		assertContains(t, ansi.Strip(m.View()), "Update Available", "v1.0.0", "Deferred skipped release notes")
+
+		// Closing the details dialog does not leave the skipped version in Command Palette.
+		keys(t, m, "esc")
+		if slices.ContainsFunc(m.paletteActions(), func(a paletteAction) bool { return a.scope == "view-update" }) {
+			t.Fatal("skipped version should not remain in Command Palette after viewing details")
+		}
+	})
+
+	t.Run("dismissed version cleared when newer check reports up to date", func(t *testing.T) {
+		_, m := appFixture(t, "")
+		t.Cleanup(func() { m.stopAllRemote() })
+		m.width, m.height = 120, 32
+		m.updateDismissed = "1.0.0"
+		m.updateChecker = &stubUpdateChecker{
+			update: &updater.AvailableUpdate{Version: "1.0.0", Notes: "Dismissed release"},
+		}
+
+		checkCmd := m.checkForUpdatesManual()
+		m.openCommit(false)
+		m.Update(checkCmd())
+		keys(t, m, "esc")
+
+		if !slices.ContainsFunc(m.paletteActions(), func(a paletteAction) bool {
+			return a.scope == "view-update" && strings.Contains(a.label, "View Update Details (v1.0.0)")
+		}) {
+			t.Fatal("expected deferred dismissed update in Command Palette")
+		}
+
+		// Newer up-to-date check clears pending manual state.
+		m.updateChecker = &stubUpdateChecker{update: nil}
+		drain(t, m, m.checkForUpdatesManual())
+		if m.updateManualPending {
+			t.Fatal("expected updateManualPending to be cleared on up-to-date check")
+		}
+		if slices.ContainsFunc(m.paletteActions(), func(a paletteAction) bool { return a.scope == "view-update" }) {
+			t.Fatal("expected View Update Details to be removed after up-to-date check")
+		}
+	})
+}
+
+func TestTUIDefaultUpdateCheckerMalformedKeyFailsClosed(t *testing.T) {
+	origKey := buildinfo.UpdatePublicKey
+	origFeed := buildinfo.UpdateFeedBaseURL
+	t.Cleanup(func() {
+		buildinfo.UpdatePublicKey = origKey
+		buildinfo.UpdateFeedBaseURL = origFeed
+	})
+
+	var requests atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	// Keyless dev build explicitly opts into AllowUnsignedDevCheck.
+	buildinfo.UpdatePublicKey = ""
+	if opts := defaultUpdateCheckOptions(); !opts.AllowUnsignedDevCheck {
+		t.Fatal("expected AllowUnsignedDevCheck=true for keyless dev build")
+	}
+
+	// Valid key disables AllowUnsignedDevCheck.
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buildinfo.UpdatePublicKey = base64.StdEncoding.EncodeToString(pub)
+	if opts := defaultUpdateCheckOptions(); opts.AllowUnsignedDevCheck {
+		t.Fatal("expected AllowUnsignedDevCheck=false when a valid key is configured")
+	}
+
+	// Malformed non-empty key must fail closed with zero network requests.
+	buildinfo.UpdatePublicKey = "not-a-valid-ed25519-key!!!"
+	buildinfo.UpdateFeedBaseURL = srv.URL
+
+	opts := defaultUpdateCheckOptions()
+	if opts.AllowUnsignedDevCheck {
+		t.Fatal("expected AllowUnsignedDevCheck=false for malformed non-empty key")
+	}
+	up, err := newDefaultUpdateChecker().Check(t.Context(), opts)
+	if !errors.Is(err, buildinfo.ErrInvalidUpdateKey) {
+		t.Fatalf("Check error = %v, want %v", err, buildinfo.ErrInvalidUpdateKey)
+	}
+	if up != nil {
+		t.Fatalf("expected nil update on malformed key, got %+v", up)
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("malformed key made %d network requests, want 0", got)
+	}
+
+	// Verify TUI manual check path using default checker also fails closed.
+	_, m := appFixture(t, "")
+	t.Cleanup(func() { m.stopAllRemote() })
+	drain(t, m, m.checkForUpdatesManual())
+	if m.lastErr == nil || !strings.Contains(m.lastErr.summary, buildinfo.ErrInvalidUpdateKey.Error()) {
+		t.Fatalf("manual check lastErr = %+v, want %q", m.lastErr, buildinfo.ErrInvalidUpdateKey.Error())
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("manual check with malformed key made %d network requests, want 0", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestTUIStagingFeedUsesDerivedReleasePageURL(t *testing.T) {
+	origFeed := buildinfo.UpdateFeedBaseURL
+	origReleasePage := buildinfo.ReleasePageURL
+	origKey := buildinfo.UpdatePublicKey
+	origVersion := buildinfo.Version
+	t.Cleanup(func() {
+		buildinfo.UpdateFeedBaseURL = origFeed
+		buildinfo.ReleasePageURL = origReleasePage
+		buildinfo.UpdatePublicKey = origKey
+		buildinfo.Version = origVersion
+	})
+
+	const (
+		stagingFeed    = "https://github.com/example/grove-staging/releases/latest/download"
+		wantStagingURL = "https://github.com/example/grove-staging/releases/latest"
+	)
+	buildinfo.UpdateFeedBaseURL = stagingFeed
+	buildinfo.ReleasePageURL = buildinfo.DefaultReleasePageURL
+	buildinfo.UpdatePublicKey = ""
+	buildinfo.Version = "0.7.0"
+
+	if got := defaultUpdateCheckOptions().ReleasePageURL; got != wantStagingURL {
+		t.Fatalf("defaultUpdateCheckOptions().ReleasePageURL = %q, want %q", got, wantStagingURL)
+	}
+
+	target := runtime.GOOS + "-" + runtime.GOARCH
+	wantManifestURL := stagingFeed + "/update-" + target + ".json"
+	manifestJSON := `{"version":"0.9.0","date":"2026-12-14T00:00:00Z","url":"https://github.com/example/grove-staging/releases/download/v0.9.0/grove.tar.gz","size":123,"changelog":[{"version":"0.9.0","notes":"Staging notes"}]}`
+	checker := defaultUpdateChecker{
+		client: &updater.Client{
+			HTTPClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if req.URL.String() != wantManifestURL {
+						t.Errorf("unexpected manifest URL %q, want %q", req.URL.String(), wantManifestURL)
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Status:     "200 OK",
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(manifestJSON)),
+						Request:    req,
+					}, nil
+				}),
+			},
+		},
+	}
+
+	_, m := appFixture(t, "")
+	t.Cleanup(func() { m.stopAllRemote() })
+	m.width, m.height = 120, 32
+	m.updateChecker = checker
+
+	var openedURL string
+	m.openURLFn = func(_ context.Context, rawURL string) error {
+		openedURL = rawURL
+		return nil
+	}
+
+	drain(t, m, m.checkForUpdatesManual())
+	if m.availableUpdate == nil {
+		t.Fatal("expected availableUpdate from staging check")
+	}
+	if m.availableUpdate.ReleasePageURL != wantStagingURL {
+		t.Fatalf("availableUpdate.ReleasePageURL = %q, want %q", m.availableUpdate.ReleasePageURL, wantStagingURL)
+	}
+	if m.dialog == nil || m.dialog.kind != dialogUpdateDetails {
+		t.Fatalf("expected update-details dialog, got %+v", m.dialog)
+	}
+	assertContains(t, ansi.Strip(m.View()), wantStagingURL)
+
+	keys(t, m, "o")
+	if openedURL != wantStagingURL {
+		t.Fatalf("opened URL = %q, want %q", openedURL, wantStagingURL)
+	}
+
+	// Fallback when ReleasePageURL is empty on AvailableUpdate also uses staging URL.
+	m.availableUpdate.ReleasePageURL = ""
+	if got := m.updateReleaseURL(); got != wantStagingURL {
+		t.Fatalf("fallback updateReleaseURL() = %q, want %q", got, wantStagingURL)
+	}
 }
