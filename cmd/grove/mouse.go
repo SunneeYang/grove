@@ -212,11 +212,18 @@ func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
 	}
 	if y == 0 && wheel == 0 && m.busy == "" {
 		slotW := lipgloss.Width(m.statusSlot())
-		remoteW := lipgloss.Width(m.topBarRemoteBadge())
-		if remoteW > 0 {
-			remoteEnd := m.width - slotW - 3
-			remoteStart := remoteEnd - remoteW
-			if x >= remoteStart && x < remoteEnd {
+		rightEdge := m.width - slotW - 3
+		if updateW := lipgloss.Width(m.topBarUpdateBadge()); updateW > 0 {
+			updateStart := rightEdge - updateW
+			if x >= updateStart && x < rightEdge {
+				m.openUpdateDialog()
+				return nil
+			}
+			rightEdge = updateStart - 2
+		}
+		if remoteW := lipgloss.Width(m.topBarRemoteBadge()); remoteW > 0 {
+			remoteStart := rightEdge - remoteW
+			if x >= remoteStart && x < rightEdge {
 				return m.openSettings(settingsHosts)
 			}
 		}
@@ -823,7 +830,7 @@ func (m *app) mouseSettings(d *dialog, row, col, w int) tea.Cmd {
 		return nil
 	}
 	s.rail, s.index = false, index
-	if s.tab == settingsAppearance {
+	if s.tab == settingsAppearance && fields[index].label == "Theme" {
 		pill := col - settingsLabelWidth(s.tab, w) - 1
 		for _, mode := range appearanceModes {
 			if pill >= 0 && pill < len(mode)+4 {

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -28,6 +29,7 @@ import (
 	"grove/internal/remote/netscan"
 	remoteruntime "grove/internal/remote/runtime"
 	remoteserver "grove/internal/remote/server"
+	"grove/internal/updater"
 )
 
 type paneFocus int
@@ -198,6 +200,19 @@ type app struct {
 	sshConsentDone      chan struct{}
 	sshConsentOnce      sync.Once
 	sshConsentQueue     []sshConsentPromptMsg
+
+	updateMu             sync.Mutex
+	updateChecker        updateChecker
+	updateSched          *updater.Scheduler
+	updatePolicy         string
+	updateSchedulerArmed bool
+	updateStartupDelay   time.Duration
+	updateCheckInterval  time.Duration
+	updateCheckSeq       int
+	updateChecking       bool
+	availableUpdate      *updater.AvailableUpdate
+	updateDismissed      string
+	openURLFn            func(context.Context, string) error
 }
 
 type request struct {
@@ -550,6 +565,10 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case externalErrorMsg:
 		m.setNotice("", msg.err)
+	case updateCheckMsg:
+		m.applyUpdateCheck(msg)
+	case updateURLOpenedMsg:
+		m.setNotice("Opened release page", nil)
 	case clipboardMsg:
 		if msg.err != nil {
 			m.setNotice("", msg.err)
@@ -888,6 +907,7 @@ func (m *app) stopLoads() {
 }
 
 func (m *app) quit() tea.Cmd {
+	m.stopUpdateScheduler()
 	m.closeAskPass()
 	m.stopAllRemote()
 	m.stopLoads()

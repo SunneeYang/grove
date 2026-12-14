@@ -33,6 +33,7 @@ var compactSettingsTabs = [...]string{"Hosts", "Git", "Flow", "Health", "Appear"
 var appearanceModes = []string{"system", "light", "dark"}
 var pullStrategyChoices = []string{"rebase", "ff_only", "merge"}
 var historySortChoices = []string{"date", "topo"}
+var updatePolicyChoices = []string{config.UpdatePolicyNotify, config.UpdatePolicyAuto, config.UpdatePolicyManual}
 
 var settingsNavGroups = [...]struct {
 	title string
@@ -165,6 +166,9 @@ func (m *app) saveConfig(next config.Config, message string) tea.Cmd {
 		!slices.Equal(old.Groups.PinnedRepos, next.Groups.PinnedRepos) {
 		m.rebuildRows()
 		m.syncActive()
+	}
+	if old == nil || old.Update.Policy != next.Update.Policy {
+		m.syncUpdateScheduler()
 	}
 	m.setNotice(message, nil)
 	remoteCmd := m.applyRemoteConfigChanges(old, &next)
@@ -391,7 +395,29 @@ func (m *app) settingsFields(state *settingsState) []settingField {
 			list("Cleanable ref prefixes", &c.Health.CleanableRefPrefixes),
 		}
 	case settingsAppearance:
-		return []settingField{{label: "Theme", value: c.UI.Appearance, choices: appearanceModes}}
+		policy := defaultText(c.Update.Policy, config.UpdatePolicyNotify)
+		fields := []settingField{
+			{label: "Theme", value: c.UI.Appearance, choices: appearanceModes},
+			{
+				section: "Updates",
+				label:   "Update policy",
+				value:   policy,
+				choices: updatePolicyChoices,
+				set:     func(s string) error { c.Update.Policy = s; return nil },
+			},
+		}
+		if strings.TrimSpace(c.Update.SkippedVersion) != "" {
+			skipped := c.Update.SkippedVersion
+			fields = append(fields, settingField{
+				label: "Skipped version",
+				value: formatUpdateVersion(skipped) + " · Enter to reset",
+				action: func() tea.Cmd {
+					c.Update.SkippedVersion = ""
+					return nil
+				},
+			})
+		}
+		return fields
 	}
 	return nil
 }
@@ -536,7 +562,7 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 			offset = len(field.choices) - 1
 		}
 		next := field.choices[(max(0, slices.Index(field.choices, field.value))+offset)%len(field.choices)]
-		if s.tab == settingsAppearance {
+		if s.tab == settingsAppearance && field.label == "Theme" {
 			return m.setAppearance(next)
 		}
 		d.err = field.set(next)
@@ -545,7 +571,11 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 		}
 	} else if k == "enter" {
 		if field.action != nil {
-			return field.action()
+			cmd := field.action()
+			if nextFields := m.settingsFields(s); len(nextFields) > 0 && s.index >= len(nextFields) {
+				s.index = len(nextFields) - 1
+			}
+			return cmd
 		}
 		if field.set == nil {
 			return nil
@@ -739,6 +769,12 @@ func settingsChoiceLabel(v string) string {
 		return "By date"
 	case "topo":
 		return "Topological"
+	case config.UpdatePolicyNotify:
+		return "Notify only"
+	case config.UpdatePolicyAuto:
+		return "Auto (GUI) / Notify (TUI)"
+	case config.UpdatePolicyManual:
+		return "Manual (off)"
 	default:
 		return terminalText(v)
 	}
@@ -778,7 +814,7 @@ func (m *app) settingsFieldRows(s *settingsState, w, h int) ([]string, int, []in
 		}
 		rs, mark := rowStyle(styles, i == s.index, !s.rail || settingsWidth(m.width) < 62)
 		label, display := field.label, terminalText(field.value)
-		if s.tab == settingsAppearance {
+		if s.tab == settingsAppearance && field.label == "Theme" {
 			parts := make([]string, len(appearanceModes))
 			for j, mode := range appearanceModes {
 				name := strings.ToUpper(mode[:1]) + mode[1:]
@@ -792,6 +828,9 @@ func (m *app) settingsFieldRows(s *settingsState, w, h int) ([]string, int, []in
 		}
 		prefix := mark + rs.RepoName.Render(label)
 		column := settingsLabelWidth(s.tab, w)
+		if s.tab == settingsAppearance && field.label != "Theme" {
+			column = min(22, max(12, w/2))
+		}
 		if display != "" {
 			prefix = fitStyled(prefix, column, rs.RowSpace) + rs.RowSpace.Render(" ") + display
 		}
@@ -799,6 +838,9 @@ func (m *app) settingsFieldRows(s *settingsState, w, h int) ([]string, int, []in
 	}
 	switch s.tab {
 	case settingsAppearance:
+		for _, noteLine := range wrapText("TUI checks notify only; desktop GUI honors auto-download.", w) {
+			appendLine(styles.Muted.Render(noteLine), -1)
+		}
 		preview := styles.DiffGutter.Render(" 42 │ ") + styles.DiffAddSign.Render("+ ") +
 			lipgloss.NewStyle().Foreground(tuiSynKeyword).Render("func ") +
 			lipgloss.NewStyle().Foreground(tuiSynFunction).Render("LoadConfig(") +

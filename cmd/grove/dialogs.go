@@ -1144,6 +1144,8 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 		return m.settingsKey(d, key)
 	case "error-details", "batch-report":
 		return m.feedbackKey(d, k)
+	case "update-details":
+		return m.updateDialogKey(d, k)
 	case "commit":
 		return m.commitKey(d, key)
 	case "worktrees":
@@ -1382,7 +1384,7 @@ func (m *app) dialogLayout(w, h int) modalLayout {
 	switch d.kind {
 	case "health", "lfs", "worktrees":
 		width = 72
-	case "error-details", "batch-report":
+	case "error-details", "batch-report", "update-details":
 		width = 74
 	case "help":
 		width = helpWidth(w)
@@ -1417,7 +1419,7 @@ func (m *app) dialogLayout(w, h int) modalLayout {
 	}
 	capacity := max(0, maxHeight-chrome)
 	start := visibleStart(max(0, active), len(lines), capacity)
-	if d.kind == "help" || d.kind == "results" || d.kind == "error-details" || d.kind == "table-cell" {
+	if d.kind == "help" || d.kind == "results" || d.kind == "error-details" || d.kind == "table-cell" || d.kind == "update-details" {
 		start = min(d.index, max(0, len(lines)-capacity))
 	}
 	lines = lines[start:min(len(lines), start+capacity)]
@@ -1517,6 +1519,8 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 		return m.settingsContent(d, w)
 	case "error-details", "batch-report":
 		return m.feedbackContent(d, w)
+	case "update-details":
+		return m.updateDialogContent(d, w)
 	case "worktrees":
 		return "Worktree Manager", remotepath.Base(d.repoPath), choiceRows(d.trees, d.index, w, s, func(rs Styles, tree model.WorktreeInfo) string {
 			return rs.treeStatus(tree) + rs.RowSpace.Render("  ") + rs.Muted.Render(terminalText(tree.Path))
