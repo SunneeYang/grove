@@ -25,10 +25,21 @@ import (
 )
 
 type updateTestServer struct {
-	srv     *httptest.Server
-	pubKey  string
-	privKey ed25519.PrivateKey
-	apkBody []byte
+	srv        *httptest.Server
+	pubKey     string
+	privKey    ed25519.PrivateKey
+	apkBody    []byte
+	apkHits    atomic.Int32
+	failCheck  atomic.Bool
+	apkHandler func(w http.ResponseWriter, r *http.Request)
+}
+
+func (ts *updateTestServer) client() *updater.Client {
+	return &updater.Client{
+		HTTPClient:            ts.srv.Client(),
+		RetryBackoffs:         []time.Duration{},
+		AllowInsecureLoopback: true,
+	}
 }
 
 func newUpdateTestServer(t *testing.T, version, notes string, apkBody []byte, tamperSig bool) *updateTestServer {
@@ -56,8 +67,7 @@ func newUpdateTestServer(t *testing.T, version, notes string, apkBody []byte, ta
 		privKey: priv,
 		apkBody: apkBody,
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/update-android-arm64.json", func(w http.ResponseWriter, r *http.Request) {
+	manifestBytes := func() []byte {
 		m := updater.Manifest{
 			Version:    version,
 			Notes:      notes,
@@ -65,10 +75,35 @@ func newUpdateTestServer(t *testing.T, version, notes string, apkBody []byte, ta
 			Size:       int64(len(apkBody)),
 			Signature2: sig,
 		}
+		raw, err := json.Marshal(m)
+		if err != nil {
+			t.Fatalf("marshal manifest: %v", err)
+		}
+		return raw
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/update-android-arm64.json", func(w http.ResponseWriter, r *http.Request) {
+		if ts.failCheck.Load() {
+			http.Error(w, "temporary outage", http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(m)
+		_, _ = w.Write(manifestBytes())
+	})
+	mux.HandleFunc("/update-android-arm64.json.sig", func(w http.ResponseWriter, r *http.Request) {
+		if ts.failCheck.Load() {
+			http.Error(w, "temporary outage", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte(updater.SignManifestBytes(priv, buildinfo.AndroidIdentifier, androidUpdateTarget, manifestBytes())))
 	})
 	mux.HandleFunc("/grove-mobile-"+version+".apk", func(w http.ResponseWriter, r *http.Request) {
+		ts.apkHits.Add(1)
+		if ts.apkHandler != nil {
+			ts.apkHandler(w, r)
+			return
+		}
 		_, _ = w.Write(apkBody)
 	})
 	ts.srv = httptest.NewServer(mux)
@@ -114,7 +149,7 @@ func TestMobileUpdateManagerNotifyAndVerifiedDownloadAndCacheCleanup(t *testing.
 		CurrentVersion: "0.7.0",
 		FeedURL:        ts.srv.URL + "/update-android-arm64.json",
 		PublicKey:      ts.pubKey,
-		Client:         &updater.Client{HTTPClient: ts.srv.Client(), RetryBackoffs: []time.Duration{}},
+		Client:         ts.client(),
 		IsMetered:      func() bool { return false },
 	})
 	defer mgr.Stop()
@@ -166,7 +201,7 @@ func TestMobileUpdateManagerAutoWiFiVsMeteredCellular(t *testing.T) {
 			CurrentVersion: "0.7.0",
 			FeedURL:        ts.srv.URL + "/update-android-arm64.json",
 			PublicKey:      ts.pubKey,
-			Client:         &updater.Client{HTTPClient: ts.srv.Client(), RetryBackoffs: []time.Duration{}},
+			Client:         ts.client(),
 			IsMetered:      func() bool { return false },
 		})
 		defer mgr.Stop()
@@ -194,7 +229,7 @@ func TestMobileUpdateManagerAutoWiFiVsMeteredCellular(t *testing.T) {
 			CurrentVersion: "0.7.0",
 			FeedURL:        ts.srv.URL + "/update-android-arm64.json",
 			PublicKey:      ts.pubKey,
-			Client:         &updater.Client{HTTPClient: ts.srv.Client(), RetryBackoffs: []time.Duration{}},
+			Client:         ts.client(),
 			IsMetered:      metered.Load,
 		})
 		defer mgr.Stop()
@@ -231,7 +266,7 @@ func TestMobileUpdateManagerAutoWiFiVsMeteredCellular(t *testing.T) {
 			CurrentVersion: "0.7.0",
 			FeedURL:        ts.srv.URL + "/update-android-arm64.json",
 			PublicKey:      ts.pubKey,
-			Client:         &updater.Client{HTTPClient: ts.srv.Client(), RetryBackoffs: []time.Duration{}},
+			Client:         ts.client(),
 			IsMetered:      metered.Load,
 		})
 		defer mgr.Stop()
@@ -262,7 +297,7 @@ func TestMobileUpdateManagerRejectsInvalidEd25519Signature(t *testing.T) {
 		CurrentVersion: "0.7.0",
 		FeedURL:        ts.srv.URL + "/update-android-arm64.json",
 		PublicKey:      ts.pubKey,
-		Client:         &updater.Client{HTTPClient: ts.srv.Client(), RetryBackoffs: []time.Duration{}},
+		Client:         ts.client(),
 	})
 	defer mgr.Stop()
 
@@ -297,7 +332,7 @@ func TestMobileUpdateManagerInstallPermissionRequiredUX(t *testing.T) {
 		CurrentVersion: "0.7.0",
 		FeedURL:        ts.srv.URL + "/update-android-arm64.json",
 		PublicKey:      ts.pubKey,
-		Client:         &updater.Client{HTTPClient: ts.srv.Client(), RetryBackoffs: []time.Duration{}},
+		Client:         ts.client(),
 		InstallAPK: func(_ context.Context, _ string) error {
 			mu.Lock()
 			defer mu.Unlock()
@@ -355,7 +390,7 @@ func TestMobileUpdateManagerSkipRemindAndManualCheck(t *testing.T) {
 		CurrentVersion: "0.7.0",
 		FeedURL:        ts.srv.URL + "/update-android-arm64.json",
 		PublicKey:      ts.pubKey,
-		Client:         &updater.Client{HTTPClient: ts.srv.Client(), RetryBackoffs: []time.Duration{}},
+		Client:         ts.client(),
 	})
 	defer mgr.Stop()
 
@@ -407,7 +442,7 @@ func TestMobileUpdateManagerDevBuildFallbackToReleaseURL(t *testing.T) {
 		FeedURL:        ts.srv.URL + "/update-android-arm64.json",
 		PublicKey:      "", // dev/debug build without pinned key
 		ReleasePageURL: "https://github.com/SunneeYang/grove/releases/latest",
-		Client:         &updater.Client{HTTPClient: ts.srv.Client(), RetryBackoffs: []time.Duration{}},
+		Client:         ts.client(),
 		OpenExternal: func(url string) error {
 			mu.Lock()
 			openedURL = url
@@ -434,4 +469,558 @@ func TestMobileUpdateManagerDevBuildFallbackToReleaseURL(t *testing.T) {
 	if got != "https://github.com/SunneeYang/grove/releases/latest" {
 		t.Fatalf("OpenExternal URL = %q, want release page URL", got)
 	}
+}
+
+func TestMobileUpdateManagerNoLockInversionDeadlock(t *testing.T) {
+	ts := newUpdateTestServer(t, "0.8.0", "Lock inversion test", []byte("signed-apk-payload"), false)
+	var (
+		mgr     *mobileUpdateManager
+		metered atomic.Bool
+	)
+	metered.Store(true)
+
+	mgr = newMobileUpdateManager(mobileUpdateConfig{
+		Enabled:        true,
+		DataDir:        t.TempDir(),
+		CacheDir:       t.TempDir(),
+		CurrentVersion: "0.7.0",
+		FeedURL:        ts.srv.URL + "/update-android-arm64.json",
+		PublicKey:      ts.pubKey,
+		Client:         ts.client(),
+		IsMetered: func() bool {
+			// Re-entering Snapshot() acquires m.mu; if m.mu were held here this would deadlock.
+			_ = mgr.Snapshot()
+			return metered.Load()
+		},
+		OnChange: func(_ updater.Snapshot) {
+			_ = mgr.Snapshot()
+		},
+	})
+	defer mgr.CloseAndWait()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mgr.CheckNow()
+		mgr.Wait()
+
+		mgr.SetPolicy(config.UpdatePolicyAuto)
+		mgr.Wait()
+
+		mgr.DownloadNow(false)
+		mgr.Wait()
+
+		metered.Store(false)
+		mgr.HandleNetworkChanged(true, false)
+		mgr.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock detected while invoking IsMetered/OnChange hooks that re-acquire m.mu")
+	}
+
+	if snap := mgr.Snapshot(); snap.Status != updater.StatusReadyToInstall {
+		t.Fatalf("final status = %q, want ready_to_install", snap.Status)
+	}
+}
+
+func TestMobileUpdateManagerCloseNonBlockingDuringStalledHTTPAndBlockedUI(t *testing.T) {
+	t.Run("StalledCheckHTTPWithBlockedUIPump", func(t *testing.T) {
+		checkStarted := make(chan struct{})
+		releaseHTTP := make(chan struct{})
+		defer close(releaseHTTP)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-checkStarted:
+			default:
+				close(checkStarted)
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseHTTP:
+			}
+		}))
+		defer srv.Close()
+
+		uiLoopStopped := make(chan struct{})
+		uiDrain := make(chan struct{})
+		defer close(uiDrain)
+
+		bridge := newUpdateUIBridge()
+		var mgr *mobileUpdateManager
+		mgr = newMobileUpdateManager(mobileUpdateConfig{
+			Enabled:        true,
+			DataDir:        t.TempDir(),
+			CacheDir:       t.TempDir(),
+			CurrentVersion: "0.7.0",
+			FeedURL:        srv.URL + "/update-android-arm64.json",
+			PublicKey:      "",
+			Client: &updater.Client{
+				HTTPClient:            srv.Client(),
+				RetryBackoffs:         []time.Duration{},
+				AllowInsecureLoopback: true,
+			},
+			OnChange: func(updater.Snapshot) { bridge.Notify() },
+			OnToast:  bridge.Toast,
+		})
+
+		pumpDone := make(chan struct{})
+		go func() {
+			defer close(pumpDone)
+			bridge.Run(
+				func(fn func()) {
+					// Simulate MyGo RunOnMain blocking once event loop stops during OnQuit.
+					select {
+					case <-uiLoopStopped:
+						<-uiDrain
+					default:
+						fn()
+					}
+				},
+				mgr.Snapshot,
+				func(updater.Snapshot) {},
+				func(string) {},
+			)
+		}()
+
+		mgr.Start(context.Background())
+		mgr.CheckNow()
+		select {
+		case <-checkStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for stalled HTTP check")
+		}
+
+		// Simulate MyGo OnQuit: event loop has stopped, bridge + manager Close must return immediately.
+		close(uiLoopStopped)
+		closeStart := time.Now()
+		bridge.Close()
+		mgr.Close()
+		if elapsed := time.Since(closeStart); elapsed > 200*time.Millisecond {
+			t.Fatalf("Close() took %v, want non-blocking (<200ms)", elapsed)
+		}
+
+		// Worker goroutines must exit promptly once HTTP cancels, even while UI pump is blocked.
+		waitDone := make(chan struct{})
+		go func() {
+			mgr.CloseAndWait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("CloseAndWait() hung waiting for stalled HTTP check")
+		}
+	})
+
+	t.Run("ActiveDownloadProgressWithBlockedUIPump", func(t *testing.T) {
+		apkData := []byte(strings.Repeat("A", 128*1024))
+		ts := newUpdateTestServer(t, "0.8.0", "Slow stream", apkData, false)
+
+		streamStarted := make(chan struct{})
+		ts.apkHandler = func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(apkData[:4096])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-streamStarted:
+			default:
+				close(streamStarted)
+			}
+			<-r.Context().Done()
+		}
+
+		uiBlocked := make(chan struct{})
+		uiDrain := make(chan struct{})
+		defer close(uiDrain)
+		inRunOnMain := make(chan struct{})
+		var blockOnce sync.Once
+
+		bridge := newUpdateUIBridge()
+		var mgr *mobileUpdateManager
+		mgr = newMobileUpdateManager(mobileUpdateConfig{
+			Enabled:        true,
+			DataDir:        t.TempDir(),
+			CacheDir:       t.TempDir(),
+			CurrentVersion: "0.7.0",
+			FeedURL:        ts.srv.URL + "/update-android-arm64.json",
+			PublicKey:      ts.pubKey,
+			Client:         ts.client(),
+			OnChange:       func(updater.Snapshot) { bridge.Notify() },
+			OnToast:        bridge.Toast,
+		})
+
+		go bridge.Run(
+			func(fn func()) {
+				select {
+				case <-uiBlocked:
+					blockOnce.Do(func() { close(inRunOnMain) })
+					<-uiDrain
+				default:
+					fn()
+				}
+			},
+			mgr.Snapshot,
+			func(updater.Snapshot) {},
+			func(string) {},
+		)
+
+		mgr.CheckNow()
+		mgr.Wait()
+
+		// Stop UI drain right as download begins streaming and emitting progress callbacks.
+		close(uiBlocked)
+		mgr.DownloadNow(true)
+		select {
+		case <-streamStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for streaming download")
+		}
+		select {
+		case <-inRunOnMain:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for pump to enter blocked RunOnMain")
+		}
+
+		closeStart := time.Now()
+		bridge.Close()
+		mgr.Close()
+		if elapsed := time.Since(closeStart); elapsed > 200*time.Millisecond {
+			t.Fatalf("Close() took %v during active progress callback, want <200ms", elapsed)
+		}
+
+		waitDone := make(chan struct{})
+		go func() {
+			mgr.CloseAndWait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("CloseAndWait() hung while UI pump was blocked in RunOnMain")
+		}
+	})
+}
+
+func TestMobileUpdateManagerMeteredTransitionMidDownload(t *testing.T) {
+	apkData := []byte(strings.Repeat("B", 64*1024))
+
+	t.Run("AutoDownloadCancelledOnMeteredAndResumedOnWiFi", func(t *testing.T) {
+		ts := newUpdateTestServer(t, "0.9.0", "Mid-download metered switch", apkData, false)
+		dataDir := t.TempDir()
+		if err := saveUpdatePrefs(dataDir, updatePrefs{Policy: config.UpdatePolicyAuto}); err != nil {
+			t.Fatal(err)
+		}
+
+		firstDownloadStarted := make(chan struct{})
+		var attempt atomic.Int32
+		ts.apkHandler = func(w http.ResponseWriter, r *http.Request) {
+			if attempt.Add(1) == 1 {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(apkData[:1024])
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				close(firstDownloadStarted)
+				<-r.Context().Done()
+				return
+			}
+			_, _ = w.Write(apkData)
+		}
+
+		mgr := newMobileUpdateManager(mobileUpdateConfig{
+			Enabled:        true,
+			DataDir:        dataDir,
+			CacheDir:       t.TempDir(),
+			CurrentVersion: "0.7.0",
+			FeedURL:        ts.srv.URL + "/update-android-arm64.json",
+			PublicKey:      ts.pubKey,
+			Client:         ts.client(),
+			InitialOnline:  true,
+			InitialMetered: false,
+		})
+		defer mgr.CloseAndWait()
+
+		mgr.CheckNow()
+		select {
+		case <-firstDownloadStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for auto download to start")
+		}
+
+		// Transition Wi-Fi -> Cellular mid-download: must cancel automatic download and pause.
+		mgr.HandleNetworkChanged(true, true)
+		mgr.Wait()
+
+		snap := mgr.Snapshot()
+		if snap.Status != updater.StatusAvailable || !snap.MeteredPaused || snap.LastError != "" || snap.StagedPath != "" {
+			t.Fatalf("after Wi-Fi->Cellular transition snap = %+v, want StatusAvailable + MeteredPaused", snap)
+		}
+
+		// Transition back Cellular -> Wi-Fi: must resume automatically and complete.
+		mgr.HandleNetworkChanged(true, false)
+		mgr.Wait()
+
+		snap = mgr.Snapshot()
+		if snap.Status != updater.StatusReadyToInstall || snap.MeteredPaused {
+			t.Fatalf("after returning to Wi-Fi snap = %+v, want StatusReadyToInstall", snap)
+		}
+	})
+
+	t.Run("UserConsentedDownloadContinuesOnMetered", func(t *testing.T) {
+		ts := newUpdateTestServer(t, "0.9.0", "Consented download", apkData, false)
+
+		downloadStarted := make(chan struct{})
+		allowFinish := make(chan struct{})
+		ts.apkHandler = func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(apkData[:1024])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			close(downloadStarted)
+			select {
+			case <-allowFinish:
+				_, _ = w.Write(apkData[1024:])
+			case <-r.Context().Done():
+			}
+		}
+
+		mgr := newMobileUpdateManager(mobileUpdateConfig{
+			Enabled:        true,
+			DataDir:        t.TempDir(),
+			CacheDir:       t.TempDir(),
+			CurrentVersion: "0.7.0",
+			FeedURL:        ts.srv.URL + "/update-android-arm64.json",
+			PublicKey:      ts.pubKey,
+			Client:         ts.client(),
+			InitialOnline:  true,
+			InitialMetered: false,
+		})
+		defer mgr.CloseAndWait()
+
+		mgr.CheckNow()
+		mgr.Wait()
+
+		// Explicit user consent (allowMetered = true).
+		mgr.DownloadNow(true)
+		select {
+		case <-downloadStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for consented download to start")
+		}
+
+		// Switching to metered must NOT cancel a user-consented download.
+		mgr.HandleNetworkChanged(true, true)
+		close(allowFinish)
+		mgr.Wait()
+
+		snap := mgr.Snapshot()
+		if snap.Status != updater.StatusReadyToInstall || snap.StagedPath == "" {
+			t.Fatalf("consented download after metered switch snap = %+v, want StatusReadyToInstall", snap)
+		}
+	})
+}
+
+func TestMobileUpdateManagerStagedAPKPersistenceAndRecovery(t *testing.T) {
+	apkData := []byte("signed-android-apk-v0.8.0-payload")
+
+	t.Run("TransientCheckErrorPreservesReadyToInstall", func(t *testing.T) {
+		ts := newUpdateTestServer(t, "0.8.0", "Preserve ready state", apkData, false)
+		mgr := newMobileUpdateManager(mobileUpdateConfig{
+			Enabled:        true,
+			DataDir:        t.TempDir(),
+			CacheDir:       t.TempDir(),
+			CurrentVersion: "0.7.0",
+			FeedURL:        ts.srv.URL + "/update-android-arm64.json",
+			PublicKey:      ts.pubKey,
+			Client:         ts.client(),
+		})
+		defer mgr.CloseAndWait()
+
+		mgr.CheckNow()
+		mgr.Wait()
+		mgr.DownloadNow(true)
+		mgr.Wait()
+
+		staged := mgr.Snapshot().StagedPath
+		if staged == "" {
+			t.Fatal("expected non-empty StagedPath after download")
+		}
+
+		// Simulate transient outage during a subsequent background check.
+		ts.failCheck.Store(true)
+		mgr.runCheck(context.Background(), false)
+
+		snap := mgr.Snapshot()
+		if snap.Status != updater.StatusReadyToInstall || snap.StagedPath != staged {
+			t.Fatalf("transient background error overwrote ready state: %+v", snap)
+		}
+
+		// Manual check failure also keeps ReadyToInstall and StagedPath intact.
+		mgr.CheckNow()
+		mgr.Wait()
+		snap = mgr.Snapshot()
+		if snap.Status != updater.StatusReadyToInstall || snap.StagedPath != staged || snap.LastError == "" {
+			t.Fatalf("transient manual error snap = %+v, want ReadyToInstall + StagedPath + LastError", snap)
+		}
+	})
+
+	t.Run("CacheEvictionBeforeInstallRecoversToAvailable", func(t *testing.T) {
+		ts := newUpdateTestServer(t, "0.8.0", "Cache eviction", apkData, false)
+		var (
+			installCalled atomic.Bool
+			toastMu       sync.Mutex
+			toasts        []string
+		)
+		mgr := newMobileUpdateManager(mobileUpdateConfig{
+			Enabled:        true,
+			DataDir:        t.TempDir(),
+			CacheDir:       t.TempDir(),
+			CurrentVersion: "0.7.0",
+			FeedURL:        ts.srv.URL + "/update-android-arm64.json",
+			PublicKey:      ts.pubKey,
+			Client:         ts.client(),
+			InstallAPK: func(_ context.Context, _ string) error {
+				installCalled.Store(true)
+				return nil
+			},
+			OnToast: func(msg string) {
+				toastMu.Lock()
+				toasts = append(toasts, msg)
+				toastMu.Unlock()
+			},
+		})
+		defer mgr.CloseAndWait()
+
+		mgr.CheckNow()
+		mgr.Wait()
+		mgr.DownloadNow(true)
+		mgr.Wait()
+
+		staged := mgr.Snapshot().StagedPath
+		if err := os.Remove(staged); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr.InstallNow()
+		mgr.Wait()
+
+		if installCalled.Load() {
+			t.Fatal("InstallAPK must not be invoked when staged APK was evicted")
+		}
+		snap := mgr.Snapshot()
+		if snap.Status != updater.StatusAvailable || snap.StagedPath != "" || snap.LastError == "" {
+			t.Fatalf("after cache eviction snap = %+v, want StatusAvailable with cleared StagedPath and message", snap)
+		}
+		toastMu.Lock()
+		gotToasts := append([]string(nil), toasts...)
+		toastMu.Unlock()
+		if len(gotToasts) == 0 {
+			t.Fatal("expected user guidance toast after cache eviction")
+		}
+	})
+
+	t.Run("RestartReusesVerifiedCachedAPKAndPrunesStale", func(t *testing.T) {
+		ts := newUpdateTestServer(t, "0.8.0", "Restart reuse", apkData, false)
+		cacheDir := t.TempDir()
+		updatesDir := filepath.Join(cacheDir, "updates")
+		if err := os.MkdirAll(updatesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		staleOld := filepath.Join(updatesDir, "grove-v0.6.0.apk")
+		staleSame := filepath.Join(updatesDir, "grove-v0.7.0.apk")
+		staleTmp := filepath.Join(updatesDir, ".grove-update-leftover")
+		validNew := filepath.Join(updatesDir, "grove-v0.8.0.apk")
+		for p, data := range map[string][]byte{
+			staleOld:  []byte("old"),
+			staleSame: []byte("current"),
+			staleTmp:  []byte("partial"),
+			validNew:  apkData,
+		} {
+			if err := os.WriteFile(p, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		mgr := newMobileUpdateManager(mobileUpdateConfig{
+			Enabled:        true,
+			DataDir:        t.TempDir(),
+			CacheDir:       cacheDir,
+			CurrentVersion: "0.7.0",
+			FeedURL:        ts.srv.URL + "/update-android-arm64.json",
+			PublicKey:      ts.pubKey,
+			Client:         ts.client(),
+			StartupDelay:   time.Hour,
+		})
+		defer mgr.CloseAndWait()
+
+		mgr.Start(context.Background())
+
+		for _, gone := range []string{staleOld, staleSame, staleTmp} {
+			if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected stale cache entry %s to be deleted on Start, err=%v", gone, err)
+			}
+		}
+		if _, err := os.Stat(validNew); err != nil {
+			t.Fatalf("expected newer cached APK %s to survive Start, err=%v", validNew, err)
+		}
+
+		mgr.CheckNow()
+		mgr.Wait()
+
+		snap := mgr.Snapshot()
+		if snap.Status != updater.StatusReadyToInstall || snap.StagedPath != validNew {
+			t.Fatalf("after restart check snap = %+v, want ReadyToInstall reusing %s", snap, validNew)
+		}
+		if hits := ts.apkHits.Load(); hits != 0 {
+			t.Fatalf("expected 0 APK download requests when cached APK verifies, got %d", hits)
+		}
+	})
+
+	t.Run("TamperedCachedAPKRejectedAndDeleted", func(t *testing.T) {
+		ts := newUpdateTestServer(t, "0.8.0", "Reject tampered cache", apkData, false)
+		cacheDir := t.TempDir()
+		updatesDir := filepath.Join(cacheDir, "updates")
+		if err := os.MkdirAll(updatesDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		tampered := append([]byte(nil), apkData...)
+		tampered[0] ^= 0xff
+		cachedPath := filepath.Join(updatesDir, "grove-v0.8.0.apk")
+		if err := os.WriteFile(cachedPath, tampered, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		mgr := newMobileUpdateManager(mobileUpdateConfig{
+			Enabled:        true,
+			DataDir:        t.TempDir(),
+			CacheDir:       cacheDir,
+			CurrentVersion: "0.7.0",
+			FeedURL:        ts.srv.URL + "/update-android-arm64.json",
+			PublicKey:      ts.pubKey,
+			Client:         ts.client(),
+			StartupDelay:   time.Hour,
+		})
+		defer mgr.CloseAndWait()
+
+		mgr.Start(context.Background())
+		mgr.CheckNow()
+		mgr.Wait()
+
+		snap := mgr.Snapshot()
+		if snap.Status != updater.StatusAvailable || snap.StagedPath != "" {
+			t.Fatalf("tampered cached APK must not be reused: %+v", snap)
+		}
+		if _, err := os.Stat(cachedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected tampered cached APK %s to be deleted, err=%v", cachedPath, err)
+		}
+	})
 }

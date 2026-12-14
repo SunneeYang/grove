@@ -31,6 +31,11 @@ func updateRowSummary(snap updater.Snapshot) (subtitle string, badge string) {
 	if cur != "" {
 		subtitle = "v" + cur
 	}
+	neutral := subtitle
+	if neutral == "" {
+		neutral = "Check for updates"
+	}
+	suppressed := snap.Available != nil && !updater.ShouldNotify(snap.Available.Version, snap.SkippedVersion, snap.DismissedVersion, false)
 	switch snap.Status {
 	case updater.StatusChecking:
 		return "Checking for updates…", ""
@@ -41,11 +46,17 @@ func updateRowSummary(snap updater.Snapshot) (subtitle string, badge string) {
 		}
 		return "Downloading update…", "…"
 	case updater.StatusReadyToInstall:
+		if suppressed {
+			return neutral, ""
+		}
 		if snap.Available != nil {
 			return fmt.Sprintf("v%s ready to install", trimV(snap.Available.Version)), "Install"
 		}
 		return "Ready to install", "Install"
 	case updater.StatusAvailable:
+		if suppressed {
+			return neutral, ""
+		}
 		if snap.Available != nil {
 			ver := "v" + trimV(snap.Available.Version)
 			if snap.MeteredPaused {
@@ -54,6 +65,9 @@ func updateRowSummary(snap updater.Snapshot) (subtitle string, badge string) {
 			return ver + " available", "New"
 		}
 	case updater.StatusReadOnly:
+		if suppressed {
+			return neutral, ""
+		}
 		if snap.Available != nil {
 			return fmt.Sprintf("v%s available (manual)", trimV(snap.Available.Version)), "New"
 		}
