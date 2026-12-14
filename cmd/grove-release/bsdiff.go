@@ -8,12 +8,9 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
-	"errors"
-	"io"
 )
 
 // bsdiffDiff returns a DEFLATE-bsdiff binary patch that turns old into new,
@@ -149,84 +146,6 @@ func deflateBytes(b []byte) []byte {
 	_, _ = w.Write(b)
 	_ = w.Close()
 	return buf.Bytes()
-}
-
-var errDamagedPatch = errors.New("damaged patch")
-
-// bsdiffPatch applies a DEFLATE-bsdiff patch to old and writes the reconstructed
-// size bytes to w, matching mygo's internal/update.Patch.
-func bsdiffPatch(w io.Writer, size int64, old io.ReaderAt, oldSize int64, patch io.ReaderAt, patchSize int64) error {
-	var head [3 * binary.MaxVarintLen64]byte
-	n, _ := patch.ReadAt(head[:min(patchSize, int64(len(head)))], 0)
-	var blocks, ctrlLen, diffLen uint64
-	start, ok := uvarints(head[:n], &blocks, &ctrlLen, &diffLen)
-	if !ok || size < 0 || blocks > uint64(size)+1 ||
-		ctrlLen > uint64(patchSize-start) || diffLen > uint64(patchSize-start)-ctrlLen {
-		return errDamagedPatch
-	}
-	extraStart := start + int64(ctrlLen) + int64(diffLen)
-	ctrl := bufio.NewReader(flate.NewReader(io.NewSectionReader(patch, start, int64(ctrlLen))))
-	diff := flate.NewReader(io.NewSectionReader(patch, start+int64(ctrlLen), int64(diffLen)))
-	extra := flate.NewReader(io.NewSectionReader(patch, extraStart, patchSize-extraStart))
-
-	buf := make([]byte, 32<<10)
-	oldBuf := make([]byte, len(buf))
-	var oldPos, left int64 = 0, size
-	for range blocks {
-		d, err1 := binary.ReadUvarint(ctrl)
-		e, err2 := binary.ReadUvarint(ctrl)
-		seek, err3 := binary.ReadVarint(ctrl)
-		if err1 != nil || err2 != nil || err3 != nil || d > uint64(left) || e > uint64(left)-d {
-			return errDamagedPatch
-		}
-		left -= int64(d + e)
-		for d > 0 {
-			n := int(min(d, uint64(len(buf))))
-			if _, err := io.ReadFull(diff, buf[:n]); err != nil {
-				return errDamagedPatch
-			}
-			clear(oldBuf[:n])
-			if from, to := max(oldPos, 0), min(oldPos+int64(n), oldSize); from < to {
-				if _, err := old.ReadAt(oldBuf[from-oldPos:to-oldPos], from); err != nil {
-					return err
-				}
-			}
-			for i := range n {
-				buf[i] += oldBuf[i]
-			}
-			if _, err := w.Write(buf[:n]); err != nil {
-				return err
-			}
-			oldPos += int64(n)
-			d -= uint64(n)
-		}
-		if n, err := io.CopyN(w, extra, int64(e)); n != int64(e) {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return errDamagedPatch
-			}
-			return err
-		}
-		oldPos += seek
-		if oldPos < -(1<<40) || oldPos > 1<<40 {
-			return errDamagedPatch
-		}
-	}
-	if left != 0 {
-		return errDamagedPatch
-	}
-	return nil
-}
-
-func uvarints(b []byte, vs ...*uint64) (int64, bool) {
-	n := 0
-	for _, v := range vs {
-		x, k := binary.Uvarint(b[n:])
-		if k <= 0 {
-			return 0, false
-		}
-		*v, n = x, n+k
-	}
-	return int64(n), true
 }
 
 func suffixArray(b []byte) []int32 {
