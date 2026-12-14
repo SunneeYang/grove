@@ -1,13 +1,18 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
 
 	"grove/cmd/grove-mobile/views"
 	"grove/internal/app"
 	"grove/internal/mobile"
+	"grove/internal/updater"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/style"
@@ -27,6 +32,39 @@ func main() {
 
 	var win *mygo.Window
 	bio := &biometricCoordinator{}
+	var (
+		updMu  sync.Mutex
+		updMgr *mobileUpdateManager
+	)
+	getUpdater := func() *mobileUpdateManager {
+		updMu.Lock()
+		defer updMu.Unlock()
+		return updMgr
+	}
+	ensureUpdater := func(dataDir string) {
+		updMu.Lock()
+		if updMgr != nil {
+			updMu.Unlock()
+			return
+		}
+		cacheDir, err := mygo.App.Path(mygo.PathCache)
+		if err != nil || cacheDir == "" {
+			cacheDir = filepath.Join(dataDir, "cache")
+		}
+		mgr := newMobileUpdateManager(defaultMobileUpdateConfig(
+			dataDir,
+			cacheDir,
+			func(snap updater.Snapshot) {
+				mygo.RunOnMain(func() { uiState.UpdateState.Set(snap) })
+			},
+			func(msg string) {
+				mygo.RunOnMain(func() { uiState.LocalToast.Set(msg) })
+			},
+		))
+		updMgr = mgr
+		updMu.Unlock()
+		mgr.Start(context.Background())
+	}
 
 	life := newAppLifecycle(
 		func() {
@@ -66,6 +104,7 @@ func main() {
 		uiState.OnSaveLastRepo = func(key app.RepoKey) error {
 			return saveLastRepoKey(dataDir, key)
 		}
+		ensureUpdater(dataDir)
 
 		redraw := make(chan struct{}, 1)
 		done := make(chan struct{})
@@ -126,8 +165,14 @@ func main() {
 	})
 	mygo.Network.OnChanged(func(ns mygo.NetworkStatus) {
 		life.HandleNetworkChanged(ns.Online)
+		if u := getUpdater(); u != nil {
+			u.HandleNetworkChanged(ns.Online, ns.Metered)
+		}
 	})
 	mygo.App.OnQuit(func() {
+		if u := getUpdater(); u != nil {
+			u.Stop()
+		}
 		life.HandleQuit()
 	})
 
@@ -159,6 +204,47 @@ func main() {
 			HapticLight:     func() { mygo.Haptics.Light() },
 			HapticSelection: func() { mygo.Haptics.Selection() },
 			OnThemeToggle:   applySystemBars,
+			UpdateEnabled:   runtime.GOOS == "android",
+			CheckUpdate: func() {
+				if u := getUpdater(); u != nil {
+					u.CheckNow()
+				}
+			},
+			DownloadUpdate: func(allowMetered bool) {
+				if u := getUpdater(); u != nil {
+					u.DownloadNow(allowMetered)
+				}
+			},
+			InstallUpdate: func() {
+				if u := getUpdater(); u != nil {
+					u.InstallNow()
+				}
+			},
+			OpenUpdateRelease: func() {
+				if u := getUpdater(); u != nil {
+					u.OpenReleasePage()
+				}
+			},
+			SetUpdatePolicy: func(policy string) {
+				if u := getUpdater(); u != nil {
+					u.SetPolicy(policy)
+				}
+			},
+			RemindUpdateLater: func() {
+				if u := getUpdater(); u != nil {
+					u.RemindLater()
+				}
+			},
+			SkipUpdateVersion: func() {
+				if u := getUpdater(); u != nil {
+					u.SkipVersion()
+				}
+			},
+			ClearSkippedUpdate: func() {
+				if u := getUpdater(); u != nil {
+					u.ClearSkippedVersion()
+				}
+			},
 		}
 
 		win = mygo.NewWindow(mygo.WindowOptions{

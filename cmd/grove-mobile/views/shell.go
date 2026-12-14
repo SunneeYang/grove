@@ -550,6 +550,23 @@ func renderToolbar(p theme.Palette, st *UIState, state mobile.State, act mobile.
 			ui.Box().Style(s.Grow(1))
 		}
 
+		// Non-blocking update indicator when a newer Android release is actionable
+		if hooks.UpdateEnabled && !inDiff && !inCommitDetail {
+			if snap := st.UpdateState.Get(); ShouldShowUpdateBadge(snap) {
+				ui.ButtonBase().Label("App update available").OnClick(func() {
+					hooks.selection()
+					st.OpenSheet(SheetUpdate, state.Target)
+				}).Style(
+					s.MinHeight(MinTouchTarget), s.MinWidth(MinTouchTarget), s.Padding(0, 8), s.Gap(4),
+					s.Radius(8), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+					s.Background(p.AccentSubtle), s.Hover(s.Background(p.BgHover)),
+				).Children(func() {
+					icFetch.at(16, p.Accent)
+					ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(p.Accent), s.NoShrink(true))
+				})
+			}
+		}
+
 		// Right side: Pair a Computer when 0 hosts, else compact Sync capsule + Refresh
 		if len(state.Hosts) == 0 {
 			ui.ButtonBase().Label("Pair a Computer").OnClick(func() {
@@ -747,7 +764,13 @@ func renderUnfoldedRail(p theme.Palette, st *UIState, state mobile.State, act mo
 
 		ui.Box().Style(s.Grow(1))
 
-		// Bottom: Hosts, Settings, and Theme toggle
+		// Bottom: Update indicator (when active), Hosts, Settings, and Theme toggle
+		if hooks.UpdateEnabled && ShouldShowUpdateBadge(st.UpdateState.Get()) {
+			iconBtn(p, icFetch, 18, p.Accent, "App update available", false, func() {
+				hooks.selection()
+				st.OpenSheet(SheetUpdate, state.Target)
+			})
+		}
 		iconBtn(p, icTabHosts, 18, p.TextMuted, "Manage Hosts", false, func() {
 			hooks.selection()
 			st.OpenSheet(SheetHosts, state.Target)

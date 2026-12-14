@@ -12,6 +12,7 @@ import (
 	"grove/internal/core/model"
 	"grove/internal/mobile"
 	"grove/internal/remote/runtime"
+	"grove/internal/updater"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -77,6 +78,7 @@ const (
 	SheetPair
 	SheetTableOptions
 	SheetRepoActions
+	SheetUpdate
 )
 
 type pendingRepoActionKind int
@@ -127,6 +129,15 @@ type PlatformHooks struct {
 	HapticLight           func()
 	HapticSelection       func()
 	OnThemeToggle         func(dark bool)
+	UpdateEnabled         bool
+	CheckUpdate           func()
+	DownloadUpdate        func(allowMetered bool)
+	InstallUpdate         func()
+	OpenUpdateRelease     func()
+	SetUpdatePolicy       func(policy string)
+	RemindUpdateLater     func()
+	SkipUpdateVersion     func()
+	ClearSkippedUpdate    func()
 }
 
 func (h PlatformHooks) light() {
@@ -305,6 +316,7 @@ type UIState struct {
 	ActiveToast           *ui.Signal[string]
 	LocalError            *ui.Signal[string]
 	Refreshing            *ui.Signal[bool]
+	UpdateState           *ui.Signal[updater.Snapshot]
 	toastSeq              uint64
 	lastShownNotice       string
 	toastTimerStop        func()
@@ -421,6 +433,7 @@ func NewUIState(dark bool) *UIState {
 		ActiveToast:           ui.NewSignal(""),
 		LocalError:            ui.NewSignal(""),
 		Refreshing:            ui.NewSignal(false),
+		UpdateState:           ui.NewSignalFunc(updater.Snapshot{Status: updater.StatusIdle}, nil),
 		ConfirmPending:        ui.NewSignal(false),
 	}
 }

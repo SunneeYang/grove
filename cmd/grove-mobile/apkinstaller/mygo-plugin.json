@@ -1,0 +1,10 @@
+{
+  "mobile": {
+    "id": "apkinstaller",
+    "android": {
+      "sources": ["android/*.kt"],
+      "class": "ApkInstallerPlugin",
+      "permissions": ["REQUEST_INSTALL_PACKAGES"]
+    }
+  }
+}
