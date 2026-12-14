@@ -165,6 +165,15 @@ func TestUpdateModalStatesAndActions(t *testing.T) {
 		t.Fatalf("CancelUpdateDownload calls = %d, want 1", cancelDLCalls)
 	}
 
+	// 3b. Canceling state shows disabled Canceling… button until install returns.
+	canceling := dl
+	canceling.Update.DownloadCanceling = true
+	snap.Set(&canceling)
+	tester.Frame()
+	if _, ok := tester.AccessByRole(ui.RoleButton, "Canceling…"); !ok {
+		t.Fatal("expected Canceling… button while cancellation is in flight")
+	}
+
 	// 4. Read-only fallback state.
 	ro := vm
 	ro.Update.Snapshot.Status = updater.StatusReadOnly

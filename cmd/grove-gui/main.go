@@ -82,7 +82,14 @@ func runApp(cfgPath string) error {
 	}
 	controller := newControllerWithServices(cfg, bus, app.NewServices(cfg, bus), cfgPath, notify, nil)
 	defer controller.Close()
+	// Set app identity before StartUpdater reads mygo.Updater.RolledBack() so user-data paths match.
+	mygo.App.SetName("Grove")
+	mygo.App.SetVersion(buildinfo.NormalizedVersion())
 	controller.StartUpdater(newMygoUpdateBackend())
+	removeNet := mygo.Network.OnChanged(func(ns mygo.NetworkStatus) {
+		controller.OnUpdateNetworkChanged(ns.Online, ns.Metered)
+	})
+	defer removeNet()
 	if askPass, apErr := gitexec.NewAskPassServer(controller.HandleAskPass); apErr != nil {
 		log.Printf("Grove askpass server: %v", apErr)
 	} else {
@@ -102,8 +109,6 @@ func runApp(cfgPath string) error {
 	// Keep the sidebar and workspace dividers independent of snapshot redraws.
 	splits := views.NewSplitStateFor(cfg.UI)
 
-	mygo.App.SetName("Grove")
-	mygo.App.SetVersion(buildinfo.NormalizedVersion())
 	mygo.App.WhenReady(func() {
 		updateTheme := func() {
 			if mygo.Theme.Source() == mygo.ThemeSystem {

@@ -102,6 +102,7 @@ func updateModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 						downloaded      int64
 						total           int64
 						meteredPaused   bool
+						canceling       bool
 						readOnlyReason  string
 						lastError       string
 						restartConfirm  bool
@@ -117,6 +118,7 @@ func updateModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 							downloaded:     snap.DownloadedBytes,
 							total:          snap.TotalBytes,
 							meteredPaused:  snap.MeteredPaused,
+							canceling:      vm.Update.DownloadCanceling,
 							readOnlyReason: snap.ReadOnlyReason,
 							lastError:      snap.LastError,
 							restartConfirm: vm.Update.RestartConfirmOpen,
@@ -199,7 +201,9 @@ func updateModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 						case updater.StatusDownloading:
 							pct := float64(-1)
 							progressLabel := "Downloading update…"
-							if k.total > 0 {
+							if k.canceling {
+								progressLabel = "Canceling download…"
+							} else if k.total > 0 {
 								frac := min(1, max(0, float64(k.downloaded)/float64(k.total)))
 								pct = frac
 								progressLabel = fmt.Sprintf("Downloading update… %d%% (%s / %s)",
@@ -274,6 +278,7 @@ func updateModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 				status         updater.Status
 				hasAvail       bool
 				meteredPaused  bool
+				canceling      bool
 				restartConfirm bool
 			}
 			ui.DynamicOn(func() footerKey {
@@ -284,6 +289,7 @@ func updateModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 					status:         snap.Status,
 					hasAvail:       snap.Available != nil,
 					meteredPaused:  snap.MeteredPaused,
+					canceling:      vm.Update.DownloadCanceling,
 					restartConfirm: vm.Update.RestartConfirmOpen,
 				}
 			}, func(k footerKey) {
@@ -304,7 +310,11 @@ func updateModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 					switch k.status {
 					case updater.StatusDownloading:
 						ui.Spacer()
-						modalActionButton(p, "Cancel", BtnSecondary, false, act.CancelUpdateDownload)
+						if k.canceling {
+							modalActionButton(p, "Canceling…", BtnSecondary, true, nil)
+						} else {
+							modalActionButton(p, "Cancel", BtnSecondary, false, act.CancelUpdateDownload)
+						}
 
 					case updater.StatusReadyToRestart:
 						modalActionButton(p, "Remind Me Later", BtnSecondary, false, act.RemindUpdateLater)

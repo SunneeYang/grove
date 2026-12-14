@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,28 +21,108 @@ import (
 	"grove/internal/buildinfo"
 	"grove/internal/config"
 	"grove/internal/core/model"
+	"grove/internal/remote/server"
 	"grove/internal/updater"
 )
 
+const readOnlyInstallPermissionReason = "Grove cannot write to its install folder. Download the update manually from GitHub Releases."
+
+type updateInstallHandle interface {
+	Install(ctx context.Context, progress func(downloaded, total int64)) error
+}
+
+type updateInstallFunc func(ctx context.Context, progress func(downloaded, total int64)) error
+
+func (f updateInstallFunc) Install(ctx context.Context, progress func(downloaded, total int64)) error {
+	return f(ctx, progress)
+}
+
 type updateBackend interface {
 	CanSelfUpdate() (bool, string)
-	Check(ctx context.Context) (*updater.AvailableUpdate, error)
-	Install(ctx context.Context, progress func(downloaded, total int64)) error
+	Check(ctx context.Context) (*updater.AvailableUpdate, updateInstallHandle, error)
 	Relaunch()
 	RolledBack() string
 	IsMetered() bool
 	OpenURL(rawURL string) error
 }
 
+// verifiedMyGoUpdateSource enforces detached Ed25519 manifest verification and
+// strict HTTPS (no production loopback HTTP) before handing bytes to mygo.Updater.
+type verifiedMyGoUpdateSource struct {
+	client      *updater.Client
+	manifestURL string
+	appID       string
+	target      string
+	publicKey   string
+}
+
+func (s *verifiedMyGoUpdateSource) Manifest(ctx context.Context, _ bool) (io.ReadCloser, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("updater: update source is not configured")
+	}
+	if strings.TrimSpace(s.publicKey) == "" {
+		return nil, errors.New("updater: update public key is required")
+	}
+	raw, err := s.client.FetchVerifiedManifestBytes(ctx, s.manifestURL, s.appID, s.target, s.publicKey)
+	if err != nil {
+		return nil, err
+	}
+	return io.NopCloser(bytes.NewReader(raw)), nil
+}
+
+func (s *verifiedMyGoUpdateSource) Open(ctx context.Context, rawURL string) (io.ReadCloser, error) {
+	if s == nil || s.client == nil {
+		return nil, errors.New("updater: update source is not configured")
+	}
+	return s.client.Open(ctx, rawURL)
+}
+
 type mygoUpdateBackend struct {
 	client *updater.Client
-
-	mu      sync.Mutex
-	pending *mygo.Update
 }
 
 func newMygoUpdateBackend() *mygoUpdateBackend {
-	return &mygoUpdateBackend{client: updater.NewClient()}
+	client := updater.NewClient()
+	if buildinfo.HasUpdateKey() {
+		target := runtime.GOOS + "-" + runtime.GOARCH
+		if manifestURL := buildinfo.ManifestURL(target); manifestURL != "" {
+			mygo.Updater.SetSource(&verifiedMyGoUpdateSource{
+				client:      client,
+				manifestURL: manifestURL,
+				appID:       buildinfo.AppIdentifier,
+				target:      target,
+				publicKey:   buildinfo.UpdatePublicKey,
+			})
+		}
+	}
+	return &mygoUpdateBackend{client: client}
+}
+
+func isDirWritable(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	probe, err := os.MkdirTemp(dir, ".grove-update-probe-")
+	if err != nil {
+		return false
+	}
+	_ = os.Remove(probe)
+	return true
+}
+
+func isInstallPermissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "permission denied") ||
+		strings.Contains(msg, "access is denied") ||
+		strings.Contains(msg, "access denied") ||
+		strings.Contains(msg, "cannot write") ||
+		strings.Contains(msg, "read-only file system")
 }
 
 func readOnlyUpdateReason(goos, exePath string, hasKey bool) string {
@@ -50,46 +132,47 @@ func readOnlyUpdateReason(goos, exePath string, hasKey bool) string {
 	if !hasKey {
 		return "In-app updates are disabled in this development build."
 	}
-	return "Grove cannot write to its install folder. Download the update manually from GitHub Releases."
+	return readOnlyInstallPermissionReason
 }
 
 func (b *mygoUpdateBackend) CanSelfUpdate() (bool, string) {
-	if mygo.Updater.Enabled() {
-		return true, ""
+	exePath, exeErr := os.Executable()
+	if exeErr == nil {
+		if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
+			exePath = resolved
+		}
 	}
-	exePath, _ := os.Executable()
-	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
-		exePath = resolved
+	if mygo.Updater.Enabled() {
+		// On Windows mygo.Updater.Enabled probes the parent directory, while
+		// swapFiles writes directly inside the executable directory.
+		if runtime.GOOS == "windows" && (exeErr != nil || !isDirWritable(filepath.Dir(exePath))) {
+			return false, readOnlyUpdateReason(runtime.GOOS, exePath, buildinfo.HasUpdateKey())
+		}
+		return true, ""
 	}
 	return false, readOnlyUpdateReason(runtime.GOOS, exePath, buildinfo.HasUpdateKey())
 }
 
-func (b *mygoUpdateBackend) Check(ctx context.Context) (*updater.AvailableUpdate, error) {
-	if mygo.Updater.Enabled() {
+func (b *mygoUpdateBackend) Check(ctx context.Context) (*updater.AvailableUpdate, updateInstallHandle, error) {
+	if canSelf, _ := b.CanSelfUpdate(); canSelf {
 		up, err := mygo.Updater.Check(ctx)
-		b.mu.Lock()
-		b.pending = up
-		b.mu.Unlock()
 		if err != nil || up == nil {
-			return nil, err
+			return nil, nil, err
 		}
 		return &updater.AvailableUpdate{
 			Version:        strings.TrimPrefix(strings.TrimSpace(up.Version), "v"),
 			Notes:          up.Notes,
 			Date:           up.Date,
 			ReleasePageURL: buildinfo.ReleasePageURL,
-		}, nil
+		}, up, nil
 	}
-	b.mu.Lock()
-	b.pending = nil
-	b.mu.Unlock()
 
 	target := runtime.GOOS + "-" + runtime.GOARCH
 	feedURL := buildinfo.ManifestURL(target)
 	if feedURL == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return b.client.Check(ctx, updater.CheckOptions{
+	avail, err := b.client.Check(ctx, updater.CheckOptions{
 		FeedURL:        feedURL,
 		Target:         target,
 		CurrentVersion: buildinfo.NormalizedVersion(),
@@ -97,16 +180,7 @@ func (b *mygoUpdateBackend) Check(ctx context.Context) (*updater.AvailableUpdate
 		AppID:          buildinfo.AppIdentifier,
 		ReleasePageURL: buildinfo.ReleasePageURL,
 	})
-}
-
-func (b *mygoUpdateBackend) Install(ctx context.Context, progress func(downloaded, total int64)) error {
-	b.mu.Lock()
-	up := b.pending
-	b.mu.Unlock()
-	if up == nil {
-		return errors.New("no pending update to install")
-	}
-	return up.Install(ctx, progress)
+	return avail, nil, err
 }
 
 func (b *mygoUpdateBackend) Relaunch()          { mygo.App.Relaunch() }
@@ -190,6 +264,14 @@ func (c *Controller) CheckForUpdates() {
 	c.checkUpdates(c.ctx, true)
 }
 
+func (c *Controller) clearUpdateOfferLocked() {
+	c.vm.Update.Snapshot.Available = nil
+	c.updateInstallHandle = nil
+	c.vm.Update.Snapshot.DownloadedBytes = 0
+	c.vm.Update.Snapshot.TotalBytes = 0
+	c.vm.Update.Snapshot.MeteredPaused = false
+}
+
 func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 	var (
 		backend updateBackend
@@ -206,13 +288,18 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 			}
 			return false
 		}
-		switch c.vm.Update.Snapshot.Status {
-		case updater.StatusDownloading, updater.StatusReadyToRestart:
+		if c.installInFlight ||
+			c.vm.Update.Snapshot.Status == updater.StatusDownloading ||
+			c.vm.Update.Snapshot.Status == updater.StatusReadyToRestart {
 			if manual {
 				c.vm.Update.ModalOpen = true
 				c.vm.Update.RestartConfirmOpen = false
 				return true
 			}
+			return false
+		}
+		// Never let a background timer supersede an in-flight manual or background check.
+		if !manual && c.updateCheckReq.cancel != nil {
 			return false
 		}
 		c.updateCheckReq.stop()
@@ -221,6 +308,7 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 		}
 		reqCtx, cancel = context.WithCancel(parentCtx)
 		c.updateCheckReq.cancel = cancel
+		c.updateCheckManual = manual
 		gen = c.updateCheckReq.generation
 		backend = c.updateBackend
 		started = true
@@ -243,7 +331,7 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 
 	c.startLocked(func() {
 		defer cancel()
-		avail, err := backend.Check(reqCtx)
+		avail, handle, err := backend.Check(reqCtx)
 		canSelf, roReason := false, ""
 		metered := false
 		if err == nil && avail != nil {
@@ -259,10 +347,24 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 				return false
 			}
 			c.updateCheckReq.cancel = nil
+			c.updateCheckManual = false
 			c.vm.Update.ManualChecking = false
+			if c.installInFlight ||
+				c.vm.Update.Snapshot.Status == updater.StatusDownloading ||
+				c.vm.Update.Snapshot.Status == updater.StatusReadyToRestart {
+				return false
+			}
 			if reqCtx.Err() != nil {
 				if c.vm.Update.Snapshot.Status == updater.StatusChecking {
-					c.vm.Update.Snapshot.Status = updater.StatusIdle
+					if c.vm.Update.Snapshot.Available != nil {
+						if c.updateInstallHandle != nil && !c.updateInstallReadOnly {
+							c.vm.Update.Snapshot.Status = updater.StatusAvailable
+						} else {
+							c.vm.Update.Snapshot.Status = updater.StatusReadOnly
+						}
+					} else {
+						c.vm.Update.Snapshot.Status = updater.StatusIdle
+					}
 				}
 				return true
 			}
@@ -272,25 +374,24 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 
 			if err != nil {
 				c.vm.Update.Snapshot.LastError = err.Error()
-				if manual || c.vm.Update.Snapshot.Available == nil {
-					c.vm.Update.Snapshot.Status = updater.StatusError
-				}
 				if manual {
+					c.clearUpdateOfferLocked()
+					c.vm.Update.Snapshot.Status = updater.StatusError
 					c.setToastLocked(views.ToastMessage{
 						Kind:   views.ToastError,
 						Text:   "Failed to check for updates",
 						Detail: err.Error(),
 					})
+				} else if c.vm.Update.Snapshot.Available == nil {
+					c.clearUpdateOfferLocked()
+					c.vm.Update.Snapshot.Status = updater.StatusError
 				}
 				return true
 			}
 
 			c.vm.Update.Snapshot.LastError = ""
 			if avail == nil {
-				c.vm.Update.Snapshot.Available = nil
-				c.vm.Update.Snapshot.DownloadedBytes = 0
-				c.vm.Update.Snapshot.TotalBytes = 0
-				c.vm.Update.Snapshot.MeteredPaused = false
+				c.clearUpdateOfferLocked()
 				c.vm.Update.Snapshot.Status = updater.StatusUpToDate
 				if manual {
 					c.toastLocked(views.ToastSuccess, fmt.Sprintf("Grove is up to date (v%s)", cur))
@@ -298,11 +399,24 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 				return true
 			}
 
+			if c.updateInstallReadOnly {
+				canSelf = false
+				roReason = cmp.Or(roReason, c.vm.Update.Snapshot.ReadOnlyReason, readOnlyInstallPermissionReason)
+			} else if canSelf && handle == nil {
+				canSelf = false
+				roReason = cmp.Or(roReason, readOnlyInstallPermissionReason)
+			}
+
 			availCopy := avail.Clone()
 			if availCopy.ReleasePageURL == "" {
 				availCopy.ReleasePageURL = buildinfo.ReleasePageURL
 			}
 			c.vm.Update.Snapshot.Available = availCopy
+			if canSelf {
+				c.updateInstallHandle = handle
+			} else {
+				c.updateInstallHandle = nil
+			}
 			c.vm.Update.Snapshot.DownloadedBytes = 0
 			c.vm.Update.Snapshot.TotalBytes = availCopy.Size
 			c.vm.Update.Snapshot.MeteredPaused = false
@@ -339,12 +453,15 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 
 			if !shouldSurface {
 				c.vm.Update.Snapshot.Status = updater.StatusAvailable
+				if _, paused := updater.ShouldAutoDownload(c.effectiveUpdatePolicyLocked(), metered); paused {
+					c.vm.Update.Snapshot.MeteredPaused = true
+				}
 				return true
 			}
 
 			autoDL, meteredPaused := updater.ShouldAutoDownload(c.effectiveUpdatePolicyLocked(), metered)
 			if autoDL {
-				c.startUpdateDownloadLocked(backend, true, true)
+				c.startUpdateDownloadLocked(handle, true)
 				return true
 			}
 			c.vm.Update.Snapshot.MeteredPaused = meteredPaused
@@ -389,16 +506,17 @@ func (c *Controller) StartUpdateDownload(allowMetered bool) {
 		metered = backend.IsMetered()
 	}
 	c.update(func() bool {
-		if c.updateBackend != backend || c.vm.Update.Snapshot.Available == nil {
+		if c.updateBackend != backend || c.installInFlight || c.vm.Update.Snapshot.Available == nil {
 			return false
 		}
 		switch c.vm.Update.Snapshot.Status {
 		case updater.StatusDownloading, updater.StatusReadyToRestart:
 			return false
 		}
-		if !canSelf {
-			c.vm.Update.Snapshot.ReadOnlyReason = roReason
+		if c.updateInstallReadOnly || !canSelf || c.updateInstallHandle == nil {
+			c.vm.Update.Snapshot.ReadOnlyReason = cmp.Or(roReason, c.vm.Update.Snapshot.ReadOnlyReason, readOnlyInstallPermissionReason)
 			c.vm.Update.Snapshot.Status = updater.StatusReadOnly
+			c.updateInstallHandle = nil
 			return true
 		}
 		if !allowMetered && metered {
@@ -406,17 +524,21 @@ func (c *Controller) StartUpdateDownload(allowMetered bool) {
 			c.vm.Update.Snapshot.Status = updater.StatusAvailable
 			return true
 		}
-		c.startUpdateDownloadLocked(backend, allowMetered, false)
+		c.startUpdateDownloadLocked(c.updateInstallHandle, false)
 		return true
 	})
 }
 
-func (c *Controller) startUpdateDownloadLocked(backend updateBackend, allowMetered, silent bool) {
-	_ = allowMetered
+func (c *Controller) startUpdateDownloadLocked(handle updateInstallHandle, auto bool) {
 	avail := c.vm.Update.Snapshot.Available
-	if avail == nil {
+	if c.installInFlight || handle == nil || avail == nil {
 		return
 	}
+	// Invalidate any in-flight check so it cannot race with or overwrite this download.
+	c.updateCheckReq.stop()
+	c.updateCheckManual = false
+	c.vm.Update.ManualChecking = false
+
 	if d := c.vm.Update.Snapshot.DismissedVersion; d != "" && updater.CompareSemver(avail.Version, d) == 0 {
 		c.vm.Update.Snapshot.DismissedVersion = ""
 	}
@@ -427,11 +549,14 @@ func (c *Controller) startUpdateDownloadLocked(backend updateBackend, allowMeter
 		c.queueConfigSaveLocked()
 	}
 
-	c.updateDLReq.stop()
 	dlCtx, cancel := context.WithCancel(c.ctx)
-	c.updateDLReq.cancel = cancel
-	gen := c.updateDLReq.generation
+	c.installInFlight = true
+	c.installCancel = cancel
+	c.installCancelReq = false
+	c.installPausedMetered = false
+	c.installAuto = auto
 
+	c.vm.Update.DownloadCanceling = false
 	c.vm.Update.Snapshot.Status = updater.StatusDownloading
 	c.vm.Update.Snapshot.MeteredPaused = false
 	c.vm.Update.Snapshot.LastError = ""
@@ -446,7 +571,7 @@ func (c *Controller) startUpdateDownloadLocked(backend updateBackend, allowMeter
 			lastTotal  int64
 			lastUpdate time.Time
 		)
-		err := backend.Install(dlCtx, func(downloaded, total int64) {
+		err := handle.Install(dlCtx, func(downloaded, total int64) {
 			if dlCtx.Err() != nil {
 				return
 			}
@@ -465,7 +590,7 @@ func (c *Controller) startUpdateDownloadLocked(backend updateBackend, allowMeter
 				return
 			}
 			c.update(func() bool {
-				if c.updateDLReq.generation != gen || c.vm.Update.Snapshot.Status != updater.StatusDownloading {
+				if !c.installInFlight || c.installCancelReq || c.installPausedMetered || c.vm.Update.Snapshot.Status != updater.StatusDownloading {
 					return false
 				}
 				c.vm.Update.Snapshot.DownloadedBytes = downloaded
@@ -477,32 +602,55 @@ func (c *Controller) startUpdateDownloadLocked(backend updateBackend, allowMeter
 		})
 
 		c.update(func() bool {
-			if c.updateDLReq.generation != gen {
-				return false
-			}
-			c.updateDLReq.cancel = nil
-			if err != nil {
-				if dlCtx.Err() != nil {
-					c.vm.Update.Snapshot.Status = updater.StatusAvailable
-					c.vm.Update.Snapshot.DownloadedBytes = 0
-					c.vm.Update.Snapshot.LastError = ""
-					return true
-				}
-				c.vm.Update.Snapshot.LastError = err.Error()
-				c.vm.Update.Snapshot.Status = updater.StatusError
-				if !silent {
-					c.setToastLocked(views.ToastMessage{
-						Kind:   views.ToastError,
-						Text:   "Update download failed",
-						Detail: err.Error(),
-					})
+			cancelRequested := c.installCancelReq
+			pausedMetered := c.installPausedMetered
+			silent := c.installAuto
+
+			c.installInFlight = false
+			c.installCancel = nil
+			c.installCancelReq = false
+			c.installPausedMetered = false
+			c.installAuto = false
+			c.vm.Update.DownloadCanceling = false
+
+			if err == nil {
+				// Always honor a committed install even if cancel/metered pause raced past the pre-swap check.
+				c.vm.Update.Snapshot.Status = updater.StatusReadyToRestart
+				c.vm.Update.Snapshot.MeteredPaused = false
+				c.vm.Update.Snapshot.LastError = ""
+				if c.vm.Update.Snapshot.TotalBytes > 0 {
+					c.vm.Update.Snapshot.DownloadedBytes = c.vm.Update.Snapshot.TotalBytes
 				}
 				return true
 			}
-			c.vm.Update.Snapshot.Status = updater.StatusReadyToRestart
-			c.vm.Update.Snapshot.LastError = ""
-			if c.vm.Update.Snapshot.TotalBytes > 0 {
-				c.vm.Update.Snapshot.DownloadedBytes = c.vm.Update.Snapshot.TotalBytes
+
+			if errors.Is(err, context.Canceled) || cancelRequested || pausedMetered || dlCtx.Err() != nil {
+				c.vm.Update.Snapshot.Status = updater.StatusAvailable
+				c.vm.Update.Snapshot.DownloadedBytes = 0
+				c.vm.Update.Snapshot.LastError = ""
+				c.vm.Update.Snapshot.MeteredPaused = pausedMetered && !cancelRequested
+				return true
+			}
+
+			if isInstallPermissionError(err) {
+				c.updateInstallReadOnly = true
+				c.updateInstallHandle = nil
+				c.vm.Update.Snapshot.Status = updater.StatusReadOnly
+				c.vm.Update.Snapshot.DownloadedBytes = 0
+				c.vm.Update.Snapshot.MeteredPaused = false
+				c.vm.Update.Snapshot.LastError = ""
+				c.vm.Update.Snapshot.ReadOnlyReason = readOnlyInstallPermissionReason
+				return true
+			}
+
+			c.vm.Update.Snapshot.LastError = err.Error()
+			c.vm.Update.Snapshot.Status = updater.StatusError
+			if !silent {
+				c.setToastLocked(views.ToastMessage{
+					Kind:   views.ToastError,
+					Text:   "Update download failed",
+					Detail: err.Error(),
+				})
 			}
 			return true
 		})
@@ -511,14 +659,36 @@ func (c *Controller) startUpdateDownloadLocked(backend updateBackend, allowMeter
 
 func (c *Controller) CancelUpdateDownload() {
 	c.update(func() bool {
-		if c.vm.Update.Snapshot.Status != updater.StatusDownloading {
+		if !c.installInFlight || c.installCancelReq {
 			return false
 		}
-		c.updateDLReq.stop()
-		c.vm.Update.Snapshot.Status = updater.StatusAvailable
-		c.vm.Update.Snapshot.DownloadedBytes = 0
-		c.vm.Update.Snapshot.LastError = ""
+		c.installCancelReq = true
+		c.vm.Update.DownloadCanceling = true
+		if c.installCancel != nil {
+			c.installCancel()
+		}
 		return true
+	})
+}
+
+func (c *Controller) OnUpdateNetworkChanged(online, metered bool) {
+	c.update(func() bool {
+		if metered {
+			if c.installInFlight && c.installAuto && !c.installCancelReq && !c.installPausedMetered {
+				c.installPausedMetered = true
+				c.vm.Update.DownloadCanceling = true
+				if c.installCancel != nil {
+					c.installCancel()
+				}
+				return true
+			}
+			return false
+		}
+		if online && c.vm.Update.Snapshot.Status == updater.StatusAvailable && c.vm.Update.Snapshot.MeteredPaused {
+			c.vm.Update.Snapshot.MeteredPaused = false
+			return true
+		}
+		return false
 	})
 }
 
@@ -564,10 +734,50 @@ func (c *Controller) activeRestartBlockersLocked() []string {
 }
 
 func (c *Controller) RequestRestartToUpdate() {
+	c.requestRestartToUpdate(false)
+}
+
+func (c *Controller) ConfirmRestartToUpdate() {
+	c.requestRestartToUpdate(true)
+}
+
+func (c *Controller) requestRestartToUpdate(force bool) {
+	c.mu.Lock()
+	if c.ctx.Err() != nil || c.updateBackend == nil || c.vm.Update.Snapshot.Status != updater.StatusReadyToRestart {
+		c.mu.Unlock()
+		return
+	}
+	// Flush pending config saves before the final restart check so flushing
+	// (which temporarily releases c.mu) cannot open a TOCTOU window.
+	c.flushSettingsLocked()
+	if c.ctx.Err() != nil || c.updateBackend == nil || c.vm.Update.Snapshot.Status != updater.StatusReadyToRestart {
+		c.mu.Unlock()
+		return
+	}
+	if force {
+		c.vm.Update.RestartConfirmOpen = false
+		c.vm.Update.WaitForIdleRestart = false
+		c.vm.Update.RestartBlockers = nil
+		relaunchBackend := c.updateBackend
+		c.mu.Unlock()
+		relaunchBackend.Relaunch()
+		return
+	}
+	rm := c.remoteMgr
+	c.mu.Unlock()
+
+	var livePeer server.PeerHostStatus
+	if rm != nil {
+		livePeer = rm.PeerServerStatus()
+	}
+
 	var relaunchBackend updateBackend
 	changed := false
 	c.mu.Lock()
 	if c.ctx.Err() == nil && c.updateBackend != nil && c.vm.Update.Snapshot.Status == updater.StatusReadyToRestart {
+		if livePeer.Running {
+			c.applyPeerHostStatusLocked(livePeer)
+		}
 		blockers := c.activeRestartBlockersLocked()
 		if len(blockers) > 0 {
 			c.vm.Update.ModalOpen = true
@@ -575,7 +785,6 @@ func (c *Controller) RequestRestartToUpdate() {
 			c.vm.Update.RestartBlockers = blockers
 			changed = true
 		} else {
-			c.flushSettingsLocked()
 			relaunchBackend = c.updateBackend
 		}
 	}
@@ -583,22 +792,6 @@ func (c *Controller) RequestRestartToUpdate() {
 	if changed && c.onChange != nil {
 		c.onChange()
 	}
-	if relaunchBackend != nil {
-		relaunchBackend.Relaunch()
-	}
-}
-
-func (c *Controller) ConfirmRestartToUpdate() {
-	var relaunchBackend updateBackend
-	c.mu.Lock()
-	if c.ctx.Err() == nil && c.updateBackend != nil && c.vm.Update.Snapshot.Status == updater.StatusReadyToRestart {
-		c.vm.Update.RestartConfirmOpen = false
-		c.vm.Update.WaitForIdleRestart = false
-		c.vm.Update.RestartBlockers = nil
-		c.flushSettingsLocked()
-		relaunchBackend = c.updateBackend
-	}
-	c.mu.Unlock()
 	if relaunchBackend != nil {
 		relaunchBackend.Relaunch()
 	}

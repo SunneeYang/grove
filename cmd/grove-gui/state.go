@@ -139,10 +139,17 @@ type Controller struct {
 	sshProbeCancel   context.CancelFunc
 	hostEditGen      map[string]uint64
 
-	updateBackend   updateBackend
-	updateScheduler *updater.Scheduler
-	updateCheckReq  request
-	updateDLReq     request
+	updateBackend         updateBackend
+	updateScheduler       *updater.Scheduler
+	updateCheckReq        request
+	updateCheckManual     bool
+	updateInstallHandle   updateInstallHandle
+	updateInstallReadOnly bool
+	installInFlight       bool
+	installCancel         context.CancelFunc
+	installCancelReq      bool
+	installPausedMetered  bool
+	installAuto           bool
 }
 
 func (c *Controller) branchService() app.BranchService   { return c.services.Load().Branch }
@@ -250,7 +257,10 @@ func (c *Controller) Close() {
 	c.tagsRequest.stop()
 	c.authRequest.stop()
 	c.updateCheckReq.stop()
-	c.updateDLReq.stop()
+	c.updateCheckManual = false
+	if c.installCancel != nil {
+		c.installCancel()
+	}
 	c.dismissToastLocked()
 	c.closeAskPassLocked()
 	c.closeRemoteLocked()

@@ -2,7 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -11,23 +19,28 @@ import (
 	"time"
 
 	"grove/cmd/grove-gui/views"
+	"grove/internal/app"
 	"grove/internal/config"
+	"grove/internal/core/eventbus"
+	"grove/internal/remote/peer"
+	remoteruntime "grove/internal/remote/runtime"
 	"grove/internal/updater"
 )
 
 type fakeUpdateBackend struct {
-	mu          sync.Mutex
-	canSelf     bool
-	roReason    string
-	metered     bool
-	rolledBack  string
-	checkFn     func(ctx context.Context) (*updater.AvailableUpdate, error)
-	installFn   func(ctx context.Context, progress func(downloaded, total int64)) error
-	openURLFn   func(rawURL string) error
-	relaunchCnt atomic.Int32
-	checkCnt    atomic.Int32
-	installCnt  atomic.Int32
-	openedURLs  []string
+	mu            sync.Mutex
+	canSelf       bool
+	roReason      string
+	metered       bool
+	rolledBack    string
+	checkFn       func(ctx context.Context) (*updater.AvailableUpdate, error)
+	checkHandleFn func(ctx context.Context) (*updater.AvailableUpdate, updateInstallHandle, error)
+	installFn     func(ctx context.Context, progress func(downloaded, total int64)) error
+	openURLFn     func(rawURL string) error
+	relaunchCnt   atomic.Int32
+	checkCnt      atomic.Int32
+	installCnt    atomic.Int32
+	openedURLs    []string
 }
 
 func newFakeUpdateBackend() *fakeUpdateBackend {
@@ -40,18 +53,30 @@ func (f *fakeUpdateBackend) CanSelfUpdate() (bool, string) {
 	return f.canSelf, f.roReason
 }
 
-func (f *fakeUpdateBackend) Check(ctx context.Context) (*updater.AvailableUpdate, error) {
+func (f *fakeUpdateBackend) Check(ctx context.Context) (*updater.AvailableUpdate, updateInstallHandle, error) {
 	f.checkCnt.Add(1)
 	f.mu.Lock()
+	handleFn := f.checkHandleFn
 	fn := f.checkFn
+	canSelf := f.canSelf
 	f.mu.Unlock()
-	if fn != nil {
-		return fn(ctx)
+	if handleFn != nil {
+		return handleFn(ctx)
 	}
-	return nil, nil
+	if fn != nil {
+		up, err := fn(ctx)
+		if err != nil || up == nil {
+			return nil, nil, err
+		}
+		if !canSelf {
+			return up, nil, nil
+		}
+		return up, updateInstallFunc(f.install), nil
+	}
+	return nil, nil, nil
 }
 
-func (f *fakeUpdateBackend) Install(ctx context.Context, progress func(downloaded, total int64)) error {
+func (f *fakeUpdateBackend) install(ctx context.Context, progress func(downloaded, total int64)) error {
 	f.installCnt.Add(1)
 	f.mu.Lock()
 	fn := f.installFn
@@ -539,4 +564,596 @@ func TestUpdateBackgroundErrorsSilentAndManualFeedback(t *testing.T) {
 		return vm.Update.Snapshot.Status == updater.StatusUpToDate &&
 			vm.Toast != nil && strings.Contains(vm.Toast.Text, "up to date")
 	})
+}
+
+// Regression test for Astra Finding #3:
+// - Manual check for a skipped release cannot be superseded by a concurrent timer check.
+// - Failed background check preserves existing (Available, installHandle) pair.
+// - Background check during an active download does not overwrite UI or start a second install.
+func TestUpdateCheckPriorityAtomicHandleAndDownloadIsolation(t *testing.T) {
+	cfg := config.Default()
+	cfg.Roots = []string{"/tmp/ws"}
+	cfg.Update.Policy = config.UpdatePolicyAuto
+	cfg.Update.SkippedVersion = "0.9.5"
+	h := testController(t, cfg)
+
+	manualStarted := make(chan struct{}, 1)
+	releaseManual := make(chan struct{})
+	var handle1Calls, handle2Calls atomic.Int32
+	dlStarted := make(chan struct{}, 1)
+	releaseDL := make(chan struct{})
+
+	handle1 := updateInstallFunc(func(ctx context.Context, progress func(downloaded, total int64)) error {
+		handle1Calls.Add(1)
+		select {
+		case dlStarted <- struct{}{}:
+		default:
+		}
+		if progress != nil {
+			progress(512, 1024)
+		}
+		<-releaseDL
+		return nil
+	})
+	handle2 := updateInstallFunc(func(context.Context, func(downloaded, total int64)) error {
+		handle2Calls.Add(1)
+		return nil
+	})
+
+	fb := newFakeUpdateBackend()
+	var mode atomic.Int32 // 0 = blocked manual check, 1 = failing bg check, 2 = new offer while downloading
+	fb.checkHandleFn = func(ctx context.Context) (*updater.AvailableUpdate, updateInstallHandle, error) {
+		switch mode.Load() {
+		case 0:
+			select {
+			case manualStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseManual:
+				return &updater.AvailableUpdate{Version: "0.9.5", Size: 1024}, handle1, nil
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		case 1:
+			return nil, nil, errors.New("transient background failure")
+		default:
+			return &updater.AvailableUpdate{Version: "0.9.6", Size: 2048}, handle2, nil
+		}
+	}
+
+	h.startUpdaterWithSchedule(fb, time.Hour, time.Hour)
+
+	// 1. Start manual check for skipped v0.9.5; while it is in flight, fire a background timer check.
+	h.act.CheckForUpdates()
+	<-manualStarted
+	h.checkUpdates(context.Background(), false)
+	if fb.checkCnt.Load() != 1 {
+		t.Fatalf("background check superseded in-flight manual check: checkCnt=%d, want 1", fb.checkCnt.Load())
+	}
+
+	close(releaseManual)
+	vm := h.await(t, "manual check for skipped release opens modal", func(vm views.ViewModel) bool {
+		return vm.Update.ModalOpen &&
+			!vm.Update.ManualChecking &&
+			vm.Update.Snapshot.Status == updater.StatusAvailable &&
+			vm.Update.Snapshot.Available != nil &&
+			vm.Update.Snapshot.Available.Version == "0.9.5"
+	})
+	if vm.Update.Snapshot.Available.Version != "0.9.5" {
+		t.Fatalf("available version = %q, want 0.9.5", vm.Update.Snapshot.Available.Version)
+	}
+
+	// 2. Subsequent failing background check MUST preserve the existing offer and install handle.
+	mode.Store(1)
+	h.checkUpdates(context.Background(), false)
+	h.await(t, "failed background check recorded without clearing offer", func(vm views.ViewModel) bool {
+		return vm.Update.Snapshot.LastError == "transient background failure"
+	})
+	snap := h.Snapshot()
+	if snap.Update.Snapshot.Status != updater.StatusAvailable || snap.Update.Snapshot.Available == nil || snap.Update.Snapshot.Available.Version != "0.9.5" {
+		t.Fatalf("failed background check corrupted offer: status=%s avail=%+v", snap.Update.Snapshot.Status, snap.Update.Snapshot.Available)
+	}
+
+	// 3. Starting download uses the intact handle1; background check while downloading is ignored.
+	mode.Store(2)
+	h.act.StartUpdateDownload(false)
+	<-dlStarted
+	h.await(t, "downloading v0.9.5", func(vm views.ViewModel) bool {
+		return vm.Update.Snapshot.Status == updater.StatusDownloading
+	})
+
+	checksBefore := fb.checkCnt.Load()
+	h.checkUpdates(context.Background(), false)
+	time.Sleep(25 * time.Millisecond)
+	if fb.checkCnt.Load() != checksBefore {
+		t.Fatalf("background check ran during active download: before=%d after=%d", checksBefore, fb.checkCnt.Load())
+	}
+	if handle2Calls.Load() != 0 {
+		t.Fatalf("background check triggered second install handle: %d", handle2Calls.Load())
+	}
+
+	close(releaseDL)
+	vm = h.await(t, "v0.9.5 finishes to ready_to_restart", func(vm views.ViewModel) bool {
+		return vm.Update.Snapshot.Status == updater.StatusReadyToRestart
+	})
+	if handle1Calls.Load() != 1 {
+		t.Fatalf("handle1 calls = %d, want 1", handle1Calls.Load())
+	}
+	if vm.Update.Snapshot.Available == nil || vm.Update.Snapshot.Available.Version != "0.9.5" {
+		t.Fatalf("available version overwritten during download: %+v", vm.Update.Snapshot.Available)
+	}
+}
+
+// Regression test for Astra Finding #4:
+// Cancel keeps the installer exclusive until Install returns, blocks overlapping retries,
+// and honors a late nil completion (after Install passed its pre-swap cancel check).
+func TestUpdateCancelExclusiveAndLateSuccess(t *testing.T) {
+	cfg := config.Default()
+	cfg.Roots = []string{"/tmp/ws"}
+	h := testController(t, cfg)
+
+	installStarted := make(chan struct{}, 1)
+	sawCancel := make(chan struct{}, 1)
+	finishLateSuccess := make(chan struct{})
+
+	fb := newFakeUpdateBackend()
+	fb.checkFn = func(context.Context) (*updater.AvailableUpdate, error) {
+		return &updater.AvailableUpdate{Version: "0.9.7", Size: 4096}, nil
+	}
+	fb.installFn = func(ctx context.Context, progress func(downloaded, total int64)) error {
+		installStarted <- struct{}{}
+		if progress != nil {
+			progress(2048, 4096)
+		}
+		<-ctx.Done()
+		sawCancel <- struct{}{}
+		<-finishLateSuccess
+		return nil // Simulate swap already committed past pre-swap cancel check.
+	}
+
+	h.startUpdaterWithSchedule(fb, time.Hour, time.Hour)
+	h.act.CheckForUpdates()
+	h.await(t, "update available", func(vm views.ViewModel) bool {
+		return vm.Update.Snapshot.Status == updater.StatusAvailable
+	})
+
+	h.act.StartUpdateDownload(false)
+	<-installStarted
+	h.await(t, "downloading", func(vm views.ViewModel) bool {
+		return vm.Update.Snapshot.Status == updater.StatusDownloading
+	})
+
+	// Request cancellation: status stays downloading+canceling until Install actually returns.
+	h.act.CancelUpdateDownload()
+	<-sawCancel
+	vm := h.await(t, "canceling state reflected while install still in flight", func(vm views.ViewModel) bool {
+		return vm.Update.DownloadCanceling
+	})
+	if vm.Update.Snapshot.Status != updater.StatusDownloading {
+		t.Fatalf("status jumped to %s while install was still in flight, want downloading", vm.Update.Snapshot.Status)
+	}
+
+	// Overlapping retry attempts MUST be refused while install is still in flight.
+	h.act.StartUpdateDownload(false)
+	h.act.StartUpdateDownload(true)
+	if fb.installCnt.Load() != 1 {
+		t.Fatalf("overlapping StartUpdateDownload started %d installs, want 1", fb.installCnt.Load())
+	}
+
+	// Late success after cancel MUST transition to ReadyToRestart rather than discarding the swap.
+	close(finishLateSuccess)
+	vm = h.await(t, "late success honored as ready_to_restart", func(vm views.ViewModel) bool {
+		return vm.Update.Snapshot.Status == updater.StatusReadyToRestart && !vm.Update.DownloadCanceling
+	})
+	if vm.Update.Snapshot.DownloadedBytes != 4096 {
+		t.Fatalf("DownloadedBytes = %d, want 4096", vm.Update.Snapshot.DownloadedBytes)
+	}
+}
+
+// Regression test for Astra Findings #10 & #18:
+// verifiedMyGoUpdateSource verifies detached Ed25519 manifest signatures before handing
+// bytes to mygo.Updater and rejects loopback HTTP URLs on both Manifest and Open.
+func TestVerifiedMyGoUpdateSource(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+	const (
+		appID  = "com.grove.gitcontrol"
+		target = "darwin-arm64"
+	)
+	manifestBytes := []byte(`{"version":"0.9.8","url":"https://example.invalid/asset.tar.gz","size":12,"signature2":"AAAA"}`)
+	validSig := updater.SignManifestBytes(priv, appID, target, manifestBytes)
+
+	var (
+		mu       sync.Mutex
+		body     = manifestBytes
+		sigBody  = validSig
+		serveSig = true
+	)
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/update-darwin-arm64.json":
+			_, _ = w.Write(body)
+		case "/update-darwin-arm64.json.sig":
+			if !serveSig {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = io.WriteString(w, sigBody)
+		case "/asset.tar.gz":
+			_, _ = io.WriteString(w, "archive-data")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	// Production-like strict client (AllowInsecureLoopback == false) using the TLS server's cert pool.
+	client := &updater.Client{
+		HTTPClient:            tlsSrv.Client(),
+		RetryBackoffs:         []time.Duration{},
+		AllowInsecureLoopback: false,
+	}
+	src := &verifiedMyGoUpdateSource{
+		client:      client,
+		manifestURL: tlsSrv.URL + "/update-darwin-arm64.json",
+		appID:       appID,
+		target:      target,
+		publicKey:   pubB64,
+	}
+
+	// 1. Valid detached signature over HTTPS succeeds.
+	rc, err := src.Manifest(context.Background(), false)
+	if err != nil {
+		t.Fatalf("valid signed manifest rejected: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || string(got) != string(manifestBytes) {
+		t.Fatalf("manifest bytes = %q, err=%v", string(got), err)
+	}
+	assetRC, err := src.Open(context.Background(), tlsSrv.URL+"/asset.tar.gz")
+	if err != nil {
+		t.Fatalf("HTTPS Open failed: %v", err)
+	}
+	assetGot, _ := io.ReadAll(assetRC)
+	_ = assetRC.Close()
+	if string(assetGot) != "archive-data" {
+		t.Fatalf("asset bytes = %q, want archive-data", string(assetGot))
+	}
+
+	// 2. Tampered manifest JSON MUST be rejected before mygo.Updater sees it.
+	mu.Lock()
+	body = []byte(`{"version":"9.9.9","url":"https://evil.invalid/a.tar.gz","size":12,"signature2":"AAAA"}`)
+	mu.Unlock()
+	if _, err := src.Manifest(context.Background(), false); err == nil {
+		t.Fatal("tampered manifest was accepted")
+	}
+
+	// 3. Missing detached .sig MUST be rejected.
+	mu.Lock()
+	body = manifestBytes
+	serveSig = false
+	mu.Unlock()
+	if _, err := src.Manifest(context.Background(), false); err == nil {
+		t.Fatal("manifest without .sig was accepted")
+	}
+
+	// 4. Plain HTTP loopback URLs MUST be rejected on both Manifest and Open.
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("plain HTTP loopback server should never be contacted: %s", r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer httpSrv.Close()
+
+	httpSrc := &verifiedMyGoUpdateSource{
+		client:      client,
+		manifestURL: httpSrv.URL + "/update-darwin-arm64.json",
+		appID:       appID,
+		target:      target,
+		publicKey:   pubB64,
+	}
+	if _, err := httpSrc.Manifest(context.Background(), false); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("HTTP loopback Manifest err = %v, want HTTPS refusal", err)
+	}
+	if _, err := httpSrc.Open(context.Background(), httpSrv.URL+"/asset.tar.gz"); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("HTTP loopback Open err = %v, want HTTPS refusal", err)
+	}
+}
+
+// Regression test for Astra Finding #12:
+// RequestRestartToUpdate flushes settings first and checks live PeerServerStatus even before
+// the 2-second UI status poll updates ActiveClientCount.
+func TestUpdateRestartChecksLivePeerAfterFlush(t *testing.T) {
+	hostRoot := t.TempDir()
+	hostCfg := config.Default()
+	hostCfg.Roots = []string{hostRoot}
+	hostCfgPath := filepath.Join(t.TempDir(), "host-config.toml")
+	if err := config.Save(hostCfgPath, hostCfg); err != nil {
+		t.Fatal(err)
+	}
+	hostBus := eventbus.New()
+	hostSvcs := app.NewServices(hostCfg, hostBus)
+	hostCtrl := newControllerWithServices(hostCfg, hostBus, hostSvcs, hostCfgPath, nil, nil, func(opts *remoteruntime.Options) {
+		opts.AuthStoreDir = filepath.Join(t.TempDir(), "host-auth")
+		// Freeze periodic UI polling so ActiveClientCount stays stale (0) when a peer connects.
+		opts.PeerStatusPollInterval = time.Hour
+	})
+	t.Cleanup(hostCtrl.Close)
+
+	fb := newFakeUpdateBackend()
+	fb.checkFn = func(context.Context) (*updater.AvailableUpdate, error) {
+		return &updater.AvailableUpdate{Version: "0.9.9"}, nil
+	}
+	hostCtrl.startUpdaterWithSchedule(fb, time.Hour, time.Hour)
+	hostCtrl.CheckForUpdates()
+	waitForVM(t, hostCtrl, "update available", func(vm views.ViewModel) bool {
+		return vm.Update.Snapshot.Status == updater.StatusAvailable
+	})
+	hostCtrl.StartUpdateDownload(false)
+	waitForVM(t, hostCtrl, "ready to restart", func(vm views.ViewModel) bool {
+		return vm.Update.Snapshot.Status == updater.StatusReadyToRestart
+	})
+
+	// Start embedded PeerHost on a loopback ephemeral port and open pairing.
+	st, err := hostCtrl.remoteMgr.SetPeerServerEnabled(true, 0, []string{"127.0.0.1:0"})
+	if err != nil || !st.Running || len(st.BindStatuses) == 0 || !st.BindStatuses[0].Active {
+		t.Fatalf("SetPeerServerEnabled = %+v, err=%v", st, err)
+	}
+	pairing, err := hostCtrl.remoteMgr.GeneratePairingInvite(st.BindStatuses[0].Address, peer.DefaultPairingTTL)
+	if err != nil || !pairing.Active {
+		t.Fatalf("GeneratePairingInvite = %+v, err=%v", pairing, err)
+	}
+
+	// Pair and connect a real peer client controller.
+	clientCfg := config.Default()
+	clientCfg.Roots = []string{t.TempDir()}
+	clientBus := eventbus.New()
+	clientSvcs := app.NewServices(clientCfg, clientBus)
+	clientCtrl := newControllerWithServices(clientCfg, clientBus, clientSvcs, filepath.Join(t.TempDir(), "client-config.toml"), nil, nil, func(opts *remoteruntime.Options) {
+		opts.AuthStoreDir = filepath.Join(t.TempDir(), "client-auth")
+	})
+	clientClosed := false
+	closeClient := func() {
+		if !clientClosed {
+			clientClosed = true
+			clientCtrl.Close()
+		}
+	}
+	t.Cleanup(closeClient)
+
+	clientCtrl.Actions().PairPeerHost(pairing.InviteURI, "Live Host")
+	deadline := time.Now().Add(10 * time.Second)
+	for len(hostCtrl.remoteMgr.PeerServerStatus().ActiveClients) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for peer client to connect to host")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Confirm the cached UI snapshot still reports 0 active clients (stale poll window).
+	if got := hostCtrl.Snapshot().RemoteServer.ActiveClientCount; got != 0 {
+		t.Fatalf("expected stale UI ActiveClientCount == 0 before poll, got %d", got)
+	}
+
+	// Queue a settings mutation to verify RequestRestartToUpdate flushes config before deciding.
+	hostCtrl.SetUpdatePolicy(config.UpdatePolicyManual)
+
+	// RequestRestartToUpdate MUST query live PeerServerStatus and block with confirmation.
+	hostCtrl.RequestRestartToUpdate()
+	if fb.relaunchCnt.Load() != 0 {
+		t.Fatal("RequestRestartToUpdate relaunched despite a live connected Peer client")
+	}
+	vm := hostCtrl.Snapshot()
+	if !vm.Update.RestartConfirmOpen || len(vm.Update.RestartBlockers) == 0 {
+		t.Fatalf("expected RestartConfirmOpen with live peer blocker, got open=%v blockers=%v", vm.Update.RestartConfirmOpen, vm.Update.RestartBlockers)
+	}
+	if !strings.Contains(strings.Join(vm.Update.RestartBlockers, "; "), "remote peer client") {
+		t.Fatalf("RestartBlockers = %v, want remote peer client blocker", vm.Update.RestartBlockers)
+	}
+	loadedCfg, err := config.Load(hostCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedCfg.Update.Policy != config.UpdatePolicyManual {
+		t.Fatalf("config was not flushed before restart decision: policy=%q", loadedCfg.Update.Policy)
+	}
+
+	// Once the peer disconnects, RequestRestartToUpdate sees live count == 0 and relaunches.
+	closeClient()
+	deadline = time.Now().Add(10 * time.Second)
+	for len(hostCtrl.remoteMgr.PeerServerStatus().ActiveClients) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for peer client disconnect")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	hostCtrl.RequestRestartToUpdate()
+	if fb.relaunchCnt.Load() != 1 {
+		t.Fatalf("RequestRestartToUpdate relaunch count after peer disconnect = %d, want 1", fb.relaunchCnt.Load())
+	}
+}
+
+// Regression test for Astra Finding #13:
+// Transitioning from Wi-Fi to a metered network cancels active automatic downloads (restoring
+// a metered-paused offer), honors late-success if swap already committed, and leaves
+// user-consented downloads uninterrupted.
+func TestUpdateMeteredTransitionMidDownload(t *testing.T) {
+	t.Run("auto_canceled_to_metered_paused", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Roots = []string{"/tmp/ws"}
+		cfg.Update.Policy = config.UpdatePolicyAuto
+		h := testController(t, cfg)
+
+		started := make(chan struct{}, 2)
+		fb := newFakeUpdateBackend()
+		fb.checkFn = func(context.Context) (*updater.AvailableUpdate, error) {
+			return &updater.AvailableUpdate{Version: "0.9.10", Size: 2048}, nil
+		}
+		var firstAttempt atomic.Bool
+		firstAttempt.Store(true)
+		fb.installFn = func(ctx context.Context, _ func(downloaded, total int64)) error {
+			started <- struct{}{}
+			if firstAttempt.Swap(false) {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}
+
+		h.startUpdaterWithSchedule(fb, 10*time.Millisecond, time.Hour)
+		<-started
+		h.await(t, "auto download started", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusDownloading
+		})
+
+		h.OnUpdateNetworkChanged(true, true)
+		vm := h.await(t, "auto download paused on metered transition", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusAvailable && vm.Update.Snapshot.MeteredPaused
+		})
+		if vm.Update.DownloadCanceling {
+			t.Fatal("DownloadCanceling should clear once install exits")
+		}
+
+		// User can still explicitly resume with the preserved install handle.
+		h.act.StartUpdateDownload(true)
+		<-started
+		h.await(t, "manual override completes", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusReadyToRestart
+		})
+	})
+
+	t.Run("auto_late_success_honored", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Roots = []string{"/tmp/ws"}
+		cfg.Update.Policy = config.UpdatePolicyAuto
+		h := testController(t, cfg)
+
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		fb := newFakeUpdateBackend()
+		fb.checkFn = func(context.Context) (*updater.AvailableUpdate, error) {
+			return &updater.AvailableUpdate{Version: "0.9.11", Size: 2048}, nil
+		}
+		fb.installFn = func(ctx context.Context, _ func(downloaded, total int64)) error {
+			started <- struct{}{}
+			<-ctx.Done()
+			<-release
+			return nil
+		}
+
+		h.startUpdaterWithSchedule(fb, 10*time.Millisecond, time.Hour)
+		<-started
+		h.OnUpdateNetworkChanged(true, true)
+		close(release)
+
+		vm := h.await(t, "late success after metered cancel becomes ready_to_restart", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusReadyToRestart
+		})
+		if vm.Update.Snapshot.MeteredPaused {
+			t.Fatal("MeteredPaused should be false when update succeeded")
+		}
+	})
+
+	t.Run("manual_consented_unaffected", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Roots = []string{"/tmp/ws"}
+		cfg.Update.Policy = config.UpdatePolicyNotify
+		h := testController(t, cfg)
+
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var canceled atomic.Bool
+		fb := newFakeUpdateBackend()
+		fb.checkFn = func(context.Context) (*updater.AvailableUpdate, error) {
+			return &updater.AvailableUpdate{Version: "0.9.12", Size: 2048}, nil
+		}
+		fb.installFn = func(ctx context.Context, _ func(downloaded, total int64)) error {
+			started <- struct{}{}
+			select {
+			case <-ctx.Done():
+				canceled.Store(true)
+				return ctx.Err()
+			case <-release:
+				return nil
+			}
+		}
+
+		h.startUpdaterWithSchedule(fb, time.Hour, time.Hour)
+		h.act.CheckForUpdates()
+		h.await(t, "available", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusAvailable
+		})
+		h.act.StartUpdateDownload(false)
+		<-started
+
+		// Switching to metered MUST NOT cancel a user-consented download.
+		h.OnUpdateNetworkChanged(true, true)
+		time.Sleep(25 * time.Millisecond)
+		close(release)
+
+		h.await(t, "user-consented download completes despite metered switch", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusReadyToRestart
+		})
+		if canceled.Load() {
+			t.Fatal("user-consented download was canceled on metered network transition")
+		}
+	})
+}
+
+// Regression test for Astra Finding #19:
+// Directory writability probe catches unwritable directories, and permission errors during
+// Install downgrade cleanly to StatusReadOnly without looping in Auto mode.
+func TestUpdatePermissionErrorDowngradesToReadOnly(t *testing.T) {
+	if !isDirWritable(t.TempDir()) {
+		t.Fatal("isDirWritable returned false for fresh temp dir")
+	}
+	if isDirWritable(filepath.Join(t.TempDir(), "does-not-exist")) {
+		t.Fatal("isDirWritable returned true for non-existent dir")
+	}
+
+	cfg := config.Default()
+	cfg.Roots = []string{"/tmp/ws"}
+	cfg.Update.Policy = config.UpdatePolicyAuto
+	h := testController(t, cfg)
+
+	fb := newFakeUpdateBackend()
+	fb.checkFn = func(context.Context) (*updater.AvailableUpdate, error) {
+		return &updater.AvailableUpdate{
+			Version:        "0.9.13",
+			ReleasePageURL: "https://github.com/SunneeYang/grove/releases/tag/v0.9.13",
+		}, nil
+	}
+	fb.installFn = func(context.Context, func(downloaded, total int64)) error {
+		return errors.Join(errors.New("mygo: installing the update"), os.ErrPermission)
+	}
+
+	h.startUpdaterWithSchedule(fb, 10*time.Millisecond, time.Hour)
+	vm := h.await(t, "permission failure downgrades to read_only", func(vm views.ViewModel) bool {
+		return vm.Update.Snapshot.Status == updater.StatusReadOnly
+	})
+	if !strings.Contains(vm.Update.Snapshot.ReadOnlyReason, "GitHub Releases") {
+		t.Fatalf("ReadOnlyReason = %q, want GitHub Releases guidance", vm.Update.Snapshot.ReadOnlyReason)
+	}
+	if vm.Update.Snapshot.LastError != "" {
+		t.Fatalf("LastError = %q, want empty after read-only downgrade", vm.Update.Snapshot.LastError)
+	}
+	if fb.installCnt.Load() != 1 {
+		t.Fatalf("installCnt = %d, want 1", fb.installCnt.Load())
+	}
+
+	// Subsequent background checks MUST stay in StatusReadOnly and NOT re-trigger Auto download.
+	h.checkUpdates(context.Background(), false)
+	time.Sleep(30 * time.Millisecond)
+	if fb.installCnt.Load() != 1 {
+		t.Fatalf("background check retried Auto install after permission downgrade: installCnt=%d", fb.installCnt.Load())
+	}
+	if got := h.Snapshot().Update.Snapshot.Status; got != updater.StatusReadOnly {
+		t.Fatalf("status after subsequent check = %s, want read_only", got)
+	}
 }

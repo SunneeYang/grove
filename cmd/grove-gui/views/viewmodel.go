@@ -247,6 +247,7 @@ type UpdateState struct {
 	Snapshot           updater.Snapshot
 	ModalOpen          bool
 	ManualChecking     bool
+	DownloadCanceling  bool
 	RestartConfirmOpen bool
 	RestartBlockers    []string
 	WaitForIdleRestart bool
