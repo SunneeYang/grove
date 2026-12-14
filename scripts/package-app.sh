@@ -57,11 +57,7 @@ PLIST
 touch "$APP_OUT"
 # Sign embedded Mach-O binaries first when bundled Git is present, then sign the app bundle.
 if [ "$BUNDLE_GIT" = "1" ]; then
-    find "$contents/Resources/git" -type f \( -perm -111 -o -name '*.dylib' -o -name '*.so' \) -print0 | \
-        while IFS= read -r -d '' bin; do
-            if file -b "$bin" | grep -q "Mach-O"; then
-                codesign --force --sign - "$bin" >/dev/null 2>&1 || true
-            fi
-        done
+    find "$contents/Resources/git" -type f \( -perm -111 -o -name '*.dylib' -o -name '*.so' \) \
+        -exec sh -c 'for bin do if file -b "$bin" | grep -q "Mach-O"; then codesign --force --sign - "$bin" >/dev/null 2>&1 || true; fi; done' _ {} +
 fi
 codesign --force --sign - "$APP_OUT"
