@@ -12,9 +12,9 @@ import (
 
 func renderHostsSheetContent(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks) {
 	if len(state.Hosts) == 0 {
-		emptyState(p, icQRScan, "尚未配对任何电脑", "在电脑的 Grove 设置中打开「主机与共享」，生成配对邀请后扫码或粘贴链接。")
+		emptyState(p, icQRScan, "No paired computers", "On your computer, open Settings → Hosts & Roots in Grove and generate a pairing invite. Scan the QR code or paste the link here.")
 	} else {
-		ui.Text(fmt.Sprintf("已配对主机 (%d)", len(state.Hosts))).Style(
+		ui.Text(fmt.Sprintf("Paired Hosts (%d)", len(state.Hosts))).Style(
 			s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary),
 		)
 		for i := range state.Hosts {
@@ -24,15 +24,15 @@ func renderHostsSheetContent(p theme.Palette, st *UIState, state mobile.State, a
 			if addr == "" {
 				addr = h.Config.Address
 			}
-			sub := fmt.Sprintf("%s · %d 仓", HostStatusLabel(h), len(h.Repos))
+			sub := fmt.Sprintf("%s · Repos: %d", HostStatusLabel(h), len(h.Repos))
 			if h.Meta.RelayParentID != "" {
 				parent := h.Meta.RelayParentName
 				if parent == "" {
 					parent = h.Meta.RelayParentID
 				}
-				sub = fmt.Sprintf("通过 %s 中继 · %s · %d 仓", parent, HostStatusLabel(h), len(h.Repos))
+				sub = fmt.Sprintf("Via %s · %s · Repos: %d", parent, HostStatusLabel(h), len(h.Repos))
 			} else if addr != "" {
-				sub = fmt.Sprintf("%s · %s · %d 仓", addr, HostStatusLabel(h), len(h.Repos))
+				sub = fmt.Sprintf("%s · %s · Repos: %d", addr, HostStatusLabel(h), len(h.Repos))
 			}
 			sheetItemRow(p, hostIcon(h.Meta.OS, h.Meta.Kind), HostDisplayName(h), sub, false, false, false, func() {
 				hostColorDot(p, hostID, 8)
@@ -47,29 +47,29 @@ func renderHostsSheetContent(p theme.Palette, st *UIState, state mobile.State, a
 	}
 
 	ui.Box().Style(s.Height(4))
-	primaryBtn(p, "扫码配对新电脑", false, func() {
+	primaryBtn(p, "Pair a Computer", false, func() {
 		hooks.light()
 		st.PairURIInput.Set("")
 		st.PushSheet(SheetPair, state.Target)
 	}).Style(s.Width(s.Fill))
 
-	ui.Text("手机与电脑需在同一局域网或私有网络（如 Tailscale / WireGuard）中。扫码后核对两端 SHA-256 指纹建立 Ed25519 mTLS 连接。").Style(
+	ui.Text("Connect both devices to the same local or private network, such as Tailscale or WireGuard. Verify the SHA-256 fingerprints on both devices to establish an Ed25519 mTLS connection.").Style(
 		s.FontSize(12), s.TextColor(p.TextMuted),
 	)
 }
 
 func renderSettingsSheetContent(p theme.Palette, st *UIState, hooks PlatformHooks) {
 	dark := st.Dark.Get()
-	themeLabel := "切换为深色外观"
+	themeLabel := "Switch to Dark Mode"
 	themeIC := icMoon
 	if dark {
-		themeLabel = "切换为浅色外观"
+		themeLabel = "Switch to Light Mode"
 		themeIC = icSun
 	}
-	sheetItemRow(p, themeIC, themeLabel, "同步切换导航栏和代码配色主题", false, false, false, func() {
-		mode := "浅色"
+	sheetItemRow(p, themeIC, themeLabel, "Apply to navigation and code", false, false, false, func() {
+		mode := "Light"
 		if dark {
-			mode = "深色"
+			mode = "Dark"
 		}
 		pillBadge(p, mode, p.TextSecondary, p.BgControl)
 	}, func() {
@@ -81,10 +81,10 @@ func renderSettingsSheetContent(p theme.Palette, st *UIState, hooks PlatformHook
 	})
 
 	bioOn := st.BiometricForDanger.Get()
-	sheetItemRow(p, icShieldCheck, "高危操作生物识别确认", "丢弃改动、丢弃代码段与移除工作树前验证生物识别", false, false, false, func() {
-		label, fg, bg := "关", p.TextMuted, p.BgControl
+	sheetItemRow(p, icShieldCheck, "Biometric confirmation", "For discards and worktree removal", false, false, false, func() {
+		label, fg, bg := "Off", p.TextMuted, p.BgControl
 		if bioOn {
-			label, fg, bg = "开", p.Accent, p.AccentSubtle
+			label, fg, bg = "On", p.Accent, p.AccentSubtle
 		}
 		pillBadge(p, label, fg, bg)
 	}, func() {

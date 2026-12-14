@@ -53,11 +53,11 @@ func main() {
 	openController := func() {
 		dataDir, err := mygo.App.Path(mygo.PathUserData)
 		if err != nil {
-			initErrSig.Set(fmt.Sprintf("无法获取应用私有数据目录：%v", err))
+			initErrSig.Set(fmt.Sprintf("Could not access the app data folder: %v", err))
 			return
 		}
 		if err := os.MkdirAll(dataDir, 0o700); err != nil {
-			initErrSig.Set(fmt.Sprintf("无法创建应用私有数据目录：%v", err))
+			initErrSig.Set(fmt.Sprintf("Could not create the app data folder: %v", err))
 			return
 		}
 		if saved := loadLastRepoKey(dataDir); saved.Path != "" {
@@ -79,7 +79,7 @@ func main() {
 		c, err := mobile.Open(dataDir, notify)
 		if err != nil {
 			close(done)
-			initErrSig.Set(fmt.Sprintf("初始化安全密钥存储或远端会话失败：%v", err))
+			initErrSig.Set(fmt.Sprintf("Could not initialize secure storage or remote sessions: %v", err))
 			return
 		}
 
@@ -189,16 +189,16 @@ func renderInitErrorScreen(st *views.UIState, errText string, retry func()) {
 		style.Align(style.Center), style.Justify(style.Center),
 		style.Background(p.BgPane),
 	).Children(func() {
-		ui.Text("无法启动 Grove Mobile").Style(
+		ui.Text("Grove Mobile couldn't start").Style(
 			style.FontSize(18), style.FontWeight(style.Bold), style.TextColor(p.TextPrimary),
 		)
 		ui.Text(errText).Style(
 			style.FontSize(13), style.TextColor(p.Danger), style.TextAlign(style.Center),
 		)
-		ui.Text("为保护设备 mTLS 私钥安全，系统密钥存储不可用时不会回退到明文存储。").Style(
+		ui.Text("Grove needs secure storage to protect your device's mTLS private key. It will never store the key in plain text.").Style(
 			style.FontSize(12.5), style.TextColor(p.TextMuted), style.TextAlign(style.Center),
 		)
-		ui.ButtonBase().Label("重试初始化").OnClick(retry).Style(
+		ui.ButtonBase().Label("Retry initialization").OnClick(retry).Style(
 			style.MinHeight(44), style.Padding(0, 20), style.Radius(9),
 			style.Align(style.Center), style.Justify(style.Center),
 			style.Background(p.AccentFill),
@@ -207,7 +207,7 @@ func renderInitErrorScreen(st *views.UIState, errText string, retry func()) {
 			if !p.Dark {
 				fg = p.TextInverse
 			}
-			ui.Text("重试").Style(style.FontSize(14), style.FontWeight(style.Semibold), style.TextColor(fg))
+			ui.Text("Retry").Style(style.FontSize(14), style.FontWeight(style.Semibold), style.TextColor(fg))
 		})
 	})
 }

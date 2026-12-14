@@ -126,7 +126,7 @@ func renderWorkspaceDrawer(p theme.Palette, read func() mobile.State, act mobile
 				s.Background(p.Backdrop), s.Align(s.Start), s.Justify(s.Start),
 			).
 			Children(func() {
-				ui.Column().Role(ui.RoleDialog).Label("工作区抽屉").OnClick(func() {}).
+				ui.Column().Role(ui.RoleDialog).Label("Workspace drawer").OnClick(func() {}).
 					Style(
 						s.Width(s.Fill), s.MaxWidth(332), s.Height(s.Fill),
 						s.PaddingTop(func() float32 { return safeArea.Get().Top }),
@@ -149,18 +149,18 @@ func renderWorkspaceDrawer(p theme.Palette, read func() mobile.State, act mobile
 								s.Align(s.Center), s.NoShrink(true),
 								s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 							).Children(func() {
-								ui.Text("工作区").Style(s.FontSize(17), s.FontWeight(s.Bold), s.TextColor(p.TextPrimary))
+								ui.Text("Workspace").Style(s.FontSize(17), s.FontWeight(s.Bold), s.TextColor(p.TextPrimary))
 								if len(state.Hosts) > 0 {
-									pillBadge(p, fmt.Sprintf("%d/%d 在线", onlineHosts, len(state.Hosts)), p.TextSecondary, p.BgControl)
+									pillBadge(p, fmt.Sprintf("%d/%d online", onlineHosts, len(state.Hosts)), p.TextSecondary, p.BgControl)
 								}
 								ui.Box().Style(s.Grow(1))
-								iconBtn(p, icRefresh, 17, p.TextSecondary, "刷新仓库", state.Loading, func() {
+								iconBtn(p, icRefresh, 17, p.TextSecondary, "Refresh repositories", state.Loading, func() {
 									hooks.light()
 									if act.Refresh != nil {
 										act.Refresh(st.HostScope.Peek())
 									}
 								})
-								iconBtn(p, icClose, 18, p.TextSecondary, "关闭工作区抽屉", false, closeDrawer)
+								iconBtn(p, icClose, 18, p.TextSecondary, "Close workspace", false, closeDrawer)
 							})
 
 							// 2. Host scope filter pills
@@ -171,7 +171,7 @@ func renderWorkspaceDrawer(p theme.Palette, read func() mobile.State, act mobile
 									s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 								).Children(func() {
 									ui.Row().Style(s.Height(42), s.Padding(0, 10), s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-										hostScopePill(p, "", "全部主机", app.HostOnline, false, curScope == "", func() {
+										hostScopePill(p, "", "All Hosts", app.HostOnline, false, curScope == "", func() {
 											hooks.selection()
 											st.HostScope.Set("")
 										})
@@ -197,10 +197,10 @@ func renderWorkspaceDrawer(p theme.Palette, read func() mobile.State, act mobile
 								s.Gap(6), s.Align(s.Center), s.Radius(8), s.Background(p.BgInput),
 							).Children(func() {
 								icSearch.at(15, p.TextMuted)
-								ui.TextInput(st.RepoSearch).Placeholder("搜索仓库、分支或主机…").Label("搜索仓库关键词").
+								ui.TextInput(st.RepoSearch).Placeholder("Search repos, branches or hosts…").Label("Search repositories").
 									Style(s.Grow(1), s.MinWidth(0), s.FontSize(13.5), s.TextColor(p.TextPrimary), s.Background(s.Transparent))
 								ui.Show(func() bool { return st.RepoSearch.Get() != "" }, func() {
-									iconBtn(p, icClose, 14, p.TextSecondary, "清空仓库搜索", false, func() {
+									iconBtn(p, icClose, 14, p.TextSecondary, "Clear repository search", false, func() {
 										st.RepoSearch.Set("")
 									})
 								})
@@ -221,7 +221,7 @@ func renderWorkspaceDrawer(p theme.Palette, read func() mobile.State, act mobile
 							s.Align(s.Center), s.NoShrink(true), s.Background(p.BgSidebar),
 							s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline),
 						).Children(func() {
-							ui.ButtonBase().Label("主机管理与配对").OnClick(func() {
+							ui.ButtonBase().Label("Manage Hosts").OnClick(func() {
 								hooks.selection()
 								st.DrawerOpen.Set(false)
 								st.OpenSheet(SheetHosts, ui.Untrack(read).Target)
@@ -231,9 +231,9 @@ func renderWorkspaceDrawer(p theme.Palette, read func() mobile.State, act mobile
 								s.Background(p.BgControl), s.Hover(s.Background(p.BgHover)),
 							).Children(func() {
 								icTabHosts.at(16, p.TextPrimary)
-								ui.Text("主机管理与配对").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true))
+								ui.Text("Manage Hosts").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true))
 							})
-							ui.ButtonBase().Label("设置").OnClick(func() {
+							ui.ButtonBase().Label("Settings").OnClick(func() {
 								hooks.selection()
 								st.DrawerOpen.Set(false)
 								st.OpenSheet(SheetSettings, ui.Untrack(read).Target)
@@ -243,7 +243,7 @@ func renderWorkspaceDrawer(p theme.Palette, read func() mobile.State, act mobile
 								s.Background(p.BgControl), s.Hover(s.Background(p.BgHover)),
 							).Children(func() {
 								icSettings.at(16, p.TextSecondary)
-								ui.Text("设置").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true))
+								ui.Text("Settings").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true))
 							})
 						})
 					})
@@ -256,7 +256,7 @@ func hostScopePill(p theme.Palette, hostID, label string, status app.HostStatus,
 	if active {
 		bg, fg = p.AccentSubtle, p.Accent
 	}
-	ui.ButtonBase().Label("筛选主机 " + label).AccessSelected(active).OnClick(onClick).Style(
+	ui.ButtonBase().Label("Filter by host " + label).AccessSelected(active).OnClick(onClick).Style(
 		s.Height(30), s.Padding(0, 9), s.Gap(5), s.Radius(15),
 		s.Align(s.Center), s.Justify(s.Center), s.Background(bg), s.NoShrink(true),
 	).Children(func() {
@@ -287,14 +287,14 @@ func renderDrawerRepoTree(p theme.Palette, st *UIState, state mobile.State, act 
 		}
 	}
 
-	// Filter chips: 全部 / 有改动 / 工作树
+	// Filter chips: All / Changed / Worktrees
 	chipLabels := []struct {
 		name  string
 		count int
 	}{
-		{"全部", len(all)},
-		{"有改动", dirtyN},
-		{"工作树", wtN},
+		{"All", len(all)},
+		{"Changed", dirtyN},
+		{"Worktrees", wtN},
 	}
 	ui.Row().Style(
 		s.Width(s.Fill), s.MinHeight(42), s.Padding(0, 12), s.Gap(12),
@@ -336,9 +336,9 @@ func renderDrawerRepoTree(p theme.Palette, st *UIState, state mobile.State, act 
 	}
 
 	if len(state.Hosts) == 0 {
-		emptyState(p, icQRScan, "尚未配对任何电脑", "点击下方按钮扫描桌面端 Grove 的配对二维码或粘贴邀请串。")
+		emptyState(p, icQRScan, "No paired computers", "Scan the QR code in Grove on your computer or paste a pairing invite.")
 		ui.Row().Style(s.Width(s.Fill), s.Padding(0, 16, 16, 16), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-			primaryBtn(p, "配对新电脑", false, func() {
+			primaryBtn(p, "Pair a Computer", false, func() {
 				st.DrawerOpen.Set(false)
 				st.OpenSheet(SheetPair, state.Target)
 			})
@@ -389,7 +389,7 @@ func renderDrawerRepoTree(p theme.Palette, st *UIState, state mobile.State, act 
 					s.Background(p.BgSidebar), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 				).Children(func() {
 					icPin.at(12, p.Accent)
-					ui.Text("置顶 PINNED").Style(
+					ui.Text("PINNED").Style(
 						s.FontSize(11), s.FontWeight(s.Semibold), s.LetterSpacing(0.5), s.TextColor(p.Accent),
 					)
 				})
@@ -417,7 +417,7 @@ func renderDrawerRepoTree(p theme.Palette, st *UIState, state mobile.State, act 
 				}
 				hostID := h.Meta.ID
 				isClosed := collapsed[hostID]
-				ui.ButtonBase().Label("分组 "+HostDisplayName(h)).OnClick(func() {
+				ui.ButtonBase().Label("Group "+HostDisplayName(h)).OnClick(func() {
 					next := make(map[string]bool, len(collapsed)+1)
 					for k, v := range collapsed {
 						next[k] = v
@@ -461,7 +461,7 @@ func renderDrawerRepoTree(p theme.Palette, st *UIState, state mobile.State, act 
 					if showGroups {
 						label := gName
 						if label == "other" {
-							label = "其他"
+							label = "Other"
 						}
 						ui.Row().Style(
 							s.Width(s.Fill), s.Height(26), s.Padding(0, 12), s.Align(s.Center),
@@ -485,7 +485,7 @@ func renderDrawerRepoTree(p theme.Palette, st *UIState, state mobile.State, act 
 
 func renderReposEmptyState(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, scope string, totalInScope int) {
 	if totalInScope > 0 {
-		emptyState(p, icSearch, "没有匹配的仓库", "尝试调整筛选条件或搜索关键词。")
+		emptyState(p, icSearch, "No matching repositories", "Try a different filter or search term.")
 		return
 	}
 
@@ -506,9 +506,9 @@ func renderReposEmptyState(p theme.Palette, st *UIState, state mobile.State, act
 	}
 
 	if scopedHosts == 0 {
-		emptyState(p, icTabHosts, "所选主机不可用", "请切换为「全部主机」或在主机管理中检查已配对电脑。")
+		emptyState(p, icTabHosts, "Host unavailable", "Switch to All Hosts or check your paired computers in Manage Hosts.")
 		ui.Row().Style(s.Width(s.Fill), s.Padding(0, 16, 16, 16), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-			secondaryBtn(p, "查看全部主机", false, func() {
+			secondaryBtn(p, "Show All Hosts", false, func() {
 				st.HostScope.Set("")
 			})
 		})
@@ -516,19 +516,19 @@ func renderReposEmptyState(p theme.Palette, st *UIState, state mobile.State, act
 	}
 
 	if scopedOnline == 0 {
-		title := "已配对主机暂未连接"
+		title := "Paired hosts are offline"
 		if scope != "" {
 			if h := HostByID(state.Hosts, scope); h != nil {
-				title = HostDisplayName(h) + " 暂未连接"
+				title = HostDisplayName(h) + " is offline"
 			}
 		}
-		emptyState(p, icTabHosts, title, "当前没有在线主机，暂时无法获取仓库列表。可下拉刷新或重连。")
+		emptyState(p, icTabHosts, title, "Reconnect or pull to refresh the repository list.")
 		ui.Row().Style(s.Width(s.Fill), s.Padding(0, 16, 16, 16), s.Gap(8), s.Justify(s.Center), s.Wrap(true), s.NoShrink(true)).Children(func() {
-			primaryBtn(p, "管理主机", false, func() {
+			primaryBtn(p, "Manage Hosts", false, func() {
 				st.DrawerOpen.Set(false)
 				st.OpenSheet(SheetHosts, state.Target)
 			})
-			secondaryBtn(p, "重新连接", act.Reconnect == nil || len(offlineIDs) == 0, func() {
+			secondaryBtn(p, "Reconnect", act.Reconnect == nil || len(offlineIDs) == 0, func() {
 				hooks.light()
 				for _, id := range offlineIDs {
 					act.Reconnect(id)
@@ -538,7 +538,7 @@ func renderReposEmptyState(p theme.Palette, st *UIState, state mobile.State, act
 		return
 	}
 
-	emptyState(p, icRepoFolder, "未发现共享仓库", "已连接的主机暂未扫描到 Git 仓库。请在电脑端 Grove「主机与共享」确认共享目录，或下拉刷新。")
+	emptyState(p, icRepoFolder, "No shared repositories found", "Check the shared folders under Settings → Hosts & Roots on your computer, then pull to refresh.")
 }
 
 func renderDrawerRepoRow(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, e repoEntry, showGraft, inPinnedSection bool) {
@@ -579,7 +579,7 @@ func renderDrawerRepoRow(p theme.Palette, st *UIState, state mobile.State, act m
 
 	rowLabel := e.repo.Name + " " + branch
 	if inPinnedSection {
-		rowLabel = "置顶 " + rowLabel
+		rowLabel = "Pinned " + rowLabel
 	}
 
 	ui.Row().Style(
@@ -678,9 +678,9 @@ func renderDrawerRepoRow(p theme.Palette, st *UIState, state mobile.State, act m
 		// Tappable dirty count badge -> jumps straight to TabChanges!
 		if e.isWorktree {
 			if e.worktree.IsDirty {
-				dirtyLbl := "查看改动 " + e.repo.Name + " " + branch
+				dirtyLbl := "View changes for " + e.repo.Name + " " + branch
 				if inPinnedSection {
-					dirtyLbl = "置顶 " + dirtyLbl
+					dirtyLbl = "Pinned " + dirtyLbl
 				}
 				ui.ButtonBase().Label(dirtyLbl).OnClick(func() { openRepo(TabChanges) }).
 					Style(s.MinHeight(36), s.Padding(0, 6), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).
@@ -689,9 +689,9 @@ func renderDrawerRepoRow(p theme.Palette, st *UIState, state mobile.State, act m
 					})
 			}
 		} else if dirty := DirtyCount(e.repo); dirty > 0 {
-			dirtyLbl := "查看改动 " + e.repo.Name + " " + branch
+			dirtyLbl := "View changes for " + e.repo.Name + " " + branch
 			if inPinnedSection {
-				dirtyLbl = "置顶 " + dirtyLbl
+				dirtyLbl = "Pinned " + dirtyLbl
 			}
 			ui.ButtonBase().Label(dirtyLbl).OnClick(func() { openRepo(TabChanges) }).
 				Style(s.MinHeight(36), s.Padding(0, 6), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).
@@ -701,9 +701,9 @@ func renderDrawerRepoRow(p theme.Palette, st *UIState, state mobile.State, act m
 		}
 
 		// Visible … action button alongside OnLongPress
-		actLbl := "仓库操作 " + e.repo.Name + " " + branch
+		actLbl := "Repository actions for " + e.repo.Name + " " + branch
 		if inPinnedSection {
-			actLbl = "置顶 " + actLbl
+			actLbl = "Pinned " + actLbl
 		}
 		iconBtn(p, icMore, 16, p.TextMuted, actLbl, false, openActions)
 	})

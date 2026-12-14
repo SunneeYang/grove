@@ -330,7 +330,7 @@ func TestPeerWorkflow(t *testing.T) {
 	t1 := s.Target
 	a.Commit(t1, "push rejected", false, true)
 	s = idle(t, c, true)
-	if s.Committed == nil || *s.Committed != t1 || s.Repo.Ahead != 1 || !strings.Contains(s.Error, "推送失败") {
+	if s.Committed == nil || *s.Committed != t1 || s.Repo.Ahead != 1 || !strings.Contains(s.Error, "push failed") {
 		t.Fatal("partial commit outcome lost")
 	}
 	git("switch", "-c", "conflict")
@@ -741,7 +741,7 @@ func TestRelayedHostPinPersistenceAndRemoveGuard(t *testing.T) {
 	// Removing a relayed host directly must fail with a friendly error and keep the parent intact.
 	c2.Actions().RemoveHost(relayKey.HostID)
 	s2 := idle(t, c2, true)
-	if !strings.Contains(s2.Error, "中继主机") {
+	if !strings.Contains(s2.Error, "Relayed hosts") {
 		t.Fatalf("expected relayed remove error, got %q", s2.Error)
 	}
 	c2.mu.Lock()

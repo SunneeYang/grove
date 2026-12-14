@@ -669,7 +669,7 @@ func (st *UIState) beginSelect(key app.RepoKey, state mobile.State, act mobile.A
 		return true
 	}
 	if state.Busy != "" {
-		st.ShowToast("正在执行其他操作，请稍后再切换仓库")
+		st.ShowToast("Wait for the current operation to finish before switching repositories.")
 		return false
 	}
 	if act.Select != nil {
@@ -1087,7 +1087,7 @@ func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 		switch {
 		case !HostIsOnline(targetHost):
 			st.pendingRepo = pendingRepoAction{}
-			st.LocalToast.Set("目标主机离线，已取消待执行操作")
+			st.LocalToast.Set("Host offline. Pending action canceled.")
 		case !s.Loading && s.Error != "" && s.Target.Key != req.key:
 			st.pendingRepo = pendingRepoAction{}
 		case s.Target.Key == req.key && !s.Loading:
@@ -1097,14 +1097,14 @@ func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 				if s.CanWrite && s.Busy == "" && act.Fetch != nil {
 					act.Fetch(s.Target)
 				} else {
-					st.LocalToast.Set("当前状态无法获取远端状态")
+					st.LocalToast.Set("Fetch is unavailable right now.")
 				}
 			case pendingRepoPullFF:
 				if s.CanWrite && s.Busy == "" && s.Repo.Behind > 0 && len(s.Changes) == 0 && s.Repo.Ahead == 0 {
 					st.SheetPullStrategy = model.PullFFOnly
 					st.OpenSheet(SheetPullConfirm, s.Target)
 				} else {
-					st.LocalToast.Set("当前仓库不满足仅快进拉取条件")
+					st.LocalToast.Set("This repository can't fast-forward.")
 				}
 			case pendingRepoRefs:
 				st.Tab.Set(TabRefs)
@@ -1231,7 +1231,7 @@ func HostByID(hosts []runtime.HostSnapshot, id string) *runtime.HostSnapshot {
 
 func HostDisplayName(h *runtime.HostSnapshot) string {
 	if h == nil {
-		return "全部主机"
+		return "All Hosts"
 	}
 	if h.Meta.Name != "" {
 		return h.Meta.Name
@@ -1251,20 +1251,20 @@ func HostStatusLabel(h *runtime.HostSnapshot) string {
 	}
 	switch h.Status {
 	case app.HostOnline:
-		return "在线"
+		return "Online"
 	case app.HostConnecting:
-		return "连接中…"
+		return "Connecting…"
 	case app.HostBootstrapping:
-		return "初始化…"
+		return "Starting…"
 	case app.HostReconnecting:
 		if h.RetryInSec > 0 {
-			return fmt.Sprintf("重连中 %ds", h.RetryInSec)
+			return fmt.Sprintf("Retry in %ds", h.RetryInSec)
 		}
-		return "重连中…"
+		return "Reconnecting…"
 	case app.HostError:
-		return "错误"
+		return "Error"
 	default:
-		return "离线"
+		return "Offline"
 	}
 }
 
@@ -1287,13 +1287,13 @@ func IsUntrackedChange(c mobile.Change) bool {
 func amendDisabledReason(s mobile.State) string {
 	switch {
 	case s.Operation.InProgress || s.Operation.HasConflicts:
-		return "存在进行中的合并/变基操作，暂不可 Amend。"
+		return "Finish the merge or rebase before amending."
 	case s.Repo.Behind > 0:
-		return "当前分支落后远端，已禁用 Amend。"
+		return "Pull remote changes before amending."
 	case s.Repo.Detached || s.Target.Branch == "":
-		return "分离头指针状态，不可 Amend。"
+		return "Can't amend with a detached HEAD."
 	default:
-		return "当前分支无可改写的未推送提交。"
+		return "No unpushed commits to amend."
 	}
 }
 
@@ -1304,13 +1304,13 @@ func commitSubmitLabel(hostName, branch string, amend, pushOn, isNewBranch bool,
 	}
 	switch {
 	case pushOn && isNewBranch:
-		return fmt.Sprintf("提交并发布 %s · origin/%s（推送整条分支历史）", hostName, br)
+		return fmt.Sprintf("Commit & Publish on %s · origin/%s (full history)", hostName, br)
 	case pushOn:
-		return fmt.Sprintf("提交并推送 %s · origin/%s (↑%d)", hostName, br, ahead+1)
+		return fmt.Sprintf("Commit & Push on %s · origin/%s (↑%d)", hostName, br, ahead+1)
 	case amend:
-		return fmt.Sprintf("修改提交 %s · %s", br, hostName)
+		return fmt.Sprintf("Amend %s · %s", br, hostName)
 	default:
-		return fmt.Sprintf("仅提交 %s · %s", br, hostName)
+		return fmt.Sprintf("Commit %s · %s", br, hostName)
 	}
 }
 
@@ -1405,19 +1405,19 @@ func CountUnstagedHunks(changes []mobile.Change) (total int, known bool) {
 
 func CanDiscardChange(s mobile.State, c mobile.Change) (ok bool, reason string) {
 	if !s.CanWrite {
-		return false, "当前主机离线或只读，已禁用写操作。"
+		return false, "This host is offline or read-only."
 	}
 	if s.Busy != "" {
-		return false, "正在执行其他操作，请稍候。"
+		return false, "Wait for the current operation to finish."
 	}
 	if c.Unstaged == nil {
-		return false, "全部改动已暂存，没有可丢弃的未暂存内容。"
+		return false, "All changes are staged. Nothing to discard."
 	}
 	switch c.Unstaged.Status {
 	case "M", "D", "?", "??":
 		return true, ""
 	default:
-		return false, "当前文件状态不支持直接丢弃。"
+		return false, "Can't discard this file in its current state."
 	}
 }
 
@@ -1426,7 +1426,7 @@ func FileBaseAndDir(p string) (base, dir string) {
 	base = path.Base(clean)
 	d := path.Dir(clean)
 	if d == "." || d == "/" {
-		dir = "仓库根目录"
+		dir = "Repository root"
 	} else {
 		dir = d
 	}
@@ -1464,15 +1464,15 @@ func RelativeTimeZH(t time.Time) string {
 	}
 	switch {
 	case d < time.Minute:
-		return "刚刚"
+		return "just now"
 	case d < time.Hour:
-		return fmt.Sprintf("%d 分钟前", int(d.Minutes()))
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
 	case d < 24*time.Hour:
-		return fmt.Sprintf("%d 小时前", int(d.Hours()))
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
 	case d < 48*time.Hour:
-		return "昨天"
+		return "yesterday"
 	case d < 7*24*time.Hour:
-		return fmt.Sprintf("%d 天前", int(d.Hours()/24))
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 	default:
 		return t.Format("01-02")
 	}

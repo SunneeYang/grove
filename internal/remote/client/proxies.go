@@ -461,7 +461,7 @@ func (p *WorktreeProxy) SafeRemove(ctx context.Context, repoPath, worktreePath s
 		Opts:         opts,
 	}, nil)
 	if method == server.MethodWorktreeRemoveChecked && errors.Is(err, rpc.ErrMethodNotFound) {
-		return errors.New("无法核对工作树，请升级桌面端后再移除")
+		return errors.New("Can't verify the worktree. Update Grove on your computer before removing it.")
 	}
 	return err
 }

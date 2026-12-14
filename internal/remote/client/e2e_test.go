@@ -499,7 +499,7 @@ func TestCheckedRemovalNeverFallsBackToLegacyPath(t *testing.T) {
 	}
 	defer sess.Close()
 	err = svc.Worktree.SafeRemove(t.Context(), "/repo", "/wt", worktree.RemoveOptions{ExpectedBranch: "other", ExpectedHead: "123"})
-	if err == nil || !strings.Contains(err.Error(), "升级") || calls.Load() != 0 {
+	if err == nil || !strings.Contains(err.Error(), "Update Grove") || calls.Load() != 0 {
 		t.Fatalf("unsafe legacy removal: %v, calls %d", err, calls.Load())
 	}
 	if err := svc.Worktree.SafeRemove(t.Context(), "/repo", "/wt", worktree.RemoveOptions{}); err != nil || calls.Load() != 1 {

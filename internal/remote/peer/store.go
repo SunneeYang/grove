@@ -163,7 +163,7 @@ func (s *Store) ClientFingerprint() (string, error) {
 
 // ErrClientIdentity never wraps credential provider messages. These can
 // contain key material and the error is also visible on reconnect.
-var ErrClientIdentity = errors.New("设备密钥存储异常")
+var ErrClientIdentity = errors.New("Device key storage error")
 
 // preparePairing permits replacing a lost identity only as part of an
 // explicit pairing. Background reconnects must leave an orphaned cert alone.
@@ -196,15 +196,15 @@ func (s *Store) loadOrCreateCert(slot **tls.Certificate, certName, keyName, comm
 	secure := keyName == clientKeyFile && s.keys != nil
 	if secure {
 		if certErr != nil && !errors.Is(certErr, fs.ErrNotExist) {
-			return tls.Certificate{}, fmt.Errorf("%w，无法读取设备证书", ErrClientIdentity)
+			return tls.Certificate{}, fmt.Errorf("%w: could not read the device certificate", ErrClientIdentity)
 		}
 		keyPEM, keyErr = s.keys.Get(keyName)
 		if keyErr != nil {
 			if !errors.Is(keyErr, fs.ErrNotExist) {
-				return tls.Certificate{}, fmt.Errorf("%w，无法读取私钥，请解锁设备后重试", ErrClientIdentity)
+				return tls.Certificate{}, fmt.Errorf("%w: could not read the private key. Unlock your device and try again.", ErrClientIdentity)
 			}
 			if certErr == nil && !pairing {
-				return tls.Certificate{}, fmt.Errorf("%w，私钥已丢失，请重新扫码配对", ErrClientIdentity)
+				return tls.Certificate{}, fmt.Errorf("%w: missing private key. Please scan the QR code again to pair.", ErrClientIdentity)
 			}
 		}
 	} else {
@@ -214,7 +214,7 @@ func (s *Store) loadOrCreateCert(slot **tls.Certificate, certName, keyName, comm
 		pair, err := parseTLSCertPair(certPEM, keyPEM)
 		if err != nil {
 			if secure {
-				return tls.Certificate{}, fmt.Errorf("%w，证书与私钥不匹配", ErrClientIdentity)
+				return tls.Certificate{}, fmt.Errorf("%w: the certificate and private key do not match", ErrClientIdentity)
 			}
 			return tls.Certificate{}, fmt.Errorf("load %s: %w", certName, err)
 		}
@@ -235,7 +235,7 @@ func (s *Store) loadOrCreateCert(slot **tls.Certificate, certName, keyName, comm
 			priv, _ = key.(ed25519.PrivateKey)
 		}
 		if len(priv) != ed25519.PrivateKeySize {
-			return tls.Certificate{}, fmt.Errorf("%w，私钥格式无效", ErrClientIdentity)
+			return tls.Certificate{}, fmt.Errorf("%w: invalid private key format", ErrClientIdentity)
 		}
 	}
 	certPEM, keyPEM, pair, err := generateEd25519Cert(commonName, extUsage, priv)
@@ -244,7 +244,7 @@ func (s *Store) loadOrCreateCert(slot **tls.Certificate, certName, keyName, comm
 	}
 	if secure {
 		if priv == nil && s.keys.Set(keyName, keyPEM) != nil {
-			return tls.Certificate{}, fmt.Errorf("%w，无法保存私钥，请检查系统安全存储", ErrClientIdentity)
+			return tls.Certificate{}, fmt.Errorf("%w: could not save the private key. Check secure storage on your device.", ErrClientIdentity)
 		}
 	} else {
 		err = writeFileAtomic(keyPath, keyPEM, 0o600)
@@ -254,7 +254,7 @@ func (s *Store) loadOrCreateCert(slot **tls.Certificate, certName, keyName, comm
 	}
 	if err := writeFileAtomic(certPath, certPEM, 0o600); err != nil {
 		if secure {
-			return tls.Certificate{}, fmt.Errorf("%w，无法保存设备证书", ErrClientIdentity)
+			return tls.Certificate{}, fmt.Errorf("%w: could not save the device certificate", ErrClientIdentity)
 		}
 		return tls.Certificate{}, fmt.Errorf("write %s: %w", certName, err)
 	}

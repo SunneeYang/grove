@@ -101,7 +101,7 @@ func TestP1_1_RestorableStateNeverLeaksSecretsInvitesOrTargets(t *testing.T) {
 	// Populate safe persisted fields
 	st.Tab.Set(views.TabChanges)
 	st.PreferredMaster.Set(305)
-	st.SaveDraft(app.RepoKey{HostID: "mac-1", Path: "/Users/dev/grove"}, "合法的提交草稿")
+	st.SaveDraft(app.RepoKey{HostID: "mac-1", Path: "/Users/dev/grove"}, "Valid commit draft")
 
 	// Populate sensitive/transient fields that MUST NEVER enter restoration.state
 	st.AskPassInput.Set(secretPass)
@@ -136,7 +136,7 @@ func TestP1_1_RestorableStateNeverLeaksSecretsInvitesOrTargets(t *testing.T) {
 			t.Fatalf("RestorableState leaked forbidden token %q in serialized JSON: %s", forbidden, string(raw))
 		}
 	}
-	if !bytes.Contains(raw, []byte("合法的提交草稿")) {
+	if !bytes.Contains(raw, []byte("Valid commit draft")) {
 		t.Fatalf("expected safe commit draft in RestorableState JSON, got: %s", string(raw))
 	}
 
@@ -184,11 +184,11 @@ func TestP1_2_CrossHostSwitchHidesStaleContentAndBlocksMisWrites(t *testing.T) {
 		tt.Frame()
 
 		// Open Workspace Drawer, filter to dev-linux, and tap its grove repo.
-		if err := tt.Click("打开仓库抽屉"); err != nil {
+		if err := tt.Click("Open workspace"); err != nil {
 			t.Fatalf("open workspace drawer: %v", err)
 		}
 		tt.Frame()
-		if err := tt.Click("筛选主机 dev-linux"); err != nil {
+		if err := tt.Click("Filter by host dev-linux"); err != nil {
 			t.Fatalf("filter dev-linux: %v", err)
 		}
 		tt.Frame()
@@ -203,7 +203,7 @@ func TestP1_2_CrossHostSwitchHidesStaleContentAndBlocksMisWrites(t *testing.T) {
 		// Switch to TabChanges while Select is still pending: mac-1's stale changes MUST be hidden!
 		st.Tab.Set(views.TabChanges)
 		tt.Frame()
-		if _, found := tt.Find("全部暂存 (5)"); found {
+		if _, found := tt.Find("Stage All (5)"); found {
 			t.Fatal("mac-1 stale changes must be hidden while dev-linux Select is pending")
 		}
 
@@ -217,8 +217,8 @@ func TestP1_2_CrossHostSwitchHidesStaleContentAndBlocksMisWrites(t *testing.T) {
 		sig.Set(sB)
 		tt.Frame()
 
-		if err := tt.Click("全部暂存 (1)"); err != nil {
-			t.Fatalf("click dev-linux 全部暂存 (1): %v", err)
+		if err := tt.Click("Stage All (1)"); err != nil {
+			t.Fatalf("click dev-linux Stage All (1): %v", err)
 		}
 		tt.Frame()
 		if len(stageAllTargets) != 1 || stageAllTargets[0].Key.HostID != "lin-1" {
@@ -252,12 +252,12 @@ func TestP1_3_KeyByKeyTypingRetainsFocusAcrossTypingAndSnapshots(t *testing.T) {
 			tt.Frame()
 
 			if vp.w < views.UnfoldedBreakpoint {
-				if err := tt.Click("提交…"); err != nil {
+				if err := tt.Click("Commit…"); err != nil {
 					t.Fatalf("open commit sheet: %v", err)
 				}
 				tt.Frame()
 			}
-			if err := tt.Click("提交说明"); err != nil {
+			if err := tt.Click("Commit message"); err != nil {
 				t.Fatalf("focus commit textarea: %v", err)
 			}
 			tt.Frame()
@@ -275,7 +275,7 @@ func TestP1_3_KeyByKeyTypingRetainsFocusAcrossTypingAndSnapshots(t *testing.T) {
 			if got := st.DraftText.Peek(); got != "abc" {
 				t.Fatalf("expected DraftText \"abc\" after key-by-key typing + snapshot refresh, got %q", got)
 			}
-			if err := tt.Click("仅提交 feat/reconnect · MacBook Pro"); err != nil {
+			if err := tt.Click("Commit feat/reconnect · MacBook Pro"); err != nil {
 				t.Fatalf("click commit submit: %v", err)
 			}
 			tt.Frame()
@@ -306,7 +306,7 @@ func TestP1_3_KeyByKeyTypingRetainsFocusAcrossTypingAndSnapshots(t *testing.T) {
 		tt.Frame()
 
 		// AskPass input
-		if err := tt.Click("远端凭据"); err != nil {
+		if err := tt.Click("Remote credentials"); err != nil {
 			t.Fatalf("focus AskPass input: %v", err)
 		}
 		tt.Frame()
@@ -319,7 +319,7 @@ func TestP1_3_KeyByKeyTypingRetainsFocusAcrossTypingAndSnapshots(t *testing.T) {
 		if got := st.AskPassInput.Peek(); got != "abc" {
 			t.Fatalf("AskPassInput lost focus on snapshot refresh: got %q, want \"abc\"", got)
 		}
-		if err := tt.Click("提交凭据"); err != nil {
+		if err := tt.Click("Submit Credentials"); err != nil {
 			t.Fatalf("submit AskPass: %v", err)
 		}
 		tt.Frame()
@@ -333,7 +333,7 @@ func TestP1_3_KeyByKeyTypingRetainsFocusAcrossTypingAndSnapshots(t *testing.T) {
 		s1.Invitation = &mobile.Invitation{ID: 66, Address: "10.0.0.5:7443", Fingerprint: "AA11BB22"}
 		sig.Set(s1)
 		tt.Frame()
-		if err := tt.Click("主机显示名称"); err != nil {
+		if err := tt.Click("Host name"); err != nil {
 			t.Fatalf("focus HostNameInput: %v", err)
 		}
 		tt.Frame()
@@ -354,7 +354,7 @@ func TestP1_3_KeyByKeyTypingRetainsFocusAcrossTypingAndSnapshots(t *testing.T) {
 		tt.Frame()
 		st.OpenSheet(views.SheetPair, s2.Target)
 		tt.Frame()
-		if err := tt.Click("配对邀请串"); err != nil {
+		if err := tt.Click("Pairing invite"); err != nil {
 			t.Fatalf("focus PairURIInput: %v", err)
 		}
 		tt.Frame()
@@ -373,7 +373,7 @@ func TestP1_3_KeyByKeyTypingRetainsFocusAcrossTypingAndSnapshots(t *testing.T) {
 		// Test Workspace Drawer RepoSearch TextInput across typing + snapshot push
 		st.DrawerOpen.Set(true)
 		tt.Frame()
-		if err := tt.Click("搜索仓库关键词"); err != nil {
+		if err := tt.Click("Search repositories"); err != nil {
 			t.Fatalf("focus RepoSearch: %v", err)
 		}
 		tt.Frame()
@@ -417,15 +417,15 @@ func TestP1_4_BiometricDelayedCallbackRejectedAfterCancelCloseSwitchSuspendOrDup
 		}, 390, 844)
 		tt.Frame()
 
-		if err := tt.Click("文件操作"); err != nil {
+		if err := tt.Click("File actions"); err != nil {
 			t.Fatalf("open file menu: %v", err)
 		}
 		tt.Frame()
-		if err := tt.Click("丢弃未暂存改动…"); err != nil {
+		if err := tt.Click("Discard Unstaged Changes…"); err != nil {
 			t.Fatalf("open discard confirm: %v", err)
 		}
 		tt.Frame()
-		if err := tt.Click("确认丢弃 · MacBook Pro"); err != nil {
+		if err := tt.Click("Discard · MacBook Pro"); err != nil {
 			t.Fatalf("click confirm discard: %v", err)
 		}
 		tt.Frame()
@@ -434,7 +434,7 @@ func TestP1_4_BiometricDelayedCallbackRejectedAfterCancelCloseSwitchSuspendOrDup
 		}
 
 		// User clicks Cancel before biometric resolves
-		if err := tt.Click("取消"); err != nil {
+		if err := tt.Click("Cancel"); err != nil {
 			t.Fatalf("click cancel: %v", err)
 		}
 		tt.Frame()
@@ -471,7 +471,7 @@ func TestP1_4_BiometricDelayedCallbackRejectedAfterCancelCloseSwitchSuspendOrDup
 		st.SheetFilePath = "internal/remote/session.go"
 		st.OpenSheet(views.SheetDiscardConfirm, s0.Target)
 		tt.Frame()
-		if err := tt.Click("确认丢弃 · MacBook Pro"); err != nil {
+		if err := tt.Click("Discard · MacBook Pro"); err != nil {
 			t.Fatalf("click confirm: %v", err)
 		}
 		tt.Frame()
@@ -496,7 +496,7 @@ func TestP1_4_BiometricDelayedCallbackRejectedAfterCancelCloseSwitchSuspendOrDup
 		st.SheetFilePath = "internal/remote/session.go"
 		st.OpenSheet(views.SheetDiscardConfirm, s0.Target)
 		tt.Frame()
-		if err := tt.Click("确认丢弃 · MacBook Pro"); err != nil {
+		if err := tt.Click("Discard · MacBook Pro"); err != nil {
 			t.Fatalf("click confirm before suspend: %v", err)
 		}
 		tt.Frame()
@@ -535,7 +535,7 @@ func TestP1_4_BiometricDelayedCallbackRejectedAfterCancelCloseSwitchSuspendOrDup
 		st.SheetBranchName = "fix/scroll"
 		st.OpenSheet(views.SheetRemoveWorktreeConfirm, s0.Target)
 		tt.Frame()
-		if err := tt.Click("确认移除 · MacBook Pro"); err != nil {
+		if err := tt.Click("Remove · MacBook Pro"); err != nil {
 			t.Fatalf("click confirm remove worktree: %v", err)
 		}
 		tt.Frame()
@@ -580,7 +580,7 @@ func TestP1_5_HistoryExitClearsDetailAndSwitchCommitCallsDetailDirectly(t *testi
 	tt.Frame()
 
 	// 1. Clicking another commit while viewing a history file calls ONLY Detail(hash2) — NEVER ShowFile first!
-	if err := tt.Click("提交 " + c2.ShortHash + " " + c2.Subject); err != nil {
+	if err := tt.Click("Commit " + c2.ShortHash + " " + c2.Subject); err != nil {
 		t.Fatalf("click second commit: %v", err)
 	}
 	tt.Frame()
@@ -590,8 +590,8 @@ func TestP1_5_HistoryExitClearsDetailAndSwitchCommitCallsDetailDirectly(t *testi
 
 	// 2. Returning from history file diff to same commit detail calls ONLY ShowFile(File{})!
 	calls = nil
-	if err := tt.Click("返回提交"); err != nil {
-		t.Fatalf("click 返回提交: %v", err)
+	if err := tt.Click("Back to commit"); err != nil {
+		t.Fatalf("click Back to commit: %v", err)
 	}
 	tt.Frame()
 	if len(calls) != 1 || calls[0] != "ShowFile::" {
@@ -600,7 +600,7 @@ func TestP1_5_HistoryExitClearsDetailAndSwitchCommitCallsDetailDirectly(t *testi
 
 	// 3. Leaving TabHistory to TabChanges while viewing a history file clears the history file!
 	calls = nil
-	if err := tt.Click("改动"); err != nil {
+	if err := tt.Click("Changes"); err != nil {
 		t.Fatalf("switch to TabChanges: %v", err)
 	}
 	tt.Frame()
@@ -613,7 +613,7 @@ type fakeScanner struct {
 	destroys *int
 }
 
-func (f *fakeScanner) Render() ui.Element { return ui.Box().Label("相机预览") }
+func (f *fakeScanner) Render() ui.Element { return ui.Box().Label("Camera preview") }
 func (f *fakeScanner) Destroy()           { *f.destroys++ }
 
 func TestP2_6_CameraMutualExclusionDestroyAndStaleScanRejection(t *testing.T) {
@@ -643,7 +643,7 @@ func TestP2_6_CameraMutualExclusionDestroyAndStaleScanRejection(t *testing.T) {
 	tt.Frame()
 
 	// Open Pair sheet -> camera starts once
-	if err := tt.Click("扫码配对新电脑"); err != nil {
+	if err := tt.Click("Pair a Computer"); err != nil {
 		t.Fatalf("open pair sheet: %v", err)
 	}
 	tt.Frame()
@@ -717,7 +717,7 @@ func TestP2_8_CrossRepoLongPressWaitsForTargetSnapshotAndPullFF(t *testing.T) {
 	st.SheetHostID = keyB.HostID
 	st.OpenSheet(views.SheetRepoActions, s0.Target)
 	tt.Frame()
-	if err := tt.Click("打开并获取远端状态 · Fetch"); err != nil {
+	if err := tt.Click("Open and Fetch"); err != nil {
 		t.Fatalf("click Fetch for B: %v", err)
 	}
 	tt.Frame()
@@ -745,7 +745,7 @@ func TestP2_8_CrossRepoLongPressWaitsForTargetSnapshotAndPullFF(t *testing.T) {
 	st.SheetHostID = keyA.HostID
 	st.OpenSheet(views.SheetRepoActions, sB.Target)
 	tt.Frame()
-	if err := tt.Click("打开分支、贮藏与工作树"); err != nil {
+	if err := tt.Click("Branches, Stashes and Worktrees"); err != nil {
 		t.Fatalf("click open refs for A: %v", err)
 	}
 	tt.Frame()
@@ -765,7 +765,7 @@ func TestP2_8_CrossRepoLongPressWaitsForTargetSnapshotAndPullFF(t *testing.T) {
 	st.SheetHostID = keyB.HostID
 	st.OpenSheet(views.SheetRepoActions, sA.Target)
 	tt.Frame()
-	if err := tt.Click("打开并仅快进拉取 · Pull FF"); err != nil {
+	if err := tt.Click("Open and Fast-Forward"); err != nil {
 		t.Fatalf("click Pull FF for B: %v", err)
 	}
 	tt.Frame()
@@ -776,7 +776,7 @@ func TestP2_8_CrossRepoLongPressWaitsForTargetSnapshotAndPullFF(t *testing.T) {
 	if !st.SheetOpen.Peek() || st.Sheet.Peek() != views.SheetPullConfirm || st.CapturedTarget != sB2.Target {
 		t.Fatalf("expected SheetPullConfirm bound to B, got open=%v sheet=%v target=%+v", st.SheetOpen.Peek(), st.Sheet.Peek(), st.CapturedTarget)
 	}
-	if err := tt.Click("确认拉取 · dev-linux"); err != nil {
+	if err := tt.Click("Pull · dev-linux"); err != nil {
 		t.Fatalf("confirm Pull FF: %v", err)
 	}
 	tt.Frame()
@@ -813,7 +813,7 @@ func TestP2_9_CommitResetsAmendPerOpenAndLateCommitPreservesNewDraft(t *testing.
 	sB.Target = mobile.Target{Key: app.RepoKey{HostID: "mac-1", Path: "/Users/dev/grove-wt-fix"}, Branch: "fix/scroll", Version: 12}
 	sig.Set(sB)
 	tt.Frame()
-	if err := tt.Click("提交…"); err != nil {
+	if err := tt.Click("Commit…"); err != nil {
 		t.Fatalf("open commit on B: %v", err)
 	}
 	tt.Frame()
@@ -823,13 +823,13 @@ func TestP2_9_CommitResetsAmendPerOpenAndLateCommitPreservesNewDraft(t *testing.
 
 	// 2. Type "draft1" and submit; while in flight, edit draft to "new draft";
 	// late Committed receipt for "draft1" MUST NOT wipe "new draft"!
-	if err := tt.Click("提交说明"); err != nil {
+	if err := tt.Click("Commit message"); err != nil {
 		t.Fatalf("focus commit textarea: %v", err)
 	}
 	tt.Frame()
 	tt.Type("draft1")
 	tt.Frame()
-	if err := tt.Click("仅提交 fix/scroll · MacBook Pro"); err != nil {
+	if err := tt.Click("Commit fix/scroll · MacBook Pro"); err != nil {
 		t.Fatalf("submit draft1: %v", err)
 	}
 	tt.Frame()
@@ -896,7 +896,7 @@ func TestP2_10_HistoryScrollPreservedAcrossResizeAndSystemBack(t *testing.T) {
 	if st.GraphScroll.Y() < 200 {
 		t.Fatalf("expected History list scrolled > 200dp, got Y=%v", st.GraphScroll.Y())
 	}
-	if _, visible := tt.Find("提交 " + graph[1].ShortHash + " " + graph[1].Subject); visible {
+	if _, visible := tt.Find("Commit " + graph[1].ShortHash + " " + graph[1].Subject); visible {
 		t.Fatal("commit #2 should be scrolled off-screen after 800dp scroll")
 	}
 
@@ -906,7 +906,7 @@ func TestP2_10_HistoryScrollPreservedAcrossResizeAndSystemBack(t *testing.T) {
 	if st.GraphScroll.Y() < 200 {
 		t.Fatalf("History scroll reset after resize to 838x945: Y=%v", st.GraphScroll.Y())
 	}
-	if _, visible := tt.Find("提交 " + graph[1].ShortHash + " " + graph[1].Subject); visible {
+	if _, visible := tt.Find("Commit " + graph[1].ShortHash + " " + graph[1].Subject); visible {
 		t.Fatal("commit #2 jumped back into view after resizing to 838x945")
 	}
 
@@ -988,17 +988,17 @@ func TestP2_11_PartialOnlyShowsBothStageAllAndUnstageAll(t *testing.T) {
 	}, 390, 844)
 	tt.Frame()
 
-	if _, ok := tt.Find("全部暂存 (1)"); !ok {
-		t.Fatal("partial-only state must expose 全部暂存 (1)")
+	if _, ok := tt.Find("Stage All (1)"); !ok {
+		t.Fatal("partial-only state must expose Stage All (1)")
 	}
-	if _, ok := tt.Find("全部取消 (1)"); !ok {
-		t.Fatal("partial-only state must expose 全部取消 (1)")
+	if _, ok := tt.Find("Unstage All (1)"); !ok {
+		t.Fatal("partial-only state must expose Unstage All (1)")
 	}
-	if err := tt.Click("全部暂存 (1)"); err != nil {
-		t.Fatalf("click 全部暂存 (1): %v", err)
+	if err := tt.Click("Stage All (1)"); err != nil {
+		t.Fatalf("click Stage All (1): %v", err)
 	}
-	if err := tt.Click("全部取消 (1)"); err != nil {
-		t.Fatalf("click 全部取消 (1): %v", err)
+	if err := tt.Click("Unstage All (1)"); err != nil {
+		t.Fatalf("click Unstage All (1): %v", err)
 	}
 	tt.Frame()
 	if len(calls) != 2 || calls[0] != false || calls[1] != true {
@@ -1024,11 +1024,11 @@ func TestAndroidIME_SetInsetsMidTypingPreservesFocusAndScrollAvoidance(t *testin
 		tt.SetInsets(44, 0, 24, 0)
 		tt.Frame()
 
-		if err := tt.Click("提交…"); err != nil {
+		if err := tt.Click("Commit…"); err != nil {
 			t.Fatalf("open commit sheet: %v", err)
 		}
 		tt.Frame()
-		if err := tt.Click("提交说明"); err != nil {
+		if err := tt.Click("Commit message"); err != nil {
 			t.Fatalf("focus commit textarea: %v", err)
 		}
 		tt.Frame()
@@ -1047,7 +1047,7 @@ func TestAndroidIME_SetInsetsMidTypingPreservesFocusAndScrollAvoidance(t *testin
 		}
 
 		// Sheet must sit clear above the 300dp IME keyboard (bottom edge <= 916 - 300 = 616).
-		dlg, ok := tt.Find("提交改动")
+		dlg, ok := tt.Find("Commit Changes")
 		if !ok {
 			t.Fatal("commit dialog not found")
 		}
@@ -1057,7 +1057,7 @@ func TestAndroidIME_SetInsetsMidTypingPreservesFocusAndScrollAvoidance(t *testin
 		// Scroll down inside the sheet so submit button is reachable even while IME is open.
 		tt.Scroll(ui.Point{X: dlg.X + dlg.W/2, Y: dlg.Y + dlg.H/2}, 0, 400)
 		tt.Frame()
-		if err := tt.Click("仅提交 feat/reconnect · MacBook Pro"); err != nil {
+		if err := tt.Click("Commit feat/reconnect · MacBook Pro"); err != nil {
 			t.Fatalf("click commit submit while IME open: %v", err)
 		}
 		tt.Frame()
@@ -1097,7 +1097,7 @@ func TestAndroidIME_SetInsetsMidTypingPreservesFocusAndScrollAvoidance(t *testin
 		if _, bad := tt.Find("SHA2 · 56C1"); bad {
 			t.Fatal("Invitation overlay grouped sha256: prefix into fingerprint")
 		}
-		if err := tt.Click("主机显示名称"); err != nil {
+		if err := tt.Click("Host name"); err != nil {
 			t.Fatalf("focus HostNameInput: %v", err)
 		}
 		tt.Frame()
@@ -1110,15 +1110,15 @@ func TestAndroidIME_SetInsetsMidTypingPreservesFocusAndScrollAvoidance(t *testin
 		if got := st.HostNameInput.Peek(); got != "GroveMac" {
 			t.Fatalf("HostNameInput lost focus on IME SetInsets: got %q, want \"GroveMac\"", got)
 		}
-		invDlg, ok := tt.Find("核对电脑指纹")
+		invDlg, ok := tt.Find("Verify Computer Fingerprint")
 		if !ok || invDlg.Y+invDlg.H > 597 {
 			t.Fatalf("invitation dialog overlaps 320dp IME: rect=%+v (ok=%v), want bottom <= 596", invDlg, ok)
 		}
 		// Scroll inside invitation dialog to reach confirm button above IME
 		tt.Scroll(ui.Point{X: invDlg.X + invDlg.W/2, Y: invDlg.Y + invDlg.H/2}, 0, 400)
 		tt.Frame()
-		if err := tt.Click("确认配对"); err != nil {
-			t.Fatalf("click 确认配对 with IME open: %v", err)
+		if err := tt.Click("Confirm Pairing"); err != nil {
+			t.Fatalf("click Confirm Pairing with IME open: %v", err)
 		}
 		tt.Frame()
 		if pairedName != "GroveMac" {
@@ -1132,7 +1132,7 @@ func TestAndroidIME_SetInsetsMidTypingPreservesFocusAndScrollAvoidance(t *testin
 		sig.Set(s1)
 		tt.SetInsets(44, 0, 24, 0)
 		tt.Frame()
-		if err := tt.Click("远端凭据"); err != nil {
+		if err := tt.Click("Remote credentials"); err != nil {
 			t.Fatalf("focus AskPass: %v", err)
 		}
 		tt.Frame()
@@ -1145,13 +1145,13 @@ func TestAndroidIME_SetInsetsMidTypingPreservesFocusAndScrollAvoidance(t *testin
 		if got := st.AskPassInput.Peek(); got != "token123" {
 			t.Fatalf("AskPassInput lost focus on IME SetInsets: got %q, want \"token123\"", got)
 		}
-		askDlg, ok := tt.Find("远端凭据请求")
+		askDlg, ok := tt.Find("Remote Credentials")
 		if !ok || askDlg.Y+askDlg.H > 597 {
 			t.Fatalf("AskPass dialog overlaps 320dp IME: rect=%+v (ok=%v)", askDlg, ok)
 		}
 		tt.Scroll(ui.Point{X: askDlg.X + askDlg.W/2, Y: askDlg.Y + askDlg.H/2}, 0, 300)
 		tt.Frame()
-		if err := tt.Click("提交凭据"); err != nil {
+		if err := tt.Click("Submit Credentials"); err != nil {
 			t.Fatalf("submit AskPass with IME open: %v", err)
 		}
 		tt.Frame()
@@ -1167,7 +1167,7 @@ func TestAndroidIME_SetInsetsMidTypingPreservesFocusAndScrollAvoidance(t *testin
 		tt.Frame()
 		st.OpenSheet(views.SheetPair, s2.Target)
 		tt.Frame()
-		if err := tt.Click("配对邀请串"); err != nil {
+		if err := tt.Click("Pairing invite"); err != nil {
 			t.Fatalf("focus PairURIInput: %v", err)
 		}
 		tt.Frame()
@@ -1186,7 +1186,7 @@ func TestAndroidIME_SetInsetsMidTypingPreservesFocusAndScrollAvoidance(t *testin
 		// Workspace Drawer RepoSearch under repeated SetInsets
 		st.DrawerOpen.Set(true)
 		tt.Frame()
-		if err := tt.Click("搜索仓库关键词"); err != nil {
+		if err := tt.Click("Search repositories"); err != nil {
 			t.Fatalf("focus RepoSearch: %v", err)
 		}
 		tt.Frame()
@@ -1240,22 +1240,22 @@ func TestP2_10_FoldedOldDiffNeverHijacksRefsOrHistoryTabsAndWritableDiffShowsHos
 	}, 838, 945)
 	tt.Frame()
 
-	if err := tt.Click("分支"); err != nil {
+	if err := tt.Click("Branches"); err != nil {
 		t.Fatalf("switch to TabRefs: %v", err)
 	}
 	tt.Frame()
 	tt.Resize(390, 844)
 	tt.Frame()
 
-	// Refs tab MUST remain visible with bottom tab bar; old diff and "+ 暂存文件" MUST NOT hijack!
-	if _, ok := tt.Find("底部导航栏"); !ok {
+	// Refs tab MUST remain visible with bottom tab bar; old diff and "+ Stage File" MUST NOT hijack!
+	if _, ok := tt.Find("Bottom navigation"); !ok {
 		t.Fatal("folding on TabRefs hid bottom tab bar")
 	}
-	if _, leaked := tt.Find("+ 暂存文件"); leaked {
-		t.Fatal("old diff '+ 暂存文件' write button leaked onto TabRefs after fold")
+	if _, leaked := tt.Find("+ Stage File"); leaked {
+		t.Fatal("old diff '+ Stage File' write button leaked onto TabRefs after fold")
 	}
-	if _, leaked := tt.Find("返回改动"); leaked {
-		t.Fatal("old diff '返回改动' button leaked onto TabRefs after fold")
+	if _, leaked := tt.Find("Back to changes"); leaked {
+		t.Fatal("old diff 'Back to changes' button leaked onto TabRefs after fold")
 	}
 	// System KeyBack on TabRefs must NOT close the cached TabChanges file
 	tt.Key(0, ui.KeyBack)
@@ -1265,23 +1265,23 @@ func TestP2_10_FoldedOldDiffNeverHijacksRefsOrHistoryTabsAndWritableDiffShowsHos
 	}
 
 	// Switching to TabHistory at 390x844 must ALSO keep History tab & bottom bar intact!
-	if err := tt.Click("历史"); err != nil {
+	if err := tt.Click("History"); err != nil {
 		t.Fatalf("switch to TabHistory: %v", err)
 	}
 	tt.Frame()
-	if _, ok := tt.Find("底部导航栏"); !ok {
+	if _, ok := tt.Find("Bottom navigation"); !ok {
 		t.Fatal("TabHistory hid bottom tab bar due to cached working-copy File")
 	}
-	if _, leaked := tt.Find("+ 暂存文件"); leaked {
+	if _, leaked := tt.Find("+ Stage File"); leaked {
 		t.Fatal("old diff write button leaked onto TabHistory")
 	}
 
 	// Switching back to TabChanges at 390x844 restores cached Diff WITH explicit owning host attribution!
-	if err := tt.Click("改动"); err != nil {
+	if err := tt.Click("Changes"); err != nil {
 		t.Fatalf("switch back to TabChanges: %v", err)
 	}
 	tt.Frame()
-	if _, ok := tt.Find("+ 暂存文件"); !ok {
+	if _, ok := tt.Find("+ Stage File"); !ok {
 		t.Fatal("returning to TabChanges should show cached working-copy Diff")
 	}
 	if _, ok := tt.Find("MacBook Pro · grove · feat/reconnect"); !ok {
@@ -1304,10 +1304,10 @@ func TestToastAutoDismissAndDoesNotReshowOnSnapshotRefresh(t *testing.T) {
 	tt.Frame()
 
 	// 1. Controller publishes commit Notice + real Error simultaneously.
-	notice := "已提交 1234567890abcdef1234567890abcdef12345678"
+	notice := "Committed 1234567890abcdef1234567890abcdef12345678"
 	s1 := s0
 	s1.Notice = notice
-	s1.Error = "远端同步错误保留显示"
+	s1.Error = "Keep remote sync errors visible"
 	sig.Set(s1)
 	tt.Frame()
 
@@ -1339,20 +1339,20 @@ func TestToastAutoDismissAndDoesNotReshowOnSnapshotRefresh(t *testing.T) {
 	}
 
 	// 4. LocalToast also appears briefly and auto-dismisses.
-	st.LocalToast.Set("已复制远端路径")
+	st.LocalToast.Set("Remote path copied")
 	tt.Frame()
-	if _, ok := tt.Find("已复制远端路径"); !ok {
+	if _, ok := tt.Find("Remote path copied"); !ok {
 		t.Fatal("LocalToast did not appear")
 	}
 	tt.Advance(views.ToastDuration + 200*time.Millisecond)
 	tt.Frame()
-	if _, ok := tt.Find("已复制远端路径"); ok {
+	if _, ok := tt.Find("Remote path copied"); ok {
 		t.Fatal("LocalToast did not auto-dismiss after ToastDuration")
 	}
 }
 
 func TestReposEmptyStatesByHostConnectivityAndFilter(t *testing.T) {
-	// 1. Unpaired (0 hosts) -> "尚未配对任何电脑"
+	// 1. Unpaired (0 hosts) -> "No paired computers"
 	t.Run("unpaired", func(t *testing.T) {
 		sig := ui.NewSignalFunc(mobile.State{}, nil)
 		st := views.NewUIState(true)
@@ -1361,7 +1361,7 @@ func TestReposEmptyStatesByHostConnectivityAndFilter(t *testing.T) {
 			views.Root(sig.Get, mobile.Actions{}, st, views.PlatformHooks{})
 		}, 390, 844)
 		tt.Frame()
-		if _, ok := tt.Find("尚未配对任何电脑"); !ok {
+		if _, ok := tt.Find("No paired computers"); !ok {
 			t.Fatal("expected unpaired empty state")
 		}
 	})
@@ -1389,21 +1389,21 @@ func TestReposEmptyStatesByHostConnectivityAndFilter(t *testing.T) {
 		}, 390, 916)
 		tt.Frame()
 
-		if _, wrong := tt.Find("没有匹配的仓库"); wrong {
-			t.Fatal("offline cold start must not show filter-mismatch '没有匹配的仓库'")
+		if _, wrong := tt.Find("No matching repositories"); wrong {
+			t.Fatal("offline cold start must not show filter-mismatch 'No matching repositories'")
 		}
-		if _, ok := tt.Find("已配对主机暂未连接"); !ok {
-			t.Fatal("expected offline host hint '已配对主机暂未连接'")
+		if _, ok := tt.Find("Paired hosts are offline"); !ok {
+			t.Fatal("expected offline host hint 'Paired hosts are offline'")
 		}
-		if err := tt.Click("重新连接"); err != nil {
-			t.Fatalf("click 重新连接: %v", err)
+		if err := tt.Click("Reconnect"); err != nil {
+			t.Fatalf("click Reconnect: %v", err)
 		}
 		tt.Frame()
 		if len(reconnected) != 1 || reconnected[0] != "mac-1" {
 			t.Fatalf("expected Reconnect(mac-1), got %v", reconnected)
 		}
-		if err := tt.Click("管理主机"); err != nil {
-			t.Fatalf("click 管理主机: %v", err)
+		if err := tt.Click("Manage Hosts"); err != nil {
+			t.Fatalf("click Manage Hosts: %v", err)
 		}
 		tt.Frame()
 		if st.Sheet.Peek() != views.SheetHosts {
@@ -1415,12 +1415,12 @@ func TestReposEmptyStatesByHostConnectivityAndFilter(t *testing.T) {
 		st.DrawerOpen.Set(true)
 		st.HostScope.Set("mac-1")
 		tt.Frame()
-		if _, ok := tt.Find("MacBook Pro 暂未连接"); !ok {
-			t.Fatal("expected scoped offline host title 'MacBook Pro 暂未连接'")
+		if _, ok := tt.Find("MacBook Pro is offline"); !ok {
+			t.Fatal("expected scoped offline host title 'MacBook Pro is offline'")
 		}
 	})
 
-	// 3. Online host with 0 discovered repos -> "未发现共享仓库"
+	// 3. Online host with 0 discovered repos -> "No shared repositories found"
 	t.Run("online-no-repos", func(t *testing.T) {
 		sOnlineEmpty := mobile.State{
 			Hosts: []runtime.HostSnapshot{
@@ -1439,15 +1439,15 @@ func TestReposEmptyStatesByHostConnectivityAndFilter(t *testing.T) {
 		}, 390, 844)
 		tt.Frame()
 
-		if _, wrong := tt.Find("没有匹配的仓库"); wrong {
-			t.Fatal("online host with 0 repos must not show filter-mismatch '没有匹配的仓库'")
+		if _, wrong := tt.Find("No matching repositories"); wrong {
+			t.Fatal("online host with 0 repos must not show filter-mismatch 'No matching repositories'")
 		}
-		if _, ok := tt.Find("未发现共享仓库"); !ok {
-			t.Fatal("expected '未发现共享仓库' for online host with 0 repos")
+		if _, ok := tt.Find("No shared repositories found"); !ok {
+			t.Fatal("expected 'No shared repositories found' for online host with 0 repos")
 		}
 	})
 
-	// 4. Repos exist, but search/filter excludes all -> "没有匹配的仓库"
+	// 4. Repos exist, but search/filter excludes all -> "No matching repositories"
 	t.Run("filter-or-search-no-match", func(t *testing.T) {
 		s0 := makeFixtureState()
 		sig := ui.NewSignalFunc(s0, nil)
@@ -1459,8 +1459,8 @@ func TestReposEmptyStatesByHostConnectivityAndFilter(t *testing.T) {
 		}, 390, 844)
 		tt.Frame()
 
-		if _, ok := tt.Find("没有匹配的仓库"); !ok {
-			t.Fatal("expected '没有匹配的仓库' when repos exist but search matches none")
+		if _, ok := tt.Find("No matching repositories"); !ok {
+			t.Fatal("expected 'No matching repositories' when repos exist but search matches none")
 		}
 	})
 }
@@ -1495,17 +1495,17 @@ func TestRelayedHostSheetShowsRelaySubtitleAndHidesRemove(t *testing.T) {
 	}, 390, 844)
 	tt.Frame()
 
-	if !tt.HasText("通过 Work Mac 中继") {
-		t.Fatal("expected relayed host subtitle '通过 Work Mac 中继' in hosts sheet")
+	if !tt.HasText("Via Work Mac") {
+		t.Fatal("expected relayed host subtitle 'Via Work Mac' in hosts sheet")
 	}
 	if err := tt.Click("Linux Dev"); err != nil {
 		t.Fatalf("open relayed host detail: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("通过 Work Mac 单跳中继") {
+	if !tt.HasText("Relayed via Work Mac") {
 		t.Fatal("expected single-hop relay hint in host detail sheet")
 	}
-	if tt.HasText("移除这台电脑") {
+	if tt.HasText("Remove Computer") {
 		t.Fatal("relayed host detail must not expose Remove Host action")
 	}
 }

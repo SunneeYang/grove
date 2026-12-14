@@ -19,7 +19,7 @@ import (
 	remote "grove/internal/remote/runtime"
 )
 
-var errStale = errors.New("目标或改动已变化，请重新审阅")
+var errStale = errors.New("The selection is out of date. Review the changes again.")
 
 const mobilePreviewMaxImageDim = 1280
 
@@ -96,7 +96,7 @@ func inspect(ctx context.Context, svc *app.Services, path string, scope checkSco
 	}
 	if scope.headMessage && r.repo.HeadSHA != "" {
 		if svc.History == nil {
-			r.headMessageErr = "历史服务不可用，无法加载 HEAD 提交说明"
+			r.headMessageErr = "History unavailable. Could not load the HEAD commit message."
 		} else if item, err := svc.History.GetCommitDetail(ctx, path, r.repo.HeadSHA); err != nil {
 			r.headMessageErr = err.Error()
 		} else if item.Hash != r.repo.HeadSHA {
@@ -121,24 +121,24 @@ func inspect(ctx context.Context, svc *app.Services, path string, scope checkSco
 	}
 	switch {
 	case r.operation.InProgress || r.operation.HasConflicts:
-		r.pushDisabledReason = "存在未完成的 Git 操作或冲突"
+		r.pushDisabledReason = "Finish the Git operation and resolve any conflicts first."
 	case r.repo.Detached || r.repo.Branch == "" || current == nil:
-		r.pushDisabledReason = "当前处于分离头指针状态，无法推送"
+		r.pushDisabledReason = "Can't push with a detached HEAD."
 	case current.UpstreamRef != "":
 		hasUpstream := current.UpstreamRef == "refs/remotes/origin/"+r.repo.Branch &&
 			slices.ContainsFunc(r.branches, func(ref model.BranchInfo) bool { return ref.FullRef == current.UpstreamRef })
 		switch {
 		case !hasUpstream:
-			r.pushDisabledReason = "当前分支未跟踪同名 origin 分支"
+			r.pushDisabledReason = "This branch must track a branch with the same name on origin."
 		case r.repo.Behind > 0 || current.Behind > 0:
-			r.pushDisabledReason = "当前分支落后于远端，请先拉取"
+			r.pushDisabledReason = "This branch is behind. Pull before pushing."
 		default:
 			r.push = true
 		}
 	case !hasOrigin:
-		r.pushDisabledReason = "未检测到 origin 远端分支，本地仓库或空远端请先在桌面端首次推送"
+		r.pushDisabledReason = "No branches found on origin. Push from your computer first."
 	case r.repo.Behind > 0 || current.Behind > 0:
-		r.pushDisabledReason = "当前分支落后于远端，请先拉取"
+		r.pushDisabledReason = "This branch is behind. Pull before pushing."
 	default:
 		r.push = true
 	}
@@ -173,10 +173,10 @@ func (c *Controller) choose(key app.RepoKey) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ctx.Err() != nil {
-		return errors.New("控制器已关闭")
+		return errors.New("The controller is closed.")
 	}
 	if c.state.Busy != "" {
-		return errors.New("当前正在执行操作，请稍后再切换仓库")
+		return errors.New("Wait for the current operation to finish before switching repositories.")
 	}
 	for _, h := range c.state.Hosts {
 		if key.HostID != h.Meta.ID {
@@ -188,14 +188,14 @@ func (c *Controller) choose(key app.RepoKey) error {
 				return nil
 			}
 			if slices.ContainsFunc(r.Worktrees, func(w model.WorktreeInfo) bool { return w.Path == key.Path && w.IsPrunable }) {
-				err := errors.New("工作树已失效，无法切换")
+				err := errors.New("This worktree is no longer available.")
 				c.state.Error = err.Error()
 				c.notify()
 				return err
 			}
 		}
 	}
-	err := errors.New("目标仓库或工作树不存在")
+	err := errors.New("Repository or worktree not found.")
 	c.state.Error = err.Error()
 	c.notify()
 	return err
@@ -310,12 +310,12 @@ func (c *Controller) readReview(watch bool) {
 		case s.CanPush:
 			s.PushDisabledReason = ""
 		case !s.CanWrite:
-			s.PushDisabledReason = "请升级桌面端以核对文件和暂存区"
+			s.PushDisabledReason = "Update Grove on your computer to verify files and the index."
 		default:
 			s.PushDisabledReason = r.pushDisabledReason
 		}
 		if r.summary.Index == "" {
-			s.Error = "请升级桌面端以核对文件和暂存区，文件写入已禁用"
+			s.Error = "File edits disabled. Update Grove on your computer to verify files and the index."
 		}
 		if f := s.File; f.Path != "" && !keepFile {
 			if f.Commit == "" && !hasFile(*s, f) {
@@ -474,7 +474,7 @@ func (c *Controller) refreshHeadMessage(t Target) {
 		defer cancel()
 		var msg, msgErr string
 		if svc.History == nil {
-			msgErr = "历史服务不可用，无法加载 HEAD 提交说明"
+			msgErr = "History unavailable. Could not load the HEAD commit message."
 		} else if item, err := svc.History.GetCommitDetail(ctx, t.Key.Path, t.Head); err != nil {
 			msgErr = err.Error()
 		} else if item.Hash != t.Head {

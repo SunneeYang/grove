@@ -76,7 +76,7 @@ func (b *biometricCoordinator) Authenticate(reason string, done func(error)) {
 			return
 		}
 		if kind == biometrics.None {
-			done(errors.New("设备未配置生物识别或锁屏密码"))
+			done(errors.New("Set up biometrics or a device passcode first."))
 			return
 		}
 		done(biometrics.Authenticate(ctx, reason))

@@ -78,10 +78,10 @@ func (d deviceKeys) Set(name string, b []byte) error { return d.set(name, b) }
 
 func Open(dataDir string, changed func()) (*Controller, error) {
 	if !filepath.IsAbs(dataDir) || filepath.Dir(dataDir) == dataDir {
-		return nil, errors.New("需要应用私有数据目录")
+		return nil, errors.New("An app data directory is required.")
 	}
 	if (runtime.GOOS == "android" || runtime.GOOS == "ios") && (Secrets == nil || SecretNotFound == nil) {
-		return nil, errors.New("系统凭据存储不可用")
+		return nil, errors.New("System credential storage is unavailable.")
 	}
 	dir := filepath.Join(dataDir, "grove")
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -103,7 +103,7 @@ func Open(dataDir string, changed func()) (*Controller, error) {
 	}
 	for _, h := range cfg.Hosts {
 		if h.Kind != config.HostKindPeer || h.CertFingerprint == "" {
-			return nil, errors.New("移动端仅支持已配对的 Peer 主机")
+			return nil, errors.New("Only paired peer hosts are supported on mobile.")
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -369,7 +369,7 @@ func (c *Controller) preview(uri string) {
 	}
 	p, err := remote.ParseInvite(uri)
 	if err != nil {
-		c.state.Error = "配对邀请无效"
+		c.state.Error = "Invalid pairing invite."
 		return
 	}
 	c.uri = uri
@@ -484,14 +484,14 @@ func (c *Controller) pair(id uint64, name string, roots []string) {
 	roots = slices.Clone(roots)
 	c.edit("Pair", id, func(ctx context.Context, cfg *config.Config, uri string) error {
 		if strings.ContainsAny(name, "\r\n\x00") || slices.ContainsFunc(roots, func(root string) bool { return strings.TrimSpace(root) == "" || strings.ContainsAny(root, "\r\n\x00") }) {
-			return errors.New("主机名称或目录无效")
+			return errors.New("Invalid host name or folder.")
 		}
 		h, err := c.mgr.PairPeer(ctx, uri, strings.TrimSpace(name), cfg.Hosts)
 		if err != nil {
 			if errors.Is(err, remote.ErrClientIdentity) {
 				return err
 			}
-			return errors.New("配对失败，请核对地址、指纹和邀请有效期")
+			return errors.New("Pairing failed. Check the address, fingerprint and invite expiration.")
 		}
 		h.Roots = roots
 		for i, prior := range cfg.Hosts {
@@ -517,7 +517,7 @@ func (c *Controller) pair(id uint64, name string, roots []string) {
 func (c *Controller) removeHost(id string) {
 	c.edit("Remove", 0, func(_ context.Context, cfg *config.Config, _ string) error {
 		if _, _, isRelay := remote.ParseRelayHostID(id); isRelay {
-			return errors.New("中继主机由对应电脑管理，无法在手机端单独移除")
+			return errors.New("Relayed hosts are managed on the paired computer. You can't remove them individually here.")
 		}
 		cfg.Hosts = slices.DeleteFunc(cfg.Hosts, func(h config.HostConfig) bool { return h.ID == id })
 		return nil
@@ -581,7 +581,7 @@ func (c *Controller) refresh(id string) {
 				c.mu.Lock()
 				defer c.mu.Unlock()
 				if foreground.Err() == nil && c.state.Busy == "" && c.state.Target == target && !c.paused && (target.Key.HostID == h.Meta.ID || target.Key.HostID == "") {
-					c.state.Error = fmt.Sprintf("%s 刷新失败", h.Meta.Name)
+					c.state.Error = fmt.Sprintf("Could not refresh %s.", h.Meta.Name)
 					c.notify()
 				}
 			}

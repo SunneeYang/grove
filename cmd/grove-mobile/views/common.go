@@ -62,7 +62,7 @@ func primaryBtn(p theme.Palette, label string, disabled bool, onClick func()) ui
 			s.Disabled(s.Opacity(0.42)),
 		).
 		Children(func() {
-			ui.Text(label).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(fg), s.SingleLine(true))
+			ui.Text(label).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(fg), s.TextAlign(s.Center))
 		})
 }
 
@@ -87,7 +87,7 @@ func dangerBtn(p theme.Palette, label string, disabled bool, onClick func()) ui.
 			s.Background(p.Danger), s.Disabled(s.Opacity(0.42)),
 		).
 		Children(func() {
-			ui.Text(label).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(p.TextInverse), s.SingleLine(true))
+			ui.Text(label).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(p.TextInverse), s.TextAlign(s.Center))
 		})
 }
 
@@ -104,16 +104,16 @@ func pillBadge(p theme.Palette, text string, fg, bg s.Color) ui.Element {
 }
 
 func repoContextCapsule(p theme.Palette, h *runtime.HostSnapshot, repoName, branch string, hasHosts bool, onClick func()) ui.Element {
-	title := "选择仓库"
+	title := "Select Repository"
 	if !hasHosts {
-		title = "未配对电脑"
+		title = "No paired computers"
 	} else if repoName != "" {
 		title = repoName
 		if branch != "" {
 			title += " / " + branch
 		}
 	}
-	return ui.ButtonBase().Label("打开仓库抽屉").OnClick(onClick).
+	return ui.ButtonBase().Label("Open workspace").OnClick(onClick).
 		Style(
 			s.MinHeight(MinTouchTarget), s.MinWidth(MinTouchTarget),
 			s.Align(s.Center), s.Shrink(1), s.MinWidth(0),
@@ -138,11 +138,11 @@ func repoContextCapsule(p theme.Palette, h *runtime.HostSnapshot, repoName, bran
 
 func sectionBar(p theme.Palette, title string, count int, right func()) {
 	ui.Row().Style(
-		s.Width(s.Fill), s.MinHeight(42), s.Padding(0, 14), s.Gap(8),
+		s.Width(s.Fill), s.MinHeight(42), s.Padding(0, 10), s.Gap(4), s.Wrap(right != nil),
 		s.Align(s.Center), s.NoShrink(true), s.Background(p.BgSidebar),
 		s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 	).Children(func() {
-		ui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary), s.SingleLine(true))
+		ui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary), s.SingleLine(true), s.NoShrink(true))
 		if count >= 0 {
 			pillBadge(p, fmt.Sprintf("%d", count), p.TextSecondary, p.BorderHairline)
 		}
@@ -232,12 +232,12 @@ func offlineBanner(p theme.Palette, h *runtime.HostSnapshot, updated string, onR
 	}
 	msg := HostStatusLabel(h)
 	if updated != "" {
-		msg += " · " + updated + " 快照 · 只读"
+		msg += " · Snapshot " + updated + " · Read-only"
 	} else {
-		msg += " · 只读"
+		msg += " · Read-only"
 	}
 	if h.LastError != "" && h.Status == app.HostError {
-		msg = "连接异常 · " + h.LastError
+		msg = "Connection error · " + h.LastError
 	}
 	ui.Row().Style(
 		s.Width(s.Fill), s.MinHeight(40), s.Padding(0, 12), s.Gap(8),
@@ -246,12 +246,12 @@ func offlineBanner(p theme.Palette, h *runtime.HostSnapshot, updated string, onR
 	).Children(func() {
 		ui.Text(msg).Style(
 			s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(p.BannerWarnText),
-			s.SingleLine(true), s.Ellipsis("…"),
+			s.MaxLines(3), s.Ellipsis("…"),
 		)
-		ui.ButtonBase().Label("重试连接").OnClick(onReconnect).
+		ui.ButtonBase().Label("Retry connection").OnClick(onReconnect).
 			Style(s.MinHeight(36), s.Padding(0, 10), s.Radius(6), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).
 			Children(func() {
-				ui.Text("重连").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.Modified))
+				ui.Text("Reconnect").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.Modified))
 			})
 	})
 }

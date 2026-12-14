@@ -39,13 +39,13 @@ func TestProposal2_1_WorkspaceDrawerLandsOnHistoryAndDirtyBadgeJumpsToChanges(t 
 			}, vp.w, vp.h)
 			tt.Frame()
 
-			if err := tt.Click("打开仓库抽屉"); err != nil {
+			if err := tt.Click("Open workspace"); err != nil {
 				t.Fatalf("open drawer: %v", err)
 			}
 			tt.Frame()
 			// Pinned section rendered at top with pinned repo entry.
-			if _, ok := tt.Find("置顶 grove feat/reconnect"); !ok {
-				t.Fatal("expected pinned repo entry in 置顶 PINNED section")
+			if _, ok := tt.Find("Pinned grove feat/reconnect"); !ok {
+				t.Fatal("expected pinned repo entry in PINNED section")
 			}
 			// Tap repo row -> closes Drawer and lands immediately on TabHistory!
 			if err := tt.Click("gridiff main"); err != nil {
@@ -65,7 +65,7 @@ func TestProposal2_1_WorkspaceDrawerLandsOnHistoryAndDirtyBadgeJumpsToChanges(t 
 			// Re-open Drawer and tap dirty count badge M2 on gridiff -> jumps straight to TabChanges!
 			st.DrawerOpen.Set(true)
 			tt.Frame()
-			if err := tt.Click("查看改动 gridiff main"); err != nil {
+			if err := tt.Click("View changes for gridiff main"); err != nil {
 				t.Fatalf("tap dirty badge on gridiff: %v", err)
 			}
 			tt.Frame()
@@ -123,7 +123,7 @@ func TestProposal2_2_LastRepoKeyPersistenceColdStartAutoSelectAndZeroDesktopCopy
 		t.Fatalf("cold start fallback must pick first online repo, got %+v", fallbackSelected)
 	}
 
-	// 3. Compact empty screen (no target) has 1-tap 打开仓库抽屉 button and zero desktop copy ("从左侧").
+	// 3. Compact empty screen (no target) has 1-tap Open workspace button and zero desktop copy ("on the left").
 	stEmpty := views.NewUIState(true)
 	sEmpty := mobile.State{Hosts: sBase.Hosts[:1]}
 	sEmpty.Hosts[0].Repos = nil
@@ -132,10 +132,10 @@ func TestProposal2_2_LastRepoKeyPersistenceColdStartAutoSelectAndZeroDesktopCopy
 		views.Root(sigEmpty.Get, mobile.Actions{}, stEmpty, views.PlatformHooks{})
 	}, 390, 844)
 	ttEmpty.Frame()
-	if _, ok := ttEmpty.Find("打开仓库抽屉"); !ok {
-		t.Fatal("Compact empty state must expose 1-tap 打开仓库抽屉 button")
+	if _, ok := ttEmpty.Find("Open workspace"); !ok {
+		t.Fatal("Compact empty state must expose 1-tap Open workspace button")
 	}
-	if _, bad := ttEmpty.Find("请从左侧列表点选该主机上的仓库"); bad {
+	if _, bad := ttEmpty.Find("Please select a repository on this host in the list on the left"); bad {
 		t.Fatal("Compact phone must never display desktop-only copy")
 	}
 }
@@ -184,7 +184,7 @@ func TestProposal2_3_HistoryFilterCommitDetailActionsAndHistoryDiffStepper(t *te
 	tt.Frame()
 
 	// 1. Search + branch scope filter preserves focus across snapshots and calls FilterHistory.
-	if err := tt.Click("搜索提交历史"); err != nil {
+	if err := tt.Click("Search commit history"); err != nil {
 		t.Fatalf("focus history search: %v", err)
 	}
 	tt.Frame()
@@ -197,8 +197,8 @@ func TestProposal2_3_HistoryFilterCommitDetailActionsAndHistoryDiffStepper(t *te
 	if got := st.HistorySearchInput.Peek(); got != "超时" {
 		t.Fatalf("HistorySearchInput lost focus across snapshot: got %q, want \"超时\"", got)
 	}
-	if err := tt.Click("当前分支"); err != nil {
-		t.Fatalf("click 当前分支: %v", err)
+	if err := tt.Click("Current Branch"); err != nil {
+		t.Fatalf("click Current Branch: %v", err)
 	}
 	tt.Frame()
 	if len(filterCalls) == 0 || !filterCalls[len(filterCalls)-1].CurrentBranchOnly || filterCalls[len(filterCalls)-1].Search != "超时" {
@@ -207,11 +207,11 @@ func TestProposal2_3_HistoryFilterCommitDetailActionsAndHistoryDiffStepper(t *te
 
 	// 2. Tapping a commit row shows controller-owned LoadingCommitSHA loading feedback.
 	c0 := s0.Graph[0]
-	if err := tt.Click("提交 " + c0.ShortHash + " " + c0.Subject); err != nil {
+	if err := tt.Click("Commit " + c0.ShortHash + " " + c0.Subject); err != nil {
 		t.Fatalf("click commit row: %v", err)
 	}
 	tt.Frame()
-	if _, ok := tt.Find("加载中…"); !ok {
+	if _, ok := tt.Find("Loading…"); !ok {
 		t.Fatal("expected immediate loading feedback when state.LoadingCommitSHA is set")
 	}
 
@@ -226,18 +226,18 @@ func TestProposal2_3_HistoryFilterCommitDetailActionsAndHistoryDiffStepper(t *te
 	}
 	sig.Set(sDetail)
 	tt.Frame()
-	if _, ok := tt.Find("复制 SHA"); !ok {
-		t.Fatal("expected 复制 SHA button in commit detail")
+	if _, ok := tt.Find("Copy SHA"); !ok {
+		t.Fatal("expected Copy SHA button in commit detail")
 	}
 
 	// Create branch at commit
-	if err := tt.Click("在此建分支"); err != nil {
-		t.Fatalf("click 在此建分支: %v", err)
+	if err := tt.Click("New Branch Here"); err != nil {
+		t.Fatalf("click New Branch Here: %v", err)
 	}
 	tt.Frame()
 	st.BranchNameInput.Set("hotfix/from-d83")
 	tt.Frame()
-	if err := tt.Click("在此提交创建分支"); err != nil {
+	if err := tt.Click("Create Branch Here"); err != nil {
 		t.Fatalf("confirm CreateBranchAt: %v", err)
 	}
 	tt.Frame()
@@ -251,9 +251,9 @@ func TestProposal2_3_HistoryFilterCommitDetailActionsAndHistoryDiffStepper(t *te
 		confirm string
 		got     *string
 	}{
-		{"Checkout", "确认 Checkout · MacBook Pro", &checkedOut},
-		{"Cherry-Pick", "确认 Cherry-Pick · MacBook Pro", &cherryPick},
-		{"Revert", "确认 Revert · MacBook Pro", &reverted},
+		{"Checkout", "Check Out · MacBook Pro", &checkedOut},
+		{"Cherry-Pick", "Cherry-pick · MacBook Pro", &cherryPick},
+		{"Revert", "Revert · MacBook Pro", &reverted},
 	} {
 		if err := tt.Click(tc.chip); err != nil {
 			t.Fatalf("click %s: %v", tc.chip, err)
@@ -276,14 +276,14 @@ func TestProposal2_3_HistoryFilterCommitDetailActionsAndHistoryDiffStepper(t *te
 	sig.Set(sHistDiff)
 	tt.Frame()
 
-	if _, ok := tt.Find("历史差异底栏"); !ok {
+	if _, ok := tt.Find("History diff bar"); !ok {
 		t.Fatal("expected read-only History Diff bottom stepper dock")
 	}
 	if _, ok := tt.Find("1 / 2"); !ok {
 		t.Fatal("expected 1 / 2 file counter in history diff stepper")
 	}
-	if err := tt.Click("下一个历史文件"); err != nil {
-		t.Fatalf("click 下一个历史文件: %v", err)
+	if err := tt.Click("Next file in commit"); err != nil {
+		t.Fatalf("click Next file in commit: %v", err)
 	}
 	tt.Frame()
 	if len(shownFiles) == 0 || shownFiles[len(shownFiles)-1].Path != "internal/b.go" || shownFiles[len(shownFiles)-1].Commit != c0.Hash {
@@ -331,16 +331,16 @@ func TestProposal2_4_ChangesDesktopOrderHunkUntrackedDiscardAmendPrefillAndAbort
 	}, 390, 916)
 	tt.Frame()
 
-	// 1. Desktop section order: 未暂存 ABOVE 已暂存!
-	unstagedRect, okU := tt.Find("全部暂存 (5)")
-	stagedRect, okS := tt.Find("全部取消 (2)")
+	// 1. Desktop section order: Unstaged ABOVE Staged!
+	unstagedRect, okU := tt.Find("Stage All (5)")
+	stagedRect, okS := tt.Find("Unstage All (2)")
 	if !okU || !okS || unstagedRect.Y >= stagedRect.Y {
-		t.Fatalf("expected 未暂存 above 已暂存, got unstaged=%+v(%v) staged=%+v(%v)", unstagedRect, okU, stagedRect, okS)
+		t.Fatalf("expected Unstaged above Staged, got unstaged=%+v(%v) staged=%+v(%v)", unstagedRect, okU, stagedRect, okS)
 	}
 
 	// 2. Conflict banner Abort MUST open SheetAbortConfirm (NOT call act.Abort on 1 tap!)
-	if err := tt.Click("中止操作"); err != nil {
-		t.Fatalf("click 中止操作: %v", err)
+	if err := tt.Click("Abort operation"); err != nil {
+		t.Fatalf("click Abort operation: %v", err)
 	}
 	tt.Frame()
 	if abortCalls != 0 {
@@ -349,7 +349,7 @@ func TestProposal2_4_ChangesDesktopOrderHunkUntrackedDiscardAmendPrefillAndAbort
 	if st.Sheet.Peek() != views.SheetAbortConfirm {
 		t.Fatalf("expected SheetAbortConfirm, got %v", st.Sheet.Peek())
 	}
-	if err := tt.Click("确认中止 · MacBook Pro"); err != nil {
+	if err := tt.Click("Abort · MacBook Pro"); err != nil {
 		t.Fatalf("confirm abort: %v", err)
 	}
 	tt.Frame()
@@ -357,16 +357,16 @@ func TestProposal2_4_ChangesDesktopOrderHunkUntrackedDiscardAmendPrefillAndAbort
 		t.Fatalf("expected 1 Abort call after confirmation, got %d", abortCalls)
 	}
 
-	// 3. Partial file row menu exposes BOTH 暂存其余未暂存改动 AND 取消暂存文件!
-	if err := tt.Click("文件操作 internal/remote/client.go"); err != nil {
+	// 3. Partial file row menu exposes BOTH Stage Remaining Changes AND Unstage File!
+	if err := tt.Click("File actions for internal/remote/client.go"); err != nil {
 		t.Fatalf("open file menu for partial file: %v", err)
 	}
 	tt.Frame()
-	if _, ok := tt.Find("暂存其余未暂存改动"); !ok {
-		t.Fatal("partial file menu missing 暂存其余未暂存改动")
+	if _, ok := tt.Find("Stage Remaining Changes"); !ok {
+		t.Fatal("partial file menu missing Stage Remaining Changes")
 	}
-	if err := tt.Click("取消暂存文件"); err != nil {
-		t.Fatalf("click 取消暂存文件 on partial file: %v", err)
+	if err := tt.Click("Unstage File"); err != nil {
+		t.Fatalf("click Unstage File on partial file: %v", err)
 	}
 	tt.Frame()
 	if len(stagedCalls) != 1 || stagedCalls[0] != "unstage:internal/remote/client.go" {
@@ -374,15 +374,15 @@ func TestProposal2_4_ChangesDesktopOrderHunkUntrackedDiscardAmendPrefillAndAbort
 	}
 
 	// 4. Untracked file discard via visible … button -> SheetDiscardConfirm -> act.Discard!
-	if err := tt.Click("文件操作 notes/scratch.txt"); err != nil {
+	if err := tt.Click("File actions for notes/scratch.txt"); err != nil {
 		t.Fatalf("open file menu for untracked file: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("删除未跟踪文件…"); err != nil {
-		t.Fatalf("click 删除未跟踪文件…: %v", err)
+	if err := tt.Click("Delete Untracked File…"); err != nil {
+		t.Fatalf("click Delete Untracked File…: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("确认删除 · MacBook Pro"); err != nil {
+	if err := tt.Click("Delete · MacBook Pro"); err != nil {
 		t.Fatalf("confirm untracked discard: %v", err)
 	}
 	tt.Frame()
@@ -396,7 +396,7 @@ func TestProposal2_4_ChangesDesktopOrderHunkUntrackedDiscardAmendPrefillAndAbort
 	sAmend.Error = "hook rejected commit"
 	sig.Set(sAmend)
 	tt.Frame()
-	if err := tt.Click("修改上次提交 (Amend)"); err != nil {
+	if err := tt.Click("Amend Last Commit"); err != nil {
 		t.Fatalf("click clean-tree Amend: %v", err)
 	}
 	tt.Frame()
@@ -412,7 +412,7 @@ func TestProposal2_4_ChangesDesktopOrderHunkUntrackedDiscardAmendPrefillAndAbort
 	st.CloseAllSheets()
 	tt.Frame()
 
-	// 6. Per-hunk Discard + Diff bottom dock 提交 (N) shortcut + Image PixelDiff reset across files
+	// 6. Per-hunk Discard + Diff bottom dock Commit (N) shortcut + Image PixelDiff reset across files
 	sDiff := s0
 	sDiff.File = mobile.File{Path: "internal/remote/session.go"}
 	sDiff.Diff = makeCodeDiff()
@@ -420,17 +420,17 @@ func TestProposal2_4_ChangesDesktopOrderHunkUntrackedDiscardAmendPrefillAndAbort
 	sig.Set(sDiff)
 	tt.Frame()
 
-	if _, ok := tt.Find("提交 (2)"); !ok {
-		t.Fatal("expected 提交 (2) shortcut button in Diff bottom dock")
+	if _, ok := tt.Find("Commit (2)"); !ok {
+		t.Fatal("expected Commit (2) shortcut button in Diff bottom dock")
 	}
-	if err := tt.Click("丢弃此段 #1"); err != nil {
-		t.Fatalf("click 丢弃此段 #1: %v", err)
+	if err := tt.Click("Discard hunk #1"); err != nil {
+		t.Fatalf("click Discard hunk #1: %v", err)
 	}
 	tt.Frame()
 	if st.Sheet.Peek() != views.SheetDiscardHunkConfirm {
 		t.Fatalf("expected SheetDiscardHunkConfirm, got %v", st.Sheet.Peek())
 	}
-	if err := tt.Click("确认丢弃代码段 · MacBook Pro"); err != nil {
+	if err := tt.Click("Discard Hunk · MacBook Pro"); err != nil {
 		t.Fatalf("confirm hunk discard: %v", err)
 	}
 	tt.Frame()
@@ -439,7 +439,7 @@ func TestProposal2_4_ChangesDesktopOrderHunkUntrackedDiscardAmendPrefillAndAbort
 	}
 
 	// Stepping to next file must reset PixelDiff=false
-	if err := tt.Click("下一个文件"); err != nil {
+	if err := tt.Click("Next file"); err != nil {
 		t.Fatalf("click next file: %v", err)
 	}
 	tt.Frame()
@@ -457,7 +457,7 @@ func TestProposal2_4_ChangesDesktopOrderHunkUntrackedDiscardAmendPrefillAndAbort
 	sig.Set(sTable)
 	st.OpenSheet(views.SheetTableOptions, sTable.Target)
 	tt.Frame()
-	if _, ok := tt.Find("主键：route_id"); !ok {
+	if _, ok := tt.Find("Key: route_id"); !ok {
 		t.Fatal("SheetTableOptions must render columns of active sheet 'routes', not hardcoded Sheets[0]")
 	}
 }
@@ -501,14 +501,14 @@ func TestProposal2_5_RefsTabStashesRemoteBranchAndDirtyStashAndSwitch(t *testing
 	tt.Frame()
 
 	// 1. Dirty worktree tapping non-current local branch opens Stash & Switch confirmation!
-	if err := tt.Click("本地分支 feat/other"); err != nil {
+	if err := tt.Click("Local branch feat/other"); err != nil {
 		t.Fatalf("click local branch feat/other: %v", err)
 	}
 	tt.Frame()
 	if st.Sheet.Peek() != views.SheetStashAndSwitchConfirm {
 		t.Fatalf("dirty branch switch must open SheetStashAndSwitchConfirm, got %v", st.Sheet.Peek())
 	}
-	if err := tt.Click("贮藏并切换 · MacBook Pro"); err != nil {
+	if err := tt.Click("Stash & Switch · MacBook Pro"); err != nil {
 		t.Fatalf("confirm Stash & Switch: %v", err)
 	}
 	tt.Frame()
@@ -517,8 +517,8 @@ func TestProposal2_5_RefsTabStashesRemoteBranchAndDirtyStashAndSwitch(t *testing
 	}
 
 	// 2. Local branch checked out in another worktree ("main") offers switching to that worktree!
-	if err := tt.Click("切换到工作树 main"); err != nil {
-		t.Fatalf("click 切换到工作树 main: %v", err)
+	if err := tt.Click("Open worktree main"); err != nil {
+		t.Fatalf("click Open worktree main: %v", err)
 	}
 	tt.Frame()
 	if selectedWT.Path != "/Users/dev/grove" {
@@ -528,13 +528,13 @@ func TestProposal2_5_RefsTabStashesRemoteBranchAndDirtyStashAndSwitch(t *testing
 	tt.Frame()
 
 	// 3. Save Stash, Apply Stash, Pop Stash, Drop Stash (with confirm)
-	if err := tt.Click("+ 保存贮藏"); err != nil {
-		t.Fatalf("click + 保存贮藏: %v", err)
+	if err := tt.Click("+ Stash Changes"); err != nil {
+		t.Fatalf("click + Stash Changes: %v", err)
 	}
 	tt.Frame()
 	st.StashMessageInput.Set("checkpoint")
 	tt.Frame()
-	if err := tt.Click("确认保存贮藏"); err != nil {
+	if err := tt.Click("Save Stash"); err != nil {
 		t.Fatalf("confirm SaveStash: %v", err)
 	}
 	tt.Frame()
@@ -542,20 +542,20 @@ func TestProposal2_5_RefsTabStashesRemoteBranchAndDirtyStashAndSwitch(t *testing
 		t.Fatalf("SaveStash = (%q, untrack=%v), want (checkpoint, true)", savedStash, savedUntrack)
 	}
 
-	if err := tt.Click("应用贮藏 0"); err != nil {
-		t.Fatalf("click 应用贮藏 0: %v", err)
+	if err := tt.Click("Apply stash 0"); err != nil {
+		t.Fatalf("click Apply stash 0: %v", err)
 	}
-	if err := tt.Click("弹出贮藏 0"); err != nil {
-		t.Fatalf("click 弹出贮藏 0: %v", err)
+	if err := tt.Click("Pop stash 0"); err != nil {
+		t.Fatalf("click Pop stash 0: %v", err)
 	}
-	if err := tt.Click("删除贮藏 0"); err != nil {
-		t.Fatalf("click 删除贮藏 0: %v", err)
+	if err := tt.Click("Drop stash 0"); err != nil {
+		t.Fatalf("click Drop stash 0: %v", err)
 	}
 	tt.Frame()
 	if st.Sheet.Peek() != views.SheetDropStashConfirm {
 		t.Fatalf("expected SheetDropStashConfirm, got %v", st.Sheet.Peek())
 	}
-	if err := tt.Click("确认删除贮藏 · MacBook Pro"); err != nil {
+	if err := tt.Click("Drop Stash · MacBook Pro"); err != nil {
 		t.Fatalf("confirm DropStash: %v", err)
 	}
 	tt.Frame()
@@ -568,7 +568,7 @@ func TestProposal2_5_RefsTabStashesRemoteBranchAndDirtyStashAndSwitch(t *testing
 	sClean.Changes = nil
 	sig.Set(sClean)
 	tt.Frame()
-	if err := tt.Click("远程分支 origin/release/1.0"); err != nil {
+	if err := tt.Click("Remote branch origin/release/1.0"); err != nil {
 		t.Fatalf("click remote branch: %v", err)
 	}
 	tt.Frame()
@@ -589,18 +589,18 @@ func TestProposal2_6_SheetStackPopToParent(t *testing.T) {
 	tt.Frame()
 
 	// Stack: SheetSync -> SheetPushConfirm -> Cancel pops back to SheetSync!
-	if err := tt.Click("仓库同步操作"); err != nil {
+	if err := tt.Click("Sync Repository"); err != nil {
 		t.Fatalf("open SheetSync: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("推送 2 个提交 · Push"); err != nil {
+	if err := tt.Click("Push (↑2)"); err != nil {
 		t.Fatalf("push SheetPushConfirm: %v", err)
 	}
 	tt.Frame()
 	if st.Sheet.Peek() != views.SheetPushConfirm || len(st.SheetStack) != 2 {
 		t.Fatalf("expected SheetPushConfirm depth 2, got sheet=%v stack=%v", st.Sheet.Peek(), st.SheetStack)
 	}
-	if err := tt.Click("取消"); err != nil {
+	if err := tt.Click("Cancel"); err != nil {
 		t.Fatalf("cancel SheetPushConfirm: %v", err)
 	}
 	tt.Frame()
@@ -617,14 +617,14 @@ func TestProposal2_6_SheetStackPopToParent(t *testing.T) {
 		t.Fatalf("open SheetHostDetail: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("移除这台电脑…"); err != nil {
+	if err := tt.Click("Remove Computer…"); err != nil {
 		t.Fatalf("open SheetRemoveHostConfirm: %v", err)
 	}
 	tt.Frame()
 	if len(st.SheetStack) != 3 {
 		t.Fatalf("expected stack depth 3, got %v", st.SheetStack)
 	}
-	if err := tt.Click("取消"); err != nil {
+	if err := tt.Click("Cancel"); err != nil {
 		t.Fatalf("cancel remove host: %v", err)
 	}
 	tt.Frame()
@@ -651,18 +651,18 @@ func TestProposal2_7_UnfoldedDefaultWidthUnlocksSplitDiffAndInlineCommitDockAndB
 	}, 838, 945)
 	tt.Frame()
 
-	// 1. Default 838dp unfolded width leaves 561dp >= 560dp -> Split Diff ("修改前" / "修改后") is active by default!
-	if _, ok := tt.Find("修改前"); !ok {
-		t.Fatal("838dp unfolded default must unlock Split Diff with '修改前' header")
+	// 1. Default 838dp unfolded width leaves 561dp >= 560dp -> Split Diff ("Before" / "After") is active by default!
+	if _, ok := tt.Find("Before"); !ok {
+		t.Fatal("838dp unfolded default must unlock Split Diff with 'Before' header")
 	}
-	if _, ok := tt.Find("修改后"); !ok {
-		t.Fatal("838dp unfolded default must unlock Split Diff with '修改后' header")
+	if _, ok := tt.Find("After"); !ok {
+		t.Fatal("838dp unfolded default must unlock Split Diff with 'After' header")
 	}
 	// 2. Inline Commit Dock is mounted in right pane and collapsible!
-	if _, ok := tt.Find("提交说明"); !ok {
+	if _, ok := tt.Find("Commit message"); !ok {
 		t.Fatal("expected inline Commit Dock TextArea in Unfolded right pane")
 	}
-	if err := tt.Click("收起提交栏"); err != nil {
+	if err := tt.Click("Collapse commit bar"); err != nil {
 		t.Fatalf("collapse inline commit dock: %v", err)
 	}
 	tt.Frame()
@@ -673,7 +673,7 @@ func TestProposal2_7_UnfoldedDefaultWidthUnlocksSplitDiffAndInlineCommitDockAndB
 	// 3. Dragging splitter < 160dp on TabRefs (non-diff tab) MUST NOT create ghost FocusDiff!
 	st.Tab.Set(views.TabRefs)
 	tt.Frame()
-	splitRect, ok := tt.Find("调整列表宽度")
+	splitRect, ok := tt.Find("Resize list")
 	if !ok {
 		t.Fatal("splitter not found on TabRefs")
 	}
@@ -706,8 +706,8 @@ func TestAstra1_CommitTogglesResetOnRepoAndBranchHeadChangeAndShowBranchPushCoun
 	st.SaveDraft(s0.Target.Key, "ship it")
 	st.CommitPush.Set(true)
 	tt.Frame()
-	if _, ok := tt.Find("提交并推送 MacBook Pro · origin/main (↑3)"); !ok {
-		t.Fatal("expected submit button '提交并推送 MacBook Pro · origin/main (↑3)'")
+	if _, ok := tt.Find("Commit & Push on MacBook Pro · origin/main (↑3)"); !ok {
+		t.Fatal("expected submit button 'Commit & Push on MacBook Pro · origin/main (↑3)'")
 	}
 
 	// New branch without upstream -> button shows host, origin/<branch> & full branch history scope
@@ -723,8 +723,8 @@ func TestAstra1_CommitTogglesResetOnRepoAndBranchHeadChangeAndShowBranchPushCoun
 	}
 	st.CommitPush.Set(true)
 	tt.Frame()
-	if _, ok := tt.Find("提交并发布 MacBook Pro · origin/feat/x（推送整条分支历史）"); !ok {
-		t.Fatal("expected submit button '提交并发布 MacBook Pro · origin/feat/x（推送整条分支历史）'")
+	if _, ok := tt.Find("Commit & Publish on MacBook Pro · origin/feat/x (full history)"); !ok {
+		t.Fatal("expected submit button 'Commit & Publish on MacBook Pro · origin/feat/x (full history)'")
 	}
 
 	// 2. Same-repo HEAD change resets CommitAmend & CommitPush!
@@ -743,7 +743,7 @@ func TestAstra1_CommitTogglesResetOnRepoAndBranchHeadChangeAndShowBranchPushCoun
 	st.CommitPush.Set(true)
 	st.DrawerOpen.Set(true)
 	tt.Frame()
-	if err := tt.Click("查看改动 gridiff main"); err != nil {
+	if err := tt.Click("View changes for gridiff main"); err != nil {
 		t.Fatalf("click dirty badge on gridiff: %v", err)
 	}
 	tt.Frame()
@@ -754,11 +754,11 @@ func TestAstra1_CommitTogglesResetOnRepoAndBranchHeadChangeAndShowBranchPushCoun
 	// 4. PushDisabledReason surfaces clearly when !CanPush
 	sNoPush := s0
 	sNoPush.CanPush = false
-	sNoPush.PushDisabledReason = "需要未落后且同名的 origin 上游分支"
+	sNoPush.PushDisabledReason = "A matching up-to-date branch on origin is required"
 	sig.Set(sNoPush)
 	st.PendingTarget.Set(app.RepoKey{})
 	tt.Frame()
-	if _, ok := tt.Find("需要未落后且同名的 origin 上游分支"); !ok {
+	if _, ok := tt.Find("A matching up-to-date branch on origin is required"); !ok {
 		t.Fatal("expected PushDisabledReason visible in inline commit dock")
 	}
 }
@@ -796,7 +796,7 @@ func TestAstra2_HistoryFilterResetsScrollAndQueuesWhileLoadingOrBusy(t *testing.
 	if st.GraphScroll.Y() < 100 {
 		t.Fatalf("expected GraphScroll.Y > 100, got %v", st.GraphScroll.Y())
 	}
-	if err := tt.Click("搜索提交历史"); err != nil {
+	if err := tt.Click("Search commit history"); err != nil {
 		t.Fatalf("focus history search: %v", err)
 	}
 	tt.Frame()
@@ -834,11 +834,11 @@ func TestAstra3_LoadingCommitSHAClearsOnRejection(t *testing.T) {
 	}, 390, 844)
 	tt.Frame()
 
-	if err := tt.Click("提交 " + c0.ShortHash + " " + c0.Subject); err != nil {
+	if err := tt.Click("Commit " + c0.ShortHash + " " + c0.Subject); err != nil {
 		t.Fatalf("click commit row: %v", err)
 	}
 	tt.Frame()
-	if _, stuck := tt.Find("加载中…"); stuck {
+	if _, stuck := tt.Find("Loading…"); stuck {
 		t.Fatal("rejected/offline Detail call must not stick on loading state when state.LoadingCommitSHA is empty")
 	}
 }
@@ -854,7 +854,7 @@ func TestAstra4_UnfoldedFocusPreservedAcrossCommitDetailArrival(t *testing.T) {
 	}, 838, 945)
 	tt.Frame()
 
-	if err := tt.Click("搜索提交历史"); err != nil {
+	if err := tt.Click("Search commit history"); err != nil {
 		t.Fatalf("focus history search: %v", err)
 	}
 	tt.Frame()
@@ -886,7 +886,7 @@ func TestAstra4_UnfoldedFocusPreservedAcrossCommitDetailArrival(t *testing.T) {
 	// Also verify Unfolded inline Commit Dock TextArea preserves focus when a Diff file arrives!
 	st.Tab.Set(views.TabChanges)
 	tt.Frame()
-	if err := tt.Click("提交说明"); err != nil {
+	if err := tt.Click("Commit message"); err != nil {
 		t.Fatalf("focus inline commit textarea: %v", err)
 	}
 	tt.Frame()
@@ -933,7 +933,7 @@ func TestAstra5_DrawerDirtyBadgeClearsHistoryFileAndQueuesWhenBusy(t *testing.T)
 	// Open Drawer and tap same-repo dirty badge while viewing history file + Busy!
 	st.DrawerOpen.Set(true)
 	tt.Frame()
-	if err := tt.Click("置顶 查看改动 grove feat/reconnect"); err != nil {
+	if err := tt.Click("Pinned View changes for grove feat/reconnect"); err != nil {
 		t.Fatalf("click same-repo dirty badge: %v", err)
 	}
 	tt.Frame()
@@ -944,7 +944,7 @@ func TestAstra5_DrawerDirtyBadgeClearsHistoryFileAndQueuesWhenBusy(t *testing.T)
 	if len(showCalls) != 0 {
 		t.Fatalf("expected deferred ShowFile clear while Busy, got %+v", showCalls)
 	}
-	if _, leaked := tt.Find("历史差异底栏"); leaked {
+	if _, leaked := tt.Find("History diff bar"); leaked {
 		t.Fatal("history commit file must never render inside TabChanges")
 	}
 
@@ -990,21 +990,21 @@ func TestAstra6_SheetCommitStaleTargetAfterHookFailureRequiresExplicitRecheck(t 
 	if got := st.DraftText.Peek(); got != "feat: hook test" {
 		t.Fatalf("draft lost after hook failure: %q", got)
 	}
-	if _, ok := tt.Find("仓库状态已变更，请重新核对后再提交"); !ok {
+	if _, ok := tt.Find("The repository changed. Review it again before committing."); !ok {
 		t.Fatal("expected stale-target notice inside SheetCommit")
 	}
-	_ = tt.Click("仅提交 feat/reconnect · MacBook Pro")
+	_ = tt.Click("Commit feat/reconnect · MacBook Pro")
 	tt.Frame()
 	if len(submitted) != 0 {
 		t.Fatalf("stale target submit must be blocked before explicit refresh, got %+v", submitted)
 	}
 
-	// Explicit user click on 重新核对并刷新目标 updates captured target and allows commit!
-	if err := tt.Click("重新核对并刷新目标"); err != nil {
-		t.Fatalf("click 重新核对并刷新目标: %v", err)
+	// Explicit user click on Refresh and Review updates captured target and allows commit!
+	if err := tt.Click("Refresh and Review"); err != nil {
+		t.Fatalf("click Refresh and Review: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("仅提交 feat/reconnect · MacBook Pro"); err != nil {
+	if err := tt.Click("Commit feat/reconnect · MacBook Pro"); err != nil {
 		t.Fatalf("click submit after target refresh: %v", err)
 	}
 	tt.Frame()
@@ -1032,10 +1032,10 @@ func TestAstra7_CanAmendGuardAndVerifiedHeadMessageWithRetry(t *testing.T) {
 	}, 390, 916)
 	tt.Frame()
 
-	if _, ok := tt.Find("修改上次提交 (Amend)"); ok {
+	if _, ok := tt.Find("Amend Last Commit"); ok {
 		t.Fatal("CanAmend=false must block 0-staged Amend entry on clean worktree")
 	}
-	if _, ok := tt.Find("当前分支无可改写的未推送提交。"); !ok {
+	if _, ok := tt.Find("No unpushed commits to amend."); !ok {
 		t.Fatal("expected concise CanAmend=false reason on clean worktree")
 	}
 
@@ -1043,7 +1043,7 @@ func TestAstra7_CanAmendGuardAndVerifiedHeadMessageWithRetry(t *testing.T) {
 	sErr := s0
 	sErr.CanAmend = true
 	sErr.HeadMessage = ""
-	sErr.HeadMessageError = "读取上次提交说明失败"
+	sErr.HeadMessageError = "Could not read the last commit message"
 	sig.Set(sErr)
 	st.SaveDraft(sErr.Target.Key, "user draft")
 	st.OpenSheet(views.SheetCommit, sErr.Target)
@@ -1053,7 +1053,7 @@ func TestAstra7_CanAmendGuardAndVerifiedHeadMessageWithRetry(t *testing.T) {
 	if got := st.DraftText.Peek(); got != "user draft" {
 		t.Fatalf("HeadMessageError must not clobber draft, got %q", got)
 	}
-	if err := tt.Click("重试读取上次提交说明"); err != nil {
+	if err := tt.Click("Retry loading the last commit message"); err != nil {
 		t.Fatalf("click HeadMessage retry: %v", err)
 	}
 	tt.Frame()
@@ -1169,14 +1169,14 @@ func TestAstra9_PrunableWorktreesDisabledAndInvalidSelectClearsPendingTarget(t *
 	}, 390, 916)
 	tt.Frame()
 
-	// Prunable worktree shows 可清理 badge and is NOT clickable, and dead/wt branch must NOT show "切换到工作树 dead/wt".
-	if _, ok := tt.Find("可清理"); !ok {
-		t.Fatal("expected 可清理 badge on prunable worktree")
+	// Prunable worktree shows Prunable badge and is NOT clickable, and dead/wt branch must NOT show "Open worktree dead/wt".
+	if _, ok := tt.Find("Prunable"); !ok {
+		t.Fatal("expected Prunable badge on prunable worktree")
 	}
-	if _, bad := tt.Find("切换到工作树 dead/wt"); bad {
+	if _, bad := tt.Find("Open worktree dead/wt"); bad {
 		t.Fatal("app.FindBranchWorktree must exclude prunable worktrees")
 	}
-	_ = tt.Click("工作树 dead/wt")
+	_ = tt.Click("Worktree dead/wt")
 	tt.Frame()
 	if len(selects) != 0 {
 		t.Fatalf("clicking prunable worktree must not call Select, got %+v", selects)
@@ -1189,7 +1189,7 @@ func TestAstra9_PrunableWorktreesDisabledAndInvalidSelectClearsPendingTarget(t *
 	}
 	sErr := s0
 	sErr.Loading = true
-	sErr.Error = "目标仓库不存在"
+	sErr.Error = "Repository not found"
 	sig.Set(sErr)
 	tt.Frame()
 	if st.PendingTarget.Peek().Path != "" {
@@ -1227,7 +1227,7 @@ func TestAstra11_StashErrorAndPushDisabledReasonSurfaced(t *testing.T) {
 	s0.Stashes = nil
 	s0.StashError = "git stash list failed: permission denied"
 	s0.CanPush = false
-	s0.PushDisabledReason = "远端无 origin 上游"
+	s0.PushDisabledReason = "No upstream on origin"
 	sig := ui.NewSignalFunc(s0, nil)
 	st := views.NewUIState(true)
 	st.Tab.Set(views.TabRefs)
@@ -1237,16 +1237,16 @@ func TestAstra11_StashErrorAndPushDisabledReasonSurfaced(t *testing.T) {
 	}, 390, 916)
 	tt.Frame()
 
-	if _, ok := tt.Find("贮藏列表加载失败：git stash list failed: permission denied"); !ok {
+	if _, ok := tt.Find("Could not load stashes: git stash list failed: permission denied"); !ok {
 		t.Fatal("expected StashError surfaced cleanly in TabRefs")
 	}
-	if _, wrong := tt.Find("暂无贮藏记录"); wrong {
+	if _, wrong := tt.Find("No stashes"); wrong {
 		t.Fatal("must not show empty stashes message when StashError is present")
 	}
 
 	st.OpenSheet(views.SheetSync, s0.Target)
 	tt.Frame()
-	if _, ok := tt.Find("远端无 origin 上游"); !ok {
+	if _, ok := tt.Find("No upstream on origin"); !ok {
 		t.Fatal("expected PushDisabledReason surfaced in SheetSync")
 	}
 }
@@ -1493,12 +1493,12 @@ func TestAstraR2_2_AmendClearsPushAndNeverResurrectsAcrossBusyOrHookFailure(t *t
 
 			// On Compact SheetCommit, explicitly refresh stale target, then submit -> must submit amend=true, push=false!
 			if tc.w < views.UnfoldedBreakpoint {
-				if err := tt.Click("重新核对并刷新目标"); err != nil {
+				if err := tt.Click("Refresh and Review"); err != nil {
 					t.Fatalf("refresh stale target: %v", err)
 				}
 				tt.Frame()
 			}
-			if err := tt.Click("修改提交 feat/reconnect · MacBook Pro"); err != nil {
+			if err := tt.Click("Amend feat/reconnect · MacBook Pro"); err != nil {
 				t.Fatalf("submit amended retry: %v", err)
 			}
 			tt.Frame()
@@ -1533,7 +1533,7 @@ func TestAstraR2_3_OfflineHistoryFilterAndClearHistoryFileConvergeOnReconnectAnd
 		}, 390, 844)
 		tt.Frame()
 
-		if err := tt.Click("搜索提交历史"); err != nil {
+		if err := tt.Click("Search commit history"); err != nil {
 			t.Fatalf("focus search: %v", err)
 		}
 		tt.Frame()
@@ -1587,7 +1587,7 @@ func TestAstraR2_3_OfflineHistoryFilterAndClearHistoryFileConvergeOnReconnectAnd
 		// Tap same-repo dirty badge while offline & viewing history file.
 		st.DrawerOpen.Set(true)
 		tt.Frame()
-		if err := tt.Click("置顶 查看改动 grove feat/reconnect"); err != nil {
+		if err := tt.Click("Pinned View changes for grove feat/reconnect"); err != nil {
 			t.Fatalf("click dirty badge: %v", err)
 		}
 		tt.Frame()
@@ -1599,8 +1599,8 @@ func TestAstraR2_3_OfflineHistoryFilterAndClearHistoryFileConvergeOnReconnectAnd
 		sStillHist.CanWrite = true
 		sig.Set(sStillHist)
 		tt.Frame()
-		_ = tt.Click("继续操作")
-		_ = tt.Click("中止操作")
+		_ = tt.Click("Continue operation")
+		_ = tt.Click("Abort operation")
 		tt.Frame()
 		if continues != 0 || st.SheetOpen.Peek() {
 			t.Fatalf("Continue/Abort must stay blocked while File.Commit != \"\"; continues=%d sheetOpen=%v", continues, st.SheetOpen.Peek())
@@ -1629,7 +1629,7 @@ func TestAstraR2_4_SelectSyncErrorClearsPendingTargetShowsToastAndNeverFreezes(t
 
 	act := mobile.Actions{
 		Select: func(app.RepoKey) error {
-			return errors.New("正在执行其他操作，暂无法切换仓库")
+			return errors.New("Wait for the current operation to finish before switching repositories.")
 		},
 	}
 	tt := ui.NewTester(func() {
@@ -1648,7 +1648,7 @@ func TestAstraR2_4_SelectSyncErrorClearsPendingTargetShowsToastAndNeverFreezes(t
 	if st.LastRepoKey.Peek() != origSaved || len(diskSaves) != 0 {
 		t.Fatalf("rejected Select must not overwrite LastRepoKey: sig=%+v disk=%+v", st.LastRepoKey.Peek(), diskSaves)
 	}
-	if _, found := tt.Find("正在执行其他操作，暂无法切换仓库"); !found {
+	if _, found := tt.Find("Wait for the current operation to finish before switching repositories."); !found {
 		t.Fatal("expected Select error message surfaced as toast")
 	}
 }
@@ -1678,27 +1678,27 @@ func TestAstraR2_6_And_7_TagCollidingLocalBranchAndUnfoldedStashErrorOverview(t 
 	}, 838, 945)
 	tt.Frame()
 
-	// Item 7: Unfolded Refs overview displays 无法读取 instead of 0 条 when StashError != ""!
-	if _, ok := tt.Find("无法读取"); !ok {
-		t.Fatal("Unfolded Refs overview must display '无法读取' when StashError is non-empty")
+	// An unreadable stash list must not look like an empty list.
+	if _, ok := tt.Find("Unavailable"); !ok {
+		t.Fatal("Unfolded Refs overview must display 'Unavailable' when StashError is non-empty")
 	}
-	if _, bad := tt.Find("0 条"); bad {
-		t.Fatal("Unfolded Refs overview must NOT display '0 条' when StashError is non-empty")
+	if _, bad := tt.Find("0 saved"); bad {
+		t.Fatal("Unfolded Refs overview must NOT display '0 saved' when StashError is non-empty")
 	}
 
 	// Item 6: Tag-colliding local branch passes FullRef on Switch and normalized CheckoutLocalName on Delete!
-	if err := tt.Click("本地分支 heads/topic"); err != nil {
+	if err := tt.Click("Local branch heads/topic"); err != nil {
 		t.Fatalf("click tag-colliding local branch: %v", err)
 	}
 	tt.Frame()
 	if switchedRef != "refs/heads/topic" {
 		t.Fatalf("Switch ref = %q, want refs/heads/topic", switchedRef)
 	}
-	if err := tt.Click("删除分支 heads/topic"); err != nil {
+	if err := tt.Click("Delete branch heads/topic"); err != nil {
 		t.Fatalf("click delete tag-colliding branch: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("确认删除分支 · MacBook Pro"); err != nil {
+	if err := tt.Click("Delete Branch · MacBook Pro"); err != nil {
 		t.Fatalf("confirm delete branch: %v", err)
 	}
 	tt.Frame()
@@ -1727,21 +1727,21 @@ func TestAstraR3_1_DeleteBranchPassesExactFullRefForLiteralAndNormalBranches(t *
 	tt.Frame()
 
 	// 1. Delete normal branch "topic" -> exact FullRef "refs/heads/topic"
-	if err := tt.Click("删除分支 topic"); err != nil {
+	if err := tt.Click("Delete branch topic"); err != nil {
 		t.Fatalf("click delete topic: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("确认删除分支 · MacBook Pro"); err != nil {
+	if err := tt.Click("Delete Branch · MacBook Pro"); err != nil {
 		t.Fatalf("confirm delete topic: %v", err)
 	}
 	tt.Frame()
 
 	// 2. Delete literal "refs/heads/topic" branch -> exact FullRef "refs/heads/refs/heads/topic" (never stripped!)
-	if err := tt.Click("删除分支 refs/heads/topic"); err != nil {
+	if err := tt.Click("Delete branch refs/heads/topic"); err != nil {
 		t.Fatalf("click delete literal refs/heads/topic: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("确认删除分支 · MacBook Pro"); err != nil {
+	if err := tt.Click("Delete Branch · MacBook Pro"); err != nil {
 		t.Fatalf("confirm delete literal refs/heads/topic: %v", err)
 	}
 	tt.Frame()
@@ -1859,7 +1859,7 @@ func TestAstraR3_3_PendingHistoryFilterSurvivesSuspendAndConvergesOnResumeReconn
 	tt.Frame()
 
 	// Enter History search while offline
-	if err := tt.Click("搜索提交历史"); err != nil {
+	if err := tt.Click("Search commit history"); err != nil {
 		t.Fatalf("focus history search: %v", err)
 	}
 	tt.Frame()
@@ -2032,7 +2032,7 @@ func TestAstraR4_1_CreateWorktreeQuickSelectPreservesExactFullRefAndClearsOnEdit
 	if st.WTBranchInput.Peek() != "refs/heads/topic" || st.WTBranchRef.Peek() != "refs/heads/refs/heads/topic" {
 		t.Fatalf("chip click state = (input=%q, ref=%q), want (refs/heads/topic, refs/heads/refs/heads/topic)", st.WTBranchInput.Peek(), st.WTBranchRef.Peek())
 	}
-	if err := tt.Click("创建工作树"); err != nil {
+	if err := tt.Click("Create Worktree"); err != nil {
 		t.Fatalf("submit create worktree: %v", err)
 	}
 	tt.Frame()
@@ -2040,7 +2040,7 @@ func TestAstraR4_1_CreateWorktreeQuickSelectPreservesExactFullRefAndClearsOnEdit
 		t.Fatalf("expected exact FullRef refs/heads/refs/heads/topic with newBranch=false, got %+v", calls)
 	}
 
-	// 2. Toggling "同时新建分支" ON clears stored FullRef (and toggling OFF again must not resurrect it).
+	// 2. Toggling "Create a new branch" ON clears stored FullRef (and toggling OFF again must not resurrect it).
 	st.WTBranchInput.Set("")
 	st.WTPathInput.Set("")
 	st.WTNewBranch.Set(true)
@@ -2051,24 +2051,24 @@ func TestAstraR4_1_CreateWorktreeQuickSelectPreservesExactFullRefAndClearsOnEdit
 		t.Fatalf("click literal chip (toggle case): %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("同时新建分支"); err != nil {
-		t.Fatalf("toggle 同时新建分支 ON: %v", err)
+	if err := tt.Click("Create a new branch"); err != nil {
+		t.Fatalf("toggle Create a new branch ON: %v", err)
 	}
 	tt.Frame()
 	if !st.WTNewBranch.Peek() {
-		t.Fatal("expected WTNewBranch=true after toggling 同时新建分支 ON")
+		t.Fatal("expected WTNewBranch=true after toggling Create a new branch ON")
 	}
 	if st.WTBranchRef.Peek() != "" {
-		t.Fatalf("toggling 同时新建分支 ON must clear WTBranchRef, got %q", st.WTBranchRef.Peek())
+		t.Fatalf("toggling Create a new branch ON must clear WTBranchRef, got %q", st.WTBranchRef.Peek())
 	}
-	if err := tt.Click("同时新建分支"); err != nil {
-		t.Fatalf("toggle 同时新建分支 OFF: %v", err)
+	if err := tt.Click("Create a new branch"); err != nil {
+		t.Fatalf("toggle Create a new branch OFF: %v", err)
 	}
 	tt.Frame()
 	if st.WTNewBranch.Peek() {
-		t.Fatal("expected WTNewBranch=false after toggling 同时新建分支 OFF")
+		t.Fatal("expected WTNewBranch=false after toggling Create a new branch OFF")
 	}
-	if err := tt.Click("创建工作树"); err != nil {
+	if err := tt.Click("Create Worktree"); err != nil {
 		t.Fatalf("submit after toggle OFF: %v", err)
 	}
 	tt.Frame()
@@ -2087,15 +2087,15 @@ func TestAstraR4_1_CreateWorktreeQuickSelectPreservesExactFullRefAndClearsOnEdit
 		t.Fatalf("click literal chip (type case): %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("工作树分支名"); err != nil {
-		t.Fatalf("focus 工作树分支名: %v", err)
+	if err := tt.Click("Worktree branch name"); err != nil {
+		t.Fatalf("focus Worktree branch name: %v", err)
 	}
 	tt.Type("-custom")
 	tt.Frame()
 	if st.WTBranchRef.Peek() != "" {
-		t.Fatalf("typing into 工作树分支名 must clear WTBranchRef, got %q", st.WTBranchRef.Peek())
+		t.Fatalf("typing into Worktree branch name must clear WTBranchRef, got %q", st.WTBranchRef.Peek())
 	}
-	if err := tt.Click("创建工作树"); err != nil {
+	if err := tt.Click("Create Worktree"); err != nil {
 		t.Fatalf("submit after typing: %v", err)
 	}
 	tt.Frame()

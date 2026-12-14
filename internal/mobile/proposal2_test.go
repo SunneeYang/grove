@@ -390,7 +390,7 @@ func TestPeerPullStrategiesAndRemoteSwitch(t *testing.T) {
 	s = idle(t, c, false)
 	a.Switch(s.Target, "main")
 	s = idle(t, c, true)
-	if !strings.Contains(s.Error, "工作树") {
+	if !strings.Contains(s.Error, "worktree") {
 		t.Fatalf("expected worktree error on Switch, got %q", s.Error)
 	}
 }
@@ -873,7 +873,7 @@ func TestPrunableWorktreeAmbiguousRemoteAndInvalidSelect(t *testing.T) {
 	f.mu.Unlock()
 	a.Select(app.RepoKey{HostID: app.LocalHostID, Path: "/repo/prunable-wt"})
 	s = f.Snapshot()
-	if !strings.Contains(s.Error, "失效") {
+	if !strings.Contains(s.Error, "no longer available") {
 		t.Fatalf("prunable worktree Select did not report clear error: %q", s.Error)
 	}
 }

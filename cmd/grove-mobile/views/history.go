@@ -33,17 +33,17 @@ func renderHistoryPane(p theme.Palette, read func() mobile.State, act mobile.Act
 			).Children(func() {
 				icSearch.at(14, p.TextMuted)
 				ui.TextInput(st.HistorySearchInput).
-					Placeholder("搜索提交信息 / SHA…").
+					Placeholder("Search commits or SHA…").
 					OnChange(func() {
 						applyFilter(ui.Untrack(read).HistoryFilter.CurrentBranchOnly)
 					}).
 					OnSubmit(func() {
 						applyFilter(ui.Untrack(read).HistoryFilter.CurrentBranchOnly)
 					}).
-					Label("搜索提交历史").
+					Label("Search commit history").
 					Style(s.Grow(1), s.MinWidth(0), s.FontSize(13), s.TextColor(p.TextPrimary), s.Background(s.Transparent))
 				ui.Show(func() bool { return st.HistorySearchInput.Get() != "" }, func() {
-					iconBtn(p, icClose, 14, p.TextSecondary, "清空历史搜索", false, func() {
+					iconBtn(p, icClose, 14, p.TextSecondary, "Clear history search", false, func() {
 						st.HistorySearchInput.Set("")
 						applyFilter(ui.Untrack(read).HistoryFilter.CurrentBranchOnly)
 					})
@@ -57,7 +57,7 @@ func renderHistoryPane(p theme.Palette, read func() mobile.State, act mobile.Act
 				busy := state.Loading || state.Busy != ""
 				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
 					ui.Box().Disabled(busy).Style(s.Disabled(s.Opacity(0.42))).Children(func() {
-						controlChip(p, "全部分支", !curOnly, func() {
+						controlChip(p, "All Branches", !curOnly, func() {
 							if busy {
 								return
 							}
@@ -66,7 +66,7 @@ func renderHistoryPane(p theme.Palette, read func() mobile.State, act mobile.Act
 						})
 					})
 					ui.Box().Disabled(busy).Style(s.Disabled(s.Opacity(0.42))).Children(func() {
-						controlChip(p, "当前分支", curOnly, func() {
+						controlChip(p, "Current Branch", curOnly, func() {
 							if busy {
 								return
 							}
@@ -76,7 +76,7 @@ func renderHistoryPane(p theme.Palette, read func() mobile.State, act mobile.Act
 					})
 					if state.LoadingHistory {
 						ui.Box().Style(s.Grow(1))
-						ui.Text("加载中…").Style(s.FontSize(11), s.TextColor(p.TextMuted), s.SingleLine(true))
+						ui.Text("Loading…").Style(s.FontSize(11), s.TextColor(p.TextMuted), s.SingleLine(true))
 					}
 				})
 			})
@@ -94,7 +94,7 @@ func renderHistoryPane(p theme.Palette, read func() mobile.State, act mobile.Act
 
 func historyListView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, unfolded bool) {
 	if state.Target.Key.Path == "" {
-		renderNoRepoEmptyState(p, st, state, icTabHistory, "选择仓库查看提交历史")
+		renderNoRepoEmptyState(p, st, state, icTabHistory, "Select a repository to see its history")
 		return
 	}
 
@@ -104,10 +104,10 @@ func historyListView(p theme.Palette, st *UIState, state mobile.State, act mobil
 	}
 	if len(state.Graph) == 0 {
 		if strings.TrimSpace(state.HistoryFilter.Search) != "" || state.HistoryFilter.CurrentBranchOnly {
-			emptyState(p, icSearch, "没有匹配的提交记录", "尝试清空搜索词或切换为「全部分支」。")
+			emptyState(p, icSearch, "No matching commits", "Clear the search or switch to All Branches.")
 			if act.FilterHistory != nil {
 				ui.Row().Style(s.Width(s.Fill), s.Padding(0, 16, 16, 16), s.Justify(s.Center)).Children(func() {
-					secondaryBtn(p, "重置筛选", state.Loading || state.Busy != "", func() {
+					secondaryBtn(p, "Reset filters", state.Loading || state.Busy != "", func() {
 						st.HistorySearchInput.Set("")
 						st.QueueHistoryFilter(state, act, mobile.HistoryFilter{})
 					})
@@ -115,10 +115,10 @@ func historyListView(p theme.Palette, st *UIState, state mobile.State, act mobil
 			}
 			return
 		}
-		emptyState(p, icTabHistory, "暂无提交记录", "点击加载历史或切换其他分支。")
+		emptyState(p, icTabHistory, "No commits yet", "Load the history or select another branch.")
 		if act.History != nil {
 			ui.Row().Style(s.Width(s.Fill), s.Padding(0, 16, 16, 16), s.Justify(s.Center)).Children(func() {
-				secondaryBtn(p, "加载提交历史", state.LoadingHistory, func() {
+				secondaryBtn(p, "Load History", state.LoadingHistory, func() {
 					act.History(state.Target, false)
 				})
 			})
@@ -148,7 +148,7 @@ func historyListView(p theme.Palette, st *UIState, state mobile.State, act mobil
 			if selected || loadingThis {
 				bg = p.AccentSubtle
 			}
-			ui.ButtonBase().Label("提交 "+c.ShortHash+" "+c.Subject).AccessSelected(selected).
+			ui.ButtonBase().Label("Commit "+c.ShortHash+" "+c.Subject).AccessSelected(selected).
 				OnClick(func() {
 					hooks.selection()
 					if act.Detail != nil {
@@ -178,7 +178,7 @@ func historyListView(p theme.Palette, st *UIState, state mobile.State, act mobil
 								s.SingleLine(true), s.Ellipsis("…"),
 							)
 							if loadingThis {
-								pillBadge(p, "加载中…", p.Accent, p.AccentSubtle)
+								pillBadge(p, "Loading…", p.Accent, p.AccentSubtle)
 							}
 						})
 						ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.MinWidth(0)).Children(func() {
@@ -231,9 +231,9 @@ func historyListView(p theme.Palette, st *UIState, state mobile.State, act mobil
 				s.Width(s.Fill), s.MinHeight(48), s.Padding(6, 14), s.Align(s.Center), s.Justify(s.Center),
 				s.NoShrink(true), s.Background(p.BgPane), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline),
 			).Children(func() {
-				label := "加载更多（200 条）"
+				label := "Load 200 more"
 				if state.LoadingHistory {
-					label = "正在加载…"
+					label = "Loading…"
 				}
 				secondaryBtn(p, label, state.LoadingHistory, func() {
 					if act.History != nil {
@@ -275,8 +275,8 @@ func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobi
 	if loadingSHA != "" && (c == nil || c.Hash != loadingSHA) {
 		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(16, 16), s.Gap(8)).Children(func() {
 			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-				pillBadge(p, "加载中…", p.Accent, p.AccentSubtle)
-				ui.Text("正在加载提交 "+ShortSHA(loadingSHA)+" 详情…").Style(
+				pillBadge(p, "Loading…", p.Accent, p.AccentSubtle)
+				ui.Text("Loading commit "+ShortSHA(loadingSHA)+"…").Style(
 					s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(p.TextSecondary),
 				)
 			})
@@ -285,11 +285,11 @@ func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobi
 		return
 	}
 	if c == nil {
-		desc := "点击提交记录查看详情和只读文件差异。"
+		desc := "Tap a commit to see its details and read-only diffs."
 		if unfolded {
-			desc = "在左侧提交图中点击任意提交，查看详情和只读文件差异。"
+			desc = "Select a commit in the graph to see its details and read-only diffs."
 		}
-		emptyState(p, icTabHistory, "选择一次提交", desc)
+		emptyState(p, icTabHistory, "Select a commit", desc)
 		return
 	}
 
@@ -306,22 +306,22 @@ func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobi
 		ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(8)).Children(func() {
 			// Full SHA + Copy button (never stamp checked-out branch onto unrelated commits!)
 			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
-				pillBadge(p, "只读", p.Accent, p.AccentSubtle)
+				pillBadge(p, "Read-only", p.Accent, p.AccentSubtle)
 				ui.Text(c.Hash).Style(
 					s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(11.5),
 					s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"),
 				)
-				ui.ButtonBase().Label("复制 SHA").OnClick(func() {
+				ui.ButtonBase().Label("Copy SHA").OnClick(func() {
 					hooks.selection()
 					ctx.WriteClipboard(c.Hash)
-					st.LocalToast.Set("已复制 SHA " + ShortSHA(c.Hash))
+					st.LocalToast.Set("Copied SHA " + ShortSHA(c.Hash))
 				}).Style(
 					s.MinHeight(32), s.Padding(0, 8), s.Gap(4), s.Radius(6),
 					s.Align(s.Center), s.Justify(s.Center), s.Background(p.BgControl), s.NoShrink(true),
 					s.Hover(s.Background(p.BgHover)),
 				).Children(func() {
 					icCopy.at(12, p.TextSecondary)
-					ui.Text("复制 SHA").Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary), s.SingleLine(true))
+					ui.Text("Copy SHA").Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary), s.SingleLine(true))
 				})
 			})
 
@@ -363,14 +363,14 @@ func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobi
 				for _, pHash := range c.Parents {
 					shortParents = append(shortParents, ShortSHA(pHash))
 				}
-				ui.Text("父提交 · "+strings.Join(shortParents, ", ")).Style(
+				ui.Text("Parents · "+strings.Join(shortParents, ", ")).Style(
 					s.Font(theme.FontMono), s.FontSize(11), s.TextColor(p.TextMuted),
 				)
 			}
 
 			// Compact Commit Action chips (create branch at commit, checkout, cherry-pick, revert)
 			ui.Row().Style(s.Width(s.Fill), s.Padding(4, 0, 0, 0), s.Gap(6), s.Wrap(true), s.Align(s.Center)).Children(func() {
-				commitActionChip(p, "在此建分支", writeDisabled, func() {
+				commitActionChip(p, "New Branch Here", writeDisabled, func() {
 					hooks.selection()
 					st.SheetCommitSHA = c.Hash
 					st.BranchNameInput.Set("")
@@ -397,15 +397,15 @@ func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobi
 			})
 		})
 
-		sectionBar(p, "提交文件", len(state.CommitFiles), nil)
+		sectionBar(p, "Files in commit", len(state.CommitFiles), nil)
 		if len(state.CommitFiles) == 0 {
-			emptyState(p, icFile, "该提交无文件改动", "")
+			emptyState(p, icFile, "No files changed in this commit", "")
 			return
 		}
 		for _, f := range state.CommitFiles {
 			file := f
 			base, dir := FileBaseAndDir(file.Path)
-			ui.ButtonBase().Label("查看历史文件 "+file.Path).OnClick(func() {
+			ui.ButtonBase().Label("View committed file "+file.Path).OnClick(func() {
 				hooks.selection()
 				if act.ShowFile != nil {
 					next := mobile.File{Path: file.Path, Commit: c.Hash}

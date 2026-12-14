@@ -94,7 +94,7 @@ func Root(read func() mobile.State, act mobile.Actions, st *UIState, hooks Platf
 
 					ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
 						// Full-width 2dp Uplink Blue remote host guardrail
-						ui.Box().Label("远端主机护栏").Style(
+						ui.Box().Label("Remote host indicator").Style(
 							s.Width(s.Fill), s.Height(GuardrailHeight), s.Background(p.HostRemote), s.NoShrink(true),
 						)
 
@@ -283,7 +283,7 @@ func renderUnfoldedShell(p theme.Palette, read func() mobile.State, act mobile.A
 
 		// Master pane + 21dp axis-locked touch splitter (hidden in Focus Diff mode)
 		if !focus {
-			ui.Column().Label("主列表栏").Style(
+			ui.Column().Label("List pane").Style(
 				s.Width(func() s.Length { return s.Px(masterWNow()) }), s.Height(s.Fill), s.NoShrink(true),
 				s.Background(p.BgPane), s.Overflow(s.Clip),
 			).Children(func() {
@@ -321,7 +321,7 @@ func renderUnfoldedShell(p theme.Palette, read func() mobile.State, act mobile.A
 		}
 
 		// Right detail pane
-		ui.Column().Label("详情画布").Style(
+		ui.Column().Label("Detail pane").Style(
 			s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0), s.Overflow(s.Clip),
 		).Children(func() {
 			switch {
@@ -373,11 +373,11 @@ func renderTargetMismatchGuard(p theme.Palette, st *UIState, state mobile.State,
 		return false
 	}
 	if switching {
-		title := "正在切换目标仓库…"
-		if hostName != "" && hostName != "全部主机" {
-			title = fmt.Sprintf("正在切换到 %s…", hostName)
+		title := "Switching repositories…"
+		if hostName != "" && hostName != "All Hosts" {
+			title = fmt.Sprintf("Switching to %s…", hostName)
 		}
-		emptyState(p, icSync, title, "等待远端快照同步完成后再显示内容并开放写操作。")
+		emptyState(p, icSync, title, "Waiting for the remote snapshot before showing content and enabling edits.")
 		return true
 	}
 	return false
@@ -386,17 +386,17 @@ func renderTargetMismatchGuard(p theme.Palette, st *UIState, state mobile.State,
 // renderNoRepoEmptyState renders a clear actionable empty screen when no repo is selected or no host is paired.
 func renderNoRepoEmptyState(p theme.Palette, st *UIState, state mobile.State, ic vecIcon, title string) {
 	if len(state.Hosts) == 0 {
-		emptyState(p, icQRScan, "尚未配对任何电脑", "配对桌面端 Grove 后即可查看仓库提交历史、改动与分支。")
+		emptyState(p, icQRScan, "No paired computers", "Pair with Grove on your computer to see history, changes and branches.")
 		ui.Row().Style(s.Width(s.Fill), s.Padding(0, 20, 20, 20), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-			primaryBtn(p, "配对新电脑", false, func() {
+			primaryBtn(p, "Pair a Computer", false, func() {
 				st.OpenSheet(SheetPair, state.Target)
 			})
 		})
 		return
 	}
-	emptyState(p, ic, title, "打开仓库抽屉选择任意已配对电脑上的仓库或工作树。")
+	emptyState(p, ic, title, "Choose a repository or worktree from any paired computer in the workspace.")
 	ui.Row().Style(s.Width(s.Fill), s.Padding(0, 20, 20, 20), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-		primaryBtn(p, "打开仓库抽屉", false, func() {
+		primaryBtn(p, "Open workspace", false, func() {
 			st.DrawerOpen.Set(true)
 		})
 	})
@@ -417,7 +417,7 @@ func renderTouchSplitter(p theme.Palette, read func() mobile.State, act mobile.A
 	}
 
 	ui.Box().Style(s.Width(SplitterVisualWidth), s.Height(s.Fill), s.NoShrink(true), s.Background(lineCol)).Children(func() {
-		hit := ui.Box().Label("调整列表宽度").Role(ui.RoleSeparator).
+		hit := ui.Box().Label("Resize list").Role(ui.RoleSeparator).
 			DragAxis(s.Horizontal).
 			Style(
 				s.Position(s.Absolute), s.Top(0), s.Bottom(0),
@@ -513,11 +513,11 @@ func renderToolbar(p theme.Palette, st *UIState, state mobile.State, act mobile.
 	).Children(func() {
 		// Left side: Back chevron when drilled in on Compact, else unified Drawer context capsule
 		if !unfolded && (inDiff || inCommitDetail) {
-			backLabel := "返回改动"
+			backLabel := "Back to changes"
 			if inDiff && state.File.Commit != "" {
-				backLabel = "返回提交"
+				backLabel = "Back to commit"
 			} else if inCommitDetail {
-				backLabel = "返回历史"
+				backLabel = "Back to history"
 			}
 			iconBtn(p, icBackChevron, 20, p.TextPrimary, backLabel, false, func() {
 				hooks.selection()
@@ -550,9 +550,9 @@ func renderToolbar(p theme.Palette, st *UIState, state mobile.State, act mobile.
 			ui.Box().Style(s.Grow(1))
 		}
 
-		// Right side: + 配对新电脑 when 0 hosts, else compact Sync capsule + Refresh
+		// Right side: Pair a Computer when 0 hosts, else compact Sync capsule + Refresh
 		if len(state.Hosts) == 0 {
-			ui.ButtonBase().Label("配对新电脑").OnClick(func() {
+			ui.ButtonBase().Label("Pair a Computer").OnClick(func() {
 				hooks.light()
 				st.OpenSheet(SheetPair, state.Target)
 			}).Style(
@@ -560,13 +560,13 @@ func renderToolbar(p theme.Palette, st *UIState, state mobile.State, act mobile.
 				s.Align(s.Center), s.Justify(s.Center), s.Background(p.AccentSubtle), s.NoShrink(true),
 			).Children(func() {
 				icPlus.at(16, p.Accent)
-				ui.Text("配对新电脑").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.Accent), s.SingleLine(true))
+				ui.Text("Pair a Computer").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.Accent), s.SingleLine(true))
 			})
 			return
 		}
 
 		if state.Target.Key.Path != "" && !mismatched && !inDiff && !inCommitDetail {
-			ui.ButtonBase().Label("仓库同步操作").OnClick(func() {
+			ui.ButtonBase().Label("Sync Repository").OnClick(func() {
 				hooks.selection()
 				st.OpenSheet(SheetSync, state.Target)
 			}).Style(
@@ -594,7 +594,7 @@ func renderToolbar(p theme.Palette, st *UIState, state mobile.State, act mobile.
 		}
 
 		if !inDiff && !inCommitDetail && !unfolded {
-			iconBtn(p, icRefresh, 17, p.TextSecondary, "刷新", state.Loading, func() {
+			iconBtn(p, icRefresh, 17, p.TextSecondary, "Refresh", state.Loading, func() {
 				hooks.light()
 				if act.Refresh != nil {
 					act.Refresh(state.Target.Key.HostID)
@@ -639,7 +639,7 @@ func renderBusyAndErrorBanners(p theme.Palette, state mobile.State) {
 			s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.Danger.Alpha(0.3)),
 		).Children(func() {
 			icWarn.at(14, p.Danger)
-			ui.Text(state.Error).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(p.Danger), s.SingleLine(true), s.Ellipsis("…"))
+			ui.Text(state.Error).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(p.Danger), s.MaxLines(3), s.Ellipsis("…"))
 		})
 	}
 }
@@ -656,12 +656,12 @@ func renderCompactTabBar(p theme.Palette, st *UIState, state mobile.State, act m
 		ic    vecIcon
 		badge int
 	}{
-		{TabHistory, "历史", icTabHistory, 0},
-		{TabChanges, "改动", icTabChanges, changesBadge},
-		{TabRefs, "分支", icBranch, 0},
+		{TabHistory, "History", icTabHistory, 0},
+		{TabChanges, "Changes", icTabChanges, changesBadge},
+		{TabRefs, "Branches", icBranch, 0},
 	}
 
-	ui.Row().Role(ui.RoleTabList).Label("底部导航栏").Style(
+	ui.Row().Role(ui.RoleTabList).Label("Bottom navigation").Style(
 		s.Width(s.Fill), s.Height(BottomTabBarHeight), s.Padding(2, 6, 0, 6), s.Align(s.Center),
 		s.NoShrink(true), s.Background(p.BgSidebar),
 		s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline),
@@ -703,18 +703,18 @@ func renderUnfoldedRail(p theme.Palette, st *UIState, state mobile.State, act mo
 		ic    vecIcon
 		badge int
 	}{
-		{TabHistory, "历史", icTabHistory, 0},
-		{TabChanges, "改动", icTabChanges, changesBadge},
-		{TabRefs, "分支", icBranch, 0},
+		{TabHistory, "History", icTabHistory, 0},
+		{TabChanges, "Changes", icTabChanges, changesBadge},
+		{TabRefs, "Branches", icBranch, 0},
 	}
 
-	ui.Column().Role(ui.RoleTabList).Label("导航轨").Style(
+	ui.Column().Role(ui.RoleTabList).Label("Navigation rail").Style(
 		s.Width(RailWidth), s.Height(s.Fill), s.NoShrink(true),
 		s.Padding(8, 0), s.Gap(4), s.Align(s.Center),
 		s.Background(p.BgSidebar), s.BorderWidth(0, 1, 0, 0), s.BorderColor(p.BorderHairline),
 	).Children(func() {
 		// Top ≡ button opens Workspace Drawer
-		iconBtn(p, icMenu, 20, p.HostRemote, "工作区抽屉按钮", false, func() {
+		iconBtn(p, icMenu, 20, p.HostRemote, "Workspace button", false, func() {
 			hooks.selection()
 			st.DrawerOpen.Set(!st.DrawerOpen.Peek())
 		})
@@ -735,32 +735,33 @@ func renderUnfoldedRail(p theme.Palette, st *UIState, state mobile.State, act mo
 				s.Align(s.Center), s.Justify(s.Center), s.Gap(3),
 				s.Hover(s.Background(p.BgHover)),
 			).Children(func() {
-				item.ic.at(21, fg)
-				lbl := item.label
-				if item.badge > 0 && item.id == TabChanges {
-					lbl = fmt.Sprintf("改动%d", item.badge)
-				}
-				ui.Text(lbl).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(fg), s.SingleLine(true))
+				ui.Row().Style(s.Gap(3), s.Align(s.Center)).Children(func() {
+					item.ic.at(21, fg)
+					if item.badge > 0 {
+						pillBadge(p, fmt.Sprintf("%d", item.badge), p.Accent, p.AccentSubtle)
+					}
+				})
+				ui.Text(item.label).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(fg), s.SingleLine(true))
 			})
 		}
 
 		ui.Box().Style(s.Grow(1))
 
 		// Bottom: Hosts, Settings, and Theme toggle
-		iconBtn(p, icTabHosts, 18, p.TextMuted, "主机管理与配对", false, func() {
+		iconBtn(p, icTabHosts, 18, p.TextMuted, "Manage Hosts", false, func() {
 			hooks.selection()
 			st.OpenSheet(SheetHosts, state.Target)
 		})
-		iconBtn(p, icSettings, 18, p.TextMuted, "设置", false, func() {
+		iconBtn(p, icSettings, 18, p.TextMuted, "Settings", false, func() {
 			hooks.selection()
 			st.OpenSheet(SheetSettings, state.Target)
 		})
 		dark := st.Dark.Get()
 		ic := icSun
-		lbl := "浅色模式"
+		lbl := "Light Mode"
 		if !dark {
 			ic = icMoon
-			lbl = "深色模式"
+			lbl = "Dark Mode"
 		}
 		iconBtn(p, ic, 18, p.TextMuted, lbl, false, func() {
 			next := !dark

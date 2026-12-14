@@ -132,17 +132,17 @@ func makeFixtureState() mobile.State {
 		Graph: []model.CommitItem{
 			{
 				Hash: "d83fa52000000001", ShortHash: "d83fa52", Author: "Lin", Date: now.Add(-8 * time.Minute),
-				Subject: "调整连接超时与错误提示", Refs: []string{"HEAD -> feat/reconnect"},
+				Subject: "Tune timeouts and error messages", Refs: []string{"HEAD -> feat/reconnect"},
 				Graph: &model.CommitGraphRow{Lane: 0, Color: 0, IsHead: true, ActiveLanes: 2, Outgoing: []model.GraphEdge{{FromLane: 0, ToLane: 0, Color: 0}}},
 			},
 			{
 				Hash: "8a239f0000000002", ShortHash: "8a239f0", Author: "Lin", Date: now.Add(-26 * time.Minute),
-				Subject: "支持远端主机自动重连", Refs: []string{"origin/feat/reconnect"},
+				Subject: "Reconnect to remote hosts automatically", Refs: []string{"origin/feat/reconnect"},
 				Graph: &model.CommitGraphRow{Lane: 0, Color: 0, ActiveLanes: 2, Incoming: []model.GraphEdge{{FromLane: 0, ToLane: 0, Color: 0}}, Outgoing: []model.GraphEdge{{FromLane: 0, ToLane: 0, Color: 0}, {FromLane: 0, ToLane: 1, Color: 1}}},
 			},
 			{
 				Hash: "d2e35b6000000003", ShortHash: "d2e35b6", Author: "Yang", Date: now.Add(-1 * time.Hour),
-				Subject: "合并分支 feat/peer", Refs: []string{"tag: v0.6.2"},
+				Subject: "Merge branch feat/peer", Refs: []string{"tag: v0.6.2"},
 				Graph: nil, // explicitly test nil Graph resilience
 			},
 		},
@@ -285,7 +285,7 @@ func TestCompactToUnfoldedPreservesSelectionDraftAndPreferredWidth(t *testing.T)
 	sig := ui.NewSignalFunc(makeFixtureState(), nil)
 	st := views.NewUIState(true)
 	st.Tab.Set(views.TabChanges)
-	st.SaveDraft(sig.Peek().Target.Key, "修复重连退避抖动")
+	st.SaveDraft(sig.Peek().Target.Key, "Fix reconnect backoff jitter")
 	st.PreferredMaster.Set(310)
 
 	tt := ui.NewTester(func() {
@@ -294,17 +294,17 @@ func TestCompactToUnfoldedPreservesSelectionDraftAndPreferredWidth(t *testing.T)
 	tt.Frame()
 
 	// Compact must NOT show 52dp nav rail, must show 4-tab bar
-	if _, ok := tt.Find("导航轨"); ok {
+	if _, ok := tt.Find("Navigation rail"); ok {
 		t.Fatal("Compact 390x844 must not render unfolded rail")
 	}
 
 	// Resize to Unfolded 838x945
 	tt.Resize(838, 945)
 	tt.Frame()
-	if _, ok := tt.Find("导航轨"); !ok {
+	if _, ok := tt.Find("Navigation rail"); !ok {
 		t.Fatal("Unfolded 838x945 must render 52dp nav rail")
 	}
-	masterRect, ok := tt.Find("主列表栏")
+	masterRect, ok := tt.Find("List pane")
 	if !ok || masterRect.W != 310 {
 		t.Fatalf("838x945 master rect = %+v (ok=%v), want width 310", masterRect, ok)
 	}
@@ -312,7 +312,7 @@ func TestCompactToUnfoldedPreservesSelectionDraftAndPreferredWidth(t *testing.T)
 	// Temporary narrow resize to 600x800 must clamp visual width to 210 WITHOUT overwriting PreferredMaster (310)
 	tt.Resize(600, 800)
 	tt.Frame()
-	narrowRect, ok := tt.Find("主列表栏")
+	narrowRect, ok := tt.Find("List pane")
 	if !ok || narrowRect.W != 210 {
 		t.Fatalf("600x800 master rect = %+v (ok=%v), want width 210", narrowRect, ok)
 	}
@@ -323,11 +323,11 @@ func TestCompactToUnfoldedPreservesSelectionDraftAndPreferredWidth(t *testing.T)
 	// Restoring 838x945 restores user's preferred 310dp width and preserves draft
 	tt.Resize(838, 945)
 	tt.Frame()
-	restoredRect, _ := tt.Find("主列表栏")
+	restoredRect, _ := tt.Find("List pane")
 	if restoredRect.W != 310 {
 		t.Fatalf("restored 838x945 master width = %v, want 310", restoredRect.W)
 	}
-	if st.DraftFor(sig.Peek().Target.Key) != "修复重连退避抖动" {
+	if st.DraftFor(sig.Peek().Target.Key) != "Fix reconnect backoff jitter" {
 		t.Fatalf("commit draft lost across resizes: %q", st.DraftFor(sig.Peek().Target.Key))
 	}
 }
@@ -357,7 +357,7 @@ func TestUnfoldedDrawerSelectionAndSplitterDragCollapseAndReset(t *testing.T) {
 	tt.Frame()
 
 	// Open Workspace Drawer and select gridiff -> closes Drawer and lands immediately on TabHistory!
-	if err := tt.Click("打开仓库抽屉"); err != nil {
+	if err := tt.Click("Open workspace"); err != nil {
 		t.Fatalf("open workspace drawer: %v", err)
 	}
 	tt.Frame()
@@ -377,7 +377,7 @@ func TestUnfoldedDrawerSelectionAndSplitterDragCollapseAndReset(t *testing.T) {
 	if st.Tab.Peek() != views.TabHistory {
 		t.Fatalf("selecting a repo must land immediately on TabHistory, got %v", st.Tab.Peek())
 	}
-	if _, staleVisible := tt.Find("提交 d83fa52 调整连接超时与错误提示"); staleVisible {
+	if _, staleVisible := tt.Find("Commit d83fa52 Tune timeouts and error messages"); staleVisible {
 		t.Fatal("stale repo history must stay hidden while target switch is pending")
 	}
 
@@ -390,7 +390,7 @@ func TestUnfoldedDrawerSelectionAndSplitterDragCollapseAndReset(t *testing.T) {
 	st.Tab.Set(views.TabChanges)
 	tt.Frame()
 
-	if err := tt.Click("查看差异 internal/remote/session.go"); err != nil {
+	if err := tt.Click("View diff internal/remote/session.go"); err != nil {
 		t.Fatalf("click file in changes pane: %v", err)
 	}
 	tt.Frame()
@@ -399,7 +399,7 @@ func TestUnfoldedDrawerSelectionAndSplitterDragCollapseAndReset(t *testing.T) {
 	}
 
 	// Drag touch splitter right +60dp from DefaultMasterWidth (220 -> 280)
-	splitRect, ok := tt.Find("调整列表宽度")
+	splitRect, ok := tt.Find("Resize list")
 	if !ok {
 		t.Fatal("splitter separator not found")
 	}
@@ -411,7 +411,7 @@ func TestUnfoldedDrawerSelectionAndSplitterDragCollapseAndReset(t *testing.T) {
 	}
 
 	// Double-click splitter resets to DefaultMasterWidth (220dp)
-	splitRect, _ = tt.Find("调整列表宽度")
+	splitRect, _ = tt.Find("Resize list")
 	mid = ui.Point{X: splitRect.X + splitRect.W/2, Y: splitRect.Y + splitRect.H/2}
 	tt.PressButton(mid, 0, 2)
 	tt.ReleaseButton(mid, 0)
@@ -421,7 +421,7 @@ func TestUnfoldedDrawerSelectionAndSplitterDragCollapseAndReset(t *testing.T) {
 	}
 
 	// Drag left past < 160dp threshold triggers haptic and snaps into Focus Diff mode!
-	splitRect, _ = tt.Find("调整列表宽度")
+	splitRect, _ = tt.Find("Resize list")
 	mid = ui.Point{X: splitRect.X + splitRect.W/2, Y: splitRect.Y + splitRect.H/2}
 	tt.Drag(mid, ui.Point{X: mid.X - 100, Y: mid.Y})
 	tt.Frame()
@@ -432,7 +432,7 @@ func TestUnfoldedDrawerSelectionAndSplitterDragCollapseAndReset(t *testing.T) {
 		t.Fatal("crossing < 160dp collapse threshold must trigger haptic light")
 	}
 	// Clicking rail icon exits FocusDiff
-	if err := tt.Click("改动"); err != nil {
+	if err := tt.Click("Changes"); err != nil {
 		t.Fatalf("click rail tab: %v", err)
 	}
 	tt.Frame()
@@ -473,7 +473,7 @@ func TestStagingBulkCommitDraftBehindGuardAndDiscardProtection(t *testing.T) {
 	tt.Frame()
 
 	// Bulk StageAll buttons display affected counts (2 staged, 5 unstaged)
-	if err := tt.Click("全部暂存 (5)"); err != nil {
+	if err := tt.Click("Stage All (5)"); err != nil {
 		t.Fatalf("click bulk stage all: %v", err)
 	}
 	if len(stageAllCalls) != 1 || stageAllCalls[0] != false {
@@ -481,7 +481,7 @@ func TestStagingBulkCommitDraftBehindGuardAndDiscardProtection(t *testing.T) {
 	}
 
 	// Hunk staging button
-	if err := tt.Click("暂存此段 #1"); err != nil {
+	if err := tt.Click("Stage Hunk #1"); err != nil {
 		t.Fatalf("click stage hunk: %v", err)
 	}
 	if hunkIdx != 0 {
@@ -489,12 +489,12 @@ func TestStagingBulkCommitDraftBehindGuardAndDiscardProtection(t *testing.T) {
 	}
 
 	// Unfolded right-pane inline Commit Dock: default push is OFF, draft is preserved, submits target
-	st.SaveDraft(s0.Target.Key, "完善远端断线重试与超时")
+	st.SaveDraft(s0.Target.Key, "Improve reconnect retries and timeouts")
 	tt.Frame()
-	if err := tt.Click("仅提交 feat/reconnect · MacBook Pro"); err != nil {
+	if err := tt.Click("Commit feat/reconnect · MacBook Pro"); err != nil {
 		t.Fatalf("submit commit via inline dock: %v", err)
 	}
-	if commitMsg != "完善远端断线重试与超时" || commitPush || commitTarget != s0.Target {
+	if commitMsg != "Improve reconnect retries and timeouts" || commitPush || commitTarget != s0.Target {
 		t.Fatalf("commit call = (%q, push=%v, tgt=%+v)", commitMsg, commitPush, commitTarget)
 	}
 
@@ -512,26 +512,26 @@ func TestStagingBulkCommitDraftBehindGuardAndDiscardProtection(t *testing.T) {
 	s2 := sig.Peek()
 	s2.Repo.Behind = 3
 	sig.Set(s2)
-	st.SaveDraft(s2.Target.Key, "测试落后禁推")
+	st.SaveDraft(s2.Target.Key, "Test pushing when behind")
 	st.CommitPush.Set(true) // even if toggled on previously, behind must block push!
 	st.OpenSheet(views.SheetCommit, s2.Target)
 	tt.Frame()
-	if _, ok := tt.Find("提交并推送 MacBook Pro · origin/feat/reconnect (↑3)"); ok {
+	if _, ok := tt.Find("Commit & Push on MacBook Pro · origin/feat/reconnect (↑3)"); ok {
 		t.Fatal("push button must NOT be active when Behind > 0")
 	}
 	st.CloseSheet()
 	tt.Frame()
 
 	// File menu -> Discard 2nd confirmation captures target and only allows tracked unstaged files
-	if err := tt.Click("文件操作"); err != nil {
+	if err := tt.Click("File actions"); err != nil {
 		t.Fatalf("open file menu: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("丢弃未暂存改动…"); err != nil {
+	if err := tt.Click("Discard Unstaged Changes…"); err != nil {
 		t.Fatalf("open discard confirm: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("确认丢弃 · MacBook Pro"); err != nil {
+	if err := tt.Click("Discard · MacBook Pro"); err != nil {
 		t.Fatalf("confirm discard: %v", err)
 	}
 	if discardPath != "internal/remote/session.go" || discardTarget != s2.Target {
@@ -557,7 +557,7 @@ func TestStagingBulkCommitDraftBehindGuardAndDiscardProtection(t *testing.T) {
 	st.SheetFilePath = "internal/remote/session.go"
 	st.OpenSheet(views.SheetDiscardConfirm, s2.Target)
 	ttBio.Frame()
-	_ = ttBio.Click("确认丢弃 · MacBook Pro")
+	_ = ttBio.Click("Discard · MacBook Pro")
 	ttBio.Frame()
 	if discardPath != "" {
 		t.Fatal("failed biometric check must block discard")
@@ -592,10 +592,10 @@ func TestHistoryReadOnlyLFSAskPassAndPairing(t *testing.T) {
 	tt.Frame()
 
 	// History read-only diff MUST omit write actions (file menu, stage hunk, bottom stage dock)
-	if _, ok := tt.Find("文件操作"); ok {
+	if _, ok := tt.Find("File actions"); ok {
 		t.Fatal("read-only history diff must hide File More menu")
 	}
-	if _, ok := tt.Find("暂存此段 #1"); ok {
+	if _, ok := tt.Find("Stage Hunk #1"); ok {
 		t.Fatal("read-only history diff must hide Stage Hunk button")
 	}
 
@@ -615,7 +615,7 @@ func TestHistoryReadOnlyLFSAskPassAndPairing(t *testing.T) {
 	}
 	sig.Set(sLFS)
 	tt.Frame()
-	if err := tt.Click("拉取远端 LFS 文件"); err != nil {
+	if err := tt.Click("Download LFS File on Host"); err != nil {
 		t.Fatalf("click LFS pull: %v", err)
 	}
 	if lfsPulled != "assets/hero.psd" {
@@ -627,7 +627,7 @@ func TestHistoryReadOnlyLFSAskPassAndPairing(t *testing.T) {
 	sInv.Invitation = &mobile.Invitation{ID: 42, Address: "mac-mini.local:7342", Fingerprint: "9F7C8B40AC61523E"}
 	sig.Set(sInv)
 	tt.Frame()
-	if err := tt.Click("确认配对"); err != nil {
+	if err := tt.Click("Confirm Pairing"); err != nil {
 		t.Fatalf("confirm pair: %v", err)
 	}
 	if pairedID != 42 {
@@ -641,7 +641,7 @@ func TestHistoryReadOnlyLFSAskPassAndPairing(t *testing.T) {
 	tt.Frame()
 	st.AskPassInput.Set("ghp_secret_token")
 	tt.Frame()
-	if err := tt.Click("提交凭据"); err != nil {
+	if err := tt.Click("Submit Credentials"); err != nil {
 		t.Fatalf("submit askpass: %v", err)
 	}
 	if answeredID != 99 || answeredV != "ghp_secret_token" {
@@ -749,7 +749,7 @@ func TestViewportMatrixDarkAndLightAndOptionalCaptures(t *testing.T) {
 			setup: func(s *mobile.State, st *views.UIState) {
 				st.Tab.Set(views.TabChanges)
 				s.File = mobile.File{}
-				st.SaveDraft(s.Target.Key, "修复远程连接超时后的重试逻辑")
+				st.SaveDraft(s.Target.Key, "Retry after remote connection timeouts")
 				st.OpenSheet(views.SheetCommit, s.Target)
 			},
 		},
@@ -822,15 +822,15 @@ func TestViewportBoundsSafeAreaAndTouchTargets(t *testing.T) {
 		tt.SetInsets(12, 0, 10, 0)
 		tt.Frame()
 
-		rail, ok := tt.Find("远端主机护栏")
+		rail, ok := tt.Find("Remote host indicator")
 		if !ok || rail.Y < 11.5 || rail.Y > 12.5 || rail.H < 1.5 {
 			t.Fatalf("390x844 guardrail rect = %+v (ok=%v), want y=12, h=2", rail, ok)
 		}
-		tabBar, ok := tt.Find("底部导航栏")
+		tabBar, ok := tt.Find("Bottom navigation")
 		if !ok || tabBar.Y+tabBar.H < 833 || tabBar.Y+tabBar.H > 835 {
 			t.Fatalf("390x844 bottom tab bar rect = %+v (ok=%v), want bottom flush at 834", tabBar, ok)
 		}
-		for _, lbl := range []string{"打开仓库抽屉", "历史", "改动", "分支", "仓库同步操作", "刷新"} {
+		for _, lbl := range []string{"Open workspace", "History", "Changes", "Branches", "Sync Repository", "Refresh"} {
 			r, ok := tt.Find(lbl)
 			if !ok || r.H < 44 {
 				t.Fatalf("touch target %q rect = %+v (ok=%v), want H >= 44", lbl, r, ok)
@@ -860,12 +860,12 @@ func TestViewportBoundsSafeAreaAndTouchTargets(t *testing.T) {
 		tt.SetInsets(12, 0, 10, 0)
 		tt.Frame()
 
-		dock, ok := tt.Find("差异底栏")
+		dock, ok := tt.Find("Diff bar")
 		// Bottom inset=10 sits below dock so dock.Y+dock.H must be 916 - 10 = 906!
 		if !ok || dock.Y+dock.H < 905 || dock.Y+dock.H > 907 {
 			t.Fatalf("390x916 (long=%v) diff dock rect = %+v (ok=%v), want bottom flush at 906", longDiff, dock, ok)
 		}
-		for _, lbl := range []string{"暂存此段 #1", "+ 暂存文件", "上一个文件", "下一个文件", "文件操作"} {
+		for _, lbl := range []string{"Stage Hunk #1", "+ Stage File", "Previous file", "Next file", "File actions"} {
 			r, ok := tt.Find(lbl)
 			if !ok || r.H < 44 {
 				t.Fatalf("390x916 (long=%v) touch target %q rect = %+v (ok=%v), want H >= 44", longDiff, lbl, r, ok)
@@ -887,19 +887,19 @@ func TestViewportBoundsSafeAreaAndTouchTargets(t *testing.T) {
 		tt.SetInsets(12, 0, 10, 0)
 		tt.Frame()
 
-		navRail, ok := tt.Find("导航轨")
+		navRail, ok := tt.Find("Navigation rail")
 		if !ok || navRail.W < 55.5 || navRail.W > 56.5 || navRail.Y+navRail.H < 934 || navRail.Y+navRail.H > 936 {
 			t.Fatalf("838x945 nav rail rect = %+v (ok=%v), want w=56 bottom=935", navRail, ok)
 		}
-		commitDock, ok := tt.Find("提交底栏")
+		commitDock, ok := tt.Find("Commit bar")
 		if !ok || commitDock.Y+commitDock.H < 934 || commitDock.Y+commitDock.H > 936 {
 			t.Fatalf("838x945 commit dock rect = %+v (ok=%v), want bottom=935", commitDock, ok)
 		}
-		if _, ok := tt.Find("全部取消 (2)"); !ok {
-			t.Fatal("staged header must display clear repo-wide '全部取消 (2)'")
+		if _, ok := tt.Find("Unstage All (2)"); !ok {
+			t.Fatal("staged header must display clear repo-wide 'Unstage All (2)'")
 		}
-		if _, ok := tt.Find("全部暂存 (5)"); !ok {
-			t.Fatal("unstaged header must display clear repo-wide '全部暂存 (5)'")
+		if _, ok := tt.Find("Stage All (5)"); !ok {
+			t.Fatal("unstaged header must display clear repo-wide 'Stage All (5)'")
 		}
 	}
 }
@@ -908,7 +908,7 @@ func TestConfigHelpersAndFormatters(t *testing.T) {
 	if got := views.FormatFingerprint("9f7c:8b40:ac61:523e"); got != "9F7C · 8B40 · AC61 · 523E" {
 		t.Fatalf("FormatFingerprint = %q", got)
 	}
-	if base, dir := views.FileBaseAndDir("README.md"); base != "README.md" || dir != "仓库根目录" {
+	if base, dir := views.FileBaseAndDir("README.md"); base != "README.md" || dir != "Repository root" {
 		t.Fatalf("FileBaseAndDir root = (%q, %q)", base, dir)
 	}
 	h := &runtime.HostSnapshot{Config: config.HostConfig{Name: "build-box"}, Status: app.HostReconnecting, RetryInSec: 4}

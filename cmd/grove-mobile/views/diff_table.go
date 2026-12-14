@@ -39,19 +39,19 @@ func activeTableSheet(table *model.TableDiff, chosen string) (int, *model.TableS
 func renderTableDiffView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, diff *model.FileDiff) {
 	table := diff.Table
 	if table == nil {
-		emptyState(p, icFile, "无法解析表格差异", "")
+		emptyState(p, icFile, "Could not read table diff", "")
 		return
 	}
 	if table.TooLarge {
-		emptyState(p, icWarn, "表格体积超出上限", FormatBytes(table.OldBytes)+" → "+FormatBytes(table.NewBytes))
+		emptyState(p, icWarn, "Table exceeds the size limit", FormatBytes(table.OldBytes)+" → "+FormatBytes(table.NewBytes))
 		return
 	}
 	if table.Error != "" {
-		emptyState(p, icWarn, "表格差异不可用", table.Error)
+		emptyState(p, icWarn, "Table diff unavailable", table.Error)
 		return
 	}
 	if len(table.Sheets) == 0 {
-		emptyState(p, icFile, "没有可对比的工作表", "")
+		emptyState(p, icFile, "No sheets to compare", "")
 		return
 	}
 
@@ -97,27 +97,32 @@ func renderTableDiffView(p theme.Palette, st *UIState, state mobile.State, act m
 		keyColName = sheet.Columns[0].Name
 	}
 	if keyColName == "" {
-		keyColName = "行号"
+		keyColName = "Row number"
 	}
 
-	// Compact table toolbar: Key · N 行 + 仅看变化 + 表选项
+	// Keep the key and row count visible above the filters on narrow screens.
 	ui.Row().Style(
-		s.Width(s.Fill), s.MinHeight(44), s.Padding(0, 12), s.Gap(8),
+		s.Width(s.Fill), s.Padding(5, 12), s.Gap(8),
 		s.Align(s.Center), s.NoShrink(true), s.Background(p.BgSidebar),
 		s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 	).Children(func() {
-		ui.Text("主键 · "+keyColName).Style(
+		ui.Text("Key · "+keyColName).Style(
 			s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary),
 			s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0), s.Shrink(1),
 		)
-		pillBadge(p, fmt.Sprintf("%d 行", len(visibleRows)), p.TextSecondary, p.BorderHairline)
-		ui.Box().Style(s.Grow(1))
+		pillBadge(p, fmt.Sprintf("Rows · %d", len(visibleRows)), p.TextSecondary, p.BorderHairline)
+	})
+	ui.Row().Style(
+		s.Width(s.Fill), s.MinHeight(44), s.Padding(0, 10), s.Gap(4), s.Wrap(true),
+		s.Align(s.Center), s.NoShrink(true), s.Background(p.BgSidebar),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
+	).Children(func() {
 		if len(sheet.Columns) > 2 && changedColCount > 0 && changedColCount < len(sheet.Columns) {
-			controlChip(p, fmt.Sprintf("变化列 %d", changedColCount), changedColsOnly, func() {
+			controlChip(p, fmt.Sprintf("Changed columns · %d", changedColCount), changedColsOnly, func() {
 				st.TableChangedCols.Set(!changedColsOnly)
 			})
 		}
-		ui.ButtonBase().Label("仅看变化").AccessSelected(changedOnly).OnClick(func() {
+		ui.ButtonBase().Label("Changes Only").AccessSelected(changedOnly).OnClick(func() {
 			hooks.selection()
 			nextChangedOnly := !changedOnly
 			st.TableChangedOnly.Set(nextChangedOnly)
@@ -136,19 +141,20 @@ func renderTableDiffView(p theme.Palette, st *UIState, state mobile.State, act m
 			if changedOnly {
 				col = p.Accent
 			}
-			ui.Text("仅看变化").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(col), s.SingleLine(true))
+			ui.Text("Changes Only").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(col), s.SingleLine(true))
 		})
-		ui.ButtonBase().Label("表格选项").OnClick(func() {
+		ui.Box().Style(s.Grow(1))
+		ui.ButtonBase().Label("Table options").OnClick(func() {
 			st.OpenSheet(SheetTableOptions, state.Target)
 		}).Style(
 			s.MinHeight(MinTouchTarget), s.Padding(0, 6), s.Align(s.Center), s.NoShrink(true),
 		).Children(func() {
-			ui.Text("选项").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(p.TextSecondary), s.SingleLine(true))
+			ui.Text("Options").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(p.TextSecondary), s.SingleLine(true))
 		})
 	})
 
 	if len(visibleRows) == 0 {
-		emptyState(p, icCheck, "没有变化的数据行", "关闭「仅看变化」可查看完整工作表。")
+		emptyState(p, icCheck, "No changed rows", "Turn off Changes Only to see the full sheet.")
 		return
 	}
 

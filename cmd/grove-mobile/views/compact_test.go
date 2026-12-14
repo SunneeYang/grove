@@ -112,13 +112,19 @@ func TestTableChangedOnlyToggleFetchesAllRowsOnDemand(t *testing.T) {
 	}, 390, 844)
 	tt.Frame()
 
+	for _, label := range []string{"Changes Only", "Table options"} {
+		r, ok := tt.Find(label)
+		if !ok || r.X < 0 || r.X+r.W > 390 || r.H < views.MinTouchTarget {
+			t.Fatalf("table action %q outside phone viewport or too short: %+v", label, r)
+		}
+	}
 	if !st.TableChangedOnly.Peek() {
 		t.Fatal("expected TableChangedOnly to default to true")
 	}
 
-	// Tapping "仅看变化" off when AllTableRows==false triggers ShowFile with AllTableRows=true.
-	if err := tt.Click("仅看变化"); err != nil {
-		t.Fatalf("click 仅看变化 off: %v", err)
+	// Tapping "Changes Only" off when AllTableRows==false triggers ShowFile with AllTableRows=true.
+	if err := tt.Click("Changes Only"); err != nil {
+		t.Fatalf("click Changes Only off: %v", err)
 	}
 	tt.Frame()
 	if st.TableChangedOnly.Peek() {
@@ -128,21 +134,21 @@ func TestTableChangedOnlyToggleFetchesAllRowsOnDemand(t *testing.T) {
 		t.Fatalf("expected 1 ShowFile call with AllTableRows=true, got %+v", calls)
 	}
 
-	// Tapping "仅看变化" back on filters in memory and does NOT re-call ShowFile.
-	if err := tt.Click("仅看变化"); err != nil {
-		t.Fatalf("click 仅看变化 back on: %v", err)
+	// Tapping "Changes Only" back on filters in memory and does NOT re-call ShowFile.
+	if err := tt.Click("Changes Only"); err != nil {
+		t.Fatalf("click Changes Only back on: %v", err)
 	}
 	tt.Frame()
 	if !st.TableChangedOnly.Peek() {
 		t.Fatal("expected TableChangedOnly=true after toggling back on")
 	}
 	if len(calls) != 1 {
-		t.Fatalf("toggling 仅看变化 back on must not re-call ShowFile, got %d calls", len(calls))
+		t.Fatalf("toggling Changes Only back on must not re-call ShowFile, got %d calls", len(calls))
 	}
 
-	// Tapping "仅看变化" off again when AllTableRows is already true does NOT re-call ShowFile.
-	if err := tt.Click("仅看变化"); err != nil {
-		t.Fatalf("click 仅看变化 off again: %v", err)
+	// Tapping "Changes Only" off again when AllTableRows is already true does NOT re-call ShowFile.
+	if err := tt.Click("Changes Only"); err != nil {
+		t.Fatalf("click Changes Only off again: %v", err)
 	}
 	tt.Frame()
 	if len(calls) != 1 {
@@ -169,7 +175,7 @@ func TestOpenFileHonorsPersistedTableChangedOnly(t *testing.T) {
 	tt.Frame()
 
 	// Default TableChangedOnly=true keeps AllTableRows=false.
-	if err := tt.Click("查看差异 config/hosts.csv"); err != nil {
+	if err := tt.Click("View diff config/hosts.csv"); err != nil {
 		t.Fatalf("click hosts.csv: %v", err)
 	}
 	tt.Frame()
@@ -180,7 +186,7 @@ func TestOpenFileHonorsPersistedTableChangedOnly(t *testing.T) {
 	// Persisted TableChangedOnly=false requests AllTableRows=true immediately.
 	st.TableChangedOnly.Set(false)
 	tt.Frame()
-	if err := tt.Click("查看差异 config/hosts.csv"); err != nil {
+	if err := tt.Click("View diff config/hosts.csv"); err != nil {
 		t.Fatalf("click hosts.csv with TableChangedOnly=false: %v", err)
 	}
 	tt.Frame()
@@ -223,8 +229,8 @@ func TestForceResetsWhenNavigatingToAnotherFileAndStaysOnSameFile(t *testing.T) 
 	tt.Frame()
 
 	// Switching staged/unstaged on the same path preserves Force=true.
-	if err := tt.Click("切换暂存视图"); err != nil {
-		t.Fatalf("click 切换暂存视图: %v", err)
+	if err := tt.Click("Toggle staged view"); err != nil {
+		t.Fatalf("click Toggle staged view: %v", err)
 	}
 	tt.Frame()
 	if len(calls) != 1 || calls[0].file.Path != "internal/remote/client.go" || !calls[0].opts.Force {
@@ -232,8 +238,8 @@ func TestForceResetsWhenNavigatingToAnotherFileAndStaysOnSameFile(t *testing.T) 
 	}
 
 	// Navigating to the next file resets Force=false while preserving other options.
-	if err := tt.Click("下一个文件"); err != nil {
-		t.Fatalf("click 下一个文件: %v", err)
+	if err := tt.Click("Next file"); err != nil {
+		t.Fatalf("click Next file: %v", err)
 	}
 	tt.Frame()
 	if len(calls) != 2 || calls[1].file.Path != "internal/remote/session.go" || calls[1].opts.Force || !calls[1].opts.IgnoreWhitespace {
@@ -259,7 +265,7 @@ func TestForceResetsWhenNavigatingToAnotherFileAndStaysOnSameFile(t *testing.T) 
 	}, 390, 844)
 	tt2.Frame()
 
-	if err := tt2.Click("查看差异 assets/icon/grove.png"); err != nil {
+	if err := tt2.Click("View diff assets/icon/grove.png"); err != nil {
 		t.Fatalf("click grove.png: %v", err)
 	}
 	tt2.Frame()

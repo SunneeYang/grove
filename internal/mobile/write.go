@@ -39,7 +39,7 @@ func (c *Controller) Actions() Actions {
 		Continue: func(t Target) {
 			c.write(t, "Continue", func(w write) error {
 				if !w.Operation.InProgress || w.Operation.HasConflicts {
-					return errors.New("没有可继续的操作，或仍有冲突")
+					return errors.New("No operation to continue, or conflicts remain.")
 				}
 				_, err := w.svc.Branch.ContinueOperation(w.ctx, w.path)
 				return err
@@ -61,7 +61,7 @@ func (c *Controller) Actions() Actions {
 					return err
 				}
 				if len(w.Changes) > 0 {
-					return errors.New("工作树有未提交改动，请先储藏或提交后再切换分支")
+					return errors.New("Commit or stash changes before switching branches.")
 				}
 				_, err = w.svc.Branch.Switch(w.ctx, w.path, target)
 				return err
@@ -114,16 +114,16 @@ type checkScope struct {
 }
 
 func unverified(f diff.ReviewedFile) error {
-	reason := "无法读取完整内容"
+	reason := "Could not read the full contents"
 	switch f.Problem {
 	case "binary":
-		reason = "二进制文件无法完整预览"
+		reason = "Can't preview the entire binary file"
 	case "truncated":
-		reason = "文件过大或差异已截断"
+		reason = "File too large or diff truncated"
 	case "media":
-		reason = "无法解析图片或表格"
+		reason = "Could not read the image or table"
 	}
-	return fmt.Errorf("%s，已取消操作：%s", reason, f.Change.Path)
+	return fmt.Errorf("%s. Action canceled for %s", reason, f.Change.Path)
 }
 
 func (scope checkScope) verifyFile(r review, f diff.ReviewedFile) error {
@@ -137,7 +137,7 @@ func (scope checkScope) verifyFile(r review, f diff.ReviewedFile) error {
 	// HEAD path appear untracked. Other sequencers may rewind to a different
 	// tree, so the current index and HEAD cannot prove the file is unrelated.
 	if r.operation.Kind != model.OpMerge || f.UntrackedDigest == "" || r.repo.HeadSHA == "" {
-		return fmt.Errorf("无法确认中止操作不会覆盖未跟踪文件，请先备份并移走：%s", f.Change.Path)
+		return fmt.Errorf("Can't verify that aborting will preserve this untracked file. Back it up and move it first: %s", f.Change.Path)
 	}
 	for _, other := range r.summary.Files {
 		if other.Change.Status == "?" {
@@ -149,7 +149,7 @@ func (scope checkScope) verifyFile(r review, f diff.ReviewedFile) error {
 			}
 			a, b := strings.ToLower(name)+"/", strings.ToLower(f.Change.Path)+"/"
 			if strings.HasPrefix(a, b) || strings.HasPrefix(b, a) {
-				return fmt.Errorf("未跟踪文件与待恢复路径重叠，已取消中止操作：%s", f.Change.Path)
+				return fmt.Errorf("Abort canceled. An untracked file overlaps a path to restore: %s", f.Change.Path)
 			}
 		}
 	}
@@ -260,12 +260,12 @@ func (scope checkScope) verify(seen, fresh review) error {
 		// Legacy desktops list worktrees but cannot verify a confirmed
 		// branch and HEAD on removal. Never fall back to a path-only RPC.
 		if scope.removePath != "" && seen.summary.Index == "" {
-			return errors.New("无法核对工作树，请升级桌面端后再移除")
+			return errors.New("Can't verify the worktree. Update Grove on your computer before removing it.")
 		}
 		return scope.verifyWorktree(a, b)
 	}
 	if seen.summary.Index == "" || fresh.summary.Index == "" {
-		return errors.New("无法核对文件和暂存区，请升级桌面端")
+		return errors.New("Can't verify files and the index. Update Grove on your computer.")
 	}
 	if scope.files.Path == "" && seen.summary.Index != fresh.summary.Index {
 		return errStale
@@ -311,7 +311,7 @@ func (c *Controller) writeScoped(t Target, name string, scope checkScope, fn fun
 		return
 	}
 	if (s.Operation.InProgress || s.Operation.HasConflicts) && name != "Continue" && name != "Abort" && name != "Stage" {
-		s.Error = "请先处理正在进行的 Git 操作"
+		s.Error = "Finish the current Git operation first."
 		c.notify()
 		return
 	}
@@ -359,7 +359,7 @@ func (c *Controller) writeScoped(t Target, name string, scope checkScope, fn fun
 		if err != nil {
 			s.Error = err.Error()
 		} else if s.Notice == "" {
-			s.Notice = name + " 已完成"
+			s.Notice = name + " completed"
 		}
 		c.reload()
 	})
@@ -406,7 +406,7 @@ func (c *Controller) stage(t Target, path string, undo, all bool) {
 		}
 		paths := stagePaths(w.Changes, path, undo, all)
 		if len(paths) == 0 {
-			return errors.New("没有符合条件的文件")
+			return errors.New("No eligible files.")
 		}
 		if undo {
 			return w.svc.Diff.UnstageFiles(w.ctx, w.path, paths)
@@ -449,7 +449,7 @@ func (c *Controller) discard(t Target, path string) {
 				return w.svc.Diff.DiscardFiles(w.ctx, w.path, []string{path})
 			}
 		}
-		return errors.New("只能丢弃未暂存或未跟踪的文件改动")
+		return errors.New("Only unstaged changes and untracked files can be discarded.")
 	})
 }
 
@@ -461,7 +461,7 @@ func (w write) push() error {
 		if w.PushDisabledReason != "" {
 			return errors.New(w.PushDisabledReason)
 		}
-		return errors.New("需要未落后且同名的 origin 上游分支或可发布到 origin")
+		return errors.New("Track a branch with the same name on origin and pull any updates, or publish to origin.")
 	}
 	_, err := w.svc.Diff.Push(w.ctx, w.path, diff.PushOptions{Remote: "origin", Branch: w.Target.Branch, SetUpstream: w.Upstream == ""})
 	return err
@@ -472,13 +472,13 @@ func (c *Controller) pull(t Target, strategy model.PullStrategy) {
 		switch strategy {
 		case model.PullFFOnly, model.PullRebase, model.PullMerge:
 		default:
-			return fmt.Errorf("不支持的拉取策略：%q", strategy)
+			return fmt.Errorf("Unsupported pull strategy: %q", strategy)
 		}
 		if w.Upstream == "" || len(w.Changes) > 0 {
 			if strategy == model.PullFFOnly {
-				return errors.New("快进拉取需要干净的工作树和上游分支")
+				return errors.New("Fast-forward pulls require a clean worktree and an upstream branch.")
 			}
-			return errors.New("拉取需要干净的工作树和上游分支")
+			return errors.New("Pulls require a clean worktree and an upstream branch.")
 		}
 		_, err := w.svc.Branch.Pull(w.ctx, w.path, strategy)
 		return err
@@ -488,27 +488,27 @@ func (c *Controller) pull(t Target, strategy model.PullStrategy) {
 func (c *Controller) commit(t Target, message string, amend, push bool) {
 	c.writeScoped(t, "Commit", checkScope{files: diff.ReviewOptions{StagedOnly: true}}, func(w write) error {
 		if w.Repo.Detached || t.Branch == "" || push && !w.CanPush {
-			return errors.New("无法在当前分支提交或推送")
+			return errors.New("Can't commit or push on this branch.")
 		}
 		if !amend && (strings.TrimSpace(message) == "" || !slices.ContainsFunc(w.Changes, func(ch Change) bool { return ch.Staged != nil })) {
-			return errors.New("需要提交说明和暂存内容")
+			return errors.New("Enter a message and stage changes first.")
 		}
 		if amend && (push || !w.CanAmend) {
-			return errors.New("仅可修改尚未推送的提交，需单独推送")
+			return errors.New("Only unpushed commits can be amended. Push separately.")
 		}
 		hash, err := w.svc.Diff.Commit(w.ctx, w.path, diff.CommitOptions{Message: message, Amend: amend})
 		if err != nil {
 			if w.ctx.Err() != nil {
-				return errors.New("提交结果尚未确认，请恢复连接后核对历史，勿重复提交")
+				return errors.New("Commit unconfirmed. Reconnect and check history before trying again.")
 			}
 			return err
 		}
 		if hash == "" {
-			return errors.New("远端未返回提交 ID，请刷新确认")
+			return errors.New("No commit ID received. Refresh to verify the commit.")
 		}
 		c.mu.Lock()
 		c.state.Committed = &t
-		c.state.Notice = "已提交 " + hash
+		c.state.Notice = "Committed " + hash
 		if push {
 			c.state.Busy = "Push"
 		}
@@ -522,16 +522,16 @@ func (c *Controller) commit(t Target, message string, amend, push bool) {
 		ok := err == nil && w.ctx.Err() == nil && c.active(t, w.svc) && after.repo.Branch == t.Branch && after.repo.HeadSHA == hash && after.push && after.upstream == w.Upstream && !after.operation.InProgress && !after.operation.HasConflicts
 		c.mu.Unlock()
 		if !ok {
-			return errors.New("提交已成功，分支状态无法核对，未推送")
+			return errors.New("Commit succeeded. Branch status unknown. Push skipped.")
 		}
 		if err := w.push(); err != nil {
 			if w.ctx.Err() != nil {
-				return errors.New("提交已成功，推送结果尚未确认，请刷新核对")
+				return errors.New("Commit succeeded. Push unconfirmed. Refresh to verify.")
 			}
-			return fmt.Errorf("提交已成功，推送失败：%w", err)
+			return fmt.Errorf("Commit succeeded, but push failed: %w", err)
 		}
 		c.mu.Lock()
-		c.state.Notice = "已提交并推送 " + hash
+		c.state.Notice = "Committed and pushed " + hash
 		c.mu.Unlock()
 		return nil
 	})
@@ -577,15 +577,15 @@ func (w write) otherBranch(name string) bool {
 
 func (w write) validateSwitchTarget(name string) (string, error) {
 	if strings.TrimSpace(name) == "" {
-		return "", errors.New("目标分支无效")
+		return "", errors.New("Invalid target branch.")
 	}
 	if b, ok := w.findLocalBranch(name); ok {
 		local := app.CheckoutLocalName(b)
 		if b.IsCurrent {
-			return "", errors.New("当前已在该分支")
+			return "", errors.New("Already on this branch.")
 		}
 		if held := app.FindBranchWorktree(w.Repo.Worktrees, local, w.path); held != "" {
-			return "", fmt.Errorf("分支 %s 已在工作树 %s 检出", local, held)
+			return "", fmt.Errorf("Branch %s is already checked out in worktree %s.", local, held)
 		}
 		return b.FullRef, nil
 	}
@@ -599,23 +599,23 @@ func (w write) validateSwitchTarget(name string) (string, error) {
 			}
 			local := app.CheckoutLocalName(b)
 			if local == "" {
-				return "", errors.New("远端分支名称无效")
+				return "", errors.New("Invalid remote branch name.")
 			}
 			if held := app.FindBranchWorktree(w.Repo.Worktrees, local, w.path); held != "" {
-				return "", fmt.Errorf("分支 %s 已在工作树 %s 检出", local, held)
+				return "", fmt.Errorf("Branch %s is already checked out in worktree %s.", local, held)
 			}
 			for _, lb := range w.Branches {
 				if !lb.IsRemote && app.CheckoutLocalName(lb) == local {
 					if lb.IsCurrent {
-						return "", errors.New("当前已在该分支")
+						return "", errors.New("Already on this branch.")
 					}
-					return "", fmt.Errorf("本地已存在同名分支 %s", local)
+					return "", fmt.Errorf("Local branch %s already exists.", local)
 				}
 			}
 			return b.FullRef, nil
 		}
 	}
-	return "", errors.New("未找到可切换的目标分支")
+	return "", errors.New("Branch not found.")
 }
 
 func (c *Controller) stashAndSwitch(t Target, branch string) {
@@ -635,12 +635,12 @@ func (c *Controller) saveStash(t Target, message string, includeUntracked bool) 
 			return errors.ErrUnsupported
 		}
 		if len(w.Changes) == 0 {
-			return errors.New("没有可储藏的改动")
+			return errors.New("No changes to stash.")
 		}
 		if !includeUntracked && !slices.ContainsFunc(w.Changes, func(ch Change) bool {
 			return ch.Staged != nil || (ch.Unstaged != nil && ch.Unstaged.Status != "?" && ch.Unstaged.Status != "??")
 		}) {
-			return errors.New("没有可储藏的已跟踪改动")
+			return errors.New("No tracked changes to stash.")
 		}
 		_, err := w.svc.Stash.Save(w.ctx, w.path, stash.SaveOptions{
 			Message:          strings.TrimSpace(message),
@@ -684,7 +684,7 @@ func (c *Controller) createBranchAt(t Target, name, startPoint string) {
 	c.writeScoped(t, "Create Branch", checkScope{metadataOnly: true}, func(w write) error {
 		name, startPoint = strings.TrimSpace(name), strings.TrimSpace(startPoint)
 		if name == "" || startPoint == "" {
-			return errors.New("需要分支名称和起始提交")
+			return errors.New("A branch name and starting commit are required.")
 		}
 		_, err := w.svc.Branch.CreateBranch(w.ctx, w.path, name, startPoint, false)
 		return err
@@ -698,7 +698,7 @@ func (c *Controller) checkoutCommit(t Target, hash string) {
 			return errStale
 		}
 		if len(w.Changes) > 0 {
-			return errors.New("工作树有未提交改动，请先储藏或提交后再检出提交")
+			return errors.New("Commit or stash changes before checking out a commit.")
 		}
 		_, err := w.svc.Branch.CheckoutCommit(w.ctx, w.path, hash)
 		return err
@@ -712,7 +712,7 @@ func (c *Controller) cherryPick(t Target, hash string) {
 			return errStale
 		}
 		if len(w.Changes) > 0 {
-			return errors.New("工作树有未提交改动，请先储藏或提交后再遴选提交")
+			return errors.New("Commit or stash changes before cherry-picking.")
 		}
 		_, err := w.svc.Branch.CherryPick(w.ctx, w.path, hash)
 		return err
@@ -726,7 +726,7 @@ func (c *Controller) revert(t Target, hash string) {
 			return errStale
 		}
 		if len(w.Changes) > 0 {
-			return errors.New("工作树有未提交改动，请先储藏或提交后再撤销提交")
+			return errors.New("Commit or stash changes before reverting.")
 		}
 		_, err := w.svc.Branch.Revert(w.ctx, w.path, hash)
 		return err
@@ -759,20 +759,20 @@ func (c *Controller) removeWorktree(t Target, path string) {
 				return w.svc.Worktree.SafeRemove(w.ctx, w.path, path, worktree.RemoveOptions{ExpectedBranch: wt.Branch, ExpectedHead: wt.HeadSHA})
 			}
 		}
-		return errors.New("只能安全移除其他干净、未锁定且绑定分支的工作树")
+		return errors.New("Only other clean, unlocked worktrees on a branch can be removed.")
 	})
 }
 
 func (c *Controller) lfsPull(t Target, path string) {
 	c.writeScoped(t, "LFS Pull", checkScope{files: diff.ReviewOptions{Path: path}}, func(w write) error {
 		if w.Presence != lfs.PresencePointer || w.File.Path != path || path == "" || strings.ContainsAny(path, "*?[],!\\") {
-			return errors.New("需要单个可下载的 LFS 指针")
+			return errors.New("Select one downloadable LFS pointer.")
 		}
 		if _, err := w.svc.LFS.Pull(w.ctx, w.path, path); err != nil {
 			return err
 		}
 		if w.Diff == nil || w.svc.LFS.CheckDiffPresence(w.ctx, w.path, *w.Diff) != lfs.PresenceDownloaded {
-			return errors.New("LFS 尚未确认下载完成，请刷新核对")
+			return errors.New("LFS download unconfirmed. Refresh to verify.")
 		}
 		return nil
 	})

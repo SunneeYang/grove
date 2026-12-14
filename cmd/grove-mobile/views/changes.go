@@ -17,7 +17,7 @@ import (
 
 func changesView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, unfolded bool) {
 	if state.Target.Key.Path == "" {
-		renderNoRepoEmptyState(p, st, state, icRepoFolder, "选择仓库查看改动")
+		renderNoRepoEmptyState(p, st, state, icRepoFolder, "Select a repository to see changes")
 		return
 	}
 
@@ -33,7 +33,7 @@ func changesView(p theme.Palette, st *UIState, state mobile.State, act mobile.Ac
 		s.Align(s.Center), s.NoShrink(true), s.Background(p.BgSidebar),
 		s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 	).Children(func() {
-		ui.Text(fmt.Sprintf("%d 个改动文件", len(state.Changes))).Style(
+		ui.Text(fmt.Sprintf("Changed files · %d", len(state.Changes))).Style(
 			s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary), s.SingleLine(true), s.NoShrink(true),
 		)
 		if len(state.Changes) > 0 {
@@ -60,17 +60,17 @@ func changesView(p theme.Palette, st *UIState, state mobile.State, act mobile.Ac
 			Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).
 			Children(func() {
 				if len(state.Changes) == 0 {
-					desc := "没有待提交的改动。"
+					desc := "No changes to commit."
 					if state.Repo.Ahead > 0 {
-						desc = fmt.Sprintf("还有 %d 个提交尚未推送到远端。", state.Repo.Ahead)
+						desc = fmt.Sprintf("Unpushed commits · %d", state.Repo.Ahead)
 					}
-					emptyState(p, icCheck, "工作区干净", desc)
+					emptyState(p, icCheck, "Working tree clean", desc)
 					ui.Row().Style(s.Width(s.Fill), s.Padding(0, 16, 16, 16), s.Gap(8), s.Justify(s.Center), s.Wrap(true)).Children(func() {
-						secondaryBtn(p, "查看同步状态", false, func() {
+						secondaryBtn(p, "View sync status", false, func() {
 							st.OpenSheet(SheetSync, state.Target)
 						})
 						if state.CanAmend {
-							secondaryBtn(p, "修改上次提交 (Amend)", writeDisabled, func() {
+							secondaryBtn(p, "Amend Last Commit", writeDisabled, func() {
 								openAmendCommit(st, state, unfolded)
 							})
 						} else if state.Target.Head != "" {
@@ -80,11 +80,11 @@ func changesView(p theme.Palette, st *UIState, state mobile.State, act mobile.Ac
 					return
 				}
 
-				// Desktop section order: 未暂存 on top, 已暂存 below.
+				// Match the desktop order: unstaged above staged.
 				// Section header counts ALWAYS match bulk action button counts!
 				if len(unstagedFiles) > 0 {
-					sectionBar(p, "未暂存", totalUnstaged, func() {
-						bulkActionBtn(p, fmt.Sprintf("全部暂存 (%d)", totalUnstaged), writeDisabled, func() {
+					sectionBar(p, "Unstaged", totalUnstaged, func() {
+						bulkActionBtn(p, fmt.Sprintf("Stage All (%d)", totalUnstaged), writeDisabled, func() {
 							hooks.light()
 							if act.StageAll != nil {
 								act.StageAll(state.Target, false)
@@ -97,8 +97,8 @@ func changesView(p theme.Palette, st *UIState, state mobile.State, act mobile.Ac
 				}
 
 				if len(stagedFiles) > 0 {
-					sectionBar(p, "已暂存", totalStaged, func() {
-						bulkActionBtn(p, fmt.Sprintf("全部取消 (%d)", totalStaged), writeDisabled, func() {
+					sectionBar(p, "Staged", totalStaged, func() {
+						bulkActionBtn(p, fmt.Sprintf("Unstage All (%d)", totalStaged), writeDisabled, func() {
 							hooks.light()
 							if act.StageAll != nil {
 								act.StageAll(state.Target, true)
@@ -115,16 +115,16 @@ func changesView(p theme.Palette, st *UIState, state mobile.State, act mobile.Ac
 	// Compact sticky bottom commit bar (hidden on clean worktree; Unfolded uses right-pane inline Commit Dock).
 	if !unfolded && len(state.Changes) > 0 {
 		canOpenCommit := !writeDisabled && (totalStaged > 0 || state.CanAmend)
-		ui.Row().Label("提交底栏").Style(
+		ui.Row().Label("Commit bar").Style(
 			s.Width(s.Fill), s.MinHeight(60), s.Padding(8, 14), s.Gap(10),
 			s.Align(s.Center), s.Justify(s.SpaceBetween), s.NoShrink(true),
 			s.Background(p.BgPane), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderStrong),
 		).Children(func() {
 			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.MinWidth(0), s.Shrink(1)).Children(func() {
 				icCommit.at(18, p.Accent)
-				statusLabel := fmt.Sprintf("已暂存 %d 个文件", totalStaged)
+				statusLabel := fmt.Sprintf("Staged files · %d", totalStaged)
 				if totalStaged == 0 && state.CanAmend {
-					statusLabel = "未暂存 · 可 Amend 上次提交"
+					statusLabel = "Nothing staged · Amend available"
 				}
 				ui.Text(statusLabel).Style(
 					s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(p.TextSecondary),
@@ -133,11 +133,11 @@ func changesView(p theme.Palette, st *UIState, state mobile.State, act mobile.Ac
 			})
 			ui.Dynamic(func() {
 				draft := st.DraftFor(state.Target.Key)
-				commitBtnLabel := "提交…"
+				commitBtnLabel := "Commit…"
 				if totalStaged == 0 && state.CanAmend {
 					commitBtnLabel = "Amend…"
 				} else if strings.TrimSpace(draft) != "" {
-					commitBtnLabel = "继续编辑"
+					commitBtnLabel = "Resume Editing"
 				}
 				primaryBtn(p, commitBtnLabel, !canOpenCommit, func() {
 					if totalStaged == 0 && state.CanAmend {
@@ -218,11 +218,11 @@ func renderChangeRow(p theme.Palette, st *UIState, state mobile.State, act mobil
 		bg = p.AccentSubtle
 	}
 
-	rowLabel := "查看差异 " + c.Path
-	menuLabel := "文件操作 " + c.Path
+	rowLabel := "View diff " + c.Path
+	menuLabel := "File actions for " + c.Path
 	if partial && inStagedSection {
-		rowLabel = "查看已暂存差异 " + c.Path
-		menuLabel = "已暂存文件操作 " + c.Path
+		rowLabel = "View staged diff " + c.Path
+		menuLabel = "Staged file actions for " + c.Path
 	}
 
 	ui.Row().Style(
@@ -257,8 +257,8 @@ func renderChangeRow(p theme.Palette, st *UIState, state mobile.State, act mobil
 						s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(nameCol),
 						s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0), s.Shrink(1),
 					)
-					if partial {
-						pillBadge(p, "部分", p.Accent, p.AccentSubtle)
+					if partial && !compactMaster {
+						pillBadge(p, "Partial", p.Accent, p.AccentSubtle)
 					}
 				})
 				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.Justify(s.SpaceBetween), s.MinWidth(0)).Children(func() {
@@ -266,10 +266,16 @@ func renderChangeRow(p theme.Palette, st *UIState, state mobile.State, act mobil
 						s.Font(theme.FontMono), s.FontSize(11), s.TextColor(p.TextMuted),
 						s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0), s.Shrink(1),
 					)
-					if compactMaster {
+					if compactMaster && !partial {
 						inlineDiffStats(p, adds, dels, isBin, false)
 					}
 				})
+				if partial && compactMaster {
+					ui.Row().Style(s.Gap(4), s.Align(s.Center)).Children(func() {
+						pillBadge(p, "Partial", p.Accent, p.AccentSubtle)
+						inlineDiffStats(p, adds, dels, isBin, false)
+					})
+				}
 			})
 			if !compactMaster {
 				inlineDiffStats(p, adds, dels, isBin, false)
@@ -284,11 +290,11 @@ func renderChangeRow(p theme.Palette, st *UIState, state mobile.State, act mobil
 		})
 
 		// Trailing 44dp stage / unstage quick toggle button
-		actionLabel := "暂存 " + base
+		actionLabel := "Stage " + base
 		if inStagedSection {
-			actionLabel = "取消暂存 " + base
+			actionLabel = "Unstage " + base
 		} else if partial {
-			actionLabel = "暂存其余改动 " + base
+			actionLabel = "Stage remaining changes in " + base
 		}
 		disabled := !state.CanWrite || state.Busy != "" || state.File.Commit != ""
 		ui.ButtonBase().Label(actionLabel).Disabled(disabled).OnClick(func() {
@@ -316,34 +322,34 @@ func renderChangeRow(p theme.Palette, st *UIState, state mobile.State, act mobil
 }
 
 func conflictBanner(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
-	opName := "Git 操作"
+	opName := "Git operation"
 	switch state.Operation.Kind {
 	case model.OpMerge:
-		opName = "合并 (Merge)"
+		opName = "Merge"
 	case model.OpRebase:
-		opName = "变基 (Rebase)"
+		opName = "Rebase"
 	case model.OpCherryPick:
-		opName = "遴选 (Cherry-Pick)"
+		opName = "Cherry-pick"
 	case model.OpRevert:
-		opName = "回滚 (Revert)"
+		opName = "Revert"
 	}
-	msg := opName + "进行中"
+	msg := opName + " in progress"
 	if n := len(state.Operation.ConflictFiles); n > 0 {
-		msg = fmt.Sprintf("%s存在 %d 个冲突文件", opName, n)
+		msg = fmt.Sprintf("%s · Conflicted files: %d", opName, n)
 	}
 	disabled := !state.CanWrite || state.Busy != "" || state.File.Commit != ""
 
 	ui.Row().Style(
-		s.Width(s.Fill), s.MinHeight(46), s.Padding(6, 12), s.Gap(8),
+		s.Width(s.Fill), s.MinHeight(46), s.Padding(6, 12), s.Gap(8), s.Wrap(true),
 		s.Align(s.Center), s.NoShrink(true),
 		s.Background(p.BannerWarnBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BannerWarnBorder),
 	).Children(func() {
 		icWarn.at(16, p.Modified)
 		ui.Text(msg).Style(
 			s.Grow(1), s.MinWidth(0), s.FontSize(12), s.FontWeight(s.Medium),
-			s.TextColor(p.BannerWarnText), s.SingleLine(true), s.Ellipsis("…"),
+			s.TextColor(p.BannerWarnText), s.MaxLines(2), s.Ellipsis("…"),
 		)
-		ui.ButtonBase().Label("继续操作").Disabled(disabled || state.Operation.HasConflicts).OnClick(func() {
+		ui.ButtonBase().Label("Continue operation").Disabled(disabled || state.Operation.HasConflicts).OnClick(func() {
 			if act.Continue != nil {
 				act.Continue(state.Target)
 			}
@@ -351,16 +357,16 @@ func conflictBanner(p theme.Palette, st *UIState, state mobile.State, act mobile
 			s.MinHeight(36), s.Padding(0, 10), s.Radius(6), s.Align(s.Center), s.Justify(s.Center),
 			s.Background(p.AccentSubtle), s.Disabled(s.Opacity(0.4)),
 		).Children(func() {
-			ui.Text("继续").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.Accent))
+			ui.Text("Continue").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.Accent))
 		})
 		// Safety confirmation: Abort MUST open SheetAbortConfirm rather than executing on 1 tap!
-		ui.ButtonBase().Label("中止操作").Disabled(disabled).OnClick(func() {
+		ui.ButtonBase().Label("Abort operation").Disabled(disabled).OnClick(func() {
 			st.OpenSheet(SheetAbortConfirm, state.Target)
 		}).Style(
 			s.MinHeight(36), s.Padding(0, 10), s.Radius(6), s.Align(s.Center), s.Justify(s.Center),
 			s.Background(p.DangerBg), s.Disabled(s.Opacity(0.4)),
 		).Children(func() {
-			ui.Text("中止").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.Danger))
+			ui.Text("Abort").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.Danger))
 		})
 	})
 }
@@ -382,7 +388,7 @@ func renderInlineCommitDock(p theme.Palette, read func() mobile.State, act mobil
 	})
 
 	ui.Show(st.HasTarget.Get, func() {
-		ui.Column().Label("提交底栏").Style(
+		ui.Column().Label("Commit bar").Style(
 			s.Width(s.Fill), s.NoShrink(true), s.Background(p.BgPane),
 			s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderStrong),
 		).Children(func() {
@@ -397,19 +403,19 @@ func renderInlineCommitDock(p theme.Palette, read func() mobile.State, act mobil
 					s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 				).Children(func() {
 					icCommit.at(16, p.Accent)
-					title := fmt.Sprintf("已暂存 %d 个文件", stagedCount)
+					title := fmt.Sprintf("Staged files · %d", stagedCount)
 					if len(state.Changes) == 0 {
-						title = "工作区干净"
+						title = "Working tree clean"
 					}
 					ui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true))
 					if st.CommitAmend.Get() {
 						pillBadge(p, "Amend", p.Modified, p.BannerWarnBg)
 					}
 					ui.Box().Style(s.Grow(1))
-					toggleLabel := "收起提交栏"
+					toggleLabel := "Collapse commit bar"
 					chev := icDownChevron
 					if !expanded {
-						toggleLabel = "展开提交栏"
+						toggleLabel = "Expand commit bar"
 						chev = icUpChevron
 					}
 					ui.ButtonBase().Label(toggleLabel).OnClick(func() {
@@ -442,12 +448,12 @@ func renderInlineCommitDock(p theme.Palette, read func() mobile.State, act mobil
 					})
 
 					// Stable commit editor (mounted once; never rebuilt by snapshots or keystrokes!)
-					ui.TextArea(st.DraftText).Placeholder("填写提交说明（首行主题，空行后可写详细说明）…").OnChange(func() {
+					ui.TextArea(st.DraftText).Placeholder("Commit summary, then a blank line and optional details…").OnChange(func() {
 						cur := ui.Untrack(read)
 						if cur.Target.Key.Path != "" {
 							st.SaveDraft(cur.Target.Key, st.DraftText.Peek())
 						}
-					}).Label("提交说明").Style(
+					}).Label("Commit message").Style(
 						s.Width(s.Fill), s.MinHeight(64), s.MaxHeight(104), s.Padding(8, 10), s.Radius(8),
 						s.Background(p.BgInput), s.FontSize(13), s.TextColor(p.TextPrimary),
 					)
@@ -484,7 +490,7 @@ func renderInlineCommitDock(p theme.Palette, read func() mobile.State, act mobil
 							).Children(func() {
 								icWarn.at(14, p.Modified)
 								ui.Text(state.HeadMessageError).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(p.BannerWarnText))
-								smallActionBtn(p, "重试", "重试读取上次提交说明", p.Accent, p.AccentSubtle, state.Loading || state.Busy != "" || act.RefreshHeadMessage == nil, func() {
+								smallActionBtn(p, "Retry", "Retry loading the last commit message", p.Accent, p.AccentSubtle, state.Loading || state.Busy != "" || act.RefreshHeadMessage == nil, func() {
 									act.RefreshHeadMessage(target)
 								})
 							})
@@ -504,13 +510,13 @@ func renderInlineCommitDock(p theme.Palette, read func() mobile.State, act mobil
 									return p.TextSecondary
 								}))
 								ui.Box().Disabled(amendDisabled).Style(s.Disabled(s.Opacity(0.4))).Children(func() {
-									mobileui.Switch(st.CommitAmend, "修改上次提交")
+									mobileui.Switch(st.CommitAmend, "Amend Last Commit")
 								})
 							})
 							ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-								lbl := "提交并推送"
+								lbl := "Commit and Push"
 								if isNewBranch && state.CanPush {
-									lbl = "发布并推送"
+									lbl = "Publish Branch"
 								}
 								ui.Text(lbl).Style(s.FontSize(12), s.TextColor(func() s.Color {
 									if pushDisabled {
@@ -519,7 +525,7 @@ func renderInlineCommitDock(p theme.Palette, read func() mobile.State, act mobil
 									return p.TextSecondary
 								}))
 								ui.Box().Disabled(pushDisabled).Style(s.Disabled(s.Opacity(0.4))).Children(func() {
-									mobileui.Switch(st.CommitPush, "同时推送到远端")
+									mobileui.Switch(st.CommitPush, "Push after committing")
 								})
 							})
 							ui.Text(fmt.Sprintf("%d/50", firstLen)).Style(
@@ -543,7 +549,7 @@ func renderInlineCommitDock(p theme.Palette, read func() mobile.State, act mobil
 								if act.Commit != nil {
 									act.Commit(target, msg, amend, pushOn)
 								}
-							})
+							}).Style(s.MaxWidth(s.Fill))
 						})
 					})
 				})

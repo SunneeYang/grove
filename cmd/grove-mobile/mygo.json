@@ -16,9 +16,9 @@
       "image": "resources/launch.png"
     },
     "infoPlist": {
-      "NSCameraUsageDescription": "用于扫描桌面端 Grove 的配对二维码以建立加密连接。",
-      "NSLocalNetworkUsageDescription": "用于连接同一局域网或私网中的桌面端 Grove 与远端服务器。",
-      "NSFaceIDUsageDescription": "用于在执行丢弃改动或移除工作树等高危操作前确认本人身份。"
+      "NSCameraUsageDescription": "Grove uses the camera to scan a pairing QR code on your computer for an encrypted connection.",
+      "NSLocalNetworkUsageDescription": "Grove connects to computers and servers on your local or private network.",
+      "NSFaceIDUsageDescription": "Grove uses Face ID to verify your identity before discarding changes or removing worktrees."
     }
   },
   "android": {

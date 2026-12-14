@@ -53,7 +53,7 @@ func diffPaneView(p theme.Palette, st *UIState, state mobile.State, act mobile.A
 
 		// Never render a history commit file inside TabChanges while clear is in flight.
 		if state.File.Path == "" || (readonly && st.Tab.Peek() == TabChanges) {
-			emptyState(p, icFile, "没有待审阅的改动", "从改动列表选择文件，或在历史中查看提交快照。")
+			emptyState(p, icFile, "No changes to review", "Choose a file in Changes or open a commit in History.")
 			return
 		}
 
@@ -70,7 +70,7 @@ func diffPaneView(p theme.Palette, st *UIState, state mobile.State, act mobile.A
 		if state.LoadingDiff && diff == nil {
 			skeletonRows(p, 7)
 		} else if diff == nil {
-			emptyState(p, icFile, "差异内容为空", "该文件暂无可展示的改动。")
+			emptyState(p, icFile, "Empty diff", "No changes to show for this file.")
 		} else if oldPtr, newPtr, isLFS := lfs.ParseDiffPointers(*diff); isLFS {
 			renderLFSPointerCard(p, state, act, diff, oldPtr, newPtr, readonly)
 		} else if isImage {
@@ -130,7 +130,7 @@ func renderDiffFileHeader(
 		}
 		// In Unfolded History Diff, keep explicit back-to-commit button.
 		if readonly && unfolded {
-			iconBtn(p, icBackChevron, 18, p.TextSecondary, "返回提交", false, func() {
+			iconBtn(p, icBackChevron, 18, p.TextSecondary, "Back to commit", false, func() {
 				if act.ShowFile != nil {
 					act.ShowFile(state.Target, mobile.File{}, state.Options)
 				}
@@ -144,7 +144,7 @@ func renderDiffFileHeader(
 			)
 			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.MinWidth(0)).Children(func() {
 				if readonly {
-					pillBadge(p, "只读", p.Accent, p.AccentSubtle)
+					pillBadge(p, "Read-only", p.Accent, p.AccentSubtle)
 					ui.Text(ShortSHA(state.File.Commit)).Style(
 						s.Font(theme.FontMono), s.FontSize(11), s.TextColor(p.TextMuted), s.SingleLine(true),
 					)
@@ -166,7 +166,7 @@ func renderDiffFileHeader(
 								active := state.File.Staged == targetStaged
 								lbl := text
 								if !active {
-									lbl = "切换暂存视图"
+									lbl = "Toggle staged view"
 								}
 								bg, fg := s.Transparent, p.TextSecondary
 								if active {
@@ -187,8 +187,8 @@ func renderDiffFileHeader(
 									ui.Text(text).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(fg), s.SingleLine(true))
 								})
 							}
-							seg("未暂存", false)
-							seg("已暂存", true)
+							seg("Unstaged", false)
+							seg("Staged", true)
 						})
 					}
 				}
@@ -219,18 +219,18 @@ func renderDiffFileHeader(
 
 		// Lens mode toggle (images use the 3-chip mode bar directly inside renderImageDiffView!)
 		if isTable && len(diff.Hunks) > 0 {
-			label := "源码"
+			label := "Source"
 			if !tableActive {
-				label = "表格"
+				label = "Table"
 			}
 			diffHeaderAction(p, label, func() {
 				hooks.selection()
 				st.TableRaw.Set(tableActive)
 			})
 		} else if !isImage && !tableActive && splitAllowed {
-			label := "并排"
+			label := "Split"
 			if splitActive {
-				label = "统一"
+				label = "Unified"
 			}
 			diffHeaderAction(p, label, func() {
 				hooks.selection()
@@ -240,7 +240,7 @@ func renderDiffFileHeader(
 
 		// File more menu (workspace only; omitted in read-only history!)
 		if !readonly {
-			iconBtn(p, icMore, 18, p.TextSecondary, "文件操作", false, func() {
+			iconBtn(p, icMore, 18, p.TextSecondary, "File actions", false, func() {
 				st.SheetFilePath = state.File.Path
 				st.OpenSheet(SheetFileMenu, state.Target)
 			})
@@ -249,10 +249,10 @@ func renderDiffFileHeader(
 		// Unfolded focus mode toggle
 		if unfolded {
 			ic := icExpandCanvas
-			lbl := "全幅查看"
+			lbl := "Full Width"
 			if focus {
 				ic = icCollapseCanvas
-				lbl = "恢复列表"
+				lbl = "Show List"
 			}
 			iconBtn(p, ic, 18, p.TextSecondary, lbl, false, func() {
 				hooks.light()
@@ -288,13 +288,13 @@ func renderLFSPointerCard(p theme.Palette, state mobile.State, act mobile.Action
 		}
 		sizeStr = FormatBytes(ptr.SizeBytes)
 	}
-	presLabel := "状态未知"
+	presLabel := "Unknown"
 	presCol := p.TextMuted
 	switch state.Presence {
 	case lfs.PresencePointer:
-		presLabel, presCol = "远端为 LFS 指针（未拉取实体）", p.Modified
+		presLabel, presCol = "LFS pointer only on host", p.Modified
 	case lfs.PresenceDownloaded:
-		presLabel, presCol = "远端已下载实体", p.Added
+		presLabel, presCol = "Downloaded on host", p.Added
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Padding(20, 16), s.Gap(12)).Children(func() {
@@ -303,17 +303,17 @@ func renderLFSPointerCard(p theme.Palette, state mobile.State, act mobile.Action
 			ui.Text(presLabel).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(presCol))
 		})
 		hairlineH(p)
-		infoRow(p, "文件路径", diff.Path)
-		infoRow(p, "对象 OID", oid)
-		infoRow(p, "文件体积", sizeStr)
+		infoRow(p, "Path", diff.Path)
+		infoRow(p, "Object ID", oid)
+		infoRow(p, "File size", sizeStr)
 		if oldPtr != nil && newPtr != nil && oldPtr.SizeBytes != newPtr.SizeBytes {
-			infoRow(p, "体积变化", FormatBytes(oldPtr.SizeBytes)+" → "+FormatBytes(newPtr.SizeBytes))
+			infoRow(p, "Size change", FormatBytes(oldPtr.SizeBytes)+" → "+FormatBytes(newPtr.SizeBytes))
 		}
 		if !readonly {
 			disabled := !state.CanWrite || state.Busy != "" || state.Presence == lfs.PresenceDownloaded
-			label := "拉取远端 LFS 文件"
+			label := "Download LFS File on Host"
 			if state.Presence == lfs.PresenceDownloaded {
-				label = "远端 LFS 文件已就绪"
+				label = "LFS file ready on host"
 			} else if state.Busy != "" {
 				label = state.Busy
 			}
@@ -342,13 +342,13 @@ func infoRow(p theme.Palette, k, v string) {
 
 func renderCodeDiffView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, diff *model.FileDiff, readonly, split bool, canvasWidth float32) {
 	if diff.IsBinary {
-		emptyState(p, icFile, "二进制文件", fmt.Sprintf("大小 %s，不支持文本差异预览。", FormatBytes(diff.FileBytes)))
+		emptyState(p, icFile, "Binary file", fmt.Sprintf("Size: %s. Text diff unavailable.", FormatBytes(diff.FileBytes)))
 		return
 	}
 	if diff.TooLarge {
-		emptyState(p, icWarn, "文件过大，已暂停自动加载", fmt.Sprintf("大小 %s（%d 行）。", FormatBytes(diff.FileBytes), diff.TotalLines))
+		emptyState(p, icWarn, "File too large to load automatically", fmt.Sprintf("Size: %s. Lines: %d.", FormatBytes(diff.FileBytes), diff.TotalLines))
 		ui.Row().Style(s.Width(s.Fill), s.Padding(0, 16, 20, 16), s.Justify(s.Center)).Children(func() {
-			primaryBtn(p, "强制加载差异", state.LoadingDiff, func() {
+			primaryBtn(p, "Load Diff Anyway", state.LoadingDiff, func() {
 				if act.ShowFile != nil {
 					opts := state.Options
 					opts.Force = true
@@ -371,11 +371,11 @@ func renderCodeDiffView(p theme.Palette, st *UIState, state mobile.State, act mo
 	// Structural notes & moved blocks panel
 	if stt := diff.Structure; stt != nil && stt.Mode == "structural" {
 		if stt.FormattingOnly {
-			ui.Text("仅格式变动 — 未检测到语法或逻辑修改。").Style(
+			ui.Text("Formatting changes only. No syntax or logic changes detected.").Style(
 				s.Width(s.Fill), s.Padding(6, 12), s.FontSize(12), s.TextColor(p.BannerWarnText), s.Background(p.BannerWarnBg), s.NoShrink(true),
 			)
 		} else if stt.CommentOnly {
-			ui.Text("仅注释变动 — 未检测到代码逻辑修改。").Style(
+			ui.Text("Comment changes only. No code changes detected.").Style(
 				s.Width(s.Fill), s.Padding(6, 12), s.FontSize(12), s.TextColor(p.BannerWarnText), s.Background(p.BannerWarnBg), s.NoShrink(true),
 			)
 		}
@@ -396,7 +396,7 @@ func renderCodeDiffView(p theme.Palette, st *UIState, state mobile.State, act mo
 	layout := app.FlattenDiffRows(diff, split, filters, app.DiffContextState{Lines: ctxLines}, expansions)
 
 	if len(layout.Rows) == 0 {
-		emptyState(p, icCheck, "无可见代码改动", "可关闭格式/注释过滤或展开更多上下文。")
+		emptyState(p, icCheck, "No visible code changes", "Show formatting or comments, or expand the context.")
 		return
 	}
 
@@ -439,24 +439,24 @@ func renderCodeControlBar(p theme.Palette, st *UIState, state mobile.State, act 
 		ui.Row().Style(s.Height(40), s.Padding(0, 10), s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 			if hasSem {
 				semOn := st.SemanticView.Get()
-				controlChip(p, "文本", !semOn, func() { st.SemanticView.Set(false) })
-				controlChip(p, fmt.Sprintf("语义 · %d", len(diff.SemanticData.Entries)), semOn, func() { st.SemanticView.Set(true) })
+				controlChip(p, "Text", !semOn, func() { st.SemanticView.Set(false) })
+				controlChip(p, fmt.Sprintf("Semantic · %d", len(diff.SemanticData.Entries)), semOn, func() { st.SemanticView.Set(true) })
 			}
 			if hasAST {
-				controlChip(p, "隐藏格式", st.HideFormatting.Get(), func() { st.HideFormatting.Set(!st.HideFormatting.Peek()) })
-				controlChip(p, "隐藏注释", st.HideComments.Get(), func() { st.HideComments.Set(!st.HideComments.Peek()) })
+				controlChip(p, "Hide Formatting", st.HideFormatting.Get(), func() { st.HideFormatting.Set(!st.HideFormatting.Peek()) })
+				controlChip(p, "Hide Comments", st.HideComments.Get(), func() { st.HideComments.Set(!st.HideComments.Peek()) })
 				if n := len(diff.Structure.Moves); n > 0 {
-					controlChip(p, fmt.Sprintf("↕ %d 移动", n), st.MovesOpen.Get(), func() { st.MovesOpen.Set(!st.MovesOpen.Peek()) })
+					controlChip(p, fmt.Sprintf("↕ %d moved", n), st.MovesOpen.Get(), func() { st.MovesOpen.Set(!st.MovesOpen.Peek()) })
 				}
 			}
-			controlChip(p, "忽略空白", state.Options.IgnoreWhitespace, func() {
+			controlChip(p, "Ignore Whitespace", state.Options.IgnoreWhitespace, func() {
 				if act.ShowFile != nil {
 					opts := state.Options
 					opts.IgnoreWhitespace = !opts.IgnoreWhitespace
 					act.ShowFile(state.Target, state.File, opts)
 				}
 			})
-			controlChip(p, fmt.Sprintf("上下文 %d 行 +", ctxLines), false, func() {
+			controlChip(p, fmt.Sprintf("Context · %d +", ctxLines), false, func() {
 				if act.ShowFile != nil {
 					opts := state.Options
 					opts.ContextLines = app.NextContextLines(ctxLines)
@@ -464,7 +464,7 @@ func renderCodeControlBar(p theme.Palette, st *UIState, state mobile.State, act 
 				}
 			})
 			if ctxLines > app.DefaultDiffContext {
-				controlChip(p, "恢复 3 行", false, func() {
+				controlChip(p, "Reset to 3 lines", false, func() {
 					if act.ShowFile != nil {
 						opts := state.Options
 						opts.ContextLines = app.DefaultDiffContext
@@ -497,10 +497,10 @@ func renderMovedBlocksStrip(p theme.Palette, moves []model.MovedBlock) {
 		s.Background(p.BgPane), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 	).Children(func() {
 		for _, m := range moves {
-			kind := "纯移动"
+			kind := "Moved"
 			col := p.Added
 			if m.Modified {
-				kind = "移动并修改"
+				kind = "Moved and edited"
 				col = p.Modified
 			}
 			ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
@@ -519,7 +519,7 @@ func renderMovedBlocksStrip(p theme.Palette, moves []model.MovedBlock) {
 
 func renderSemanticDataBody(p theme.Palette, data *model.SemanticDataDiff) {
 	if len(data.Entries) == 0 {
-		emptyState(p, icCheck, "语义内容无变化", "仅存在格式或键顺序调整。")
+		emptyState(p, icCheck, "No semantic changes", "Only formatting or key order changed.")
 		return
 	}
 	ui.List(data.Entries, func(e model.SemanticDataEntry) string { return e.Path }, func(e model.SemanticDataEntry, _ ui.ListRow) {
@@ -636,11 +636,11 @@ func renderSplitCodeRows(
 			s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 		).Children(func() {
 			ui.Row().Style(s.Grow(1), s.Basis(0), s.Padding(0, 12), s.Align(s.Center)).Children(func() {
-				ui.Text("修改前").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
+				ui.Text("Before").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
 			})
 			hairlineV(p)
 			ui.Row().Style(s.Grow(1), s.Basis(0), s.Padding(0, 12), s.Align(s.Center)).Children(func() {
-				ui.Text("修改后").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
+				ui.Text("After").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
 			})
 		})
 
@@ -711,7 +711,7 @@ func renderHunkHeader(p theme.Palette, st *UIState, state mobile.State, act mobi
 			hunkBlocked := !state.CanWrite || state.Busy != "" || diff.Truncated || diff.TooLarge || diff.IsBinary || diff.OldPath != ""
 			idx := hunkIdx
 			if !state.File.Staged {
-				ui.ButtonBase().Label(fmt.Sprintf("丢弃此段 #%d", idx+1)).Disabled(hunkBlocked).OnClick(func() {
+				ui.ButtonBase().Label(fmt.Sprintf("Discard hunk #%d", idx+1)).Disabled(hunkBlocked).OnClick(func() {
 					hooks.light()
 					st.SheetHunkIndex = idx
 					st.SheetHunkFile = state.File
@@ -721,14 +721,14 @@ func renderHunkHeader(p theme.Palette, st *UIState, state mobile.State, act mobi
 					s.NoShrink(true), s.Disabled(s.Opacity(0.38)),
 				).Children(func() {
 					ui.Box().Style(s.Padding(5, 8), s.Radius(6), s.Background(p.DangerBg)).Children(func() {
-						ui.Text("丢弃").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.Danger), s.SingleLine(true))
+						ui.Text("Discard").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.Danger), s.SingleLine(true))
 					})
 				})
 			}
 
-			btnLabel := "暂存此段"
+			btnLabel := "Stage Hunk"
 			if state.File.Staged {
-				btnLabel = "取消暂存"
+				btnLabel = "Unstage"
 			}
 			ui.ButtonBase().Label(fmt.Sprintf("%s #%d", btnLabel, idx+1)).Disabled(hunkBlocked).OnClick(func() {
 				hooks.light()
@@ -749,7 +749,7 @@ func renderHunkHeader(p theme.Palette, st *UIState, state mobile.State, act mobi
 
 func renderGapRow(p theme.Palette, st *UIState, r app.DiffRow) {
 	step := min(20, r.GapRemain)
-	label := fmt.Sprintf("展开 +%d 行上下文（剩余 %d 行）", step, r.GapRemain)
+	label := fmt.Sprintf("Show %d more lines (%d left)", step, r.GapRemain)
 	ui.ButtonBase().Label(label).OnClick(func() {
 		cur := st.GapExpansions.Peek()
 		next := make(map[int]app.GapExpansion, len(cur)+1)
@@ -990,12 +990,12 @@ func renderHistoryDiffBottomDock(p theme.Palette, st *UIState, state mobile.Stat
 			break
 		}
 	}
-	ui.Row().Label("历史差异底栏").Style(
+	ui.Row().Label("History diff bar").Style(
 		s.Width(s.Fill), s.MinHeight(56), s.Padding(6, 12), s.Gap(8),
 		s.Align(s.Center), s.NoShrink(true), s.Background(p.BgPane),
 		s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderStrong),
 	).Children(func() {
-		iconBtn(p, icBackChevron, 18, p.TextSecondary, "上一个历史文件", idx <= 0, func() {
+		iconBtn(p, icBackChevron, 18, p.TextSecondary, "Previous file in commit", idx <= 0, func() {
 			hooks.selection()
 			if act.ShowFile != nil && idx > 0 {
 				next := mobile.File{Path: files[idx-1].Path, Commit: state.File.Commit}
@@ -1010,7 +1010,7 @@ func renderHistoryDiffBottomDock(p theme.Palette, st *UIState, state mobile.Stat
 			s.Font(theme.FontMono), s.FontSize(12.5), s.FontFeatures("tnum"),
 			s.TextColor(p.TextSecondary), s.NoShrink(true),
 		)
-		iconBtn(p, icRightChevron, 18, p.TextSecondary, "下一个历史文件", idx < 0 || idx >= total-1, func() {
+		iconBtn(p, icRightChevron, 18, p.TextSecondary, "Next file in commit", idx < 0 || idx >= total-1, func() {
 			hooks.selection()
 			if act.ShowFile != nil && idx >= 0 && idx < total-1 {
 				next := mobile.File{Path: files[idx+1].Path, Commit: state.File.Commit}
@@ -1018,7 +1018,7 @@ func renderHistoryDiffBottomDock(p theme.Palette, st *UIState, state mobile.Stat
 			}
 		})
 		ui.Box().Style(s.Grow(1))
-		secondaryBtn(p, "返回提交", false, func() {
+		secondaryBtn(p, "Back to commit", false, func() {
 			hooks.selection()
 			if act.ShowFile != nil {
 				act.ShowFile(state.Target, mobile.File{}, state.Options)
@@ -1035,20 +1035,20 @@ func renderDiffBottomDock(p theme.Palette, st *UIState, state mobile.State, act 
 	partial := ok && change.Staged != nil && change.Unstaged != nil
 	totalStaged := CountStagedFiles(state.Changes)
 
-	btnLabel := "+ 暂存文件"
+	btnLabel := "+ Stage File"
 	if allStaged {
-		btnLabel = "− 取消暂存文件"
+		btnLabel = "− Unstage File"
 	} else if partial {
-		btnLabel = "+ 暂存其余改动"
+		btnLabel = "+ Stage Rest"
 	}
 	disabled := !state.CanWrite || state.Busy != "" || !ok
 
-	ui.Row().Label("差异底栏").Style(
+	ui.Row().Label("Diff bar").Style(
 		s.Width(s.Fill), s.MinHeight(60), s.Padding(8, 10), s.Gap(6),
 		s.Align(s.Center), s.NoShrink(true), s.Background(p.BgPane),
 		s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderStrong),
 	).Children(func() {
-		iconBtn(p, icBackChevron, 18, p.TextSecondary, "上一个文件", !ok || idx <= 0, func() {
+		iconBtn(p, icBackChevron, 18, p.TextSecondary, "Previous file", !ok || idx <= 0, func() {
 			if act.ShowFile != nil && idx > 0 {
 				prev := ordered[idx-1]
 				file := mobile.File{Path: prev.Path, Staged: prev.Unstaged == nil}
@@ -1057,13 +1057,13 @@ func renderDiffBottomDock(p theme.Palette, st *UIState, state mobile.State, act 
 		})
 		posText := "—"
 		if ok && total > 0 {
-			posText = fmt.Sprintf("%d / %d", idx+1, total)
+			posText = fmt.Sprintf("%d/%d", idx+1, total)
 		}
 		ui.Text(posText).Style(
 			s.Font(theme.FontMono), s.FontSize(12.5), s.FontFeatures("tnum"),
 			s.TextColor(p.TextSecondary), s.NoShrink(true),
 		)
-		iconBtn(p, icRightChevron, 18, p.TextSecondary, "下一个文件", !ok || idx >= total-1, func() {
+		iconBtn(p, icRightChevron, 18, p.TextSecondary, "Next file", !ok || idx >= total-1, func() {
 			if act.ShowFile != nil && idx >= 0 && idx < total-1 {
 				next := ordered[idx+1]
 				file := mobile.File{Path: next.Path, Staged: next.Unstaged == nil}
@@ -1077,21 +1077,21 @@ func renderDiffBottomDock(p theme.Palette, st *UIState, state mobile.State, act 
 					if act.Stage != nil {
 						act.Stage(state.Target, state.File.Path, true)
 					}
-				}).Style(s.Width(s.Fill))
+				}).Style(s.Width(s.Fill), s.Padding(0, 6))
 			} else {
 				primaryBtn(p, btnLabel, disabled, func() {
 					hooks.light()
 					if act.Stage != nil {
 						act.Stage(state.Target, state.File.Path, false)
 					}
-				}).Style(s.Width(s.Fill))
+				}).Style(s.Width(s.Fill), s.Padding(0, 6))
 			}
 		})
 		if totalStaged > 0 {
-			secondaryBtn(p, fmt.Sprintf("提交 (%d)", totalStaged), !state.CanWrite || state.Busy != "", func() {
+			secondaryBtn(p, fmt.Sprintf("Commit (%d)", totalStaged), !state.CanWrite || state.Busy != "", func() {
 				hooks.selection()
 				st.OpenSheet(SheetCommit, state.Target)
-			})
+			}).Style(s.Padding(0, 8))
 		}
 	})
 }

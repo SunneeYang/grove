@@ -89,7 +89,7 @@ func TestP2_7_HotLaunchDeepLinkBackgroundNetworkAndResumeCoalesce(t *testing.T) 
 	}
 
 	// 4. Deep link arriving while Busy != "" is queued in memory and flushed once idle.
-	sess.state.Busy = "正在提交…"
+	sess.state.Busy = "Committing…"
 	busyURI := "grove-pair://10.0.0.9:7443?fp=EE55FF66&s=busysecret"
 	life.HandleOpenURL(busyURI)
 	if len(sess.previewURLs) != 2 {

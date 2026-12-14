@@ -16,15 +16,15 @@ import (
 func renderImageDiffView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, diff *model.FileDiff) {
 	img := diff.Image
 	if img == nil {
-		emptyState(p, icFile, "无法加载图片差异", "")
+		emptyState(p, icFile, "Could not load image diff", "")
 		return
 	}
 	if img.TooLarge {
-		emptyState(p, icWarn, "图片体积超出预览限制", "")
+		emptyState(p, icWarn, "Image exceeds the preview limit", "")
 		return
 	}
 	if img.Error != "" {
-		emptyState(p, icWarn, "图片预览不可用", img.Error)
+		emptyState(p, icWarn, "Image preview unavailable", img.Error)
 		return
 	}
 
@@ -70,21 +70,21 @@ func renderImageDiffView(p theme.Palette, st *UIState, state mobile.State, act m
 		)
 	})
 
-	// Mode selector pills: 叠层 / 并排 / 像素
+	// Mode selector pills: Overlay / Split / Pixel Diff
 	ui.Row().Style(
 		s.Width(s.Fill), s.MinHeight(40), s.Padding(4, 12), s.Gap(6),
 		s.Align(s.Center), s.NoShrink(true), s.Background(p.BgPane),
 		s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 	).Children(func() {
-		controlChip(p, "叠层", mode == 0, func() {
+		controlChip(p, "Overlay", mode == 0, func() {
 			hooks.selection()
 			st.ImageMode.Set(0)
 		})
-		controlChip(p, "并排", mode == 1, func() {
+		controlChip(p, "Split", mode == 1, func() {
 			hooks.selection()
 			st.ImageMode.Set(1)
 		})
-		controlChip(p, "像素差异", mode == 2, func() {
+		controlChip(p, "Pixel Diff", mode == 2, func() {
 			hooks.selection()
 			st.ImageMode.Set(2)
 			if len(img.DiffPNG) == 0 && act.ShowFile != nil && !state.Options.PixelDiff {
@@ -95,7 +95,7 @@ func renderImageDiffView(p theme.Palette, st *UIState, state mobile.State, act m
 		})
 		if img.TotalPixels > 0 {
 			ui.Box().Style(s.Grow(1))
-			pillBadge(p, fmt.Sprintf("%.2f%% 变化", img.ChangedPercent), p.Accent, p.AccentSubtle)
+			pillBadge(p, fmt.Sprintf("%.2f%% changed", img.ChangedPercent), p.Accent, p.AccentSubtle)
 		}
 	})
 
@@ -112,38 +112,38 @@ func renderImageDiffView(p theme.Palette, st *UIState, state mobile.State, act m
 					s.Width(s.Fill), s.Height(s.Fill), s.Padding(12, 12), s.Gap(12),
 					s.Align(s.Center), s.Justify(s.Center),
 				).Children(func() {
-					renderImageCard(p, "修改前", img.Old, beforeSrc, p.Removed)
-					renderImageCard(p, "修改后", img.New, afterSrc, p.Added)
+					renderImageCard(p, "Before", img.Old, beforeSrc, p.Removed)
+					renderImageCard(p, "After", img.New, afterSrc, p.Added)
 				})
 			case 2:
 				// Pixel Diff
 				if len(img.DiffPNG) > 0 {
 					if diffSrc, err := ui.DecodeImage(img.DiffPNG); err == nil {
 						ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16, 16), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-							renderImgSource(diffSrc, "像素差异图").Style(s.Width(s.Fill), s.Height(s.Fill))
+							renderImgSource(diffSrc, "Pixel diff image").Style(s.Width(s.Fill), s.Height(s.Fill))
 						})
 					} else {
-						emptyState(p, icWarn, "像素差异图解码失败", err.Error())
+						emptyState(p, icWarn, "Could not decode pixel diff", err.Error())
 					}
 				} else if state.LoadingDiff {
-					emptyState(p, icRefresh, "正在计算像素差异…", "由远端主机生成像素级对比图。")
+					emptyState(p, icRefresh, "Computing pixel diff…", "The host is comparing the images pixel by pixel.")
 				} else {
-					emptyState(p, icFile, "暂未生成像素差异", "点击上方「像素差异」请求远端计算。")
+					emptyState(p, icFile, "No pixel diff yet", "Tap Pixel Diff to compare images on the host.")
 				}
 			default:
 				// Onion-Skin overlay (default)
 				ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16, 16), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 					overlay := s.Of(s.Position(s.Absolute), s.Top(16), s.Left(16), s.Right(16), s.Bottom(16))
 					if beforeSrc != nil {
-						renderImgSource(beforeSrc, "修改前图片").Style(overlay)
+						renderImgSource(beforeSrc, "Original image").Style(overlay)
 					}
 					if afterSrc != nil {
-						renderImgSource(afterSrc, "修改后图片").Style(overlay, ui.LiveOpacity(func() float32 {
+						renderImgSource(afterSrc, "New image").Style(overlay, ui.LiveOpacity(func() float32 {
 							return float32(st.ImageOpacity.Get())
 						}))
 					}
 					if beforeSrc == nil && afterSrc == nil {
-						emptyState(p, icFile, "无图片预览数据", "")
+						emptyState(p, icFile, "No image preview available", "")
 					}
 				})
 			}
@@ -159,22 +159,22 @@ func renderImageDiffView(p theme.Palette, st *UIState, state mobile.State, act m
 	).Children(func() {
 		switch mode {
 		case 1:
-			ui.Text("修改前").Style(s.FontSize(12), s.TextColor(p.TextSecondary))
-			ui.Text("双指缩放 · 双击放大").Style(s.FontSize(11), s.TextColor(p.TextMuted))
-			ui.Text("修改后").Style(s.FontSize(12), s.TextColor(p.TextSecondary))
+			ui.Text("Before").Style(s.FontSize(12), s.TextColor(p.TextSecondary))
+			ui.Text("Pinch or double-tap to zoom").Style(s.FontSize(11), s.TextColor(p.TextMuted))
+			ui.Text("After").Style(s.FontSize(12), s.TextColor(p.TextSecondary))
 		case 2:
-			msg := "像素级差异视图"
+			msg := "Pixel diff view"
 			if img.TotalPixels > 0 {
-				msg = fmt.Sprintf("变更 %d / %d 像素 (%.2f%%)", img.ChangedPixels, img.TotalPixels, img.ChangedPercent)
+				msg = fmt.Sprintf("Pixels changed: %d / %d (%.2f%%)", img.ChangedPixels, img.TotalPixels, img.ChangedPercent)
 			}
 			ui.Text(msg).Style(s.Font(theme.FontMono), s.FontSize(11.5), s.TextColor(p.TextSecondary))
 		default:
-			ui.Text("修改前").Style(s.FontSize(12), s.TextColor(p.TextSecondary), s.NoShrink(true))
-			ui.Slider(st.ImageOpacity, 0, 1).Label("新图不透明度").Style(s.Grow(1), s.MinWidth(60))
+			ui.Text("Before").Style(s.FontSize(12), s.TextColor(p.TextSecondary), s.NoShrink(true))
+			ui.Slider(st.ImageOpacity, 0, 1).Label("New image opacity").Style(s.Grow(1), s.MinWidth(60))
 			ui.Text(func() string {
 				return fmt.Sprintf("%.0f%%", st.ImageOpacity.Get()*100)
 			}).Style(s.Font(theme.FontMono), s.FontSize(12), s.FontFeatures("tnum"), s.TextColor(p.TextPrimary), s.Width(38), s.TextAlign(s.End), s.NoShrink(true))
-			ui.Text("修改后").Style(s.FontSize(12), s.TextColor(p.TextSecondary), s.NoShrink(true))
+			ui.Text("After").Style(s.FontSize(12), s.TextColor(p.TextSecondary), s.NoShrink(true))
 		}
 	})
 }
@@ -182,9 +182,9 @@ func renderImageDiffView(p theme.Palette, st *UIState, state mobile.State, act m
 func renderImageCard(p theme.Palette, title string, side *model.ImageSide, src ui.ImageSource, col s.Color) {
 	ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Height(s.Fill), s.Gap(6), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 		if src != nil {
-			renderImgSource(src, title+"图片").Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
+			renderImgSource(src, title+" image").Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
 		} else {
-			ui.Text("无图片").Style(s.FontSize(12), s.TextColor(p.TextMuted))
+			ui.Text("No image").Style(s.FontSize(12), s.TextColor(p.TextMuted))
 		}
 		caption := title
 		if side != nil && side.Width > 0 && side.Height > 0 {

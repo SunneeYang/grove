@@ -248,7 +248,7 @@ func TestPeerReviewPayloadAndBatch(t *testing.T) {
 	}
 	a.Stage(s.Target, "large", false)
 	s = idle(t, c, true)
-	if !strings.Contains(s.Error, "截断") || !strings.Contains(s.Error, "large") {
+	if !strings.Contains(s.Error, "truncated") || !strings.Contains(s.Error, "large") {
 		t.Fatalf("missing truncation reason %q", s.Error)
 	}
 	a.Stage(s.Target, "a", false)
@@ -285,7 +285,7 @@ func TestPeerKeyRecovery(t *testing.T) {
 		f.pair(t)
 		s := idle(t, c, true)
 		c.Close()
-		if !strings.Contains(s.Error, "密钥") || strings.Contains(s.Error, "SECRET") || strings.Contains(s.Error, "grove-pair://") {
+		if !strings.Contains(s.Error, "key storage") || strings.Contains(s.Error, "SECRET") || strings.Contains(s.Error, "grove-pair://") {
 			t.Fatalf("unsafe key error %q", s.Error)
 		}
 		if k.setErr == nil && k.writes != 0 {
@@ -302,7 +302,9 @@ func TestPeerKeyRecovery(t *testing.T) {
 	}
 	defer c.Close()
 	f.Controller = c
-	waitState(t, c, func(s State) bool { return len(s.Hosts) == 1 && strings.Contains(s.Hosts[0].LastError, "重新扫码") })
+	waitState(t, c, func(s State) bool {
+		return len(s.Hosts) == 1 && strings.Contains(s.Hosts[0].LastError, "scan the QR code again")
+	})
 	f.pair(t)
 	s := waitState(t, c, connected)
 	if s.Hosts[0].Meta.ID != f.key.HostID || !s.Pinned[f.key] {
@@ -324,7 +326,7 @@ func TestPeerPauseAndClose(t *testing.T) {
 	waitState(t, c, func(s State) bool { return s.Prompt != nil && s.Prompt.Action == "Push" })
 	c.Pause()
 	s = idle(t, c, true)
-	if s.Prompt != nil || s.CanWrite || s.Committed == nil || !strings.Contains(s.Error, "提交已成功") || f.git("rev-parse", "HEAD") == f.git("rev-parse", "origin/main") {
+	if s.Prompt != nil || s.CanWrite || s.Committed == nil || !strings.Contains(s.Error, "Commit succeeded") || f.git("rev-parse", "HEAD") == f.git("rev-parse", "origin/main") {
 		t.Fatalf("pause lost commit or pushed: %s", s.Error)
 	}
 	c.ResumeNow()
@@ -355,7 +357,7 @@ func TestNoUnverifiedFallback(t *testing.T) {
 		t.Fatal("legacy peer permitted unverified write")
 	}
 	r.repo.Worktrees = []model.WorktreeInfo{{Path: "wt", Branch: "other", HeadSHA: "123"}}
-	if err := (checkScope{metadataOnly: true, removePath: "wt"}).verify(r, r); err == nil || !strings.Contains(err.Error(), "升级") {
+	if err := (checkScope{metadataOnly: true, removePath: "wt"}).verify(r, r); err == nil || !strings.Contains(err.Error(), "Update") {
 		t.Fatalf("legacy peer permitted removal or omitted upgrade guidance: %v", err)
 	}
 }

@@ -38,17 +38,17 @@ func branchCheckoutLocalName(b model.BranchInfo) string {
 func worktreeRemoveDisabledReason(w model.WorktreeInfo, isCurrent bool) string {
 	switch {
 	case isCurrent:
-		return "当前工作树不可移除"
+		return "Can't remove the current worktree"
 	case w.IsMain:
-		return "主工作树不可移除"
+		return "The primary worktree cannot be removed."
 	case w.IsDirty:
-		return "有未提交改动，无法移除"
+		return "Uncommitted changes"
 	case w.Locked:
-		return "已锁定，无法移除"
+		return "Locked worktree"
 	case w.IsPrunable:
-		return "路径已失效"
+		return "Path unavailable"
 	case w.IsDetached || w.Branch == "":
-		return "分离头指针，不支持安全移除"
+		return "Can't remove a worktree with a detached HEAD"
 	default:
 		return ""
 	}
@@ -56,7 +56,7 @@ func worktreeRemoveDisabledReason(w model.WorktreeInfo, isCurrent bool) string {
 
 func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks, unfolded bool) {
 	if state.Target.Key.Path == "" {
-		renderNoRepoEmptyState(p, st, state, icBranch, "选择仓库管理分支与贮藏")
+		renderNoRepoEmptyState(p, st, state, icBranch, "Select a repository to manage branches and stashes")
 		return
 	}
 
@@ -78,15 +78,15 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 
 	ui.ScrollView().TrackScroll(st.RefsScroll).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 		// 1. Local Branches
-		sectionBar(p, "本地分支", len(localBranches), func() {
-			bulkActionBtn(p, "+ 新建分支", writeOff, func() {
+		sectionBar(p, "Local Branches", len(localBranches), func() {
+			bulkActionBtn(p, "+ New Branch", writeOff, func() {
 				hooks.selection()
 				st.BranchNameInput.Set("")
 				st.OpenSheet(SheetCreateBranch, state.Target)
 			})
 		})
 		if len(localBranches) == 0 {
-			ui.Text("暂无本地分支").Style(s.Padding(10, 14), s.FontSize(12.5), s.TextColor(p.TextMuted))
+			ui.Text("No local branches").Style(s.Padding(10, 14), s.FontSize(12.5), s.TextColor(p.TextMuted))
 		}
 		for _, br := range localBranches {
 			b := br
@@ -105,7 +105,7 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 				if b.IsCurrent || isSel {
 					ui.Box().Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Bottom(0), s.Width(2), s.Background(p.Accent))
 				}
-				ui.ButtonBase().Label("本地分支 "+b.Name).AccessSelected(b.IsCurrent).OnClick(func() {
+				ui.ButtonBase().Label("Local branch "+b.Name).AccessSelected(b.IsCurrent).OnClick(func() {
 					hooks.selection()
 					st.SelectedRefKind.Set("branch")
 					st.SelectedRefID.Set(b.Name)
@@ -146,7 +146,7 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 								}), s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0), s.Shrink(1),
 							)
 							if b.IsCurrent {
-								pillBadge(p, "当前", p.Accent, p.AccentSubtle)
+								pillBadge(p, "Current", p.Accent, p.AccentSubtle)
 							}
 						})
 						sub := ShortSHA(b.HeadSHA)
@@ -154,7 +154,7 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 							sub += " · " + b.Upstream
 						}
 						if otherWTPath != "" {
-							sub = "已在工作树检出 · " + otherWTPath
+							sub = "Checked out · " + otherWTPath
 						}
 						if sub != "" {
 							ui.Text(sub).Style(s.Font(theme.FontMono), s.FontSize(11), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
@@ -164,17 +164,17 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 
 				if otherWTPath != "" {
 					wtPath := otherWTPath
-					ui.ButtonBase().Label("切换到工作树 "+b.Name).OnClick(func() {
+					ui.ButtonBase().Label("Open worktree "+b.Name).OnClick(func() {
 						hooks.selection()
 						st.BeginSelect(app.RepoKey{HostID: state.Target.Key.HostID, Path: wtPath}, state, act)
 					}).Style(
 						s.MinHeight(36), s.Padding(0, 8), s.Radius(6), s.Background(p.WorktreeBadgeBg),
 						s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
 					).Children(func() {
-						ui.Text("切换到该工作树").Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(p.WorktreeBadge), s.SingleLine(true))
+						ui.Text("Open Worktree").Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(p.WorktreeBadge), s.SingleLine(true))
 					})
 				} else if !b.IsCurrent {
-					iconBtn(p, icTrash, 15, p.Danger, "删除分支 "+b.Name, writeOff, func() {
+					iconBtn(p, icTrash, 15, p.Danger, "Delete branch "+b.Name, writeOff, func() {
 						st.SheetBranchName = b.Name
 						st.SheetBranchRef = branchSwitchRef(b)
 						st.OpenSheet(SheetDeleteBranchConfirm, state.Target)
@@ -184,9 +184,9 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 		}
 
 		// 2. Remote Branches
-		sectionBar(p, "远程分支", len(remoteBranches), nil)
+		sectionBar(p, "Remote Branches", len(remoteBranches), nil)
 		if len(remoteBranches) == 0 {
-			ui.Text("暂无远程分支，可先执行 Fetch 获取远端引用。").Style(s.Padding(10, 14), s.FontSize(12.5), s.TextColor(p.TextMuted))
+			ui.Text("No remote branches. Fetch to check for updates.").Style(s.Padding(10, 14), s.FontSize(12.5), s.TextColor(p.TextMuted))
 		}
 		for _, br := range remoteBranches {
 			b := br
@@ -203,7 +203,7 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 				s.NoShrink(true), s.Background(bg),
 				s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 			).Children(func() {
-				ui.ButtonBase().Label("远程分支 "+b.Name).AccessSelected(isSel).OnClick(func() {
+				ui.ButtonBase().Label("Remote branch "+b.Name).AccessSelected(isSel).OnClick(func() {
 					hooks.selection()
 					st.SelectedRefKind.Set("remote")
 					st.SelectedRefID.Set(b.Name)
@@ -240,24 +240,24 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 				})
 				if otherWTPath != "" {
 					wtPath := otherWTPath
-					ui.ButtonBase().Label("切换到工作树 "+localName).OnClick(func() {
+					ui.ButtonBase().Label("Open worktree "+localName).OnClick(func() {
 						hooks.selection()
 						st.BeginSelect(app.RepoKey{HostID: state.Target.Key.HostID, Path: wtPath}, state, act)
 					}).Style(
 						s.MinHeight(36), s.Padding(0, 8), s.Radius(6), s.Background(p.WorktreeBadgeBg),
 						s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
 					).Children(func() {
-						ui.Text("切换到该工作树").Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(p.WorktreeBadge), s.SingleLine(true))
+						ui.Text("Open Worktree").Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(p.WorktreeBadge), s.SingleLine(true))
 					})
 				} else {
-					pillBadge(p, "检出", p.HostRemote, p.HostRemoteSubtle)
+					pillBadge(p, "Check Out", p.HostRemote, p.HostRemoteSubtle)
 				}
 			})
 		}
 
 		// 3. Stashes
-		sectionBar(p, "贮藏 (Stashes)", len(state.Stashes), func() {
-			bulkActionBtn(p, "+ 保存贮藏", writeOff || len(state.Changes) == 0, func() {
+		sectionBar(p, "Stashes", len(state.Stashes), func() {
+			bulkActionBtn(p, "+ Stash Changes", writeOff || len(state.Changes) == 0, func() {
 				hooks.selection()
 				st.StashMessageInput.Set("")
 				st.StashIncludeUntracked.Set(true)
@@ -270,10 +270,10 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 				s.Background(p.DangerBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 			).Children(func() {
 				icWarn.at(14, p.Danger)
-				ui.Text("贮藏列表加载失败："+state.StashError).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(p.Danger))
+				ui.Text("Could not load stashes: "+state.StashError).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(p.Danger))
 			})
 		} else if len(state.Stashes) == 0 {
-			ui.Text("暂无贮藏记录").Style(s.Padding(10, 14), s.FontSize(12.5), s.TextColor(p.TextMuted))
+			ui.Text("No stashes").Style(s.Padding(10, 14), s.FontSize(12.5), s.TextColor(p.TextMuted))
 		}
 		for _, item := range state.Stashes {
 			stItem := item
@@ -295,7 +295,7 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 				s.Width(s.Fill), s.Padding(8, 12), s.Gap(6), s.NoShrink(true),
 				s.Background(bg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
 			).Children(func() {
-				ui.ButtonBase().Label("贮藏 "+refLabel).OnClick(func() {
+				ui.ButtonBase().Label("Stash "+refLabel).OnClick(func() {
 					hooks.selection()
 					st.SelectedRefKind.Set("stash")
 					st.SelectedRefID.Set(refLabel)
@@ -314,19 +314,19 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 					})
 				})
 				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
-					smallActionBtn(p, "应用", fmt.Sprintf("应用贮藏 %d", stItem.Index), p.Accent, p.AccentSubtle, writeOff, func() {
+					smallActionBtn(p, "Apply", fmt.Sprintf("Apply stash %d", stItem.Index), p.Accent, p.AccentSubtle, writeOff, func() {
 						hooks.light()
 						if act.ApplyStash != nil {
 							act.ApplyStash(state.Target, stItem.Index)
 						}
 					})
-					smallActionBtn(p, "弹出", fmt.Sprintf("弹出贮藏 %d", stItem.Index), p.TextPrimary, p.BgControl, writeOff, func() {
+					smallActionBtn(p, "Pop", fmt.Sprintf("Pop stash %d", stItem.Index), p.TextPrimary, p.BgControl, writeOff, func() {
 						hooks.light()
 						if act.PopStash != nil {
 							act.PopStash(state.Target, stItem.Index)
 						}
 					})
-					smallActionBtn(p, "删除", fmt.Sprintf("删除贮藏 %d", stItem.Index), p.Danger, p.DangerBg, writeOff, func() {
+					smallActionBtn(p, "Drop", fmt.Sprintf("Drop stash %d", stItem.Index), p.Danger, p.DangerBg, writeOff, func() {
 						hooks.selection()
 						st.SheetStashIndex = stItem.Index
 						st.SheetStashLabel = msg
@@ -337,8 +337,8 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 		}
 
 		// 4. Worktrees
-		sectionBar(p, "工作树 (Worktrees)", len(state.Repo.Worktrees), func() {
-			bulkActionBtn(p, "+ 新建工作树", writeOff, func() {
+		sectionBar(p, "Worktrees", len(state.Repo.Worktrees), func() {
+			bulkActionBtn(p, "+ New Worktree", writeOff, func() {
 				hooks.selection()
 				st.WTBranchInput.Set("")
 				st.WTPathInput.Set("")
@@ -372,7 +372,7 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 				if isCurrent || isSel {
 					ui.Box().Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Bottom(0), s.Width(2), s.Background(p.Accent))
 				}
-				ui.ButtonBase().Label("工作树 "+bName).AccessSelected(isCurrent).Disabled(w.IsPrunable).OnClick(func() {
+				ui.ButtonBase().Label("Worktree "+bName).AccessSelected(isCurrent).Disabled(w.IsPrunable).OnClick(func() {
 					if w.IsPrunable {
 						return
 					}
@@ -404,11 +404,11 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 								}), s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0), s.Shrink(1),
 							)
 							if w.IsPrunable {
-								pillBadge(p, "可清理", p.BannerWarnText, p.BannerWarnBg)
+								pillBadge(p, "Prunable", p.BannerWarnText, p.BannerWarnBg)
 							} else if isCurrent {
-								pillBadge(p, "当前", p.Accent, p.AccentSubtle)
+								pillBadge(p, "Current", p.Accent, p.AccentSubtle)
 							} else if w.IsMain {
-								pillBadge(p, "主", p.TextSecondary, p.BgControl)
+								pillBadge(p, "Primary", p.TextSecondary, p.BgControl)
 							}
 						})
 						ui.Text(w.Path).Style(s.Font(theme.FontMono), s.FontSize(11), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
@@ -419,7 +419,7 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 				})
 
 				if !isCurrent {
-					iconBtn(p, icTrash, 15, p.Danger, "移除工作树 "+bName, !canRemove, func() {
+					iconBtn(p, icTrash, 15, p.Danger, "Remove worktree "+bName, !canRemove, func() {
 						st.SheetWorktreePath = w.Path
 						st.SheetBranchName = bName
 						st.OpenSheet(SheetRemoveWorktreeConfirm, state.Target)
@@ -441,7 +441,7 @@ func smallActionBtn(p theme.Palette, text, label string, fg, bg s.Color, disable
 
 func refsDetailPane(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks) {
 	if state.Target.Key.Path == "" {
-		renderNoRepoEmptyState(p, st, state, icBranch, "选择仓库管理分支与贮藏")
+		renderNoRepoEmptyState(p, st, state, icBranch, "Select a repository to manage branches and stashes")
 		return
 	}
 	writeOff := !state.CanWrite || state.Busy != ""
@@ -456,49 +456,49 @@ func refsDetailPane(p theme.Palette, st *UIState, state mobile.State, act mobile
 			}
 			ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 				icBranch.at(20, p.Accent)
-				ui.Text(repoName+" · 分支与贮藏概览").Style(s.FontSize(17), s.FontWeight(s.Bold), s.TextColor(p.TextPrimary))
+				ui.Text(repoName+" · Branches and Stashes").Style(s.FontSize(17), s.FontWeight(s.Bold), s.TextColor(p.TextPrimary))
 			})
-			infoRow(p, "当前分支", state.Target.Branch)
+			infoRow(p, "Current Branch", state.Target.Branch)
 			if state.Upstream != "" {
-				infoRow(p, "上游分支", fmt.Sprintf("%s (↑%d ↓%d)", state.Upstream, state.Repo.Ahead, state.Repo.Behind))
+				infoRow(p, "Upstream", fmt.Sprintf("%s (↑%d ↓%d)", state.Upstream, state.Repo.Ahead, state.Repo.Behind))
 			} else {
-				infoRow(p, "上游分支", "未关联上游")
+				infoRow(p, "Upstream", "No upstream")
 			}
-			stashSummary := fmt.Sprintf("%d 条", len(state.Stashes))
+			stashSummary := fmt.Sprintf("%d saved", len(state.Stashes))
 			if state.StashError != "" {
-				stashSummary = "无法读取"
+				stashSummary = "Unavailable"
 			}
-			infoRow(p, "贮藏数", stashSummary)
-			infoRow(p, "工作树数", fmt.Sprintf("%d 个", len(state.Repo.Worktrees)))
+			infoRow(p, "Stashes", stashSummary)
+			infoRow(p, "Worktrees", fmt.Sprintf("%d", len(state.Repo.Worktrees)))
 
 			if selKind != "" && selID != "" {
 				hairlineH(p)
-				ui.Text("当前选中").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
+				ui.Text("Selected").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
 				infoRow(p, selKind, selID)
 			}
 
 			hairlineH(p)
-			ui.Text("快捷操作").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
+			ui.Text("Quick Actions").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
 			ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
-				primaryBtn(p, "新建分支", writeOff, func() {
+				primaryBtn(p, "New Branch", writeOff, func() {
 					hooks.selection()
 					st.BranchNameInput.Set("")
 					st.OpenSheet(SheetCreateBranch, state.Target)
 				})
-				secondaryBtn(p, "保存贮藏", writeOff || len(state.Changes) == 0, func() {
+				secondaryBtn(p, "Stash Changes", writeOff || len(state.Changes) == 0, func() {
 					hooks.selection()
 					st.StashMessageInput.Set("")
 					st.StashIncludeUntracked.Set(true)
 					st.OpenSheet(SheetSaveStash, state.Target)
 				})
-				secondaryBtn(p, "新建工作树", writeOff, func() {
+				secondaryBtn(p, "New Worktree", writeOff, func() {
 					hooks.selection()
 					st.WTBranchInput.Set("")
 					st.WTPathInput.Set("")
 					st.WTNewBranch.Set(true)
 					st.OpenSheet(SheetCreateWorktree, state.Target)
 				})
-				secondaryBtn(p, "同步操作", false, func() {
+				secondaryBtn(p, "Sync", false, func() {
 					hooks.selection()
 					st.OpenSheet(SheetSync, state.Target)
 				})

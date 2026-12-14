@@ -98,13 +98,13 @@ func renderModalSheet(p theme.Palette, read func() mobile.State, act mobile.Acti
 						// Header
 						ui.Row().Style(s.Width(s.Fill), s.MinHeight(44), s.Gap(4), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 							if hasParent {
-								iconBtn(p, icBackChevron, 18, p.TextSecondary, "返回上一面板", false, st.PopSheet)
+								iconBtn(p, icBackChevron, 18, p.TextSecondary, "Back to previous panel", false, st.PopSheet)
 							}
 							ui.Text(title).Style(
 								s.Grow(1), s.MinWidth(0), s.FontSize(17), s.FontWeight(s.Bold),
 								s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"),
 							)
-							iconBtn(p, icClose, 18, p.TextSecondary, "关闭", false, st.CloseAllSheets)
+							iconBtn(p, icClose, 18, p.TextSecondary, "Close", false, st.CloseAllSheets)
 						})
 						// Local error banner in its own tiny reactive slot so errors never unmount inputs below
 						ui.Dynamic(func() {
@@ -128,72 +128,72 @@ func renderModalSheet(p theme.Palette, read func() mobile.State, act mobile.Acti
 func sheetTitle(kind SheetKind, state mobile.State, st *UIState) string {
 	switch kind {
 	case SheetHosts:
-		return "主机管理与配对"
+		return "Manage Hosts"
 	case SheetSettings:
-		return "设置"
+		return "Settings"
 	case SheetHostDetail:
 		if h := HostByID(state.Hosts, st.SheetHostID); h != nil {
 			return HostDisplayName(h)
 		}
-		return "主机详情"
+		return "Host Details"
 	case SheetCreateBranch:
-		return "新建分支"
+		return "New Branch"
 	case SheetCreateBranchAt:
-		return "在此提交建分支"
+		return "New Branch from Commit"
 	case SheetCreateWorktree:
-		return "新建工作树"
+		return "New Worktree"
 	case SheetCommit:
-		return "提交改动"
+		return "Commit Changes"
 	case SheetSync:
-		return "仓库同步操作"
+		return "Sync Repository"
 	case SheetFileMenu:
-		return "文件操作"
+		return "File actions"
 	case SheetDiscardConfirm:
-		return "丢弃改动？"
+		return "Discard changes?"
 	case SheetDiscardHunkConfirm:
-		return "丢弃此代码段？"
+		return "Discard this hunk?"
 	case SheetAbortConfirm:
-		return "中止当前 Git 操作？"
+		return "Abort Git operation?"
 	case SheetPushConfirm:
-		return "确认推送"
+		return "Confirm Push"
 	case SheetPullConfirm:
 		switch st.SheetPullStrategy {
 		case model.PullRebase:
-			return "确认变基拉取"
+			return "Confirm Pull with Rebase"
 		case model.PullMerge:
-			return "确认合并拉取"
+			return "Confirm Pull with Merge"
 		default:
-			return "确认快进拉取"
+			return "Confirm Fast-Forward Pull"
 		}
 	case SheetRemoveWorktreeConfirm:
-		return "移除工作树？"
+		return "Remove worktree?"
 	case SheetDeleteBranchConfirm:
-		return "删除分支？"
+		return "Delete branch?"
 	case SheetRemoveHostConfirm:
-		return "移除已配对主机？"
+		return "Remove paired host?"
 	case SheetStashAndSwitchConfirm:
-		return "贮藏并切换分支？"
+		return "Stash and switch branches?"
 	case SheetSaveStash:
-		return "保存贮藏"
+		return "Stash Changes"
 	case SheetDropStashConfirm:
-		return "删除贮藏？"
+		return "Drop stash?"
 	case SheetCommitOpConfirm:
 		switch st.SheetCommitOp {
 		case "checkout":
-			return "确认 Checkout 提交"
+			return "Check out commit?"
 		case "cherry-pick":
-			return "确认 Cherry-Pick"
+			return "Cherry-pick commit?"
 		case "revert":
-			return "确认 Revert 提交"
+			return "Revert commit?"
 		default:
-			return "确认提交操作"
+			return "Confirm Commit Action"
 		}
 	case SheetPair:
-		return "配对新电脑"
+		return "Pair a Computer"
 	case SheetTableOptions:
-		return "表格对比选项"
+		return "Table Diff Options"
 	case SheetRepoActions:
-		return "仓库快捷操作"
+		return "Repository Actions"
 	default:
 		return ""
 	}
@@ -232,7 +232,7 @@ func targetContextCard(p theme.Palette, state mobile.State, target mobile.Target
 		)
 	})
 	if state.Target.Version != target.Version || state.Target.Key != target.Key {
-		ui.Text("提示：远端工作树状态刚刚更新，确认操作将严格校验打开时的版本，避免误改。").Style(
+		ui.Text("The remote worktree changed. Grove will check the original state before applying this action.").Style(
 			s.Width(s.Fill), s.Padding(6, 10), s.Radius(6), s.Background(p.BannerWarnBg),
 			s.FontSize(11.5), s.TextColor(p.BannerWarnText),
 		)
@@ -338,7 +338,7 @@ func renderSheetContent(p theme.Palette, read func() mobile.State, act mobile.Ac
 func renderHostDetailSheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
 	h := HostByID(state.Hosts, st.SheetHostID)
 	if h == nil {
-		ui.Text("主机已不存在。").Style(s.FontSize(13), s.TextColor(p.TextMuted))
+		ui.Text("This host no longer exists.").Style(s.FontSize(13), s.TextColor(p.TextMuted))
 		return
 	}
 	addr := h.Meta.Address
@@ -355,32 +355,32 @@ func renderHostDetailSheet(p theme.Palette, st *UIState, state mobile.State, act
 		if parent == "" {
 			parent = h.Meta.RelayParentID
 		}
-		ui.Text(fmt.Sprintf("通过 %s 单跳中继（依赖该电脑保持在线并连接 SSH）", parent)).Style(s.FontSize(12), s.TextColor(p.TextMuted))
+		ui.Text(fmt.Sprintf("Relayed via %s. Keep that computer online and connected to SSH.", parent)).Style(s.FontSize(12), s.TextColor(p.TextMuted))
 	} else if addr != "" {
 		ui.Text(addr).Style(s.Font(theme.FontMono), s.FontSize(12), s.TextColor(p.TextMuted))
 	}
 	if h.LastError != "" {
-		ui.Text("错误："+h.LastError).Style(s.FontSize(12), s.TextColor(p.Removed))
+		ui.Text("Error: "+h.LastError).Style(s.FontSize(12), s.TextColor(p.Removed))
 	}
-	sheetItemRow(p, icTabRepos, "在工作区查看这台电脑的仓库", fmt.Sprintf("%d 个仓库", len(h.Repos)), false, false, false, nil, func() {
+	sheetItemRow(p, icTabRepos, "View in Workspace", fmt.Sprintf("Repositories: %d", len(h.Repos)), false, false, false, nil, func() {
 		st.HostScope.Set(h.Meta.ID)
 		st.CloseAllSheets()
 		st.DrawerOpen.Set(true)
 	})
-	sheetItemRow(p, icRefresh, "重新连接", "", false, false, false, nil, func() {
+	sheetItemRow(p, icRefresh, "Reconnect", "", false, false, false, nil, func() {
 		if act.Reconnect != nil {
 			act.Reconnect(h.Meta.ID)
 		}
 		st.CloseAllSheets()
 	})
-	sheetItemRow(p, icSync, "立即扫描仓库", "", false, false, false, nil, func() {
+	sheetItemRow(p, icSync, "Scan Repositories", "", false, false, false, nil, func() {
 		if act.Refresh != nil {
 			act.Refresh(h.Meta.ID)
 		}
 		st.CloseAllSheets()
 	})
 	if h.Meta.RelayParentID == "" {
-		sheetItemRow(p, icTrash, "移除这台电脑…", "删除本机保存的配对凭证", false, true, false, nil, func() {
+		sheetItemRow(p, icTrash, "Remove Computer…", "Delete the pairing credentials on this device", false, true, false, nil, func() {
 			st.PushSheet(SheetRemoveHostConfirm, st.CapturedTarget)
 		})
 	}
@@ -391,19 +391,19 @@ func renderCreateBranchSheet(p theme.Palette, read func() mobile.State, act mobi
 	ui.Dynamic(func() {
 		targetContextCard(p, read(), target)
 	})
-	ui.TextInput(st.BranchNameInput).Placeholder("输入新分支名，例如 feat/mobile-fix").Label("新分支名称").
+	ui.TextInput(st.BranchNameInput).Placeholder("Branch name, e.g. feat/mobile-fix").Label("New branch name").
 		Style(s.Width(s.Fill), s.MinHeight(44), s.Padding(8, 12), s.Radius(8), s.Background(p.BgInput), s.FontSize(14), s.TextColor(p.TextPrimary))
 	ui.Dynamic(func() {
 		state := read()
 		name := strings.TrimSpace(st.BranchNameInput.Get())
 		disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != target.Key || name == ""
-		primaryBtn(p, "创建分支", disabled, func() {
+		primaryBtn(p, "Create Branch", disabled, func() {
 			if act.CreateBranch != nil {
 				act.CreateBranch(target, name)
 			}
 			st.CloseAllSheets()
 		}).Style(s.Width(s.Fill))
-		secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+		secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 	})
 }
 
@@ -413,20 +413,20 @@ func renderCreateBranchAtSheet(p theme.Palette, read func() mobile.State, act mo
 	ui.Dynamic(func() {
 		targetContextCard(p, read(), target)
 	})
-	ui.Text("起始提交："+ShortSHA(commitSHA)).Style(s.Font(theme.FontMono), s.FontSize(12), s.TextColor(p.TextSecondary))
-	ui.TextInput(st.BranchNameInput).Placeholder("输入新分支名，例如 hotfix/from-commit").Label("新分支名称").
+	ui.Text("Start from commit: "+ShortSHA(commitSHA)).Style(s.Font(theme.FontMono), s.FontSize(12), s.TextColor(p.TextSecondary))
+	ui.TextInput(st.BranchNameInput).Placeholder("Branch name, e.g. hotfix/from-commit").Label("New branch name").
 		Style(s.Width(s.Fill), s.MinHeight(44), s.Padding(8, 12), s.Radius(8), s.Background(p.BgInput), s.FontSize(14), s.TextColor(p.TextPrimary))
 	ui.Dynamic(func() {
 		state := read()
 		name := strings.TrimSpace(st.BranchNameInput.Get())
 		disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != target.Key || name == "" || commitSHA == ""
-		primaryBtn(p, "在此提交创建分支", disabled, func() {
+		primaryBtn(p, "Create Branch Here", disabled, func() {
 			if act.CreateBranchAt != nil {
 				act.CreateBranchAt(target, name, commitSHA)
 			}
 			st.CloseAllSheets()
 		}).Style(s.Width(s.Fill))
-		secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+		secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 	})
 }
 
@@ -463,7 +463,7 @@ func renderCreateWorktreeSheet(p theme.Palette, read func() mobile.State, act mo
 			})
 		}
 		if len(pickable) > 0 {
-			ui.Text("选择已有分支（点击填入）").Style(s.FontSize(12), s.TextColor(p.TextMuted))
+			ui.Text("Choose an existing branch").Style(s.FontSize(12), s.TextColor(p.TextMuted))
 			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
 				for _, item := range pickable {
 					b := item
@@ -479,22 +479,22 @@ func renderCreateWorktreeSheet(p theme.Palette, read func() mobile.State, act mo
 			})
 		}
 	})
-	ui.TextInput(st.WTBranchInput).Placeholder("分支名，例如 feat/wt-test").OnChange(func() {
+	ui.TextInput(st.WTBranchInput).Placeholder("Branch name, e.g. feat/sidebar").OnChange(func() {
 		st.ClearWTBranchRef()
-	}).Label("工作树分支名").
+	}).Label("Worktree branch name").
 		Style(s.Width(s.Fill), s.MinHeight(44), s.Padding(8, 12), s.Radius(8), s.Background(p.BgInput), s.FontSize(14), s.TextColor(p.TextPrimary))
-	ui.TextInput(st.WTPathInput).Placeholder("远端工作树路径（留空则按默认命名）").Label("远端工作树路径").
+	ui.TextInput(st.WTPathInput).Placeholder("Remote path (leave blank for default)").Label("Remote worktree path").
 		Style(s.Width(s.Fill), s.MinHeight(44), s.Padding(8, 12), s.Radius(8), s.Background(p.BgInput), s.FontSize(14), s.TextColor(p.TextPrimary))
 	ui.Row().Style(s.Width(s.Fill), s.MinHeight(44), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-		ui.Text("同时新建分支 (-b)").Style(s.FontSize(14), s.TextColor(p.TextPrimary))
-		mobileui.Switch(st.WTNewBranch, "同时新建分支")
+		ui.Text("Create a new branch (-b)").Style(s.FontSize(14), s.TextColor(p.TextPrimary))
+		mobileui.Switch(st.WTNewBranch, "Create a new branch")
 	})
 	ui.Dynamic(func() {
 		state := read()
 		br := strings.TrimSpace(st.WTBranchInput.Get())
 		wtPath := strings.TrimSpace(st.WTPathInput.Get())
 		disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != target.Key || br == ""
-		primaryBtn(p, "创建工作树", disabled, func() {
+		primaryBtn(p, "Create Worktree", disabled, func() {
 			if act.CreateWorktree != nil {
 				newBranch := st.WTNewBranch.Peek()
 				branchArg := br
@@ -507,7 +507,7 @@ func renderCreateWorktreeSheet(p theme.Palette, read func() mobile.State, act mo
 			}
 			st.CloseAllSheets()
 		}).Style(s.Width(s.Fill))
-		secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+		secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 	})
 }
 
@@ -516,23 +516,23 @@ func renderSaveStashSheet(p theme.Palette, read func() mobile.State, act mobile.
 	ui.Dynamic(func() {
 		targetContextCard(p, read(), target)
 	})
-	ui.TextInput(st.StashMessageInput).Placeholder("贮藏备注（选填）").Label("贮藏备注").
+	ui.TextInput(st.StashMessageInput).Placeholder("Stash message (optional)").Label("Stash message").
 		Style(s.Width(s.Fill), s.MinHeight(44), s.Padding(8, 12), s.Radius(8), s.Background(p.BgInput), s.FontSize(14), s.TextColor(p.TextPrimary))
 	ui.Row().Style(s.Width(s.Fill), s.MinHeight(44), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-		ui.Text("包含未跟踪文件 (-u)").Style(s.FontSize(14), s.TextColor(p.TextPrimary))
-		mobileui.Switch(st.StashIncludeUntracked, "包含未跟踪文件")
+		ui.Text("Include untracked files (-u)").Style(s.FontSize(14), s.TextColor(p.TextPrimary))
+		mobileui.Switch(st.StashIncludeUntracked, "Include untracked files")
 	})
 	ui.Dynamic(func() {
 		state := read()
 		disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != target.Key || len(state.Changes) == 0
-		primaryBtn(p, "确认保存贮藏", disabled, func() {
+		primaryBtn(p, "Save Stash", disabled, func() {
 			if act.SaveStash != nil {
 				act.SaveStash(target, strings.TrimSpace(st.StashMessageInput.Peek()), st.StashIncludeUntracked.Peek())
 			}
 			st.StashMessageInput.Set("")
 			st.CloseAllSheets()
 		}).Style(s.Width(s.Fill))
-		secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+		secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 	})
 }
 
@@ -573,8 +573,8 @@ func renderCommitSheet(p theme.Palette, read func() mobile.State, act mobile.Act
 			ui.Column().Style(
 				s.Width(s.Fill), s.Padding(8, 10), s.Gap(8), s.Radius(8), s.Background(p.BannerWarnBg),
 			).Children(func() {
-				ui.Text("仓库状态已变更，请重新核对后再提交").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(p.BannerWarnText))
-				secondaryBtn(p, "重新核对并刷新目标", state.Loading || state.Busy != "" || state.Target.Key.Path == "", func() {
+				ui.Text("The repository changed. Review it again before committing.").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(p.BannerWarnText))
+				secondaryBtn(p, "Refresh and Review", state.Loading || state.Busy != "" || state.Target.Key.Path == "", func() {
 					hooks.selection()
 					st.CapturedTarget = state.Target
 					captured.Set(state.Target)
@@ -589,7 +589,7 @@ func renderCommitSheet(p theme.Palette, read func() mobile.State, act mobile.Act
 			}
 			base, _ := FileBaseAndDir(c.Path)
 			if c.Unstaged != nil {
-				base += "（部分）"
+				base += " (partial)"
 			}
 			stagedNames = append(stagedNames, base)
 		}
@@ -597,22 +597,22 @@ func renderCommitSheet(p theme.Palette, read func() mobile.State, act mobile.Act
 		unstagedFiles := CountUnstagedFiles(state.Changes)
 
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text(fmt.Sprintf("已暂存 %d 个文件", len(stagedNames))).Style(s.FontSize(14), s.FontWeight(s.Bold), s.TextColor(p.TextPrimary))
+			ui.Text(fmt.Sprintf("Staged files · %d", len(stagedNames))).Style(s.FontSize(14), s.FontWeight(s.Bold), s.TextColor(p.TextPrimary))
 			if hunksKnown && unstagedHunks > 0 {
-				ui.Text(fmt.Sprintf("另有 %d 段不会提交", unstagedHunks)).Style(s.FontSize(12), s.TextColor(p.TextMuted))
+				ui.Text(fmt.Sprintf("Hunks excluded: %d", unstagedHunks)).Style(s.FontSize(12), s.TextColor(p.TextMuted))
 			} else if unstagedFiles > 0 {
-				ui.Text(fmt.Sprintf("另有 %d 个文件未暂存", unstagedFiles)).Style(s.FontSize(12), s.TextColor(p.TextMuted))
+				ui.Text(fmt.Sprintf("Unstaged files: %d", unstagedFiles)).Style(s.FontSize(12), s.TextColor(p.TextMuted))
 			}
 		})
 		if len(stagedNames) > 0 {
-			ui.Text(strings.Join(stagedNames, "、")).Style(s.FontSize(12), s.TextColor(p.TextSecondary))
+			ui.Text(strings.Join(stagedNames, ", ")).Style(s.FontSize(12), s.TextColor(p.TextSecondary))
 		}
 	})
 
 	// 2. Stable per-worktree commit message TextArea: mounted ONCE and NEVER rebuilt on keystroke or snapshot!
-	ui.TextArea(st.DraftText).Placeholder("填写提交说明…").OnChange(func() {
+	ui.TextArea(st.DraftText).Placeholder("Enter a commit message…").OnChange(func() {
 		st.SaveDraft(captured.Peek().Key, st.DraftText.Peek())
-	}).Label("提交说明").Style(
+	}).Label("Commit message").Style(
 		s.Width(s.Fill), s.MinHeight(86), s.Padding(10, 12), s.Radius(8),
 		s.Background(p.BgInput), s.FontSize(14), s.TextColor(p.TextPrimary),
 	)
@@ -634,9 +634,9 @@ func renderCommitSheet(p theme.Palette, read func() mobile.State, act mobile.Act
 		firstLen := utf8.RuneCountInString(firstLine)
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 			if firstLen > 50 {
-				ui.Text("建议缩短首行（超过 50 字）").Style(s.FontSize(12), s.TextColor(p.Modified))
+				ui.Text("Use 50 characters or fewer for the subject").Style(s.FontSize(12), s.TextColor(p.Modified))
 			} else {
-				ui.Text("首行字数").Style(s.FontSize(12), s.TextColor(p.TextMuted))
+				ui.Text("Subject length").Style(s.FontSize(12), s.TextColor(p.TextMuted))
 			}
 			ui.Text(fmt.Sprintf("%d / 50", firstLen)).Style(s.Font(theme.FontMono), s.FontSize(11.5), s.FontFeatures("tnum"), s.TextColor(p.TextMuted))
 		})
@@ -648,14 +648,14 @@ func renderCommitSheet(p theme.Palette, read func() mobile.State, act mobile.Act
 			s.Width(s.Fill), s.MinHeight(46), s.Align(s.Center), s.Justify(s.SpaceBetween),
 			s.BorderWidth(1, 0, 1, 0), s.BorderColor(p.BorderHairline),
 		).Children(func() {
-			ui.Text("修改上次提交 (Amend)").Style(s.FontSize(14), s.TextColor(func() s.Color {
+			ui.Text("Amend Last Commit").Style(s.FontSize(14), s.TextColor(func() s.Color {
 				if amendDisabled {
 					return p.TextMuted
 				}
 				return p.TextPrimary
 			}))
 			ui.Box().Disabled(amendDisabled).Style(s.Disabled(s.Opacity(0.4))).Children(func() {
-				mobileui.Switch(st.CommitAmend, "修改上次提交")
+				mobileui.Switch(st.CommitAmend, "Amend Last Commit")
 			})
 		})
 		if !transientBusy && !state.CanAmend {
@@ -670,7 +670,7 @@ func renderCommitSheet(p theme.Palette, read func() mobile.State, act mobile.Act
 			).Children(func() {
 				icWarn.at(14, p.Modified)
 				ui.Text(state.HeadMessageError).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(p.BannerWarnText))
-				smallActionBtn(p, "重试", "重试读取上次提交说明", p.Accent, p.AccentSubtle, transientBusy || act.RefreshHeadMessage == nil, func() {
+				smallActionBtn(p, "Retry", "Retry loading the last commit message", p.Accent, p.AccentSubtle, transientBusy || act.RefreshHeadMessage == nil, func() {
 					act.RefreshHeadMessage(state.Target)
 				})
 			})
@@ -684,9 +684,9 @@ func renderCommitSheet(p theme.Palette, read func() mobile.State, act mobile.Act
 		if upstream == "" {
 			upstream = "origin/" + capTarget.Branch
 		}
-		pushLabel := "同时推送到远端"
+		pushLabel := "Push after committing"
 		if isNewBranch && state.CanPush {
-			pushLabel = "同时发布分支并推送 (Push -u)"
+			pushLabel = "Publish branch and push (-u)"
 		}
 
 		ui.Row().Style(
@@ -700,31 +700,31 @@ func renderCommitSheet(p theme.Palette, read func() mobile.State, act mobile.Act
 				return p.TextPrimary
 			}))
 			ui.Box().Disabled(pushDisabled).Style(s.Disabled(s.Opacity(0.4))).Children(func() {
-				mobileui.Switch(st.CommitPush, "同时推送到远端")
+				mobileui.Switch(st.CommitPush, "Push after committing")
 			})
 		})
 
 		var summary string
 		switch {
 		case pushOn && isNewBranch:
-			summary = fmt.Sprintf("发布新分支至 %s（git push -u，将推送整条分支历史）。", upstream)
+			summary = fmt.Sprintf("Publish the full branch history to %s and set the upstream (git push -u).", upstream)
 		case pushOn:
 			totalPush := state.Repo.Ahead + 1
 			if state.Repo.Ahead > 0 {
-				summary = fmt.Sprintf("推送至 %s · 共 %d 个提交（含此前未推送的 %d 个）。", upstream, totalPush, state.Repo.Ahead)
+				summary = fmt.Sprintf("Push to %s · %d commits in total, including %d already waiting to be pushed.", upstream, totalPush, state.Repo.Ahead)
 			} else {
-				summary = fmt.Sprintf("推送至 %s · 共 1 个提交。", upstream)
+				summary = fmt.Sprintf("Push one commit to %s.", upstream)
 			}
 		case state.Repo.Behind > 0:
-			summary = fmt.Sprintf("当前分支落后 %d 个提交，拉取前仅可本地提交，已禁止推送。", state.Repo.Behind)
+			summary = fmt.Sprintf("Behind by %d. Commit locally and pull before pushing.", state.Repo.Behind)
 		case amend:
-			summary = fmt.Sprintf("Amend 修改 %s 上的最近一次提交（支持仅改说明），默认不推送。", hostName)
+			summary = fmt.Sprintf("Amend the last commit on %s. You can change just the message. Push separately.", hostName)
 		case !state.CanPush && state.PushDisabledReason != "":
-			summary = fmt.Sprintf("保存在 %s 的仓库中（%s）。", hostName, state.PushDisabledReason)
+			summary = fmt.Sprintf("Commit to %s only. %s", hostName, state.PushDisabledReason)
 		case !state.CanPush:
-			summary = fmt.Sprintf("保存在 %s 的仓库中（当前无可用推送上游或受限）。", hostName)
+			summary = fmt.Sprintf("Commit to %s only. Push is unavailable.", hostName)
 		default:
-			summary = fmt.Sprintf("仅保存在 %s 的仓库中，不推送到 %s。", hostName, upstream)
+			summary = fmt.Sprintf("Commit to %s without pushing to %s.", hostName, upstream)
 		}
 		ui.Text(summary).Style(s.FontSize(12.5), s.TextColor(p.TextSecondary))
 
@@ -756,9 +756,9 @@ func renderSyncSheet(p theme.Palette, st *UIState, state mobile.State, act mobil
 		upstream = "origin/" + target.Branch
 	}
 	if isNewBranch {
-		ui.Text(fmt.Sprintf("新分支（尚未关联 %s）", upstream)).Style(s.FontSize(13), s.TextColor(p.TextSecondary))
+		ui.Text(fmt.Sprintf("New branch (not tracking %s)", upstream)).Style(s.FontSize(13), s.TextColor(p.TextSecondary))
 	} else {
-		ui.Text(fmt.Sprintf("相对 %s：领先 %d 个提交，落后 %d 个提交", upstream, state.Repo.Ahead, state.Repo.Behind)).Style(
+		ui.Text(fmt.Sprintf("%s · %d ahead, %d behind", upstream, state.Repo.Ahead, state.Repo.Behind)).Style(
 			s.FontSize(13), s.TextColor(p.TextSecondary),
 		)
 	}
@@ -770,67 +770,67 @@ func renderSyncSheet(p theme.Palette, st *UIState, state mobile.State, act mobil
 	canPublish := isNewBranch && state.CanPush && !writeOff
 	pushDisabled := writeOff || !state.CanPush || state.Repo.Behind > 0 || (!isNewBranch && state.Repo.Ahead == 0)
 
-	sheetItemRow(p, icFetch, "拉取远端状态 · Fetch", "更新远端分支引用，不改工作区", false, false, writeOff, nil, func() {
+	sheetItemRow(p, icFetch, "Fetch", "Update remote refs without changing files", false, false, writeOff, nil, func() {
 		if act.Fetch != nil {
 			act.Fetch(target)
 		}
 		st.CloseAllSheets()
 	})
 
-	pullFFSub := "仅快进拉取，避免产生合并冲突"
+	pullFFSub := "Fast-forward without creating a merge"
 	if isNewBranch {
-		pullFFSub = "当前分支尚未关联上游"
+		pullFFSub = "No upstream set"
 	} else if !cleanTree {
-		pullFFSub = "工作区有未提交改动，请先提交或贮藏"
+		pullFFSub = "Commit or stash your changes first"
 	} else if state.Repo.Ahead > 0 && state.Repo.Behind > 0 {
-		pullFFSub = "分支已分叉，请使用 Pull Rebase 或 Pull Merge"
+		pullFFSub = "Branches diverged. Pull with rebase or merge."
 	} else if state.Repo.Behind == 0 {
-		pullFFSub = "已是最新，无需拉取"
+		pullFFSub = "Already up to date"
 	}
-	sheetItemRow(p, icPull, fmt.Sprintf("仅快进拉取 %d 个提交 · Pull FF", state.Repo.Behind), pullFFSub, false, false, pullFFDisabled, nil, func() {
+	sheetItemRow(p, icPull, fmt.Sprintf("Pull Fast-Forward Only (↓%d)", state.Repo.Behind), pullFFSub, false, false, pullFFDisabled, nil, func() {
 		st.SheetPullStrategy = model.PullFFOnly
 		st.PushSheet(SheetPullConfirm, target)
 	})
 
-	pullStratSub := "在干净工作区上拉取上游更新"
+	pullStratSub := "Pull upstream changes into a clean worktree"
 	if isNewBranch {
-		pullStratSub = "当前分支尚未关联上游"
+		pullStratSub = "No upstream set"
 	} else if !cleanTree {
-		pullStratSub = "工作区有未提交改动，请先提交或贮藏"
+		pullStratSub = "Commit or stash your changes first"
 	}
-	sheetItemRow(p, icPull, "变基拉取 · Pull Rebase", pullStratSub, false, false, pullStrategyDisabled, nil, func() {
+	sheetItemRow(p, icPull, "Pull with Rebase", pullStratSub, false, false, pullStrategyDisabled, nil, func() {
 		st.SheetPullStrategy = model.PullRebase
 		st.PushSheet(SheetPullConfirm, target)
 	})
-	sheetItemRow(p, icPull, "合并拉取 · Pull Merge", pullStratSub, false, false, pullStrategyDisabled, nil, func() {
+	sheetItemRow(p, icPull, "Pull with Merge", pullStratSub, false, false, pullStrategyDisabled, nil, func() {
 		st.SheetPullStrategy = model.PullMerge
 		st.PushSheet(SheetPullConfirm, target)
 	})
 
-	pushTitle := fmt.Sprintf("推送 %d 个提交 · Push", state.Repo.Ahead)
-	pushSub := fmt.Sprintf("推送至 %s", upstream)
+	pushTitle := fmt.Sprintf("Push (↑%d)", state.Repo.Ahead)
+	pushSub := fmt.Sprintf("Push to %s", upstream)
 	if canPublish {
-		pushTitle = "发布分支 · Push -u"
-		pushSub = fmt.Sprintf("首次推送并建立上游 %s", upstream)
+		pushTitle = "Publish Branch (-u)"
+		pushSub = fmt.Sprintf("Push and set %s as the upstream", upstream)
 	} else if !state.CanPush && state.PushDisabledReason != "" {
 		pushSub = state.PushDisabledReason
 	} else if state.Repo.Behind > 0 {
-		pushSub = "分支落后远端，拉取前禁止推送"
+		pushSub = "Pull before pushing. This branch is behind."
 	} else if !state.CanPush {
-		pushSub = "当前离线或无推送上游"
+		pushSub = "Offline or no upstream"
 	} else if state.Repo.Ahead == 0 {
-		pushSub = "没有待推送的提交"
+		pushSub = "No commits to push"
 	}
 	sheetItemRow(p, icPush, pushTitle, pushSub, canPublish, false, pushDisabled, nil, func() {
 		st.PushSheet(SheetPushConfirm, target)
 	})
-	sheetItemRow(p, icBranch, "分支、贮藏与工作树", "前往「分支」标签页管理", false, false, false, nil, func() {
+	sheetItemRow(p, icBranch, "Branches, Stashes and Worktrees", "Manage in the Branches tab", false, false, false, nil, func() {
 		st.Tab.Set(TabRefs)
 		st.FocusDiff.Set(false)
 		st.CloseAllSheets()
 	})
 	if h := HostByID(state.Hosts, target.Key.HostID); h != nil {
-		sheetItemRow(p, icTabHosts, "主机连接详情", HostDisplayName(h)+" · "+HostStatusLabel(h), false, false, false, nil, func() {
+		sheetItemRow(p, icTabHosts, "Host Connection", HostDisplayName(h)+" · "+HostStatusLabel(h), false, false, false, nil, func() {
 			st.SheetHostID = h.Meta.ID
 			st.PushSheet(SheetHostDetail, target)
 		})
@@ -846,11 +846,11 @@ func renderPushConfirmSheet(p theme.Palette, st *UIState, state mobile.State, ac
 	if upstream == "" {
 		upstream = "origin/" + target.Branch
 	}
-	msg := fmt.Sprintf("确认将 %s 上全部 %d 个未推送提交推送至 %s？", hostName, state.Repo.Ahead, upstream)
-	btnLabel := fmt.Sprintf("确认推送 %s · %s (↑%d)", hostName, upstream, state.Repo.Ahead)
+	msg := fmt.Sprintf("Push all pending commits on %s (%d) to %s?", hostName, state.Repo.Ahead, upstream)
+	btnLabel := fmt.Sprintf("Push from %s · %s (↑%d)", hostName, upstream, state.Repo.Ahead)
 	if isNewBranch {
-		msg = fmt.Sprintf("确认发布 %s 上的分支「%s」至 %s（git push -u，将推送整条分支历史）？", hostName, target.Branch, upstream)
-		btnLabel = fmt.Sprintf("推送 %s · %s（发布整条分支历史）", hostName, upstream)
+		msg = fmt.Sprintf("On %s, publish the full history of %s to %s and set the upstream (git push -u)?", hostName, target.Branch, upstream)
+		btnLabel = fmt.Sprintf("Publish from %s · %s (full history)", hostName, upstream)
 	}
 	ui.Text(msg).Style(s.FontSize(13.5), s.TextColor(p.TextPrimary))
 	disabled := !state.CanWrite || !state.CanPush || state.Busy != "" || state.Target.Key != target.Key || state.Repo.Behind > 0 || (!isNewBranch && state.Repo.Ahead == 0)
@@ -860,7 +860,7 @@ func renderPushConfirmSheet(p theme.Palette, st *UIState, state mobile.State, ac
 		}
 		st.CloseAllSheets()
 	}).Style(s.Width(s.Fill))
-	secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 
 func renderPullConfirmSheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
@@ -875,19 +875,19 @@ func renderPullConfirmSheet(p theme.Palette, st *UIState, state mobile.State, ac
 	if upstream == "" {
 		upstream = "origin/" + target.Branch
 	}
-	desc := fmt.Sprintf("从 %s 仅快进拉取 %d 个提交，更新 %s 上的工作区？", upstream, state.Repo.Behind, hostName)
+	desc := fmt.Sprintf("Pull from %s (↓%d) and fast-forward the worktree on %s?", upstream, state.Repo.Behind, hostName)
 	switch strategy {
 	case model.PullRebase:
-		desc = fmt.Sprintf("从 %s 执行变基拉取 (Pull Rebase)，重放本地提交到最新上游？", upstream)
+		desc = fmt.Sprintf("Pull from %s and replay your local commits on top of the upstream changes?", upstream)
 	case model.PullMerge:
-		desc = fmt.Sprintf("从 %s 执行合并拉取 (Pull Merge)，将远端更新合并到当前分支？", upstream)
+		desc = fmt.Sprintf("Pull from %s and merge the changes into the current branch?", upstream)
 	}
 	ui.Text(desc).Style(s.FontSize(13.5), s.TextColor(p.TextPrimary))
 	disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != target.Key || len(state.Changes) > 0 || state.Upstream == ""
 	if strategy == model.PullFFOnly {
 		disabled = disabled || state.Repo.Behind == 0 || state.Repo.Ahead > 0
 	}
-	primaryBtn(p, "确认拉取 · "+hostName, disabled, func() {
+	primaryBtn(p, "Pull · "+hostName, disabled, func() {
 		if act.Pull != nil {
 			act.Pull(target, strategy)
 		} else if strategy == model.PullFFOnly && act.PullFF != nil {
@@ -895,7 +895,7 @@ func renderPullConfirmSheet(p theme.Palette, st *UIState, state mobile.State, ac
 		}
 		st.CloseAllSheets()
 	}).Style(s.Width(s.Fill))
-	secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 
 func renderFileMenuSheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
@@ -909,9 +909,9 @@ func renderFileMenuSheet(p theme.Palette, st *UIState, state mobile.State, act m
 
 	// Expose BOTH Stage remaining AND Unstage for partially staged files!
 	if ok && c.Unstaged != nil {
-		stageLabel := "暂存整个文件"
+		stageLabel := "Stage File"
 		if c.Staged != nil {
-			stageLabel = "暂存其余未暂存改动"
+			stageLabel = "Stage Remaining Changes"
 		}
 		sheetItemRow(p, icCheck, stageLabel, "", false, false, writeOff, nil, func() {
 			if act.Stage != nil {
@@ -921,7 +921,7 @@ func renderFileMenuSheet(p theme.Palette, st *UIState, state mobile.State, act m
 		})
 	}
 	if ok && c.Staged != nil {
-		sheetItemRow(p, icMinus, "取消暂存文件", "", false, false, writeOff, nil, func() {
+		sheetItemRow(p, icMinus, "Unstage File", "", false, false, writeOff, nil, func() {
 			if act.Stage != nil {
 				act.Stage(target, filePath, true)
 			}
@@ -932,14 +932,14 @@ func renderFileMenuSheet(p theme.Palette, st *UIState, state mobile.State, act m
 	canDiscard, discardReason := CanDiscardChange(state, c)
 	if state.Target.Key != target.Key {
 		canDiscard = false
-		discardReason = "当前已切换到其他仓库。"
+		discardReason = "You switched to another repository."
 	} else if !ok {
 		canDiscard = false
-		discardReason = "文件已不在当前改动列表中。"
+		discardReason = "This file is no longer in Changes."
 	}
-	discardTitle := "丢弃未暂存改动…"
+	discardTitle := "Discard Unstaged Changes…"
 	if ok && IsUntrackedChange(c) {
-		discardTitle = "删除未跟踪文件…"
+		discardTitle = "Delete Untracked File…"
 	}
 	sheetItemRow(p, icTrash, discardTitle, discardReason, false, true, !canDiscard, nil, func() {
 		st.SheetFilePath = filePath
@@ -957,43 +957,43 @@ func renderDiscardConfirmSheet(p theme.Palette, read func() mobile.State, st *UI
 	canDiscard, reason := CanDiscardChange(state, c)
 	if state.Target.Key != capturedTarget.Key {
 		canDiscard = false
-		reason = "目标仓库已切换，请重新打开确认面板。"
+		reason = "Repository changed. Reopen the confirmation panel."
 	}
 
 	ui.Text(capturedPath).Style(s.Font(theme.FontMono), s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary))
 	if !ok || !canDiscard {
-		ui.Text("已禁用："+reason).Style(s.FontSize(13), s.TextColor(p.Danger))
-		secondaryBtn(p, "关闭", false, st.PopSheet).Style(s.Width(s.Fill))
+		ui.Text("Disabled: "+reason).Style(s.FontSize(13), s.TextColor(p.Danger))
+		secondaryBtn(p, "Close", false, st.PopSheet).Style(s.Width(s.Fill))
 		return
 	}
 
-	impact := "将永久丢弃该文件的未暂存改动，此操作无法撤销。"
+	impact := "Permanently discard unstaged changes to this file? This can't be undone."
 	if IsUntrackedChange(c) {
-		impact = "将永久删除该未跟踪文件，此操作无法撤销。"
+		impact = "Permanently delete this untracked file? This can't be undone."
 	} else if c.Staged != nil {
-		impact = "仅丢弃未暂存改动，已暂存的部分会保留。此操作无法撤销。"
+		impact = "Discard only unstaged changes? Staged changes will be kept. This can't be undone."
 	}
 	ui.Text(impact).Style(s.FontSize(13), s.TextColor(p.TextSecondary))
 
 	bioRequired := st.BiometricForDanger.Get()
 	bioUnavailable := bioRequired && hooks.AuthenticateBiometric == nil
 	if bioUnavailable {
-		ui.Text("已开启生物识别保护，但当前设备不支持生物识别，已禁用该危险操作。").Style(s.FontSize(12), s.TextColor(p.Danger))
+		ui.Text("Biometric verification is required but unavailable on this device. This action is disabled.").Style(s.FontSize(12), s.TextColor(p.Danger))
 	}
 	pending := st.ConfirmPending.Get()
-	btnLabel := "确认丢弃 · " + hostName
+	btnLabel := "Discard · " + hostName
 	if IsUntrackedChange(c) {
-		btnLabel = "确认删除 · " + hostName
+		btnLabel = "Delete · " + hostName
 	}
 	if pending {
-		btnLabel = "等待生物识别验证…"
+		btnLabel = "Waiting for verification…"
 	}
 
 	dangerBtn(p, btnLabel, !canDiscard || bioUnavailable || pending, func() {
 		runDiscard := func() {
 			cur := ui.Untrack(read)
 			if cur.Target.Key != capturedTarget.Key || !cur.CanWrite || cur.Busy != "" {
-				st.LocalError.Set("目标仓库状态已变化，已中止丢弃操作。")
+				st.LocalError.Set("Repository changed. No changes were discarded.")
 				return
 			}
 			hooks.light()
@@ -1007,12 +1007,12 @@ func renderDiscardConfirmSheet(p theme.Palette, read func() mobile.State, st *UI
 			if token == 0 {
 				return
 			}
-			hooks.AuthenticateBiometric("确认丢弃 "+hostName+" 上的未暂存改动", func(err error) {
+			hooks.AuthenticateBiometric("Discard unstaged changes on "+hostName+"?", func(err error) {
 				if !st.ConsumeConfirm(token, capturedTarget.Key) {
 					return
 				}
 				if err != nil {
-					st.LocalError.Set("生物识别验证未通过：" + err.Error())
+					st.LocalError.Set("Biometric verification failed: " + err.Error())
 					return
 				}
 				runDiscard()
@@ -1021,7 +1021,7 @@ func renderDiscardConfirmSheet(p theme.Palette, read func() mobile.State, st *UI
 		}
 		runDiscard()
 	}).Style(s.Width(s.Fill))
-	secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 
 func renderDiscardHunkConfirmSheet(p theme.Palette, read func() mobile.State, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks) {
@@ -1031,28 +1031,28 @@ func renderDiscardHunkConfirmSheet(p theme.Palette, read func() mobile.State, st
 
 	targetContextCard(p, state, capturedTarget)
 	hostName := HostDisplayName(HostByID(state.Hosts, capturedTarget.Key.HostID))
-	ui.Text(fmt.Sprintf("%s · 第 #%d 段", capturedFile.Path, capturedIdx+1)).Style(
+	ui.Text(fmt.Sprintf("%s · Hunk #%d", capturedFile.Path, capturedIdx+1)).Style(
 		s.Font(theme.FontMono), s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary),
 	)
-	ui.Text("将永久丢弃该代码段的未暂存改动，此操作无法撤销。").Style(s.FontSize(13), s.TextColor(p.TextSecondary))
+	ui.Text("Permanently discard unstaged changes in this hunk? This can't be undone.").Style(s.FontSize(13), s.TextColor(p.TextSecondary))
 
 	bioRequired := st.BiometricForDanger.Get()
 	bioUnavailable := bioRequired && hooks.AuthenticateBiometric == nil
 	if bioUnavailable {
-		ui.Text("已开启生物识别保护，但当前设备不支持生物识别，已禁用该危险操作。").Style(s.FontSize(12), s.TextColor(p.Danger))
+		ui.Text("Biometric verification is required but unavailable on this device. This action is disabled.").Style(s.FontSize(12), s.TextColor(p.Danger))
 	}
 	pending := st.ConfirmPending.Get()
 	disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != capturedTarget.Key || capturedFile.Staged || capturedFile.Commit != "" || bioUnavailable || pending
-	btnLabel := "确认丢弃代码段 · " + hostName
+	btnLabel := "Discard Hunk · " + hostName
 	if pending {
-		btnLabel = "等待生物识别验证…"
+		btnLabel = "Waiting for verification…"
 	}
 
 	dangerBtn(p, btnLabel, disabled, func() {
 		run := func() {
 			cur := ui.Untrack(read)
 			if cur.Target.Key != capturedTarget.Key || !cur.CanWrite || cur.Busy != "" {
-				st.LocalError.Set("目标仓库状态已变化，已中止丢弃代码段。")
+				st.LocalError.Set("Repository changed. The hunk was kept.")
 				return
 			}
 			hooks.light()
@@ -1066,12 +1066,12 @@ func renderDiscardHunkConfirmSheet(p theme.Palette, read func() mobile.State, st
 			if token == 0 {
 				return
 			}
-			hooks.AuthenticateBiometric("确认丢弃 "+hostName+" 上的未暂存代码段", func(err error) {
+			hooks.AuthenticateBiometric("Discard this unstaged hunk on "+hostName+"?", func(err error) {
 				if !st.ConsumeConfirm(token, capturedTarget.Key) {
 					return
 				}
 				if err != nil {
-					st.LocalError.Set("生物识别验证未通过：" + err.Error())
+					st.LocalError.Set("Biometric verification failed: " + err.Error())
 					return
 				}
 				run()
@@ -1080,35 +1080,35 @@ func renderDiscardHunkConfirmSheet(p theme.Palette, read func() mobile.State, st
 		}
 		run()
 	}).Style(s.Width(s.Fill))
-	secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 
 func renderAbortConfirmSheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
 	capturedTarget := st.CapturedTarget
 	targetContextCard(p, state, capturedTarget)
 	hostName := HostDisplayName(HostByID(state.Hosts, capturedTarget.Key.HostID))
-	opName := "Git 操作"
+	opName := "Git operation"
 	switch state.Operation.Kind {
 	case model.OpMerge:
-		opName = "合并 (Merge)"
+		opName = "Merge"
 	case model.OpRebase:
-		opName = "变基 (Rebase)"
+		opName = "Rebase"
 	case model.OpCherryPick:
-		opName = "遴选 (Cherry-Pick)"
+		opName = "Cherry-pick"
 	case model.OpRevert:
-		opName = "回滚 (Revert)"
+		opName = "Revert"
 	}
-	ui.Text(fmt.Sprintf("确认中止 %s 上正在进行的%s？已手动解决的冲突改动将被还原，此操作无法撤销。", hostName, opName)).Style(
+	ui.Text(fmt.Sprintf("Abort %s on %s? Manual conflict resolutions will be lost. This can't be undone.", opName, hostName)).Style(
 		s.FontSize(13), s.TextColor(p.TextSecondary),
 	)
 	disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != capturedTarget.Key || !state.Operation.InProgress
-	dangerBtn(p, "确认中止 · "+hostName, disabled, func() {
+	dangerBtn(p, "Abort · "+hostName, disabled, func() {
 		if act.Abort != nil {
 			act.Abort(capturedTarget)
 		}
 		st.CloseAllSheets()
 	}).Style(s.Width(s.Fill))
-	secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 
 func renderStashAndSwitchConfirmSheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
@@ -1116,17 +1116,17 @@ func renderStashAndSwitchConfirmSheet(p theme.Palette, st *UIState, state mobile
 	capturedBranch := st.SheetBranchName
 	targetContextCard(p, state, capturedTarget)
 	hostName := HostDisplayName(HostByID(state.Hosts, capturedTarget.Key.HostID))
-	ui.Text(fmt.Sprintf("当前工作区有 %d 个未提交改动，无法直接切换到分支「%s」。\n\n是否先自动贮藏当前改动，再切换到目标分支？", len(state.Changes), capturedBranch)).Style(
+	ui.Text(fmt.Sprintf("Uncommitted changes: %d. Can't switch to %s yet.\n\nStash your changes and switch branches?", len(state.Changes), capturedBranch)).Style(
 		s.FontSize(13), s.TextColor(p.TextSecondary),
 	)
 	disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != capturedTarget.Key || capturedBranch == ""
-	primaryBtn(p, "贮藏并切换 · "+hostName, disabled, func() {
+	primaryBtn(p, "Stash & Switch · "+hostName, disabled, func() {
 		if act.StashAndSwitch != nil {
 			act.StashAndSwitch(capturedTarget, capturedBranch)
 		}
 		st.CloseAllSheets()
 	}).Style(s.Width(s.Fill))
-	secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 
 func renderDropStashConfirmSheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
@@ -1135,19 +1135,19 @@ func renderDropStashConfirmSheet(p theme.Palette, st *UIState, state mobile.Stat
 	label := st.SheetStashLabel
 	targetContextCard(p, state, capturedTarget)
 	hostName := HostDisplayName(HostByID(state.Hosts, capturedTarget.Key.HostID))
-	desc := fmt.Sprintf("确认永久删除 %s 上的贮藏 stash@{%d}？", hostName, idx)
+	desc := fmt.Sprintf("On %s, permanently drop stash@{%d}?", hostName, idx)
 	if label != "" {
 		desc += "\n" + label
 	}
 	ui.Text(desc).Style(s.FontSize(13), s.TextColor(p.TextSecondary))
 	disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != capturedTarget.Key
-	dangerBtn(p, "确认删除贮藏 · "+hostName, disabled, func() {
+	dangerBtn(p, "Drop Stash · "+hostName, disabled, func() {
 		if act.DropStash != nil {
 			act.DropStash(capturedTarget, idx)
 		}
 		st.CloseAllSheets()
 	}).Style(s.Width(s.Fill))
-	secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 
 func renderCommitOpConfirmSheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
@@ -1160,19 +1160,19 @@ func renderCommitOpConfirmSheet(p theme.Palette, st *UIState, state mobile.State
 	var desc, btnLabel string
 	switch op {
 	case "checkout":
-		desc = fmt.Sprintf("确认以分离头指针 (Detached HEAD) 方式检出提交 %s？", ShortSHA(sha))
-		btnLabel = "确认 Checkout · " + hostName
+		desc = fmt.Sprintf("Check out %s with a detached HEAD?", ShortSHA(sha))
+		btnLabel = "Check Out · " + hostName
 	case "cherry-pick":
-		desc = fmt.Sprintf("确认将提交 %s 的改动遴选 (Cherry-Pick) 到当前分支？", ShortSHA(sha))
-		btnLabel = "确认 Cherry-Pick · " + hostName
+		desc = fmt.Sprintf("Cherry-pick %s onto the current branch?", ShortSHA(sha))
+		btnLabel = "Cherry-pick · " + hostName
 	default:
-		desc = fmt.Sprintf("确认创建新提交以撤销 (Revert) 提交 %s 的改动？", ShortSHA(sha))
-		btnLabel = "确认 Revert · " + hostName
+		desc = fmt.Sprintf("Create a new commit to revert %s?", ShortSHA(sha))
+		btnLabel = "Revert · " + hostName
 	}
 	ui.Text(desc).Style(s.FontSize(13), s.TextColor(p.TextSecondary))
 	dirty := len(state.Changes) > 0
 	if dirty {
-		ui.Text("当前工作区有未提交改动，请先提交或贮藏后再执行该操作。").Style(
+		ui.Text("Commit or stash your changes first.").Style(
 			s.Width(s.Fill), s.Padding(8, 10), s.Radius(8), s.Background(p.BannerWarnBg),
 			s.FontSize(12), s.TextColor(p.BannerWarnText),
 		)
@@ -1195,7 +1195,7 @@ func renderCommitOpConfirmSheet(p theme.Palette, st *UIState, state mobile.State
 		}
 		st.CloseAllSheets()
 	}).Style(s.Width(s.Fill))
-	secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 
 func renderRemoveWorktreeConfirmSheet(p theme.Palette, read func() mobile.State, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks) {
@@ -1205,26 +1205,26 @@ func renderRemoveWorktreeConfirmSheet(p theme.Palette, read func() mobile.State,
 
 	targetContextCard(p, state, capturedTarget)
 	hostName := HostDisplayName(HostByID(state.Hosts, capturedTarget.Key.HostID))
-	ui.Text(fmt.Sprintf("确认移除 %s 上的工作树「%s」？\n路径：%s\n仅移除干净的非当前工作树目录，不删除分支。", hostName, capturedBranch, capturedWTPath)).Style(
+	ui.Text(fmt.Sprintf("On %s, remove worktree “%s”?\nPath: %s\nOnly the clean, inactive worktree directory will be removed. The branch will be kept.", hostName, capturedBranch, capturedWTPath)).Style(
 		s.FontSize(13), s.TextColor(p.TextSecondary),
 	)
 	bioRequired := st.BiometricForDanger.Get()
 	bioUnavailable := bioRequired && hooks.AuthenticateBiometric == nil
 	if bioUnavailable {
-		ui.Text("已开启生物识别保护，但当前设备不支持生物识别，已禁用该危险操作。").Style(s.FontSize(12), s.TextColor(p.Danger))
+		ui.Text("Biometric verification is required but unavailable on this device. This action is disabled.").Style(s.FontSize(12), s.TextColor(p.Danger))
 	}
 	pending := st.ConfirmPending.Get()
 	disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != capturedTarget.Key || bioUnavailable || pending
-	btnLabel := "确认移除 · " + hostName
+	btnLabel := "Remove · " + hostName
 	if pending {
-		btnLabel = "等待生物识别验证…"
+		btnLabel = "Waiting for verification…"
 	}
 
 	dangerBtn(p, btnLabel, disabled, func() {
 		run := func() {
 			cur := ui.Untrack(read)
 			if cur.Target.Key != capturedTarget.Key || !cur.CanWrite || cur.Busy != "" {
-				st.LocalError.Set("目标仓库状态已变化，已中止移除工作树。")
+				st.LocalError.Set("Repository changed. The worktree was kept.")
 				return
 			}
 			if act.RemoveWorktree != nil {
@@ -1237,12 +1237,12 @@ func renderRemoveWorktreeConfirmSheet(p theme.Palette, read func() mobile.State,
 			if token == 0 {
 				return
 			}
-			hooks.AuthenticateBiometric("确认移除工作树 "+capturedBranch, func(err error) {
+			hooks.AuthenticateBiometric("Confirm removal of worktree "+capturedBranch, func(err error) {
 				if !st.ConsumeConfirm(token, capturedTarget.Key) {
 					return
 				}
 				if err != nil {
-					st.LocalError.Set("生物识别验证未通过：" + err.Error())
+					st.LocalError.Set("Biometric verification failed: " + err.Error())
 					return
 				}
 				run()
@@ -1251,7 +1251,7 @@ func renderRemoveWorktreeConfirmSheet(p theme.Palette, read func() mobile.State,
 		}
 		run()
 	}).Style(s.Width(s.Fill))
-	secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 
 func renderDeleteBranchConfirmSheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
@@ -1263,32 +1263,32 @@ func renderDeleteBranchConfirmSheet(p theme.Palette, st *UIState, state mobile.S
 	}
 	targetContextCard(p, state, capturedTarget)
 	hostName := HostDisplayName(HostByID(state.Hosts, capturedTarget.Key.HostID))
-	ui.Text(fmt.Sprintf("确认安全删除 %s 上的本地分支「%s」？（仅删除已合并分支，不强删。）", hostName, capturedBranch)).Style(
+	ui.Text(fmt.Sprintf("On %s, delete local branch “%s”? Only merged branches can be deleted.", hostName, capturedBranch)).Style(
 		s.FontSize(13), s.TextColor(p.TextSecondary),
 	)
-	dangerBtn(p, "确认删除分支 · "+hostName, !state.CanWrite || state.Busy != "" || state.Target.Key != capturedTarget.Key, func() {
+	dangerBtn(p, "Delete Branch · "+hostName, !state.CanWrite || state.Busy != "" || state.Target.Key != capturedTarget.Key, func() {
 		if act.DeleteBranch != nil {
 			act.DeleteBranch(capturedTarget, capturedRef)
 		}
 		st.CloseAllSheets()
 	}).Style(s.Width(s.Fill))
-	secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 
 func renderRemoveHostConfirmSheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
 	capturedHostID := st.SheetHostID
 	h := HostByID(state.Hosts, capturedHostID)
 	name := HostDisplayName(h)
-	ui.Text(fmt.Sprintf("确认从本机移除已配对主机「%s」？移除后需重新扫码配对才能访问其仓库。", name)).Style(
+	ui.Text(fmt.Sprintf("Remove “%s” from this device? You'll need to pair again to access its repositories.", name)).Style(
 		s.FontSize(13), s.TextColor(p.TextSecondary),
 	)
-	dangerBtn(p, "确认移除 · "+name, false, func() {
+	dangerBtn(p, "Remove · "+name, false, func() {
 		if act.RemoveHost != nil {
 			act.RemoveHost(capturedHostID)
 		}
 		st.CloseAllSheets()
 	}).Style(s.Width(s.Fill))
-	secondaryBtn(p, "取消", false, st.PopSheet).Style(s.Width(s.Fill))
+	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 
 func renderPairSheet(p theme.Palette, read func() mobile.State, act mobile.Actions, st *UIState, hooks PlatformHooks) {
@@ -1327,28 +1327,28 @@ func renderPairSheet(p theme.Palette, read func() mobile.State, act mobile.Actio
 		).Children(func() {
 			st.scanner.Render()
 		})
-		ui.Text("将取景框对准电脑端 Grove 设置中的配对二维码。").Style(s.FontSize(12.5), s.TextColor(p.TextSecondary), s.TextAlign(s.Center))
+		ui.Text("Point the camera at the pairing QR code in Grove on your computer.").Style(s.FontSize(12.5), s.TextColor(p.TextSecondary), s.TextAlign(s.Center))
 	} else {
 		ui.Column().Style(
 			s.Width(s.Fill), s.Padding(18, 12), s.Gap(8), s.Radius(10),
 			s.Background(p.BgInput), s.Align(s.Center),
 		).Children(func() {
 			icQRScan.at(40, p.Accent)
-			ui.Text("扫描电脑端二维码或粘贴邀请串").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary))
-			ui.Text("在电脑 Grove「主机与共享」生成 120 秒有效的 grove-pair:// 邀请。").Style(s.FontSize(12), s.TextColor(p.TextMuted), s.TextAlign(s.Center))
+			ui.Text("Scan the QR code or paste an invite").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary))
+			ui.Text("On your computer, open Settings → Hosts & Roots in Grove and generate a pairing invite. It expires in 120 seconds.").Style(s.FontSize(12), s.TextColor(p.TextMuted), s.TextAlign(s.Center))
 		})
 	}
 
-	ui.Text("粘贴邀请串（兜底入口）").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
-	ui.TextInput(st.PairURIInput).Placeholder("grove-pair://host:port?fp=...&s=...").Label("配对邀请串").
+	ui.Text("Paste pairing invite").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
+	ui.TextInput(st.PairURIInput).Placeholder("grove-pair://host:port?fp=...&s=...").Label("Pairing invite").
 		Style(s.Width(s.Fill), s.MinHeight(44), s.Padding(8, 12), s.Radius(8), s.Background(p.BgInput), s.Font(theme.FontMono), s.FontSize(12.5), s.TextColor(p.TextPrimary))
 
 	ui.Dynamic(func() {
 		uri := strings.TrimSpace(st.PairURIInput.Get())
-		primaryBtn(p, "解析配对邀请", uri == "", func() {
+		primaryBtn(p, "Review Invite", uri == "", func() {
 			val := strings.TrimSpace(st.PairURIInput.Peek())
 			if !strings.HasPrefix(strings.ToLower(val), "grove-pair://") {
-				st.LocalError.Set("邀请串必须以 grove-pair:// 开头。")
+				st.LocalError.Set("The invite must start with grove-pair://")
 				return
 			}
 			st.PairURIInput.Set("")
@@ -1388,7 +1388,7 @@ func renderInvitationOverlay(p theme.Palette, read func() mobile.State, act mobi
 				s.Background(p.Backdrop), s.Align(s.Center), s.Justify(s.End),
 			).
 			Children(func() {
-				ui.Column().Role(ui.RoleDialog).Label("核对电脑指纹").OnClick(func() {}).
+				ui.Column().Role(ui.RoleDialog).Label("Verify Computer Fingerprint").OnClick(func() {}).
 					Style(
 						s.Width(s.Fill), s.MaxWidth(480), s.MaxHeight(s.Percent(100)),
 						s.Background(p.BgElevated), s.Radius(18, 18, 0, 0),
@@ -1397,30 +1397,30 @@ func renderInvitationOverlay(p theme.Palette, read func() mobile.State, act mobi
 					).
 					Children(func() {
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.NoShrink(true)).Children(func() {
-							ui.Text("核对电脑指纹").Style(s.FontSize(17), s.FontWeight(s.Bold), s.TextColor(p.TextPrimary))
-							iconBtn(p, icClose, 18, p.TextSecondary, "取消配对", false, cancel)
+							ui.Text("Verify Computer Fingerprint").Style(s.FontSize(17), s.FontWeight(s.Bold), s.TextColor(p.TextPrimary))
+							iconBtn(p, icClose, 18, p.TextSecondary, "Cancel pairing", false, cancel)
 						})
 						ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(0, 0, 8, 0)).Children(func() {
-								ui.Text("确认以下地址和证书指纹与电脑端一致后再建立 Ed25519 mTLS 连接。").Style(s.FontSize(13), s.TextColor(p.TextSecondary))
+								ui.Text("Before connecting with Ed25519 mTLS, verify the address and certificate fingerprint against your computer.").Style(s.FontSize(13), s.TextColor(p.TextSecondary))
 								ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(4), s.Radius(8), s.Background(p.HostRemoteSubtle)).Children(func() {
-									ui.Text("远端地址").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(p.HostRemote))
+									ui.Text("Remote address").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(p.HostRemote))
 									ui.Text(invAddr).Style(s.Font(theme.FontMono), s.FontSize(13), s.TextColor(p.TextPrimary))
 								})
 								ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(6), s.Radius(8), s.Background(p.BgInput)).Children(func() {
 									ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 										icShieldCheck.at(16, p.Accent)
-										ui.Text("SHA-256 证书指纹").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
+										ui.Text("SHA-256 fingerprint").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
 									})
 									ui.Text(FormatFingerprint(invFP)).Style(s.Width(s.Fill), s.Font(theme.FontMono), s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary))
 								})
-								ui.TextInput(st.HostNameInput).Placeholder("主机显示名称（选填，默认取地址）").Label("主机显示名称").
+								ui.TextInput(st.HostNameInput).Placeholder("Host name (defaults to address)").Label("Host name").
 									Style(s.Width(s.Fill), s.MinHeight(44), s.Padding(8, 12), s.Radius(8), s.Background(p.BgInput), s.FontSize(14), s.TextColor(p.TextPrimary))
-								ui.TextInput(st.HostRootsInput).Placeholder("共享目录（选填，逗号分隔，留空用电脑默认）").Label("共享目录").
+								ui.TextInput(st.HostRootsInput).Placeholder("Shared folders (comma-separated, optional)").Label("Shared folders").
 									Style(s.Width(s.Fill), s.MinHeight(44), s.Padding(8, 12), s.Radius(8), s.Background(p.BgInput), s.Font(theme.FontMono), s.FontSize(12.5), s.TextColor(p.TextPrimary))
 								ui.Dynamic(func() {
 									state := read()
-									primaryBtn(p, "确认配对", state.Busy != "", func() {
+									primaryBtn(p, "Confirm Pairing", state.Busy != "", func() {
 										hooks.light()
 										var roots []string
 										for _, part := range strings.Split(st.HostRootsInput.Peek(), ",") {
@@ -1436,7 +1436,7 @@ func renderInvitationOverlay(p theme.Palette, read func() mobile.State, act mobi
 										}
 									}).Style(s.Width(s.Fill))
 								})
-								secondaryBtn(p, "取消", false, cancel).Style(s.Width(s.Fill))
+								secondaryBtn(p, "Cancel", false, cancel).Style(s.Width(s.Fill))
 							})
 						})
 					})
@@ -1484,7 +1484,7 @@ func renderAskPassOverlay(p theme.Palette, read func() mobile.State, act mobile.
 				s.Background(p.Backdrop), s.Align(s.Center), s.Justify(s.End),
 			).
 			Children(func() {
-				ui.Column().Role(ui.RoleDialog).Label("远端凭据请求").OnClick(func() {}).
+				ui.Column().Role(ui.RoleDialog).Label("Remote Credentials").OnClick(func() {}).
 					Style(
 						s.Width(s.Fill), s.MaxWidth(480), s.MaxHeight(s.Percent(100)),
 						s.Background(p.BgElevated), s.Radius(18, 18, 0, 0),
@@ -1497,17 +1497,17 @@ func renderAskPassOverlay(p theme.Palette, read func() mobile.State, act mobile.
 								icLock.at(16, p.Modified)
 								pillBadge(p, origin, p.BannerWarnText, p.BannerWarnBg)
 							})
-							iconBtn(p, icClose, 18, p.TextSecondary, "取消凭据请求", false, cancel)
+							iconBtn(p, icClose, 18, p.TextSecondary, "Cancel credential request", false, cancel)
 						})
 						ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(0, 0, 8, 0)).Children(func() {
-								ui.Text("远端 Git 凭据验证").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(p.TextPrimary))
+								ui.Text("Remote Git Authentication").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(p.TextPrimary))
 								ui.Text(prompt.Text).Style(s.Font(theme.FontMono), s.FontSize(12.5), s.TextColor(p.TextSecondary))
-								ui.TextInput(st.AskPassInput).Password(prompt.Secret).Placeholder("输入凭据（直达远端，绝不落盘）").
-									OnSubmit(submit).Label("远端凭据").
+								ui.TextInput(st.AskPassInput).Password(prompt.Secret).Placeholder("Sent directly to the host and never saved").
+									OnSubmit(submit).Label("Remote credentials").
 									Style(s.Width(s.Fill), s.MinHeight(44), s.Padding(8, 12), s.Radius(8), s.Background(p.BgInput), s.FontSize(14), s.TextColor(p.TextPrimary))
-								primaryBtn(p, "提交凭据", false, submit).Style(s.Width(s.Fill))
-								secondaryBtn(p, "取消", false, cancel).Style(s.Width(s.Fill))
+								primaryBtn(p, "Submit Credentials", false, submit).Style(s.Width(s.Fill))
+								secondaryBtn(p, "Cancel", false, cancel).Style(s.Width(s.Fill))
 							})
 						})
 					})
@@ -1522,7 +1522,7 @@ func renderTableOptionsSheet(p theme.Palette, st *UIState, state mobile.State, a
 	table := state.Diff.Table
 	activeIdx, activeSheet := activeTableSheet(table, st.TableSheet.Get())
 	if len(table.Sheets) > 1 {
-		ui.Text("工作表").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
+		ui.Text("Sheet").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
 		for i, sh := range table.Sheets {
 			name := sh.Name
 			selected := i == activeIdx
@@ -1537,7 +1537,7 @@ func renderTableOptionsSheet(p theme.Palette, st *UIState, state mobile.State, a
 		}
 	}
 
-	ui.Text("表头格式").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
+	ui.Text("Header format").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
 	curFmt := state.Options.Format
 	if curFmt == "" {
 		curFmt = "auto"
@@ -1560,8 +1560,8 @@ func renderTableOptionsSheet(p theme.Palette, st *UIState, state mobile.State, a
 	}
 
 	if activeSheet != nil && len(activeSheet.Columns) > 0 {
-		ui.Text("主键列与对齐方式").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
-		sheetItemRow(p, icCheck, "按行号对齐（忽略主键）", "", state.Options.AlignByRow, false, false, func() {
+		ui.Text("Row alignment").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextSecondary))
+		sheetItemRow(p, icCheck, "Match by row number instead of key", "", state.Options.AlignByRow, false, false, func() {
 			if state.Options.AlignByRow {
 				icCheck.at(16, p.Accent)
 			}
@@ -1579,7 +1579,7 @@ func renderTableOptionsSheet(p theme.Palette, st *UIState, state mobile.State, a
 				continue
 			}
 			isKey := !state.Options.AlignByRow && (len(state.Options.Keys) > 0 && state.Options.Keys[0] == colName || (len(state.Options.Keys) == 0 && activeSheet.KeyColumn == colName))
-			sheetItemRow(p, icBranch, "主键："+colName, "", isKey, false, false, func() {
+			sheetItemRow(p, icBranch, "Key: "+colName, "", isKey, false, false, func() {
 				if isKey {
 					icCheck.at(16, p.Accent)
 				}
@@ -1602,9 +1602,9 @@ func renderRepoActionsSheet(p theme.Palette, st *UIState, state mobile.State, ac
 	hostOnline := HostIsOnline(h)
 	ctx := ui.Current()
 	isPinned := state.Pinned[key]
-	pinLabel := "置顶仓库"
+	pinLabel := "Pin Repository"
 	if isPinned {
-		pinLabel = "取消置顶"
+		pinLabel = "Unpin"
 	}
 
 	ui.Column().Style(
@@ -1629,7 +1629,7 @@ func renderRepoActionsSheet(p theme.Palette, st *UIState, state mobile.State, ac
 		}
 		st.CloseAllSheets()
 	})
-	sheetItemRow(p, icFetch, "打开并获取远端状态 · Fetch", "切换到目标仓库后立即执行 Fetch", false, false, fetchDisabled, nil, func() {
+	sheetItemRow(p, icFetch, "Open and Fetch", "Fetch after switching repositories", false, false, fetchDisabled, nil, func() {
 		if isCurrent {
 			if act.Fetch != nil {
 				act.Fetch(state.Target)
@@ -1640,17 +1640,17 @@ func renderRepoActionsSheet(p theme.Palette, st *UIState, state mobile.State, ac
 		st.DrawerOpen.Set(false)
 		st.CloseAllSheets()
 	})
-	pullSub := "切换到目标仓库后确认并仅快进拉取"
+	pullSub := "Confirm a fast-forward pull after switching"
 	if !hostOnline {
-		pullSub = "目标主机当前离线"
+		pullSub = "Host offline"
 	} else if isCurrent && len(state.Changes) > 0 {
-		pullSub = "工作区有未提交改动，无法快进拉取"
+		pullSub = "Commit or stash changes before pulling"
 	} else if isCurrent && state.Repo.Ahead > 0 && state.Repo.Behind > 0 {
-		pullSub = "分支已分叉，不支持仅快进拉取"
+		pullSub = "Branches diverged. Can't fast-forward."
 	} else if isCurrent && state.Repo.Behind == 0 {
-		pullSub = "已是最新，无需拉取"
+		pullSub = "Already up to date"
 	}
-	sheetItemRow(p, icPull, "打开并仅快进拉取 · Pull FF", pullSub, false, false, pullDisabled, nil, func() {
+	sheetItemRow(p, icPull, "Open and Fast-Forward", pullSub, false, false, pullDisabled, nil, func() {
 		if isCurrent {
 			st.SheetPullStrategy = model.PullFFOnly
 			st.PushSheet(SheetPullConfirm, state.Target)
@@ -1662,7 +1662,7 @@ func renderRepoActionsSheet(p theme.Palette, st *UIState, state mobile.State, ac
 			st.CloseAllSheets()
 		}
 	})
-	sheetItemRow(p, icWorktree, "打开分支、贮藏与工作树", "切换到目标仓库并打开「分支」标签页", false, false, false, nil, func() {
+	sheetItemRow(p, icWorktree, "Branches, Stashes and Worktrees", "Switch repositories and open Branches", false, false, false, nil, func() {
 		if isCurrent {
 			st.Tab.Set(TabRefs)
 		} else if st.BeginSelect(key, state, act) {
@@ -1671,9 +1671,9 @@ func renderRepoActionsSheet(p theme.Palette, st *UIState, state mobile.State, ac
 		st.DrawerOpen.Set(false)
 		st.CloseAllSheets()
 	})
-	sheetItemRow(p, icCopy, "复制远端路径", key.Path, false, false, false, nil, func() {
+	sheetItemRow(p, icCopy, "Copy Remote Path", key.Path, false, false, false, nil, func() {
 		ctx.WriteClipboard(key.Path)
-		st.LocalToast.Set("已复制远端路径")
+		st.LocalToast.Set("Remote path copied")
 		st.CloseAllSheets()
 	})
 }
