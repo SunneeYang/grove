@@ -204,7 +204,11 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GROVE_UPDATE_PRIVATE_KEY:-}" ]; then
-            echo "GROVE_UPDATE_PRIVATE_KEY secret not configured; skipping update manifest signing."
+            if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+              echo "error: GROVE_UPDATE_PRIVATE_KEY secret is required to sign Android release manifests" >&2
+              exit 1
+            fi
+            echo "GROVE_UPDATE_PRIVATE_KEY secret not configured; skipping update manifest signing on workflow_dispatch."
             echo "signed=false" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
