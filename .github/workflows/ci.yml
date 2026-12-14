@@ -31,10 +31,72 @@ jobs:
           fi
           git lfs --version
 
-      - name: Vet and test (core, CLI/TUI, mobile)
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ensure Android SDK tools
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "${GITHUB_ENV}"
+
+          find_tool() {
+            local name="$1"
+            if command -v "${name}" >/dev/null 2>&1; then
+              command -v "${name}"
+              return 0
+            fi
+            local p
+            p="$(ls -1 "${SDK_ROOT}"/build-tools/*/"${name}" 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "${p}" ] && [ -x "${p}" ]; then
+              printf '%s\n' "${p}"
+              return 0
+            fi
+            return 1
+          }
+
+          find_android_jar() {
+            local jar
+            jar="$(ls -1 "${SDK_ROOT}"/platforms/*/android.jar 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "${jar}" ] && [ -f "${jar}" ]; then
+              printf '%s\n' "${jar}"
+              return 0
+            fi
+            return 1
+          }
+
+          install_pkgs=()
+          if ! find_tool aapt2 >/dev/null || ! find_tool apksigner >/dev/null; then
+            install_pkgs+=("build-tools;34.0.0")
+          fi
+          if ! find_android_jar >/dev/null; then
+            install_pkgs+=("platforms;android-34")
+          fi
+
+          if [ "${#install_pkgs[@]}" -gt 0 ]; then
+            SDKMANAGER="$(command -v sdkmanager || ls -1 "${SDK_ROOT}"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -z "${SDKMANAGER}" ] || [ ! -x "${SDKMANAGER}" ]; then
+              echo "error: sdkmanager not found to install ${install_pkgs[*]}" >&2
+              exit 1
+            fi
+            yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null 2>&1 || true
+            "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" "${install_pkgs[@]}"
+          fi
+
+          command -v keytool
+          AAPT2_BIN="$(find_tool aapt2)"
+          APKSIGNER_BIN="$(find_tool apksigner)"
+          ANDROID_JAR="$(find_android_jar)"
+          printf 'aapt2=%s\napksigner=%s\nandroid.jar=%s\n' "${AAPT2_BIN}" "${APKSIGNER_BIN}" "${ANDROID_JAR}"
+          echo "$(dirname "${APKSIGNER_BIN}")" >> "${GITHUB_PATH}"
+
+      - name: Vet and test (core, CLI/TUI, mobile, release)
         run: |
           make vet
-          make test TEST_PKGS='./internal/... ./cmd/grove ./cmd/grove-mobile/...'
+          make test TEST_PKGS='./internal/... ./cmd/grove ./cmd/grove-mobile/... ./cmd/grove-release/...'
 
   go-macos-gui:
     runs-on: macos-latest

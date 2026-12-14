@@ -140,7 +140,19 @@ jobs:
             exit 1
           fi
 
-          export MYGO_LDFLAGS="-X grove/internal/buildinfo.Version=${VERSION} -X grove/internal/buildinfo.UpdatePublicKey=${GROVE_UPDATE_PUBLIC_KEY}"
+          VERSION_CORE="${VERSION%%-*}"
+          VERSION_CORE="${VERSION_CORE%%+*}"
+          IFS='.' read -r V_MAJOR V_MINOR V_PATCH V_EXTRA <<< "${VERSION_CORE}"
+          if [ -n "${V_EXTRA:-}" ] || [[ ! "${V_MAJOR:-}" =~ ^[0-9]+$ || ! "${V_MINOR:-}" =~ ^[0-9]+$ || ! "${V_PATCH:-}" =~ ^[0-9]+$ ]]; then
+            echo "error: expected semantic version X.Y.Z for release tag, got ${VERSION}" >&2
+            exit 1
+          fi
+          EXPECTED_VERSION_CODE=$(( 10#${V_MAJOR} * 10000 + 10#${V_MINOR} * 100 + 10#${V_PATCH} ))
+          if [ "${EXPECTED_VERSION_CODE}" -lt 1 ]; then
+            EXPECTED_VERSION_CODE=1
+          fi
+
+          export MYGO_LDFLAGS="-X grove/internal/buildinfo.Version=${VERSION} -X grove/internal/buildinfo.BuildMode=release -X grove/internal/buildinfo.UpdatePublicKey=${GROVE_UPDATE_PUBLIC_KEY}"
 
           KEYSTORE_PATH="$(mktemp "${RUNNER_TEMP}/grove-release-XXXXXX.keystore")"
           MYGO_JSON_BACKUP="$(mktemp "${RUNNER_TEMP}/grove-mobile-mygo-XXXXXX.json")"
@@ -224,6 +236,11 @@ jobs:
           fi
           if ! grep -Fq "versionName='${VERSION}'" <<< "${BADGING}"; then
             echo "error: expected versionName='${VERSION}' in APK badging:" >&2
+            printf '%s\n' "${BADGING}" | head -n 5 >&2
+            exit 1
+          fi
+          if ! grep -Fq "versionCode='${EXPECTED_VERSION_CODE}'" <<< "${BADGING}"; then
+            echo "error: expected versionCode='${EXPECTED_VERSION_CODE}' in APK badging:" >&2
             printf '%s\n' "${BADGING}" | head -n 5 >&2
             exit 1
           fi
