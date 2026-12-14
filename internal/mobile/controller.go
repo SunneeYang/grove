@@ -117,7 +117,7 @@ func Open(dataDir string, changed func()) (*Controller, error) {
 		opts.ClientKeys = deviceKeys{Secrets.Get, Secrets.Set, SecretNotFound}
 	}
 	c.mgr = remote.NewManager(opts)
-	c.state.Hosts = c.mgr.Snapshots()
+	c.state.Hosts = visibleHostSnapshots(c.mgr.Snapshots())
 	c.state.Pinned = pins(*cfg)
 	c.tasks.Go(func() {
 		for {
@@ -251,6 +251,35 @@ func (c *Controller) Close() {
 	c.tasks.Wait()
 }
 
+func visibleHostSnapshots(all []remote.HostSnapshot) []remote.HostSnapshot {
+	visible := make([]remote.HostSnapshot, 0, len(all))
+	for _, h := range all {
+		if !h.IsDisabled() {
+			visible = append(visible, h)
+		}
+	}
+	return visible
+}
+
+func (c *Controller) clearRemovedSelectionLocked() {
+	s := &c.state
+	busy := s.Busy
+	*s = State{
+		Hosts:      s.Hosts,
+		Pinned:     s.Pinned,
+		Invitation: s.Invitation,
+		Committed:  s.Committed,
+		Busy:       busy,
+	}
+	c.service = nil
+	c.pendingDeniedRetry = false
+	c.retriedDeniedForSvc = false
+	c.review = review{}
+	c.graphReady = false
+	c.historyRawSkip = 0
+	c.invalidate()
+}
+
 func (c *Controller) hostsChanged() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -258,7 +287,14 @@ func (c *Controller) hostsChanged() {
 		return
 	}
 	s := &c.state
-	s.Hosts = c.mgr.Snapshots()
+	s.Hosts = visibleHostSnapshots(c.mgr.Snapshots())
+	if s.Target.Key.HostID != "" {
+		if _, ok := hostSnapshotByID(s.Hosts, s.Target.Key.HostID); !ok {
+			c.clearRemovedSelectionLocked()
+			c.notify()
+			return
+		}
+	}
 	if svc := c.mgr.ServicesForHost(s.Target.Key.HostID); svc != c.service {
 		c.service = svc
 		c.pendingDeniedRetry = false
@@ -433,7 +469,7 @@ func (c *Controller) edit(name string, invitation uint64, fn func(context.Contex
 			c.cfg = cfg
 			s.Pinned = pins(cfg)
 			if key := s.Target.Key; key.HostID != "" {
-				if _, ok := c.mgr.Snapshot(key.HostID); !ok {
+				if snap, ok := c.mgr.Snapshot(key.HostID); !ok || snap.IsDisabled() {
 					c.selectLocked(app.RepoKey{})
 				} else if !s.CanWrite && !s.Loading {
 					c.reload()

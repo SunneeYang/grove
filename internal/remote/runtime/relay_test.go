@@ -8,6 +8,7 @@ import (
 	"net"
 	"path/filepath"
 	goRuntime "runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1653,6 +1654,200 @@ func TestRelayLateDeniedHelloDoesNotClobberCoalescedTransition(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRelayPhoneConnectedFirstThenMacEnablesAndReconnectsDev(t *testing.T) {
+	if goRuntime.GOOS == "windows" {
+		t.Skip("Linux SSH relay integration uses POSIX local temp git repos")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	// 1. Simulated Linux SSH host with a real temp Git repository.
+	linuxRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	linuxRepo := filepath.Join(linuxRoot, "srv", "late-dev-app")
+	initGitRepo(t, linuxRepo)
+
+	linuxCfg := config.Default()
+	linuxCfg.Roots = []string{linuxRoot}
+	linuxBus := eventbus.New()
+	linuxSvcs := app.NewServices(linuxCfg, linuxBus)
+	defer linuxSvcs.Close()
+	linuxHandler, err := server.NewHandler(server.Config{
+		AppConfig:   linuxCfg,
+		Services:    linuxSvcs,
+		Bus:         linuxBus,
+		LockedRoots: false,
+		ServerName:  "linux-dev",
+		Version:     "0.7.0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer linuxHandler.Close()
+	sshRunner := &fakeSSHRunner{remoteVersion: "0.7.0", remoteProtocol: rpc.ProtocolVersion, handler: linuxHandler}
+	defer sshRunner.wait()
+
+	// 2. Mac starts with relay ON, PeerHost running, and "dev" DISABLED (enabled = false).
+	macRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	macCfg := config.Default()
+	macCfg.Roots = []string{macRoot}
+	macCfg.RemoteServer.Enabled = true
+	macCfg.RemoteServer.ListenAddrs = []string{"127.0.0.1:0"}
+	macCfg.RemoteServer.RelaySSHHosts = true
+	macCfg.Hosts = []config.HostConfig{{
+		ID:             "dev",
+		Name:           "Linux Dev",
+		Kind:           config.HostKindSSH,
+		Enabled:        false,
+		SSHTarget:      "dev@linux-dev",
+		AllowAutoStart: true,
+	}}
+	macBus := eventbus.New()
+	macSvcs := app.NewServices(macCfg, macBus)
+	defer macSvcs.Close()
+	macMgr := runtime.NewManager(runtime.Options{
+		Config:                 macCfg,
+		LocalServices:          macSvcs,
+		LocalBus:               macBus,
+		ClientVersion:          "0.7.0",
+		AuthStoreDir:           filepath.Join(t.TempDir(), "auth-mac-late"),
+		PeerStatusPollInterval: time.Hour,
+		BootstrapperFactory: func() *ssh.Bootstrapper {
+			return &ssh.Bootstrapper{Runner: sshRunner, ClientVersion: "0.7.0"}
+		},
+	})
+	defer macMgr.Close()
+	macMgr.Start(ctx)
+	waitUntil(t, 5*time.Second, "Mac PeerHost running", func() bool {
+		return macMgr.PeerServerStatus().Running
+	})
+
+	// 3. Mobile pairs and connects to Mac FIRST (while dev is disabled).
+	pw, err := macMgr.GeneratePairingInvite("", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mob := runtime.NewManager(runtime.Options{
+		Config:        config.Default(),
+		RemoteOnly:    true,
+		ClientVersion: "0.7.0",
+		AuthStoreDir:  filepath.Join(t.TempDir(), "auth-mob-late"),
+	})
+	defer mob.Close()
+	mob.Start(ctx)
+	pairedMac, err := mob.PairPeer(ctx, pw.InviteURI, "Work Mac", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mobCfg := config.Default()
+	mobCfg.Hosts = []config.HostConfig{pairedMac}
+	mob.SyncConfig(mobCfg)
+
+	waitUntil(t, 5*time.Second, "Mobile connected to Mac first", func() bool {
+		s, ok := mob.Snapshot(pairedMac.ID)
+		return ok && s.Status == app.HostOnline
+	})
+	var initialConnectedAt time.Time
+	waitUntil(t, 5*time.Second, "Mac records active mobile client", func() bool {
+		clients := macMgr.PeerServerStatus().ActiveClients
+		if len(clients) == 1 && !clients[0].ConnectedAt.IsZero() {
+			initialConnectedAt = clients[0].ConnectedAt
+			return true
+		}
+		return false
+	})
+	checkParentUnchanged := func(step string) {
+		t.Helper()
+		clients := macMgr.PeerServerStatus().ActiveClients
+		if len(clients) != 1 || !clients[0].ConnectedAt.Equal(initialConnectedAt) {
+			t.Fatalf("%s: parent Mac peer connection changed: got %+v, want ConnectedAt=%v", step, clients, initialConnectedAt)
+		}
+	}
+	if snaps := mob.Snapshots(); len(snaps) != 1 {
+		t.Fatalf("expected only Mac on Mobile while dev disabled, got %+v", snaps)
+	}
+
+	// ReconnectHost on a disabled host must be a no-op (cannot bypass enabled=false).
+	macMgr.ReconnectHost("dev")
+	if s, ok := macMgr.Snapshot("dev"); !ok || s.Status != app.HostOffline || !s.IsDisabled() || macMgr.ServicesForHost("dev") != nil {
+		t.Fatalf("disabled dev was unexpectedly connected by ReconnectHost: ok=%v snap=%+v", ok, s)
+	}
+
+	// 4. Mac NOW enables dev (while Mobile stays connected to Mac without reconnecting!).
+	enabledCfg := macCfg.Clone()
+	enabledCfg.Hosts[0].Enabled = true
+	macMgr.SyncConfigPreservingRemoteServer(&enabledCfg)
+
+	relayID := runtime.RelayHostID(pairedMac.ID, "dev")
+	var firstScanGen uint64
+	waitUntil(t, 6*time.Second, "already-connected Mobile discovers newly enabled dev and its repo", func() bool {
+		s, ok := mob.Snapshot(relayID)
+		if ok && s.Status == app.HostOnline && s.ScanGen > 0 && len(s.Repos) == 1 && s.Repos[0].Path == linuxRepo {
+			firstScanGen = s.ScanGen
+			return true
+		}
+		return false
+	})
+	checkParentUnchanged("after enable")
+
+	// 5. Mac disconnects, a second repo appears on Linux while disconnected, then Mac reconnects dev ->
+	//    Mobile must refresh from the new session and discover both repos without reconnecting to Mac.
+	macMgr.DisconnectHost("dev")
+	waitUntil(t, 5*time.Second, "Mobile sees dev offline after Mac disconnect", func() bool {
+		s, ok := mob.Snapshot(relayID)
+		return ok && s.Status == app.HostOffline
+	})
+	linuxRepo2 := filepath.Join(linuxRoot, "srv", "late-dev-app-2")
+	initGitRepo(t, linuxRepo2)
+	macMgr.ReconnectHost("dev")
+	waitUntil(t, 6*time.Second, "Mobile sees dev back online with both repos after Mac reconnect", func() bool {
+		s, ok := mob.Snapshot(relayID)
+		if !ok || s.Status != app.HostOnline || s.ScanGen == 0 || len(s.Repos) != 2 {
+			return false
+		}
+		paths := []string{s.Repos[0].Path, s.Repos[1].Path}
+		return slices.Contains(paths, linuxRepo) && slices.Contains(paths, linuxRepo2)
+	})
+	if firstScanGen == 0 {
+		t.Fatal("expected non-zero ScanGen after initial relay scan")
+	}
+	checkParentUnchanged("after reconnect")
+
+	// 6. Mac disables dev -> dev disappears from Mobile; re-enabling brings it back on the same Mac connection.
+	disabledCfg := enabledCfg.Clone()
+	disabledCfg.Hosts[0].Enabled = false
+	macMgr.SyncConfigPreservingRemoteServer(&disabledCfg)
+	waitUntil(t, 5*time.Second, "Mobile removes dev after Mac disables it", func() bool {
+		_, ok := mob.Snapshot(relayID)
+		return !ok && len(mob.Snapshots()) == 1
+	})
+	checkParentUnchanged("after disable")
+
+	macMgr.SyncConfigPreservingRemoteServer(&enabledCfg)
+	waitUntil(t, 6*time.Second, "Mobile rediscovers dev after Mac re-enables it", func() bool {
+		s, ok := mob.Snapshot(relayID)
+		return ok && s.Status == app.HostOnline && len(s.Repos) == 2
+	})
+	checkParentUnchanged("after re-enable")
+
+	// 7. Disabling the parent Peer on Mobile must remove cached relayed child hosts (not leave stale offline children).
+	mobDisabledCfg := mobCfg.Clone()
+	mobDisabledCfg.Hosts[0].Enabled = false
+	mob.SyncConfig(&mobDisabledCfg)
+	waitUntil(t, 5*time.Second, "Mobile clears relayed children when parent Peer is disabled", func() bool {
+		if _, ok := mob.Snapshot(relayID); ok {
+			return false
+		}
+		snaps := mob.Snapshots()
+		return len(snaps) == 1 && snaps[0].Meta.ID == pairedMac.ID && snaps[0].IsDisabled()
+	})
 }
 
 type askPassHookBranchService struct {

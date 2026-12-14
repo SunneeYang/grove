@@ -757,9 +757,43 @@ func (st *UIState) SyncFromState(s mobile.State) {
 	st.SyncAndRunPending(s, mobile.Actions{})
 }
 
+func (st *UIState) pruneSheetsForState(s mobile.State) {
+	for st.SheetOpen.Peek() {
+		switch st.Sheet.Peek() {
+		case SheetNone, SheetHosts, SheetSettings, SheetPair:
+			return
+		case SheetHostDetail, SheetRemoveHostConfirm, SheetRepoActions:
+			if st.SheetHostID == "" || HostByID(s.Hosts, st.SheetHostID) != nil {
+				return
+			}
+			st.PopSheet()
+		default:
+			if s.Target.Key.Path != "" && (st.CapturedTarget.Key.HostID == "" || HostByID(s.Hosts, st.CapturedTarget.Key.HostID) != nil) {
+				return
+			}
+			st.CloseAllSheets()
+			return
+		}
+	}
+}
+
 func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 	if st.persisted.Drafts == nil {
 		st.persisted.Drafts = make(map[app.RepoKey]string)
+	}
+
+	// Prune host-scoped drawer filter, pending targets/actions, and stale sheets when a host disappears.
+	if scope := st.HostScope.Peek(); scope != "" && HostByID(s.Hosts, scope) == nil {
+		st.HostScope.Set("")
+	}
+	if pending := st.PendingTarget.Peek(); pending.HostID != "" && HostByID(s.Hosts, pending.HostID) == nil {
+		st.PendingTarget.Set(app.RepoKey{})
+	}
+	if st.pendingRepo.kind != pendingRepoNone && HostByID(s.Hosts, st.pendingRepo.key.HostID) == nil {
+		st.pendingRepo = pendingRepoAction{}
+	}
+	if st.SheetOpen.Peek() {
+		st.pruneSheetsForState(s)
 	}
 
 	// Persist LastRepoKey ONLY on explicit user selection (NEVER overwrite saved key on auto fallback!).

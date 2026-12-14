@@ -913,6 +913,9 @@ func settingsRemote(read func() *ViewModel, palette settingsPalette, act Actions
 										ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 											ui.Text(cmp.Or(hc.Name, hc.ID)).Style(s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
 											Badge(p, modeBadge, p.HostRemote, p.HostRemoteSubtle)
+											if !hc.Enabled {
+												Badge(p, "Disabled", p.TextMuted, p.BgControl)
+											}
 											if versionBehind && hs.Meta.Version != "" {
 												Badge(p, "v"+strings.TrimPrefix(hs.Meta.Version, "v")+" ↑", p.HealthWarn, p.HealthWarn.Alpha(.14))
 											}

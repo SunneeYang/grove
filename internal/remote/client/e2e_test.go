@@ -824,3 +824,121 @@ func TestHeartbeatDisconnectAndReconnectLoop(t *testing.T) {
 		t.Fatalf("attempts=%d connected=%d, want 3 and 1", attempts.Load(), connected.Load())
 	}
 }
+
+func TestRefreshLinkedWorktreeDeduplicatesAndPreservesFlags(t *testing.T) {
+	ctx := t.Context()
+	env := newPipeE2E(t, nil, nil)
+
+	runner := gitexec.NewRunner(1)
+	defer runner.Close()
+	wtPath := filepath.Join(env.outsideRoot, "demo-linked-wt")
+	if _, err := runner.Run(ctx, env.repo, "worktree", "add", "-b", "feat/flags", wtPath); err != nil {
+		t.Fatalf("git worktree add: %v", err)
+	}
+
+	repos, err := env.svc.Workspace.ScanAll(ctx)
+	if err != nil {
+		t.Fatalf("ScanAll: %v", err)
+	}
+	if len(repos) != 1 || len(repos[0].Worktrees) != 2 {
+		t.Fatalf("initial ScanAll = %+v, want 1 repo with 2 worktrees", repos)
+	}
+
+	// Commit an unmerged change inside the outside linked worktree and lock it.
+	writeFile(t, wtPath, "unmerged.txt", "hello\n")
+	if err := env.svc.Diff.StageFiles(ctx, wtPath, []string{"unmerged.txt"}); err != nil {
+		t.Fatalf("StageFiles: %v", err)
+	}
+	newHash, err := env.svc.Diff.Commit(ctx, wtPath, diff.CommitOptions{Message: "unmerged worktree commit"})
+	if err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	if _, err := runner.Run(ctx, env.repo, "worktree", "lock", wtPath); err != nil {
+		t.Fatalf("git worktree lock: %v", err)
+	}
+
+	refreshed, err := env.svc.Workspace.RefreshRepo(ctx, wtPath)
+	if err != nil {
+		t.Fatalf("RefreshRepo(wtPath): %v", err)
+	}
+	if refreshed.HeadSHA != newHash {
+		t.Fatalf("refreshed HeadSHA = %q, want %q", refreshed.HeadSHA, newHash)
+	}
+
+	cached := env.svc.Workspace.GetCached()
+	if len(cached) != 1 {
+		t.Fatalf("expected deduplicated single top-level cached repo, got %d: %+v", len(cached), cached)
+	}
+	var gotWT *model.WorktreeInfo
+	for i := range cached[0].Worktrees {
+		if cached[0].Worktrees[i].Path == wtPath {
+			gotWT = &cached[0].Worktrees[i]
+			break
+		}
+	}
+	if gotWT == nil {
+		t.Fatalf("linked worktree %q missing from cached parent repo: %+v", wtPath, cached[0].Worktrees)
+	}
+	if gotWT.HeadSHA != newHash || gotWT.IsMerged || !gotWT.Locked {
+		t.Fatalf("cached linked worktree lost metadata: head=%q(want %q) IsMerged=%v Locked=%v",
+			gotWT.HeadSHA, newHash, gotWT.IsMerged, gotWT.Locked)
+	}
+}
+
+func TestRefreshReusedWorktreePathAsIndependentRepo(t *testing.T) {
+	ctx := t.Context()
+	env := newPipeE2E(t, nil, nil)
+
+	runner := gitexec.NewRunner(1)
+	defer runner.Close()
+	reusedPath := filepath.Join(env.root, "alpha", "reused-slot")
+	if _, err := runner.Run(ctx, env.repo, "worktree", "add", "-b", "feat/temp", reusedPath); err != nil {
+		t.Fatalf("git worktree add: %v", err)
+	}
+
+	repos, err := env.svc.Workspace.ScanAll(ctx)
+	if err != nil {
+		t.Fatalf("ScanAll: %v", err)
+	}
+	if len(repos) != 1 || len(repos[0].Worktrees) != 2 {
+		t.Fatalf("initial ScanAll = %+v, want 1 repo with 2 worktrees", repos)
+	}
+
+	// Remove the linked worktree and create a brand-new independent Git repo at the exact same path.
+	if _, err := runner.Run(ctx, env.repo, "worktree", "remove", "--force", reusedPath); err != nil {
+		t.Fatalf("git worktree remove: %v", err)
+	}
+	initTestRepo(t, reusedPath)
+
+	refreshed, err := env.svc.Workspace.RefreshRepo(ctx, reusedPath)
+	if err != nil {
+		t.Fatalf("RefreshRepo(reusedPath): %v", err)
+	}
+	if len(refreshed.Worktrees) != 1 || !refreshed.Worktrees[0].IsMain || refreshed.Worktrees[0].Path != reusedPath {
+		t.Fatalf("expected RefreshRepo to report independent main repo, got %+v", refreshed.Worktrees)
+	}
+
+	cached := env.svc.Workspace.GetCached()
+	if len(cached) != 2 {
+		t.Fatalf("expected 2 independent top-level repos after path reuse, got %d: %+v", len(cached), cached)
+	}
+	var foundIndependent, staleChild bool
+	for _, r := range cached {
+		if r.Path == reusedPath {
+			foundIndependent = true
+		}
+		if r.Path == env.repo {
+			for _, wt := range r.Worktrees {
+				if !wt.IsMain && wt.Path == reusedPath {
+					staleChild = true
+				}
+			}
+			if r.WorktreeCount != 1 {
+				t.Fatalf("old parent WorktreeCount = %d, want 1", r.WorktreeCount)
+			}
+		}
+	}
+	if !foundIndependent || staleChild {
+		t.Fatalf("reused path cache state invalid: foundIndependent=%v staleChild=%v cached=%+v", foundIndependent, staleChild, cached)
+	}
+}

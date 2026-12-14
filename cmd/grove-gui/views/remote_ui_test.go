@@ -945,7 +945,7 @@ func TestSettingsHostsInPaneMasterDetailNoStackedModal(t *testing.T) {
 	cfg := config.Default()
 	cfg.Roots = []string{"/work"}
 	cfg.Hosts = []config.HostConfig{
-		{ID: "build-01", Name: "Build 01", Kind: config.HostKindSSH, Enabled: true, SSHTarget: "dev@build-01", Roots: []string{"/srv/work"}},
+		{ID: "build-01", Name: "Build 01", Kind: config.HostKindSSH, Enabled: true, SSHTarget: "dev@build-01", Roots: []string{"/srv/work"}, HiddenRepos: []string{"/srv/work/legacy"}},
 	}
 	vm := sampleViewModel()
 	vm.SettingsOpen = true
@@ -1045,6 +1045,29 @@ func TestSettingsHostsInPaneMasterDetailNoStackedModal(t *testing.T) {
 	v6Click(t, tester, "Back to Hosts & Roots")
 	if state.Peek().AddComputer != nil {
 		t.Fatal("Back to Hosts & Roots did not pop detail view")
+	}
+
+	// 3. Disabled host keeps Hidden on this host in Settings detail even when workspace vm.HiddenEntries is empty,
+	//    shows Disabled status, and labels primary save action "Save Changes" (not "Save & Probe").
+	disabledVM := *state.Peek()
+	disabledCfg := disabledVM.Config.Clone()
+	disabledCfg.Hosts[0].Enabled = false
+	disabledVM.Config = &disabledCfg
+	disabledVM.Hosts = disabledVM.Hosts[:1]
+	disabledVM.HiddenEntries = nil
+	state.Set(&disabledVM)
+	tester.Frame()
+	if !tester.HasText("Disabled") {
+		t.Fatal("disabled host badge missing in Settings -> Hosts & Roots")
+	}
+	v6Click(t, tester, "Edit build-01")
+	if !tester.HasText("Save Changes") || tester.HasText("Save & Probe") {
+		t.Fatal("disabled SSH host edit button must be labeled Save Changes, not Save & Probe")
+	}
+	panel, _ = tester.AccessByRole(ui.RoleDialog, "Settings")
+	tester.Scroll(ui.Point{X: panel.Bounds.X + panel.Bounds.W - 30, Y: panel.Bounds.Y + panel.Bounds.H/2}, 0, 500)
+	if !tester.HasText("Hidden on this host") || !tester.HasText("legacy") {
+		t.Fatal("disabled host Hidden on this host section missing from Settings detail")
 	}
 }
 

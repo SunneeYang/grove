@@ -931,7 +931,7 @@ func TestFetchHostVisibilityFilteringAndSyncConfigNoReconnect(t *testing.T) {
 
 func sshTestManager(t *testing.T, factory func() *ssh.Bootstrapper) (*runtime.Manager, config.HostConfig) {
 	t.Helper()
-	hc := config.HostConfig{ID: "linux", Kind: config.HostKindSSH, SSHTarget: "linux", AllowAutoStart: true}
+	hc := config.HostConfig{ID: "linux", Kind: config.HostKindSSH, Enabled: true, SSHTarget: "linux", AllowAutoStart: true}
 	cfg := config.Default()
 	cfg.Hosts = []config.HostConfig{hc}
 	mgr := runtime.NewManager(runtime.Options{Config: cfg, ClientVersion: "0.5.0", BootstrapperFactory: factory})
@@ -1049,5 +1049,307 @@ func TestSSHCancelAtHandoff(t *testing.T) {
 				t.Fatalf("handoff: err=%v reaped=%t status=%s", err, reaped.Load(), snap.Status)
 			}
 		})
+	}
+}
+
+func TestHostSnapshotIsDisabledIndependentOfStatus(t *testing.T) {
+	directDisabled := runtime.HostSnapshot{
+		Meta:   app.HostMeta{ID: "dev", Kind: app.HostKindSSH},
+		Config: config.HostConfig{ID: "dev", Kind: config.HostKindSSH, Enabled: false},
+		Status: app.HostOnline,
+	}
+	if !directDisabled.IsDisabled() {
+		t.Fatal("expected disabled direct host to report IsDisabled regardless of Status")
+	}
+	localSnap := runtime.HostSnapshot{IsLocal: true, Meta: app.HostMeta{ID: app.LocalHostID}}
+	if localSnap.IsDisabled() {
+		t.Fatal("local snapshot must not report IsDisabled")
+	}
+	relaySnap := runtime.HostSnapshot{
+		Meta:   app.HostMeta{ID: runtime.RelayHostID("mac", "dev"), RelayParentID: "mac"},
+		Status: app.HostOffline,
+	}
+	if relaySnap.IsDisabled() {
+		t.Fatal("relayed host snapshot must not report IsDisabled")
+	}
+	emptyCfgSnap := runtime.HostSnapshot{
+		Meta:   app.HostMeta{ID: "dev"},
+		Status: app.HostOffline,
+	}
+	if emptyCfgSnap.IsDisabled() {
+		t.Fatal("snapshot with empty Config.ID must not report IsDisabled")
+	}
+}
+
+func TestUpgradeHostDisabledAndConcurrentDisable(t *testing.T) {
+	t.Run("already-disabled", func(t *testing.T) {
+		var starts atomic.Int32
+		runner := &fakeSSHRunner{remoteVersion: "0.7.0", remoteProtocol: rpc.ProtocolVersion}
+		runner.start = func(ctx context.Context) *ssh.SessionPipe {
+			starts.Add(1)
+			return sshTestPipe(ctx, func() {}, func() error { return nil })
+		}
+		mgr, hc := sshTestManager(t, func() *ssh.Bootstrapper { return &ssh.Bootstrapper{Runner: runner} })
+		disabledCfg := config.Default()
+		hc.Enabled = false
+		disabledCfg.Hosts = []config.HostConfig{hc}
+		mgr.SyncConfig(disabledCfg)
+
+		err := mgr.UpgradeHost(t.Context(), hc.ID)
+		if err == nil || !strings.Contains(err.Error(), "disabled") {
+			t.Fatalf("UpgradeHost(disabled) = %v, want disabled error", err)
+		}
+		if starts.Load() != 0 || mgr.ServicesForHost(hc.ID) != nil {
+			t.Fatalf("disabled UpgradeHost started SSH or left live services: starts=%d live=%v", starts.Load(), mgr.ServicesForHost(hc.ID) != nil)
+		}
+	})
+
+	t.Run("disabled-during-connect", func(t *testing.T) {
+		enteredHello, releaseHello := make(chan struct{}), make(chan struct{})
+		var reaped atomic.Bool
+		runner := &fakeSSHRunner{remoteVersion: "0.7.0", remoteProtocol: rpc.ProtocolVersion}
+		runner.start = func(ctx context.Context) *ssh.SessionPipe {
+			return sshTestPipe(ctx, func() {
+				select {
+				case <-enteredHello:
+				default:
+					close(enteredHello)
+				}
+				<-releaseHello
+			}, func() error {
+				reaped.Store(true)
+				return nil
+			})
+		}
+		mgr, hc := sshTestManager(t, func() *ssh.Bootstrapper { return &ssh.Bootstrapper{Runner: runner} })
+		unblock := sync.OnceFunc(func() { close(releaseHello) })
+		defer unblock()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- mgr.UpgradeHost(t.Context(), hc.ID)
+		}()
+
+		select {
+		case <-enteredHello:
+		case <-time.After(3 * time.Second):
+			t.Fatal("UpgradeHost did not reach SSH Hello")
+		}
+
+		disabledCfg := config.Default()
+		hcDisabled := hc
+		hcDisabled.Enabled = false
+		disabledCfg.Hosts = []config.HostConfig{hcDisabled}
+		mgr.SyncConfig(disabledCfg)
+		unblock()
+
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("UpgradeHost succeeded after concurrent disable")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("UpgradeHost did not finish after concurrent disable")
+		}
+
+		snap, ok := mgr.Snapshot(hc.ID)
+		if !ok || !snap.IsDisabled() || snap.Status != app.HostOffline || mgr.ServicesForHost(hc.ID) != nil || !reaped.Load() {
+			t.Fatalf("concurrent disable leaked upgraded session: ok=%v snap=%+v live=%v reaped=%v",
+				ok, snap, mgr.ServicesForHost(hc.ID) != nil, reaped.Load())
+		}
+	})
+
+	t.Run("disabled-while-old-session-closes", func(t *testing.T) {
+		closing, releaseClose := make(chan struct{}), make(chan struct{})
+		var starts atomic.Int32
+		runner := &fakeSSHRunner{remoteVersion: "0.7.0", remoteProtocol: rpc.ProtocolVersion}
+		runner.start = func(ctx context.Context) *ssh.SessionPipe {
+			first := starts.Add(1) == 1
+			return sshTestPipe(ctx, func() {}, func() error {
+				if first {
+					select {
+					case <-closing:
+					default:
+						close(closing)
+					}
+					<-releaseClose
+				}
+				return nil
+			})
+		}
+		mgr, hc := sshTestManager(t, func() *ssh.Bootstrapper { return &ssh.Bootstrapper{Runner: runner} })
+		unblock := sync.OnceFunc(func() { close(releaseClose) })
+		defer unblock()
+
+		if err := mgr.UpgradeHost(t.Context(), hc.ID); err != nil {
+			t.Fatalf("initial UpgradeHost: %v", err)
+		}
+		runner.mu.Lock()
+		runsBefore := len(runner.runCommands)
+		runner.mu.Unlock()
+
+		done := make(chan error, 1)
+		go func() {
+			done <- mgr.UpgradeHost(t.Context(), hc.ID)
+		}()
+
+		select {
+		case <-closing:
+		case <-time.After(3 * time.Second):
+			t.Fatal("second UpgradeHost did not start closing old session")
+		}
+
+		// Disable while old session Close() is blocked, then release Close().
+		disabledCfg := config.Default()
+		hcDisabled := hc
+		hcDisabled.Enabled = false
+		disabledCfg.Hosts = []config.HostConfig{hcDisabled}
+		mgr.SyncConfig(disabledCfg)
+		unblock()
+
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("UpgradeHost succeeded after disable during old session close")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("UpgradeHost did not finish after releasing old session close")
+		}
+
+		runner.mu.Lock()
+		runsAfter := len(runner.runCommands)
+		runner.mu.Unlock()
+		if runsAfter != runsBefore || starts.Load() != 1 || mgr.ServicesForHost(hc.ID) != nil {
+			t.Fatalf("UpgradeHost invoked SSH after disable during old session close: runs=%d->%d starts=%d live=%v",
+				runsBefore, runsAfter, starts.Load(), mgr.ServicesForHost(hc.ID) != nil)
+		}
+	})
+
+	t.Run("caller-canceled-while-old-session-closes", func(t *testing.T) {
+		closing, releaseClose := make(chan struct{}), make(chan struct{})
+		var starts atomic.Int32
+		runner := &fakeSSHRunner{remoteVersion: "0.7.0", remoteProtocol: rpc.ProtocolVersion}
+		runner.start = func(ctx context.Context) *ssh.SessionPipe {
+			first := starts.Add(1) == 1
+			return sshTestPipe(ctx, func() {}, func() error {
+				if first {
+					select {
+					case <-closing:
+					default:
+						close(closing)
+					}
+					<-releaseClose
+				}
+				return nil
+			})
+		}
+		mgr, hc := sshTestManager(t, func() *ssh.Bootstrapper { return &ssh.Bootstrapper{Runner: runner} })
+		unblock := sync.OnceFunc(func() { close(releaseClose) })
+		defer unblock()
+
+		// Already-canceled caller must fail before stopping an active session.
+		if err := mgr.UpgradeHost(t.Context(), hc.ID); err != nil {
+			t.Fatalf("initial UpgradeHost: %v", err)
+		}
+		initialSvc := mgr.ServicesForHost(hc.ID)
+		canceledCtx, cancelNow := context.WithCancel(t.Context())
+		cancelNow()
+		if err := mgr.UpgradeHost(canceledCtx, hc.ID); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-canceled UpgradeHost = %v, want context.Canceled", err)
+		}
+		if mgr.ServicesForHost(hc.ID) != initialSvc {
+			t.Fatal("pre-canceled UpgradeHost tore down healthy session")
+		}
+
+		runner.mu.Lock()
+		runsBefore := len(runner.runCommands)
+		runner.mu.Unlock()
+
+		// Cancel ONLY the caller's request while old session Close() is blocked (host stays enabled).
+		reqCtx, cancelReq := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- mgr.UpgradeHost(reqCtx, hc.ID)
+		}()
+
+		select {
+		case <-closing:
+		case <-time.After(3 * time.Second):
+			t.Fatal("second UpgradeHost did not start closing old session")
+		}
+
+		cancelReq()
+		unblock()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller-canceled UpgradeHost = %v, want context.Canceled", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("caller-canceled UpgradeHost did not return")
+		}
+
+		runner.mu.Lock()
+		runsAfter := len(runner.runCommands)
+		runner.mu.Unlock()
+		snap, ok := mgr.Snapshot(hc.ID)
+		if !ok || snap.Status != app.HostError || snap.LastError == "" || mgr.ServicesForHost(hc.ID) != nil {
+			t.Fatalf("caller-canceled UpgradeHost left invalid host state: ok=%v status=%s err=%q live=%v",
+				ok, snap.Status, snap.LastError, mgr.ServicesForHost(hc.ID) != nil)
+		}
+		if runsAfter != runsBefore || starts.Load() != 1 {
+			t.Fatalf("caller-canceled UpgradeHost still probed/started SSH: runs=%d->%d starts=%d",
+				runsBefore, runsAfter, starts.Load())
+		}
+
+		// Subsequent manual ReconnectHost must recover back to HostOnline.
+		mgr.ReconnectHost(hc.ID)
+		waitUntil(t, 3*time.Second, "manual reconnect recovers after canceled upgrade", func() bool {
+			s, ok := mgr.Snapshot(hc.ID)
+			return ok && s.Status == app.HostOnline && mgr.ServicesForHost(hc.ID) != nil
+		})
+	})
+}
+
+func TestConnectOneShotRejectsDisabledHost(t *testing.T) {
+	var starts atomic.Int32
+	runner := &fakeSSHRunner{remoteVersion: "0.7.0", remoteProtocol: rpc.ProtocolVersion}
+	runner.start = func(ctx context.Context) *ssh.SessionPipe {
+		starts.Add(1)
+		return sshTestPipe(ctx, func() {}, func() error { return nil })
+	}
+	mgr := runtime.NewManager(runtime.Options{
+		Config:        config.Default(),
+		ClientVersion: "0.7.0",
+		BootstrapperFactory: func() *ssh.Bootstrapper {
+			return &ssh.Bootstrapper{Runner: runner}
+		},
+	})
+	defer mgr.Close()
+
+	disabledSSH := config.HostConfig{
+		ID:             "dev",
+		Kind:           config.HostKindSSH,
+		Enabled:        false,
+		SSHTarget:      "dev@linux-dev",
+		AllowAutoStart: true,
+	}
+	if _, _, _, err := mgr.ConnectOneShot(t.Context(), disabledSSH); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("ConnectOneShot(disabled SSH) = %v, want disabled error", err)
+	}
+	if starts.Load() != 0 {
+		t.Fatalf("ConnectOneShot(disabled SSH) started %d processes", starts.Load())
+	}
+
+	disabledPeer := config.HostConfig{
+		ID:              "mac-peer",
+		Kind:            config.HostKindPeer,
+		Enabled:         false,
+		Address:         "127.0.0.1:29418",
+		CertFingerprint: "sha256:" + strings.Repeat("aa", 32),
+	}
+	if _, _, _, err := mgr.ConnectOneShot(t.Context(), disabledPeer); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("ConnectOneShot(disabled Peer) = %v, want disabled error", err)
 	}
 }

@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -14,8 +15,14 @@ import (
 	"grove/internal/core/model"
 	"grove/internal/remote/netscan"
 	"grove/internal/remote/peer"
+	"grove/internal/remote/rpc"
 	"grove/internal/remote/ssh"
 )
+
+// IsPermissionDenied reports whether err is a remote RPC permission-denied error.
+func IsPermissionDenied(err error) bool {
+	return errors.Is(err, rpc.ErrPermissionDenied)
+}
 
 // LocalHostDisplayName returns a friendly name for this machine (hostname trimmed of ".local",
 // falling back to an OS-appropriate label).

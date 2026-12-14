@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,24 +39,57 @@ func (m *Manager) ProbeSSH(ctx context.Context, hc config.HostConfig) (ssh.Probe
 
 // UpgradeHost forces a fresh SSH probe/upgrade/connect flow for a configured Linux SSH host.
 func (m *Manager) UpgradeHost(ctx context.Context, hostID string) error {
-	hc, ok := m.HostConfig(hostID)
+	if m.remoteOnly {
+		return errPeerOnly
+	}
+	initialHC, ok := m.HostConfig(hostID)
 	if !ok {
 		return fmt.Errorf("host %q not found in configuration", hostID)
 	}
-	if !strings.EqualFold(strings.TrimSpace(hc.Kind), config.HostKindSSH) {
+	if !strings.EqualFold(strings.TrimSpace(initialHC.Kind), config.HostKindSSH) {
 		return fmt.Errorf("host %q is not an SSH host", hostID)
 	}
-	if err := ssh.ValidateHostConfig(hc); err != nil {
+	if !initialHC.Enabled {
+		return fmt.Errorf("host %q is disabled; enable it before upgrading", hostID)
+	}
+	if err := ssh.ValidateHostConfig(initialHC); err != nil {
 		return err
 	}
 	if ctx == nil {
 		ctx = m.ctx
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	hc, ok := m.hostConfigLocked(hostID)
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("host %q not found in configuration", hostID)
+	}
+	if !strings.EqualFold(strings.TrimSpace(hc.Kind), config.HostKindSSH) {
+		m.mu.Unlock()
+		return fmt.Errorf("host %q is not an SSH host", hostID)
+	}
+	if !hc.Enabled {
+		m.mu.Unlock()
+		return fmt.Errorf("host %q is disabled; enable it before upgrading", hostID)
+	}
+	if hc.SSHTarget != initialHC.SSHTarget || hc.RemoteBin != initialHC.RemoteBin ||
+		hc.UploadSource != initialHC.UploadSource || !slices.Equal(hc.Roots, initialHC.Roots) {
+		if err := ssh.ValidateHostConfig(hc); err != nil {
+			m.mu.Unlock()
+			return err
+		}
 	}
 	oldSess := m.stopHostLocked(hostID)
 	delete(m.hostRetrySec, hostID)
@@ -77,6 +111,10 @@ func (m *Manager) UpgradeHost(ctx context.Context, hostID string) error {
 	m.broadcastRelayHosts()
 	m.notifyHostsChanged()
 
+	if err := cmp.Or(hostCtx.Err(), ctx.Err()); err != nil {
+		m.finishSSHConnectError(hostID, rt, err)
+		return err
+	}
 	bs := m.newBootstrapper(m.callbacks.SSHConsent)
 	sess, err := m.connectSSHHost(ctx, rt, hc, bs)
 	if err != nil {
@@ -85,6 +123,11 @@ func (m *Manager) UpgradeHost(ctx context.Context, hostID string) error {
 
 	// Continue monitoring the upgraded SSH session for disconnects/reconnects.
 	m.mu.Lock()
+	if m.closed || m.hostRuntimes[hostID] != rt || hostCtx.Err() != nil {
+		m.mu.Unlock()
+		_ = sess.Close()
+		return context.Canceled
+	}
 	started := m.goLocked(func() {
 		m.monitorAndReconnectSSH(hostCtx, rt, hc, bs, sess)
 	})
@@ -101,6 +144,9 @@ func (m *Manager) UpgradeHost(ctx context.Context, hostID string) error {
 func (m *Manager) ConnectOneShot(ctx context.Context, hc config.HostConfig) (*app.Services, app.HostMeta, func(), error) {
 	if m.remoteOnly {
 		return nil, app.HostMeta{}, nil, errPeerOnly
+	}
+	if !hc.Enabled {
+		return nil, app.HostMeta{}, nil, fmt.Errorf("host %q is disabled; enable it before connecting", hc.ID)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -188,11 +234,40 @@ func (m *Manager) newBootstrapper(prompter ssh.ConsentPrompter) *ssh.Bootstrappe
 	}
 }
 
+func (m *Manager) finishSSHConnectError(hostID string, rt *hostRuntime, err error) {
+	if rt.ctx.Err() != nil {
+		return
+	}
+	status := app.HostError
+	if errors.Is(err, ssh.ErrConsentDeclined) || errors.Is(err, ssh.ErrInvalidTarget) {
+		status = app.HostOffline
+	}
+	m.setRemoteHostStatusIfCurrent(hostID, rt, status, err.Error(), 0)
+}
+
 func (m *Manager) connectSSHHost(ctx context.Context, rt *hostRuntime, hc config.HostConfig, bs *ssh.Bootstrapper) (*client.Session, error) {
-	connectCtx, connectCancel := context.WithCancel(ctx)
+	if err := cmp.Or(rt.ctx.Err(), ctx.Err()); err != nil {
+		m.finishSSHConnectError(hc.ID, rt, err)
+		return nil, err
+	}
+	var (
+		connectCtx    context.Context
+		connectCancel context.CancelFunc
+	)
+	if deadline, ok := ctx.Deadline(); ok {
+		connectCtx, connectCancel = context.WithDeadline(rt.ctx, deadline)
+	} else {
+		connectCtx, connectCancel = context.WithCancel(rt.ctx)
+	}
 	defer connectCancel()
-	stopHostWatch := context.AfterFunc(rt.ctx, connectCancel)
-	defer stopHostWatch()
+	if ctx != rt.ctx {
+		stopCallerWatch := context.AfterFunc(ctx, connectCancel)
+		defer stopCallerWatch()
+	}
+	if err := cmp.Or(rt.ctx.Err(), ctx.Err(), connectCtx.Err()); err != nil {
+		m.finishSSHConnectError(hc.ID, rt, err)
+		return nil, err
+	}
 	res, err := bs.Connect(connectCtx, hc)
 	var sess *client.Session
 	var svcs *app.Services
@@ -203,13 +278,7 @@ func (m *Manager) connectSSHHost(ctx context.Context, rt *hostRuntime, hc config
 		err = m.onRemoteHostConnected(ctx, hc.ID, rt, sess, svcs)
 	}
 	if err != nil {
-		if rt.ctx.Err() == nil {
-			status := app.HostError
-			if errors.Is(err, ssh.ErrConsentDeclined) || errors.Is(err, ssh.ErrInvalidTarget) {
-				status = app.HostOffline
-			}
-			m.setRemoteHostStatusIfCurrent(hc.ID, rt, status, err.Error(), 0)
-		}
+		m.finishSSHConnectError(hc.ID, rt, err)
 		return nil, err
 	}
 	return sess, nil

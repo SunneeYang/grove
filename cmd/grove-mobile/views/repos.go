@@ -32,7 +32,19 @@ func collectHostEntries(hosts []runtime.HostSnapshot, scopeHostID string) []repo
 		if scopeHostID != "" && h.Meta.ID != scopeHostID {
 			continue
 		}
+		secondaryPaths := make(map[string]bool)
 		for _, r := range h.Repos {
+			for _, wt := range r.Worktrees {
+				if wt.IsMain || wt.Path == r.Path || wt.IsPrunable {
+					continue
+				}
+				secondaryPaths[wt.Path] = true
+			}
+		}
+		for _, r := range h.Repos {
+			if secondaryPaths[r.Path] {
+				continue
+			}
 			out = append(out, repoEntry{
 				host:      h,
 				repo:      r,

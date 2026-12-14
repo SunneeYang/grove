@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +18,8 @@ import (
 	"grove/internal/config"
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
+	"grove/internal/core/model"
+	"grove/internal/core/workspace"
 	"grove/internal/remote/peer"
 	"grove/internal/remote/rpc"
 	remoteruntime "grove/internal/remote/runtime"
@@ -826,5 +830,394 @@ func TestToggleRemoteServerOffDuringWorkspaceSaveNeverRestartsPeerHost(t *testin
 	}
 	if !slices.Equal(loaded.Roots, []string{ws2}) {
 		t.Fatalf("saved Roots = %v, want [%s]", loaded.Roots, ws2)
+	}
+}
+
+type gatedProbeSSHRunner struct {
+	mu           sync.Mutex
+	runs         atomic.Int32
+	starts       atomic.Int32
+	gateTarget   string
+	entered      chan struct{}
+	release      chan struct{}
+	finished     chan struct{}
+	ignoreCancel bool
+}
+
+func (r *gatedProbeSSHRunner) Run(ctx context.Context, _ string, args []string, _ io.Reader) (ssh.CommandResult, error) {
+	cmd := ""
+	if len(args) > 0 {
+		cmd = args[len(args)-1]
+	}
+	r.mu.Lock()
+	gateTarget, entered, release, finished, ignoreCancel := r.gateTarget, r.entered, r.release, r.finished, r.ignoreCancel
+	r.mu.Unlock()
+	gated := gateTarget != "" && slices.Contains(args, gateTarget)
+	if !gated || !ignoreCancel {
+		if err := ctx.Err(); err != nil {
+			return ssh.CommandResult{}, err
+		}
+	}
+	r.runs.Add(1)
+	if strings.Contains(cmd, "uname -sm") {
+		if gated {
+			if entered != nil {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+			}
+			if release != nil {
+				if ignoreCancel {
+					<-release
+				} else {
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return ssh.CommandResult{}, ctx.Err()
+					}
+				}
+			}
+		}
+		return ssh.CommandResult{Stdout: []byte("Linux x86_64\n")}, nil
+	}
+	if strings.Contains(cmd, "command -v grove") || strings.Contains(cmd, "grove.sock") {
+		return ssh.CommandResult{Stdout: []byte("BIN:/usr/local/bin/grove\n")}, nil
+	}
+	if strings.Contains(cmd, "--protocol-info") {
+		if gated && finished != nil {
+			select {
+			case finished <- struct{}{}:
+			default:
+			}
+		}
+		return ssh.CommandResult{Stdout: []byte(`{"version":"0.7.0","protocol_version":1}`)}, nil
+	}
+	return ssh.CommandResult{}, nil
+}
+
+func (r *gatedProbeSSHRunner) Start(_ context.Context, _ string, _ []string) (*ssh.SessionPipe, error) {
+	r.starts.Add(1)
+	return nil, errors.New("offline test ssh stub")
+}
+
+func TestDisabledHostHiddenFromMainSidebarAndCannotReconnect(t *testing.T) {
+	ws, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfg := config.Default()
+	cfg.Roots = []string{ws}
+	cfg.Hosts = []config.HostConfig{{
+		ID:          "dev",
+		Name:        "Linux Dev",
+		Kind:        config.HostKindSSH,
+		Enabled:     true,
+		SSHTarget:   "dev@linux-dev",
+		Roots:       []string{"/srv/work"},
+		HiddenRepos: []string{"/srv/work/secret"},
+	}}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	probeRunner := &gatedProbeSSHRunner{}
+	bus := eventbus.New()
+	svcs := app.NewServices(cfg, bus)
+	ctrl := newControllerWithServices(cfg, bus, svcs, cfgPath, nil, nil, func(opts *remoteruntime.Options) {
+		opts.AuthStoreDir = filepath.Join(t.TempDir(), "auth-disabled")
+		opts.PeerStatusPollInterval = time.Hour
+		opts.BootstrapperFactory = func() *ssh.Bootstrapper {
+			return &ssh.Bootstrapper{Runner: probeRunner, ClientVersion: "0.7.0"}
+		}
+	})
+	t.Cleanup(ctrl.Close)
+
+	act := ctrl.Actions()
+	vm0 := ctrl.Snapshot()
+	if len(vm0.Hosts) != 2 || vm0.Hosts[1].Meta.ID != "dev" {
+		t.Fatalf("enabled host missing from main sidebar: %+v", vm0.Hosts)
+	}
+
+	// Select a repo on "dev" and scope to "dev", then disable it -> clears selection, scope, and workspace hidden list.
+	ctrl.update(func() bool {
+		repo := model.RepoSummary{Name: "api", Path: "/srv/work/api", Branch: "main"}
+		ctrl.setHostTargetLocked("dev", &repo, repo.Path)
+		return true
+	})
+	act.SetHostScope("dev")
+	act.ToggleRemoteHostEnabled("dev", false)
+	vm1 := ctrl.Snapshot()
+	if len(vm1.Hosts) != 1 || vm1.Hosts[0].Meta.ID != app.LocalHostID {
+		t.Fatalf("disabled host still visible in main sidebar: %+v", vm1.Hosts)
+	}
+	if vm1.HostScope != "" || vm1.SelectedHostID != app.LocalHostID || vm1.SelectedRepoPath != "" {
+		t.Fatalf("disable did not clear scope/selection: scope=%q host=%q repo=%q", vm1.HostScope, vm1.SelectedHostID, vm1.SelectedRepoPath)
+	}
+	if len(vm1.HiddenEntries) != 0 {
+		t.Fatalf("workspace HiddenEntries leaked disabled host entries: %+v", vm1.HiddenEntries)
+	}
+	if got := app.HiddenEntriesForHost("dev", vm1.Config); len(got) != 1 || got[0].Value != "/srv/work/secret" {
+		t.Fatalf("Settings HiddenEntriesForHost(dev) lost disabled host hidden repo: %+v", got)
+	}
+	if len(vm1.Config.Hosts) != 1 || vm1.Config.Hosts[0].Enabled {
+		t.Fatalf("disabled host missing from Config.Hosts: %+v", vm1.Config.Hosts)
+	}
+
+	// SetHostScope must reject a disabled host and keep workspace HiddenEntries empty.
+	act.SetHostScope("dev")
+	if vmScoped := ctrl.Snapshot(); vmScoped.HostScope != "" || len(vmScoped.HiddenEntries) != 0 {
+		t.Fatalf("SetHostScope accepted disabled host: scope=%q hidden=%+v", vmScoped.HostScope, vmScoped.HiddenEntries)
+	}
+
+	// openRemoteExternal must reject a disabled SSH host.
+	if err := ctrl.openRemoteExternal(context.Background(), "dev", "/srv/work/api", workspace.ToolTerminal, ""); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("openRemoteExternal(disabled) = %v, want disabled error", err)
+	}
+
+	// Editing a disabled SSH host via ProbeSSHHost must save without probing, re-enabling, or reconnecting.
+	waitForVM(t, ctrl, "manager synced disabled dev", func(views.ViewModel) bool {
+		snap, ok := ctrl.remoteMgr.Snapshot("dev")
+		return ok && snap.IsDisabled() && snap.Status == app.HostOffline
+	})
+	runsBefore := probeRunner.runs.Load()
+	startsBefore := probeRunner.starts.Load()
+	act.OpenEditComputer("dev")
+	edited := vm1.Config.Hosts[0]
+	edited.Name = "Renamed Disabled Dev"
+	edited.SSHTarget = "dev@renamed-disabled"
+	edited.Enabled = true // caller bug must not re-enable a disabled host
+	act.ProbeSSHHost(edited)
+	vmEdited := waitForVM(t, ctrl, "disabled SSH edit saved", func(vm views.ViewModel) bool {
+		return len(vm.Config.Hosts) == 1 && vm.Config.Hosts[0].Name == "Renamed Disabled Dev"
+	})
+	if vmEdited.Config.Hosts[0].Enabled {
+		t.Fatal("editing disabled SSH host re-enabled it")
+	}
+	if len(vmEdited.Hosts) != 1 {
+		t.Fatalf("editing disabled SSH host re-exposed it in sidebar: %+v", vmEdited.Hosts)
+	}
+	if probeRunner.runs.Load() != runsBefore || probeRunner.starts.Load() != startsBefore {
+		t.Fatalf("editing disabled SSH host invoked SSH: runs=%d->%d starts=%d->%d",
+			runsBefore, probeRunner.runs.Load(), startsBefore, probeRunner.starts.Load())
+	}
+
+	// ReconnectHost on a disabled host must be a no-op (never connects or re-exposes it).
+	act.ReconnectHost("dev")
+	if snap, ok := ctrl.remoteMgr.Snapshot("dev"); !ok || snap.Status != app.HostOffline || !snap.IsDisabled() {
+		t.Fatalf("ReconnectHost bypassed disabled host: ok=%v snap=%+v", ok, snap)
+	}
+	if vm2 := ctrl.Snapshot(); len(vm2.Hosts) != 1 {
+		t.Fatalf("disabled host reappeared in main sidebar after ReconnectHost: %+v", vm2.Hosts)
+	}
+
+	// Re-enabling "dev" brings it back into the main sidebar immediately.
+	act.ToggleRemoteHostEnabled("dev", true)
+	vm3 := ctrl.Snapshot()
+	if len(vm3.Hosts) != 2 || vm3.Hosts[1].Meta.ID != "dev" {
+		t.Fatalf("re-enabled host did not reappear in main sidebar: %+v", vm3.Hosts)
+	}
+
+	// Mid-probe disable: if user disables "dev" while ProbeSSHHost is in flight, the late callback keeps Enabled=false.
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	probeRunner.mu.Lock()
+	probeRunner.gateTarget, probeRunner.entered, probeRunner.release = "dev@mid-probe-host", entered, release
+	probeRunner.mu.Unlock()
+	act.OpenEditComputer("dev")
+	midEdit := vm3.Config.Hosts[0]
+	midEdit.Name = "Mid-Probe Disabled"
+	midEdit.SSHTarget = "dev@mid-probe-host"
+	act.ProbeSSHHost(midEdit)
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ProbeSSHHost did not enter runner")
+	}
+	act.ToggleRemoteHostEnabled("dev", false)
+	close(release)
+	vmMid := waitForVM(t, ctrl, "mid-probe disable edit completes", func(vm views.ViewModel) bool {
+		return len(vm.Config.Hosts) == 1 && vm.Config.Hosts[0].Name == "Mid-Probe Disabled"
+	})
+	if vmMid.Config.Hosts[0].Enabled || len(vmMid.Hosts) != 1 {
+		t.Fatalf("late ProbeSSHHost callback re-enabled disabled host: enabled=%v hosts=%+v", vmMid.Config.Hosts[0].Enabled, vmMid.Hosts)
+	}
+
+	// Mid-probe removal: if user removes "dev" while ProbeSSHHost is in flight, the late callback must not recreate it.
+	act.ToggleRemoteHostEnabled("dev", true)
+	entered2, release2 := make(chan struct{}, 1), make(chan struct{})
+	probeRunner.mu.Lock()
+	probeRunner.gateTarget, probeRunner.entered, probeRunner.release = "dev@remove-probe-host", entered2, release2
+	probeRunner.mu.Unlock()
+	act.OpenEditComputer("dev")
+	removeEdit := ctrl.Snapshot().Config.Hosts[0]
+	removeEdit.Name = "Should Not Resurrect"
+	removeEdit.SSHTarget = "dev@remove-probe-host"
+	act.ProbeSSHHost(removeEdit)
+	select {
+	case <-entered2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("second ProbeSSHHost did not enter runner")
+	}
+	act.RemoveRemoteHost("dev")
+	close(release2)
+	vmRemoved := waitForVM(t, ctrl, "mid-probe remove error surfaced", func(vm views.ViewModel) bool {
+		return vm.AddComputer != nil && !vm.AddComputer.Busy && vm.AddComputer.Error != ""
+	})
+	if len(vmRemoved.Config.Hosts) != 0 {
+		t.Fatalf("stale ProbeSSHHost recreated removed host: %+v", vmRemoved.Config.Hosts)
+	}
+}
+
+func TestLateSSHProbeDoesNotOverwriteReplacedHost(t *testing.T) {
+	ws, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfg := config.Default()
+	cfg.Roots = []string{ws}
+	cfg.Hosts = []config.HostConfig{{
+		ID:        "dev",
+		Name:      "dev",
+		Kind:      config.HostKindSSH,
+		Enabled:   true,
+		SSHTarget: "dev@initial",
+		Roots:     []string{"/srv/work"},
+	}}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	entered, release, finished := make(chan struct{}, 1), make(chan struct{}), make(chan struct{}, 1)
+	unblock := sync.OnceFunc(func() { close(release) })
+	probeRunner := &gatedProbeSSHRunner{
+		gateTarget:   "dev@obsolete",
+		entered:      entered,
+		release:      release,
+		finished:     finished,
+		ignoreCancel: true,
+	}
+	bus := eventbus.New()
+	svcs := app.NewServices(cfg, bus)
+	ctrl := newControllerWithServices(cfg, bus, svcs, cfgPath, nil, nil, func(opts *remoteruntime.Options) {
+		opts.AuthStoreDir = filepath.Join(t.TempDir(), "auth-replace")
+		opts.PeerStatusPollInterval = time.Hour
+		opts.BootstrapperFactory = func() *ssh.Bootstrapper {
+			return &ssh.Bootstrapper{Runner: probeRunner, ClientVersion: "0.7.0"}
+		}
+	})
+	closeCtrl := sync.OnceFunc(ctrl.Close)
+	t.Cleanup(closeCtrl)
+	// Defer unblock after registering closeCtrl so a failed assertion always unblocks
+	// the gated runner before ctrl.Close() waits on ctrl.jobs.
+	defer unblock()
+
+	act := ctrl.Actions()
+	act.OpenEditComputer("dev")
+	obsolete := ctrl.Snapshot().Config.Hosts[0]
+	obsolete.SSHTarget = "dev@obsolete"
+	act.ProbeSSHHost(obsolete)
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("obsolete ProbeSSHHost did not enter runner")
+	}
+
+	// Cancel edit modal, remove "dev", and add a replacement host reusing the same ID "dev".
+	act.CloseAddComputer()
+	act.RemoveRemoteHost("dev")
+	act.OpenAddComputer(views.AddComputerSSH)
+	act.ProbeSSHHost(config.HostConfig{
+		Name:      "dev",
+		Kind:      config.HostKindSSH,
+		Enabled:   true,
+		SSHTarget: "dev@replacement",
+		Roots:     []string{"/srv/new"},
+	})
+	waitForVM(t, ctrl, "replacement dev saved", func(vm views.ViewModel) bool {
+		return len(vm.Config.Hosts) == 1 && vm.Config.Hosts[0].ID == "dev" && vm.Config.Hosts[0].SSHTarget == "dev@replacement"
+	})
+
+	// Release the late obsolete probe, wait for its runner to finish, and drain all controller jobs
+	// via closeCtrl so both in-memory state and persisted config are deterministically settled.
+	unblock()
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("obsolete ProbeSSHHost did not finish runner after unblock")
+	}
+	closeCtrl()
+
+	vmAfter := ctrl.Snapshot()
+	if len(vmAfter.Config.Hosts) != 1 || vmAfter.Config.Hosts[0].SSHTarget != "dev@replacement" || !slices.Equal(vmAfter.Config.Hosts[0].Roots, []string{"/srv/new"}) {
+		t.Fatalf("late probe overwrote replacement host: %+v", vmAfter.Config.Hosts)
+	}
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if len(loaded.Hosts) != 1 || loaded.Hosts[0].SSHTarget != "dev@replacement" || !slices.Equal(loaded.Hosts[0].Roots, []string{"/srv/new"}) {
+		t.Fatalf("late probe overwrote persisted replacement host: %+v", loaded.Hosts)
+	}
+}
+
+func TestStaleSelectHostRepoRejectedAfterDisable(t *testing.T) {
+	ws, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	localRepo := initTempGitRepo(t, ws, "local-app", "README.md", "local\n")
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	cfg := config.Default()
+	cfg.Roots = []string{ws}
+	cfg.Hosts = []config.HostConfig{{
+		ID:        "dev",
+		Name:      "Linux Dev",
+		Kind:      config.HostKindSSH,
+		Enabled:   true,
+		SSHTarget: "dev@linux-dev",
+		Roots:     []string{"/srv/work"},
+	}}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	bus := eventbus.New()
+	svcs := app.NewServices(cfg, bus)
+	ctrl := newControllerWithServices(cfg, bus, svcs, cfgPath, nil, nil, func(opts *remoteruntime.Options) {
+		opts.AuthStoreDir = filepath.Join(t.TempDir(), "auth-stale-select")
+		opts.PeerStatusPollInterval = time.Hour
+		opts.BootstrapperFactory = func() *ssh.Bootstrapper {
+			return &ssh.Bootstrapper{Runner: offlineSSHRunner{}, ClientVersion: "0.7.0"}
+		}
+	})
+	t.Cleanup(ctrl.Close)
+
+	remoteRepo := model.RepoSummary{Name: "api", Path: "/srv/work/api", Branch: "main"}
+	ctrl.update(func() bool {
+		ctrl.repos = []model.RepoSummary{{Name: "local-app", Path: localRepo, Branch: "main"}}
+		ctrl.hostSnapshots = []remoteruntime.HostSnapshot{
+			{IsLocal: true, Meta: app.HostMeta{ID: app.LocalHostID, Kind: app.HostKindLocal}, Status: app.HostOnline, Repos: ctrl.repos},
+			{Meta: app.HostMeta{ID: "dev", Name: "Linux Dev", Kind: app.HostKindSSH}, Config: cfg.Hosts[0], Status: app.HostOnline, Repos: []model.RepoSummary{remoteRepo}},
+		}
+		ctrl.vm.Hosts = ctrl.buildHostSectionsLocked()
+		return true
+	})
+
+	act := ctrl.Actions()
+	act.SelectHostRepo("dev", remoteRepo.Path)
+	if vm := ctrl.Snapshot(); vm.SelectedHostID != "dev" || vm.SelectedRepoPath != remoteRepo.Path {
+		t.Fatalf("expected enabled dev repo selection, got host=%q repo=%q", vm.SelectedHostID, vm.SelectedRepoPath)
+	}
+
+	// Disable dev: even while stale raw hostSnapshots still holds dev's repos, SelectHostRepo("dev", ...) must be rejected
+	// and must not fall back to another host when an explicit hostID was passed.
+	act.ToggleRemoteHostEnabled("dev", false)
+	act.SelectHostRepo("dev", remoteRepo.Path)
+	act.SelectHostRepo("dev", localRepo)
+	vm := ctrl.Snapshot()
+	if vm.SelectedHostID != app.LocalHostID || vm.SelectedRepoPath != "" {
+		t.Fatalf("stale SelectHostRepo bypassed disabled host: host=%q repo=%q", vm.SelectedHostID, vm.SelectedRepoPath)
 	}
 }

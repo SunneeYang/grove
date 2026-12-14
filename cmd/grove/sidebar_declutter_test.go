@@ -256,6 +256,8 @@ func TestSidebarDeclutterMultiHostScopePinHiddenAndBatch(t *testing.T) {
 		{ID: "offline-box", Name: "Offline Box", Kind: config.HostKindSSH, Enabled: false, SSHTarget: "dev@off"},
 	}
 	m.remoteMgr.SyncConfig(m.cfg)
+	m.cfg.Hosts[0].Enabled = true
+	m.cfg.Hosts[1].Enabled = true
 	m.setHostRepos(groveapp.LocalHostID, append([]model.RepoSummary{localShared}, m.repos...))
 	localSnap, _ := m.remoteMgr.Snapshot(groveapp.LocalHostID)
 	m.Update(remoteHostsChangedMsg{
@@ -461,6 +463,12 @@ func TestHostSwitcherPickerTwelveHostsViewportAndBadges(t *testing.T) {
 		})
 	}
 	m.remoteMgr.SyncConfig(m.cfg)
+	for i := range m.cfg.Hosts {
+		m.cfg.Hosts[i].Enabled = true
+	}
+	for i := 1; i < len(snaps); i++ {
+		snaps[i].Config.Enabled = true
+	}
 	m.Update(remoteHostsChangedMsg{snapshots: snaps})
 	m.focus = paneWorkspaces
 

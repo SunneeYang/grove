@@ -1524,6 +1524,9 @@ func (m *app) scopeHostIDs() []string {
 	}
 	if m.cfg != nil {
 		for _, hc := range m.cfg.Hosts {
+			if !hc.Enabled {
+				continue
+			}
 			hid := strings.TrimSpace(hc.ID)
 			if hid != "" && hid != groveapp.LocalHostID && !seen[hid] {
 				seen[hid] = true
@@ -1560,12 +1563,17 @@ func (m *app) hiddenEntriesForScope() []groveapp.HiddenEntry {
 		return nil
 	}
 	if m.hasRemoteHosts() && m.hostScope != "" {
+		if m.hostScope != groveapp.LocalHostID {
+			if hc, ok := m.hostConfigByID(m.hostScope); ok && !hc.Enabled {
+				return nil
+			}
+		}
 		return groveapp.HiddenEntriesForHost(m.hostScope, m.cfg)
 	}
 	entries := groveapp.HiddenEntriesForHost(groveapp.LocalHostID, m.cfg)
 	if m.hasRemoteHosts() {
 		for _, hc := range m.cfg.Hosts {
-			if hc.ID == "" || hc.ID == groveapp.LocalHostID {
+			if !hc.Enabled || hc.ID == "" || hc.ID == groveapp.LocalHostID {
 				continue
 			}
 			entries = append(entries, groveapp.HiddenEntriesForHost(hc.ID, m.cfg)...)

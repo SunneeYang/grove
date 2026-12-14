@@ -16,7 +16,7 @@ import (
 	"grove/internal/core/history"
 	"grove/internal/core/lfs"
 	"grove/internal/core/model"
-	"grove/internal/remote/rpc"
+	remote "grove/internal/remote/runtime"
 )
 
 var errStale = errors.New("目标或改动已变化，请重新审阅")
@@ -256,7 +256,7 @@ func (c *Controller) readReview(watch bool) {
 		s.Loading = false
 		defer c.notify()
 		if err != nil {
-			if !watch && !c.retriedDeniedForSvc && errors.Is(err, rpc.ErrPermissionDenied) {
+			if !watch && !c.retriedDeniedForSvc && remote.IsPermissionDenied(err) {
 				if snap, ok := hostSnapshotByID(s.Hosts, t.Key.HostID); ok {
 					if snap.ScanGen == 0 {
 						c.pendingDeniedRetry = true

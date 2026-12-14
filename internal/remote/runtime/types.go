@@ -34,6 +34,12 @@ type HostSnapshot struct {
 	IsLocal        bool
 }
 
+// IsDisabled reports whether this snapshot represents a configured remote host
+// that has been explicitly disabled in config (kept in Settings, hidden from workspace views).
+func (s HostSnapshot) IsDisabled() bool {
+	return !s.IsLocal && s.Meta.RelayParentID == "" && s.Config.ID != "" && !s.Config.Enabled
+}
+
 // AskPassFunc handles reverse AskPass credential prompts causally bound to an active remote Git RPC.
 type AskPassFunc func(ctx context.Context, hostID, hostName, hostAction string, req gitexec.AskPassRequest) (gitexec.AskPassResponse, error)
 

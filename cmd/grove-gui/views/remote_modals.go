@@ -172,20 +172,21 @@ func remoteRootsEditor(palette settingsPalette, roots *ui.Signal[[]string], draf
 }
 
 type addComputerForm struct {
-	modal        AddComputerModal
-	mode         *ui.Signal[AddComputerMode]
-	invite       *ui.Signal[string]
-	displayName  *ui.Signal[string]
-	sshTarget    *ui.Signal[string]
-	rootsList    *ui.Signal[[]string]
-	rootDraft    *ui.Signal[string]
-	remoteBin    *ui.Signal[string]
-	uploadSource *ui.Signal[string]
-	showAdvanced *ui.Signal[bool]
-	localErr     *ui.Signal[string]
-	busy         func() bool
-	submitPeer   func()
-	submitSSH    func()
+	modal            AddComputerModal
+	mode             *ui.Signal[AddComputerMode]
+	invite           *ui.Signal[string]
+	displayName      *ui.Signal[string]
+	sshTarget        *ui.Signal[string]
+	rootsList        *ui.Signal[[]string]
+	rootDraft        *ui.Signal[string]
+	remoteBin        *ui.Signal[string]
+	uploadSource     *ui.Signal[string]
+	showAdvanced     *ui.Signal[bool]
+	localErr         *ui.Signal[string]
+	busy             func() bool
+	editHostDisabled func() bool
+	submitPeer       func()
+	submitSSH        func()
 }
 
 func newAddComputerForm(read func() *ViewModel, modal AddComputerModal, act Actions) *addComputerForm {
@@ -204,6 +205,17 @@ func newAddComputerForm(read func() *ViewModel, modal AddComputerModal, act Acti
 		busy: func() bool {
 			m := read().AddComputer
 			return m != nil && m.Busy
+		},
+		editHostDisabled: func() bool {
+			if modal.EditHostID == "" {
+				return false
+			}
+			for _, hc := range settingsConfig(read).Hosts {
+				if hc.ID == modal.EditHostID {
+					return !hc.Enabled
+				}
+			}
+			return false
 		},
 	}
 
@@ -255,7 +267,7 @@ func newAddComputerForm(read func() *ViewModel, modal AddComputerModal, act Acti
 			ID:           f.modal.EditHostID,
 			Name:         strings.TrimSpace(f.displayName.Peek()),
 			Kind:         config.HostKindSSH,
-			Enabled:      true,
+			Enabled:      !f.editHostDisabled(),
 			SSHTarget:    target,
 			Roots:        roots,
 			RemoteBin:    bin,
@@ -498,7 +510,11 @@ func (f *addComputerForm) renderPrimaryButton(p theme.Palette) {
 			ssh.ValidateUploadSource(strings.TrimSpace(f.uploadSource.Get())) != nil
 		label := "Probe Server"
 		if f.modal.EditHostID != "" {
-			label = "Save & Probe"
+			if f.editHostDisabled() {
+				label = "Save Changes"
+			} else {
+				label = "Save & Probe"
+			}
 		}
 		modalActionButton(p, label, BtnPrimary, disabled, f.submitSSH)
 	} else if f.modal.EditHostID != "" {
@@ -656,7 +672,9 @@ func settingsHostDetailPane(read func() *ViewModel, palette settingsPalette, act
 								s.Background(hostStatusColor(p, status)), s.NoShrink(true))
 							ui.Column().Style(s.Grow(1), s.MinWidth(140), s.Gap(1)).Children(func() {
 								statusText := strings.ToUpper(string(status[:1])) + string(status[1:])
-								if status == "" {
+								if hasCfg && !hc.Enabled {
+									statusText = "Disabled"
+								} else if status == "" {
 									statusText = "Offline"
 								}
 								ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
@@ -677,11 +695,11 @@ func settingsHostDetailPane(read func() *ViewModel, palette settingsPalette, act
 								)
 							}
 							actionButton(palette, "Reconnect", func() ButtonVariant { return BtnSecondary },
-								func() bool { return form.busy() || act.ReconnectHost == nil },
+								func() bool { return form.busy() || (hasCfg && !hc.Enabled) || act.ReconnectHost == nil },
 								func() { act.ReconnectHost(hostID) }).Style(s.Height(28))
 							if kind == app.HostKindSSH && versionBehind {
 								actionButton(palette, "Upgrade", func() ButtonVariant { return BtnSecondary },
-									func() bool { return form.busy() || act.UpgradeHost == nil },
+									func() bool { return form.busy() || (hasCfg && !hc.Enabled) || act.UpgradeHost == nil },
 									func() { act.UpgradeHost(hostID) }).Style(s.Height(28))
 							}
 						})
@@ -707,12 +725,7 @@ func settingsHostDetailPane(read func() *ViewModel, palette settingsPalette, act
 					ui.Column().Style(settingsCardStyle(palette), s.Padding(0, 18)).Children(func() {
 						ui.Dynamic(func() {
 							p := palette()
-							var entries []app.HiddenEntry
-							for _, e := range read().HiddenEntries {
-								if e.HostID == hostID {
-									entries = append(entries, e)
-								}
-							}
+							entries := app.HiddenEntriesForHost(hostID, settingsConfig(read))
 							if len(entries) == 0 {
 								ui.Box().Style(s.Padding(12, 0)).Children(func() {
 									settingsCaption(palette, "No hidden repositories or directories on this host.")

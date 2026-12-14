@@ -133,6 +133,9 @@ type Controller struct {
 	sshConsentID     uint64
 	sshConsentWait   *sshConsentWaiter
 	addComputerID    uint64
+	sshProbeSeq      uint64
+	sshProbeCancel   context.CancelFunc
+	hostEditGen      map[string]uint64
 }
 
 func (c *Controller) branchService() app.BranchService   { return c.services.Load().Branch }
@@ -575,8 +578,11 @@ func (c *Controller) repoOnHostLocked(hostID, path string) *model.RepoSummary {
 		}
 		return nil
 	}
+	if hc, ok := c.hostConfigLocked(hostID); ok && !hc.Enabled {
+		return nil
+	}
 	snap, ok := c.hostSnapshotLocked(hostID)
-	if !ok {
+	if !ok || c.isHostDisabledLocked(snap) {
 		return nil
 	}
 	for i := range snap.Repos {
@@ -1424,13 +1430,17 @@ func (c *Controller) selectTarget(repoPath, worktreePath string) {
 
 func (c *Controller) selectHostTarget(hostID, repoPath, worktreePath string) {
 	c.update(func() bool {
-		if hostID == "" {
+		explicitHost := hostID != ""
+		if !explicitHost {
 			hostID = c.selectedHostIDLocked()
 		}
 		repo := c.repoOnHostLocked(hostID, repoPath)
-		if repo == nil {
-			// Fallback: search other hosts if caller didn't specify hostID (e.g. batch report jump).
+		if repo == nil && !explicitHost {
+			// Fallback: search other hosts only when caller didn't specify hostID (e.g. batch report jump).
 			for _, snap := range c.hostSnapshots {
+				if c.isHostDisabledLocked(snap) {
+					continue
+				}
 				if r := c.repoOnHostLocked(snap.Meta.ID, repoPath); r != nil {
 					hostID = snap.Meta.ID
 					repo = r

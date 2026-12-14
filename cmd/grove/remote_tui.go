@@ -120,14 +120,35 @@ func (m *app) initHosts() {
 
 // ── Host Queries & Routing (delegated to remoteMgr) ───────────────────────────
 
+func (m *app) isHostDisabledOrRemoved(snap remoteruntime.HostSnapshot) bool {
+	if snap.IsLocal || snap.Meta.RelayParentID != "" {
+		return false
+	}
+	if m.cfg != nil && snap.Meta.ID != "" && snap.Meta.ID != groveapp.LocalHostID {
+		idx := slices.IndexFunc(m.cfg.Hosts, func(h config.HostConfig) bool { return h.ID == snap.Meta.ID })
+		if idx < 0 {
+			return true
+		}
+		return !m.cfg.Hosts[idx].Enabled
+	}
+	return snap.IsDisabled()
+}
+
 func (m *app) allHostSnapshots() []remoteruntime.HostSnapshot {
-	if len(m.hostSnapshots) > 0 {
-		return m.hostSnapshots
+	raw := m.hostSnapshots
+	if len(raw) == 0 && m.remoteMgr != nil {
+		raw = m.remoteMgr.Snapshots()
 	}
-	if m.remoteMgr != nil {
-		return m.remoteMgr.Snapshots()
+	if len(raw) == 0 {
+		return nil
 	}
-	return nil
+	out := make([]remoteruntime.HostSnapshot, 0, len(raw))
+	for _, snap := range raw {
+		if !m.isHostDisabledOrRemoved(snap) {
+			out = append(out, snap)
+		}
+	}
+	return out
 }
 
 func (m *app) hostSnapshot(hostID string) (remoteruntime.HostSnapshot, bool) {
@@ -142,10 +163,9 @@ func (m *app) hostSnapshot(hostID string) (remoteruntime.HostSnapshot, bool) {
 }
 
 func (m *app) hasRemoteHosts() bool {
-	return (m.remoteMgr != nil && m.remoteMgr.HasRemoteHosts()) ||
-		slices.ContainsFunc(m.hostSnapshots, func(s remoteruntime.HostSnapshot) bool {
-			return !s.IsLocal && s.Meta.ID != groveapp.LocalHostID
-		})
+	return slices.ContainsFunc(m.allHostSnapshots(), func(s remoteruntime.HostSnapshot) bool {
+		return !s.IsLocal && s.Meta.ID != groveapp.LocalHostID
+	})
 }
 
 func (m *app) isRemoteHost(hostID string) bool {
@@ -166,6 +186,9 @@ func (m *app) servicesForHost(hostID string) *groveapp.Services {
 	hid := hostIDOrLocal(hostID)
 	if hid == groveapp.LocalHostID && m.svc != nil {
 		return m.svc
+	}
+	if hc, ok := m.hostConfigByID(hid); ok && !hc.Enabled {
+		return nil
 	}
 	if m.remoteMgr != nil {
 		return m.remoteMgr.ServicesForHost(hid)
@@ -230,6 +253,9 @@ func (m *app) hostReposSlice(hostID string) []model.RepoSummary {
 	hid := hostIDOrLocal(hostID)
 	if hid == groveapp.LocalHostID {
 		return m.repos
+	}
+	if hc, ok := m.hostConfigByID(hid); ok && !hc.Enabled {
+		return nil
 	}
 	for i := range m.hostSnapshots {
 		if m.hostSnapshots[i].Meta.ID == hid {
@@ -321,8 +347,9 @@ func (m *app) clearHostHealth(hostID string) {
 }
 
 func (m *app) pruneRemovedHostUIState() {
-	active := make(map[string]bool, len(m.hostSnapshots))
-	for _, snap := range m.hostSnapshots {
+	visible := m.allHostSnapshots()
+	active := make(map[string]bool, len(visible))
+	for _, snap := range visible {
 		active[snap.Meta.ID] = true
 	}
 	if m.hostScope != "" && (!m.hasRemoteHosts() || !active[m.hostScope]) {
@@ -405,24 +432,29 @@ func (m *app) stopAllRemote() {
 }
 
 func (m *app) applyHostsSnapshot(msg remoteHostsChangedMsg) tea.Cmd {
-	if msg.seq > 0 && msg.seq < m.appliedHostSeq {
+	if msg.seq > 0 && msg.seq <= m.appliedHostSeq {
 		return nil
 	}
 	if msg.seq > 0 {
 		m.appliedHostSeq = msg.seq
 	}
 
+	snapshots := msg.snapshots
+	if msg.seq > 0 && m.remoteMgr != nil {
+		snapshots = m.remoteMgr.Snapshots()
+	}
+
 	prevRepos := make(map[string][]model.RepoSummary, len(m.hostSnapshots))
 	for _, snap := range m.hostSnapshots {
-		if !snap.IsLocal {
+		if !snap.IsLocal && !m.isHostDisabledOrRemoved(snap) {
 			prevRepos[snap.Meta.ID] = snap.Repos
 		}
 	}
 
 	activeHost := m.activeHostID()
 	reloadActive := false
-	for _, snap := range msg.snapshots {
-		if snap.IsLocal {
+	for _, snap := range snapshots {
+		if snap.IsLocal || m.isHostDisabledOrRemoved(snap) {
 			continue
 		}
 		if !reflect.DeepEqual(prevRepos[snap.Meta.ID], snap.Repos) {
@@ -434,7 +466,7 @@ func (m *app) applyHostsSnapshot(msg remoteHostsChangedMsg) tea.Cmd {
 		}
 	}
 
-	m.hostSnapshots = msg.snapshots
+	m.hostSnapshots = snapshots
 	m.pruneRemovedHostUIState()
 	m.rebuildRows()
 	m.syncActive()
@@ -579,6 +611,15 @@ func (m *app) upgradeHost(hostID string) tea.Cmd {
 	if m.remoteMgr == nil {
 		return nil
 	}
+	hc, ok := m.hostConfigByID(hid)
+	if !ok {
+		m.setNotice("Host "+hid+" is not in configuration", nil)
+		return nil
+	}
+	if !hc.Enabled {
+		m.setNotice(defaultText(hc.Name, hc.ID)+" is disabled — enable it in Settings → Hosts & Roots", nil)
+		return nil
+	}
 	ctx, mgr, name := m.ctx, m.remoteMgr, m.hostDisplayName(hid)
 	return func() tea.Msg {
 		if err := mgr.UpgradeHost(ctx, hid); err != nil {
@@ -683,6 +724,7 @@ func (m *app) applyRemoteConfigChanges(old, next *config.Config) tea.Cmd {
 	}
 
 	if hostsChanged {
+		m.appliedHostSeq = m.hostEventSeq.Load()
 		m.hostSnapshots = m.remoteMgr.Snapshots()
 		m.pruneRemovedHostUIState()
 		m.rebuildRows()
@@ -776,6 +818,10 @@ func (m *app) openSSHTerminal() tea.Cmd {
 	hc, ok := m.hostConfigByID(m.activeHostID())
 	if !ok || strings.ToLower(strings.TrimSpace(hc.Kind)) != config.HostKindSSH {
 		m.setNotice("SSH terminal is only available for Linux SSH hosts.", nil)
+		return nil
+	}
+	if !hc.Enabled {
+		m.setNotice(defaultText(hc.Name, hc.ID)+" is disabled — enable it in Settings → Hosts & Roots", nil)
 		return nil
 	}
 	if err := remotessh.ValidateTarget(hc.SSHTarget); err != nil {
@@ -1554,9 +1600,17 @@ func (m *app) openRemoteHostActions(parent *dialog, s *settingsState, idx int) {
 	if !hc.Enabled {
 		toggleLabel = "Enable host"
 	}
-	options := []string{"Edit host…", toggleLabel, "Reconnect now", "Disconnect", "Fetch all repos"}
-	if isSSH {
-		options = append(options, "Test SSH connection", "Upgrade remote binary")
+	liveEnabledFor := func(id string) bool {
+		live, ok := m.hostConfigByID(id)
+		return ok && live.Enabled
+	}
+	activeEnabled := hc.Enabled && liveEnabledFor(hc.ID)
+	options := []string{"Edit host…", toggleLabel}
+	if activeEnabled {
+		options = append(options, "Reconnect now", "Disconnect", "Fetch all repos")
+		if isSSH {
+			options = append(options, "Test SSH connection", "Upgrade remote binary")
+		}
 	}
 	options = append(options, "Remove host")
 
@@ -1582,14 +1636,34 @@ func (m *app) openRemoteHostActions(parent *dialog, s *settingsState, idx int) {
 			case toggleLabel:
 				s.next.Hosts[idx].Enabled = !s.next.Hosts[idx].Enabled
 			case "Reconnect now":
+				if !cur.Enabled || !liveEnabledFor(cur.ID) {
+					m.setNotice(defaultText(cur.Name, cur.ID)+" is disabled — enable it and press Ctrl+S to save", nil)
+					return nil
+				}
 				return m.reconnectHost(cur.ID)
 			case "Disconnect":
+				if !cur.Enabled || !liveEnabledFor(cur.ID) {
+					m.setNotice(defaultText(cur.Name, cur.ID)+" is disabled — enable it and press Ctrl+S to save", nil)
+					return nil
+				}
 				return m.disconnectHost(cur.ID)
 			case "Fetch all repos":
+				if !cur.Enabled || !liveEnabledFor(cur.ID) {
+					m.setNotice(defaultText(cur.Name, cur.ID)+" is disabled — enable it and press Ctrl+S to save", nil)
+					return nil
+				}
 				return m.fetchHost(cur.ID)
 			case "Test SSH connection":
+				if !cur.Enabled || !liveEnabledFor(cur.ID) {
+					m.setNotice(defaultText(cur.Name, cur.ID)+" is disabled — enable it and press Ctrl+S to save", nil)
+					return nil
+				}
 				return m.probeSSHHost(cur)
 			case "Upgrade remote binary":
+				if !cur.Enabled || !liveEnabledFor(cur.ID) {
+					m.setNotice(defaultText(cur.Name, cur.ID)+" is disabled — enable it and press Ctrl+S to save", nil)
+					return nil
+				}
 				return m.upgradeHost(cur.ID)
 			case "Remove host":
 				removed := cur.Name

@@ -415,6 +415,7 @@ func TestRemoteUplinkBlueCueAndSixTabSettings(t *testing.T) {
 		{ID: "build-01", Name: "build-01", Kind: config.HostKindSSH, Enabled: false, SSHTarget: "dev@build-01"},
 	}
 	m.remoteMgr.SyncConfig(m.cfg)
+	m.cfg.Hosts[0].Enabled = true
 	localSnap, _ := m.remoteMgr.Snapshot(groveapp.LocalHostID)
 	m.Update(remoteHostsChangedMsg{
 		snapshots: []remoteruntime.HostSnapshot{

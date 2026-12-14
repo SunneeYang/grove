@@ -211,14 +211,146 @@ func (p *WorkspaceProxy) replaceCached(repos []model.RepoSummary) {
 	p.mu.Unlock()
 }
 
+func declaredMainWorktreePath(repo model.RepoSummary) (string, bool) {
+	for _, wt := range repo.Worktrees {
+		if wt.IsMain && wt.Path != "" {
+			return wt.Path, true
+		}
+	}
+	return "", false
+}
+
+func worktreeInfoFromRefresh(repo model.RepoSummary, existing *model.WorktreeInfo) model.WorktreeInfo {
+	wtDirty := repo.StagedCount+repo.UnstagedCount+repo.UntrackedCount > 0
+	for _, rwt := range repo.Worktrees {
+		if !rwt.IsMain && rwt.Path == repo.Path {
+			if repo.LastError == "" {
+				rwt.IsDirty = wtDirty
+			}
+			return rwt
+		}
+	}
+	var wt model.WorktreeInfo
+	if existing != nil {
+		wt = *existing
+	} else {
+		wt.Path = repo.Path
+	}
+	if len(repo.Worktrees) == 0 && repo.LastError == "" {
+		wt.Branch = repo.Branch
+		wt.HeadSHA = repo.HeadSHA
+		wt.IsDetached = repo.Detached
+		wt.IsDirty = wtDirty
+		wt.IsPrunable = false
+	}
+	return wt
+}
+
+func (p *WorkspaceProxy) detachStaleChildLocked(childPath, keepParentPath string) {
+	for i := range p.cached {
+		if p.cached[i].Path == keepParentPath {
+			continue
+		}
+		wts := p.cached[i].Worktrees
+		for j := 0; j < len(wts); {
+			if !wts[j].IsMain && wts[j].Path == childPath {
+				if !wts[j].IsPrunable && p.cached[i].WorktreeCount > 0 {
+					p.cached[i].WorktreeCount--
+				}
+				wts = slices.Delete(wts, j, j+1)
+				continue
+			}
+			j++
+		}
+		p.cached[i].Worktrees = wts
+	}
+}
+
 func (p *WorkspaceProxy) upsertCached(repo model.RepoSummary) {
 	repo.Worktrees = slices.Clone(repo.Worktrees)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+
+	if mainPath, hasMain := declaredMainWorktreePath(repo); hasMain {
+		if mainPath == repo.Path {
+			// Full summary explicitly declares repo.Path as a main/independent repository.
+			// Detach any stale linked-worktree reference if this path was previously reused.
+			p.detachStaleChildLocked(repo.Path, repo.Path)
+			for i := range p.cached {
+				if p.cached[i].Path == repo.Path {
+					p.cached[i] = repo
+					return
+				}
+			}
+			p.cached = append(p.cached, repo)
+			return
+		}
+
+		// Full summary explicitly declares repo.Path as a linked worktree belonging to mainPath.
+		p.detachStaleChildLocked(repo.Path, mainPath)
+		parentIdx := -1
+		for i := range p.cached {
+			if p.cached[i].Path == mainPath {
+				parentIdx = i
+				break
+			}
+		}
+		if parentIdx >= 0 {
+			// Drop any stale top-level entry for repo.Path if an independent repo was replaced by a worktree.
+			for i := 0; i < len(p.cached); {
+				if i != parentIdx && p.cached[i].Path == repo.Path {
+					p.cached = slices.Delete(p.cached, i, i+1)
+					if i < parentIdx {
+						parentIdx--
+					}
+					continue
+				}
+				i++
+			}
+			for j := range p.cached[parentIdx].Worktrees {
+				wt := &p.cached[parentIdx].Worktrees[j]
+				if !wt.IsMain && wt.Path == repo.Path {
+					wasPrunable := wt.IsPrunable
+					*wt = worktreeInfoFromRefresh(repo, wt)
+					if wasPrunable && !wt.IsPrunable {
+						p.cached[parentIdx].WorktreeCount++
+					} else if !wasPrunable && wt.IsPrunable && p.cached[parentIdx].WorktreeCount > 0 {
+						p.cached[parentIdx].WorktreeCount--
+					}
+					return
+				}
+			}
+			wt := worktreeInfoFromRefresh(repo, nil)
+			p.cached[parentIdx].Worktrees = append(p.cached[parentIdx].Worktrees, wt)
+			if !wt.IsPrunable {
+				p.cached[parentIdx].WorktreeCount++
+			}
+			return
+		}
+	}
+
+	// Incomplete or error summary without a declared main worktree, or linked worktree whose parent is uncached.
 	for i := range p.cached {
 		if p.cached[i].Path == repo.Path {
 			p.cached[i] = repo
 			return
+		}
+	}
+	if len(repo.Worktrees) == 0 {
+		for i := range p.cached {
+			for j := range p.cached[i].Worktrees {
+				wt := &p.cached[i].Worktrees[j]
+				if !wt.IsMain && wt.Path == repo.Path {
+					if repo.LastError == "" {
+						wasPrunable := wt.IsPrunable
+						*wt = worktreeInfoFromRefresh(repo, wt)
+						if wasPrunable && !wt.IsPrunable {
+							p.cached[i].WorktreeCount++
+						}
+					}
+					return
+				}
+			}
 		}
 	}
 	p.cached = append(p.cached, repo)

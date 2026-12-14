@@ -13,6 +13,7 @@ import (
 	goRuntime "runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -511,19 +512,30 @@ func TestRejectUnknownPrompt(t *testing.T) {
 }
 
 type stubControllerRelayProvider struct {
+	mu     sync.Mutex
 	hosts  []rpc.RelayHostInfo
 	target server.RelayTarget
 }
 
 func (p *stubControllerRelayProvider) ListRelayHosts() []rpc.RelayHostInfo {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return slices.Clone(p.hosts)
 }
 
 func (p *stubControllerRelayProvider) ResolveRelayHost(targetID string) (server.RelayTarget, error) {
-	if targetID != p.target.ID {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.hosts) == 0 || targetID != p.target.ID {
 		return server.RelayTarget{}, rpc.ErrPermissionDenied
 	}
 	return p.target, nil
+}
+
+func (p *stubControllerRelayProvider) SetHosts(hosts []rpc.RelayHostInfo) {
+	p.mu.Lock()
+	p.hosts = slices.Clone(hosts)
+	p.mu.Unlock()
 }
 
 func TestRelayedHostPinPersistenceAndRemoveGuard(t *testing.T) {
@@ -580,30 +592,31 @@ func TestRelayedHostPinPersistenceAndRemoveGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ph, err := server.NewPeerHost(server.PeerHostConfig{
-		Config:     macCfg,
-		Store:      store,
-		ServerName: "Work Mac",
-		Version:    "0.7.0",
-		RelayProvider: &stubControllerRelayProvider{
-			hosts: []rpc.RelayHostInfo{{
-				ID:      "dev",
-				Name:    "Linux Dev",
-				OS:      "linux",
-				PathSep: "/",
-				Status:  string(app.HostOnline),
-				Online:  true,
-			}},
-			target: server.RelayTarget{
-				ID:       "dev",
-				Name:     "Linux Dev",
-				OS:       "linux",
-				PathSep:  "/",
-				Roots:    []string{linuxRoot},
-				Services: linuxSvcs,
-				Bus:      linuxBus,
-			},
+	relayProvider := &stubControllerRelayProvider{
+		hosts: []rpc.RelayHostInfo{{
+			ID:      "dev",
+			Name:    "Linux Dev",
+			OS:      "linux",
+			PathSep: "/",
+			Status:  string(app.HostOnline),
+			Online:  true,
+		}},
+		target: server.RelayTarget{
+			ID:       "dev",
+			Name:     "Linux Dev",
+			OS:       "linux",
+			PathSep:  "/",
+			Roots:    []string{linuxRoot},
+			Services: linuxSvcs,
+			Bus:      linuxBus,
 		},
+	}
+	ph, err := server.NewPeerHost(server.PeerHostConfig{
+		Config:        macCfg,
+		Store:         store,
+		ServerName:    "Work Mac",
+		Version:       "0.7.0",
+		RelayProvider: relayProvider,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -795,30 +808,31 @@ func TestRelayedOutsideRootWorktreeRecoversAfterPauseResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ph, err := server.NewPeerHost(server.PeerHostConfig{
-		Config:     macCfg,
-		Store:      store,
-		ServerName: "Work Mac",
-		Version:    "0.7.0",
-		RelayProvider: &stubControllerRelayProvider{
-			hosts: []rpc.RelayHostInfo{{
-				ID:      "dev",
-				Name:    "Linux Dev",
-				OS:      "linux",
-				PathSep: "/",
-				Status:  string(app.HostOnline),
-				Online:  true,
-			}},
-			target: server.RelayTarget{
-				ID:       "dev",
-				Name:     "Linux Dev",
-				OS:       "linux",
-				PathSep:  "/",
-				Roots:    []string{linuxRoot},
-				Services: linuxSvcs,
-				Bus:      linuxBus,
-			},
+	relayProvider := &stubControllerRelayProvider{
+		hosts: []rpc.RelayHostInfo{{
+			ID:      "dev",
+			Name:    "Linux Dev",
+			OS:      "linux",
+			PathSep: "/",
+			Status:  string(app.HostOnline),
+			Online:  true,
+		}},
+		target: server.RelayTarget{
+			ID:       "dev",
+			Name:     "Linux Dev",
+			OS:       "linux",
+			PathSep:  "/",
+			Roots:    []string{linuxRoot},
+			Services: linuxSvcs,
+			Bus:      linuxBus,
 		},
+	}
+	ph, err := server.NewPeerHost(server.PeerHostConfig{
+		Config:        macCfg,
+		Store:         store,
+		ServerName:    "Work Mac",
+		Version:       "0.7.0",
+		RelayProvider: relayProvider,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -882,5 +896,51 @@ func TestRelayedOutsideRootWorktreeRecoversAfterPauseResume(t *testing.T) {
 		if !sResumed.CanWrite || sResumed.Error != "" {
 			t.Fatalf("outside-root worktree did not recover after Pause/Resume: %+v", sResumed)
 		}
+		// Selecting an outside-root linked worktree must NOT duplicate it as a top-level entry in Repos.
+		for _, h := range sResumed.Hosts {
+			if h.Meta.ID == relayHostID && len(h.Repos) != 1 {
+				t.Fatalf("outside-root worktree duplicated in relay host Repos: got %d (%+v)", len(h.Repos), h.Repos)
+			}
+		}
+	}
+
+	// Pin the selected relayed worktree, then have Mac remove/disable the relayed host:
+	// Controller must clear Target/Repo/Changes/CanWrite while keeping persisted Pinned intact.
+	c.Actions().Pin(wtKey)
+	waitState(t, c, func(s State) bool { return s.Busy == "" && s.Pinned[wtKey] })
+	relayProvider.SetHosts(nil)
+	ph.Handler().CloseRelaySessions("dev")
+	ph.Handler().BroadcastRelayHosts(nil)
+	sCleared := waitState(t, c, func(s State) bool { return len(s.Hosts) == 1 })
+	if sCleared.Target.Key != (app.RepoKey{}) || sCleared.Repo.Path != "" || sCleared.CanWrite {
+		t.Fatalf("removing relayed host left stale selection: target=%+v repo=%q canWrite=%v", sCleared.Target.Key, sCleared.Repo.Path, sCleared.CanWrite)
+	}
+	if !sCleared.Pinned[wtKey] {
+		t.Fatalf("removing relayed host wiped persisted pin %+v", wtKey)
+	}
+}
+
+func TestOpenColdStartHidesDisabledPeer(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Hosts = []config.HostConfig{{
+		ID:              "mac-disabled",
+		Name:            "Disabled Mac",
+		Kind:            config.HostKindPeer,
+		Enabled:         false,
+		Address:         "127.0.0.1:29418",
+		CertFingerprint: "sha256:" + strings.Repeat("bb", 32),
+	}}
+	if err := config.Save(filepath.Join(dir, "config.toml"), cfg); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Open(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	if snap := c.Snapshot(); len(snap.Hosts) != 0 {
+		t.Fatalf("cold start leaked disabled Peer host into Snapshot().Hosts: %+v", snap.Hosts)
 	}
 }

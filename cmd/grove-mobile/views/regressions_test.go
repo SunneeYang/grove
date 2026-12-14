@@ -1584,3 +1584,104 @@ func TestRelayedLastRepoColdStartWaitsForParentMac(t *testing.T) {
 		t.Fatalf("expected auto-select of %+v once relay parent connected, got %+v", savedRelay, selected)
 	}
 }
+
+func TestRemovedHostClearsScopePendingTargetAndStaleSheets(t *testing.T) {
+	relayID := runtime.RelayHostID("mac-1", "dev")
+	devKey := app.RepoKey{HostID: relayID, Path: "/srv/linux-app"}
+	macHost := runtime.HostSnapshot{
+		Meta:   app.HostMeta{ID: "mac-1", Name: "Work Mac", OS: "darwin", Kind: app.HostKindPeer},
+		Status: app.HostOnline,
+		Repos:  []model.RepoSummary{{Path: "/Users/mac/app", Name: "mac-app"}},
+	}
+	devHost := runtime.HostSnapshot{
+		Meta: app.HostMeta{
+			ID:              relayID,
+			Name:            "Linux Dev",
+			OS:              "linux",
+			Kind:            app.HostKindSSH,
+			RelayParentID:   "mac-1",
+			RelayParentName: "Work Mac",
+		},
+		Status: app.HostOnline,
+		Repos:  []model.RepoSummary{{Path: devKey.Path, Name: "linux-app"}},
+	}
+
+	s0 := mobile.State{
+		Hosts:  []runtime.HostSnapshot{macHost, devHost},
+		Target: mobile.Target{Key: devKey, Branch: "main"},
+		Repo:   devHost.Repos[0],
+	}
+	st := views.NewUIState(true)
+	st.HostScope.Set(relayID)
+	st.PendingTarget.Set(devKey)
+	st.OpenSheet(views.SheetHosts, s0.Target)
+	st.SheetHostID = relayID
+	st.PushSheet(views.SheetHostDetail, s0.Target)
+	st.SyncFromState(s0)
+
+	// Mac disables dev -> dev vanishes from Hosts and Controller clears Target.
+	sRemoved := mobile.State{Hosts: []runtime.HostSnapshot{macHost}}
+	st.SyncFromState(sRemoved)
+
+	if st.HostScope.Peek() != "" {
+		t.Fatalf("HostScope remained on removed host %q", st.HostScope.Peek())
+	}
+	if st.PendingTarget.Peek() != (app.RepoKey{}) {
+		t.Fatalf("PendingTarget remained on removed host %+v", st.PendingTarget.Peek())
+	}
+	if !st.SheetOpen.Peek() || st.Sheet.Peek() != views.SheetHosts {
+		t.Fatalf("expected SheetHostDetail to pop back to SheetHosts, got open=%v sheet=%v", st.SheetOpen.Peek(), st.Sheet.Peek())
+	}
+
+	// Target-bound sheet (SheetCommit) closes cleanly when Target is cleared on removal.
+	st.OpenSheet(views.SheetCommit, s0.Target)
+	st.SyncFromState(sRemoved)
+	if st.SheetOpen.Peek() {
+		t.Fatalf("target-bound sheet stayed open after host removal: %v", st.Sheet.Peek())
+	}
+}
+
+func TestDrawerDeduplicatesOutsideLinkedWorktree(t *testing.T) {
+	mainPath := "/srv/linux-app"
+	wtPath := "/tmp/outside/feat-wt"
+	sDup := mobile.State{
+		Hosts: []runtime.HostSnapshot{{
+			Meta:   app.HostMeta{ID: "mac-1", Name: "Work Mac", OS: "darwin", Kind: app.HostKindPeer},
+			Status: app.HostOnline,
+			Repos: []model.RepoSummary{
+				{
+					Name: "linux-app",
+					Path: mainPath,
+					Worktrees: []model.WorktreeInfo{
+						{Path: mainPath, Branch: "main", IsMain: true},
+						{Path: wtPath, Branch: "feat/out", IsMain: false},
+					},
+				},
+				{
+					// Duplicate top-level entry for the same linked worktree path.
+					Name: "feat-wt",
+					Path: wtPath,
+					Worktrees: []model.WorktreeInfo{
+						{Path: mainPath, Branch: "main", IsMain: true},
+						{Path: wtPath, Branch: "feat/out", IsMain: false},
+					},
+				},
+			},
+		}},
+	}
+	sig := ui.NewSignalFunc(sDup, nil)
+	st := views.NewUIState(true)
+	st.DrawerOpen.Set(true)
+	tt := ui.NewTester(func() {
+		views.Root(sig.Get, mobile.Actions{}, st, views.PlatformHooks{})
+	}, 390, 844)
+	tt.Frame()
+
+	// "全部" chip badge must show 2 (main + 1 linked worktree), NOT 3!
+	if !tt.HasText("feat/out") || !tt.HasText("linux-app") {
+		t.Fatal("expected main repo and linked worktree in drawer")
+	}
+	if tt.HasText("feat-wt") {
+		t.Fatal("outside linked worktree leaked as duplicate top-level repo row")
+	}
+}

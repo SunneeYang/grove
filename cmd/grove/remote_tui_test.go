@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -130,6 +131,9 @@ func TestRemoteTUIMultiHostTreeIsolationGeometryAndKeys(t *testing.T) {
 		{ID: "other-box", Name: "other-box", Kind: config.HostKindPeer, Enabled: false, Address: "100.64.0.19:29418"},
 	}
 	m.remoteMgr.SyncConfig(m.cfg)
+	// Mark synthetic online hosts enabled in UI config after SyncConfig so no real dials occur.
+	m.cfg.Hosts[0].Enabled = true
+	m.cfg.Hosts[2].Enabled = true
 	m.setHostRepos(groveapp.LocalHostID, append(m.repos, localShared))
 
 	localHostSnap, _ := m.remoteMgr.Snapshot(groveapp.LocalHostID)
@@ -1070,5 +1074,157 @@ func TestRemoteTUIToggleRelayUpdatesLiveManagerAndRevokesSessions(t *testing.T) 
 	drain(t, m, cmd)
 	if got := m.remoteMgr.ListRelayHosts(); len(got) != 0 {
 		t.Fatalf("ListRelayHosts after combined listener+host+relay-off save = %+v, want empty", got)
+	}
+}
+
+func TestRemoteTUIDisabledHostHiddenFromMainList(t *testing.T) {
+	_, m := appFixture(t, "")
+	m.cfg.Hosts = []config.HostConfig{
+		{
+			ID:          "prod",
+			Name:        "Linux Prod",
+			Kind:        config.HostKindSSH,
+			Enabled:     true,
+			SSHTarget:   "ops@linux-prod",
+			HiddenRepos: []string{"/srv/prod-hidden"},
+		},
+		{
+			ID:          "dev",
+			Name:        "Linux Dev",
+			Kind:        config.HostKindSSH,
+			Enabled:     false,
+			SSHTarget:   "dev@linux-dev",
+			HiddenRepos: []string{"/srv/dev-hidden"},
+		},
+	}
+	m.remoteMgr = remoteruntime.NewManager(remoteruntime.Options{
+		Config:                 m.cfg,
+		LocalServices:          m.svc,
+		LocalBus:               m.bus,
+		ClientVersion:          "0.7.0",
+		AuthStoreDir:           filepath.Join(t.TempDir(), "auth-tui-disabled"),
+		PeerStatusPollInterval: time.Hour,
+	})
+	t.Cleanup(func() { m.remoteMgr.Close() })
+	m.hostSnapshots = m.remoteMgr.Snapshots()
+	m.rebuildRows()
+
+	// 1. Mixed hosts: enabled host stays visible, disabled host is hidden from main list, scope, and Hidden drawer.
+	if !m.hasRemoteHosts() {
+		t.Fatal("enabled remote host should keep multi-host main UI active")
+	}
+	visible := m.allHostSnapshots()
+	if len(visible) != 2 || visible[1].Meta.ID != "prod" {
+		t.Fatalf("allHostSnapshots = %+v, want [local, prod]", visible)
+	}
+	if scopes := m.scopeHostIDs(); !slices.Equal(scopes, []string{"", groveapp.LocalHostID, "prod"}) {
+		t.Fatalf("scopeHostIDs = %v, want [\"\", local, prod]", scopes)
+	}
+	hidden := m.hiddenEntriesForScope()
+	if len(hidden) != 1 || hidden[0].HostID != "prod" || hidden[0].Value != "/srv/prod-hidden" {
+		t.Fatalf("hiddenEntriesForScope leaked disabled host: %+v", hidden)
+	}
+
+	// 2. Stale callback carrying Enabled=true/HostOnline for disabled "dev" must not restore it.
+	staleDev := remoteruntime.HostSnapshot{
+		Meta:   groveapp.HostMeta{ID: "dev", Name: "Linux Dev", Kind: groveapp.HostKindSSH},
+		Config: config.HostConfig{ID: "dev", Name: "Linux Dev", Kind: config.HostKindSSH, Enabled: true},
+		Status: groveapp.HostOnline,
+		Repos:  []model.RepoSummary{{Name: "leaked", Path: "/srv/leaked"}},
+	}
+	staleSnaps := append(slices.Clone(m.hostSnapshots), staleDev)
+	m.Update(remoteHostsChangedMsg{seq: 0, snapshots: staleSnaps})
+	if scopes := m.scopeHostIDs(); slices.Contains(scopes, "dev") {
+		t.Fatalf("stale seq=0 callback restored disabled dev into scopeHostIDs: %v", scopes)
+	}
+	if got := m.hostReposSlice("dev"); len(got) != 0 {
+		t.Fatalf("hostReposSlice(dev) leaked repos for disabled host: %+v", got)
+	}
+
+	// 3. Delayed manager seq callback after applyRemoteConfigChanges disabling "prod" must not restore "prod".
+	preDisableSeq := m.hostEventSeq.Add(1)
+	oldCfg := m.cfg.Clone()
+	nextCfg := m.cfg.Clone()
+	nextCfg.Hosts[0].Enabled = false
+	m.cfg = &nextCfg
+	m.applyRemoteConfigChanges(&oldCfg, &nextCfg)
+	if m.hasRemoteHosts() {
+		t.Fatal("disabling last enabled host should hide remote main UI")
+	}
+	staleProd := remoteruntime.HostSnapshot{
+		Meta:   groveapp.HostMeta{ID: "prod", Name: "Linux Prod", Kind: groveapp.HostKindSSH},
+		Config: config.HostConfig{ID: "prod", Name: "Linux Prod", Kind: config.HostKindSSH, Enabled: true},
+		Status: groveapp.HostOnline,
+	}
+	m.Update(remoteHostsChangedMsg{seq: preDisableSeq, snapshots: []remoteruntime.HostSnapshot{m.hostSnapshots[0], staleProd}})
+	if m.hasRemoteHosts() || len(m.allHostSnapshots()) != 1 {
+		t.Fatalf("delayed pre-disable callback restored prod: hasRemote=%v visible=%+v", m.hasRemoteHosts(), m.allHostSnapshots())
+	}
+
+	// 4. Settings still lists disabled hosts, and host actions hide Reconnect/Upgrade/Disconnect/Fetch.
+	drain(t, m, m.openSettings(settingsHosts))
+	parent := m.dialog
+	s := parent.settings
+	found := false
+	for _, f := range m.settingsFields(s) {
+		if f.label == "[SSH] Linux Dev" && f.value == "disabled" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("disabled host missing from Settings -> Hosts & Roots: %+v", m.settingsFields(s))
+	}
+	m.openRemoteHostActions(parent, s, 1)
+	for _, forbidden := range []string{"Reconnect now", "Disconnect", "Fetch all repos", "Test SSH connection", "Upgrade remote binary"} {
+		if slices.Contains(m.dialog.paths, forbidden) {
+			t.Fatalf("disabled host action menu offered %q: %v", forbidden, m.dialog.paths)
+		}
+	}
+	for _, required := range []string{"Edit host…", "Enable host", "Remove host"} {
+		if !slices.Contains(m.dialog.paths, required) {
+			t.Fatalf("disabled host action menu missing %q: %v", required, m.dialog.paths)
+		}
+	}
+
+	// Draft-disabled host (enabled in live m.cfg, toggled off in unsaved draft) must also hide connection actions.
+	m.cfg.Hosts[0].Enabled = true
+	s.next.Hosts[0].Enabled = false
+	m.openRemoteHostActions(parent, s, 0)
+	if slices.Contains(m.dialog.paths, "Reconnect now") || slices.Contains(m.dialog.paths, "Upgrade remote binary") {
+		t.Fatalf("draft-disabled host action menu offered reconnect/upgrade: %v", m.dialog.paths)
+	}
+
+	// Draft-only enabled host (disabled in live m.cfg, toggled on in unsaved draft without Ctrl+S)
+	// must NOT expose runtime actions including Test SSH connection or Disconnect.
+	m.cfg.Hosts[1].Enabled = false
+	s.next.Hosts[1].Enabled = true
+	m.openRemoteHostActions(parent, s, 1)
+	for _, forbidden := range []string{"Reconnect now", "Disconnect", "Fetch all repos", "Test SSH connection", "Upgrade remote binary"} {
+		if slices.Contains(m.dialog.paths, forbidden) {
+			t.Fatalf("draft-only enabled host action menu offered %q before Ctrl+S save: %v", forbidden, m.dialog.paths)
+		}
+	}
+	s.next.Hosts[1].Enabled = false
+
+	// 5. Direct upgradeHost / openSSHTerminal / CLI dialHostForCLI must refuse disabled host.
+	m.active = repoRow{hostID: "dev", repo: &model.RepoSummary{Path: "/srv/app"}}
+	if cmd := m.upgradeHost("dev"); cmd != nil {
+		t.Fatal("upgradeHost(disabled) returned non-nil command")
+	}
+	if cmd := m.openSSHTerminal(); cmd != nil {
+		t.Fatal("openSSHTerminal(disabled) returned non-nil command")
+	}
+	cliCfg := config.Default()
+	cliCfg.Hosts = []config.HostConfig{{
+		ID:             "dev",
+		Name:           "Linux Dev",
+		Kind:           config.HostKindSSH,
+		Enabled:        false,
+		SSHTarget:      "dev@linux-dev",
+		AllowAutoStart: true,
+	}}
+	if _, _, err := dialHostForCLI(context.Background(), cliCfg, "dev", eventbus.New()); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("dialHostForCLI(disabled) = %v, want disabled error", err)
 	}
 }

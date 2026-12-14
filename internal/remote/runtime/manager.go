@@ -425,11 +425,11 @@ func (m *Manager) syncConfig(cfg *config.Config, preserveRemoteServer bool) {
 		})
 
 		if !hc.Enabled {
-			if prev.Enabled || m.hostRuntimes[hc.ID] != nil || m.remoteSessions[hc.ID] != nil {
+			if prev.Enabled || m.hostRuntimes[hc.ID] != nil || m.remoteSessions[hc.ID] != nil || len(m.relayOrder[hc.ID]) > 0 {
 				if sess := m.stopHostLocked(hc.ID); sess != nil {
 					sessionsToClose = append(sessionsToClose, sess)
 				}
-				if childSessions, _ := m.stopRelayedChildrenLocked(hc.ID, false); len(childSessions) > 0 {
+				if childSessions, _ := m.stopRelayedChildrenLocked(hc.ID, true); len(childSessions) > 0 {
 					sessionsToClose = append(sessionsToClose, childSessions...)
 				}
 				wasSSH := strings.EqualFold(strings.TrimSpace(prev.Kind), config.HostKindSSH)
@@ -615,6 +615,9 @@ func (m *Manager) Snapshots() []HostSnapshot {
 		}
 		if sess, ok := m.hosts.Get(hc.ID); ok {
 			out = append(out, m.buildSnapshot(sess, hc, retryCopy[hc.ID]))
+		}
+		if !hc.Enabled {
+			continue
 		}
 		for _, rid := range relayOrderCopy[hc.ID] {
 			if rsess, ok := m.hosts.Get(rid); ok {
@@ -809,7 +812,7 @@ func (m *Manager) reconnect(hostID string, expected *client.Session) {
 		m.notifyHostsChanged()
 		return
 	}
-	if m.paused || (expected != nil && m.remoteSessions[hid] != expected) {
+	if !hc.Enabled || m.paused || (expected != nil && m.remoteSessions[hid] != expected) {
 		m.mu.Unlock()
 		return
 	}

@@ -557,8 +557,27 @@ func (c *Controller) revokePairedClient(fp string) {
 
 // ── Add / Edit / Remove Remote Computer ──────────────────────────────────────
 
+func (c *Controller) cancelSSHProbeLocked() {
+	c.sshProbeSeq++
+	if c.sshProbeCancel != nil {
+		c.sshProbeCancel()
+		c.sshProbeCancel = nil
+	}
+}
+
+func (c *Controller) bumpHostEditGenLocked(hostID string) {
+	if hostID == "" {
+		return
+	}
+	if c.hostEditGen == nil {
+		c.hostEditGen = make(map[string]uint64)
+	}
+	c.hostEditGen[hostID]++
+}
+
 func (c *Controller) openAddComputer(mode views.AddComputerMode) {
 	c.update(func() bool {
+		c.cancelSSHProbeLocked()
 		c.addComputerID++
 		c.vm.AddComputer = &views.AddComputerModal{
 			ID:   c.addComputerID,
@@ -575,6 +594,7 @@ func (c *Controller) openEditComputer(hostID string) {
 		if !ok {
 			return false
 		}
+		c.cancelSSHProbeLocked()
 		c.addComputerID++
 		mode := views.AddComputerPeer
 		if hc.Kind == config.HostKindSSH {
@@ -599,6 +619,7 @@ func (c *Controller) openEditComputer(hostID string) {
 
 func (c *Controller) closeAddComputer() {
 	c.update(func() bool {
+		c.cancelSSHProbeLocked()
 		if c.vm.AddComputer == nil {
 			return false
 		}
@@ -653,6 +674,7 @@ func (c *Controller) pairPeerHostWithRoots(inviteURI, displayName string, roots 
 					savedHost.ID = remoteruntime.GenerateHostID(savedHost.Name, next.Hosts)
 				}
 				next.Hosts = append(next.Hosts, savedHost)
+				c.bumpHostEditGenLocked(savedHost.ID)
 				c.publishConfigLocked(&next)
 				c.queueConfigSaveLocked()
 				if c.vm.AddComputer != nil && (modalID == 0 || c.vm.AddComputer.ID == modalID) {
@@ -702,6 +724,7 @@ func (c *Controller) savePeerHost(hostID, displayName string, roots []string) {
 			c.setAddComputerErrorLocked(0, err)
 			return true
 		}
+		c.bumpHostEditGenLocked(hostID)
 		c.publishConfigLocked(&next)
 		c.queueConfigSaveLocked()
 		if c.vm.AddComputer != nil && (c.vm.AddComputer.EditHostID == "" || c.vm.AddComputer.EditHostID == hostID) {
@@ -718,6 +741,7 @@ func (c *Controller) savePeerHost(hostID, displayName string, roots []string) {
 
 func (c *Controller) probeSSHHost(hcfg config.HostConfig) {
 	hcfg.Kind = config.HostKindSSH
+	hcfg.ID = strings.TrimSpace(hcfg.ID)
 	hcfg.SSHTarget = strings.TrimSpace(hcfg.SSHTarget)
 	hcfg.Name = strings.TrimSpace(hcfg.Name)
 	hcfg.RemoteBin = strings.TrimSpace(hcfg.RemoteBin)
@@ -727,7 +751,51 @@ func (c *Controller) probeSSHHost(hcfg config.HostConfig) {
 		return
 	}
 
+	isEdit := hcfg.ID != ""
+	var savedDisabledEdit bool
 	c.update(func() bool {
+		if isEdit {
+			idx := slices.IndexFunc(c.vm.Config.Hosts, func(h config.HostConfig) bool { return h.ID == hcfg.ID })
+			if idx < 0 {
+				c.setAddComputerErrorLocked(0, errors.New("SSH host not found"))
+				return true
+			}
+			if !c.vm.Config.Hosts[idx].Enabled {
+				next := c.vm.Config.Clone()
+				if hcfg.Name == "" {
+					hcfg.Name = hcfg.SSHTarget
+				}
+				cur := next.Hosts[idx]
+				hcfg.Enabled = cur.Enabled
+				hcfg.AllowAutoStart = cur.AllowAutoStart
+				hcfg.HiddenRepos = slices.Clone(cur.HiddenRepos)
+				hcfg.HiddenDirs = slices.Clone(cur.HiddenDirs)
+				hcfg.PinnedRepos = slices.Clone(cur.PinnedRepos)
+				hcfg.CollapsedGroups = slices.Clone(cur.CollapsedGroups)
+				next.Hosts[idx] = hcfg
+				if err := next.Validate(); err != nil {
+					c.setAddComputerErrorLocked(0, err)
+					return true
+				}
+				c.cancelSSHProbeLocked()
+				c.bumpHostEditGenLocked(hcfg.ID)
+				c.publishConfigLocked(&next)
+				c.queueConfigSaveLocked()
+				c.recomputeSidebarMetaLocked()
+				c.vm.Hosts = c.buildHostSectionsLocked()
+				c.vm.SidebarRevision++
+				if c.vm.AddComputer != nil && (c.vm.AddComputer.EditHostID == "" || c.vm.AddComputer.EditHostID == hcfg.ID) {
+					c.vm.AddComputer = nil
+				}
+				c.toastLocked(views.ToastSuccess, "Updated "+hcfg.Name)
+				savedDisabledEdit = true
+				return true
+			}
+		}
+
+		c.cancelSSHProbeLocked()
+		probeSeq := c.sshProbeSeq
+		editGen := c.hostEditGen[hcfg.ID]
 		var modalID uint64
 		if c.vm.AddComputer != nil {
 			next := *c.vm.AddComputer
@@ -737,59 +805,101 @@ func (c *Controller) probeSSHHost(hcfg config.HostConfig) {
 			next.StatusText = "Probing remote Linux host…"
 			c.vm.AddComputer = &next
 		}
+		probeCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
+		c.sshProbeCancel = cancel
 		c.startLocked(func() {
-			probeCtx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
 			_, _, err := c.remoteMgr.ProbeSSH(probeCtx, hcfg)
 			cancel()
 			if err != nil {
-				c.setAddComputerError(modalID, err)
+				c.update(func() bool {
+					if c.sshProbeSeq == probeSeq {
+						c.sshProbeCancel = nil
+					}
+					if c.sshProbeSeq != probeSeq {
+						return false
+					}
+					if modalID != 0 && (c.vm.AddComputer == nil || c.vm.AddComputer.ID != modalID) {
+						return false
+					}
+					c.setAddComputerErrorLocked(modalID, err)
+					return true
+				})
 				return
 			}
 
 			var (
-				updated bool
-				hostID  string
+				saved           bool
+				updated         bool
+				shouldReconnect bool
+				hostID          string
 			)
-			if c.update(func() bool {
+			c.update(func() bool {
+				if c.sshProbeSeq == probeSeq {
+					c.sshProbeCancel = nil
+				}
+				if c.sshProbeSeq != probeSeq {
+					return false
+				}
+				if modalID != 0 && (c.vm.AddComputer == nil || c.vm.AddComputer.ID != modalID) {
+					return false
+				}
 				next := c.vm.Config.Clone()
 				if hcfg.Name == "" {
 					hcfg.Name = hcfg.SSHTarget
 				}
-				hcfg.Enabled = true
-				if hcfg.ID != "" {
-					for i := range next.Hosts {
-						if next.Hosts[i].ID == hcfg.ID {
-							hcfg.AllowAutoStart = next.Hosts[i].AllowAutoStart
-							hcfg.HiddenRepos = slices.Clone(next.Hosts[i].HiddenRepos)
-							hcfg.HiddenDirs = slices.Clone(next.Hosts[i].HiddenDirs)
-							hcfg.PinnedRepos = slices.Clone(next.Hosts[i].PinnedRepos)
-							hcfg.CollapsedGroups = slices.Clone(next.Hosts[i].CollapsedGroups)
-							next.Hosts[i] = hcfg
-							updated = true
-							break
-						}
+				if isEdit {
+					idx := slices.IndexFunc(next.Hosts, func(h config.HostConfig) bool { return h.ID == hcfg.ID })
+					if idx < 0 {
+						c.setAddComputerErrorLocked(modalID, errors.New("SSH host was removed"))
+						return true
 					}
-				}
-				if !updated {
+					if c.hostEditGen[hcfg.ID] != editGen || !strings.EqualFold(strings.TrimSpace(next.Hosts[idx].Kind), config.HostKindSSH) {
+						return false
+					}
+					cur := next.Hosts[idx]
+					hcfg.Enabled = cur.Enabled
+					hcfg.AllowAutoStart = cur.AllowAutoStart
+					hcfg.HiddenRepos = slices.Clone(cur.HiddenRepos)
+					hcfg.HiddenDirs = slices.Clone(cur.HiddenDirs)
+					hcfg.PinnedRepos = slices.Clone(cur.PinnedRepos)
+					hcfg.CollapsedGroups = slices.Clone(cur.CollapsedGroups)
+					next.Hosts[idx] = hcfg
+					updated = true
+					shouldReconnect = cur.Enabled
+				} else {
+					hcfg.Enabled = true
 					hcfg.ID = remoteruntime.GenerateHostID(hcfg.Name, next.Hosts)
 					next.Hosts = append(next.Hosts, hcfg)
 				}
+				if err := next.Validate(); err != nil {
+					c.setAddComputerErrorLocked(modalID, err)
+					return true
+				}
 				hostID = hcfg.ID
+				saved = true
+				c.bumpHostEditGenLocked(hostID)
 				c.publishConfigLocked(&next)
 				c.queueConfigSaveLocked()
+				c.recomputeSidebarMetaLocked()
+				c.vm.Hosts = c.buildHostSectionsLocked()
+				c.vm.SidebarRevision++
 				if c.vm.AddComputer != nil && (modalID == 0 || c.vm.AddComputer.ID == modalID) {
 					c.vm.AddComputer = nil
 				}
 				return true
-			}) {
+			})
+			if saved && c.remoteMgr != nil {
 				c.syncRemoteConfig()
-				if updated {
+				if updated && shouldReconnect {
 					c.remoteMgr.ReconnectHost(hostID)
 				}
 			}
 		})
 		return true
 	})
+	if savedDisabledEdit && c.remoteMgr != nil {
+		c.syncRemoteConfig()
+	}
 }
 
 func (c *Controller) setAddComputerError(modalID uint64, err error) {
@@ -846,6 +956,7 @@ func (c *Controller) removeRemoteHost(hostID string) {
 			c.vm.SelectedHostID = app.LocalHostID
 			c.setTargetLocked(nil, "")
 		}
+		c.bumpHostEditGenLocked(hostID)
 		c.publishConfigLocked(&next)
 		c.queueConfigSaveLocked()
 		c.recomputeSidebarMetaLocked()
@@ -869,8 +980,20 @@ func (c *Controller) toggleRemoteHostEnabled(hostID string, enabled bool) {
 			return false
 		}
 		next.Hosts[idx].Enabled = enabled
+		if !enabled {
+			if c.vm.HostScope == hostID {
+				c.vm.HostScope = ""
+			}
+			if c.selectedHostIDLocked() == hostID {
+				c.vm.SelectedHostID = app.LocalHostID
+				c.setTargetLocked(nil, "")
+			}
+		}
 		c.publishConfigLocked(&next)
 		c.queueConfigSaveLocked()
+		c.recomputeSidebarMetaLocked()
+		c.vm.Hosts = c.buildHostSectionsLocked()
+		c.vm.SidebarRevision++
 		return true
 	}) && c.remoteMgr != nil {
 		c.syncRemoteConfig()
@@ -1166,6 +1289,14 @@ func (c *Controller) applyHostSnapshotsLocked(snapshots []remoteruntime.HostSnap
 	c.vm.Hosts = c.buildHostSectionsLocked()
 
 	selHost := c.selectedHostIDLocked()
+	if selHost != app.LocalHostID {
+		snap, ok := c.hostSnapshotLocked(selHost)
+		if !ok || c.isHostDisabledLocked(snap) {
+			c.vm.SelectedHostID = app.LocalHostID
+			c.setTargetLocked(nil, "")
+			return
+		}
+	}
 	if c.vm.SelectedRepoPath == "" || selHost == app.LocalHostID {
 		return
 	}
@@ -1206,6 +1337,23 @@ func hostMatchesSearch(meta app.HostMeta, lowerQuery string) bool {
 		strings.Contains(strings.ToLower(meta.Address), lowerQuery))
 }
 
+func (c *Controller) isHostDisabledLocked(snap remoteruntime.HostSnapshot) bool {
+	if snap.IsLocal || snap.Meta.RelayParentID != "" {
+		return false
+	}
+	if c.vm.Config != nil {
+		for _, hc := range c.vm.Config.Hosts {
+			if hc.ID == snap.Meta.ID {
+				return !hc.Enabled
+			}
+		}
+		if snap.Meta.ID != "" && snap.Meta.ID != app.LocalHostID {
+			return true
+		}
+	}
+	return snap.IsDisabled()
+}
+
 func (c *Controller) buildHostSectionsLocked() []views.HostSection {
 	if len(c.hostSnapshots) == 0 {
 		return nil
@@ -1214,6 +1362,9 @@ func (c *Controller) buildHostSectionsLocked() []views.HostSection {
 	out := make([]views.HostSection, 0, len(c.hostSnapshots))
 	q := strings.ToLower(strings.TrimSpace(c.vm.SearchQuery))
 	for _, snap := range c.hostSnapshots {
+		if c.isHostDisabledLocked(snap) {
+			continue
+		}
 		hid := snap.Meta.ID
 		rawRepos := snap.Repos
 		if snap.IsLocal {
@@ -1293,6 +1444,9 @@ func (c *Controller) recomputeSidebarMetaLocked() {
 
 	localProcessed := false
 	for _, snap := range c.hostSnapshots {
+		if c.isHostDisabledLocked(snap) {
+			continue
+		}
 		if snap.IsLocal {
 			localProcessed = true
 			processHost(snap.Meta, c.repos)
@@ -1315,11 +1469,15 @@ func (c *Controller) recomputeSidebarMetaLocked() {
 	var hidden []app.HiddenEntry
 	if c.vm.Config != nil {
 		if scope != "" {
-			hidden = app.HiddenEntriesForHost(scope, c.vm.Config)
+			if scope == app.LocalHostID {
+				hidden = app.HiddenEntriesForHost(scope, c.vm.Config)
+			} else if hc, ok := c.hostConfigLocked(scope); !ok || hc.Enabled {
+				hidden = app.HiddenEntriesForHost(scope, c.vm.Config)
+			}
 		} else {
 			hidden = app.HiddenEntriesForHost(app.LocalHostID, c.vm.Config)
 			for _, hc := range c.vm.Config.Hosts {
-				if hc.ID == "" || hc.ID == app.LocalHostID {
+				if !hc.Enabled || hc.ID == "" || hc.ID == app.LocalHostID {
 					continue
 				}
 				hidden = append(hidden, app.HiddenEntriesForHost(hc.ID, c.vm.Config)...)
@@ -1418,8 +1576,14 @@ func (c *Controller) setHostScope(hostID string) {
 	hostID = strings.TrimSpace(hostID)
 	c.update(func() bool {
 		if hostID != "" && hostID != app.LocalHostID {
-			_, inSnaps := c.hostSnapshotLocked(hostID)
-			inCfg := c.vm.Config != nil && slices.ContainsFunc(c.vm.Config.Hosts, func(h config.HostConfig) bool { return h.ID == hostID })
+			if hc, ok := c.hostConfigLocked(hostID); ok && !hc.Enabled {
+				return false
+			}
+			snap, inSnaps := c.hostSnapshotLocked(hostID)
+			if inSnaps && c.isHostDisabledLocked(snap) {
+				return false
+			}
+			inCfg := c.vm.Config != nil && slices.ContainsFunc(c.vm.Config.Hosts, func(h config.HostConfig) bool { return h.ID == hostID && h.Enabled })
 			if !inSnaps && !inCfg {
 				return false
 			}
@@ -1820,6 +1984,9 @@ func (c *Controller) openRemoteExternal(ctx context.Context, hostID, target stri
 
 	if !hasCfg || meta.Kind != app.HostKindSSH || hc.SSHTarget == "" {
 		return errors.New("External applications are not available for this remote host — use Copy Remote Path instead.")
+	}
+	if !hc.Enabled {
+		return fmt.Errorf("host %q is disabled; enable it before opening external applications", cmp.Or(hc.Name, hc.ID))
 	}
 	if err := ssh.ValidateTarget(hc.SSHTarget); err != nil {
 		return err
