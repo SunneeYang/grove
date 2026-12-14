@@ -27,6 +27,9 @@ var (
 	Version = "0.7.0"
 	// BuildNumber is the monotonically increasing bundle/package build number.
 	BuildNumber = "8"
+	// BuildMode identifies the build profile ("dev" by default; release builds
+	// override this to "release" via -ldflags -X grove/internal/buildinfo.BuildMode=release).
+	BuildMode = "dev"
 	// AppIdentifier is the desktop application bundle identifier.
 	AppIdentifier = "com.grove.gitcontrol"
 	// AndroidIdentifier is the Android application ID.
@@ -87,6 +90,18 @@ func ValidateUpdateKey() error {
 // HasUpdateKey reports whether UpdatePublicKey holds a valid base64-encoded 32-byte Ed25519 public key.
 func HasUpdateKey() bool {
 	return HasConfiguredUpdateKey() && ValidateUpdateKey() == nil
+}
+
+// IsDevBuild reports whether this binary was built in dev mode.
+func IsDevBuild() bool {
+	return strings.EqualFold(strings.TrimSpace(BuildMode), "dev")
+}
+
+// AllowUnsignedDevCheck reports whether unsigned update checks are allowed.
+// Only explicit dev builds without a configured UpdatePublicKey opt in so
+// release or unset BuildMode builds fail closed even when no key is embedded.
+func AllowUnsignedDevCheck() bool {
+	return IsDevBuild() && !HasConfiguredUpdateKey()
 }
 
 // EffectiveReleasePageURL returns the validated HTTPS release page URL for this

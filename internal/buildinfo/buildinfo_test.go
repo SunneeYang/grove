@@ -14,6 +14,15 @@ func TestDefaults(t *testing.T) {
 	if BuildNumber != "8" {
 		t.Fatalf("BuildNumber = %q, want %q", BuildNumber, "8")
 	}
+	if BuildMode != "dev" {
+		t.Fatalf("BuildMode = %q, want %q", BuildMode, "dev")
+	}
+	if !IsDevBuild() {
+		t.Fatal("IsDevBuild() = false for default dev build")
+	}
+	if !AllowUnsignedDevCheck() {
+		t.Fatal("AllowUnsignedDevCheck() = false for default keyless dev build")
+	}
 	if AppIdentifier != "com.grove.gitcontrol" {
 		t.Fatalf("AppIdentifier = %q, want %q", AppIdentifier, "com.grove.gitcontrol")
 	}
@@ -211,5 +220,61 @@ func TestEffectiveReleasePageURL(t *testing.T) {
 				t.Fatalf("EffectiveReleasePageURL() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestBuildModeAndAllowUnsignedDevCheck(t *testing.T) {
+	origMode := BuildMode
+	origKey := UpdatePublicKey
+	t.Cleanup(func() {
+		BuildMode = origMode
+		UpdatePublicKey = origKey
+	})
+
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validKey := base64.StdEncoding.EncodeToString(pub)
+	malformedKey := "!!!not-base64!!!"
+
+	modes := []struct {
+		name    string
+		mode    string
+		wantDev bool
+	}{
+		{"dev", "dev", true},
+		{"DEV", "DEV", true},
+		{"dev_whitespace", "  dev  ", true},
+		{"release", "release", false},
+		{"empty", "", false},
+	}
+
+	keys := []struct {
+		name           string
+		key            string
+		wantConfigured bool
+	}{
+		{"empty", "", false},
+		{"whitespace", "   ", false},
+		{"valid", validKey, true},
+		{"malformed", malformedKey, true},
+	}
+
+	for _, m := range modes {
+		for _, k := range keys {
+			t.Run(m.name+"_"+k.name, func(t *testing.T) {
+				BuildMode = m.mode
+				UpdatePublicKey = k.key
+
+				if got := IsDevBuild(); got != m.wantDev {
+					t.Fatalf("IsDevBuild() = %v, want %v (BuildMode=%q)", got, m.wantDev, m.mode)
+				}
+				wantAllow := m.wantDev && !k.wantConfigured
+				if got := AllowUnsignedDevCheck(); got != wantAllow {
+					t.Fatalf("AllowUnsignedDevCheck() = %v, want %v (BuildMode=%q, key=%s)", got, wantAllow, m.mode, k.name)
+				}
+			})
+		}
 	}
 }
