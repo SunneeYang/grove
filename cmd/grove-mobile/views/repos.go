@@ -215,6 +215,45 @@ func renderWorkspaceDrawer(p theme.Palette, read func() mobile.State, act mobile
 							})
 						})
 
+						// 4b. Android App Updates row (reactive to UpdateState, hidden when updates are disabled)
+						if hooks.UpdateEnabled {
+							ui.Dynamic(func() {
+								snap := st.UpdateState.Get()
+								sub, badge := updateRowSummary(snap)
+								showDot := ShouldShowUpdateBadge(snap)
+								ui.ButtonBase().Label("App Updates").OnClick(func() {
+									hooks.selection()
+									st.DrawerOpen.Set(false)
+									st.OpenSheet(SheetUpdate, ui.Untrack(read).Target)
+								}).Style(
+									s.Width(s.Fill), s.MinHeight(46), s.Padding(6, 12), s.Gap(8),
+									s.Align(s.Center), s.NoShrink(true), s.Background(p.BgSidebar),
+									s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline),
+									s.Hover(s.Background(p.BgHover)),
+								).Children(func() {
+									icCol := p.TextSecondary
+									if showDot {
+										icCol = p.Accent
+									}
+									icFetch.at(16, icCol)
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+										ui.Text("App Updates").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true))
+										if sub != "" {
+											ui.Text(sub).Style(s.Font(theme.FontMono), s.FontSize(11), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+										}
+									})
+									if showDot {
+										if badge != "" {
+											pillBadge(p, badge, p.Accent, p.AccentSubtle)
+										} else {
+											ui.Box().Style(s.Width(8), s.Height(8), s.Radius(4), s.Background(p.Accent), s.NoShrink(true))
+										}
+									}
+									icRightChevron.at(13, p.TextMuted)
+								})
+							})
+						}
+
 						// 5. Drawer Footer: Hosts management & pairing + Settings
 						ui.Row().Style(
 							s.Width(s.Fill), s.MinHeight(52), s.Padding(6, 10), s.Gap(8),

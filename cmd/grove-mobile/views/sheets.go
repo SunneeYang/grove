@@ -194,6 +194,8 @@ func sheetTitle(kind SheetKind, state mobile.State, st *UIState) string {
 		return "Table Diff Options"
 	case SheetRepoActions:
 		return "Repository Actions"
+	case SheetUpdate:
+		return "App Updates"
 	default:
 		return ""
 	}
@@ -331,6 +333,8 @@ func renderSheetContent(p theme.Palette, read func() mobile.State, act mobile.Ac
 			renderTableOptionsSheet(p, st, state, act)
 		case SheetRepoActions:
 			renderRepoActionsSheet(p, st, state, act)
+		case SheetUpdate:
+			renderUpdateSheet(p, st, hooks)
 		}
 	})
 }
