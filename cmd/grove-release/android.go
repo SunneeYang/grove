@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,10 +23,27 @@ const androidToolTimeout = 60 * time.Second
 // Production always uses verifyAndroidAPK backed by apksigner and aapt2/aapt.
 var androidAPKVerifier = verifyAndroidAPK
 
+// defaultAndroidVersionCode matches MyGo's Android.versionCode formula
+// (major*10000 + minor*100 + patch, minimum 1).
+func defaultAndroidVersionCode(version string) int {
+	base := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	base = strings.SplitN(base, "+", 2)[0]
+	base = strings.SplitN(base, "-", 2)[0]
+	parts := strings.SplitN(base, ".", 3)
+	n := 0
+	for i, mul := range []int{10000, 100, 1} {
+		if i < len(parts) {
+			v, _ := strconv.Atoi(parts[i])
+			n += v * mul
+		}
+	}
+	return max(n, 1)
+}
+
 // verifyAndroidAPK cryptographically verifies an Android APK with apksigner
-// (including optional SHA-256 certificate pinning) and enforces its package ID,
-// versionName, and native ABI using aapt2/aapt badging.
-func verifyAndroidAPK(apkPath, expectedAppID, expectedVersion, expectedABI, expectedCertSHA256 string) error {
+// (requiring a single pinned SHA-256 signing certificate) and enforces its
+// package ID, versionName, versionCode, and native ABI using aapt2/aapt badging.
+func verifyAndroidAPK(apkPath, expectedAppID, expectedVersion string, expectedVersionCode int, expectedABI, expectedCertSHA256 string) error {
 	info, err := os.Stat(apkPath)
 	if err != nil {
 		return fmt.Errorf("stat android apk: %w", err)
@@ -37,12 +55,15 @@ func verifyAndroidAPK(apkPath, expectedAppID, expectedVersion, expectedABI, expe
 		return fmt.Errorf("invalid android apk %q size %d", apkPath, info.Size())
 	}
 
-	var wantCert string
-	if strings.TrimSpace(expectedCertSHA256) != "" {
-		wantCert, err = normalizeSHA256Hex(expectedCertSHA256)
-		if err != nil {
-			return fmt.Errorf("invalid expected Android certificate SHA-256: %w", err)
-		}
+	if strings.TrimSpace(expectedCertSHA256) == "" {
+		return errors.New("--expected-cert-sha256 (or GROVE_ANDROID_CERT_SHA256) is required for android-arm64")
+	}
+	wantCert, err := normalizeSHA256Hex(expectedCertSHA256)
+	if err != nil {
+		return fmt.Errorf("invalid expected Android certificate SHA-256: %w", err)
+	}
+	if expectedVersionCode <= 0 {
+		return fmt.Errorf("invalid expected Android versionCode %d", expectedVersionCode)
 	}
 
 	apksignerPath, err := findAndroidBuildTool("apksigner")
@@ -61,7 +82,7 @@ func verifyAndroidAPK(apkPath, expectedAppID, expectedVersion, expectedABI, expe
 	if err != nil {
 		return fmt.Errorf("apksigner output for %q: %w", apkPath, err)
 	}
-	if wantCert != "" && gotCert != wantCert {
+	if gotCert != wantCert {
 		return fmt.Errorf("android apk %q certificate SHA-256 mismatch: got %s, want %s", apkPath, gotCert, wantCert)
 	}
 
@@ -73,7 +94,7 @@ func verifyAndroidAPK(apkPath, expectedAppID, expectedVersion, expectedABI, expe
 	if err != nil {
 		return fmt.Errorf("%s dump badging failed for %q: %w", filepath.Base(aaptPath), apkPath, err)
 	}
-	if err := verifyAPKBadging(badgingOut, expectedAppID, expectedVersion, expectedABI); err != nil {
+	if err := verifyAPKBadging(badgingOut, expectedAppID, expectedVersion, expectedVersionCode, expectedABI); err != nil {
 		return fmt.Errorf("android apk %q badging check failed: %w", apkPath, err)
 	}
 	return nil
@@ -171,19 +192,45 @@ func isExecutableFile(path string) bool {
 }
 
 func parseAPKSignerCertSHA256(output string) (string, error) {
-	const prefix = "signer #1 certificate sha-256 digest:"
+	digests, err := parseAPKSignerCertSHA256s(output)
+	if err != nil {
+		return "", err
+	}
+	if len(digests) == 0 {
+		return "", errors.New("missing signer certificate SHA-256 digest")
+	}
+	if len(digests) != 1 {
+		return "", fmt.Errorf("expected exactly 1 APK signer certificate SHA-256 digest, found %d", len(digests))
+	}
+	return digests[0], nil
+}
+
+func parseAPKSignerCertSHA256s(output string) ([]string, error) {
+	const (
+		lead   = "signer #"
+		middle = " certificate sha-256 digest:"
+	)
+	var digests []string
 	for line := range strings.SplitSeq(output, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if len(trimmed) < len(prefix) || !strings.EqualFold(trimmed[:len(prefix)], prefix) {
+		if len(trimmed) < len(lead)+1+len(middle) || !strings.EqualFold(trimmed[:len(lead)], lead) {
 			continue
 		}
-		digest, err := normalizeSHA256Hex(trimmed[len(prefix):])
-		if err != nil {
-			return "", fmt.Errorf("malformed Signer #1 SHA-256 digest: %w", err)
+		rest := trimmed[len(lead):]
+		i := 0
+		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+			i++
 		}
-		return digest, nil
+		if i == 0 || len(rest[i:]) < len(middle) || !strings.EqualFold(rest[i:i+len(middle)], middle) {
+			continue
+		}
+		digest, err := normalizeSHA256Hex(rest[i+len(middle):])
+		if err != nil {
+			return nil, fmt.Errorf("malformed Signer #%s SHA-256 digest: %w", rest[:i], err)
+		}
+		digests = append(digests, digest)
 	}
-	return "", errors.New("missing Signer #1 certificate SHA-256 digest")
+	return digests, nil
 }
 
 func normalizeSHA256Hex(raw string) (string, error) {
@@ -209,11 +256,13 @@ func normalizeSHA256Hex(raw string) (string, error) {
 	return s, nil
 }
 
-func verifyAPKBadging(output, expectedAppID, expectedVersion, expectedABI string) error {
+func verifyAPKBadging(output, expectedAppID, expectedVersion string, expectedVersionCode int, expectedABI string) error {
 	var (
-		gotPkg     string
-		gotVersion string
-		gotABIs    []string
+		gotPkg          string
+		gotVersion      string
+		gotVersionCode  string
+		hasVersionCode  bool
+		gotABIs         []string
 	)
 	for line := range strings.SplitSeq(output, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -225,6 +274,10 @@ func verifyAPKBadging(output, expectedAppID, expectedVersion, expectedABI string
 			if v, ok := extractBadgingQuotedField(trimmed, "versionName"); ok {
 				gotVersion = v
 			}
+			if v, ok := extractBadgingQuotedField(trimmed, "versionCode"); ok {
+				gotVersionCode = v
+				hasVersionCode = true
+			}
 		case strings.HasPrefix(trimmed, "native-code:") || strings.HasPrefix(trimmed, "alt-native-code:"):
 			_, rest, _ := strings.Cut(trimmed, ":")
 			gotABIs = append(gotABIs, extractSingleQuotedTokens(rest)...)
@@ -235,6 +288,16 @@ func verifyAPKBadging(output, expectedAppID, expectedVersion, expectedABI string
 	}
 	if gotVersion != expectedVersion {
 		return fmt.Errorf("versionName mismatch: got %q, want %q", gotVersion, expectedVersion)
+	}
+	if !hasVersionCode {
+		return errors.New("missing versionCode in APK badging")
+	}
+	gotCode, err := strconv.Atoi(gotVersionCode)
+	if err != nil || gotCode <= 0 {
+		return fmt.Errorf("invalid versionCode %q in APK badging", gotVersionCode)
+	}
+	if gotCode != expectedVersionCode {
+		return fmt.Errorf("versionCode mismatch: got %d, want %d", gotCode, expectedVersionCode)
 	}
 	if expectedABI != "" && !slices.Contains(gotABIs, expectedABI) {
 		return fmt.Errorf("missing required native ABI %q (found %v)", expectedABI, gotABIs)

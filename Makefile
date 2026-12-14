@@ -3,16 +3,32 @@ WIN_ARCH ?= amd64
 LINUX_ARCH ?= amd64
 VERSION ?= 0.7.0
 BUILD_NUMBER ?= 8
+BUILD_MODE ?=
 BUNDLE_GIT ?= 1
 UPDATE_PUBLIC_KEY ?=
 UPDATE_FEED_BASE_URL ?= https://github.com/SunneeYang/grove/releases/latest/download
 UPDATE_RELEASE_PAGE_URL ?=
+SIGNER_OUT ?=
+SIGNER_BIN ?=
+TRUSTED_SOURCE ?=
+PROVENANCE ?=
+GROVE_SIGNER_BIN ?= $(SIGNER_BIN)
+GROVE_TRUSTED_SOURCE ?= $(TRUSTED_SOURCE)
 
 HOST_OS ?= $(shell go env GOOS)
 HOST_ARCH ?= $(shell go env GOARCH)
 HOST_TARGET := $(HOST_OS)-$(HOST_ARCH)
 
-BUILDINFO_LDFLAGS := -X grove/internal/buildinfo.Version=$(VERSION) -X grove/internal/buildinfo.BuildNumber=$(BUILD_NUMBER)
+EFFECTIVE_BUILD_MODE := $(strip $(BUILD_MODE))
+ifeq ($(EFFECTIVE_BUILD_MODE),)
+ifneq ($(strip $(UPDATE_PUBLIC_KEY)),)
+EFFECTIVE_BUILD_MODE := release
+else
+EFFECTIVE_BUILD_MODE := dev
+endif
+endif
+
+BUILDINFO_LDFLAGS := -X grove/internal/buildinfo.Version=$(VERSION) -X grove/internal/buildinfo.BuildNumber=$(BUILD_NUMBER) -X grove/internal/buildinfo.BuildMode=$(EFFECTIVE_BUILD_MODE)
 ifneq ($(strip $(UPDATE_FEED_BASE_URL)),)
 BUILDINFO_LDFLAGS += -X grove/internal/buildinfo.UpdateFeedBaseURL=$(patsubst %/,%,$(UPDATE_FEED_BASE_URL))
 endif
@@ -35,7 +51,7 @@ MYGO_HOST_UPDATE_LDFLAGS := -X github.com/egoist/mygo.packageUpdateFeed=$(patsub
 endif
 endif
 
-.PHONY: build build-linux stage-linux-agent build-windows package-windows app dmg release sign-release update-keygen icon vet test bench vscode-build vscode-test vscode-vsix vscode-publish
+.PHONY: build build-linux stage-linux-agent build-windows package-windows app dmg release build-signer sign-release update-keygen icon vet test bench vscode-build vscode-test vscode-vsix vscode-publish
 
 build:
 	mkdir -p bin
@@ -80,8 +96,13 @@ dmg: app
 release:
 	VERSION=$(VERSION) BUILD_NUMBER=$(BUILD_NUMBER) BUNDLE_GIT=$(BUNDLE_GIT) UPDATE_PUBLIC_KEY="$(UPDATE_PUBLIC_KEY)" UPDATE_FEED_BASE_URL="$(UPDATE_FEED_BASE_URL)" UPDATE_RELEASE_PAGE_URL="$(UPDATE_RELEASE_PAGE_URL)" GRAMMAR_TAGS="$(GRAMMAR_TAGS)" ./scripts/package-release.sh
 
+build-signer:
+	@if [ -z "$(strip $(SIGNER_OUT))" ]; then echo "error: SIGNER_OUT is required (must point outside the build checkout)" >&2; exit 1; fi
+	mkdir -p "$$(dirname "$(SIGNER_OUT)")"
+	CGO_ENABLED=0 go build -trimpath -o "$(SIGNER_OUT)" ./cmd/grove-release
+
 sign-release:
-	VERSION=$(VERSION) UPDATE_PUBLIC_KEY="$(UPDATE_PUBLIC_KEY)" UPDATE_FEED_BASE_URL="$(UPDATE_FEED_BASE_URL)" ./scripts/sign-release.sh
+	VERSION=$(VERSION) UPDATE_PUBLIC_KEY="$(UPDATE_PUBLIC_KEY)" UPDATE_FEED_BASE_URL="$(UPDATE_FEED_BASE_URL)" GROVE_SIGNER_BIN="$(GROVE_SIGNER_BIN)" GROVE_TRUSTED_SOURCE="$(GROVE_TRUSTED_SOURCE)" PROVENANCE="$(PROVENANCE)" ./scripts/sign-release.sh
 
 update-keygen:
 	go run ./cmd/grove-release keygen
