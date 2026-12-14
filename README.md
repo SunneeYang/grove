@@ -19,17 +19,22 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/SunneeYang/grove/raw/refs/heads/main/docs/media/grove-canopy.mp4" title="Full demo with sound (MP4)">▶ 20s demo</a> ·
   <a href="https://github.com/SunneeYang/grove/releases/latest">Download</a> ·
-  <a href="https://marketplace.visualstudio.com/items?itemName=sunneeyang.grove-git">VS Code Marketplace</a> ·
-  <a href="#quick-start">Quick Start</a>
+  <a href="https://marketplace.visualstudio.com/items?itemName=sunneeyang.grove-git" title="VS Code Marketplace">VS Code</a> ·
+  <a href="#quick-start">Quick&nbsp;Start</a>
 </p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-dark.png" />
-  <img src="docs/images/workspace-light.png" alt="Grove desktop workspace showing multi-host repository tree and code diff" />
-</picture>
-
-<sub>Desktop multi-host tree and code diff — <a href="docs/images/workspace-dark.png">Dark</a> (commit graph &amp; split diff) · <a href="docs/images/workspace-light.png">Light</a> (staging &amp; commit composer)</sub>
+<p align="center">
+  <a href="docs/media/grove-canopy.mp4?raw=true">
+    <picture>
+      <source media="(prefers-reduced-motion: no-preference)" srcset="docs/images/grove-canopy.webp" />
+      <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-dark.png" />
+      <img src="docs/images/workspace-light.png" alt="Watch the 20-second demo with sound. Create a worktree from your phone while keeping your desktop changes intact." />
+    </picture>
+  </a><br />
+  <sub>Desktop screenshots · <a href="docs/images/workspace-dark.png">History (dark)</a> · <a href="docs/images/workspace-light.png">Staging (light)</a></sub>
+</p>
 
 ## Quick Start
 

@@ -9,7 +9,7 @@
 <h1 align="center">Grove</h1>
 
 <p align="center">
-  在一个工作区管理多台机器上的 Git 仓库和工作树。
+  在一处管理多台机器上的 Git 仓库和工作树。
 </p>
 
 <p align="center">
@@ -19,17 +19,22 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SunneeYang/grove/releases/latest">下载发布包</a> ·
-  <a href="https://marketplace.visualstudio.com/items?itemName=sunneeyang.grove-git">VS Code 市场</a> ·
+  <a href="https://github.com/SunneeYang/grove/raw/refs/heads/main/docs/media/grove-canopy.mp4" title="完整有声演示（MP4）">▶ 20 秒演示</a> ·
+  <a href="https://github.com/SunneeYang/grove/releases/latest">下载</a> ·
+  <a href="https://marketplace.visualstudio.com/items?itemName=sunneeyang.grove-git" title="VS Code 扩展市场">VS Code</a> ·
   <a href="#快速开始">快速开始</a>
 </p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-dark.png" />
-  <img src="docs/images/workspace-light.png" alt="Grove 桌面端多主机仓库树与代码差异界面" />
-</picture>
-
-<sub>桌面端多主机树与代码差异 — <a href="docs/images/workspace-dark.png">深色</a>（提交图与并排差异）· <a href="docs/images/workspace-light.png">浅色</a>（暂存与提交栏）</sub>
+<p align="center">
+  <a href="docs/media/grove-canopy.mp4?raw=true">
+    <picture>
+      <source media="(prefers-reduced-motion: no-preference)" srcset="docs/images/grove-canopy.webp" />
+      <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-dark.png" />
+      <img src="docs/images/workspace-light.png" alt="观看 20 秒有声演示。用手机在电脑上新建工作树，保留原工作树中未提交的修改。" />
+    </picture>
+  </a><br />
+  <sub>桌面截图 · <a href="docs/images/workspace-dark.png">提交历史（深色）</a> · <a href="docs/images/workspace-light.png">暂存更改（浅色）</a></sub>
+</p>
 
 ## 快速开始
 
