@@ -82,13 +82,15 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runPackage(args[1:], stdout, stderr)
 	case "provenance":
 		return runProvenance(args[1:], stdout, stderr)
+	case "sign-release":
+		return runSignRelease(args[1:], stdout, stderr)
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected keygen, pubkey, archive, package, or provenance)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected keygen, pubkey, archive, package, provenance, or sign-release)", args[0])
 	}
 }
 
 func usageError() error {
-	return errors.New("usage: grove-release <keygen|pubkey|archive|package|provenance> [flags]")
+	return errors.New("usage: grove-release <keygen|pubkey|archive|package|provenance|sign-release> [flags]")
 }
 
 func runKeygen(args []string, stdout, stderr io.Writer) error {
@@ -230,6 +232,10 @@ type packageOptions struct {
 	ExpectedSHA256      string
 	Deltas              int
 
+	// privateKey allows in-process callers (sign-release) to pass an already
+	// authenticated key without re-reading disk or falling back to env vars.
+	privateKey ed25519.PrivateKey
+
 	// httpClient is injectable by tests (e.g. TLS test server or loopback client).
 	// Production always uses defaultReleaseClient() with AllowInsecureLoopback=false.
 	httpClient *updater.Client
@@ -359,9 +365,13 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 		}
 	}
 
-	priv, err := loadPrivateKey(opts.PrivateKeyFile, stderr)
-	if err != nil {
-		return err
+	priv := opts.privateKey
+	if len(priv) == 0 {
+		var err error
+		priv, err = loadPrivateKey(opts.PrivateKeyFile, stderr)
+		if err != nil {
+			return err
+		}
 	}
 
 	notes, history, err := loadReleaseNotes(opts.Changelog, opts.ChangelogSet, opts.Version, stderr)
@@ -1262,9 +1272,10 @@ func publishStagedFile(tmpPath, dstPath string, mode os.FileMode) error {
 	return renameFile(tmpPath, dstPath)
 }
 
-// publishStagedFiles atomically replaces a multi-file release generation with
-// destination preflight and full rollback so any rename failure leaves the
-// previous generation byte-identical.
+// publishStagedFiles performs best-effort transactional replacement of a
+// multi-file release generation with destination preflight and rollback on
+// failure. Each existing destination stays in place until its own rename
+// succeeds; concurrent readers are not guaranteed atomic multi-file visibility.
 func publishStagedFiles(outDir string, pairs []stagedPublish) error {
 	if len(pairs) == 0 {
 		return nil
@@ -1272,6 +1283,7 @@ func publishStagedFiles(outDir string, pairs []stagedPublish) error {
 
 	seenDst := make(map[string]struct{}, len(pairs))
 	existing := make([]bool, len(pairs))
+	origModes := make([]os.FileMode, len(pairs))
 	for i, p := range pairs {
 		cleanDst := filepath.Clean(p.dstPath)
 		if _, dup := seenDst[cleanDst]; dup {
@@ -1285,6 +1297,7 @@ func publishStagedFiles(outDir string, pairs []stagedPublish) error {
 				return fmt.Errorf("refusing to publish %q: destination exists and is not a regular file", p.dstPath)
 			}
 			existing[i] = true
+			origModes[i] = info.Mode().Perm()
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("preflight %q: %w", p.dstPath, err)
 		}
@@ -1293,56 +1306,122 @@ func publishStagedFiles(outDir string, pairs []stagedPublish) error {
 		}
 	}
 
-	type backupPair struct {
-		dst string
-		bak string
+	type backupEntry struct {
+		path   string
+		copied bool
 	}
-	var backups []backupPair
-	var published []string
-
-	rollback := func() {
-		for i := len(published) - 1; i >= 0; i-- {
-			_ = os.Remove(published[i])
-		}
-		for i := len(backups) - 1; i >= 0; i-- {
-			_ = os.Rename(backups[i].bak, backups[i].dst)
-		}
-		for _, p := range pairs {
-			_ = os.Remove(p.tmpPath)
+	backups := make([]backupEntry, len(pairs))
+	cleanupAllBackups := func() {
+		for _, b := range backups {
+			if b.path != "" {
+				_ = os.Remove(b.path)
+			}
 		}
 	}
 
+	// Keep every existing regular destination in place until its own replacement
+	// succeeds by creating same-directory backups via hard link (or 0600 copy).
 	for i, p := range pairs {
 		if !existing[i] {
 			continue
 		}
-		bakFile, err := os.CreateTemp(outDir, fmt.Sprintf(".grove-bak-%d-*", i))
+		bakPath, copied, err := backupRegularFile(outDir, i, p.dstPath)
 		if err != nil {
-			rollback()
-			return fmt.Errorf("create backup for %q: %w", p.dstPath, err)
-		}
-		bakPath := bakFile.Name()
-		_ = bakFile.Close()
-		if err := renameFile(p.dstPath, bakPath); err != nil {
-			_ = os.Remove(bakPath)
-			rollback()
+			cleanupAllBackups()
 			return fmt.Errorf("backup %q: %w", p.dstPath, err)
 		}
-		backups = append(backups, backupPair{dst: p.dstPath, bak: bakPath})
+		backups[i] = backupEntry{path: bakPath, copied: copied}
 	}
 
-	for _, p := range pairs {
+	for i, p := range pairs {
 		if err := renameFile(p.tmpPath, p.dstPath); err != nil {
-			rollback()
-			return fmt.Errorf("publish %q: %w", p.dstPath, err)
+			pubErr := fmt.Errorf("publish %q: %w", p.dstPath, err)
+			retained := make([]bool, len(pairs))
+			var restoreErrs []error
+
+			// Item i was never moved aside, so its original destination stays intact.
+			// Roll back only previously replaced items (0..i-1).
+			for j := i - 1; j >= 0; j-- {
+				dst := pairs[j].dstPath
+				bak := backups[j]
+				if bak.path != "" {
+					if bak.copied {
+						_ = os.Chmod(bak.path, origModes[j])
+					}
+					if rerr := renameFile(bak.path, dst); rerr != nil {
+						retained[j] = true
+						restoreErrs = append(restoreErrs, fmt.Errorf("restore %s from backup %s: %w", dst, bak.path, rerr))
+					}
+				} else {
+					if rerr := os.Remove(dst); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+						restoreErrs = append(restoreErrs, fmt.Errorf("remove newly published %s during rollback: %w", dst, rerr))
+					}
+				}
+			}
+
+			for k := i; k < len(pairs); k++ {
+				_ = os.Remove(pairs[k].tmpPath)
+			}
+			for k, b := range backups {
+				if b.path != "" && !retained[k] {
+					_ = os.Remove(b.path)
+				}
+			}
+			if len(restoreErrs) > 0 {
+				return errors.Join(append([]error{pubErr}, restoreErrs...)...)
+			}
+			return pubErr
 		}
-		published = append(published, p.dstPath)
 	}
 
-	for _, b := range backups {
-		_ = os.Remove(b.bak)
-	}
+	cleanupAllBackups()
 	return nil
+}
+
+func backupRegularFile(outDir string, idx int, dstPath string) (string, bool, error) {
+	pattern := fmt.Sprintf(".grove-bak-%d-*", idx)
+	tmp, err := os.CreateTemp(outDir, pattern)
+	if err != nil {
+		return "", false, err
+	}
+	bakPath := tmp.Name()
+	_ = tmp.Close()
+	if err := os.Remove(bakPath); err != nil {
+		return "", false, err
+	}
+	if err := os.Link(dstPath, bakPath); err == nil {
+		return bakPath, false, nil
+	}
+
+	// Hard-link unavailable: fall back to streaming copy into a 0600 temp file.
+	src, err := os.Open(dstPath)
+	if err != nil {
+		return "", false, err
+	}
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return "", false, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", false, fmt.Errorf("destination %q is no longer a regular file", dstPath)
+	}
+	bakFile, err := os.CreateTemp(outDir, pattern)
+	if err != nil {
+		return "", false, err
+	}
+	bakPath = bakFile.Name()
+	_, copyErr := io.Copy(bakFile, src)
+	closeErr := bakFile.Close()
+	if copyErr != nil {
+		_ = os.Remove(bakPath)
+		return "", false, copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(bakPath)
+		return "", false, closeErr
+	}
+	return bakPath, true, nil
 }
 
 func verifyStagedFileDigest(path string, wantSize int64, wantDigest []byte) error {
@@ -1512,17 +1591,9 @@ func writeBuildProvenance(outPath, version, publicKey, dir string, artifacts []s
 }
 
 func loadBuildProvenance(path string) (buildProvenance, error) {
-	f, err := openLocalRegularFile(path)
+	raw, err := readProvenanceBytes(path)
 	if err != nil {
-		return buildProvenance{}, fmt.Errorf("open build provenance %q: %w", path, err)
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxProvenanceBytes+1))
-	_ = f.Close()
-	if err != nil {
-		return buildProvenance{}, fmt.Errorf("read build provenance %q: %w", path, err)
-	}
-	if len(raw) > maxProvenanceBytes {
-		return buildProvenance{}, fmt.Errorf("build provenance %q exceeds %d bytes", path, maxProvenanceBytes)
+		return buildProvenance{}, err
 	}
 	var p buildProvenance
 	if err := json.Unmarshal(raw, &p); err != nil {

@@ -9,13 +9,13 @@ set -eu
 #
 # This script NEVER accepts signing private keys so third-party build tooling
 # (npm / npx @vscode/vsce / fetch-bundled-git) never runs alongside signing
-# secrets. Pass UPDATE_PUBLIC_KEY here, then run scripts/sign-release.sh in a
-# separate isolated step with a trusted prebuilt signer binary after this script
-# exits.
+# secrets. Pass UPDATE_PUBLIC_KEY here, then run the external prebuilt
+# grove-release sign-release binary from a separate trusted location after this
+# script exits.
 
 if [ -n "${GROVE_UPDATE_PRIVATE_KEY:-}" ] || [ -n "${GROVE_UPDATE_PRIVATE_KEY_FILE:-}" ]; then
     echo "error: scripts/package-release.sh is a build-only script and refuses to run when GROVE_UPDATE_PRIVATE_KEY or GROVE_UPDATE_PRIVATE_KEY_FILE is set." >&2
-    echo "Run scripts/package-release.sh with UPDATE_PUBLIC_KEY only, then run scripts/sign-release.sh in a separate step after builds complete." >&2
+    echo "Run scripts/package-release.sh with UPDATE_PUBLIC_KEY only, then run an external trusted grove-release sign-release binary in a separate step after builds complete." >&2
     exit 1
 fi
 
@@ -336,5 +336,5 @@ cat "${OUT_DIR}/SHA256SUMS.txt"
 
 if [ -n "$UPDATE_PUBLIC_KEY" ]; then
     echo "==> Build complete. PROVENANCE_SHA256=${PROVENANCE_SHA256}"
-    echo "==> Next: run scripts/sign-release.sh in an isolated step with --signer-bin (or --trusted-source --trusted-rev) and --provenance-sha256 ${PROVENANCE_SHA256} to sign update manifests, deltas, and .sig files."
+    echo "==> Next (from a separate trusted host/location, never from the build checkout): run /path/to/trusted/grove-release sign-release --out-dir ${OUT_DIR} --provenance ${PROVENANCE_OUT:-${OUT_DIR}/BUILD_PROVENANCE.json} --provenance-sha256 ${PROVENANCE_SHA256} --private-key-file /path/to/update.key"
 fi

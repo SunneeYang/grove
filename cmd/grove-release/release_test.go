@@ -394,59 +394,160 @@ func makeFakeCOFFObj(machine uint16, size int) []byte {
 	return b
 }
 
-func makeFakeELFWithOpts(machine elf.Machine, typ elf.Type, entry uint64, withExecLoad bool, soname string, size int, seed byte) []byte {
+type fakeELFOpts struct {
+	machine         elf.Machine
+	typ             elf.Type
+	entry           uint64
+	withExecLoad    bool
+	execVaddr       uint64
+	execFilesz      uint64 // 0 defaults to file size
+	withDataLoad    bool
+	dataVaddr       uint64
+	dataFilesz      uint64
+	interp          string
+	soname          string
+	df1Pie          bool
+	malformedDyn    bool
+	size            int
+	seed            byte
+}
+
+func makeFakeELFCustom(opts fakeELFOpts) []byte {
 	const (
 		ehdrSize = 64
 		phdrSize = 56
 		shdrSize = 64
 	)
-	minSize := ehdrSize + phdrSize
-	if soname != "" {
-		minSize = 512
+	size := opts.size
+	if size < 1024 {
+		size = 1024
 	}
-	if size < minSize {
-		size = minSize
-	}
-	b := makeFakeBinary(size, seed)
-	clear(b[:minSize])
+	b := makeFakeBinary(size, opts.seed)
+	clear(b[:1024])
 	copy(b[0:4], "\x7fELF")
 	b[4] = byte(elf.ELFCLASS64)
 	b[5] = byte(elf.ELFDATA2LSB)
 	b[6] = byte(elf.EV_CURRENT)
-	binary.LittleEndian.PutUint16(b[16:18], uint16(typ))
-	binary.LittleEndian.PutUint16(b[18:20], uint16(machine))
+	binary.LittleEndian.PutUint16(b[16:18], uint16(opts.typ))
+	binary.LittleEndian.PutUint16(b[18:20], uint16(opts.machine))
 	binary.LittleEndian.PutUint32(b[20:24], uint32(elf.EV_CURRENT))
-	binary.LittleEndian.PutUint64(b[24:32], entry)
+	binary.LittleEndian.PutUint64(b[24:32], opts.entry)
 	binary.LittleEndian.PutUint16(b[52:54], ehdrSize)
 
-	if withExecLoad {
-		binary.LittleEndian.PutUint64(b[32:40], ehdrSize) // e_phoff
-		binary.LittleEndian.PutUint16(b[54:56], phdrSize) // e_phentsize
-		binary.LittleEndian.PutUint16(b[56:58], 1)        // e_phnum
-		ph := ehdrSize
-		binary.LittleEndian.PutUint32(b[ph:ph+4], uint32(elf.PT_LOAD))
-		binary.LittleEndian.PutUint32(b[ph+4:ph+8], uint32(elf.PF_R|elf.PF_X))
-		binary.LittleEndian.PutUint64(b[ph+16:ph+24], 0x400000)
-		binary.LittleEndian.PutUint64(b[ph+24:ph+32], 0x400000)
-		binary.LittleEndian.PutUint64(b[ph+32:ph+40], uint64(size))
-		binary.LittleEndian.PutUint64(b[ph+40:ph+48], uint64(size))
-		binary.LittleEndian.PutUint64(b[ph+48:ph+56], 0x1000)
+	type phdrSpec struct {
+		typ    elf.ProgType
+		flags  elf.ProgFlag
+		off    uint64
+		vaddr  uint64
+		filesz uint64
+		memsz  uint64
+		align  uint64
+	}
+	var phdrs []phdrSpec
+
+	if opts.withExecLoad {
+		vaddr := opts.execVaddr
+		if vaddr == 0 {
+			vaddr = 0x400000
+		}
+		fsz := opts.execFilesz
+		if fsz == 0 {
+			fsz = uint64(size)
+		}
+		phdrs = append(phdrs, phdrSpec{
+			typ:    elf.PT_LOAD,
+			flags:  elf.PF_R | elf.PF_X,
+			off:    0,
+			vaddr:  vaddr,
+			filesz: fsz,
+			memsz:  fsz,
+			align:  0x1000,
+		})
+	}
+	if opts.withDataLoad {
+		vaddr := opts.dataVaddr
+		if vaddr == 0 {
+			vaddr = 0x600000
+		}
+		fsz := opts.dataFilesz
+		if fsz == 0 {
+			fsz = 0x200
+		}
+		phdrs = append(phdrs, phdrSpec{
+			typ:    elf.PT_LOAD,
+			flags:  elf.PF_R | elf.PF_W,
+			off:    0x100,
+			vaddr:  vaddr,
+			filesz: fsz,
+			memsz:  fsz,
+			align:  0x1000,
+		})
 	}
 
-	if soname != "" {
-		// Embed minimal .dynstr (section 1) and .dynamic (section 2) with DT_SONAME.
-		const (
-			dynstrOff  = 128
-			dynamicOff = 192
-			shdrOff    = 256
-		)
-		dynstr := append([]byte{0}, append([]byte(soname), 0)...)
+	const (
+		interpOff  = 384
+		dynstrOff  = 448
+		dynamicOff = 512
+		shdrOff    = 640
+	)
+	if opts.interp != "" {
+		interpBytes := append([]byte(opts.interp), 0)
+		copy(b[interpOff:], interpBytes)
+		phdrs = append(phdrs, phdrSpec{
+			typ:    elf.PT_INTERP,
+			flags:  elf.PF_R,
+			off:    interpOff,
+			vaddr:  0x400000 + interpOff,
+			filesz: uint64(len(interpBytes)),
+			memsz:  uint64(len(interpBytes)),
+			align:  1,
+		})
+	}
+
+	if opts.malformedDyn {
+		// PT_DYNAMIC with non-multiple-of-16 size (24 bytes) to trigger malformed error.
+		phdrs = append(phdrs, phdrSpec{
+			typ:    elf.PT_DYNAMIC,
+			flags:  elf.PF_R | elf.PF_W,
+			off:    dynamicOff,
+			vaddr:  0x400000 + dynamicOff,
+			filesz: 24,
+			memsz:  24,
+			align:  8,
+		})
+	} else if opts.soname != "" || opts.df1Pie {
+		dynstr := []byte{0}
+		sonameIdx := uint64(0)
+		if opts.soname != "" {
+			sonameIdx = uint64(len(dynstr))
+			dynstr = append(dynstr, append([]byte(opts.soname), 0)...)
+		}
 		copy(b[dynstrOff:], dynstr)
-		// Dynamic entry 0: DT_SONAME -> offset 1 in dynstr; entry 1: DT_NULL.
-		binary.LittleEndian.PutUint64(b[dynamicOff:dynamicOff+8], uint64(elf.DT_SONAME))
-		binary.LittleEndian.PutUint64(b[dynamicOff+8:dynamicOff+16], 1)
-		binary.LittleEndian.PutUint64(b[dynamicOff+16:dynamicOff+24], uint64(elf.DT_NULL))
-		binary.LittleEndian.PutUint64(b[dynamicOff+24:dynamicOff+32], 0)
+
+		dynOff := dynamicOff
+		putDyn := func(tag elf.DynTag, val uint64) {
+			binary.LittleEndian.PutUint64(b[dynOff:dynOff+8], uint64(tag))
+			binary.LittleEndian.PutUint64(b[dynOff+8:dynOff+16], val)
+			dynOff += 16
+		}
+		if opts.soname != "" {
+			putDyn(elf.DT_SONAME, sonameIdx)
+		}
+		if opts.df1Pie {
+			putDyn(elf.DT_FLAGS_1, uint64(elf.DF_1_PIE))
+		}
+		putDyn(elf.DT_NULL, 0)
+		dynSize := uint64(dynOff - dynamicOff)
+
+		phdrs = append(phdrs, phdrSpec{
+			typ:    elf.PT_DYNAMIC,
+			flags:  elf.PF_R | elf.PF_W,
+			off:    dynamicOff,
+			vaddr:  0x400000 + dynamicOff,
+			filesz: dynSize,
+			memsz:  dynSize,
+			align:  8,
+		})
 
 		binary.LittleEndian.PutUint64(b[40:48], shdrOff)  // e_shoff
 		binary.LittleEndian.PutUint16(b[58:60], shdrSize) // e_shentsize
@@ -463,15 +564,51 @@ func makeFakeELFWithOpts(machine elf.Machine, typ elf.Type, entry uint64, withEx
 		sh2 := shdrOff + 2*shdrSize
 		binary.LittleEndian.PutUint32(b[sh2+4:sh2+8], uint32(elf.SHT_DYNAMIC))
 		binary.LittleEndian.PutUint64(b[sh2+24:sh2+32], dynamicOff)
-		binary.LittleEndian.PutUint64(b[sh2+32:sh2+40], 32)
+		binary.LittleEndian.PutUint64(b[sh2+32:sh2+40], dynSize)
 		binary.LittleEndian.PutUint32(b[sh2+40:sh2+44], 1)  // sh_link -> .dynstr
 		binary.LittleEndian.PutUint64(b[sh2+56:sh2+64], 16) // sh_entsize
+	}
+
+	if len(phdrs) > 0 {
+		binary.LittleEndian.PutUint64(b[32:40], ehdrSize)        // e_phoff
+		binary.LittleEndian.PutUint16(b[54:56], phdrSize)        // e_phentsize
+		binary.LittleEndian.PutUint16(b[56:58], uint16(len(phdrs))) // e_phnum
+		for i, p := range phdrs {
+			ph := ehdrSize + i*phdrSize
+			binary.LittleEndian.PutUint32(b[ph:ph+4], uint32(p.typ))
+			binary.LittleEndian.PutUint32(b[ph+4:ph+8], uint32(p.flags))
+			binary.LittleEndian.PutUint64(b[ph+8:ph+16], p.off)
+			binary.LittleEndian.PutUint64(b[ph+16:ph+24], p.vaddr)
+			binary.LittleEndian.PutUint64(b[ph+24:ph+32], p.vaddr)
+			binary.LittleEndian.PutUint64(b[ph+32:ph+40], p.filesz)
+			binary.LittleEndian.PutUint64(b[ph+40:ph+48], p.memsz)
+			binary.LittleEndian.PutUint64(b[ph+48:ph+56], p.align)
+		}
 	}
 	return b
 }
 
+func makeFakeELFWithOpts(machine elf.Machine, typ elf.Type, entry uint64, withExecLoad bool, soname string, size int, seed byte) []byte {
+	return makeFakeELFCustom(fakeELFOpts{
+		machine:      machine,
+		typ:          typ,
+		entry:        entry,
+		withExecLoad: withExecLoad,
+		soname:       soname,
+		size:         size,
+		seed:         seed,
+	})
+}
+
 func makeFakeELF(machine elf.Machine, size int, seed byte) []byte {
-	return makeFakeELFWithOpts(machine, elf.ET_EXEC, 0x401000, true, "", size, seed)
+	return makeFakeELFCustom(fakeELFOpts{
+		machine:      machine,
+		typ:          elf.ET_EXEC,
+		entry:        0x400100,
+		withExecLoad: true,
+		size:         size,
+		seed:         seed,
+	})
 }
 
 func makeLinuxCLIArchiveForArch(t *testing.T, destPath, arch string, includeGrove bool) {
@@ -2018,6 +2155,7 @@ func TestReleaseInventoryAndBuildScriptAlignment(t *testing.T) {
 		`grove-release" provenance`,
 		`BUILD_PROVENANCE.json`,
 		`PROVENANCE_SHA256=`,
+		`grove-release sign-release`,
 		`-X grove/internal/buildinfo.BuildMode=release`,
 		`-X github.com/egoist/mygo.packageName=Grove`,
 		`-X grove/internal/buildinfo.UpdateFeedBaseURL=${UPDATE_FEED_BASE_URL}`,
@@ -2030,18 +2168,15 @@ func TestReleaseInventoryAndBuildScriptAlignment(t *testing.T) {
 	if strings.Index(releaseScript, "BUILD_PROVENANCE.json") > strings.Index(releaseScript, "./scripts/package-vscode.sh") {
 		t.Errorf("scripts/package-release.sh must emit BUILD_PROVENANCE.json BEFORE running package-vscode.sh")
 	}
-	for _, forbidden := range []string{`--private-key`, `KEY_TMP_FILE`, `SIGN_UPDATES`, `rm -rf "$OUT_DIR" "$STAGE_DIR"`} {
+	for _, forbidden := range []string{`scripts/sign-release.sh`, `--private-key `, `KEY_TMP_FILE`, `SIGN_UPDATES`, `rm -rf "$OUT_DIR" "$STAGE_DIR"`} {
 		if strings.Contains(releaseScript, forbidden) {
 			t.Errorf("scripts/package-release.sh must not contain %q", forbidden)
 		}
 	}
 
 	for _, needle := range []string{
-		`for target in darwin-arm64 darwin-amd64 windows-amd64 windows-arm64`,
-		`for target in linux-amd64 linux-arm64`,
-		`--target "android-arm64"`,
-		`--expected-cert-sha256 "$GROVE_ANDROID_CERT_SHA256"`,
-		`unset GROVE_UPDATE_PRIVATE_KEY GROVE_UPDATE_PRIVATE_KEY_FILE`,
+		`unset PRIVATE_KEY_FILE MAKEFLAGS MAKEOVERRIDES GROVE_UPDATE_PRIVATE_KEY GROVE_UPDATE_PRIVATE_KEY_FILE`,
+		`set -- sign-release`,
 		`--private-key-file "$KEY_FILE"`,
 		`BUILD_PROVENANCE.json`,
 		`PROVENANCE_SNAPSHOT=`,
@@ -2049,6 +2184,7 @@ func TestReleaseInventoryAndBuildScriptAlignment(t *testing.T) {
 		`--signer-bin`,
 		`--trusted-source`,
 		`--trusted-rev`,
+		`overlapping --out-dir`,
 	} {
 		if !strings.Contains(signScript, needle) {
 			t.Errorf("scripts/sign-release.sh missing %q", needle)
@@ -2060,7 +2196,8 @@ func TestReleaseInventoryAndBuildScriptAlignment(t *testing.T) {
 		}
 	}
 
-	// Verify Makefile ldflags, version defaults, ReleasePageURL, BuildMode, build-signer, and Linux host GUI restriction.
+	// Verify Makefile ldflags, version defaults, ReleasePageURL, BuildMode, build-signer, Linux host GUI restriction,
+	// and that Makefile NEVER invokes a build-checkout signing wrapper or exports PRIVATE_KEY_FILE.
 	makefileBytes, err := os.ReadFile(filepath.Join(root, "Makefile"))
 	if err != nil {
 		t.Fatal(err)
@@ -2074,12 +2211,14 @@ func TestReleaseInventoryAndBuildScriptAlignment(t *testing.T) {
 		`-X grove/internal/buildinfo.UpdateFeedBaseURL=`,
 		`-X grove/internal/buildinfo.ReleasePageURL=`,
 		`build-signer:`,
-		`sign-release:`,
-		`PROVENANCE_SHA256`,
-		`PRIVATE_KEY_FILE`,
 	} {
 		if !strings.Contains(makefile, needle) {
 			t.Errorf("Makefile missing %q", needle)
+		}
+	}
+	for _, forbidden := range []string{`sign-release:`, `./scripts/sign-release.sh`, `PRIVATE_KEY_FILE`} {
+		if strings.Contains(makefile, forbidden) {
+			t.Errorf("Makefile must not contain build-checkout signing wrapper or key var %q", forbidden)
 		}
 	}
 
@@ -2122,36 +2261,6 @@ func TestReleaseInventoryAndBuildScriptAlignment(t *testing.T) {
 		winCrossFromLinux := runMakeDry("build-windows", "HOST_OS=linux", "HOST_ARCH=amd64", "UPDATE_PUBLIC_KEY=testpub")
 		if !strings.Contains(winCrossFromLinux, "mygo_updates") || !strings.Contains(winCrossFromLinux, "packageUpdateTarget=windows-amd64") {
 			t.Fatalf("Windows cross-build from Linux missing mygo_updates injection:\n%s", winCrossFromLinux)
-		}
-
-		// Verify `make sign-release` fails fast when any required var is missing and never builds from current checkout.
-		for _, missing := range []struct {
-			name string
-			args []string
-		}{
-			{"missing-all", []string{"sign-release"}},
-			{"missing-provenance-sha256", []string{"sign-release", "SIGNER_BIN=/trusted/bin", "PROVENANCE=/trusted/p.json", "PRIVATE_KEY_FILE=/trusted/k"}},
-			{"missing-private-key-file", []string{"sign-release", "SIGNER_BIN=/trusted/bin", "PROVENANCE=/trusted/p.json", "PROVENANCE_SHA256=" + strings.Repeat("a", 64)}},
-		} {
-			cmd := exec.Command(makeBin, append([]string{"-C", root}, missing.args...)...)
-			out, err := cmd.CombinedOutput()
-			if err == nil || !strings.Contains(string(out), "make build-signer") {
-				t.Fatalf("make %s: expected helpful fail-fast error, err=%v out:\n%s", missing.name, err, string(out))
-			}
-		}
-		signDry := runMakeDry("sign-release",
-			"SIGNER_BIN=/trusted/grove-release",
-			"PROVENANCE=/trusted/BUILD_PROVENANCE.json",
-			"PROVENANCE_SHA256="+strings.Repeat("a", 64),
-			"PRIVATE_KEY_FILE=/trusted/update.key",
-		)
-		if strings.Contains(signDry, "go build") {
-			t.Fatalf("make sign-release must never build signer from current checkout:\n%s", signDry)
-		}
-		for _, flag := range []string{"--signer-bin", "--provenance", "--provenance-sha256", "--private-key-file"} {
-			if !strings.Contains(signDry, flag) {
-				t.Fatalf("make sign-release missing %s:\n%s", flag, signDry)
-			}
 		}
 	}
 
@@ -2841,16 +2950,14 @@ func TestScriptPrivateKeyIsolationAndSignReleaseEndToEnd(t *testing.T) {
 		}
 	})
 
-	// 6c. Env-provided private keys MUST NOT be visible in child environment during provenance verification.
+	// 6c. Env-provided private keys and Make key-path variables MUST NOT be visible in child environment.
 	t.Run("sign-release-hides-env-private-key-during-provenance", func(t *testing.T) {
 		wrapperBin := filepath.Join(trustedDir, "env-audit-signer")
 		wrapperSrc := fmt.Sprintf(`#!/bin/sh
 set -eu
-if [ "${1:-}" = "provenance" ]; then
-    if [ -n "${GROVE_UPDATE_PRIVATE_KEY:-}" ] || [ -n "${GROVE_UPDATE_PRIVATE_KEY_FILE:-}" ]; then
-        echo "LEAKED_ENV_KEY during provenance" >&2
-        exit 99
-    fi
+if [ -n "${GROVE_UPDATE_PRIVATE_KEY:-}" ] || [ -n "${GROVE_UPDATE_PRIVATE_KEY_FILE:-}" ] || [ -n "${PRIVATE_KEY_FILE:-}" ] || [ -n "${MAKEFLAGS:-}" ] || [ -n "${MAKEOVERRIDES:-}" ]; then
+    echo "LEAKED_ENV_KEY in child process" >&2
+    exit 99
 fi
 exec %q "$@"
 `, trustedSignerBin)
@@ -2887,6 +2994,9 @@ exec %q "$@"
 			cmd.Dir = root
 			cmd.Env = cleanEnv(
 				tc.keyEnv,
+				"PRIVATE_KEY_FILE="+sentinelKeyFile,
+				"MAKEFLAGS=PRIVATE_KEY_FILE="+sentinelKeyFile,
+				"MAKEOVERRIDES=PRIVATE_KEY_FILE="+sentinelKeyFile,
 				"TMPDIR="+isolatedTmp,
 				"UPDATE_PUBLIC_KEY=",
 				"UPDATE_RELEASE_BASE_URL=https://example.com/releases/download/v0.8.0",
@@ -2900,6 +3010,28 @@ exec %q "$@"
 			if _, statErr := os.Stat(filepath.Join(envDir, "update-darwin-arm64.json.sig")); statErr != nil {
 				t.Fatalf("%s: missing expected signature: %v", tc.name, statErr)
 			}
+		}
+	})
+
+	// 6d. scripts/sign-release.sh refuses to run when its own repository overlaps --out-dir (e.g. dist/release-v...).
+	t.Run("sign-release-wrapper-refuses-overlapping-out-dir", func(t *testing.T) {
+		overlapDir, err := os.MkdirTemp(root, ".test-overlap-out-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(overlapDir) })
+		cmd := exec.Command("sh", filepath.Join(root, "scripts", "sign-release.sh"),
+			"--signer-bin", trustedSignerBin,
+			"--provenance-sha256", provSHA256,
+			"--private-key-file", nonexistentKey,
+			"--out-dir", overlapDir,
+			"--version", "0.8.0",
+		)
+		cmd.Dir = root
+		cmd.Env = cleanEnv("TMPDIR="+isolatedTmp, "UPDATE_PREV_FEED_BASE_URL=", "CHANGELOG_PATH=")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "overlapping --out-dir") {
+			t.Fatalf("expected overlapping --out-dir refusal, err=%v out:\n%s", err, string(out))
 		}
 	})
 
@@ -3519,7 +3651,8 @@ func TestSingleCopyAtomicStagingAndHardLinkProtection(t *testing.T) {
 		}
 	})
 
-	// 5. Late publication rename failure on the final .sig rolls back the entire generation byte-identically.
+	// 5. Late publication rename failure on the final .sig leaves prior .sig untouched in place
+	//    and rolls back earlier replaced files byte-identically with no leftover .grove-bak-* files.
 	t.Run("atomic-publish-rollback-on-last-rename-failure", func(t *testing.T) {
 		outDir := filepath.Join(tmp, "out-rollback-rename")
 		priorArchive := filepath.Join(outDir, "grove-update-v0.8.0-windows-amd64.tar.gz")
@@ -3532,10 +3665,14 @@ func TestSingleCopyAtomicStagingAndHardLinkProtection(t *testing.T) {
 		winDir := filepath.Join(tmp, "win-rollback-src")
 		writeTestFile(t, filepath.Join(winDir, "grove-gui.exe"), makeFakePE(pe.IMAGE_FILE_MACHINE_AMD64, 4096, 21), 0o755)
 
+		sigPresentAtFailure := false
 		origRename := renameFile
 		t.Cleanup(func() { renameFile = origRename })
 		renameFile = func(oldpath, newpath string) error {
 			if filepath.Clean(newpath) == filepath.Clean(priorSig) {
+				if raw, rerr := os.ReadFile(priorSig); rerr == nil && string(raw) == "PRIOR-GEN-SIG-BYTES" {
+					sigPresentAtFailure = true
+				}
 				return fmt.Errorf("injected rename failure on %s", filepath.Base(newpath))
 			}
 			return origRename(oldpath, newpath)
@@ -3549,6 +3686,9 @@ func TestSingleCopyAtomicStagingAndHardLinkProtection(t *testing.T) {
 		}, &stdout, &stderr)
 		if err == nil || !strings.Contains(err.Error(), "injected rename failure") {
 			t.Fatalf("expected injected rename failure, got %v", err)
+		}
+		if !sigPresentAtFailure {
+			t.Fatalf("prior .sig must stay in place until its own replacement succeeds")
 		}
 		for p, want := range map[string]string{
 			priorArchive:  "PRIOR-GEN-ARCHIVE-BYTES",
@@ -3566,6 +3706,89 @@ func TestSingleCopyAtomicStagingAndHardLinkProtection(t *testing.T) {
 		}
 		if len(entries) != 3 {
 			t.Fatalf("leftover staging or backup files in outDir after rollback: %v", entries)
+		}
+	})
+
+	// 5b. Forced rollback failure joins original publish error + restore error naming the retained .grove-bak-* path.
+	t.Run("publish-rollback-reports-joined-restore-error-and-retains-backup", func(t *testing.T) {
+		outDir := filepath.Join(tmp, "out-rollback-restore-fail")
+		priorArchive := filepath.Join(outDir, "grove-update-v0.8.0-windows-amd64.tar.gz")
+		priorManifest := filepath.Join(outDir, updater.ManifestName("windows-amd64"))
+		priorSig := filepath.Join(outDir, updater.ManifestSignatureName("windows-amd64"))
+		writeTestFile(t, priorArchive, []byte("PRIOR-GEN-ARCHIVE-BYTES"), 0o644)
+		writeTestFile(t, priorManifest, []byte("PRIOR-GEN-MANIFEST-BYTES"), 0o644)
+		writeTestFile(t, priorSig, []byte("PRIOR-GEN-SIG-BYTES"), 0o644)
+
+		winDir := filepath.Join(tmp, "win-rollback-restore-fail-src")
+		writeTestFile(t, filepath.Join(winDir, "grove-gui.exe"), makeFakePE(pe.IMAGE_FILE_MACHINE_AMD64, 4096, 23), 0o755)
+
+		origRename := renameFile
+		t.Cleanup(func() { renameFile = origRename })
+		renameFile = func(oldpath, newpath string) error {
+			if filepath.Clean(newpath) == filepath.Clean(priorSig) {
+				return fmt.Errorf("injected publish failure on %s", filepath.Base(newpath))
+			}
+			if filepath.Clean(newpath) == filepath.Clean(priorManifest) && strings.HasPrefix(filepath.Base(oldpath), ".grove-bak-") {
+				return fmt.Errorf("injected restore failure on %s", filepath.Base(newpath))
+			}
+			return origRename(oldpath, newpath)
+		}
+
+		var stdout, stderr bytes.Buffer
+		err := run([]string{
+			"package", "--target", "windows-amd64", "--version", "0.8.0",
+			"--input", winDir, "--out-dir", outDir,
+			"--base-url", "https://example.com/v0.8.0", "--changelog", "", "--private-key-file", keyFile,
+		}, &stdout, &stderr)
+		if err == nil {
+			t.Fatalf("expected joined publish + restore error, got nil")
+		}
+		errMsg := err.Error()
+		for _, wantSub := range []string{
+			"injected publish failure",
+			"injected restore failure",
+			"restore " + priorManifest + " from backup ",
+			".grove-bak-",
+		} {
+			if !strings.Contains(errMsg, wantSub) {
+				t.Fatalf("returned error missing %q:\n%s", wantSub, errMsg)
+			}
+		}
+
+		// Prior archive was restored and prior .sig was never moved aside.
+		for p, want := range map[string]string{
+			priorArchive: "PRIOR-GEN-ARCHIVE-BYTES",
+			priorSig:     "PRIOR-GEN-SIG-BYTES",
+		} {
+			got, readErr := os.ReadFile(p)
+			if readErr != nil || string(got) != want {
+				t.Fatalf("file %s: got=%q err=%v want=%q", p, string(got), readErr, want)
+			}
+		}
+
+		// Exactly one retained backup file exists for the failed manifest restore and holds original bytes.
+		entries, err := os.ReadDir(outDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var retainedBackups []string
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".grove-stage-") {
+				t.Fatalf("leftover staged temp file %s", e.Name())
+			}
+			if strings.HasPrefix(e.Name(), ".grove-bak-") {
+				retainedBackups = append(retainedBackups, filepath.Join(outDir, e.Name()))
+			}
+		}
+		if len(retainedBackups) != 1 {
+			t.Fatalf("expected exactly 1 retained backup file, got %v", retainedBackups)
+		}
+		if !strings.Contains(errMsg, retainedBackups[0]) {
+			t.Fatalf("error %q does not identify retained backup path %q", errMsg, retainedBackups[0])
+		}
+		bakBytes, err := os.ReadFile(retainedBackups[0])
+		if err != nil || string(bakBytes) != "PRIOR-GEN-MANIFEST-BYTES" {
+			t.Fatalf("retained backup bytes = %q err=%v, want PRIOR-GEN-MANIFEST-BYTES", string(bakBytes), err)
 		}
 	})
 
@@ -3743,23 +3966,57 @@ func TestExecutableAndArchitectureValidation(t *testing.T) {
 		return destPath
 	}
 
-	// Positive cases: PIE ELF (ET_DYN with PT_LOAD PF_X + Entry != 0, no DT_SONAME) and universal Mach-O with TypeExec slice.
+	// Positive cases: PIE ELF (static PIE via DF_1_PIE and dynamic PIE via PT_INTERP, both with Entry inside
+	// file-backed executable PT_LOAD) and universal Mach-O with TypeExec slice.
 	t.Run("accepts-elf-pie-and-universal-macho-exec", func(t *testing.T) {
-		pieArchive := writeSingleEntryTarGz(
-			filepath.Join(tmp, "grove-cli-v0.8.0-linux-amd64-pie.tar.gz"),
+		staticPieArchive := writeSingleEntryTarGz(
+			filepath.Join(tmp, "grove-cli-v0.8.0-linux-amd64-static-pie.tar.gz"),
 			"grove",
-			makeFakeELFWithOpts(elf.EM_X86_64, elf.ET_DYN, 0x1050, true, "", 1024, 9),
+			makeFakeELFCustom(fakeELFOpts{
+				machine:      elf.EM_X86_64,
+				typ:          elf.ET_DYN,
+				entry:        0x400100,
+				withExecLoad: true,
+				df1Pie:       true,
+				size:         1024,
+				seed:         9,
+			}),
 			0o755,
 		)
-		outPie := filepath.Join(tmp, "out-elf-pie")
+		outStaticPie := filepath.Join(tmp, "out-elf-static-pie")
 		stdout.Reset()
 		stderr.Reset()
 		if err := run([]string{
 			"package", "--target", "linux-amd64", "--version", "0.8.0",
-			"--input", pieArchive, "--out-dir", outPie,
+			"--input", staticPieArchive, "--out-dir", outStaticPie,
 			"--base-url", "https://example.com/v0.8.0", "--changelog", "", "--private-key-file", keyFile,
 		}, &stdout, &stderr); err != nil {
-			t.Fatalf("valid ELF PIE rejected: %v", err)
+			t.Fatalf("valid static ELF PIE rejected: %v", err)
+		}
+
+		dynPieArchive := writeSingleEntryTarGz(
+			filepath.Join(tmp, "grove-cli-v0.8.0-linux-amd64-dyn-pie.tar.gz"),
+			"grove",
+			makeFakeELFCustom(fakeELFOpts{
+				machine:      elf.EM_X86_64,
+				typ:          elf.ET_DYN,
+				entry:        0x400100,
+				withExecLoad: true,
+				interp:       "/lib64/ld-linux-x86-64.so.2",
+				size:         1024,
+				seed:         10,
+			}),
+			0o755,
+		)
+		outDynPie := filepath.Join(tmp, "out-elf-dyn-pie")
+		stdout.Reset()
+		stderr.Reset()
+		if err := run([]string{
+			"package", "--target", "linux-amd64", "--version", "0.8.0",
+			"--input", dynPieArchive, "--out-dir", outDynPie,
+			"--base-url", "https://example.com/v0.8.0", "--changelog", "", "--private-key-file", keyFile,
+		}, &stdout, &stderr); err != nil {
+			t.Fatalf("valid dynamic ELF PIE (PT_INTERP) rejected: %v", err)
 		}
 
 		fatBin := makeFakeFatMachO([]struct {
@@ -3850,7 +4107,78 @@ func TestExecutableAndArchitectureValidation(t *testing.T) {
 	elfShlibSonameTar := writeSingleEntryTarGz(
 		filepath.Join(tmp, "elf-so-soname.tar.gz"),
 		"grove",
-		makeFakeELFWithOpts(elf.EM_AARCH64, elf.ET_DYN, 0x1000, true, "libgrove.so.1", 512, 8),
+		makeFakeELFCustom(fakeELFOpts{
+			machine:      elf.EM_AARCH64,
+			typ:          elf.ET_DYN,
+			entry:        0x400100,
+			withExecLoad: true,
+			soname:       "libgrove.so.1",
+			df1Pie:       true,
+			size:         1024,
+			seed:         8,
+		}),
+		0o755,
+	)
+	elfShlibNoSonameNoPieTar := writeSingleEntryTarGz(
+		filepath.Join(tmp, "elf-so-no-soname-no-pie.tar.gz"),
+		"grove",
+		makeFakeELFCustom(fakeELFOpts{
+			machine:      elf.EM_X86_64,
+			typ:          elf.ET_DYN,
+			entry:        0x400100,
+			withExecLoad: true,
+			size:         1024,
+			seed:         11,
+		}),
+		0o755,
+	)
+	elfPieEntryInDataTar := writeSingleEntryTarGz(
+		filepath.Join(tmp, "elf-pie-entry-in-data.tar.gz"),
+		"grove",
+		makeFakeELFCustom(fakeELFOpts{
+			machine:      elf.EM_X86_64,
+			typ:          elf.ET_DYN,
+			entry:        0x600050,
+			withExecLoad: true,
+			execVaddr:    0x400000,
+			execFilesz:   0x200,
+			withDataLoad: true,
+			dataVaddr:    0x600000,
+			dataFilesz:   0x200,
+			df1Pie:       true,
+			size:         1024,
+			seed:         12,
+		}),
+		0o755,
+	)
+	elfExecEntryOutsideLoadTar := writeSingleEntryTarGz(
+		filepath.Join(tmp, "elf-exec-entry-outside-load.tar.gz"),
+		"grove",
+		makeFakeELFCustom(fakeELFOpts{
+			machine:      elf.EM_X86_64,
+			typ:          elf.ET_EXEC,
+			entry:        0x400500,
+			withExecLoad: true,
+			execVaddr:    0x400000,
+			execFilesz:   0x200,
+			size:         1024,
+			seed:         13,
+		}),
+		0o755,
+	)
+	elfMalformedDynTar := writeSingleEntryTarGz(
+		filepath.Join(tmp, "elf-malformed-pt-dynamic.tar.gz"),
+		"grove",
+		makeFakeELFCustom(fakeELFOpts{
+			machine:      elf.EM_X86_64,
+			typ:          elf.ET_DYN,
+			entry:        0x400100,
+			withExecLoad: true,
+			interp:       "/lib64/ld-linux-x86-64.so.2",
+			malformedDyn: true,
+			size:         1024,
+			seed:         14,
+		}),
 		0o755,
 	)
 	elfNoExecBitTar := writeSingleEntryTarGz(
@@ -3876,6 +4204,10 @@ func TestExecutableAndArchitectureValidation(t *testing.T) {
 		{"elf-relocatable-obj", "linux-arm64", elfRelObjTar, "ELF type"},
 		{"elf-shlib-zero-entry", "linux-arm64", elfShlibZeroEntryTar, "zero ELF entry point"},
 		{"elf-shlib-dt-soname", "linux-arm64", elfShlibSonameTar, "DT_SONAME"},
+		{"elf-shlib-no-soname-no-pie", "linux-amd64", elfShlibNoSonameNoPieTar, "lacks affirmative PIE evidence"},
+		{"elf-pie-entry-in-data-load", "linux-amd64", elfPieEntryInDataTar, "does not fall within a file-backed executable PT_LOAD"},
+		{"elf-exec-entry-outside-load", "linux-amd64", elfExecEntryOutsideLoadTar, "does not fall within a file-backed executable PT_LOAD"},
+		{"elf-malformed-pt-dynamic", "linux-amd64", elfMalformedDynTar, "malformed ELF PT_DYNAMIC"},
 		{"elf-missing-exec-bit-0644", "linux-arm64", elfNoExecBitTar, "lacks Unix execute permission"},
 	}
 	for _, tc := range strictCases {
@@ -4174,4 +4506,170 @@ chmod 755 "$out"
 			t.Fatalf("verifyBuildProvenance failed: gotPub=%q err=%v", gotPub, err)
 		}
 	})
+}
+
+func TestSignReleaseSubcommandOutsideBuildCheckout(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64, privB64, pub, _ := testKeypair(t)
+	keyFile := writeTestKeyFile(t, privB64)
+
+	// Build a trusted external grove-release binary into a separate temp dir.
+	trustedDir := t.TempDir()
+	trustedSignerBin := filepath.Join(trustedDir, "grove-release")
+	buildCmd := exec.Command("go", "build", "-trimpath", "-o", trustedSignerBin, "./cmd/grove-release")
+	buildCmd.Dir = root
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build trusted grove-release: %v\n%s", err, string(out))
+	}
+
+	// Simulate an untrusted build checkout with a trap scripts/sign-release.sh marker wrapper.
+	buildCheckout := t.TempDir()
+	markerSentinel := filepath.Join(buildCheckout, "WRAPPER_EXECUTED_SENTINEL")
+	markerScript := fmt.Sprintf("#!/bin/sh\necho EXECUTED > %q\nexit 99\n", markerSentinel)
+	writeTestFile(t, filepath.Join(buildCheckout, "scripts", "sign-release.sh"), []byte(markerScript), 0o755)
+
+	releaseDir := filepath.Join(buildCheckout, "dist", "release-v0.8.0")
+	stageTmp := t.TempDir()
+	macArmApp := filepath.Join(stageTmp, "arm64", "Grove.app")
+	writeTestFile(t, filepath.Join(macArmApp, "Contents", "MacOS", "Grove"), makeFakeMachO(macho.CpuArm64, 4096, 1), 0o755)
+	macAmdApp := filepath.Join(stageTmp, "amd64", "Grove.app")
+	writeTestFile(t, filepath.Join(macAmdApp, "Contents", "MacOS", "Grove"), makeFakeMachO(macho.CpuAmd64, 4096, 2), 0o755)
+	winAmdDir := filepath.Join(stageTmp, "win-amd64")
+	writeTestFile(t, filepath.Join(winAmdDir, "grove-gui.exe"), makeFakePE(pe.IMAGE_FILE_MACHINE_AMD64, 4096, 3), 0o755)
+	winArmDir := filepath.Join(stageTmp, "win-arm64")
+	writeTestFile(t, filepath.Join(winArmDir, "grove-gui.exe"), makeFakePE(pe.IMAGE_FILE_MACHINE_ARM64, 4096, 4), 0o755)
+
+	var stdout, stderr bytes.Buffer
+	for _, item := range []struct{ target, dir string }{
+		{"darwin-arm64", macArmApp},
+		{"darwin-amd64", macAmdApp},
+		{"windows-amd64", winAmdDir},
+		{"windows-arm64", winArmDir},
+	} {
+		if err := run([]string{"archive", "--target", item.target, "--version", "0.8.0", "--input", item.dir, "--out-dir", releaseDir}, &stdout, &stderr); err != nil {
+			t.Fatalf("archive %s: %v", item.target, err)
+		}
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		makeLinuxCLIArchiveForArch(t, filepath.Join(releaseDir, "grove-cli-v0.8.0-linux-"+arch+".tar.gz"), arch, true)
+	}
+
+	artifacts := []string{
+		"grove-update-v0.8.0-darwin-arm64.tar.gz",
+		"grove-update-v0.8.0-darwin-amd64.tar.gz",
+		"grove-update-v0.8.0-windows-amd64.tar.gz",
+		"grove-update-v0.8.0-windows-arm64.tar.gz",
+		"grove-cli-v0.8.0-linux-amd64.tar.gz",
+		"grove-cli-v0.8.0-linux-arm64.tar.gz",
+	}
+	provPath := filepath.Join(trustedDir, "BUILD_PROVENANCE.json")
+	if err := writeBuildProvenance(provPath, "0.8.0", pubB64, releaseDir, artifacts); err != nil {
+		t.Fatalf("writeBuildProvenance: %v", err)
+	}
+	provBytes, err := os.ReadFile(provPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(releaseDir, "BUILD_PROVENANCE.json"), provBytes, 0o644)
+	provSum := sha256.Sum256(provBytes)
+	provSHA256 := hex.EncodeToString(provSum[:])
+
+	// (a) Run external trusted grove-release sign-release against <build-checkout>/dist/release-v0.8.0.
+	signCmd := exec.Command(trustedSignerBin,
+		"sign-release",
+		"--out-dir", releaseDir,
+		"--provenance", provPath,
+		"--provenance-sha256", provSHA256,
+		"--private-key-file", keyFile,
+	)
+	signCmd.Dir = trustedDir
+	if out, err := signCmd.CombinedOutput(); err != nil {
+		t.Fatalf("trusted grove-release sign-release failed: %v\n%s", err, string(out))
+	}
+
+	// Verify all 6 targets produced valid signed manifests + detached .sig files and SHA256SUMS.txt.
+	allTargets := []string{"darwin-arm64", "darwin-amd64", "windows-amd64", "windows-arm64", "linux-amd64", "linux-arm64"}
+	for _, target := range allTargets {
+		mRaw, err := os.ReadFile(filepath.Join(releaseDir, updater.ManifestName(target)))
+		if err != nil {
+			t.Fatalf("missing manifest for %s: %v", target, err)
+		}
+		sRaw, err := os.ReadFile(filepath.Join(releaseDir, updater.ManifestSignatureName(target)))
+		if err != nil {
+			t.Fatalf("missing .sig for %s: %v", target, err)
+		}
+		if err := updater.VerifyManifestBytes(pub, buildinfo.AppIdentifier, target, mRaw, string(sRaw)); err != nil {
+			t.Fatalf("manifest sig verify %s failed: %v", target, err)
+		}
+	}
+	sumsBytes, err := os.ReadFile(filepath.Join(releaseDir, "SHA256SUMS.txt"))
+	if err != nil {
+		t.Fatalf("missing SHA256SUMS.txt: %v", err)
+	}
+	for _, wantName := range []string{"update-darwin-arm64.json.sig", "update-windows-amd64.json.sig", "update-linux-arm64.json.sig"} {
+		if !strings.Contains(string(sumsBytes), wantName) {
+			t.Fatalf("SHA256SUMS.txt missing %q:\n%s", wantName, string(sumsBytes))
+		}
+	}
+
+	// (b) The build-checkout marker wrapper MUST NEVER have executed.
+	if _, statErr := os.Stat(markerSentinel); !os.IsNotExist(statErr) {
+		t.Fatalf("build-checkout marker wrapper was executed (sentinel exists at %s)", markerSentinel)
+	}
+
+	// (c) Mutating BOTH an archive AND the adjacent BUILD_PROVENANCE.json still fails closed via --provenance-sha256
+	//     BEFORE opening --private-key-file, producing zero manifests or signatures.
+	jointDir := filepath.Join(t.TempDir(), "joint-tampered")
+	for _, name := range artifacts {
+		data, err := os.ReadFile(filepath.Join(releaseDir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name == "grove-cli-v0.8.0-linux-arm64.tar.gz" {
+			data[len(data)-1] ^= 0xff
+		}
+		writeTestFile(t, filepath.Join(jointDir, name), data, 0o644)
+	}
+	if err := writeBuildProvenance(filepath.Join(jointDir, "BUILD_PROVENANCE.json"), "0.8.0", pubB64, jointDir, artifacts); err != nil {
+		t.Fatal(err)
+	}
+	nonexistentKey := filepath.Join(trustedDir, "DO-NOT-OPEN.key")
+	jointCmd := exec.Command(trustedSignerBin,
+		"sign-release",
+		"--out-dir", jointDir,
+		"--provenance-sha256", provSHA256,
+		"--private-key-file", nonexistentKey,
+	)
+	jointCmd.Dir = trustedDir
+	jointOut, jointErr := jointCmd.CombinedOutput()
+	if jointErr == nil || !strings.Contains(string(jointOut), "BUILD_PROVENANCE.json SHA-256 mismatch") {
+		t.Fatalf("expected BUILD_PROVENANCE.json SHA-256 mismatch, err=%v out:\n%s", jointErr, string(jointOut))
+	}
+	if strings.Contains(string(jointOut), "DO-NOT-OPEN.key") {
+		t.Fatalf("sign-release opened private key before authenticating provenance:\n%s", string(jointOut))
+	}
+	entries, err := os.ReadDir(jointDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".sig") || strings.HasPrefix(e.Name(), "update-") {
+			t.Fatalf("joint tampering emitted %s", e.Name())
+		}
+	}
+
+	// (d) Makefile contains no build-checkout sign-release wrapper invocation or PRIVATE_KEY_FILE.
+	makefileBytes, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	makefile := string(makefileBytes)
+	for _, forbidden := range []string{"sign-release:", "./scripts/sign-release.sh", "PRIVATE_KEY_FILE"} {
+		if strings.Contains(makefile, forbidden) {
+			t.Fatalf("Makefile must not contain %q", forbidden)
+		}
+	}
 }

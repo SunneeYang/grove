@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"debug/elf"
 	"debug/macho"
@@ -272,44 +273,158 @@ func validateExecutableStream(r io.Reader, size int64, want execExpectation, tar
 		return nil
 
 	case "elf":
-		ef, err := elf.NewFile(tmp)
-		if err != nil {
-			return fmt.Errorf("%s is not a valid ELF binary: %w", want.entryPath, err)
-		}
-		defer ef.Close()
-		if ef.Class != elf.ELFCLASS64 {
-			return fmt.Errorf("%s has ELF class %s, want %s for %s", want.entryPath, ef.Class, elf.ELFCLASS64, target)
-		}
-		if ef.Machine != want.elfMach {
-			return fmt.Errorf("%s has ELF machine %s, want %s for %s", want.entryPath, ef.Machine, want.elfMach, target)
-		}
-		if ef.Entry == 0 {
-			return fmt.Errorf("%s has zero ELF entry point for %s", want.entryPath, target)
-		}
-		switch ef.Type {
-		case elf.ET_EXEC:
-			return nil
-		case elf.ET_DYN:
-			hasExecLoad := false
-			for _, p := range ef.Progs {
-				if p.Type == elf.PT_LOAD && p.Flags&elf.PF_X != 0 {
-					hasExecLoad = true
-					break
-				}
-			}
-			if !hasExecLoad {
-				return fmt.Errorf("%s ELF PIE binary missing executable PT_LOAD segment for %s", want.entryPath, target)
-			}
-			sonames, _ := ef.DynString(elf.DT_SONAME)
-			if len(sonames) > 0 {
-				return fmt.Errorf("%s is an ELF shared library (DT_SONAME %q), not an executable for %s", want.entryPath, sonames[0], target)
-			}
-			return nil
-		default:
-			return fmt.Errorf("%s has ELF type %s, want executable (%s or PIE %s) for %s", want.entryPath, ef.Type, elf.ET_EXEC, elf.ET_DYN, target)
-		}
+		return validateELFExecutable(tmp, size, want, target)
 
 	default:
 		return fmt.Errorf("unknown executable format %q", want.format)
 	}
+}
+
+func validateELFExecutable(r io.ReaderAt, size int64, want execExpectation, target string) error {
+	ef, err := elf.NewFile(r)
+	if err != nil {
+		return fmt.Errorf("%s is not a valid ELF binary: %w", want.entryPath, err)
+	}
+	defer ef.Close()
+	if ef.Class != elf.ELFCLASS64 {
+		return fmt.Errorf("%s has ELF class %s, want %s for %s", want.entryPath, ef.Class, elf.ELFCLASS64, target)
+	}
+	if ef.Machine != want.elfMach {
+		return fmt.Errorf("%s has ELF machine %s, want %s for %s", want.entryPath, ef.Machine, want.elfMach, target)
+	}
+	if ef.Entry == 0 {
+		return fmt.Errorf("%s has zero ELF entry point for %s", want.entryPath, target)
+	}
+	if ef.Type != elf.ET_EXEC && ef.Type != elf.ET_DYN {
+		return fmt.Errorf("%s has ELF type %s, want executable (%s or PIE %s) for %s", want.entryPath, ef.Type, elf.ET_EXEC, elf.ET_DYN, target)
+	}
+
+	entryMapped := false
+	for _, p := range ef.Progs {
+		if p.Type != elf.PT_LOAD || p.Flags&elf.PF_X == 0 || p.Filesz == 0 {
+			continue
+		}
+		if p.Off > uint64(size) || p.Filesz > uint64(size)-p.Off {
+			continue
+		}
+		if ef.Entry >= p.Vaddr && ef.Entry-p.Vaddr < p.Filesz {
+			entryMapped = true
+			break
+		}
+	}
+	if !entryMapped {
+		return fmt.Errorf("%s ELF entry point 0x%x does not fall within a file-backed executable PT_LOAD segment for %s", want.entryPath, ef.Entry, target)
+	}
+	if ef.Type == elf.ET_EXEC {
+		return nil
+	}
+
+	// For ET_DYN, require affirmative PIE evidence (DF_1_PIE or valid PT_INTERP)
+	// and explicitly reject DT_SONAME or malformed dynamic/interpreter metadata.
+	const maxDynamicBytes = 16 << 20
+	hasValidInterp := false
+	hasSONAME := false
+	hasDF1PIE := false
+
+	for _, p := range ef.Progs {
+		switch p.Type {
+		case elf.PT_INTERP:
+			if p.Filesz <= 1 || p.Filesz > 4096 || p.Off > uint64(size) || p.Filesz > uint64(size)-p.Off {
+				return fmt.Errorf("%s has malformed ELF PT_INTERP segment for %s", want.entryPath, target)
+			}
+			buf := make([]byte, p.Filesz)
+			if _, err := r.ReadAt(buf, int64(p.Off)); err != nil {
+				return fmt.Errorf("%s has unreadable ELF PT_INTERP segment for %s: %w", want.entryPath, target, err)
+			}
+			if !isValidELFInterp(buf) {
+				return fmt.Errorf("%s has invalid ELF PT_INTERP path for %s", want.entryPath, target)
+			}
+			hasValidInterp = true
+		case elf.PT_DYNAMIC:
+			if p.Filesz == 0 || p.Filesz%16 != 0 || p.Filesz > maxDynamicBytes || p.Off > uint64(size) || p.Filesz > uint64(size)-p.Off {
+				return fmt.Errorf("%s has malformed ELF PT_DYNAMIC segment for %s", want.entryPath, target)
+			}
+			dynBuf := make([]byte, p.Filesz)
+			if _, err := r.ReadAt(dynBuf, int64(p.Off)); err != nil {
+				return fmt.Errorf("%s has unreadable ELF PT_DYNAMIC segment for %s: %w", want.entryPath, target, err)
+			}
+			soname, pie, err := parseELF64Dynamic(dynBuf, ef.ByteOrder)
+			if err != nil {
+				return fmt.Errorf("%s has malformed ELF PT_DYNAMIC segment for %s: %w", want.entryPath, target, err)
+			}
+			hasSONAME = hasSONAME || soname
+			hasDF1PIE = hasDF1PIE || pie
+		}
+	}
+
+	if ds := ef.SectionByType(elf.SHT_DYNAMIC); ds != nil {
+		if ds.Size == 0 || ds.Size%16 != 0 || ds.Size > maxDynamicBytes {
+			return fmt.Errorf("%s has malformed ELF SHT_DYNAMIC section for %s", want.entryPath, target)
+		}
+		dynBuf, err := ds.Data()
+		if err != nil {
+			return fmt.Errorf("%s has unreadable ELF SHT_DYNAMIC section for %s: %w", want.entryPath, target, err)
+		}
+		soname, pie, err := parseELF64Dynamic(dynBuf, ef.ByteOrder)
+		if err != nil {
+			return fmt.Errorf("%s has malformed ELF SHT_DYNAMIC section for %s: %w", want.entryPath, target, err)
+		}
+		hasSONAME = hasSONAME || soname
+		hasDF1PIE = hasDF1PIE || pie
+	}
+
+	if hasSONAME {
+		if sonames, err := ef.DynString(elf.DT_SONAME); err == nil && len(sonames) > 0 {
+			return fmt.Errorf("%s is an ELF shared library (DT_SONAME %q), not an executable for %s", want.entryPath, sonames[0], target)
+		}
+		return fmt.Errorf("%s is an ELF shared library (DT_SONAME present), not an executable for %s", want.entryPath, target)
+	}
+	if !hasDF1PIE && !hasValidInterp {
+		return fmt.Errorf("%s ELF ET_DYN binary lacks affirmative PIE evidence (missing DF_1_PIE and PT_INTERP) for %s", want.entryPath, target)
+	}
+	return nil
+}
+
+func parseELF64Dynamic(data []byte, bo binary.ByteOrder) (hasSONAME, hasDF1PIE bool, err error) {
+	if len(data) == 0 || len(data)%16 != 0 {
+		return false, false, fmt.Errorf("invalid dynamic table length %d", len(data))
+	}
+	for off := 0; off < len(data); off += 16 {
+		tag := elf.DynTag(bo.Uint64(data[off : off+8]))
+		val := bo.Uint64(data[off+8 : off+16])
+		if tag == elf.DT_NULL {
+			return hasSONAME, hasDF1PIE, nil
+		}
+		switch tag {
+		case elf.DT_SONAME:
+			hasSONAME = true
+		case elf.DT_FLAGS_1:
+			if val&uint64(elf.DF_1_PIE) != 0 {
+				hasDF1PIE = true
+			}
+		}
+	}
+	return false, false, fmt.Errorf("missing DT_NULL terminator")
+}
+
+func isValidELFInterp(buf []byte) bool {
+	nul := bytes.IndexByte(buf, 0)
+	if nul <= 0 {
+		return false
+	}
+	for _, b := range buf[nul:] {
+		if b != 0 {
+			return false
+		}
+	}
+	interp := buf[:nul]
+	if interp[0] != '/' {
+		return false
+	}
+	for _, b := range interp {
+		if b < 0x21 || b > 0x7e {
+			return false
+		}
+	}
+	return true
 }
