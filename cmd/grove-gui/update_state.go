@@ -28,6 +28,7 @@ import (
 const (
 	readOnlyInstallPermissionReason = "Grove cannot write to its install folder. Download the update manually from GitHub Releases."
 	invalidUpdateKeyReason          = "In-app updates are disabled due to an invalid update key configuration."
+	missingReleaseUpdateKeyReason   = "In-app updates are disabled: this release build is missing an update signing key."
 	invalidUpdateFeedReason         = "In-app updates are disabled due to an invalid update feed configuration."
 	unsupportedSelfUpdateOSReason   = "In-app updates are only supported on macOS and Windows."
 )
@@ -160,6 +161,7 @@ type mygoUpdateBackend struct {
 	source      mygo.UpdateSource
 	sourceErr   error
 	mygoEnabled func() bool
+	isDev       func() bool
 }
 
 func newMygoUpdateBackend() *mygoUpdateBackend {
@@ -181,6 +183,7 @@ func newMygoUpdateBackendForPlatform(client *updater.Client, goos, goarch string
 		source:      src,
 		sourceErr:   srcErr,
 		mygoEnabled: mygo.Updater.Enabled,
+		isDev:       mygo.IsDev,
 	}
 }
 
@@ -199,6 +202,17 @@ func (b *mygoUpdateBackend) updaterEnabled() bool {
 	return mygo.Updater.Enabled()
 }
 
+func (b *mygoUpdateBackend) isDevRuntime() bool {
+	if b.isDev != nil {
+		return b.isDev()
+	}
+	return mygo.IsDev()
+}
+
+func (b *mygoUpdateBackend) allowUnsignedDevCheck() bool {
+	return buildinfo.AllowUnsignedDevCheck() && b.isDevRuntime()
+}
+
 func isDirWritable(dir string) bool {
 	if strings.TrimSpace(dir) == "" {
 		return false
@@ -209,6 +223,52 @@ func isDirWritable(dir string) bool {
 	}
 	_ = os.Remove(probe)
 	return true
+}
+
+func hasRestoreOrRollbackMessage(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "restoring update backup") ||
+		strings.Contains(msg, "returning installed update") ||
+		strings.Contains(msg, "removing installed update")
+}
+
+func hasRestoreOrRollbackError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if hasRestoreOrRollbackMessage(err) {
+		return true
+	}
+	return hasJoinedNonPermNonCancelError(err)
+}
+
+func hasJoinedNonPermNonCancelError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range multi.Unwrap() {
+			if sub == nil {
+				continue
+			}
+			if hasRestoreOrRollbackError(sub) {
+				return true
+			}
+			if _, isMulti := sub.(interface{ Unwrap() []error }); !isMulti {
+				if !isInstallPermissionError(sub) && !errors.Is(sub, context.Canceled) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		return hasJoinedNonPermNonCancelError(inner)
+	}
+	return false
 }
 
 func isInstallPermissionError(err error) bool {
@@ -243,6 +303,9 @@ func (b *mygoUpdateBackend) CanSelfUpdate() (bool, string) {
 	if buildinfo.ValidateUpdateKey() != nil {
 		return false, invalidUpdateKeyReason
 	}
+	if !buildinfo.HasConfiguredUpdateKey() && (!buildinfo.IsDevBuild() || !b.isDevRuntime()) {
+		return false, missingReleaseUpdateKeyReason
+	}
 	goos := b.targetOS()
 	if !isDesktopSelfUpdateOS(goos) {
 		return false, unsupportedSelfUpdateOSReason
@@ -274,6 +337,9 @@ func (b *mygoUpdateBackend) Check(ctx context.Context) (*updater.AvailableUpdate
 	if err := buildinfo.ValidateUpdateKey(); err != nil {
 		return nil, nil, err
 	}
+	if !buildinfo.HasConfiguredUpdateKey() && !b.allowUnsignedDevCheck() {
+		return nil, nil, updater.ErrUpdateKeyRequired
+	}
 	if canSelf, _ := b.CanSelfUpdate(); canSelf {
 		up, err := mygo.Updater.Check(ctx)
 		if err != nil || up == nil {
@@ -294,7 +360,7 @@ func (b *mygoUpdateBackend) Check(ctx context.Context) (*updater.AvailableUpdate
 		Target:                target,
 		CurrentVersion:        buildinfo.NormalizedVersion(),
 		PublicKey:             buildinfo.UpdatePublicKey,
-		AllowUnsignedDevCheck: !buildinfo.HasConfiguredUpdateKey(),
+		AllowUnsignedDevCheck: b.allowUnsignedDevCheck(),
 		AppID:                 buildinfo.AppIdentifier,
 		ReleasePageURL:        buildinfo.EffectiveReleasePageURL(),
 	})
@@ -442,8 +508,8 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 			}
 			return false
 		}
-		// Never let a background timer supersede an in-flight check or replace an offer under an open modal.
-		if !manual && (c.updateCheckReq.cancel != nil || c.vm.Update.ModalOpen) {
+		// Never let a background timer retry after a failed restore, supersede an in-flight check, or replace an offer under an open modal.
+		if !manual && (c.updateRestoreFailed || c.updateCheckReq.cancel != nil || c.vm.Update.ModalOpen) {
 			return false
 		}
 		c.updateCheckReq.stop()
@@ -506,10 +572,10 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 				c.vm.Update.Snapshot.Status == updater.StatusReadyToRestart {
 				return false
 			}
-			// Defer background offer replacements while the update modal is open,
-			// even for checks that were already in flight when the modal opened.
-			if !manual && c.vm.Update.ModalOpen {
-				if c.vm.Update.Snapshot.Status == updater.StatusChecking && c.vm.Update.Snapshot.Available == nil {
+			// Defer background offer replacements while the update modal is open or
+			// after a failed install restore, even for checks already in flight.
+			if !manual && (c.updateRestoreFailed || c.vm.Update.ModalOpen) {
+				if !c.updateRestoreFailed && c.vm.Update.Snapshot.Status == updater.StatusChecking && c.vm.Update.Snapshot.Available == nil {
 					c.vm.Update.Snapshot.Status = updater.StatusIdle
 					return true
 				}
@@ -623,7 +689,7 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 			}
 
 			autoDL, meteredPaused := updater.ShouldAutoDownload(c.effectiveUpdatePolicyLocked(), metered)
-			if autoDL {
+			if autoDL && !c.updateRestoreFailed {
 				c.startUpdateDownloadLocked(handle, true)
 				return true
 			}
@@ -791,12 +857,28 @@ func (c *Controller) startUpdateDownloadLocked(handle updateInstallHandle, auto 
 
 			if err == nil {
 				// Always honor a committed install even if cancel/metered pause raced past the pre-swap check.
+				c.updateRestoreFailed = false
 				c.vm.Update.Snapshot.Status = updater.StatusReadyToRestart
 				c.vm.Update.Snapshot.MeteredPaused = false
 				c.vm.Update.Snapshot.LastError = ""
 				if c.vm.Update.Snapshot.TotalBytes > 0 {
 					c.vm.Update.Snapshot.DownloadedBytes = c.vm.Update.Snapshot.TotalBytes
 				}
+				return true
+			}
+
+			if hasRestoreOrRollbackError(err) {
+				c.updateRestoreFailed = true
+				c.clearUpdateOfferLocked()
+				c.vm.Update.Snapshot.ReadOnlyReason = ""
+				c.vm.Update.Snapshot.LastError = err.Error()
+				c.vm.Update.Snapshot.Status = updater.StatusError
+				c.setToastLocked(views.ToastMessage{
+					Kind:       views.ToastError,
+					Text:       "Update installation failed",
+					Detail:     err.Error(),
+					Persistent: true,
+				})
 				return true
 			}
 

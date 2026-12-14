@@ -1144,7 +1144,7 @@ func TestUpdatePermissionErrorDowngradesToReadOnly(t *testing.T) {
 		}, nil
 	}
 	fb.installFn = func(context.Context, func(downloaded, total int64)) error {
-		return errors.Join(errors.New("mygo: installing the update"), os.ErrPermission)
+		return fmt.Errorf("mygo: installing the update: %w", os.ErrPermission)
 	}
 
 	h.startUpdaterWithSchedule(fb, 10*time.Millisecond, time.Hour)
@@ -1344,11 +1344,13 @@ func TestUpdateModalDeferBackgroundRefreshAndOfferGen(t *testing.T) {
 // back to unsigned checks, and explicitly scopes keyless read-only checks to dev builds.
 func TestMyGoUpdateBackendFailClosedAndKeyModes(t *testing.T) {
 	origKey := buildinfo.UpdatePublicKey
+	origMode := buildinfo.BuildMode
 	origFeed := buildinfo.UpdateFeedBaseURL
 	origPage := buildinfo.ReleasePageURL
 	origVer := buildinfo.Version
 	t.Cleanup(func() {
 		buildinfo.UpdatePublicKey = origKey
+		buildinfo.BuildMode = origMode
 		buildinfo.UpdateFeedBaseURL = origFeed
 		buildinfo.ReleasePageURL = origPage
 		buildinfo.Version = origVer
@@ -1473,6 +1475,7 @@ func TestMyGoUpdateBackendFailClosedAndKeyModes(t *testing.T) {
 	}
 
 	// (c) Empty dev key: fail-closed mygo.UpdateSource, CanSelfUpdate false, read-only dev notify check allowed.
+	buildinfo.BuildMode = "dev"
 	buildinfo.UpdatePublicKey = ""
 	buildinfo.UpdateFeedBaseURL = tlsSrv.URL + "/releases/latest/download"
 	var devSrc mygo.UpdateSource
@@ -1492,6 +1495,94 @@ func TestMyGoUpdateBackendFailClosedAndKeyModes(t *testing.T) {
 	avail, handle, err := devBackend.Check(context.Background())
 	if err != nil || avail == nil || avail.Version != "9.8.7" || handle != nil {
 		t.Fatalf("dev read-only Check() = (%+v, %v, %v), want v9.8.7 with nil install handle", avail, handle, err)
+	}
+}
+
+// Regression test for Astra Round 3 Finding E:
+// Real mygoUpdateBackend MUST fail closed with ErrUpdateKeyRequired (never returning
+// unsigned versions or notes) whenever UpdatePublicKey is empty and either BuildMode != "dev"
+// or MyGo reports production mode.
+func TestMyGoUpdateBackendKeylessProductionFailsClosed(t *testing.T) {
+	origKey := buildinfo.UpdatePublicKey
+	origMode := buildinfo.BuildMode
+	origFeed := buildinfo.UpdateFeedBaseURL
+	origPage := buildinfo.ReleasePageURL
+	origVer := buildinfo.Version
+	t.Cleanup(func() {
+		buildinfo.UpdatePublicKey = origKey
+		buildinfo.BuildMode = origMode
+		buildinfo.UpdateFeedBaseURL = origFeed
+		buildinfo.ReleasePageURL = origPage
+		buildinfo.Version = origVer
+		mygo.Updater.SetSource(nil)
+	})
+
+	const target = "darwin-arm64"
+	unsignedManifest := []byte(`{"version":"9.9.9","url":"https://example.invalid/grove.tar.gz","size":123,"changelog":[{"version":"9.9.9","notes":"Unsigned release notes"}]}`)
+	var tlsHits atomic.Int32
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tlsHits.Add(1)
+		if r.URL.Path == "/releases/latest/download/update-"+target+".json" {
+			_, _ = w.Write(unsignedManifest)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer tlsSrv.Close()
+
+	tlsClient := &updater.Client{
+		HTTPClient:            tlsSrv.Client(),
+		RetryBackoffs:         []time.Duration{},
+		AllowInsecureLoopback: false,
+	}
+
+	buildinfo.Version = "0.7.0"
+	buildinfo.UpdatePublicKey = ""
+	buildinfo.UpdateFeedBaseURL = tlsSrv.URL + "/releases/latest/download"
+	buildinfo.ReleasePageURL = buildinfo.DefaultReleasePageURL
+
+	cases := []struct {
+		name      string
+		buildMode string
+		prodEnv   bool
+		isDevFn   func() bool
+	}{
+		{name: "release_build_mode", buildMode: "release"},
+		{name: "empty_build_mode", buildMode: ""},
+		{name: "mygo_production_env", buildMode: "dev", prodEnv: true},
+		{name: "mygo_production_flag", buildMode: "dev", isDevFn: func() bool { return false }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			buildinfo.BuildMode = tc.buildMode
+			if tc.prodEnv {
+				t.Setenv("MYGO_ENV", "production")
+			}
+			hitsBefore := tlsHits.Load()
+
+			b := newMygoUpdateBackendForPlatform(tlsClient, "darwin", "arm64", nil)
+			b.mygoEnabled = func() bool { return true }
+			if tc.isDevFn != nil {
+				b.isDev = tc.isDevFn
+			}
+
+			canSelf, reason := b.CanSelfUpdate()
+			if canSelf || reason != missingReleaseUpdateKeyReason {
+				t.Fatalf("CanSelfUpdate() = (%v, %q), want (false, %q)", canSelf, reason, missingReleaseUpdateKeyReason)
+			}
+
+			avail, handle, err := b.Check(context.Background())
+			if !errors.Is(err, updater.ErrUpdateKeyRequired) {
+				t.Fatalf("Check() err = %v, want %v", err, updater.ErrUpdateKeyRequired)
+			}
+			if avail != nil || handle != nil {
+				t.Fatalf("Check() returned unsigned offer (%+v, %v), want (nil, nil)", avail, handle)
+			}
+			if got := tlsHits.Load() - hitsBefore; got != 0 {
+				t.Fatalf("keyless production Check() made %d TLS requests, want 0", got)
+			}
+		})
 	}
 }
 
@@ -1628,6 +1719,111 @@ func TestUpdateCancelPreservesPermissionAndRestoreErrors(t *testing.T) {
 		}
 		if vm.Toast == nil || vm.Toast.Kind != views.ToastError || !strings.Contains(vm.Toast.Detail, "restoring update backup: EIO") {
 			t.Fatalf("expected error toast preserving restore failure, got %+v", vm.Toast)
+		}
+	})
+
+	// Regression tests for Astra Round 3 Finding H:
+	// MyGo's swapFiles joins the original error (such as os.ErrPermission) with rollback/restore
+	// failures via errors.Join. Preserve the full error in StatusError (never downgrading to
+	// StatusReadOnly or suppressing on cancel) and disable automatic background retries.
+	for _, withCancel := range []bool{false, true} {
+		name := "joined_permission_and_restore_error_surfaces_status_error"
+		if withCancel {
+			name = "joined_permission_and_restore_error_after_cancel_surfaces_status_error"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Roots = []string{"/tmp/ws"}
+			cfg.Update.Policy = config.UpdatePolicyAuto
+			h := testController(t, cfg)
+			h.SeedUpdateNetworkStatus(true, false)
+
+			started := make(chan struct{}, 1)
+			fb := newFakeUpdateBackend()
+			fb.checkFn = func(context.Context) (*updater.AvailableUpdate, error) {
+				return &updater.AvailableUpdate{Version: "1.4.2", Size: 1024}, nil
+			}
+			fb.installFn = func(ctx context.Context, _ func(downloaded, total int64)) error {
+				started <- struct{}{}
+				if withCancel {
+					<-ctx.Done()
+				}
+				return errors.Join(
+					fmt.Errorf("swapping app bundle: %w", os.ErrPermission),
+					errors.New("restoring update backup: EIO"),
+				)
+			}
+
+			h.startUpdaterWithSchedule(fb, time.Hour, 25*time.Millisecond)
+			h.act.CheckForUpdates()
+			h.await(t, "available", func(vm views.ViewModel) bool {
+				return vm.Update.Snapshot.Status == updater.StatusAvailable
+			})
+			h.act.StartUpdateDownload(false)
+			<-started
+			if withCancel {
+				h.act.CancelUpdateDownload()
+			}
+
+			vm := h.await(t, "joined restore error surfaces StatusError", func(vm views.ViewModel) bool {
+				return vm.Update.Snapshot.Status == updater.StatusError && !vm.Update.DownloadCanceling
+			})
+			if vm.Update.Snapshot.Status == updater.StatusReadOnly {
+				t.Fatalf("joined restore error must not downgrade to StatusReadOnly: %+v", vm.Update.Snapshot)
+			}
+			if !strings.Contains(vm.Update.Snapshot.LastError, "restoring update backup: EIO") {
+				t.Fatalf("LastError = %q, want restoring update backup: EIO", vm.Update.Snapshot.LastError)
+			}
+			if vm.Update.Snapshot.ReadOnlyReason != "" {
+				t.Fatalf("ReadOnlyReason = %q, want empty on restore error", vm.Update.Snapshot.ReadOnlyReason)
+			}
+			if vm.Update.Snapshot.Available != nil {
+				t.Fatalf("Available = %+v, want nil after restore failure clears staged offer", vm.Update.Snapshot.Available)
+			}
+			if vm.Toast == nil || vm.Toast.Kind != views.ToastError || !strings.Contains(vm.Toast.Detail, "restoring update backup: EIO") {
+				t.Fatalf("expected error toast preserving joined restore error, got %+v", vm.Toast)
+			}
+
+			// Close modal so background Auto checks would otherwise be eligible, then trigger a
+			// background Auto check and let the scheduler tick; it must NOT auto-retry or clear LastError.
+			h.act.CloseUpdateModal()
+			h.checkUpdates(context.Background(), false)
+			time.Sleep(80 * time.Millisecond)
+
+			if got := fb.installCnt.Load(); got != 1 {
+				t.Fatalf("background Auto retried install after failed restore (%d calls, want 1)", got)
+			}
+			after := h.Snapshot()
+			if after.Update.Snapshot.Status != updater.StatusError || !strings.Contains(after.Update.Snapshot.LastError, "restoring update backup: EIO") {
+				t.Fatalf("background Auto clobbered restore failure state: %+v", after.Update.Snapshot)
+			}
+		})
+	}
+
+	t.Run("hasRestoreOrRollbackError_classification", func(t *testing.T) {
+		if hasRestoreOrRollbackError(nil) {
+			t.Fatal("nil error must return false")
+		}
+		if hasRestoreOrRollbackError(fmt.Errorf("swap: %w", os.ErrPermission)) {
+			t.Fatal("pure permission error must return false")
+		}
+		if hasRestoreOrRollbackError(context.Canceled) {
+			t.Fatal("pure cancellation error must return false")
+		}
+		if hasRestoreOrRollbackError(errors.Join(os.ErrPermission, context.Canceled)) {
+			t.Fatal("permission joined only with cancellation must return false")
+		}
+		if !hasRestoreOrRollbackError(errors.Join(os.ErrPermission, errors.New("restoring update backup: EIO"))) {
+			t.Fatal("joined restore backup error must return true")
+		}
+		if !hasRestoreOrRollbackError(errors.Join(os.ErrPermission, fmt.Errorf("returning installed update: %w", os.ErrPermission))) {
+			t.Fatal("returning installed update error must return true even with permission cause")
+		}
+		if !hasRestoreOrRollbackError(errors.New("removing installed update: EBUSY")) {
+			t.Fatal("removing installed update error must return true")
+		}
+		if !hasRestoreOrRollbackError(fmt.Errorf("install: %w", errors.Join(os.ErrPermission, errors.New("disk I/O failure")))) {
+			t.Fatal("wrapped multi-error with non-permission non-cancel error must return true")
 		}
 	})
 }

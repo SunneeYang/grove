@@ -146,6 +146,7 @@ type Controller struct {
 	updateOfferGen        uint64
 	updateInstallHandle   updateInstallHandle
 	updateInstallReadOnly bool
+	updateRestoreFailed   bool
 	updateNetKnown        bool
 	updateNetMetered      bool
 	updateNetSeq          uint64

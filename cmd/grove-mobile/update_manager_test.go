@@ -1288,6 +1288,92 @@ func TestMobileUpdateManagerRejectsMalformedPublicKey(t *testing.T) {
 	}
 }
 
+// Regression test for Astra Round 3 Finding E:
+// Keyless release builds MUST NOT opt into AllowUnsignedDevCheck and must fail closed
+// with updater.ErrUpdateKeyRequired without contacting the feed or notifying.
+func TestMobileUpdateManagerKeylessReleaseFailsClosed(t *testing.T) {
+	origMode := buildinfo.BuildMode
+	t.Cleanup(func() {
+		buildinfo.BuildMode = origMode
+	})
+
+	ts := newUpdateTestServer(t, "0.8.0", "Unsigned release notes", []byte("apk"), false)
+
+	for _, mode := range []string{"release", ""} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			buildinfo.BuildMode = mode
+			hitsBefore := ts.manifestHits.Load()
+
+			var (
+				mu         sync.Mutex
+				statuses   []updater.Status
+				openedURLs []string
+			)
+			mgr := newMobileUpdateManager(mobileUpdateConfig{
+				Enabled:        true,
+				DataDir:        t.TempDir(),
+				CacheDir:       t.TempDir(),
+				CurrentVersion: "0.7.0",
+				FeedURL:        ts.srv.URL + "/update-android-arm64.json",
+				PublicKey:      "",
+				Client:         ts.client(),
+				OpenExternal: func(url string) error {
+					mu.Lock()
+					openedURLs = append(openedURLs, url)
+					mu.Unlock()
+					return nil
+				},
+				OnChange: func(snap updater.Snapshot) {
+					mu.Lock()
+					statuses = append(statuses, snap.Status)
+					mu.Unlock()
+				},
+			})
+			defer mgr.CloseAndWait()
+
+			mgr.CheckNow()
+			mgr.Wait()
+
+			snap := mgr.Snapshot()
+			if snap.Status != updater.StatusError {
+				t.Fatalf("mode %q: status = %q, want StatusError", mode, snap.Status)
+			}
+			if !strings.Contains(snap.LastError, updater.ErrUpdateKeyRequired.Error()) {
+				t.Fatalf("mode %q: LastError = %q, want %q", mode, snap.LastError, updater.ErrUpdateKeyRequired.Error())
+			}
+			if snap.Available != nil || snap.ReadOnlyReason != "" || snap.StagedPath != "" {
+				t.Fatalf("mode %q: keyless release must fail closed without notifying: %+v", mode, snap)
+			}
+			if got := ts.manifestHits.Load() - hitsBefore; got != 0 {
+				t.Fatalf("mode %q: keyless release made %d manifest requests, want 0", mode, got)
+			}
+
+			mu.Lock()
+			for _, st := range statuses {
+				if st == updater.StatusAvailable || st == updater.StatusReadOnly || st == updater.StatusDownloading || st == updater.StatusReadyToInstall {
+					mu.Unlock()
+					t.Fatalf("mode %q: emitted unverified status %q in %v", mode, st, statuses)
+				}
+			}
+			mu.Unlock()
+
+			mgr.DownloadNow(true)
+			mgr.InstallNow()
+			mgr.Wait()
+
+			if hits := ts.apkHits.Load(); hits != 0 {
+				t.Fatalf("mode %q: keyless release made %d APK downloads, want 0", mode, hits)
+			}
+			mu.Lock()
+			gotOpened := append([]string(nil), openedURLs...)
+			mu.Unlock()
+			if len(gotOpened) != 0 {
+				t.Fatalf("mode %q: keyless release must not silently degrade to OpenExternal, got %v", mode, gotOpened)
+			}
+		})
+	}
+}
+
 func TestMobileUpdateManagerStagingReleasePageURL(t *testing.T) {
 	origFeed := buildinfo.UpdateFeedBaseURL
 	origReleasePage := buildinfo.ReleasePageURL
