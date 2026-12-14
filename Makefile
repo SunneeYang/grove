@@ -4,20 +4,38 @@ LINUX_ARCH ?= amd64
 VERSION ?= 0.7.0
 BUILD_NUMBER ?= 8
 BUNDLE_GIT ?= 1
+UPDATE_PUBLIC_KEY ?=
+UPDATE_FEED_BASE_URL ?= https://github.com/SunneeYang/grove/releases/latest/download
 
-.PHONY: build build-linux stage-linux-agent build-windows package-windows app dmg release icon vet test bench vscode-build vscode-test vscode-vsix vscode-publish
+HOST_OS := $(shell go env GOOS)
+HOST_ARCH := $(shell go env GOARCH)
+HOST_TARGET := $(HOST_OS)-$(HOST_ARCH)
+
+BUILDINFO_LDFLAGS := -X grove/internal/buildinfo.Version=$(VERSION) -X grove/internal/buildinfo.BuildNumber=$(BUILD_NUMBER)
+GUI_TAGS := $(GRAMMAR_TAGS) mygo_noinspector
+MYGO_BASE_LDFLAGS := -X github.com/egoist/mygo.production=1 -X github.com/egoist/mygo.packageVersion=$(VERSION) -X github.com/egoist/mygo.packageIdentifier=com.grove.gitcontrol
+MYGO_HOST_UPDATE_LDFLAGS :=
+MYGO_WIN_UPDATE_LDFLAGS :=
+ifneq ($(strip $(UPDATE_PUBLIC_KEY)),)
+BUILDINFO_LDFLAGS += -X grove/internal/buildinfo.UpdatePublicKey=$(UPDATE_PUBLIC_KEY)
+GUI_TAGS += mygo_updates
+MYGO_HOST_UPDATE_LDFLAGS := -X github.com/egoist/mygo.packageUpdateFeed=$(UPDATE_FEED_BASE_URL)/update-$(HOST_TARGET).json -X github.com/egoist/mygo.packageUpdateKey=$(UPDATE_PUBLIC_KEY) -X github.com/egoist/mygo.packageUpdateTarget=$(HOST_TARGET)
+MYGO_WIN_UPDATE_LDFLAGS := -X github.com/egoist/mygo.packageUpdateFeed=$(UPDATE_FEED_BASE_URL)/update-windows-$(WIN_ARCH).json -X github.com/egoist/mygo.packageUpdateKey=$(UPDATE_PUBLIC_KEY) -X github.com/egoist/mygo.packageUpdateTarget=windows-$(WIN_ARCH)
+endif
+
+.PHONY: build build-linux stage-linux-agent build-windows package-windows app dmg release update-keygen icon vet test bench vscode-build vscode-test vscode-vsix vscode-publish
 
 build:
 	mkdir -p bin
-	CGO_ENABLED=0 go build -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w" -o bin/grove ./cmd/grove
-	CGO_ENABLED=0 go build -trimpath -tags "$(GRAMMAR_TAGS) mygo_noinspector" -ldflags="-s -w -X github.com/egoist/mygo.production=1" -o bin/grove-gui ./cmd/grove-gui
+	CGO_ENABLED=0 go build -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w $(BUILDINFO_LDFLAGS)" -o bin/grove ./cmd/grove
+	CGO_ENABLED=0 go build -trimpath -tags "$(GUI_TAGS)" -ldflags="-s -w $(BUILDINFO_LDFLAGS) $(MYGO_BASE_LDFLAGS) $(MYGO_HOST_UPDATE_LDFLAGS)" -o bin/grove-gui ./cmd/grove-gui
 
 bin/mygo: go.mod
 	GOBIN="$(CURDIR)/bin" go install github.com/egoist/mygo/cmd/mygo@$$(go list -m -f '{{.Version}}' github.com/egoist/mygo)
 
 build-linux:
 	mkdir -p bin/linux-$(LINUX_ARCH)
-	GOOS=linux GOARCH=$(LINUX_ARCH) CGO_ENABLED=0 go build -trimpath -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w" -o bin/linux-$(LINUX_ARCH)/grove ./cmd/grove
+	GOOS=linux GOARCH=$(LINUX_ARCH) CGO_ENABLED=0 go build -trimpath -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w $(BUILDINFO_LDFLAGS)" -o bin/linux-$(LINUX_ARCH)/grove ./cmd/grove
 
 stage-linux-agent: build-linux
 	mkdir -p "$$HOME/.cache/grove/agents/v$(VERSION)"
@@ -26,8 +44,8 @@ stage-linux-agent: build-linux
 
 build-windows:
 	mkdir -p bin/windows-$(WIN_ARCH)
-	GOOS=windows GOARCH=$(WIN_ARCH) CGO_ENABLED=0 go build -trimpath -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w" -o bin/windows-$(WIN_ARCH)/grove.exe ./cmd/grove
-	GOOS=windows GOARCH=$(WIN_ARCH) CGO_ENABLED=0 go build -trimpath -tags "$(GRAMMAR_TAGS) mygo_noinspector" -ldflags="-H=windowsgui -s -w -X github.com/egoist/mygo.production=1" -o bin/windows-$(WIN_ARCH)/grove-gui.exe ./cmd/grove-gui
+	GOOS=windows GOARCH=$(WIN_ARCH) CGO_ENABLED=0 go build -trimpath -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w $(BUILDINFO_LDFLAGS)" -o bin/windows-$(WIN_ARCH)/grove.exe ./cmd/grove
+	GOOS=windows GOARCH=$(WIN_ARCH) CGO_ENABLED=0 go build -trimpath -tags "$(GUI_TAGS)" -ldflags="-H=windowsgui -s -w $(BUILDINFO_LDFLAGS) $(MYGO_BASE_LDFLAGS) $(MYGO_WIN_UPDATE_LDFLAGS)" -o bin/windows-$(WIN_ARCH)/grove-gui.exe ./cmd/grove-gui
 
 package-windows: build-windows
 	mkdir -p dist .cache/win-stage-$(WIN_ARCH)/Grove-v$(VERSION)-windows-$(WIN_ARCH)
@@ -48,7 +66,10 @@ dmg: app
 	APP_OUT=dist/Grove.app DMG_OUT=dist/Grove-v$(VERSION)-darwin-$$(go env GOARCH).dmg ./scripts/package-dmg.sh
 
 release:
-	VERSION=$(VERSION) BUILD_NUMBER=$(BUILD_NUMBER) BUNDLE_GIT=$(BUNDLE_GIT) GRAMMAR_TAGS="$(GRAMMAR_TAGS)" ./scripts/package-release.sh
+	VERSION=$(VERSION) BUILD_NUMBER=$(BUILD_NUMBER) BUNDLE_GIT=$(BUNDLE_GIT) UPDATE_PUBLIC_KEY="$(UPDATE_PUBLIC_KEY)" UPDATE_FEED_BASE_URL="$(UPDATE_FEED_BASE_URL)" GRAMMAR_TAGS="$(GRAMMAR_TAGS)" ./scripts/package-release.sh
+
+update-keygen:
+	go run ./cmd/grove-release keygen
 
 icon:
 	./scripts/build-icon.sh
@@ -65,7 +86,7 @@ bench:
 
 vscode-build:
 	mkdir -p bin
-	CGO_ENABLED=0 go build -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w" -o bin/grove ./cmd/grove
+	CGO_ENABLED=0 go build -tags "$(GRAMMAR_TAGS)" -ldflags="-s -w $(BUILDINFO_LDFLAGS)" -o bin/grove ./cmd/grove
 	npm --prefix extensions/vscode run build
 
 vscode-test: vscode-build
