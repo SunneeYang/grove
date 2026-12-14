@@ -2,14 +2,12 @@ package main
 
 import (
 	"archive/tar"
-	"archive/zip"
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -32,15 +30,13 @@ import (
 )
 
 const (
-	defaultChangelog     = "CHANGELOG.md"
-	defaultDeltas        = 3
-	maxChangelogBytes    = 64 << 10
-	maxManifestSigBytes  = 4 << 10
-	manifestHTTPExpiry   = 30 * time.Second
-	archiveHTTPExpiry    = 10 * time.Minute
-	apkSigBlockMagic     = "APK Sig Block 42"
-	zipEOCDSig           = 0x06054b50
-	zipMaxEOCDCommentLen = 65535
+	defaultChangelog    = "CHANGELOG.md"
+	defaultDeltas       = 3
+	maxChangelogBytes   = 64 << 10
+	maxManifestSigBytes = 4 << 10
+	manifestHTTPExpiry  = 30 * time.Second
+	archiveHTTPExpiry   = 10 * time.Minute
+	androidArm64ABI     = "arm64-v8a"
 )
 
 type targetKind uint8
@@ -82,15 +78,17 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runKeygen(args[1:], stdout, stderr)
 	case "pubkey":
 		return runPubkey(args[1:], stdout, stderr)
+	case "archive":
+		return runArchive(args[1:], stdout, stderr)
 	case "package":
 		return runPackage(args[1:], stdout, stderr)
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected keygen, pubkey, or package)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected keygen, pubkey, archive, or package)", args[0])
 	}
 }
 
 func usageError() error {
-	return errors.New("usage: grove-release <keygen|pubkey|package> [flags]")
+	return errors.New("usage: grove-release <keygen|pubkey|archive|package> [flags]")
 }
 
 func runKeygen(args []string, stdout, stderr io.Writer) error {
@@ -128,19 +126,92 @@ func runPubkey(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
+type archiveOptions struct {
+	Target  string
+	Version string
+	Input   string
+	OutDir  string
+}
+
+func runArchive(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("archive", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var opts archiveOptions
+	fs.StringVar(&opts.Target, "target", "", "desktop release target (darwin-arm64, darwin-amd64, windows-amd64, windows-arm64)")
+	fs.StringVar(&opts.Version, "version", "", "semantic release version (e.g. 0.8.0)")
+	fs.StringVar(&opts.Input, "input", "", "path to Grove.app (macOS) or app directory (Windows)")
+	fs.StringVar(&opts.OutDir, "out-dir", "", "output directory for unsigned grove-update-v<version>-<target>.tar.gz")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return executeArchive(opts, stdout)
+}
+
+func executeArchive(opts archiveOptions, stdout io.Writer) error {
+	opts.Target = strings.TrimSpace(opts.Target)
+	opts.Version = strings.TrimPrefix(strings.TrimSpace(opts.Version), "v")
+	opts.Input = strings.TrimSpace(opts.Input)
+	opts.OutDir = strings.TrimSpace(opts.OutDir)
+
+	if opts.Target == "" {
+		return errors.New("--target is required")
+	}
+	kind, ok := allowedTargets[opts.Target]
+	if !ok || (kind != targetDesktopDarwin && kind != targetDesktopWindows) {
+		return fmt.Errorf("unsupported archive target %q (expected darwin-arm64, darwin-amd64, windows-amd64, or windows-arm64)", opts.Target)
+	}
+	if versionBad(opts.Version) {
+		return fmt.Errorf("invalid --version %q", opts.Version)
+	}
+	if opts.Input == "" {
+		return errors.New("--input is required")
+	}
+	if opts.OutDir == "" {
+		return errors.New("--out-dir is required")
+	}
+
+	archiveDir, archiveEntries, err := resolveDesktopDirectory(opts.Input, kind == targetDesktopDarwin)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(opts.OutDir, 0o755); err != nil {
+		return err
+	}
+
+	archiveName := desktopArchiveName(opts.Version, opts.Target)
+	archivePath := filepath.Join(opts.OutDir, archiveName)
+	f, err := os.Create(archivePath)
+	if err != nil {
+		return err
+	}
+	err = writeArchive(f, archiveDir, archiveEntries)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(archivePath)
+		return err
+	}
+	fmt.Fprintf(stdout, "archived %s v%s -> %s\n", opts.Target, opts.Version, archivePath)
+	return nil
+}
+
 type packageOptions struct {
-	Target           string
-	Version          string
-	AppID            string
-	Input            string
-	OutDir           string
-	BaseURL          string
-	PrevManifest     string
-	PrevManifestFile string
-	Changelog        string
-	ChangelogSet     bool
-	PrivateKeyFile   string
-	Deltas           int
+	Target             string
+	Version            string
+	AppID              string
+	Input              string
+	OutDir             string
+	BaseURL            string
+	PrevManifest       string
+	PrevManifestFile   string
+	Changelog          string
+	ChangelogSet       bool
+	PrivateKeyFile     string
+	ExpectedCertSHA256 string
+	Deltas             int
 
 	// httpClient is injectable by tests (e.g. TLS test server or loopback client).
 	// Production always uses defaultReleaseClient() with AllowInsecureLoopback=false.
@@ -161,13 +232,14 @@ func runPackage(args []string, stdout, stderr io.Writer) error {
 	fs.StringVar(&opts.Target, "target", "", "release target (darwin-arm64, darwin-amd64, windows-amd64, windows-arm64, linux-amd64, linux-arm64, android-arm64)")
 	fs.StringVar(&opts.Version, "version", "", "semantic release version (e.g. 0.8.0)")
 	fs.StringVar(&opts.AppID, "app-id", "", "application identifier (defaults to com.grove.gitcontrol or dev.grove.mobile for android-arm64)")
-	fs.StringVar(&opts.Input, "input", "", "path to Grove.app (macOS), app directory (Windows), CLI .tar.gz (Linux), or signed .apk (Android)")
+	fs.StringVar(&opts.Input, "input", "", "path to Grove.app / prebuilt desktop .tar.gz, CLI .tar.gz (Linux), or signed .apk (Android)")
 	fs.StringVar(&opts.OutDir, "out-dir", "", "output directory for packaged archive, deltas, manifest, and .sig")
 	fs.StringVar(&opts.BaseURL, "base-url", "", "strict HTTPS base download URL for release assets")
 	fs.StringVar(&opts.PrevManifest, "prev-manifest", "", "optional remote HTTPS URL to previous update-<target>.json for delta generation")
 	fs.StringVar(&opts.PrevManifestFile, "prev-manifest-file", "", "optional local path to previous update-<target>.json for local/test delta generation")
 	fs.StringVar(&opts.Changelog, "changelog", defaultChangelog, "path to CHANGELOG.md (empty to skip)")
 	fs.StringVar(&opts.PrivateKeyFile, "private-key-file", "", "path to file containing base64 Ed25519 private key")
+	fs.StringVar(&opts.ExpectedCertSHA256, "expected-cert-sha256", "", "optional expected Android signing certificate SHA-256 hex digest (falls back to GROVE_ANDROID_CERT_SHA256)")
 	fs.IntVar(&opts.Deltas, "deltas", defaultDeltas, "number of previous versions to generate binary deltas from (0 to disable)")
 
 	if err := fs.Parse(args); err != nil {
@@ -189,6 +261,10 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 	opts.OutDir = strings.TrimSpace(opts.OutDir)
 	opts.PrevManifest = strings.TrimSpace(opts.PrevManifest)
 	opts.PrevManifestFile = strings.TrimSpace(opts.PrevManifestFile)
+	opts.ExpectedCertSHA256 = strings.TrimSpace(opts.ExpectedCertSHA256)
+	if opts.ExpectedCertSHA256 == "" {
+		opts.ExpectedCertSHA256 = strings.TrimSpace(os.Getenv("GROVE_ANDROID_CERT_SHA256"))
+	}
 
 	if opts.Target == "" {
 		return errors.New("--target is required")
@@ -248,14 +324,26 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	// Validate file-based inputs before creating output directories or files.
+	// Validate all inputs (names, suffixes, and contents) before creating output directories or files.
+	var desktopSpec desktopInputSpec
 	switch kind {
 	case targetAndroidAPK:
-		if err := validateAndroidAPK(opts.Input); err != nil {
+		if err := validatePrebuiltInputName(opts.Input, kind, opts.Target); err != nil {
+			return err
+		}
+		if err := androidAPKVerifier(opts.Input, opts.AppID, opts.Version, androidArm64ABI, opts.ExpectedCertSHA256); err != nil {
 			return err
 		}
 	case targetLinuxCLI:
+		if err := validatePrebuiltInputName(opts.Input, kind, opts.Target); err != nil {
+			return err
+		}
 		if err := validateLinuxCLIArchive(opts.Input); err != nil {
+			return err
+		}
+	case targetDesktopDarwin, targetDesktopWindows:
+		desktopSpec, err = validateDesktopInput(opts.Input, kind, opts.Target)
+		if err != nil {
 			return err
 		}
 	}
@@ -280,7 +368,7 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 			return err
 		}
 	case targetDesktopDarwin, targetDesktopWindows:
-		if err := packageDesktop(opts, client, priv, kind == targetDesktopDarwin, &manifest, stderr); err != nil {
+		if err := packageDesktop(opts, desktopSpec, client, priv, kind == targetDesktopDarwin, &manifest, stderr); err != nil {
 			return err
 		}
 	}
@@ -340,96 +428,170 @@ func packagePrebuiltFile(opts packageOptions, priv ed25519.PrivateKey, m *update
 	return nil
 }
 
-func validateAndroidAPK(apkPath string) error {
-	f, err := os.Open(apkPath)
-	if err != nil {
-		return fmt.Errorf("open android apk: %w", err)
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat android apk: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("android --input %q must be a regular .apk file", apkPath)
-	}
-	size := info.Size()
-	if size <= 0 || size > updater.MaxArchiveSize {
-		return fmt.Errorf("invalid android apk %q size %d", apkPath, size)
-	}
+func desktopArchiveName(version, target string) string {
+	return fmt.Sprintf("grove-update-v%s-%s.tar.gz", version, target)
+}
 
-	zr, err := zip.NewReader(f, size)
-	if err != nil {
-		return fmt.Errorf("invalid android apk %q: not a valid ZIP archive: %w", apkPath, err)
+func validatePrebuiltInputName(inputPath string, kind targetKind, target string) error {
+	base := filepath.Base(filepath.Clean(inputPath))
+	if base == "" || base == "." || base == ".." {
+		return fmt.Errorf("invalid --input filename %q", inputPath)
 	}
-
-	hasManifest := false
-	hasV1Sig := false
-	for _, zf := range zr.File {
-		if zf.FileInfo().IsDir() {
-			continue
-		}
-		if zf.Name == "AndroidManifest.xml" {
-			hasManifest = true
-			continue
-		}
-		if rest, ok := strings.CutPrefix(zf.Name, "META-INF/"); ok && rest != "" && !strings.Contains(rest, "/") {
-			upper := strings.ToUpper(rest)
-			if upper == "MANIFEST.MF" || strings.HasSuffix(upper, ".RSA") || strings.HasSuffix(upper, ".DSA") || strings.HasSuffix(upper, ".EC") {
-				hasV1Sig = true
-			}
-		}
+	lower := strings.ToLower(base)
+	if lower == "sha256sums.txt" ||
+		strings.EqualFold(base, updater.ManifestName(target)) ||
+		strings.EqualFold(base, updater.ManifestSignatureName(target)) ||
+		(strings.HasPrefix(lower, "update-") && strings.HasSuffix(lower, ".json")) ||
+		strings.HasSuffix(lower, ".sig") {
+		return fmt.Errorf("refusing --input %q: basename %q collides with reserved release metadata", inputPath, base)
 	}
-	if !hasManifest {
-		return fmt.Errorf("invalid android apk %q: missing AndroidManifest.xml", apkPath)
-	}
-	if !hasV1Sig && !hasAPKSigningBlock(f, size) {
-		return fmt.Errorf("invalid android apk %q: missing APK signature (expected META-INF signing entries or APK Signing Block)", apkPath)
+	switch kind {
+	case targetAndroidAPK:
+		if !strings.HasSuffix(lower, ".apk") {
+			return fmt.Errorf("android --input %q must end with .apk", inputPath)
+		}
+	case targetLinuxCLI:
+		if !strings.HasSuffix(lower, ".tar.gz") {
+			return fmt.Errorf("linux --input %q must end with .tar.gz", inputPath)
+		}
+	case targetDesktopDarwin, targetDesktopWindows:
+		if !strings.HasSuffix(lower, ".tar.gz") {
+			return fmt.Errorf("desktop archive --input %q must end with .tar.gz", inputPath)
+		}
 	}
 	return nil
 }
 
-// hasAPKSigningBlock checks for a valid APK Signing Scheme v2/v3 block
-// immediately preceding the ZIP Central Directory.
-func hasAPKSigningBlock(r io.ReaderAt, size int64) bool {
-	if size < 22+32 {
-		return false
+type desktopInputSpec struct {
+	isArchive      bool
+	cleanInput     string
+	archiveDir     string
+	archiveEntries []string
+}
+
+func resolveDesktopDirectory(inputPath string, isDarwin bool) (string, []string, error) {
+	info, err := os.Stat(inputPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("stat input: %w", err)
 	}
-	tailLen := min(size, int64(22+zipMaxEOCDCommentLen))
-	tail := make([]byte, tailLen)
-	if _, err := r.ReadAt(tail, size-tailLen); err != nil {
-		return false
+	if !info.IsDir() {
+		return "", nil, fmt.Errorf("desktop --input %q must be a directory", inputPath)
 	}
-	cdOffset := int64(-1)
-	for i := len(tail) - 22; i >= 0; i-- {
-		if binary.LittleEndian.Uint32(tail[i:i+4]) != zipEOCDSig {
-			continue
+	cleanInput := filepath.Clean(inputPath)
+	if isDarwin {
+		if !strings.HasSuffix(filepath.Base(cleanInput), ".app") {
+			return "", nil, fmt.Errorf("macOS --input %q must be an .app bundle", inputPath)
 		}
-		commentLen := int(binary.LittleEndian.Uint16(tail[i+20 : i+22]))
-		if i+22+commentLen == len(tail) {
-			cdOffset = int64(binary.LittleEndian.Uint32(tail[i+16 : i+20]))
+		return filepath.Dir(cleanInput), []string{filepath.Base(cleanInput)}, nil
+	}
+	dirEntries, err := os.ReadDir(cleanInput)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(dirEntries) == 0 {
+		return "", nil, fmt.Errorf("windows --input directory %q is empty", inputPath)
+	}
+	entries := make([]string, 0, len(dirEntries))
+	for _, e := range dirEntries {
+		entries = append(entries, e.Name())
+	}
+	return cleanInput, entries, nil
+}
+
+func validateDesktopInput(inputPath string, kind targetKind, target string) (desktopInputSpec, error) {
+	info, err := os.Stat(inputPath)
+	if err != nil {
+		return desktopInputSpec{}, fmt.Errorf("stat input: %w", err)
+	}
+	isDarwin := kind == targetDesktopDarwin
+	if info.IsDir() {
+		archiveDir, archiveEntries, err := resolveDesktopDirectory(inputPath, isDarwin)
+		if err != nil {
+			return desktopInputSpec{}, err
+		}
+		return desktopInputSpec{
+			cleanInput:     filepath.Clean(inputPath),
+			archiveDir:     archiveDir,
+			archiveEntries: archiveEntries,
+		}, nil
+	}
+	if !info.Mode().IsRegular() {
+		return desktopInputSpec{}, fmt.Errorf("desktop --input %q must be a directory or .tar.gz archive", inputPath)
+	}
+	if err := validatePrebuiltInputName(inputPath, kind, target); err != nil {
+		return desktopInputSpec{}, err
+	}
+	if err := validateDesktopArchive(inputPath, isDarwin); err != nil {
+		return desktopInputSpec{}, err
+	}
+	return desktopInputSpec{
+		isArchive:  true,
+		cleanInput: filepath.Clean(inputPath),
+	}, nil
+}
+
+func validateDesktopArchive(archivePath string, isDarwin bool) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return fmt.Errorf("open desktop archive: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat desktop archive: %w", err)
+	}
+	if info.Size() <= 0 || info.Size() > updater.MaxArchiveSize {
+		return fmt.Errorf("invalid desktop archive %q size %d", archivePath, info.Size())
+	}
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("invalid desktop archive %q: not a valid gzip stream: %w", archivePath, err)
+	}
+	tr := tar.NewReader(gz)
+	topLevel := map[string]struct{}{}
+	entryCount := 0
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
 			break
 		}
+		if err != nil {
+			_ = gz.Close()
+			return fmt.Errorf("invalid desktop archive %q: corrupt tar stream: %w", archivePath, err)
+		}
+		name := path.Clean(hdr.Name)
+		if !fs.ValidPath(name) || name == "." {
+			_ = gz.Close()
+			return fmt.Errorf("invalid desktop archive %q: unsafe entry path %q", archivePath, hdr.Name)
+		}
+		if hdr.Typeflag == tar.TypeSymlink {
+			resolved := path.Join(path.Dir(name), hdr.Linkname)
+			if path.IsAbs(hdr.Linkname) || !fs.ValidPath(resolved) {
+				_ = gz.Close()
+				return fmt.Errorf("invalid desktop archive %q: symlink %q escapes archive", archivePath, hdr.Name)
+			}
+		}
+		top, _, _ := strings.Cut(name, "/")
+		topLevel[top] = struct{}{}
+		entryCount++
 	}
-	if cdOffset < 32 || cdOffset > size {
-		return false
+	if err := gz.Close(); err != nil {
+		return fmt.Errorf("invalid desktop archive %q: %w", archivePath, err)
 	}
-	var footer [24]byte
-	if _, err := r.ReadAt(footer[:], cdOffset-24); err != nil {
-		return false
+	if entryCount == 0 {
+		return fmt.Errorf("invalid desktop archive %q: archive is empty", archivePath)
 	}
-	if string(footer[8:24]) != apkSigBlockMagic {
-		return false
+	if isDarwin {
+		if len(topLevel) != 1 {
+			return fmt.Errorf("invalid macOS desktop archive %q: expected a single top-level .app bundle", archivePath)
+		}
+		for top := range topLevel {
+			if !strings.HasSuffix(top, ".app") {
+				return fmt.Errorf("invalid macOS desktop archive %q: top-level entry %q must end with .app", archivePath, top)
+			}
+		}
 	}
-	blockSize := binary.LittleEndian.Uint64(footer[0:8])
-	if blockSize < 24 || uint64(cdOffset) < blockSize+8 {
-		return false
-	}
-	var headSize [8]byte
-	if _, err := r.ReadAt(headSize[:], cdOffset-int64(blockSize)-8); err != nil {
-		return false
-	}
-	return binary.LittleEndian.Uint64(headSize[:]) == blockSize
+	return nil
 }
 
 func validateLinuxCLIArchive(archivePath string) error {
@@ -482,39 +644,8 @@ func validateLinuxCLIArchive(archivePath string) error {
 	return nil
 }
 
-func packageDesktop(opts packageOptions, client *updater.Client, priv ed25519.PrivateKey, isDarwin bool, m *updater.Manifest, stderr io.Writer) error {
-	info, err := os.Stat(opts.Input)
-	if err != nil {
-		return fmt.Errorf("stat input: %w", err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("desktop --input %q must be a directory", opts.Input)
-	}
-
-	cleanInput := filepath.Clean(opts.Input)
-	var archiveDir string
-	var archiveEntries []string
-	if isDarwin {
-		if !strings.HasSuffix(filepath.Base(cleanInput), ".app") {
-			return fmt.Errorf("macOS --input %q must be an .app bundle", opts.Input)
-		}
-		archiveDir = filepath.Dir(cleanInput)
-		archiveEntries = []string{filepath.Base(cleanInput)}
-	} else {
-		dirEntries, err := os.ReadDir(cleanInput)
-		if err != nil {
-			return err
-		}
-		if len(dirEntries) == 0 {
-			return fmt.Errorf("windows --input directory %q is empty", opts.Input)
-		}
-		archiveDir = cleanInput
-		for _, e := range dirEntries {
-			archiveEntries = append(archiveEntries, e.Name())
-		}
-	}
-
-	archiveName := fmt.Sprintf("grove-update-v%s-%s.tar.gz", opts.Version, opts.Target)
+func packageDesktop(opts packageOptions, spec desktopInputSpec, client *updater.Client, priv ed25519.PrivateKey, isDarwin bool, m *updater.Manifest, stderr io.Writer) error {
+	archiveName := desktopArchiveName(opts.Version, opts.Target)
 	archivePath := filepath.Join(opts.OutDir, archiveName)
 	file := updater.File{
 		App:     opts.AppID,
@@ -522,11 +653,40 @@ func packageDesktop(opts packageOptions, client *updater.Client, priv ed25519.Pr
 		Target:  opts.Target,
 		Version: opts.Version,
 	}
-	size, sig, sig2, err := writeSignedFile(archivePath, priv, file, func(w io.Writer) error {
-		return writeArchive(w, archiveDir, archiveEntries)
-	})
-	if err != nil {
-		return err
+
+	var (
+		size int64
+		sig  string
+		sig2 string
+		err  error
+	)
+	if spec.isArchive {
+		inAbs, absErr := filepath.Abs(spec.cleanInput)
+		if absErr != nil {
+			return absErr
+		}
+		outAbs, absErr := filepath.Abs(archivePath)
+		if absErr != nil {
+			return absErr
+		}
+		var digest []byte
+		if inAbs == outAbs {
+			size, digest, err = hashFile(archivePath)
+		} else {
+			size, digest, err = copyAndHashFile(spec.cleanInput, archivePath)
+		}
+		if err != nil {
+			return err
+		}
+		sig = updater.Sign(priv, digest)
+		sig2 = updater.SignFile(priv, file, digest)
+	} else {
+		size, sig, sig2, err = writeSignedFile(archivePath, priv, file, func(w io.Writer) error {
+			return writeArchive(w, spec.archiveDir, spec.archiveEntries)
+		})
+		if err != nil {
+			return err
+		}
 	}
 	m.URL = joinAssetURL(opts.BaseURL, archiveName)
 	m.Size = size
@@ -536,7 +696,36 @@ func packageDesktop(opts packageOptions, client *updater.Client, priv ed25519.Pr
 	if opts.Deltas == 0 || (opts.PrevManifest == "" && opts.PrevManifestFile == "") {
 		return nil
 	}
-	return generateDeltas(opts, client, priv, isDarwin, cleanInput, m, stderr)
+
+	newAppDir := spec.cleanInput
+	if spec.isArchive {
+		extractWorkDir, err := os.MkdirTemp(opts.OutDir, ".new-app-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(extractWorkDir)
+		f, err := os.Open(archivePath)
+		if err != nil {
+			return err
+		}
+		err = extractArchive(f, extractWorkDir)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		newAppDir = extractWorkDir
+		if isDarwin {
+			all, err := os.ReadDir(extractWorkDir)
+			if err != nil {
+				return err
+			}
+			if len(all) != 1 || !strings.HasSuffix(all[0].Name(), ".app") {
+				return errors.New("desktop archive holds no .app bundle")
+			}
+			newAppDir = filepath.Join(extractWorkDir, all[0].Name())
+		}
+	}
+	return generateDeltas(opts, client, priv, isDarwin, newAppDir, m, stderr)
 }
 
 func generateDeltas(opts packageOptions, client *updater.Client, priv ed25519.PrivateKey, isDarwin bool, newAppDir string, m *updater.Manifest, stderr io.Writer) error {
@@ -846,6 +1035,9 @@ func validateBaseURL(raw string, allowLoopback bool) error {
 	if u.Host == "" || u.Hostname() == "" {
 		return fmt.Errorf("invalid --base-url %q: missing host", raw)
 	}
+	if err := validateURLPort(u, "--base-url"); err != nil {
+		return err
+	}
 	if u.User != nil {
 		return fmt.Errorf("invalid --base-url %q: must not include userinfo", u.Redacted())
 	}
@@ -869,6 +1061,12 @@ func validateRemoteURL(raw string, allowLoopback bool) error {
 	if u.Host == "" || u.Hostname() == "" {
 		return fmt.Errorf("invalid URL %q: missing host", raw)
 	}
+	if err := validateURLPort(u, "URL"); err != nil {
+		return err
+	}
+	if u.User != nil {
+		return fmt.Errorf("invalid URL %q: must not include userinfo", u.Redacted())
+	}
 	if u.Scheme == "https" {
 		return nil
 	}
@@ -876,6 +1074,21 @@ func validateRemoteURL(raw string, allowLoopback bool) error {
 		return nil
 	}
 	return fmt.Errorf("refusing insecure URL %q: HTTPS required", u.Redacted())
+}
+
+func validateURLPort(u *url.URL, label string) error {
+	if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("invalid %s %q: empty port", label, u.Redacted())
+	}
+	portStr := u.Port()
+	if portStr == "" {
+		return nil
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid %s %q: port %q must be between 1 and 65535", label, u.Redacted(), portStr)
+	}
+	return nil
 }
 
 func isLoopbackHost(host string) bool {

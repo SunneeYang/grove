@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [ -n "${GROVE_UPDATE_PRIVATE_KEY:-}" ] || [ -n "${GROVE_UPDATE_PRIVATE_KEY_FILE:-}" ]; then
+  echo "error: scripts/package-vscode.sh refuses to run when GROVE_UPDATE_PRIVATE_KEY or GROVE_UPDATE_PRIVATE_KEY_FILE is set." >&2
+  echo "Unset update signing secrets before running npm/vsce build tooling." >&2
+  exit 1
+fi
+
 # Packages the Grove VS Code extension (.vsix) for a target platform with the
 # matching pure-Go `grove` sidecar binary bundled under bin/<platform>-<arch>/.
 #

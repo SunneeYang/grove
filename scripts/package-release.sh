@@ -1,10 +1,22 @@
 #!/bin/sh
 set -eu
 
+# Build-only release packager.
 # Builds and packages all macOS (arm64, amd64), Windows (amd64, arm64), and
-# Linux CLI/Agent (amd64, arm64) release archives, optional signed update
-# feeds/deltas (plus Linux CLI notify feeds and Android APK when ANDROID_APK
-# is set), detached .sig manifest signatures, and SHA256SUMS.txt.
+# Linux CLI/Agent (amd64, arm64) release archives, unsigned desktop update
+# tarballs (grove-update-v<VER>-<target>.tar.gz), VS Code VSIX packages, and
+# SHA256SUMS.txt.
+#
+# This script NEVER accepts signing private keys so third-party build tooling
+# (npm / npx @vscode/vsce / fetch-bundled-git) never runs alongside signing
+# secrets. Pass UPDATE_PUBLIC_KEY here, then run scripts/sign-release.sh in a
+# separate isolated step after this script exits.
+
+if [ -n "${GROVE_UPDATE_PRIVATE_KEY:-}" ] || [ -n "${GROVE_UPDATE_PRIVATE_KEY_FILE:-}" ]; then
+    echo "error: scripts/package-release.sh is a build-only script and refuses to run when GROVE_UPDATE_PRIVATE_KEY or GROVE_UPDATE_PRIVATE_KEY_FILE is set." >&2
+    echo "Run scripts/package-release.sh with UPDATE_PUBLIC_KEY only, then run scripts/sign-release.sh in a separate step after builds complete." >&2
+    exit 1
+fi
 
 cd "$(dirname "$0")/.."
 
@@ -21,62 +33,25 @@ INCLUDE_VSCODE="${INCLUDE_VSCODE:-1}"
 UPDATE_PUBLIC_KEY="${UPDATE_PUBLIC_KEY:-}"
 UPDATE_FEED_BASE_URL="${UPDATE_FEED_BASE_URL:-https://github.com/SunneeYang/grove/releases/latest/download}"
 UPDATE_FEED_BASE_URL="${UPDATE_FEED_BASE_URL%/}"
-UPDATE_RELEASE_BASE_URL="${UPDATE_RELEASE_BASE_URL:-https://github.com/SunneeYang/grove/releases/download/v${VERSION}}"
-UPDATE_RELEASE_BASE_URL="${UPDATE_RELEASE_BASE_URL%/}"
-UPDATE_PREV_FEED_BASE_URL="${UPDATE_PREV_FEED_BASE_URL:-${UPDATE_FEED_BASE_URL}}"
-UPDATE_PREV_FEED_BASE_URL="${UPDATE_PREV_FEED_BASE_URL%/}"
-UPDATE_DELTAS="${UPDATE_DELTAS:-3}"
+UPDATE_RELEASE_PAGE_URL="${UPDATE_RELEASE_PAGE_URL:-}"
+UPDATE_RELEASE_PAGE_URL="${UPDATE_RELEASE_PAGE_URL%/}"
 ANDROID_APK="${ANDROID_APK:-}"
 GRAMMAR_TAGS="${GRAMMAR_TAGS:-grammar_subset gotreesitter_no_copyleft grammar_subset_bash grammar_subset_c grammar_subset_c_sharp grammar_subset_cpp grammar_subset_css grammar_subset_go grammar_subset_html grammar_subset_javascript grammar_subset_json grammar_subset_lua grammar_subset_proto grammar_subset_python grammar_subset_rust grammar_subset_sql grammar_subset_toml grammar_subset_tsx grammar_subset_typescript grammar_subset_yaml}"
 
-OUT_DIR="dist/release-v${VERSION}"
+OUT_DIR="${OUT_DIR:-dist/release-v${VERSION}}"
 STAGE_DIR=".cache/release-stage-v${VERSION}"
 rm -rf "$OUT_DIR" "$STAGE_DIR"
 mkdir -p "$OUT_DIR" "$STAGE_DIR"
 
-# Isolate the Ed25519 private key in a mode-0600 temp file and clear both key
-# environment variables immediately so no build tool (go build, fetch-bundled-git,
-# package-app, package-dmg, npm, or npx) ever inherits the signing secret.
-SIGN_UPDATES=0
-KEY_TMP_FILE=""
-cleanup_key() {
-    if [ -n "$KEY_TMP_FILE" ]; then
-        rm -f "$KEY_TMP_FILE"
-        KEY_TMP_FILE=""
-    fi
-}
-trap cleanup_key EXIT INT TERM
-
-if [ -n "${GROVE_UPDATE_PRIVATE_KEY:-}" ] || [ -n "${GROVE_UPDATE_PRIVATE_KEY_FILE:-}" ]; then
-    SIGN_UPDATES=1
-    KEY_TMP_FILE="$( (umask 077 && mktemp "${TMPDIR:-/tmp}/grove-update-key.XXXXXX") )"
-    chmod 600 "$KEY_TMP_FILE"
-    if [ -n "${GROVE_UPDATE_PRIVATE_KEY_FILE:-}" ]; then
-        if [ ! -f "$GROVE_UPDATE_PRIVATE_KEY_FILE" ]; then
-            echo "error: GROVE_UPDATE_PRIVATE_KEY_FILE not found: $GROVE_UPDATE_PRIVATE_KEY_FILE" >&2
-            exit 1
-        fi
-        cat "$GROVE_UPDATE_PRIVATE_KEY_FILE" > "$KEY_TMP_FILE"
-    else
-        printf '%s\n' "$GROVE_UPDATE_PRIVATE_KEY" > "$KEY_TMP_FILE"
-    fi
-fi
-unset GROVE_UPDATE_PRIVATE_KEY GROVE_UPDATE_PRIVATE_KEY_FILE
-
-if [ "$SIGN_UPDATES" = "1" ]; then
-    echo "==> Building grove-release packager..."
-    go build -o "${STAGE_DIR}/grove-release" ./cmd/grove-release
-    derived_pub="$("${STAGE_DIR}/grove-release" pubkey --private-key-file "$KEY_TMP_FILE")"
-    if [ -n "$UPDATE_PUBLIC_KEY" ] && [ "$UPDATE_PUBLIC_KEY" != "$derived_pub" ]; then
-        echo "error: UPDATE_PUBLIC_KEY does not match configured update private key" >&2
-        exit 1
-    fi
-    UPDATE_PUBLIC_KEY="$derived_pub"
-fi
+echo "==> Building grove-release archiver..."
+go build -o "${STAGE_DIR}/grove-release" ./cmd/grove-release
 
 BUILDINFO_LDFLAGS="-X grove/internal/buildinfo.Version=${VERSION} -X grove/internal/buildinfo.BuildNumber=${BUILD_NUMBER}"
 if [ -n "$UPDATE_FEED_BASE_URL" ]; then
     BUILDINFO_LDFLAGS="${BUILDINFO_LDFLAGS} -X grove/internal/buildinfo.UpdateFeedBaseURL=${UPDATE_FEED_BASE_URL}"
+fi
+if [ -n "$UPDATE_RELEASE_PAGE_URL" ]; then
+    BUILDINFO_LDFLAGS="${BUILDINFO_LDFLAGS} -X grove/internal/buildinfo.ReleasePageURL=${UPDATE_RELEASE_PAGE_URL}"
 fi
 GUI_TAGS="${GRAMMAR_TAGS} mygo_noinspector"
 if [ -n "$UPDATE_PUBLIC_KEY" ]; then
@@ -95,43 +70,6 @@ gui_ldflags() {
         flags="${flags} -X github.com/egoist/mygo.packageUpdateFeed=${UPDATE_FEED_BASE_URL}/update-${target}.json -X github.com/egoist/mygo.packageUpdateKey=${UPDATE_PUBLIC_KEY} -X github.com/egoist/mygo.packageUpdateTarget=${target}"
     fi
     printf '%s' "$flags"
-}
-
-package_signed_desktop_update() {
-    target=$1
-    input=$2
-    if [ -n "$UPDATE_PREV_FEED_BASE_URL" ]; then
-        "${STAGE_DIR}/grove-release" package \
-            --target "$target" \
-            --version "$VERSION" \
-            --input "$input" \
-            --out-dir "$OUT_DIR" \
-            --base-url "$UPDATE_RELEASE_BASE_URL" \
-            --prev-manifest "${UPDATE_PREV_FEED_BASE_URL}/update-${target}.json" \
-            --deltas "$UPDATE_DELTAS" \
-            --private-key-file "$KEY_TMP_FILE"
-    else
-        "${STAGE_DIR}/grove-release" package \
-            --target "$target" \
-            --version "$VERSION" \
-            --input "$input" \
-            --out-dir "$OUT_DIR" \
-            --base-url "$UPDATE_RELEASE_BASE_URL" \
-            --deltas "$UPDATE_DELTAS" \
-            --private-key-file "$KEY_TMP_FILE"
-    fi
-}
-
-package_signed_file_update() {
-    target=$1
-    input=$2
-    "${STAGE_DIR}/grove-release" package \
-        --target "$target" \
-        --version "$VERSION" \
-        --input "$input" \
-        --out-dir "$OUT_DIR" \
-        --base-url "$UPDATE_RELEASE_BASE_URL" \
-        --private-key-file "$KEY_TMP_FILE"
 }
 
 build_darwin() {
@@ -156,6 +94,12 @@ build_darwin() {
     APP_OUT="${STAGE_DIR}/${target}/Grove.app" \
         DMG_OUT="${OUT_DIR}/Grove-v${VERSION}-${target}.dmg" \
         ./scripts/package-dmg.sh
+
+    "${STAGE_DIR}/grove-release" archive \
+        --target "$target" \
+        --version "$VERSION" \
+        --input "${STAGE_DIR}/${target}/Grove.app" \
+        --out-dir "$OUT_DIR"
 
     tar -C "${STAGE_DIR}/${target}" -czf \
         "${OUT_DIR}/grove-cli-v${VERSION}-${target}.tar.gz" grove
@@ -185,6 +129,12 @@ build_windows() {
 
     (cd "${STAGE_DIR}/${target}" && zip -r -q "../../../${OUT_DIR}/${pkg_name}.zip" "$pkg_name")
     (cd "$pkg_dir" && zip -q "../../../../${OUT_DIR}/grove-cli-v${VERSION}-${target}.zip" grove.exe LICENSE README.md)
+
+    "${STAGE_DIR}/grove-release" archive \
+        --target "$target" \
+        --version "$VERSION" \
+        --input "$pkg_dir" \
+        --out-dir "$OUT_DIR"
 }
 
 build_linux() {
@@ -207,7 +157,7 @@ build_linux arm64
 
 if [ "$INCLUDE_VSCODE" = "1" ]; then
     echo "==> Packaging VS Code extension (.vsix) for 4 targets..."
-    abs_out_dir="$(pwd)/${OUT_DIR}"
+    abs_out_dir="$(cd "$OUT_DIR" && pwd)"
     VERSION="$VERSION" BUILD_NUMBER="$BUILD_NUMBER" OUT_DIR="$abs_out_dir" GRAMMAR_TAGS="$GRAMMAR_TAGS" \
         ./scripts/package-vscode.sh darwin-arm64
     for target in darwin-x64 win32-x64 win32-arm64; do
@@ -216,29 +166,11 @@ if [ "$INCLUDE_VSCODE" = "1" ]; then
     done
 fi
 
-if [ -n "$ANDROID_APK" ] && [ ! -f "$ANDROID_APK" ]; then
-    echo "error: ANDROID_APK not found: $ANDROID_APK" >&2
-    exit 1
-fi
-
-# Isolated final signing phase: runs only after all builds and VS Code packaging complete.
-if [ "$SIGN_UPDATES" = "1" ]; then
-    echo "==> Signing update archives, deltas, manifests, and detached .sig files..."
-    for arch in arm64 amd64; do
-        package_signed_desktop_update "darwin-${arch}" "${STAGE_DIR}/darwin-${arch}/Grove.app"
-    done
-    for arch in amd64 arm64; do
-        package_signed_desktop_update "windows-${arch}" "${STAGE_DIR}/windows-${arch}/Grove-v${VERSION}-windows-${arch}"
-    done
-    for arch in amd64 arm64; do
-        package_signed_file_update "linux-${arch}" "${OUT_DIR}/grove-cli-v${VERSION}-linux-${arch}.tar.gz"
-    done
-    if [ -n "$ANDROID_APK" ]; then
-        echo "==> Packaging signed Android update (android-arm64)..."
-        package_signed_file_update "android-arm64" "$ANDROID_APK"
+if [ -n "$ANDROID_APK" ]; then
+    if [ ! -f "$ANDROID_APK" ]; then
+        echo "error: ANDROID_APK not found: $ANDROID_APK" >&2
+        exit 1
     fi
-    cleanup_key
-elif [ -n "$ANDROID_APK" ]; then
     cp "$ANDROID_APK" "${OUT_DIR}/$(basename "$ANDROID_APK")"
 fi
 
@@ -259,3 +191,7 @@ fi
 rm -rf "$STAGE_DIR"
 ls -lh "$OUT_DIR"
 cat "${OUT_DIR}/SHA256SUMS.txt"
+
+if [ -n "$UPDATE_PUBLIC_KEY" ]; then
+    echo "==> Build complete. Next: run scripts/sign-release.sh in an isolated step to sign update manifests, deltas, and .sig files."
+fi
