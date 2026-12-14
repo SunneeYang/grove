@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -139,12 +140,20 @@ func TestClientCheckMalformedMissingKeyAndSecurity(t *testing.T) {
 		_, _ = w.Write([]byte("{not-json"))
 	}))
 	defer badJSON.Close()
-	if _, err := client.Check(context.Background(), CheckOptions{FeedURL: badJSON.URL, CurrentVersion: "0.7.0"}); err == nil {
+	if _, err := client.Check(context.Background(), CheckOptions{
+		FeedURL:               badJSON.URL,
+		CurrentVersion:        "0.7.0",
+		AllowUnsignedDevCheck: true,
+	}); err == nil {
 		t.Fatal("Check accepted malformed JSON")
 	}
 
-	// Unsigned manifest: allowed for read-only notify (empty PublicKey), rejected when PublicKey is pinned.
+	// Unsigned manifest: default (empty PublicKey, AllowUnsignedDevCheck=false) FAILS CLOSED
+	// without contacting the feed; malformed PublicKey ALWAYS fails closed even with
+	// AllowUnsignedDevCheck=true; explicit AllowUnsignedDevCheck=true with empty key succeeds.
+	var unsignedHits atomic.Int32
 	unsigned := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		unsignedHits.Add(1)
 		_ = json.NewEncoder(w).Encode(Manifest{
 			Version: "0.8.0",
 			URL:     "https://github.com/SunneeYang/grove/releases/download/v0.8.0/grove.tar.gz",
@@ -153,12 +162,44 @@ func TestClientCheckMalformedMissingKeyAndSecurity(t *testing.T) {
 	}))
 	defer unsigned.Close()
 
-	up, err := client.Check(context.Background(), CheckOptions{
+	// 1) Empty PublicKey with default AllowUnsignedDevCheck=false fails closed.
+	if _, err := client.Check(context.Background(), CheckOptions{
 		FeedURL:        unsigned.URL,
 		CurrentVersion: "0.7.0",
+	}); !errors.Is(err, ErrUpdateKeyRequired) {
+		t.Fatalf("Check(empty key, default) err = %v, want ErrUpdateKeyRequired", err)
+	}
+	if _, err := client.Check(context.Background(), CheckOptions{
+		FeedURL:        unsigned.URL,
+		CurrentVersion: "0.7.0",
+		PublicKey:      "   ",
+	}); !errors.Is(err, ErrUpdateKeyRequired) {
+		t.Fatalf("Check(whitespace key, default) err = %v, want ErrUpdateKeyRequired", err)
+	}
+
+	// 2) Malformed PublicKey ALWAYS fails closed even when AllowUnsignedDevCheck=true.
+	for _, badKey := range []string{"!!!not-base64!!!", base64.StdEncoding.EncodeToString([]byte("short"))} {
+		if _, err := client.Check(context.Background(), CheckOptions{
+			FeedURL:               unsigned.URL,
+			CurrentVersion:        "0.7.0",
+			PublicKey:             badKey,
+			AllowUnsignedDevCheck: true,
+		}); err == nil || !strings.Contains(err.Error(), "invalid update public key") {
+			t.Fatalf("Check(malformed key %q, AllowUnsignedDevCheck=true) err = %v, want invalid update public key", badKey, err)
+		}
+	}
+	if hits := unsignedHits.Load(); hits != 0 {
+		t.Fatalf("fail-closed key checks hit feed %d times, want 0", hits)
+	}
+
+	// 3) Explicit AllowUnsignedDevCheck=true with empty key permits keyless dev check.
+	up, err := client.Check(context.Background(), CheckOptions{
+		FeedURL:               unsigned.URL,
+		CurrentVersion:        "0.7.0",
+		AllowUnsignedDevCheck: true,
 	})
 	if err != nil || up == nil || up.Version != "0.8.0" {
-		t.Fatalf("read-only Check without PublicKey = (%+v, %v), want version 0.8.0", up, err)
+		t.Fatalf("read-only Check with AllowUnsignedDevCheck=true = (%+v, %v), want version 0.8.0", up, err)
 	}
 	if _, err := client.Check(context.Background(), CheckOptions{
 		FeedURL:        unsigned.URL,
@@ -177,8 +218,9 @@ func TestClientCheckMalformedMissingKeyAndSecurity(t *testing.T) {
 	defer downgrade.Close()
 
 	if _, err := client.Check(context.Background(), CheckOptions{
-		FeedURL:        downgrade.URL,
-		CurrentVersion: "0.7.0",
+		FeedURL:               downgrade.URL,
+		CurrentVersion:        "0.7.0",
+		AllowUnsignedDevCheck: true,
 	}); err == nil || !strings.Contains(err.Error(), "HTTPS") {
 		t.Fatalf("Check downgrade redirect err = %v, want HTTPS refusal", err)
 	}
@@ -186,10 +228,11 @@ func TestClientCheckMalformedMissingKeyAndSecurity(t *testing.T) {
 		t.Fatalf("downgrade redirect was retried: hits = %d, want 1", hits)
 	}
 
-	// Non-HTTPS non-loopback feed URL rejected immediately.
+	// Non-HTTPS non-loopback feed URL rejected immediately even with AllowUnsignedDevCheck=true.
 	if _, err := client.Check(context.Background(), CheckOptions{
-		FeedURL:        "http://example.com/update-darwin-arm64.json",
-		CurrentVersion: "0.7.0",
+		FeedURL:               "http://example.com/update-darwin-arm64.json",
+		CurrentVersion:        "0.7.0",
+		AllowUnsignedDevCheck: true,
 	}); err == nil || !strings.Contains(err.Error(), "HTTPS") {
 		t.Fatalf("non-HTTPS URL err = %v, want HTTPS refusal", err)
 	}
@@ -346,7 +389,11 @@ func TestClientDefaultRefusesLoopbackHTTPAndDowngradeRedirects(t *testing.T) {
 		if _, err := prodClient.Open(context.Background(), rawURL); err == nil || !strings.Contains(err.Error(), "HTTPS") {
 			t.Fatalf("NewClient().Open(%q) err = %v, want HTTPS refusal", rawURL, err)
 		}
-		if _, err := prodClient.Check(context.Background(), CheckOptions{FeedURL: rawURL, CurrentVersion: "0.7.0"}); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		if _, err := prodClient.Check(context.Background(), CheckOptions{
+			FeedURL:               rawURL,
+			CurrentVersion:        "0.7.0",
+			AllowUnsignedDevCheck: true,
+		}); err == nil || !strings.Contains(err.Error(), "HTTPS") {
 			t.Fatalf("NewClient().Check(%q) err = %v, want HTTPS refusal", rawURL, err)
 		}
 	}
@@ -402,8 +449,9 @@ func TestClientDefaultRefusesLoopbackHTTPAndDowngradeRedirects(t *testing.T) {
 	}
 
 	if _, err := tlsProdClient.Check(context.Background(), CheckOptions{
-		FeedURL:        tlsSrv.URL + "/manifest-loopback-url.json",
-		CurrentVersion: "0.7.0",
+		FeedURL:               tlsSrv.URL + "/manifest-loopback-url.json",
+		CurrentVersion:        "0.7.0",
+		AllowUnsignedDevCheck: true,
 	}); err == nil || !strings.Contains(err.Error(), "HTTPS") {
 		t.Fatalf("Check with http://127.0.0.1 archive URL err = %v, want HTTPS refusal", err)
 	}
@@ -426,8 +474,9 @@ func TestClientCheckRetriesTransient503(t *testing.T) {
 
 	client := fastTestClient()
 	up, err := client.Check(context.Background(), CheckOptions{
-		FeedURL:        srv.URL,
-		CurrentVersion: "0.7.0",
+		FeedURL:               srv.URL,
+		CurrentVersion:        "0.7.0",
+		AllowUnsignedDevCheck: true,
 	})
 	if err != nil || up == nil || up.Version != "0.8.0" {
 		t.Fatalf("Check with transient 503 = (%+v, %v), want 0.8.0", up, err)

@@ -35,7 +35,13 @@ var defaultRetryBackoffs = []time.Duration{
 	4 * time.Second,
 }
 
-var errRedirect = errors.New("refusing redirect")
+var (
+	errRedirect = errors.New("refusing redirect")
+
+	// ErrUpdateKeyRequired is returned by Client.Check when PublicKey is empty
+	// and AllowUnsignedDevCheck is false.
+	ErrUpdateKeyRequired = errors.New("updater: update public key is required")
+)
 
 // CheckOptions configures a manifest check against a static update feed.
 type CheckOptions struct {
@@ -46,13 +52,16 @@ type CheckOptions struct {
 	Target         string
 	CurrentVersion string
 	// PublicKey is the pinned base64 Ed25519 public key. When non-empty, Check
-	// fetches and cryptographically verifies the detached ".sig" manifest
-	// signature before unmarshaling, and validates Signature2 format.
-	// Read-only notify checks (e.g. TUI/dev builds without a pinned key) may leave
-	// PublicKey empty; DownloadVerified ALWAYS requires a valid pinned PublicKey.
+	// always parses it, fetches and cryptographically verifies the detached ".sig"
+	// manifest signature before unmarshaling, and validates Signature2 format.
+	// DownloadVerified ALWAYS requires a valid pinned PublicKey.
 	PublicKey string
-	AppID          string
-	ReleasePageURL string
+	// AllowUnsignedDevCheck explicitly permits a read-only manifest check when
+	// PublicKey is empty (keyless dev builds). Defaults to false so missing keys
+	// fail closed with ErrUpdateKeyRequired.
+	AllowUnsignedDevCheck bool
+	AppID                 string
+	ReleasePageURL        string
 }
 
 // AvailableUpdate describes a newer release returned by Client.Check.
@@ -245,12 +254,16 @@ func (c *Client) Check(ctx context.Context, opts CheckOptions) (*AvailableUpdate
 	if feedURL == "" {
 		return nil, errors.New("updater: feed URL is required")
 	}
+	publicKey := strings.TrimSpace(opts.PublicKey)
+	if publicKey == "" && !opts.AllowUnsignedDevCheck {
+		return nil, ErrUpdateKeyRequired
+	}
 	target := strings.TrimSpace(opts.Target)
 	if target != "" && !strings.HasSuffix(feedURL, ".json") {
 		feedURL = strings.TrimRight(feedURL, "/") + "/" + ManifestName(target)
 	}
 
-	raw, err := c.FetchVerifiedManifestBytes(ctx, feedURL, strings.TrimSpace(opts.AppID), target, opts.PublicKey)
+	raw, err := c.FetchVerifiedManifestBytes(ctx, feedURL, strings.TrimSpace(opts.AppID), target, publicKey)
 	if err != nil {
 		return nil, fmt.Errorf("updater: checking for updates: %w", err)
 	}
@@ -266,7 +279,7 @@ func (c *Client) Check(ctx context.Context, opts CheckOptions) (*AvailableUpdate
 		return nil, fmt.Errorf("updater: checking for updates: %w", err)
 	}
 
-	if strings.TrimSpace(opts.PublicKey) != "" {
+	if publicKey != "" {
 		sigRaw := strings.TrimSpace(m.Signature2)
 		if sigRaw == "" {
 			return nil, errors.New("updater: checking for updates: manifest missing signature2")

@@ -3,6 +3,7 @@ package buildinfo
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"errors"
 	"testing"
 )
 
@@ -81,21 +82,133 @@ func TestHasUpdateKey(t *testing.T) {
 	valid := base64.StdEncoding.EncodeToString(pub)
 
 	for _, tc := range []struct {
-		name string
-		key  string
-		want bool
+		name           string
+		key            string
+		wantValid      bool
+		wantConfigured bool
+		wantErr        bool
 	}{
-		{"empty", "", false},
-		{"whitespace", "   ", false},
-		{"not_base64", "!!!not-base64!!!", false},
-		{"short", base64.StdEncoding.EncodeToString([]byte("short")), false},
-		{"valid", valid, true},
-		{"valid_padded_whitespace", "  " + valid + "\n", true},
+		{"empty", "", false, false, false},
+		{"whitespace", "   ", false, false, false},
+		{"not_base64", "!!!not-base64!!!", false, true, true},
+		{"short", base64.StdEncoding.EncodeToString([]byte("short")), false, true, true},
+		{"valid", valid, true, true, false},
+		{"valid_padded_whitespace", "  " + valid + "\n", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			UpdatePublicKey = tc.key
-			if got := HasUpdateKey(); got != tc.want {
-				t.Fatalf("HasUpdateKey() = %v, want %v", got, tc.want)
+			if got := HasUpdateKey(); got != tc.wantValid {
+				t.Fatalf("HasUpdateKey() = %v, want %v", got, tc.wantValid)
+			}
+			if got := HasConfiguredUpdateKey(); got != tc.wantConfigured {
+				t.Fatalf("HasConfiguredUpdateKey() = %v, want %v", got, tc.wantConfigured)
+			}
+			err := ValidateUpdateKey()
+			if tc.wantErr {
+				if err == nil || !errors.Is(err, ErrInvalidUpdateKey) {
+					t.Fatalf("ValidateUpdateKey() = %v, want ErrInvalidUpdateKey", err)
+				}
+			} else if err != nil {
+				t.Fatalf("ValidateUpdateKey() = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestEffectiveReleasePageURL(t *testing.T) {
+	origFeed := UpdateFeedBaseURL
+	origPage := ReleasePageURL
+	t.Cleanup(func() {
+		UpdateFeedBaseURL = origFeed
+		ReleasePageURL = origPage
+	})
+
+	cases := []struct {
+		name string
+		feed string
+		page string
+		want string
+	}{
+		{
+			name: "default_feed_and_page",
+			feed: DefaultFeedBaseURL,
+			page: DefaultReleasePageURL,
+			want: DefaultReleasePageURL,
+		},
+		{
+			name: "custom_github_staging_latest",
+			feed: "https://github.com/acme/grove-staging/releases/latest/download",
+			page: DefaultReleasePageURL,
+			want: "https://github.com/acme/grove-staging/releases/latest",
+		},
+		{
+			name: "custom_github_staging_latest_trailing_slash",
+			feed: "https://github.com/acme/grove-staging/releases/latest/download/",
+			page: DefaultReleasePageURL,
+			want: "https://github.com/acme/grove-staging/releases/latest",
+		},
+		{
+			name: "custom_github_tagged_feed",
+			feed: "https://github.com/acme/grove-staging/releases/download/v0.9.0",
+			page: DefaultReleasePageURL,
+			want: "https://github.com/acme/grove-staging/releases/tag/v0.9.0",
+		},
+		{
+			name: "custom_github_tagged_feed_trailing_slash",
+			feed: "https://github.com/acme/grove-staging/releases/download/v0.9.0/",
+			page: "",
+			want: "https://github.com/acme/grove-staging/releases/tag/v0.9.0",
+		},
+		{
+			name: "non_github_https_staging_feed",
+			feed: "https://updates.staging.example.com/grove/",
+			page: DefaultReleasePageURL,
+			want: "https://updates.staging.example.com/grove",
+		},
+		{
+			name: "non_github_strips_query_and_fragment",
+			feed: "https://updates.staging.example.com/grove/?token=secret#frag",
+			page: DefaultReleasePageURL,
+			want: "https://updates.staging.example.com/grove",
+		},
+		{
+			name: "explicit_valid_https_override_wins",
+			feed: "https://github.com/acme/grove-staging/releases/latest/download",
+			page: "https://releases.staging.example.com/grove",
+			want: "https://releases.staging.example.com/grove",
+		},
+		{
+			name: "invalid_http_override_rejected_falls_back_to_derived",
+			feed: "https://github.com/acme/grove-staging/releases/latest/download",
+			page: "http://releases.staging.example.com/grove",
+			want: "https://github.com/acme/grove-staging/releases/latest",
+		},
+		{
+			name: "invalid_scheme_and_userinfo_override_rejected",
+			feed: DefaultFeedBaseURL,
+			page: "https://user:pass@evil.example.com/releases",
+			want: DefaultReleasePageURL,
+		},
+		{
+			name: "invalid_feed_returns_empty",
+			feed: "http://insecure.example.com/grove",
+			page: DefaultReleasePageURL,
+			want: "",
+		},
+		{
+			name: "empty_feed_returns_empty",
+			feed: "",
+			page: DefaultReleasePageURL,
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			UpdateFeedBaseURL = tc.feed
+			ReleasePageURL = tc.page
+			if got := EffectiveReleasePageURL(); got != tc.want {
+				t.Fatalf("EffectiveReleasePageURL() = %q, want %q", got, tc.want)
 			}
 		})
 	}
