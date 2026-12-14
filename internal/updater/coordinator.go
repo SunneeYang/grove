@@ -54,7 +54,8 @@ func (s Snapshot) Clone() Snapshot {
 
 // ShouldNotify reports whether an available version should be surfaced to the user.
 // Manual checks always surface a non-empty version even if it was skipped or
-// dismissed; background checks suppress versions matching skipped or dismissed.
+// dismissed; background checks suppress versions at or below the skipped or
+// dismissed threshold so a rolled-back feed stays silent until a newer release.
 func ShouldNotify(version, skipped, dismissed string, manual bool) bool {
 	v := strings.TrimSpace(version)
 	if v == "" {
@@ -63,10 +64,10 @@ func ShouldNotify(version, skipped, dismissed string, manual bool) bool {
 	if manual {
 		return true
 	}
-	if s := strings.TrimSpace(skipped); s != "" && CompareSemver(v, s) == 0 {
+	if s := strings.TrimSpace(skipped); s != "" && CompareSemver(v, s) <= 0 {
 		return false
 	}
-	if d := strings.TrimSpace(dismissed); d != "" && CompareSemver(v, d) == 0 {
+	if d := strings.TrimSpace(dismissed); d != "" && CompareSemver(v, d) <= 0 {
 		return false
 	}
 	return true
@@ -110,16 +111,15 @@ type Scheduler struct {
 
 // NextCheckDelay returns s's configured delay (falling back to package defaults).
 func (s *Scheduler) NextCheckDelay(isFirst bool) time.Duration {
-	if isFirst {
-		if s != nil && s.StartupDelay > 0 {
+	if s != nil {
+		if isFirst && s.StartupDelay > 0 {
 			return s.StartupDelay
 		}
-		return DefaultStartupDelay
+		if !isFirst && s.CheckInterval > 0 {
+			return s.CheckInterval
+		}
 	}
-	if s != nil && s.CheckInterval > 0 {
-		return s.CheckInterval
-	}
-	return DefaultCheckInterval
+	return NextCheckDelay(isFirst)
 }
 
 // Start launches the periodic check loop bound to ctx. Calling Start while

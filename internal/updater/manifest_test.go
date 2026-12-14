@@ -14,6 +14,9 @@ func TestManifestName(t *testing.T) {
 	if got := ManifestName("darwin-arm64"); got != "update-darwin-arm64.json" {
 		t.Fatalf("ManifestName() = %q", got)
 	}
+	if got := ManifestSignatureName("darwin-arm64"); got != "update-darwin-arm64.json.sig" {
+		t.Fatalf("ManifestSignatureName() = %q", got)
+	}
 }
 
 func TestCompareSemver(t *testing.T) {
@@ -118,6 +121,57 @@ func TestEd25519SignVerifyAndTamperDetection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := VerifyFile(tc.key, tc.f, tc.digest, tc.sig); err == nil {
 				t.Fatalf("VerifyFile accepted tampered case %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestManifestDetachedSignVerifyAndTamperDetection(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	appID := "com.grove.gitcontrol"
+	target := "darwin-arm64"
+	manifestBytes := []byte(`{"version":"0.8.0","notes":"Signed manifest","url":"https://example.com/grove.tar.gz","size":123}`)
+	sum := sha256.Sum256(manifestBytes)
+
+	wantStmt := fmt.Sprintf("grove-update-manifest-1\napp %s\ntarget %s\nsha256 %x\n", appID, target, sum[:])
+	if got := string(ManifestStatement(appID, target, sum[:])); got != wantStmt {
+		t.Fatalf("ManifestStatement =\n%q\nwant:\n%q", got, wantStmt)
+	}
+
+	sig := SignManifestBytes(priv, appID, target, manifestBytes)
+	if err := VerifyManifestBytes(pub, appID, target, manifestBytes, "  "+sig+"\n"); err != nil {
+		t.Fatalf("VerifyManifestBytes valid signature failed: %v", err)
+	}
+
+	tamperedBytes := []byte(`{"version":"0.8.0","notes":"Tampered notes","url":"https://example.com/grove.tar.gz","size":123}`)
+	tamperCases := []struct {
+		name   string
+		key    ed25519.PublicKey
+		appID  string
+		target string
+		bytes  []byte
+		sig    string
+	}{
+		{"tampered_bytes", pub, appID, target, tamperedBytes, sig},
+		{"wrong_app_id", pub, "dev.grove.mobile", target, manifestBytes, sig},
+		{"wrong_target", pub, appID, "windows-amd64", manifestBytes, sig},
+		{"wrong_key", otherPub, appID, target, manifestBytes, sig},
+		{"short_key", ed25519.PublicKey("short"), appID, target, manifestBytes, sig},
+		{"empty_sig", pub, appID, target, manifestBytes, ""},
+		{"bad_sig_base64", pub, appID, target, manifestBytes, "!!!"},
+	}
+	for _, tc := range tamperCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := VerifyManifestBytes(tc.key, tc.appID, tc.target, tc.bytes, tc.sig); err == nil {
+				t.Fatalf("VerifyManifestBytes accepted tampered case %s", tc.name)
 			}
 		})
 	}

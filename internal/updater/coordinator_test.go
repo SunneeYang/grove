@@ -21,10 +21,16 @@ func TestShouldNotify(t *testing.T) {
 		{"new_version_bg", "0.8.0", "", "", false, true},
 		{"skipped_suppressed_bg", "0.8.0", "0.8.0", "", false, false},
 		{"skipped_v_prefix_bg", "v0.8.0", "0.8.0", "", false, false},
+		{"below_skipped_suppressed_bg", "0.8.0", "0.9.0", "", false, false},
+		{"above_skipped_surfaces_bg", "0.9.1", "0.9.0", "", false, true},
 		{"dismissed_suppressed_bg", "0.8.0", "", "0.8.0", false, false},
+		{"below_dismissed_suppressed_bg", "0.8.0", "", "0.9.0", false, false},
+		{"above_dismissed_surfaces_bg", "0.9.1", "", "0.9.0", false, true},
 		{"different_skipped_bg", "0.8.1", "0.8.0", "0.7.9", false, true},
 		{"skipped_overridden_manual", "0.8.0", "0.8.0", "", true, true},
+		{"below_skipped_overridden_manual", "0.8.0", "0.9.0", "", true, true},
 		{"dismissed_overridden_manual", "0.8.0", "", "0.8.0", true, true},
+		{"below_dismissed_overridden_manual", "0.8.0", "", "0.9.0", true, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -73,6 +79,15 @@ func TestNextCheckDelay(t *testing.T) {
 	}
 	if got := s.NextCheckDelay(false); got != 20*time.Millisecond {
 		t.Fatalf("Scheduler.NextCheckDelay(false) = %v, want 20ms", got)
+	}
+
+	for _, fallback := range []*Scheduler{nil, {}} {
+		if got := fallback.NextCheckDelay(true); got != NextCheckDelay(true) {
+			t.Fatalf("fallback Scheduler.NextCheckDelay(true) = %v, want %v", got, NextCheckDelay(true))
+		}
+		if got := fallback.NextCheckDelay(false); got != NextCheckDelay(false) {
+			t.Fatalf("fallback Scheduler.NextCheckDelay(false) = %v, want %v", got, NextCheckDelay(false))
+		}
 	}
 }
 

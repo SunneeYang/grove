@@ -23,9 +23,10 @@ import (
 )
 
 const (
-	defaultUserAgent     = "grove-updater"
-	defaultHeaderTimeout = 30 * time.Second
-	defaultStallTimeout  = 60 * time.Second
+	defaultUserAgent         = "grove-updater"
+	defaultHeaderTimeout     = 30 * time.Second
+	defaultStallTimeout      = 60 * time.Second
+	maxManifestSignatureSize = 4 << 10 // 4 KiB
 )
 
 var defaultRetryBackoffs = []time.Duration{
@@ -45,10 +46,11 @@ type CheckOptions struct {
 	Target         string
 	CurrentVersion string
 	// PublicKey is the pinned base64 Ed25519 public key. When non-empty, Check
-	// validates both the key and the manifest's Signature2 presence/format.
+	// fetches and cryptographically verifies the detached ".sig" manifest
+	// signature before unmarshaling, and validates Signature2 format.
 	// Read-only notify checks (e.g. TUI/dev builds without a pinned key) may leave
 	// PublicKey empty; DownloadVerified ALWAYS requires a valid pinned PublicKey.
-	PublicKey      string
+	PublicKey string
 	AppID          string
 	ReleasePageURL string
 }
@@ -91,6 +93,10 @@ type Client struct {
 	HeaderTimeout time.Duration
 	StallTimeout  time.Duration
 	RetryBackoffs []time.Duration
+	// AllowInsecureLoopback permits plain HTTP to loopback hosts (localhost,
+	// 127.0.0.1, ::1). Defaults to false so production always enforces HTTPS
+	// on every request and redirect hop; enable only in tests.
+	AllowInsecureLoopback bool
 }
 
 // NewClient returns a Client with default timeouts, retries, proxy, and HTTPS-only policy.
@@ -103,13 +109,32 @@ var defaultHTTPClient struct {
 	client *http.Client
 }
 
+func baseHTTPClient() *http.Client {
+	defaultHTTPClient.once.Do(func() {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.Proxy = http.ProxyFromEnvironment
+		defaultHTTPClient.client = &http.Client{
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return checkRedirectPolicy(req, via, false)
+			},
+		}
+	})
+	return defaultHTTPClient.client
+}
+
+func (c *Client) allowInsecureLoopback() bool {
+	return c != nil && c.AllowInsecureLoopback
+}
+
 func (c *Client) httpClient() *http.Client {
+	allowLoopback := c.allowInsecureLoopback()
 	if c != nil && c.HTTPClient != nil {
 		hc := *c.HTTPClient
 		hc.Timeout = 0 // Enforced via header + stall timeouts so large archives are not cut short.
 		policy := hc.CheckRedirect
 		hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-			if err := checkRedirect(req, via); err != nil {
+			if err := checkRedirectPolicy(req, via, allowLoopback); err != nil {
 				return err
 			}
 			if policy != nil {
@@ -117,19 +142,19 @@ func (c *Client) httpClient() *http.Client {
 					return fmt.Errorf("%w: %w", errRedirect, err)
 				}
 			}
-			return checkRedirect(req, via)
+			return checkRedirectPolicy(req, via, allowLoopback)
 		}
 		return &hc
 	}
-	defaultHTTPClient.once.Do(func() {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.Proxy = http.ProxyFromEnvironment
-		defaultHTTPClient.client = &http.Client{
-			Transport:     tr,
-			CheckRedirect: checkRedirect,
-		}
-	})
-	return defaultHTTPClient.client
+	base := baseHTTPClient()
+	if !allowLoopback {
+		return base
+	}
+	hc := *base
+	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return checkRedirectPolicy(req, via, true)
+	}
+	return &hc
 }
 
 func (c *Client) userAgent() string {
@@ -160,6 +185,58 @@ func (c *Client) retryBackoffs() []time.Duration {
 	return defaultRetryBackoffs
 }
 
+// FetchVerifiedManifestBytes fetches manifestURL (at most MaxManifestSize)
+// under the client's HTTPS-only policy. When publicKey is non-empty, it parses
+// publicKey, fetches manifestURL + ".sig" (at most 4 KiB), and verifies the
+// detached Ed25519 signature over ManifestStatement(appID, target, sha256)
+// before returning the manifest bytes.
+func (c *Client) FetchVerifiedManifestBytes(ctx context.Context, manifestURL, appID, target, publicKey string) ([]byte, error) {
+	manifestURL = strings.TrimSpace(manifestURL)
+	if manifestURL == "" {
+		return nil, errors.New("manifest URL is required")
+	}
+
+	var pub ed25519.PublicKey
+	if pk := strings.TrimSpace(publicKey); pk != "" {
+		var err error
+		pub, err = ParsePublicKey(pk)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	body, err := c.Open(ctx, manifestURL)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := readBounded(body, MaxManifestSize, "manifest")
+	body.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	if pub != nil {
+		sigURL, err := manifestSignatureURL(manifestURL)
+		if err != nil {
+			return nil, err
+		}
+		sigBody, err := c.Open(ctx, sigURL)
+		if err != nil {
+			return nil, fmt.Errorf("fetching manifest signature: %w", err)
+		}
+		sigRaw, err := readBounded(sigBody, maxManifestSignatureSize, "manifest signature")
+		sigBody.Close()
+		if err != nil {
+			return nil, err
+		}
+		if err := VerifyManifestBytes(pub, appID, target, raw, string(sigRaw)); err != nil {
+			return nil, err
+		}
+	}
+
+	return raw, nil
+}
+
 // Check fetches the static update manifest and returns an AvailableUpdate when
 // the published version is newer than opts.CurrentVersion, or (nil, nil) when
 // already up to date.
@@ -168,28 +245,14 @@ func (c *Client) Check(ctx context.Context, opts CheckOptions) (*AvailableUpdate
 	if feedURL == "" {
 		return nil, errors.New("updater: feed URL is required")
 	}
-	if target := strings.TrimSpace(opts.Target); target != "" && !strings.HasSuffix(feedURL, ".json") {
+	target := strings.TrimSpace(opts.Target)
+	if target != "" && !strings.HasSuffix(feedURL, ".json") {
 		feedURL = strings.TrimRight(feedURL, "/") + "/" + ManifestName(target)
 	}
 
-	if pubKey := strings.TrimSpace(opts.PublicKey); pubKey != "" {
-		if _, err := ParsePublicKey(pubKey); err != nil {
-			return nil, fmt.Errorf("updater: checking for updates: %w", err)
-		}
-	}
-
-	body, err := c.httpGet(ctx, feedURL)
+	raw, err := c.FetchVerifiedManifestBytes(ctx, feedURL, strings.TrimSpace(opts.AppID), target, opts.PublicKey)
 	if err != nil {
 		return nil, fmt.Errorf("updater: checking for updates: %w", err)
-	}
-	defer body.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(body, MaxManifestSize+1))
-	if err != nil {
-		return nil, fmt.Errorf("updater: checking for updates: %w", err)
-	}
-	if len(raw) > MaxManifestSize {
-		return nil, fmt.Errorf("updater: checking for updates: manifest exceeds %d bytes", MaxManifestSize)
 	}
 
 	var m Manifest
@@ -199,7 +262,7 @@ func (c *Client) Check(ctx context.Context, opts CheckOptions) (*AvailableUpdate
 	if strings.TrimSpace(m.Version) == "" || strings.TrimSpace(m.URL) == "" {
 		return nil, errors.New("updater: checking for updates: incomplete manifest")
 	}
-	if err := validateUpdateURL(m.URL); err != nil {
+	if err := c.validateUpdateURL(m.URL); err != nil {
 		return nil, fmt.Errorf("updater: checking for updates: %w", err)
 	}
 
@@ -271,7 +334,7 @@ func (c *Client) DownloadVerified(
 	if up.Size <= 0 || up.Size > MaxArchiveSize {
 		return fmt.Errorf("updater: downloading update: invalid size %d", up.Size)
 	}
-	if err := validateUpdateURL(up.URL); err != nil {
+	if err := c.validateUpdateURL(up.URL); err != nil {
 		return fmt.Errorf("updater: downloading update: %w", err)
 	}
 
@@ -280,7 +343,7 @@ func (c *Client) DownloadVerified(
 		return fmt.Errorf("updater: downloading update: %w", err)
 	}
 
-	body, err := c.httpGet(ctx, up.URL)
+	body, err := c.Open(ctx, up.URL)
 	if err != nil {
 		return fmt.Errorf("updater: downloading update: %w", err)
 	}
@@ -335,8 +398,10 @@ func (c *Client) DownloadVerified(
 	return nil
 }
 
-func (c *Client) httpGet(ctx context.Context, rawURL string) (io.ReadCloser, error) {
-	if err := validateUpdateURL(rawURL); err != nil {
+// Open fetches rawURL under the client's HTTPS-only policy, header and stall
+// timeouts, and transient-error retry rules.
+func (c *Client) Open(ctx context.Context, rawURL string) (io.ReadCloser, error) {
+	if err := c.validateUpdateURL(rawURL); err != nil {
 		return nil, err
 	}
 	client := c.httpClient()
@@ -390,7 +455,30 @@ func (c *Client) httpGet(ctx context.Context, rawURL string) (io.ReadCloser, err
 	}
 }
 
-func validateUpdateURL(rawURL string) error {
+func readBounded(r io.Reader, maxBytes int64, label string) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("%s exceeds %d bytes", label, maxBytes)
+	}
+	return raw, nil
+}
+
+func manifestSignatureURL(manifestURL string) (string, error) {
+	u, err := url.Parse(manifestURL)
+	if err != nil {
+		return "", err
+	}
+	u.Path += ".sig"
+	if u.RawPath != "" {
+		u.RawPath += ".sig"
+	}
+	return u.String(), nil
+}
+
+func (c *Client) validateUpdateURL(rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return err
@@ -398,20 +486,34 @@ func validateUpdateURL(rawURL string) error {
 	if u.Host == "" {
 		return fmt.Errorf("invalid update URL %q: missing host", rawURL)
 	}
-	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname())) {
+	if !schemeAllowed(u, c.allowInsecureLoopback()) {
 		return fmt.Errorf("refusing to download %s: updates need HTTPS", u.Redacted())
 	}
 	return nil
 }
 
-func checkRedirect(req *http.Request, via []*http.Request) error {
+func checkRedirectPolicy(req *http.Request, via []*http.Request, allowLoopback bool) error {
 	if len(via) >= 10 {
 		return fmt.Errorf("%w: stopped after 10", errRedirect)
 	}
-	if req.URL.Scheme != "https" && !(req.URL.Scheme == "http" && isLoopback(req.URL.Hostname())) {
-		return fmt.Errorf("%w to %s: updates need HTTPS", errRedirect, req.URL.Redacted())
+	if req.URL == nil || req.URL.Host == "" || !schemeAllowed(req.URL, allowLoopback) {
+		var target string
+		if req.URL != nil {
+			target = req.URL.Redacted()
+		}
+		return fmt.Errorf("%w to %s: updates need HTTPS", errRedirect, target)
 	}
 	return nil
+}
+
+func schemeAllowed(u *url.URL, allowLoopback bool) bool {
+	if u == nil {
+		return false
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return true
+	}
+	return allowLoopback && strings.EqualFold(u.Scheme, "http") && isLoopback(u.Hostname())
 }
 
 func transientStatus(code int) bool {

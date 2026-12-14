@@ -7,6 +7,7 @@ package updater
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -86,6 +87,39 @@ func (h *ReleaseHistory) UnmarshalJSON(data []byte) error {
 // ManifestName returns the static manifest filename for target (e.g. "update-darwin-arm64.json").
 func ManifestName(target string) string {
 	return "update-" + target + ".json"
+}
+
+// ManifestSignatureName returns the detached signature filename for target
+// (e.g. "update-darwin-arm64.json.sig").
+func ManifestSignatureName(target string) string {
+	return ManifestName(target) + ".sig"
+}
+
+// ManifestStatement formats the signed payload for a detached manifest signature,
+// binding the manifest's SHA-256 digest to a specific app ID and target.
+func ManifestStatement(appID, target string, digest []byte) []byte {
+	return fmt.Appendf(nil, "grove-update-manifest-1\napp %s\ntarget %s\nsha256 %x\n", appID, target, digest)
+}
+
+// SignManifestBytes hashes manifestBytes with SHA-256 and returns the base64
+// Ed25519 signature over ManifestStatement(appID, target, sha256).
+func SignManifestBytes(key ed25519.PrivateKey, appID, target string, manifestBytes []byte) string {
+	sum := sha256.Sum256(manifestBytes)
+	return Sign(key, ManifestStatement(appID, target, sum[:]))
+}
+
+// VerifyManifestBytes verifies the detached base64 Ed25519 signature over
+// manifestBytes for appID and target.
+func VerifyManifestBytes(key ed25519.PublicKey, appID, target string, manifestBytes []byte, signature string) error {
+	sum := sha256.Sum256(manifestBytes)
+	if err := Verify(key, ManifestStatement(appID, target, sum[:]), signature); err != nil {
+		what := target
+		if appID != "" {
+			what = appID + " (" + target + ")"
+		}
+		return fmt.Errorf("update manifest for %s: %w", what, err)
+	}
+	return nil
 }
 
 // ParsePublicKey decodes a base64-encoded 32-byte Ed25519 public key.

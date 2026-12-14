@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,37 +28,57 @@ func testKeys(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey, string) {
 
 func fastTestClient() *Client {
 	return &Client{
-		RetryBackoffs: []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond},
+		RetryBackoffs:         []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond},
+		AllowInsecureLoopback: true,
 	}
+}
+
+func signedManifestFixture(t *testing.T, priv ed25519.PrivateKey, appID, target string, m Manifest) ([]byte, string) {
+	t.Helper()
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw, SignManifestBytes(priv, appID, target, raw)
 }
 
 func TestClientCheckNewerUpToDateAndValidation(t *testing.T) {
 	_, priv, pubB64 := testKeys(t)
 	payload := []byte("signed-grove-archive-bytes")
 	sum := sha256.Sum256(payload)
+	appID := "com.grove.gitcontrol"
+	target := "darwin-arm64"
 	sig2 := SignFile(priv, File{
-		App:     "com.grove.gitcontrol",
+		App:     appID,
 		Kind:    "archive",
-		Target:  "darwin-arm64",
+		Target:  target,
 		Version: "0.8.0",
 	}, sum[:])
+	manifestBytes, manifestSig := signedManifestFixture(t, priv, appID, target, Manifest{
+		Version:    "0.8.0",
+		Notes:      "Release 0.8.0",
+		Date:       "2026-12-14T00:00:00Z",
+		URL:        "https://github.com/SunneeYang/grove/releases/download/v0.8.0/grove.tar.gz",
+		Size:       int64(len(payload)),
+		Signature2: sig2,
+		Changelog: ReleaseHistory{
+			{Version: "0.7.5", Notes: "Intermediate release"},
+		},
+	})
 
-	var gotUA, gotPath string
+	var gotUA string
+	var gotPaths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotUA = r.Header.Get("User-Agent")
-		gotPath = r.URL.Path
-		m := Manifest{
-			Version:    "0.8.0",
-			Notes:      "Release 0.8.0",
-			Date:       "2026-12-14T00:00:00Z",
-			URL:        "https://github.com/SunneeYang/grove/releases/download/v0.8.0/grove.tar.gz",
-			Size:       int64(len(payload)),
-			Signature2: sig2,
-			Changelog: ReleaseHistory{
-				{Version: "0.7.5", Notes: "Intermediate release"},
-			},
+		gotPaths = append(gotPaths, r.URL.Path)
+		switch r.URL.Path {
+		case "/update-darwin-arm64.json":
+			_, _ = w.Write(manifestBytes)
+		case "/update-darwin-arm64.json.sig":
+			_, _ = w.Write([]byte(manifestSig + "\n"))
+		default:
+			http.NotFound(w, r)
 		}
-		_ = json.NewEncoder(w).Encode(m)
 	}))
 	defer srv.Close()
 
@@ -66,10 +87,10 @@ func TestClientCheckNewerUpToDateAndValidation(t *testing.T) {
 	// Newer version returned with aggregated notes and resolved manifest path.
 	up, err := client.Check(context.Background(), CheckOptions{
 		FeedURL:        srv.URL,
-		Target:         "darwin-arm64",
+		Target:         target,
 		CurrentVersion: "0.7.0",
 		PublicKey:      pubB64,
-		AppID:          "com.grove.gitcontrol",
+		AppID:          appID,
 		ReleasePageURL: "https://github.com/SunneeYang/grove/releases/latest",
 	})
 	if err != nil {
@@ -81,8 +102,8 @@ func TestClientCheckNewerUpToDateAndValidation(t *testing.T) {
 	if gotUA != defaultUserAgent {
 		t.Errorf("User-Agent = %q, want %q", gotUA, defaultUserAgent)
 	}
-	if gotPath != "/update-darwin-arm64.json" {
-		t.Errorf("request path = %q, want /update-darwin-arm64.json", gotPath)
+	if len(gotPaths) != 2 || gotPaths[0] != "/update-darwin-arm64.json" || gotPaths[1] != "/update-darwin-arm64.json.sig" {
+		t.Errorf("request paths = %v, want [/update-darwin-arm64.json /update-darwin-arm64.json.sig]", gotPaths)
 	}
 	if up.Version != "0.8.0" || up.Size != int64(len(payload)) || up.Signature2 != sig2 {
 		t.Fatalf("unexpected AvailableUpdate: %+v", up)
@@ -98,9 +119,10 @@ func TestClientCheckNewerUpToDateAndValidation(t *testing.T) {
 	for _, cur := range []string{"0.8.0", "0.9.0"} {
 		up, err := client.Check(context.Background(), CheckOptions{
 			FeedURL:        srv.URL + "/update-darwin-arm64.json",
-			Target:         "darwin-arm64",
+			Target:         target,
 			CurrentVersion: cur,
 			PublicKey:      pubB64,
+			AppID:          appID,
 		})
 		if err != nil || up != nil {
 			t.Fatalf("Check(current=%q) = (%+v, %v), want (nil, nil)", cur, up, err)
@@ -170,6 +192,220 @@ func TestClientCheckMalformedMissingKeyAndSecurity(t *testing.T) {
 		CurrentVersion: "0.7.0",
 	}); err == nil || !strings.Contains(err.Error(), "HTTPS") {
 		t.Fatalf("non-HTTPS URL err = %v, want HTTPS refusal", err)
+	}
+}
+
+func TestClientFetchVerifiedManifestBytesAuth(t *testing.T) {
+	_, priv, pubB64 := testKeys(t)
+	_, _, otherPubB64 := testKeys(t)
+	appID := "com.grove.gitcontrol"
+	target := "darwin-arm64"
+	sig2 := SignFile(priv, File{App: appID, Kind: "archive", Target: target, Version: "0.8.0"}, sha256.New().Sum(nil))
+	manifestBytes, manifestSig := signedManifestFixture(t, priv, appID, target, Manifest{
+		Version:    "0.8.0",
+		Notes:      "Authentic notes",
+		URL:        "https://github.com/SunneeYang/grove/releases/download/v0.8.0/grove.tar.gz",
+		Size:       100,
+		Signature2: sig2,
+	})
+
+	var serveManifest atomic.Value
+	var serveSig atomic.Value
+	var sigStatus atomic.Int32
+	var sigHits atomic.Int32
+	serveManifest.Store(manifestBytes)
+	serveSig.Store([]byte(manifestSig))
+	sigStatus.Store(http.StatusOK)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/update-darwin-arm64.json":
+			_, _ = w.Write(serveManifest.Load().([]byte))
+		case "/update-darwin-arm64.json.sig":
+			sigHits.Add(1)
+			code := int(sigStatus.Load())
+			if code != http.StatusOK {
+				w.WriteHeader(code)
+				return
+			}
+			_, _ = w.Write(serveSig.Load().([]byte))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := fastTestClient()
+	manifestURL := srv.URL + "/update-darwin-arm64.json"
+
+	// Valid detached signature returns exact manifest bytes.
+	got, err := client.FetchVerifiedManifestBytes(context.Background(), manifestURL, appID, target, pubB64)
+	if err != nil {
+		t.Fatalf("FetchVerifiedManifestBytes() error: %v", err)
+	}
+	if string(got) != string(manifestBytes) {
+		t.Fatalf("manifest bytes mismatch")
+	}
+
+	// Empty publicKey skips fetching .sig (read-only dev/TUI compatibility).
+	sigHitsBefore := sigHits.Load()
+	got, err = client.FetchVerifiedManifestBytes(context.Background(), manifestURL, appID, target, "")
+	if err != nil || string(got) != string(manifestBytes) {
+		t.Fatalf("FetchVerifiedManifestBytes(no key) = (%d bytes, %v)", len(got), err)
+	}
+	if sigHits.Load() != sigHitsBefore {
+		t.Fatalf("empty publicKey unexpectedly requested .sig")
+	}
+
+	// Missing .sig (404) rejected immediately.
+	sigStatus.Store(http.StatusNotFound)
+	if _, err := client.FetchVerifiedManifestBytes(context.Background(), manifestURL, appID, target, pubB64); err == nil {
+		t.Fatal("accepted manifest with missing .sig")
+	}
+	if _, err := client.Check(context.Background(), CheckOptions{
+		FeedURL:        manifestURL,
+		Target:         target,
+		AppID:          appID,
+		CurrentVersion: "0.7.0",
+		PublicKey:      pubB64,
+	}); err == nil {
+		t.Fatal("Check accepted manifest with missing .sig")
+	}
+	sigStatus.Store(http.StatusOK)
+
+	// Tampered manifest JSON rejected before unmarshaling (even if notes/version only changed).
+	tampered := strings.Replace(string(manifestBytes), "Authentic notes", "Fake phishing notes", 1)
+	serveManifest.Store([]byte(tampered))
+	if _, err := client.FetchVerifiedManifestBytes(context.Background(), manifestURL, appID, target, pubB64); err == nil {
+		t.Fatal("accepted tampered manifest bytes")
+	}
+	if _, err := client.Check(context.Background(), CheckOptions{
+		FeedURL:        manifestURL,
+		Target:         target,
+		AppID:          appID,
+		CurrentVersion: "0.7.0",
+		PublicKey:      pubB64,
+	}); err == nil {
+		t.Fatal("Check accepted tampered manifest bytes")
+	}
+	serveManifest.Store(manifestBytes)
+
+	// Wrong key, wrong appID, wrong target rejected.
+	if _, err := client.FetchVerifiedManifestBytes(context.Background(), manifestURL, appID, target, otherPubB64); err == nil {
+		t.Fatal("accepted manifest signed by different key")
+	}
+	if _, err := client.FetchVerifiedManifestBytes(context.Background(), manifestURL, "dev.grove.mobile", target, pubB64); err == nil {
+		t.Fatal("accepted manifest with wrong appID")
+	}
+	if _, err := client.FetchVerifiedManifestBytes(context.Background(), manifestURL, appID, "linux-amd64", pubB64); err == nil {
+		t.Fatal("accepted manifest with wrong target")
+	}
+
+	// Oversized .sig (> 4 KiB) rejected.
+	serveSig.Store([]byte(strings.Repeat("A", maxManifestSignatureSize+1)))
+	if _, err := client.FetchVerifiedManifestBytes(context.Background(), manifestURL, appID, target, pubB64); err == nil {
+		t.Fatal("accepted oversized .sig")
+	}
+	serveSig.Store([]byte(manifestSig))
+
+	// Signed manifest pointing to an insecure non-HTTPS archive URL is rejected by Check.
+	badURLBytes, badURLSig := signedManifestFixture(t, priv, appID, target, Manifest{
+		Version:    "0.8.0",
+		URL:        "http://example.com/grove.tar.gz",
+		Size:       100,
+		Signature2: sig2,
+	})
+	serveManifest.Store(badURLBytes)
+	serveSig.Store([]byte(badURLSig))
+	if _, err := client.Check(context.Background(), CheckOptions{
+		FeedURL:        manifestURL,
+		Target:         target,
+		AppID:          appID,
+		CurrentVersion: "0.7.0",
+		PublicKey:      pubB64,
+	}); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("Check with non-HTTPS manifest URL err = %v, want HTTPS refusal", err)
+	}
+}
+
+func TestClientDefaultRefusesLoopbackHTTPAndDowngradeRedirects(t *testing.T) {
+	var loopbackHits atomic.Int32
+	loopbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		loopbackHits.Add(1)
+		_, _ = w.Write([]byte("should-never-be-reached"))
+	}))
+	defer loopbackSrv.Close()
+
+	// Default NewClient() must refuse plain http://127.0.0.1, localhost, and [::1].
+	prodClient := NewClient()
+	for _, rawURL := range []string{
+		loopbackSrv.URL + "/update-darwin-arm64.json",
+		"http://localhost:8080/update-darwin-arm64.json",
+		"http://[::1]:8080/update-darwin-arm64.json",
+	} {
+		if _, err := prodClient.Open(context.Background(), rawURL); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+			t.Fatalf("NewClient().Open(%q) err = %v, want HTTPS refusal", rawURL, err)
+		}
+		if _, err := prodClient.Check(context.Background(), CheckOptions{FeedURL: rawURL, CurrentVersion: "0.7.0"}); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+			t.Fatalf("NewClient().Check(%q) err = %v, want HTTPS refusal", rawURL, err)
+		}
+	}
+	if hits := loopbackHits.Load(); hits != 0 {
+		t.Fatalf("loopback server was hit %d times, want 0", hits)
+	}
+
+	// Default NewClient() with TLS transport (AllowInsecureLoopback still false)
+	// must allow HTTPS, refuse HTTPS -> http://127.0.0.1 redirects, and refuse
+	// manifests whose download URL points to http://127.0.0.1.
+	var redirectHits atomic.Int32
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			_, _ = w.Write([]byte("ok-over-tls"))
+		case "/redirect-loopback":
+			redirectHits.Add(1)
+			http.Redirect(w, r, loopbackSrv.URL+"/payload", http.StatusFound)
+		case "/manifest-loopback-url.json":
+			_ = json.NewEncoder(w).Encode(Manifest{
+				Version: "0.8.0",
+				URL:     loopbackSrv.URL + "/grove.tar.gz",
+				Size:    10,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	tlsProdClient := NewClient()
+	tlsProdClient.HTTPClient = tlsSrv.Client()
+	tlsProdClient.RetryBackoffs = []time.Duration{time.Millisecond}
+
+	rc, err := tlsProdClient.Open(context.Background(), tlsSrv.URL+"/ok")
+	if err != nil {
+		t.Fatalf("Open(HTTPS) error: %v", err)
+	}
+	body, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil || string(body) != "ok-over-tls" {
+		t.Fatalf("Open(HTTPS) = (%q, %v), want ok-over-tls", body, err)
+	}
+
+	if _, err := tlsProdClient.Open(context.Background(), tlsSrv.URL+"/redirect-loopback"); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("HTTPS -> http://127.0.0.1 redirect err = %v, want HTTPS refusal", err)
+	}
+	if hits := redirectHits.Load(); hits != 1 {
+		t.Fatalf("HTTPS -> loopback redirect was retried: hits = %d, want 1", hits)
+	}
+	if hits := loopbackHits.Load(); hits != 0 {
+		t.Fatalf("loopback target was hit %d times after redirect refusal, want 0", hits)
+	}
+
+	if _, err := tlsProdClient.Check(context.Background(), CheckOptions{
+		FeedURL:        tlsSrv.URL + "/manifest-loopback-url.json",
+		CurrentVersion: "0.7.0",
+	}); err == nil || !strings.Contains(err.Error(), "HTTPS") {
+		t.Fatalf("Check with http://127.0.0.1 archive URL err = %v, want HTTPS refusal", err)
 	}
 }
 
