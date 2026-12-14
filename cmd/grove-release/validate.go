@@ -6,6 +6,7 @@ import (
 	"debug/elf"
 	"debug/macho"
 	"debug/pe"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"io/fs"
@@ -143,6 +144,10 @@ func validateTargetArchive(archivePath, target string) error {
 				_ = gz.Close()
 				return fmt.Errorf("invalid %s %q: %q must be a regular file", label, archivePath, want.entryPath)
 			}
+			if (kind == targetDesktopDarwin || kind == targetLinuxCLI) && hdr.Mode&0o111 == 0 {
+				_ = gz.Close()
+				return fmt.Errorf("invalid %s %q for %s: executable %q lacks Unix execute permission (mode %04o)", label, archivePath, target, want.entryPath, hdr.Mode&0o7777)
+			}
 			if hdr.Size <= 0 {
 				_ = gz.Close()
 				return fmt.Errorf("invalid %s %q: executable %q is empty", label, archivePath, want.entryPath)
@@ -204,6 +209,9 @@ func validateExecutableStream(r io.Reader, size int64, want execExpectation, tar
 	case "macho":
 		if mf, err := macho.NewFile(tmp); err == nil {
 			defer mf.Close()
+			if mf.Type != macho.TypeExec {
+				return fmt.Errorf("%s has Mach-O type %s, want executable (%s) for %s", want.entryPath, mf.Type, macho.TypeExec, target)
+			}
 			if mf.Cpu != want.machoCPU {
 				return fmt.Errorf("%s has Mach-O CPU %s, want %s for %s", want.entryPath, mf.Cpu, want.machoCPU, target)
 			}
@@ -216,12 +224,27 @@ func validateExecutableStream(r io.Reader, size int64, want execExpectation, tar
 		defer ff.Close()
 		for _, arch := range ff.Arches {
 			if arch.Cpu == want.machoCPU {
+				if arch.Type != macho.TypeExec {
+					return fmt.Errorf("%s universal Mach-O slice %s has type %s, want executable (%s) for %s", want.entryPath, arch.Cpu, arch.Type, macho.TypeExec, target)
+				}
 				return nil
 			}
 		}
-		return fmt.Errorf("%s universal Mach-O missing required slice %s for %s", want.entryPath, want.machoCPU, target)
+		return fmt.Errorf("%s universal Mach-O missing required executable slice %s for %s", want.entryPath, want.machoCPU, target)
 
 	case "pe":
+		var dosHdr [64]byte
+		if _, err := tmp.ReadAt(dosHdr[:], 0); err != nil || dosHdr[0] != 'M' || dosHdr[1] != 'Z' {
+			return fmt.Errorf("%s is not a valid PE binary: missing MZ DOS header", want.entryPath)
+		}
+		peOff := int64(binary.LittleEndian.Uint32(dosHdr[0x3c:0x40]))
+		if peOff < 0x40 || peOff+4 > size {
+			return fmt.Errorf("%s is not a valid PE binary: invalid PE header offset %d", want.entryPath, peOff)
+		}
+		var peSig [4]byte
+		if _, err := tmp.ReadAt(peSig[:], peOff); err != nil || string(peSig[:]) != "PE\x00\x00" {
+			return fmt.Errorf("%s is not a valid PE binary: missing PE signature", want.entryPath)
+		}
 		pf, err := pe.NewFile(tmp)
 		if err != nil {
 			return fmt.Errorf("%s is not a valid PE binary: %w", want.entryPath, err)
@@ -229,6 +252,22 @@ func validateExecutableStream(r io.Reader, size int64, want execExpectation, tar
 		defer pf.Close()
 		if pf.Machine != want.peMachine {
 			return fmt.Errorf("%s has PE machine 0x%x, want 0x%x for %s", want.entryPath, pf.Machine, want.peMachine, target)
+		}
+		if pf.Characteristics&pe.IMAGE_FILE_EXECUTABLE_IMAGE == 0 {
+			return fmt.Errorf("%s is not a PE executable image (characteristics 0x%x) for %s", want.entryPath, pf.Characteristics, target)
+		}
+		if pf.Characteristics&pe.IMAGE_FILE_DLL != 0 {
+			return fmt.Errorf("%s is a PE DLL, not an executable, for %s", want.entryPath, target)
+		}
+		opt, ok := pf.OptionalHeader.(*pe.OptionalHeader64)
+		if !ok || opt == nil {
+			return fmt.Errorf("%s missing PE32+ optional header for %s", want.entryPath, target)
+		}
+		if opt.Magic != 0x20b {
+			return fmt.Errorf("%s has PE optional header magic 0x%x, want 0x20b (PE32+) for %s", want.entryPath, opt.Magic, target)
+		}
+		if opt.AddressOfEntryPoint == 0 {
+			return fmt.Errorf("%s has zero PE AddressOfEntryPoint for %s", want.entryPath, target)
 		}
 		return nil
 
@@ -238,10 +277,37 @@ func validateExecutableStream(r io.Reader, size int64, want execExpectation, tar
 			return fmt.Errorf("%s is not a valid ELF binary: %w", want.entryPath, err)
 		}
 		defer ef.Close()
+		if ef.Class != elf.ELFCLASS64 {
+			return fmt.Errorf("%s has ELF class %s, want %s for %s", want.entryPath, ef.Class, elf.ELFCLASS64, target)
+		}
 		if ef.Machine != want.elfMach {
 			return fmt.Errorf("%s has ELF machine %s, want %s for %s", want.entryPath, ef.Machine, want.elfMach, target)
 		}
-		return nil
+		if ef.Entry == 0 {
+			return fmt.Errorf("%s has zero ELF entry point for %s", want.entryPath, target)
+		}
+		switch ef.Type {
+		case elf.ET_EXEC:
+			return nil
+		case elf.ET_DYN:
+			hasExecLoad := false
+			for _, p := range ef.Progs {
+				if p.Type == elf.PT_LOAD && p.Flags&elf.PF_X != 0 {
+					hasExecLoad = true
+					break
+				}
+			}
+			if !hasExecLoad {
+				return fmt.Errorf("%s ELF PIE binary missing executable PT_LOAD segment for %s", want.entryPath, target)
+			}
+			sonames, _ := ef.DynString(elf.DT_SONAME)
+			if len(sonames) > 0 {
+				return fmt.Errorf("%s is an ELF shared library (DT_SONAME %q), not an executable for %s", want.entryPath, sonames[0], target)
+			}
+			return nil
+		default:
+			return fmt.Errorf("%s has ELF type %s, want executable (%s or PIE %s) for %s", want.entryPath, ef.Type, elf.ET_EXEC, elf.ET_DYN, target)
+		}
 
 	default:
 		return fmt.Errorf("unknown executable format %q", want.format)
