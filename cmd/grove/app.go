@@ -208,8 +208,9 @@ type app struct {
 	updateSchedulerArmed bool
 	updateStartupDelay   time.Duration
 	updateCheckInterval  time.Duration
-	updateCheckSeq       int
-	updateChecking       bool
+	updateReqSeq         uint64
+	updateManualActive   bool
+	updateDialogOpen     bool
 	availableUpdate      *updater.AvailableUpdate
 	updateDismissed      string
 	openURLFn            func(context.Context, string) error
@@ -616,6 +617,7 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.toast.armed = true
 		cmd = tea.Batch(cmd, m.toastTimer(m.toast.id))
 	}
+	m.syncUpdateDialogState()
 	return m, cmd
 }
 
