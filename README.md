@@ -19,20 +19,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SunneeYang/grove/raw/refs/heads/main/docs/media/grove-canopy.mp4" title="Full demo with sound (MP4)">▶ 20s demo</a> ·
   <a href="https://github.com/SunneeYang/grove/releases/latest">Download</a> ·
-  <a href="https://marketplace.visualstudio.com/items?itemName=sunneeyang.grove-git" title="VS Code Marketplace">VS Code</a> ·
+  <a href="https://marketplace.visualstudio.com/items?itemName=sunneeyang.grove-git">VS Code Marketplace</a> ·
   <a href="#quick-start">Quick&nbsp;Start</a>
 </p>
 
+https://github.com/user-attachments/assets/a882eca9-e5f6-42f8-b609-5eed4f9c9f7e
+
 <p align="center">
-  <a href="docs/media/grove-canopy.mp4?raw=true">
-    <picture>
-      <source media="(prefers-reduced-motion: no-preference)" srcset="docs/images/grove-canopy.webp" />
-      <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-dark.png" />
-      <img src="docs/images/workspace-light.png" alt="Watch the 20-second demo with sound. Create a worktree from your phone while keeping your desktop changes intact." />
-    </picture>
-  </a><br />
   <sub>Desktop screenshots · <a href="docs/images/workspace-dark.png">History (dark)</a> · <a href="docs/images/workspace-light.png">Staging (light)</a></sub>
 </p>
 

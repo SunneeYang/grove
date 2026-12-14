@@ -19,20 +19,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/SunneeYang/grove/raw/refs/heads/main/docs/media/grove-canopy.mp4" title="完整有声演示（MP4）">▶ 20 秒演示</a> ·
   <a href="https://github.com/SunneeYang/grove/releases/latest">下载</a> ·
-  <a href="https://marketplace.visualstudio.com/items?itemName=sunneeyang.grove-git" title="VS Code 扩展市场">VS Code</a> ·
+  <a href="https://marketplace.visualstudio.com/items?itemName=sunneeyang.grove-git">VS Code 扩展市场</a> ·
   <a href="#快速开始">快速开始</a>
 </p>
 
+https://github.com/user-attachments/assets/a882eca9-e5f6-42f8-b609-5eed4f9c9f7e
+
 <p align="center">
-  <a href="docs/media/grove-canopy.mp4?raw=true">
-    <picture>
-      <source media="(prefers-reduced-motion: no-preference)" srcset="docs/images/grove-canopy.webp" />
-      <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-dark.png" />
-      <img src="docs/images/workspace-light.png" alt="观看 20 秒有声演示。用手机在电脑上新建工作树，保留原工作树中未提交的修改。" />
-    </picture>
-  </a><br />
   <sub>桌面截图 · <a href="docs/images/workspace-dark.png">提交历史（深色）</a> · <a href="docs/images/workspace-light.png">暂存更改（浅色）</a></sub>
 </p>
 
