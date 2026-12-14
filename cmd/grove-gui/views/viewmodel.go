@@ -3,6 +3,7 @@ package views
 import (
 	"cmp"
 	"slices"
+	"strings"
 	"time"
 
 	"grove/internal/app"
@@ -14,6 +15,7 @@ import (
 	"grove/internal/remote/netscan"
 	"grove/internal/remote/peer"
 	"grove/internal/remote/ssh"
+	"grove/internal/updater"
 )
 
 type FilterMode = app.WorkspaceFilter
@@ -41,8 +43,9 @@ const (
 	SettingsHealth
 	SettingsAppearance
 	SettingsShortcuts
+	SettingsUpdates
 
-	SettingsTabCount = SettingsShortcuts + 1
+	SettingsTabCount = SettingsUpdates + 1
 
 	// Source-compatible aliases for parallel branches and legacy callers.
 	SettingsWorkspace = SettingsHosts
@@ -72,6 +75,7 @@ type ToastMessage struct {
 	Text        string
 	Detail      string
 	BatchReport bool
+	Persistent  bool
 }
 
 type GroupSection struct {
@@ -238,6 +242,16 @@ type AuthSettingsState struct {
 	SSHStatusOK    bool
 }
 
+// UpdateState holds the desktop updater snapshot and modal UI state.
+type UpdateState struct {
+	Snapshot           updater.Snapshot
+	ModalOpen          bool
+	ManualChecking     bool
+	RestartConfirmOpen bool
+	RestartBlockers    []string
+	WaitForIdleRestart bool
+}
+
 // ViewModel is an immutable snapshot for one render. Selection paths are
 // empty until a repository is selected. The main checkout is a worktree too.
 type ViewModel struct {
@@ -382,6 +396,7 @@ type ViewModel struct {
 	RemoteServer        RemoteServerState
 	AddComputer         *AddComputerModal
 	SSHConsent          *SSHConsentModal
+	Update              UpdateState
 	Toast               *ToastMessage
 }
 
@@ -395,6 +410,36 @@ const (
 
 func (vm *ViewModel) IsLFSPatternTracked(pattern string) bool {
 	return slices.Contains(vm.LFSStatus.TrackedPatterns, pattern)
+}
+
+// ShouldShowUpdatePill reports whether the non-blocking toolbar update pill should be shown.
+func (vm ViewModel) ShouldShowUpdatePill() bool {
+	snap := vm.Update.Snapshot
+	if snap.Available == nil || strings.TrimSpace(snap.Available.Version) == "" {
+		return false
+	}
+	switch snap.Status {
+	case updater.StatusAvailable, updater.StatusDownloading, updater.StatusReadyToRestart, updater.StatusReadOnly:
+	default:
+		return false
+	}
+	if !updater.ShouldNotify(snap.Available.Version, snap.SkippedVersion, snap.DismissedVersion, false) {
+		return false
+	}
+	if rb := strings.TrimSpace(snap.RolledBackVersion); rb != "" && updater.CompareSemver(snap.Available.Version, rb) == 0 {
+		return false
+	}
+	return true
+}
+
+// UpdateMenuLabel returns the dynamic label for the App/Help and Tray update command.
+func (vm *ViewModel) UpdateMenuLabel() string {
+	if vm != nil && vm.Update.Snapshot.Status == updater.StatusReadyToRestart && vm.Update.Snapshot.Available != nil {
+		if ver := strings.TrimPrefix(strings.TrimSpace(vm.Update.Snapshot.Available.Version), "v"); ver != "" {
+			return "Restart to Update (v" + ver + ")…"
+		}
+	}
+	return "Check for Updates…"
 }
 
 func (vm ViewModel) defaultPullStrategy() model.PullStrategy {
@@ -705,4 +750,19 @@ type Actions struct {
 	ToggleRemoteHostEnabled func(hostID string, enabled bool)
 	CopyRemotePath          func(path string)
 	CopyText                func(text, label string)
+
+	CheckForUpdates        func()
+	OpenUpdateModal        func()
+	CloseUpdateModal       func()
+	StartUpdateDownload    func(allowMetered bool)
+	CancelUpdateDownload   func()
+	RequestRestartToUpdate func()
+	ConfirmRestartToUpdate func()
+	WaitRestartToUpdate    func()
+	CancelRestartConfirm   func()
+	RemindUpdateLater      func()
+	SkipAvailableUpdate    func()
+	ClearSkippedUpdate     func()
+	SetUpdatePolicy        func(policy string)
+	OpenUpdateReleasePage  func()
 }

@@ -17,6 +17,7 @@ import (
 
 	"grove/cmd/grove-gui/views"
 	"grove/internal/app"
+	"grove/internal/buildinfo"
 	"grove/internal/config"
 	"grove/internal/core/auth"
 	"grove/internal/core/diff"
@@ -29,6 +30,7 @@ import (
 	"grove/internal/core/workspace"
 	"grove/internal/core/worktree"
 	remoteruntime "grove/internal/remote/runtime"
+	"grove/internal/updater"
 )
 
 const (
@@ -136,6 +138,11 @@ type Controller struct {
 	sshProbeSeq      uint64
 	sshProbeCancel   context.CancelFunc
 	hostEditGen      map[string]uint64
+
+	updateBackend   updateBackend
+	updateScheduler *updater.Scheduler
+	updateCheckReq  request
+	updateDLReq     request
 }
 
 func (c *Controller) branchService() app.BranchService   { return c.services.Load().Branch }
@@ -195,9 +202,16 @@ func newControllerWithServices(cfg *config.Config, bus *eventbus.Bus, svcs *app.
 			MiddleTab:    views.TabHistory,
 			InspectorTab: views.TabInspectorChanges, MaintenanceOpts: model.MaintenanceOptions{DryRun: true},
 			RepoOperations: make(map[string]model.RepoOperationKind),
-			ConfigPath:     cfgPath, CommitsRevision: 1, DiffRevision: 1,
+			ConfigPath:     cfgPath, AppVersion: buildinfo.NormalizedVersion(),
+			CommitsRevision: 1, DiffRevision: 1,
 			SidebarRevision: 1, RefsRevision: 1, ChangesRevision: 1, ShortcutsRevision: 1,
 			OnboardingOpen: len(initialConfig.Roots) == 0,
+			Update: views.UpdateState{
+				Snapshot: updater.Snapshot{
+					Status:         updater.StatusIdle,
+					CurrentVersion: buildinfo.NormalizedVersion(),
+				},
+			},
 		},
 	}
 	c.publishConfigLocked(&initialConfig)
@@ -235,12 +249,18 @@ func (c *Controller) Close() {
 	c.stopPrefetchLocked()
 	c.tagsRequest.stop()
 	c.authRequest.stop()
+	c.updateCheckReq.stop()
+	c.updateDLReq.stop()
 	c.dismissToastLocked()
 	c.closeAskPassLocked()
 	c.closeRemoteLocked()
 	c.cancel()
 	rm := c.remoteMgr
+	sched := c.updateScheduler
 	c.mu.Unlock()
+	if sched != nil {
+		sched.Stop()
+	}
 	if rm != nil {
 		rm.Close()
 	}
@@ -252,7 +272,13 @@ func (c *Controller) Close() {
 // update holds the state lock only for in-memory work. Callbacks can take snapshots.
 func (c *Controller) update(apply func() bool) bool {
 	c.mu.Lock()
-	changed := c.ctx.Err() == nil && apply()
+	changed := false
+	if c.ctx.Err() == nil {
+		changed = apply()
+		if c.checkPendingIdleRestartLocked() {
+			changed = true
+		}
+	}
 	c.mu.Unlock()
 	if changed && c.onChange != nil {
 		c.onChange()
@@ -756,6 +782,8 @@ func (c *Controller) Snapshot() views.ViewModel {
 		vm.MaintenanceResult = result
 	}
 	vm.WorktreeTarget = copyPointer(vm.WorktreeTarget)
+	vm.Update.Snapshot = vm.Update.Snapshot.Clone()
+	vm.Update.RestartBlockers = slices.Clone(vm.Update.RestartBlockers)
 	vm.Toast = copyPointer(vm.Toast)
 	return vm
 }
@@ -1108,6 +1136,21 @@ func (c *Controller) Actions() views.Actions {
 		CopyText: func(_, label string) {
 			c.change(func() { c.toastLocked(views.ToastSuccess, "Copied "+cmp.Or(label, "text")) })
 		},
+
+		CheckForUpdates:        c.CheckForUpdates,
+		OpenUpdateModal:        c.OpenUpdateModal,
+		CloseUpdateModal:       c.CloseUpdateModal,
+		StartUpdateDownload:    c.StartUpdateDownload,
+		CancelUpdateDownload:   c.CancelUpdateDownload,
+		RequestRestartToUpdate: c.RequestRestartToUpdate,
+		ConfirmRestartToUpdate: c.ConfirmRestartToUpdate,
+		WaitRestartToUpdate:    c.WaitRestartToUpdate,
+		CancelRestartConfirm:   c.CancelRestartConfirm,
+		RemindUpdateLater:      c.RemindUpdateLater,
+		SkipAvailableUpdate:    c.SkipAvailableUpdate,
+		ClearSkippedUpdate:     c.ClearSkippedUpdate,
+		SetUpdatePolicy:        c.SetUpdatePolicy,
+		OpenUpdateReleasePage:  c.OpenUpdateReleasePage,
 	}
 }
 
@@ -2554,6 +2597,9 @@ func (c *Controller) setToastLocked(toast views.ToastMessage) {
 	c.toastID++
 	toast.ID = c.toastID
 	c.vm.Toast = &toast
+	if toast.Persistent {
+		return
+	}
 	duration := toastDuration
 	if toast.Kind == views.ToastError || toast.Detail != "" || toast.BatchReport {
 		duration = toastCardDuration

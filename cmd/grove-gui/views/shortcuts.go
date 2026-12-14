@@ -14,6 +14,7 @@ import (
 
 	"grove/internal/config"
 	"grove/internal/core/workspace"
+	"grove/internal/updater"
 )
 
 const (
@@ -71,6 +72,7 @@ const (
 	CmdRevealFinder = "reveal_finder"
 
 	CmdSettings           = "settings"
+	CmdCheckForUpdates    = "check_for_updates"
 	CmdKeyboardShortcuts  = "keyboard_shortcuts"
 	CmdGlobalToggleWindow = "global_toggle_window"
 )
@@ -138,6 +140,7 @@ var shortcutDefs = []ShortcutSpec{
 
 	// App, Help & Global
 	{ID: CmdSettings, Section: "App & Help", Menu: "App", Label: "Settings…", Default: "CmdOrCtrl+,"},
+	{ID: CmdCheckForUpdates, Section: "App & Help", Menu: "App", Label: "Check for Updates…", Default: ""},
 	{ID: CmdKeyboardShortcuts, Section: "App & Help", Menu: "Help", Label: "Keyboard Shortcuts", Default: "CmdOrCtrl+/"},
 	{ID: CmdGlobalToggleWindow, Section: "Global", Label: "Show / Hide Grove", Default: "Alt+CmdOrCtrl+G", Global: true},
 }
@@ -562,6 +565,13 @@ func workspaceCommands(splits *SplitState, read func() *ViewModel, act Actions, 
 
 	commands := []WorkspaceCommand{
 		cmd(CmdSettings, func() { splits.toggleSettings(SettingsHosts, act) }),
+		cmd(CmdCheckForUpdates, func() {
+			if vm := read(); vm != nil && vm.Update.Snapshot.Status == updater.StatusReadyToRestart {
+				safeCall(act.RequestRestartToUpdate)
+				return
+			}
+			safeCall(act.CheckForUpdates)
+		}, initial.UpdateMenuLabel()),
 
 		cmd(CmdRefreshRepo, act.RefreshSelected),
 		cmd(CmdRefreshAll, act.RefreshAll),
@@ -730,7 +740,7 @@ func workspaceCommands(splits *SplitState, read func() *ViewModel, act Actions, 
 			settingsKey := id == CmdIncreaseFont || id == CmdDecreaseFont || id == CmdResetFont || id == CmdToggleSideBySide
 			if !workspaceModalOpen(vm) && (!settingsOpen ||
 				menu == "App" || menu == "Help" || settingsKey) {
-				if menu == "App" && settingsOpen {
+				if id == CmdSettings && settingsOpen {
 					splits.closeSettings(act)
 					return
 				}
@@ -748,7 +758,8 @@ func localChangesOpen(vm *ViewModel) bool {
 func workspaceModalOpen(vm *ViewModel) bool {
 	return vm.OnboardingOpen || vm.ActionDialog != nil || vm.HealthModalOpen || vm.LFSModalOpen ||
 		vm.WorktreeModalOpen || len(vm.DiscardConfirmPaths) != 0 || vm.AskPassPrompt != nil ||
-		(vm.AddComputer != nil && vm.AddComputer.Open && !vm.SettingsOpen) || vm.SSHConsent != nil
+		(vm.AddComputer != nil && vm.AddComputer.Open && !vm.SettingsOpen) || vm.SSHConsent != nil ||
+		vm.Update.ModalOpen
 }
 
 func (s *SplitState) commandPaletteOpen() bool {

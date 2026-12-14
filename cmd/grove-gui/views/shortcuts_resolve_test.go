@@ -12,8 +12,8 @@ import (
 
 func TestShortcutDefaultsValidUniqueAndRoundTrip(t *testing.T) {
 	defs := ShortcutDefs()
-	if len(defs) != 43 {
-		t.Fatalf("len(ShortcutDefs()) = %d, want 43", len(defs))
+	if len(defs) != 44 {
+		t.Fatalf("len(ShortcutDefs()) = %d, want 44", len(defs))
 	}
 	resolved := ResolveShortcuts(nil)
 	if len(resolved.Warnings) != 0 {

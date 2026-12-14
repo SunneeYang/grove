@@ -13,6 +13,7 @@ import (
 	"grove/cmd/grove-gui/views"
 	"grove/internal/config"
 	"grove/internal/core/model"
+	"grove/internal/updater"
 )
 
 func TestTrayIcon(t *testing.T) {
@@ -165,13 +166,34 @@ func TestGroveMenu(t *testing.T) {
 		}
 	}
 	app := menus[0].Submenu
-	if len(app) != 11 || app[0].Role != mygo.RoleAbout || app[2].Label != "Settings…" ||
-		app[2].Accelerator != "CmdOrCtrl+," || app[4].Role != mygo.RoleServices ||
-		app[6].Role != mygo.RoleHide || app[7].Role != mygo.RoleHideOthers || app[8].Role != mygo.RoleUnhide || app[10].Role != mygo.RoleQuit {
+	if len(app) != 12 || app[0].Role != mygo.RoleAbout || app[2].Label != "Settings…" ||
+		app[2].Accelerator != "CmdOrCtrl+," || app[3].Label != "Check for Updates…" ||
+		app[5].Role != mygo.RoleServices ||
+		app[7].Role != mygo.RoleHide || app[8].Role != mygo.RoleHideOthers || app[9].Role != mygo.RoleUnhide || app[11].Role != mygo.RoleQuit {
 		t.Fatalf("unexpected Grove menu items: %s", menuLabels(app))
 	}
 	if prior := seen[app[2].Accelerator]; prior != "" {
 		t.Errorf("App Settings shortcut %q duplicates %q", app[2].Accelerator, prior)
+	}
+
+	// App menu label switches to Restart to Update (vX.Y.Z)… when StatusReadyToRestart.
+	var restartCalled int
+	readyVM := &views.ViewModel{
+		Update: views.UpdateState{
+			Snapshot: updater.Snapshot{
+				Status:    updater.StatusReadyToRestart,
+				Available: &updater.AvailableUpdate{Version: "0.9.0"},
+			},
+		},
+	}
+	readyMenus := groveMenu(views.WorkspaceCommands(views.NewSplitState(), func() *views.ViewModel { return readyVM },
+		views.Actions{RequestRestartToUpdate: func() { restartCalled++ }})).Items()
+	if got := readyMenus[0].Submenu[3].Label; got != "Restart to Update (v0.9.0)…" {
+		t.Fatalf("ready App menu update label = %q, want Restart to Update (v0.9.0)…", got)
+	}
+	readyMenus[0].Submenu[3].Click(readyMenus[0].Submenu[3], nil)
+	if restartCalled != 1 {
+		t.Fatalf("ready App menu update click called RequestRestartToUpdate %d times, want 1", restartCalled)
 	}
 	fetch := menus[4].Submenu[0]
 	fetch.Click(fetch, &mygo.Window{})
@@ -220,28 +242,42 @@ func TestGroveTrayMenu(t *testing.T) {
 		var calls []string
 		mark := func(label string) func() { return func() { calls = append(calls, label) } }
 		items := groveTrayMenu(tc.total, tc.dirty, mark("open"), mark("settings"), mark("quit"), views.Actions{
-			BatchFetch:  func(group string) { mark("fetch:" + group)() },
-			BatchPullFF: func(group string) { mark("pull:" + group)() },
-			RefreshAll:  mark("refresh"),
-		}).Items()
-		want := "Open Grove|" + tc.summary + "|—|Fetch All|Pull All (FF)|Refresh All|—|Settings…|Quit Grove"
+			BatchFetch:      func(group string) { mark("fetch:" + group)() },
+			BatchPullFF:     func(group string) { mark("pull:" + group)() },
+			RefreshAll:      mark("refresh"),
+			CheckForUpdates: mark("check-updates"),
+		}, "").Items()
+		want := "Open Grove|" + tc.summary + "|—|Fetch All|Pull All (FF)|Refresh All|—|Check for Updates…|Settings…|Quit Grove"
 		if got := menuLabels(items); got != want {
 			t.Fatalf("tray menu = %q, want %q", got, want)
 		}
 		if title := groveTrayTitle(tc.dirty); !items[1].Disabled || title != tc.title {
 			t.Errorf("tray summary disabled=%t, title=%q, want %q", items[1].Disabled, title, tc.title)
 		}
-		keys := []string{"Alt+CmdOrCtrl+G", "Alt+Shift+CmdOrCtrl+F", "Alt+Shift+CmdOrCtrl+L", "Shift+CmdOrCtrl+R", "CmdOrCtrl+,", "CmdOrCtrl+Q"}
-		for i, index := range []int{0, 3, 4, 5, 7, 8} {
+		keys := []string{"Alt+CmdOrCtrl+G", "Alt+Shift+CmdOrCtrl+F", "Alt+Shift+CmdOrCtrl+L", "Shift+CmdOrCtrl+R", "", "CmdOrCtrl+,", "CmdOrCtrl+Q"}
+		for i, index := range []int{0, 3, 4, 5, 7, 8, 9} {
 			item := items[index]
 			if item.Click == nil || item.Accelerator != keys[i] {
 				t.Fatalf("tray item %q shortcut = %q, want %q", item.Label, item.Accelerator, keys[i])
 			}
 			item.Click(item, nil)
 		}
-		if got := strings.Join(calls, " "); got != "open fetch: pull: refresh settings quit" {
+		if got := strings.Join(calls, " "); got != "open fetch: pull: refresh open check-updates settings quit" {
 			t.Errorf("tray actions = %q", got)
 		}
+	}
+
+	// Ready-to-restart label switches tray menu item and invokes RequestRestartToUpdate.
+	var trayRestart int
+	readyTray := groveTrayMenu(1, 0, nil, nil, nil, views.Actions{
+		RequestRestartToUpdate: func() { trayRestart++ },
+	}, "Restart to Update (v0.9.0)…").Items()
+	if readyTray[7].Label != "Restart to Update (v0.9.0)…" {
+		t.Fatalf("ready tray update label = %q", readyTray[7].Label)
+	}
+	readyTray[7].Click(readyTray[7], nil)
+	if trayRestart != 1 {
+		t.Fatalf("ready tray update click called RequestRestartToUpdate %d times", trayRestart)
 	}
 
 	// Custom overrides and explicit unbinds propagate to the tray menu while Quit stays fixed.
@@ -252,9 +288,9 @@ func TestGroveTrayMenu(t *testing.T) {
 		views.CmdRefreshAll:         "F5",
 		views.CmdSettings:           "",
 	})
-	custom := groveTrayMenu(2, 1, nil, nil, nil, views.Actions{}, resolved).Items()
-	wantCustom := []string{"Ctrl+Alt+G", "", "Alt+CmdOrCtrl+L", "F5", "", "CmdOrCtrl+Q"}
-	for i, index := range []int{0, 3, 4, 5, 7, 8} {
+	custom := groveTrayMenu(2, 1, nil, nil, nil, views.Actions{}, "", resolved).Items()
+	wantCustom := []string{"Ctrl+Alt+G", "", "Alt+CmdOrCtrl+L", "F5", "", "", "CmdOrCtrl+Q"}
+	for i, index := range []int{0, 3, 4, 5, 7, 8, 9} {
 		if got := custom[index].Accelerator; got != wantCustom[i] {
 			t.Errorf("custom tray item %q shortcut = %q, want %q", custom[index].Label, got, wantCustom[i])
 		}
