@@ -719,12 +719,13 @@ func (m *mobileUpdateManager) runCheck(ctx context.Context, manual bool) {
 		return
 	}
 
+	pubKey := strings.TrimSpace(m.cfg.PublicKey)
 	opts := updater.CheckOptions{
 		FeedURL:               m.cfg.FeedURL,
 		Target:                m.cfg.Target,
 		CurrentVersion:        m.cfg.CurrentVersion,
-		PublicKey:             strings.TrimSpace(m.cfg.PublicKey),
-		AllowUnsignedDevCheck: !hasKey,
+		PublicKey:             pubKey,
+		AllowUnsignedDevCheck: buildinfo.IsDevBuild() && pubKey == "",
 		AppID:                 m.cfg.AppID,
 		ReleasePageURL:        m.cfg.ReleasePageURL,
 	}
@@ -979,10 +980,13 @@ func (m *mobileUpdateManager) contextLocked() context.Context {
 
 // keyState classifies cfg.PublicKey: (true, nil) for a valid release key,
 // (false, nil) for an explicitly keyless dev build, and (false, err) for a
-// non-empty malformed key that must fail closed.
+// missing release key or non-empty malformed key that must fail closed.
 func (m *mobileUpdateManager) keyState() (hasKey bool, err error) {
 	pk := strings.TrimSpace(m.cfg.PublicKey)
 	if pk == "" {
+		if !buildinfo.IsDevBuild() {
+			return false, updater.ErrUpdateKeyRequired
+		}
 		return false, nil
 	}
 	if _, err := updater.ParsePublicKey(pk); err != nil {

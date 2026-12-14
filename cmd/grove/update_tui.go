@@ -55,7 +55,7 @@ func defaultUpdateCheckOptions() updater.CheckOptions {
 		Target:                target,
 		CurrentVersion:        buildinfo.NormalizedVersion(),
 		PublicKey:             buildinfo.UpdatePublicKey,
-		AllowUnsignedDevCheck: !buildinfo.HasConfiguredUpdateKey(),
+		AllowUnsignedDevCheck: buildinfo.AllowUnsignedDevCheck(),
 		AppID:                 buildinfo.AppIdentifier,
 		ReleasePageURL:        buildinfo.EffectiveReleasePageURL(),
 	}

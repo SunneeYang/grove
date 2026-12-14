@@ -860,9 +860,11 @@ func TestTUIDeferredManualUpdateVisibleInPaletteEvenIfSkippedOrDismissed(t *test
 
 func TestTUIDefaultUpdateCheckerMalformedKeyFailsClosed(t *testing.T) {
 	origKey := buildinfo.UpdatePublicKey
+	origMode := buildinfo.BuildMode
 	origFeed := buildinfo.UpdateFeedBaseURL
 	t.Cleanup(func() {
 		buildinfo.UpdatePublicKey = origKey
+		buildinfo.BuildMode = origMode
 		buildinfo.UpdateFeedBaseURL = origFeed
 	})
 
@@ -874,6 +876,7 @@ func TestTUIDefaultUpdateCheckerMalformedKeyFailsClosed(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	// Keyless dev build explicitly opts into AllowUnsignedDevCheck.
+	buildinfo.BuildMode = "dev"
 	buildinfo.UpdatePublicKey = ""
 	if opts := defaultUpdateCheckOptions(); !opts.AllowUnsignedDevCheck {
 		t.Fatal("expected AllowUnsignedDevCheck=true for keyless dev build")
@@ -917,6 +920,71 @@ func TestTUIDefaultUpdateCheckerMalformedKeyFailsClosed(t *testing.T) {
 	}
 	if got := requests.Load(); got != 0 {
 		t.Fatalf("manual check with malformed key made %d network requests, want 0", got)
+	}
+}
+
+// Regression test for Astra Round 3 Finding E:
+// Keyless release builds MUST NOT opt into AllowUnsignedDevCheck and must fail closed
+// with updater.ErrUpdateKeyRequired with zero network requests.
+func TestTUIKeylessReleaseBuildFailsClosed(t *testing.T) {
+	origKey := buildinfo.UpdatePublicKey
+	origMode := buildinfo.BuildMode
+	origFeed := buildinfo.UpdateFeedBaseURL
+	origVer := buildinfo.Version
+	t.Cleanup(func() {
+		buildinfo.UpdatePublicKey = origKey
+		buildinfo.BuildMode = origMode
+		buildinfo.UpdateFeedBaseURL = origFeed
+		buildinfo.Version = origVer
+	})
+
+	var requests atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = io.WriteString(w, `{"version":"9.9.9","url":"https://example.invalid/grove.tar.gz","size":123,"changelog":[{"version":"9.9.9","notes":"unsigned"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	buildinfo.Version = "0.7.0"
+	buildinfo.UpdatePublicKey = ""
+	buildinfo.UpdateFeedBaseURL = srv.URL
+
+	for _, mode := range []string{"release", ""} {
+		t.Run("mode_"+mode, func(t *testing.T) {
+			buildinfo.BuildMode = mode
+			opts := defaultUpdateCheckOptions()
+			if opts.AllowUnsignedDevCheck {
+				t.Fatalf("mode %q: expected AllowUnsignedDevCheck=false", mode)
+			}
+
+			checker := defaultUpdateChecker{
+				client: &updater.Client{
+					HTTPClient:    srv.Client(),
+					RetryBackoffs: []time.Duration{},
+				},
+			}
+			up, err := checker.Check(t.Context(), opts)
+			if !errors.Is(err, updater.ErrUpdateKeyRequired) {
+				t.Fatalf("mode %q: Check error = %v, want %v", mode, err, updater.ErrUpdateKeyRequired)
+			}
+			if up != nil {
+				t.Fatalf("mode %q: expected nil update, got %+v", mode, up)
+			}
+
+			_, m := appFixture(t, "")
+			t.Cleanup(func() { m.stopAllRemote() })
+			m.updateChecker = checker
+			drain(t, m, m.checkForUpdatesManual())
+			if m.availableUpdate != nil {
+				t.Fatalf("mode %q: manual check surfaced unsigned update %+v", mode, m.availableUpdate)
+			}
+			if m.lastErr == nil || !strings.Contains(m.lastErr.summary, updater.ErrUpdateKeyRequired.Error()) {
+				t.Fatalf("mode %q: manual check lastErr = %+v, want %q", mode, m.lastErr, updater.ErrUpdateKeyRequired.Error())
+			}
+			if got := requests.Load(); got != 0 {
+				t.Fatalf("mode %q: keyless release check made %d network requests, want 0", mode, got)
+			}
+		})
 	}
 }
 
