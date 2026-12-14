@@ -167,8 +167,8 @@ jobs:
           chmod 600 "${KEYSTORE_PATH}"
           printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '\r\n' | base64 --decode > "${KEYSTORE_PATH}"
           cp cmd/grove-mobile/mygo.json "${MYGO_JSON_BACKUP}"
-          jq --arg ks "${KEYSTORE_PATH}" --arg alias "${ANDROID_KEY_ALIAS}" \
-            '.android.keystore = $ks | .android.keyAlias = $alias' \
+          jq --arg ks "${KEYSTORE_PATH}" --arg alias "${ANDROID_KEY_ALIAS}" --argjson vc "${EXPECTED_VERSION_CODE}" \
+            '.android.keystore = $ks | .android.keyAlias = $alias | .android.versionCode = $vc' \
             "${MYGO_JSON_BACKUP}" > cmd/grove-mobile/mygo.json
 
           echo "Building release-signed Android ARM64 APK (v${VERSION})..."
@@ -251,6 +251,7 @@ jobs:
           fi
 
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "version_code=${EXPECTED_VERSION_CODE}" >> "${GITHUB_OUTPUT}"
           echo "apk_path=${APK_PATH}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload release APK artifact
@@ -267,6 +268,7 @@ jobs:
           GROVE_UPDATE_PUBLIC_KEY: ${{ secrets.GROVE_UPDATE_PUBLIC_KEY }}
           ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
           VERSION: ${{ steps.build.outputs.version }}
+          VERSION_CODE: ${{ steps.build.outputs.version_code }}
           APK_PATH: ${{ steps.build.outputs.apk_path }}
         run: |
           set -euo pipefail
@@ -307,6 +309,7 @@ jobs:
           go run ./cmd/grove-release package \
             --target android-arm64 \
             --version "${VERSION}" \
+            --expected-version-code "${VERSION_CODE}" \
             --input "${APK_PATH}" \
             --out-dir "${OUT_DIR}" \
             --base-url "${BASE_URL}" \

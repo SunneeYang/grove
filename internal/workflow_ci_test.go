@@ -1,6 +1,7 @@
 package internal_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -351,6 +352,202 @@ func TestMobileWorkflowProvenanceGuardExecution(t *testing.T) {
 		t.Fatalf("expected provenance guard to FAIL CLOSED for unmerged side-branch tag, got exit 0\n%s", out)
 	} else if !strings.Contains(out, "not reachable from origin/main") {
 		t.Errorf("expected refusal message mentioning origin/main, got:\n%s", out)
+	}
+}
+
+func TestMobileWorkflowAndroidMetadataVersionCodeAlignment(t *testing.T) {
+	wf := readWorkflowFile(t, "mobile-build.yml")
+	steps := extractSteps(t, extractJobBlock(t, wf, "android-release"))
+
+	var buildStep, signStep *workflowStep
+	for i := range steps {
+		switch steps[i].ID {
+		case "build":
+			buildStep = &steps[i]
+		case "sign":
+			signStep = &steps[i]
+		}
+	}
+	if buildStep == nil || signStep == nil {
+		t.Fatalf("expected both build and sign steps in android-release (build=%v, sign=%v)", buildStep != nil, signStep != nil)
+	}
+
+	vcSetIdx := strings.Index(buildStep.Run, ".android.versionCode = $vc")
+	mygoBuildIdx := strings.Index(buildStep.Run, "./bin/mygo build")
+	if vcSetIdx < 0 || mygoBuildIdx < 0 || vcSetIdx >= mygoBuildIdx {
+		t.Fatalf("build step must set .android.versionCode before invoking ./bin/mygo build")
+	}
+	for _, want := range []string{
+		`--argjson vc "${EXPECTED_VERSION_CODE}"`,
+		`versionCode='${EXPECTED_VERSION_CODE}'`,
+		`echo "version_code=${EXPECTED_VERSION_CODE}" >> "${GITHUB_OUTPUT}"`,
+	} {
+		if !strings.Contains(buildStep.Run, want) {
+			t.Errorf("build step missing %q", want)
+		}
+	}
+	if !strings.Contains(signStep.Raw, "VERSION_CODE: ${{ steps.build.outputs.version_code }}") {
+		t.Error("sign step missing VERSION_CODE env wired from steps.build.outputs.version_code")
+	}
+	if !strings.Contains(signStep.Run, `--expected-version-code "${VERSION_CODE}"`) {
+		t.Error(`sign step missing --expected-version-code "${VERSION_CODE}" in grove-release package invocation`)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatalf("bash required to execute android-release build step: %v", err)
+	}
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Fatalf("jq required to execute android-release build step: %v", err)
+	}
+
+	origMygoJSON, err := os.ReadFile(filepath.Join("..", "cmd", "grove-mobile", "mygo.json"))
+	if err != nil {
+		t.Fatalf("read cmd/grove-mobile/mygo.json: %v", err)
+	}
+
+	root := t.TempDir()
+	workDir := filepath.Join(root, "work")
+	runnerTemp := filepath.Join(root, "runner-temp")
+	stubBin := filepath.Join(root, "stub-bin")
+	emptySDK := filepath.Join(root, "empty-sdk")
+	capturedJSON := filepath.Join(root, "captured-mygo.json")
+	ghOutput := filepath.Join(root, "github-output")
+
+	for _, dir := range []string{
+		filepath.Join(workDir, "cmd", "grove-mobile"),
+		filepath.Join(workDir, "bin"),
+		runnerTemp,
+		stubBin,
+		emptySDK,
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mygoJSONPath := filepath.Join(workDir, "cmd", "grove-mobile", "mygo.json")
+	if err := os.WriteFile(mygoJSONPath, origMygoJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeExec := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Stub ./bin/mygo captures the temporary mygo.json rewritten by the workflow
+	// and emits a dummy APK so apksigner/aapt2 badging checks execute end-to-end.
+	writeExec(filepath.Join(workDir, "bin", "mygo"), `#!/bin/sh
+set -eu
+cp cmd/grove-mobile/mygo.json "$CAPTURED_MYGO_JSON"
+mkdir -p dist/mobile/android
+: > dist/mobile/android/grove-mobile-arm64.apk
+`)
+	certDigest := strings.Repeat("ab", 32)
+	writeExec(filepath.Join(stubBin, "apksigner"), `#!/bin/sh
+printf 'Signer #1 certificate SHA-256 digest: %s\n' "$STUB_CERT_SHA256"
+`)
+	// Stub aapt2 reads .android.versionCode from the rewritten mygo.json and
+	// falls back to 800 (pinned mygo@v1.0.0-beta.12's unstripped +metadata bug).
+	writeExec(filepath.Join(stubBin, "aapt2"), `#!/bin/sh
+set -eu
+vc="${STUB_FORCE_VERSION_CODE:-}"
+if [ -z "$vc" ]; then
+  vc="$(jq -r '.android.versionCode // empty' "$CAPTURED_MYGO_JSON")"
+fi
+if [ -z "$vc" ]; then
+  vc=800
+fi
+printf "package: name='dev.grove.mobile' versionCode='%s' versionName='0.8.1+build.7'\n" "$vc"
+printf "native-code: 'arm64-v8a'\n"
+`)
+
+	runBuild := func(forceVersionCode string) (string, error) {
+		_ = os.Remove(capturedJSON)
+		if err := os.WriteFile(ghOutput, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(bashPath, "-s")
+		cmd.Dir = workDir
+		cmd.Stdin = strings.NewReader(buildStep.Run)
+		cmd.Env = append(os.Environ(),
+			"PATH="+stubBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"RUNNER_TEMP="+runnerTemp,
+			"GITHUB_OUTPUT="+ghOutput,
+			"GITHUB_REF_NAME=v0.8.1+build.7",
+			"ANDROID_KEYSTORE_BASE64=ZHVtbXk=",
+			"MYGO_ANDROID_KEYSTORE_PASSWORD=storepass",
+			"MYGO_ANDROID_KEY_PASSWORD=keypass",
+			"ANDROID_KEY_ALIAS=grove",
+			"ANDROID_CERT_SHA256="+certDigest,
+			"GROVE_UPDATE_PUBLIC_KEY=test-pub-key",
+			"ANDROID_SDK_ROOT="+emptySDK,
+			"ANDROID_HOME="+emptySDK,
+			"CAPTURED_MYGO_JSON="+capturedJSON,
+			"STUB_CERT_SHA256="+certDigest,
+			"STUB_FORCE_VERSION_CODE="+forceVersionCode,
+		)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	if out, err := runBuild(""); err != nil {
+		t.Fatalf("android-release build step failed for v0.8.1+build.7: %v\n%s", err, out)
+	}
+
+	rawCaptured, err := os.ReadFile(capturedJSON)
+	if err != nil {
+		t.Fatalf("read captured mygo.json: %v", err)
+	}
+	var cfg struct {
+		Android struct {
+			VersionCode *int   `json:"versionCode"`
+			Keystore    string `json:"keystore"`
+			KeyAlias    string `json:"keyAlias"`
+		} `json:"android"`
+	}
+	if err := json.Unmarshal(rawCaptured, &cfg); err != nil {
+		t.Fatalf("captured mygo.json invalid JSON (or non-integer android.versionCode): %v\n%s", err, string(rawCaptured))
+	}
+	if cfg.Android.VersionCode == nil || *cfg.Android.VersionCode != 801 {
+		t.Fatalf("temporary mygo.json android.versionCode = %v, want 801", cfg.Android.VersionCode)
+	}
+	if cfg.Android.Keystore == "" || cfg.Android.KeyAlias != "grove" {
+		t.Errorf("temporary mygo.json signing fields = (%q, %q), want non-empty keystore and alias %q", cfg.Android.Keystore, cfg.Android.KeyAlias, "grove")
+	}
+
+	restoredJSON, err := os.ReadFile(mygoJSONPath)
+	if err != nil {
+		t.Fatalf("read restored mygo.json: %v", err)
+	}
+	if string(restoredJSON) != string(origMygoJSON) {
+		t.Errorf("build step EXIT trap did not restore original cmd/grove-mobile/mygo.json")
+	}
+
+	outBytes, err := os.ReadFile(ghOutput)
+	if err != nil {
+		t.Fatalf("read GITHUB_OUTPUT: %v", err)
+	}
+	ghOut := string(outBytes)
+	for _, line := range []string{
+		"version=0.8.1+build.7\n",
+		"version_code=801\n",
+		"apk_path=dist/mobile/android/grove-mobile-arm64.apk\n",
+	} {
+		if !strings.Contains(ghOut, line) {
+			t.Errorf("GITHUB_OUTPUT missing %q:\n%s", strings.TrimSpace(line), ghOut)
+		}
+	}
+
+	if out, err := runBuild("800"); err == nil {
+		t.Fatalf("expected badging check to reject versionCode='800' for v0.8.1+build.7, got exit 0\n%s", out)
+	} else if !strings.Contains(out, "expected versionCode='801' in APK badging") {
+		t.Errorf("expected badging error naming versionCode='801', got:\n%s", out)
 	}
 }
 
