@@ -336,5 +336,5 @@ cat "${OUT_DIR}/SHA256SUMS.txt"
 
 if [ -n "$UPDATE_PUBLIC_KEY" ]; then
     echo "==> Build complete. PROVENANCE_SHA256=${PROVENANCE_SHA256}"
-    echo "==> Next (from a separate trusted host/location, never from the build checkout): run /path/to/trusted/grove-release sign-release --out-dir ${OUT_DIR} --provenance ${PROVENANCE_OUT:-${OUT_DIR}/BUILD_PROVENANCE.json} --provenance-sha256 ${PROVENANCE_SHA256} --private-key-file /path/to/update.key"
+    echo "==> Next (from a separate trusted host/location, never from the build checkout): run /path/to/trusted/grove-release sign-release --out-dir ${OUT_DIR} --provenance ${PROVENANCE_OUT:-${OUT_DIR}/BUILD_PROVENANCE.json} --provenance-sha256 ${PROVENANCE_SHA256} --changelog /path/to/trusted/CHANGELOG.md --prev-manifest-base ${UPDATE_FEED_BASE_URL} --private-key-file /path/to/update.key"
 fi

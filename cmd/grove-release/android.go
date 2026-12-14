@@ -258,11 +258,11 @@ func normalizeSHA256Hex(raw string) (string, error) {
 
 func verifyAPKBadging(output, expectedAppID, expectedVersion string, expectedVersionCode int, expectedABI string) error {
 	var (
-		gotPkg          string
-		gotVersion      string
-		gotVersionCode  string
-		hasVersionCode  bool
-		gotABIs         []string
+		gotPkg         string
+		gotVersion     string
+		gotVersionCode string
+		hasVersionCode bool
+		gotABIs        []string
 	)
 	for line := range strings.SplitSeq(output, "\n") {
 		trimmed := strings.TrimSpace(line)

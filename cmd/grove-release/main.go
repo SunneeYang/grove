@@ -1256,8 +1256,13 @@ func writeStagedBytes(outDir string, data []byte) (string, error) {
 	return tmpPath, nil
 }
 
-// renameFile is injectable in unit tests to simulate late publication failures.
-var renameFile = os.Rename
+// renameFile, linkFile, and chmodFile are injectable in unit tests to simulate
+// publication and backup preparation failures.
+var (
+	renameFile = os.Rename
+	linkFile   = os.Link
+	chmodFile  = os.Chmod
+)
 
 type stagedPublish struct {
 	tmpPath string
@@ -1283,7 +1288,6 @@ func publishStagedFiles(outDir string, pairs []stagedPublish) error {
 
 	seenDst := make(map[string]struct{}, len(pairs))
 	existing := make([]bool, len(pairs))
-	origModes := make([]os.FileMode, len(pairs))
 	for i, p := range pairs {
 		cleanDst := filepath.Clean(p.dstPath)
 		if _, dup := seenDst[cleanDst]; dup {
@@ -1297,7 +1301,6 @@ func publishStagedFiles(outDir string, pairs []stagedPublish) error {
 				return fmt.Errorf("refusing to publish %q: destination exists and is not a regular file", p.dstPath)
 			}
 			existing[i] = true
-			origModes[i] = info.Mode().Perm()
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("preflight %q: %w", p.dstPath, err)
 		}
@@ -1306,31 +1309,27 @@ func publishStagedFiles(outDir string, pairs []stagedPublish) error {
 		}
 	}
 
-	type backupEntry struct {
-		path   string
-		copied bool
-	}
-	backups := make([]backupEntry, len(pairs))
+	backups := make([]string, len(pairs))
 	cleanupAllBackups := func() {
 		for _, b := range backups {
-			if b.path != "" {
-				_ = os.Remove(b.path)
+			if b != "" {
+				_ = os.Remove(b)
 			}
 		}
 	}
 
 	// Keep every existing regular destination in place until its own replacement
-	// succeeds by creating same-directory backups via hard link (or 0600 copy).
+	// succeeds by creating same-directory backups via hard link (or mode-preserving copy).
 	for i, p := range pairs {
 		if !existing[i] {
 			continue
 		}
-		bakPath, copied, err := backupRegularFile(outDir, i, p.dstPath)
+		bakPath, err := backupRegularFile(outDir, i, p.dstPath)
 		if err != nil {
 			cleanupAllBackups()
 			return fmt.Errorf("backup %q: %w", p.dstPath, err)
 		}
-		backups[i] = backupEntry{path: bakPath, copied: copied}
+		backups[i] = bakPath
 	}
 
 	for i, p := range pairs {
@@ -1343,14 +1342,11 @@ func publishStagedFiles(outDir string, pairs []stagedPublish) error {
 			// Roll back only previously replaced items (0..i-1).
 			for j := i - 1; j >= 0; j-- {
 				dst := pairs[j].dstPath
-				bak := backups[j]
-				if bak.path != "" {
-					if bak.copied {
-						_ = os.Chmod(bak.path, origModes[j])
-					}
-					if rerr := renameFile(bak.path, dst); rerr != nil {
+				bakPath := backups[j]
+				if bakPath != "" {
+					if rerr := renameFile(bakPath, dst); rerr != nil {
 						retained[j] = true
-						restoreErrs = append(restoreErrs, fmt.Errorf("restore %s from backup %s: %w", dst, bak.path, rerr))
+						restoreErrs = append(restoreErrs, fmt.Errorf("restore %s from backup %s: %w", dst, bakPath, rerr))
 					}
 				} else {
 					if rerr := os.Remove(dst); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
@@ -1363,8 +1359,8 @@ func publishStagedFiles(outDir string, pairs []stagedPublish) error {
 				_ = os.Remove(pairs[k].tmpPath)
 			}
 			for k, b := range backups {
-				if b.path != "" && !retained[k] {
-					_ = os.Remove(b.path)
+				if b != "" && !retained[k] {
+					_ = os.Remove(b)
 				}
 			}
 			if len(restoreErrs) > 0 {
@@ -1378,50 +1374,55 @@ func publishStagedFiles(outDir string, pairs []stagedPublish) error {
 	return nil
 }
 
-func backupRegularFile(outDir string, idx int, dstPath string) (string, bool, error) {
+func backupRegularFile(outDir string, idx int, dstPath string) (string, error) {
 	pattern := fmt.Sprintf(".grove-bak-%d-*", idx)
 	tmp, err := os.CreateTemp(outDir, pattern)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	bakPath := tmp.Name()
 	_ = tmp.Close()
 	if err := os.Remove(bakPath); err != nil {
-		return "", false, err
+		return "", err
 	}
-	if err := os.Link(dstPath, bakPath); err == nil {
-		return bakPath, false, nil
+	if err := linkFile(dstPath, bakPath); err == nil {
+		return bakPath, nil
 	}
 
-	// Hard-link unavailable: fall back to streaming copy into a 0600 temp file.
+	// Hard-link unavailable: fall back to streaming copy and apply original
+	// permissions before any destination is touched so rollback stays atomic.
 	src, err := os.Open(dstPath)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	defer src.Close()
 	info, err := src.Stat()
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	if !info.Mode().IsRegular() {
-		return "", false, fmt.Errorf("destination %q is no longer a regular file", dstPath)
+		return "", fmt.Errorf("destination %q is no longer a regular file", dstPath)
 	}
 	bakFile, err := os.CreateTemp(outDir, pattern)
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	bakPath = bakFile.Name()
 	_, copyErr := io.Copy(bakFile, src)
 	closeErr := bakFile.Close()
 	if copyErr != nil {
 		_ = os.Remove(bakPath)
-		return "", false, copyErr
+		return "", copyErr
 	}
 	if closeErr != nil {
 		_ = os.Remove(bakPath)
-		return "", false, closeErr
+		return "", closeErr
 	}
-	return bakPath, true, nil
+	if err := chmodFile(bakPath, info.Mode().Perm()); err != nil {
+		_ = os.Remove(bakPath)
+		return "", fmt.Errorf("chmod backup %q: %w", bakPath, err)
+	}
+	return bakPath, nil
 }
 
 func verifyStagedFileDigest(path string, wantSize int64, wantDigest []byte) error {

@@ -5,7 +5,9 @@ set -eu
 # Run ONLY from a separate trusted host/checkout — NEVER from the build
 # checkout. Prefer invoking the external prebuilt binary directly:
 #   /trusted/grove-release sign-release --out-dir <dir> --provenance <path> \
-#       --provenance-sha256 <64-hex> --private-key-file <key>
+#       --provenance-sha256 <64-hex> --changelog /path/to/trusted/CHANGELOG.md \
+#       --prev-manifest-base https://github.com/SunneeYang/grove/releases/latest/download \
+#       --private-key-file <key>
 
 # Capture and immediately clear ambient key/Make environment variables so no
 # child process (git, go build, shasum, grove-release) ever inherits them.
@@ -168,6 +170,14 @@ while [ "$#" -gt 0 ]; do
             CHANGELOG_PATH="$2"
             shift 2
             ;;
+        --prev-manifest-base)
+            if [ "$#" -lt 2 ]; then
+                echo "error: --prev-manifest-base requires a URL" >&2
+                exit 1
+            fi
+            UPDATE_PREV_FEED_BASE_URL="$2"
+            shift 2
+            ;;
         --android-apk)
             if [ "$#" -lt 2 ]; then
                 echo "error: --android-apk requires a path" >&2
@@ -194,7 +204,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         *)
             echo "error: unknown argument: $1" >&2
-            echo "usage: scripts/sign-release.sh (--signer-bin <path> | --trusted-source <dir> --trusted-rev <40-hex>) --out-dir <external-dir> --provenance-sha256 <64-hex> [--provenance <path>] [--private-key-file <path>] [--version <ver>] [--changelog <path>] [--android-apk <apk> --expected-cert-sha256 <hex>]" >&2
+            echo "usage: scripts/sign-release.sh (--signer-bin <path> | --trusted-source <dir> --trusted-rev <40-hex>) --out-dir <external-dir> --provenance-sha256 <64-hex> [--provenance <path>] [--private-key-file <path>] [--version <ver>] [--changelog /path/to/trusted/CHANGELOG.md] [--prev-manifest-base <url>] [--android-apk <apk> --expected-cert-sha256 <hex>]" >&2
             exit 1
             ;;
     esac

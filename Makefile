@@ -94,7 +94,9 @@ release:
 # Run from a separate clean trusted checkout (never from the build checkout).
 # After building, run the external signer directly outside the build checkout:
 #   /trusted/grove-release sign-release --out-dir <dir> --provenance <path> \
-#       --provenance-sha256 <64-hex> --private-key-file <key>
+#       --provenance-sha256 <64-hex> --changelog /path/to/trusted/CHANGELOG.md \
+#       --prev-manifest-base https://github.com/SunneeYang/grove/releases/latest/download \
+#       --private-key-file <key>
 build-signer:
 	@if [ -z "$(strip $(SIGNER_OUT))" ]; then echo "error: SIGNER_OUT is required (run from a clean trusted checkout; must point outside the build checkout)" >&2; exit 1; fi
 	mkdir -p "$$(dirname "$(SIGNER_OUT)")"

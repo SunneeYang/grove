@@ -319,12 +319,14 @@ func validateELFExecutable(r io.ReaderAt, size int64, want execExpectation, targ
 		return nil
 	}
 
-	// For ET_DYN, require affirmative PIE evidence (DF_1_PIE or valid PT_INTERP)
-	// and explicitly reject DT_SONAME or malformed dynamic/interpreter metadata.
+	// For ET_DYN, require affirmative PIE evidence (PT_DYNAMIC DF_1_PIE or valid
+	// PT_INTERP) and explicitly reject DT_SONAME or contradictory/malformed
+	// dynamic/interpreter metadata.
 	const maxDynamicBytes = 16 << 20
 	hasValidInterp := false
-	hasSONAME := false
-	hasDF1PIE := false
+	hasPTDynamic := false
+	ptHasSONAME := false
+	ptHasDF1PIE := false
 
 	for _, p := range ef.Progs {
 		switch p.Type {
@@ -352,34 +354,45 @@ func validateELFExecutable(r io.ReaderAt, size int64, want execExpectation, targ
 			if err != nil {
 				return fmt.Errorf("%s has malformed ELF PT_DYNAMIC segment for %s: %w", want.entryPath, target, err)
 			}
-			hasSONAME = hasSONAME || soname
-			hasDF1PIE = hasDF1PIE || pie
+			hasPTDynamic = true
+			ptHasSONAME = ptHasSONAME || soname
+			ptHasDF1PIE = ptHasDF1PIE || pie
 		}
 	}
 
-	if ds := ef.SectionByType(elf.SHT_DYNAMIC); ds != nil {
-		if ds.Size == 0 || ds.Size%16 != 0 || ds.Size > maxDynamicBytes {
+	// PT_DYNAMIC is the sole authority for DF_1_PIE; cross-check every
+	// SHT_DYNAMIC section and reject malformed or contradictory metadata.
+	for _, ds := range ef.Sections {
+		if ds.Type != elf.SHT_DYNAMIC {
+			continue
+		}
+		if ds.Size == 0 || ds.Size%16 != 0 || ds.Size > maxDynamicBytes || ds.Offset > uint64(size) || ds.Size > uint64(size)-ds.Offset {
 			return fmt.Errorf("%s has malformed ELF SHT_DYNAMIC section for %s", want.entryPath, target)
 		}
 		dynBuf, err := ds.Data()
 		if err != nil {
 			return fmt.Errorf("%s has unreadable ELF SHT_DYNAMIC section for %s: %w", want.entryPath, target, err)
 		}
-		soname, pie, err := parseELF64Dynamic(dynBuf, ef.ByteOrder)
+		shtHasSONAME, shtHasDF1PIE, err := parseELF64Dynamic(dynBuf, ef.ByteOrder)
 		if err != nil {
 			return fmt.Errorf("%s has malformed ELF SHT_DYNAMIC section for %s: %w", want.entryPath, target, err)
 		}
-		hasSONAME = hasSONAME || soname
-		hasDF1PIE = hasDF1PIE || pie
+		if hasPTDynamic {
+			if shtHasDF1PIE != ptHasDF1PIE || shtHasSONAME != ptHasSONAME {
+				return fmt.Errorf("%s has contradictory ELF PT_DYNAMIC and SHT_DYNAMIC metadata for %s", want.entryPath, target)
+			}
+		} else if shtHasDF1PIE || shtHasSONAME {
+			return fmt.Errorf("%s has contradictory ELF SHT_DYNAMIC metadata without PT_DYNAMIC for %s", want.entryPath, target)
+		}
 	}
 
-	if hasSONAME {
+	if ptHasSONAME {
 		if sonames, err := ef.DynString(elf.DT_SONAME); err == nil && len(sonames) > 0 {
 			return fmt.Errorf("%s is an ELF shared library (DT_SONAME %q), not an executable for %s", want.entryPath, sonames[0], target)
 		}
 		return fmt.Errorf("%s is an ELF shared library (DT_SONAME present), not an executable for %s", want.entryPath, target)
 	}
-	if !hasDF1PIE && !hasValidInterp {
+	if !ptHasDF1PIE && !hasValidInterp {
 		return fmt.Errorf("%s ELF ET_DYN binary lacks affirmative PIE evidence (missing DF_1_PIE and PT_INTERP) for %s", want.entryPath, target)
 	}
 	return nil
