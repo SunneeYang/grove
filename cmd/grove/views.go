@@ -792,6 +792,9 @@ func (m *app) topBar() string {
 		left += "  " + s.FilterBadge.Render("["+terminalText(m.group)+"]")
 	}
 	right := m.statusSlot() + " "
+	if updateBadge := m.topBarUpdateBadge(); updateBadge != "" {
+		right = updateBadge + "  " + right
+	}
 	if remoteBadge := m.topBarRemoteBadge(); remoteBadge != "" {
 		right = remoteBadge + "  " + right
 	}
