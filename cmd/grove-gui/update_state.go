@@ -25,7 +25,16 @@ import (
 	"grove/internal/updater"
 )
 
-const readOnlyInstallPermissionReason = "Grove cannot write to its install folder. Download the update manually from GitHub Releases."
+const (
+	readOnlyInstallPermissionReason = "Grove cannot write to its install folder. Download the update manually from GitHub Releases."
+	invalidUpdateKeyReason          = "In-app updates are disabled due to an invalid update key configuration."
+	invalidUpdateFeedReason         = "In-app updates are disabled due to an invalid update feed configuration."
+	unsupportedSelfUpdateOSReason   = "In-app updates are only supported on macOS and Windows."
+)
+
+func isDesktopSelfUpdateOS(goos string) bool {
+	return goos == "darwin" || goos == "windows"
+}
 
 type updateInstallHandle interface {
 	Install(ctx context.Context, progress func(downloaded, total int64)) error
@@ -46,6 +55,27 @@ type updateBackend interface {
 	OpenURL(rawURL string) error
 }
 
+// failClosedMyGoUpdateSource prevents mygo.Updater from ever falling back to
+// its default unverified or loopback-allowing feed when update configuration
+// is missing, malformed, or unsupported on the current OS.
+type failClosedMyGoUpdateSource struct {
+	err error
+}
+
+func (s *failClosedMyGoUpdateSource) Manifest(context.Context, bool) (io.ReadCloser, error) {
+	if s == nil || s.err == nil {
+		return nil, errors.New("updater: in-app updates are disabled")
+	}
+	return nil, s.err
+}
+
+func (s *failClosedMyGoUpdateSource) Open(context.Context, string) (io.ReadCloser, error) {
+	if s == nil || s.err == nil {
+		return nil, errors.New("updater: in-app updates are disabled")
+	}
+	return nil, s.err
+}
+
 // verifiedMyGoUpdateSource enforces detached Ed25519 manifest verification and
 // strict HTTPS (no production loopback HTTP) before handing bytes to mygo.Updater.
 type verifiedMyGoUpdateSource struct {
@@ -61,7 +91,10 @@ func (s *verifiedMyGoUpdateSource) Manifest(ctx context.Context, _ bool) (io.Rea
 		return nil, errors.New("updater: update source is not configured")
 	}
 	if strings.TrimSpace(s.publicKey) == "" {
-		return nil, errors.New("updater: update public key is required")
+		return nil, updater.ErrUpdateKeyRequired
+	}
+	if _, err := updater.ParsePublicKey(s.publicKey); err != nil {
+		return nil, err
 	}
 	raw, err := s.client.FetchVerifiedManifestBytes(ctx, s.manifestURL, s.appID, s.target, s.publicKey)
 	if err != nil {
@@ -74,28 +107,96 @@ func (s *verifiedMyGoUpdateSource) Open(ctx context.Context, rawURL string) (io.
 	if s == nil || s.client == nil {
 		return nil, errors.New("updater: update source is not configured")
 	}
+	if strings.TrimSpace(s.publicKey) == "" {
+		return nil, updater.ErrUpdateKeyRequired
+	}
+	if _, err := updater.ParsePublicKey(s.publicKey); err != nil {
+		return nil, err
+	}
 	return s.client.Open(ctx, rawURL)
 }
 
+func validateHTTPSManifestURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return errors.New("updater: manifest URL is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil {
+		return fmt.Errorf("updater: manifest URL must use HTTPS: %q", raw)
+	}
+	return nil
+}
+
+func buildMyGoUpdateSource(client *updater.Client, goos, goarch string) (mygo.UpdateSource, error) {
+	if err := buildinfo.ValidateUpdateKey(); err != nil {
+		return &failClosedMyGoUpdateSource{err: err}, err
+	}
+	if !isDesktopSelfUpdateOS(goos) {
+		err := errors.New("updater: in-app self-update is only supported on macOS and Windows")
+		return &failClosedMyGoUpdateSource{err: err}, err
+	}
+	if !buildinfo.HasConfiguredUpdateKey() {
+		return &failClosedMyGoUpdateSource{err: updater.ErrUpdateKeyRequired}, updater.ErrUpdateKeyRequired
+	}
+	target := goos + "-" + goarch
+	manifestURL := buildinfo.ManifestURL(target)
+	if err := validateHTTPSManifestURL(manifestURL); err != nil {
+		return &failClosedMyGoUpdateSource{err: err}, err
+	}
+	return &verifiedMyGoUpdateSource{
+		client:      client,
+		manifestURL: manifestURL,
+		appID:       buildinfo.AppIdentifier,
+		target:      target,
+		publicKey:   buildinfo.UpdatePublicKey,
+	}, nil
+}
+
 type mygoUpdateBackend struct {
-	client *updater.Client
+	client      *updater.Client
+	goos        string
+	goarch      string
+	source      mygo.UpdateSource
+	sourceErr   error
+	mygoEnabled func() bool
 }
 
 func newMygoUpdateBackend() *mygoUpdateBackend {
-	client := updater.NewClient()
-	if buildinfo.HasUpdateKey() {
-		target := runtime.GOOS + "-" + runtime.GOARCH
-		if manifestURL := buildinfo.ManifestURL(target); manifestURL != "" {
-			mygo.Updater.SetSource(&verifiedMyGoUpdateSource{
-				client:      client,
-				manifestURL: manifestURL,
-				appID:       buildinfo.AppIdentifier,
-				target:      target,
-				publicKey:   buildinfo.UpdatePublicKey,
-			})
-		}
+	return newMygoUpdateBackendForPlatform(updater.NewClient(), runtime.GOOS, runtime.GOARCH, mygo.Updater.SetSource)
+}
+
+func newMygoUpdateBackendForPlatform(client *updater.Client, goos, goarch string, setSource func(mygo.UpdateSource)) *mygoUpdateBackend {
+	if client == nil {
+		client = updater.NewClient()
 	}
-	return &mygoUpdateBackend{client: client}
+	src, srcErr := buildMyGoUpdateSource(client, goos, goarch)
+	if setSource != nil {
+		setSource(src)
+	}
+	return &mygoUpdateBackend{
+		client:      client,
+		goos:        goos,
+		goarch:      goarch,
+		source:      src,
+		sourceErr:   srcErr,
+		mygoEnabled: mygo.Updater.Enabled,
+	}
+}
+
+func (b *mygoUpdateBackend) targetOS() string {
+	return cmp.Or(b.goos, runtime.GOOS)
+}
+
+func (b *mygoUpdateBackend) targetArch() string {
+	return cmp.Or(b.goarch, runtime.GOARCH)
+}
+
+func (b *mygoUpdateBackend) updaterEnabled() bool {
+	if b.mygoEnabled != nil {
+		return b.mygoEnabled()
+	}
+	return mygo.Updater.Enabled()
 }
 
 func isDirWritable(dir string) bool {
@@ -126,6 +227,9 @@ func isInstallPermissionError(err error) bool {
 }
 
 func readOnlyUpdateReason(goos, exePath string, hasKey bool) string {
+	if !isDesktopSelfUpdateOS(goos) {
+		return unsupportedSelfUpdateOSReason
+	}
 	if goos == "darwin" && strings.HasPrefix(exePath, "/Volumes/") {
 		return "Move Grove.app to /Applications to enable in-app updates."
 	}
@@ -136,24 +240,40 @@ func readOnlyUpdateReason(goos, exePath string, hasKey bool) string {
 }
 
 func (b *mygoUpdateBackend) CanSelfUpdate() (bool, string) {
+	if buildinfo.ValidateUpdateKey() != nil {
+		return false, invalidUpdateKeyReason
+	}
+	goos := b.targetOS()
+	if !isDesktopSelfUpdateOS(goos) {
+		return false, unsupportedSelfUpdateOSReason
+	}
 	exePath, exeErr := os.Executable()
 	if exeErr == nil {
 		if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
 			exePath = resolved
 		}
 	}
-	if mygo.Updater.Enabled() {
+	if !buildinfo.HasConfiguredUpdateKey() {
+		return false, readOnlyUpdateReason(goos, exePath, false)
+	}
+	if b.sourceErr != nil {
+		return false, invalidUpdateFeedReason
+	}
+	if b.updaterEnabled() {
 		// On Windows mygo.Updater.Enabled probes the parent directory, while
 		// swapFiles writes directly inside the executable directory.
-		if runtime.GOOS == "windows" && (exeErr != nil || !isDirWritable(filepath.Dir(exePath))) {
-			return false, readOnlyUpdateReason(runtime.GOOS, exePath, buildinfo.HasUpdateKey())
+		if goos == "windows" && (exeErr != nil || !isDirWritable(filepath.Dir(exePath))) {
+			return false, readOnlyUpdateReason(goos, exePath, true)
 		}
 		return true, ""
 	}
-	return false, readOnlyUpdateReason(runtime.GOOS, exePath, buildinfo.HasUpdateKey())
+	return false, readOnlyUpdateReason(goos, exePath, true)
 }
 
 func (b *mygoUpdateBackend) Check(ctx context.Context) (*updater.AvailableUpdate, updateInstallHandle, error) {
+	if err := buildinfo.ValidateUpdateKey(); err != nil {
+		return nil, nil, err
+	}
 	if canSelf, _ := b.CanSelfUpdate(); canSelf {
 		up, err := mygo.Updater.Check(ctx)
 		if err != nil || up == nil {
@@ -163,22 +283,20 @@ func (b *mygoUpdateBackend) Check(ctx context.Context) (*updater.AvailableUpdate
 			Version:        strings.TrimPrefix(strings.TrimSpace(up.Version), "v"),
 			Notes:          up.Notes,
 			Date:           up.Date,
-			ReleasePageURL: buildinfo.ReleasePageURL,
+			ReleasePageURL: buildinfo.EffectiveReleasePageURL(),
 		}, up, nil
 	}
 
-	target := runtime.GOOS + "-" + runtime.GOARCH
+	target := b.targetOS() + "-" + b.targetArch()
 	feedURL := buildinfo.ManifestURL(target)
-	if feedURL == "" {
-		return nil, nil, nil
-	}
 	avail, err := b.client.Check(ctx, updater.CheckOptions{
-		FeedURL:        feedURL,
-		Target:         target,
-		CurrentVersion: buildinfo.NormalizedVersion(),
-		PublicKey:      buildinfo.UpdatePublicKey,
-		AppID:          buildinfo.AppIdentifier,
-		ReleasePageURL: buildinfo.ReleasePageURL,
+		FeedURL:               feedURL,
+		Target:                target,
+		CurrentVersion:        buildinfo.NormalizedVersion(),
+		PublicKey:             buildinfo.UpdatePublicKey,
+		AllowUnsignedDevCheck: !buildinfo.HasConfiguredUpdateKey(),
+		AppID:                 buildinfo.AppIdentifier,
+		ReleasePageURL:        buildinfo.EffectiveReleasePageURL(),
 	})
 	return avail, nil, err
 }
@@ -264,7 +382,33 @@ func (c *Controller) CheckForUpdates() {
 	c.checkUpdates(c.ctx, true)
 }
 
+func (c *Controller) SeedUpdateNetworkStatus(_ bool, metered bool) {
+	c.mu.Lock()
+	if !c.updateNetKnown {
+		c.updateNetKnown = true
+		c.updateNetMetered = metered
+	}
+	c.mu.Unlock()
+}
+
+func (c *Controller) resolveUpdateMeteredLocked(wasKnown bool, seqBefore uint64, sampled bool) bool {
+	if c.updateNetKnown || wasKnown || c.updateNetSeq != seqBefore {
+		return c.updateNetMetered
+	}
+	c.updateNetKnown = true
+	c.updateNetMetered = sampled
+	return sampled
+}
+
+func (c *Controller) bumpUpdateOfferGenLocked() {
+	c.updateOfferGen++
+	c.vm.Update.OfferGen = c.updateOfferGen
+}
+
 func (c *Controller) clearUpdateOfferLocked() {
+	if c.vm.Update.Snapshot.Available != nil || c.updateInstallHandle != nil {
+		c.bumpUpdateOfferGenLocked()
+	}
 	c.vm.Update.Snapshot.Available = nil
 	c.updateInstallHandle = nil
 	c.vm.Update.Snapshot.DownloadedBytes = 0
@@ -298,8 +442,8 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 			}
 			return false
 		}
-		// Never let a background timer supersede an in-flight manual or background check.
-		if !manual && c.updateCheckReq.cancel != nil {
+		// Never let a background timer supersede an in-flight check or replace an offer under an open modal.
+		if !manual && (c.updateCheckReq.cancel != nil || c.vm.Update.ModalOpen) {
 			return false
 		}
 		c.updateCheckReq.stop()
@@ -333,11 +477,19 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 		defer cancel()
 		avail, handle, err := backend.Check(reqCtx)
 		canSelf, roReason := false, ""
-		metered := false
+		netKnown := false
+		netSeqBefore := uint64(0)
+		sampledMetered := false
 		if err == nil && avail != nil {
 			canSelf, roReason = backend.CanSelfUpdate()
 			if canSelf {
-				metered = backend.IsMetered()
+				c.mu.Lock()
+				netKnown = c.updateNetKnown
+				netSeqBefore = c.updateNetSeq
+				c.mu.Unlock()
+				if !netKnown {
+					sampledMetered = backend.IsMetered()
+				}
 			}
 		}
 		checkedAt := time.Now()
@@ -352,6 +504,15 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 			if c.installInFlight ||
 				c.vm.Update.Snapshot.Status == updater.StatusDownloading ||
 				c.vm.Update.Snapshot.Status == updater.StatusReadyToRestart {
+				return false
+			}
+			// Defer background offer replacements while the update modal is open,
+			// even for checks that were already in flight when the modal opened.
+			if !manual && c.vm.Update.ModalOpen {
+				if c.vm.Update.Snapshot.Status == updater.StatusChecking && c.vm.Update.Snapshot.Available == nil {
+					c.vm.Update.Snapshot.Status = updater.StatusIdle
+					return true
+				}
 				return false
 			}
 			if reqCtx.Err() != nil {
@@ -409,7 +570,7 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 
 			availCopy := avail.Clone()
 			if availCopy.ReleasePageURL == "" {
-				availCopy.ReleasePageURL = buildinfo.ReleasePageURL
+				availCopy.ReleasePageURL = buildinfo.EffectiveReleasePageURL()
 			}
 			c.vm.Update.Snapshot.Available = availCopy
 			if canSelf {
@@ -417,6 +578,7 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 			} else {
 				c.updateInstallHandle = nil
 			}
+			c.bumpUpdateOfferGenLocked()
 			c.vm.Update.Snapshot.DownloadedBytes = 0
 			c.vm.Update.Snapshot.TotalBytes = availCopy.Size
 			c.vm.Update.Snapshot.MeteredPaused = false
@@ -440,6 +602,7 @@ func (c *Controller) checkUpdates(parentCtx context.Context, manual bool) {
 				return true
 			}
 			c.vm.Update.Snapshot.ReadOnlyReason = ""
+			metered := c.resolveUpdateMeteredLocked(netKnown, netSeqBefore, sampledMetered)
 
 			if manual {
 				c.vm.Update.Snapshot.Status = updater.StatusAvailable
@@ -494,19 +657,29 @@ func (c *Controller) CloseUpdateModal() {
 }
 
 func (c *Controller) StartUpdateDownload(allowMetered bool) {
+	c.StartUpdateDownloadForOffer(0, allowMetered)
+}
+
+func (c *Controller) StartUpdateDownloadForOffer(offerGen uint64, allowMetered bool) {
 	c.mu.Lock()
 	backend := c.updateBackend
+	staleOffer := offerGen != 0 && offerGen != c.updateOfferGen
+	netKnown := c.updateNetKnown
+	netSeqBefore := c.updateNetSeq
 	c.mu.Unlock()
-	if backend == nil {
+	if backend == nil || staleOffer {
 		return
 	}
 	canSelf, roReason := backend.CanSelfUpdate()
-	metered := false
-	if canSelf && !allowMetered {
-		metered = backend.IsMetered()
+	sampledMetered := false
+	if canSelf && !allowMetered && !netKnown {
+		sampledMetered = backend.IsMetered()
 	}
 	c.update(func() bool {
 		if c.updateBackend != backend || c.installInFlight || c.vm.Update.Snapshot.Available == nil {
+			return false
+		}
+		if offerGen != 0 && offerGen != c.updateOfferGen {
 			return false
 		}
 		switch c.vm.Update.Snapshot.Status {
@@ -516,10 +689,13 @@ func (c *Controller) StartUpdateDownload(allowMetered bool) {
 		if c.updateInstallReadOnly || !canSelf || c.updateInstallHandle == nil {
 			c.vm.Update.Snapshot.ReadOnlyReason = cmp.Or(roReason, c.vm.Update.Snapshot.ReadOnlyReason, readOnlyInstallPermissionReason)
 			c.vm.Update.Snapshot.Status = updater.StatusReadOnly
-			c.updateInstallHandle = nil
+			if c.updateInstallHandle != nil {
+				c.updateInstallHandle = nil
+				c.bumpUpdateOfferGenLocked()
+			}
 			return true
 		}
-		if !allowMetered && metered {
+		if !allowMetered && c.resolveUpdateMeteredLocked(netKnown, netSeqBefore, sampledMetered) {
 			c.vm.Update.Snapshot.MeteredPaused = true
 			c.vm.Update.Snapshot.Status = updater.StatusAvailable
 			return true
@@ -624,22 +800,25 @@ func (c *Controller) startUpdateDownloadLocked(handle updateInstallHandle, auto 
 				return true
 			}
 
-			if errors.Is(err, context.Canceled) || cancelRequested || pausedMetered || dlCtx.Err() != nil {
-				c.vm.Update.Snapshot.Status = updater.StatusAvailable
-				c.vm.Update.Snapshot.DownloadedBytes = 0
-				c.vm.Update.Snapshot.LastError = ""
-				c.vm.Update.Snapshot.MeteredPaused = pausedMetered && !cancelRequested
-				return true
-			}
-
 			if isInstallPermissionError(err) {
 				c.updateInstallReadOnly = true
 				c.updateInstallHandle = nil
+				c.bumpUpdateOfferGenLocked()
 				c.vm.Update.Snapshot.Status = updater.StatusReadOnly
 				c.vm.Update.Snapshot.DownloadedBytes = 0
 				c.vm.Update.Snapshot.MeteredPaused = false
 				c.vm.Update.Snapshot.LastError = ""
 				c.vm.Update.Snapshot.ReadOnlyReason = readOnlyInstallPermissionReason
+				return true
+			}
+
+			isCancelErr := errors.Is(err, context.Canceled) ||
+				((cancelRequested || pausedMetered) && errors.Is(err, context.DeadlineExceeded))
+			if isCancelErr {
+				c.vm.Update.Snapshot.Status = updater.StatusAvailable
+				c.vm.Update.Snapshot.DownloadedBytes = 0
+				c.vm.Update.Snapshot.LastError = ""
+				c.vm.Update.Snapshot.MeteredPaused = pausedMetered && !cancelRequested
 				return true
 			}
 
@@ -673,6 +852,9 @@ func (c *Controller) CancelUpdateDownload() {
 
 func (c *Controller) OnUpdateNetworkChanged(online, metered bool) {
 	c.update(func() bool {
+		c.updateNetKnown = true
+		c.updateNetMetered = metered
+		c.updateNetSeq++
 		if metered {
 			if c.installInFlight && c.installAuto && !c.installCancelReq && !c.installPausedMetered {
 				c.installPausedMetered = true
@@ -853,7 +1035,14 @@ func (c *Controller) checkPendingIdleRestartLocked() bool {
 }
 
 func (c *Controller) RemindUpdateLater() {
+	c.RemindUpdateLaterForOffer(0)
+}
+
+func (c *Controller) RemindUpdateLaterForOffer(offerGen uint64) {
 	c.update(func() bool {
+		if offerGen != 0 && offerGen != c.updateOfferGen {
+			return false
+		}
 		if avail := c.vm.Update.Snapshot.Available; avail != nil {
 			c.vm.Update.Snapshot.DismissedVersion = avail.Version
 		}
@@ -865,7 +1054,14 @@ func (c *Controller) RemindUpdateLater() {
 }
 
 func (c *Controller) SkipAvailableUpdate() {
+	c.SkipAvailableUpdateForOffer(0)
+}
+
+func (c *Controller) SkipAvailableUpdateForOffer(offerGen uint64) {
 	c.update(func() bool {
+		if offerGen != 0 && offerGen != c.updateOfferGen {
+			return false
+		}
 		avail := c.vm.Update.Snapshot.Available
 		if avail == nil || strings.TrimSpace(avail.Version) == "" {
 			c.vm.Update.ModalOpen = false
@@ -919,7 +1115,7 @@ func (c *Controller) SetUpdatePolicy(policy string) {
 func (c *Controller) OpenUpdateReleasePage() {
 	c.mu.Lock()
 	backend := c.updateBackend
-	targetURL := buildinfo.ReleasePageURL
+	targetURL := buildinfo.EffectiveReleasePageURL()
 	if c.vm.Update.Snapshot.Available != nil && strings.TrimSpace(c.vm.Update.Snapshot.Available.ReleasePageURL) != "" {
 		targetURL = strings.TrimSpace(c.vm.Update.Snapshot.Available.ReleasePageURL)
 	}

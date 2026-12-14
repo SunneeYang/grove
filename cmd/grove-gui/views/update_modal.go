@@ -277,6 +277,7 @@ func updateModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 				p              theme.Palette
 				status         updater.Status
 				hasAvail       bool
+				offerGen       uint64
 				meteredPaused  bool
 				canceling      bool
 				restartConfirm bool
@@ -288,12 +289,37 @@ func updateModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 					p:              palette(),
 					status:         snap.Status,
 					hasAvail:       snap.Available != nil,
+					offerGen:       vm.Update.OfferGen,
 					meteredPaused:  snap.MeteredPaused,
 					canceling:      vm.Update.DownloadCanceling,
 					restartConfirm: vm.Update.RestartConfirmOpen,
 				}
 			}, func(k footerKey) {
 				p := k.p
+				offerGen := k.offerGen
+				onRemindLater := func() {
+					if act.RemindUpdateLaterForOffer != nil {
+						act.RemindUpdateLaterForOffer(offerGen)
+					} else if act.RemindUpdateLater != nil {
+						act.RemindUpdateLater()
+					}
+				}
+				onSkipVersion := func() {
+					if act.SkipAvailableUpdateForOffer != nil {
+						act.SkipAvailableUpdateForOffer(offerGen)
+					} else if act.SkipAvailableUpdate != nil {
+						act.SkipAvailableUpdate()
+					}
+				}
+				onStartDownload := func(allowMetered bool) func() {
+					return func() {
+						if act.StartUpdateDownloadForOffer != nil {
+							act.StartUpdateDownloadForOffer(offerGen, allowMetered)
+						} else if act.StartUpdateDownload != nil {
+							act.StartUpdateDownload(allowMetered)
+						}
+					}
+				}
 				HairlineH(p)
 				ui.Row().Style(
 					s.Width(s.Fill), s.Padding(12, 18), s.Gap(8), s.Align(s.Center),
@@ -317,36 +343,28 @@ func updateModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 						}
 
 					case updater.StatusReadyToRestart:
-						modalActionButton(p, "Remind Me Later", BtnSecondary, false, act.RemindUpdateLater)
+						modalActionButton(p, "Remind Me Later", BtnSecondary, false, onRemindLater)
 						ui.Spacer()
 						modalActionButton(p, "Restart to Update", BtnPrimary, false, act.RequestRestartToUpdate)
 
 					case updater.StatusReadOnly:
 						if k.hasAvail {
-							modalActionButton(p, "Skip This Version", BtnGhost, false, act.SkipAvailableUpdate)
-							modalActionButton(p, "Remind Me Later", BtnSecondary, false, act.RemindUpdateLater)
+							modalActionButton(p, "Skip This Version", BtnGhost, false, onSkipVersion)
+							modalActionButton(p, "Remind Me Later", BtnSecondary, false, onRemindLater)
 						}
 						ui.Spacer()
 						modalActionButton(p, "Open Release Page", BtnPrimary, false, act.OpenUpdateReleasePage)
 
 					case updater.StatusAvailable:
 						if k.hasAvail {
-							modalActionButton(p, "Skip This Version", BtnGhost, false, act.SkipAvailableUpdate)
-							modalActionButton(p, "Remind Me Later", BtnSecondary, false, act.RemindUpdateLater)
+							modalActionButton(p, "Skip This Version", BtnGhost, false, onSkipVersion)
+							modalActionButton(p, "Remind Me Later", BtnSecondary, false, onRemindLater)
 						}
 						ui.Spacer()
 						if k.meteredPaused {
-							modalActionButton(p, "Download on Metered Network", BtnPrimary, false, func() {
-								if act.StartUpdateDownload != nil {
-									act.StartUpdateDownload(true)
-								}
-							})
+							modalActionButton(p, "Download on Metered Network", BtnPrimary, false, onStartDownload(true))
 						} else {
-							modalActionButton(p, "Download & Update", BtnPrimary, false, func() {
-								if act.StartUpdateDownload != nil {
-									act.StartUpdateDownload(false)
-								}
-							})
+							modalActionButton(p, "Download & Update", BtnPrimary, false, onStartDownload(false))
 						}
 
 					case updater.StatusError:

@@ -245,6 +245,7 @@ type AuthSettingsState struct {
 // UpdateState holds the desktop updater snapshot and modal UI state.
 type UpdateState struct {
 	Snapshot           updater.Snapshot
+	OfferGen           uint64
 	ModalOpen          bool
 	ManualChecking     bool
 	DownloadCanceling  bool
@@ -752,18 +753,21 @@ type Actions struct {
 	CopyRemotePath          func(path string)
 	CopyText                func(text, label string)
 
-	CheckForUpdates        func()
-	OpenUpdateModal        func()
-	CloseUpdateModal       func()
-	StartUpdateDownload    func(allowMetered bool)
-	CancelUpdateDownload   func()
-	RequestRestartToUpdate func()
-	ConfirmRestartToUpdate func()
-	WaitRestartToUpdate    func()
-	CancelRestartConfirm   func()
-	RemindUpdateLater      func()
-	SkipAvailableUpdate    func()
-	ClearSkippedUpdate     func()
-	SetUpdatePolicy        func(policy string)
-	OpenUpdateReleasePage  func()
+	CheckForUpdates             func()
+	OpenUpdateModal             func()
+	CloseUpdateModal            func()
+	StartUpdateDownload         func(allowMetered bool)
+	StartUpdateDownloadForOffer func(offerGen uint64, allowMetered bool)
+	CancelUpdateDownload        func()
+	RequestRestartToUpdate      func()
+	ConfirmRestartToUpdate      func()
+	WaitRestartToUpdate         func()
+	CancelRestartConfirm        func()
+	RemindUpdateLater           func()
+	RemindUpdateLaterForOffer   func(offerGen uint64)
+	SkipAvailableUpdate         func()
+	SkipAvailableUpdateForOffer func(offerGen uint64)
+	ClearSkippedUpdate          func()
+	SetUpdatePolicy             func(policy string)
+	OpenUpdateReleasePage       func()
 }

@@ -110,6 +110,11 @@ func runApp(cfgPath string) error {
 	splits := views.NewSplitStateFor(cfg.UI)
 
 	mygo.App.WhenReady(func() {
+		// Seed initial network state on the main thread outside controller mutex
+		// so automatic update checks read cached metered state atomically.
+		ns := mygo.Network.Status()
+		controller.SeedUpdateNetworkStatus(ns.Online, ns.Metered)
+
 		updateTheme := func() {
 			if mygo.Theme.Source() == mygo.ThemeSystem {
 				controller.setSystemAppearance(mygo.Theme.IsDark())

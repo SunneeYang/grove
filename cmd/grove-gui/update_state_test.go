@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,8 +19,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
+
 	"grove/cmd/grove-gui/views"
 	"grove/internal/app"
+	"grove/internal/buildinfo"
 	"grove/internal/config"
 	"grove/internal/core/eventbus"
 	"grove/internal/remote/peer"
@@ -32,6 +36,7 @@ type fakeUpdateBackend struct {
 	canSelf       bool
 	roReason      string
 	metered       bool
+	isMeteredFn   func() bool
 	rolledBack    string
 	checkFn       func(ctx context.Context) (*updater.AvailableUpdate, error)
 	checkHandleFn func(ctx context.Context) (*updater.AvailableUpdate, updateInstallHandle, error)
@@ -103,8 +108,13 @@ func (f *fakeUpdateBackend) RolledBack() string {
 
 func (f *fakeUpdateBackend) IsMetered() bool {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.metered
+	fn := f.isMeteredFn
+	metered := f.metered
+	f.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return metered
 }
 
 func (f *fakeUpdateBackend) OpenURL(rawURL string) error {
@@ -125,8 +135,11 @@ func TestReadOnlyUpdateReason(t *testing.T) {
 	if got := readOnlyUpdateReason("darwin", "/Applications/Grove.app/Contents/MacOS/grove-gui", false); !strings.Contains(got, "development build") {
 		t.Fatalf("no-key reason = %q, want development build message", got)
 	}
-	if got := readOnlyUpdateReason("linux", "/usr/bin/grove-gui", true); !strings.Contains(got, "GitHub Releases") {
+	if got := readOnlyUpdateReason("windows", `C:\Program Files\Grove\grove-gui.exe`, true); !strings.Contains(got, "GitHub Releases") {
 		t.Fatalf("unwritable reason = %q, want GitHub Releases message", got)
+	}
+	if got := readOnlyUpdateReason("linux", "/usr/bin/grove-gui", true); !strings.Contains(got, "macOS and Windows") {
+		t.Fatalf("linux reason = %q, want macOS and Windows message", got)
 	}
 }
 
@@ -644,7 +657,8 @@ func TestUpdateCheckPriorityAtomicHandleAndDownloadIsolation(t *testing.T) {
 		t.Fatalf("available version = %q, want 0.9.5", vm.Update.Snapshot.Available.Version)
 	}
 
-	// 2. Subsequent failing background check MUST preserve the existing offer and install handle.
+	// 2. Subsequent failing background check (when modal is closed) MUST preserve the existing offer and install handle.
+	h.act.CloseUpdateModal()
 	mode.Store(1)
 	h.checkUpdates(context.Background(), false)
 	h.await(t, "failed background check recorded without clearing offer", func(vm views.ViewModel) bool {
@@ -1155,5 +1169,621 @@ func TestUpdatePermissionErrorDowngradesToReadOnly(t *testing.T) {
 	}
 	if got := h.Snapshot().Update.Snapshot.Status; got != updater.StatusReadOnly {
 		t.Fatalf("status after subsequent check = %s, want read_only", got)
+	}
+}
+
+// Regression test for Astra Round 2 Finding A:
+// Background refreshes are deferred while the Update modal is open (including checks
+// already in flight when the modal opens), and modal actions carry offerGen so stale
+// clicks rendered before a redraw are rejected instead of installing a newer unseen offer.
+func TestUpdateModalDeferBackgroundRefreshAndOfferGen(t *testing.T) {
+	t.Run("background_refresh_deferred_while_modal_open", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Roots = []string{"/tmp/ws"}
+		cfg.Update.Policy = config.UpdatePolicyNotify
+		h := testController(t, cfg)
+
+		var handle1Calls, handle2Calls atomic.Int32
+		handle1 := updateInstallFunc(func(context.Context, func(downloaded, total int64)) error {
+			handle1Calls.Add(1)
+			return nil
+		})
+		handle2 := updateInstallFunc(func(context.Context, func(downloaded, total int64)) error {
+			handle2Calls.Add(1)
+			return nil
+		})
+
+		inFlightStarted := make(chan struct{}, 1)
+		releaseInFlight := make(chan struct{})
+		var mode atomic.Int32 // 0 = 1.1.0, 1 = blocked 1.2.0
+
+		fb := newFakeUpdateBackend()
+		fb.checkHandleFn = func(ctx context.Context) (*updater.AvailableUpdate, updateInstallHandle, error) {
+			if mode.Load() == 0 {
+				return &updater.AvailableUpdate{Version: "1.1.0", Size: 1024}, handle1, nil
+			}
+			select {
+			case inFlightStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseInFlight:
+				return &updater.AvailableUpdate{Version: "1.2.0", Size: 2048}, handle2, nil
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+
+		h.startUpdaterWithSchedule(fb, time.Hour, time.Hour)
+		h.act.CheckForUpdates()
+		vm1 := h.await(t, "manual check opens 1.1.0 modal", func(vm views.ViewModel) bool {
+			return vm.Update.ModalOpen && vm.Update.Snapshot.Available != nil && vm.Update.Snapshot.Available.Version == "1.1.0"
+		})
+		gen1 := vm1.Update.OfferGen
+		if gen1 == 0 {
+			t.Fatal("OfferGen should be non-zero for an available offer")
+		}
+
+		// Background check started while modal is open MUST be skipped.
+		mode.Store(1)
+		checksBefore := fb.checkCnt.Load()
+		h.checkUpdates(context.Background(), false)
+		time.Sleep(25 * time.Millisecond)
+		if fb.checkCnt.Load() != checksBefore {
+			t.Fatalf("background check ran while modal was open: before=%d after=%d", checksBefore, fb.checkCnt.Load())
+		}
+
+		// Background check already in flight when the modal opens MUST NOT overwrite 1.1.0 on completion.
+		h.act.CloseUpdateModal()
+		h.checkUpdates(context.Background(), false)
+		<-inFlightStarted
+		h.act.OpenUpdateModal()
+		close(releaseInFlight)
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			h.mu.Lock()
+			inFlight := h.updateCheckReq.cancel != nil
+			h.mu.Unlock()
+			if !inFlight {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for in-flight background check to settle")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		cur := h.Snapshot()
+		if cur.Update.Snapshot.Available == nil || cur.Update.Snapshot.Available.Version != "1.1.0" {
+			t.Fatalf("in-flight background check overwrote open modal offer: %+v", cur.Update.Snapshot.Available)
+		}
+		if cur.Update.OfferGen != gen1 {
+			t.Fatalf("OfferGen changed under open modal: got %d, want %d", cur.Update.OfferGen, gen1)
+		}
+
+		// Approving with gen1 installs handle1 (1.1.0), never handle2 (1.2.0).
+		h.act.StartUpdateDownloadForOffer(gen1, false)
+		h.await(t, "1.1.0 installed", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusReadyToRestart
+		})
+		if handle1Calls.Load() != 1 || handle2Calls.Load() != 0 {
+			t.Fatalf("install counts: handle1=%d handle2=%d, want 1 and 0", handle1Calls.Load(), handle2Calls.Load())
+		}
+	})
+
+	t.Run("stale_offer_gen_actions_rejected_before_redraw", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Roots = []string{"/tmp/ws"}
+		cfg.Update.Policy = config.UpdatePolicyNotify
+		h := testController(t, cfg)
+
+		var handle1Calls, handle2Calls atomic.Int32
+		handle1 := updateInstallFunc(func(context.Context, func(downloaded, total int64)) error {
+			handle1Calls.Add(1)
+			return nil
+		})
+		handle2 := updateInstallFunc(func(context.Context, func(downloaded, total int64)) error {
+			handle2Calls.Add(1)
+			return nil
+		})
+
+		var offerTwo atomic.Bool
+		fb := newFakeUpdateBackend()
+		fb.checkHandleFn = func(context.Context) (*updater.AvailableUpdate, updateInstallHandle, error) {
+			if !offerTwo.Load() {
+				return &updater.AvailableUpdate{Version: "1.1.0", Size: 1024}, handle1, nil
+			}
+			return &updater.AvailableUpdate{Version: "1.2.0", Size: 2048}, handle2, nil
+		}
+
+		h.startUpdaterWithSchedule(fb, time.Hour, time.Hour)
+		h.act.CheckForUpdates()
+		vm1 := h.await(t, "1.1.0 offer rendered", func(vm views.ViewModel) bool {
+			return vm.Update.ModalOpen && vm.Update.Snapshot.Available != nil && vm.Update.Snapshot.Available.Version == "1.1.0"
+		})
+		staleGen := vm1.Update.OfferGen
+
+		// Replace with 1.2.0 (simulating refresh completing before old button click arrives).
+		offerTwo.Store(true)
+		h.act.CheckForUpdates()
+		vm2 := h.await(t, "1.2.0 offer active", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Available != nil && vm.Update.Snapshot.Available.Version == "1.2.0" && vm.Update.OfferGen > staleGen
+		})
+		newGen := vm2.Update.OfferGen
+
+		// Stale clicks carrying 1.1.0's offerGen MUST be rejected without installing or mutating 1.2.0.
+		h.act.StartUpdateDownloadForOffer(staleGen, false)
+		h.act.StartUpdateDownloadForOffer(staleGen, true)
+		h.act.SkipAvailableUpdateForOffer(staleGen)
+		h.act.RemindUpdateLaterForOffer(staleGen)
+		time.Sleep(25 * time.Millisecond)
+
+		if handle1Calls.Load() != 0 || handle2Calls.Load() != 0 {
+			t.Fatalf("stale offerGen triggered install: handle1=%d handle2=%d", handle1Calls.Load(), handle2Calls.Load())
+		}
+		cur := h.Snapshot()
+		if cur.Update.Snapshot.Status != updater.StatusAvailable || cur.Update.Snapshot.SkippedVersion != "" || cur.Update.Snapshot.DismissedVersion != "" || !cur.Update.ModalOpen {
+			t.Fatalf("stale offerGen mutated state: status=%s skipped=%q dismissed=%q modal=%v",
+				cur.Update.Snapshot.Status, cur.Update.Snapshot.SkippedVersion, cur.Update.Snapshot.DismissedVersion, cur.Update.ModalOpen)
+		}
+
+		// Current offerGen succeeds cleanly on 1.2.0.
+		h.act.StartUpdateDownloadForOffer(newGen, false)
+		h.await(t, "1.2.0 installs with current offerGen", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusReadyToRestart
+		})
+		if handle2Calls.Load() != 1 {
+			t.Fatalf("handle2Calls = %d, want 1", handle2Calls.Load())
+		}
+	})
+}
+
+// Regression test for Astra Round 2 Finding E:
+// Backend construction always installs a mygo.UpdateSource (fail-closed when the key is
+// malformed, missing, or the feed URL is invalid), rejects malformed keys without falling
+// back to unsigned checks, and explicitly scopes keyless read-only checks to dev builds.
+func TestMyGoUpdateBackendFailClosedAndKeyModes(t *testing.T) {
+	origKey := buildinfo.UpdatePublicKey
+	origFeed := buildinfo.UpdateFeedBaseURL
+	origPage := buildinfo.ReleasePageURL
+	origVer := buildinfo.Version
+	t.Cleanup(func() {
+		buildinfo.UpdatePublicKey = origKey
+		buildinfo.UpdateFeedBaseURL = origFeed
+		buildinfo.ReleasePageURL = origPage
+		buildinfo.Version = origVer
+		mygo.Updater.SetSource(nil)
+	})
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validKey := base64.StdEncoding.EncodeToString(pub)
+	const target = "darwin-arm64"
+	manifestBytes := []byte(`{"version":"9.8.7","url":"https://example.invalid/grove.tar.gz","size":123,"signature2":"AAAA"}`)
+	validSig := updater.SignManifestBytes(priv, buildinfo.AppIdentifier, target, manifestBytes)
+
+	httpHits := atomic.Int32{}
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		_, _ = w.Write(manifestBytes)
+	}))
+	defer httpSrv.Close()
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest/download/update-" + target + ".json":
+			_, _ = w.Write(manifestBytes)
+		case "/releases/latest/download/update-" + target + ".json.sig":
+			_, _ = io.WriteString(w, validSig)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	tlsClient := &updater.Client{
+		HTTPClient:            tlsSrv.Client(),
+		RetryBackoffs:         []time.Duration{},
+		AllowInsecureLoopback: false,
+	}
+
+	buildinfo.Version = "0.7.0"
+	buildinfo.ReleasePageURL = buildinfo.DefaultReleasePageURL
+
+	// (a) Malformed non-empty key: fail-closed UpdateSource installed, CanSelfUpdate false, Check fails closed.
+	for _, badKey := range []string{"not-valid-base64!!!", base64.StdEncoding.EncodeToString([]byte("short"))} {
+		buildinfo.UpdatePublicKey = badKey
+		buildinfo.UpdateFeedBaseURL = tlsSrv.URL + "/releases/latest/download"
+
+		var installed mygo.UpdateSource
+		b := newMygoUpdateBackendForPlatform(tlsClient, "darwin", "arm64", func(s mygo.UpdateSource) {
+			installed = s
+		})
+		b.mygoEnabled = func() bool { return true }
+
+		if installed == nil {
+			t.Fatalf("bad key %q: expected fail-closed UpdateSource to be installed", badKey)
+		}
+		if _, err := installed.Manifest(context.Background(), false); !errors.Is(err, buildinfo.ErrInvalidUpdateKey) {
+			t.Fatalf("bad key %q: Manifest err = %v, want ErrInvalidUpdateKey", badKey, err)
+		}
+		if _, err := installed.Open(context.Background(), tlsSrv.URL+"/asset.tar.gz"); !errors.Is(err, buildinfo.ErrInvalidUpdateKey) {
+			t.Fatalf("bad key %q: Open err = %v, want ErrInvalidUpdateKey", badKey, err)
+		}
+		canSelf, reason := b.CanSelfUpdate()
+		if canSelf || reason != invalidUpdateKeyReason {
+			t.Fatalf("bad key %q: CanSelfUpdate() = (%v, %q), want (false, %q)", badKey, canSelf, reason, invalidUpdateKeyReason)
+		}
+		if avail, handle, err := b.Check(context.Background()); !errors.Is(err, buildinfo.ErrInvalidUpdateKey) || avail != nil || handle != nil {
+			t.Fatalf("bad key %q: Check() = (%+v, %v, %v), want ErrInvalidUpdateKey", badKey, avail, handle, err)
+		}
+	}
+
+	// Real constructor also installs fail-closed source via mygo.Updater.SetSource.
+	buildinfo.UpdatePublicKey = "malformed-key"
+	buildinfo.UpdateFeedBaseURL = httpSrv.URL
+	realBackend := newMygoUpdateBackend()
+	if canSelf, reason := realBackend.CanSelfUpdate(); canSelf || reason != invalidUpdateKeyReason {
+		t.Fatalf("real backend malformed key CanSelfUpdate() = (%v, %q)", canSelf, reason)
+	}
+	if _, _, err := realBackend.Check(context.Background()); !errors.Is(err, buildinfo.ErrInvalidUpdateKey) {
+		t.Fatalf("real backend malformed key Check() err = %v, want ErrInvalidUpdateKey", err)
+	}
+	if httpHits.Load() != 0 {
+		t.Fatalf("malformed key contacted plain HTTP server %d times", httpHits.Load())
+	}
+
+	// (b) Valid key + valid HTTPS feed: installs verifiedMyGoUpdateSource and authenticates bytes.
+	buildinfo.UpdatePublicKey = validKey
+	buildinfo.UpdateFeedBaseURL = tlsSrv.URL + "/releases/latest/download"
+	var validSrc mygo.UpdateSource
+	validBackend := newMygoUpdateBackendForPlatform(tlsClient, "darwin", "arm64", func(s mygo.UpdateSource) {
+		validSrc = s
+	})
+	validBackend.mygoEnabled = func() bool { return true }
+	if _, ok := validSrc.(*verifiedMyGoUpdateSource); !ok {
+		t.Fatalf("valid key source type = %T, want *verifiedMyGoUpdateSource", validSrc)
+	}
+	rc, err := validSrc.Manifest(context.Background(), false)
+	if err != nil {
+		t.Fatalf("verified source Manifest failed: %v", err)
+	}
+	_ = rc.Close()
+	if canSelf, reason := validBackend.CanSelfUpdate(); !canSelf || reason != "" {
+		t.Fatalf("valid key CanSelfUpdate() = (%v, %q), want (true, \"\")", canSelf, reason)
+	}
+
+	// Invalid/non-HTTPS feed with valid key MUST still install fail-closed source and disable self-update.
+	buildinfo.UpdateFeedBaseURL = httpSrv.URL
+	var badFeedSrc mygo.UpdateSource
+	badFeedBackend := newMygoUpdateBackendForPlatform(tlsClient, "darwin", "arm64", func(s mygo.UpdateSource) {
+		badFeedSrc = s
+	})
+	badFeedBackend.mygoEnabled = func() bool { return true }
+	if _, err := badFeedSrc.Manifest(context.Background(), false); err == nil {
+		t.Fatal("invalid HTTP feed Manifest succeeded")
+	}
+	if _, err := badFeedSrc.Open(context.Background(), httpSrv.URL+"/a.tar.gz"); err == nil {
+		t.Fatal("invalid HTTP feed Open succeeded")
+	}
+	if canSelf, _ := badFeedBackend.CanSelfUpdate(); canSelf {
+		t.Fatal("CanSelfUpdate() should be false for invalid HTTP feed")
+	}
+
+	// (c) Empty dev key: fail-closed mygo.UpdateSource, CanSelfUpdate false, read-only dev notify check allowed.
+	buildinfo.UpdatePublicKey = ""
+	buildinfo.UpdateFeedBaseURL = tlsSrv.URL + "/releases/latest/download"
+	var devSrc mygo.UpdateSource
+	devBackend := newMygoUpdateBackendForPlatform(tlsClient, "darwin", "arm64", func(s mygo.UpdateSource) {
+		devSrc = s
+	})
+	devBackend.mygoEnabled = func() bool { return true }
+	if _, err := devSrc.Manifest(context.Background(), false); !errors.Is(err, updater.ErrUpdateKeyRequired) {
+		t.Fatalf("dev source Manifest err = %v, want ErrUpdateKeyRequired", err)
+	}
+	if _, err := devSrc.Open(context.Background(), tlsSrv.URL+"/a.tar.gz"); !errors.Is(err, updater.ErrUpdateKeyRequired) {
+		t.Fatalf("dev source Open err = %v, want ErrUpdateKeyRequired", err)
+	}
+	if canSelf, reason := devBackend.CanSelfUpdate(); canSelf || !strings.Contains(reason, "development build") {
+		t.Fatalf("dev CanSelfUpdate() = (%v, %q), want (false, development build)", canSelf, reason)
+	}
+	avail, handle, err := devBackend.Check(context.Background())
+	if err != nil || avail == nil || avail.Version != "9.8.7" || handle != nil {
+		t.Fatalf("dev read-only Check() = (%+v, %v, %v), want v9.8.7 with nil install handle", avail, handle, err)
+	}
+}
+
+// Regression test for Astra Round 2 Finding F:
+// Caching network metered state under c.mu closes the race where OnUpdateNetworkChanged(true, true)
+// arrives while an unlocked IsMetered() sample is in flight before returning false.
+func TestUpdateAutoMeteredRaceBetweenSamplingAndRegistration(t *testing.T) {
+	t.Run("metered_callback_during_is_metered_sample", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Roots = []string{"/tmp/ws"}
+		cfg.Update.Policy = config.UpdatePolicyAuto
+		h := testController(t, cfg)
+
+		fb := newFakeUpdateBackend()
+		fb.checkFn = func(context.Context) (*updater.AvailableUpdate, error) {
+			return &updater.AvailableUpdate{Version: "1.3.0", Size: 2048}, nil
+		}
+		// Simulate metered transition callback arriving after IsMetered() began sampling Wi-Fi
+		// and before IsMetered() returns stale false.
+		fb.isMeteredFn = func() bool {
+			h.OnUpdateNetworkChanged(true, true)
+			return false
+		}
+
+		h.startUpdaterWithSchedule(fb, 10*time.Millisecond, time.Hour)
+		vm := h.await(t, "auto pauses on raced metered callback", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusAvailable && vm.Update.Snapshot.MeteredPaused
+		})
+		if fb.installCnt.Load() != 0 {
+			t.Fatalf("Auto started Install (%d times) despite metered callback during sampling", fb.installCnt.Load())
+		}
+		if vm.Update.Snapshot.Status != updater.StatusAvailable || !vm.Update.Snapshot.MeteredPaused {
+			t.Fatalf("unexpected state: status=%s meteredPaused=%v", vm.Update.Snapshot.Status, vm.Update.Snapshot.MeteredPaused)
+		}
+	})
+
+	t.Run("seeded_metered_state_skips_worker_sampling", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Roots = []string{"/tmp/ws"}
+		cfg.Update.Policy = config.UpdatePolicyAuto
+		h := testController(t, cfg)
+		h.SeedUpdateNetworkStatus(true, true)
+
+		var sampled atomic.Int32
+		fb := newFakeUpdateBackend()
+		fb.checkFn = func(context.Context) (*updater.AvailableUpdate, error) {
+			return &updater.AvailableUpdate{Version: "1.3.1", Size: 2048}, nil
+		}
+		fb.isMeteredFn = func() bool {
+			sampled.Add(1)
+			return false
+		}
+
+		h.startUpdaterWithSchedule(fb, 10*time.Millisecond, time.Hour)
+		h.await(t, "seeded metered state pauses Auto", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusAvailable && vm.Update.Snapshot.MeteredPaused
+		})
+		if sampled.Load() != 0 {
+			t.Fatalf("backend.IsMetered() called %d times despite seeded network state", sampled.Load())
+		}
+		if fb.installCnt.Load() != 0 {
+			t.Fatalf("Auto started Install (%d times) on seeded metered network", fb.installCnt.Load())
+		}
+	})
+}
+
+// Regression test for Astra Round 2 Finding H:
+// Genuine install/swap/restore errors returned after a coincident CancelUpdateDownload()
+// MUST be preserved (permission errors -> StatusReadOnly, restore/other errors -> StatusError).
+func TestUpdateCancelPreservesPermissionAndRestoreErrors(t *testing.T) {
+	t.Run("permission_error_after_cancel_downgrades_to_readonly", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Roots = []string{"/tmp/ws"}
+		h := testController(t, cfg)
+
+		started := make(chan struct{}, 1)
+		fb := newFakeUpdateBackend()
+		fb.checkFn = func(context.Context) (*updater.AvailableUpdate, error) {
+			return &updater.AvailableUpdate{Version: "1.4.0", Size: 1024}, nil
+		}
+		fb.installFn = func(ctx context.Context, _ func(downloaded, total int64)) error {
+			started <- struct{}{}
+			<-ctx.Done()
+			return fmt.Errorf("swapping app bundle: %w", os.ErrPermission)
+		}
+
+		h.startUpdaterWithSchedule(fb, time.Hour, time.Hour)
+		h.act.CheckForUpdates()
+		h.await(t, "available", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusAvailable
+		})
+		h.act.StartUpdateDownload(false)
+		<-started
+		h.act.CancelUpdateDownload()
+
+		vm := h.await(t, "permission error after cancel downgrades to read_only", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusReadOnly && !vm.Update.DownloadCanceling
+		})
+		if !strings.Contains(vm.Update.Snapshot.ReadOnlyReason, "GitHub Releases") {
+			t.Fatalf("ReadOnlyReason = %q, want GitHub Releases guidance", vm.Update.Snapshot.ReadOnlyReason)
+		}
+	})
+
+	t.Run("restore_error_after_cancel_surfaces_status_error", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.Roots = []string{"/tmp/ws"}
+		h := testController(t, cfg)
+
+		started := make(chan struct{}, 1)
+		fb := newFakeUpdateBackend()
+		fb.checkFn = func(context.Context) (*updater.AvailableUpdate, error) {
+			return &updater.AvailableUpdate{Version: "1.4.1", Size: 1024}, nil
+		}
+		fb.installFn = func(ctx context.Context, _ func(downloaded, total int64)) error {
+			started <- struct{}{}
+			<-ctx.Done()
+			return errors.New("restoring update backup: EIO")
+		}
+
+		h.startUpdaterWithSchedule(fb, time.Hour, time.Hour)
+		h.act.CheckForUpdates()
+		h.await(t, "available", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusAvailable
+		})
+		h.act.StartUpdateDownload(false)
+		<-started
+		h.act.CancelUpdateDownload()
+
+		vm := h.await(t, "restore error after cancel surfaces StatusError", func(vm views.ViewModel) bool {
+			return vm.Update.Snapshot.Status == updater.StatusError && !vm.Update.DownloadCanceling
+		})
+		if vm.Update.Snapshot.LastError != "restoring update backup: EIO" {
+			t.Fatalf("LastError = %q, want restoring update backup: EIO", vm.Update.Snapshot.LastError)
+		}
+		if vm.Toast == nil || vm.Toast.Kind != views.ToastError || !strings.Contains(vm.Toast.Detail, "restoring update backup: EIO") {
+			t.Fatalf("expected error toast preserving restore failure, got %+v", vm.Toast)
+		}
+	})
+}
+
+// Regression test for Astra Round 2 Finding J:
+// Desktop GUI derives and opens the staging release page URL via buildinfo.EffectiveReleasePageURL().
+func TestUpdateStagingFeedOpensDerivedReleasePageURL(t *testing.T) {
+	origFeed := buildinfo.UpdateFeedBaseURL
+	origPage := buildinfo.ReleasePageURL
+	t.Cleanup(func() {
+		buildinfo.UpdateFeedBaseURL = origFeed
+		buildinfo.ReleasePageURL = origPage
+	})
+
+	buildinfo.UpdateFeedBaseURL = "https://github.com/example-staging/grove/releases/latest/download"
+	buildinfo.ReleasePageURL = buildinfo.DefaultReleasePageURL
+	const wantStagingPage = "https://github.com/example-staging/grove/releases/latest"
+
+	cfg := config.Default()
+	cfg.Roots = []string{"/tmp/ws"}
+	h := testController(t, cfg)
+
+	fb := newFakeUpdateBackend()
+	fb.canSelf = false
+	fb.roReason = "Manual download required."
+	fb.checkFn = func(context.Context) (*updater.AvailableUpdate, error) {
+		return &updater.AvailableUpdate{Version: "1.5.0"}, nil // empty ReleasePageURL falls back to EffectiveReleasePageURL
+	}
+	h.startUpdaterWithSchedule(fb, time.Hour, time.Hour)
+
+	// Before any offer exists, OpenUpdateReleasePage still opens the derived staging URL.
+	h.act.OpenUpdateReleasePage()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fb.mu.Lock()
+		n := len(fb.openedURLs)
+		fb.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	h.act.CheckForUpdates()
+	vm := h.await(t, "staging check populates EffectiveReleasePageURL", func(vm views.ViewModel) bool {
+		return vm.Update.Snapshot.Available != nil && vm.Update.Snapshot.Available.Version == "1.5.0"
+	})
+	if vm.Update.Snapshot.Available.ReleasePageURL != wantStagingPage {
+		t.Fatalf("Available.ReleasePageURL = %q, want %q", vm.Update.Snapshot.Available.ReleasePageURL, wantStagingPage)
+	}
+
+	h.act.OpenUpdateReleasePage()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fb.mu.Lock()
+		opened := slices.Clone(fb.openedURLs)
+		fb.mu.Unlock()
+		if len(opened) == 2 {
+			if opened[0] != wantStagingPage || opened[1] != wantStagingPage {
+				t.Fatalf("opened URLs = %v, want [%q %q]", opened, wantStagingPage, wantStagingPage)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("OpenUpdateReleasePage did not open expected staging release page URL")
+}
+
+// Regression test for Astra Round 2 Finding L:
+// Desktop GUI self-install is strictly limited to macOS and Windows; Linux stays
+// notification-only (StatusReadOnly) even when built with a valid signing key.
+func TestDesktopSelfUpdateRestrictedToMacOSAndWindows(t *testing.T) {
+	if !isDesktopSelfUpdateOS("darwin") || !isDesktopSelfUpdateOS("windows") {
+		t.Fatal("darwin and windows must be supported desktop self-update OSes")
+	}
+	if isDesktopSelfUpdateOS("linux") || isDesktopSelfUpdateOS("freebsd") || isDesktopSelfUpdateOS("") {
+		t.Fatal("non-macOS/non-Windows OSes must not allow desktop self-update")
+	}
+
+	origKey := buildinfo.UpdatePublicKey
+	origFeed := buildinfo.UpdateFeedBaseURL
+	origPage := buildinfo.ReleasePageURL
+	origVer := buildinfo.Version
+	t.Cleanup(func() {
+		buildinfo.UpdatePublicKey = origKey
+		buildinfo.UpdateFeedBaseURL = origFeed
+		buildinfo.ReleasePageURL = origPage
+		buildinfo.Version = origVer
+	})
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const target = "linux-amd64"
+	sig2 := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte("linux-archive")))
+	manifestBytes := []byte(fmt.Sprintf(`{"version":"9.8.7","url":"https://example.invalid/grove-linux.tar.gz","size":512,"signature2":%q}`, sig2))
+	validSig := updater.SignManifestBytes(priv, buildinfo.AppIdentifier, target, manifestBytes)
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest/download/update-" + target + ".json":
+			_, _ = w.Write(manifestBytes)
+		case "/releases/latest/download/update-" + target + ".json.sig":
+			_, _ = io.WriteString(w, validSig)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	buildinfo.Version = "0.7.0"
+	buildinfo.UpdatePublicKey = base64.StdEncoding.EncodeToString(pub)
+	buildinfo.UpdateFeedBaseURL = tlsSrv.URL + "/releases/latest/download"
+	buildinfo.ReleasePageURL = buildinfo.DefaultReleasePageURL
+
+	tlsClient := &updater.Client{
+		HTTPClient:            tlsSrv.Client(),
+		RetryBackoffs:         []time.Duration{},
+		AllowInsecureLoopback: false,
+	}
+	var linuxSrc mygo.UpdateSource
+	linuxBackend := newMygoUpdateBackendForPlatform(tlsClient, "linux", "amd64", func(s mygo.UpdateSource) {
+		linuxSrc = s
+	})
+	linuxBackend.mygoEnabled = func() bool { return true }
+
+	if _, err := linuxSrc.Manifest(context.Background(), false); err == nil {
+		t.Fatal("linux mygo.UpdateSource.Manifest must fail closed")
+	}
+	if _, err := linuxSrc.Open(context.Background(), tlsSrv.URL+"/a.tar.gz"); err == nil {
+		t.Fatal("linux mygo.UpdateSource.Open must fail closed")
+	}
+	canSelf, reason := linuxBackend.CanSelfUpdate()
+	if canSelf || reason != unsupportedSelfUpdateOSReason {
+		t.Fatalf("linux CanSelfUpdate() = (%v, %q), want (false, %q)", canSelf, reason, unsupportedSelfUpdateOSReason)
+	}
+
+	// Controller with UpdatePolicyAuto stays notification-only (StatusReadOnly) on Linux.
+	cfg := config.Default()
+	cfg.Roots = []string{"/tmp/ws"}
+	cfg.Update.Policy = config.UpdatePolicyAuto
+	h := testController(t, cfg)
+	h.SeedUpdateNetworkStatus(true, false)
+	h.startUpdaterWithSchedule(linuxBackend, 10*time.Millisecond, time.Hour)
+
+	vm := h.await(t, "linux stays read_only even with valid key and auto policy", func(vm views.ViewModel) bool {
+		return vm.Update.Snapshot.Status == updater.StatusReadOnly && vm.Update.Snapshot.Available != nil
+	})
+	if vm.Update.Snapshot.Available.Version != "9.8.7" {
+		t.Fatalf("linux available version = %q, want 9.8.7", vm.Update.Snapshot.Available.Version)
+	}
+	if vm.Update.Snapshot.ReadOnlyReason != unsupportedSelfUpdateOSReason {
+		t.Fatalf("linux ReadOnlyReason = %q, want %q", vm.Update.Snapshot.ReadOnlyReason, unsupportedSelfUpdateOSReason)
+	}
+	if vm.Update.Snapshot.Available.ReleasePageURL != tlsSrv.URL+"/releases/latest" {
+		t.Fatalf("linux ReleasePageURL = %q, want %q", vm.Update.Snapshot.Available.ReleasePageURL, tlsSrv.URL+"/releases/latest")
 	}
 }

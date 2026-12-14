@@ -278,3 +278,73 @@ func TestSettingsUpdatesTabRendersAndMutatesPreferences(t *testing.T) {
 			checkCalls, selectedPolicy, clearCalls, openPageCalls)
 	}
 }
+
+func TestUpdateModalBindsOfferGenToActions(t *testing.T) {
+	vm := sampleViewModel()
+	vm.AppVersion = "1.0.0"
+	vm.Update = UpdateState{
+		ModalOpen: true,
+		OfferGen:  7,
+		Snapshot: updater.Snapshot{
+			Status:         updater.StatusAvailable,
+			CurrentVersion: "1.0.0",
+			Available: &updater.AvailableUpdate{
+				Version: "1.1.0",
+				Notes:   "Release 1.1.0",
+			},
+		},
+	}
+	snap := ui.NewSignal(&vm)
+
+	type dlCall struct {
+		gen     uint64
+		metered bool
+	}
+	var (
+		dlCalls     []dlCall
+		remindGens  []uint64
+		skipGens    []uint64
+	)
+	act := Actions{
+		StartUpdateDownloadForOffer: func(offerGen uint64, allowMetered bool) {
+			dlCalls = append(dlCalls, dlCall{gen: offerGen, metered: allowMetered})
+		},
+		RemindUpdateLaterForOffer: func(offerGen uint64) {
+			remindGens = append(remindGens, offerGen)
+		},
+		SkipAvailableUpdateForOffer: func(offerGen uint64) {
+			skipGens = append(skipGens, offerGen)
+		},
+	}
+	tester := ui.NewTester(func() {
+		LiveRoot(snap, act, nil)
+	}, 1100, 760)
+
+	if err := tester.Click("Download & Update"); err != nil {
+		t.Fatalf("click Download & Update: %v", err)
+	}
+	if err := tester.Click("Remind Me Later"); err != nil {
+		t.Fatalf("click Remind Me Later: %v", err)
+	}
+	if err := tester.Click("Skip This Version"); err != nil {
+		t.Fatalf("click Skip This Version: %v", err)
+	}
+
+	// Updating OfferGen refreshes button closures even when Status stays StatusAvailable.
+	next := vm
+	next.Update.OfferGen = 8
+	next.Update.Snapshot.Available = &updater.AvailableUpdate{Version: "1.2.0"}
+	next.Update.Snapshot.MeteredPaused = true
+	snap.Set(&next)
+	tester.Frame()
+
+	if err := tester.Click("Download on Metered Network"); err != nil {
+		t.Fatalf("click Download on Metered Network: %v", err)
+	}
+	if len(dlCalls) != 2 || dlCalls[0] != (dlCall{gen: 7, metered: false}) || dlCalls[1] != (dlCall{gen: 8, metered: true}) {
+		t.Fatalf("StartUpdateDownloadForOffer calls = %+v, want [{7 false} {8 true}]", dlCalls)
+	}
+	if len(remindGens) != 1 || remindGens[0] != 7 || len(skipGens) != 1 || skipGens[0] != 7 {
+		t.Fatalf("remindGens=%v skipGens=%v, want [7] and [7]", remindGens, skipGens)
+	}
+}

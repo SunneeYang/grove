@@ -143,8 +143,12 @@ type Controller struct {
 	updateScheduler       *updater.Scheduler
 	updateCheckReq        request
 	updateCheckManual     bool
+	updateOfferGen        uint64
 	updateInstallHandle   updateInstallHandle
 	updateInstallReadOnly bool
+	updateNetKnown        bool
+	updateNetMetered      bool
+	updateNetSeq          uint64
 	installInFlight       bool
 	installCancel         context.CancelFunc
 	installCancelReq      bool
@@ -1147,20 +1151,23 @@ func (c *Controller) Actions() views.Actions {
 			c.change(func() { c.toastLocked(views.ToastSuccess, "Copied "+cmp.Or(label, "text")) })
 		},
 
-		CheckForUpdates:        c.CheckForUpdates,
-		OpenUpdateModal:        c.OpenUpdateModal,
-		CloseUpdateModal:       c.CloseUpdateModal,
-		StartUpdateDownload:    c.StartUpdateDownload,
-		CancelUpdateDownload:   c.CancelUpdateDownload,
-		RequestRestartToUpdate: c.RequestRestartToUpdate,
-		ConfirmRestartToUpdate: c.ConfirmRestartToUpdate,
-		WaitRestartToUpdate:    c.WaitRestartToUpdate,
-		CancelRestartConfirm:   c.CancelRestartConfirm,
-		RemindUpdateLater:      c.RemindUpdateLater,
-		SkipAvailableUpdate:    c.SkipAvailableUpdate,
-		ClearSkippedUpdate:     c.ClearSkippedUpdate,
-		SetUpdatePolicy:        c.SetUpdatePolicy,
-		OpenUpdateReleasePage:  c.OpenUpdateReleasePage,
+		CheckForUpdates:             c.CheckForUpdates,
+		OpenUpdateModal:             c.OpenUpdateModal,
+		CloseUpdateModal:            c.CloseUpdateModal,
+		StartUpdateDownload:         c.StartUpdateDownload,
+		StartUpdateDownloadForOffer: c.StartUpdateDownloadForOffer,
+		CancelUpdateDownload:        c.CancelUpdateDownload,
+		RequestRestartToUpdate:      c.RequestRestartToUpdate,
+		ConfirmRestartToUpdate:      c.ConfirmRestartToUpdate,
+		WaitRestartToUpdate:         c.WaitRestartToUpdate,
+		CancelRestartConfirm:        c.CancelRestartConfirm,
+		RemindUpdateLater:           c.RemindUpdateLater,
+		RemindUpdateLaterForOffer:   c.RemindUpdateLaterForOffer,
+		SkipAvailableUpdate:         c.SkipAvailableUpdate,
+		SkipAvailableUpdateForOffer: c.SkipAvailableUpdateForOffer,
+		ClearSkippedUpdate:          c.ClearSkippedUpdate,
+		SetUpdatePolicy:             c.SetUpdatePolicy,
+		OpenUpdateReleasePage:       c.OpenUpdateReleasePage,
 	}
 }
 
