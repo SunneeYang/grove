@@ -210,6 +210,7 @@ type app struct {
 	updateCheckInterval  time.Duration
 	updateReqSeq         uint64
 	updateManualActive   bool
+	updateManualPending  bool
 	updateDialogOpen     bool
 	availableUpdate      *updater.AvailableUpdate
 	updateDismissed      string
