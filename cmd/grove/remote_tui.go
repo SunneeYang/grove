@@ -613,12 +613,21 @@ func (m *app) applyRemoteConfigChanges(old, next *config.Config) tea.Cmd {
 	if m.remoteMgr == nil || next == nil {
 		return nil
 	}
-	remoteSrvChanged := old == nil || !reflect.DeepEqual(old.RemoteServer, next.RemoteServer)
+	listenerChanged := old == nil ||
+		old.RemoteServer.Enabled != next.RemoteServer.Enabled ||
+		old.RemoteServer.Port != next.RemoteServer.Port ||
+		!slices.Equal(old.RemoteServer.ListenAddrs, next.RemoteServer.ListenAddrs)
+	relayChanged := old == nil || old.RemoteServer.RelaySSHHosts != next.RemoteServer.RelaySSHHosts
 	hostsChanged := old == nil || !reflect.DeepEqual(old.Hosts, next.Hosts)
 	rootsChanged := old == nil || !slices.Equal(old.Roots, next.Roots)
 
+	// Revoke relay access immediately before any listener or network operations.
+	if relayChanged && !next.RemoteServer.RelaySSHHosts {
+		m.remoteMgr.SetPeerRelayEnabled(false)
+	}
+
 	var cmds []tea.Cmd
-	if remoteSrvChanged {
+	if listenerChanged {
 		if hostsChanged || rootsChanged {
 			hostsOnly := next.Clone()
 			if old != nil {
@@ -627,7 +636,10 @@ func (m *app) applyRemoteConfigChanges(old, next *config.Config) tea.Cmd {
 			} else {
 				hostsOnly.RemoteServer = config.RemoteServerConfig{}
 			}
+			hostsOnly.RemoteServer.RelaySSHHosts = next.RemoteServer.RelaySSHHosts
 			m.remoteMgr.SyncConfig(&hostsOnly)
+		} else if relayChanged && next.RemoteServer.RelaySSHHosts {
+			m.remoteMgr.SetPeerRelayEnabled(true)
 		}
 		prevEnabled := old != nil && old.RemoteServer.Enabled
 		rs := next.RemoteServer
@@ -666,6 +678,8 @@ func (m *app) applyRemoteConfigChanges(old, next *config.Config) tea.Cmd {
 		})
 	} else if hostsChanged || rootsChanged {
 		m.remoteMgr.SyncConfig(next)
+	} else if relayChanged && next.RemoteServer.RelaySSHHosts {
+		m.remoteMgr.SetPeerRelayEnabled(true)
 	}
 
 	if hostsChanged {
@@ -953,6 +967,14 @@ func (m *app) remoteSettingsFields(d *dialog, s *settingsState) []settingField {
 				return errors.New("Port must be between 1 and 65535")
 			}
 			c.RemoteServer.Port = p
+			return nil
+		},
+	}, settingField{
+		label:   "Relay SSH hosts to paired devices",
+		value:   strconv.FormatBool(c.RemoteServer.RelaySSHHosts),
+		choices: []string{"false", "true"},
+		set: func(v string) error {
+			c.RemoteServer.RelaySSHHosts = v == "true"
 			return nil
 		},
 	})

@@ -23,7 +23,7 @@ import (
 
 var settingsRemoteSearch = [][]string{
 	{"This computer", "Workspace folders roots directories scan repositories choose"},
-	{"Share this computer", "Allow remote connections mTLS TLS port bind listen", "Local Network Interfaces Tailscale LAN Loopback Rescan", "Manual Bind Address 0.0.0.0", "Pairing Invite QR Fingerprint Copy Invite", "Paired Devices Revoke"},
+	{"Share this computer", "Allow remote connections mTLS TLS port bind listen relay SSH hosts mobile", "Local Network Interfaces Tailscale LAN Loopback Rescan", "Manual Bind Address 0.0.0.0", "Pairing Invite QR Fingerprint Copy Invite", "Paired Devices Revoke"},
 	{"Remote computers", "Add Computer Peer SSH macOS Windows Linux Reconnect Upgrade"},
 }
 
@@ -488,6 +488,25 @@ func settingsRemote(read func() *ViewModel, palette settingsPalette, act Actions
 									})
 									ui.Show(func() bool { return read().RemoteServer.LastError != "" }, func() {
 										settingsErrorStrip(palette, func() string { return read().RemoteServer.LastError })
+									})
+
+									// Single-hop SSH relay opt-in for paired mobile devices
+									relayOn := func() bool {
+										vm := read()
+										if vm.Config != nil {
+											return vm.Config.RemoteServer.RelaySSHHosts
+										}
+										return vm.RemoteServer.RelaySSHHosts
+									}
+									settingsHairline(palette)
+									settingsRow(palette, "Relay connected SSH hosts", func() string {
+										return "Let paired devices access Linux SSH hosts connected from this computer (single-hop)."
+									}, func() {
+										settingsToggleSwitch(palette, "Relay connected SSH hosts",
+											relayOn,
+											func() bool { return busy() || act.TogglePeerRelay == nil },
+											func() { act.TogglePeerRelay(!relayOn()) },
+										)
 									})
 
 									// Collapsible: Network & port

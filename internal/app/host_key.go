@@ -43,6 +43,8 @@ type HostMeta struct {
 	ProtocolVersion int
 	DaemonManaged   string
 	Address         string
+	RelayParentID   string
+	RelayParentName string
 }
 
 // IsVersionBehind reports whether m.Version is a valid semver strictly older than localVer.
@@ -85,6 +87,7 @@ type HostSession struct {
 	LastError      string
 	Services       *Services
 	Repos          []model.RepoSummary
+	ScanGen        uint64
 	Watcher        *WatcherCoordinator
 	HealthStatus   map[string]model.HealthStatus
 	RepoOperations map[string]model.RepoOperationKind

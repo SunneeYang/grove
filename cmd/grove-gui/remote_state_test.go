@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +17,7 @@ import (
 	"grove/internal/core/eventbus"
 	"grove/internal/core/gitexec"
 	"grove/internal/remote/peer"
+	"grove/internal/remote/rpc"
 	remoteruntime "grove/internal/remote/runtime"
 	"grove/internal/remote/server"
 	"grove/internal/remote/ssh"
@@ -533,5 +536,295 @@ func TestSSHTerminalCommand(t *testing.T) {
 	name, args = sshTerminalCommand("linux", "Ghostty", "dev", "/home/dev/my repo")
 	if name != "ghostty" || !slices.Equal(args, []string{"-e", "ssh", "-t", "--", "dev", wantRemote}) {
 		t.Fatalf("linux ghostty = %q %q", name, args)
+	}
+}
+
+type offlineSSHRunner struct{}
+
+func (offlineSSHRunner) Run(_ context.Context, _ string, _ []string, _ io.Reader) (ssh.CommandResult, error) {
+	return ssh.CommandResult{}, errors.New("offline test ssh stub")
+}
+
+func (offlineSSHRunner) Start(_ context.Context, _ string, _ []string) (*ssh.SessionPipe, error) {
+	return nil, errors.New("offline test ssh stub")
+}
+
+func TestTogglePeerRelayOffDuringWorkspaceSaveStaysDisabled(t *testing.T) {
+	ws1, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	authDir := filepath.Join(t.TempDir(), "auth")
+
+	cfg := config.Default()
+	cfg.Roots = []string{ws1}
+	cfg.RemoteServer.Enabled = true
+	cfg.RemoteServer.ListenAddrs = []string{"127.0.0.1:0"}
+	cfg.RemoteServer.RelaySSHHosts = true
+	cfg.Hosts = []config.HostConfig{{
+		ID:             "dev",
+		Name:           "Linux Dev",
+		Kind:           config.HostKindSSH,
+		Enabled:        true,
+		SSHTarget:      "dev@linux-dev",
+		AllowAutoStart: true,
+	}}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	bus := eventbus.New()
+	svcs := app.NewServices(cfg, bus)
+	ctrl := newControllerWithServices(cfg, bus, svcs, cfgPath, nil, nil, func(opts *remoteruntime.Options) {
+		opts.AuthStoreDir = authDir
+		opts.PeerStatusPollInterval = time.Hour
+		opts.BootstrapperFactory = func() *ssh.Bootstrapper {
+			return &ssh.Bootstrapper{Runner: offlineSSHRunner{}, ClientVersion: "0.7.0"}
+		}
+	})
+	t.Cleanup(ctrl.Close)
+
+	waitForVM(t, ctrl, "peer server running with relay enabled", func(vm views.ViewModel) bool {
+		return vm.RemoteServer.Running && vm.RemoteServer.RelaySSHHosts
+	})
+	if got := ctrl.remoteMgr.ListRelayHosts(); len(got) != 1 || got[0].ID != "dev" {
+		t.Fatalf("initial ListRelayHosts = %+v, want [dev]", got)
+	}
+
+	act := ctrl.Actions()
+	for i := range 5 {
+		// Re-enable relay on iterations > 0 so we exercise the exact race multiple times.
+		if i > 0 {
+			act.TogglePeerRelay(true)
+			if got := ctrl.remoteMgr.ListRelayHosts(); len(got) != 1 {
+				t.Fatalf("iter %d: expected relay re-enabled, got %+v", i, got)
+			}
+		}
+
+		// Capture stale draft with RelaySSHHosts=true, change local workspace root,
+		// trigger SaveConfig(..., SettingsHosts, true), and immediately toggle relay OFF.
+		staleDraft := ctrl.Snapshot().Config.Clone()
+		if !staleDraft.RemoteServer.RelaySSHHosts {
+			t.Fatalf("iter %d: expected stale draft to start with RelaySSHHosts=true", i)
+		}
+		if i%2 == 0 {
+			staleDraft.Roots = []string{ws2}
+		} else {
+			staleDraft.Roots = []string{ws1, ws2}
+		}
+
+		if err := act.SaveConfig(staleDraft, views.SettingsHosts, true); err != nil {
+			t.Fatalf("iter %d: SaveConfig failed: %v", i, err)
+		}
+		act.TogglePeerRelay(false)
+
+		ctrl.mu.Lock()
+		ctrl.flushSettingsLocked()
+		ctrl.mu.Unlock()
+
+		vm := ctrl.Snapshot()
+		if vm.RemoteServer.RelaySSHHosts {
+			t.Fatalf("iter %d: vm.RemoteServer.RelaySSHHosts reverted to true after workspace save", i)
+		}
+		if vm.Config.RemoteServer.RelaySSHHosts {
+			t.Fatalf("iter %d: vm.Config.RemoteServer.RelaySSHHosts reverted to true after workspace save", i)
+		}
+		if got := ctrl.remoteMgr.ListRelayHosts(); len(got) != 0 {
+			t.Fatalf("iter %d: runtime ListRelayHosts restored %+v after relay disabled", i, got)
+		}
+		loaded, err := config.Load(cfgPath)
+		if err != nil {
+			t.Fatalf("iter %d: config.Load: %v", i, err)
+		}
+		if loaded.RemoteServer.RelaySSHHosts {
+			t.Fatalf("iter %d: on-disk config.toml reverted relay_ssh_hosts to true", i)
+		}
+		if !slices.Equal(loaded.Roots, staleDraft.Roots) {
+			t.Fatalf("iter %d: saved Roots = %v, want %v", i, loaded.Roots, staleDraft.Roots)
+		}
+	}
+}
+
+func TestWorkspaceSaveDoesNotRestoreDisabledOrRemovedSSHHost(t *testing.T) {
+	for _, action := range []string{"disable", "remove"} {
+		t.Run(action, func(t *testing.T) {
+			ws1, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ws2, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfgPath := filepath.Join(t.TempDir(), "config.toml")
+			authDir := filepath.Join(t.TempDir(), "auth")
+
+			cfg := config.Default()
+			cfg.Roots = []string{ws1}
+			cfg.RemoteServer.Enabled = true
+			cfg.RemoteServer.ListenAddrs = []string{"127.0.0.1:0"}
+			cfg.RemoteServer.RelaySSHHosts = true
+			cfg.Hosts = []config.HostConfig{{
+				ID:             "dev",
+				Name:           "Linux Dev",
+				Kind:           config.HostKindSSH,
+				Enabled:        true,
+				SSHTarget:      "dev@linux-dev",
+				AllowAutoStart: true,
+			}}
+			if err := config.Save(cfgPath, cfg); err != nil {
+				t.Fatal(err)
+			}
+
+			bus := eventbus.New()
+			svcs := app.NewServices(cfg, bus)
+			ctrl := newControllerWithServices(cfg, bus, svcs, cfgPath, nil, nil, func(opts *remoteruntime.Options) {
+				opts.AuthStoreDir = authDir
+				opts.PeerStatusPollInterval = time.Hour
+				opts.BootstrapperFactory = func() *ssh.Bootstrapper {
+					return &ssh.Bootstrapper{Runner: offlineSSHRunner{}, ClientVersion: "0.7.0"}
+				}
+			})
+			t.Cleanup(ctrl.Close)
+
+			waitForVM(t, ctrl, "peer server running with relay enabled", func(vm views.ViewModel) bool {
+				return vm.RemoteServer.Running && vm.RemoteServer.RelaySSHHosts
+			})
+			if got := ctrl.remoteMgr.ListRelayHosts(); len(got) != 1 || got[0].ID != "dev" {
+				t.Fatalf("initial ListRelayHosts = %+v, want [dev]", got)
+			}
+
+			act := ctrl.Actions()
+			draft := ctrl.Snapshot().Config.Clone()
+			draft.Roots = []string{ws2}
+			if err := act.SaveConfig(draft, views.SettingsHosts, true); err != nil {
+				t.Fatalf("SaveConfig: %v", err)
+			}
+			if action == "disable" {
+				act.ToggleRemoteHostEnabled("dev", false)
+			} else {
+				act.RemoveRemoteHost("dev")
+			}
+
+			ctrl.mu.Lock()
+			ctrl.flushSettingsLocked()
+			ctrl.mu.Unlock()
+
+			vm := ctrl.Snapshot()
+			loaded, err := config.Load(cfgPath)
+			if err != nil {
+				t.Fatalf("config.Load: %v", err)
+			}
+			if !slices.Equal(loaded.Roots, []string{ws2}) {
+				t.Fatalf("saved Roots = %v, want [%s]", loaded.Roots, ws2)
+			}
+			if action == "disable" {
+				if len(vm.Config.Hosts) != 1 || vm.Config.Hosts[0].Enabled {
+					t.Fatalf("VM restored disabled host: %+v", vm.Config.Hosts)
+				}
+				if len(loaded.Hosts) != 1 || loaded.Hosts[0].Enabled {
+					t.Fatalf("disk config restored disabled host: %+v", loaded.Hosts)
+				}
+			} else {
+				if len(vm.Config.Hosts) != 0 {
+					t.Fatalf("VM restored removed host: %+v", vm.Config.Hosts)
+				}
+				if len(loaded.Hosts) != 0 {
+					t.Fatalf("disk config restored removed host: %+v", loaded.Hosts)
+				}
+			}
+			if got := ctrl.remoteMgr.ListRelayHosts(); len(got) != 0 {
+				t.Fatalf("ListRelayHosts still advertises revoked host: %+v", got)
+			}
+			if _, err := ctrl.remoteMgr.ResolveRelayHost("dev"); !errors.Is(err, rpc.ErrPermissionDenied) {
+				t.Fatalf("ResolveRelayHost(dev) = %v, want ErrPermissionDenied", err)
+			}
+		})
+	}
+}
+
+func TestToggleRemoteServerOffDuringWorkspaceSaveNeverRestartsPeerHost(t *testing.T) {
+	ws1, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	authDir := filepath.Join(t.TempDir(), "auth")
+
+	cfg := config.Default()
+	cfg.Roots = []string{ws1}
+	cfg.RemoteServer.Enabled = true
+	cfg.RemoteServer.ListenAddrs = []string{"127.0.0.1:0"}
+	cfg.RemoteServer.RelaySSHHosts = true
+	cfg.Hosts = []config.HostConfig{{
+		ID:             "dev",
+		Name:           "Linux Dev",
+		Kind:           config.HostKindSSH,
+		Enabled:        true,
+		SSHTarget:      "dev@linux-dev",
+		AllowAutoStart: true,
+	}}
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	bus := eventbus.New()
+	svcs := app.NewServices(cfg, bus)
+	ctrl := newControllerWithServices(cfg, bus, svcs, cfgPath, nil, nil, func(opts *remoteruntime.Options) {
+		opts.AuthStoreDir = authDir
+		opts.PeerStatusPollInterval = time.Hour
+		opts.BootstrapperFactory = func() *ssh.Bootstrapper {
+			return &ssh.Bootstrapper{Runner: offlineSSHRunner{}, ClientVersion: "0.7.0"}
+		}
+	})
+	t.Cleanup(ctrl.Close)
+
+	waitForVM(t, ctrl, "peer server running", func(vm views.ViewModel) bool {
+		return vm.RemoteServer.Running && vm.RemoteServer.RelaySSHHosts
+	})
+	act := ctrl.Actions()
+
+	draft := ctrl.Snapshot().Config.Clone()
+	draft.Roots = []string{ws2}
+	if err := act.SaveConfig(draft, views.SettingsHosts, true); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	act.ToggleRemoteServer(false)
+	waitForVM(t, ctrl, "peer server stopped", func(vm views.ViewModel) bool {
+		return !vm.RemoteServer.Busy && !vm.RemoteServer.Running
+	})
+
+	ctrl.mu.Lock()
+	ctrl.flushSettingsLocked()
+	ctrl.mu.Unlock()
+
+	// Even a late general sync with an older enabled snapshot MUST NOT restart PeerHost.
+	ctrl.remoteMgr.SyncConfigPreservingRemoteServer(&draft)
+
+	if st := ctrl.remoteMgr.PeerServerStatus(); st.Running {
+		t.Fatalf("PeerHost restarted after ToggleRemoteServer(false): %+v", st)
+	}
+	vm := ctrl.Snapshot()
+	if vm.RemoteServer.Running || vm.Config.RemoteServer.Enabled {
+		t.Fatalf("VM still reports sharing enabled: running=%v cfg.enabled=%v", vm.RemoteServer.Running, vm.Config.RemoteServer.Enabled)
+	}
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if loaded.RemoteServer.Enabled {
+		t.Fatalf("disk config.toml reverted RemoteServer.Enabled to true")
+	}
+	if !slices.Equal(loaded.Roots, []string{ws2}) {
+		t.Fatalf("saved Roots = %v, want [%s]", loaded.Roots, ws2)
 	}
 }

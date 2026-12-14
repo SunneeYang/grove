@@ -75,6 +75,8 @@ type Controller struct {
 	savingConfig    chan struct{}
 	pendingConfig   *settingsSave
 	configRevision  uint64
+	remoteSyncMu    sync.Mutex
+	relayToggleMu   sync.Mutex
 	layoutSave      *time.Timer
 	discoveringApps bool
 	pendingRescan   bool
@@ -1086,6 +1088,7 @@ func (c *Controller) Actions() views.Actions {
 		ProbeSSHHost:            c.probeSSHHost,
 		SubmitSSHConsent:        c.submitSSHConsent,
 		ToggleRemoteServer:      c.toggleRemoteServer,
+		TogglePeerRelay:         c.togglePeerRelay,
 		RescanRemoteInterfaces:  c.rescanRemoteInterfaces,
 		SaveRemoteServer:        c.saveRemoteServerConfig,
 		GeneratePairingInvite:   c.generatePairingInvite,

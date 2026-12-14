@@ -350,7 +350,13 @@ func renderHostDetailSheet(p theme.Palette, st *UIState, state mobile.State, act
 		statusDot(p, h.Status)
 		ui.Text(HostStatusLabel(h)).Style(s.Font(theme.FontMono), s.FontSize(12.5), s.TextColor(p.TextPrimary))
 	})
-	if addr != "" {
+	if h.Meta.RelayParentID != "" {
+		parent := h.Meta.RelayParentName
+		if parent == "" {
+			parent = h.Meta.RelayParentID
+		}
+		ui.Text(fmt.Sprintf("通过 %s 单跳中继（依赖该电脑保持在线并连接 SSH）", parent)).Style(s.FontSize(12), s.TextColor(p.TextMuted))
+	} else if addr != "" {
 		ui.Text(addr).Style(s.Font(theme.FontMono), s.FontSize(12), s.TextColor(p.TextMuted))
 	}
 	if h.LastError != "" {
@@ -373,9 +379,11 @@ func renderHostDetailSheet(p theme.Palette, st *UIState, state mobile.State, act
 		}
 		st.CloseAllSheets()
 	})
-	sheetItemRow(p, icTrash, "移除这台电脑…", "删除本机保存的配对凭证", false, true, false, nil, func() {
-		st.PushSheet(SheetRemoveHostConfirm, st.CapturedTarget)
-	})
+	if h.Meta.RelayParentID == "" {
+		sheetItemRow(p, icTrash, "移除这台电脑…", "删除本机保存的配对凭证", false, true, false, nil, func() {
+			st.PushSheet(SheetRemoveHostConfirm, st.CapturedTarget)
+		})
+	}
 }
 
 func renderCreateBranchSheet(p theme.Palette, read func() mobile.State, act mobile.Actions, st *UIState) {

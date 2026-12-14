@@ -73,6 +73,8 @@ func (m *Manager) UpgradeHost(ctx context.Context, hostID string) error {
 	if oldSess != nil {
 		_ = oldSess.Close()
 	}
+	m.closePeerRelaySessions(hostID)
+	m.broadcastRelayHosts()
 	m.notifyHostsChanged()
 
 	bs := m.newBootstrapper(m.callbacks.SSHConsent)

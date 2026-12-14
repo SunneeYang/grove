@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	DefaultMaxConns            = 8
-	DefaultHandshakeRateLimit  = 20
+	DefaultMaxConns            = 32
+	DefaultHandshakeRateLimit  = 40
 	DefaultHandshakeRateWindow = 10 * time.Second
 	DefaultPairingTimeout      = 5 * time.Second
 	defaultHandshakeTimeout    = 10 * time.Second

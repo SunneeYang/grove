@@ -154,8 +154,6 @@ func (m *Manager) RevokePairedClient(fingerprint string) (server.PeerHostStatus,
 		return server.PeerHostStatus{}, errPeerOnly
 	}
 	m.peerOpMu.Lock()
-	defer m.peerOpMu.Unlock()
-
 	m.mu.RLock()
 	ph := m.peerHost
 	m.mu.RUnlock()
@@ -169,6 +167,8 @@ func (m *Manager) RevokePairedClient(fingerprint string) (server.PeerHostStatus,
 		err = storeErr
 	}
 	st := m.PeerServerStatus()
+	m.peerOpMu.Unlock()
+
 	if err == nil {
 		m.notifyPeerServerChanged(st)
 	}
@@ -286,6 +286,7 @@ func (m *Manager) ensurePeerHost() (*server.PeerHost, error) {
 		ServerName:      LocalHostDisplayName(),
 		Version:         m.clientVersion,
 		FallbackAskPass: fallbackAskPass,
+		RelayProvider:   m,
 	})
 	if err != nil {
 		return nil, err
@@ -310,10 +311,10 @@ func (m *Manager) ensurePeerHost() (*server.PeerHost, error) {
 
 func (m *Manager) startOrReconfigurePeerServer(port int, listenAddrs []string, updateConfig bool) (server.PeerHostStatus, error) {
 	m.peerOpMu.Lock()
-	defer m.peerOpMu.Unlock()
-
 	if port < 0 || port > 65535 {
-		return m.PeerServerStatus(), errors.New("port must be between 1 and 65535")
+		st := m.PeerServerStatus()
+		m.peerOpMu.Unlock()
+		return st, errors.New("port must be between 1 and 65535")
 	}
 	defaultPort := port
 	if defaultPort == 0 {
@@ -321,7 +322,9 @@ func (m *Manager) startOrReconfigurePeerServer(port int, listenAddrs []string, u
 	}
 	cleaned, err := cleanBindAddresses(listenAddrs, defaultPort)
 	if err != nil {
-		return m.PeerServerStatus(), err
+		st := m.PeerServerStatus()
+		m.peerOpMu.Unlock()
+		return st, err
 	}
 	if len(cleaned) == 0 {
 		if ifaces, scanErr := netscan.Scan(); scanErr == nil && len(ifaces) > 0 {
@@ -329,12 +332,15 @@ func (m *Manager) startOrReconfigurePeerServer(port int, listenAddrs []string, u
 		}
 	}
 	if len(cleaned) == 0 {
-		return m.PeerServerStatus(), errors.New("select at least one local listen address before enabling remote access")
+		st := m.PeerServerStatus()
+		m.peerOpMu.Unlock()
+		return st, errors.New("select at least one local listen address before enabling remote access")
 	}
 
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
+		m.peerOpMu.Unlock()
 		return server.PeerHostStatus{}, context.Canceled
 	}
 	if updateConfig {
@@ -347,7 +353,9 @@ func (m *Manager) startOrReconfigurePeerServer(port int, listenAddrs []string, u
 
 	ph, err := m.ensurePeerHost()
 	if err != nil {
-		return m.PeerServerStatus(), err
+		st := m.PeerServerStatus()
+		m.peerOpMu.Unlock()
+		return st, err
 	}
 	_ = ph.UpdateRoots(roots)
 
@@ -359,14 +367,14 @@ func (m *Manager) startOrReconfigurePeerServer(port int, listenAddrs []string, u
 	} else {
 		m.stopPeerStatusPoller()
 	}
+	m.peerOpMu.Unlock()
+
 	m.notifyPeerServerChanged(st)
 	return st, startErr
 }
 
 func (m *Manager) stopPeerServer(notify bool) (server.PeerHostStatus, error) {
 	m.peerOpMu.Lock()
-	defer m.peerOpMu.Unlock()
-
 	m.stopPeerStatusPoller()
 
 	m.mu.RLock()
@@ -378,6 +386,8 @@ func (m *Manager) stopPeerServer(notify bool) (server.PeerHostStatus, error) {
 		stopErr = ph.Stop()
 	}
 	st := m.PeerServerStatus()
+	m.peerOpMu.Unlock()
+
 	if notify {
 		m.notifyPeerServerChanged(st)
 	}
@@ -460,14 +470,15 @@ func (m *Manager) runPeerHostLoop(ctx context.Context, rt *hostRuntime, hc confi
 			hostBus := eventbus.New()
 			hostName := cmp.Or(strings.TrimSpace(hc.Name), hc.ID)
 			sess, svcs, err := client.NewServices(rpcConn, client.ClientOptions{
-				HostID:        hc.ID,
-				HostName:      hostName,
-				HostKind:      app.HostKindPeer,
-				Address:       hc.Address,
-				ClientVersion: m.clientVersion,
-				ClientName:    LocalHostDisplayName(),
-				Roots:         hc.Roots,
-				Bus:           hostBus,
+				HostID:               hc.ID,
+				HostName:             hostName,
+				HostKind:             app.HostKindPeer,
+				Address:              hc.Address,
+				ClientVersion:        m.clientVersion,
+				ClientName:           LocalHostDisplayName(),
+				Roots:                hc.Roots,
+				EnableRelayDiscovery: m.remoteOnly,
+				Bus:                  hostBus,
 				OnWatcherChange: func(repoPath string) {
 					m.onWatcherChange(hc.ID, repoPath)
 				},

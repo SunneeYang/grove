@@ -665,7 +665,7 @@ func TestRemoteTUISSHConsentDialogsAndRemoteAskPass(t *testing.T) {
 	m.Update(<-msgs)
 	view := m.View()
 	assertViewSize(t, view, 100, 30)
-	assertContains(t, ansi.Strip(view), "SSH Binary Upload", "Linux Build Server", "linux/amd64", "~/.grove/bin/grove-v0.5.0", "Ed25519")
+	assertContains(t, ansi.Strip(view), "SSH Binary Upload", "Linux Build Server", "linux/amd64", "~/.grove/bin/grove-v0.5.0", "SHA-256")
 	keys(t, m, "enter")
 	if ok := <-uploadCh; !ok {
 		t.Fatal("expected upload confirmation == true on Enter")
@@ -970,4 +970,105 @@ func TestCLIHostSSHFailsClosedAndExecutesWhenAutoStartAllowed(t *testing.T) {
 
 	cleanOut := invoke(t, cfgPath, "clean", "--host", "linux-box", "--dry-run", "alpha")
 	assertContains(t, cleanOut, "◆ dirty-repo", "Dry run · planned actions")
+}
+
+func TestRemoteTUIToggleRelayUpdatesLiveManagerAndRevokesSessions(t *testing.T) {
+	_, m := appFixture(t, "")
+	m.width, m.height = 110, 36
+	m.cfg.RemoteServer.Enabled = true
+	m.cfg.RemoteServer.ListenAddrs = []string{"127.0.0.1:0"}
+	m.cfg.RemoteServer.RelaySSHHosts = false
+	m.cfg.Hosts = []config.HostConfig{{
+		ID:             "dev",
+		Name:           "Linux Dev",
+		Kind:           config.HostKindSSH,
+		Enabled:        true,
+		SSHTarget:      "dev@linux-dev",
+		AllowAutoStart: true,
+	}}
+	m.remoteMgr = remoteruntime.NewManager(remoteruntime.Options{
+		Config:                 m.cfg,
+		LocalServices:          m.svc,
+		LocalBus:               m.bus,
+		ClientVersion:          "0.7.0",
+		AuthStoreDir:           filepath.Join(t.TempDir(), "auth-tui-relay"),
+		PeerStatusPollInterval: time.Hour,
+	})
+	t.Cleanup(func() { m.remoteMgr.Close() })
+
+	st, err := m.remoteMgr.SetPeerServerEnabled(true, 0, []string{"127.0.0.1:0"})
+	if err != nil || !st.Running {
+		t.Fatalf("start PeerHost: status=%+v err=%v", st, err)
+	}
+	listenAddr := st.BindStatuses[0].Address
+
+	m.netscanFunc = func() ([]netscan.LocalInterface, error) {
+		return []netscan.LocalInterface{{IP: "127.0.0.1", InterfaceName: "lo0", Kind: netscan.NetKindLoopback, Label: "Loopback"}}, nil
+	}
+
+	// Initially relay is OFF -> ListRelayHosts must be empty.
+	if got := m.remoteMgr.ListRelayHosts(); len(got) != 0 {
+		t.Fatalf("expected empty ListRelayHosts when disabled, got %+v", got)
+	}
+
+	toggleRelayInTUI := func(want bool, alsoMutateHost bool) {
+		t.Helper()
+		drain(t, m, m.openSettings(settingsHosts))
+		m.dialog.settings.rail = false
+		s := m.dialog.settings
+		idx := -1
+		for i, f := range m.settingsFields(s) {
+			if f.label == "Relay SSH hosts to paired devices" {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			t.Fatalf("relay setting field missing: %+v", m.settingsFields(s))
+		}
+		s.index = idx
+		keys(t, m, " ")
+		if s.next.RemoteServer.RelaySSHHosts != want {
+			t.Fatalf("space toggle gave RelaySSHHosts=%v, want %v", s.next.RemoteServer.RelaySSHHosts, want)
+		}
+		if alsoMutateHost {
+			s.next.Hosts[0].Name = "Linux Dev Renamed"
+		}
+		drain(t, m, special(m, tea.KeyCtrlS))
+		if m.dialog != nil {
+			t.Fatalf("settings dialog stayed open: err=%v", m.dialog.err)
+		}
+	}
+
+	// 1. Toggle relay ON via TUI -> ListRelayHosts immediately advertises "dev" without restarting listener.
+	toggleRelayInTUI(true, false)
+	if got := m.remoteMgr.ListRelayHosts(); len(got) != 1 || got[0].ID != "dev" {
+		t.Fatalf("ListRelayHosts after TUI enable = %+v, want [dev]", got)
+	}
+	if cur := m.remoteMgr.PeerServerStatus(); !cur.Running || len(cur.BindStatuses) == 0 || cur.BindStatuses[0].Address != listenAddr {
+		t.Fatalf("toggling relay alone unexpectedly restarted listener: before=%s after=%+v", listenAddr, cur.BindStatuses)
+	}
+
+	// 2. Toggle relay OFF via TUI together with a host rename -> live Manager must stop advertising immediately.
+	toggleRelayInTUI(false, true)
+	if got := m.remoteMgr.ListRelayHosts(); len(got) != 0 {
+		t.Fatalf("ListRelayHosts after TUI disable = %+v, want empty", got)
+	}
+
+	// 3. Toggle relay ON then OFF together with a listener change -> hostsOnly must preserve RelaySSHHosts=false!
+	toggleRelayInTUI(true, false)
+	if got := m.remoteMgr.ListRelayHosts(); len(got) != 1 {
+		t.Fatalf("expected relay re-enabled, got %+v", got)
+	}
+	old := m.cfg.Clone()
+	next := m.cfg.Clone()
+	next.RemoteServer.RelaySSHHosts = false
+	next.RemoteServer.ListenAddrs = []string{"127.0.0.1:0"}
+	next.RemoteServer.Port = 29419
+	next.Hosts[0].Name = "Linux Dev Renamed 2"
+	cmd := m.applyRemoteConfigChanges(&old, &next)
+	drain(t, m, cmd)
+	if got := m.remoteMgr.ListRelayHosts(); len(got) != 0 {
+		t.Fatalf("ListRelayHosts after combined listener+host+relay-off save = %+v, want empty", got)
+	}
 }

@@ -22,6 +22,7 @@ const (
 	CapabilityDeflate  = "deflate"
 	// Only v2 unambiguously identifies the SlimFileDiff envelope.
 	CapabilitySlimWire = "slim_wire_v2"
+	CapabilityRelay    = "relay"
 
 	// MaxControlFrameBytes caps requests, cancellations, and events at 1 MiB.
 	MaxControlFrameBytes = 1 << 20
@@ -48,8 +49,9 @@ const (
 	MethodAskPassPrompt  = "askpass.Prompt"
 	MethodDaemonShutdown = "daemon.Shutdown"
 
-	TopicEvent   = "event"
-	TopicWatcher = "watcher"
+	TopicEvent      = "event"
+	TopicWatcher    = "watcher"
+	TopicRelayHosts = "relay_hosts"
 )
 
 // Wire error codes matching UI-checked sentinel and structured Git errors.
@@ -214,24 +216,44 @@ func DecodeError(w *WireError) error {
 	}
 }
 
+type RelayHostInfo struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	OS      string `json:"os,omitempty"`
+	Arch    string `json:"arch,omitempty"`
+	PathSep string `json:"path_sep,omitempty"`
+	Version string `json:"version,omitempty"`
+	Status  string `json:"status,omitempty"`
+	Online  bool   `json:"online"`
+}
+
+type RelayHostsEvent struct {
+	Seq   uint64          `json:"seq,omitempty"`
+	Hosts []RelayHostInfo `json:"hosts"`
+}
+
 type HelloRequest struct {
 	ProtocolVersion int      `json:"protocol_version"`
 	ClientVersion   string   `json:"client_version"`
 	ClientName      string   `json:"client_name,omitempty"`
 	Capabilities    []string `json:"capabilities,omitempty"`
 	Roots           []string `json:"roots,omitempty"`
+	TargetHostID    string   `json:"target_host_id,omitempty"`
 }
 
 type HelloResponse struct {
-	ProtocolVersion int      `json:"protocol_version"`
-	ServerVersion   string   `json:"server_version"`
-	HostOS          string   `json:"host_os"`
-	HostArch        string   `json:"host_arch"`
-	PathSep         string   `json:"path_sep"`
-	Hostname        string   `json:"hostname"`
-	DaemonManaged   string   `json:"daemon_managed,omitempty"`
-	Capabilities    []string `json:"capabilities,omitempty"`
-	Roots           []string `json:"roots,omitempty"`
+	ProtocolVersion int             `json:"protocol_version"`
+	ServerVersion   string          `json:"server_version"`
+	HostOS          string          `json:"host_os"`
+	HostArch        string          `json:"host_arch"`
+	PathSep         string          `json:"path_sep"`
+	Hostname        string          `json:"hostname"`
+	DaemonManaged   string          `json:"daemon_managed,omitempty"`
+	TargetHostID    string          `json:"target_host_id,omitempty"`
+	Capabilities    []string        `json:"capabilities,omitempty"`
+	Roots           []string        `json:"roots,omitempty"`
+	RelayHosts      []RelayHostInfo `json:"relay_hosts,omitempty"`
+	RelayHostsSeq   uint64          `json:"relay_hosts_seq,omitempty"`
 }
 
 type ProtocolInfo struct {
@@ -253,6 +275,28 @@ type AskPassPromptRequest struct {
 type AskPassPromptResponse struct {
 	Value     string `json:"value,omitempty"`
 	Cancelled bool   `json:"cancelled,omitempty"`
+}
+
+// AskPassFunc handles a causally bound AskPass prompt for a specific outbound RPC call.
+type AskPassFunc func(ctx context.Context, hostAction string, req gitexec.AskPassRequest) (gitexec.AskPassResponse, error)
+
+type askPassFuncKey struct{}
+
+// WithAskPassFunc attaches a per-call AskPass handler to ctx so relayed RPCs route prompts back to the caller.
+func WithAskPassFunc(ctx context.Context, fn AskPassFunc) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, askPassFuncKey{}, fn)
+}
+
+// AskPassFuncFromContext extracts any per-call AskPass override attached by WithAskPassFunc.
+func AskPassFuncFromContext(ctx context.Context) AskPassFunc {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(askPassFuncKey{}).(AskPassFunc)
+	return fn
 }
 
 type DaemonShutdownRequest struct {

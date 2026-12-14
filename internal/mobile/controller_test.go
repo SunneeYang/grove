@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	goRuntime "runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -21,7 +22,10 @@ import (
 	"grove/internal/core/gitexec"
 	"grove/internal/core/lfs"
 	"grove/internal/core/model"
+	"grove/internal/remote/peer"
+	"grove/internal/remote/rpc"
 	"grove/internal/remote/runtime"
+	"grove/internal/remote/server"
 )
 
 func TestMain(m *testing.M) {
@@ -503,5 +507,380 @@ func TestRejectUnknownPrompt(t *testing.T) {
 	resp, err := c.askPass(context.Background(), "fake", "test", "Push", gitexec.AskPassRequest{})
 	if err != nil || !resp.Cancelled || c.Snapshot().Prompt != nil {
 		t.Fatal("accepted an unsolicited prompt")
+	}
+}
+
+type stubControllerRelayProvider struct {
+	hosts  []rpc.RelayHostInfo
+	target server.RelayTarget
+}
+
+func (p *stubControllerRelayProvider) ListRelayHosts() []rpc.RelayHostInfo {
+	return slices.Clone(p.hosts)
+}
+
+func (p *stubControllerRelayProvider) ResolveRelayHost(targetID string) (server.RelayTarget, error) {
+	if targetID != p.target.ID {
+		return server.RelayTarget{}, rpc.ErrPermissionDenied
+	}
+	return p.target, nil
+}
+
+func TestRelayedHostPinPersistenceAndRemoveGuard(t *testing.T) {
+	if goRuntime.GOOS == "windows" {
+		t.Skip("relayed Linux SSH fixture uses POSIX local temp git repo paths")
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	// Prepare a real temp Git repo served through a PeerHost relay target so Controller
+	// exercises live selection + Pin on a dynamic relayed host (not in cfg.Hosts).
+	linuxRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	linuxRepo := filepath.Join(linuxRoot, "linux-app")
+	if err := os.MkdirAll(linuxRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runner := gitexec.NewRunner(2)
+	defer runner.Close()
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.name", "Grove Test"},
+		{"config", "user.email", "test@example.invalid"},
+	} {
+		if _, err := runner.Run(t.Context(), linuxRepo, args...); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(linuxRepo, "README.md"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Run(t.Context(), linuxRepo, "add", "README.md"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Run(t.Context(), linuxRepo, "commit", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+
+	linuxCfg := config.Default()
+	linuxCfg.Roots = []string{linuxRoot}
+	linuxBus := eventbus.New()
+	linuxSvcs := app.NewServices(linuxCfg, linuxBus)
+	defer linuxSvcs.Close()
+
+	macRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	macCfg := config.Default()
+	macCfg.Roots = []string{macRoot}
+	store, err := peer.OpenStore(filepath.Join(t.TempDir(), "peer-store"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ph, err := server.NewPeerHost(server.PeerHostConfig{
+		Config:     macCfg,
+		Store:      store,
+		ServerName: "Work Mac",
+		Version:    "0.7.0",
+		RelayProvider: &stubControllerRelayProvider{
+			hosts: []rpc.RelayHostInfo{{
+				ID:      "dev",
+				Name:    "Linux Dev",
+				OS:      "linux",
+				PathSep: "/",
+				Status:  string(app.HostOnline),
+				Online:  true,
+			}},
+			target: server.RelayTarget{
+				ID:       "dev",
+				Name:     "Linux Dev",
+				OS:       "linux",
+				PathSep:  "/",
+				Roots:    []string{linuxRoot},
+				Services: linuxSvcs,
+				Bus:      linuxBus,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ph.Close()
+	statuses, err := ph.Start([]string{"127.0.0.1:0"}, 0)
+	if err != nil || len(statuses) == 0 || !statuses[0].Active {
+		t.Fatalf("start PeerHost: statuses=%+v err=%v", statuses, err)
+	}
+	pw, err := ph.OpenPairingWindow(statuses[0].Address, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := t.TempDir()
+	c, err := Open(dataDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	c.Actions().Preview(pw.InviteURI)
+	inv := waitState(t, c, func(s State) bool { return s.Invitation != nil }).Invitation
+	c.Actions().Pair(inv.ID, "Work Mac", nil)
+
+	var parentID, relayHostID string
+	waitState(t, c, func(s State) bool {
+		if s.Busy != "" {
+			return false
+		}
+		for _, h := range s.Hosts {
+			if h.Meta.RelayParentID != "" && h.Status == app.HostOnline && len(h.Repos) == 1 {
+				parentID = h.Meta.RelayParentID
+				relayHostID = h.Meta.ID
+				return true
+			}
+		}
+		return false
+	})
+
+	// Select the relayed repo, then Pin it: selection MUST remain on relayKey (must not clear!).
+	relayKey := app.RepoKey{HostID: relayHostID, Path: linuxRepo}
+	c.Actions().Select(relayKey)
+	sSel := waitState(t, c, func(s State) bool {
+		return s.Target.Key == relayKey && !s.Loading && s.Busy == ""
+	})
+	if sSel.Target.Key != relayKey {
+		t.Fatalf("expected selected target %v, got %v", relayKey, sSel.Target.Key)
+	}
+
+	c.Actions().Pin(relayKey)
+	s := idle(t, c, false)
+	if !s.Pinned[relayKey] {
+		t.Fatalf("expected relayed repo %v to be pinned, got %+v", relayKey, s.Pinned)
+	}
+	if s.Target.Key != relayKey {
+		t.Fatalf("pinning relayed repo cleared active selection: got %v, want %v", s.Target.Key, relayKey)
+	}
+
+	// Inject malformed @relay: entries, a valid path containing ':', a trailing-space path, and literal host ID "relay".
+	colonPathKey := app.RepoKey{HostID: runtime.RelayHostID(parentID, "dev"), Path: "/work/repo:v2:test"}
+	spacePathKey := app.RepoKey{HostID: runtime.RelayHostID(parentID, "dev"), Path: "/work/repo "}
+	literalRelayIDKey := app.RepoKey{HostID: runtime.RelayHostID(parentID, "relay"), Path: "/work/app"}
+	c.mu.Lock()
+	c.cfg.Hosts[0].PinnedRepos = append(c.cfg.Hosts[0].PinnedRepos,
+		"@relay:",
+		"@relay:dev",
+		"@relay::/bad",
+		"@relay:dev:relative",
+		"@relay:relay:mac:dev:/nested",
+		"@relay:dev:/work/repo:v2:test",
+		"@relay:dev:/work/repo ",
+		"@relay:relay:/work/app",
+	)
+	if err := config.Save(c.path, &c.cfg); err != nil {
+		c.mu.Unlock()
+		t.Fatal(err)
+	}
+	c.mu.Unlock()
+
+	// Reopening controller must reload valid relayed pins (including literal target ID "relay", colons, and trailing spaces) and ignore malformed entries.
+	c.Close()
+	c2, err := Open(dataDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	pinned := c2.Snapshot().Pinned
+	if !pinned[relayKey] {
+		t.Fatalf("reloaded controller lost relayed pin %v: %+v", relayKey, pinned)
+	}
+	if !pinned[colonPathKey] {
+		t.Fatalf("reloaded controller lost colon-path relayed pin %v: %+v", colonPathKey, pinned)
+	}
+	if !pinned[spacePathKey] {
+		t.Fatalf("reloaded controller lost trailing-space relayed pin %v: %+v", spacePathKey, pinned)
+	}
+	if !pinned[literalRelayIDKey] {
+		t.Fatalf("reloaded controller lost literal 'relay' host ID pin %v: %+v", literalRelayIDKey, pinned)
+	}
+	for k := range pinned {
+		if k.HostID == parentID && strings.HasPrefix(k.Path, "@relay:") {
+			t.Fatalf("malformed @relay: entry leaked onto parent host pin: %+v", k)
+		}
+		if k != relayKey && k != colonPathKey && k != spacePathKey && k != literalRelayIDKey {
+			t.Fatalf("unexpected malformed pin loaded: %+v", k)
+		}
+	}
+
+	// Unpinning the trailing-space and literal "relay" ID relayed repos must match and remove them cleanly.
+	c2.Actions().Pin(spacePathKey)
+	sUnpin := idle(t, c2, false)
+	if sUnpin.Pinned[spacePathKey] {
+		t.Fatalf("failed to unpin trailing-space relayed repo %+v", spacePathKey)
+	}
+	c2.Actions().Pin(literalRelayIDKey)
+	sUnpin2 := idle(t, c2, false)
+	if sUnpin2.Pinned[literalRelayIDKey] {
+		t.Fatalf("failed to unpin literal 'relay' ID relayed repo %+v", literalRelayIDKey)
+	}
+
+	// Removing a relayed host directly must fail with a friendly error and keep the parent intact.
+	c2.Actions().RemoveHost(relayKey.HostID)
+	s2 := idle(t, c2, true)
+	if !strings.Contains(s2.Error, "中继主机") {
+		t.Fatalf("expected relayed remove error, got %q", s2.Error)
+	}
+	c2.mu.Lock()
+	hostCount := len(c2.cfg.Hosts)
+	c2.mu.Unlock()
+	if hostCount != 1 {
+		t.Fatalf("parent host was unexpectedly modified, count=%d", hostCount)
+	}
+}
+
+func TestRelayedOutsideRootWorktreeRecoversAfterPauseResume(t *testing.T) {
+	if goRuntime.GOOS == "windows" {
+		t.Skip("relayed Linux SSH fixture uses POSIX local temp git repo paths")
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	linuxRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsideRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	linuxRepo := filepath.Join(linuxRoot, "linux-app")
+	outsideWT := filepath.Join(outsideRoot, "linux-app-wt")
+	if err := os.MkdirAll(linuxRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runner := gitexec.NewRunner(2)
+	defer runner.Close()
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.name", "Grove Test"},
+		{"config", "user.email", "test@example.invalid"},
+	} {
+		if _, err := runner.Run(t.Context(), linuxRepo, args...); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(linuxRepo, "README.md"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Run(t.Context(), linuxRepo, "add", "README.md"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Run(t.Context(), linuxRepo, "commit", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.Run(t.Context(), linuxRepo, "worktree", "add", "-b", "feat/out", outsideWT); err != nil {
+		t.Fatalf("git worktree add: %v", err)
+	}
+
+	linuxCfg := config.Default()
+	linuxCfg.Roots = []string{linuxRoot}
+	linuxBus := eventbus.New()
+	linuxSvcs := app.NewServices(linuxCfg, linuxBus)
+	defer linuxSvcs.Close()
+
+	macCfg := config.Default()
+	macCfg.Roots = []string{t.TempDir()}
+	store, err := peer.OpenStore(filepath.Join(t.TempDir(), "peer-store-wt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ph, err := server.NewPeerHost(server.PeerHostConfig{
+		Config:     macCfg,
+		Store:      store,
+		ServerName: "Work Mac",
+		Version:    "0.7.0",
+		RelayProvider: &stubControllerRelayProvider{
+			hosts: []rpc.RelayHostInfo{{
+				ID:      "dev",
+				Name:    "Linux Dev",
+				OS:      "linux",
+				PathSep: "/",
+				Status:  string(app.HostOnline),
+				Online:  true,
+			}},
+			target: server.RelayTarget{
+				ID:       "dev",
+				Name:     "Linux Dev",
+				OS:       "linux",
+				PathSep:  "/",
+				Roots:    []string{linuxRoot},
+				Services: linuxSvcs,
+				Bus:      linuxBus,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ph.Close()
+	statuses, err := ph.Start([]string{"127.0.0.1:0"}, 0)
+	if err != nil || len(statuses) == 0 || !statuses[0].Active {
+		t.Fatalf("start PeerHost: %+v %v", statuses, err)
+	}
+	pw, err := ph.OpenPairingWindow(statuses[0].Address, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	c.Actions().Preview(pw.InviteURI)
+	inv := waitState(t, c, func(s State) bool { return s.Invitation != nil }).Invitation
+	c.Actions().Pair(inv.ID, "Work Mac", nil)
+
+	var relayHostID string
+	waitState(t, c, func(s State) bool {
+		for _, h := range s.Hosts {
+			if h.Meta.RelayParentID != "" && h.Status == app.HostOnline && len(h.Repos) == 1 && len(h.Repos[0].Worktrees) >= 2 {
+				relayHostID = h.Meta.ID
+				return true
+			}
+		}
+		return false
+	})
+
+	wtKey := app.RepoKey{HostID: relayHostID, Path: outsideWT}
+	c.Actions().Select(wtKey)
+	s0 := waitState(t, c, func(s State) bool {
+		return s.Target.Key == wtKey && !s.Loading && s.CanWrite && s.Error == ""
+	})
+	if !s0.CanWrite {
+		t.Fatalf("expected outside-root linked worktree to be writable, got %+v", s0)
+	}
+
+	// Pause and Resume: new relay session starts with empty knownWorktrees until initial ScanAll completes;
+	// Controller must recover cleanly instead of getting stuck on permission denied.
+	for range 3 {
+		c.Pause()
+		waitState(t, c, func(s State) bool {
+			for _, h := range s.Hosts {
+				if h.Meta.ID == relayHostID {
+					return h.Status == app.HostOffline
+				}
+			}
+			return false
+		})
+		c.ResumeNow()
+		sResumed := waitState(t, c, func(s State) bool {
+			return s.Target.Key == wtKey && !s.Loading && s.CanWrite && s.Error == ""
+		})
+		if !sResumed.CanWrite || sResumed.Error != "" {
+			t.Fatalf("outside-root worktree did not recover after Pause/Resume: %+v", sResumed)
+		}
 	}
 }

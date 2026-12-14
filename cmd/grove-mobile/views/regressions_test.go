@@ -1464,3 +1464,123 @@ func TestReposEmptyStatesByHostConnectivityAndFilter(t *testing.T) {
 		}
 	})
 }
+
+func TestRelayedHostSheetShowsRelaySubtitleAndHidesRemove(t *testing.T) {
+	relayID := runtime.RelayHostID("mac-1", "dev")
+	s0 := mobile.State{
+		Hosts: []runtime.HostSnapshot{
+			{
+				Meta:   app.HostMeta{ID: "mac-1", Name: "Work Mac", OS: "darwin", Kind: app.HostKindPeer, Address: "100.64.0.10:29418"},
+				Status: app.HostOnline,
+			},
+			{
+				Meta: app.HostMeta{
+					ID:              relayID,
+					Name:            "Linux Dev",
+					OS:              "linux",
+					Kind:            app.HostKindSSH,
+					Address:         "via Work Mac",
+					RelayParentID:   "mac-1",
+					RelayParentName: "Work Mac",
+				},
+				Status: app.HostOnline,
+			},
+		},
+	}
+	sig := ui.NewSignalFunc(s0, nil)
+	st := views.NewUIState(true)
+	st.OpenSheet(views.SheetHosts, mobile.Target{})
+	tt := ui.NewTester(func() {
+		views.Root(sig.Get, mobile.Actions{}, st, views.PlatformHooks{})
+	}, 390, 844)
+	tt.Frame()
+
+	if !tt.HasText("通过 Work Mac 中继") {
+		t.Fatal("expected relayed host subtitle '通过 Work Mac 中继' in hosts sheet")
+	}
+	if err := tt.Click("Linux Dev"); err != nil {
+		t.Fatalf("open relayed host detail: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("通过 Work Mac 单跳中继") {
+		t.Fatal("expected single-hop relay hint in host detail sheet")
+	}
+	if tt.HasText("移除这台电脑") {
+		t.Fatal("relayed host detail must not expose Remove Host action")
+	}
+}
+
+func TestRelayedLastRepoColdStartWaitsForParentMac(t *testing.T) {
+	relayID := runtime.RelayHostID("mac-1", "dev")
+	savedRelay := app.RepoKey{HostID: relayID, Path: "/srv/linux-app"}
+	otherMacRepo := app.RepoKey{HostID: "mac-2", Path: "/Users/mac2/other"}
+
+	// Frame 1: mac-2 is already online with repos, while mac-1 (parent of saved relay repo) is still connecting.
+	// UI must wait inside the startup grace window instead of immediately picking mac-2's fallback repo.
+	sCold := mobile.State{
+		Hosts: []runtime.HostSnapshot{
+			{
+				Meta:   app.HostMeta{ID: "mac-1", Name: "Work Mac", OS: "darwin", Kind: app.HostKindPeer},
+				Status: app.HostConnecting,
+			},
+			{
+				Meta:   app.HostMeta{ID: "mac-2", Name: "Home Mac", OS: "darwin", Kind: app.HostKindPeer},
+				Status: app.HostOnline,
+				Repos:  []model.RepoSummary{{Path: otherMacRepo.Path, Name: "other"}},
+			},
+		},
+	}
+	sig := ui.NewSignalFunc(sCold, nil)
+	st := views.NewUIState(true)
+	st.LastRepoKey.Set(savedRelay)
+
+	var selected []app.RepoKey
+	var diskSaves []app.RepoKey
+	st.OnSaveLastRepo = func(k app.RepoKey) error {
+		diskSaves = append(diskSaves, k)
+		return nil
+	}
+	act := mobile.Actions{
+		Select: func(k app.RepoKey) error { selected = append(selected, k); return nil },
+	}
+	tt := ui.NewTester(func() {
+		views.Root(sig.Get, act, st, views.PlatformHooks{})
+	}, 390, 844)
+	tt.Frame()
+
+	if len(selected) != 0 {
+		t.Fatalf("cold start picked fallback %+v while relay parent mac-1 was still connecting", selected)
+	}
+	if st.LastRepoKey.Peek() != savedRelay || len(diskSaves) != 0 {
+		t.Fatalf("cold start clobbered saved relay LastRepoKey: sig=%+v disk=%+v", st.LastRepoKey.Peek(), diskSaves)
+	}
+
+	// Frame 2: mac-1 comes online and discovers relay:mac-1:dev with the saved repo -> auto-selects savedRelay!
+	sReady := mobile.State{
+		Hosts: []runtime.HostSnapshot{
+			{
+				Meta:   app.HostMeta{ID: "mac-1", Name: "Work Mac", OS: "darwin", Kind: app.HostKindPeer},
+				Status: app.HostOnline,
+			},
+			{
+				Meta: app.HostMeta{
+					ID:              relayID,
+					Name:            "Linux Dev",
+					OS:              "linux",
+					Kind:            app.HostKindSSH,
+					RelayParentID:   "mac-1",
+					RelayParentName: "Work Mac",
+				},
+				Status: app.HostOnline,
+				Repos:  []model.RepoSummary{{Path: savedRelay.Path, Name: "linux-app"}},
+			},
+			sCold.Hosts[1],
+		},
+	}
+	sig.Set(sReady)
+	tt.Frame()
+
+	if len(selected) != 1 || selected[0] != savedRelay {
+		t.Fatalf("expected auto-select of %+v once relay parent connected, got %+v", savedRelay, selected)
+	}
+}

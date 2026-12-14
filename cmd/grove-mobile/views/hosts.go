@@ -25,7 +25,13 @@ func renderHostsSheetContent(p theme.Palette, st *UIState, state mobile.State, a
 				addr = h.Config.Address
 			}
 			sub := fmt.Sprintf("%s · %d 仓", HostStatusLabel(h), len(h.Repos))
-			if addr != "" {
+			if h.Meta.RelayParentID != "" {
+				parent := h.Meta.RelayParentName
+				if parent == "" {
+					parent = h.Meta.RelayParentID
+				}
+				sub = fmt.Sprintf("通过 %s 中继 · %s · %d 仓", parent, HostStatusLabel(h), len(h.Repos))
+			} else if addr != "" {
 				sub = fmt.Sprintf("%s · %s · %d 仓", addr, HostStatusLabel(h), len(h.Repos))
 			}
 			sheetItemRow(p, hostIcon(h.Meta.OS, h.Meta.Kind), HostDisplayName(h), sub, false, false, false, func() {

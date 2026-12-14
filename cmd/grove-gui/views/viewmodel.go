@@ -103,6 +103,7 @@ type HostSection struct {
 type RemoteServerState struct {
 	Supported          bool
 	Running            bool
+	RelaySSHHosts      bool
 	ServerFP           string
 	Port               int
 	ListenAddrs        []string
@@ -694,6 +695,7 @@ type Actions struct {
 	ProbeSSHHost            func(cfg config.HostConfig)
 	SubmitSSHConsent        func(id uint64, resp SSHConsentResponse)
 	ToggleRemoteServer      func(enabled bool)
+	TogglePeerRelay         func(enabled bool)
 	RescanRemoteInterfaces  func()
 	SaveRemoteServer        func(port int, listenAddrs []string)
 	GeneratePairingInvite   func(addr string)

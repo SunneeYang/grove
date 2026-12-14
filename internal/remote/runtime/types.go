@@ -28,6 +28,7 @@ type HostSnapshot struct {
 	RetryInSec     int
 	VersionBehind  bool
 	Repos          []model.RepoSummary
+	ScanGen        uint64
 	HealthStatus   map[string]model.HealthStatus
 	RepoOperations map[string]model.RepoOperationKind
 	IsLocal        bool
@@ -37,6 +38,8 @@ type HostSnapshot struct {
 type AskPassFunc func(ctx context.Context, hostID, hostName, hostAction string, req gitexec.AskPassRequest) (gitexec.AskPassResponse, error)
 
 // Callbacks decouples Manager notifications and interactive prompts from any UI framework.
+// OnHostsChanged is delivered asynchronously in order with coalesced snapshots and may safely
+// call Manager methods (including DisconnectHost and Close).
 type Callbacks struct {
 	OnHostsChanged      func(snapshots []HostSnapshot)
 	OnRepoChanged       func(hostID, repoPath string)

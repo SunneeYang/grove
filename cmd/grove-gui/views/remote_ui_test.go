@@ -898,6 +898,7 @@ func TestSettingsShareThisComputerCollapsedWhenOff(t *testing.T) {
 		},
 	}
 	state := ui.NewSignal(&vm)
+	var relayToggled []bool
 	act := Actions{
 		ToggleRemoteServer: func(enabled bool) {
 			next := *state.Peek()
@@ -907,23 +908,36 @@ func TestSettingsShareThisComputerCollapsedWhenOff(t *testing.T) {
 			next.RemoteServer.Running = enabled
 			state.Set(&next)
 		},
+		TogglePeerRelay: func(enabled bool) {
+			relayToggled = append(relayToggled, enabled)
+			next := *state.Peek()
+			nc := next.Config.Clone()
+			nc.RemoteServer.RelaySSHHosts = enabled
+			next.Config = &nc
+			next.RemoteServer.RelaySSHHosts = enabled
+			state.Set(&next)
+		},
 	}
 
 	tester := ui.NewTester(func() { LiveRoot(state, act, NewSplitState()) }, 1440, 840)
 	if !tester.HasText("Share this computer") || !tester.HasText("Off") {
 		t.Fatal("Share this computer compact row missing when off")
 	}
-	for _, hidden := range []string{"Listening Port", "Local Network Interfaces", "Manual Bind Address", "Generate Pairing Invite", "Network & port", "Paired devices"} {
+	for _, hidden := range []string{"Listening Port", "Local Network Interfaces", "Manual Bind Address", "Generate Pairing Invite", "Network & port", "Paired devices", "Relay connected SSH hosts"} {
 		if tester.HasText(hidden) {
 			t.Fatalf("Share this computer should collapse %q when off", hidden)
 		}
 	}
 
 	v6Click(t, tester, "Allow remote connections")
-	for _, shown := range []string{"Listening", "Generate Pairing Invite", "Network & port", "Paired devices"} {
+	for _, shown := range []string{"Listening", "Generate Pairing Invite", "Relay connected SSH hosts", "Network & port", "Paired devices"} {
 		if !tester.HasText(shown) {
 			t.Fatalf("Share this computer missing %q after turning on", shown)
 		}
+	}
+	v6Click(t, tester, "Relay connected SSH hosts")
+	if len(relayToggled) != 1 || !relayToggled[0] {
+		t.Fatalf("TogglePeerRelay got %v, want [true]", relayToggled)
 	}
 }
 

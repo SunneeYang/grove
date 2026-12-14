@@ -54,21 +54,29 @@ type Manager struct {
 	peerStore   *peer.Store
 	peerClient  *peer.Client
 
-	mu              sync.RWMutex
-	cfg             config.Config
-	localServices   *app.Services
-	localBus        *eventbus.Bus
-	hosts           *app.HostManager
-	hostRuntimes    map[string]*hostRuntime
-	remoteSessions  map[string]*client.Session
-	hostBuses       map[string]*eventbus.Bus
-	hostRetrySec    map[string]int
-	peerHost        *server.PeerHost
-	peerPollCancel  context.CancelFunc
-	peerPollGen     uint64
-	stopParentWatch func() bool
-	started         bool
-	closed          bool
+	mu                 sync.RWMutex
+	cfg                config.Config
+	localServices      *app.Services
+	localBus           *eventbus.Bus
+	hosts              *app.HostManager
+	hostRuntimes       map[string]*hostRuntime
+	remoteSessions     map[string]*client.Session
+	hostBuses          map[string]*eventbus.Bus
+	hostRetrySec       map[string]int
+	relayTargets       map[string]relayTargetState
+	relayOrder         map[string][]string
+	relayParentSeq     map[string]relayParentSeqState
+	relayPending       map[string]pendingRelayUpdate
+	relayWorkCh        chan struct{}
+	relayDialSem       chan struct{}
+	hostsNotifyCh      chan struct{}
+	hostsNotifyStarted bool
+	peerHost           *server.PeerHost
+	peerPollCancel     context.CancelFunc
+	peerPollGen        uint64
+	stopParentWatch    func() bool
+	started            bool
+	closed             bool
 
 	wg sync.WaitGroup
 }
@@ -134,6 +142,13 @@ func NewManager(opts Options) *Manager {
 		remoteSessions:      make(map[string]*client.Session),
 		hostBuses:           make(map[string]*eventbus.Bus),
 		hostRetrySec:        make(map[string]int),
+		relayTargets:        make(map[string]relayTargetState),
+		relayOrder:          make(map[string][]string),
+		relayParentSeq:      make(map[string]relayParentSeqState),
+		relayPending:        make(map[string]pendingRelayUpdate),
+		relayWorkCh:         make(chan struct{}, 1),
+		relayDialSem:        make(chan struct{}, 4),
+		hostsNotifyCh:       make(chan struct{}, 1),
 	}
 
 	for _, hc := range cfg.Hosts {
@@ -154,6 +169,9 @@ func (m *Manager) Start(ctx context.Context) {
 	if ctx != nil {
 		m.stopParentWatch = context.AfterFunc(ctx, m.cancel)
 	}
+	if m.remoteOnly {
+		m.goLocked(m.runRelayReconcileWorker)
+	}
 	cfg := m.cfg.Clone()
 	for _, hc := range cfg.Hosts {
 		if hc.Enabled {
@@ -170,7 +188,10 @@ func (m *Manager) Start(ctx context.Context) {
 }
 
 // Close stops all remote host loops, closes active remote sessions, stops PeerHost
-// and status pollers, and waits for all background goroutines to exit. Idempotent and race-free.
+// and status pollers, and waits for all internal worker goroutines to exit. Idempotent and race-free.
+// Note: OnHostsChanged callbacks run asynchronously on a coalesced dispatcher that is deliberately
+// excluded from Close's wait group so callbacks may safely call Close; an already-running callback
+// may finish shortly after Close returns.
 func (m *Manager) Close() {
 	m.mu.Lock()
 	if m.closed {
@@ -198,6 +219,8 @@ func (m *Manager) Close() {
 	}
 	clear(m.hostBuses)
 	clear(m.hostRetrySec)
+	clear(m.relayTargets)
+	clear(m.relayOrder)
 	ph := m.peerHost
 	m.peerHost = nil
 	m.mu.Unlock()
@@ -292,6 +315,17 @@ func (m *Manager) SetLocalOperations(ops map[string]model.RepoOperationKind) {
 // stops removed/disabled hosts, reconnects hosts whose connection parameters changed, and starts,
 // reconfigures, or stops the embedded PeerHost as needed.
 func (m *Manager) SyncConfig(cfg *config.Config) {
+	m.syncConfig(cfg, false)
+}
+
+// SyncConfigPreservingRemoteServer behaves like SyncConfig while keeping the runtime's
+// entire RemoteServer state (Enabled, Port, ListenAddrs, RelaySSHHosts) untouched, for UIs
+// whose PeerHost listener and relay switches are controlled exclusively via immediate actions.
+func (m *Manager) SyncConfigPreservingRemoteServer(cfg *config.Config) {
+	m.syncConfig(cfg, true)
+}
+
+func (m *Manager) syncConfig(cfg *config.Config, preserveRemoteServer bool) {
 	if cfg == nil {
 		return
 	}
@@ -302,6 +336,9 @@ func (m *Manager) SyncConfig(cfg *config.Config) {
 
 	var (
 		sessionsToClose  []*client.Session
+		relayCloseIDs    []string
+		relayChanged     bool
+		relayBroadcast   bool
 		hostsChanged     bool
 		rootsChanged     bool
 		remoteSrvChanged bool
@@ -317,9 +354,15 @@ func (m *Manager) SyncConfig(cfg *config.Config) {
 		return
 	}
 	old := m.cfg
+	if preserveRemoteServer {
+		next.RemoteServer = old.RemoteServer
+		next.RemoteServer.ListenAddrs = slices.Clone(old.RemoteServer.ListenAddrs)
+		nextRemoteServer = next.RemoteServer
+	}
 	oldRemoteEnabled = old.RemoteServer.Enabled
 	rootsChanged = !slices.Equal(old.Roots, next.Roots)
 	remoteSrvChanged = !remoteServerConfigEqual(old.RemoteServer, next.RemoteServer)
+	relayChanged = old.RemoteServer.RelaySSHHosts != next.RemoteServer.RelaySSHHosts
 	peerHostRef = m.peerHost
 
 	oldByID := make(map[string]config.HostConfig, len(old.Hosts))
@@ -334,10 +377,17 @@ func (m *Manager) SyncConfig(cfg *config.Config) {
 	m.cfg = next
 
 	// Remove hosts deleted from config.
-	for id := range oldByID {
+	for id, prev := range oldByID {
 		if _, exists := newByID[id]; !exists {
 			if sess := m.stopHostLocked(id); sess != nil {
 				sessionsToClose = append(sessionsToClose, sess)
+			}
+			if childSessions, hadChildren := m.stopRelayedChildrenLocked(id, true); hadChildren {
+				sessionsToClose = append(sessionsToClose, childSessions...)
+			}
+			if strings.EqualFold(strings.TrimSpace(prev.Kind), config.HostKindSSH) {
+				relayCloseIDs = append(relayCloseIDs, id)
+				relayBroadcast = true
 			}
 			m.hosts.Remove(id)
 			delete(m.hostRetrySec, id)
@@ -351,11 +401,15 @@ func (m *Manager) SyncConfig(cfg *config.Config) {
 		if hc.ID == "" || hc.ID == app.LocalHostID {
 			continue
 		}
+		isSSH := strings.EqualFold(strings.TrimSpace(hc.Kind), config.HostKindSSH)
 		prev, existed := oldByID[hc.ID]
 		if !existed {
 			m.registerConfiguredHostLocked(hc)
 			if hc.Enabled {
 				m.startHostLocked(hc)
+			}
+			if isSSH {
+				relayBroadcast = true
 			}
 			hostsChanged = true
 			continue
@@ -375,6 +429,14 @@ func (m *Manager) SyncConfig(cfg *config.Config) {
 				if sess := m.stopHostLocked(hc.ID); sess != nil {
 					sessionsToClose = append(sessionsToClose, sess)
 				}
+				if childSessions, _ := m.stopRelayedChildrenLocked(hc.ID, false); len(childSessions) > 0 {
+					sessionsToClose = append(sessionsToClose, childSessions...)
+				}
+				wasSSH := strings.EqualFold(strings.TrimSpace(prev.Kind), config.HostKindSSH)
+				if isSSH || wasSSH {
+					relayCloseIDs = append(relayCloseIDs, hc.ID)
+					relayBroadcast = true
+				}
 				delete(m.hostRetrySec, hc.ID)
 				delete(m.hostBuses, hc.ID)
 				m.hosts.Update(hc.ID, func(s *app.HostSession) {
@@ -389,6 +451,14 @@ func (m *Manager) SyncConfig(cfg *config.Config) {
 			if sess := m.stopHostLocked(hc.ID); sess != nil {
 				sessionsToClose = append(sessionsToClose, sess)
 			}
+			if childSessions, _ := m.stopRelayedChildrenLocked(hc.ID, false); len(childSessions) > 0 {
+				sessionsToClose = append(sessionsToClose, childSessions...)
+			}
+			wasSSH := strings.EqualFold(strings.TrimSpace(prev.Kind), config.HostKindSSH)
+			if isSSH || wasSSH {
+				relayCloseIDs = append(relayCloseIDs, hc.ID)
+				relayBroadcast = true
+			}
 			delete(m.hostRetrySec, hc.ID)
 			delete(m.hostBuses, hc.ID)
 			m.hosts.Update(hc.ID, func(s *app.HostSession) {
@@ -399,11 +469,15 @@ func (m *Manager) SyncConfig(cfg *config.Config) {
 			m.startHostLocked(hc)
 			hostsChanged = true
 		} else if prev.Name != hc.Name {
+			if isSSH {
+				relayBroadcast = true
+			}
 			hostsChanged = true
 		}
 	}
 	if !hostsChanged && !hostOrderEqual(old.Hosts, next.Hosts) {
 		hostsChanged = true
+		relayBroadcast = true
 	}
 	m.mu.Unlock()
 
@@ -420,6 +494,16 @@ func (m *Manager) SyncConfig(cfg *config.Config) {
 		} else if oldRemoteEnabled || peerHostRef != nil {
 			_, _ = m.stopPeerServer(false)
 		}
+	}
+	if relayChanged && !nextRemoteServer.RelaySSHHosts {
+		m.closePeerRelaySessions("")
+	} else {
+		for _, rid := range relayCloseIDs {
+			m.closePeerRelaySessions(rid)
+		}
+	}
+	if relayChanged || relayBroadcast {
+		m.broadcastRelayHosts()
 	}
 	if hostsChanged {
 		m.notifyHostsChanged()
@@ -515,6 +599,10 @@ func (m *Manager) Snapshots() []HostSnapshot {
 		configured[i] = cloneHostConfig(h)
 	}
 	retryCopy := maps.Clone(m.hostRetrySec)
+	relayOrderCopy := make(map[string][]string, len(m.relayOrder))
+	for pid, rids := range m.relayOrder {
+		relayOrderCopy[pid] = slices.Clone(rids)
+	}
 	m.mu.RUnlock()
 
 	out := make([]HostSnapshot, 0, 1+len(configured))
@@ -527,6 +615,11 @@ func (m *Manager) Snapshots() []HostSnapshot {
 		}
 		if sess, ok := m.hosts.Get(hc.ID); ok {
 			out = append(out, m.buildSnapshot(sess, hc, retryCopy[hc.ID]))
+		}
+		for _, rid := range relayOrderCopy[hc.ID] {
+			if rsess, ok := m.hosts.Get(rid); ok {
+				out = append(out, m.buildSnapshot(rsess, config.HostConfig{}, retryCopy[rid]))
+			}
 		}
 	}
 	return out
@@ -557,6 +650,7 @@ func (m *Manager) buildSnapshot(sess *app.HostSession, hc config.HostConfig, ret
 		RetryInSec:     retrySec,
 		VersionBehind:  versionBehind,
 		Repos:          cloneRepoSummaries(sess.Repos),
+		ScanGen:        sess.ScanGen,
 		HealthStatus:   maps.Clone(sess.HealthStatus),
 		RepoOperations: maps.Clone(sess.RepoOperations),
 		IsLocal:        isLocal,
@@ -593,6 +687,7 @@ func (m *Manager) RefreshHost(ctx context.Context, hostID string) ([]model.RepoS
 			return
 		}
 		s.Repos = cloneRepoSummaries(repos)
+		s.ScanGen++
 		if ops != nil {
 			s.RepoOperations = ops
 		}
@@ -674,11 +769,53 @@ func (m *Manager) reconnect(hostID string, expected *client.Session) {
 		return
 	}
 	hc, ok := m.hostConfigLocked(hid)
-	if !ok || m.paused || (expected != nil && m.remoteSessions[hid] != expected) {
+	if !ok {
+		rel, isRelay := m.relayTargets[hid]
+		if !isRelay || m.paused || (expected != nil && m.remoteSessions[hid] != expected) {
+			m.mu.Unlock()
+			return
+		}
+		parentHC, parentOK := m.hostConfigLocked(rel.parentID)
+		if !parentOK || !parentHC.Enabled {
+			m.mu.Unlock()
+			return
+		}
+		parentSess := m.remoteSessions[rel.parentID]
+		if parentSess == nil {
+			parentID := rel.parentID
+			m.mu.Unlock()
+			m.reconnect(parentID, nil)
+			return
+		}
+		if !rel.info.Online || !slices.Contains(parentSess.Hello().Capabilities, rpc.CapabilityRelay) {
+			m.mu.Unlock()
+			return
+		}
+		rel.denied = false
+		m.relayTargets[hid] = rel
+		oldSess := m.stopHostLocked(hid)
+		delete(m.hostRetrySec, hid)
+		delete(m.hostBuses, hid)
+		m.hosts.Update(hid, func(s *app.HostSession) {
+			s.Services = nil
+			s.Status = app.HostConnecting
+			s.LastError = ""
+		})
+		m.startRelayedHostLocked(hid, parentHC, rel.parentName, rel.info)
+		m.mu.Unlock()
+		if oldSess != nil {
+			_ = oldSess.Close()
+		}
+		m.notifyHostsChanged()
+		return
+	}
+	if m.paused || (expected != nil && m.remoteSessions[hid] != expected) {
 		m.mu.Unlock()
 		return
 	}
 	oldSess := m.stopHostLocked(hid)
+	childSessions, _ := m.stopRelayedChildrenLocked(hid, false)
+	isSSH := strings.EqualFold(strings.TrimSpace(hc.Kind), config.HostKindSSH)
 	delete(m.hostRetrySec, hid)
 	delete(m.hostBuses, hid)
 	m.hosts.Update(hid, func(s *app.HostSession) {
@@ -691,6 +828,13 @@ func (m *Manager) reconnect(hostID string, expected *client.Session) {
 
 	if oldSess != nil {
 		_ = oldSess.Close()
+	}
+	for _, cs := range childSessions {
+		_ = cs.Close()
+	}
+	if isSSH {
+		m.closePeerRelaySessions(hid)
+		m.broadcastRelayHosts()
 	}
 	m.notifyHostsChanged()
 }
@@ -708,6 +852,8 @@ func (m *Manager) DisconnectHost(hostID string) {
 		return
 	}
 	oldSess := m.stopHostLocked(hid)
+	childSessions, _ := m.stopRelayedChildrenLocked(hid, false)
+	isSSH := m.isDirectSSHHostLocked(hid)
 	delete(m.hostRetrySec, hid)
 	delete(m.hostBuses, hid)
 	m.hosts.Update(hid, func(s *app.HostSession) {
@@ -719,6 +865,13 @@ func (m *Manager) DisconnectHost(hostID string) {
 
 	if oldSess != nil {
 		_ = oldSess.Close()
+	}
+	for _, cs := range childSessions {
+		_ = cs.Close()
+	}
+	if isSSH {
+		m.closePeerRelaySessions(hid)
+		m.broadcastRelayHosts()
 	}
 	m.notifyHostsChanged()
 }
@@ -806,11 +959,14 @@ func (m *Manager) onRemoteHostConnected(connectCtx context.Context, hostID strin
 	delete(m.hostRetrySec, hostID)
 
 	meta := sess.Meta()
+	isSSH := m.isDirectSSHHostLocked(hostID)
+	_, _, isRelay := ParseRelayHostID(hostID)
 	m.hosts.Update(hostID, func(s *app.HostSession) {
 		s.Meta = meta
 		s.Status = app.HostOnline
 		s.LastError = ""
 		s.Services = svcs
+		s.ScanGen = 0
 	})
 
 	// Subscribe to forwarded remote events for this session.
@@ -852,6 +1008,22 @@ func (m *Manager) onRemoteHostConnected(connectCtx context.Context, hostID strin
 	if oldSess != nil {
 		_ = oldSess.Close()
 	}
+	if isSSH {
+		if oldSess != nil {
+			m.closePeerRelaySessions(hostID)
+		}
+		m.broadcastRelayHosts()
+	}
+	if m.remoteOnly && !isRelay {
+		if slices.Contains(sess.Hello().Capabilities, rpc.CapabilityRelay) {
+			initialSeq, initial := sess.SetRelayHostsHandler(func(seq uint64, hosts []rpc.RelayHostInfo) {
+				m.enqueueRelayHosts(hostID, sess, seq, meta.Name, hosts)
+			})
+			m.reconcileRelayHosts(hostID, sess, initialSeq, meta.Name, initial, nil)
+		} else {
+			m.reconcileRelayHosts(hostID, sess, 0, meta.Name, nil, nil)
+		}
+	}
 	m.notifyHostsChanged()
 
 	// Perform initial scan for this host (updates Repos & RepoOperations).
@@ -878,6 +1050,8 @@ func (m *Manager) onRemoteHostDisconnected(hostID string, rt *hostRuntime, statu
 	oldSess = m.remoteSessions[hostID]
 	delete(m.remoteSessions, hostID)
 	delete(m.hostBuses, hostID)
+	childSessions, _ := m.stopRelayedChildrenLocked(hostID, false)
+	isSSH := m.isDirectSSHHostLocked(hostID)
 	if retrySec > 0 {
 		m.hostRetrySec[hostID] = retrySec
 	} else {
@@ -885,6 +1059,7 @@ func (m *Manager) onRemoteHostDisconnected(hostID string, rt *hostRuntime, statu
 	}
 	m.hosts.Update(hostID, func(s *app.HostSession) {
 		s.Services = nil
+		s.ScanGen = 0
 		s.Status = status
 		s.LastError = errMsg
 	})
@@ -892,6 +1067,13 @@ func (m *Manager) onRemoteHostDisconnected(hostID string, rt *hostRuntime, statu
 
 	if oldSess != nil {
 		_ = oldSess.Close()
+	}
+	for _, cs := range childSessions {
+		_ = cs.Close()
+	}
+	if isSSH {
+		m.closePeerRelaySessions(hostID)
+		m.broadcastRelayHosts()
 	}
 	m.notifyHostsChanged()
 }
@@ -953,6 +1135,7 @@ func (m *Manager) scanRemoteHost(ctx context.Context, hostID string, svcs *app.S
 			return
 		}
 		s.Repos = cloneRepoSummaries(repos)
+		s.ScanGen++
 		if ops != nil {
 			s.RepoOperations = ops
 		}
@@ -974,23 +1157,51 @@ func (m *Manager) makeAskPass(hostID, hostName string) client.AskPassHandler {
 }
 
 func (m *Manager) onWatcherChange(hostID, repoPath string) {
+	m.forwardRelayWatcher(hostID, repoPath)
 	if m.callbacks.OnRepoChanged != nil {
 		m.callbacks.OnRepoChanged(hostID, repoPath)
 	}
 }
 
 func (m *Manager) notifyHostsChanged() {
+	if m.callbacks.OnHostsChanged == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	if !m.hostsNotifyStarted {
+		m.hostsNotifyStarted = true
+		// Deliberately not tracked in m.wg so an OnHostsChanged callback that synchronously
+		// calls Manager.Close() can complete m.wg.Wait() without waiting on itself.
+		go m.runHostsNotifyWorker()
+	}
+	m.mu.Unlock()
+
+	select {
+	case m.hostsNotifyCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) runHostsNotifyWorker() {
 	cb := m.callbacks.OnHostsChanged
-	if cb == nil {
-		return
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-m.hostsNotifyCh:
+			m.mu.RLock()
+			closed := m.closed
+			m.mu.RUnlock()
+			if closed {
+				return
+			}
+			cb(m.Snapshots())
+		}
 	}
-	m.mu.RLock()
-	closed := m.closed
-	m.mu.RUnlock()
-	if closed {
-		return
-	}
-	cb(m.Snapshots())
 }
 
 func (m *Manager) notifyPeerServerChanged(status server.PeerHostStatus) {
@@ -1094,7 +1305,7 @@ func (m *Manager) Pause() {
 		}
 		delete(m.hostBuses, id)
 		delete(m.hostRetrySec, id)
-		m.hosts.Update(id, func(s *app.HostSession) { s.Services = nil; s.Status = app.HostOffline })
+		m.hosts.Update(id, func(s *app.HostSession) { s.Services = nil; s.ScanGen = 0; s.Status = app.HostOffline })
 	}
 	m.mu.Unlock()
 	m.notifyHostsChanged()
@@ -1127,5 +1338,14 @@ func (m *Manager) ResumeNow() {
 				m.reconnect(hc.ID, sess)
 			}
 		})
+	}
+	for rid, rel := range m.relayTargets {
+		parentSess := m.remoteSessions[rel.parentID]
+		if rel.denied || !rel.info.Online || parentSess == nil || !slices.Contains(parentSess.Hello().Capabilities, rpc.CapabilityRelay) || m.hostRuntimes[rid] != nil {
+			continue
+		}
+		if parentHC, ok := m.hostConfigLocked(rel.parentID); ok && parentHC.Enabled {
+			m.startRelayedHostLocked(rid, parentHC, rel.parentName, rel.info)
+		}
 	}
 }

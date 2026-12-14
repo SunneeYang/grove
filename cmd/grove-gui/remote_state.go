@@ -90,9 +90,10 @@ func (c *Controller) initMultiHostLocked(cfg *config.Config, localSvcs *app.Serv
 		c.vm.CollapsedHosts = make(map[string]bool)
 	}
 	c.vm.RemoteServer = views.RemoteServerState{
-		Supported:   runtime.GOOS == "darwin" || runtime.GOOS == "windows",
-		Port:        cmp.Or(cfg.RemoteServer.Port, config.DefaultRemoteServerPort),
-		ListenAddrs: slices.Clone(cfg.RemoteServer.ListenAddrs),
+		Supported:     runtime.GOOS == "darwin" || runtime.GOOS == "windows",
+		RelaySSHHosts: cfg.RemoteServer.RelaySSHHosts,
+		Port:          cmp.Or(cfg.RemoteServer.Port, config.DefaultRemoteServerPort),
+		ListenAddrs:   slices.Clone(cfg.RemoteServer.ListenAddrs),
 	}
 
 	opts := remoteruntime.Options{
@@ -401,6 +402,52 @@ func (c *Controller) toggleRemoteServer(enabled bool) {
 	})
 }
 
+func (c *Controller) syncRemoteConfig() {
+	if c.remoteMgr == nil {
+		return
+	}
+	c.remoteSyncMu.Lock()
+	defer c.remoteSyncMu.Unlock()
+	c.mu.Lock()
+	if c.vm.Config == nil {
+		c.mu.Unlock()
+		return
+	}
+	snap := c.vm.Config.Clone()
+	c.mu.Unlock()
+	// RemoteServer (Enabled, Port, ListenAddrs, RelaySSHHosts) is owned exclusively by immediate
+	// actions in remote_state.go so concurrent general config syncs can never restart a stopped
+	// PeerHost listener or momentarily re-authorize a revoked relay switch.
+	c.remoteMgr.SyncConfigPreservingRemoteServer(&snap)
+}
+
+func (c *Controller) togglePeerRelay(enabled bool) {
+	if c.remoteMgr == nil {
+		return
+	}
+	var updated bool
+	c.update(func() bool {
+		if c.vm.Config == nil {
+			return false
+		}
+		next := c.vm.Config.Clone()
+		next.RemoteServer.RelaySSHHosts = enabled
+		c.vm.RemoteServer.RelaySSHHosts = enabled
+		c.publishConfigLocked(&next)
+		c.queueConfigSaveLocked()
+		updated = true
+		return true
+	})
+	if updated {
+		c.relayToggleMu.Lock()
+		c.mu.Lock()
+		curEnabled := c.vm.Config != nil && c.vm.Config.RemoteServer.RelaySSHHosts
+		c.mu.Unlock()
+		c.remoteMgr.SetPeerRelayEnabled(curEnabled)
+		c.relayToggleMu.Unlock()
+	}
+}
+
 func (c *Controller) saveRemoteServerConfig(port int, listenAddrs []string) {
 	if c.remoteMgr == nil {
 		return
@@ -600,7 +647,6 @@ func (c *Controller) pairPeerHostWithRoots(inviteURI, displayName string, roots 
 			}
 			savedHost.Roots = slices.Clone(cleanedRoots)
 
-			var nextCfg config.Config
 			if c.update(func() bool {
 				next := c.vm.Config.Clone()
 				if slices.ContainsFunc(next.Hosts, func(h config.HostConfig) bool { return h.ID == savedHost.ID }) {
@@ -613,10 +659,9 @@ func (c *Controller) pairPeerHostWithRoots(inviteURI, displayName string, roots 
 					c.vm.AddComputer = nil
 				}
 				c.toastLocked(views.ToastSuccess, "Paired with "+savedHost.Name)
-				nextCfg = next
 				return true
 			}) {
-				c.remoteMgr.SyncConfig(&nextCfg)
+				c.syncRemoteConfig()
 			}
 		})
 		return true
@@ -639,10 +684,7 @@ func (c *Controller) savePeerHost(hostID, displayName string, roots []string) {
 		return
 	}
 
-	var (
-		nextCfg config.Config
-		saved   bool
-	)
+	var saved bool
 	c.update(func() bool {
 		next := c.vm.Config.Clone()
 		idx := slices.IndexFunc(next.Hosts, func(h config.HostConfig) bool { return h.ID == hostID })
@@ -666,12 +708,11 @@ func (c *Controller) savePeerHost(hostID, displayName string, roots []string) {
 			c.vm.AddComputer = nil
 		}
 		c.toastLocked(views.ToastSuccess, "Updated "+name)
-		nextCfg = next
 		saved = true
 		return true
 	})
 	if saved && c.remoteMgr != nil {
-		c.remoteMgr.SyncConfig(&nextCfg)
+		c.syncRemoteConfig()
 	}
 }
 
@@ -706,7 +747,6 @@ func (c *Controller) probeSSHHost(hcfg config.HostConfig) {
 			}
 
 			var (
-				nextCfg config.Config
 				updated bool
 				hostID  string
 			)
@@ -740,10 +780,9 @@ func (c *Controller) probeSSHHost(hcfg config.HostConfig) {
 				if c.vm.AddComputer != nil && (modalID == 0 || c.vm.AddComputer.ID == modalID) {
 					c.vm.AddComputer = nil
 				}
-				nextCfg = next
 				return true
 			}) {
-				c.remoteMgr.SyncConfig(&nextCfg)
+				c.syncRemoteConfig()
 				if updated {
 					c.remoteMgr.ReconnectHost(hostID)
 				}
@@ -776,7 +815,6 @@ func (c *Controller) removeRemoteHost(hostID string) {
 	if hostID == "" || hostID == app.LocalHostID {
 		return
 	}
-	var nextCfg config.Config
 	if c.update(func() bool {
 		next := c.vm.Config.Clone()
 		idx := slices.IndexFunc(next.Hosts, func(h config.HostConfig) bool { return h.ID == hostID })
@@ -814,10 +852,9 @@ func (c *Controller) removeRemoteHost(hostID string) {
 		c.vm.Hosts = c.buildHostSectionsLocked()
 		c.vm.SidebarRevision++
 		c.toastLocked(views.ToastInfo, "Removed "+cmp.Or(name, hostID))
-		nextCfg = next
 		return true
 	}) && c.remoteMgr != nil {
-		c.remoteMgr.SyncConfig(&nextCfg)
+		c.syncRemoteConfig()
 	}
 }
 
@@ -825,7 +862,6 @@ func (c *Controller) toggleRemoteHostEnabled(hostID string, enabled bool) {
 	if hostID == "" || hostID == app.LocalHostID {
 		return
 	}
-	var nextCfg config.Config
 	if c.update(func() bool {
 		next := c.vm.Config.Clone()
 		idx := slices.IndexFunc(next.Hosts, func(h config.HostConfig) bool { return h.ID == hostID })
@@ -835,10 +871,9 @@ func (c *Controller) toggleRemoteHostEnabled(hostID string, enabled bool) {
 		next.Hosts[idx].Enabled = enabled
 		c.publishConfigLocked(&next)
 		c.queueConfigSaveLocked()
-		nextCfg = next
 		return true
 	}) && c.remoteMgr != nil {
-		c.remoteMgr.SyncConfig(&nextCfg)
+		c.syncRemoteConfig()
 	}
 }
 
@@ -1578,7 +1613,7 @@ func (c *Controller) hideEntry(hostID, value string, isDir bool) {
 			oldSvcs.CloseReplaced(newSvcs)
 		}
 		if c.remoteMgr != nil {
-			c.remoteMgr.SyncConfig(&nextCfg)
+			c.syncRemoteConfig()
 		}
 	}
 }
@@ -1641,7 +1676,7 @@ func (c *Controller) unhideEntry(entry app.HiddenEntry) {
 			oldSvcs.CloseReplaced(newSvcs)
 		}
 		if c.remoteMgr != nil {
-			c.remoteMgr.SyncConfig(&nextCfg)
+			c.syncRemoteConfig()
 		}
 	}
 }
@@ -1653,10 +1688,7 @@ func (c *Controller) togglePinRepo(hostID, repoPath string) {
 		return
 	}
 
-	var (
-		nextCfg config.Config
-		changed bool
-	)
+	var changed bool
 	c.update(func() bool {
 		if c.vm.Config == nil {
 			return false
@@ -1686,12 +1718,11 @@ func (c *Controller) togglePinRepo(hostID, repoPath string) {
 		c.queueConfigSaveLocked()
 		c.recomputeSidebarMetaLocked()
 		c.vm.SidebarRevision++
-		nextCfg = next
 		changed = true
 		return true
 	})
 	if changed && c.remoteMgr != nil {
-		c.remoteMgr.SyncConfig(&nextCfg)
+		c.syncRemoteConfig()
 	}
 }
 

@@ -815,3 +815,28 @@ collapsed_groups = [" old "]
 		t.Fatalf("Clone aliased new group or host slices: %+v", reloaded)
 	}
 }
+
+func TestHostIDRejectsColonAndReservedRelayFormat(t *testing.T) {
+	for _, badID := range []string{"mac:1", "relay:mac:dev", ":bad"} {
+		cfg := Default()
+		cfg.Hosts = []HostConfig{{
+			ID:        badID,
+			Name:      "Bad",
+			Kind:      HostKindSSH,
+			SSHTarget: "dev@host",
+		}}
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "must not contain ':'") {
+			t.Fatalf("Validate(%q) = %v, want ':' error", badID, err)
+		}
+	}
+	cfg := Default()
+	cfg.Hosts = []HostConfig{{
+		ID:        "dev_01-box",
+		Name:      "Dev",
+		Kind:      HostKindSSH,
+		SSHTarget: "dev@host",
+	}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid host ID rejected: %v", err)
+	}
+}

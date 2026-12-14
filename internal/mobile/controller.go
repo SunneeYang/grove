@@ -52,6 +52,8 @@ type Controller struct {
 	loadingDetail            bool
 	graphReady               bool
 	historyRawSkip           int
+	pendingDeniedRetry       bool
+	retriedDeniedForSvc      bool
 }
 
 // Map only the provider's explicit missing-secret sentinel to a missing
@@ -259,12 +261,50 @@ func (c *Controller) hostsChanged() {
 	s.Hosts = c.mgr.Snapshots()
 	if svc := c.mgr.ServicesForHost(s.Target.Key.HostID); svc != c.service {
 		c.service = svc
+		c.pendingDeniedRetry = false
+		c.retriedDeniedForSvc = false
 		c.invalidate()
 		if svc != nil && !c.paused && s.Busy == "" {
 			c.reload()
 		}
+	} else if c.pendingDeniedRetry && !c.retriedDeniedForSvc && svc != nil && !c.paused && s.Busy == "" {
+		if snap, ok := hostSnapshotByID(s.Hosts, s.Target.Key.HostID); ok && snap.ScanGen > 0 {
+			c.pendingDeniedRetry = false
+			if hostHasWorktreePath(snap, s.Target.Key.Path) {
+				c.retriedDeniedForSvc = true
+				s.Error = ""
+				s.Loading = true
+				c.readReview(false)
+			}
+		}
 	}
 	c.notify()
+}
+
+func hostSnapshotByID(hosts []remote.HostSnapshot, id string) (remote.HostSnapshot, bool) {
+	for _, h := range hosts {
+		if h.Meta.ID == id {
+			return h, true
+		}
+	}
+	return remote.HostSnapshot{}, false
+}
+
+func hostHasWorktreePath(snap remote.HostSnapshot, targetPath string) bool {
+	if targetPath == "" {
+		return false
+	}
+	for _, r := range snap.Repos {
+		if r.Path == targetPath {
+			return true
+		}
+		for _, wt := range r.Worktrees {
+			if wt.Path == targetPath && !wt.IsPrunable {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *Controller) repoChanged(id, path string) {
@@ -300,11 +340,41 @@ func (c *Controller) preview(uri string) {
 	c.state.Invitation = &Invitation{ID: c.next(), Address: p.Address, Fingerprint: p.Fingerprint}
 }
 
+const relayPinPrefix = "@relay:"
+
+func parseRelayPin(entry string) (targetID, repoPath string, ok bool) {
+	rest, found := strings.CutPrefix(entry, relayPinPrefix)
+	if !found {
+		return "", "", false
+	}
+	targetID, repoPath, found = strings.Cut(rest, ":")
+	if !found || targetID == "" || targetID == app.LocalHostID || strings.ContainsRune(targetID, ':') {
+		return "", "", false
+	}
+	if !strings.HasPrefix(repoPath, "/") {
+		return "", "", false
+	}
+	return targetID, repoPath, true
+}
+
+func formatRelayPin(targetID, repoPath string) (string, bool) {
+	if targetID == "" || targetID == app.LocalHostID || strings.ContainsRune(targetID, ':') || !strings.HasPrefix(repoPath, "/") {
+		return "", false
+	}
+	return relayPinPrefix + targetID + ":" + repoPath, true
+}
+
 func pins(cfg config.Config) map[app.RepoKey]bool {
 	out := map[app.RepoKey]bool{}
 	for _, h := range cfg.Hosts {
-		for _, path := range h.PinnedRepos {
-			out[app.RepoKey{HostID: h.ID, Path: path}] = true
+		for _, entry := range h.PinnedRepos {
+			if strings.HasPrefix(entry, relayPinPrefix) {
+				if targetID, repoPath, ok := parseRelayPin(entry); ok {
+					out[app.RepoKey{HostID: remote.RelayHostID(h.ID, targetID), Path: repoPath}] = true
+				}
+				continue
+			}
+			out[app.RepoKey{HostID: h.ID, Path: entry}] = true
 		}
 	}
 	return out
@@ -363,7 +433,7 @@ func (c *Controller) edit(name string, invitation uint64, fn func(context.Contex
 			c.cfg = cfg
 			s.Pinned = pins(cfg)
 			if key := s.Target.Key; key.HostID != "" {
-				if _, ok := c.mgr.HostConfig(key.HostID); !ok {
+				if _, ok := c.mgr.Snapshot(key.HostID); !ok {
 					c.selectLocked(app.RepoKey{})
 				} else if !s.CanWrite && !s.Loading {
 					c.reload()
@@ -410,6 +480,9 @@ func (c *Controller) pair(id uint64, name string, roots []string) {
 
 func (c *Controller) removeHost(id string) {
 	c.edit("Remove", 0, func(_ context.Context, cfg *config.Config, _ string) error {
+		if _, _, isRelay := remote.ParseRelayHostID(id); isRelay {
+			return errors.New("中继主机由对应电脑管理，无法在手机端单独移除")
+		}
 		cfg.Hosts = slices.DeleteFunc(cfg.Hosts, func(h config.HostConfig) bool { return h.ID == id })
 		return nil
 	})
@@ -417,15 +490,28 @@ func (c *Controller) removeHost(id string) {
 
 func (c *Controller) pin(key app.RepoKey) {
 	c.edit("Pin", 0, func(_ context.Context, cfg *config.Config, _ string) error {
+		if key.Path == "" {
+			return errStale
+		}
+		targetHostID := key.HostID
+		entry := key.Path
+		if parentID, targetID, isRelay := remote.ParseRelayHostID(key.HostID); isRelay {
+			formatted, ok := formatRelayPin(targetID, key.Path)
+			if !ok {
+				return errStale
+			}
+			targetHostID = parentID
+			entry = formatted
+		}
 		for i, h := range cfg.Hosts {
-			if h.ID != key.HostID || key.Path == "" {
+			if h.ID != targetHostID {
 				continue
 			}
 			paths := h.PinnedRepos
-			if j := slices.Index(paths, key.Path); j >= 0 {
+			if j := slices.Index(paths, entry); j >= 0 {
 				paths = slices.Delete(paths, j, j+1)
 			} else {
-				paths = append(paths, key.Path)
+				paths = append(paths, entry)
 			}
 			cfg.Hosts[i].PinnedRepos = paths
 			return nil
@@ -441,6 +527,8 @@ func (c *Controller) refresh(id string) {
 		return
 	}
 	if id == "" || id == c.state.Target.Key.HostID {
+		c.pendingDeniedRetry = false
+		c.retriedDeniedForSvc = false
 		c.state.Error = ""
 		c.reload()
 	}

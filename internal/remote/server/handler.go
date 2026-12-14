@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -26,18 +27,42 @@ import (
 	"grove/internal/remote/rpc"
 )
 
+// RelayTarget binds a relayed RPC session to a single connected direct SSH host.
+type RelayTarget struct {
+	ID               string
+	Name             string
+	OS               string
+	Arch             string
+	PathSep          string
+	Version          string
+	DaemonManaged    string
+	Roots            []string
+	Services         *app.Services
+	Bus              *eventbus.Bus
+	ResolveToolchain func(ctx context.Context) (gitexec.ToolchainInfo, error)
+	IsValid          func() bool
+}
+
+// RelayProvider exposes directly connected SSH hosts for single-hop Peer relay.
+type RelayProvider interface {
+	ListRelayHosts() []rpc.RelayHostInfo
+	ResolveRelayHost(targetID string) (RelayTarget, error)
+}
+
 // Config configures a remote RPC Handler serving Grove's core app.Services.
 type Config struct {
-	AppConfig       *config.Config
-	Services        *app.Services          // optional; created if nil
-	Bus             *eventbus.Bus          // optional; created if nil
-	Watcher         *workspace.RepoWatcher // optional
-	LockedRoots     bool                   // true in Peer/Daemon mode; false in standalone SSH stdio mode
-	ServerName      string
-	Version         string
-	DaemonManaged   string
-	OnShutdown      func(reason string) bool
-	FallbackAskPass gitexec.AskPassHandler
+	AppConfig        *config.Config
+	Services         *app.Services          // optional; created if nil
+	Bus              *eventbus.Bus          // optional; created if nil
+	Watcher          *workspace.RepoWatcher // optional
+	LockedRoots      bool                   // true in Peer/Daemon mode; false in standalone SSH stdio mode
+	ServerName       string
+	Version          string
+	DaemonManaged    string
+	OnShutdown       func(reason string) bool
+	FallbackAskPass  gitexec.AskPassHandler
+	RelayProvider    RelayProvider
+	MaxRelaySessions int
 }
 
 type netOpKey struct{}
@@ -53,36 +78,56 @@ type activeSession struct {
 	handler  *Handler
 	conn     *rpc.Conn
 	slimWire atomic.Bool
+	relayCap atomic.Bool
+	helloMu  sync.Mutex
 
-	mu             sync.RWMutex
-	cfg            *config.Config
-	svc            *app.Services
-	bus            *eventbus.Bus
-	guard          *pathguard.Guard
-	ownsServices   bool
-	knownWorktrees map[string][]string
+	mu               sync.RWMutex
+	cfg              *config.Config
+	svc              *app.Services
+	bus              *eventbus.Bus
+	guard            *pathguard.Guard
+	ownsServices     bool
+	knownWorktrees   map[string][]string
+	worktreeGen      uint64
+	removedWorktrees map[string]uint64
+	helloDone        bool
+	relayTargetID    string
+	relayMeta        RelayTarget
+	relayRoots       []string
+	forwardBus       *eventbus.Bus
+	stopForward      func()
 }
 
 // Handler wires all 10 app.Services over multiplexed *rpc.Conn connections with
 // pathguard enforcement, security exclusions, AskPass reverse bridging, and event/watcher forwarding.
 type Handler struct {
-	baseCfg         *config.Config
-	lockedRoots     bool
-	serverName      string
-	version         string
-	daemonManaged   string
-	onShutdown      func(reason string) bool
-	fallbackAskPass gitexec.AskPassHandler
+	baseCfg          *config.Config
+	lockedRoots      bool
+	serverName       string
+	version          string
+	daemonManaged    string
+	onShutdown       func(reason string) bool
+	fallbackAskPass  gitexec.AskPassHandler
+	relayProvider    RelayProvider
+	maxRelaySessions int
 
-	mu             sync.RWMutex
-	svc            *app.Services
-	bus            *eventbus.Bus
-	watcher        *workspace.RepoWatcher
-	guard          *pathguard.Guard
-	ownsServices   bool
-	knownWorktrees map[string][]string
-	sessions       map[*activeSession]struct{}
-	closed         bool
+	relaySnapMu  sync.Mutex
+	relaySnapSeq uint64
+
+	mu                sync.RWMutex
+	svc               *app.Services
+	bus               *eventbus.Bus
+	watcher           *workspace.RepoWatcher
+	guard             *pathguard.Guard
+	ownsServices      bool
+	knownWorktrees    map[string][]string
+	worktreeGen       uint64
+	removedWorktrees  map[string]uint64
+	sessions          map[*activeSession]struct{}
+	relayTargets      map[*activeSession]string
+	relayGlobalEpoch  uint64
+	relayTargetEpochs map[string]uint64
+	closed            bool
 
 	activeRPCs sync.WaitGroup
 }
@@ -116,18 +161,23 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}
 
 	h := &Handler{
-		baseCfg:         appCfg,
-		lockedRoots:     cfg.LockedRoots,
-		serverName:      serverName,
-		version:         version,
-		daemonManaged:   cfg.DaemonManaged,
-		onShutdown:      cfg.OnShutdown,
-		fallbackAskPass: cfg.FallbackAskPass,
-		bus:             bus,
-		watcher:         cfg.Watcher,
-		guard:           guard,
-		knownWorktrees:  make(map[string][]string),
-		sessions:        make(map[*activeSession]struct{}),
+		baseCfg:           appCfg,
+		lockedRoots:       cfg.LockedRoots,
+		serverName:        serverName,
+		version:           version,
+		daemonManaged:     cfg.DaemonManaged,
+		onShutdown:        cfg.OnShutdown,
+		fallbackAskPass:   cfg.FallbackAskPass,
+		relayProvider:     cfg.RelayProvider,
+		maxRelaySessions:  cfg.MaxRelaySessions,
+		bus:               bus,
+		watcher:           cfg.Watcher,
+		guard:             guard,
+		knownWorktrees:    make(map[string][]string),
+		removedWorktrees:  make(map[string]uint64),
+		sessions:          make(map[*activeSession]struct{}),
+		relayTargets:      make(map[*activeSession]string),
+		relayTargetEpochs: make(map[string]uint64),
 	}
 
 	if cfg.Services != nil {
@@ -178,7 +228,7 @@ func (h *Handler) AskPassHandler() gitexec.AskPassHandler {
 	return h.handleAskPass
 }
 
-// NotifyWatcherChange pushes a TopicWatcher notification to all sessions permitted to access repoPath.
+// NotifyWatcherChange pushes a TopicWatcher notification to all direct sessions permitted to access repoPath.
 func (h *Handler) NotifyWatcherChange(repoPath string) {
 	if repoPath == "" {
 		return
@@ -186,15 +236,110 @@ func (h *Handler) NotifyWatcherChange(repoPath string) {
 	h.mu.RLock()
 	sessions := make([]*activeSession, 0, len(h.sessions))
 	for s := range h.sessions {
-		sessions = append(sessions, s)
+		if h.relayTargets[s] == "" {
+			sessions = append(sessions, s)
+		}
 	}
 	h.mu.RUnlock()
 
 	ev := WatcherEvent{RepoPath: repoPath}
 	for _, s := range sessions {
+		if !s.helloReady() || s.isRelay() {
+			continue
+		}
 		if _, err := s.allowRepo(repoPath); err == nil {
 			_ = s.conn.Notify(rpc.TopicWatcher, ev)
 		}
+	}
+}
+
+// NotifyRelayWatcherChange pushes a TopicWatcher notification to relay sessions bound to targetID.
+func (h *Handler) NotifyRelayWatcherChange(targetID, repoPath string) {
+	if targetID == "" || repoPath == "" {
+		return
+	}
+	h.mu.RLock()
+	var sessions []*activeSession
+	for s, tid := range h.relayTargets {
+		if tid == targetID {
+			sessions = append(sessions, s)
+		}
+	}
+	h.mu.RUnlock()
+
+	ev := WatcherEvent{RepoPath: repoPath}
+	for _, s := range sessions {
+		if !s.helloReady() || s.relayTarget() != targetID {
+			continue
+		}
+		if _, err := s.allowRepo(repoPath); err == nil {
+			_ = s.conn.Notify(rpc.TopicWatcher, ev)
+		}
+	}
+}
+
+func (h *Handler) snapshotRelayHosts() (uint64, []rpc.RelayHostInfo) {
+	h.relaySnapMu.Lock()
+	defer h.relaySnapMu.Unlock()
+	if h.relayProvider == nil {
+		return 0, nil
+	}
+	h.relaySnapSeq++
+	return h.relaySnapSeq, h.relayProvider.ListRelayHosts()
+}
+
+// NotifyRelayHostsChanged snapshots the provider's relay host list with a monotonic sequence
+// number and broadcasts it to all relay-capable direct sessions.
+func (h *Handler) NotifyRelayHostsChanged() {
+	seq, hosts := h.snapshotRelayHosts()
+	h.sendRelayHostsEvent(rpc.RelayHostsEvent{Seq: seq, Hosts: slices.Clone(hosts)})
+}
+
+// BroadcastRelayHosts pushes the supplied single-hop relay host list to relay-capable direct sessions.
+func (h *Handler) BroadcastRelayHosts(hosts []rpc.RelayHostInfo) {
+	h.relaySnapMu.Lock()
+	h.relaySnapSeq++
+	seq := h.relaySnapSeq
+	h.relaySnapMu.Unlock()
+	h.sendRelayHostsEvent(rpc.RelayHostsEvent{Seq: seq, Hosts: slices.Clone(hosts)})
+}
+
+func (h *Handler) sendRelayHostsEvent(ev rpc.RelayHostsEvent) {
+	h.mu.RLock()
+	sessions := make([]*activeSession, 0, len(h.sessions))
+	for s := range h.sessions {
+		if h.relayTargets[s] == "" {
+			sessions = append(sessions, s)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, s := range sessions {
+		if !s.isRelay() && s.relayCap.Load() {
+			_ = s.conn.Notify(rpc.TopicRelayHosts, ev)
+		}
+	}
+}
+
+// CloseRelaySessions closes active relay sessions matching targetID (or all relay sessions when targetID is empty).
+func (h *Handler) CloseRelaySessions(targetID string) {
+	h.mu.Lock()
+	if targetID == "" {
+		h.relayGlobalEpoch++
+	} else {
+		h.relayTargetEpochs[targetID]++
+	}
+	var toClose []*rpc.Conn
+	for s, tid := range h.relayTargets {
+		if targetID == "" || tid == targetID {
+			delete(h.relayTargets, s)
+			toClose = append(toClose, s.conn)
+		}
+	}
+	h.mu.Unlock()
+
+	for _, conn := range toClose {
+		_ = conn.Close()
 	}
 }
 
@@ -241,33 +386,35 @@ func (h *Handler) ServeConn(ctx context.Context, rwc io.ReadWriteCloser) error {
 	}
 	baseCfg := h.baseCfg.Clone()
 	sess := &activeSession{
-		handler:        h,
-		cfg:            &baseCfg,
-		svc:            h.svc,
-		bus:            h.bus,
-		guard:          h.guard,
-		knownWorktrees: make(map[string][]string),
+		handler:          h,
+		cfg:              &baseCfg,
+		svc:              h.svc,
+		bus:              h.bus,
+		guard:            h.guard,
+		knownWorktrees:   make(map[string][]string),
+		removedWorktrees: make(map[string]uint64),
 	}
 	h.mu.RUnlock()
 
 	mux := rpc.NewMux()
 	sess.registerHandlers(mux)
 
-	// Bind sess.conn before NewConn starts readLoop so the first RPC (session.Hello) cannot race with it.
+	// Bind sess.conn and register sess before NewConn starts readLoop so the first RPC (session.Hello) cannot race.
+	var closedDuringInit bool
 	conn := rpc.NewConn(rwc, rpc.WithMux(mux), func(c *rpc.Conn) {
 		sess.conn = c
-	})
-
-	h.mu.Lock()
-	if h.closed {
+		h.mu.Lock()
+		if h.closed {
+			closedDuringInit = true
+		} else {
+			h.sessions[sess] = struct{}{}
+		}
 		h.mu.Unlock()
+	})
+	if closedDuringInit {
 		_ = conn.Close()
 		return rpc.ErrConnClosed
 	}
-	h.sessions[sess] = struct{}{}
-	h.mu.Unlock()
-
-	stopForward := sess.startEventForwarder(h.bus)
 
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
@@ -275,10 +422,11 @@ func (h *Handler) ServeConn(ctx context.Context, rwc io.ReadWriteCloser) error {
 
 	<-conn.Done()
 	stopCancel()
-	stopForward()
+	sess.setEventForwarder(nil, nil)
 
 	h.mu.Lock()
 	delete(h.sessions, sess)
+	delete(h.relayTargets, sess)
 	h.mu.Unlock()
 
 	sess.cleanup()
@@ -327,12 +475,62 @@ func (s *activeSession) cleanup() {
 	}
 }
 
+func (s *activeSession) setEventForwarder(bus *eventbus.Bus, stop func()) {
+	s.mu.Lock()
+	old := s.stopForward
+	s.forwardBus = bus
+	s.stopForward = stop
+	s.mu.Unlock()
+	if old != nil {
+		old()
+	}
+}
+
+func (s *activeSession) ensureEventForwarder(bus *eventbus.Bus) {
+	s.mu.RLock()
+	same := s.forwardBus == bus && s.stopForward != nil
+	s.mu.RUnlock()
+	if same {
+		return
+	}
+	s.setEventForwarder(bus, s.startEventForwarder(bus))
+}
+
+func (s *activeSession) helloReady() bool {
+	s.mu.RLock()
+	ready := s.helloDone
+	s.mu.RUnlock()
+	return ready
+}
+
+func (s *activeSession) isRelay() bool {
+	s.mu.RLock()
+	rel := s.relayTargetID != ""
+	s.mu.RUnlock()
+	return rel
+}
+
+func (s *activeSession) relayTarget() string {
+	s.mu.RLock()
+	id := s.relayTargetID
+	s.mu.RUnlock()
+	return id
+}
+
+func (s *activeSession) relayResolveToolchain() func(context.Context) (gitexec.ToolchainInfo, error) {
+	s.mu.RLock()
+	fn := s.relayMeta.ResolveToolchain
+	s.mu.RUnlock()
+	return fn
+}
+
 func (s *activeSession) current() (*app.Services, *pathguard.Guard, *config.Config) {
 	s.mu.RLock()
 	owns := s.ownsServices
+	isRelay := s.relayTargetID != ""
 	svc, g, cfg := s.svc, s.guard, s.cfg
 	s.mu.RUnlock()
-	if s.handler.lockedRoots && !owns {
+	if s.handler.lockedRoots && !owns && !isRelay {
 		s.handler.mu.RLock()
 		svc, g, cfg = s.handler.svc, s.handler.guard, s.handler.baseCfg
 		s.handler.mu.RUnlock()
@@ -391,14 +589,56 @@ func (s *activeSession) allowedByBaseGuard(baseGuard *pathguard.Guard, resolved 
 	return pathguard.ErrPathOutsideRoots
 }
 
-func (s *activeSession) updateKnownWorktrees(repoPath string, worktrees []model.WorktreeInfo) {
+func canonicalWorktreeKey(p string, isRelay bool) string {
+	if p == "" {
+		return ""
+	}
+	if isRelay {
+		return path.Clean(p)
+	}
+	c := filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(c)
+	}
+	return c
+}
+
+func (s *activeSession) worktreeGeneration() uint64 {
+	s.mu.RLock()
+	if s.relayTargetID == "" && s.handler.lockedRoots && !s.ownsServices {
+		s.mu.RUnlock()
+		s.handler.mu.RLock()
+		gen := s.handler.worktreeGen
+		s.handler.mu.RUnlock()
+		return gen
+	}
+	gen := s.worktreeGen
+	s.mu.RUnlock()
+	return gen
+}
+
+func filterRemovedWorktrees(paths []string, removed map[string]uint64, startGen uint64, isRelay bool) []string {
+	if len(paths) == 0 || len(removed) == 0 {
+		return slices.Clone(paths)
+	}
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if rev, ok := removed[canonicalWorktreeKey(p, isRelay)]; ok && rev > startGen {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func (s *activeSession) updateKnownWorktrees(repoPath string, worktrees []model.WorktreeInfo, startGen uint64) {
 	paths := make([]string, 0, len(worktrees))
 	for _, wt := range worktrees {
 		if wt.Path != "" {
 			paths = append(paths, wt.Path)
 		}
 	}
-	s.setRepoWorktrees(repoPath, paths)
+	s.setRepoWorktrees(repoPath, paths, startGen)
 }
 
 func (s *activeSession) addKnownWorktree(repoPath, wtPath string) {
@@ -406,9 +646,19 @@ func (s *activeSession) addKnownWorktree(repoPath, wtPath string) {
 		return
 	}
 	s.mu.Lock()
+	if s.relayTargetID != "" {
+		delete(s.removedWorktrees, canonicalWorktreeKey(wtPath, true))
+		list := s.knownWorktrees[repoPath]
+		if !slices.Contains(list, wtPath) {
+			s.knownWorktrees[repoPath] = append(list, wtPath)
+		}
+		s.mu.Unlock()
+		return
+	}
 	if s.handler.lockedRoots && !s.ownsServices {
 		s.mu.Unlock()
 		s.handler.mu.Lock()
+		delete(s.handler.removedWorktrees, canonicalWorktreeKey(wtPath, false))
 		list := s.handler.knownWorktrees[repoPath]
 		if !slices.Contains(list, wtPath) {
 			s.handler.knownWorktrees[repoPath] = append(list, wtPath)
@@ -417,6 +667,7 @@ func (s *activeSession) addKnownWorktree(repoPath, wtPath string) {
 		s.handler.mu.Unlock()
 		return
 	}
+	delete(s.removedWorktrees, canonicalWorktreeKey(wtPath, false))
 	list := s.knownWorktrees[repoPath]
 	if !slices.Contains(list, wtPath) {
 		s.knownWorktrees[repoPath] = append(list, wtPath)
@@ -425,37 +676,113 @@ func (s *activeSession) addKnownWorktree(repoPath, wtPath string) {
 	s.mu.Unlock()
 }
 
-func (s *activeSession) setRepoWorktrees(repoPath string, paths []string) {
+func (s *activeSession) removeKnownWorktree(wtPath string) {
+	if wtPath == "" {
+		return
+	}
+	purge := func(m map[string][]string, removed map[string]uint64, gen *uint64, isRelay bool) {
+		canon := canonicalWorktreeKey(wtPath, isRelay)
+		*gen++
+		if removed != nil {
+			removed[canon] = *gen
+		}
+		for k, list := range m {
+			if canonicalWorktreeKey(k, isRelay) == canon {
+				delete(m, k)
+				continue
+			}
+			filtered := slices.DeleteFunc(list, func(p string) bool {
+				return canonicalWorktreeKey(p, isRelay) == canon
+			})
+			if len(filtered) == 0 {
+				delete(m, k)
+			} else {
+				m[k] = filtered
+			}
+		}
+	}
 	s.mu.Lock()
+	if s.relayTargetID != "" {
+		purge(s.knownWorktrees, s.removedWorktrees, &s.worktreeGen, true)
+		s.mu.Unlock()
+		return
+	}
 	if s.handler.lockedRoots && !s.ownsServices {
 		s.mu.Unlock()
 		s.handler.mu.Lock()
-		s.handler.knownWorktrees[repoPath] = slices.Clone(paths)
+		purge(s.handler.knownWorktrees, s.handler.removedWorktrees, &s.handler.worktreeGen, false)
 		s.handler.applyKnownWorktreesLocked()
 		s.handler.mu.Unlock()
 		return
 	}
-	s.knownWorktrees[repoPath] = slices.Clone(paths)
+	purge(s.knownWorktrees, s.removedWorktrees, &s.worktreeGen, false)
 	s.applyKnownWorktreesLocked()
 	s.mu.Unlock()
 }
 
-func (s *activeSession) replaceAllKnownWorktrees(repos []model.RepoSummary) {
-	next := make(map[string][]string, len(repos))
-	for _, repo := range repos {
-		var paths []string
-		for _, wt := range repo.Worktrees {
-			if wt.Path != "" {
-				paths = append(paths, wt.Path)
-			}
-		}
-		next[repo.Path] = paths
-	}
+func (s *activeSession) setRepoWorktrees(repoPath string, paths []string, startGen uint64) {
 	s.mu.Lock()
+	if s.relayTargetID != "" {
+		if rev, ok := s.removedWorktrees[canonicalWorktreeKey(repoPath, true)]; ok && rev > startGen {
+			s.mu.Unlock()
+			return
+		}
+		s.knownWorktrees[repoPath] = filterRemovedWorktrees(paths, s.removedWorktrees, startGen, true)
+		s.mu.Unlock()
+		return
+	}
 	if s.handler.lockedRoots && !s.ownsServices {
 		s.mu.Unlock()
 		s.handler.mu.Lock()
-		s.handler.knownWorktrees = next
+		if rev, ok := s.handler.removedWorktrees[canonicalWorktreeKey(repoPath, false)]; ok && rev > startGen {
+			s.handler.mu.Unlock()
+			return
+		}
+		s.handler.knownWorktrees[repoPath] = filterRemovedWorktrees(paths, s.handler.removedWorktrees, startGen, false)
+		s.handler.applyKnownWorktreesLocked()
+		s.handler.mu.Unlock()
+		return
+	}
+	if rev, ok := s.removedWorktrees[canonicalWorktreeKey(repoPath, false)]; ok && rev > startGen {
+		s.mu.Unlock()
+		return
+	}
+	s.knownWorktrees[repoPath] = filterRemovedWorktrees(paths, s.removedWorktrees, startGen, false)
+	s.applyKnownWorktreesLocked()
+	s.mu.Unlock()
+}
+
+func (s *activeSession) replaceAllKnownWorktrees(repos []model.RepoSummary, startGen uint64) {
+	buildMap := func(removed map[string]uint64, isRelay bool) map[string][]string {
+		next := make(map[string][]string, len(repos))
+		for _, repo := range repos {
+			if rev, ok := removed[canonicalWorktreeKey(repo.Path, isRelay)]; ok && rev > startGen {
+				continue
+			}
+			var paths []string
+			for _, wt := range repo.Worktrees {
+				if wt.Path == "" {
+					continue
+				}
+				if rev, ok := removed[canonicalWorktreeKey(wt.Path, isRelay)]; ok && rev > startGen {
+					continue
+				}
+				paths = append(paths, wt.Path)
+			}
+			next[repo.Path] = paths
+		}
+		return next
+	}
+	s.mu.Lock()
+	if s.relayTargetID != "" {
+		s.knownWorktrees = buildMap(s.removedWorktrees, true)
+		s.mu.Unlock()
+		return
+	}
+	if s.handler.lockedRoots && !s.ownsServices {
+		s.mu.Unlock()
+		s.handler.mu.Lock()
+		s.handler.knownWorktrees = buildMap(s.handler.removedWorktrees, false)
 		s.handler.applyKnownWorktreesLocked()
 		w := s.handler.watcher
 		s.handler.mu.Unlock()
@@ -464,7 +791,7 @@ func (s *activeSession) replaceAllKnownWorktrees(repos []model.RepoSummary) {
 		}
 		return
 	}
-	s.knownWorktrees = next
+	s.knownWorktrees = buildMap(s.removedWorktrees, false)
 	s.applyKnownWorktreesLocked()
 	s.mu.Unlock()
 	s.handler.mu.RLock()
@@ -536,6 +863,13 @@ func decodeParams[T any](req *rpc.Request) (T, error) {
 }
 
 func (s *activeSession) allowRepo(raw string) (string, error) {
+	s.mu.RLock()
+	if s.relayTargetID != "" {
+		resolved, err := allowRelayRepoPath(raw, s.relayMeta.PathSep, s.relayRoots, s.knownWorktrees)
+		s.mu.RUnlock()
+		return resolved, err
+	}
+	s.mu.RUnlock()
 	_, g, _ := s.current()
 	lockedSubset := s.hasLockedSubset()
 	resolved, err := g.AllowRepo(raw)
@@ -599,10 +933,82 @@ func allowRelFilePaths(paths []string) error {
 	return nil
 }
 
+func allowRelayRepoPath(raw, pathSep string, roots []string, knownWorktrees map[string][]string) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("%w: empty remote path", rpc.ErrPermissionDenied)
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("%w: invalid control char in path %q", rpc.ErrPermissionDenied, raw)
+		}
+	}
+	if len(roots) == 0 {
+		return "", fmt.Errorf("%w: no authorized roots for relay target", rpc.ErrPermissionDenied)
+	}
+	if pathSep == `\` {
+		return "", fmt.Errorf("%w: unsupported non-POSIX relay path separator", rpc.ErrPermissionDenied)
+	}
+	if !strings.HasPrefix(raw, "/") {
+		return "", fmt.Errorf("%w: non-absolute remote path %q", rpc.ErrPermissionDenied, raw)
+	}
+	if slices.Contains(strings.Split(raw, "/"), "..") {
+		return "", fmt.Errorf("%w: path traversal %q", rpc.ErrPermissionDenied, raw)
+	}
+	cleaned := path.Clean(raw)
+	for _, root := range roots {
+		if root == "" || !strings.HasPrefix(root, "/") {
+			continue
+		}
+		r := path.Clean(root)
+		if r == "/" || cleaned == r || strings.HasPrefix(cleaned, r+"/") {
+			return cleaned, nil
+		}
+	}
+	for _, wts := range knownWorktrees {
+		for _, wt := range wts {
+			if wt != "" && path.Clean(wt) == cleaned {
+				return cleaned, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("%w: %s", rpc.ErrPermissionDenied, raw)
+}
+
 func (s *activeSession) allowWorktreeCreateTarget(repoPath, branchName, targetPath string) (string, string, error) {
 	resolvedRepo, err := s.allowRepo(repoPath)
 	if err != nil {
 		return "", "", err
+	}
+	s.mu.RLock()
+	isRelay := s.relayTargetID != ""
+	var (
+		relayRoots []string
+		pathSep    string
+	)
+	if isRelay {
+		relayRoots = s.relayRoots
+		pathSep = s.relayMeta.PathSep
+	}
+	s.mu.RUnlock()
+	if isRelay {
+		// Preserve empty targetPath so the remote Linux host applies its own worktree_template.
+		if targetPath == "" {
+			return resolvedRepo, "", nil
+		}
+		for _, r := range targetPath {
+			if r < 0x20 || r == 0x7f {
+				return "", "", fmt.Errorf("%w: invalid control char in target path %q", rpc.ErrPermissionDenied, targetPath)
+			}
+		}
+		candidate := targetPath
+		if !strings.HasPrefix(candidate, "/") {
+			candidate = path.Clean(resolvedRepo + "/" + candidate)
+		}
+		resolvedTarget, err := allowRelayRepoPath(candidate, pathSep, relayRoots, nil)
+		if err != nil {
+			return "", "", err
+		}
+		return resolvedRepo, resolvedTarget, nil
 	}
 	_, g, cfg := s.current()
 	effectiveTarget := targetPath
@@ -637,6 +1043,17 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 			s.handler.activeRPCs.Add(1)
 			defer s.handler.activeRPCs.Done()
 
+			var isRelay bool
+			if method != rpc.MethodSessionHello && method != rpc.MethodSessionPing {
+				s.mu.RLock()
+				ready := s.helloDone
+				isRelay = s.relayTargetID != ""
+				s.mu.RUnlock()
+				if !ready {
+					return nil, fmt.Errorf("%w: session.Hello required before %s", rpc.ErrPermissionDenied, method)
+				}
+			}
+
 			if action, isNet := NetworkOpAction(method); isNet {
 				reqID, _ := rpc.RequestIDFromContext(ctx)
 				if reqID == 0 {
@@ -648,16 +1065,22 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 					hostAction:      action,
 					ctx:             ctx,
 				}
-				// The Git helper is a subprocess. Carry this exact parent RPC
-				// across its loopback request even when several clients fetch.
-				ap, err := gitexec.NewAskPassServer(func(call context.Context, prompt gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
-					return s.handler.handleAskPass(context.WithValue(call, netOpKey{}, op), prompt)
-				})
-				if err != nil {
-					return nil, err
+				if isRelay {
+					ctx = rpc.WithAskPassFunc(context.WithValue(ctx, netOpKey{}, op), func(call context.Context, _ string, prompt gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
+						return s.handler.handleAskPass(context.WithValue(call, netOpKey{}, op), prompt)
+					})
+				} else {
+					// The Git helper is a subprocess. Carry this exact parent RPC
+					// across its loopback request even when several clients fetch.
+					ap, err := gitexec.NewAskPassServer(func(call context.Context, prompt gitexec.AskPassRequest) (gitexec.AskPassResponse, error) {
+						return s.handler.handleAskPass(context.WithValue(call, netOpKey{}, op), prompt)
+					})
+					if err != nil {
+						return nil, err
+					}
+					defer ap.Close()
+					ctx = gitexec.WithAskPass(context.WithValue(ctx, netOpKey{}, op), ap)
 				}
-				defer ap.Close()
-				ctx = gitexec.WithAskPass(context.WithValue(ctx, netOpKey{}, op), ap)
 			} else {
 				ctx = gitexec.WithNoAskPass(ctx)
 			}
@@ -677,6 +1100,13 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		return struct{}{}, nil
 	})
 	wrap(MethodSessionToolchain, func(ctx context.Context, _ *rpc.Request) (any, error) {
+		if resolve := s.relayResolveToolchain(); resolve != nil {
+			tc, err := resolve(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return FromToolchainInfo(tc), nil
+		}
 		svc, _, cfg := s.current()
 		return FromToolchainInfo(svc.ResolveToolchain(ctx, cfg)), nil
 	})
@@ -706,6 +1136,7 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 
 	// Workspace methods.
 	wrap(MethodWorkspaceScanAll, func(ctx context.Context, _ *rpc.Request) (any, error) {
+		startGen := s.worktreeGeneration()
 		svc, _, _ := s.current()
 		repos, err := svc.Workspace.ScanAll(ctx)
 		if err == nil {
@@ -715,7 +1146,7 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 					return aerr != nil
 				})
 			}
-			s.replaceAllKnownWorktrees(repos)
+			s.replaceAllKnownWorktrees(repos, startGen)
 		}
 		return repos, err
 	})
@@ -739,10 +1170,11 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		if err != nil {
 			return nil, err
 		}
+		startGen := s.worktreeGeneration()
 		svc, _, _ := s.current()
 		repo, err := svc.Workspace.RefreshRepo(ctx, resolved)
 		if err == nil {
-			s.updateKnownWorktrees(repo.Path, repo.Worktrees)
+			s.updateKnownWorktrees(repo.Path, repo.Worktrees, startGen)
 		}
 		return OpResult[model.RepoSummary]{Value: repo, Err: rpc.EncodeError(err)}, nil
 	})
@@ -839,10 +1271,11 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		if err != nil {
 			return nil, err
 		}
+		startGen := s.worktreeGeneration()
 		svc, _, _ := s.current()
 		wts, err := svc.Worktree.List(ctx, resolved)
 		if err == nil {
-			s.updateKnownWorktrees(resolved, wts)
+			s.updateKnownWorktrees(resolved, wts, startGen)
 		}
 		return wts, err
 	})
@@ -881,7 +1314,11 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 			return nil, err
 		}
 		svc, _, _ := s.current()
-		return struct{}{}, svc.Worktree.SafeRemove(ctx, resolvedRepo, resolvedWT, p.Opts)
+		err = svc.Worktree.SafeRemove(ctx, resolvedRepo, resolvedWT, p.Opts)
+		if err == nil {
+			s.removeKnownWorktree(resolvedWT)
+		}
+		return struct{}{}, err
 	}
 	wrap(MethodWorktreeSafeRemove, removeWorktree)
 	wrap(MethodWorktreeRemoveChecked, removeWorktree)
@@ -901,7 +1338,11 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		if !ok {
 			return nil, rpc.ErrMethodNotFound
 		}
-		return reviewer.ReviewChanges(ctx, resolved, p.Options)
+		changes, err := reviewer.ReviewChanges(ctx, resolved, p.Options)
+		if errors.Is(err, errors.ErrUnsupported) {
+			return nil, rpc.ErrMethodNotFound
+		}
+		return changes, err
 	})
 	wrap(MethodDiffListChanges, func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[RepoPathReq](req)
@@ -1949,6 +2390,9 @@ func expandRequestedRoots(roots []string) []string {
 }
 
 func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, error) {
+	s.helloMu.Lock()
+	defer s.helloMu.Unlock()
+
 	p, err := decodeParams[rpc.HelloRequest](req)
 	if err != nil {
 		return nil, err
@@ -1958,11 +2402,124 @@ func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, e
 			rpc.ErrProtocolMismatch, p.ProtocolVersion, rpc.ProtocolVersion)
 	}
 
+	targetID := strings.TrimSpace(p.TargetHostID)
+	s.mu.RLock()
+	alreadyHello := s.helloDone
+	prevTarget := s.relayTargetID
+	s.mu.RUnlock()
+	if alreadyHello && targetID != prevTarget {
+		return nil, fmt.Errorf("%w: cannot change target_host_id after initial Hello", rpc.ErrPermissionDenied)
+	}
+
+	if targetID != "" {
+		if s.handler.relayProvider == nil {
+			return nil, fmt.Errorf("%w: relay is not available on this host", rpc.ErrPermissionDenied)
+		}
+		if len(p.Roots) > 0 {
+			return nil, fmt.Errorf("%w: custom roots are not allowed on relayed sessions", rpc.ErrPermissionDenied)
+		}
+		s.handler.mu.RLock()
+		globalEpoch := s.handler.relayGlobalEpoch
+		targetEpoch := s.handler.relayTargetEpochs[targetID]
+		s.handler.mu.RUnlock()
+
+		target, err := s.handler.relayProvider.ResolveRelayHost(targetID)
+		if err != nil {
+			return nil, err
+		}
+		if target.Services == nil || len(target.Roots) == 0 {
+			return nil, fmt.Errorf("%w: relay target %q is unavailable", rpc.ErrPermissionDenied, targetID)
+		}
+
+		// Commit relay registration atomically against concurrent CloseRelaySessions / revocation.
+		s.handler.mu.Lock()
+		_, alreadyRegistered := s.handler.relayTargets[s]
+		limitReached := s.handler.maxRelaySessions > 0 && !alreadyRegistered && len(s.handler.relayTargets) >= s.handler.maxRelaySessions
+		revoked := s.handler.closed ||
+			s.handler.relayGlobalEpoch != globalEpoch ||
+			s.handler.relayTargetEpochs[target.ID] != targetEpoch ||
+			(target.IsValid != nil && !target.IsValid())
+		if !revoked && !limitReached {
+			s.handler.relayTargets[s] = target.ID
+		}
+		s.handler.mu.Unlock()
+		if revoked {
+			go func(c *rpc.Conn) { _ = c.Close() }(s.conn)
+			return nil, fmt.Errorf("%w: relay target %q authorization revoked", rpc.ErrPermissionDenied, targetID)
+		}
+		if limitReached {
+			go func(c *rpc.Conn) { _ = c.Close() }(s.conn)
+			return nil, fmt.Errorf("relay session limit (%d) reached; direct peer and pairing capacity is reserved", s.handler.maxRelaySessions)
+		}
+
+		s.mu.Lock()
+		oldOwns, oldSvc := s.ownsServices, s.svc
+		rootsChanged := !slices.Equal(s.relayRoots, target.Roots)
+		s.svc = target.Services
+		s.bus = target.Bus
+		s.ownsServices = false
+		s.relayTargetID = target.ID
+		s.relayMeta = target
+		s.relayRoots = slices.Clone(target.Roots)
+		if !alreadyHello || s.knownWorktrees == nil || rootsChanged {
+			s.knownWorktrees = make(map[string][]string)
+		}
+		s.mu.Unlock()
+		if oldOwns && oldSvc != nil {
+			oldSvc.Close()
+		}
+
+		caps := []string{"watcher", "lfs", "askpass", "health", rpc.CapabilityBatchOps}
+		useDeflate := slices.Contains(p.Capabilities, rpc.CapabilityDeflate)
+		useSlimWire := slices.Contains(p.Capabilities, rpc.CapabilitySlimWire)
+		s.conn.SetDeflate(useDeflate)
+		s.slimWire.Store(useSlimWire)
+		s.relayCap.Store(false)
+		s.ensureEventForwarder(target.Bus)
+		s.mu.Lock()
+		s.helloDone = true
+		s.mu.Unlock()
+		if useDeflate {
+			caps = append(caps, rpc.CapabilityDeflate)
+		}
+		if useSlimWire {
+			caps = append(caps, rpc.CapabilitySlimWire)
+		}
+		hostOS := target.OS
+		if hostOS == "" {
+			hostOS = "linux"
+		}
+		pathSep := target.PathSep
+		if pathSep == "" {
+			pathSep = "/"
+		}
+		ver := target.Version
+		if ver == "" {
+			ver = s.handler.version
+		}
+		return rpc.HelloResponse{
+			ProtocolVersion: rpc.ProtocolVersion,
+			ServerVersion:   ver,
+			HostOS:          hostOS,
+			HostArch:        target.Arch,
+			PathSep:         pathSep,
+			Hostname:        target.Name,
+			DaemonManaged:   target.DaemonManaged,
+			TargetHostID:    target.ID,
+			Capabilities:    caps,
+			Roots:           slices.Clone(target.Roots),
+		}, nil
+	}
+
 	if len(p.Roots) > 0 {
 		expanded := expandRequestedRoots(p.Roots)
 		var newGuard *pathguard.Guard
 		if s.handler.lockedRoots {
-			newGuard, err = s.sharedGuard().RestrictToSubset(expanded)
+			baseGuard := s.sharedGuard()
+			if alreadyHello {
+				_, baseGuard, _ = s.current()
+			}
+			newGuard, err = baseGuard.RestrictToSubset(expanded)
 		} else {
 			newGuard, err = pathguard.New(expanded)
 		}
@@ -2002,6 +2559,20 @@ func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, e
 	if useSlimWire {
 		caps = append(caps, rpc.CapabilitySlimWire)
 	}
+	var (
+		relayHosts []rpc.RelayHostInfo
+		relaySeq   uint64
+	)
+	wantRelay := s.handler.relayProvider != nil && slices.Contains(p.Capabilities, rpc.CapabilityRelay)
+	s.relayCap.Store(wantRelay)
+	if wantRelay {
+		caps = append(caps, rpc.CapabilityRelay)
+		relaySeq, relayHosts = s.handler.snapshotRelayHosts()
+	}
+	s.ensureEventForwarder(s.handler.bus)
+	s.mu.Lock()
+	s.helloDone = true
+	s.mu.Unlock()
 
 	_, g, _ := s.current()
 	return rpc.HelloResponse{
@@ -2014,6 +2585,8 @@ func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, e
 		DaemonManaged:   s.handler.daemonManaged,
 		Capabilities:    caps,
 		Roots:           g.Roots(),
+		RelayHosts:      relayHosts,
+		RelayHostsSeq:   relaySeq,
 	}, nil
 }
 

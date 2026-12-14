@@ -28,6 +28,7 @@ type PeerHostConfig struct {
 	Version         string
 	MaxConns        int
 	FallbackAskPass gitexec.AskPassHandler
+	RelayProvider   RelayProvider
 }
 
 // PeerHostStatus summarizes the live state of a PeerHost.
@@ -70,16 +71,29 @@ func NewPeerHost(cfg PeerHostConfig) (*PeerHost, error) {
 		return nil, fmt.Errorf("load server fingerprint: %w", err)
 	}
 
+	maxConns := cfg.MaxConns
+	if maxConns <= 0 {
+		maxConns = peer.DefaultMaxConns
+	}
+	maxRelaySessions := 0
+	if cfg.RelayProvider != nil {
+		// Reserve capacity for direct Peer sessions and pairing invites so relay connections cannot starve them.
+		reserved := min(8, maxConns/2)
+		maxRelaySessions = max(1, maxConns-reserved)
+	}
+
 	h, err := NewHandler(Config{
-		AppConfig:       cfg.Config,
-		Services:        cfg.Services,
-		Bus:             cfg.Bus,
-		Watcher:         cfg.Watcher,
-		LockedRoots:     true,
-		ServerName:      cfg.ServerName,
-		Version:         cfg.Version,
-		DaemonManaged:   "self",
-		FallbackAskPass: cfg.FallbackAskPass,
+		AppConfig:        cfg.Config,
+		Services:         cfg.Services,
+		Bus:              cfg.Bus,
+		Watcher:          cfg.Watcher,
+		LockedRoots:      true,
+		ServerName:       cfg.ServerName,
+		Version:          cfg.Version,
+		DaemonManaged:    "self",
+		FallbackAskPass:  cfg.FallbackAskPass,
+		RelayProvider:    cfg.RelayProvider,
+		MaxRelaySessions: maxRelaySessions,
 	})
 	if err != nil {
 		return nil, err

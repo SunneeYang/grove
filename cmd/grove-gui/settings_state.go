@@ -22,6 +22,38 @@ type settingsSave struct {
 	rescan           bool
 	onboarding       bool
 	groupOrderBefore []string
+	hostsBefore      []config.HostConfig
+}
+
+func cloneHostConfigs(hosts []config.HostConfig) []config.HostConfig {
+	if hosts == nil {
+		return nil
+	}
+	tmp := config.Config{Hosts: hosts}
+	return tmp.Clone().Hosts
+}
+
+// mergeSettingsHosts preserves all authoritative host additions, removals, enables/disables,
+// and edits from live immediate actions while allowing SettingsHosts drafts to update AllowAutoStart.
+func mergeSettingsHosts(before, draft, current []config.HostConfig) []config.HostConfig {
+	out := cloneHostConfigs(current)
+	beforeByID := make(map[string]config.HostConfig, len(before))
+	for _, h := range before {
+		beforeByID[h.ID] = h
+	}
+	draftByID := make(map[string]config.HostConfig, len(draft))
+	for _, h := range draft {
+		draftByID[h.ID] = h
+	}
+	for i := range out {
+		id := out[i].ID
+		b, hadBefore := beforeByID[id]
+		d, hasDraft := draftByID[id]
+		if hadBefore && hasDraft && d.AllowAutoStart != b.AllowAutoStart && out[i].AllowAutoStart == b.AllowAutoStart {
+			out[i].AllowAutoStart = d.AllowAutoStart
+		}
+	}
+	return out
 }
 
 const layoutSaveDelay = 250 * time.Millisecond
@@ -436,6 +468,7 @@ func (c *Controller) publishConfigLocked(cfg *config.Config) {
 	prevCfg := c.vm.Config
 	uiConfig := cfg.UI
 	c.vm.Config = cfg
+	c.vm.RemoteServer.RelaySSHHosts = cfg.RemoteServer.RelaySSHHosts
 	if prevCfg == nil ||
 		!slices.Equal(prevCfg.Groups.HiddenRepos, cfg.Groups.HiddenRepos) ||
 		!slices.Equal(prevCfg.Groups.HiddenDirs, cfg.Groups.HiddenDirs) {
@@ -523,13 +556,15 @@ func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, resca
 		next.Groups.PinnedRepos = slices.Clone(c.vm.Config.Groups.PinnedRepos)
 		next.Groups.CollapsedGroups = slices.Clone(c.vm.Config.Groups.CollapsedGroups)
 		next.Groups.CollapsedHosts = slices.Clone(c.vm.Config.Groups.CollapsedHosts)
+		next.RemoteServer = c.vm.Config.RemoteServer
+		next.RemoteServer.ListenAddrs = slices.Clone(c.vm.Config.RemoteServer.ListenAddrs)
 		if tab != views.SettingsHosts {
 			next.Groups.Order = slices.Clone(c.vm.Config.Groups.Order)
 			next.Groups.HiddenRepos = slices.Clone(c.vm.Config.Groups.HiddenRepos)
 			next.Groups.HiddenDirs = slices.Clone(c.vm.Config.Groups.HiddenDirs)
-			next.RemoteServer = c.vm.Config.RemoteServer
-			next.RemoteServer.ListenAddrs = slices.Clone(c.vm.Config.RemoteServer.ListenAddrs)
 			next.Hosts = c.vm.Config.Clone().Hosts
+		} else {
+			next.Hosts = mergeSettingsHosts(c.vm.Config.Hosts, next.Hosts, c.vm.Config.Hosts)
 		}
 		if tab != views.SettingsGitAuth {
 			next.Git = c.vm.Config.Git
@@ -551,7 +586,12 @@ func (c *Controller) SaveConfig(next config.Config, tab views.SettingsTab, resca
 func (c *Controller) scheduleSettingsSaveLocked(next config.Config, tab views.SettingsTab, rescan, onboarding bool) {
 	c.stopLayoutSaveLocked()
 	c.pendingConfig = &settingsSave{
-		config: next.Clone(), tab: tab, rescan: rescan, onboarding: onboarding, groupOrderBefore: c.vm.Config.Groups.Order,
+		config:           next.Clone(),
+		tab:              tab,
+		rescan:           rescan,
+		onboarding:       onboarding,
+		groupOrderBefore: slices.Clone(c.vm.Config.Groups.Order),
+		hostsBefore:      cloneHostConfigs(c.vm.Config.Hosts),
 	}
 	c.vm.SettingsSaving, c.vm.SettingsError = true, ""
 	c.startSettingsSaveLocked()
@@ -578,15 +618,18 @@ func (c *Controller) saveSettings() {
 			saved.Groups.PinnedRepos = slices.Clone(current.Groups.PinnedRepos)
 			saved.Groups.CollapsedGroups = slices.Clone(current.Groups.CollapsedGroups)
 			saved.Groups.CollapsedHosts = slices.Clone(current.Groups.CollapsedHosts)
+			saved.RemoteServer = current.RemoteServer
+			saved.RemoteServer.ListenAddrs = slices.Clone(current.RemoteServer.ListenAddrs)
 			if draft.tab != views.SettingsHosts {
 				saved.Groups.Order = slices.Clone(current.Groups.Order)
 				saved.Groups.HiddenRepos = slices.Clone(current.Groups.HiddenRepos)
 				saved.Groups.HiddenDirs = slices.Clone(current.Groups.HiddenDirs)
-				saved.RemoteServer = current.RemoteServer
-				saved.RemoteServer.ListenAddrs = slices.Clone(current.RemoteServer.ListenAddrs)
 				saved.Hosts = current.Clone().Hosts
-			} else if !slices.Equal(draft.groupOrderBefore, current.Groups.Order) {
-				saved.Groups.Order = slices.Clone(current.Groups.Order)
+			} else {
+				saved.Hosts = mergeSettingsHosts(draft.hostsBefore, draft.config.Hosts, current.Hosts)
+				if !slices.Equal(draft.groupOrderBefore, current.Groups.Order) {
+					saved.Groups.Order = slices.Clone(current.Groups.Order)
+				}
 			}
 			if draft.tab != views.SettingsGitAuth {
 				saved.Git = current.Git
@@ -637,6 +680,9 @@ func (c *Controller) saveSettings() {
 				live.Groups.PinnedRepos = slices.Clone(c.vm.Config.Groups.PinnedRepos)
 				live.Groups.CollapsedGroups = slices.Clone(c.vm.Config.Groups.CollapsedGroups)
 				live.Groups.CollapsedHosts = slices.Clone(c.vm.Config.Groups.CollapsedHosts)
+				live.RemoteServer = c.vm.Config.RemoteServer
+				live.RemoteServer.ListenAddrs = slices.Clone(c.vm.Config.RemoteServer.ListenAddrs)
+				live.Hosts = mergeSettingsHosts(draft.hostsBefore, live.Hosts, c.vm.Config.Hosts)
 				if !slices.Equal(current.Groups.Order, c.vm.Config.Groups.Order) {
 					live.Groups.Order = c.vm.Config.Groups.Order
 					workspace.SortRepos(repos, live.Groups.Order)
@@ -662,7 +708,7 @@ func (c *Controller) saveSettings() {
 			c.remoteMgr.SetLocalServices(services, &live)
 		}
 		if draft != nil && err == nil && active && c.remoteMgr != nil {
-			c.remoteMgr.SyncConfig(&live)
+			c.syncRemoteConfig()
 		}
 		if oldServices != nil {
 			oldServices.CloseReplaced(services)

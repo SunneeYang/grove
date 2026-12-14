@@ -1103,6 +1103,13 @@ func findAutoSelectRepo(hosts []runtime.HostSnapshot, last app.RepoKey, waited b
 			}
 			// Otherwise (HostOffline / HostError / HostReconnecting / LastError != "" / scanned without match / grace expired):
 			// fall through immediately to online fallback (never accept offline cached repo!).
+		} else if parentID, _, isRelay := runtime.ParseRelayHostID(last.HostID); isRelay && !waited {
+			// Relayed hosts appear only after their parent Peer completes Hello; wait within grace while parent connects.
+			if parent := HostByID(hosts, parentID); parent != nil &&
+				(parent.Status == app.HostConnecting || parent.Status == app.HostBootstrapping) &&
+				parent.LastError == "" {
+				return app.RepoKey{}, true
+			}
 		}
 	}
 	// Fallback strictly prefers ONLINE hosts' repos (never offline cached repos).

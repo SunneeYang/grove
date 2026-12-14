@@ -73,9 +73,10 @@ type Config struct {
 }
 
 type RemoteServerConfig struct {
-	Enabled     bool     `toml:"enabled,omitempty"`
-	Port        int      `toml:"port,omitempty"`
-	ListenAddrs []string `toml:"listen_addrs,omitempty"`
+	Enabled       bool     `toml:"enabled,omitempty"`
+	Port          int      `toml:"port,omitempty"`
+	ListenAddrs   []string `toml:"listen_addrs,omitempty"`
+	RelaySSHHosts bool     `toml:"relay_ssh_hosts,omitempty"`
 }
 
 type HostConfig struct {
@@ -430,6 +431,9 @@ func (c *Config) validateRemote() error {
 		if h.ID == "local" {
 			return fmt.Errorf("hosts[%d].id must not be %q", i, "local")
 		}
+		if strings.ContainsRune(h.ID, ':') {
+			return fmt.Errorf("hosts[%d].id %q must not contain ':' (replace ':' with '-' in config.toml)", i, h.ID)
+		}
 		if _, dup := seenIDs[h.ID]; dup {
 			return fmt.Errorf("hosts[%d].id %q is duplicated", i, h.ID)
 		}
@@ -497,6 +501,9 @@ func (c *Config) validateRemote() error {
 				trimmed := strings.TrimSpace(list.values[j])
 				if trimmed == "" {
 					return fmt.Errorf("hosts[%d].%s must not contain an empty value", i, list.name)
+				}
+				if list.name == "pinned_repos" && strings.HasPrefix(list.values[j], "@relay:") {
+					continue
 				}
 				list.values[j] = trimmed
 			}

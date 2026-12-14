@@ -39,4 +39,13 @@ func TestLastRepoKeyPersistenceRoundTrip(t *testing.T) {
 	if !strings.Contains(string(raw), `"host_id":"lin-1"`) || !strings.Contains(string(raw), `"path":"/srv/grove"`) {
 		t.Fatalf("unexpected persisted payload: %s", string(raw))
 	}
+
+	// Trailing space in a valid POSIX repo path must be preserved verbatim.
+	spaceKey := app.RepoKey{HostID: "relay:mac-1:dev", Path: "/srv/repo "}
+	if err := saveLastRepoKey(dir, spaceKey); err != nil {
+		t.Fatalf("saveLastRepoKey(trailing space): %v", err)
+	}
+	if got := loadLastRepoKey(dir); got != spaceKey {
+		t.Fatalf("loadLastRepoKey(trailing space) = %+v, want %+v", got, spaceKey)
+	}
 }

@@ -282,14 +282,20 @@ func (c *Conn) OnEvent(h EventHandler) {
 
 // ActiveCallMethod reports the method name for an in-flight outgoing request ID.
 // Callers use this to verify causal binding for reverse callbacks such as askpass.Prompt.
-func (c *Conn) ActiveCallMethod(id uint64) (string, bool) {
+// ActiveCall reports the method name and call context of an in-flight outbound RPC call.
+func (c *Conn) ActiveCall(id uint64) (string, context.Context, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	call, ok := c.pending[id]
 	if !ok || !call.writing {
-		return "", false
+		return "", nil, false
 	}
-	return call.method, true
+	return call.method, call.ctx, true
+}
+
+func (c *Conn) ActiveCallMethod(id uint64) (string, bool) {
+	method, _, ok := c.ActiveCall(id)
+	return method, ok
 }
 
 // Call invokes method on the remote peer and decodes the response into result (if non-nil).

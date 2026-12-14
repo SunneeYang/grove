@@ -16,6 +16,7 @@ import (
 	"grove/internal/core/history"
 	"grove/internal/core/lfs"
 	"grove/internal/core/model"
+	"grove/internal/remote/rpc"
 )
 
 var errStale = errors.New("目标或改动已变化，请重新审阅")
@@ -204,6 +205,8 @@ func (c *Controller) selectLocked(key app.RepoKey) {
 	s := &c.state
 	*s = State{Hosts: s.Hosts, Pinned: s.Pinned, Invitation: s.Invitation, Committed: s.Committed, Target: Target{Key: key}}
 	c.service = c.mgr.ServicesForHost(key.HostID)
+	c.pendingDeniedRetry = false
+	c.retriedDeniedForSvc = false
 	c.review = review{}
 	c.graphReady = false
 	c.historyRawSkip = 0
@@ -253,9 +256,27 @@ func (c *Controller) readReview(watch bool) {
 		s.Loading = false
 		defer c.notify()
 		if err != nil {
+			if !watch && !c.retriedDeniedForSvc && errors.Is(err, rpc.ErrPermissionDenied) {
+				if snap, ok := hostSnapshotByID(s.Hosts, t.Key.HostID); ok {
+					if snap.ScanGen == 0 {
+						c.pendingDeniedRetry = true
+						s.Error = err.Error()
+						return
+					}
+					if hostHasWorktreePath(snap, t.Key.Path) {
+						c.retriedDeniedForSvc = true
+						c.pendingDeniedRetry = false
+						s.Error = ""
+						s.Loading = true
+						c.readReview(false)
+						return
+					}
+				}
+			}
 			s.Error = err.Error()
 			return
 		}
+		c.pendingDeniedRetry = false
 		// Reuse an already displayed media diff across unrelated changes.
 		// The same checkout and content are required. LFS must recheck presence.
 		keepFile := s.Diff != nil && s.Presence == lfs.PresenceUnknown && t.Head == r.repo.HeadSHA && t.Branch == r.repo.Branch &&

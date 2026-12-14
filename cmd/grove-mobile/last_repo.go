@@ -32,8 +32,7 @@ func loadLastRepoKey(dataDir string) app.RepoKey {
 		return app.RepoKey{}
 	}
 	rec.HostID = strings.TrimSpace(rec.HostID)
-	rec.Path = strings.TrimSpace(rec.Path)
-	if rec.HostID == "" || rec.Path == "" {
+	if rec.HostID == "" || strings.TrimSpace(rec.Path) == "" {
 		return app.RepoKey{}
 	}
 	return app.RepoKey{HostID: rec.HostID, Path: rec.Path}
