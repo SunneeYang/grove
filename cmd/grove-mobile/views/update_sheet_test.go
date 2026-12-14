@@ -184,3 +184,117 @@ func TestUpdateUIHiddenWhenDisabled(t *testing.T) {
 		t.Fatal("App Updates row should stay hidden when UpdateEnabled is false")
 	}
 }
+
+func TestUpdateNavigationNeutralWhenSuppressed(t *testing.T) {
+	cases := []struct {
+		name string
+		snap updater.Snapshot
+	}{
+		{
+			name: "AvailableSkippedExact",
+			snap: updater.Snapshot{
+				Status:         updater.StatusAvailable,
+				CurrentVersion: "0.7.0",
+				SkippedVersion: "0.8.0",
+				Available:      &updater.AvailableUpdate{Version: "0.8.0"},
+			},
+		},
+		{
+			name: "AvailableSkippedRollback",
+			snap: updater.Snapshot{
+				Status:         updater.StatusAvailable,
+				CurrentVersion: "0.7.0",
+				SkippedVersion: "0.9.0",
+				Available:      &updater.AvailableUpdate{Version: "0.8.0"},
+			},
+		},
+		{
+			name: "AvailableDismissed",
+			snap: updater.Snapshot{
+				Status:           updater.StatusAvailable,
+				CurrentVersion:   "0.7.0",
+				DismissedVersion: "0.8.0",
+				Available:        &updater.AvailableUpdate{Version: "0.8.0"},
+			},
+		},
+		{
+			name: "ReadyToInstallSkipped",
+			snap: updater.Snapshot{
+				Status:         updater.StatusReadyToInstall,
+				CurrentVersion: "0.7.0",
+				SkippedVersion: "0.8.0",
+				StagedPath:     "/cache/updates/grove-v0.8.0.apk",
+				Available:      &updater.AvailableUpdate{Version: "0.8.0"},
+			},
+		},
+		{
+			name: "ReadOnlyDismissed",
+			snap: updater.Snapshot{
+				Status:           updater.StatusReadOnly,
+				CurrentVersion:   "0.7.0",
+				DismissedVersion: "0.8.0",
+				Available:        &updater.AvailableUpdate{Version: "0.8.0"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if views.ShouldShowUpdateBadge(tc.snap) {
+				t.Fatalf("%s: expected ShouldShowUpdateBadge == false", tc.name)
+			}
+
+			s0 := makeFixtureState()
+			sig := ui.NewSignalFunc(s0, nil)
+			st := views.NewUIState(true)
+			st.UpdateState.Set(tc.snap)
+			hooks := views.PlatformHooks{UpdateEnabled: true}
+
+			tt := ui.NewTester(func() {
+				views.Root(sig.Get, mobile.Actions{}, st, hooks)
+			}, 390, 844)
+
+			// 1. Top bar badge hidden.
+			tt.Frame()
+			if _, ok := tt.Find("App update available"); ok {
+				t.Fatalf("%s: top bar update badge should be hidden", tc.name)
+			}
+
+			// 2. Drawer App Updates row shows neutral current version, not offer text, and still opens sheet.
+			st.DrawerOpen.Set(true)
+			tt.Frame()
+			if _, ok := tt.Find("App Updates"); !ok {
+				t.Fatalf("%s: expected App Updates row in drawer", tc.name)
+			}
+			if _, ok := tt.Find("v0.7.0"); !ok {
+				t.Fatalf("%s: expected neutral current version v0.7.0 subtitle in drawer", tc.name)
+			}
+			for _, forbidden := range []string{"v0.8.0 available", "v0.8.0 ready to install", "v0.8.0 available (manual)", "Ready to install"} {
+				if _, ok := tt.Find(forbidden); ok {
+					t.Fatalf("%s: drawer should not display suppressed offer text %q", tc.name, forbidden)
+				}
+			}
+
+			if err := tt.Click("App Updates"); err != nil {
+				t.Fatalf("%s: click App Updates in drawer: %v", tc.name, err)
+			}
+			tt.Frame()
+			if st.Sheet.Get() != views.SheetUpdate {
+				t.Fatalf("%s: clicking App Updates should still open SheetUpdate, got %v", tc.name, st.Sheet.Get())
+			}
+
+			// 3. Settings sheet App Updates row also stays neutral.
+			st.CloseSheet()
+			st.OpenSheet(views.SheetSettings, s0.Target)
+			tt.Frame()
+			if _, ok := tt.Find("v0.7.0"); !ok {
+				t.Fatalf("%s: expected neutral current version v0.7.0 subtitle in settings", tc.name)
+			}
+			for _, forbidden := range []string{"v0.8.0 available", "v0.8.0 ready to install", "v0.8.0 available (manual)", "Ready to install"} {
+				if _, ok := tt.Find(forbidden); ok {
+					t.Fatalf("%s: settings sheet should not display suppressed offer text %q", tc.name, forbidden)
+				}
+			}
+		})
+	}
+}

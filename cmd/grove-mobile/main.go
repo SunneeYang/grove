@@ -33,8 +33,9 @@ func main() {
 	var win *mygo.Window
 	bio := &biometricCoordinator{}
 	var (
-		updMu  sync.Mutex
-		updMgr *mobileUpdateManager
+		updMu     sync.Mutex
+		updMgr    *mobileUpdateManager
+		updBridge *updateUIBridge
 	)
 	getUpdater := func() *mobileUpdateManager {
 		updMu.Lock()
@@ -51,18 +52,29 @@ func main() {
 		if err != nil || cacheDir == "" {
 			cacheDir = filepath.Join(dataDir, "cache")
 		}
-		mgr := newMobileUpdateManager(defaultMobileUpdateConfig(
+		// Seed initial network status on the main thread before starting workers
+		// so background goroutines never block on synchronous mygo.Network.Status().
+		ns := mygo.Network.Status()
+		bridge := newUpdateUIBridge()
+		cfg := defaultMobileUpdateConfig(
 			dataDir,
 			cacheDir,
-			func(snap updater.Snapshot) {
-				mygo.RunOnMain(func() { uiState.UpdateState.Set(snap) })
-			},
-			func(msg string) {
-				mygo.RunOnMain(func() { uiState.LocalToast.Set(msg) })
-			},
-		))
+			func(updater.Snapshot) { bridge.Notify() },
+			bridge.Toast,
+		)
+		cfg.InitialOnline = ns.Online
+		cfg.InitialMetered = ns.Metered
+		mgr := newMobileUpdateManager(cfg)
 		updMgr = mgr
+		updBridge = bridge
 		updMu.Unlock()
+
+		go bridge.Run(
+			mygo.RunOnMain,
+			mgr.Snapshot,
+			func(snap updater.Snapshot) { uiState.UpdateState.Set(snap) },
+			func(msg string) { uiState.LocalToast.Set(msg) },
+		)
 		mgr.Start(context.Background())
 	}
 
@@ -170,8 +182,15 @@ func main() {
 		}
 	})
 	mygo.App.OnQuit(func() {
-		if u := getUpdater(); u != nil {
-			u.Stop()
+		updMu.Lock()
+		u, b := updMgr, updBridge
+		updMgr, updBridge = nil, nil
+		updMu.Unlock()
+		if b != nil {
+			b.Close()
+		}
+		if u != nil {
+			u.Close()
 		}
 		life.HandleQuit()
 	})
