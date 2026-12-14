@@ -10,10 +10,9 @@ UPDATE_FEED_BASE_URL ?= https://github.com/SunneeYang/grove/releases/latest/down
 UPDATE_RELEASE_PAGE_URL ?=
 SIGNER_OUT ?=
 SIGNER_BIN ?=
-TRUSTED_SOURCE ?=
 PROVENANCE ?=
-GROVE_SIGNER_BIN ?= $(SIGNER_BIN)
-GROVE_TRUSTED_SOURCE ?= $(TRUSTED_SOURCE)
+PROVENANCE_SHA256 ?=
+PRIVATE_KEY_FILE ?=
 
 HOST_OS ?= $(shell go env GOOS)
 HOST_ARCH ?= $(shell go env GOARCH)
@@ -96,13 +95,24 @@ dmg: app
 release:
 	VERSION=$(VERSION) BUILD_NUMBER=$(BUILD_NUMBER) BUNDLE_GIT=$(BUNDLE_GIT) UPDATE_PUBLIC_KEY="$(UPDATE_PUBLIC_KEY)" UPDATE_FEED_BASE_URL="$(UPDATE_FEED_BASE_URL)" UPDATE_RELEASE_PAGE_URL="$(UPDATE_RELEASE_PAGE_URL)" GRAMMAR_TAGS="$(GRAMMAR_TAGS)" ./scripts/package-release.sh
 
+# Run from a separate clean trusted checkout (never from the build checkout).
 build-signer:
-	@if [ -z "$(strip $(SIGNER_OUT))" ]; then echo "error: SIGNER_OUT is required (must point outside the build checkout)" >&2; exit 1; fi
+	@if [ -z "$(strip $(SIGNER_OUT))" ]; then echo "error: SIGNER_OUT is required (run from a clean trusted checkout; must point outside the build checkout)" >&2; exit 1; fi
 	mkdir -p "$$(dirname "$(SIGNER_OUT)")"
 	CGO_ENABLED=0 go build -trimpath -o "$(SIGNER_OUT)" ./cmd/grove-release
 
+# Never compiles a signer from the current checkout. Build the signer first from a
+# clean trusted checkout via `make build-signer SIGNER_OUT=/trusted/grove-release`.
 sign-release:
-	VERSION=$(VERSION) UPDATE_PUBLIC_KEY="$(UPDATE_PUBLIC_KEY)" UPDATE_FEED_BASE_URL="$(UPDATE_FEED_BASE_URL)" GROVE_SIGNER_BIN="$(GROVE_SIGNER_BIN)" GROVE_TRUSTED_SOURCE="$(GROVE_TRUSTED_SOURCE)" PROVENANCE="$(PROVENANCE)" ./scripts/sign-release.sh
+	@if [ -z "$(strip $(SIGNER_BIN))" ] || [ -z "$(strip $(PROVENANCE))" ] || [ -z "$(strip $(PROVENANCE_SHA256))" ] || [ -z "$(strip $(PRIVATE_KEY_FILE))" ]; then \
+		echo "error: sign-release requires SIGNER_BIN, PROVENANCE, PROVENANCE_SHA256, and PRIVATE_KEY_FILE (run 'make build-signer SIGNER_OUT=/trusted/grove-release' from a clean trusted checkout first)" >&2; \
+		exit 1; \
+	fi
+	VERSION=$(VERSION) UPDATE_PUBLIC_KEY="$(UPDATE_PUBLIC_KEY)" UPDATE_FEED_BASE_URL="$(UPDATE_FEED_BASE_URL)" ./scripts/sign-release.sh \
+		--signer-bin "$(SIGNER_BIN)" \
+		--provenance "$(PROVENANCE)" \
+		--provenance-sha256 "$(PROVENANCE_SHA256)" \
+		--private-key-file "$(PRIVATE_KEY_FILE)"
 
 update-keygen:
 	go run ./cmd/grove-release keygen

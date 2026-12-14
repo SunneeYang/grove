@@ -536,18 +536,16 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 	manifestPath := filepath.Join(opts.OutDir, updater.ManifestName(opts.Target))
 	sigPath := filepath.Join(opts.OutDir, updater.ManifestSignatureName(opts.Target))
 
-	if err := publishStagedFile(stagedAssetPath, destAssetPath, 0o644); err != nil {
-		return err
-	}
+	publishPairs := make([]stagedPublish, 0, len(stagedOutputs)+3)
+	publishPairs = append(publishPairs, stagedPublish{tmpPath: stagedAssetPath, dstPath: destAssetPath, mode: 0o644})
 	for _, st := range stagedOutputs {
-		if err := publishStagedFile(st.tmpPath, st.dstPath, 0o644); err != nil {
-			return err
-		}
+		publishPairs = append(publishPairs, stagedPublish{tmpPath: st.tmpPath, dstPath: st.dstPath, mode: 0o644})
 	}
-	if err := publishStagedFile(manifestTmp, manifestPath, 0o644); err != nil {
-		return err
-	}
-	if err := publishStagedFile(sigTmp, sigPath, 0o644); err != nil {
+	publishPairs = append(publishPairs,
+		stagedPublish{tmpPath: manifestTmp, dstPath: manifestPath, mode: 0o644},
+		stagedPublish{tmpPath: sigTmp, dstPath: sigPath, mode: 0o644},
+	)
+	if err := publishStagedFiles(opts.OutDir, publishPairs); err != nil {
 		return err
 	}
 	committed = true
@@ -1248,11 +1246,103 @@ func writeStagedBytes(outDir string, data []byte) (string, error) {
 	return tmpPath, nil
 }
 
+// renameFile is injectable in unit tests to simulate late publication failures.
+var renameFile = os.Rename
+
+type stagedPublish struct {
+	tmpPath string
+	dstPath string
+	mode    os.FileMode
+}
+
 func publishStagedFile(tmpPath, dstPath string, mode os.FileMode) error {
 	if err := os.Chmod(tmpPath, mode); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, dstPath)
+	return renameFile(tmpPath, dstPath)
+}
+
+// publishStagedFiles atomically replaces a multi-file release generation with
+// destination preflight and full rollback so any rename failure leaves the
+// previous generation byte-identical.
+func publishStagedFiles(outDir string, pairs []stagedPublish) error {
+	if len(pairs) == 0 {
+		return nil
+	}
+
+	seenDst := make(map[string]struct{}, len(pairs))
+	existing := make([]bool, len(pairs))
+	for i, p := range pairs {
+		cleanDst := filepath.Clean(p.dstPath)
+		if _, dup := seenDst[cleanDst]; dup {
+			return fmt.Errorf("duplicate publish destination %q", p.dstPath)
+		}
+		seenDst[cleanDst] = struct{}{}
+
+		info, err := os.Lstat(p.dstPath)
+		if err == nil {
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("refusing to publish %q: destination exists and is not a regular file", p.dstPath)
+			}
+			existing[i] = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("preflight %q: %w", p.dstPath, err)
+		}
+		if err := os.Chmod(p.tmpPath, p.mode); err != nil {
+			return fmt.Errorf("chmod staged %q: %w", p.dstPath, err)
+		}
+	}
+
+	type backupPair struct {
+		dst string
+		bak string
+	}
+	var backups []backupPair
+	var published []string
+
+	rollback := func() {
+		for i := len(published) - 1; i >= 0; i-- {
+			_ = os.Remove(published[i])
+		}
+		for i := len(backups) - 1; i >= 0; i-- {
+			_ = os.Rename(backups[i].bak, backups[i].dst)
+		}
+		for _, p := range pairs {
+			_ = os.Remove(p.tmpPath)
+		}
+	}
+
+	for i, p := range pairs {
+		if !existing[i] {
+			continue
+		}
+		bakFile, err := os.CreateTemp(outDir, fmt.Sprintf(".grove-bak-%d-*", i))
+		if err != nil {
+			rollback()
+			return fmt.Errorf("create backup for %q: %w", p.dstPath, err)
+		}
+		bakPath := bakFile.Name()
+		_ = bakFile.Close()
+		if err := renameFile(p.dstPath, bakPath); err != nil {
+			_ = os.Remove(bakPath)
+			rollback()
+			return fmt.Errorf("backup %q: %w", p.dstPath, err)
+		}
+		backups = append(backups, backupPair{dst: p.dstPath, bak: bakPath})
+	}
+
+	for _, p := range pairs {
+		if err := renameFile(p.tmpPath, p.dstPath); err != nil {
+			rollback()
+			return fmt.Errorf("publish %q: %w", p.dstPath, err)
+		}
+		published = append(published, p.dstPath)
+	}
+
+	for _, b := range backups {
+		_ = os.Remove(b.bak)
+	}
+	return nil
 }
 
 func verifyStagedFileDigest(path string, wantSize int64, wantDigest []byte) error {

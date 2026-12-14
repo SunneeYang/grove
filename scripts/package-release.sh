@@ -248,6 +248,14 @@ build_windows arm64
 build_linux amd64
 build_linux arm64
 
+sha256_file() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        sha256sum "$1" | awk '{print $1}'
+    fi
+}
+
 # Capture trusted build provenance (embedded public key + SHA-256 of every
 # unsigned update archive) BEFORE invoking npm/vsce in package-vscode.sh.
 echo "==> Recording BUILD_PROVENANCE.json before VS Code packaging..."
@@ -262,6 +270,9 @@ echo "==> Recording BUILD_PROVENANCE.json before VS Code packaging..."
     "grove-update-v${VERSION}-windows-arm64.tar.gz" \
     "grove-cli-v${VERSION}-linux-amd64.tar.gz" \
     "grove-cli-v${VERSION}-linux-arm64.tar.gz"
+
+PROVENANCE_SHA256="$(sha256_file "${WORK_ROOT}/BUILD_PROVENANCE.json")"
+echo "PROVENANCE_SHA256=${PROVENANCE_SHA256}"
 
 cp "${WORK_ROOT}/BUILD_PROVENANCE.json" "${ABS_OUT_DIR}/BUILD_PROVENANCE.json"
 if [ -n "$PROVENANCE_OUT" ]; then
@@ -324,5 +335,6 @@ ls -lh "$OUT_DIR"
 cat "${OUT_DIR}/SHA256SUMS.txt"
 
 if [ -n "$UPDATE_PUBLIC_KEY" ]; then
-    echo "==> Build complete. Next: run scripts/sign-release.sh in an isolated step with --signer-bin (or --trusted-source) to sign update manifests, deltas, and .sig files."
+    echo "==> Build complete. PROVENANCE_SHA256=${PROVENANCE_SHA256}"
+    echo "==> Next: run scripts/sign-release.sh in an isolated step with --signer-bin (or --trusted-source --trusted-rev) and --provenance-sha256 ${PROVENANCE_SHA256} to sign update manifests, deltas, and .sig files."
 fi

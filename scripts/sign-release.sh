@@ -4,18 +4,47 @@ set -eu
 # Isolated release signing entrypoint.
 # Run ONLY after scripts/package-release.sh (and all npm/vsce build tooling)
 # has exited. Requires a trusted prebuilt grove-release executable outside the
-# build checkout (--signer-bin / GROVE_SIGNER_BIN) or a separate clean trusted
-# checkout (--trusted-source / GROVE_TRUSTED_SOURCE), and verifies
-# BUILD_PROVENANCE.json (embedded public key + SHA-256 of every unsigned update
-# archive) BEFORE provisioning the signing private key.
+# build checkout (--signer-bin / GROVE_SIGNER_BIN) or a separate clean pinned
+# checkout (--trusted-source / GROVE_TRUSTED_SOURCE with --trusted-rev /
+# GROVE_TRUSTED_REV), and authenticates a single immutable snapshot of
+# BUILD_PROVENANCE.json against --provenance-sha256 BEFORE provisioning the
+# signing private key.
 #
 # Usage:
 #   scripts/sign-release.sh --signer-bin /trusted/grove-release \
+#       --provenance-sha256 <64-hex> \
 #       [--private-key-file /path/to/key] [--out-dir dist/release-v0.7.0] \
 #       [--provenance /path/to/BUILD_PROVENANCE.json]
 
+# Capture and immediately clear ambient private key environment variables so no
+# child process (git, go build, shasum, provenance verification) ever inherits them.
+SAVED_PRIVATE_KEY="${GROVE_UPDATE_PRIVATE_KEY:-}"
+SAVED_PRIVATE_KEY_FILE="${GROVE_UPDATE_PRIVATE_KEY_FILE:-}"
+unset GROVE_UPDATE_PRIVATE_KEY GROVE_UPDATE_PRIVATE_KEY_FILE
+
 cd "$(dirname "$0")/.."
 BUILD_CHECKOUT="$(pwd -P)"
+
+sha256_file() {
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        sha256sum "$1" | awk '{print $1}'
+    fi
+}
+
+normalize_hex_exact() {
+    raw=$1
+    want_len=$2
+    val=$(printf '%s' "$raw" | tr 'A-F' 'a-f')
+    case "$val" in
+        *[!0-9a-f]*) return 1 ;;
+    esac
+    if [ "${#val}" -ne "$want_len" ]; then
+        return 1
+    fi
+    printf '%s\n' "$val"
+}
 
 default_make_var() {
     awk -v k="$1" '$1 == k && $2 == "?=" { print $3; exit }' Makefile 2>/dev/null || true
@@ -64,8 +93,10 @@ VERSION="${VERSION:-$(default_make_var VERSION)}"
 VERSION="${VERSION:-0.7.0}"
 OUT_DIR="${OUT_DIR:-}"
 PROVENANCE_FILE="${PROVENANCE:-}"
+PROVENANCE_SHA256_ARG="${GROVE_PROVENANCE_SHA256:-}"
 SIGNER_BIN_ARG="${GROVE_SIGNER_BIN:-}"
 TRUSTED_SOURCE_ARG="${GROVE_TRUSTED_SOURCE:-}"
+TRUSTED_REV_ARG="${GROVE_TRUSTED_REV:-}"
 UPDATE_PUBLIC_KEY="${UPDATE_PUBLIC_KEY:-}"
 UPDATE_FEED_BASE_URL="${UPDATE_FEED_BASE_URL:-https://github.com/SunneeYang/grove/releases/latest/download}"
 UPDATE_FEED_BASE_URL="${UPDATE_FEED_BASE_URL%/}"
@@ -120,12 +151,28 @@ while [ "$#" -gt 0 ]; do
             TRUSTED_SOURCE_ARG="$2"
             shift 2
             ;;
+        --trusted-rev)
+            if [ "$#" -lt 2 ]; then
+                echo "error: --trusted-rev requires a 40-character commit SHA" >&2
+                exit 1
+            fi
+            TRUSTED_REV_ARG="$2"
+            shift 2
+            ;;
         --provenance)
             if [ "$#" -lt 2 ]; then
                 echo "error: --provenance requires a path" >&2
                 exit 1
             fi
             PROVENANCE_FILE="$2"
+            shift 2
+            ;;
+        --provenance-sha256)
+            if [ "$#" -lt 2 ]; then
+                echo "error: --provenance-sha256 requires a 64-character SHA-256 hex digest" >&2
+                exit 1
+            fi
+            PROVENANCE_SHA256_ARG="$2"
             shift 2
             ;;
         --android-apk)
@@ -154,7 +201,7 @@ while [ "$#" -gt 0 ]; do
             ;;
         *)
             echo "error: unknown argument: $1" >&2
-            echo "usage: scripts/sign-release.sh (--signer-bin <path> | --trusted-source <dir>) [--provenance <path>] [--private-key-file <path>] [--out-dir <dir>] [--version <ver>] [--android-apk <apk> --expected-cert-sha256 <hex>]" >&2
+            echo "usage: scripts/sign-release.sh (--signer-bin <path> | --trusted-source <dir> --trusted-rev <40-hex>) --provenance-sha256 <64-hex> [--provenance <path>] [--private-key-file <path>] [--out-dir <dir>] [--version <ver>] [--android-apk <apk> --expected-cert-sha256 <hex>]" >&2
             exit 1
             ;;
     esac
@@ -195,13 +242,23 @@ if [ -n "$ANDROID_APK" ]; then
     fi
 fi
 
-# Validate trusted signing boundary BEFORE touching or provisioning the private key.
+# Validate trusted signing boundary and authenticated provenance digest BEFORE
+# building anything, reading provenance, or touching the private key.
 if [ -n "$SIGNER_BIN_ARG" ] && [ -n "$TRUSTED_SOURCE_ARG" ]; then
     echo "error: --signer-bin and --trusted-source are mutually exclusive" >&2
     exit 1
 fi
 if [ -z "$SIGNER_BIN_ARG" ] && [ -z "$TRUSTED_SOURCE_ARG" ]; then
-    echo "error: trusted signer required: pass --signer-bin <path> (GROVE_SIGNER_BIN) or --trusted-source <clean-checkout> (GROVE_TRUSTED_SOURCE) outside the build checkout" >&2
+    echo "error: trusted signer required: pass --signer-bin <path> (GROVE_SIGNER_BIN) or --trusted-source <clean-checkout> --trusted-rev <40-hex> (GROVE_TRUSTED_SOURCE / GROVE_TRUSTED_REV) outside the build checkout" >&2
+    exit 1
+fi
+if [ -z "$PROVENANCE_SHA256_ARG" ]; then
+    echo "error: --provenance-sha256 <64-hex> (or GROVE_PROVENANCE_SHA256) is required to authenticate BUILD_PROVENANCE.json" >&2
+    exit 1
+fi
+EXPECTED_PROV_SHA256="$(normalize_hex_exact "$PROVENANCE_SHA256_ARG" 64 || true)"
+if [ -z "$EXPECTED_PROV_SHA256" ]; then
+    echo "error: invalid --provenance-sha256 (expected 64 hex characters): $PROVENANCE_SHA256_ARG" >&2
     exit 1
 fi
 
@@ -233,6 +290,15 @@ if [ -n "$SIGNER_BIN_ARG" ]; then
     fi
     SIGNER_BIN="$SIGNER_REAL"
 else
+    if [ -z "$TRUSTED_REV_ARG" ]; then
+        echo "error: --trusted-rev <40-hex-commit> (or GROVE_TRUSTED_REV) is required with --trusted-source" >&2
+        exit 1
+    fi
+    EXPECTED_TRUSTED_REV="$(normalize_hex_exact "$TRUSTED_REV_ARG" 40 || true)"
+    if [ -z "$EXPECTED_TRUSTED_REV" ]; then
+        echo "error: invalid --trusted-rev (expected 40-character commit SHA): $TRUSTED_REV_ARG" >&2
+        exit 1
+    fi
     if [ ! -d "$TRUSTED_SOURCE_ARG" ] || [ ! -d "${TRUSTED_SOURCE_ARG}/cmd/grove-release" ]; then
         echo "error: --trusted-source must be a clean Grove checkout containing cmd/grove-release: $TRUSTED_SOURCE_ARG" >&2
         exit 1
@@ -246,20 +312,46 @@ else
         echo "error: refusing --trusted-source inside release output directory: $TRUSTED_SOURCE_ARG" >&2
         exit 1
     fi
+    TRUSTED_HEAD="$(git -C "$TRUSTED_REAL" rev-parse --verify HEAD 2>/dev/null || true)"
+    if [ "$TRUSTED_HEAD" != "$EXPECTED_TRUSTED_REV" ]; then
+        echo "error: --trusted-source HEAD mismatch: got ${TRUSTED_HEAD:-<none>}, want ${EXPECTED_TRUSTED_REV}" >&2
+        exit 1
+    fi
+    if ! TRUSTED_STATUS="$(git -C "$TRUSTED_REAL" status --porcelain 2>/dev/null)"; then
+        echo "error: failed to inspect git status of --trusted-source: $TRUSTED_SOURCE_ARG" >&2
+        exit 1
+    fi
+    if [ -n "$TRUSTED_STATUS" ]; then
+        echo "error: refusing dirty --trusted-source checkout: $TRUSTED_SOURCE_ARG" >&2
+        exit 1
+    fi
     SIGN_STAGE="$( (umask 077 && mktemp -d "${TMPDIR:-/tmp}/grove-sign.XXXXXX") )"
     SIGNER_BIN="${SIGN_STAGE}/grove-release"
-    echo "==> Building trusted grove-release signer from clean source checkout..."
+    echo "==> Building trusted grove-release signer from clean pinned checkout (${EXPECTED_TRUSTED_REV})..."
     (
-        unset GROVE_UPDATE_PRIVATE_KEY GROVE_UPDATE_PRIVATE_KEY_FILE
         cd "$TRUSTED_REAL"
         CGO_ENABLED=0 go build -trimpath -o "$SIGNER_BIN" ./cmd/grove-release
     )
 fi
 
-# Verify BUILD_PROVENANCE.json (embedded public key + SHA-256 of every unsigned
-# update archive) BEFORE reading or provisioning the private signing key.
+if [ -z "$SIGN_STAGE" ]; then
+    SIGN_STAGE="$( (umask 077 && mktemp -d "${TMPDIR:-/tmp}/grove-sign.XXXXXX") )"
+fi
+
+# Copy BUILD_PROVENANCE.json ONCE into a private 0600 snapshot, authenticate its
+# SHA-256 against --provenance-sha256, and verify EVERY archive digest against
+# that single immutable snapshot BEFORE provisioning the private signing key.
+PROVENANCE_SNAPSHOT="${SIGN_STAGE}/BUILD_PROVENANCE.json"
+(umask 077 && cat "$PROVENANCE_FILE" > "$PROVENANCE_SNAPSHOT")
+chmod 600 "$PROVENANCE_SNAPSHOT"
+ACTUAL_PROV_SHA256="$(sha256_file "$PROVENANCE_SNAPSHOT")"
+if [ "$ACTUAL_PROV_SHA256" != "$EXPECTED_PROV_SHA256" ]; then
+    echo "error: BUILD_PROVENANCE.json SHA-256 mismatch: got ${ACTUAL_PROV_SHA256}, want ${EXPECTED_PROV_SHA256}" >&2
+    exit 1
+fi
+
 PROVENANCE_PUB="$("$SIGNER_BIN" provenance \
-    --verify "$PROVENANCE_FILE" \
+    --verify "$PROVENANCE_SNAPSHOT" \
     --version "$VERSION" \
     --expected-public-key "$UPDATE_PUBLIC_KEY" \
     --dir "$OUT_DIR" \
@@ -271,31 +363,26 @@ PROVENANCE_PUB="$("$SIGNER_BIN" provenance \
     "grove-cli-v${VERSION}-linux-arm64.tar.gz")"
 
 # Provision the private key only after the signer boundary and provenance pass.
-if [ -z "$SIGN_STAGE" ]; then
-    SIGN_STAGE="$( (umask 077 && mktemp -d "${TMPDIR:-/tmp}/grove-sign.XXXXXX") )"
-fi
-
 if [ -n "$KEY_FILE_ARG" ]; then
     KEY_FILE="$KEY_FILE_ARG"
-elif [ -n "${GROVE_UPDATE_PRIVATE_KEY_FILE:-}" ]; then
-    KEY_FILE="$GROVE_UPDATE_PRIVATE_KEY_FILE"
-elif [ -n "${GROVE_UPDATE_PRIVATE_KEY:-}" ]; then
+elif [ -n "$SAVED_PRIVATE_KEY_FILE" ]; then
+    KEY_FILE="$SAVED_PRIVATE_KEY_FILE"
+elif [ -n "$SAVED_PRIVATE_KEY" ]; then
     KEY_FILE="${SIGN_STAGE}/update.key"
-    (umask 077 && printf '%s\n' "$GROVE_UPDATE_PRIVATE_KEY" > "$KEY_FILE")
+    (umask 077 && printf '%s\n' "$SAVED_PRIVATE_KEY" > "$KEY_FILE")
     chmod 600 "$KEY_FILE"
     KEY_TEMP_CREATED=1
 else
     echo "error: signing private key required (--private-key-file, GROVE_UPDATE_PRIVATE_KEY_FILE, or GROVE_UPDATE_PRIVATE_KEY)" >&2
     exit 1
 fi
+SAVED_PRIVATE_KEY=""
+SAVED_PRIVATE_KEY_FILE=""
 
 if [ ! -f "$KEY_FILE" ]; then
     echo "error: private key file not found: $KEY_FILE" >&2
     exit 1
 fi
-
-# Clear key environment variables so no child inherits ambient secrets.
-unset GROVE_UPDATE_PRIVATE_KEY GROVE_UPDATE_PRIVATE_KEY_FILE
 
 derived_pub="$("$SIGNER_BIN" pubkey --private-key-file "$KEY_FILE")"
 if [ "$PROVENANCE_PUB" != "$derived_pub" ]; then
@@ -315,7 +402,7 @@ sign_desktop_target() {
         echo "error: missing desktop update archive: $archive" >&2
         exit 1
     fi
-    expected_sha="$("$SIGNER_BIN" provenance --hash "$PROVENANCE_FILE" --artifact "$asset")"
+    expected_sha="$("$SIGNER_BIN" provenance --hash "$PROVENANCE_SNAPSHOT" --artifact "$asset")"
     if [ -n "$UPDATE_PREV_FEED_BASE_URL" ]; then
         "$SIGNER_BIN" package \
             --target "$target" \
@@ -350,7 +437,7 @@ sign_linux_target() {
         echo "error: missing Linux CLI archive: $archive" >&2
         exit 1
     fi
-    expected_sha="$("$SIGNER_BIN" provenance --hash "$PROVENANCE_FILE" --artifact "$asset")"
+    expected_sha="$("$SIGNER_BIN" provenance --hash "$PROVENANCE_SNAPSHOT" --artifact "$asset")"
     "$SIGNER_BIN" package \
         --target "$target" \
         --version "$VERSION" \
