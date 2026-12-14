@@ -5,8 +5,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -504,31 +502,16 @@ func TestAllowAutoStartSkipsRoutineStartOnly(t *testing.T) {
 	})
 }
 
-func TestEd25519VerificationAndHTTPSArtifactResolution(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+func TestSHA256VerificationAndHTTPSArtifactResolution(t *testing.T) {
 	fakeBin := []byte("#!/bin/sh\necho grove-linux-amd64\n")
 	archiveName := "grove-cli-v0.5.0-linux-amd64.tar.gz"
 	archiveBytes := makeTarGz(t, map[string][]byte{"grove": fakeBin})
 	sum := sha256.Sum256(archiveBytes)
 	sumsTxt := []byte(fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), archiveName))
-	sig := ed25519.Sign(priv, sumsTxt)
 
-	// Direct verification tests.
-	if err := VerifyChecksumsSignature(sumsTxt, sig, pub); err != nil {
-		t.Fatalf("VerifyChecksumsSignature valid failed: %v", err)
-	}
+	// Direct SHA-256 verification tests.
 	if err := VerifyFileSHA256(archiveBytes, hex.EncodeToString(sum[:])); err != nil {
 		t.Fatalf("VerifyFileSHA256 valid failed: %v", err)
-	}
-
-	// Tampered checksums rejected.
-	tamperedSums := bytes.ReplaceAll(sumsTxt, []byte("0.5.0"), []byte("0.5.1"))
-	if err := VerifyChecksumsSignature(tamperedSums, sig, pub); !errors.Is(err, ErrInvalidSignature) {
-		t.Fatalf("expected ErrInvalidSignature on tampered sums, got %v", err)
 	}
 
 	// Tampered binary rejected.
@@ -537,16 +520,13 @@ func TestEd25519VerificationAndHTTPSArtifactResolution(t *testing.T) {
 		t.Fatalf("expected ErrChecksumMismatch on tampered archive, got %v", err)
 	}
 
-	// End-to-end HTTPS TLS server test: valid, tampered binary, tampered signature, and http:// rejection.
-	var serveArchive, serveSums, serveSig []byte
-	serveArchive, serveSums, serveSig = archiveBytes, sumsTxt, sig
+	// End-to-end HTTPS TLS server test: valid, tampered binary, missing checksum entry, and http:// rejection.
+	serveArchive, serveSums := archiveBytes, sumsTxt
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch filepath.Base(r.URL.Path) {
 		case "SHA256SUMS.txt":
 			_, _ = w.Write(serveSums)
-		case "SHA256SUMS.txt.sig":
-			_, _ = w.Write(serveSig)
 		case archiveName:
 			_, _ = w.Write(serveArchive)
 		default:
@@ -557,15 +537,14 @@ func TestEd25519VerificationAndHTTPSArtifactResolution(t *testing.T) {
 
 	cacheDir := t.TempDir()
 	b := &Bootstrapper{
-		ClientVersion:    "0.5.0",
-		ClientProtocol:   1,
-		HTTPClient:       srv.Client(),
-		ReleasePublicKey: pub,
-		ReleaseBaseURL:   srv.URL,
-		CacheDir:         cacheDir,
+		ClientVersion:  "0.5.0",
+		ClientProtocol: 1,
+		HTTPClient:     srv.Client(),
+		ReleaseBaseURL: srv.URL,
+		CacheDir:       cacheDir,
 	}
 
-	// 1) Valid HTTPS download succeeds and populates cache.
+	// 1) Valid HTTPS download succeeds without .sig and populates cache.
 	gotBin, err := b.resolveArtifact(context.Background(), config.HostConfig{SSHTarget: "dev@h"}, "amd64")
 	if err != nil {
 		t.Fatalf("resolveArtifact valid HTTPS failed: %v", err)
@@ -589,18 +568,16 @@ func TestEd25519VerificationAndHTTPSArtifactResolution(t *testing.T) {
 	}
 	serveArchive = archiveBytes
 
-	// 3) Bad Ed25519 signature is rejected before archive download.
-	badSig := slices.Clone(sig)
-	badSig[0] ^= 0xff
-	serveSig = badSig
+	// 3) Missing archive entry in SHA256SUMS.txt is rejected before archive download.
+	serveSums = []byte("0000000000000000000000000000000000000000000000000000000000000000  other.tar.gz\n")
 	_, err = b.resolveArtifact(context.Background(), config.HostConfig{
 		SSHTarget:    "dev@h",
 		UploadSource: srv.URL + "/v0.5.0",
 	}, "amd64")
-	if !errors.Is(err, ErrInvalidSignature) {
-		t.Fatalf("expected ErrInvalidSignature for bad signature, got %v", err)
+	if !errors.Is(err, ErrChecksumNotFound) {
+		t.Fatalf("expected ErrChecksumNotFound for missing checksum entry, got %v", err)
 	}
-	serveSig = sig
+	serveSums = sumsTxt
 
 	// 4) Plain http:// mirror is explicitly rejected.
 	_, err = b.resolveArtifact(context.Background(), config.HostConfig{

@@ -2,8 +2,7 @@
 set -eu
 
 # Builds and packages all macOS (arm64, amd64), Windows (amd64, arm64), and
-# Linux CLI/Agent (amd64, arm64) release archives, plus SHA256SUMS.txt (and
-# optional Ed25519 SHA256SUMS.txt.sig when GROVE_RELEASE_SIGN_KEY is set).
+# Linux CLI/Agent (amd64, arm64) release archives, plus SHA256SUMS.txt.
 
 cd "$(dirname "$0")/.."
 
@@ -132,13 +131,6 @@ fi
             > SHA256SUMS.txt
     fi
 )
-
-if [ -n "${GROVE_RELEASE_SIGN_KEY:-}" ]; then
-    echo "==> Signing SHA256SUMS.txt with Ed25519 key..."
-    openssl pkeyutl -sign -inkey "$GROVE_RELEASE_SIGN_KEY" -rawin \
-        -in "${OUT_DIR}/SHA256SUMS.txt" \
-        -out "${OUT_DIR}/SHA256SUMS.txt.sig"
-fi
 
 rm -rf "$STAGE_DIR"
 ls -lh "$OUT_DIR"

@@ -48,7 +48,7 @@ func (b *Bootstrapper) describeUploadSource(cfg config.HostConfig, arch string) 
 // resolveArtifact returns the verified Linux binary bytes for arch from:
 // (1) local cache ~/.cache/grove/agents/v<VER>/grove-linux-<arch> (when upload_source is unset),
 // (2) local offline file when upload_source is a local path, or
-// (3) HTTPS download from GitHub Releases or custom HTTPS mirror with Ed25519 + SHA-256 verification.
+// (3) HTTPS download from GitHub Releases or custom HTTPS mirror with SHA-256 verification.
 func (b *Bootstrapper) resolveArtifact(ctx context.Context, cfg config.HostConfig, arch string) ([]byte, error) {
 	if err := ValidateUploadSource(cfg.UploadSource); err != nil {
 		return nil, err
@@ -84,8 +84,8 @@ func (b *Bootstrapper) resolveArtifact(ctx context.Context, cfg config.HostConfi
 		return unpackBinaryOrRaw(raw)
 	}
 
-	// (3) HTTPS download from GitHub Releases or custom HTTPS mirror with Ed25519 + SHA-256 verification.
-	archiveURL, sumsURL, sigURL, archiveName, err := b.buildReleaseURLs(src, ver, arch)
+	// (3) HTTPS download from GitHub Releases or custom HTTPS mirror with SHA-256 verification.
+	archiveURL, sumsURL, archiveName, err := b.buildReleaseURLs(src, ver, arch)
 	if err != nil {
 		return nil, err
 	}
@@ -98,13 +98,6 @@ func (b *Bootstrapper) resolveArtifact(ctx context.Context, cfg config.HostConfi
 	sumsBytes, err := b.httpsGetBytes(ctx, sumsURL, maxSumsDownloadBytes)
 	if err != nil {
 		return nil, fmt.Errorf("download SHA256SUMS.txt: %w%s", err, cacheHint)
-	}
-	sigBytes, err := b.httpsGetBytes(ctx, sigURL, maxSumsDownloadBytes)
-	if err != nil {
-		return nil, fmt.Errorf("download SHA256SUMS.txt.sig: %w%s", err, cacheHint)
-	}
-	if err := VerifyChecksumsSignature(sumsBytes, sigBytes, b.releasePublicKey()); err != nil {
-		return nil, err
 	}
 
 	expectedSHA, err := LookupChecksum(sumsBytes, archiveName)
@@ -131,29 +124,29 @@ func (b *Bootstrapper) resolveArtifact(ctx context.Context, cfg config.HostConfi
 	return binBytes, nil
 }
 
-func (b *Bootstrapper) buildReleaseURLs(customSource, ver, arch string) (archiveURL, sumsURL, sigURL, archiveName string, err error) {
+func (b *Bootstrapper) buildReleaseURLs(customSource, ver, arch string) (archiveURL, sumsURL, archiveName string, err error) {
 	defaultArchive := fmt.Sprintf("grove-cli-v%s-linux-%s.tar.gz", ver, arch)
 	if customSource == "" {
 		base := strings.TrimRight(b.releaseBaseURL(), "/") + "/v" + ver
 		if err := ValidateUploadSource(base); err != nil {
-			return "", "", "", "", err
+			return "", "", "", err
 		}
-		return base + "/" + defaultArchive, base + "/SHA256SUMS.txt", base + "/SHA256SUMS.txt.sig", defaultArchive, nil
+		return base + "/" + defaultArchive, base + "/SHA256SUMS.txt", defaultArchive, nil
 	}
 
 	u, err := url.Parse(customSource)
 	if err != nil {
-		return "", "", "", "", fmt.Errorf("%w: %v", ErrInvalidUploadSource, err)
+		return "", "", "", fmt.Errorf("%w: %v", ErrInvalidUploadSource, err)
 	}
 	if strings.HasSuffix(strings.ToLower(u.Path), ".tar.gz") || strings.HasSuffix(strings.ToLower(u.Path), ".tgz") {
 		archiveName = path.Base(u.Path)
 		dirURL := *u
 		dirURL.Path = path.Dir(u.Path)
 		base := strings.TrimRight(dirURL.String(), "/")
-		return customSource, base + "/SHA256SUMS.txt", base + "/SHA256SUMS.txt.sig", archiveName, nil
+		return customSource, base + "/SHA256SUMS.txt", archiveName, nil
 	}
 	base := strings.TrimRight(customSource, "/")
-	return base + "/" + defaultArchive, base + "/SHA256SUMS.txt", base + "/SHA256SUMS.txt.sig", defaultArchive, nil
+	return base + "/" + defaultArchive, base + "/SHA256SUMS.txt", defaultArchive, nil
 }
 
 func (b *Bootstrapper) httpsGetBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {

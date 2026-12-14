@@ -821,10 +821,17 @@ func sshConsentModal(read func() *ViewModel, palette func() theme.Palette, act A
 	}
 
 	size := ui.Current().Size()
+	baseWidth := float32(540)
+	if modal.Kind == SSHConsentUpgrade {
+		baseWidth = 580
+	}
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
 		backdrop.Style(s.Padding(24), s.Background(func() s.Color { return palette().Backdrop }))
 		panel.Label(title).Style(
-			s.Width(520), s.MaxWidth(s.Fill),
+			s.Width(func() s.Length {
+				scale := max(float32(1), palette().FontBodySm/13)
+				return s.Px(min(max(320, size.Get().Width-48), baseWidth*scale))
+			}), s.MaxWidth(s.Fill),
 			s.MaxHeight(func() s.Length { return s.Px(min(540, max(300, size.Get().Height-48))) }),
 			modalPanelChrome(palette),
 		)
@@ -845,7 +852,7 @@ func sshConsentModal(read func() *ViewModel, palette func() theme.Palette, act A
 						dialogTargetCard(p, func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 								vecShieldCheck(p.HealthOK)
-								ui.Text("Ed25519 signature verified before atomic upload").Style(s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(p.TextPrimary))
+								ui.Text("SHA-256 checksum verified over HTTPS before atomic upload").Style(s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(p.TextPrimary))
 							})
 							ui.Text("Source: "+cmp.Or(req.Source, "GitHub Release HTTPS")).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
 							ui.Text("Destination: "+cmp.Or(req.Destination, "~/.grove/bin/grove-v"+strings.TrimPrefix(req.NewVersion, "v"))).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextPrimary))
@@ -886,9 +893,9 @@ func sshConsentModal(read func() *ViewModel, palette func() theme.Palette, act A
 						}
 						dialogTargetCard(p, func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
-								Badge(p, "Remote: "+oldVer+" ("+modeDesc+")", p.HealthWarn, p.HealthWarn.Alpha(.14))
+								Badge(p, "Remote: "+oldVer+" ("+modeDesc+")", p.HealthWarn, p.HealthWarn.Alpha(.14)).Style(s.MaxWidth(s.Fill))
 								vecRight(p.TextMuted)
-								Badge(p, "Local: "+newVer, p.Accent, p.AccentSubtle)
+								Badge(p, "Local: "+newVer, p.Accent, p.AccentSubtle).Style(s.MaxWidth(s.Fill))
 							})
 							if req.Destination != "" {
 								ui.Text("Destination: "+req.Destination).Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
@@ -897,7 +904,7 @@ func sshConsentModal(read func() *ViewModel, palette func() theme.Palette, act A
 						if req.BypassSystemdDaemon {
 							settingsWarnStrip(palette, "This remote daemon is managed by systemd and cannot be restarted in-place. You can connect using an isolated v"+strings.TrimPrefix(req.NewVersion, "v")+" stdio session (bypassing the old daemon) or continue with "+oldVer+".")
 						} else {
-							dialogNote(p, "Uploading verifies Ed25519 signature first; old daemon shuts down gracefully only after the new binary passes self-check.")
+							dialogNote(p, "Uploading verifies SHA-256 checksum over HTTPS first; old daemon shuts down gracefully only after the new binary passes self-check.")
 						}
 
 					case SSHConsentStart:

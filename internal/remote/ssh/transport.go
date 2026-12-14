@@ -2,7 +2,6 @@ package ssh
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/http"
@@ -22,18 +21,17 @@ var steadyStateSSHOpts = []string{
 }
 
 // Bootstrapper orchestrates read-only Linux SSH probing, consent gates,
-// Ed25519-verified binary uploads, graceful daemon upgrades, and stdio RPC sessions.
+// SHA-256-verified binary uploads, graceful daemon upgrades, and stdio RPC sessions.
 type Bootstrapper struct {
-	ClientVersion    string
-	ClientProtocol   int
-	Prompter         ConsentPrompter
-	Runner           CommandRunner
-	HTTPClient       *http.Client
-	ReleasePublicKey ed25519.PublicKey
-	ReleaseBaseURL   string
-	CacheDir         string
-	SSHBin           string
-	ShutdownTimeout  time.Duration
+	ClientVersion   string
+	ClientProtocol  int
+	Prompter        ConsentPrompter
+	Runner          CommandRunner
+	HTTPClient      *http.Client
+	ReleaseBaseURL  string
+	CacheDir        string
+	SSHBin          string
+	ShutdownTimeout time.Duration
 }
 
 // ConnectResult holds the active stdio RPC SessionPipe and metadata describing what Connect did.
@@ -456,13 +454,6 @@ func (b *Bootstrapper) httpClient() *http.Client {
 		return b.HTTPClient
 	}
 	return defaultSecureHTTPClient()
-}
-
-func (b *Bootstrapper) releasePublicKey() ed25519.PublicKey {
-	if len(b.ReleasePublicKey) > 0 {
-		return b.ReleasePublicKey
-	}
-	return DefaultReleasePublicKey
 }
 
 func (b *Bootstrapper) releaseBaseURL() string {

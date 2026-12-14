@@ -34,6 +34,7 @@ import (
 const (
 	commitPageSize       = 200
 	toastDuration        = 3500 * time.Millisecond
+	toastCardDuration    = 6 * time.Second
 	focusScanCooldown    = 15 * time.Second
 	commitSearchDebounce = 150 * time.Millisecond
 	idlePrefetchDelay    = 100 * time.Millisecond
@@ -2540,10 +2541,11 @@ func (c *Controller) setToastLocked(toast views.ToastMessage) {
 	c.toastID++
 	toast.ID = c.toastID
 	c.vm.Toast = &toast
+	duration := toastDuration
 	if toast.Kind == views.ToastError || toast.Detail != "" || toast.BatchReport {
-		return
+		duration = toastCardDuration
 	}
-	c.toastTimer = time.AfterFunc(toastDuration, func() {
+	c.toastTimer = time.AfterFunc(duration, func() {
 		c.update(func() bool {
 			if c.vm.Toast == nil || c.vm.Toast.ID != toast.ID {
 				return false

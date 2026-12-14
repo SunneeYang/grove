@@ -1796,7 +1796,8 @@ func (c *Controller) openRemoteExternal(ctx context.Context, hostID, target stri
 
 	switch tool {
 	case workspace.ToolTerminal:
-		return openSSHTerminal(ctx, hc.SSHTarget, target)
+		terminal := cmp.Or(strings.TrimSpace(appName), strings.TrimSpace(cfg.External.Terminal))
+		return openSSHTerminal(ctx, terminal, hc.SSHTarget, target)
 	case workspace.ToolEditor:
 		editor := cmp.Or(strings.TrimSpace(appName), strings.TrimSpace(cfg.External.Editor))
 		if !isRemoteSSHEditor(editor) {
@@ -1826,20 +1827,55 @@ func openRemoteSSHEditor(ctx context.Context, editor, sshTarget, remotePath stri
 	return fmt.Errorf("could not find %q CLI to open Remote SSH URI", cli)
 }
 
-func openSSHTerminal(ctx context.Context, sshTarget, remotePath string) error {
+func openSSHTerminal(ctx context.Context, terminal, sshTarget, remotePath string) error {
+	name, args := sshTerminalCommand(runtime.GOOS, terminal, sshTarget, remotePath)
+	return exec.CommandContext(ctx, name, args...).Start()
+}
+
+func sshTerminalCommand(goos, terminal, sshTarget, remotePath string) (string, []string) {
 	remoteCmd := fmt.Sprintf("cd %s && exec ${SHELL:-sh} -l", shellSingleQuote(remotePath))
-	sshCmd := fmt.Sprintf("ssh -t -- %s %s", shellSingleQuote(sshTarget), shellSingleQuote(remoteCmd))
-	switch runtime.GOOS {
+	sshArgs := []string{"ssh", "-t", "--", sshTarget, remoteCmd}
+	term := strings.TrimSpace(terminal)
+	termKey := strings.ToLower(strings.TrimSuffix(filepath.Base(term), ".app"))
+
+	switch goos {
 	case "darwin":
-		script := fmt.Sprintf(`tell application "Terminal"
-activate
-do script %q
-end tell`, sshCmd)
-		return exec.CommandContext(ctx, "osascript", "-e", script).Start()
+		switch termKey {
+		case "ghostty", "alacritty":
+			return "open", append([]string{"-na", term, "--args", "-e"}, sshArgs...)
+		case "wezterm":
+			return "open", append([]string{"-na", term, "--args", "start", "--"}, sshArgs...)
+		case "kitty":
+			return "open", append([]string{"-na", term, "--args"}, sshArgs...)
+		case "iterm", "iterm2":
+			app := "iTerm"
+			if termKey == "iterm2" {
+				app = "iTerm2"
+			}
+			sshCmd := fmt.Sprintf("ssh -t -- %s %s", shellSingleQuote(sshTarget), shellSingleQuote(remoteCmd))
+			script := fmt.Sprintf("tell application %q\nactivate\ncreate window with default profile command %q\nend tell", app, sshCmd)
+			return "osascript", []string{"-e", script}
+		default:
+			sshCmd := fmt.Sprintf("ssh -t -- %s %s", shellSingleQuote(sshTarget), shellSingleQuote(remoteCmd))
+			script := fmt.Sprintf("tell application \"Terminal\"\nactivate\ndo script %q\nend tell", sshCmd)
+			return "osascript", []string{"-e", script}
+		}
 	case "windows":
-		return exec.CommandContext(ctx, "cmd", "/C", "start", "ssh", "-t", "--", sshTarget, remoteCmd).Start()
+		if termKey == "windows terminal" || termKey == "wt" || termKey == "wt.exe" {
+			return "wt.exe", sshArgs
+		}
+		return "cmd", append([]string{"/C", "start"}, sshArgs...)
 	default:
-		return exec.CommandContext(ctx, "x-terminal-emulator", "-e", "ssh", "-t", "--", sshTarget, remoteCmd).Start()
+		switch termKey {
+		case "ghostty", "alacritty":
+			return termKey, append([]string{"-e"}, sshArgs...)
+		case "wezterm":
+			return "wezterm", append([]string{"start", "--"}, sshArgs...)
+		case "kitty":
+			return "kitty", sshArgs
+		default:
+			return "x-terminal-emulator", append([]string{"-e"}, sshArgs...)
+		}
 	}
 }
 

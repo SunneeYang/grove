@@ -510,8 +510,9 @@ func TestSSHConsentModalAllThreeModesAndRemoteAskPass(t *testing.T) {
 		t.Fatalf("upgrade consent got id=%d resp=%+v", lastID, lastResp)
 	}
 
-	// Mode 3b: Upgrade systemd bypass
+	// Mode 3b: Upgrade systemd bypass at large UI font size (buttons must stay inside dialog bounds)
 	next = *state.Peek()
+	next.UIFontSize = 17
 	next.SSHConsent = &SSHConsentModal{
 		ID:   13,
 		Kind: SSHConsentUpgrade,
@@ -525,6 +526,17 @@ func TestSSHConsentModalAllThreeModesAndRemoteAskPass(t *testing.T) {
 	}
 	state.Set(&next)
 	tester.Frame()
+	if panel, ok := tester.Find("Upgrade Remote Grove Server"); ok {
+		for _, label := range []string{"Cancel", "Continue with v0.4.0", "Upload v0.5.0 & Bypass systemd"} {
+			btn, ok := tester.Find(label)
+			if !ok {
+				t.Fatalf("missing upgrade footer button %q", label)
+			}
+			if btn.X < panel.X || btn.X+btn.W > panel.X+panel.W {
+				t.Fatalf("upgrade footer button %q %+v overflows dialog panel %+v", label, btn, panel)
+			}
+		}
+	}
 	v6Click(t, tester, "Upload v0.5.0 & Bypass systemd")
 	if lastID != 13 || lastResp.UpgradeDecision != ssh.UpgradeDecisionBypassSystemd {
 		t.Fatalf("systemd bypass consent got id=%d resp=%+v", lastID, lastResp)
@@ -532,6 +544,7 @@ func TestSSHConsentModalAllThreeModesAndRemoteAskPass(t *testing.T) {
 
 	// Remote-tagged AskPassModal
 	next = *state.Peek()
+	next.UIFontSize = 0
 	next.AskPassPrompt = &AskPassPrompt{
 		ID:           99,
 		Prompt:       "Password for 'https://github.com':",

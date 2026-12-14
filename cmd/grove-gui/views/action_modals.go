@@ -211,11 +211,11 @@ func modalFooterBg(p theme.Palette) s.Color {
 
 func modalActionButton(p theme.Palette, label string, variant ButtonVariant, disabled bool, onClick func()) ui.Element {
 	return ActionButton(p, label, variant, disabled, onClick).
-		Style(s.Height(max(28, p.SearchHeight+4)), s.Padding(0, 13))
+		Style(s.Height(max(28, p.SearchHeight+4)), s.Padding(0, 13), s.MaxWidth(s.Fill))
 }
 
 func actionFooter(p theme.Palette, closeDialog func(), confirm func()) {
-	ui.Row().Style(s.Width(s.Fill), s.Padding(12, 20), s.Gap(8), s.Align(s.Center), s.Justify(s.End),
+	ui.Row().Style(s.Width(s.Fill), s.Padding(12, 20), s.Gap(8), s.Wrap(true), s.Align(s.Center), s.Justify(s.End),
 		s.NoShrink(true), s.Background(modalFooterBg(p)), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline)).
 		Children(func() {
 			modalActionButton(p, "Cancel", BtnSecondary, false, closeDialog)

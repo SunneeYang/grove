@@ -1889,7 +1889,7 @@ func (m *app) sshConsentContent(d *dialog, w int) (string, string, []string, int
 			"",
 			s.Muted.Render("Source  ") + clip(terminalText(req.Source), max(1, w-8)),
 			s.Muted.Render("Dest    ") + clip(terminalText(req.Destination), max(1, w-8)),
-			s.HealthOK.Render("✓ Ed25519 signature verified before writing"),
+			s.HealthOK.Render("✓ SHA-256 checksum verified over HTTPS before writing"),
 		}
 		if req.ManualCommand != "" {
 			lines = append(lines, "", s.Muted.Render("Manual install ([y] copy):"))

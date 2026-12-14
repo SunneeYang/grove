@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -497,4 +498,40 @@ func TestControllerPeerMultiDirectoryRootsAndSavePeerHost(t *testing.T) {
 		return len(vm.Hosts) == 2 && vm.Hosts[1].Status == app.HostOnline &&
 			vm.Hosts[1].Meta.Name == "Renamed Peer" && vm.Hosts[1].RepoCount == 2
 	})
+}
+
+func TestSSHTerminalCommand(t *testing.T) {
+	wantRemote := "cd '/home/dev/my repo' && exec ${SHELL:-sh} -l"
+
+	name, args := sshTerminalCommand("darwin", "Ghostty", "dev", "/home/dev/my repo")
+	wantGhostty := []string{"-na", "Ghostty", "--args", "-e", "ssh", "-t", "--", "dev", wantRemote}
+	if name != "open" || !slices.Equal(args, wantGhostty) {
+		t.Fatalf("darwin Ghostty = %q %q, want open %q", name, args, wantGhostty)
+	}
+
+	name, args = sshTerminalCommand("darwin", "WezTerm", "dev", "/home/dev/my repo")
+	wantWez := []string{"-na", "WezTerm", "--args", "start", "--", "ssh", "-t", "--", "dev", wantRemote}
+	if name != "open" || !slices.Equal(args, wantWez) {
+		t.Fatalf("darwin WezTerm = %q %q, want open %q", name, args, wantWez)
+	}
+
+	name, args = sshTerminalCommand("darwin", "iTerm", "dev", "/home/dev/my repo")
+	if name != "osascript" || len(args) != 2 || !strings.Contains(args[1], `tell application "iTerm"`) || !strings.Contains(args[1], "create window with default profile command") {
+		t.Fatalf("darwin iTerm = %q %q", name, args)
+	}
+
+	name, args = sshTerminalCommand("darwin", "", "dev", "/home/dev/my repo")
+	if name != "osascript" || len(args) != 2 || !strings.Contains(args[1], `tell application "Terminal"`) {
+		t.Fatalf("darwin fallback = %q %q", name, args)
+	}
+
+	name, args = sshTerminalCommand("windows", "Windows Terminal", "dev", "/home/dev/my repo")
+	if name != "wt.exe" || !slices.Equal(args, []string{"ssh", "-t", "--", "dev", wantRemote}) {
+		t.Fatalf("windows wt = %q %q", name, args)
+	}
+
+	name, args = sshTerminalCommand("linux", "Ghostty", "dev", "/home/dev/my repo")
+	if name != "ghostty" || !slices.Equal(args, []string{"-e", "ssh", "-t", "--", "dev", wantRemote}) {
+		t.Fatalf("linux ghostty = %q %q", name, args)
+	}
 }

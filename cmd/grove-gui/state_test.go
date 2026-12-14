@@ -1233,11 +1233,16 @@ func TestToastDismissal(t *testing.T) {
 		}
 		previous := show(views.ToastInfo, "Refreshing…")
 		failure := show(views.ToastError, "Push failed.")
-		time.Sleep(2 * toastDuration)
-		synctest.Wait()
+		time.Sleep(toastCardDuration - time.Millisecond)
 		if got := c.Snapshot().Toast; got == nil || got.ID != failure.ID || failure.ID <= previous.ID {
-			t.Fatalf("error toast expired or reused an ID: %+v", got)
+			t.Fatalf("error toast expired early or reused an ID: %+v", got)
 		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if got := c.Snapshot().Toast; got != nil {
+			t.Fatalf("error toast did not auto-dismiss: %+v", got)
+		}
+		failure = show(views.ToastError, "Push failed again.")
 		c.Actions().DismissToast()
 		if c.Snapshot().Toast != nil {
 			t.Fatal("dismiss did not remove the error toast")
@@ -1245,10 +1250,14 @@ func TestToastDismissal(t *testing.T) {
 		c.change(func() {
 			c.setToastLocked(views.ToastMessage{Kind: views.ToastWarn, Text: "Batch finished.", BatchReport: true})
 		})
-		time.Sleep(2 * toastDuration)
-		synctest.Wait()
+		time.Sleep(toastDuration)
 		if got := c.Snapshot().Toast; got == nil || !got.BatchReport {
-			t.Fatalf("batch report toast expired: %+v", got)
+			t.Fatalf("batch report toast expired too early: %+v", got)
+		}
+		time.Sleep(toastCardDuration - toastDuration)
+		synctest.Wait()
+		if got := c.Snapshot().Toast; got != nil {
+			t.Fatalf("batch report toast did not auto-dismiss: %+v", got)
 		}
 	})
 }

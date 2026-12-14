@@ -1398,7 +1398,7 @@ export async function handleSSHConsentPrompt(
     const detailLines = [
       `Target: ${params.sshTarget} (Linux/${params.arch || 'amd64'})`,
       `Version: ${params.oldVersion ? `v${params.oldVersion} → ` : ''}v${params.newVersion || 'latest'}`,
-      `Source: ${params.source || 'GitHub Release (Ed25519 verified)'}`,
+      `Source: ${params.source || 'GitHub Release (SHA-256 verified)'}`,
       `Destination: ${dest}`,
     ];
     const picked = await vscode.window.showWarningMessage(
@@ -1458,7 +1458,7 @@ export async function handleSSHConsentPrompt(
     const detailLines = [
       `Target: ${params.sshTarget} (Linux/${params.arch || 'amd64'})`,
       `Upgrade: v${oldVer} (${managedLabel}) → v${newVer}`,
-      `Source: ${params.source || 'GitHub Release (Ed25519 verified)'}`,
+      `Source: ${params.source || 'GitHub Release (SHA-256 verified)'}`,
       `Destination: ${params.destination || `~/.grove/bin/grove-v${newVer}`}`,
     ];
     if (params.bypassSystemdDaemon) {
