@@ -1,23 +1,21 @@
 package main
 
 import (
-	"archive/tar"
-	"compress/gzip"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -82,13 +80,15 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runArchive(args[1:], stdout, stderr)
 	case "package":
 		return runPackage(args[1:], stdout, stderr)
+	case "provenance":
+		return runProvenance(args[1:], stdout, stderr)
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected keygen, pubkey, archive, or package)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected keygen, pubkey, archive, package, or provenance)", args[0])
 	}
 }
 
 func usageError() error {
-	return errors.New("usage: grove-release <keygen|pubkey|archive|package> [flags]")
+	return errors.New("usage: grove-release <keygen|pubkey|archive|package|provenance> [flags]")
 }
 
 func runKeygen(args []string, stdout, stderr io.Writer) error {
@@ -176,42 +176,59 @@ func executeArchive(opts archiveOptions, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(opts.OutDir, 0o755); err != nil {
+	undoDirs, err := mkdirAllUndo(opts.OutDir)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			undoDirs()
+		}
+	}()
+
+	stagedPath, _, _, err := stageFromWriter(opts.OutDir, func(w io.Writer) error {
+		return writeArchive(w, archiveDir, archiveEntries)
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if !committed {
+			_ = os.Remove(stagedPath)
+		}
+	}()
+
+	if err := validateTargetArchive(stagedPath, opts.Target); err != nil {
 		return err
 	}
 
 	archiveName := desktopArchiveName(opts.Version, opts.Target)
 	archivePath := filepath.Join(opts.OutDir, archiveName)
-	f, err := os.Create(archivePath)
-	if err != nil {
+	if err := publishStagedFile(stagedPath, archivePath, 0o644); err != nil {
 		return err
 	}
-	err = writeArchive(f, archiveDir, archiveEntries)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		_ = os.Remove(archivePath)
-		return err
-	}
+	committed = true
 	fmt.Fprintf(stdout, "archived %s v%s -> %s\n", opts.Target, opts.Version, archivePath)
 	return nil
 }
 
 type packageOptions struct {
-	Target             string
-	Version            string
-	AppID              string
-	Input              string
-	OutDir             string
-	BaseURL            string
-	PrevManifest       string
-	PrevManifestFile   string
-	Changelog          string
-	ChangelogSet       bool
-	PrivateKeyFile     string
-	ExpectedCertSHA256 string
-	Deltas             int
+	Target              string
+	Version             string
+	AppID               string
+	Input               string
+	OutDir              string
+	BaseURL             string
+	PrevManifest        string
+	PrevManifestFile    string
+	Changelog           string
+	ChangelogSet        bool
+	PrivateKeyFile      string
+	ExpectedCertSHA256  string
+	ExpectedVersionCode int
+	ExpectedSHA256      string
+	Deltas              int
 
 	// httpClient is injectable by tests (e.g. TLS test server or loopback client).
 	// Production always uses defaultReleaseClient() with AllowInsecureLoopback=false.
@@ -239,7 +256,9 @@ func runPackage(args []string, stdout, stderr io.Writer) error {
 	fs.StringVar(&opts.PrevManifestFile, "prev-manifest-file", "", "optional local path to previous update-<target>.json for local/test delta generation")
 	fs.StringVar(&opts.Changelog, "changelog", defaultChangelog, "path to CHANGELOG.md (empty to skip)")
 	fs.StringVar(&opts.PrivateKeyFile, "private-key-file", "", "path to file containing base64 Ed25519 private key")
-	fs.StringVar(&opts.ExpectedCertSHA256, "expected-cert-sha256", "", "optional expected Android signing certificate SHA-256 hex digest (falls back to GROVE_ANDROID_CERT_SHA256)")
+	fs.StringVar(&opts.ExpectedCertSHA256, "expected-cert-sha256", "", "required expected Android signing certificate SHA-256 hex digest for android-arm64 (falls back to GROVE_ANDROID_CERT_SHA256)")
+	fs.IntVar(&opts.ExpectedVersionCode, "expected-version-code", 0, "optional expected Android versionCode (0 derives MyGo default from --version)")
+	fs.StringVar(&opts.ExpectedSHA256, "expected-sha256", "", "optional expected SHA-256 hex digest for staged prebuilt input archive")
 	fs.IntVar(&opts.Deltas, "deltas", defaultDeltas, "number of previous versions to generate binary deltas from (0 to disable)")
 
 	if err := fs.Parse(args); err != nil {
@@ -262,6 +281,7 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 	opts.PrevManifest = strings.TrimSpace(opts.PrevManifest)
 	opts.PrevManifestFile = strings.TrimSpace(opts.PrevManifestFile)
 	opts.ExpectedCertSHA256 = strings.TrimSpace(opts.ExpectedCertSHA256)
+	opts.ExpectedSHA256 = strings.TrimSpace(opts.ExpectedSHA256)
 	if opts.ExpectedCertSHA256 == "" {
 		opts.ExpectedCertSHA256 = strings.TrimSpace(os.Getenv("GROVE_ANDROID_CERT_SHA256"))
 	}
@@ -288,8 +308,20 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 	if opts.Deltas < 0 {
 		return fmt.Errorf("--deltas must be >= 0, got %d", opts.Deltas)
 	}
+	if opts.ExpectedVersionCode < 0 {
+		return fmt.Errorf("--expected-version-code must be >= 0, got %d", opts.ExpectedVersionCode)
+	}
 	if opts.PrevManifest != "" && opts.PrevManifestFile != "" {
 		return errors.New("--prev-manifest and --prev-manifest-file are mutually exclusive")
+	}
+
+	var wantSHA256 string
+	if opts.ExpectedSHA256 != "" {
+		var err error
+		wantSHA256, err = normalizeSHA256Hex(opts.ExpectedSHA256)
+		if err != nil {
+			return fmt.Errorf("invalid --expected-sha256: %w", err)
+		}
 	}
 
 	client := opts.httpClient
@@ -314,6 +346,19 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 		}
 	}
 
+	expectedVersionCode := opts.ExpectedVersionCode
+	if kind == targetAndroidAPK {
+		if opts.ExpectedCertSHA256 == "" {
+			return errors.New("--expected-cert-sha256 (or GROVE_ANDROID_CERT_SHA256) is required for android-arm64")
+		}
+		if _, err := normalizeSHA256Hex(opts.ExpectedCertSHA256); err != nil {
+			return fmt.Errorf("invalid expected Android certificate SHA-256: %w", err)
+		}
+		if expectedVersionCode == 0 {
+			expectedVersionCode = defaultAndroidVersionCode(opts.Version)
+		}
+	}
+
 	priv, err := loadPrivateKey(opts.PrivateKeyFile, stderr)
 	if err != nil {
 		return err
@@ -324,32 +369,94 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	// Validate all inputs (names, suffixes, and contents) before creating output directories or files.
-	var desktopSpec desktopInputSpec
+	// Pre-validate input paths/names and open prebuilt input handles once before
+	// creating any output directory so rejected requests leave the filesystem untouched.
+	var (
+		inFile      *os.File
+		desktopSpec desktopInputSpec
+		assetName   string
+	)
 	switch kind {
-	case targetAndroidAPK:
+	case targetAndroidAPK, targetLinuxCLI:
 		if err := validatePrebuiltInputName(opts.Input, kind, opts.Target); err != nil {
 			return err
 		}
-		if err := androidAPKVerifier(opts.Input, opts.AppID, opts.Version, androidArm64ABI, opts.ExpectedCertSHA256); err != nil {
+		inFile, err = openPrebuiltInputFile(opts.Input, kind)
+		if err != nil {
 			return err
 		}
-	case targetLinuxCLI:
-		if err := validatePrebuiltInputName(opts.Input, kind, opts.Target); err != nil {
-			return err
-		}
-		if err := validateLinuxCLIArchive(opts.Input); err != nil {
-			return err
-		}
+		defer func() {
+			if inFile != nil {
+				_ = inFile.Close()
+			}
+		}()
+		assetName = filepath.Base(filepath.Clean(opts.Input))
 	case targetDesktopDarwin, targetDesktopWindows:
-		desktopSpec, err = validateDesktopInput(opts.Input, kind, opts.Target)
+		desktopSpec, inFile, err = prepareDesktopInput(opts.Input, kind, opts.Target)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if inFile != nil {
+				_ = inFile.Close()
+			}
+		}()
+		assetName = desktopArchiveName(opts.Version, opts.Target)
+	}
+
+	undoDirs, err := mkdirAllUndo(opts.OutDir)
+	if err != nil {
+		return err
+	}
+	committed := false
+	var pendingTemps []string
+	defer func() {
+		if !committed {
+			for _, p := range pendingTemps {
+				_ = os.Remove(p)
+			}
+			undoDirs()
+		}
+	}()
+
+	// Copy/build the artifact ONCE into a private 0600 staging file inside outDir.
+	// Every verification, delta extraction, hash, and signature operates solely on
+	// this exact staged file to eliminate TOCTOU and hard-link truncation hazards.
+	var (
+		stagedAssetPath string
+		assetSize       int64
+		assetDigest     []byte
+	)
+	if inFile != nil {
+		stagedAssetPath, assetSize, assetDigest, err = stageFromOpenFile(opts.OutDir, inFile)
+		_ = inFile.Close()
+		inFile = nil
+		if err != nil {
+			return err
+		}
+	} else {
+		stagedAssetPath, assetSize, assetDigest, err = stageFromWriter(opts.OutDir, func(w io.Writer) error {
+			return writeArchive(w, desktopSpec.archiveDir, desktopSpec.archiveEntries)
+		})
 		if err != nil {
 			return err
 		}
 	}
+	pendingTemps = append(pendingTemps, stagedAssetPath)
 
-	if err := os.MkdirAll(opts.OutDir, 0o755); err != nil {
-		return err
+	if wantSHA256 != "" && hex.EncodeToString(assetDigest) != wantSHA256 {
+		return fmt.Errorf("staged artifact SHA-256 mismatch: got %x, want %s", assetDigest, wantSHA256)
+	}
+
+	switch kind {
+	case targetAndroidAPK:
+		if err := androidAPKVerifier(stagedAssetPath, opts.AppID, opts.Version, expectedVersionCode, androidArm64ABI, opts.ExpectedCertSHA256); err != nil {
+			return err
+		}
+	case targetLinuxCLI, targetDesktopDarwin, targetDesktopWindows:
+		if err := validateTargetArchive(stagedAssetPath, opts.Target); err != nil {
+			return err
+		}
 	}
 
 	var manifest updater.Manifest
@@ -358,60 +465,41 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 	manifest.Changelog = history
 	manifest.Date = time.Now().UTC().Format(time.RFC3339)
 
-	switch kind {
-	case targetAndroidAPK:
-		if err := packagePrebuiltFile(opts, priv, &manifest); err != nil {
-			return err
+	var stagedOutputs []stagedOutput
+	if kind == targetDesktopDarwin || kind == targetDesktopWindows {
+		if opts.Deltas > 0 && (opts.PrevManifest != "" || opts.PrevManifestFile != "") {
+			extractWorkDir, err := os.MkdirTemp(opts.OutDir, ".new-app-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(extractWorkDir)
+			sf, err := os.Open(stagedAssetPath)
+			if err != nil {
+				return err
+			}
+			err = extractArchive(sf, extractWorkDir)
+			_ = sf.Close()
+			if err != nil {
+				return err
+			}
+			newAppDir := extractWorkDir
+			if kind == targetDesktopDarwin {
+				newAppDir = filepath.Join(extractWorkDir, "Grove.app")
+			}
+			manifest.Size = assetSize
+			deltaStages, err := generateDeltas(opts, client, priv, kind == targetDesktopDarwin, newAppDir, &manifest, stderr)
+			if err != nil {
+				return err
+			}
+			for _, st := range deltaStages {
+				pendingTemps = append(pendingTemps, st.tmpPath)
+			}
+			stagedOutputs = append(stagedOutputs, deltaStages...)
 		}
-	case targetLinuxCLI:
-		if err := packagePrebuiltFile(opts, priv, &manifest); err != nil {
-			return err
-		}
-	case targetDesktopDarwin, targetDesktopWindows:
-		if err := packageDesktop(opts, desktopSpec, client, priv, kind == targetDesktopDarwin, &manifest, stderr); err != nil {
-			return err
-		}
 	}
 
-	data, err := marshalUpdateManifest(manifest)
-	if err != nil {
-		return err
-	}
-	manifestBytes := append(data, '\n')
-	manifestPath := filepath.Join(opts.OutDir, updater.ManifestName(opts.Target))
-	if err := os.WriteFile(manifestPath, manifestBytes, 0o644); err != nil {
-		return err
-	}
-	manifestSig := updater.SignManifestBytes(priv, opts.AppID, opts.Target, manifestBytes)
-	sigPath := filepath.Join(opts.OutDir, updater.ManifestSignatureName(opts.Target))
-	if err := os.WriteFile(sigPath, []byte(manifestSig+"\n"), 0o644); err != nil {
-		return err
-	}
-	fmt.Fprintf(stdout, "packaged %s v%s -> %s\n", opts.Target, opts.Version, manifestPath)
-	return nil
-}
-
-func packagePrebuiltFile(opts packageOptions, priv ed25519.PrivateKey, m *updater.Manifest) error {
-	assetName := filepath.Base(opts.Input)
-	destPath := filepath.Join(opts.OutDir, assetName)
-
-	inAbs, err := filepath.Abs(opts.Input)
-	if err != nil {
-		return err
-	}
-	outAbs, err := filepath.Abs(destPath)
-	if err != nil {
-		return err
-	}
-
-	var size int64
-	var digest []byte
-	if inAbs == outAbs {
-		size, digest, err = hashFile(destPath)
-	} else {
-		size, digest, err = copyAndHashFile(opts.Input, destPath)
-	}
-	if err != nil {
+	// Re-verify staged artifact bytes have not changed between verification and signing.
+	if err := verifyStagedFileDigest(stagedAssetPath, assetSize, assetDigest); err != nil {
 		return err
 	}
 
@@ -421,11 +509,55 @@ func packagePrebuiltFile(opts packageOptions, priv ed25519.PrivateKey, m *update
 		Target:  opts.Target,
 		Version: opts.Version,
 	}
-	m.URL = joinAssetURL(opts.BaseURL, assetName)
-	m.Size = size
-	m.Signature = updater.Sign(priv, digest)
-	m.Signature2 = updater.SignFile(priv, file, digest)
+	manifest.URL = joinAssetURL(opts.BaseURL, assetName)
+	manifest.Size = assetSize
+	manifest.Signature = updater.Sign(priv, assetDigest)
+	manifest.Signature2 = updater.SignFile(priv, file, assetDigest)
+
+	data, err := marshalUpdateManifest(manifest)
+	if err != nil {
+		return err
+	}
+	manifestBytes := append(data, '\n')
+	manifestSig := updater.SignManifestBytes(priv, opts.AppID, opts.Target, manifestBytes)
+
+	manifestTmp, err := writeStagedBytes(opts.OutDir, manifestBytes)
+	if err != nil {
+		return err
+	}
+	pendingTemps = append(pendingTemps, manifestTmp)
+	sigTmp, err := writeStagedBytes(opts.OutDir, []byte(manifestSig+"\n"))
+	if err != nil {
+		return err
+	}
+	pendingTemps = append(pendingTemps, sigTmp)
+
+	destAssetPath := filepath.Join(opts.OutDir, assetName)
+	manifestPath := filepath.Join(opts.OutDir, updater.ManifestName(opts.Target))
+	sigPath := filepath.Join(opts.OutDir, updater.ManifestSignatureName(opts.Target))
+
+	if err := publishStagedFile(stagedAssetPath, destAssetPath, 0o644); err != nil {
+		return err
+	}
+	for _, st := range stagedOutputs {
+		if err := publishStagedFile(st.tmpPath, st.dstPath, 0o644); err != nil {
+			return err
+		}
+	}
+	if err := publishStagedFile(manifestTmp, manifestPath, 0o644); err != nil {
+		return err
+	}
+	if err := publishStagedFile(sigTmp, sigPath, 0o644); err != nil {
+		return err
+	}
+	committed = true
+	fmt.Fprintf(stdout, "packaged %s v%s -> %s\n", opts.Target, opts.Version, manifestPath)
 	return nil
+}
+
+type stagedOutput struct {
+	tmpPath string
+	dstPath string
 }
 
 func desktopArchiveName(version, target string) string {
@@ -498,237 +630,68 @@ func resolveDesktopDirectory(inputPath string, isDarwin bool) (string, []string,
 	return cleanInput, entries, nil
 }
 
-func validateDesktopInput(inputPath string, kind targetKind, target string) (desktopInputSpec, error) {
+func openPrebuiltInputFile(inputPath string, kind targetKind) (*os.File, error) {
+	f, err := os.Open(inputPath)
+	if err != nil {
+		return nil, fmt.Errorf("open input: %w", err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat input: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		switch kind {
+		case targetAndroidAPK:
+			return nil, fmt.Errorf("android --input %q must be a regular .apk file", inputPath)
+		case targetLinuxCLI:
+			return nil, fmt.Errorf("linux --input %q must be a regular .tar.gz file", inputPath)
+		default:
+			return nil, fmt.Errorf("desktop --input %q must be a directory or .tar.gz archive", inputPath)
+		}
+	}
+	if info.Size() <= 0 || info.Size() > updater.MaxArchiveSize {
+		_ = f.Close()
+		return nil, fmt.Errorf("invalid input %q size %d", inputPath, info.Size())
+	}
+	return f, nil
+}
+
+func prepareDesktopInput(inputPath string, kind targetKind, target string) (desktopInputSpec, *os.File, error) {
 	info, err := os.Stat(inputPath)
 	if err != nil {
-		return desktopInputSpec{}, fmt.Errorf("stat input: %w", err)
+		return desktopInputSpec{}, nil, fmt.Errorf("stat input: %w", err)
 	}
 	isDarwin := kind == targetDesktopDarwin
 	if info.IsDir() {
 		archiveDir, archiveEntries, err := resolveDesktopDirectory(inputPath, isDarwin)
 		if err != nil {
-			return desktopInputSpec{}, err
+			return desktopInputSpec{}, nil, err
 		}
 		return desktopInputSpec{
 			cleanInput:     filepath.Clean(inputPath),
 			archiveDir:     archiveDir,
 			archiveEntries: archiveEntries,
-		}, nil
+		}, nil, nil
 	}
 	if !info.Mode().IsRegular() {
-		return desktopInputSpec{}, fmt.Errorf("desktop --input %q must be a directory or .tar.gz archive", inputPath)
+		return desktopInputSpec{}, nil, fmt.Errorf("desktop --input %q must be a directory or .tar.gz archive", inputPath)
 	}
 	if err := validatePrebuiltInputName(inputPath, kind, target); err != nil {
-		return desktopInputSpec{}, err
+		return desktopInputSpec{}, nil, err
 	}
-	if err := validateDesktopArchive(inputPath, isDarwin); err != nil {
-		return desktopInputSpec{}, err
+	f, err := openPrebuiltInputFile(inputPath, kind)
+	if err != nil {
+		return desktopInputSpec{}, nil, err
 	}
 	return desktopInputSpec{
 		isArchive:  true,
 		cleanInput: filepath.Clean(inputPath),
-	}, nil
+	}, f, nil
 }
 
-func validateDesktopArchive(archivePath string, isDarwin bool) error {
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return fmt.Errorf("open desktop archive: %w", err)
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat desktop archive: %w", err)
-	}
-	if info.Size() <= 0 || info.Size() > updater.MaxArchiveSize {
-		return fmt.Errorf("invalid desktop archive %q size %d", archivePath, info.Size())
-	}
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return fmt.Errorf("invalid desktop archive %q: not a valid gzip stream: %w", archivePath, err)
-	}
-	tr := tar.NewReader(gz)
-	topLevel := map[string]struct{}{}
-	entryCount := 0
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			_ = gz.Close()
-			return fmt.Errorf("invalid desktop archive %q: corrupt tar stream: %w", archivePath, err)
-		}
-		name := path.Clean(hdr.Name)
-		if !fs.ValidPath(name) || name == "." {
-			_ = gz.Close()
-			return fmt.Errorf("invalid desktop archive %q: unsafe entry path %q", archivePath, hdr.Name)
-		}
-		if hdr.Typeflag == tar.TypeSymlink {
-			resolved := path.Join(path.Dir(name), hdr.Linkname)
-			if path.IsAbs(hdr.Linkname) || !fs.ValidPath(resolved) {
-				_ = gz.Close()
-				return fmt.Errorf("invalid desktop archive %q: symlink %q escapes archive", archivePath, hdr.Name)
-			}
-		}
-		top, _, _ := strings.Cut(name, "/")
-		topLevel[top] = struct{}{}
-		entryCount++
-	}
-	if err := gz.Close(); err != nil {
-		return fmt.Errorf("invalid desktop archive %q: %w", archivePath, err)
-	}
-	if entryCount == 0 {
-		return fmt.Errorf("invalid desktop archive %q: archive is empty", archivePath)
-	}
-	if isDarwin {
-		if len(topLevel) != 1 {
-			return fmt.Errorf("invalid macOS desktop archive %q: expected a single top-level .app bundle", archivePath)
-		}
-		for top := range topLevel {
-			if !strings.HasSuffix(top, ".app") {
-				return fmt.Errorf("invalid macOS desktop archive %q: top-level entry %q must end with .app", archivePath, top)
-			}
-		}
-	}
-	return nil
-}
-
-func validateLinuxCLIArchive(archivePath string) error {
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return fmt.Errorf("open linux archive: %w", err)
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return fmt.Errorf("stat linux archive: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("linux --input %q must be a regular .tar.gz file", archivePath)
-	}
-	if info.Size() <= 0 || info.Size() > updater.MaxArchiveSize {
-		return fmt.Errorf("invalid linux archive %q size %d", archivePath, info.Size())
-	}
-
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return fmt.Errorf("invalid linux archive %q: not a valid gzip stream: %w", archivePath, err)
-	}
-	tr := tar.NewReader(gz)
-	hasGrove := false
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			_ = gz.Close()
-			return fmt.Errorf("invalid linux archive %q: corrupt tar stream: %w", archivePath, err)
-		}
-		name := path.Clean(hdr.Name)
-		if name != "." && !fs.ValidPath(name) {
-			_ = gz.Close()
-			return fmt.Errorf("invalid linux archive %q: unsafe entry path %q", archivePath, hdr.Name)
-		}
-		if hdr.Typeflag == tar.TypeReg && name == "grove" && hdr.Size > 0 {
-			hasGrove = true
-		}
-	}
-	if err := gz.Close(); err != nil {
-		return fmt.Errorf("invalid linux archive %q: %w", archivePath, err)
-	}
-	if !hasGrove {
-		return fmt.Errorf("invalid linux archive %q: missing grove binary entry", archivePath)
-	}
-	return nil
-}
-
-func packageDesktop(opts packageOptions, spec desktopInputSpec, client *updater.Client, priv ed25519.PrivateKey, isDarwin bool, m *updater.Manifest, stderr io.Writer) error {
-	archiveName := desktopArchiveName(opts.Version, opts.Target)
-	archivePath := filepath.Join(opts.OutDir, archiveName)
-	file := updater.File{
-		App:     opts.AppID,
-		Kind:    "archive",
-		Target:  opts.Target,
-		Version: opts.Version,
-	}
-
-	var (
-		size int64
-		sig  string
-		sig2 string
-		err  error
-	)
-	if spec.isArchive {
-		inAbs, absErr := filepath.Abs(spec.cleanInput)
-		if absErr != nil {
-			return absErr
-		}
-		outAbs, absErr := filepath.Abs(archivePath)
-		if absErr != nil {
-			return absErr
-		}
-		var digest []byte
-		if inAbs == outAbs {
-			size, digest, err = hashFile(archivePath)
-		} else {
-			size, digest, err = copyAndHashFile(spec.cleanInput, archivePath)
-		}
-		if err != nil {
-			return err
-		}
-		sig = updater.Sign(priv, digest)
-		sig2 = updater.SignFile(priv, file, digest)
-	} else {
-		size, sig, sig2, err = writeSignedFile(archivePath, priv, file, func(w io.Writer) error {
-			return writeArchive(w, spec.archiveDir, spec.archiveEntries)
-		})
-		if err != nil {
-			return err
-		}
-	}
-	m.URL = joinAssetURL(opts.BaseURL, archiveName)
-	m.Size = size
-	m.Signature = sig
-	m.Signature2 = sig2
-
-	if opts.Deltas == 0 || (opts.PrevManifest == "" && opts.PrevManifestFile == "") {
-		return nil
-	}
-
-	newAppDir := spec.cleanInput
-	if spec.isArchive {
-		extractWorkDir, err := os.MkdirTemp(opts.OutDir, ".new-app-")
-		if err != nil {
-			return err
-		}
-		defer os.RemoveAll(extractWorkDir)
-		f, err := os.Open(archivePath)
-		if err != nil {
-			return err
-		}
-		err = extractArchive(f, extractWorkDir)
-		f.Close()
-		if err != nil {
-			return err
-		}
-		newAppDir = extractWorkDir
-		if isDarwin {
-			all, err := os.ReadDir(extractWorkDir)
-			if err != nil {
-				return err
-			}
-			if len(all) != 1 || !strings.HasSuffix(all[0].Name(), ".app") {
-				return errors.New("desktop archive holds no .app bundle")
-			}
-			newAppDir = filepath.Join(extractWorkDir, all[0].Name())
-		}
-	}
-	return generateDeltas(opts, client, priv, isDarwin, newAppDir, m, stderr)
-}
-
-func generateDeltas(opts packageOptions, client *updater.Client, priv ed25519.PrivateKey, isDarwin bool, newAppDir string, m *updater.Manifest, stderr io.Writer) error {
+func generateDeltas(opts packageOptions, client *updater.Client, priv ed25519.PrivateKey, isDarwin bool, newAppDir string, m *updater.Manifest, stderr io.Writer) ([]stagedOutput, error) {
 	pub := priv.Public().(ed25519.PublicKey)
 	localMode := opts.PrevManifestFile != ""
 
@@ -750,7 +713,7 @@ func generateDeltas(opts packageOptions, client *updater.Client, priv ed25519.Pr
 		} else {
 			fmt.Fprintf(stderr, "warning: skipping deltas for %s: %v\n", opts.Target, err)
 		}
-		return nil
+		return nil, nil
 	}
 
 	candidates := append([]updater.Archive{{
@@ -777,16 +740,19 @@ func generateDeltas(opts packageOptions, client *updater.Client, priv ed25519.Pr
 	}
 	if len(bases) == 0 {
 		fmt.Fprintf(stderr, "skipping deltas for %s: published version is %q\n", opts.Target, published.Version)
-		return nil
+		return nil, nil
 	}
 
 	workDir, err := os.MkdirTemp(opts.OutDir, ".delta-work-")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer os.RemoveAll(workDir)
 
-	var verifiedBases []updater.Archive
+	var (
+		verifiedBases []updater.Archive
+		staged        []stagedOutput
+	)
 	for i, base := range bases {
 		if len(verifiedBases) >= opts.Deltas {
 			break
@@ -799,7 +765,7 @@ func generateDeltas(opts packageOptions, client *updater.Client, priv ed25519.Pr
 		}
 		baseWorkDir := filepath.Join(workDir, strconv.Itoa(i))
 		if err := os.MkdirAll(baseWorkDir, 0o755); err != nil {
-			return err
+			return staged, err
 		}
 		archivePath := filepath.Join(baseWorkDir, "base.tar.gz")
 		if err := fetchVerifiedBaseArchive(client, localMode, base, opts.AppID, opts.Target, pub, archivePath); err != nil {
@@ -808,45 +774,46 @@ func generateDeltas(opts packageOptions, client *updater.Client, priv ed25519.Pr
 		}
 		verifiedBases = append(verifiedBases, base)
 
-		d, err := buildDeltaFromArchive(opts, priv, isDarwin, base.Version, archivePath, baseWorkDir, deltaOut, newAppDir)
+		d, deltaTmp, err := buildDeltaFromArchive(opts, priv, isDarwin, base.Version, archivePath, baseWorkDir, newAppDir)
 		if err != nil {
 			fmt.Fprintf(stderr, "warning: skipping delta from %s for %s: %v\n", base.Version, opts.Target, err)
 			continue
 		}
 		if d.Size >= m.Size {
-			_ = os.Remove(deltaOut)
+			_ = os.Remove(deltaTmp)
 			fmt.Fprintf(stderr, "skipping delta from %s for %s: delta (%d bytes) >= full archive (%d bytes)\n", base.Version, opts.Target, d.Size, m.Size)
 			continue
 		}
 		d.URL = joinAssetURL(opts.BaseURL, deltaName)
 		m.Deltas = append(m.Deltas, d)
+		staged = append(staged, stagedOutput{tmpPath: deltaTmp, dstPath: deltaOut})
 		fmt.Fprintf(stderr, "created delta %s -> %s for %s (%d bytes vs %d bytes full)\n", base.Version, opts.Version, opts.Target, d.Size, m.Size)
 	}
 	if opts.Deltas > 1 && len(verifiedBases) > 0 {
 		m.Previous = verifiedBases[:min(len(verifiedBases), opts.Deltas-1)]
 	}
-	return nil
+	return staged, nil
 }
 
-func buildDeltaFromArchive(opts packageOptions, priv ed25519.PrivateKey, isDarwin bool, baseVersion, archivePath, workDir, deltaPath, newAppDir string) (updater.Delta, error) {
+func buildDeltaFromArchive(opts packageOptions, priv ed25519.PrivateKey, isDarwin bool, baseVersion, archivePath, workDir, newAppDir string) (updater.Delta, string, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
-		return updater.Delta{}, err
+		return updater.Delta{}, "", err
 	}
 	oldDir := filepath.Join(workDir, "app")
 	err = extractArchive(f, oldDir)
 	f.Close()
 	if err != nil {
-		return updater.Delta{}, err
+		return updater.Delta{}, "", err
 	}
 
 	if isDarwin {
 		all, err := os.ReadDir(oldDir)
 		if err != nil {
-			return updater.Delta{}, err
+			return updater.Delta{}, "", err
 		}
 		if len(all) != 1 || !strings.HasSuffix(all[0].Name(), ".app") {
-			return updater.Delta{}, errors.New("base archive holds no app bundle")
+			return updater.Delta{}, "", errors.New("base archive holds no app bundle")
 		}
 		oldDir = filepath.Join(oldDir, all[0].Name())
 	}
@@ -858,19 +825,18 @@ func buildDeltaFromArchive(opts packageOptions, priv ed25519.PrivateKey, isDarwi
 		Version: opts.Version,
 		From:    baseVersion,
 	}
-	size, sig, sig2, err := writeSignedFile(deltaPath, priv, deltaFile, func(w io.Writer) error {
+	tmpPath, size, digest, err := stageFromWriter(opts.OutDir, func(w io.Writer) error {
 		return writeDelta(w, baseVersion, opts.Version, oldDir, newAppDir, nil)
 	})
 	if err != nil {
-		_ = os.Remove(deltaPath)
-		return updater.Delta{}, err
+		return updater.Delta{}, "", err
 	}
 	return updater.Delta{
 		From:       baseVersion,
 		Size:       size,
-		Signature:  sig,
-		Signature2: sig2,
-	}, nil
+		Signature:  updater.Sign(priv, digest),
+		Signature2: updater.SignFile(priv, deltaFile, digest),
+	}, tmpPath, nil
 }
 
 func fetchVerifiedBaseArchive(client *updater.Client, localMode bool, base updater.Archive, appID, target string, pub ed25519.PublicKey, destPath string) error {
@@ -1163,48 +1129,141 @@ func loadReleaseNotes(path string, explicit bool, version string, stderr io.Writ
 	return notes, history, nil
 }
 
-func writeSignedFile(path string, priv ed25519.PrivateKey, file updater.File, writeFn func(io.Writer) error) (int64, string, string, error) {
-	f, err := os.Create(path)
-	if err != nil {
-		return 0, "", "", err
+func mkdirAllUndo(dir string) (func(), error) {
+	clean := filepath.Clean(dir)
+	var missing []string
+	cur := clean
+	for {
+		info, err := os.Stat(cur)
+		if err == nil {
+			if !info.IsDir() {
+				return nil, fmt.Errorf("output path %q exists and is not a directory", cur)
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
 	}
-	h := sha256.New()
-	err = writeFn(io.MultiWriter(f, h))
-	if cerr := f.Close(); err == nil {
-		err = cerr
+	var created []string
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := os.Mkdir(missing[i], 0o755); err != nil {
+			for j := len(created) - 1; j >= 0; j-- {
+				_ = os.Remove(created[j])
+			}
+			return nil, err
+		}
+		created = append(created, missing[i])
 	}
-	if err != nil {
-		_ = os.Remove(path)
-		return 0, "", "", err
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0, "", "", err
-	}
-	digest := h.Sum(nil)
-	return info.Size(), updater.Sign(priv, digest), updater.SignFile(priv, file, digest), nil
+	return func() {
+		for i := len(created) - 1; i >= 0; i-- {
+			_ = os.Remove(created[i])
+		}
+	}, nil
 }
 
-func copyAndHashFile(src, dst string) (int64, []byte, error) {
-	in, err := os.Open(src)
+func stageFromOpenFile(outDir string, in *os.File) (string, int64, []byte, error) {
+	tmp, err := os.CreateTemp(outDir, ".grove-stage-*")
 	if err != nil {
-		return 0, nil, err
+		return "", 0, nil, err
 	}
-	defer in.Close()
-	out, err := os.Create(dst)
-	if err != nil {
-		return 0, nil, err
-	}
+	tmpPath := tmp.Name()
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(out, h), in)
-	if cerr := out.Close(); err == nil {
+	n, copyErr := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(in, updater.MaxArchiveSize+1))
+	closeErr := tmp.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmpPath)
+		return "", 0, nil, copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return "", 0, nil, closeErr
+	}
+	if n <= 0 || n > updater.MaxArchiveSize {
+		_ = os.Remove(tmpPath)
+		return "", 0, nil, fmt.Errorf("invalid staged artifact size %d", n)
+	}
+	return tmpPath, n, h.Sum(nil), nil
+}
+
+func stageFromWriter(outDir string, writeFn func(io.Writer) error) (string, int64, []byte, error) {
+	tmp, err := os.CreateTemp(outDir, ".grove-stage-*")
+	if err != nil {
+		return "", 0, nil, err
+	}
+	tmpPath := tmp.Name()
+	h := sha256.New()
+	var n int64
+	cw := &countingWriter{w: io.MultiWriter(tmp, h), n: &n, max: updater.MaxArchiveSize}
+	err = writeFn(cw)
+	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
-		_ = os.Remove(dst)
-		return 0, nil, err
+		_ = os.Remove(tmpPath)
+		return "", 0, nil, err
 	}
-	return n, h.Sum(nil), nil
+	if n <= 0 || n > updater.MaxArchiveSize {
+		_ = os.Remove(tmpPath)
+		return "", 0, nil, fmt.Errorf("invalid staged artifact size %d", n)
+	}
+	return tmpPath, n, h.Sum(nil), nil
+}
+
+type countingWriter struct {
+	w   io.Writer
+	n   *int64
+	max int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	if *c.n+int64(len(p)) > c.max {
+		return 0, fmt.Errorf("staged artifact exceeds maximum size %d", c.max)
+	}
+	k, err := c.w.Write(p)
+	*c.n += int64(k)
+	return k, err
+}
+
+func writeStagedBytes(outDir string, data []byte) (string, error) {
+	tmp, err := os.CreateTemp(outDir, ".grove-stage-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	_, err = tmp.Write(data)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return tmpPath, nil
+}
+
+func publishStagedFile(tmpPath, dstPath string, mode os.FileMode) error {
+	if err := os.Chmod(tmpPath, mode); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, dstPath)
+}
+
+func verifyStagedFileDigest(path string, wantSize int64, wantDigest []byte) error {
+	size, digest, err := hashFile(path)
+	if err != nil {
+		return fmt.Errorf("re-verify staged artifact: %w", err)
+	}
+	if size != wantSize || !bytes.Equal(digest, wantDigest) {
+		return fmt.Errorf("staged artifact modified before publication (size %d vs %d)", size, wantSize)
+	}
+	return nil
 }
 
 func hashFile(path string) (int64, []byte, error) {
@@ -1213,12 +1272,242 @@ func hashFile(path string) (int64, []byte, error) {
 		return 0, nil, err
 	}
 	defer f.Close()
-	h := sha256.New()
-	n, err := io.Copy(h, f)
+	info, err := f.Stat()
 	if err != nil {
 		return 0, nil, err
 	}
+	if !info.Mode().IsRegular() {
+		return 0, nil, fmt.Errorf("path %q is not a regular file", path)
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, updater.MaxArchiveSize+1))
+	if err != nil {
+		return 0, nil, err
+	}
+	if n <= 0 || n > updater.MaxArchiveSize {
+		return 0, nil, fmt.Errorf("invalid file %q size %d", path, n)
+	}
 	return n, h.Sum(nil), nil
+}
+
+type buildProvenance struct {
+	Version         string            `json:"version"`
+	UpdatePublicKey string            `json:"update_public_key"`
+	Artifacts       map[string]string `json:"artifacts"`
+}
+
+const maxProvenanceBytes = 1 << 20
+
+func runProvenance(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("provenance", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var (
+		writePath   string
+		verifyPath  string
+		hashPath    string
+		artifact    string
+		version     string
+		publicKey   string
+		expectedPub string
+		dir         string
+	)
+	fs.StringVar(&writePath, "write", "", "write BUILD_PROVENANCE.json to this path")
+	fs.StringVar(&verifyPath, "verify", "", "verify BUILD_PROVENANCE.json at this path and print verified update_public_key")
+	fs.StringVar(&hashPath, "hash", "", "read artifact SHA-256 from BUILD_PROVENANCE.json at this path")
+	fs.StringVar(&artifact, "artifact", "", "artifact filename for --hash")
+	fs.StringVar(&version, "version", "", "semantic release version")
+	fs.StringVar(&publicKey, "public-key", "", "embedded base64 Ed25519 UPDATE_PUBLIC_KEY (for --write)")
+	fs.StringVar(&expectedPub, "expected-public-key", "", "optional expected UPDATE_PUBLIC_KEY (for --verify)")
+	fs.StringVar(&dir, "dir", "", "directory containing release artifacts")
+
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	modes := 0
+	if strings.TrimSpace(writePath) != "" {
+		modes++
+	}
+	if strings.TrimSpace(verifyPath) != "" {
+		modes++
+	}
+	if strings.TrimSpace(hashPath) != "" {
+		modes++
+	}
+	if modes != 1 {
+		return errors.New("provenance requires exactly one of --write, --verify, or --hash")
+	}
+
+	switch {
+	case strings.TrimSpace(writePath) != "":
+		return writeBuildProvenance(writePath, version, publicKey, dir, fs.Args())
+	case strings.TrimSpace(verifyPath) != "":
+		pub, err := verifyBuildProvenance(verifyPath, version, expectedPub, dir, fs.Args())
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(stdout, pub)
+		return nil
+	default:
+		sum, err := readProvenanceArtifactHash(hashPath, artifact)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(stdout, sum)
+		return nil
+	}
+}
+
+func validateCleanArtifactName(name string) error {
+	if name == "" || name == "." || name == ".." || filepath.Base(name) != name || strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("invalid provenance artifact name %q", name)
+	}
+	return nil
+}
+
+func writeBuildProvenance(outPath, version, publicKey, dir string, artifacts []string) error {
+	version = strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if versionBad(version) {
+		return fmt.Errorf("invalid --version %q", version)
+	}
+	publicKey = strings.TrimSpace(publicKey)
+	if publicKey != "" {
+		if _, err := updater.ParsePublicKey(publicKey); err != nil {
+			return fmt.Errorf("invalid --public-key: %w", err)
+		}
+	}
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("--dir is required")
+	}
+	if len(artifacts) == 0 {
+		return errors.New("at least one artifact filename is required")
+	}
+
+	digests := make(map[string]string, len(artifacts))
+	for _, name := range artifacts {
+		if err := validateCleanArtifactName(name); err != nil {
+			return err
+		}
+		_, sum, err := hashFile(filepath.Join(dir, name))
+		if err != nil {
+			return fmt.Errorf("hash provenance artifact %q: %w", name, err)
+		}
+		digests[name] = hex.EncodeToString(sum)
+	}
+
+	raw, err := json.MarshalIndent(buildProvenance{
+		Version:         version,
+		UpdatePublicKey: publicKey,
+		Artifacts:       digests,
+	}, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+
+	outDir := filepath.Dir(outPath)
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := writeStagedBytes(outDir, raw)
+	if err != nil {
+		return err
+	}
+	if err := publishStagedFile(tmp, outPath, 0o644); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func loadBuildProvenance(path string) (buildProvenance, error) {
+	f, err := openLocalRegularFile(path)
+	if err != nil {
+		return buildProvenance{}, fmt.Errorf("open build provenance %q: %w", path, err)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxProvenanceBytes+1))
+	_ = f.Close()
+	if err != nil {
+		return buildProvenance{}, fmt.Errorf("read build provenance %q: %w", path, err)
+	}
+	if len(raw) > maxProvenanceBytes {
+		return buildProvenance{}, fmt.Errorf("build provenance %q exceeds %d bytes", path, maxProvenanceBytes)
+	}
+	var p buildProvenance
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return buildProvenance{}, fmt.Errorf("parse build provenance %q: %w", path, err)
+	}
+	return p, nil
+}
+
+func verifyBuildProvenance(provPath, version, expectedPub, dir string, artifacts []string) (string, error) {
+	version = strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if versionBad(version) {
+		return "", fmt.Errorf("invalid --version %q", version)
+	}
+	if strings.TrimSpace(dir) == "" {
+		return "", errors.New("--dir is required")
+	}
+	if len(artifacts) == 0 {
+		return "", errors.New("at least one artifact filename is required")
+	}
+
+	p, err := loadBuildProvenance(provPath)
+	if err != nil {
+		return "", err
+	}
+	provVersion := strings.TrimPrefix(strings.TrimSpace(p.Version), "v")
+	if provVersion != version {
+		return "", fmt.Errorf("build provenance version mismatch: got %q, want %q", p.Version, version)
+	}
+	provPub := strings.TrimSpace(p.UpdatePublicKey)
+	if provPub == "" {
+		return "", errors.New("build provenance missing required update_public_key (cannot sign an unsigned build)")
+	}
+	if _, err := updater.ParsePublicKey(provPub); err != nil {
+		return "", fmt.Errorf("build provenance has invalid update_public_key: %w", err)
+	}
+	if want := strings.TrimSpace(expectedPub); want != "" && provPub != want {
+		return "", fmt.Errorf("UPDATE_PUBLIC_KEY does not match build provenance update_public_key")
+	}
+
+	for _, name := range artifacts {
+		if err := validateCleanArtifactName(name); err != nil {
+			return "", err
+		}
+		wantRaw, ok := p.Artifacts[name]
+		if !ok {
+			return "", fmt.Errorf("build provenance missing required artifact %q", name)
+		}
+		wantHex, err := normalizeSHA256Hex(wantRaw)
+		if err != nil {
+			return "", fmt.Errorf("build provenance invalid SHA-256 for %q: %w", name, err)
+		}
+		_, gotSum, err := hashFile(filepath.Join(dir, name))
+		if err != nil {
+			return "", fmt.Errorf("hash release artifact %q: %w", name, err)
+		}
+		if gotHex := hex.EncodeToString(gotSum); gotHex != wantHex {
+			return "", fmt.Errorf("artifact %q SHA-256 mismatch against build provenance: got %s, want %s", name, gotHex, wantHex)
+		}
+	}
+	return provPub, nil
+}
+
+func readProvenanceArtifactHash(provPath, artifact string) (string, error) {
+	if err := validateCleanArtifactName(artifact); err != nil {
+		return "", err
+	}
+	p, err := loadBuildProvenance(provPath)
+	if err != nil {
+		return "", err
+	}
+	wantRaw, ok := p.Artifacts[artifact]
+	if !ok {
+		return "", fmt.Errorf("build provenance missing artifact %q", artifact)
+	}
+	return normalizeSHA256Hex(wantRaw)
 }
 
 func marshalUpdateManifest(m updater.Manifest) ([]byte, error) {

@@ -11,6 +11,9 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"debug/elf"
+	"debug/macho"
+	"debug/pe"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -161,10 +164,11 @@ func findAndroidPlatformJar() string {
 	return ""
 }
 
-// buildRealSignedAPK builds a genuine cryptographically signed Android APK on
-// the fly using Android SDK aapt2, keytool, and apksigner. Returns the signed
-// APK path and its Signer #1 certificate SHA-256 hex digest.
-func buildRealSignedAPK(t *testing.T, destPath, pkgName, versionName, abi string) (string, string) {
+// buildRealSignedAPKWithCode builds a genuine cryptographically signed Android
+// APK on the fly using Android SDK aapt2, keytool, and apksigner with the given
+// versionCode and signerCount (1 for standard releases, >1 for multi-signer
+// negative tests). Returns the signed APK path and Signer #1 SHA-256 hex digest.
+func buildRealSignedAPKWithCode(t *testing.T, destPath, pkgName, versionName string, versionCode int, abi string, signerCount int) (string, string) {
 	t.Helper()
 	aapt2Path, err := findAndroidBuildTool("aapt2")
 	if err != nil {
@@ -182,17 +186,20 @@ func buildRealSignedAPK(t *testing.T, destPath, pkgName, versionName, abi string
 	if androidJar == "" {
 		t.Skip("android.jar platform not installed on host")
 	}
+	if signerCount < 1 {
+		signerCount = 1
+	}
 
 	work := t.TempDir()
 	manifestXML := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="%s"
-    android:versionCode="8"
+    android:versionCode="%d"
     android:versionName="%s">
   <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
   <application android:label="Grove" />
 </manifest>
-`, pkgName, versionName)
+`, pkgName, versionCode, versionName)
 	manifestPath := filepath.Join(work, "AndroidManifest.xml")
 	writeTestFile(t, manifestPath, []byte(manifestXML), 0o644)
 
@@ -252,33 +259,43 @@ func buildRealSignedAPK(t *testing.T, destPath, pkgName, versionName, abi string
 		}
 	}
 
-	ksPath := filepath.Join(work, "test.keystore")
-	if out, err := exec.Command(keytoolPath,
-		"-genkeypair",
-		"-keystore", ksPath,
-		"-storepass", "testpass",
-		"-keypass", "testpass",
-		"-alias", "testkey",
-		"-keyalg", "RSA",
-		"-keysize", "2048",
-		"-validity", "10",
-		"-dname", "CN=Grove Release Test",
-	).CombinedOutput(); err != nil {
-		t.Fatalf("keytool failed: %v\n%s", err, string(out))
-	}
-
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command(apksignerPath,
-		"sign",
-		"--ks", ksPath,
-		"--ks-pass", "pass:testpass",
-		"--ks-key-alias", "testkey",
-		"--key-pass", "pass:testpass",
-		"--out", destPath,
-		unsignedAPK,
-	).CombinedOutput(); err != nil {
+	signArgs := []string{"sign"}
+	if signerCount > 1 {
+		// APK Signature Scheme v3 forbids multiple independent signers without a
+		// SigningCertificateLineage; v1+v2 legitimately supports multiple signers.
+		signArgs = append(signArgs, "--v3-signing-enabled", "false")
+	}
+	for i := range signerCount {
+		ksPath := filepath.Join(work, fmt.Sprintf("test-%d.keystore", i))
+		alias := fmt.Sprintf("testkey%d", i)
+		if out, err := exec.Command(keytoolPath,
+			"-genkeypair",
+			"-keystore", ksPath,
+			"-storepass", "testpass",
+			"-keypass", "testpass",
+			"-alias", alias,
+			"-keyalg", "RSA",
+			"-keysize", "2048",
+			"-validity", "10",
+			"-dname", fmt.Sprintf("CN=Grove Release Test %d", i),
+		).CombinedOutput(); err != nil {
+			t.Fatalf("keytool failed: %v\n%s", err, string(out))
+		}
+		if i > 0 {
+			signArgs = append(signArgs, "--next-signer")
+		}
+		signArgs = append(signArgs,
+			"--ks", ksPath,
+			"--ks-pass", "pass:testpass",
+			"--ks-key-alias", alias,
+			"--key-pass", "pass:testpass",
+		)
+	}
+	signArgs = append(signArgs, "--out", destPath, unsignedAPK)
+	if out, err := exec.Command(apksignerPath, signArgs...).CombinedOutput(); err != nil {
 		t.Fatalf("apksigner sign failed: %v\n%s", err, string(out))
 	}
 
@@ -286,14 +303,64 @@ func buildRealSignedAPK(t *testing.T, destPath, pkgName, versionName, abi string
 	if err != nil {
 		t.Fatalf("apksigner verify failed: %v\n%s", err, string(verifyOut))
 	}
-	certSHA256, err := parseAPKSignerCertSHA256(string(verifyOut))
-	if err != nil {
-		t.Fatalf("parse cert digest: %v\n%s", err, string(verifyOut))
+	digests, err := parseAPKSignerCertSHA256s(string(verifyOut))
+	if err != nil || len(digests) != signerCount {
+		t.Fatalf("parse cert digests (want %d): digests=%v err=%v\n%s", signerCount, digests, err, string(verifyOut))
 	}
-	return destPath, certSHA256
+	return destPath, digests[0]
 }
 
-func makeLinuxCLIArchive(t *testing.T, destPath string, includeGrove bool) {
+// buildRealSignedAPK builds a genuine single-signer Android APK using MyGo's
+// default versionCode formula for versionName.
+func buildRealSignedAPK(t *testing.T, destPath, pkgName, versionName, abi string) (string, string) {
+	t.Helper()
+	return buildRealSignedAPKWithCode(t, destPath, pkgName, versionName, defaultAndroidVersionCode(versionName), abi, 1)
+}
+
+func makeFakeMachO(cpu macho.Cpu, size int, seed byte) []byte {
+	if size < 64 {
+		size = 64
+	}
+	b := makeFakeBinary(size, seed)
+	clear(b[:32])
+	binary.LittleEndian.PutUint32(b[0:4], macho.Magic64)
+	binary.LittleEndian.PutUint32(b[4:8], uint32(cpu))
+	binary.LittleEndian.PutUint32(b[12:16], uint32(macho.TypeExec))
+	return b
+}
+
+func makeFakePE(machine uint16, size int, seed byte) []byte {
+	if size < 128 {
+		size = 128
+	}
+	b := makeFakeBinary(size, seed)
+	clear(b[:88])
+	b[0], b[1] = 'M', 'Z'
+	binary.LittleEndian.PutUint32(b[0x3c:0x40], 64)
+	copy(b[64:68], "PE\x00\x00")
+	binary.LittleEndian.PutUint16(b[68:70], machine)
+	binary.LittleEndian.PutUint16(b[86:88], 0x0002)
+	return b
+}
+
+func makeFakeELF(machine elf.Machine, size int, seed byte) []byte {
+	if size < 64 {
+		size = 64
+	}
+	b := makeFakeBinary(size, seed)
+	clear(b[:64])
+	copy(b[0:4], "\x7fELF")
+	b[4] = byte(elf.ELFCLASS64)
+	b[5] = byte(elf.ELFDATA2LSB)
+	b[6] = byte(elf.EV_CURRENT)
+	binary.LittleEndian.PutUint16(b[16:18], uint16(elf.ET_EXEC))
+	binary.LittleEndian.PutUint16(b[18:20], uint16(machine))
+	binary.LittleEndian.PutUint32(b[20:24], uint32(elf.EV_CURRENT))
+	binary.LittleEndian.PutUint16(b[52:54], 64)
+	return b
+}
+
+func makeLinuxCLIArchiveForArch(t *testing.T, destPath, arch string, includeGrove bool) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		t.Fatal(err)
@@ -319,7 +386,11 @@ func makeLinuxCLIArchive(t *testing.T, destPath string, includeGrove bool) {
 		}
 	}
 	if includeGrove {
-		writeEntry("grove", makeFakeBinary(8192, 55), 0o755)
+		machine := elf.EM_X86_64
+		if arch == "arm64" {
+			machine = elf.EM_AARCH64
+		}
+		writeEntry("grove", makeFakeELF(machine, 8192, 55), 0o755)
 	} else {
 		writeEntry("README.txt", []byte("not grove"), 0o644)
 	}
@@ -329,6 +400,11 @@ func makeLinuxCLIArchive(t *testing.T, destPath string, includeGrove bool) {
 	if err := gz.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func makeLinuxCLIArchive(t *testing.T, destPath string, includeGrove bool) {
+	t.Helper()
+	makeLinuxCLIArchiveForArch(t, destPath, "amd64", includeGrove)
 }
 
 func TestKeygenAndPubkey(t *testing.T) {
@@ -602,7 +678,7 @@ func TestEndToEndMacOSDeltaRoundTrip(t *testing.T) {
 
 	// Build v0.7.0 Grove.app with a large binary, unchanged bundled git/, symlink, empty file, and CodeResources.
 	appV7 := filepath.Join(tmp, "v7", "Grove.app")
-	binV7 := makeFakeBinary(192<<10, 7)
+	binV7 := makeFakeMachO(macho.CpuArm64, 192<<10, 7)
 	gitBin := makeFakeBinary(128<<10, 42)
 	writeTestFile(t, filepath.Join(appV7, "Contents", "MacOS", "Grove"), binV7, 0o755)
 	writeTestFile(t, filepath.Join(appV7, "Contents", "Info.plist"), []byte("<plist>0.7.0</plist>"), 0o644)
@@ -810,7 +886,7 @@ func TestWindowsDeltaAndTamperedBaseRejection(t *testing.T) {
 	client := tlsUpdaterClient(srv)
 
 	winV7 := filepath.Join(tmp, "win7")
-	binV7 := makeFakeBinary(160<<10, 11)
+	binV7 := makeFakePE(pe.IMAGE_FILE_MACHINE_AMD64, 160<<10, 11)
 	gitV7 := makeFakeBinary(96<<10, 22)
 	writeTestFile(t, filepath.Join(winV7, "grove-gui.exe"), binV7, 0o755)
 	writeTestFile(t, filepath.Join(winV7, "git", "cmd", "git.exe"), gitV7, 0o755)
@@ -1037,12 +1113,14 @@ func TestAndroidAPKValidationRealTools(t *testing.T) {
 	keyFile := writeTestKeyFile(t, privB64)
 	tmp := t.TempDir()
 
-	// Build real signed APKs covering valid + wrong-package + wrong-version + wrong-ABI + no-ABI.
+	// Build real signed APKs covering valid + wrong-package + wrong-version + wrong-versionCode + multi-signer + wrong-ABI + no-ABI.
 	validAPK, validCert := buildRealSignedAPK(t, filepath.Join(tmp, "valid.apk"), buildinfo.AndroidIdentifier, "0.8.0", "arm64-v8a")
-	wrongPkgAPK, _ := buildRealSignedAPK(t, filepath.Join(tmp, "wrong-pkg.apk"), "com.evil.grove", "0.8.0", "arm64-v8a")
-	wrongVerAPK, _ := buildRealSignedAPK(t, filepath.Join(tmp, "wrong-ver.apk"), buildinfo.AndroidIdentifier, "0.7.9", "arm64-v8a")
-	wrongABIAPK, _ := buildRealSignedAPK(t, filepath.Join(tmp, "wrong-abi.apk"), buildinfo.AndroidIdentifier, "0.8.0", "armeabi-v7a")
-	noABIAPK, _ := buildRealSignedAPK(t, filepath.Join(tmp, "no-abi.apk"), buildinfo.AndroidIdentifier, "0.8.0", "")
+	lowCodeAPK, lowCodeCert := buildRealSignedAPKWithCode(t, filepath.Join(tmp, "low-code.apk"), buildinfo.AndroidIdentifier, "0.8.0", 8, "arm64-v8a", 1)
+	multiSignerAPK, multiSignerCert := buildRealSignedAPKWithCode(t, filepath.Join(tmp, "multi-signer.apk"), buildinfo.AndroidIdentifier, "0.8.0", 800, "arm64-v8a", 2)
+	wrongPkgAPK, wrongPkgCert := buildRealSignedAPK(t, filepath.Join(tmp, "wrong-pkg.apk"), "com.evil.grove", "0.8.0", "arm64-v8a")
+	wrongVerAPK, wrongVerCert := buildRealSignedAPKWithCode(t, filepath.Join(tmp, "wrong-ver.apk"), buildinfo.AndroidIdentifier, "0.7.9", 800, "arm64-v8a", 1)
+	wrongABIAPK, wrongABICert := buildRealSignedAPK(t, filepath.Join(tmp, "wrong-abi.apk"), buildinfo.AndroidIdentifier, "0.8.0", "armeabi-v7a")
+	noABIAPK, noABICert := buildRealSignedAPK(t, filepath.Join(tmp, "no-abi.apk"), buildinfo.AndroidIdentifier, "0.8.0", "")
 
 	fakeRandom := filepath.Join(tmp, "random.apk")
 	writeTestFile(t, fakeRandom, makeFakeBinary(1024, 77), 0o644)
@@ -1057,24 +1135,29 @@ func TestAndroidAPKValidationRealTools(t *testing.T) {
 	}
 
 	cases := []struct {
-		name     string
-		apkPath  string
-		certFlag string
-		certEnv  string
-		wantErr  string
+		name        string
+		apkPath     string
+		certFlag    string
+		certEnv     string
+		versionCode string
+		wantErr     string
 	}{
-		{name: "random-bytes", apkPath: fakeRandom, wantErr: "apksigner verify failed"},
-		{name: "fake-v1-pkcs7-zip-rejected", apkPath: fakeV1, wantErr: "apksigner verify failed"},
-		{name: "fake-v2-sig-block-rejected", apkPath: fakeV2, wantErr: "apksigner verify failed"},
+		{name: "missing-cert-pin", apkPath: validAPK, wantErr: "--expected-cert-sha256 (or GROVE_ANDROID_CERT_SHA256) is required"},
+		{name: "random-bytes", apkPath: fakeRandom, certFlag: validCert, wantErr: "apksigner verify failed"},
+		{name: "fake-v1-pkcs7-zip-rejected", apkPath: fakeV1, certFlag: validCert, wantErr: "apksigner verify failed"},
+		{name: "fake-v2-sig-block-rejected", apkPath: fakeV2, certFlag: validCert, wantErr: "apksigner verify failed"},
+		{name: "multi-signer-rejected", apkPath: multiSignerAPK, certFlag: multiSignerCert, wantErr: "expected exactly 1 APK signer certificate SHA-256 digest, found 2"},
 		{name: "wrong-cert-flag", apkPath: validAPK, certFlag: wrongCert, wantErr: "certificate SHA-256 mismatch"},
 		{name: "wrong-cert-env", apkPath: validAPK, certEnv: wrongCert, wantErr: "certificate SHA-256 mismatch"},
 		{name: "malformed-cert-flag", apkPath: validAPK, certFlag: "not-hex", wantErr: "invalid expected Android certificate SHA-256"},
-		{name: "wrong-package", apkPath: wrongPkgAPK, wantErr: "package name mismatch"},
-		{name: "wrong-version", apkPath: wrongVerAPK, wantErr: "versionName mismatch"},
-		{name: "wrong-abi", apkPath: wrongABIAPK, wantErr: "missing required native ABI"},
-		{name: "missing-abi", apkPath: noABIAPK, wantErr: "missing required native ABI"},
+		{name: "wrong-package", apkPath: wrongPkgAPK, certFlag: wrongPkgCert, wantErr: "package name mismatch"},
+		{name: "wrong-version", apkPath: wrongVerAPK, certFlag: wrongVerCert, wantErr: "versionName mismatch"},
+		{name: "lower-version-code-rejected", apkPath: lowCodeAPK, certFlag: lowCodeCert, wantErr: "versionCode mismatch: got 8, want 800"},
+		{name: "wrong-abi", apkPath: wrongABIAPK, certFlag: wrongABICert, wantErr: "missing required native ABI"},
+		{name: "missing-abi", apkPath: noABIAPK, certFlag: noABICert, wantErr: "missing required native ABI"},
 		{name: "real-signed-valid-apk-with-cert-pin", apkPath: validAPK, certFlag: validCert},
 		{name: "real-signed-valid-apk-with-cert-env", apkPath: validAPK, certEnv: validCert},
+		{name: "explicit-version-code-override", apkPath: lowCodeAPK, certFlag: lowCodeCert, versionCode: "8"},
 	}
 
 	for _, tc := range cases {
@@ -1093,6 +1176,9 @@ func TestAndroidAPKValidationRealTools(t *testing.T) {
 			}
 			if tc.certFlag != "" {
 				args = append(args, "--expected-cert-sha256", tc.certFlag)
+			}
+			if tc.versionCode != "" {
+				args = append(args, "--expected-version-code", tc.versionCode)
 			}
 			var stdout, stderr bytes.Buffer
 			err := run(args, &stdout, &stderr)
@@ -1130,9 +1216,23 @@ func TestAndroidAPKVerifierParsersAndErrorPaths(t *testing.T) {
 	if _, err := parseAPKSignerCertSHA256("no signer line"); err == nil {
 		t.Fatal("expected error for missing signer digest")
 	}
+	multiSignerOut := sampleSigner +
+		"Signer #2 certificate SHA-256 digest: 1122334455667788990011223344556677889900112233445566778899001122\n"
+	if _, err := parseAPKSignerCertSHA256(multiSignerOut); err == nil || !strings.Contains(err.Error(), "found 2") {
+		t.Fatalf("expected multi-signer rejection, got %v", err)
+	}
+	if got := defaultAndroidVersionCode("0.7.0"); got != 700 {
+		t.Fatalf("defaultAndroidVersionCode(0.7.0) = %d, want 700", got)
+	}
+	if got := defaultAndroidVersionCode("0.8.0"); got != 800 {
+		t.Fatalf("defaultAndroidVersionCode(0.8.0) = %d, want 800", got)
+	}
+	if got := defaultAndroidVersionCode("1.2.3"); got != 10203 {
+		t.Fatalf("defaultAndroidVersionCode(1.2.3) = %d, want 10203", got)
+	}
 
-	goodBadging := "package: name='dev.grove.mobile' versionCode='8' versionName='0.8.0'\nnative-code: 'arm64-v8a'\n"
-	if err := verifyAPKBadging(goodBadging, "dev.grove.mobile", "0.8.0", "arm64-v8a"); err != nil {
+	goodBadging := "package: name='dev.grove.mobile' versionCode='800' versionName='0.8.0'\nnative-code: 'arm64-v8a'\n"
+	if err := verifyAPKBadging(goodBadging, "dev.grove.mobile", "0.8.0", 800, "arm64-v8a"); err != nil {
 		t.Fatalf("verifyAPKBadging valid: %v", err)
 	}
 	for _, tc := range []struct {
@@ -1140,26 +1240,35 @@ func TestAndroidAPKVerifierParsersAndErrorPaths(t *testing.T) {
 		badging string
 		wantErr string
 	}{
-		{"prefix-spoofed-pkg", "package: name='dev.grove.mobile.evil' versionName='0.8.0'\nnative-code: 'arm64-v8a'\n", "package name mismatch"},
-		{"wrong-version", "package: name='dev.grove.mobile' versionName='0.8.1'\nnative-code: 'arm64-v8a'\n", "versionName mismatch"},
-		{"wrong-abi", "package: name='dev.grove.mobile' versionName='0.8.0'\nnative-code: 'x86_64'\n", "missing required native ABI"},
-		{"missing-abi", "package: name='dev.grove.mobile' versionName='0.8.0'\n", "missing required native ABI"},
+		{"prefix-spoofed-pkg", "package: name='dev.grove.mobile.evil' versionCode='800' versionName='0.8.0'\nnative-code: 'arm64-v8a'\n", "package name mismatch"},
+		{"wrong-version", "package: name='dev.grove.mobile' versionCode='800' versionName='0.8.1'\nnative-code: 'arm64-v8a'\n", "versionName mismatch"},
+		{"lower-version-code", "package: name='dev.grove.mobile' versionCode='8' versionName='0.8.0'\nnative-code: 'arm64-v8a'\n", "versionCode mismatch: got 8, want 800"},
+		{"missing-version-code", "package: name='dev.grove.mobile' versionName='0.8.0'\nnative-code: 'arm64-v8a'\n", "missing versionCode"},
+		{"wrong-abi", "package: name='dev.grove.mobile' versionCode='800' versionName='0.8.0'\nnative-code: 'x86_64'\n", "missing required native ABI"},
+		{"missing-abi", "package: name='dev.grove.mobile' versionCode='800' versionName='0.8.0'\n", "missing required native ABI"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := verifyAPKBadging(tc.badging, "dev.grove.mobile", "0.8.0", "arm64-v8a")
+			err := verifyAPKBadging(tc.badging, "dev.grove.mobile", "0.8.0", 800, "arm64-v8a")
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("err = %v, want %q", err, tc.wantErr)
 			}
 		})
 	}
 
-	// Injectable verifier test verifying exact parameters passed and no-output on error.
+	// Injectable verifier test verifying exact parameters passed, staged copy path, and no-output on error.
 	orig := androidAPKVerifier
 	t.Cleanup(func() { androidAPKVerifier = orig })
 
-	var captured [5]string
-	androidAPKVerifier = func(apkPath, appID, version, abi, cert string) error {
-		captured = [5]string{apkPath, appID, version, abi, cert}
+	var (
+		capturedPath string
+		capturedApp  string
+		capturedVer  string
+		capturedCode int
+		capturedABI  string
+		capturedCert string
+	)
+	androidAPKVerifier = func(apkPath, appID, version string, versionCode int, abi, cert string) error {
+		capturedPath, capturedApp, capturedVer, capturedCode, capturedABI, capturedCert = apkPath, appID, version, versionCode, abi, cert
 		return fmt.Errorf("injected rejection: wrong cert")
 	}
 
@@ -1184,8 +1293,11 @@ func TestAndroidAPKVerifierParsersAndErrorPaths(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "injected rejection") {
 		t.Fatalf("err = %v, want injected rejection", err)
 	}
-	if captured != ([5]string{apkPath, buildinfo.AndroidIdentifier, "0.8.0", "arm64-v8a", want}) {
-		t.Fatalf("captured verifier args = %q", captured)
+	if capturedPath == "" || capturedPath == apkPath || filepath.Dir(capturedPath) != outDir {
+		t.Fatalf("verifier must inspect private staged copy inside outDir, got %q (orig %q)", capturedPath, apkPath)
+	}
+	if capturedApp != buildinfo.AndroidIdentifier || capturedVer != "0.8.0" || capturedCode != 800 || capturedABI != "arm64-v8a" || capturedCert != want {
+		t.Fatalf("captured verifier args = (%q, %q, %d, %q, %q)", capturedApp, capturedVer, capturedCode, capturedABI, capturedCert)
 	}
 	if _, statErr := os.Stat(outDir); !os.IsNotExist(statErr) {
 		t.Fatalf("rejected APK must not create outDir")
@@ -1204,7 +1316,7 @@ func TestLinuxCLIPackageAndClientCheck(t *testing.T) {
 	for _, arch := range []string{"amd64", "arm64"} {
 		target := "linux-" + arch
 		archivePath := filepath.Join(outDir, "grove-cli-v0.8.0-"+target+".tar.gz")
-		makeLinuxCLIArchive(t, archivePath, true)
+		makeLinuxCLIArchiveForArch(t, archivePath, arch, true)
 
 		var stdout, stderr bytes.Buffer
 		err := run([]string{
@@ -1408,7 +1520,7 @@ func TestTargetAllowlistAndBaseURLValidation(t *testing.T) {
 				t.Fatal(err)
 			}
 			var stdout, stderr bytes.Buffer
-			err := run([]string{
+			args := []string{
 				"package",
 				"--target", tc.target,
 				"--version", "0.8.0",
@@ -1417,7 +1529,11 @@ func TestTargetAllowlistAndBaseURLValidation(t *testing.T) {
 				"--base-url", "https://example.com/v0.8.0",
 				"--changelog", "",
 				"--private-key-file", keyFile,
-			}, &stdout, &stderr)
+			}
+			if tc.target == "android-arm64" {
+				args = append(args, "--expected-cert-sha256", strings.Repeat("a", 64))
+			}
+			err := run(args, &stdout, &stderr)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("%s: err = %v, want substring %q", tc.name, err, tc.wantErr)
 			}
@@ -1438,7 +1554,7 @@ func TestRemotePrevManifestSecurityAndSignature2Enforcement(t *testing.T) {
 	tmp := t.TempDir()
 
 	appV8 := filepath.Join(tmp, "v8", "Grove.app")
-	writeTestFile(t, filepath.Join(appV8, "Contents", "MacOS", "Grove"), makeFakeBinary(64<<10, 8), 0o755)
+	writeTestFile(t, filepath.Join(appV8, "Contents", "MacOS", "Grove"), makeFakeMachO(macho.CpuArm64, 64<<10, 8), 0o755)
 	writeTestFile(t, filepath.Join(appV8, "Contents", "Info.plist"), []byte("<plist>0.8.0</plist>"), 0o644)
 
 	// 1. Mutually exclusive --prev-manifest and --prev-manifest-file rejected before writing.
@@ -1485,7 +1601,7 @@ func TestRemotePrevManifestSecurityAndSignature2Enforcement(t *testing.T) {
 
 	// Build a real v0.7.0 archive to serve as a valid base alongside hostile entries.
 	appV7 := filepath.Join(tmp, "v7", "Grove.app")
-	writeTestFile(t, filepath.Join(appV7, "Contents", "MacOS", "Grove"), makeFakeBinary(64<<10, 7), 0o755)
+	writeTestFile(t, filepath.Join(appV7, "Contents", "MacOS", "Grove"), makeFakeMachO(macho.CpuArm64, 64<<10, 7), 0o755)
 	writeTestFile(t, filepath.Join(appV7, "Contents", "Info.plist"), []byte("<plist>0.7.0</plist>"), 0o644)
 
 	releaseRoot := filepath.Join(tmp, "releases")
@@ -1730,6 +1846,9 @@ func TestReleaseInventoryAndBuildScriptAlignment(t *testing.T) {
 		`build_linux amd64`,
 		`build_linux arm64`,
 		`grove-release" archive`,
+		`grove-release" provenance`,
+		`BUILD_PROVENANCE.json`,
+		`-X grove/internal/buildinfo.BuildMode=release`,
 		`-X github.com/egoist/mygo.packageName=Grove`,
 		`-X grove/internal/buildinfo.UpdateFeedBaseURL=${UPDATE_FEED_BASE_URL}`,
 		`-X grove/internal/buildinfo.ReleasePageURL=${UPDATE_RELEASE_PAGE_URL}`,
@@ -1738,9 +1857,12 @@ func TestReleaseInventoryAndBuildScriptAlignment(t *testing.T) {
 			t.Errorf("scripts/package-release.sh missing %q", needle)
 		}
 	}
-	for _, forbidden := range []string{`--private-key`, `KEY_TMP_FILE`, `SIGN_UPDATES`} {
+	if strings.Index(releaseScript, "BUILD_PROVENANCE.json") > strings.Index(releaseScript, "./scripts/package-vscode.sh") {
+		t.Errorf("scripts/package-release.sh must emit BUILD_PROVENANCE.json BEFORE running package-vscode.sh")
+	}
+	for _, forbidden := range []string{`--private-key`, `KEY_TMP_FILE`, `SIGN_UPDATES`, `rm -rf "$OUT_DIR" "$STAGE_DIR"`} {
 		if strings.Contains(releaseScript, forbidden) {
-			t.Errorf("scripts/package-release.sh must not contain signing logic %q", forbidden)
+			t.Errorf("scripts/package-release.sh must not contain %q", forbidden)
 		}
 	}
 
@@ -1751,18 +1873,21 @@ func TestReleaseInventoryAndBuildScriptAlignment(t *testing.T) {
 		`--expected-cert-sha256 "$GROVE_ANDROID_CERT_SHA256"`,
 		`unset GROVE_UPDATE_PRIVATE_KEY GROVE_UPDATE_PRIVATE_KEY_FILE`,
 		`--private-key-file "$KEY_FILE"`,
+		`BUILD_PROVENANCE.json`,
+		`--signer-bin`,
+		`--trusted-source`,
 	} {
 		if !strings.Contains(signScript, needle) {
 			t.Errorf("scripts/sign-release.sh missing %q", needle)
 		}
 	}
-	for _, forbidden := range []string{`npm `, `npx `, `package-vscode`, `--private-key `} {
+	for _, forbidden := range []string{`npm `, `npx `, `package-vscode`, `--private-key `, `go build -o "$SIGNER_BIN" ./cmd/grove-release`} {
 		if strings.Contains(signScript, forbidden) {
 			t.Errorf("scripts/sign-release.sh must not contain %q", forbidden)
 		}
 	}
 
-	// Verify Makefile ldflags, version defaults, ReleasePageURL, and Linux host GUI restriction (Findings J, L).
+	// Verify Makefile ldflags, version defaults, ReleasePageURL, BuildMode, build-signer, and Linux host GUI restriction.
 	makefileBytes, err := os.ReadFile(filepath.Join(root, "Makefile"))
 	if err != nil {
 		t.Fatal(err)
@@ -1771,9 +1896,11 @@ func TestReleaseInventoryAndBuildScriptAlignment(t *testing.T) {
 	for _, needle := range []string{
 		"VERSION ?= " + buildinfo.Version,
 		"BUILD_NUMBER ?= " + buildinfo.BuildNumber,
+		`-X grove/internal/buildinfo.BuildMode=`,
 		`-X github.com/egoist/mygo.packageName=Grove`,
 		`-X grove/internal/buildinfo.UpdateFeedBaseURL=`,
 		`-X grove/internal/buildinfo.ReleasePageURL=`,
+		`build-signer:`,
 		`sign-release:`,
 	} {
 		if !strings.Contains(makefile, needle) {
@@ -1781,7 +1908,8 @@ func TestReleaseInventoryAndBuildScriptAlignment(t *testing.T) {
 		}
 	}
 
-	// Exercise real `make -n` to verify Finding J (ReleasePageURL) & Finding L (no mygo_updates on Linux host GUI).
+	// Exercise real `make -n` to verify Finding J (ReleasePageURL), Finding L (no mygo_updates on Linux host GUI),
+	// and Finding E (default dev BuildMode vs explicit release BuildMode).
 	if makeBin, err := exec.LookPath("make"); err == nil {
 		runMakeDry := func(args ...string) string {
 			cmd := exec.Command(makeBin, append([]string{"-C", root, "-n"}, args...)...)
@@ -1791,12 +1919,24 @@ func TestReleaseInventoryAndBuildScriptAlignment(t *testing.T) {
 			}
 			return string(out)
 		}
+		defaultDevBuild := runMakeDry("build", "HOST_OS=darwin", "HOST_ARCH=arm64")
+		if !strings.Contains(defaultDevBuild, "-X grove/internal/buildinfo.BuildMode=dev") {
+			t.Fatalf("default local make build must use BuildMode=dev:\n%s", defaultDevBuild)
+		}
+		explicitRelBuild := runMakeDry("build", "HOST_OS=darwin", "HOST_ARCH=arm64", "BUILD_MODE=release")
+		if !strings.Contains(explicitRelBuild, "-X grove/internal/buildinfo.BuildMode=release") {
+			t.Fatalf("BUILD_MODE=release must inject BuildMode=release:\n%s", explicitRelBuild)
+		}
+
 		linuxBuild := runMakeDry("build", "HOST_OS=linux", "HOST_ARCH=amd64", "UPDATE_PUBLIC_KEY=testpub", "UPDATE_RELEASE_PAGE_URL=https://staging.example.com/releases/")
 		if strings.Contains(linuxBuild, "mygo_updates") || strings.Contains(linuxBuild, "packageUpdateFeed") || strings.Contains(linuxBuild, "packageUpdateKey") {
 			t.Fatalf("Linux host GUI build must NOT inject mygo_updates or packageUpdate* ldflags:\n%s", linuxBuild)
 		}
 		if !strings.Contains(linuxBuild, "-X grove/internal/buildinfo.ReleasePageURL=https://staging.example.com/releases") {
 			t.Fatalf("build missing injected ReleasePageURL:\n%s", linuxBuild)
+		}
+		if !strings.Contains(linuxBuild, "-X grove/internal/buildinfo.BuildMode=release") {
+			t.Fatalf("build with UPDATE_PUBLIC_KEY must inject BuildMode=release:\n%s", linuxBuild)
 		}
 
 		darwinBuild := runMakeDry("build", "HOST_OS=darwin", "HOST_ARCH=arm64", "UPDATE_PUBLIC_KEY=testpub")
@@ -1838,7 +1978,7 @@ func TestDeltaLimitAndDiscardOversized(t *testing.T) {
 
 	// Chain 4 prior versions (0.5.0..0.8.0) -> 0.9.0 with --deltas=3 must cap at 3 deltas & 2 Previous.
 	sharedGit := makeFakeBinary(96<<10, 5)
-	baseBin := makeFakeBinary(96<<10, 6)
+	baseBin := makeFakePE(pe.IMAGE_FILE_MACHINE_AMD64, 96<<10, 6)
 	versions := []string{"0.5.0", "0.6.0", "0.7.0", "0.8.0", "0.9.0"}
 	var prevManifest string
 	for idx, ver := range versions {
@@ -1890,8 +2030,8 @@ func TestDeltaLimitAndDiscardOversized(t *testing.T) {
 	// Oversized delta test: tiny completely different file where delta overhead >= full tar.gz size.
 	tinyV1 := filepath.Join(tmp, "tiny1")
 	tinyV2 := filepath.Join(tmp, "tiny2")
-	writeTestFile(t, filepath.Join(tinyV1, "a.bin"), makeFakeBinary(256, 1), 0o644)
-	writeTestFile(t, filepath.Join(tinyV2, "b.bin"), makeFakeBinary(256, 2), 0o644)
+	writeTestFile(t, filepath.Join(tinyV1, "grove-gui.exe"), makeFakePE(pe.IMAGE_FILE_MACHINE_AMD64, 160, 1), 0o755)
+	writeTestFile(t, filepath.Join(tinyV2, "grove-gui.exe"), makeFakePE(pe.IMAGE_FILE_MACHINE_AMD64, 160, 2), 0o755)
 	outTiny1 := filepath.Join(releaseRoot, "out-tiny1")
 	outTiny2 := filepath.Join(releaseRoot, "out-tiny2")
 	var stdout, stderr bytes.Buffer
@@ -1940,7 +2080,7 @@ func TestArchiveSubcommandAndPrebuiltDesktopSigning(t *testing.T) {
 
 	// Build v0.7.0 and v0.8.0 macOS app fixtures.
 	appV7 := filepath.Join(tmp, "v7", "Grove.app")
-	binV7 := makeFakeBinary(128<<10, 71)
+	binV7 := makeFakeMachO(macho.CpuArm64, 128<<10, 71)
 	gitBin := makeFakeBinary(64<<10, 72)
 	writeTestFile(t, filepath.Join(appV7, "Contents", "MacOS", "Grove"), binV7, 0o755)
 	writeTestFile(t, filepath.Join(appV7, "Contents", "Resources", "git"), gitBin, 0o755)
@@ -2143,27 +2283,55 @@ func TestScriptPrivateKeyIsolationAndSignReleaseEndToEnd(t *testing.T) {
 		})
 	}
 
-	// 3. Finding D: scripts/sign-release.sh end-to-end on a staged fixture with --private-key-file.
+	// 3. Build trusted grove-release binary OUTSIDE the build checkout (via make build-signer / go build).
+	trustedDir := t.TempDir()
+	trustedSignerBin := filepath.Join(trustedDir, "grove-release-signer")
+	buildSignerCmd := exec.Command("go", "build", "-trimpath", "-o", trustedSignerBin, "./cmd/grove-release")
+	buildSignerCmd.Dir = root
+	if out, err := buildSignerCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build trusted signer: %v\n%s", err, string(out))
+	}
+
+	// Stage valid per-arch fixtures for all 6 desktop + Linux targets and write BUILD_PROVENANCE.json.
 	releaseDir := filepath.Join(tmp, "release-v0.8.0")
-	macApp := filepath.Join(tmp, "Grove.app")
-	writeTestFile(t, filepath.Join(macApp, "Contents", "MacOS", "Grove"), makeFakeBinary(4096, 1), 0o755)
-	writeTestFile(t, filepath.Join(macApp, "Contents", "Info.plist"), []byte("<plist>0.8.0</plist>"), 0o644)
-	winDir := filepath.Join(tmp, "win-app")
-	writeTestFile(t, filepath.Join(winDir, "grove-gui.exe"), makeFakeBinary(4096, 2), 0o755)
+	macArmApp := filepath.Join(tmp, "arm64", "Grove.app")
+	writeTestFile(t, filepath.Join(macArmApp, "Contents", "MacOS", "Grove"), makeFakeMachO(macho.CpuArm64, 4096, 1), 0o755)
+	writeTestFile(t, filepath.Join(macArmApp, "Contents", "Info.plist"), []byte("<plist>0.8.0</plist>"), 0o644)
+	macAmdApp := filepath.Join(tmp, "amd64", "Grove.app")
+	writeTestFile(t, filepath.Join(macAmdApp, "Contents", "MacOS", "Grove"), makeFakeMachO(macho.CpuAmd64, 4096, 2), 0o755)
+	writeTestFile(t, filepath.Join(macAmdApp, "Contents", "Info.plist"), []byte("<plist>0.8.0</plist>"), 0o644)
+	winAmdDir := filepath.Join(tmp, "win-amd64")
+	writeTestFile(t, filepath.Join(winAmdDir, "grove-gui.exe"), makeFakePE(pe.IMAGE_FILE_MACHINE_AMD64, 4096, 3), 0o755)
+	winArmDir := filepath.Join(tmp, "win-arm64")
+	writeTestFile(t, filepath.Join(winArmDir, "grove-gui.exe"), makeFakePE(pe.IMAGE_FILE_MACHINE_ARM64, 4096, 4), 0o755)
 
 	var stdout, stderr bytes.Buffer
-	for _, target := range []string{"darwin-arm64", "darwin-amd64"} {
-		if err := run([]string{"archive", "--target", target, "--version", "0.8.0", "--input", macApp, "--out-dir", releaseDir}, &stdout, &stderr); err != nil {
-			t.Fatalf("archive %s: %v", target, err)
+	for _, item := range []struct {
+		target, dir string
+	}{
+		{"darwin-arm64", macArmApp},
+		{"darwin-amd64", macAmdApp},
+		{"windows-amd64", winAmdDir},
+		{"windows-arm64", winArmDir},
+	} {
+		if err := run([]string{"archive", "--target", item.target, "--version", "0.8.0", "--input", item.dir, "--out-dir", releaseDir}, &stdout, &stderr); err != nil {
+			t.Fatalf("archive %s: %v", item.target, err)
 		}
 	}
-	for _, target := range []string{"windows-amd64", "windows-arm64"} {
-		if err := run([]string{"archive", "--target", target, "--version", "0.8.0", "--input", winDir, "--out-dir", releaseDir}, &stdout, &stderr); err != nil {
-			t.Fatalf("archive %s: %v", target, err)
-		}
+	for _, arch := range []string{"amd64", "arm64"} {
+		makeLinuxCLIArchiveForArch(t, filepath.Join(releaseDir, "grove-cli-v0.8.0-linux-"+arch+".tar.gz"), arch, true)
 	}
-	for _, target := range []string{"linux-amd64", "linux-arm64"} {
-		makeLinuxCLIArchive(t, filepath.Join(releaseDir, "grove-cli-v0.8.0-"+target+".tar.gz"), true)
+
+	provPath := filepath.Join(releaseDir, "BUILD_PROVENANCE.json")
+	if err := writeBuildProvenance(provPath, "0.8.0", pubB64, releaseDir, []string{
+		"grove-update-v0.8.0-darwin-arm64.tar.gz",
+		"grove-update-v0.8.0-darwin-amd64.tar.gz",
+		"grove-update-v0.8.0-windows-amd64.tar.gz",
+		"grove-update-v0.8.0-windows-arm64.tar.gz",
+		"grove-cli-v0.8.0-linux-amd64.tar.gz",
+		"grove-cli-v0.8.0-linux-arm64.tar.gz",
+	}); err != nil {
+		t.Fatalf("writeBuildProvenance: %v", err)
 	}
 
 	// Include a real signed Android APK when SDK tools are available on host.
@@ -2178,12 +2346,166 @@ func TestScriptPrivateKeyIsolationAndSignReleaseEndToEnd(t *testing.T) {
 		}
 	}
 
-	// Mismatched UPDATE_PUBLIC_KEY must fail closed before signing any manifests.
 	isolatedTmp := filepath.Join(tmp, "sign-tmp")
 	if err := os.MkdirAll(isolatedTmp, 0o700); err != nil {
 		t.Fatal(err)
 	}
+
+	// Helper pointing at a nonexistent private key path to prove boundary/provenance failures
+	// abort BEFORE accessing any private key.
+	nonexistentKey := filepath.Join(tmp, "DO-NOT-OPEN.key")
+
+	// 4. Finding D: Invoking sign-release.sh without --signer-bin / --trusted-source MUST fail closed before accessing key.
+	t.Run("sign-release-requires-trusted-signer", func(t *testing.T) {
+		cmd := exec.Command("sh", filepath.Join(root, "scripts", "sign-release.sh"),
+			"--private-key-file", nonexistentKey,
+			"--out-dir", releaseDir,
+			"--version", "0.8.0",
+		)
+		cmd.Dir = root
+		cmd.Env = cleanEnv("TMPDIR="+isolatedTmp, "UPDATE_PREV_FEED_BASE_URL=", "CHANGELOG_PATH=")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "trusted signer required") {
+			t.Fatalf("expected trusted signer required error, err=%v out:\n%s", err, string(out))
+		}
+		if strings.Contains(string(out), "private key file not found") {
+			t.Fatalf("sign-release.sh accessed private key before checking signer boundary:\n%s", string(out))
+		}
+	})
+
+	// 5. Finding D: --signer-bin inside the build checkout (direct OR via symlink) and --trusted-source
+	//    pointing at the build checkout MUST fail closed before accessing the private key.
+	t.Run("sign-release-refuses-build-checkout-signer", func(t *testing.T) {
+		inCheckoutDir, err := os.MkdirTemp(root, ".test-untrusted-signer-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(inCheckoutDir) })
+		inCheckoutBin := filepath.Join(inCheckoutDir, "grove-release")
+		signerBytes, err := os.ReadFile(trustedSignerBin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, inCheckoutBin, signerBytes, 0o755)
+		symlinkOutside := filepath.Join(trustedDir, "sneaky-link")
+		if err := os.Symlink(inCheckoutBin, symlinkOutside); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tc := range []struct {
+			name    string
+			args    []string
+			wantErr string
+		}{
+			{"direct-in-checkout", []string{"--signer-bin", inCheckoutBin}, "refusing --signer-bin inside build checkout"},
+			{"symlink-into-checkout", []string{"--signer-bin", symlinkOutside}, "refusing --signer-bin inside build checkout"},
+			{"trusted-source-is-checkout", []string{"--trusted-source", root}, "refusing --trusted-source overlapping build checkout"},
+		} {
+			cmd := exec.Command("sh", append([]string{
+				filepath.Join(root, "scripts", "sign-release.sh"),
+				"--private-key-file", nonexistentKey,
+				"--out-dir", releaseDir,
+				"--version", "0.8.0",
+			}, tc.args...)...)
+			cmd.Dir = root
+			cmd.Env = cleanEnv("TMPDIR="+isolatedTmp, "UPDATE_PREV_FEED_BASE_URL=", "CHANGELOG_PATH=")
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), tc.wantErr) {
+				t.Fatalf("%s: expected %q, err=%v out:\n%s", tc.name, tc.wantErr, err, string(out))
+			}
+			if strings.Contains(string(out), "private key file not found") {
+				t.Fatalf("%s: accessed private key despite untrusted signer:\n%s", tc.name, string(out))
+			}
+		}
+	})
+
+	// 6. Finding D: Post-build tampering with an unsigned archive MUST be caught against BUILD_PROVENANCE.json
+	//    before accessing the private key or signing anything.
+	t.Run("sign-release-detects-tampered-archive", func(t *testing.T) {
+		tamperedDir := filepath.Join(tmp, "tampered-release")
+		if err := os.MkdirAll(tamperedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := os.ReadDir(releaseDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			data, err := os.ReadFile(filepath.Join(releaseDir, e.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if e.Name() == "grove-update-v0.8.0-windows-amd64.tar.gz" {
+				data[len(data)-1] ^= 0xff
+			}
+			writeTestFile(t, filepath.Join(tamperedDir, e.Name()), data, 0o644)
+		}
+
+		cmd := exec.Command("sh", filepath.Join(root, "scripts", "sign-release.sh"),
+			"--signer-bin", trustedSignerBin,
+			"--private-key-file", nonexistentKey,
+			"--out-dir", tamperedDir,
+			"--version", "0.8.0",
+		)
+		cmd.Dir = root
+		cmd.Env = cleanEnv("TMPDIR="+isolatedTmp, "UPDATE_PREV_FEED_BASE_URL=", "CHANGELOG_PATH=")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "SHA-256 mismatch against build provenance") {
+			t.Fatalf("expected provenance SHA-256 mismatch error, err=%v out:\n%s", err, string(out))
+		}
+		if strings.Contains(string(out), "private key file not found") {
+			t.Fatalf("tampered archive should abort before reading private key:\n%s", string(out))
+		}
+		if _, statErr := os.Stat(filepath.Join(tamperedDir, "update-windows-amd64.json")); !os.IsNotExist(statErr) {
+			t.Fatalf("tampered archive must not produce signed manifest")
+		}
+	})
+
+	// 7. Finding E: Two separate invocations where build recorded key A in BUILD_PROVENANCE.json
+	//    and signing tries with key B while UPDATE_PUBLIC_KEY env is UNSET -> MUST FAIL CLOSED!
+	t.Run("sign-release-rejects-mismatched-key-even-without-env-pubkey", func(t *testing.T) {
+		_, otherPrivB64, _, _ := testKeypair(t)
+		otherKeyFile := writeTestKeyFile(t, otherPrivB64)
+		cmd := exec.Command("sh", filepath.Join(root, "scripts", "sign-release.sh"),
+			"--signer-bin", trustedSignerBin,
+			"--private-key-file", otherKeyFile,
+			"--out-dir", releaseDir,
+			"--version", "0.8.0",
+		)
+		cmd.Dir = root
+		// Explicitly omit UPDATE_PUBLIC_KEY to verify unconditional BUILD_PROVENANCE.json enforcement.
+		cmd.Env = cleanEnv("TMPDIR="+isolatedTmp, "UPDATE_PUBLIC_KEY=", "UPDATE_PREV_FEED_BASE_URL=", "CHANGELOG_PATH=")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "does not match BUILD_PROVENANCE.json") {
+			t.Fatalf("expected provenance key mismatch error, err=%v out:\n%s", err, string(out))
+		}
+		if _, statErr := os.Stat(filepath.Join(releaseDir, "update-darwin-arm64.json")); !os.IsNotExist(statErr) {
+			t.Fatalf("mismatched key must not emit manifests")
+		}
+	})
+
+	// 8. Finding C: sign-release.sh with --android-apk and no cert pin MUST fail fast.
+	if hasAndroidTools {
+		t.Run("sign-release-android-requires-cert-pin", func(t *testing.T) {
+			cmd := exec.Command("sh", filepath.Join(root, "scripts", "sign-release.sh"),
+				"--signer-bin", trustedSignerBin,
+				"--private-key-file", sentinelKeyFile,
+				"--out-dir", releaseDir,
+				"--version", "0.8.0",
+				"--android-apk", androidAPKPath,
+			)
+			cmd.Dir = root
+			cmd.Env = cleanEnv("TMPDIR="+isolatedTmp, "UPDATE_PUBLIC_KEY=", "UPDATE_PREV_FEED_BASE_URL=", "CHANGELOG_PATH=")
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "--expected-cert-sha256") {
+				t.Fatalf("expected missing android cert pin error, err=%v out:\n%s", err, string(out))
+			}
+		})
+	}
+
+	// 9. Explicit UPDATE_PUBLIC_KEY mismatch also fails closed before signing.
 	mismatchCmd := exec.Command("sh", filepath.Join(root, "scripts", "sign-release.sh"),
+		"--signer-bin", trustedSignerBin,
 		"--private-key-file", sentinelKeyFile,
 		"--out-dir", releaseDir,
 		"--version", "0.8.0",
@@ -2199,9 +2521,10 @@ func TestScriptPrivateKeyIsolationAndSignReleaseEndToEnd(t *testing.T) {
 		t.Fatalf("expected public key mismatch error, err=%v out:\n%s", err, string(out))
 	}
 
-	// Now run sign-release.sh with matching UPDATE_PUBLIC_KEY and --private-key-file.
+	// 10. Matching private key (even with UPDATE_PUBLIC_KEY env UNSET) + trusted --signer-bin SUCCEEDS!
 	signArgs := []string{
 		filepath.Join(root, "scripts", "sign-release.sh"),
+		"--signer-bin", trustedSignerBin,
 		"--private-key-file", sentinelKeyFile,
 		"--out-dir", releaseDir,
 		"--version", "0.8.0",
@@ -2213,7 +2536,7 @@ func TestScriptPrivateKeyIsolationAndSignReleaseEndToEnd(t *testing.T) {
 	signCmd.Dir = root
 	signCmd.Env = cleanEnv(
 		"TMPDIR="+isolatedTmp,
-		"UPDATE_PUBLIC_KEY="+pubB64,
+		"UPDATE_PUBLIC_KEY=",
 		"UPDATE_RELEASE_BASE_URL=https://example.com/releases/download/v0.8.0",
 		"UPDATE_PREV_FEED_BASE_URL=",
 		"CHANGELOG_PATH=",
@@ -2534,4 +2857,552 @@ func TestGoldenMyGoWireCompatibility(t *testing.T) {
 	if manifestSig != wantManifestSig {
 		t.Fatalf("manifest detached .sig = %q, want %q", manifestSig, wantManifestSig)
 	}
+}
+
+func TestSingleCopyAtomicStagingAndHardLinkProtection(t *testing.T) {
+	_, privB64, pub, _ := testKeypair(t)
+	keyFile := writeTestKeyFile(t, privB64)
+	tmp := t.TempDir()
+
+	// 1. Hard-link alias in outDir for a real signed APK must NEVER truncate the input
+	//    to 0 bytes and must sign the exact verified APK bytes.
+	t.Run("hard-link-android-apk", func(t *testing.T) {
+		outDir := filepath.Join(tmp, "out-hardlink-apk")
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		origPath := filepath.Join(tmp, "Grove-v0.8.0-android-arm64.apk")
+		apkSrc, certSHA := buildRealSignedAPK(t, origPath, buildinfo.AndroidIdentifier, "0.8.0", "arm64-v8a")
+		origBytes, err := os.ReadFile(apkSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		aliasInOut := filepath.Join(outDir, filepath.Base(apkSrc))
+		if err := os.Link(apkSrc, aliasInOut); err != nil {
+			t.Fatal(err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		err = run([]string{
+			"package",
+			"--target", "android-arm64",
+			"--version", "0.8.0",
+			"--input", apkSrc,
+			"--out-dir", outDir,
+			"--base-url", "https://example.com/releases/v0.8.0",
+			"--expected-cert-sha256", certSHA,
+			"--changelog", "",
+			"--private-key-file", keyFile,
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("package hard-linked APK failed: %v (stderr: %s)", err, stderr.String())
+		}
+
+		gotOrig, err := os.ReadFile(apkSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotOut, err := os.ReadFile(aliasInOut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotOrig, origBytes) || !bytes.Equal(gotOut, origBytes) {
+			t.Fatalf("hard-linked APK corrupted: orig=%d out=%d want=%d", len(gotOrig), len(gotOut), len(origBytes))
+		}
+		mRaw, err := os.ReadFile(filepath.Join(outDir, updater.ManifestName("android-arm64")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m updater.Manifest
+		if err := json.Unmarshal(mRaw, &m); err != nil {
+			t.Fatal(err)
+		}
+		if m.Size != int64(len(origBytes)) || m.Size == 0 {
+			t.Fatalf("manifest size = %d, want %d", m.Size, len(origBytes))
+		}
+		sum := sha256.Sum256(origBytes)
+		if err := updater.VerifyFile(pub, updater.File{App: buildinfo.AndroidIdentifier, Kind: "archive", Target: "android-arm64", Version: "0.8.0"}, sum[:], m.Signature2); err != nil {
+			t.Fatalf("Signature2 mismatch on hard-linked APK: %v", err)
+		}
+	})
+
+	// 2. Hard-link alias and identical path for prebuilt desktop .tar.gz preserve exact bytes.
+	t.Run("hard-link-and-inplace-desktop-archive", func(t *testing.T) {
+		winDir := filepath.Join(tmp, "win-hl")
+		writeTestFile(t, filepath.Join(winDir, "grove-gui.exe"), makeFakePE(pe.IMAGE_FILE_MACHINE_AMD64, 4096, 19), 0o755)
+		srcDir := filepath.Join(tmp, "src-hl")
+		var stdout, stderr bytes.Buffer
+		if err := run([]string{"archive", "--target", "windows-amd64", "--version", "0.8.0", "--input", winDir, "--out-dir", srcDir}, &stdout, &stderr); err != nil {
+			t.Fatal(err)
+		}
+		srcArchive := filepath.Join(srcDir, "grove-update-v0.8.0-windows-amd64.tar.gz")
+		origBytes, err := os.ReadFile(srcArchive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outDir := filepath.Join(tmp, "out-hl-win")
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dstArchive := filepath.Join(outDir, filepath.Base(srcArchive))
+		if err := os.Link(srcArchive, dstArchive); err != nil {
+			t.Fatal(err)
+		}
+
+		// Package via hard-linked srcArchive -> dstArchive.
+		if err := run([]string{
+			"package", "--target", "windows-amd64", "--version", "0.8.0",
+			"--input", srcArchive, "--out-dir", outDir,
+			"--base-url", "https://example.com/v0.8.0", "--changelog", "", "--private-key-file", keyFile,
+		}, &stdout, &stderr); err != nil {
+			t.Fatalf("hard-linked desktop package failed: %v", err)
+		}
+		gotOut, err := os.ReadFile(dstArchive)
+		if err != nil || !bytes.Equal(gotOut, origBytes) {
+			t.Fatalf("hard-linked desktop archive corrupted: err=%v len=%d want=%d", err, len(gotOut), len(origBytes))
+		}
+
+		// Now package in-place with identical input and output path.
+		if err := run([]string{
+			"package", "--target", "windows-amd64", "--version", "0.8.0",
+			"--input", dstArchive, "--out-dir", outDir,
+			"--base-url", "https://example.com/v0.8.0", "--changelog", "", "--private-key-file", keyFile,
+		}, &stdout, &stderr); err != nil {
+			t.Fatalf("in-place desktop package failed: %v", err)
+		}
+		gotInPlace, err := os.ReadFile(dstArchive)
+		if err != nil || !bytes.Equal(gotInPlace, origBytes) {
+			t.Fatalf("in-place desktop archive corrupted: err=%v len=%d want=%d", err, len(gotInPlace), len(origBytes))
+		}
+	})
+
+	// 3. Failed verification preserves pre-existing output file, manifest, and .sig completely untouched.
+	t.Run("preserve-existing-output-on-failure", func(t *testing.T) {
+		outDir := filepath.Join(tmp, "out-preserve")
+		priorArchive := filepath.Join(outDir, "grove-update-v0.8.0-windows-amd64.tar.gz")
+		priorManifest := filepath.Join(outDir, updater.ManifestName("windows-amd64"))
+		priorSig := filepath.Join(outDir, updater.ManifestSignatureName("windows-amd64"))
+		writeTestFile(t, priorArchive, []byte("PRIOR-GOOD-ARCHIVE"), 0o644)
+		writeTestFile(t, priorManifest, []byte("PRIOR-GOOD-MANIFEST"), 0o644)
+		writeTestFile(t, priorSig, []byte("PRIOR-GOOD-SIG"), 0o644)
+
+		badLinuxArchive := filepath.Join(tmp, "wrong-target.tar.gz")
+		makeLinuxCLIArchiveForArch(t, badLinuxArchive, "amd64", true)
+
+		var stdout, stderr bytes.Buffer
+		err := run([]string{
+			"package", "--target", "windows-amd64", "--version", "0.8.0",
+			"--input", badLinuxArchive, "--out-dir", outDir,
+			"--base-url", "https://example.com/v0.8.0", "--changelog", "", "--private-key-file", keyFile,
+		}, &stdout, &stderr)
+		if err == nil {
+			t.Fatal("expected invalid windows archive to fail")
+		}
+		for p, want := range map[string]string{
+			priorArchive:  "PRIOR-GOOD-ARCHIVE",
+			priorManifest: "PRIOR-GOOD-MANIFEST",
+			priorSig:      "PRIOR-GOOD-SIG",
+		} {
+			got, readErr := os.ReadFile(p)
+			if readErr != nil || string(got) != want {
+				t.Fatalf("existing file %s altered on failure: got=%q err=%v want=%q", p, string(got), readErr, want)
+			}
+		}
+		entries, err := os.ReadDir(outDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 3 {
+			t.Fatalf("leftover staging files in outDir on failure: %v", entries)
+		}
+	})
+
+	// 4. Input replacement during verification cannot swap bytes signed/published (single-copy TOCTOU protection).
+	t.Run("input-replaced-during-verification-does-not-affect-signed-bytes", func(t *testing.T) {
+		origVerifier := androidAPKVerifier
+		t.Cleanup(func() { androidAPKVerifier = origVerifier })
+
+		origPayload := []byte("ORIGINAL-VERIFIED-APK-BYTES-0.8.0")
+		evilPayload := []byte("EVIL-SWAPPED-APK-BYTES-POST-OPEN!")
+		inAPK := filepath.Join(tmp, "toctou-Grove-v0.8.0-android-arm64.apk")
+		writeTestFile(t, inAPK, origPayload, 0o644)
+
+		androidAPKVerifier = func(stagedPath, appID, version string, versionCode int, abi, cert string) error {
+			// Verify staged copy has original bytes, then swap the caller's original path on disk!
+			stagedBytes, err := os.ReadFile(stagedPath)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(stagedBytes, origPayload) {
+				return fmt.Errorf("staged bytes did not match original")
+			}
+			return os.WriteFile(inAPK, evilPayload, 0o644)
+		}
+
+		outDir := filepath.Join(tmp, "out-toctou")
+		var stdout, stderr bytes.Buffer
+		err := run([]string{
+			"package", "--target", "android-arm64", "--version", "0.8.0",
+			"--input", inAPK, "--out-dir", outDir,
+			"--base-url", "https://example.com/v0.8.0",
+			"--expected-cert-sha256", strings.Repeat("a", 64),
+			"--changelog", "", "--private-key-file", keyFile,
+		}, &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("package failed: %v", err)
+		}
+
+		publishedBytes, err := os.ReadFile(filepath.Join(outDir, filepath.Base(inAPK)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(publishedBytes, origPayload) {
+			t.Fatalf("published bytes = %q, want original verified bytes %q", publishedBytes, origPayload)
+		}
+		mRaw, err := os.ReadFile(filepath.Join(outDir, updater.ManifestName("android-arm64")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m updater.Manifest
+		if err := json.Unmarshal(mRaw, &m); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(origPayload)
+		if err := updater.VerifyFile(pub, updater.File{App: buildinfo.AndroidIdentifier, Kind: "archive", Target: "android-arm64", Version: "0.8.0"}, sum[:], m.Signature2); err != nil {
+			t.Fatalf("manifest Signature2 does not match original verified bytes: %v", err)
+		}
+	})
+}
+
+func TestExecutableAndArchitectureValidation(t *testing.T) {
+	_, privB64, _, _ := testKeypair(t)
+	keyFile := writeTestKeyFile(t, privB64)
+	tmp := t.TempDir()
+
+	// Build valid archives for each target to use in cross-target negative cases.
+	linuxAmd := filepath.Join(tmp, "grove-cli-v0.8.0-linux-amd64.tar.gz")
+	makeLinuxCLIArchiveForArch(t, linuxAmd, "amd64", true)
+	linuxArm := filepath.Join(tmp, "grove-cli-v0.8.0-linux-arm64.tar.gz")
+	makeLinuxCLIArchiveForArch(t, linuxArm, "arm64", true)
+
+	macArmApp := filepath.Join(tmp, "mac-arm64", "Grove.app")
+	writeTestFile(t, filepath.Join(macArmApp, "Contents", "MacOS", "Grove"), makeFakeMachO(macho.CpuArm64, 1024, 1), 0o755)
+	macAmdApp := filepath.Join(tmp, "mac-amd64", "Grove.app")
+	writeTestFile(t, filepath.Join(macAmdApp, "Contents", "MacOS", "Grove"), makeFakeMachO(macho.CpuAmd64, 1024, 2), 0o755)
+	macMissingBinApp := filepath.Join(tmp, "mac-nobin", "Grove.app")
+	writeTestFile(t, filepath.Join(macMissingBinApp, "Contents", "Info.plist"), []byte("<plist/>"), 0o644)
+
+	winAmdDir := filepath.Join(tmp, "win-amd64")
+	writeTestFile(t, filepath.Join(winAmdDir, "grove-gui.exe"), makeFakePE(pe.IMAGE_FILE_MACHINE_AMD64, 1024, 3), 0o755)
+	winArmDir := filepath.Join(tmp, "win-arm64")
+	writeTestFile(t, filepath.Join(winArmDir, "grove-gui.exe"), makeFakePE(pe.IMAGE_FILE_MACHINE_ARM64, 1024, 4), 0o755)
+	winMissingExeDir := filepath.Join(tmp, "win-noexe")
+	writeTestFile(t, filepath.Join(winMissingExeDir, "README.md"), []byte("no exe"), 0o644)
+	winJunkExeDir := filepath.Join(tmp, "win-junk")
+	writeTestFile(t, filepath.Join(winJunkExeDir, "grove-gui.exe"), []byte("not-a-pe-executable"), 0o755)
+
+	stageDir := filepath.Join(tmp, "valid-prebuilt")
+	var stdout, stderr bytes.Buffer
+	for _, item := range []struct{ target, dir string }{
+		{"darwin-arm64", macArmApp},
+		{"darwin-amd64", macAmdApp},
+		{"windows-amd64", winAmdDir},
+		{"windows-arm64", winArmDir},
+	} {
+		if err := run([]string{"archive", "--target", item.target, "--version", "0.8.0", "--input", item.dir, "--out-dir", stageDir}, &stdout, &stderr); err != nil {
+			t.Fatalf("archive %s: %v", item.target, err)
+		}
+	}
+	macArmTar := filepath.Join(stageDir, "grove-update-v0.8.0-darwin-arm64.tar.gz")
+	winArmTar := filepath.Join(stageDir, "grove-update-v0.8.0-windows-arm64.tar.gz")
+
+	cases := []struct {
+		name    string
+		target  string
+		input   string
+		wantErr string
+	}{
+		{"linux-tar-to-windows-amd64", "windows-amd64", linuxAmd, "missing required executable \"grove-gui.exe\""},
+		{"linux-tar-to-darwin-arm64", "darwin-arm64", linuxAmd, "top-level entry"},
+		{"darwin-arm64-tar-to-darwin-amd64", "darwin-amd64", macArmTar, "Mach-O CPU"},
+		{"darwin-arm64-dir-to-darwin-amd64", "darwin-amd64", macArmApp, "Mach-O CPU"},
+		{"darwin-missing-exec-dir", "darwin-arm64", macMissingBinApp, "missing required executable \"Grove.app/Contents/MacOS/Grove\""},
+		{"windows-arm64-tar-to-windows-amd64", "windows-amd64", winArmTar, "PE machine"},
+		{"windows-arm64-dir-to-windows-amd64", "windows-amd64", winArmDir, "PE machine"},
+		{"windows-missing-exec-dir", "windows-amd64", winMissingExeDir, "missing required executable \"grove-gui.exe\""},
+		{"windows-corrupt-pe-dir", "windows-amd64", winJunkExeDir, "not a valid PE binary"},
+		{"linux-arm64-tar-to-linux-amd64", "linux-amd64", linuxArm, "ELF machine"},
+		{"linux-amd64-tar-to-linux-arm64", "linux-arm64", linuxAmd, "ELF machine"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outDir := filepath.Join(tmp, "out-"+tc.name)
+			stdout.Reset()
+			stderr.Reset()
+			err := run([]string{
+				"package",
+				"--target", tc.target,
+				"--version", "0.8.0",
+				"--input", tc.input,
+				"--out-dir", outDir,
+				"--base-url", "https://example.com/v0.8.0",
+				"--changelog", "",
+				"--private-key-file", keyFile,
+			}, &stdout, &stderr)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("%s: err = %v, want substring %q", tc.name, err, tc.wantErr)
+			}
+			if _, statErr := os.Stat(outDir); !os.IsNotExist(statErr) {
+				t.Fatalf("%s: rejected input must not create outDir", tc.name)
+			}
+		})
+	}
+
+	// Archive subcommand also rejects wrong-arch desktop directory with zero outputs.
+	t.Run("archive-rejects-wrong-arch-and-missing-exec", func(t *testing.T) {
+		outDir := filepath.Join(tmp, "archive-bad")
+		stdout.Reset()
+		stderr.Reset()
+		err := run([]string{"archive", "--target", "darwin-amd64", "--version", "0.8.0", "--input", macArmApp, "--out-dir", outDir}, &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "Mach-O CPU") {
+			t.Fatalf("archive wrong arch err = %v, want Mach-O CPU", err)
+		}
+		if _, statErr := os.Stat(outDir); !os.IsNotExist(statErr) {
+			t.Fatalf("failed archive must not create outDir")
+		}
+	})
+}
+
+func TestPackageReleaseSafeOutDirAndAbsoluteWindowsZips(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec.LookPath("zip"); err != nil {
+		t.Skip("zip not installed on host")
+	}
+	if _, err := exec.LookPath("shasum"); err != nil {
+		t.Skip("shasum not installed on host")
+	}
+
+	pubB64, _, _, _ := testKeypair(t)
+	tmp := t.TempDir()
+
+	cleanEnv := func(extra ...string) []string {
+		var env []string
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "GROVE_UPDATE_PRIVATE_KEY=") ||
+				strings.HasPrefix(kv, "GROVE_UPDATE_PRIVATE_KEY_FILE=") ||
+				strings.HasPrefix(kv, "UPDATE_PUBLIC_KEY=") ||
+				strings.HasPrefix(kv, "OUT_DIR=") ||
+				strings.HasPrefix(kv, "ALLOW_UNSIGNED_RELEASE=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		return append(env, extra...)
+	}
+
+	// 1. Pre-existing sentinel in custom OUT_DIR survives untouched (refused immediately!).
+	t.Run("refuses-non-empty-custom-out-dir", func(t *testing.T) {
+		outDir := filepath.Join(tmp, "existing-out")
+		sentinel := filepath.Join(outDir, "sentinel.txt")
+		writeTestFile(t, sentinel, []byte("DO-NOT-DELETE"), 0o644)
+
+		cmd := exec.Command("sh", filepath.Join(root, "scripts", "package-release.sh"))
+		cmd.Dir = root
+		cmd.Env = cleanEnv(
+			"VERSION=0.8.0",
+			"OUT_DIR="+outDir,
+			"UPDATE_PUBLIC_KEY="+pubB64,
+			"INCLUDE_VSCODE=0",
+			"BUNDLE_GIT=0",
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "refusing to overwrite non-empty OUT_DIR") {
+			t.Fatalf("expected non-empty OUT_DIR refusal, err=%v out:\n%s", err, string(out))
+		}
+		got, readErr := os.ReadFile(sentinel)
+		if readErr != nil || string(got) != "DO-NOT-DELETE" {
+			t.Fatalf("sentinel in OUT_DIR was modified or deleted: got=%q err=%v", string(got), readErr)
+		}
+	})
+
+	// 2. Failing first Go command leaves pre-existing sentinel in OUT_DIR untouched.
+	t.Run("failed-first-go-command-preserves-sentinel", func(t *testing.T) {
+		failBin := filepath.Join(tmp, "fail-bin")
+		writeTestFile(t, filepath.Join(failBin, "go"), []byte("#!/bin/sh\necho 'simulated go failure' >&2\nexit 1\n"), 0o755)
+
+		outDir := filepath.Join(tmp, "existing-out-fail")
+		sentinel := filepath.Join(outDir, "keep-me.txt")
+		writeTestFile(t, sentinel, []byte("STILL-HERE"), 0o644)
+
+		cmd := exec.Command("sh", filepath.Join(root, "scripts", "package-release.sh"))
+		cmd.Dir = root
+		cmd.Env = cleanEnv(
+			"PATH="+failBin+":"+os.Getenv("PATH"),
+			"VERSION=0.8.0",
+			"OUT_DIR="+outDir,
+			"UPDATE_PUBLIC_KEY="+pubB64,
+			"INCLUDE_VSCODE=0",
+			"BUNDLE_GIT=0",
+		)
+		if _, err := cmd.CombinedOutput(); err == nil {
+			t.Fatal("expected failure")
+		}
+		got, readErr := os.ReadFile(sentinel)
+		if readErr != nil || string(got) != "STILL-HERE" {
+			t.Fatalf("sentinel lost on failed build: got=%q err=%v", string(got), readErr)
+		}
+	})
+
+	// 3. Missing or malformed UPDATE_PUBLIC_KEY fails closed before touching OUT_DIR.
+	for _, tc := range []struct {
+		name, pub, wantErr string
+	}{
+		{"missing-pubkey", "", "UPDATE_PUBLIC_KEY is required"},
+		{"malformed-pubkey", "not-a-valid-key", "invalid UPDATE_PUBLIC_KEY"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outDir := filepath.Join(tmp, "out-"+tc.name)
+			cmd := exec.Command("sh", filepath.Join(root, "scripts", "package-release.sh"))
+			cmd.Dir = root
+			cmd.Env = cleanEnv("VERSION=0.8.0", "OUT_DIR="+outDir, "UPDATE_PUBLIC_KEY="+tc.pub)
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), tc.wantErr) {
+				t.Fatalf("%s: err=%v out:\n%s", tc.name, err, string(out))
+			}
+			if _, statErr := os.Stat(outDir); !os.IsNotExist(statErr) {
+				t.Fatalf("%s: must not create OUT_DIR", tc.name)
+			}
+		})
+	}
+
+	// 4. Full scripts/package-release.sh run with an ABSOLUTE OUT_DIR produces valid
+	//    Windows .zip files, BUILD_PROVENANCE.json (including --provenance-out),
+	//    and injects BuildMode=release into Go builds.
+	t.Run("absolute-out-dir-windows-zips-and-provenance", func(t *testing.T) {
+		realArchiver := filepath.Join(tmp, "real-grove-release")
+		buildCmd := exec.Command("go", "build", "-o", realArchiver, "./cmd/grove-release")
+		buildCmd.Dir = root
+		if out, err := buildCmd.CombinedOutput(); err != nil {
+			t.Fatalf("build grove-release: %v\n%s", err, string(out))
+		}
+
+		fixtureDir := filepath.Join(tmp, "bin-fixtures")
+		writeTestFile(t, filepath.Join(fixtureDir, "darwin-arm64"), makeFakeMachO(macho.CpuArm64, 512, 1), 0o755)
+		writeTestFile(t, filepath.Join(fixtureDir, "darwin-amd64"), makeFakeMachO(macho.CpuAmd64, 512, 2), 0o755)
+		writeTestFile(t, filepath.Join(fixtureDir, "windows-amd64"), makeFakePE(pe.IMAGE_FILE_MACHINE_AMD64, 512, 3), 0o755)
+		writeTestFile(t, filepath.Join(fixtureDir, "windows-arm64"), makeFakePE(pe.IMAGE_FILE_MACHINE_ARM64, 512, 4), 0o755)
+		writeTestFile(t, filepath.Join(fixtureDir, "linux-amd64"), makeFakeELF(elf.EM_X86_64, 512, 5), 0o755)
+		writeTestFile(t, filepath.Join(fixtureDir, "linux-arm64"), makeFakeELF(elf.EM_AARCH64, 512, 6), 0o755)
+
+		stubBin := filepath.Join(tmp, "stub-bin")
+		goLog := filepath.Join(tmp, "go-invocations.log")
+		// Stub `go` copies our prebuilt real grove-release for ./cmd/grove-release, and copies
+		// real minimal Mach-O/PE/ELF headers for ./cmd/grove and ./cmd/grove-gui while logging ldflags.
+		stubGo := fmt.Sprintf(`#!/bin/sh
+set -eu
+printf '%%s\n' "$*" >> %q
+out=""
+pkg=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        *) pkg="$1"; shift ;;
+    esac
+done
+mkdir -p "$(dirname "$out")"
+if [ "$pkg" = "./cmd/grove-release" ]; then
+    cp %q "$out"
+    chmod 755 "$out"
+    exit 0
+fi
+cp %q/"${GOOS}-${GOARCH}" "$out"
+chmod 755 "$out"
+`, goLog, realArchiver, fixtureDir)
+		writeTestFile(t, filepath.Join(stubBin, "go"), []byte(stubGo), 0o755)
+		writeTestFile(t, filepath.Join(stubBin, "codesign"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+		writeTestFile(t, filepath.Join(stubBin, "ditto"), []byte("#!/bin/sh\ncp -R \"$1\" \"$2\"\n"), 0o755)
+		writeTestFile(t, filepath.Join(stubBin, "hdiutil"), []byte("#!/bin/sh\nwhile [ \"$#\" -gt 1 ]; do shift; done\nprintf 'FAKE-DMG' > \"$1\"\n"), 0o755)
+
+		absOutDir := filepath.Join(tmp, "abs-release-out")
+		extProv := filepath.Join(tmp, "external-provenance", "BUILD_PROVENANCE.json")
+		cmd := exec.Command("sh", filepath.Join(root, "scripts", "package-release.sh"), "--provenance-out", extProv)
+		cmd.Dir = root
+		cmd.Env = cleanEnv(
+			"PATH="+stubBin+":"+os.Getenv("PATH"),
+			"VERSION=0.8.0",
+			"OUT_DIR="+absOutDir,
+			"UPDATE_PUBLIC_KEY="+pubB64,
+			"INCLUDE_VSCODE=0",
+			"BUNDLE_GIT=0",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("package-release.sh with absolute OUT_DIR failed: %v\n%s", err, string(out))
+		}
+
+		// Verify BuildMode=release was injected into Go builds.
+		logBytes, err := os.ReadFile(goLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(logBytes), "-X grove/internal/buildinfo.BuildMode=release") {
+			t.Fatalf("package-release.sh did not pass BuildMode=release:\n%s", string(logBytes))
+		}
+
+		// Verify all 4 Windows ZIPs exist in absOutDir and are valid ZIP archives with expected files.
+		for _, tc := range []struct {
+			zipName  string
+			wantFile string
+		}{
+			{"Grove-v0.8.0-windows-amd64.zip", "Grove-v0.8.0-windows-amd64/grove-gui.exe"},
+			{"grove-cli-v0.8.0-windows-amd64.zip", "grove.exe"},
+			{"Grove-v0.8.0-windows-arm64.zip", "Grove-v0.8.0-windows-arm64/grove-gui.exe"},
+			{"grove-cli-v0.8.0-windows-arm64.zip", "grove.exe"},
+		} {
+			zr, err := zip.OpenReader(filepath.Join(absOutDir, tc.zipName))
+			if err != nil {
+				t.Fatalf("open %s: %v", tc.zipName, err)
+			}
+			found := false
+			for _, f := range zr.File {
+				if f.Name == tc.wantFile {
+					found = true
+					break
+				}
+			}
+			zr.Close()
+			if !found {
+				t.Fatalf("%s missing expected entry %q", tc.zipName, tc.wantFile)
+			}
+		}
+
+		// Verify BUILD_PROVENANCE.json in absOutDir and --provenance-out match and verify cleanly.
+		provInOut := filepath.Join(absOutDir, "BUILD_PROVENANCE.json")
+		inOutBytes, err := os.ReadFile(provInOut)
+		if err != nil {
+			t.Fatal(err)
+		}
+		extBytes, err := os.ReadFile(extProv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(inOutBytes, extBytes) {
+			t.Fatalf("--provenance-out differs from OUT_DIR/BUILD_PROVENANCE.json")
+		}
+		gotPub, err := verifyBuildProvenance(extProv, "0.8.0", pubB64, absOutDir, []string{
+			"grove-update-v0.8.0-darwin-arm64.tar.gz",
+			"grove-update-v0.8.0-darwin-amd64.tar.gz",
+			"grove-update-v0.8.0-windows-amd64.tar.gz",
+			"grove-update-v0.8.0-windows-arm64.tar.gz",
+			"grove-cli-v0.8.0-linux-amd64.tar.gz",
+			"grove-cli-v0.8.0-linux-arm64.tar.gz",
+		})
+		if err != nil || gotPub != pubB64 {
+			t.Fatalf("verifyBuildProvenance failed: gotPub=%q err=%v", gotPub, err)
+		}
+	})
 }
