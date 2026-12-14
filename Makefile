@@ -12,15 +12,18 @@ HOST_ARCH := $(shell go env GOARCH)
 HOST_TARGET := $(HOST_OS)-$(HOST_ARCH)
 
 BUILDINFO_LDFLAGS := -X grove/internal/buildinfo.Version=$(VERSION) -X grove/internal/buildinfo.BuildNumber=$(BUILD_NUMBER)
+ifneq ($(strip $(UPDATE_FEED_BASE_URL)),)
+BUILDINFO_LDFLAGS += -X grove/internal/buildinfo.UpdateFeedBaseURL=$(patsubst %/,%,$(UPDATE_FEED_BASE_URL))
+endif
 GUI_TAGS := $(GRAMMAR_TAGS) mygo_noinspector
-MYGO_BASE_LDFLAGS := -X github.com/egoist/mygo.production=1 -X github.com/egoist/mygo.packageVersion=$(VERSION) -X github.com/egoist/mygo.packageIdentifier=com.grove.gitcontrol
+MYGO_BASE_LDFLAGS := -X github.com/egoist/mygo.production=1 -X github.com/egoist/mygo.packageName=Grove -X github.com/egoist/mygo.packageVersion=$(VERSION) -X github.com/egoist/mygo.packageIdentifier=com.grove.gitcontrol
 MYGO_HOST_UPDATE_LDFLAGS :=
 MYGO_WIN_UPDATE_LDFLAGS :=
 ifneq ($(strip $(UPDATE_PUBLIC_KEY)),)
 BUILDINFO_LDFLAGS += -X grove/internal/buildinfo.UpdatePublicKey=$(UPDATE_PUBLIC_KEY)
 GUI_TAGS += mygo_updates
-MYGO_HOST_UPDATE_LDFLAGS := -X github.com/egoist/mygo.packageUpdateFeed=$(UPDATE_FEED_BASE_URL)/update-$(HOST_TARGET).json -X github.com/egoist/mygo.packageUpdateKey=$(UPDATE_PUBLIC_KEY) -X github.com/egoist/mygo.packageUpdateTarget=$(HOST_TARGET)
-MYGO_WIN_UPDATE_LDFLAGS := -X github.com/egoist/mygo.packageUpdateFeed=$(UPDATE_FEED_BASE_URL)/update-windows-$(WIN_ARCH).json -X github.com/egoist/mygo.packageUpdateKey=$(UPDATE_PUBLIC_KEY) -X github.com/egoist/mygo.packageUpdateTarget=windows-$(WIN_ARCH)
+MYGO_HOST_UPDATE_LDFLAGS := -X github.com/egoist/mygo.packageUpdateFeed=$(patsubst %/,%,$(UPDATE_FEED_BASE_URL))/update-$(HOST_TARGET).json -X github.com/egoist/mygo.packageUpdateKey=$(UPDATE_PUBLIC_KEY) -X github.com/egoist/mygo.packageUpdateTarget=$(HOST_TARGET)
+MYGO_WIN_UPDATE_LDFLAGS := -X github.com/egoist/mygo.packageUpdateFeed=$(patsubst %/,%,$(UPDATE_FEED_BASE_URL))/update-windows-$(WIN_ARCH).json -X github.com/egoist/mygo.packageUpdateKey=$(UPDATE_PUBLIC_KEY) -X github.com/egoist/mygo.packageUpdateTarget=windows-$(WIN_ARCH)
 endif
 
 .PHONY: build build-linux stage-linux-agent build-windows package-windows app dmg release update-keygen icon vet test bench vscode-build vscode-test vscode-vsix vscode-publish
@@ -96,7 +99,7 @@ vscode-test: vscode-build
 	npm --prefix extensions/vscode/webview test
 
 vscode-vsix:
-	VERSION=$(VERSION) GRAMMAR_TAGS="$(GRAMMAR_TAGS)" ./scripts/package-vscode.sh $(VSCODE_TARGET)
+	VERSION=$(VERSION) BUILD_NUMBER=$(BUILD_NUMBER) GRAMMAR_TAGS="$(GRAMMAR_TAGS)" ./scripts/package-vscode.sh $(VSCODE_TARGET)
 
 vscode-publish:
 	VERSION=$(VERSION) ./scripts/publish-vscode.sh $(VSCODE_PUBLISH_ARGS)

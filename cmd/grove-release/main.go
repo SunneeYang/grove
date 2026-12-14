@@ -1,21 +1,27 @@
 package main
 
 import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,12 +32,37 @@ import (
 )
 
 const (
-	defaultChangelog   = "CHANGELOG.md"
-	defaultDeltas      = 3
-	maxChangelogBytes  = 64 << 10
-	manifestHTTPExpiry = 30 * time.Second
-	archiveHTTPExpiry  = 10 * time.Minute
+	defaultChangelog     = "CHANGELOG.md"
+	defaultDeltas        = 3
+	maxChangelogBytes    = 64 << 10
+	maxManifestSigBytes  = 4 << 10
+	manifestHTTPExpiry   = 30 * time.Second
+	archiveHTTPExpiry    = 10 * time.Minute
+	apkSigBlockMagic     = "APK Sig Block 42"
+	zipEOCDSig           = 0x06054b50
+	zipMaxEOCDCommentLen = 65535
 )
+
+type targetKind uint8
+
+const (
+	targetDesktopDarwin targetKind = iota + 1
+	targetDesktopWindows
+	targetLinuxCLI
+	targetAndroidAPK
+)
+
+// allowedTargets defines the exact set of supported release targets.
+// Keep this aligned with scripts/package-release.sh (verified by unit tests).
+var allowedTargets = map[string]targetKind{
+	"darwin-arm64":  targetDesktopDarwin,
+	"darwin-amd64":  targetDesktopDarwin,
+	"windows-amd64": targetDesktopWindows,
+	"windows-arm64": targetDesktopWindows,
+	"linux-amd64":   targetLinuxCLI,
+	"linux-arm64":   targetLinuxCLI,
+	"android-arm64": targetAndroidAPK,
+}
 
 var errNotPublished = errors.New("not published")
 
@@ -84,12 +115,11 @@ func runKeygen(args []string, stdout, stderr io.Writer) error {
 func runPubkey(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("pubkey", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	privFlag := fs.String("private-key", "", "base64 Ed25519 private key (falls back to GROVE_UPDATE_PRIVATE_KEY)")
-	privFileFlag := fs.String("private-key-file", "", "path to file containing base64 Ed25519 private key (falls back to GROVE_UPDATE_PRIVATE_KEY_FILE)")
+	privFileFlag := fs.String("private-key-file", "", "path to file containing base64 Ed25519 private key (falls back to GROVE_UPDATE_PRIVATE_KEY_FILE / GROVE_UPDATE_PRIVATE_KEY)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	priv, err := loadPrivateKey(*privFlag, *privFileFlag)
+	priv, err := loadPrivateKey(*privFileFlag, stderr)
 	if err != nil {
 		return err
 	}
@@ -99,18 +129,28 @@ func runPubkey(args []string, stdout, stderr io.Writer) error {
 }
 
 type packageOptions struct {
-	Target         string
-	Version        string
-	AppID          string
-	Input          string
-	OutDir         string
-	BaseURL        string
-	PrevManifest   string
-	Changelog      string
-	ChangelogSet   bool
-	PrivateKey     string
-	PrivateKeyFile string
-	Deltas         int
+	Target           string
+	Version          string
+	AppID            string
+	Input            string
+	OutDir           string
+	BaseURL          string
+	PrevManifest     string
+	PrevManifestFile string
+	Changelog        string
+	ChangelogSet     bool
+	PrivateKeyFile   string
+	Deltas           int
+
+	// httpClient is injectable by tests (e.g. TLS test server or loopback client).
+	// Production always uses defaultReleaseClient() with AllowInsecureLoopback=false.
+	httpClient *updater.Client
+}
+
+func defaultReleaseClient() *updater.Client {
+	c := updater.NewClient()
+	c.UserAgent = "grove-release"
+	return c
 }
 
 func runPackage(args []string, stdout, stderr io.Writer) error {
@@ -118,15 +158,15 @@ func runPackage(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 
 	var opts packageOptions
-	fs.StringVar(&opts.Target, "target", "", "release target (e.g. darwin-arm64, darwin-amd64, windows-amd64, windows-arm64, android-arm64)")
+	fs.StringVar(&opts.Target, "target", "", "release target (darwin-arm64, darwin-amd64, windows-amd64, windows-arm64, linux-amd64, linux-arm64, android-arm64)")
 	fs.StringVar(&opts.Version, "version", "", "semantic release version (e.g. 0.8.0)")
-	fs.StringVar(&opts.AppID, "app-id", "", "application identifier (defaults to com.grove.gitcontrol or dev.grove.mobile for android-*)")
-	fs.StringVar(&opts.Input, "input", "", "path to Grove.app (macOS), app directory (Windows), or signed .apk (Android)")
-	fs.StringVar(&opts.OutDir, "out-dir", "", "output directory for packaged archive, deltas, and manifest")
-	fs.StringVar(&opts.BaseURL, "base-url", "", "base download URL for release assets")
-	fs.StringVar(&opts.PrevManifest, "prev-manifest", "", "optional URL or local path to previous update-<target>.json for delta generation")
+	fs.StringVar(&opts.AppID, "app-id", "", "application identifier (defaults to com.grove.gitcontrol or dev.grove.mobile for android-arm64)")
+	fs.StringVar(&opts.Input, "input", "", "path to Grove.app (macOS), app directory (Windows), CLI .tar.gz (Linux), or signed .apk (Android)")
+	fs.StringVar(&opts.OutDir, "out-dir", "", "output directory for packaged archive, deltas, manifest, and .sig")
+	fs.StringVar(&opts.BaseURL, "base-url", "", "strict HTTPS base download URL for release assets")
+	fs.StringVar(&opts.PrevManifest, "prev-manifest", "", "optional remote HTTPS URL to previous update-<target>.json for delta generation")
+	fs.StringVar(&opts.PrevManifestFile, "prev-manifest-file", "", "optional local path to previous update-<target>.json for local/test delta generation")
 	fs.StringVar(&opts.Changelog, "changelog", defaultChangelog, "path to CHANGELOG.md (empty to skip)")
-	fs.StringVar(&opts.PrivateKey, "private-key", "", "base64 Ed25519 private key")
 	fs.StringVar(&opts.PrivateKeyFile, "private-key-file", "", "path to file containing base64 Ed25519 private key")
 	fs.IntVar(&opts.Deltas, "deltas", defaultDeltas, "number of previous versions to generate binary deltas from (0 to disable)")
 
@@ -148,9 +188,14 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 	opts.Input = strings.TrimSpace(opts.Input)
 	opts.OutDir = strings.TrimSpace(opts.OutDir)
 	opts.PrevManifest = strings.TrimSpace(opts.PrevManifest)
+	opts.PrevManifestFile = strings.TrimSpace(opts.PrevManifestFile)
 
 	if opts.Target == "" {
 		return errors.New("--target is required")
+	}
+	kind, ok := allowedTargets[opts.Target]
+	if !ok {
+		return fmt.Errorf("unsupported target %q (expected darwin-arm64, darwin-amd64, windows-amd64, windows-arm64, linux-amd64, linux-arm64, or android-arm64)", opts.Target)
 	}
 	if versionBad(opts.Version) {
 		return fmt.Errorf("invalid --version %q", opts.Version)
@@ -167,23 +212,33 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 	if opts.Deltas < 0 {
 		return fmt.Errorf("--deltas must be >= 0, got %d", opts.Deltas)
 	}
+	if opts.PrevManifest != "" && opts.PrevManifestFile != "" {
+		return errors.New("--prev-manifest and --prev-manifest-file are mutually exclusive")
+	}
 
-	isAndroid := strings.HasPrefix(opts.Target, "android-")
-	isDarwin := strings.HasPrefix(opts.Target, "darwin-")
-	isWindows := strings.HasPrefix(opts.Target, "windows-")
-	if !isAndroid && !isDarwin && !isWindows {
-		return fmt.Errorf("unsupported target %q (expected darwin-*, windows-*, or android-*)", opts.Target)
+	client := opts.httpClient
+	if client == nil {
+		client = defaultReleaseClient()
+	}
+	allowLoopback := client.AllowInsecureLoopback
+	if err := validateBaseURL(opts.BaseURL, allowLoopback); err != nil {
+		return err
+	}
+	if opts.PrevManifest != "" {
+		if err := validateRemoteURL(opts.PrevManifest, allowLoopback); err != nil {
+			return fmt.Errorf("invalid --prev-manifest: %w", err)
+		}
 	}
 
 	if opts.AppID == "" {
-		if isAndroid {
+		if kind == targetAndroidAPK {
 			opts.AppID = buildinfo.AndroidIdentifier
 		} else {
 			opts.AppID = buildinfo.AppIdentifier
 		}
 	}
 
-	priv, err := loadPrivateKey(opts.PrivateKey, opts.PrivateKeyFile)
+	priv, err := loadPrivateKey(opts.PrivateKeyFile, stderr)
 	if err != nil {
 		return err
 	}
@@ -191,6 +246,18 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 	notes, history, err := loadReleaseNotes(opts.Changelog, opts.ChangelogSet, opts.Version, stderr)
 	if err != nil {
 		return err
+	}
+
+	// Validate file-based inputs before creating output directories or files.
+	switch kind {
+	case targetAndroidAPK:
+		if err := validateAndroidAPK(opts.Input); err != nil {
+			return err
+		}
+	case targetLinuxCLI:
+		if err := validateLinuxCLIArchive(opts.Input); err != nil {
+			return err
+		}
 	}
 
 	if err := os.MkdirAll(opts.OutDir, 0o755); err != nil {
@@ -203,12 +270,17 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 	manifest.Changelog = history
 	manifest.Date = time.Now().UTC().Format(time.RFC3339)
 
-	if isAndroid {
-		if err := packageAndroid(opts, priv, &manifest); err != nil {
+	switch kind {
+	case targetAndroidAPK:
+		if err := packagePrebuiltFile(opts, priv, &manifest); err != nil {
 			return err
 		}
-	} else {
-		if err := packageDesktop(opts, priv, isDarwin, &manifest, stderr); err != nil {
+	case targetLinuxCLI:
+		if err := packagePrebuiltFile(opts, priv, &manifest); err != nil {
+			return err
+		}
+	case targetDesktopDarwin, targetDesktopWindows:
+		if err := packageDesktop(opts, client, priv, kind == targetDesktopDarwin, &manifest, stderr); err != nil {
 			return err
 		}
 	}
@@ -217,25 +289,23 @@ func executePackage(opts packageOptions, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	manifestBytes := append(data, '\n')
 	manifestPath := filepath.Join(opts.OutDir, updater.ManifestName(opts.Target))
-	if err := os.WriteFile(manifestPath, append(data, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(manifestPath, manifestBytes, 0o644); err != nil {
+		return err
+	}
+	manifestSig := updater.SignManifestBytes(priv, opts.AppID, opts.Target, manifestBytes)
+	sigPath := filepath.Join(opts.OutDir, updater.ManifestSignatureName(opts.Target))
+	if err := os.WriteFile(sigPath, []byte(manifestSig+"\n"), 0o644); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "packaged %s v%s -> %s\n", opts.Target, opts.Version, manifestPath)
 	return nil
 }
 
-func packageAndroid(opts packageOptions, priv ed25519.PrivateKey, m *updater.Manifest) error {
-	info, err := os.Stat(opts.Input)
-	if err != nil {
-		return fmt.Errorf("stat android apk: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("android --input %q must be a regular .apk file", opts.Input)
-	}
-
-	apkName := filepath.Base(opts.Input)
-	destPath := filepath.Join(opts.OutDir, apkName)
+func packagePrebuiltFile(opts packageOptions, priv ed25519.PrivateKey, m *updater.Manifest) error {
+	assetName := filepath.Base(opts.Input)
+	destPath := filepath.Join(opts.OutDir, assetName)
 
 	inAbs, err := filepath.Abs(opts.Input)
 	if err != nil {
@@ -263,14 +333,156 @@ func packageAndroid(opts packageOptions, priv ed25519.PrivateKey, m *updater.Man
 		Target:  opts.Target,
 		Version: opts.Version,
 	}
-	m.URL = joinAssetURL(opts.BaseURL, apkName)
+	m.URL = joinAssetURL(opts.BaseURL, assetName)
 	m.Size = size
 	m.Signature = updater.Sign(priv, digest)
 	m.Signature2 = updater.SignFile(priv, file, digest)
 	return nil
 }
 
-func packageDesktop(opts packageOptions, priv ed25519.PrivateKey, isDarwin bool, m *updater.Manifest, stderr io.Writer) error {
+func validateAndroidAPK(apkPath string) error {
+	f, err := os.Open(apkPath)
+	if err != nil {
+		return fmt.Errorf("open android apk: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat android apk: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("android --input %q must be a regular .apk file", apkPath)
+	}
+	size := info.Size()
+	if size <= 0 || size > updater.MaxArchiveSize {
+		return fmt.Errorf("invalid android apk %q size %d", apkPath, size)
+	}
+
+	zr, err := zip.NewReader(f, size)
+	if err != nil {
+		return fmt.Errorf("invalid android apk %q: not a valid ZIP archive: %w", apkPath, err)
+	}
+
+	hasManifest := false
+	hasV1Sig := false
+	for _, zf := range zr.File {
+		if zf.FileInfo().IsDir() {
+			continue
+		}
+		if zf.Name == "AndroidManifest.xml" {
+			hasManifest = true
+			continue
+		}
+		if rest, ok := strings.CutPrefix(zf.Name, "META-INF/"); ok && rest != "" && !strings.Contains(rest, "/") {
+			upper := strings.ToUpper(rest)
+			if upper == "MANIFEST.MF" || strings.HasSuffix(upper, ".RSA") || strings.HasSuffix(upper, ".DSA") || strings.HasSuffix(upper, ".EC") {
+				hasV1Sig = true
+			}
+		}
+	}
+	if !hasManifest {
+		return fmt.Errorf("invalid android apk %q: missing AndroidManifest.xml", apkPath)
+	}
+	if !hasV1Sig && !hasAPKSigningBlock(f, size) {
+		return fmt.Errorf("invalid android apk %q: missing APK signature (expected META-INF signing entries or APK Signing Block)", apkPath)
+	}
+	return nil
+}
+
+// hasAPKSigningBlock checks for a valid APK Signing Scheme v2/v3 block
+// immediately preceding the ZIP Central Directory.
+func hasAPKSigningBlock(r io.ReaderAt, size int64) bool {
+	if size < 22+32 {
+		return false
+	}
+	tailLen := min(size, int64(22+zipMaxEOCDCommentLen))
+	tail := make([]byte, tailLen)
+	if _, err := r.ReadAt(tail, size-tailLen); err != nil {
+		return false
+	}
+	cdOffset := int64(-1)
+	for i := len(tail) - 22; i >= 0; i-- {
+		if binary.LittleEndian.Uint32(tail[i:i+4]) != zipEOCDSig {
+			continue
+		}
+		commentLen := int(binary.LittleEndian.Uint16(tail[i+20 : i+22]))
+		if i+22+commentLen == len(tail) {
+			cdOffset = int64(binary.LittleEndian.Uint32(tail[i+16 : i+20]))
+			break
+		}
+	}
+	if cdOffset < 32 || cdOffset > size {
+		return false
+	}
+	var footer [24]byte
+	if _, err := r.ReadAt(footer[:], cdOffset-24); err != nil {
+		return false
+	}
+	if string(footer[8:24]) != apkSigBlockMagic {
+		return false
+	}
+	blockSize := binary.LittleEndian.Uint64(footer[0:8])
+	if blockSize < 24 || uint64(cdOffset) < blockSize+8 {
+		return false
+	}
+	var headSize [8]byte
+	if _, err := r.ReadAt(headSize[:], cdOffset-int64(blockSize)-8); err != nil {
+		return false
+	}
+	return binary.LittleEndian.Uint64(headSize[:]) == blockSize
+}
+
+func validateLinuxCLIArchive(archivePath string) error {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return fmt.Errorf("open linux archive: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat linux archive: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("linux --input %q must be a regular .tar.gz file", archivePath)
+	}
+	if info.Size() <= 0 || info.Size() > updater.MaxArchiveSize {
+		return fmt.Errorf("invalid linux archive %q size %d", archivePath, info.Size())
+	}
+
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("invalid linux archive %q: not a valid gzip stream: %w", archivePath, err)
+	}
+	tr := tar.NewReader(gz)
+	hasGrove := false
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			_ = gz.Close()
+			return fmt.Errorf("invalid linux archive %q: corrupt tar stream: %w", archivePath, err)
+		}
+		name := path.Clean(hdr.Name)
+		if name != "." && !fs.ValidPath(name) {
+			_ = gz.Close()
+			return fmt.Errorf("invalid linux archive %q: unsafe entry path %q", archivePath, hdr.Name)
+		}
+		if hdr.Typeflag == tar.TypeReg && name == "grove" && hdr.Size > 0 {
+			hasGrove = true
+		}
+	}
+	if err := gz.Close(); err != nil {
+		return fmt.Errorf("invalid linux archive %q: %w", archivePath, err)
+	}
+	if !hasGrove {
+		return fmt.Errorf("invalid linux archive %q: missing grove binary entry", archivePath)
+	}
+	return nil
+}
+
+func packageDesktop(opts packageOptions, client *updater.Client, priv ed25519.PrivateKey, isDarwin bool, m *updater.Manifest, stderr io.Writer) error {
 	info, err := os.Stat(opts.Input)
 	if err != nil {
 		return fmt.Errorf("stat input: %w", err)
@@ -321,17 +533,31 @@ func packageDesktop(opts packageOptions, priv ed25519.PrivateKey, isDarwin bool,
 	m.Signature = sig
 	m.Signature2 = sig2
 
-	if opts.Deltas == 0 || opts.PrevManifest == "" {
+	if opts.Deltas == 0 || (opts.PrevManifest == "" && opts.PrevManifestFile == "") {
 		return nil
 	}
-	return generateDeltas(opts, priv, isDarwin, cleanInput, m, stderr)
+	return generateDeltas(opts, client, priv, isDarwin, cleanInput, m, stderr)
 }
 
-func generateDeltas(opts packageOptions, priv ed25519.PrivateKey, isDarwin bool, newAppDir string, m *updater.Manifest, stderr io.Writer) error {
-	published, err := loadPreviousManifest(opts.PrevManifest)
+func generateDeltas(opts packageOptions, client *updater.Client, priv ed25519.PrivateKey, isDarwin bool, newAppDir string, m *updater.Manifest, stderr io.Writer) error {
+	pub := priv.Public().(ed25519.PublicKey)
+	localMode := opts.PrevManifestFile != ""
+
+	var (
+		published *updater.Manifest
+		err       error
+		srcLabel  string
+	)
+	if localMode {
+		srcLabel = opts.PrevManifestFile
+		published, err = loadLocalPreviousManifest(opts.PrevManifestFile, opts.AppID, opts.Target, pub)
+	} else {
+		srcLabel = opts.PrevManifest
+		published, err = loadRemotePreviousManifest(client, opts.PrevManifest, opts.AppID, opts.Target, pub)
+	}
 	if err != nil {
 		if errors.Is(err, errNotPublished) {
-			fmt.Fprintf(stderr, "skipping deltas for %s: no prior manifest published at %s\n", opts.Target, opts.PrevManifest)
+			fmt.Fprintf(stderr, "skipping deltas for %s: no prior manifest published at %s\n", opts.Target, srcLabel)
 		} else {
 			fmt.Fprintf(stderr, "warning: skipping deltas for %s: %v\n", opts.Target, err)
 		}
@@ -365,24 +591,35 @@ func generateDeltas(opts packageOptions, priv ed25519.PrivateKey, isDarwin bool,
 		return nil
 	}
 
-	bases = bases[:min(len(bases), opts.Deltas)]
-	m.Previous = bases[:min(len(bases), opts.Deltas-1)]
-
 	workDir, err := os.MkdirTemp(opts.OutDir, ".delta-work-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(workDir)
 
-	pub := priv.Public().(ed25519.PublicKey)
+	var verifiedBases []updater.Archive
 	for i, base := range bases {
+		if len(verifiedBases) >= opts.Deltas {
+			break
+		}
 		deltaName := fmt.Sprintf("grove-update-v%s-to-v%s-%s.delta", base.Version, opts.Version, opts.Target)
 		deltaOut, ok := safeJoin(opts.OutDir, deltaName)
 		if !ok {
 			fmt.Fprintf(stderr, "warning: skipping delta from %s for %s: unsafe path\n", base.Version, opts.Target)
 			continue
 		}
-		d, err := buildOneDelta(opts, priv, pub, isDarwin, base, filepath.Join(workDir, strconv.Itoa(i)), deltaOut, newAppDir)
+		baseWorkDir := filepath.Join(workDir, strconv.Itoa(i))
+		if err := os.MkdirAll(baseWorkDir, 0o755); err != nil {
+			return err
+		}
+		archivePath := filepath.Join(baseWorkDir, "base.tar.gz")
+		if err := fetchVerifiedBaseArchive(client, localMode, base, opts.AppID, opts.Target, pub, archivePath); err != nil {
+			fmt.Fprintf(stderr, "warning: skipping delta from %s for %s: %v\n", base.Version, opts.Target, err)
+			continue
+		}
+		verifiedBases = append(verifiedBases, base)
+
+		d, err := buildDeltaFromArchive(opts, priv, isDarwin, base.Version, archivePath, baseWorkDir, deltaOut, newAppDir)
 		if err != nil {
 			fmt.Fprintf(stderr, "warning: skipping delta from %s for %s: %v\n", base.Version, opts.Target, err)
 			continue
@@ -396,17 +633,13 @@ func generateDeltas(opts packageOptions, priv ed25519.PrivateKey, isDarwin bool,
 		m.Deltas = append(m.Deltas, d)
 		fmt.Fprintf(stderr, "created delta %s -> %s for %s (%d bytes vs %d bytes full)\n", base.Version, opts.Version, opts.Target, d.Size, m.Size)
 	}
+	if opts.Deltas > 1 && len(verifiedBases) > 0 {
+		m.Previous = verifiedBases[:min(len(verifiedBases), opts.Deltas-1)]
+	}
 	return nil
 }
 
-func buildOneDelta(opts packageOptions, priv ed25519.PrivateKey, pub ed25519.PublicKey, isDarwin bool, base updater.Archive, workDir, deltaPath, newAppDir string) (updater.Delta, error) {
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
-		return updater.Delta{}, err
-	}
-	archivePath := filepath.Join(workDir, "base.tar.gz")
-	if err := fetchVerifiedBaseArchive(base, opts.AppID, opts.Target, pub, archivePath); err != nil {
-		return updater.Delta{}, err
-	}
+func buildDeltaFromArchive(opts packageOptions, priv ed25519.PrivateKey, isDarwin bool, baseVersion, archivePath, workDir, deltaPath, newAppDir string) (updater.Delta, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return updater.Delta{}, err
@@ -434,32 +667,46 @@ func buildOneDelta(opts packageOptions, priv ed25519.PrivateKey, pub ed25519.Pub
 		Kind:    "delta",
 		Target:  opts.Target,
 		Version: opts.Version,
-		From:    base.Version,
+		From:    baseVersion,
 	}
 	size, sig, sig2, err := writeSignedFile(deltaPath, priv, deltaFile, func(w io.Writer) error {
-		return writeDelta(w, base.Version, opts.Version, oldDir, newAppDir, nil)
+		return writeDelta(w, baseVersion, opts.Version, oldDir, newAppDir, nil)
 	})
 	if err != nil {
 		_ = os.Remove(deltaPath)
 		return updater.Delta{}, err
 	}
 	return updater.Delta{
-		From:       base.Version,
+		From:       baseVersion,
 		Size:       size,
 		Signature:  sig,
 		Signature2: sig2,
 	}, nil
 }
 
-func fetchVerifiedBaseArchive(base updater.Archive, appID, target string, pub ed25519.PublicKey, destPath string) error {
+func fetchVerifiedBaseArchive(client *updater.Client, localMode bool, base updater.Archive, appID, target string, pub ed25519.PublicKey, destPath string) error {
 	if base.Size <= 0 || base.Size > updater.MaxArchiveSize {
 		return fmt.Errorf("invalid base archive size %d", base.Size)
 	}
-	if strings.TrimSpace(base.Signature2) == "" && strings.TrimSpace(base.Signature) == "" {
-		return errors.New("base archive has no signature")
+	if strings.TrimSpace(base.Signature2) == "" {
+		return errors.New("base archive missing required signature2")
 	}
 
-	rc, err := openResource(base.URL, archiveHTTPExpiry)
+	ctx, cancel := context.WithTimeout(context.Background(), archiveHTTPExpiry)
+	defer cancel()
+
+	var (
+		rc  io.ReadCloser
+		err error
+	)
+	if !localMode {
+		// Remote manifests may ONLY reference remote HTTPS archives, never local files.
+		rc, err = client.Open(ctx, base.URL)
+	} else if strings.HasPrefix(base.URL, "http://") || strings.HasPrefix(base.URL, "https://") {
+		rc, err = client.Open(ctx, base.URL)
+	} else {
+		rc, err = openLocalRegularFile(base.URL)
+	}
 	if err != nil {
 		return err
 	}
@@ -473,48 +720,92 @@ func fetchVerifiedBaseArchive(base updater.Archive, appID, target string, pub ed
 	n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(rc, base.Size+1))
 	closeErr := f.Close()
 	if copyErr != nil {
+		_ = os.Remove(destPath)
 		return copyErr
 	}
 	if closeErr != nil {
+		_ = os.Remove(destPath)
 		return closeErr
 	}
 	if n != base.Size {
+		_ = os.Remove(destPath)
 		return fmt.Errorf("base archive has %d bytes, want %d", n, base.Size)
 	}
 	digest := h.Sum(nil)
 
-	if strings.TrimSpace(base.Signature2) != "" {
-		file := updater.File{
-			App:     appID,
-			Kind:    "archive",
-			Target:  target,
-			Version: base.Version,
-		}
-		if err := updater.VerifyFile(pub, file, digest, base.Signature2); err != nil {
-			return err
-		}
+	file := updater.File{
+		App:     appID,
+		Kind:    "archive",
+		Target:  target,
+		Version: base.Version,
+	}
+	if err := updater.VerifyFile(pub, file, digest, base.Signature2); err != nil {
+		_ = os.Remove(destPath)
+		return err
 	}
 	if strings.TrimSpace(base.Signature) != "" {
 		if err := updater.Verify(pub, digest, base.Signature); err != nil {
+			_ = os.Remove(destPath)
 			return err
 		}
 	}
 	return nil
 }
 
-func loadPreviousManifest(src string) (*updater.Manifest, error) {
-	rc, err := openResource(src, manifestHTTPExpiry)
+func loadRemotePreviousManifest(client *updater.Client, rawURL, appID, target string, pub ed25519.PublicKey) (*updater.Manifest, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), manifestHTTPExpiry)
+	defer cancel()
+
+	pubB64 := base64.StdEncoding.EncodeToString(pub)
+	raw, err := client.FetchVerifiedManifestBytes(ctx, rawURL, appID, target, pubB64)
 	if err != nil {
+		// Treat a 404 on the manifest itself as "not published yet", but never mask a missing .sig.
+		if !strings.Contains(err.Error(), "fetching manifest signature:") && strings.Contains(err.Error(), ": 404 ") {
+			return nil, errNotPublished
+		}
 		return nil, err
 	}
-	defer rc.Close()
-	raw, err := io.ReadAll(io.LimitReader(rc, updater.MaxManifestSize+1))
+	return parsePreviousManifest(raw)
+}
+
+func loadLocalPreviousManifest(src, appID, target string, pub ed25519.PublicKey) (*updater.Manifest, error) {
+	f, err := openLocalRegularFile(src)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errNotPublished
+		}
+		return nil, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, updater.MaxManifestSize+1))
+	f.Close()
 	if err != nil {
 		return nil, err
 	}
 	if len(raw) > updater.MaxManifestSize {
 		return nil, fmt.Errorf("previous manifest exceeds %d bytes", updater.MaxManifestSize)
 	}
+
+	sigPath := src + ".sig"
+	if sf, err := openLocalRegularFile(sigPath); err == nil {
+		sigRaw, readErr := io.ReadAll(io.LimitReader(sf, maxManifestSigBytes+1))
+		sf.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if len(sigRaw) > maxManifestSigBytes {
+			return nil, fmt.Errorf("previous manifest signature exceeds %d bytes", maxManifestSigBytes)
+		}
+		if err := updater.VerifyManifestBytes(pub, appID, target, raw, string(sigRaw)); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read local manifest signature %s: %w", sigPath, err)
+	}
+
+	return parsePreviousManifest(raw)
+}
+
+func parsePreviousManifest(raw []byte) (*updater.Manifest, error) {
 	var m updater.Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, err
@@ -525,91 +816,69 @@ func loadPreviousManifest(src string) (*updater.Manifest, error) {
 	return &m, nil
 }
 
-func openResource(src string, timeout time.Duration) (io.ReadCloser, error) {
-	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
-		if err := validateHTTPURL(src); err != nil {
-			return nil, err
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		req.Header.Set("User-Agent", "grove-release")
-		client := &http.Client{
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 10 {
-					return errors.New("too many redirects")
-				}
-				return validateHTTPURL(req.URL.String())
-			},
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		if resp.StatusCode == http.StatusNotFound {
-			resp.Body.Close()
-			cancel()
-			return nil, errNotPublished
-		}
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			cancel()
-			return nil, fmt.Errorf("GET %s: %s", src, resp.Status)
-		}
-		return &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}, nil
-	}
-
-	path := src
+func openLocalRegularFile(src string) (*os.File, error) {
+	p := src
 	if strings.HasPrefix(src, "file://") {
 		u, err := url.Parse(src)
 		if err != nil {
 			return nil, err
 		}
-		path = u.Path
+		p = u.Path
 	}
-	f, err := os.Open(path)
+	info, err := os.Stat(p)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, errNotPublished
-		}
 		return nil, err
 	}
-	return f, nil
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("local path %q is not a regular file", p)
+	}
+	return os.Open(p)
 }
 
-type cancelOnClose struct {
-	io.ReadCloser
-	cancel context.CancelFunc
+func validateBaseURL(raw string, allowLoopback bool) error {
+	if strings.ContainsAny(raw, "?#") {
+		return fmt.Errorf("invalid --base-url %q: must not include query or fragment", raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid --base-url %q: %w", raw, err)
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("invalid --base-url %q: missing host", raw)
+	}
+	if u.User != nil {
+		return fmt.Errorf("invalid --base-url %q: must not include userinfo", u.Redacted())
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("invalid --base-url %q: must not include query or fragment", u.Redacted())
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if allowLoopback && u.Scheme == "http" && isLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	return fmt.Errorf("refusing insecure --base-url %q: HTTPS required", u.Redacted())
 }
 
-func (c *cancelOnClose) Close() error {
-	err := c.ReadCloser.Close()
-	c.cancel()
-	return err
-}
-
-func validateHTTPURL(raw string) error {
+func validateRemoteURL(raw string, allowLoopback bool) error {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return err
 	}
-	if u.Host == "" {
+	if u.Host == "" || u.Hostname() == "" {
 		return fmt.Errorf("invalid URL %q: missing host", raw)
 	}
 	if u.Scheme == "https" {
 		return nil
 	}
-	if u.Scheme == "http" && isLoopback(u.Hostname()) {
+	if allowLoopback && u.Scheme == "http" && isLoopbackHost(u.Hostname()) {
 		return nil
 	}
 	return fmt.Errorf("refusing insecure URL %q: HTTPS required", u.Redacted())
 }
 
-func isLoopback(host string) bool {
+func isLoopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}
@@ -617,31 +886,49 @@ func isLoopback(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func loadPrivateKey(keyFlag, fileFlag string) (ed25519.PrivateKey, error) {
-	raw := strings.TrimSpace(keyFlag)
-	if raw == "" && strings.TrimSpace(fileFlag) != "" {
-		b, err := os.ReadFile(strings.TrimSpace(fileFlag))
+func loadPrivateKey(fileFlag string, stderr io.Writer) (ed25519.PrivateKey, error) {
+	var raw string
+	if path := strings.TrimSpace(fileFlag); path != "" {
+		var err error
+		raw, err = readPrivateKeyFile(path, "private key file", stderr)
 		if err != nil {
-			return nil, fmt.Errorf("read private key file: %w", err)
+			return nil, err
 		}
-		raw = strings.TrimSpace(string(b))
+	}
+	if raw == "" {
+		if envFile := strings.TrimSpace(os.Getenv("GROVE_UPDATE_PRIVATE_KEY_FILE")); envFile != "" {
+			var err error
+			raw, err = readPrivateKeyFile(envFile, "GROVE_UPDATE_PRIVATE_KEY_FILE", stderr)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	if raw == "" {
 		raw = strings.TrimSpace(os.Getenv("GROVE_UPDATE_PRIVATE_KEY"))
 	}
 	if raw == "" {
-		if envFile := strings.TrimSpace(os.Getenv("GROVE_UPDATE_PRIVATE_KEY_FILE")); envFile != "" {
-			b, err := os.ReadFile(envFile)
-			if err != nil {
-				return nil, fmt.Errorf("read GROVE_UPDATE_PRIVATE_KEY_FILE: %w", err)
-			}
-			raw = strings.TrimSpace(string(b))
-		}
-	}
-	if raw == "" {
-		return nil, errors.New("update signing private key required (--private-key, --private-key-file, GROVE_UPDATE_PRIVATE_KEY, or GROVE_UPDATE_PRIVATE_KEY_FILE)")
+		return nil, errors.New("update signing private key required (--private-key-file, GROVE_UPDATE_PRIVATE_KEY_FILE, or GROVE_UPDATE_PRIVATE_KEY)")
 	}
 	return updater.ParsePrivateKey(raw)
+}
+
+func readPrivateKeyFile(path, label string, stderr io.Writer) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", label, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s %q must be a regular file", label, path)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 && stderr != nil {
+		fmt.Fprintf(stderr, "warning: %s %q has permissive mode %04o (recommend 0600)\n", label, path, info.Mode().Perm())
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", label, err)
+	}
+	return strings.TrimSpace(string(b)), nil
 }
 
 func loadReleaseNotes(path string, explicit bool, version string, stderr io.Writer) (string, []updater.ReleaseNote, error) {
