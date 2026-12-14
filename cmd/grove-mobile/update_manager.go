@@ -164,6 +164,8 @@ type mobileUpdateManager struct {
 	runCtx           context.Context
 	cancel           context.CancelFunc
 	inFlight         bool
+	downloadSeq      uint64
+	activeDownloadID uint64
 	downloadAuto     bool
 	downloadCancel   context.CancelFunc
 	pausedForMetered bool
@@ -180,7 +182,7 @@ func defaultMobileUpdateConfig(dataDir, cacheDir string, onChange func(updater.S
 		Target:         androidUpdateTarget,
 		FeedURL:        buildinfo.ManifestURL(androidUpdateTarget),
 		PublicKey:      buildinfo.UpdatePublicKey,
-		ReleasePageURL: buildinfo.ReleasePageURL,
+		ReleasePageURL: buildinfo.EffectiveReleasePageURL(),
 		Client:         updater.NewClient(),
 		InstallAPK:     apkinstaller.Install,
 		OpenExternal:   mygo.Shell.OpenExternal,
@@ -203,7 +205,7 @@ func newMobileUpdateManager(cfg mobileUpdateConfig) *mobileUpdateManager {
 		cfg.FeedURL = buildinfo.ManifestURL(cfg.Target)
 	}
 	if strings.TrimSpace(cfg.ReleasePageURL) == "" {
-		cfg.ReleasePageURL = buildinfo.ReleasePageURL
+		cfg.ReleasePageURL = buildinfo.EffectiveReleasePageURL()
 	}
 	if cfg.Client == nil {
 		cfg.Client = updater.NewClient()
@@ -356,7 +358,19 @@ func (m *mobileUpdateManager) DownloadNow(allowMetered bool) {
 		m.mu.Unlock()
 		return
 	}
-	if !m.hasValidKey() {
+	hasKey, keyErr := m.keyState()
+	if keyErr != nil {
+		m.snap.Status = updater.StatusError
+		m.snap.LastError = keyErr.Error()
+		m.snap.Available = nil
+		m.snap.StagedPath = ""
+		m.snap.MeteredPaused = false
+		snap := m.snap.Clone()
+		m.mu.Unlock()
+		m.emit(snap)
+		return
+	}
+	if !hasKey {
 		m.mu.Unlock()
 		m.OpenReleasePage()
 		return
@@ -375,15 +389,15 @@ func (m *mobileUpdateManager) DownloadNow(allowMetered bool) {
 		}
 	}
 	up := m.snap.Available.Clone()
-	snap, dlCtx, dlCancel := m.beginDownloadLocked(up, !allowMetered)
+	snap, dlCtx, dlCancel, myID := m.beginDownloadLocked(up, !allowMetered)
 	m.wg.Add(1)
 	m.mu.Unlock()
 
 	m.emit(snap)
 	go func() {
 		defer m.wg.Done()
-		defer m.clearInFlight()
-		m.download(dlCtx, dlCancel, up)
+		defer m.clearInFlight(myID)
+		m.download(dlCtx, dlCancel, up, myID)
 	}()
 }
 
@@ -398,7 +412,17 @@ func (m *mobileUpdateManager) InstallNow() {
 	}
 	snap := m.snap.Clone()
 	ctx := m.contextLocked()
-	if snap.Status == updater.StatusReadOnly || !m.hasValidKey() {
+	hasKey, keyErr := m.keyState()
+	if keyErr != nil {
+		m.snap.Status = updater.StatusError
+		m.snap.LastError = keyErr.Error()
+		m.snap.StagedPath = ""
+		next := m.snap.Clone()
+		m.mu.Unlock()
+		m.emit(next)
+		return
+	}
+	if snap.Status == updater.StatusReadOnly || !hasKey {
 		m.mu.Unlock()
 		m.OpenReleasePage()
 		return
@@ -511,6 +535,7 @@ func (m *mobileUpdateManager) SetPolicy(policy string) {
 		snap     updater.Snapshot
 		dlCtx    context.Context
 		dlCancel context.CancelFunc
+		myID     uint64
 	)
 	if norm != config.UpdatePolicyAuto {
 		m.snap.MeteredPaused = false
@@ -523,7 +548,7 @@ func (m *mobileUpdateManager) SetPolicy(policy string) {
 		m.snap.MeteredPaused = paused
 		if dl {
 			autoUp = m.snap.Available.Clone()
-			snap, dlCtx, dlCancel = m.beginDownloadLocked(autoUp, true)
+			snap, dlCtx, dlCancel, myID = m.beginDownloadLocked(autoUp, true)
 			m.wg.Add(1)
 		}
 	}
@@ -536,8 +561,8 @@ func (m *mobileUpdateManager) SetPolicy(policy string) {
 	if autoUp != nil {
 		go func() {
 			defer m.wg.Done()
-			defer m.clearInFlight()
-			m.download(dlCtx, dlCancel, autoUp)
+			defer m.clearInFlight(myID)
+			m.download(dlCtx, dlCancel, autoUp, myID)
 		}()
 	}
 }
@@ -641,15 +666,15 @@ func (m *mobileUpdateManager) HandleNetworkChanged(online, metered bool) {
 		return
 	}
 	up := m.snap.Available.Clone()
-	snap, dlCtx, dlCancel := m.beginDownloadLocked(up, true)
+	snap, dlCtx, dlCancel, myID := m.beginDownloadLocked(up, true)
 	m.wg.Add(1)
 	m.mu.Unlock()
 
 	m.emit(snap)
 	go func() {
 		defer m.wg.Done()
-		defer m.clearInFlight()
-		m.download(dlCtx, dlCancel, up)
+		defer m.clearInFlight(myID)
+		m.download(dlCtx, dlCancel, up, myID)
 	}()
 }
 
@@ -659,7 +684,7 @@ func (m *mobileUpdateManager) runCheck(ctx context.Context, manual bool) {
 		m.mu.Unlock()
 		return
 	}
-	m.inFlight = true
+	myID := m.acquireInFlightLocked()
 	prevStatus := m.snap.Status
 	prevStagedPath := m.snap.StagedPath
 	m.snap.Status = updater.StatusChecking
@@ -672,18 +697,36 @@ func (m *mobileUpdateManager) runCheck(ctx context.Context, manual bool) {
 	m.mu.Unlock()
 	m.emit(snap)
 
-	defer m.clearInFlight()
+	defer m.clearInFlight(myID)
 
-	hasKey := m.hasValidKey()
-	opts := updater.CheckOptions{
-		FeedURL:        m.cfg.FeedURL,
-		Target:         m.cfg.Target,
-		CurrentVersion: m.cfg.CurrentVersion,
-		AppID:          m.cfg.AppID,
-		ReleasePageURL: m.cfg.ReleasePageURL,
+	hasKey, keyErr := m.keyState()
+	if keyErr != nil {
+		now := m.cfg.Now()
+		m.mu.Lock()
+		m.snap.Status = updater.StatusError
+		m.snap.Available = nil
+		m.snap.StagedPath = ""
+		m.snap.DownloadedBytes = 0
+		m.snap.TotalBytes = 0
+		m.snap.MeteredPaused = false
+		m.snap.ReadOnlyReason = ""
+		m.snap.LastError = keyErr.Error()
+		m.snap.LastChecked = now
+		m.releaseInFlightLocked(myID)
+		next := m.snap.Clone()
+		m.mu.Unlock()
+		m.emit(next)
+		return
 	}
-	if hasKey {
-		opts.PublicKey = m.cfg.PublicKey
+
+	opts := updater.CheckOptions{
+		FeedURL:               m.cfg.FeedURL,
+		Target:                m.cfg.Target,
+		CurrentVersion:        m.cfg.CurrentVersion,
+		PublicKey:             strings.TrimSpace(m.cfg.PublicKey),
+		AllowUnsignedDevCheck: !hasKey,
+		AppID:                 m.cfg.AppID,
+		ReleasePageURL:        m.cfg.ReleasePageURL,
 	}
 
 	up, err := m.client.Check(ctx, opts)
@@ -709,7 +752,7 @@ func (m *mobileUpdateManager) runCheck(ctx context.Context, manual bool) {
 				m.snap.StagedPath = ""
 			}
 		}
-		m.inFlight = false
+		m.releaseInFlightLocked(myID)
 		next := m.snap.Clone()
 		m.mu.Unlock()
 		m.emit(next)
@@ -727,7 +770,7 @@ func (m *mobileUpdateManager) runCheck(ctx context.Context, manual bool) {
 		m.snap.ReadOnlyReason = ""
 		m.snap.LastError = ""
 		m.snap.LastChecked = now
-		m.inFlight = false
+		m.releaseInFlightLocked(myID)
 		next := m.snap.Clone()
 		m.mu.Unlock()
 		m.emit(next)
@@ -758,7 +801,7 @@ func (m *mobileUpdateManager) runCheck(ctx context.Context, manual bool) {
 		m.snap.ReadOnlyReason = readOnlyBuildReason
 		m.snap.MeteredPaused = false
 		m.snap.StagedPath = ""
-		m.inFlight = false
+		m.releaseInFlightLocked(myID)
 		next := m.snap.Clone()
 		m.mu.Unlock()
 		m.emit(next)
@@ -772,7 +815,7 @@ func (m *mobileUpdateManager) runCheck(ctx context.Context, manual bool) {
 		m.snap.DownloadedBytes = up.Size
 		m.snap.TotalBytes = up.Size
 		m.snap.MeteredPaused = false
-		m.inFlight = false
+		m.releaseInFlightLocked(myID)
 		next := m.snap.Clone()
 		m.mu.Unlock()
 		m.emit(next)
@@ -783,7 +826,7 @@ func (m *mobileUpdateManager) runCheck(ctx context.Context, manual bool) {
 	if !updater.ShouldNotify(up.Version, m.snap.SkippedVersion, m.snap.DismissedVersion, manual) {
 		m.snap.Status = updater.StatusAvailable
 		m.snap.MeteredPaused = false
-		m.inFlight = false
+		m.releaseInFlightLocked(myID)
 		next := m.snap.Clone()
 		m.mu.Unlock()
 		m.emit(next)
@@ -797,7 +840,7 @@ func (m *mobileUpdateManager) runCheck(ctx context.Context, manual bool) {
 	if !autoDownload {
 		m.snap.Status = updater.StatusAvailable
 		m.snap.MeteredPaused = meteredPaused
-		m.inFlight = false
+		m.releaseInFlightLocked(myID)
 		next := m.snap.Clone()
 		m.mu.Unlock()
 		m.emit(next)
@@ -816,12 +859,31 @@ func (m *mobileUpdateManager) runCheck(ctx context.Context, manual bool) {
 	m.mu.Unlock()
 	m.emit(next)
 
-	m.download(dlCtx, dlCancel, up)
+	m.download(dlCtx, dlCancel, up, myID)
 }
 
-func (m *mobileUpdateManager) beginDownloadLocked(up *updater.AvailableUpdate, auto bool) (updater.Snapshot, context.Context, context.CancelFunc) {
-	dlCtx, dlCancel := context.WithCancel(m.contextLocked())
+func (m *mobileUpdateManager) acquireInFlightLocked() uint64 {
+	m.downloadSeq++
+	id := m.downloadSeq
 	m.inFlight = true
+	m.activeDownloadID = id
+	return id
+}
+
+func (m *mobileUpdateManager) releaseInFlightLocked(id uint64) {
+	if id == 0 || m.activeDownloadID != id {
+		return
+	}
+	m.inFlight = false
+	m.activeDownloadID = 0
+	m.downloadAuto = false
+	m.downloadCancel = nil
+	m.pausedForMetered = false
+}
+
+func (m *mobileUpdateManager) beginDownloadLocked(up *updater.AvailableUpdate, auto bool) (updater.Snapshot, context.Context, context.CancelFunc, uint64) {
+	dlCtx, dlCancel := context.WithCancel(m.contextLocked())
+	myID := m.acquireInFlightLocked()
 	m.downloadAuto = auto
 	m.downloadCancel = dlCancel
 	m.pausedForMetered = false
@@ -830,10 +892,10 @@ func (m *mobileUpdateManager) beginDownloadLocked(up *updater.AvailableUpdate, a
 	m.snap.LastError = ""
 	m.snap.DownloadedBytes = 0
 	m.snap.TotalBytes = up.Size
-	return m.snap.Clone(), dlCtx, dlCancel
+	return m.snap.Clone(), dlCtx, dlCancel, myID
 }
 
-func (m *mobileUpdateManager) download(ctx context.Context, cancel context.CancelFunc, up *updater.AvailableUpdate) {
+func (m *mobileUpdateManager) download(ctx context.Context, cancel context.CancelFunc, up *updater.AvailableUpdate, myID uint64) {
 	defer cancel()
 	destPath := m.stagedAPKPath(up.Version)
 	err := m.client.DownloadVerified(
@@ -848,7 +910,7 @@ func (m *mobileUpdateManager) download(ctx context.Context, cancel context.Cance
 				return
 			}
 			m.mu.Lock()
-			if m.closed.Load() || m.snap.Status != updater.StatusDownloading {
+			if m.closed.Load() || m.activeDownloadID != myID || m.snap.Status != updater.StatusDownloading {
 				m.mu.Unlock()
 				return
 			}
@@ -862,10 +924,7 @@ func (m *mobileUpdateManager) download(ctx context.Context, cancel context.Cance
 	if err != nil {
 		m.mu.Lock()
 		wasPausedForMetered := m.pausedForMetered
-		m.pausedForMetered = false
-		m.downloadAuto = false
-		m.downloadCancel = nil
-		m.inFlight = false
+		m.releaseInFlightLocked(myID)
 		if ctx.Err() != nil {
 			m.snap.Status = updater.StatusAvailable
 			m.snap.LastError = ""
@@ -887,10 +946,7 @@ func (m *mobileUpdateManager) download(ctx context.Context, cancel context.Cance
 	cleanUpdateCache(filepath.Dir(destPath), filepath.Base(destPath))
 
 	m.mu.Lock()
-	m.pausedForMetered = false
-	m.downloadAuto = false
-	m.downloadCancel = nil
-	m.inFlight = false
+	m.releaseInFlightLocked(myID)
 	m.snap.Status = updater.StatusReadyToInstall
 	m.snap.StagedPath = destPath
 	m.snap.DownloadedBytes = up.Size
@@ -902,12 +958,9 @@ func (m *mobileUpdateManager) download(ctx context.Context, cancel context.Cance
 	m.emit(next)
 }
 
-func (m *mobileUpdateManager) clearInFlight() {
+func (m *mobileUpdateManager) clearInFlight(id uint64) {
 	m.mu.Lock()
-	m.inFlight = false
-	m.downloadAuto = false
-	m.downloadCancel = nil
-	m.pausedForMetered = false
+	m.releaseInFlightLocked(id)
 	m.mu.Unlock()
 }
 
@@ -924,9 +977,23 @@ func (m *mobileUpdateManager) contextLocked() context.Context {
 	return context.Background()
 }
 
+// keyState classifies cfg.PublicKey: (true, nil) for a valid release key,
+// (false, nil) for an explicitly keyless dev build, and (false, err) for a
+// non-empty malformed key that must fail closed.
+func (m *mobileUpdateManager) keyState() (hasKey bool, err error) {
+	pk := strings.TrimSpace(m.cfg.PublicKey)
+	if pk == "" {
+		return false, nil
+	}
+	if _, err := updater.ParsePublicKey(pk); err != nil {
+		return false, fmt.Errorf("%w: %v", buildinfo.ErrInvalidUpdateKey, err)
+	}
+	return true, nil
+}
+
 func (m *mobileUpdateManager) hasValidKey() bool {
-	_, err := updater.ParsePublicKey(m.cfg.PublicKey)
-	return err == nil
+	ok, err := m.keyState()
+	return ok && err == nil
 }
 
 // sampleMetered reads metered status without holding m.mu. When cfg.IsMetered

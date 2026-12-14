@@ -25,13 +25,14 @@ import (
 )
 
 type updateTestServer struct {
-	srv        *httptest.Server
-	pubKey     string
-	privKey    ed25519.PrivateKey
-	apkBody    []byte
-	apkHits    atomic.Int32
-	failCheck  atomic.Bool
-	apkHandler func(w http.ResponseWriter, r *http.Request)
+	srv          *httptest.Server
+	pubKey       string
+	privKey      ed25519.PrivateKey
+	apkBody      []byte
+	manifestHits atomic.Int32
+	apkHits      atomic.Int32
+	failCheck    atomic.Bool
+	apkHandler   func(w http.ResponseWriter, r *http.Request)
 }
 
 func (ts *updateTestServer) client() *updater.Client {
@@ -83,6 +84,7 @@ func newUpdateTestServer(t *testing.T, version, notes string, apkBody []byte, ta
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/update-android-arm64.json", func(w http.ResponseWriter, r *http.Request) {
+		ts.manifestHits.Add(1)
 		if ts.failCheck.Load() {
 			http.Error(w, "temporary outage", http.StatusServiceUnavailable)
 			return
@@ -1023,4 +1025,323 @@ func TestMobileUpdateManagerStagedAPKPersistenceAndRecovery(t *testing.T) {
 			t.Fatalf("expected tampered cached APK %s to be deleted, err=%v", cachedPath, err)
 		}
 	})
+}
+
+func TestMobileUpdateManagerReentrantDownloadPreservesOwnership(t *testing.T) {
+	apkData := []byte(strings.Repeat("R", 64*1024))
+
+	t.Run("ReentrantDownloadOnCheckCompletionSurvivesDeferredCleanup", func(t *testing.T) {
+		ts := newUpdateTestServer(t, "0.9.0", "Reentrant check->download", apkData, false)
+		dlStarted := make(chan struct{})
+		dlCancelled := make(chan struct{})
+		ts.apkHandler = func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(apkData[:1024])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			close(dlStarted)
+			<-r.Context().Done()
+			close(dlCancelled)
+		}
+
+		var (
+			mgr       *mobileUpdateManager
+			triggered atomic.Bool
+		)
+		mgr = newMobileUpdateManager(mobileUpdateConfig{
+			Enabled:        true,
+			DataDir:        t.TempDir(),
+			CacheDir:       t.TempDir(),
+			CurrentVersion: "0.7.0",
+			FeedURL:        ts.srv.URL + "/update-android-arm64.json",
+			PublicKey:      ts.pubKey,
+			Client:         ts.client(),
+			InitialOnline:  true,
+			InitialMetered: false,
+			OnChange: func(snap updater.Snapshot) {
+				if snap.Status == updater.StatusAvailable && triggered.CompareAndSwap(false, true) {
+					// Start an automatic download reentrantly while runCheck's defer is still pending.
+					mgr.SetPolicy(config.UpdatePolicyAuto)
+				}
+			},
+		})
+		defer mgr.CloseAndWait()
+
+		checkDone := make(chan struct{})
+		go func() {
+			defer close(checkDone)
+			mgr.runCheck(context.Background(), true)
+		}()
+
+		select {
+		case <-checkDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for check goroutine and its defer to complete")
+		}
+		select {
+		case <-dlStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for reentrant download HTTP request")
+		}
+
+		mgr.mu.Lock()
+		inFlight := mgr.inFlight
+		activeID := mgr.activeDownloadID
+		dlAuto := mgr.downloadAuto
+		hasCancel := mgr.downloadCancel != nil
+		status := mgr.snap.Status
+		mgr.mu.Unlock()
+		if !inFlight || activeID == 0 || !dlAuto || !hasCancel || status != updater.StatusDownloading {
+			t.Fatalf("reentrant download ownership clobbered: status=%q inFlight=%v activeID=%d auto=%v hasCancel=%v",
+				status, inFlight, activeID, dlAuto, hasCancel)
+		}
+
+		// Switching to metered must cleanly cancel the reentrant automatic download.
+		mgr.HandleNetworkChanged(true, true)
+		select {
+		case <-dlCancelled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("reentrant automatic download was not cancelled on metered transition")
+		}
+		mgr.Wait()
+
+		snap := mgr.Snapshot()
+		if snap.Status != updater.StatusAvailable || !snap.MeteredPaused {
+			t.Fatalf("after metered cancel snap = %+v, want StatusAvailable + MeteredPaused", snap)
+		}
+	})
+
+	t.Run("ReentrantDownloadOnDownloadCompletionSurvivesDeferredCleanup", func(t *testing.T) {
+		ts := newUpdateTestServer(t, "0.9.0", "Reentrant download->download", apkData, false)
+		dataDir := t.TempDir()
+		if err := saveUpdatePrefs(dataDir, updatePrefs{Policy: config.UpdatePolicyAuto}); err != nil {
+			t.Fatal(err)
+		}
+
+		dl1Started := make(chan struct{})
+		dl2Started := make(chan struct{})
+		dl2Cancelled := make(chan struct{})
+		var attempt atomic.Int32
+		ts.apkHandler = func(w http.ResponseWriter, r *http.Request) {
+			n := attempt.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(apkData[:1024])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			if n == 1 {
+				close(dl1Started)
+				<-r.Context().Done()
+				return
+			}
+			close(dl2Started)
+			<-r.Context().Done()
+			close(dl2Cancelled)
+		}
+
+		var (
+			mgr       *mobileUpdateManager
+			restarted atomic.Bool
+		)
+		mgr = newMobileUpdateManager(mobileUpdateConfig{
+			Enabled:        true,
+			DataDir:        dataDir,
+			CacheDir:       t.TempDir(),
+			CurrentVersion: "0.7.0",
+			FeedURL:        ts.srv.URL + "/update-android-arm64.json",
+			PublicKey:      ts.pubKey,
+			Client:         ts.client(),
+			InitialOnline:  true,
+			InitialMetered: false,
+			OnChange: func(snap updater.Snapshot) {
+				if snap.Status == updater.StatusAvailable && snap.MeteredPaused && restarted.CompareAndSwap(false, true) {
+					// Immediately trigger a second auto download inside the first download's completion emit.
+					mgr.HandleNetworkChanged(true, false)
+				}
+			},
+		})
+		defer mgr.CloseAndWait()
+
+		dl1Done := make(chan struct{})
+		go func() {
+			defer close(dl1Done)
+			mgr.runCheck(context.Background(), true)
+		}()
+
+		select {
+		case <-dl1Started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first download")
+		}
+
+		// Cancel first download via metered switch; its completion emit triggers download #2.
+		mgr.HandleNetworkChanged(true, true)
+
+		select {
+		case <-dl1Done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first download goroutine to finish its defer")
+		}
+		select {
+		case <-dl2Started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for second download to start")
+		}
+
+		mgr.mu.Lock()
+		inFlight := mgr.inFlight
+		activeID := mgr.activeDownloadID
+		dlAuto := mgr.downloadAuto
+		hasCancel := mgr.downloadCancel != nil
+		status := mgr.snap.Status
+		mgr.mu.Unlock()
+		if !inFlight || activeID == 0 || !dlAuto || !hasCancel || status != updater.StatusDownloading {
+			t.Fatalf("second download ownership clobbered by first defer: status=%q inFlight=%v activeID=%d auto=%v hasCancel=%v",
+				status, inFlight, activeID, dlAuto, hasCancel)
+		}
+
+		// Switching back to metered must cancel download #2 cleanly.
+		mgr.HandleNetworkChanged(true, true)
+		select {
+		case <-dl2Cancelled:
+		case <-time.After(3 * time.Second):
+			t.Fatal("second automatic download was not cancelled on metered transition")
+		}
+		mgr.Wait()
+
+		snap := mgr.Snapshot()
+		if snap.Status != updater.StatusAvailable || !snap.MeteredPaused {
+			t.Fatalf("after second metered cancel snap = %+v, want StatusAvailable + MeteredPaused", snap)
+		}
+	})
+}
+
+func TestMobileUpdateManagerRejectsMalformedPublicKey(t *testing.T) {
+	ts := newUpdateTestServer(t, "0.8.0", "Should never be surfaced", []byte("apk"), false)
+	var (
+		mu         sync.Mutex
+		statuses   []updater.Status
+		openedURLs []string
+	)
+
+	mgr := newMobileUpdateManager(mobileUpdateConfig{
+		Enabled:        true,
+		DataDir:        t.TempDir(),
+		CacheDir:       t.TempDir(),
+		CurrentVersion: "0.7.0",
+		FeedURL:        ts.srv.URL + "/update-android-arm64.json",
+		PublicKey:      "not-valid-base64!!!",
+		Client:         ts.client(),
+		OpenExternal: func(url string) error {
+			mu.Lock()
+			openedURLs = append(openedURLs, url)
+			mu.Unlock()
+			return nil
+		},
+		OnChange: func(snap updater.Snapshot) {
+			mu.Lock()
+			statuses = append(statuses, snap.Status)
+			mu.Unlock()
+		},
+	})
+	defer mgr.CloseAndWait()
+
+	mgr.CheckNow()
+	mgr.Wait()
+
+	snap := mgr.Snapshot()
+	if snap.Status != updater.StatusError {
+		t.Fatalf("malformed key status = %q, want StatusError", snap.Status)
+	}
+	if !strings.Contains(snap.LastError, buildinfo.ErrInvalidUpdateKey.Error()) {
+		t.Fatalf("malformed key LastError = %q, want %q", snap.LastError, buildinfo.ErrInvalidUpdateKey.Error())
+	}
+	if snap.Available != nil || snap.ReadOnlyReason != "" || snap.StagedPath != "" {
+		t.Fatalf("malformed key must fail closed without notifying: %+v", snap)
+	}
+	if hits := ts.manifestHits.Load(); hits != 0 {
+		t.Fatalf("malformed key made %d manifest requests, want 0", hits)
+	}
+
+	mu.Lock()
+	for _, st := range statuses {
+		if st == updater.StatusAvailable || st == updater.StatusReadOnly || st == updater.StatusDownloading || st == updater.StatusReadyToInstall {
+			mu.Unlock()
+			t.Fatalf("malformed key emitted unverified status %q in %v", st, statuses)
+		}
+	}
+	mu.Unlock()
+
+	mgr.DownloadNow(true)
+	mgr.InstallNow()
+	mgr.Wait()
+
+	if hits := ts.apkHits.Load(); hits != 0 {
+		t.Fatalf("malformed key made %d APK downloads, want 0", hits)
+	}
+	mu.Lock()
+	gotOpened := append([]string(nil), openedURLs...)
+	mu.Unlock()
+	if len(gotOpened) != 0 {
+		t.Fatalf("malformed key must not silently degrade to OpenExternal, got %v", gotOpened)
+	}
+}
+
+func TestMobileUpdateManagerStagingReleasePageURL(t *testing.T) {
+	origFeed := buildinfo.UpdateFeedBaseURL
+	origReleasePage := buildinfo.ReleasePageURL
+	t.Cleanup(func() {
+		buildinfo.UpdateFeedBaseURL = origFeed
+		buildinfo.ReleasePageURL = origReleasePage
+	})
+
+	buildinfo.UpdateFeedBaseURL = "https://github.com/example/grove-staging/releases/download/v0.9.0-rc1"
+	buildinfo.ReleasePageURL = buildinfo.DefaultReleasePageURL
+	const wantStagingPage = "https://github.com/example/grove-staging/releases/tag/v0.9.0-rc1"
+
+	defaultCfg := defaultMobileUpdateConfig(t.TempDir(), t.TempDir(), nil, nil)
+	if defaultCfg.ReleasePageURL != wantStagingPage {
+		t.Fatalf("defaultMobileUpdateConfig ReleasePageURL = %q, want %q", defaultCfg.ReleasePageURL, wantStagingPage)
+	}
+
+	ts := newUpdateTestServer(t, "0.9.0-rc1", "Staging release", []byte("apk"), false)
+	var (
+		mu        sync.Mutex
+		openedURL string
+	)
+	mgr := newMobileUpdateManager(mobileUpdateConfig{
+		Enabled:        true,
+		DataDir:        t.TempDir(),
+		CacheDir:       t.TempDir(),
+		CurrentVersion: "0.7.0",
+		FeedURL:        ts.srv.URL + "/update-android-arm64.json",
+		PublicKey:      "",
+		Client:         ts.client(),
+		OpenExternal: func(url string) error {
+			mu.Lock()
+			openedURL = url
+			mu.Unlock()
+			return nil
+		},
+	})
+	defer mgr.CloseAndWait()
+
+	mgr.CheckNow()
+	mgr.Wait()
+
+	snap := mgr.Snapshot()
+	if snap.Available == nil || snap.Available.ReleasePageURL != wantStagingPage {
+		t.Fatalf("staging check Available = %+v, want ReleasePageURL %q", snap.Available, wantStagingPage)
+	}
+
+	mgr.OpenReleasePage()
+	mgr.Wait()
+
+	mu.Lock()
+	got := openedURL
+	mu.Unlock()
+	if got != wantStagingPage {
+		t.Fatalf("OpenExternal opened %q, want %q", got, wantStagingPage)
+	}
 }
