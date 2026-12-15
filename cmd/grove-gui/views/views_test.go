@@ -5111,6 +5111,52 @@ func TestTableDiffMovaHeadersWidthsAndInspector(t *testing.T) {
 	if r1New.Y+r1New.H > r2Old.Y || r2New.Y+r2New.H > r3Old.Y {
 		t.Fatalf("first-frame modified rows overlapped: r1New=%+v r2Old=%+v r2New=%+v r3Old=%+v", r1New, r2Old, r2New, r3Old)
 	}
+
+	// Regression: long unbroken cell values (no whitespace, e.g. '~'-delimited config arrays)
+	// wrap to multiple lines inside the capped column width, so RowHeight(0) must measure the
+	// wrapped height rather than the unbroken min-content width (which clips top & bottom).
+	unbrokenHeader := "Array(VeryLongConfigLockConditionStructNameWithoutSpacesForTableWrapRegressionCheck)"
+	unbroken1Old := "43_1~1200072~2202068~3203065~4205062~5205066~6204059~7200054~8201049~9200043~10200034"
+	unbroken1New := "43_2~1200072~2202068~3203065~4205062~5205066~6204059~7200054~8201049~9200043~10200034"
+	unbroken2Old := "43_3~1200072~2202068~3203065~4205062~5205066~6204059~7200054~8201049~9200043~10200034"
+	unbroken2New := "43_4~1200072~2202068~3203065~4205062~5205066~6204059~7200054~8201049~9200043~10200034"
+	unbrokenAdded := "43_9~1200072~2202068~3203065~4205062~5205066~6204059~7200054~8201049~9200043~10200034~11200055~12200066"
+	unbrokenSheet := model.TableSheetDiff{
+		Name: "Unlock", Status: "M", HeaderMode: "mova", HeaderNameRow: 0, KeyColumn: "id", Modified: 2, Added: 2,
+		Columns: []model.TableColumn{
+			{Name: "id", HeaderRows: []string{"all", "int", "id", "编号"}},
+			{Name: "all (5)", HeaderRows: []string{"all (5)", unbrokenHeader, "unlock", "解锁条件"}},
+		},
+		Rows: []model.TableRow{
+			{Key: "1", OldRow: 5, NewRow: 5, Status: "M", Cells: []model.TableCell{{Old: "1", New: "1"}, {Old: unbroken1Old, New: unbroken1New, Changed: true}}},
+			{Key: "2", OldRow: 6, NewRow: 6, Status: "M", Cells: []model.TableCell{{Old: "2", New: "2"}, {Old: unbroken2Old, New: unbroken2New, Changed: true}}},
+			{Key: "3", NewRow: 7, Status: "A", Cells: []model.TableCell{{New: "3", Changed: true}, {New: unbrokenAdded, Changed: true}}},
+			{Key: "4", NewRow: 8, Status: "A", Cells: []model.TableCell{{New: "4", Changed: true}, {New: "tail_row", Changed: true}}},
+		},
+	}
+	unbrokenFrame := ui.NewTester(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			tableSheetView(theme.Dark(), &unbrokenSheet, ViewModel{}, Actions{})
+		})
+	}, 960, 720)
+	h2, okH2 := unbrokenFrame.Find(unbrokenHeader)
+	h3, okH3 := unbrokenFrame.Find("unlock")
+	h4, okH4 := unbrokenFrame.Find("解锁条件")
+	u1Old, okU1Old := unbrokenFrame.Find(unbroken1Old)
+	u1New, okU1New := unbrokenFrame.Find(unbroken1New)
+	u2Old, okU2Old := unbrokenFrame.Find(unbroken2Old)
+	u2New, okU2New := unbrokenFrame.Find(unbroken2New)
+	u3Add, okU3Add := unbrokenFrame.Find(unbrokenAdded)
+	u4Tail, okU4Tail := unbrokenFrame.Find("tail_row")
+	if !okH2 || !okH3 || !okH4 || !okU1Old || !okU1New || !okU2Old || !okU2New || !okU3Add || !okU4Tail {
+		t.Fatalf("missing unbroken row bounds: %v %v %v %v %v %v %v %v %v",
+			okH2, okH3, okH4, okU1Old, okU1New, okU2Old, okU2New, okU3Add, okU4Tail)
+	}
+	// Each row's wrapped text must stay clear of the next row (at least cell padY*2 = 12 DIPs between adjacent rows).
+	if h2.Y+h2.H+12 > h3.Y || h4.Y+h4.H+12 > u1Old.Y || u1New.Y+u1New.H+12 > u2Old.Y || u2New.Y+u2New.H+12 > u3Add.Y || u3Add.Y+u3Add.H+12 > u4Tail.Y {
+		t.Fatalf("unbroken wrapped rows clipped/overlapped: h2=%+v h3=%+v h4=%+v u1Old=%+v u1New=%+v u2Old=%+v u2New=%+v u3Add=%+v u4Tail=%+v",
+			h2, h3, h4, u1Old, u1New, u2Old, u2New, u3Add, u4Tail)
+	}
 }
 
 func TestBranchDropPopoverFlowAndGuards(t *testing.T) {

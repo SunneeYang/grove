@@ -698,7 +698,8 @@ func tableHeaderMetaCell(p theme.Palette, sheet *model.TableSheetDiff, visibleCo
 				return s.Transparent
 			}), s.Cursor(s.CursorPointer)).
 		Children(func() {
-			ui.Text(display).Style(s.Width(s.Fill), s.MinWidth(0), s.MaxLines(2), s.Ellipsis("…"),
+			// BreakAll keeps min-content width below column width so RowHeight(0) measures wrapped height.
+			ui.Text(display).Style(s.Width(s.Fill), s.MinWidth(0), s.MaxLines(2), s.Ellipsis("…"), s.BreakAll(true),
 				s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(fg))
 		})
 }
@@ -732,7 +733,7 @@ func tableModifiedCell(p theme.Palette, oldVal, newVal string, isSelected func()
 		}
 		ui.Row().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(4), s.Padding(1, 4), s.Radius(3), s.Background(p.RemovedBg), s.Align(s.Start)).Children(func() {
 			ui.Text("−").Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.TextColor(p.Removed), s.NoShrink(true))
-			ui.Text(oldText).Style(s.Grow(1), s.MinWidth(0), s.MaxLines(3), s.Ellipsis("…"), s.FontSize(p.FontCaption), s.TextColor(oldFg))
+			ui.Text(oldText).Style(s.Grow(1), s.MinWidth(0), s.MaxLines(3), s.Ellipsis("…"), s.BreakAll(true), s.FontSize(p.FontCaption), s.TextColor(oldFg))
 		})
 		newFg := p.Added
 		if newEmpty {
@@ -740,7 +741,7 @@ func tableModifiedCell(p theme.Palette, oldVal, newVal string, isSelected func()
 		}
 		ui.Row().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(4), s.Padding(1, 4), s.Radius(3), s.Background(p.AddedBg), s.Align(s.Start)).Children(func() {
 			ui.Text("+").Style(s.Font(theme.FontMono), s.FontSize(p.FontCaption), s.FontWeight(s.Semibold), s.TextColor(p.Added), s.NoShrink(true))
-			ui.Text(newText).Style(s.Grow(1), s.MinWidth(0), s.MaxLines(3), s.Ellipsis("…"), s.FontSize(p.FontCaption), s.TextColor(newFg))
+			ui.Text(newText).Style(s.Grow(1), s.MinWidth(0), s.MaxLines(3), s.Ellipsis("…"), s.BreakAll(true), s.FontSize(p.FontCaption), s.TextColor(newFg))
 		})
 	})
 }
@@ -939,7 +940,7 @@ func tableValue(p theme.Palette, value, tip, status string, strong bool, isSelec
 			return s.Transparent
 		}), s.Cursor(s.CursorPointer),
 	).Children(func() {
-		ui.Text(value).Style(s.Width(s.Fill), s.MinWidth(0), s.MaxLines(4), s.Ellipsis("…"),
+		ui.Text(value).Style(s.Width(s.Fill), s.MinWidth(0), s.MaxLines(4), s.Ellipsis("…"), s.BreakAll(true),
 			s.FontSize(p.FontCaption), s.FontWeight(weight), s.TextColor(fg))
 	})
 }
