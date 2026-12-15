@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.1
+
+- Fix wrapped table diff cells with long unbroken values (e.g. `~`-delimited config arrays) clipping vertically in Desktop GUI.
+- Add quiet GitHub Star & Marketplace rate links across Desktop GUI (Settings footer & Help menu), Mobile (Settings), and VS Code (Control Settings footer & Command Palette).
+- Optimize VS Code Marketplace manifest metadata (categories, 22 keywords, dark gallery banner) and streamline the extension README.
+- Refresh all README showcase screenshots to v0.8.0 English UI and remove unreferenced legacy images.
+- Fix intermittent `net.Pipe` spy and relay slot teardown test races in `internal/remote/server`.
+
 ## 0.8.0
 
 - Add signed multi-surface auto-update across desktop GUI (delta updates with automatic rollback), Android in-app APK updater, and TUI notifications.
