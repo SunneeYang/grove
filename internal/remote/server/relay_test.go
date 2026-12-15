@@ -112,6 +112,12 @@ func (s *unsupportedReviewDiffService) ReviewChanges(_ context.Context, _ string
 
 func dialPipeToHandler(t *testing.T, h *server.Handler) *rpc.Conn {
 	t.Helper()
+	conn, _ := dialPipeToHandlerWithDone(t, h)
+	return conn
+}
+
+func dialPipeToHandlerWithDone(t *testing.T, h *server.Handler) (*rpc.Conn, <-chan struct{}) {
+	t.Helper()
 	c1, c2 := net.Pipe()
 	done := make(chan struct{})
 	go func() {
@@ -123,7 +129,7 @@ func dialPipeToHandler(t *testing.T, h *server.Handler) *rpc.Conn {
 		_ = conn.Close()
 		<-done
 	})
-	return conn
+	return conn, done
 }
 
 func TestRelayWorktreeMapConcurrentReadWriteAndSafeRemoveCleanup(t *testing.T) {
@@ -542,7 +548,7 @@ func TestRelayPOSIXPathsWorktreeSemanticsReviewFallbackAndMaxSessions(t *testing
 	emptyRoots.Store(false)
 
 	// 2. Normal POSIX relay session: backslash filename and trailing space are preserved verbatim.
-	c1 := dialPipeToHandler(t, h)
+	c1, c1Done := dialPipeToHandlerWithDone(t, h)
 	if err := c1.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
 		ProtocolVersion: rpc.ProtocolVersion,
 		TargetHostID:    "dev",
@@ -619,6 +625,7 @@ func TestRelayPOSIXPathsWorktreeSemanticsReviewFallbackAndMaxSessions(t *testing
 		t.Fatalf("direct Peer Hello should still succeed when relay slots are full: %v", err)
 	}
 	_ = c1.Close()
+	<-c1Done
 
 	// 6. Non-POSIX target PathSep fails closed on repo access.
 	winSep.Store(true)

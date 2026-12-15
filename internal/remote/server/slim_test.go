@@ -37,10 +37,16 @@ type spyConn struct {
 }
 
 func (c *spyConn) Write(p []byte) (int, error) {
+	// Record before writing so synchronous net.Pipe readers cannot unblock and
+	// inspect serverHeaders() before the written bytes are appended.
+	c.mu.Lock()
+	start := c.serverBytes.Len()
+	c.serverBytes.Write(p)
+	c.mu.Unlock()
 	n, err := c.Conn.Write(p)
-	if n > 0 {
+	if n < len(p) {
 		c.mu.Lock()
-		c.serverBytes.Write(p[:n])
+		c.serverBytes.Truncate(start + n)
 		c.mu.Unlock()
 	}
 	return n, err
