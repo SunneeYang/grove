@@ -24,7 +24,7 @@
   <a href="#快速开始">快速开始</a>
 </p>
 
-https://github.com/user-attachments/assets/a882eca9-e5f6-42f8-b609-5eed4f9c9f7e
+https://github.com/user-attachments/assets/3c75bee5-e445-4bb3-a547-f9528ceda08b
 
 <p align="center">
   <sub>桌面截图 · <a href="docs/images/workspace-dark.png">提交历史（深色）</a> · <a href="docs/images/workspace-light.png">暂存更改（浅色）</a></sub>

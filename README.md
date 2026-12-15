@@ -24,7 +24,7 @@
   <a href="#quick-start">Quick&nbsp;Start</a>
 </p>
 
-https://github.com/user-attachments/assets/a882eca9-e5f6-42f8-b609-5eed4f9c9f7e
+https://github.com/user-attachments/assets/3c75bee5-e445-4bb3-a547-f9528ceda08b
 
 <p align="center">
   <sub>Desktop screenshots · <a href="docs/images/workspace-dark.png">History (dark)</a> · <a href="docs/images/workspace-light.png">Staging (light)</a></sub>
