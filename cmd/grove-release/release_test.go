@@ -1500,6 +1500,31 @@ func TestAndroidAPKVerifierParsersAndErrorPaths(t *testing.T) {
 	if _, err := parseAPKSignerCertSHA256(multiSignerOut); err == nil || !strings.Contains(err.Error(), "found 2") {
 		t.Fatalf("expected multi-signer rejection, got %v", err)
 	}
+	// Android build-tools 37+ prefixes signer lines with scheme labels (e.g., "V3.0 Signer:").
+	v30Signer := "V3.0 Signer: certificate DN: CN=Grove Release Test 0\n" +
+		"V3.0 Signer: certificate SHA-256 digest: " + want + "\n" +
+		"V3.0 Signer: certificate SHA-1 digest: 59142771aa5d1347322924c641691b2cbeb89946\n" +
+		"Source Stamp Signer: certificate SHA-256 digest: 1122334455667788990011223344556677889900112233445566778899001122\n"
+	if got, err := parseAPKSignerCertSHA256(v30Signer); err != nil || got != want {
+		t.Fatalf("parseAPKSignerCertSHA256(v3.0) = (%q, %v), want (%q, nil)", got, err, want)
+	}
+	v30RangeSigner := "V3.0 Signer: (minSdkVersion=28, maxSdkVersion=2147483647) certificate SHA-256 digest: " + want + "\n"
+	if got, err := parseAPKSignerCertSHA256(v30RangeSigner); err != nil || got != want {
+		t.Fatalf("parseAPKSignerCertSHA256(v3.0 range) = (%q, %v), want (%q, nil)", got, err, want)
+	}
+	v2MultiOut := "V2 Signer #1: certificate SHA-256 digest: " + want + "\n" +
+		"V2 Signer #2: certificate SHA-256 digest: 1122334455667788990011223344556677889900112233445566778899001122\n"
+	if _, err := parseAPKSignerCertSHA256(v2MultiOut); err == nil || !strings.Contains(err.Error(), "found 2") {
+		t.Fatalf("expected v2 multi-signer rejection, got %v", err)
+	}
+	v31RotatedOut := "V3.1 Signer: (minSdkVersion=33 (dev release=true), maxSdkVersion=2147483647) certificate SHA-256 digest: " + want + "\n" +
+		"V3.0 Signer: (minSdkVersion=28, maxSdkVersion=32) certificate SHA-256 digest: 1122334455667788990011223344556677889900112233445566778899001122\n"
+	if _, err := parseAPKSignerCertSHA256(v31RotatedOut); err == nil || !strings.Contains(err.Error(), "found 2") {
+		t.Fatalf("expected v3.1+v3.0 dual-signer rejection, got %v", err)
+	}
+	if _, err := parseAPKSignerCertSHA256("Source Stamp Signer: certificate SHA-256 digest: " + want + "\n"); err == nil {
+		t.Fatal("expected error when only Source Stamp Signer digest is present")
+	}
 	if got := defaultAndroidVersionCode("0.7.0"); got != 700 {
 		t.Fatalf("defaultAndroidVersionCode(0.7.0) = %d, want 700", got)
 	}

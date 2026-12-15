@@ -204,7 +204,7 @@ jobs:
             if [ -n "${digest}" ]; then
               ACTUAL_CERTS+=("${digest}")
             fi
-          done < <(printf '%s\n' "${CERT_OUTPUT}" | grep -E -i '^Signer #[0-9]+ certificate SHA-256 digest:' || true)
+          done < <(printf '%s\n' "${CERT_OUTPUT}" | grep -E -i '^(Signer (#[0-9]+|\(minSdkVersion=[^:]+\))|V[0-9]+(\.[0-9]+)?( Hybrid (Classical|PQC))? Signer( #[0-9]+)?:( \(minSdkVersion=[^:]+\))?) certificate SHA-256 digest:' || true)
 
           if [ "${#ACTUAL_CERTS[@]}" -ne 1 ]; then
             echo "error: expected exactly 1 APK signing certificate SHA-256 digest, found ${#ACTUAL_CERTS[@]}" >&2

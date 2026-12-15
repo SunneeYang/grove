@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -205,28 +206,23 @@ func parseAPKSignerCertSHA256(output string) (string, error) {
 	return digests[0], nil
 }
 
+// apkSignerCertSHA256Re matches APK signer SHA-256 lines from both build-tools <=36
+// ("Signer #1 ...", "Signer (minSdkVersion=...) ...") and build-tools 37+
+// ("V1/V2/V3.0/V3.1/V3.2 ... Signer...:") while excluding Source Stamp and lineage lines.
+var apkSignerCertSHA256Re = regexp.MustCompile(
+	`(?i)^(Signer(?:\s+#[0-9]+|\s+\(minSdkVersion=[^:\r\n]+\))|V[0-9]+(?:\.[0-9]+)?(?:\s+Hybrid\s+(?:Classical|PQC))?\s+Signer(?:\s+#[0-9]+)?:(?:\s+\(minSdkVersion=[^:\r\n]+\))?)\s+certificate SHA-256 digest:(.*)$`,
+)
+
 func parseAPKSignerCertSHA256s(output string) ([]string, error) {
-	const (
-		lead   = "signer #"
-		middle = " certificate sha-256 digest:"
-	)
 	var digests []string
 	for line := range strings.SplitSeq(output, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if len(trimmed) < len(lead)+1+len(middle) || !strings.EqualFold(trimmed[:len(lead)], lead) {
+		m := apkSignerCertSHA256Re.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
 			continue
 		}
-		rest := trimmed[len(lead):]
-		i := 0
-		for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
-			i++
-		}
-		if i == 0 || len(rest[i:]) < len(middle) || !strings.EqualFold(rest[i:i+len(middle)], middle) {
-			continue
-		}
-		digest, err := normalizeSHA256Hex(rest[i+len(middle):])
+		digest, err := normalizeSHA256Hex(m[2])
 		if err != nil {
-			return nil, fmt.Errorf("malformed Signer #%s SHA-256 digest: %w", rest[:i], err)
+			return nil, fmt.Errorf("malformed %s SHA-256 digest: %w", m[1], err)
 		}
 		digests = append(digests, digest)
 	}

@@ -450,7 +450,8 @@ mkdir -p dist/mobile/android
 `)
 	certDigest := strings.Repeat("ab", 32)
 	writeExec(filepath.Join(stubBin, "apksigner"), `#!/bin/sh
-printf 'Signer #1 certificate SHA-256 digest: %s\n' "$STUB_CERT_SHA256"
+printf '%s certificate SHA-256 digest: %s\n' "${STUB_SIGNER_PREFIX:-Signer #1}" "$STUB_CERT_SHA256"
+printf 'Source Stamp Signer: certificate SHA-256 digest: %s\n' "1122334455667788990011223344556677889900112233445566778899001122"
 `)
 	// Stub aapt2 reads .android.versionCode from the rewritten mygo.json and
 	// falls back to 800 (pinned mygo@v1.0.0-beta.12's unstripped +metadata bug).
@@ -467,7 +468,7 @@ printf "package: name='dev.grove.mobile' versionCode='%s' versionName='0.8.1+bui
 printf "native-code: 'arm64-v8a'\n"
 `)
 
-	runBuild := func(forceVersionCode string) (string, error) {
+	runBuild := func(forceVersionCode, signerPrefix string) (string, error) {
 		_ = os.Remove(capturedJSON)
 		if err := os.WriteFile(ghOutput, nil, 0o644); err != nil {
 			t.Fatal(err)
@@ -490,14 +491,18 @@ printf "native-code: 'arm64-v8a'\n"
 			"ANDROID_HOME="+emptySDK,
 			"CAPTURED_MYGO_JSON="+capturedJSON,
 			"STUB_CERT_SHA256="+certDigest,
+			"STUB_SIGNER_PREFIX="+signerPrefix,
 			"STUB_FORCE_VERSION_CODE="+forceVersionCode,
 		)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
 
-	if out, err := runBuild(""); err != nil {
+	if out, err := runBuild("", "Signer #1"); err != nil {
 		t.Fatalf("android-release build step failed for v0.8.1+build.7: %v\n%s", err, out)
+	}
+	if out, err := runBuild("", "V3.0 Signer:"); err != nil {
+		t.Fatalf("android-release build step failed for apksigner 37+ V3.0 output: %v\n%s", err, out)
 	}
 
 	rawCaptured, err := os.ReadFile(capturedJSON)
@@ -544,7 +549,7 @@ printf "native-code: 'arm64-v8a'\n"
 		}
 	}
 
-	if out, err := runBuild("800"); err == nil {
+	if out, err := runBuild("800", "Signer #1"); err == nil {
 		t.Fatalf("expected badging check to reject versionCode='800' for v0.8.1+build.7, got exit 0\n%s", out)
 	} else if !strings.Contains(out, "expected versionCode='801' in APK badging") {
 		t.Errorf("expected badging error naming versionCode='801', got:\n%s", out)
