@@ -1075,19 +1075,25 @@ func TestRelayOnHostsChangedDisconnectParentDoesNotDeadlock(t *testing.T) {
 	<-connReady
 
 	// Push TopicRelayHosts event over parent RPC connection: OnHostsChanged will synchronously call DisconnectHost(parentID).
+	// The peer may close the connection on receipt before Notify observes writeLoop's done signal, so ErrConnClosed is acceptable
+	// as long as the callback actually runs below.
 	connMu.Lock()
 	pc := parentConn
 	connMu.Unlock()
-	if err := pc.Notify(rpc.TopicRelayHosts, rpc.RelayHostsEvent{
+	notifyErr := pc.Notify(rpc.TopicRelayHosts, rpc.RelayHostsEvent{
 		Seq:   2,
 		Hosts: []rpc.RelayHostInfo{{ID: "dev", Name: "Linux Dev", Online: false}},
-	}); err != nil {
-		t.Fatalf("Notify TopicRelayHosts: %v", err)
+	})
+	if notifyErr != nil && !errors.Is(notifyErr, rpc.ErrConnClosed) {
+		t.Fatalf("Notify TopicRelayHosts: %v", notifyErr)
 	}
 
 	select {
 	case <-cbDone:
 	case <-time.After(3 * time.Second):
+		if !disconnected.Load() && notifyErr != nil {
+			t.Fatalf("Notify TopicRelayHosts: %v", notifyErr)
+		}
 		t.Fatal("deadlock: OnHostsChanged synchronously calling DisconnectHost(parentID) did not return")
 	}
 	waitUntil(t, 3*time.Second, "parent marked offline after callback disconnect", func() bool {
@@ -1201,20 +1207,27 @@ func TestRelayOnHostsChangedSyncCloseDoesNotDeadlock(t *testing.T) {
 	})
 	<-connReady
 
+	// OnHostsChanged synchronously calls mob.Close() on receipt, which can close the peer connection before Notify observes
+	// writeLoop's done signal; ErrConnClosed is acceptable as long as closeDone fires below.
 	connMu.Lock()
 	pc := parentConn
 	connMu.Unlock()
-	if err := pc.Notify(rpc.TopicRelayHosts, rpc.RelayHostsEvent{
+	notifyErr := pc.Notify(rpc.TopicRelayHosts, rpc.RelayHostsEvent{
 		Seq:   2,
 		Hosts: []rpc.RelayHostInfo{{ID: "dev", Name: "Linux Dev", Online: false}},
-	}); err != nil {
+	})
+	if notifyErr != nil && !errors.Is(notifyErr, rpc.ErrConnClosed) {
 		mob.Close()
-		t.Fatalf("Notify TopicRelayHosts: %v", err)
+		t.Fatalf("Notify TopicRelayHosts: %v", notifyErr)
 	}
 
 	select {
 	case <-closeDone:
 	case <-time.After(3 * time.Second):
+		if !closedOnce.Load() && notifyErr != nil {
+			mob.Close()
+			t.Fatalf("Notify TopicRelayHosts: %v", notifyErr)
+		}
 		t.Fatal("deadlock: OnHostsChanged synchronously calling Manager.Close() did not return")
 	}
 }
