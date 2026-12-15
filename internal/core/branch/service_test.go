@@ -394,6 +394,56 @@ func TestPullStrategies(t *testing.T) {
 	}
 }
 
+func TestPullRebaseAutostashesDirtyWorkingTree(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	repo, remote := f.remotePair()
+	target := f.commit(remote, "upstream.txt", "upstream update")
+	f.git(remote, "push", "origin", "main")
+
+	// Unstaged edit to tracked base.txt and staged new file on a branch behind remote.
+	baseFile := filepath.Join(repo, "base.txt")
+	if err := os.WriteFile(baseFile, []byte("local edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stagedFile := filepath.Join(repo, "staged.txt")
+	if err := os.WriteFile(stagedFile, []byte("staged content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.git(repo, "add", "staged.txt")
+
+	result, err := f.service.Pull(t.Context(), repo, model.PullRebase)
+	if err != nil || !result.FastForward || f.head(repo) != target {
+		t.Fatalf("dirty pull --rebase = %+v, err = %v, head = %s, want %s", result, err, f.head(repo), target)
+	}
+	gotBase, err := os.ReadFile(baseFile)
+	if err != nil || string(gotBase) != "local edit\n" {
+		t.Fatalf("base.txt = %q, err = %v", gotBase, err)
+	}
+	gotStaged, err := os.ReadFile(stagedFile)
+	if err != nil || string(gotStaged) != "staged content\n" {
+		t.Fatalf("staged.txt = %q, err = %v", gotStaged, err)
+	}
+	if stashList := f.git(repo, "stash", "list"); stashList != "" {
+		t.Fatalf("expected autostash to drop cleanly, got stash list: %q", stashList)
+	}
+	f.assertState(repo, model.OpNone)
+
+	// When the autostash collides with an incoming upstream change, Pull reports conflicts and keeps the stash.
+	conflictTarget := f.commit(remote, "base.txt", "remote conflicting base")
+	f.git(remote, "push", "origin", "main")
+	conflictRes, err := f.service.Pull(t.Context(), repo, model.PullRebase)
+	if err == nil || !conflictRes.HasConflicts || !slices.Equal(conflictRes.ConflictFiles, []string{"base.txt"}) {
+		t.Fatalf("conflicting autostash pull = %+v, err = %v", conflictRes, err)
+	}
+	if f.head(repo) != conflictTarget {
+		t.Fatalf("head after autostash conflict = %s, want %s", f.head(repo), conflictTarget)
+	}
+	if stashList := f.git(repo, "stash", "list"); stashList == "" {
+		t.Fatal("expected conflicting autostash to be preserved in git stash list")
+	}
+}
+
 func TestPullReportsConflicts(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

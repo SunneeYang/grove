@@ -668,18 +668,18 @@ func (s *Service) Reset(ctx context.Context, repoPath, commitHash string, mode m
 
 func (s *Service) Pull(ctx context.Context, repoPath string, strategy model.PullStrategy) (model.BranchOpResult, error) {
 	result := model.BranchOpResult{Operation: "pull"}
-	var flag string
+	args := []string{"-c", "core.editor=true", "pull"}
 	switch strategy {
 	case model.PullFFOnly:
-		flag = "--ff-only"
+		args = append(args, "--ff-only")
 	case model.PullRebase:
-		flag = "--rebase"
+		args = append(args, "--rebase", "--autostash")
 	case model.PullMerge:
-		flag = "--no-rebase"
+		args = append(args, "--no-rebase")
 	default:
 		return result, fmt.Errorf("unknown pull strategy %q", strategy)
 	}
-	return s.integrate(ctx, repoPath, result, "@{u}", "-c", "core.editor=true", "pull", flag)
+	return s.integrate(ctx, repoPath, result, "@{u}", args...)
 }
 
 func (s *Service) FastForward(ctx context.Context, repoPath, targetRef string) (model.BranchOpResult, error) {
@@ -885,6 +885,12 @@ func (s *Service) run(ctx context.Context, repoPath string, result model.BranchO
 			err = fmt.Errorf("%s has unresolved conflicts in %d file(s): %w", result.Operation, len(state.ConflictFiles), err)
 		} else {
 			err = fmt.Errorf("%s failed: %w", result.Operation, err)
+		}
+	} else if result.Operation == "pull" {
+		// git pull --rebase --autostash exits 0 even when reapplying the autostash conflicts.
+		if state, stateErr := s.OperationState(ctx, repoPath); stateErr == nil && state.HasConflicts {
+			result.HasConflicts, result.ConflictFiles = true, state.ConflictFiles
+			err = fmt.Errorf("pull reapplied autostash with unresolved conflicts in %d file(s); your local changes are saved in stash", len(state.ConflictFiles))
 		}
 	}
 	s.publishOperation(repoPath, err)
