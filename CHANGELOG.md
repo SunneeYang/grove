@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.2
+
+- Fix VS Code extension blank Settings panel by unwrapping nested `auth.credentialsList` helper payloads, normalizing `RemoteSettingsView` arrays/hosts, and adding recoverable root and modal `ErrorBoundary` wrappers.
+- Add persisted pointer-capture and keyboard `SplitResizer` dividers across all six VS Code workbench panes, with aligned narrow-viewport bounds and wrapping headers.
+- Align VS Code `Local Changes` with Desktop's layout: move Commit Dock beneath the right diff pane (kept mounted on clean working trees so `Amend` still works), add a file filter bar, and render a deduplicated inline `Conflicts` group excluded from bulk stage/discard.
+- Fix VS Code cross-host/context safety and workflow bugs: checkout `needs_stash` / `held_by_worktree` handling, conflict-response detection, `gitOnly` `config.save` & `Git.GitPath` wiring, per-item `hostId` on All Hosts batch results, SSH terminal quoting, native diff `EMPTY`/rename URIs, sidecar framing/restart coalescing, and table/image/semantic diff lens rendering.
+- Keep all Grove surfaces (`Desktop GUI`, `Mobile`, `CLI/TUI`, `Linux Remote Agent`, and `VS Code`) synchronized on `v0.8.2` so SSH agent auto-bootstrap and remote version checks stay aligned; fix intermittent `ErrConnClosed` race in `internal/remote/runtime` sync-close relay tests.
+
 ## 0.8.1
 
 - Fix wrapped table diff cells with long unbroken values (e.g. `~`-delimited config arrays) clipping vertically in Desktop GUI.

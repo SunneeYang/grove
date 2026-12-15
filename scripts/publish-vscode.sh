@@ -5,11 +5,11 @@ set -euo pipefail
 # VS Code Marketplace and/or Open VSX via GitHub Actions OIDC Trusted Publishing.
 #
 # Usage:
-#   scripts/publish-vscode.sh [--publish marketplace|openvsx|all] [--dir dist/release-v0.8.1]
+#   scripts/publish-vscode.sh [--publish marketplace|openvsx|all] [--dir dist/release-v0.8.2]
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 EXT_DIR="$ROOT_DIR/extensions/vscode"
-VERSION="${VERSION:-0.8.1}"
+VERSION="${VERSION:-0.8.2}"
 RELEASE_DIR="${RELEASE_DIR:-$ROOT_DIR/dist/release-v${VERSION}}"
 PUBLISH_TARGET=""
 

@@ -2,7 +2,7 @@
   "name": "grove-git",
   "displayName": "Grove — Git & Worktree Workbench",
   "description": "Manage Git repos and worktrees across machines with Commit Graph, Excel/CSV & image diffs, AST semantic diff, and Git Flow.",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "publisher": "sunneeyang",
   "license": "MIT",
   "homepage": "https://github.com/SunneeYang/grove#readme",
