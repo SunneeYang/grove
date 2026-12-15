@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { WarnTriangleIcon } from '../icons/GroveIcons';
 import { useEffectiveRepoPath, useWorkbenchSlice } from '../store/useWorkbenchStore';
-import { confirmAction, notify, openMergeEditor, rpc } from '../vscodeApi';
+import { confirmAction, getBranchOpConflict, notify, openMergeEditor, rpc } from '../vscodeApi';
 
 export interface ConflictBannerProps {
   onRefresh: () => void;
@@ -22,8 +22,13 @@ export function ConflictBanner({ onRefresh }: ConflictBannerProps) {
   async function handleContinue() {
     setBusy('continue');
     try {
-      await rpc('branch.continueOp', { repoPath });
-      notify('info', `Continued ${op?.Kind || 'operation'}`);
+      const res = await rpc('branch.continueOp', { repoPath });
+      const conflict = getBranchOpConflict(res);
+      if (conflict) {
+        notify('warn', `Continue ${op?.Kind || 'operation'} paused with merge conflicts`, conflict.detail);
+      } else {
+        notify('info', `Continued ${op?.Kind || 'operation'}`);
+      }
       onRefresh();
     } catch (err) {
       notify('error', 'Continue failed', err instanceof Error ? err.message : String(err));
@@ -58,7 +63,7 @@ export function ConflictBanner({ onRefresh }: ConflictBannerProps) {
         <strong style={{ fontSize: 11.5 }}>{opLabel} in progress</strong>
         {progress && progress.Total ? (
           <span className="g-mono">
-            ({progress.Current ?? 0}/{progress.Total})
+            ({progress.Step ?? progress.Current ?? 0}/{progress.Total})
           </span>
         ) : null}
         {conflicts.length > 0 ? (

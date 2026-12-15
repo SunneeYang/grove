@@ -2076,3 +2076,82 @@ func TestServeRemoteMultiRootsPeerAndSSH(t *testing.T) {
 		t.Fatalf("expected SSH sidebar-owned fields preserved on remote.saveHost, got %+v", saveHostRes.Host)
 	}
 }
+
+func TestServeConfigSaveGitOnly(t *testing.T) {
+	w := newTestWorkspace(t)
+	client := startTestServe(t, w.configPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+
+	client.call("workspace.setRepoSort", map[string]any{"mode": "active"}, nil)
+	client.call("workspace.togglePinRepo", map[string]any{"repoPath": w.dirty}, nil)
+	client.call("remote.saveHost", map[string]any{
+		"host": map[string]any{
+			"name":      "Keep Me",
+			"kind":      "ssh",
+			"enabled":   false,
+			"sshTarget": "dev@keep-me",
+			"roots":     []string{"/srv/keep"},
+		},
+	}, nil)
+
+	var beforeRes struct {
+		Config config.Config `json:"config"`
+	}
+	client.call("config.get", map[string]any{}, &beforeRes)
+	beforeRes.Config.MaxScanDepth = 7
+	client.call("config.save", map[string]any{"config": beforeRes.Config}, nil)
+
+	var afterRes struct {
+		Config config.Config `json:"config"`
+	}
+	client.call("config.save", map[string]any{
+		"gitOnly": true,
+		"config": config.Config{
+			Roots:        []string{},
+			Hosts:        []config.HostConfig{},
+			MaxScanDepth: 1,
+			Git: config.GitConfig{
+				Source:     config.GitSourceCustom,
+				GitPath:    "/opt/custom/bin/git",
+				SSHKeyPath: "/home/dev/.ssh/id_ed25519",
+			},
+		},
+	}, &afterRes)
+
+	if afterRes.Config.Git.Source != config.GitSourceCustom || afterRes.Config.Git.GitPath != "/opt/custom/bin/git" {
+		t.Fatalf("expected Git updated, got %+v", afterRes.Config.Git)
+	}
+	if !slices.Equal(afterRes.Config.Roots, beforeRes.Config.Roots) {
+		t.Fatalf("gitOnly clobbered Roots: got %v want %v", afterRes.Config.Roots, beforeRes.Config.Roots)
+	}
+	if len(afterRes.Config.Hosts) != 1 || afterRes.Config.Hosts[0].SSHTarget != "dev@keep-me" {
+		t.Fatalf("gitOnly clobbered Hosts: %+v", afterRes.Config.Hosts)
+	}
+	if afterRes.Config.MaxScanDepth != 7 || afterRes.Config.UI.RepoSort != config.RepoSortActive {
+		t.Fatalf("gitOnly clobbered MaxScanDepth/UI: depth=%d sort=%q", afterRes.Config.MaxScanDepth, afterRes.Config.UI.RepoSort)
+	}
+	if !slices.Contains(afterRes.Config.Groups.PinnedRepos, w.dirty) {
+		t.Fatalf("gitOnly clobbered PinnedRepos: %+v", afterRes.Config.Groups.PinnedRepos)
+	}
+
+	reloaded, err := config.Load(w.configPath)
+	if err != nil {
+		t.Fatalf("reload config.toml: %v", err)
+	}
+	if reloaded.Git.Source != config.GitSourceCustom || reloaded.Git.GitPath != "/opt/custom/bin/git" || len(reloaded.Hosts) != 1 || reloaded.MaxScanDepth != 7 {
+		t.Fatalf("unexpected persisted config after gitOnly save: %+v", reloaded)
+	}
+
+	// Custom source with empty GitPath must still be rejected.
+	bad := client.callRaw("config.save", map[string]any{
+		"gitOnly": true,
+		"config":  config.Config{Git: config.GitConfig{Source: config.GitSourceCustom}},
+	})
+	if bad.Error == nil {
+		t.Fatal("expected error for custom git source with empty git_path")
+	}
+}

@@ -4,16 +4,21 @@ import { CommitGraphStage } from './components/CommitGraphStage';
 import { CompareStage } from './components/CompareStage';
 import { ConflictBanner } from './components/ConflictBanner';
 import { ControlSettingsPanel } from './components/ControlSettingsPanel';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { GitFlowDialog } from './components/GitFlowDialog';
 import { HealthDialog } from './components/HealthDialog';
 import { RepoNavigator } from './components/RepoNavigator';
 import { TopToolbar } from './components/TopToolbar';
+import { useDismiss, useFocusTrap } from './components/useDismiss';
 import { WarnTriangleIcon } from './icons/GroveIcons';
 import { DiffLensRouter } from './lenses/DiffLensRouter';
 import {
   emptyModeTargets,
   getWorkbenchState,
+  hydratePaneSizes,
   isWorkingTreeTarget,
+  makeContextKey,
+  makeDiffTargetKey,
   normalizeRepoPath,
   patchWorkbenchState,
   updateDiffOptions,
@@ -25,16 +30,13 @@ import type {
   FileDiff,
   InitMessage,
   RepoSnapshot,
+  TableReloadOptions,
 } from './types';
 import { isAbortError, onHostMessage, rpc, sendReady } from './vscodeApi';
 
 const REPO_CHANGED_DEBOUNCE_MS = 120;
 
 const normalizePath = normalizeRepoPath;
-
-function makeContextKey(hostId?: string, repoPath?: string, worktreePath?: string): string {
-  return `${hostId || 'local'}\0${normalizePath(worktreePath || repoPath)}`;
-}
 
 export function App() {
   const init = useWorkbenchSlice('init');
@@ -58,7 +60,34 @@ export function App() {
   const effectivePath = worktreePath || repoPath;
 
   const [refreshTick, setRefreshTick] = useState(0);
-  const [tableOpts, setTableOpts] = useState<{ tableFormat?: string; tableKeyColumn?: string }>({});
+  const tableOptsScope = makeDiffTargetKey(hostId, effectivePath, selectedTarget);
+  const [tableOptsState, setTableOptsState] = useState<{
+    scope: string;
+    opts: TableReloadOptions;
+  }>({ scope: '', opts: {} });
+  const [rawFetchedScope, setRawFetchedScope] = useState('');
+  const tableOpts: TableReloadOptions =
+    tableOptsState.scope === tableOptsScope ? tableOptsState.opts : {};
+  const wantFullFile = diffOptions.fullFile || Boolean(tableOpts.requestRaw);
+  const tableRawLoading =
+    Boolean(tableOpts.requestRaw) && !diff?.Raw && rawFetchedScope !== tableOptsScope;
+  const setTableOpts = useCallback(
+    (opts: TableReloadOptions) => {
+      setTableOptsState({ scope: tableOptsScope, opts });
+    },
+    [tableOptsScope],
+  );
+  const closeAuthModal = useCallback(() => patchWorkbenchState({ authModalOpen: false }), []);
+  const authModalRef = useRef<HTMLDivElement>(null);
+  useDismiss(authModalOpen, closeAuthModal);
+  useFocusTrap(authModalOpen, authModalRef);
+
+  useEffect(() => {
+    setTableOptsState((prev) =>
+      prev.scope && prev.scope !== tableOptsScope ? { scope: '', opts: {} } : prev,
+    );
+    setRawFetchedScope((prev) => (prev && prev !== tableOptsScope ? '' : prev));
+  }, [tableOptsScope]);
   const snapshotAbortRef = useRef<AbortController | null>(null);
   const diffAbortRef = useRef<AbortController | null>(null);
   const diffRequestIdRef = useRef<string | null>(null);
@@ -159,10 +188,17 @@ export function App() {
           }
         : null;
 
+      const prev = getWorkbenchState();
       const needsInitialLoad =
         msg.view === 'workbench' &&
         !msg.initialSnapshot &&
         Boolean(msg.worktreePath || msg.repoPath);
+      const sameWorkbenchTarget =
+        needsInitialLoad &&
+        prev.init?.view === msg.view &&
+        (prev.hostId || 'local') === (msg.hostId || 'local') &&
+        normalizePath(prev.repoPath) === normalizePath(msg.repoPath) &&
+        normalizePath(prev.worktreePath) === normalizePath(msg.worktreePath);
       prevDiffTargetKeyRef.current = '';
       patchWorkbenchState({
         init: msg,
@@ -191,6 +227,7 @@ export function App() {
         diffLoading: false,
         diffEnhancing: false,
         diffError: null,
+        gitFlowDialog: null,
       });
 
       if (msg.initialSnapshot) {
@@ -199,6 +236,9 @@ export function App() {
         applySnapshot(msg.initialSnapshot, msg);
       } else {
         prefetchedKeyRef.current = null;
+        if (sameWorkbenchTarget) {
+          setRefreshTick((n) => n + 1);
+        }
       }
     },
     [applySnapshot],
@@ -279,6 +319,7 @@ export function App() {
               diffLoading: false,
               diffEnhancing: false,
               diffError: null,
+              gitFlowDialog: null,
             });
           }
           setRefreshTick((n) => n + 1);
@@ -315,6 +356,7 @@ export function App() {
       }
     });
 
+    hydratePaneSizes();
     sendReady();
     return () => {
       if (repoChangedTimerRef.current !== null) {
@@ -413,22 +455,21 @@ export function App() {
           ? 'commit'
           : 'working';
 
-    const targetKey = [
-      hostId || 'local',
-      normalizePath(effectivePath),
-      selectedTarget.filePath,
-      selectedTarget.staged ? '1' : '0',
-      selectedTarget.commitHash ?? '',
-      selectedTarget.refA ?? '',
-      selectedTarget.refB ?? '',
-      selectedTarget.stashRef ?? '',
-    ].join('\0');
+    const targetKey = makeDiffTargetKey(hostId, effectivePath, selectedTarget);
     const isSameTarget =
       targetKey === prevDiffTargetKeyRef.current && Boolean(getWorkbenchState().diff);
     prevDiffTargetKeyRef.current = targetKey;
 
+    if (wantFullFile && !getWorkbenchState().diff?.Raw) {
+      setRawFetchedScope((prev) => (prev === targetKey ? '' : prev));
+    }
+
     if (isSameTarget) {
-      patchWorkbenchState({ diffLoading: false, diffEnhancing: false, diffError: null });
+      patchWorkbenchState({
+        diffLoading: Boolean(tableOpts.requestRaw) && !getWorkbenchState().diff?.Raw,
+        diffEnhancing: false,
+        diffError: null,
+      });
     } else {
       patchWorkbenchState({ diff: null, diffLoading: true, diffEnhancing: false, diffError: null });
     }
@@ -458,10 +499,11 @@ export function App() {
         stashRef: selectedTarget.stashRef,
         ignoreWhitespace: diffOptions.ignoreWhitespace,
         contextLines: diffOptions.fullFile ? 999999 : diffOptions.contextLines,
-        fullFile: diffOptions.fullFile,
+        fullFile: wantFullFile,
         highlight: true,
         format: tableOpts.tableFormat,
-        keys: tableOpts.tableKeyColumn ? [tableOpts.tableKeyColumn] : undefined,
+        keys: !tableOpts.alignByRow && tableOpts.tableKeyColumn ? [tableOpts.tableKeyColumn] : undefined,
+        alignByRow: Boolean(tableOpts.alignByRow),
       },
       ctrl.signal,
       (id) => {
@@ -475,6 +517,9 @@ export function App() {
         }
         if (ctrl.signal.aborted) return;
         const fileDiff = res && 'diff' in res && res.diff ? res.diff : (res as FileDiff);
+        if (wantFullFile) {
+          setRawFetchedScope(targetKey);
+        }
         patchWorkbenchState({ diff: fileDiff, diffLoading: false, diffEnhancing: false });
       })
       .catch((err) => {
@@ -482,6 +527,9 @@ export function App() {
           diffRequestIdRef.current = null;
         }
         if (isAbortError(err)) return;
+        if (wantFullFile) {
+          setRawFetchedScope(targetKey);
+        }
         patchWorkbenchState({
           diffLoading: false,
           diffEnhancing: false,
@@ -508,8 +556,10 @@ export function App() {
     diffOptions.ignoreWhitespace,
     diffOptions.contextLines,
     diffOptions.fullFile,
+    wantFullFile,
     tableOpts.tableFormat,
     tableOpts.tableKeyColumn,
+    tableOpts.alignByRow,
     refreshTick,
   ]);
 
@@ -549,6 +599,8 @@ export function App() {
           enhancing={diffEnhancing}
           error={diffError}
           options={diffOptions}
+          tableOptions={tableOpts}
+          rawLoading={tableRawLoading}
           onUpdateOptions={updateDiffOptions}
           onReloadOptions={setTableOpts}
           onRefresh={triggerRefresh}
@@ -581,7 +633,7 @@ export function App() {
       ) : null}
 
       <div className="g-body">
-        {railOpen ? <RepoNavigator onRefresh={triggerRefresh} /> : null}
+        {railOpen ? <RepoNavigator key={currentContextKey} onRefresh={triggerRefresh} /> : null}
 
         <main className="g-stage" aria-label="Main Stage">
           {(mode === 'changes' || mode === 'graph') && !hasCurrentSnapshot ? (
@@ -599,11 +651,26 @@ export function App() {
               </div>
             )
           ) : mode === 'changes' ? (
-            <ChangesStage onRefresh={triggerRefresh} onReloadDiffOptions={setTableOpts} />
+            <ChangesStage
+              onRefresh={triggerRefresh}
+              tableOptions={tableOpts}
+              rawLoading={tableRawLoading}
+              onReloadDiffOptions={setTableOpts}
+            />
           ) : mode === 'graph' ? (
-            <CommitGraphStage onRefresh={triggerRefresh} onReloadDiffOptions={setTableOpts} />
+            <CommitGraphStage
+              onRefresh={triggerRefresh}
+              tableOptions={tableOpts}
+              rawLoading={tableRawLoading}
+              onReloadDiffOptions={setTableOpts}
+            />
           ) : (
-            <CompareStage onRefresh={triggerRefresh} onReloadDiffOptions={setTableOpts} />
+            <CompareStage
+              onRefresh={triggerRefresh}
+              tableOptions={tableOpts}
+              rawLoading={tableRawLoading}
+              onReloadDiffOptions={setTableOpts}
+            />
           )}
         </main>
       </div>
@@ -616,17 +683,20 @@ export function App() {
           className="g-backdrop"
           role="dialog"
           aria-modal="true"
-          onClick={() => patchWorkbenchState({ authModalOpen: false })}
+          onClick={closeAuthModal}
         >
           <div
+            ref={authModalRef}
             className="g-modal"
             style={{ maxWidth: 740, height: '85vh' }}
             onClick={(e) => e.stopPropagation()}
           >
-            <ControlSettingsPanel
-              initialTab="auth"
-              onClose={() => patchWorkbenchState({ authModalOpen: false })}
-            />
+            <ErrorBoundary title="Settings failed to render" onClose={closeAuthModal}>
+              <ControlSettingsPanel
+                initialTab="auth"
+                onClose={closeAuthModal}
+              />
+            </ErrorBoundary>
           </div>
         </div>
       ) : null}

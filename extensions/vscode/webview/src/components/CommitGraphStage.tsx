@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { BranchIcon, ExternalIcon, SearchIcon } from '../icons/GroveIcons';
 import { DiffLensRouter } from '../lenses/DiffLensRouter';
@@ -6,19 +6,29 @@ import {
   getWorkbenchState,
   patchWorkbenchState,
   updateDiffOptions,
+  updatePaneSizes,
   useEffectiveRepoPath,
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
-import type { CommitGraphRow, CommitItem, FileChange } from '../types';
-import { isAbortError, notify, openWorkingFile, rpc } from '../vscodeApi';
+import type { CommitGraphRow, CommitItem, FileChange, TableReloadOptions } from '../types';
+import { getBranchOpConflict, isAbortError, notify, openWorkingFile, rpc } from '../vscodeApi';
+import { ratioToPercent, SplitResizer } from './SplitResizer';
 
 export interface CommitGraphStageProps {
   onRefresh: () => void;
-  onReloadDiffOptions: (opts: { tableFormat?: string; tableKeyColumn?: string }) => void;
+  tableOptions?: TableReloadOptions;
+  rawLoading?: boolean;
+  onReloadDiffOptions: (opts: TableReloadOptions) => void;
 }
 
 const LANE_PITCH = 13;
 const ROW_HEIGHT = 24;
+const COMMIT_ROW_MIN_TEXT_PX = 440;
+const SEARCH_DEBOUNCE_MS = 200;
+
+function commitGraphWidth(lanes: number): number {
+  return Math.max(40, lanes * LANE_PITCH + 14);
+}
 
 function laneColorVar(colorIdx: number): string {
   return `var(--g-lane-${((colorIdx % 8) + 8) % 8})`;
@@ -32,7 +42,7 @@ function CommitGraphCell({
   maxLanes: number;
 }) {
   const lanes = Math.max(1, maxLanes, graph ? Math.max(graph.ActiveLanes || 0, graph.Lane + 1) : 1);
-  const width = Math.max(40, Math.min(196, lanes * LANE_PITCH + 14));
+  const width = commitGraphWidth(lanes);
   if (!graph) return <div style={{ width, flexShrink: 0 }} />;
   const cy = ROW_HEIGHT / 2;
   const cx = (lane: number) => 10 + lane * LANE_PITCH;
@@ -99,6 +109,8 @@ function CommitGraphCell({
 
 export function CommitGraphStage({
   onRefresh,
+  tableOptions,
+  rawLoading,
   onReloadDiffOptions,
 }: CommitGraphStageProps) {
   const repoPath = useEffectiveRepoPath();
@@ -114,12 +126,15 @@ export function CommitGraphStage({
   const diffEnhancing = useWorkbenchSlice('diffEnhancing');
   const diffError = useWorkbenchSlice('diffError');
   const diffOptions = useWorkbenchSlice('diffOptions');
+  const paneSizes = useWorkbenchSlice('paneSizes');
 
   const [sortOrder, setSortOrder] = useState<'date' | 'topo'>('date');
   const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [commits, setCommits] = useState<CommitItem[]>(() => snapshot?.Commits ?? []);
   const [hasMore, setHasMore] = useState(() => Boolean(snapshot?.HasMore));
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [listRetryTick, setListRetryTick] = useState(0);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
@@ -129,6 +144,10 @@ export function CommitGraphStage({
   const [filesRetryTick, setFilesRetryTick] = useState(0);
 
   const listRef = useRef<HTMLDivElement>(null);
+  const splitVRef = useRef<HTMLDivElement>(null);
+  const topPaneRef = useRef<HTMLDivElement>(null);
+  const detailSplitRef = useRef<HTMLDivElement>(null);
+  const filesPaneRef = useRef<HTMLDivElement>(null);
   const commitsRef = useRef<CommitItem[]>(commits);
   const prevRepoRef = useRef<string>(repoPath);
   const prevHostRef = useRef<string>(hostId);
@@ -148,20 +167,30 @@ export function CommitGraphStage({
   }, [commits]);
 
   useEffect(() => {
-    // Invalidate any in-flight pagination when query, sort, repo, host, or mount lifecycle changes.
+    if (!query.trim()) {
+      setDebouncedQuery('');
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedQuery(query), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  const invalidateLoadMore = useCallback(() => {
     loadMoreGenRef.current += 1;
     loadMoreAbortRef.current?.abort();
     loadMoreAbortRef.current = null;
-    return () => {
-      loadMoreGenRef.current += 1;
-      loadMoreAbortRef.current?.abort();
-      loadMoreAbortRef.current = null;
-    };
-  }, [repoPath, hostId, sortOrder, query]);
+    setLoadingMore(false);
+  }, []);
+
+  useEffect(() => {
+    // Invalidate any in-flight pagination when query, debouncedQuery, sort, repo, host, or mount lifecycle changes.
+    invalidateLoadMore();
+    return invalidateLoadMore;
+  }, [repoPath, hostId, sortOrder, query, debouncedQuery, invalidateLoadMore]);
 
   useEffect(() => {
     if (!repoPath) return;
-    const trimmed = query.trim();
+    const trimmed = debouncedQuery.trim();
 
     // Default view consumes snapshot.Commits directly — zero redundant history.listCommits waterfall
     // and live ref updates after Push / Commit / Pull / Git Flow / watcher.
@@ -188,11 +217,12 @@ export function CommitGraphStage({
       const next = preserveTail
         ? [...snapCommits, ...prev.slice(snapCommits.length)]
         : snapCommits;
-      commitsRef.current = next;
-      setCommits(next);
       if (!preserveTail) {
+        invalidateLoadMore();
         setHasMore(snapHasMore);
       }
+      commitsRef.current = next;
+      setCommits(next);
       setLoading(false);
 
       const curSelected = getWorkbenchState().selectedCommit;
@@ -210,6 +240,7 @@ export function CommitGraphStage({
     prevRepoRef.current = repoPath;
     prevHostRef.current = hostId;
     prevDefaultViewRef.current = false;
+    invalidateLoadMore();
     const ctrl = new AbortController();
     setLoading(true);
     setListError(null);
@@ -222,11 +253,13 @@ export function CommitGraphStage({
     )
       .then((res) => {
         if (ctrl.signal.aborted) return;
+        invalidateLoadMore();
         const items = Array.isArray(res) ? res : (res?.commits ?? res?.items ?? []);
         commitsRef.current = items;
         setCommits(items);
         setHasMore(Array.isArray(res) ? items.length >= 200 : Boolean(res?.hasMore));
         setListError(null);
+        setLoading(false);
         const curSelected = getWorkbenchState().selectedCommit;
         if (curSelected) {
           const matched = items.find((c) => c.Hash === curSelected.Hash);
@@ -241,6 +274,7 @@ export function CommitGraphStage({
         if (!ctrl.signal.aborted && !isAbortError(err)) {
           const msg = err instanceof Error ? err.message : String(err);
           setListError(msg);
+          setLoading(false);
           notify('error', 'Load commits failed', msg);
         }
       })
@@ -251,13 +285,17 @@ export function CommitGraphStage({
       });
 
     return () => ctrl.abort();
-  }, [repoPath, hostId, sortOrder, query, snapshot, snapshotRevision, listRetryTick]);
+  }, [repoPath, hostId, sortOrder, debouncedQuery, snapshot, snapshotRevision, listRetryTick, invalidateLoadMore]);
 
   useEffect(() => {
     if (!repoPath || !selectedCommit) {
       setCommitFiles([]);
       setFilesError(null);
       return;
+    }
+    const prevTarget = getWorkbenchState().selectedTarget;
+    if (prevTarget && prevTarget.commitHash !== selectedCommit.Hash) {
+      patchWorkbenchState({ selectedTarget: null });
     }
     const ctrl = new AbortController();
     setFilesLoading(true);
@@ -303,14 +341,16 @@ export function CommitGraphStage({
     return () => ctrl.abort();
   }, [repoPath, selectedCommit?.Hash, filesRetryTick]);
 
+  const searchPending = query.trim() !== debouncedQuery.trim();
+
   async function loadMore() {
-    if (!repoPath || loading) return;
+    if (!repoPath || loading || loadingMore || query.trim() !== debouncedQuery.trim()) return;
     loadMoreAbortRef.current?.abort();
     const ctrl = new AbortController();
     loadMoreAbortRef.current = ctrl;
     const gen = ++loadMoreGenRef.current;
 
-    const trimmed = query.trim();
+    const trimmed = debouncedQuery.trim();
     const method = trimmed ? 'history.searchCommits' : 'history.listCommits';
     const params: Record<string, unknown> = {
       repoPath,
@@ -322,7 +362,7 @@ export function CommitGraphStage({
       params.query = trimmed;
     }
 
-    setLoading(true);
+    setLoadingMore(true);
     setLoadMoreError(null);
     try {
       const res = await rpc<{ commits?: CommitItem[]; items?: CommitItem[]; hasMore?: boolean } | CommitItem[]>(
@@ -346,7 +386,7 @@ export function CommitGraphStage({
         if (loadMoreAbortRef.current === ctrl) {
           loadMoreAbortRef.current = null;
         }
-        setLoading(false);
+        setLoadingMore(false);
       }
     }
   }
@@ -362,13 +402,24 @@ export function CommitGraphStage({
         return;
       }
     }
-    patchWorkbenchState({ selectedCommit: commit });
+    const curTarget = getWorkbenchState().selectedTarget;
+    patchWorkbenchState({
+      selectedCommit: commit,
+      ...(selectedCommit?.Hash !== commit.Hash && curTarget && curTarget.commitHash !== commit.Hash
+        ? { selectedTarget: null }
+        : {}),
+    });
   }
 
   async function handleCherryPick(commit: CommitItem) {
     try {
-      await rpc('branch.cherryPick', { repoPath, commitHash: commit.Hash });
-      notify('info', `Cherry-picked ${commit.ShortHash}`);
+      const res = await rpc('branch.cherryPick', { repoPath, commitHash: commit.Hash });
+      const conflict = getBranchOpConflict(res);
+      if (conflict) {
+        notify('warn', `Cherry-pick ${commit.ShortHash} paused with merge conflicts`, conflict.detail);
+      } else {
+        notify('info', `Cherry-picked ${commit.ShortHash}`);
+      }
       onRefresh();
     } catch (err) {
       notify('error', 'Cherry-pick failed', err instanceof Error ? err.message : String(err));
@@ -400,9 +451,19 @@ export function CommitGraphStage({
   });
 
   return (
-    <div className="g-split-v">
+    <div ref={splitVRef} className="g-split-v">
       {/* Top 52%: 8-lane Virtualized Commit Graph */}
-      <div style={{ flex: '1 1 52%', minHeight: 160, display: 'flex', flexDirection: 'column', borderBottom: '1px solid var(--g-border-strong)' }}>
+      <div
+        ref={topPaneRef}
+        style={{
+          flex: `0 0 ${ratioToPercent(paneSizes.graphTopRatio)}`,
+          minHeight: 'min(140px, 50%)',
+          maxHeight: 'calc(100% - min(140px, 50%))',
+          display: 'flex',
+          flexDirection: 'column',
+          borderBottom: '1px solid var(--g-border-strong)',
+        }}
+      >
         <div className="g-lens-bar">
           <div className="g-toolbar-group" style={{ gap: 8 }}>
             <div className="g-segmented" role="group" aria-label="Commit sort order">
@@ -456,7 +517,14 @@ export function CommitGraphStage({
           ) : commits.length === 0 ? (
             <div className="g-empty">No commits found.</div>
           ) : (
-            <div style={{ height: rowVirtualizer.getTotalSize(), position: 'relative' }}>
+            <div
+              style={{
+                height: rowVirtualizer.getTotalSize(),
+                position: 'relative',
+                width: '100%',
+                minWidth: commitGraphWidth(maxLanes) + COMMIT_ROW_MIN_TEXT_PX,
+              }}
+            >
               {rowVirtualizer.getVirtualItems().map((vItem) => {
                 if (vItem.index >= commits.length) {
                   return (
@@ -480,8 +548,13 @@ export function CommitGraphStage({
                           Load more failed: {loadMoreError}
                         </span>
                       ) : null}
-                      <button type="button" className="g-toolbar-btn" onClick={loadMore} disabled={loading}>
-                        {loading ? 'Loading...' : loadMoreError ? 'Retry' : 'Load More Commits'}
+                      <button
+                        type="button"
+                        className="g-toolbar-btn"
+                        onClick={loadMore}
+                        disabled={loading || loadingMore || searchPending}
+                      >
+                        {loadingMore ? 'Loading...' : loadMoreError ? 'Retry' : 'Load More Commits'}
                       </button>
                     </div>
                   );
@@ -533,8 +606,31 @@ export function CommitGraphStage({
         </div>
       </div>
 
+      <SplitResizer
+        orientation="horizontal"
+        mode="ratio"
+        label="Resize commit graph and details"
+        value={paneSizes.graphTopRatio}
+        min={140}
+        minOther={140}
+        containerRef={splitVRef}
+        onPreview={(ratio) => {
+          if (topPaneRef.current) {
+            topPaneRef.current.style.flexBasis = ratioToPercent(ratio);
+          }
+        }}
+        onCommit={(ratio) => updatePaneSizes({ graphTopRatio: ratio })}
+      />
+
       {/* Bottom 48%: Commit Detail Drawer + Inline Diff Lens */}
-      <div style={{ flex: '1 1 48%', minHeight: 160, display: 'flex', flexDirection: 'column' }}>
+      <div
+        style={{
+          flex: '1 1 0',
+          minHeight: 'min(140px, 50%)',
+          display: 'flex',
+          flexDirection: 'column',
+        }}
+      >
         {selectedCommit ? (
           <>
             <div className="g-subheader" style={{ background: 'var(--g-bg-panel)' }}>
@@ -564,8 +660,15 @@ export function CommitGraphStage({
               </div>
             </div>
 
-            <div className="g-split-h">
-              <div className="g-files-pane" style={{ width: 224 }}>
+            <div ref={detailSplitRef} className="g-split-h">
+              <div
+                ref={filesPaneRef}
+                className="g-files-pane"
+                style={{
+                  width: paneSizes.graphFilesWidth,
+                  maxWidth: 'min(480px, calc(100% - 160px))',
+                }}
+              >
                 <div style={{ padding: '4px 8px', fontSize: 10.5, fontWeight: 600, color: 'var(--g-fg-3)' }}>
                   FILES ({commitFiles.length})
                 </div>
@@ -624,15 +727,33 @@ export function CommitGraphStage({
                 </div>
               </div>
 
+              <SplitResizer
+                orientation="vertical"
+                label="Resize commit files pane"
+                value={paneSizes.graphFilesWidth}
+                min={160}
+                max={480}
+                minOther={160}
+                containerRef={detailSplitRef}
+                onPreview={(px) => {
+                  if (filesPaneRef.current) {
+                    filesPaneRef.current.style.width = `${px}px`;
+                  }
+                }}
+                onCommit={(px) => updatePaneSizes({ graphFilesWidth: Math.round(px) })}
+              />
+
               <div className="g-diff-pane">
                 <DiffLensRouter
                   repoPath={repoPath}
-                  target={selectedTarget}
+                  target={selectedTarget?.commitHash === selectedCommit.Hash ? selectedTarget : null}
                   diff={diff}
                   loading={diffLoading}
                   enhancing={diffEnhancing}
                   error={diffError}
                   options={diffOptions}
+                  tableOptions={tableOptions}
+                  rawLoading={rawLoading}
                   onUpdateOptions={updateDiffOptions}
                   onReloadOptions={onReloadDiffOptions}
                   onRefresh={onRefresh}

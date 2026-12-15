@@ -1,7 +1,7 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { LensKind } from '../shared/protocol.js';
-import { GROVE_GIT_SCHEME, parseGroveGitUri } from './contentProvider.js';
+import { GROVE_GIT_SCHEME, parseGroveGitUri, type GroveGitUriQuery } from './contentProvider.js';
 import {
   findOwningRepoForPath,
   isRemoteHostId,
@@ -146,65 +146,148 @@ function openLensFromCommand(
   workbench.openLensPanel(target);
 }
 
-function resolveActiveDiffOrFileTarget(
+function isPseudoRef(ref: string): boolean {
+  return ref === 'HEAD' || ref === 'INDEX' || ref === 'EMPTY' || ref === 'WORKTREE';
+}
+
+function stripParentSuffix(ref: string): string {
+  return ref.endsWith('^') && ref.length > 1 ? ref.slice(0, -1) : ref;
+}
+
+function buildGroveBase(
+  kind: LensKind,
+  fleet: FleetTreeProvider,
+  repoPath: string,
+  filePath: string,
+  hostId?: string,
+): LensPanelTarget {
+  const host = hostId ? fleet.getHost(hostId) : undefined;
+  return {
+    kind,
+    ...(hostId && isRemoteHostId(hostId)
+      ? { hostId, ...(host?.meta.name ? { hostName: host.meta.name } : {}) }
+      : {}),
+    repoPath,
+    worktreePath: repoPath,
+    repoName: remoteBasename(repoPath),
+    filePath,
+  };
+}
+
+function resolveMetadataTarget(
+  base: LensPanelTarget,
+  meta: GroveGitUriQuery,
+): LensPanelTarget | undefined {
+  if (meta.diffMode === 'staged') {
+    return { ...base, staged: true };
+  }
+  if (meta.diffMode === 'working') {
+    return { ...base, staged: false };
+  }
+  if (meta.diffMode === 'commit' && meta.commitHash && !isPseudoRef(meta.commitHash)) {
+    return { ...base, commitHash: meta.commitHash };
+  }
+  if (
+    meta.diffMode === 'range' &&
+    meta.refA &&
+    meta.refB &&
+    meta.refA !== 'EMPTY' &&
+    meta.refB !== 'EMPTY'
+  ) {
+    return { ...base, refA: meta.refA, refB: meta.refB };
+  }
+  return undefined;
+}
+
+function resolveTargetFromGrovePair(
+  left: GroveGitUriQuery,
+  right: GroveGitUriQuery,
+  kind: LensKind,
+  fleet: FleetTreeProvider,
+): LensPanelTarget | undefined {
+  const repoPath = left.repoPath || right.repoPath;
+  if (!repoPath) {
+    return undefined;
+  }
+  const base = buildGroveBase(
+    kind,
+    fleet,
+    repoPath,
+    right.filePath || left.filePath,
+    left.hostId ?? right.hostId,
+  );
+  const fromMeta = resolveMetadataTarget(base, right) ?? resolveMetadataTarget(base, left);
+  if (fromMeta) {
+    return fromMeta;
+  }
+  if (
+    (left.ref === 'HEAD' && (right.ref === 'INDEX' || right.ref === 'EMPTY')) ||
+    (left.ref === 'EMPTY' && right.ref === 'INDEX')
+  ) {
+    return { ...base, staged: true };
+  }
+  if (
+    (left.ref === 'INDEX' && (right.ref === 'WORKTREE' || right.ref === 'EMPTY')) ||
+    (left.ref === 'EMPTY' && right.ref === 'WORKTREE')
+  ) {
+    return { ...base, staged: false };
+  }
+  if (left.ref === `${right.ref}^` && !isPseudoRef(right.ref)) {
+    return { ...base, commitHash: right.ref };
+  }
+  if (left.ref === 'EMPTY' && right.ref !== 'EMPTY') {
+    if (right.otherRef && right.otherRef !== 'EMPTY') {
+      return { ...base, refA: right.otherRef, refB: right.ref };
+    }
+    return isPseudoRef(right.ref) ? { ...base, staged: false } : { ...base, commitHash: right.ref };
+  }
+  if (right.ref === 'EMPTY' && left.ref !== 'EMPTY') {
+    if (left.otherRef && left.otherRef !== 'EMPTY') {
+      return { ...base, refA: left.ref, refB: left.otherRef };
+    }
+    const commitHash = stripParentSuffix(left.ref);
+    return isPseudoRef(commitHash) ? { ...base, staged: false } : { ...base, commitHash };
+  }
+  if (left.ref === 'EMPTY' && right.ref === 'EMPTY') {
+    return { ...base, staged: false };
+  }
+  return { ...base, refA: left.ref, refB: right.ref };
+}
+
+export function resolveActiveDiffOrFileTarget(
   kind: LensKind,
   explicitUri: vscode.Uri | undefined,
   fleet: FleetTreeProvider,
 ): LensPanelTarget | undefined {
+  // When invoked from the editor title bar of a standard diff editor (⚡ Grove Semantic Diff),
+  // VS Code may pass the focused side's URI; match against TabInputTextDiff first so staged,
+  // commit, and range metadata are preserved.
+  const activeTab = vscode.window.tabGroups.activeTabGroup.activeTab;
+  if (activeTab?.input instanceof vscode.TabInputTextDiff) {
+    const { original, modified } = activeTab.input;
+    const matchesExplicit =
+      !explicitUri ||
+      original.toString() === explicitUri.toString() ||
+      modified.toString() === explicitUri.toString();
+    if (matchesExplicit && original.scheme === GROVE_GIT_SCHEME && modified.scheme === GROVE_GIT_SCHEME) {
+      const pairTarget = resolveTargetFromGrovePair(
+        parseGroveGitUri(original),
+        parseGroveGitUri(modified),
+        kind,
+        fleet,
+      );
+      if (pairTarget) {
+        return pairTarget;
+      }
+    }
+  }
+
   if (explicitUri) {
     return resolveTargetFromUri(explicitUri, kind, fleet);
   }
 
-  // When invoked from the editor title bar of a standard diff editor (⚡ Grove Semantic Diff),
-  // inspect TabInputTextDiff to preserve staged/commit/range metadata.
-  const activeTab = vscode.window.tabGroups.activeTabGroup.activeTab;
   if (activeTab?.input instanceof vscode.TabInputTextDiff) {
     const { original, modified } = activeTab.input;
-    if (original.scheme === GROVE_GIT_SCHEME && modified.scheme === GROVE_GIT_SCHEME) {
-      const left = parseGroveGitUri(original);
-      const right = parseGroveGitUri(modified);
-      if (left.repoPath) {
-        const repoName = remoteBasename(left.repoPath);
-        const hostId = left.hostId ?? right.hostId;
-        const host = hostId ? fleet.getHost(hostId) : undefined;
-        const hostFields =
-          hostId && isRemoteHostId(hostId)
-            ? { hostId, ...(host?.meta.name ? { hostName: host.meta.name } : {}) }
-            : {};
-        if (left.ref === 'HEAD' && right.ref === 'INDEX') {
-          return {
-            kind,
-            ...hostFields,
-            repoPath: left.repoPath,
-            worktreePath: left.repoPath,
-            repoName,
-            filePath: right.filePath || left.filePath,
-            staged: true,
-          };
-        }
-        if (left.ref === `${right.ref}^`) {
-          return {
-            kind,
-            ...hostFields,
-            repoPath: left.repoPath,
-            worktreePath: left.repoPath,
-            repoName,
-            filePath: right.filePath || left.filePath,
-            commitHash: right.ref,
-          };
-        }
-        return {
-          kind,
-          ...hostFields,
-          repoPath: left.repoPath,
-          worktreePath: left.repoPath,
-          repoName,
-          filePath: right.filePath || left.filePath,
-          refA: left.ref,
-          refB: right.ref,
-        };
-      }
-    }
     const preferred = modified.scheme === 'file' ? modified : original;
     return resolveTargetFromUri(preferred, kind, fleet);
   }
@@ -223,21 +306,31 @@ function resolveTargetFromUri(
 ): LensPanelTarget {
   if (uri.scheme === GROVE_GIT_SCHEME) {
     const parsed = parseGroveGitUri(uri);
-    const host = parsed.hostId ? fleet.getHost(parsed.hostId) : undefined;
+    const base = buildGroveBase(kind, fleet, parsed.repoPath, parsed.filePath, parsed.hostId);
+    const fromMeta = resolveMetadataTarget(base, parsed);
+    if (fromMeta) {
+      return fromMeta;
+    }
+    if (parsed.ref === 'EMPTY' && parsed.otherRef && parsed.otherRef !== 'EMPTY') {
+      if (parsed.otherRef === 'INDEX' || (parsed.otherRef === 'HEAD' && parsed.side === 'new')) {
+        return { ...base, staged: true };
+      }
+      if (parsed.otherRef === 'WORKTREE' || parsed.otherRef === 'HEAD') {
+        return { ...base, staged: false };
+      }
+      const commitHash = stripParentSuffix(parsed.otherRef);
+      return isPseudoRef(commitHash) ? { ...base, staged: false } : { ...base, commitHash };
+    }
+    if (!isPseudoRef(parsed.ref) && parsed.otherRef && parsed.otherRef !== 'EMPTY' && parsed.side) {
+      return parsed.side === 'old'
+        ? { ...base, refA: parsed.ref, refB: parsed.otherRef }
+        : { ...base, refA: parsed.otherRef, refB: parsed.ref };
+    }
+    const candidate = isPseudoRef(parsed.ref) ? undefined : stripParentSuffix(parsed.ref);
     return {
-      kind,
-      ...(parsed.hostId && isRemoteHostId(parsed.hostId)
-        ? { hostId: parsed.hostId, ...(host?.meta.name ? { hostName: host.meta.name } : {}) }
-        : {}),
-      repoPath: parsed.repoPath,
-      worktreePath: parsed.repoPath,
-      repoName: remoteBasename(parsed.repoPath),
-      filePath: parsed.filePath,
+      ...base,
       staged: parsed.ref === 'INDEX',
-      commitHash:
-        parsed.ref !== 'HEAD' && parsed.ref !== 'INDEX' && parsed.ref !== 'EMPTY' && parsed.ref !== 'WORKTREE'
-          ? parsed.ref
-          : undefined,
+      commitHash: candidate && !isPseudoRef(candidate) ? candidate : undefined,
     };
   }
 

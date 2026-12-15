@@ -572,4 +572,205 @@ describe('CommitGraphStage snapshot sync and live Push refresh', () => {
     expect(stubs).toHaveLength(1);
     expect(stubs[0].getAttribute('stroke-dasharray')).toBe('2 2');
   });
+
+  it('debounces history.searchCommits by ~200ms and resets immediately when cleared', async () => {
+    vi.useFakeTimers();
+    try {
+      const sent = installMockHost((method, params) => {
+        if (method === 'history.searchCommits') {
+          return {
+            commits: [
+              {
+                Hash: '9999aaaa',
+                ShortHash: '9999aaa',
+                Author: 'Alice',
+                Date: '2026-12-11',
+                Subject: `match ${String(params?.query ?? '')}`,
+              },
+            ],
+            hasMore: false,
+          };
+        }
+        if (method === 'diff.getCommitFiles') return { files: [] };
+        return {};
+      });
+
+      const initialCommit: CommitItem = {
+        Hash: '0000aaaa',
+        ShortHash: '0000aaa',
+        Author: 'Alice',
+        Date: '2026-12-11',
+        Subject: 'Snapshot commit',
+      };
+      patchWorkbenchState({
+        repoPath: '/repos/grove',
+        worktreePath: '/repos/grove',
+        repoName: 'grove',
+        mode: 'graph',
+        snapshot: makeSnapshot([initialCommit], false),
+        snapshotRevision: 1,
+      });
+
+      render(<CommitGraphStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
+      const input = screen.getByLabelText('Search commits by SHA or message');
+
+      fireEvent.change(input, { target: { value: 'f' } });
+      fireEvent.change(input, { target: { value: 'fi' } });
+      fireEvent.change(input, { target: { value: 'fix' } });
+      expect(sent.filter((m) => m.type === 'rpc' && m.method === 'history.searchCommits')).toHaveLength(0);
+
+      await act(async () => {
+        vi.advanceTimersByTime(210);
+        await Promise.resolve();
+      });
+
+      const searchCalls = sent.filter(
+        (m): m is Extract<WebviewToHostMessage, { type: 'rpc' }> =>
+          m.type === 'rpc' && m.method === 'history.searchCommits',
+      );
+      expect(searchCalls).toHaveLength(1);
+      expect(searchCalls[0].params?.query).toBe('fix');
+
+      // Clearing resets immediately without waiting for debounce timer
+      fireEvent.change(input, { target: { value: '' } });
+      expect(screen.getAllByText('Snapshot commit').length).toBeGreaterThan(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('disables Load More during search debounce window and clears stale commit diff on switch/error (F-10/F-12/F-03)', async () => {
+    const sent: WebviewToHostMessage[] = [];
+    const onRefresh = vi.fn();
+    let pendingLoadMoreId = '';
+    let failFiles = false;
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        sent.push(msg);
+        if (msg.type !== 'rpc') return;
+        if (msg.method === 'history.listCommits' && msg.params?.skip === 1) {
+          pendingLoadMoreId = msg.id;
+          return;
+        }
+        queueMicrotask(() => {
+          if (msg.method === 'diff.getCommitFiles') {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: failFiles
+                  ? ({ type: 'rpcResult', id: msg.id, error: { code: -1, message: 'boom' } } satisfies HostToWebviewMessage)
+                  : ({
+                      type: 'rpcResult',
+                      id: msg.id,
+                      result: { files: [{ Path: 'src/first.ts', Status: 'M', Staged: false }] },
+                    } satisfies HostToWebviewMessage),
+              }),
+            );
+          } else if (msg.method === 'branch.cherryPick') {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: {
+                  type: 'rpcResult',
+                  id: msg.id,
+                  result: { result: { HasConflicts: true, ConflictFiles: ['a.ts'] }, error: 'conflict' },
+                } satisfies HostToWebviewMessage,
+              }),
+            );
+          }
+        });
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    const c1: CommitItem = { Hash: '1111aaaa', ShortHash: '1111aaa', Author: 'A', Date: '2026-12-11', Subject: 'Commit one' };
+    const c2: CommitItem = { Hash: '2222bbbb', ShortHash: '2222bbb', Author: 'B', Date: '2026-12-10', Subject: 'Commit two' };
+    patchWorkbenchState({
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      mode: 'graph',
+      snapshot: makeSnapshot([c1], true),
+      snapshotRevision: 1,
+      selectedCommit: c1,
+      selectedTarget: { filePath: 'src/first.ts', commitHash: c1.Hash },
+      diff: { Kind: 'text', Path: 'src/first.ts', Hunks: [] },
+    });
+
+    render(<CommitGraphStage onRefresh={onRefresh} onReloadDiffOptions={vi.fn()} />);
+    await waitFor(() => expect(screen.getAllByText('src/first.ts').length).toBeGreaterThan(0));
+
+    // F-12: start loadMore, then replace snapshot commits -> aborts and resets loadingMore
+    fireEvent.click(screen.getByRole('button', { name: 'Load More Commits' }));
+    await waitFor(() => expect(pendingLoadMoreId).not.toBe(''));
+    expect((screen.getByRole('button', { name: 'Loading...' }) as HTMLButtonElement).disabled).toBe(true);
+
+    failFiles = false;
+    act(() => {
+      patchWorkbenchState({ snapshot: makeSnapshot([c1, c2], true), snapshotRevision: 2 });
+    });
+    await waitFor(() => {
+      expect(sent.some((m) => m.type === 'cancelRpc' && m.id === pendingLoadMoreId)).toBe(true);
+      expect((screen.getByRole('button', { name: 'Load More Commits' }) as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // F-12: typing a query immediately disables Load More during debounce window
+    vi.useFakeTimers();
+    try {
+      const input = screen.getByLabelText('Search commits by SHA or message');
+      fireEvent.change(input, { target: { value: 'xyz' } });
+      const loadBtn = screen.getByRole('button', { name: 'Load More Commits' }) as HTMLButtonElement;
+      expect(loadBtn.disabled).toBe(true);
+      fireEvent.change(input, { target: { value: '' } });
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // F-10: switching to c2 clears stale selectedTarget from c1 even when diff.getCommitFiles fails
+    failFiles = true;
+    fireEvent.click(screen.getByText('Commit two'));
+    expect(getWorkbenchState().selectedTarget).toBeNull();
+    expect(screen.getByText('Select a file to inspect its diff.')).toBeTruthy();
+
+    // F-03: cherry-pick conflict notifies warn (not info) and calls onRefresh
+    fireEvent.click(screen.getByRole('button', { name: 'Cherry-Pick' }));
+    await waitFor(() => {
+      expect(sent).toContainEqual(
+        expect.objectContaining({ type: 'notify', level: 'warn', detail: 'conflict' }),
+      );
+      expect(onRefresh).toHaveBeenCalled();
+    });
+    expect(sent.some((m) => m.type === 'notify' && m.level === 'info')).toBe(false);
+  });
+
+  it('does not cap commit graph SVG width at 196px and expands list minWidth for wide lane graphs (F-33)', async () => {
+    installMockHost((method) => (method === 'diff.getCommitFiles' ? { files: [] } : {}));
+    const wideCommit: CommitItem = {
+      Hash: '9999ffff',
+      ShortHash: '9999fff',
+      Author: 'Dev',
+      Date: '2026-12-15',
+      Subject: 'Wide merge',
+      Graph: { Lane: 19, Color: 2, ActiveLanes: 20 },
+    };
+    patchWorkbenchState({
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      mode: 'graph',
+      snapshot: makeSnapshot([wideCommit], false),
+      snapshotRevision: 1,
+    });
+
+    const { container } = render(<CommitGraphStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
+    await waitFor(() => expect(screen.queryByText('Loading files...')).toBeNull());
+    const svg = container.querySelector('.g-tree-row svg') as SVGElement;
+    expect(svg).toBeTruthy();
+    const expectedWidth = 20 * 13 + 14; // 274 > 196
+    expect(Number(svg.getAttribute('width'))).toBe(expectedWidth);
+    expect(svg.getAttribute('viewBox')).toBe(`0 0 ${expectedWidth} 24`);
+
+    const row = svg.closest('.g-tree-row') as HTMLElement;
+    const innerList = row.parentElement as HTMLElement;
+    expect(Number.parseInt(innerList.style.minWidth, 10)).toBeGreaterThanOrEqual(expectedWidth + 440);
+  });
 });

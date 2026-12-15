@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { KeyIcon, PullIcon, WarnTriangleIcon } from '../icons/GroveIcons';
 import { formatBytes, type LFSPointer } from '../types';
 import { notify, rpc } from '../vscodeApi';
@@ -19,6 +19,11 @@ export function LfsPointerCard({
   const [busy, setBusy] = useState<'pull' | 'lock' | null>(null);
   const [locked, setLocked] = useState(Boolean(pointer.Locked));
   const [lockOwner, setLockOwner] = useState(pointer.LockOwner ?? '');
+
+  useEffect(() => {
+    setLocked(Boolean(pointer.Locked));
+    setLockOwner(pointer.LockOwner ?? '');
+  }, [filePath, pointer.Locked, pointer.LockOwner]);
 
   async function handlePull() {
     setBusy('pull');

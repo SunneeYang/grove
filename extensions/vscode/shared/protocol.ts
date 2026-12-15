@@ -38,6 +38,8 @@ export type WebviewToHostMessage =
       hostId?: string;
       repoPath: string;
       filePath: string;
+      status?: string;
+      oldPath?: string;
       staged?: boolean;
       commitHash?: string;
       refA?: string;
@@ -673,6 +675,12 @@ export interface RepoOperationState {
   ConflictFiles?: string[];
 }
 
+export interface RebaseProgress {
+  Step?: number;
+  Current?: number;
+  Total?: number;
+}
+
 export interface StashItem {
   Ref: string;
   Index: number;
@@ -683,6 +691,16 @@ export interface StashItem {
 }
 
 export type PullStrategy = 'ff-only' | 'rebase' | 'merge';
+
+export type CheckoutOutcomeKind = 'succeeded' | 'held_by_worktree' | 'needs_stash';
+
+export interface CheckoutOutcome {
+  Kind: CheckoutOutcomeKind;
+  Detached?: boolean;
+  Label?: string;
+  WorktreePath?: string;
+  SaveStash?: boolean;
+}
 
 export interface BranchOpResult {
   Operation: string;
@@ -713,6 +731,8 @@ export interface BatchItemResult {
   Output: string;
   Error: string;
   Skipped: boolean;
+  hostId?: string;
+  HostID?: string;
 }
 
 export interface BatchResult {
@@ -728,6 +748,7 @@ export interface RepoSnapshot {
   Stashes?: StashItem[];
   Changes?: FileChange[];
   Operation?: RepoOperationState;
+  Progress?: RebaseProgress;
   Flow?: GitFlowConfig;
   LFS?: LFSStatus;
 }

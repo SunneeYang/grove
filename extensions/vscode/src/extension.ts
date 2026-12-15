@@ -5,8 +5,10 @@ import type {
   ActiveRepoContext,
   AskPassPromptParams,
   AskPassResponse,
+  BatchItemResult,
   BatchResult,
   BranchInfo,
+  CheckoutOutcome,
   FleetFilter,
   GroveConfig,
   HiddenEntry,
@@ -42,7 +44,131 @@ import {
   type BatchProgressNotification,
   type SidecarState,
 } from './sidecar.js';
-import { WorkbenchManager } from './workbenchPanel.js';
+import { openRemoteSSHTerminal, WorkbenchManager } from './workbenchPanel.js';
+
+export function extractCheckoutOutcome(raw: unknown): CheckoutOutcome | undefined {
+  if (!raw || typeof raw !== 'object') {
+    return undefined;
+  }
+  const rec = raw as { outcome?: CheckoutOutcome; Kind?: CheckoutOutcome['Kind'] };
+  return rec.outcome ?? (rec.Kind ? (rec as CheckoutOutcome) : undefined);
+}
+
+export async function checkoutBranchWithPrompt(
+  request: (method: string, params?: Record<string, unknown>) => Promise<unknown>,
+  branchName: string,
+  params: Record<string, unknown>,
+): Promise<boolean> {
+  const stashAndSwitch = async (): Promise<boolean> => {
+    const action = await vscode.window.showWarningMessage(
+      `Cannot switch to ${branchName}: working tree has local changes.`,
+      { modal: true },
+      'Stash & Switch',
+    );
+    if (action !== 'Stash & Switch') {
+      return false;
+    }
+    try {
+      const retryRaw = await request('branch.stashAndSwitch', params);
+      const retryOutcome = extractCheckoutOutcome(retryRaw);
+      if (retryOutcome?.Kind === 'held_by_worktree') {
+        const where = retryOutcome.WorktreePath ? ` in ${retryOutcome.WorktreePath}` : '';
+        void vscode.window.showWarningMessage(
+          `Cannot switch to ${branchName}: branch is already checked out${where}.`,
+        );
+        return false;
+      }
+      if (retryOutcome?.Kind === 'needs_stash') {
+        void vscode.window.showWarningMessage(
+          `Cannot switch to ${branchName}: working tree still has local changes.`,
+        );
+        return false;
+      }
+      return true;
+    } catch (retryErr) {
+      void vscode.window.showErrorMessage(
+        `Checkout failed: ${retryErr instanceof Error ? retryErr.message : String(retryErr)}`,
+      );
+      return false;
+    }
+  };
+
+  try {
+    const raw = await request('branch.checkout', params);
+    const outcome = extractCheckoutOutcome(raw);
+    if (outcome?.Kind === 'needs_stash') {
+      return await stashAndSwitch();
+    }
+    if (outcome?.Kind === 'held_by_worktree') {
+      const where = outcome.WorktreePath ? ` in ${outcome.WorktreePath}` : '';
+      void vscode.window.showWarningMessage(
+        `Cannot switch to ${branchName}: branch is already checked out${where}.`,
+      );
+      return false;
+    }
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/working tree|dirty|local changes|overwrite/i.test(msg)) {
+      return await stashAndSwitch();
+    }
+    void vscode.window.showErrorMessage(`Checkout failed: ${msg}`);
+    return false;
+  }
+}
+
+export function resolveBatchFailureContext(
+  item: BatchItemResult,
+  scope: string,
+  getHost: (hostId: string) => HostSnapshot | undefined,
+): { context: ActiveRepoContext } | { message: string } {
+  const repoName = item.RepoName || remoteBasename(item.RepoPath);
+  const itemHostId = item.hostId || item.HostID || scope;
+  if (scope === '' && !itemHostId) {
+    return {
+      message: `Cannot open ${repoName}: batch result did not identify its host. Upgrade the Grove sidecar or select a single host scope.`,
+    };
+  }
+  if (itemHostId && isRemoteHostId(itemHostId)) {
+    const host = getHost(itemHostId);
+    if (!host) {
+      return {
+        message: `Cannot open ${repoName}: remote host '${itemHostId}' is not available in the fleet.`,
+      };
+    }
+    return {
+      context: {
+        repoPath: item.RepoPath,
+        worktreePath: item.RepoPath,
+        repoName,
+        hostId: host.meta.id,
+        hostName: host.meta.name || host.meta.id,
+        hostKind: host.meta.kind,
+        hostOs: host.meta.os,
+        pathSep: host.meta.pathSep || '/',
+      },
+    };
+  }
+  return {
+    context: {
+      repoPath: item.RepoPath,
+      worktreePath: item.RepoPath,
+      repoName,
+    },
+  };
+}
+
+export function shouldSyncActiveContextFromEditor(
+  owner: ActiveRepoContext | undefined,
+  activeContext: ActiveRepoContext | undefined,
+): owner is ActiveRepoContext {
+  return Boolean(
+    owner &&
+      (normalizeHostId(activeContext?.hostId) !== LOCAL_HOST_ID ||
+        owner.repoPath !== activeContext?.repoPath ||
+        owner.worktreePath !== activeContext?.worktreePath),
+  );
+}
 
 let activeSidecar: GroveSidecar | undefined;
 
@@ -247,11 +373,7 @@ export function activate(context: vscode.ExtensionContext): void {
         await vscode.env.clipboard.writeText(remoteTarget);
         vscode.window.setStatusBarMessage('Copied remote path', 2000);
       } else if (picked === 'Open SSH Terminal' && sshTarget) {
-        const terminal = vscode.window.createTerminal({ name: `SSH: ${host?.meta.name || sshTarget}` });
-        terminal.show();
-        terminal.sendText(
-          `ssh -t -- '${sshTarget.replace(/'/g, "'\\''")}' 'cd '\''${repoPath.replace(/'/g, "'\\''")}'\'' && exec \${SHELL:-sh} -l'`,
-        );
+        openRemoteSSHTerminal(`SSH: ${host?.meta.name || sshTarget}`, sshTarget, repoPath);
       }
       return;
     }
@@ -538,32 +660,17 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!picked || picked.branch.IsCurrent) {
         return;
       }
-      try {
-        await sidecar.request('branch.checkout', {
+      const switched = await checkoutBranchWithPrompt(
+        (method, params) => sidecar.request(method, params),
+        picked.branch.Name,
+        {
           ...hostExtra,
           repoPath: target.worktreePath,
           target: picked.branch.Name,
-        });
+        },
+      );
+      if (switched) {
         await refreshSingleRepo(target.repoPath, target.hostId);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (/working tree|dirty|local changes|overwrite/i.test(msg)) {
-          const action = await vscode.window.showWarningMessage(
-            `Cannot switch to ${picked.branch.Name}: working tree has local changes.`,
-            { modal: true },
-            'Stash & Switch',
-          );
-          if (action === 'Stash & Switch') {
-            await sidecar.request('branch.stashAndSwitch', {
-              ...hostExtra,
-              repoPath: target.worktreePath,
-              target: picked.branch.Name,
-            });
-            await refreshSingleRepo(target.repoPath, target.hostId);
-          }
-          return;
-        }
-        void vscode.window.showErrorMessage(`Checkout failed: ${msg}`);
       }
     } catch (err) {
       void vscode.window.showErrorMessage(
@@ -655,12 +762,12 @@ export function activate(context: vscode.ExtensionContext): void {
         workbench.broadcastRepoChanged('', hostId);
         return;
       }
+      const ownerPath = fleet.resolveOwningRepoPath(repoPath, hostId);
       if (isRemoteHostId(hostId)) {
-        await refreshSingleRepo(repoPath, hostId);
+        await refreshSingleRepo(ownerPath, hostId);
         workbench.notifyRepoChanged(repoPath, undefined, hostId);
         return;
       }
-      const ownerPath = findOwningRepoForPath([...fleet.allRepos], repoPath)?.repoPath ?? repoPath;
       await refreshSingleRepo(ownerPath);
       workbench.notifyRepoChanged(repoPath);
     },
@@ -672,11 +779,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     const owner = findOwningRepoForPath([...fleet.allRepos], editor.document.uri.fsPath);
-    if (
-      owner &&
-      (owner.repoPath !== activeContext?.repoPath ||
-        owner.worktreePath !== activeContext?.worktreePath)
-    ) {
+    if (shouldSyncActiveContextFromEditor(owner, activeContext)) {
       setActiveContext(owner);
     }
   };
@@ -729,7 +832,8 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   sidecar.on('repoChanged', (repoPath: string, hostId?: string) => {
     workbench.broadcastRepoChanged(repoPath, hostId);
-    void refreshSingleRepo(repoPath, hostId);
+    const ownerPath = fleet.resolveOwningRepoPath(repoPath, hostId);
+    void refreshSingleRepo(ownerPath, hostId);
   });
   sidecar.on('hostsChanged', (hosts: HostSnapshot[]) => {
     fleet.setHosts(hosts);
@@ -750,7 +854,8 @@ export function activate(context: vscode.ExtensionContext): void {
     resolveTargetRepo,
     onOpenMergeEditor: openMergeEditor,
     onRepoMutated: async (repoPath, hostId) => {
-      await refreshSingleRepo(repoPath, hostId);
+      const ownerPath = fleet.resolveOwningRepoPath(repoPath, hostId);
+      await refreshSingleRepo(ownerPath, hostId);
       workbench.broadcastRepoChanged(repoPath, hostId);
     },
   });
@@ -809,24 +914,15 @@ export function activate(context: vscode.ExtensionContext): void {
                 { title: `${effectiveTitle} — Failed Repositories` },
               );
               if (picked) {
-                const ctx = scopedHost && !scopedHost.isLocal
-                  ? {
-                      repoPath: picked.item.RepoPath,
-                      worktreePath: picked.item.RepoPath,
-                      repoName: picked.item.RepoName || remoteBasename(picked.item.RepoPath),
-                      hostId: scopedHost.meta.id,
-                      hostName: scopedHost.meta.name || scopedHost.meta.id,
-                      hostKind: scopedHost.meta.kind,
-                      hostOs: scopedHost.meta.os,
-                      pathSep: scopedHost.meta.pathSep || '/',
-                    }
-                  : {
-                      repoPath: picked.item.RepoPath,
-                      worktreePath: picked.item.RepoPath,
-                      repoName: picked.item.RepoName || remoteBasename(picked.item.RepoPath),
-                    };
-                setActiveContext(ctx);
-                workbench.openWorkbench(ctx);
+                const resolved = resolveBatchFailureContext(picked.item, scope, (id) =>
+                  fleet.getHost(id),
+                );
+                if ('message' in resolved) {
+                  void vscode.window.showInformationMessage(resolved.message);
+                } else {
+                  setActiveContext(resolved.context);
+                  workbench.openWorkbench(resolved.context);
+                }
               }
             }
           } else {

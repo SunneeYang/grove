@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -23,7 +23,7 @@ import type {
   SSHBootstrapPlan,
   SSHProbeResult,
 } from '../types';
-import { confirmAction, copyText, notify, onHostMessage, rpc } from '../vscodeApi';
+import { confirmAction, copyText, isAbortError, notify, onHostMessage, rpc } from '../vscodeApi';
 
 export interface RemoteSettingsViewProps {
   onClose?: () => void;
@@ -285,6 +285,13 @@ function statusBadgeClass(status: HostSnapshot['status']): string {
   }
 }
 
+function normalizeServerConfig(cfg: RemoteServerConfig): RemoteServerConfig {
+  return {
+    ...cfg,
+    listenAddrs: Array.isArray(cfg.listenAddrs) ? cfg.listenAddrs : [],
+  };
+}
+
 export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettingsViewProps) {
   const [serverStatus, setServerStatus] = useState<PeerHostStatus | null>(null);
   const [serverConfig, setServerConfig] = useState<RemoteServerConfig>({
@@ -325,6 +332,16 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
   } | null>(null);
 
   const [busy, setBusy] = useState<string | null>(null);
+  const probeSeqRef = useRef(0);
+  const probeAbortRef = useRef<AbortController | null>(null);
+
+  function invalidateProbe() {
+    probeSeqRef.current += 1;
+    probeAbortRef.current?.abort();
+    probeAbortRef.current = null;
+    setProbeResult(null);
+    setBusy((cur) => (cur === 'probe-ssh' ? null : cur));
+  }
 
   const loadAll = async () => {
     const [srvRes, hostsRes] = await Promise.allSettled([
@@ -340,7 +357,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
       if (srvRes.value.status) setServerStatus(srvRes.value.status);
       if (Array.isArray(srvRes.value.interfaces)) setInterfaces(srvRes.value.interfaces);
       if (srvRes.value.config) {
-        setServerConfig(srvRes.value.config);
+        setServerConfig(normalizeServerConfig(srvRes.value.config));
         setPortInput(String(srvRes.value.config.port || 29418));
       }
     }
@@ -351,13 +368,19 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
 
   useEffect(() => {
     void loadAll();
-    return onHostMessage((msg) => {
+    const unsubscribe = onHostMessage((msg) => {
       if (msg.type === 'hostsChanged') {
-        setHosts(msg.hosts);
+        setHosts(Array.isArray(msg.hosts) ? msg.hosts : []);
       } else if (msg.type === 'peerServerChanged') {
         setServerStatus(msg.status);
       }
     });
+    return () => {
+      probeSeqRef.current += 1;
+      probeAbortRef.current?.abort();
+      probeAbortRef.current = null;
+      unsubscribe();
+    };
   }, []);
 
   // Live 1s countdown ticker while pairing window is active
@@ -418,7 +441,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
       );
       if (res?.status) setServerStatus(res.status);
       if (res?.config) {
-        setServerConfig(res.config);
+        setServerConfig(normalizeServerConfig(res.config));
         setPortInput(String(res.config.port || 29418));
       }
       notify('info', nextEnabled ? 'Remote access enabled' : 'Remote access disabled');
@@ -429,7 +452,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
     }
   }
 
-  async function saveServerConfig(nextPort: number, nextAddrs: string[]) {
+  async function saveServerConfig(nextPort: number, nextAddrs: string[]): Promise<boolean> {
     setBusy('save-server');
     try {
       const res = await rpc<{ status?: PeerHostStatus; config?: RemoteServerConfig }>(
@@ -438,11 +461,13 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
       );
       if (res?.status) setServerStatus(res.status);
       if (res?.config) {
-        setServerConfig(res.config);
+        setServerConfig(normalizeServerConfig(res.config));
         setPortInput(String(res.config.port || 29418));
       }
+      return true;
     } catch (err) {
       notify('error', 'Failed to update remote server', err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       setBusy(null);
     }
@@ -454,8 +479,10 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
       notify('warn', 'Port must be between 1 and 65535');
       return;
     }
-    await saveServerConfig(parsed, serverConfig.listenAddrs);
-    notify('info', `Remote server port set to ${parsed}`);
+    const ok = await saveServerConfig(parsed, serverConfig.listenAddrs);
+    if (ok) {
+      notify('info', `Remote server port set to ${parsed}`);
+    }
   }
 
   async function toggleInterfaceIp(ip: string) {
@@ -556,7 +583,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
     setSshRemoteBin('');
     setSshUploadSource('');
     setSshAdvancedOpen(false);
-    setProbeResult(null);
+    invalidateProbe();
   }
 
   function openAddForm() {
@@ -651,19 +678,32 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
 
   async function probeSsh() {
     if (!sshTarget.trim() || sshTargetError || sshRootsError) return;
+    const seq = ++probeSeqRef.current;
+    probeAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    probeAbortRef.current = ctrl;
     setBusy('probe-ssh');
     setProbeResult(null);
     try {
-      const res = await rpc<{ probe: SSHProbeResult; plan: SSHBootstrapPlan }>('remote.probeSSH', {
-        host: buildSshHostConfig(),
-      });
+      const res = await rpc<{ probe: SSHProbeResult; plan: SSHBootstrapPlan }>(
+        'remote.probeSSH',
+        { host: buildSshHostConfig() },
+        ctrl.signal,
+      );
+      if (seq !== probeSeqRef.current || ctrl.signal.aborted) return;
       if (res?.probe && res?.plan) {
         setProbeResult(res);
       }
     } catch (err) {
+      if (seq !== probeSeqRef.current || ctrl.signal.aborted || isAbortError(err)) return;
       notify('error', 'SSH probe failed', err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(null);
+      if (probeAbortRef.current === ctrl) {
+        probeAbortRef.current = null;
+      }
+      if (seq === probeSeqRef.current) {
+        setBusy((cur) => (cur === 'probe-ssh' ? null : cur));
+      }
     }
   }
 
@@ -803,7 +843,10 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
                     role="tab"
                     aria-selected={addMode === 'peer'}
                     className={addMode === 'peer' ? 'is-active' : ''}
-                    onClick={() => setAddMode('peer')}
+                    onClick={() => {
+                      if (addMode !== 'peer') invalidateProbe();
+                      setAddMode('peer');
+                    }}
                   >
                     Grove Peer (macOS / Windows)
                   </button>
@@ -927,7 +970,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
                       value={sshTarget}
                       onChange={(e) => {
                         setSshTarget(e.target.value);
-                        setProbeResult(null);
+                        invalidateProbe();
                       }}
                     />
                   </div>
@@ -943,8 +986,14 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
                     caption={SSH_ROOTS_CAPTION}
                     disabled={busy !== null}
                     error={sshRootsError}
-                    onRootsChange={setSshRoots}
-                    onDraftChange={setSshRootDraft}
+                    onRootsChange={(next) => {
+                      setSshRoots(next);
+                      invalidateProbe();
+                    }}
+                    onDraftChange={(next) => {
+                      setSshRootDraft(next);
+                      invalidateProbe();
+                    }}
                   />
                   <div>
                     <button
@@ -962,14 +1011,20 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
                         className="g-input g-mono"
                         placeholder="Remote Binary Path (optional)"
                         value={sshRemoteBin}
-                        onChange={(e) => setSshRemoteBin(e.target.value)}
+                        onChange={(e) => {
+                          setSshRemoteBin(e.target.value);
+                          invalidateProbe();
+                        }}
                       />
                       <input
                         aria-label="Upload Source Mirror"
                         className="g-input g-mono"
                         placeholder="Upload Source URL or local archive (optional)"
                         value={sshUploadSource}
-                        onChange={(e) => setSshUploadSource(e.target.value)}
+                        onChange={(e) => {
+                          setSshUploadSource(e.target.value);
+                          invalidateProbe();
+                        }}
                       />
                     </div>
                   ) : null}
@@ -1072,7 +1127,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
                     </div>
                     <div className="g-mono g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
                       {host.meta.address || host.config?.sshTarget || host.config?.address || host.meta.id}
-                      {host.status === 'online' ? ` · ${host.repos.length} repos` : ''}
+                      {host.status === 'online' ? ` · ${host.repos?.length ?? 0} repos` : ''}
                       {host.config?.roots?.length
                         ? ` · ${host.config.roots.length} ${host.config.roots.length === 1 ? 'dir' : 'dirs'}`
                         : ''}

@@ -282,6 +282,10 @@ export function sameNormalizedRepoPath(a: string, b: string): boolean {
   return na !== '' && na === nb;
 }
 
+function shouldCollapseSingleGroup(groups: readonly FleetGroupSection[]): boolean {
+  return groups.length === 1 && groups[0].name === 'other';
+}
+
 function isPathInside(candidatePath: string, containerPath: string): boolean {
   const candidate = normalizePathForCompare(candidatePath);
   const container = normalizePathForCompare(containerPath);
@@ -292,6 +296,20 @@ function isPathInside(candidatePath: string, containerPath: string): boolean {
   return candidate.startsWith(suffix);
 }
 
+function isAnyPathInside(candidatePath: string, containerPath: string): boolean {
+  const win = isWindowsStylePath(candidatePath) || isWindowsStylePath(containerPath);
+  const candidate = normalizeAnyPathForCompare(candidatePath, win);
+  const container = normalizeAnyPathForCompare(containerPath, win);
+  if (!candidate || !container) {
+    return false;
+  }
+  if (candidate === container) {
+    return true;
+  }
+  const suffix = container.endsWith('/') ? container : container + '/';
+  return candidate.startsWith(suffix);
+}
+
 /**
  * Finds the repo & worktree owning `filePath`, picking the longest matching root
  * so nested worktrees beat parent directories.
@@ -299,15 +317,20 @@ function isPathInside(candidatePath: string, containerPath: string): boolean {
 export function findOwningRepoForPath(
   repos: RepoSummary[],
   filePath: string,
+  crossPlatform = false,
 ): ActiveRepoContext | undefined {
   if (!filePath) {
     return undefined;
   }
+  const contains = crossPlatform ? isAnyPathInside : isPathInside;
+  const matchLength = crossPlatform
+    ? (p: string) => normalizeAnyPathForCompare(p, isWindowsStylePath(p)).length
+    : (p: string) => normalizePathForCompare(p).length;
   let best: { matchLen: number; ctx: ActiveRepoContext } | undefined;
 
   for (const repo of repos) {
-    if (repo.Path && isPathInside(filePath, repo.Path)) {
-      const len = normalizePathForCompare(repo.Path).length;
+    if (repo.Path && contains(filePath, repo.Path)) {
+      const len = matchLength(repo.Path);
       if (!best || len > best.matchLen) {
         best = {
           matchLen: len,
@@ -316,8 +339,8 @@ export function findOwningRepoForPath(
       }
     }
     for (const wt of repo.Worktrees ?? []) {
-      if (wt.Path && isPathInside(filePath, wt.Path)) {
-        const len = normalizePathForCompare(wt.Path).length;
+      if (wt.Path && contains(filePath, wt.Path)) {
+        const len = matchLength(wt.Path);
         if (!best || len > best.matchLen) {
           best = {
             matchLen: len,
@@ -461,6 +484,15 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
   getHost(hostId?: string): HostSnapshot | undefined {
     const hid = normalizeHostId(hostId);
     return this.hosts.find((h) => h.meta.id === hid);
+  }
+
+  resolveOwningRepoPath(repoPath: string, hostId?: string): string {
+    if (!repoPath) {
+      return repoPath;
+    }
+    const remote = isRemoteHostId(hostId);
+    const sourceRepos = remote ? (this.getHost(hostId)?.repos ?? []) : this.repos;
+    return findOwningRepoForPath(sourceRepos, repoPath, remote)?.repoPath ?? repoPath;
   }
 
   getRepoByPath(repoPath: string, hostId?: string): RepoSummary | undefined {
@@ -708,11 +740,8 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
       const ops = hid === LOCAL_HOST_ID ? this.operations : host?.repoOperations;
       const groups = buildFleetGroups(sourceRepos, this.filter, this.groupOrder, this.repoSort, ops);
       const hostWrapped = this.isMultiHost && !this.hostScope;
-      if (groups.length === 1 && groups[0].name === 'other') {
+      if (shouldCollapseSingleGroup(groups)) {
         return hostWrapped && host ? { kind: 'host', host } : undefined;
-      }
-      if (groups.length <= 1 && !hostWrapped) {
-        return undefined;
       }
       const match = groups.find((g) => g.name === element.groupName);
       if (match) {
@@ -744,7 +773,7 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
     const hostRepos = host.isLocal && host.repos.length === 0 ? this.repos : host.repos;
     const ops = host.isLocal ? this.operations : host.repoOperations;
     const groups = buildFleetGroups(hostRepos, this.filter, this.groupOrder, this.repoSort, ops);
-    if (groups.length === 1 && groups[0].name === 'other') {
+    if (shouldCollapseSingleGroup(groups)) {
       for (const repo of groups[0].repos) {
         children.push({
           kind: 'repo',
@@ -817,7 +846,7 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
         ];
       }
       // Collapse group wrapper when there is only one unnamed/default group and no multi-group setup.
-      if (groups.length === 1 && groups[0].name === 'other') {
+      if (shouldCollapseSingleGroup(groups)) {
         for (const repo of groups[0].repos) {
           nodes.push({ kind: 'repo', repo, groupName: groups[0].name });
         }

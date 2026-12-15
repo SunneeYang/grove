@@ -31,6 +31,8 @@ export type WebviewToHostMessage =
       type: 'openNativeDiff';
       repoPath: string;
       filePath: string;
+      status?: string;
+      oldPath?: string;
       staged?: boolean;
       commitHash?: string;
       refA?: string;
@@ -359,6 +361,7 @@ export type RepoOperationState = {
 };
 
 export type RebaseProgress = {
+  Step?: number;
   Current?: number;
   Total?: number;
 };
@@ -436,11 +439,39 @@ export type TableCell = {
   Changed: boolean;
 };
 
+export type CheckoutOutcomeKind = 'succeeded' | 'held_by_worktree' | 'needs_stash';
+
+export type CheckoutOutcome = {
+  Kind: CheckoutOutcomeKind;
+  Detached?: boolean;
+  Label?: string;
+  WorktreePath?: string;
+  SaveStash?: boolean;
+};
+
+export type NormalizedDiffStatus = 'added' | 'removed' | 'modified' | 'unchanged';
+
+export function normalizeDiffStatus(status?: string): NormalizedDiffStatus {
+  switch ((status ?? '').trim().toLowerCase()) {
+    case 'a':
+    case 'added':
+      return 'added';
+    case 'd':
+    case 'removed':
+      return 'removed';
+    case 'm':
+    case 'modified':
+      return 'modified';
+    default:
+      return 'unchanged';
+  }
+}
+
 export type TableRow = {
   Key: string;
   OldRow: number;
   NewRow: number;
-  Status: string; // "" | "added" | "removed" | "modified"
+  Status: string; // "A" | "D" | "M" | "=" | "" (or legacy "added" | "removed" | "modified")
   Moved?: boolean;
   Cells: TableCell[];
 };
@@ -450,7 +481,7 @@ export type TableColumn = {
   ColumnDesc?: string;
   HeaderRows?: string[];
   OldHeaderRows?: string[];
-  Status?: string; // "" | "added" | "removed" | "modified"
+  Status?: string; // "A" | "D" | "M" | "=" | "" (or legacy "added" | "removed" | "modified")
 };
 
 export type TableSheetDiff = {
@@ -512,7 +543,7 @@ export type StructuralDiff = {
 
 export type SemanticDataEntry = {
   Path: string;
-  Status: string; // "added" | "removed" | "modified"
+  Status: string; // "A" | "D" | "M" | "=" | "" (or legacy "added" | "removed" | "modified")
   OldValue: string;
   NewValue: string;
   OldLine?: number;
@@ -666,6 +697,13 @@ export type DiffTarget = {
   stashRef?: string;
 };
 
+export type TableReloadOptions = {
+  tableFormat?: string;
+  tableKeyColumn?: string;
+  alignByRow?: boolean;
+  requestRaw?: boolean;
+};
+
 export function matchGitFlowBranch(
   cfg: GitFlowConfig | null | undefined,
   branchName: string,
@@ -694,4 +732,9 @@ export function formatBytes(bytes: number | undefined): string {
     i++;
   }
   return `${i === 0 ? v : v.toFixed(1)} ${units[i]}`;
+}
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /mac/i.test(`${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`);
 }

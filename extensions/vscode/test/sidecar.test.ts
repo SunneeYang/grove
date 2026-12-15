@@ -451,6 +451,150 @@ describe('GroveSidecar JSON-RPC runtime', () => {
 
     sidecar.dispose();
   });
+
+  it('terminates child and rejects pending RPCs on framer error and stdin error without unhandled errors (F-23)', async () => {
+    const procs: MockSidecarProcess[] = [];
+    const sidecar = new GroveSidecar({
+      resolveBinary: () => '/fake/grove',
+      autoRestart: false,
+      spawnProcess: () => {
+        const proc = new MockSidecarProcess((msg, p) => {
+          if ('id' in msg && 'method' in msg && msg.method === 'initialize') {
+            p.sendToClient({ jsonrpc: '2.0', id: msg.id, result: {} });
+          }
+        });
+        procs.push(proc);
+        return proc;
+      },
+    });
+
+    await sidecar.start();
+    const protocolErr = vi.fn();
+    sidecar.on('protocolError', protocolErr);
+
+    const pendingFrame = sidecar.request('slow');
+    procs[0].stdout.write(Buffer.from('Content-Length: -1\r\n\r\n{}', 'ascii'));
+    await expect(pendingFrame).rejects.toThrow(/Invalid Content-Length/i);
+    expect(protocolErr).toHaveBeenCalledTimes(1);
+    expect(procs[0].killed).toBe(true);
+    expect(sidecar.currentState).toBe('error');
+
+    // Restart and trigger async stdin EPIPE
+    await sidecar.start();
+    expect(procs).toHaveLength(2);
+    const pendingPipe = sidecar.request('slow');
+    procs[1].stdin.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+    await expect(pendingPipe).rejects.toThrow(/EPIPE/);
+    expect(procs[1].killed).toBe(true);
+    expect(sidecar.currentState).toBe('error');
+
+    // Stale stdin error after dispose must not throw unhandled
+    sidecar.dispose();
+    expect(() => procs[1].stdin.emit('error', new Error('late EPIPE'))).not.toThrow();
+  });
+
+  it('spawns a fresh sidecar when restart() is called during an in-flight start() (F-24)', async () => {
+    const procs: MockSidecarProcess[] = [];
+    const pendingInits: Array<{ proc: MockSidecarProcess; id: string | number }> = [];
+
+    const sidecar = new GroveSidecar({
+      resolveBinary: () => '/fake/grove',
+      autoRestart: false,
+      spawnProcess: () => {
+        const proc = new MockSidecarProcess((msg, p) => {
+          if ('id' in msg && 'method' in msg && msg.method === 'initialize') {
+            pendingInits.push({ proc: p, id: msg.id });
+          }
+        });
+        procs.push(proc);
+        return proc;
+      },
+    });
+
+    const firstStart = sidecar.start();
+    await vi.waitFor(() => expect(pendingInits).toHaveLength(1));
+
+    const restarted = sidecar.restart();
+    await expect(firstStart).rejects.toThrow(/stopped/i);
+    expect(procs[0].killed).toBe(true);
+
+    await vi.waitFor(() => expect(pendingInits).toHaveLength(2));
+    pendingInits[1].proc.sendToClient({
+      jsonrpc: '2.0',
+      id: pendingInits[1].id,
+      result: { groveVersion: '2.0.0' },
+    });
+
+    const info = await restarted;
+    expect(info.groveVersion).toBe('2.0.0');
+    expect(sidecar.currentState).toBe('ready');
+    expect(sidecar.serverVersion).toBe('2.0.0');
+
+    // Late response on the old process is ignored
+    procs[0].sendToClient({ jsonrpc: '2.0', id: pendingInits[0].id, result: { groveVersion: '1.0.0' } });
+    expect(sidecar.serverVersion).toBe('2.0.0');
+
+    sidecar.dispose();
+  });
+
+  it('coalesces 3 synchronous restart() calls during in-flight start() without resolving stale initInfo while starting (R-10)', async () => {
+    const procs: MockSidecarProcess[] = [];
+    const pendingInits: Array<{ proc: MockSidecarProcess; id: string | number }> = [];
+
+    const sidecar = new GroveSidecar({
+      resolveBinary: () => '/fake/grove',
+      autoRestart: false,
+      spawnProcess: () => {
+        const proc = new MockSidecarProcess((msg, p) => {
+          if ('id' in msg && 'method' in msg && msg.method === 'initialize') {
+            pendingInits.push({ proc: p, id: msg.id });
+          }
+        });
+        procs.push(proc);
+        return proc;
+      },
+    });
+
+    // Populate initial initInfo = 1.0.0, then crash so a new start() is in flight with stale initInfo present
+    const initial = sidecar.start();
+    await vi.waitFor(() => expect(pendingInits).toHaveLength(1));
+    pendingInits[0].proc.sendToClient({ jsonrpc: '2.0', id: pendingInits[0].id, result: { groveVersion: '1.0.0' } });
+    await initial;
+    procs[0].emit('exit', 1, null);
+
+    const inflightStart = sidecar.start();
+    inflightStart.catch(() => {});
+    await vi.waitFor(() => expect(pendingInits).toHaveLength(2));
+
+    // Fire 3 synchronous restart() calls while the second start() is still initializing
+    const settled: Array<{ idx: number; state: string; version?: string }> = [];
+    const r1 = sidecar.restart();
+    const r2 = sidecar.restart();
+    const r3 = sidecar.restart();
+    r1.then((info) => settled.push({ idx: 1, state: sidecar.currentState, version: info.groveVersion }), () => {});
+    r2.then((info) => settled.push({ idx: 2, state: sidecar.currentState, version: info.groveVersion }), () => {});
+    r3.then((info) => settled.push({ idx: 3, state: sidecar.currentState, version: info.groveVersion }), () => {});
+
+    await expect(inflightStart).rejects.toThrow(/stopped/i);
+    await vi.waitFor(() => expect(pendingInits).toHaveLength(3));
+    // Flush extra microtasks: none of r1/r2/r3 may resolve while starting, and only 1 new child spawned
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(procs).toHaveLength(3);
+    expect(sidecar.currentState).toBe('starting');
+    expect(settled).toEqual([]);
+
+    pendingInits[2].proc.sendToClient({ jsonrpc: '2.0', id: pendingInits[2].id, result: { groveVersion: '2.0.0' } });
+    const results = await Promise.all([r1, r2, r3]);
+    expect(results.map((r) => r.groveVersion)).toEqual(['2.0.0', '2.0.0', '2.0.0']);
+    expect(settled.every((s) => s.state === 'ready' && s.version === '2.0.0')).toBe(true);
+    expect(procs).toHaveLength(3);
+
+    // Calling restart() and disposing immediately rejects cleanly
+    const disposedRestart = sidecar.restart();
+    sidecar.dispose();
+    await expect(disposedRestart).rejects.toThrow(/disposed/i);
+  });
 });
 
 describe('resolveGroveBinary', () => {

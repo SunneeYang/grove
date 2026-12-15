@@ -1,13 +1,21 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { BranchIcon, CloseIcon, WarnTriangleIcon } from '../icons/GroveIcons';
 import {
+  getWorkbenchState,
+  makeContextKey,
   patchWorkbenchState,
   useEffectiveRepoPath,
   useWorkbenchSlice,
   type GitFlowDialogState,
 } from '../store/useWorkbenchStore';
 import type { GitFlowConfig, GitFlowKind } from '../types';
-import { notify, rpc } from '../vscodeApi';
+import { getBranchOpConflict, notify, rpc } from '../vscodeApi';
+import { useDismiss, useFocusTrap } from './useDismiss';
+
+function isStaleContext(originContextKey: string): boolean {
+  const cur = getWorkbenchState();
+  return makeContextKey(cur.hostId, cur.repoPath, cur.worktreePath) !== originContextKey;
+}
 
 export interface GitFlowDialogProps {
   onRefresh: () => void;
@@ -41,13 +49,31 @@ function flowKindInfo(cfg: GitFlowConfig, kind: GitFlowKind) {
 
 export function GitFlowDialog({ onRefresh }: GitFlowDialogProps) {
   const dialog = useWorkbenchSlice('gitFlowDialog');
+  const hostId = useWorkbenchSlice('hostId');
   const repoPath = useEffectiveRepoPath();
   const repoName = useWorkbenchSlice('repoName');
   const snapshot = useWorkbenchSlice('snapshot');
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  const close = () => patchWorkbenchState({ gitFlowDialog: null });
+  useDismiss(Boolean(dialog), close);
+  useFocusTrap(Boolean(dialog), dialogRef);
 
   if (!dialog) return null;
 
-  const close = () => patchWorkbenchState({ gitFlowDialog: null });
+  const originDialog = dialog;
+  const originContextKey = makeContextKey(hostId, repoPath);
+  const handleDone = () => {
+    const cur = getWorkbenchState();
+    const sameContext =
+      makeContextKey(cur.hostId, cur.repoPath, cur.worktreePath) === originContextKey;
+    if (sameContext && cur.gitFlowDialog === originDialog) {
+      close();
+    }
+    if (sameContext) {
+      onRefresh();
+    }
+  };
 
   const defaultCfg: GitFlowConfig = (() => {
     const existing = snapshot?.Flow;
@@ -71,6 +97,7 @@ export function GitFlowDialog({ onRefresh }: GitFlowDialogProps) {
 
   return (
     <div
+      ref={dialogRef}
       className="g-backdrop"
       role="dialog"
       aria-modal="true"
@@ -80,38 +107,35 @@ export function GitFlowDialog({ onRefresh }: GitFlowDialogProps) {
     >
       {dialog.mode === 'init' ? (
         <InitFlowForm
+          key="init"
           repoPath={repoPath}
+          contextKey={originContextKey}
           repoName={repoName}
           initial={defaultCfg}
           onClose={close}
-          onDone={() => {
-            close();
-            onRefresh();
-          }}
+          onDone={handleDone}
         />
       ) : dialog.mode === 'start' ? (
         <StartFlowForm
+          key={`start:${dialog.kind}`}
           repoPath={repoPath}
+          contextKey={originContextKey}
           cfg={defaultCfg}
           kind={dialog.kind}
           dirty={isDirty}
           onClose={close}
-          onDone={() => {
-            close();
-            onRefresh();
-          }}
+          onDone={handleDone}
         />
       ) : (
         <FinishFlowForm
+          key={`finish:${dialog.kind}:${dialog.branch}`}
           repoPath={repoPath}
+          contextKey={originContextKey}
           cfg={defaultCfg}
           dialog={dialog}
           dirty={isDirty}
           onClose={close}
-          onDone={() => {
-            close();
-            onRefresh();
-          }}
+          onDone={handleDone}
         />
       )}
     </div>
@@ -120,17 +144,20 @@ export function GitFlowDialog({ onRefresh }: GitFlowDialogProps) {
 
 function InitFlowForm({
   repoPath,
+  contextKey,
   repoName,
   initial,
   onClose,
   onDone,
 }: {
   repoPath: string;
+  contextKey: string;
   repoName: string;
   initial: GitFlowConfig;
   onClose: () => void;
   onDone: () => void;
 }) {
+  const [originContextKey] = useState(contextKey);
   const [prod, setProd] = useState(initial.ProductionBranch);
   const [dev, setDev] = useState(initial.DevelopBranch);
   const [featurePrefix, setFeaturePrefix] = useState(initial.FeaturePrefix);
@@ -146,6 +173,12 @@ function InitFlowForm({
 
   async function submit() {
     if (invalid) return;
+    if (isStaleContext(originContextKey)) {
+      notify('warn', 'Repository changed — cancelled Git Flow action');
+      onClose();
+      return;
+    }
+    const submitContextKey = originContextKey;
     setBusy(true);
     try {
       await rpc('gitflow.init', {
@@ -161,7 +194,7 @@ function InitFlowForm({
         },
       });
       notify('info', initial.Initialized ? 'Git Flow configuration saved' : 'Git Flow initialized');
-      onDone();
+      if (!isStaleContext(submitContextKey)) onDone();
     } catch (err) {
       notify('error', 'Git Flow init failed', err instanceof Error ? err.message : String(err));
     } finally {
@@ -275,6 +308,7 @@ function InitFlowForm({
 
 function StartFlowForm({
   repoPath,
+  contextKey,
   cfg,
   kind,
   dirty,
@@ -282,12 +316,14 @@ function StartFlowForm({
   onDone,
 }: {
   repoPath: string;
+  contextKey: string;
   cfg: GitFlowConfig;
   kind: GitFlowKind;
   dirty: boolean;
   onClose: () => void;
   onDone: () => void;
 }) {
+  const [originContextKey] = useState(contextKey);
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -299,11 +335,17 @@ function StartFlowForm({
 
   async function submit() {
     if (!canSubmit) return;
+    if (isStaleContext(originContextKey)) {
+      notify('warn', 'Repository changed — cancelled Git Flow action');
+      onClose();
+      return;
+    }
+    const submitContextKey = originContextKey;
     setBusy(true);
     try {
       await rpc('gitflow.start', { repoPath, kind, name: shortName });
       notify('info', `Started ${info.prefix}${shortName}`);
-      onDone();
+      if (!isStaleContext(submitContextKey)) onDone();
     } catch (err) {
       notify('error', `Start ${info.label} failed`, err instanceof Error ? err.message : String(err));
     } finally {
@@ -383,6 +425,7 @@ function StartFlowForm({
 
 function FinishFlowForm({
   repoPath,
+  contextKey,
   cfg,
   dialog,
   dirty,
@@ -390,12 +433,14 @@ function FinishFlowForm({
   onDone,
 }: {
   repoPath: string;
+  contextKey: string;
   cfg: GitFlowConfig;
   dialog: Extract<GitFlowDialogState, { mode: 'finish' }>;
   dirty: boolean;
   onClose: () => void;
   onDone: () => void;
 }) {
+  const [originContextKey] = useState(contextKey);
   const [deleteBranch, setDeleteBranch] = useState(true);
   const [noTag, setNoTag] = useState(false);
   const [tagMessage, setTagMessage] = useState('');
@@ -420,9 +465,15 @@ function FinishFlowForm({
 
   async function submit() {
     if (dirty || busy) return;
+    if (isStaleContext(originContextKey)) {
+      notify('warn', 'Repository changed — cancelled Git Flow action');
+      onClose();
+      return;
+    }
+    const submitContextKey = originContextKey;
     setBusy(true);
     try {
-      await rpc('gitflow.finish', {
+      const res = await rpc('gitflow.finish', {
         repoPath,
         kind: dialog.kind,
         name: dialog.name,
@@ -430,11 +481,16 @@ function FinishFlowForm({
         noTag: versioned ? noTag : true,
         tagMessage: tagMessage.trim(),
       });
-      notify('info', `Finished ${dialog.branch}`);
-      onDone();
+      const conflict = getBranchOpConflict(res);
+      if (conflict) {
+        notify('warn', `Finish ${dialog.branch} paused with merge conflicts`, conflict.detail);
+      } else {
+        notify('info', `Finished ${dialog.branch}`);
+      }
+      if (!isStaleContext(submitContextKey)) onDone();
     } catch (err) {
       notify('error', `Finish ${info.label} failed`, err instanceof Error ? err.message : String(err));
-      onDone();
+      if (!isStaleContext(submitContextKey)) onDone();
     } finally {
       setBusy(false);
     }

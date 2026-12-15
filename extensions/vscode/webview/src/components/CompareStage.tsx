@@ -1,22 +1,31 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CompareIcon } from '../icons/GroveIcons';
 import { DiffLensRouter } from '../lenses/DiffLensRouter';
 import {
   getWorkbenchState,
   patchWorkbenchState,
   updateDiffOptions,
+  updatePaneSizes,
   useEffectiveRepoPath,
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
-import type { FileChange } from '../types';
+import type { FileChange, TableReloadOptions } from '../types';
 import { isAbortError, notify, rpc } from '../vscodeApi';
+import { SplitResizer } from './SplitResizer';
 
 export interface CompareStageProps {
   onRefresh: () => void;
-  onReloadDiffOptions: (opts: { tableFormat?: string; tableKeyColumn?: string }) => void;
+  tableOptions?: TableReloadOptions;
+  rawLoading?: boolean;
+  onReloadDiffOptions: (opts: TableReloadOptions) => void;
 }
 
-export function CompareStage({ onRefresh, onReloadDiffOptions }: CompareStageProps) {
+export function CompareStage({
+  onRefresh,
+  tableOptions,
+  rawLoading,
+  onReloadDiffOptions,
+}: CompareStageProps) {
   const repoPath = useEffectiveRepoPath();
   const compareA = useWorkbenchSlice('compareA');
   const compareB = useWorkbenchSlice('compareB');
@@ -26,9 +35,12 @@ export function CompareStage({ onRefresh, onReloadDiffOptions }: CompareStagePro
   const diffEnhancing = useWorkbenchSlice('diffEnhancing');
   const diffError = useWorkbenchSlice('diffError');
   const diffOptions = useWorkbenchSlice('diffOptions');
+  const paneSizes = useWorkbenchSlice('paneSizes');
 
   const [files, setFiles] = useState<FileChange[]>([]);
   const [loading, setLoading] = useState(false);
+  const splitHRef = useRef<HTMLDivElement>(null);
+  const filesPaneRef = useRef<HTMLDivElement>(null);
 
   const refA = compareA?.Hash ?? '';
   const refB = compareB?.Hash ?? '';
@@ -134,8 +146,15 @@ export function CompareStage({ onRefresh, onReloadDiffOptions }: CompareStagePro
         </div>
       </div>
 
-      <div className="g-split-h">
-        <div className="g-files-pane" style={{ width: 230 }}>
+      <div ref={splitHRef} className="g-split-h">
+        <div
+          ref={filesPaneRef}
+          className="g-files-pane"
+          style={{
+            width: paneSizes.compareFilesWidth,
+            maxWidth: 'min(480px, calc(100% - 160px))',
+          }}
+        >
           <div style={{ padding: '4px 8px', fontSize: 10.5, fontWeight: 600, color: 'var(--g-fg-3)' }}>
             RANGE FILES ({files.length})
           </div>
@@ -172,6 +191,22 @@ export function CompareStage({ onRefresh, onReloadDiffOptions }: CompareStagePro
           </div>
         </div>
 
+        <SplitResizer
+          orientation="vertical"
+          label="Resize range files pane"
+          value={paneSizes.compareFilesWidth}
+          min={160}
+          max={480}
+          minOther={160}
+          containerRef={splitHRef}
+          onPreview={(px) => {
+            if (filesPaneRef.current) {
+              filesPaneRef.current.style.width = `${px}px`;
+            }
+          }}
+          onCommit={(px) => updatePaneSizes({ compareFilesWidth: Math.round(px) })}
+        />
+
         <div className="g-diff-pane">
           <DiffLensRouter
             repoPath={repoPath}
@@ -185,6 +220,8 @@ export function CompareStage({ onRefresh, onReloadDiffOptions }: CompareStagePro
             enhancing={diffEnhancing}
             error={diffError}
             options={diffOptions}
+            tableOptions={tableOptions}
+            rawLoading={rawLoading}
             onUpdateOptions={updateDiffOptions}
             onReloadOptions={onReloadDiffOptions}
             onRefresh={onRefresh}

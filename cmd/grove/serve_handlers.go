@@ -608,9 +608,21 @@ func (s *serveServer) handleWorkspaceBatch(ctx context.Context, raw json.RawMess
 		}
 	}
 
+	type batchItemResultDTO struct {
+		model.BatchItemResult
+		HostID string `json:"hostId,omitempty"`
+	}
+	type batchResultDTO struct {
+		Operation string               `json:"Operation"`
+		Items     []batchItemResultDTO `json:"Items"`
+		Succeeded int                  `json:"Succeeded"`
+		Failed    int                  `json:"Failed"`
+		Skipped   int                  `json:"Skipped"`
+	}
+
 	if len(targets) == 0 {
 		return map[string]any{
-			"result": model.BatchResult{Operation: op, Items: []model.BatchItemResult{}},
+			"result": batchResultDTO{Operation: op, Items: []batchItemResultDTO{}},
 		}, nil
 	}
 
@@ -623,7 +635,7 @@ func (s *serveServer) handleWorkspaceBatch(ctx context.Context, raw json.RawMess
 
 	var (
 		mu       sync.Mutex
-		combined = model.BatchResult{Operation: op, Items: make([]model.BatchItemResult, 0, totalRepos)}
+		combined = batchResultDTO{Operation: op, Items: make([]batchItemResultDTO, 0, totalRepos)}
 		eg, gctx = errgroup.WithContext(batchCtx)
 	)
 	for _, target := range targets {
@@ -693,7 +705,12 @@ func (s *serveServer) handleWorkspaceBatch(ctx context.Context, raw json.RawMess
 			}
 
 			mu.Lock()
-			combined.Items = append(combined.Items, res.Items...)
+			for _, item := range res.Items {
+				combined.Items = append(combined.Items, batchItemResultDTO{
+					BatchItemResult: item,
+					HostID:          t.hostID,
+				})
+			}
 			combined.Succeeded += res.Succeeded
 			combined.Failed += res.Failed
 			combined.Skipped += res.Skipped
@@ -3139,7 +3156,8 @@ func (s *serveServer) handleHealthApply(ctx context.Context, raw json.RawMessage
 
 func (s *serveServer) handleConfigSave(raw json.RawMessage) (any, error) {
 	p, err := decodeParams[struct {
-		Config *config.Config `json:"config"`
+		Config  *config.Config `json:"config"`
+		GitOnly bool           `json:"gitOnly"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -3152,30 +3170,36 @@ func (s *serveServer) handleConfigSave(raw json.RawMessage) (any, error) {
 	defer s.configMu.Unlock()
 
 	_, curCfg, _ := s.snapshotState()
-	next := p.Config.Clone()
-	if curCfg != nil {
-		// Preserve sidebar-owned visibility, pinning, sort, and collapse fields when unrelated settings save.
-		if curCfg.UI.RepoSort != "" {
-			next.UI.RepoSort = curCfg.UI.RepoSort
-		}
-		next.Groups.HiddenRepos = slices.Clone(curCfg.Groups.HiddenRepos)
-		next.Groups.HiddenDirs = slices.Clone(curCfg.Groups.HiddenDirs)
-		next.Groups.PinnedRepos = slices.Clone(curCfg.Groups.PinnedRepos)
-		next.Groups.CollapsedGroups = slices.Clone(curCfg.Groups.CollapsedGroups)
-		next.Groups.CollapsedHosts = slices.Clone(curCfg.Groups.CollapsedHosts)
-		if p.Config.Hosts == nil && len(curCfg.Hosts) > 0 {
-			next.Hosts = curCfg.Clone().Hosts
-		} else if len(next.Hosts) > 0 && len(curCfg.Hosts) > 0 {
-			curByID := make(map[string]config.HostConfig, len(curCfg.Hosts))
-			for _, h := range curCfg.Hosts {
-				curByID[h.ID] = h
+	var next config.Config
+	if p.GitOnly && curCfg != nil {
+		next = curCfg.Clone()
+		next.Git = p.Config.Git
+	} else {
+		next = p.Config.Clone()
+		if curCfg != nil {
+			// Preserve sidebar-owned visibility, pinning, sort, and collapse fields when unrelated settings save.
+			if curCfg.UI.RepoSort != "" {
+				next.UI.RepoSort = curCfg.UI.RepoSort
 			}
-			for i := range next.Hosts {
-				if existing, ok := curByID[next.Hosts[i].ID]; ok {
-					next.Hosts[i].HiddenRepos = slices.Clone(existing.HiddenRepos)
-					next.Hosts[i].HiddenDirs = slices.Clone(existing.HiddenDirs)
-					next.Hosts[i].PinnedRepos = slices.Clone(existing.PinnedRepos)
-					next.Hosts[i].CollapsedGroups = slices.Clone(existing.CollapsedGroups)
+			next.Groups.HiddenRepos = slices.Clone(curCfg.Groups.HiddenRepos)
+			next.Groups.HiddenDirs = slices.Clone(curCfg.Groups.HiddenDirs)
+			next.Groups.PinnedRepos = slices.Clone(curCfg.Groups.PinnedRepos)
+			next.Groups.CollapsedGroups = slices.Clone(curCfg.Groups.CollapsedGroups)
+			next.Groups.CollapsedHosts = slices.Clone(curCfg.Groups.CollapsedHosts)
+			if p.Config.Hosts == nil && len(curCfg.Hosts) > 0 {
+				next.Hosts = curCfg.Clone().Hosts
+			} else if len(next.Hosts) > 0 && len(curCfg.Hosts) > 0 {
+				curByID := make(map[string]config.HostConfig, len(curCfg.Hosts))
+				for _, h := range curCfg.Hosts {
+					curByID[h.ID] = h
+				}
+				for i := range next.Hosts {
+					if existing, ok := curByID[next.Hosts[i].ID]; ok {
+						next.Hosts[i].HiddenRepos = slices.Clone(existing.HiddenRepos)
+						next.Hosts[i].HiddenDirs = slices.Clone(existing.HiddenDirs)
+						next.Hosts[i].PinnedRepos = slices.Clone(existing.PinnedRepos)
+						next.Hosts[i].CollapsedGroups = slices.Clone(existing.CollapsedGroups)
+					}
 				}
 			}
 		}

@@ -311,6 +311,8 @@ export class GroveSidecar extends EventEmitter {
   private restartAttempt = 0;
   private restartTimer: NodeJS.Timeout | null = null;
   private startPromise: Promise<InitializeResult> | null = null;
+  private restartPromise: Promise<InitializeResult> | null = null;
+  private startGen = 0;
   private initInfo: InitializeResult = {};
 
   constructor(opts: SidecarOptions) {
@@ -342,6 +344,16 @@ export class GroveSidecar extends EventEmitter {
     if (this.disposed) {
       throw new Error('Grove sidecar has been disposed');
     }
+    if (this.restartPromise) {
+      return this.restartPromise;
+    }
+    return this.startNow();
+  }
+
+  private async startNow(): Promise<InitializeResult> {
+    if (this.disposed) {
+      throw new Error('Grove sidecar has been disposed');
+    }
     if (this.state === 'ready' && this.proc) {
       return this.initInfo;
     }
@@ -353,7 +365,8 @@ export class GroveSidecar extends EventEmitter {
     this.intentionalStop = false;
     this.setState(this.restartAttempt > 0 ? 'reconnecting' : 'starting');
 
-    const startRun = this.spawnAndInitialize();
+    const gen = ++this.startGen;
+    const startRun = this.spawnAndInitialize(gen);
     this.startPromise = startRun;
     try {
       return await startRun;
@@ -364,15 +377,71 @@ export class GroveSidecar extends EventEmitter {
     }
   }
 
-  async restart(): Promise<InitializeResult> {
+  restart(): Promise<InitializeResult> {
+    if (this.disposed) {
+      return Promise.reject(new Error('Grove sidecar has been disposed'));
+    }
     this.clearRestartTimer();
     this.restartAttempt = 0;
-    this.stopChild(true);
-    return this.start();
+    const prev = this.startPromise;
+    if (prev || this.proc) {
+      this.startGen += 1;
+      this.startPromise = null;
+      this.stopChild(true);
+      this.restartPromise = null;
+    }
+    if (this.restartPromise) {
+      return this.restartPromise;
+    }
+    let run!: Promise<InitializeResult>;
+    run = (async (): Promise<InitializeResult> => {
+      try {
+        if (prev) {
+          await prev.catch(() => undefined);
+        }
+        // Yield one microtask so synchronous restart() bursts coalesce into a single spawn.
+        await Promise.resolve();
+        while (true) {
+          if (this.disposed) {
+            throw new Error('Grove sidecar has been disposed');
+          }
+          if (this.restartPromise && this.restartPromise !== run) {
+            return await this.restartPromise;
+          }
+          try {
+            const res = await this.startNow();
+            if (this.disposed) {
+              throw new Error('Grove sidecar has been disposed');
+            }
+            if ((this.restartPromise && this.restartPromise !== run) || this.state !== 'ready' || !this.proc) {
+              continue;
+            }
+            return res;
+          } catch (err) {
+            if (this.disposed) {
+              throw new Error('Grove sidecar has been disposed');
+            }
+            if (this.restartPromise && this.restartPromise !== run) {
+              continue;
+            }
+            throw err;
+          }
+        }
+      } finally {
+        if (this.restartPromise === run) {
+          this.restartPromise = null;
+        }
+      }
+    })();
+    this.restartPromise = run;
+    return run;
   }
 
   dispose(): void {
     this.disposed = true;
+    this.startGen += 1;
+    this.startPromise = null;
+    this.restartPromise = null;
     this.clearRestartTimer();
     this.stopChild(true);
     this.removeAllListeners();
@@ -477,7 +546,7 @@ export class GroveSidecar extends EventEmitter {
     }
   }
 
-  private async spawnAndInitialize(): Promise<InitializeResult> {
+  private async spawnAndInitialize(gen: number): Promise<InitializeResult> {
     const binary = this.opts.resolveBinary();
     this.log(`Spawning sidecar: ${binary} serve --stdio`);
     this.framer.reset();
@@ -492,7 +561,22 @@ export class GroveSidecar extends EventEmitter {
         }));
 
     const child = spawner(binary, ['serve', '--stdio'], this.opts.cwd);
+    if (this.disposed || gen !== this.startGen) {
+      this.killChild(child);
+      throw new Error('Grove sidecar start superseded');
+    }
     this.proc = child;
+
+    child.stdin.on('error', (err) => {
+      if (this.proc !== child || this.intentionalStop || this.disposed) {
+        return;
+      }
+      this.log(`Sidecar stdin error: ${err.message}`);
+      this.proc = null;
+      this.framer.reset();
+      this.killChild(child);
+      this.handleUnexpectedDisconnect(err);
+    });
 
     child.stdout.on('data', (chunk: Buffer) => {
       if (this.proc !== child) {
@@ -504,8 +588,18 @@ export class GroveSidecar extends EventEmitter {
           this.handleIncomingMessage(child, msg);
         }
       } catch (err) {
-        this.log(`Sidecar frame error: ${String(err)}`);
+        if (this.proc !== child) {
+          return;
+        }
+        const frameErr = err instanceof Error ? err : new Error(String(err));
+        this.log(`Sidecar frame error: ${frameErr.message}`);
+        this.proc = null;
+        this.framer.reset();
+        this.killChild(child);
         this.emit('protocolError', err);
+        if (!this.disposed && !this.intentionalStop && this.proc === null) {
+          this.handleUnexpectedDisconnect(frameErr);
+        }
       }
     });
 
@@ -540,17 +634,34 @@ export class GroveSidecar extends EventEmitter {
       );
     });
 
+    const isStale = (): boolean =>
+      this.disposed || this.intentionalStop || gen !== this.startGen || this.proc !== child;
+
     try {
       const result = await this.request<InitializeResult>('initialize', {
         clientName: 'grove-vscode',
         clientVersion: '0.1.0',
       });
+      if (isStale()) {
+        if (this.proc === child) {
+          this.proc = null;
+        }
+        this.killChild(child);
+        throw new Error('Grove sidecar start superseded');
+      }
       this.initInfo = result ?? {};
       this.restartAttempt = 0;
       this.setState('ready');
       this.emit('ready', this.initInfo);
       return this.initInfo;
     } catch (err) {
+      if (isStale()) {
+        if (this.proc === child) {
+          this.proc = null;
+        }
+        this.killChild(child);
+        throw err;
+      }
       // Allow sidecars that have not implemented `initialize` (-32601 Method not found) to still work.
       if (err instanceof JsonRpcClientError && err.code === -32601) {
         this.initInfo = {};
@@ -787,15 +898,19 @@ export class GroveSidecar extends EventEmitter {
     this.proc = null;
     this.framer.reset();
     if (child) {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Process already exited.
-      }
+      this.killChild(child);
     }
     this.rejectAllPending(new Error('Grove sidecar stopped'));
     if (intentional) {
       this.setState('stopped');
+    }
+  }
+
+  private killChild(child: SidecarProcessLike): void {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // Process already exited.
     }
   }
 

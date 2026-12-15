@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   ChevronDownIcon,
   ContextFullIcon,
@@ -28,7 +28,9 @@ import {
   useEffectiveRepoPath,
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
-import { notify, openQuickPick, rpc } from '../vscodeApi';
+import { isMacPlatform } from '../types';
+import { getBranchOpConflict, notify, openQuickPick, rpc } from '../vscodeApi';
+import { setPendingReturnFocus, useDismiss } from './useDismiss';
 
 export interface TopToolbarProps {
   onRefresh: () => void;
@@ -77,6 +79,12 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
   const [pullMenuOpen, setPullMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const pullMenuRef = useRef<HTMLDivElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
+
+  useDismiss(pullMenuOpen, () => setPullMenuOpen(false), pullMenuRef);
+  useDismiss(moreMenuOpen, () => setMoreMenuOpen(false), moreMenuRef);
 
   const currentBranch = getCurrentBranch(snapshot);
   const activeFlow = getActiveGitFlow(snapshot);
@@ -94,8 +102,13 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
   async function runAction(label: string, method: string, params: Record<string, unknown>) {
     setBusyAction(label);
     try {
-      await rpc(method, params);
-      notify('info', `${label} succeeded`);
+      const res = await rpc(method, params);
+      const conflict = getBranchOpConflict(res);
+      if (conflict) {
+        notify('warn', `${label} paused with merge conflicts`, conflict.detail);
+      } else {
+        notify('info', `${label} succeeded`);
+      }
       onRefresh();
     } catch (err) {
       notify('error', `${label} failed`, err instanceof Error ? err.message : String(err));
@@ -127,17 +140,21 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
         <button
           type="button"
           className="g-toolbar-btn"
+          aria-label="Fetch"
+          title="Fetch"
           disabled={!repoPath || busyAction !== null}
           onClick={() => runAction('Fetch', 'workspace.refreshRepo', { repoPath, fetch: true })}
         >
           <FetchIcon size={12} />
-          <span>Fetch</span>
+          <span className="g-toolbar-label">Fetch</span>
         </button>
 
-        <div style={{ position: 'relative' }}>
+        <div ref={pullMenuRef} style={{ position: 'relative' }}>
           <button
             type="button"
             className="g-toolbar-btn"
+            aria-label="Pull"
+            title="Pull"
             aria-haspopup="menu"
             aria-expanded={pullMenuOpen}
             disabled={!repoPath || busyAction !== null}
@@ -147,7 +164,7 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
             }}
           >
             <PullIcon size={12} />
-            <span>Pull</span>
+            <span className="g-toolbar-label">Pull</span>
             <ChevronDownIcon size={9} />
           </button>
           {pullMenuOpen ? (
@@ -179,11 +196,15 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
         <button
           type="button"
           className="g-toolbar-btn"
+          aria-label={
+            currentBranch && currentBranch.Ahead > 0 ? `Push (${currentBranch.Ahead} ahead)` : 'Push'
+          }
+          title="Push"
           disabled={!repoPath || busyAction !== null}
           onClick={() => runAction('Push', 'diff.push', { repoPath })}
         >
           <PushIcon size={12} />
-          <span>Push</span>
+          <span className="g-toolbar-label">Push</span>
           {currentBranch && currentBranch.Ahead > 0 ? (
             <span className="g-badge g-badge--pine g-nums">↑{currentBranch.Ahead}</span>
           ) : null}
@@ -192,11 +213,13 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
         <button
           type="button"
           className="g-toolbar-btn"
+          aria-label="Stash"
+          title="Stash"
           disabled={!repoPath || busyAction !== null}
           onClick={() => runAction('Stash', 'stash.create', { repoPath, message: '' })}
         >
           <StashIcon size={12} />
-          <span>Stash</span>
+          <span className="g-toolbar-label">Stash</span>
         </button>
       </div>
 
@@ -235,7 +258,7 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
             {batchProgress.done}/{batchProgress.total}
           </span>
         ) : null}
-        <span className="g-kbd">⌘K</span>
+        <span className="g-kbd">{isMacPlatform() ? '⌘K G' : 'Ctrl+K G'}</span>
       </button>
 
       {/* Right: Fork-style 7-icon Diff Toolbar + Overflow Menu */}
@@ -321,8 +344,9 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
 
         <span className="g-divider-v" />
 
-        <div style={{ position: 'relative' }}>
+        <div ref={moreMenuRef} style={{ position: 'relative' }}>
           <button
+            ref={moreBtnRef}
             type="button"
             className="g-icon-btn"
             aria-label="More repository actions"
@@ -343,6 +367,7 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
                 role="menuitem"
                 className="g-menu-item"
                 onClick={() => {
+                  setPendingReturnFocus(moreBtnRef.current);
                   setMoreMenuOpen(false);
                   patchWorkbenchState({ healthOpen: true });
                 }}
@@ -354,6 +379,7 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
                 role="menuitem"
                 className="g-menu-item"
                 onClick={() => {
+                  setPendingReturnFocus(moreBtnRef.current);
                   setMoreMenuOpen(false);
                   patchWorkbenchState({ authModalOpen: true });
                 }}

@@ -309,12 +309,32 @@ function joinRemoteFilePath(repoPath: string, filePath: string, pathSep = '/'): 
   return `${base}${sep}${rel}`;
 }
 
-function quotePOSIXShell(value: string): string {
+export function quotePOSIXShell(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export function openRemoteSSHTerminal(
+  name: string,
+  sshTarget: string,
+  remoteRepoPath: string,
+): vscode.Terminal {
+  const terminal = vscode.window.createTerminal({
+    name,
+    shellPath: 'ssh',
+    shellArgs: [
+      '-t',
+      '--',
+      sshTarget,
+      `cd ${quotePOSIXShell(remoteRepoPath)} && exec \${SHELL:-sh} -l`,
+    ],
+  });
+  terminal.show();
+  return terminal;
 }
 
 function shouldInjectHostId(method: string): boolean {
   return (
+    !method.startsWith('auth.') &&
     !method.startsWith('remote.') &&
     !method.startsWith('config.') &&
     method !== 'initialize' &&
@@ -745,15 +765,8 @@ export class WorkbenchManager {
     viewKind: ViewKind,
     getPanelHostId?: () => string | undefined,
   ): ManagedWebview {
-    webview.html = buildWebviewHtml({
-      cspSource: webview.cspSource,
-      distWebviewDir: this.distWebviewDir,
-      toResourceUri: (filePath) => webview.asWebviewUri(vscode.Uri.file(filePath)).toString(),
-      title,
-      viewKind,
-    });
-
     const pendingByLocalId = new Map<string, PendingWebviewRpc>();
+    let messageSub: vscode.Disposable = { dispose: () => {} };
     const managed: ManagedWebview = {
       webview,
       pendingByLocalId,
@@ -770,10 +783,21 @@ export class WorkbenchManager {
         this.activeWebviews.delete(managed);
       },
     };
-    const messageSub = webview.onDidReceiveMessage((raw: WebviewToHostMessage) => {
-      void this.handleWebviewMessage(managed, raw, getInitMessage, getPanelHostId);
+    messageSub = webview.onDidReceiveMessage((raw: WebviewToHostMessage) => {
+      void this.handleWebviewMessage(managed, raw, getInitMessage, getPanelHostId).catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        void vscode.window.showErrorMessage(`Grove action failed: ${message}`);
+      });
     });
     this.activeWebviews.add(managed);
+
+    webview.html = buildWebviewHtml({
+      cspSource: webview.cspSource,
+      distWebviewDir: this.distWebviewDir,
+      toResourceUri: (filePath) => webview.asWebviewUri(vscode.Uri.file(filePath)).toString(),
+      title,
+      viewKind,
+    });
     return managed;
   }
 
@@ -846,7 +870,10 @@ export class WorkbenchManager {
   ): Promise<void> {
     const { webview, pendingByLocalId } = managed;
     const resolveHostId = (explicit?: string): string | undefined => {
-      if (explicit && explicit !== 'local') {
+      if (explicit === 'local') {
+        return undefined;
+      }
+      if (explicit) {
         return explicit;
       }
       const panelHost = getPanelHostId?.();
@@ -956,6 +983,8 @@ export class WorkbenchManager {
           repoPath: msg.repoPath,
           filePath: msg.filePath,
           ...(hostId ? { hostId } : {}),
+          status: msg.status,
+          oldPath: msg.oldPath,
           staged: msg.staged,
           commitHash: msg.commitHash,
           refA: msg.refA,
@@ -1093,12 +1122,10 @@ export class WorkbenchManager {
       await vscode.env.clipboard.writeText(remoteTargetPath);
       vscode.window.setStatusBarMessage('Copied remote path', 2000);
     } else if (picked === 'Open SSH Terminal' && sshTarget) {
-      const terminal = vscode.window.createTerminal({
-        name: `SSH: ${host?.meta.name || sshTarget}`,
-      });
-      terminal.show();
-      terminal.sendText(
-        `ssh -t -- ${quotePOSIXShell(sshTarget)} ${quotePOSIXShell(`cd ${quotePOSIXShell(remoteRepoPath)} && exec \${SHELL:-sh} -l`)}`,
+      openRemoteSSHTerminal(
+        `SSH: ${host?.meta.name || sshTarget}`,
+        sshTarget,
+        remoteRepoPath,
       );
     }
   }

@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { getWorkbenchState } from '../store/useWorkbenchStore';
+import { ErrorBoundary } from '../components/ErrorBoundary';
+import { getWorkbenchState, resetWorkbenchStore } from '../store/useWorkbenchStore';
 import type { FileDiff, HostToWebviewMessage, RepoSnapshot, WebviewToHostMessage } from '../types';
 import { rpc } from '../vscodeApi';
 
@@ -1019,5 +1020,261 @@ describe('App view routing and RPC bridge', () => {
     expect(getWorkbenchState().selectedTarget).toBeNull();
     expect(getWorkbenchState().diff).toBeNull();
     expect(screen.queryByText('range:compare.ts')).toBeNull();
+  });
+
+  it('resets tableOpts when switching files and closes auth modal on Escape', async () => {
+    const diffCalls: Array<Record<string, unknown>> = [];
+    const makeTableDiff = (file: string, col: string): FileDiff => ({
+      Kind: 'table',
+      Path: file,
+      Table: {
+        Sheets: [
+          {
+            Name: 'Sheet1',
+            Columns: [{ Name: col }],
+            Rows: [
+              {
+                Key: '1',
+                OldRow: 1,
+                NewRow: 1,
+                Status: 'modified',
+                Cells: [{ Old: '1', New: '2', Changed: true }],
+              },
+            ],
+            Added: 0,
+            Removed: 0,
+            Modified: 1,
+            Moved: 0,
+          },
+        ],
+      },
+    });
+    const snap: RepoSnapshot = {
+      Branches: [
+        { Name: 'main', FullRef: 'refs/heads/main', IsCurrent: true, IsRemote: false, Ahead: 0, Behind: 0, HeadSHA: '1' },
+      ],
+      Stashes: [],
+      Changes: [
+        { Path: 'a.csv', Status: 'M', Staged: false },
+        { Path: 'b.csv', Status: 'M', Staged: false },
+      ],
+      Operation: { Kind: '', InProgress: false, HasConflicts: false },
+      Flow: { Initialized: false, ProductionBranch: 'main', DevelopBranch: 'develop', FeaturePrefix: 'feature/', ReleasePrefix: 'release/', HotfixPrefix: 'hotfix/', TagPrefix: 'v' },
+      LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+    };
+
+    installMockHost((method, params) => {
+      if (method === 'diff.getFile') {
+        diffCalls.push(params ?? {});
+        const p = String(params?.path ?? '');
+        return makeTableDiff(p, p === 'a.csv' ? 'hero_id' : 'item_id');
+      }
+      if (method === 'auth.credentialsList') {
+        return { helper: { Helper: 'osxkeychain', DefaultHelper: 'osxkeychain', OSStoreDetected: true }, entries: [] };
+      }
+      if (method === 'auth.sshKeysList') return [];
+      return {};
+    });
+
+    render(<App />);
+    sendHostMessage({
+      type: 'init',
+      view: 'workbench',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      initialMode: 'changes',
+      initialSnapshot: snap,
+    });
+
+    await waitFor(() => expect(screen.getByLabelText('Key column')).toBeTruthy());
+    fireEvent.change(screen.getByLabelText('Key column'), { target: { value: 'col:hero_id' } });
+    await waitFor(() => expect(diffCalls.some((c) => c.path === 'a.csv' && Array.isArray(c.keys))).toBe(true));
+
+    // Switch to b.csv -> first diff.getFile for b.csv must NOT carry hero_id or format from a.csv
+    fireEvent.click(screen.getByText('b.csv'));
+    await waitFor(() => expect(diffCalls.some((c) => c.path === 'b.csv')).toBe(true));
+    const bCalls = diffCalls.filter((c) => c.path === 'b.csv');
+    expect(bCalls[0].keys).toBeUndefined();
+    expect(bCalls[0].format).toBeUndefined();
+
+    // Open Git & Auth modal from More menu, render safely with nested helper, and close on Escape
+    const moreBtn = screen.getByRole('button', { name: 'More repository actions' });
+    fireEvent.click(moreBtn);
+    fireEvent.click(screen.getByRole('menuitem', { name: /Git & Auth Settings/i }));
+    await waitFor(() => expect(screen.getByText('Keychain: osxkeychain')).toBeTruthy());
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(getWorkbenchState().authModalOpen).toBe(false);
+    expect(document.activeElement).toBe(moreBtn);
+  });
+
+  it('scopes tableOpts by staged state, sends alignByRow for Row #, and fetches raw text on demand without mutating global fullFile (F-17/F-18/F-19)', async () => {
+    const diffCalls: Array<Record<string, unknown>> = [];
+    const makeTableDiff = (staged: boolean, raw?: string): FileDiff => ({
+      Kind: 'table',
+      Path: 'a.csv',
+      Raw: raw,
+      Table: {
+        Sheets: [
+          {
+            Name: 'Sheet1',
+            KeyColumn: 'id',
+            Columns: [{ Name: 'id' }, { Name: 'val' }],
+            Rows: [
+              {
+                Key: '1',
+                OldRow: 1,
+                NewRow: 1,
+                Status: 'modified',
+                Cells: [
+                  { Old: '1', New: '1', Changed: false },
+                  { Old: staged ? 's0' : 'u0', New: staged ? 's1' : 'u1', Changed: true },
+                ],
+              },
+            ],
+            Added: 0,
+            Removed: 0,
+            Modified: 1,
+            Moved: 0,
+          },
+        ],
+      },
+    });
+    const snap: RepoSnapshot = {
+      Branches: [{ Name: 'main', FullRef: 'refs/heads/main', IsCurrent: true, IsRemote: false, Ahead: 0, Behind: 0, HeadSHA: '1' }],
+      Stashes: [],
+      Changes: [
+        { Path: 'a.csv', Status: 'M', Staged: false },
+        { Path: 'a.csv', Status: 'M', Staged: true },
+      ],
+      Operation: { Kind: '', InProgress: false, HasConflicts: false },
+      Flow: { Initialized: false, ProductionBranch: 'main', DevelopBranch: 'develop', FeaturePrefix: 'feature/', ReleasePrefix: 'release/', HotfixPrefix: 'hotfix/', TagPrefix: 'v' },
+      LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+    };
+
+    installMockHost((method, params) => {
+      if (method === 'diff.getFile') {
+        diffCalls.push(params ?? {});
+        const staged = Boolean(params?.staged);
+        return makeTableDiff(staged, params?.fullFile ? 'id,val\n1,u1' : undefined);
+      }
+      return {};
+    });
+
+    render(<App />);
+    sendHostMessage({
+      type: 'init',
+      view: 'workbench',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      initialMode: 'changes',
+      initialSnapshot: snap,
+    });
+
+    await waitFor(() => expect(screen.getByText('u1')).toBeTruthy());
+
+    // Select Row # on unstaged a.csv -> sends alignByRow: true, omits keys, stays selected
+    fireEvent.change(screen.getByLabelText('Key column'), { target: { value: 'row' } });
+    await waitFor(() =>
+      expect(diffCalls.some((c) => c.staged === false && c.alignByRow === true && c.keys === undefined)).toBe(true),
+    );
+    expect((screen.getByLabelText('Key column') as HTMLSelectElement).value).toBe('row');
+
+    // Click Raw on unstaged a.csv -> fetches fullFile: true without toggling global diffOptions.fullFile
+    fireEvent.click(screen.getByRole('button', { name: 'Raw' }));
+    await waitFor(() => expect(screen.getByText(/id,val/)).toBeTruthy());
+    expect(diffCalls.some((c) => c.staged === false && c.fullFile === true)).toBe(true);
+    expect(getWorkbenchState().diffOptions.fullFile).toBe(false);
+
+    // Switch to staged a.csv (same filePath!) -> resets tableOpts and remounts TableLens to Auto + Table view
+    const rows = screen.getAllByText('a.csv');
+    fireEvent.click(rows[1]);
+    await waitFor(() => expect(diffCalls.some((c) => c.staged === true)).toBe(true));
+    const stagedCall = diffCalls.find((c) => c.staged === true)!;
+    expect(stagedCall.alignByRow).toBe(false);
+    expect(stagedCall.keys).toBeUndefined();
+    expect(stagedCall.fullFile).toBe(false);
+    await waitFor(() => expect((screen.getByLabelText('Key column') as HTMLSelectElement).value).toBe('auto'));
+  });
+
+  it('sends ready once on root ErrorBoundary retry and reloads on delayed duplicate init (R-02)', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sent: WebviewToHostMessage[] = [];
+    let snapshotCount = 0;
+    const makeSnap = (file: string): RepoSnapshot => ({
+      Branches: [{ Name: 'main', FullRef: 'refs/heads/main', IsCurrent: true, IsRemote: false, Ahead: 0, Behind: 0, HeadSHA: '1' }],
+      Stashes: [],
+      Changes: [{ Path: file, Status: 'M', Staged: false }],
+      Operation: { Kind: '', InProgress: false, HasConflicts: false },
+      Flow: { Initialized: false, ProductionBranch: 'main', DevelopBranch: 'develop', FeaturePrefix: 'feature/', ReleasePrefix: 'release/', HotfixPrefix: 'hotfix/', TagPrefix: 'v' },
+      LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+    });
+
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        sent.push(msg);
+        if (msg.type === 'rpc' && msg.method === 'repo.loadSnapshot') {
+          snapshotCount += 1;
+          const file = snapshotCount === 1 ? 'first.ts' : 'second.ts';
+          queueMicrotask(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: { type: 'rpcResult', id: msg.id, result: makeSnap(file) } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        } else if (msg.type === 'rpc' && msg.method === 'diff.getFile') {
+          queueMicrotask(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: {
+                  type: 'rpcResult',
+                  id: msg.id,
+                  result: { Kind: 'text', Path: String(msg.params?.path ?? ''), Hunks: [] },
+                } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        }
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    let shouldCrash = true;
+    function GuardedApp() {
+      if (shouldCrash) throw new Error('boom');
+      return <App />;
+    }
+
+    render(
+      <ErrorBoundary onReset={() => resetWorkbenchStore()}>
+        <GuardedApp />
+      </ErrorBoundary>,
+    );
+    expect(screen.getByRole('alert')).toBeTruthy();
+
+    shouldCrash = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(sent.filter((m) => m.type === 'ready')).toHaveLength(1);
+
+    const initMsg: HostToWebviewMessage = {
+      type: 'init',
+      view: 'workbench',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      initialMode: 'changes',
+    };
+    sendHostMessage(initMsg);
+    await waitFor(() => expect(screen.getByText('first.ts')).toBeTruthy());
+    expect(snapshotCount).toBe(1);
+
+    // Delayed duplicate init without initialSnapshot must trigger a reload instead of hanging
+    sendHostMessage({ ...initMsg });
+    await waitFor(() => expect(screen.getByText('second.ts')).toBeTruthy());
+    expect(snapshotCount).toBe(2);
+    expect(screen.queryByText('Loading repository...')).toBeNull();
   });
 });

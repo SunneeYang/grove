@@ -510,4 +510,168 @@ describe('RemoteSettingsView and remote host UI', () => {
       });
     });
   });
+
+  it('guards null listenAddrs and null hostsChanged payloads without crashing', async () => {
+    installMockHost((method) => {
+      if (method === 'remote.serverStatus') {
+        return {
+          status: sampleServerStatus,
+          interfaces: null,
+          config: { enabled: true, port: 29418, listenAddrs: null },
+        };
+      }
+      if (method === 'remote.listHosts') {
+        return { hosts: null };
+      }
+      return {};
+    });
+
+    render(<RemoteSettingsView />);
+    await waitFor(() => {
+      expect(screen.getByText('Listening')).toBeTruthy();
+    });
+
+    sendHostMessage({ type: 'hostsChanged', hosts: null as unknown as HostSnapshot[] });
+    expect(screen.getByText(/No remote computers configured/i)).toBeTruthy();
+  });
+
+  it('does not notify success when applyPort fails and ignores stale probeSsh responses after editing SSH fields (F-26)', async () => {
+    const sent: WebviewToHostMessage[] = [];
+    const pendingProbes: string[] = [];
+
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        sent.push(msg);
+        if (msg.type !== 'rpc') return;
+        if (msg.method === 'remote.probeSSH') {
+          pendingProbes.push(msg.id);
+          return;
+        }
+        queueMicrotask(() => {
+          if (msg.method === 'remote.serverStatus') {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: {
+                  type: 'rpcResult',
+                  id: msg.id,
+                  result: {
+                    status: sampleServerStatus,
+                    interfaces: [],
+                    config: { enabled: true, port: 29418, listenAddrs: [] },
+                  },
+                } satisfies HostToWebviewMessage,
+              }),
+            );
+          } else if (msg.method === 'remote.listHosts') {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: { type: 'rpcResult', id: msg.id, result: { hosts: [] } } satisfies HostToWebviewMessage,
+              }),
+            );
+          } else if (msg.method === 'remote.saveServer') {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: { type: 'rpcResult', id: msg.id, error: { code: -1, message: 'address in use' } } satisfies HostToWebviewMessage,
+              }),
+            );
+          }
+        });
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    render(<RemoteSettingsView />);
+    await waitFor(() => expect(screen.getByText('Listening')).toBeTruthy());
+
+    // Expand Network & port and submit failing port change
+    fireEvent.click(screen.getByRole('button', { name: /Network & port/i }));
+    fireEvent.change(screen.getByLabelText('Remote access port'), { target: { value: '29999' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+
+    await waitFor(() => {
+      expect(sent).toContainEqual(
+        expect.objectContaining({ type: 'notify', level: 'error', detail: 'address in use' }),
+      );
+    });
+    expect(sent.some((m) => m.type === 'notify' && m.level === 'info')).toBe(false);
+
+    // Open Add SSH form, start probe, edit sshTarget while in flight -> aborts probe & ignores stale result
+    fireEvent.click(screen.getByText('+ Add computer'));
+    fireEvent.click(screen.getByRole('tab', { name: /Linux Server \(SSH\)/i }));
+    fireEvent.change(screen.getByLabelText('SSH Target'), { target: { value: 'dev@host-a' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Probe Server' }));
+    await waitFor(() => expect(pendingProbes).toHaveLength(1));
+
+    const firstProbeId = pendingProbes[0];
+    fireEvent.change(screen.getByLabelText('SSH Target'), { target: { value: 'dev@host-b' } });
+    expect(sent).toContainEqual({ type: 'cancelRpc', id: firstProbeId });
+    expect((screen.getByRole('button', { name: 'Probe Server' }) as HTMLButtonElement).disabled).toBe(false);
+
+    // Stale probe response arriving late must not populate probeResult
+    sendHostMessage({
+      type: 'rpcResult',
+      id: firstProbeId,
+      result: {
+        probe: { os: 'linux', arch: 'arm64', daemonRunning: false },
+        plan: { action: 'start_stdio', reason: 'stale host-a' },
+      },
+    });
+    expect(screen.queryByText('stale host-a')).toBeNull();
+  });
+
+  it('cancels in-flight probeSsh and enables Pair & Connect when switching from SSH tab to Peer tab (R-11)', async () => {
+    const sent: WebviewToHostMessage[] = [];
+    const pendingProbes: string[] = [];
+
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        sent.push(msg);
+        if (msg.type !== 'rpc') return;
+        if (msg.method === 'remote.probeSSH') {
+          pendingProbes.push(msg.id);
+          return;
+        }
+        queueMicrotask(() => {
+          const result =
+            msg.method === 'remote.serverStatus'
+              ? { status: sampleServerStatus, interfaces: [], config: { enabled: true, port: 29418, listenAddrs: [] } }
+              : { hosts: [] };
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              data: { type: 'rpcResult', id: msg.id, result } satisfies HostToWebviewMessage,
+            }),
+          );
+        });
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    render(<RemoteSettingsView />);
+    await waitFor(() => expect(screen.getByText('Listening')).toBeTruthy());
+
+    fireEvent.click(screen.getByText('+ Add computer'));
+    fireEvent.change(screen.getByLabelText('Pairing Invite URI'), {
+      target: { value: 'grove-pair://100.64.0.30:29418?fp=sha256:abcdef1234567890&s=secret123' },
+    });
+    fireEvent.click(screen.getByRole('tab', { name: /Linux Server \(SSH\)/i }));
+    fireEvent.change(screen.getByLabelText('SSH Target'), { target: { value: 'dev@host-a' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Probe Server' }));
+    await waitFor(() => expect(pendingProbes).toHaveLength(1));
+
+    const probeId = pendingProbes[0];
+    fireEvent.click(screen.getByRole('tab', { name: /Grove Peer/i }));
+    expect(sent).toContainEqual({ type: 'cancelRpc', id: probeId });
+    expect((screen.getByRole('button', { name: 'Pair & Connect' }) as HTMLButtonElement).disabled).toBe(false);
+
+    // Late probe error must be ignored
+    sendHostMessage({
+      type: 'rpcResult',
+      id: probeId,
+      error: { code: -1, message: 'ssh timeout' },
+    });
+    await Promise.resolve();
+    expect(sent.some((m) => m.type === 'notify' && m.level === 'error')).toBe(false);
+  });
 });

@@ -399,4 +399,108 @@ describe('fleetTree filtering, grouping, and badges', () => {
     const singleNodes = singleProvider.getChildren();
     expect(singleNodes.map((n) => n.kind)).toEqual(['hiddenSection']);
   });
+
+  it('resolves owning parent repo for remote POSIX and Windows linked worktrees without duplicating entries (F-28)', () => {
+    const provider = new FleetTreeProvider();
+    const localRepo = makeRepo({ Name: 'local-app', Path: '/srv/app' });
+    const linuxRepo = makeRepo({
+      Name: 'linux-app',
+      Path: '/srv/app',
+      Worktrees: [
+        makeWorktree({ Path: '/srv/app', IsMain: true }),
+        makeWorktree({ Path: '/srv/app-wt', IsMain: false }),
+      ],
+    });
+    const winRepo = makeRepo({
+      Name: 'win-app',
+      Path: 'D:\\work\\app',
+      Worktrees: [
+        makeWorktree({ Path: 'D:\\work\\app', IsMain: true }),
+        makeWorktree({ Path: 'D:\\work\\wt\\feat', IsMain: false }),
+      ],
+    });
+    provider.setHosts([
+      {
+        meta: { id: 'local', name: 'Local', kind: 'local', os: 'darwin', arch: 'arm64', pathSep: '/', version: '0.8.1', protocolVersion: 1 },
+        status: 'online',
+        versionBehind: false,
+        repos: [localRepo],
+        isLocal: true,
+      },
+      {
+        meta: { id: 'linux-01', name: 'Linux', kind: 'ssh', os: 'linux', arch: 'amd64', pathSep: '/', version: '0.8.1', protocolVersion: 1 },
+        status: 'online',
+        versionBehind: false,
+        repos: [linuxRepo],
+        isLocal: false,
+      },
+      {
+        meta: { id: 'win-01', name: 'Win', kind: 'peer', os: 'windows', arch: 'amd64', pathSep: '\\', version: '0.8.1', protocolVersion: 1 },
+        status: 'online',
+        versionBehind: false,
+        repos: [winRepo],
+        isLocal: false,
+      },
+    ]);
+
+    expect(provider.resolveOwningRepoPath('/srv/app-wt', 'linux-01')).toBe('/srv/app');
+    expect(provider.resolveOwningRepoPath('/srv/app-wt/src/a.ts', 'linux-01')).toBe('/srv/app');
+    expect(provider.resolveOwningRepoPath('/srv/app-wt2', 'linux-01')).toBe('/srv/app-wt2');
+    // Local host does not own linux-01's linked worktree
+    expect(provider.resolveOwningRepoPath('/srv/app-wt', 'local')).toBe('/srv/app-wt');
+    // Windows host matches backslash, forward-slash, and case-insensitive paths
+    expect(provider.resolveOwningRepoPath('D:\\work\\wt\\feat', 'win-01')).toBe('D:\\work\\app');
+    expect(provider.resolveOwningRepoPath('d:/work/wt/feat/sub/file.go', 'win-01')).toBe('D:\\work\\app');
+
+    // Updating resolved parent repo replaces in place instead of appending
+    const owner = provider.resolveOwningRepoPath('/srv/app-wt', 'linux-01');
+    provider.updateRepo({ ...linuxRepo, Path: owner, UnstagedCount: 3 }, 'linux-01');
+    expect(provider.getHost('linux-01')?.repos).toHaveLength(1);
+    expect(provider.getHost('linux-01')?.repos[0].UnstagedCount).toBe(3);
+  });
+
+  it('matches getParent with getChildren for a single named group in single-host and scoped multi-host modes (F-30)', () => {
+    const provider = new FleetTreeProvider();
+    const namedRepo = makeRepo({ Name: 'grove', Group: 'core', Path: '/work/grove' });
+    provider.setRepos([namedRepo]);
+
+    const root = provider.getChildren();
+    expect(root).toHaveLength(1);
+    expect(root[0].kind).toBe('group');
+    const repoNode = provider.getChildren(root[0])[0];
+    const parent = provider.getParent(repoNode);
+    expect(parent).toMatchObject({ kind: 'group', name: 'core' });
+    expect(provider.getParent(parent!)).toBeUndefined();
+
+    // Single 'other' group is collapsed -> parent is undefined
+    provider.setRepos([makeRepo({ Name: 'misc', Group: 'other', Path: '/work/misc' })]);
+    const otherRoot = provider.getChildren();
+    expect(otherRoot[0].kind).toBe('repo');
+    expect(provider.getParent(otherRoot[0])).toBeUndefined();
+
+    // Multi-host scoped to a single host with one named group keeps group node
+    provider.setHosts([
+      {
+        meta: { id: 'local', name: 'Local', kind: 'local', os: 'darwin', arch: 'arm64', pathSep: '/', version: '0.8.1', protocolVersion: 1 },
+        status: 'online',
+        versionBehind: false,
+        repos: [namedRepo],
+        isLocal: true,
+      },
+      {
+        meta: { id: 'linux-01', name: 'Linux', kind: 'ssh', os: 'linux', arch: 'amd64', pathSep: '/', version: '0.8.1', protocolVersion: 1 },
+        status: 'online',
+        versionBehind: false,
+        repos: [makeRepo({ Name: 'srv', Group: 'backend', Path: '/srv/app' })],
+        isLocal: false,
+      },
+    ]);
+    provider.setHostScope('linux-01');
+    const scopedRoot = provider.getChildren();
+    expect(scopedRoot[0]).toMatchObject({ kind: 'group', name: 'backend', hostId: 'linux-01' });
+    const scopedRepo = provider.getChildren(scopedRoot[0])[0];
+    const scopedParent = provider.getParent(scopedRepo);
+    expect(scopedParent).toMatchObject({ kind: 'group', name: 'backend', hostId: 'linux-01' });
+    expect(provider.getParent(scopedParent!)).toBeUndefined();
+  });
 });

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   ArrowDownIcon,
@@ -7,14 +7,15 @@ import {
   ExternalIcon,
   SearchIcon,
 } from '../icons/GroveIcons';
-import type {
-  DiffHunk,
-  DiffLine,
-  DiffTarget,
-  DiffViewOptions,
-  FileDiff,
-  HighlightToken,
-  MovedBlock,
+import {
+  normalizeDiffStatus,
+  type DiffHunk,
+  type DiffLine,
+  type DiffTarget,
+  type DiffViewOptions,
+  type FileDiff,
+  type HighlightToken,
+  type MovedBlock,
 } from '../types';
 import { confirmAction, notify, openNativeDiff, rpc } from '../vscodeApi';
 
@@ -23,14 +24,40 @@ export interface SemanticAstLensProps {
   target: DiffTarget;
   diff: FileDiff;
   enhancing?: boolean;
+  standalone?: boolean;
   options: DiffViewOptions;
   onUpdateOptions: (partial: Partial<DiffViewOptions>) => void;
   onRefresh?: () => void;
 }
 
+type OverviewMark = 'add' | 'del' | 'mod' | null;
+
+const MAX_MINIMAP_BUCKETS = 500;
+const SPLIT_CELL_CHROME_PX = 96; // 44px gutter + 16px sign + 16px right pad + 20px slack
+const UNIFIED_LINE_CHROME_PX = 140; // 44px*2 gutters + 16px sign + 36px slack
+
+function measureDisplayCols(text: string, tabWidth: number): number {
+  let cols = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 9) {
+      cols += tabWidth;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      cols += 2;
+      i += 1;
+    } else if (code >= 0x1100) {
+      cols += 2;
+    } else {
+      cols += 1;
+    }
+  }
+  return cols;
+}
+
 type RenderRow =
   | { kind: 'hunk'; hunkIdx: number; hunk: DiffHunk }
   | { kind: 'line'; hunkIdx: number; lineIdx: number; line: DiffLine }
+  | { kind: 'split'; hunkIdx: number; rowIdx: number; left: DiffLine | null; right: DiffLine | null }
   | { kind: 'gap'; gapId: string; oldStart: number; newStart: number; count: number }
   | { kind: 'expanded'; oldLine: number; newLine: number; text: string; tokens?: HighlightToken[] };
 
@@ -88,6 +115,7 @@ export function SemanticAstLens({
   target,
   diff,
   enhancing = false,
+  standalone = false,
   options,
   onUpdateOptions,
   onRefresh,
@@ -101,8 +129,11 @@ export function SemanticAstLens({
   const [matchCursor, setMatchCursor] = useState(0);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const minimapRef = useRef<HTMLDivElement>(null);
   const thumbRef = useRef<HTMLDivElement>(null);
+  const extraSplitPxRef = useRef({ left: 0, right: 0 });
+  const splitColsRef = useRef({ left: 0, right: 0 });
 
   const fileKey = [
     target.filePath,
@@ -149,7 +180,7 @@ export function SemanticAstLens({
   const { rows, hiddenCount, overviewMarks } = useMemo(() => {
     const hunks = diff.Hunks ?? [];
     const built: RenderRow[] = [];
-    const marks: Array<'add' | 'del' | null> = [];
+    const marks: OverviewMark[] = [];
     let hidden = 0;
     let prevOldEnd = 1;
     let prevNewEnd = 1;
@@ -196,39 +227,226 @@ export function SemanticAstLens({
 
       built.push({ kind: 'hunk', hunkIdx, hunk });
       marks.push(null);
-      hunk.Lines.forEach((line, lineIdx) => {
-        built.push({ kind: 'line', hunkIdx, lineIdx, line });
-        marks.push(
-          line.Kind === 'addition' ? 'add' : line.Kind === 'deletion' ? 'del' : null,
-        );
-      });
+      if (options.sideBySide) {
+        const lines = hunk.Lines;
+        let i = 0;
+        let rowIdx = 0;
+        while (i < lines.length) {
+          const line = lines[i];
+          if (line.Kind === 'deletion') {
+            const dels: DiffLine[] = [];
+            while (i < lines.length && lines[i].Kind === 'deletion') dels.push(lines[i++]);
+            const adds: DiffLine[] = [];
+            while (i < lines.length && lines[i].Kind === 'addition') adds.push(lines[i++]);
+            const count = Math.max(dels.length, adds.length);
+            for (let k = 0; k < count; k++) {
+              const left = dels[k] ?? null;
+              const right = adds[k] ?? null;
+              built.push({ kind: 'split', hunkIdx, rowIdx: rowIdx++, left, right });
+              marks.push(left && right ? 'mod' : right ? 'add' : 'del');
+            }
+            continue;
+          }
+          if (line.Kind === 'addition') {
+            built.push({ kind: 'split', hunkIdx, rowIdx: rowIdx++, left: null, right: line });
+            marks.push('add');
+            i++;
+            continue;
+          }
+          built.push({ kind: 'split', hunkIdx, rowIdx: rowIdx++, left: line, right: line });
+          marks.push(null);
+          i++;
+        }
+      } else {
+        hunk.Lines.forEach((line, lineIdx) => {
+          built.push({ kind: 'line', hunkIdx, lineIdx, line });
+          marks.push(
+            line.Kind === 'addition' ? 'add' : line.Kind === 'deletion' ? 'del' : null,
+          );
+        });
+      }
 
       prevOldEnd = hunk.OldStart + Math.max(hunk.OldCount, 0);
       prevNewEnd = hunk.NewStart + Math.max(hunk.NewCount, 0);
     });
 
     return { rows: built, hiddenCount: hidden, overviewMarks: marks };
-  }, [diff.Hunks, diff.NewLines, diff.NewTokens, options.hideFormatting, options.hideComments, fmtHunks, cmtHunks, expandedGaps]);
+  }, [
+    diff.Hunks,
+    diff.NewLines,
+    diff.NewTokens,
+    options.hideFormatting,
+    options.hideComments,
+    options.sideBySide,
+    fmtHunks,
+    cmtHunks,
+    expandedGaps,
+  ]);
+
+  const minimapBars = useMemo(() => {
+    const total = overviewMarks.length;
+    const bars: Array<{ topPct: number; heightPct: number; kind: 'add' | 'del' | 'mod' }> = [];
+    if (total === 0) return bars;
+    if (total <= MAX_MINIMAP_BUCKETS) {
+      const heightPct = 100 / total;
+      for (let i = 0; i < total; i++) {
+        const m = overviewMarks[i];
+        if (m) bars.push({ topPct: (i / total) * 100, heightPct, kind: m });
+      }
+      return bars;
+    }
+    const bucketSize = total / MAX_MINIMAP_BUCKETS;
+    const heightPct = 100 / MAX_MINIMAP_BUCKETS;
+    for (let b = 0; b < MAX_MINIMAP_BUCKETS; b++) {
+      const start = Math.floor(b * bucketSize);
+      const end = Math.min(total, Math.ceil((b + 1) * bucketSize));
+      let hasAdd = false;
+      let hasDel = false;
+      for (let i = start; i < end; i++) {
+        const m = overviewMarks[i];
+        if (m === 'mod') {
+          hasAdd = true;
+          hasDel = true;
+          break;
+        }
+        if (m === 'add') hasAdd = true;
+        else if (m === 'del') hasDel = true;
+      }
+      if (hasAdd && hasDel) {
+        bars.push({ topPct: (b / MAX_MINIMAP_BUCKETS) * 100, heightPct, kind: 'mod' });
+      } else if (hasAdd) {
+        bars.push({ topPct: (b / MAX_MINIMAP_BUCKETS) * 100, heightPct, kind: 'add' });
+      } else if (hasDel) {
+        bars.push({ topPct: (b / MAX_MINIMAP_BUCKETS) * 100, heightPct, kind: 'del' });
+      }
+    }
+    return bars;
+  }, [overviewMarks]);
+
+  const semanticEntries = useMemo(
+    () => diff.SemanticData?.Entries ?? [],
+    [diff.SemanticData?.Entries],
+  );
+  const isSemanticMode = dataMode === 'semantic' && hasSemanticData;
+  const trimmedFindQuery = findQuery.trim();
 
   const matches = useMemo(() => {
-    const q = findQuery.trim().toLowerCase();
+    const q = trimmedFindQuery.toLowerCase();
     if (!q) return [];
     const indices: number[] = [];
+    if (isSemanticMode) {
+      semanticEntries.forEach((entry, idx) => {
+        if (
+          (entry.Path ?? '').toLowerCase().includes(q) ||
+          (entry.OldValue ?? '').toLowerCase().includes(q) ||
+          (entry.NewValue ?? '').toLowerCase().includes(q)
+        ) {
+          indices.push(idx);
+        }
+      });
+      return indices;
+    }
     rows.forEach((r, idx) => {
       if (r.kind === 'line' && r.line.Text.toLowerCase().includes(q)) indices.push(idx);
       else if (r.kind === 'expanded' && r.text.toLowerCase().includes(q)) indices.push(idx);
+      else if (
+        r.kind === 'split' &&
+        (r.left?.Text.toLowerCase().includes(q) ||
+          (r.right !== r.left && r.right?.Text.toLowerCase().includes(q)))
+      ) {
+        indices.push(idx);
+      }
     });
     return indices;
-  }, [rows, findQuery]);
+  }, [isSemanticMode, semanticEntries, rows, trimmedFindQuery]);
 
-  const semanticEntries = diff.SemanticData?.Entries ?? [];
+  const safeMatchCursor = matches.length > 0 ? Math.min(matchCursor, matches.length - 1) : 0;
+  const matchSet = useMemo(() => new Set(matches), [matches]);
+  const activeMatchIndex = findOpen && matches.length > 0 ? matches[safeMatchCursor] : -1;
+  const findRowClass = (idx: number) =>
+    !findOpen || !matchSet.has(idx)
+      ? ''
+      : idx === activeMatchIndex
+        ? ' is-find-match is-find-current'
+        : ' is-find-match';
+
+  const { maxLeftCols, maxRightCols, maxUnifiedCols } = useMemo(() => {
+    if (options.wordWrap) return { maxLeftCols: 0, maxRightCols: 0, maxUnifiedCols: 0 };
+    const tabWidth = options.showInvisibles ? 5 : 8;
+    let left = 0;
+    let right = 0;
+    let unified = 0;
+    for (const r of rows) {
+      if (r.kind === 'split') {
+        const lw = r.left ? measureDisplayCols(r.left.Text, tabWidth) : 0;
+        if (r.left) left = Math.max(left, lw);
+        if (r.right) {
+          right = Math.max(right, r.right === r.left ? lw : measureDisplayCols(r.right.Text, tabWidth));
+        }
+      } else if (r.kind === 'expanded') {
+        const w = measureDisplayCols(r.text, tabWidth);
+        if (options.sideBySide) {
+          left = Math.max(left, w);
+          right = Math.max(right, w);
+        } else {
+          unified = Math.max(unified, w);
+        }
+      } else if (r.kind === 'line') {
+        unified = Math.max(unified, measureDisplayCols(r.line.Text, tabWidth));
+      }
+    }
+    return { maxLeftCols: left, maxRightCols: right, maxUnifiedCols: unified };
+  }, [rows, options.wordWrap, options.sideBySide, options.showInvisibles]);
+
+  splitColsRef.current = { left: maxLeftCols, right: maxRightCols };
+  const isSplitNoWrap = !options.wordWrap && options.sideBySide && !isSemanticMode;
+
+  const applySplitWidths = useCallback((el: HTMLElement) => {
+    const { left, right } = splitColsRef.current;
+    const { left: extraLeft, right: extraRight } = extraSplitPxRef.current;
+    el.style.setProperty(
+      '--g-split-left-min',
+      `calc(${left}ch + ${SPLIT_CELL_CHROME_PX + extraLeft}px)`,
+    );
+    el.style.setProperty(
+      '--g-split-right-min',
+      `calc(${right}ch + ${SPLIT_CELL_CHROME_PX + extraRight}px)`,
+    );
+    el.style.width = `max(100%, calc(${left + right}ch + ${SPLIT_CELL_CHROME_PX * 2 + extraLeft + extraRight}px))`;
+  }, []);
+
+  const measureSplitOverflow = useCallback(() => {
+    if (!isSplitNoWrap) return;
+    const el = contentRef.current;
+    if (!el) return;
+    let addLeft = 0;
+    let addRight = 0;
+    for (const cell of el.querySelectorAll<HTMLElement>('.g-diff-split-cell')) {
+      const overflow = cell.scrollWidth - cell.clientWidth;
+      if (overflow < 0.5) continue;
+      const px = Math.ceil(overflow);
+      if (cell.classList.contains('g-diff-split-cell--left')) {
+        if (px > addLeft) addLeft = px;
+      } else if (cell.classList.contains('g-diff-split-cell--right')) {
+        if (px > addRight) addRight = px;
+      }
+    }
+    if (addLeft >= 1 || addRight >= 1) {
+      extraSplitPxRef.current = {
+        left: extraSplitPxRef.current.left + addLeft,
+        right: extraSplitPxRef.current.right + addRight,
+      };
+      applySplitWidths(el);
+    }
+  }, [isSplitNoWrap, applySplitWidths]);
+
   const moves: MovedBlock[] = diff.Structure?.Moves ?? [];
 
   const virtualizer = useVirtualizer({
-    count: dataMode === 'semantic' && hasSemanticData ? semanticEntries.length : rows.length,
+    count: isSemanticMode ? semanticEntries.length : rows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: (i) => {
-      if (dataMode === 'semantic' && hasSemanticData) return 28;
+      if (isSemanticMode) return 28;
       const r = rows[i];
       if (r?.kind === 'hunk') return 26;
       if (r?.kind === 'gap') return 24;
@@ -236,6 +454,122 @@ export function SemanticAstLens({
     },
     overscan: 20,
   });
+
+  const virtualItems = virtualizer.getVirtualItems();
+  const visibleRangeKey =
+    virtualItems.length > 0
+      ? `${virtualItems[0].index}:${virtualItems[virtualItems.length - 1].index}`
+      : '';
+
+  const findMatchesRef = useRef(matches);
+  findMatchesRef.current = matches;
+  const virtualizerRef = useRef(virtualizer);
+  virtualizerRef.current = virtualizer;
+
+  useEffect(() => {
+    if (!findOpen || !trimmedFindQuery) return;
+    setMatchCursor(0);
+    const first = findMatchesRef.current[0];
+    if (first !== undefined) {
+      virtualizerRef.current.scrollToIndex(first, { align: 'center' });
+    }
+  }, [findOpen, trimmedFindQuery, isSemanticMode, options.sideBySide]);
+
+  const syncMinimapThumb = useCallback(() => {
+    const scroller = scrollRef.current;
+    const thumb = thumbRef.current;
+    if (!scroller || !thumb) return;
+    const { scrollHeight, clientHeight, scrollTop } = scroller;
+    if (scrollHeight <= 0 || clientHeight <= 0) {
+      thumb.style.top = '0%';
+      thumb.style.height = '100%';
+      minimapRef.current?.setAttribute('aria-valuenow', '0');
+      return;
+    }
+    const heightPct = Math.max(4, Math.min(100, (clientHeight / scrollHeight) * 100));
+    const maxScroll = Math.max(0, scrollHeight - clientHeight);
+    const scrollRatio = maxScroll > 0 ? Math.max(0, Math.min(1, scrollTop / maxScroll)) : 0;
+    thumb.style.height = `${heightPct}%`;
+    thumb.style.top = `${scrollRatio * (100 - heightPct)}%`;
+    minimapRef.current?.setAttribute('aria-valuenow', String(Math.round(scrollRatio * 100)));
+  }, []);
+
+  useLayoutEffect(() => {
+    extraSplitPxRef.current = { left: 0, right: 0 };
+    if (isSplitNoWrap && contentRef.current) {
+      applySplitWidths(contentRef.current);
+    }
+  }, [
+    fileKey,
+    diff,
+    options.sideBySide,
+    options.wordWrap,
+    options.showInvisibles,
+    dataMode,
+    isSplitNoWrap,
+    applySplitWidths,
+  ]);
+
+  useLayoutEffect(() => {
+    measureSplitOverflow();
+  }, [
+    measureSplitOverflow,
+    visibleRangeKey,
+    rows.length,
+    maxLeftCols,
+    maxRightCols,
+    fileKey,
+    diff,
+    options.showInvisibles,
+    dataMode,
+  ]);
+
+  useLayoutEffect(() => {
+    virtualizer.measure();
+    syncMinimapThumb();
+  }, [options.wordWrap, options.sideBySide, dataMode, virtualizer, syncMinimapThumb]);
+
+  useLayoutEffect(() => {
+    syncMinimapThumb();
+  }, [rows.length, diff, syncMinimapThumb]);
+
+  const hasVirtualContent = dataMode === 'semantic' ? hasSemanticData : rows.length > 0;
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const contentEl = contentRef.current;
+    let lastWidth = el.clientWidth;
+    let rafId = 0;
+    const scheduleSync = () => {
+      syncMinimapThumb();
+      if (typeof requestAnimationFrame === 'function') {
+        if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          syncMinimapThumb();
+        });
+      }
+    };
+    const ro = new ResizeObserver((entries) => {
+      if (options.wordWrap) {
+        const scrollerEntry = entries.find((entry) => entry.target === el);
+        const nextWidth = scrollerEntry?.contentRect.width ?? el.clientWidth;
+        if (Math.abs(nextWidth - lastWidth) > 0.5) {
+          lastWidth = nextWidth;
+          virtualizer.measure();
+        }
+      }
+      measureSplitOverflow();
+      scheduleSync();
+    });
+    ro.observe(el);
+    if (contentEl) ro.observe(contentEl);
+    return () => {
+      if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, [options.wordWrap, dataMode, hasVirtualContent, virtualizer, syncMinimapThumb, measureSplitOverflow]);
 
   function jumpToMatch(nextIdx: number) {
     if (matches.length === 0) return;
@@ -252,9 +586,7 @@ export function SemanticAstLens({
     const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(rect.height, 1)));
     const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
     scroller.scrollTop = ratio * maxScroll;
-    if (thumbRef.current) {
-      thumbRef.current.style.top = `${ratio * 85}%`;
-    }
+    syncMinimapThumb();
   }
 
   function handleMinimapPointerDown(e: React.PointerEvent<HTMLDivElement>) {
@@ -311,23 +643,27 @@ export function SemanticAstLens({
       {/* Semantic AST Lens Toolbar */}
       <div className="g-lens-bar" role="toolbar" aria-label="Semantic diff controls">
         <div className="g-toolbar-group" style={{ gap: 6 }}>
-          <button
-            type="button"
-            className="g-toolbar-btn"
-            onClick={() =>
-              openNativeDiff({
-                repoPath,
-                filePath: target.filePath,
-                staged: target.staged,
-                commitHash: target.commitHash,
-                refA: target.refA,
-                refB: target.refB,
-              })
-            }
-          >
-            <ExternalIcon size={11} />
-            <span>VS Code Native</span>
-          </button>
+          {standalone ? (
+            <button
+              type="button"
+              className="g-toolbar-btn"
+              onClick={() =>
+                openNativeDiff({
+                  repoPath,
+                  filePath: target.filePath,
+                  status: diff.Status,
+                  oldPath: diff.OldPath,
+                  staged: target.staged,
+                  commitHash: target.commitHash,
+                  refA: target.refA,
+                  refB: target.refB,
+                })
+              }
+            >
+              <ExternalIcon size={11} />
+              <span>VS Code Native</span>
+            </button>
+          ) : null}
 
           {hasSemanticData ? (
             <div className="g-segmented" role="group" aria-label="Structured diff mode">
@@ -419,19 +755,19 @@ export function SemanticAstLens({
               setMatchCursor(0);
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') jumpToMatch(e.shiftKey ? matchCursor - 1 : matchCursor + 1);
+              if (e.key === 'Enter') jumpToMatch(e.shiftKey ? safeMatchCursor - 1 : safeMatchCursor + 1);
               if (e.key === 'Escape') setFindOpen(false);
             }}
           />
           <span className="g-nums" style={{ fontSize: 11, color: 'var(--g-fg-2)' }}>
-            {matches.length > 0 ? `${matchCursor + 1}/${matches.length}` : '0 matches'}
+            {matches.length > 0 ? `${safeMatchCursor + 1}/${matches.length}` : '0 matches'}
           </span>
           <button
             type="button"
             className="g-icon-btn"
             aria-label="Previous match"
             disabled={matches.length === 0}
-            onClick={() => jumpToMatch(matchCursor - 1)}
+            onClick={() => jumpToMatch(safeMatchCursor - 1)}
           >
             <ArrowUpIcon size={10} />
           </button>
@@ -440,7 +776,7 @@ export function SemanticAstLens({
             className="g-icon-btn"
             aria-label="Next match"
             disabled={matches.length === 0}
-            onClick={() => jumpToMatch(matchCursor + 1)}
+            onClick={() => jumpToMatch(safeMatchCursor + 1)}
           >
             <ArrowDownIcon size={10} />
           </button>
@@ -551,21 +887,25 @@ export function SemanticAstLens({
           style={{ flex: 1, minWidth: 0, overflow: 'auto' }}
           onScroll={(e) => {
             savedScrollTopRef.current = e.currentTarget.scrollTop;
+            syncMinimapThumb();
           }}
         >
           {dataMode === 'semantic' && hasSemanticData ? (
-            <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
-              {virtualizer.getVirtualItems().map((item) => {
+            <div ref={contentRef} style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
+              {virtualItems.map((item) => {
                 const entry = semanticEntries[item.index];
+                const status = normalizeDiffStatus(entry.Status);
                 const badgeClass =
-                  entry.Status === 'added'
+                  status === 'added'
                     ? 'g-badge--add'
-                    : entry.Status === 'removed'
+                    : status === 'removed'
                       ? 'g-badge--del'
                       : 'g-badge--mod';
                 return (
                   <div
                     key={`${entry.Path}-${item.index}`}
+                    data-index={item.index}
+                    className={findRowClass(item.index).trim() || undefined}
                     style={{
                       position: 'absolute',
                       top: 0,
@@ -580,17 +920,17 @@ export function SemanticAstLens({
                       borderBottom: '1px solid var(--g-border)',
                     }}
                   >
-                    <span className={`g-badge ${badgeClass}`}>{entry.Status}</span>
+                    <span className={`g-badge ${badgeClass}`}>{status}</span>
                     <span className="g-mono" style={{ fontWeight: 600 }}>
                       {entry.Path}
                     </span>
                     <span className="g-mono g-truncate" style={{ color: 'var(--g-fg-2)' }}>
-                      {entry.Status === 'modified' ? (
+                      {status === 'modified' ? (
                         <>
                           <span className="g-cell-old">{entry.OldValue}</span>
                           <span className="g-cell-new">{entry.NewValue}</span>
                         </>
-                      ) : entry.Status === 'removed' ? (
+                      ) : status === 'removed' ? (
                         <span className="g-cell-old">{entry.OldValue}</span>
                       ) : (
                         <span className="g-cell-new">{entry.NewValue}</span>
@@ -609,8 +949,30 @@ export function SemanticAstLens({
               </span>
             </div>
           ) : (
-            <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
-              {virtualizer.getVirtualItems().map((item) => {
+            <div
+              ref={contentRef}
+              className="g-diff-canvas"
+              style={
+                (options.wordWrap
+                  ? { height: virtualizer.getTotalSize(), position: 'relative' }
+                  : options.sideBySide
+                    ? {
+                        height: virtualizer.getTotalSize(),
+                        position: 'relative',
+                        minWidth: '100%',
+                        width: `max(100%, calc(${maxLeftCols + maxRightCols}ch + ${SPLIT_CELL_CHROME_PX * 2 + extraSplitPxRef.current.left + extraSplitPxRef.current.right}px))`,
+                        '--g-split-left-min': `calc(${maxLeftCols}ch + ${SPLIT_CELL_CHROME_PX + extraSplitPxRef.current.left}px)`,
+                        '--g-split-right-min': `calc(${maxRightCols}ch + ${SPLIT_CELL_CHROME_PX + extraSplitPxRef.current.right}px)`,
+                      }
+                    : {
+                        height: virtualizer.getTotalSize(),
+                        position: 'relative',
+                        minWidth: '100%',
+                        width: `max(100%, calc(${maxUnifiedCols}ch + ${UNIFIED_LINE_CHROME_PX}px))`,
+                      }) as CSSProperties
+              }
+            >
+              {virtualItems.map((item) => {
                 const row = rows[item.index];
                 if (row.kind === 'gap') {
                   return (
@@ -697,26 +1059,128 @@ export function SemanticAstLens({
                   );
                 }
 
+                const measureRef = options.wordWrap ? virtualizer.measureElement : undefined;
+                const rowSizeStyle = options.wordWrap ? { minHeight: 20 } : { height: item.size };
+
                 if (row.kind === 'expanded') {
+                  if (options.sideBySide) {
+                    const content = renderTokens(
+                      row.text,
+                      row.tokens,
+                      'context',
+                      options.showInvisibles,
+                    );
+                    return (
+                      <div
+                        key={`exp-${row.newLine}`}
+                        ref={measureRef}
+                        data-index={item.index}
+                        data-testid="diff-split-row"
+                        className={`g-diff-split-row ${options.wordWrap ? 'is-wrap' : ''}${findRowClass(item.index)}`}
+                        style={{
+                          position: 'absolute',
+                          top: 0,
+                          left: 0,
+                          width: '100%',
+                          ...rowSizeStyle,
+                          transform: `translateY(${item.start}px)`,
+                        }}
+                      >
+                        <div className="g-diff-split-cell g-diff-split-cell--left">
+                          <span className="g-diff-gutter">{row.oldLine}</span>
+                          <span className="g-diff-sign"> </span>
+                          <span className="g-diff-code">{content}</span>
+                        </div>
+                        <div className="g-diff-split-cell g-diff-split-cell--right">
+                          <span className="g-diff-gutter">{row.newLine}</span>
+                          <span className="g-diff-sign"> </span>
+                          <span className="g-diff-code">{content}</span>
+                        </div>
+                      </div>
+                    );
+                  }
                   return (
                     <div
                       key={`exp-${row.newLine}`}
-                      className={`g-diff-line ${options.wordWrap ? 'is-wrap' : ''}`}
+                      ref={measureRef}
+                      data-index={item.index}
+                      className={`g-diff-line ${options.wordWrap ? 'is-wrap' : ''}${findRowClass(item.index)}`}
                       style={{
                         position: 'absolute',
                         top: 0,
                         left: 0,
-                        width: '100%',
-                        height: item.size,
+                        minWidth: '100%',
+                        width: options.wordWrap ? '100%' : 'max-content',
+                        ...rowSizeStyle,
                         transform: `translateY(${item.start}px)`,
                       }}
                     >
                       <span className="g-diff-gutter">{row.oldLine}</span>
                       <span className="g-diff-gutter">{row.newLine}</span>
                       <span className="g-diff-sign"> </span>
-                      <span>
+                      <span className="g-diff-code">
                         {renderTokens(row.text, row.tokens, 'context', options.showInvisibles)}
                       </span>
+                    </div>
+                  );
+                }
+
+                if (row.kind === 'split') {
+                  const renderCell = (line: DiffLine | null, side: 'left' | 'right') => {
+                    if (!line) {
+                      return (
+                        <div
+                          className={`g-diff-split-cell g-diff-split-cell--${side} g-diff-split-cell--empty`}
+                          aria-hidden="true"
+                        >
+                          <span className="g-diff-gutter" />
+                          <span className="g-diff-sign" />
+                          <span className="g-diff-code" />
+                        </div>
+                      );
+                    }
+                    const isAdd = line.Kind === 'addition';
+                    const isDel = line.Kind === 'deletion';
+                    const lineNo = side === 'left' ? line.OldLine : line.NewLine;
+                    return (
+                      <div
+                        className={`g-diff-split-cell g-diff-split-cell--${side} ${
+                          isAdd ? 'g-diff-line--add' : isDel ? 'g-diff-line--del' : ''
+                        }`}
+                      >
+                        <span className="g-diff-gutter">{lineNo > 0 ? lineNo : ''}</span>
+                        <span
+                          className="g-diff-sign"
+                          style={{
+                            color: isAdd ? 'var(--g-add)' : isDel ? 'var(--g-del)' : 'var(--g-fg-4)',
+                          }}
+                        >
+                          {isAdd ? '+' : isDel ? '-' : ' '}
+                        </span>
+                        <span className="g-diff-code">
+                          {renderTokens(line.Text, line.Tokens, line.Kind, options.showInvisibles)}
+                        </span>
+                      </div>
+                    );
+                  };
+                  return (
+                    <div
+                      key={`s-${row.hunkIdx}-${row.rowIdx}`}
+                      ref={measureRef}
+                      data-index={item.index}
+                      data-testid="diff-split-row"
+                      className={`g-diff-split-row ${options.wordWrap ? 'is-wrap' : ''}${findRowClass(item.index)}`}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        ...rowSizeStyle,
+                        transform: `translateY(${item.start}px)`,
+                      }}
+                    >
+                      {renderCell(row.left, 'left')}
+                      {renderCell(row.right, 'right')}
                     </div>
                   );
                 }
@@ -727,13 +1191,16 @@ export function SemanticAstLens({
                 return (
                   <div
                     key={`l-${row.hunkIdx}-${row.lineIdx}`}
-                    className={`g-diff-line ${isAdd ? 'g-diff-line--add' : isDel ? 'g-diff-line--del' : ''} ${options.wordWrap ? 'is-wrap' : ''}`}
+                    ref={measureRef}
+                    data-index={item.index}
+                    className={`g-diff-line ${isAdd ? 'g-diff-line--add' : isDel ? 'g-diff-line--del' : ''} ${options.wordWrap ? 'is-wrap' : ''}${findRowClass(item.index)}`}
                     style={{
                       position: 'absolute',
                       top: 0,
                       left: 0,
-                      width: '100%',
-                      height: item.size,
+                      minWidth: '100%',
+                      width: options.wordWrap ? '100%' : 'max-content',
+                      ...rowSizeStyle,
                       transform: `translateY(${item.start}px)`,
                     }}
                   >
@@ -745,7 +1212,7 @@ export function SemanticAstLens({
                     >
                       {isAdd ? '+' : isDel ? '-' : ' '}
                     </span>
-                    <span>
+                    <span className="g-diff-code">
                       {renderTokens(line.Text, line.Tokens, line.Kind, options.showInvisibles)}
                     </span>
                   </div>
@@ -762,27 +1229,34 @@ export function SemanticAstLens({
             className="g-minimap"
             role="scrollbar"
             aria-label="Diff overview minimap"
+            aria-valuemin={0}
+            aria-valuemax={100}
             aria-valuenow={0}
             onPointerDown={handleMinimapPointerDown}
             onPointerMove={handleMinimapPointerMove}
           >
-            {overviewMarks.map((mark, idx) =>
-              mark ? (
-                <div
-                  key={idx}
-                  style={{
-                    position: 'absolute',
-                    left: 1,
-                    right: 1,
-                    top: `${(idx / overviewMarks.length) * 100}%`,
-                    height: Math.max(2, 100 / overviewMarks.length),
-                    background: mark === 'add' ? 'var(--g-add)' : 'var(--g-del)',
-                    opacity: 0.7,
-                  }}
-                />
-              ) : null,
-            )}
-            <div ref={thumbRef} className="g-minimap-thumb" style={{ top: '0%', height: '15%' }} />
+            {minimapBars.map((bar, idx) => (
+              <div
+                key={idx}
+                data-minimap-mark={bar.kind}
+                style={{
+                  position: 'absolute',
+                  left: 1,
+                  right: 1,
+                  top: `${bar.topPct}%`,
+                  height: `${Math.max(0.5, bar.heightPct)}%`,
+                  minHeight: 2,
+                  background:
+                    bar.kind === 'add'
+                      ? 'var(--g-add)'
+                      : bar.kind === 'del'
+                        ? 'var(--g-del)'
+                        : 'var(--g-mod)',
+                  opacity: 0.7,
+                }}
+              />
+            ))}
+            <div ref={thumbRef} className="g-minimap-thumb" style={{ top: '0%', height: '100%' }} />
           </div>
         ) : null}
       </div>

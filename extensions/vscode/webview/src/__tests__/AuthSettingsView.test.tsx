@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { AuthSettingsView } from '../components/AuthSettingsView';
 import type { HostToWebviewMessage, WebviewToHostMessage } from '../types';
+import { __resetVsCodeApiForTests } from '../vscodeApi';
 
 function installMockHost(
   rpcHandler: (method: string, params?: Record<string, unknown>) => unknown = () => ({}),
@@ -41,7 +42,7 @@ describe('AuthSettingsView progressive disclosure and instant toolchain save', (
       }
       if (method === 'config.get') {
         return {
-          config: { Git: { Source: 'auto', CustomPath: '' } },
+          config: { Git: { Source: 'auto', GitPath: '' } },
         };
       }
       if (method === 'auth.identityGet') {
@@ -62,7 +63,7 @@ describe('AuthSettingsView progressive disclosure and instant toolchain save', (
         ];
       }
       if (method === 'config.save') {
-        return { config: { Git: { Source: 'bundled', CustomPath: '' } } };
+        return { config: { Git: { Source: 'bundled', GitPath: '' } } };
       }
       if (method === 'auth.sshKeyTest') {
         return { Authenticated: true, Host: 'git@github.com', Output: 'Hi ada!' };
@@ -85,12 +86,13 @@ describe('AuthSettingsView progressive disclosure and instant toolchain save', (
     expect(screen.queryByLabelText('New SSH key name')).toBeNull();
     expect(screen.queryByLabelText('SSH test host')).toBeNull();
 
-    // Selecting Bundled auto-saves immediately via config.save without needing Apply
+    // Selecting Bundled auto-saves immediately via config.save with gitOnly: true
     fireEvent.click(screen.getByRole('radio', { name: 'Bundled' }));
     await waitFor(() => {
       const saveCall = rpcCalls.find((c) => c.method === 'config.save');
       expect(saveCall?.params).toEqual({
-        config: { Git: { Source: 'bundled', CustomPath: '' } },
+        config: { Git: { Source: 'bundled', GitPath: '' } },
+        gitOnly: true,
       });
     });
 
@@ -107,7 +109,8 @@ describe('AuthSettingsView progressive disclosure and instant toolchain save', (
       const saveCalls = rpcCalls.filter((c) => c.method === 'config.save');
       expect(saveCalls).toHaveLength(saveCountBeforeCustom + 1);
       expect(saveCalls[saveCalls.length - 1].params).toEqual({
-        config: { Git: { Source: 'custom', CustomPath: '/usr/local/bin/git' } },
+        config: { Git: { Source: 'custom', GitPath: '/usr/local/bin/git' } },
+        gitOnly: true,
       });
     });
 
@@ -123,6 +126,153 @@ describe('AuthSettingsView progressive disclosure and instant toolchain save', (
     fireEvent.click(screen.getByRole('button', { name: 'Test SSH' }));
     await waitFor(() => {
       expect(screen.getByText('Hi ada!')).toBeTruthy();
+    });
+  });
+
+  it('unwraps nested sidecar auth.credentialsList helper payload safely (detected, empty, and string forms)', async () => {
+    installMockHost((method) => {
+      if (method === 'auth.credentialsList') {
+        return {
+          helper: { Helper: 'osxkeychain', DefaultHelper: 'osxkeychain', OSStoreDetected: true },
+          entries: [],
+        };
+      }
+      if (method === 'auth.sshKeysList') return [];
+      return {};
+    });
+
+    const first = render(<AuthSettingsView />);
+    await waitFor(() => {
+      expect(screen.getByText('Keychain: osxkeychain')).toBeTruthy();
+    });
+    first.unmount();
+    __resetVsCodeApiForTests();
+
+    installMockHost((method) => {
+      if (method === 'auth.credentialsList') {
+        return {
+          helper: { Helper: '', DefaultHelper: '', OSStoreDetected: false },
+          entries: [],
+        };
+      }
+      if (method === 'auth.sshKeysList') return [];
+      return {};
+    });
+
+    const second = render(<AuthSettingsView />);
+    await waitFor(() => {
+      expect(screen.getByText('No helper configured')).toBeTruthy();
+    });
+    second.unmount();
+    __resetVsCodeApiForTests();
+
+    installMockHost((method) => {
+      if (method === 'auth.credentialsList') {
+        return { helper: 'manager-core' };
+      }
+      if (method === 'auth.sshKeysList') return [];
+      return {};
+    });
+
+    render(<AuthSettingsView />);
+    await waitFor(() => {
+      expect(screen.getByText('Keychain: manager-core')).toBeTruthy();
+    });
+  });
+
+  it('disables Git source controls until config.get resolves and keeps them disabled on load error (F-04)', async () => {
+    let configReqId = '';
+    const rpcCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        if (msg.type !== 'rpc') return;
+        rpcCalls.push({ method: msg.method, params: msg.params });
+        if (msg.method === 'config.get') {
+          configReqId = msg.id;
+          return;
+        }
+        queueMicrotask(() => {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              data: { type: 'rpcResult', id: msg.id, result: {} } satisfies HostToWebviewMessage,
+            }),
+          );
+        });
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    const view = render(<AuthSettingsView />);
+    const systemRadio = screen.getByRole('radio', { name: 'System' }) as HTMLButtonElement;
+    expect(systemRadio.disabled).toBe(true);
+    fireEvent.click(systemRadio);
+    expect(rpcCalls.some((c) => c.method === 'config.save')).toBe(false);
+
+    await waitFor(() => expect(configReqId).not.toBe(''));
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: {
+          type: 'rpcResult',
+          id: configReqId,
+          error: { code: -32000, message: 'disk unreadable' },
+        } satisfies HostToWebviewMessage,
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('disk unreadable');
+    });
+    expect((screen.getByRole('radio', { name: 'System' }) as HTMLButtonElement).disabled).toBe(true);
+    view.unmount();
+  });
+
+  it('re-fetches config before saving with gitOnly and reads/writes Git.GitPath without CustomPath (F-04/F-05)', async () => {
+    let getCount = 0;
+    const rpcCalls = installMockHost((method, params) => {
+      if (method === 'config.get') {
+        getCount += 1;
+        if (getCount === 1) {
+          return {
+            config: {
+              Roots: ['/work/a'],
+              Git: { Source: 'custom', GitPath: '/opt/v1/git', SSHKeyPath: '/k' },
+            },
+          };
+        }
+        // Simulate concurrent host & root added in another panel before save
+        return {
+          config: {
+            Roots: ['/work/a', '/work/b'],
+            Hosts: [{ ID: 'peer-1', Name: 'Box' }],
+            Git: { Source: 'custom', GitPath: '/opt/v1/git', SSHKeyPath: '/k', CustomPath: '/stale' },
+          },
+        };
+      }
+      if (method === 'config.save') {
+        return { config: (params as { config?: unknown })?.config };
+      }
+      if (method === 'auth.sshKeysList') return [];
+      return {};
+    });
+
+    render(<AuthSettingsView />);
+    const input = await waitFor(() => screen.getByLabelText('Custom Git executable path') as HTMLInputElement);
+    expect(input.value).toBe('/opt/v1/git');
+
+    fireEvent.change(input, { target: { value: '/opt/v2/git' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+
+    await waitFor(() => {
+      const saveCall = rpcCalls.find((c) => c.method === 'config.save');
+      expect(saveCall).toBeTruthy();
+      expect(saveCall?.params).toEqual({
+        gitOnly: true,
+        config: {
+          Roots: ['/work/a', '/work/b'],
+          Hosts: [{ ID: 'peer-1', Name: 'Box' }],
+          Git: { Source: 'custom', GitPath: '/opt/v2/git', SSHKeyPath: '/k' },
+        },
+      });
     });
   });
 });

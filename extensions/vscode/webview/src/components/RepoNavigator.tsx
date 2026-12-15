@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   AllCommitsIcon,
   BranchIcon,
@@ -20,19 +20,25 @@ import {
 import {
   getActiveGitFlow,
   getCurrentBranch,
+  getWorkbenchState,
   hasFlowBranchActive,
+  makeContextKey,
   patchWorkbenchState,
+  updatePaneSizes,
   useEffectiveRepoPath,
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
 import {
   matchGitFlowBranch,
   type BranchInfo,
+  type CheckoutOutcome,
   type GitFlowKind,
   type StashItem,
   type TagInfo,
 } from '../types';
-import { confirmAction, notify, rpc } from '../vscodeApi';
+import { confirmAction, getBranchOpConflict, notify, rpc } from '../vscodeApi';
+import { SplitResizer } from './SplitResizer';
+import { setPendingReturnFocus, useDismiss, useFocusTrap } from './useDismiss';
 
 export interface RepoNavigatorProps {
   onRefresh: () => void;
@@ -100,6 +106,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
   const tags = useWorkbenchSlice('tags');
   const compareA = useWorkbenchSlice('compareA');
   const compareB = useWorkbenchSlice('compareB');
+  const paneSizes = useWorkbenchSlice('paneSizes');
   const isRemoteHost = Boolean(hostId && hostId !== 'local');
   const hostOs = init && (init.hostId || 'local') === (hostId || 'local') ? init.hostOs : undefined;
 
@@ -120,23 +127,44 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
   const [dropPrompt, setDropPrompt] = useState<{
     source: string;
     target: string;
+    contextKey: string;
   } | null>(null);
   const [dragTarget, setDragTarget] = useState<string | null>(null);
 
   const railRef = useRef<HTMLElement>(null);
-  const resizerRef = useRef<HTMLDivElement>(null);
+  const flowMenuRef = useRef<HTMLDivElement>(null);
+  const flowBtnRef = useRef<HTMLButtonElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+  const dropPromptRef = useRef<HTMLDivElement>(null);
   const tagsLoadedKeyRef = useRef<string>('');
+
+  useDismiss(flowMenuOpen, () => setFlowMenuOpen(false), flowMenuRef);
+  useDismiss(Boolean(contextMenu), () => setContextMenu(null), contextMenuRef);
+  useDismiss(Boolean(dropPrompt), () => setDropPrompt(null));
+  useFocusTrap(Boolean(dropPrompt), dropPromptRef);
+
+  useLayoutEffect(() => {
+    const el = contextMenuRef.current;
+    if (!contextMenu || !el) return;
+    const rect = el.getBoundingClientRect();
+    const pad = 8;
+    const maxX = Math.max(pad, window.innerWidth - rect.width - pad);
+    const maxY = Math.max(pad, window.innerHeight - rect.height - pad);
+    el.style.left = `${Math.max(pad, Math.min(contextMenu.x, maxX))}px`;
+    el.style.top = `${Math.max(pad, Math.min(contextMenu.y, maxY))}px`;
+  }, [contextMenu]);
 
   // Lazy-load tags only when the Tags section is expanded and snapshot did not populate them.
   useEffect(() => {
     if (!sectionsOpen.tags || !repoPath) return;
     if (snapshot?.Tags && snapshot.Tags.length > 0) return;
-    const loadKey = `${repoPath}:${snapshotRevision}`;
+    const loadKey = `${hostId || 'local'}\0${repoPath}:${snapshotRevision}`;
     if (tagsLoadedKeyRef.current === loadKey) return;
-    tagsLoadedKeyRef.current = loadKey;
     const ctrl = new AbortController();
     rpc<TagInfo[] | { tags?: TagInfo[] }>('repo.loadTags', { repoPath }, ctrl.signal)
       .then((res) => {
+        if (ctrl.signal.aborted) return;
+        tagsLoadedKeyRef.current = loadKey;
         const loadedTags = Array.isArray(res) ? res : (res?.tags ?? []);
         patchWorkbenchState({ tags: loadedTags });
       })
@@ -144,7 +172,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
         // Tags load on background lane; failures are non-fatal.
       });
     return () => ctrl.abort();
-  }, [sectionsOpen.tags, repoPath, snapshot?.Tags, snapshotRevision]);
+  }, [sectionsOpen.tags, hostId, repoPath, snapshot?.Tags, snapshotRevision]);
 
   const flowCfg = snapshot?.Flow;
   const activeFlow = getActiveGitFlow(snapshot);
@@ -173,48 +201,86 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
     };
   }, [snapshot?.Branches, snapshot?.Stashes, tags, q]);
 
-  // Direct CSS variable drag resize — zero React re-renders during drag
-  function handleResizeStart(e: React.PointerEvent<HTMLDivElement>) {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startW = railRef.current?.getBoundingClientRect().width ?? 232;
-    resizerRef.current?.classList.add('is-dragging');
-
-    const onMove = (ev: PointerEvent) => {
-      const next = Math.max(180, Math.min(340, startW + (ev.clientX - startX)));
-      if (railRef.current) {
-        railRef.current.style.setProperty('--g-rail-w', `${next}px`);
-        railRef.current.style.width = `${next}px`;
-      }
-    };
-    const onUp = () => {
-      resizerRef.current?.classList.remove('is-dragging');
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-    };
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-  }
-
   async function checkoutBranch(branch: BranchInfo) {
     if (branch.IsCurrent) return;
+    const originHostId = hostId || 'local';
+    const originRepoPath = repoPath;
+    const originContextKey = makeContextKey(originHostId, originRepoPath);
+    const isSameContext = () => {
+      const cur = getWorkbenchState();
+      return makeContextKey(cur.hostId, cur.repoPath, cur.worktreePath) === originContextKey;
+    };
+    const extractOutcome = (raw: unknown): CheckoutOutcome | undefined => {
+      if (!raw || typeof raw !== 'object') return undefined;
+      const rec = raw as { outcome?: CheckoutOutcome; Kind?: CheckoutOutcome['Kind'] };
+      return rec.outcome ?? (rec.Kind ? (rec as CheckoutOutcome) : undefined);
+    };
+    const reportHeld = (outcome: CheckoutOutcome) => {
+      if (!isSameContext()) return;
+      notify(
+        'warn',
+        `Branch '${branch.Name}' is already checked out`,
+        outcome.WorktreePath ? `Held by worktree: ${outcome.WorktreePath}` : undefined,
+      );
+    };
+    const stashAndSwitch = async () => {
+      if (!isSameContext()) return;
+      const ok = await confirmAction(
+        `Working tree has uncommitted changes`,
+        'Stash & Switch',
+        `Stash your local changes and switch to '${branch.Name}'?`,
+      );
+      if (!ok || !isSameContext()) return;
+      try {
+        const retryRaw = await rpc('branch.stashAndSwitch', {
+          hostId: originHostId,
+          repoPath: originRepoPath,
+          target: branch.Name,
+        });
+        if (!isSameContext()) return;
+        const retryOutcome = extractOutcome(retryRaw);
+        if (retryOutcome?.Kind === 'held_by_worktree') {
+          reportHeld(retryOutcome);
+          return;
+        }
+        if (retryOutcome?.Kind === 'needs_stash') {
+          notify('warn', `Cannot switch to ${branch.Name}`, 'Working tree still has uncommitted changes.');
+          return;
+        }
+        notify('info', `Stashed changes and switched to ${branch.Name}`);
+        onRefresh();
+      } catch (retryErr) {
+        if (!isSameContext()) return;
+        notify(
+          'error',
+          'Stash & switch failed',
+          retryErr instanceof Error ? retryErr.message : String(retryErr),
+        );
+      }
+    };
     try {
-      await rpc('branch.checkout', { repoPath, target: branch.Name });
+      const raw = await rpc('branch.checkout', {
+        hostId: originHostId,
+        repoPath: originRepoPath,
+        target: branch.Name,
+      });
+      if (!isSameContext()) return;
+      const outcome = extractOutcome(raw);
+      if (outcome?.Kind === 'needs_stash') {
+        await stashAndSwitch();
+        return;
+      }
+      if (outcome?.Kind === 'held_by_worktree') {
+        reportHeld(outcome);
+        return;
+      }
       notify('info', `Checked out ${branch.Name}`);
       onRefresh();
     } catch (err) {
+      if (!isSameContext()) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.toLowerCase().includes('dirty') || msg.toLowerCase().includes('uncommitted')) {
-        const ok = await confirmAction(
-          `Working tree has uncommitted changes`,
-          'Stash & Switch',
-          `Stash your local changes and switch to '${branch.Name}'?`,
-        );
-        if (ok) {
-          await rpc('branch.stashAndSwitch', { repoPath, target: branch.Name });
-          notify('info', `Stashed changes and switched to ${branch.Name}`);
-          onRefresh();
-        }
+        await stashAndSwitch();
         return;
       }
       notify('error', `Checkout failed`, msg);
@@ -231,13 +297,26 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
     );
     if (!ok) return;
     try {
-      await rpc('branch.delete', {
+      const res = await rpc<{
+        deletedLocal?: boolean;
+        deletedRemote?: boolean;
+        remoteRef?: string;
+        remoteError?: string;
+      }>('branch.delete', {
         repoPath,
         name: branch.Name,
         deleteRemote: includeRemote,
         upstream: branch.Upstream,
       });
-      notify('info', `Deleted branch ${branch.Name}`);
+      if (res?.remoteError) {
+        notify(
+          'warn',
+          `Deleted local branch ${branch.Name}, but failed to delete remote`,
+          res.remoteError,
+        );
+      } else {
+        notify('info', `Deleted branch ${branch.Name}`);
+      }
       onRefresh();
     } catch (err) {
       notify('error', 'Delete branch failed', err instanceof Error ? err.message : String(err));
@@ -247,17 +326,17 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
   async function runBranchOp(
     opLabel: string,
     method: 'branch.merge' | 'branch.rebase' | 'branch.fastForward',
-    target: string,
+    params: Record<string, unknown>,
+    summary: string,
   ) {
     try {
-      const params =
-        method === 'branch.merge'
-          ? { repoPath, source: target }
-          : method === 'branch.rebase'
-            ? { repoPath, onto: target }
-            : { repoPath, branch: target, target };
-      await rpc(method, params);
-      notify('info', `${opLabel} '${target}' completed`);
+      const res = await rpc(method, params);
+      const conflict = getBranchOpConflict(res);
+      if (conflict) {
+        notify('warn', `${opLabel} ${summary} paused with merge conflicts`, conflict.detail);
+      } else {
+        notify('info', `${opLabel} ${summary} completed`);
+      }
       onRefresh();
     } catch (err) {
       notify('error', `${opLabel} failed`, err instanceof Error ? err.message : String(err));
@@ -335,7 +414,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
             setDragTarget(null);
             const source = e.dataTransfer.getData('text/plain');
             if (source && source !== b.Name) {
-              setDropPrompt({ source, target: b.Name });
+              setDropPrompt({ source, target: b.Name, contextKey: makeContextKey(hostId, repoPath) });
             }
           }}
           onDoubleClick={() => checkoutBranch(b)}
@@ -371,8 +450,13 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
   const changesCount = snapshot?.Changes?.length ?? 0;
   const hasCompare = Boolean(compareA && compareB);
 
+  const railStyle = {
+    width: paneSizes.railWidth,
+    '--g-rail-w': `${paneSizes.railWidth}px`,
+  } as CSSProperties;
+
   return (
-    <aside ref={railRef} className="g-rail" aria-label="Repo Navigator">
+    <aside ref={railRef} className="g-rail" aria-label="Repo Navigator" style={railStyle}>
       {/* 32px Sub-header: [remote host badge] + [repo name] + [LFS (N)] + [Flow ▾] */}
       <div className="g-subheader">
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
@@ -397,8 +481,9 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
           ) : null}
         </div>
 
-        <div style={{ position: 'relative' }}>
+        <div ref={flowMenuRef} style={{ position: 'relative' }}>
           <button
+            ref={flowBtnRef}
             type="button"
             className={`g-flow-btn ${isFlowActive ? 'is-flow-active' : ''}`}
             data-flow-active={isFlowActive ? 'true' : 'false'}
@@ -423,6 +508,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
                   role="menuitem"
                   className="g-menu-item g-menu-item--pine"
                   onClick={() => {
+                    setPendingReturnFocus(flowBtnRef.current);
                     setFlowMenuOpen(false);
                     patchWorkbenchState({ gitFlowDialog: { mode: 'init' } });
                   }}
@@ -438,6 +524,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
                         role="menuitem"
                         className="g-menu-item g-menu-item--pine"
                         onClick={() => {
+                          setPendingReturnFocus(flowBtnRef.current);
                           setFlowMenuOpen(false);
                           patchWorkbenchState({
                             gitFlowDialog: {
@@ -461,6 +548,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
                       role="menuitem"
                       className="g-menu-item"
                       onClick={() => {
+                        setPendingReturnFocus(flowBtnRef.current);
                         setFlowMenuOpen(false);
                         patchWorkbenchState({ gitFlowDialog: { mode: 'start', kind } });
                       }}
@@ -474,6 +562,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
                     role="menuitem"
                     className="g-menu-item"
                     onClick={() => {
+                      setPendingReturnFocus(flowBtnRef.current);
                       setFlowMenuOpen(false);
                       patchWorkbenchState({ gitFlowDialog: { mode: 'init' } });
                     }}
@@ -641,14 +730,14 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
       {/* Context Menu for Local Branch */}
       {contextMenu ? (
         <div
+          ref={contextMenuRef}
           className="g-popover"
           role="menu"
           style={{
             position: 'fixed',
-            top: contextMenu.y,
-            left: contextMenu.x,
+            top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 240)),
+            left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 200)),
           }}
-          onMouseLeave={() => setContextMenu(null)}
         >
           {(() => {
             const b = contextMenu.branch;
@@ -676,7 +765,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
                       className="g-menu-item"
                       onClick={() => {
                         setContextMenu(null);
-                        runBranchOp('Merge', 'branch.merge', b.Name);
+                        runBranchOp('Merge', 'branch.merge', { repoPath, source: b.Name }, `'${b.Name}'`);
                       }}
                     >
                       <MergeIcon size={12} />
@@ -688,7 +777,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
                       className="g-menu-item"
                       onClick={() => {
                         setContextMenu(null);
-                        runBranchOp('Rebase', 'branch.rebase', b.Name);
+                        runBranchOp('Rebase', 'branch.rebase', { repoPath, onto: b.Name }, `'${b.Name}'`);
                       }}
                     >
                       <RebaseIcon size={12} />
@@ -700,7 +789,12 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
                       className="g-menu-item"
                       onClick={() => {
                         setContextMenu(null);
-                        runBranchOp('Fast-Forward', 'branch.fastForward', b.Name);
+                        runBranchOp(
+                          'Fast-Forward',
+                          'branch.fastForward',
+                          { repoPath, target: b.Name },
+                          `'${b.Name}'`,
+                        );
                       }}
                     >
                       Fast-Forward to {b.Name}
@@ -769,8 +863,19 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
 
       {/* Drag-and-drop Merge / Rebase Popover */}
       {dropPrompt ? (
-        <div className="g-backdrop" onClick={() => setDropPrompt(null)}>
-          <div className="g-modal" style={{ maxWidth: 360 }} onClick={(e) => e.stopPropagation()}>
+        <div
+          className="g-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Branch Action"
+          onClick={() => setDropPrompt(null)}
+        >
+          <div
+            ref={dropPromptRef}
+            className="g-modal"
+            style={{ maxWidth: 420 }}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="g-modal-header">
               <strong>Branch Action</strong>
             </div>
@@ -778,30 +883,54 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
               <div className="g-mono" style={{ fontSize: 11.5 }}>
                 {dropPrompt.source} → {dropPrompt.target}
               </div>
-              <div style={{ display: 'flex', gap: 8 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                 <button
                   type="button"
                   className="g-btn-primary"
                   onClick={() => {
-                    const src = dropPrompt.source;
+                    const { source, target, contextKey } = dropPrompt;
                     setDropPrompt(null);
-                    runBranchOp('Merge', 'branch.merge', src);
+                    const cur = getWorkbenchState();
+                    if (makeContextKey(cur.hostId, cur.repoPath, cur.worktreePath) !== contextKey) {
+                      notify('warn', 'Repository changed — cancelled merge');
+                      return;
+                    }
+                    runBranchOp(
+                      'Merge',
+                      'branch.merge',
+                      { repoPath, source, target },
+                      `'${source}' into '${target}'`,
+                    );
                   }}
                 >
                   <MergeIcon size={12} />
-                  <span>Merge</span>
+                  <span>
+                    Merge {dropPrompt.source} into {dropPrompt.target}
+                  </span>
                 </button>
                 <button
                   type="button"
                   className="g-btn-secondary"
                   onClick={() => {
-                    const tgt = dropPrompt.target;
+                    const { source, target, contextKey } = dropPrompt;
                     setDropPrompt(null);
-                    runBranchOp('Rebase', 'branch.rebase', tgt);
+                    const cur = getWorkbenchState();
+                    if (makeContextKey(cur.hostId, cur.repoPath, cur.worktreePath) !== contextKey) {
+                      notify('warn', 'Repository changed — cancelled rebase');
+                      return;
+                    }
+                    runBranchOp(
+                      'Rebase',
+                      'branch.rebase',
+                      { repoPath, branch: source, onto: target },
+                      `'${source}' onto '${target}'`,
+                    );
                   }}
                 >
                   <RebaseIcon size={12} />
-                  <span>Rebase</span>
+                  <span>
+                    Rebase {dropPrompt.source} onto {dropPrompt.target}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -817,13 +946,22 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
       ) : null}
 
       {/* Col 2 Drag Resizer */}
-      <div
-        ref={resizerRef}
+      <SplitResizer
+        orientation="vertical"
+        label="Resize Repo Navigator"
         className="g-rail-resizer"
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize Repo Navigator"
-        onPointerDown={handleResizeStart}
+        value={paneSizes.railWidth}
+        min={180}
+        max={480}
+        minOther={320}
+        getContainer={() => railRef.current?.parentElement ?? null}
+        onPreview={(px) => {
+          if (railRef.current) {
+            railRef.current.style.setProperty('--g-rail-w', `${px}px`);
+            railRef.current.style.width = `${px}px`;
+          }
+        }}
+        onCommit={(px) => updatePaneSizes({ railWidth: Math.round(px) })}
       />
     </aside>
   );

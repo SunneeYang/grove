@@ -24,8 +24,28 @@ export interface AuthSettingsViewProps {
 
 type GitSource = 'auto' | 'bundled' | 'system' | 'custom';
 
+function normalizeCredentialHelper(raw: unknown): CredentialHelperInfo | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const nested =
+    obj.helper && typeof obj.helper === 'object' ? (obj.helper as Record<string, unknown>) : null;
+  const src = nested ?? obj;
+  const helper =
+    typeof src.Helper === 'string'
+      ? src.Helper
+      : typeof obj.helper === 'string'
+        ? obj.helper
+        : '';
+  const defaultHelper = typeof src.DefaultHelper === 'string' ? src.DefaultHelper : helper;
+  const osStoreDetected =
+    typeof src.OSStoreDetected === 'boolean' ? src.OSStoreDetected : Boolean(helper);
+  return { Helper: helper, DefaultHelper: defaultHelper, OSStoreDetected: osStoreDetected };
+}
+
 export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsViewProps) {
   const [fullConfig, setFullConfig] = useState<Record<string, unknown> | null>(null);
+  const [configLoaded, setConfigLoaded] = useState(false);
+  const [configError, setConfigError] = useState<string | null>(null);
   const [gitSource, setGitSource] = useState<GitSource>('auto');
   const [customGitPath, setCustomGitPath] = useState('');
   const [toolchain, setToolchain] = useState<ToolchainInfo | null>(null);
@@ -52,13 +72,16 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
       rpc<ToolchainInfo | { toolchain?: ToolchainInfo }>('auth.toolchainStatus'),
       rpc<{
         config?: Record<string, unknown> & {
-          Git?: { Source?: GitSource; CustomPath?: string };
+          Git?: { Source?: GitSource; GitPath?: string; CustomPath?: string };
         };
         GitSource?: GitSource;
+        GitPath?: string;
         CustomGitPath?: string;
       }>('config.get'),
       rpc<GitIdentity | { identity?: GitIdentity }>('auth.identityGet'),
-      rpc<CredentialHelperInfo | { helper?: string }>('auth.credentialsList', {
+      rpc<
+        CredentialHelperInfo | { helper?: CredentialHelperInfo | string | null; entries?: unknown[] }
+      >('auth.credentialsList', {
         host: credHost.trim() || 'github.com',
       }),
       rpc<SSHKeyInfo[] | { keys?: SSHKeyInfo[] }>('auth.sshKeysList'),
@@ -74,9 +97,15 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
       const cfg = cfgRes.value.config ?? null;
       if (cfg) setFullConfig(cfg);
       const src = cfg?.Git?.Source ?? cfgRes.value.GitSource;
-      const custom = cfg?.Git?.CustomPath ?? cfgRes.value.CustomGitPath;
+      const custom =
+        cfg?.Git?.GitPath ?? cfgRes.value.GitPath ?? cfg?.Git?.CustomPath ?? cfgRes.value.CustomGitPath;
       if (src) setGitSource(src);
       if (custom !== undefined) setCustomGitPath(custom);
+      setConfigLoaded(true);
+      setConfigError(null);
+    } else if (cfgRes.status === 'rejected') {
+      setConfigLoaded(false);
+      setConfigError(cfgRes.reason instanceof Error ? cfgRes.reason.message : String(cfgRes.reason));
     }
     if (idRes.status === 'fulfilled' && idRes.value) {
       const id =
@@ -89,13 +118,8 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
       if (id.Email && !newKeyComment) setNewKeyComment(id.Email);
     }
     if (credRes.status === 'fulfilled' && credRes.value) {
-      const raw = credRes.value as CredentialHelperInfo & { helper?: string };
-      const helper = raw.Helper ?? raw.helper ?? '';
-      setCredHelper({
-        Helper: helper,
-        DefaultHelper: raw.DefaultHelper ?? helper,
-        OSStoreDetected: raw.OSStoreDetected ?? Boolean(helper),
-      });
+      const normalized = normalizeCredentialHelper(credRes.value);
+      if (normalized) setCredHelper(normalized);
     }
     if (sshRes.status === 'fulfilled' && sshRes.value) {
       const keys = Array.isArray(sshRes.value) ? sshRes.value : (sshRes.value.keys ?? []);
@@ -108,23 +132,28 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
   }, []);
 
   async function saveToolchain(nextSource: GitSource, nextCustomPath: string) {
+    if (!configLoaded) return;
     setBusy('toolchain');
     try {
-      const base = fullConfig ?? {};
+      const fresh = await rpc<{ config?: Record<string, unknown> }>('config.get');
+      const base = fresh?.config ?? fullConfig ?? {};
       const prevGit =
         typeof base.Git === 'object' && base.Git !== null
           ? (base.Git as Record<string, unknown>)
           : {};
+      const nextGit: Record<string, unknown> = {
+        ...prevGit,
+        Source: nextSource,
+        GitPath: nextSource === 'custom' ? nextCustomPath.trim() : '',
+      };
+      delete nextGit.CustomPath;
       const nextCfg = {
         ...base,
-        Git: {
-          ...prevGit,
-          Source: nextSource,
-          CustomPath: nextSource === 'custom' ? nextCustomPath.trim() : '',
-        },
+        Git: nextGit,
       };
       const saved = await rpc<{ config?: Record<string, unknown> }>('config.save', {
         config: nextCfg,
+        gitOnly: true,
       });
       if (saved?.config) setFullConfig(saved.config);
       const tcRaw = await rpc<ToolchainInfo | { toolchain?: ToolchainInfo }>('auth.toolchainStatus');
@@ -142,6 +171,7 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
   }
 
   function handleSelectGitSource(src: GitSource) {
+    if (!configLoaded || busy !== null) return;
     setGitSource(src);
     if (src !== 'custom') {
       void saveToolchain(src, '');
@@ -275,7 +305,7 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
                   role="radio"
                   aria-checked={gitSource === src}
                   className={gitSource === src ? 'is-active' : ''}
-                  disabled={busy !== null}
+                  disabled={!configLoaded || busy !== null}
                   onClick={() => handleSelectGitSource(src)}
                 >
                   {src[0].toUpperCase() + src.slice(1)}
@@ -283,6 +313,14 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
               ))}
             </div>
           </div>
+
+          {configError ? (
+            <div className="g-settings-row" role="alert">
+              <span style={{ fontSize: 11.5, color: 'var(--g-danger)' }}>
+                Failed to load config: {configError}
+              </span>
+            </div>
+          ) : null}
 
           {gitSource === 'custom' ? (
             <div className="g-settings-drawer">
@@ -298,10 +336,11 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
                   aria-label="Custom Git executable path"
                   className="g-input g-mono"
                   placeholder="/usr/local/bin/git"
+                  disabled={!configLoaded || busy !== null}
                   value={customGitPath}
                   onChange={(e) => setCustomGitPath(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && customGitPath.trim()) {
+                    if (e.key === 'Enter' && configLoaded && busy === null && customGitPath.trim()) {
                       void saveToolchain('custom', customGitPath);
                     }
                   }}
@@ -309,7 +348,7 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
                 <button
                   type="button"
                   className="g-btn-primary"
-                  disabled={busy !== null || !customGitPath.trim()}
+                  disabled={!configLoaded || busy !== null || !customGitPath.trim()}
                   onClick={() => void saveToolchain('custom', customGitPath)}
                 >
                   Apply
@@ -391,7 +430,9 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
                 <span style={{ fontWeight: 500 }}>OS keychain</span>
                 {credHelper ? (
                   <span className={credHelper.OSStoreDetected ? 'g-badge g-badge--add' : 'g-badge'}>
-                    {credHelper.OSStoreDetected ? `Keychain: ${credHelper.Helper}` : 'No helper configured'}
+                    {credHelper.OSStoreDetected
+                      ? `Keychain: ${credHelper.Helper || credHelper.DefaultHelper || 'detected'}`
+                      : 'No helper configured'}
                   </span>
                 ) : null}
               </div>

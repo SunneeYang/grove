@@ -337,6 +337,10 @@ button:disabled {
   min-width: 0;
 }
 
+.g-toolbar > .g-toolbar-group {
+  flex-shrink: 0;
+}
+
 .g-divider-v {
   width: 1px;
   height: 16px;
@@ -486,8 +490,8 @@ button:disabled {
 /* Col 2: Repo Navigator Rail */
 .g-rail {
   width: var(--g-rail-w);
-  min-width: 180px;
-  max-width: 340px;
+  min-width: min(180px, 35%);
+  max-width: min(480px, calc(100% - 320px));
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -497,19 +501,59 @@ button:disabled {
   user-select: none;
 }
 
+.g-split-resizer {
+  position: relative;
+  flex-shrink: 0;
+  z-index: 5;
+  touch-action: none;
+  user-select: none;
+}
+
+.g-split-resizer::after {
+  content: '';
+  position: absolute;
+  background: transparent;
+  transition: background-color 120ms var(--g-ease);
+}
+
+.g-split-resizer--v {
+  width: 6px;
+  margin: 0 -3px;
+  cursor: col-resize;
+}
+
+.g-split-resizer--v::after {
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 2px;
+}
+
+.g-split-resizer--h {
+  height: 6px;
+  margin: -3px 0;
+  cursor: row-resize;
+}
+
+.g-split-resizer--h::after {
+  left: 0;
+  right: 0;
+  top: 2px;
+  height: 2px;
+}
+
+.g-split-resizer:hover::after,
+.g-split-resizer.is-dragging::after,
+.g-split-resizer:focus-visible::after {
+  background: var(--g-pine-border);
+}
+
 .g-rail-resizer {
   position: absolute;
   top: 0;
   right: -3px;
-  width: 6px;
   height: 100%;
-  cursor: col-resize;
-  z-index: 5;
-}
-
-.g-rail-resizer:hover,
-.g-rail-resizer.is-dragging {
-  background: var(--g-pine-border);
+  margin: 0;
 }
 
 .g-subheader {
@@ -814,8 +858,8 @@ button:disabled {
 
 .g-files-pane {
   width: var(--g-files-w);
-  min-width: 190px;
-  max-width: 360px;
+  min-width: min(160px, 35%);
+  max-width: min(520px, calc(100% - 160px));
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
@@ -831,6 +875,88 @@ button:disabled {
   display: flex;
   flex-direction: column;
   position: relative;
+}
+
+.g-diff-stage-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Desktop-aligned Commit Dock (bottom of right diff pane in Local Changes) */
+.g-commit-dock {
+  flex-shrink: 0;
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--g-border-strong);
+  background: var(--g-bg-panel);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.g-commit-box {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--g-border-strong);
+  border-radius: var(--g-radius-md);
+  background: var(--g-bg-input);
+  overflow: hidden;
+}
+
+.g-commit-box:focus-within {
+  border-color: var(--g-pine-border);
+}
+
+.g-commit-subject-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.g-commit-subject-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--g-fg-1);
+}
+
+.g-commit-subject-input:focus-visible,
+.g-commit-body-input:focus-visible {
+  outline: none;
+}
+
+.g-commit-body-input {
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--g-border);
+  background: transparent;
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--g-fg-1);
+  resize: vertical;
+  min-height: 44px;
+  max-height: 140px;
+}
+
+.g-diff-subheader {
+  height: auto;
+  min-height: var(--g-subheader-h);
+  flex-wrap: wrap;
+  padding: 3px 10px;
+  gap: 4px 8px;
+}
+
+.g-diff-subheader .g-toolbar-btn {
+  max-width: 100%;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Diff Lens Toolbar */
@@ -872,6 +998,11 @@ button:disabled {
 }
 
 /* Diff lines & Semantic AST */
+.g-diff-canvas {
+  font-family: var(--g-font-mono);
+  font-size: var(--g-mono-size);
+}
+
 .g-diff-line {
   display: flex;
   align-items: stretch;
@@ -882,9 +1013,63 @@ button:disabled {
   white-space: pre;
 }
 
+.g-diff-line:not(.is-wrap) {
+  min-width: 100%;
+  width: max-content;
+}
+
 .g-diff-line.is-wrap {
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+.g-diff-split-row {
+  display: grid;
+  grid-template-columns:
+    minmax(var(--g-split-left-min, 0px), 1fr)
+    minmax(var(--g-split-right-min, 0px), 1fr);
+  align-items: stretch;
+  font-family: var(--g-font-mono);
+  font-size: var(--g-mono-size);
+  line-height: 20px;
+  min-height: 20px;
+  white-space: pre;
+}
+
+.g-diff-split-row.is-wrap {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.g-diff-split-row:not(.is-wrap) .g-diff-code {
+  padding-right: 16px;
+}
+
+.g-diff-split-cell {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  overflow-x: hidden;
+}
+
+.g-diff-split-cell--left {
+  border-right: 1px solid var(--g-border);
+}
+
+.g-diff-split-cell--empty {
+  background: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 5px,
+    var(--g-checker-b) 5px,
+    var(--g-checker-b) 10px
+  );
+}
+
+.g-diff-code {
+  min-width: 0;
+  flex: 1;
 }
 
 .g-diff-line--add {
@@ -893,6 +1078,16 @@ button:disabled {
 
 .g-diff-line--del {
   background: var(--g-del-bg);
+}
+
+.is-find-match {
+  box-shadow: inset 0 0 0 999px var(--g-mod-bg);
+}
+
+.is-find-current {
+  box-shadow: inset 3px 0 0 var(--g-mod), inset 0 0 0 999px var(--g-mod-bg);
+  outline: 1px solid var(--g-mod);
+  outline-offset: -1px;
 }
 
 .g-diff-gutter {
@@ -1256,6 +1451,34 @@ button:disabled {
   background: var(--g-add-bg);
   color: var(--g-add);
   font-size: 11.5px;
+}
+
+/* Compact narrow-pane top toolbar without clipping absolute popovers */
+@media (max-width: 860px) {
+  .g-toolbar {
+    gap: 5px;
+    padding: 0 6px;
+  }
+  .g-toolbar .g-toolbar-label,
+  .g-status-capsule .g-kbd {
+    display: none;
+  }
+  .g-toolbar .g-toolbar-btn {
+    padding: 0 5px;
+  }
+}
+
+@media (max-width: 640px) {
+  .g-toolbar {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: var(--g-toolbar-h);
+    padding: 4px 6px;
+    gap: 4px 6px;
+  }
+  .g-status-capsule {
+    max-width: 100%;
+  }
 }
 
 /* Respect reduced motion */

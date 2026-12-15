@@ -150,13 +150,63 @@ export function resetCreatedWebviewPanels(): void {
   createdWebviewPanels.length = 0;
 }
 
+export interface MockTerminal {
+  name: string;
+  options: Record<string, unknown>;
+  showCount: number;
+  sentTexts: string[];
+  show: () => void;
+  sendText: (text: string) => void;
+  dispose: () => void;
+}
+
+export const createdTerminals: MockTerminal[] = [];
+
+export function resetCreatedTerminals(): void {
+  createdTerminals.length = 0;
+}
+
+export class TabInputTextDiff {
+  constructor(
+    public readonly original: Uri,
+    public readonly modified: Uri,
+  ) {}
+}
+
 export const window = {
+  activeTextEditor: undefined as unknown,
+  tabGroups: {
+    activeTabGroup: {
+      activeTab: undefined as { input?: unknown } | undefined,
+    },
+  },
   showInformationMessage: async (..._args: unknown[]): Promise<string | undefined> => undefined,
   showWarningMessage: async (..._args: unknown[]): Promise<string | undefined> => undefined,
   showErrorMessage: async (..._args: unknown[]): Promise<string | undefined> => undefined,
   showInputBox: async (..._args: unknown[]): Promise<string | undefined> => undefined,
   showQuickPick: async (..._args: unknown[]): Promise<unknown> => undefined,
+  showTextDocument: async (..._args: unknown[]): Promise<unknown> => ({
+    selection: undefined,
+    revealRange: () => {},
+  }),
   setStatusBarMessage: (_text: string, _hideAfterTimeout?: number) => ({ dispose: () => {} }),
+  createTerminal: (options: Record<string, unknown> = {}): MockTerminal => {
+    const term: MockTerminal = {
+      name: String(options.name ?? ''),
+      options,
+      showCount: 0,
+      sentTexts: [],
+      show: () => {
+        term.showCount += 1;
+      },
+      sendText: (text: string) => {
+        term.sentTexts.push(text);
+      },
+      dispose: () => {},
+    };
+    createdTerminals.push(term);
+    return term;
+  },
   createWebviewPanel: (
     viewType: string,
     title: string,

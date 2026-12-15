@@ -269,9 +269,30 @@ export function confirmAction(
   });
 }
 
+export function getBranchOpConflict(res: unknown): { detail?: string; files?: string[] } | null {
+  if (!res || typeof res !== 'object') return null;
+  const obj = res as {
+    error?: string;
+    HasConflicts?: boolean;
+    ConflictFiles?: string[];
+    result?: { HasConflicts?: boolean; ConflictFiles?: string[] };
+  };
+  const inner = obj.result ?? obj;
+  if (!inner?.HasConflicts) return null;
+  const files = Array.isArray(inner.ConflictFiles) ? inner.ConflictFiles : undefined;
+  const detail =
+    obj.error ||
+    (files && files.length > 0
+      ? `${files.length} conflicted file${files.length === 1 ? '' : 's'}`
+      : undefined);
+  return { detail, files };
+}
+
 export function openNativeDiff(args: {
   repoPath: string;
   filePath: string;
+  status?: string;
+  oldPath?: string;
   staged?: boolean;
   commitHash?: string;
   refA?: string;

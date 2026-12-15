@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChangesStage } from '../components/ChangesStage';
 import { patchWorkbenchState } from '../store/useWorkbenchStore';
@@ -290,7 +290,7 @@ describe('ChangesStage Amend backfill and submission (P1-01)', () => {
     await Promise.resolve();
     expect(summaryInput.value).toBe('');
 
-    // 3. Switching repoPath while backfill is in flight -> stale response must be ignored.
+    // 3. Switching repoPath while backfill is in flight -> remount resets composer & drops stale response.
     fireEvent.click(amendCheckbox); // check -> starts req3
     expect(pendingBackfillIds).toHaveLength(3);
     const req3 = pendingBackfillIds[2];
@@ -303,13 +303,19 @@ describe('ChangesStage Amend backfill and submission (P1-01)', () => {
       });
     });
 
+    const repoBAmend = screen.getByLabelText('Amend') as HTMLInputElement;
+    const repoBSummary = screen.getByLabelText('Commit summary') as HTMLInputElement;
+    expect(repoBAmend.checked).toBe(false);
+    expect(repoBSummary.value).toBe('');
+
     respondRpc(req3, { Subject: 'stale subject 3', Body: 'stale body 3' });
     await Promise.resolve();
-    expect(summaryInput.value).toBe('');
+    expect(repoBSummary.value).toBe('');
 
-    // 4. Switching hostId while backfill is in flight -> stale response must be ignored.
-    fireEvent.click(amendCheckbox); // uncheck
-    fireEvent.click(amendCheckbox); // check -> starts req4
+    // 4. Switching hostId while backfill is in flight -> remount resets composer & drops stale response.
+    fireEvent.change(repoBSummary, { target: { value: 'unsent draft' } });
+    fireEvent.change(repoBSummary, { target: { value: '' } });
+    fireEvent.click(repoBAmend); // check -> starts req4
     expect(pendingBackfillIds).toHaveLength(4);
     const req4 = pendingBackfillIds[3];
 
@@ -317,9 +323,11 @@ describe('ChangesStage Amend backfill and submission (P1-01)', () => {
       patchWorkbenchState({ hostId: 'peer-2' });
     });
 
+    const peer2Summary = screen.getByLabelText('Commit summary') as HTMLInputElement;
+    expect((screen.getByLabelText('Amend') as HTMLInputElement).checked).toBe(false);
     respondRpc(req4, { Subject: 'stale subject 4', Body: 'stale body 4' });
     await Promise.resolve();
-    expect(summaryInput.value).toBe('');
+    expect(peer2Summary.value).toBe('');
   });
 });
 
@@ -421,5 +429,239 @@ describe('ChangesStage working-tree target guard and commit action bar', () => {
     render(<ChangesStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
     const winCommitBtn = screen.getByRole('button', { name: 'Commit' });
     expect(winCommitBtn.getAttribute('title')).toBe('Commit (Ctrl+Enter)');
+  });
+});
+
+describe('ChangesStage Desktop-aligned layout', () => {
+  it('mounts CommitComposer in the right diff pane with branch label, staged status, and always-visible body', () => {
+    window.acquireVsCodeApi = () => ({
+      postMessage() {},
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    const snap = makeSnapshot([
+      { Path: 'src/staged.ts', Status: 'M', Staged: true },
+      { Path: 'src/unstaged.ts', Status: 'M', Staged: false },
+    ]);
+    snap.Branches[0] = { ...snap.Branches[0], Name: 'feature/ui', FullRef: 'refs/heads/feature/ui' };
+
+    patchWorkbenchState({
+      hostId: 'local',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      snapshot: snap,
+    });
+
+    const { container } = render(<ChangesStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
+    const filesPane = container.querySelector('.g-files-pane') as HTMLElement;
+    const diffPane = container.querySelector('.g-diff-pane') as HTMLElement;
+    const commitDock = screen.getByTestId('commit-dock');
+
+    expect(diffPane.contains(commitDock)).toBe(true);
+    expect(filesPane.contains(commitDock)).toBe(false);
+    expect(within(commitDock).getByText('feature/ui')).toBeTruthy();
+    expect(within(commitDock).getByText('1 staged')).toBeTruthy();
+    expect(within(commitDock).getByLabelText('Commit body')).toBeTruthy();
+
+    act(() => {
+      patchWorkbenchState({
+        snapshot: { ...makeSnapshot([]), Branches: [] },
+      });
+    });
+
+    expect(within(commitDock).getByText('Detached HEAD')).toBeTruthy();
+    expect(within(commitDock).getByText('No staged files')).toBeTruthy();
+
+    fireEvent.click(within(commitDock).getByLabelText('Amend'));
+    expect(within(commitDock).getByText('Amending HEAD')).toBeTruthy();
+  });
+
+  it('keeps split panes and CommitComposer mounted on a clean working tree so Amend can submit', async () => {
+    const sent: WebviewToHostMessage[] = [];
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        sent.push(msg);
+        if (msg.type !== 'rpc') return;
+        if (msg.method === 'history.getCommitDetail') {
+          queueMicrotask(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: {
+                  type: 'rpcResult',
+                  id: msg.id,
+                  result: { Subject: 'chore: last', Body: '' },
+                } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        } else if (msg.method === 'diff.commit') {
+          queueMicrotask(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: { type: 'rpcResult', id: msg.id, result: {} } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        }
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    patchWorkbenchState({
+      hostId: 'local',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      snapshot: makeSnapshot([]),
+    });
+
+    const onRefresh = vi.fn();
+    const { container } = render(<ChangesStage onRefresh={onRefresh} onReloadDiffOptions={vi.fn()} />);
+    const filesPane = container.querySelector('.g-files-pane') as HTMLElement;
+    const diffPane = container.querySelector('.g-diff-pane') as HTMLElement;
+
+    expect(within(filesPane).getByText('No unstaged changes')).toBeTruthy();
+    expect(within(filesPane).getByText('No staged changes')).toBeTruthy();
+    expect(within(diffPane).getByText('Working tree is clean')).toBeTruthy();
+    expect(diffPane.contains(screen.getByTestId('commit-dock'))).toBe(true);
+
+    fireEvent.click(screen.getByLabelText('Amend'));
+    await waitFor(() => {
+      expect((screen.getByLabelText('Commit summary') as HTMLInputElement).value).toBe('chore: last');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Amend' }));
+
+    await waitFor(() => {
+      const commitCall = sent.find(
+        (m): m is Extract<WebviewToHostMessage, { type: 'rpc' }> =>
+          m.type === 'rpc' && m.method === 'diff.commit',
+      );
+      expect(commitCall?.params).toEqual({
+        repoPath: '/repos/grove',
+        message: '',
+        amend: true,
+      });
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('filters files across sections, shows No matching files, and resets on repo or host switch', () => {
+    const snap = makeSnapshot([
+      { Path: 'src/conflict.ts', Status: 'UU', Staged: false },
+      { Path: 'src/alpha.ts', Status: 'M', Staged: false },
+      { Path: 'docs/readme.md', Status: 'M', Staged: false },
+      { Path: 'src/beta.ts', Status: 'A', Staged: true },
+    ]);
+
+    patchWorkbenchState({
+      hostId: 'local',
+      repoPath: '/repos/a',
+      worktreePath: '/repos/a',
+      repoName: 'a',
+      snapshot: snap,
+    });
+
+    render(<ChangesStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
+    const filterInput = screen.getByLabelText('Filter files') as HTMLInputElement;
+
+    fireEvent.change(filterInput, { target: { value: 'alpha' } });
+    expect(screen.getByText('src/alpha.ts')).toBeTruthy();
+    expect(screen.queryByText('docs/readme.md')).toBeNull();
+    expect(screen.queryByText('src/conflict.ts')).toBeNull();
+    expect(screen.queryByText('src/beta.ts')).toBeNull();
+    expect(screen.getAllByText('No matching files')).toHaveLength(1);
+
+    fireEvent.change(filterInput, { target: { value: 'zzz' } });
+    expect(screen.getAllByText('No matching files')).toHaveLength(2);
+
+    act(() => {
+      patchWorkbenchState({ repoPath: '/repos/b', worktreePath: '/repos/b', repoName: 'b' });
+    });
+    expect(filterInput.value).toBe('');
+    expect(screen.getByText('docs/readme.md')).toBeTruthy();
+
+    fireEvent.change(filterInput, { target: { value: 'beta' } });
+    expect(screen.queryByText('docs/readme.md')).toBeNull();
+
+    act(() => {
+      patchWorkbenchState({ hostId: 'peer-1' });
+    });
+    expect(filterInput.value).toBe('');
+    expect(screen.getByText('docs/readme.md')).toBeTruthy();
+  });
+
+  it('groups conflicted files, deduplicates by path, hides row actions, and excludes them from bulk actions', async () => {
+    const sent: WebviewToHostMessage[] = [];
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        sent.push(msg);
+        if (msg.type === 'rpc' && (msg.method === 'diff.stage' || msg.method === 'diff.discardFiles')) {
+          queueMicrotask(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: { type: 'rpcResult', id: msg.id, result: {} } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        } else if (msg.type === 'confirmAction') {
+          queueMicrotask(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: { type: 'confirmResult', id: msg.id, confirmed: true } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        }
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    const snap = makeSnapshot([
+      { Path: 'src/dup.ts', Status: 'UU', Staged: false },
+      { Path: 'src/dup.ts', Status: 'UU', Staged: true },
+      { Path: 'src/op.ts', Status: 'M', Staged: false },
+      { Path: 'src/normal.ts', Status: 'M', Staged: false },
+    ]);
+    snap.Operation = { Kind: 'merge', InProgress: true, HasConflicts: true, ConflictFiles: ['src/op.ts'] };
+
+    patchWorkbenchState({
+      hostId: 'local',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      snapshot: snap,
+    });
+
+    render(<ChangesStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
+
+    const conflictsGroup = screen.getByTestId('conflicts-group');
+    expect(within(conflictsGroup).getByText('Conflicts (2)')).toBeTruthy();
+    expect(screen.getAllByText('src/dup.ts')).toHaveLength(1);
+    expect(within(conflictsGroup).getByText('src/op.ts')).toBeTruthy();
+    expect(within(conflictsGroup).getAllByText('U')).toHaveLength(2);
+    expect(within(conflictsGroup).queryAllByRole('button')).toHaveLength(0);
+    expect(screen.getByText('No staged changes')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Stage All' }));
+    await waitFor(() => {
+      const stageCall = sent.find(
+        (m): m is Extract<WebviewToHostMessage, { type: 'rpc' }> =>
+          m.type === 'rpc' && m.method === 'diff.stage',
+      );
+      expect(stageCall?.params).toEqual({ repoPath: '/repos/grove', paths: ['src/normal.ts'] });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Discard All' }));
+    await waitFor(() => {
+      const discardCall = sent.find(
+        (m): m is Extract<WebviewToHostMessage, { type: 'rpc' }> =>
+          m.type === 'rpc' && m.method === 'diff.discardFiles',
+      );
+      expect(discardCall?.params).toEqual({ repoPath: '/repos/grove', paths: ['src/normal.ts'] });
+    });
   });
 });

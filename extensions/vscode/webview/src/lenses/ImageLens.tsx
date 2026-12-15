@@ -256,16 +256,16 @@ export function ImageLens({ repoPath, target, image }: ImageLensProps) {
                   flex: 1,
                   minHeight: 160,
                   display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
+                  alignItems: 'flex-start',
+                  justifyContent: 'flex-start',
                   overflow: 'auto',
                   padding: 8,
                 }}
               >
                 {image.OldUri ? (
-                  <img src={image.OldUri} alt="Old image version" style={imgStyle} />
+                  <img src={image.OldUri} alt="Old image version" style={{ ...imgStyle, margin: 'auto' }} />
                 ) : (
-                  <span style={{ color: 'var(--g-fg-3)' }}>No previous image</span>
+                  <span style={{ color: 'var(--g-fg-3)', margin: 'auto' }}>No previous image</span>
                 )}
               </div>
             </div>
@@ -285,58 +285,84 @@ export function ImageLens({ repoPath, target, image }: ImageLensProps) {
                   flex: 1,
                   minHeight: 160,
                   display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
+                  alignItems: 'flex-start',
+                  justifyContent: 'flex-start',
                   overflow: 'auto',
                   padding: 8,
                 }}
               >
                 {image.NewUri ? (
-                  <img src={image.NewUri} alt="New image version" style={imgStyle} />
+                  <img src={image.NewUri} alt="New image version" style={{ ...imgStyle, margin: 'auto' }} />
                 ) : (
-                  <span style={{ color: 'var(--g-fg-3)' }}>Image deleted</span>
+                  <span style={{ color: 'var(--g-fg-3)', margin: 'auto' }}>Image deleted</span>
                 )}
               </div>
             </div>
           </div>
         ) : mode === 'onion' ? (
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'flex-start',
+              minHeight: '100%',
+              ...(zoom === 'fit' ? { height: '100%' } : {}),
+              gap: 8,
+            }}
+          >
             <div
               className="g-checkerboard"
-              style={{ position: 'relative', display: 'inline-block', padding: 8 }}
+              style={{
+                display: 'inline-flex',
+                padding: 8,
+                margin: 'auto',
+                ...(zoom === 'fit'
+                  ? { maxWidth: '100%', maxHeight: '100%', minWidth: 0, minHeight: 0 }
+                  : {}),
+              }}
             >
-              {image.OldUri ? (
-                <img src={image.OldUri} alt="Old image base" style={imgStyle} />
-              ) : null}
-              {image.NewUri ? (
-                <img
-                  ref={overlayRef}
-                  src={image.NewUri}
-                  alt="New image onion overlay"
-                  data-testid="onion-overlay"
-                  style={{
-                    ...imgStyle,
-                    position: image.OldUri ? 'absolute' : 'relative',
-                    top: image.OldUri ? 8 : undefined,
-                    left: image.OldUri ? 8 : undefined,
-                    opacity: 0.5,
-                  }}
-                />
-              ) : null}
+              <div
+                style={{
+                  position: 'relative',
+                  display: 'inline-flex',
+                  ...(zoom === 'fit'
+                    ? { maxWidth: '100%', maxHeight: '100%', minWidth: 0, minHeight: 0 }
+                    : {}),
+                }}
+              >
+                {image.OldUri ? (
+                  <img src={image.OldUri} alt="Old image base" style={imgStyle} />
+                ) : null}
+                {image.NewUri ? (
+                  <img
+                    ref={overlayRef}
+                    src={image.NewUri}
+                    alt="New image onion overlay"
+                    data-testid="onion-overlay"
+                    style={{
+                      ...imgStyle,
+                      ...(image.OldUri
+                        ? { position: 'absolute', top: 0, left: 0 }
+                        : { position: 'relative' }),
+                      opacity: 0.5,
+                    }}
+                  />
+                ) : null}
+              </div>
             </div>
           </div>
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', minHeight: '100%', gap: 8 }}>
             {pixelData.loading ? (
-              <div className="g-empty">Computing pixel diff...</div>
+              <div className="g-empty" style={{ alignSelf: 'stretch' }}>Computing pixel diff...</div>
             ) : pixelData.error ? (
-              <div className="g-empty">{pixelData.error}</div>
+              <div className="g-empty" style={{ alignSelf: 'stretch' }}>{pixelData.error}</div>
             ) : pixelData.diffUri ? (
-              <div className="g-checkerboard" style={{ padding: 8, display: 'inline-block' }}>
+              <div className="g-checkerboard" style={{ padding: 8, display: 'inline-block', margin: 'auto' }}>
                 <img src={pixelData.diffUri} alt="Pixel diff heatmap" style={imgStyle} />
               </div>
             ) : (
-              <div className="g-empty">No pixel diff image returned.</div>
+              <div className="g-empty" style={{ alignSelf: 'stretch' }}>No pixel diff image returned.</div>
             )}
           </div>
         )}

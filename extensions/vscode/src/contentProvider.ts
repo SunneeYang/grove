@@ -4,6 +4,8 @@ import type { GroveSidecar } from './sidecar.js';
 
 export const GROVE_GIT_SCHEME = 'grove-git';
 
+export type GroveGitDiffMode = 'working' | 'staged' | 'commit' | 'range';
+
 export interface GroveGitUriQuery {
   repoPath: string;
   filePath: string;
@@ -11,12 +13,18 @@ export interface GroveGitUriQuery {
   hostId?: string;
   otherRef?: string;
   side?: 'old' | 'new';
+  diffMode?: GroveGitDiffMode;
+  commitHash?: string;
+  refA?: string;
+  refB?: string;
 }
 
 export interface NativeDiffRequest {
   repoPath: string;
   filePath: string;
   hostId?: string;
+  status?: string;
+  oldPath?: string;
   staged?: boolean;
   commitHash?: string;
   refA?: string;
@@ -43,6 +51,18 @@ export function buildGroveGitUri(params: GroveGitUriQuery): vscode.Uri {
   if (params.side) {
     entries.side = params.side;
   }
+  if (params.diffMode) {
+    entries.mode = params.diffMode;
+  }
+  if (params.commitHash) {
+    entries.commit = params.commitHash;
+  }
+  if (params.refA) {
+    entries.refA = params.refA;
+  }
+  if (params.refB) {
+    entries.refB = params.refB;
+  }
   const query = new URLSearchParams(entries).toString();
 
   return vscode.Uri.from({
@@ -61,6 +81,14 @@ export function parseGroveGitUri(uri: vscode.Uri): GroveGitUriQuery {
   const otherRef = search.get('otherRef') || undefined;
   const sideRaw = search.get('side');
   const side = sideRaw === 'old' || sideRaw === 'new' ? sideRaw : undefined;
+  const modeRaw = search.get('mode');
+  const diffMode: GroveGitDiffMode | undefined =
+    modeRaw === 'working' || modeRaw === 'staged' || modeRaw === 'commit' || modeRaw === 'range'
+      ? modeRaw
+      : undefined;
+  const commitHash = search.get('commit') || undefined;
+  const refA = search.get('refA') || undefined;
+  const refB = search.get('refB') || undefined;
   return {
     repoPath,
     filePath,
@@ -68,6 +96,10 @@ export function parseGroveGitUri(uri: vscode.Uri): GroveGitUriQuery {
     ...(hostId ? { hostId } : {}),
     ...(otherRef ? { otherRef } : {}),
     ...(side ? { side } : {}),
+    ...(diffMode ? { diffMode } : {}),
+    ...(commitHash ? { commitHash } : {}),
+    ...(refA ? { refA } : {}),
+    ...(refB ? { refB } : {}),
   };
 }
 
@@ -132,7 +164,16 @@ export class GroveContentProvider implements vscode.TextDocumentContentProvider 
  */
 export async function openNativeDiff(req: NativeDiffRequest): Promise<void> {
   const normalizedFile = req.filePath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const normalizedOld = req.oldPath ? req.oldPath.replace(/\\/g, '/').replace(/^\/+/, '') : '';
   const fileName = path.basename(normalizedFile) || normalizedFile;
+  const status = (req.status ?? '').trim().toUpperCase();
+  const isAdded = status.startsWith('A') || status.startsWith('?');
+  const isDeleted = status.startsWith('D');
+  const isRenamed =
+    Boolean(normalizedOld) &&
+    normalizedOld !== normalizedFile &&
+    (status.startsWith('R') || !isAdded);
+  const leftFile = isRenamed ? normalizedOld : normalizedFile;
 
   let leftUri: vscode.Uri;
   let rightUri: vscode.Uri;
@@ -142,64 +183,84 @@ export async function openNativeDiff(req: NativeDiffRequest): Promise<void> {
   const hostOpt = isRemote ? { hostId: req.hostId } : {};
 
   if (req.refA && req.refB) {
+    const rangeMeta = { diffMode: 'range' as const, refA: req.refA, refB: req.refB };
     leftUri = buildGroveGitUri({
       repoPath: req.repoPath,
-      filePath: normalizedFile,
-      ref: req.refA,
+      filePath: isAdded ? normalizedFile : leftFile,
+      ref: isAdded ? 'EMPTY' : req.refA,
       ...hostOpt,
-      ...(isRemote ? { otherRef: req.refB, side: 'old' as const } : {}),
+      ...rangeMeta,
+      ...(!isAdded && isRemote ? { otherRef: req.refB, side: 'old' as const } : {}),
     });
     rightUri = buildGroveGitUri({
       repoPath: req.repoPath,
       filePath: normalizedFile,
-      ref: req.refB,
+      ref: isDeleted ? 'EMPTY' : req.refB,
       ...hostOpt,
-      ...(isRemote ? { otherRef: req.refA, side: 'new' as const } : {}),
+      ...rangeMeta,
+      ...(!isDeleted && isRemote ? { otherRef: req.refA, side: 'new' as const } : {}),
     });
     title = `${fileName} (${shortRef(req.refA)} ↔ ${shortRef(req.refB)})`;
   } else if (req.commitHash) {
+    const commitMeta = { diffMode: 'commit' as const, commitHash: req.commitHash };
     leftUri = buildGroveGitUri({
       repoPath: req.repoPath,
-      filePath: normalizedFile,
-      ref: `${req.commitHash}^`,
+      filePath: isAdded ? normalizedFile : leftFile,
+      ref: isAdded ? 'EMPTY' : `${req.commitHash}^`,
       ...hostOpt,
+      ...commitMeta,
     });
     rightUri = buildGroveGitUri({
       repoPath: req.repoPath,
       filePath: normalizedFile,
-      ref: req.commitHash,
+      ref: isDeleted ? 'EMPTY' : req.commitHash,
       ...hostOpt,
+      ...commitMeta,
     });
     title = `${fileName} (${shortRef(req.commitHash)})`;
   } else if (req.staged) {
+    const stagedMeta = { diffMode: 'staged' as const };
     leftUri = buildGroveGitUri({
       repoPath: req.repoPath,
-      filePath: normalizedFile,
-      ref: 'HEAD',
+      filePath: isAdded ? normalizedFile : leftFile,
+      ref: isAdded ? 'EMPTY' : 'HEAD',
       ...hostOpt,
+      ...stagedMeta,
     });
     rightUri = buildGroveGitUri({
       repoPath: req.repoPath,
       filePath: normalizedFile,
-      ref: 'INDEX',
+      ref: isDeleted ? 'EMPTY' : 'INDEX',
       ...hostOpt,
+      ...stagedMeta,
     });
     title = `${fileName} (HEAD ↔ Staged)`;
   } else {
+    const workingMeta = { diffMode: 'working' as const };
     leftUri = buildGroveGitUri({
       repoPath: req.repoPath,
-      filePath: normalizedFile,
-      ref: 'INDEX',
+      filePath: isAdded ? normalizedFile : leftFile,
+      ref: isAdded ? 'EMPTY' : 'INDEX',
       ...hostOpt,
+      ...workingMeta,
     });
-    rightUri = isRemote
+    rightUri = isDeleted
       ? buildGroveGitUri({
           repoPath: req.repoPath,
           filePath: normalizedFile,
-          ref: 'WORKTREE',
+          ref: 'EMPTY',
           ...hostOpt,
+          ...workingMeta,
         })
-      : vscode.Uri.file(path.join(req.repoPath, normalizedFile));
+      : isRemote
+        ? buildGroveGitUri({
+            repoPath: req.repoPath,
+            filePath: normalizedFile,
+            ref: 'WORKTREE',
+            ...hostOpt,
+            ...workingMeta,
+          })
+        : vscode.Uri.file(path.join(req.repoPath, normalizedFile));
     title = `${fileName} (Working Tree)`;
   }
 

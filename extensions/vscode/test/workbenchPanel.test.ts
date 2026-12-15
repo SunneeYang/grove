@@ -1,9 +1,18 @@
 import { EventEmitter } from 'node:events';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ActiveRepoContext, FileDiff, RepoSnapshot } from '../shared/protocol.js';
 import type { GroveSidecar } from '../src/sidecar.js';
-import { WorkbenchManager } from '../src/workbenchPanel.js';
-import { createdWebviewPanels, resetCreatedWebviewPanels, Uri } from './vscodeMock.js';
+import { openRemoteSSHTerminal, WorkbenchManager } from '../src/workbenchPanel.js';
+import {
+  commands,
+  createdTerminals,
+  createdWebviewPanels,
+  resetCreatedTerminals,
+  resetCreatedWebviewPanels,
+  Uri,
+  window as vscodeWindow,
+  workspace as vscodeWorkspace,
+} from './vscodeMock.js';
 
 class FakeSidecar extends EventEmitter {
   tempMediaDir: string | undefined = '/tmp/grove-media';
@@ -65,6 +74,11 @@ const sampleSnapshot: RepoSnapshot = {
 describe('WorkbenchManager perf & sync behaviors', () => {
   beforeEach(() => {
     resetCreatedWebviewPanels();
+    resetCreatedTerminals();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it('reveals without posting contextChanged when openWorkbench or syncContext targets the same repo', () => {
@@ -610,6 +624,263 @@ describe('WorkbenchManager perf & sync behaviors', () => {
         expect(managed.pendingByLocalId.size).toBe(0);
       }
     });
+
+    manager.dispose();
+  });
+
+  it('does not inject remote hostId into auth.* RPCs on a remote workbench panel', async () => {
+    const sidecar = new FakeSidecar(async () => ({ ok: true }));
+    const remoteRepo: ActiveRepoContext = {
+      repoPath: '/srv/grove',
+      worktreePath: '/srv/grove',
+      repoName: 'grove',
+      hostId: 'linux-01',
+      hostName: 'build-01',
+      hostKind: 'ssh',
+    };
+    const manager = new WorkbenchManager(
+      Uri.file('/ext') as unknown as import('vscode').Uri,
+      sidecar as unknown as GroveSidecar,
+      {
+        onOpenQuickPick: async () => {},
+        onOpenMergeEditor: async () => {},
+        getActiveContext: () => remoteRepo,
+      },
+    );
+
+    manager.openWorkbench(remoteRepo);
+    const panel = createdWebviewPanels[0];
+
+    panel.webview.emitMessage({ type: 'rpc', id: 'a1', method: 'auth.toolchainStatus' });
+    panel.webview.emitMessage({
+      type: 'rpc',
+      id: 'a2',
+      method: 'auth.credentialsList',
+      params: { host: 'github.com' },
+    });
+    panel.webview.emitMessage({
+      type: 'rpc',
+      id: 'r1',
+      method: 'history.listCommits',
+      params: { repoPath: '/srv/grove' },
+    });
+
+    await vi.waitFor(() => {
+      const replies = panel.webview.postedMessages.filter(
+        (m) => (m as { type?: string }).type === 'rpcResult',
+      );
+      expect(replies).toHaveLength(3);
+    });
+
+    const tcReq = sidecar.requests.find((r) => r.method === 'auth.toolchainStatus');
+    const credReq = sidecar.requests.find((r) => r.method === 'auth.credentialsList');
+    const histReq = sidecar.requests.find((r) => r.method === 'history.listCommits');
+    expect(tcReq?.params).toBeUndefined();
+    expect(credReq?.params).toEqual({ host: 'github.com' });
+    expect(histReq?.params).toEqual({ repoPath: '/srv/grove', hostId: 'linux-01' });
+
+    manager.dispose();
+  });
+
+  it('registers onDidReceiveMessage before assigning webview.html in bindWebview', () => {
+    const order: string[] = [];
+    const sidecar = new FakeSidecar();
+    const manager = new WorkbenchManager(
+      Uri.file('/ext') as unknown as import('vscode').Uri,
+      sidecar as unknown as GroveSidecar,
+      {
+        onOpenQuickPick: async () => {},
+        onOpenMergeEditor: async () => {},
+        getActiveContext: () => repoA,
+      },
+    );
+
+    let htmlValue = '';
+    const webview = {
+      cspSource: 'https://vscode-cdn.test',
+      options: {},
+      asWebviewUri: (uri: Uri) =>
+        Uri.from({ scheme: 'https', authority: 'vscode-cdn.test', path: uri.path }),
+      postMessage: async () => true,
+      onDidReceiveMessage: () => {
+        order.push('onDidReceiveMessage');
+        return { dispose: () => {} };
+      },
+      get html() {
+        return htmlValue;
+      },
+      set html(v: string) {
+        order.push('setHtml');
+        htmlValue = v;
+      },
+    } as unknown as import('vscode').Webview;
+
+    const managed = manager.bindWebview(
+      webview,
+      () => ({
+        type: 'init',
+        view: 'workbench',
+        repoPath: repoA.repoPath,
+        worktreePath: repoA.worktreePath,
+        repoName: repoA.repoName,
+      }),
+      'Grove',
+      'workbench',
+    );
+
+    expect(order).toEqual(['onDidReceiveMessage', 'setHtml']);
+    managed.dispose();
+    manager.dispose();
+  });
+
+  it('spawns SSH terminal via shellPath/shellArgs with POSIX-quoted path and no sendText', () => {
+    const repoPath = `/srv/my repo/it's $(id); echo hi`;
+    const term = openRemoteSSHTerminal('SSH: build-01', 'dev@build-01', repoPath) as unknown as (typeof createdTerminals)[number];
+
+    expect(createdTerminals).toHaveLength(1);
+    expect(term.options).toEqual({
+      name: 'SSH: build-01',
+      shellPath: 'ssh',
+      shellArgs: [
+        '-t',
+        '--',
+        'dev@build-01',
+        `cd '/srv/my repo/it'\\''s $(id); echo hi' && exec \${SHELL:-sh} -l`,
+      ],
+    });
+    expect(term.showCount).toBe(1);
+    expect(term.sentTexts).toEqual([]);
+  });
+
+  it('uses openRemoteSSHTerminal on remote openWorkingFile fallback and catches editor action errors', async () => {
+    const showInfo = vi.spyOn(vscodeWindow, 'showInformationMessage').mockResolvedValue('Open SSH Terminal');
+    const showError = vi.spyOn(vscodeWindow, 'showErrorMessage').mockResolvedValue(undefined);
+    const execSpy = vi.spyOn(commands, 'executeCommand').mockRejectedValue(new Error('diff boom'));
+    const openDocSpy = vi.spyOn(vscodeWorkspace, 'openTextDocument').mockRejectedValue(new Error('missing file'));
+    const onOpenMergeEditor = vi.fn().mockRejectedValue(new Error('merge boom'));
+
+    const sidecar = new FakeSidecar();
+    const manager = new WorkbenchManager(
+      Uri.file('/ext') as unknown as import('vscode').Uri,
+      sidecar as unknown as GroveSidecar,
+      {
+        onOpenQuickPick: async () => {},
+        onOpenMergeEditor,
+        getActiveContext: () => repoA,
+        getHost: (id) =>
+          id === 'linux-01'
+            ? ({
+                meta: { id: 'linux-01', name: 'build-01', kind: 'ssh', os: 'linux', arch: 'amd64', pathSep: '/', version: '0.8.1', protocolVersion: 1 },
+                config: { id: 'linux-01', name: 'build-01', kind: 'ssh', enabled: true, sshTarget: 'dev@build-01' },
+                status: 'online',
+                versionBehind: false,
+                repos: [],
+                isLocal: false,
+              } satisfies import('../shared/protocol.js').HostSnapshot)
+            : undefined,
+      },
+    );
+
+    manager.openWorkbench(repoA);
+    const panel = createdWebviewPanels[0];
+
+    panel.webview.emitMessage({
+      type: 'openWorkingFile',
+      hostId: 'linux-01',
+      repoPath: "/srv/it's here",
+      filePath: 'a.ts',
+    });
+    await vi.waitFor(() => expect(createdTerminals).toHaveLength(1));
+    expect(showInfo).toHaveBeenCalledTimes(1);
+    expect(createdTerminals[0].options.shellPath).toBe('ssh');
+    expect(createdTerminals[0].sentTexts).toEqual([]);
+
+    panel.webview.emitMessage({
+      type: 'openNativeDiff',
+      repoPath: repoA.repoPath,
+      filePath: 'new.ts',
+      oldPath: 'old.ts',
+      status: 'R',
+      staged: true,
+    });
+    panel.webview.emitMessage({
+      type: 'openWorkingFile',
+      repoPath: repoA.repoPath,
+      filePath: 'missing.ts',
+    });
+    panel.webview.emitMessage({
+      type: 'openMergeEditor',
+      repoPath: repoA.repoPath,
+      filePath: 'conflict.ts',
+    });
+
+    await vi.waitFor(() => expect(showError).toHaveBeenCalledTimes(3));
+    expect(execSpy).toHaveBeenCalledTimes(1);
+    const [, leftUri] = execSpy.mock.calls[0] as [string, Uri];
+    expect(leftUri.query).toContain('file=old.ts');
+    expect(openDocSpy).toHaveBeenCalledTimes(1);
+    expect(onOpenMergeEditor).toHaveBeenCalledTimes(1);
+    expect(showError.mock.calls.map((c) => String(c[0])).sort()).toEqual([
+      'Grove action failed: diff boom',
+      'Grove action failed: merge boom',
+      'Grove action failed: missing file',
+    ]);
+
+    manager.dispose();
+  });
+
+  it('preserves explicit hostId "local" for RPC and onRepoMutated after switching panel to remote host (R-01)', async () => {
+    const sidecar = new FakeSidecar(async () => ({ outcome: { Kind: 'succeeded' } }));
+    const onRepoMutated = vi.fn();
+    const remoteSamePath: ActiveRepoContext = {
+      repoPath: repoA.repoPath,
+      worktreePath: repoA.repoPath,
+      repoName: repoA.repoName,
+      hostId: 'ssh-b',
+      hostName: 'Host B',
+      hostKind: 'ssh',
+    };
+    const manager = new WorkbenchManager(
+      Uri.file('/ext') as unknown as import('vscode').Uri,
+      sidecar as unknown as GroveSidecar,
+      {
+        onOpenQuickPick: async () => {},
+        onOpenMergeEditor: async () => {},
+        getActiveContext: () => repoA,
+        onRepoMutated,
+      },
+    );
+
+    manager.openWorkbench(repoA);
+    manager.syncContext(remoteSamePath);
+    const panel = createdWebviewPanels[0];
+
+    panel.webview.emitMessage({
+      type: 'rpc',
+      id: 'local-op',
+      method: 'branch.stashAndSwitch',
+      params: { hostId: 'local', repoPath: repoA.repoPath, target: 'dev' },
+    });
+    panel.webview.emitMessage({
+      type: 'rpc',
+      id: 'implicit-op',
+      method: 'branch.checkout',
+      params: { repoPath: repoA.repoPath, target: 'main' },
+    });
+
+    await vi.waitFor(() => {
+      const replies = panel.webview.postedMessages.filter(
+        (m) => (m as { type?: string }).type === 'rpcResult',
+      );
+      expect(replies).toHaveLength(2);
+    });
+
+    const localReq = sidecar.requests.find((r) => r.method === 'branch.stashAndSwitch');
+    const implicitReq = sidecar.requests.find((r) => r.method === 'branch.checkout');
+    expect(localReq?.params).toEqual({ hostId: 'local', repoPath: repoA.repoPath, target: 'dev' });
+    expect(implicitReq?.params).toEqual({ hostId: 'ssh-b', repoPath: repoA.repoPath, target: 'main' });
+    expect(onRepoMutated).toHaveBeenNthCalledWith(1, repoA.repoPath);
+    expect(onRepoMutated).toHaveBeenNthCalledWith(2, repoA.repoPath, 'ssh-b');
 
     manager.dispose();
   });

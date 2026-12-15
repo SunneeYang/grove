@@ -1,15 +1,43 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { CloseIcon } from '../icons/GroveIcons';
-import type { TableColumn, TableDiff, TableRow } from '../types';
+import {
+  normalizeDiffStatus,
+  type TableColumn,
+  type TableDiff,
+  type TableReloadOptions,
+  type TableRow,
+} from '../types';
 import { copyText } from '../vscodeApi';
+
+export const AUTO_KEY_VALUE = 'auto';
+export const ROW_KEY_SENTINEL = 'row';
+export const COL_KEY_PREFIX = 'col:';
+const BINARY_WORKBOOK_RE = /\.(xlsx|xls|xlsm|xlsb|ods)$/i;
+
+function keyValueFromOpts(opts?: TableReloadOptions): string {
+  if (opts?.alignByRow) return ROW_KEY_SENTINEL;
+  if (opts?.tableKeyColumn) return `${COL_KEY_PREFIX}${opts.tableKeyColumn}`;
+  return AUTO_KEY_VALUE;
+}
+
+function parseKeyValue(val: string): { tableKeyColumn: string | undefined; alignByRow: boolean } {
+  if (val === ROW_KEY_SENTINEL) return { tableKeyColumn: undefined, alignByRow: true };
+  if (val.startsWith(COL_KEY_PREFIX)) {
+    return { tableKeyColumn: val.slice(COL_KEY_PREFIX.length), alignByRow: false };
+  }
+  return { tableKeyColumn: undefined, alignByRow: false };
+}
 
 export interface TableLensProps {
   table: TableDiff;
   rawText?: string;
+  isBinary?: boolean;
+  rawLoading?: boolean;
   filePath: string;
   enhancing?: boolean;
-  onReloadOptions?: (opts: { tableFormat?: string; tableKeyColumn?: string }) => void;
+  tableOptions?: TableReloadOptions;
+  onReloadOptions?: (opts: TableReloadOptions) => void;
 }
 
 const FORMAT_OPTIONS = [
@@ -35,15 +63,19 @@ function getColumnHeaderRows(col: TableColumn): string[] {
 export function TableLens({
   table,
   rawText,
+  isBinary = false,
+  rawLoading = false,
   filePath,
   enhancing = false,
+  tableOptions,
   onReloadOptions,
 }: TableLensProps) {
   const [sheetIdx, setSheetIdx] = useState(0);
-  const [format, setFormat] = useState<string>('auto');
-  const [keyCol, setKeyCol] = useState<string>('');
+  const [format, setFormat] = useState<string>(() => tableOptions?.tableFormat ?? 'auto');
+  const [keyCol, setKeyCol] = useState<string>(() => keyValueFromOpts(tableOptions));
   const [changedOnly, setChangedOnly] = useState(false);
   const [viewMode, setViewMode] = useState<'table' | 'raw'>('table');
+  const [rawRequested, setRawRequested] = useState(false);
   const [inspected, setInspected] = useState<InspectedCell | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const prevFilePathRef = useRef(filePath);
@@ -55,6 +87,13 @@ export function TableLens({
     if (prevFilePathRef.current !== filePath) {
       prevFilePathRef.current = filePath;
       savedScrollRef.current = { top: 0, left: 0 };
+      setSheetIdx(0);
+      setFormat(tableOptions?.tableFormat ?? 'auto');
+      setKeyCol(keyValueFromOpts(tableOptions));
+      setChangedOnly(false);
+      setViewMode('table');
+      setRawRequested(false);
+      setInspected(null);
       if (el) {
         el.scrollTop = 0;
         el.scrollLeft = 0;
@@ -88,7 +127,7 @@ export function TableLens({
     const filteredRows = changedOnly
       ? rows.filter(
           (r) =>
-            Boolean(r.Status) ||
+            normalizeDiffStatus(r.Status) !== 'unchanged' ||
             Boolean(r.Moved) ||
             r.Cells.some((c) => c.Changed),
         )
@@ -97,7 +136,7 @@ export function TableLens({
     const colEntries = cols.map((col, idx) => ({ col, idx }));
     const filteredCols = changedOnly
       ? colEntries.filter(({ col, idx }) => {
-          if (col.Status) return true;
+          if (normalizeDiffStatus(col.Status) !== 'unchanged') return true;
           if (idx === 0 || col.Name === activeSheet.KeyColumn) return true;
           return filteredRows.some((r) => r.Cells[idx]?.Changed);
         })
@@ -135,14 +174,40 @@ export function TableLens({
     );
   }
 
-  const effectiveKey = keyCol || activeSheet?.KeyColumn || '';
+  const activeFormat = tableOptions !== undefined ? (tableOptions.tableFormat ?? 'auto') : format;
+  const activeKey = tableOptions !== undefined ? keyValueFromOpts(tableOptions) : keyCol;
+  const isBinaryWorkbook = Boolean(isBinary || BINARY_WORKBOOK_RE.test(filePath));
   const totalColWidth = 76 + visibleColumns.length * 168;
+
+  const emitReload = (next: { format?: string; key?: string; requestRaw?: boolean }) => {
+    const fmt = next.format ?? activeFormat;
+    const key = next.key ?? activeKey;
+    const wantRaw = next.requestRaw ?? (tableOptions?.requestRaw || rawRequested);
+    const { tableKeyColumn, alignByRow } = parseKeyValue(key);
+    onReloadOptions?.({
+      tableFormat: fmt === 'auto' ? undefined : fmt,
+      tableKeyColumn,
+      alignByRow,
+      ...(wantRaw ? { requestRaw: true } : {}),
+    });
+  };
 
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
       {/* Lens controls bar */}
-      <div className="g-lens-bar" role="toolbar" aria-label="Table diff controls" style={{ gap: 6 }}>
-        <div className="g-toolbar-group" style={{ gap: 5, flexWrap: 'nowrap', overflow: 'hidden' }}>
+      <div
+        className="g-lens-bar"
+        role="toolbar"
+        aria-label="Table diff controls"
+        style={{
+          height: 'auto',
+          minHeight: 'var(--g-subheader-h)',
+          flexWrap: 'wrap',
+          padding: '4px 10px',
+          gap: '4px 8px',
+        }}
+      >
+        <div className="g-toolbar-group" style={{ gap: 5, flexWrap: 'wrap' }}>
           {sheets.length > 0 ? (
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11, color: 'var(--g-fg-2)', flexShrink: 1, minWidth: 0 }}>
               <span>Sheet</span>
@@ -171,11 +236,11 @@ export function TableLens({
               aria-label="Format"
               className="g-select"
               style={{ maxWidth: 74 }}
-              value={format}
+              value={activeFormat}
               onChange={(e) => {
                 const next = e.target.value;
                 setFormat(next);
-                onReloadOptions?.({ tableFormat: next, tableKeyColumn: effectiveKey || undefined });
+                emitReload({ format: next });
               }}
             >
               {FORMAT_OPTIONS.map((opt) => (
@@ -193,16 +258,19 @@ export function TableLens({
                 aria-label="Key column"
                 className="g-select"
                 style={{ maxWidth: 82 }}
-                value={effectiveKey}
+                value={activeKey}
                 onChange={(e) => {
                   const next = e.target.value;
                   setKeyCol(next);
-                  onReloadOptions?.({ tableFormat: format, tableKeyColumn: next || undefined });
+                  emitReload({ key: next });
                 }}
               >
-                <option value="">Row #</option>
+                <option value={AUTO_KEY_VALUE}>
+                  {activeSheet.KeyColumn ? `Auto (${activeSheet.KeyColumn})` : 'Auto'}
+                </option>
+                <option value={ROW_KEY_SENTINEL}>Row #</option>
                 {(activeSheet.Columns ?? []).map((c, idx) => (
-                  <option key={`${c.Name}-${idx}`} value={c.Name}>
+                  <option key={`${c.Name}-${idx}`} value={`${COL_KEY_PREFIX}${c.Name}`}>
                     {c.Name}
                   </option>
                 ))}
@@ -245,7 +313,13 @@ export function TableLens({
             <button
               type="button"
               className={viewMode === 'raw' ? 'is-active' : ''}
-              onClick={() => setViewMode('raw')}
+              onClick={() => {
+                setViewMode('raw');
+                if (!isBinaryWorkbook && !rawText && !tableOptions?.requestRaw && !rawRequested && onReloadOptions) {
+                  setRawRequested(true);
+                  emitReload({ requestRaw: true });
+                }
+              }}
             >
               Raw
             </button>
@@ -265,7 +339,13 @@ export function TableLens({
             color: 'var(--g-fg-1)',
           }}
         >
-          {rawText || 'Raw text preview is not available for binary workbooks.'}
+          {isBinaryWorkbook
+            ? 'Raw text preview is not available for binary workbooks.'
+            : rawText
+              ? rawText
+              : rawLoading
+                ? 'Loading raw text...'
+                : 'No raw text diff available.'}
         </pre>
       ) : !activeSheet || visibleRows.length === 0 ? (
         <div className="g-empty">
@@ -312,6 +392,7 @@ export function TableLens({
                     const text = headers[hRowIdx] ?? '';
                     const oldText = col.OldHeaderRows?.[hRowIdx];
                     const headerChanged = oldText !== undefined && oldText !== text;
+                    const colStatus = normalizeDiffStatus(col.Status);
                     return (
                       <div
                         key={`${col.Name}-${idx}`}
@@ -321,9 +402,9 @@ export function TableLens({
                           flexShrink: 0,
                           fontWeight: hRowIdx === 0 ? 600 : 400,
                           color:
-                            col.Status === 'added'
+                            colStatus === 'added'
                               ? 'var(--g-add)'
-                              : col.Status === 'removed'
+                              : colStatus === 'removed'
                                 ? 'var(--g-del)'
                                 : hRowIdx === 0
                                   ? 'var(--g-fg-1)'
@@ -356,10 +437,11 @@ export function TableLens({
             >
               {rowVirtualizer.getVirtualItems().map((vRow) => {
                 const row = visibleRows[vRow.index];
+                const rowStatus = normalizeDiffStatus(row.Status);
                 const rowBg =
-                  row.Status === 'added'
+                  rowStatus === 'added'
                     ? 'var(--g-add-bg)'
-                    : row.Status === 'removed'
+                    : rowStatus === 'removed'
                       ? 'var(--g-del-bg)'
                       : undefined;
                 const isSelectedRow = inspected?.row === row;
@@ -367,7 +449,7 @@ export function TableLens({
                 return (
                   <div
                     key={`${row.Key}-${row.OldRow}-${row.NewRow}-${vRow.index}`}
-                    data-row-status={row.Status || 'unchanged'}
+                    data-row-status={rowStatus}
                     style={{
                       position: 'absolute',
                       top: 0,
@@ -426,17 +508,27 @@ export function TableLens({
                             }
                           }}
                         >
-                          {cell.Changed && row.Status === 'modified' ? (
+                          {cell.Changed && rowStatus === 'modified' ? (
                             <>
                               {cell.Old !== '' ? <span className="g-cell-old">{cell.Old}</span> : null}
-                              <span className="g-cell-new">{cell.New}</span>
+                              {cell.New !== '' ? (
+                                <span className="g-cell-new">{cell.New}</span>
+                              ) : (
+                                <span style={{ color: 'var(--g-fg-3)', fontStyle: 'italic' }}>(empty)</span>
+                              )}
                             </>
-                          ) : row.Status === 'removed' ? (
+                          ) : rowStatus === 'removed' ? (
                             <span className="g-cell-old">{cell.Old}</span>
-                          ) : row.Status === 'added' ? (
+                          ) : rowStatus === 'added' ? (
                             <span className="g-cell-new">{cell.New}</span>
+                          ) : cell.Changed ? (
+                            cell.New !== '' ? (
+                              <span>{cell.New}</span>
+                            ) : (
+                              <span style={{ color: 'var(--g-fg-3)', fontStyle: 'italic' }}>(empty)</span>
+                            )
                           ) : (
-                            <span>{cell.New || cell.Old}</span>
+                            <span>{cell.New !== '' ? cell.New : cell.Old}</span>
                           )}
                         </div>
                       );

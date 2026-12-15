@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AllCommitsIcon,
+  BranchIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -10,22 +11,28 @@ import {
   MinusIcon,
   PlusIcon,
   ResetIcon,
+  SearchIcon,
   TreeViewIcon,
 } from '../icons/GroveIcons';
 import { DiffLensRouter } from '../lenses/DiffLensRouter';
 import {
+  getCurrentBranch,
   isWorkingTreeTarget,
   patchWorkbenchState,
   updateDiffOptions,
+  updatePaneSizes,
   useEffectiveRepoPath,
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
-import type { CommitItem, FileChange } from '../types';
+import { isMacPlatform, type CommitItem, type FileChange, type TableReloadOptions } from '../types';
 import { confirmAction, notify, rpc } from '../vscodeApi';
+import { ratioToPercent, SplitResizer } from './SplitResizer';
 
 export interface ChangesStageProps {
   onRefresh: () => void;
-  onReloadDiffOptions: (opts: { tableFormat?: string; tableKeyColumn?: string }) => void;
+  tableOptions?: TableReloadOptions;
+  rawLoading?: boolean;
+  onReloadDiffOptions: (opts: TableReloadOptions) => void;
 }
 
 type FileTreeNode = {
@@ -76,6 +83,8 @@ function statusBadgeColor(status: string): string {
       return 'var(--g-add)';
     case 'D':
       return 'var(--g-del)';
+    case 'U':
+      return 'var(--g-danger)';
     case 'R':
       return 'var(--g-move)';
     case '?':
@@ -85,29 +94,37 @@ function statusBadgeColor(status: string): string {
   }
 }
 
+function isConflictedChange(ch: FileChange, conflictSet: ReadonlySet<string>): boolean {
+  return (
+    conflictSet.has(ch.Path) ||
+    ch.Status.includes('U') ||
+    ch.Status === 'AA' ||
+    ch.Status === 'DD'
+  );
+}
+
 function getCommitShortcutHint(): string {
-  const platform =
-    typeof navigator !== 'undefined'
-      ? `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`
-      : '';
-  return /mac/i.test(platform) ? '⌘↩' : 'Ctrl+Enter';
+  return isMacPlatform() ? '⌘↩' : 'Ctrl+Enter';
 }
 
 /** Leaf component so typing in summary/body never re-renders the file list or diff lens. */
 function CommitComposer({
   hostId,
   repoPath,
+  branchName,
+  detached,
   stagedCount,
   onCommitted,
 }: {
   hostId: string;
   repoPath: string;
+  branchName: string;
+  detached: boolean;
   stagedCount: number;
   onCommitted: () => void;
 }) {
   const [summary, setSummary] = useState('');
   const [body, setBody] = useState('');
-  const [bodyOpen, setBodyOpen] = useState(false);
   const [amend, setAmend] = useState(false);
   const [messageEdited, setMessageEdited] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -201,7 +218,6 @@ function CommitComposer({
       if (detail?.Body) {
         bodyRef.current = detail.Body;
         setBody(detail.Body);
-        setBodyOpen(true);
       }
     } catch {
       // Non-fatal: unedited Amend still submits with --no-edit, or user can type manually.
@@ -244,45 +260,77 @@ function CommitComposer({
   }
 
   return (
-    <div
-      style={{
-        padding: 8,
-        borderTop: '1px solid var(--g-border-strong)',
-        background: 'var(--g-bg-panel)',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 6,
-      }}
-    >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-        <input
-          aria-label="Commit summary"
-          className="g-input"
-          placeholder="Commit summary..."
-          value={summary}
-          onChange={(e) => handleSummaryChange(e.target.value)}
-          onKeyDown={(e) => {
-            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-              e.preventDefault();
-              handleCommit();
-            }
-          }}
-        />
-        <span
-          className="g-mono"
-          title="Recommended 50 / max 72 characters"
-          style={{ fontSize: 10.5, color: meterColor, flexShrink: 0 }}
-        >
-          {len}/72
-        </span>
+    <div className="g-commit-dock" data-testid="commit-dock">
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+          minWidth: 0,
+          flexWrap: 'wrap',
+        }}
+      >
+        {detached ? (
+          <span className="g-badge g-badge--mod">Detached HEAD</span>
+        ) : branchName ? (
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              minWidth: 0,
+              fontSize: 11,
+              fontWeight: 500,
+              color: 'var(--g-fg-2)',
+            }}
+          >
+            <span style={{ display: 'inline-flex', flexShrink: 0 }}>
+              <BranchIcon size={11} />
+            </span>
+            <span className="g-truncate">{branchName}</span>
+          </span>
+        ) : null}
+
+        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
+          {amend ? <span className="g-badge g-badge--mod">Amending HEAD</span> : null}
+          {stagedCount > 0 ? (
+            <span className="g-badge g-badge--add g-nums">{stagedCount} staged</span>
+          ) : !amend ? (
+            <span style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>No staged files</span>
+          ) : null}
+        </div>
       </div>
 
-      {bodyOpen ? (
+      <div className="g-commit-box">
+        <div className="g-commit-subject-row">
+          <input
+            aria-label="Commit summary"
+            className="g-commit-subject-input"
+            placeholder="Commit subject"
+            value={summary}
+            onChange={(e) => handleSummaryChange(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                handleCommit();
+              }
+            }}
+          />
+          {len > 0 ? (
+            <span
+              className="g-mono"
+              title="Git recommends keeping commit subjects within 50–72 characters"
+              style={{ fontSize: 10.5, color: meterColor, padding: '0 8px 0 4px', flexShrink: 0 }}
+            >
+              {len}
+            </span>
+          ) : null}
+        </div>
         <textarea
           aria-label="Commit body"
-          className="g-textarea"
-          rows={3}
-          placeholder="Optional description..."
+          className="g-commit-body-input"
+          rows={2}
+          placeholder="Description"
           value={body}
           onChange={(e) => handleBodyChange(e.target.value)}
           onKeyDown={(e) => {
@@ -292,7 +340,7 @@ function CommitComposer({
             }
           }}
         />
-      ) : null}
+      </div>
 
       <div
         data-testid="commit-action-bar"
@@ -305,31 +353,14 @@ function CommitComposer({
           minWidth: 0,
         }}
       >
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            gap: 8,
-            minWidth: 0,
-          }}
-        >
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={amend}
-              onChange={(e) => toggleAmend(e.target.checked)}
-            />
-            <span>Amend</span>
-          </label>
-          <button
-            type="button"
-            style={{ height: 20, minHeight: 20, fontSize: 10.5, color: 'var(--g-fg-2)' }}
-            onClick={() => setBodyOpen((v) => !v)}
-          >
-            {bodyOpen ? 'Hide Body' : '+ Body'}
-          </button>
-        </div>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--g-fg-2)', cursor: 'pointer' }}>
+          <input
+            type="checkbox"
+            checked={amend}
+            onChange={(e) => toggleAmend(e.target.checked)}
+          />
+          <span>Amend</span>
+        </label>
 
         <button
           type="button"
@@ -347,7 +378,12 @@ function CommitComposer({
   );
 }
 
-export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStageProps) {
+export function ChangesStage({
+  onRefresh,
+  tableOptions,
+  rawLoading,
+  onReloadDiffOptions,
+}: ChangesStageProps) {
   const hostId = useWorkbenchSlice('hostId');
   const repoPath = useEffectiveRepoPath();
   const snapshot = useWorkbenchSlice('snapshot');
@@ -359,20 +395,54 @@ export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStagePro
   const diffEnhancing = useWorkbenchSlice('diffEnhancing');
   const diffError = useWorkbenchSlice('diffError');
   const diffOptions = useWorkbenchSlice('diffOptions');
+  const paneSizes = useWorkbenchSlice('paneSizes');
 
   const [treeMode, setTreeMode] = useState(false);
+  const [fileFilter, setFileFilter] = useState('');
   const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
+  const splitHRef = useRef<HTMLDivElement>(null);
+  const filesPaneRef = useRef<HTMLDivElement>(null);
+  const listsRef = useRef<HTMLDivElement>(null);
+  const unstagedRef = useRef<HTMLDivElement>(null);
+
+  const contextKey = `${hostId || 'local'}\0${repoPath}`;
+  useEffect(() => {
+    setFileFilter('');
+    setCollapsedDirs({});
+  }, [contextKey]);
 
   const changes = snapshot?.Changes ?? [];
-  const { unstaged, staged } = useMemo(() => {
-    const u: FileChange[] = [];
-    const s: FileChange[] = [];
+  const conflictFiles = snapshot?.Operation?.ConflictFiles ?? [];
+  const filterQuery = fileFilter.trim().toLowerCase();
+
+  const { conflicts, unstaged, staged, shownConflicts, shownUnstaged, shownStaged } = useMemo(() => {
+    const conflictSet = new Set(conflictFiles);
+    const seenConflicts = new Set<string>();
+    const allC: FileChange[] = [];
+    const allU: FileChange[] = [];
+    const allS: FileChange[] = [];
     for (const ch of changes) {
-      if (ch.Staged) s.push(ch);
-      else u.push(ch);
+      if (isConflictedChange(ch, conflictSet)) {
+        if (!seenConflicts.has(ch.Path)) {
+          seenConflicts.add(ch.Path);
+          allC.push({ ...ch, Status: 'U', Staged: false });
+        }
+      } else if (ch.Staged) {
+        allS.push(ch);
+      } else {
+        allU.push(ch);
+      }
     }
-    return { unstaged: u, staged: s };
-  }, [changes]);
+    const matches = (ch: FileChange) => !filterQuery || ch.Path.toLowerCase().includes(filterQuery);
+    return {
+      conflicts: allC,
+      unstaged: allU,
+      staged: allS,
+      shownConflicts: filterQuery ? allC.filter(matches) : allC,
+      shownUnstaged: filterQuery ? allU.filter(matches) : allU,
+      shownStaged: filterQuery ? allS.filter(matches) : allS,
+    };
+  }, [changes, conflictFiles, filterQuery]);
 
   if (!snapshot) {
     if (snapshotError) {
@@ -393,25 +463,9 @@ export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStagePro
     );
   }
 
-  if (changes.length === 0) {
-    return (
-      <div className="g-empty">
-        <GroveLogo size={36} />
-        <strong style={{ fontSize: 13 }}>Working tree is clean</strong>
-        <span style={{ color: 'var(--g-fg-3)' }}>
-          No unstaged or staged modifications in this repository.
-        </span>
-        <button
-          type="button"
-          className="g-btn-primary"
-          onClick={() => patchWorkbenchState({ mode: 'graph' })}
-        >
-          <AllCommitsIcon size={12} />
-          <span>Inspect Commit Graph</span>
-        </button>
-      </div>
-    );
-  }
+  const currentBranch = getCurrentBranch(snapshot);
+  const detachedHead = !currentBranch;
+  const branchName = currentBranch?.Name ?? '';
 
   async function stagePaths(paths: string[]) {
     if (paths.length === 0) return;
@@ -450,7 +504,7 @@ export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStagePro
     }
   }
 
-  function renderFileRow(ch: FileChange, depth: number) {
+  function renderFileRow(ch: FileChange, depth: number, editable = true) {
     const selected =
       isWorkingTreeTarget(selectedTarget) &&
       selectedTarget.filePath === ch.Path &&
@@ -459,7 +513,7 @@ export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStagePro
 
     return (
       <div
-        key={`${ch.Staged ? 's' : 'u'}:${ch.Path}`}
+        key={`${editable ? (ch.Staged ? 's' : 'u') : 'c'}:${ch.Path}`}
         className={`g-tree-row ${selected ? 'is-selected' : ''}`}
         style={{ paddingLeft: 8 + depth * 12 }}
         onClick={() =>
@@ -483,50 +537,52 @@ export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStagePro
         <span className="g-truncate" style={{ flex: 1 }} title={ch.Path}>
           {fileName}
         </span>
-        <div className="g-toolbar-group" style={{ gap: 1 }} onClick={(e) => e.stopPropagation()}>
-          {ch.Staged ? (
-            <button
-              type="button"
-              className="g-icon-btn"
-              aria-label={`Unstage ${ch.Path}`}
-              title="Unstage"
-              onClick={() => unstagePaths([ch.Path])}
-            >
-              <MinusIcon size={10} />
-            </button>
-          ) : (
-            <>
+        {editable ? (
+          <div className="g-toolbar-group" style={{ gap: 1 }} onClick={(e) => e.stopPropagation()}>
+            {ch.Staged ? (
               <button
                 type="button"
                 className="g-icon-btn"
-                aria-label={`Discard ${ch.Path}`}
-                title="Discard changes"
-                onClick={() => discardPaths([ch.Path])}
+                aria-label={`Unstage ${ch.Path}`}
+                title="Unstage"
+                onClick={() => unstagePaths([ch.Path])}
               >
-                <ResetIcon size={11} />
+                <MinusIcon size={10} />
               </button>
-              <button
-                type="button"
-                className="g-icon-btn"
-                aria-label={`Stage ${ch.Path}`}
-                title="Stage"
-                onClick={() => stagePaths([ch.Path])}
-              >
-                <PlusIcon size={10} />
-              </button>
-            </>
-          )}
-        </div>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="g-icon-btn"
+                  aria-label={`Discard ${ch.Path}`}
+                  title="Discard changes"
+                  onClick={() => discardPaths([ch.Path])}
+                >
+                  <ResetIcon size={11} />
+                </button>
+                <button
+                  type="button"
+                  className="g-icon-btn"
+                  aria-label={`Stage ${ch.Path}`}
+                  title="Stage"
+                  onClick={() => stagePaths([ch.Path])}
+                >
+                  <PlusIcon size={10} />
+                </button>
+              </>
+            )}
+          </div>
+        ) : null}
       </div>
     );
   }
 
-  function renderNodes(nodes: FileTreeNode[], isStaged: boolean, depth: number) {
+  function renderNodes(nodes: FileTreeNode[], isStaged: boolean, depth: number, editable = true) {
     return nodes.map((node) => {
       if (!node.folder && node.change) {
-        return renderFileRow(node.change, depth);
+        return renderFileRow(node.change, depth, editable);
       }
-      const key = `${isStaged ? 's' : 'u'}:${node.key}`;
+      const key = `${editable ? (isStaged ? 's' : 'u') : 'c'}:${node.key}`;
       const closed = Boolean(collapsedDirs[key]);
       return (
         <div key={key}>
@@ -540,52 +596,75 @@ export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStagePro
             <span className="g-truncate" style={{ flex: 1, color: 'var(--g-fg-2)' }}>
               {node.name}
             </span>
-            <div className="g-toolbar-group" style={{ gap: 1 }} onClick={(e) => e.stopPropagation()}>
-              {isStaged ? (
-                <button
-                  type="button"
-                  className="g-icon-btn"
-                  title="Unstage folder"
-                  onClick={() => unstagePaths(node.paths)}
-                >
-                  <MinusIcon size={10} />
-                </button>
-              ) : (
-                <>
+            {editable ? (
+              <div className="g-toolbar-group" style={{ gap: 1 }} onClick={(e) => e.stopPropagation()}>
+                {isStaged ? (
                   <button
                     type="button"
                     className="g-icon-btn"
-                    title="Discard folder"
-                    onClick={() => discardPaths(node.paths)}
+                    title="Unstage folder"
+                    onClick={() => unstagePaths(node.paths)}
                   >
-                    <ResetIcon size={11} />
+                    <MinusIcon size={10} />
                   </button>
-                  <button
-                    type="button"
-                    className="g-icon-btn"
-                    title="Stage folder"
-                    onClick={() => stagePaths(node.paths)}
-                  >
-                    <PlusIcon size={10} />
-                  </button>
-                </>
-              )}
-            </div>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="g-icon-btn"
+                      title="Discard folder"
+                      onClick={() => discardPaths(node.paths)}
+                    >
+                      <ResetIcon size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      className="g-icon-btn"
+                      title="Stage folder"
+                      onClick={() => stagePaths(node.paths)}
+                    >
+                      <PlusIcon size={10} />
+                    </button>
+                  </>
+                )}
+              </div>
+            ) : null}
           </div>
-          {!closed ? renderNodes(node.children, isStaged, depth + 1) : null}
+          {!closed ? renderNodes(node.children, isStaged, depth + 1, editable) : null}
         </div>
       );
     });
   }
 
+  const stageAllTitle = filterQuery
+    ? 'Stage all unstaged changes (including filtered)'
+    : 'Stage all unstaged changes';
+  const unstageAllTitle = filterQuery
+    ? 'Unstage all staged changes (including filtered)'
+    : 'Unstage all staged changes';
+
   return (
-    <div className="g-split-h">
-      {/* Left: Unstaged / Staged + Commit Composer */}
-      <div className="g-files-pane">
-        <div className="g-subheader">
-          <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--g-fg-2)' }}>
-            CHANGES ({changes.length})
-          </span>
+    <div ref={splitHRef} className="g-split-h">
+      {/* Left: Filter bar + full-height Unstaged (with Conflicts) / Staged split (matches Desktop) */}
+      <div
+        ref={filesPaneRef}
+        className="g-files-pane"
+        style={{ width: paneSizes.changesFilesWidth }}
+      >
+        <div className="g-subheader" style={{ gap: 4, padding: '0 6px' }}>
+          <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 4 }}>
+            <span style={{ display: 'inline-flex', flexShrink: 0, color: 'var(--g-fg-3)' }}>
+              <SearchIcon size={11} />
+            </span>
+            <input
+              aria-label="Filter files"
+              className="g-input"
+              style={{ flex: 1, minWidth: 0, height: 22, fontSize: 11 }}
+              placeholder="Filter files..."
+              value={fileFilter}
+              onChange={(e) => setFileFilter(e.target.value)}
+            />
+          </div>
           <button
             type="button"
             className="g-icon-btn"
@@ -597,100 +676,226 @@ export function ChangesStage({ onRefresh, onReloadDiffOptions }: ChangesStagePro
           </button>
         </div>
 
-        {/* Unstaged list */}
-        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', borderBottom: '1px solid var(--g-border)' }}>
+        <div ref={listsRef} style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+          {/* Unstaged list (with inline Conflicts group at top when present) */}
           <div
+            ref={unstagedRef}
             style={{
-              height: 24,
+              flex: `0 0 ${ratioToPercent(paneSizes.changesUnstagedRatio)}`,
+              minHeight: 'min(72px, 50%)',
+              maxHeight: 'calc(100% - min(72px, 50%))',
               display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              padding: '0 8px',
-              fontSize: 10.5,
-              fontWeight: 600,
-              color: 'var(--g-fg-3)',
+              flexDirection: 'column',
+              borderBottom: '1px solid var(--g-border)',
             }}
           >
-            <span>UNSTAGED ({unstaged.length})</span>
-            {unstaged.length > 0 ? (
-              <div className="g-toolbar-group" style={{ gap: 2 }}>
-                <button
-                  type="button"
-                  style={{ height: 18, minHeight: 18, fontSize: 10 }}
-                  onClick={() => discardPaths(unstaged.map((c) => c.Path))}
-                >
-                  Discard All
-                </button>
-                <button
-                  type="button"
-                  style={{ height: 18, minHeight: 18, fontSize: 10, color: 'var(--g-pine)' }}
-                  onClick={() => stagePaths(unstaged.map((c) => c.Path))}
-                >
-                  Stage All
-                </button>
-              </div>
-            ) : null}
+            <div
+              style={{
+                minHeight: 26,
+                flexShrink: 0,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '2px 6px',
+                padding: '2px 8px',
+                fontSize: 11,
+                fontWeight: 600,
+                color: 'var(--g-fg-1)',
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span>Unstaged</span>
+                {unstaged.length > 0 ? <span className="g-badge g-nums">{unstaged.length}</span> : null}
+                {conflicts.length > 0 ? (
+                  <span className="g-badge g-badge--del g-nums" title="Conflicted files">
+                    {conflicts.length}
+                  </span>
+                ) : null}
+              </span>
+              {unstaged.length > 0 ? (
+                <div className="g-toolbar-group" style={{ gap: 2, flexWrap: 'wrap', maxWidth: '100%' }}>
+                  <button
+                    type="button"
+                    style={{ height: 18, minHeight: 18, padding: '0 4px', fontSize: 10 }}
+                    onClick={() => discardPaths(unstaged.map((c) => c.Path))}
+                  >
+                    Discard All
+                  </button>
+                  <button
+                    type="button"
+                    title={stageAllTitle}
+                    style={{ height: 18, minHeight: 18, padding: '0 4px', fontSize: 10, color: 'var(--g-pine)' }}
+                    onClick={() => stagePaths(unstaged.map((c) => c.Path))}
+                  >
+                    Stage All
+                  </button>
+                </div>
+              ) : null}
+            </div>
+            <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 4px 4px', display: 'flex', flexDirection: 'column' }}>
+              {shownConflicts.length > 0 ? (
+                <div data-testid="conflicts-group" style={{ marginBottom: 4 }}>
+                  <div
+                    style={{
+                      padding: '2px 6px',
+                      fontSize: 10,
+                      fontWeight: 600,
+                      letterSpacing: '0.04em',
+                      textTransform: 'uppercase',
+                      color: 'var(--g-danger)',
+                    }}
+                  >
+                    Conflicts ({shownConflicts.length})
+                  </div>
+                  {treeMode
+                    ? renderNodes(buildFileTree(shownConflicts), false, 0, false)
+                    : shownConflicts.map((ch) => renderFileRow(ch, 0, false))}
+                </div>
+              ) : null}
+              {shownUnstaged.length > 0 ? (
+                treeMode
+                  ? renderNodes(buildFileTree(shownUnstaged), false, 0)
+                  : shownUnstaged.map((ch) => renderFileRow(ch, 0))
+              ) : shownConflicts.length === 0 ? (
+                <div className="g-empty" style={{ padding: 8, fontSize: 11, color: 'var(--g-fg-3)' }}>
+                  {unstaged.length + conflicts.length === 0 ? 'No unstaged changes' : 'No matching files'}
+                </div>
+              ) : null}
+            </div>
           </div>
-          <div style={{ flex: 1, overflowY: 'auto', padding: '0 4px 4px' }}>
-            {treeMode
-              ? renderNodes(buildFileTree(unstaged), false, 0)
-              : unstaged.map((ch) => renderFileRow(ch, 0))}
+
+          <SplitResizer
+            orientation="horizontal"
+            mode="ratio"
+            label="Resize unstaged and staged lists"
+            value={paneSizes.changesUnstagedRatio}
+            min={72}
+            minOther={72}
+            containerRef={listsRef}
+            onPreview={(ratio) => {
+              if (unstagedRef.current) {
+                unstagedRef.current.style.flexBasis = ratioToPercent(ratio);
+              }
+            }}
+            onCommit={(ratio) => updatePaneSizes({ changesUnstagedRatio: ratio })}
+          />
+
+          {/* Staged list */}
+          <div
+            style={{
+              flex: '1 1 0',
+              minHeight: 'min(72px, 50%)',
+              display: 'flex',
+              flexDirection: 'column',
+            }}
+          >
+            <div
+              style={{
+                minHeight: 26,
+                flexShrink: 0,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '2px 6px',
+                padding: '2px 8px',
+                fontSize: 11,
+                fontWeight: 600,
+                color: 'var(--g-fg-1)',
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span>Staged</span>
+                {staged.length > 0 ? <span className="g-badge g-nums">{staged.length}</span> : null}
+              </span>
+              {staged.length > 0 ? (
+                <button
+                  type="button"
+                  title={unstageAllTitle}
+                  style={{ height: 18, minHeight: 18, padding: '0 4px', fontSize: 10 }}
+                  onClick={() => unstagePaths(staged.map((c) => c.Path))}
+                >
+                  Unstage All
+                </button>
+              ) : null}
+            </div>
+            <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 4px 4px', display: 'flex', flexDirection: 'column' }}>
+              {shownStaged.length > 0 ? (
+                treeMode
+                  ? renderNodes(buildFileTree(shownStaged), true, 0)
+                  : shownStaged.map((ch) => renderFileRow(ch, 0))
+              ) : (
+                <div className="g-empty" style={{ padding: 8, fontSize: 11, color: 'var(--g-fg-3)' }}>
+                  {staged.length === 0 ? 'No staged changes' : 'No matching files'}
+                </div>
+              )}
+            </div>
           </div>
         </div>
+      </div>
 
-        {/* Staged list */}
-        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-          <div
-            style={{
-              height: 24,
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              padding: '0 8px',
-              fontSize: 10.5,
-              fontWeight: 600,
-              color: 'var(--g-fg-3)',
-            }}
-          >
-            <span>STAGED ({staged.length})</span>
-            {staged.length > 0 ? (
+      <SplitResizer
+        orientation="vertical"
+        label="Resize changed files pane"
+        value={paneSizes.changesFilesWidth}
+        min={160}
+        max={520}
+        minOther={160}
+        containerRef={splitHRef}
+        onPreview={(px) => {
+          if (filesPaneRef.current) {
+            filesPaneRef.current.style.width = `${px}px`;
+          }
+        }}
+        onCommit={(px) => updatePaneSizes({ changesFilesWidth: Math.round(px) })}
+      />
+
+      {/* Right: Live Diff Lens (or clean state) + bottom Commit Dock (matches Desktop) */}
+      <div className="g-diff-pane">
+        <div className="g-diff-stage-body">
+          {changes.length === 0 ? (
+            <div className="g-empty">
+              <GroveLogo size={36} />
+              <strong style={{ fontSize: 13 }}>Working tree is clean</strong>
+              <span style={{ color: 'var(--g-fg-3)' }}>
+                No unstaged or staged modifications in this repository.
+              </span>
               <button
                 type="button"
-                style={{ height: 18, minHeight: 18, fontSize: 10 }}
-                onClick={() => unstagePaths(staged.map((c) => c.Path))}
+                className="g-btn-primary"
+                onClick={() => patchWorkbenchState({ mode: 'graph' })}
               >
-                Unstage All
+                <AllCommitsIcon size={12} />
+                <span>Inspect Commit Graph</span>
               </button>
-            ) : null}
-          </div>
-          <div style={{ flex: 1, overflowY: 'auto', padding: '0 4px 4px' }}>
-            {treeMode
-              ? renderNodes(buildFileTree(staged), true, 0)
-              : staged.map((ch) => renderFileRow(ch, 0))}
-          </div>
+            </div>
+          ) : (
+            <DiffLensRouter
+              repoPath={repoPath}
+              target={isWorkingTreeTarget(selectedTarget) ? selectedTarget : null}
+              diff={diff}
+              loading={diffLoading}
+              enhancing={diffEnhancing}
+              error={diffError}
+              options={diffOptions}
+              tableOptions={tableOptions}
+              rawLoading={rawLoading}
+              onUpdateOptions={updateDiffOptions}
+              onReloadOptions={onReloadDiffOptions}
+              onRefresh={onRefresh}
+            />
+          )}
         </div>
 
         <CommitComposer
+          key={contextKey}
           hostId={hostId}
           repoPath={repoPath}
+          branchName={branchName}
+          detached={detachedHead}
           stagedCount={staged.length}
           onCommitted={onRefresh}
-        />
-      </div>
-
-      {/* Right: Live Diff Lens */}
-      <div className="g-diff-pane">
-        <DiffLensRouter
-          repoPath={repoPath}
-          target={isWorkingTreeTarget(selectedTarget) ? selectedTarget : null}
-          diff={diff}
-          loading={diffLoading}
-          enhancing={diffEnhancing}
-          error={diffError}
-          options={diffOptions}
-          onUpdateOptions={updateDiffOptions}
-          onReloadOptions={onReloadDiffOptions}
-          onRefresh={onRefresh}
         />
       </div>
     </div>

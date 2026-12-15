@@ -14,6 +14,48 @@ import type {
   WorkbenchMode,
 } from '../types';
 import { matchGitFlowBranch } from '../types';
+import { getVsCodeApi } from '../vscodeApi';
+
+export interface PaneSizes {
+  railWidth: number;
+  changesFilesWidth: number;
+  changesUnstagedRatio: number;
+  graphTopRatio: number;
+  graphFilesWidth: number;
+  compareFilesWidth: number;
+}
+
+export const DEFAULT_PANE_SIZES: PaneSizes = {
+  railWidth: 224,
+  changesFilesWidth: 248,
+  changesUnstagedRatio: 0.5,
+  graphTopRatio: 0.52,
+  graphFilesWidth: 224,
+  compareFilesWidth: 230,
+};
+
+const PANE_BOUNDS: Record<keyof PaneSizes, [number, number]> = {
+  railWidth: [80, 640],
+  changesFilesWidth: [80, 640],
+  changesUnstagedRatio: [0.05, 0.95],
+  graphTopRatio: [0.05, 0.95],
+  graphFilesWidth: [80, 640],
+  compareFilesWidth: [80, 640],
+};
+
+function sanitizePaneSizes(raw: unknown): Partial<PaneSizes> {
+  if (!raw || typeof raw !== 'object') return {};
+  const src = raw as Record<string, unknown>;
+  const out: Partial<PaneSizes> = {};
+  for (const key of Object.keys(PANE_BOUNDS) as Array<keyof PaneSizes>) {
+    const val = src[key];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      const [lo, hi] = PANE_BOUNDS[key];
+      out[key] = Math.max(lo, Math.min(hi, val));
+    }
+  }
+  return out;
+}
 
 export type GitFlowDialogState =
   | null
@@ -34,6 +76,27 @@ export type SavedModeTarget = {
 
 export function normalizeRepoPath(p?: string): string {
   return p ? p.replace(/\\/g, '/').replace(/\/+$/, '') : '';
+}
+
+export function makeContextKey(hostId?: string, repoPath?: string, worktreePath?: string): string {
+  return `${hostId || 'local'}\0${normalizeRepoPath(worktreePath || repoPath)}`;
+}
+
+export function makeDiffTargetKey(
+  hostId: string | undefined,
+  repoPath: string | undefined,
+  target: DiffTarget | null | undefined,
+): string {
+  return [
+    hostId || 'local',
+    normalizeRepoPath(repoPath),
+    target?.filePath ?? '',
+    target?.staged ? '1' : '0',
+    target?.commitHash ?? '',
+    target?.refA ?? '',
+    target?.refB ?? '',
+    target?.stashRef ?? '',
+  ].join('\0');
 }
 
 export function isWorkingTreeTarget(target: DiffTarget | null | undefined): target is DiffTarget {
@@ -96,6 +159,7 @@ export interface WorkbenchState {
   diffOptions: DiffViewOptions;
 
   railOpen: boolean;
+  paneSizes: PaneSizes;
   gitFlowDialog: GitFlowDialogState;
   healthOpen: boolean;
   authModalOpen: boolean;
@@ -145,6 +209,7 @@ const initialState: WorkbenchState = {
   },
 
   railOpen: true,
+  paneSizes: { ...DEFAULT_PANE_SIZES },
   gitFlowDialog: null,
   healthOpen: false,
   authModalOpen: false,
@@ -263,6 +328,9 @@ export function patchWorkbenchState(partial: Partial<WorkbenchState>): void {
   if (contextChanged && partial.selectedTargetsByMode === undefined) {
     nextPartial.selectedTargetsByMode = nextModeTargets;
   }
+  if (contextChanged && partial.gitFlowDialog === undefined && state.gitFlowDialog !== null) {
+    nextPartial.gitFlowDialog = null;
+  }
 
   if (partial.mode !== undefined && partial.mode !== state.mode) {
     // Persist the leaving mode's valid selection before switching.
@@ -346,11 +414,38 @@ export function updateDiffOptions(partial: Partial<DiffViewOptions>): void {
   });
 }
 
+export function hydratePaneSizes(): void {
+  try {
+    const saved = getVsCodeApi().getState<{ paneSizes?: unknown }>();
+    const valid = sanitizePaneSizes(saved?.paneSizes);
+    if (Object.keys(valid).length > 0) {
+      patchWorkbenchState({ paneSizes: { ...state.paneSizes, ...valid } });
+    }
+  } catch {
+    // Non-fatal if webview state storage is unavailable.
+  }
+}
+
+export function updatePaneSizes(partial: Partial<PaneSizes>): void {
+  const valid = sanitizePaneSizes(partial);
+  if (Object.keys(valid).length === 0) return;
+  const next = { ...state.paneSizes, ...valid };
+  patchWorkbenchState({ paneSizes: next });
+  try {
+    const api = getVsCodeApi();
+    const prev = api.getState<Record<string, unknown>>();
+    api.setState({ ...(prev && typeof prev === 'object' ? prev : {}), paneSizes: next });
+  } catch {
+    // Non-fatal if webview state storage is unavailable.
+  }
+}
+
 export function resetWorkbenchStore(): void {
   state = {
     ...initialState,
     selectedTargetsByMode: emptyModeTargets(),
     diffOptions: { ...initialState.diffOptions },
+    paneSizes: { ...DEFAULT_PANE_SIZES },
   };
   emit(Object.keys(initialState) as SliceKey[]);
 }
