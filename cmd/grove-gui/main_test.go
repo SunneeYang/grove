@@ -93,7 +93,7 @@ func TestGroveMenu(t *testing.T) {
 		{3, "View", "Local Changes|All Commits|Show HEAD|—|Toggle Workspace Tree|Toggle Repo Navigator|—|Toggle Side-by-Side Diff|Toggle File Tree / Flat|—|Command Palette…|Search Commits / SHA|Search Repositories|Filter Branches|—|Increase Font Size|Decrease Font Size|Reset Font Size"},
 		{4, "Repository", "Fetch|Pull|Push|—|Fetch All Repositories|Pull All Repositories (FF)|—|Stash Changes…|Commit Message|Stage / Unstage Selected File|Stage All|Unstage All|Discard Selected File|Commit|Commit & Push|—|Create MR / PR|—|Git LFS…|Health Inspection…"},
 		{5, "Branch", "New Branch…|Create Tag…|—|Push All Tags"},
-		{7, "Help", "Keyboard Shortcuts"},
+		{7, "Help", "Keyboard Shortcuts|—|Star Grove on GitHub"},
 	} {
 		menu := menus[group.index]
 		if got := menuLabels(menu.Submenu); menu.Label != group.label || got != group.items {

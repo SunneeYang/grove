@@ -105,4 +105,13 @@ func renderSettingsSheetContent(p theme.Palette, st *UIState, hooks PlatformHook
 			st.PushSheet(SheetUpdate, st.CapturedTarget)
 		})
 	}
+
+	sheetItemRow(p, icStar, "Star Grove on GitHub", "github.com/SunneeYang/grove", false, false, false, func() {
+		icRightChevron.at(13, p.TextMuted)
+	}, func() {
+		hooks.selection()
+		if hooks.OpenURL != nil {
+			hooks.OpenURL("https://github.com/SunneeYang/grove")
+		}
+	})
 }

@@ -138,6 +138,7 @@ type PlatformHooks struct {
 	RemindUpdateLater     func()
 	SkipUpdateVersion     func()
 	ClearSkippedUpdate    func()
+	OpenURL               func(rawURL string)
 }
 
 func (h PlatformHooks) light() {

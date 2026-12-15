@@ -1240,6 +1240,14 @@ export function activate(context: vscode.ExtensionContext): void {
         );
       }
     }),
+    vscode.commands.registerCommand('grove.rateExtension', async () => {
+      await vscode.env.openExternal(
+        vscode.Uri.parse('https://marketplace.visualstudio.com/items?itemName=sunneeyang.grove-git&ssr=false#review-details'),
+      );
+    }),
+    vscode.commands.registerCommand('grove.starOnGitHub', async () => {
+      await vscode.env.openExternal(vscode.Uri.parse('https://github.com/SunneeYang/grove'));
+    }),
     vscode.commands.registerCommand('grove.openWorktreeNewWindow', async (node?: FleetTreeNode) => {
       const hostId = extractHostIdArg(node) ?? activeContext?.hostId;
       const targetPath =

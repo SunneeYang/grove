@@ -1,7 +1,7 @@
 {
   "name": "grove-git",
   "displayName": "Grove — Git & Worktree Workbench",
-  "description": "Multi-host & multi-repo Git/Worktree control plane (LAN Peer & Linux SSH), rich Table/Image/Semantic AST diffs, Commit Graph, and Git Flow for VS Code",
+  "description": "Manage Git repos and worktrees across machines with Commit Graph, Excel/CSV & image diffs, AST semantic diff, and Git Flow.",
   "version": "0.8.0",
   "publisher": "sunneeyang",
   "license": "MIT",
@@ -14,26 +14,40 @@
     "url": "https://github.com/SunneeYang/grove.git"
   },
   "icon": "media/grove-icon.png",
+  "galleryBanner": {
+    "color": "#111318",
+    "theme": "dark"
+  },
   "engines": {
     "vscode": "^1.90.0"
   },
   "categories": [
     "SCM Providers",
-    "Visualization",
-    "Other"
+    "Visualization"
   ],
   "keywords": [
     "git",
+    "git-graph",
+    "commit-graph",
+    "git-worktree",
     "worktree",
-    "diff",
+    "git-history",
     "git-flow",
+    "git-lfs",
+    "lfs",
+    "multi-repo",
+    "diff",
+    "semantic-diff",
+    "ast-diff",
+    "table-diff",
+    "image-diff",
+    "excel",
     "xlsx",
     "csv",
-    "image-diff",
-    "commit-graph",
-    "lfs",
-    "remote",
-    "ssh"
+    "remote-git",
+    "ssh",
+    "source-control",
+    "git-client"
   ],
   "main": "./dist/extension.js",
   "activationEvents": [
@@ -288,6 +302,18 @@
         "command": "grove.gitflow.finish",
         "title": "Git Flow — Finish Current Branch",
         "category": "Grove"
+      },
+      {
+        "command": "grove.rateExtension",
+        "title": "Rate on Marketplace",
+        "category": "Grove",
+        "icon": "$(star-empty)"
+      },
+      {
+        "command": "grove.starOnGitHub",
+        "title": "Star on GitHub",
+        "category": "Grove",
+        "icon": "$(github)"
       }
     ],
     "menus": {

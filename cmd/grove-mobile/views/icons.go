@@ -72,6 +72,7 @@ var (
 	icMoon           = parseVec24("M20 15a9 9 0 0 1-11-11A9 9 0 1 0 20 15Z", 1.6)
 	icCopy           = parseVec24("M9 9h11v11H9z M4 15V4h11", 1.6)
 	icLock           = parseVec24("M6 11h12v9H6z M8 11V8a4 4 0 0 1 8 0v3", 1.6)
+	icStar           = parseVec24("M12 2l3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21 7 14.2 2 9.3l6.9-1z", 1.6)
 )
 
 func hostIcon(osName string, kind app.HostKind) vecIcon {

@@ -986,6 +986,7 @@ func (c *Controller) Actions() views.Actions {
 		SelectCommitFile:       func(path string) { c.selectFile(path, false, true) },
 		OpenExternal:           c.openExternal,
 		OpenExternalApp:        c.openExternalApp,
+		OpenURL:                func(rawURL string) { go func() { _ = workspace.OpenURL(c.ctx, rawURL) }() },
 		ToggleIgnoreWhitespace: c.toggleIgnoreWhitespace,
 		ToggleIgnoreComments:   c.toggleIgnoreComments,
 		ToggleHideFormatting:   c.toggleHideFormatting,

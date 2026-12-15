@@ -474,7 +474,21 @@ func settingsRail(read func() *ViewModel, palette settingsPalette, act Actions, 
 			settingsCaption(palette, func() string { return settingsDisplayPath(read().ConfigPath) }).
 				Tooltip(func() string { return cmp.Or(read().ConfigPath, settingsDefaultPath) }).
 				Style(s.Font(theme.FontMono), s.FontSize(10.5), s.SingleLine(true), s.Ellipsis("…"))
-			settingsCaption(palette, func() string { return settingsVersionLabel(read()) }).Style(s.FontSize(10.5))
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+				settingsCaption(palette, func() string { return settingsVersionLabel(read()) }).Style(s.FontSize(10.5))
+				ui.Box().Style(s.Grow(1))
+				if act.OpenURL != nil {
+					ui.ButtonBase().Label("Star Grove on GitHub").Tooltip("Open github.com/SunneeYang/grove").
+						OnClick(func() { act.OpenURL("https://github.com/SunneeYang/grove") }).
+						Style(s.Padding(1, 4), s.Radius(4), s.Cursor(s.CursorPointer), palette.style(func(p theme.Palette) s.Attr {
+							return s.Of(s.Hover(s.Background(p.BgHover)))
+						})).Children(func() {
+						ui.Text("★ Star").Style(s.FontSize(10.5), s.SingleLine(true), palette.style(func(p theme.Palette) s.Attr {
+							return s.TextColor(p.TextMuted)
+						}))
+					})
+				}
+			})
 		})
 	})
 }

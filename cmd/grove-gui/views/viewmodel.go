@@ -626,6 +626,7 @@ type Actions struct {
 	SelectCommitFile       func(path string)
 	OpenExternal           func(tool workspace.ExternalTool)
 	OpenExternalApp        func(appName string)
+	OpenURL                func(rawURL string)
 	ToggleIgnoreWhitespace func()
 	ToggleIgnoreComments   func()
 	ToggleHideFormatting   func()

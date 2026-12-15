@@ -244,6 +244,9 @@ func main() {
 					u.OpenReleasePage()
 				}
 			},
+			OpenURL: func(rawURL string) {
+				go func() { _ = mygo.Shell.OpenExternal(rawURL) }()
+			},
 			SetUpdatePolicy: func(policy string) {
 				if u := getUpdater(); u != nil {
 					u.SetPolicy(policy)

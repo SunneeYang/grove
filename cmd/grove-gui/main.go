@@ -395,8 +395,14 @@ func groveMenu(commands []views.WorkspaceCommand) *mygo.Menu {
 			fileMenu = append(fileMenu, appFileItems...)
 		}
 		fileMenu = append(fileMenu, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleQuit})
+		starItem := &mygo.MenuItem{
+			Label: "Star Grove on GitHub",
+			Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+				go func() { _ = mygo.Shell.OpenExternal("https://github.com/SunneeYang/grove") }()
+			},
+		}
 		helpMenu := append(items("Help"), helpUpdateItems...)
-		helpMenu = append(helpMenu, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleAbout})
+		helpMenu = append(helpMenu, mygo.Separator(), starItem, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleAbout})
 		return mygo.NewMenu([]*mygo.MenuItem{
 			{Label: "File", Submenu: fileMenu},
 			{Role: mygo.RoleEditMenu},
@@ -410,6 +416,12 @@ func groveMenu(commands []views.WorkspaceCommand) *mygo.Menu {
 	appMenu = append(appMenu, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleServices}, mygo.Separator(),
 		&mygo.MenuItem{Role: mygo.RoleHide}, &mygo.MenuItem{Role: mygo.RoleHideOthers}, &mygo.MenuItem{Role: mygo.RoleUnhide},
 		mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleQuit})
+	helpMenu := append(items("Help"), mygo.Separator(), &mygo.MenuItem{
+		Label: "Star Grove on GitHub",
+		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+			go func() { _ = mygo.Shell.OpenExternal("https://github.com/SunneeYang/grove") }()
+		},
+	})
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Role: mygo.RoleAppMenu, Submenu: appMenu},
 		{Label: "File", Submenu: fileMenu},
@@ -418,7 +430,7 @@ func groveMenu(commands []views.WorkspaceCommand) *mygo.Menu {
 		{Label: "Repository", Submenu: items("Repository")},
 		{Label: "Branch", Submenu: items("Branch")},
 		{Role: mygo.RoleWindowMenu},
-		{Role: mygo.RoleHelp, Label: "Help", Submenu: items("Help")},
+		{Role: mygo.RoleHelp, Label: "Help", Submenu: helpMenu},
 	})
 }
 
