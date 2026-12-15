@@ -78,11 +78,11 @@ grove --host linux-build status
 
 ## Review from your phone
 
-Grove Mobile is a pure-remote companion (no local Git execution) that pairs with desktop peers over mTLS (no direct SSH; writes execute on the remote worktree). Pick any host, repo, or worktree from the Workspace Drawer to open a desktop-aligned 3-tab workbench (**History** · **Changes** · **Refs**) for hunk-level staging/discard, commit/amend/push, branch/worktree/stash actions, and interactive AskPass. Connections negotiate frame-level deflate compression and slim-wire hydration for weak networks, while keeping settings in app-private storage (separate from desktop `config.toml`) and private keys in OS Keychain / Android Keystore.
+Grove Mobile is a pure-remote companion (no local Git execution) that pairs with desktop peers over mTLS (no direct SSH; writes execute on the remote worktree). Pick any host, repo, or worktree from the Workspace Drawer to open a desktop-aligned 3-tab workbench (**History** · **Changes** · **Branches**) for hunk-level staging/discard, commit/amend/push, branch/worktree/stash actions, and interactive AskPass. Connections negotiate frame-level deflate compression and slim-wire hydration for weak networks, while keeping settings in app-private storage (separate from desktop `config.toml`) and private keys in OS Keychain / Android Keystore.
 
 <img src="docs/images/mobile-phone.png" alt="Grove Mobile phone screens showing Workspace Drawer, History 3-tab workbench, and hunk-level code diff" />
 
-<sub>Phone workflow: Workspace Drawer → History → Hunk Code Diff (captured in Chinese UI; <a href="docs/images/mobile-phone.png">full size</a>). Adaptive foldable split views: <a href="docs/images/mobile-fold-dark.png">Dark (945×838)</a> · <a href="docs/images/mobile-fold-light.png">Light (838×945)</a></sub>
+<sub>Phone workflow: Workspace Drawer → History → Hunk Code Diff (<a href="docs/images/mobile-phone.png">full size</a>). Adaptive foldable split views: <a href="docs/images/mobile-fold-dark.png">Dark (945×838)</a> · <a href="docs/images/mobile-fold-light.png">Light (838×945)</a></sub>
 
 ## How it works
 
