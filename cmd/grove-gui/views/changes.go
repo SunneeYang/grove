@@ -784,8 +784,6 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 				})
 				ui.Dynamic(func() {
 					p := palette()
-					opts := toolbarMenu(p)
-					opts.Placement.Side = ui.SideTop
 					fg := p.TextInverse
 					if p.Dark {
 						fg = p.AccentText
@@ -794,7 +792,7 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 						Label("Commit options").
 						Tooltip("Commit options").
 						Style(s.Padding(0, 6), s.Width(max(22, p.SearchHeight-2)), s.Radius(0, theme.RadiusMd, theme.RadiusMd, 0), s.BorderWidth(0)).
-						PopoverMenuButton(func(m *ui.Menu) {
+						Menu(func(m *ui.Menu) {
 							vm := read()
 							shortcuts := ResolveShortcutsFor(vm)
 							primary := "Commit"
@@ -802,13 +800,19 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 								primary = "Amend Commit"
 							}
 							can := canCommit.Get()
-							m.Item(primary).Trailing(shortcuts.Display(CmdCommit)).
+							commitItem := m.Item(primary).
 								Disabled(!can || act.Commit == nil).
 								OnClick(func() { safeCall(act.Commit) })
-							m.Item("Commit & Push").Trailing(shortcuts.Display(CmdCommitAndPush)).
+							if k := shortcuts.Binding(CmdCommit); !k.IsZero() {
+								commitItem.Shortcut(k.Mods, k.Key)
+							}
+							pushItem := m.Item("Commit & Push").
 								Disabled(!can || act.CommitAndPush == nil).
 								OnClick(func() { safeCall(act.CommitAndPush) })
-						}, opts).
+							if k := shortcuts.Binding(CmdCommitAndPush); !k.IsZero() {
+								pushItem.Shortcut(k.Mods, k.Key)
+							}
+						}).
 						Children(func() { icDown.at(max(10, p.FontCaption-1), fg) })
 				})
 			})

@@ -162,10 +162,10 @@ func TestPhase2CommitDockContextCounterAndSplitMenu(t *testing.T) {
 
 	// Opening Commit options menu and choosing Commit & Push triggers CommitAndPush.
 	v6Click(t, tester, "Commit options")
-	if !tester.HasExactText("Commit & Push") {
-		t.Fatal("Commit options menu missing 'Commit & Push'")
+	if !slices.Contains(tester.Menu(), "Commit & Push") {
+		t.Fatalf("Commit options menu missing 'Commit & Push' (menu=%v)", tester.Menu())
 	}
-	v6Click(t, tester, "Commit & Push")
+	v6ChooseMenu(t, tester, "Commit & Push")
 	if commitAndPushes != 1 || commits != 0 {
 		t.Fatalf("after Commit & Push: commits=%d commitAndPushes=%d, want 0/1", commits, commitAndPushes)
 	}
@@ -378,10 +378,10 @@ func TestPhase3RemoteContextGuardrailToolbarAndNavigator(t *testing.T) {
 				t.Fatalf("[%s] SSH host should render Remote SSH dropdown, not direct Copy Path", mode)
 			}
 			v6Click(t, tester, "Remote SSH")
-			if !tester.HasExactText("Terminal (SSH)") || !tester.HasExactText("Copy Remote Path") {
-				t.Fatalf("[%s] Remote SSH menu missing expected items: %v", mode, tester.Texts())
+			if menu := tester.Menu(); !slices.Contains(menu, "Terminal (SSH)") || !slices.Contains(menu, "Copy Remote Path") {
+				t.Fatalf("[%s] Remote SSH menu missing expected items: %v", mode, menu)
 			}
-			v6Click(t, tester, "Terminal (SSH)")
+			v6ChooseMenu(t, tester, "Terminal (SSH)")
 			if openedTool != workspace.ToolTerminal {
 				t.Fatalf("[%s] Remote SSH Terminal action got %q, want %q", mode, openedTool, workspace.ToolTerminal)
 			}
@@ -457,21 +457,21 @@ func TestPhase3RemoteQuickPopover(t *testing.T) {
 
 	// Clicking online host focuses it.
 	v6Click(t, tester, "Remote status")
-	v6Click(t, tester, "Windows Box")
+	v6ChooseMenu(t, tester, "Windows Box")
 	if focusedHost != "win-ws" {
 		t.Fatalf("focusedHost = %q, want win-ws", focusedHost)
 	}
 
 	// Clicking offline host reconnects it.
 	v6Click(t, tester, "Remote status")
-	v6Click(t, tester, "Build 01")
+	v6ChooseMenu(t, tester, "Build 01")
 	if reconnectedHost != "linux-01" {
 		t.Fatalf("reconnectedHost = %q, want linux-01", reconnectedHost)
 	}
 
 	// Start Remote Sharing toggle fires ToggleRemoteServer(true).
 	v6Click(t, tester, "Remote status")
-	v6Click(t, tester, "Start Remote Sharing")
+	v6ChooseMenu(t, tester, "Start Remote Sharing")
 	if len(toggledSharing) != 1 || !toggledSharing[0] {
 		t.Fatalf("toggledSharing = %v, want [true]", toggledSharing)
 	}
@@ -489,19 +489,19 @@ func TestPhase3RemoteQuickPopover(t *testing.T) {
 		t.Fatalf("all online remote hosts should render green status dot %v", p.HealthOK)
 	}
 	v6Click(t, tester, "Remote status")
-	v6Click(t, tester, "Stop Remote Sharing")
+	v6ChooseMenu(t, tester, "Stop Remote Sharing")
 	if len(toggledSharing) != 2 || toggledSharing[1] {
 		t.Fatalf("toggledSharing = %v, want [true false]", toggledSharing)
 	}
 
 	// + Add Computer… and Remote Settings… shortcuts work from the popover.
 	v6Click(t, tester, "Remote status")
-	v6Click(t, tester, "+ Add Computer…")
+	v6ChooseMenu(t, tester, "+ Add Computer…")
 	if !addOpened {
 		t.Fatal("+ Add Computer… did not invoke OpenAddComputer")
 	}
 	v6Click(t, tester, "Remote status")
-	v6Click(t, tester, "Remote Settings…")
+	v6ChooseMenu(t, tester, "Remote Settings…")
 	if openedTab != SettingsRemote {
 		t.Fatalf("openedTab = %v, want SettingsRemote", openedTab)
 	}

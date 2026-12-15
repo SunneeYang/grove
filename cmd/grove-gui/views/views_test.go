@@ -38,6 +38,13 @@ func v6RightClick(t *testing.T, tester *ui.Tester, label string) {
 	}
 }
 
+func v6ChooseMenu(t *testing.T, tester *ui.Tester, path ...string) {
+	t.Helper()
+	if err := tester.ChooseMenuItem(path...); err != nil {
+		t.Fatalf("choose %v: %v (menu=%v)", path, err, tester.Menu())
+	}
+}
+
 func v6Sheet(t *testing.T, vm ViewModel, d ActionDialog) (*ui.Tester, *ActionInput) {
 	t.Helper()
 	input := new(ActionInput)
@@ -218,11 +225,11 @@ func TestV6NavigatorAndGitFlowSheets(t *testing.T) {
 			}
 			v6Click(t, tester, "Flow ▾")
 			for _, label := range []string{"Start Feature…", "Start Release…", "Start Hotfix…", "Finish Release '1.2.0'…", "Configure Git Flow…"} {
-				if !tester.HasExactText(label) {
-					t.Errorf("Flow menu missing %q", label)
+				if !slices.Contains(tester.Menu(), label) {
+					t.Errorf("Flow menu missing %q (menu=%v)", label, tester.Menu())
 				}
 			}
-			v6Click(t, tester, "Start Hotfix…")
+			v6ChooseMenu(t, tester, "Start Hotfix…")
 			if dialog.Kind != ActionGitFlowStart || dialog.FlowKind != model.FlowHotfix {
 				t.Fatalf("Flow start dialog = %+v", dialog)
 			}
@@ -243,10 +250,10 @@ func TestV6NavigatorAndGitFlowSheets(t *testing.T) {
 		t.Fatal("a non-LFS repository has an LFS header pill")
 	}
 	v6Click(t, quiet, "Flow ▾")
-	if !quiet.HasExactText("Initialize Git Flow…") {
-		t.Fatal("uninitialized Flow menu is missing the init action")
+	if !slices.Contains(quiet.Menu(), "Initialize Git Flow…") {
+		t.Fatalf("uninitialized Flow menu is missing the init action (menu=%v)", quiet.Menu())
 	}
-	v6Click(t, quiet, "Git LFS…")
+	v6ChooseMenu(t, quiet, "Git LFS…")
 	if !lfsOpened {
 		t.Fatal("non-LFS menu did not open the sheet")
 	}
@@ -693,7 +700,7 @@ func TestRootLightAndDarkWorkspaceInteractions(t *testing.T) {
 			if err := tester.Click("Open In"); err != nil {
 				t.Fatalf("open launcher menu: %v", err)
 			}
-			v6Click(t, tester, vm.editorLabel())
+			v6ChooseMenu(t, tester, vm.editorLabel())
 			if openedTool != workspace.ToolEditor {
 				t.Errorf("got external tool %q, want %q", openedTool, workspace.ToolEditor)
 			}
@@ -862,8 +869,8 @@ func TestMinimumWindowKeepsDiffAndToolbarActionsVisible(t *testing.T) {
 	if err := tester.Click("Sync"); err != nil {
 		t.Errorf("click Sync at minimum size: %v", err)
 	}
-	if err := tester.Click("Refresh All Repositories"); err != nil {
-		t.Errorf("click Refresh All Repositories at minimum size: %v", err)
+	if err := tester.ChooseMenuItem("Refresh All Repositories"); err != nil {
+		t.Errorf("choose Refresh All Repositories at minimum size: %v (menu=%v)", err, tester.Menu())
 	}
 	if !staged || !toggled || !refreshed {
 		t.Errorf("minimum-size actions fired: stage=%v tree=%v refresh=%v", staged, toggled, refreshed)
@@ -2144,8 +2151,8 @@ func TestToolbarPullMenuAndConflictBanner(t *testing.T) {
 		if err := tester.Click("Pull options"); err != nil {
 			t.Fatalf("open pull menu: %v", err)
 		}
-		if err := tester.Click(item); err != nil {
-			t.Fatalf("choose %q: %v", item, err)
+		if err := tester.ChooseMenuItem(item); err != nil {
+			t.Fatalf("choose %q: %v (menu=%v)", item, err, tester.Menu())
 		}
 	}
 	configured := vm
@@ -2158,7 +2165,15 @@ func TestToolbarPullMenuAndConflictBanner(t *testing.T) {
 	}
 	v6Click(t, tester, "Pull ↓2")
 	v6Click(t, tester, "Pull options")
-	if !tester.HasExactText("git pull --no-rebase · merge if branches diverge · default") {
+	foundMergeDefault := false
+	if sysMenu := tester.SystemMenu(); sysMenu != nil {
+		for _, item := range sysMenu.Items {
+			if item.Label == "Pull (Merge)" && item.Subtitle == "git pull --no-rebase · merge if branches diverge · default" {
+				foundMergeDefault = true
+			}
+		}
+	}
+	if !foundMergeDefault {
 		t.Fatal("pull menu did not mark Merge as the default")
 	}
 	tester.Key(0, ui.KeyEscape)
@@ -2178,11 +2193,12 @@ func TestToolbarPullMenuAndConflictBanner(t *testing.T) {
 	if entry, ok := tester.AccessNamed("Continue"); !ok || !entry.Disabled {
 		t.Errorf("Continue should be disabled with unresolved files: %+v", entry)
 	}
-	for _, label := range []string{"Abort", "Open In", vm.gitGUILabel()} {
+	for _, label := range []string{"Abort", "Open In"} {
 		if err := tester.Click(label); err != nil {
 			t.Errorf("click %s: %v", label, err)
 		}
 	}
+	v6ChooseMenu(t, tester, vm.gitGUILabel())
 	resolved := conflict
 	resolved.OperationState.HasConflicts, resolved.OperationState.ConflictFiles = false, nil
 	snapshot.Set(&resolved)
@@ -4237,16 +4253,16 @@ func TestConfiguredAppLabelsAndActions(t *testing.T) {
 	tester := ui.NewTester(func() { LiveRoot(snapshot, act, nil) }, 1440, 840)
 	v6Click(t, tester, "Open In")
 	for _, label := range []string{"Antigravity IDE", "Visual Studio Code", "Tower", "Ghostty", "lazygit", "Finder", "Configure Apps…"} {
-		if !tester.HasExactText(label) {
-			t.Errorf("launcher does not show %q", label)
+		if !slices.Contains(tester.Menu(), label) {
+			t.Errorf("launcher does not show %q (menu=%v)", label, tester.Menu())
 		}
 	}
-	v6Click(t, tester, "Visual Studio Code")
+	v6ChooseMenu(t, tester, "Visual Studio Code")
 	if app != "Visual Studio Code" {
 		t.Fatalf("additional editor = %q", app)
 	}
 	v6Click(t, tester, "Open In")
-	v6Click(t, tester, "Ghostty")
+	v6ChooseMenu(t, tester, "Ghostty")
 	if tool != workspace.ToolTerminal {
 		t.Fatalf("terminal action = %q", tool)
 	}
@@ -4272,7 +4288,7 @@ func TestConfiguredAppLabelsAndActions(t *testing.T) {
 	tester.Key(0, ui.KeyEscape)
 
 	v6Click(t, tester, "Open In")
-	v6Click(t, tester, "Configure Apps…")
+	v6ChooseMenu(t, tester, "Configure Apps…")
 	if openTab == nil || *openTab != SettingsWorkflowDiff || !tester.HasExactText("External apps (Open In)") {
 		t.Fatal("Configure Apps did not open Workflow & Diff")
 	}

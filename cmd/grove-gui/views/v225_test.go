@@ -174,34 +174,31 @@ func TestTableDiffFormatAndKeyPopovers(t *testing.T) {
 			})
 		})
 	}, 740, 450)
-	chooseItem := func(item string, role ui.AccessRole) {
-		t.Helper()
-		option, ok := tester.AccessByRole(role, item)
-		if !ok {
-			t.Fatalf("popover item %q is missing", item)
-		}
-		tester.ClickAt(option.Bounds.Center())
-	}
-	choose := func(pill, item string, role ui.AccessRole) {
+	choose := func(pill, item string) {
 		t.Helper()
 		v6Click(t, tester, pill)
-		chooseItem(item, role)
+		v6ChooseMenu(t, tester, item)
 	}
-	choose("Format: Auto", "Headerless", ui.RoleMenuItemRadio)
-	choose("Key: id", "region", ui.RoleMenuItemCheckBox)
-	choose("Key: region", "item", ui.RoleMenuItemCheckBox)
+	choose("Format: Auto", "Headerless")
+	choose("Key: id", "region")
+	choose("Key: region", "item")
 	v6Click(t, tester, "Key: region + item")
-	for _, name := range []string{"region", "item"} {
-		item, ok := tester.AccessByRole(ui.RoleMenuItemCheckBox, name)
-		if !ok || !item.Checked {
-			t.Fatalf("key menu item %q = %+v", name, item)
+	checked := map[string]bool{}
+	if sysMenu := tester.SystemMenu(); sysMenu != nil {
+		for _, item := range sysMenu.Items {
+			checked[item.Label] = item.Checked
 		}
 	}
-	chooseItem("Row # (Position)", ui.RoleMenuItemRadio)
+	for _, name := range []string{"region", "item"} {
+		if !checked[name] {
+			t.Fatalf("key menu item %q checked = %v, menu = %v", name, checked[name], tester.Menu())
+		}
+	}
+	v6ChooseMenu(t, tester, "Row # (Position)")
 	if format != "headerless" || len(keys) != 0 || !alignByRow {
 		t.Fatalf("table options = %q,%v,%v", format, keys, alignByRow)
 	}
-	choose("Key: Row #", "Auto", ui.RoleMenuItemRadio)
+	choose("Key: Row #", "Auto")
 	if alignByRow {
 		t.Fatal("Auto left positional matching enabled")
 	}

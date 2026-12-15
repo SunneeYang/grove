@@ -2,6 +2,7 @@ package views
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -166,8 +167,8 @@ func TestSidebarDeclutterHostScopeBarAndFlatten(t *testing.T) {
 				t.Fatalf("[%s] scoped Sync tooltip = %q (ok=%v), want Windows Box", mode, syncBtn.Description, ok)
 			}
 			v6Click(t, tester, "Sync")
-			if !tester.HasText("Fetch Windows Box (1)") || !tester.HasText("Pull Windows Box FF-Only (1)") {
-				t.Fatalf("[%s] Sync menu missing scoped batch items: %v", mode, tester.Texts())
+			if menu := tester.Menu(); !slices.Contains(menu, "Fetch Windows Box (1)") || !slices.Contains(menu, "Pull Windows Box FF-Only (1)") {
+				t.Fatalf("[%s] Sync menu missing scoped batch items: %v", mode, menu)
 			}
 			tester.Key(0, ui.KeyEscape)
 			tester.Frame()
@@ -594,7 +595,7 @@ func TestSidebarDeclutterPinnedHiddenSortAndCollapse(t *testing.T) {
 				t.Fatalf("[%s] initial View options = %+v (ok=%v), want unselected", mode, viewBtn, ok)
 			}
 			v6Click(t, tester, "View options")
-			v6Click(t, tester, "Sort by Activity")
+			v6ChooseMenu(t, tester, "Sort by Activity")
 			if sortMode != config.RepoSortActive {
 				t.Fatalf("[%s] sortMode = %q, want %q", mode, sortMode, config.RepoSortActive)
 			}
@@ -602,19 +603,19 @@ func TestSidebarDeclutterPinnedHiddenSortAndCollapse(t *testing.T) {
 				t.Fatalf("[%s] active sort View options = %+v (ok=%v), want selected indicator", mode, viewBtn, ok)
 			}
 			v6Click(t, tester, "View options")
-			v6Click(t, tester, "Sort by Group")
+			v6ChooseMenu(t, tester, "Sort by Group")
 			if sortMode != config.RepoSortGroup {
 				t.Fatalf("[%s] sortMode = %q, want %q", mode, sortMode, config.RepoSortGroup)
 			}
 
 			// Collapse All -> Expand All via View options popover.
 			v6Click(t, tester, "View options")
-			v6Click(t, tester, "Collapse All")
+			v6ChooseMenu(t, tester, "Collapse All")
 			if !collapsedAll {
 				t.Fatalf("[%s] CollapseAllSidebar did not fire", mode)
 			}
 			v6Click(t, tester, "View options")
-			v6Click(t, tester, "Expand All")
+			v6ChooseMenu(t, tester, "Expand All")
 			if !expandedAll {
 				t.Fatalf("[%s] ExpandAllSidebar did not fire", mode)
 			}

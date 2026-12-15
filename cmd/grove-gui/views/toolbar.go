@@ -580,7 +580,7 @@ func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, hostKind app.Hos
 			icDown.at(max(9, p.FontCaption-2), fg)
 		}).Label("Remote SSH").
 			Tooltip(tip).
-			PopoverMenuButton(func(menu *ui.Menu) {
+			Menu(func(menu *ui.Menu) {
 				if isRemoteSSHEditorName(editor) {
 					menu.Item(editor).Subtitle("Remote SSH").OnClick(open(workspace.ToolEditor))
 				}
@@ -597,14 +597,14 @@ func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, hostKind app.Hos
 				menu.Item("Terminal (SSH)").Subtitle("ssh -t").OnClick(open(workspace.ToolTerminal))
 				menu.Separator()
 				menu.Item("Copy Remote Path").Disabled(remotePath == "").OnClick(copyRemote)
-			}, toolbarMenu(p))
+			})
 		return
 	}
 	forkActionButton(p, "Open In", icExternal, p.TextPrimary, "", s.Transparent, s.Transparent, disabled, nil, padX, func(fg s.Color) {
 		icDown.at(max(9, p.FontCaption-2), fg)
 	}).Label("Open In").
 		Tooltip(tip).
-		PopoverMenuButton(func(menu *ui.Menu) {
+		Menu(func(menu *ui.Menu) {
 			menu.Item(cmp.Or(editor, "Default editor")).Subtitle("Default editor").Disabled(editor == "").OnClick(open(workspace.ToolEditor))
 			seen := map[string]bool{strings.ToLower(editor): true}
 			for _, name := range apps.ExtraEditors {
@@ -623,7 +623,7 @@ func toolbarOpenIn(p theme.Palette, apps config.ExternalConfig, hostKind app.Hos
 			menu.Item(workspace.FileManagerName()).OnClick(open(workspace.ToolFinder))
 			menu.Separator()
 			menu.Item("Configure Apps…").OnClick(configure)
-		}, toolbarMenu(p))
+		})
 }
 
 func toolbarRemoteQuickPopover(p theme.Palette, totalRemote, onlineRemote int, anyWarning, sharingRunning bool, activeClients int, read func() *ViewModel, act Actions, splits *SplitState) {
@@ -664,7 +664,7 @@ func toolbarRemoteQuickPopover(p theme.Palette, totalRemote, onlineRemote int, a
 			s.BorderWidth(1), s.BorderColor(borderCol),
 			s.Cursor(s.CursorPointer), s.Hover(s.Background(hoverBg)), s.Pressed(s.Background(p.BgPressed)),
 		).
-		PopoverMenuButton(func(menu *ui.Menu) {
+		Menu(func(menu *ui.Menu) {
 			vm := read()
 			hasRemote := false
 			for _, h := range vm.Hosts {
@@ -679,19 +679,14 @@ func toolbarRemoteQuickPopover(p theme.Palette, totalRemote, onlineRemote int, a
 				if isOnline && !h.VersionBehind {
 					sub = fmt.Sprintf("Online · %s", formatRepoDirtyCount(h.RepoCount, h.DirtyCount))
 				}
-				item := menu.Item(name).Subtitle(sub)
 				if isOnline {
-					trailing := "Focus"
-					if vm.HostScope == hid {
-						trailing = "Focused"
-					}
-					item.Trailing(trailing).Disabled(act.SetHostScope == nil).OnClick(func() {
+					menu.Item(name).Subtitle(sub).Radio(vm.HostScope == hid).Disabled(act.SetHostScope == nil).OnClick(func() {
 						if act.SetHostScope != nil {
 							act.SetHostScope(hid)
 						}
 					})
 				} else {
-					item.Trailing("Reconnect").Disabled(act.ReconnectHost == nil).OnClick(func() {
+					menu.Item(name).Subtitle(sub + " · Reconnect").Disabled(act.ReconnectHost == nil).OnClick(func() {
 						if act.ReconnectHost != nil {
 							act.ReconnectHost(hid)
 						}
@@ -733,7 +728,7 @@ func toolbarRemoteQuickPopover(p theme.Palette, totalRemote, onlineRemote int, a
 					splits.openSettings(SettingsRemote, act)
 				}
 			})
-		}, toolbarMenu(p)).
+		}).
 		Children(func() {
 			icRemoteGlobe.at(max(11, p.FontCaption), fgCol)
 			ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(dotCol), s.NoShrink(true))
@@ -742,13 +737,6 @@ func toolbarRemoteQuickPopover(p theme.Palette, totalRemote, onlineRemote int, a
 				s.FontFeatures("tnum"), s.TextColor(fgCol), s.SingleLine(true),
 			)
 		})
-}
-
-func toolbarMenu(p theme.Palette) ui.PopoverMenuButtonOptions {
-	return ui.PopoverMenuButtonOptions{
-		Placement: ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: 4},
-		Panel:     s.Of(s.Background(p.BgElevated), s.BorderColor(p.BorderStrong), s.Radius(8), s.Shadow(cardShadow)),
-	}
 }
 
 func pullModeName(strategy model.PullStrategy) string {
@@ -818,12 +806,12 @@ func toolbarSync(p theme.Palette, busy, noWorktree, inProgress, hasChanges bool,
 				return s.Transparent
 			}),
 		)
-		toolbarChevron(p, "Pull options", blocked).PopoverMenuButton(func(m *ui.Menu) {
+		toolbarChevron(p, "Pull options", blocked).Menu(func(m *ui.Menu) {
 			for _, item := range []struct {
 				strategy model.PullStrategy
 				subtitle string
 			}{
-				{model.PullRebase, "git pull --rebase · replay local commits"},
+				{model.PullRebase, "git pull --rebase --autostash · replay local commits"},
 				{model.PullFFOnly, "git pull --ff-only · stop if branches diverge"},
 				{model.PullMerge, "git pull --no-rebase · merge if branches diverge"},
 			} {
@@ -838,7 +826,7 @@ func toolbarSync(p theme.Palette, busy, noWorktree, inProgress, hasChanges bool,
 			}
 			m.Item("Fast-Forward to Upstream").Disabled(behind == 0 || inProgress).
 				OnClick(func() { safeCall(act.FastForwardUpstream) })
-		}, toolbarMenu(p))
+		})
 	})
 
 	forkActionButton(p, "Push", icPush, pushFg, pushBadge, p.Ahead, p.Ahead.Alpha(.15), blocked || (upstream && ahead == 0), act.Push, padX).

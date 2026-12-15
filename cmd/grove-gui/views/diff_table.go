@@ -169,7 +169,7 @@ func tableDiffOptions(p theme.Palette, sheet *model.TableSheetDiff, vm ViewModel
 		return
 	}
 	style := s.Of(s.Height(max(20, p.SearchHeight-4)), s.FontSize(p.FontCaption), s.NoShrink(true))
-	ui.PopoverMenuButton("Format: "+tableFormatTitle(format), func(m *ui.Menu) {
+	ui.MenuButton("Format: "+tableFormatTitle(format), func(m *ui.Menu) {
 		for _, item := range tableFormats {
 			m.Item(item.Title).Radio(item.Value == format).OnClick(func() {
 				if item.Value != format {
@@ -177,8 +177,8 @@ func tableDiffOptions(p theme.Palette, sheet *model.TableSheetDiff, vm ViewModel
 				}
 			})
 		}
-	}, toolbarMenu(p)).Style(style).Tooltip("Detected format: " + tableFormatTitle(sheet.HeaderMode))
-	ui.PopoverMenuButton("Key: "+key, func(m *ui.Menu) {
+	}).Style(style).Tooltip("Detected format: " + tableFormatTitle(sheet.HeaderMode))
+	ui.MenuButton("Key: "+key, func(m *ui.Menu) {
 		m.Item("Auto").Radio(!vm.TableAlignByRow && len(vm.TableKeys) == 0).OnClick(func() {
 			act.SetTableDiffOptions(format, nil, false)
 		})
@@ -199,7 +199,7 @@ func tableDiffOptions(p theme.Palette, sheet *model.TableSheetDiff, vm ViewModel
 				act.SetTableDiffOptions(format, keys, false)
 			})
 		}
-	}, toolbarMenu(p)).Style(style).Tooltip(key)
+	}).Style(style).Tooltip(key)
 }
 
 type tableDisplayRow struct {

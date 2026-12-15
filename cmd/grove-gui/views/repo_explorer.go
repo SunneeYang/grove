@@ -325,7 +325,7 @@ func repoNavigatorHeader(p theme.Palette, read func() *ViewModel, act Actions, t
 	ui.ButtonBase().Label("Flow ▾").Disabled(disabled).
 		Style(s.Height(pillH), s.Padding(0, pillPad), s.Gap(3), s.Align(s.Center), s.Radius(5), s.NoShrink(true),
 			s.Hover(s.Background(p.BgHover)), s.Cursor(s.CursorPointer)).
-		PopoverMenuButton(func(menu *ui.Menu) { repoFlowMenu(menu, read(), act) }, toolbarMenu(p)).
+		Menu(func(menu *ui.Menu) { repoFlowMenu(menu, read(), act) }).
 		Children(func() {
 			ui.Text("Flow").Style(s.FontSize(pillFont), s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true))
 			icDown.at(max(9, pillFont-2), fg)
@@ -365,7 +365,7 @@ func repoFlowMenu(menu *ui.Menu, vm *ViewModel, act Actions) {
 	} else {
 		for _, kind := range []model.GitFlowKind{model.FlowFeature, model.FlowRelease, model.FlowHotfix} {
 			label, _, prefix, _ := gitFlowBranchInfo(cfg, kind)
-			menu.Item("Start " + label + "…").Trailing(prefix).Disabled(blocked).
+			menu.Item("Start " + label + "…").Subtitle(prefix).Disabled(blocked).
 				OnClick(func() { act.OpenActionDialog(ActionDialog{Kind: ActionGitFlowStart, FlowKind: kind}) })
 		}
 		menu.Separator()

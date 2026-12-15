@@ -140,9 +140,9 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 				anyExpanded     bool
 				fetchBase       string
 				pullBase        string
-				fetchShortcut   string
-				pullShortcut    string
-				refreshShortcut string
+				fetchShortcut   ui.KeyShortcut
+				pullShortcut    ui.KeyShortcut
+				refreshShortcut ui.KeyShortcut
 				fetchTip        string
 				pullTip         string
 				refreshTip      string
@@ -175,9 +175,9 @@ func workspaceSidebar(read func() *ViewModel, palette func() theme.Palette, act 
 						anyExpanded:     sidebarAnyExpanded(vm),
 						fetchBase:       fetchBase,
 						pullBase:        pullBase,
-						fetchShortcut:   shortcuts.Display(CmdFetchAll),
-						pullShortcut:    shortcuts.Display(CmdPullAll),
-						refreshShortcut: shortcuts.Display(CmdRefreshAll),
+						fetchShortcut:   shortcuts.Binding(CmdFetchAll),
+						pullShortcut:    shortcuts.Binding(CmdPullAll),
+						refreshShortcut: shortcuts.Binding(CmdRefreshAll),
 						fetchTip:        shortcuts.TooltipWithShortcut(fetchBase, CmdFetchAll),
 						pullTip:         shortcuts.TooltipWithShortcut(pullBase, CmdPullAll),
 						refreshTip:      shortcuts.TooltipWithShortcut("Refresh All Repositories", CmdRefreshAll),
@@ -917,7 +917,7 @@ func workspaceToolbarActions(
 	p theme.Palette,
 	busy, hasRepos, hasCollapsible, sortActive, anyExpanded bool,
 	scopeName string, scoped bool,
-	fetchBase, pullBase, fetchShortcut, pullShortcut, refreshShortcut string,
+	fetchBase, pullBase string, fetchShortcut, pullShortcut, refreshShortcut ui.KeyShortcut,
 	fetchTip, pullTip, refreshTip string,
 	act Actions, btnSz float32,
 ) {
@@ -950,21 +950,21 @@ func workspaceToolbarActions(
 
 	ui.Row().Style(s.Gap(2), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 		toolbarScaledIconButton(p, "Sync", syncTip, icFetch, btnSz, iconSz, busy, nil).
-			PopoverMenuButton(func(menu *ui.Menu) {
+			Menu(func(menu *ui.Menu) {
 				fi := menu.Item(fetchBase).Tooltip(fetchTip).Disabled(batchDisabled).OnClick(fetchAll)
-				if fetchShortcut != "" {
-					fi.Trailing(fetchShortcut)
+				if !fetchShortcut.IsZero() {
+					fi.Shortcut(fetchShortcut.Mods, fetchShortcut.Key)
 				}
 				pi := menu.Item(pullBase).Tooltip(pullTip).Disabled(batchDisabled).OnClick(pullAll)
-				if pullShortcut != "" {
-					pi.Trailing(pullShortcut)
+				if !pullShortcut.IsZero() {
+					pi.Shortcut(pullShortcut.Mods, pullShortcut.Key)
 				}
 				menu.Separator()
 				ri := menu.Item("Refresh All Repositories").Tooltip(refreshTip).Disabled(busy).OnClick(func() { safeCall(act.RefreshAll) })
-				if refreshShortcut != "" {
-					ri.Trailing(refreshShortcut)
+				if !refreshShortcut.IsZero() {
+					ri.Shortcut(refreshShortcut.Mods, refreshShortcut.Key)
 				}
-			}, toolbarMenu(p))
+			})
 
 		viewFg, viewBg, viewHover := p.TextSecondary, s.Transparent, p.BgHover
 		if sortActive {
@@ -976,7 +976,7 @@ func workspaceToolbarActions(
 				s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
 				s.Background(viewBg), s.Hover(s.Background(viewHover)), s.Pressed(s.Background(p.BgPressed)),
 			).
-			PopoverMenuButton(func(menu *ui.Menu) {
+			Menu(func(menu *ui.Menu) {
 				menu.Item("Sort by Group").Radio(!sortActive).OnClick(func() {
 					if act.SetRepoSort != nil {
 						act.SetRepoSort(config.RepoSortGroup)
@@ -989,7 +989,7 @@ func workspaceToolbarActions(
 				})
 				menu.Separator()
 				menu.Item(collapseLabel).Disabled(!hasCollapsible).OnClick(toggleCollapse)
-			}, toolbarMenu(p)).
+			}).
 			Children(func() {
 				icSliders.at(iconSz, viewFg)
 				if sortActive {
