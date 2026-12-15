@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.0
+
+- Add signed multi-surface auto-update across desktop GUI (delta updates with automatic rollback), Android in-app APK updater, and TUI notifications.
+- Add single-hop SSH host relay via paired LAN peer and unify disabled host semantics.
+- Switch Grove Mobile UI to English and upgrade desktop dropdown triggers to native system menus.
+- Autostash dirty working trees on `pull --rebase` and verify SSH downloads via SHA-256.
+- Improve Windows worktree path handling, CI coverage, and Android release packaging.
+
 ## 0.7.0
 
 - Add Grove Mobile for remote Git review on Android phones and foldables.
