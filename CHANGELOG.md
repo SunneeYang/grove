@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.3
+
+- Enable synchronized horizontal scrolling in Desktop GUI Side-by-Side diffs (pinned 50/50 split divider, gutters, hunk headers, and bottom native scrollbar with 1:1 wheel speed), remove the Unified `RowWidth > 480` cutoff, and add reactive measured-width tracking with memoized split layout, keyboard `Tab`/`←`/`→` scrolling, vertical-dominant jitter filtering, `100%` image diff two-axis scrolling (keeping small images centered), synced/persisted table `Raw Text` state, and horizontally scrollable selectable moved-block comparisons.
+- Fix Mobile split diff horizontal scrolling with per-pane `ScrollState` synchronization across hunk blocks, shared measured single-side width (removing asymmetric snap-back and spurious wide-canvas scroll), `TabSize(4)`, whitespace-only zero-width handling, and vertical-dominant trackpad routing (including same-frame mixes of precise pure-vertical and diagonal scroll events).
+- Add right-bound horizontal clamping in TUI diff views using exact per-line prefix widths (including 5+ digit line numbers, split parity, filters, resize/zoom, and preview-to-final patch upgrades), true 4-column grapheme-cluster tab expansion, per-invalid-byte `U+FFFD` sanitization, word-diff grapheme coalescing (ZWJ emoji and flags), straddling wide-character left-cut padding, and diff-pane-scoped horizontal mouse/`Shift`+wheel scrolling.
+- Improve VS Code webview `SemanticAstLens` horizontal scrolling with grapheme-cluster width estimation reconciled against inline `Range.getBoundingClientRect()`, row-dependent shrink/clamp on filter changes (such as hiding comments or formatting), preserved `scrollLeft` across same-file refreshes, and horizontal scrolling for semantic mode values.
+- Keep all Grove surfaces (`Desktop GUI`, `Mobile`, `CLI/TUI`, `Linux Remote Agent`, and `VS Code`) synchronized on `v0.8.3` (structured semantic data rows in Desktop, Mobile, and TUI remain summary-only with tooltips, `Text` toggle, or `Enter` to text diff).
+
 ## 0.8.2
 
 - Fix VS Code extension blank Settings panel by unwrapping nested `auth.credentialsList` helper payloads, normalizing `RemoteSettingsView` arrays/hosts, and adding recoverable root and modal `ErrorBoundary` wrappers.

@@ -8,11 +8,11 @@ import (
 )
 
 func TestDefaults(t *testing.T) {
-	if Version != "0.8.2" {
-		t.Fatalf("Version = %q, want %q", Version, "0.8.2")
+	if Version != "0.8.3" {
+		t.Fatalf("Version = %q, want %q", Version, "0.8.3")
 	}
-	if BuildNumber != "11" {
-		t.Fatalf("BuildNumber = %q, want %q", BuildNumber, "11")
+	if BuildNumber != "12" {
+		t.Fatalf("BuildNumber = %q, want %q", BuildNumber, "12")
 	}
 	if BuildMode != "dev" {
 		t.Fatalf("BuildMode = %q, want %q", BuildMode, "dev")

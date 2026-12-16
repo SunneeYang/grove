@@ -6,9 +6,9 @@ default_make_var() {
     awk -v k="$1" '$1 == k && $2 == "?=" { print $3; exit }' Makefile 2>/dev/null || true
 }
 APP_VERSION="${VERSION:-$(default_make_var VERSION)}"
-APP_VERSION="${APP_VERSION:-0.8.2}"
+APP_VERSION="${APP_VERSION:-0.8.3}"
 APP_BUILD="${BUILD_NUMBER:-$(default_make_var BUILD_NUMBER)}"
-APP_BUILD="${APP_BUILD:-11}"
+APP_BUILD="${APP_BUILD:-12}"
 APP_ARCH="${APP_ARCH:-$(go env GOARCH)}"
 APP_BIN="${APP_BIN:-bin/grove-gui}"
 APP_OUT="${APP_OUT:-dist/Grove.app}"

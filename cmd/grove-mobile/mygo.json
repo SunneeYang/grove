@@ -2,7 +2,7 @@
   "name": "Grove",
   "slug": "grove-mobile",
   "identifier": "dev.grove.mobile",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "icon": "resources/icon.png",
   "main": ".",
   "urlSchemes": [
