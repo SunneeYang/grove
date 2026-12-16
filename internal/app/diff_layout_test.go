@@ -305,6 +305,40 @@ func TestFlattenDiffRowsOverviewCapAndMaxChars(t *testing.T) {
 	}
 }
 
+func TestFlattenDiffRowsMaxCharsSplitTabsAndWide(t *testing.T) {
+	diff := &model.FileDiff{
+		OldLines: []string{"\t\t\t\tx", "ab\tc", "ok"}, // 4 tabs (16) + 1 = 17
+		NewLines: []string{"\t\t\t\tx", "中文12", "ok"},
+		Hunks: []model.DiffHunk{{
+			OldStart: 2, OldCount: 2, NewStart: 2, NewCount: 2,
+			Lines: []model.DiffLine{
+				{Kind: model.DiffDeletion, OldLine: 2, Text: "ab\tc"},         // 2 + 2 + 1 = 5
+				{Kind: model.DiffAddition, NewLine: 2, Text: "中文12"},          // 4 + 2 = 6
+				{Kind: model.DiffContext, OldLine: 3, NewLine: 3, Text: "ok"}, // 2
+			},
+		}},
+	}
+	if got := FlattenDiffRows(diff, false, DiffFilters{}, DiffContextState{Lines: DefaultDiffContext}, nil).MaxChars; got != 6 {
+		t.Fatalf("unified MaxChars = %d, want 6", got)
+	}
+	if got := FlattenDiffRows(diff, true, DiffFilters{}, DiffContextState{Lines: DefaultDiffContext}, nil).MaxChars; got != 6 {
+		t.Fatalf("split MaxChars = %d, want 6", got)
+	}
+	if got := FlattenDiffRows(diff, true, DiffFilters{}, DiffContextState{FullFile: true}, nil).MaxChars; got != 17 {
+		t.Fatalf("split full-file context MaxChars = %d, want 17", got)
+	}
+	diff.Hunks[0].Lines = append(diff.Hunks[0].Lines, model.DiffLine{Kind: model.DiffAddition, NewLine: 4, Text: "\t\t\tx"}) // 12 + 1 = 13 (len=4 < cur=6)
+	if got := FlattenDiffRows(diff, true, DiffFilters{}, DiffContextState{Lines: DefaultDiffContext}, nil).MaxChars; got != 13 {
+		t.Fatalf("split tabbed MaxChars = %d, want 13", got)
+	}
+	if got := DiffDisplayCols("中\t"); got != 4 {
+		t.Fatalf("DiffDisplayCols(中\\t) = %d, want 4", got)
+	}
+	if got := DiffDisplayCols("a\rb"); got != 2 {
+		t.Fatalf("DiffDisplayCols(a\\rb) = %d, want 2", got)
+	}
+}
+
 func TestDiffLowerCacheAndMatching(t *testing.T) {
 	if BuildDiffLowerCache(nil) != nil {
 		t.Fatalf("BuildDiffLowerCache(nil) should be nil")

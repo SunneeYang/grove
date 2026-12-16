@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"grove/internal/core/model"
 
@@ -360,6 +361,123 @@ func (s Styles) RenderDiffLine(line model.DiffLine, width int) string {
 	return s.renderDiffLine(line, width, 0, false)
 }
 
+// coalesceTokensByGrapheme merges tokens across full-line grapheme boundaries (after per-byte
+// UTF-8 sanitization) so word-diff splits inside emoji/flag/combining clusters keep matching
+// whole-line tab stops and display widths while preserving Changed highlighting.
+func coalesceTokensByGrapheme(tokens []model.HighlightToken) []model.HighlightToken {
+	total := 0
+	allSimple := true
+	for _, tok := range tokens {
+		total += len(tok.Text)
+		if !allSimple {
+			continue
+		}
+		for i := 0; i < len(tok.Text); i++ {
+			if b := tok.Text[i]; b >= 0x80 || b == '\r' {
+				allSimple = false
+				break
+			}
+		}
+	}
+	if allSimple || total == 0 {
+		return tokens
+	}
+
+	var rawBuf strings.Builder
+	rawBuf.Grow(total)
+	rawEnds := make([]int, 0, len(tokens))
+	origIdx := make([]int, 0, len(tokens))
+	for i, tok := range tokens {
+		if len(tok.Text) == 0 {
+			continue
+		}
+		rawBuf.WriteString(tok.Text)
+		rawEnds = append(rawEnds, rawBuf.Len())
+		origIdx = append(origIdx, i)
+	}
+	raw := rawBuf.String()
+
+	type tokSpan struct {
+		end int
+		tok int
+	}
+	var clean string
+	var spans []tokSpan
+	if utf8.ValidString(raw) {
+		clean = raw
+		spans = make([]tokSpan, len(rawEnds))
+		for i, end := range rawEnds {
+			spans[i] = tokSpan{end: end, tok: origIdx[i]}
+		}
+	} else {
+		var cleanBuf strings.Builder
+		cleanBuf.Grow(len(raw))
+		spans = make([]tokSpan, 0, len(rawEnds))
+		ti := 0
+		for i := 0; i < len(raw); {
+			for ti < len(rawEnds) && rawEnds[ti] <= i {
+				ti++
+			}
+			r, size := utf8.DecodeRuneInString(raw[i:])
+			if r == utf8.RuneError && size == 1 {
+				cleanBuf.WriteRune(utf8.RuneError)
+			} else {
+				cleanBuf.WriteString(raw[i : i+size])
+			}
+			owner := origIdx[ti]
+			end := cleanBuf.Len()
+			if n := len(spans); n > 0 && spans[n-1].tok == owner {
+				spans[n-1].end = end
+			} else {
+				spans = append(spans, tokSpan{end: end, tok: owner})
+			}
+			i += size
+		}
+		clean = cleanBuf.String()
+	}
+
+	out := make([]model.HighlightToken, 0, len(spans))
+	si, pos, state := 0, 0, -1
+	runStart := 0
+	var runTok model.HighlightToken
+	hasRun := false
+	for rest := clean; len(rest) > 0; {
+		var cluster string
+		cluster, rest, _, state = ansi.FirstGraphemeCluster(rest, state)
+		cEnd := pos + len(cluster)
+		for si < len(spans) && spans[si].end <= pos {
+			si++
+		}
+		first := tokens[spans[si].tok]
+		chosen := model.HighlightToken{Type: first.Type, ColorHex: first.ColorHex, Changed: first.Changed}
+		for k := si + 1; k < len(spans) && spans[k-1].end < cEnd; k++ {
+			t := tokens[spans[k].tok]
+			if t.Changed && !chosen.Changed {
+				chosen.Changed = true
+				chosen.Type = t.Type
+				chosen.ColorHex = t.ColorHex
+			}
+		}
+		if hasRun && chosen.Type == runTok.Type && chosen.ColorHex == runTok.ColorHex && chosen.Changed == runTok.Changed {
+			// Extend the active slice.
+		} else {
+			if hasRun {
+				runTok.Text = clean[runStart:pos]
+				out = append(out, runTok)
+			}
+			runStart = pos
+			runTok = chosen
+			hasRun = true
+		}
+		pos = cEnd
+	}
+	if hasRun {
+		runTok.Text = clean[runStart:pos]
+		out = append(out, runTok)
+	}
+	return out
+}
+
 func (s Styles) renderDiffLine(line model.DiffLine, width, horizontal int, singleGutter bool) string {
 	if line.Kind == model.DiffMeta {
 		text := terminalText(line.Text)
@@ -431,7 +549,8 @@ func (s Styles) renderDiffLine(line model.DiffLine, width, horizontal int, singl
 
 	var code strings.Builder
 	if len(line.Tokens) > 0 {
-		for _, tok := range line.Tokens {
+		col := 0
+		for _, tok := range coalesceTokensByGrapheme(line.Tokens) {
 			tokSt := lipgloss.NewStyle().Foreground(s.SyntaxColor(tok.Type))
 			if strings.HasPrefix(strings.ToLower(tok.Type), "comment") {
 				tokSt = tokSt.Italic(true)
@@ -439,11 +558,13 @@ func (s Styles) renderDiffLine(line model.DiffLine, width, horizontal int, singl
 			if bg != nil {
 				tokSt = tokSt.Background(*bg)
 			}
+			var seg string
+			seg, col = terminalTextAt(tok.Text, col)
 			if tok.Changed {
 				switch {
 				case lipgloss.ColorProfile() == termenv.Ascii || os.Getenv("NO_COLOR") != "":
 					// Ascii suppresses all SGR attributes. Emit underline without color.
-					code.WriteString(termenv.ANSI.String(terminalText(tok.Text)).Underline().String())
+					code.WriteString(termenv.ANSI.String(seg).Underline().String())
 					continue
 				case line.Kind == model.DiffAddition:
 					tokSt = tokSt.Background(tuiAddedWordBg)
@@ -451,7 +572,7 @@ func (s Styles) renderDiffLine(line model.DiffLine, width, horizontal int, singl
 					tokSt = tokSt.Background(tuiRemovedWordBg)
 				}
 			}
-			code.WriteString(tokSt.Render(terminalText(tok.Text)))
+			code.WriteString(tokSt.Render(seg))
 		}
 	} else {
 		codeSt := s.DiffContextLine
@@ -464,14 +585,29 @@ func (s Styles) renderDiffLine(line model.DiffLine, width, horizontal int, singl
 	prefix := b.String()
 	codeStr := code.String()
 	if horizontal > 0 {
-		codeStr = ansi.TruncateLeft(codeStr, horizontal, "")
+		origW := ansi.StringWidth(codeStr)
+		trimmed := ansi.TruncateLeft(codeStr, horizontal, "")
+		afterW := ansi.StringWidth(trimmed)
+		removed := origW - afterW
+		if removed < horizontal && afterW > 0 {
+			// ansi.TruncateLeft keeps a wide grapheme straddling horizontal; skip it and pad its visible trailing cell(s).
+			for n := horizontal + 1; removed < horizontal && afterW > 0; n++ {
+				trimmed = ansi.TruncateLeft(codeStr, n, "")
+				afterW = ansi.StringWidth(trimmed)
+				removed = origW - afterW
+			}
+			if pad := removed - horizontal; pad > 0 {
+				trimmed = fillSt.Render(strings.Repeat(" ", pad)) + trimmed
+			}
+		}
+		codeStr = trimmed
 	}
 	if width > 0 {
-		codeMax := width - lipgloss.Width(prefix)
+		codeMax := width - ansi.StringWidth(prefix)
 		if codeMax <= 0 {
 			return ansi.Truncate(prefix, width, "")
 		}
-		if lipgloss.Width(codeStr) > codeMax {
+		if ansi.StringWidth(codeStr) > codeMax {
 			codeStr = ansi.Truncate(codeStr, codeMax, fillSt.Foreground(tuiTextMuted).Render("…"))
 		}
 	}

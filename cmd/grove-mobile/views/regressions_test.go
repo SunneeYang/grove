@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -15,6 +16,7 @@ import (
 	"grove/internal/mobile"
 	"grove/internal/remote/runtime"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -1684,4 +1686,410 @@ func TestDrawerDeduplicatesOutsideLinkedWorktree(t *testing.T) {
 	if tt.HasText("feat-wt") {
 		t.Fatal("outside linked worktree leaked as duplicate top-level repo row")
 	}
+}
+
+func TestMobileSplitDiffHorizontalScrollSyncAndBounds(t *testing.T) {
+	runDiff := func(winW float32, split bool, diff *model.FileDiff) *ui.Tester {
+		s0 := makeFixtureState()
+		s0.File = mobile.File{Path: diff.Path}
+		s0.Diff = diff
+		sig := ui.NewSignalFunc(s0, nil)
+		st := views.NewUIState(true)
+		st.Tab.Set(views.TabChanges)
+		st.SplitMode.Set(split)
+		tt := ui.NewTester(func() {
+			views.Root(sig.Get, mobile.Actions{}, st, views.PlatformHooks{})
+		}, winW, 900)
+		tt.Frame()
+		tt.Frame()
+		return tt
+	}
+	runSplit := func(winW float32, diff *model.FileDiff) *ui.Tester {
+		return runDiff(winW, true, diff)
+	}
+
+	t.Run("multi-hunk split blocks sync together", func(t *testing.T) {
+		h1L := "H1L_" + strings.Repeat("abcdefghij", 14) + "_E1"
+		h1R := "H1R_" + strings.Repeat("0123456789", 14) + "_E1"
+		h2L := "H2L_" + strings.Repeat("klmnopqrst", 14) + "_E2"
+		h2R := "H2R_" + strings.Repeat("9876543210", 14) + "_E2"
+		diff := &model.FileDiff{
+			Path: "pkg/multi.go",
+			Hunks: []model.DiffHunk{
+				{Header: "@@ -1,1 +1,1 @@", OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1, Lines: []model.DiffLine{
+					{Kind: model.DiffDeletion, OldLine: 1, Text: h1L},
+					{Kind: model.DiffAddition, NewLine: 1, Text: h1R},
+				}},
+				{Header: "@@ -20,1 +20,1 @@", OldStart: 20, OldCount: 1, NewStart: 20, NewCount: 1, Lines: []model.DiffLine{
+					{Kind: model.DiffDeletion, OldLine: 20, Text: h2L},
+					{Kind: model.DiffAddition, NewLine: 20, Text: h2R},
+				}},
+			},
+		}
+		tt := runSplit(838, diff) // 561dp diff canvas
+		b1L, ok1 := tt.Find(h1L)
+		b1R, ok2 := tt.Find(h1R)
+		b2L, ok3 := tt.Find(h2L)
+		b2R, ok4 := tt.Find(h2R)
+		if !ok1 || !ok2 || !ok3 || !ok4 {
+			t.Fatalf("missing split lines: %v %v %v %v", ok1, ok2, ok3, ok4)
+		}
+		tt.Scroll(ui.Point{X: b1L.X + 40, Y: b1L.Center().Y}, 240, 0)
+		tt.Frame()
+		tt.Frame()
+		a1L, _ := tt.Find(h1L)
+		a1R, _ := tt.Find(h1R)
+		a2L, _ := tt.Find(h2L)
+		a2R, _ := tt.Find(h2R)
+		dx := b1L.X - a1L.X
+		if dx < 200 {
+			t.Fatalf("hunk 1 left did not scroll: %v -> %v", b1L.X, a1L.X)
+		}
+		for _, pair := range []struct {
+			name string
+			got  float32
+		}{
+			{"h1R", b1R.X - a1R.X},
+			{"h2L", b2L.X - a2L.X},
+			{"h2R", b2R.X - a2R.X},
+		} {
+			if pair.got < dx-2 || pair.got > dx+2 {
+				t.Fatalf("%s delta = %v, want synced ~%v", pair.name, pair.got, dx)
+			}
+		}
+	})
+
+	t.Run("asymmetric lines reach tail without snap-back", func(t *testing.T) {
+		longL := strings.Repeat("a", 200) + "_TAIL"
+		shortR := "short_right!"
+		diff := &model.FileDiff{
+			Path: "pkg/asym.go",
+			Hunks: []model.DiffHunk{{
+				Header: "@@ -1,1 +1,1 @@", OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+				Lines: []model.DiffLine{
+					{Kind: model.DiffDeletion, OldLine: 1, Text: longL},
+					{Kind: model.DiffAddition, NewLine: 1, Text: shortR},
+				},
+			}},
+		}
+		tt := runSplit(838, diff)
+		bL, okL := tt.Find(longL)
+		bR, okR := tt.Find(shortR)
+		if !okL || !okR {
+			t.Fatalf("missing lines: okL=%v okR=%v", okL, okR)
+		}
+		tt.Scroll(ui.Point{X: bL.X + 40, Y: bL.Center().Y}, 4000, 0)
+		tt.Frame()
+		tt.Frame()
+		aL, _ := tt.Find(longL)
+		aR, _ := tt.Find(shortR)
+		// Left tail must stay inside the left pane (before the right pane's line-number start).
+		rightPaneStart := bR.X - 48
+		if aL.X+aL.W > rightPaneStart+1 {
+			t.Fatalf("left tail clipped / snapped back: aL=%+v rightPaneStart=%v", aL, rightPaneStart)
+		}
+		if (bL.X - aL.X) < 1000 {
+			t.Fatalf("left scrolled only %v, expected >1000 without snap-back", bL.X-aL.X)
+		}
+		if (bR.X - aR.X) < (bL.X-aL.X)-2 {
+			t.Fatalf("right stopped behind left: left=%v right=%v", bL.X-aL.X, bR.X-aR.X)
+		}
+	})
+
+	t.Run("short lines on 800dp canvas do not scroll", func(t *testing.T) {
+		diff := &model.FileDiff{
+			Path: "pkg/short.go",
+			Hunks: []model.DiffHunk{{
+				Header: "@@ -1,1 +1,1 @@", OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+				Lines: []model.DiffLine{
+					{Kind: model.DiffDeletion, OldLine: 1, Text: "old"},
+					{Kind: model.DiffAddition, NewLine: 1, Text: "new"},
+				},
+			}},
+		}
+		tt := runSplit(1080, diff) // ~803dp diff canvas
+		bL, ok := tt.Find("old")
+		if !ok {
+			t.Fatal("missing short line")
+		}
+		tt.Scroll(ui.Point{X: bL.X + 20, Y: bL.Center().Y}, 300, 0)
+		tt.Frame()
+		if aL, _ := tt.Find("old"); aL.X != bL.X {
+			t.Fatalf("short split line spuriously scrolled: %v -> %v", bL.X, aL.X)
+		}
+	})
+
+	t.Run("emoji dual-hunk stays synced on reverse short-side scroll", func(t *testing.T) {
+		h1L := strings.Repeat("🚀", 90) + "END1"
+		h1R := "short_right1"
+		h2L := strings.Repeat("🚀", 90) + "END2"
+		h2R := "short_right2"
+		diff := &model.FileDiff{
+			Path: "pkg/emoji.go",
+			Hunks: []model.DiffHunk{
+				{Header: "@@ -1,1 +1,1 @@", OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1, Lines: []model.DiffLine{
+					{Kind: model.DiffDeletion, OldLine: 1, Text: h1L},
+					{Kind: model.DiffAddition, NewLine: 1, Text: h1R},
+				}},
+				{Header: "@@ -20,1 +20,1 @@", OldStart: 20, OldCount: 1, NewStart: 20, NewCount: 1, Lines: []model.DiffLine{
+					{Kind: model.DiffDeletion, OldLine: 20, Text: h2L},
+					{Kind: model.DiffAddition, NewLine: 20, Text: h2R},
+				}},
+			},
+		}
+		tt := runSplit(838, diff)
+		b1L, _ := tt.Find(h1L)
+		b1R, _ := tt.Find(h1R)
+		b2L, _ := tt.Find(h2L)
+		b2R, _ := tt.Find(h2R)
+		tt.Scroll(ui.Point{X: b1L.X + 40, Y: b1L.Center().Y}, 20000, 0)
+		tt.Frame()
+		tt.Frame()
+		a1L, _ := tt.Find(h1L)
+		a1R, _ := tt.Find(h1R)
+		a2L, _ := tt.Find(h2L)
+		a2R, _ := tt.Find(h2R)
+		maxDx := b1L.X - a1L.X
+		t.Logf("emoji max deltas: h1L=%.1f h1R=%.1f h2L=%.1f h2R=%.1f", maxDx, b1R.X-a1R.X, b2L.X-a2L.X, b2R.X-a2R.X)
+		for _, pair := range []struct {
+			name string
+			got  float32
+		}{{"h1R", b1R.X - a1R.X}, {"h2L", b2L.X - a2L.X}, {"h2R", b2R.X - a2R.X}} {
+			if pair.got < maxDx-1 || pair.got > maxDx+1 {
+				t.Fatalf("%s drifted at max scroll: got %.1f want %.1f", pair.name, pair.got, maxDx)
+			}
+		}
+		// Reverse scroll on the short right side must move back 50 without snapping the long side far left.
+		tt.Scroll(ui.Point{X: b1R.X + 20, Y: b1R.Center().Y}, -50, 0)
+		tt.Frame()
+		tt.Frame()
+		r1L, _ := tt.Find(h1L)
+		r1R, _ := tt.Find(h1R)
+		r2L, _ := tt.Find(h2L)
+		r2R, _ := tt.Find(h2R)
+		want := maxDx - 50
+		t.Logf("emoji reverse-50 deltas: h1L=%.1f h1R=%.1f h2L=%.1f h2R=%.1f want=%.1f", b1L.X-r1L.X, b1R.X-r1R.X, b2L.X-r2L.X, b2R.X-r2R.X, want)
+		for _, pair := range []struct {
+			name string
+			got  float32
+		}{{"h1L", b1L.X - r1L.X}, {"h1R", b1R.X - r1R.X}, {"h2L", b2L.X - r2L.X}, {"h2R", b2R.X - r2R.X}} {
+			if pair.got < want-1 || pair.got > want+1 {
+				t.Fatalf("%s snapped on reverse scroll: got %.1f want %.1f", pair.name, pair.got, want)
+			}
+		}
+	})
+
+	t.Run("box-drawing line stops without blank overscroll", func(t *testing.T) {
+		boxLine := strings.Repeat("─", 120) + "END"
+		diff := &model.FileDiff{
+			Path: "pkg/box.go",
+			Hunks: []model.DiffHunk{{
+				Header: "@@ -1,1 +1,1 @@", OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+				Lines: []model.DiffLine{
+					{Kind: model.DiffDeletion, OldLine: 1, Text: boxLine},
+					{Kind: model.DiffAddition, NewLine: 1, Text: "ok"},
+				},
+			}},
+		}
+		tt := runSplit(838, diff)
+		bL, _ := tt.Find(boxLine)
+		bR, _ := tt.Find("ok")
+		tt.Scroll(ui.Point{X: bL.X + 40, Y: bL.Center().Y}, 20000, 0)
+		tt.Frame()
+		tt.Frame()
+		aL, _ := tt.Find(boxLine)
+		rightPaneStart := bR.X - 48
+		t.Logf("box-drawing split: bL.X=%.1f aL.X=%.1f aL.W=%.1f aLRight=%.1f rightPaneStart=%.1f", bL.X, aL.X, aL.W, aL.X+aL.W, rightPaneStart)
+		if aL.X+aL.W > rightPaneStart+1 {
+			t.Fatalf("box-drawing tail clipped: aL=%+v rightPaneStart=%v", aL, rightPaneStart)
+		}
+		if aL.X+aL.W < rightPaneStart-40 {
+			t.Fatalf("box-drawing line overscrolled blank: aL=%+v rightPaneStart=%v", aL, rightPaneStart)
+		}
+	})
+
+	t.Run("unified pure tabs do not overscroll and tabbed tail stays reachable", func(t *testing.T) {
+		pureTabs := strings.Repeat("\t", 50)
+		ttPure := runDiff(360, false, &model.FileDiff{
+			Path: "pkg/tabs.go",
+			Hunks: []model.DiffHunk{{
+				Header: "@@ -1,1 +1,1 @@", OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+				Lines: []model.DiffLine{{Kind: model.DiffAddition, NewLine: 1, Text: pureTabs}},
+			}},
+		})
+		bP, ok := ttPure.Find(pureTabs)
+		if !ok {
+			t.Fatal("missing pure-tab line")
+		}
+		ttPure.Scroll(ui.Point{X: 180, Y: bP.Center().Y}, 5000, 0)
+		ttPure.Frame()
+		aP, _ := ttPure.Find(pureTabs)
+		t.Logf("pure tabs unified: X %.1f -> %.1f", bP.X, aP.X)
+		if aP.X != bP.X {
+			t.Fatalf("pure whitespace tabs scrolled: %.1f -> %.1f", bP.X, aP.X)
+		}
+
+		tabEnd := strings.Repeat("\t", 50) + "END"
+		ttEnd := runDiff(360, false, &model.FileDiff{
+			Path: "pkg/tabs_end.go",
+			Hunks: []model.DiffHunk{{
+				Header: "@@ -1,1 +1,1 @@", OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+				Lines: []model.DiffLine{{Kind: model.DiffAddition, NewLine: 1, Text: tabEnd}},
+			}},
+		})
+		bE, ok := ttEnd.Find(tabEnd)
+		if !ok {
+			t.Fatal("missing tab+END line")
+		}
+		ttEnd.Scroll(ui.Point{X: 180, Y: bE.Center().Y}, 10000, 0)
+		ttEnd.Frame()
+		aE, _ := ttEnd.Find(tabEnd)
+		t.Logf("tabs+END unified: bE.X=%.1f aE.X=%.1f aE.W=%.1f aERight=%.1f", bE.X, aE.X, aE.W, aE.X+aE.W)
+		if aE.X >= bE.X-500 || aE.X+aE.W > 361 || aE.X+aE.W < 300 {
+			t.Fatalf("tabs+END unified scroll out of bounds: bE=%+v aE=%+v", bE, aE)
+		}
+	})
+
+	t.Run("alternating cross-pane scroll on consecutive frames keeps latest input", func(t *testing.T) {
+		h1L := "H1L_" + strings.Repeat("abcdefghij", 14) + "_E1"
+		h1R := "H1R_" + strings.Repeat("0123456789", 14) + "_E1"
+		diff := &model.FileDiff{
+			Path: "pkg/alt.go",
+			Hunks: []model.DiffHunk{{
+				Header: "@@ -1,1 +1,1 @@", OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+				Lines: []model.DiffLine{
+					{Kind: model.DiffDeletion, OldLine: 1, Text: h1L},
+					{Kind: model.DiffAddition, NewLine: 1, Text: h1R},
+				},
+			}},
+		}
+		tt := runSplit(838, diff)
+		bL, _ := tt.Find(h1L)
+		bR, _ := tt.Find(h1R)
+		ptL := ui.Point{X: bL.X + 40, Y: bL.Center().Y}
+		ptR := ui.Point{X: bR.X + 40, Y: bR.Center().Y}
+		tt.Scroll(ptL, 200, 0)
+		tt.Frame()
+		tt.Frame()
+		tt.Scroll(ptL, 120, 0)
+		tt.Scroll(ptR, -60, 0)
+		tt.Frame()
+		tt.Frame()
+		aL, _ := tt.Find(h1L)
+		aR, _ := tt.Find(h1R)
+		dL, dR := bL.X-aL.X, bR.X-aR.X
+		t.Logf("alternating scroll: dL=%.1f dR=%.1f want=260", dL, dR)
+		if dL < 258 || dL > 262 || dR < 258 || dR > 262 {
+			t.Fatalf("alternating consecutive-frame scroll lost latest input: dL=%.1f dR=%.1f want ~260", dL, dR)
+		}
+	})
+
+	t.Run("vertical-dominant diagonal scroll routes to vertical ScrollView", func(t *testing.T) {
+		pad := strings.Repeat("x", 160)
+		lines := make([]model.DiffLine, 0, 160)
+		for i := range 80 {
+			lines = append(lines,
+				model.DiffLine{Kind: model.DiffDeletion, OldLine: i + 1, Text: fmt.Sprintf("L%02d_%s_END", i, pad)},
+				model.DiffLine{Kind: model.DiffAddition, NewLine: i + 1, Text: fmt.Sprintf("R%02d_%s_END", i, pad)},
+			)
+		}
+		diff := &model.FileDiff{
+			Path: "pkg/tall.go",
+			Hunks: []model.DiffHunk{{
+				Header: "@@ -1,80 +1,80 @@", OldStart: 1, OldCount: 80, NewStart: 1, NewCount: 80,
+				Lines: lines,
+			}},
+		}
+		for _, tc := range []struct {
+			name  string
+			winW  float32
+			split bool
+		}{
+			{"unified_360", 360, false},
+			{"split_838", 838, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tt := runDiff(tc.winW, tc.split, diff)
+				anchor := lines[2].Text // row below the first pair so it remains inside viewport after scrolling 100dp
+				b0, ok := tt.Find(anchor)
+				if !ok {
+					t.Fatalf("missing anchor line %q", anchor)
+				}
+				pt := ui.Point{X: b0.X + 40, Y: b0.Center().Y + 80}
+				// At top (Y=0), upward diagonal jitter must not leak DX into inner ScrollX.
+				tt.Scroll(pt, 2, -50)
+				tt.Frame()
+				atTop, _ := tt.Find(anchor)
+				if atTop.X != b0.X || atTop.Y != b0.Y {
+					t.Fatalf("top diagonal jitter leaked scroll: b0=%+v after=%+v", b0, atTop)
+				}
+				// Vertical-dominant (2, 50) must move Y by 50 and X by 0.
+				tt.Scroll(pt, 2, 50)
+				tt.Frame()
+				a1, _ := tt.Find(anchor)
+				dx1, dy1 := b0.X-a1.X, b0.Y-a1.Y
+				t.Logf("%s diag(2,50): dX=%.1f dY=%.1f", tc.name, dx1, dy1)
+				if dx1 != 0 || dy1 < 49.5 || dy1 > 50.5 {
+					t.Fatalf("%s diag(2,50) = (%.1f, %.1f), want (0, 50)", tc.name, dx1, dy1)
+				}
+				// Pure vertical (0, 50) still moves Y by another 50.
+				tt.Scroll(pt, 0, 50)
+				tt.Frame()
+				a2, _ := tt.Find(anchor)
+				dx2, dy2 := b0.X-a2.X, b0.Y-a2.Y
+				t.Logf("%s vert(0,50): dX=%.1f dY=%.1f", tc.name, dx2, dy2)
+				if dx2 != 0 || dy2 < 99.5 || dy2 > 100.5 {
+					t.Fatalf("%s vert(0,50) total = (%.1f, %.1f), want (0, 100)", tc.name, dx2, dy2)
+				}
+				// Horizontal-dominant (50, 2) still scrolls horizontally.
+				tt.Scroll(pt, 50, 2)
+				tt.Frame()
+				a3, _ := tt.Find(anchor)
+				dx3 := b0.X - a3.X
+				t.Logf("%s horiz(50,2): dX=%.1f", tc.name, dx3)
+				if dx3 < 45 {
+					t.Fatalf("%s horiz(50,2) dX=%.1f, want >=45", tc.name, dx3)
+				}
+				// Shift+wheel still scrolls horizontally.
+				tt.SendScroll(pt, ui.ScrollEvent{DY: 40, Mods: ui.Shift, Precise: true})
+				tt.Frame()
+				a4, _ := tt.Find(anchor)
+				dx4 := b0.X - a4.X
+				t.Logf("%s shift+wheel(40): dX=%.1f", tc.name, dx4)
+				if dx4 < dx3+35 {
+					t.Fatalf("%s shift+wheel(40) dX=%.1f, want >=%.1f", tc.name, dx4, dx3+35)
+				}
+			})
+		}
+		// Same-frame mixing of precise pure-vertical and vertical-dominant diagonal events must share pendingY,
+		// while non-precise wheel events stay on the engine's native path.
+		for _, pair := range []struct {
+			name string
+			a, b ui.ScrollEvent
+		}{
+			{"diag_then_vert", ui.ScrollEvent{DX: 2, DY: 30, Precise: true}, ui.ScrollEvent{DX: 0, DY: 20, Precise: true}},
+			{"vert_then_diag", ui.ScrollEvent{DX: 0, DY: 30, Precise: true}, ui.ScrollEvent{DX: 2, DY: 20, Precise: true}},
+		} {
+			t.Run(pair.name, func(t *testing.T) {
+				scroll := ui.NewScrollState()
+				var handler func(ui.ScrollEvent) bool
+				tt := ui.NewTester(func() {
+					ui.ScrollView().TrackScroll(scroll).Style(s.Width(300), s.Height(200)).Children(func() {
+						ui.Box().Style(s.Width(300), s.Height(1000))
+					})
+					handler = views.VerticalDominantScrollHandler(scroll)
+				}, 300, 200)
+				if handler(ui.ScrollEvent{DX: 0, DY: 20, Precise: false}) {
+					t.Fatal("non-precise pure vertical wheel should remain unhandled")
+				}
+				if !handler(pair.a) || !handler(pair.b) {
+					t.Fatalf("expected both precise events handled: %+v, %+v", pair.a, pair.b)
+				}
+				tt.Frame()
+				if got := scroll.Y(); got < 49.5 || got > 50.5 {
+					t.Fatalf("%s same-frame Y = %.1f, want 50", pair.name, got)
+				}
+			})
+		}
+	})
 }

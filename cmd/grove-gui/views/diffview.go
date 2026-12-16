@@ -3,6 +3,7 @@ package views
 import (
 	"fmt"
 	"maps"
+	"math"
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
@@ -48,10 +49,10 @@ const (
 // large-file/binary protection, Unified/Side-by-Side modes, and ui.List
 // window virtualization so only visible rows are built per frame.
 func DiffView(p theme.Palette, vm ViewModel, act Actions) ui.Element {
-	return diffView(p, vm, act, nil, ui.NewSignal(""), nil, nil)
+	return diffView(p, vm, act, nil, ui.NewSignal(""), ui.NewSignal(0), nil, nil)
 }
 
-func diffView(p theme.Palette, vm ViewModel, act Actions, read func() *ViewModel, tableSheet *ui.Signal[string], gaps *ui.Signal[map[int]gapExpansion], diffCtx *ui.Signal[diffContextState]) ui.Element {
+func diffView(p theme.Palette, vm ViewModel, act Actions, read func() *ViewModel, tableSheet *ui.Signal[string], tableRaw *ui.Signal[int], gaps *ui.Signal[map[int]gapExpansion], diffCtx *ui.Signal[diffContextState]) ui.Element {
 	return ui.Column().Label("File diff").
 		Style(
 			s.Grow(1),
@@ -98,7 +99,7 @@ func diffView(p theme.Palette, vm ViewModel, act Actions, read func() *ViewModel
 					imageDiffView(p, vm, diff, act, nil, nil)
 				}
 			case diff.Kind == model.DiffKindTable && diff.Table != nil:
-				tableDiffView(p, vm, diff, act, tableSheet)
+				tableDiffView(p, vm, diff, act, read, tableSheet, tableRaw)
 			default:
 				if vm.DiffEnhancing && read != nil {
 					enhanced := ui.NewSignal(diff)
@@ -151,11 +152,9 @@ func textDiffViewWithExtra(p theme.Palette, vm ViewModel, diff *model.FileDiff, 
 			return diffFilters{Formatting: next.HideFormatting, Comments: next.IgnoreComments}
 		}).Get
 	}
-	sideBySide := func() bool {
-		if read != nil {
-			return read().SideBySide
-		}
-		return vm.SideBySide
+	sideBySide := func() bool { return vm.SideBySide }
+	if read != nil {
+		sideBySide = ui.NewMemo(func() bool { return read().SideBySide }).Get
 	}
 	blocked := func() bool {
 		if read != nil {
@@ -221,6 +220,112 @@ func (n *diffHunkNav) move(delta int) {
 	if idx >= 0 && idx < n.count.Peek() && n.scrollTo != nil {
 		n.active.Set(idx)
 		n.scrollTo(idx)
+	}
+}
+
+type codeMeasure struct {
+	w       float32
+	maxCols int
+}
+
+type codeWidthTracker struct {
+	charW       float32
+	extraChars  int
+	measured    *ui.Signal[codeMeasure]
+	mountedW    map[ui.Element]codeMeasure
+	pending     codeMeasure
+	flushQueued bool
+	staleLayout bool
+	disposed    bool
+	ctx         *ui.Context
+}
+
+func newCodeWidthTracker(charW float32, extraChars int) *codeWidthTracker {
+	t := &codeWidthTracker{
+		charW:      charW,
+		extraChars: extraChars,
+		measured:   ui.NewSignal(codeMeasure{}),
+		mountedW:   map[ui.Element]codeMeasure{},
+		ctx:        ui.Current(),
+	}
+	ui.OnCleanup(func() { t.disposed = true })
+	return t
+}
+
+func (t *codeWidthTracker) maxMounted() codeMeasure {
+	var keep codeMeasure
+	for _, m := range t.mountedW {
+		keep.w = max(keep.w, m.w)
+		keep.maxCols = max(keep.maxCols, m.maxCols)
+	}
+	return keep
+}
+
+func (t *codeWidthTracker) queueFlush(recompute bool) {
+	if t.disposed {
+		return
+	}
+	if recompute {
+		t.staleLayout = true
+	}
+	if t.flushQueued {
+		return
+	}
+	t.flushQueued = true
+	t.ctx.Post(func() {
+		t.flushQueued = false
+		if t.disposed {
+			return
+		}
+		if t.staleLayout {
+			t.staleLayout = false
+			t.pending = t.maxMounted()
+		}
+		if t.pending != t.measured.Peek() {
+			t.measured.Set(t.pending)
+		}
+	})
+}
+
+func (t *codeWidthTracker) widthFor(m codeMeasure, maxCols int) float32 {
+	// Once the widest estimated line has been measured, trust real shaped glyph width to avoid both clipping and overscroll.
+	if m.maxCols >= maxCols && (m.w > 0 || maxCols == 0) {
+		return m.w
+	}
+	return max(float32(maxCols+t.extraChars)*t.charW, m.w)
+}
+
+func (t *codeWidthTracker) width(maxCols int) float32 {
+	return t.widthFor(t.measured.Get(), maxCols)
+}
+
+func (t *codeWidthTracker) peekWidth(maxCols int) float32 {
+	cur := t.measured.Peek()
+	return t.widthFor(codeMeasure{w: max(cur.w, t.pending.w), maxCols: max(cur.maxCols, t.pending.maxCols)}, maxCols)
+}
+
+func (t *codeWidthTracker) resetLayout() {
+	t.staleLayout = true
+	t.pending = t.maxMounted()
+	if t.pending != t.measured.Peek() {
+		t.measured.Set(t.pending)
+	}
+}
+
+func (t *codeWidthTracker) observe(el ui.Element, w float32, text string) {
+	entry := codeMeasure{w: float32(math.Ceil(float64(w))), maxCols: app.DiffDisplayCols(text)}
+	t.mountedW[el] = entry
+	ui.OnCleanup(func() {
+		prev, ok := t.mountedW[el]
+		delete(t.mountedW, el)
+		if ok && t.staleLayout && (prev.w >= t.pending.w || prev.maxCols >= t.pending.maxCols) {
+			t.queueFlush(true)
+		}
+	})
+	if entry.w > t.pending.w || entry.maxCols > t.pending.maxCols {
+		t.pending.w = max(t.pending.w, entry.w)
+		t.pending.maxCols = max(t.pending.maxCols, entry.maxCols)
+		t.queueFlush(false)
 	}
 }
 
@@ -306,6 +411,20 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 		}
 		ui.Row().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.MinWidth(0), s.Align(s.Stretch), s.Overflow(s.Clip)).Children(func() {
 			scroll := ui.NewScrollState()
+			splitScroll := ui.NewScrollState()
+			splitX := ui.NewSignal(float32(0))
+			extraChars := 0
+			if vm.ShowInvisibles {
+				extraChars = 4
+			}
+			widths := newCodeWidthTracker(p.DiffCharWidth, extraChars)
+			codeWidth := func() float32 {
+				return widths.width(layout.Get().MaxChars)
+			}
+			// Matches diffSplitCell chrome (gutter + 1px hairline + 2px bar + 14px sign) plus trailing room.
+			splitSideWidth := func() float32 {
+				return p.GutterColWidth + 40 + codeWidth()
+			}
 			// Include finding in the row key so closed-FindBar scrolling mounts zero
 			// overlay/group nodes per row while toggling FindBar remounts only visible rows.
 			type diffRowFindKey struct {
@@ -313,98 +432,191 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 				finding bool
 			}
 			var list *ui.ListElement[diffRow, diffRowFindKey]
+			setSplitX := func(next float32) bool {
+				maxX := ui.Untrack(splitScroll.MaxX) / 2
+				if list != nil && list.Bounds().W > 0 {
+					sideW := p.GutterColWidth + 40 + widths.peekWidth(layout.Peek().MaxChars)
+					maxX = max(0, sideW-(list.Bounds().W-1)/2)
+				}
+				next = max(0, min(next, maxX))
+				if next == splitX.Peek() {
+					return false
+				}
+				splitX.Set(next)
+				splitScroll.ScrollTo(next*2, 0)
+				return true
+			}
+			ui.Watch(layout.Get, func(_, _ *diffRowLayout) { widths.resetLayout() })
+			ui.Watch(splitScroll.X, func(x, _ float32) { splitX.Set(x / 2) })
+			ui.Watch(splitScroll.MaxX, func(mx, _ float32) {
+				if half := mx / 2; splitX.Peek() > half {
+					splitX.Set(half)
+				}
+			})
+			ui.Watch(sideBySide, func(_, _ bool) {
+				splitX.Set(0)
+				splitScroll.ScrollTo(0, 0)
+			})
 			lineOpts := diffLineOpts{wordWrap: vm.WordWrap, showInvisibles: vm.ShowInvisibles}
+			if !vm.WordWrap {
+				lineOpts.scrollX = splitX.Get
+				lineOpts.codeMinW = codeWidth
+				lineOpts.onCodeWidth = widths.observe
+			}
 			var rawLines map[ui.Element]invisibleLine
-			box := ui.Box().Selectable().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0), s.Overflow(s.Clip))
 			if vm.ShowInvisibles {
 				rawLines = make(map[ui.Element]invisibleLine)
 				lineOpts.onInvisible = func(el ui.Element, inv invisibleLine) {
 					rawLines[el] = inv
 					ui.OnCleanup(func() { delete(rawLines, el) })
 				}
-				box.CopyData(func(parts []ui.SelectedText) transfer.Data {
-					return transfer.TextData(copyInvisibleSelection(parts, rawLines))
-				})
 			}
-			box.Children(func() {
-				list = ui.List(func() []diffRow {
-					_ = finding.Get()
-					return layout.Get().Rows
-				}, func(r diffRow) diffRowFindKey {
-					return diffRowFindKey{key: r.Key(), finding: finding.Peek()}
-				}, func(r diffRow, lr ui.ListRow) {
-					if r.Kind == diffRowGap {
-						diffGapRow(p, r, expansions, func(line int) {
-							for i, row := range layout.Get().Rows {
-								if row.Hunk != r.Hunk {
-									continue
-								}
-								if row.Kind == diffRowGap || row.Kind == diffRowContext && row.Right == line {
-									list.ScrollTo(i, s.Center)
-									return
-								}
-							}
-						})
-						return
-					}
-					renderRow := func(current *model.FileDiff) {
-						switch r.Kind {
-						case diffRowHunk:
-							diffHunkHeaderRowWithDiscard(p, vm, current.Status, current.Hunks[r.Hunk], act, onDiscard, blocked)
-						case diffRowContext:
-							diffContextLine(p, r.Split, current, r.Left, r.Right, lineOpts)
-						case diffRowUnified:
-							diffLineView(p, current.Hunks[r.Hunk].Lines[r.Left], true, lineOpts)
-						case diffRowSplit:
-							lines := current.Hunks[r.Hunk].Lines
-							var left, right *model.DiffLine
-							if r.Left >= 0 {
-								left = &lines[r.Left]
-							}
-							if r.Right >= 0 {
-								right = &lines[r.Right]
-							}
-							diffSplitLineRow(p, left, right, lineOpts)
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
+				box := ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).
+					OnScroll(func(ev ui.ScrollEvent) bool {
+						if vm.WordWrap {
+							return false
 						}
-					}
-					if enhancing {
-						// The keyed list keeps its anchor when Phase 2 inserts gap rows.
-						ui.DynamicOn(display.current, renderRow)
-					} else {
-						renderRow(ui.Untrack(display.current))
-					}
-					if finding.Peek() && r.Kind != diffRowHunk {
-						ui.Box().IgnoreInput(true).Style(
-							s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(s.Fill), s.Height(s.Fill),
-							s.Background(func() s.Color {
-								idx := lr.Index()
-								if activeMatchSel.Is(idx) {
-									return p.Accent.Alpha(0.14)
+						dx, dy := ev.DX, ev.DY
+						if ev.Mods&ui.Shift != 0 && dx == 0 {
+							dx, dy = dy, 0
+						}
+						if !sideBySide() {
+							// MyGo's virtual.scroll prefers any non-zero dx over dy; keep vertical-dominant jitter on dy.
+							if ev.Mods&ui.Shift == 0 && dx != 0 && dy != 0 && max(dx, -dx) < max(dy, -dy) && list != nil {
+								list.ScrollBy(dy)
+								return true
+							}
+							return false
+						}
+						if dx == 0 || max(dx, -dx) < max(dy, -dy) {
+							return false
+						}
+						return setSplitX(splitX.Peek() + dx)
+					}).
+					OnKey(func(k ui.KeyEvent) bool {
+						if !sideBySide() || vm.WordWrap || k.Mods != 0 {
+							return false
+						}
+						switch k.Key {
+						case ui.KeyLeft:
+							return setSplitX(splitX.Peek() - 40)
+						case ui.KeyRight:
+							return setSplitX(splitX.Peek() + 40)
+						}
+						return false
+					})
+				box.Children(func() {
+					list = ui.List(func() []diffRow {
+						_ = finding.Get()
+						return layout.Get().Rows
+					}, func(r diffRow) diffRowFindKey {
+						return diffRowFindKey{key: r.Key(), finding: finding.Peek()}
+					}, func(r diffRow, lr ui.ListRow) {
+						if r.Kind == diffRowGap {
+							diffGapRow(p, r, expansions, func(line int) {
+								for i, row := range layout.Get().Rows {
+									if row.Hunk != r.Hunk {
+										continue
+									}
+									if row.Kind == diffRowGap || row.Kind == diffRowContext && row.Right == line {
+										list.ScrollTo(i, s.Center)
+										return
+									}
 								}
-								if _, ok := matches.Get().set[idx]; ok {
-									return p.Accent.Alpha(0.06)
+							})
+							return
+						}
+						renderRow := func(current *model.FileDiff) {
+							switch r.Kind {
+							case diffRowHunk:
+								diffHunkHeaderRowWithDiscard(p, vm, current.Status, current.Hunks[r.Hunk], act, onDiscard, blocked)
+							case diffRowContext:
+								diffContextLine(p, r.Split, current, r.Left, r.Right, lineOpts)
+							case diffRowUnified:
+								diffLineView(p, current.Hunks[r.Hunk].Lines[r.Left], true, lineOpts)
+							case diffRowSplit:
+								lines := current.Hunks[r.Hunk].Lines
+								var left, right *model.DiffLine
+								if r.Left >= 0 {
+									left = &lines[r.Left]
 								}
-								return s.Transparent
-							}),
-						)
-					}
-				}).EstimatedRowHeight(p.DiffLineHeight).Overscan(8)
-				list.RowWidth(func() float64 {
-					if sideBySide() || vm.WordWrap {
-						return 0
-					}
-					extra := 0
+								if r.Right >= 0 {
+									right = &lines[r.Right]
+								}
+								diffSplitLineRow(p, left, right, lineOpts)
+							}
+						}
+						if enhancing {
+							// The keyed list keeps its anchor when Phase 2 inserts gap rows.
+							ui.DynamicOn(display.current, renderRow)
+						} else {
+							renderRow(ui.Untrack(display.current))
+						}
+						if finding.Peek() && r.Kind != diffRowHunk {
+							ui.Box().IgnoreInput(true).Style(
+								s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(s.Fill), s.Height(s.Fill),
+								s.Background(func() s.Color {
+									idx := lr.Index()
+									if activeMatchSel.Is(idx) {
+										return p.Accent.Alpha(0.14)
+									}
+									if _, ok := matches.Get().set[idx]; ok {
+										return p.Accent.Alpha(0.06)
+									}
+									return s.Transparent
+								}),
+							)
+						}
+					}).EstimatedRowHeight(p.DiffLineHeight).Overscan(8)
+					list.RowWidth(func() float64 {
+						if sideBySide() || vm.WordWrap {
+							return 0
+						}
+						return float64(2*p.GutterColWidth + 40 + codeWidth())
+					})
+					list.TrackScroll(scroll)
+					// Selectable+Focusable lives on list so Tab reaches read-only diffs and MyGo's scrollKey scrolls list in Unified without blocking selection inside it.
+					list.Selectable().Focusable().FocusRing(false)
 					if vm.ShowInvisibles {
-						extra = 4
+						list.CopyData(func(parts []ui.SelectedText) transfer.Data {
+							return transfer.TextData(copyInvisibleSelection(parts, rawLines))
+						})
 					}
-					width := 2*p.GutterColWidth + 40 + float32(layout.Get().MaxChars+extra)*p.DiffCharWidth
-					if width > 480 {
-						return float64(width)
-					}
-					return 0
+					list.Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.MinWidth(0))
 				})
-				list.TrackScroll(scroll)
-				list.Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.MinWidth(0))
+				ui.Show(func() bool { return sideBySide() && !vm.WordWrap }, func() {
+					// Full-width spacer of 2*side+1 gives maxX = 2*(side - halfView), keeping thumb ratio exact without moving the center divider.
+					ui.ScrollView().Label("Horizontal diff scrollbar").
+						OnScroll(func(ev ui.ScrollEvent) bool {
+							dx := ev.DX
+							if ev.Mods&ui.Shift != 0 && dx == 0 {
+								dx = ev.DY
+							}
+							if dx == 0 {
+								return false
+							}
+							return setSplitX(splitX.Peek() + dx)
+						}).
+						Style(
+							s.Width(s.Fill),
+							s.Height(func() float32 {
+								if splitScroll.MaxX() > 0.5 {
+									return 10
+								}
+								return 0
+							}),
+							s.NoShrink(true),
+							s.Overflow(s.ScrollX),
+							s.Background(p.BgCanvas),
+						).
+						ScrollbarAxes(true, false).
+						KeepScrollbars(true).
+						TrackScroll(splitScroll).
+						Children(func() {
+							ui.Box().Style(s.Width(func() float32 { return 2*splitSideWidth() + 1 }), s.Height(1), s.NoShrink(true))
+						})
+				})
 			})
 			ui.Watch(func() int {
 				if !finding.Get() {
@@ -1066,13 +1278,20 @@ func diffSplitCell(p theme.Palette, line *model.DiffLine, isLeft bool, opts diff
 			s.FontSize(p.FontMono),
 			s.FixedLineHeight(p.DiffLineHeight),
 			s.TabSize(4),
-			s.Grow(1),
-			s.MinWidth(0),
 		)
-		if !opts.wordWrap {
-			codeStyle = s.Of(codeStyle, s.NoWrap(true))
+		if opts.wordWrap || opts.scrollX == nil {
+			codeStyle = s.Of(codeStyle, s.Grow(1), s.MinWidth(0))
+			if !opts.wordWrap {
+				codeStyle = s.Of(codeStyle, s.NoWrap(true))
+			}
+			renderDiffCode(p, *line, codeStyle, opts)
+			return
 		}
-		renderDiffCode(p, *line, codeStyle, opts)
+		ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Direction(s.Horizontal), s.Align(s.Center), s.Overflow(s.Clip)).Children(func() {
+			el := renderDiffCode(p, *line, s.Of(codeStyle, s.NoWrap(true)), opts)
+			// Keep the translated box at least full code width so MyGo's paint clip check never culls it past one viewport.
+			el.Style(s.Grow(1), s.NoShrink(true), s.MinWidth(opts.codeMinW), s.Left(func() float32 { return -opts.scrollX() }))
+		})
 	})
 }
 
@@ -1206,7 +1425,7 @@ func buildInvisibleSpans(p theme.Palette, line model.DiffLine) ([]ui.Span, invis
 				}
 				buf.WriteRune(r)
 				runeMap = append(runeMap, rawIdx)
-				col++
+				col += app.DiffRuneCols(r)
 			}
 		}
 		flush()

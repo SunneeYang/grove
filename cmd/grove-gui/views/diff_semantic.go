@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/core/model"
 
 	s "github.com/egoist/mygo/style"
@@ -129,12 +130,20 @@ func movedBlockCard(p theme.Palette, move model.MovedBlock, open func() bool, to
 		})
 		ui.Show(open, func() {
 			lineNums := make([]int, len(move.HunkLines))
-			for i := range lineNums {
+			maxCols := 0
+			for i, l := range move.HunkLines {
 				lineNums[i] = i
+				if len(l.Text)*4 > maxCols {
+					maxCols = max(maxCols, app.DiffDisplayCols(l.Text))
+				}
 			}
+			widths := newCodeWidthTracker(p.DiffCharWidth, 0)
+			opts := diffLineOpts{onCodeWidth: widths.observe}
 			ui.List(lineNums, func(i int) int { return i }, func(i int, _ ui.ListRow) {
-				DiffLineView(p, move.HunkLines[i], true)
-			}).RowHeight(p.DiffLineHeight).
+				diffLineView(p, move.HunkLines[i], true, opts)
+			}).RowHeight(p.DiffLineHeight).RowWidth(func() float64 {
+				return float64(2*p.GutterColWidth + 40 + widths.width(maxCols))
+			}).Selectable().
 				Style(s.Width(s.Fill), s.Height(min(132, float32(len(lineNums))*p.DiffLineHeight)), s.NoShrink(true))
 		})
 	})

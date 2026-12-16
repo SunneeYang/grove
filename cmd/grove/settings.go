@@ -246,6 +246,7 @@ func (m *app) applyDiffFilters() {
 		delta = max(0, s.offset-s.marks()[i])
 	}
 	m.rebuildDiffRows()
+	m.clampDiffHorizontal()
 	i, found = slices.BinarySearch(s.visibleHunks, s.hunk)
 	if marks := s.marks(); len(marks) > 0 {
 		if !found {

@@ -432,6 +432,9 @@ func DiffLineView(p theme.Palette, line model.DiffLine, showGutter bool) ui.Elem
 type diffLineOpts struct {
 	wordWrap       bool
 	showInvisibles bool
+	scrollX        func() float32
+	codeMinW       func() float32
+	onCodeWidth    func(ui.Element, float32, string)
 	onInvisible    func(ui.Element, invisibleLine)
 }
 
@@ -510,24 +513,28 @@ func diffLineView(p theme.Palette, line model.DiffLine, showGutter bool, opts di
 		})
 }
 
-func renderDiffCode(p theme.Palette, line model.DiffLine, codeStyle s.Attr, opts diffLineOpts) {
+func renderDiffCode(p theme.Palette, line model.DiffLine, codeStyle s.Attr, opts diffLineOpts) ui.Element {
+	var el ui.Element
 	if opts.showInvisibles && line.Kind != model.DiffMeta {
 		spans, inv := buildInvisibleSpans(p, line)
-		el := ui.Spans(spans).Style(codeStyle)
+		el = ui.Spans(spans).Style(codeStyle)
 		if opts.onInvisible != nil {
 			opts.onInvisible(el, inv)
 		}
-		return
+	} else if len(line.Tokens) > 0 {
+		el = ui.Spans(diffSpans(p, line.Kind, line.Tokens)).Style(codeStyle)
+	} else {
+		textCol := p.SynPlain
+		if line.Kind == model.DiffMeta {
+			textCol = p.HunkHeaderText
+		}
+		el = ui.Text(line.Text).Style(codeStyle, s.TextColor(textCol))
 	}
-	if len(line.Tokens) > 0 {
-		ui.Spans(diffSpans(p, line.Kind, line.Tokens)).Style(codeStyle)
-		return
+	if opts.onCodeWidth != nil && line.Kind != model.DiffMeta && (len(line.Text) > 0 || len(line.Tokens) > 0 || opts.showInvisibles) {
+		w, _ := el.MeasureWithin(1e30, 1e30)
+		opts.onCodeWidth(el, w, line.Text)
 	}
-	textCol := p.SynPlain
-	if line.Kind == model.DiffMeta {
-		textCol = p.HunkHeaderText
-	}
-	ui.Text(line.Text).Style(codeStyle, s.TextColor(textCol))
+	return el
 }
 
 func gutterNum(p theme.Palette, n int) {

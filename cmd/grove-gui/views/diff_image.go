@@ -245,7 +245,7 @@ func imageDiffModes(p theme.Palette, img *model.ImageDiff, currentImg func() *mo
 					imageCheckerboard(p).Children(func() {
 						overlay := s.Of(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(s.Fill), s.Height(s.Fill))
 						if actual && maxW > 0 && maxH > 0 {
-							ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.Scroll), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+							ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Direction(s.Stacked), s.Overflow(s.ScrollBoth), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 								ui.Box().Style(s.Width(float32(maxW)), s.Height(float32(maxH)), s.NoShrink(true)).Children(func() {
 									staticImage(before).Label("Before image").Style(overlay, ui.LiveOpacity(func() float32 { return float32(1 - opacity.Get()) }))
 									staticImage(after).Label("After image").Style(overlay, ui.LiveOpacity(func() float32 { return float32(opacity.Get()) }))
@@ -385,7 +385,7 @@ func staticImage(src ui.ImageSource) *ui.ImageElement {
 
 func renderDiffImage(src ui.ImageSource, label string, w, h int, actual bool) {
 	if actual && w > 0 && h > 0 {
-		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.Scroll), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Direction(s.Stacked), s.Overflow(s.ScrollBoth), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 			staticImage(src).Label(label).Style(s.Width(float32(w)), s.Height(float32(h)), s.NoShrink(true))
 		})
 		return
@@ -395,7 +395,7 @@ func renderDiffImage(src ui.ImageSource, label string, w, h int, actual bool) {
 
 func renderAsyncDiffImage(src func() ui.ImageSource, label string, w, h int, actual bool) {
 	if actual && w > 0 && h > 0 {
-		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.Scroll), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Direction(s.Stacked), s.Overflow(s.ScrollBoth), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 			ui.Image(src).Label(label).Style(s.Width(float32(w)), s.Height(float32(h)), s.NoShrink(true))
 		})
 		return

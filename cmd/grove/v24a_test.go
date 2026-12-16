@@ -34,7 +34,7 @@ func TestCompositeModalKeepsWideGlyphBoundariesAndStripsControls(t *testing.T) {
 		view := compositeModal(base, modal, 11, 3, dim)
 		assertViewSize(t, view, 11, 3)
 		got := strings.Split(ansi.Strip(view), "\n")
-		if got[0] != "ab界123界cd" || got[1] != "ab HELLO cd" || got[2] != "safe�    en" {
+		if got[0] != "ab界123界cd" || got[1] != "ab HELLO cd" || got[2] != "safe�   end" {
 			t.Fatalf("composite rows = %q", got)
 		}
 		if strings.ContainsAny(view, "\x01\x07\t") || strings.Contains(view, "\x1b]") || strings.Contains(view, "\x1b[31m") {

@@ -83,7 +83,7 @@ func TestV24BPreviewLifecycleAndOriginalHunkStaging(t *testing.T) {
 	if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Large text fixture"}); err != nil {
 		t.Fatal(err)
 	}
-	after := strings.NewReplacer("var Line025 = 25", "var FirstEdit = 25", "var Line500 = 500", "var SecondEdit = 500").Replace(before.String())
+	after := strings.NewReplacer("var Line025 = 25", "var FirstEdit = 25 // "+strings.Repeat("x", 120), "var Line500 = 500", "var SecondEdit = 500").Replace(before.String())
 	writeFile(t, w.clean, "large.go", after)
 	m := v24DiffApp(t, "large.go")
 	m.cfg, m.svc = w.cfg, w.svc

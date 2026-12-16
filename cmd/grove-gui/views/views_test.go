@@ -1705,7 +1705,8 @@ func TestLocalChangesSplitAndComposerLayout(t *testing.T) {
 						splits := NewSplitState()
 						splits.Col1Visible.Set(visible[0])
 						splits.Col2Visible.Set(visible[1])
-						tester := ui.NewTester(func() { Root(vm, Actions{}, splits) }, float32(size[0]), float32(size[1]))
+						var stagedCount int
+						tester := ui.NewTester(func() { Root(vm, Actions{StageHunk: func(model.DiffHunk, bool) { stagedCount++ }}, splits) }, float32(size[0]), float32(size[1]))
 						tester.SetTitleBar(ui.TitleBar{Height: 28, Left: 76, Bottom: 25})
 						bounds := func(label string) ui.Rect {
 							t.Helper()
@@ -1717,7 +1718,20 @@ func TestLocalChangesSplitAndComposerLayout(t *testing.T) {
 						}
 						filter, unstaged, staged := bounds("Filter files"), bounds("Unstaged"), bounds("Staged")
 						unstagedFile, stagedFile := bounds("README.md"), bounds("parser.go")
-						diff := bounds("@@ -10,4 +10,5 @@ func ParseDiff()")
+						diff := bounds("File diff")
+						hunk, ok := tester.Find("@@ -10,4 +10,5 @@ func ParseDiff()")
+						visLeft, visRight := max(hunk.X, diff.X), min(hunk.X+hunk.W, diff.X+diff.W, size[0])
+						if !ok || hunk.W <= 0 || hunk.H <= 0 || visRight <= visLeft || hunk.Y < diff.Y || hunk.Y+hunk.H > diff.Y+diff.H {
+							t.Fatalf("hunk header missing or outside diff pane: hunk=%+v diff=%+v", hunk, diff)
+						}
+						stageBtn := bounds("Stage Hunk")
+						if stageBtn.X < diff.X || stageBtn.X+stageBtn.W > diff.X+diff.W || stageBtn.Y < diff.Y || stageBtn.Y+stageBtn.H > diff.Y+diff.H {
+							t.Fatalf("Stage Hunk outside diff pane: btn=%+v diff=%+v", stageBtn, diff)
+						}
+						tester.ClickAt(stageBtn.Center())
+						if stagedCount != 1 {
+							t.Fatalf("Stage Hunk click count = %d, want 1", stagedCount)
+						}
 						subject, description := bounds("Commit subject"), bounds("Commit description")
 						amend, commit := bounds("Amend"), bounds("Commit")
 						if filter.Y+filter.H > unstaged.Y || unstaged.Y+unstaged.H > unstagedFile.Y || unstagedFile.Y+unstagedFile.H > staged.Y || staged.Y+staged.H > stagedFile.Y {

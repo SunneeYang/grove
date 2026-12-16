@@ -337,11 +337,41 @@ func HunkVisibleLines(lines []model.DiffLine, contextLines int) (keep []bool, le
 	return keep, leadTrim, trailTrim
 }
 
+// DiffRuneCols returns the estimated monospace column width of a printable rune.
+func DiffRuneCols(r rune) int {
+	if r >= 0x1100 {
+		return 2
+	}
+	return 1
+}
+
+// DiffDisplayCols returns s's width in display columns (4-column tab stops and
+// double-width cells for wide/CJK runes matching diff_table.go).
+func DiffDisplayCols(s string) int {
+	cols := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b == '\t' {
+				cols += 4 - cols%4
+			} else if b != '\r' {
+				cols++
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		cols += DiffRuneCols(r)
+		i += size
+	}
+	return cols
+}
+
 func updateMaxChars(cur int, s string) int {
-	if len(s) <= cur {
+	if len(s)*4 <= cur {
 		return cur
 	}
-	return max(cur, utf8.RuneCountInString(s))
+	return max(cur, DiffDisplayCols(s))
 }
 
 func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters, diffCtx DiffContextState, expansions map[int]GapExpansion) *DiffRowLayout {
@@ -503,9 +533,7 @@ func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters,
 				Marks: marks,
 				Split: sideBySide,
 			})
-			if !sideBySide {
-				data.MaxChars = updateMaxChars(data.MaxChars, diff.NewLines[newLine-1])
-			}
+			data.MaxChars = updateMaxChars(data.MaxChars, diff.NewLines[newLine-1])
 		}
 		if diffCtx.FullFile {
 			for j := range size {
@@ -574,9 +602,13 @@ func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters,
 			var marks DiffMarks
 			if left >= 0 {
 				marks |= lineMarks(hunk.Lines[left])
+				data.MaxChars = updateMaxChars(data.MaxChars, hunk.Lines[left].Text)
 			}
 			if right >= 0 {
 				marks |= lineMarks(hunk.Lines[right])
+				if right != left {
+					data.MaxChars = updateMaxChars(data.MaxChars, hunk.Lines[right].Text)
+				}
 			}
 			data.Rows = append(data.Rows, DiffRow{Kind: kind, Hunk: h, Left: left, Right: right, Marks: marks})
 		}
@@ -589,7 +621,6 @@ func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters,
 				continue
 			}
 			if !sideBySide {
-				data.MaxChars = updateMaxChars(data.MaxChars, lines[i].Text)
 				appendRow(DiffRowUnified, i, -1)
 				i++
 				continue

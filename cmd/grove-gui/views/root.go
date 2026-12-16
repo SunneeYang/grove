@@ -375,6 +375,7 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 
 func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Actions) {
 	tableSheet := ui.NewSignal("")
+	tableRaw := ui.NewSignal(0)
 	gaps := ui.NewSignalFunc(map[int]gapExpansion{}, nil)
 	diffCtx := ui.NewSignal(diffContextState{Lines: defaultDiffContext})
 	var gapRevision uint64
@@ -391,7 +392,10 @@ func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Acti
 			key.stash = vm.SelectedStash.Ref
 		}
 		return key
-	}, func(_, _ selection) { tableSheet.Set("") })
+	}, func(_, _ selection) {
+		tableSheet.Set("")
+		tableRaw.Set(0)
+	})
 	type diffState struct {
 		palette                     theme.Palette
 		target, cleanBranch, editor string
@@ -430,7 +434,7 @@ func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Acti
 			gapRevision, gapDiff = key.revision, key.diff
 			gaps.Set(map[int]gapExpansion{})
 		}
-		diffView(key.palette, *ui.Untrack(read), act, read, tableSheet, gaps, diffCtx)
+		diffView(key.palette, *ui.Untrack(read), act, read, tableSheet, tableRaw, gaps, diffCtx)
 	})
 }
 

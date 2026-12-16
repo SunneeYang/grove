@@ -549,6 +549,7 @@ func (m *app) applyPatchPreview(msg patchPreviewMsg) {
 		s.images = msg.images
 	}
 	m.rebuildDiffRows()
+	m.clampDiffHorizontal()
 	if msg.patch.Kind == model.DiffKindTable {
 		s.initTable()
 	}
@@ -579,6 +580,7 @@ func (m *app) applyPatch(msg patchMsg) {
 		s.diffCache.Put(msg.cacheKey, &p, msg.images)
 	}
 	m.rebuildDiffRows()
+	m.clampDiffHorizontal()
 	if len(s.visibleHunks) > 0 && !slices.Contains(s.visibleHunks, s.hunk) {
 		m.setPatchOffset(s.offset)
 	} else if wasPreview {

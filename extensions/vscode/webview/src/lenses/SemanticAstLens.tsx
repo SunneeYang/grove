@@ -36,22 +36,144 @@ const MAX_MINIMAP_BUCKETS = 500;
 const SPLIT_CELL_CHROME_PX = 96; // 44px gutter + 16px sign + 16px right pad + 20px slack
 const UNIFIED_LINE_CHROME_PX = 140; // 44px*2 gutters + 16px sign + 36px slack
 
-function measureDisplayCols(text: string, tabWidth: number): number {
+const CSS_TAB_SIZE = 8; // Matches CSS default tab-size in tokens.css; showInvisibles replaces \t with 4 chars ('→   ').
+const INVISIBLE_TAB_COLS = 4;
+const EMOJI_PRESENTATION_RE = /^\p{Emoji_Presentation}/u;
+const COMBINING_MARK_RE = /^\p{Mark}/u;
+const graphemeSegmenter =
+  typeof Intl !== 'undefined' && 'Segmenter' in Intl
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+function isEastAsianWide(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3040 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1b000 && cp <= 0x1b0ff) ||
+    (cp >= 0x1f200 && cp <= 0x1f251) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  );
+}
+
+function graphemeWidth(seg: string): number {
+  if (seg.length === 1 && seg.charCodeAt(0) < 0x80) return 1;
+  if (seg.includes('\u200d') || seg.includes('\ufe0f')) return 2;
+  if (COMBINING_MARK_RE.test(seg)) return 0;
+  const cp = seg.codePointAt(0) ?? 0;
+  if ((cp >= 0x1f1e6 && cp <= 0x1f1ff) || EMOJI_PRESENTATION_RE.test(seg) || isEastAsianWide(cp)) {
+    return 2;
+  }
+  return 1;
+}
+
+function measureDisplayCols(text: string, showInvisibles: boolean): number {
   let cols = 0;
+  let asciiOnly = true;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
+    if (code >= 0x80) {
+      asciiOnly = false;
+      break;
+    }
     if (code === 9) {
-      cols += tabWidth;
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      cols += 2;
-      i += 1;
-    } else if (code >= 0x1100) {
-      cols += 2;
-    } else {
+      cols += showInvisibles ? INVISIBLE_TAB_COLS : CSS_TAB_SIZE - (cols % CSS_TAB_SIZE);
+    } else if (code !== 13) {
       cols += 1;
     }
   }
+  if (asciiOnly) return cols;
+
+  cols = 0;
+  const segments = graphemeSegmenter
+    ? Array.from(graphemeSegmenter.segment(text), (s) => s.segment)
+    : Array.from(text);
+  for (const seg of segments) {
+    if (seg === '\t') {
+      cols += showInvisibles ? INVISIBLE_TAB_COLS : CSS_TAB_SIZE - (cols % CSS_TAB_SIZE);
+    } else if (seg === '\r' || seg === '\r\n') {
+      continue;
+    } else {
+      cols += graphemeWidth(seg);
+    }
+  }
   return cols;
+}
+
+interface MeasuredTrack {
+  px: number;
+  maxCols: number;
+}
+
+interface MeasuredCanvas {
+  left: MeasuredTrack;
+  right: MeasuredTrack;
+  unified: MeasuredTrack;
+}
+
+function emptyMeasuredCanvas(): MeasuredCanvas {
+  return {
+    left: { px: 0, maxCols: 0 },
+    right: { px: 0, maxCols: 0 },
+    unified: { px: 0, maxCols: 0 },
+  };
+}
+
+function formatSplitTrack(cols: number, extraPx: number, m: MeasuredTrack) {
+  if (cols > 0 && m.px > 0 && m.maxCols >= cols) {
+    const px = m.px + SPLIT_CELL_CHROME_PX + extraPx;
+    return { value: `${px}px`, ch: 0, px, isMax: false };
+  }
+  const px = SPLIT_CELL_CHROME_PX + extraPx;
+  const calc = `calc(${cols}ch + ${px}px)`;
+  if (cols > 0 && m.px > 0) {
+    return { value: `max(${m.px + SPLIT_CELL_CHROME_PX}px, ${calc})`, ch: cols, px, isMax: true };
+  }
+  return { value: calc, ch: cols, px, isMax: false };
+}
+
+function computeSplitWidths(
+  cols: { left: number; right: number },
+  extra: { left: number; right: number },
+  measured: MeasuredCanvas,
+) {
+  const left = formatSplitTrack(cols.left, extra.left, measured.left);
+  const right = formatSplitTrack(cols.right, extra.right, measured.right);
+  let width: string;
+  if (left.isMax || right.isMax) {
+    width = `max(100%, calc(${left.value} + ${right.value}))`;
+  } else if (left.ch === 0 && right.ch === 0) {
+    width = `max(100%, ${left.px + right.px}px)`;
+  } else {
+    width = `max(100%, calc(${left.ch + right.ch}ch + ${left.px + right.px}px))`;
+  }
+  return { leftMin: left.value, rightMin: right.value, width };
+}
+
+function computeUnifiedWidth(cols: number, m: MeasuredTrack): string {
+  if (cols > 0 && m.px > 0 && m.maxCols >= cols) {
+    return `max(100%, ${m.px + UNIFIED_LINE_CHROME_PX}px)`;
+  }
+  const calc = `calc(${cols}ch + ${UNIFIED_LINE_CHROME_PX}px)`;
+  if (cols > 0 && m.px > 0) {
+    return `max(100%, ${m.px + UNIFIED_LINE_CHROME_PX}px, ${calc})`;
+  }
+  return `max(100%, ${calc})`;
+}
+
+function measureCodeTextWidth(codeEl: HTMLElement | null, range: Range | null): number {
+  if (!codeEl || !range || !codeEl.firstChild) return 0;
+  range.selectNodeContents(codeEl);
+  const w = range.getBoundingClientRect().width;
+  return w > 0.5 ? Math.ceil(w) : 0;
 }
 
 type RenderRow =
@@ -133,7 +255,11 @@ export function SemanticAstLens({
   const minimapRef = useRef<HTMLDivElement>(null);
   const thumbRef = useRef<HTMLDivElement>(null);
   const extraSplitPxRef = useRef({ left: 0, right: 0 });
-  const splitColsRef = useRef({ left: 0, right: 0 });
+  const measuredPxRef = useRef<MeasuredCanvas>(emptyMeasuredCanvas());
+  const colsRef = useRef({ left: 0, right: 0, unified: 0 });
+  const rowsRef = useRef<RenderRow[]>([]);
+  const sideBySideRef = useRef(options.sideBySide);
+  const showInvisiblesRef = useRef(options.showInvisibles);
 
   const fileKey = [
     target.filePath,
@@ -145,6 +271,12 @@ export function SemanticAstLens({
   ].join('\0');
   const prevFileKeyRef = useRef(fileKey);
   const savedScrollTopRef = useRef(0);
+  const savedScrollLeftRef = useRef(0);
+  const prevScrollModeRef = useRef({
+    fileKey,
+    wordWrap: options.wordWrap,
+    sideBySide: options.sideBySide,
+  });
   const userChoseModeRef = useRef(false);
 
   // Preserve scrollTop when diff upgrades Phase 1 -> Phase 2 or SWR-refreshes on the same file.
@@ -153,11 +285,15 @@ export function SemanticAstLens({
     if (prevFileKeyRef.current !== fileKey) {
       prevFileKeyRef.current = fileKey;
       savedScrollTopRef.current = 0;
+      savedScrollLeftRef.current = 0;
       userChoseModeRef.current = false;
       setExpandedGaps({});
       setExpandedMoves({});
       setDataMode(hasSemanticData ? 'semantic' : 'text');
-      if (el) el.scrollTop = 0;
+      if (el) {
+        el.scrollTop = 0;
+        el.scrollLeft = 0;
+      }
       return;
     }
     if (hasSemanticData && !userChoseModeRef.current) {
@@ -372,19 +508,21 @@ export function SemanticAstLens({
 
   const { maxLeftCols, maxRightCols, maxUnifiedCols } = useMemo(() => {
     if (options.wordWrap) return { maxLeftCols: 0, maxRightCols: 0, maxUnifiedCols: 0 };
-    const tabWidth = options.showInvisibles ? 5 : 8;
     let left = 0;
     let right = 0;
     let unified = 0;
     for (const r of rows) {
       if (r.kind === 'split') {
-        const lw = r.left ? measureDisplayCols(r.left.Text, tabWidth) : 0;
+        const lw = r.left ? measureDisplayCols(r.left.Text, options.showInvisibles) : 0;
         if (r.left) left = Math.max(left, lw);
         if (r.right) {
-          right = Math.max(right, r.right === r.left ? lw : measureDisplayCols(r.right.Text, tabWidth));
+          right = Math.max(
+            right,
+            r.right === r.left ? lw : measureDisplayCols(r.right.Text, options.showInvisibles),
+          );
         }
       } else if (r.kind === 'expanded') {
-        const w = measureDisplayCols(r.text, tabWidth);
+        const w = measureDisplayCols(r.text, options.showInvisibles);
         if (options.sideBySide) {
           left = Math.max(left, w);
           right = Math.max(right, w);
@@ -392,53 +530,104 @@ export function SemanticAstLens({
           unified = Math.max(unified, w);
         }
       } else if (r.kind === 'line') {
-        unified = Math.max(unified, measureDisplayCols(r.line.Text, tabWidth));
+        unified = Math.max(unified, measureDisplayCols(r.line.Text, options.showInvisibles));
       }
     }
     return { maxLeftCols: left, maxRightCols: right, maxUnifiedCols: unified };
   }, [rows, options.wordWrap, options.sideBySide, options.showInvisibles]);
 
-  splitColsRef.current = { left: maxLeftCols, right: maxRightCols };
-  const isSplitNoWrap = !options.wordWrap && options.sideBySide && !isSemanticMode;
+  colsRef.current = { left: maxLeftCols, right: maxRightCols, unified: maxUnifiedCols };
+  rowsRef.current = rows;
+  sideBySideRef.current = options.sideBySide;
+  showInvisiblesRef.current = options.showInvisibles;
+  const isNoWrap = !options.wordWrap && !isSemanticMode;
 
-  const applySplitWidths = useCallback((el: HTMLElement) => {
-    const { left, right } = splitColsRef.current;
-    const { left: extraLeft, right: extraRight } = extraSplitPxRef.current;
-    el.style.setProperty(
-      '--g-split-left-min',
-      `calc(${left}ch + ${SPLIT_CELL_CHROME_PX + extraLeft}px)`,
-    );
-    el.style.setProperty(
-      '--g-split-right-min',
-      `calc(${right}ch + ${SPLIT_CELL_CHROME_PX + extraRight}px)`,
-    );
-    el.style.width = `max(100%, calc(${left + right}ch + ${SPLIT_CELL_CHROME_PX * 2 + extraLeft + extraRight}px))`;
+  const applyCanvasWidths = useCallback((el: HTMLElement) => {
+    if (sideBySideRef.current) {
+      const split = computeSplitWidths(colsRef.current, extraSplitPxRef.current, measuredPxRef.current);
+      el.style.setProperty('--g-split-left-min', split.leftMin);
+      el.style.setProperty('--g-split-right-min', split.rightMin);
+      el.style.width = split.width;
+      return;
+    }
+    el.style.width = computeUnifiedWidth(colsRef.current.unified, measuredPxRef.current.unified);
   }, []);
 
-  const measureSplitOverflow = useCallback(() => {
-    if (!isSplitNoWrap) return;
+  // Reconcile estimated ch widths against rendered inline Range bounds (expanding on overflow and shrinking on overestimate).
+  const measureCanvasWidths = useCallback(() => {
+    if (!isNoWrap) return;
     const el = contentRef.current;
     if (!el) return;
-    let addLeft = 0;
-    let addRight = 0;
-    for (const cell of el.querySelectorAll<HTMLElement>('.g-diff-split-cell')) {
-      const overflow = cell.scrollWidth - cell.clientWidth;
-      if (overflow < 0.5) continue;
-      const px = Math.ceil(overflow);
-      if (cell.classList.contains('g-diff-split-cell--left')) {
-        if (px > addLeft) addLeft = px;
-      } else if (cell.classList.contains('g-diff-split-cell--right')) {
-        if (px > addRight) addRight = px;
+    const probe = document.createRange();
+    const range = typeof probe.getBoundingClientRect === 'function' ? probe : null;
+    const currentRows = rowsRef.current;
+    const showInvisibles = showInvisiblesRef.current;
+    const measured = measuredPxRef.current;
+    let measuredChanged = false;
+    const record = (side: keyof MeasuredCanvas, text: string | undefined, codeEl: HTMLElement | null) => {
+      if (!text) return;
+      const px = measureCodeTextWidth(codeEl, range);
+      if (px <= 0) return;
+      const cols = measureDisplayCols(text, showInvisibles);
+      const cur = measured[side];
+      if (px > cur.px || cols > cur.maxCols) {
+        measured[side] = { px: Math.max(cur.px, px), maxCols: Math.max(cur.maxCols, cols) };
+        measuredChanged = true;
+        if (side !== 'unified' && px > cur.px) {
+          extraSplitPxRef.current[side] = 0;
+        }
+      }
+    };
+
+    if (sideBySideRef.current) {
+      if (range) {
+        for (const rowEl of el.querySelectorAll<HTMLElement>('.g-diff-split-row[data-index]')) {
+          const row = currentRows[Number(rowEl.dataset.index)];
+          if (!row) continue;
+          const leftText = row.kind === 'split' ? row.left?.Text : row.kind === 'expanded' ? row.text : undefined;
+          const rightText = row.kind === 'split' ? row.right?.Text : row.kind === 'expanded' ? row.text : undefined;
+          record('left', leftText, rowEl.querySelector<HTMLElement>('.g-diff-split-cell--left .g-diff-code'));
+          record('right', rightText, rowEl.querySelector<HTMLElement>('.g-diff-split-cell--right .g-diff-code'));
+        }
+      }
+      if (measuredChanged) {
+        applyCanvasWidths(el);
+        return;
+      }
+      let addLeft = 0;
+      let addRight = 0;
+      for (const cell of el.querySelectorAll<HTMLElement>('.g-diff-split-cell')) {
+        const overflow = cell.scrollWidth - cell.clientWidth;
+        if (overflow < 0.5) continue;
+        const px = Math.ceil(overflow);
+        if (cell.classList.contains('g-diff-split-cell--left')) {
+          if (px > addLeft) addLeft = px;
+        } else if (cell.classList.contains('g-diff-split-cell--right')) {
+          if (px > addRight) addRight = px;
+        }
+      }
+      if (addLeft >= 1 || addRight >= 1) {
+        extraSplitPxRef.current = {
+          left: extraSplitPxRef.current.left + addLeft,
+          right: extraSplitPxRef.current.right + addRight,
+        };
+        applyCanvasWidths(el);
+      }
+      return;
+    }
+
+    if (range) {
+      for (const rowEl of el.querySelectorAll<HTMLElement>('.g-diff-line[data-index]')) {
+        const row = currentRows[Number(rowEl.dataset.index)];
+        if (!row) continue;
+        const text = row.kind === 'line' ? row.line.Text : row.kind === 'expanded' ? row.text : undefined;
+        record('unified', text, rowEl.querySelector<HTMLElement>('.g-diff-code'));
       }
     }
-    if (addLeft >= 1 || addRight >= 1) {
-      extraSplitPxRef.current = {
-        left: extraSplitPxRef.current.left + addLeft,
-        right: extraSplitPxRef.current.right + addRight,
-      };
-      applySplitWidths(el);
+    if (measuredChanged) {
+      applyCanvasWidths(el);
     }
-  }, [isSplitNoWrap, applySplitWidths]);
+  }, [isNoWrap, applyCanvasWidths]);
 
   const moves: MovedBlock[] = diff.Structure?.Moves ?? [];
 
@@ -496,33 +685,65 @@ export function SemanticAstLens({
 
   useLayoutEffect(() => {
     extraSplitPxRef.current = { left: 0, right: 0 };
-    if (isSplitNoWrap && contentRef.current) {
-      applySplitWidths(contentRef.current);
+    measuredPxRef.current = emptyMeasuredCanvas();
+    if (isNoWrap && contentRef.current) {
+      applyCanvasWidths(contentRef.current);
     }
   }, [
     fileKey,
     diff,
+    rows,
     options.sideBySide,
     options.wordWrap,
     options.showInvisibles,
+    maxLeftCols,
+    maxRightCols,
+    maxUnifiedCols,
     dataMode,
-    isSplitNoWrap,
-    applySplitWidths,
+    isNoWrap,
+    applyCanvasWidths,
   ]);
 
   useLayoutEffect(() => {
-    measureSplitOverflow();
+    measureCanvasWidths();
   }, [
-    measureSplitOverflow,
+    measureCanvasWidths,
     visibleRangeKey,
-    rows.length,
+    rows,
     maxLeftCols,
     maxRightCols,
+    maxUnifiedCols,
     fileKey,
     diff,
     options.showInvisibles,
+    options.sideBySide,
     dataMode,
   ]);
+
+  // Preserve scrollLeft on same-file refreshes after split overflow sizing; reset on file/wrap/split change.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const prev = prevScrollModeRef.current;
+    const modeChanged =
+      prev.fileKey !== fileKey ||
+      prev.wordWrap !== options.wordWrap ||
+      prev.sideBySide !== options.sideBySide;
+    prevScrollModeRef.current = {
+      fileKey,
+      wordWrap: options.wordWrap,
+      sideBySide: options.sideBySide,
+    };
+    if (modeChanged) {
+      savedScrollLeftRef.current = 0;
+      if (el && el.scrollLeft !== 0) el.scrollLeft = 0;
+      return;
+    }
+    if (el && savedScrollLeftRef.current > 0) {
+      const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
+      const nextLeft = Math.min(savedScrollLeftRef.current, maxLeft);
+      if (el.scrollLeft !== nextLeft) el.scrollLeft = nextLeft;
+    }
+  }, [diff, fileKey, rows, options.wordWrap, options.sideBySide, maxLeftCols, maxRightCols, maxUnifiedCols]);
 
   useLayoutEffect(() => {
     virtualizer.measure();
@@ -560,7 +781,7 @@ export function SemanticAstLens({
           virtualizer.measure();
         }
       }
-      measureSplitOverflow();
+      measureCanvasWidths();
       scheduleSync();
     });
     ro.observe(el);
@@ -569,7 +790,7 @@ export function SemanticAstLens({
       if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
       ro.disconnect();
     };
-  }, [options.wordWrap, dataMode, hasVirtualContent, virtualizer, syncMinimapThumb, measureSplitOverflow]);
+  }, [options.wordWrap, dataMode, hasVirtualContent, virtualizer, syncMinimapThumb, measureCanvasWidths]);
 
   function jumpToMatch(nextIdx: number) {
     if (matches.length === 0) return;
@@ -887,6 +1108,7 @@ export function SemanticAstLens({
           style={{ flex: 1, minWidth: 0, overflow: 'auto' }}
           onScroll={(e) => {
             savedScrollTopRef.current = e.currentTarget.scrollTop;
+            savedScrollLeftRef.current = e.currentTarget.scrollLeft;
             syncMinimapThumb();
           }}
         >
@@ -920,11 +1142,27 @@ export function SemanticAstLens({
                       borderBottom: '1px solid var(--g-border)',
                     }}
                   >
-                    <span className={`g-badge ${badgeClass}`}>{status}</span>
-                    <span className="g-mono" style={{ fontWeight: 600 }}>
+                    <span className={`g-badge ${badgeClass}`} style={{ flexShrink: 0 }}>
+                      {status}
+                    </span>
+                    <span
+                      className="g-mono g-truncate"
+                      style={{ fontWeight: 600, flexShrink: 0, maxWidth: '45%' }}
+                      title={entry.Path}
+                    >
                       {entry.Path}
                     </span>
-                    <span className="g-mono g-truncate" style={{ color: 'var(--g-fg-2)' }}>
+                    <span
+                      className="g-mono"
+                      style={{
+                        color: 'var(--g-fg-2)',
+                        flex: 1,
+                        minWidth: 0,
+                        overflowX: 'auto',
+                        whiteSpace: 'pre',
+                        scrollbarWidth: 'thin',
+                      }}
+                    >
                       {status === 'modified' ? (
                         <>
                           <span className="g-cell-old">{entry.OldValue}</span>
@@ -956,19 +1194,26 @@ export function SemanticAstLens({
                 (options.wordWrap
                   ? { height: virtualizer.getTotalSize(), position: 'relative' }
                   : options.sideBySide
-                    ? {
-                        height: virtualizer.getTotalSize(),
-                        position: 'relative',
-                        minWidth: '100%',
-                        width: `max(100%, calc(${maxLeftCols + maxRightCols}ch + ${SPLIT_CELL_CHROME_PX * 2 + extraSplitPxRef.current.left + extraSplitPxRef.current.right}px))`,
-                        '--g-split-left-min': `calc(${maxLeftCols}ch + ${SPLIT_CELL_CHROME_PX + extraSplitPxRef.current.left}px)`,
-                        '--g-split-right-min': `calc(${maxRightCols}ch + ${SPLIT_CELL_CHROME_PX + extraSplitPxRef.current.right}px)`,
-                      }
+                    ? (() => {
+                        const split = computeSplitWidths(
+                          colsRef.current,
+                          extraSplitPxRef.current,
+                          measuredPxRef.current,
+                        );
+                        return {
+                          height: virtualizer.getTotalSize(),
+                          position: 'relative',
+                          minWidth: '100%',
+                          width: split.width,
+                          '--g-split-left-min': split.leftMin,
+                          '--g-split-right-min': split.rightMin,
+                        };
+                      })()
                     : {
                         height: virtualizer.getTotalSize(),
                         position: 'relative',
                         minWidth: '100%',
-                        width: `max(100%, calc(${maxUnifiedCols}ch + ${UNIFIED_LINE_CHROME_PX}px))`,
+                        width: computeUnifiedWidth(maxUnifiedCols, measuredPxRef.current.unified),
                       }) as CSSProperties
               }
             >

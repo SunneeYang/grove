@@ -18,12 +18,13 @@ import (
 )
 
 type diffCanvas struct {
-	enhancing, previewApplied bool
-	visibleHunks              []int
-	hiddenHunks               int
-	expandedGaps              map[int]int
-	gaps, splitGaps           map[int]contextGap
-	counts, splitCounts       []diffMarks
+	enhancing, previewApplied                           bool
+	visibleHunks                                        []int
+	hiddenHunks                                         int
+	expandedGaps                                        map[int]int
+	gaps, splitGaps                                     map[int]contextGap
+	counts, splitCounts                                 []diffMarks
+	maxLineTotal, maxSplitLeftTotal, maxSplitRightTotal int
 
 	semanticView   bool
 	semanticCursor int
@@ -210,17 +211,31 @@ func (m *app) rebuildDiffRows() {
 	}
 	s.counts = make([]diffMarks, len(s.lines)+1)
 	s.splitCounts = make([]diffMarks, len(s.splitRows)+1)
+	s.maxLineTotal, s.maxSplitLeftTotal, s.maxSplitRightTotal = 0, 0, 0
 	for i, l := range s.lines {
 		s.counts[i+1] = s.counts[i].with(l.Kind)
+		if l.Kind != model.DiffMeta {
+			s.maxLineTotal = updateDiffLineTotal(s.maxLineTotal, l, false, false)
+		}
 	}
 	hasSplitGaps := len(s.splitGaps) > 0
 	for i, r := range s.splitRows {
 		k := r.pair[0].Kind
+		isGap := false
 		if r.header != "" {
 			k = model.DiffMeta
 		} else if hasSplitGaps {
 			if _, ok := s.splitGaps[i]; ok {
 				k = model.DiffMeta
+				isGap = true
+			}
+		}
+		if r.header == "" && !isGap {
+			if r.pair[0].Kind != "" {
+				s.maxSplitLeftTotal = updateDiffLineTotal(s.maxSplitLeftTotal, r.pair[0], true, false)
+			}
+			if r.pair[1].Kind != "" {
+				s.maxSplitRightTotal = updateDiffLineTotal(s.maxSplitRightTotal, r.pair[1], true, true)
 			}
 		}
 		s.splitCounts[i+1] = s.splitCounts[i].with(k).with(r.pair[1].Kind)
@@ -290,6 +305,93 @@ const (
 	minSplitSideCols    = 36
 )
 
+func lineNumCols(n int) int {
+	if n < 10000 {
+		return 4
+	}
+	cols := 0
+	for n > 0 {
+		n /= 10
+		cols++
+	}
+	return cols
+}
+
+// updateDiffLineTotal tracks max(actual prefix width + expanded code width) so
+// 5+ digit "%4d" line numbers never under-count required horizontal scroll.
+func updateDiffLineTotal(cur int, l model.DiffLine, single, isRight bool) int {
+	var prefix int
+	if single {
+		n := l.OldLine
+		if isRight {
+			n = l.NewLine
+		}
+		prefix = lineNumCols(n) + 5
+	} else {
+		prefix = lineNumCols(l.OldLine) + lineNumCols(l.NewLine) + 6
+	}
+	text := l.Text
+	if text == "" && len(l.Tokens) > 0 {
+		var b strings.Builder
+		for _, tok := range l.Tokens {
+			b.WriteString(tok.Text)
+		}
+		text = b.String()
+	}
+	if prefix+len(text)*4 <= cur {
+		return cur
+	}
+	return max(cur, prefix+ansi.StringWidth(terminalText(text)))
+}
+
+func (m *app) maxDiffHorizontal() int {
+	s := &m.stage
+	if m.width <= 0 || !s.textDiff() || s.showSemantic() {
+		return 0
+	}
+	innerW := m.diffPaneInnerWidth()
+	if innerW <= 0 {
+		return 0
+	}
+	codeW := innerW
+	if innerW >= 48 && m.patchLineCount() > 0 {
+		codeW--
+	}
+	limit := 0
+	if s.splitDiff() {
+		if codeW >= 3 {
+			leftW := (codeW - splitDividerCols) / 2
+			rightW := codeW - splitDividerCols - leftW
+			limit = max(0, max(s.maxSplitLeftTotal-leftW, s.maxSplitRightTotal-rightW))
+		}
+	} else {
+		limit = max(0, s.maxLineTotal-codeW)
+	}
+	if s.movesOpen {
+		moveTotal := 0
+		for i, mv := range s.moves() {
+			if !s.moveExpanded[i] {
+				continue
+			}
+			for _, l := range mv.HunkLines {
+				moveTotal = updateDiffLineTotal(moveTotal, l, false, false)
+			}
+		}
+		limit = max(limit, moveTotal-innerW)
+	}
+	return limit
+}
+
+func (m *app) setDiffHorizontal(next int) {
+	m.stage.horizontal = clamp(next, 0, m.maxDiffHorizontal())
+}
+
+func (m *app) clampDiffHorizontal() {
+	if m.stage.horizontal > 0 {
+		m.setDiffHorizontal(m.stage.horizontal)
+	}
+}
+
 func splitSideCodeCols(diffInnerW int) int {
 	codeW := diffInnerW
 	if diffInnerW >= 48 {
@@ -353,6 +455,7 @@ func (m *app) setSplit(split bool) {
 		s.offset = marks[i]
 	}
 	m.rebuildDiffMatches(false)
+	m.clampDiffHorizontal()
 }
 
 func (m *app) nearestGap() int {
@@ -403,6 +506,7 @@ func (m *app) setAllGaps(expand bool) {
 	oldOffset := s.offset
 	clear(s.expandedGaps)
 	m.rebuildDiffRows()
+	m.clampDiffHorizontal()
 	if i := sort.SearchInts(before, oldOffset+1) - 1; i >= 0 {
 		m.setPatchOffset(s.marks()[i] + min(oldOffset-before[i], len(s.patch.Hunks[s.visibleHunks[i]].Lines)))
 	} else {
@@ -468,9 +572,9 @@ func (m *app) patchKey(k string) tea.Cmd {
 	}
 	switch k {
 	case "left":
-		s.horizontal = max(0, s.horizontal-8)
+		m.setDiffHorizontal(s.horizontal - 8)
 	case "right":
-		s.horizontal += 8
+		m.setDiffHorizontal(s.horizontal + 8)
 	case "^":
 		s.horizontal = 0
 	case "V":
@@ -501,6 +605,7 @@ func (m *app) patchKey(k string) tea.Cmd {
 	case "m":
 		if len(s.moves()) != 0 {
 			s.movesOpen = !s.movesOpen
+			m.clampDiffHorizontal()
 		}
 	case "e":
 		m.expandGap(m.nearestGap())

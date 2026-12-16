@@ -9,8 +9,10 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	groveapp "grove/internal/app"
 	"grove/internal/app/remotepath"
@@ -630,16 +632,91 @@ func defaultText(value, fallback string) string {
 	return value
 }
 
-// Escape control characters before Git-derived text reaches the terminal.
+// Escape control characters and expand tabs to 4-column stops before Git-derived text reaches the terminal.
 func terminalText(text string) string {
-	text = strings.ReplaceAll(text, "\t", "    ")
-	return strings.Map(func(r rune) rune {
-		switch {
-		case r == '\n' || r == '\r':
-			return '↵'
-		case unicode.IsControl(r):
-			return '�'
+	out, _ := terminalTextAt(text, 0)
+	return out
+}
+
+func terminalTextAt(text string, col int) (string, int) {
+	plain := true
+	for i := 0; i < len(text); i++ {
+		if b := text[i]; b < 0x20 || b >= 0x7f {
+			plain = false
+			break
 		}
-		return r
-	}, text)
+	}
+	if plain {
+		return text, col + len(text)
+	}
+	text = sanitizeUTF8(text)
+	var b strings.Builder
+	b.Grow(len(text))
+	state := -1
+	for rest := text; len(rest) > 0; {
+		var cluster string
+		var width int
+		cluster, rest, width, state = ansi.FirstGraphemeCluster(rest, state)
+		if len(cluster) == 1 {
+			switch c := cluster[0]; {
+			case c == '\t':
+				n := 4 - col%4
+				b.WriteString("    "[:n])
+				col += n
+			case c == '\n' || c == '\r':
+				b.WriteRune('↵')
+				col++
+			case c < 0x20 || c == 0x7f:
+				b.WriteRune(utf8.RuneError)
+				col++
+			default:
+				b.WriteByte(c)
+				col++
+			}
+			continue
+		}
+		if strings.IndexFunc(cluster, unicode.IsControl) >= 0 {
+			for _, r := range cluster {
+				switch {
+				case r == '\t':
+					n := 4 - col%4
+					b.WriteString("    "[:n])
+					col += n
+				case r == '\n' || r == '\r':
+					b.WriteRune('↵')
+					col++
+				case unicode.IsControl(r):
+					b.WriteRune(utf8.RuneError)
+					col++
+				default:
+					b.WriteRune(r)
+					col += ansi.StringWidth(string(r))
+				}
+			}
+			continue
+		}
+		b.WriteString(cluster)
+		col += width
+	}
+	return b.String(), col
+}
+
+// sanitizeUTF8 replaces each invalid UTF-8 byte individually (matching strings.Map / range)
+// before grapheme segmentation so col and ansi.StringWidth agree and output stays valid UTF-8.
+func sanitizeUTF8(text string) string {
+	if utf8.ValidString(text) {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			b.WriteRune(utf8.RuneError)
+		} else {
+			b.WriteString(text[i : i+size])
+		}
+		i += size
+	}
+	return b.String()
 }

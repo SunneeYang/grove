@@ -344,6 +344,7 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.diffModeManual && m.cfg.UI.DiffMode == config.DiffAuto {
 			m.setSplit(m.defaultSplitForWidth())
 		}
+		m.clampDiffHorizontal()
 	case tea.KeyMsg:
 		if m.dialog == nil {
 			clear(m.viewports[:])
@@ -687,9 +688,11 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 		}
 	case "z":
 		m.zoom = !m.zoom
+		m.clampDiffHorizontal()
 	case "esc":
 		if m.zoom {
 			m.zoom = false
+			m.clampDiffHorizontal()
 			return nil
 		}
 		if m.focus == paneStage {

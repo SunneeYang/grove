@@ -1,3 +1,6 @@
 package views
 
-var DecodeMobileImage = decodeMobileImage
+var (
+	DecodeMobileImage             = decodeMobileImage
+	VerticalDominantScrollHandler = verticalDominantScrollHandler
+)

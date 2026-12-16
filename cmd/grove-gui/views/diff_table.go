@@ -16,9 +16,11 @@ import (
 	"grove/internal/core/model"
 )
 
-func tableDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Actions, activeSheet *ui.Signal[string]) {
+func tableDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Actions, read func() *ViewModel, activeSheet *ui.Signal[string], raw *ui.Signal[int]) {
 	table := diff.Table
-	raw := ui.NewSignal(0)
+	if raw == nil {
+		raw = ui.NewSignal(0)
+	}
 	first := slices.IndexFunc(table.Sheets, func(sheet model.TableSheetDiff) bool { return sheet.Status != "=" })
 	selected := slices.IndexFunc(table.Sheets, func(sheet model.TableSheetDiff) bool { return sheet.Name == activeSheet.Peek() })
 	if selected < 0 {
@@ -33,8 +35,8 @@ func tableDiffView(p theme.Palette, vm ViewModel, diff *model.FileDiff, act Acti
 		segmentedControl(func() theme.Palette { return cp }, []string{"Table", "Raw Text"}, raw.Get, false, raw.Set).Style(s.Padding(1))
 	}
 	ui.DynamicOn(raw.Get, func(mode int) {
-		if mode == 1 {
-			textDiffViewWithExtra(p, vm, diff, act, nil, nil, nil, nil, modeToggle)
+		if mode == 1 && len(diff.Hunks) > 0 {
+			textDiffViewWithExtra(p, vm, diff, act, read, nil, nil, nil, modeToggle)
 			return
 		}
 		var controls func()

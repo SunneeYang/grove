@@ -204,6 +204,7 @@ func (m *app) toggleMove(i int) {
 	}
 	s.moveCursor, s.moveOffset = i, 0
 	s.moveExpanded[i] = !s.moveExpanded[i]
+	m.clampDiffHorizontal()
 }
 
 func (m *app) renderMoveRow(row moveRow, w int) string {

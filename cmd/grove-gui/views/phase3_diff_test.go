@@ -12,6 +12,7 @@ import (
 	"grove/cmd/grove-gui/theme"
 	"grove/internal/core/model"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -661,4 +662,703 @@ func TestDiffWordWrapExpandsRowHeight(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDiffHorizontalScroll(t *testing.T) {
+	p := theme.Dark()
+	longLeft := "LEFT_" + strings.Repeat("abcdefghij", 18) + "_LEND"
+	longRight := "RIGHT_" + strings.Repeat("0123456789", 18) + "_REND"
+
+	t.Run("side-by-side keeps divider and scrolls synced", func(t *testing.T) {
+		diff := &model.FileDiff{
+			Path:   "pkg/wide.go",
+			Status: "M",
+			Hunks: []model.DiffHunk{{
+				Header:   "@@ -1,1 +1,1 @@",
+				OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+				Lines: []model.DiffLine{
+					{Kind: model.DiffDeletion, OldLine: 11, Text: longLeft},
+					{Kind: model.DiffAddition, NewLine: 22, Text: longRight},
+				},
+			}},
+		}
+		vm := sampleViewModel()
+		vm.SideBySide, vm.WordWrap = true, false
+		vm.CurrentDiff = diff
+		state := ui.NewSignal(&vm)
+		tt := ui.NewTester(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				ui.Themed(p.UITheme()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					liveDiffView(state.Get, theme.Dark, Actions{})
+				})
+			})
+		}, 600, 320)
+		tt.Frame()
+
+		leftBefore, okL := tt.Find(longLeft)
+		rightBefore, okR := tt.Find(longRight)
+		gutterBefore, okG := tt.Find("22")
+		if !okL || !okR || !okG {
+			t.Fatalf("missing split elements: okL=%v okR=%v okG=%v", okL, okR, okG)
+		}
+		if gutterBefore.X < 280 || gutterBefore.X > 310 {
+			t.Fatalf("right gutter X = %v, want centered near 295-300 (not pushed off-screen)", gutterBefore.X)
+		}
+
+		pt := ui.Point{X: 180, Y: leftBefore.Center().Y}
+		// Vertical-dominant diagonal jitter must not scroll horizontally.
+		tt.Scroll(pt, 2, 40)
+		if got, _ := tt.Find(longLeft); got.X != leftBefore.X {
+			t.Fatalf("vertical-dominant jitter moved left X from %v to %v", leftBefore.X, got.X)
+		}
+
+		// Horizontal wheel/trackpad scrolls both halves equally while keeping gutters pinned.
+		tt.Scroll(pt, 120, 0)
+		leftAfter, _ := tt.Find(longLeft)
+		rightAfter, _ := tt.Find(longRight)
+		gutterAfter, _ := tt.Find("22")
+		if leftAfter.X != leftBefore.X-120 || rightAfter.X != rightBefore.X-120 {
+			t.Fatalf("after dx=120: left %v->%v, right %v->%v, want -120 each", leftBefore.X, leftAfter.X, rightBefore.X, rightAfter.X)
+		}
+		if gutterAfter.X != gutterBefore.X {
+			t.Fatalf("right gutter moved from %v to %v while scrolling code", gutterBefore.X, gutterAfter.X)
+		}
+
+		// Shift+wheel scrolls horizontally too.
+		tt.HoldModifiers(ui.Shift)
+		tt.Scroll(pt, 0, 80)
+		tt.HoldModifiers(0)
+		if got, _ := tt.Find(longLeft); got.X != leftAfter.X-80 {
+			t.Fatalf("after Shift+dy=80: left X = %v, want %v", got.X, leftAfter.X-80)
+		}
+
+		// Left/Right arrow keys scroll when pane is clicked.
+		tt.ClickAt(pt)
+		tt.Key(0, ui.KeyRight)
+		afterKey, _ := tt.Find(longLeft)
+		if afterKey.X >= leftAfter.X-80 {
+			t.Fatalf("after KeyRight: left X = %v, want < %v", afterKey.X, leftAfter.X-80)
+		}
+
+		// Scrollbar appears at bottom and dragging it returns toward start.
+		bar, okBar := tt.AccessByRole(ui.RoleScroll, "Horizontal diff scrollbar")
+		if !okBar || bar.Bounds.H < 8 {
+			t.Fatalf("horizontal scrollbar bounds = %+v (ok=%v), want visible height >= 8", bar.Bounds, okBar)
+		}
+		// Scroll to far end and verify it stops with the line tail inside the right pane.
+		tt.Scroll(pt, 5000, 0)
+		farRight, _ := tt.Find(longRight)
+		if farRight.X >= rightBefore.X-1000 || farRight.X+farRight.W > 590 {
+			t.Fatalf("far right scroll = %+v (before=%+v), want tail reachable inside 590px", farRight, rightBefore)
+		}
+
+		// Dragging the bottom horizontal scrollbar thumb back toward the left scrolls back.
+		bar, _ = tt.AccessByRole(ui.RoleScroll, "Horizontal diff scrollbar")
+		tt.Drag(ui.Point{X: float32(bar.Bounds.X+bar.Bounds.W) - 10, Y: float32(bar.Bounds.Y + bar.Bounds.H/2)},
+			ui.Point{X: float32(bar.Bounds.X) + 10, Y: float32(bar.Bounds.Y + bar.Bounds.H/2)})
+		tt.Frame()
+		if dragged, _ := tt.Find(longLeft); dragged.X <= farRight.X-rightBefore.X+leftBefore.X+100 {
+			t.Fatalf("dragging scrollbar left did not scroll back: left X = %v", dragged.X)
+		}
+
+		// Toggling back to Unified and then Side-by-Side resets horizontal offset.
+		next := vm
+		next.SideBySide = false
+		state.Set(&next)
+		tt.Frame()
+		next2 := next
+		next2.SideBySide = true
+		state.Set(&next2)
+		tt.Frame()
+		if resetLeft, _ := tt.Find(longLeft); resetLeft.X != leftBefore.X {
+			t.Fatalf("after toggling side-by-side: left X = %v, want %v", resetLeft.X, leftBefore.X)
+		}
+	})
+
+	t.Run("side-by-side short lines hide scrollbar", func(t *testing.T) {
+		diff := &model.FileDiff{
+			Path:   "pkg/short.go",
+			Status: "M",
+			Hunks:  []model.DiffHunk{{Header: "@@ -1,1 +1,1 @@", OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1, Lines: []model.DiffLine{{Kind: model.DiffAddition, NewLine: 1, Text: "short"}}}},
+		}
+		vm := sampleViewModel()
+		vm.SideBySide, vm.WordWrap = true, false
+		vm.CurrentDiff = diff
+		tt := ui.NewTester(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				ui.Themed(p.UITheme()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					DiffView(p, vm, Actions{})
+				})
+			})
+		}, 600, 320)
+		tt.Frame()
+		if bar, ok := tt.AccessByRole(ui.RoleScroll, "Horizontal diff scrollbar"); ok && bar.Bounds.H > 0 {
+			t.Fatalf("short split diff showed horizontal scrollbar: %+v", bar.Bounds)
+		}
+	})
+
+	t.Run("unified narrow viewport and tabbed line scroll", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			width float32
+			text  string
+		}{
+			{"narrow_300", 300, strings.Repeat("abcdefghij", 4)},
+			{"tabs_420", 420, strings.Repeat("\t", 20) + "TAB_TAIL"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				diff := &model.FileDiff{
+					Path:   "pkg/u.go",
+					Status: "M",
+					Hunks:  []model.DiffHunk{{Header: "@@ -1,1 +1,1 @@", OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1, Lines: []model.DiffLine{{Kind: model.DiffAddition, NewLine: 1, Text: tc.text}}}},
+				}
+				vm := sampleViewModel()
+				vm.SideBySide, vm.WordWrap = false, false
+				vm.CurrentDiff = diff
+				tt := ui.NewTester(func() {
+					ui.Themed(p.UITheme()).Children(func() { DiffView(p, vm, Actions{}) })
+				}, tc.width, 320)
+				before, ok := tt.Find(tc.text)
+				if !ok {
+					t.Fatal("text not found")
+				}
+				tt.Scroll(ui.Point{X: tc.width / 2, Y: before.Center().Y}, 200, 0)
+				if after, _ := tt.Find(tc.text); after.X >= before.X {
+					t.Fatalf("unified %s did not scroll: before=%v after=%v", tc.name, before.X, after.X)
+				}
+			})
+		}
+	})
+
+	distinctAndInk := func(img *image.RGBA, r ui.Rect) (colors, ink int) {
+		seen := map[color.RGBA]int{}
+		b := img.Bounds()
+		x0, y0 := max(b.Min.X, int(r.X)), max(b.Min.Y, int(r.Y))
+		x1, y1 := min(b.Max.X, int(r.X+r.W)), min(b.Max.Y, int(r.Y+r.H))
+		for y := y0; y < y1; y++ {
+			for x := x0; x < x1; x++ {
+				seen[img.RGBAAt(x, y)]++
+			}
+		}
+		var bg color.RGBA
+		var bgCount int
+		for c, n := range seen {
+			if n > bgCount {
+				bg, bgCount = c, n
+			}
+		}
+		for c, n := range seen {
+			if c != bg {
+				ink += n
+			}
+		}
+		return len(seen), ink
+	}
+
+	t.Run("split stays painted past one viewport and copies scrolled tail", func(t *testing.T) {
+		ctxLine := "CTX_" + strings.Repeat("ctx0123456", 18) + "_CEND"
+		tokLeft := []model.HighlightToken{
+			{Text: "LEFT_", Type: "keyword"},
+			{Text: strings.Repeat("abcdefghij", 18), Type: "string"},
+			{Text: "_LEND", Type: "number", Changed: true},
+		}
+		tokRight := []model.HighlightToken{
+			{Text: "RIGHT_", Type: "keyword"},
+			{Text: strings.Repeat("0123456789", 18), Type: "string"},
+			{Text: "_REND", Type: "number", Changed: true},
+		}
+		diff := &model.FileDiff{
+			Path:     "pkg/paint.go",
+			Status:   "M",
+			OldLines: []string{ctxLine, longLeft},
+			NewLines: []string{ctxLine, longRight},
+			Hunks: []model.DiffHunk{{
+				Header:   "@@ -2,2 +2,2 @@",
+				OldStart: 2, OldCount: 2, NewStart: 2, NewCount: 2,
+				Lines: []model.DiffLine{
+					{Kind: model.DiffDeletion, OldLine: 2, Text: longLeft},
+					{Kind: model.DiffAddition, NewLine: 2, Text: longRight},
+					{Kind: model.DiffDeletion, OldLine: 3, Text: longLeft, Tokens: tokLeft},
+					{Kind: model.DiffAddition, NewLine: 3, Text: longRight, Tokens: tokRight},
+				},
+			}},
+		}
+		for _, invis := range []bool{false, true} {
+			t.Run(fmt.Sprintf("invisibles=%v", invis), func(t *testing.T) {
+				vm := sampleViewModel()
+				vm.SideBySide, vm.WordWrap, vm.ShowInvisibles = true, false, invis
+				vm.CurrentDiff = diff
+				diffCtx := ui.NewSignal(diffContextState{Lines: defaultDiffContext, FullFile: true})
+				state := ui.NewSignal(&vm)
+				tt := ui.NewTester(func() {
+					ui.Themed(p.UITheme()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+						diffView(p, *state.Get(), Actions{}, state.Get, ui.NewSignal(""), ui.NewSignal(0), nil, diffCtx)
+					})
+				}, 600, 350)
+				tt.Frame()
+
+				suffix := ""
+				if invis {
+					suffix = "¶"
+				}
+				rowPlain, okP := tt.Find(longLeft + suffix)
+				rowCtx, okC := tt.Find(ctxLine + suffix)
+				if !okP || !okC {
+					t.Fatalf("missing rows: okP=%v okC=%v", okP, okC)
+				}
+				pt := ui.Point{X: 180, Y: rowPlain.Center().Y}
+				// Scroll past one full ~235px code viewport.
+				tt.Scroll(pt, 300, 0)
+				img := tt.Image()
+				for _, r := range []struct {
+					name string
+					rect ui.Rect
+				}{
+					{"plain-left-300", ui.Rect{X: 60, Y: rowPlain.Y, W: 220, H: rowPlain.H}},
+					{"plain-right-300", ui.Rect{X: 360, Y: rowPlain.Y, W: 220, H: rowPlain.H}},
+					{"tok-left-300", ui.Rect{X: 60, Y: rowPlain.Y + p.DiffLineHeight, W: 220, H: rowPlain.H}},
+					{"tok-right-300", ui.Rect{X: 360, Y: rowPlain.Y + p.DiffLineHeight, W: 220, H: rowPlain.H}},
+					{"ctx-left-300", ui.Rect{X: 60, Y: rowCtx.Y, W: 220, H: rowCtx.H}},
+					{"ctx-right-300", ui.Rect{X: 360, Y: rowCtx.Y, W: 220, H: rowCtx.H}},
+				} {
+					colors, ink := distinctAndInk(img, r.rect)
+					t.Logf("%s: colors=%d ink=%d", r.name, colors, ink)
+					if colors < 2 || ink < 20 {
+						t.Fatalf("%s went blank after dx=300: colors=%d ink=%d rect=%+v", r.name, colors, ink, r.rect)
+					}
+				}
+				// Scroll to far end and verify ink + bounds + Cmd+C tail copy.
+				tt.Scroll(pt, 5000, 0)
+				imgFar := tt.Image()
+				if colors, ink := distinctAndInk(imgFar, ui.Rect{X: 360, Y: rowPlain.Y, W: 220, H: rowPlain.H}); colors < 2 || ink < 20 {
+					t.Fatalf("right pane blank at far end: colors=%d ink=%d", colors, ink)
+				} else {
+					t.Logf("far-right: colors=%d ink=%d", colors, ink)
+				}
+				if colors, ink := distinctAndInk(imgFar, ui.Rect{X: 60, Y: rowPlain.Y, W: 220, H: rowPlain.H}); colors < 2 || ink < 20 {
+					t.Fatalf("left pane blank at far end: colors=%d ink=%d", colors, ink)
+				} else {
+					t.Logf("far-left: colors=%d ink=%d", colors, ink)
+				}
+				tt.Drag(ui.Point{X: 380, Y: rowPlain.Center().Y}, ui.Point{X: 580, Y: rowPlain.Center().Y})
+				tt.SetClipboard("")
+				tt.Key(ui.Cmd, ui.KeyC)
+				if got := tt.Clipboard(); !strings.Contains(got, "_REND") {
+					t.Fatalf("copied right tail after scroll = %q, want suffix _REND", got)
+				}
+			})
+		}
+	})
+
+	t.Run("wide CJK tabs invisibles and emoji reach tail", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			text  string
+			tail  string
+			invis bool
+		}{
+			{"cjk_tab_off", strings.Repeat("中\t", 65) + "RIGHT_END", "RIGHT_END", false},
+			{"cjk_tab_on", strings.Repeat("中\t", 65) + "RIGHT_END", "RIGHT_END", true},
+			{"emoji_off", strings.Repeat("🚀", 90) + "END", "END", false},
+			{"emoji_on", strings.Repeat("🚀", 90) + "END", "END", true},
+		}
+		for _, tc := range cases {
+			for _, split := range []bool{false, true} {
+				mode := "unified"
+				if split {
+					mode = "split"
+				}
+				t.Run(tc.name+"/"+mode, func(t *testing.T) {
+					diff := &model.FileDiff{
+						Path:   "pkg/wide.go",
+						Status: "M",
+						Hunks: []model.DiffHunk{{
+							Header:   "@@ -1,1 +1,1 @@",
+							OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+							Lines: []model.DiffLine{{Kind: model.DiffAddition, NewLine: 1, Text: tc.text}},
+						}},
+					}
+					vm := sampleViewModel()
+					vm.SideBySide, vm.WordWrap, vm.ShowInvisibles = split, false, tc.invis
+					vm.CurrentDiff = diff
+					tt := ui.NewTester(func() {
+						ui.Themed(p.UITheme()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+							DiffView(p, vm, Actions{})
+						})
+					}, 600, 320)
+					tt.Frame()
+					var matchedText string
+					var beforeRect ui.Rect
+					for _, txt := range tt.Texts() {
+						if strings.Contains(txt, tc.tail) {
+							matchedText = txt
+							beforeRect, _ = tt.Find(txt)
+							break
+						}
+					}
+					if matchedText == "" {
+						t.Fatalf("line containing %q not found", tc.tail)
+					}
+					lineY := beforeRect.Center().Y
+					tt.Scroll(ui.Point{X: 300, Y: lineY}, 20000, 0)
+					tt.Frame()
+					afterRect, _ := tt.Find(matchedText)
+					startX := float32(120)
+					if split {
+						startX = 360
+					}
+					tt.Drag(ui.Point{X: startX, Y: lineY}, ui.Point{X: 585, Y: lineY})
+					tt.SetClipboard("")
+					tt.Key(ui.Cmd, ui.KeyC)
+					colors, ink := distinctAndInk(tt.Image(), ui.Rect{X: startX, Y: afterRect.Y, W: 585 - startX, H: afterRect.H})
+					t.Logf("%s/%s: before.W=%.1f after.X=%.1f afterRight=%.1f colors=%d ink=%d", tc.name, mode, beforeRect.W, afterRect.X, afterRect.X+afterRect.W, colors, ink)
+					if colors < 2 || ink < 20 {
+						t.Fatalf("%s %s blank at max scroll: colors=%d ink=%d", tc.name, mode, colors, ink)
+					}
+					if got := tt.Clipboard(); !strings.Contains(got, tc.tail) {
+						t.Fatalf("%s %s max-scroll drag copy = %q, missing tail %q (before=%+v after=%+v)", tc.name, mode, got, tc.tail, beforeRect, afterRect)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("image 100 percent scrolls horizontally", func(t *testing.T) {
+		var buf bytes.Buffer
+		_ = png.Encode(&buf, image.NewNRGBA(image.Rect(0, 0, 2, 2)))
+		side := &model.ImageSide{Width: 1100, Height: 520, Format: "png", Data: buf.Bytes(), ByteSize: int64(buf.Len())}
+		vm := sampleViewModel()
+		vm.CurrentDiff = &model.FileDiff{
+			Kind: model.DiffKindImage, Path: "banner.png", Status: "M",
+			Image: &model.ImageDiff{Old: side, New: side, DiffPNG: buf.Bytes(), TotalPixels: 4, ChangedPixels: 1},
+		}
+		tt := ui.NewTester(func() {
+			ui.Themed(p.UITheme()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				DiffView(p, vm, Actions{})
+			})
+		}, 400, 300)
+		tt.Frame()
+		v6Click(t, tt, "Actual pixel size")
+		tt.Frame()
+		// Small 86x50 image stays centered in all three 100% modes and does not scroll.
+		small := &model.ImageSide{Width: 86, Height: 50, Format: "png", Data: buf.Bytes(), ByteSize: int64(buf.Len())}
+		smallVM := sampleViewModel()
+		smallVM.CurrentDiff = &model.FileDiff{
+			Kind: model.DiffKindImage, Path: "icon.png", Status: "M",
+			Image: &model.ImageDiff{Old: small, New: small, DiffPNG: buf.Bytes(), TotalPixels: 4, ChangedPixels: 1},
+		}
+		smallTT := ui.NewTester(func() {
+			ui.Themed(p.UITheme()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				DiffView(p, smallVM, Actions{})
+			})
+		}, 400, 300)
+		smallTT.Frame()
+		v6Click(t, smallTT, "Actual pixel size")
+		smallTT.Frame()
+		for _, mode := range []struct {
+			tab, imgLabel string
+			wantX         float32
+		}{
+			{"", "Before image", 59},
+			{"Onion Skin", "After image", 157},
+			{"Pixel Diff", "Pixel difference image", 157},
+		} {
+			if mode.tab != "" {
+				v6Click(t, smallTT, mode.tab)
+				smallTT.Frame()
+			}
+			before, ok := smallTT.Find(mode.imgLabel)
+			if !ok {
+				t.Fatalf("small mode %q: missing %s", mode.tab, mode.imgLabel)
+			}
+			if before.X < mode.wantX-1 || before.X > mode.wantX+1 || before.Y < 80 {
+				t.Fatalf("small mode %q: expected centered near X=%.0f (Y>=80), got %+v", mode.tab, mode.wantX, before)
+			}
+			smallTT.Scroll(before.Center(), 500, 500)
+			smallTT.Frame()
+			if after, _ := smallTT.Find(mode.imgLabel); after.X != before.X || after.Y != before.Y {
+				t.Fatalf("small mode %q: scrolled unexpectedly %+v -> %+v", mode.tab, before, after)
+			}
+			t.Logf("small image 100%% mode=%q: X=%.1f Y=%.1f", mode.tab, before.X, before.Y)
+		}
+
+		// Large 1100x520 image starts at the left edge and scrolls horizontally in all three 100% modes.
+		for _, mode := range []struct {
+			tab, imgLabel string
+		}{
+			{"", "Before image"},
+			{"Onion Skin", "After image"},
+			{"Pixel Diff", "Pixel difference image"},
+		} {
+			if mode.tab != "" {
+				v6Click(t, tt, mode.tab)
+				tt.Frame()
+			}
+			before, ok := tt.Find(mode.imgLabel)
+			if !ok {
+				t.Fatalf("mode %q: missing %s", mode.tab, mode.imgLabel)
+			}
+			pt := ui.Point{X: max(before.X+40, 100), Y: min(before.Y+40, 240)}
+			if mode.tab != "" {
+				pt = ui.Point{X: 200, Y: 200}
+			}
+			tt.Scroll(pt, 9000, 0)
+			tt.Frame()
+			after, _ := tt.Find(mode.imgLabel)
+			if after.X >= before.X-100 {
+				t.Fatalf("mode %q: 100%% image did not scroll horizontally: before=%+v after=%+v", mode.tab, before, after)
+			}
+			if before.X < 0 {
+				t.Fatalf("mode %q: 100%% image started off-left at X=%v", mode.tab, before.X)
+			}
+			t.Logf("image 100%% mode=%q: X %.1f -> %.1f", mode.tab, before.X, after.X)
+		}
+	})
+
+	t.Run("table raw text reacts to side-by-side and survives word-wrap", func(t *testing.T) {
+		vm := sampleViewModel()
+		vm.SelectedFilePath = "data.csv"
+		vm.SideBySide, vm.WordWrap = true, false
+		vm.CurrentDiff = &model.FileDiff{
+			Kind: model.DiffKindTable, Path: "data.csv", Status: "M",
+			Table: &model.TableDiff{Sheets: []model.TableSheetDiff{{Name: "Sheet1", Status: "M", Columns: []model.TableColumn{{Name: "a"}}}}},
+			Hunks: []model.DiffHunk{{
+				Header: "@@ -1,1 +1,1 @@", OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1,
+				Lines: []model.DiffLine{{Kind: model.DiffAddition, NewLine: 1, Text: longRight}},
+			}},
+		}
+		state := ui.NewSignal(&vm)
+		tt := ui.NewTester(func() {
+			ui.Themed(p.UITheme()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				liveDiffView(state.Get, theme.Dark, Actions{})
+			})
+		}, 600, 320)
+		tt.Frame()
+		v6Click(t, tt, "Raw Text")
+		tt.Frame()
+		if !tt.HasText(longRight) {
+			t.Fatal("Raw Text did not render raw diff line")
+		}
+		if bar, ok := tt.AccessByRole(ui.RoleScroll, "Horizontal diff scrollbar"); !ok || bar.Bounds.H < 8 {
+			t.Fatalf("expected split scrollbar in Raw Text: ok=%v bounds=%+v", ok, bar.Bounds)
+		}
+		// Toggling SideBySide live switches Raw Text to Unified without leaving split scrollbar.
+		next := vm
+		next.SideBySide = false
+		state.Set(&next)
+		tt.Frame()
+		if bar, ok := tt.AccessByRole(ui.RoleScroll, "Horizontal diff scrollbar"); ok && bar.Bounds.H > 0 {
+			t.Fatalf("split scrollbar stayed visible after SideBySide=false: %+v", bar.Bounds)
+		}
+		// Toggling WordWrap triggers liveDiffView rebuild; Raw Text tab must persist.
+		next2 := next
+		next2.WordWrap = true
+		state.Set(&next2)
+		tt.Frame()
+		if !tt.HasText(longRight) {
+			t.Fatal("Raw Text reset back to Table after WordWrap toggle")
+		}
+		// Selecting another file resets tableRaw back to Table.
+		next3 := next2
+		next3.SelectedFilePath = "other.csv"
+		next3.DiffRevision++
+		state.Set(&next3)
+		tt.Frame()
+		if tt.HasText(longRight) {
+			t.Fatal("Raw Text did not reset to Table on file selection change")
+		}
+	})
+
+	t.Run("tab focuses read-only diff and unified filters diagonal jitter", func(t *testing.T) {
+		lines := make([]model.DiffLine, 40)
+		for i := range lines {
+			lines[i] = model.DiffLine{Kind: model.DiffContext, OldLine: i + 1, NewLine: i + 1, Text: fmt.Sprintf("L%02d_%s", i, longRight)}
+		}
+		diff := &model.FileDiff{
+			Path:   "pkg/ro.go",
+			Status: "M",
+			Hunks:  []model.DiffHunk{{Header: "@@ -1,40 +1,40 @@", OldStart: 1, OldCount: 40, NewStart: 1, NewCount: 40, Lines: lines}},
+		}
+		for _, split := range []bool{false, true} {
+			vm := sampleViewModel()
+			vm.SideBySide, vm.WordWrap = split, false
+			vm.CurrentDiff = diff
+			tt := ui.NewTester(func() {
+				ui.Themed(p.UITheme()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					DiffView(p, vm, Actions{})
+				})
+			}, 600, 260)
+			tt.Frame()
+			first, ok := tt.Find(lines[0].Text)
+			if !ok {
+				t.Fatal("first line missing")
+			}
+			moved := false
+			for range 12 {
+				tt.Key(0, ui.KeyTab)
+				tt.Key(0, ui.KeyRight)
+				if cur, ok := tt.Find(lines[0].Text); ok && cur.X < first.X {
+					moved = true
+					break
+				}
+			}
+			if !moved {
+				t.Fatalf("split=%v: Tab + KeyRight never scrolled read-only diff horizontally", split)
+			}
+		}
+
+		// Opening FindBar keeps arrow keys inside the query input instead of scrolling the diff.
+		findVM := sampleViewModel()
+		findVM.SideBySide, findVM.WordWrap = true, false
+		findVM.CurrentDiff = diff
+		findTT := ui.NewTester(func() {
+			ui.Themed(p.UITheme()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				DiffView(p, findVM, Actions{})
+			})
+		}, 600, 260)
+		findTT.Frame()
+		beforeFind, _ := findTT.Find(lines[0].Text)
+		v6Click(t, findTT, "Find in diff")
+		findTT.Type("L00")
+		findTT.Key(0, ui.KeyLeft)
+		findTT.Key(0, ui.KeyRight)
+		if afterFind, _ := findTT.Find(lines[0].Text); afterFind.X != beforeFind.X {
+			t.Fatalf("FindBar arrow keys scrolled diff: %v -> %v", beforeFind.X, afterFind.X)
+		}
+
+		// Unified vertical-dominant diagonal jitter must scroll vertically without shifting X.
+		vm := sampleViewModel()
+		vm.SideBySide, vm.WordWrap = false, false
+		vm.CurrentDiff = diff
+		tt := ui.NewTester(func() {
+			ui.Themed(p.UITheme()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				DiffView(p, vm, Actions{})
+			})
+		}, 600, 220)
+		tt.Frame()
+		before, _ := tt.Find(lines[0].Text)
+		tt.Scroll(ui.Point{X: 250, Y: before.Center().Y + 20}, 1, 50)
+		if after, ok := tt.Find(lines[0].Text); ok {
+			if after.X != before.X {
+				t.Fatalf("unified diagonal jitter shifted X from %v to %v", before.X, after.X)
+			}
+			if after.Y >= before.Y {
+				t.Fatalf("unified diagonal jitter did not scroll vertically: before=%v after=%v", before.Y, after.Y)
+			}
+		}
+	})
+
+	t.Run("unrelated VM update preserves off-screen measured width and scroll", func(t *testing.T) {
+		lines := make([]model.DiffLine, 170)
+		lines[0] = model.DiffLine{Kind: model.DiffAddition, NewLine: 1, Text: strings.Repeat("a", 183)}
+		for i := 1; i < 169; i++ {
+			lines[i] = model.DiffLine{Kind: model.DiffContext, OldLine: i, NewLine: i + 1, Text: fmt.Sprintf("mid_%03d", i)}
+		}
+		lines[169] = model.DiffLine{Kind: model.DiffAddition, NewLine: 170, Text: strings.Repeat("🚀", 90) + "END"}
+		diff := &model.FileDiff{
+			Path:   "pkg/long.go",
+			Status: "M",
+			Hunks:  []model.DiffHunk{{Header: "@@ -1,168 +1,170 @@", OldStart: 1, OldCount: 168, NewStart: 1, NewCount: 170, Lines: lines}},
+		}
+		for _, split := range []bool{false, true} {
+			vm := sampleViewModel()
+			vm.SelectedFilePath = diff.Path
+			vm.DiffRevision = 1
+			vm.SideBySide, vm.WordWrap = split, false
+			vm.CurrentDiff = diff
+			state := ui.NewSignal(&vm)
+			tt := ui.NewTester(func() {
+				ui.Themed(p.UITheme()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+					liveDiffView(state.Get, theme.Dark, Actions{})
+				})
+			}, 600, 320)
+			tt.Frame()
+			pt := ui.Point{X: 300, Y: 180}
+			tt.Scroll(pt, 0, 10000)
+			tt.Frame()
+			tt.Frame()
+			if !tt.HasText(lines[169].Text) {
+				t.Fatalf("split=%v: line 170 not mounted after scroll down", split)
+			}
+			tt.Scroll(pt, 20000, 0)
+			tt.Frame()
+			tt.Frame()
+			tt.Scroll(pt, 0, -10000)
+			tt.Frame()
+			tt.Frame()
+			before, ok := tt.Find(lines[0].Text)
+			if !ok {
+				t.Fatalf("split=%v: line 1 not found after scrolling back up", split)
+			}
+			next := vm
+			next.CommitSubject = "unrelated commit subject edit"
+			state.Set(&next)
+			for range 8 {
+				tt.Frame()
+			}
+			after, ok := tt.Find(lines[0].Text)
+			if !ok {
+				t.Fatalf("split=%v: line 1 disappeared after CommitSubject update", split)
+			}
+			t.Logf("split=%v: CommitSubject update line1.X %.1f -> %.1f", split, before.X, after.X)
+			if after.X != before.X {
+				t.Fatalf("split=%v: unrelated VM update jumped horizontal scroll: %.1f -> %.1f", split, before.X, after.X)
+			}
+		}
+	})
+
+	t.Run("moved block compare scrolls horizontally", func(t *testing.T) {
+		movedLine := strings.Repeat("🚀", 90) + "END"
+		vm := sampleViewModel()
+		vm.CurrentDiff = &model.FileDiff{
+			Path:   "pkg/move.go",
+			Status: "M",
+			Hunks:  []model.DiffHunk{{Header: "@@ -1,1 +1,1 @@", OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 1, Lines: []model.DiffLine{{Kind: model.DiffAddition, NewLine: 1, Text: "ok"}}}},
+			Structure: &model.StructuralDiff{
+				Mode: "structural",
+				Moves: []model.MovedBlock{{
+					Kind: "func", Name: "relocated", OldStart: 1, OldEnd: 2, NewStart: 10, NewEnd: 11,
+					HunkLines: []model.DiffLine{{Kind: model.DiffAddition, NewLine: 10, Text: movedLine}},
+				}},
+			},
+		}
+		tt := ui.NewTester(func() {
+			ui.Themed(p.UITheme()).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				DiffView(p, vm, Actions{})
+			})
+		}, 500, 360)
+		tt.Frame()
+		v6Click(t, tt, "↕ 1 moved")
+		v6Click(t, tt, "Compare with original")
+		tt.Frame()
+		tt.Frame()
+		before, ok := tt.Find(movedLine)
+		if !ok {
+			t.Fatal("moved block line missing")
+		}
+		lineY := before.Center().Y
+		tt.Scroll(ui.Point{X: 250, Y: lineY}, 20000, 0)
+		tt.Frame()
+		tt.Frame()
+		after, _ := tt.Find(movedLine)
+		colors, ink := distinctAndInk(tt.Image(), ui.Rect{X: 360, Y: after.Y, W: 120, H: after.H})
+		t.Logf("moved block emoji: before.W=%.1f after.X=%.1f afterRight=%.1f colors=%d ink=%d", before.W, after.X, after.X+after.W, colors, ink)
+		if after.X >= before.X-1000 {
+			t.Fatalf("moved block line did not scroll far enough: before=%+v after=%+v", before, after)
+		}
+		if after.X+after.W > 496 {
+			t.Fatalf("moved block tail extends past viewport: after=%+v", after)
+		}
+		if colors < 2 || ink < 20 {
+			t.Fatalf("moved block tail blank at max scroll: colors=%d ink=%d", colors, ink)
+		}
+		tt.Drag(ui.Point{X: 385, Y: after.Y + 4}, ui.Point{X: 485, Y: after.Y + 4})
+		tt.SetClipboard("SENTINEL")
+		tt.Key(ui.Cmd, ui.KeyC)
+		copied := tt.Clipboard()
+		t.Logf("moved block drag copy: %q", copied)
+		if !strings.Contains(copied, "END") || strings.Contains(copied, "10") || strings.Contains(copied, "+") {
+			t.Fatalf("moved block drag copy = %q, want END without gutter/sign", copied)
+		}
+	})
 }

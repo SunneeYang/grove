@@ -2,6 +2,8 @@ package views
 
 import (
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -403,7 +405,37 @@ func renderCodeDiffView(p theme.Palette, st *UIState, state mobile.State, act mo
 	fontSize := st.CodeFontSize.Get()
 	lineH := max(18, fontSize+7.5)
 	charW := fontSize * 0.62
-	contentMinW := max(canvasWidth, float32(layout.MaxChars+12)*charW)
+	// Measure all mounted code lines once via ctx.Post so split panes share an exact
+	// content width and neither overscroll nor drift apart on fallback fonts/emoji.
+	measuredW := ui.NewSignal(float32(-1))
+	var pendingW float32
+	var flushQueued, disposed bool
+	ctx := ui.Current()
+	ui.OnCleanup(func() { disposed = true })
+	onMeasure := func(w float32) {
+		if cw := float32(math.Ceil(float64(w))); cw > pendingW {
+			pendingW = cw
+		}
+		if !flushQueued && !disposed {
+			flushQueued = true
+			ctx.Post(func() {
+				flushQueued = false
+				if !disposed && measuredW.Peek() != pendingW {
+					measuredW.Set(pendingW)
+				}
+			})
+		}
+	}
+	codeW := func() float32 {
+		if w := measuredW.Get(); w >= 0 {
+			return w
+		}
+		return float32(layout.MaxChars) * charW
+	}
+	// Chrome in renderUnifiedLine: 16dp padding + 56dp line numbers + 20dp sign + 8dp slack.
+	contentMinW := func() float32 {
+		return max(canvasWidth, codeW()+100)
+	}
 
 	// Pinch gesture adjusts code font size smoothly between 10–18sp (DESIGN_MOBILE.md §3.3 & §5.3).
 	wrap := ui.Box().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).
@@ -417,10 +449,15 @@ func renderCodeDiffView(p theme.Palette, st *UIState, state mobile.State, act mo
 
 	wrap.Children(func() {
 		if split {
-			renderSplitCodeRows(p, st, state, act, hooks, diff, layout, readonly, fontSize, lineH, contentMinW, canvasWidth)
+			paneFloor := max(0, (canvasWidth-1)/2)
+			// Single-side chrome in renderSingleSplitCell: 14dp padding + 28dp line number + 16dp sign + 16dp slack.
+			sideMinW := func() float32 {
+				return max(paneFloor, codeW()+74)
+			}
+			renderSplitCodeRows(p, st, state, act, hooks, diff, layout, readonly, fontSize, lineH, paneFloor, sideMinW, onMeasure)
 			return
 		}
-		renderUnifiedCodeRows(p, st, state, act, hooks, diff, layout, readonly, fontSize, lineH, contentMinW)
+		renderUnifiedCodeRows(p, st, state, act, hooks, diff, layout, readonly, fontSize, lineH, contentMinW, onMeasure)
 	})
 }
 
@@ -549,14 +586,45 @@ func renderSemanticDataBody(p theme.Palette, data *model.SemanticDataDiff) {
 	}).RowHeight(46).Overscan(8).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
 }
 
+// Keep vertical-dominant trackpad scrolls (including precise pure-vertical events so
+// same-frame mixes share pendingY) on the outer vertical ScrollView, preventing inner
+// ScrollX code blocks from consuming tiny DX and dropping DY.
+func verticalDominantScrollHandler(scroll *ui.ScrollState) func(ui.ScrollEvent) bool {
+	var hasPending bool
+	var pendingY float32
+	if scroll != nil {
+		ui.Watch(scroll.Y, func(_, _ float32) { hasPending = false })
+	}
+	return func(ev ui.ScrollEvent) bool {
+		if ev.Mods&ui.Shift != 0 || (ev.DX == 0 && !ev.Precise) || ev.DY == 0 || max(ev.DX, -ev.DX) >= max(ev.DY, -ev.DY) {
+			return false
+		}
+		if scroll == nil {
+			return true
+		}
+		actualY := ui.Untrack(scroll.Y)
+		curY := actualY
+		if hasPending {
+			curY = pendingY
+		}
+		nextY := max(0, min(curY+ev.DY, ui.Untrack(scroll.MaxY)))
+		if nextY != curY {
+			pendingY = nextY
+			hasPending = nextY != actualY
+			scroll.ScrollTo(0, nextY)
+		}
+		return true
+	}
+}
+
 func renderUnifiedCodeRows(
 	p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks,
-	diff *model.FileDiff, layout *app.DiffRowLayout, readonly bool, fontSize, lineH, contentMinW float32,
+	diff *model.FileDiff, layout *app.DiffRowLayout, readonly bool, fontSize, lineH float32, contentMinW func() float32, onMeasure func(float32),
 ) {
 	// Precompute word-diff fallback pairs for consecutive deletion/addition lines without changed tokens.
 	wordPairs := computeFallbackWordPairs(diff)
 
-	ui.ScrollView().TrackScroll(st.DiffScroll).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+	ui.ScrollView().TrackScroll(st.DiffScroll).OnScroll(verticalDominantScrollHandler(st.DiffScroll)).Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		// Group rows into hunk/gap/code blocks so hunk headers stay full-width while code lines scroll horizontally cleanly.
 		rows := layout.Rows
 		i := 0
@@ -590,13 +658,13 @@ func renderUnifiedCodeRows(
 										OldLine: row.Left,
 										NewLine: row.Right,
 										Tokens:  toks,
-									}, nil, fontSize, lineH)
+									}, nil, fontSize, lineH, onMeasure)
 								}
 								continue
 							}
 							if row.Hunk >= 0 && row.Hunk < len(diff.Hunks) && row.Left >= 0 && row.Left < len(diff.Hunks[row.Hunk].Lines) {
 								line := diff.Hunks[row.Hunk].Lines[row.Left]
-								renderUnifiedLine(p, line, wordPairs[[2]int{row.Hunk, row.Left}], fontSize, lineH)
+								renderUnifiedLine(p, line, wordPairs[[2]int{row.Hunk, row.Left}], fontSize, lineH, onMeasure)
 							}
 						}
 					})
@@ -608,26 +676,107 @@ func renderUnifiedCodeRows(
 
 func renderSplitCodeRows(
 	p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks,
-	diff *model.FileDiff, layout *app.DiffRowLayout, readonly bool, fontSize, lineH, contentMinW, canvasWidth float32,
+	diff *model.FileDiff, layout *app.DiffRowLayout, readonly bool, fontSize, lineH, paneFloor float32, sideMinW func() float32, onMeasure func(float32),
 ) {
 	wordPairs := computeFallbackWordPairs(diff)
-	leftScroll := ui.NewScrollState()
-	rightScroll := ui.NewScrollState()
-	var lastSynced float32 = -1
-	ui.Watch(leftScroll.X, func(x, _ float32) {
-		if x != lastSynced {
-			lastSynced = x
-			rightScroll.ScrollTo(x, rightScroll.Y())
+	type splitPaneSync struct {
+		state    *ui.ScrollState
+		hasSent  bool
+		sent     float32
+		prevSent float32
+	}
+	var panes []*splitPaneSync
+	var sharedX float32
+	maxPaneX := func() float32 {
+		var mx float32
+		for _, pane := range panes {
+			mx = max(mx, ui.Untrack(pane.state.MaxX))
 		}
-	})
-	ui.Watch(rightScroll.X, func(x, _ float32) {
-		if x != lastSynced {
-			lastSynced = x
-			leftScroll.ScrollTo(x, leftScroll.Y())
+		if mx == 0 {
+			mx = max(0, ui.Untrack(sideMinW)-paneFloor)
 		}
-	})
-
-	sideMinW := max(max(float32(280), canvasWidth/2), contentMinW*0.65)
+		return mx
+	}
+	syncFrom := func(src *splitPaneSync, x float32) {
+		mx := ui.Untrack(src.state.MaxX)
+		if src.hasSent {
+			if x == src.sent || (x >= mx-0.5 && src.sent > mx) {
+				src.hasSent = false
+				return
+			}
+			if x == src.prevSent {
+				return
+			}
+		}
+		// Never let a narrower pane's clamped ceiling pull wider panes back.
+		if x == sharedX || (x >= mx-0.5 && sharedX > mx) {
+			return
+		}
+		src.hasSent = false
+		sharedX = x
+		for _, pane := range panes {
+			if pane == src {
+				continue
+			}
+			pmx := ui.Untrack(pane.state.MaxX)
+			curX := ui.Untrack(pane.state.X)
+			if curX == x || (pmx > 0 && curX == min(x, pmx)) {
+				continue
+			}
+			pane.prevSent = curX
+			if pane.hasSent {
+				pane.prevSent = pane.sent
+			}
+			pane.sent = x
+			pane.hasSent = true
+			pane.state.ScrollTo(x, ui.Untrack(pane.state.Y))
+		}
+	}
+	// Apply horizontal wheel/trackpad scrolls to all panes before ScrollState.apply runs,
+	// so consecutive-frame scrolls across opposite panes never get overwritten by stale sync targets.
+	handlePaneScroll := func(ev ui.ScrollEvent) bool {
+		dx, dy := ev.DX, ev.DY
+		if ev.Mods&ui.Shift != 0 && dx == 0 {
+			dx, dy = dy, 0
+		}
+		if dx == 0 || max(dx, -dx) < max(dy, -dy) {
+			return false
+		}
+		next := max(0, min(sharedX+dx, maxPaneX()))
+		if next == sharedX {
+			return false
+		}
+		sharedX = next
+		for _, pane := range panes {
+			curX := ui.Untrack(pane.state.X)
+			pane.prevSent = curX
+			if pane.hasSent {
+				pane.prevSent = pane.sent
+			}
+			pane.sent = next
+			pane.hasSent = true
+			pane.state.ScrollTo(next, ui.Untrack(pane.state.Y))
+		}
+		return true
+	}
+	attachPane := func() *ui.ScrollState {
+		ps := &splitPaneSync{state: ui.NewScrollState()}
+		panes = append(panes, ps)
+		ui.OnCleanup(func() {
+			panes = slices.DeleteFunc(panes, func(item *splitPaneSync) bool { return item == ps })
+		})
+		ui.Watch(ps.state.X, func(x, _ float32) { syncFrom(ps, x) })
+		ui.Watch(ps.state.MaxX, func(_, _ float32) {
+			if mx := maxPaneX(); sharedX > mx {
+				sharedX = mx
+			}
+		})
+		if sharedX > 0 {
+			ps.sent, ps.hasSent = sharedX, true
+			ps.state.ScrollTo(sharedX, 0)
+		}
+		return ps.state
+	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		// Split column labels
@@ -644,7 +793,7 @@ func renderSplitCodeRows(
 			})
 		})
 
-		ui.ScrollView().TrackScroll(st.DiffScroll).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.ScrollView().TrackScroll(st.DiffScroll).OnScroll(verticalDominantScrollHandler(st.DiffScroll)).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 			rows := layout.Rows
 			i := 0
 			for i < len(rows) {
@@ -662,20 +811,21 @@ func renderSplitCodeRows(
 						i++
 					}
 					block := rows[start:i]
-					// Two horizontally scrollable panes synchronized via leftScroll/rightScroll!
+					// Each split block owns its own ScrollState pair because MyGo binds a ScrollState to one element.
+					leftScroll, rightScroll := attachPane(), attachPane()
 					ui.Row().Style(s.Width(s.Fill), s.NoShrink(true)).Children(func() {
-						ui.ScrollView().TrackScroll(leftScroll).Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Overflow(s.ScrollX)).Children(func() {
+						ui.ScrollView().TrackScroll(leftScroll).OnScroll(handlePaneScroll).Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Overflow(s.ScrollX)).Children(func() {
 							ui.Column().Style(s.MinWidth(sideMinW), s.Width(s.Fill), s.Padding(4, 0)).Children(func() {
 								for _, row := range block {
-									renderSplitSideLine(p, diff, row, true, wordPairs, fontSize, lineH)
+									renderSplitSideLine(p, diff, row, true, wordPairs, fontSize, lineH, onMeasure)
 								}
 							})
 						})
 						hairlineV(p)
-						ui.ScrollView().TrackScroll(rightScroll).Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Overflow(s.ScrollX)).Children(func() {
+						ui.ScrollView().TrackScroll(rightScroll).OnScroll(handlePaneScroll).Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Overflow(s.ScrollX)).Children(func() {
 							ui.Column().Style(s.MinWidth(sideMinW), s.Width(s.Fill), s.Padding(4, 0)).Children(func() {
 								for _, row := range block {
-									renderSplitSideLine(p, diff, row, false, wordPairs, fontSize, lineH)
+									renderSplitSideLine(p, diff, row, false, wordPairs, fontSize, lineH, onMeasure)
 								}
 							})
 						})
@@ -773,7 +923,7 @@ func renderGapRow(p theme.Palette, st *UIState, r app.DiffRow) {
 	})
 }
 
-func renderUnifiedLine(p theme.Palette, line model.DiffLine, fallbackRange *[2]int, fontSize, lineH float32) {
+func renderUnifiedLine(p theme.Palette, line model.DiffLine, fallbackRange *[2]int, fontSize, lineH float32, onMeasure func(float32)) {
 	bg, sign, signCol, wordBg := p.BgCanvas, " ", p.TextMuted, s.Transparent
 	switch line.Kind {
 	case model.DiffAddition:
@@ -794,11 +944,11 @@ func renderUnifiedLine(p theme.Palette, line model.DiffLine, fallbackRange *[2]i
 			s.Width(20), s.Font(theme.FontMono), s.FontSize(fontSize), s.TextAlign(s.Center),
 			s.TextColor(signCol), s.NoShrink(true),
 		)
-		renderCodeTextSpans(p, line, wordBg, fallbackRange, fontSize)
+		renderCodeTextSpans(p, line, wordBg, fallbackRange, fontSize, onMeasure)
 	})
 }
 
-func renderSplitSideLine(p theme.Palette, diff *model.FileDiff, row app.DiffRow, isLeft bool, wordPairs map[[2]int]*[2]int, fontSize, lineH float32) {
+func renderSplitSideLine(p theme.Palette, diff *model.FileDiff, row app.DiffRow, isLeft bool, wordPairs map[[2]int]*[2]int, fontSize, lineH float32, onMeasure func(float32)) {
 	if row.Kind == app.DiffRowContext {
 		lineNo := row.Right
 		if isLeft {
@@ -812,7 +962,7 @@ func renderSplitSideLine(p theme.Palette, diff *model.FileDiff, row app.DiffRow,
 				toks = diff.NewTokens[row.Right-1]
 			}
 		}
-		renderSingleSplitCell(p, &model.DiffLine{Kind: model.DiffContext, Text: text, OldLine: lineNo, NewLine: lineNo, Tokens: toks}, isLeft, nil, fontSize, lineH)
+		renderSingleSplitCell(p, &model.DiffLine{Kind: model.DiffContext, Text: text, OldLine: lineNo, NewLine: lineNo, Tokens: toks}, isLeft, nil, fontSize, lineH, onMeasure)
 		return
 	}
 	idx := row.Right
@@ -820,14 +970,14 @@ func renderSplitSideLine(p theme.Palette, diff *model.FileDiff, row app.DiffRow,
 		idx = row.Left
 	}
 	if idx < 0 || row.Hunk < 0 || row.Hunk >= len(diff.Hunks) || idx >= len(diff.Hunks[row.Hunk].Lines) {
-		renderSingleSplitCell(p, nil, isLeft, nil, fontSize, lineH)
+		renderSingleSplitCell(p, nil, isLeft, nil, fontSize, lineH, onMeasure)
 		return
 	}
 	line := diff.Hunks[row.Hunk].Lines[idx]
-	renderSingleSplitCell(p, &line, isLeft, wordPairs[[2]int{row.Hunk, idx}], fontSize, lineH)
+	renderSingleSplitCell(p, &line, isLeft, wordPairs[[2]int{row.Hunk, idx}], fontSize, lineH, onMeasure)
 }
 
-func renderSingleSplitCell(p theme.Palette, line *model.DiffLine, isLeft bool, fallbackRange *[2]int, fontSize, lineH float32) {
+func renderSingleSplitCell(p theme.Palette, line *model.DiffLine, isLeft bool, fallbackRange *[2]int, fontSize, lineH float32, onMeasure func(float32)) {
 	if line == nil {
 		ui.Row().Style(s.Width(s.Fill), s.Height(lineH), s.Background(p.BgPane), s.NoShrink(true))
 		return
@@ -852,7 +1002,7 @@ func renderSingleSplitCell(p theme.Palette, line *model.DiffLine, isLeft bool, f
 			s.Width(16), s.Font(theme.FontMono), s.FontSize(fontSize), s.TextAlign(s.Center),
 			s.TextColor(signCol), s.NoShrink(true),
 		)
-		renderCodeTextSpans(p, *line, wordBg, fallbackRange, fontSize)
+		renderCodeTextSpans(p, *line, wordBg, fallbackRange, fontSize, onMeasure)
 	})
 }
 
@@ -867,8 +1017,22 @@ func lineNumCell(p theme.Palette, n int) {
 	)
 }
 
-func renderCodeTextSpans(p theme.Palette, line model.DiffLine, wordBg s.Color, fallbackRange *[2]int, fontSize float32) {
-	if len(line.Tokens) > 0 {
+func diffLineHasInk(line model.DiffLine) bool {
+	if strings.TrimRightFunc(line.Text, unicode.IsSpace) != "" {
+		return true
+	}
+	for _, tok := range line.Tokens {
+		if strings.TrimRightFunc(tok.Text, unicode.IsSpace) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func renderCodeTextSpans(p theme.Palette, line model.DiffLine, wordBg s.Color, fallbackRange *[2]int, fontSize float32, onMeasure func(float32)) {
+	var el ui.Element
+	switch {
+	case len(line.Tokens) > 0:
 		spans := make([]ui.Span, 0, len(line.Tokens))
 		for _, tok := range line.Tokens {
 			col, italic := p.SyntaxStyle(tok.Type)
@@ -881,27 +1045,29 @@ func renderCodeTextSpans(p theme.Palette, line model.DiffLine, wordBg s.Color, f
 			}
 			spans = append(spans, ui.Span{Text: tok.Text, Style: s.Of(attrs...)})
 		}
-		ui.Spans(spans).Style(s.Font(theme.FontMono), s.FontSize(fontSize), s.SingleLine(true), s.NoShrink(true))
-		return
-	}
-
-	if fallbackRange != nil && wordBg.IsSet() {
+		el = ui.Spans(spans).Style(s.Font(theme.FontMono), s.FontSize(fontSize), s.TabSize(4), s.SingleLine(true), s.NoShrink(true))
+	case fallbackRange != nil && wordBg.IsSet() && fallbackRange[0] >= 0 && fallbackRange[1] > fallbackRange[0] && fallbackRange[1] <= len(line.Text):
 		a, b := fallbackRange[0], fallbackRange[1]
-		if a >= 0 && b > a && b <= len(line.Text) {
-			var spans []ui.Span
-			if a > 0 {
-				spans = append(spans, ui.Span{Text: line.Text[:a], Style: s.TextColor(p.SynPlain)})
-			}
-			spans = append(spans, ui.Span{Text: line.Text[a:b], Style: s.Of(s.TextColor(p.TextPrimary), s.Background(wordBg))})
-			if b < len(line.Text) {
-				spans = append(spans, ui.Span{Text: line.Text[b:], Style: s.TextColor(p.SynPlain)})
-			}
-			ui.Spans(spans).Style(s.Font(theme.FontMono), s.FontSize(fontSize), s.SingleLine(true), s.NoShrink(true))
+		var spans []ui.Span
+		if a > 0 {
+			spans = append(spans, ui.Span{Text: line.Text[:a], Style: s.TextColor(p.SynPlain)})
+		}
+		spans = append(spans, ui.Span{Text: line.Text[a:b], Style: s.Of(s.TextColor(p.TextPrimary), s.Background(wordBg))})
+		if b < len(line.Text) {
+			spans = append(spans, ui.Span{Text: line.Text[b:], Style: s.TextColor(p.SynPlain)})
+		}
+		el = ui.Spans(spans).Style(s.Font(theme.FontMono), s.FontSize(fontSize), s.TabSize(4), s.SingleLine(true), s.NoShrink(true))
+	default:
+		el = ui.Text(line.Text).Style(s.Font(theme.FontMono), s.FontSize(fontSize), s.TabSize(4), s.TextColor(p.SynPlain), s.SingleLine(true), s.NoShrink(true))
+	}
+	if onMeasure != nil {
+		if !diffLineHasInk(line) {
+			onMeasure(0)
 			return
 		}
+		w, _ := el.MeasureWithin(1e30, 1e30)
+		onMeasure(w)
 	}
-
-	ui.Text(line.Text).Style(s.Font(theme.FontMono), s.FontSize(fontSize), s.TextColor(p.SynPlain), s.SingleLine(true), s.NoShrink(true))
 }
 
 func computeFallbackWordPairs(diff *model.FileDiff) map[[2]int]*[2]int {

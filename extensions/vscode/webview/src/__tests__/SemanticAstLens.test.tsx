@@ -557,4 +557,393 @@ describe('SemanticAstLens', () => {
       globalThis.ResizeObserver = OrigRO;
     }
   });
+
+  it('uses true tab stops for canvas width, scrolls long semantic values, and preserves clamped scrollLeft', () => {
+    const tabbed = 'abcd中\t'.repeat(27) + 'END'; // 27 * 8 + 3 = 219ch (normal), 27 * 10 + 3 = 273ch (invisibles)
+    const tabDiff: FileDiff = {
+      Kind: 'text',
+      Path: 'src/tabs.ts',
+      Hunks: [
+        {
+          Header: '@@ -1,1 +1,1 @@',
+          OldStart: 1,
+          OldCount: 1,
+          NewStart: 1,
+          NewCount: 1,
+          Lines: [{ Kind: 'addition', Text: tabbed, OldLine: 0, NewLine: 1 }],
+        },
+      ],
+    };
+    const baseOpts: DiffViewOptions = {
+      ignoreWhitespace: false,
+      showInvisibles: false,
+      wordWrap: false,
+      contextLines: 3,
+      fullFile: false,
+      sideBySide: false,
+      hideFormatting: false,
+      hideComments: false,
+    };
+
+    const { container, rerender, unmount } = render(
+      <SemanticAstLens
+        repoPath="/repo"
+        target={{ filePath: 'src/tabs.ts', staged: false }}
+        diff={tabDiff}
+        options={baseOpts}
+        onUpdateOptions={vi.fn()}
+      />,
+    );
+    const canvas = container.querySelector('.g-diff-canvas') as HTMLElement;
+    const scroller = canvas.parentElement as HTMLElement;
+    expect(canvas.style.width).toContain('219ch');
+
+    let scrollW = 1000;
+    Object.defineProperty(scroller, 'scrollWidth', { configurable: true, get: () => scrollW });
+    Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 400 });
+    scroller.scrollLeft = 320;
+    fireEvent.scroll(scroller);
+
+    // Same-file refresh preserves scrollLeft when still within bounds.
+    scroller.scrollLeft = 0;
+    rerender(
+      <SemanticAstLens
+        repoPath="/repo"
+        target={{ filePath: 'src/tabs.ts', staged: false }}
+        diff={{ ...tabDiff }}
+        options={baseOpts}
+        onUpdateOptions={vi.fn()}
+      />,
+    );
+    expect(scroller.scrollLeft).toBe(320);
+
+    // Toggling showInvisibles uses exact 4-char replacement width and clamps scrollLeft if overflow shrinks.
+    scrollW = 500;
+    rerender(
+      <SemanticAstLens
+        repoPath="/repo"
+        target={{ filePath: 'src/tabs.ts', staged: false }}
+        diff={{ ...tabDiff }}
+        options={{ ...baseOpts, showInvisibles: true }}
+        onUpdateOptions={vi.fn()}
+      />,
+    );
+    expect(canvas.style.width).toContain('273ch');
+    expect(scroller.scrollLeft).toBe(100);
+
+    // Toggling sideBySide, wordWrap, or changing file resets scrollLeft to 0.
+    scrollW = 1000;
+    scroller.scrollLeft = 240;
+    fireEvent.scroll(scroller);
+    rerender(
+      <SemanticAstLens
+        repoPath="/repo"
+        target={{ filePath: 'src/tabs.ts', staged: false }}
+        diff={{ ...tabDiff }}
+        options={{ ...baseOpts, sideBySide: true }}
+        onUpdateOptions={vi.fn()}
+      />,
+    );
+    expect(scroller.scrollLeft).toBe(0);
+
+    scroller.scrollLeft = 180;
+    fireEvent.scroll(scroller);
+    rerender(
+      <SemanticAstLens
+        repoPath="/repo"
+        target={{ filePath: 'src/tabs.ts', staged: false }}
+        diff={{ ...tabDiff }}
+        options={{ ...baseOpts, sideBySide: true, wordWrap: true }}
+        onUpdateOptions={vi.fn()}
+      />,
+    );
+    expect(scroller.scrollLeft).toBe(0);
+
+    rerender(
+      <SemanticAstLens
+        repoPath="/repo"
+        target={{ filePath: 'src/tabs.ts', staged: false }}
+        diff={{ ...tabDiff }}
+        options={baseOpts}
+        onUpdateOptions={vi.fn()}
+      />,
+    );
+    scroller.scrollLeft = 200;
+    fireEvent.scroll(scroller);
+    rerender(
+      <SemanticAstLens
+        repoPath="/repo"
+        target={{ filePath: 'src/other.ts', staged: false }}
+        diff={{ ...tabDiff, Path: 'src/other.ts' }}
+        options={baseOpts}
+        onUpdateOptions={vi.fn()}
+      />,
+    );
+    expect(scroller.scrollLeft).toBe(0);
+    unmount();
+
+    // Long semantic values allow horizontal scrolling instead of truncating with ellipsis.
+    const longVal = 'v'.repeat(400);
+    const sem = render(
+      <Harness
+        diff={{
+          Kind: 'text',
+          Path: 'cfg.json',
+          Hunks: [],
+          SemanticData: {
+            Format: 'json',
+            Added: 1,
+            Removed: 0,
+            Modified: 0,
+            Entries: [{ Path: 'deep.key', Status: 'added', OldValue: '', NewValue: longVal }],
+          },
+        }}
+      />,
+    );
+    const valWrap = sem.getByText(longVal).parentElement as HTMLElement;
+    expect(valWrap.className).not.toContain('g-truncate');
+    expect(valWrap.style.overflowX).toBe('auto');
+    expect(valWrap.style.whiteSpace).toBe('pre');
+    expect(valWrap.style.minWidth).toBe('0');
+    const keyEl = sem.getByText('deep.key') as HTMLElement;
+    expect(keyEl.style.flexShrink).toBe('0');
+    expect(keyEl.style.maxWidth).toBe('45%');
+  });
+
+  it('counts grapheme clusters accurately and reconciles measured Range widths in split and unified', () => {
+    const baseOpts: DiffViewOptions = {
+      ignoreWhitespace: false,
+      showInvisibles: false,
+      wordWrap: false,
+      contextLines: 3,
+      fullFile: false,
+      sideBySide: true,
+      hideFormatting: false,
+      hideComments: false,
+    };
+    const makeDiff = (text: string): FileDiff => ({
+      Kind: 'text',
+      Path: 'src/unicode.ts',
+      Hunks: [
+        {
+          Header: '@@ -1,1 +1,1 @@',
+          OldStart: 1,
+          OldCount: 1,
+          NewStart: 1,
+          NewCount: 1,
+          Lines: [{ Kind: 'deletion', Text: text, OldLine: 1, NewLine: 0 }],
+        },
+      ],
+    });
+
+    // Without Range geometry (jsdom default), ZWJ emoji, flags, combining marks, and box-drawing use grapheme widths.
+    const zwj = render(
+      <SemanticAstLens
+        repoPath="/repo"
+        target={{ filePath: 'src/unicode.ts', staged: false }}
+        diff={makeDiff('👩‍💻'.repeat(260) + 'END')}
+        options={{ ...baseOpts, sideBySide: false }}
+        onUpdateOptions={vi.fn()}
+      />,
+    );
+    expect((zwj.container.querySelector('.g-diff-canvas') as HTMLElement).style.width).toContain('523ch');
+    zwj.unmount();
+
+    const narrow = render(
+      <SemanticAstLens
+        repoPath="/repo"
+        target={{ filePath: 'src/unicode.ts', staged: false }}
+        diff={makeDiff('─'.repeat(120) + '🇺🇸e\u0301')}
+        options={{ ...baseOpts, sideBySide: false }}
+        onUpdateOptions={vi.fn()}
+      />,
+    );
+    expect((narrow.container.querySelector('.g-diff-canvas') as HTMLElement).style.width).toContain('123ch');
+    narrow.unmount();
+
+    // With Range.getBoundingClientRect geometry, shrink overestimated CJK and expand underestimated emoji, then clamp scrollLeft.
+    const cjkLine = '中'.repeat(260) + 'END';
+    const origGetRect = Range.prototype.getBoundingClientRect;
+    let mockWidth = 3142;
+    Range.prototype.getBoundingClientRect = function () {
+      const hasText = Boolean(this.commonAncestorContainer?.textContent);
+      return { width: hasText ? mockWidth : 0, height: 20, top: 0, left: 0, right: hasText ? mockWidth : 0, bottom: 20, x: 0, y: 0, toJSON: () => ({}) };
+    };
+    try {
+      const { container, rerender, unmount } = render(
+        <SemanticAstLens
+          repoPath="/repo"
+          target={{ filePath: 'src/unicode.ts', staged: false }}
+          diff={makeDiff(cjkLine)}
+          options={baseOpts}
+          onUpdateOptions={vi.fn()}
+        />,
+      );
+      const canvas = container.querySelector('.g-diff-canvas') as HTMLElement;
+      expect(canvas.style.getPropertyValue('--g-split-left-min')).toBe('3238px');
+      expect(canvas.style.width).toBe('max(100%, 3334px)');
+
+      // Unified mode uses UNIFIED_LINE_CHROME_PX (140).
+      rerender(
+        <SemanticAstLens
+          repoPath="/repo"
+          target={{ filePath: 'src/unicode.ts', staged: false }}
+          diff={makeDiff(cjkLine)}
+          options={{ ...baseOpts, sideBySide: false }}
+          onUpdateOptions={vi.fn()}
+        />,
+      );
+      expect(canvas.style.width).toBe('max(100%, 3282px)');
+
+      // Same-file refresh with wider fallback font expands width and preserves clamped scrollLeft.
+      const scroller = canvas.parentElement as HTMLElement;
+      Object.defineProperty(scroller, 'scrollWidth', { configurable: true, value: 4900 });
+      Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 600 });
+      scroller.scrollLeft = 4000;
+      fireEvent.scroll(scroller);
+      mockWidth = 4800;
+      scroller.scrollLeft = 0;
+      rerender(
+        <SemanticAstLens
+          repoPath="/repo"
+          target={{ filePath: 'src/unicode.ts', staged: false }}
+          diff={makeDiff(cjkLine)}
+          options={{ ...baseOpts, sideBySide: false }}
+          onUpdateOptions={vi.fn()}
+        />,
+      );
+      expect(canvas.style.width).toBe('max(100%, 4940px)');
+      expect(scroller.scrollLeft).toBe(4000);
+
+      // Toggling showInvisibles resets measured width when geometry disappears.
+      mockWidth = 0;
+      rerender(
+        <SemanticAstLens
+          repoPath="/repo"
+          target={{ filePath: 'src/unicode.ts', staged: false }}
+          diff={makeDiff(cjkLine)}
+          options={{ ...baseOpts, sideBySide: false, showInvisibles: true }}
+          onUpdateOptions={vi.fn()}
+        />,
+      );
+      expect(canvas.style.width).toContain('523ch');
+      unmount();
+    } finally {
+      Range.prototype.getBoundingClientRect = origGetRect;
+    }
+  });
+
+  it('resets measured canvas width and clamps scrollLeft when filtering removes widest equal-col hunk', () => {
+    const commentLine = '// ' + '🚀'.repeat(260) + 'END'; // 526 cols
+    const codeLine = 'p: ' + '中'.repeat(260) + 'END'; // 526 cols
+    const filterDiff: FileDiff = {
+      Kind: 'text',
+      Path: 'src/filter.ts',
+      Hunks: [
+        {
+          Header: '@@ -1,1 +1,1 @@',
+          OldStart: 1,
+          OldCount: 1,
+          NewStart: 1,
+          NewCount: 1,
+          Lines: [{ Kind: 'deletion', Text: commentLine, OldLine: 1, NewLine: 0 }],
+        },
+        {
+          Header: '@@ -10,1 +10,1 @@',
+          OldStart: 10,
+          OldCount: 1,
+          NewStart: 10,
+          NewCount: 1,
+          Lines: [{ Kind: 'deletion', Text: codeLine, OldLine: 10, NewLine: 0 }],
+        },
+      ],
+      Structure: { Mode: 'structural', CommentHunks: [0] },
+    };
+    const origGetRect = Range.prototype.getBoundingClientRect;
+    let emojiPx = 3944;
+    const cjkPx = 3164;
+    Range.prototype.getBoundingClientRect = function () {
+      const txt = this.commonAncestorContainer?.textContent ?? '';
+      const width = txt.includes('🚀') ? emojiPx : txt.includes('中') ? cjkPx : 0;
+      return { width, height: 20, top: 0, left: 0, right: width, bottom: 20, x: 0, y: 0, toJSON: () => ({}) };
+    };
+    try {
+      for (const sideBySide of [false, true]) {
+        emojiPx = 3944;
+        const baseOpts: DiffViewOptions = {
+          ignoreWhitespace: false,
+          showInvisibles: false,
+          wordWrap: false,
+          contextLines: 3,
+          fullFile: false,
+          sideBySide,
+          hideFormatting: false,
+          hideComments: false,
+        };
+        const { container, rerender, unmount } = render(
+          <SemanticAstLens
+            repoPath="/repo"
+            target={{ filePath: 'src/filter.ts', staged: false }}
+            diff={filterDiff}
+            options={baseOpts}
+            onUpdateOptions={vi.fn()}
+          />,
+        );
+        const canvas = container.querySelector('.g-diff-canvas') as HTMLElement;
+        const scroller = canvas.parentElement as HTMLElement;
+        if (sideBySide) {
+          expect(canvas.style.getPropertyValue('--g-split-left-min')).toBe('4040px');
+        } else {
+          expect(canvas.style.width).toBe('max(100%, 4084px)');
+        }
+
+        // Normal re-render with unchanged rows reference preserves cached measured peak.
+        emojiPx = 100;
+        rerender(
+          <SemanticAstLens
+            repoPath="/repo"
+            target={{ filePath: 'src/filter.ts', staged: false }}
+            diff={filterDiff}
+            options={{ ...baseOpts }}
+            onUpdateOptions={vi.fn()}
+          />,
+        );
+        if (sideBySide) {
+          expect(canvas.style.getPropertyValue('--g-split-left-min')).toBe('4040px');
+        } else {
+          expect(canvas.style.width).toBe('max(100%, 4084px)');
+        }
+        emojiPx = 3944;
+
+        let scrollW = sideBySide ? 4136 : 4084;
+        Object.defineProperty(scroller, 'scrollWidth', { configurable: true, get: () => scrollW });
+        Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 590 });
+        scroller.scrollLeft = scrollW - 590;
+        fireEvent.scroll(scroller);
+
+        // Enabling hideComments keeps fileKey, diff, and maxCols identical (526), yet must shrink and clamp scrollLeft.
+        scrollW = sideBySide ? 3356 : 3304;
+        rerender(
+          <SemanticAstLens
+            repoPath="/repo"
+            target={{ filePath: 'src/filter.ts', staged: false }}
+            diff={filterDiff}
+            options={{ ...baseOpts, hideComments: true }}
+            onUpdateOptions={vi.fn()}
+          />,
+        );
+        if (sideBySide) {
+          expect(canvas.style.getPropertyValue('--g-split-left-min')).toBe('3260px');
+          expect(canvas.style.width).toBe('max(100%, 3356px)');
+          expect(scroller.scrollLeft).toBe(2766);
+        } else {
+          expect(canvas.style.width).toBe('max(100%, 3304px)');
+          expect(scroller.scrollLeft).toBe(2714);
+        }
+        unmount();
+      }
+    } finally {
+      Range.prototype.getBoundingClientRect = origGetRect;
+    }
+  });
 });

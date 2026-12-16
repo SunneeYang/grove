@@ -183,12 +183,16 @@ func (m *app) mouseList(area, index, count, capacity, row, wheel int) (int, bool
 }
 
 func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
-	wheel, motion := 0, false
+	wheel, hwheel, motion := 0, 0, false
 	switch msg.Button {
 	case tea.MouseButtonWheelUp:
 		wheel = -3
 	case tea.MouseButtonWheelDown:
 		wheel = 3
+	case tea.MouseButtonWheelLeft:
+		hwheel = -8
+	case tea.MouseButtonWheelRight:
+		hwheel = 8
 	case tea.MouseButtonLeft:
 		switch msg.Action {
 		case tea.MouseActionPress:
@@ -208,7 +212,46 @@ func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
 		return m.scrubMinimap(x, y)
 	}
 	if m.dialog != nil {
+		if hwheel != 0 {
+			return nil
+		}
 		return m.mouseDialog(x, y, wheel)
+	}
+	if hwheel != 0 || (wheel != 0 && msg.Shift) {
+		r := m.layoutRects().panes[paneStage].inner()
+		inDiff := r.contains(x, y)
+		if inDiff {
+			parts := m.stageRects(r)
+			inDiff = parts.diff.contains(x, y) && !parts.metadata
+		}
+		if wheel != 0 && msg.Shift && inDiff {
+			if wheel < 0 {
+				hwheel = -8
+			} else {
+				hwheel = 8
+			}
+			wheel = 0
+		}
+		if hwheel != 0 {
+			if !inDiff {
+				return nil
+			}
+			s := &m.stage
+			if _, ok := s.file(); !ok {
+				return nil
+			}
+			switch {
+			case s.showTable():
+				step := 1
+				if hwheel < 0 {
+					step = -1
+				}
+				s.colOffset = clamp(s.colOffset+step, 0, max(0, len(s.tableCols)-1))
+			case s.textDiff() && !s.showSemantic():
+				m.setDiffHorizontal(s.horizontal + hwheel)
+			}
+			return nil
+		}
 	}
 	if y == 0 && wheel == 0 && m.busy == "" {
 		slotW := lipgloss.Width(m.statusSlot())
