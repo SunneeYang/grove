@@ -14,7 +14,7 @@ import type {
   WorkbenchMode,
 } from '../types';
 import { matchGitFlowBranch } from '../types';
-import { getVsCodeApi } from '../vscodeApi';
+import { getVsCodeApi, setFileTreeMode } from '../vscodeApi';
 
 export interface PaneSizes {
   railWidth: number;
@@ -159,6 +159,7 @@ export interface WorkbenchState {
   diffOptions: DiffViewOptions;
 
   railOpen: boolean;
+  fileTreeMode: boolean;
   paneSizes: PaneSizes;
   gitFlowDialog: GitFlowDialogState;
   healthOpen: boolean;
@@ -209,6 +210,7 @@ const initialState: WorkbenchState = {
   },
 
   railOpen: true,
+  fileTreeMode: true,
   paneSizes: { ...DEFAULT_PANE_SIZES },
   gitFlowDialog: null,
   healthOpen: false,
@@ -412,6 +414,12 @@ export function updateDiffOptions(partial: Partial<DiffViewOptions>): void {
   patchWorkbenchState({
     diffOptions: { ...state.diffOptions, ...partial },
   });
+}
+
+export function updateFileTreeMode(enabled: boolean): void {
+  if (state.fileTreeMode === enabled) return;
+  patchWorkbenchState({ fileTreeMode: enabled });
+  setFileTreeMode(enabled);
 }
 
 export function hydratePaneSizes(): void {

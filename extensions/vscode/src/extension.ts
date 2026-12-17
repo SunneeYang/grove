@@ -468,11 +468,19 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const scanFleet = async (): Promise<void> => {
     try {
+      const fileTreeModeSeq = workbench.getFileTreeModeSeq();
       const [cfgRes, scanRes] = await Promise.all([
         sidecar
           .request<
             GroveConfig | { config?: GroveConfig; repoSort?: RepoSortMode; hiddenEntries?: HiddenEntry[] }
           >('config.get')
+          .then((res) => {
+            const loaded = unwrapField<GroveConfig>(res, 'config');
+            if (typeof loaded?.UI?.FileTreeMode === 'boolean') {
+              workbench.syncFileTreeMode(loaded.UI.FileTreeMode, fileTreeModeSeq);
+            }
+            return res;
+          })
           .catch(() => undefined),
         sidecar.request<
           | RepoSummary[]

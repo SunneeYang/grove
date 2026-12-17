@@ -61,6 +61,7 @@ export type WebviewToHostMessage =
       refB?: string;
     }
   | { type: 'copyText'; text: string; label?: string }
+  | { type: 'setFileTreeMode'; enabled: boolean }
   | { type: 'notify'; level: 'info' | 'warn' | 'error'; message: string; detail?: string };
 
 export type InitMessage = {
@@ -80,6 +81,7 @@ export type InitMessage = {
   refA?: string;
   refB?: string;
   initialMode?: WorkbenchMode;
+  fileTreeMode?: boolean;
   initialSnapshot?: RepoSnapshot;
 };
 
@@ -122,6 +124,7 @@ export type HostToWebviewMessage =
   | { type: 'repoChanged'; hostId?: string; path: string }
   | { type: 'hostsChanged'; hosts: HostSnapshot[] }
   | { type: 'peerServerChanged'; status: PeerHostStatus }
+  | { type: 'fileTreeModeChanged'; enabled: boolean }
   | { type: 'batchProgress'; done: number; total: number; repo: string; status: string };
 
 // ---------------------------------------------------------------------------
@@ -794,6 +797,7 @@ export interface GroveConfig {
   WorktreeTemplate?: string;
   UI?: {
     RepoSort?: RepoSortMode;
+    FileTreeMode?: boolean;
     [key: string]: unknown;
   };
   Git?: {

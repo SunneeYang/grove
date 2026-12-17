@@ -209,6 +209,7 @@ export function App() {
         hostName: msg.hostName || '',
         hostKind: msg.hostKind || 'local',
         mode: msg.initialMode ?? 'changes',
+        ...(typeof msg.fileTreeMode === 'boolean' ? { fileTreeMode: msg.fileTreeMode } : {}),
         snapshot: null,
         snapshotContextKey: null,
         snapshotLoading: needsInitialLoad,
@@ -350,6 +351,9 @@ export function App() {
           }
           break;
         }
+        case 'fileTreeModeChanged':
+          patchWorkbenchState({ fileTreeMode: msg.enabled });
+          break;
         case 'batchProgress':
           patchWorkbenchState({ batchProgress: msg });
           break;

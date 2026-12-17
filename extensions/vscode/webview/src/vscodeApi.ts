@@ -329,6 +329,10 @@ export function copyText(text: string, label?: string): void {
   postToHost({ type: 'copyText', text, label });
 }
 
+export function setFileTreeMode(enabled: boolean): void {
+  postToHost({ type: 'setFileTreeMode', enabled });
+}
+
 export function notify(
   level: 'info' | 'warn' | 'error',
   message: string,

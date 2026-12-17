@@ -59,6 +59,7 @@ export type WebviewToHostMessage =
       refB?: string;
     }
   | { type: 'copyText'; text: string; label?: string }
+  | { type: 'setFileTreeMode'; enabled: boolean }
   | {
       type: 'notify';
       level: 'info' | 'warn' | 'error';
@@ -83,6 +84,7 @@ export type InitMessage = {
   refA?: string;
   refB?: string;
   initialMode?: WorkbenchMode;
+  fileTreeMode?: boolean;
   initialSnapshot?: RepoSnapshot;
 };
 
@@ -130,6 +132,7 @@ export type HostToWebviewMessage =
     }
   | { type: 'hostsChanged'; hosts: HostSnapshot[] }
   | { type: 'peerServerChanged'; status: PeerHostStatus }
+  | { type: 'fileTreeModeChanged'; enabled: boolean }
   | BatchProgressMessage;
 
 export type HostMeta = {

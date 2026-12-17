@@ -381,6 +381,12 @@ export class WorkbenchManager {
   private readonly pendingRpcs = new Map<string, PendingWebviewRpc>();
   private rpcSeq = 0;
   private currentContext: ActiveRepoContext = { repoPath: '', worktreePath: '', repoName: '' };
+  private fileTreeMode = true;
+  private persistedFileTreeMode = true;
+  private fileTreeModeSeq = 0;
+  private fileTreeModePending = 0;
+  private fileTreeModeWriteChain: Promise<void> = Promise.resolve();
+  private disposed = false;
 
   private readonly handleDiffPreview = (evt: DiffPreviewNotification): void => {
     const entry = evt.requestId ? this.pendingRpcs.get(evt.requestId) : undefined;
@@ -425,6 +431,24 @@ export class WorkbenchManager {
 
   get distWebviewDir(): string {
     return path.join(this.extensionUri.fsPath, 'dist', 'webview');
+  }
+
+  getFileTreeModeSeq(): number {
+    return this.fileTreeModeSeq;
+  }
+
+  syncFileTreeMode(enabled: boolean, expectedSeq = this.fileTreeModeSeq): void {
+    if (this.disposed || this.fileTreeModePending > 0 || expectedSeq !== this.fileTreeModeSeq) {
+      return;
+    }
+    this.persistedFileTreeMode = enabled;
+    if (this.fileTreeMode === enabled) {
+      return;
+    }
+    this.fileTreeMode = enabled;
+    if (this.workbenchPanel) {
+      this.postToWebview(this.workbenchPanel.webview, { type: 'fileTreeModeChanged', enabled });
+    }
   }
 
   localResourceRoots(extraDirs: string[] = []): vscode.Uri[] {
@@ -558,6 +582,7 @@ export class WorkbenchManager {
           repoPath: this.currentContext.repoPath,
           worktreePath: this.currentContext.worktreePath,
           repoName: this.currentContext.repoName,
+          fileTreeMode: this.fileTreeMode,
           ...hostContextFields(this.currentContext),
           ...(initialMode ? { initialMode } : {}),
           ...(initialSnapshot ? { initialSnapshot } : {}),
@@ -847,6 +872,7 @@ export class WorkbenchManager {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.sidecar.off('diffPreview', this.handleDiffPreview);
     this.sidecar.off('hostsChanged', this.handleHostsChanged);
     this.sidecar.off('peerServerChanged', this.handlePeerServerChanged);
@@ -1086,6 +1112,49 @@ export class WorkbenchManager {
         if (msg.label) {
           vscode.window.setStatusBarMessage(`Copied ${msg.label}`, 2000);
         }
+        break;
+      }
+
+      case 'setFileTreeMode': {
+        if (this.disposed || typeof msg.enabled !== 'boolean') {
+          break;
+        }
+        const enabled = msg.enabled;
+        if (
+          enabled === this.fileTreeMode &&
+          this.fileTreeModePending === 0 &&
+          enabled === this.persistedFileTreeMode
+        ) {
+          break;
+        }
+        this.fileTreeMode = enabled;
+        const seq = ++this.fileTreeModeSeq;
+        this.fileTreeModePending += 1;
+        // Detached from panel disposal and hostId so local config.toml still saves after tab close or on remote repos.
+        this.fileTreeModeWriteChain = this.fileTreeModeWriteChain.then(async () => {
+          try {
+            if (this.disposed || seq !== this.fileTreeModeSeq) {
+              return;
+            }
+            await this.sidecar.request('config.setFileTreeMode', { enabled });
+            this.persistedFileTreeMode = enabled;
+          } catch (err) {
+            if (!this.disposed && seq === this.fileTreeModeSeq) {
+              this.fileTreeMode = this.persistedFileTreeMode;
+              if (this.workbenchPanel) {
+                this.postToWebview(this.workbenchPanel.webview, {
+                  type: 'fileTreeModeChanged',
+                  enabled: this.fileTreeMode,
+                });
+              }
+              void vscode.window.showErrorMessage(
+                `Failed to save file tree view mode: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          } finally {
+            this.fileTreeModePending -= 1;
+          }
+        });
         break;
       }
 

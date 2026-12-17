@@ -20,6 +20,7 @@ import {
   isWorkingTreeTarget,
   patchWorkbenchState,
   updateDiffOptions,
+  updateFileTreeMode,
   updatePaneSizes,
   useEffectiveRepoPath,
   useWorkbenchSlice,
@@ -396,8 +397,8 @@ export function ChangesStage({
   const diffError = useWorkbenchSlice('diffError');
   const diffOptions = useWorkbenchSlice('diffOptions');
   const paneSizes = useWorkbenchSlice('paneSizes');
+  const treeMode = useWorkbenchSlice('fileTreeMode');
 
-  const [treeMode, setTreeMode] = useState(false);
   const [fileFilter, setFileFilter] = useState('');
   const [collapsedDirs, setCollapsedDirs] = useState<Record<string, boolean>>({});
   const splitHRef = useRef<HTMLDivElement>(null);
@@ -670,7 +671,7 @@ export function ChangesStage({
             className="g-icon-btn"
             aria-label={treeMode ? 'Switch to flat list' : 'Switch to tree view'}
             title={treeMode ? 'Flat list' : 'Directory tree'}
-            onClick={() => setTreeMode((v) => !v)}
+            onClick={() => updateFileTreeMode(!treeMode)}
           >
             {treeMode ? <FlatViewIcon size={12} /> : <TreeViewIcon size={12} />}
           </button>

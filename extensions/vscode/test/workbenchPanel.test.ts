@@ -169,6 +169,7 @@ describe('WorkbenchManager perf & sync behaviors', () => {
           repoPath: repoA.repoPath,
           worktreePath: repoA.worktreePath,
           repoName: repoA.repoName,
+          fileTreeMode: true,
           initialSnapshot: sampleSnapshot,
         },
       ]);
@@ -211,6 +212,7 @@ describe('WorkbenchManager perf & sync behaviors', () => {
       repoPath: repoA.repoPath,
       worktreePath: repoA.worktreePath,
       repoName: repoA.repoName,
+      fileTreeMode: true,
     });
 
     resolvePrefetch(sampleSnapshot);
@@ -883,5 +885,256 @@ describe('WorkbenchManager perf & sync behaviors', () => {
     expect(onRepoMutated).toHaveBeenNthCalledWith(2, repoA.repoPath, 'ssh-b');
 
     manager.dispose();
+  });
+
+  it('syncs fileTreeMode into init and open panel, ignoring unchanged values', async () => {
+    const sidecar = new FakeSidecar();
+    const manager = new WorkbenchManager(
+      Uri.file('/ext') as unknown as import('vscode').Uri,
+      sidecar as unknown as GroveSidecar,
+      {
+        onOpenQuickPick: async () => {},
+        onOpenMergeEditor: async () => {},
+        getActiveContext: () => repoA,
+      },
+    );
+
+    manager.syncFileTreeMode(false);
+    manager.openWorkbench(repoA);
+    const panel = createdWebviewPanels[0];
+    panel.webview.emitMessage({ type: 'ready' });
+
+    await vi.waitFor(() => {
+      expect(panel.webview.postedMessages.some((m) => (m as { type?: string }).type === 'init')).toBe(true);
+    });
+    expect(panel.webview.postedMessages.find((m) => (m as { type?: string }).type === 'init')).toMatchObject({
+      type: 'init',
+      fileTreeMode: false,
+    });
+
+    const modeMessages = () =>
+      panel.webview.postedMessages.filter((m) => (m as { type?: string }).type === 'fileTreeModeChanged');
+    manager.syncFileTreeMode(false);
+    expect(modeMessages()).toEqual([]);
+
+    manager.syncFileTreeMode(true);
+    expect(modeMessages()).toEqual([{ type: 'fileTreeModeChanged', enabled: true }]);
+
+    manager.dispose();
+  });
+
+  it('persists setFileTreeMode without hostId on remote repos and survives panel dispose and reopen', async () => {
+    let resolveWrite!: () => void;
+    const sidecar = new FakeSidecar((method) => {
+      if (method === 'config.setFileTreeMode') {
+        return new Promise<unknown>((resolve) => {
+          resolveWrite = () => resolve({ fileTreeMode: false });
+        });
+      }
+      return Promise.resolve({});
+    });
+    const remoteRepo: ActiveRepoContext = {
+      repoPath: '/srv/grove',
+      worktreePath: '/srv/grove',
+      repoName: 'grove',
+      hostId: 'linux-01',
+      hostName: 'build-01',
+      hostKind: 'ssh',
+    };
+    const manager = new WorkbenchManager(
+      Uri.file('/ext') as unknown as import('vscode').Uri,
+      sidecar as unknown as GroveSidecar,
+      {
+        onOpenQuickPick: async () => {},
+        onOpenMergeEditor: async () => {},
+        getActiveContext: () => remoteRepo,
+      },
+    );
+
+    manager.openWorkbench(remoteRepo);
+    const firstPanel = createdWebviewPanels[0];
+    // Non-boolean and redundant default writes are ignored.
+    firstPanel.webview.emitMessage({ type: 'setFileTreeMode', enabled: 'yes' } as unknown as import('../shared/protocol.js').WebviewToHostMessage);
+    firstPanel.webview.emitMessage({ type: 'setFileTreeMode', enabled: true });
+    firstPanel.webview.emitMessage({ type: 'setFileTreeMode', enabled: false });
+
+    await vi.waitFor(() => {
+      expect(sidecar.requests.filter((r) => r.method === 'config.setFileTreeMode')).toHaveLength(1);
+    });
+    const writeReq = sidecar.requests.find((r) => r.method === 'config.setFileTreeMode')!;
+    expect(writeReq.params).toEqual({ enabled: false });
+    expect(writeReq.options?.signal).toBeUndefined();
+
+    // Closing the panel immediately must not cancel the in-flight persistence request.
+    firstPanel.dispose();
+    expect(sidecar.cancelled).toEqual([]);
+    resolveWrite();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    manager.openWorkbench(remoteRepo);
+    const reopenedPanel = createdWebviewPanels[1];
+    reopenedPanel.webview.emitMessage({ type: 'ready' });
+    await vi.waitFor(() => {
+      expect(reopenedPanel.webview.postedMessages.some((m) => (m as { type?: string }).type === 'init')).toBe(true);
+    });
+    expect(reopenedPanel.webview.postedMessages.find((m) => (m as { type?: string }).type === 'init')).toMatchObject({
+      type: 'init',
+      fileTreeMode: false,
+    });
+
+    manager.dispose();
+  });
+
+  it('ignores syncFileTreeMode while a write is pending or expectedSeq is stale', async () => {
+    let resolveWrite!: () => void;
+    const sidecar = new FakeSidecar((method) => {
+      if (method === 'config.setFileTreeMode') {
+        return new Promise<unknown>((resolve) => {
+          resolveWrite = () => resolve({ fileTreeMode: false });
+        });
+      }
+      return Promise.resolve({});
+    });
+    const manager = new WorkbenchManager(
+      Uri.file('/ext') as unknown as import('vscode').Uri,
+      sidecar as unknown as GroveSidecar,
+      {
+        onOpenQuickPick: async () => {},
+        onOpenMergeEditor: async () => {},
+        getActiveContext: () => repoA,
+      },
+    );
+
+    const seqBeforeToggle = manager.getFileTreeModeSeq();
+    manager.openWorkbench(repoA);
+    const panel = createdWebviewPanels[0];
+    panel.webview.emitMessage({ type: 'setFileTreeMode', enabled: false });
+    await vi.waitFor(() => {
+      expect(sidecar.requests.some((r) => r.method === 'config.setFileTreeMode')).toBe(true);
+    });
+
+    // Ignored while pending even with current seq.
+    manager.syncFileTreeMode(true, manager.getFileTreeModeSeq());
+    expect(panel.webview.postedMessages).toEqual([]);
+
+    resolveWrite();
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Ignored with stale expectedSeq after write settles.
+    manager.syncFileTreeMode(true, seqBeforeToggle);
+    expect(panel.webview.postedMessages).toEqual([]);
+
+    // Accepted once idle with current seq.
+    manager.syncFileTreeMode(true, manager.getFileTreeModeSeq());
+    expect(panel.webview.postedMessages).toEqual([{ type: 'fileTreeModeChanged', enabled: true }]);
+
+    manager.dispose();
+  });
+
+  it('supersedes queued rapid toggles and reverts only when the latest write fails', async () => {
+    const showError = vi.spyOn(vscodeWindow, 'showErrorMessage').mockResolvedValue(undefined);
+    const writes: Array<{
+      enabled: boolean;
+      resolve: (v: unknown) => void;
+      reject: (e: Error) => void;
+    }> = [];
+    const sidecar = new FakeSidecar((method, params) => {
+      if (method === 'config.setFileTreeMode') {
+        return new Promise((resolve, reject) => {
+          writes.push({ enabled: Boolean(params?.enabled), resolve, reject });
+        });
+      }
+      return Promise.resolve({});
+    });
+    const manager = new WorkbenchManager(
+      Uri.file('/ext') as unknown as import('vscode').Uri,
+      sidecar as unknown as GroveSidecar,
+      {
+        onOpenQuickPick: async () => {},
+        onOpenMergeEditor: async () => {},
+        getActiveContext: () => repoA,
+      },
+    );
+
+    manager.openWorkbench(repoA);
+    const panel = createdWebviewPanels[0];
+
+    panel.webview.emitMessage({ type: 'setFileTreeMode', enabled: false });
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+
+    // Rapidly toggle true then false while write #1 is in flight; intermediate true is superseded.
+    panel.webview.emitMessage({ type: 'setFileTreeMode', enabled: true });
+    panel.webview.emitMessage({ type: 'setFileTreeMode', enabled: false });
+
+    // Failure of superseded write #1 must not revert or notify.
+    writes[0].reject(new Error('transient'));
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes.map((w) => w.enabled)).toEqual([false, false]);
+    expect(showError).not.toHaveBeenCalled();
+    expect(panel.webview.postedMessages).toEqual([]);
+
+    // Write #2 succeeds -> persisted value is now false.
+    writes[1].resolve({ fileTreeMode: false });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Latest write #3 fails -> reverts to persisted false, notifies panel and user.
+    panel.webview.emitMessage({ type: 'setFileTreeMode', enabled: true });
+    await vi.waitFor(() => expect(writes).toHaveLength(3));
+    writes[2].reject(new Error('disk full'));
+
+    await vi.waitFor(() => {
+      expect(panel.webview.postedMessages).toEqual([{ type: 'fileTreeModeChanged', enabled: false }]);
+    });
+    expect(showError).toHaveBeenCalledTimes(1);
+    expect(showError).toHaveBeenCalledWith('Failed to save file tree view mode: disk full');
+
+    panel.dispose();
+    manager.openWorkbench(repoA);
+    const reopened = createdWebviewPanels[1];
+    reopened.webview.emitMessage({ type: 'ready' });
+    await vi.waitFor(() => {
+      expect(reopened.webview.postedMessages.some((m) => (m as { type?: string }).type === 'init')).toBe(true);
+    });
+    expect(reopened.webview.postedMessages.find((m) => (m as { type?: string }).type === 'init')).toMatchObject({
+      type: 'init',
+      fileTreeMode: false,
+    });
+
+    manager.dispose();
+  });
+
+  it('does not show an error message when a fileTreeMode write fails after manager dispose', async () => {
+    const showError = vi.spyOn(vscodeWindow, 'showErrorMessage').mockResolvedValue(undefined);
+    let rejectWrite!: (err: Error) => void;
+    const sidecar = new FakeSidecar((method) => {
+      if (method === 'config.setFileTreeMode') {
+        return new Promise((_resolve, reject) => {
+          rejectWrite = reject;
+        });
+      }
+      return Promise.resolve({});
+    });
+    const manager = new WorkbenchManager(
+      Uri.file('/ext') as unknown as import('vscode').Uri,
+      sidecar as unknown as GroveSidecar,
+      {
+        onOpenQuickPick: async () => {},
+        onOpenMergeEditor: async () => {},
+        getActiveContext: () => repoA,
+      },
+    );
+
+    manager.openWorkbench(repoA);
+    createdWebviewPanels[0].webview.emitMessage({ type: 'setFileTreeMode', enabled: false });
+    await vi.waitFor(() => {
+      expect(sidecar.requests.some((r) => r.method === 'config.setFileTreeMode')).toBe(true);
+    });
+
+    manager.dispose();
+    rejectWrite(new Error('sidecar closed'));
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(showError).not.toHaveBeenCalled();
   });
 });

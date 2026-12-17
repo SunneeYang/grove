@@ -568,10 +568,12 @@ describe('ChangesStage Desktop-aligned layout', () => {
     const filterInput = screen.getByLabelText('Filter files') as HTMLInputElement;
 
     fireEvent.change(filterInput, { target: { value: 'alpha' } });
-    expect(screen.getByText('src/alpha.ts')).toBeTruthy();
-    expect(screen.queryByText('docs/readme.md')).toBeNull();
-    expect(screen.queryByText('src/conflict.ts')).toBeNull();
-    expect(screen.queryByText('src/beta.ts')).toBeNull();
+    expect(screen.getByText('alpha.ts').getAttribute('title')).toBe('src/alpha.ts');
+    expect(screen.getByText('src')).toBeTruthy();
+    expect(screen.queryByTitle('docs/readme.md')).toBeNull();
+    expect(screen.queryByText('docs')).toBeNull();
+    expect(screen.queryByTitle('src/conflict.ts')).toBeNull();
+    expect(screen.queryByTitle('src/beta.ts')).toBeNull();
     expect(screen.getAllByText('No matching files')).toHaveLength(1);
 
     fireEvent.change(filterInput, { target: { value: 'zzz' } });
@@ -581,16 +583,16 @@ describe('ChangesStage Desktop-aligned layout', () => {
       patchWorkbenchState({ repoPath: '/repos/b', worktreePath: '/repos/b', repoName: 'b' });
     });
     expect(filterInput.value).toBe('');
-    expect(screen.getByText('docs/readme.md')).toBeTruthy();
+    expect(screen.getByText('readme.md').getAttribute('title')).toBe('docs/readme.md');
 
     fireEvent.change(filterInput, { target: { value: 'beta' } });
-    expect(screen.queryByText('docs/readme.md')).toBeNull();
+    expect(screen.queryByTitle('docs/readme.md')).toBeNull();
 
     act(() => {
       patchWorkbenchState({ hostId: 'peer-1' });
     });
     expect(filterInput.value).toBe('');
-    expect(screen.getByText('docs/readme.md')).toBeTruthy();
+    expect(screen.getByText('readme.md').getAttribute('title')).toBe('docs/readme.md');
   });
 
   it('groups conflicted files, deduplicates by path, hides row actions, and excludes them from bulk actions', async () => {
@@ -640,8 +642,10 @@ describe('ChangesStage Desktop-aligned layout', () => {
 
     const conflictsGroup = screen.getByTestId('conflicts-group');
     expect(within(conflictsGroup).getByText('Conflicts (2)')).toBeTruthy();
-    expect(screen.getAllByText('src/dup.ts')).toHaveLength(1);
-    expect(within(conflictsGroup).getByText('src/op.ts')).toBeTruthy();
+    expect(within(conflictsGroup).getByText('src')).toBeTruthy();
+    expect(screen.getAllByTitle('src/dup.ts')).toHaveLength(1);
+    expect(within(conflictsGroup).getByText('dup.ts').getAttribute('title')).toBe('src/dup.ts');
+    expect(within(conflictsGroup).getByText('op.ts').getAttribute('title')).toBe('src/op.ts');
     expect(within(conflictsGroup).getAllByText('U')).toHaveLength(2);
     expect(within(conflictsGroup).queryAllByRole('button')).toHaveLength(0);
     expect(screen.getByText('No staged changes')).toBeTruthy();
@@ -663,5 +667,53 @@ describe('ChangesStage Desktop-aligned layout', () => {
       );
       expect(discardCall?.params).toEqual({ repoPath: '/repos/grove', paths: ['src/normal.ts'] });
     });
+  });
+
+  it('defaults to tree mode, posts setFileTreeMode on toggle, persists across remount and repo switch, and reflects host sync', () => {
+    const sent: WebviewToHostMessage[] = [];
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        sent.push(msg);
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    patchWorkbenchState({
+      hostId: 'local',
+      repoPath: '/repos/a',
+      worktreePath: '/repos/a',
+      repoName: 'a',
+      snapshot: makeDirtySnapshot(false),
+    });
+
+    const { unmount } = render(<ChangesStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
+    expect(screen.getByRole('button', { name: 'Switch to flat list' })).toBeTruthy();
+    expect(screen.getByText('src')).toBeTruthy();
+    expect(screen.getByText('app.ts').getAttribute('title')).toBe('src/app.ts');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to flat list' }));
+    expect(sent).toEqual([{ type: 'setFileTreeMode', enabled: false }]);
+    expect(screen.getByRole('button', { name: 'Switch to tree view' })).toBeTruthy();
+    expect(screen.getByText('src/app.ts')).toBeTruthy();
+    expect(screen.queryByText('src')).toBeNull();
+
+    act(() => {
+      patchWorkbenchState({ repoPath: '/repos/b', worktreePath: '/repos/b', repoName: 'b' });
+    });
+    expect(screen.getByText('src/app.ts')).toBeTruthy();
+
+    unmount();
+    render(<ChangesStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
+    expect(screen.getByRole('button', { name: 'Switch to tree view' })).toBeTruthy();
+    expect(screen.getByText('src/app.ts')).toBeTruthy();
+
+    act(() => {
+      patchWorkbenchState({ fileTreeMode: true });
+    });
+    expect(screen.getByRole('button', { name: 'Switch to flat list' })).toBeTruthy();
+    expect(screen.getByText('src')).toBeTruthy();
+    expect(screen.getByText('app.ts').getAttribute('title')).toBe('src/app.ts');
+    expect(sent).toHaveLength(1);
   });
 });

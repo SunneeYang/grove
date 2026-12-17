@@ -2155,3 +2155,83 @@ func TestServeConfigSaveGitOnly(t *testing.T) {
 		t.Fatal("expected error for custom git source with empty git_path")
 	}
 }
+
+func TestServeConfigSetFileTreeModeAndPreservation(t *testing.T) {
+	w := newTestWorkspace(t)
+	client := startTestServe(t, w.configPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+
+	var staleCfgRes struct {
+		Config config.Config `json:"config"`
+	}
+	client.call("config.get", map[string]any{}, &staleCfgRes)
+	if !staleCfgRes.Config.UI.FileTreeMode {
+		t.Fatal("expected default UI.FileTreeMode=true")
+	}
+
+	bad := client.callRaw("config.setFileTreeMode", map[string]any{})
+	if bad.Error == nil || bad.Error.Code != rpcCodeInvalidParams {
+		t.Fatalf("expected invalidParams error when enabled is omitted, got %+v", bad.Error)
+	}
+
+	var setRes struct {
+		FileTreeMode bool          `json:"fileTreeMode"`
+		Config       config.Config `json:"config"`
+	}
+	client.call("config.setFileTreeMode", map[string]any{"enabled": false}, &setRes)
+	if setRes.FileTreeMode || setRes.Config.UI.FileTreeMode {
+		t.Fatalf("expected fileTreeMode=false in response, got %+v", setRes)
+	}
+	reloaded, err := config.Load(w.configPath)
+	if err != nil {
+		t.Fatalf("reload config.toml: %v", err)
+	}
+	if reloaded.UI.FileTreeMode {
+		t.Fatal("expected file_tree_mode=false persisted to config.toml")
+	}
+
+	// Stale full config.save must preserve UI.FileTreeMode=false while updating other fields.
+	staleCfgRes.Config.MaxScanDepth = 6
+	var saveRes struct {
+		Config config.Config `json:"config"`
+	}
+	client.call("config.save", map[string]any{"config": staleCfgRes.Config}, &saveRes)
+	if saveRes.Config.MaxScanDepth != 6 || saveRes.Config.UI.FileTreeMode {
+		t.Fatalf("stale config.save unexpected result: depth=%d fileTreeMode=%v", saveRes.Config.MaxScanDepth, saveRes.Config.UI.FileTreeMode)
+	}
+
+	// gitOnly config.save must also preserve UI.FileTreeMode=false.
+	client.call("config.save", map[string]any{
+		"gitOnly": true,
+		"config": config.Config{
+			UI:  config.UIConfig{FileTreeMode: true},
+			Git: config.GitConfig{Source: config.GitSourceSystem},
+		},
+	}, &saveRes)
+	if saveRes.Config.Git.Source != config.GitSourceSystem || saveRes.Config.UI.FileTreeMode {
+		t.Fatalf("gitOnly config.save unexpected result: git=%+v fileTreeMode=%v", saveRes.Config.Git, saveRes.Config.UI.FileTreeMode)
+	}
+	reloaded, err = config.Load(w.configPath)
+	if err != nil {
+		t.Fatalf("reload config.toml after saves: %v", err)
+	}
+	if reloaded.UI.FileTreeMode {
+		t.Fatal("expected file_tree_mode=false preserved on disk after config.save")
+	}
+
+	client.call("config.setFileTreeMode", map[string]any{"enabled": true}, &setRes)
+	if !setRes.FileTreeMode || !setRes.Config.UI.FileTreeMode {
+		t.Fatalf("expected fileTreeMode=true in response, got %+v", setRes)
+	}
+	reloaded, err = config.Load(w.configPath)
+	if err != nil {
+		t.Fatalf("reload config.toml after re-enable: %v", err)
+	}
+	if !reloaded.UI.FileTreeMode {
+		t.Fatal("expected file_tree_mode=true persisted to config.toml")
+	}
+}

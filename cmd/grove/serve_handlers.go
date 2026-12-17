@@ -228,6 +228,8 @@ func (s *serveServer) dispatch(ctx context.Context, method string, rawParams jso
 		}, nil
 	case "config.save":
 		return s.handleConfigSave(rawParams)
+	case "config.setFileTreeMode":
+		return s.handleConfigSetFileTreeMode(rawParams)
 
 	// Auth
 	case "auth.toolchainStatus":
@@ -3177,10 +3179,11 @@ func (s *serveServer) handleConfigSave(raw json.RawMessage) (any, error) {
 	} else {
 		next = p.Config.Clone()
 		if curCfg != nil {
-			// Preserve sidebar-owned visibility, pinning, sort, and collapse fields when unrelated settings save.
+			// Preserve UI/sidebar-owned sort, file tree mode, visibility, pinning, and collapse fields when unrelated settings save.
 			if curCfg.UI.RepoSort != "" {
 				next.UI.RepoSort = curCfg.UI.RepoSort
 			}
+			next.UI.FileTreeMode = curCfg.UI.FileTreeMode
 			next.Groups.HiddenRepos = slices.Clone(curCfg.Groups.HiddenRepos)
 			next.Groups.HiddenDirs = slices.Clone(curCfg.Groups.HiddenDirs)
 			next.Groups.PinnedRepos = slices.Clone(curCfg.Groups.PinnedRepos)
@@ -3212,6 +3215,32 @@ func (s *serveServer) handleConfigSave(raw json.RawMessage) (any, error) {
 	}
 	s.applyConfigLocked(&next)
 	return map[string]any{"config": &next}, nil
+}
+
+func (s *serveServer) handleConfigSetFileTreeMode(raw json.RawMessage) (any, error) {
+	p, err := decodeParams[struct {
+		Enabled *bool `json:"enabled"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	if p.Enabled == nil {
+		return nil, invalidParams("enabled is required")
+	}
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	_, curCfg, _ := s.snapshotState()
+	next := curCfg.Clone()
+	next.UI.FileTreeMode = *p.Enabled
+	if err := s.saveAndSyncConfigLocked(next); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"fileTreeMode": next.UI.FileTreeMode,
+		"config":       &next,
+	}, nil
 }
 
 // --- Auth ---

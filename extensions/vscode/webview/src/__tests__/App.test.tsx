@@ -1277,4 +1277,62 @@ describe('App view routing and RPC bridge', () => {
     expect(snapshotCount).toBe(2);
     expect(screen.queryByText('Loading repository...')).toBeNull();
   });
+
+  it('applies init.fileTreeMode, preserves it across mode switches, and updates on fileTreeModeChanged', async () => {
+    const sent = installMockHost((method) => {
+      if (method === 'diff.getFile') {
+        return { Kind: 'text', Path: 'src/app.ts', Hunks: [] } satisfies FileDiff;
+      }
+      if (method === 'history.listCommits') {
+        return { commits: [], hasMore: false };
+      }
+      return {};
+    });
+
+    const snap: RepoSnapshot = {
+      Branches: [{ Name: 'main', FullRef: 'refs/heads/main', IsCurrent: true, IsRemote: false, Ahead: 0, Behind: 0, HeadSHA: '1' }],
+      Stashes: [],
+      Changes: [{ Path: 'src/app.ts', Status: 'M', Staged: false }],
+      Operation: { Kind: '', InProgress: false, HasConflicts: false },
+      Flow: { Initialized: false, ProductionBranch: 'main', DevelopBranch: 'develop', FeaturePrefix: 'feature/', ReleasePrefix: 'release/', HotfixPrefix: 'hotfix/', TagPrefix: 'v' },
+      LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+    };
+
+    const { container } = render(<App />);
+    sendHostMessage({
+      type: 'init',
+      view: 'workbench',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      initialMode: 'changes',
+      fileTreeMode: false,
+      initialSnapshot: snap,
+    });
+
+    const filesPane = () => container.querySelector('.g-files-pane') as HTMLElement;
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Switch to tree view' })).toBeTruthy();
+      expect(filesPane().textContent).toContain('src/app.ts');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /All Commits/i }));
+    await waitFor(() => {
+      expect(container.querySelector('.g-files-pane')).toBeNull();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Local Changes/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Switch to tree view' })).toBeTruthy();
+      expect(filesPane().textContent).toContain('src/app.ts');
+    });
+
+    sendHostMessage({ type: 'fileTreeModeChanged', enabled: true });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Switch to flat list' })).toBeTruthy();
+      expect(filesPane().textContent).not.toContain('src/app.ts');
+      expect(filesPane().textContent).toContain('src');
+      expect(filesPane().textContent).toContain('app.ts');
+    });
+    expect(sent.some((m) => m.type === 'setFileTreeMode')).toBe(false);
+  });
 });
