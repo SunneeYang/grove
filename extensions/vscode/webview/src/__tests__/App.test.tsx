@@ -111,12 +111,12 @@ describe('App view routing and RPC bridge', () => {
 
     await waitFor(() => {
       expect(container.querySelector('[data-view="auth"]')).toBeTruthy();
-      expect(screen.getByText('Grove: Git & Auth')).toBeTruthy();
+      expect(screen.getByText('Grove Settings')).toBeTruthy();
       expect(screen.getByRole('tab', { name: /Git & Auth/i }).getAttribute('aria-selected')).toBe(
         'true',
       );
       expect(
-        screen.getByRole('tab', { name: /Hosts & Sharing/i }).getAttribute('aria-selected'),
+        screen.getByRole('tab', { name: /Hosts & Roots/i }).getAttribute('aria-selected'),
       ).toBe('false');
     });
   });
@@ -1063,7 +1063,7 @@ describe('App view routing and RPC bridge', () => {
       LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
     };
 
-    installMockHost((method, params) => {
+    const sent = installMockHost((method, params) => {
       if (method === 'diff.getFile') {
         diffCalls.push(params ?? {});
         const p = String(params?.path ?? '');
@@ -1098,13 +1098,19 @@ describe('App view routing and RPC bridge', () => {
     expect(bCalls[0].keys).toBeUndefined();
     expect(bCalls[0].format).toBeUndefined();
 
-    // Open Git & Auth modal from More menu, render safely with nested helper, and close on Escape
+    // Settings gear routes directly to singleton Settings panel (no nested Workbench modal);
+    // Health modal from More menu still closes on Escape and restores focus to More button.
+    const gearBtn = screen.getByRole('button', { name: 'Grove Settings' });
+    fireEvent.click(gearBtn);
+    expect(sent).toContainEqual({ type: 'openVSCodeAction', action: 'openSettings' });
+
     const moreBtn = screen.getByRole('button', { name: 'More repository actions' });
     fireEvent.click(moreBtn);
-    fireEvent.click(screen.getByRole('menuitem', { name: /Git & Auth Settings/i }));
-    await waitFor(() => expect(screen.getByText('Keychain: osxkeychain')).toBeTruthy());
+    expect(screen.queryByRole('menuitem', { name: /Git & Auth Settings/i })).toBeNull();
+    fireEvent.click(screen.getByRole('menuitem', { name: /Repository Health Check/i }));
+    await waitFor(() => expect(getWorkbenchState().healthOpen).toBe(true));
     fireEvent.keyDown(window, { key: 'Escape' });
-    expect(getWorkbenchState().authModalOpen).toBe(false);
+    expect(getWorkbenchState().healthOpen).toBe(false);
     expect(document.activeElement).toBe(moreBtn);
   });
 

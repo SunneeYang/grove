@@ -152,15 +152,16 @@ func settingsRemote(read func() *ViewModel, palette settingsPalette, act Actions
 	}
 
 	saveLocalRoots := func(nextRoots []string) {
-		if len(nextRoots) == 0 {
-			rootsErr.Set("Add at least one workspace root before removing the last folder.")
+		curCfg := settingsConfig(read)
+		if len(nextRoots) == 0 && len(curCfg.Hosts) == 0 {
+			rootsErr.Set("Add at least one workspace root or remote computer before removing the last folder.")
 			return
 		}
 		rootsErr.Set("")
 		if act.SaveConfig == nil || rootsBusy() {
 			return
 		}
-		next := settingsConfig(read).Clone()
+		next := curCfg.Clone()
 		next.Roots = slices.Clone(nextRoots)
 		if err := act.SaveConfig(next, SettingsHosts, true); err != nil {
 			rootsErr.Set(err.Error())
@@ -280,12 +281,12 @@ func settingsRemote(read func() *ViewModel, palette settingsPalette, act Actions
 												Style(s.Font(theme.FontMono), s.FontSize(11), s.SingleLine(true), s.Ellipsis("…"))
 										})
 										settingsCloseButton(palette, "Remove root", true, func() {
-											cur := settingsConfig(read).Roots
-											if len(cur) <= 1 {
-												rootsErr.Set("Add at least one workspace root before removing the last folder.")
+											curCfg := settingsConfig(read)
+											if len(curCfg.Roots) <= 1 && len(curCfg.Hosts) == 0 {
+												rootsErr.Set("Add at least one workspace root or remote computer before removing the last folder.")
 												return
 											}
-											saveLocalRoots(slices.Delete(slices.Clone(cur), idx, idx+1))
+											saveLocalRoots(slices.Delete(slices.Clone(curCfg.Roots), idx, idx+1))
 										}).Disabled(rootsBusy).Style(s.Width(24), s.Height(24))
 									})
 								}

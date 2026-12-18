@@ -20,6 +20,7 @@ import { confirmAction, copyText, notify, rpc } from '../vscodeApi';
 export interface AuthSettingsViewProps {
   onClose?: () => void;
   embedded?: boolean;
+  onAutoSaved?: (label?: string) => void;
 }
 
 type GitSource = 'auto' | 'bundled' | 'system' | 'custom';
@@ -42,11 +43,16 @@ function normalizeCredentialHelper(raw: unknown): CredentialHelperInfo | null {
   return { Helper: helper, DefaultHelper: defaultHelper, OSStoreDetected: osStoreDetected };
 }
 
-export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsViewProps) {
+export function AuthSettingsView({
+  onClose,
+  embedded = false,
+  onAutoSaved,
+}: AuthSettingsViewProps) {
   const [fullConfig, setFullConfig] = useState<Record<string, unknown> | null>(null);
   const [configLoaded, setConfigLoaded] = useState(false);
   const [configError, setConfigError] = useState<string | null>(null);
   const [gitSource, setGitSource] = useState<GitSource>('auto');
+  const [savedGitSource, setSavedGitSource] = useState<GitSource>('auto');
   const [customGitPath, setCustomGitPath] = useState('');
   const [toolchain, setToolchain] = useState<ToolchainInfo | null>(null);
 
@@ -99,7 +105,10 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
       const src = cfg?.Git?.Source ?? cfgRes.value.GitSource;
       const custom =
         cfg?.Git?.GitPath ?? cfgRes.value.GitPath ?? cfg?.Git?.CustomPath ?? cfgRes.value.CustomGitPath;
-      if (src) setGitSource(src);
+      if (src) {
+        setGitSource(src);
+        setSavedGitSource(src);
+      }
       if (custom !== undefined) setCustomGitPath(custom);
       setConfigLoaded(true);
       setConfigError(null);
@@ -133,6 +142,7 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
 
   async function saveToolchain(nextSource: GitSource, nextCustomPath: string) {
     if (!configLoaded) return;
+    const prevSource = savedGitSource;
     setBusy('toolchain');
     try {
       const fresh = await rpc<{ config?: Record<string, unknown> }>('config.get');
@@ -156,14 +166,25 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
         gitOnly: true,
       });
       if (saved?.config) setFullConfig(saved.config);
-      const tcRaw = await rpc<ToolchainInfo | { toolchain?: ToolchainInfo }>('auth.toolchainStatus');
-      const tc =
-        tcRaw && 'toolchain' in tcRaw && tcRaw.toolchain
-          ? tcRaw.toolchain
-          : (tcRaw as ToolchainInfo);
-      setToolchain(tc);
+      setSavedGitSource(nextSource);
+      onAutoSaved?.('Auto-saved');
       notify('info', 'Git toolchain settings saved');
+      try {
+        const tcRaw = await rpc<ToolchainInfo | { toolchain?: ToolchainInfo }>('auth.toolchainStatus');
+        const tc =
+          tcRaw && 'toolchain' in tcRaw && tcRaw.toolchain
+            ? tcRaw.toolchain
+            : (tcRaw as ToolchainInfo);
+        setToolchain(tc);
+      } catch (statusErr) {
+        notify(
+          'warn',
+          'Git saved, but toolchain refresh failed',
+          statusErr instanceof Error ? statusErr.message : String(statusErr),
+        );
+      }
     } catch (err) {
+      setGitSource(prevSource);
       notify('error', 'Save toolchain failed', err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(null);
@@ -187,6 +208,7 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
         email: trimmed.Email,
       });
       setSavedIdentity(trimmed);
+      onAutoSaved?.('Identity saved');
       notify('info', 'Global Git identity saved');
     } catch (err) {
       notify('error', 'Save identity failed', err instanceof Error ? err.message : String(err));
@@ -290,10 +312,10 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
         </div>
 
         <div className="g-settings-surface">
-          <div className="g-settings-row">
-            <div>
-              <div style={{ fontWeight: 500 }}>Git binary source</div>
-              <div style={{ fontSize: 11, color: 'var(--g-fg-3)', marginTop: 2 }}>
+          <div className="g-settings-row g-settings-row--responsive">
+            <div style={{ minWidth: 0 }}>
+              <div className="g-row-title">Git binary source</div>
+              <div className="g-row-desc">
                 Auto, Bundled, and System apply immediately when selected.
               </div>
             </div>
@@ -383,7 +405,7 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
 
         <div className="g-settings-surface">
           <div className="g-settings-row g-settings-row--stack">
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+            <div className="g-settings-grid-2">
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                 <span style={{ fontSize: 11, color: 'var(--g-fg-2)' }}>user.name</span>
                 <input
@@ -403,11 +425,22 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
                 />
               </label>
             </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap',
+              }}
+            >
+              <span style={{ fontSize: 11, color: 'var(--g-fg-2)' }}>
+                {identityDirty ? 'Unsaved global Git identity' : 'No unsaved identity changes'}
+              </span>
               <button
                 type="button"
                 className={identityDirty ? 'g-btn-primary' : 'g-btn-secondary'}
-                disabled={busy !== null}
+                disabled={busy !== null || !identityDirty}
                 onClick={saveIdentity}
               >
                 Save identity
@@ -424,10 +457,10 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
         </div>
 
         <div className="g-settings-surface">
-          <div className="g-settings-row">
+          <div className="g-settings-row g-settings-row--responsive">
             <div style={{ minWidth: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <span style={{ fontWeight: 500 }}>OS keychain</span>
+                <span className="g-row-title">OS keychain</span>
                 {credHelper ? (
                   <span className={credHelper.OSStoreDetected ? 'g-badge g-badge--add' : 'g-badge'}>
                     {credHelper.OSStoreDetected
@@ -436,7 +469,7 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
                   </span>
                 ) : null}
               </div>
-              <div style={{ fontSize: 11, color: 'var(--g-fg-3)', marginTop: 2 }}>
+              <div className="g-row-desc">
                 Tokens are written directly to the OS credential store and never persisted in plaintext config.
               </div>
             </div>
@@ -453,7 +486,7 @@ export function AuthSettingsView({ onClose, embedded = false }: AuthSettingsView
 
           {credDrawerOpen ? (
             <div className="g-settings-drawer">
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+              <div className="g-settings-grid-3">
                 <input
                   aria-label="HTTPS host"
                   className="g-input"

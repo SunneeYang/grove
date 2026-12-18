@@ -217,7 +217,7 @@ func newControllerWithServices(cfg *config.Config, bus *eventbus.Bus, svcs *app.
 			ConfigPath:     cfgPath, AppVersion: buildinfo.NormalizedVersion(),
 			CommitsRevision: 1, DiffRevision: 1,
 			SidebarRevision: 1, RefsRevision: 1, ChangesRevision: 1, ShortcutsRevision: 1,
-			OnboardingOpen: len(initialConfig.Roots) == 0,
+			OnboardingOpen: initialConfig.NeedsOnboarding(),
 			Update: views.UpdateState{
 				Snapshot: updater.Snapshot{
 					Status:         updater.StatusIdle,

@@ -2,6 +2,8 @@ import type {
   HostToWebviewMessage,
   LensKind,
   QuickPickKind,
+  SettingsTab,
+  VSCodeHostAction,
   WebviewToHostMessage,
 } from './types';
 
@@ -30,6 +32,8 @@ let nextId = 1;
 
 const pendingRpcs = new Map<string, PendingRpc>();
 const pendingConfirms = new Map<string, (confirmed: boolean) => void>();
+const pendingFolderPicks = new Map<string, (paths: string[]) => void>();
+const pendingHostActions = new Map<string, (res: { ok: boolean; error?: string }) => void>();
 const hostListeners = new Set<HostListener>();
 
 function createAbortError(): Error {
@@ -191,6 +195,24 @@ function handleWindowMessage(event: MessageEvent<HostToWebviewMessage>): void {
     return;
   }
 
+  if (msg.type === 'pickedFolders') {
+    const resolve = pendingFolderPicks.get(msg.id);
+    if (resolve) {
+      pendingFolderPicks.delete(msg.id);
+      resolve(Array.isArray(msg.paths) ? msg.paths : []);
+    }
+    return;
+  }
+
+  if (msg.type === 'hostActionResult') {
+    const resolve = pendingHostActions.get(msg.id);
+    if (resolve) {
+      pendingHostActions.delete(msg.id);
+      resolve({ ok: msg.ok, ...(msg.error ? { error: msg.error } : {}) });
+    }
+    return;
+  }
+
   for (const listener of hostListeners) {
     listener(msg);
   }
@@ -341,10 +363,35 @@ export function notify(
   postToHost({ type: 'notify', level, message, detail });
 }
 
+export function pickWorkspaceFolders(): Promise<string[]> {
+  const id = `pick_${nextId++}`;
+  return new Promise<string[]>((resolve) => {
+    pendingFolderPicks.set(id, resolve);
+    postToHost({ type: 'pickWorkspaceFolders', id });
+  });
+}
+
+export function openVSCodeAction(action: VSCodeHostAction, tab?: SettingsTab): void {
+  postToHost({ type: 'openVSCodeAction', action, ...(tab ? { tab } : {}) });
+}
+
+export function runVSCodeAction(
+  action: VSCodeHostAction,
+  tab?: SettingsTab,
+): Promise<{ ok: boolean; error?: string }> {
+  const id = `action_${nextId++}`;
+  return new Promise<{ ok: boolean; error?: string }>((resolve) => {
+    pendingHostActions.set(id, resolve);
+    postToHost({ type: 'openVSCodeAction', action, ...(tab ? { tab } : {}), id });
+  });
+}
+
 // Test helper: resets singleton API cache between unit tests
 export function __resetVsCodeApiForTests(): void {
   cachedApi = null;
   pendingRpcs.clear();
   pendingConfirms.clear();
+  pendingFolderPicks.clear();
+  pendingHostActions.clear();
   hostListeners.clear();
 }

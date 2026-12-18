@@ -192,6 +192,21 @@ export const MoreIcon = makeLineIcon(
   12,
   'M2.5 6 H2.6 M6 6 H6.1 M9.5 6 H9.6',
 );
+export const SettingsGearIcon = makeLineIcon(
+  13,
+  13,
+  'M6.5 4.4 A2.1 2.1 0 1 0 6.5 8.6 A2.1 2.1 0 1 0 6.5 4.4 M6.5 1.4 V2.8 M6.5 10.2 V11.6 M1.4 6.5 H2.8 M10.2 6.5 H11.6 M2.9 2.9 L3.9 3.9 M9.1 9.1 L10.1 10.1 M10.1 2.9 L9.1 3.9 M3.9 9.1 L2.9 10.1',
+);
+export const SlidersIcon = makeLineIcon(
+  13,
+  13,
+  'M2 3.5 H5 M8 3.5 H11 M6.5 2 V5 M2 9.5 H8 M11 9.5 H11.2 M9.5 8 V11',
+);
+export const ActivityIcon = makeLineIcon(
+  13,
+  13,
+  'M1.5 6.8 H3.8 L5.3 2.8 L7.7 10.2 L9.2 6.8 H11.5',
+);
 
 // Exact branchIconSVG from cmd/grove-gui/views/icons.go
 export function BranchIcon({ size = 12, className, title }: IconProps) {

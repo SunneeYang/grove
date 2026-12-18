@@ -449,8 +449,8 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	if k == "ctrl+s" || d.kind == "onboarding" && k == "enter" {
-		if d.kind == "onboarding" && len(s.next.Roots) == 0 {
-			d.err = errors.New("Add at least one workspace folder")
+		if d.kind == "onboarding" && s.next.NeedsOnboarding() {
+			d.err = errors.New("Add a workspace folder or connect a remote computer")
 			return nil
 		}
 		d.err = nil
@@ -467,8 +467,12 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 		if d.kind == "onboarding" {
 			m.dialog = nil
 			cmd := m.saveConfig(nextCfg, "Settings saved")
-			if m.cfg.Roots == nil || len(m.cfg.Roots) == 0 {
-				m.dialog, d.err = d, errors.New(m.lastErr.detail)
+			if m.cfg.NeedsOnboarding() {
+				msg := "Settings could not be saved"
+				if m.lastErr != nil && m.lastErr.detail != "" {
+					msg = m.lastErr.detail
+				}
+				m.dialog, d.err = d, errors.New(msg)
 			}
 			return cmd
 		}
@@ -520,15 +524,36 @@ func (m *app) settingsKey(d *dialog, key tea.KeyMsg) tea.Cmd {
 			}
 			d.err = err
 			return nil
+		case "p":
+			if d.kind == "onboarding" {
+				d.err = nil
+				m.openAddPeerHostDialog(d, s)
+				return nil
+			}
+		case "s":
+			if d.kind == "onboarding" {
+				d.err = nil
+				m.openAddSSHHostDialog(d, s)
+				return nil
+			}
 		case "d":
 			if s.index < len(s.next.Roots) {
 				s.next.Roots = slices.Delete(s.next.Roots, s.index, s.index+1)
-				s.index = min(s.index, max(0, len(s.next.Roots)-1))
+			} else if d.kind == "onboarding" {
+				hostIdx := s.index - len(s.next.Roots)
+				if hostIdx >= 0 && hostIdx < len(s.next.Hosts) {
+					s.next.Hosts = slices.Delete(s.next.Hosts, hostIdx, hostIdx+1)
+				}
 			}
+			total := len(s.next.Roots)
+			if d.kind == "onboarding" {
+				total += len(s.next.Hosts)
+			}
+			s.index = min(s.index, max(0, total-1))
 			return nil
 		}
 		if d.kind == "onboarding" {
-			s.index, _ = listMove(k, s.index, len(s.next.Roots), 8)
+			s.index, _ = listMove(k, s.index, len(s.next.Roots)+len(s.next.Hosts), 8)
 			return nil
 		}
 	}
@@ -650,17 +675,51 @@ func (m *app) settingsContent(d *dialog, w int) (string, string, []string, int, 
 	s, styles := d.settings, m.styles
 	if s.edit != nil {
 		lines := []string{styles.RepoName.Render(s.edit.label), onSurface(fit(terminalText(s.edit.text)+"█", w), tuiBgInput)}
-		return "Edit " + s.edit.label, "", lines, 1, "Enter apply · Esc cancel"
+		editHint := "Enter apply · Esc cancel"
+		if d.kind == "onboarding" {
+			editHint = "Enter apply path (then Enter to save) · Esc cancel"
+		}
+		return "Edit " + s.edit.label, "", lines, 1, editHint
 	}
 	if d.kind == "onboarding" {
 		cwd, _ := os.Getwd()
-		lines := []string{"Add a workspace folder containing your Git repositories.", "",
-			"[.] Add Current Directory (" + terminalText(cwd) + ")", "[a] Enter Path Manually", ""}
+		lines := []string{
+			styles.Muted.Render("Add local workspace folders or connect a remote computer."),
+			"",
+			styles.Brand.Render("[.]") + " Add Current Directory (" + terminalText(cwd) + ")",
+			styles.Brand.Render("[a]") + " Enter Path Manually",
+			styles.HostRemoteAccent.Render("[p]") + " Pair Remote Computer (grove-pair://)",
+			styles.HostRemoteAccent.Render("[s]") + " Connect Linux Server (SSH)",
+			"",
+		}
+		totalItems := len(s.next.Roots) + len(s.next.Hosts)
+		if totalItems > 0 && s.index >= totalItems {
+			s.index = totalItems - 1
+		}
 		for i, root := range s.next.Roots {
 			rs, mark := rowStyle(styles, i == s.index, true)
-			lines = append(lines, fitStyled(mark+rs.RepoRow.Render(terminalText(root)), w, rs.RowSpace))
+			lines = append(lines, fitStyled(mark+rs.Brand.Render("[Local]")+" "+rs.RepoRow.Render(terminalText(root)), w, rs.RowSpace))
 		}
-		return "◆ Welcome to Grove", "", lines, 5 + s.index, "[Enter] Save & Scan · [d] Remove · [Esc] Close"
+		for j, hc := range s.next.Hosts {
+			idx := len(s.next.Roots) + j
+			rs, mark := rowStyle(styles, idx == s.index, true)
+			tag := "Peer"
+			detail := hc.Address
+			if strings.EqualFold(hc.Kind, config.HostKindSSH) {
+				tag = "SSH"
+				detail = hc.SSHTarget
+			}
+			rest := defaultText(hc.Name, hc.ID)
+			if detail != "" && detail != hc.Name {
+				rest += " (" + detail + ")"
+			}
+			lines = append(lines, fitStyled(mark+rs.HostRemoteAccent.Render("["+tag+"]")+" "+rs.RepoRow.Render(terminalText(rest)), w, rs.RowSpace))
+		}
+		hint := "[Enter] Save & Scan · [d] Remove · [Esc] Close"
+		if len(s.next.Roots) == 0 && len(s.next.Hosts) > 0 {
+			hint = "[Enter] Save & Connect · [d] Remove · [Esc] Close"
+		}
+		return "◆ Welcome to Grove", "", lines, 7 + s.index, hint
 	}
 	wide := w+6 >= 62
 	fieldW := w

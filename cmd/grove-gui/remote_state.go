@@ -676,7 +676,7 @@ func (c *Controller) pairPeerHostWithRoots(inviteURI, displayName string, roots 
 				next.Hosts = append(next.Hosts, savedHost)
 				c.bumpHostEditGenLocked(savedHost.ID)
 				c.publishConfigLocked(&next)
-				c.queueConfigSaveLocked()
+				c.queueHostConfigSaveLocked()
 				if c.vm.AddComputer != nil && (modalID == 0 || c.vm.AddComputer.ID == modalID) {
 					c.vm.AddComputer = nil
 				}
@@ -879,7 +879,7 @@ func (c *Controller) probeSSHHost(hcfg config.HostConfig) {
 				saved = true
 				c.bumpHostEditGenLocked(hostID)
 				c.publishConfigLocked(&next)
-				c.queueConfigSaveLocked()
+				c.queueHostConfigSaveLocked()
 				c.recomputeSidebarMetaLocked()
 				c.vm.Hosts = c.buildHostSectionsLocked()
 				c.vm.SidebarRevision++
@@ -958,7 +958,7 @@ func (c *Controller) removeRemoteHost(hostID string) {
 		}
 		c.bumpHostEditGenLocked(hostID)
 		c.publishConfigLocked(&next)
-		c.queueConfigSaveLocked()
+		c.queueHostConfigSaveLocked()
 		c.recomputeSidebarMetaLocked()
 		c.vm.Hosts = c.buildHostSectionsLocked()
 		c.vm.SidebarRevision++

@@ -62,7 +62,6 @@ export interface PinnedRepoEntry {
 }
 
 export type FleetTreeNode =
-  | { kind: 'onboarding'; action: 'addRoot' | 'openConfig' }
   | { kind: 'pinnedSection'; items: PinnedRepoEntry[] }
   | { kind: 'hiddenSection'; entries: HiddenEntry[] }
   | { kind: 'hiddenEntry'; entry: HiddenEntry }
@@ -371,7 +370,6 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
   private pinnedByHost = new Map<string, string[]>();
   private hiddenEntries: HiddenEntry[] = [];
   private groupOrder: string[] = [];
-  private hasConfiguredRoots = true;
   private activeHostId = LOCAL_HOST_ID;
   private activeWorktreePath = '';
 
@@ -544,7 +542,7 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
 
   setRepos(
     repos: RepoSummary[],
-    hasConfiguredRoots = true,
+    _hasConfiguredRoots = true,
     groupOrder?: string[],
     meta?: {
       repoSort?: RepoSortMode;
@@ -553,7 +551,6 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
     },
   ): void {
     this.repos = repos;
-    this.hasConfiguredRoots = hasConfiguredRoots;
     if (groupOrder) {
       this.groupOrder = groupOrder;
     }
@@ -703,7 +700,6 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
   getParent(element: FleetTreeNode): FleetTreeNode | undefined {
     if (
       element.kind === 'host' ||
-      element.kind === 'onboarding' ||
       element.kind === 'pinnedSection' ||
       element.kind === 'hiddenSection'
     ) {
@@ -825,12 +821,9 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
         return nodes;
       }
 
-      // Single-host zero-degradation: exact existing group -> repo -> worktree layout.
-      if (this.repos.length === 0 && !this.hasConfiguredRoots && hidden.length === 0) {
-        return [
-          { kind: 'onboarding', action: 'addRoot' },
-          { kind: 'onboarding', action: 'openConfig' },
-        ];
+      // Single-host zero-degradation: return [] when empty so VS Code renders native viewsWelcome.
+      if (this.repos.length === 0 && hidden.length === 0) {
+        return [];
       }
       const groups = buildFleetGroups(
         this.repos,
@@ -839,11 +832,8 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
         this.repoSort,
         this.operations,
       );
-      if (groups.length === 0 && this.repos.length === 0 && hidden.length === 0) {
-        return [
-          { kind: 'onboarding', action: 'addRoot' },
-          { kind: 'onboarding', action: 'openConfig' },
-        ];
+      if (groups.length === 0 && hidden.length === 0) {
+        return [];
       }
       // Collapse group wrapper when there is only one unnamed/default group and no multi-group setup.
       if (shouldCollapseSingleGroup(groups)) {
@@ -904,33 +894,6 @@ export class FleetTreeProvider implements vscode.TreeDataProvider<FleetTreeNode>
   }
 
   getTreeItem(element: FleetTreeNode): vscode.TreeItem {
-    if (element.kind === 'onboarding') {
-      if (element.action === 'addRoot') {
-        const item = new vscode.TreeItem(
-          'Add Current Workspace Folder',
-          vscode.TreeItemCollapsibleState.None,
-        );
-        item.contextValue = 'groveOnboarding';
-        item.iconPath = new vscode.ThemeIcon('folder-opened');
-        item.command = {
-          command: 'grove.addCurrentWorkspaceRoot',
-          title: 'Add Current Workspace Folder',
-        };
-        return item;
-      }
-      const item = new vscode.TreeItem(
-        'Open ~/.config/grove/config.toml',
-        vscode.TreeItemCollapsibleState.None,
-      );
-      item.contextValue = 'groveOnboarding';
-      item.iconPath = new vscode.ThemeIcon('settings-gear');
-      item.command = {
-        command: 'grove.openConfig',
-        title: 'Open Grove Config',
-      };
-      return item;
-    }
-
     if (element.kind === 'pinnedSection') {
       const item = new vscode.TreeItem('Pinned', vscode.TreeItemCollapsibleState.Expanded);
       item.id = 'section:pinned';

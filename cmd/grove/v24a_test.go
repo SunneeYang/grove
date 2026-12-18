@@ -184,6 +184,43 @@ func TestV24SettingsSaveAndOnboarding(t *testing.T) {
 	if err != nil || !slices.Equal(saved.Roots, w.cfg.Roots) || emptyApp.dialog != nil || len(emptyApp.repos) != 2 {
 		t.Fatalf("onboarding save = %+v %v, dialog=%+v, repos=%d", saved, err, emptyApp.dialog, len(emptyApp.repos))
 	}
+
+	// Remote-only TUI onboarding: add Linux SSH host via 's', save with Enter, and skip onboarding on relaunch.
+	remotePath := filepath.Join(t.TempDir(), "remote-only.toml")
+	_, remoteEmpty, err := loadInteractiveConfig(remotePath)
+	if err != nil || !remoteEmpty.NeedsOnboarding() {
+		t.Fatalf("fresh remote config = %+v %v", remoteEmpty, err)
+	}
+	remoteSvc := groveapp.NewServices(remoteEmpty, nil)
+	t.Cleanup(remoteSvc.Close)
+	remoteApp := newApp(t.Context(), remoteEmpty, remoteSvc, nil, "")
+	remoteApp.configPath = remotePath
+	if remoteApp.dialog == nil || remoteApp.dialog.kind != "onboarding" {
+		t.Fatalf("expected onboarding dialog, got %+v", remoteApp.dialog)
+	}
+	keys(t, remoteApp, "p")
+	if remoteApp.dialog == nil || remoteApp.dialog.kind != "remote-host" || remoteApp.dialog.title != "Add Peer Computer" {
+		t.Fatalf("'p' should open Add Peer Computer dialog from onboarding, got %+v", remoteApp.dialog)
+	}
+	keys(t, remoteApp, "esc")
+	if remoteApp.dialog == nil || remoteApp.dialog.kind != "onboarding" {
+		t.Fatalf("Esc from peer dialog should return to onboarding, got %+v", remoteApp.dialog)
+	}
+	keys(t, remoteApp, "s")
+	if remoteApp.dialog == nil || remoteApp.dialog.kind != "remote-host" || remoteApp.dialog.title != "Add Linux SSH Host" {
+		t.Fatalf("'s' should open Add Linux SSH Host dialog from onboarding, got %+v", remoteApp.dialog)
+	}
+	// Fill Display Name + Tab + SSH Target + Enter to add host to onboarding draft, then disable before saving so test doesn't dial SSH.
+	keys(t, remoteApp, "Build Box", "tab", "dev@build-box", "enter")
+	if remoteApp.dialog == nil || remoteApp.dialog.kind != "onboarding" || len(remoteApp.dialog.settings.next.Hosts) != 1 {
+		t.Fatalf("adding SSH host in onboarding failed: dialog=%+v", remoteApp.dialog)
+	}
+	remoteApp.dialog.settings.next.Hosts[0].Enabled = false
+	keys(t, remoteApp, "enter")
+	savedRemote, err := config.Load(remotePath)
+	if err != nil || len(savedRemote.Roots) != 0 || len(savedRemote.Hosts) != 1 || savedRemote.NeedsOnboarding() || remoteApp.dialog != nil {
+		t.Fatalf("remote-only onboarding save = %+v %v, dialog=%+v", savedRemote, err, remoteApp.dialog)
+	}
 }
 
 func TestV24FolderOperationsAndDiscardAll(t *testing.T) {

@@ -3,6 +3,7 @@ import type { BatchItemResult, HostSnapshot } from '../shared/protocol.js';
 import {
   checkoutBranchWithPrompt,
   resolveBatchFailureContext,
+  shouldAutoOpenSetup,
   shouldSyncActiveContextFromEditor,
 } from '../src/extension.js';
 import { window as vscodeWindow } from './vscodeMock.js';
@@ -141,5 +142,14 @@ describe('extension F-29 syncFromEditor host switch guard', () => {
       shouldSyncActiveContextFromEditor(localOwner, { ...localOwner, worktreePath: '/work/grove-wt' }),
     ).toBe(true);
     expect(shouldSyncActiveContextFromEditor(undefined, { ...localOwner, hostId: 'peer-1' })).toBe(false);
+  });
+});
+
+describe('extension first-launch setup gating', () => {
+  it('opens setup only when onboarding is needed and not previously prompted', () => {
+    expect(shouldAutoOpenSetup(true, false)).toBe(true);
+    expect(shouldAutoOpenSetup(true, true)).toBe(false);
+    expect(shouldAutoOpenSetup(false, false)).toBe(false);
+    expect(shouldAutoOpenSetup(false, true)).toBe(false);
   });
 });

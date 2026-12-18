@@ -152,6 +152,66 @@ func TestOnboardingModalStaysOpenUntilWorkspaceIsChosen(t *testing.T) {
 	}
 }
 
+func TestOnboardingModalSupportsRemoteOnlySetup(t *testing.T) {
+	cfg := config.Default()
+	cfg.Roots = nil
+	vm := ViewModel{OnboardingOpen: true, Config: cfg}
+	state := ui.NewSignal(&vm)
+	var (
+		openedAddMode AddComputerMode
+		addCalled     bool
+		completed     []string
+	)
+	tester := ui.NewTester(func() {
+		LiveRoot(state, Actions{
+			OpenAddComputer: func(mode AddComputerMode) {
+				addCalled = true
+				openedAddMode = mode
+				next := *state.Peek()
+				nextCfg := next.Config.Clone()
+				nextCfg.Hosts = append(nextCfg.Hosts, config.HostConfig{
+					ID:        "remote-mac",
+					Name:      "Studio Mac",
+					Kind:      config.HostKindPeer,
+					Enabled:   true,
+					Address:   "100.64.0.2:29418",
+				})
+				next.Config = &nextCfg
+				state.Set(&next)
+			},
+			CompleteOnboarding: func(roots []string) error {
+				completed = roots
+				next := *state.Peek()
+				next.OnboardingOpen = false
+				state.Set(&next)
+				return nil
+			},
+		}, nil)
+	}, 960, 600)
+
+	v6Click(t, tester, "Remote Computer")
+	v6Click(t, tester, "Pair Peer Computer…")
+	if !addCalled || openedAddMode != AddComputerPeer {
+		t.Fatalf("OpenAddComputer = called:%v mode:%v, want peer", addCalled, openedAddMode)
+	}
+	if !tester.HasExactText("Studio Mac") {
+		t.Fatal("paired host did not appear in onboarding remote card")
+	}
+	if !tester.HasExactText("Remote Computer (1)") {
+		t.Fatal("remote count did not update in onboarding segmented control")
+	}
+	if button, ok := tester.AccessByRole(ui.RoleButton, "Save & Connect"); !ok || button.Disabled {
+		t.Fatalf("Save & Connect should be enabled with remote host: %+v ok=%v", button, ok)
+	}
+	v6Click(t, tester, "Save & Connect")
+	if _, stillOpen := tester.AccessByRole(ui.RoleDialog, "Choose Workspace"); stillOpen {
+		t.Fatal("onboarding did not dismiss after remote-only completion")
+	}
+	if len(completed) != 0 {
+		t.Fatalf("remote-only onboarding submitted unexpected local roots: %v", completed)
+	}
+}
+
 func TestTableDiffFormatAndKeyPopovers(t *testing.T) {
 	format := ""
 	var keys []string

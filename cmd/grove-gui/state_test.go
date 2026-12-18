@@ -2704,6 +2704,42 @@ func TestFirstLaunchRequiresWorkspaceBeforeScanning(t *testing.T) {
 	}
 }
 
+func TestFirstLaunchRemoteOnlyOnboardingAndSkipOnRelaunch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "remote-only", "config.toml")
+	cfg, err := loadGUIConfig(path)
+	if err != nil || !cfg.NeedsOnboarding() {
+		t.Fatalf("fresh GUI config = %+v, %v", cfg, err)
+	}
+	h := testController(t, cfg)
+	h.mu.Lock()
+	h.cfgPath = path
+	next := h.vm.Config.Clone()
+	next.Hosts = append(next.Hosts, config.HostConfig{
+		ID:        "linux-dev",
+		Name:      "Linux Dev",
+		Kind:      config.HostKindSSH,
+		Enabled:   false,
+		SSHTarget: "dev@linux-dev",
+	})
+	h.publishConfigLocked(&next)
+	h.mu.Unlock()
+
+	if err := h.act.CompleteOnboarding(nil); err != nil {
+		t.Fatalf("remote-only CompleteOnboarding failed: %v", err)
+	}
+	h.await(t, "remote-only onboarding close", func(vm views.ViewModel) bool {
+		return !vm.OnboardingOpen && !vm.SettingsSaving
+	})
+	reloaded, err := loadGUIConfig(path)
+	if err != nil || len(reloaded.Roots) != 0 || len(reloaded.Hosts) != 1 || reloaded.NeedsOnboarding() {
+		t.Fatalf("reloaded remote-only config = %+v, %v", reloaded, err)
+	}
+	relaunch := testController(t, reloaded)
+	if relaunch.Snapshot().OnboardingOpen {
+		t.Fatal("relaunching with remote-only config should skip onboarding")
+	}
+}
+
 func TestProgressiveDiffKeepsRevisionAndRejectsCancelledEnhancement(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)

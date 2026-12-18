@@ -12,7 +12,10 @@ import type {
   PeerHostStatus,
   QuickPickKind,
   RepoSnapshot,
+  SettingsTab,
+  SettingsViewMode,
   ViewKind,
+  VSCodeHostAction,
   WebviewToHostMessage,
   WorkbenchMode,
 } from '../shared/protocol.js';
@@ -274,6 +277,16 @@ export const MUTATING_RPC_METHODS: ReadonlySet<string> = new Set([
   'workspace.batchPullFF',
 ]);
 
+export const CONFIG_MUTATING_RPC_METHODS: ReadonlySet<string> = new Set([
+  'workspace.addRoot',
+  'workspace.setRoots',
+  'config.save',
+  'remote.pairPeer',
+  'remote.saveHost',
+  'remote.removeHost',
+  'remote.toggleHost',
+]);
+
 function isMutatingRpc(method: string, params?: Record<string, unknown>): boolean {
   if (MUTATING_RPC_METHODS.has(method)) {
     return true;
@@ -286,7 +299,13 @@ export interface WorkbenchHostHooks {
   onOpenMergeEditor: (repoPath: string, filePath?: string, hostId?: string) => Promise<void>;
   getActiveContext: () => ActiveRepoContext | undefined;
   getHost?: (hostId?: string) => HostSnapshot | undefined;
+  getNeedsOnboarding?: () => boolean;
+  getHasRepos?: () => boolean;
+  getConfiguredRoots?: () => string[];
+  getWorkspaceFolders?: () => string[];
   onRepoMutated?: (repoPath: string, hostId?: string) => void | Promise<void>;
+  onConfigMutated?: () => void | Promise<void>;
+  onHostAction?: (action: VSCodeHostAction, tab?: SettingsTab) => void | Promise<void>;
 }
 
 function hostContextFields(ctx: Partial<ActiveRepoContext>): Partial<ActiveRepoContext> {
@@ -340,6 +359,7 @@ function shouldInjectHostId(method: string): boolean {
     method !== 'initialize' &&
     method !== 'workspace.scan' &&
     method !== 'workspace.addRoot' &&
+    method !== 'workspace.setRoots' &&
     method !== 'workspace.cancelBatch'
   );
 }
@@ -368,14 +388,23 @@ export function lensKindToViewKind(kind: LensKind): ViewKind {
   }
 }
 
+export interface OpenSettingsOptions {
+  tab?: SettingsTab;
+  mode?: SettingsViewMode;
+  action?: 'addRemote';
+}
+
 /**
  * Owns the singleton Plan C Grove Workbench panel (Col 2 + Col 3),
- * on-demand standalone Rich Diff Lens panels, and the Git & Auth panel.
+ * on-demand standalone Rich Diff Lens panels, and the unified Settings/Setup panel.
  */
 export class WorkbenchManager {
   private workbenchPanel: vscode.WebviewPanel | null = null;
-  private authPanel: vscode.WebviewPanel | null = null;
-  private remotePanel: vscode.WebviewPanel | null = null;
+  private settingsPanel: vscode.WebviewPanel | null = null;
+  private settingsViewState: { tab: SettingsTab; mode: SettingsViewMode; action?: 'addRemote' } = {
+    tab: 'hosts',
+    mode: 'settings',
+  };
   private readonly lensPanels = new Map<string, vscode.WebviewPanel>();
   private readonly activeWebviews = new Set<ManagedWebview>();
   private readonly pendingRpcs = new Map<string, PendingWebviewRpc>();
@@ -576,6 +605,10 @@ export class WorkbenchManager {
             ? prefetchedSnapshot
             : undefined;
         prefetchedSnapshot = undefined;
+        const workspaceFolders = this.hooks.getWorkspaceFolders?.();
+        const needsOnboarding = this.hooks.getNeedsOnboarding?.();
+        const hasRepos = this.hooks.getHasRepos?.();
+        const roots = this.hooks.getConfiguredRoots?.();
         return {
           type: 'init',
           view: 'workbench',
@@ -586,6 +619,10 @@ export class WorkbenchManager {
           ...hostContextFields(this.currentContext),
           ...(initialMode ? { initialMode } : {}),
           ...(initialSnapshot ? { initialSnapshot } : {}),
+          ...(needsOnboarding !== undefined ? { needsOnboarding } : {}),
+          ...(hasRepos !== undefined ? { hasRepos } : {}),
+          ...(roots !== undefined ? { roots } : {}),
+          ...(workspaceFolders && workspaceFolders.length > 0 ? { workspaceFolders } : {}),
         };
       },
       'Grove Workbench',
@@ -699,15 +736,32 @@ export class WorkbenchManager {
     });
   }
 
-  openAuthPanel(): void {
-    if (this.authPanel) {
-      this.authPanel.reveal(vscode.ViewColumn.Active);
+  openSettingsPanel(opts: OpenSettingsOptions = {}): void {
+    const tab: SettingsTab = opts.tab ?? 'hosts';
+    const mode: SettingsViewMode = opts.mode ?? 'settings';
+    const action = opts.action;
+    const title = mode === 'setup' ? 'Grove: Setup' : 'Grove: Settings';
+    this.settingsViewState = { tab, mode, action };
+    const workspaceFolders = this.hooks.getWorkspaceFolders?.() ?? [];
+    const configuredRoots = this.hooks.getConfiguredRoots?.();
+
+    if (this.settingsPanel) {
+      this.settingsPanel.title = title;
+      this.settingsPanel.reveal(vscode.ViewColumn.Active);
+      this.postToWebview(this.settingsPanel.webview, {
+        type: 'settingsNavigate',
+        tab,
+        mode,
+        ...(action ? { action } : {}),
+        ...(configuredRoots !== undefined ? { roots: configuredRoots } : {}),
+        workspaceFolders,
+      });
       return;
     }
 
     const panel = vscode.window.createWebviewPanel(
-      'grove.auth',
-      'Grove: Git & Auth',
+      'grove.settings',
+      title,
       vscode.ViewColumn.Active,
       {
         enableScripts: true,
@@ -716,66 +770,68 @@ export class WorkbenchManager {
       },
     );
     panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'media', 'grove-icon.png');
-    this.authPanel = panel;
+    this.settingsPanel = panel;
 
     const managed = this.bindWebview(
       panel.webview,
       () => ({
         type: 'init',
-        view: 'auth',
+        view: 'settings',
         repoPath: this.currentContext.repoPath,
         worktreePath: this.currentContext.worktreePath,
         repoName: this.currentContext.repoName,
+        settingsTab: this.settingsViewState.tab,
+        settingsMode: this.settingsViewState.mode,
+        ...(this.settingsViewState.action ? { settingsAction: this.settingsViewState.action } : {}),
+        needsOnboarding: this.hooks.getNeedsOnboarding?.() ?? false,
+        ...(this.hooks.getConfiguredRoots ? { roots: this.hooks.getConfiguredRoots() } : {}),
+        workspaceFolders: this.hooks.getWorkspaceFolders?.() ?? [],
       }),
-      'Grove: Git & Auth',
-      'auth',
+      title,
+      'settings',
     );
 
     panel.onDidDispose(() => {
       managed.dispose();
-      if (this.authPanel === panel) {
-        this.authPanel = null;
+      if (this.settingsPanel === panel) {
+        this.settingsPanel = null;
       }
     });
   }
 
-  openRemotePanel(): void {
-    if (this.remotePanel) {
-      this.remotePanel.reveal(vscode.ViewColumn.Active);
-      return;
-    }
+  closeSettingsPanel(): void {
+    this.settingsPanel?.dispose();
+  }
 
-    const panel = vscode.window.createWebviewPanel(
-      'grove.remote',
-      'Grove: Remote Computers & Access',
-      vscode.ViewColumn.Active,
-      {
-        enableScripts: true,
-        retainContextWhenHidden: true,
-        localResourceRoots: this.localResourceRoots(),
-      },
-    );
-    panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'media', 'grove-icon.png');
-    this.remotePanel = panel;
+  openSetupPanel(): void {
+    this.openSettingsPanel({ tab: 'hosts', mode: 'setup' });
+  }
 
-    const managed = this.bindWebview(
-      panel.webview,
-      () => ({
-        type: 'init',
-        view: 'remote',
-        repoPath: this.currentContext.repoPath,
-        worktreePath: this.currentContext.worktreePath,
-        repoName: this.currentContext.repoName,
-      }),
-      'Grove: Remote Computers & Access',
-      'remote',
-    );
+  openAuthPanel(): void {
+    this.openSettingsPanel({ tab: 'git', mode: 'settings' });
+  }
 
-    panel.onDidDispose(() => {
-      managed.dispose();
-      if (this.remotePanel === panel) {
-        this.remotePanel = null;
-      }
+  openRemotePanel(openAdd = false): void {
+    this.openSettingsPanel({
+      tab: 'hosts',
+      mode: 'settings',
+      ...(openAdd ? { action: 'addRemote' } : {}),
+    });
+  }
+
+  broadcastOnboardingState(
+    needsOnboarding: boolean,
+    roots?: string[],
+    hasRepos?: boolean,
+  ): void {
+    const resolvedRoots = roots ?? this.hooks.getConfiguredRoots?.();
+    const resolvedHasRepos = hasRepos ?? this.hooks.getHasRepos?.();
+    this.broadcast({
+      type: 'onboardingStateChanged',
+      needsOnboarding,
+      ...(resolvedRoots !== undefined ? { roots: resolvedRoots } : {}),
+      ...(resolvedHasRepos !== undefined ? { hasRepos: resolvedHasRepos } : {}),
+      workspaceFolders: this.hooks.getWorkspaceFolders?.() ?? [],
     });
   }
 
@@ -877,8 +933,7 @@ export class WorkbenchManager {
     this.sidecar.off('hostsChanged', this.handleHostsChanged);
     this.sidecar.off('peerServerChanged', this.handlePeerServerChanged);
     this.workbenchPanel?.dispose();
-    this.authPanel?.dispose();
-    this.remotePanel?.dispose();
+    this.settingsPanel?.dispose();
     for (const panel of this.lensPanels.values()) {
       panel.dispose();
     }
@@ -951,6 +1006,9 @@ export class WorkbenchManager {
             id: entry.localId,
             result: rewritten,
           });
+          if (CONFIG_MUTATING_RPC_METHODS.has(msg.method) && this.hooks.onConfigMutated) {
+            void Promise.resolve(this.hooks.onConfigMutated()).catch(() => {});
+          }
           if (isMutatingRpc(msg.method, rpcParams) && this.hooks.onRepoMutated) {
             const isFleetBatch =
               msg.method === 'workspace.batchFetch' || msg.method === 'workspace.batchPullFF';
@@ -1166,6 +1224,54 @@ export class WorkbenchManager {
           void vscode.window.showWarningMessage(full);
         } else {
           void vscode.window.showInformationMessage(full);
+        }
+        break;
+      }
+
+      case 'pickWorkspaceFolders': {
+        const picked = await vscode.window.showOpenDialog({
+          canSelectFiles: false,
+          canSelectFolders: true,
+          canSelectMany: true,
+          openLabel: 'Select Workspace Folders',
+          title: 'Choose Grove Workspace Folders',
+        });
+        this.postToWebview(webview, {
+          type: 'pickedFolders',
+          id: msg.id,
+          paths: (picked ?? []).map((u) => u.fsPath),
+        });
+        break;
+      }
+
+      case 'openVSCodeAction': {
+        if (!msg.id) {
+          if (msg.tab) {
+            await this.hooks.onHostAction?.(msg.action, msg.tab);
+          } else {
+            await this.hooks.onHostAction?.(msg.action);
+          }
+          break;
+        }
+        try {
+          if (msg.tab) {
+            await this.hooks.onHostAction?.(msg.action, msg.tab);
+          } else {
+            await this.hooks.onHostAction?.(msg.action);
+          }
+          this.postToWebview(webview, {
+            type: 'hostActionResult',
+            id: msg.id,
+            ok: true,
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.postToWebview(webview, {
+            type: 'hostActionResult',
+            id: msg.id,
+            ok: false,
+            error: message,
+          });
         }
         break;
       }

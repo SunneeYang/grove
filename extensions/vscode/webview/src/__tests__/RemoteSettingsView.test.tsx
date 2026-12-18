@@ -311,28 +311,34 @@ describe('RemoteSettingsView and remote host UI', () => {
 
     await waitFor(() => {
       expect(container.querySelector('[data-view="remote"]')).toBeTruthy();
-      expect(screen.getByText('Grove: Remote Computers & Access')).toBeTruthy();
-      expect(screen.getByRole('tab', { name: /Hosts & Sharing/i }).getAttribute('aria-selected')).toBe(
+      expect(screen.getByText('Grove Settings')).toBeTruthy();
+      expect(screen.getByRole('tab', { name: /Hosts & Roots/i }).getAttribute('aria-selected')).toBe(
         'true',
       );
     });
 
-    // Peer sharing is Off (enabled: false) -> collapsed to 1 toggle row
-    expect(screen.getByText('Off')).toBeTruthy();
+    // Peer sharing is Off (enabled: false) -> collapsed to 1 tactile switch row (no redundant Off/Disabled text)
+    expect(
+      screen.getByRole('switch', { name: 'Allow remote connections' }).getAttribute('aria-checked'),
+    ).toBe('false');
     expect(screen.queryByText('Generate pairing invite')).toBeNull();
     expect(screen.queryByRole('button', { name: /Network & port/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /Paired devices/i })).toBeNull();
     expect(screen.queryByLabelText('Remote access port')).toBeNull();
 
-    // Seamless 2-tab switching between Hosts & Sharing and Git & Auth
+    // Seamless tab switching between Hosts & Roots and Git & Auth
     fireEvent.click(screen.getByRole('tab', { name: /Git & Auth/i }));
     await waitFor(() => {
-      expect(screen.getByText('Grove: Git & Auth')).toBeTruthy();
+      expect(screen.getByRole('tab', { name: /Git & Auth/i }).getAttribute('aria-selected')).toBe(
+        'true',
+      );
       expect(screen.getByText('Applies to Git commands on this computer.')).toBeTruthy();
     });
-    fireEvent.click(screen.getByRole('tab', { name: /Hosts & Sharing/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Hosts & Roots/i }));
     await waitFor(() => {
-      expect(screen.getByText('Grove: Remote Computers & Access')).toBeTruthy();
+      expect(screen.getByRole('tab', { name: /Hosts & Roots/i }).getAttribute('aria-selected')).toBe(
+        'true',
+      );
     });
 
     // Switch to remote workbench view and verify Uplink Blue guardrail on TopToolbar + RepoNavigator
