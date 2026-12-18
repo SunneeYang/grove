@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.4
+
+- Add a read-only 2-Way (`Ours | Theirs`) + `Summary` conflict viewer and end-to-end conflict resolution across Desktop GUI, VS Code, TUI, and Mobile for pull, rebase, merge, cherry-pick, revert, and autostash/stash conflicts, backed by Git index `:2:`/`:3:` alignment, full 7-code unmerged status (`UU`/`AA`/`DU`/`UD`/`DD`/`AU`/`UA`), live marker-checked `Mark Resolved`, RPC payload capping, and operation-less conflict banners/badges.
+- Add unified dual-path first-launch onboarding across Desktop GUI, TUI, and VS Code for local workspace folders, remote Peer/SSH hosts, or both (with atomic `workspace.setRoots` add/remove deltas and remote-only setups), and consolidate VS Code Settings into a single 4-tab editor panel.
+- Add a Desktop GUI Merge modal (`Default`, `No Fast-Forward`, `Fast-Forward Only`) synced two-way with `Settings → Workflow & Diff → Default Merge Mode`, pass `--no-overwrite-ignore` on fast-forward/merge, and persist last-used choices for safe action dialogs in `config.toml`.
+- Default VS Code `Local Changes` to file tree mode and persist tree/flat mode via shared `config.toml` (`ui.file_tree_mode`) across WebviewPanel lifecycles.
+- Keep all Grove surfaces (`Desktop GUI`, `Mobile`, `CLI/TUI`, `Linux Remote Agent`, and `VS Code`) synchronized on `v0.8.4` (build `13`) so SSH agent auto-bootstrap, remote version checks, and 2-Way conflict metadata stay aligned.
+
 ## 0.8.3
 
 - Enable synchronized horizontal scrolling in Desktop GUI Side-by-Side diffs (pinned 50/50 split divider, gutters, hunk headers, and bottom native scrollbar with 1:1 wheel speed), remove the Unified `RowWidth > 480` cutoff, and add reactive measured-width tracking with memoized split layout, keyboard `Tab`/`←`/`→` scrolling, vertical-dominant jitter filtering, `100%` image diff two-axis scrolling (keeping small images centered), synced/persisted table `Raw Text` state, and horizontally scrollable selectable moved-block comparisons.

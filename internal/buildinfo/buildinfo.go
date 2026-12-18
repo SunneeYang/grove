@@ -24,9 +24,9 @@ var ErrInvalidUpdateKey = errors.New("buildinfo: invalid update public key")
 
 var (
 	// Version is the semantic version of this Grove build.
-	Version = "0.8.3"
+	Version = "0.8.4"
 	// BuildNumber is the monotonically increasing bundle/package build number.
-	BuildNumber = "12"
+	BuildNumber = "13"
 	// BuildMode identifies the build profile ("dev" by default; release builds
 	// override this to "release" via -ldflags -X grove/internal/buildinfo.BuildMode=release).
 	BuildMode = "dev"
