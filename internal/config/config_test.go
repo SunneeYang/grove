@@ -892,3 +892,68 @@ func TestUpdateConfigDefaultNormalizeAndRoundTrip(t *testing.T) {
 		t.Fatalf("Clone mutated original UpdateConfig: %+v", cfg.Update)
 	}
 }
+
+func TestLoadInteractiveAndNeedsOnboarding(t *testing.T) {
+	home := testHome(t)
+	defaultPath := filepath.Join(home, ".config", "grove", "config.toml")
+
+	// Missing file clears default roots and triggers onboarding.
+	resolved, cfg, exists, err := LoadInteractive("")
+	if err != nil {
+		t.Fatalf("LoadInteractive(\"\") error: %v", err)
+	}
+	if resolved != defaultPath || exists {
+		t.Fatalf("LoadInteractive(\"\") = (%q, exists=%v), want (%q, false)", resolved, exists, defaultPath)
+	}
+	if len(cfg.Roots) != 0 || !cfg.NeedsOnboarding() {
+		t.Fatalf("missing config should need onboarding: roots=%v hosts=%v", cfg.Roots, cfg.Hosts)
+	}
+
+	// Remote-only config (no local roots, one host) satisfies onboarding.
+	remoteOnly := Default()
+	remoteOnly.Roots = []string{}
+	remoteOnly.Hosts = []HostConfig{{
+		ID:        "linux-box",
+		Name:      "Linux Box",
+		Kind:      HostKindSSH,
+		Enabled:   true,
+		SSHTarget: "dev@linux-box",
+	}}
+	if err := Save(defaultPath, remoteOnly); err != nil {
+		t.Fatal(err)
+	}
+	_, loaded, exists, err := LoadInteractive("")
+	if err != nil || !exists {
+		t.Fatalf("LoadInteractive(remote-only) = exists=%v err=%v", exists, err)
+	}
+	if len(loaded.Roots) != 0 || len(loaded.Hosts) != 1 || loaded.NeedsOnboarding() {
+		t.Fatalf("remote-only config should satisfy onboarding: roots=%v hosts=%v", loaded.Roots, loaded.Hosts)
+	}
+
+	// Local-only config satisfies onboarding.
+	localOnly := Default()
+	localOnly.Roots = []string{filepath.Join(home, "work")}
+	if err := Save(defaultPath, localOnly); err != nil {
+		t.Fatal(err)
+	}
+	_, loaded, exists, err = LoadInteractive("")
+	if err != nil || !exists || loaded.NeedsOnboarding() {
+		t.Fatalf("local-only config should satisfy onboarding: exists=%v err=%v roots=%v", exists, err, loaded.Roots)
+	}
+
+	// Explicit empty roots and no hosts still needs onboarding.
+	empty := Default()
+	empty.Roots = []string{}
+	if err := Save(defaultPath, empty); err != nil {
+		t.Fatal(err)
+	}
+	_, loaded, exists, err = LoadInteractive("")
+	if err != nil || !exists || !loaded.NeedsOnboarding() {
+		t.Fatalf("empty config should need onboarding: exists=%v err=%v roots=%v hosts=%v", exists, err, loaded.Roots, loaded.Hosts)
+	}
+
+	var nilCfg *Config
+	if !nilCfg.NeedsOnboarding() {
+		t.Fatal("nil config should need onboarding")
+	}
+}

@@ -75,7 +75,13 @@
     "viewsWelcome": [
       {
         "view": "grove.fleet",
-        "contents": "No Grove workspace roots configured yet.\n[Add Current Workspace Folder](command:grove.addCurrentWorkspaceRoot)\n[Open Grove Config](command:grove.openConfig)"
+        "when": "grove.needsOnboarding",
+        "contents": "Add local workspace folders or pair a remote computer to start managing repositories and worktrees.\n[Open Grove Setup](command:grove.openSetup)\n[Choose folders…](command:grove.chooseWorkspaceFolders) · [Pair remote computer](command:grove.addRemoteComputer)"
+      },
+      {
+        "view": "grove.fleet",
+        "when": "!grove.needsOnboarding && !grove.hasRepos",
+        "contents": "No Git repositories found in your configured workspace folders.\n[Open Grove Settings](command:grove.openSettings)\n[Choose folders…](command:grove.chooseWorkspaceFolders) · [Pair remote computer](command:grove.addRemoteComputer)"
       }
     ],
     "commands": [
@@ -156,6 +162,24 @@
         "title": "Switch Repo, Branch, Worktree or Command",
         "category": "Grove",
         "icon": "$(search)"
+      },
+      {
+        "command": "grove.openSettings",
+        "title": "Settings",
+        "category": "Grove",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "grove.openSetup",
+        "title": "Welcome / First-Time Setup",
+        "category": "Grove",
+        "icon": "$(rocket)"
+      },
+      {
+        "command": "grove.chooseWorkspaceFolders",
+        "title": "Choose Workspace Folders…",
+        "category": "Grove",
+        "icon": "$(folder-opened)"
       },
       {
         "command": "grove.openGitAuth",
@@ -324,39 +348,39 @@
           "group": "navigation@0"
         },
         {
-          "command": "grove.toggleRepoSort",
-          "when": "view == grove.fleet",
-          "group": "navigation@1"
-        },
-        {
           "command": "grove.filterFleet",
-          "when": "view == grove.fleet",
-          "group": "navigation@2"
-        },
-        {
-          "command": "grove.toggleFollowEditor",
-          "when": "view == grove.fleet",
-          "group": "navigation@3"
-        },
-        {
-          "command": "grove.batchFetch",
-          "when": "view == grove.fleet",
-          "group": "navigation@4"
-        },
-        {
-          "command": "grove.batchPullFF",
-          "when": "view == grove.fleet",
-          "group": "navigation@5"
+          "when": "view == grove.fleet && grove.hasRepos",
+          "group": "navigation@1"
         },
         {
           "command": "grove.openWorkbench",
           "when": "view == grove.fleet",
-          "group": "navigation@6"
+          "group": "navigation@2"
         },
         {
-          "command": "grove.openRemoteSettings",
+          "command": "grove.openSettings",
           "when": "view == grove.fleet",
-          "group": "navigation@7"
+          "group": "navigation@3"
+        },
+        {
+          "command": "grove.toggleRepoSort",
+          "when": "view == grove.fleet && grove.hasRepos",
+          "group": "1_actions@1"
+        },
+        {
+          "command": "grove.toggleFollowEditor",
+          "when": "view == grove.fleet && grove.hasRepos",
+          "group": "1_actions@2"
+        },
+        {
+          "command": "grove.batchFetch",
+          "when": "view == grove.fleet && grove.hasRepos",
+          "group": "1_actions@3"
+        },
+        {
+          "command": "grove.batchPullFF",
+          "when": "view == grove.fleet && grove.hasRepos",
+          "group": "1_actions@4"
         },
         {
           "command": "grove.refreshFleet",
@@ -364,7 +388,7 @@
           "group": "1_secondary@1"
         },
         {
-          "command": "grove.openGitAuth",
+          "command": "grove.chooseWorkspaceFolders",
           "when": "view == grove.fleet",
           "group": "2_config@1"
         },
@@ -374,9 +398,14 @@
           "group": "2_config@2"
         },
         {
-          "command": "grove.openConfig",
+          "command": "grove.openGitAuth",
           "when": "view == grove.fleet",
           "group": "2_config@3"
+        },
+        {
+          "command": "grove.openConfig",
+          "when": "view == grove.fleet",
+          "group": "2_config@4"
         }
       ],
       "view/item/context": [

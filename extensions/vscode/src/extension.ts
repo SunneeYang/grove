@@ -19,9 +19,11 @@ import type {
   RepoSnapshot,
   RepoSortMode,
   RepoSummary,
+  SettingsTab,
   SSHConsentPromptParams,
   SSHConsentPromptResponse,
   ToolchainInfo,
+  VSCodeHostAction,
   WorktreeInfo,
 } from '../shared/protocol.js';
 import { GROVE_GIT_SCHEME, GroveContentProvider } from './contentProvider.js';
@@ -170,6 +172,12 @@ export function shouldSyncActiveContextFromEditor(
   );
 }
 
+export const SETUP_PROMPTED_KEY = 'grove.setupPromptedOnce';
+
+export function shouldAutoOpenSetup(needsOnboarding: boolean, promptedBefore: boolean): boolean {
+  return needsOnboarding && !promptedBefore;
+}
+
 let activeSidecar: GroveSidecar | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -217,6 +225,13 @@ export function activate(context: vscode.ExtensionContext): void {
   let activeContext: ActiveRepoContext | undefined;
   let toolchainLabel = 'Git';
   let peerServerStatus: PeerHostStatus | undefined;
+  let needsOnboarding = false;
+  let configuredRoots: string[] = [];
+  let initialScanCompleted = false;
+  let inFlightScan: Promise<{ ok: boolean; error?: string }> | null = null;
+
+  const getWorkspaceFolderPaths = (): string[] =>
+    (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath);
 
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 90);
   statusBar.command = 'grove.openQuickPick';
@@ -242,6 +257,12 @@ export function activate(context: vscode.ExtensionContext): void {
   const syncFleetViewChrome = (): void => {
     void vscode.commands.executeCommand('setContext', 'grove.multiHost', fleet.isMultiHost);
     void vscode.commands.executeCommand('setContext', 'grove.repoSort', fleet.currentRepoSort);
+    void vscode.commands.executeCommand('setContext', 'grove.needsOnboarding', needsOnboarding);
+    void vscode.commands.executeCommand(
+      'setContext',
+      'grove.hasRepos',
+      fleet.allRepoEntries().length > 0,
+    );
     const chips: string[] = [];
     if (fleet.isMultiHost && fleet.currentHostScope) {
       const scoped = fleet.getHost(fleet.currentHostScope);
@@ -466,88 +487,136 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  const scanFleet = async (): Promise<void> => {
-    try {
-      const [cfgRes, scanRes] = await Promise.all([
-        sidecar
-          .request<
-            GroveConfig | { config?: GroveConfig; repoSort?: RepoSortMode; hiddenEntries?: HiddenEntry[] }
-          >('config.get')
-          .catch(() => undefined),
-        sidecar.request<
-          | RepoSummary[]
-          | {
-              repos?: RepoSummary[];
-              config?: GroveConfig;
-              repoSort?: RepoSortMode;
-              pinnedRepos?: string[];
-              hiddenEntries?: HiddenEntry[];
-            }
-        >('workspace.scan'),
-      ]);
-      const cfg =
-        unwrapField<GroveConfig>(cfgRes, 'config') ??
-        (!Array.isArray(scanRes) ? scanRes?.config : undefined);
-      const repos = Array.isArray(scanRes) ? scanRes : (scanRes?.repos ?? []);
-      const repoSort =
-        (!Array.isArray(scanRes) ? scanRes?.repoSort : undefined) ??
-        cfg?.UI?.RepoSort;
-      const pinnedRepos =
-        (!Array.isArray(scanRes) ? scanRes?.pinnedRepos : undefined) ??
-        cfg?.Groups?.PinnedRepos;
-      const hiddenEntries = !Array.isArray(scanRes) ? scanRes?.hiddenEntries : undefined;
-      const hasRoots = (cfg?.Roots?.length ?? 0) > 0 || repos.length > 0;
-      fleet.setRepos(repos, hasRoots, cfg?.Groups?.Order, {
-        repoSort,
-        pinnedRepos,
-        hiddenEntries,
-      });
-      syncFleetViewChrome();
-
-      if (repos.length > 0) {
-        void sidecar
-          .request<
-            | Record<string, RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean }>
-            | {
-                operations?: Record<
-                  string,
-                  RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean }
-                >;
-              }
-          >('repo.scanOperations', { paths: repos.map((r) => r.Path) })
-          .then((opsRes) => {
-            const rawOps = unwrapField<
-              Record<string, RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean }>
-            >(opsRes, 'operations');
-            if (rawOps) {
-              const normalized: Record<string, RepoOperationKind> = {};
-              for (const [p, v] of Object.entries(rawOps)) {
-                if (typeof v === 'string') {
-                  normalized[p] = v;
-                } else if (v && v.InProgress && v.Kind) {
-                  normalized[p] = v.Kind;
-                }
-              }
-              fleet.setOperations(normalized);
-            }
-          })
-          .catch(() => {});
-      }
-
-      if (followActiveEditor && vscode.window.activeTextEditor) {
-        syncFromEditor(vscode.window.activeTextEditor);
-      } else if (!activeContext && repos.length > 0) {
-        setActiveContext(
-          { repoPath: repos[0].Path, worktreePath: repos[0].Path, repoName: repos[0].Name },
-          false,
-        );
-      }
-      await loadRemoteState();
-      updateStatusBar();
-    } catch (err) {
-      output.appendLine(`workspace.scan failed: ${String(err)}`);
-      updateStatusBar();
+  const scanFleet = async (): Promise<{ ok: boolean; error?: string }> => {
+    if (inFlightScan) {
+      return inFlightScan;
     }
+    const run = (async (): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const [cfgRes, scanRes] = await Promise.all([
+          sidecar
+            .request<
+              | GroveConfig
+              | {
+                  config?: GroveConfig;
+                  needsOnboarding?: boolean;
+                  repoSort?: RepoSortMode;
+                  hiddenEntries?: HiddenEntry[];
+                }
+            >('config.get')
+            .catch(() => undefined),
+          sidecar.request<
+            | RepoSummary[]
+            | {
+                repos?: RepoSummary[];
+                config?: GroveConfig;
+                needsOnboarding?: boolean;
+                repoSort?: RepoSortMode;
+                pinnedRepos?: string[];
+                hiddenEntries?: HiddenEntry[];
+              }
+          >('workspace.scan'),
+        ]);
+        const cfg =
+          unwrapField<GroveConfig>(cfgRes, 'config') ??
+          (!Array.isArray(scanRes) ? scanRes?.config : undefined);
+        const repos = Array.isArray(scanRes) ? scanRes : (scanRes?.repos ?? []);
+        if (Array.isArray(cfg?.Roots)) {
+          configuredRoots = [...cfg.Roots];
+        }
+        const repoSort =
+          (!Array.isArray(scanRes) ? scanRes?.repoSort : undefined) ??
+          cfg?.UI?.RepoSort;
+        const pinnedRepos =
+          (!Array.isArray(scanRes) ? scanRes?.pinnedRepos : undefined) ??
+          cfg?.Groups?.PinnedRepos;
+        const hiddenEntries = !Array.isArray(scanRes) ? scanRes?.hiddenEntries : undefined;
+        const hasRoots = (cfg?.Roots?.length ?? 0) > 0 || repos.length > 0;
+        const hasHosts = (cfg?.Hosts?.length ?? 0) > 0;
+        const reportedOnboarding =
+          (cfgRes && typeof cfgRes === 'object' && 'needsOnboarding' in cfgRes
+            ? cfgRes.needsOnboarding
+            : undefined) ??
+          (!Array.isArray(scanRes) ? scanRes?.needsOnboarding : undefined);
+        needsOnboarding =
+          typeof reportedOnboarding === 'boolean' ? reportedOnboarding : !hasRoots && !hasHosts;
+        fleet.setRepos(repos, hasRoots, cfg?.Groups?.Order, {
+          repoSort,
+          pinnedRepos,
+          hiddenEntries,
+        });
+        syncFleetViewChrome();
+
+        if (repos.length > 0) {
+          void sidecar
+            .request<
+              | Record<string, RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean }>
+              | {
+                  operations?: Record<
+                    string,
+                    RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean }
+                  >;
+                }
+            >('repo.scanOperations', { paths: repos.map((r) => r.Path) })
+            .then((opsRes) => {
+              const rawOps = unwrapField<
+                Record<string, RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean }>
+              >(opsRes, 'operations');
+              if (rawOps) {
+                const normalized: Record<string, RepoOperationKind> = {};
+                for (const [p, v] of Object.entries(rawOps)) {
+                  if (typeof v === 'string') {
+                    normalized[p] = v;
+                  } else if (v && v.InProgress && v.Kind) {
+                    normalized[p] = v.Kind;
+                  }
+                }
+                fleet.setOperations(normalized);
+              }
+            })
+            .catch(() => {});
+        }
+
+        if (followActiveEditor && vscode.window.activeTextEditor) {
+          syncFromEditor(vscode.window.activeTextEditor);
+        } else if (!activeContext && repos.length > 0) {
+          setActiveContext(
+            { repoPath: repos[0].Path, worktreePath: repos[0].Path, repoName: repos[0].Name },
+            false,
+          );
+        }
+        await loadRemoteState();
+        if (fleet.isMultiHost) {
+          needsOnboarding = false;
+        }
+        syncFleetViewChrome();
+        workbench.broadcastOnboardingState(
+          needsOnboarding,
+          configuredRoots,
+          fleet.allRepoEntries().length > 0,
+        );
+        updateStatusBar();
+        const isInitialScan = !initialScanCompleted;
+        initialScanCompleted = true;
+        if (
+          isInitialScan &&
+          shouldAutoOpenSetup(needsOnboarding, context.globalState.get<boolean>(SETUP_PROMPTED_KEY, false))
+        ) {
+          void context.globalState.update(SETUP_PROMPTED_KEY, true);
+          workbench.openSetupPanel();
+        }
+        return { ok: true };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        output.appendLine(`workspace.scan failed: ${message}`);
+        updateStatusBar();
+        return { ok: false, error: message };
+      } finally {
+        inFlightScan = null;
+      }
+    })();
+    inFlightScan = run;
+    return run;
   };
 
   const loadToolchainBadge = async (): Promise<void> => {
@@ -732,13 +801,15 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const pickGroveCommand = async (): Promise<void> => {
     const items = [
+      { label: '$(gear) Grove Settings', command: 'grove.openSettings' },
       { label: '$(layout) Open Grove Workbench', command: 'grove.openWorkbench' },
+      { label: '$(folder-opened) Choose Workspace Folders…', command: 'grove.chooseWorkspaceFolders' },
+      { label: '$(add) Add Remote Computer', command: 'grove.addRemoteComputer' },
+      { label: '$(rocket) Welcome / First-Time Setup', command: 'grove.openSetup' },
       ...(fleet.isMultiHost
         ? [{ label: '$(server-environment) Switch Host Scope', command: 'grove.selectHostScope' }]
         : []),
       { label: '$(sort-precedence) Toggle Sort (Group / Activity)', command: 'grove.toggleRepoSort' },
-      { label: '$(remote) Remote Computers & Access', command: 'grove.openRemoteSettings' },
-      { label: '$(add) Add Remote Computer', command: 'grove.addRemoteComputer' },
       { label: '$(cloud-download) Fetch All Repositories', command: 'grove.batchFetch' },
       { label: '$(repo-pull) Pull All Fast-Forward', command: 'grove.batchPullFF' },
       { label: '$(key) Git & Auth Settings', command: 'grove.openGitAuth' },
@@ -751,11 +822,61 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
+  const handleHostAction = async (
+    action: VSCodeHostAction,
+    tab?: SettingsTab,
+  ): Promise<void> => {
+    switch (action) {
+      case 'extensionSettings':
+        await vscode.commands.executeCommand(
+          'workbench.action.openSettings',
+          '@ext:sunneeyang.grove-git',
+        );
+        break;
+      case 'keybindings':
+        await vscode.commands.executeCommand('workbench.action.openGlobalKeybindings', 'Grove');
+        break;
+      case 'openConfig':
+        await vscode.commands.executeCommand('grove.openConfig');
+        break;
+      case 'openSettings':
+        workbench.openSettingsPanel({ tab: tab ?? 'hosts', mode: 'settings' });
+        break;
+      case 'openSetup':
+        workbench.openSetupPanel();
+        break;
+      case 'addRemote':
+        workbench.openRemotePanel(true);
+        break;
+      case 'finishSetup': {
+        const res = await scanFleet();
+        if (!res.ok) {
+          throw new Error(res.error || 'Failed to scan workspaces');
+        }
+        workbench.closeSettingsPanel();
+        try {
+          await vscode.commands.executeCommand('grove.fleet.focus');
+        } catch {
+          // Ignore when view focus command is unavailable.
+        }
+        break;
+      }
+    }
+  };
+
   const workbench = new WorkbenchManager(context.extensionUri, sidecar, {
     onOpenQuickPick: openQuickPick,
     onOpenMergeEditor: openMergeEditor,
     getActiveContext: () => activeContext,
     getHost: (hostId) => fleet.getHost(hostId),
+    getNeedsOnboarding: () => needsOnboarding,
+    getHasRepos: () => fleet.allRepoEntries().length > 0,
+    getConfiguredRoots: () => [...configuredRoots],
+    getWorkspaceFolders: getWorkspaceFolderPaths,
+    onConfigMutated: async () => {
+      await scanFleet();
+    },
+    onHostAction: handleHostAction,
     onRepoMutated: async (repoPath, hostId) => {
       if (!repoPath) {
         await scanFleet();
@@ -837,6 +958,14 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   sidecar.on('hostsChanged', (hosts: HostSnapshot[]) => {
     fleet.setHosts(hosts);
+    if (fleet.isMultiHost && needsOnboarding) {
+      needsOnboarding = false;
+    }
+    workbench.broadcastOnboardingState(
+      needsOnboarding,
+      configuredRoots,
+      fleet.allRepoEntries().length > 0,
+    );
     syncFleetViewChrome();
     updateStatusBar();
   });
@@ -1180,9 +1309,33 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('grove.openQuickPick', (kind?: QuickPickKind) =>
       openQuickPick(kind),
     ),
+    vscode.commands.registerCommand('grove.openSettings', () =>
+      workbench.openSettingsPanel({ tab: 'hosts', mode: 'settings' }),
+    ),
+    vscode.commands.registerCommand('grove.openSetup', () => workbench.openSetupPanel()),
+    vscode.commands.registerCommand('grove.chooseWorkspaceFolders', async () => {
+      const picked = await vscode.window.showOpenDialog({
+        canSelectFiles: false,
+        canSelectFolders: true,
+        canSelectMany: true,
+        openLabel: 'Add Workspace Folders',
+        title: 'Choose Grove Workspace Folders',
+      });
+      if (!picked || picked.length === 0) {
+        return;
+      }
+      try {
+        await sidecar.request('workspace.setRoots', { add: picked.map((u) => u.fsPath) });
+        await scanFleet();
+      } catch (err) {
+        void vscode.window.showErrorMessage(
+          `Failed to add workspace folders: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }),
     vscode.commands.registerCommand('grove.openGitAuth', () => workbench.openAuthPanel()),
     vscode.commands.registerCommand('grove.openRemoteSettings', () => workbench.openRemotePanel()),
-    vscode.commands.registerCommand('grove.addRemoteComputer', () => workbench.openRemotePanel()),
+    vscode.commands.registerCommand('grove.addRemoteComputer', () => workbench.openRemotePanel(true)),
     vscode.commands.registerCommand('grove.refreshHost', async (node?: FleetTreeNode) => {
       const hostId = extractHostIdArg(node);
       if (!hostId) {
@@ -1303,20 +1456,22 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.commands.registerCommand('grove.addCurrentWorkspaceRoot', async () => {
-      const folder = vscode.workspace.workspaceFolders?.[0];
-      if (!folder) {
-        void vscode.window.showWarningMessage('No workspace folder is currently open in VS Code.');
+      const folders = getWorkspaceFolderPaths();
+      if (folders.length === 0) {
+        const picked = await vscode.window.showWarningMessage(
+          'No workspace folder is currently open in VS Code.',
+          'Choose Folders…',
+          'Open Grove Setup',
+        );
+        if (picked === 'Choose Folders…') {
+          await vscode.commands.executeCommand('grove.chooseWorkspaceFolders');
+        } else if (picked === 'Open Grove Setup') {
+          workbench.openSetupPanel();
+        }
         return;
       }
       try {
-        const res = await sidecar.request<GroveConfig | { config?: GroveConfig }>('config.get');
-        const cfg: GroveConfig = { ...(unwrapField<GroveConfig>(res, 'config') ?? {}) };
-        const roots = Array.isArray(cfg.Roots) ? [...cfg.Roots] : [];
-        if (!roots.includes(folder.uri.fsPath)) {
-          roots.push(folder.uri.fsPath);
-        }
-        cfg.Roots = roots;
-        await sidecar.request('config.save', { config: cfg });
+        await sidecar.request('workspace.setRoots', { add: folders });
         await scanFleet();
       } catch (err) {
         void vscode.window.showErrorMessage(
@@ -1331,9 +1486,13 @@ export function activate(context: vscode.ExtensionContext): void {
         const doc = await vscode.workspace.openTextDocument(uri);
         await vscode.window.showTextDocument(doc);
       } catch {
-        void vscode.window.showInformationMessage(
-          `Config file not found at ${configPath}. Add a workspace folder first to initialize it.`,
+        const picked = await vscode.window.showInformationMessage(
+          `Config file not found at ${configPath}. Configure a workspace folder or remote computer to create it.`,
+          'Open Grove Setup',
         );
+        if (picked === 'Open Grove Setup') {
+          workbench.openSetupPanel();
+        }
       }
     }),
     vscode.commands.registerCommand('grove.rateExtension', async () => {

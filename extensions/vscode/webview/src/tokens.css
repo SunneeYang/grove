@@ -7,6 +7,8 @@
   --g-bg-toolbar: var(--vscode-editorGroupHeader-tabsBackground, var(--vscode-sideBar-background, canvas));
   --g-bg-input: var(--vscode-input-background, var(--vscode-editor-background, canvas));
   --g-bg-elevated: var(--vscode-editorWidget-background, var(--vscode-sideBar-background, canvas));
+  --g-surface-card: var(--g-bg-panel);
+  --g-surface-inset: var(--g-bg-input);
   --g-bg-hover: var(--vscode-list-hoverBackground, rgba(127, 127, 127, 0.1));
   --g-bg-pressed: var(--vscode-toolbar-activeBackground, rgba(127, 127, 127, 0.16));
   --g-bg-selected-inactive: var(--vscode-list-inactiveSelectionBackground, rgba(127, 127, 127, 0.12));
@@ -36,6 +38,7 @@
   --g-pine-soft: rgba(20, 184, 166, 0.14);
   --g-pine-border: rgba(20, 184, 166, 0.48);
   --g-selection: rgba(20, 184, 166, 0.26);
+  --g-focus: var(--g-pine);
 
   /* Remote host guardrail tokens (Uplink Blue, synced with GUI/TUI) */
   --g-host-remote: #60a5fa;
@@ -107,13 +110,15 @@
 }
 
 body.vscode-light {
-  --g-pine: #0d9488;
-  --g-pine-fill: #0d9488;
-  --g-pine-hover: #0b7f75;
+  --g-pine: #0f766e;
+  --g-pine-fill: #0f766e;
+  --g-pine-hover: #0d645d;
   --g-pine-fg: #ffffff;
-  --g-pine-soft: rgba(13, 148, 136, 0.11);
-  --g-pine-border: rgba(13, 148, 136, 0.45);
-  --g-selection: rgba(13, 148, 136, 0.22);
+  --g-pine-soft: rgba(15, 118, 110, 0.10);
+  --g-pine-border: rgba(15, 118, 110, 0.38);
+  --g-selection: rgba(15, 118, 110, 0.20);
+  --g-surface-card: var(--g-bg-panel);
+  --g-surface-inset: color-mix(in srgb, var(--g-bg-canvas) 93%, #0f172a 7%);
 
   /* Remote host guardrail tokens (Uplink Blue, light theme) */
   --g-host-remote: #1d4ed8;
@@ -181,6 +186,12 @@ body.vscode-high-contrast-light {
   --g-border-input: var(--vscode-contrastBorder, currentColor);
   --g-pine-border: var(--vscode-contrastActiveBorder, var(--g-pine));
   --g-host-remote-border: var(--vscode-contrastActiveBorder, var(--g-host-remote));
+  --g-focus: var(--vscode-focusBorder, var(--vscode-contrastActiveBorder, var(--g-pine)));
+}
+
+body.vscode-high-contrast .g-badge,
+body.vscode-high-contrast-light .g-badge {
+  border: 1px solid var(--vscode-contrastBorder, currentColor);
 }
 
 *,
@@ -271,7 +282,7 @@ select:focus-visible,
 textarea:focus-visible,
 summary:focus-visible,
 [tabindex]:focus-visible {
-  outline: 1px solid var(--g-pine);
+  outline: 1px solid var(--g-focus);
   outline-offset: -1px;
 }
 
@@ -812,12 +823,105 @@ button:disabled {
   color: var(--g-fg-1);
 }
 
+.g-btn-ghost {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--g-fg-2);
+}
+
+.g-btn-ghost:hover:not(:disabled) {
+  background: var(--g-bg-hover);
+  color: var(--g-fg-1);
+}
+
+.g-btn-pine-soft {
+  height: 26px;
+  padding: 0 10px;
+  background: var(--g-pine-soft);
+  border: 1px solid var(--g-pine-border);
+  color: var(--g-pine);
+  font-weight: 600;
+}
+
+.g-btn-pine-soft:hover:not(:disabled) {
+  background: var(--g-selection);
+}
+
+.g-btn-remote {
+  height: 26px;
+  padding: 0 10px;
+  background: var(--g-host-remote-soft);
+  border: 1px solid var(--g-host-remote-border);
+  color: var(--g-host-remote);
+  font-weight: 600;
+}
+
+.g-btn-remote:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--g-host-remote-soft) 72%, var(--g-host-remote) 12%);
+}
+
 .g-btn-danger {
   height: 26px;
   padding: 0 10px;
   background: var(--g-danger-bg);
   border: 1px solid var(--g-danger);
   color: var(--g-danger);
+}
+
+.g-badge--remote {
+  background: var(--g-host-remote-soft);
+  border: 1px solid var(--g-host-remote-border);
+  color: var(--g-host-remote);
+}
+
+.g-badge--pine {
+  background: var(--g-pine-soft);
+  border: 1px solid var(--g-pine-border);
+  color: var(--g-pine);
+}
+
+/* Tactile 34x18 switch (Quiet Precision) */
+.g-switch {
+  position: relative;
+  width: 34px;
+  min-width: 34px;
+  height: 18px;
+  min-height: 18px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--g-border-strong);
+  background: var(--g-surface-inset);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 140ms var(--g-ease), border-color 140ms var(--g-ease);
+}
+
+.g-switch:active:not(:disabled) {
+  transform: none;
+}
+
+.g-switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--g-fg-2);
+  transition: transform 140ms var(--g-ease), background-color 140ms var(--g-ease);
+}
+
+.g-switch[aria-checked='true'] {
+  background: var(--g-pine-fill);
+  border-color: var(--g-pine-fill);
+}
+
+.g-switch[aria-checked='true']::after {
+  transform: translateX(16px);
+  background: var(--g-pine-fg);
 }
 
 .g-callout-warn {
@@ -1266,10 +1370,62 @@ button:disabled {
 }
 
 /* Unified Control Settings (Flush Hairline Surfaces — zero card-in-card) */
+.g-settings-shell {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--g-bg-canvas);
+}
+
+.g-settings-shell-head {
+  flex-shrink: 0;
+  background: var(--g-bg-toolbar);
+  border-bottom: 1px solid var(--g-border);
+  padding: 12px 18px 0 18px;
+}
+
+.g-settings-shell-head-inner {
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.g-settings-subbar {
+  flex-shrink: 0;
+  background: var(--g-bg-canvas);
+  border-bottom: 1px solid var(--g-border);
+  padding: 7px 18px;
+}
+
+.g-settings-subbar-inner {
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--g-fg-2);
+  flex-wrap: wrap;
+}
+
+.g-settings-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px 18px 22px 18px;
+}
+
 .g-settings-page {
   width: 100%;
   height: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 18px;
   background: var(--g-bg-canvas);
 }
@@ -1280,6 +1436,11 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  min-width: 0;
+}
+
+.g-settings-container--setup {
+  max-width: 580px;
 }
 
 .g-settings-header {
@@ -1287,12 +1448,13 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-wrap: wrap;
 }
 
 .g-settings-title {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   min-width: 0;
 }
 
@@ -1303,50 +1465,128 @@ button:disabled {
   color: var(--g-fg-1);
 }
 
-.g-settings-tabs {
+.g-setup-title h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+  color: var(--g-fg-1);
+}
+
+.g-logo-tile {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--g-radius-lg);
+  background: var(--g-pine-soft);
+  border: 1px solid var(--g-pine-border);
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
-  background: var(--g-bg-panel);
-  border: 1px solid var(--g-border);
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.g-logo-tile--sm {
+  width: 24px;
+  height: 24px;
   border-radius: var(--g-radius-md);
-  align-self: flex-start;
+}
+
+.g-logo-tile--lg {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+}
+
+.g-source-tile {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.g-source-tile--local {
+  background: var(--g-pine-soft);
+  border: 1px solid var(--g-pine-border);
+  color: var(--g-pine);
+}
+
+.g-source-tile--remote {
+  background: var(--g-host-remote-soft);
+  border: 1px solid var(--g-host-remote-border);
+  color: var(--g-host-remote);
+}
+
+.g-settings-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
 }
 
 .g-settings-tabs > button {
-  height: 26px;
-  min-height: 26px;
-  padding: 0 11px;
+  position: relative;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 6px;
   font-size: 12px;
   font-weight: 500;
-  border-radius: var(--g-radius-sm);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--g-radius-sm) var(--g-radius-sm) 0 0;
   color: var(--g-fg-2);
-  transition: background-color 120ms var(--g-ease), color 120ms var(--g-ease), border-color 120ms var(--g-ease);
+  background: transparent;
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  transition: color 120ms var(--g-ease), border-color 120ms var(--g-ease), background-color 120ms var(--g-ease);
 }
 
 .g-settings-tabs > button:hover:not(:disabled) {
   color: var(--g-fg-1);
+  background: var(--g-bg-hover);
 }
 
 .g-settings-tabs > button.is-active {
-  background: var(--g-pine-soft);
+  background: transparent;
   color: var(--g-pine);
-  border-color: var(--g-pine-border);
+  border-bottom-color: var(--g-pine);
   font-weight: 600;
+}
+
+.g-settings-tabs .g-tab-short {
+  display: none;
+}
+
+.g-tab-dirty-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--g-pine);
+  flex-shrink: 0;
+}
+
+.g-tab-dirty-dot--rescan {
+  background: var(--g-mod);
 }
 
 .g-settings-section {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 
 .g-settings-section-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
+  flex-wrap: wrap;
 }
 
 .g-section-heading {
@@ -1359,19 +1599,37 @@ button:disabled {
   gap: 6px;
 }
 
+.g-section-heading--remote {
+  color: var(--g-host-remote);
+}
+
 .g-settings-scope-note {
   margin: 0;
   font-size: 11.5px;
-  color: var(--g-fg-3);
+  color: var(--g-fg-2);
+}
+
+.g-row-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--g-fg-1);
+}
+
+.g-row-desc {
+  font-size: 11.5px;
+  color: var(--g-fg-2);
+  margin-top: 2px;
+  line-height: 1.4;
 }
 
 .g-settings-surface {
   border: 1px solid var(--g-border);
   border-radius: var(--g-radius-lg);
-  background: var(--g-bg-panel);
+  background: var(--g-surface-card);
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 
 .g-settings-row {
@@ -1406,10 +1664,126 @@ button:disabled {
 
 .g-settings-drawer {
   padding: 12px 14px;
-  background: var(--g-bg-canvas);
+  background: var(--g-surface-inset);
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.g-settings-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.g-settings-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.g-input-unit {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--g-border-input);
+  border-radius: var(--g-radius-sm);
+  background: var(--g-bg-input);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.g-input-unit > input {
+  border: 0;
+  background: transparent;
+  width: 68px;
+  height: 26px;
+  padding: 0 7px;
+  text-align: right;
+  font-family: var(--g-font-mono);
+  font-size: 12px;
+  color: var(--g-fg-1);
+}
+
+.g-input-unit > input:focus-visible {
+  outline: none;
+}
+
+.g-input-unit:focus-within {
+  border-color: var(--g-focus);
+}
+
+.g-input-unit-tag {
+  padding: 0 7px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  color: var(--g-fg-2);
+  background: var(--g-surface-inset);
+  border-left: 1px solid var(--g-border);
+  white-space: nowrap;
+}
+
+.g-settings-sticky-footer {
+  flex-shrink: 0;
+  background: var(--g-bg-toolbar);
+  border-top: 1px solid var(--g-border);
+  padding: 10px 18px;
+}
+
+.g-settings-sticky-footer-inner {
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.g-settings-sticky-footer--setup .g-settings-sticky-footer-inner {
+  max-width: 580px;
+}
+
+.g-settings-dirty-bar {
+  border-top-color: var(--g-pine-border);
+  box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.12);
+}
+
+.g-settings-dirty-bar--rescan {
+  border-top-color: var(--g-mod);
+}
+
+.g-settings-footer {
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--g-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: 11px;
+  color: var(--g-fg-2);
+}
+
+.g-star-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--g-radius-sm);
+  border: 1px solid var(--g-border);
+  background: var(--g-surface-card);
+  color: var(--g-fg-1);
+  text-decoration: none;
+  font-weight: 500;
+  transition: background-color 120ms var(--g-ease), border-color 120ms var(--g-ease);
+}
+
+.g-star-link:hover {
+  background: var(--g-bg-hover);
+  border-color: var(--g-border-strong);
 }
 
 .g-disclosure-btn {
@@ -1451,6 +1825,73 @@ button:disabled {
   background: var(--g-add-bg);
   color: var(--g-add);
   font-size: 11.5px;
+}
+
+.g-overflow-menu {
+  position: relative;
+  display: inline-flex;
+}
+
+.g-overflow-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 40;
+  min-width: 148px;
+  padding: 4px;
+  border-radius: var(--g-radius-md);
+  border: 1px solid var(--g-border-strong);
+  background: var(--g-bg-elevated);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.g-overflow-popover > button {
+  width: 100%;
+  justify-content: flex-start;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+@media (max-width: 560px) {
+  .g-settings-grid-2,
+  .g-settings-grid-3 {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 520px) {
+  .g-settings-shell-head {
+    padding: 10px 12px 0 12px;
+  }
+  .g-settings-subbar {
+    padding: 6px 12px;
+  }
+  .g-settings-scroll,
+  .g-settings-page {
+    padding: 12px 12px 18px 12px;
+  }
+  .g-settings-sticky-footer {
+    padding: 9px 12px;
+  }
+  .g-settings-tabs .g-tab-full,
+  .g-settings-tabs .g-tab-icon {
+    display: none;
+  }
+  .g-settings-tabs .g-tab-short {
+    display: inline;
+  }
+  .g-settings-row {
+    padding: 9px 12px;
+  }
+  .g-settings-row--responsive {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
 }
 
 /* Compact narrow-pane top toolbar without clipping absolute popovers */

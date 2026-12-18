@@ -464,6 +464,13 @@ func (c *Controller) queueConfigSaveLocked() {
 	}
 }
 
+func (c *Controller) queueHostConfigSaveLocked() {
+	c.configRevision++
+	if c.cfgPath != "" {
+		c.startSettingsSaveLocked()
+	}
+}
+
 func (c *Controller) publishConfigLocked(cfg *config.Config) {
 	prevCfg := c.vm.Config
 	uiConfig := cfg.UI
@@ -522,9 +529,6 @@ func (c *Controller) publishConfigLocked(cfg *config.Config) {
 }
 
 func (c *Controller) completeOnboarding(roots []string) error {
-	if len(roots) == 0 {
-		return errors.New("Choose at least one workspace folder")
-	}
 	var err error
 	if !c.update(func() bool {
 		if !c.vm.OnboardingOpen || c.vm.SettingsSaving {
@@ -532,10 +536,14 @@ func (c *Controller) completeOnboarding(roots []string) error {
 		}
 		next := c.vm.Config.Clone()
 		next.Roots = slices.Clone(roots)
+		if next.NeedsOnboarding() {
+			err = errors.New("Choose a workspace folder or connect a remote computer")
+			return false
+		}
 		if err = next.Validate(); err != nil {
 			return false
 		}
-		c.scheduleSettingsSaveLocked(next, views.SettingsWorkspace, true, true)
+		c.scheduleSettingsSaveLocked(next, views.SettingsHosts, len(next.Roots) > 0, true)
 		return true
 	}) && err == nil {
 		err = errors.New("Workspace setup is already saving or has closed")

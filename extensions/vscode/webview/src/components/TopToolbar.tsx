@@ -16,6 +16,7 @@ import {
   PushIcon,
   RailToggleIcon,
   RemoteGlobeIcon,
+  SettingsGearIcon,
   SideBySideIcon,
   StashIcon,
   WordWrapIcon,
@@ -29,7 +30,7 @@ import {
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
 import { isMacPlatform } from '../types';
-import { getBranchOpConflict, notify, openQuickPick, rpc } from '../vscodeApi';
+import { getBranchOpConflict, notify, openQuickPick, openVSCodeAction, rpc } from '../vscodeApi';
 import { setPendingReturnFocus, useDismiss } from './useDismiss';
 
 export interface TopToolbarProps {
@@ -115,6 +116,29 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
     } finally {
       setBusyAction(null);
     }
+  }
+
+  if (!repoPath) {
+    return (
+      <header className="g-toolbar" role="banner">
+        <div className="g-toolbar-group" style={{ gap: 7 }}>
+          <GroveLogo size={15} />
+          <span style={{ fontWeight: 600, fontSize: 12.5, color: 'var(--g-fg-1)' }}>Grove</span>
+        </div>
+        <div className="g-toolbar-group">
+          <button
+            type="button"
+            className="g-btn-ghost"
+            aria-label="Grove Settings"
+            title="Grove Settings"
+            onClick={() => openVSCodeAction('openSettings')}
+          >
+            <SettingsGearIcon size={13} />
+            <span className="g-toolbar-label">Settings</span>
+          </button>
+        </div>
+      </header>
+    );
   }
 
   return (
@@ -344,6 +368,20 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
 
         <span className="g-divider-v" />
 
+        <button
+          type="button"
+          className="g-icon-btn"
+          aria-label="Grove Settings"
+          title="Grove Settings"
+          onClick={() => {
+            setMoreMenuOpen(false);
+            setPullMenuOpen(false);
+            openVSCodeAction('openSettings');
+          }}
+        >
+          <SettingsGearIcon size={13} />
+        </button>
+
         <div ref={moreMenuRef} style={{ position: 'relative' }}>
           <button
             ref={moreBtnRef}
@@ -352,7 +390,7 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
             aria-label="More repository actions"
             aria-haspopup="menu"
             aria-expanded={moreMenuOpen}
-            title="Health & Settings"
+            title="More repository actions"
             onClick={() => {
               setMoreMenuOpen((v) => !v);
               setPullMenuOpen(false);
@@ -373,18 +411,6 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
                 }}
               >
                 Repository Health Check...
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="g-menu-item"
-                onClick={() => {
-                  setPendingReturnFocus(moreBtnRef.current);
-                  setMoreMenuOpen(false);
-                  patchWorkbenchState({ authModalOpen: true });
-                }}
-              >
-                Git &amp; Auth Settings...
               </button>
               <div className="g-menu-sep" />
               <button

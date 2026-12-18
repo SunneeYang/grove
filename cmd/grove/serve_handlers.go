@@ -47,10 +47,14 @@ func (s *serveServer) dispatch(ctx context.Context, method string, rawParams jso
 	}
 	switch method {
 	case "initialize":
+		_, cfg, _ := s.snapshotState()
+		_, statErr := os.Stat(s.configPath)
 		return map[string]any{
 			"protocolVersion": serveProtocolVersion,
 			"groveVersion":    groveSidecarVersion,
 			"configPath":      s.configPath,
+			"configExists":    statErr == nil,
+			"needsOnboarding": cfg.NeedsOnboarding(),
 			"tempMediaDir":    s.tempMediaDir,
 		}, nil
 
@@ -61,6 +65,8 @@ func (s *serveServer) dispatch(ctx context.Context, method string, rawParams jso
 		return s.handleWorkspaceRefreshRepo(ctx, rawParams)
 	case "workspace.addRoot":
 		return s.handleWorkspaceAddRoot(ctx, rawParams)
+	case "workspace.setRoots":
+		return s.handleWorkspaceSetRoots(ctx, rawParams)
 	case "workspace.batchFetch":
 		return s.handleWorkspaceBatch(ctx, rawParams, false)
 	case "workspace.batchPullFF":
@@ -219,12 +225,15 @@ func (s *serveServer) dispatch(ctx context.Context, method string, rawParams jso
 	// Config
 	case "config.get":
 		_, cfg, _ := s.snapshotState()
+		_, statErr := os.Stat(s.configPath)
 		return map[string]any{
-			"config":        cfg,
-			"configPath":    s.configPath,
-			"repoSort":      effectiveRepoSort(cfg),
-			"pinnedRepos":   nonNilSlice(pinnedReposForHost(groveapp.LocalHostID, cfg)),
-			"hiddenEntries": nonNilSlice(allHiddenEntryDTOs(cfg)),
+			"config":          cfg,
+			"configPath":      s.configPath,
+			"configExists":    statErr == nil,
+			"needsOnboarding": cfg.NeedsOnboarding(),
+			"repoSort":        effectiveRepoSort(cfg),
+			"pinnedRepos":     nonNilSlice(pinnedReposForHost(groveapp.LocalHostID, cfg)),
+			"hiddenEntries":   nonNilSlice(allHiddenEntryDTOs(cfg)),
 		}, nil
 	case "config.save":
 		return s.handleConfigSave(rawParams)
@@ -376,11 +385,12 @@ func (s *serveServer) handleWorkspaceScan(ctx context.Context) (any, error) {
 	}
 	s.ensureRemoteManager().SetLocalRepos(repos)
 	return map[string]any{
-		"repos":         nonNilSlice(repos),
-		"config":        cfg,
-		"repoSort":      effectiveRepoSort(cfg),
-		"pinnedRepos":   nonNilSlice(pinnedReposForHost(groveapp.LocalHostID, cfg)),
-		"hiddenEntries": nonNilSlice(allHiddenEntryDTOs(cfg)),
+		"repos":           nonNilSlice(repos),
+		"config":          cfg,
+		"needsOnboarding": cfg.NeedsOnboarding(),
+		"repoSort":        effectiveRepoSort(cfg),
+		"pinnedRepos":     nonNilSlice(pinnedReposForHost(groveapp.LocalHostID, cfg)),
+		"hiddenEntries":   nonNilSlice(allHiddenEntryDTOs(cfg)),
 	}, nil
 }
 
@@ -451,7 +461,93 @@ func (s *serveServer) handleWorkspaceAddRoot(_ context.Context, raw json.RawMess
 		return nil, err
 	}
 	s.applyConfigLocked(&next)
-	return map[string]any{"config": &next}, nil
+	return map[string]any{
+		"config":          &next,
+		"roots":           next.Roots,
+		"needsOnboarding": next.NeedsOnboarding(),
+	}, nil
+}
+
+func normalizeServeRoots(rawRoots []string) ([]string, error) {
+	roots := make([]string, 0, len(rawRoots))
+	for _, rawRoot := range rawRoots {
+		trimmed := strings.TrimSpace(rawRoot)
+		if trimmed == "" {
+			continue
+		}
+		expanded, expErr := expandConfigPath(trimmed)
+		if expErr != nil {
+			return nil, expErr
+		}
+		cleaned := filepath.Clean(expanded)
+		if !slices.Contains(roots, cleaned) {
+			roots = append(roots, cleaned)
+		}
+	}
+	return roots, nil
+}
+
+func (s *serveServer) handleWorkspaceSetRoots(_ context.Context, raw json.RawMessage) (any, error) {
+	p, err := decodeParams[struct {
+		Roots  []string `json:"roots"`
+		Add    []string `json:"add"`
+		Remove []string `json:"remove"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	hasDelta := len(p.Add) > 0 || len(p.Remove) > 0
+	var (
+		roots  []string
+		add    []string
+		remove []string
+	)
+	if hasDelta {
+		if add, err = normalizeServeRoots(p.Add); err != nil {
+			return nil, err
+		}
+		if remove, err = normalizeServeRoots(p.Remove); err != nil {
+			return nil, err
+		}
+	} else {
+		if roots, err = normalizeServeRoots(p.Roots); err != nil {
+			return nil, err
+		}
+	}
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+
+	_, curCfg, _ := s.snapshotState()
+	next := curCfg.Clone()
+	if hasDelta {
+		merged := make([]string, 0, len(next.Roots)+len(add))
+		for _, existing := range next.Roots {
+			if !slices.Contains(remove, existing) && !slices.Contains(merged, existing) {
+				merged = append(merged, existing)
+			}
+		}
+		for _, candidate := range add {
+			if !slices.Contains(remove, candidate) && !slices.Contains(merged, candidate) {
+				merged = append(merged, candidate)
+			}
+		}
+		next.Roots = merged
+	} else {
+		next.Roots = roots
+	}
+	if err := next.Normalize(); err != nil {
+		return nil, err
+	}
+	if err := s.configSaver.SaveNow(s.configPath, &next); err != nil {
+		return nil, err
+	}
+	s.applyConfigLocked(&next)
+	return map[string]any{
+		"config":          &next,
+		"roots":           next.Roots,
+		"needsOnboarding": next.NeedsOnboarding(),
+	}, nil
 }
 
 func (s *serveServer) visibleBatchPathsForHost(
@@ -3186,6 +3282,8 @@ func (s *serveServer) handleConfigSave(raw json.RawMessage) (any, error) {
 			next.Groups.PinnedRepos = slices.Clone(curCfg.Groups.PinnedRepos)
 			next.Groups.CollapsedGroups = slices.Clone(curCfg.Groups.CollapsedGroups)
 			next.Groups.CollapsedHosts = slices.Clone(curCfg.Groups.CollapsedHosts)
+			next.RemoteServer = curCfg.RemoteServer
+			next.RemoteServer.ListenAddrs = slices.Clone(curCfg.RemoteServer.ListenAddrs)
 			if p.Config.Hosts == nil && len(curCfg.Hosts) > 0 {
 				next.Hosts = curCfg.Clone().Hosts
 			} else if len(next.Hosts) > 0 && len(curCfg.Hosts) > 0 {
@@ -3211,7 +3309,10 @@ func (s *serveServer) handleConfigSave(raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 	s.applyConfigLocked(&next)
-	return map[string]any{"config": &next}, nil
+	return map[string]any{
+		"config":          &next,
+		"needsOnboarding": next.NeedsOnboarding(),
+	}, nil
 }
 
 // --- Auth ---

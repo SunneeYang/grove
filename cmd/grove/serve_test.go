@@ -2155,3 +2155,70 @@ func TestServeConfigSaveGitOnly(t *testing.T) {
 		t.Fatal("expected error for custom git source with empty git_path")
 	}
 }
+
+func TestServeOnboardingStateAndSetRoots(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "fresh", "config.toml")
+	client := startTestServe(t, cfgPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+
+	var initRes struct {
+		ConfigPath      string `json:"configPath"`
+		ConfigExists    bool   `json:"configExists"`
+		NeedsOnboarding bool   `json:"needsOnboarding"`
+	}
+	client.call("initialize", map[string]any{}, &initRes)
+	if initRes.ConfigPath != cfgPath || initRes.ConfigExists || !initRes.NeedsOnboarding {
+		t.Fatalf("fresh initialize = %+v, want configExists=false needsOnboarding=true", initRes)
+	}
+
+	rootA := t.TempDir()
+	rootB := t.TempDir()
+	rootC := t.TempDir()
+	var setRes struct {
+		Config          config.Config `json:"config"`
+		Roots           []string      `json:"roots"`
+		NeedsOnboarding bool          `json:"needsOnboarding"`
+	}
+	client.call("workspace.setRoots", map[string]any{"roots": []string{rootA, rootB, rootA}}, &setRes)
+	if setRes.NeedsOnboarding || !slices.Equal(setRes.Config.Roots, []string{rootA, rootB}) || !slices.Equal(setRes.Roots, []string{rootA, rootB}) {
+		t.Fatalf("workspace.setRoots = %+v", setRes)
+	}
+
+	// Delta add/remove merges atomically against current server roots without overwriting concurrent entries.
+	client.call("workspace.setRoots", map[string]any{"add": []string{rootC, rootA}}, &setRes)
+	if !slices.Equal(setRes.Roots, []string{rootA, rootB, rootC}) {
+		t.Fatalf("delta add workspace.setRoots = %+v, want [A B C]", setRes.Roots)
+	}
+	client.call("workspace.setRoots", map[string]any{"remove": []string{rootB}}, &setRes)
+	if !slices.Equal(setRes.Roots, []string{rootA, rootC}) {
+		t.Fatalf("delta remove workspace.setRoots = %+v, want [A C]", setRes.Roots)
+	}
+
+	// Clearing roots returns needsOnboarding=true when no remote hosts exist.
+	client.call("workspace.setRoots", map[string]any{"roots": []string{}}, &setRes)
+	if !setRes.NeedsOnboarding || len(setRes.Config.Roots) != 0 {
+		t.Fatalf("empty workspace.setRoots = %+v, want needsOnboarding=true", setRes)
+	}
+
+	// Adding a remote host satisfies onboarding even with empty local roots.
+	client.call("remote.saveHost", map[string]any{
+		"host": map[string]any{
+			"name":      "Linux Box",
+			"kind":      "ssh",
+			"enabled":   false,
+			"sshTarget": "dev@linux-box",
+		},
+	}, nil)
+	var cfgRes struct {
+		ConfigExists    bool `json:"configExists"`
+		NeedsOnboarding bool `json:"needsOnboarding"`
+	}
+	client.call("config.get", map[string]any{}, &cfgRes)
+	if !cfgRes.ConfigExists || cfgRes.NeedsOnboarding {
+		t.Fatalf("remote-only config.get = %+v, want configExists=true needsOnboarding=false", cfgRes)
+	}
+}

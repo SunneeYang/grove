@@ -917,11 +917,14 @@ func (m *app) applyPeerAction(msg peerActionMsg) tea.Cmd {
 		if msg.origin != nil && m.dialog == msg.origin {
 			m.dialog = msg.origin.parent
 		}
-		if m.dialog != nil && m.dialog.kind == "settings" && m.dialog.settings != nil {
+		if m.dialog != nil && (m.dialog.kind == "settings" || m.dialog.kind == "onboarding") && m.dialog.settings != nil {
 			s := m.dialog.settings
 			hc := *msg.pairedHost
 			hc.ID = remoteruntime.GenerateHostID(defaultText(hc.Name, hc.ID), s.next.Hosts)
 			s.next.Hosts = append(s.next.Hosts, hc)
+			if m.dialog.kind == "onboarding" {
+				s.index = len(s.next.Roots) + len(s.next.Hosts) - 1
+			}
 			m.remoteSettings.statusMsg = "Paired with " + defaultText(hc.Name, hc.ID) + " — press Ctrl+S to save & connect"
 			m.remoteSettings.statusErr = false
 		}
@@ -1525,6 +1528,9 @@ func (m *app) openAddSSHHostDialog(parent *dialog, s *settingsState) {
 			return nil
 		}
 		s.next.Hosts = append(s.next.Hosts, hc)
+		if parent != nil && parent.kind == "onboarding" {
+			s.index = len(s.next.Roots) + len(s.next.Hosts) - 1
+		}
 		if m.remoteSettings != nil {
 			m.remoteSettings.statusMsg = "Added SSH host " + name + " — press Ctrl+S to save & connect"
 			m.remoteSettings.statusErr = false

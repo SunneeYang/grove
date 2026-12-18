@@ -312,7 +312,7 @@ func newApp(ctx context.Context, cfg *config.Config, svc *groveapp.Services, bus
 	}
 	m.initHosts()
 	m.resetStage()
-	if len(cfg.Roots) == 0 && len(cfg.Hosts) == 0 {
+	if cfg.NeedsOnboarding() {
 		m.dialog = &dialog{kind: "onboarding", settings: &settingsState{next: cfg.Clone()}}
 	} else {
 		m.busy = "Scanning repositories…"

@@ -712,9 +712,13 @@ func (m *app) mouseDialog(x, y, wheel int) tea.Cmd {
 				return m.dialogKey(syntheticKey("."))
 			case 3:
 				return m.dialogKey(syntheticKey("a"))
+			case 4:
+				return m.dialogKey(syntheticKey("p"))
+			case 5:
+				return m.dialogKey(syntheticKey("s"))
 			default:
-				if i >= 5 && i-5 < len(d.settings.next.Roots) {
-					d.settings.index = i - 5
+				if i >= 7 && i-7 < len(d.settings.next.Roots)+len(d.settings.next.Hosts) {
+					d.settings.index = i - 7
 				}
 			}
 		}

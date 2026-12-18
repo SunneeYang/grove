@@ -185,6 +185,7 @@ export const window = {
   showErrorMessage: async (..._args: unknown[]): Promise<string | undefined> => undefined,
   showInputBox: async (..._args: unknown[]): Promise<string | undefined> => undefined,
   showQuickPick: async (..._args: unknown[]): Promise<unknown> => undefined,
+  showOpenDialog: async (..._args: unknown[]): Promise<Uri[] | undefined> => undefined,
   showTextDocument: async (..._args: unknown[]): Promise<unknown> => ({
     selection: undefined,
     revealRange: () => {},

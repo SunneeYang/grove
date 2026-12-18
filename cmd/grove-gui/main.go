@@ -11,7 +11,6 @@ import (
 	"log"
 	"math"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -40,24 +39,8 @@ func main() {
 }
 
 func loadGUIConfig(path string) (*config.Config, error) {
-	cfg, err := config.Load(path)
-	if err != nil {
-		return nil, err
-	}
-	resolved := path
-	if path == "~" || strings.HasPrefix(path, "~/") || strings.HasPrefix(path, "~"+string(filepath.Separator)) {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, err
-		}
-		resolved = home + filepath.FromSlash(path[1:])
-	}
-	if _, err := os.Stat(resolved); os.IsNotExist(err) {
-		cfg.Roots = nil
-	} else if err != nil {
-		return nil, err
-	}
-	return cfg, nil
+	_, cfg, _, err := config.LoadInteractive(path)
+	return cfg, err
 }
 
 func runApp(cfgPath string) error {

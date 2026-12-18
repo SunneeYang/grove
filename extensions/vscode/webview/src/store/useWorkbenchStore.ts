@@ -10,6 +10,7 @@ import type {
   HostKind,
   InitMessage,
   RepoSnapshot,
+  SettingsTab,
   TagInfo,
   WorkbenchMode,
 } from '../types';
@@ -163,6 +164,11 @@ export interface WorkbenchState {
   gitFlowDialog: GitFlowDialogState;
   healthOpen: boolean;
   authModalOpen: boolean;
+  settingsTab: SettingsTab;
+  needsOnboarding: boolean;
+  hasRepos: boolean;
+  configuredRoots?: string[];
+  workspaceFolders: string[];
   batchProgress: BatchProgressMessage | null;
 }
 
@@ -213,6 +219,11 @@ const initialState: WorkbenchState = {
   gitFlowDialog: null,
   healthOpen: false,
   authModalOpen: false,
+  settingsTab: 'hosts',
+  needsOnboarding: false,
+  hasRepos: false,
+  configuredRoots: undefined,
+  workspaceFolders: [],
   batchProgress: null,
 };
 

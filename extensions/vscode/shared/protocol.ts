@@ -2,7 +2,24 @@
 // Keep WebviewToHostMessage and HostToWebviewMessage discriminants stable;
 // extensions/vscode/webview/ depends directly on this contract.
 
-export type ViewKind = 'workbench' | 'tableLens' | 'imageLens' | 'semanticLens' | 'auth' | 'remote';
+export type ViewKind =
+  | 'workbench'
+  | 'tableLens'
+  | 'imageLens'
+  | 'semanticLens'
+  | 'settings'
+  | 'auth'
+  | 'remote';
+export type SettingsTab = 'hosts' | 'git' | 'workflow' | 'health';
+export type SettingsViewMode = 'settings' | 'setup';
+export type VSCodeHostAction =
+  | 'extensionSettings'
+  | 'keybindings'
+  | 'openConfig'
+  | 'openSettings'
+  | 'openSetup'
+  | 'addRemote'
+  | 'finishSetup';
 export type WorkbenchMode = 'changes' | 'graph' | 'compare';
 export type LensKind = 'table' | 'image' | 'semantic';
 export type QuickPickKind = 'repo' | 'branch' | 'worktree' | 'gitflow' | 'command';
@@ -61,7 +78,9 @@ export type WebviewToHostMessage =
       refB?: string;
     }
   | { type: 'copyText'; text: string; label?: string }
-  | { type: 'notify'; level: 'info' | 'warn' | 'error'; message: string; detail?: string };
+  | { type: 'notify'; level: 'info' | 'warn' | 'error'; message: string; detail?: string }
+  | { type: 'pickWorkspaceFolders'; id: string }
+  | { type: 'openVSCodeAction'; action: VSCodeHostAction; tab?: SettingsTab; id?: string };
 
 export type InitMessage = {
   type: 'init';
@@ -81,6 +100,13 @@ export type InitMessage = {
   refB?: string;
   initialMode?: WorkbenchMode;
   initialSnapshot?: RepoSnapshot;
+  settingsTab?: SettingsTab;
+  settingsMode?: SettingsViewMode;
+  settingsAction?: 'addRemote';
+  needsOnboarding?: boolean;
+  hasRepos?: boolean;
+  roots?: string[];
+  workspaceFolders?: string[];
 };
 
 export type HostToWebviewMessage =
@@ -119,6 +145,23 @@ export type HostToWebviewMessage =
       error?: { code: number; message: string };
     }
   | { type: 'confirmResult'; id: string; confirmed: boolean }
+  | { type: 'pickedFolders'; id: string; paths: string[] }
+  | { type: 'hostActionResult'; id: string; ok: boolean; error?: string }
+  | {
+      type: 'settingsNavigate';
+      tab?: SettingsTab;
+      mode?: SettingsViewMode;
+      action?: 'addRemote';
+      roots?: string[];
+      workspaceFolders?: string[];
+    }
+  | {
+      type: 'onboardingStateChanged';
+      needsOnboarding: boolean;
+      hasRepos?: boolean;
+      roots?: string[];
+      workspaceFolders?: string[];
+    }
   | { type: 'repoChanged'; hostId?: string; path: string }
   | { type: 'hostsChanged'; hosts: HostSnapshot[] }
   | { type: 'peerServerChanged'; status: PeerHostStatus }
@@ -161,6 +204,8 @@ export interface InitializeResult {
   groveVersion?: string;
   version?: string;
   configPath?: string;
+  configExists?: boolean;
+  needsOnboarding?: boolean;
   tempMediaDir?: string;
   capabilities?: Record<string, unknown>;
 }
@@ -794,7 +839,21 @@ export interface GroveConfig {
   WorktreeTemplate?: string;
   UI?: {
     RepoSort?: RepoSortMode;
+    PullStrategy?: 'rebase' | 'ff_only' | 'merge' | string;
+    HistorySort?: 'date' | 'topo' | string;
+    DiffMode?: '' | 'auto' | 'side_by_side' | 'unified' | string;
     [key: string]: unknown;
+  };
+  Diff?: {
+    MaxFileBytes?: number;
+    MaxFileLines?: number;
+  };
+  Health?: {
+    WarnGitMB?: number;
+    WarnLFSmb?: number;
+    FSMonitorMinFiles?: number;
+    CleanableRefPrefixes?: string[];
+    ProtectedRefPrefixes?: string[];
   };
   Git?: {
     Source?: string;
@@ -809,6 +868,7 @@ export interface GroveConfig {
     CollapsedGroups?: string[];
     CollapsedHosts?: string[];
   };
+  Hosts?: HostConfig[];
   [key: string]: unknown;
 }
 

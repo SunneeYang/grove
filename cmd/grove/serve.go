@@ -225,7 +225,7 @@ func newServeServer(configPath string, stdin io.Reader, stdout, stderr io.Writer
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	resolvedPath, cfg, err := loadInteractiveConfig(configPath)
+	resolvedPath, cfg, _, err := config.LoadInteractive(configPath)
 	if err != nil {
 		return nil, err
 	}

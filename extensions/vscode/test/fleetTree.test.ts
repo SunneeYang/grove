@@ -130,14 +130,11 @@ describe('fleetTree filtering, grouping, and badges', () => {
     });
   });
 
-  it('shows onboarding items when fleet has no roots and only Workspaces & Worktrees when populated', () => {
+  it('returns empty root list when fleet has no roots so native viewsWelcome renders, and populates once repos arrive', () => {
     const provider = new FleetTreeProvider();
     provider.setRepos([], false);
 
-    const onboarding = provider.getChildren();
-    expect(onboarding.map((n) => n.kind)).toEqual(['onboarding', 'onboarding']);
-    expect(provider.getTreeItem(onboarding[0]).label).toBe('Add Current Workspace Folder');
-    expect(provider.getTreeItem(onboarding[1]).label).toBe('Open ~/.config/grove/config.toml');
+    expect(provider.getChildren()).toEqual([]);
 
     provider.setRepos([wtRepo, warnRepo], true, ['pineapple', 'miwu']);
     const topGroups = provider.getChildren();

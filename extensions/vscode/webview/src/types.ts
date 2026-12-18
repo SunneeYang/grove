@@ -5,8 +5,20 @@ export type WebviewKind =
   | 'tableLens'
   | 'imageLens'
   | 'semanticLens'
+  | 'settings'
   | 'auth'
   | 'remote';
+
+export type SettingsTab = 'hosts' | 'git' | 'workflow' | 'health';
+export type SettingsViewMode = 'settings' | 'setup';
+export type VSCodeHostAction =
+  | 'extensionSettings'
+  | 'keybindings'
+  | 'openConfig'
+  | 'openSettings'
+  | 'openSetup'
+  | 'addRemote'
+  | 'finishSetup';
 
 export type HostKind = 'local' | 'peer' | 'ssh';
 export type HostStatus =
@@ -64,7 +76,9 @@ export type WebviewToHostMessage =
       level: 'info' | 'warn' | 'error';
       message: string;
       detail?: string;
-    };
+    }
+  | { type: 'pickWorkspaceFolders'; id: string }
+  | { type: 'openVSCodeAction'; action: VSCodeHostAction; tab?: SettingsTab; id?: string };
 
 export type InitMessage = {
   type: 'init';
@@ -84,6 +98,13 @@ export type InitMessage = {
   refB?: string;
   initialMode?: WorkbenchMode;
   initialSnapshot?: RepoSnapshot;
+  settingsTab?: SettingsTab;
+  settingsMode?: SettingsViewMode;
+  settingsAction?: 'addRemote';
+  needsOnboarding?: boolean;
+  hasRepos?: boolean;
+  roots?: string[];
+  workspaceFolders?: string[];
 };
 
 export type ContextChangedMessage = {
@@ -112,6 +133,23 @@ export type HostToWebviewMessage =
   | ContextChangedMessage
   | { type: 'rpcResult'; id: string; result?: unknown; error?: { code: number; message: string } }
   | { type: 'confirmResult'; id: string; confirmed: boolean }
+  | { type: 'pickedFolders'; id: string; paths: string[] }
+  | { type: 'hostActionResult'; id: string; ok: boolean; error?: string }
+  | {
+      type: 'settingsNavigate';
+      tab?: SettingsTab;
+      mode?: SettingsViewMode;
+      action?: 'addRemote';
+      roots?: string[];
+      workspaceFolders?: string[];
+    }
+  | {
+      type: 'onboardingStateChanged';
+      needsOnboarding: boolean;
+      hasRepos?: boolean;
+      roots?: string[];
+      workspaceFolders?: string[];
+    }
   | { type: 'repoChanged'; hostId?: string; path: string }
   | {
       type: 'snapshotPrefetched';

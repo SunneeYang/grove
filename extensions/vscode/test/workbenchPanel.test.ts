@@ -884,4 +884,96 @@ describe('WorkbenchManager perf & sync behaviors', () => {
 
     manager.dispose();
   });
+
+  it('unifies Setup, Remote, and Git & Auth into one singleton Settings panel and bridges folder picking & config refresh', async () => {
+    const sidecar = new FakeSidecar(async () => ({ config: { Roots: ['/work'] }, needsOnboarding: false }));
+    const onConfigMutated = vi.fn();
+    const onHostAction = vi.fn();
+    const openDialog = vi
+      .spyOn(vscodeWindow, 'showOpenDialog')
+      .mockResolvedValue([Uri.file('/work/a'), Uri.file('/work/b')]);
+
+    const manager = new WorkbenchManager(
+      Uri.file('/ext') as unknown as import('vscode').Uri,
+      sidecar as unknown as GroveSidecar,
+      {
+        onOpenQuickPick: async () => {},
+        onOpenMergeEditor: async () => {},
+        getActiveContext: () => repoA,
+        getNeedsOnboarding: () => true,
+        getWorkspaceFolders: () => ['/work/current'],
+        onConfigMutated,
+        onHostAction,
+      },
+    );
+
+    manager.openSetupPanel();
+    expect(createdWebviewPanels).toHaveLength(1);
+    const panel = createdWebviewPanels[0];
+    expect(panel.viewType).toBe('grove.settings');
+    expect(panel.title).toBe('Grove: Setup');
+
+    panel.webview.emitMessage({ type: 'ready' });
+    await vi.waitFor(() => {
+      expect(panel.webview.postedMessages[0]).toMatchObject({
+        type: 'init',
+        view: 'settings',
+        settingsTab: 'hosts',
+        settingsMode: 'setup',
+        needsOnboarding: true,
+        workspaceFolders: ['/work/current'],
+      });
+    });
+
+    // Opening Git & Auth or Add Remote reuses the exact same singleton panel via settingsNavigate
+    manager.openAuthPanel();
+    expect(createdWebviewPanels).toHaveLength(1);
+    expect(panel.title).toBe('Grove: Settings');
+    expect(panel.webview.postedMessages.at(-1)).toMatchObject({
+      type: 'settingsNavigate',
+      tab: 'git',
+      mode: 'settings',
+    });
+
+    manager.openRemotePanel(true);
+    expect(createdWebviewPanels).toHaveLength(1);
+    expect(panel.webview.postedMessages.at(-1)).toMatchObject({
+      type: 'settingsNavigate',
+      tab: 'hosts',
+      mode: 'settings',
+      action: 'addRemote',
+    });
+
+    // pickWorkspaceFolders bridges native open dialog
+    panel.webview.emitMessage({ type: 'pickWorkspaceFolders', id: 'pick-1' });
+    await vi.waitFor(() => {
+      expect(panel.webview.postedMessages.at(-1)).toEqual({
+        type: 'pickedFolders',
+        id: 'pick-1',
+        paths: ['/work/a', '/work/b'],
+      });
+    });
+    expect(openDialog).toHaveBeenCalledTimes(1);
+
+    // workspace.setRoots triggers onConfigMutated and openVSCodeAction calls onHostAction
+    panel.webview.emitMessage({
+      type: 'rpc',
+      id: 'set-roots',
+      method: 'workspace.setRoots',
+      params: { roots: ['/work/a'] },
+    });
+    panel.webview.emitMessage({ type: 'openVSCodeAction', action: 'extensionSettings' });
+    panel.webview.emitMessage({ type: 'openVSCodeAction', action: 'finishSetup', id: 'act-1' });
+    await vi.waitFor(() => {
+      expect(onConfigMutated).toHaveBeenCalledTimes(1);
+      expect(onHostAction).toHaveBeenCalledWith('extensionSettings');
+      expect(panel.webview.postedMessages).toContainEqual({
+        type: 'hostActionResult',
+        id: 'act-1',
+        ok: true,
+      });
+    });
+
+    manager.dispose();
+  });
 });

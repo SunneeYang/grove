@@ -228,6 +228,35 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// LoadInteractive resolves path (defaulting to ~/.config/grove/config.toml), loads the
+// config, and clears default Roots when no config file exists yet so interactive clients
+// enter onboarding instead of scanning an assumed directory.
+func LoadInteractive(path string) (resolved string, cfg *Config, exists bool, err error) {
+	if strings.TrimSpace(path) == "" {
+		path = defaultPath
+	}
+	resolved, err = expandHome(path)
+	if err != nil {
+		return "", nil, false, err
+	}
+	cfg, err = Load(resolved)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if _, statErr := os.Stat(resolved); errors.Is(statErr, fs.ErrNotExist) {
+		cfg.Roots = nil
+		return resolved, cfg, false, nil
+	} else if statErr != nil {
+		return "", nil, false, statErr
+	}
+	return resolved, cfg, true, nil
+}
+
+// NeedsOnboarding reports whether neither local workspace roots nor remote hosts are configured.
+func (c *Config) NeedsOnboarding() bool {
+	return c == nil || (len(c.Roots) == 0 && len(c.Hosts) == 0)
+}
+
 // Clone makes the slice fields safe to edit independently of the original.
 func (c Config) Clone() Config {
 	c.Roots = slices.Clone(c.Roots)

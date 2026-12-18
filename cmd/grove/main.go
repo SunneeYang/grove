@@ -130,25 +130,8 @@ func applyAppearance(mode string, systemDark bool) {
 }
 
 func loadInteractiveConfig(path string) (string, *config.Config, error) {
-	var err error
-	if path == "" {
-		path, err = config.DefaultPath()
-	} else {
-		path, err = expandConfigPath(path)
-	}
-	if err != nil {
-		return "", nil, err
-	}
-	cfg, err := config.Load(path)
-	if err != nil {
-		return "", nil, err
-	}
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		cfg.Roots = nil
-	} else if err != nil {
-		return "", nil, err
-	}
-	return path, cfg, nil
+	resolved, cfg, _, err := config.LoadInteractive(path)
+	return resolved, cfg, err
 }
 
 func loadConfig(path string) (*config.Config, error) {

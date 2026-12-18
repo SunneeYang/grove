@@ -5,10 +5,12 @@ import {
   ChevronRightIcon,
   CloseIcon,
   CopyIcon,
+  FolderIcon,
   HostLinuxIcon,
   HostMacIcon,
   HostWindowsIcon,
   LinkIcon,
+  MoreIcon,
   RemoteGlobeIcon,
   ShieldCheckIcon,
   TrashIcon,
@@ -23,11 +25,34 @@ import type {
   SSHBootstrapPlan,
   SSHProbeResult,
 } from '../types';
-import { confirmAction, copyText, isAbortError, notify, onHostMessage, rpc } from '../vscodeApi';
+import {
+  confirmAction,
+  copyText,
+  isAbortError,
+  notify,
+  onHostMessage,
+  pickWorkspaceFolders,
+  rpc,
+} from '../vscodeApi';
+
+export interface RemoteReadinessSummary {
+  localCount: number;
+  remoteCount: number;
+  onlineRemoteCount: number;
+}
 
 export interface RemoteSettingsViewProps {
   onClose?: () => void;
   embedded?: boolean;
+  setupMode?: boolean;
+  initialRoots?: string[];
+  workspaceFolders?: string[];
+  addRemoteSignal?: number;
+  onAddRemoteConsumed?: () => void;
+  hidePeerSharing?: boolean;
+  onReadinessChange?: (ready: boolean) => void;
+  onReadinessSummaryChange?: (summary: RemoteReadinessSummary) => void;
+  onAutoSaved?: (label?: string) => void;
 }
 
 type AddMode = 'peer' | 'ssh';
@@ -292,7 +317,27 @@ function normalizeServerConfig(cfg: RemoteServerConfig): RemoteServerConfig {
   };
 }
 
-export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettingsViewProps) {
+export function RemoteSettingsView({
+  onClose,
+  embedded = false,
+  setupMode = false,
+  initialRoots,
+  workspaceFolders = [],
+  addRemoteSignal = 0,
+  onAddRemoteConsumed,
+  hidePeerSharing = false,
+  onReadinessChange,
+  onReadinessSummaryChange,
+  onAutoSaved,
+}: RemoteSettingsViewProps) {
+  const [localRoots, setLocalRoots] = useState<string[]>(() =>
+    Array.isArray(initialRoots) ? initialRoots : [],
+  );
+  const [rootsLoaded, setRootsLoaded] = useState<boolean>(() => Array.isArray(initialRoots));
+  const [rootsError, setRootsError] = useState<string | null>(null);
+  const [manualLocalRoot, setManualLocalRoot] = useState('');
+  const [manualPathOpen, setManualPathOpen] = useState(false);
+  const [openHostMenuId, setOpenHostMenuId] = useState<string | null>(null);
   const [serverStatus, setServerStatus] = useState<PeerHostStatus | null>(null);
   const [serverConfig, setServerConfig] = useState<RemoteServerConfig>({
     enabled: false,
@@ -308,7 +353,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
   const [pairedDevicesOpen, setPairedDevicesOpen] = useState(false);
 
   const [hosts, setHosts] = useState<HostSnapshot[]>([]);
-  const [addOpen, setAddOpen] = useState(false);
+  const [addOpen, setAddOpen] = useState(addRemoteSignal > 0);
   const [addMode, setAddMode] = useState<AddMode>('peer');
   const [editingHostId, setEditingHostId] = useState<string | null>(null);
 
@@ -334,6 +379,11 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
   const [busy, setBusy] = useState<string | null>(null);
   const probeSeqRef = useRef(0);
   const probeAbortRef = useRef<AbortController | null>(null);
+  const rootsSeqRef = useRef(0);
+  const lastConsumedSignalRef = useRef(addRemoteSignal > 0 ? addRemoteSignal : 0);
+  const inviteInputRef = useRef<HTMLInputElement | null>(null);
+  const sshTargetInputRef = useRef<HTMLInputElement | null>(null);
+  const manualPathInputRef = useRef<HTMLInputElement | null>(null);
 
   function invalidateProbe() {
     probeSeqRef.current += 1;
@@ -343,7 +393,30 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
     setBusy((cur) => (cur === 'probe-ssh' ? null : cur));
   }
 
+  const loadLocalRoots = async () => {
+    const seq = ++rootsSeqRef.current;
+    try {
+      const cfgRes = await rpc<{ config?: { Roots?: string[] }; roots?: string[] }>('config.get');
+      if (seq !== rootsSeqRef.current) return;
+      const incoming = Array.isArray(cfgRes?.roots)
+        ? cfgRes.roots
+        : Array.isArray(cfgRes?.config?.Roots)
+          ? cfgRes.config.Roots
+          : null;
+      if (incoming) {
+        setLocalRoots(incoming);
+      }
+      setRootsLoaded(true);
+      setRootsError(null);
+    } catch (err) {
+      if (seq !== rootsSeqRef.current) return;
+      setRootsError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const loadAll = async () => {
+    void loadLocalRoots();
+
     const [srvRes, hostsRes] = await Promise.allSettled([
       rpc<{
         status?: PeerHostStatus;
@@ -367,12 +440,66 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
   };
 
   useEffect(() => {
+    if (Array.isArray(initialRoots)) {
+      rootsSeqRef.current += 1;
+      setLocalRoots(initialRoots);
+      setRootsLoaded(true);
+      setRootsError(null);
+    }
+  }, [initialRoots]);
+
+  useEffect(() => {
+    if (addRemoteSignal > 0 && addRemoteSignal !== lastConsumedSignalRef.current) {
+      lastConsumedSignalRef.current = addRemoteSignal;
+      resetHostForm();
+      setAddMode('peer');
+      setAddOpen(true);
+      onAddRemoteConsumed?.();
+    } else if (addRemoteSignal > 0 && lastConsumedSignalRef.current === addRemoteSignal) {
+      onAddRemoteConsumed?.();
+    }
+  }, [addRemoteSignal, onAddRemoteConsumed]);
+
+  useEffect(() => {
+    if (!addOpen || editingHostId) return;
+    const focusTimer = setTimeout(() => {
+      if (addMode === 'peer') {
+        inviteInputRef.current?.focus();
+      } else {
+        sshTargetInputRef.current?.focus();
+      }
+    }, 0);
+    return () => clearTimeout(focusTimer);
+  }, [addOpen, addMode, editingHostId]);
+
+  useEffect(() => {
+    if (!manualPathOpen) return;
+    const focusTimer = setTimeout(() => manualPathInputRef.current?.focus(), 0);
+    return () => clearTimeout(focusTimer);
+  }, [manualPathOpen]);
+
+  useEffect(() => {
+    if (!openHostMenuId) return;
+    const closeMenu = () => setOpenHostMenuId(null);
+    window.addEventListener('click', closeMenu);
+    return () => window.removeEventListener('click', closeMenu);
+  }, [openHostMenuId]);
+
+  useEffect(() => {
     void loadAll();
     const unsubscribe = onHostMessage((msg) => {
       if (msg.type === 'hostsChanged') {
         setHosts(Array.isArray(msg.hosts) ? msg.hosts : []);
       } else if (msg.type === 'peerServerChanged') {
         setServerStatus(msg.status);
+      } else if (
+        (msg.type === 'onboardingStateChanged' || msg.type === 'settingsNavigate') &&
+        Array.isArray(msg.roots)
+      ) {
+        rootsSeqRef.current += 1;
+        setLocalRoots(msg.roots);
+        setRootsLoaded(true);
+        setRootsError(null);
       }
     });
     return () => {
@@ -394,6 +521,125 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
 
   const parsedInvite = useMemo(() => parseGrovePairUri(inviteInput), [inviteInput]);
   const remoteHosts = useMemo(() => hosts.filter((h) => !h.isLocal), [hosts]);
+  const onlineRemoteCount = useMemo(
+    () => remoteHosts.filter((h) => h.status === 'online').length,
+    [remoteHosts],
+  );
+  const unaddedVSCodeFolders = useMemo(
+    () => workspaceFolders.filter((folder) => folder && !localRoots.includes(folder)),
+    [workspaceFolders, localRoots],
+  );
+
+  useEffect(() => {
+    onReadinessChange?.(localRoots.length > 0 || remoteHosts.length > 0);
+    onReadinessSummaryChange?.({
+      localCount: localRoots.length,
+      remoteCount: remoteHosts.length,
+      onlineRemoteCount,
+    });
+  }, [
+    localRoots.length,
+    remoteHosts.length,
+    onlineRemoteCount,
+    onReadinessChange,
+    onReadinessSummaryChange,
+  ]);
+
+  async function mutateLocalRoots(
+    delta: { add?: string[]; remove?: string[] },
+    fallbackNext: string[],
+    successMessage?: string,
+  ): Promise<boolean> {
+    if (rootsError && !rootsLoaded) {
+      notify('error', 'Workspace folder list is out of sync', 'Retry loading before saving.');
+      return false;
+    }
+    setBusy('save-roots');
+    const seq = ++rootsSeqRef.current;
+    try {
+      const res = await rpc<{ config?: { Roots?: string[] }; roots?: string[] }>(
+        'workspace.setRoots',
+        delta,
+      );
+      if (seq === rootsSeqRef.current) {
+        const authoritative = Array.isArray(res?.roots)
+          ? res.roots
+          : Array.isArray(res?.config?.Roots)
+            ? res.config.Roots
+            : fallbackNext;
+        setLocalRoots(authoritative);
+        setRootsLoaded(true);
+        setRootsError(null);
+      }
+      onAutoSaved?.('Auto-saved');
+      if (successMessage) {
+        notify('info', successMessage);
+      }
+      return true;
+    } catch (err) {
+      notify(
+        'error',
+        'Failed to update workspace folders',
+        err instanceof Error ? err.message : String(err),
+      );
+      return false;
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleChooseFolders() {
+    setBusy('pick-roots');
+    try {
+      const picked = await pickWorkspaceFolders();
+      const additions = picked.filter((p) => Boolean(p) && !localRoots.includes(p));
+      if (additions.length === 0) return;
+      await mutateLocalRoots(
+        { add: additions },
+        [...localRoots, ...additions],
+        additions.length === 1 ? 'Added workspace folder' : `Added ${additions.length} workspace folders`,
+      );
+    } finally {
+      setBusy((cur) => (cur === 'pick-roots' ? null : cur));
+    }
+  }
+
+  async function handleAddManualRoot() {
+    const trimmed = manualLocalRoot.trim();
+    if (!trimmed) return;
+    if (localRoots.includes(trimmed)) {
+      setManualLocalRoot('');
+      setManualPathOpen(false);
+      return;
+    }
+    const ok = await mutateLocalRoots(
+      { add: [trimmed] },
+      [...localRoots, trimmed],
+      'Added workspace folder',
+    );
+    if (ok) {
+      setManualLocalRoot('');
+      setManualPathOpen(false);
+    }
+  }
+
+  async function handleAddCurrentVSCodeFolders() {
+    if (unaddedVSCodeFolders.length === 0) return;
+    const count = unaddedVSCodeFolders.length;
+    await mutateLocalRoots(
+      { add: unaddedVSCodeFolders },
+      [...localRoots, ...unaddedVSCodeFolders],
+      count === 1 ? 'Added current VS Code folder' : `Added ${count} VS Code folders`,
+    );
+  }
+
+  async function handleRemoveLocalRoot(root: string) {
+    await mutateLocalRoots(
+      { remove: [root] },
+      localRoots.filter((r) => r !== root),
+      'Removed workspace folder',
+    );
+  }
   const editingHost = useMemo(
     () => (editingHostId ? remoteHosts.find((h) => h.meta.id === editingHostId) ?? null : null),
     [editingHostId, remoteHosts],
@@ -444,6 +690,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
         setServerConfig(normalizeServerConfig(res.config));
         setPortInput(String(res.config.port || 29418));
       }
+      onAutoSaved?.('Auto-saved');
       notify('info', nextEnabled ? 'Remote access enabled' : 'Remote access disabled');
     } catch (err) {
       notify('error', 'Failed to toggle remote access', err instanceof Error ? err.message : String(err));
@@ -464,6 +711,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
         setServerConfig(normalizeServerConfig(res.config));
         setPortInput(String(res.config.port || 29418));
       }
+      onAutoSaved?.('Auto-saved');
       return true;
     } catch (err) {
       notify('error', 'Failed to update remote server', err instanceof Error ? err.message : String(err));
@@ -624,6 +872,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
       if (Array.isArray(res?.hosts)) setHosts(res.hosts);
       resetHostForm();
       setAddOpen(false);
+      onAutoSaved?.('Paired & saved');
       notify('info', 'Paired remote computer successfully');
     } catch (err) {
       notify('error', 'Pairing failed', err instanceof Error ? err.message : String(err));
@@ -652,6 +901,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
       if (Array.isArray(res?.hosts)) setHosts(res.hosts);
       resetHostForm();
       setAddOpen(false);
+      onAutoSaved?.('Auto-saved');
       notify('info', `Updated ${hostPayload.name}`);
     } catch (err) {
       notify('error', 'Update Peer host failed', err instanceof Error ? err.message : String(err));
@@ -718,6 +968,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
       if (Array.isArray(res?.hosts)) setHosts(res.hosts);
       resetHostForm();
       setAddOpen(false);
+      onAutoSaved?.('Auto-saved');
       notify('info', wasEditing ? 'Updated Linux SSH host' : 'Saved Linux SSH host');
     } catch (err) {
       notify('error', 'Save SSH host failed', err instanceof Error ? err.message : String(err));
@@ -735,6 +986,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
         enabled: nextEnabled,
       });
       if (Array.isArray(res?.hosts)) setHosts(res.hosts);
+      onAutoSaved?.('Auto-saved');
     } catch (err) {
       notify('error', 'Toggle host failed', err instanceof Error ? err.message : String(err));
     } finally {
@@ -771,6 +1023,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
         hostId: host.meta.id,
       });
       if (Array.isArray(res?.hosts)) setHosts(res.hosts);
+      onAutoSaved?.('Auto-saved');
       notify('info', `Removed ${host.meta.name}`);
     } catch (err) {
       notify('error', 'Remove host failed', err instanceof Error ? err.message : String(err));
@@ -797,18 +1050,647 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
             .join(', ')
         : `Port ${serverConfig.port || 29418}`;
 
-  const sections = (
+  const vscodeFolderCount = unaddedVSCodeFolders.length;
+  const useVSCodeLabel =
+    vscodeFolderCount === 1
+      ? 'Use VS Code folder'
+      : `Use ${vscodeFolderCount} VS Code folders`;
+
+  const hostFormDrawer = addOpen ? (
+    <div
+      className="g-settings-drawer"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          resetHostForm();
+          setAddOpen(false);
+        }
+      }}
+    >
+      {editingHost ? (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            flexWrap: 'wrap',
+          }}
+        >
+          <strong style={{ fontSize: 12.5 }}>
+            Edit {editingHost.meta.kind === 'peer' ? 'Grove Peer' : 'Linux Server (SSH)'}:{' '}
+            {editingHost.meta.name}
+          </strong>
+          <span className="g-badge g-mono">
+            {editingHost.meta.address || editingHost.config?.sshTarget || editingHost.meta.id}
+          </span>
+        </div>
+      ) : (
+        <div className="g-segmented" role="tablist" aria-label="Remote connection type">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={addMode === 'peer'}
+            className={addMode === 'peer' ? 'is-active' : ''}
+            onClick={() => {
+              if (addMode !== 'peer') invalidateProbe();
+              setAddMode('peer');
+            }}
+          >
+            Grove Peer (macOS / Windows)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={addMode === 'ssh'}
+            className={addMode === 'ssh' ? 'is-active' : ''}
+            onClick={() => setAddMode('ssh')}
+          >
+            Linux Server (SSH)
+          </button>
+        </div>
+      )}
+
+      {addMode === 'peer' ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {!editingHost ? (
+            <>
+              <input
+                ref={inviteInputRef}
+                aria-label="Pairing Invite URI"
+                className="g-input g-mono"
+                placeholder="Paste grove-pair://… invite string from the other computer"
+                value={inviteInput}
+                onChange={(e) => setInviteInput(e.target.value)}
+              />
+              {parsedInvite ? (
+                parsedInvite.valid ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      gap: 8,
+                      fontSize: 11.5,
+                      color: 'var(--g-fg-2)',
+                    }}
+                  >
+                    <CheckIcon size={12} />
+                    <span>
+                      Address: <code className="g-mono">{parsedInvite.address}</code>
+                    </span>
+                    <span>
+                      Fingerprint:{' '}
+                      <code className="g-mono">
+                        {shortFingerprint(parsedInvite.fingerprint)}
+                      </code>
+                    </span>
+                  </div>
+                ) : (
+                  <div className="g-callout-warn" role="alert">
+                    <WarnTriangleIcon size={12} />
+                    <span>{parsedInvite.error}</span>
+                  </div>
+                )
+              ) : null}
+            </>
+          ) : null}
+          <input
+            aria-label="Peer Display Name"
+            className="g-input"
+            placeholder="Display Name (optional, defaults to remote hostname)"
+            value={peerDisplayName}
+            onChange={(e) => setPeerDisplayName(e.target.value)}
+          />
+          <RemoteRootsEditor
+            roots={peerRoots}
+            draft={peerRootDraft}
+            caption={PEER_ROOTS_CAPTION}
+            disabled={busy !== null}
+            error={peerRootsError}
+            onRootsChange={setPeerRoots}
+            onDraftChange={setPeerRootDraft}
+          />
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            {editingHost ? (
+              <button
+                type="button"
+                className="g-btn-primary"
+                disabled={busy !== null || Boolean(peerRootsError)}
+                onClick={saveEditedPeer}
+              >
+                Save Changes
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={setupMode ? 'g-btn-remote' : 'g-btn-primary'}
+                disabled={busy !== null || !parsedInvite?.valid || Boolean(peerRootsError)}
+                onClick={pairPeer}
+              >
+                Pair &amp; Connect
+              </button>
+            )}
+            <button
+              type="button"
+              className="g-btn-ghost"
+              onClick={() => {
+                resetHostForm();
+                setAddOpen(false);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="g-settings-grid-2">
+            <input
+              aria-label="SSH Display Name"
+              className="g-input"
+              placeholder="Display Name (e.g. Linux Build Server)"
+              value={sshName}
+              onChange={(e) => setSshName(e.target.value)}
+            />
+            <input
+              ref={sshTargetInputRef}
+              aria-label="SSH Target"
+              className="g-input g-mono"
+              placeholder="dev@build-01 or ~/.ssh/config alias"
+              value={sshTarget}
+              onChange={(e) => {
+                setSshTarget(e.target.value);
+                invalidateProbe();
+              }}
+            />
+          </div>
+          {sshTargetError ? (
+            <div className="g-callout-warn" role="alert">
+              <WarnTriangleIcon size={12} />
+              <span>{sshTargetError}</span>
+            </div>
+          ) : null}
+          <RemoteRootsEditor
+            roots={sshRoots}
+            draft={sshRootDraft}
+            caption={SSH_ROOTS_CAPTION}
+            disabled={busy !== null}
+            error={sshRootsError}
+            onRootsChange={(next) => {
+              setSshRoots(next);
+              invalidateProbe();
+            }}
+            onDraftChange={(next) => {
+              setSshRootDraft(next);
+              invalidateProbe();
+            }}
+          />
+          <div>
+            <button
+              type="button"
+              className="g-btn-ghost"
+              onClick={() => setSshAdvancedOpen((v) => !v)}
+            >
+              {sshAdvancedOpen ? <ChevronDownIcon size={9} /> : <ChevronRightIcon size={9} />}
+              <span>{sshAdvancedOpen ? 'Hide Advanced Options' : 'Advanced Options'}</span>
+            </button>
+          </div>
+          {sshAdvancedOpen ? (
+            <div className="g-settings-grid-2">
+              <input
+                aria-label="Remote Binary Path"
+                className="g-input g-mono"
+                placeholder="Remote Binary Path (optional)"
+                value={sshRemoteBin}
+                onChange={(e) => {
+                  setSshRemoteBin(e.target.value);
+                  invalidateProbe();
+                }}
+              />
+              <input
+                aria-label="Upload Source Mirror"
+                className="g-input g-mono"
+                placeholder="Upload Source URL or local archive (optional)"
+                value={sshUploadSource}
+                onChange={(e) => {
+                  setSshUploadSource(e.target.value);
+                  invalidateProbe();
+                }}
+              />
+            </div>
+          ) : null}
+
+          {probeResult ? (
+            <div
+              style={{
+                paddingTop: 8,
+                borderTop: '1px solid var(--g-border)',
+                fontSize: 11.5,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span className="g-badge g-badge--remote g-mono">
+                  {probeResult.probe.os}/{probeResult.probe.arch}
+                </span>
+                <span className="g-badge">{probeResult.plan.action}</span>
+                {probeResult.plan.effectiveVersion ? (
+                  <span className="g-mono">v{probeResult.plan.effectiveVersion}</span>
+                ) : null}
+              </div>
+              <div style={{ color: 'var(--g-fg-2)' }}>{probeResult.plan.reason}</div>
+            </div>
+          ) : null}
+
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="g-btn-secondary"
+              disabled={
+                busy !== null ||
+                !sshTarget.trim() ||
+                Boolean(sshTargetError) ||
+                Boolean(sshRootsError)
+              }
+              onClick={probeSsh}
+            >
+              Probe Server
+            </button>
+            <button
+              type="button"
+              className={setupMode ? 'g-btn-remote' : 'g-btn-primary'}
+              disabled={
+                busy !== null ||
+                !sshTarget.trim() ||
+                Boolean(sshTargetError) ||
+                Boolean(sshRootsError)
+              }
+              onClick={saveSshHost}
+            >
+              {editingHost ? 'Save Changes' : 'Save & Connect'}
+            </button>
+            <button
+              type="button"
+              className="g-btn-ghost"
+              onClick={() => {
+                resetHostForm();
+                setAddOpen(false);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  ) : null;
+
+  const setupSections = (
+    <div className="g-settings-surface">
+      {rootsError && !rootsLoaded ? (
+        <div className="g-settings-row" role="alert">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--g-danger)' }}>
+            <WarnTriangleIcon size={12} />
+            <span>Could not read existing folders: {rootsError}</span>
+          </span>
+          <button type="button" className="g-btn-secondary" onClick={() => void loadLocalRoots()}>
+            Retry
+          </button>
+        </div>
+      ) : null}
+
+      {/* Setup Row 1: Local folders (Pine Teal) */}
+      <div className="g-settings-row g-settings-row--stack">
+        <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start', minWidth: 0 }}>
+          <div className="g-source-tile g-source-tile--local" aria-hidden="true">
+            <FolderIcon size={14} />
+          </div>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div className="g-row-title" style={{ fontWeight: 600 }}>
+              Local folders
+            </div>
+            <div className="g-row-desc">
+              Grove discovers Git repositories and worktrees under each folder.
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 9 }}>
+              {vscodeFolderCount > 0 ? (
+                <button
+                  type="button"
+                  className="g-btn-pine-soft"
+                  disabled={busy !== null || (Boolean(rootsError) && !rootsLoaded)}
+                  onClick={() => void handleAddCurrentVSCodeFolders()}
+                >
+                  {useVSCodeLabel}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className={vscodeFolderCount === 0 ? 'g-btn-pine-soft' : 'g-btn-secondary'}
+                disabled={busy !== null || (Boolean(rootsError) && !rootsLoaded)}
+                onClick={() => void handleChooseFolders()}
+              >
+                Choose folders…
+              </button>
+              <button
+                type="button"
+                className="g-btn-ghost"
+                aria-expanded={manualPathOpen}
+                onClick={() => setManualPathOpen((v) => !v)}
+              >
+                Enter path…
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {manualPathOpen ? (
+          <div
+            className="g-settings-drawer"
+            style={{ borderRadius: 'var(--g-radius-md)', border: '1px solid var(--g-border)' }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                setManualPathOpen(false);
+              }
+            }}
+          >
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <input
+                ref={manualPathInputRef}
+                aria-label="Add workspace folder path"
+                className="g-input g-mono"
+                style={{ flex: 1, minWidth: 180 }}
+                placeholder="~/Documents/work"
+                value={manualLocalRoot}
+                disabled={busy !== null || (Boolean(rootsError) && !rootsLoaded)}
+                onChange={(e) => setManualLocalRoot(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleAddManualRoot();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="g-btn-pine-soft"
+                aria-label="Add workspace folder"
+                disabled={busy !== null || !manualLocalRoot.trim() || (Boolean(rootsError) && !rootsLoaded)}
+                onClick={() => void handleAddManualRoot()}
+              >
+                Add folder
+              </button>
+              <button
+                type="button"
+                className="g-btn-ghost"
+                onClick={() => setManualPathOpen(false)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {localRoots.length > 0 ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, paddingLeft: 38 }}>
+            {localRoots.map((root) => (
+              <div
+                key={root}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  padding: '5px 9px',
+                  borderRadius: 'var(--g-radius-md)',
+                  background: 'var(--g-bg-canvas)',
+                  border: '1px solid var(--g-border)',
+                  minWidth: 0,
+                }}
+              >
+                <span className="g-mono g-truncate" title={root} style={{ fontSize: 11.5 }}>
+                  {root}
+                </span>
+                <button
+                  type="button"
+                  className="g-btn-ghost"
+                  aria-label={`Remove workspace folder ${root}`}
+                  disabled={busy !== null}
+                  onClick={() => void handleRemoveLocalRoot(root)}
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      {/* Setup Row 2: Remote computer (Uplink Blue) */}
+      <div className="g-settings-row g-settings-row--stack">
+        <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start', minWidth: 0 }}>
+          <div className="g-source-tile g-source-tile--remote" aria-hidden="true">
+            <RemoteGlobeIcon size={14} />
+          </div>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div className="g-row-title" style={{ fontWeight: 600, color: 'var(--g-host-remote)' }}>
+              Remote computer
+            </div>
+            <div className="g-row-desc">
+              Pair with Grove on macOS/Windows, or connect to a Linux server over SSH.
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 9 }}>
+              <button
+                type="button"
+                className="g-btn-remote"
+                onClick={() => {
+                  resetHostForm();
+                  setAddMode('peer');
+                  setAddOpen(true);
+                }}
+              >
+                Pair with invite…
+              </button>
+              <button
+                type="button"
+                className="g-btn-secondary"
+                onClick={() => {
+                  resetHostForm();
+                  setAddMode('ssh');
+                  setAddOpen(true);
+                }}
+              >
+                Connect via SSH…
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {remoteHosts.length > 0 ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4, paddingLeft: 38 }}>
+            {remoteHosts.map((host) => (
+              <div
+                key={host.meta.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  padding: '5px 9px',
+                  borderRadius: 'var(--g-radius-md)',
+                  background: 'var(--g-bg-canvas)',
+                  border: '1px solid var(--g-border)',
+                  minWidth: 0,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
+                  <span className="g-badge g-badge--remote">
+                    {host.meta.kind === 'peer' ? 'Peer' : 'SSH'}
+                  </span>
+                  <span className="g-truncate" style={{ fontWeight: 500, fontSize: 12 }}>
+                    {host.meta.name}
+                  </span>
+                  <span className={host.status === 'online' ? 'g-badge g-badge--add' : 'g-badge'}>
+                    {host.status === 'online' ? 'Online' : 'Configured'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="g-btn-ghost"
+                  aria-label={`Remove ${host.meta.name}`}
+                  disabled={busy !== null}
+                  onClick={() => void removeHost(host)}
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      {hostFormDrawer}
+    </div>
+  );
+
+  const sections = setupMode ? (
+    setupSections
+  ) : (
     <>
+      {/* Section 0: Local workspace folders (This computer) */}
+      <section className="g-settings-section" aria-label="Workspace folders">
+        <div className="g-settings-section-bar">
+          <h2 className="g-section-heading">
+            <FolderIcon size={12} />
+            <span>Workspace folders (This computer)</span>
+            {localRoots.length > 0 ? (
+              <span className="g-badge g-nums">{localRoots.length}</span>
+            ) : null}
+          </h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {vscodeFolderCount > 0 ? (
+              <button
+                type="button"
+                className="g-btn-secondary"
+                disabled={busy !== null || (Boolean(rootsError) && !rootsLoaded)}
+                onClick={() => void handleAddCurrentVSCodeFolders()}
+              >
+                + {useVSCodeLabel}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="g-btn-pine-soft"
+              disabled={busy !== null || (Boolean(rootsError) && !rootsLoaded)}
+              onClick={() => void handleChooseFolders()}
+            >
+              Choose folders…
+            </button>
+          </div>
+        </div>
+
+        <div className="g-settings-surface">
+          {rootsError && !rootsLoaded ? (
+            <div className="g-settings-row" role="alert">
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--g-danger)' }}>
+                <WarnTriangleIcon size={12} />
+                <span>Failed to load workspace folders: {rootsError}</span>
+              </span>
+              <button type="button" className="g-btn-secondary" onClick={() => void loadLocalRoots()}>
+                Retry
+              </button>
+            </div>
+          ) : localRoots.length === 0 ? (
+            <div className="g-settings-row">
+              <span className="g-row-desc" style={{ marginTop: 0 }}>
+                No local workspace folders configured. Pick parent directories like <code>~/Documents/work</code> — Grove discovers nested repositories and worktrees automatically.
+              </span>
+            </div>
+          ) : (
+            localRoots.map((root) => (
+              <div key={root} className="g-settings-row g-settings-row--interactive">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                  <FolderIcon size={12} />
+                  <span className="g-mono g-truncate" title={root} style={{ fontSize: 11.5 }}>
+                    {root}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="g-btn-ghost"
+                  aria-label={`Remove workspace folder ${root}`}
+                  disabled={busy !== null}
+                  onClick={() => void handleRemoveLocalRoot(root)}
+                >
+                  Remove
+                </button>
+              </div>
+            ))
+          )}
+          <div className="g-settings-row" style={{ gap: 6 }}>
+            <input
+              aria-label="Add workspace folder path"
+              className="g-input g-mono"
+              placeholder="Or type a local folder path (e.g. ~/Documents/work)…"
+              value={manualLocalRoot}
+              disabled={busy !== null || (Boolean(rootsError) && !rootsLoaded)}
+              onChange={(e) => setManualLocalRoot(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleAddManualRoot();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="g-btn-secondary"
+              aria-label="Add workspace folder"
+              disabled={busy !== null || !manualLocalRoot.trim() || (Boolean(rootsError) && !rootsLoaded)}
+              onClick={() => void handleAddManualRoot()}
+            >
+              + Add
+            </button>
+          </div>
+        </div>
+      </section>
+
       {/* Section 1: Remote computers */}
       <section className="g-settings-section" aria-label="Remote computers">
         <div className="g-settings-section-bar">
-          <h2 className="g-section-heading">
+          <h2 className="g-section-heading g-section-heading--remote">
+            <RemoteGlobeIcon size={12} />
             <span>Remote computers</span>
-            <span className="g-badge g-nums">{remoteHosts.length}</span>
+            {remoteHosts.length > 0 ? (
+              <span className="g-badge g-badge--remote g-nums">{remoteHosts.length}</span>
+            ) : null}
           </h2>
           <button
             type="button"
-            className="g-btn-primary"
+            className={addOpen ? 'g-btn-secondary' : 'g-btn-remote'}
             onClick={() => {
               if (addOpen) {
                 resetHostForm();
@@ -823,283 +1705,12 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
         </div>
 
         <div className="g-settings-surface">
-          {/* Inline Add / Edit Computer drawer */}
-          {addOpen ? (
-            <div className="g-settings-drawer">
-              {editingHost ? (
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <strong style={{ fontSize: 12.5 }}>
-                    Edit {editingHost.meta.kind === 'peer' ? 'Grove Peer' : 'Linux Server (SSH)'}:{' '}
-                    {editingHost.meta.name}
-                  </strong>
-                  <span className="g-badge g-mono">
-                    {editingHost.meta.address || editingHost.config?.sshTarget || editingHost.meta.id}
-                  </span>
-                </div>
-              ) : (
-                <div className="g-segmented" role="tablist" aria-label="Remote connection type">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={addMode === 'peer'}
-                    className={addMode === 'peer' ? 'is-active' : ''}
-                    onClick={() => {
-                      if (addMode !== 'peer') invalidateProbe();
-                      setAddMode('peer');
-                    }}
-                  >
-                    Grove Peer (macOS / Windows)
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={addMode === 'ssh'}
-                    className={addMode === 'ssh' ? 'is-active' : ''}
-                    onClick={() => setAddMode('ssh')}
-                  >
-                    Linux Server (SSH)
-                  </button>
-                </div>
-              )}
+          {hostFormDrawer}
 
-              {addMode === 'peer' ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  {!editingHost ? (
-                    <>
-                      <input
-                        aria-label="Pairing Invite URI"
-                        className="g-input g-mono"
-                        placeholder="Paste grove-pair://… invite string from the other computer"
-                        value={inviteInput}
-                        onChange={(e) => setInviteInput(e.target.value)}
-                      />
-                      {parsedInvite ? (
-                        parsedInvite.valid ? (
-                          <div
-                            style={{
-                              display: 'flex',
-                              flexWrap: 'wrap',
-                              alignItems: 'center',
-                              gap: 8,
-                              fontSize: 11.5,
-                              color: 'var(--g-fg-2)',
-                            }}
-                          >
-                            <CheckIcon size={12} />
-                            <span>
-                              Address: <code className="g-mono">{parsedInvite.address}</code>
-                            </span>
-                            <span>
-                              Fingerprint:{' '}
-                              <code className="g-mono">
-                                {shortFingerprint(parsedInvite.fingerprint)}
-                              </code>
-                            </span>
-                          </div>
-                        ) : (
-                          <div className="g-callout-warn" role="alert">
-                            <WarnTriangleIcon size={12} />
-                            <span>{parsedInvite.error}</span>
-                          </div>
-                        )
-                      ) : null}
-                    </>
-                  ) : null}
-                  <input
-                    aria-label="Peer Display Name"
-                    className="g-input"
-                    placeholder="Display Name (optional, defaults to remote hostname)"
-                    value={peerDisplayName}
-                    onChange={(e) => setPeerDisplayName(e.target.value)}
-                  />
-                  <RemoteRootsEditor
-                    roots={peerRoots}
-                    draft={peerRootDraft}
-                    caption={PEER_ROOTS_CAPTION}
-                    disabled={busy !== null}
-                    error={peerRootsError}
-                    onRootsChange={setPeerRoots}
-                    onDraftChange={setPeerRootDraft}
-                  />
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    {editingHost ? (
-                      <button
-                        type="button"
-                        className="g-btn-primary"
-                        disabled={busy !== null || Boolean(peerRootsError)}
-                        onClick={saveEditedPeer}
-                      >
-                        Save Changes
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="g-btn-primary"
-                        disabled={busy !== null || !parsedInvite?.valid || Boolean(peerRootsError)}
-                        onClick={pairPeer}
-                      >
-                        Pair &amp; Connect
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="g-btn-secondary"
-                      onClick={() => {
-                        resetHostForm();
-                        setAddOpen(false);
-                      }}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                    <input
-                      aria-label="SSH Display Name"
-                      className="g-input"
-                      placeholder="Display Name (e.g. Linux Build Server)"
-                      value={sshName}
-                      onChange={(e) => setSshName(e.target.value)}
-                    />
-                    <input
-                      aria-label="SSH Target"
-                      className="g-input g-mono"
-                      placeholder="dev@build-01 or ~/.ssh/config alias"
-                      value={sshTarget}
-                      onChange={(e) => {
-                        setSshTarget(e.target.value);
-                        invalidateProbe();
-                      }}
-                    />
-                  </div>
-                  {sshTargetError ? (
-                    <div className="g-callout-warn" role="alert">
-                      <WarnTriangleIcon size={12} />
-                      <span>{sshTargetError}</span>
-                    </div>
-                  ) : null}
-                  <RemoteRootsEditor
-                    roots={sshRoots}
-                    draft={sshRootDraft}
-                    caption={SSH_ROOTS_CAPTION}
-                    disabled={busy !== null}
-                    error={sshRootsError}
-                    onRootsChange={(next) => {
-                      setSshRoots(next);
-                      invalidateProbe();
-                    }}
-                    onDraftChange={(next) => {
-                      setSshRootDraft(next);
-                      invalidateProbe();
-                    }}
-                  />
-                  <div>
-                    <button
-                      type="button"
-                      className="g-btn-secondary"
-                      onClick={() => setSshAdvancedOpen((v) => !v)}
-                    >
-                      {sshAdvancedOpen ? 'Hide Advanced Options' : 'Advanced Options'}
-                    </button>
-                  </div>
-                  {sshAdvancedOpen ? (
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                      <input
-                        aria-label="Remote Binary Path"
-                        className="g-input g-mono"
-                        placeholder="Remote Binary Path (optional)"
-                        value={sshRemoteBin}
-                        onChange={(e) => {
-                          setSshRemoteBin(e.target.value);
-                          invalidateProbe();
-                        }}
-                      />
-                      <input
-                        aria-label="Upload Source Mirror"
-                        className="g-input g-mono"
-                        placeholder="Upload Source URL or local archive (optional)"
-                        value={sshUploadSource}
-                        onChange={(e) => {
-                          setSshUploadSource(e.target.value);
-                          invalidateProbe();
-                        }}
-                      />
-                    </div>
-                  ) : null}
-
-                  {probeResult ? (
-                    <div
-                      style={{
-                        paddingTop: 8,
-                        borderTop: '1px solid var(--g-border)',
-                        fontSize: 11.5,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 4,
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <span className="g-badge g-badge--remote g-mono">
-                          {probeResult.probe.os}/{probeResult.probe.arch}
-                        </span>
-                        <span className="g-badge">{probeResult.plan.action}</span>
-                        {probeResult.plan.effectiveVersion ? (
-                          <span className="g-mono">v{probeResult.plan.effectiveVersion}</span>
-                        ) : null}
-                      </div>
-                      <div style={{ color: 'var(--g-fg-2)' }}>{probeResult.plan.reason}</div>
-                    </div>
-                  ) : null}
-
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <button
-                      type="button"
-                      className="g-btn-secondary"
-                      disabled={
-                        busy !== null ||
-                        !sshTarget.trim() ||
-                        Boolean(sshTargetError) ||
-                        Boolean(sshRootsError)
-                      }
-                      onClick={probeSsh}
-                    >
-                      Probe Server
-                    </button>
-                    <button
-                      type="button"
-                      className="g-btn-primary"
-                      disabled={
-                        busy !== null ||
-                        !sshTarget.trim() ||
-                        Boolean(sshTargetError) ||
-                        Boolean(sshRootsError)
-                      }
-                      onClick={saveSshHost}
-                    >
-                      {editingHost ? 'Save Changes' : 'Save & Connect'}
-                    </button>
-                    <button
-                      type="button"
-                      className="g-btn-secondary"
-                      onClick={() => {
-                        resetHostForm();
-                        setAddOpen(false);
-                      }}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          ) : null}
-
-          {/* Configured Remote Hosts List (flush hairline rows) */}
+          {/* Configured Remote Hosts List (flush hairline rows with Uplink Blue accents) */}
           {remoteHosts.length === 0 ? (
             <div className="g-settings-row">
-              <span style={{ fontSize: 11.5, color: 'var(--g-fg-3)' }}>
+              <span className="g-row-desc" style={{ marginTop: 0 }}>
                 No remote computers configured. Add a macOS/Windows Peer or a Linux SSH server to manage its repositories alongside local ones.
               </span>
             </div>
@@ -1109,33 +1720,94 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
               const kindLabel = host.meta.kind === 'peer' ? 'Peer' : 'SSH';
               const osLabel = host.meta.os
                 ? `${host.meta.os}${host.meta.arch ? `/${host.meta.arch}` : ''}`
-                : kindLabel;
+                : '';
+              const menuOpen = openHostMenuId === host.meta.id;
+              const statusDotColor =
+                host.status === 'online'
+                  ? 'var(--g-add)'
+                  : host.status === 'error'
+                    ? 'var(--g-danger)'
+                    : host.status === 'connecting' ||
+                        host.status === 'reconnecting' ||
+                        host.status === 'bootstrapping'
+                      ? 'var(--g-mod)'
+                      : 'var(--g-fg-2)';
               return (
-                <div key={host.meta.id} className="g-settings-row g-settings-row--interactive">
-                  <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <div
+                  key={host.meta.id}
+                  className="g-settings-row g-settings-row--interactive g-settings-row--responsive"
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                    <div className="g-source-tile g-source-tile--remote" aria-hidden="true">
                       <HostOsIcon os={host.meta.os} kind={host.meta.kind} />
-                      <span style={{ fontWeight: 600 }}>{host.meta.name}</span>
-                      <span className="g-badge">{kindLabel}</span>
-                      <span className="g-badge g-mono">{osLabel}</span>
-                      <span className={statusBadgeClass(host.status)}>{host.status}</span>
-                      {host.versionBehind && host.meta.version ? (
-                        <span className="g-badge g-badge--mod g-mono">
-                          v{host.meta.version.replace(/^v/, '')} ↑
-                        </span>
-                      ) : null}
                     </div>
-                    <div className="g-mono g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
-                      {host.meta.address || host.config?.sshTarget || host.config?.address || host.meta.id}
-                      {host.status === 'online' ? ` · ${host.repos?.length ?? 0} repos` : ''}
-                      {host.config?.roots?.length
-                        ? ` · ${host.config.roots.length} ${host.config.roots.length === 1 ? 'dir' : 'dirs'}`
-                        : ''}
-                      {host.lastError ? ` · ${host.lastError}` : ''}
+                    <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span
+                          aria-hidden="true"
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: '50%',
+                            background: statusDotColor,
+                            flexShrink: 0,
+                          }}
+                        />
+                        <span className="g-row-title" style={{ fontWeight: 600 }}>
+                          {host.meta.name}
+                        </span>
+                        <span className="g-badge g-badge--remote">{kindLabel}</span>
+                        {osLabel ? <span className="g-badge g-mono">{osLabel}</span> : null}
+                        <span className={statusBadgeClass(host.status)}>{host.status}</span>
+                        {host.versionBehind && host.meta.version ? (
+                          <span className="g-badge g-badge--mod g-mono">
+                            v{host.meta.version.replace(/^v/, '')} ↑
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="g-mono g-truncate" style={{ fontSize: 11, color: 'var(--g-fg-2)' }}>
+                        {host.meta.address || host.config?.sshTarget || host.config?.address || host.meta.id}
+                        {host.status === 'online' ? ` · ${host.repos?.length ?? 0} repos` : ''}
+                        {host.config?.roots?.length
+                          ? ` · ${host.config.roots.length} ${host.config.roots.length === 1 ? 'dir' : 'dirs'}`
+                          : ''}
+                        {host.lastError ? ` · ${host.lastError}` : ''}
+                      </div>
                     </div>
                   </div>
 
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={enabled}
+                      aria-label={`${enabled ? 'Disable' : 'Enable'} ${host.meta.name}`}
+                      className="g-switch"
+                      disabled={busy !== null}
+                      onClick={() => void toggleHostEnabled(host)}
+                    />
+                    {host.meta.kind === 'ssh' && host.versionBehind ? (
+                      <button
+                        type="button"
+                        className="g-btn-pine-soft"
+                        disabled={busy !== null}
+                        onClick={() => void runHostAction(host.meta.id, 'remote.upgradeHost', 'Upgrade')}
+                      >
+                        Upgrade
+                      </button>
+                    ) : null}
+                    {enabled && host.status !== 'online' ? (
+                      <button
+                        type="button"
+                        className="g-btn-secondary"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          void runHostAction(host.meta.id, 'remote.reconnectHost', 'Reconnect')
+                        }
+                      >
+                        Reconnect
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="g-btn-secondary"
@@ -1145,48 +1817,57 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
                     >
                       Edit
                     </button>
-                    {host.meta.kind === 'ssh' && host.versionBehind ? (
+                    <div
+                      className="g-overflow-menu"
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       <button
                         type="button"
-                        className="g-btn-primary"
+                        className="g-btn-ghost"
+                        aria-label={`More actions for ${host.meta.name}`}
+                        aria-haspopup="menu"
+                        aria-expanded={menuOpen}
                         disabled={busy !== null}
-                        onClick={() => void runHostAction(host.meta.id, 'remote.upgradeHost', 'Upgrade')}
+                        onClick={() => setOpenHostMenuId(menuOpen ? null : host.meta.id)}
                       >
-                        Upgrade
+                        <MoreIcon size={12} />
                       </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="g-btn-secondary"
-                      disabled={busy !== null}
-                      onClick={() =>
-                        void runHostAction(
-                          host.meta.id,
-                          host.status === 'online' ? 'remote.disconnectHost' : 'remote.reconnectHost',
-                          host.status === 'online' ? 'Disconnect' : 'Reconnect',
-                        )
-                      }
-                    >
-                      {host.status === 'online' ? 'Disconnect' : 'Reconnect'}
-                    </button>
-                    <button
-                      type="button"
-                      className="g-btn-secondary"
-                      aria-label={`${enabled ? 'Disable' : 'Enable'} ${host.meta.name}`}
-                      disabled={busy !== null}
-                      onClick={() => void toggleHostEnabled(host)}
-                    >
-                      {enabled ? 'Disable' : 'Enable'}
-                    </button>
-                    <button
-                      type="button"
-                      className="g-btn-danger"
-                      aria-label={`Remove ${host.meta.name}`}
-                      disabled={busy !== null}
-                      onClick={() => void removeHost(host)}
-                    >
-                      <TrashIcon size={11} />
-                    </button>
+                      {menuOpen ? (
+                        <div className="g-overflow-popover" role="menu">
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="g-btn-ghost"
+                            onClick={() => {
+                              setOpenHostMenuId(null);
+                              void runHostAction(
+                                host.meta.id,
+                                host.status === 'online'
+                                  ? 'remote.disconnectHost'
+                                  : 'remote.reconnectHost',
+                                host.status === 'online' ? 'Disconnect' : 'Reconnect',
+                              );
+                            }}
+                          >
+                            {host.status === 'online' ? 'Disconnect' : 'Reconnect'}
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="g-btn-ghost"
+                            style={{ color: 'var(--g-danger)' }}
+                            aria-label={`Remove ${host.meta.name}`}
+                            onClick={() => {
+                              setOpenHostMenuId(null);
+                              void removeHost(host);
+                            }}
+                          >
+                            <TrashIcon size={11} />
+                            <span>Remove computer</span>
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
                 </div>
               );
@@ -1196,6 +1877,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
       </section>
 
       {/* Section 2: Share this computer (Peer mTLS) */}
+      {!hidePeerSharing ? (
       <section className="g-settings-section" aria-label="Share this computer">
         <div className="g-settings-section-bar">
           <h2 className="g-section-heading">Share this computer (Peer mTLS)</h2>
@@ -1205,36 +1887,32 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
           {/* Compact master toggle row (only visible row when sharing is Off) */}
           <div className="g-settings-row">
             <div style={{ minWidth: 0 }}>
-              <div style={{ fontWeight: 600 }}>Allow remote connections</div>
-              <div style={{ fontSize: 11, color: 'var(--g-fg-3)', marginTop: 2 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span className="g-row-title">Allow remote connections</span>
+                {serverConfig.enabled ? (
+                  serverStatus?.running ? (
+                    <>
+                      <span className="g-badge g-badge--add">Listening</span>
+                      <span className="g-badge g-nums">{activeCount} active</span>
+                    </>
+                  ) : (
+                    <span className="g-badge g-badge--mod">Starting</span>
+                  )
+                ) : null}
+              </div>
+              <div className="g-row-desc">
                 Allow trusted Grove instances to manage repositories under your configured roots using this machine&apos;s Git credentials.
               </div>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-              {serverConfig.enabled ? (
-                serverStatus?.running ? (
-                  <>
-                    <span className="g-badge g-badge--add">Listening</span>
-                    <span className="g-badge g-nums">{activeCount} active</span>
-                  </>
-                ) : (
-                  <span className="g-badge g-badge--mod">Starting</span>
-                )
-              ) : (
-                <span className="g-badge">Off</span>
-              )}
-              <button
-                type="button"
-                role="switch"
-                aria-checked={serverConfig.enabled}
-                aria-label="Allow remote connections"
-                className={serverConfig.enabled ? 'g-btn-primary' : 'g-btn-secondary'}
-                disabled={busy !== null}
-                onClick={toggleServer}
-              >
-                {serverConfig.enabled ? 'Enabled' : 'Disabled'}
-              </button>
-            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={serverConfig.enabled}
+              aria-label="Allow remote connections"
+              className="g-switch"
+              disabled={busy !== null}
+              onClick={toggleServer}
+            />
           </div>
 
           {serverConfig.enabled ? (
@@ -1573,6 +2251,7 @@ export function RemoteSettingsView({ onClose, embedded = false }: RemoteSettings
           ) : null}
         </div>
       </section>
+      ) : null}
     </>
   );
 

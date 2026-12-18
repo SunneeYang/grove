@@ -4,13 +4,11 @@ import { CommitGraphStage } from './components/CommitGraphStage';
 import { CompareStage } from './components/CompareStage';
 import { ConflictBanner } from './components/ConflictBanner';
 import { ControlSettingsPanel } from './components/ControlSettingsPanel';
-import { ErrorBoundary } from './components/ErrorBoundary';
 import { GitFlowDialog } from './components/GitFlowDialog';
 import { HealthDialog } from './components/HealthDialog';
 import { RepoNavigator } from './components/RepoNavigator';
 import { TopToolbar } from './components/TopToolbar';
-import { useDismiss, useFocusTrap } from './components/useDismiss';
-import { WarnTriangleIcon } from './icons/GroveIcons';
+import { GroveLogo, WarnTriangleIcon } from './icons/GroveIcons';
 import { DiffLensRouter } from './lenses/DiffLensRouter';
 import {
   emptyModeTargets,
@@ -32,7 +30,7 @@ import type {
   RepoSnapshot,
   TableReloadOptions,
 } from './types';
-import { isAbortError, onHostMessage, rpc, sendReady } from './vscodeApi';
+import { isAbortError, onHostMessage, openQuickPick, openVSCodeAction, rpc, sendReady } from './vscodeApi';
 
 const REPO_CHANGED_DEBOUNCE_MS = 120;
 
@@ -55,7 +53,10 @@ export function App() {
   const diffEnhancing = useWorkbenchSlice('diffEnhancing');
   const diffError = useWorkbenchSlice('diffError');
   const diffOptions = useWorkbenchSlice('diffOptions');
-  const authModalOpen = useWorkbenchSlice('authModalOpen');
+  const needsOnboarding = useWorkbenchSlice('needsOnboarding');
+  const hasRepos = useWorkbenchSlice('hasRepos');
+  const configuredRoots = useWorkbenchSlice('configuredRoots');
+  const workspaceFolders = useWorkbenchSlice('workspaceFolders');
 
   const effectivePath = worktreePath || repoPath;
 
@@ -77,10 +78,6 @@ export function App() {
     },
     [tableOptsScope],
   );
-  const closeAuthModal = useCallback(() => patchWorkbenchState({ authModalOpen: false }), []);
-  const authModalRef = useRef<HTMLDivElement>(null);
-  useDismiss(authModalOpen, closeAuthModal);
-  useFocusTrap(authModalOpen, authModalRef);
 
   useEffect(() => {
     setTableOptsState((prev) =>
@@ -228,6 +225,10 @@ export function App() {
         diffEnhancing: false,
         diffError: null,
         gitFlowDialog: null,
+        needsOnboarding: Boolean(msg.needsOnboarding),
+        hasRepos: Boolean(msg.hasRepos),
+        ...(Array.isArray(msg.roots) ? { configuredRoots: msg.roots } : {}),
+        workspaceFolders: Array.isArray(msg.workspaceFolders) ? msg.workspaceFolders : [],
       });
 
       if (msg.initialSnapshot) {
@@ -325,6 +326,14 @@ export function App() {
           setRefreshTick((n) => n + 1);
           break;
         }
+        case 'onboardingStateChanged':
+          patchWorkbenchState({
+            needsOnboarding: msg.needsOnboarding,
+            ...(typeof msg.hasRepos === 'boolean' ? { hasRepos: msg.hasRepos } : {}),
+            ...(Array.isArray(msg.roots) ? { configuredRoots: msg.roots } : {}),
+            ...(Array.isArray(msg.workspaceFolders) ? { workspaceFolders: msg.workspaceFolders } : {}),
+          });
+          break;
         case 'repoChanged': {
           const cur = getWorkbenchState();
           const curHost = cur.hostId || 'local';
@@ -571,10 +580,28 @@ export function App() {
     );
   }
 
+  if (init.view === 'settings') {
+    return (
+      <div className="g-shell" data-view="settings">
+        <ControlSettingsPanel
+          initialTab={init.settingsTab ?? 'hosts'}
+          initialMode={init.settingsMode ?? 'settings'}
+          initialAction={init.settingsAction}
+          initialRoots={init.roots ?? configuredRoots}
+          workspaceFolders={workspaceFolders}
+        />
+      </div>
+    );
+  }
+
   if (init.view === 'auth') {
     return (
       <div className="g-shell" data-view="auth">
-        <ControlSettingsPanel initialTab="auth" />
+        <ControlSettingsPanel
+          initialTab="git"
+          initialRoots={init.roots ?? configuredRoots}
+          workspaceFolders={workspaceFolders}
+        />
       </div>
     );
   }
@@ -582,7 +609,11 @@ export function App() {
   if (init.view === 'remote') {
     return (
       <div className="g-shell" data-view="remote">
-        <ControlSettingsPanel initialTab="remote" />
+        <ControlSettingsPanel
+          initialTab="hosts"
+          initialRoots={init.roots ?? configuredRoots}
+          workspaceFolders={workspaceFolders}
+        />
       </div>
     );
   }
@@ -633,21 +664,81 @@ export function App() {
       ) : null}
 
       <div className="g-body">
-        {railOpen ? <RepoNavigator key={currentContextKey} onRefresh={triggerRefresh} /> : null}
+        {railOpen && effectivePath ? (
+          <RepoNavigator key={currentContextKey} onRefresh={triggerRefresh} />
+        ) : null}
 
         <main className="g-stage" aria-label="Main Stage">
           {(mode === 'changes' || mode === 'graph') && !hasCurrentSnapshot ? (
             snapshotError ? (
               <div className="g-empty" role="alert">
                 <strong style={{ fontSize: 13 }}>Failed to load repository</strong>
-                <span style={{ color: 'var(--g-fg-3)' }}>{snapshotError}</span>
+                <span style={{ color: 'var(--g-fg-2)' }}>{snapshotError}</span>
                 <button type="button" className="g-btn-primary" onClick={triggerRefresh}>
                   Retry
                 </button>
               </div>
-            ) : (
+            ) : snapshotLoading ? (
               <div className="g-empty" role="status">
-                <span>{snapshotLoading ? 'Loading repository...' : 'No repository loaded.'}</span>
+                <span>Loading repository...</span>
+              </div>
+            ) : needsOnboarding && !effectivePath ? (
+              <div
+                className="g-empty"
+                role="status"
+                style={{ gap: 12, maxWidth: 420, margin: '0 auto', textAlign: 'center' }}
+              >
+                <div className="g-logo-tile g-logo-tile--lg">
+                  <GroveLogo size={22} />
+                </div>
+                <strong style={{ fontSize: 17, color: 'var(--g-fg-1)', letterSpacing: '-0.01em' }}>
+                  Welcome to Grove
+                </strong>
+                <span style={{ color: 'var(--g-fg-2)', lineHeight: 1.5 }}>
+                  Add local workspace folders or pair a remote computer to manage your repositories and worktrees here.
+                </span>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center', marginTop: 4 }}>
+                  <button
+                    type="button"
+                    className="g-btn-primary"
+                    onClick={() => openVSCodeAction('openSetup')}
+                  >
+                    Open Grove Setup
+                  </button>
+                  <button
+                    type="button"
+                    className="g-btn-remote"
+                    onClick={() => openVSCodeAction('addRemote')}
+                  >
+                    Pair Remote Computer
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="g-empty" role="status" style={{ gap: 10, maxWidth: 380, margin: '0 auto', textAlign: 'center' }}>
+                <span style={{ color: 'var(--g-fg-2)' }}>
+                  {hasRepos
+                    ? 'Select a repository from the Grove sidebar or quick switcher.'
+                    : 'No Git repositories found in your configured workspace folders.'}
+                </span>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
+                  {hasRepos ? (
+                    <button
+                      type="button"
+                      className="g-btn-primary"
+                      onClick={() => openQuickPick('repo')}
+                    >
+                      Switch Repository…
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="g-btn-secondary"
+                    onClick={() => openVSCodeAction('openSettings')}
+                  >
+                    Open Grove Settings
+                  </button>
+                </div>
               </div>
             )
           ) : mode === 'changes' ? (
@@ -677,29 +768,6 @@ export function App() {
 
       <GitFlowDialog onRefresh={triggerRefresh} />
       <HealthDialog />
-
-      {authModalOpen ? (
-        <div
-          className="g-backdrop"
-          role="dialog"
-          aria-modal="true"
-          onClick={closeAuthModal}
-        >
-          <div
-            ref={authModalRef}
-            className="g-modal"
-            style={{ maxWidth: 740, height: '85vh' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <ErrorBoundary title="Settings failed to render" onClose={closeAuthModal}>
-              <ControlSettingsPanel
-                initialTab="auth"
-                onClose={closeAuthModal}
-              />
-            </ErrorBoundary>
-          </div>
-        </div>
-      ) : null}
     </div>
   );
 }
