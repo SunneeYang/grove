@@ -1349,3 +1349,327 @@ func TestStashPopConflictAndZeroSubprocessInProgressOperation(t *testing.T) {
 		t.Fatalf("linked InProgressOperation = %+v, err = %v", linkedState, err)
 	}
 }
+
+func TestResolveConflictAndSkipOperation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newBranchFixture(t)
+	repo := f.repo()
+
+	// Set up UU, DU, UD, and DD merge conflicts.
+	f.write(repo, "du.txt", "base du")
+	f.write(repo, "ud.txt", "base ud")
+	f.write(repo, "dd.txt", "base dd")
+	f.git(repo, "add", ".")
+	f.git(repo, "commit", "-m", "setup")
+
+	f.git(repo, "switch", "-c", "side")
+	f.write(repo, "base.txt", "side uu")
+	f.write(repo, "du.txt", "side du modified")
+	f.git(repo, "rm", "ud.txt")
+	f.git(repo, "rm", "dd.txt")
+	f.git(repo, "add", "-A")
+	f.git(repo, "commit", "-m", "side changes")
+
+	f.git(repo, "switch", "main")
+	f.write(repo, "base.txt", "main uu")
+	f.git(repo, "rm", "du.txt")
+	f.write(repo, "ud.txt", "main ud modified")
+	f.git(repo, "rm", "dd.txt")
+	f.git(repo, "add", "-A")
+	f.git(repo, "commit", "-m", "main changes")
+
+	res, err := f.service.Merge(ctx, repo, "side", false)
+	if err == nil || !res.HasConflicts {
+		t.Fatalf("expected merge conflict, got res=%+v err=%v", res, err)
+	}
+	// Reject skip during merge and reject invalid resolution/path.
+	if _, err := f.service.SkipOperation(ctx, repo); err == nil {
+		t.Fatal("expected SkipOperation to fail during merge")
+	}
+	if err := f.service.ResolveConflict(ctx, repo, "../escape", model.ConflictOurs); err == nil {
+		t.Fatal("expected path traversal rejection")
+	}
+	if err := f.service.ResolveConflict(ctx, repo, "base.txt", "bogus"); err == nil {
+		t.Fatal("expected invalid resolution rejection")
+	}
+
+	// Resolve UU with theirs, DU with ours (delete), UD with theirs (delete), DD with mark resolved.
+	if err := f.service.ResolveConflict(ctx, repo, "base.txt", model.ConflictTheirs); err != nil {
+		t.Fatalf("resolve UU theirs: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(repo, "base.txt")); err != nil || string(got) != "side uu\n" {
+		t.Fatalf("base.txt after theirs = %q, err = %v", got, err)
+	}
+	if err := f.service.ResolveConflict(ctx, repo, "du.txt", model.ConflictOurs); err != nil {
+		t.Fatalf("resolve DU ours: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "du.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("du.txt should be deleted after ours, stat err = %v", err)
+	}
+	if err := f.service.ResolveConflict(ctx, repo, "ud.txt", model.ConflictTheirs); err != nil {
+		t.Fatalf("resolve UD theirs: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "ud.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ud.txt should be deleted after theirs, stat err = %v", err)
+	}
+	// DD is not unmerged in merge-ort (auto-resolved), check state has no remaining conflicts.
+	f.assertState(repo, model.OpMerge)
+	if err := f.service.AbortOperation(ctx, repo); err != nil {
+		t.Fatalf("abort merge: %v", err)
+	}
+
+	// Verify MarkResolved handles both modified and deleted unmerged files.
+	if _, err := f.service.Merge(ctx, repo, "side", false); err == nil {
+		t.Fatal("expected second merge conflict")
+	}
+	f.write(repo, "base.txt", "manual fix\n")
+	if err := f.service.ResolveConflict(ctx, repo, "base.txt", model.ConflictMarkResolved); err != nil {
+		t.Fatalf("mark resolved existing file: %v", err)
+	}
+	if err := os.Remove(filepath.Join(repo, "du.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.service.ResolveConflict(ctx, repo, "du.txt", model.ConflictMarkResolved); err != nil {
+		t.Fatalf("mark resolved deleted file: %v", err)
+	}
+	if err := f.service.ResolveConflict(ctx, repo, "ud.txt", model.ConflictOurs); err != nil {
+		t.Fatalf("resolve UD ours: %v", err)
+	}
+	f.assertState(repo, model.OpMerge)
+	if err := f.service.AbortOperation(ctx, repo); err != nil {
+		t.Fatalf("abort second merge: %v", err)
+	}
+
+	// Verify SkipOperation during rebase.
+	f.git(repo, "switch", "side")
+	res, err = f.service.Rebase(ctx, repo, "main")
+	if err == nil || !res.HasConflicts {
+		t.Fatalf("expected rebase conflict, got res=%+v err=%v", res, err)
+	}
+	f.assertState(repo, model.OpRebase, "base.txt", "du.txt", "ud.txt")
+	if skipRes, err := f.service.SkipOperation(ctx, repo); err != nil || skipRes.HasConflicts {
+		t.Fatalf("skip rebase = %+v, err = %v", skipRes, err)
+	}
+	f.assertState(repo, model.OpNone)
+}
+
+func TestOperationMetadataForMergeRebaseAndStashConflict(t *testing.T) {
+	ctx := t.Context()
+	f := newBranchFixture(t)
+	repo := f.repo()
+
+	f.git(repo, "switch", "-c", "side")
+	f.commit(repo, "base.txt", "side version")
+	sideFull := strings.TrimSpace(f.git(repo, "rev-parse", "HEAD"))
+	sideShort := sideFull[:7]
+	sideSubject := strings.TrimSpace(f.git(repo, "log", "-1", "--format=%s", "HEAD"))
+
+	f.git(repo, "switch", "main")
+	f.commit(repo, "base.txt", "main version")
+	mainFull := strings.TrimSpace(f.git(repo, "rev-parse", "HEAD"))
+	mainShort := mainFull[:7]
+
+	// 1. Merge conflict metadata.
+	if _, err := f.service.Merge(ctx, repo, "side", false); err == nil {
+		t.Fatal("expected merge conflict")
+	}
+	mergeState, err := f.service.OperationState(ctx, repo)
+	if err != nil {
+		t.Fatalf("merge OperationState: %v", err)
+	}
+	if mergeState.Kind != model.OpMerge || !mergeState.InProgress || !mergeState.HasConflicts {
+		t.Fatalf("mergeState = %+v", mergeState)
+	}
+	if mergeState.CurrentSHA != sideShort || mergeState.CurrentSubject != sideSubject {
+		t.Fatalf("merge commit meta = (%q, %q), want (%q, %q)", mergeState.CurrentSHA, mergeState.CurrentSubject, sideShort, sideSubject)
+	}
+	if mergeState.OursLabel != "HEAD (main)" || mergeState.TheirsLabel != sideShort+" (incoming)" {
+		t.Fatalf("merge labels = (%q, %q)", mergeState.OursLabel, mergeState.TheirsLabel)
+	}
+	if err := f.service.AbortOperation(ctx, repo); err != nil {
+		t.Fatalf("abort merge: %v", err)
+	}
+
+	// 2. Rebase conflict metadata + zero-subprocess InProgressOperation check.
+	f.git(repo, "switch", "side")
+	if _, err := f.service.Rebase(ctx, repo, "main"); err == nil {
+		t.Fatal("expected rebase conflict")
+	}
+	rebaseState, prog, err := f.service.OperationStateWithProgress(ctx, repo)
+	if err != nil {
+		t.Fatalf("rebase OperationStateWithProgress: %v", err)
+	}
+	if rebaseState.Kind != model.OpRebase || !rebaseState.InProgress || !rebaseState.HasConflicts || prog.Step != 1 || prog.Total != 1 {
+		t.Fatalf("rebaseState=%+v prog=%+v", rebaseState, prog)
+	}
+	if rebaseState.HeadName != "side" || rebaseState.OntoSHA != mainShort || rebaseState.CurrentSHA != sideShort || rebaseState.CurrentSubject != sideSubject {
+		t.Fatalf("rebase meta = %+v, want head=side onto=%s cur=%s subj=%q", rebaseState, mainShort, sideShort, sideSubject)
+	}
+	if rebaseState.OursLabel != "HEAD (onto "+mainShort+")" || rebaseState.TheirsLabel != sideShort+" (replayed)" {
+		t.Fatalf("rebase labels = (%q, %q)", rebaseState.OursLabel, rebaseState.TheirsLabel)
+	}
+
+	// Verify InProgressOperation populates file-based metadata with ZERO subprocesses and omits CurrentSubject.
+	origPath := os.Getenv("PATH")
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexit 99\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+origPath)
+	fastState, err := f.service.InProgressOperation(ctx, repo)
+	if err != nil {
+		t.Fatalf("zero-subprocess InProgressOperation during rebase: %v", err)
+	}
+	if !fastState.InProgress || fastState.Kind != model.OpRebase || fastState.CurrentSHA != sideShort || fastState.OntoSHA != mainShort || fastState.HeadName != "side" || fastState.CurrentSubject != "" {
+		t.Fatalf("fastState = %+v", fastState)
+	}
+	// Strict zero-subprocess InProgressOperation must not invoke git even on a subdirectory.
+	subDir := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, subErr := f.service.InProgressOperation(ctx, subDir); subErr == nil || strings.Contains(subErr.Error(), "exit status 99") {
+		t.Fatalf("InProgressOperation(subDir) err = %v, want read-only error without invoking git", subErr)
+	}
+	t.Setenv("PATH", origPath)
+
+	if err := f.service.AbortOperation(ctx, repo); err != nil {
+		t.Fatalf("abort rebase: %v", err)
+	}
+
+	// 3. Cherry-pick conflict metadata.
+	f.git(repo, "switch", "main")
+	if _, err := f.service.CherryPick(ctx, repo, sideFull); err == nil {
+		t.Fatal("expected cherry-pick conflict")
+	}
+	cpState, err := f.service.OperationState(ctx, repo)
+	if err != nil {
+		t.Fatalf("cherry-pick OperationState: %v", err)
+	}
+	if cpState.Kind != model.OpCherryPick || cpState.CurrentSHA != sideShort || cpState.CurrentSubject != sideSubject || cpState.OursLabel != "HEAD" || cpState.TheirsLabel != sideShort+" (cherry-pick)" {
+		t.Fatalf("cpState = %+v", cpState)
+	}
+	if err := f.service.AbortOperation(ctx, repo); err != nil {
+		t.Fatalf("abort cherry-pick: %v", err)
+	}
+
+	// 4. Revert conflict metadata (stage 3 is parent of REVERT_HEAD, not REVERT_HEAD itself).
+	f.commit(repo, "base.txt", "before revert target")
+	f.commit(repo, "base.txt", "revert target change")
+	targetFull := strings.TrimSpace(f.git(repo, "rev-parse", "HEAD"))
+	targetShort := targetFull[:7]
+	targetSubject := strings.TrimSpace(f.git(repo, "log", "-1", "--format=%s", "HEAD"))
+	f.commit(repo, "base.txt", "later conflicting change")
+	if _, err := f.service.Revert(ctx, repo, targetFull); err == nil {
+		t.Fatal("expected revert conflict")
+	}
+	revState, err := f.service.OperationState(ctx, repo)
+	if err != nil {
+		t.Fatalf("revert OperationState: %v", err)
+	}
+	if revState.Kind != model.OpRevert || revState.CurrentSHA != targetShort || revState.CurrentSubject != targetSubject || revState.OursLabel != "HEAD" || revState.TheirsLabel != "Parent of "+targetShort+" (revert)" {
+		t.Fatalf("revState = %+v", revState)
+	}
+	if err := f.service.AbortOperation(ctx, repo); err != nil {
+		t.Fatalf("abort revert: %v", err)
+	}
+
+	// 5. Unmerged without active operation (stash pop conflict).
+	f.write(repo, "base.txt", "stashed edit")
+	f.git(repo, "stash", "push")
+	f.commit(repo, "base.txt", "committed edit")
+	if _, err := f.runner.Run(ctx, repo, "stash", "pop"); err == nil {
+		t.Fatal("expected stash pop conflict")
+	}
+	stashState, err := f.service.OperationState(ctx, repo)
+	if err != nil {
+		t.Fatalf("stash OperationState: %v", err)
+	}
+	if stashState.InProgress || !stashState.HasConflicts || stashState.OursLabel != "Current (Stage 2)" || stashState.TheirsLabel != "Incoming (Stage 3)" || stashState.CurrentSHA != "" || stashState.CurrentSubject != "" {
+		t.Fatalf("stashState = %+v", stashState)
+	}
+}
+
+func TestResolveConflictRejectsDirectoryPath(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newBranchFixture(t)
+	repo := f.repo()
+
+	if err := os.MkdirAll(filepath.Join(repo, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.write(repo, "dir/f", "base f")
+	f.write(repo, "dir/other", "base other")
+	f.git(repo, "add", ".")
+	f.git(repo, "commit", "-m", "add dir files")
+
+	f.git(repo, "switch", "-c", "side")
+	f.write(repo, "dir/f", "side f")
+	f.git(repo, "commit", "-am", "side edit")
+
+	f.git(repo, "switch", "main")
+	f.write(repo, "dir/f", "main f")
+	f.git(repo, "commit", "-am", "main edit")
+
+	if _, err := f.service.Merge(ctx, repo, "side", false); err == nil {
+		t.Fatal("expected merge conflict on dir/f")
+	}
+	// Make an unstaged local edit to sibling dir/other.
+	f.write(repo, "dir/other", "unsaved sibling edit")
+
+	if err := f.service.ResolveConflict(ctx, repo, "dir", model.ConflictOurs); err == nil {
+		t.Fatal("expected ResolveConflict on directory path to fail")
+	}
+	// Sibling edit and conflict state must remain untouched.
+	gotOther, err := os.ReadFile(filepath.Join(repo, "dir", "other"))
+	if err != nil || string(gotOther) != "unsaved sibling edit\n" {
+		t.Fatalf("dir/other was clobbered: got=%q err=%v", gotOther, err)
+	}
+	f.assertState(repo, model.OpMerge, "dir/f")
+}
+
+func TestResolveConflictRejectsOnDiskDirectoryAtConflictedPath(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newBranchFixture(t)
+	repo := f.repo()
+
+	f.git(repo, "switch", "-c", "side")
+	f.commit(repo, "base.txt", "side version")
+	f.git(repo, "switch", "main")
+	f.commit(repo, "base.txt", "main version")
+
+	if _, err := f.service.Merge(ctx, repo, "side", false); err == nil {
+		t.Fatal("expected merge conflict on base.txt")
+	}
+
+	// Replace conflicted file on disk with a directory containing an untracked file.
+	conflictPath := filepath.Join(repo, "base.txt")
+	if err := os.Remove(conflictPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(conflictPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	privatePath := filepath.Join(conflictPath, "private")
+	if err := os.WriteFile(privatePath, []byte("keep me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, res := range []model.ConflictResolution{
+		model.ConflictOurs,
+		model.ConflictTheirs,
+		model.ConflictMarkResolved,
+	} {
+		if err := f.service.ResolveConflict(ctx, repo, "base.txt", res); err == nil {
+			t.Fatalf("ResolveConflict(%q) succeeded on working-tree directory, want error", res)
+		}
+		got, err := os.ReadFile(privatePath)
+		if err != nil || string(got) != "keep me\n" {
+			t.Fatalf("after %q, base.txt/private = %q, err = %v", res, got, err)
+		}
+		f.assertState(repo, model.OpMerge, "base.txt")
+	}
+}

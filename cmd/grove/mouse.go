@@ -62,7 +62,7 @@ func (m *app) stageRects(r rect) stageLayout {
 		return layout
 	}
 	prefix := 0
-	if m.data.op.InProgress {
+	if m.hasConflictBanner() {
 		prefix++
 	}
 	if m.stage.mode == stageStash {
@@ -434,11 +434,13 @@ func (m *app) mouseStage(inner rect, x, y, wheel int) tea.Cmd {
 	parts, s := m.stageRects(inner), &m.stage
 	if wheel == 0 && m.busy == "" {
 		topY := inner.y
-		if m.data.op.InProgress {
+		if m.hasConflictBanner() {
 			if y == topY {
 				open := "[o] " + m.openInLabel()
 				if key, ok := clickBracketAction(m.conflictBanner(inner.w), x-inner.x, []bracketAction{
-					{"[C] Continue", "C"}, {"[A] Abort", "A"}, {"[E] lazygit", "E"}, {open, "o"}, {"[o] Open In", "o"},
+					{"[C] Continue", "C"}, {"[K] Skip", "K"}, {"[A] Abort", "A"},
+					{"[m] Ours", "m"}, {"[t] Theirs", "t"}, {"[Space] Resolve", "space"},
+					{"[E] lazygit", "E"}, {open, "o"}, {"[o] Open In", "o"},
 				}); ok {
 					return m.key(syntheticKey(key))
 				}

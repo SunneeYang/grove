@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -603,5 +604,294 @@ func TestSlimPreviewDifferentFinalTableNotDropped(t *testing.T) {
 	}
 	if gotFinal.Diff == nil || gotFinal.Diff.Table == nil || len(gotFinal.Diff.Table.Sheets) != 1 || gotFinal.Diff.Table.Sheets[0].Name != "complete" {
 		t.Fatalf("expected complete final table preserved, got %+v", gotFinal.Diff)
+	}
+}
+
+func TestSlimAndNormalConflictDiffDensePayloadBudget(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	repo := filepath.Join(root, "conflict-repo")
+	seedGitRepo(t, repo)
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	writeRepoFile := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeRepoFile("small.go", "package p\n\nfunc v() int { return 0 }\n")
+	runGit("add", "small.go")
+	runGit("commit", "-m", "base small")
+
+	oursDense := strings.Repeat(strings.Repeat("a+", 49)+"a\n", 4900)
+	theirsDense := strings.Repeat(strings.Repeat("b+", 49)+"b\n", 4900)
+	oursEdited := strings.Repeat(strings.Repeat("a<", 53)+"\n", 2425)
+	theirsEdited := strings.Repeat(strings.Repeat("b<", 53)+"\n", 2425)
+
+	runGit("switch", "-c", "side")
+	writeRepoFile("small.go", "package p\n\nfunc v() int { return 2 }\n")
+	writeRepoFile("dense.go", theirsDense)
+	writeRepoFile("edited.go", theirsEdited)
+	runGit("add", "small.go", "dense.go", "edited.go")
+	runGit("commit", "-m", "side changes")
+
+	runGit("switch", "main")
+	writeRepoFile("small.go", "package p\n\nfunc v() int { return 1 }\n")
+	writeRepoFile("dense.go", oursDense)
+	writeRepoFile("edited.go", oursEdited)
+	runGit("add", "small.go", "dense.go", "edited.go")
+	runGit("commit", "-m", "main changes")
+
+	cmd := exec.Command("git", "merge", "side")
+	cmd.Dir = repo
+	if err := cmd.Run(); err == nil {
+		t.Fatal("expected merge conflict")
+	}
+	// Manually edit edited.go in worktree to Theirs (unstaged) so fallback patch diffs Ours vs Theirs.
+	writeRepoFile("edited.go", theirsEdited)
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	svc := app.NewServices(cfg, eventbus.New())
+	defer svc.Close()
+
+	h, err := server.NewHandler(server.Config{AppConfig: cfg, Services: svc, LockedRoots: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	dial := func(caps []string) *rpc.Conn {
+		cClient, cServer := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = h.ServeConn(t.Context(), cServer)
+		}()
+		conn := rpc.NewConn(cClient)
+		t.Cleanup(func() {
+			_ = conn.Close()
+			<-done
+		})
+		var hello rpc.HelloResponse
+		if err := conn.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
+			ProtocolVersion: rpc.ProtocolVersion,
+			Capabilities:    caps,
+		}, &hello); err != nil {
+			t.Fatalf("Hello(%v): %v", caps, err)
+		}
+		return conn
+	}
+
+	// Normal RPC mode: dense.go succeeds within RPC frame limit and small.go preserves highlight tokens.
+	normalConn := dial(nil)
+	var normalDense model.FileDiff
+	if err := normalConn.Call(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
+		RepoPath: repo,
+		FilePath: "dense.go",
+		Opts:     server.WireDiffOptions{Highlight: true, KnownStatus: "U"},
+	}, &normalDense); err != nil {
+		t.Fatalf("normal GetFileDiff(dense.go): %v", err)
+	}
+	if normalDense.Conflict == nil || normalDense.Conflict.Code != "AA" {
+		t.Fatalf("normal dense Conflict = %+v", normalDense.Conflict)
+	}
+
+	var normalSmall model.FileDiff
+	if err := normalConn.Call(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
+		RepoPath: repo,
+		FilePath: "small.go",
+		Opts:     server.WireDiffOptions{Highlight: true, KnownStatus: "U"},
+	}, &normalSmall); err != nil {
+		t.Fatalf("normal GetFileDiff(small.go): %v", err)
+	}
+	if normalSmall.Conflict == nil || len(normalSmall.Conflict.Rows) == 0 || len(normalSmall.Conflict.Rows[0].Ours.Tokens) == 0 {
+		t.Fatalf("expected normal small.go conflict to keep syntax tokens")
+	}
+
+	// Slim RPC mode: dense.go succeeds and small.go strips per-cell syntax tokens.
+	slimConn := dial([]string{rpc.CapabilitySlimWire})
+	var slimDense server.SlimFileDiff
+	if err := slimConn.Call(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
+		RepoPath: repo,
+		FilePath: "dense.go",
+		Opts:     server.WireDiffOptions{Highlight: true, KnownStatus: "U"},
+	}, &slimDense); err != nil {
+		t.Fatalf("slim GetFileDiff(dense.go): %v", err)
+	}
+	if slimDense.Diff == nil || slimDense.Diff.Conflict == nil || slimDense.Diff.Conflict.Code != "AA" {
+		t.Fatalf("slim dense Conflict = %+v", slimDense.Diff)
+	}
+
+	var slimSmall server.SlimFileDiff
+	if err := slimConn.Call(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
+		RepoPath: repo,
+		FilePath: "small.go",
+		Opts:     server.WireDiffOptions{Highlight: true, KnownStatus: "U"},
+	}, &slimSmall); err != nil {
+		t.Fatalf("slim GetFileDiff(small.go): %v", err)
+	}
+	if slimSmall.Diff == nil || slimSmall.Diff.Conflict == nil || len(slimSmall.Diff.Conflict.Rows) == 0 {
+		t.Fatalf("slim small.go missing conflict rows: %+v", slimSmall.Diff)
+	}
+	for i, row := range slimSmall.Diff.Conflict.Rows {
+		if row.Ours != nil && len(row.Ours.Tokens) > 0 {
+			t.Fatalf("slim row %d ours tokens not stripped", i)
+		}
+		if row.Theirs != nil && len(row.Theirs.Tokens) > 0 {
+			t.Fatalf("slim row %d theirs tokens not stripped", i)
+		}
+	}
+
+	// Manually edited AA file with JSON-escaped '<' characters must stay well under 32 MiB on both normal and slim RPC.
+	var normalEdited model.FileDiff
+	if err := normalConn.Call(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
+		RepoPath: repo,
+		FilePath: "edited.go",
+		Opts:     server.WireDiffOptions{Highlight: true, KnownStatus: "U"},
+	}, &normalEdited); err != nil {
+		t.Fatalf("normal GetFileDiff(edited.go): %v", err)
+	}
+	if normalEdited.Conflict == nil || normalEdited.Conflict.Code != "AA" || normalEdited.Conflict.WorkingMarkers != 0 {
+		t.Fatalf("normal edited.go Conflict = %+v", normalEdited.Conflict)
+	}
+	if raw, err := json.Marshal(normalEdited); err != nil || len(raw) >= 16<<20 {
+		t.Fatalf("normal edited.go JSON len=%d err=%v, want < 16 MiB", len(raw), err)
+	}
+
+	var slimEdited server.SlimFileDiff
+	if err := slimConn.Call(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
+		RepoPath: repo,
+		FilePath: "edited.go",
+		Opts:     server.WireDiffOptions{Highlight: true, KnownStatus: "U"},
+	}, &slimEdited); err != nil {
+		t.Fatalf("slim GetFileDiff(edited.go): %v", err)
+	}
+	if slimEdited.Diff == nil || slimEdited.Diff.Conflict == nil || slimEdited.Diff.Conflict.Code != "AA" {
+		t.Fatalf("slim edited.go Conflict = %+v", slimEdited.Diff)
+	}
+	if raw, err := json.Marshal(slimEdited); err != nil || len(raw) >= 16<<20 {
+		t.Fatalf("slim edited.go JSON len=%d err=%v, want < 16 MiB", len(raw), err)
+	}
+}
+
+func TestCapFileDiffForRPCHandlesLargeMaxFileBytesEscapedHunks(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	repo := filepath.Join(root, "large-escaped-repo")
+	seedGitRepo(t, repo)
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	writeRepoFile := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3 MiB of '<' vs 3 MiB of '>' (~18 MiB each when JSON HTML-escaped).
+	const lineLen = 1024
+	const lineCount = (3 << 20) / lineLen
+	oursLarge := strings.Repeat(strings.Repeat("<", lineLen-1)+"\n", lineCount)
+	theirsLarge := strings.Repeat(strings.Repeat(">", lineLen-1)+"\n", lineCount)
+
+	runGit("switch", "-c", "side")
+	writeRepoFile("escaped.txt", theirsLarge)
+	runGit("add", "escaped.txt")
+	runGit("commit", "-m", "side large")
+
+	runGit("switch", "main")
+	writeRepoFile("escaped.txt", oursLarge)
+	runGit("add", "escaped.txt")
+	runGit("commit", "-m", "main large")
+
+	cmd := exec.Command("git", "merge", "side")
+	cmd.Dir = repo
+	if err := cmd.Run(); err == nil {
+		t.Fatal("expected merge conflict")
+	}
+	writeRepoFile("escaped.txt", theirsLarge)
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	cfg.Diff.MaxFileBytes = 8 << 20
+	cfg.Diff.MaxFileLines = 20_000
+	svc := app.NewServices(cfg, eventbus.New())
+	defer svc.Close()
+
+	h, err := server.NewHandler(server.Config{AppConfig: cfg, Services: svc, LockedRoots: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	dial := func(caps []string) *rpc.Conn {
+		cClient, cServer := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = h.ServeConn(t.Context(), cServer)
+		}()
+		conn := rpc.NewConn(cClient)
+		t.Cleanup(func() {
+			_ = conn.Close()
+			<-done
+		})
+		var hello rpc.HelloResponse
+		if err := conn.Call(t.Context(), rpc.MethodSessionHello, rpc.HelloRequest{
+			ProtocolVersion: rpc.ProtocolVersion,
+			Capabilities:    caps,
+		}, &hello); err != nil {
+			t.Fatalf("Hello(%v): %v", caps, err)
+		}
+		return conn
+	}
+
+	// Normal RPC mode
+	var normalRes model.FileDiff
+	if err := dial(nil).Call(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
+		RepoPath: repo,
+		FilePath: "escaped.txt",
+		Opts:     server.WireDiffOptions{Highlight: true, KnownStatus: "U"},
+	}, &normalRes); err != nil {
+		t.Fatalf("normal GetFileDiff(escaped.txt): %v", err)
+	}
+	if !normalRes.Truncated || !normalRes.TooLarge || len(normalRes.Hunks) != 0 || normalRes.Raw != "" {
+		t.Fatalf("normal response not truncated cleanly: truncated=%v tooLarge=%v hunks=%d raw=%d",
+			normalRes.Truncated, normalRes.TooLarge, len(normalRes.Hunks), len(normalRes.Raw))
+	}
+	if normalRes.Conflict == nil || normalRes.Conflict.Code != "AA" || !normalRes.Conflict.SummaryOnly || normalRes.Conflict.Ours.BlobOID == "" || normalRes.Conflict.Theirs.BlobOID == "" {
+		t.Fatalf("normal Conflict summary lost: %+v", normalRes.Conflict)
+	}
+
+	// Slim RPC mode
+	var slimRes server.SlimFileDiff
+	if err := dial([]string{rpc.CapabilitySlimWire}).Call(t.Context(), server.MethodDiffGetFileDiff, server.GetFileDiffReq{
+		RepoPath: repo,
+		FilePath: "escaped.txt",
+		Opts:     server.WireDiffOptions{Highlight: true, KnownStatus: "U"},
+	}, &slimRes); err != nil {
+		t.Fatalf("slim GetFileDiff(escaped.txt): %v", err)
+	}
+	if slimRes.Diff == nil || !slimRes.Diff.Truncated || !slimRes.Diff.TooLarge || len(slimRes.Diff.Hunks) != 0 || slimRes.Diff.Raw != "" {
+		t.Fatalf("slim response not truncated cleanly: %+v", slimRes.Diff)
+	}
+	if slimRes.Diff.Conflict == nil || slimRes.Diff.Conflict.Code != "AA" || !slimRes.Diff.Conflict.SummaryOnly || slimRes.Diff.Conflict.Ours.BlobOID == "" || slimRes.Diff.Conflict.Theirs.BlobOID == "" {
+		t.Fatalf("slim Conflict summary lost: %+v", slimRes.Diff.Conflict)
 	}
 }

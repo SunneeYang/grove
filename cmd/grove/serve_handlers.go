@@ -153,8 +153,12 @@ func (s *serveServer) dispatch(ctx context.Context, method string, rawParams jso
 		return s.handleBranchPull(ctx, rawParams)
 	case "branch.continueOp":
 		return s.handleBranchContinueOp(ctx, rawParams)
+	case "branch.skipOp":
+		return s.handleBranchSkipOp(ctx, rawParams)
 	case "branch.abortOp":
 		return s.handleBranchAbortOp(ctx, rawParams)
+	case "branch.resolveConflict":
+		return s.handleBranchResolveConflict(ctx, rawParams)
 	case "branch.cherryPick":
 		return s.handleBranchCherryPick(ctx, rawParams)
 	case "branch.tagCreate":
@@ -2590,6 +2594,26 @@ func (s *serveServer) handleBranchContinueOp(ctx context.Context, raw json.RawMe
 	return branchOpResponse(res, err)
 }
 
+func (s *serveServer) handleBranchSkipOp(ctx context.Context, raw json.RawMessage) (any, error) {
+	p, err := decodeParams[struct {
+		HostID   string `json:"hostId"`
+		RepoPath string `json:"repoPath"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.RepoPath) == "" {
+		return nil, invalidParams("repoPath is required")
+	}
+	svc, hid, err := s.servicesForHost(p.HostID)
+	if err != nil {
+		return nil, err
+	}
+	defer s.invalidateHostRepoCaches(hid, p.RepoPath)
+	res, err := svc.Branch.SkipOperation(ctx, p.RepoPath)
+	return branchOpResponse(res, err)
+}
+
 func (s *serveServer) handleBranchAbortOp(ctx context.Context, raw json.RawMessage) (any, error) {
 	p, err := decodeParams[struct {
 		HostID   string `json:"hostId"`
@@ -2607,6 +2631,73 @@ func (s *serveServer) handleBranchAbortOp(ctx context.Context, raw json.RawMessa
 	}
 	defer s.invalidateHostRepoCaches(hid, p.RepoPath)
 	if err := svc.Branch.AbortOperation(ctx, p.RepoPath); err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+func (s *serveServer) handleBranchResolveConflict(ctx context.Context, raw json.RawMessage) (any, error) {
+	p, err := decodeParams[struct {
+		HostID              string `json:"hostId"`
+		RepoPath            string `json:"repoPath"`
+		Path                string `json:"path"`
+		Resolution          string `json:"resolution"`
+		ExpectedCode        string `json:"expectedCode,omitempty"`
+		ExpectedOursOID     string `json:"expectedOursOID,omitempty"`
+		ExpectedTheirsOID   string `json:"expectedTheirsOID,omitempty"`
+		RequireCleanMarkers bool   `json:"requireCleanMarkers,omitempty"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(p.Path) == "" {
+		return nil, invalidParams("repoPath and path are required")
+	}
+	var resolution model.ConflictResolution
+	switch strings.ToLower(strings.TrimSpace(p.Resolution)) {
+	case "ours":
+		resolution = model.ConflictOurs
+	case "theirs":
+		resolution = model.ConflictTheirs
+	case "resolved", "mark-resolved", "stage":
+		resolution = model.ConflictMarkResolved
+	default:
+		return nil, invalidParams(fmt.Sprintf("unknown conflict resolution %q", p.Resolution))
+	}
+	svc, hid, err := s.servicesForHost(p.HostID)
+	if err != nil {
+		return nil, err
+	}
+	needLiveVerify := p.ExpectedCode != "" ||
+		p.ExpectedOursOID != "" ||
+		p.ExpectedTheirsOID != "" ||
+		(resolution == model.ConflictMarkResolved && p.RequireCleanMarkers)
+	if needLiveVerify {
+		liveDiff, diffErr := svc.Diff.GetFileDiff(ctx, p.RepoPath, p.Path, diff.DiffOptions{
+			KnownStatus: "U",
+			Highlight:   false,
+		})
+		if diffErr != nil {
+			return nil, fmt.Errorf("verify conflict state for %s: %w", p.Path, diffErr)
+		}
+		if liveDiff.Conflict == nil {
+			return nil, fmt.Errorf("conflict state changed for %s: file is no longer conflicted; refresh and review again", p.Path)
+		}
+		if exp := strings.ToUpper(strings.TrimSpace(p.ExpectedCode)); exp != "" && strings.ToUpper(liveDiff.Conflict.Code) != exp {
+			return nil, fmt.Errorf("conflict state changed for %s: expected %s, got %s; refresh and review again", p.Path, exp, liveDiff.Conflict.Code)
+		}
+		if exp := strings.TrimSpace(p.ExpectedOursOID); exp != "" && liveDiff.Conflict.Ours.BlobOID != exp {
+			return nil, fmt.Errorf("conflict state changed for %s: ours blob OID drifted; refresh and review again", p.Path)
+		}
+		if exp := strings.TrimSpace(p.ExpectedTheirsOID); exp != "" && liveDiff.Conflict.Theirs.BlobOID != exp {
+			return nil, fmt.Errorf("conflict state changed for %s: theirs blob OID drifted; refresh and review again", p.Path)
+		}
+		if resolution == model.ConflictMarkResolved && p.RequireCleanMarkers && liveDiff.Conflict.WorkingMarkers != 0 {
+			return nil, fmt.Errorf("conflict markers detected on disk for %s; refresh and confirm Stage Anyway", p.Path)
+		}
+	}
+	defer s.invalidateHostRepoCaches(hid, p.RepoPath)
+	if err := svc.Branch.ResolveConflict(ctx, p.RepoPath, p.Path, resolution); err != nil {
 		return nil, err
 	}
 	return map[string]any{"ok": true}, nil

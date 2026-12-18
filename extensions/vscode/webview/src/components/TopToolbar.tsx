@@ -107,12 +107,19 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
       const conflict = getBranchOpConflict(res);
       if (conflict) {
         notify('warn', `${label} paused with merge conflicts`, conflict.detail);
+        patchWorkbenchState({
+          mode: 'changes',
+          ...(conflict.files?.[0]
+            ? { selectedTarget: { filePath: conflict.files[0], staged: false } }
+            : {}),
+        });
       } else {
         notify('info', `${label} succeeded`);
       }
       onRefresh();
     } catch (err) {
       notify('error', `${label} failed`, err instanceof Error ? err.message : String(err));
+      onRefresh();
     } finally {
       setBusyAction(null);
     }

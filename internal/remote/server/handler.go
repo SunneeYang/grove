@@ -1960,6 +1960,19 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		res, err := svc.Branch.ContinueOperation(ctx, resolved)
 		return wrapBranchOp(res, err), nil
 	})
+	wrap(MethodBranchSkipOperation, func(ctx context.Context, req *rpc.Request) (any, error) {
+		p, err := decodeParams[RepoPathReq](req)
+		if err != nil {
+			return nil, err
+		}
+		resolved, err := s.allowRepo(p.RepoPath)
+		if err != nil {
+			return nil, err
+		}
+		svc, _, _ := s.current()
+		res, err := svc.Branch.SkipOperation(ctx, resolved)
+		return wrapBranchOp(res, err), nil
+	})
 	wrap(MethodBranchAbortOperation, func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[RepoPathReq](req)
 		if err != nil {
@@ -1971,6 +1984,18 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		}
 		svc, _, _ := s.current()
 		return struct{}{}, svc.Branch.AbortOperation(ctx, resolved)
+	})
+	wrap(MethodBranchResolveConflict, func(ctx context.Context, req *rpc.Request) (any, error) {
+		p, err := decodeParams[ResolveConflictReq](req)
+		if err != nil {
+			return nil, err
+		}
+		resolved, err := s.allowRepo(p.RepoPath)
+		if err != nil {
+			return nil, err
+		}
+		svc, _, _ := s.current()
+		return struct{}{}, svc.Branch.ResolveConflict(ctx, resolved, p.FilePath, p.Resolution)
 	})
 	wrap(MethodBranchCherryPick, func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[CommitHashReq](req)
@@ -2595,10 +2620,14 @@ func (s *activeSession) prepareDiffStream(req *rpc.Request, opts WireDiffOptions
 		var publish func(model.FileDiff)
 		if opts.StreamPreview {
 			publish = func(preview model.FileDiff) {
+				capFileDiffForRPC(&preview)
 				_ = req.EmitStream(StreamDiffPreview, preview)
 			}
 		}
-		return publish, func(res model.FileDiff) any { return res }
+		return publish, func(res model.FileDiff) any {
+			capFileDiffForRPC(&res)
+			return res
+		}
 	}
 
 	var (
@@ -2612,6 +2641,10 @@ func (s *activeSession) prepareDiffStream(req *rpc.Request, opts WireDiffOptions
 		publish = func(preview model.FileDiff) {
 			preview.OldTokens = nil
 			preview.NewTokens = nil
+			if preview.Conflict != nil {
+				preview.Conflict = slimConflictDiff(preview.Conflict)
+			}
+			capFileDiffForRPC(&preview)
 			if err := req.EmitStream(StreamDiffPreview, preview); err != nil {
 				return
 			}
@@ -2635,6 +2668,13 @@ func (s *activeSession) prepareDiffStream(req *rpc.Request, opts WireDiffOptions
 		newTokenRows := len(res.NewTokens)
 		res.OldTokens = nil
 		res.NewTokens = nil
+		if res.Conflict != nil {
+			res.Conflict = slimConflictDiff(res.Conflict)
+		}
+		if capFileDiffForRPC(&res) {
+			oldTokenRows = 0
+			newTokenRows = 0
+		}
 		mu.Lock()
 		imgOld, imgNew, tblPtr := sentImageOld, sentImageNew, sentTablePtr
 		mu.Unlock()
@@ -2669,4 +2709,186 @@ func (s *activeSession) prepareDiffStream(req *rpc.Request, opts WireDiffOptions
 		}
 	}
 	return publish, finalize
+}
+
+const (
+	slimConflictMaxJSONBytes = 4 << 20
+	rpcDiffSoftMaxJSONBytes  = 16 << 20 // Keep combined FileDiff JSON safely under 32 MiB RPC frame limit.
+)
+
+func jsonEscapedLen(s string) int64 {
+	n := int64(len(s))
+	for i := range len(s) {
+		switch s[i] {
+		case '<', '>', '&':
+			n += 5
+		case '"', '\\', '\b', '\f', '\n', '\r', '\t':
+			n++
+		default:
+			if s[i] < 0x20 {
+				n += 5
+			}
+		}
+	}
+	return n
+}
+
+func estimateFileDiffJSONBytes(d *model.FileDiff) int64 {
+	if d == nil {
+		return 0
+	}
+	est := int64(512) + jsonEscapedLen(d.Raw)
+	for i := range d.Hunks {
+		h := &d.Hunks[i]
+		est += 120 + jsonEscapedLen(h.Header) + jsonEscapedLen(h.Scope)
+		for j := range h.Lines {
+			l := &h.Lines[j]
+			est += 96 + jsonEscapedLen(l.Text)
+			for k := range l.Tokens {
+				est += 64 + jsonEscapedLen(l.Tokens[k].Text) + int64(len(l.Tokens[k].Type)+len(l.Tokens[k].ColorHex))
+			}
+		}
+	}
+	for _, line := range d.OldLines {
+		est += 8 + jsonEscapedLen(line)
+	}
+	for _, line := range d.NewLines {
+		est += 8 + jsonEscapedLen(line)
+	}
+	for _, row := range d.OldTokens {
+		for k := range row {
+			est += 64 + jsonEscapedLen(row[k].Text) + int64(len(row[k].Type)+len(row[k].ColorHex))
+		}
+	}
+	for _, row := range d.NewTokens {
+		for k := range row {
+			est += 64 + jsonEscapedLen(row[k].Text) + int64(len(row[k].Type)+len(row[k].ColorHex))
+		}
+	}
+	if c := d.Conflict; c != nil {
+		est += int64(512 + len(c.Regions)*72)
+		for i := range c.Rows {
+			est += 120
+			for _, cell := range [2]*model.ConflictCell{c.Rows[i].Ours, c.Rows[i].Theirs} {
+				if cell == nil {
+					continue
+				}
+				est += 80 + jsonEscapedLen(cell.Text)
+				for k := range cell.Tokens {
+					est += 64 + jsonEscapedLen(cell.Tokens[k].Text) + int64(len(cell.Tokens[k].Type)+len(cell.Tokens[k].ColorHex))
+				}
+				est += int64(len(cell.WordSpans) * 28)
+			}
+		}
+	}
+	return est
+}
+
+// capFileDiffForRPC degrades non-essential token payloads when combined FileDiff
+// JSON (including HTML escaping) would approach the 32 MiB RPC frame limit.
+// It returns true when full-document tokens or lines were dropped.
+func capFileDiffForRPC(res *model.FileDiff) bool {
+	if res == nil || estimateFileDiffJSONBytes(res) <= rpcDiffSoftMaxJSONBytes {
+		return false
+	}
+	if res.Conflict != nil {
+		res.Conflict = slimConflictDiff(res.Conflict)
+		if estimateFileDiffJSONBytes(res) <= rpcDiffSoftMaxJSONBytes {
+			return false
+		}
+	}
+	if len(res.Hunks) > 0 {
+		hunks := make([]model.DiffHunk, len(res.Hunks))
+		for i, h := range res.Hunks {
+			lines := make([]model.DiffLine, len(h.Lines))
+			for j, l := range h.Lines {
+				l.Tokens = nil
+				lines[j] = l
+			}
+			h.Lines = lines
+			hunks[i] = h
+		}
+		res.Hunks = hunks
+		if estimateFileDiffJSONBytes(res) <= rpcDiffSoftMaxJSONBytes {
+			return false
+		}
+	}
+	res.OldTokens = nil
+	res.NewTokens = nil
+	if res.Conflict != nil && estimateFileDiffJSONBytes(res) > rpcDiffSoftMaxJSONBytes {
+		cp := *res.Conflict
+		cp.Rows = nil
+		cp.Regions = nil
+		cp.TooLarge = true
+		cp.SummaryOnly = true
+		res.Conflict = &cp
+	}
+	if estimateFileDiffJSONBytes(res) > rpcDiffSoftMaxJSONBytes {
+		res.Hunks = nil
+		res.OldLines = nil
+		res.NewLines = nil
+		res.OldTokens = nil
+		res.NewTokens = nil
+		res.Raw = ""
+		res.Truncated = true
+		res.TooLarge = true
+	}
+	return true
+}
+
+// slimConflictDiff clones c without per-cell syntax tokens and trims oversized
+// conflict payloads to SummaryOnly so slim RPC responses stay within frame limits.
+func slimConflictDiff(c *model.ConflictDiff) *model.ConflictDiff {
+	cp := *c
+	if len(c.Rows) == 0 {
+		return &cp
+	}
+	rows := make([]model.ConflictAlignedRow, len(c.Rows))
+	estBytes := int64(512 + len(c.Regions)*72)
+	estNoSpans := estBytes
+	for i, row := range c.Rows {
+		outRow := model.ConflictAlignedRow{
+			Kind:        row.Kind,
+			RegionIndex: row.RegionIndex,
+		}
+		estBytes += 120
+		estNoSpans += 120
+		if row.Ours != nil {
+			cell := *row.Ours
+			cell.Tokens = nil
+			outRow.Ours = &cell
+			base := 80 + jsonEscapedLen(cell.Text)
+			estNoSpans += base
+			estBytes += base + int64(len(cell.WordSpans)*28)
+		}
+		if row.Theirs != nil {
+			cell := *row.Theirs
+			cell.Tokens = nil
+			outRow.Theirs = &cell
+			base := 80 + jsonEscapedLen(cell.Text)
+			estNoSpans += base
+			estBytes += base + int64(len(cell.WordSpans)*28)
+		}
+		rows[i] = outRow
+	}
+	if estBytes > slimConflictMaxJSONBytes {
+		for i := range rows {
+			if rows[i].Ours != nil {
+				rows[i].Ours.WordSpans = nil
+			}
+			if rows[i].Theirs != nil {
+				rows[i].Theirs.WordSpans = nil
+			}
+		}
+		estBytes = estNoSpans
+	}
+	if estBytes > slimConflictMaxJSONBytes {
+		cp.Rows = nil
+		cp.Regions = nil
+		cp.TooLarge = true
+		cp.SummaryOnly = true
+		return &cp
+	}
+	cp.Rows = rows
+	return &cp
 }

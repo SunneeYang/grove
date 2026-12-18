@@ -119,7 +119,7 @@ func appToolbar(read func() *ViewModel, palette func() theme.Palette, act Action
 						padX:         forkActionPadX(p, width()),
 						busy:         toolbarBusy(vm),
 						noWorktree:   vm.SelectedWorktreePath == "",
-						inProgress:   vm.OperationState.InProgress,
+						inProgress:   vm.OperationState.InProgress || vm.OperationState.HasConflicts,
 						hasChanges:   len(vm.Changes) > 0,
 						ahead:        ahead,
 						behind:       behind,

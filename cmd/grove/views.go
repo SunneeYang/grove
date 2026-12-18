@@ -730,19 +730,22 @@ func (m *app) topBar() string {
 		if m.active.tree != nil && !m.active.tree.IsMain {
 			left += " " + s.WorktreeBadge.Render("[wt]")
 		}
-		if op := m.data.op; op.InProgress {
+		if op := m.data.op; op.InProgress || op.HasConflicts {
 			kind := strings.ToUpper(string(op.Kind))
-			if len(op.ConflictFiles) == 0 {
+			if op.InProgress && len(op.ConflictFiles) == 0 && !op.HasConflicts {
 				label := "✓ " + kind + " READY"
 				if m.data.progress.Total > 0 {
 					label += fmt.Sprintf(" %d/%d", m.data.progress.Step, m.data.progress.Total)
 				}
 				left += "  " + lipgloss.NewStyle().Foreground(tuiHealthOK).Background(tuiAddedBg).Bold(true).Render(" "+label+" ")
 			} else {
-				label := "▲ CONFLICT: " + kind
-				if m.data.progress.Total > 0 {
+				label := "▲ CONFLICT"
+				if op.InProgress && kind != "" {
+					label = "▲ CONFLICT: " + kind
+				}
+				if op.InProgress && m.data.progress.Total > 0 {
 					label += fmt.Sprintf(" %d/%d", m.data.progress.Step, m.data.progress.Total)
-				} else {
+				} else if len(op.ConflictFiles) > 0 {
 					label += fmt.Sprintf(" (%d)", len(op.ConflictFiles))
 				}
 				left += "  " + lipgloss.NewStyle().Foreground(tuiConflictFg).Background(tuiConflictBg).Bold(true).Render(" "+label+" ")
@@ -815,8 +818,23 @@ func (m *app) footer() string {
 	}
 	var hints []keyHint
 	switch {
-	case m.data.op.InProgress:
-		hints = []keyHint{{"C", "continue"}, {"A", "abort"}, {"E", "lazygit"}, {"o", m.openInLabel()}, {"Tab", "inspect"}}
+	case m.data.op.InProgress || m.data.op.HasConflicts:
+		if m.data.op.InProgress {
+			if !m.data.op.HasConflicts && len(m.data.op.ConflictFiles) == 0 {
+				hints = append(hints, keyHint{"C", "continue"})
+			}
+			if m.canSkipOperation() {
+				hints = append(hints, keyHint{"K", "skip"})
+			}
+			hints = append(hints, keyHint{"A", "abort"})
+		}
+		if m.data.op.HasConflicts {
+			hints = append(hints, keyHint{"m", "ours"}, keyHint{"t", "theirs"}, keyHint{"Space", "resolve"})
+			if m.showConflictView() && m.canShowConflictTwoWay() {
+				hints = append(hints, keyHint{"v", "2-way/summary"})
+			}
+		}
+		hints = append(hints, keyHint{"E", "lazygit"}, keyHint{"o", m.openInLabel()}, keyHint{"Tab", "inspect"})
 	case m.focus == paneWorkspaces:
 		cur := m.current()
 		switch {

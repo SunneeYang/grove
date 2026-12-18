@@ -675,7 +675,7 @@ func (s *Service) finishPatch(ctx context.Context, repoPath string, result model
 			s.hl.HighlightDiffDocumentsContext(ctx, &result, nil, nil)
 		}
 	}
-	if !wordDiffDone {
+	if !wordDiffDone && result.Status != "U" {
 		computeWordDiff(ctx, &result)
 	}
 	if err := ctx.Err(); err != nil {

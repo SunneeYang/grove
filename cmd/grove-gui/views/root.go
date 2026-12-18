@@ -30,6 +30,15 @@ type SplitState struct {
 	refQuery                                   *ui.Signal[string]
 	refSections                                *ui.Signal[map[string]bool]
 	allTags                                    *ui.Signal[bool]
+	conflictConfirm                            *ui.Signal[*conflictConfirmDialog]
+	conflictMode                               *ui.Signal[string] // "2way" or "summary"
+	conflictActiveRegion                       *ui.Signal[int]
+	conflictScrollRow                          *ui.Signal[int]
+	conflictExpandedGaps                       *ui.Signal[map[int]bool]
+	conflictStepRegion                         func(delta int)
+	conflictOpKey                              string
+	conflictStepGen                            uint64
+	conflictOpFiles                            map[string]bool
 }
 
 type SplitLayout struct {
@@ -55,9 +64,14 @@ func NewSplitStateFor(cfg config.UIConfig) *SplitState {
 		settingsOpen:     ui.NewSignal(false),
 		settingsTab:      ui.NewSignal(SettingsHosts),
 		commandPalette:   newCommandPaletteState(),
-		refQuery:         ui.NewSignal(""),
-		refSections:      ui.NewSignalFunc(map[string]bool{}, maps.Equal),
-		allTags:          ui.NewSignal(false),
+		refQuery:             ui.NewSignal(""),
+		refSections:          ui.NewSignalFunc(map[string]bool{}, maps.Equal),
+		allTags:              ui.NewSignal(false),
+		conflictConfirm:      ui.NewSignal[*conflictConfirmDialog](nil),
+		conflictMode:         ui.NewSignal("2way"),
+		conflictActiveRegion: ui.NewSignal(0),
+		conflictScrollRow:    ui.NewSignal(0),
+		conflictExpandedGaps: ui.NewSignalFunc(map[int]bool{}, maps.Equal),
 
 		ChangesUnstagedPct: ui.NewSignal(clampSplit(cfg.ChangesUnstagedPct, theme.ChangesUnstagedMinPct, theme.ChangesUnstagedMaxPct)),
 	}
@@ -145,12 +159,66 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 					act.UpdateLayout(layout)
 				}
 			})
-			ui.Watch(func() string { return read().SelectedWorktreePath }, func(path, previous string) {
-				if path != previous {
+			ui.Watch(func() [2]string {
+				vm := read()
+				return [2]string{vm.ActiveHostID(), vm.SelectedWorktreePath}
+			}, func(cur, previous [2]string) {
+				if cur != previous {
 					splits.refQuery.Set("")
 					splits.refSections.Set(map[string]bool{})
 					splits.allTags.Set(false)
+					splits.conflictConfirm.Set(nil)
+					splits.conflictOpKey = ""
+					splits.conflictOpFiles = nil
 				}
+			})
+			recordConflictOpFiles := func(vm *ViewModel) {
+				if vm == nil || !vm.OperationState.InProgress {
+					splits.conflictOpKey = ""
+					splits.conflictOpFiles = nil
+					return
+				}
+				key := vm.ActiveHostID() + "\x00" + vm.SelectedWorktreePath + "\x00" + string(vm.OperationState.Kind) + "\x00" + vm.OperationState.CurrentSHA
+				if splits.conflictOpKey != key {
+					splits.conflictOpKey = key
+					splits.conflictOpFiles = make(map[string]bool)
+				}
+				for _, f := range vm.OperationState.ConflictFiles {
+					splits.conflictOpFiles[f] = true
+				}
+				for _, ch := range vm.Changes {
+					if vm.IsConflicted(ch) {
+						splits.conflictOpFiles[ch.Path] = true
+					}
+				}
+			}
+			recordConflictOpFiles(ui.Untrack(read))
+			type opTrackKey struct {
+				hostID       string
+				target       string
+				kind         model.RepoOperationKind
+				currentSHA   string
+				inProgress   bool
+				hasConflicts bool
+				count        int
+				changesRev   uint64
+				changesLen   int
+			}
+			ui.Watch(func() opTrackKey {
+				vm := read()
+				return opTrackKey{
+					hostID:       vm.ActiveHostID(),
+					target:       vm.SelectedWorktreePath,
+					kind:         vm.OperationState.Kind,
+					currentSHA:   vm.OperationState.CurrentSHA,
+					inProgress:   vm.OperationState.InProgress,
+					hasConflicts: vm.OperationState.HasConflicts,
+					count:        len(vm.OperationState.ConflictFiles),
+					changesRev:   vm.ChangesRevision,
+					changesLen:   len(vm.Changes),
+				}
+			}, func(_, _ opTrackKey) {
+				recordConflictOpFiles(ui.Untrack(read))
 			})
 			ui.Column().Style(paneStyle...).Children(func() {
 				windowSize := ui.Current().Size()
@@ -205,6 +273,7 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 					actionModal(read, palette, act)
 				}
 			})
+			conflictConfirmModal(read, palette, act, splits)
 			ui.Show(func() bool { return read().LFSModalOpen }, func() { lfsModal(read, palette, act) })
 			settingsModal(read, palette, act, splits)
 			ui.Show(func() bool { return read().Update.ModalOpen }, func() { updateModal(read, palette, act) })
@@ -292,41 +361,50 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, visible [2]bool) {
 	ui.Column().Style(append(paneStyle, s.Background(func() s.Color { return palette().BgCanvas }))...).Children(func() {
 		type conflictBannerKey struct {
-			palette       theme.Palette
-			inProgress    bool
-			kind          model.RepoOperationKind
-			hasConflicts  bool
-			conflictCount int
-			rebaseStep    int
-			rebaseTotal   int
-			busy          bool
-			gitGUI        string
-			editor        string
+			palette        theme.Palette
+			show           bool
+			inProgress     bool
+			kind           model.RepoOperationKind
+			hasConflicts   bool
+			conflictCount  int
+			rebaseStep     int
+			rebaseTotal    int
+			currentSHA     string
+			currentSubject string
+			ontoSHA        string
+			headName       string
+			middleTab      MiddleTab
+			hasStash       bool
+			busy           bool
 		}
 		ui.DynamicOn(func() conflictBannerKey {
 			vm := read()
-			if !vm.OperationState.InProgress {
+			if !vm.OperationState.InProgress && !vm.OperationState.HasConflicts {
 				return conflictBannerKey{}
 			}
-			apps := vm.externalApps()
 			return conflictBannerKey{
-				palette:       palette(),
-				inProgress:    true,
-				kind:          vm.OperationState.Kind,
-				hasConflicts:  vm.OperationState.HasConflicts,
-				conflictCount: len(vm.OperationState.ConflictFiles),
-				rebaseStep:    vm.RebaseStep,
-				rebaseTotal:   vm.RebaseTotal,
-				busy:          vm.SyncRunning || vm.BusyMessage != "" || vm.BranchesLoading,
-				gitGUI:        apps.GitGUI,
-				editor:        apps.Editor,
+				palette:        palette(),
+				show:           true,
+				inProgress:     vm.OperationState.InProgress,
+				kind:           vm.OperationState.Kind,
+				hasConflicts:   vm.OperationState.HasConflicts,
+				conflictCount:  operationConflictCount(*vm),
+				rebaseStep:     vm.RebaseStep,
+				rebaseTotal:    vm.RebaseTotal,
+				currentSHA:     vm.OperationState.CurrentSHA,
+				currentSubject: vm.OperationState.CurrentSubject,
+				ontoSHA:        vm.OperationState.OntoSHA,
+				headName:       vm.OperationState.HeadName,
+				middleTab:      vm.MiddleTab,
+				hasStash:       vm.SelectedStash != nil,
+				busy:           vm.SyncRunning || vm.BusyMessage != "" || vm.BranchesLoading,
 			}
 		}, func(key conflictBannerKey) {
-			if key.inProgress {
-				ConflictBanner(key.palette, *ui.Untrack(read), act)
+			if key.show {
+				ConflictBannerLive(key.palette, read, act, splits)
 			}
 		})
-		diffView := func() { liveDiffView(read, palette, act) }
+		diffView := func() { liveDiffView(read, palette, act, splits) }
 		ui.DynamicOn(func() string {
 			vm := read()
 			if vm.SelectedStash != nil {
@@ -373,7 +451,11 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 	})
 }
 
-func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Actions) {
+func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Actions, splits ...*SplitState) {
+	var splitState *SplitState
+	if len(splits) > 0 {
+		splitState = splits[0]
+	}
 	tableSheet := ui.NewSignal("")
 	tableRaw := ui.NewSignal(0)
 	gaps := ui.NewSignalFunc(map[int]gapExpansion{}, nil)
@@ -395,6 +477,11 @@ func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Acti
 	}, func(_, _ selection) {
 		tableSheet.Set("")
 		tableRaw.Set(0)
+		if splitState != nil {
+			splitState.conflictActiveRegion.Set(0)
+			splitState.conflictScrollRow.Set(0)
+			splitState.conflictExpandedGaps.Set(map[int]bool{})
+		}
 	})
 	type diffState struct {
 		palette                     theme.Palette
@@ -404,7 +491,7 @@ func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Acti
 		revision                    uint64
 		diff                        *model.FileDiff
 		repo, loading, stash, clean bool
-		staged                      bool
+		staged, conflicted          bool
 		presence                    LFSPresence
 		tab                         MiddleTab
 	}
@@ -421,6 +508,7 @@ func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Acti
 				key.diff = vm.CurrentDiff
 			}
 			key.presence, key.staged = vm.LFSDiffLocalPresence, vm.SelectedFileStaged
+			key.conflicted = isConflictedDiff(*vm, vm.CurrentDiff)
 		} else if key.repo && key.tab == TabChanges && !key.stash && len(vm.Changes) == 0 {
 			key.clean = true
 			key.cleanBranch = vm.SelectedRepo.Branch
@@ -434,7 +522,7 @@ func liveDiffView(read func() *ViewModel, palette func() theme.Palette, act Acti
 			gapRevision, gapDiff = key.revision, key.diff
 			gaps.Set(map[int]gapExpansion{})
 		}
-		diffView(key.palette, *ui.Untrack(read), act, read, tableSheet, tableRaw, gaps, diffCtx)
+		diffView(key.palette, *ui.Untrack(read), act, read, tableSheet, tableRaw, gaps, diffCtx, splitState)
 	})
 }
 

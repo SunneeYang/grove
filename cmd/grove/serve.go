@@ -130,6 +130,7 @@ type FileDiffDTO struct {
 	Kind         model.DiffKind           `json:"Kind"`
 	Image        *ImageDiffDTO            `json:"Image,omitempty"`
 	Table        *model.TableDiff         `json:"Table,omitempty"`
+	Conflict     *model.ConflictDiff      `json:"Conflict,omitempty"`
 	Path         string                   `json:"Path"`
 	OldPath      string                   `json:"OldPath,omitempty"`
 	Status       string                   `json:"Status,omitempty"`
@@ -1132,6 +1133,7 @@ func (s *serveServer) toFileDiffDTO(d model.FileDiff, fullFile bool) (FileDiffDT
 	dto := FileDiffDTO{
 		Kind:         d.Kind,
 		Table:        d.Table,
+		Conflict:     d.Conflict,
 		Path:         d.Path,
 		OldPath:      d.OldPath,
 		Status:       d.Status,

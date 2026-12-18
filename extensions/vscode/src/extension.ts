@@ -558,17 +558,17 @@ export function activate(context: vscode.ExtensionContext): void {
         if (repos.length > 0) {
           void sidecar
             .request<
-              | Record<string, RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean }>
+              | Record<string, RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean; HasConflicts?: boolean }>
               | {
                   operations?: Record<
                     string,
-                    RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean }
+                    RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean; HasConflicts?: boolean }
                   >;
                 }
             >('repo.scanOperations', { paths: repos.map((r) => r.Path) })
             .then((opsRes) => {
               const rawOps = unwrapField<
-                Record<string, RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean }>
+                Record<string, RepoOperationKind | { Kind?: RepoOperationKind; InProgress?: boolean; HasConflicts?: boolean }>
               >(opsRes, 'operations');
               if (rawOps) {
                 const normalized: Record<string, RepoOperationKind> = {};
@@ -577,6 +577,8 @@ export function activate(context: vscode.ExtensionContext): void {
                     normalized[p] = v;
                   } else if (v && v.InProgress && v.Kind) {
                     normalized[p] = v.Kind;
+                  } else if (v && v.HasConflicts) {
+                    normalized[p] = 'conflict';
                   }
                 }
                 fleet.setOperations(normalized);

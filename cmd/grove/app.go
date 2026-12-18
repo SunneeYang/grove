@@ -437,6 +437,7 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.dialog != nil && m.dialog.kind == "results" {
 					m.dialog = nil
 				}
+				m.stage.mode, m.stage.focus = stageChanges, stageFiles
 				m.jumpFocus(paneStage)
 			}
 			switch m.stage.mode {
@@ -735,6 +736,14 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		return m.repoKey(k)
+	case "K":
+		if m.canSkipOperation() && !(m.focus == paneStage && m.stage.focus == stageDiff && m.stage.showTable()) {
+			if m.busy != "" || m.active.target() == "" {
+				return nil
+			}
+			return m.repoKey(k)
+		}
+		fallthrough
 	default:
 		switch m.focus {
 		case paneWorkspaces:
@@ -875,14 +884,55 @@ func (m *app) repoKey(k string) tea.Cmd {
 		}
 	case "C":
 		if m.data.op.InProgress {
+			if m.data.op.HasConflicts || len(m.data.op.ConflictFiles) > 0 {
+				m.setNotice("Resolve all conflicts before continuing.", nil)
+				return nil
+			}
 			return m.branchAction("Continuing operation…", nil, func(ctx context.Context) (model.BranchOpResult, error) {
 				return svc.Branch.ContinueOperation(ctx, path)
 			})
 		}
 		return m.stageKey(k)
+	case "K":
+		if m.canSkipOperation() {
+			expKind, expSHA := m.data.op.Kind, m.data.op.CurrentSHA
+			desc := "Drop the current commit from the sequence and continue?"
+			if expSHA != "" {
+				commitDesc := expSHA
+				if m.data.op.CurrentSubject != "" {
+					commitDesc += " · " + terminalText(m.data.op.CurrentSubject)
+				}
+				desc = "Skip commit " + commitDesc + " and continue? This drops the commit from the sequence."
+			}
+			d := &dialog{kind: "confirm", title: "Skip Commit", description: desc, destructive: true}
+			d.submit = func(d *dialog) tea.Cmd {
+				return m.branchAction("Skipping commit…", d, func(ctx context.Context) (model.BranchOpResult, error) {
+					liveOp, opErr := svc.Branch.OperationState(ctx, path)
+					if opErr != nil {
+						return model.BranchOpResult{}, fmt.Errorf("verify operation state: %w", opErr)
+					}
+					if !liveOp.InProgress || liveOp.Kind != expKind || liveOp.CurrentSHA != expSHA {
+						return model.BranchOpResult{}, fmt.Errorf("operation state changed; refreshed — please review again")
+					}
+					return svc.Branch.SkipOperation(ctx, path)
+				})
+			}
+			m.dialog = d
+		}
+		return nil
 	case "A":
 		if m.data.op.InProgress {
-			m.openConfirm("Abort "+string(m.data.op.Kind), "Abort the current Git operation?", true, "", func(ctx context.Context, _ bool) (string, error) {
+			expKind, expSHA := m.data.op.Kind, m.data.op.CurrentSHA
+			repoLabel := defaultText(m.active.repo.Name, path)
+			desc := fmt.Sprintf("Abort %s in %s? Unresolved conflict edits may be lost.", expKind, repoLabel)
+			m.openConfirm("Abort "+string(expKind), desc, true, "", func(ctx context.Context, _ bool) (string, error) {
+				liveOp, opErr := svc.Branch.OperationState(ctx, path)
+				if opErr != nil {
+					return "", fmt.Errorf("verify operation state: %w", opErr)
+				}
+				if !liveOp.InProgress || liveOp.Kind != expKind || liveOp.CurrentSHA != expSHA {
+					return "", fmt.Errorf("operation state changed; refreshed — please review again")
+				}
 				return "Operation aborted", svc.Branch.AbortOperation(ctx, path)
 			})
 			return nil
@@ -894,15 +944,31 @@ func (m *app) repoKey(k string) tea.Cmd {
 	return nil
 }
 
+func (m *app) hasConflictBanner() bool {
+	return m.data.op.InProgress || m.data.op.HasConflicts
+}
+
+func (m *app) canSkipOperation() bool {
+	return m.data.op.InProgress && (m.data.op.Kind == model.OpRebase || m.data.op.Kind == model.OpCherryPick || m.data.op.Kind == model.OpRevert)
+}
+
+func (m *app) isConflictedFile(f model.FileChange) bool {
+	return f.ConflictCode != "" || strings.Contains(f.Status, "U") || f.Status == "AA" || f.Status == "DD" || slices.Contains(m.data.op.ConflictFiles, f.Path)
+}
+
 func openMRURL(ctx context.Context, url string) error {
 	return workspace.OpenURL(ctx, url)
 }
 
 func (m *app) guardOperation() bool {
-	if !m.data.op.InProgress {
+	if !m.data.op.InProgress && !m.data.op.HasConflicts {
 		return false
 	}
-	m.setNotice("Finish or abort the current Git operation first.", nil)
+	if m.data.op.InProgress {
+		m.setNotice("Finish or abort the current Git operation first.", nil)
+	} else {
+		m.setNotice("Resolve existing conflicts first.", nil)
+	}
 	return true
 }
 

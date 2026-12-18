@@ -437,6 +437,7 @@ export interface FileChange {
   Path: string;
   OldPath: string;
   Status: string;
+  ConflictCode?: string;
   Staged: boolean;
   Additions: number;
   Deletions: number;
@@ -599,10 +600,60 @@ export interface SemanticDataDiff {
   Error: string;
 }
 
+export interface WordSpan {
+  Start: number;
+  End: number;
+}
+
+export interface ConflictCell {
+  LineNum: number;
+  Text: string;
+  Tokens?: HighlightToken[] | null;
+  WordSpans?: WordSpan[] | null;
+  Spacer?: boolean;
+}
+
+export interface ConflictAlignedRow {
+  Kind: 'context' | 'conflict' | string;
+  RegionIndex?: number;
+  Ours?: ConflictCell | null;
+  Theirs?: ConflictCell | null;
+}
+
+export interface ConflictRegion {
+  Index: number;
+  StartRow: number;
+  EndRow: number;
+  OursLines: number;
+  TheirsLines: number;
+}
+
+export interface ConflictSide {
+  Label?: string;
+  ShortSHA?: string;
+  BlobOID?: string;
+  ByteSize?: number;
+  Absent?: boolean;
+  IsBinary?: boolean;
+  NoTrailingNewline?: boolean;
+}
+
+export interface ConflictDiff {
+  Code?: string;
+  Ours?: ConflictSide;
+  Theirs?: ConflictSide;
+  Regions?: ConflictRegion[] | null;
+  Rows?: ConflictAlignedRow[] | null;
+  WorkingMarkers?: number;
+  TooLarge?: boolean;
+  SummaryOnly?: boolean;
+}
+
 export interface FileDiff {
   Kind: DiffKind;
   Image?: ImageDiff | null;
   Table?: TableDiff | null;
+  Conflict?: ConflictDiff | null;
   Path: string;
   OldPath: string;
   Status: string;
@@ -714,13 +765,21 @@ export interface LFSStatus {
   PointerCount: number;
 }
 
-export type RepoOperationKind = '' | 'merge' | 'rebase' | 'cherry-pick' | 'revert';
+export type RepoOperationKind = '' | 'merge' | 'rebase' | 'cherry-pick' | 'revert' | 'conflict';
+
+export type ConflictResolution = 'ours' | 'theirs' | 'resolved';
 
 export interface RepoOperationState {
   Kind: RepoOperationKind;
   InProgress: boolean;
   HasConflicts: boolean;
-  ConflictFiles?: string[];
+  ConflictFiles?: string[] | null;
+  CurrentSHA?: string;
+  CurrentSubject?: string;
+  HeadName?: string;
+  OntoSHA?: string;
+  OursLabel?: string;
+  TheirsLabel?: string;
 }
 
 export interface RebaseProgress {

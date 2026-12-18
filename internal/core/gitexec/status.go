@@ -117,8 +117,13 @@ func (s *Status) parseTracked(record string, fieldCount int, original string, nu
 		return err
 	}
 	if fields[0] == "u" {
+		switch fields[1] {
+		case "DD", "AU", "UD", "UA", "DU", "AA", "UU":
+		default:
+			return fmt.Errorf("invalid unmerged status %q", fields[1])
+		}
 		s.UnstagedCount++
-		s.Changes = append(s.Changes, model.FileChange{Path: path, Status: "U"})
+		s.Changes = append(s.Changes, model.FileChange{Path: path, Status: "U", ConflictCode: fields[1]})
 		return nil
 	}
 	for i, code := range []byte(fields[1]) {

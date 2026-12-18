@@ -919,3 +919,262 @@ func TestConfigHelpersAndFormatters(t *testing.T) {
 		t.Fatalf("FormatBytes = %q", got)
 	}
 }
+
+func TestConflictBannerResolveBarAndSkip(t *testing.T) {
+	s := makeFixtureState()
+	s.Changes = []mobile.Change{
+		{Path: "conflict.go", Unstaged: &model.FileChange{Path: "conflict.go", Status: "U", ConflictCode: "UU", Additions: 3}},
+		{Path: "other.go", Unstaged: &model.FileChange{Path: "other.go", Status: "M", Additions: 1}},
+	}
+	s.Operation = model.RepoOperationState{
+		InProgress:    false,
+		HasConflicts:  true,
+		ConflictFiles: []string{"conflict.go"},
+		OursLabel:     "Working Tree",
+		TheirsLabel:   "Stash",
+	}
+
+	var skipped int
+	var resolvedPath string
+	var resolvedKind model.ConflictResolution
+	act := mobile.Actions{
+		Skip: func(_ mobile.Target) { skipped++ },
+		ResolveConflict: func(_ mobile.Target, path string, res model.ConflictResolution) {
+			resolvedPath, resolvedKind = path, res
+		},
+	}
+
+	sig := ui.NewSignalFunc(s, nil)
+	st := views.NewUIState(true)
+	st.Tab.Set(views.TabChanges)
+	tt := ui.NewTester(func() {
+		views.Root(sig.Get, act, st, views.PlatformHooks{})
+	}, 390, 916)
+	tt.Frame()
+
+	// 1. Non-in-progress conflict (!InProgress && HasConflicts): banner visible without Continue/Skip/Abort.
+	if _, ok := tt.Find("Unresolved conflicts · 1"); !ok {
+		t.Fatal("missing Unresolved conflicts banner for non-in-progress conflict")
+	}
+	if _, ok := tt.Find("Continue operation"); ok {
+		t.Fatal("non-in-progress conflict must not show Continue button")
+	}
+	if _, ok := tt.Find("Skip operation"); ok {
+		t.Fatal("non-in-progress conflict must not show Skip button")
+	}
+	if _, ok := tt.Find("Abort operation"); ok {
+		t.Fatal("non-in-progress conflict must not show Abort button")
+	}
+
+	// Dedicated Conflicts section above Unstaged; Stage All (1) counts ONLY non-conflicted unstaged files!
+	if _, ok := tt.Find("Conflicts"); !ok {
+		t.Fatal("missing dedicated Conflicts section")
+	}
+	if _, ok := tt.Find("Stage All (1)"); !ok {
+		t.Fatal("expected Stage All (1) counting only non-conflicted other.go")
+	}
+	if _, ok := tt.Find("UU"); !ok {
+		t.Fatal("expected 2-letter UU conflict code on conflicted row")
+	}
+	if _, ok := tt.Find("Mark conflict.go resolved"); ok {
+		t.Fatal("conflicted row must not expose 1-tap Mark resolved quick button")
+	}
+
+	// Tapping trailing action opens Resolve Sheet (SheetFileMenu) without firing 1-tap resolve.
+	if err := tt.Click("Resolve conflict.go"); err != nil {
+		t.Fatalf("click Resolve conflict.go: %v", err)
+	}
+	tt.Frame()
+	if resolvedPath != "" {
+		t.Fatalf("trailing button resolved without confirmation: %q", resolvedPath)
+	}
+	if st.Sheet.Peek() != views.SheetFileMenu {
+		t.Fatalf("expected SheetFileMenu, got %v", st.Sheet.Peek())
+	}
+	// Choosing Use Ours… pushes SheetResolveConfirm before writing!
+	if err := tt.Click("Use Ours…"); err != nil {
+		t.Fatalf("click Use Ours… in resolve sheet: %v", err)
+	}
+	tt.Frame()
+	if st.Sheet.Peek() != views.SheetResolveConfirm {
+		t.Fatalf("expected SheetResolveConfirm, got %v", st.Sheet.Peek())
+	}
+	if resolvedPath != "" {
+		t.Fatal("Use Ours resolved before confirmation sheet submit")
+	}
+	if err := tt.Click("Use Ours · MacBook Pro"); err != nil {
+		t.Fatalf("confirm Use Ours: %v", err)
+	}
+	tt.Frame()
+	if resolvedPath != "conflict.go" || resolvedKind != model.ConflictOurs {
+		t.Fatalf("confirmed resolve = (%q, %q)", resolvedPath, resolvedKind)
+	}
+
+	// 2. Rebase conflict: Skip opens SheetSkipConfirm (NOT 1-tap act.Skip!).
+	sRebase := s
+	sRebase.Operation = model.RepoOperationState{
+		Kind:           model.OpRebase,
+		InProgress:     true,
+		HasConflicts:   true,
+		ConflictFiles:  []string{"conflict.go"},
+		CurrentSHA:     "deadbee",
+		CurrentSubject: "feat: retry",
+		OursLabel:      "main",
+		TheirsLabel:    "topic",
+	}
+	sig.Set(sRebase)
+	tt.Frame()
+	if err := tt.Click("Skip operation"); err != nil {
+		t.Fatalf("click Skip operation: %v", err)
+	}
+	tt.Frame()
+	if skipped != 0 || st.Sheet.Peek() != views.SheetSkipConfirm {
+		t.Fatalf("expected SheetSkipConfirm without immediate skip, got skipped=%d sheet=%v", skipped, st.Sheet.Peek())
+	}
+	if err := tt.Click("Skip Commit · MacBook Pro"); err != nil {
+		t.Fatalf("confirm Skip Commit: %v", err)
+	}
+	tt.Frame()
+	if skipped != 1 {
+		t.Fatalf("Skip calls = %d, want 1", skipped)
+	}
+
+	// 3. Mobile conflict diff renders Summary | Ours | Theirs pill tabs (NO 3-Way!) and bottom Resolve file… button.
+	sDiff := sRebase
+	sDiff.File = mobile.File{Path: "conflict.go"}
+	sDiff.Diff = makeCodeDiff()
+	sDiff.Diff.Path = "conflict.go"
+	sDiff.Diff.Status = "U"
+	sDiff.Diff.Conflict = &model.ConflictDiff{
+		Code:           "UU",
+		Ours:           model.ConflictSide{Label: "main", ShortSHA: "1111111", BlobOID: "oid-1", ByteSize: 32},
+		Theirs:         model.ConflictSide{Label: "topic", ShortSHA: "2222222", BlobOID: "oid-2", ByteSize: 36},
+		Regions:        []model.ConflictRegion{{Index: 1, StartRow: 0, EndRow: 1, OursLines: 1, TheirsLines: 1}},
+		Rows:           []model.ConflictAlignedRow{{Kind: "conflict", RegionIndex: 1, Ours: &model.ConflictCell{LineNum: 1, Text: "x := 1"}, Theirs: &model.ConflictCell{LineNum: 1, Text: "x := 2"}}},
+		WorkingMarkers: 1,
+	}
+	sig.Set(sDiff)
+	tt.Frame()
+	if _, ok := tt.Find("Conflict tab Summary"); !ok {
+		t.Fatal("missing Summary conflict pill tab")
+	}
+	if _, ok := tt.Find("Conflict tab Ours"); !ok {
+		t.Fatal("missing Ours conflict pill tab")
+	}
+	if _, ok := tt.Find("Conflict tab Theirs"); !ok {
+		t.Fatal("missing Theirs conflict pill tab")
+	}
+	if _, ok := tt.Find("3-Way"); ok {
+		t.Fatal("mobile conflict view must not render 3-Way")
+	}
+	if _, ok := tt.Find("Discard hunk #1"); ok {
+		t.Fatal("conflicted diff must hide Discard hunk button")
+	}
+	// Tap Resolve file… bottom button -> opens SheetFileMenu with Marker Guard ("Stage with markers…").
+	if err := tt.Click("Resolve file…"); err != nil {
+		t.Fatalf("click Resolve file…: %v", err)
+	}
+	tt.Frame()
+	if _, ok := tt.Find("Stage with markers…"); !ok {
+		t.Fatal("expected Marker Guard 'Stage with markers…' when WorkingMarkers > 0")
+	}
+	if err := tt.Click("Use Theirs…"); err != nil {
+		t.Fatalf("click Use Theirs…: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Use Theirs · MacBook Pro"); err != nil {
+		t.Fatalf("confirm Use Theirs: %v", err)
+	}
+	tt.Frame()
+	if resolvedPath != "conflict.go" || resolvedKind != model.ConflictTheirs {
+		t.Fatalf("diff sheet resolve = (%q, %q)", resolvedPath, resolvedKind)
+	}
+
+	// 4. P1 #2: Unverified binary conflict disables resolution actions BOTH from Diff AND from Changes list menu (Diff == nil)!
+	resolvedPath, resolvedKind = "", ""
+	sBinList := sRebase
+	sBinList.Changes = []mobile.Change{
+		{
+			Path:            "blob.bin",
+			Unstaged:        &model.FileChange{Path: "blob.bin", Status: "U", ConflictCode: "UU"},
+			UnstagedProblem: "binary",
+		},
+	}
+	sBinList.File = mobile.File{}
+	sBinList.Diff = nil
+	sig.Set(sBinList)
+	tt.Frame()
+	if err := tt.Click("File actions for blob.bin"); err != nil {
+		t.Fatalf("open File actions for blob.bin with Diff==nil: %v", err)
+	}
+	tt.Frame()
+	if _, ok := tt.Find("Binary conflicts must be resolved on desktop."); !ok {
+		t.Fatal("expected binary conflict desktop explanation in list File actions sheet when Diff==nil")
+	}
+	_ = tt.Click("Use Ours…")
+	tt.Frame()
+	if st.Sheet.Peek() != views.SheetFileMenu || resolvedPath != "" {
+		t.Fatalf("binary conflict Use Ours from list menu must stay disabled, sheet=%v resolved=%q", st.Sheet.Peek(), resolvedPath)
+	}
+	st.CloseAllSheets()
+	tt.Frame()
+
+	sBin := sRebase
+	sBin.Changes = []mobile.Change{
+		{Path: "blob.bin", Unstaged: &model.FileChange{Path: "blob.bin", Status: "U", ConflictCode: "UU", IsBinary: true}},
+	}
+	sBin.File = mobile.File{Path: "blob.bin"}
+	sBin.Diff = &model.FileDiff{
+		Path:     "blob.bin",
+		Status:   "U",
+		IsBinary: true,
+		Conflict: &model.ConflictDiff{
+			Code:        "UU",
+			SummaryOnly: true,
+			Ours:        model.ConflictSide{Label: "main", IsBinary: true, ByteSize: 128},
+			Theirs:      model.ConflictSide{Label: "topic", IsBinary: true, ByteSize: 256},
+		},
+	}
+	sig.Set(sBin)
+	tt.Frame()
+	if err := tt.Click("Resolve file…"); err != nil {
+		t.Fatalf("click Resolve file… on binary conflict: %v", err)
+	}
+	tt.Frame()
+	if _, ok := tt.Find("Binary conflicts must be resolved on desktop."); !ok {
+		t.Fatal("expected binary conflict desktop explanation in resolve sheet")
+	}
+	_ = tt.Click("Use Ours…")
+	tt.Frame()
+	if st.Sheet.Peek() != views.SheetFileMenu || resolvedPath != "" {
+		t.Fatalf("binary conflict Use Ours must stay disabled, sheet=%v resolved=%q", st.Sheet.Peek(), resolvedPath)
+	}
+	st.CloseAllSheets()
+	tt.Frame()
+
+	// 5. P1 #3: Changing Target.Head while SheetSkipConfirm is open disables Skip confirmation!
+	sSkipDrift := sRebase
+	sSkipDrift.File = mobile.File{}
+	sSkipDrift.Diff = nil
+	sig.Set(sSkipDrift)
+	tt.Frame()
+	if err := tt.Click("Skip operation"); err != nil {
+		t.Fatalf("open SheetSkipConfirm: %v", err)
+	}
+	tt.Frame()
+	if st.Sheet.Peek() != views.SheetSkipConfirm {
+		t.Fatalf("expected SheetSkipConfirm, got %v", st.Sheet.Peek())
+	}
+	sSkipDrift2 := sSkipDrift
+	sSkipDrift2.Target.Head = "new-head-sha-9999"
+	sig.Set(sSkipDrift2)
+	tt.Frame()
+	if _, ok := tt.Find("Repository state changed. Reopen to confirm."); !ok {
+		t.Fatal("expected drift notice on SheetSkipConfirm after Target.Head changed")
+	}
+	_ = tt.Click("Skip Commit · MacBook Pro")
+	tt.Frame()
+	if skipped != 1 {
+		t.Fatalf("drifted SheetSkipConfirm must not fire act.Skip (got %d calls, want 1)", skipped)
+	}
+}

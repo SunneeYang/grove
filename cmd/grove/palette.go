@@ -30,8 +30,21 @@ func (m *app) paletteActions() []paletteAction {
 	if m.active.target() != "" {
 		if m.data.op.InProgress {
 			actions = append(actions,
-				pal("Repo", "Continue Git operation", "C", ""),
+				pal("Repo", "Continue Git operation", "C", ""))
+			if m.canSkipOperation() {
+				actions = append(actions, pal("Repo", "Skip current commit", "K", ""))
+			}
+			actions = append(actions,
 				pal("Repo", "Abort Git operation", "A", ""))
+		}
+		if m.stage.mode == stageChanges {
+			if f, ok := m.stage.file(); ok && m.isConflictedFile(f) {
+				actions = append(actions,
+					pal("Conflict", "Accept Ours (Current)", "m", "files"),
+					pal("Conflict", "Accept Theirs (Incoming)", "t", "files"),
+					pal("Conflict", "Mark Conflict Resolved", "Space", "files"),
+				)
+			}
 		}
 		actions = append(actions,
 			pal("Repo", "Refresh repository", "R", "refresh"),

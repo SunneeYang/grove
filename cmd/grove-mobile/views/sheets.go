@@ -154,6 +154,10 @@ func sheetTitle(kind SheetKind, state mobile.State, st *UIState) string {
 		return "Discard this hunk?"
 	case SheetAbortConfirm:
 		return "Abort Git operation?"
+	case SheetSkipConfirm:
+		return "Skip current commit?"
+	case SheetResolveConfirm:
+		return "Confirm Conflict Resolution"
 	case SheetPushConfirm:
 		return "Confirm Push"
 	case SheetPullConfirm:
@@ -313,6 +317,10 @@ func renderSheetContent(p theme.Palette, read func() mobile.State, act mobile.Ac
 			renderDiscardHunkConfirmSheet(p, read, st, state, act, hooks)
 		case SheetAbortConfirm:
 			renderAbortConfirmSheet(p, st, state, act)
+		case SheetSkipConfirm:
+			renderSkipConfirmSheet(p, st, state, act)
+		case SheetResolveConfirm:
+			renderResolveConfirmSheet(p, st, state, act)
 		case SheetPushConfirm:
 			renderPushConfirmSheet(p, st, state, act)
 		case SheetPullConfirm:
@@ -902,6 +910,29 @@ func renderPullConfirmSheet(p theme.Palette, st *UIState, state mobile.State, ac
 	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 
+func unverifiedConflictReason(filePath string, c mobile.Change, diff *model.FileDiff) string {
+	switch c.UnstagedProblem {
+	case "binary":
+		return "Binary conflicts must be resolved on desktop."
+	case "":
+		// fall through to diff / FileChange checks
+	default:
+		return "File cannot be verified on mobile; resolve on desktop."
+	}
+	if diff != nil && diff.Path == filePath {
+		if diff.Image != nil || diff.Table != nil {
+			return ""
+		}
+		if diff.IsBinary || (diff.Conflict != nil && (diff.Conflict.Ours.IsBinary || diff.Conflict.Theirs.IsBinary)) {
+			return "Binary conflicts must be resolved on desktop."
+		}
+	}
+	if c.Unstaged != nil && c.Unstaged.IsBinary {
+		return "Binary conflicts must be resolved on desktop."
+	}
+	return ""
+}
+
 func renderFileMenuSheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
 	target := st.CapturedTarget
 	filePath := st.SheetFilePath
@@ -909,28 +940,81 @@ func renderFileMenuSheet(p theme.Palette, st *UIState, state mobile.State, act m
 	ui.Text(filePath).Style(s.Font(theme.FontMono), s.FontSize(12), s.TextColor(p.TextPrimary))
 
 	c, _, ok := ChangeByPath(state.Changes, filePath)
-	writeOff := !state.CanWrite || state.Busy != "" || state.Target.Key != target.Key || state.File.Commit != ""
+	writeOff := !state.CanWrite || state.Busy != "" || state.Target != target || state.File.Commit != ""
+	isConflicted := IsConflictedChange(state, filePath)
 
-	// Expose BOTH Stage remaining AND Unstage for partially staged files!
-	if ok && c.Unstaged != nil {
-		stageLabel := "Stage File"
-		if c.Staged != nil {
-			stageLabel = "Stage Remaining Changes"
+	if isConflicted {
+		blockReason := unverifiedConflictReason(filePath, c, state.Diff)
+		resolveOff := writeOff || act.ResolveConflict == nil || blockReason != ""
+		if blockReason != "" {
+			ui.Text(blockReason).Style(
+				s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(p.Modified),
+			)
 		}
-		sheetItemRow(p, icCheck, stageLabel, "", false, false, writeOff, nil, func() {
-			if act.Stage != nil {
-				act.Stage(target, filePath, false)
-			}
-			st.CloseAllSheets()
+		var conflict *model.ConflictDiff
+		if state.Diff != nil && state.Diff.Path == filePath {
+			conflict = state.Diff.Conflict
+		}
+		code := mobileConflictCode(c, conflict)
+		oursOID, theirsOID := "", ""
+		if conflict != nil {
+			oursOID, theirsOID = conflict.Ours.BlobOID, conflict.Theirs.BlobOID
+		}
+		pushResolveConfirm := func(res model.ConflictResolution) {
+			st.SheetResolvePath = filePath
+			st.SheetResolveKind = res
+			st.SheetResolveCode = code
+			st.SheetResolveOursOID = oursOID
+			st.SheetResolveTheirsOID = theirsOID
+			st.SheetResolveOpKind = state.Operation.Kind
+			st.SheetResolveOpSHA = state.Operation.CurrentSHA
+			st.PushSheet(SheetResolveConfirm, target)
+		}
+
+		oursMeta := mobileConflictAction(state, filePath, c, conflict, model.ConflictOurs)
+		theirsMeta := mobileConflictAction(state, filePath, c, conflict, model.ConflictTheirs)
+		markMeta := mobileConflictAction(state, filePath, c, conflict, model.ConflictMarkResolved)
+
+		sheetItemRow(p, icCheck, oursMeta.title, oursMeta.subtitle, false, oursMeta.danger, resolveOff, nil, func() {
+			pushResolveConfirm(model.ConflictOurs)
 		})
-	}
-	if ok && c.Staged != nil {
-		sheetItemRow(p, icMinus, "Unstage File", "", false, false, writeOff, nil, func() {
-			if act.Stage != nil {
-				act.Stage(target, filePath, true)
-			}
-			st.CloseAllSheets()
+		sheetItemRow(p, icCheck, theirsMeta.title, theirsMeta.subtitle, false, theirsMeta.danger, resolveOff, nil, func() {
+			pushResolveConfirm(model.ConflictTheirs)
 		})
+		if conflict != nil && conflict.WorkingMarkers == 0 {
+			sheetItemRow(p, icCheck, markMeta.title, markMeta.subtitle, true, false, resolveOff, nil, func() {
+				if act.ResolveConflict != nil {
+					act.ResolveConflict(target, filePath, model.ConflictMarkResolved)
+				}
+				st.CloseAllSheets()
+			})
+		} else {
+			sheetItemRow(p, icWarn, markMeta.title, markMeta.subtitle, false, true, resolveOff, nil, func() {
+				pushResolveConfirm(model.ConflictMarkResolved)
+			})
+		}
+	} else {
+		// Expose BOTH Stage remaining AND Unstage for partially staged files!
+		if ok && c.Unstaged != nil {
+			stageLabel := "Stage File"
+			if c.Staged != nil {
+				stageLabel = "Stage Remaining Changes"
+			}
+			sheetItemRow(p, icCheck, stageLabel, "", false, false, writeOff, nil, func() {
+				if act.Stage != nil {
+					act.Stage(target, filePath, false)
+				}
+				st.CloseAllSheets()
+			})
+		}
+		if ok && c.Staged != nil {
+			sheetItemRow(p, icMinus, "Unstage File", "", false, false, writeOff, nil, func() {
+				if act.Stage != nil {
+					act.Stage(target, filePath, true)
+				}
+				st.CloseAllSheets()
+			})
+		}
 	}
 
 	canDiscard, discardReason := CanDiscardChange(state, c)
@@ -1105,13 +1189,116 @@ func renderAbortConfirmSheet(p theme.Palette, st *UIState, state mobile.State, a
 	ui.Text(fmt.Sprintf("Abort %s on %s? Manual conflict resolutions will be lost. This can't be undone.", opName, hostName)).Style(
 		s.FontSize(13), s.TextColor(p.TextSecondary),
 	)
-	disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != capturedTarget.Key || !state.Operation.InProgress
+	drifted := state.Target != capturedTarget || !state.Operation.InProgress ||
+		(st.SheetOpKind != "" && state.Operation.Kind != st.SheetOpKind) ||
+		(st.SheetOpSHA != "" && state.Operation.CurrentSHA != st.SheetOpSHA)
+	if drifted {
+		ui.Text("Repository state changed. Reopen to confirm.").Style(s.FontSize(12.5), s.TextColor(p.Danger))
+	}
+	disabled := !state.CanWrite || state.Busy != "" || drifted
 	dangerBtn(p, "Abort · "+hostName, disabled, func() {
 		if act.Abort != nil {
 			act.Abort(capturedTarget)
 		}
 		st.CloseAllSheets()
 	}).Style(s.Width(s.Fill))
+	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
+}
+
+func renderSkipConfirmSheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
+	capturedTarget := st.CapturedTarget
+	targetContextCard(p, state, capturedTarget)
+	hostName := HostDisplayName(HostByID(state.Hosts, capturedTarget.Key.HostID))
+	if state.Operation.CurrentSHA != "" {
+		commitLine := state.Operation.CurrentSHA
+		if state.Operation.CurrentSubject != "" {
+			commitLine += " · " + state.Operation.CurrentSubject
+		}
+		ui.Text(commitLine).Style(
+			s.Font(theme.FontMono), s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary),
+		)
+	}
+	ui.Text(fmt.Sprintf("Skip this commit on %s and continue? The commit's changes will be dropped from the sequence.", hostName)).Style(
+		s.FontSize(13), s.TextColor(p.TextSecondary),
+	)
+	canSkip := state.Operation.InProgress && (state.Operation.Kind == model.OpRebase || state.Operation.Kind == model.OpCherryPick || state.Operation.Kind == model.OpRevert)
+	drifted := state.Target != capturedTarget || !canSkip ||
+		(st.SheetOpKind != "" && state.Operation.Kind != st.SheetOpKind) ||
+		(st.SheetOpSHA != "" && state.Operation.CurrentSHA != st.SheetOpSHA)
+	if drifted {
+		ui.Text("Repository state changed. Reopen to confirm.").Style(s.FontSize(12.5), s.TextColor(p.Danger))
+	}
+	disabled := !state.CanWrite || state.Busy != "" || drifted || act.Skip == nil
+	dangerBtn(p, "Skip Commit · "+hostName, disabled, func() {
+		if act.Skip != nil {
+			act.Skip(capturedTarget)
+		}
+		st.CloseAllSheets()
+	}).Style(s.Width(s.Fill))
+	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
+}
+
+func renderResolveConfirmSheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
+	capturedTarget := st.CapturedTarget
+	filePath := st.SheetResolvePath
+	res := st.SheetResolveKind
+	targetContextCard(p, state, capturedTarget)
+	hostName := HostDisplayName(HostByID(state.Hosts, capturedTarget.Key.HostID))
+
+	c, _, ok := ChangeByPath(state.Changes, filePath)
+	var conflict *model.ConflictDiff
+	if state.Diff != nil && state.Diff.Path == filePath {
+		conflict = state.Diff.Conflict
+	}
+	liveCode := mobileConflictCode(c, conflict)
+
+	drifted := state.Target != capturedTarget ||
+		!ok ||
+		!IsConflictedChange(state, filePath) ||
+		liveCode != st.SheetResolveCode ||
+		state.Operation.Kind != st.SheetResolveOpKind ||
+		state.Operation.CurrentSHA != st.SheetResolveOpSHA
+	if !drifted && (st.SheetResolveOursOID != "" || st.SheetResolveTheirsOID != "") {
+		if conflict == nil || conflict.Ours.BlobOID != st.SheetResolveOursOID || conflict.Theirs.BlobOID != st.SheetResolveTheirsOID {
+			drifted = true
+		}
+	}
+
+	ui.Text(filePath).Style(s.Font(theme.FontMono), s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary))
+	if drifted {
+		ui.Text("Repository state changed. Reopen to confirm.").Style(
+			s.FontSize(13), s.TextColor(p.Danger),
+		)
+		secondaryBtn(p, "Close", false, st.CloseAllSheets).Style(s.Width(s.Fill))
+		return
+	}
+	if blockReason := unverifiedConflictReason(filePath, c, state.Diff); blockReason != "" {
+		ui.Text(blockReason).Style(
+			s.FontSize(13), s.TextColor(p.Modified),
+		)
+		secondaryBtn(p, "Close", false, st.CloseAllSheets).Style(s.Width(s.Fill))
+		return
+	}
+
+	meta := mobileConflictAction(state, filePath, c, conflict, res)
+	ui.Text(meta.consequence).Style(s.FontSize(13), s.TextColor(p.TextSecondary))
+	disabled := !state.CanWrite || state.Busy != "" || state.File.Commit != "" || act.ResolveConflict == nil
+	btnLabel := meta.confirmVerb + " · " + hostName
+	if meta.danger {
+		dangerBtn(p, btnLabel, disabled, func() {
+			if act.ResolveConflict != nil {
+				act.ResolveConflict(capturedTarget, filePath, res)
+			}
+			st.CloseAllSheets()
+		}).Style(s.Width(s.Fill))
+	} else {
+		primaryBtn(p, btnLabel, disabled, func() {
+			if act.ResolveConflict != nil {
+				act.ResolveConflict(capturedTarget, filePath, res)
+			}
+			st.CloseAllSheets()
+		}).Style(s.Width(s.Fill))
+	}
 	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 

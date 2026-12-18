@@ -47,7 +47,8 @@ func changesView(p theme.Palette, st *UIState, state mobile.State, act mobile.Ac
 		conflictBanner(p, st, state, act)
 	}
 
-	unstagedFiles, stagedFiles := SplitDesktopChanges(state.Changes)
+	conflictFiles, unstagedFiles, stagedFiles := SplitDesktopChangesWithConflicts(state)
+	totalConflicts := len(conflictFiles)
 	totalStaged := len(stagedFiles)
 	totalUnstaged := len(unstagedFiles)
 	// Never enable working-tree Stage/Discard/Commit while a read-only history file is still clearing.
@@ -80,11 +81,19 @@ func changesView(p theme.Palette, st *UIState, state mobile.State, act mobile.Ac
 					return
 				}
 
+				// Dedicated Conflicts section above Unstaged so Unstaged & Stage All (M) only count/stage non-conflicted files!
+				if totalConflicts > 0 {
+					sectionBar(p, "Conflicts", totalConflicts, nil)
+					for _, c := range conflictFiles {
+						renderChangeRow(p, st, state, act, hooks, c, false, unfolded)
+					}
+				}
+
 				// Match the desktop order: unstaged above staged.
 				// Section header counts ALWAYS match bulk action button counts!
 				if len(unstagedFiles) > 0 {
 					sectionBar(p, "Unstaged", totalUnstaged, func() {
-						bulkActionBtn(p, fmt.Sprintf("Stage All (%d)", totalUnstaged), writeDisabled, func() {
+						bulkActionBtn(p, fmt.Sprintf("Stage All (%d)", totalUnstaged), writeDisabled || totalUnstaged == 0, func() {
 							hooks.light()
 							if act.StageAll != nil {
 								act.StageAll(state.Target, false)
@@ -114,7 +123,7 @@ func changesView(p theme.Palette, st *UIState, state mobile.State, act mobile.Ac
 
 	// Compact sticky bottom commit bar (hidden on clean worktree; Unfolded uses right-pane inline Commit Dock).
 	if !unfolded && len(state.Changes) > 0 {
-		canOpenCommit := !writeDisabled && (totalStaged > 0 || state.CanAmend)
+		canOpenCommit := !writeDisabled && !state.Operation.InProgress && !state.Operation.HasConflicts && (totalStaged > 0 || state.CanAmend)
 		ui.Row().Label("Commit bar").Style(
 			s.Width(s.Fill), s.MinHeight(60), s.Padding(8, 14), s.Gap(10),
 			s.Align(s.Center), s.Justify(s.SpaceBetween), s.NoShrink(true),
@@ -198,14 +207,31 @@ func renderChangeRow(p theme.Palette, st *UIState, state mobile.State, act mobil
 	} else {
 		fc = c.Unstaged
 	}
+	isConflicted := !inStagedSection && isConflictedChangeItem(c)
 	adds, dels, isBin := 0, 0, false
 	stChar := "M"
+	stCol := p.Modified
+	var badgeWidth float32 = 14
 	if fc != nil {
 		adds, dels, isBin = fc.Additions, fc.Deletions, fc.IsBinary
-		if fc.Status == "?" || fc.Status == "??" {
-			stChar = "?"
-		} else if len(fc.Status) > 0 {
-			stChar = fc.Status[:1]
+		if isConflicted {
+			code := mobileConflictCode(c, nil)
+			if isBin {
+				stChar = "BN"
+			} else if code != "" {
+				stChar = code
+			} else {
+				stChar = "U"
+			}
+			stCol = mobileConflictCodeColor(p, code, isBin)
+			badgeWidth = 22
+		} else {
+			if fc.Status == "?" || fc.Status == "??" {
+				stChar = "?"
+			} else if len(fc.Status) > 0 {
+				stChar = fc.Status[:1]
+			}
+			stCol = statusTypeColor(p, stChar)
 		}
 	}
 
@@ -244,8 +270,8 @@ func renderChangeRow(p theme.Palette, st *UIState, state mobile.State, act mobil
 			s.Align(s.Center), s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)),
 		).Children(func() {
 			ui.Text(stChar).Style(
-				s.Width(14), s.Font(theme.FontMono), s.FontSize(12), s.FontWeight(s.Bold),
-				s.TextColor(statusTypeColor(p, stChar)), s.NoShrink(true),
+				s.Width(badgeWidth), s.Font(theme.FontMono), s.FontSize(12), s.FontWeight(s.Bold),
+				s.TextColor(stCol), s.NoShrink(true),
 			)
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 				nameCol := p.TextPrimary
@@ -289,16 +315,23 @@ func renderChangeRow(p theme.Palette, st *UIState, state mobile.State, act mobil
 			st.OpenSheet(SheetFileMenu, state.Target)
 		})
 
-		// Trailing 44dp stage / unstage quick toggle button
+		// Trailing 44dp stage / unstage / resolve-sheet button (NEVER 1-tap blind resolve on conflicts!)
 		actionLabel := "Stage " + base
-		if inStagedSection {
+		if isConflicted {
+			actionLabel = "Resolve " + base
+		} else if inStagedSection {
 			actionLabel = "Unstage " + base
 		} else if partial {
 			actionLabel = "Stage remaining changes in " + base
 		}
-		disabled := !state.CanWrite || state.Busy != "" || state.File.Commit != ""
+		disabled := !state.CanWrite || state.Busy != "" || state.File.Commit != "" || (isConflicted && act.ResolveConflict == nil)
 		ui.ButtonBase().Label(actionLabel).Disabled(disabled).OnClick(func() {
 			hooks.light()
+			if isConflicted {
+				st.SheetFilePath = c.Path
+				st.OpenSheet(SheetFileMenu, state.Target)
+				return
+			}
 			if act.Stage != nil {
 				act.Stage(state.Target, c.Path, inStagedSection)
 			}
@@ -308,7 +341,9 @@ func renderChangeRow(p theme.Palette, st *UIState, state mobile.State, act mobil
 		).Children(func() {
 			boxBg, boxBorder, icCol := s.Transparent, p.BorderStrong, p.TextSecondary
 			ic := icPlus
-			if inStagedSection {
+			if isConflicted {
+				boxBg, boxBorder, icCol, ic = p.BannerWarnBg, p.BannerWarnBorder, p.Modified, icWarn
+			} else if inStagedSection {
 				boxBg, boxBorder, icCol, ic = p.AccentSubtle, s.Transparent, p.Accent, icCheck
 			}
 			ui.Box().Style(
@@ -322,8 +357,9 @@ func renderChangeRow(p theme.Palette, st *UIState, state mobile.State, act mobil
 }
 
 func conflictBanner(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
+	op := state.Operation
 	opName := "Git operation"
-	switch state.Operation.Kind {
+	switch op.Kind {
 	case model.OpMerge:
 		opName = "Merge"
 	case model.OpRebase:
@@ -333,40 +369,86 @@ func conflictBanner(p theme.Palette, st *UIState, state mobile.State, act mobile
 	case model.OpRevert:
 		opName = "Revert"
 	}
-	msg := opName + " in progress"
-	if n := len(state.Operation.ConflictFiles); n > 0 {
-		msg = fmt.Sprintf("%s · Conflicted files: %d", opName, n)
+	isReady := op.InProgress && !op.HasConflicts && len(op.ConflictFiles) == 0
+	var msg string
+	if !op.InProgress {
+		msg = "Unresolved conflicts"
+		if n := len(op.ConflictFiles); n > 0 {
+			msg = fmt.Sprintf("Unresolved conflicts · %d", n)
+		}
+	} else {
+		msg = opName + " in progress"
+		if n := len(op.ConflictFiles); n > 0 {
+			msg = fmt.Sprintf("%s · %d unresolved", opName, n)
+		} else if isReady {
+			msg = opName + " · Ready to continue"
+		}
+		if op.CurrentSHA != "" {
+			commitPart := op.CurrentSHA
+			if op.CurrentSubject != "" {
+				commitPart += " " + op.CurrentSubject
+			}
+			msg += " · " + commitPart
+		}
 	}
 	disabled := !state.CanWrite || state.Busy != "" || state.File.Commit != ""
+	canSkip := op.InProgress && (op.Kind == model.OpRebase || op.Kind == model.OpCherryPick || op.Kind == model.OpRevert)
+
+	bannerBg, bannerBorder, bannerFg, bannerIc, bannerIcCol := p.BannerWarnBg, p.BannerWarnBorder, p.BannerWarnText, icWarn, p.Modified
+	if isReady {
+		bannerBg, bannerBorder, bannerFg, bannerIc, bannerIcCol = p.AddedBg, p.Added, p.Added, icCheck, p.Added
+	}
 
 	ui.Row().Style(
 		s.Width(s.Fill), s.MinHeight(46), s.Padding(6, 12), s.Gap(8), s.Wrap(true),
 		s.Align(s.Center), s.NoShrink(true),
-		s.Background(p.BannerWarnBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BannerWarnBorder),
+		s.Background(bannerBg), s.BorderWidth(0, 0, 1, 0), s.BorderColor(bannerBorder),
 	).Children(func() {
-		icWarn.at(16, p.Modified)
+		bannerIc.at(16, bannerIcCol)
 		ui.Text(msg).Style(
 			s.Grow(1), s.MinWidth(0), s.FontSize(12), s.FontWeight(s.Medium),
-			s.TextColor(p.BannerWarnText), s.MaxLines(2), s.Ellipsis("…"),
+			s.TextColor(bannerFg), s.MaxLines(2), s.Ellipsis("…"),
 		)
-		ui.ButtonBase().Label("Continue operation").Disabled(disabled || state.Operation.HasConflicts).OnClick(func() {
+		if !op.InProgress {
+			return
+		}
+		continueBg, continueFg := p.BgControl, p.TextMuted
+		if isReady {
+			continueBg, continueFg = p.Accent, p.AccentText
+		}
+		ui.ButtonBase().Label("Continue operation").Disabled(disabled || op.HasConflicts).OnClick(func() {
 			if act.Continue != nil {
 				act.Continue(state.Target)
 			}
 		}).Style(
 			s.MinHeight(36), s.Padding(0, 10), s.Radius(6), s.Align(s.Center), s.Justify(s.Center),
-			s.Background(p.AccentSubtle), s.Disabled(s.Opacity(0.4)),
+			s.Background(continueBg), s.Disabled(s.Opacity(0.45)),
 		).Children(func() {
-			ui.Text("Continue").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.Accent))
+			ui.Text("Continue").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(continueFg))
 		})
+		if canSkip {
+			// Safety confirmation: Skip MUST open SheetSkipConfirm rather than executing on 1 tap!
+			ui.ButtonBase().Label("Skip operation").Disabled(disabled || act.Skip == nil).OnClick(func() {
+				st.SheetOpKind = op.Kind
+				st.SheetOpSHA = op.CurrentSHA
+				st.OpenSheet(SheetSkipConfirm, state.Target)
+			}).Style(
+				s.MinHeight(36), s.Padding(0, 10), s.Radius(6), s.Align(s.Center), s.Justify(s.Center),
+				s.Background(p.BgControl), s.Disabled(s.Opacity(0.4)),
+			).Children(func() {
+				ui.Text("Skip…").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary))
+			})
+		}
 		// Safety confirmation: Abort MUST open SheetAbortConfirm rather than executing on 1 tap!
 		ui.ButtonBase().Label("Abort operation").Disabled(disabled).OnClick(func() {
+			st.SheetOpKind = op.Kind
+			st.SheetOpSHA = op.CurrentSHA
 			st.OpenSheet(SheetAbortConfirm, state.Target)
 		}).Style(
 			s.MinHeight(36), s.Padding(0, 10), s.Radius(6), s.Align(s.Center), s.Justify(s.Center),
 			s.Background(p.DangerBg), s.Disabled(s.Opacity(0.4)),
 		).Children(func() {
-			ui.Text("Abort").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.Danger))
+			ui.Text("Abort…").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.Danger))
 		})
 	})
 }

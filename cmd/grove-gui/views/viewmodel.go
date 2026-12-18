@@ -340,10 +340,11 @@ type ViewModel struct {
 	Tags              []model.TagInfo
 	BranchesLoading   bool
 	TagsLoading       bool
-	OperationState    model.RepoOperationState
-	RebaseStep        int
-	RebaseTotal       int
-	RepoOperations    map[string]model.RepoOperationKind
+	OperationState         model.RepoOperationState
+	RebaseStep             int
+	RebaseTotal            int
+	RepoOperations         map[string]model.RepoOperationKind
+	RepoOperationSummaries map[string]RepoOperationSummary
 	SyncRunning       bool
 	ActionDialog      *ActionDialog
 	Stashes           []model.StashItem
@@ -539,6 +540,18 @@ func (vm ViewModel) IsRepoExpanded(hostID, repoPath string) bool {
 	return false
 }
 
+// RepoOperationSummary stores per-worktree operation and conflict count metadata
+// for sidebar Graft Rail tinting, worktree badges, and collapsed rollup badges.
+// ConflictKnown is true only when HasConflicts/ConflictCount were verified from a
+// full OperationState (never guessed from a kind-only RepoOperations scan).
+type RepoOperationSummary struct {
+	Kind          model.RepoOperationKind
+	InProgress    bool
+	HasConflicts  bool
+	ConflictCount int
+	ConflictKnown bool
+}
+
 func (vm ViewModel) RepoOperation(hostID, repoPath string) model.RepoOperationKind {
 	if op := vm.RepoOperations[HostScopedKey(hostID, repoPath)]; op != model.OpNone {
 		return op
@@ -547,6 +560,47 @@ func (vm ViewModel) RepoOperation(hostID, repoPath string) model.RepoOperationKi
 		return vm.RepoOperations[app.RepoKey{HostID: hostID, Path: repoPath}.String()]
 	}
 	return model.OpNone
+}
+
+func (vm ViewModel) RepoOperationSummary(hostID, repoPath string) RepoOperationSummary {
+	hostID = cmp.Or(hostID, app.LocalHostID)
+	if vm.ActiveHostID() == hostID && vm.SelectedWorktreePath == repoPath {
+		if !vm.OperationState.InProgress && !vm.OperationState.HasConflicts {
+			return RepoOperationSummary{}
+		}
+		count := len(vm.OperationState.ConflictFiles)
+		if count == 0 && vm.OperationState.HasConflicts {
+			for _, f := range vm.Changes {
+				if vm.IsConflicted(f) {
+					count++
+				}
+			}
+		}
+		return RepoOperationSummary{
+			Kind:          vm.OperationState.Kind,
+			InProgress:    vm.OperationState.InProgress,
+			HasConflicts:  vm.OperationState.HasConflicts,
+			ConflictCount: count,
+			ConflictKnown: true,
+		}
+	}
+	if sum, ok := vm.RepoOperationSummaries[HostScopedKey(hostID, repoPath)]; ok && (sum.InProgress || sum.HasConflicts || sum.Kind != model.OpNone) {
+		return sum
+	}
+	if hostID != "" {
+		if sum, ok := vm.RepoOperationSummaries[app.RepoKey{HostID: hostID, Path: repoPath}.String()]; ok && (sum.InProgress || sum.HasConflicts || sum.Kind != model.OpNone) {
+			return sum
+		}
+	}
+	if kind := vm.RepoOperation(hostID, repoPath); kind != model.OpNone {
+		return RepoOperationSummary{
+			Kind:          kind,
+			InProgress:    kind != model.OpConflict,
+			HasConflicts:  kind == model.OpConflict,
+			ConflictKnown: false,
+		}
+	}
+	return RepoOperationSummary{}
 }
 
 func (vm ViewModel) IsSelectedRepo(hostID, repoPath string) bool {
@@ -696,7 +750,9 @@ type Actions struct {
 	RebaseBranch        func(ontoRef string)
 	RebaseBranchOnto    func(sourceBranch, ontoRef string)
 	ContinueOperation   func()
+	SkipOperation       func()
 	AbortOperation      func()
+	ResolveConflict     func(path string, resolution model.ConflictResolution)
 
 	OpenHealthModal       func()
 	CloseHealthModal      func()

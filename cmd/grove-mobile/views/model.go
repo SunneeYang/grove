@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,6 +67,8 @@ const (
 	SheetDiscardConfirm
 	SheetDiscardHunkConfirm
 	SheetAbortConfirm
+	SheetSkipConfirm
+	SheetResolveConfirm
 	SheetPushConfirm
 	SheetPullConfirm
 	SheetRemoveWorktreeConfirm
@@ -234,6 +237,8 @@ type UIState struct {
 	dragRawW                float32
 	dragCrossedCollapse     bool
 	MovesOpen               *ui.Signal[bool]
+	ConflictTab             *ui.Signal[int] // 0=Summary, 1=Ours, 2=Theirs
+	LastConflictPath        string
 	ImageZoom               *ui.Signal[mobileui.Zoom]
 	GapExpansions           *ui.Signal[map[int]app.GapExpansion]
 	LastDiffKey             string
@@ -290,6 +295,15 @@ type UIState struct {
 	SheetStashLabel       string
 	SheetCommitSHA        string
 	SheetCommitOp         string // "checkout", "cherry-pick", "revert"
+	SheetResolvePath      string
+	SheetResolveKind      model.ConflictResolution
+	SheetResolveCode      string
+	SheetResolveOursOID   string
+	SheetResolveTheirsOID string
+	SheetResolveOpKind    model.RepoOperationKind
+	SheetResolveOpSHA     string
+	SheetOpKind           model.RepoOperationKind
+	SheetOpSHA            string
 	PairURIInput          *ui.Signal[string]
 	HostNameInput         *ui.Signal[string]
 	HostRootsInput        *ui.Signal[string]
@@ -398,6 +412,7 @@ func NewUIState(dark bool) *UIState {
 		MasterWidth:           ui.NewSignal(DefaultMasterWidth),
 		DraggingSplit:         ui.NewSignal(false),
 		MovesOpen:             ui.NewSignal(false),
+		ConflictTab:           ui.NewSignal(0),
 		ImageZoom:             ui.NewSignal(mobileui.Zoom{Scale: 1}),
 		GapExpansions:         ui.NewSignalFunc(map[int]app.GapExpansion{}, nil),
 		ReposScroll:           ui.NewScrollState(),
@@ -1296,6 +1311,37 @@ func ActiveHost(s mobile.State) *runtime.HostSnapshot {
 
 func IsUntrackedChange(c mobile.Change) bool {
 	return c.Unstaged != nil && (c.Unstaged.Status == "?" || c.Unstaged.Status == "??")
+}
+
+func isConflictedChangeItem(c mobile.Change) bool {
+	return c.Unstaged != nil && (c.Unstaged.ConflictCode != "" || strings.Contains(c.Unstaged.Status, "U") || c.Unstaged.Status == "AA" || c.Unstaged.Status == "DD")
+}
+
+func IsConflictedChange(s mobile.State, filePath string) bool {
+	if filePath == "" {
+		return false
+	}
+	if c, _, ok := ChangeByPath(s.Changes, filePath); ok {
+		return isConflictedChangeItem(c)
+	}
+	return slices.Contains(s.Operation.ConflictFiles, filePath)
+}
+
+// SplitDesktopChangesWithConflicts partitions changes in O(n) into Conflicts, non-conflicted Unstaged, and Staged.
+func SplitDesktopChangesWithConflicts(state mobile.State) (conflicts, unstaged, staged []mobile.Change) {
+	for _, c := range state.Changes {
+		if isConflictedChangeItem(c) {
+			conflicts = append(conflicts, c)
+			continue
+		}
+		if c.Unstaged != nil {
+			unstaged = append(unstaged, c)
+		}
+		if c.Staged != nil {
+			staged = append(staged, c)
+		}
+	}
+	return
 }
 
 func amendDisabledReason(s mobile.State) string {

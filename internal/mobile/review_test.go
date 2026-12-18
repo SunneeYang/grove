@@ -517,3 +517,88 @@ func TestPeerMergeAbortReview(t *testing.T) {
 	}
 	reject("tool.bin")
 }
+
+func TestPeerResolveConflictAndSkipOperation(t *testing.T) {
+	f := newPeerFixture(t)
+	c, a := f.Controller, f.Actions()
+	runner := gitexec.NewRunner(1)
+	defer runner.Close()
+
+	// 1. Rebase conflict with both UU and delete/modify (UD) conflicts -> resolve via ResolveConflict + Continue.
+	f.put("du.txt", "base\n")
+	f.git("add", "du.txt")
+	f.git("commit", "-m", "base du")
+	f.git("switch", "-c", "side")
+	f.put("a", "side\n")
+	f.git("rm", "du.txt")
+	f.git("commit", "-am", "side changes")
+	f.git("switch", "main")
+	f.put("a", "main\n")
+	f.put("du.txt", "main-edited\n")
+	f.git("commit", "-am", "main changes")
+	f.git("switch", "side")
+	if _, err := runner.Run(t.Context(), f.repo, "rebase", "main"); err == nil {
+		t.Fatal("expected rebase conflict")
+	}
+	a.Refresh(f.key.HostID)
+	s := idle(t, c, false)
+	if !s.Operation.InProgress || !s.Operation.HasConflicts || s.Operation.Kind != model.OpRebase {
+		t.Fatalf("expected rebase conflict, got %+v", s.Operation)
+	}
+	a.ResolveConflict(s.Target, "a", model.ConflictTheirs)
+	s = idle(t, c, false)
+	a.ResolveConflict(s.Target, "du.txt", model.ConflictTheirs)
+	s = idle(t, c, false)
+	if s.Operation.HasConflicts {
+		t.Fatalf("expected conflicts cleared after ResolveConflict, got %+v", s.Operation)
+	}
+	a.Continue(s.Target)
+	s = idle(t, c, false)
+	if s.Operation.InProgress || s.Operation.HasConflicts {
+		t.Fatalf("expected rebase finished after Continue, got %+v", s.Operation)
+	}
+
+	// 2. Rebase conflict -> Skip via remote Peer RPC.
+	f.git("switch", "-c", "skip-branch", "main")
+	f.put("a", "skip-side\n")
+	f.git("commit", "-am", "skip side")
+	f.git("switch", "main")
+	f.put("a", "main-skip\n")
+	f.git("commit", "-am", "main skip")
+	f.git("switch", "skip-branch")
+	if _, err := runner.Run(t.Context(), f.repo, "rebase", "main"); err == nil {
+		t.Fatal("expected second rebase conflict")
+	}
+	a.Refresh(f.key.HostID)
+	s = idle(t, c, false)
+	a.Skip(s.Target)
+	s = idle(t, c, false)
+	if s.Operation.InProgress || s.Operation.HasConflicts {
+		t.Fatalf("expected rebase finished after Skip, got %+v", s.Operation)
+	}
+
+	// 3. Real binary UU conflict propagates UnstagedProblem == "binary" to Change!
+	f.git("switch", "-c", "bin-side", "main")
+	f.put("blob.bin", "\x00\x01\x02side")
+	f.git("add", "blob.bin")
+	f.git("commit", "-m", "bin side")
+	f.git("switch", "main")
+	f.put("blob.bin", "\x00\x01\x02main")
+	f.git("add", "blob.bin")
+	f.git("commit", "-m", "bin main")
+	if _, err := runner.Run(t.Context(), f.repo, "merge", "bin-side"); err == nil {
+		t.Fatal("expected binary merge conflict")
+	}
+	a.Refresh(f.key.HostID)
+	s = idle(t, c, false)
+	var binChange *Change
+	for i := range s.Changes {
+		if s.Changes[i].Path == "blob.bin" {
+			binChange = &s.Changes[i]
+			break
+		}
+	}
+	if binChange == nil || binChange.UnstagedProblem != "binary" {
+		t.Fatalf("expected blob.bin Change.UnstagedProblem == %q, got %+v", "binary", binChange)
+	}
+}

@@ -213,7 +213,8 @@ func newControllerWithServices(cfg *config.Config, bus *eventbus.Bus, svcs *app.
 			CollapsedHosts: collapsedHosts, CollapsedGroups: collapsedGroups, ExpandedRepos: make(map[string]bool),
 			MiddleTab:    views.TabHistory,
 			InspectorTab: views.TabInspectorChanges, MaintenanceOpts: model.MaintenanceOptions{DryRun: true},
-			RepoOperations: make(map[string]model.RepoOperationKind),
+			RepoOperations:         make(map[string]model.RepoOperationKind),
+			RepoOperationSummaries: make(map[string]views.RepoOperationSummary),
 			ConfigPath:     cfgPath, AppVersion: buildinfo.NormalizedVersion(),
 			CommitsRevision: 1, DiffRevision: 1,
 			SidebarRevision: 1, RefsRevision: 1, ChangesRevision: 1, ShortcutsRevision: 1,
@@ -496,11 +497,97 @@ func (c *Controller) setRepoOperationLocked(path string, kind model.RepoOperatio
 	c.setHostRepoOperationLocked(c.selectedHostIDLocked(), path, kind)
 }
 
+func (c *Controller) setHostRepoOperationStateLocked(hostID, path string, op model.RepoOperationState) {
+	hostID = cmp.Or(hostID, app.LocalHostID)
+	key := views.HostScopedKey(hostID, path)
+	kind := operationBadgeKind(op)
+	sum := views.RepoOperationSummary{
+		Kind:          op.Kind,
+		InProgress:    op.InProgress,
+		HasConflicts:  op.HasConflicts,
+		ConflictCount: len(op.ConflictFiles),
+		ConflictKnown: true,
+	}
+	if kind == model.OpNone {
+		if _, ok := c.vm.RepoOperationSummaries[key]; ok {
+			next := maps.Clone(c.vm.RepoOperationSummaries)
+			delete(next, key)
+			c.vm.RepoOperationSummaries = next
+			c.vm.SidebarRevision++
+		}
+	} else if prev, ok := c.vm.RepoOperationSummaries[key]; !ok || prev != sum {
+		next := maps.Clone(c.vm.RepoOperationSummaries)
+		if next == nil {
+			next = make(map[string]views.RepoOperationSummary, 1)
+		}
+		next[key] = sum
+		c.vm.RepoOperationSummaries = next
+		c.vm.SidebarRevision++
+	}
+	c.setHostRepoOperationLocked(hostID, path, kind)
+}
+
+func (c *Controller) reconcileHostOperationSummariesLocked(hostID string, ops map[string]model.RepoOperationKind, scannedPaths, existingPaths map[string]bool) {
+	hostID = cmp.Or(hostID, app.LocalHostID)
+	if len(c.vm.RepoOperationSummaries) == 0 {
+		return
+	}
+	hostRemoved := ops == nil && scannedPaths == nil && existingPaths == nil
+	var next map[string]views.RepoOperationSummary
+	for key, sum := range c.vm.RepoOperationSummaries {
+		rk := app.ParseRepoKey(key)
+		if rk.HostID != hostID {
+			continue
+		}
+		if hostRemoved {
+			if next == nil {
+				next = maps.Clone(c.vm.RepoOperationSummaries)
+			}
+			delete(next, key)
+			continue
+		}
+		if existingPaths != nil && !existingPaths[rk.Path] {
+			if next == nil {
+				next = maps.Clone(c.vm.RepoOperationSummaries)
+			}
+			delete(next, key)
+			continue
+		}
+		if scannedPaths != nil && !scannedPaths[rk.Path] {
+			continue
+		}
+		opKind := model.OpNone
+		if ops != nil {
+			opKind = ops[rk.Path]
+		}
+		sumKind := sum.Kind
+		if sumKind == model.OpNone && sum.HasConflicts {
+			sumKind = model.OpConflict
+		}
+		if opKind == model.OpNone || opKind != sumKind {
+			if next == nil {
+				next = maps.Clone(c.vm.RepoOperationSummaries)
+			}
+			delete(next, key)
+		}
+	}
+	if next != nil {
+		c.vm.RepoOperationSummaries = next
+		c.vm.SidebarRevision++
+	}
+}
+
 func (c *Controller) setHostRepoOperationLocked(hostID, path string, kind model.RepoOperationKind) {
 	hostID = cmp.Or(hostID, app.LocalHostID)
 	key := views.HostScopedKey(hostID, path)
 	prev, exists := c.vm.RepoOperations[key]
 	if kind == model.OpNone {
+		if _, ok := c.vm.RepoOperationSummaries[key]; ok {
+			nextSum := maps.Clone(c.vm.RepoOperationSummaries)
+			delete(nextSum, key)
+			c.vm.RepoOperationSummaries = nextSum
+			c.vm.SidebarRevision++
+		}
 		if !exists {
 			return
 		}
@@ -516,6 +603,18 @@ func (c *Controller) setHostRepoOperationLocked(hostID, path string, kind model.
 			c.syncLocalHostStateLocked(false, false, true)
 		}
 		return
+	}
+	if sum, ok := c.vm.RepoOperationSummaries[key]; ok {
+		sumKind := sum.Kind
+		if sumKind == model.OpNone && sum.HasConflicts {
+			sumKind = model.OpConflict
+		}
+		if sumKind != kind {
+			nextSum := maps.Clone(c.vm.RepoOperationSummaries)
+			delete(nextSum, key)
+			c.vm.RepoOperationSummaries = nextSum
+			c.vm.SidebarRevision++
+		}
 	}
 	if exists && prev == kind {
 		return
@@ -663,6 +762,7 @@ func (c *Controller) Snapshot() views.ViewModel {
 	vm.CollapsedGroups = maps.Clone(vm.CollapsedGroups)
 	vm.ExpandedRepos = maps.Clone(vm.ExpandedRepos)
 	vm.RepoOperations = maps.Clone(vm.RepoOperations)
+	vm.RepoOperationSummaries = maps.Clone(vm.RepoOperationSummaries)
 	hosts := c.buildHostSectionsLocked()
 	c.mu.Unlock()
 
@@ -955,7 +1055,18 @@ func (c *Controller) Actions() views.Actions {
 				c.vm.CommitMessage = composeCommitMessage(c.vm.CommitSubject, description)
 			})
 		},
-		SetAmend:      func(amend bool) { c.change(func() { c.vm.Amend = amend }) },
+		SetAmend: func(amend bool) {
+			c.update(func() bool {
+				if amend && (c.vm.OperationState.HasConflicts || c.vm.OperationState.InProgress) {
+					return false
+				}
+				if c.vm.Amend == amend {
+					return false
+				}
+				c.vm.Amend = amend
+				return true
+			})
+		},
 		Commit:        c.commit,
 		CommitAndPush: c.commitAndPush,
 		Push:          c.push,
@@ -1043,7 +1154,9 @@ func (c *Controller) Actions() views.Actions {
 		RebaseBranch:           c.rebaseBranch,
 		RebaseBranchOnto:       c.rebaseBranchOnto,
 		ContinueOperation:      c.continueOperation,
+		SkipOperation:          c.skipOperation,
 		AbortOperation:         c.abortOperation,
+		ResolveConflict:        c.resolveConflict,
 
 		OpenHealthModal:       c.openHealth,
 		CloseHealthModal:      func() { c.change(c.closeHealthLocked) },
@@ -1213,6 +1326,12 @@ func operationStateEqual(a, b model.RepoOperationState) bool {
 	return a.Kind == b.Kind &&
 		a.InProgress == b.InProgress &&
 		a.HasConflicts == b.HasConflicts &&
+		a.CurrentSHA == b.CurrentSHA &&
+		a.CurrentSubject == b.CurrentSubject &&
+		a.HeadName == b.HeadName &&
+		a.OntoSHA == b.OntoSHA &&
+		a.OursLabel == b.OursLabel &&
+		a.TheirsLabel == b.TheirsLabel &&
 		slices.Equal(a.ConflictFiles, b.ConflictFiles)
 }
 
@@ -1266,21 +1385,49 @@ func (c *Controller) refreshHostRepoSilentlyLocked(hostID, path string, fromFocu
 	}
 	c.silentRefreshes[srKey] = silentRefreshState{forceReload: !fromFocus}
 	ws, branchSvc := services.Workspace, services.Branch
+	opTarget := path
+	if c.selectedHostIDLocked() == hostID && path == c.vm.SelectedRepoPath && c.vm.SelectedWorktreePath != "" {
+		opTarget = c.vm.SelectedWorktreePath
+	}
+	siblingPaths := make([]string, 0)
+	if prevRepo := c.repoOnHostLocked(hostID, path); prevRepo != nil {
+		for _, wt := range prevRepo.Worktrees {
+			if wt.Path == "" || wt.Path == opTarget || wt.IsPrunable {
+				continue
+			}
+			key := views.HostScopedKey(hostID, wt.Path)
+			if wt.IsDirty || c.vm.RepoOperations[key] != model.OpNone || c.vm.RepoOperationSummaries[key].InProgress || c.vm.RepoOperationSummaries[key].HasConflicts {
+				siblingPaths = append(siblingPaths, wt.Path)
+			}
+		}
+	}
 	c.startLocked(func() {
 		var (
-			refreshed    model.RepoSummary
-			refreshErr   error
-			operation    model.RepoOperationState
-			operationErr error
-			reads        sync.WaitGroup
+			refreshed     model.RepoSummary
+			refreshErr    error
+			operation     model.RepoOperationState
+			operationErr  error
+			siblingStates = make(map[string]model.RepoOperationState, len(siblingPaths))
+			siblingMu     sync.Mutex
+			reads         sync.WaitGroup
 		)
 		bgCtx := gitexec.WithBackground(c.ctx)
 		reads.Go(func() {
 			refreshed, refreshErr = ws.RefreshRepo(bgCtx, path)
 		})
 		reads.Go(func() {
-			operation, operationErr = branchSvc.OperationState(bgCtx, path)
+			operation, operationErr = branchSvc.OperationState(bgCtx, opTarget)
 		})
+		for _, sibPath := range siblingPaths {
+			p := sibPath
+			reads.Go(func() {
+				if st, err := branchSvc.OperationState(bgCtx, p); err == nil {
+					siblingMu.Lock()
+					siblingStates[p] = st
+					siblingMu.Unlock()
+				}
+			})
+		}
 		reads.Wait()
 		repos := ws.GetCached()
 		c.update(func() bool {
@@ -1295,16 +1442,22 @@ func (c *Controller) refreshHostRepoSilentlyLocked(hostID, path string, fromFocu
 				return false
 			}
 			isSelected := c.selectedHostIDLocked() == hostID && path == c.vm.SelectedRepoPath
+			sameOpTarget := isSelected && (c.vm.SelectedWorktreePath == opTarget || (c.vm.SelectedWorktreePath == "" && opTarget == path))
 			summaryUnchanged := refreshErr == nil && repoSummaryEqual(*prevRepo, refreshed)
 			opKind := model.OpNone
-			if operationErr == nil && operation.InProgress {
-				opKind = operation.Kind
+			if operationErr == nil {
+				opKind = operationBadgeKind(operation)
 			}
-			prevKind := c.vm.RepoOperation(hostID, path)
-			opUnchanged := operationErr != nil || (prevKind == opKind && (!isSelected || operationStateEqual(c.vm.OperationState, operation)))
+			prevKind := c.vm.RepoOperation(hostID, opTarget)
+			opUnchanged := operationErr != nil || (prevKind == opKind && (!sameOpTarget || operationStateEqual(c.vm.OperationState, operation)))
+			prevSibRev := c.vm.SidebarRevision
+			for sibPath, sibOp := range siblingStates {
+				c.setHostRepoOperationStateLocked(hostID, sibPath, sibOp)
+			}
+			sibChanged := c.vm.SidebarRevision != prevSibRev
 			if fromFocus && !state.forceReload && summaryUnchanged && opUnchanged {
 				if !isSelected || (!selectedWorktreeDirty(refreshed, c.vm.SelectedWorktreePath) && len(c.vm.Changes) == 0) {
-					return false
+					return sibChanged
 				}
 				// A dirty worktree (or linked worktree with boolean IsDirty) may have edited or
 				// added files without changing summary counts. Refresh only changes + active diff
@@ -1314,7 +1467,7 @@ func (c *Controller) refreshHostRepoSilentlyLocked(hostID, path string, fromFocu
 				return true
 			}
 			if operationErr == nil {
-				c.setHostRepoOperationLocked(hostID, path, opKind)
+				c.setHostRepoOperationStateLocked(hostID, opTarget, operation)
 			}
 			c.invalidateWorktreeCacheLocked(hostID, path)
 			c.syncHostReposLocked(hostID, repos)
@@ -1407,14 +1560,126 @@ func (c *Controller) refreshLocked(all bool) bool {
 			c.startLocked(func() { _, _ = c.remoteMgr.RefreshHost(c.ctx, rid) })
 		}
 	}
+	var prevActiveLocal map[string]bool
+	if all {
+		prevActiveLocal = make(map[string]bool, len(c.vm.RepoOperations)+len(c.vm.RepoOperationSummaries))
+		for k, v := range c.vm.RepoOperations {
+			if v == model.OpNone {
+				continue
+			}
+			if rk := app.ParseRepoKey(k); rk.HostID == app.LocalHostID {
+				prevActiveLocal[rk.Path] = true
+			}
+		}
+		for k, sum := range c.vm.RepoOperationSummaries {
+			if !sum.InProgress && !sum.HasConflicts && sum.Kind == model.OpNone {
+				continue
+			}
+			if rk := app.ParseRepoKey(k); rk.HostID == app.LocalHostID {
+				prevActiveLocal[rk.Path] = true
+			}
+		}
+	}
 	c.startLocked(func() {
 		var err error
 		var operations map[string]model.RepoOperationKind
+		var opStates map[string]model.RepoOperationState
+		var scannedPaths map[string]bool
+		var existingPaths map[string]bool
 		if all {
 			var repos []model.RepoSummary
 			repos, err = ws.ScanAll(c.ctx)
 			if err == nil {
 				operations = c.scanRepoOperations(repos)
+				if operations == nil {
+					operations = make(map[string]model.RepoOperationKind)
+				}
+				scannedPaths = make(map[string]bool, len(repos))
+				existingPaths = make(map[string]bool, len(repos))
+				type linkedScan struct {
+					path          string
+					needFullState bool
+				}
+				var linkedWTs []linkedScan
+				for _, r := range repos {
+					if r.Path != "" {
+						scannedPaths[r.Path] = true
+						existingPaths[r.Path] = true
+					}
+					for _, wt := range r.Worktrees {
+						if wt.Path == "" || wt.IsPrunable {
+							continue
+						}
+						existingPaths[wt.Path] = true
+						if wt.Path != r.Path {
+							linkedWTs = append(linkedWTs, linkedScan{
+								path:          wt.Path,
+								needFullState: wt.IsDirty || prevActiveLocal[wt.Path],
+							})
+						}
+					}
+				}
+				if services := c.services.Load(); services != nil && services.Branch != nil {
+					opStates = make(map[string]model.RepoOperationState, len(operations))
+					// Scan non-prunable linked worktrees: use full OperationState for dirty or previously
+					// conflicted/active linked worktrees (catches !InProgress && HasConflicts stash/autostash
+					// conflicts!), and zero-subprocess InProgressOperation for clean ones.
+					if len(linkedWTs) > 0 {
+						var wtMu sync.Mutex
+						var wtWG sync.WaitGroup
+						for _, item := range linkedWTs {
+							it := item
+							wtWG.Go(func() {
+								var wtState model.RepoOperationState
+								var wtErr error
+								if it.needFullState {
+									wtState, wtErr = services.Branch.OperationState(c.ctx, it.path)
+								} else {
+									wtState, wtErr = services.Branch.InProgressOperation(c.ctx, it.path)
+								}
+								if wtErr != nil {
+									return
+								}
+								kind := operationBadgeKind(wtState)
+								wtMu.Lock()
+								scannedPaths[it.path] = true
+								if kind != model.OpNone {
+									operations[it.path] = kind
+									if it.needFullState {
+										opStates[it.path] = wtState
+									}
+								}
+								wtMu.Unlock()
+							})
+						}
+						wtWG.Wait()
+					}
+					if len(operations) > 0 {
+						var pendingPaths []string
+						for opPath, kind := range operations {
+							if kind == model.OpNone {
+								continue
+							}
+							if _, already := opStates[opPath]; already {
+								continue
+							}
+							pendingPaths = append(pendingPaths, opPath)
+						}
+						var mu sync.Mutex
+						var wg sync.WaitGroup
+						for _, opPath := range pendingPaths {
+							p := opPath
+							wg.Go(func() {
+								if st, stErr := services.Branch.OperationState(c.ctx, p); stErr == nil {
+									mu.Lock()
+									opStates[p] = st
+									mu.Unlock()
+								}
+							})
+						}
+						wg.Wait()
+					}
+				}
 			}
 		} else {
 			_, err = ws.RefreshRepo(c.ctx, path)
@@ -1433,10 +1698,13 @@ func (c *Controller) refreshLocked(all bool) bool {
 				c.keepRepoCache = false
 			}
 			if operations != nil {
-				// Preserve remote host RepoOperations while replacing local host operations.
+				// Preserve remote host RepoOperations and any existing unscanned local worktree operations.
 				nextOps := make(map[string]model.RepoOperationKind, len(operations))
 				for k, v := range c.vm.RepoOperations {
-					if app.ParseRepoKey(k).HostID != app.LocalHostID {
+					rk := app.ParseRepoKey(k)
+					if rk.HostID != app.LocalHostID {
+						nextOps[k] = v
+					} else if existingPaths != nil && existingPaths[rk.Path] && !scannedPaths[rk.Path] {
 						nextOps[k] = v
 					}
 				}
@@ -1446,6 +1714,10 @@ func (c *Controller) refreshLocked(all bool) bool {
 					}
 				}
 				c.vm.RepoOperations = nextOps
+				c.reconcileHostOperationSummariesLocked(app.LocalHostID, operations, scannedPaths, existingPaths)
+				for opPath, st := range opStates {
+					c.setHostRepoOperationStateLocked(app.LocalHostID, opPath, st)
+				}
 				c.opsVersion++
 				c.syncLocalHostStateLocked(false, false, true)
 			}
@@ -2327,7 +2599,7 @@ func (c *Controller) loadDiffWithOptionsLocked(keepExisting bool) {
 		}
 		for _, f := range list {
 			if f.Path == path && (tab == views.TabHistory || f.Staged == options.Staged) {
-				options.KnownStatus, options.KnownOldPath = f.Status, f.OldPath
+				options.KnownStatus, options.KnownOldPath, options.KnownConflictCode = f.Status, f.OldPath, f.ConflictCode
 				break
 			}
 		}
@@ -2664,7 +2936,7 @@ func (c *Controller) writeLocked(target, message string, work func(context.Conte
 
 func (c *Controller) writeChangesLocked(target, message string, work func(context.Context) error, complete func(error)) {
 	repo := c.vm.SelectedRepoPath
-	c.runWorkLocked(target, message, repo, !c.vm.OperationState.InProgress, work, complete)
+	c.runWorkLocked(target, message, repo, !c.vm.OperationState.InProgress && !c.vm.OperationState.HasConflicts, work, complete)
 }
 
 func (c *Controller) runLocked(target, message, refreshRepo string, work func(context.Context) error, complete func(error)) {
@@ -2754,7 +3026,7 @@ func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesO
 					c.vm.Changes = nil
 					c.vm.StagedChangeCount = 0
 					c.vm.ChangesRevision++
-					if changesOnly && !c.vm.OperationState.InProgress {
+					if changesOnly && !c.vm.OperationState.InProgress && !c.vm.OperationState.HasConflicts {
 						c.reloadChangesOnlyLocked()
 					} else {
 						c.reloadTargetWithFlagsLocked(false, false, false)
@@ -2792,7 +3064,7 @@ func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesO
 				c.vm.Changes = nil
 				c.vm.StagedChangeCount = 0
 				c.vm.ChangesRevision++
-				if changesOnly && !c.vm.OperationState.InProgress {
+				if changesOnly && !c.vm.OperationState.InProgress && !c.vm.OperationState.HasConflicts {
 					c.reloadChangesOnlyLocked()
 				} else {
 					c.reloadTargetWithFlagsLocked(false, false, false)
@@ -3064,7 +3336,7 @@ func (c *Controller) stage(path *string, dir string, unstage bool) {
 func (c *Controller) stageHunk(hunk model.DiffHunk, unstage bool) {
 	c.update(func() bool {
 		if !c.canWriteLocked() || c.vm.MiddleTab != views.TabChanges || c.vm.SelectedStash != nil || c.vm.CurrentDiff == nil ||
-			c.vm.SelectedFileStaged != unstage {
+			c.vm.SelectedFileStaged != unstage || c.vm.IsConflicted(model.FileChange{Path: c.vm.SelectedFilePath, Status: c.vm.CurrentDiff.Status}) {
 			return false
 		}
 		index := slices.IndexFunc(c.vm.CurrentDiff.Hunks, func(candidate model.DiffHunk) bool {
@@ -3089,7 +3361,7 @@ func (c *Controller) stageHunk(hunk model.DiffHunk, unstage bool) {
 func (c *Controller) discardHunk(hunk model.DiffHunk) {
 	c.update(func() bool {
 		if !c.canWriteLocked() || c.vm.MiddleTab != views.TabChanges || c.vm.SelectedStash != nil || c.vm.CurrentDiff == nil ||
-			c.vm.SelectedFilePath == "" || c.vm.SelectedFileStaged || c.vm.OperationState.InProgress || c.vm.CurrentDiff.Status == "?" {
+			c.vm.SelectedFilePath == "" || c.vm.SelectedFileStaged || c.vm.OperationState.InProgress || c.vm.OperationState.HasConflicts || c.vm.CurrentDiff.Status == "?" {
 			return false
 		}
 		index := slices.IndexFunc(c.vm.CurrentDiff.Hunks, func(candidate model.DiffHunk) bool {
@@ -3160,7 +3432,7 @@ func (c *Controller) requestDiscardPaths(paths []string, label string) {
 }
 
 func (c *Controller) canDiscardLocked() bool {
-	return c.canWriteLocked() && c.vm.MiddleTab == views.TabChanges && c.vm.SelectedStash == nil && !c.vm.OperationState.InProgress
+	return c.canWriteLocked() && c.vm.MiddleTab == views.TabChanges && c.vm.SelectedStash == nil && !c.vm.OperationState.InProgress && !c.vm.OperationState.HasConflicts
 }
 
 func (c *Controller) clearDiscardLocked() {

@@ -302,11 +302,17 @@ func (m *app) syncLocalOperation(repoPath string, op model.RepoOperationState) {
 		m.localOps = make(map[string]model.RepoOperationKind)
 	}
 	prev, had := m.localOps[repoPath]
+	var next model.RepoOperationKind
 	if op.InProgress {
-		if had && prev == op.Kind {
+		next = op.Kind
+	} else if op.HasConflicts {
+		next = model.OpConflict
+	}
+	if next != model.OpNone {
+		if had && prev == next {
 			return
 		}
-		m.localOps[repoPath] = op.Kind
+		m.localOps[repoPath] = next
 	} else {
 		if !had {
 			return

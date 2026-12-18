@@ -766,8 +766,18 @@ func (p *BranchProxy) ContinueOperation(ctx context.Context, repoPath string) (m
 	return callOpResult[model.BranchOpResult](ctx, p.conn, server.MethodBranchContinueOperation, server.RepoPathReq{RepoPath: repoPath})
 }
 
+func (p *BranchProxy) SkipOperation(ctx context.Context, repoPath string) (model.BranchOpResult, error) {
+	return callOpResult[model.BranchOpResult](ctx, p.conn, server.MethodBranchSkipOperation, server.RepoPathReq{RepoPath: repoPath})
+}
+
 func (p *BranchProxy) AbortOperation(ctx context.Context, repoPath string) error {
 	return p.conn.Call(ctx, server.MethodBranchAbortOperation, server.RepoPathReq{RepoPath: repoPath}, nil)
+}
+
+func (p *BranchProxy) ResolveConflict(ctx context.Context, repoPath, filePath string, resolution model.ConflictResolution) error {
+	return p.conn.Call(ctx, server.MethodBranchResolveConflict, server.ResolveConflictReq{
+		RepoPath: repoPath, FilePath: filePath, Resolution: resolution,
+	}, nil)
 }
 
 func (p *BranchProxy) CherryPick(ctx context.Context, repoPath, commitHash string) (model.BranchOpResult, error) {

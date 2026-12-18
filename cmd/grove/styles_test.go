@@ -306,7 +306,7 @@ func TestV10Snapshots(t *testing.T) {
 						{"compare", paneStage, func() { m.stage.a, m.stage.b = baseStage.a, baseStage.b }, []string{"[A]", "Comparing", "↔"}},
 						{"conflict", paneStage, func() {
 							m.data.op = model.RepoOperationState{Kind: model.OpMerge, InProgress: true, ConflictFiles: []string{"baseline.go"}}
-						}, []string{"MERGE CONFLICT", "[C] Continue", "[A] Abort"}},
+						}, []string{"MERGE CONFLICT", "[A] Abort"}},
 						{"stash", paneStage, func() {
 							m.stage.mode = stageStash
 							m.stage.focus = stageFiles

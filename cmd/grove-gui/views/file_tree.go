@@ -1,6 +1,7 @@
 package views
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -139,9 +140,14 @@ type fileTreeNav struct {
 	selectAll  func()
 	copyPaths  func() bool
 	activePane func() bool
+	splits     *SplitState
 }
 
-func fileTreeList(read func() *ViewModel, palette func() theme.Palette, act Actions, collapsed *ui.Signal[map[string]bool], hasFiles func() bool, groups func(*ViewModel) []fileGroup, empty func()) fileTreeHandle {
+func fileTreeList(read func() *ViewModel, palette func() theme.Palette, act Actions, collapsed *ui.Signal[map[string]bool], hasFiles func() bool, groups func(*ViewModel) []fileGroup, empty func(), splitsOpt ...*SplitState) fileTreeHandle {
+	var splits *SplitState
+	if len(splitsOpt) > 0 {
+		splits = splitsOpt[0]
+	}
 	width := ui.NewSignal(float32(0))
 	ctx := ui.Current()
 	var lastTreeMode bool
@@ -190,6 +196,7 @@ func fileTreeList(read func() *ViewModel, palette func() theme.Palette, act Acti
 	nav := &fileTreeNav{
 		rows:      rowsMemo.Get,
 		toggleDir: toggleDir,
+		splits:    splits,
 	}
 	updateMeta := func(rows []fileTreeEntry) (editable, staged bool) {
 		for _, r := range rows {
@@ -538,7 +545,7 @@ func fileTreeList(read func() *ViewModel, palette func() theme.Palette, act Acti
 					toggleOpen := func() { toggleDir(entry) }
 					if entry.Section {
 						SectionHeader(p, entry.Label, -1, !entry.Collapsed, toggleOpen, func() {
-							Badge(p, fmt.Sprint(entry.Count), p.Removed, p.RemovedBg)
+							Badge(p, fmt.Sprint(entry.Count), p.Modified, p.Modified.Alpha(0.14))
 						})
 					} else {
 						fileFolderRow(p, entry, toggleOpen, read, act, nav)
@@ -569,14 +576,15 @@ func batchChangeContextMenu(m *ui.Menu, vm *ViewModel, act Actions, copyPaths fu
 	if len(paths) <= 1 {
 		return false
 	}
-	blocked := actionsBlocked(vm)
+	stageBlocked := changesWriteBlocked(vm)
+	discardBlocked := actionsBlocked(vm)
 	if staged {
-		m.Item(fmt.Sprintf("Unstage %d Files", len(paths))).Disabled(blocked || act.UnstageFiles == nil).
+		m.Item(fmt.Sprintf("Unstage %d Files", len(paths))).Disabled(stageBlocked || act.UnstageFiles == nil).
 			OnClick(func() { act.UnstageFiles(paths) })
 	} else {
-		m.Item(fmt.Sprintf("Stage %d Files", len(paths))).Disabled(blocked || act.StageFiles == nil).
+		m.Item(fmt.Sprintf("Stage %d Files", len(paths))).Disabled(stageBlocked || act.StageFiles == nil).
 			OnClick(func() { act.StageFiles(paths) })
-		m.Item(fmt.Sprintf("Discard %d Files…", len(paths))).Danger().Disabled(blocked || act.RequestDiscardFiles == nil).
+		m.Item(fmt.Sprintf("Discard %d Files…", len(paths))).Danger().Disabled(discardBlocked || act.RequestDiscardFiles == nil).
 			OnClick(func() { act.RequestDiscardFiles(paths, label) })
 	}
 	m.Separator()
@@ -626,7 +634,8 @@ func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read fun
 	if entry.Staged {
 		menuLabel, symbol, tip, stage = "Unstage Folder", "−", "Unstage folder "+dir, act.UnstageFolder
 	}
-	blocked := func() bool { return actionsBlocked(read()) }
+	stageBlocked := func() bool { return changesWriteBlocked(read()) }
+	discardBlocked := func() bool { return actionsBlocked(read()) }
 	if entry.Editable {
 		row.ContextMenu(func(m *ui.Menu) {
 			vm := read()
@@ -636,9 +645,9 @@ func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read fun
 				}
 				nav.ensureRow(entry)
 			}
-			m.Item(menuLabel).Disabled(blocked() || stage == nil).OnClick(func() { stage(dir) })
+			m.Item(menuLabel).Disabled(stageBlocked() || stage == nil).OnClick(func() { stage(dir) })
 			if !entry.Staged {
-				m.Item("Discard Changes in Folder…").Danger().Disabled(blocked() || act.RequestDiscardFolder == nil).
+				m.Item("Discard Changes in Folder…").Danger().Disabled(discardBlocked() || act.RequestDiscardFolder == nil).
 					OnClick(func() { act.RequestDiscardFolder(dir) })
 			}
 		})
@@ -654,7 +663,7 @@ func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read fun
 			activated := false
 			folderBtn := ui.ButtonBase().Label("Folder "+dir).AccessSelected(selected).OnPointer(func(ev ui.PointerEvent) {
 				if ev.Kind == ui.PointerPress {
-					activated = !blocked() && doubleClick(ev)
+					activated = !stageBlocked() && doubleClick(ev)
 					if activated && stage != nil {
 						stage(dir)
 					}
@@ -696,11 +705,11 @@ func fileFolderRow(p theme.Palette, entry fileTreeEntry, toggle func(), read fun
 				return 0
 			}
 			if stage != nil {
-				MiniAction(p, symbol, tip, false, func() { stage(dir) }).Disabled(blocked).
+				MiniAction(p, symbol, tip, false, func() { stage(dir) }).Disabled(stageBlocked).
 					Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), miniActionTransition())
 			}
 			if !entry.Staged && act.RequestDiscardFolder != nil {
-				MiniAction(p, "", "Discard folder "+dir, true, func() { act.RequestDiscardFolder(dir) }, vecClose).Disabled(blocked).
+				MiniAction(p, "", "Discard folder "+dir, true, func() { act.RequestDiscardFolder(dir) }, vecClose).Disabled(discardBlocked).
 					Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), miniActionTransition())
 			}
 			selectionRail(3, func() s.Color {
@@ -773,8 +782,119 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 	copyPath := copyValue(f.Path, "relative path", act)
 	row.ContextMenu(func(m *ui.Menu) {
 		vm := read()
+		stageBlocked := changesWriteBlocked(vm)
 		blocked := actionsBlocked(vm)
-		if entry.Editable {
+		conflicted := !entry.Editable && vm.MiddleTab == TabChanges && vm.SelectedStash == nil && vm.IsConflicted(f)
+		if conflicted {
+			var splits *SplitState
+			if nav != nil {
+				splits = nav.splits
+			}
+			targetPath := f.Path
+			c := conflictMetaForFile(*vm, f)
+			openGuard := captureConflictGuard(*vm, targetPath, c)
+			_, _, _, oursVerb, _, oursDanger := conflictSideMeta(*vm, c, true)
+			_, _, _, theirsVerb, _, theirsDanger := conflictSideMeta(*vm, c, false)
+			canConfirm := canConfirmConflict(splits)
+
+			requestMenuSideResolve := func(ours bool) {
+				latest := read()
+				if latest == nil || changesWriteBlocked(latest) || !conflictGuardMatches(*latest, openGuard) {
+					return
+				}
+				liveChange, found := findChangeByPath(*latest, targetPath)
+				if !found || !latest.IsConflicted(liveChange) {
+					return
+				}
+				curC := conflictMetaForFile(*latest, liveChange)
+				title, label, sha, verb, conseq, isDel := conflictSideMeta(*latest, curC, ours)
+				meta := title + " · " + label
+				if sha != "" {
+					meta += " (" + sha + ")"
+				}
+				res := model.ConflictOurs
+				if !ours {
+					res = model.ConflictTheirs
+				}
+				openResolveConfirm(*latest, act, splits, conflictConfirmDialog{
+					Title:       strings.TrimSuffix(verb, "…") + "?",
+					TargetLabel: targetPath,
+					TargetMeta:  meta,
+					Consequence: conseq,
+					ConfirmText: strings.TrimSuffix(verb, "…"),
+					FilePath:    targetPath,
+					Resolution:  res,
+					Danger:      isDel,
+					Guard:       captureConflictGuard(*latest, targetPath, curC),
+				})
+			}
+
+			oursItem := m.Item(oursVerb).Disabled(stageBlocked || act.ResolveConflict == nil || !canConfirm).
+				OnClick(func() { requestMenuSideResolve(true) })
+			if oursDanger {
+				oursItem.Danger()
+			}
+			theirsItem := m.Item(theirsVerb).Disabled(stageBlocked || act.ResolveConflict == nil || !canConfirm).
+				OnClick(func() { requestMenuSideResolve(false) })
+			if theirsDanger {
+				theirsItem.Danger()
+			}
+			markersClean := c.WorkingMarkers == 0
+			markLabel := "Stage with markers…"
+			if markersClean {
+				markLabel = "Mark Resolved"
+			}
+			markDisabled := stageBlocked || (act.ResolveConflict == nil && act.StageFile == nil) || (!markersClean && !canConfirm)
+			markItem := m.Item(markLabel).Disabled(markDisabled).
+				OnClick(func() {
+					latest := read()
+					if latest == nil || changesWriteBlocked(latest) || !conflictGuardMatches(*latest, openGuard) {
+						return
+					}
+					liveChange, found := findChangeByPath(*latest, targetPath)
+					if !found || !latest.IsConflicted(liveChange) {
+						return
+					}
+					// Live Marker Guard re-check: ONLY allow direct Mark Resolved when the latest diff for this exact file verifies WorkingMarkers == 0.
+					curDiffMatches := latest.CurrentDiff != nil && latest.CurrentDiff.Path == targetPath && latest.CurrentDiff.Conflict != nil
+					if curDiffMatches && latest.CurrentDiff.Conflict.WorkingMarkers == 0 {
+						if act.ResolveConflict != nil {
+							act.ResolveConflict(targetPath, model.ConflictMarkResolved)
+						} else if act.StageFile != nil {
+							act.StageFile(targetPath)
+						}
+						return
+					}
+					// Markers appeared, changed, or cannot be verified — never bypass Marker Guard!
+					curC := conflictMetaForFile(*latest, liveChange)
+					meta := "Markers unverified"
+					conseq := "Stage working copy as resolved even though conflict markers could not be verified."
+					if curDiffMatches && latest.CurrentDiff.Conflict.WorkingMarkers > 0 {
+						n := latest.CurrentDiff.Conflict.WorkingMarkers
+						blockWord := "blocks"
+						if n == 1 {
+							blockWord = "block"
+						}
+						meta = fmt.Sprintf("%d marker %s remaining", n, blockWord)
+						conseq = fmt.Sprintf("Stage working copy even though %d conflict marker %s were detected on disk.", n, blockWord)
+					}
+					openResolveConfirm(*latest, act, splits, conflictConfirmDialog{
+						Title:       "Stage File with Markers?",
+						TargetLabel: targetPath,
+						TargetMeta:  meta,
+						Consequence: conseq,
+						ConfirmText: "Stage Anyway",
+						FilePath:    targetPath,
+						Resolution:  model.ConflictMarkResolved,
+						Danger:      true,
+						Guard:       captureConflictGuard(*latest, targetPath, curC),
+					})
+				})
+			if !markersClean {
+				markItem.Danger()
+			}
+			m.Separator()
+		} else if entry.Editable {
 			if nav != nil {
 				if vm.IsChangeFileSelected(f.Path, f.Staged) && batchChangeContextMenu(m, vm, act, nav.copyPaths) {
 					return
@@ -782,9 +902,9 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 				nav.ensureRow(entry)
 			}
 			if f.Staged {
-				m.Item("Unstage").Disabled(blocked || act.UnstageFile == nil).OnClick(func() { act.UnstageFile(f.Path) })
+				m.Item("Unstage").Disabled(stageBlocked || act.UnstageFile == nil).OnClick(func() { act.UnstageFile(f.Path) })
 			} else {
-				m.Item("Stage").Disabled(blocked || act.StageFile == nil).OnClick(func() { act.StageFile(f.Path) })
+				m.Item("Stage").Disabled(stageBlocked || act.StageFile == nil).OnClick(func() { act.StageFile(f.Path) })
 				m.Item("Discard Changes…").Danger().Disabled(blocked || act.RequestDiscard == nil).
 					OnClick(func() { act.RequestDiscard(f.Path) })
 			}
@@ -812,7 +932,7 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 		}
 		btn := ui.ButtonBase().AccessSelected(selected).Tooltip(rowTip).OnPointer(func(ev ui.PointerEvent) {
 			if ev.Kind == ui.PointerPress {
-				activated = entry.Editable && !actionsBlocked(read()) && doubleClick(ev)
+				activated = entry.Editable && !changesWriteBlocked(read()) && doubleClick(ev)
 				if activated {
 					toggle := act.StageFile
 					if f.Staged {
@@ -843,21 +963,28 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 			})
 		}
 		type fileRowBodyKey struct {
-			palette   theme.Palette
-			treeMode  bool
-			showStats bool
+			palette    theme.Palette
+			treeMode   bool
+			showStats  bool
+			conflicted bool
 		}
 		btn.Style(s.Height(s.Fill), s.Grow(1), s.MinWidth(0), s.Gap(5), s.Align(s.Center), s.Cursor(s.CursorPointer)).
 			Children(func() {
 				ui.DynamicOn(func() fileRowBodyKey {
+					vm := read()
 					return fileRowBodyKey{
-						palette:   palette(),
-						treeMode:  read().FileTreeMode,
-						showStats: !entry.Editable && width()-pad() >= 176,
+						palette:    palette(),
+						treeMode:   vm.FileTreeMode,
+						showStats:  !entry.Editable && width()-pad() >= 176,
+						conflicted: !entry.Editable && vm.MiddleTab == TabChanges && vm.SelectedStash == nil && vm.IsConflicted(f),
 					}
 				}, func(key fileRowBodyKey) {
 					p, treeMode := key.palette, key.treeMode
-					GitStatusBadge(p, f.Status)
+					if key.conflicted {
+						ConflictCodeBadge(p, cmp.Or(f.ConflictCode, f.Status), f.IsBinary)
+					} else {
+						GitStatusBadge(p, f.Status)
+					}
 					nameText := ui.Text(entry.Label).Style(s.MinWidth(0), s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary),
 						s.SingleLine(true), s.Ellipsis("…"))
 					if !renamed && (!treeMode || tip == entry.Label) {
@@ -889,14 +1016,52 @@ func fileChangeRow(palette func() theme.Palette, read func() *ViewModel, entry f
 			ui.DynamicOn(palette, func(p theme.Palette) {
 				if f.Staged && act.UnstageFile != nil {
 					MiniAction(p, "−", "Unstage "+f.Path, false, func() { act.UnstageFile(f.Path) }).
+						Disabled(func() bool { return changesWriteBlocked(read()) }).
 						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), miniActionTransition())
 				}
 				if !f.Staged && act.StageFile != nil {
 					MiniAction(p, "+", "Stage "+f.Path, false, func() { act.StageFile(f.Path) }).
+						Disabled(func() bool { return changesWriteBlocked(read()) }).
 						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), miniActionTransition())
 				}
 				if !f.Staged && act.RequestDiscard != nil {
 					MiniAction(p, "", "Discard "+f.Path, true, func() { act.RequestDiscard(f.Path) }, vecClose).
+						Disabled(func() bool { return actionsBlocked(read()) }).
+						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), miniActionTransition())
+				}
+			})
+		} else if vm := ui.Untrack(read); vm.MiddleTab == TabChanges && vm.SelectedStash == nil && vm.IsConflicted(f) {
+			type conflictRowTrailKey struct {
+				palette      theme.Palette
+				markersClean bool
+				editorLabel  string
+				canOpen      bool
+			}
+			show := func() float32 {
+				if selected() || reveal.Get() {
+					return 1
+				}
+				return 0
+			}
+			ui.DynamicOn(func() conflictRowTrailKey {
+				cur := read()
+				clean := cur.CurrentDiff != nil && cur.CurrentDiff.Path == f.Path &&
+					cur.CurrentDiff.Conflict != nil && cur.CurrentDiff.Conflict.WorkingMarkers == 0
+				return conflictRowTrailKey{
+					palette:      palette(),
+					markersClean: clean,
+					editorLabel:  cur.editorLabel(),
+					canOpen:      act.OpenFileExternal != nil && cur.externalApps().Editor != "",
+				}
+			}, func(key conflictRowTrailKey) {
+				p := key.palette
+				if key.markersClean {
+					ui.Row().Tooltip("No conflict markers detected in working file").
+						Style(s.Width(16), s.Height(16), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).
+						Children(func() { vecCheck(p.HealthOK) })
+				}
+				if key.canOpen {
+					MiniAction(p, "", "Open "+f.Path+" in "+key.editorLabel, false, func() { act.OpenFileExternal(f.Path) }, vecExternal).
 						Style(s.Opacity(show), s.Hover(s.Opacity(1)), s.FocusVisible(s.Opacity(1)), miniActionTransition())
 				}
 			})

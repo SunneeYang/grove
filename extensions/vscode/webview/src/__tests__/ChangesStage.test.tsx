@@ -1,8 +1,9 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChangesStage } from '../components/ChangesStage';
+import { ConflictBanner } from '../components/ConflictBanner';
 import { patchWorkbenchState } from '../store/useWorkbenchStore';
-import type { FileChange, HostToWebviewMessage, RepoSnapshot, WebviewToHostMessage } from '../types';
+import type { FileChange, FileDiff, HostToWebviewMessage, RepoSnapshot, WebviewToHostMessage } from '../types';
 
 function makeSnapshot(changes: FileChange[]): RepoSnapshot {
   return {
@@ -600,7 +601,12 @@ describe('ChangesStage Desktop-aligned layout', () => {
     window.acquireVsCodeApi = () => ({
       postMessage(msg: WebviewToHostMessage) {
         sent.push(msg);
-        if (msg.type === 'rpc' && (msg.method === 'diff.stage' || msg.method === 'diff.discardFiles')) {
+        if (
+          msg.type === 'rpc' &&
+          (msg.method === 'diff.stage' ||
+            msg.method === 'diff.discardFiles' ||
+            msg.method === 'branch.resolveConflict')
+        ) {
           queueMicrotask(() => {
             window.dispatchEvent(
               new MessageEvent('message', {
@@ -623,12 +629,42 @@ describe('ChangesStage Desktop-aligned layout', () => {
     });
 
     const snap = makeSnapshot([
-      { Path: 'src/dup.ts', Status: 'UU', Staged: false },
-      { Path: 'src/dup.ts', Status: 'UU', Staged: true },
-      { Path: 'src/op.ts', Status: 'M', Staged: false },
+      { Path: 'src/dup.ts', Status: 'U', ConflictCode: 'UU', Staged: false },
+      { Path: 'src/dup.ts', Status: 'U', ConflictCode: 'UU', Staged: true },
+      { Path: 'src/op.ts', Status: 'U', ConflictCode: 'AU', Staged: false },
       { Path: 'src/normal.ts', Status: 'M', Staged: false },
     ]);
-    snap.Operation = { Kind: 'merge', InProgress: true, HasConflicts: true, ConflictFiles: ['src/op.ts'] };
+    snap.Operation = {
+      Kind: 'merge',
+      InProgress: true,
+      HasConflicts: true,
+      ConflictFiles: ['src/dup.ts', 'src/op.ts'],
+      OursLabel: 'HEAD (main)',
+      TheirsLabel: 'MERGE_HEAD (feat)',
+      CurrentSHA: 'deadbee',
+      CurrentSubject: 'feat: login retry',
+    };
+
+    const dupDiff: FileDiff = {
+      Path: 'src/dup.ts',
+      Status: 'U',
+      Kind: 'text',
+      Conflict: {
+        Code: 'UU',
+        Ours: { Label: 'HEAD (main)', ShortSHA: '1111111', BlobOID: 'oid-ours-1', ByteSize: 42, Absent: false, IsBinary: false },
+        Theirs: { Label: 'MERGE_HEAD (feat)', ShortSHA: '2222222', BlobOID: 'oid-theirs-1', ByteSize: 45, Absent: false, IsBinary: false },
+        Regions: [{ Index: 1, StartRow: 0, EndRow: 1, OursLines: 1, TheirsLines: 1 }],
+        Rows: [
+          {
+            Kind: 'conflict',
+            RegionIndex: 1,
+            Ours: { LineNum: 1, Text: 'const timeout = 1000;', WordSpans: [{ Start: 16, End: 20 }] },
+            Theirs: { LineNum: 1, Text: 'const timeout = 5000;', WordSpans: [{ Start: 16, End: 20 }] },
+          },
+        ],
+        WorkingMarkers: 1,
+      },
+    };
 
     patchWorkbenchState({
       hostId: 'local',
@@ -636,6 +672,7 @@ describe('ChangesStage Desktop-aligned layout', () => {
       worktreePath: '/repos/grove',
       repoName: 'grove',
       snapshot: snap,
+      diff: dupDiff,
     });
 
     render(<ChangesStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
@@ -646,10 +683,93 @@ describe('ChangesStage Desktop-aligned layout', () => {
     expect(screen.getAllByTitle('src/dup.ts')).toHaveLength(1);
     expect(within(conflictsGroup).getByText('dup.ts').getAttribute('title')).toBe('src/dup.ts');
     expect(within(conflictsGroup).getByText('op.ts').getAttribute('title')).toBe('src/op.ts');
-    expect(within(conflictsGroup).getAllByText('U')).toHaveLength(2);
-    expect(within(conflictsGroup).queryAllByRole('button')).toHaveLength(0);
+    // 2-letter conflict codes shown; clickable inline Mark Resolved button removed!
+    expect(within(conflictsGroup).getByText('UU')).toBeTruthy();
+    expect(within(conflictsGroup).getByText('AU')).toBeTruthy();
+    expect(within(conflictsGroup).queryByRole('button', { name: 'Mark src/dup.ts as resolved' })).toBeNull();
+    expect(within(conflictsGroup).queryByRole('button', { name: 'Mark src/op.ts as resolved' })).toBeNull();
+    expect(within(conflictsGroup).getByRole('button', { name: 'Open Merge Editor for src/dup.ts' })).toBeTruthy();
+    expect(within(conflictsGroup).queryByRole('button', { name: /Discard/i })).toBeNull();
     expect(screen.getByText('No staged changes')).toBeTruthy();
 
+    // Commit dock collapses into a 44px lock strip during an in-progress merge.
+    expect(screen.getByTestId('commit-lock-strip')).toBeTruthy();
+    expect(screen.queryByTestId('commit-dock')).toBeNull();
+
+    // Selecting a conflicted file renders 2-Way | Summary ConflictCompareView (STRICTLY NO 3-Way!).
+    fireEvent.click(within(conflictsGroup).getByText('dup.ts'));
+    const compareView = screen.getByTestId('conflict-compare-view');
+    expect(within(compareView).getByRole('tab', { name: '2-Way' }).getAttribute('aria-selected')).toBe('true');
+    expect(within(compareView).getByRole('tab', { name: 'Summary' })).toBeTruthy();
+    expect(within(compareView).queryByRole('tab', { name: /3-Way|Base/i })).toBeNull();
+
+    // Marker Guard: WorkingMarkers == 1 disables Mark Resolved and offers Stage with markers… confirmation.
+    const markBtn = within(compareView).getByRole('button', { name: 'Mark Resolved' }) as HTMLButtonElement;
+    expect(markBtn.disabled).toBe(true);
+    fireEvent.click(within(compareView).getByRole('button', { name: 'Stage with markers…' }));
+    const stageMarkersDialog = screen.getByRole('dialog', { name: 'Stage file with conflict markers?' });
+    fireEvent.click(within(stageMarkersDialog).getByRole('button', { name: 'Stage Anyway' }));
+    await waitFor(() => {
+      const stageAnywayCall = sent.find(
+        (m): m is Extract<WebviewToHostMessage, { type: 'rpc' }> =>
+          m.type === 'rpc' &&
+          m.method === 'branch.resolveConflict' &&
+          (m.params as Record<string, unknown>)?.resolution === 'resolved',
+      );
+      expect(stageAnywayCall?.params).toEqual({
+        repoPath: '/repos/grove',
+        path: 'src/dup.ts',
+        resolution: 'resolved',
+        expectedCode: 'UU',
+        expectedOursOID: 'oid-ours-1',
+        expectedTheirsOID: 'oid-theirs-1',
+      });
+      // Explicit Stage Anyway MUST NOT set requireCleanMarkers!
+      expect((stageAnywayCall?.params as Record<string, unknown>)?.requireCleanMarkers).toBeUndefined();
+    });
+
+    // Spatial Use Ours… opens bound confirmation dialog defaulting focus to Cancel.
+    fireEvent.click(within(compareView).getByRole('button', { name: 'Use Ours…' }));
+    const confirmDialog = screen.getByRole('dialog', { name: 'Use Ours for entire file?' });
+    expect(document.activeElement).toBe(within(confirmDialog).getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Use Ours' }));
+    await waitFor(() => {
+      expect(sent).toContainEqual(
+        expect.objectContaining({
+          type: 'rpc',
+          method: 'branch.resolveConflict',
+          params: {
+            repoPath: '/repos/grove',
+            path: 'src/dup.ts',
+            resolution: 'ours',
+            expectedCode: 'UU',
+            expectedOursOID: 'oid-ours-1',
+            expectedTheirsOID: 'oid-theirs-1',
+          },
+        }),
+      );
+    });
+
+    // Selecting AU file maps Theirs (absent!) to "Delete file…" and Ours (present) to "Keep modified…".
+    fireEvent.click(within(conflictsGroup).getByText('op.ts'));
+    expect(within(compareView).getByRole('button', { name: 'Keep modified…' })).toBeTruthy();
+    fireEvent.click(within(compareView).getByRole('button', { name: 'Delete file…' }));
+    const delDialog = screen.getByRole('dialog', { name: 'Delete src/op.ts?' });
+    expect(within(delDialog).getByText(/Delete src\/op\.ts from the working tree/i)).toBeTruthy();
+    // Snapshot drift auto-closes open confirmation dialog without writing!
+    act(() => {
+      const nextSnap = makeSnapshot([
+        { Path: 'src/op.ts', Status: 'U', ConflictCode: 'UU', Staged: false },
+      ]);
+      nextSnap.Operation = { ...snap.Operation, CurrentSHA: '9999999' };
+      patchWorkbenchState({ snapshot: nextSnap });
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // Restore original snapshot to verify Stage All & Discard All still skip conflicted files.
+    act(() => {
+      patchWorkbenchState({ snapshot: snap });
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Stage All' }));
     await waitFor(() => {
       const stageCall = sent.find(
@@ -667,6 +787,186 @@ describe('ChangesStage Desktop-aligned layout', () => {
       );
       expect(discardCall?.params).toEqual({ repoPath: '/repos/grove', paths: ['src/normal.ts'] });
     });
+  });
+
+  it('promotes Mark Resolved when WorkingMarkers === 0 and renders adaptive Commit Dock for no-op conflicts', async () => {
+    const sent: WebviewToHostMessage[] = [];
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        sent.push(msg);
+        if (msg.type === 'rpc' && msg.method === 'branch.resolveConflict') {
+          queueMicrotask(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: { type: 'rpcResult', id: msg.id, result: {} } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        }
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    // No-op (autostash) conflict: InProgress=false, HasConflicts=true.
+    const snap = makeSnapshot([
+      { Path: 'src/stash.ts', Status: 'U', ConflictCode: 'UU', Staged: false },
+    ]);
+    snap.Operation = { Kind: '', InProgress: false, HasConflicts: true, ConflictFiles: ['src/stash.ts'] };
+    const cleanDiff: FileDiff = {
+      Path: 'src/stash.ts',
+      Status: 'U',
+      Kind: 'text',
+      Conflict: {
+        Code: 'UU',
+        Ours: { Label: 'Working Tree', ShortSHA: '1111111', BlobOID: 'oid-a', ByteSize: 20, Absent: false, IsBinary: false },
+        Theirs: { Label: 'Stash', ShortSHA: '2222222', BlobOID: 'oid-b', ByteSize: 22, Absent: false, IsBinary: false },
+        Regions: [{ Index: 1, StartRow: 0, EndRow: 1, OursLines: 1, TheirsLines: 1 }],
+        Rows: [
+          {
+            Kind: 'conflict',
+            RegionIndex: 1,
+            Ours: { LineNum: 1, Text: 'a = 1' },
+            Theirs: { LineNum: 1, Text: 'a = 2' },
+          },
+        ],
+        WorkingMarkers: 0,
+      },
+    };
+
+    patchWorkbenchState({
+      hostId: 'local',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      snapshot: snap,
+      selectedTarget: { filePath: 'src/stash.ts', staged: false },
+      diff: cleanDiff,
+    });
+
+    render(
+      <>
+        <ConflictBanner onRefresh={vi.fn()} />
+        <ChangesStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />
+      </>,
+    );
+
+    // No-Op banner shows zero Continue/Skip/Abort buttons.
+    const banner = screen.getByRole('status');
+    expect(within(banner).queryByRole('button', { name: /Continue|Skip|Abort/i })).toBeNull();
+
+    // Commit Dock stays editable with guardrail strip, while BOTH Amend & Commit are disabled.
+    expect(screen.getByTestId('commit-dock')).toBeTruthy();
+    expect(screen.getByTestId('commit-guardrail')).toBeTruthy();
+    expect((screen.getByLabelText('Amend') as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByRole('button', { name: 'Commit' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // WorkingMarkers === 0 promotes Mark Resolved and shows read-only clean indicator on row.
+    const markBtn = screen.getByRole('button', { name: 'Mark Resolved' }) as HTMLButtonElement;
+    expect(markBtn.disabled).toBe(false);
+    expect(screen.getByLabelText('No conflict markers detected in src/stash.ts')).toBeTruthy();
+    fireEvent.click(markBtn);
+    await waitFor(() => {
+      expect(sent).toContainEqual(
+        expect.objectContaining({
+          type: 'rpc',
+          method: 'branch.resolveConflict',
+          params: {
+            repoPath: '/repos/grove',
+            path: 'src/stash.ts',
+            resolution: 'resolved',
+            expectedCode: 'UU',
+            expectedOursOID: 'oid-a',
+            expectedTheirsOID: 'oid-b',
+            requireCleanMarkers: true,
+          },
+        }),
+      );
+    });
+  });
+
+  it('auto-closes Use Theirs confirmation when snapshot drifts UU -> AU with same SHA and stale diff, and blocks direct Mark Resolved during loading', () => {
+    const sent: WebviewToHostMessage[] = [];
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        sent.push(msg);
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    const snapUU = makeSnapshot([
+      { Path: 'src/file.ts', Status: 'U', ConflictCode: 'UU', Staged: false },
+    ]);
+    snapUU.Operation = {
+      Kind: 'merge',
+      InProgress: true,
+      HasConflicts: true,
+      ConflictFiles: ['src/file.ts'],
+      CurrentSHA: 'same123',
+      OursLabel: 'HEAD',
+      TheirsLabel: 'MERGE_HEAD',
+    };
+    const staleDiff: FileDiff = {
+      Path: 'src/file.ts',
+      Status: 'U',
+      Kind: 'text',
+      Conflict: {
+        Code: 'UU',
+        Ours: { Label: 'HEAD', ShortSHA: '111', BlobOID: 'oid-1', ByteSize: 10, Absent: false, IsBinary: false },
+        Theirs: { Label: 'MERGE_HEAD', ShortSHA: '222', BlobOID: 'oid-2', ByteSize: 12, Absent: false, IsBinary: false },
+        Regions: [{ Index: 1, StartRow: 0, EndRow: 1, OursLines: 1, TheirsLines: 1 }],
+        Rows: [
+          {
+            Kind: 'conflict',
+            RegionIndex: 1,
+            Ours: { LineNum: 1, Text: 'a = 1' },
+            Theirs: { LineNum: 1, Text: 'a = 2' },
+          },
+        ],
+        WorkingMarkers: 0,
+      },
+    };
+
+    patchWorkbenchState({
+      hostId: 'local',
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      repoName: 'grove',
+      snapshot: snapUU,
+      selectedTarget: { filePath: 'src/file.ts', staged: false },
+      diff: staleDiff,
+      diffLoading: false,
+      diffError: null,
+    });
+
+    render(<ChangesStage onRefresh={vi.fn()} onReloadDiffOptions={vi.fn()} />);
+
+    // Open Use Theirs… confirmation while file is UU.
+    fireEvent.click(screen.getByRole('button', { name: 'Use Theirs…' }));
+    expect(screen.getByRole('dialog', { name: 'Use Theirs for entire file?' })).toBeTruthy();
+
+    // Mutate ONLY snapshot.Changes UU -> AU, keeping SAME path, SAME CurrentSHA, and STALE UU diff!
+    act(() => {
+      const snapAU = makeSnapshot([
+        { Path: 'src/file.ts', Status: 'U', ConflictCode: 'AU', Staged: false },
+      ]);
+      snapAU.Operation = { ...snapUU.Operation };
+      patchWorkbenchState({ snapshot: snapAU });
+    });
+
+    // Confirmation modal MUST auto-close, zero resolveConflict RPC sent, live button reflects AU deletion,
+    // and stale WorkingMarkers === 0 MUST NOT allow direct Mark Resolved!
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(sent.filter((m) => m.type === 'rpc' && m.method === 'branch.resolveConflict')).toHaveLength(0);
+    expect(screen.getByRole('button', { name: 'Delete file…' })).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Mark Resolved' }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Also verify diffLoading disables direct Mark Resolved even when snapshot matches stale diff.
+    act(() => {
+      patchWorkbenchState({ snapshot: snapUU, diffLoading: true });
+    });
+    expect((screen.getByRole('button', { name: 'Mark Resolved' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('defaults to tree mode, posts setFileTreeMode on toggle, persists across remount and repo switch, and reflects host sync', () => {

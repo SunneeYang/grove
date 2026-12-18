@@ -149,6 +149,49 @@ func GitStatusBadge(p theme.Palette, code string) ui.Element {
 		})
 }
 
+// ConflictCodeBadge renders a 2-letter Git porcelain conflict badge (UU, AA, DU, UD, DD, AU, UA)
+// or BIN for binary conflicts, using amber for content conflicts and red for delete-involved codes.
+func ConflictCodeBadge(p theme.Palette, code string, isBinary bool) ui.Element {
+	c := strings.ToUpper(strings.TrimSpace(code))
+	if isBinary {
+		c = "BIN"
+	} else if c == "" {
+		c = "U"
+	} else if len(c) > 3 {
+		c = c[:2]
+	}
+	fg, bg := p.Modified, p.Modified.Alpha(0.14)
+	switch c {
+	case "DU", "UD", "DD":
+		fg, bg = p.Removed, p.RemovedBg
+	}
+	minW := max(22, p.FontCaption+11)
+	if len(c) >= 3 {
+		minW = max(26, p.FontCaption+15)
+	}
+	return ui.Row().
+		Style(
+			s.MinWidth(minW),
+			s.Height(max(16, p.FontCaption+5)),
+			s.Padding(0, 3),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Radius(theme.RadiusSm),
+			s.Background(bg),
+			s.NoShrink(true),
+		).
+		Children(func() {
+			ui.Text(c).Style(
+				s.Font(theme.FontMono),
+				s.FontSize(min(p.FontCaption, 10.5)),
+				s.FontWeight(s.Semibold),
+				s.FontFeatures("tnum"),
+				s.TextColor(fg),
+				s.SingleLine(true),
+			)
+		})
+}
+
 // FilterChip renders a compact toggleable filter pill. Pass count < 0 to omit the counter.
 func FilterChip(p theme.Palette, label string, active bool, count int, onClick func()) ui.Element {
 	bg := s.Transparent

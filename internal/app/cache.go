@@ -521,6 +521,21 @@ func EstimateFileDiffBytes(d *model.FileDiff) int64 {
 	if d.SemanticData != nil {
 		size += int64(len(d.SemanticData.Entries) * 96)
 	}
+	if c := d.Conflict; c != nil {
+		size += int64(256 + len(c.Code) +
+			len(c.Ours.Label) + len(c.Ours.ShortSHA) + len(c.Ours.BlobOID) +
+			len(c.Theirs.Label) + len(c.Theirs.ShortSHA) + len(c.Theirs.BlobOID) +
+			len(c.Regions)*40)
+		for i := range c.Rows {
+			size += 64
+			if cell := c.Rows[i].Ours; cell != nil {
+				size += int64(64 + len(cell.Text) + len(cell.Tokens)*48 + len(cell.WordSpans)*16)
+			}
+			if cell := c.Rows[i].Theirs; cell != nil {
+				size += int64(64 + len(cell.Text) + len(cell.Tokens)*48 + len(cell.WordSpans)*16)
+			}
+		}
+	}
 	return size
 }
 

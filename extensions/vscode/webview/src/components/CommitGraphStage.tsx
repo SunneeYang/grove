@@ -417,6 +417,12 @@ export function CommitGraphStage({
       const conflict = getBranchOpConflict(res);
       if (conflict) {
         notify('warn', `Cherry-pick ${commit.ShortHash} paused with merge conflicts`, conflict.detail);
+        patchWorkbenchState({
+          mode: 'changes',
+          ...(conflict.files?.[0]
+            ? { selectedTarget: { filePath: conflict.files[0], staged: false } }
+            : {}),
+        });
       } else {
         notify('info', `Cherry-picked ${commit.ShortHash}`);
       }

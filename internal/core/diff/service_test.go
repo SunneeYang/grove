@@ -564,6 +564,43 @@ func TestRangeDiffRejectsInvalidInputs(t *testing.T) {
 	}
 }
 
+func TestGetFileDiffDeleteModifyConflicts(t *testing.T) {
+	repo, git, service := testRepo(t, nil)
+	writeFile(t, repo, "uu.txt", "base uu\n")
+	writeFile(t, repo, "du.txt", "base du\n")
+	writeFile(t, repo, "ud.txt", "base ud\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+
+	git("switch", "-c", "side")
+	writeFile(t, repo, "uu.txt", "side uu\n")
+	writeFile(t, repo, "du.txt", "side du modified\n")
+	git("rm", "ud.txt")
+	git("add", "-A")
+	git("commit", "-m", "side")
+
+	git("switch", "main")
+	writeFile(t, repo, "uu.txt", "main uu\n")
+	git("rm", "du.txt")
+	writeFile(t, repo, "ud.txt", "main ud modified\n")
+	git("add", "-A")
+	git("commit", "-m", "main")
+
+	if _, err := service.runner.Run(t.Context(), repo, "merge", "side"); err == nil {
+		t.Fatal("expected merge conflict")
+	}
+
+	for _, name := range []string{"uu.txt", "du.txt", "ud.txt"} {
+		got, err := service.GetFileDiff(t.Context(), repo, name, DiffOptions{KnownStatus: "U", Highlight: true})
+		if err != nil {
+			t.Fatalf("GetFileDiff(%s) error: %v", name, err)
+		}
+		if got.Status != "U" || len(got.Hunks) == 0 {
+			t.Fatalf("GetFileDiff(%s) = %+v, want Status=U and non-empty Hunks", name, got)
+		}
+	}
+}
+
 func testRepo(t *testing.T, cfg *config.Config) (string, func(...string) string, *Service) {
 	t.Helper()
 	repo := t.TempDir()

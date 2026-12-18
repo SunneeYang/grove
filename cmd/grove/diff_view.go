@@ -38,8 +38,10 @@ type diffCanvas struct {
 	moveExpanded   map[int]bool
 
 	tableState
-	pixelDiff bool
-	images    imagePreviews
+	pixelDiff       bool
+	images          imagePreviews
+	conflictSummary bool
+	conflictRegion  int
 }
 
 type contextGap struct {
@@ -250,6 +252,34 @@ func (m *app) rebuildDiffMatches(jump bool) {
 	if q == "" {
 		s.diffMatch = 0
 		return
+	}
+	if m.showConflictView() {
+		if file, ok := m.isSelectedFileConflicted(); ok {
+			w := max(1, m.diffPaneInnerWidth())
+			all, _ := m.buildConflictDisplayLines(file, w)
+			if len(all) > 1 {
+				for i, line := range all[1:] {
+					if strings.Contains(strings.ToLower(ansi.Strip(line)), q) {
+						s.diffMatches = append(s.diffMatches, i)
+					}
+				}
+			}
+			if len(s.diffMatches) == 0 {
+				s.diffMatch = 0
+				return
+			}
+			if jump {
+				i, _ := slices.BinarySearch(s.diffMatches, s.offset)
+				if i >= len(s.diffMatches) {
+					i = 0
+				}
+				s.diffMatch = i
+				s.offset = s.diffMatches[i]
+			} else {
+				s.diffMatch = clamp(s.diffMatch, 0, len(s.diffMatches)-1)
+			}
+			return
+		}
 	}
 	if s.splitDiff() {
 		for i, r := range s.splitRows {
@@ -526,6 +556,14 @@ func (m *app) patchKey(k string) tea.Cmd {
 		}
 		return nil
 	}
+	if s.mode == stageChanges {
+		if file, ok := m.isSelectedFileConflicted(); ok && m.showConflictView() {
+			if k == "c" || k == "A" {
+				return m.fileKey(k)
+			}
+			return m.conflictKey(file, k)
+		}
+	}
 	switch {
 	case k == "t" && s.hasSemantic():
 		s.semanticView = !s.semanticView
@@ -641,9 +679,15 @@ func (m *app) patchKey(k string) tea.Cmd {
 			}
 		}
 	case " ":
-		if s.mode == stageChanges && m.busy == "" && slices.Contains(s.visibleHunks, s.hunk) {
+		if s.mode == stageChanges && m.busy == "" {
 			file, ok := s.file()
 			if !ok {
+				return nil
+			}
+			if m.isConflictedFile(file) {
+				return m.promptResolveConflict(file, model.ConflictMarkResolved)
+			}
+			if !slices.Contains(s.visibleHunks, s.hunk) {
 				return nil
 			}
 			activeSvc := m.activeServices()
@@ -658,7 +702,7 @@ func (m *app) patchKey(k string) tea.Cmd {
 		}
 	case "d":
 		if s.mode == stageChanges && s.textDiff() && m.busy == "" && slices.Contains(s.visibleHunks, s.hunk) {
-			if file, ok := s.file(); ok && !file.Staged && file.Status != "?" {
+			if file, ok := s.file(); ok && !file.Staged && file.Status != "?" && !m.isConflictedFile(file) {
 				activeSvc := m.activeServices()
 				if activeSvc == nil {
 					return nil
@@ -801,6 +845,12 @@ func (m *app) diffHeader(file model.FileChange, w int) ([]string, []diffButton) 
 	var first, second string
 	var alternate bool
 	switch {
+	case m.showConflictView():
+		if m.canShowConflictTwoWay() {
+			first, second, alternate, key = "2-Way", "Summary", s.conflictSummary, "v"
+		} else {
+			right = modeChip("Summary", true)
+		}
 	case s.showImage():
 		first, second, alternate, key = "Side-by-Side", "Pixel Diff", s.pixelDiff, "v"
 	case s.hasRawTable():
@@ -833,7 +883,11 @@ func (m *app) diffHeader(file model.FileChange, w int) ([]string, []diffButton) 
 	}
 	dir, name := path.Split(file.Path)
 	dir, name = terminalText(dir), terminalText(name)
-	prefix := marker + bar.RenderFileStatus(file.Status) + " "
+	statusBadge := bar.RenderFileStatus(file.Status)
+	if m.isConflictedFile(file) {
+		statusBadge = bar.renderConflictCode(file, s.patch.Conflict)
+	}
+	prefix := marker + statusBadge + " "
 	var delta string
 	if file.Additions != 0 || file.Deletions != 0 {
 		delta = " " + bar.StagedCount.Render(fmt.Sprintf("+%d", file.Additions)) +
@@ -848,7 +902,7 @@ func (m *app) diffHeader(file model.FileChange, w int) ([]string, []diffButton) 
 	dir = clip(dir, dirW)
 	left := prefix + bar.Muted.Render(dir) + bar.RepoName.Render(name) + delta
 	lines := []string{onSurface(alignStyled(left, right, w, bar.RowSpace), tuiBgPane)}
-	if !s.textDiff() || s.showSemantic() || m.cfg == nil || len(s.patch.Hunks) == 0 && !m.cfg.UI.IgnoreWhitespace {
+	if m.showConflictView() || !s.textDiff() || s.showSemantic() || m.cfg == nil || len(s.patch.Hunks) == 0 && !m.cfg.UI.IgnoreWhitespace {
 		return lines, buttons
 	}
 	st := s.patch.Structure
@@ -972,6 +1026,8 @@ func (m *app) patchLines(w, h int) []string {
 		return add(m.styles.HealthErr.Render(" " + terminalText(s.patchErr.Error())))
 	case s.patchBusy:
 		return add(m.styles.Muted.Render(" Loading diff…"))
+	case m.showConflictView():
+		return append(lines, m.conflictLines(file, w, remaining)...)
 	case s.isLFS() && !s.raw:
 		return append(lines, m.styles.renderLFSCard(s.oldPtr, s.newPtr, s.downloaded, w, remaining)...)
 	case s.showTable():
@@ -1066,19 +1122,21 @@ func (m *app) renderDiffRow(i, w int) string {
 	hint := ""
 	if active && s.mode == stageChanges {
 		f, _ := s.file()
-		for _, candidate := range []string{"[Space] Stage Hunk · [d] Discard", "[Space] Stage Hunk"} {
-			if f.Staged {
-				candidate = "[Space] Unstage Hunk"
-			} else if f.Status == "?" {
-				candidate = "[Space] Stage Hunk"
-			}
-			if n := w - lipgloss.Width(candidate) - 1; n >= 22 {
-				w = n
-				hint = styles.DiffHunkRange.Render(" " + candidate)
-				break
-			}
-			if f.Staged || f.Status == "?" {
-				break
+		if !m.isConflictedFile(f) {
+			for _, candidate := range []string{"[Space] Stage Hunk · [d] Discard", "[Space] Stage Hunk"} {
+				if f.Staged {
+					candidate = "[Space] Unstage Hunk"
+				} else if f.Status == "?" {
+					candidate = "[Space] Stage Hunk"
+				}
+				if n := w - lipgloss.Width(candidate) - 1; n >= 22 {
+					w = n
+					hint = styles.DiffHunkRange.Render(" " + candidate)
+					break
+				}
+				if f.Staged || f.Status == "?" {
+					break
+				}
 			}
 		}
 	}
