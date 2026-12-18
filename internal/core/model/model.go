@@ -35,13 +35,14 @@ type WorktreeInfo struct {
 }
 
 type FileChange struct {
-	Path      string
-	OldPath   string
-	Status    string
-	Staged    bool
-	Additions int
-	Deletions int
-	IsBinary  bool
+	Path         string
+	OldPath      string
+	Status       string
+	ConflictCode string `json:",omitempty"`
+	Staged       bool
+	Additions    int
+	Deletions    int
+	IsBinary     bool
 }
 
 type DiffLineKind string
@@ -135,10 +136,61 @@ type TableCell struct {
 	Changed  bool
 }
 
+type WordSpan struct {
+	Start int
+	End   int
+}
+
+type ConflictSide struct {
+	Label             string
+	ShortSHA          string
+	BlobOID           string
+	ByteSize          int64
+	Absent            bool
+	IsBinary          bool
+	NoTrailingNewline bool `json:",omitempty"`
+}
+
+// ConflictRegion spans rows [StartRow, EndRow] (inclusive) in ConflictDiff.Rows.
+type ConflictRegion struct {
+	Index       int
+	StartRow    int
+	EndRow      int
+	OursLines   int
+	TheirsLines int
+}
+
+type ConflictCell struct {
+	LineNum   int
+	Text      string
+	Tokens    []HighlightToken
+	WordSpans []WordSpan
+	Spacer    bool
+}
+
+type ConflictAlignedRow struct {
+	Kind        string
+	RegionIndex int
+	Ours        *ConflictCell
+	Theirs      *ConflictCell
+}
+
+type ConflictDiff struct {
+	Code           string
+	Ours           ConflictSide
+	Theirs         ConflictSide
+	Regions        []ConflictRegion
+	Rows           []ConflictAlignedRow
+	WorkingMarkers int
+	TooLarge       bool
+	SummaryOnly    bool
+}
+
 type FileDiff struct {
 	Kind                 DiffKind
 	Image                *ImageDiff
 	Table                *TableDiff
+	Conflict             *ConflictDiff `json:",omitempty"`
 	Path                 string
 	OldPath              string
 	Status               string
@@ -311,6 +363,15 @@ const (
 	OpRebase     RepoOperationKind = "rebase"
 	OpCherryPick RepoOperationKind = "cherry-pick"
 	OpRevert     RepoOperationKind = "revert"
+	OpConflict   RepoOperationKind = "conflict"
+)
+
+type ConflictResolution string
+
+const (
+	ConflictOurs         ConflictResolution = "ours"
+	ConflictTheirs       ConflictResolution = "theirs"
+	ConflictMarkResolved ConflictResolution = "resolved"
 )
 
 type ResetMode string
@@ -331,10 +392,16 @@ type StashItem struct {
 }
 
 type RepoOperationState struct {
-	Kind          RepoOperationKind
-	InProgress    bool
-	HasConflicts  bool
-	ConflictFiles []string
+	Kind           RepoOperationKind
+	InProgress     bool
+	HasConflicts   bool
+	ConflictFiles  []string
+	CurrentSHA     string `json:",omitempty"`
+	CurrentSubject string `json:",omitempty"`
+	HeadName       string `json:",omitempty"`
+	OntoSHA        string `json:",omitempty"`
+	OursLabel      string `json:",omitempty"`
+	TheirsLabel    string `json:",omitempty"`
 }
 
 type PullStrategy string

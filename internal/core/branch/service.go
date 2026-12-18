@@ -114,10 +114,10 @@ func (s *Service) ListTags(ctx context.Context, repoPath string, limit int) ([]m
 	return tags, nil
 }
 
-// InProgressOperation checks marker files under the Git directory without spawning a
-// subprocess when .git is a standard directory or gitdir file. It does not inspect conflicts.
+// InProgressOperation checks marker files under the Git directory without spawning
+// a subprocess. It requires repoPath to have a standard .git directory or gitdir file.
 func (s *Service) InProgressOperation(ctx context.Context, repoPath string) (model.RepoOperationState, error) {
-	state, _, err := s.inProgressOperation(ctx, repoPath, false)
+	state, _, _, err := s.inProgressOperation(ctx, repoPath, false, false)
 	return state, err
 }
 
@@ -134,15 +134,26 @@ func (s *Service) OperationStateWithProgress(ctx context.Context, repoPath strin
 	return s.operationState(ctx, repoPath, true)
 }
 
-func (s *Service) inProgressOperation(ctx context.Context, repoPath string, includeProgress bool) (model.RepoOperationState, RebaseProgress, error) {
+func (s *Service) inProgressOperation(ctx context.Context, repoPath string, includeProgress, allowSubprocess bool) (model.RepoOperationState, RebaseProgress, string, error) {
 	var state model.RepoOperationState
 	var progress RebaseProgress
+	var currentFullSHA string
 	if err := ctx.Err(); err != nil {
-		return state, progress, err
+		return state, progress, "", err
 	}
-	gitDir, err := s.resolveGitDir(ctx, repoPath)
-	if err != nil {
-		return state, progress, err
+	var gitDir string
+	if allowSubprocess {
+		var err error
+		gitDir, err = s.resolveGitDir(ctx, repoPath)
+		if err != nil {
+			return state, progress, "", err
+		}
+	} else {
+		var ok bool
+		gitDir, ok = resolveGitDirReadOnly(repoPath)
+		if !ok {
+			return state, progress, "", fmt.Errorf("cannot resolve git directory for %q without subprocess", repoPath)
+		}
 	}
 	for _, marker := range []struct {
 		name string
@@ -157,24 +168,88 @@ func (s *Service) inProgressOperation(ctx context.Context, repoPath string, incl
 	} {
 		if _, err := os.Stat(filepath.Join(gitDir, marker.name)); err == nil {
 			state.Kind, state.InProgress = marker.kind, true
-			if includeProgress && marker.kind == model.OpRebase {
-				step, total := "msgnum", "end"
-				if marker.name == "rebase-apply" {
-					step, total = "next", "last"
+			switch marker.kind {
+			case model.OpRebase:
+				if includeProgress {
+					step, total := "msgnum", "end"
+					if marker.name == "rebase-apply" {
+						step, total = "next", "last"
+					}
+					progress.Step = readRebaseNumber(gitDir, marker.name, step)
+					progress.Total = readRebaseNumber(gitDir, marker.name, total)
 				}
-				progress.Step = readRebaseNumber(gitDir, marker.name, step)
-				progress.Total = readRebaseNumber(gitDir, marker.name, total)
+				if headName := readGitFirstLine(filepath.Join(gitDir, marker.name, "head-name")); headName != "" {
+					state.HeadName = strings.TrimPrefix(headName, "refs/heads/")
+				}
+				if onto := readGitFirstLine(filepath.Join(gitDir, marker.name, "onto")); isHexCommitSHA(onto) {
+					state.OntoSHA = shortCommitSHA(onto)
+				}
+				stoppedFile := "stopped-sha"
+				if marker.name == "rebase-apply" {
+					stoppedFile = "original-commit"
+				}
+				if cur := readGitFirstLine(filepath.Join(gitDir, marker.name, stoppedFile)); isHexCommitSHA(cur) {
+					currentFullSHA = cur
+					state.CurrentSHA = shortCommitSHA(cur)
+				}
+				if state.OntoSHA != "" {
+					state.OursLabel = "HEAD (onto " + state.OntoSHA + ")"
+				} else {
+					state.OursLabel = "HEAD"
+				}
+				if state.CurrentSHA != "" {
+					state.TheirsLabel = state.CurrentSHA + " (replayed)"
+				} else {
+					state.TheirsLabel = "Replayed commit"
+				}
+			case model.OpMerge:
+				if cur := readGitFirstLine(filepath.Join(gitDir, "MERGE_HEAD")); isHexCommitSHA(cur) {
+					currentFullSHA = cur
+					state.CurrentSHA = shortCommitSHA(cur)
+				}
+				if branch := readCurrentBranchFromGitDir(gitDir); branch != "" {
+					state.OursLabel = "HEAD (" + branch + ")"
+				} else {
+					state.OursLabel = "HEAD"
+				}
+				if state.CurrentSHA != "" {
+					state.TheirsLabel = state.CurrentSHA + " (incoming)"
+				} else {
+					state.TheirsLabel = "Incoming"
+				}
+			case model.OpCherryPick:
+				if cur := readGitFirstLine(filepath.Join(gitDir, "CHERRY_PICK_HEAD")); isHexCommitSHA(cur) {
+					currentFullSHA = cur
+					state.CurrentSHA = shortCommitSHA(cur)
+				}
+				state.OursLabel = "HEAD"
+				if state.CurrentSHA != "" {
+					state.TheirsLabel = state.CurrentSHA + " (cherry-pick)"
+				} else {
+					state.TheirsLabel = "Cherry-pick"
+				}
+			case model.OpRevert:
+				if cur := readGitFirstLine(filepath.Join(gitDir, "REVERT_HEAD")); isHexCommitSHA(cur) {
+					currentFullSHA = cur
+					state.CurrentSHA = shortCommitSHA(cur)
+				}
+				state.OursLabel = "HEAD"
+				if state.CurrentSHA != "" {
+					state.TheirsLabel = "Parent of " + state.CurrentSHA + " (revert)"
+				} else {
+					state.TheirsLabel = "Reverted state"
+				}
 			}
 			break
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return state, progress, err
+			return state, progress, "", err
 		}
 	}
-	return state, progress, nil
+	return state, progress, currentFullSHA, nil
 }
 
 func (s *Service) operationState(ctx context.Context, repoPath string, includeProgress bool) (model.RepoOperationState, RebaseProgress, error) {
-	state, progress, err := s.inProgressOperation(ctx, repoPath, includeProgress)
+	state, progress, currentFullSHA, err := s.inProgressOperation(ctx, repoPath, includeProgress, true)
 	if err != nil {
 		return state, progress, err
 	}
@@ -185,42 +260,98 @@ func (s *Service) operationState(ctx context.Context, repoPath string, includePr
 	if conflicts := parseUnmergedFiles(raw); len(conflicts) > 0 {
 		state.HasConflicts = true
 		state.ConflictFiles = conflicts
+		if !state.InProgress {
+			state.OursLabel = "Current (Stage 2)"
+			state.TheirsLabel = "Incoming (Stage 3)"
+		}
+	}
+	if currentFullSHA != "" {
+		if subject, subErr := s.runner.Run(ctx, repoPath, "--no-optional-locks", "log", "-1", "--format=%s", "--end-of-options", currentFullSHA); subErr == nil {
+			state.CurrentSubject = strings.TrimRight(subject, "\r\n")
+		}
 	}
 	return state, progress, nil
 }
 
-func (s *Service) resolveGitDir(ctx context.Context, repoPath string) (string, error) {
-	if repoPath != "" {
-		dotGit := filepath.Join(repoPath, ".git")
-		if info, err := os.Stat(dotGit); err == nil {
-			if info.IsDir() {
-				if abs, err := filepath.Abs(dotGit); err == nil {
-					return abs, nil
-				}
-				return dotGit, nil
-			}
-			if info.Mode().IsRegular() {
-				if data, err := os.ReadFile(dotGit); err == nil {
-					line, _, _ := strings.Cut(string(data), "\n")
-					line = strings.TrimSuffix(line, "\r")
-					if target, ok := strings.CutPrefix(line, "gitdir:"); ok {
-						target = strings.TrimSpace(target)
-						if target != "" {
-							if !filepath.IsAbs(target) {
-								target = filepath.Join(repoPath, target)
-							}
-							target = filepath.Clean(target)
-							if st, err := os.Stat(target); err == nil && st.IsDir() {
-								if abs, err := filepath.Abs(target); err == nil {
-									return abs, nil
-								}
-								return target, nil
-							}
+func readGitFirstLine(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	line, _, _ := strings.Cut(string(data), "\n")
+	return strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+}
+
+func readCurrentBranchFromGitDir(gitDir string) string {
+	line := readGitFirstLine(filepath.Join(gitDir, "HEAD"))
+	if branch, ok := strings.CutPrefix(line, "ref: refs/heads/"); ok {
+		return branch
+	}
+	return ""
+}
+
+func isHexCommitSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func shortCommitSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+func resolveGitDirReadOnly(repoPath string) (string, bool) {
+	if repoPath == "" {
+		return "", false
+	}
+	dotGit := filepath.Join(repoPath, ".git")
+	info, err := os.Stat(dotGit)
+	if err != nil {
+		return "", false
+	}
+	if info.IsDir() {
+		if abs, err := filepath.Abs(dotGit); err == nil {
+			return abs, true
+		}
+		return dotGit, true
+	}
+	if info.Mode().IsRegular() {
+		if data, err := os.ReadFile(dotGit); err == nil {
+			line, _, _ := strings.Cut(string(data), "\n")
+			line = strings.TrimSuffix(line, "\r")
+			if target, ok := strings.CutPrefix(line, "gitdir:"); ok {
+				target = strings.TrimSpace(target)
+				if target != "" {
+					if !filepath.IsAbs(target) {
+						target = filepath.Join(repoPath, target)
+					}
+					target = filepath.Clean(target)
+					if st, err := os.Stat(target); err == nil && st.IsDir() {
+						if abs, err := filepath.Abs(target); err == nil {
+							return abs, true
 						}
+						return target, true
 					}
 				}
 			}
 		}
+	}
+	return "", false
+}
+
+func (s *Service) resolveGitDir(ctx context.Context, repoPath string) (string, error) {
+	if gitDir, ok := resolveGitDirReadOnly(repoPath); ok {
+		return gitDir, nil
 	}
 	raw, err := s.runner.Run(ctx, repoPath, "rev-parse", "--absolute-git-dir")
 	if err != nil {
@@ -789,7 +920,7 @@ func (s *Service) workingTreeDirty(ctx context.Context, repoPath string) (bool, 
 }
 
 func (s *Service) AbortOperation(ctx context.Context, repoPath string) error {
-	state, err := s.InProgressOperation(ctx, repoPath)
+	state, _, _, err := s.inProgressOperation(ctx, repoPath, false, true)
 	if err != nil {
 		return err
 	}
@@ -803,7 +934,7 @@ func (s *Service) AbortOperation(ctx context.Context, repoPath string) error {
 
 func (s *Service) ContinueOperation(ctx context.Context, repoPath string) (model.BranchOpResult, error) {
 	result := model.BranchOpResult{Operation: "continue"}
-	state, err := s.InProgressOperation(ctx, repoPath)
+	state, _, _, err := s.inProgressOperation(ctx, repoPath, false, true)
 	if err != nil {
 		return result, err
 	}
@@ -816,6 +947,116 @@ func (s *Service) ContinueOperation(ctx context.Context, repoPath string) (model
 	default:
 		return result, errors.New("no merge, rebase, cherry-pick, or revert in progress")
 	}
+}
+
+func (s *Service) SkipOperation(ctx context.Context, repoPath string) (model.BranchOpResult, error) {
+	result := model.BranchOpResult{Operation: "skip"}
+	state, _, _, err := s.inProgressOperation(ctx, repoPath, false, true)
+	if err != nil {
+		return result, err
+	}
+	result.Target = string(state.Kind)
+	switch state.Kind {
+	case model.OpRebase, model.OpCherryPick, model.OpRevert:
+		return s.run(ctx, repoPath, result, "-c", "core.editor=true", string(state.Kind), "--skip")
+	default:
+		return result, errors.New("skip is only supported during rebase, cherry-pick, or revert")
+	}
+}
+
+func (s *Service) ResolveConflict(ctx context.Context, repoPath, filePath string, resolution model.ConflictResolution) error {
+	cleaned, err := cleanRepoFilePath(filePath)
+	if err != nil {
+		return err
+	}
+	switch resolution {
+	case model.ConflictOurs, model.ConflictTheirs, model.ConflictMarkResolved:
+	default:
+		return fmt.Errorf("invalid conflict resolution %q", resolution)
+	}
+	raw, err := s.runner.RunBytes(ctx, repoPath, "--no-optional-locks", "--literal-pathspecs", "ls-files", "--unmerged", "--full-name", "-z", "--", cleaned)
+	if err != nil {
+		return err
+	}
+	stages := parseUnmergedStages(raw, cleaned)
+	if len(stages) == 0 {
+		return fmt.Errorf("%q has no unresolved conflicts", cleaned)
+	}
+	info, statErr := os.Lstat(filepath.Join(repoPath, filepath.FromSlash(cleaned)))
+	if statErr == nil && info.IsDir() {
+		return fmt.Errorf("cannot resolve conflict for %q: working tree path is a directory", cleaned)
+	}
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+	switch resolution {
+	case model.ConflictOurs:
+		if stages[2] {
+			if _, err = s.runner.Run(ctx, repoPath, "--literal-pathspecs", "checkout", "--ours", "--", cleaned); err == nil {
+				_, err = s.runner.Run(ctx, repoPath, "--literal-pathspecs", "add", "--", cleaned)
+			}
+		} else {
+			_, err = s.runner.Run(ctx, repoPath, "--literal-pathspecs", "rm", "-f", "--ignore-unmatch", "--", cleaned)
+		}
+	case model.ConflictTheirs:
+		if stages[3] {
+			if _, err = s.runner.Run(ctx, repoPath, "--literal-pathspecs", "checkout", "--theirs", "--", cleaned); err == nil {
+				_, err = s.runner.Run(ctx, repoPath, "--literal-pathspecs", "add", "--", cleaned)
+			}
+		} else {
+			_, err = s.runner.Run(ctx, repoPath, "--literal-pathspecs", "rm", "-f", "--ignore-unmatch", "--", cleaned)
+		}
+	case model.ConflictMarkResolved:
+		if errors.Is(statErr, os.ErrNotExist) {
+			_, err = s.runner.Run(ctx, repoPath, "--literal-pathspecs", "rm", "--cached", "-f", "--ignore-unmatch", "--", cleaned)
+		} else {
+			_, err = s.runner.Run(ctx, repoPath, "--literal-pathspecs", "add", "--", cleaned)
+		}
+	}
+	s.publishOperation(repoPath, err)
+	return err
+}
+
+func cleanRepoFilePath(path string) (string, error) {
+	local := filepath.FromSlash(path)
+	if !filepath.IsLocal(local) || strings.ContainsRune(path, 0) {
+		return "", fmt.Errorf("invalid repository-relative path %q", path)
+	}
+	for part := range strings.SplitSeq(filepath.ToSlash(local), "/") {
+		if part == ".." || strings.EqualFold(part, ".git") {
+			return "", fmt.Errorf("invalid repository-relative path %q", path)
+		}
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(local))
+	if cleaned == "." {
+		return "", fmt.Errorf("expected a file path in the repository")
+	}
+	return cleaned, nil
+}
+
+func parseUnmergedStages(raw []byte, exactPath string) map[int]bool {
+	stages := make(map[int]bool, 3)
+	for len(raw) > 0 {
+		end := bytes.IndexByte(raw, 0)
+		var record []byte
+		if end < 0 {
+			record, raw = raw, nil
+		} else {
+			record, raw = raw[:end], raw[end+1:]
+		}
+		meta, pathBytes, ok := bytes.Cut(record, []byte{'\t'})
+		if !ok || string(pathBytes) != exactPath {
+			continue
+		}
+		fields := bytes.Fields(meta)
+		if len(fields) < 3 {
+			continue
+		}
+		if stage, err := strconv.Atoi(string(fields[2])); err == nil && stage >= 1 && stage <= 3 {
+			stages[stage] = true
+		}
+	}
+	return stages
 }
 
 func (s *Service) localBranchName(ctx context.Context, repoPath, ref string) (string, error) {

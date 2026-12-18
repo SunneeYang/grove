@@ -859,10 +859,35 @@ func TestServeWorkspaceRepoDiffHistoryBranchWorktreeFlowStashHealthConfigAuth(t 
 		t.Fatalf("expected merge conflict, got %+v", mergeConflictRes.Result)
 	}
 	client.call("repo.scanOperations", map[string]any{"paths": []string{w.clean}}, &opsRes)
-	if !opsRes.Operations[w.clean].InProgress || !opsRes.Operations[w.clean].HasConflicts {
-		t.Fatalf("expected merge conflict in scanOperations, got %+v", opsRes.Operations)
+	mergeOp := opsRes.Operations[w.clean]
+	if !mergeOp.InProgress || !mergeOp.HasConflicts || mergeOp.CurrentSHA == "" || mergeOp.CurrentSubject != "Conflict branch change" || mergeOp.OursLabel != "HEAD (main)" {
+		t.Fatalf("expected merge conflict metadata in scanOperations, got %+v", mergeOp)
+	}
+	var conflictDiffRes struct {
+		Diff FileDiffDTO `json:"diff"`
+	}
+	client.call("diff.getFile", map[string]any{"repoPath": w.clean, "path": "conflict.txt", "status": "U", "highlight": true}, &conflictDiffRes)
+	if conflictDiffRes.Diff.Conflict == nil || conflictDiffRes.Diff.Conflict.Code != "AA" || len(conflictDiffRes.Diff.Conflict.Regions) != 1 || conflictDiffRes.Diff.Conflict.WorkingMarkers != 1 {
+		t.Fatalf("expected AA ConflictDiff from diff.getFile, got %+v", conflictDiffRes.Diff.Conflict)
+	}
+	client.call("branch.resolveConflict", map[string]any{"repoPath": w.clean, "path": "conflict.txt", "resolution": "theirs"}, nil)
+	opsRes.Operations = nil
+	client.call("repo.scanOperations", map[string]any{"paths": []string{w.clean}}, &opsRes)
+	if !opsRes.Operations[w.clean].InProgress || opsRes.Operations[w.clean].HasConflicts {
+		t.Fatalf("expected conflict resolved before abort, got %+v", opsRes.Operations)
 	}
 	client.call("branch.abortOp", map[string]any{"repoPath": w.clean}, nil)
+	client.call("branch.rebase", map[string]any{"repoPath": w.clean, "onto": "conflict-branch"}, &mergeConflictRes)
+	if !mergeConflictRes.Result.HasConflicts {
+		t.Fatalf("expected rebase conflict, got %+v", mergeConflictRes.Result)
+	}
+	var skipRes struct {
+		Result model.BranchOpResult `json:"result"`
+	}
+	client.call("branch.skipOp", map[string]any{"repoPath": w.clean}, &skipRes)
+	if skipRes.Result.HasConflicts {
+		t.Fatalf("expected skipOp to finish rebase, got %+v", skipRes.Result)
+	}
 	client.call("branch.delete", map[string]any{"repoPath": w.clean, "name": "conflict-branch", "force": true}, nil)
 
 	// Tags
@@ -2300,5 +2325,94 @@ func TestServeOnboardingStateAndSetRoots(t *testing.T) {
 	client.call("config.get", map[string]any{}, &cfgRes)
 	if !cfgRes.ConfigExists || cfgRes.NeedsOnboarding {
 		t.Fatalf("remote-only config.get = %+v, want configExists=true needsOnboarding=false", cfgRes)
+	}
+}
+
+func TestServeBranchResolveConflictRejectsDriftedExpectedState(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runner := gitexec.NewRunner(1)
+	t.Cleanup(runner.Close)
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := runner.Run(t.Context(), repo, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+		return strings.TrimSpace(out)
+	}
+	git("init", "-b", "main")
+	git("config", "user.name", "Test")
+	git("config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(repo, "f.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "f.txt")
+	git("commit", "-m", "base")
+	// Construct an AU index state (stage 2 present, stage 3 absent).
+	oursOID := git("rev-parse", "HEAD:f.txt")
+	git("update-index", "--force-remove", "--", "f.txt")
+	if _, err := runner.RunWithStdin(t.Context(), repo, []byte(fmt.Sprintf("100644 %s 2\tf.txt\n", oursOID)), "update-index", "--index-info"); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	client := startTestServe(t, cfgPath, nil)
+
+	// Stale caller thinks file is UU and asks for theirs -> MUST be rejected without deleting f.txt!
+	resp := client.callRaw("branch.resolveConflict", map[string]any{
+		"repoPath":     repo,
+		"path":         "f.txt",
+		"resolution":   "theirs",
+		"expectedCode": "UU",
+	})
+	if resp.Error == nil || !strings.Contains(resp.Error.Message, "conflict state changed") {
+		t.Fatalf("expected drift error for UU->AU, got %+v", resp.Error)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "f.txt")); err != nil {
+		t.Fatalf("rejected drifted resolveConflict must not delete f.txt: %v", err)
+	}
+
+	// Live Marker Re-Check: UU conflict with markers on disk -> requireCleanMarkers: true MUST reject
+	// without staging, while requireCleanMarkers: false (explicit Stage Anyway) MUST succeed!
+	if err := os.WriteFile(filepath.Join(repo, "f.txt"), []byte("<<<<<<< HEAD\na\n=======\nb\n>>>>>>> topic\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.RunWithStdin(t.Context(), repo, []byte(fmt.Sprintf("100644 %s 1\tf.txt\n100644 %s 2\tf.txt\n100644 %s 3\tf.txt\n", oursOID, oursOID, oursOID)), "update-index", "--index-info"); err != nil {
+		t.Fatal(err)
+	}
+	respMarkers := client.callRaw("branch.resolveConflict", map[string]any{
+		"repoPath":            repo,
+		"path":                "f.txt",
+		"resolution":          "resolved",
+		"expectedCode":        "UU",
+		"requireCleanMarkers": true,
+	})
+	if respMarkers.Error == nil || !strings.Contains(respMarkers.Error.Message, "conflict markers detected") {
+		t.Fatalf("expected conflict markers rejection with requireCleanMarkers=true, got %+v", respMarkers.Error)
+	}
+	if unmerged := git("ls-files", "--unmerged", "--", "f.txt"); unmerged == "" {
+		t.Fatal("rejected requireCleanMarkers=true still staged f.txt")
+	}
+
+	// Explicit Stage Anyway (requireCleanMarkers: false/omitted) succeeds cleanly.
+	var okRes struct {
+		OK bool `json:"ok"`
+	}
+	client.call("branch.resolveConflict", map[string]any{
+		"repoPath":            repo,
+		"path":                "f.txt",
+		"resolution":          "resolved",
+		"expectedCode":        "UU",
+		"requireCleanMarkers": false,
+	}, &okRes)
+	if !okRes.OK {
+		t.Fatal("expected Stage Anyway (requireCleanMarkers=false) to succeed")
+	}
+	if unmerged := git("ls-files", "--unmerged", "--", "f.txt"); unmerged != "" {
+		t.Fatalf("expected f.txt staged after Stage Anyway, still unmerged: %q", unmerged)
 	}
 }

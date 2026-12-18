@@ -1248,12 +1248,29 @@ func (c *Controller) applyHostSnapshotsLocked(snapshots []remoteruntime.HostSnap
 		if snap.RepoOperations != nil {
 			prev, hadPrev := c.lastSnapRepoOps[hid]
 			if !hadPrev || !maps.Equal(prev, snap.RepoOperations) {
+				mainRepoPaths := make(map[string]bool, len(snap.Repos)+len(snap.RepoOperations))
+				existingPaths := make(map[string]bool, len(snap.Repos))
+				for _, r := range snap.Repos {
+					if r.Path != "" {
+						mainRepoPaths[r.Path] = true
+						existingPaths[r.Path] = true
+					}
+					for _, wt := range r.Worktrees {
+						if wt.Path != "" && !wt.IsPrunable {
+							existingPaths[wt.Path] = true
+						}
+					}
+				}
+				for repoPath := range snap.RepoOperations {
+					mainRepoPaths[repoPath] = true
+				}
 				nextOps := maps.Clone(c.vm.RepoOperations)
 				if nextOps == nil {
 					nextOps = make(map[string]model.RepoOperationKind)
 				}
 				for k := range nextOps {
-					if app.ParseRepoKey(k).HostID == hid {
+					rk := app.ParseRepoKey(k)
+					if rk.HostID == hid && (!existingPaths[rk.Path] || mainRepoPaths[rk.Path]) {
 						delete(nextOps, k)
 					}
 				}
@@ -1263,6 +1280,7 @@ func (c *Controller) applyHostSnapshotsLocked(snapshots []remoteruntime.HostSnap
 					}
 				}
 				c.vm.RepoOperations = nextOps
+				c.reconcileHostOperationSummariesLocked(hid, snap.RepoOperations, mainRepoPaths, existingPaths)
 				c.opsVersion++
 				c.lastSnapRepoOps[hid] = maps.Clone(snap.RepoOperations)
 			}
@@ -1278,6 +1296,7 @@ func (c *Controller) applyHostSnapshotsLocked(snapshots []remoteruntime.HostSnap
 				}
 			}
 			c.vm.RepoOperations = nextOps
+			c.reconcileHostOperationSummariesLocked(hid, nil, nil, nil)
 			c.opsVersion++
 		}
 	}

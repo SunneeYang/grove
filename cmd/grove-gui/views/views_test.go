@@ -2199,7 +2199,7 @@ func TestToolbarPullMenuAndConflictBanner(t *testing.T) {
 	conflict.Changes = append(slices.Clone(vm.Changes), model.FileChange{Path: "file.go", Status: "UU"})
 	snapshot.Set(&conflict)
 	tester.Frame()
-	for _, label := range []string{"Rebase in progress (2/4)", "2 conflicted files", "CONFLICTS"} {
+	for _, label := range []string{"Rebase", "2/4", "2 files unresolved", "CONFLICTS"} {
 		if !tester.HasText(label) {
 			t.Errorf("conflict view missing %q", label)
 		}
@@ -2207,17 +2207,22 @@ func TestToolbarPullMenuAndConflictBanner(t *testing.T) {
 	if entry, ok := tester.AccessNamed("Continue"); !ok || !entry.Disabled {
 		t.Errorf("Continue should be disabled with unresolved files: %+v", entry)
 	}
-	for _, label := range []string{"Abort", "Open In"} {
-		if err := tester.Click(label); err != nil {
-			t.Errorf("click %s: %v", label, err)
-		}
+	if err := tester.Click("Abort rebase…"); err != nil {
+		t.Errorf("click Abort rebase…: %v", err)
+	}
+	if err := tester.Click("Abort Rebase"); err != nil {
+		t.Errorf("confirm Abort Rebase: %v", err)
+	}
+	if err := tester.Click("Open In"); err != nil {
+		t.Errorf("click Open In: %v", err)
 	}
 	v6ChooseMenu(t, tester, vm.gitGUILabel())
 	resolved := conflict
 	resolved.OperationState.HasConflicts, resolved.OperationState.ConflictFiles = false, nil
+	resolved.Changes = []model.FileChange{{Path: "file.go", Status: "M", Staged: true}}
 	snapshot.Set(&resolved)
 	tester.Frame()
-	if err := tester.Click("Continue"); err != nil {
+	if err := tester.Click("Continue Rebase"); err != nil {
 		t.Errorf("continue resolved conflict: %v", err)
 	}
 	want := []string{"fetch", "rebase", "push", "ff-only", "merge", "upstream", "merge", "abort", string(workspace.ToolGitGUI), "continue"}
@@ -4320,9 +4325,13 @@ func TestConfiguredAppLabelsAndActions(t *testing.T) {
 	if tool != workspace.ToolTerminal {
 		t.Fatalf("terminal action = %q", tool)
 	}
-	v6Click(t, tester, "Open in Tower")
+	v6Click(t, tester, "Open In")
+	v6ChooseMenu(t, tester, "Tower")
 	if tool != workspace.ToolGitGUI {
-		t.Fatalf("conflict Git GUI action = %q", tool)
+		t.Fatalf("Git GUI launcher action = %q", tool)
+	}
+	if _, ok := tester.AccessNamed("Open in Tower"); ok {
+		t.Fatal("conflict banner should not duplicate Open in Tower button")
 	}
 	v6Click(t, tester, "Open in Antigravity IDE")
 	if file != vm.SelectedFilePath {
@@ -5637,5 +5646,145 @@ func TestMergeModalKeyboardDirtyDropAndProductionMenus(t *testing.T) {
 		if item, ok := tester.AccessByRole(ui.RoleMenuItem, label); !ok || !item.Disabled {
 			t.Fatalf("detached HEAD item %q = %+v (ok=%v), want disabled", label, item, ok)
 		}
+	}
+}
+
+func TestConflictBannerResolveBarAndInProgressStaging(t *testing.T) {
+	vm := sampleViewModel()
+	vm.MiddleTab = TabHistory
+	vm.OperationState = model.RepoOperationState{
+		InProgress:    false,
+		HasConflicts:  true,
+		ConflictFiles: []string{"app.go"},
+	}
+	vm.Changes = []model.FileChange{
+		{Path: "app.go", Status: "U", Staged: false},
+		{Path: "other.go", Status: "M", Staged: false},
+	}
+	vm.SelectedFilePath = "app.go"
+	vm.SelectedFileStaged = false
+	vm.CurrentDiff = &model.FileDiff{
+		Path: "app.go",
+		Hunks: []model.DiffHunk{{
+			Header:   "@@ -1,1 +1,3 @@",
+			OldStart: 1, OldCount: 1, NewStart: 1, NewCount: 3,
+			Lines: []model.DiffLine{
+				{Kind: model.DiffAddition, Text: "<<<<<<< HEAD", NewLine: 1},
+				{Kind: model.DiffAddition, Text: "=======", NewLine: 2},
+				{Kind: model.DiffAddition, Text: ">>>>>>> incoming", NewLine: 3},
+			},
+		}},
+	}
+
+	var switchedTab MiddleTab
+	var skipped bool
+	var resolvedPath string
+	var resolvedKind model.ConflictResolution
+	var stagedAll bool
+
+	snap := ui.NewSignalFunc(&vm, nil)
+	act := Actions{
+		SetMiddleTab:    func(tab MiddleTab) { switchedTab = tab },
+		SkipOperation:   func() { skipped = true },
+		ResolveConflict: func(path string, res model.ConflictResolution) { resolvedPath, resolvedKind = path, res },
+		StageAll:        func() { stagedAll = true },
+	}
+	tester := ui.NewTester(func() {
+		LiveRoot(snap, act, NewSplitState())
+	}, 1280, 760)
+	tester.Frame()
+
+	// 1. Non-in-progress conflict (!InProgress && HasConflicts) shows banner + View Conflicts, no Continue/Abort.
+	if !tester.HasExactText("Unresolved conflicts") {
+		t.Fatal("missing Unresolved conflicts banner for non-in-progress conflict")
+	}
+	if tester.HasExactText("Continue") || tester.HasExactText("Abort") {
+		t.Fatal("non-in-progress conflict banner must not render Continue or Abort")
+	}
+	v6Click(t, tester, "View Conflicts")
+	if switchedTab != TabChanges {
+		t.Fatalf("View Conflicts switched to %v, want TabChanges", switchedTab)
+	}
+
+	// 2. Switch to TabChanges with Rebase conflict: 2-Way conflict viewer renders spatial
+	// Use Ours… / Use Theirs… with confirmation, Marker Guard blocks Mark Resolved while markers remain,
+	// no clickable inline [✓] on file row, Skip is inside ⋯ menu with confirmation, and Stage All still works.
+	next := vm
+	next.MiddleTab = TabChanges
+	next.Changes = []model.FileChange{
+		{Path: "app.go", Status: "U", ConflictCode: "UU", Staged: false},
+		{Path: "other.go", Status: "M", Staged: false},
+	}
+	next.OperationState = model.RepoOperationState{
+		Kind:           model.OpRebase,
+		InProgress:     true,
+		HasConflicts:   true,
+		ConflictFiles:  []string{"app.go"},
+		CurrentSHA:     "abc1234",
+		CurrentSubject: "feat: rebase change",
+		OursLabel:      "HEAD (onto 999aaaa)",
+		TheirsLabel:    "abc1234 (replayed)",
+	}
+	next.CurrentDiff = &model.FileDiff{
+		Path: "app.go",
+		Conflict: &model.ConflictDiff{
+			Code: "UU",
+			Ours: model.ConflictSide{
+				Label:    "HEAD (onto 999aaaa)",
+				ShortSHA: "999aaaa",
+				ByteSize: 24,
+			},
+			Theirs: model.ConflictSide{
+				Label:    "abc1234 (replayed)",
+				ShortSHA: "abc1234",
+				ByteSize: 28,
+			},
+			Regions: []model.ConflictRegion{{Index: 1, StartRow: 0, EndRow: 0, OursLines: 1, TheirsLines: 1}},
+			Rows: []model.ConflictAlignedRow{{
+				Kind:        "conflict",
+				RegionIndex: 1,
+				Ours:        &model.ConflictCell{LineNum: 1, Text: "return 1"},
+				Theirs:      &model.ConflictCell{LineNum: 1, Text: "return 2"},
+			}},
+			WorkingMarkers: 1,
+		},
+	}
+	snap.Set(&next)
+	tester.Frame()
+
+	if !tester.HasExactText("Use Ours…") || !tester.HasExactText("Use Theirs…") || !tester.HasExactText("Mark Resolved") {
+		t.Fatal("missing 2-Way conflict viewer actions on conflicted diff")
+	}
+	if tester.HasExactText("3-Way") {
+		t.Fatal("3-Way toggle must never be rendered")
+	}
+	if tester.HasExactText("Stage Hunk") {
+		t.Fatal("Stage Hunk must be hidden on conflicted diff")
+	}
+	if _, ok := tester.AccessNamed("Mark app.go as resolved"); ok {
+		t.Fatal("conflicted file row must not have a clickable inline resolve button")
+	}
+	if entry, ok := tester.AccessNamed("Mark Resolved"); !ok || !entry.Disabled {
+		t.Fatalf("Mark Resolved must be disabled when WorkingMarkers > 0: %+v", entry)
+	}
+	v6Click(t, tester, "Use Theirs…")
+	v6Click(t, tester, "Use Theirs")
+	if resolvedPath != "app.go" || resolvedKind != model.ConflictTheirs {
+		t.Fatalf("ResolveConflict = (%q, %q), want (app.go, theirs)", resolvedPath, resolvedKind)
+	}
+	v6Click(t, tester, "More operation actions")
+	v6ChooseMenu(t, tester, "Skip commit abc1234…")
+	v6Click(t, tester, "Skip Commit")
+	if !skipped {
+		t.Fatal("Skip confirmation did not trigger SkipOperation")
+	}
+	v6Click(t, tester, "Stage with markers…")
+	v6Click(t, tester, "Stage Anyway")
+	if resolvedPath != "app.go" || resolvedKind != model.ConflictMarkResolved {
+		t.Fatalf("Stage with markers = (%q, %q), want (app.go, resolved)", resolvedPath, resolvedKind)
+	}
+	v6Click(t, tester, "Stage All")
+	if !stagedAll {
+		t.Fatal("Stage All during in-progress conflict did not fire")
 	}
 }

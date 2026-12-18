@@ -163,17 +163,17 @@ func wordSegments(text string) []wordSegment {
 	return segments
 }
 
-func markWordPair(ctx context.Context, old, next *model.DiffLine, scratch *[]uint16) {
-	if old.Text == next.Text || !utf8.ValidString(old.Text) || !utf8.ValidString(next.Text) {
-		return
+func diffWordSegments(ctx context.Context, oldText, nextText string, scratch *[]uint16) ([]wordSegment, []wordSegment, bool) {
+	if oldText == nextText || !utf8.ValidString(oldText) || !utf8.ValidString(nextText) {
+		return nil, nil, false
 	}
-	size := max(utf8.RuneCountInString(old.Text), utf8.RuneCountInString(next.Text))
+	size := max(utf8.RuneCountInString(oldText), utf8.RuneCountInString(nextText))
 	if size > 2000 {
-		return
+		return nil, nil, false
 	}
-	a, b := wordSegments(old.Text), wordSegments(next.Text)
+	a, b := wordSegments(oldText), wordSegments(nextText)
 	equal := func(i, j int) bool {
-		return old.Text[a[i].start:a[i].end] == next.Text[b[j].start:b[j].end]
+		return oldText[a[i].start:a[i].end] == nextText[b[j].start:b[j].end]
 	}
 	// Trim common edges before allocating the LCS matrix for the changed middle.
 	prefix, suffix := 0, 0
@@ -187,7 +187,7 @@ func markWordPair(ctx context.Context, old, next *model.DiffLine, scratch *[]uin
 	}
 	n, m := len(a)-suffix-prefix, len(b)-suffix-prefix
 	if n*m > maxWordDiffCells {
-		return
+		return nil, nil, false
 	}
 	if n > 0 && m > 0 {
 		stride := m + 1
@@ -201,10 +201,9 @@ func markWordPair(ctx context.Context, old, next *model.DiffLine, scratch *[]uin
 		grid := *scratch
 		aMid := a[prefix : prefix+n]
 		bMid := b[prefix : prefix+m]
-		oldText, nextText := old.Text, next.Text
 		for i := n - 1; i >= 0; i-- {
 			if i&31 == 0 && ctx.Err() != nil {
-				return
+				return nil, nil, false
 			}
 			ai := oldText[aMid[i].start:aMid[i].end]
 			row := i * stride
@@ -235,13 +234,22 @@ func markWordPair(ctx context.Context, old, next *model.DiffLine, scratch *[]uin
 	unchanged := 0
 	for _, seg := range a {
 		if seg.matched {
-			unchanged += utf8.RuneCountInString(old.Text[seg.start:seg.end])
+			unchanged += utf8.RuneCountInString(oldText[seg.start:seg.end])
 		}
 	}
-	if unchanged*4 >= size {
-		markWordSegments(old, a)
-		markWordSegments(next, b)
+	if unchanged*4 < size {
+		return nil, nil, false
 	}
+	return a, b, true
+}
+
+func markWordPair(ctx context.Context, old, next *model.DiffLine, scratch *[]uint16) {
+	a, b, ok := diffWordSegments(ctx, old.Text, next.Text, scratch)
+	if !ok {
+		return
+	}
+	markWordSegments(old, a)
+	markWordSegments(next, b)
 }
 
 func markWordSegments(line *model.DiffLine, segments []wordSegment) {

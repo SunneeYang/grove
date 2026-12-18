@@ -334,6 +334,12 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
       const conflict = getBranchOpConflict(res);
       if (conflict) {
         notify('warn', `${opLabel} ${summary} paused with merge conflicts`, conflict.detail);
+        patchWorkbenchState({
+          mode: 'changes',
+          ...(conflict.files?.[0]
+            ? { selectedTarget: { filePath: conflict.files[0], staged: false } }
+            : {}),
+        });
       } else {
         notify('info', `${opLabel} ${summary} completed`);
       }
@@ -355,6 +361,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
       onRefresh();
     } catch (err) {
       notify('error', 'Stash action failed', err instanceof Error ? err.message : String(err));
+      onRefresh();
     }
   }
 

@@ -66,11 +66,15 @@ func diffPaneView(p theme.Palette, st *UIState, state mobile.State, act mobile.A
 		splitActive := splitAllowed && st.SplitMode.Get()
 		tableActive := isTable && !st.TableRaw.Get()
 
+		isConflicted := !readonly && IsConflictedChange(state, state.File.Path)
+
 		// Sticky file header
 		renderDiffFileHeader(p, st, state, act, hooks, diff, readonly, unfolded, focus, isImage, isTable, tableActive, splitAllowed, splitActive)
 
 		if state.LoadingDiff && diff == nil {
 			skeletonRows(p, 7)
+		} else if isConflicted {
+			renderMobileConflictView(p, st, state, hooks, diff)
 		} else if diff == nil {
 			emptyState(p, icFile, "Empty diff", "No changes to show for this file.")
 		} else if oldPtr, newPtr, isLFS := lfs.ParseDiffPointers(*diff); isLFS {
@@ -219,8 +223,10 @@ func renderDiffFileHeader(
 			inlineDiffStats(p, adds, dels, false, false)
 		}
 
-		// Lens mode toggle (images use the 3-chip mode bar directly inside renderImageDiffView!)
-		if isTable && len(diff.Hunks) > 0 {
+		// Lens mode toggle (images and conflicts render their own pill tabs!)
+		if !readonly && IsConflictedChange(state, state.File.Path) {
+			// Conflict view renders Summary | Ours | Theirs pill tabs below the file header.
+		} else if isTable && len(diff.Hunks) > 0 {
 			label := "Source"
 			if !tableActive {
 				label = "Table"
@@ -398,6 +404,10 @@ func renderCodeDiffView(p theme.Palette, st *UIState, state mobile.State, act mo
 	layout := app.FlattenDiffRows(diff, split, filters, app.DiffContextState{Lines: ctxLines}, expansions)
 
 	if len(layout.Rows) == 0 {
+		if !readonly && IsConflictedChange(state, state.File.Path) {
+			emptyState(p, icWarn, "Conflict with empty diff", "Use Accept Ours, Accept Theirs, or Mark Resolved above.")
+			return
+		}
 		emptyState(p, icCheck, "No visible code changes", "Show formatting or comments, or expand the context.")
 		return
 	}
@@ -857,7 +867,7 @@ func renderHunkHeader(p theme.Palette, st *UIState, state mobile.State, act mobi
 			s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(11.5),
 			s.TextColor(p.HunkHeaderText), s.SingleLine(true), s.Ellipsis("…"),
 		)
-		if !readonly {
+		if !readonly && !IsConflictedChange(state, state.File.Path) {
 			hunkBlocked := !state.CanWrite || state.Busy != "" || diff.Truncated || diff.TooLarge || diff.IsBinary || diff.OldPath != ""
 			idx := hunkIdx
 			if !state.File.Staged {
@@ -1199,15 +1209,18 @@ func renderDiffBottomDock(p theme.Palette, st *UIState, state mobile.State, act 
 	total := len(ordered)
 	allStaged := ok && change.Staged != nil && change.Unstaged == nil
 	partial := ok && change.Staged != nil && change.Unstaged != nil
+	isConflicted := ok && IsConflictedChange(state, state.File.Path)
 	totalStaged := CountStagedFiles(state.Changes)
 
 	btnLabel := "+ Stage File"
-	if allStaged {
+	if isConflicted {
+		btnLabel = "Resolve file…"
+	} else if allStaged {
 		btnLabel = "− Unstage File"
 	} else if partial {
 		btnLabel = "+ Stage Rest"
 	}
-	disabled := !state.CanWrite || state.Busy != "" || !ok
+	disabled := !state.CanWrite || state.Busy != "" || !ok || (isConflicted && act.ResolveConflict == nil)
 
 	ui.Row().Label("Diff bar").Style(
 		s.Width(s.Fill), s.MinHeight(60), s.Padding(8, 10), s.Gap(6),
@@ -1247,14 +1260,19 @@ func renderDiffBottomDock(p theme.Palette, st *UIState, state mobile.State, act 
 			} else {
 				primaryBtn(p, btnLabel, disabled, func() {
 					hooks.light()
+					if isConflicted {
+						st.SheetFilePath = state.File.Path
+						st.OpenSheet(SheetFileMenu, state.Target)
+						return
+					}
 					if act.Stage != nil {
 						act.Stage(state.Target, state.File.Path, false)
 					}
-				}).Style(s.Width(s.Fill), s.Padding(0, 6))
+				}).Style(s.Width(s.Fill), s.MinHeight(MinTouchTarget), s.Padding(0, 6))
 			}
 		})
 		if totalStaged > 0 {
-			secondaryBtn(p, fmt.Sprintf("Commit (%d)", totalStaged), !state.CanWrite || state.Busy != "", func() {
+			secondaryBtn(p, fmt.Sprintf("Commit (%d)", totalStaged), !state.CanWrite || state.Busy != "" || state.Operation.InProgress || state.Operation.HasConflicts, func() {
 				hooks.selection()
 				st.OpenSheet(SheetCommit, state.Target)
 			}).Style(s.Padding(0, 8))

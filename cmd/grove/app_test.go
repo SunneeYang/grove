@@ -432,6 +432,131 @@ func TestTUIConflictAbortAndRefActions(t *testing.T) {
 	}
 }
 
+func TestTUIConflictResolveSkipAndAutostash(t *testing.T) {
+	w, m := appFixture(t, "beta")
+	// 1. Stash apply conflict: !InProgress && HasConflicts.
+	writeFile(t, w.clean, "baseline.go", "package baseline\n\nconst Stash = 1\n")
+	if _, err := w.svc.Stash.Save(t.Context(), w.clean, stash.SaveOptions{Message: "stash change"}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, w.clean, "baseline.go", "package baseline\n\nconst Main = 1\n")
+	if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"baseline.go"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Main change"}); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger stash apply conflict; ignore error since Git exits non-zero on conflict.
+	_ = w.svc.Stash.Apply(t.Context(), w.clean, "stash@{0}")
+	// Start on commits view, then reload to verify auto-switch to changes & banner.
+	drain(t, m, m.showStage(stageCommits))
+	keys(t, m, "R")
+	if m.data.op.InProgress || !m.data.op.HasConflicts {
+		t.Fatalf("expected non-in-progress conflict, got %+v", m.data.op)
+	}
+	if m.stage.mode != stageChanges {
+		t.Fatalf("expected auto-switch to stageChanges, got %v", m.stage.mode)
+	}
+	if m.localOps[w.clean] != model.OpConflict {
+		t.Fatalf("localOps[%q] = %q, want %q", w.clean, m.localOps[w.clean], model.OpConflict)
+	}
+	view := ansi.Strip(m.View())
+	assertContains(t, view, "UNRESOLVED CONFLICTS", "[m] Ours", "[t] Theirs", "Space resolve", "UU", "2-Way", "Summary")
+	assertContains(t, ansi.Strip(m.conflictBanner(100)), "[Space] Resolve")
+	if strings.Contains(view, "[C] Continue") || strings.Contains(view, "[A] Abort") {
+		t.Fatalf("non-in-progress conflict banner should not show Continue/Abort: %s", view)
+	}
+	if strings.Contains(view, "[Space] Stage Hunk") {
+		t.Fatalf("conflicted diff should not show Stage Hunk hint: %s", view)
+	}
+	if strings.Contains(view, "<<<<<<<") || strings.Contains(view, "3-Way") {
+		t.Fatalf("2-way conflict view must not show raw conflict markers or 3-Way: %s", view)
+	}
+	// Toggle 2-Way <-> Summary with 'v'.
+	keys(t, m, "v")
+	if !m.stage.conflictSummary {
+		t.Fatalf("expected 'v' to toggle conflict summary mode")
+	}
+	keys(t, m, "v")
+	if m.stage.conflictSummary {
+		t.Fatalf("expected second 'v' to return to 2-Way mode")
+	}
+	// Marker Guard: 'Space' while markers remain opens confirmation dialog instead of silently staging.
+	keys(t, m, "3", "space")
+	if m.dialog == nil || m.dialog.kind != "confirm" || !strings.Contains(m.dialog.title, "marker") {
+		t.Fatalf("expected Marker Guard confirmation dialog on Space, got %+v", m.dialog)
+	}
+	keys(t, m, "esc")
+	if !m.data.op.HasConflicts {
+		t.Fatalf("cancelling Marker Guard dialog should leave conflict unresolved")
+	}
+	// Resolve via 't' (Accept Theirs) -> opens confirmation dialog, Enter confirms, Esc closes result.
+	keys(t, m, "t")
+	if m.dialog == nil || m.dialog.kind != "confirm" || !strings.Contains(m.dialog.title, "Theirs") {
+		t.Fatalf("expected confirmation dialog for 't' (Use Theirs), got %+v", m.dialog)
+	}
+	keys(t, m, "enter", "esc")
+	if m.data.op.HasConflicts {
+		t.Fatalf("expected conflict resolved after confirming 't', got %+v", m.data.op)
+	}
+	if got := m.localOps[w.clean]; got != "" {
+		t.Fatalf("expected localOps cleared after resolve, got %q", got)
+	}
+	if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Resolved stash"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Rebase conflict -> Skip via 'K' requires confirmation showing commit context.
+	if _, err := w.svc.Branch.CreateBranch(t.Context(), w.clean, "topic", "", true); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, w.clean, "baseline.go", "package baseline\n\nconst TopicRebase = 1\n")
+	if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"baseline.go"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Topic rebase commit"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.Branch.Switch(t.Context(), w.clean, "main"); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, w.clean, "baseline.go", "package baseline\n\nconst MainAhead = 1\n")
+	if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"baseline.go"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Main ahead"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.Branch.Switch(t.Context(), w.clean, "topic"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.svc.Branch.Rebase(t.Context(), w.clean, "main")
+	keys(t, m, "R")
+	if !m.data.op.InProgress || !m.data.op.HasConflicts || m.data.op.Kind != model.OpRebase {
+		t.Fatalf("expected rebase conflict, got %+v", m.data.op)
+	}
+	assertContains(t, ansi.Strip(m.View()), "REBASE CONFLICT", "[K] Skip")
+	// Verify AU/DU absence prompts map absent side to Delete confirmation.
+	title, desc, destructive, skip := m.conflictActionPrompt(model.FileChange{Path: "gone.go", Status: "U", ConflictCode: "AU"}, model.ConflictTheirs)
+	if skip || !destructive || !strings.Contains(title, "Delete gone.go") || !strings.Contains(desc, "Delete gone.go") {
+		t.Fatalf("expected destructive delete prompt for AU Theirs, got title=%q desc=%q destructive=%v skip=%v", title, desc, destructive, skip)
+	}
+	// 'C' is blocked while conflicts remain.
+	keys(t, m, "C")
+	if !m.data.op.InProgress || !m.data.op.HasConflicts {
+		t.Fatalf("expected 'C' blocked while conflicts remain, got %+v", m.data.op)
+	}
+	// 'K' opens Skip Commit confirmation dialog; Enter confirms and completes rebase.
+	keys(t, m, "K")
+	if m.dialog == nil || m.dialog.kind != "confirm" || m.dialog.title != "Skip Commit" {
+		t.Fatalf("expected Skip Commit confirm dialog on 'K', got %+v", m.dialog)
+	}
+	keys(t, m, "enter", "esc")
+	if m.data.op.InProgress || m.data.op.HasConflicts {
+		t.Fatalf("expected rebase completed after confirming 'K' skip, got %+v", m.data.op)
+	}
+}
+
 func TestTUICommitPagination(t *testing.T) {
 	w := newTestWorkspace(t)
 	for i := range commitPage {
@@ -1108,5 +1233,131 @@ func TestTUIDeleteBranchWithRemote(t *testing.T) {
 	}
 	if got := run(remote, "for-each-ref", "--format=%(refname:short)", "refs/heads/feat/tui-remote"); got != "" {
 		t.Fatalf("remote branch survived TUI delete: %q", got)
+	}
+}
+
+func TestTUIConflictGuardsFolderBusyDriftAndSearch(t *testing.T) {
+	w, m := appFixture(t, "beta")
+	runner := gitexec.NewRunner(1)
+	t.Cleanup(runner.Close)
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := runner.Run(t.Context(), w.clean, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+		return strings.TrimSpace(out)
+	}
+
+	// Build a folder pkg/ containing a UU conflicted file AND a normal modified file.
+	writeFile(t, w.clean, "pkg/conf.go", "package pkg\n\nconst v = 0\nconst tail = 0\n")
+	writeFile(t, w.clean, "pkg/normal.go", "package pkg\n\nconst ok = 1\n")
+	git("add", "pkg/conf.go", "pkg/normal.go")
+	git("commit", "-m", "add pkg files")
+	git("checkout", "-b", "topic")
+	writeFile(t, w.clean, "pkg/conf.go", "package pkg\n\nconst v = 1 // needle\nconst tail = 2 // needle\n")
+	git("commit", "-am", "topic pkg")
+	git("checkout", "main")
+	writeFile(t, w.clean, "pkg/conf.go", "package pkg\n\nconst v = 9 // needle\nconst tail = 8 // needle\n")
+	git("commit", "-am", "main pkg")
+	_, _ = runner.Run(t.Context(), w.clean, "merge", "topic")
+	writeFile(t, w.clean, "pkg/normal.go", "package pkg\n\nconst ok = 2\n")
+
+	keys(t, m, "R")
+	if !m.data.op.HasConflicts || m.stage.mode != stageChanges {
+		t.Fatalf("expected merge conflict in stageChanges, op=%+v mode=%v", m.data.op, m.stage.mode)
+	}
+
+	// 1. P0 #3: Pressing Space on the folder row pkg MUST stage ONLY pkg/normal.go and leave pkg/conf.go conflicted!
+	m.stage.flat = false
+	m.stage.focus = stageFiles
+	rows := m.stage.fileRows()
+	folderIdx := slices.IndexFunc(rows, func(r stageFileRow) bool { return r.key != "" && r.label == "pkg" && !r.staged })
+	if folderIdx < 0 {
+		t.Fatalf("expected unstaged folder row pkg, got %+v", rows)
+	}
+	m.stage.fileCursor = folderIdx
+	keys(t, m, "space")
+	if !m.data.op.HasConflicts || !slices.Contains(m.data.op.ConflictFiles, "pkg/conf.go") {
+		t.Fatalf("folder Space bypassed Marker Guard and staged conflicted pkg/conf.go! op=%+v", m.data.op)
+	}
+	if !slices.ContainsFunc(m.data.changes, func(c model.FileChange) bool { return c.Path == "pkg/normal.go" && c.Staged }) {
+		t.Fatalf("expected pkg/normal.go to be staged, changes=%+v", m.data.changes)
+	}
+
+	// Select pkg/conf.go cleanly.
+	rows = m.stage.fileRows()
+	confIdx := slices.IndexFunc(rows, func(r stageFileRow) bool { return r.file >= 0 && m.stage.files[r.file].Path == "pkg/conf.go" })
+	if confIdx < 0 {
+		t.Fatalf("expected pkg/conf.go in file rows")
+	}
+	m.stage.fileCursor = confIdx
+	drain(t, m, m.loadPatch(false))
+
+	// 2. P1 #1: Diff search matches against rendered conflict lines and 'n' advances match index before region stepping!
+	m.stage.focus = stageDiff
+	m.stage.diffQuery = "needle"
+	m.rebuildDiffMatches(true)
+	if len(m.stage.diffMatches) < 2 {
+		t.Fatalf("expected >= 2 diffMatches for 'needle' in conflict view, got %v", m.stage.diffMatches)
+	}
+	firstMatch := m.stage.diffMatch
+	keys(t, m, "n")
+	if m.stage.diffMatch == firstMatch {
+		t.Fatalf("expected 'n' to advance search match index from %d, still %d", firstMatch, m.stage.diffMatch)
+	}
+	m.stage.diffQuery = ""
+	m.rebuildDiffMatches(false)
+
+	// 3. P0 #4: When patchBusy is true and patch is empty in stageDiff, Space MUST open confirmation (NOT direct resolve!).
+	savedPatch := m.stage.patch
+	m.stage.patchBusy = true
+	m.stage.patch = model.FileDiff{}
+	cmd := m.stageKey(" ")
+	if cmd != nil {
+		t.Fatalf("expected Space during patchBusy on conflicted file to open confirmation dialog (nil cmd), got non-nil cmd")
+	}
+	if m.dialog == nil || m.dialog.kind != "confirm" {
+		t.Fatalf("expected confirmation dialog during patchBusy Space, got %+v", m.dialog)
+	}
+	m.dialog = nil
+	m.stage.patchBusy = false
+	m.stage.patch = savedPatch
+
+	// 3b. Live Marker Re-Check on Direct Mark Resolved: preview sees WorkingMarkers == 0, then markers are
+	// externally written back to disk without touching the index -> pressing Space MUST block with ZERO git add!
+	writeFile(t, w.clean, "pkg/conf.go", "package pkg\n\nconst v = 42\n")
+	drain(t, m, m.loadPatch(false))
+	if m.stage.patch.Conflict == nil || m.stage.patch.Conflict.WorkingMarkers != 0 {
+		t.Fatalf("expected clean WorkingMarkers == 0 in preview, got %+v", m.stage.patch.Conflict)
+	}
+	writeFile(t, w.clean, "pkg/conf.go", "package pkg\n<<<<<<< HEAD\nconst v = 9\n=======\nconst v = 1\n>>>>>>> topic\n")
+	keys(t, m, "space")
+	if !m.data.op.HasConflicts || !slices.Contains(m.data.op.ConflictFiles, "pkg/conf.go") {
+		t.Fatalf("direct Mark Resolved staged conflict markers written after preview! op=%+v", m.data.op)
+	}
+	if m.lastErr == nil || !strings.Contains(m.lastErr.detail, "conflict markers detected") {
+		t.Fatalf("expected conflict markers detected error in lastErr, got %+v", m.lastErr)
+	}
+
+	// 4. P0 #5: Open Use Theirs confirmation on UU file, externally mutate index to AU (stage 3 removed),
+	// press Enter -> MUST fail with drift error and NOT delete pkg/conf.go!
+	keys(t, m, "t")
+	if m.dialog == nil || m.dialog.kind != "confirm" {
+		t.Fatalf("expected Use Theirs confirmation dialog, got %+v", m.dialog)
+	}
+	// Replace index entry for pkg/conf.go with AU (only stage 2 present, stage 3 absent!).
+	oursOID := git("rev-parse", ":2:pkg/conf.go")
+	git("update-index", "--force-remove", "--", "pkg/conf.go")
+	updateCmd := []byte(fmt.Sprintf("100644 %s 2\tpkg/conf.go\n", oursOID))
+	if _, err := runner.RunWithStdin(t.Context(), w.clean, updateCmd, "update-index", "--index-info"); err != nil {
+		t.Fatalf("update-index AU setup: %v", err)
+	}
+	keys(t, m, "enter")
+	if _, err := os.Stat(filepath.Join(w.clean, "pkg/conf.go")); err != nil {
+		t.Fatalf("stale TUI confirmation deleted pkg/conf.go after UU->AU drift: %v", err)
+	}
+	if m.dialog == nil || m.dialog.err == nil || !strings.Contains(m.dialog.err.Error(), "conflict state changed") {
+		t.Fatalf("expected drift error on stale TUI confirmation, got dialog=%+v", m.dialog)
 	}
 }

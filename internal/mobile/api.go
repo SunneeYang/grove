@@ -22,6 +22,7 @@ type Change struct {
 	Path                       string
 	Staged, Unstaged           *model.FileChange // nil when absent
 	StagedHunks, UnstagedHunks int               // -1 when unavailable
+	UnstagedProblem            string            // non-empty when unverified (e.g. "binary", "truncated", "media", "unavailable")
 }
 
 type File struct {
@@ -108,9 +109,10 @@ type Actions struct {
 	Hunk                                 func(target Target, file File, index int) // zero based in Diff.Hunks, File.Staged = unstage
 	DiscardHunk                          func(target Target, file File, index int) // unstaged only, zero based in Diff.Hunks
 	Discard                              func(Target, string)                      // unstaged or untracked regular files
-	Commit                               func(target Target, message string, amend, push bool)
-	Fetch, PullFF, Push, Continue, Abort func(Target)
-	Pull                                 func(target Target, strategy model.PullStrategy)
+	Commit                                     func(target Target, message string, amend, push bool)
+	Fetch, PullFF, Push, Continue, Skip, Abort func(Target)
+	ResolveConflict                            func(target Target, path string, resolution model.ConflictResolution)
+	Pull                                       func(target Target, strategy model.PullStrategy)
 	LFSPull                              func(Target, string)
 	Switch, CreateBranch, DeleteBranch   func(Target, string) // create at HEAD, switch separately
 	StashAndSwitch                       func(target Target, branch string)

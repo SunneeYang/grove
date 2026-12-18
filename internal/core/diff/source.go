@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,7 +54,14 @@ func (s *Service) patchSources(ctx context.Context, repo string, command []strin
 		if staged {
 			pair.old.ref, pair.next.ref = "HEAD:", ":"
 		} else if change.Status == "U" {
-			pair.old.ref = ":2:"
+			switch {
+			case slices.Contains(command, "--base"):
+				pair.old.ref = ":1:"
+			case slices.Contains(command, "--theirs"):
+				pair.old.ref = ":3:"
+			default:
+				pair.old.ref = ":2:"
+			}
 		}
 	case command[1] == "show":
 		hash := command[len(command)-1]

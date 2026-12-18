@@ -85,21 +85,34 @@ func repoExplorer(read func() *ViewModel, palette func() theme.Palette, act Acti
 			})
 		})
 		type explorerNavKey struct {
-			palette      theme.Palette
-			tab          MiddleTab
-			hasStash     bool
-			changesCount int
+			palette          theme.Palette
+			tab              MiddleTab
+			hasStash         bool
+			nonConflictCount int
+			conflictCount    int
 		}
 		ui.DynamicOn(func() explorerNavKey {
 			vm := read()
+			conflicts, others := 0, 0
+			for _, f := range vm.Changes {
+				if vm.IsConflicted(f) {
+					conflicts++
+				} else {
+					others++
+				}
+			}
+			if conflicts == 0 && vm.OperationState.HasConflicts {
+				conflicts = len(vm.OperationState.ConflictFiles)
+			}
 			return explorerNavKey{
-				palette:      palette(),
-				tab:          vm.MiddleTab,
-				hasStash:     vm.SelectedStash != nil,
-				changesCount: len(vm.Changes),
+				palette:          palette(),
+				tab:              vm.MiddleTab,
+				hasStash:         vm.SelectedStash != nil,
+				nonConflictCount: others,
+				conflictCount:    conflicts,
 			}
 		}, func(key explorerNavKey) {
-			explorerNavigation(key.palette, key.tab, key.hasStash, key.changesCount, act)
+			explorerNavigation(key.palette, key.tab, key.hasStash, key.nonConflictCount, key.conflictCount, act)
 			HairlineH(key.palette).Style(s.Margin(4, 8))
 		})
 		ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(2, 8, 4, 8)).Children(func() {
@@ -397,7 +410,7 @@ func flowFinishMenuItem(menu *ui.Menu, cfg model.GitFlowConfig, branch model.Bra
 	}
 }
 
-func explorerNavigation(p theme.Palette, currentTab MiddleTab, hasStash bool, changesCount int, act Actions) {
+func explorerNavigation(p theme.Palette, currentTab MiddleTab, hasStash bool, nonConflictCount, conflictCount int, act Actions) {
 	for _, item := range []struct {
 		tab   MiddleTab
 		label string
@@ -427,10 +440,17 @@ func explorerNavigation(p theme.Palette, currentTab MiddleTab, hasStash bool, ch
 				item.icon(color)
 				ui.Text(item.label).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(weight), s.TextColor(fg),
 					s.SingleLine(true), s.Ellipsis("…"))
-				if item.tab == TabChanges && changesCount > 0 {
-					Badge(p, fmt.Sprint(changesCount), p.Modified, p.Modified.Alpha(.14), s.NoShrink(true))
+				if item.tab == TabChanges {
+					if conflictCount > 0 {
+						if nonConflictCount > 0 {
+							telemetryNum(p, fmt.Sprint(nonConflictCount), p.TextMuted)
+						}
+						Badge(p, fmt.Sprintf("!%d", conflictCount), p.Modified, p.Modified.Alpha(.14), s.NoShrink(true)).
+							Tooltip(fmt.Sprintf("%d unresolved conflicts", conflictCount))
+					} else if nonConflictCount > 0 {
+						Badge(p, fmt.Sprint(nonConflictCount), p.Modified, p.Modified.Alpha(.14), s.NoShrink(true))
+					}
 				}
-
 			})
 	}
 }

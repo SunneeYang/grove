@@ -277,6 +277,38 @@ func TestCanCacheDiffAndEstimateBytes(t *testing.T) {
 	if CanCacheDiff(lfsDiff) {
 		t.Fatal("CanCacheDiff(lfsDiff) = true, want false")
 	}
+
+	conflictDiff := &model.FileDiff{
+		Path:   "conflict.go",
+		Status: "U",
+		Conflict: &model.ConflictDiff{
+			Code: "UU",
+			Regions: []model.ConflictRegion{
+				{Index: 1, StartRow: 0, EndRow: 0, OursLines: 1, TheirsLines: 1},
+			},
+			Rows: []model.ConflictAlignedRow{{
+				Kind:        "conflict",
+				RegionIndex: 1,
+				Ours: &model.ConflictCell{
+					LineNum:   1,
+					Text:      "return alpha()",
+					Tokens:    []model.HighlightToken{{Text: "return"}, {Text: " "}, {Text: "alpha"}, {Text: "()"}},
+					WordSpans: []model.WordSpan{{Start: 7, End: 12}},
+				},
+				Theirs: &model.ConflictCell{
+					LineNum:   1,
+					Text:      "return beta()",
+					Tokens:    []model.HighlightToken{{Text: "return"}, {Text: " "}, {Text: "beta"}, {Text: "()"}},
+					WordSpans: []model.WordSpan{{Start: 7, End: 11}},
+				},
+			}},
+		},
+	}
+	baseOnly := &model.FileDiff{Path: "conflict.go", Status: "U"}
+	if EstimateFileDiffBytes(conflictDiff) <= EstimateFileDiffBytes(baseOnly)+512 {
+		t.Fatalf("EstimateFileDiffBytes did not account for Conflict payload: with=%d without=%d",
+			EstimateFileDiffBytes(conflictDiff), EstimateFileDiffBytes(baseOnly))
+	}
 }
 
 func TestCachesIsolateIdenticalPathsAcrossHosts(t *testing.T) {

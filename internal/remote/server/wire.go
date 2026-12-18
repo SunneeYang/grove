@@ -98,7 +98,9 @@ const (
 	MethodBranchRebase                     = "branch.Rebase"
 	MethodBranchRebaseBranchOnto           = "branch.RebaseBranchOnto"
 	MethodBranchContinueOperation          = "branch.ContinueOperation"
+	MethodBranchSkipOperation              = "branch.SkipOperation"
 	MethodBranchAbortOperation             = "branch.AbortOperation"
+	MethodBranchResolveConflict            = "branch.ResolveConflict"
 	MethodBranchCherryPick                 = "branch.CherryPick"
 	MethodBranchRevert                     = "branch.Revert"
 	MethodBranchReset                      = "branch.Reset"
@@ -247,8 +249,9 @@ type WireDiffOptions struct {
 	ContextLines     int      `json:"context_lines,omitempty"`
 	Highlight        bool     `json:"highlight,omitempty"`
 	IgnoreWhitespace bool     `json:"ignore_whitespace,omitempty"`
-	SkipPixelDiff    bool     `json:"skip_pixel_diff,omitempty"`
-	OmitFullDocument bool     `json:"omit_full_document,omitempty"`
+	SkipPixelDiff          bool     `json:"skip_pixel_diff,omitempty"`
+	SkipConflictComparison bool     `json:"skip_conflict_comparison,omitempty"`
+	OmitFullDocument       bool     `json:"omit_full_document,omitempty"`
 	MaxImageDim      int      `json:"max_image_dim,omitempty"`
 	KnownStatus      string   `json:"known_status,omitempty"`
 	KnownOldPath     string   `json:"known_old_path,omitempty"`
@@ -266,8 +269,9 @@ func FromDiffOptions(opts diff.DiffOptions) WireDiffOptions {
 		ContextLines:     opts.ContextLines,
 		Highlight:        opts.Highlight,
 		IgnoreWhitespace: opts.IgnoreWhitespace,
-		SkipPixelDiff:    opts.SkipPixelDiff,
-		OmitFullDocument: opts.OmitFullDocument,
+		SkipPixelDiff:          opts.SkipPixelDiff,
+		SkipConflictComparison: opts.SkipConflictComparison,
+		OmitFullDocument:       opts.OmitFullDocument,
 		MaxImageDim:      opts.MaxImageDim,
 		KnownStatus:      opts.KnownStatus,
 		KnownOldPath:     opts.KnownOldPath,
@@ -288,8 +292,9 @@ func (w WireDiffOptions) ToDiffOptions(publish func(model.FileDiff)) diff.DiffOp
 		ContextLines:     w.ContextLines,
 		Highlight:        w.Highlight,
 		IgnoreWhitespace: w.IgnoreWhitespace,
-		SkipPixelDiff:    w.SkipPixelDiff,
-		OmitFullDocument: w.OmitFullDocument,
+		SkipPixelDiff:          w.SkipPixelDiff,
+		SkipConflictComparison: w.SkipConflictComparison,
+		OmitFullDocument:       w.OmitFullDocument,
 		MaxImageDim:      w.MaxImageDim,
 		KnownStatus:      w.KnownStatus,
 		KnownOldPath:     w.KnownOldPath,
@@ -427,6 +432,12 @@ type OperationStateWithProgressResp struct {
 type RepoRefReq struct {
 	RepoPath string `json:"repo_path"`
 	Ref      string `json:"ref"`
+}
+
+type ResolveConflictReq struct {
+	RepoPath   string                   `json:"repo_path"`
+	FilePath   string                   `json:"file_path"`
+	Resolution model.ConflictResolution `json:"resolution"`
 }
 
 type StashAndSwitchReq struct {

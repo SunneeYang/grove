@@ -91,7 +91,7 @@ func (s *Service) ReviewChanges(ctx context.Context, repo string, opt ReviewOpti
 			return Review{}, err
 		}
 		v := ReviewedFile{Change: f, Hunks: -1}
-		d, err := s.GetFileDiff(ctx, repo, f.Path, DiffOptions{Staged: f.Staged, KnownStatus: f.Status, KnownOldPath: f.OldPath, SkipPixelDiff: true})
+		d, err := s.GetFileDiff(ctx, repo, f.Path, DiffOptions{Staged: f.Staged, KnownStatus: f.Status, KnownOldPath: f.OldPath, KnownConflictCode: f.ConflictCode, SkipPixelDiff: true, SkipConflictComparison: true})
 		switch {
 		case err != nil || d.Path != f.Path:
 			v.Problem = "unavailable"
@@ -133,6 +133,10 @@ func hashWorkingFile(ctx context.Context, root *os.Root, change model.FileChange
 	info, err := root.Lstat(name)
 	if change.Status == "D" {
 		return os.IsNotExist(err)
+	}
+	if change.Status == "U" && os.IsNotExist(err) {
+		_, _ = h.Write([]byte("\x00missing\x00"))
+		return true
 	}
 	if err != nil || !info.Mode().IsRegular() {
 		return false

@@ -64,7 +64,7 @@ func (c *Controller) switchBranch(ref string) {
 
 func (c *Controller) activateRef(b model.BranchInfo) {
 	c.update(func() bool {
-		if b.FullRef == "" || !c.canWriteLocked() || c.vm.OperationState.InProgress {
+		if b.FullRef == "" || !c.canWriteLocked() || c.vm.OperationState.InProgress || c.vm.OperationState.HasConflicts {
 			return false
 		}
 		current := c.vm.SelectedRepo.Branch

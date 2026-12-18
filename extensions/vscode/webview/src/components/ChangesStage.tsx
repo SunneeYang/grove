@@ -5,6 +5,7 @@ import {
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  ExternalIcon,
   FlatViewIcon,
   FolderIcon,
   GroveLogo,
@@ -13,6 +14,7 @@ import {
   ResetIcon,
   SearchIcon,
   TreeViewIcon,
+  WarnTriangleIcon,
 } from '../icons/GroveIcons';
 import { DiffLensRouter } from '../lenses/DiffLensRouter';
 import {
@@ -25,8 +27,21 @@ import {
   useEffectiveRepoPath,
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
-import { isMacPlatform, type CommitItem, type FileChange, type TableReloadOptions } from '../types';
-import { confirmAction, notify, rpc } from '../vscodeApi';
+import {
+  isMacPlatform,
+  type CommitItem,
+  type ConflictResolution,
+  type FileChange,
+  type RepoOperationKind,
+  type TableReloadOptions,
+} from '../types';
+import { confirmAction, notify, openMergeEditor, rpc } from '../vscodeApi';
+import {
+  canonicalConflictCode,
+  ConflictCompareView,
+  conflictCodeTone,
+  type ResolveConflictExpected,
+} from './ConflictCompareView';
 import { ratioToPercent, SplitResizer } from './SplitResizer';
 
 export interface ChangesStageProps {
@@ -98,10 +113,26 @@ function statusBadgeColor(status: string): string {
 function isConflictedChange(ch: FileChange, conflictSet: ReadonlySet<string>): boolean {
   return (
     conflictSet.has(ch.Path) ||
+    Boolean(ch.ConflictCode) ||
     ch.Status.includes('U') ||
     ch.Status === 'AA' ||
     ch.Status === 'DD'
   );
+}
+
+function opDockLabel(kind?: RepoOperationKind): string {
+  switch (kind) {
+    case 'rebase':
+      return 'Rebase';
+    case 'merge':
+      return 'Merge';
+    case 'cherry-pick':
+      return 'Cherry-pick';
+    case 'revert':
+      return 'Revert';
+    default:
+      return 'Operation';
+  }
 }
 
 function getCommitShortcutHint(): string {
@@ -115,6 +146,11 @@ function CommitComposer({
   branchName,
   detached,
   stagedCount,
+  hasConflicts,
+  conflictCount = 0,
+  inProgress = false,
+  opKind,
+  onReviewStaged,
   onCommitted,
 }: {
   hostId: string;
@@ -122,6 +158,11 @@ function CommitComposer({
   branchName: string;
   detached: boolean;
   stagedCount: number;
+  hasConflicts?: boolean;
+  conflictCount?: number;
+  inProgress?: boolean;
+  opKind?: RepoOperationKind;
+  onReviewStaged?: () => void;
   onCommitted: () => void;
 }) {
   const [summary, setSummary] = useState('');
@@ -156,6 +197,8 @@ function CommitComposer({
     len > 72 ? 'var(--g-danger)' : len > 50 ? 'var(--g-mod)' : 'var(--g-fg-3)';
   const canCommit =
     !busy &&
+    !inProgress &&
+    !hasConflicts &&
     (amend && !messageEdited ? true : summary.trim().length > 0 && (stagedCount > 0 || amend));
   const actionLabel = amend ? 'Amend' : 'Commit';
   const shortcutHint = getCommitShortcutHint();
@@ -260,8 +303,56 @@ function CommitComposer({
     }
   }
 
+  if (inProgress) {
+    const label = opDockLabel(opKind);
+    const remaining = Math.max(conflictCount, hasConflicts ? 1 : 0);
+    return (
+      <div className="g-commit-lock-strip" data-testid="commit-lock-strip">
+        {hasConflicts ? (
+          <>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--g-fg-2)', minWidth: 0 }}>
+              <WarnTriangleIcon size={12} />
+              <span className="g-truncate">
+                {label} in progress · resolve {remaining} {remaining === 1 ? 'conflict' : 'conflicts'} to continue
+              </span>
+            </span>
+          </>
+        ) : (
+          <>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--g-add)', minWidth: 0 }}>
+              <CheckIcon size={11} />
+              <span className="g-truncate">
+                All conflicts resolved · {stagedCount} staged {stagedCount === 1 ? 'file' : 'files'}
+              </span>
+            </span>
+            {stagedCount > 0 && onReviewStaged ? (
+              <button
+                type="button"
+                className="g-btn-secondary"
+                style={{ flexShrink: 0 }}
+                onClick={onReviewStaged}
+              >
+                Review staged
+              </button>
+            ) : null}
+          </>
+        )}
+      </div>
+    );
+  }
+
+  const remainingConflicts = Math.max(conflictCount, hasConflicts ? 1 : 0);
+
   return (
     <div className="g-commit-dock" data-testid="commit-dock">
+      {hasConflicts ? (
+        <div className="g-commit-guardrail" data-testid="commit-guardrail" role="status">
+          <WarnTriangleIcon size={11} />
+          <span>
+            {remainingConflicts} {remainingConflicts === 1 ? 'conflict' : 'conflicts'} blocking Commit · resolve above to unlock
+          </span>
+        </div>
+      ) : null}
       <div
         style={{
           display: 'flex',
@@ -354,10 +445,20 @@ function CommitComposer({
           minWidth: 0,
         }}
       >
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--g-fg-2)', cursor: 'pointer' }}>
+        <label
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 5,
+            fontSize: 11,
+            color: hasConflicts ? 'var(--g-fg-3)' : 'var(--g-fg-2)',
+            cursor: hasConflicts ? 'not-allowed' : 'pointer',
+          }}
+        >
           <input
             type="checkbox"
             checked={amend}
+            disabled={Boolean(hasConflicts)}
             onChange={(e) => toggleAmend(e.target.checked)}
           />
           <span>Amend</span>
@@ -426,7 +527,8 @@ export function ChangesStage({
       if (isConflictedChange(ch, conflictSet)) {
         if (!seenConflicts.has(ch.Path)) {
           seenConflicts.add(ch.Path);
-          allC.push({ ...ch, Status: 'U', Staged: false });
+          const inferredCode = ch.ConflictCode || (ch.Status.length === 2 ? ch.Status : undefined);
+          allC.push({ ...ch, Status: 'U', ConflictCode: inferredCode, Staged: false });
         }
       } else if (ch.Staged) {
         allS.push(ch);
@@ -467,6 +569,38 @@ export function ChangesStage({
   const currentBranch = getCurrentBranch(snapshot);
   const detachedHead = !currentBranch;
   const branchName = currentBranch?.Name ?? '';
+  const hasConflicts = Boolean(snapshot.Operation?.HasConflicts || conflicts.length > 0);
+  const selectedConflictChange =
+    isWorkingTreeTarget(selectedTarget)
+      ? conflicts.find((c) => c.Path === selectedTarget.filePath) ?? null
+      : null;
+  const selectedConflictFile = selectedConflictChange?.Path ?? null;
+
+  async function resolveConflict(
+    filePath: string,
+    resolution: ConflictResolution,
+    expected?: ResolveConflictExpected,
+  ) {
+    try {
+      const params: Record<string, unknown> = { repoPath, path: filePath, resolution };
+      if (expected?.expectedCode) params.expectedCode = expected.expectedCode;
+      if (expected?.expectedOursOID) params.expectedOursOID = expected.expectedOursOID;
+      if (expected?.expectedTheirsOID) params.expectedTheirsOID = expected.expectedTheirsOID;
+      if (expected?.requireCleanMarkers) params.requireCleanMarkers = true;
+      await rpc('branch.resolveConflict', params);
+      const label =
+        resolution === 'ours'
+          ? 'Resolved with ours'
+          : resolution === 'theirs'
+            ? 'Resolved with theirs'
+            : 'Marked as resolved';
+      notify('info', `${label}: ${filePath}`);
+      onRefresh();
+    } catch (err) {
+      notify('error', 'Resolve conflict failed', err instanceof Error ? err.message : String(err));
+      onRefresh();
+    }
+  }
 
   async function stagePaths(paths: string[]) {
     if (paths.length === 0) return;
@@ -512,6 +646,24 @@ export function ChangesStage({
       Boolean(selectedTarget.staged) === ch.Staged;
     const fileName = treeMode ? ch.Path.split('/').pop() ?? ch.Path : ch.Path;
 
+    const isConflictRow = !editable;
+    const conflictCode = isConflictRow ? canonicalConflictCode(ch) : '';
+    const badgeLabel = isConflictRow
+      ? ch.IsBinary
+        ? 'BIN'
+        : conflictCode || ch.Status
+      : ch.Status;
+    const badgeColor = isConflictRow
+      ? conflictCodeTone(conflictCode, ch.IsBinary)
+      : statusBadgeColor(ch.Status);
+    const conflictMarkersClean =
+      isConflictRow &&
+      !diffLoading &&
+      !diffError &&
+      diff?.Path === ch.Path &&
+      diff?.Conflict?.WorkingMarkers === 0 &&
+      (!conflictCode || !diff.Conflict.Code || diff.Conflict.Code.toUpperCase() === conflictCode);
+
     return (
       <div
         key={`${editable ? (ch.Staged ? 's' : 'u') : 'c'}:${ch.Path}`}
@@ -526,14 +678,15 @@ export function ChangesStage({
         <span
           className="g-mono"
           style={{
-            width: 14,
+            minWidth: isConflictRow ? 22 : 14,
             textAlign: 'center',
             fontWeight: 700,
-            color: statusBadgeColor(ch.Status),
+            fontSize: isConflictRow ? 10 : undefined,
+            color: badgeColor,
             flexShrink: 0,
           }}
         >
-          {ch.Status}
+          {badgeLabel}
         </span>
         <span className="g-truncate" style={{ flex: 1 }} title={ch.Path}>
           {fileName}
@@ -573,7 +726,28 @@ export function ChangesStage({
               </>
             )}
           </div>
-        ) : null}
+        ) : (
+          <div className="g-toolbar-group" style={{ gap: 3 }} onClick={(e) => e.stopPropagation()}>
+            {conflictMarkersClean ? (
+              <span
+                aria-label={`No conflict markers detected in ${ch.Path}`}
+                title="No conflict markers detected"
+                style={{ display: 'inline-flex', alignItems: 'center', color: 'var(--g-add)', padding: '0 2px' }}
+              >
+                <CheckIcon size={10} />
+              </span>
+            ) : null}
+            <button
+              type="button"
+              className="g-icon-btn"
+              aria-label={`Open Merge Editor for ${ch.Path}`}
+              title="Open Merge Editor"
+              onClick={() => openMergeEditor(repoPath, ch.Path)}
+            >
+              <ExternalIcon size={10} />
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -852,7 +1026,7 @@ export function ChangesStage({
         onCommit={(px) => updatePaneSizes({ changesFilesWidth: Math.round(px) })}
       />
 
-      {/* Right: Live Diff Lens (or clean state) + bottom Commit Dock (matches Desktop) */}
+      {/* Right: Live Diff Lens (or Conflict Compare View / clean state) + bottom Commit Dock */}
       <div className="g-diff-pane">
         <div className="g-diff-stage-body">
           {changes.length === 0 ? (
@@ -871,6 +1045,18 @@ export function ChangesStage({
                 <span>Inspect Commit Graph</span>
               </button>
             </div>
+          ) : selectedConflictFile ? (
+            <ConflictCompareView
+              repoPath={repoPath}
+              filePath={selectedConflictFile}
+              fileChange={selectedConflictChange}
+              diff={diff}
+              operation={snapshot.Operation}
+              loading={diffLoading}
+              error={diffError}
+              onResolve={resolveConflict}
+              onRefresh={onRefresh}
+            />
           ) : (
             <DiffLensRouter
               repoPath={repoPath}
@@ -896,6 +1082,18 @@ export function ChangesStage({
           branchName={branchName}
           detached={detachedHead}
           stagedCount={staged.length}
+          hasConflicts={hasConflicts}
+          conflictCount={conflicts.length || (snapshot.Operation?.ConflictFiles?.length ?? 0)}
+          inProgress={Boolean(snapshot.Operation?.InProgress)}
+          opKind={snapshot.Operation?.Kind}
+          onReviewStaged={
+            staged.length > 0
+              ? () =>
+                  patchWorkbenchState({
+                    selectedTarget: { filePath: staged[0].Path, staged: true },
+                  })
+              : undefined
+          }
           onCommitted={onRefresh}
         />
       </div>

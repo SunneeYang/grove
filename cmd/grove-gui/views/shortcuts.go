@@ -673,12 +673,12 @@ func workspaceCommands(splits *SplitState, read func() *ViewModel, act Actions, 
 			stageSelectedChanges(read(), act)
 		}),
 		cmd(CmdStageAll, func() {
-			if localChangesOpen(read()) {
+			if localChangesEditable(read()) {
 				safeCall(act.StageAll)
 			}
 		}),
 		cmd(CmdUnstageAll, func() {
-			if localChangesOpen(read()) {
+			if localChangesEditable(read()) {
 				safeCall(act.UnstageAll)
 			}
 		}),
@@ -730,6 +730,9 @@ func workspaceCommands(splits *SplitState, read func() *ViewModel, act Actions, 
 		commands[i].Run = func() {
 			vm := read()
 			settingsOpen := splits.settingsOpen.Get() || vm.SettingsOpen
+			if splits.conflictConfirmOpen() {
+				return
+			}
 			if splits.commandPaletteOpen() && id != CmdCommandPalette {
 				return
 			}
@@ -755,6 +758,10 @@ func localChangesOpen(vm *ViewModel) bool {
 	return vm.MiddleTab == TabChanges && vm.SelectedStash == nil && vm.SelectedWorktreePath != "" && !actionsBlocked(vm)
 }
 
+func localChangesEditable(vm *ViewModel) bool {
+	return vm.MiddleTab == TabChanges && vm.SelectedStash == nil && vm.SelectedWorktreePath != "" && !changesWriteBlocked(vm)
+}
+
 func workspaceModalOpen(vm *ViewModel) bool {
 	return vm.OnboardingOpen || vm.ActionDialog != nil || vm.HealthModalOpen || vm.LFSModalOpen ||
 		vm.WorktreeModalOpen || len(vm.DiscardConfirmPaths) != 0 || vm.AskPassPrompt != nil ||
@@ -764,6 +771,10 @@ func workspaceModalOpen(vm *ViewModel) bool {
 
 func (s *SplitState) commandPaletteOpen() bool {
 	return s != nil && s.commandPalette != nil && s.commandPalette.Open.Peek()
+}
+
+func (s *SplitState) conflictConfirmOpen() bool {
+	return s != nil && s.conflictConfirm != nil && s.conflictConfirm.Peek() != nil
 }
 
 // WorkspaceShortcuts installs the window bindings. Focused controls handle their own input first.
@@ -797,7 +808,7 @@ func WorkspaceShortcutsFor(splits *SplitState, watch, read func() *ViewModel, ac
 	})
 	handleDelete := func() {
 		vm := read()
-		if ctx.FocusTakesText() || workspaceModalOpen(vm) || splits.commandPaletteOpen() || splits.settingsOpen.Get() || vm.SettingsOpen ||
+		if ctx.FocusTakesText() || workspaceModalOpen(vm) || splits.conflictConfirmOpen() || splits.commandPaletteOpen() || splits.settingsOpen.Get() || vm.SettingsOpen ||
 			actionsBlocked(vm) || vm.SelectedWorktreePath == "" {
 			return
 		}
@@ -807,7 +818,7 @@ func WorkspaceShortcutsFor(splits *SplitState, watch, read func() *ViewModel, ac
 	ui.Shortcut(0, ui.KeyDelete, handleDelete)
 	ui.Shortcut(ui.Cmd, ui.KeyC, func() {
 		vm := read()
-		if ctx.FocusTakesText() || workspaceModalOpen(vm) || splits.commandPaletteOpen() || splits.settingsOpen.Get() || vm.SettingsOpen {
+		if ctx.FocusTakesText() || workspaceModalOpen(vm) || splits.conflictConfirmOpen() || splits.commandPaletteOpen() || splits.settingsOpen.Get() || vm.SettingsOpen {
 			return
 		}
 		if vm.SelectedStash != nil {
@@ -842,9 +853,36 @@ func WorkspaceShortcutsFor(splits *SplitState, watch, read func() *ViewModel, ac
 	})
 	ui.Shortcut(0, ui.KeyEscape, func() {
 		vm := read()
-		if vm.CompareCommitHash != "" && vm.SelectedStash == nil && !workspaceModalOpen(vm) &&
+		if vm.CompareCommitHash != "" && vm.SelectedStash == nil && !workspaceModalOpen(vm) && !splits.conflictConfirmOpen() &&
 			!splits.commandPaletteOpen() && !splits.settingsOpen.Get() && !vm.SettingsOpen && !ctx.FocusTakesText() {
 			safeCall(act.ClearCompare)
+		}
+	})
+	conflictNavAllowed := func() (*ViewModel, bool) {
+		vm := read()
+		if ctx.FocusTakesText() || workspaceModalOpen(vm) || splits.conflictConfirmOpen() || splits.commandPaletteOpen() || splits.settingsOpen.Get() || vm.SettingsOpen {
+			return vm, false
+		}
+		return vm, true
+	}
+	ui.Shortcut(ui.Alt, ui.KeyUp, func() {
+		if _, ok := conflictNavAllowed(); ok && splits != nil && splits.conflictStepRegion != nil {
+			splits.conflictStepRegion(-1)
+		}
+	})
+	ui.Shortcut(ui.Alt, ui.KeyDown, func() {
+		if _, ok := conflictNavAllowed(); ok && splits != nil && splits.conflictStepRegion != nil {
+			splits.conflictStepRegion(1)
+		}
+	})
+	ui.Shortcut(0, ui.KeyF7, func() {
+		if vm, ok := conflictNavAllowed(); ok && vm.MiddleTab == TabChanges && vm.SelectedStash == nil {
+			selectAdjacentConflictFile(vm, act, 1)
+		}
+	})
+	ui.Shortcut(ui.Shift, ui.KeyF7, func() {
+		if vm, ok := conflictNavAllowed(); ok && vm.MiddleTab == TabChanges && vm.SelectedStash == nil {
+			selectAdjacentConflictFile(vm, act, -1)
 		}
 	})
 }

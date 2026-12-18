@@ -21,7 +21,7 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 	return ui.Column().Style(append(paneStyle, s.Background(func() s.Color { return palette().BgPane }), s.Overflow(s.Clip))...).Children(func() {
 		ui.Shortcut(ui.Cmd, ui.KeyA, func() {
 			vm := read()
-			if ctx.FocusTakesText() || workspaceModalOpen(vm) || splits.settingsOpen.Get() || vm.SettingsOpen || !localChangesOpen(vm) {
+			if ctx.FocusTakesText() || workspaceModalOpen(vm) || splits.settingsOpen.Get() || vm.SettingsOpen || !localChangesEditable(vm) {
 				return
 			}
 			if unstagedHandle.focusWithin != nil && unstagedHandle.focusWithin() {
@@ -85,11 +85,18 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 				return next
 			}, workingFiles.equal)
 			ui.SplitVerticalPercent(splits.ChangesUnstagedPct, func() {
-				unstagedHandle = changesSection(read, palette, act, "Unstaged", "Stage All",
+				unstagedHandle = changesSection(read, palette, act, splits, "Unstaged", "Stage All",
 					func() string {
 						vm := read()
+						files := all.Get()
 						base := "Stage all unstaged changes"
-						if strings.TrimSpace(vm.FileFilter) != "" || len(results()) != len(vm.Changes) {
+						if len(files.conflicts) > 0 {
+							fileWord := "files"
+							if len(files.conflicts) == 1 {
+								fileWord = "file"
+							}
+							base = fmt.Sprintf("Stage all %d unstaged changes (excludes %d conflicted %s)", len(files.unstaged), len(files.conflicts), fileWord)
+						} else if strings.TrimSpace(vm.FileFilter) != "" || len(results()) != len(vm.Changes) {
 							base = "Stage all unstaged changes (including filtered)"
 						}
 						return ResolveShortcutsFor(vm).TooltipWithShortcut(base, CmdStageAll)
@@ -104,7 +111,7 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 						return []fileGroup{{Title: "Conflicts", Files: files.conflicts}, {Files: files.unstaged, Editable: true}}
 					})
 			}, func() {
-				stagedHandle = changesSection(read, palette, act, "Staged", "Unstage All",
+				stagedHandle = changesSection(read, palette, act, splits, "Staged", "Unstage All",
 					func() string {
 						vm := read()
 						base := "Unstage all staged changes"
@@ -124,10 +131,11 @@ func ChangesPane(read func() *ViewModel, palette func() theme.Palette, act Actio
 
 func changesMultiSelectBar(read func() *ViewModel, palette func() theme.Palette, act Actions) {
 	type batchState struct {
-		palette theme.Palette
-		count   int
-		staged  bool
-		blocked bool
+		palette        theme.Palette
+		count          int
+		staged         bool
+		stageBlocked   bool
+		discardBlocked bool
 	}
 	type resolveKey struct {
 		rev        uint64
@@ -176,7 +184,13 @@ func changesMultiSelectBar(read func() *ViewModel, palette func() theme.Palette,
 		if count <= 1 {
 			return batchState{}
 		}
-		return batchState{palette: palette(), count: count, staged: staged, blocked: actionsBlocked(vm)}
+		return batchState{
+			palette:        palette(),
+			count:          count,
+			staged:         staged,
+			stageBlocked:   changesWriteBlocked(vm),
+			discardBlocked: actionsBlocked(vm),
+		}
 	}, func(st batchState) {
 		if st.count <= 1 {
 			return
@@ -197,18 +211,18 @@ func changesMultiSelectBar(read func() *ViewModel, palette func() theme.Palette,
 			Badge(p, fmt.Sprintf("%d selected", st.count), p.TextSecondary, p.BgPane)
 			ui.Spacer()
 			if !st.staged {
-				ActionButton(p, fmt.Sprintf("Stage %d", st.count), BtnPrimary, st.blocked || act.StageFiles == nil, func() {
+				ActionButton(p, fmt.Sprintf("Stage %d", st.count), BtnPrimary, st.stageBlocked || act.StageFiles == nil, func() {
 					if paths, staged, _ := read().ResolveSelectedChangeFiles(); !staged && len(paths) > 0 {
 						act.StageFiles(paths)
 					}
 				}).Style(btnStyle)
-				ActionButton(p, "Discard…", BtnDanger, st.blocked || act.RequestDiscardFiles == nil, func() {
+				ActionButton(p, "Discard…", BtnDanger, st.discardBlocked || act.RequestDiscardFiles == nil, func() {
 					if paths, staged, label := read().ResolveSelectedChangeFiles(); !staged && len(paths) > 0 {
 						act.RequestDiscardFiles(paths, label)
 					}
 				}).Style(btnStyle)
 			} else {
-				ActionButton(p, fmt.Sprintf("Unstage %d", st.count), BtnSecondary, st.blocked || act.UnstageFiles == nil, func() {
+				ActionButton(p, fmt.Sprintf("Unstage %d", st.count), BtnSecondary, st.stageBlocked || act.UnstageFiles == nil, func() {
 					if paths, staged, _ := read().ResolveSelectedChangeFiles(); staged && len(paths) > 0 {
 						act.UnstageFiles(paths)
 					}
@@ -219,7 +233,7 @@ func changesMultiSelectBar(read func() *ViewModel, palette func() theme.Palette,
 	})
 }
 
-func changesSection(read func() *ViewModel, palette func() theme.Palette, act Actions, title, label string, tooltip func() string, onClick func(), counts func() (int, int), groups func() []fileGroup) fileTreeHandle {
+func changesSection(read func() *ViewModel, palette func() theme.Palette, act Actions, splits *SplitState, title, label string, tooltip func() string, onClick func(), counts func() (int, int), groups func() []fileGroup) fileTreeHandle {
 	var handle fileTreeHandle
 	ui.Column().Style(append(paneStyle, s.Overflow(s.Clip))...).Children(func() {
 		header := ui.Row().Style(s.Width(s.Fill), s.Height(func() s.Length { return s.Px(max(26, palette().SearchHeight+2)) }),
@@ -229,9 +243,9 @@ func changesSection(read func() *ViewModel, palette func() theme.Palette, act Ac
 		if title == "Unstaged" {
 			header.ContextMenu(func(m *ui.Menu) {
 				n, _ := counts()
-				blocked := n == 0 || actionsBlocked(read())
-				m.Item("Stage All").Disabled(blocked || onClick == nil).OnClick(onClick)
-				m.Item("Discard All Unstaged…").Danger().Disabled(blocked || act.RequestDiscardFolder == nil).
+				vm := read()
+				m.Item("Stage All").Disabled(n == 0 || changesWriteBlocked(vm) || onClick == nil).OnClick(onClick)
+				m.Item("Discard All Unstaged…").Danger().Disabled(n == 0 || actionsBlocked(vm) || act.RequestDiscardFolder == nil).
 					OnClick(func() { act.RequestDiscardFolder("") })
 			})
 		}
@@ -239,14 +253,19 @@ func changesSection(read func() *ViewModel, palette func() theme.Palette, act Ac
 			ui.Dynamic(func() {
 				p := palette()
 				ui.Text(title).Style(s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true))
-				if n, _ := counts(); n > 0 {
-					Badge(p, fmt.Sprint(n), p.TextSecondary, p.BgPane)
+				n, conflicts := counts()
+				if n > 0 {
+					Badge(p, fmt.Sprint(n), p.TextSecondary, p.BgPane).Tooltip(fmt.Sprintf("%d non-conflicted unstaged files", n))
+				}
+				if conflicts > 0 {
+					Badge(p, fmt.Sprintf("!%d", conflicts), p.Modified, p.Modified.Alpha(0.14)).
+						Tooltip(fmt.Sprintf("%d unresolved conflicts (excluded from Stage All)", conflicts))
 				}
 			})
 			ui.Spacer()
 			actionButton(palette, label, func() ButtonVariant { return BtnSecondary }, func() bool {
 				n, _ := counts()
-				return n == 0 || actionsBlocked(read()) || onClick == nil
+				return n == 0 || changesWriteBlocked(read()) || onClick == nil
 			}, onClick).Tooltip(tooltip)
 		})
 		handle = fileTreeList(read, palette, act, newCollapsedFolders(), func() bool {
@@ -261,7 +280,7 @@ func changesSection(read func() *ViewModel, palette func() theme.Palette, act Ac
 			ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Padding(8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 				ui.Text(label).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted), s.TextAlign(s.Center))
 			})
-		})
+		}, splits)
 	})
 	return handle
 }
@@ -283,7 +302,9 @@ func workingFileGroups(vm *ViewModel, files []model.FileChange) workingFiles {
 	for _, f := range files {
 		switch {
 		case vm.IsConflicted(f):
-			f.Status = "U"
+			if f.Status == "" {
+				f.Status = "U"
+			}
 			groups.conflicts = append(groups.conflicts, f)
 		case f.Staged:
 			groups.staged = append(groups.staged, f)
@@ -432,7 +453,7 @@ func (vm *ViewModel) ResolveSelectedChangeFiles() (paths []string, staged bool, 
 }
 
 func stageSelectedChanges(vm *ViewModel, act Actions) bool {
-	if !localChangesOpen(vm) {
+	if !localChangesEditable(vm) {
 		return false
 	}
 	if !vm.HasMultiChangeSelection() {
@@ -625,195 +646,314 @@ func commitDock(read func() *ViewModel, palette func() theme.Palette, act Action
 		return localChangesOpen(vm) && !vm.Committing && strings.TrimSpace(vm.CommitSubject) != "" && (vm.Amend || stagedCount.Get() > 0)
 	})
 
-	ui.Column().Style(s.Width(s.Fill), s.Padding(8, 12, 10, 12), s.Gap(6), s.NoShrink(true),
-		s.Background(func() s.Color { return palette().BgPane }),
-	).Children(func() {
-		type dockHeaderKey struct {
-			palette  theme.Palette
-			branch   string
-			detached bool
-			staged   int
-			amending bool
-		}
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-			ui.DynamicOn(func() dockHeaderKey {
+	ui.DynamicOn(func() bool { return read().OperationState.InProgress }, func(inProgress bool) {
+		if inProgress {
+			type lockStripKey struct {
+				palette       theme.Palette
+				opKind        model.RepoOperationKind
+				hasConflicts  bool
+				conflictCount int
+				stagedCount   int
+			}
+			ui.DynamicOn(func() lockStripKey {
 				vm := read()
-				branch := checkedOutBranch(*vm)
-				detached := (vm.SelectedWorktree != nil && (vm.SelectedWorktree.IsDetached || branch == "")) ||
-					(vm.SelectedWorktree == nil && vm.SelectedRepo != nil && (vm.SelectedRepo.Detached || branch == ""))
-				return dockHeaderKey{
-					palette:  palette(),
-					branch:   branch,
-					detached: detached,
-					staged:   stagedCount.Get(),
-					amending: amend.Get(),
+				return lockStripKey{
+					palette:       palette(),
+					opKind:        vm.OperationState.Kind,
+					hasConflicts:  vm.OperationState.HasConflicts,
+					conflictCount: operationConflictCount(*vm),
+					stagedCount:   stagedCount.Get(),
 				}
-			}, func(key dockHeaderKey) {
+			}, func(key lockStripKey) {
 				p := key.palette
-				if key.detached {
-					Badge(p, "Detached HEAD", p.Modified, p.Modified.Alpha(.14))
-				} else if key.branch != "" {
-					ui.Row().Style(s.MinWidth(0), s.Shrink(1), s.Align(s.Center), s.Gap(4)).Children(func() {
-						scaledBranchIcon(max(11, p.FontCaption), p.TextMuted)
-						ui.Text(key.branch).Style(
-							s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
-							s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"),
+				opTitle, _ := operationDisplayName(key.opKind)
+				ui.Row().Style(
+					s.Width(s.Fill), s.Height(44), s.Padding(0, 12), s.Gap(8), s.Align(s.Center), s.NoShrink(true),
+					s.Background(p.BgPane), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline),
+				).Children(func() {
+					if key.hasConflicts {
+						vecLock(p.TextSecondary)
+						conflictWord := "conflicts"
+						if key.conflictCount == 1 {
+							conflictWord = "conflict"
+						}
+						msg := fmt.Sprintf("%s in progress · resolve %d %s to continue", opTitle, max(1, key.conflictCount), conflictWord)
+						ui.Text(msg).TooltipTruncated().Style(
+							s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary),
+							s.SingleLine(true), s.Ellipsis("…"),
 						)
-					})
-				}
-				ui.Spacer()
-				if key.amending {
-					Badge(p, "Amending HEAD", p.Modified, p.Modified.Alpha(.14))
-				}
-				switch {
-				case key.staged > 0:
-					Badge(p, fmt.Sprintf("%d staged", key.staged), p.StagedBadge, p.StagedBadgeBg)
-				case !key.amending:
-					ui.Text("No staged files").Style(
-						s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
-						s.SingleLine(true), s.NoShrink(true),
-					)
-				}
-			})
-		})
-		ui.Column().Style(s.Width(s.Fill), s.Radius(theme.RadiusMd), s.BorderWidth(1), s.Overflow(s.Clip),
-			s.BorderColor(func() s.Color { return palette().BorderStrong }), s.Background(func() s.Color { return palette().BgInput }),
-		).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-				ui.TextInput(subject).Placeholder("Commit subject").Label("Commit subject").
-					FocusBind(splits.focusTarget, searchFocus{focusCommit, visible}).
-					OnChange(subjectChanged).Style(
-					s.BorderWidth(0), s.Background(s.Transparent), s.Width(s.Fill), s.Grow(1), s.MinWidth(0), s.Padding(6, 8),
-					s.FontSize(func() float32 { return palette().FontBodySm }),
-				)
-				type countKey struct {
-					palette  theme.Palette
-					severity uint8 // 0=empty, 1=normal, 2=>50, 3=>72
-				}
-				ui.DynamicOn(func() countKey {
-					n := utf8.RuneCountInString(subject.Get())
-					var sev uint8
-					switch {
-					case n > 72:
-						sev = 3
-					case n > 50:
-						sev = 2
-					case n > 0:
-						sev = 1
-					}
-					return countKey{palette(), sev}
-				}, func(key countKey) {
-					if key.severity == 0 {
 						return
 					}
-					p := key.palette
-					fg, tip := p.TextMuted, ""
-					switch key.severity {
-					case 3:
-						fg = p.Danger
-						tip = "Git recommends keeping commit subjects within 50–72 characters"
-					case 2:
-						fg = p.Modified
+					vecCheck(p.HealthOK)
+					stagedLabel := "no staged files"
+					if key.stagedCount == 1 {
+						stagedLabel = "1 staged file"
+					} else if key.stagedCount > 1 {
+						stagedLabel = fmt.Sprintf("%d staged files", key.stagedCount)
 					}
-					ui.Text(func() string { return fmt.Sprint(utf8.RuneCountInString(subject.Get())) }).Tooltip(tip).Style(s.Padding(0, 8, 0, 4), s.NoShrink(true), s.Font(theme.FontMono),
-						s.FontSize(p.FontCaption), s.FontFeatures("tnum"), s.TextColor(fg))
+					ui.Text("All conflicts resolved · "+stagedLabel).TooltipTruncated().Style(
+						s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary),
+						s.SingleLine(true), s.Ellipsis("…"),
+					)
+					if key.stagedCount > 0 && act.SelectFile != nil {
+						ui.ButtonBase().Label("Review staged").Tooltip("Select first staged file for review").
+							OnClick(func() {
+								vm := read()
+								for _, f := range vm.Changes {
+									if f.Staged && !vm.IsConflicted(f) {
+										act.SelectFile(f.Path, true)
+										return
+									}
+								}
+							}).
+							Style(
+								s.Padding(3, 6), s.Radius(theme.RadiusSm), s.NoShrink(true), s.Cursor(s.CursorPointer),
+								s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)),
+							).
+							Children(func() {
+								ui.Text("Review staged").Style(
+									s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(p.Accent), s.SingleLine(true),
+								)
+							})
+					}
 				})
 			})
-			ui.Dynamic(func() { HairlineH(palette()) })
-			ui.TextArea(description).Lines(2, 4).Placeholder("Description").Label("Commit description").OnChange(descriptionChanged).Style(
-				s.BorderWidth(0), s.Background(s.Transparent), s.Width(s.Fill), s.Padding(6, 8),
-				s.FontSize(func() float32 { return palette().FontBodySm }),
-			)
-		})
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-			ui.Checkbox(amend, "Amend").
-				OnChange(func() {
-					checked := amend.Get()
-					if act.SetAmend != nil {
-						act.SetAmend(checked)
-					}
-					if checked && strings.TrimSpace(subject.Get()) == "" && strings.TrimSpace(description.Get()) == "" {
-						if head := headCommitForAmend(read()); head != nil {
-							if head.Subject != "" {
-								subject.Set(head.Subject)
-								subjectChanged()
-							}
-							if strings.TrimSpace(head.Body) != "" {
-								description.Set(head.Body)
-								descriptionChanged()
-							}
-						}
-					}
-				}).
-				Style(s.FontSize(func() float32 { return palette().FontCaption }), s.TextColor(func() s.Color { return palette().TextSecondary }))
-			ui.Spacer()
-			ui.Row().Style(s.Align(s.Center), s.NoShrink(true), s.Radius(theme.RadiusMd), s.Overflow(s.Clip)).Children(func() {
-				ui.DynamicOn(func() string {
-					vm := read()
-					if vm.Committing {
-						return "Committing…"
-					}
-					if vm.Amend {
-						return "Amend"
-					}
-					return "Commit"
-				}, func(label string) {
-					actionButton(palette, label, func() ButtonVariant { return BtnPrimary },
-						func() bool { return !canCommit.Get() }, act.Commit).
-						Style(s.Radius(theme.RadiusMd, 0, 0, theme.RadiusMd), s.BorderWidth(0)).
-						Tooltip(func() string { return ResolveShortcutsFor(read()).TooltipWithShortcut(label, CmdCommit) })
-				})
-				ui.Box().Style(s.Width(1), s.Height(func() s.Length { return s.Px(palette().SearchHeight) }), s.NoShrink(true),
-					s.Dynamic(func() s.Attr {
-						p := palette()
-						op := float32(1)
-						if !canCommit.Get() {
-							op = 0.45
-						}
-						return s.Of(s.Background(p.AccentFill), s.Opacity(op))
-					}),
+			return
+		}
+
+		ui.Column().Style(s.Width(s.Fill), s.Padding(8, 12, 10, 12), s.Gap(6), s.NoShrink(true),
+			s.Background(func() s.Color { return palette().BgPane }),
+		).Children(func() {
+			type guardrailKey struct {
+				palette       theme.Palette
+				hasConflicts  bool
+				conflictCount int
+			}
+			ui.DynamicOn(func() guardrailKey {
+				vm := read()
+				return guardrailKey{
+					palette:       palette(),
+					hasConflicts:  vm.OperationState.HasConflicts,
+					conflictCount: operationConflictCount(*vm),
+				}
+			}, func(key guardrailKey) {
+				if !key.hasConflicts {
+					return
+				}
+				p := key.palette
+				conflictWord := "conflicts"
+				if key.conflictCount == 1 {
+					conflictWord = "conflict"
+				}
+				msg := fmt.Sprintf("%d %s blocking Commit · resolve above to unlock", max(1, key.conflictCount), conflictWord)
+				ui.Row().Style(
+					s.Width(s.Fill), s.Height(26), s.Padding(0, 8), s.Gap(6), s.Align(s.Center), s.NoShrink(true),
+					s.Radius(theme.RadiusSm), s.Background(p.BgPane.Mix(p.HealthWarn, 0.08)),
+					s.BorderWidth(1), s.BorderColor(p.HealthWarn.Alpha(0.28)),
 				).Children(func() {
-					ui.Box().Style(s.Width(1), s.Height(s.Fill), s.Margin(4, 0),
-						s.Background(func() s.Color {
-							p := palette()
-							if p.Dark {
-								return p.AccentText.Alpha(.25)
-							}
-							return p.TextInverse.Alpha(.28)
-						}))
+					vecWarnTriangle(p.Modified)
+					ui.Text(msg).TooltipTruncated().Style(
+						s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
+						s.TextColor(p.Modified), s.SingleLine(true), s.Ellipsis("…"),
+					)
 				})
-				ui.Dynamic(func() {
-					p := palette()
-					fg := p.TextInverse
-					if p.Dark {
-						fg = p.AccentText
+			})
+			type dockHeaderKey struct {
+				palette  theme.Palette
+				branch   string
+				detached bool
+				staged   int
+				amending bool
+			}
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+				ui.DynamicOn(func() dockHeaderKey {
+					vm := read()
+					branch := checkedOutBranch(*vm)
+					detached := (vm.SelectedWorktree != nil && (vm.SelectedWorktree.IsDetached || branch == "")) ||
+						(vm.SelectedWorktree == nil && vm.SelectedRepo != nil && (vm.SelectedRepo.Detached || branch == ""))
+					return dockHeaderKey{
+						palette:  palette(),
+						branch:   branch,
+						detached: detached,
+						staged:   stagedCount.Get(),
+						amending: amend.Get(),
 					}
-					styledActionButton(palette, func() ButtonVariant { return BtnPrimary }, func() bool { return !canCommit.Get() }, nil).
-						Label("Commit options").
-						Tooltip("Commit options").
-						Style(s.Padding(0, 6), s.Width(max(22, p.SearchHeight-2)), s.Radius(0, theme.RadiusMd, theme.RadiusMd, 0), s.BorderWidth(0)).
-						Menu(func(m *ui.Menu) {
-							vm := read()
-							shortcuts := ResolveShortcutsFor(vm)
-							primary := "Commit"
-							if vm.Amend {
-								primary = "Amend Commit"
+				}, func(key dockHeaderKey) {
+					p := key.palette
+					if key.detached {
+						Badge(p, "Detached HEAD", p.Modified, p.Modified.Alpha(.14))
+					} else if key.branch != "" {
+						ui.Row().Style(s.MinWidth(0), s.Shrink(1), s.Align(s.Center), s.Gap(4)).Children(func() {
+							scaledBranchIcon(max(11, p.FontCaption), p.TextMuted)
+							ui.Text(key.branch).Style(
+								s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
+								s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"),
+							)
+						})
+					}
+					ui.Spacer()
+					if key.amending {
+						Badge(p, "Amending HEAD", p.Modified, p.Modified.Alpha(.14))
+					}
+					switch {
+					case key.staged > 0:
+						Badge(p, fmt.Sprintf("%d staged", key.staged), p.StagedBadge, p.StagedBadgeBg)
+					case !key.amending:
+						ui.Text("No staged files").Style(
+							s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
+							s.SingleLine(true), s.NoShrink(true),
+						)
+					}
+				})
+			})
+			ui.Column().Style(s.Width(s.Fill), s.Radius(theme.RadiusMd), s.BorderWidth(1), s.Overflow(s.Clip),
+				s.BorderColor(func() s.Color { return palette().BorderStrong }), s.Background(func() s.Color { return palette().BgInput }),
+			).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+					ui.TextInput(subject).Placeholder("Commit subject").Label("Commit subject").
+						FocusBind(splits.focusTarget, searchFocus{focusCommit, visible}).
+						OnChange(subjectChanged).Style(
+						s.BorderWidth(0), s.Background(s.Transparent), s.Width(s.Fill), s.Grow(1), s.MinWidth(0), s.Padding(6, 8),
+						s.FontSize(func() float32 { return palette().FontBodySm }),
+					)
+					type countKey struct {
+						palette  theme.Palette
+						severity uint8 // 0=empty, 1=normal, 2=>50, 3=>72
+					}
+					ui.DynamicOn(func() countKey {
+						n := utf8.RuneCountInString(subject.Get())
+						var sev uint8
+						switch {
+						case n > 72:
+							sev = 3
+						case n > 50:
+							sev = 2
+						case n > 0:
+							sev = 1
+						}
+						return countKey{palette(), sev}
+					}, func(key countKey) {
+						if key.severity == 0 {
+							return
+						}
+						p := key.palette
+						fg, tip := p.TextMuted, ""
+						switch key.severity {
+						case 3:
+							fg = p.Danger
+							tip = "Git recommends keeping commit subjects within 50–72 characters"
+						case 2:
+							fg = p.Modified
+						}
+						ui.Text(func() string { return fmt.Sprint(utf8.RuneCountInString(subject.Get())) }).Tooltip(tip).Style(s.Padding(0, 8, 0, 4), s.NoShrink(true), s.Font(theme.FontMono),
+							s.FontSize(p.FontCaption), s.FontFeatures("tnum"), s.TextColor(fg))
+					})
+				})
+				ui.Dynamic(func() { HairlineH(palette()) })
+				ui.TextArea(description).Lines(2, 4).Placeholder("Description").Label("Commit description").OnChange(descriptionChanged).Style(
+					s.BorderWidth(0), s.Background(s.Transparent), s.Width(s.Fill), s.Padding(6, 8),
+					s.FontSize(func() float32 { return palette().FontBodySm }),
+				)
+			})
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+				amendBlocked := func() bool {
+					vm := read()
+					return vm.OperationState.HasConflicts || vm.OperationState.InProgress
+				}
+				ui.Checkbox(amend, "Amend").
+					Disabled(amendBlocked).
+					OnChange(func() {
+						if amendBlocked() {
+							amend.Set(read().Amend)
+							return
+						}
+						checked := amend.Get()
+						if act.SetAmend != nil {
+							act.SetAmend(checked)
+						}
+						if checked && strings.TrimSpace(subject.Get()) == "" && strings.TrimSpace(description.Get()) == "" {
+							if head := headCommitForAmend(read()); head != nil {
+								if head.Subject != "" {
+									subject.Set(head.Subject)
+									subjectChanged()
+								}
+								if strings.TrimSpace(head.Body) != "" {
+									description.Set(head.Body)
+									descriptionChanged()
+								}
 							}
-							can := canCommit.Get()
-							commitItem := m.Item(primary).
-								Disabled(!can || act.Commit == nil).
-								OnClick(func() { safeCall(act.Commit) })
-							if k := shortcuts.Binding(CmdCommit); !k.IsZero() {
-								commitItem.Shortcut(k.Mods, k.Key)
+						}
+					}).
+					Style(s.FontSize(func() float32 { return palette().FontCaption }), s.TextColor(func() s.Color { return palette().TextSecondary }))
+				ui.Spacer()
+				ui.Row().Style(s.Align(s.Center), s.NoShrink(true), s.Radius(theme.RadiusMd), s.Overflow(s.Clip)).Children(func() {
+					ui.DynamicOn(func() string {
+						vm := read()
+						if vm.Committing {
+							return "Committing…"
+						}
+						if vm.Amend {
+							return "Amend"
+						}
+						return "Commit"
+					}, func(label string) {
+						actionButton(palette, label, func() ButtonVariant { return BtnPrimary },
+							func() bool { return !canCommit.Get() }, act.Commit).
+							Style(s.Radius(theme.RadiusMd, 0, 0, theme.RadiusMd), s.BorderWidth(0)).
+							Tooltip(func() string { return ResolveShortcutsFor(read()).TooltipWithShortcut(label, CmdCommit) })
+					})
+					ui.Box().Style(s.Width(1), s.Height(func() s.Length { return s.Px(palette().SearchHeight) }), s.NoShrink(true),
+						s.Dynamic(func() s.Attr {
+							p := palette()
+							op := float32(1)
+							if !canCommit.Get() {
+								op = 0.45
 							}
-							pushItem := m.Item("Commit & Push").
-								Disabled(!can || act.CommitAndPush == nil).
-								OnClick(func() { safeCall(act.CommitAndPush) })
-							if k := shortcuts.Binding(CmdCommitAndPush); !k.IsZero() {
-								pushItem.Shortcut(k.Mods, k.Key)
-							}
-						}).
-						Children(func() { icDown.at(max(10, p.FontCaption-1), fg) })
+							return s.Of(s.Background(p.AccentFill), s.Opacity(op))
+						}),
+					).Children(func() {
+						ui.Box().Style(s.Width(1), s.Height(s.Fill), s.Margin(4, 0),
+							s.Background(func() s.Color {
+								p := palette()
+								if p.Dark {
+									return p.AccentText.Alpha(.25)
+								}
+								return p.TextInverse.Alpha(.28)
+							}))
+					})
+					ui.Dynamic(func() {
+						p := palette()
+						fg := p.TextInverse
+						if p.Dark {
+							fg = p.AccentText
+						}
+						styledActionButton(palette, func() ButtonVariant { return BtnPrimary }, func() bool { return !canCommit.Get() }, nil).
+							Label("Commit options").
+							Tooltip("Commit options").
+							Style(s.Padding(0, 6), s.Width(max(22, p.SearchHeight-2)), s.Radius(0, theme.RadiusMd, theme.RadiusMd, 0), s.BorderWidth(0)).
+							Menu(func(m *ui.Menu) {
+								vm := read()
+								shortcuts := ResolveShortcutsFor(vm)
+								primary := "Commit"
+								if vm.Amend {
+									primary = "Amend Commit"
+								}
+								can := canCommit.Get()
+								commitItem := m.Item(primary).
+									Disabled(!can || act.Commit == nil).
+									OnClick(func() { safeCall(act.Commit) })
+								if k := shortcuts.Binding(CmdCommit); !k.IsZero() {
+									commitItem.Shortcut(k.Mods, k.Key)
+								}
+								pushItem := m.Item("Commit & Push").
+									Disabled(!can || act.CommitAndPush == nil).
+									OnClick(func() { safeCall(act.CommitAndPush) })
+								if k := shortcuts.Binding(CmdCommitAndPush); !k.IsZero() {
+									pushItem.Shortcut(k.Mods, k.Key)
+								}
+							}).
+							Children(func() { icDown.at(max(10, p.FontCaption-1), fg) })
+					})
 				})
 			})
 		})

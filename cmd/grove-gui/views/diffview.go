@@ -49,10 +49,14 @@ const (
 // large-file/binary protection, Unified/Side-by-Side modes, and ui.List
 // window virtualization so only visible rows are built per frame.
 func DiffView(p theme.Palette, vm ViewModel, act Actions) ui.Element {
-	return diffView(p, vm, act, nil, ui.NewSignal(""), ui.NewSignal(0), nil, nil)
+	return diffView(p, vm, act, nil, ui.NewSignal(""), ui.NewSignal(0), nil, nil, nil)
 }
 
-func diffView(p theme.Palette, vm ViewModel, act Actions, read func() *ViewModel, tableSheet *ui.Signal[string], tableRaw *ui.Signal[int], gaps *ui.Signal[map[int]gapExpansion], diffCtx *ui.Signal[diffContextState]) ui.Element {
+func diffView(p theme.Palette, vm ViewModel, act Actions, read func() *ViewModel, tableSheet *ui.Signal[string], tableRaw *ui.Signal[int], gaps *ui.Signal[map[int]gapExpansion], diffCtx *ui.Signal[diffContextState], splitsOpt ...*SplitState) ui.Element {
+	var splits *SplitState
+	if len(splitsOpt) > 0 {
+		splits = splitsOpt[0]
+	}
 	return ui.Column().Label("File diff").
 		Style(
 			s.Grow(1),
@@ -80,6 +84,10 @@ func diffView(p theme.Palette, vm ViewModel, act Actions, read func() *ViewModel
 			}
 
 			diff := vm.CurrentDiff
+			if isConflictedDiff(vm, diff) {
+				conflictCompareView(p, vm, diff, act, read, splits)
+				return
+			}
 			switch {
 			case diff.Kind == model.DiffKindImage && diff.Image != nil:
 				if vm.DiffEnhancing && read != nil {
@@ -156,7 +164,13 @@ func textDiffViewWithExtra(p theme.Palette, vm ViewModel, diff *model.FileDiff, 
 	if read != nil {
 		sideBySide = ui.NewMemo(func() bool { return read().SideBySide }).Get
 	}
-	blocked := func() bool {
+	stageBlocked := func() bool {
+		if read != nil {
+			return changesWriteBlocked(read())
+		}
+		return changesWriteBlocked(&vm)
+	}
+	discardBlocked := func() bool {
 		if read != nil {
 			return actionsBlocked(read())
 		}
@@ -179,7 +193,7 @@ func textDiffViewWithExtra(p theme.Palette, vm ViewModel, diff *model.FileDiff, 
 				semanticDataView(p, current().SemanticData, act)
 				return
 			}
-			diffTextRows(p, vm, act, nav, display, enhanced != nil, gaps, diffCtx, finding, findQuery, findCurrent, sideBySide, blocked)
+			diffTextRows(p, vm, act, nav, display, enhanced != nil, gaps, diffCtx, finding, findQuery, findCurrent, sideBySide, stageBlocked, discardBlocked)
 		})
 	}
 	if old, next, ok := lfs.ParseDiffPointers(*diff); ok {
@@ -192,7 +206,7 @@ func textDiffViewWithExtra(p theme.Palette, vm ViewModel, diff *model.FileDiff, 
 					MiniAction(compact, "Show Raw Pointer", "Show Raw Pointer", false, func() { raw.Set(true) }).
 						Style(s.Background(p.BgControl))
 				}, act)
-				lfsPointerCard(p, vm, diff.Path, old, next, act, blocked)
+				lfsPointerCard(p, vm, diff.Path, old, next, act, discardBlocked)
 				return
 			}
 			renderRows(func(compact theme.Palette) {
@@ -329,7 +343,7 @@ func (t *codeWidthTracker) observe(el ui.Element, w float32, text string) {
 	}
 }
 
-func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, display *diffDisplay, enhancing bool, expansions *ui.Signal[map[int]gapExpansion], diffCtx *ui.Signal[diffContextState], finding *ui.Signal[bool], findQuery *ui.Signal[string], findCurrent *ui.Signal[int], sideBySide, blocked func() bool) {
+func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, display *diffDisplay, enhancing bool, expansions *ui.Signal[map[int]gapExpansion], diffCtx *ui.Signal[diffContextState], finding *ui.Signal[bool], findQuery *ui.Signal[string], findCurrent *ui.Signal[int], sideBySide, stageBlocked, discardBlocked func() bool) {
 	layout := ui.NewMemo(func() *diffRowLayout {
 		return app.FlattenDiffRows(display.current(), sideBySide(), display.filters(), diffCtx.Get(), expansions.Get())
 	})
@@ -386,7 +400,7 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 		discardTarget = h
 		discardOpen.Set(true)
 	}
-	diffDiscardHunkDialog(p, vm, display.current, discardOpen, &discardTarget, act, blocked)
+	diffDiscardHunkDialog(p, vm, display.current, discardOpen, &discardTarget, act, discardBlocked)
 
 	type layoutMeta struct {
 		hunks   int
@@ -402,8 +416,11 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 	})
 	ui.DynamicOn(func() bool { return len(layout.Get().Rows) == 0 }, func(empty bool) {
 		if empty {
+			cur := ui.Untrack(display.current)
 			title, detail := "No textual diff", "File has no line changes to display."
-			if len(ui.Untrack(display.current).Hunks) > 0 {
+			if isConflictedDiff(vm, cur) {
+				title, detail = "Conflict has no textual diff", "File may be deleted or identical to one side. Use Ours, Use Theirs, or Mark Resolved above."
+			} else if len(cur.Hunks) > 0 {
 				title, detail = "All changes hidden", "Use Fmt or Cmt to show filtered changes."
 			}
 			EmptyState(p, title, detail)
@@ -530,7 +547,7 @@ func diffTextRows(p theme.Palette, vm ViewModel, act Actions, nav *diffHunkNav, 
 						renderRow := func(current *model.FileDiff) {
 							switch r.Kind {
 							case diffRowHunk:
-								diffHunkHeaderRowWithDiscard(p, vm, current.Status, current.Hunks[r.Hunk], act, onDiscard, blocked)
+								diffHunkHeaderRowWithDiscard(p, vm, current.Status, current.Hunks[r.Hunk], act, onDiscard, stageBlocked, discardBlocked)
 							case diffRowContext:
 								diffContextLine(p, r.Split, current, r.Left, r.Right, lineOpts)
 							case diffRowUnified:
@@ -1120,13 +1137,34 @@ func diffHunkHeaderRow(p theme.Palette, vm ViewModel, hunk model.DiffHunk, act A
 	diffHunkHeaderRowWithDiscard(p, vm, status, hunk, act, nil)
 }
 
+func isConflictedDiff(vm ViewModel, diff *model.FileDiff) bool {
+	if diff == nil || vm.MiddleTab != TabChanges || vm.SelectedStash != nil {
+		return false
+	}
+	return diff.Conflict != nil || vm.IsConflicted(model.FileChange{Path: diff.Path, Status: diff.Status})
+}
+
+func paletteConst(p theme.Palette) func() theme.Palette {
+	return func() theme.Palette { return p }
+}
+
 func diffHunkHeaderRowWithDiscard(p theme.Palette, vm ViewModel, status string, hunk model.DiffHunk, act Actions, onDiscard func(model.DiffHunk), blocked ...func() bool) {
-	isBlocked := func() bool {
+	stageBlocked := func() bool {
+		if len(blocked) > 0 && blocked[0] != nil {
+			return blocked[0]()
+		}
+		return changesWriteBlocked(&vm)
+	}
+	discardBlocked := func() bool {
+		if len(blocked) > 1 && blocked[1] != nil {
+			return blocked[1]()
+		}
 		if len(blocked) > 0 && blocked[0] != nil {
 			return blocked[0]()
 		}
 		return actionsBlocked(&vm)
 	}
+	conflicted := vm.IsConflicted(model.FileChange{Path: vm.SelectedFilePath, Status: status})
 	header := strings.TrimSpace(hunk.Header)
 	if header == "" {
 		header = fmt.Sprintf("@@ -%d,%d +%d,%d @@", hunk.OldStart, hunk.OldCount, hunk.NewStart, hunk.NewCount)
@@ -1154,17 +1192,17 @@ func diffHunkHeaderRowWithDiscard(p theme.Palette, vm ViewModel, status string, 
 		s.BorderWidth(1, 0, 1, 0),
 		s.BorderColor(p.BorderHairline),
 	).Children(func() {
-		if vm.MiddleTab == TabChanges && vm.SelectedStash == nil {
+		if vm.MiddleTab == TabChanges && vm.SelectedStash == nil && !conflicted {
 			h := hunk
 			if act.StageHunk != nil {
 				if vm.SelectedFileStaged {
-					HunkActionPill(p, "Unstage Hunk", false, func() { act.StageHunk(h, true) }).Disabled(isBlocked)
+					HunkActionPill(p, "Unstage Hunk", false, func() { act.StageHunk(h, true) }).Disabled(stageBlocked)
 				} else {
-					HunkActionPill(p, "Stage Hunk", false, func() { act.StageHunk(h, false) }).Disabled(isBlocked)
+					HunkActionPill(p, "Stage Hunk", false, func() { act.StageHunk(h, false) }).Disabled(stageBlocked)
 				}
 			}
 			if !vm.SelectedFileStaged && act.DiscardHunk != nil && onDiscard != nil && status != "?" {
-				HunkActionPill(p, "Discard Hunk", true, func() { onDiscard(h) }).Disabled(isBlocked)
+				HunkActionPill(p, "Discard Hunk", true, func() { onDiscard(h) }).Disabled(discardBlocked)
 			}
 		}
 		ui.Spans(spans).Unselectable().Style(

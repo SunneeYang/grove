@@ -53,13 +53,15 @@ type DiffOptions struct {
 	ContextLines     int  // Zero uses Git's normal three lines of context.
 	Highlight        bool // Enhance with full-document context, syntax and semantic analysis.
 	IgnoreWhitespace bool
-	SkipPixelDiff    bool // Defer comparePixels; callers can invoke ComputePixelDiff on demand.
-	OmitFullDocument bool // Strip Raw/OldLines/NewLines/OldTokens/NewTokens after hunk enhancement.
+	SkipPixelDiff          bool // Defer comparePixels; callers can invoke ComputePixelDiff on demand.
+	SkipConflictComparison bool // Skip 2-way conflict alignment when callers only need summary/patch metadata.
+	OmitFullDocument       bool // Strip Raw/OldLines/NewLines/OldTokens/NewTokens after hunk enhancement.
 	MaxImageDim      int  // Downscale raster image payloads to fit MaxImageDim x MaxImageDim.
 	// KnownStatus and KnownOldPath let callers that already have a FileChange skip
 	// the redundant pre-diff git status / name-status lookup.
-	KnownStatus  string
-	KnownOldPath string
+	KnownStatus       string
+	KnownOldPath      string
+	KnownConflictCode string
 }
 
 func (s *Service) status(ctx context.Context, repoPath string, args ...string) (gitexec.Status, error) {
@@ -136,7 +138,7 @@ func (s *Service) GetFileDiff(ctx context.Context, repoPath, filePath string, op
 				return model.FileDiff{}, err
 			}
 		}
-		change := model.FileChange{Path: filePath, OldPath: oldPath, Status: opts.KnownStatus, Staged: opts.Staged}
+		change := model.FileChange{Path: filePath, OldPath: oldPath, Status: opts.KnownStatus, ConflictCode: opts.KnownConflictCode, Staged: opts.Staged}
 		if opts.Staged {
 			if change.Status == "U" {
 				return model.FileDiff{Kind: model.DiffKindText, Path: filePath}, nil
@@ -146,11 +148,10 @@ func (s *Service) GetFileDiff(ctx context.Context, repoPath, filePath string, op
 		if change.Status == "?" {
 			return s.untrackedDiff(ctx, repoPath, change, opts)
 		}
-		command := worktreeCommand(false)
 		if change.Status == "U" {
-			command = append(command, "--ours")
+			return s.unmergedDiff(ctx, repoPath, change, opts)
 		}
-		return s.patch(ctx, repoPath, command, change, opts)
+		return s.patch(ctx, repoPath, worktreeCommand(false), change, opts)
 	}
 	if opts.Staged {
 		command := worktreeCommand(true)
@@ -191,13 +192,77 @@ func (s *Service) GetFileDiff(ctx context.Context, repoPath, filePath string, op
 		if change.Status == "?" {
 			return s.untrackedDiff(ctx, repoPath, change, opts)
 		}
-		command := worktreeCommand(false)
 		if change.Status == "U" {
-			command = append(command, "--ours")
+			return s.unmergedDiff(ctx, repoPath, change, opts)
 		}
-		return s.patch(ctx, repoPath, command, change, opts)
+		return s.patch(ctx, repoPath, worktreeCommand(false), change, opts)
 	}
 	return model.FileDiff{Kind: model.DiffKindText, Path: filePath}, nil
+}
+
+func (s *Service) unmergedDiff(ctx context.Context, repoPath string, change model.FileChange, opts DiffOptions) (model.FileDiff, error) {
+	if opts.SkipConflictComparison {
+		return s.unmergedPatchFallback(ctx, repoPath, change, opts, nil)
+	}
+	stages, err := s.readUnmergedStages(ctx, repoPath, change.Path)
+	if err != nil {
+		return model.FileDiff{}, err
+	}
+	conflict, err := s.buildConflictDiffWithStages(ctx, repoPath, change, opts, stages)
+	if err != nil {
+		return model.FileDiff{}, err
+	}
+	fallbackOpts := opts
+	if conflict != nil {
+		// Conflict carries bounded syntax tokens; avoid duplicate highlighting or unbounded
+		// force-patch expansion on conflict-marked working files.
+		fallbackOpts.Highlight = false
+		fallbackOpts.Force = false
+		fallbackOpts.OmitFullDocument = true
+	}
+	res, err := s.unmergedPatchFallback(ctx, repoPath, change, fallbackOpts, stages)
+	if err != nil {
+		return res, err
+	}
+	if conflict != nil {
+		res.Conflict = conflict
+		if res.Status == "" {
+			res.Status = "U"
+		}
+	}
+	return res, nil
+}
+
+func (s *Service) unmergedPatchFallback(ctx context.Context, repoPath string, change model.FileChange, opts DiffOptions, stages map[int]conflictStageInfo) (model.FileDiff, error) {
+	baseCmd := worktreeCommand(false)
+	candidates := []struct {
+		flag  string
+		stage int
+	}{
+		{"--ours", 2},
+		{"--base", 1},
+		{"--theirs", 3},
+	}
+	for _, cand := range candidates {
+		if len(stages) > 0 {
+			if _, ok := stages[cand.stage]; !ok {
+				continue
+			}
+		} else if change.ConflictCode != "" && !conflictCodeHasStage(change.ConflictCode, cand.stage) {
+			continue
+		}
+		res, err := s.patch(ctx, repoPath, append(slices.Clone(baseCmd), cand.flag), change, opts)
+		if err != nil {
+			return res, err
+		}
+		if len(res.Hunks) > 0 || res.IsBinary || res.TooLarge || res.Kind != model.DiffKindText {
+			return res, nil
+		}
+	}
+	if res, err := s.untrackedDiff(ctx, repoPath, change, opts); err == nil {
+		return res, nil
+	}
+	return model.FileDiff{Kind: model.DiffKindText, Path: change.Path, OldPath: change.OldPath, Status: change.Status}, nil
 }
 
 func (s *Service) GetBranchDiff(ctx context.Context, repoPath, baseRef string) ([]model.FileChange, error) {

@@ -818,14 +818,36 @@ func (m *app) fileKey(k string) tea.Cmd {
 		if row.key != "" {
 			if s.mode == stageChanges {
 				if m.busy == "" {
-					paths, _ := s.filesUnder(row.label, row.staged)
+					var paths []string
+					if row.staged {
+						paths, _ = s.filesUnder(row.label, true)
+					} else {
+						paths, _ = m.stageableFilesUnder(row.label, false)
+					}
 					return m.stagePaths(row.staged, paths)
 				}
 			} else {
 				s.folders[row.key] = !s.folders[row.key]
 			}
 		} else if s.mode == stageChanges && ok && m.busy == "" {
+			if m.isConflictedFile(file) {
+				return m.promptResolveConflict(file, model.ConflictMarkResolved)
+			}
 			return m.stagePaths(file.Staged, changePaths(file))
+		}
+	case "m":
+		if s.mode == stageChanges && ok && m.busy == "" && m.isConflictedFile(file) {
+			return m.promptResolveConflict(file, model.ConflictOurs)
+		}
+	case "t":
+		if s.mode == stageChanges && ok && m.busy == "" && m.isConflictedFile(file) {
+			return m.promptResolveConflict(file, model.ConflictTheirs)
+		}
+	case "v":
+		if m.showConflictView() && m.canShowConflictTwoWay() {
+			s.conflictSummary = !s.conflictSummary
+			s.offset = 0
+			m.rebuildDiffMatches(false)
 		}
 	case "V":
 		m.toggleSplit()
@@ -878,6 +900,18 @@ func (s *stageState) filesUnder(dir string, staged bool) ([]string, int) {
 	return slices.Compact(paths), count
 }
 
+func (m *app) stageableFilesUnder(dir string, staged bool) ([]string, int) {
+	var paths []string
+	count := 0
+	for _, file := range m.stage.allFiles {
+		if file.Staged == staged && !m.isConflictedFile(file) && (dir == "" || strings.HasPrefix(file.Path, dir+"/")) {
+			paths = append(paths, changePaths(file)...)
+			count++
+		}
+	}
+	return slices.Compact(paths), count
+}
+
 func (m *app) fileAction(k string, row stageFileRow, file model.FileChange, ok bool) tea.Cmd {
 	s := &m.stage
 	if m.busy != "" {
@@ -888,7 +922,7 @@ func (m *app) fileAction(k string, row stageFileRow, file model.FileChange, ok b
 	}
 	switch k {
 	case "a":
-		if paths, _ := s.filesUnder("", false); len(paths) > 0 {
+		if paths, _ := m.stageableFilesUnder("", false); len(paths) > 0 {
 			return m.stagePaths(false, paths)
 		}
 		paths, _ := s.filesUnder("", true)
@@ -901,14 +935,14 @@ func (m *app) fileAction(k string, row stageFileRow, file model.FileChange, ok b
 		var prompt, result string
 		switch {
 		case k == "D":
-			all, n := s.filesUnder("", false)
+			all, n := m.stageableFilesUnder("", false)
 			paths, prompt = all, fmt.Sprintf("Discard ALL %d unstaged & untracked changes?", n)
 			result = fmt.Sprintf("Discarded %d unstaged changes", n)
-		case ok && !file.Staged:
+		case ok && !file.Staged && !m.isConflictedFile(file):
 			paths, prompt = changePaths(file), "Discard unstaged changes in "+file.Path+"?"
 			result = "Discarded " + file.Path
 		case row.key != "" && !row.staged:
-			folder, n := s.filesUnder(row.label, false)
+			folder, n := m.stageableFilesUnder(row.label, false)
 			paths, prompt = folder, fmt.Sprintf("Discard all %d unstaged file(s) in %s/?", n, row.label)
 			result = fmt.Sprintf("Discarded %d unstaged changes in %s/", n, row.label)
 		}
@@ -941,6 +975,72 @@ func (m *app) stagePaths(unstage bool, paths []string) tea.Cmd {
 			return "Unstaged changes", svc.UnstageFiles(ctx, target, paths)
 		}
 		return "Staged changes", svc.StageFiles(ctx, target, paths)
+	})
+}
+
+func (m *app) resolveConflict(file model.FileChange, resolution model.ConflictResolution, allowMarkers bool) tea.Cmd {
+	filePath := file.Path
+	if filePath == "" {
+		return nil
+	}
+	activeSvc := m.activeServices()
+	if activeSvc == nil || activeSvc.Branch == nil || activeSvc.Diff == nil {
+		return nil
+	}
+	branchSvc, diffSvc, target := activeSvc.Branch, activeSvc.Diff, m.active.target()
+	expOpKind, expOpInProgress, expOpSHA := m.data.op.Kind, m.data.op.InProgress, m.data.op.CurrentSHA
+	var expConflict *model.ConflictDiff
+	if m.stage.patch.Path == filePath {
+		expConflict = m.stage.patch.Conflict
+	}
+	expCode := tuiConflictCode(file, expConflict)
+	expOursOID, expTheirsOID := "", ""
+	if expConflict != nil {
+		expOursOID = expConflict.Ours.BlobOID
+		expTheirsOID = expConflict.Theirs.BlobOID
+	}
+
+	m.stage.wantFile = file
+	label, done := "Resolving conflict…", "Marked conflict resolved"
+	switch resolution {
+	case model.ConflictOurs:
+		label, done = "Accepting ours…", "Resolved with ours"
+	case model.ConflictTheirs:
+		label, done = "Accepting theirs…", "Resolved with theirs"
+	}
+	return m.repoAction(label, nil, func(ctx context.Context) (string, error) {
+		if resolution == model.ConflictMarkResolved && !allowMarkers {
+			liveOp, opErr := branchSvc.OperationState(ctx, target)
+			if opErr != nil {
+				return "", fmt.Errorf("verify operation state: %w", opErr)
+			}
+			if liveOp.Kind != expOpKind || liveOp.InProgress != expOpInProgress || liveOp.CurrentSHA != expOpSHA {
+				return "", fmt.Errorf("conflict state changed; refreshed — please review again")
+			}
+			liveDiff, diffErr := diffSvc.GetFileDiff(ctx, target, filePath, diff.DiffOptions{
+				KnownStatus: "U",
+				Highlight:   false,
+			})
+			if diffErr != nil {
+				return "", fmt.Errorf("verify conflict markers for %s: %w", filePath, diffErr)
+			}
+			if liveDiff.Conflict == nil {
+				return "", fmt.Errorf("conflict state changed for %s; refreshed — please review again", filePath)
+			}
+			if expCode != "" && expCode != "U" && !strings.EqualFold(liveDiff.Conflict.Code, expCode) {
+				return "", fmt.Errorf("conflict state changed for %s (%s -> %s); refreshed — please review again", filePath, expCode, liveDiff.Conflict.Code)
+			}
+			if expOursOID != "" && liveDiff.Conflict.Ours.BlobOID != expOursOID {
+				return "", fmt.Errorf("conflict state changed for %s; refreshed — please review again", filePath)
+			}
+			if expTheirsOID != "" && liveDiff.Conflict.Theirs.BlobOID != expTheirsOID {
+				return "", fmt.Errorf("conflict state changed for %s; refreshed — please review again", filePath)
+			}
+			if liveDiff.Conflict.WorkingMarkers != 0 {
+				return "", fmt.Errorf("conflict markers detected on disk for %s; refresh and confirm Stage Anyway", filePath)
+			}
+		}
+		return done, branchSvc.ResolveConflict(ctx, target, filePath, resolution)
 	})
 }
 
@@ -1102,7 +1202,7 @@ func (m *app) stageLines(w, h int) []string {
 		return []string{m.styles.Muted.Render(" Select a repository or worktree.")}
 	}
 	var lines []string
-	if m.data.op.InProgress {
+	if m.hasConflictBanner() {
 		lines = append(lines, m.conflictBanner(w))
 	}
 	if s.mode == stageStash {
@@ -1158,13 +1258,27 @@ func (m *app) conflictBanner(w int) string {
 	op := m.data.op
 	kind := strings.ToUpper(string(op.Kind))
 	progress := ""
-	if m.data.progress.Total > 0 {
+	if op.InProgress && m.data.progress.Total > 0 {
 		progress = fmt.Sprintf(" %d/%d", m.data.progress.Step, m.data.progress.Total)
 	}
-	if len(op.ConflictFiles) == 0 {
+	commitContext := ""
+	if op.CurrentSHA != "" {
+		commitContext = op.CurrentSHA
+		if op.CurrentSubject != "" {
+			commitContext += " " + clip(terminalText(op.CurrentSubject), 28)
+		}
+	}
+	if op.InProgress && len(op.ConflictFiles) == 0 && !op.HasConflicts {
 		text := fmt.Sprintf(" ✓ %s%s READY TO CONTINUE", kind, progress)
+		if commitContext != "" && lipgloss.Width(text)+lipgloss.Width(commitContext)+24 < w {
+			text += " · " + commitContext
+		}
 		budget := w - lipgloss.Width(text) - 3
-		if hints := wholeHints("[C] Continue · [A] Abort", budget); hints != "" {
+		hintText := "[C] Continue · [A] Abort"
+		if m.canSkipOperation() {
+			hintText = "[C] Continue · [K] Skip · [A] Abort"
+		}
+		if hints := wholeHints(hintText, budget); hints != "" {
 			text += " · " + hints
 		}
 		st := lipgloss.NewStyle().Foreground(tuiHealthOK).Background(tuiAddedBg).Bold(true)
@@ -1174,13 +1288,31 @@ func (m *app) conflictBanner(w int) string {
 	if len(op.ConflictFiles) == 1 {
 		noun = "file"
 	}
-	text := fmt.Sprintf(" ▲ %s CONFLICT%s (%d %s)", kind, progress, len(op.ConflictFiles), noun)
+	var text string
+	if op.InProgress {
+		text = fmt.Sprintf(" ▲ %s CONFLICT%s (%d %s)", kind, progress, len(op.ConflictFiles), noun)
+		if commitContext != "" && lipgloss.Width(text)+lipgloss.Width(commitContext)+32 < w {
+			text += " · " + commitContext
+		}
+	} else {
+		text = fmt.Sprintf(" ▲ UNRESOLVED CONFLICTS (%d %s)", len(op.ConflictFiles), noun)
+	}
 	budget := w - lipgloss.Width(text) - 3
 	open := "[o] " + m.openInLabel()
 	if lipgloss.Width(open) > budget/2 {
 		open = "[o] Open In"
 	}
-	if hints := wholeHints("[C] Continue · [A] Abort · [E] lazygit · "+open, budget); hints != "" {
+	var actions string
+	if op.InProgress {
+		if m.canSkipOperation() {
+			actions = "[K] Skip · [A] Abort · [m] Ours · [t] Theirs · [Space] Resolve · [E] lazygit · " + open
+		} else {
+			actions = "[A] Abort · [m] Ours · [t] Theirs · [Space] Resolve · [E] lazygit · " + open
+		}
+	} else {
+		actions = "[m] Ours · [t] Theirs · [Space] Resolve · [E] lazygit · " + open
+	}
+	if hints := wholeHints(actions, budget); hints != "" {
 		text += " · " + hints
 	}
 	st := lipgloss.NewStyle().Foreground(tuiConflictFg).Background(tuiConflictBg).Bold(true)
@@ -1342,7 +1474,11 @@ func (m *app) stageFiles(w, h int) []string {
 			continue
 		}
 		f := s.files[r.file]
-		prefix := mark + rs.RenderFileStatus(f.Status) + rs.RowSpace.Render(" ")
+		statusBadge := rs.RenderFileStatus(f.Status)
+		if m.isConflictedFile(f) {
+			statusBadge = rs.renderConflictCode(f, nil)
+		}
+		prefix := mark + statusBadge + rs.RowSpace.Render(" ")
 		telemetry := rs.fileDelta(f)
 		lines = append(lines, alignStyled(prefix+rs.RepoRow.Render(terminalText(r.label)), telemetry, w, rs.RowSpace))
 	}

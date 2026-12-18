@@ -156,7 +156,7 @@ func inspect(ctx context.Context, svc *app.Services, path string, scope checkSco
 		if f.Staged {
 			ch.Staged, ch.StagedHunks = f, file.Hunks
 		} else {
-			ch.Unstaged, ch.UnstagedHunks = f, file.Hunks
+			ch.Unstaged, ch.UnstagedHunks, ch.UnstagedProblem = f, file.Hunks, file.Problem
 		}
 	}
 	repo := r.repo

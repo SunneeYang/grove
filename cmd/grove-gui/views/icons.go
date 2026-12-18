@@ -119,6 +119,8 @@ var (
 	vecContextMore      = lineIcon(14, 13, "M1.6 6.5 H5.6 M3.6 4.5 V8.5 M8 3 H12.4 M8 5.3 H12.4 M8 7.7 H12.4 M8 10 H12.4")
 	vecContextFull      = lineIcon(14, 13, "M3.6 2.4 V10.6 M1.9 4.1 L3.6 2.4 L5.3 4.1 M1.9 8.9 L3.6 10.6 L5.3 8.9 M8 3 H12.4 M8 5.3 H12.4 M8 7.7 H12.4 M8 10 H12.4")
 	vecSideBySide       = lineIcon(13, 13, "M2 2.5 H11 V10.5 H2 Z M6.5 2.5 V10.5")
+	vecMore             = lineIcon(12, 12, "M2.5 6 H2.6 M6 6 H6.1 M9.5 6 H9.6")
+	vecLock             = lineIcon(12, 12, "M2.5 5.5 H9.5 V10.5 H2.5 Z M4 5.5 V3.8 A2 2 0 0 1 8 3.8 V5.5")
 )
 
 func vecBranch(color s.Color) ui.Element { return scaledBranchIcon(12, color) }

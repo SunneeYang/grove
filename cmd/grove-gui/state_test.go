@@ -3960,3 +3960,238 @@ func TestMergeDialogStrategiesAndRememberedDialogDefaults(t *testing.T) {
 		t.Fatalf("restarted controller did not hydrate defaults: merge=%q ui=%+v", vm2.MergeStrategy, vm2.Config.UI)
 	}
 }
+
+func TestConflictAutostashResolveSkipAndLinkedWorktree(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "conflict-flow")
+	writeFixture(t, repo, "file.txt", "base\n")
+	gitFixture(t, repo, "add", "file.txt")
+	gitFixture(t, repo, "commit", "-m", "Add file.txt")
+
+	h := v6Controller(t, root, repo, 1)
+	settled := func(vm views.ViewModel) bool {
+		return vm.BusyMessage == "" && !vm.BranchesLoading && !vm.DiffLoading
+	}
+
+	// 1. Stash apply conflict (!InProgress && HasConflicts): switches to TabChanges,
+	// selects the conflicted file, exposes OpConflict badge, and ResolveConflict clears it.
+	writeFixture(t, repo, "file.txt", "stash\n")
+	gitFixture(t, repo, "stash", "push", "-m", "wip")
+	writeFixture(t, repo, "file.txt", "main\n")
+	gitFixture(t, repo, "commit", "-am", "Main change")
+	h.act.SetMiddleTab(views.TabHistory)
+	h.OnWindowFocus()
+	h.await(t, "stash loaded on history tab", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.MiddleTab == views.TabHistory && len(vm.Stashes) == 1
+	})
+	h.act.ApplyStash(h.Snapshot().Stashes[0])
+	h.await(t, "stash apply conflict revealed", func(vm views.ViewModel) bool {
+		return settled(vm) && !vm.OperationState.InProgress && vm.OperationState.HasConflicts &&
+			slices.Equal(vm.OperationState.ConflictFiles, []string{"file.txt"}) &&
+			vm.MiddleTab == views.TabChanges &&
+			vm.SelectedFilePath == "file.txt" &&
+			vm.RepoOperations[repo] == model.OpConflict
+	})
+	h.act.ResolveConflict("file.txt", model.ConflictTheirs)
+	h.await(t, "stash apply conflict resolved", func(vm views.ViewModel) bool {
+		return settled(vm) && !vm.OperationState.HasConflicts && vm.RepoOperations[repo] == ""
+	})
+	gitFixture(t, repo, "commit", "-m", "Resolved stash")
+
+	// 2. Rebase conflict: auto-reveals in TabChanges and SkipOperation completes rebase.
+	gitFixture(t, repo, "switch", "-c", "topic")
+	writeFixture(t, repo, "file.txt", "topic\n")
+	gitFixture(t, repo, "commit", "-am", "Topic change")
+	gitFixture(t, repo, "switch", "main")
+	writeFixture(t, repo, "file.txt", "main2\n")
+	gitFixture(t, repo, "commit", "-am", "Main 2")
+	gitFixture(t, repo, "switch", "topic")
+	h.act.SetMiddleTab(views.TabHistory)
+	h.OnWindowFocus()
+	h.await(t, "topic checked out", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.SelectedRepo != nil && vm.SelectedRepo.Branch == "topic" && vm.MiddleTab == views.TabHistory
+	})
+	h.act.RebaseBranch("main")
+	h.await(t, "rebase conflict revealed", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.OperationState.InProgress && vm.OperationState.HasConflicts &&
+			vm.OperationState.Kind == model.OpRebase &&
+			vm.MiddleTab == views.TabChanges &&
+			vm.SelectedFilePath == "file.txt"
+	})
+	h.act.SkipOperation()
+	h.await(t, "rebase skipped cleanly", func(vm views.ViewModel) bool {
+		return settled(vm) && !vm.OperationState.InProgress && !vm.OperationState.HasConflicts
+	})
+
+	// 3. Linked worktree external conflict detected on OnWindowFocus.
+	gitFixture(t, repo, "switch", "main")
+	wtPath := filepath.Join(testRoot(t), "wt-linked")
+	gitFixture(t, repo, "worktree", "add", "-b", "wt-branch", wtPath, "main")
+	writeFixture(t, wtPath, "file.txt", "wt-side\n")
+	gitFixture(t, wtPath, "commit", "-am", "WT change")
+	writeFixture(t, repo, "file.txt", "main3\n")
+	gitFixture(t, repo, "commit", "-am", "Main 3")
+	h.OnWindowFocus()
+	h.await(t, "linked worktree discovered", func(vm views.ViewModel) bool {
+		return vm.SelectedRepo != nil && len(vm.SelectedRepo.Worktrees) >= 2
+	})
+	h.act.SelectWorktree(repo, wtPath)
+	h.await(t, "linked worktree selected", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.SelectedWorktreePath == wtPath
+	})
+	if _, err := gitexec.NewRunner(1).Run(t.Context(), wtPath, "merge", "main"); err == nil {
+		t.Fatal("expected merge conflict in linked worktree")
+	}
+	h.OnWindowFocus()
+	h.await(t, "linked worktree conflict detected on window focus", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.OperationState.InProgress && vm.OperationState.HasConflicts &&
+			vm.OperationState.Kind == model.OpMerge && vm.RepoOperations[wtPath] == model.OpMerge
+	})
+	h.act.AbortOperation()
+	h.await(t, "linked worktree merge aborted", func(vm views.ViewModel) bool {
+		return settled(vm) && !vm.OperationState.InProgress && !vm.OperationState.HasConflicts
+	})
+}
+
+func TestReconcileHostOperationSummariesPreservesUnscannedLinkedWorktrees(t *testing.T) {
+	mainPath := "/work/repo"
+	linkedWT := "/work/repo-wt1"
+	removedWT := "/work/repo-wt-gone"
+	scannedCleanWT := "/work/repo-wt-clean"
+
+	c := &Controller{
+		vm: views.ViewModel{
+			RepoOperationSummaries: map[string]views.RepoOperationSummary{
+				views.HostScopedKey(app.LocalHostID, mainPath):       {Kind: model.OpMerge, InProgress: true, HasConflicts: true, ConflictCount: 1, ConflictKnown: true},
+				views.HostScopedKey(app.LocalHostID, linkedWT):       {Kind: model.OpRebase, InProgress: true, HasConflicts: true, ConflictCount: 2, ConflictKnown: true},
+				views.HostScopedKey(app.LocalHostID, removedWT):      {Kind: model.OpRebase, InProgress: true, HasConflicts: true, ConflictCount: 1, ConflictKnown: true},
+				views.HostScopedKey(app.LocalHostID, scannedCleanWT): {Kind: model.OpMerge, InProgress: true, HasConflicts: true, ConflictCount: 1, ConflictKnown: true},
+			},
+		},
+	}
+
+	// Simulate a refresh that only scanned mainPath (now clean) and scannedCleanWT (now clean),
+	// while linkedWT still exists on disk and was NOT in scannedPaths, and removedWT no longer exists.
+	ops := map[string]model.RepoOperationKind{}
+	scanned := map[string]bool{
+		mainPath:       true,
+		scannedCleanWT: true,
+	}
+	existing := map[string]bool{
+		mainPath:       true,
+		linkedWT:       true,
+		scannedCleanWT: true,
+	}
+
+	c.reconcileHostOperationSummariesLocked(app.LocalHostID, ops, scanned, existing)
+
+	if got, ok := c.vm.RepoOperationSummaries[views.HostScopedKey(app.LocalHostID, linkedWT)]; !ok || got.ConflictCount != 2 || !got.ConflictKnown {
+		t.Fatalf("unscanned existing linked worktree summary was falsely pruned: ok=%v got=%+v", ok, got)
+	}
+	if _, ok := c.vm.RepoOperationSummaries[views.HostScopedKey(app.LocalHostID, mainPath)]; ok {
+		t.Fatal("scanned clean main repo summary should have been pruned")
+	}
+	if _, ok := c.vm.RepoOperationSummaries[views.HostScopedKey(app.LocalHostID, scannedCleanWT)]; ok {
+		t.Fatal("scanned clean linked worktree summary should have been pruned")
+	}
+	if _, ok := c.vm.RepoOperationSummaries[views.HostScopedKey(app.LocalHostID, removedWT)]; ok {
+		t.Fatal("removed linked worktree summary should have been pruned")
+	}
+}
+
+func TestRefreshAllPreservesLinkedWorktreeStashApplyConflict(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "alpha")
+	writeFixture(t, repo, "file.txt", "base\n")
+	gitFixture(t, repo, "add", "file.txt")
+	gitFixture(t, repo, "commit", "-m", "base")
+
+	wtPath := filepath.Join(testRoot(t), "alpha-wt-stash")
+	gitFixture(t, repo, "worktree", "add", "-b", "wt-stash", wtPath, "HEAD")
+
+	// Create a real stash-apply conflict (!InProgress && HasConflicts) inside the linked worktree.
+	writeFixture(t, wtPath, "file.txt", "stashed change\n")
+	gitFixture(t, wtPath, "stash", "push", "-m", "wt conflict stash")
+	writeFixture(t, wtPath, "file.txt", "committed change\n")
+	gitFixture(t, wtPath, "commit", "-am", "wt commit")
+	if _, err := gitexec.NewRunner(1).Run(t.Context(), wtPath, "stash", "apply"); err == nil {
+		t.Fatal("expected stash apply conflict in linked worktree")
+	}
+
+	h := v6Controller(t, root, repo, 1)
+	settled := func(vm views.ViewModel) bool {
+		return vm.BusyMessage == "" && !vm.BranchesLoading && !vm.DiffLoading
+	}
+	h.await(t, "initial scan done", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.SelectedRepo != nil && len(vm.SelectedRepo.Worktrees) >= 2
+	})
+
+	// Select linked worktree so its stash conflict summary is populated, then switch back to main worktree.
+	h.act.SelectWorktree(repo, wtPath)
+	h.await(t, "linked worktree stash conflict loaded", func(vm views.ViewModel) bool {
+		sum := vm.RepoOperationSummary(app.LocalHostID, wtPath)
+		return settled(vm) && vm.SelectedWorktreePath == wtPath && !sum.InProgress && sum.HasConflicts && sum.ConflictCount == 1 && sum.ConflictKnown
+	})
+	h.act.SelectRepo(repo)
+	h.await(t, "main worktree selected", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.SelectedWorktreePath == repo
+	})
+
+	// Trigger Refresh All: must NOT prune the linked worktree's !InProgress && HasConflicts stash conflict!
+	h.act.RefreshAll()
+	h.await(t, "refresh all settled with linked worktree stash conflict preserved", func(vm views.ViewModel) bool {
+		if !settled(vm) {
+			return false
+		}
+		sum := vm.RepoOperationSummary(app.LocalHostID, wtPath)
+		return !sum.InProgress && sum.HasConflicts && sum.ConflictCount == 1 && sum.ConflictKnown &&
+			vm.RepoOperations[wtPath] == model.OpConflict
+	})
+}
+
+func TestRefreshAllConcurrentMergeReposNoRace(t *testing.T) {
+	root := testRoot(t)
+	const repoCount = 6
+	repos := make([]string, 0, repoCount)
+	for i := range repoCount {
+		repo := initRepo(t, root, fmt.Sprintf("merge-repo-%d", i))
+		writeFixture(t, repo, "shared.txt", "base\n")
+		gitFixture(t, repo, "add", "shared.txt")
+		gitFixture(t, repo, "commit", "-m", "base")
+		gitFixture(t, repo, "checkout", "-b", "topic")
+		writeFixture(t, repo, "shared.txt", "topic\n")
+		gitFixture(t, repo, "commit", "-am", "topic change")
+		gitFixture(t, repo, "checkout", "main")
+		writeFixture(t, repo, "shared.txt", "main\n")
+		gitFixture(t, repo, "commit", "-am", "main change")
+		if _, err := gitexec.NewRunner(1).Run(t.Context(), repo, "merge", "topic"); err == nil {
+			t.Fatalf("expected merge conflict in %s", repo)
+		}
+		repos = append(repos, repo)
+	}
+
+	h := v6Controller(t, root, repos[0], repoCount)
+	settled := func(vm views.ViewModel) bool {
+		return !vm.Scanning && vm.BusyMessage == ""
+	}
+	h.await(t, "initial scan done", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.TotalRepos == repoCount
+	})
+
+	// Run RefreshAll repeatedly to exercise concurrent OperationState reads/writes under -race.
+	for range 3 {
+		h.act.RefreshAll()
+		h.await(t, "refresh all concurrent merge repos", func(vm views.ViewModel) bool {
+			if !settled(vm) {
+				return false
+			}
+			for _, repo := range repos {
+				sum := vm.RepoOperationSummary(app.LocalHostID, repo)
+				if !sum.InProgress || !sum.HasConflicts || sum.ConflictCount != 1 {
+					return false
+				}
+			}
+			return true
+		})
+	}
+}

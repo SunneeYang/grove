@@ -59,13 +59,43 @@ func (c *Controller) loadBranchStateLocked() {
 			entry.Branches, entry.Stashes, entry.Operation = state.Branches, state.Stashes, state.Operation
 			entry.RebaseStep, entry.RebaseTotal = state.Progress.Step, state.Progress.Total
 		}
-		if state.Operation.InProgress {
-			c.setHostRepoOperationLocked(hostID, target, state.Operation.Kind)
-		} else {
-			c.setHostRepoOperationLocked(hostID, target, model.OpNone)
-		}
+		c.setHostRepoOperationStateLocked(hostID, target, state.Operation)
 		c.showErrorLocked(err)
 	})
+}
+
+func operationBadgeKind(state model.RepoOperationState) model.RepoOperationKind {
+	if state.InProgress {
+		return state.Kind
+	}
+	if state.HasConflicts {
+		return model.OpConflict
+	}
+	return model.OpNone
+}
+
+func (c *Controller) revealConflictLocked(target string, conflictFiles []string) {
+	if c.vm.SelectedWorktreePath != target {
+		return
+	}
+	changedTab := c.vm.MiddleTab != views.TabChanges || c.vm.SelectedStash != nil
+	if changedTab {
+		c.stopPrefetchLocked()
+		c.vm.MiddleTab = views.TabChanges
+		c.setFileFilterLocked("")
+		c.clearDiscardLocked()
+		c.closeStashLocked()
+		c.clearHistoryLocked()
+		c.loadChangesLocked(false)
+	}
+	if len(conflictFiles) > 0 && c.vm.SelectedFilePath == "" {
+		c.resetTableOptionsLocked()
+		c.vm.SelectedFilePath, c.vm.SelectedFileStaged = conflictFiles[0], false
+		c.vm.SelectedFolderPath, c.vm.SelectedFolderStaged = "", false
+		c.vm.SelectedChangeFiles, c.vm.SelectedChangeFolders, c.vm.SelectedChangeStaged = nil, nil, false
+		c.diffForced = false
+		c.loadDiffLocked()
+	}
 }
 
 func (c *Controller) loadTagsLocked() {
@@ -243,9 +273,46 @@ func (c *Controller) continueOperation() {
 	})
 }
 
+func (c *Controller) skipOperation() {
+	c.runBranch("", "Skipping commit…", "Skipped commit.", true, func(ctx context.Context, svc app.BranchService, target string) (model.BranchOpResult, error) {
+		return svc.SkipOperation(ctx, target)
+	})
+}
+
 func (c *Controller) abortOperation() {
 	c.runBranch("", "Aborting operation…", "Operation aborted.", true, func(ctx context.Context, svc app.BranchService, target string) (model.BranchOpResult, error) {
 		return model.BranchOpResult{}, svc.AbortOperation(ctx, target)
+	})
+}
+
+func (c *Controller) resolveConflict(path string, resolution model.ConflictResolution) {
+	if path == "" {
+		return
+	}
+	c.update(func() bool {
+		if !c.canWriteLocked() || c.vm.MiddleTab != views.TabChanges || c.vm.SelectedStash != nil {
+			return false
+		}
+		svcs := c.activeServicesLocked()
+		if svcs == nil || svcs.Branch == nil {
+			return false
+		}
+		target := c.vm.SelectedWorktreePath
+		msg, done := "Resolving conflict…", "Marked conflict as resolved."
+		switch resolution {
+		case model.ConflictOurs:
+			msg, done = "Accepting ours…", "Resolved conflict with ours."
+		case model.ConflictTheirs:
+			msg, done = "Accepting theirs…", "Resolved conflict with theirs."
+		}
+		c.writeLocked(target, msg, func(ctx context.Context) error {
+			return svcs.Branch.ResolveConflict(ctx, target, path, resolution)
+		}, func(err error) {
+			if err == nil {
+				c.toastLocked(views.ToastSuccess, done)
+			}
+		})
+		return true
 	})
 }
 
@@ -255,8 +322,16 @@ func (c *Controller) runBranch(path, message, success string, inProgress bool, w
 
 func (c *Controller) runHostBranch(hostID, path, message, success string, inProgress bool, work func(context.Context, app.BranchService, string) (model.BranchOpResult, error)) {
 	c.update(func() bool {
-		if !c.prepareSyncTargetLocked(hostID, path) || (!c.vm.BranchesLoading && c.vm.OperationState.InProgress != inProgress) {
+		if !c.prepareSyncTargetLocked(hostID, path) {
 			return false
+		}
+		if !c.vm.BranchesLoading {
+			if inProgress && !c.vm.OperationState.InProgress {
+				return false
+			}
+			if !inProgress && (c.vm.OperationState.InProgress || c.vm.OperationState.HasConflicts) {
+				return false
+			}
 		}
 		svcs := c.activeServicesLocked()
 		if svcs == nil || svcs.Branch == nil {
@@ -265,23 +340,32 @@ func (c *Controller) runHostBranch(hostID, path, message, success string, inProg
 		branchSvc := svcs.Branch
 		target := c.vm.SelectedWorktreePath
 		c.vm.SyncRunning = true
+		var conflictFiles []string
+		var hasConflicts bool
 		c.writeLocked(target, message, func(ctx context.Context) error {
 			if !inProgress {
-				state, err := branchSvc.InProgressOperation(ctx, target)
+				state, err := branchSvc.OperationState(ctx, target)
 				if err != nil {
 					return err
 				}
 				if state.InProgress {
 					return errors.New("Continue or abort the current operation first.")
 				}
+				if state.HasConflicts {
+					return errors.New("Resolve existing conflicts first.")
+				}
 			}
 			result, err := work(ctx, branchSvc, target)
+			hasConflicts, conflictFiles = result.HasConflicts, result.ConflictFiles
 			if err != nil && result.Operation == "fast-forward" {
 				return errors.Join(err, errors.New("If the branches have diverged, use Merge or Rebase."))
 			}
 			return err
 		}, func(err error) {
 			c.vm.SyncRunning = false
+			if hasConflicts {
+				c.revealConflictLocked(target, conflictFiles)
+			}
 			if err == nil {
 				c.toastLocked(views.ToastSuccess, success)
 			}

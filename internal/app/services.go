@@ -86,7 +86,9 @@ type BranchService interface {
 	Rebase(ctx context.Context, repoPath, ontoRef string) (model.BranchOpResult, error)
 	RebaseBranchOnto(ctx context.Context, repoPath, sourceLocalBranch, ontoRef string) (model.BranchOpResult, error)
 	ContinueOperation(ctx context.Context, repoPath string) (model.BranchOpResult, error)
+	SkipOperation(ctx context.Context, repoPath string) (model.BranchOpResult, error)
 	AbortOperation(ctx context.Context, repoPath string) error
+	ResolveConflict(ctx context.Context, repoPath, filePath string, resolution model.ConflictResolution) error
 	CherryPick(ctx context.Context, repoPath, commitHash string) (model.BranchOpResult, error)
 	Revert(ctx context.Context, repoPath, commitHash string) (model.BranchOpResult, error)
 	Reset(ctx context.Context, repoPath, commitHash string, mode model.ResetMode) (model.BranchOpResult, error)

@@ -105,7 +105,7 @@ func (c *Controller) openActionDialog(d views.ActionDialog) {
 }
 
 func (c *Controller) openActionDialogLocked(d views.ActionDialog) bool {
-	if !c.canWriteLocked() || c.vm.OperationState.InProgress {
+	if !c.canWriteLocked() || c.vm.OperationState.InProgress || c.vm.OperationState.HasConflicts {
 		return false
 	}
 	c.tagDetailRequest.stop()
@@ -118,7 +118,7 @@ func (c *Controller) openActionDialogLocked(d views.ActionDialog) bool {
 func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 	c.update(func() bool {
 		d := c.vm.ActionDialog
-		if !c.canWriteLocked() || c.vm.OperationState.InProgress || d == nil || d.ID != id {
+		if !c.canWriteLocked() || c.vm.OperationState.InProgress || c.vm.OperationState.HasConflicts || d == nil || d.ID != id {
 			return false
 		}
 		if d.Kind == views.ActionDeleteBranch && (d.Target.IsRemote || d.Target.IsCurrent || (d.Unmerged && !input.Option)) {
@@ -202,10 +202,11 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 					c.updateStagedChangeCountLocked()
 					c.vm.RefsRevision++
 					c.vm.ChangesRevision++
-					c.setHostRepoOperationLocked(hostID, target, operation.Kind)
+					c.setHostRepoOperationStateLocked(hostID, target, operation)
 					if active := c.vm.ActionDialog; active != nil && active.ID == id {
 						c.vm.ActionDialog = nil
 					}
+					c.revealConflictLocked(target, operation.ConflictFiles)
 					c.toastLocked(views.ToastWarn, fmt.Sprintf("Merge conflict while finishing '%s' — resolve conflicts and click Continue", d.Target.Name))
 					return true
 				})
@@ -313,13 +314,17 @@ func (c *Controller) submitMergeDialogLocked(d views.ActionDialog, in views.Acti
 	}
 	c.vm.SyncRunning = true
 	var mergeConflict bool
+	var mergeConflictFiles []string
 	c.writeLocked(target, message, func(ctx context.Context) error {
-		state, err := services.Branch.InProgressOperation(ctx, target)
+		state, err := services.Branch.OperationState(ctx, target)
 		if err != nil {
 			return err
 		}
 		if state.InProgress {
 			return errors.New("Continue or abort the current operation first.")
+		}
+		if state.HasConflicts {
+			return errors.New("Resolve existing conflicts first.")
 		}
 		if strategy == model.MergeFFOnly {
 			_, err = services.Branch.FastForwardBranchTo(ctx, target, targetRef, sourceRef)
@@ -330,9 +335,13 @@ func (c *Controller) submitMergeDialogLocked(d views.ActionDialog, in views.Acti
 		}
 		res, err := services.Branch.MergeBranchInto(ctx, target, sourceRef, targetRef, strategy == model.MergeNoFF)
 		mergeConflict = res.HasConflicts
+		mergeConflictFiles = res.ConflictFiles
 		return branchSwitchError(err)
 	}, func(err error) {
 		c.vm.SyncRunning = false
+		if mergeConflict {
+			c.revealConflictLocked(target, mergeConflictFiles)
+		}
 		active := c.vm.ActionDialog
 		if active == nil || active.ID != d.ID {
 			if err == nil {
@@ -565,7 +574,7 @@ func (c *Controller) resolveStash(ctx context.Context, stashSvc app.StashService
 
 func (c *Controller) runStash(item model.StashItem, pop bool) {
 	c.update(func() bool {
-		if !c.canWriteLocked() || c.vm.OperationState.InProgress {
+		if !c.canWriteLocked() || c.vm.OperationState.InProgress || c.vm.OperationState.HasConflicts {
 			return false
 		}
 		svcs := c.activeServicesLocked()
@@ -577,20 +586,33 @@ func (c *Controller) runStash(item model.StashItem, pop bool) {
 		if pop {
 			message, success, run = "Popping stash…", "Popped stash.", svcs.Stash.Pop
 		}
+		var conflictFiles []string
 		c.writeLocked(target, message, func(ctx context.Context) error {
-			state, err := svcs.Branch.InProgressOperation(ctx, target)
+			state, err := svcs.Branch.OperationState(ctx, target)
 			if err != nil {
 				return err
 			}
 			if state.InProgress {
 				return errors.New("Continue or abort the current operation first.")
 			}
+			if state.HasConflicts {
+				return errors.New("Resolve existing conflicts first.")
+			}
 			ref, err := c.resolveStash(ctx, svcs.Stash, target, item)
 			if err != nil {
 				return err
 			}
-			return run(ctx, target, ref)
+			runErr := run(ctx, target, ref)
+			if runErr != nil {
+				if after, stErr := svcs.Branch.OperationState(ctx, target); stErr == nil && after.HasConflicts {
+					conflictFiles = after.ConflictFiles
+				}
+			}
+			return runErr
 		}, func(err error) {
+			if len(conflictFiles) > 0 {
+				c.revealConflictLocked(target, conflictFiles)
+			}
 			if err == nil {
 				if pop && c.vm.SelectedWorktreePath == target {
 					c.closeMatchingStashLocked(item)

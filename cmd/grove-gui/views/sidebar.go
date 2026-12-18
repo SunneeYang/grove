@@ -1725,8 +1725,8 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 		p := palette()
 		paneW := width()
 		telemetryWidth := 18 * float32(tokens)
-		if read().RepoOperation(hostID, repo.Path) != model.OpNone {
-			telemetryWidth += 56
+		if sum := read().RepoOperationSummary(hostID, repo.Path); sum.InProgress || sum.HasConflicts {
+			telemetryWidth += 64
 		}
 		baseWidth := float32(140)
 		if hostBadge != "" {
@@ -2021,11 +2021,43 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 				})
 			})
 			type telemetry struct {
-				palette   theme.Palette
-				operation model.RepoOperationKind
+				palette       theme.Palette
+				summary       RepoOperationSummary
+				expanded      bool
+				wtAffected    int
+				wtAffectedTip string
 			}
-			ui.DynamicOn(func() telemetry { return telemetry{palette(), read().RepoOperation(hostID, repo.Path)} }, func(key telemetry) {
-				if isCleanSynced && key.operation == model.OpNone {
+			ui.DynamicOn(func() telemetry {
+				vm := read()
+				expanded := hasWorktrees && vm.IsRepoExpanded(hostID, repo.Path)
+				wtAffected := 0
+				var affectedNames []string
+				if !expanded && showWorktreeCount {
+					for _, wt := range repo.Worktrees {
+						if wt.IsMain || wt.Path == repo.Path {
+							continue
+						}
+						ws := vm.RepoOperationSummary(hostID, wt.Path)
+						if ws.HasConflicts || ws.InProgress {
+							wtAffected++
+							name := cmp.Or(wt.Branch, remotepath.Base(wt.Path))
+							affectedNames = append(affectedNames, name)
+						}
+					}
+				}
+				tip := ""
+				if len(affectedNames) > 0 {
+					tip = "Active conflict/operation in worktrees: " + strings.Join(affectedNames, ", ")
+				}
+				return telemetry{
+					palette:       palette(),
+					summary:       vm.RepoOperationSummary(hostID, repo.Path),
+					expanded:      expanded,
+					wtAffected:    wtAffected,
+					wtAffectedTip: tip,
+				}
+			}, func(key telemetry) {
+				if isCleanSynced && !key.summary.InProgress && !key.summary.HasConflicts && key.wtAffected == 0 {
 					return
 				}
 				p := key.palette
@@ -2041,11 +2073,14 @@ func sidebarHostRepoRow(palette func() theme.Palette, read func() *ViewModel, ho
 							telemetryNum(p, fmt.Sprintf("%s%d", badge.prefix, badge.count), badge.color)
 						}
 					}
-					if key.operation != model.OpNone {
-						Badge(p, string(key.operation), p.HealthWarn, p.HealthWarn.Alpha(0.14))
-					}
+					sidebarOperationBadge(p, key.summary)
 					if showWorktreeCount {
-						telemetryNum(p, fmt.Sprintf("%dwt", repo.WorktreeCount), p.WorktreeBadge)
+						if !key.expanded && key.wtAffected > 0 {
+							Badge(p, fmt.Sprintf("%dwt · !%d", repo.WorktreeCount, key.wtAffected), p.HealthWarn, p.HealthWarn.Alpha(0.14)).
+								Tooltip(key.wtAffectedTip)
+						} else {
+							telemetryNum(p, fmt.Sprintf("%dwt", repo.WorktreeCount), p.WorktreeBadge)
+						}
 					}
 					if repo.Behind > 0 {
 						label := fmt.Sprintf("↓%d", repo.Behind)
@@ -2240,7 +2275,18 @@ func sidebarHostWorktreeRow(palette func() theme.Palette, read func() *ViewModel
 			}
 		}).
 		Draw(func(painter *ui.Painter, r ui.Rect) {
-			drawGraftRail(painter, r, palette().BorderStrong, isLast)
+			p := palette()
+			sum := read().RepoOperationSummary(hostID, wt.Path)
+			branchCol := p.BorderStrong
+			switch {
+			case sum.HasConflicts:
+				branchCol = p.HealthWarn
+			case sum.InProgress && sum.ConflictKnown && !sum.HasConflicts:
+				branchCol = p.HealthOK
+			case sum.InProgress:
+				branchCol = p.HealthWarn
+			}
+			drawGraftRail(painter, r, p.BorderStrong, branchCol, isLast)
 		}).
 		Children(func() {
 			bodyStyle := []s.Attr{
@@ -2264,7 +2310,14 @@ func sidebarHostWorktreeRow(palette func() theme.Palette, read func() *ViewModel
 				body = btn
 			}
 			body.Children(func() {
-				ui.DynamicOn(palette, func(p theme.Palette) {
+				type wtRowKey struct {
+					palette theme.Palette
+					summary RepoOperationSummary
+				}
+				ui.DynamicOn(func() wtRowKey {
+					return wtRowKey{palette: palette(), summary: read().RepoOperationSummary(hostID, wt.Path)}
+				}, func(key wtRowKey) {
+					p := key.palette
 					lbl := ui.Text(label).Style(
 						s.Grow(1),
 						s.MinWidth(0),
@@ -2291,6 +2344,7 @@ func sidebarHostWorktreeRow(palette func() theme.Palette, read func() *ViewModel
 					if wt.IsMain {
 						Badge(p, "main", p.TextMuted, p.BgControl)
 					}
+					sidebarOperationBadge(p, key.summary)
 					if wt.IsDirty {
 						ui.Box().Label("Dirty").Style(
 							s.Width(5),
@@ -2344,13 +2398,31 @@ func isRemoteSSHEditorName(name string) bool {
 		strings.Contains(lower, "cursor")
 }
 
-func drawGraftRail(painter *ui.Painter, r ui.Rect, col s.Color, isLast bool) {
+func sidebarOperationBadge(p theme.Palette, sum RepoOperationSummary) {
+	switch {
+	case sum.HasConflicts:
+		label := string(sum.Kind)
+		if label == "" {
+			label = "conflict"
+		}
+		if sum.ConflictCount > 0 {
+			label = fmt.Sprintf("%s · %d", label, sum.ConflictCount)
+		}
+		Badge(p, label, p.HealthWarn, p.HealthWarn.Alpha(0.14))
+	case sum.InProgress && sum.ConflictKnown && !sum.HasConflicts && sum.Kind != model.OpNone:
+		Badge(p, fmt.Sprintf("%s · ✓", sum.Kind), p.HealthOK, p.HealthOK.Alpha(0.14))
+	case sum.InProgress && sum.Kind != model.OpNone:
+		Badge(p, string(sum.Kind), p.HealthWarn, p.HealthWarn.Alpha(0.14))
+	}
+}
+
+func drawGraftRail(painter *ui.Painter, r ui.Rect, stemCol, branchCol s.Color, isLast bool) {
 	stemX := r.X + 19
 	midY := r.Y + r.H/2
 	bottomY := r.Y + r.H
 	if isLast {
 		bottomY = midY
 	}
-	painter.Line(stemX, r.Y, stemX, bottomY, 1, col)
-	painter.Line(stemX, midY, stemX+9, midY, 1, col)
+	painter.Line(stemX, r.Y, stemX, bottomY, 1, stemCol)
+	painter.Line(stemX, midY, stemX+9, midY, 1, branchCol)
 }

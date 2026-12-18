@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ConflictBanner } from '../components/ConflictBanner';
 import { GitFlowDialog } from '../components/GitFlowDialog';
@@ -442,7 +442,10 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Finish Feature' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    // Continue MUST be disabled while HasConflicts is true!
+    const continueBtn = screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement;
+    expect(continueBtn.disabled).toBe(true);
+    fireEvent.click(continueBtn);
     fireEvent.click(screen.getByRole('button', { name: 'Pull' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Pull (Merge)' }));
     fireEvent.contextMenu(screen.getByText('dev'));
@@ -450,10 +453,17 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
 
     await waitFor(() => {
       const warns = sent.filter((m) => m.type === 'notify' && m.level === 'warn');
-      expect(warns).toHaveLength(4);
-      expect(onRefresh).toHaveBeenCalledTimes(4);
+      expect(warns).toHaveLength(3);
+      expect(onRefresh).toHaveBeenCalledTimes(3);
     });
     expect(sent.some((m) => m.type === 'notify' && m.level === 'info')).toBe(false);
+    // Merge banner omits Skip and routes Abort through a confirmation dialog.
+    expect(screen.queryByRole('button', { name: /Skip/i })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /Abort merge/i }));
+    const abortDialog = screen.getByRole('dialog', { name: /Abort merge/i });
+    expect(within(abortDialog).getByRole('button', { name: 'Cancel' })).toBeTruthy();
+    fireEvent.click(within(abortDialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('warns on branch.delete partial remoteError, retries aborted/failed loadTags with hostId key, and displays rebase Step progress (F-25/F-31/F-32)', async () => {
@@ -535,8 +545,9 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
       </>,
     );
 
-    // F-32: ConflictBanner reads Progress.Step
+    // F-32: ConflictBanner reads Progress.Step and exposes Skip… during rebase
     expect(screen.getByText('(2/5)')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Skip…' })).toBeTruthy();
 
     // F-25: Delete Local & Remote with remoteError warns instead of reporting full success
     fireEvent.contextMenu(screen.getByText('dev'));
@@ -796,5 +807,86 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
     expect(sep.getAttribute('aria-valuemin')).toBe('180');
     expect(sep.getAttribute('aria-valuemax')).toBe('230');
     expect(getWorkbenchState().paneSizes.railWidth).toBe(230);
+  });
+
+  it('shows ConflictBanner for non-InProgress conflicts (autostash/stash-pop) and dispatches branch.skipOp during rebase', async () => {
+    const sent: WebviewToHostMessage[] = [];
+    const onRefresh = vi.fn();
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        sent.push(msg);
+        if (msg.type === 'rpc' && msg.method === 'branch.skipOp') {
+          queueMicrotask(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: {
+                  type: 'rpcResult',
+                  id: msg.id,
+                  result: { result: { HasConflicts: false } },
+                } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        }
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    patchWorkbenchState({
+      hostId: 'local',
+      repoPath: '/repos/a',
+      worktreePath: '/repos/a',
+      mode: 'graph',
+      snapshot: {
+        Branches: [],
+        Stashes: [],
+        Changes: [{ Path: 'a.ts', Status: 'U', Staged: false }],
+        Operation: { Kind: '', InProgress: false, HasConflicts: true, ConflictFiles: ['a.ts'] },
+        Flow: { Initialized: false, ProductionBranch: 'main', DevelopBranch: 'develop', FeaturePrefix: 'feature/', ReleasePrefix: 'release/', HotfixPrefix: 'hotfix/', TagPrefix: 'v' },
+        LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+      },
+    });
+
+    const { rerender } = render(<ConflictBanner onRefresh={onRefresh} />);
+    expect(screen.getByText('Unresolved conflicts')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'View Conflicts' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Continue/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Skip/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Abort/i })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'View Conflicts' }));
+    expect(getWorkbenchState().mode).toBe('changes');
+
+    act(() => {
+      patchWorkbenchState({
+        snapshot: {
+          ...getWorkbenchState().snapshot!,
+          Operation: {
+            Kind: 'rebase',
+            InProgress: true,
+            HasConflicts: true,
+            ConflictFiles: ['a.ts'],
+            CurrentSHA: 'abc1234',
+            CurrentSubject: 'feat: retry',
+          },
+        },
+      });
+    });
+    rerender(<ConflictBanner onRefresh={onRefresh} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Skip…' }));
+    const skipDialog = screen.getByRole('dialog', { name: /Skip Commit/i });
+    expect(within(skipDialog).getByText(/abc1234/)).toBeTruthy();
+    fireEvent.click(within(skipDialog).getByRole('button', { name: 'Skip Commit' }));
+    await waitFor(() => {
+      expect(sent).toContainEqual(
+        expect.objectContaining({
+          type: 'rpc',
+          method: 'branch.skipOp',
+          params: { repoPath: '/repos/a' },
+        }),
+      );
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+    });
   });
 });

@@ -24,7 +24,11 @@ const (
 )
 
 func actionsBlocked(vm *ViewModel) bool {
-	return vm.BusyMessage != "" || vm.OperationState.InProgress
+	return vm.BusyMessage != "" || vm.OperationState.InProgress || vm.OperationState.HasConflicts
+}
+
+func changesWriteBlocked(vm *ViewModel) bool {
+	return vm.BusyMessage != ""
 }
 
 func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actions) {

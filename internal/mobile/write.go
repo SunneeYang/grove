@@ -45,12 +45,37 @@ func (c *Controller) Actions() Actions {
 				return err
 			})
 		},
+		Skip: func(t Target) {
+			c.writeScoped(t, "Skip", checkScope{abort: true}, func(w write) error {
+				if !w.Operation.InProgress {
+					return errStale
+				}
+				switch w.Operation.Kind {
+				case model.OpRebase, model.OpCherryPick, model.OpRevert:
+				default:
+					return errors.New("Only rebase, cherry-pick, and revert operations can be skipped.")
+				}
+				_, err := w.svc.Branch.SkipOperation(w.ctx, w.path)
+				return err
+			})
+		},
 		Abort: func(t Target) {
 			c.writeScoped(t, "Abort", checkScope{abort: true}, func(w write) error {
 				if !w.Operation.InProgress {
 					return errStale
 				}
 				return w.svc.Branch.AbortOperation(w.ctx, w.path)
+			})
+		},
+		ResolveConflict: func(t Target, path string, resolution model.ConflictResolution) {
+			c.writeScoped(t, "Resolve", checkScope{files: diff.ReviewOptions{Path: path}}, func(w write) error {
+				if w.File.Commit != "" || path == "" || path == "." || !fs.ValidPath(path) {
+					return errStale
+				}
+				if !slices.Contains(w.Operation.ConflictFiles, path) {
+					return errStale
+				}
+				return w.svc.Branch.ResolveConflict(w.ctx, w.path, path, resolution)
 			})
 		},
 		LFSPull: c.lfsPull,
@@ -310,7 +335,7 @@ func (c *Controller) writeScoped(t Target, name string, scope checkScope, fn fun
 		c.notify()
 		return
 	}
-	if (s.Operation.InProgress || s.Operation.HasConflicts) && name != "Continue" && name != "Abort" && name != "Stage" {
+	if (s.Operation.InProgress || s.Operation.HasConflicts) && name != "Continue" && name != "Skip" && name != "Abort" && name != "Stage" && name != "Resolve" {
 		s.Error = "Finish the current Git operation first."
 		c.notify()
 		return
@@ -385,7 +410,13 @@ func stagePaths(changes []Change, path string, undo, all bool) []string {
 		if f == nil {
 			continue
 		}
-		if f.Status == "U" || f.Path == "." || !fs.ValidPath(f.Path) || f.Path != ch.Path {
+		if f.Status == "U" {
+			if all && !undo {
+				continue
+			}
+			return nil
+		}
+		if f.Path == "." || !fs.ValidPath(f.Path) || f.Path != ch.Path {
 			return nil
 		}
 		paths = append(paths, f.Path)

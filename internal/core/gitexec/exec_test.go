@@ -225,7 +225,7 @@ func TestParseStatusPorcelainV2Conflict(t *testing.T) {
 		t.Fatal("expected a merge conflict")
 	}
 	got, err := ParseStatusPorcelainV2([]byte(git("status", "--porcelain=v2", "--branch", "-z")))
-	want := []model.FileChange{{Path: "conflict.txt", Status: "U"}}
+	want := []model.FileChange{{Path: "conflict.txt", Status: "U", ConflictCode: "UU"}}
 	if err != nil || got.StagedCount != 0 || got.UnstagedCount != 1 || !slices.Equal(got.Changes, want) {
 		t.Fatalf("conflict status = %+v, err = %v", got, err)
 	}
