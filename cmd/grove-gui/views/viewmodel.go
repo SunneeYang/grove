@@ -174,6 +174,7 @@ type ActionKind string
 
 const (
 	ActionReset          ActionKind = "reset"
+	ActionMerge          ActionKind = "merge"
 	ActionNewBranch      ActionKind = "new-branch"
 	ActionRenameBranch   ActionKind = "rename-branch"
 	ActionCreateTag      ActionKind = "create-tag"
@@ -192,6 +193,7 @@ const (
 type ActionDialog struct {
 	ID                uint64
 	Kind              ActionKind
+	Source            model.BranchInfo
 	Target            model.BranchInfo
 	Commit            model.CommitItem
 	Stash             model.StashItem
@@ -208,6 +210,7 @@ type ActionInput struct {
 	Option, CreateTag   bool
 	DeleteRemote        bool
 	ResetMode           model.ResetMode
+	MergeStrategy       model.MergeStrategy
 	FlowConfig          model.GitFlowConfig
 }
 
@@ -317,6 +320,7 @@ type ViewModel struct {
 	CommitFileFilter                                                          string
 	HistorySortOrder                                                          model.CommitSortOrder
 	PullStrategy                                                              model.PullStrategy
+	MergeStrategy                                                             model.MergeStrategy
 	InspectorTab                                                              CommitInspectorTab
 	HasMoreCommits                                                            bool
 	CommitMaxLanes                                                            int
@@ -446,6 +450,17 @@ func (vm *ViewModel) UpdateMenuLabel() string {
 
 func (vm ViewModel) defaultPullStrategy() model.PullStrategy {
 	return cmp.Or(vm.PullStrategy, model.PullRebase)
+}
+
+func (vm ViewModel) defaultMergeStrategy() model.MergeStrategy {
+	return cmp.Or(vm.MergeStrategy, model.MergeDefault)
+}
+
+func (vm ViewModel) uiDefaults() config.UIConfig {
+	if vm.Config != nil {
+		return vm.Config.UI
+	}
+	return config.Default().UI
 }
 
 // HostScopedKey returns bare name for the local host (preserving backward compatibility)
@@ -580,6 +595,7 @@ type Actions struct {
 	SetDiffMode          func(sideBySide bool)
 	SetTableDiffOptions  func(format string, keys []string, alignByRow bool)
 	SetPullStrategy      func(strategy model.PullStrategy)
+	SetMergeStrategy     func(strategy model.MergeStrategy)
 	UpdateLayout         func(SplitLayout)
 	StageFile            func(path string)
 	UnstageFile          func(path string)

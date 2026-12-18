@@ -200,8 +200,16 @@ func (c *Controller) mergeBranchInto(sourceRef, targetBranch string) {
 	if sourceRef == "" || targetBranch == "" || sourceRef == targetBranch || strings.HasPrefix(targetBranch, "refs/remotes/") {
 		return
 	}
+	c.mu.Lock()
+	strategy := c.vm.MergeStrategy
+	c.mu.Unlock()
+	if strategy == model.MergeFFOnly {
+		c.fastForwardBranchTo(targetBranch, sourceRef)
+		return
+	}
+	noFF := strategy == model.MergeNoFF
 	c.runBranch("", "Merging branch…", "Merge complete.", false, func(ctx context.Context, svc app.BranchService, target string) (model.BranchOpResult, error) {
-		res, err := svc.MergeBranchInto(ctx, target, sourceRef, targetBranch, false)
+		res, err := svc.MergeBranchInto(ctx, target, sourceRef, targetBranch, noFF)
 		return res, branchSwitchError(err)
 	})
 }

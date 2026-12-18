@@ -173,6 +173,43 @@ func (c *Controller) SetPullStrategy(strategy model.PullStrategy) {
 	})
 }
 
+func mergeStrategyConfigValue(strategy model.MergeStrategy) (string, bool) {
+	switch strategy {
+	case model.MergeDefault:
+		return "default", true
+	case model.MergeNoFF:
+		return "no_ff", true
+	case model.MergeFFOnly:
+		return "ff_only", true
+	default:
+		return "", false
+	}
+}
+
+func (c *Controller) SetMergeStrategy(strategy model.MergeStrategy) {
+	c.update(func() bool { return c.setMergeStrategyLocked(strategy) })
+}
+
+func (c *Controller) setMergeStrategyLocked(strategy model.MergeStrategy) bool {
+	mode, ok := mergeStrategyConfigValue(strategy)
+	if !ok || c.vm.MergeStrategy == strategy && c.vm.Config.UI.MergeStrategy == mode {
+		return false
+	}
+	uiConfig := c.vm.Config.UI
+	uiConfig.MergeStrategy = mode
+	c.changeUILocked(uiConfig)
+	return true
+}
+
+func (c *Controller) rememberDialogDefaultsLocked(update func(*config.UIConfig)) {
+	uiConfig := c.vm.Config.UI
+	next := uiConfig
+	update(&next)
+	if next != uiConfig {
+		c.changeUILocked(next)
+	}
+}
+
 func (c *Controller) toggleIgnoreWhitespace() {
 	c.update(func() bool {
 		uiConfig := c.vm.Config.UI
@@ -502,6 +539,14 @@ func (c *Controller) publishConfigLocked(cfg *config.Config) {
 		c.vm.PullStrategy = model.PullMerge
 	default:
 		c.vm.PullStrategy = model.PullRebase
+	}
+	switch uiConfig.MergeStrategy {
+	case "no_ff":
+		c.vm.MergeStrategy = model.MergeNoFF
+	case "ff_only":
+		c.vm.MergeStrategy = model.MergeFFOnly
+	default:
+		c.vm.MergeStrategy = model.MergeDefault
 	}
 	order := model.SortByDate
 	if uiConfig.HistorySort == "topo" {

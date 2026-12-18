@@ -133,7 +133,8 @@ func gitFlowStartModal(read func() *ViewModel, d ActionDialog, closeDialog func(
 }
 
 func gitFlowFinishModal(read func() *ViewModel, d ActionDialog, closeDialog func(), submit func(ActionInput)) func(theme.Palette) {
-	remove, createTag, note := ui.NewSignal(true), ui.NewSignal(true), ui.NewSignal("")
+	defaults := ui.Untrack(read).uiDefaults()
+	remove, createTag, note := ui.NewSignal(defaults.GitFlowFinishDeleteBranch), ui.NewSignal(defaults.GitFlowFinishCreateTag), ui.NewSignal("")
 	return func(p theme.Palette) {
 		vm := read()
 		cfg := vm.GitFlow

@@ -690,7 +690,7 @@ func (s *Service) FastForward(ctx context.Context, repoPath, targetRef string) (
 	if err := validateRef(targetRef); err != nil {
 		return result, err
 	}
-	return s.integrate(ctx, repoPath, result, targetRef, "merge", "--ff-only", "--", targetRef)
+	return s.integrate(ctx, repoPath, result, targetRef, "merge", "--ff-only", "--no-overwrite-ignore", "--", targetRef)
 }
 
 func (s *Service) Merge(ctx context.Context, repoPath, targetRef string, noFF bool) (model.BranchOpResult, error) {
@@ -698,7 +698,7 @@ func (s *Service) Merge(ctx context.Context, repoPath, targetRef string, noFF bo
 	if err := validateRef(targetRef); err != nil {
 		return result, err
 	}
-	args := []string{"merge", "--no-edit"}
+	args := []string{"merge", "--no-edit", "--no-overwrite-ignore"}
 	if noFF {
 		return s.run(ctx, repoPath, result, append(args, "--no-ff", "--", targetRef)...)
 	}

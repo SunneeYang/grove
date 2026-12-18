@@ -345,6 +345,14 @@ const (
 	PullMerge  PullStrategy = "merge"
 )
 
+type MergeStrategy string
+
+const (
+	MergeDefault MergeStrategy = "default"
+	MergeNoFF    MergeStrategy = "no-ff"
+	MergeFFOnly  MergeStrategy = "ff-only"
+)
+
 type BranchOpResult struct {
 	Operation     string
 	Target        string

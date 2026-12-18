@@ -915,6 +915,7 @@ func (c *Controller) Actions() views.Actions {
 		ToggleSideBySide:     c.toggleSideBySide,
 		SetDiffMode:          c.SetDiffMode,
 		SetPullStrategy:      c.SetPullStrategy,
+		SetMergeStrategy:     c.SetMergeStrategy,
 		UpdateLayout:         c.updateLayout,
 		StageFile:            func(path string) { c.stage(&path, "", false) },
 		UnstageFile:          func(path string) { c.stage(&path, "", true) },
@@ -3524,6 +3525,7 @@ func (c *Controller) createWorktree(branch, baseRef, targetPath string, newBranc
 			return false
 		}
 		repo, id := c.vm.SelectedRepoPath, c.worktreeModalID
+		c.rememberDialogDefaultsLocked(func(u *config.UIConfig) { u.CreateWorktreeNewBranch = newBranch })
 		c.vm.WorktreeError = ""
 		c.writeLocked(repo, "Creating worktree…", func(ctx context.Context) error {
 			_, err := svcs.Worktree.Create(ctx, repo, worktree.CreateOptions{
