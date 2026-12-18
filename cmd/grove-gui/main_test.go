@@ -362,6 +362,7 @@ func TestGroveMenuCmdSSavesSettingsWhenOpen(t *testing.T) {
 	if !ok {
 		t.Fatal("Settings dialog not rendered")
 	}
+	tester.Scroll(ui.Point{X: panel.Bounds.X + panel.Bounds.W - 30, Y: panel.Bounds.Y + panel.Bounds.H/2}, 0, 200)
 	if err := tester.Click("Large-file safeguards"); err != nil {
 		t.Fatal(err)
 	}

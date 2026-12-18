@@ -69,6 +69,7 @@ func settingsSearchCount(read func() *ViewModel, tab SettingsTab, query string) 
 		switch tab {
 		case SettingsWorkflowDiff:
 			add(settingsWorkflowMatches(query, "Default Pull Mode rebase ff only merge strategy"))
+			add(settingsWorkflowMatches(query, "Default Merge Mode ff no-ff ff-only fast-forward commit merge strategy"))
 			add(settingsWorkflowMatches(query, "Commit Sort Order date topology graph"))
 			add(settingsDiffMatches(query, "Diff Layout Diff View Mode show side-by-side unified"))
 			add(settingsDiffMatches(query, "Ignore Whitespace suppress whitespace-only changes"))

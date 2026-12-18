@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"grove/cmd/grove-gui/views"
 	"grove/internal/app"
 	"grove/internal/app/remotepath"
+	"grove/internal/config"
 	"grove/internal/core/branch"
 	"grove/internal/core/gitflow"
 	"grove/internal/core/model"
@@ -132,6 +134,8 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 		case views.ActionStashSwitch:
 			c.runCheckoutLocked(*d, true)
 			return true
+		case views.ActionMerge:
+			return c.submitMergeDialogLocked(*d, input)
 		}
 		name := strings.TrimSpace(input.Text)
 		switch d.Kind {
@@ -164,6 +168,7 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 		}
 		branches := slices.Clone(c.vm.Branches)
 		defaultRemote := c.vm.DefaultRemote
+		c.rememberActionDefaultsLocked(*d, input)
 		var deleteResult app.DeleteBranchResult
 		var tagPushError error
 		var flowConflict bool
@@ -245,6 +250,110 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 		})
 		return true
 	})
+}
+
+func (c *Controller) rememberActionDefaultsLocked(d views.ActionDialog, in views.ActionInput) {
+	c.rememberDialogDefaultsLocked(func(u *config.UIConfig) {
+		switch d.Kind {
+		case views.ActionCreateTag:
+			u.CreateTagPush = in.Option
+		case views.ActionNewBranch:
+			u.NewBranchCheckout = in.Option
+		case views.ActionSaveStash:
+			u.SaveStashIncludeUntracked = in.Option
+		case views.ActionGitFlowFinish:
+			u.GitFlowFinishDeleteBranch = in.Option
+			if d.FlowKind == model.FlowRelease || d.FlowKind == model.FlowHotfix {
+				u.GitFlowFinishCreateTag = in.CreateTag
+			}
+		}
+	})
+}
+
+func (c *Controller) currentBranchNameLocked() string {
+	for _, b := range c.vm.Branches {
+		if !b.IsRemote && b.IsCurrent {
+			return b.Name
+		}
+	}
+	if wt := c.vm.SelectedWorktree; wt != nil && wt.Branch != "" {
+		return wt.Branch
+	}
+	if c.vm.SelectedRepo != nil {
+		return c.vm.SelectedRepo.Branch
+	}
+	return ""
+}
+
+func (c *Controller) submitMergeDialogLocked(d views.ActionDialog, in views.ActionInput) bool {
+	sourceRef := cmp.Or(d.Source.FullRef, d.Source.Name)
+	targetRef := cmp.Or(d.Target.FullRef, d.Target.Name)
+	targetName := cmp.Or(d.Target.Name, strings.TrimPrefix(targetRef, "refs/heads/"))
+	if sourceRef == "" || targetRef == "" || targetName == "" || sourceRef == targetRef ||
+		d.Target.IsRemote || strings.HasPrefix(targetRef, "refs/remotes/") {
+		return false
+	}
+	strategy := cmp.Or(in.MergeStrategy, c.vm.MergeStrategy, model.MergeDefault)
+	if _, ok := mergeStrategyConfigValue(strategy); !ok {
+		return false
+	}
+	current := c.currentBranchNameLocked()
+	if strategy != model.MergeFFOnly && targetName != current && c.checkoutDirtyLocked() {
+		return false
+	}
+	target := c.vm.SelectedWorktreePath
+	services := c.servicesForHost(c.selectedHostIDLocked())
+	if services == nil || services.Branch == nil {
+		return false
+	}
+	c.setMergeStrategyLocked(strategy)
+	message, success := "Merging branch…", "Merge complete."
+	if strategy == model.MergeFFOnly {
+		message, success = "Fast-forwarding…", "Fast-forward complete."
+	}
+	c.vm.SyncRunning = true
+	var mergeConflict bool
+	c.writeLocked(target, message, func(ctx context.Context) error {
+		state, err := services.Branch.InProgressOperation(ctx, target)
+		if err != nil {
+			return err
+		}
+		if state.InProgress {
+			return errors.New("Continue or abort the current operation first.")
+		}
+		if strategy == model.MergeFFOnly {
+			_, err = services.Branch.FastForwardBranchTo(ctx, target, targetRef, sourceRef)
+			if err != nil {
+				return errors.Join(err, errors.New("If the branches have diverged, use Merge or Rebase."))
+			}
+			return nil
+		}
+		res, err := services.Branch.MergeBranchInto(ctx, target, sourceRef, targetRef, strategy == model.MergeNoFF)
+		mergeConflict = res.HasConflicts
+		return branchSwitchError(err)
+	}, func(err error) {
+		c.vm.SyncRunning = false
+		active := c.vm.ActionDialog
+		if active == nil || active.ID != d.ID {
+			if err == nil {
+				c.toastLocked(views.ToastSuccess, success)
+			}
+			return
+		}
+		if mergeConflict {
+			c.vm.ActionDialog = nil
+			return
+		}
+		if err == nil {
+			c.vm.ActionDialog = nil
+			c.toastLocked(views.ToastSuccess, success)
+			return
+		}
+		next := d
+		next.Error = err.Error()
+		c.vm.ActionDialog = &next
+	})
+	return true
 }
 
 func actionSuccess(kind views.ActionKind) string {

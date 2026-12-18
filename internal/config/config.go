@@ -124,9 +124,16 @@ type UIConfig struct {
 	Appearance        string  `toml:"appearance,omitempty"`
 	HistorySort       string  `toml:"history_sort,omitempty"`
 	RepoSort          string  `toml:"repo_sort,omitempty"`
-	DiffMode          string  `toml:"diff_mode,omitempty"`
-	PullStrategy      string  `toml:"pull_strategy,omitempty"`
-	FileTreeMode      bool    `toml:"file_tree_mode"`
+	DiffMode                  string  `toml:"diff_mode,omitempty"`
+	PullStrategy              string  `toml:"pull_strategy,omitempty"`
+	MergeStrategy             string  `toml:"merge_strategy,omitempty"`
+	CreateTagPush             bool    `toml:"create_tag_push,omitempty"`
+	SaveStashIncludeUntracked bool    `toml:"save_stash_include_untracked,omitempty"`
+	NewBranchCheckout         bool    `toml:"new_branch_checkout"`
+	CreateWorktreeNewBranch   bool    `toml:"create_worktree_new_branch"`
+	GitFlowFinishDeleteBranch bool    `toml:"gitflow_finish_delete_branch"`
+	GitFlowFinishCreateTag    bool    `toml:"gitflow_finish_create_tag"`
+	FileTreeMode              bool    `toml:"file_tree_mode"`
 	ShowWorkspaceTree bool    `toml:"show_workspace_tree"`
 	ShowRepoNav       bool    `toml:"show_repo_nav"`
 	WorkspaceWidth    float32 `toml:"workspace_width"`
@@ -180,7 +187,10 @@ func Default() *Config {
 		FetchConcurrency: 8,
 		UI: UIConfig{
 			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date", RepoSort: RepoSortGroup,
-			DiffMode: DiffAuto, PullStrategy: "rebase", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
+			DiffMode: DiffAuto, PullStrategy: "rebase", MergeStrategy: "default",
+			NewBranchCheckout: true, CreateWorktreeNewBranch: true,
+			GitFlowFinishDeleteBranch: true, GitFlowFinishCreateTag: true,
+			FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
 			WorkspaceWidth: WorkspaceDefaultWidth, RepoNavWidth: RepoNavDefaultWidth,
 			ChangesWidth: ChangesDefaultWidth, ChangesUnstagedPct: ChangesUnstagedDefaultPct,
 			CommitFilesWidth: CommitFilesDefaultWidth, HistoryTopPct: HistoryTopDefaultPct,
@@ -345,6 +355,8 @@ func (c *Config) Validate() error {
 		return errors.New("ui.diff_mode must be auto, side_by_side, or unified")
 	case c.UI.PullStrategy != "" && c.UI.PullStrategy != "rebase" && c.UI.PullStrategy != "ff_only" && c.UI.PullStrategy != "merge":
 		return errors.New("ui.pull_strategy must be rebase, ff_only, or merge")
+	case c.UI.MergeStrategy != "" && c.UI.MergeStrategy != "default" && c.UI.MergeStrategy != "no_ff" && c.UI.MergeStrategy != "ff_only":
+		return errors.New("ui.merge_strategy must be default, no_ff, or ff_only")
 	case c.Diff.MaxFileBytes < 1 || c.Diff.MaxFileLines < 1:
 		return errors.New("diff.max_file_bytes and diff.max_file_lines must be positive")
 	case c.Health.WarnGitMB < 0 || c.Health.WarnLFSmb < 0 || c.Health.FSMonitorMinFiles < 0:
@@ -395,6 +407,9 @@ func (c *Config) Validate() error {
 	}
 	if c.UI.PullStrategy == "" {
 		c.UI.PullStrategy = "rebase"
+	}
+	if c.UI.MergeStrategy == "" {
+		c.UI.MergeStrategy = "default"
 	}
 	for _, field := range []struct {
 		name                   string

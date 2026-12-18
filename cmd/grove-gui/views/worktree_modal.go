@@ -52,7 +52,7 @@ func worktreeCreateContent(read func() *ViewModel, palette func() theme.Palette,
 	}
 	baseSig := ui.NewSignal(baseDefault)
 	targetSig := ui.NewSignal("")
-	newBranchSig := ui.NewSignal(true)
+	newBranchSig := ui.NewSignal(initial.uiDefaults().CreateWorktreeNewBranch)
 
 	canSubmit := func() bool {
 		return strings.TrimSpace(branchSig.Get()) != "" && !actionsBlocked(read())
@@ -61,9 +61,13 @@ func worktreeCreateContent(read func() *ViewModel, palette func() theme.Palette,
 		if !canSubmit() || act.CreateWorktree == nil {
 			return
 		}
+		baseRef := ""
+		if newBranchSig.Get() {
+			baseRef = strings.TrimSpace(baseSig.Get())
+		}
 		act.CreateWorktree(
 			strings.TrimSpace(branchSig.Get()),
-			strings.TrimSpace(baseSig.Get()),
+			baseRef,
 			strings.TrimSpace(targetSig.Get()),
 			newBranchSig.Get(),
 		)
@@ -77,7 +81,9 @@ func worktreeCreateContent(read func() *ViewModel, palette func() theme.Palette,
 		ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(2, 20, 18, 20), s.Gap(12)).Children(func() {
 				formField(palette, "Branch Name", branchSig, "feat/my-branch").OnSubmit(submitCreate).AutoFocus()
-				formField(palette, "Base Ref", baseSig, "develop (optional)").OnSubmit(submitCreate)
+				ui.Show(newBranchSig.Get, func() {
+					formField(palette, "Base Ref", baseSig, "develop (optional)").OnSubmit(submitCreate)
+				})
 				formField(palette, "Target Path (optional)", targetSig, "Auto-generated beside repository").OnSubmit(submitCreate)
 
 				ui.Checkbox(newBranchSig, "Create new branch").Style(

@@ -490,6 +490,44 @@ func TestMergeCleanAndNoFF(t *testing.T) {
 	}
 }
 
+func TestMergeAndFastForwardProtectIgnoredFiles(t *testing.T) {
+	t.Parallel()
+	f := newBranchFixture(t)
+	repo := f.repo()
+	f.commit(repo, ".gitignore", "ignored.txt\n")
+	base := f.head(repo)
+
+	f.git(repo, "switch", "-c", "topic")
+	f.write(repo, "ignored.txt", "from topic\n")
+	f.git(repo, "add", "-f", "ignored.txt")
+	f.git(repo, "commit", "-m", "Add ignored file")
+
+	f.git(repo, "switch", "main")
+	f.write(repo, "ignored.txt", "local secret")
+
+	// Git's --no-overwrite-ignore protects fast-forward merges (unpack_trees); upstream merge-ort ignores it for 3-way --no-ff merges.
+	for _, tc := range []struct {
+		name string
+		run  func() (model.BranchOpResult, error)
+	}{
+		{"fast-forward", func() (model.BranchOpResult, error) { return f.service.FastForward(t.Context(), repo, "topic") }},
+		{"merge-default", func() (model.BranchOpResult, error) { return f.service.Merge(t.Context(), repo, "topic", false) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := tc.run(); err == nil {
+				t.Fatalf("%s overwrote untracked ignored file", tc.name)
+			}
+			if got := f.head(repo); got != base {
+				t.Fatalf("%s moved HEAD to %s, want %s", tc.name, got, base)
+			}
+			data, err := os.ReadFile(filepath.Join(repo, "ignored.txt"))
+			if err != nil || string(data) != "local secret\n" {
+				t.Fatalf("%s altered ignored file: %q, %v", tc.name, string(data), err)
+			}
+		})
+	}
+}
+
 func TestMergeConflictInLinkedWorktree(t *testing.T) {
 	t.Parallel()
 	f := newBranchFixture(t)

@@ -24,7 +24,10 @@ func TestLoadDefaultMissing(t *testing.T) {
 		FetchConcurrency: 8,
 		UI: UIConfig{
 			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date", RepoSort: RepoSortGroup,
-			DiffMode: DiffAuto, PullStrategy: "rebase", FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
+			DiffMode: DiffAuto, PullStrategy: "rebase", MergeStrategy: "default",
+			NewBranchCheckout: true, CreateWorktreeNewBranch: true,
+			GitFlowFinishDeleteBranch: true, GitFlowFinishCreateTag: true,
+			FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
 			WorkspaceWidth: 300, RepoNavWidth: 245, ChangesWidth: 260, CommitFilesWidth: 260, HistoryTopPct: 52,
 			ChangesUnstagedPct: 52,
 		},
@@ -278,6 +281,47 @@ func TestPullStrategyRoundTrip(t *testing.T) {
 	}
 }
 
+func TestMergeStrategyAndDialogDefaultsRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	for _, tc := range []struct{ configured, want string }{
+		{"", "default"}, {"default", "default"}, {"no_ff", "no_ff"}, {"ff_only", "ff_only"},
+	} {
+		cfg := Default()
+		cfg.UI.MergeStrategy = tc.configured
+		if err := cfg.Validate(); err != nil || cfg.UI.MergeStrategy != tc.want {
+			t.Fatalf("validate %q = %q, %v; want %q", tc.configured, cfg.UI.MergeStrategy, err, tc.want)
+		}
+		if err := Save(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := Load(path)
+		if err != nil || loaded.UI.MergeStrategy != tc.want {
+			t.Fatalf("load %q = %+v, %v; want %q", tc.configured, loaded, err, tc.want)
+		}
+	}
+	cfg := Default()
+	cfg.UI.MergeStrategy = "no-ff"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "ui.merge_strategy") {
+		t.Fatalf("invalid merge strategy error = %v", err)
+	}
+
+	cfg = Default()
+	cfg.UI.MergeStrategy = "no_ff"
+	cfg.UI.CreateTagPush = true
+	cfg.UI.SaveStashIncludeUntracked = true
+	cfg.UI.NewBranchCheckout = false
+	cfg.UI.CreateWorktreeNewBranch = false
+	cfg.UI.GitFlowFinishDeleteBranch = false
+	cfg.UI.GitFlowFinishCreateTag = false
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil || loaded.UI != cfg.UI {
+		t.Fatalf("remembered dialog defaults round-trip = %+v, %v; want %+v", loaded, err, cfg.UI)
+	}
+}
+
 func TestValidateLayoutAndDiffMode(t *testing.T) {
 	cfg := Default()
 	cfg.UI = UIConfig{FontSize: 12, MonoFontSize: 12}
@@ -286,6 +330,8 @@ func TestValidateLayoutAndDiffMode(t *testing.T) {
 	}
 	want := Default().UI
 	want.FileTreeMode, want.ShowWorkspaceTree, want.ShowRepoNav = false, false, false
+	want.NewBranchCheckout, want.CreateWorktreeNewBranch = false, false
+	want.GitFlowFinishDeleteBranch, want.GitFlowFinishCreateTag = false, false
 	if cfg.UI != want {
 		t.Fatalf("normalized partial preferences = %+v; want %+v", cfg.UI, want)
 	}

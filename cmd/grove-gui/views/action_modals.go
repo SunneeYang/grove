@@ -51,6 +51,17 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		width, capPx = 460, 480
 		mode := ui.NewSignal(model.ResetMixed)
 		render = func(p theme.Palette) { ResetModal(p, read, d, mode, closeDialog, submit) }
+	case ActionMerge:
+		width, capPx = 460, 500
+		strategy := ui.NewSignal(initial.defaultMergeStrategy())
+		onEnter = func() {
+			vm := read()
+			_, _, _, blocked := mergeModalState(vm, d.Target, strategy.Get())
+			if !actionsBlocked(vm) && !blocked {
+				submit(ActionInput{MergeStrategy: strategy.Get()})
+			}
+		}
+		render = func(p theme.Palette) { MergeModal(p, read, d, strategy, closeDialog, submit) }
 	case ActionDeleteBranch:
 		capPx = 440
 		force := ui.NewSignal(false)
@@ -68,7 +79,7 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		}
 	case ActionCreateTag:
 		width, capPx = 448, 460
-		name, note, push := ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal(false)
+		name, note, push := ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal(initial.uiDefaults().CreateTagPush)
 		render = func(p theme.Palette) { CreateTagModal(p, read, d, name, note, push, closeDialog, submit) }
 	case ActionDeleteTag:
 		capPx = 400
@@ -111,7 +122,14 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		if d.Kind == ActionRenameBranch {
 			prefill = d.Target.Name
 		}
-		value, check := ui.NewSignal(prefill), ui.NewSignal(d.Kind == ActionNewBranch)
+		checkInit := false
+		switch d.Kind {
+		case ActionNewBranch:
+			checkInit = initial.uiDefaults().NewBranchCheckout
+		case ActionSaveStash:
+			checkInit = initial.uiDefaults().SaveStashIncludeUntracked
+		}
+		value, check := ui.NewSignal(prefill), ui.NewSignal(checkInit)
 		render = func(p theme.Palette) { QuickInputModal(p, read, d, value, check, closeDialog, submit) }
 	}
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
@@ -552,6 +570,129 @@ func ResetModal(p theme.Palette, read func() *ViewModel, d ActionDialog, mode *u
 			label, variant = "Hard Reset", BtnDangerPrimary
 		}
 		modalActionButton(p, label, variant, actionsBlocked(read()), func() { submit(ActionInput{ResetMode: mode.Get()}) })
+	})
+}
+
+func mergeModalState(vm *ViewModel, target model.BranchInfo, strategy model.MergeStrategy) (current, held string, needsSwitch, blocked bool) {
+	current = checkedOutBranch(*vm)
+	held = branchWorktree(*vm, target)
+	dirty := len(vm.Changes) != 0 || checkedOutDirty(*vm)
+	otherBranch := target.Name != "" && target.Name != current
+	needsSwitch = otherBranch && strategy != model.MergeFFOnly
+	blocked = target.IsRemote || held != "" || (needsSwitch && dirty)
+	return current, held, needsSwitch, blocked
+}
+
+func MergeModal(p theme.Palette, read func() *ViewModel, d ActionDialog, strategy *ui.Signal[model.MergeStrategy], closeDialog func(), submit func(ActionInput)) {
+	dialogHeader(p, "Merge", "", toneAccent, vecMerge, false, closeDialog)
+	dialogBody(p, read, true, func() {
+		vm := read()
+		current := checkedOutBranch(*vm)
+		labelWidth := max(44, p.FontCaption*4.2)
+		dialogTargetCard(p, func() {
+			row := func(label string, b model.BranchInfo, accent bool, badge string) {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Text(label).Style(s.Width(labelWidth), s.NoShrink(true), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
+						s.TextColor(p.TextMuted), s.SingleLine(true))
+					iconColor := p.TextSecondary
+					if accent {
+						iconColor = p.Accent
+					}
+					vecBranch(iconColor)
+					ui.Text(b.Name).Tooltip(b.Name).Style(s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontBodySm),
+						s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+					if badge != "" {
+						bg := p.BgControl
+						if accent {
+							bg = p.AccentSubtle
+						}
+						Badge(p, badge, iconColor, bg)
+					}
+				})
+			}
+			srcBadge, dstBadge := "", ""
+			if d.Source.IsRemote {
+				srcBadge = "remote"
+			}
+			if d.Target.Name != "" && d.Target.Name == current {
+				dstBadge = "current"
+			}
+			row("Merge", d.Source, false, srcBadge)
+			row("Into", d.Target, true, dstBadge)
+		})
+		sheetFieldLabel(p, "Merge type")
+		ui.RadioGroup(func() {
+			for _, option := range []struct {
+				mode             model.MergeStrategy
+				name, flag, desc string
+			}{
+				{model.MergeDefault, "Default", "git default", "Follow Git's default merge behavior (fast-forward when allowed)."},
+				{model.MergeNoFF, "No Fast-Forward", "--no-ff", "Always create a merge commit even when linear."},
+				{model.MergeFFOnly, "Fast-Forward Only", "--ff-only", "Fast-forward only; abort if branches have diverged."},
+			} {
+				selected := func() bool { return strategy.Get() == option.mode }
+				ui.RadioBase(strategy, option.mode).Label(option.name).
+					Style(s.Width(s.Fill), s.Direction(s.Vertical), s.Align(s.Start), s.Gap(3), s.Padding(10, 12), s.Radius(8), s.BorderWidth(1),
+						s.Cursor(s.CursorPointer), controlTransition(),
+						s.BorderColor(p.BorderHairline), s.Hover(s.Background(p.BgHover), s.BorderColor(p.BorderStrong)),
+						s.Checked(s.BorderColor(p.Accent), s.Background(p.AccentSubtle))).
+					Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.DynamicOn(selected, func(on bool) {
+								ring, fill := p.BorderStrong, s.Transparent
+								if on {
+									ring, fill = p.Accent, p.Accent
+								}
+								ui.Box().Style(s.Width(13), s.Height(13), s.Radius(6.5), s.NoShrink(true), s.BorderWidth(1.5),
+									s.BorderColor(ring), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+									if on {
+										ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(fill))
+									}
+								})
+							})
+							ui.Text(option.name).Style(s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary))
+							ui.Spacer()
+							Badge(p, option.flag, p.TextMuted, p.BgControl)
+						})
+						ui.Text(option.desc).Style(s.Margin(0, 0, 0, 21), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary))
+					})
+			}
+		}).Style(s.Direction(s.Vertical), s.Gap(6))
+		ui.Dynamic(func() {
+			cur, held, needsSwitch, blocked := mergeModalState(read(), d.Target, strategy.Get())
+			switch {
+			case d.Target.IsRemote:
+				dialogCallout(p, toneWarn, "Cannot merge into a remote-tracking branch.")
+			case held != "":
+				dialogCallout(p, toneWarn, "Branch '"+d.Target.Name+"' is checked out in "+remotepath.Base(held)+".")
+			case blocked:
+				dialogCallout(p, toneWarn, "Working tree has uncommitted changes — commit or stash before switching to '"+d.Target.Name+"'.")
+			case needsSwitch:
+				dialogNote(p, "Grove will switch to '"+d.Target.Name+"' before merging.")
+			case d.Target.Name != "" && d.Target.Name != cur && strategy.Get() == model.MergeFFOnly:
+				dialogNote(p, "Fast-forwards '"+d.Target.Name+"' without switching branches.")
+			}
+		})
+	})
+	initialFocus := true
+	actionFooter(p, closeDialog, func() {
+		vm := read()
+		mode := strategy.Get()
+		_, _, _, blocked := mergeModalState(vm, d.Target, mode)
+		label := "Merge"
+		switch mode {
+		case model.MergeNoFF:
+			label = "Merge (--no-ff)"
+		case model.MergeFFOnly:
+			label = "Fast-Forward"
+		}
+		btn := modalActionButton(p, label, BtnPrimary, actionsBlocked(vm) || blocked, func() {
+			submit(ActionInput{MergeStrategy: mode})
+		})
+		if initialFocus {
+			initialFocus = false
+			btn.AutoFocus()
+		}
 	})
 }
 

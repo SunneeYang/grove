@@ -287,6 +287,22 @@ func settingsWorkflowDiff(read func() *ViewModel, palette settingsPalette, act A
 			})
 		})
 	}
+	if settingsWorkflowMatches(query, "Default Merge Mode ff no-ff ff-only fast-forward commit merge strategy") {
+		syncRows = append(syncRows, func() {
+			settingsRow(palette, "Default Merge Mode", func() string {
+				return "Default type in the Merge dialog (remembers your last choice)."
+			}, func() {
+				modes := [...]model.MergeStrategy{model.MergeDefault, model.MergeNoFF, model.MergeFFOnly}
+				segmentedControl(palette, []string{"Default", "No-FF", "FF-Only"}, func() int {
+					return slices.Index(modes[:], read().defaultMergeStrategy())
+				}, false, func(i int) {
+					if act.SetMergeStrategy != nil {
+						act.SetMergeStrategy(modes[i])
+					}
+				})
+			})
+		})
+	}
 	if settingsWorkflowMatches(query, "Commit Sort Order date topology graph") {
 		syncRows = append(syncRows, func() {
 			settingsRow(palette, "Commit Sort Order", func() string {

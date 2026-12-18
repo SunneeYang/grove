@@ -1889,6 +1889,8 @@ func TestFontAdjustmentPersistsLatestAndResets(t *testing.T) {
 	want := config.Default().UI
 	want.MonoFontSize = 15
 	want.FileTreeMode, want.ShowWorkspaceTree, want.ShowRepoNav = false, false, false
+	want.NewBranchCheckout, want.CreateWorktreeNewBranch = false, false
+	want.GitFlowFinishDeleteBranch, want.GitFlowFinishCreateTag = false, false
 	if err != nil || got.UI != want {
 		t.Fatalf("saved fonts = %+v, %v", got, err)
 	}
@@ -3719,5 +3721,206 @@ func TestSidebarPinRepoSortAndCollapsePersistence(t *testing.T) {
 	if vm2.RepoSort != config.RepoSortActive || !vm2.CollapsedHosts[app.LocalHostID] || !vm2.CollapsedGroups["beta"] {
 		t.Fatalf("reloaded Controller did not hydrate sort/collapse state: sort=%q hosts=%v groups=%v",
 			vm2.RepoSort, vm2.CollapsedHosts, vm2.CollapsedGroups)
+	}
+}
+
+func TestMergeDialogStrategiesAndRememberedDialogDefaults(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "merge-defaults")
+	base := gitFixture(t, repo, "rev-parse", "HEAD")
+
+	// Linear branch for --no-ff vs default merge.
+	gitFixture(t, repo, "switch", "-c", "feature-linear")
+	writeFixture(t, repo, "linear.txt", "linear\n")
+	gitFixture(t, repo, "add", "linear.txt")
+	gitFixture(t, repo, "commit", "-m", "Linear feature")
+
+	// Diverged branch for --ff-only error handling.
+	gitFixture(t, repo, "switch", "-c", "diverged", base)
+	writeFixture(t, repo, "diverged.txt", "diverged\n")
+	gitFixture(t, repo, "add", "diverged.txt")
+	gitFixture(t, repo, "commit", "-m", "Diverged commit")
+
+	// Conflicting branch for conflict dialog close + banner handoff.
+	gitFixture(t, repo, "switch", "-c", "conflict", base)
+	writeFixture(t, repo, "code.go", "package sample\nconst value = 99\n")
+	gitFixture(t, repo, "commit", "-am", "Conflict branch change")
+
+	gitFixture(t, repo, "switch", "main")
+	writeFixture(t, repo, "code.go", "package sample\nconst value = 42\n")
+	gitFixture(t, repo, "commit", "-am", "Main change")
+	gitFixture(t, repo, "branch", "target-linear", base)
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectRepo(repo)
+	settled := func(vm views.ViewModel) bool { return !vm.SyncRunning && !vm.BranchesLoading && vm.BusyMessage == "" }
+	h.await(t, "loaded repo", settled)
+
+	local := func(name string) model.BranchInfo {
+		return model.BranchInfo{Name: name, FullRef: "refs/heads/" + name}
+	}
+
+	// 1. Submit ActionMerge with MergeNoFF into non-current linear branch -> creates 2-parent merge commit and remembers MergeNoFF.
+	h.act.OpenActionDialog(views.ActionDialog{
+		Kind:   views.ActionMerge,
+		Source: local("feature-linear"),
+		Target: local("target-linear"),
+	})
+	id := h.Snapshot().ActionDialog.ID
+	h.act.SubmitActionDialog(id, views.ActionInput{MergeStrategy: model.MergeNoFF})
+	h.await(t, "no-ff merge complete", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.Toast != nil && vm.Toast.Text == "Merge complete."
+	})
+	if got := strings.Fields(gitFixture(t, repo, "show", "-s", "--format=%P", "target-linear")); len(got) != 2 {
+		t.Fatalf("no-ff merge parents = %v, want 2", got)
+	}
+	if got := h.Snapshot().MergeStrategy; got != model.MergeNoFF {
+		t.Fatalf("vm.MergeStrategy = %q, want %q", got, model.MergeNoFF)
+	}
+
+	// 2. Submit ActionMerge with MergeFFOnly on diverged branch -> keeps modal open with error so user can pick another strategy.
+	h.act.OpenActionDialog(views.ActionDialog{
+		Kind:   views.ActionMerge,
+		Source: local("diverged"),
+		Target: local("main"),
+	})
+	id = h.Snapshot().ActionDialog.ID
+	h.act.SubmitActionDialog(id, views.ActionInput{MergeStrategy: model.MergeFFOnly})
+	h.await(t, "ff-only diverged error", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog != nil && vm.ActionDialog.ID == id && vm.ActionDialog.Error != ""
+	})
+	h.act.CloseActionDialog()
+
+	// 3. Submit ActionMerge with conflict -> closes dialog and surfaces OperationState conflict.
+	h.act.OpenActionDialog(views.ActionDialog{
+		Kind:   views.ActionMerge,
+		Source: local("conflict"),
+		Target: local("main"),
+	})
+	id = h.Snapshot().ActionDialog.ID
+	h.act.SubmitActionDialog(id, views.ActionInput{MergeStrategy: model.MergeNoFF})
+	h.await(t, "merge conflict closes dialog", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.OperationState.InProgress && vm.OperationState.HasConflicts && vm.OperationState.Kind == model.OpMerge
+	})
+	h.act.AbortOperation()
+	h.await(t, "abort merge", func(vm views.ViewModel) bool { return settled(vm) && !vm.OperationState.InProgress })
+
+	// 4. Remember NewBranch (checkout=false), SaveStash (untracked=true), CreateTag (push=true), and Settings SetMergeStrategy.
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionNewBranch, Base: "HEAD"})
+	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{Text: "no-checkout", Option: false})
+	h.await(t, "created branch without checkout", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.Toast != nil && vm.Toast.Text == "Created branch."
+	})
+
+	writeFixture(t, repo, "untracked.txt", "temp\n")
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionSaveStash})
+	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{Text: "wip", Option: true})
+	h.await(t, "saved stash with untracked", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.Toast != nil && vm.Toast.Text == "Saved stash."
+	})
+
+	// CreateTag with push=true remembers CreateTagPush even when repo has no remote configured (push warns after local tag succeeds).
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionCreateTag, Base: "HEAD"})
+	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{Text: "v0.1.0-remember", Option: true})
+	h.await(t, "created tag with push option remembered", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil
+	})
+
+	h.act.SetMergeStrategy(model.MergeNoFF)
+
+	// 5. Branch literally named "refs/heads/topic" must not be double-stripped to "topic".
+	gitFixture(t, repo, "branch", "topic", base)
+	gitFixture(t, repo, "branch", "refs/heads/topic", base)
+	nestedTarget := model.BranchInfo{Name: "refs/heads/topic", FullRef: "refs/heads/refs/heads/topic"}
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionMerge, Source: local("feature-linear"), Target: nestedTarget})
+	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{MergeStrategy: model.MergeFFOnly})
+	h.await(t, "ff-only into refs/heads/topic", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.Toast != nil && vm.Toast.Text == "Fast-forward complete."
+	})
+	featureTip := gitFixture(t, repo, "rev-parse", "refs/heads/feature-linear")
+	if got := gitFixture(t, repo, "rev-parse", "refs/heads/refs/heads/topic"); got != featureTip {
+		t.Fatalf("refs/heads/refs/heads/topic = %s, want %s", got, featureTip)
+	}
+	if got := gitFixture(t, repo, "rev-parse", "refs/heads/topic"); got != base {
+		t.Fatalf("plain topic branch mutated to %s, want %s", got, base)
+	}
+	// Reset nested branch back to base and verify MergeNoFF also targets refs/heads/refs/heads/topic.
+	gitFixture(t, repo, "branch", "-f", "refs/heads/topic", base)
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionMerge, Source: local("feature-linear"), Target: nestedTarget})
+	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{MergeStrategy: model.MergeNoFF})
+	h.await(t, "no-ff into refs/heads/topic", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.Toast != nil && vm.Toast.Text == "Merge complete."
+	})
+	if got := strings.Fields(gitFixture(t, repo, "show", "-s", "--format=%P", "refs/heads/refs/heads/topic")); len(got) != 2 {
+		t.Fatalf("no-ff merge into refs/heads/topic parents = %v, want 2", got)
+	}
+	if got := gitFixture(t, repo, "rev-parse", "refs/heads/topic"); got != base {
+		t.Fatalf("plain topic branch mutated by no-ff to %s, want %s", got, base)
+	}
+
+	// 6. CreateWorktree(newBranch=false) and GitFlowFinish (feature keeps CreateTag, release updates both) persist across restart.
+	gitFixture(t, repo, "switch", "main")
+	h.act.OpenCreateWorktreeModal()
+	wtPath := filepath.Join(t.TempDir(), "wt-existing")
+	h.act.CreateWorktree("no-checkout", "", wtPath, false)
+	h.await(t, "created worktree from existing branch", func(vm views.ViewModel) bool {
+		return settled(vm) && !vm.WorktreeModalOpen && vm.Toast != nil && vm.Toast.Text == "Worktree created."
+	})
+
+	flowCfg := model.GitFlowConfig{ProductionBranch: "main", DevelopBranch: "develop", FeaturePrefix: "feature/", ReleasePrefix: "release/", HotfixPrefix: "hotfix/", TagPrefix: "v"}
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionGitFlowInit})
+	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{FlowConfig: flowCfg})
+	h.await(t, "git flow initialized", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.GitFlow.Initialized
+	})
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionGitFlowStart, FlowKind: model.FlowFeature})
+	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{Text: "keep-tag"})
+	h.await(t, "started feature", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.SelectedRepo.Branch == "feature/keep-tag"
+	})
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionGitFlowFinish, FlowKind: model.FlowFeature, FlowName: "keep-tag", Target: local("feature/keep-tag")})
+	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{Option: false, CreateTag: false})
+	h.await(t, "finished feature without deleting branch", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.SelectedRepo.Branch == "develop"
+	})
+	if !h.Snapshot().Config.UI.GitFlowFinishCreateTag {
+		t.Fatal("finishing a feature branch must not overwrite GitFlowFinishCreateTag")
+	}
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionGitFlowStart, FlowKind: model.FlowRelease})
+	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{Text: "1.0.0"})
+	h.await(t, "started release", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.SelectedRepo.Branch == "release/1.0.0"
+	})
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionGitFlowFinish, FlowKind: model.FlowRelease, FlowName: "1.0.0", Target: local("release/1.0.0")})
+	h.act.SubmitActionDialog(h.Snapshot().ActionDialog.ID, views.ActionInput{Option: false, CreateTag: false})
+	h.await(t, "finished release without deleting or tagging", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.SelectedRepo.Branch == "develop"
+	})
+
+	h.mu.Lock()
+	h.flushSettingsLocked()
+	cfgPath := h.cfgPath
+	h.mu.Unlock()
+
+	saved, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if saved.UI.MergeStrategy != "no_ff" || saved.UI.NewBranchCheckout || !saved.UI.SaveStashIncludeUntracked ||
+		!saved.UI.CreateTagPush || saved.UI.CreateWorktreeNewBranch || saved.UI.GitFlowFinishDeleteBranch || saved.UI.GitFlowFinishCreateTag {
+		t.Fatalf("persisted remembered defaults = %+v", saved.UI)
+	}
+
+	// Verify fresh Controller restart hydrates all remembered preferences.
+	bus2 := eventbus.New()
+	svcs2 := app.NewServices(saved, bus2)
+	ctrl2 := newControllerWithServices(saved, bus2, svcs2, cfgPath, nil, nil)
+	defer ctrl2.Close()
+	vm2 := ctrl2.Snapshot()
+	if vm2.MergeStrategy != model.MergeNoFF || vm2.Config.UI != saved.UI {
+		t.Fatalf("restarted controller did not hydrate defaults: merge=%q ui=%+v", vm2.MergeStrategy, vm2.Config.UI)
 	}
 }

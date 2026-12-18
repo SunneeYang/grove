@@ -620,7 +620,7 @@ func evaluateBranchDrop(vm *ViewModel, source, target model.BranchInfo, act Acti
 	blocked := actionsBlocked(vm)
 	dirty := len(vm.Changes) != 0 || checkedOutDirty(*vm)
 	current := checkedOutBranch(*vm)
-	check := func(branch model.BranchInfo, remoteTip string, available bool, actionTitle string) branchDropOption {
+	check := func(branch model.BranchInfo, remoteTip string, available, allowDirtyFF, ffOnlyDefault bool, actionTitle string) branchDropOption {
 		if !available {
 			return branchDropOption{disabled: true, tooltip: actionTitle}
 		}
@@ -633,17 +633,27 @@ func evaluateBranchDrop(vm *ViewModel, source, target model.BranchInfo, act Acti
 		case held != "":
 			return branchDropOption{disabled: true, subtitle: "Checked out in " + remotepath.Base(held), tooltip: "Checked out in " + held}
 		case branch.Name != current && dirty:
+			if allowDirtyFF {
+				return branchDropOption{warn: true, subtitle: "Dirty tree — Fast-Forward Only", tooltip: "Working tree has uncommitted changes — only Fast-Forward Only is available without switching to '" + branch.Name + "'"}
+			}
+			if ffOnlyDefault {
+				return branchDropOption{subtitle: "Fast-forwards without switching", tooltip: actionTitle + " (fast-forwards '" + branch.Name + "' without switching)"}
+			}
 			return branchDropOption{disabled: true, warn: true, subtitle: "Commit or stash changes first", tooltip: "Working tree has uncommitted changes — commit or stash before switching to '" + branch.Name + "'"}
 		case branch.Name != current:
+			if ffOnlyDefault {
+				return branchDropOption{subtitle: "Fast-forwards without switching", tooltip: actionTitle + " (fast-forwards '" + branch.Name + "' without switching)"}
+			}
 			return branchDropOption{subtitle: "Switches to " + branch.Name, tooltip: actionTitle + " (switches to '" + branch.Name + "')"}
 		default:
 			return branchDropOption{tooltip: actionTitle}
 		}
 	}
-	mergeOpt = check(target, "Cannot merge into a remote-tracking branch", act.MergeBranchInto != nil,
-		"Merge '"+source.Name+"' into '"+target.Name+"'")
+	mergeFFOnly := vm.defaultMergeStrategy() == model.MergeFFOnly
+	mergeOpt = check(target, "Cannot merge into a remote-tracking branch", act.OpenActionDialog != nil || act.MergeBranchInto != nil,
+		act.OpenActionDialog != nil, mergeFFOnly, "Merge '"+source.Name+"' into '"+target.Name+"'")
 	rebaseOpt = check(source, "Cannot rebase a remote-tracking branch", act.RebaseBranchOnto != nil,
-		"Rebase '"+source.Name+"' onto '"+target.Name+"'")
+		false, false, "Rebase '"+source.Name+"' onto '"+target.Name+"'")
 	return mergeOpt, rebaseOpt
 }
 
@@ -667,11 +677,15 @@ func branchDropPopover(anchor ui.Element, dropOpen *ui.Signal[bool], dropPrompt 
 			return r
 		})
 		runMerge := func() bool {
-			if mergeOpt.Get().disabled || act.MergeBranchInto == nil {
+			if mergeOpt.Get().disabled || (act.OpenActionDialog == nil && act.MergeBranchInto == nil) {
 				return false
 			}
 			closePopover()
-			act.MergeBranchInto(a.FullRef, b.FullRef)
+			if act.OpenActionDialog != nil {
+				act.OpenActionDialog(ActionDialog{Kind: ActionMerge, Source: a, Target: b})
+			} else {
+				act.MergeBranchInto(a.FullRef, b.FullRef)
+			}
 			return true
 		}
 		runRebase := func() bool {
@@ -729,7 +743,7 @@ func branchDropPopover(anchor ui.Element, dropOpen *ui.Signal[bool], dropPrompt 
 				s.Shadow(func() []s.BoxShadow { return cardShadowFor(palette()) }),
 				s.Overflow(s.Clip), popoverPanelTransition(),
 			)
-		mergeBtn = branchDropRow(palette, "Merge", "→", "M", a.Name, b.Name, "Merge '"+a.Name+"' into '"+b.Name+"'", vecMerge, mergeOpt.Get, mergeFocused, func() { runMerge() })
+		mergeBtn = branchDropRow(palette, "Merge…", "→", "M", a.Name, b.Name, "Merge '"+a.Name+"' into '"+b.Name+"'", vecMerge, mergeOpt.Get, mergeFocused, func() { runMerge() })
 		rebaseBtn = branchDropRow(palette, "Rebase", "onto", "R", a.Name, b.Name, "Rebase '"+a.Name+"' onto '"+b.Name+"'", vecRebase, rebaseOpt.Get, rebaseFocused, func() { runRebase() })
 	}, ui.Placement{Side: ui.SideRight, Align: s.Start, Offset: 6, EdgeMargin: 8})
 }
@@ -1064,6 +1078,15 @@ func explorerRef(palette func() theme.Palette, read func() *ViewModel, row explo
 	})
 }
 
+func currentBranchInfo(vm *ViewModel, current string) model.BranchInfo {
+	for _, br := range vm.Branches {
+		if !br.IsRemote && br.Name == current {
+			return br
+		}
+	}
+	return model.BranchInfo{Name: current, FullRef: "refs/heads/" + current, IsCurrent: true}
+}
+
 func explorerBranchMenu(menu *ui.Menu, vm *ViewModel, b model.BranchInfo, act Actions, copyName func()) {
 	blocked := actionsBlocked(vm)
 	current, held := checkedOutBranch(*vm), branchWorktree(*vm, b)
@@ -1088,8 +1111,18 @@ func explorerBranchMenu(menu *ui.Menu, vm *ViewModel, b model.BranchInfo, act Ac
 				OnClick(func() { act.FastForwardUpstream() })
 			menu.Item("Rebase " + name + " onto " + upstream).Disabled(blocked || act.RebaseBranch == nil).
 				OnClick(func() { act.RebaseBranch(upstreamRef) })
-			menu.Item("Merge " + upstream + " into " + name).Disabled(blocked || act.MergeBranch == nil).
-				OnClick(func() { act.MergeBranch(upstreamRef, false) })
+			menu.Item("Merge " + upstream + " into " + name + "…").Disabled(blocked || (act.OpenActionDialog == nil && act.MergeBranch == nil)).
+				OnClick(func() {
+					if act.OpenActionDialog != nil {
+						act.OpenActionDialog(ActionDialog{
+							Kind:   ActionMerge,
+							Source: model.BranchInfo{Name: b.Upstream, FullRef: upstreamRef, IsRemote: strings.HasPrefix(upstreamRef, "refs/remotes/")},
+							Target: b,
+						})
+					} else {
+						act.MergeBranch(upstreamRef, false)
+					}
+				})
 		}
 		menu.Separator()
 		push()
@@ -1120,10 +1153,16 @@ func explorerBranchMenu(menu *ui.Menu, vm *ViewModel, b model.BranchInfo, act Ac
 	}
 	menu.Separator()
 	if !active {
-		menu.Item("Fast-Forward " + currentLabel + " to " + name).Disabled(blocked || act.FastForwardBranch == nil).
+		menu.Item("Fast-Forward " + currentLabel + " to " + name).Disabled(blocked || current == "" || act.FastForwardBranch == nil).
 			OnClick(func() { act.FastForwardBranch(b.FullRef) })
-		menu.Item("Merge " + name + " into " + currentLabel).Disabled(blocked || current == "" || act.MergeBranch == nil).
-			OnClick(func() { act.MergeBranch(b.FullRef, false) })
+		menu.Item("Merge " + name + " into " + currentLabel + "…").Disabled(blocked || current == "" || (act.OpenActionDialog == nil && act.MergeBranch == nil)).
+			OnClick(func() {
+				if act.OpenActionDialog != nil {
+					act.OpenActionDialog(ActionDialog{Kind: ActionMerge, Source: b, Target: currentBranchInfo(vm, current)})
+				} else {
+					act.MergeBranch(b.FullRef, false)
+				}
+			})
 		menu.Item("Rebase " + currentLabel + " onto " + name).Disabled(blocked || current == "" || act.RebaseBranch == nil).
 			OnClick(func() { act.RebaseBranch(b.FullRef) })
 		menu.Separator()
