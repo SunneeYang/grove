@@ -367,7 +367,7 @@ func (m *app) diffActions() []paletteAction {
 			add("Expand nearest context gap", "e")
 			add("Expand all context gaps", "+")
 		}
-		if len(s.expandedGaps) > 0 {
+		if len(s.expandedGaps) > 0 || s.fullFile {
 			add("Collapse expanded context gaps", "-")
 		}
 	}

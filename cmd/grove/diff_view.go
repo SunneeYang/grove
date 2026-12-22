@@ -19,6 +19,7 @@ import (
 
 type diffCanvas struct {
 	enhancing, previewApplied                           bool
+	fullFile                                            bool
 	visibleHunks                                        []int
 	hiddenHunks                                         int
 	expandedGaps                                        map[int]int
@@ -114,12 +115,22 @@ func contextLine(lines []string, tokens [][]model.HighlightToken, i int) model.D
 	return l
 }
 
-func (s *stageState) appendContext(g contextGap) {
+func (s *stageState) isHunkHeaderRow(i int) bool {
+	if s.splitDiff() {
+		return i >= 0 && i < len(s.splitRows) && s.splitRows[i].header != ""
+	}
+	return i >= 0 && i < len(s.lines) && s.lines[i].Kind == model.DiffMeta && strings.HasPrefix(s.lines[i].Text, "@@ ")
+}
+
+func (s *stageState) appendContext(g contextGap) bool {
 	if g.count() == 0 {
-		return
+		return true
 	}
 	p := &s.patch
 	shown := min(g.count(), s.expandedGaps[g.id])
+	if s.fullFile {
+		shown = g.count()
+	}
 	for i := range shown {
 		var old, next model.DiffLine
 		if i < g.oldCount {
@@ -142,7 +153,9 @@ func (s *stageState) appendContext(g contextGap) {
 		s.gaps[len(s.lines)], s.splitGaps[len(s.splitRows)] = g, g
 		s.lines = append(s.lines, model.DiffLine{Kind: model.DiffMeta})
 		s.splitRows = append(s.splitRows, splitRow{})
+		return false
 	}
+	return true
 }
 
 // A gap covers only real context between original hunks, even when a hunk is filtered out.
@@ -180,30 +193,44 @@ func (m *app) rebuildDiffRows() {
 	s.visibleHunks = make([]int, 0, estVisible)
 	oldEnd, newEnd := 0, 0
 	source := len(s.patch.OldLines) > 0 || len(s.patch.NewLines) > 0
-	gap := func(id, old, next int) {
-		old = min(old, len(s.patch.OldLines))
-		next = min(next, len(s.patch.NewLines))
-		s.appendContext(contextGap{id, oldEnd, newEnd, max(0, old-oldEnd), max(0, next-newEnd)})
+	gap := func(id, old, next int) bool {
+		oldClamped := min(old, len(s.patch.OldLines))
+		nextClamped := min(next, len(s.patch.NewLines))
+		filled := s.appendContext(contextGap{id, oldEnd, newEnd, max(0, oldClamped-oldEnd), max(0, nextClamped-newEnd)})
+		return filled && old <= len(s.patch.OldLines) && next <= len(s.patch.NewLines)
 	}
+	skippedHidden := false
 	for i, h := range s.patch.Hunks {
 		old, next := hunkBefore(h.OldStart, h.OldCount), hunkBefore(h.NewStart, h.NewCount)
 		if hidden[i] {
 			s.hiddenHunks++
+			skippedHidden = true
 		} else {
+			gapFilled := old == oldEnd && next == newEnd
 			if source {
-				gap(i, old, next)
+				gapFilled = gap(i, old, next)
 			}
+			if skippedHidden && old == oldEnd && next == newEnd {
+				gapFilled = false
+			}
+			skippedHidden = false
 			header := h.Header
 			if h.Scope != "" && !strings.Contains(header, h.Scope) {
 				header += " " + h.Scope
 			}
-			s.visibleHunks = append(s.visibleHunks, i)
-			s.hunks, s.splitMarks = append(s.hunks, len(s.lines)), append(s.splitMarks, len(s.splitRows))
-			s.lines = append(s.lines, model.DiffLine{Kind: model.DiffMeta, Text: header})
+			lineStart, splitStart := len(s.lines), len(s.splitRows)
+			// Omit hunk separators in full-file view once preceding lines are continuous.
+			if !s.fullFile || !gapFilled {
+				s.lines = append(s.lines, model.DiffLine{Kind: model.DiffMeta, Text: header})
+				s.splitRows = append(s.splitRows, splitRow{header: header, hunk: i})
+			}
 			s.lines = append(s.lines, h.Lines...)
-			s.splitRows = append(s.splitRows, splitRow{header: header, hunk: i})
 			for _, pair := range splitDiffLines(h.Lines) {
 				s.splitRows = append(s.splitRows, splitRow{pair: pair})
+			}
+			if len(s.lines) > lineStart && len(s.splitRows) > splitStart {
+				s.visibleHunks = append(s.visibleHunks, i)
+				s.hunks, s.splitMarks = append(s.hunks, lineStart), append(s.splitMarks, splitStart)
 			}
 		}
 		oldEnd, newEnd = old+h.OldCount, next+h.NewCount
@@ -521,19 +548,33 @@ func (m *app) setAllGaps(expand bool) {
 		if s.expandedGaps == nil {
 			s.expandedGaps = make(map[int]int)
 		}
+		oldOffset := s.offset
+		beforeMarks := slices.Clone(s.marks())
+		beforeHeaders := make([]bool, len(beforeMarks))
+		for i, mark := range beforeMarks {
+			beforeHeaders[i] = s.isHunkHeaderRow(mark)
+		}
 		shift := 0
 		for row, gap := range s.activeGaps() {
-			if row < s.offset {
+			if row < oldOffset {
 				shift += max(0, gap.count()-s.expandedGaps[gap.id]-1)
 			}
 			s.expandedGaps[gap.id] = gap.count()
 		}
-		s.offset += shift
+		s.fullFile = true
 		m.rebuildDiffRows()
+		afterMarks := s.marks()
+		for i, mark := range beforeMarks {
+			if mark < oldOffset && beforeHeaders[i] && i < len(afterMarks) && !s.isHunkHeaderRow(afterMarks[i]) {
+				shift--
+			}
+		}
+		m.setPatchOffset(oldOffset + shift)
 		return
 	}
 	before := s.marks()
 	oldOffset := s.offset
+	s.fullFile = false
 	clear(s.expandedGaps)
 	m.rebuildDiffRows()
 	m.clampDiffHorizontal()
@@ -1115,8 +1156,9 @@ func (m *app) renderDiffRow(i, w int) string {
 		}
 	}
 	hi, head := slices.BinarySearch(s.marks(), i)
-	active := head && s.visibleHunks[hi] == s.hunk
-	if head && !active {
+	isHeader := head && s.isHunkHeaderRow(i)
+	active := isHeader && s.visibleHunks[hi] == s.hunk
+	if isHeader && !active {
 		styles.DiffHunkRange = styles.DiffHunkHeader
 	}
 	hint := ""

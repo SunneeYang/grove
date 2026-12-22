@@ -318,24 +318,36 @@ export function SemanticAstLens({
     const built: RenderRow[] = [];
     const marks: OverviewMark[] = [];
     let hidden = 0;
+    let skippedHidden = false;
     let prevOldEnd = 1;
     let prevNewEnd = 1;
 
     hunks.forEach((hunk, hunkIdx) => {
       if (options.hideFormatting && fmtHunks.has(hunkIdx)) {
         hidden++;
+        skippedHidden = true;
         return;
       }
       if (options.hideComments && cmtHunks.has(hunkIdx)) {
         hidden++;
+        skippedHidden = true;
         return;
       }
 
+      const nextOld =
+        hunk.OldCount === 0 && hunk.OldStart > 0 ? hunk.OldStart + 1 : Math.max(1, hunk.OldStart);
+      const nextNew =
+        hunk.NewCount === 0 && hunk.NewStart > 0 ? hunk.NewStart + 1 : Math.max(1, hunk.NewStart);
+      const oldGap = nextOld - prevOldEnd;
+      const newGap = nextNew - prevNewEnd;
       const gapCount = hunk.NewStart - prevNewEnd;
+      let gapFilled = oldGap === 0 && newGap === 0;
       if (gapCount > 0 && diff.NewLines && diff.NewLines.length > 0) {
         const gapId = `gap-${hunkIdx}`;
         const expanded = expandedGaps[gapId] ?? 0;
-        const showLines = Math.min(expanded, gapCount);
+        const expandAll =
+          options.fullFile && oldGap === newGap && nextNew <= diff.NewLines.length + 1;
+        const showLines = expandAll ? gapCount : Math.min(expanded, gapCount);
         for (let i = 0; i < showLines; i++) {
           const nl = prevNewEnd + i;
           const ol = prevOldEnd + i;
@@ -358,11 +370,21 @@ export function SemanticAstLens({
             count: remaining,
           });
           marks.push(null);
+        } else if (expandAll) {
+          gapFilled = true;
         }
       }
 
-      built.push({ kind: 'hunk', hunkIdx, hunk });
-      marks.push(null);
+      if (skippedHidden) {
+        gapFilled = false;
+        skippedHidden = false;
+      }
+
+      // Omit hunk separators in Full File mode when preceding lines are continuous.
+      if (!options.fullFile || !gapFilled) {
+        built.push({ kind: 'hunk', hunkIdx, hunk });
+        marks.push(null);
+      }
       if (options.sideBySide) {
         const lines = hunk.Lines;
         let i = 0;
@@ -402,8 +424,8 @@ export function SemanticAstLens({
         });
       }
 
-      prevOldEnd = hunk.OldStart + Math.max(hunk.OldCount, 0);
-      prevNewEnd = hunk.NewStart + Math.max(hunk.NewCount, 0);
+      prevOldEnd = nextOld + Math.max(hunk.OldCount, 0);
+      prevNewEnd = nextNew + Math.max(hunk.NewCount, 0);
     });
 
     return { rows: built, hiddenCount: hidden, overviewMarks: marks };
@@ -414,6 +436,7 @@ export function SemanticAstLens({
     options.hideFormatting,
     options.hideComments,
     options.sideBySide,
+    options.fullFile,
     fmtHunks,
     cmtHunks,
     expandedGaps,
@@ -748,7 +771,7 @@ export function SemanticAstLens({
   useLayoutEffect(() => {
     virtualizer.measure();
     syncMinimapThumb();
-  }, [options.wordWrap, options.sideBySide, dataMode, virtualizer, syncMinimapThumb]);
+  }, [options.wordWrap, options.sideBySide, options.fullFile, dataMode, virtualizer, syncMinimapThumb]);
 
   useLayoutEffect(() => {
     syncMinimapThumb();

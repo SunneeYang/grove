@@ -248,13 +248,46 @@ func TestFlattenDiffRowsGapsExpansionAndValidation(t *testing.T) {
 		t.Fatalf("expanded middle gap ctx=%d gap=%+v, want ctx=3 remain=2 start=9", ctxCount, midGap)
 	}
 
-	// FullFile mode expands all gaps with zero remaining gap rows.
-	full := FlattenDiffRows(diff, false, DiffFilters{}, DiffContextState{FullFile: true}, nil)
-	if full.GapCount != 0 {
-		t.Fatalf("FullFile GapCount = %d, want 0", full.GapCount)
+	// FullFile mode expands all gaps with zero remaining gap rows and omits continuous hunk dividers.
+	for _, split := range []bool{false, true} {
+		full := FlattenDiffRows(diff, split, DiffFilters{}, DiffContextState{FullFile: true}, nil)
+		if full.GapCount != 0 {
+			t.Fatalf("FullFile (split=%v) GapCount = %d, want 0", split, full.GapCount)
+		}
+		for i, r := range full.Rows {
+			if r.Kind == DiffRowHunk {
+				t.Fatalf("FullFile (split=%v) emitted unexpected DiffRowHunk at row %d: %+v", split, i, r)
+			}
+		}
+		wantRowKind := DiffRowUnified
+		if split {
+			wantRowKind = DiffRowSplit
+		}
+		if len(full.Hunks) != 2 {
+			t.Fatalf("FullFile (split=%v) len(Hunks) = %d, want 2", split, len(full.Hunks))
+		}
+		for i, idx := range full.Hunks {
+			if idx < 0 || idx >= len(full.Rows) || full.Rows[idx].Kind != wantRowKind || full.Rows[idx].Hunk != i {
+				t.Fatalf("FullFile (split=%v) Hunks[%d]=%d -> %+v, want kind=%v hunk=%d", split, i, idx, full.Rows[idx], wantRowKind, i)
+			}
+		}
 	}
 
-	// IgnoreWhitespace requires full equality across gap interior; differing middle line suppresses the gap.
+	// FullFile keeps DiffRowHunk as a discontinuity marker when source lines are unavailable.
+	noSources := &model.FileDiff{Hunks: diff.Hunks}
+	partialFull := FlattenDiffRows(noSources, false, DiffFilters{}, DiffContextState{FullFile: true}, nil)
+	hunkRows := 0
+	for _, r := range partialFull.Rows {
+		if r.Kind == DiffRowHunk {
+			hunkRows++
+		}
+	}
+	if hunkRows != 2 {
+		t.Fatalf("FullFile without sources DiffRowHunk count = %d, want 2", hunkRows)
+	}
+
+	// IgnoreWhitespace requires full equality across gap interior; differing middle line suppresses the gap
+	// and preserves DiffRowHunk in FullFile mode so the skipped lines are not silently hidden.
 	mismatchOld := slices.Clone(oldLines)
 	mismatchOld[2] = "different-middle"
 	wsDiff := &model.FileDiff{
@@ -273,6 +306,30 @@ func TestFlattenDiffRowsGapsExpansionAndValidation(t *testing.T) {
 		if r.Kind == DiffRowGap && r.GapEdge == GapEdgeTop {
 			t.Fatalf("expected top gap to be rejected under IgnoreWhitespace interior mismatch")
 		}
+	}
+	wsFull := FlattenDiffRows(wsDiff, false, DiffFilters{}, DiffContextState{FullFile: true}, nil)
+	if len(wsFull.Rows) == 0 || wsFull.Rows[0].Kind != DiffRowHunk {
+		t.Fatalf("expected FullFile to retain DiffRowHunk when IgnoreWhitespace rejects preceding gap, rows=%+v", wsFull.Rows)
+	}
+
+	// FullFile retains DiffRowHunk when an immediately preceding hidden hunk creates a line discontinuity.
+	hiddenAdj := &model.FileDiff{
+		OldLines: oldLines,
+		NewLines: newLines,
+		Structure: &model.StructuralDiff{
+			FormattingHunks: []int{0},
+		},
+		Hunks: []model.DiffHunk{
+			{
+				OldStart: 1, OldCount: 5, NewStart: 1, NewCount: 5,
+				Lines: []model.DiffLine{{Kind: model.DiffContext, OldLine: 1, NewLine: 1, Text: oldLines[0]}},
+			},
+			diff.Hunks[0], // starts at line 6, directly adjacent to hidden hunk 0
+		},
+	}
+	hiddenFull := FlattenDiffRows(hiddenAdj, false, DiffFilters{Formatting: true}, DiffContextState{FullFile: true}, nil)
+	if len(hiddenFull.Rows) == 0 || hiddenFull.Rows[0].Kind != DiffRowHunk {
+		t.Fatalf("expected FullFile to retain DiffRowHunk after adjacent hidden hunk, rows=%+v", hiddenFull.Rows)
 	}
 }
 

@@ -940,7 +940,7 @@ func (m *app) diffHints() []keyHint {
 	if len(s.moves()) > 0 {
 		hints = append(hints, keyHint{"m", "moved"})
 	}
-	if len(s.activeGaps()) > 0 || len(s.expandedGaps) > 0 {
+	if len(s.activeGaps()) > 0 || len(s.expandedGaps) > 0 || s.fullFile {
 		hints = append(hints, keyHint{"e/+/-", "context"})
 	}
 	return append(hints, keyHint{"V", "split"}, keyHint{"←/→", "pan"}, keyHint{"^", "reset"}, keyHint{"z", "zoom"}, keyHint{"Tab", "files"})

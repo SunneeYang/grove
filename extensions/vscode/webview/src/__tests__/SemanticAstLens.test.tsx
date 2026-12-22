@@ -946,4 +946,63 @@ describe('SemanticAstLens', () => {
       Range.prototype.getBoundingClientRect = origGetRect;
     }
   });
+
+  it('omits hunk headers in fullFile mode when lines are continuous and keeps them on discontinuities', () => {
+    const continuousDiff: FileDiff = {
+      Kind: 'text',
+      Path: 'src/full.ts',
+      NewLines: ['const line1 = 1;', 'const line2 = 2;', 'const line3 = 3;', 'const line4 = 4;'],
+      Hunks: [
+        {
+          Header: '@@ -1,1 +1,1 @@',
+          OldStart: 1,
+          OldCount: 1,
+          NewStart: 1,
+          NewCount: 1,
+          Lines: [{ Kind: 'addition', Text: 'const line1 = 1;', OldLine: 0, NewLine: 1 }],
+        },
+        {
+          Header: '@@ -4,1 +4,1 @@',
+          OldStart: 4,
+          OldCount: 1,
+          NewStart: 4,
+          NewCount: 1,
+          Lines: [{ Kind: 'addition', Text: 'const line4 = 4;', OldLine: 0, NewLine: 4 }],
+        },
+      ],
+    };
+
+    const { container, rerender } = render(
+      <Harness diff={continuousDiff} initial={{ fullFile: true }} />,
+    );
+    expect(container.querySelectorAll('.g-hunk-header')).toHaveLength(0);
+    expect(screen.getByText('const line2 = 2;')).toBeTruthy();
+    expect(screen.getByText('const line4 = 4;')).toBeTruthy();
+
+    // Without NewLines to bridge the gap, hunk headers remain as discontinuity markers.
+    const noSourcesDiff: FileDiff = {
+      ...continuousDiff,
+      NewLines: undefined,
+    };
+    rerender(
+      <SemanticAstLens
+        repoPath="/repos/grove"
+        target={{ filePath: noSourcesDiff.Path, staged: false }}
+        diff={noSourcesDiff}
+        options={{
+          ignoreWhitespace: false,
+          showInvisibles: false,
+          wordWrap: false,
+          contextLines: 3,
+          fullFile: true,
+          sideBySide: false,
+          hideFormatting: false,
+          hideComments: false,
+        }}
+        onUpdateOptions={vi.fn()}
+      />,
+    );
+    expect(container.querySelectorAll('.g-hunk-header')).toHaveLength(1);
+    expect(container.querySelector('.g-hunk-header')?.textContent).toContain('@@ -4,1 +4,1 @@');
+  });
 });

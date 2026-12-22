@@ -354,6 +354,19 @@ func TestV24BGapAndMinimapMouse(t *testing.T) {
 		if len(s.activeGaps()) != 0 || len(s.visibleHunks) != 2 {
 			t.Fatal("expand all lost hunk mapping")
 		}
+		for i := range m.patchLineCount() {
+			if s.isHunkHeaderRow(i) {
+				t.Fatalf("expand all kept hunk header at row %d (split=%v)", i, split)
+			}
+		}
+		m.setPatchOffset(s.marks()[0])
+		if got := ansi.Strip(m.renderDiffRow(s.marks()[0], 80)); strings.Contains(got, "@@ ") || strings.Contains(got, "Stage Hunk") {
+			t.Fatalf("expand all rendered hunk header/hint on code row (split=%v): %q", split, got)
+		}
+		keys(t, m, "}")
+		if s.hunk != 1 || s.offset != s.marks()[1] {
+			t.Fatalf("hunk jump in expand-all failed: split=%v hunk=%d offset=%d want=%d", split, s.hunk, s.offset, s.marks()[1])
+		}
 		r := rect{w: 48, h: 12}
 		layout := m.textDiffLayout(r.w, r.h, 2)
 		if !layout.minimap || layout.codeW != 47 || m.textDiffLayout(47, r.h, 2).minimap {
@@ -366,6 +379,9 @@ func TestV24BGapAndMinimapMouse(t *testing.T) {
 		keys(t, m, "-")
 		if len(s.expandedGaps) != 0 || len(s.activeGaps()) != 2 {
 			t.Fatal("collapse did not restore gaps")
+		}
+		if !s.isHunkHeaderRow(s.marks()[0]) || !s.isHunkHeaderRow(s.marks()[1]) {
+			t.Fatalf("collapse did not restore hunk headers (split=%v)", split)
 		}
 		m.setPatchOffset(0)
 		r.w = 80
