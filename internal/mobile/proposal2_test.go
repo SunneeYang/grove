@@ -204,10 +204,23 @@ func TestPeerStashesAndStashAndSwitch(t *testing.T) {
 	if s.Target.Branch != "main" {
 		t.Fatalf("dirty Switch changed branch to %q", s.Target.Branch)
 	}
-	a.StashAndSwitch(s.Target, "other")
+	a.StashAndSwitch(s.Target, "other", false)
 	s = idle(t, c, false)
 	if s.Target.Branch != "other" || len(s.Changes) != 0 || len(s.Stashes) != 1 {
-		t.Fatalf("StashAndSwitch failed: branch=%q changes=%d stashes=%d", s.Target.Branch, len(s.Changes), len(s.Stashes))
+		t.Fatalf("StashAndSwitch(reapply=false) failed: branch=%q changes=%d stashes=%d", s.Target.Branch, len(s.Changes), len(s.Stashes))
+	}
+
+	// Reapply=true stashes, switches, pops cleanly, and leaves existing stash untouched.
+	f.put("carry.txt", "carry across branch\n")
+	a.Refresh(f.key.HostID)
+	s = idle(t, c, false)
+	a.StashAndSwitch(s.Target, "main", true)
+	s = idle(t, c, false)
+	if s.Target.Branch != "main" || len(s.Changes) != 1 || len(s.Stashes) != 1 {
+		t.Fatalf("StashAndSwitch(reapply=true) failed: branch=%q changes=%d stashes=%d", s.Target.Branch, len(s.Changes), len(s.Stashes))
+	}
+	if data, err := os.ReadFile(filepath.Join(f.repo, "carry.txt")); err != nil || string(data) != "carry across branch\n" {
+		t.Fatalf("reapplied carry.txt = %q, err = %v", data, err)
 	}
 }
 

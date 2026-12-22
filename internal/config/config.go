@@ -129,6 +129,7 @@ type UIConfig struct {
 	MergeStrategy             string  `toml:"merge_strategy,omitempty"`
 	CreateTagPush             bool    `toml:"create_tag_push,omitempty"`
 	SaveStashIncludeUntracked bool    `toml:"save_stash_include_untracked,omitempty"`
+	StashSwitchReapply        bool    `toml:"stash_switch_reapply"`
 	NewBranchCheckout         bool    `toml:"new_branch_checkout"`
 	CreateWorktreeNewBranch   bool    `toml:"create_worktree_new_branch"`
 	GitFlowFinishDeleteBranch bool    `toml:"gitflow_finish_delete_branch"`
@@ -188,7 +189,7 @@ func Default() *Config {
 		UI: UIConfig{
 			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date", RepoSort: RepoSortGroup,
 			DiffMode: DiffAuto, PullStrategy: "rebase", MergeStrategy: "default",
-			NewBranchCheckout: true, CreateWorktreeNewBranch: true,
+			StashSwitchReapply: true, NewBranchCheckout: true, CreateWorktreeNewBranch: true,
 			GitFlowFinishDeleteBranch: true, GitFlowFinishCreateTag: true,
 			FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
 			WorkspaceWidth: WorkspaceDefaultWidth, RepoNavWidth: RepoNavDefaultWidth,

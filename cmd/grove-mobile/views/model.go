@@ -191,6 +191,7 @@ type RestorableState struct {
 	ImageMode          *ui.Signal[int] // 0=onion, 1=side-by-side, 2=pixel
 	ImageOpacity       *ui.Signal[float64]
 	BiometricForDanger *ui.Signal[bool]
+	StashSwitchReapply *ui.Signal[bool]
 }
 
 // UIState holds view/navigation/draft state (referencing RestorableState's signals)
@@ -220,6 +221,7 @@ type UIState struct {
 	ImageMode          *ui.Signal[int]
 	ImageOpacity       *ui.Signal[float64]
 	BiometricForDanger *ui.Signal[bool]
+	StashSwitchReapply *ui.Signal[bool]
 
 	// Transient layout, drawer, history, refs, and diff view state (NOT persisted)
 	OnSaveLastRepo          func(app.RepoKey) error
@@ -379,6 +381,7 @@ func NewUIState(dark bool) *UIState {
 		ImageMode:          ui.NewSignal(0),
 		ImageOpacity:       ui.NewSignal(0.65),
 		BiometricForDanger: ui.NewSignal(false),
+		StashSwitchReapply: ui.NewSignal(true),
 	}
 	return &UIState{
 		persisted:          persisted,
@@ -403,6 +406,7 @@ func NewUIState(dark bool) *UIState {
 		ImageMode:          persisted.ImageMode,
 		ImageOpacity:       persisted.ImageOpacity,
 		BiometricForDanger: persisted.BiometricForDanger,
+		StashSwitchReapply: persisted.StashSwitchReapply,
 
 		DrawerOpen:            ui.NewSignal(false),
 		AutoSelectGrace:       DefaultAutoSelectGrace,

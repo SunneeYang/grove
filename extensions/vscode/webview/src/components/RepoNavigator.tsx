@@ -129,6 +129,13 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
     target: string;
     contextKey: string;
   } | null>(null);
+  const [stashSwitchPrompt, setStashSwitchPrompt] = useState<{
+    branch: BranchInfo;
+    hostId: string;
+    repoPath: string;
+    contextKey: string;
+  } | null>(null);
+  const [reapplyAfterSwitch, setReapplyAfterSwitch] = useState(true);
   const [dragTarget, setDragTarget] = useState<string | null>(null);
 
   const railRef = useRef<HTMLElement>(null);
@@ -136,12 +143,19 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
   const flowBtnRef = useRef<HTMLButtonElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const dropPromptRef = useRef<HTMLDivElement>(null);
+  const stashSwitchPromptRef = useRef<HTMLDivElement>(null);
   const tagsLoadedKeyRef = useRef<string>('');
 
   useDismiss(flowMenuOpen, () => setFlowMenuOpen(false), flowMenuRef);
   useDismiss(Boolean(contextMenu), () => setContextMenu(null), contextMenuRef);
   useDismiss(Boolean(dropPrompt), () => setDropPrompt(null));
   useFocusTrap(Boolean(dropPrompt), dropPromptRef);
+  useDismiss(Boolean(stashSwitchPrompt), () => setStashSwitchPrompt(null));
+  useFocusTrap(Boolean(stashSwitchPrompt), stashSwitchPromptRef);
+
+  useEffect(() => {
+    setStashSwitchPrompt(null);
+  }, [hostId, repoPath]);
 
   useLayoutEffect(() => {
     const el = contextMenuRef.current;
@@ -201,6 +215,81 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
     };
   }, [snapshot?.Branches, snapshot?.Stashes, tags, q]);
 
+  function extractCheckoutOutcome(raw: unknown): CheckoutOutcome | undefined {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const rec = raw as { outcome?: CheckoutOutcome; Kind?: CheckoutOutcome['Kind'] };
+    return rec.outcome ?? (rec.Kind ? (rec as CheckoutOutcome) : undefined);
+  }
+
+  async function confirmStashSwitch() {
+    const prompt = stashSwitchPrompt;
+    if (!prompt) return;
+    setStashSwitchPrompt(null);
+    const isSameContext = () => {
+      const cur = getWorkbenchState();
+      return makeContextKey(cur.hostId, cur.repoPath, cur.worktreePath) === prompt.contextKey;
+    };
+    if (!isSameContext()) return;
+    const reapply = reapplyAfterSwitch;
+    patchWorkbenchState({ stashSwitchReapply: reapply });
+    try {
+      const retryRaw = await rpc('branch.stashAndSwitch', {
+        hostId: prompt.hostId,
+        repoPath: prompt.repoPath,
+        target: prompt.branch.Name,
+        reapplyStash: reapply,
+      });
+      if (!isSameContext()) return;
+      const retryOutcome = extractCheckoutOutcome(retryRaw);
+      if (retryOutcome?.Kind === 'held_by_worktree') {
+        notify(
+          'warn',
+          `Branch '${prompt.branch.Name}' is already checked out`,
+          retryOutcome.WorktreePath ? `Held by worktree: ${retryOutcome.WorktreePath}` : undefined,
+        );
+        return;
+      }
+      if (retryOutcome?.Kind === 'needs_stash') {
+        notify('warn', `Cannot switch to ${prompt.branch.Name}`, 'Working tree still has uncommitted changes.');
+        return;
+      }
+      if (retryOutcome?.HasConflicts) {
+        notify(
+          'warn',
+          `Switched to ${prompt.branch.Name} with stash conflicts`,
+          retryOutcome.ReapplyError || 'Resolve conflicts in Local Changes. Your stash is preserved.',
+        );
+        patchWorkbenchState({
+          mode: 'changes',
+          ...(retryOutcome.ConflictFiles?.[0]
+            ? { selectedTarget: { filePath: retryOutcome.ConflictFiles[0], staged: false } }
+            : {}),
+        });
+        onRefresh();
+        return;
+      }
+      if (retryOutcome?.ReapplyError) {
+        notify('warn', `Switched to ${prompt.branch.Name} (stash preserved)`, retryOutcome.ReapplyError);
+        onRefresh();
+        return;
+      }
+      notify(
+        'info',
+        retryOutcome?.Reapplied
+          ? `Switched to ${prompt.branch.Name} and reapplied changes`
+          : `Stashed changes and switched to ${prompt.branch.Name}`,
+      );
+      onRefresh();
+    } catch (retryErr) {
+      if (!isSameContext()) return;
+      notify(
+        'error',
+        'Stash & switch failed',
+        retryErr instanceof Error ? retryErr.message : String(retryErr),
+      );
+    }
+  }
+
   async function checkoutBranch(branch: BranchInfo) {
     if (branch.IsCurrent) return;
     const originHostId = hostId || 'local';
@@ -210,11 +299,6 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
       const cur = getWorkbenchState();
       return makeContextKey(cur.hostId, cur.repoPath, cur.worktreePath) === originContextKey;
     };
-    const extractOutcome = (raw: unknown): CheckoutOutcome | undefined => {
-      if (!raw || typeof raw !== 'object') return undefined;
-      const rec = raw as { outcome?: CheckoutOutcome; Kind?: CheckoutOutcome['Kind'] };
-      return rec.outcome ?? (rec.Kind ? (rec as CheckoutOutcome) : undefined);
-    };
     const reportHeld = (outcome: CheckoutOutcome) => {
       if (!isSameContext()) return;
       notify(
@@ -223,40 +307,15 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
         outcome.WorktreePath ? `Held by worktree: ${outcome.WorktreePath}` : undefined,
       );
     };
-    const stashAndSwitch = async () => {
+    const openStashSwitchPrompt = () => {
       if (!isSameContext()) return;
-      const ok = await confirmAction(
-        `Working tree has uncommitted changes`,
-        'Stash & Switch',
-        `Stash your local changes and switch to '${branch.Name}'?`,
-      );
-      if (!ok || !isSameContext()) return;
-      try {
-        const retryRaw = await rpc('branch.stashAndSwitch', {
-          hostId: originHostId,
-          repoPath: originRepoPath,
-          target: branch.Name,
-        });
-        if (!isSameContext()) return;
-        const retryOutcome = extractOutcome(retryRaw);
-        if (retryOutcome?.Kind === 'held_by_worktree') {
-          reportHeld(retryOutcome);
-          return;
-        }
-        if (retryOutcome?.Kind === 'needs_stash') {
-          notify('warn', `Cannot switch to ${branch.Name}`, 'Working tree still has uncommitted changes.');
-          return;
-        }
-        notify('info', `Stashed changes and switched to ${branch.Name}`);
-        onRefresh();
-      } catch (retryErr) {
-        if (!isSameContext()) return;
-        notify(
-          'error',
-          'Stash & switch failed',
-          retryErr instanceof Error ? retryErr.message : String(retryErr),
-        );
-      }
+      setReapplyAfterSwitch(getWorkbenchState().stashSwitchReapply);
+      setStashSwitchPrompt({
+        branch,
+        hostId: originHostId,
+        repoPath: originRepoPath,
+        contextKey: originContextKey,
+      });
     };
     try {
       const raw = await rpc('branch.checkout', {
@@ -265,9 +324,9 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
         target: branch.Name,
       });
       if (!isSameContext()) return;
-      const outcome = extractOutcome(raw);
+      const outcome = extractCheckoutOutcome(raw);
       if (outcome?.Kind === 'needs_stash') {
-        await stashAndSwitch();
+        openStashSwitchPrompt();
         return;
       }
       if (outcome?.Kind === 'held_by_worktree') {
@@ -280,7 +339,7 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
       if (!isSameContext()) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.toLowerCase().includes('dirty') || msg.toLowerCase().includes('uncommitted')) {
-        await stashAndSwitch();
+        openStashSwitchPrompt();
         return;
       }
       notify('error', `Checkout failed`, msg);
@@ -356,8 +415,25 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
       if (!ok) return;
     }
     try {
-      await rpc(method, { repoPath, ref: stash.Ref });
-      notify('info', `${method.replace('stash.', 'Stash ')} succeeded`);
+      const res = await rpc(method, { repoPath, ref: stash.Ref });
+      const conflict = getBranchOpConflict(res);
+      if (conflict) {
+        notify('warn', 'Stash applied with merge conflicts (stash preserved)', conflict.detail);
+        patchWorkbenchState({
+          mode: 'changes',
+          ...(conflict.files?.[0]
+            ? { selectedTarget: { filePath: conflict.files[0], staged: false } }
+            : {}),
+        });
+      } else {
+        const msg =
+          method === 'stash.pop'
+            ? `Applied and deleted ${stash.Ref}`
+            : method === 'stash.apply'
+              ? `Applied ${stash.Ref}`
+              : `Dropped ${stash.Ref}`;
+        notify('info', msg);
+      }
       onRefresh();
     } catch (err) {
       notify('error', 'Stash action failed', err instanceof Error ? err.message : String(err));
@@ -718,13 +794,24 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
                 <button
                   type="button"
                   style={{ height: 18, minHeight: 18, fontSize: 10 }}
+                  title="Apply stash and keep it in Stashes"
                   onClick={() => runStashOp('stash.apply', st)}
                 >
                   Apply
                 </button>
                 <button
                   type="button"
+                  style={{ height: 18, minHeight: 18, fontSize: 10 }}
+                  title="Apply stash and delete it if clean (git stash pop)"
+                  aria-label={`Apply & Delete ${st.Ref}`}
+                  onClick={() => runStashOp('stash.pop', st)}
+                >
+                  Apply &amp; Del
+                </button>
+                <button
+                  type="button"
                   style={{ height: 18, minHeight: 18, fontSize: 10, color: 'var(--g-danger)' }}
+                  title="Permanently delete this stash"
                   onClick={() => runStashOp('stash.drop', st)}
                 >
                   Drop
@@ -865,6 +952,58 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
               </>
             );
           })()}
+        </div>
+      ) : null}
+
+      {/* Stash & Switch Confirmation Modal */}
+      {stashSwitchPrompt ? (
+        <div
+          className="g-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Uncommitted Changes"
+          onClick={() => setStashSwitchPrompt(null)}
+        >
+          <div
+            ref={stashSwitchPromptRef}
+            className="g-modal"
+            style={{ maxWidth: 420 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="g-modal-header">
+              <strong>Uncommitted Changes</strong>
+            </div>
+            <div className="g-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="g-mono" style={{ fontSize: 11.5 }}>
+                {currentBranch?.Name || 'HEAD'} → {stashSwitchPrompt.branch.Name}
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={reapplyAfterSwitch}
+                  onChange={(e) => setReapplyAfterSwitch(e.target.checked)}
+                />
+                <span>Reapply changes after switching</span>
+              </label>
+              <div style={{ fontSize: 11.5, color: 'var(--g-fg-2)' }}>
+                {reapplyAfterSwitch
+                  ? 'Local edits (including untracked files) will be stashed, switched, and reapplied. If conflicts occur, the stash is preserved.'
+                  : 'Local edits (including untracked files) will be stashed before switching.'}
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button
+                  type="button"
+                  className="g-btn-secondary"
+                  onClick={() => setStashSwitchPrompt(null)}
+                >
+                  Cancel
+                </button>
+                <button type="button" className="g-btn-primary" onClick={confirmStashSwitch}>
+                  {reapplyAfterSwitch ? 'Stash & Reapply' : 'Stash & Switch'}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       ) : null}
 

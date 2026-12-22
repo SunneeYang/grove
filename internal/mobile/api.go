@@ -116,7 +116,7 @@ type Actions struct {
 	Pull                                       func(target Target, strategy model.PullStrategy)
 	LFSPull                              func(Target, string)
 	Switch, CreateBranch, DeleteBranch   func(Target, string) // create at HEAD, switch separately
-	StashAndSwitch                       func(target Target, branch string)
+	StashAndSwitch                       func(target Target, branch string, reapply bool)
 	SaveStash                            func(target Target, message string, includeUntracked bool)
 	ApplyStash                           func(target Target, index int)
 	PopStash                             func(target Target, index int)

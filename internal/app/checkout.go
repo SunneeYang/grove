@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -30,11 +31,12 @@ type CheckoutPlan struct {
 }
 
 type CheckoutRequest struct {
-	TargetPath string
-	Target     model.BranchInfo
-	BaseRef    string
-	CommitHash string
-	SaveStash  bool
+	TargetPath   string
+	Target       model.BranchInfo
+	BaseRef      string
+	CommitHash   string
+	SaveStash    bool
+	ReapplyStash bool
 }
 
 type CheckoutOutcomeKind string
@@ -46,11 +48,83 @@ const (
 )
 
 type CheckoutOutcome struct {
-	Kind         CheckoutOutcomeKind
-	Detached     bool
-	Label        string
-	WorktreePath string
-	SaveStash    bool
+	Kind          CheckoutOutcomeKind
+	Detached      bool
+	Label         string
+	WorktreePath  string
+	SaveStash     bool
+	Reapplied     bool
+	HasConflicts  bool
+	ConflictFiles []string
+	ReapplyError  string
+}
+
+type StashSnapshot struct {
+	Count   int
+	TopHash string
+}
+
+type StashReapplyResult struct {
+	Created       bool
+	Reapplied     bool
+	HasConflicts  bool
+	ConflictFiles []string
+	Error         string
+}
+
+func SnapshotTopStash(ctx context.Context, stashSvc StashService, target string) (StashSnapshot, error) {
+	if stashSvc == nil {
+		return StashSnapshot{}, errors.ErrUnsupported
+	}
+	items, err := stashSvc.List(ctx, target)
+	if err != nil {
+		return StashSnapshot{}, err
+	}
+	snap := StashSnapshot{Count: len(items)}
+	if len(items) > 0 {
+		snap.TopHash = items[0].Hash
+	}
+	return snap, nil
+}
+
+// ReapplyCreatedStash pops the newest stash only if a new entry was pushed since before.
+func ReapplyCreatedStash(ctx context.Context, branchSvc BranchService, stashSvc StashService, target, label string, before StashSnapshot) StashReapplyResult {
+	if stashSvc == nil {
+		return StashReapplyResult{
+			Created: true,
+			Error:   fmt.Sprintf("Switched to '%s', but stash service is unavailable to reapply saved changes.", label),
+		}
+	}
+	after, err := stashSvc.List(ctx, target)
+	if err != nil {
+		return StashReapplyResult{
+			Created: true,
+			Error:   fmt.Sprintf("Switched to '%s', but could not inspect saved stash to reapply: %v", label, err),
+		}
+	}
+	if len(after) == 0 || (len(after) == before.Count && after[0].Hash == before.TopHash) {
+		return StashReapplyResult{}
+	}
+	ref := after[0].Ref
+	popErr := stashSvc.Pop(ctx, target, ref)
+	if popErr == nil {
+		return StashReapplyResult{Created: true, Reapplied: true}
+	}
+	if branchSvc != nil {
+		if state, stErr := branchSvc.OperationState(ctx, target); stErr == nil && state.HasConflicts {
+			return StashReapplyResult{
+				Created:       true,
+				HasConflicts:  true,
+				ConflictFiles: state.ConflictFiles,
+				Error: fmt.Sprintf("Switched to '%s', but reapplying stashed changes caused conflicts in %d file(s). Your changes remain saved in %s.",
+					label, len(state.ConflictFiles), ref),
+			}
+		}
+	}
+	return StashReapplyResult{
+		Created: true,
+		Error:   fmt.Sprintf("Switched to '%s', but could not reapply stashed changes (%v). Your changes remain saved in %s.", label, popErr, ref),
+	}
 }
 
 func CheckoutLocalName(b model.BranchInfo) string {
@@ -98,7 +172,7 @@ func PlanBranchCheckout(branches []model.BranchInfo, worktrees []model.WorktreeI
 	return plan
 }
 
-func ExecuteCheckout(ctx context.Context, branchSvc BranchService, wtSvc WorktreeService, req CheckoutRequest) (CheckoutOutcome, error) {
+func ExecuteCheckout(ctx context.Context, branchSvc BranchService, stashSvc StashService, wtSvc WorktreeService, req CheckoutRequest) (CheckoutOutcome, error) {
 	target := req.TargetPath
 	detach := req.Target.FullRef == ""
 	ref := req.BaseRef
@@ -185,6 +259,14 @@ func ExecuteCheckout(ctx context.Context, branchSvc BranchService, wtSvc Worktre
 		}
 	}
 
+	var beforeStash StashSnapshot
+	if req.SaveStash && req.ReapplyStash {
+		beforeStash, err = SnapshotTopStash(ctx, stashSvc, target)
+		if err != nil {
+			return CheckoutOutcome{}, err
+		}
+	}
+
 	switch {
 	case req.SaveStash:
 		_, err = branchSvc.StashAndSwitch(ctx, target, ref, detach)
@@ -195,6 +277,14 @@ func ExecuteCheckout(ctx context.Context, branchSvc BranchService, wtSvc Worktre
 	}
 	if err == nil {
 		outcome.Kind = CheckoutSucceeded
+		if req.SaveStash && req.ReapplyStash {
+			reapply := ReapplyCreatedStash(ctx, branchSvc, stashSvc, target, outcome.Label, beforeStash)
+			outcome.SaveStash = reapply.Created
+			outcome.Reapplied = reapply.Reapplied
+			outcome.HasConflicts = reapply.HasConflicts
+			outcome.ConflictFiles = reapply.ConflictFiles
+			outcome.ReapplyError = reapply.Error
+		}
 		return outcome, nil
 	}
 	if req.SaveStash {

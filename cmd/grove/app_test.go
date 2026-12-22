@@ -207,10 +207,19 @@ func TestTUICheckoutStashAndWorktreeGuards(t *testing.T) {
 	keys(t, m, "k", "k", "enter")
 	chooseRef(t, m, "branch", "topic")
 	keys(t, m, "space")
-	assertContains(t, ansi.Strip(m.View()), "Stash & Switch", "3 local changes", "Include untracked")
+	assertContains(t, ansi.Strip(m.View()), "Stash & Switch", "3 local changes", "Include untracked", "Reapply changes after switching")
+	// Default reapplies changes and drops the auto-stash cleanly.
 	keys(t, m, "enter")
-	if m.data.branch != "topic" || m.data.dirty || len(m.data.stashes) != 1 {
-		t.Fatalf("stash/switch: branch=%s dirty=%v stashes=%+v", m.data.branch, m.data.dirty, m.data.stashes)
+	if m.data.branch != "topic" || !m.data.dirty || len(m.data.stashes) != 0 {
+		t.Fatalf("stash/reapply: branch=%s dirty=%v stashes=%+v", m.data.branch, m.data.dirty, m.data.stashes)
+	}
+	keys(t, m, "esc")
+	// Toggle reapply off with 'a' and switch back to main to verify stash-only + stash preview + pop.
+	chooseRef(t, m, "branch", "main")
+	keys(t, m, "space")
+	keys(t, m, "a", "enter")
+	if m.data.branch != "main" || m.data.dirty || len(m.data.stashes) != 1 || m.cfg.UI.StashSwitchReapply {
+		t.Fatalf("stash/switch without reapply: branch=%s dirty=%v stashes=%+v reapply=%v", m.data.branch, m.data.dirty, m.data.stashes, m.cfg.UI.StashSwitchReapply)
 	}
 	keys(t, m, "esc")
 	item := m.data.stashes[0]
@@ -219,7 +228,7 @@ func TestTUICheckoutStashAndWorktreeGuards(t *testing.T) {
 	if m.stage.mode != stageStash || len(m.stage.files) != 3 {
 		t.Fatalf("stash preview: %+v", m.stage)
 	}
-	assertContains(t, ansi.Strip(m.View()), "Stash Preview", item.Ref, "[Space] Apply")
+	assertContains(t, ansi.Strip(m.View()), "Stash Preview", item.Ref, "[Space] Apply", "[g] Apply & Del")
 	keys(t, m, "g")
 	if len(m.data.stashes) != 0 || !m.data.dirty {
 		t.Fatalf("pop: stashes=%+v dirty=%v", m.data.stashes, m.data.dirty)

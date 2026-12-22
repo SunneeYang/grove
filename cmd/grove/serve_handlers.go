@@ -2276,6 +2276,7 @@ func (s *serveServer) handleBranchCheckout(ctx context.Context, raw json.RawMess
 		Target       string `json:"target"`
 		IsCommit     bool   `json:"isCommit"`
 		StashMessage string `json:"stashMessage"`
+		ReapplyStash *bool  `json:"reapplyStash"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -2289,10 +2290,22 @@ func (s *serveServer) handleBranchCheckout(ctx context.Context, raw json.RawMess
 	}
 	defer s.invalidateHostRepoCaches(hid, p.RepoPath)
 
+	reapply := stashFirst && p.ReapplyStash != nil && *p.ReapplyStash
+	if stashFirst && p.ReapplyStash != nil && s.configPath != "" && s.configSaver != nil {
+		s.configMu.Lock()
+		next := s.latestConfig()
+		if next.UI.StashSwitchReapply != reapply {
+			next.UI.StashSwitchReapply = reapply
+			_ = s.saveAndSyncConfigLocked(next)
+		}
+		s.configMu.Unlock()
+	}
+
 	req := groveapp.CheckoutRequest{
-		TargetPath: p.RepoPath,
-		BaseRef:    p.Target,
-		SaveStash:  stashFirst,
+		TargetPath:   p.RepoPath,
+		BaseRef:      p.Target,
+		SaveStash:    stashFirst,
+		ReapplyStash: reapply,
 	}
 	if !p.IsCommit {
 		branches, err := svc.Branch.ListBranches(ctx, p.RepoPath)
@@ -2328,12 +2341,19 @@ func (s *serveServer) handleBranchCheckout(ctx context.Context, raw json.RawMess
 	}
 
 	customStashed := false
+	var beforeStash groveapp.StashSnapshot
 	if stashFirst && strings.TrimSpace(p.StashMessage) != "" {
 		changes, err := svc.Diff.ListChanges(ctx, p.RepoPath)
 		if err != nil {
 			return nil, err
 		}
 		if len(changes) > 0 {
+			if reapply {
+				beforeStash, err = groveapp.SnapshotTopStash(ctx, svc.Stash, p.RepoPath)
+				if err != nil {
+					return nil, err
+				}
+			}
 			if _, err := svc.Stash.Save(ctx, p.RepoPath, stash.SaveOptions{
 				Message:          p.StashMessage,
 				IncludeUntracked: true,
@@ -2343,14 +2363,22 @@ func (s *serveServer) handleBranchCheckout(ctx context.Context, raw json.RawMess
 			customStashed = true
 		}
 		req.SaveStash = false
+		req.ReapplyStash = false
 	}
 
-	outcome, err := groveapp.ExecuteCheckout(ctx, svc.Branch, svc.Worktree, req)
+	outcome, err := groveapp.ExecuteCheckout(ctx, svc.Branch, svc.Stash, svc.Worktree, req)
 	if err != nil {
 		return nil, err
 	}
 	if customStashed {
 		outcome.SaveStash = true
+		if reapply && outcome.Kind == groveapp.CheckoutSucceeded {
+			re := groveapp.ReapplyCreatedStash(ctx, svc.Branch, svc.Stash, p.RepoPath, outcome.Label, beforeStash)
+			outcome.Reapplied = re.Reapplied
+			outcome.HasConflicts = re.HasConflicts
+			outcome.ConflictFiles = re.ConflictFiles
+			outcome.ReapplyError = re.Error
+		}
 	}
 	return map[string]any{"outcome": outcome}, nil
 }
@@ -3076,6 +3104,16 @@ func (s *serveServer) handleStashRefOp(ctx context.Context, raw json.RawMessage,
 		err = svc.Stash.Drop(ctx, p.RepoPath, p.Ref)
 	}
 	if err != nil {
+		if op == "apply" || op == "pop" {
+			if state, stErr := svc.Branch.OperationState(ctx, p.RepoPath); stErr == nil && state.HasConflicts {
+				return map[string]any{
+					"ok":            false,
+					"HasConflicts":  true,
+					"ConflictFiles": nonNilSlice(state.ConflictFiles),
+					"error":         err.Error(),
+				}, nil
+			}
+		}
 		return nil, err
 	}
 	return map[string]any{"ok": true}, nil

@@ -64,14 +64,20 @@ export async function checkoutBranchWithPrompt(
   const stashAndSwitch = async (): Promise<boolean> => {
     const action = await vscode.window.showWarningMessage(
       `Cannot switch to ${branchName}: working tree has local changes.`,
-      { modal: true },
+      {
+        modal: true,
+        detail:
+          'Stash & Reapply stashes your changes, switches branches, and reapplies them automatically (preserving the stash if conflicts occur).',
+      },
+      'Stash & Reapply',
       'Stash & Switch',
     );
-    if (action !== 'Stash & Switch') {
+    if (action !== 'Stash & Reapply' && action !== 'Stash & Switch') {
       return false;
     }
+    const reapplyStash = action === 'Stash & Reapply';
     try {
-      const retryRaw = await request('branch.stashAndSwitch', params);
+      const retryRaw = await request('branch.stashAndSwitch', { ...params, reapplyStash });
       const retryOutcome = extractCheckoutOutcome(retryRaw);
       if (retryOutcome?.Kind === 'held_by_worktree') {
         const where = retryOutcome.WorktreePath ? ` in ${retryOutcome.WorktreePath}` : '';
@@ -85,6 +91,17 @@ export async function checkoutBranchWithPrompt(
           `Cannot switch to ${branchName}: working tree still has local changes.`,
         );
         return false;
+      }
+      if (retryOutcome?.HasConflicts) {
+        void vscode.window.showWarningMessage(
+          retryOutcome.ReapplyError ||
+            `Switched to ${branchName}, but reapplying stashed changes caused conflicts. Your changes remain saved in stash.`,
+        );
+        return true;
+      }
+      if (retryOutcome?.ReapplyError) {
+        void vscode.window.showWarningMessage(retryOutcome.ReapplyError);
+        return true;
       }
       return true;
     } catch (retryErr) {
@@ -509,6 +526,9 @@ export function activate(context: vscode.ExtensionContext): void {
               const loaded = unwrapField<GroveConfig>(res, 'config');
               if (typeof loaded?.UI?.FileTreeMode === 'boolean') {
                 workbench.syncFileTreeMode(loaded.UI.FileTreeMode, fileTreeModeSeq);
+              }
+              if (typeof loaded?.UI?.StashSwitchReapply === 'boolean') {
+                workbench.syncStashSwitchReapply(loaded.UI.StashSwitchReapply);
               }
               return res;
             })

@@ -1234,7 +1234,7 @@ func explorerStashRow(palette func() theme.Palette, read func() *ViewModel, item
 		ContextMenu(func(m *ui.Menu) {
 			blocked := actionsBlocked(read())
 			m.Item("Apply Stash").Disabled(blocked || act.ApplyStash == nil).OnClick(func() { act.ApplyStash(item) })
-			m.Item("Pop Stash").Disabled(blocked || act.PopStash == nil).OnClick(func() { act.PopStash(item) })
+			m.Item("Apply & Delete (Pop)").Disabled(blocked || act.PopStash == nil).OnClick(func() { act.PopStash(item) })
 			m.Separator()
 			m.Item("Drop Stash…").Danger().Disabled(blocked || act.OpenActionDialog == nil).
 				OnClick(func() { act.OpenActionDialog(ActionDialog{Kind: ActionDropStash, Stash: item}) })

@@ -670,14 +670,34 @@ func (w write) validateSwitchTarget(name string) (string, error) {
 	return "", errors.New("Branch not found.")
 }
 
-func (c *Controller) stashAndSwitch(t Target, branch string) {
-	c.write(t, "Stash & Switch", func(w write) error {
+func (c *Controller) stashAndSwitch(t Target, branch string, reapply bool) {
+	op := "Stash & Switch"
+	if reapply {
+		op = "Stash & Reapply"
+	}
+	c.write(t, op, func(w write) error {
 		target, err := w.validateSwitchTarget(branch)
 		if err != nil {
 			return err
 		}
-		_, err = w.svc.Branch.StashAndSwitch(w.ctx, w.path, target, false)
-		return err
+		var beforeStash app.StashSnapshot
+		if reapply {
+			beforeStash, err = app.SnapshotTopStash(w.ctx, w.svc.Stash, w.path)
+			if err != nil {
+				return err
+			}
+		}
+		if _, err = w.svc.Branch.StashAndSwitch(w.ctx, w.path, target, false); err != nil {
+			return err
+		}
+		if reapply {
+			label := strings.TrimPrefix(strings.TrimPrefix(target, "refs/heads/"), "refs/remotes/")
+			re := app.ReapplyCreatedStash(w.ctx, w.svc.Branch, w.svc.Stash, w.path, label, beforeStash)
+			if re.Error != "" {
+				return errors.New(re.Error)
+			}
+		}
+		return nil
 	})
 }
 
@@ -714,7 +734,7 @@ func (c *Controller) applyStash(t Target, index int) {
 
 func (c *Controller) popStash(t Target, index int) {
 	ref := fmt.Sprintf("stash@{%d}", index)
-	c.writeScoped(t, "Pop Stash", checkScope{stashRef: ref}, func(w write) error {
+	c.writeScoped(t, "Apply & Delete Stash", checkScope{stashRef: ref}, func(w write) error {
 		if w.svc.Stash == nil {
 			return errors.ErrUnsupported
 		}

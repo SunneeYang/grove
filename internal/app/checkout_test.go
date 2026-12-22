@@ -10,6 +10,7 @@ import (
 	"grove/internal/core/branch"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
+	"grove/internal/core/stash"
 	"grove/internal/core/worktree"
 )
 
@@ -116,6 +117,7 @@ func TestExecuteCheckout(t *testing.T) {
 	t.Parallel()
 	runner := gitexec.NewRunner(2)
 	branchSvc := branch.NewService(runner, nil)
+	stashSvc := stash.NewService(runner, nil, nil)
 	wtSvc := worktree.NewService(runner, config.Default())
 
 	repo, remote := initWorkflowRepoWithRemote(t, runner)
@@ -141,7 +143,7 @@ func TestExecuteCheckout(t *testing.T) {
 	_ = remote
 
 	// 1. Switch to local branch.
-	out, err := ExecuteCheckout(ctx, branchSvc, wtSvc, CheckoutRequest{
+	out, err := ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
 		TargetPath: repo,
 		Target:     model.BranchInfo{Name: "feature", FullRef: "refs/heads/feature"},
 		BaseRef:    "refs/heads/feature",
@@ -154,7 +156,7 @@ func TestExecuteCheckout(t *testing.T) {
 	}
 
 	// 2. Switch to remote-only branch creates tracking local branch.
-	out, err = ExecuteCheckout(ctx, branchSvc, wtSvc, CheckoutRequest{
+	out, err = ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
 		TargetPath: repo,
 		Target:     model.BranchInfo{Name: "origin/remote-only", FullRef: "refs/remotes/origin/remote-only", IsRemote: true},
 		BaseRef:    "refs/remotes/origin/remote-only",
@@ -167,7 +169,7 @@ func TestExecuteCheckout(t *testing.T) {
 	}
 
 	// 3. Switch to remote branch when matching local branch already exists switches to local branch.
-	out, err = ExecuteCheckout(ctx, branchSvc, wtSvc, CheckoutRequest{
+	out, err = ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
 		TargetPath: repo,
 		Target:     model.BranchInfo{Name: "origin/feature", FullRef: "refs/remotes/origin/feature", IsRemote: true},
 		BaseRef:    "refs/remotes/origin/feature",
@@ -180,7 +182,7 @@ func TestExecuteCheckout(t *testing.T) {
 	}
 
 	// 4. Detached commit checkout uses short commit label.
-	out, err = ExecuteCheckout(ctx, branchSvc, wtSvc, CheckoutRequest{
+	out, err = ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
 		TargetPath: repo,
 		BaseRef:    featureSHA,
 	})
@@ -189,7 +191,7 @@ func TestExecuteCheckout(t *testing.T) {
 	}
 
 	// 5. Detached tag checkout keeps tag name label and resolves CommitHash.
-	out, err = ExecuteCheckout(ctx, branchSvc, wtSvc, CheckoutRequest{
+	out, err = ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
 		TargetPath: repo,
 		BaseRef:    "refs/tags/v1.0",
 		CommitHash: featureSHA,
@@ -203,7 +205,7 @@ func TestExecuteCheckout(t *testing.T) {
 
 	// 6. Dirty working tree conflict classifies as CheckoutOutcomeNeedsStash when SaveStash is false.
 	writeWorkflowFile(t, repo, "shared.txt", "dirty local edits\n")
-	out, err = ExecuteCheckout(ctx, branchSvc, wtSvc, CheckoutRequest{
+	out, err = ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
 		TargetPath: repo,
 		Target:     model.BranchInfo{Name: "feature", FullRef: "refs/heads/feature"},
 		BaseRef:    "refs/heads/feature",
@@ -212,16 +214,95 @@ func TestExecuteCheckout(t *testing.T) {
 		t.Fatalf("dirty conflict = %+v, err = %v, want CheckoutOutcomeNeedsStash", out, err)
 	}
 
-	// 7. Dirty working tree with SaveStash stashes and switches.
-	out, err = ExecuteCheckout(ctx, branchSvc, wtSvc, CheckoutRequest{
+	// 7. Dirty working tree with SaveStash stashes and switches (without reapply when false).
+	out, err = ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
 		TargetPath: repo,
 		Target:     model.BranchInfo{Name: "feature", FullRef: "refs/heads/feature"},
 		BaseRef:    "refs/heads/feature",
 		SaveStash:  true,
 	})
-	if err != nil || out.Kind != CheckoutSucceeded || !out.SaveStash {
+	if err != nil || out.Kind != CheckoutSucceeded || !out.SaveStash || out.Reapplied {
 		t.Fatalf("stash and switch = %+v, err = %v", out, err)
 	}
+	// Existing stash stays at stash@{0}; clean checkout with ReapplyStash must NOT pop it.
+	existingHash := strings.TrimSpace(workflowGit(t, runner, repo, "rev-parse", "stash@{0}"))
+	out, err = ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
+		TargetPath:   repo,
+		Target:       model.BranchInfo{Name: "main", FullRef: "refs/heads/main"},
+		BaseRef:      "refs/heads/main",
+		SaveStash:    true,
+		ReapplyStash: true,
+	})
+	if err != nil || out.Kind != CheckoutSucceeded || out.SaveStash || out.Reapplied {
+		t.Fatalf("clean reapply checkout = %+v, err = %v", out, err)
+	}
+	if got := strings.TrimSpace(workflowGit(t, runner, repo, "rev-parse", "stash@{0}")); got != existingHash {
+		t.Fatalf("clean reapply checkout altered existing stash: got %s want %s", got, existingHash)
+	}
+
+	// 7b. Dirty working tree with SaveStash + ReapplyStash restores tracked & untracked edits cleanly and drops auto-stash.
+	writeWorkflowFile(t, repo, "notes.txt", "carried untracked\n")
+	out, err = ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
+		TargetPath:   repo,
+		Target:       model.BranchInfo{Name: "feature", FullRef: "refs/heads/feature"},
+		BaseRef:      "refs/heads/feature",
+		SaveStash:    true,
+		ReapplyStash: true,
+	})
+	if err != nil || out.Kind != CheckoutSucceeded || !out.SaveStash || !out.Reapplied || out.HasConflicts || out.ReapplyError != "" {
+		t.Fatalf("stash and reapply = %+v, err = %v", out, err)
+	}
+	if got := strings.TrimSpace(workflowGit(t, runner, repo, "rev-parse", "stash@{0}")); got != existingHash {
+		t.Fatalf("auto-stash was not dropped after clean reapply: top=%s want=%s", got, existingHash)
+	}
+	if data, rerr := os.ReadFile(filepath.Join(repo, "notes.txt")); rerr != nil || string(data) != "carried untracked\n" {
+		t.Fatalf("reapplied untracked file = %q, err = %v", data, rerr)
+	}
+	_ = os.Remove(filepath.Join(repo, "notes.txt"))
+	workflowGit(t, runner, repo, "switch", "main")
+
+	// 7c. Conflicting SaveStash + ReapplyStash switches branch, reports conflicts, and preserves auto-stash.
+	writeWorkflowFile(t, repo, "shared.txt", "conflicting local edits\n")
+	out, err = ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
+		TargetPath:   repo,
+		Target:       model.BranchInfo{Name: "feature", FullRef: "refs/heads/feature"},
+		BaseRef:      "refs/heads/feature",
+		SaveStash:    true,
+		ReapplyStash: true,
+	})
+	if err != nil || out.Kind != CheckoutSucceeded || !out.SaveStash || out.Reapplied || !out.HasConflicts || len(out.ConflictFiles) != 1 || out.ConflictFiles[0] != "shared.txt" {
+		t.Fatalf("conflicting reapply = %+v, err = %v", out, err)
+	}
+	if got := strings.TrimSpace(workflowGit(t, runner, repo, "branch", "--show-current")); got != "feature" {
+		t.Fatalf("current branch after conflicting reapply = %q, want feature", got)
+	}
+	if got := strings.TrimSpace(workflowGit(t, runner, repo, "rev-parse", "stash@{0}")); got == existingHash {
+		t.Fatal("conflicting reapply did not preserve auto-stash")
+	}
+	// Clean up conflict and auto-stash before continuing.
+	workflowGit(t, runner, repo, "reset", "--hard", "HEAD")
+	workflowGit(t, runner, repo, "stash", "drop", "stash@{0}")
+	workflowGit(t, runner, repo, "switch", "main")
+
+	// 7d. Non-conflict reapply refusal (untracked file exists on target branch) switches cleanly and preserves auto-stash.
+	writeWorkflowFile(t, repo, "remote.txt", "local untracked collision\n")
+	out, err = ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
+		TargetPath:   repo,
+		Target:       model.BranchInfo{Name: "remote-only", FullRef: "refs/heads/remote-only"},
+		BaseRef:      "refs/heads/remote-only",
+		SaveStash:    true,
+		ReapplyStash: true,
+	})
+	if err != nil || out.Kind != CheckoutSucceeded || !out.SaveStash || out.Reapplied || out.HasConflicts || out.ReapplyError == "" {
+		t.Fatalf("refused reapply = %+v, err = %v", out, err)
+	}
+	if got := strings.TrimSpace(workflowGit(t, runner, repo, "branch", "--show-current")); got != "remote-only" {
+		t.Fatalf("current branch after refused reapply = %q, want remote-only", got)
+	}
+	if got := strings.TrimSpace(workflowGit(t, runner, repo, "rev-parse", "stash@{0}")); got == existingHash {
+		t.Fatal("refused reapply did not preserve auto-stash")
+	}
+	workflowGit(t, runner, repo, "stash", "drop", "stash@{0}")
 	workflowGit(t, runner, repo, "switch", "main")
 
 	// 8. Linked worktree holding "feature" triggers CheckoutOutcomeHeldByWorktree
@@ -233,7 +314,7 @@ func TestExecuteCheckout(t *testing.T) {
 	linkedPath := filepath.Join(wtRoot, "wt-feature")
 	workflowGit(t, runner, repo, "worktree", "add", linkedPath, "feature")
 
-	out, err = ExecuteCheckout(ctx, branchSvc, wtSvc, CheckoutRequest{
+	out, err = ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
 		TargetPath: repo,
 		Target:     model.BranchInfo{Name: "feature", FullRef: "refs/heads/feature"},
 		BaseRef:    "refs/heads/feature",
@@ -242,7 +323,7 @@ func TestExecuteCheckout(t *testing.T) {
 		t.Fatalf("worktree conflict (no stash) = %+v, err = %v, want %q", out, err, linkedPath)
 	}
 
-	out, err = ExecuteCheckout(ctx, branchSvc, wtSvc, CheckoutRequest{
+	out, err = ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
 		TargetPath: repo,
 		Target:     model.BranchInfo{Name: "origin/feature", FullRef: "refs/remotes/origin/feature", IsRemote: true},
 		BaseRef:    "refs/remotes/origin/feature",
@@ -258,7 +339,7 @@ func TestExecuteCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Remove(mergeHead)
-	if _, err := ExecuteCheckout(ctx, branchSvc, wtSvc, CheckoutRequest{
+	if _, err := ExecuteCheckout(ctx, branchSvc, stashSvc, wtSvc, CheckoutRequest{
 		TargetPath: repo,
 		Target:     model.BranchInfo{Name: "remote-only", FullRef: "refs/heads/remote-only"},
 		BaseRef:    "refs/heads/remote-only",

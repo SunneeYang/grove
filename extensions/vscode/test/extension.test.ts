@@ -43,15 +43,37 @@ describe('extension F-02 checkout outcome handling', () => {
     const warn = vi.spyOn(vscodeWindow, 'showWarningMessage');
     const err = vi.spyOn(vscodeWindow, 'showErrorMessage').mockResolvedValue(undefined);
 
-    // Confirm -> succeeded
+    // Confirm Stash & Reapply -> sends reapplyStash: true
+    warn.mockResolvedValueOnce('Stash & Reapply');
+    const reqReapply = vi.fn(async (method: string, _params?: Record<string, unknown>) =>
+      method === 'branch.checkout'
+        ? { outcome: { Kind: 'needs_stash' } }
+        : { outcome: { Kind: 'succeeded', Reapplied: true } },
+    );
+    expect(await checkoutBranchWithPrompt(reqReapply, 'dev', { repoPath: '/r', target: 'dev' })).toBe(true);
+    expect(reqReapply.mock.calls.map((c) => c[0])).toEqual(['branch.checkout', 'branch.stashAndSwitch']);
+    expect(reqReapply.mock.calls[1]?.[1]).toMatchObject({ repoPath: '/r', target: 'dev', reapplyStash: true });
+
+    // Confirm Stash & Switch -> sends reapplyStash: false
     warn.mockResolvedValueOnce('Stash & Switch');
-    const reqOk = vi.fn(async (method: string) =>
+    const reqOk = vi.fn(async (method: string, _params?: Record<string, unknown>) =>
       method === 'branch.checkout'
         ? { outcome: { Kind: 'needs_stash' } }
         : { outcome: { Kind: 'succeeded' } },
     );
     expect(await checkoutBranchWithPrompt(reqOk, 'dev', { repoPath: '/r', target: 'dev' })).toBe(true);
     expect(reqOk.mock.calls.map((c) => c[0])).toEqual(['branch.checkout', 'branch.stashAndSwitch']);
+    expect(reqOk.mock.calls[1]?.[1]).toMatchObject({ repoPath: '/r', target: 'dev', reapplyStash: false });
+
+    // Reapply conflicts -> warns and returns true so workbench refreshes conflicts
+    warn.mockResolvedValueOnce('Stash & Reapply').mockResolvedValueOnce(undefined);
+    const reqConflict = vi.fn(async (method: string) =>
+      method === 'branch.checkout'
+        ? { outcome: { Kind: 'needs_stash' } }
+        : { outcome: { Kind: 'succeeded', HasConflicts: true, ConflictFiles: ['a.ts'], ReapplyError: 'conflict in a.ts' } },
+    );
+    expect(await checkoutBranchWithPrompt(reqConflict, 'dev', { repoPath: '/r', target: 'dev' })).toBe(true);
+    expect(String(warn.mock.calls.at(-1)?.[0])).toContain('conflict in a.ts');
 
     // Cancel -> returns false without calling stashAndSwitch
     warn.mockResolvedValueOnce(undefined);

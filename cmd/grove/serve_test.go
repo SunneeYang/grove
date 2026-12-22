@@ -791,7 +791,22 @@ func TestServeWorkspaceRepoDiffHistoryBranchWorktreeFlowStashHealthConfigAuth(t 
 	}
 	client.call("diff.commit", map[string]any{"repoPath": w.clean, "message": "Topic commit"}, &topicCommit)
 
-	// Make worktree dirty, then stashAndSwitch back to main.
+	// Make worktree dirty, then stashAndSwitch with reapplyStash=true carries edits and drops auto-stash.
+	writeFile(t, w.clean, "carry-rpc.txt", "carry via rpc\n")
+	var reapplyRes struct {
+		Outcome groveapp.CheckoutOutcome `json:"outcome"`
+	}
+	client.call("branch.stashAndSwitch", map[string]any{"repoPath": w.clean, "target": "main", "reapplyStash": true}, &reapplyRes)
+	if !reapplyRes.Outcome.Reapplied || reapplyRes.Outcome.HasConflicts {
+		t.Fatalf("expected clean reapply outcome, got %+v", reapplyRes.Outcome)
+	}
+	if data, err := os.ReadFile(filepath.Join(w.clean, "carry-rpc.txt")); err != nil || string(data) != "carry via rpc\n" {
+		t.Fatalf("reapplied carry-rpc.txt = %q, err = %v", data, err)
+	}
+	client.call("diff.discardFiles", map[string]any{"repoPath": w.clean, "paths": []string{"carry-rpc.txt"}}, nil)
+	client.call("branch.checkout", map[string]any{"repoPath": w.clean, "target": "topic-a"}, nil)
+
+	// Make worktree dirty, then stashAndSwitch back to main (reapplyStash omitted -> keeps stash).
 	writeFile(t, w.clean, "dirty-switch.txt", "wip\n")
 	client.call("branch.stashAndSwitch", map[string]any{"repoPath": w.clean, "target": "main", "stashMessage": "auto switch wip"}, nil)
 

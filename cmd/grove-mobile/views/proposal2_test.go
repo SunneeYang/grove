@@ -478,6 +478,7 @@ func TestProposal2_5_RefsTabStashesRemoteBranchAndDirtyStashAndSwitch(t *testing
 	var (
 		switched      []string
 		stashSwitched []string
+		stashReapply  []bool
 		savedStash    string
 		savedUntrack  bool
 		appliedIdx    = -1
@@ -487,7 +488,7 @@ func TestProposal2_5_RefsTabStashesRemoteBranchAndDirtyStashAndSwitch(t *testing
 	)
 	act := mobile.Actions{
 		Switch:         func(_ mobile.Target, b string) { switched = append(switched, b) },
-		StashAndSwitch: func(_ mobile.Target, b string) { stashSwitched = append(stashSwitched, b) },
+		StashAndSwitch: func(_ mobile.Target, b string, reapply bool) { stashSwitched = append(stashSwitched, b); stashReapply = append(stashReapply, reapply) },
 		SaveStash:      func(_ mobile.Target, msg string, untrack bool) { savedStash, savedUntrack = msg, untrack },
 		ApplyStash:     func(_ mobile.Target, idx int) { appliedIdx = idx },
 		PopStash:       func(_ mobile.Target, idx int) { poppedIdx = idx },
@@ -508,12 +509,29 @@ func TestProposal2_5_RefsTabStashesRemoteBranchAndDirtyStashAndSwitch(t *testing
 	if st.Sheet.Peek() != views.SheetStashAndSwitchConfirm {
 		t.Fatalf("dirty branch switch must open SheetStashAndSwitchConfirm, got %v", st.Sheet.Peek())
 	}
+	if err := tt.Click("Stash & Reapply · MacBook Pro"); err != nil {
+		t.Fatalf("confirm Stash & Reapply: %v", err)
+	}
+	tt.Frame()
+	if len(stashSwitched) != 1 || stashSwitched[0] != "feat/other" || len(stashReapply) != 1 || !stashReapply[0] {
+		t.Fatalf("StashAndSwitch calls = %v reapply=%v, want [feat/other] [true]", stashSwitched, stashReapply)
+	}
+
+	// 1b. Toggling reapply off persists in UIState and submits reapply=false.
+	if err := tt.Click("Local branch feat/other"); err != nil {
+		t.Fatalf("reopen stash sheet: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Reapply stashed changes"); err != nil {
+		t.Fatalf("toggle reapply off: %v", err)
+	}
+	tt.Frame()
 	if err := tt.Click("Stash & Switch · MacBook Pro"); err != nil {
 		t.Fatalf("confirm Stash & Switch: %v", err)
 	}
 	tt.Frame()
-	if len(stashSwitched) != 1 || stashSwitched[0] != "feat/other" {
-		t.Fatalf("StashAndSwitch calls = %v, want [feat/other]", stashSwitched)
+	if len(stashReapply) != 2 || stashReapply[1] || st.StashSwitchReapply.Peek() {
+		t.Fatalf("StashAndSwitch reapply off = %v state=%v", stashReapply, st.StashSwitchReapply.Peek())
 	}
 
 	// 2. Local branch checked out in another worktree ("main") offers switching to that worktree!
@@ -545,8 +563,8 @@ func TestProposal2_5_RefsTabStashesRemoteBranchAndDirtyStashAndSwitch(t *testing
 	if err := tt.Click("Apply stash 0"); err != nil {
 		t.Fatalf("click Apply stash 0: %v", err)
 	}
-	if err := tt.Click("Pop stash 0"); err != nil {
-		t.Fatalf("click Pop stash 0: %v", err)
+	if err := tt.Click("Apply & Delete stash 0"); err != nil {
+		t.Fatalf("click Apply & Delete stash 0: %v", err)
 	}
 	if err := tt.Click("Drop stash 0"); err != nil {
 		t.Fatalf("click Drop stash 0: %v", err)

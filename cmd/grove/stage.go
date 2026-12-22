@@ -1250,7 +1250,7 @@ func (m *app) stashBar(w int) string {
 	if st.Message != "" {
 		left += bar.Muted.Render(" · ") + bar.RepoRow.Render(terminalText(st.Message))
 	}
-	right := bar.Muted.Render(wholeHints("[Space] Apply · [g] Pop · [d] Drop · [Esc] Close", max(0, w-12)))
+	right := bar.Muted.Render(wholeHints("[Space] Apply · [g] Apply & Del · [d] Drop · [Esc] Close", max(0, w-12)))
 	return onSurface(alignStyled(left, right, w, bar.RowSpace), tuiBgPane)
 }
 

@@ -3302,14 +3302,14 @@ func TestV4NativeBranchCommitAndStashActions(t *testing.T) {
 	// Stashes sit below the refs and may start outside the explorer viewport.
 	explorer, _ := tester.Find("Filter branches and tags")
 	tester.Scroll(ui.Point{X: explorer.Center().X, Y: 560}, 0, 320)
-	menu("Draft stash", "Apply Stash", "Pop Stash", "Drop Stash…")
+	menu("Draft stash", "Apply Stash", "Apply & Delete (Pop)", "Drop Stash…")
 	choose("Drop Stash…")
 	if !tester.HasText("Drop stash@{0}?") {
 		t.Fatal("stash drop confirmation absent")
 	}
 	click("Cancel")
 	click("Draft stash")
-	for _, label := range []string{"Stashes", "stashed.go", "Apply", "Pop", "Drop"} {
+	for _, label := range []string{"Stashes", "stashed.go", "Apply", "Apply & Delete", "Drop"} {
 		if !tester.HasText(label) {
 			t.Errorf("stash inspection missing %q", label)
 		}

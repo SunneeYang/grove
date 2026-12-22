@@ -113,15 +113,22 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		}
 		render = func(p theme.Palette) { DropStashConfirm(p, read, d, closeDialog, submit) }
 	case ActionJumpWorktree, ActionStashSwitch, ActionCheckoutCommit:
+		var reapply *ui.Signal[bool]
 		switch d.Kind {
 		case ActionJumpWorktree:
 			capPx = 320
 		case ActionStashSwitch:
-			capPx = 320
+			capPx = 360
+			reapply = ui.NewSignal(initial.uiDefaults().StashSwitchReapply)
+			onEnter = func() {
+				if !actionsBlocked(read()) {
+					submit(ActionInput{Option: reapply.Get()})
+				}
+			}
 		case ActionCheckoutCommit:
 			width, capPx = 460, 380
 		}
-		render = func(p theme.Palette) { checkoutDialog(p, read, act, d, closeDialog, submit) }
+		render = func(p theme.Palette) { checkoutDialog(p, read, act, d, reapply, closeDialog, submit) }
 	default:
 		prefill := ""
 		if d.Kind == ActionRenameBranch {
@@ -301,7 +308,7 @@ func dialogCallout(p theme.Palette, tone dialogTone, message string) {
 	})
 }
 
-func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d ActionDialog, closeDialog func(), submit func(ActionInput)) {
+func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d ActionDialog, reapply *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
 	vm := read()
 	blocked := actionsBlocked(vm)
 	label := d.Target.Name
@@ -340,6 +347,9 @@ func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d Acti
 		return
 	}
 	if d.Kind == ActionStashSwitch {
+		if reapply == nil {
+			reapply = ui.NewSignal(vm.uiDefaults().StashSwitchReapply)
+		}
 		dialogHeader(p, "Uncommitted Changes", "", toneWarn, vecStash, false, closeDialog)
 		dialogBody(p, read, true, func() {
 			current := cmp.Or(checkedOutBranch(*vm), "HEAD")
@@ -354,10 +364,21 @@ func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d Acti
 					}
 				})
 			})
-			dialogNote(p, "Your local edits (including untracked files) will be stashed before switching.")
+			ui.Checkbox(reapply, "Reapply changes after switching").Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
+			ui.DynamicOn(reapply.Get, func(on bool) {
+				if on {
+					dialogNote(p, "Your local edits (including untracked files) will be stashed, switched, and reapplied. If conflicts occur, the stash is preserved.")
+				} else {
+					dialogNote(p, "Your local edits (including untracked files) will be stashed before switching.")
+				}
+			})
 		})
 		actionFooter(p, closeDialog, func() {
-			modalActionButton(p, "Stash & Switch", BtnPrimary, blocked, func() { submit(ActionInput{}) })
+			btnLabel := "Stash & Switch"
+			if reapply.Get() {
+				btnLabel = "Stash & Reapply"
+			}
+			modalActionButton(p, btnLabel, BtnPrimary, blocked, func() { submit(ActionInput{Option: reapply.Get()}) })
 		})
 		return
 	}

@@ -94,7 +94,7 @@ func (m *app) paletteActions() []paletteAction {
 			} else if ref.kind == "stash" {
 				actions = append(actions,
 					pal("Repo", "Apply selected stash", "Space", "refs"),
-					pal("Repo", "Pop selected stash", "g", "refs"),
+					pal("Repo", "Apply & delete (pop) selected stash", "g", "refs"),
 					pal("Repo", "Drop selected stash", "d", "refs"),
 				)
 			}
@@ -142,7 +142,7 @@ func (m *app) paletteActions() []paletteAction {
 		case stageStash:
 			actions = append(actions,
 				pal("Repo", "Apply stash", "Space", "files"),
-				pal("Repo", "Pop stash", "g", "files"),
+				pal("Repo", "Apply & delete (pop) stash", "g", "files"),
 				pal("Repo", "Drop stash", "d", "files"),
 			)
 		}
