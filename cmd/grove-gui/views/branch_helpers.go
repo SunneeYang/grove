@@ -342,6 +342,10 @@ func openResolveConfirm(vm ViewModel, act Actions, splits *SplitState, dlg confl
 	splits.conflictConfirm.Set(&dlg)
 }
 
+func conflictBannerHeight(p theme.Palette) float32 {
+	return max(theme.ConflictBannerHeight, p.SearchHeight+12)
+}
+
 func ConflictBanner(p theme.Palette, vm ViewModel, act Actions, splitsOpt ...*SplitState) {
 	vmCopy := vm
 	ConflictBannerLive(p, func() *ViewModel { return &vmCopy }, act, splitsOpt...)
@@ -362,11 +366,15 @@ func ConflictBannerLive(p theme.Palette, read func() *ViewModel, act Actions, sp
 		return vm
 	}
 	state := vm.OperationState
-	busy := vm.SyncRunning || vm.BusyMessage != "" || vm.BranchesLoading
+	isBusy := func() bool {
+		cur := latestVM()
+		return cur.SyncRunning || cur.BusyMessage != ""
+	}
 	canSkip := state.InProgress && (state.Kind == model.OpRebase || state.Kind == model.OpCherryPick || state.Kind == model.OpRevert)
 	ready := state.InProgress && !state.HasConflicts
 	opTitle, opLower := operationDisplayName(state.Kind)
 	conflictCount := operationConflictCount(vm)
+	showViewConflicts := (vm.MiddleTab != TabChanges || vm.SelectedStash != nil) && state.HasConflicts && act.SetMiddleTab != nil
 
 	bg := p.BgPane
 	railCol := p.Modified
@@ -394,7 +402,7 @@ func ConflictBannerLive(p theme.Palette, read func() *ViewModel, act Actions, sp
 
 	ui.Row().Style(
 		s.Width(s.Fill),
-		s.Height(max(theme.ConflictBannerHeight, p.SearchHeight+12)),
+		s.Height(conflictBannerHeight(p)),
 		s.Padding(0, 10, 0, 14),
 		s.Gap(8),
 		s.Align(s.Center),
@@ -412,10 +420,16 @@ func ConflictBannerLive(p theme.Palette, read func() *ViewModel, act Actions, sp
 
 		ui.DynamicOn(func() uint8 {
 			ew := bannerEffW.Get()
-			if ew > 0 && ew < 460 {
+			if ew <= 0 {
+				return 2
+			}
+			if showViewConflicts {
+				ew -= 120
+			}
+			if ew < 460 {
 				return 0 // ultra-compact (e.g. 960x600 at UIFontSize=18)
 			}
-			if ew > 0 && ew < 560 {
+			if ew < 560 {
 				return 1 // compact (e.g. 1280x600 at UIFontSize=18)
 			}
 			return 2 // normal/wide
@@ -503,7 +517,7 @@ func ConflictBannerLive(p theme.Palette, read func() *ViewModel, act Actions, sp
 
 			ui.Spacer()
 
-			if (vm.MiddleTab != TabChanges || vm.SelectedStash != nil) && state.HasConflicts && act.SetMiddleTab != nil {
+			if showViewConflicts {
 				ActionButton(p, "View Conflicts", BtnPrimary, false, func() {
 					act.SetMiddleTab(TabChanges)
 				})
@@ -518,7 +532,8 @@ func ConflictBannerLive(p theme.Palette, read func() *ViewModel, act Actions, sp
 					continueVariant = BtnPrimary
 					continueTip = "Continue " + opTitle
 				}
-				ActionButton(p, continueLabel, continueVariant, busy || state.HasConflicts || act.ContinueOperation == nil, func() {
+				continueDisabled := func() bool { return isBusy() || state.HasConflicts || act.ContinueOperation == nil }
+				actionButton(func() theme.Palette { return p }, continueLabel, func() ButtonVariant { return continueVariant }, continueDisabled, func() {
 					openContinueOrConfirm(latestVM(), act, splits)
 				}).Tooltip(continueTip)
 
@@ -527,15 +542,17 @@ func ConflictBannerLive(p theme.Palette, read func() *ViewModel, act Actions, sp
 					if state.CurrentSHA != "" {
 						skipLabel = fmt.Sprintf("Skip commit %s…", state.CurrentSHA)
 					}
+					skipDisabled := func() bool { return isBusy() || act.SkipOperation == nil || !canConfirmConflict(splits) }
 					ui.ButtonBase().Label("More operation actions").Tooltip("More "+opLower+" actions").
-						Disabled(busy || act.SkipOperation == nil || !canConfirmConflict(splits)).
+						Disabled(skipDisabled).
 						Style(
 							s.Width(24), s.Height(p.SearchHeight), s.Align(s.Center), s.Justify(s.Center),
 							s.Radius(theme.RadiusMd), s.Background(s.Transparent), s.NoShrink(true),
 							s.Cursor(s.CursorPointer), s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)),
+							s.Disabled(s.Cursor(s.CursorDefault), s.Background(s.Transparent), s.Opacity(0.45)),
 						).
 						Menu(func(m *ui.Menu) {
-							m.Item(skipLabel).Danger().Disabled(busy || act.SkipOperation == nil || !canConfirmConflict(splits)).OnClick(func() {
+							m.Item(skipLabel).Danger().Disabled(skipDisabled()).OnClick(func() {
 								openSkipConfirm(latestVM(), act, splits)
 							})
 						}).
@@ -552,8 +569,9 @@ func ConflictBannerLive(p theme.Palette, read func() *ViewModel, act Actions, sp
 				if bTier == 0 {
 					abortPadX = 6
 				}
+				abortDisabled := func() bool { return isBusy() || act.AbortOperation == nil || !canConfirmConflict(splits) }
 				ui.ButtonBase().Label(abortLabel).Tooltip(abortLabel).
-					Disabled(busy || act.AbortOperation == nil || !canConfirmConflict(splits)).
+					Disabled(abortDisabled).
 					OnClick(func() { openAbortConfirm(latestVM(), act, splits) }).
 					Style(
 						s.Height(p.SearchHeight), s.Padding(0, abortPadX), s.Gap(4), s.Align(s.Center), s.Justify(s.Center),
@@ -561,6 +579,7 @@ func ConflictBannerLive(p theme.Palette, read func() *ViewModel, act Actions, sp
 						s.TextColor(p.Removed), s.FontSize(p.FontBodySm), s.FontWeight(s.Medium),
 						s.Cursor(s.CursorPointer),
 						s.Hover(s.Background(p.RemovedBg)), s.Pressed(s.Background(p.Removed.Alpha(0.22))),
+						s.Disabled(s.TextColor(p.TextMuted), s.Cursor(s.CursorDefault), s.Background(s.Transparent)),
 					).
 					Children(func() {
 						ui.Text(abortLabel).Style(s.SingleLine(true))

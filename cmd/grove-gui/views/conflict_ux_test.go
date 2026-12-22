@@ -1220,3 +1220,211 @@ func TestStage2ReviewP1ReactiveLabelsOneSidedScrollGapCollapseAmendAndKindOnlySi
 		t.Fatal("standalone diffView executed resolution without confirmation")
 	}
 }
+
+func TestRebaseAbortClickableUnderErrorToastAndBackgroundReload(t *testing.T) {
+	baseVM := func() ViewModel {
+		vm := sampleViewModel()
+		vm.UIFontSize = 13
+		vm.MonoFontSize = 13
+		vm.MiddleTab = TabChanges
+		vm.OperationState = model.RepoOperationState{
+			Kind:           model.OpRebase,
+			InProgress:     true,
+			HasConflicts:   true,
+			ConflictFiles:  []string{"report.xlsx"},
+			CurrentSHA:     "2ed727e",
+			CurrentSubject: "Update quarterly workbook",
+			OntoSHA:        "12bce09",
+			HeadName:       "main",
+			OursLabel:      "HEAD (onto 12bce09)",
+			TheirsLabel:    "2ed727e (replayed)",
+		}
+		vm.RebaseStep, vm.RebaseTotal = 1, 1
+		vm.Changes = []model.FileChange{
+			{Path: "report.xlsx", Status: "U", ConflictCode: "UU", IsBinary: true},
+		}
+		vm.SelectedFilePath = "report.xlsx"
+		vm.CurrentDiff = &model.FileDiff{
+			Kind:     model.DiffKindTable,
+			Path:     "report.xlsx",
+			Status:   "U",
+			IsBinary: true,
+			Conflict: &model.ConflictDiff{
+				Code:        "UU",
+				SummaryOnly: true,
+				Ours:        model.ConflictSide{Label: "HEAD (onto 12bce09)", ByteSize: 4096, IsBinary: true, BlobOID: "ours-xlsx"},
+				Theirs:      model.ConflictSide{Label: "2ed727e (replayed)", ByteSize: 4096, IsBinary: true, BlobOID: "theirs-xlsx"},
+			},
+		}
+		vm.Toast = &ToastMessage{
+			ID:     1,
+			Kind:   ToastError,
+			Text:   "pull has unresolved conflicts in 1 file(s)",
+			Detail: "git -c core.editor=true pull --rebase --autostash",
+		}
+		return vm
+	}
+
+	t.Run("error-toast-does-not-occlude-abort-button", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			bar  ui.TitleBar
+		}{
+			{"default-titlebar", ui.TitleBar{}},
+			{"macos-tall-titlebar-66", ui.TitleBar{Height: 66, Left: 79, Bottom: 33, ControlsLeft: 19}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				vm := baseVM()
+				var aborted bool
+				snap := ui.NewSignalFunc(&vm, nil)
+				splits := NewSplitState()
+				tester := ui.NewTester(func() {
+					LiveRoot(snap, Actions{
+						AbortOperation: func() { aborted = true },
+						SkipOperation:  func() {},
+						DismissToast:   func() {},
+					}, splits)
+				}, 1440, 840)
+				tester.SetTitleBar(tc.bar)
+				tester.Frame()
+
+				abortEntry, ok := tester.AccessNamed("Abort rebase…")
+				if !ok {
+					t.Fatal("missing Abort rebase… button")
+				}
+				toastText, ok := tester.Find(vm.Toast.Text)
+				if !ok {
+					t.Fatal("missing error toast text")
+				}
+				dismiss, ok := tester.Find("Dismiss")
+				if !ok {
+					t.Fatal("missing toast Dismiss button")
+				}
+				details, ok := tester.Find("Details")
+				if !ok {
+					t.Fatal("missing toast Details button")
+				}
+				toastRect := ui.Rect{
+					X: toastText.X - 30,
+					Y: toastText.Y - 12,
+					W: (dismiss.X + dismiss.W + 12) - (toastText.X - 30),
+					H: (details.Y + details.H + 12) - (toastText.Y - 12),
+				}
+				if rectsOverlap(toastRect, abortEntry.Bounds) {
+					t.Fatalf("error toast %+v overlaps Abort rebase… %+v", toastRect, abortEntry.Bounds)
+				}
+
+				// Click center and lower portion of Abort rebase… while error toast is active.
+				for _, pt := range []ui.Point{
+					abortEntry.Bounds.Center(),
+					{X: abortEntry.Bounds.X + abortEntry.Bounds.W*0.5, Y: abortEntry.Bounds.Y + abortEntry.Bounds.H*0.8},
+				} {
+					tester.ClickAt(pt)
+					tester.Frame()
+					if !tester.HasExactText("Abort Rebase?") {
+						t.Fatalf("clicking Abort rebase… at %+v while error toast visible did not open confirmation modal", pt)
+					}
+					tester.Key(0, ui.KeyEscape)
+					tester.Frame()
+				}
+
+				// Confirm modal invokes AbortOperation.
+				tester.ClickAt(abortEntry.Bounds.Center())
+				tester.Frame()
+				v6Click(t, tester, "Abort Rebase")
+				if !aborted {
+					t.Fatal("confirming Abort Rebase did not invoke AbortOperation")
+				}
+			})
+		}
+	})
+
+	t.Run("background-branches-reload-does-not-disable-or-drop-abort-click", func(t *testing.T) {
+		vm := baseVM()
+		vm.Toast = nil
+		vm.BranchesLoading = true
+		snap := ui.NewSignalFunc(&vm, nil)
+		splits := NewSplitState()
+		tester := ui.NewTester(func() {
+			LiveRoot(snap, Actions{
+				AbortOperation: func() {},
+				SkipOperation:  func() {},
+			}, splits)
+		}, 1440, 840)
+		tester.Frame()
+
+		abortEntry, ok := tester.AccessNamed("Abort rebase…")
+		if !ok {
+			t.Fatal("missing Abort rebase… button")
+		}
+		if abortEntry.Disabled {
+			t.Fatal("Abort rebase… should remain enabled during background BranchesLoading refresh")
+		}
+
+		// Press button, flip BranchesLoading true -> false mid-click, then release: click must not be dropped.
+		pt := abortEntry.Bounds.Center()
+		tester.PressButton(pt, 0, 1)
+		next := vm
+		next.BranchesLoading = false
+		snap.Set(&next)
+		tester.Frame()
+		tester.ReleaseButton(pt, 0)
+		tester.Frame()
+		if !tester.HasExactText("Abort Rebase?") {
+			t.Fatal("Abort rebase… click was dropped when BranchesLoading toggled between press and release")
+		}
+		tester.Key(0, ui.KeyEscape)
+		tester.Frame()
+
+		// Active write (SyncRunning / BusyMessage) disables Abort rebase… reactively, then re-enables cleanly.
+		busyVM := next
+		busyVM.SyncRunning = true
+		busyVM.BusyMessage = "Pulling…"
+		snap.Set(&busyVM)
+		tester.Frame()
+		if entry, ok := tester.AccessNamed("Abort rebase…"); !ok || !entry.Disabled {
+			t.Fatalf("Abort rebase… should be disabled while SyncRunning/BusyMessage active: ok=%v entry=%+v", ok, entry)
+		}
+		snap.Set(&next)
+		tester.Frame()
+		if entry, ok := tester.AccessNamed("Abort rebase…"); !ok || entry.Disabled {
+			t.Fatalf("Abort rebase… should re-enable after busy clears: ok=%v entry=%+v", ok, entry)
+		}
+		tester.ClickAt(pt)
+		tester.Frame()
+		if !tester.HasExactText("Abort Rebase?") {
+			t.Fatal("Abort rebase… did not open modal after busy cleared")
+		}
+	})
+
+	t.Run("history-tab-view-conflicts-keeps-abort-in-viewport", func(t *testing.T) {
+		vm := baseVM()
+		vm.Toast = nil
+		vm.MiddleTab = TabHistory
+		snap := ui.NewSignalFunc(&vm, nil)
+		splits := NewSplitState()
+		splits.WorkspaceWidth.Set(366)
+		splits.RepoNavWidth.Set(310)
+		tester := ui.NewTester(func() {
+			LiveRoot(snap, Actions{
+				AbortOperation: func() {},
+				SkipOperation:  func() {},
+				SetMiddleTab:   func(MiddleTab) {},
+			}, splits)
+		}, 1200, 760)
+		tester.Frame()
+
+		abortEntry, ok := tester.AccessNamed("Abort rebase…")
+		if !ok {
+			t.Fatal("missing Abort rebase… button on TabHistory")
+		}
+		if abortEntry.Bounds.X < 0 || abortEntry.Bounds.X+abortEntry.Bounds.W > 1200 || abortEntry.Bounds.W < 85 {
+			t.Fatalf("Abort rebase… clipped or outside viewport on TabHistory: %+v", abortEntry.Bounds)
+		}
+		tester.ClickAt(abortEntry.Bounds.Center())
+		tester.Frame()
+		if !tester.HasExactText("Abort Rebase?") {
+			t.Fatal("clicking Abort rebase… on TabHistory did not open confirmation modal")
+		}
+	})
+}
