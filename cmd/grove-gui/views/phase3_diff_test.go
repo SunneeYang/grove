@@ -538,10 +538,10 @@ func TestDiffHeaderContextControlsAndClickableGap(t *testing.T) {
 		t.Fatalf("clicking gap row did not expand remaining 8 lines, texts=%v", tester.Texts())
 	}
 
-	// Show entire file expands all remaining gaps and keeps Stage Hunk intact.
+	// Show entire file expands all remaining gaps and hides hunk separators/actions while keeping change nav intact.
 	v6Click(t, tester, "Show entire file")
-	if tester.HasText("unchanged lines") || !tester.HasText("line 30") || !tester.HasText("Stage Hunk") {
-		t.Fatalf("Show entire file did not render full file with hunk actions, texts=%v", tester.Texts())
+	if tester.HasText("unchanged lines") || tester.HasText("@@ -12,7 +12,7 @@") || tester.HasText("Stage Hunk") || !tester.HasText("line 30") || !tester.HasExactText("1/1") {
+		t.Fatalf("Show entire file should render continuous full file without hunk separators, texts=%v", tester.Texts())
 	}
 	if btn, ok := tester.AccessByRole(ui.RoleButton, "Show entire file"); !ok || !btn.Selected {
 		t.Fatalf("Show entire file button = %+v (ok=%v), want selected", btn, ok)
@@ -550,10 +550,10 @@ func TestDiffHeaderContextControlsAndClickableGap(t *testing.T) {
 		t.Fatalf("Show more context lines during full file = %+v (ok=%v), want disabled", btn, ok)
 	}
 
-	// Toggling Show entire file off restores collapsed gaps cleanly.
+	// Toggling Show entire file off restores collapsed gaps and hunk actions cleanly.
 	v6Click(t, tester, "Show entire file")
-	if !tester.HasExactText("⋮ 8 unchanged lines") || !tester.HasExactText("⋮ 9 unchanged lines") {
-		t.Fatalf("turning off Show entire file did not restore gaps, texts=%v", tester.Texts())
+	if !tester.HasExactText("⋮ 8 unchanged lines") || !tester.HasExactText("⋮ 9 unchanged lines") || !tester.HasText("@@ -12,7 +12,7 @@") || !tester.HasText("Stage Hunk") {
+		t.Fatalf("turning off Show entire file did not restore gaps and hunk actions, texts=%v", tester.Texts())
 	}
 }
 

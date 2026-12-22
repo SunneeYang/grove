@@ -508,16 +508,19 @@ func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters,
 		extraCtx = diffCtx.Lines - DefaultDiffContext
 	}
 	oldAt, newAt := 1, 1
-	appendGap := func(i, oldEnd, newEnd int, hasPrev, hasNext bool) {
+	appendGap := func(i, oldEnd, newEnd int, hasPrev, hasNext bool) bool {
 		size := newEnd - newAt
+		if size == 0 && oldEnd == oldAt {
+			return true
+		}
 		if oldAt < 1 || newAt < 1 || size <= 0 || size != oldEnd-oldAt || newEnd > len(diff.NewLines)+1 || oldEnd > len(diff.OldLines)+1 {
-			return
+			return false
 		}
 		if diff.OldLines[oldAt-1] != diff.NewLines[newAt-1] || diff.OldLines[oldEnd-2] != diff.NewLines[newEnd-2] {
-			return
+			return false
 		}
 		if needFullEq && !slices.Equal(diff.OldLines[oldAt-1:oldEnd-1], diff.NewLines[newAt-1:newEnd-1]) {
-			return
+			return false
 		}
 		appendContext := func(offset int) {
 			oldLine, newLine := oldAt+offset, newAt+offset
@@ -539,7 +542,7 @@ func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters,
 			for j := range size {
 				appendContext(j)
 			}
-			return
+			return true
 		}
 		expansion := expansions[i]
 		extraHead, extraTail := 0, 0
@@ -573,8 +576,10 @@ func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters,
 		for j := size - tail; j < size; j++ {
 			appendContext(j)
 		}
+		return false
 	}
 	prevVisible := false
+	skippedHidden := false
 	for h := range diff.Hunks {
 		hunk := &diff.Hunks[h]
 		nextOld := max(1, hunk.OldStart)
@@ -590,14 +595,21 @@ func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters,
 		if !hidden[h] && !diffCtx.FullFile {
 			keep, leadTrim, trailTrim = HunkVisibleLines(hunk.Lines, diffCtx.Lines)
 		}
+		gapFilled := false
 		if !hidden[h] {
-			appendGap(h, nextOld+leadTrim, nextNew+leadTrim, prevVisible, true)
+			gapEndNew := nextNew + leadTrim
+			gapFilled = appendGap(h, nextOld+leadTrim, gapEndNew, prevVisible, true)
+			if skippedHidden && gapEndNew == newAt {
+				gapFilled = false
+			}
 		}
 		oldAt, newAt = nextOld+hunk.OldCount-trailTrim, nextNew+hunk.NewCount-trailTrim
 		if hidden[h] {
+			skippedHidden = true
 			continue
 		}
 		prevVisible = true
+		skippedHidden = false
 		appendRow := func(kind DiffRowKind, left, right int) {
 			var marks DiffMarks
 			if left >= 0 {
@@ -612,8 +624,11 @@ func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters,
 			}
 			data.Rows = append(data.Rows, DiffRow{Kind: kind, Hunk: h, Left: left, Right: right, Marks: marks})
 		}
-		data.Hunks = append(data.Hunks, len(data.Rows))
-		appendRow(DiffRowHunk, -1, -1)
+		hunkRow := len(data.Rows)
+		// Omit hunk separators in FullFile mode once preceding lines are continuous.
+		if !diffCtx.FullFile || !gapFilled {
+			appendRow(DiffRowHunk, -1, -1)
+		}
 		lines := hunk.Lines
 		for i := 0; i < len(lines); {
 			if keep != nil && !keep[i] {
@@ -652,6 +667,9 @@ func FlattenDiffRows(diff *model.FileDiff, sideBySide bool, filters DiffFilters,
 				appendRow(DiffRowSplit, i, i)
 			}
 			i++
+		}
+		if len(data.Rows) > hunkRow {
+			data.Hunks = append(data.Hunks, hunkRow)
 		}
 	}
 	appendGap(len(diff.Hunks), len(diff.OldLines)+1, len(diff.NewLines)+1, prevVisible, false)
