@@ -2416,3 +2416,78 @@ func TestServeBranchResolveConflictRejectsDriftedExpectedState(t *testing.T) {
 		t.Fatalf("expected f.txt staged after Stage Anyway, still unmerged: %q", unmerged)
 	}
 }
+
+func TestServePreservesExternalDialogDefaultsOnConfigWrites(t *testing.T) {
+	w := newTestWorkspace(t)
+	client := startTestServe(t, w.configPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+
+	var staleCfgRes struct {
+		Config config.Config `json:"config"`
+	}
+	client.call("config.get", map[string]any{}, &staleCfgRes)
+	if staleCfgRes.Config.UI.CreateTagPush {
+		t.Fatal("expected initial CreateTagPush=false")
+	}
+
+	// Simulate Desktop GUI persisting remembered dialog defaults while grove serve is running.
+	external, err := config.Load(w.configPath)
+	if err != nil {
+		t.Fatalf("load config.toml: %v", err)
+	}
+	external.UI.CreateTagPush = true
+	external.UI.SaveStashIncludeUntracked = true
+	external.UI.MergeStrategy = "no_ff"
+	external.UI.NewBranchCheckout = false
+	external.UI.CreateWorktreeNewBranch = false
+	external.UI.GitFlowFinishDeleteBranch = false
+	external.UI.GitFlowFinishCreateTag = false
+	if err := config.Save(w.configPath, external); err != nil {
+		t.Fatalf("save external config.toml: %v", err)
+	}
+
+	assertPreserved := func(step string) {
+		t.Helper()
+		reloaded, err := config.Load(w.configPath)
+		if err != nil {
+			t.Fatalf("%s: reload config.toml: %v", step, err)
+		}
+		if !reloaded.UI.CreateTagPush || !reloaded.UI.SaveStashIncludeUntracked ||
+			reloaded.UI.MergeStrategy != "no_ff" || reloaded.UI.NewBranchCheckout ||
+			reloaded.UI.CreateWorktreeNewBranch || reloaded.UI.GitFlowFinishDeleteBranch ||
+			reloaded.UI.GitFlowFinishCreateTag {
+			t.Fatalf("%s: clobbered GUI dialog defaults on disk: %+v", step, reloaded.UI)
+		}
+	}
+
+	var freshGet struct {
+		Config config.Config `json:"config"`
+	}
+	client.call("config.get", map[string]any{}, &freshGet)
+	if !freshGet.Config.UI.CreateTagPush {
+		t.Fatalf("config.get did not reflect external create_tag_push=true: %+v", freshGet.Config.UI)
+	}
+
+	client.call("config.setFileTreeMode", map[string]any{"enabled": false}, nil)
+	assertPreserved("config.setFileTreeMode")
+
+	client.call("workspace.setRepoSort", map[string]any{"mode": config.RepoSortActive}, nil)
+	assertPreserved("workspace.setRepoSort")
+
+	client.call("workspace.togglePinRepo", map[string]any{"repoPath": w.dirty}, nil)
+	assertPreserved("workspace.togglePinRepo")
+
+	staleCfgRes.Config.MaxScanDepth = 6
+	client.call("config.save", map[string]any{"config": staleCfgRes.Config}, nil)
+	assertPreserved("stale config.save")
+
+	client.call("config.save", map[string]any{
+		"gitOnly": true,
+		"config":  config.Config{Git: config.GitConfig{Source: config.GitSourceSystem}},
+	}, nil)
+	assertPreserved("gitOnly config.save")
+}

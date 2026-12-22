@@ -335,11 +335,7 @@ func (s *serveServer) persistHostAutoStart(hostID string) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
-	if curCfg == nil {
-		return
-	}
-	next := curCfg.Clone()
+	next := s.latestConfig()
 	changed := false
 	for i := range next.Hosts {
 		if next.Hosts[i].ID == hostID {

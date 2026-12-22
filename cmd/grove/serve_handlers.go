@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -228,16 +229,16 @@ func (s *serveServer) dispatch(ctx context.Context, method string, rawParams jso
 
 	// Config
 	case "config.get":
-		_, cfg, _ := s.snapshotState()
+		cfg := s.latestConfig()
 		_, statErr := os.Stat(s.configPath)
 		return map[string]any{
-			"config":          cfg,
+			"config":          &cfg,
 			"configPath":      s.configPath,
 			"configExists":    statErr == nil,
 			"needsOnboarding": cfg.NeedsOnboarding(),
-			"repoSort":        effectiveRepoSort(cfg),
-			"pinnedRepos":     nonNilSlice(pinnedReposForHost(groveapp.LocalHostID, cfg)),
-			"hiddenEntries":   nonNilSlice(allHiddenEntryDTOs(cfg)),
+			"repoSort":        effectiveRepoSort(&cfg),
+			"pinnedRepos":     nonNilSlice(pinnedReposForHost(groveapp.LocalHostID, &cfg)),
+			"hiddenEntries":   nonNilSlice(allHiddenEntryDTOs(&cfg)),
 		}, nil
 	case "config.save":
 		return s.handleConfigSave(rawParams)
@@ -455,8 +456,7 @@ func (s *serveServer) handleWorkspaceAddRoot(_ context.Context, raw json.RawMess
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
-	next := curCfg.Clone()
+	next := s.latestConfig()
 	if !slices.Contains(next.Roots, expanded) {
 		next.Roots = append(next.Roots, expanded)
 	}
@@ -524,8 +524,7 @@ func (s *serveServer) handleWorkspaceSetRoots(_ context.Context, raw json.RawMes
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
-	next := curCfg.Clone()
+	next := s.latestConfig()
 	if hasDelta {
 		merged := make([]string, 0, len(next.Roots)+len(add))
 		for _, existing := range next.Roots {
@@ -841,8 +840,7 @@ func (s *serveServer) handleWorkspaceSetRepoSort(raw json.RawMessage) (any, erro
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
-	next := curCfg.Clone()
+	next := s.latestConfig()
 	next.UI.RepoSort = mode
 	if err := s.saveAndSyncConfigLocked(next); err != nil {
 		return nil, err
@@ -870,8 +868,7 @@ func (s *serveServer) handleWorkspaceTogglePinRepo(raw json.RawMessage) (any, er
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
-	next := curCfg.Clone()
+	next := s.latestConfig()
 	list, ok := hostPinnedList(&next, hid)
 	if !ok {
 		return nil, invalidParams(fmt.Sprintf("host %q not found", hid))
@@ -923,8 +920,7 @@ func (s *serveServer) handleWorkspaceHideEntry(raw json.RawMessage, isDir bool) 
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
-	next := curCfg.Clone()
+	next := s.latestConfig()
 	list, ok := hostVisibilityList(&next, hid, isDir)
 	if !ok {
 		return nil, invalidParams(fmt.Sprintf("host %q not found", hid))
@@ -969,8 +965,7 @@ func (s *serveServer) handleWorkspaceUnhideEntry(raw json.RawMessage) (any, erro
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
-	next := curCfg.Clone()
+	next := s.latestConfig()
 	list, ok := hostVisibilityList(&next, hid, p.IsDir)
 	if !ok {
 		return nil, invalidParams(fmt.Sprintf("host %q not found", hid))
@@ -3343,6 +3338,24 @@ func (s *serveServer) handleHealthApply(ctx context.Context, raw json.RawMessage
 
 // --- Config ---
 
+// latestConfig reloads the on-disk config when present so sidecar writes do not
+// clobber preferences written concurrently by Desktop GUI or TUI (such as
+// ui.create_tag_push and other remembered dialog defaults).
+func (s *serveServer) latestConfig() config.Config {
+	if s.configPath != "" {
+		if _, err := os.Stat(s.configPath); err == nil {
+			if disk, err := config.Load(s.configPath); err == nil {
+				return disk.Clone()
+			}
+		}
+	}
+	_, curCfg, _ := s.snapshotState()
+	if curCfg != nil {
+		return curCfg.Clone()
+	}
+	return config.Default().Clone()
+}
+
 func (s *serveServer) handleConfigSave(raw json.RawMessage) (any, error) {
 	p, err := decodeParams[struct {
 		Config  *config.Config `json:"config"`
@@ -3358,40 +3371,51 @@ func (s *serveServer) handleConfigSave(raw json.RawMessage) (any, error) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
+	base := s.latestConfig()
 	var next config.Config
-	if p.GitOnly && curCfg != nil {
-		next = curCfg.Clone()
+	if p.GitOnly {
+		next = base
 		next.Git = p.Config.Git
 	} else {
 		next = p.Config.Clone()
-		if curCfg != nil {
-			// Preserve UI/sidebar-owned sort, file tree mode, visibility, pinning, and collapse fields when unrelated settings save.
-			if curCfg.UI.RepoSort != "" {
-				next.UI.RepoSort = curCfg.UI.RepoSort
+		// Preserve Desktop/TUI/sidebar-owned UI fields (including remembered dialog
+		// defaults like create_tag_push), shortcuts, update policy, sidebar state,
+		// and remote server state when VS Code saves settings.
+		ui := base.UI
+		if p.Config.UI.PullStrategy != "" {
+			ui.PullStrategy = p.Config.UI.PullStrategy
+		}
+		if p.Config.UI.HistorySort != "" {
+			ui.HistorySort = p.Config.UI.HistorySort
+		}
+		ui.DiffMode = p.Config.UI.DiffMode
+		next.UI = ui
+		if len(next.Shortcuts) == 0 && len(base.Shortcuts) > 0 {
+			next.Shortcuts = maps.Clone(base.Shortcuts)
+		}
+		if next.Update == (config.UpdateConfig{}) {
+			next.Update = base.Update
+		}
+		next.Groups.HiddenRepos = slices.Clone(base.Groups.HiddenRepos)
+		next.Groups.HiddenDirs = slices.Clone(base.Groups.HiddenDirs)
+		next.Groups.PinnedRepos = slices.Clone(base.Groups.PinnedRepos)
+		next.Groups.CollapsedGroups = slices.Clone(base.Groups.CollapsedGroups)
+		next.Groups.CollapsedHosts = slices.Clone(base.Groups.CollapsedHosts)
+		next.RemoteServer = base.RemoteServer
+		next.RemoteServer.ListenAddrs = slices.Clone(base.RemoteServer.ListenAddrs)
+		if p.Config.Hosts == nil && len(base.Hosts) > 0 {
+			next.Hosts = base.Clone().Hosts
+		} else if len(next.Hosts) > 0 && len(base.Hosts) > 0 {
+			curByID := make(map[string]config.HostConfig, len(base.Hosts))
+			for _, h := range base.Hosts {
+				curByID[h.ID] = h
 			}
-			next.UI.FileTreeMode = curCfg.UI.FileTreeMode
-			next.Groups.HiddenRepos = slices.Clone(curCfg.Groups.HiddenRepos)
-			next.Groups.HiddenDirs = slices.Clone(curCfg.Groups.HiddenDirs)
-			next.Groups.PinnedRepos = slices.Clone(curCfg.Groups.PinnedRepos)
-			next.Groups.CollapsedGroups = slices.Clone(curCfg.Groups.CollapsedGroups)
-			next.Groups.CollapsedHosts = slices.Clone(curCfg.Groups.CollapsedHosts)
-			next.RemoteServer = curCfg.RemoteServer
-			next.RemoteServer.ListenAddrs = slices.Clone(curCfg.RemoteServer.ListenAddrs)
-			if p.Config.Hosts == nil && len(curCfg.Hosts) > 0 {
-				next.Hosts = curCfg.Clone().Hosts
-			} else if len(next.Hosts) > 0 && len(curCfg.Hosts) > 0 {
-				curByID := make(map[string]config.HostConfig, len(curCfg.Hosts))
-				for _, h := range curCfg.Hosts {
-					curByID[h.ID] = h
-				}
-				for i := range next.Hosts {
-					if existing, ok := curByID[next.Hosts[i].ID]; ok {
-						next.Hosts[i].HiddenRepos = slices.Clone(existing.HiddenRepos)
-						next.Hosts[i].HiddenDirs = slices.Clone(existing.HiddenDirs)
-						next.Hosts[i].PinnedRepos = slices.Clone(existing.PinnedRepos)
-						next.Hosts[i].CollapsedGroups = slices.Clone(existing.CollapsedGroups)
-					}
+			for i := range next.Hosts {
+				if existing, ok := curByID[next.Hosts[i].ID]; ok {
+					next.Hosts[i].HiddenRepos = slices.Clone(existing.HiddenRepos)
+					next.Hosts[i].HiddenDirs = slices.Clone(existing.HiddenDirs)
+					next.Hosts[i].PinnedRepos = slices.Clone(existing.PinnedRepos)
+					next.Hosts[i].CollapsedGroups = slices.Clone(existing.CollapsedGroups)
 				}
 			}
 		}
@@ -3423,8 +3447,7 @@ func (s *serveServer) handleConfigSetFileTreeMode(raw json.RawMessage) (any, err
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
-	next := curCfg.Clone()
+	next := s.latestConfig()
 	next.UI.FileTreeMode = *p.Enabled
 	if err := s.saveAndSyncConfigLocked(next); err != nil {
 		return nil, err
@@ -4210,8 +4233,7 @@ func (s *serveServer) handleRemotePairPeer(ctx context.Context, raw json.RawMess
 
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
-	_, latestCfg, _ := s.snapshotState()
-	next := latestCfg.Clone()
+	next := s.latestConfig()
 	hc.ID = remoteruntime.GenerateHostID(hc.Name, next.Hosts)
 	next.Hosts = append(next.Hosts, hc)
 	if err := s.saveAndSyncConfigLocked(next); err != nil {
@@ -4293,8 +4315,7 @@ func (s *serveServer) handleRemoteSaveHost(raw json.RawMessage) (any, error) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
-	next := curCfg.Clone()
+	next := s.latestConfig()
 
 	existingIdx := -1
 	if hc.ID != "" {
@@ -4391,8 +4412,7 @@ func (s *serveServer) handleRemoteRemoveHost(raw json.RawMessage) (any, error) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
-	next := curCfg.Clone()
+	next := s.latestConfig()
 	next.Hosts = slices.DeleteFunc(next.Hosts, func(h config.HostConfig) bool {
 		return h.ID == hid
 	})
@@ -4426,8 +4446,7 @@ func (s *serveServer) handleRemoteToggleHost(raw json.RawMessage) (any, error) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
-	next := curCfg.Clone()
+	next := s.latestConfig()
 	var updated config.HostConfig
 	found := false
 	for i := range next.Hosts {
@@ -4484,7 +4503,7 @@ func (s *serveServer) handleRemoteToggleServer(raw json.RawMessage) (any, error)
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
+	curCfg := s.latestConfig()
 	rm := s.ensureRemoteManager()
 	port := curCfg.RemoteServer.Port
 	if port <= 0 {
@@ -4496,7 +4515,7 @@ func (s *serveServer) handleRemoteToggleServer(raw json.RawMessage) (any, error)
 		return nil, startErr
 	}
 
-	next := curCfg.Clone()
+	next := s.latestConfig()
 	next.RemoteServer.Enabled = p.Enabled
 	next.RemoteServer.Port = port
 	if len(next.RemoteServer.ListenAddrs) == 0 && len(st.BindStatuses) > 0 {
@@ -4534,7 +4553,6 @@ func (s *serveServer) handleRemoteSaveServer(raw json.RawMessage) (any, error) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
 
-	_, curCfg, _ := s.snapshotState()
 	port := p.Port
 	if port == 0 {
 		port = config.DefaultRemoteServerPort
@@ -4545,7 +4563,7 @@ func (s *serveServer) handleRemoteSaveServer(raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 
-	next := curCfg.Clone()
+	next := s.latestConfig()
 	next.RemoteServer.Port = port
 	next.RemoteServer.ListenAddrs = slices.Clone(p.ListenAddrs)
 	if err := next.Normalize(); err != nil {
