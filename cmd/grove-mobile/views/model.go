@@ -82,6 +82,7 @@ const (
 	SheetTableOptions
 	SheetRepoActions
 	SheetUpdate
+	SheetErrorRecovery
 )
 
 type pendingRepoActionKind int
@@ -291,6 +292,9 @@ type UIState struct {
 	SheetHunkIndex        int
 	SheetHunkFile         mobile.File
 	SheetPullStrategy     model.PullStrategy
+	RecoveryChoice        *ui.Signal[app.GitErrorActionKind]
+	RecoveryDetailsOpen   *ui.Signal[bool]
+	lastAutoOpenedErrKey  string
 	SheetStashIndex       int
 	SheetStashLabel       string
 	SheetCommitSHA        string
@@ -425,6 +429,8 @@ func NewUIState(dark bool) *UIState {
 		SheetOpen:             ui.NewSignal(false),
 		SheetGen:              ui.NewSignal(uint64(0)),
 		SheetPullStrategy:     model.PullFFOnly,
+		RecoveryChoice:        ui.NewSignal(app.GitErrorActionKind("")),
+		RecoveryDetailsOpen:   ui.NewSignal(false),
 		PairURIInput:          ui.NewSignal(""),
 		HostNameInput:         ui.NewSignal(""),
 		HostRootsInput:        ui.NewSignal(""),
@@ -613,6 +619,25 @@ func (st *UIState) prepareSheetOpen(kind SheetKind, target mobile.Target) {
 func (st *UIState) OpenSheet(kind SheetKind, target mobile.Target) {
 	st.SheetStack = []SheetKind{kind}
 	st.prepareSheetOpen(kind, target)
+}
+
+// OpenRecoverySheet initializes recovery selection and detail state before opening SheetErrorRecovery.
+func (st *UIState) OpenRecoverySheet(state mobile.State) {
+	var firstPrimary app.GitErrorActionKind
+	expandDetail := false
+	if state.ErrorDiagnosis != nil {
+		expandDetail = state.ErrorDiagnosis.ExpandDetail
+		for _, a := range state.ErrorDiagnosis.Actions {
+			if a.Secondary || !mobileActionSupported(a.Kind) {
+				continue
+			}
+			firstPrimary = a.Kind
+			break
+		}
+	}
+	st.RecoveryChoice.Set(firstPrimary)
+	st.RecoveryDetailsOpen.Set(expandDetail)
+	st.OpenSheet(SheetErrorRecovery, state.Target)
 }
 
 // PushSheet pushes a child sheet onto the stack so canceling returns cleanly to its parent.
@@ -1103,6 +1128,25 @@ func (st *UIState) SyncAndRunPending(s mobile.State, act mobile.Actions) {
 	} else if s.Notice != st.lastShownNotice {
 		st.lastShownNotice = s.Notice
 		st.ShowToast(s.Notice)
+	}
+
+	// Auto-open SheetErrorRecovery once for each foreground Tier 3 error when no modal/prompt holds focus.
+	if s.Error == "" || s.ErrorDiagnosis == nil {
+		st.lastAutoOpenedErrKey = ""
+		if st.SheetOpen.Peek() && st.Sheet.Peek() == SheetErrorRecovery {
+			st.CloseAllSheets()
+		}
+	} else if s.Busy == "" {
+		errKey := s.Target.Key.HostID + "\x00" + s.Target.Key.Path + "\x00" + s.Error
+		if errKey != st.lastAutoOpenedErrKey {
+			st.lastAutoOpenedErrKey = errKey
+			if s.ErrorDiagnosis.Presentation == app.ErrorPresentationDialog &&
+				!st.SheetOpen.Peek() &&
+				s.Prompt == nil &&
+				s.Invitation == nil {
+				st.OpenRecoverySheet(s)
+			}
+		}
 	}
 
 	if !s.Loading && st.Refreshing.Peek() {

@@ -93,6 +93,7 @@ type WireGitError struct {
 	Cmd      []string `json:"cmd,omitempty"`
 	Dir      string   `json:"dir,omitempty"`
 	ExitCode int      `json:"exit_code"`
+	Stdout   string   `json:"stdout,omitempty"`
 	Stderr   string   `json:"stderr,omitempty"`
 }
 
@@ -172,6 +173,7 @@ func EncodeError(err error) *WireError {
 				Cmd:      slices.Clone(gitErr.Cmd),
 				Dir:      gitErr.Dir,
 				ExitCode: gitErr.ExitCode,
+				Stdout:   gitErr.Stdout,
 				Stderr:   gitErr.Stderr,
 			},
 		}
@@ -207,6 +209,7 @@ func DecodeError(w *WireError) error {
 				Cmd:      slices.Clone(w.GitError.Cmd),
 				Dir:      w.GitError.Dir,
 				ExitCode: w.GitError.ExitCode,
+				Stdout:   w.GitError.Stdout,
 				Stderr:   w.GitError.Stderr,
 			}
 		}

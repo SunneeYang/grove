@@ -233,10 +233,11 @@ func TestBidirectionalAskPassCallback(t *testing.T) {
 
 func TestStructuredErrorRestoration(t *testing.T) {
 	gitErrSample := &gitexec.GitError{
-		Cmd:      []string{"git", "push", "origin", "main"},
+		Cmd:      []string{"git", "push", "--porcelain", "origin", "main"},
 		Dir:      "/work/repo",
-		ExitCode: 128,
-		Stderr:   "fatal: authentication failed",
+		ExitCode: 1,
+		Stdout:   "!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\n",
+		Stderr:   "error: failed to push some refs to 'origin'",
 	}
 
 	cases := []struct {
@@ -292,7 +293,8 @@ func TestStructuredErrorRestoration(t *testing.T) {
 					t.Fatalf("got %T (%v), want *gitexec.GitError", got, got)
 				}
 				if ge.Dir != gitErrSample.Dir || ge.ExitCode != gitErrSample.ExitCode ||
-					ge.Stderr != gitErrSample.Stderr || strings.Join(ge.Cmd, " ") != strings.Join(gitErrSample.Cmd, " ") {
+					ge.Stdout != gitErrSample.Stdout || ge.Stderr != gitErrSample.Stderr ||
+					strings.Join(ge.Cmd, " ") != strings.Join(gitErrSample.Cmd, " ") {
 					t.Fatalf("restored GitError = %+v, want %+v", ge, gitErrSample)
 				}
 			},

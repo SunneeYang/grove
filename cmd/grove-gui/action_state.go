@@ -234,7 +234,23 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 				c.vm.ActionDialog = nil
 				switch {
 				case tagPushError != nil:
-					c.toastLocked(views.ToastWarn, fmt.Sprintf("Created tag '%s' locally. Push failed: %v", name, tagPushError))
+					diag := app.DiagnoseGitError(tagPushError)
+					actions := make([]views.ToastAction, 0, len(diag.Actions))
+					for _, a := range diag.Actions {
+						actions = append(actions, views.ToastAction{Kind: a.Kind, Label: a.Label})
+					}
+					c.setToastLocked(views.ToastMessage{
+						Kind:    views.ToastWarn,
+						Text:    fmt.Sprintf("Created tag '%s' locally. %s", name, diag.Summary),
+						Hint:    diag.Hint,
+						Detail:  diag.Detail,
+						Actions: actions,
+					})
+					c.lastActionToastID = c.toastID
+					c.toastHostID = hostID
+					c.toastRepoPath = c.vm.SelectedRepoPath
+					c.toastWorktreePath = target
+					c.toastErrorKind = diag.Kind
 				case d.Kind == views.ActionCreateTag && input.Option:
 					c.toastLocked(views.ToastSuccess, "Created and pushed tag.")
 				case d.Kind == views.ActionDeleteBranch && deleteResult.RemoteRef != "":
@@ -244,7 +260,7 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 				}
 			} else {
 				next := *d
-				next.Error = err.Error()
+				next.Error = formatInlineError(err)
 				next.Unmerged = d.Unmerged || errors.Is(err, branch.ErrBranchNotMerged)
 				c.vm.ActionDialog = &next
 			}
@@ -359,7 +375,7 @@ func (c *Controller) submitMergeDialogLocked(d views.ActionDialog, in views.Acti
 			return
 		}
 		next := d
-		next.Error = err.Error()
+		next.Error = formatInlineError(err)
 		c.vm.ActionDialog = &next
 	})
 	return true

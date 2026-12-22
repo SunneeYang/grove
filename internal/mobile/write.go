@@ -331,17 +331,17 @@ func (c *Controller) writeScoped(t Target, name string, scope checkScope, fn fun
 		return
 	}
 	if !c.readable(t) || !s.CanWrite {
-		s.Error = errStale.Error()
+		s.Error, s.ErrorDiagnosis = errStale.Error(), nil
 		c.notify()
 		return
 	}
 	if (s.Operation.InProgress || s.Operation.HasConflicts) && name != "Continue" && name != "Skip" && name != "Abort" && name != "Stage" && name != "Resolve" {
-		s.Error = "Finish the current Git operation first."
+		s.Error, s.ErrorDiagnosis = "Finish the current Git operation first.", nil
 		c.notify()
 		return
 	}
 	svc, seen, prior := c.service, *s, c.review
-	s.Busy, s.Error, s.Notice = name, "", ""
+	s.Busy, s.Error, s.ErrorDiagnosis, s.Notice = name, "", nil, ""
 	s.CanWrite, s.CanPush, s.CanAmend = false, false, false
 	c.notify()
 	ctx, cancel := context.WithTimeout(c.ctx, 3*time.Minute)
@@ -382,12 +382,33 @@ func (c *Controller) writeScoped(t Target, name string, scope checkScope, fn fun
 		c.stopWrite = nil
 		s.Busy = ""
 		if err != nil {
-			s.Error = err.Error()
+			setStateError(s, err)
 		} else if s.Notice == "" {
 			s.Notice = name + " completed"
 		}
 		c.reload()
 	})
+}
+
+func setStateError(s *State, err error) {
+	if err == nil {
+		s.Error, s.ErrorDiagnosis = "", nil
+		return
+	}
+	diag := app.DiagnoseGitError(err).ForBranchContext(s.Repo.Branch, s.Upstream)
+	if diag.Kind != "" {
+		msg := diag.Summary
+		if prefix, _, ok := strings.Cut(err.Error(), ": "); ok &&
+			strings.Contains(strings.ToLower(prefix), "succeeded") &&
+			!strings.Contains(strings.ToLower(msg), strings.ToLower(prefix)) {
+			msg = prefix + ": " + diag.Summary
+		}
+		s.Error = msg
+		s.ErrorDiagnosis = &diag
+		return
+	}
+	s.Error = err.Error()
+	s.ErrorDiagnosis = nil
 }
 
 func (c *Controller) active(t Target, svc *app.Services) bool {

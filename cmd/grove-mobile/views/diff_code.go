@@ -50,7 +50,7 @@ func diffPaneView(p theme.Palette, st *UIState, state mobile.State, act mobile.A
 					}
 				})
 			}
-			renderBusyAndErrorBanners(p, state)
+			renderBusyAndErrorBanners(p, st, state, act)
 		}
 
 		// Never render a history commit file inside TabChanges while clear is in flight.

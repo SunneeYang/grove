@@ -6,6 +6,7 @@ import type {
   DiffTarget,
   DiffViewOptions,
   FileDiff,
+  GitErrorDiagnosis,
   GitFlowKind,
   HostKind,
   InitMessage,
@@ -63,6 +64,20 @@ export type GitFlowDialogState =
   | { mode: 'init' }
   | { mode: 'start'; kind: GitFlowKind }
   | { mode: 'finish'; kind: GitFlowKind; name: string; branch: string };
+
+export interface RecoveryDialogState {
+  open: boolean;
+  repoPath: string;
+  branch: string;
+  upstream: string;
+  diagnosis: GitErrorDiagnosis;
+}
+
+export interface PostPullReadyState {
+  repoPath: string;
+  branch: string;
+  destination: string;
+}
 
 export type SelectionContext = {
   hostId: string;
@@ -163,6 +178,8 @@ export interface WorkbenchState {
   fileTreeMode: boolean;
   paneSizes: PaneSizes;
   gitFlowDialog: GitFlowDialogState;
+  recoveryDialog: RecoveryDialogState | null;
+  postPullReady: PostPullReadyState | null;
   healthOpen: boolean;
   authModalOpen: boolean;
   settingsTab: SettingsTab;
@@ -219,6 +236,8 @@ const initialState: WorkbenchState = {
   fileTreeMode: true,
   paneSizes: { ...DEFAULT_PANE_SIZES },
   gitFlowDialog: null,
+  recoveryDialog: null,
+  postPullReady: null,
   healthOpen: false,
   authModalOpen: false,
   settingsTab: 'hosts',

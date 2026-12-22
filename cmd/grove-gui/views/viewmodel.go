@@ -60,6 +60,33 @@ const (
 	TabInspectorCommit
 )
 
+type RecoveryDialogState struct {
+	ID           uint64
+	Open         bool // true = centered 520px modal; false = worktree-bound reopen or contextual error strip
+	HostID       string
+	HostName     string
+	HostKind     app.HostKind
+	RepoName     string
+	RepoPath     string
+	WorktreePath string
+	Branch       string
+	HeadSHA      string
+	Upstream     string
+	Diagnosis    app.GitErrorDiagnosis
+}
+
+type PostPullNotice struct {
+	ID           uint64
+	HostID       string
+	RepoPath     string
+	WorktreePath string
+	Branch       string
+	HeadSHA      string
+	Destination  string
+	Ahead        int
+	Strategy     model.PullStrategy
+}
+
 type ToastKind string
 
 const (
@@ -69,11 +96,18 @@ const (
 	ToastError   ToastKind = "error"
 )
 
+type ToastAction struct {
+	Kind  app.GitErrorActionKind
+	Label string
+}
+
 type ToastMessage struct {
 	ID          uint64
 	Kind        ToastKind
 	Text        string
+	Hint        string
 	Detail      string
+	Actions     []ToastAction
 	BatchReport bool
 	Persistent  bool
 }
@@ -347,6 +381,8 @@ type ViewModel struct {
 	RepoOperationSummaries map[string]RepoOperationSummary
 	SyncRunning       bool
 	ActionDialog      *ActionDialog
+	RecoveryDialog    *RecoveryDialogState
+	PostPullNotice    *PostPullNotice
 	Stashes           []model.StashItem
 	SelectedStash     *model.StashItem
 	StashFiles        []model.FileChange
@@ -779,8 +815,15 @@ type Actions struct {
 	CreateWorktree          func(branch, baseRef, targetPath string, newBranch bool)
 	ConfirmRemoveWorktree   func(force, deleteBranch bool)
 
-	DismissToast    func()
-	CancelOperation func()
+	DismissToast          func()
+	RunToastAction        func(toastID uint64, kind app.GitErrorActionKind)
+	CloseRecoveryDialog   func()
+	ReopenRecoveryDialog  func()
+	DismissRecoveryNotice func()
+	RunRecoveryAction     func(dialogID uint64, kind app.GitErrorActionKind)
+	PushPostPull          func(noticeID uint64)
+	DismissPostPull       func()
+	CancelOperation       func()
 
 	SubmitAskPass       func(id uint64, value string)
 	CancelAskPass       func(id uint64)

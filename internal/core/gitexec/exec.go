@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 var fallbackPath = defaultFallbackPath()
@@ -30,10 +31,13 @@ type pathCache struct {
 	templateDir string
 }
 
+const maxGitErrorStdout = 4096
+
 type GitError struct {
 	Cmd      []string
 	Dir      string
 	ExitCode int
+	Stdout   string
 	Stderr   string
 	cause    error
 }
@@ -51,6 +55,9 @@ func (e *GitError) Error() string {
 	}
 	if stderr := strings.TrimSpace(e.Stderr); stderr != "" {
 		return message + ": " + stderr
+	}
+	if stdout := strings.TrimSpace(e.Stdout); stdout != "" {
+		return message + ": " + stdout
 	}
 	return message
 }
@@ -457,9 +464,24 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 		Cmd:      append([]string{executable}, args...),
 		Dir:      dir,
 		ExitCode: exitCode,
+		Stdout:   capGitErrorOutput(output),
 		Stderr:   stderr.String(),
 		cause:    err,
 	}
+}
+
+func capGitErrorOutput(output []byte) string {
+	if len(output) == 0 || bytes.IndexByte(output, 0) >= 0 {
+		return ""
+	}
+	if len(output) > maxGitErrorStdout {
+		output = output[:maxGitErrorStdout]
+		for len(output) > 0 && !utf8.Valid(output) {
+			output = output[:len(output)-1]
+		}
+		return strings.TrimSpace(string(output)) + "\n…(truncated)"
+	}
+	return string(output)
 }
 
 func lookPath(executable, searchPath string) (string, error) {

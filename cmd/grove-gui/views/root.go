@@ -273,6 +273,16 @@ func root(read func() *ViewModel, act Actions, splits *SplitState) ui.Element {
 					actionModal(read, palette, act)
 				}
 			})
+			ui.DynamicOn(func() uint64 {
+				if r := read().RecoveryDialog; r != nil && r.Open {
+					return r.ID
+				}
+				return 0
+			}, func(id uint64) {
+				if id != 0 {
+					recoveryModal(read, palette, act)
+				}
+			})
 			conflictConfirmModal(read, palette, act, splits)
 			ui.Show(func() bool { return read().LFSModalOpen }, func() { lfsModal(read, palette, act) })
 			settingsModal(read, palette, act, splits)
@@ -402,6 +412,7 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 				ConflictBannerLive(key.palette, read, act, splits)
 			}
 		})
+		worktreeFeedbackStrip(read, palette, act)
 		diffView := func() { liveDiffView(read, palette, act, splits) }
 		ui.DynamicOn(func() string {
 			vm := read()

@@ -510,7 +510,12 @@ func (s *serveServer) handleRequest(ctx context.Context, msg rpcMessage) {
 			_ = s.sendError(msg.ID, rpcCodeCancelled, "request cancelled", nil)
 			return
 		}
-		_ = s.sendError(msg.ID, rpcCodeServerError, err.Error(), nil)
+		diag := groveapp.DiagnoseGitError(err)
+		var errData any
+		if diag.Kind != "" || diag.Hint != "" || len(diag.Actions) > 0 {
+			errData = map[string]any{"diagnosis": diag}
+		}
+		_ = s.sendError(msg.ID, rpcCodeServerError, err.Error(), errData)
 		return
 	}
 	_ = s.sendResult(msg.ID, result)

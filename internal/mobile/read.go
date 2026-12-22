@@ -189,14 +189,14 @@ func (c *Controller) choose(key app.RepoKey) error {
 			}
 			if slices.ContainsFunc(r.Worktrees, func(w model.WorktreeInfo) bool { return w.Path == key.Path && w.IsPrunable }) {
 				err := errors.New("This worktree is no longer available.")
-				c.state.Error = err.Error()
+				c.state.Error, c.state.ErrorDiagnosis = err.Error(), nil
 				c.notify()
 				return err
 			}
 		}
 	}
 	err := errors.New("Repository or worktree not found.")
-	c.state.Error = err.Error()
+	c.state.Error, c.state.ErrorDiagnosis = err.Error(), nil
 	c.notify()
 	return err
 }
@@ -260,20 +260,20 @@ func (c *Controller) readReview(watch bool) {
 				if snap, ok := hostSnapshotByID(s.Hosts, t.Key.HostID); ok {
 					if snap.ScanGen == 0 {
 						c.pendingDeniedRetry = true
-						s.Error = err.Error()
+						s.Error, s.ErrorDiagnosis = err.Error(), nil
 						return
 					}
 					if hostHasWorktreePath(snap, t.Key.Path) {
 						c.retriedDeniedForSvc = true
 						c.pendingDeniedRetry = false
-						s.Error = ""
+						s.Error, s.ErrorDiagnosis = "", nil
 						s.Loading = true
 						c.readReview(false)
 						return
 					}
 				}
 			}
-			s.Error = err.Error()
+			setStateError(s, err)
 			return
 		}
 		c.pendingDeniedRetry = false
@@ -666,7 +666,7 @@ func (c *Controller) detail(t Target, hash string) {
 		return
 	}
 	c.clearDetail()
-	s.Error = ""
+	s.Error, s.ErrorDiagnosis = "", nil
 	id, svc := c.detailID, c.service
 	c.loadingDetail = hash != ""
 	s.LoadingCommitSHA = hash
@@ -694,9 +694,9 @@ func (c *Controller) detail(t Target, hash string) {
 		s.LoadingCommitSHA = ""
 		s.LoadingHistory = c.loadingGraph
 		if err != nil {
-			s.Error = err.Error()
+			setStateError(s, err)
 		} else if item.Hash != hash {
-			s.Error = errStale.Error()
+			s.Error, s.ErrorDiagnosis = errStale.Error(), nil
 		} else {
 			s.Commit, s.CommitFiles = &item, files
 		}

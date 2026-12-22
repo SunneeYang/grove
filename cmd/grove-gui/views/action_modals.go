@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/app/remotepath"
 	"grove/internal/core/branch"
 	"grove/internal/core/model"
@@ -407,9 +408,34 @@ func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d Acti
 }
 
 func ErrorDetailModal(palette func() theme.Palette, toast *ToastMessage, open *ui.Signal[bool]) {
+	errorDetailModal(palette, toast, open, nil)
+}
+
+func errorDetailModal(palette func() theme.Palette, toast *ToastMessage, open *ui.Signal[bool], onAction func(app.GitErrorActionKind)) {
 	text := toastCopyText(toast)
 	ctx := ui.Current()
-	operationReportModal(palette, open, "Error Details", toneDanger, vecWarnTriangle, func() { ctx.WriteClipboard(text) }, true, func(p theme.Palette, _ func()) {
+	var footerActions func(theme.Palette, func())
+	if toast != nil && len(toast.Actions) > 0 && onAction != nil {
+		actions := toast.Actions
+		footerActions = func(p theme.Palette, closeDialog func()) {
+			for i, action := range actions {
+				a := action
+				variant := BtnSecondary
+				if i == 0 {
+					variant = BtnPrimary
+				}
+				modalActionButton(p, a.Label, variant, false, func() {
+					closeDialog()
+					onAction(a.Kind)
+				})
+			}
+			ui.Spacer()
+		}
+	}
+	operationReportModal(palette, open, "Error Details", toneDanger, vecWarnTriangle, func() { ctx.WriteClipboard(text) }, footerActions, true, func(p theme.Palette, _ func()) {
+		if toast != nil && strings.TrimSpace(toast.Hint) != "" {
+			dialogCallout(p, toneWarn, toast.Hint)
+		}
 		dialogTargetCard(p, func() {
 			ui.Text(text).Selectable().Style(s.Width(s.Fill), s.BreakAll(true), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta), s.TextColor(p.TextPrimary))
 		})
@@ -430,7 +456,7 @@ func BatchReportModal(palette func() theme.Palette, result *model.BatchResult, o
 			items = append(items, reportItem{idx: len(items), item: item})
 		}
 	}
-	operationReportModal(palette, open, "Batch Report", toneWarn, vecWarnTriangle, nil, false, func(p theme.Palette, closeDialog func()) {
+	operationReportModal(palette, open, "Batch Report", toneWarn, vecWarnTriangle, nil, nil, false, func(p theme.Palette, closeDialog func()) {
 		ui.List(items, func(entry reportItem) int { return entry.idx }, func(entry reportItem, _ ui.ListRow) {
 			item := entry.item
 			name := cmp.Or(item.RepoName, remotepath.Base(item.RepoPath))
@@ -470,7 +496,7 @@ func BatchReportModal(palette func() theme.Palette, result *model.BatchResult, o
 	})
 }
 
-func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], title string, tone dialogTone, icon vectorIcon, copyText func(), scrollBody bool, content func(theme.Palette, func())) {
+func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], title string, tone dialogTone, icon vectorIcon, copyText func(), leadingFooter func(theme.Palette, func()), scrollBody bool, content func(theme.Palette, func())) {
 	size := ui.Current().Size()
 	closeDialog := func() { open.Set(false) }
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
@@ -489,8 +515,11 @@ func operationReportModal(palette func() theme.Palette, open *ui.Signal[bool], t
 			} else {
 				content(p, closeDialog)
 			}
-			ui.Row().Style(s.Width(s.Fill), s.Padding(12, 18), s.Gap(8), s.Justify(s.End), s.NoShrink(true),
+			ui.Row().Style(s.Width(s.Fill), s.Padding(12, 18), s.Gap(8), s.Wrap(true), s.Align(s.Center), s.Justify(s.End), s.NoShrink(true),
 				s.Background(modalFooterBg(p)), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline)).Children(func() {
+				if leadingFooter != nil {
+					leadingFooter(p, closeDialog)
+				}
 				if copyText != nil {
 					modalActionButton(p, "Copy", BtnSecondary, false, copyText)
 				}

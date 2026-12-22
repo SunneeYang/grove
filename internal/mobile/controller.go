@@ -308,7 +308,7 @@ func (c *Controller) hostsChanged() {
 			c.pendingDeniedRetry = false
 			if hostHasWorktreePath(snap, s.Target.Key.Path) {
 				c.retriedDeniedForSvc = true
-				s.Error = ""
+				s.Error, s.ErrorDiagnosis = "", nil
 				s.Loading = true
 				c.readReview(false)
 			}

@@ -31,6 +31,7 @@ import {
 } from '../store/useWorkbenchStore';
 import { isMacPlatform } from '../types';
 import { getBranchOpConflict, notify, openQuickPick, openVSCodeAction, rpc } from '../vscodeApi';
+import { openRecoveryForError } from './RecoveryDialog';
 import { setPendingReturnFocus, useDismiss } from './useDismiss';
 
 export interface TopToolbarProps {
@@ -118,7 +119,12 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
       }
       onRefresh();
     } catch (err) {
-      notify('error', `${label} failed`, err instanceof Error ? err.message : String(err));
+      if (!openRecoveryForError(err, repoPath)) {
+        notify('error', `${label} failed`, err instanceof Error ? err.message : String(err), {
+          repoPath,
+          ...(currentBranch?.Name ? { currentBranch: currentBranch.Name } : {}),
+        });
+      }
       onRefresh();
     } finally {
       setBusyAction(null);

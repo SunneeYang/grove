@@ -48,6 +48,19 @@ func TestRunnerOutputAndGitError(t *testing.T) {
 	if !errors.As(err, &exitErr) {
 		t.Fatalf("GitError did not preserve the exit error: %v", err)
 	}
+
+	// Stdout-only failure (e.g. git commit with nothing staged) should populate GitError.Stdout and Error().
+	_, err = runner.Run(t.Context(), repo, "commit", "-m", "empty")
+	var commitErr *GitError
+	if !errors.As(err, &commitErr) || !strings.Contains(commitErr.Stdout, "nothing to commit") || !strings.Contains(commitErr.Error(), "nothing to commit") {
+		t.Fatalf("stdout-only commit error = %#v, err = %v", commitErr, err)
+	}
+	if got := capGitErrorOutput([]byte("bin\x00data")); got != "" {
+		t.Fatalf("binary stdout should be omitted, got %q", got)
+	}
+	if got := capGitErrorOutput(bytes.Repeat([]byte("a"), maxGitErrorStdout+64)); !strings.HasSuffix(got, "…(truncated)") {
+		t.Fatalf("oversized stdout should truncate, got len=%d", len(got))
+	}
 }
 
 func TestRunnerAugmentsFinderPath(t *testing.T) {

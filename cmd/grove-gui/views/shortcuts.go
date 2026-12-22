@@ -763,7 +763,8 @@ func localChangesEditable(vm *ViewModel) bool {
 }
 
 func workspaceModalOpen(vm *ViewModel) bool {
-	return vm.OnboardingOpen || vm.ActionDialog != nil || vm.HealthModalOpen || vm.LFSModalOpen ||
+	return vm.OnboardingOpen || vm.ActionDialog != nil || (vm.RecoveryDialog != nil && vm.RecoveryDialog.Open) ||
+		vm.HealthModalOpen || vm.LFSModalOpen ||
 		vm.WorktreeModalOpen || len(vm.DiscardConfirmPaths) != 0 || vm.AskPassPrompt != nil ||
 		(vm.AddComputer != nil && vm.AddComputer.Open && !vm.SettingsOpen) || vm.SSHConsent != nil ||
 		vm.Update.ModalOpen
