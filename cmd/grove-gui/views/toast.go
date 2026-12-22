@@ -51,7 +51,11 @@ func notificationOverlays(read func() *ViewModel, palette func() theme.Palette, 
 			return
 		}
 		batch := vm.LastBatch
-		ToastOverlay(key.palette, toast, act.DismissToast, func() { selected.Set(notification{toast, batch}) })
+		hasBanner := func() bool {
+			cur := read()
+			return cur != nil && (cur.OperationState.InProgress || cur.OperationState.HasConflicts)
+		}
+		toastOverlay(key.palette, toast, hasBanner, act.DismissToast, func() { selected.Set(notification{toast, batch}) })
 	})
 	ui.DynamicOn(selected.Get, func(n notification) {
 		if n.toast == nil {
@@ -73,6 +77,10 @@ func notificationOverlays(read func() *ViewModel, palette func() theme.Palette, 
 
 // ToastOverlay renders compact notices and persistent, actionable reports.
 func ToastOverlay(p theme.Palette, toast *ToastMessage, onDismiss, onOpen func()) {
+	toastOverlay(p, toast, nil, onDismiss, onOpen)
+}
+
+func toastOverlay(p theme.Palette, toast *ToastMessage, hasBanner func() bool, onDismiss, onOpen func()) {
 	dotColor := p.Accent
 	switch toast.Kind {
 	case ToastSuccess:
@@ -93,8 +101,16 @@ func ToastOverlay(p theme.Palette, toast *ToastMessage, onDismiss, onOpen func()
 		border = s.RGBA(255, 255, 255, 0.14)
 	}
 	ctx := ui.Current()
+	titleBar := ctx.TitleBar()
+	topOffset := func() s.Length {
+		top := max(p.ToolbarHeight, titleBar.Get().Height)
+		if hasBanner != nil && hasBanner() {
+			top += conflictBannerHeight(p)
+		}
+		return s.Px(top + 12)
+	}
 	ui.Overlay(func() {
-		ui.Column().Style(s.Position(s.Absolute), s.Top(p.ToolbarHeight+12), s.Right(16), s.MaxWidth(480),
+		ui.Column().Style(s.Position(s.Absolute), s.Top(topOffset), s.Right(16), s.MaxWidth(480),
 			s.Padding(8, 12), s.Gap(6), s.Radius(theme.RadiusLg), s.Background(background),
 			s.BorderWidth(1), s.BorderColor(border), s.Shadow(cardShadowFor(p)), toastTransition()).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0)).Children(func() {

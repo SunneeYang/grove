@@ -375,7 +375,6 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 			headName       string
 			middleTab      MiddleTab
 			hasStash       bool
-			busy           bool
 		}
 		ui.DynamicOn(func() conflictBannerKey {
 			vm := read()
@@ -397,7 +396,6 @@ func mainWorkspace(read func() *ViewModel, palette func() theme.Palette, act Act
 				headName:       vm.OperationState.HeadName,
 				middleTab:      vm.MiddleTab,
 				hasStash:       vm.SelectedStash != nil,
-				busy:           vm.SyncRunning || vm.BusyMessage != "" || vm.BranchesLoading,
 			}
 		}, func(key conflictBannerKey) {
 			if key.show {
