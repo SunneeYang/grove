@@ -200,6 +200,26 @@ func sheetTitle(kind SheetKind, state mobile.State, st *UIState) string {
 		return "Repository Actions"
 	case SheetUpdate:
 		return "App Updates"
+	case SheetErrorRecovery:
+		if state.ErrorDiagnosis != nil {
+			switch state.ErrorDiagnosis.Kind {
+			case app.GitErrorPushRemoteAhead:
+				return "Push rejected"
+			case app.GitErrorPushProtectedBranch:
+				return "Protected branch"
+			case app.GitErrorHookFailed:
+				return "Git hook failed"
+			case app.GitErrorAuthFailed:
+				return "Authentication failed"
+			case app.GitErrorIdentityMissing:
+				return "Git identity required"
+			case app.GitErrorDirtyWorkingTree:
+				return "Local changes in the way"
+			case app.GitErrorMergeConflict, app.GitErrorOperationInProgress:
+				return "Resolve conflicts"
+			}
+		}
+		return "Recovery Options"
 	default:
 		return ""
 	}
@@ -343,6 +363,8 @@ func renderSheetContent(p theme.Palette, read func() mobile.State, act mobile.Ac
 			renderRepoActionsSheet(p, st, state, act)
 		case SheetUpdate:
 			renderUpdateSheet(p, st, hooks)
+		case SheetErrorRecovery:
+			renderErrorRecoverySheet(p, st, state, act, hooks)
 		}
 	})
 }
@@ -1867,4 +1889,304 @@ func renderRepoActionsSheet(p theme.Palette, st *UIState, state mobile.State, ac
 		st.LocalToast.Set("Remote path copied")
 		st.CloseAllSheets()
 	})
+}
+
+func mobileActionSupported(kind app.GitErrorActionKind) bool {
+	switch kind {
+	case app.ErrorActionPull,
+		app.ErrorActionPullRebase,
+		app.ErrorActionPullMerge,
+		app.ErrorActionFetch,
+		app.ErrorActionStash,
+		app.ErrorActionViewConflicts,
+		app.ErrorActionNewBranch,
+		app.ErrorActionPush:
+		return true
+	default:
+		return false
+	}
+}
+
+func mobileActionDisabledReason(kind app.GitErrorActionKind, state mobile.State, target mobile.Target, act mobile.Actions) string {
+	if kind == app.ErrorActionViewConflicts {
+		return ""
+	}
+	if state.Target.Key != target.Key || state.Target.Version != target.Version || state.Target.Head != target.Head {
+		return "Repository state changed. Reopen to confirm."
+	}
+	if !state.CanWrite || state.Busy != "" {
+		return "Host is busy or read-only right now."
+	}
+	switch kind {
+	case app.ErrorActionPull, app.ErrorActionPullRebase, app.ErrorActionPullMerge:
+		if state.Upstream == "" {
+			return "No upstream tracking branch configured."
+		}
+		if len(state.Changes) > 0 {
+			return "Commit or stash your changes before pulling on mobile."
+		}
+		if act.Pull == nil {
+			return "Pull is unavailable right now."
+		}
+	case app.ErrorActionFetch:
+		if act.Fetch == nil {
+			return "Fetch is unavailable right now."
+		}
+	case app.ErrorActionPush:
+		if !state.CanPush {
+			if state.PushDisabledReason != "" {
+				return state.PushDisabledReason
+			}
+			return "Push is unavailable on this branch."
+		}
+		if act.Push == nil {
+			return "Push is unavailable right now."
+		}
+	}
+	return ""
+}
+
+func runMobileRecoveryAction(kind app.GitErrorActionKind, st *UIState, target mobile.Target, act mobile.Actions) {
+	switch kind {
+	case app.ErrorActionPull, app.ErrorActionPullRebase:
+		if act.Pull != nil {
+			act.Pull(target, model.PullRebase)
+		}
+		st.CloseAllSheets()
+	case app.ErrorActionPullMerge:
+		if act.Pull != nil {
+			act.Pull(target, model.PullMerge)
+		}
+		st.CloseAllSheets()
+	case app.ErrorActionFetch:
+		if act.Fetch != nil {
+			act.Fetch(target)
+		}
+		st.CloseAllSheets()
+	case app.ErrorActionPush:
+		if act.Push != nil {
+			act.Push(target)
+		}
+		st.CloseAllSheets()
+	case app.ErrorActionStash:
+		st.OpenSheet(SheetSaveStash, target)
+	case app.ErrorActionNewBranch:
+		st.OpenSheet(SheetCreateBranch, target)
+	case app.ErrorActionViewConflicts:
+		st.Tab.Set(TabChanges)
+		st.FocusDiff.Set(false)
+		st.CloseAllSheets()
+	}
+}
+
+func renderErrorRecoverySheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks) {
+	target := st.CapturedTarget
+	targetContextCard(p, state, target)
+
+	diag := state.ErrorDiagnosis
+	if diag == nil {
+		if state.Error != "" {
+			ui.Text(state.Error).Style(s.FontSize(13.5), s.TextColor(p.Danger))
+		}
+		secondaryBtn(p, "Close", false, st.PopSheet).Style(s.Width(s.Fill))
+		return
+	}
+
+	hostName := HostDisplayName(HostByID(state.Hosts, target.Key.HostID))
+	drifted := state.Target.Key != target.Key || state.Target.Version != target.Version || state.Target.Head != target.Head
+	if drifted {
+		ui.Text("Repository state changed. Reopen to confirm.").Style(
+			s.Width(s.Fill), s.Padding(8, 10), s.Radius(6), s.Background(p.BannerWarnBg),
+			s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(p.BannerWarnText),
+		)
+	}
+
+	summaryColor := p.Danger
+	if diag.Severity == "warn" {
+		summaryColor = p.BannerWarnText
+	}
+	ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+		ui.Text(state.Error).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(summaryColor))
+		if dest := diag.TargetDestination(); dest != "" {
+			src := diag.TargetBranch
+			if src == "" {
+				src = target.Branch
+			}
+			refText := dest
+			if src != "" {
+				refText = src + " → " + dest
+			}
+			ui.Text(refText).Style(
+				s.Font(theme.FontMono), s.FontSize(11.5), s.TextColor(p.TextSecondary),
+				s.Padding(3, 8), s.Radius(6), s.Background(p.BgInset), s.AlignSelf(s.Start),
+			)
+		}
+		if diag.Hint != "" {
+			ui.Text(diag.Hint).Style(s.FontSize(13), s.TextColor(p.TextSecondary))
+		}
+	})
+
+	var primaryOpts []app.GitErrorAction
+	var secondaryOpts []app.GitErrorAction
+	var desktopOnly []app.GitErrorAction
+	for _, a := range diag.Actions {
+		if !mobileActionSupported(a.Kind) {
+			desktopOnly = append(desktopOnly, a)
+			continue
+		}
+		if a.Secondary {
+			secondaryOpts = append(secondaryOpts, a)
+		} else {
+			primaryOpts = append(primaryOpts, a)
+		}
+	}
+
+	selectedKind := st.RecoveryChoice.Get()
+	var selectedAction *app.GitErrorAction
+	for i := range primaryOpts {
+		if primaryOpts[i].Kind == selectedKind {
+			selectedAction = &primaryOpts[i]
+			break
+		}
+	}
+	if selectedAction == nil && len(primaryOpts) > 0 {
+		selectedAction = &primaryOpts[0]
+	}
+
+	if len(primaryOpts) >= 2 {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			for _, item := range primaryOpts {
+				opt := item
+				active := selectedAction != nil && selectedAction.Kind == opt.Kind
+				borderCol, bgCol := p.BorderHairline, p.BgControl
+				if active {
+					borderCol, bgCol = p.Accent, p.AccentSubtle
+				}
+				ui.ButtonBase().Label(opt.Label).OnClick(func() {
+					hooks.selection()
+					st.RecoveryChoice.Set(opt.Kind)
+				}).Style(
+					s.Width(s.Fill), s.MinHeight(54), s.Padding(10, 12), s.Gap(10),
+					s.Radius(10), s.Align(s.Center),
+					s.Background(bgCol), s.BorderWidth(1), s.BorderColor(borderCol),
+				).Children(func() {
+					dotBg, dotBorder := p.BgElevated, p.BorderStrong
+					if active {
+						dotBg, dotBorder = p.Accent, p.Accent
+					}
+					ui.Box().Style(
+						s.Width(16), s.Height(16), s.Radius(8), s.NoShrink(true),
+						s.Background(dotBg), s.BorderWidth(2), s.BorderColor(dotBorder),
+					)
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+						ui.Text(opt.Label).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary))
+						if opt.Description != "" {
+							ui.Text(opt.Description).Style(s.FontSize(12), s.TextColor(p.TextSecondary))
+						}
+						if opt.CommandHint != "" {
+							ui.Text(opt.CommandHint).Style(s.Font(theme.FontMono), s.FontSize(11), s.TextColor(p.TextMuted))
+						}
+					})
+				})
+			}
+		})
+	} else if selectedAction != nil && selectedAction.Description != "" {
+		ui.Text(selectedAction.Description).Style(s.FontSize(12.5), s.TextColor(p.TextSecondary))
+	}
+
+	// Surface guard reason if selected action cannot currently run (e.g. dirty worktree or no upstream).
+	var blockReason string
+	if selectedAction != nil {
+		blockReason = mobileActionDisabledReason(selectedAction.Kind, state, target, act)
+		if blockReason != "" && !drifted {
+			ui.Text(blockReason).Style(
+				s.Width(s.Fill), s.Padding(8, 10), s.Radius(6), s.Background(p.BannerWarnBg),
+				s.FontSize(12), s.TextColor(p.BannerWarnText),
+			)
+		}
+	}
+
+	if len(desktopOnly) > 0 && len(primaryOpts) == 0 {
+		msg := "Configure this setting on your desktop host, then retry."
+		for _, a := range desktopOnly {
+			if a.Kind == app.ErrorActionOpenGitAuth {
+				msg = "Update Git/SSH credentials on your desktop host, then retry."
+				break
+			}
+			if a.Kind == app.ErrorActionOpenLFS {
+				msg = "Install or configure Git LFS on your desktop host, then retry."
+				break
+			}
+		}
+		ui.Text(msg).Style(
+			s.Width(s.Fill), s.Padding(8, 10), s.Radius(6), s.Background(p.BgInset),
+			s.FontSize(12.5), s.TextColor(p.TextSecondary),
+		)
+	}
+
+	if diag.Detail != "" {
+		detailsOpen := st.RecoveryDetailsOpen.Get()
+		ctx := ui.Current()
+		ui.Column().Style(
+			s.Width(s.Fill), s.Radius(8), s.Background(p.BgInset),
+			s.BorderWidth(1), s.BorderColor(p.BorderHairline), s.Overflow(s.Clip),
+		).Children(func() {
+			toggleLabel := "▸ Technical details"
+			if detailsOpen {
+				toggleLabel = "▾ Technical details"
+			}
+			ui.Row().Style(s.Width(s.Fill), s.MinHeight(40), s.Padding(0, 10), s.Gap(8), s.Align(s.Center)).Children(func() {
+				ui.ButtonBase().Label(toggleLabel).OnClick(func() {
+					st.RecoveryDetailsOpen.Set(!detailsOpen)
+				}).Style(s.Grow(1), s.MinHeight(36), s.Align(s.Center)).Children(func() {
+					ui.Text(toggleLabel).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(p.TextSecondary))
+				})
+				ui.ButtonBase().Label("Copy details").OnClick(func() {
+					ctx.WriteClipboard(diag.Detail)
+					st.LocalToast.Set("Diagnostics copied")
+				}).Style(s.MinHeight(32), s.Padding(0, 8), s.Radius(6), s.Align(s.Center), s.Background(p.BgControl)).Children(func() {
+					ui.Text("Copy").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(p.TextPrimary))
+				})
+			})
+			if detailsOpen {
+				ui.Text(diag.Detail).Style(
+					s.Width(s.Fill), s.Padding(8, 10), s.Font(theme.FontMono), s.FontSize(11),
+					s.TextColor(p.TextSecondary), s.BorderWidth(1, 0, 0, 0), s.BorderColor(p.BorderHairline),
+				)
+			}
+		})
+	}
+
+	if selectedAction != nil {
+		chosen := *selectedAction
+		confirmLabel := chosen.Label
+		if hostName != "" && chosen.Kind != app.ErrorActionViewConflicts {
+			confirmLabel = chosen.Label + " · " + hostName
+		}
+		primaryBtn(p, confirmLabel, blockReason != "", func() {
+			runMobileRecoveryAction(chosen.Kind, st, target, act)
+		}).Style(s.Width(s.Fill))
+
+		// Offer Stash Changes shortcut when a dirty worktree blocks Pull on mobile.
+		isPull := chosen.Kind == app.ErrorActionPull || chosen.Kind == app.ErrorActionPullRebase || chosen.Kind == app.ErrorActionPullMerge
+		if isPull && len(state.Changes) > 0 && state.CanWrite && state.Busy == "" && !drifted {
+			secondaryBtn(p, "Stash Changes…", false, func() {
+				st.OpenSheet(SheetSaveStash, target)
+			}).Style(s.Width(s.Fill))
+		}
+	}
+
+	for _, item := range secondaryOpts {
+		sec := item
+		secReason := mobileActionDisabledReason(sec.Kind, state, target, act)
+		secondaryBtn(p, sec.Label, secReason != "", func() {
+			runMobileRecoveryAction(sec.Kind, st, target, act)
+		}).Style(s.Width(s.Fill))
+	}
+
+	cancelLabel := "Cancel"
+	if selectedAction == nil && len(secondaryOpts) == 0 {
+		cancelLabel = "Close"
+	}
+	secondaryBtn(p, cancelLabel, false, st.PopSheet).Style(s.Width(s.Fill))
 }

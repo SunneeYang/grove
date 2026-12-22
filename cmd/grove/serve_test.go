@@ -2491,3 +2491,61 @@ func TestServePreservesExternalDialogDefaultsOnConfigWrites(t *testing.T) {
 	}, nil)
 	assertPreserved("gitOnly config.save")
 }
+
+func TestServePushRemoteAheadReturnsDiagnosis(t *testing.T) {
+	w := newTestWorkspace(t)
+	runner := gitexec.NewRunner(2)
+	gitIn := func(dir string, args ...string) {
+		t.Helper()
+		if _, err := runner.Run(t.Context(), dir, args...); err != nil {
+			t.Fatalf("git %v in %s: %v", args, dir, err)
+		}
+	}
+
+	tmp := t.TempDir()
+	remote := filepath.Join(tmp, "origin.git")
+	gitIn(tmp, "init", "--bare", remote)
+	gitIn(w.clean, "remote", "add", "origin", remote)
+	gitIn(w.clean, "push", "-u", "origin", "main")
+
+	other := filepath.Join(tmp, "other")
+	gitIn(tmp, "clone", "-b", "main", remote, other)
+	gitIn(other, "config", "user.name", "Other")
+	gitIn(other, "config", "user.email", "other@example.com")
+	writeFile(t, other, "remote.txt", "ahead\n")
+	gitIn(other, "add", "remote.txt")
+	gitIn(other, "commit", "-m", "remote ahead")
+	gitIn(other, "push", "origin", "main")
+
+	writeFile(t, w.clean, "local.txt", "local\n")
+	gitIn(w.clean, "add", "local.txt")
+	gitIn(w.clean, "commit", "-m", "local commit")
+
+	client := startTestServe(t, w.configPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+	ch, _ := client.sendRequestAsync(1, "diff.push", map[string]any{"repoPath": w.clean})
+	resp := <-ch
+	if resp.Error == nil {
+		t.Fatal("expected diff.push error when remote is ahead")
+	}
+	rawData, err := json.Marshal(resp.Error.Data)
+	if err != nil {
+		t.Fatalf("marshal error.data: %v", err)
+	}
+	var payload struct {
+		Diagnosis groveapp.GitErrorDiagnosis `json:"diagnosis"`
+	}
+	if err := json.Unmarshal(rawData, &payload); err != nil {
+		t.Fatalf("unmarshal error.data (%s): %v", rawData, err)
+	}
+	if payload.Diagnosis.Kind != groveapp.GitErrorPushRemoteAhead {
+		t.Fatalf("diagnosis kind = %q, want %q (payload=%+v)", payload.Diagnosis.Kind, groveapp.GitErrorPushRemoteAhead, payload.Diagnosis)
+	}
+	if len(payload.Diagnosis.Actions) < 2 || payload.Diagnosis.Actions[0].Kind != groveapp.ErrorActionPullRebase {
+		t.Fatalf("diagnosis actions = %+v, want pull_rebase + pull_merge", payload.Diagnosis.Actions)
+	}
+}

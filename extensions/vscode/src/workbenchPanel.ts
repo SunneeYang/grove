@@ -5,6 +5,8 @@ import * as vscode from 'vscode';
 import type {
   ActiveRepoContext,
   FileDiff,
+  GitErrorAction,
+  GitErrorDiagnosis,
   HostKind,
   HostSnapshot,
   HostToWebviewMessage,
@@ -32,6 +34,70 @@ type UnknownRecord = Record<string, unknown>;
 
 function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function extractGitErrorDiagnosis(data: unknown): GitErrorDiagnosis | undefined {
+  if (!isRecord(data) || !isRecord(data.diagnosis)) {
+    return undefined;
+  }
+  const d = data.diagnosis;
+  if (typeof d.summary !== 'string' || !d.summary) {
+    return undefined;
+  }
+  const actions: GitErrorAction[] = [];
+  if (Array.isArray(d.actions)) {
+    for (const item of d.actions) {
+      if (isRecord(item) && typeof item.kind === 'string' && typeof item.label === 'string') {
+        actions.push({
+          kind: item.kind as GitErrorAction['kind'],
+          label: item.label,
+          ...(typeof item.description === 'string' ? { description: item.description } : {}),
+          ...(typeof item.commandHint === 'string' ? { commandHint: item.commandHint } : {}),
+          ...(item.secondary === true ? { secondary: true } : {}),
+        });
+      }
+    }
+  }
+  return {
+    ...(typeof d.kind === 'string' ? { kind: d.kind } : {}),
+    ...(d.presentation === 'dialog' || d.presentation === 'banner' || d.presentation === 'toast'
+      ? { presentation: d.presentation }
+      : {}),
+    ...(d.severity === 'warn' || d.severity === 'danger' ? { severity: d.severity } : {}),
+    ...(d.expandDetail === true ? { expandDetail: true } : {}),
+    summary: d.summary,
+    ...(typeof d.hint === 'string' ? { hint: d.hint } : {}),
+    ...(typeof d.detail === 'string' ? { detail: d.detail } : {}),
+    ...(typeof d.targetBranch === 'string' ? { targetBranch: d.targetBranch } : {}),
+    ...(typeof d.targetRemote === 'string' ? { targetRemote: d.targetRemote } : {}),
+    ...(typeof d.targetRemoteRef === 'string' ? { targetRemoteRef: d.targetRemoteRef } : {}),
+    ...(actions.length > 0 ? { actions } : {}),
+  };
+}
+
+export function diagnosisForCurrentBranch(
+  diag: GitErrorDiagnosis,
+  currentBranch?: string,
+): GitErrorDiagnosis {
+  if (
+    diag.kind === 'push_remote_ahead' &&
+    diag.targetBranch &&
+    currentBranch &&
+    diag.targetBranch !== currentBranch
+  ) {
+    return {
+      ...diag,
+      hint: `Fetch remotes, then switch to '${diag.targetBranch}' and pull before pushing again.`,
+      actions: [
+        {
+          kind: 'fetch',
+          label: 'Fetch Remotes',
+          description: 'Download remote refs without modifying your checked-out branch.',
+        },
+      ],
+    };
+  }
+  return diag;
 }
 
 /**
@@ -1030,10 +1096,11 @@ export class WorkbenchManager {
           }
           const code = err instanceof JsonRpcClientError ? err.code : -32000;
           const message = err instanceof Error ? err.message : String(err);
+          const data = err instanceof JsonRpcClientError ? err.data : undefined;
           this.postToWebview(webview, {
             type: 'rpcResult',
             id: entry.localId,
-            error: { code, message },
+            error: { code, message, ...(data !== undefined ? { data } : {}) },
           });
         } finally {
           if (this.pendingRpcs.get(hostId) === entry) {
@@ -1217,6 +1284,17 @@ export class WorkbenchManager {
       }
 
       case 'notify': {
+        if (msg.level === 'error' && msg.diagnosis) {
+          const repoPath =
+            msg.repoPath || this.currentContext.worktreePath || this.currentContext.repoPath;
+          const hostId = resolveHostId(msg.hostId);
+          void this.showDiagnosedError(msg.diagnosis, {
+            repoPath,
+            ...(hostId ? { hostId } : {}),
+            ...(msg.currentBranch ? { currentBranch: msg.currentBranch } : {}),
+          });
+          break;
+        }
         const full = msg.detail ? `${msg.message}: ${msg.detail}` : msg.message;
         if (msg.level === 'error') {
           void vscode.window.showErrorMessage(full);
@@ -1275,6 +1353,168 @@ export class WorkbenchManager {
         }
         break;
       }
+    }
+  }
+
+  showRpcError(
+    prefix: string,
+    err: unknown,
+    ctx: { repoPath?: string; hostId?: string; currentBranch?: string } = {},
+  ): void {
+    const diag = err instanceof JsonRpcClientError ? extractGitErrorDiagnosis(err.data) : undefined;
+    if (diag) {
+      void this.showDiagnosedError(diag, ctx);
+      return;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    void vscode.window.showErrorMessage(`${prefix}: ${msg}`);
+  }
+
+  async showDiagnosedError(
+    rawDiag: GitErrorDiagnosis,
+    ctx: { repoPath?: string; hostId?: string; currentBranch?: string },
+  ): Promise<void> {
+    const diag = diagnosisForCurrentBranch(rawDiag, ctx.currentBranch);
+    const repoPath = ctx.repoPath || this.currentContext.worktreePath || this.currentContext.repoPath;
+    const hostId = ctx.hostId && isRemoteHostId(ctx.hostId) ? ctx.hostId : undefined;
+    const actions = (diag.actions ?? []).filter(
+      (a) => a.kind === 'open_git_auth' || Boolean(repoPath),
+    );
+
+    // Multi-option decision errors use native QuickPick (description + detail + keyboard flow)
+    // instead of crowding buttons into a corner notification toast.
+    if (diag.presentation === 'dialog' && actions.length >= 2) {
+      type RecoveryPickItem = vscode.QuickPickItem & { action?: GitErrorAction; showDetails?: boolean };
+      const items: RecoveryPickItem[] = actions.map((a) => ({
+        label: a.label,
+        description: a.commandHint || (a.secondary ? 'Read-only' : undefined),
+        detail: a.description,
+        action: a,
+      }));
+      if (diag.detail) {
+        items.push({
+          label: 'View Technical Details…',
+          description: 'Raw Git output',
+          detail: 'Inspect command, stderr/stdout, and copy diagnostics.',
+          showDetails: true,
+        });
+      }
+      const picked = (await vscode.window.showQuickPick(items, {
+        title: diag.summary,
+        placeHolder: diag.hint || 'Choose how to recover',
+        ignoreFocusOut: true,
+      })) as RecoveryPickItem | undefined;
+      if (!picked) {
+        return;
+      }
+      if (picked.showDetails && diag.detail) {
+        void vscode.window.showErrorMessage(diag.summary, { modal: true, detail: diag.detail });
+        return;
+      }
+      if (picked.action) {
+        await this.runDiagnosedAction(picked.action, {
+          repoPath,
+          hostId,
+          currentBranch: ctx.currentBranch,
+        });
+      }
+      return;
+    }
+
+    const buttons = actions.map((a) => a.label);
+    if (diag.detail) {
+      buttons.push('Details');
+    }
+    const headline = diag.hint ? `${diag.summary} ${diag.hint}` : diag.summary;
+    const picked = await vscode.window.showErrorMessage(headline, ...buttons);
+    if (!picked) {
+      return;
+    }
+    if (picked === 'Details' && diag.detail) {
+      void vscode.window.showErrorMessage(diag.summary, { modal: true, detail: diag.detail });
+      return;
+    }
+    const chosen = actions.find((a) => a.label === picked);
+    if (!chosen) {
+      return;
+    }
+    await this.runDiagnosedAction(chosen, { repoPath, hostId, currentBranch: ctx.currentBranch });
+  }
+
+  private async runDiagnosedAction(
+    action: GitErrorAction,
+    ctx: { repoPath?: string; hostId?: string; currentBranch?: string },
+  ): Promise<void> {
+    if (action.kind === 'open_git_auth') {
+      this.openAuthPanel();
+      return;
+    }
+    if (action.kind === 'view_conflicts' || action.kind === 'open_lfs') {
+      this.openWorkbench(undefined, 'changes');
+      return;
+    }
+    if (action.kind === 'new_branch') {
+      await this.hooks.onOpenQuickPick('branch');
+      return;
+    }
+    const repoPath = ctx.repoPath;
+    if (!repoPath) {
+      return;
+    }
+    const baseParams: Record<string, unknown> = {
+      repoPath,
+      ...(ctx.hostId ? { hostId: ctx.hostId } : {}),
+    };
+    try {
+      let res: unknown;
+      switch (action.kind) {
+        case 'pull':
+        case 'pull_rebase':
+          res = await this.sidecar.request('branch.pull', { ...baseParams, strategy: 'rebase' });
+          break;
+        case 'pull_merge':
+          res = await this.sidecar.request('branch.pull', { ...baseParams, strategy: 'merge' });
+          break;
+        case 'fetch':
+          res = await this.sidecar.request('workspace.refreshRepo', { ...baseParams, fetch: true });
+          break;
+        case 'stash':
+          res = await this.sidecar.request('stash.create', { ...baseParams, message: '' });
+          break;
+        case 'push':
+          res = await this.sidecar.request('diff.push', baseParams);
+          break;
+        default:
+          return;
+      }
+      const conflictObj = isRecord(res) ? (isRecord(res.result) ? res.result : res) : undefined;
+      if (conflictObj?.HasConflicts === true) {
+        void vscode.window.showWarningMessage(
+          `${action.label} paused with merge conflicts. Resolve conflicts in Local Changes and continue.`,
+        );
+        this.openWorkbench(undefined, 'changes');
+      } else if (action.kind === 'pull' || action.kind === 'pull_rebase' || action.kind === 'pull_merge') {
+        const dest = ctx.currentBranch ? `origin/${ctx.currentBranch}` : 'remote';
+        const pushLabel = `Push to ${dest}`;
+        this.broadcastRepoChanged(repoPath, ctx.hostId);
+        await this.hooks.onRepoMutated?.(repoPath, ctx.hostId);
+        const next = await vscode.window.showInformationMessage(
+          `${action.label} succeeded. Review changes and push when ready.`,
+          pushLabel,
+        );
+        if (next === pushLabel) {
+          await this.runDiagnosedAction({ kind: 'push', label: 'Push' }, ctx);
+        }
+        return;
+      } else {
+        void vscode.window.showInformationMessage(`${action.label} succeeded.`);
+      }
+      this.broadcastRepoChanged(repoPath, ctx.hostId);
+      await this.hooks.onRepoMutated?.(repoPath, ctx.hostId);
+    } catch (err) {
+      this.showRpcError(`${action.label} failed`, err, ctx);
+      this.broadcastRepoChanged(repoPath, ctx.hostId);
+      await this.hooks.onRepoMutated?.(repoPath, ctx.hostId);
     }
   }
 

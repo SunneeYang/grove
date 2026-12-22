@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
@@ -186,6 +187,151 @@ func TestToastSemanticDotBorderAndLightDismissHover(t *testing.T) {
 		assertPaintColor(t, tester, sampleX, sampleY, s.RGBA(255, 255, 255, 0.22).Over(p.ToastBg), "light-mode dark toast dismiss pressed")
 		tester.Release(dismiss.Center())
 	})
+
+	t.Run("actionable-error-toast-and-detail-modal-invoke-followup", func(t *testing.T) {
+		vm := sampleViewModel()
+		vm.DarkMode = false
+		vm.Toast = &ToastMessage{
+			ID:     99,
+			Kind:   ToastError,
+			Text:   "Push rejected: remote has newer commits.",
+			Hint:   "Pull remote updates before pushing again.",
+			Detail: "git push --porcelain -- origin refs/heads/main:refs/heads/main",
+			Actions: []ToastAction{
+				{Kind: app.ErrorActionPullRebase, Label: "Pull (Rebase)"},
+				{Kind: app.ErrorActionPullMerge, Label: "Pull (Merge)"},
+			},
+		}
+		var calls []app.GitErrorActionKind
+		tester := ui.NewTester(func() {
+			Root(vm, Actions{
+				DismissToast: func() {},
+				RunToastAction: func(toastID uint64, kind app.GitErrorActionKind) {
+					if toastID == 99 {
+						calls = append(calls, kind)
+					}
+				},
+			})
+		}, 1200, 720)
+
+		if _, ok := tester.Find(vm.Toast.Hint); !ok {
+			t.Fatalf("missing toast hint %q", vm.Toast.Hint)
+		}
+		if err := tester.Click("Pull (Rebase)"); err != nil {
+			t.Fatalf("click toast Pull (Rebase): %v", err)
+		}
+		if len(calls) != 1 || calls[0] != app.ErrorActionPullRebase {
+			t.Fatalf("toast action calls = %v, want [pull_rebase]", calls)
+		}
+		if err := tester.Click("Details"); err != nil {
+			t.Fatalf("click Details: %v", err)
+		}
+		if _, ok := tester.AccessByRole(ui.RoleDialog, "Error Details"); !ok {
+			t.Fatal("Error Details modal did not open")
+		}
+		if err := tester.Click("Pull (Merge)"); err != nil {
+			t.Fatalf("click modal Pull (Merge): %v", err)
+		}
+		if len(calls) != 2 || calls[1] != app.ErrorActionPullMerge {
+			t.Fatalf("modal action calls = %v, want [pull_rebase pull_merge]", calls)
+		}
+	})
+}
+
+func TestRecoveryDialogFFOnlyGuardRadioSelectionAndReopenStrip(t *testing.T) {
+	diag := app.GitErrorDiagnosis{
+		Kind:            app.GitErrorPushRemoteAhead,
+		Presentation:    app.ErrorPresentationDialog,
+		Severity:        "warn",
+		Summary:         "Push rejected: remote has newer commits.",
+		Hint:            "Pull remote updates first, then review before pushing again.",
+		Detail:          "git push --porcelain -- origin refs/heads/main:refs/heads/main\n! [rejected] (fetch first)",
+		TargetBranch:    "main",
+		TargetRemote:    "origin",
+		TargetRemoteRef: "main",
+		Actions: []app.GitErrorAction{
+			{Kind: app.ErrorActionPullRebase, Label: "Pull (Rebase)", Description: "Replay local commits", CommandHint: "--rebase --autostash"},
+			{Kind: app.ErrorActionPullMerge, Label: "Pull (Merge)", Description: "Create merge commit", CommandHint: "--no-rebase"},
+			{Kind: app.ErrorActionFetch, Label: "Fetch only", Description: "Inspect remote refs", Secondary: true},
+		},
+	}
+
+	vm := sampleViewModel()
+	vm.PullStrategy = model.PullFFOnly
+	vm.RecoveryDialog = &RecoveryDialogState{
+		ID:           7,
+		Open:         true,
+		HostID:       vm.ActiveHostID(),
+		RepoName:     "grove",
+		RepoPath:     vm.SelectedRepoPath,
+		WorktreePath: vm.SelectedWorktreePath,
+		Branch:       checkedOutBranch(vm),
+		Upstream:     "origin/main",
+		Diagnosis:    diag,
+	}
+
+	var ran []app.GitErrorActionKind
+	var closed bool
+	snap := ui.NewSignalFunc(&vm, nil)
+	tester := ui.NewTester(func() {
+		LiveRoot(snap, Actions{
+			CloseRecoveryDialog: func() {
+				closed = true
+				next := *snap.Peek()
+				r := *next.RecoveryDialog
+				r.Open = false
+				next.RecoveryDialog = &r
+				snap.Set(&next)
+			},
+			ReopenRecoveryDialog: func() {
+				next := *snap.Peek()
+				r := *next.RecoveryDialog
+				r.Open = true
+				next.RecoveryDialog = &r
+				snap.Set(&next)
+			},
+			RunRecoveryAction: func(id uint64, kind app.GitErrorActionKind) {
+				if id == 7 {
+					ran = append(ran, kind)
+				}
+			},
+		}, nil)
+	}, 1200, 720)
+
+	// FF-only diverged must NOT pre-select Rebase/Merge; primary CTA starts disabled ("Choose a strategy…").
+	if _, ok := tester.Find("Choose a strategy…"); !ok {
+		t.Fatal("expected disabled 'Choose a strategy…' CTA when PullFFOnly diverged")
+	}
+	// Clicking radio card selects without executing immediately.
+	if err := tester.Click("Pull (Merge)"); err != nil {
+		t.Fatalf("select Pull (Merge) radio: %v", err)
+	}
+	if len(ran) != 0 {
+		t.Fatalf("selecting radio card must not run immediately, got %v", ran)
+	}
+	// Secondary footer button ("Fetch only") works independently.
+	if err := tester.Click("Fetch only"); err != nil {
+		t.Fatalf("click Fetch only: %v", err)
+	}
+	if len(ran) != 1 || ran[0] != app.ErrorActionFetch {
+		t.Fatalf("ran = %v, want [fetch]", ran)
+	}
+	// Cancel closes dialog into Reopen Strip; clicking "Review options…" reopens it.
+	if err := tester.Click("Cancel"); err != nil {
+		t.Fatalf("click Cancel: %v", err)
+	}
+	if !closed {
+		t.Fatal("Cancel did not invoke CloseRecoveryDialog")
+	}
+	if _, ok := tester.Find("Review options…"); !ok {
+		t.Fatal("missing Reopen Strip after closing RecoveryDialog")
+	}
+	if err := tester.Click("Review options…"); err != nil {
+		t.Fatalf("click Review options…: %v", err)
+	}
+	if _, ok := tester.AccessByRole(ui.RoleDialog, "Push rejected"); !ok {
+		t.Fatal("RecoveryDialog did not reopen from Reopen Strip")
+	}
 }
 
 func TestCommitInspectorExternalToolButtonsDisabledWhenUnconfigured(t *testing.T) {

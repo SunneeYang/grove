@@ -1414,3 +1414,81 @@ func TestTUICreateTagRemembersPushOption(t *testing.T) {
 		t.Fatalf("reopened Create Tag did not restore CreateTagPush=false: %+v", m.dialog)
 	}
 }
+
+func TestTUIPushRemoteAheadDiagnosisAndRecovery(t *testing.T) {
+	w, m := appFixture(t, "")
+	t.Cleanup(func() { m.svc.Close() })
+	for i, r := range m.rows {
+		if r.target() == w.clean {
+			m.selected = i
+			drain(t, m, m.activate(r, true))
+			break
+		}
+	}
+	if m.active.target() != w.clean {
+		t.Fatalf("failed to activate w.clean, active=%q", m.active.target())
+	}
+
+	runner := gitexec.NewRunner(2)
+	gitIn := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := runner.Run(t.Context(), dir, args...)
+		if err != nil {
+			t.Fatalf("git %v in %s: %v", args, dir, err)
+		}
+		return strings.TrimSpace(out)
+	}
+
+	tmp := t.TempDir()
+	remote := filepath.Join(tmp, "origin.git")
+	gitIn(tmp, "init", "--bare", remote)
+	gitIn(w.clean, "remote", "add", "origin", remote)
+	gitIn(w.clean, "push", "-u", "origin", "main")
+
+	// Advance remote from another clone so local push is rejected.
+	other := filepath.Join(tmp, "other")
+	gitIn(tmp, "clone", "-b", "main", remote, other)
+	gitIn(other, "config", "user.name", "Other")
+	gitIn(other, "config", "user.email", "other@example.com")
+	writeFile(t, other, "remote.txt", "ahead\n")
+	gitIn(other, "add", "remote.txt")
+	gitIn(other, "commit", "-m", "remote ahead")
+	gitIn(other, "push", "origin", "main")
+
+	// Create a local commit and refresh TUI state.
+	writeFile(t, w.clean, "local.txt", "local\n")
+	gitIn(w.clean, "add", "local.txt")
+	gitIn(w.clean, "commit", "-m", "local commit")
+	drain(t, m, m.loadRepo())
+
+	// Push via TUI (`P`): should classify remote ahead and auto-open the centered recovery dialog.
+	keys(t, m, "P")
+	if m.lastErr == nil || !strings.Contains(strings.ToLower(m.lastErr.summary), "remote has newer commits") ||
+		!strings.Contains(strings.ToLower(m.lastErr.hint), "pull") ||
+		len(m.lastErr.actions) < 3 || m.lastErr.actions[0].Kind != groveapp.ErrorActionPullRebase {
+		t.Fatalf("expected push remote-ahead diagnosis with Pull actions, got %+v", m.lastErr)
+	}
+	if m.dialog == nil || m.dialog.kind != "error-details" {
+		t.Fatalf("expected foreground push rejection to auto-open recovery dialog, got %+v", m.dialog)
+	}
+	if !strings.Contains(m.statusSlot(), "Fix/Details") {
+		t.Fatalf("statusSlot should advertise Fix/Details, got %q", m.statusSlot())
+	}
+
+	// Pressing `2` or `1` only moves selection (no accidental immediate execution); `enter` runs selected action.
+	keys(t, m, "2")
+	if m.dialog == nil || m.lastErr == nil || m.lastErr.selected != 1 {
+		t.Fatalf("pressing 2 should only select option 2 without executing, dialog=%+v lastErr=%+v", m.dialog, m.lastErr)
+	}
+	keys(t, m, "1", "enter")
+	if m.lastErr != nil {
+		t.Fatalf("recovery pull failed: %+v", m.lastErr)
+	}
+	keys(t, m, "P")
+	if m.lastErr != nil {
+		t.Fatalf("push after recovery pull failed: %+v", m.lastErr)
+	}
+	if got := gitIn(remote, "rev-parse", "refs/heads/main"); got != gitIn(w.clean, "rev-parse", "HEAD") {
+		t.Fatalf("remote HEAD = %s, want local HEAD", got)
+	}
+}

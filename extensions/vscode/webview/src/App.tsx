@@ -6,6 +6,7 @@ import { ConflictBanner } from './components/ConflictBanner';
 import { ControlSettingsPanel } from './components/ControlSettingsPanel';
 import { GitFlowDialog } from './components/GitFlowDialog';
 import { HealthDialog } from './components/HealthDialog';
+import { RecoveryDialog, RecoveryStrip } from './components/RecoveryDialog';
 import { RepoNavigator } from './components/RepoNavigator';
 import { TopToolbar } from './components/TopToolbar';
 import { GroveLogo, WarnTriangleIcon } from './icons/GroveIcons';
@@ -322,6 +323,8 @@ export function App() {
               diffEnhancing: false,
               diffError: null,
               gitFlowDialog: null,
+              recoveryDialog: null,
+              postPullReady: null,
             });
           }
           setRefreshTick((n) => n + 1);
@@ -652,6 +655,7 @@ export function App() {
     <div className="g-shell" data-view="workbench">
       <TopToolbar onRefresh={triggerRefresh} />
       <ConflictBanner onRefresh={triggerRefresh} />
+      <RecoveryStrip onRefresh={triggerRefresh} />
       {hasCurrentSnapshot && snapshotError ? (
         <div className="g-conflict-banner" role="alert">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
@@ -772,6 +776,7 @@ export function App() {
 
       <GitFlowDialog onRefresh={triggerRefresh} />
       <HealthDialog />
+      <RecoveryDialog onRefresh={triggerRefresh} />
     </div>
   );
 }

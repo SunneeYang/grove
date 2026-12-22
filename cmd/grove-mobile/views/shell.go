@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/mobile"
 	"grove/internal/remote/runtime"
 
@@ -636,10 +637,10 @@ func renderGlobalBanners(p theme.Palette, st *UIState, state mobile.State, act m
 			})
 		}
 	}
-	renderBusyAndErrorBanners(p, state)
+	renderBusyAndErrorBanners(p, st, state, act)
 }
 
-func renderBusyAndErrorBanners(p theme.Palette, state mobile.State) {
+func renderBusyAndErrorBanners(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
 	if state.Busy != "" {
 		ui.Row().Style(
 			s.Width(s.Fill), s.MinHeight(34), s.Padding(0, 12), s.Gap(8),
@@ -650,13 +651,29 @@ func renderBusyAndErrorBanners(p theme.Palette, state mobile.State) {
 		})
 	}
 	if state.Error != "" {
+		diag := state.ErrorDiagnosis
 		ui.Row().Style(
-			s.Width(s.Fill), s.MinHeight(38), s.Padding(6, 12), s.Gap(8),
+			s.Width(s.Fill), s.MinHeight(40), s.Padding(6, 12), s.Gap(8),
 			s.Align(s.Center), s.NoShrink(true), s.Background(p.DangerBg),
 			s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.Danger.Alpha(0.3)),
 		).Children(func() {
 			icWarn.at(14, p.Danger)
-			ui.Text(state.Error).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(p.Danger), s.MaxLines(3), s.Ellipsis("…"))
+			ui.Text(state.Error).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(p.Danger), s.MaxLines(2), s.Ellipsis("…"))
+			if diag != nil && state.Busy == "" && st != nil {
+				btnLabel := "Details ›"
+				if diag.Presentation == app.ErrorPresentationDialog || len(diag.Actions) > 0 {
+					btnLabel = "Resolve ›"
+				}
+				ui.ButtonBase().Label(btnLabel).OnClick(func() {
+					st.OpenRecoverySheet(state)
+				}).Style(
+					s.MinHeight(36), s.Padding(0, 10), s.Radius(6),
+					s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+					s.Background(p.BgControl), s.BorderWidth(1), s.BorderColor(p.BorderStrong),
+				).Children(func() {
+					ui.Text(btnLabel).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true))
+				})
+			}
 		})
 	}
 }

@@ -42,6 +42,7 @@ import {
   conflictCodeTone,
   type ResolveConflictExpected,
 } from './ConflictCompareView';
+import { openRecoveryForError } from './RecoveryDialog';
 import { ratioToPercent, SplitResizer } from './SplitResizer';
 
 export interface ChangesStageProps {
@@ -297,7 +298,9 @@ function CommitComposer({
       notify('info', amend ? 'Amended last commit' : 'Commit created');
       onCommitted();
     } catch (err) {
-      notify('error', 'Commit failed', err instanceof Error ? err.message : String(err));
+      if (!openRecoveryForError(err, repoPath)) {
+        notify('error', 'Commit failed', err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setBusy(false);
     }

@@ -1408,7 +1408,11 @@ func (m *app) dialogLayout(w, h int) modalLayout {
 	contentW := max(1, width-6)
 	title, context, lines, active, hint := m.dialogContent(d, contentW)
 	if d.err != nil {
-		lines = append(lines, m.styles.HealthErr.Render("✕ "+terminalText(d.err.Error())))
+		diag := groveapp.DiagnoseGitError(d.err).ForCurrentBranch(m.data.branch)
+		lines = append(lines, m.styles.HealthErr.Render("✕ "+terminalText(diag.Summary)))
+		if diag.Hint != "" && !strings.Contains(diag.Summary, diag.Hint) {
+			lines = append(lines, m.styles.HealthWarn.Render("  "+terminalText(diag.Hint)))
+		}
 		active = len(lines) - 1
 	}
 	if m.busy != "" && d.kind != "askpass" && !isSSHConsentDialog(d) {

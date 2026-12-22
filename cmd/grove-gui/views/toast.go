@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/core/model"
 
 	s "github.com/egoist/mygo/style"
@@ -21,7 +22,9 @@ func notificationOverlays(read func() *ViewModel, palette func() theme.Palette, 
 		id          uint64
 		kind        ToastKind
 		text        string
+		hint        string
 		detail      string
+		actionsSig  string
 		batchReport bool
 		hasBatch    bool
 	}
@@ -31,13 +34,22 @@ func notificationOverlays(read func() *ViewModel, palette func() theme.Palette, 
 		if vm.Toast == nil {
 			return toastKey{}
 		}
+		var actionSig strings.Builder
+		for _, a := range vm.Toast.Actions {
+			actionSig.WriteString(string(a.Kind))
+			actionSig.WriteByte(':')
+			actionSig.WriteString(a.Label)
+			actionSig.WriteByte('|')
+		}
 		return toastKey{
 			palette:     palette(),
 			hasToast:    true,
 			id:          vm.Toast.ID,
 			kind:        vm.Toast.Kind,
 			text:        vm.Toast.Text,
+			hint:        vm.Toast.Hint,
 			detail:      vm.Toast.Detail,
+			actionsSig:  actionSig.String(),
 			batchReport: vm.Toast.BatchReport,
 			hasBatch:    vm.LastBatch != nil,
 		}
@@ -53,9 +65,30 @@ func notificationOverlays(read func() *ViewModel, palette func() theme.Palette, 
 		batch := vm.LastBatch
 		hasBanner := func() bool {
 			cur := read()
-			return cur != nil && (cur.OperationState.InProgress || cur.OperationState.HasConflicts)
+			if cur == nil {
+				return false
+			}
+			if cur.OperationState.InProgress || cur.OperationState.HasConflicts {
+				return true
+			}
+			if r := cur.RecoveryDialog; r != nil && !r.Open &&
+				(r.HostID == "" || r.HostID == cur.ActiveHostID()) &&
+				(r.WorktreePath == "" || r.WorktreePath == cur.SelectedWorktreePath) {
+				return true
+			}
+			if pp := cur.PostPullNotice; pp != nil && pp.Ahead > 0 &&
+				(pp.HostID == "" || pp.HostID == cur.ActiveHostID()) &&
+				(pp.WorktreePath == "" || pp.WorktreePath == cur.SelectedWorktreePath) {
+				return true
+			}
+			return false
 		}
-		toastOverlay(key.palette, toast, hasBanner, act.DismissToast, func() { selected.Set(notification{toast, batch}) })
+		var onAction func(app.GitErrorActionKind)
+		if act.RunToastAction != nil {
+			toastID := toast.ID
+			onAction = func(kind app.GitErrorActionKind) { act.RunToastAction(toastID, kind) }
+		}
+		toastOverlay(key.palette, toast, hasBanner, act.DismissToast, func() { selected.Set(notification{toast, batch}) }, onAction)
 	})
 	ui.DynamicOn(selected.Get, func(n notification) {
 		if n.toast == nil {
@@ -70,17 +103,22 @@ func notificationOverlays(read func() *ViewModel, palette func() theme.Palette, 
 		if n.toast.BatchReport && n.batch != nil {
 			BatchReportModal(palette, n.batch, open, act.SelectRepo)
 		} else {
-			ErrorDetailModal(palette, n.toast, open)
+			var onAction func(app.GitErrorActionKind)
+			if act.RunToastAction != nil {
+				toastID := n.toast.ID
+				onAction = func(kind app.GitErrorActionKind) { act.RunToastAction(toastID, kind) }
+			}
+			errorDetailModal(palette, n.toast, open, onAction)
 		}
 	})
 }
 
 // ToastOverlay renders compact notices and persistent, actionable reports.
 func ToastOverlay(p theme.Palette, toast *ToastMessage, onDismiss, onOpen func()) {
-	toastOverlay(p, toast, nil, onDismiss, onOpen)
+	toastOverlay(p, toast, nil, onDismiss, onOpen, nil)
 }
 
-func toastOverlay(p theme.Palette, toast *ToastMessage, hasBanner func() bool, onDismiss, onOpen func()) {
+func toastOverlay(p theme.Palette, toast *ToastMessage, hasBanner func() bool, onDismiss, onOpen func(), onAction func(app.GitErrorActionKind)) {
 	dotColor := p.Accent
 	switch toast.Kind {
 	case ToastSuccess:
@@ -90,7 +128,7 @@ func toastOverlay(p theme.Palette, toast *ToastMessage, hasBanner func() bool, o
 	case ToastError:
 		dotColor = p.Danger
 	}
-	card := toast.Kind == ToastError || toast.Detail != "" || toast.BatchReport
+	card := toast.Kind == ToastError || toast.Hint != "" || toast.Detail != "" || len(toast.Actions) > 0 || toast.BatchReport
 	background, foreground, border := p.ToastBg, p.ToastText, p.BorderStrong
 	if card {
 		background, foreground = p.BgElevated, p.TextPrimary
@@ -124,15 +162,33 @@ func toastOverlay(p theme.Palette, toast *ToastMessage, hasBanner func() bool, o
 					dismiss.Style(s.Hover(s.Background(s.RGBA(255, 255, 255, 0.14))), s.Pressed(s.Background(s.RGBA(255, 255, 255, 0.22))))
 				}
 			})
-			if preview := strings.SplitN(strings.TrimSpace(toast.Detail), "\n", 2)[0]; preview != "" {
+			if hint := strings.TrimSpace(toast.Hint); hint != "" {
+				ui.Text(hint).Style(s.Margin(0, 0, 0, 15), s.FontSize(p.FontCaption),
+					s.TextColor(p.TextSecondary), s.MaxLines(2), s.Ellipsis("…"))
+			} else if preview := strings.SplitN(strings.TrimSpace(toast.Detail), "\n", 2)[0]; preview != "" {
 				ui.Text(preview).Style(s.Margin(0, 0, 0, 15), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta),
 					s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"))
 			}
 			if card {
-				ui.Row().Style(s.Justify(s.End), s.Gap(6)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Justify(s.End), s.Gap(6), s.Wrap(true)).Children(func() {
 					if toast.BatchReport {
 						ActionButton(p, "View Report", BtnSecondary, false, onOpen)
 					} else {
+						for i, action := range toast.Actions {
+							a := action
+							variant := BtnSecondary
+							if i == 0 {
+								variant = BtnPrimary
+							}
+							ActionButton(p, a.Label, variant, onAction == nil, func() {
+								if onAction != nil {
+									onAction(a.Kind)
+								}
+							})
+						}
+						if len(toast.Actions) > 0 {
+							ui.Spacer()
+						}
 						ActionButton(p, "Details", BtnSecondary, false, onOpen)
 						ActionButton(p, "Copy", BtnSecondary, false, func() { ctx.WriteClipboard(toastCopyText(toast)) })
 					}
@@ -143,8 +199,15 @@ func toastOverlay(p theme.Palette, toast *ToastMessage, hasBanner func() bool, o
 }
 
 func toastCopyText(toast *ToastMessage) string {
-	if toast.Detail == "" {
-		return toast.Text
+	var parts []string
+	if toast.Text != "" {
+		parts = append(parts, toast.Text)
 	}
-	return toast.Text + "\n\n" + toast.Detail
+	if toast.Hint != "" {
+		parts = append(parts, toast.Hint)
+	}
+	if toast.Detail != "" {
+		parts = append(parts, toast.Detail)
+	}
+	return strings.Join(parts, "\n\n")
 }

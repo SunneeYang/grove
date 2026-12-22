@@ -1178,3 +1178,123 @@ func TestConflictBannerResolveBarAndSkip(t *testing.T) {
 		t.Fatalf("drifted SheetSkipConfirm must not fire act.Skip (got %d calls, want 1)", skipped)
 	}
 }
+
+func TestErrorBannerDiagnosisAndRecoverySheet(t *testing.T) {
+	s := makeFixtureState()
+	s.Changes = nil
+	s.CanWrite = true
+	s.Upstream = "origin/main"
+	s.Error = "Push rejected: remote has newer commits."
+	s.ErrorDiagnosis = &app.GitErrorDiagnosis{
+		Kind:            app.GitErrorPushRemoteAhead,
+		Summary:         s.Error,
+		Hint:            "Pull remote updates before pushing again.",
+		Detail:          "! [rejected] main -> main (fetch first)",
+		Presentation:    app.ErrorPresentationDialog,
+		Severity:        "warn",
+		TargetBranch:    "main",
+		TargetRemote:    "origin",
+		TargetRemoteRef: "main",
+		Actions: []app.GitErrorAction{
+			{Kind: app.ErrorActionPullRebase, Label: "Pull (Rebase)", Description: "Replay local commits on top of origin/main."},
+			{Kind: app.ErrorActionPullMerge, Label: "Pull (Merge)", Description: "Merge origin/main into local history."},
+			{Kind: app.ErrorActionFetch, Label: "Fetch only", Secondary: true},
+		},
+	}
+
+	var pulledStrategy model.PullStrategy
+	var pulledCount int
+	act := mobile.Actions{
+		Pull: func(_ mobile.Target, strat model.PullStrategy) {
+			pulledStrategy = strat
+			pulledCount++
+		},
+		Fetch: func(_ mobile.Target) {},
+	}
+
+	sig := ui.NewSignalFunc(s, nil)
+	st := views.NewUIState(true)
+	st.Tab.Set(views.TabHistory)
+	tt := ui.NewTester(func() {
+		views.Root(sig.Get, act, st, views.PlatformHooks{})
+	}, 390, 916)
+	tt.Frame()
+
+	// 1. Foreground Tier 3 error auto-opens SheetErrorRecovery once.
+	if !st.SheetOpen.Peek() || st.Sheet.Peek() != views.SheetErrorRecovery {
+		t.Fatalf("expected auto-opened SheetErrorRecovery, got open=%v sheet=%v", st.SheetOpen.Peek(), st.Sheet.Peek())
+	}
+	if _, ok := tt.Find("main → origin/main"); !ok {
+		t.Fatal("expected branch -> destination ref pill inside SheetErrorRecovery")
+	}
+
+	// 2. Dismissing keeps slim top error banner with Resolve › and does NOT auto-reopen in a loop.
+	if err := tt.Click("Cancel"); err != nil {
+		t.Fatalf("click Cancel: %v", err)
+	}
+	tt.Frame()
+	if st.SheetOpen.Peek() {
+		t.Fatalf("expected SheetErrorRecovery to stay closed after Cancel, got sheet=%v", st.Sheet.Peek())
+	}
+	if err := tt.Click("Resolve ›"); err != nil {
+		t.Fatalf("click Resolve › on slim error banner: %v", err)
+	}
+	tt.Frame()
+	if !st.SheetOpen.Peek() || st.Sheet.Peek() != views.SheetErrorRecovery {
+		t.Fatalf("expected Resolve › to reopen SheetErrorRecovery, got open=%v sheet=%v", st.SheetOpen.Peek(), st.Sheet.Peek())
+	}
+
+	// 3. Tapping a radio card only selects it without executing Pull immediately.
+	if err := tt.Click("Pull (Merge)"); err != nil {
+		t.Fatalf("select Pull (Merge) radio card: %v", err)
+	}
+	tt.Frame()
+	if pulledCount != 0 {
+		t.Fatalf("selecting radio card must not execute Pull immediately, got %d calls", pulledCount)
+	}
+
+	// 4. Target drift blocks confirmation safely.
+	drifted := s
+	drifted.Target.Head = "drifted-head-9999"
+	sig.Set(drifted)
+	tt.Frame()
+	if _, ok := tt.Find("Repository state changed. Reopen to confirm."); !ok {
+		t.Fatal("expected drift warning inside SheetErrorRecovery after Target.Head changed")
+	}
+	_ = tt.Click("Pull (Merge) · MacBook Pro")
+	tt.Frame()
+	if pulledCount != 0 {
+		t.Fatalf("drifted SheetErrorRecovery must not invoke act.Pull, got %d calls", pulledCount)
+	}
+
+	// 5. Dirty worktree blocks Pull on mobile and offers Stash Changes… instead.
+	dirty := s
+	dirty.Changes = []mobile.Change{{Path: "dirty.go", Unstaged: &model.FileChange{Path: "dirty.go", Status: "M"}}}
+	sig.Set(dirty)
+	tt.Frame()
+	if _, ok := tt.Find("Commit or stash your changes before pulling on mobile."); !ok {
+		t.Fatal("expected clean-worktree warning when dirty changes block Pull on mobile")
+	}
+	if _, ok := tt.Find("Stash Changes…"); !ok {
+		t.Fatal("expected Stash Changes… shortcut when worktree is dirty")
+	}
+	_ = tt.Click("Pull (Merge) · MacBook Pro")
+	tt.Frame()
+	if pulledCount != 0 {
+		t.Fatalf("dirty worktree must keep Pull disabled on mobile, got %d calls", pulledCount)
+	}
+
+	// 6. Clean matching target executes Pull(PullMerge) on explicit primary button tap.
+	sig.Set(s)
+	tt.Frame()
+	if err := tt.Click("Pull (Merge) · MacBook Pro"); err != nil {
+		t.Fatalf("click primary confirm button: %v", err)
+	}
+	tt.Frame()
+	if pulledCount != 1 || pulledStrategy != model.PullMerge {
+		t.Fatalf("expected 1 Pull(PullMerge) call, got count=%d strategy=%v", pulledCount, pulledStrategy)
+	}
+	if st.SheetOpen.Peek() {
+		t.Fatalf("expected sheet closed after confirming recovery action, got sheet=%v", st.Sheet.Peek())
+	}
+}

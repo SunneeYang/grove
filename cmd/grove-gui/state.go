@@ -8,15 +8,14 @@ import (
 	"log"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 
 	"grove/cmd/grove-gui/views"
 	"grove/internal/app"
+	"grove/internal/app/remotepath"
 	"grove/internal/buildinfo"
 	"grove/internal/config"
 	"grove/internal/core/auth"
@@ -37,6 +36,7 @@ const (
 	commitPageSize       = 200
 	toastDuration        = 3500 * time.Millisecond
 	toastCardDuration    = 6 * time.Second
+	toastActionDuration  = 12 * time.Second
 	focusScanCooldown    = 15 * time.Second
 	commitSearchDebounce = 150 * time.Millisecond
 	idlePrefetchDelay    = 100 * time.Millisecond
@@ -92,6 +92,12 @@ type Controller struct {
 	opCancel          context.CancelFunc
 	toastTimer        *time.Timer
 	toastID           uint64
+	lastActionToastID uint64
+	toastHostID       string
+	toastRepoPath     string
+	toastWorktreePath string
+	toastTargetBranch string
+	toastErrorKind    app.GitErrorKind
 	commitSearchTimer *time.Timer
 	prefetchTimer     *time.Timer
 	jobs              sync.WaitGroup
@@ -120,6 +126,8 @@ type Controller struct {
 	worktreeModalID, healthModalID                                         uint64
 	pendingRef                                                             revision
 	actionDialogID                                                         uint64
+	recoveryDialogID                                                       uint64
+	postPullNoticeID                                                       uint64
 	maintenanceModalID                                                     uint64
 	diffForced                                                             bool
 
@@ -1187,8 +1195,15 @@ func (c *Controller) Actions() views.Actions {
 		CreateWorktree:          c.createWorktree,
 		ConfirmRemoveWorktree:   c.removeWorktree,
 
-		DismissToast:    func() { c.change(c.dismissToastLocked) },
-		CancelOperation: c.cancelOperation,
+		DismissToast:          func() { c.change(c.dismissToastLocked) },
+		RunToastAction:        c.runToastAction,
+		CloseRecoveryDialog:   c.closeRecoveryDialog,
+		ReopenRecoveryDialog:  c.reopenRecoveryDialog,
+		DismissRecoveryNotice: c.dismissRecoveryNotice,
+		RunRecoveryAction:     c.runRecoveryAction,
+		PushPostPull:          c.pushPostPull,
+		DismissPostPull:       c.dismissPostPull,
+		CancelOperation:       c.cancelOperation,
 
 		SubmitAskPass:       c.SubmitAskPass,
 		CancelAskPass:       c.CancelAskPass,
@@ -2809,75 +2824,252 @@ func (c *Controller) startPrefetchLocked(work func(context.Context) (func(), err
 }
 
 func (c *Controller) showErrorLocked(err error) {
-	if err != nil {
-		summary, detail := formatGitError(err)
-		c.setToastLocked(views.ToastMessage{Kind: views.ToastError, Text: summary, Detail: detail})
+	if err == nil {
+		return
 	}
+	diag := app.DiagnoseGitError(err)
+	c.setToastLocked(views.ToastMessage{
+		Kind:   views.ToastError,
+		Text:   diag.Summary,
+		Hint:   diag.Hint,
+		Detail: diag.Detail,
+	})
 }
 
-func formatGitError(err error) (summary, detail string) {
-	message := err.Error()
-	headline := message
-	var gitErr *gitexec.GitError
-	if errors.As(err, &gitErr) {
-		args := slices.Clone(gitErr.Cmd)
-		for i, arg := range args {
-			if arg == "" || strings.ContainsAny(arg, "'\"\\") || strings.ContainsFunc(arg, unicode.IsSpace) {
-				args[i] = strconv.Quote(arg)
-			}
-		}
-		detail = strings.Join(args, " ") + "\nWorking directory: " + gitErr.Dir
-		if strings.TrimSpace(gitErr.Stderr) != "" {
-			headline = gitErr.Stderr
-			detail += "\n\n" + gitErr.Stderr
-		} else {
-			if cause := gitErr.Unwrap(); cause != nil {
-				headline = cause.Error()
-			} else {
-				headline = fmt.Sprintf("Git exited with status %d.", gitErr.ExitCode)
-			}
-			detail += "\n\n" + headline
-		}
-		if start, end, ok := strings.Cut(message, gitErr.Error()); ok {
-			for _, note := range []string{strings.TrimSuffix(strings.TrimSpace(start), ":"), strings.TrimSpace(end)} {
-				if note != "" {
-					detail += "\n\n" + note
-				}
-			}
-		}
-	} else if strings.ContainsAny(message, "\r\n") {
-		detail = message
+func (c *Controller) currentBranchUpstreamAndHeadLocked() (branchName, upstream, headSHA string) {
+	branchName = c.currentBranchNameLocked()
+	if wt := c.vm.SelectedWorktree; wt != nil && wt.HeadSHA != "" {
+		headSHA = wt.HeadSHA
+	} else if c.vm.SelectedRepo != nil && c.vm.SelectedRepo.HeadSHA != "" {
+		headSHA = c.vm.SelectedRepo.HeadSHA
 	}
-	var hint string
-	for line := range strings.SplitSeq(strings.ReplaceAll(headline, "\r", "\n"), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "git ") {
-			if _, rest, ok := strings.Cut(line, " failed:"); ok {
-				line = strings.TrimSpace(rest)
+	for _, b := range c.vm.Branches {
+		if !b.IsRemote && b.IsCurrent {
+			upstream = b.Upstream
+			if headSHA == "" && b.HeadSHA != "" {
+				headSHA = b.HeadSHA
 			}
-		}
-		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "fatal:"), "error:"))
-		if text, ok := strings.CutPrefix(line, "hint:"); ok {
-			if hint == "" {
-				hint = strings.TrimSpace(text)
-			}
-			continue
-		}
-		if line != "" {
-			summary = line
 			break
 		}
 	}
-	if summary == "" {
-		summary = cmp.Or(hint, "Operation failed.")
+	return branchName, upstream, headSHA
+}
+
+func (c *Controller) showErrorForLocked(hostID, repoPath, worktreePath string, err error) {
+	if err == nil {
+		return
 	}
-	if runes := []rune(summary); len(runes) > 120 {
-		if detail == "" {
-			detail = message
+	isActive := hostID == c.selectedHostIDLocked() && worktreePath == c.vm.SelectedWorktreePath
+	var curBranch, curUpstream, curHead string
+	if isActive {
+		curBranch, curUpstream, curHead = c.currentBranchUpstreamAndHeadLocked()
+	}
+	diag := app.DiagnoseGitError(err).ForBranchContext(curBranch, curUpstream)
+
+	// Background / switched-away repo failures never steal focus or pop modals.
+	if !isActive {
+		summary := diag.Summary
+		if repoName := remotepath.Base(cmp.Or(repoPath, worktreePath)); repoName != "" {
+			summary = "[" + repoName + "] " + summary
 		}
-		summary = strings.TrimSpace(string(runes[:119])) + "…"
+		c.setToastLocked(views.ToastMessage{
+			Kind:   views.ToastError,
+			Text:   summary,
+			Hint:   diag.Hint,
+			Detail: diag.Detail,
+		})
+		return
 	}
-	return summary, detail
+
+	// Never stack a second modal over an open action dialog (it shows inline errors).
+	if c.vm.ActionDialog != nil {
+		c.setToastLocked(views.ToastMessage{
+			Kind:   views.ToastError,
+			Text:   diag.Summary,
+			Hint:   diag.Hint,
+			Detail: diag.Detail,
+		})
+		return
+	}
+
+	// Real merge conflicts hand off straight to Local Changes + ConflictBanner.
+	if diag.Kind == app.GitErrorMergeConflict || diag.Kind == app.GitErrorOperationInProgress {
+		c.vm.RecoveryDialog = nil
+		c.vm.PostPullNotice = nil
+		if c.vm.OperationState.HasConflicts || c.vm.OperationState.InProgress {
+			c.revealConflictLocked(worktreePath, c.vm.OperationState.ConflictFiles)
+		}
+		c.setToastLocked(views.ToastMessage{
+			Kind:   views.ToastWarn,
+			Text:   diag.Summary,
+			Hint:   diag.Hint,
+			Detail: diag.Detail,
+		})
+		return
+	}
+
+	// Foreground Tier 3 decision modal or Tier 2 contextual error strip.
+	if diag.Presentation == app.ErrorPresentationDialog || diag.Presentation == app.ErrorPresentationBanner {
+		c.recoveryDialogID++
+		hostName, hostKind := "", app.HostKindLocal
+		for _, h := range c.vm.Hosts {
+			if h.Meta.ID == hostID {
+				hostName, hostKind = h.Meta.Name, h.Meta.Kind
+				break
+			}
+		}
+		repoName := remotepath.Base(cmp.Or(repoPath, worktreePath))
+		if c.vm.SelectedRepo != nil && c.vm.SelectedRepo.Name != "" {
+			repoName = c.vm.SelectedRepo.Name
+		}
+		c.vm.PostPullNotice = nil
+		c.dismissToastLocked()
+		c.vm.RecoveryDialog = &views.RecoveryDialogState{
+			ID:           c.recoveryDialogID,
+			Open:         diag.Presentation == app.ErrorPresentationDialog,
+			HostID:       hostID,
+			HostName:     hostName,
+			HostKind:     hostKind,
+			RepoName:     repoName,
+			RepoPath:     repoPath,
+			WorktreePath: worktreePath,
+			Branch:       curBranch,
+			HeadSHA:      curHead,
+			Upstream:     curUpstream,
+			Diagnosis:    diag,
+		}
+		return
+	}
+
+	// Tier 1 slim non-blocking toast (no multi-step write buttons).
+	c.setToastLocked(views.ToastMessage{
+		Kind:   views.ToastError,
+		Text:   diag.Summary,
+		Hint:   diag.Hint,
+		Detail: diag.Detail,
+	})
+}
+
+func (c *Controller) closeRecoveryDialog() {
+	c.update(func() bool {
+		if c.vm.RecoveryDialog == nil || !c.vm.RecoveryDialog.Open {
+			return false
+		}
+		next := *c.vm.RecoveryDialog
+		next.Open = false
+		c.vm.RecoveryDialog = &next
+		return true
+	})
+}
+
+func (c *Controller) reopenRecoveryDialog() {
+	c.update(func() bool {
+		if c.vm.RecoveryDialog == nil || c.vm.RecoveryDialog.Open {
+			return false
+		}
+		next := *c.vm.RecoveryDialog
+		next.Open = true
+		c.vm.RecoveryDialog = &next
+		return true
+	})
+}
+
+func (c *Controller) dismissRecoveryNotice() {
+	c.update(func() bool {
+		if c.vm.RecoveryDialog == nil {
+			return false
+		}
+		c.vm.RecoveryDialog = nil
+		return true
+	})
+}
+
+func (c *Controller) dismissPostPull() {
+	c.update(func() bool {
+		if c.vm.PostPullNotice == nil {
+			return false
+		}
+		c.vm.PostPullNotice = nil
+		return true
+	})
+}
+
+func sameCommitSHA(a, b string) bool {
+	if a == "" || b == "" {
+		return true
+	}
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	return strings.HasPrefix(b, a)
+}
+
+func (c *Controller) pushPostPull(noticeID uint64) {
+	var valid bool
+	c.update(func() bool {
+		pp := c.vm.PostPullNotice
+		if pp == nil || (noticeID != 0 && pp.ID != noticeID) {
+			return false
+		}
+		c.vm.PostPullNotice = nil
+		curBranch, _, curHead := c.currentBranchUpstreamAndHeadLocked()
+		if (pp.HostID != "" && c.selectedHostIDLocked() != pp.HostID) ||
+			(pp.WorktreePath != "" && c.vm.SelectedWorktreePath != pp.WorktreePath) ||
+			(pp.Branch != "" && curBranch != "" && curBranch != pp.Branch) ||
+			!sameCommitSHA(pp.HeadSHA, curHead) {
+			c.toastLocked(views.ToastInfo, "Repository state changed — verify commits before pushing.")
+			return true
+		}
+		valid = true
+		return true
+	})
+	if valid {
+		c.push()
+	}
+}
+
+func (c *Controller) runRecoveryAction(dialogID uint64, kind app.GitErrorActionKind) {
+	var (
+		hostID, worktreePath, targetBranch, headSHA string
+		errorKind                                   app.GitErrorKind
+		defaultStrategy                             model.PullStrategy
+		ok                                          bool
+	)
+	c.update(func() bool {
+		r := c.vm.RecoveryDialog
+		if r == nil || (dialogID != 0 && r.ID != dialogID) {
+			return false
+		}
+		hostID = r.HostID
+		worktreePath = r.WorktreePath
+		targetBranch = cmp.Or(r.Diagnosis.TargetBranch, r.Branch)
+		headSHA = r.HeadSHA
+		errorKind = r.Diagnosis.Kind
+		defaultStrategy = cmp.Or(c.vm.PullStrategy, model.PullRebase)
+		c.vm.RecoveryDialog = nil
+		ok = true
+		return true
+	})
+	if !ok {
+		return
+	}
+	c.dispatchRecoveryAction(hostID, worktreePath, targetBranch, headSHA, errorKind, defaultStrategy, kind)
+}
+
+func formatGitError(err error) (summary, detail string) {
+	diag := app.DiagnoseGitError(err)
+	return diag.Summary, diag.Detail
+}
+
+func formatInlineError(err error) string {
+	if err == nil {
+		return ""
+	}
+	diag := app.DiagnoseGitError(err)
+	if diag.Hint != "" && !strings.Contains(diag.Summary, diag.Hint) {
+		return diag.Summary + " " + diag.Hint
+	}
+	return diag.Summary
 }
 
 func (c *Controller) toastLocked(kind views.ToastKind, message string) {
@@ -2893,7 +3085,9 @@ func (c *Controller) setToastLocked(toast views.ToastMessage) {
 		return
 	}
 	duration := toastDuration
-	if toast.Kind == views.ToastError || toast.Detail != "" || toast.BatchReport {
+	if len(toast.Actions) > 0 {
+		duration = toastActionDuration
+	} else if toast.Kind == views.ToastError || toast.Detail != "" || toast.BatchReport {
 		duration = toastCardDuration
 	}
 	c.toastTimer = time.AfterFunc(duration, func() {
@@ -2913,6 +3107,90 @@ func (c *Controller) dismissToastLocked() {
 		c.toastTimer = nil
 	}
 	c.vm.Toast = nil
+}
+
+func (c *Controller) runToastAction(toastID uint64, kind app.GitErrorActionKind) {
+	var (
+		hostID, worktreePath, targetBranch string
+		errorKind                          app.GitErrorKind
+		defaultStrategy                    model.PullStrategy
+		ok                                 bool
+	)
+	c.update(func() bool {
+		if toastID == 0 || toastID != c.lastActionToastID {
+			return false
+		}
+		hostID = c.toastHostID
+		worktreePath = c.toastWorktreePath
+		targetBranch = c.toastTargetBranch
+		errorKind = c.toastErrorKind
+		defaultStrategy = cmp.Or(c.vm.PullStrategy, model.PullRebase)
+		ok = true
+		if c.vm.Toast != nil && c.vm.Toast.ID == toastID {
+			c.dismissToastLocked()
+			return true
+		}
+		return false
+	})
+	if !ok {
+		return
+	}
+	c.dispatchRecoveryAction(hostID, worktreePath, targetBranch, "", errorKind, defaultStrategy, kind)
+}
+
+func (c *Controller) dispatchRecoveryAction(hostID, worktreePath, targetBranch, headSHA string, errorKind app.GitErrorKind, defaultStrategy model.PullStrategy, kind app.GitErrorActionKind) {
+	if kind == app.ErrorActionOpenGitAuth {
+		c.OpenSettings(views.SettingsGitAuth)
+		return
+	}
+	// Guard repo-scoped recovery actions against stale selection, branch switch, or HEAD drift.
+	var stale bool
+	c.update(func() bool {
+		curBranch, _, curHead := c.currentBranchUpstreamAndHeadLocked()
+		if hostID != "" && c.selectedHostIDLocked() != hostID || worktreePath != "" && c.vm.SelectedWorktreePath != worktreePath {
+			stale = true
+		} else if !sameCommitSHA(headSHA, curHead) && kind != app.ErrorActionFetch && kind != app.ErrorActionViewConflicts {
+			stale = true
+		} else if targetBranch != "" && (kind == app.ErrorActionPull || kind == app.ErrorActionPullRebase || kind == app.ErrorActionPullMerge) {
+			if curBranch != "" && curBranch != targetBranch {
+				stale = true
+			}
+		}
+		if stale {
+			c.toastLocked(views.ToastInfo, "Repository or branch changed — switch back before running that action.")
+			return true
+		}
+		return false
+	})
+	if stale {
+		return
+	}
+	switch kind {
+	case app.ErrorActionPull:
+		if errorKind == app.GitErrorPushRemoteAhead && defaultStrategy == model.PullFFOnly {
+			defaultStrategy = model.PullRebase
+		}
+		c.pullRepo("", defaultStrategy)
+	case app.ErrorActionPullRebase:
+		c.pullRepo("", model.PullRebase)
+	case app.ErrorActionPullMerge:
+		c.pullRepo("", model.PullMerge)
+	case app.ErrorActionFetch:
+		c.fetchRepo("")
+	case app.ErrorActionStash:
+		c.openActionDialog(views.ActionDialog{Kind: views.ActionSaveStash})
+	case app.ErrorActionViewConflicts:
+		c.update(func() bool {
+			c.revealConflictLocked(c.vm.SelectedWorktreePath, c.vm.OperationState.ConflictFiles)
+			return true
+		})
+	case app.ErrorActionOpenLFS:
+		c.openLFSModal()
+	case app.ErrorActionNewBranch:
+		c.openActionDialog(views.ActionDialog{Kind: views.ActionNewBranch})
+	case app.ErrorActionPush:
+		c.push()
+	}
 }
 
 func (c *Controller) cancelOperation() {
@@ -2989,7 +3267,7 @@ func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesO
 				if ctx.Err() == context.Canceled && err != nil {
 					c.toastLocked(views.ToastInfo, "Operation cancelled.")
 				} else {
-					c.showErrorLocked(err)
+					c.showErrorForLocked(hostID, refreshRepo, target, err)
 				}
 				c.refreshAfterFocusLocked(nil)
 			})
@@ -3076,7 +3354,7 @@ func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesO
 			if ctx.Err() == context.Canceled && err != nil {
 				c.toastLocked(views.ToastInfo, "Operation cancelled.")
 			} else {
-				c.showErrorLocked(errors.Join(err, refreshErr))
+				c.showErrorForLocked(hostID, refreshRepo, target, errors.Join(err, refreshErr))
 			}
 			c.refreshAfterFocusLocked([]string{refreshRepo})
 		})
@@ -3616,6 +3894,8 @@ func (c *Controller) pushLocked() bool {
 		return false
 	}
 	target := c.vm.SelectedWorktreePath
+	c.vm.PostPullNotice = nil
+	c.vm.RecoveryDialog = nil
 	c.vm.Pushing, c.vm.SyncRunning = true, true
 	c.writeLocked(target, "Pushing…", func(ctx context.Context) error {
 		_, err := svcs.Diff.Push(ctx, target, diff.PushOptions{})

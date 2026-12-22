@@ -316,6 +316,55 @@ func (c *Controller) resolveConflict(path string, resolution model.ConflictResol
 	})
 }
 
+func (c *Controller) maybeSetPostPullNoticeLocked(hostID, worktreePath string, pulledBranch *model.BranchInfo) {
+	branchName, upstream, headSHA := c.currentBranchUpstreamAndHeadLocked()
+	var ahead int
+	if pulledBranch != nil {
+		ahead = pulledBranch.Ahead
+		if pulledBranch.Name != "" {
+			branchName = pulledBranch.Name
+		}
+		if pulledBranch.Upstream != "" {
+			upstream = pulledBranch.Upstream
+		}
+		if headSHA == "" && pulledBranch.HeadSHA != "" {
+			headSHA = pulledBranch.HeadSHA
+		}
+	} else {
+		if c.vm.SelectedRepo != nil && (c.vm.SelectedWorktree == nil || c.vm.SelectedWorktree.Path == c.vm.SelectedRepo.Path) {
+			ahead = c.vm.SelectedRepo.Ahead
+		}
+		if ahead == 0 {
+			for _, b := range c.vm.Branches {
+				if !b.IsRemote && b.IsCurrent {
+					ahead = b.Ahead
+					break
+				}
+			}
+		}
+	}
+	if ahead <= 0 {
+		c.vm.PostPullNotice = nil
+		return
+	}
+	dest := upstream
+	if dest == "" && branchName != "" {
+		dest = "origin/" + branchName
+	}
+	c.postPullNoticeID++
+	c.vm.PostPullNotice = &views.PostPullNotice{
+		ID:           c.postPullNoticeID,
+		HostID:       hostID,
+		RepoPath:     c.vm.SelectedRepoPath,
+		WorktreePath: worktreePath,
+		Branch:       branchName,
+		HeadSHA:      headSHA,
+		Destination:  dest,
+		Ahead:        ahead,
+		Strategy:     c.vm.PullStrategy,
+	}
+}
+
 func (c *Controller) runBranch(path, message, success string, inProgress bool, work func(context.Context, app.BranchService, string) (model.BranchOpResult, error)) {
 	c.runHostBranch("", path, message, success, inProgress, work)
 }
@@ -339,9 +388,12 @@ func (c *Controller) runHostBranch(hostID, path, message, success string, inProg
 		}
 		branchSvc := svcs.Branch
 		target := c.vm.SelectedWorktreePath
+		activeHost := c.selectedHostIDLocked()
 		c.vm.SyncRunning = true
 		var conflictFiles []string
 		var hasConflicts bool
+		var opName string
+		var pulledBranch *model.BranchInfo
 		c.writeLocked(target, message, func(ctx context.Context) error {
 			if !inProgress {
 				state, err := branchSvc.OperationState(ctx, target)
@@ -356,7 +408,19 @@ func (c *Controller) runHostBranch(hostID, path, message, success string, inProg
 				}
 			}
 			result, err := work(ctx, branchSvc, target)
+			opName = result.Operation
 			hasConflicts, conflictFiles = result.HasConflicts, result.ConflictFiles
+			if err == nil && opName == "pull" && !hasConflicts {
+				if branches, bErr := branchSvc.ListBranches(ctx, target); bErr == nil {
+					for i := range branches {
+						if !branches[i].IsRemote && branches[i].IsCurrent {
+							b := branches[i]
+							pulledBranch = &b
+							break
+						}
+					}
+				}
+			}
 			if err != nil && result.Operation == "fast-forward" {
 				return errors.Join(err, errors.New("If the branches have diverged, use Merge or Rebase."))
 			}
@@ -364,10 +428,14 @@ func (c *Controller) runHostBranch(hostID, path, message, success string, inProg
 		}, func(err error) {
 			c.vm.SyncRunning = false
 			if hasConflicts {
+				c.vm.PostPullNotice = nil
 				c.revealConflictLocked(target, conflictFiles)
 			}
 			if err == nil {
 				c.toastLocked(views.ToastSuccess, success)
+				if opName == "pull" && !hasConflicts && c.selectedHostIDLocked() == activeHost && c.vm.SelectedWorktreePath == target {
+					c.maybeSetPostPullNoticeLocked(activeHost, target, pulledBranch)
+				}
 			}
 
 		})

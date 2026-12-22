@@ -3008,9 +3008,10 @@ func TestCommitAndPushOutcomes(t *testing.T) {
 	}
 	stageAndDraft("blocked.txt", "blocked\n", "Should fail hook")
 	h.act.CommitAndPush()
-	vm = h.await(t, "commit failure toast", func(vm views.ViewModel) bool {
+	vm = h.await(t, "commit failure hook banner", func(vm views.ViewModel) bool {
 		return !vm.Committing && !vm.Pushing && vm.BusyMessage == "" &&
-			vm.Toast != nil && vm.Toast.Kind == views.ToastError
+			vm.RecoveryDialog != nil && !vm.RecoveryDialog.Open &&
+			vm.RecoveryDialog.Diagnosis.Kind == app.GitErrorHookFailed && vm.RecoveryDialog.Diagnosis.ExpandDetail
 	})
 	if got := gitFixture(t, repo, "rev-parse", "HEAD"); got != headOK {
 		t.Fatalf("failed commit moved local HEAD to %s", got)
@@ -3025,7 +3026,7 @@ func TestCommitAndPushOutcomes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 3. Commit succeeds, push fails (remote diverged ahead): commit stays in Git, draft clears, error toast surfaces.
+	// 3. Commit succeeds, push fails (remote diverged ahead): commit stays in Git, draft clears, RecoveryDialog opens.
 	other := filepath.Join(t.TempDir(), "other")
 	gitFixture(t, root, "clone", "-b", "main", remote, other)
 	gitFixture(t, other, "config", "user.name", "Other")
@@ -3036,11 +3037,11 @@ func TestCommitAndPushOutcomes(t *testing.T) {
 	gitFixture(t, other, "push", "origin", "main")
 	remoteAhead := gitFixture(t, remote, "rev-parse", "refs/heads/main")
 
-	h.act.DismissToast()
+	h.act.DismissRecoveryNotice()
 	h.act.CommitAndPush()
-	vm = h.await(t, "push failure after commit", func(vm views.ViewModel) bool {
+	vm = h.await(t, "push failure opens recovery dialog", func(vm views.ViewModel) bool {
 		return !vm.Committing && !vm.Pushing && vm.BusyMessage == "" &&
-			vm.Toast != nil && vm.Toast.Kind == views.ToastError
+			vm.RecoveryDialog != nil && vm.RecoveryDialog.Open
 	})
 	localAfter := gitFixture(t, repo, "rev-parse", "HEAD")
 	if localAfter == headOK {
@@ -3054,6 +3055,38 @@ func TestCommitAndPushOutcomes(t *testing.T) {
 	}
 	if vm.CommitSubject != "" || vm.CommitDescription != "" {
 		t.Fatalf("commit draft did not clear after local commit succeeded and push failed: %q / %q", vm.CommitSubject, vm.CommitDescription)
+	}
+	if vm.RecoveryDialog.Diagnosis.Kind != app.GitErrorPushRemoteAhead ||
+		len(vm.RecoveryDialog.Diagnosis.Actions) < 3 ||
+		vm.RecoveryDialog.Diagnosis.Actions[0].Kind != app.ErrorActionPullRebase ||
+		vm.RecoveryDialog.Diagnosis.Actions[1].Kind != app.ErrorActionPullMerge ||
+		vm.RecoveryDialog.Diagnosis.Actions[2].Kind != app.ErrorActionFetch {
+		t.Fatalf("unexpected recovery dialog diagnosis: %+v", vm.RecoveryDialog.Diagnosis)
+	}
+
+	// 4. Closing dialog keeps a Reopen Strip; reopening restores it; Pull (Rebase) yields PostPullNotice -> manual Push succeeds.
+	dialogID := vm.RecoveryDialog.ID
+	h.act.CloseRecoveryDialog()
+	if got := h.Snapshot().RecoveryDialog; got == nil || got.Open || got.ID != dialogID {
+		t.Fatalf("expected closed reopen strip, got %+v", got)
+	}
+	h.act.ReopenRecoveryDialog()
+	if got := h.Snapshot().RecoveryDialog; got == nil || !got.Open || got.ID != dialogID {
+		t.Fatalf("expected reopened dialog, got %+v", got)
+	}
+	h.act.RunRecoveryAction(dialogID, app.ErrorActionPullRebase)
+	vm = h.await(t, "recovery pull rebase completed with post-pull push strip", func(vm views.ViewModel) bool {
+		return !vm.SyncRunning && vm.BusyMessage == "" &&
+			vm.PostPullNotice != nil && vm.PostPullNotice.Ahead > 0
+	})
+	h.act.PushPostPull(vm.PostPullNotice.ID)
+	h.await(t, "push succeeds from post-pull notice", func(vm views.ViewModel) bool {
+		return !vm.Pushing && !vm.SyncRunning && vm.BusyMessage == "" &&
+			vm.PostPullNotice == nil &&
+			vm.Toast != nil && vm.Toast.Kind == views.ToastSuccess && vm.Toast.Text == "Branch pushed."
+	})
+	if got := gitFixture(t, remote, "rev-parse", "refs/heads/main"); got != gitFixture(t, repo, "rev-parse", "HEAD") {
+		t.Fatalf("remote HEAD = %s, want rebased local HEAD", got)
 	}
 }
 

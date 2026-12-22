@@ -128,7 +128,7 @@ func (c *Controller) runCheckoutLocked(d views.ActionDialog, saveStash bool) {
 		}
 		if err != nil {
 			if d.ID != 0 {
-				d.Error = err.Error()
+				d.Error = formatInlineError(err)
 				c.vm.ActionDialog = &d
 			}
 			return

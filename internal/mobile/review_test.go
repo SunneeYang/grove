@@ -602,3 +602,29 @@ func TestPeerResolveConflictAndSkipOperation(t *testing.T) {
 		t.Fatalf("expected blob.bin Change.UnstagedProblem == %q, got %+v", "binary", binChange)
 	}
 }
+
+func TestSetStateErrorClassifiesGitFailures(t *testing.T) {
+	s := State{Repo: model.RepoSummary{Branch: "main"}}
+	setStateError(&s, &gitexec.GitError{
+		Cmd:      []string{"git", "push", "--porcelain", "--", "origin", "refs/heads/main:refs/heads/main"},
+		Dir:      "/work/repo",
+		ExitCode: 1,
+		Stdout:   "!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\n",
+		Stderr:   "error: failed to push some refs to 'origin'\n",
+	})
+	if s.ErrorDiagnosis == nil || s.ErrorDiagnosis.Kind != app.GitErrorPushRemoteAhead {
+		t.Fatalf("expected push_remote_ahead diagnosis, got %+v", s.ErrorDiagnosis)
+	}
+	if !strings.Contains(strings.ToLower(s.Error), "remote has newer commits") {
+		t.Fatalf("s.Error = %q, want remote-ahead summary", s.Error)
+	}
+	if len(s.ErrorDiagnosis.Actions) < 2 || s.ErrorDiagnosis.Actions[0].Kind != app.ErrorActionPullRebase {
+		t.Fatalf("unexpected recovery actions: %+v", s.ErrorDiagnosis.Actions)
+	}
+
+	// Unclassified errors preserve the exact message and clear ErrorDiagnosis.
+	setStateError(&s, errStale)
+	if s.Error != errStale.Error() || s.ErrorDiagnosis != nil {
+		t.Fatalf("generic error = %q / %+v, want %q / nil", s.Error, s.ErrorDiagnosis, errStale.Error())
+	}
+}

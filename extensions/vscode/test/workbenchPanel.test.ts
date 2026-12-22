@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ActiveRepoContext, FileDiff, RepoSnapshot } from '../shared/protocol.js';
-import type { GroveSidecar } from '../src/sidecar.js';
+import { JsonRpcClientError, type GroveSidecar } from '../src/sidecar.js';
 import { openRemoteSSHTerminal, WorkbenchManager } from '../src/workbenchPanel.js';
 import {
   commands,
@@ -1228,5 +1228,105 @@ describe('WorkbenchManager perf & sync behaviors', () => {
     await new Promise((r) => setTimeout(r, 0));
 
     expect(showError).not.toHaveBeenCalled();
+  });
+
+  it('forwards RPC error diagnosis and executes recovery action via native QuickPick', async () => {
+    const diagnosis = {
+      kind: 'push_remote_ahead',
+      presentation: 'dialog' as const,
+      severity: 'warn' as const,
+      summary: 'Push rejected: remote has newer commits.',
+      hint: 'Pull remote updates first, then review before pushing again.',
+      detail: 'git push --porcelain -- origin refs/heads/main:refs/heads/main',
+      targetBranch: 'main',
+      targetRemote: 'origin',
+      targetRemoteRef: 'main',
+      actions: [
+        {
+          kind: 'pull_rebase' as const,
+          label: 'Pull (Rebase)',
+          description: 'Replay local commits',
+          commandHint: '--rebase --autostash',
+        },
+        {
+          kind: 'pull_merge' as const,
+          label: 'Pull (Merge)',
+          description: 'Create merge commit',
+          commandHint: '--no-rebase',
+        },
+        {
+          kind: 'fetch' as const,
+          label: 'Fetch only',
+          description: 'Inspect remote refs',
+          secondary: true,
+        },
+      ],
+    };
+    const showQuickPick = vi
+      .spyOn(vscodeWindow, 'showQuickPick')
+      .mockImplementation(async (items) => (items as Array<{ label: string }>)[0]);
+    const showInfo = vi.spyOn(vscodeWindow, 'showInformationMessage').mockResolvedValue(undefined);
+    const onRepoMutated = vi.fn();
+
+    const sidecar = new FakeSidecar((method) => {
+      if (method === 'diff.push') {
+        return Promise.reject(new JsonRpcClientError(-32000, 'push failed', { diagnosis }));
+      }
+      if (method === 'branch.pull') {
+        return Promise.resolve({ HasConflicts: false });
+      }
+      return Promise.resolve({});
+    });
+    const manager = new WorkbenchManager(
+      Uri.file('/ext') as unknown as import('vscode').Uri,
+      sidecar as unknown as GroveSidecar,
+      {
+        onOpenQuickPick: async () => {},
+        onOpenMergeEditor: async () => {},
+        getActiveContext: () => repoA,
+        onRepoMutated,
+      },
+    );
+
+    manager.openWorkbench(repoA);
+    const panel = createdWebviewPanels[0];
+
+    // 1. RPC error forwards data.diagnosis to webview.
+    panel.webview.emitMessage({ type: 'rpc', id: 'req_1', method: 'diff.push', params: { repoPath: repoA.repoPath } });
+    await vi.waitFor(() => {
+      expect(panel.webview.postedMessages.some((m) => (m as { type?: string }).type === 'rpcResult')).toBe(true);
+    });
+    expect(panel.webview.postedMessages.find((m) => (m as { type?: string }).type === 'rpcResult')).toEqual({
+      type: 'rpcResult',
+      id: 'req_1',
+      error: { code: -32000, message: 'push failed', data: { diagnosis } },
+    });
+
+    // 2. Multi-action dialog diagnosis opens native QuickPick and runs Pull (Rebase) on pick.
+    panel.webview.emitMessage({
+      type: 'notify',
+      level: 'error',
+      message: 'Push failed',
+      detail: 'push failed',
+      diagnosis,
+      repoPath: repoA.repoPath,
+      currentBranch: 'main',
+    });
+
+    await vi.waitFor(() => {
+      expect(sidecar.requests.some((r) => r.method === 'branch.pull')).toBe(true);
+    });
+    expect(showQuickPick).toHaveBeenCalledTimes(1);
+    expect(sidecar.requests.find((r) => r.method === 'branch.pull')?.params).toEqual({
+      repoPath: repoA.repoPath,
+      strategy: 'rebase',
+    });
+    expect(showInfo).toHaveBeenCalledWith(
+      'Pull (Rebase) succeeded. Review changes and push when ready.',
+      'Push to origin/main',
+    );
+    expect(onRepoMutated).toHaveBeenCalledWith(repoA.repoPath, undefined);
+
+    manager.dispose();
   });
 });

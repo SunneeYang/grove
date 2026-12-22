@@ -33,6 +33,40 @@ export interface HiddenEntry {
   isDir: boolean;
 }
 
+export type GitErrorActionKind =
+  | 'pull'
+  | 'pull_rebase'
+  | 'pull_merge'
+  | 'fetch'
+  | 'stash'
+  | 'open_git_auth'
+  | 'view_conflicts'
+  | 'open_lfs'
+  | 'new_branch'
+  | 'push';
+
+export interface GitErrorAction {
+  kind: GitErrorActionKind;
+  label: string;
+  description?: string;
+  commandHint?: string;
+  secondary?: boolean;
+}
+
+export interface GitErrorDiagnosis {
+  kind?: string;
+  presentation?: 'toast' | 'banner' | 'dialog';
+  severity?: 'warn' | 'danger';
+  expandDetail?: boolean;
+  summary: string;
+  hint?: string;
+  detail?: string;
+  targetBranch?: string;
+  targetRemote?: string;
+  targetRemoteRef?: string;
+  actions?: GitErrorAction[];
+}
+
 export type HostKind = 'local' | 'peer' | 'ssh';
 export type HostStatus =
   | 'online'
@@ -79,7 +113,16 @@ export type WebviewToHostMessage =
     }
   | { type: 'copyText'; text: string; label?: string }
   | { type: 'setFileTreeMode'; enabled: boolean }
-  | { type: 'notify'; level: 'info' | 'warn' | 'error'; message: string; detail?: string }
+  | {
+      type: 'notify';
+      level: 'info' | 'warn' | 'error';
+      message: string;
+      detail?: string;
+      diagnosis?: GitErrorDiagnosis;
+      repoPath?: string;
+      hostId?: string;
+      currentBranch?: string;
+    }
   | { type: 'pickWorkspaceFolders'; id: string }
   | { type: 'openVSCodeAction'; action: VSCodeHostAction; tab?: SettingsTab; id?: string };
 
@@ -144,7 +187,7 @@ export type HostToWebviewMessage =
       type: 'rpcResult';
       id: string;
       result?: unknown;
-      error?: { code: number; message: string };
+      error?: { code: number; message: string; data?: unknown };
     }
   | { type: 'confirmResult'; id: string; confirmed: boolean }
   | { type: 'pickedFolders'; id: string; paths: string[] }

@@ -1,4 +1,5 @@
 import type {
+  GitErrorDiagnosis,
   HostToWebviewMessage,
   LensKind,
   QuickPickKind,
@@ -22,7 +23,27 @@ declare global {
 type PendingRpc = {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
+  repoPath?: string;
+  hostId?: string;
 };
+
+type CachedDiagnosis = {
+  diagnosis: GitErrorDiagnosis;
+  repoPath?: string;
+  hostId?: string;
+};
+
+export class RpcError extends Error {
+  readonly code?: number;
+  readonly diagnosis?: GitErrorDiagnosis;
+
+  constructor(message: string, code?: number, diagnosis?: GitErrorDiagnosis) {
+    super(message);
+    this.name = 'RpcError';
+    this.code = code;
+    this.diagnosis = diagnosis;
+  }
+}
 
 type HostListener = (msg: HostToWebviewMessage) => void;
 
@@ -31,7 +52,27 @@ let listenerAttached = false;
 let nextId = 1;
 
 const pendingRpcs = new Map<string, PendingRpc>();
+const recentDiagnoses = new Map<string, CachedDiagnosis>();
 const pendingConfirms = new Map<string, (confirmed: boolean) => void>();
+
+function extractDiagnosisFromRpcData(data: unknown): GitErrorDiagnosis | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const diag = (data as { diagnosis?: unknown }).diagnosis;
+  if (!diag || typeof diag !== 'object') return undefined;
+  const rec = diag as Record<string, unknown>;
+  if (typeof rec.summary !== 'string' || !rec.summary) return undefined;
+  return diag as GitErrorDiagnosis;
+}
+
+function rememberDiagnosis(message: string, entry: CachedDiagnosis): void {
+  if (!message) return;
+  recentDiagnoses.delete(message);
+  recentDiagnoses.set(message, entry);
+  if (recentDiagnoses.size > 16) {
+    const oldest = recentDiagnoses.keys().next().value;
+    if (oldest !== undefined) recentDiagnoses.delete(oldest);
+  }
+}
 const pendingFolderPicks = new Map<string, (paths: string[]) => void>();
 const pendingHostActions = new Map<string, (res: { ok: boolean; error?: string }) => void>();
 const hostListeners = new Set<HostListener>();
@@ -178,7 +219,16 @@ function handleWindowMessage(event: MessageEvent<HostToWebviewMessage>): void {
     if (pending) {
       pendingRpcs.delete(msg.id);
       if (msg.error) {
-        pending.reject(new Error(msg.error.message || `RPC error ${msg.error.code}`));
+        const message = msg.error.message || `RPC error ${msg.error.code}`;
+        const diagnosis = extractDiagnosisFromRpcData(msg.error.data);
+        if (diagnosis) {
+          rememberDiagnosis(message, {
+            diagnosis,
+            ...(pending.repoPath ? { repoPath: pending.repoPath } : {}),
+            ...(pending.hostId ? { hostId: pending.hostId } : {}),
+          });
+        }
+        pending.reject(new RpcError(message, msg.error.code, diagnosis));
       } else {
         pending.resolve(msg.result);
       }
@@ -265,6 +315,8 @@ export function rpc<T = unknown>(
     }
 
     pendingRpcs.set(id, {
+      repoPath: typeof params?.repoPath === 'string' ? params.repoPath : undefined,
+      hostId: typeof params?.hostId === 'string' ? params.hostId : undefined,
       resolve: (value) => {
         if (signal) signal.removeEventListener('abort', onAbort);
         resolve(value as T);
@@ -359,8 +411,27 @@ export function notify(
   level: 'info' | 'warn' | 'error',
   message: string,
   detail?: string,
+  meta?: {
+    diagnosis?: GitErrorDiagnosis;
+    repoPath?: string;
+    hostId?: string;
+    currentBranch?: string;
+  },
 ): void {
-  postToHost({ type: 'notify', level, message, detail });
+  const cached = level === 'error' && detail ? recentDiagnoses.get(detail) : undefined;
+  const diagnosis = meta?.diagnosis ?? cached?.diagnosis;
+  const repoPath = meta?.repoPath ?? cached?.repoPath;
+  const hostId = meta?.hostId ?? cached?.hostId;
+  postToHost({
+    type: 'notify',
+    level,
+    message,
+    detail,
+    ...(diagnosis ? { diagnosis } : {}),
+    ...(repoPath ? { repoPath } : {}),
+    ...(hostId ? { hostId } : {}),
+    ...(meta?.currentBranch ? { currentBranch: meta.currentBranch } : {}),
+  });
 }
 
 export function pickWorkspaceFolders(): Promise<string[]> {
@@ -390,6 +461,7 @@ export function runVSCodeAction(
 export function __resetVsCodeApiForTests(): void {
   cachedApi = null;
   pendingRpcs.clear();
+  recentDiagnoses.clear();
   pendingConfirms.clear();
   pendingFolderPicks.clear();
   pendingHostActions.clear();

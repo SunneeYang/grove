@@ -1412,7 +1412,17 @@ func (m *app) applyAction(msg actionMsg) {
 	if msg.origin != nil && m.dialog == msg.origin {
 		m.dialog.finish(msg)
 	}
-	m.setNotice(strings.Join(msg.lines, " · "), msg.err)
+	summary := strings.Join(msg.lines, " · ")
+	if msg.err == nil && msg.repo.Ahead > 0 && strings.HasPrefix(strings.ToLower(summary), "pull") {
+		summary = fmt.Sprintf("Pulled · %d ahead — press P to push", msg.repo.Ahead)
+	}
+	m.setNotice(summary, msg.err)
+	if msg.err != nil && msg.origin == nil && m.dialog == nil &&
+		m.lastErr != nil && m.lastErr.diag.Presentation == groveapp.ErrorPresentationDialog &&
+		hostIDOrLocal(msg.hostID) == m.activeHostID() &&
+		(msg.repoPath == "" || msg.repoPath == m.active.repoPath()) {
+		m.openFeedback()
+	}
 }
 
 func (m *app) mergeBatchRepos(refreshed []model.RepoSummary) {

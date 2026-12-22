@@ -78,6 +78,7 @@ type State struct {
 	LoadingCommitSHA                     string
 	Busy                                 string // active operation, empty when idle
 	Error, Notice                        string
+	ErrorDiagnosis                       *app.GitErrorDiagnosis
 	Committed                            *Target // last successful commit's INPUT target, even if push failed
 	File                                 File
 	Options                              Options
