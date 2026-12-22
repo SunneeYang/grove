@@ -1839,7 +1839,7 @@ func TestBranchActionsAndConflictRecovery(t *testing.T) {
 			h.await(t, "reported "+tc.action+" conflict", func(vm views.ViewModel) bool {
 				return settled(vm) && vm.OperationState.InProgress && vm.OperationState.HasConflicts &&
 					vm.OperationState.Kind == tc.kind && slices.Equal(vm.OperationState.ConflictFiles, []string{"code.go"}) &&
-					vm.Toast != nil && vm.Toast.Kind == views.ToastError && strings.Contains(vm.Toast.Detail, "unresolved conflicts") &&
+					vm.Toast != nil && vm.Toast.Kind == views.ToastWarn && strings.Contains(vm.Toast.Detail, "unresolved conflicts") &&
 					(tc.kind != model.OpRebase || (vm.RebaseStep == 1 && vm.RebaseTotal == 1))
 			})
 			h.act.AbortOperation()
