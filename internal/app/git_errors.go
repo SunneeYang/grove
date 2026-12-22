@@ -141,12 +141,13 @@ func DiagnoseGitError(err error) GitErrorDiagnosis {
 	headline := message
 	var detail string
 	var subcmd string
+	var subArgs []string
 	var targetBranch, targetRemote, targetRemoteRef string
 	var combinedParts []string
 
 	var gitErr *gitexec.GitError
 	if errors.As(err, &gitErr) && gitErr != nil {
-		subcmd = gitSubcommand(gitErr.Cmd)
+		subcmd, subArgs = gitSubcommandArgs(gitErr.Cmd)
 		if subcmd == "push" {
 			targetBranch, targetRemote, targetRemoteRef = pushedTargetFromGitError(gitErr)
 		}
@@ -190,7 +191,7 @@ func DiagnoseGitError(err error) GitErrorDiagnosis {
 		diag.Detail = message
 	}
 
-	classifyGitError(err, subcmd, lower, rawSummary, &diag)
+	classifyGitError(err, subcmd, subArgs, lower, rawSummary, &diag)
 	if diag.Detail == "" && diag.Summary != message {
 		diag.Detail = message
 	}
@@ -221,7 +222,7 @@ func pullStrategyActions() []GitErrorAction {
 	}
 }
 
-func classifyGitError(err error, subcmd, lower, rawSummary string, d *GitErrorDiagnosis) {
+func classifyGitError(err error, subcmd string, subArgs []string, lower, rawSummary string, d *GitErrorDiagnosis) {
 	isPush := subcmd == "push" || containsAny(lower, "failed to push some refs", "[rejected]", "[remote rejected]")
 
 	// 1. Typed sentinels take highest precedence.
@@ -357,6 +358,10 @@ func classifyGitError(err error, subcmd, lower, rawSummary string, d *GitErrorDi
 		"need to specify how to reconcile divergent branches",
 		"branches diverged",
 	) {
+		if !isPullDivergedCommand(subcmd, subArgs) {
+			d.Hint = "If the branches have diverged, use Merge or Rebase."
+			return
+		}
 		d.Kind = GitErrorPullDiverged
 		d.Presentation = ErrorPresentationDialog
 		d.Severity = "warn"
@@ -698,11 +703,11 @@ func extractGitHeadlineAndHint(headline string) (summary, hint string) {
 	return summary, hint
 }
 
-func gitSubcommand(cmd []string) string {
+func gitSubcommandArgs(cmd []string) (string, []string) {
 	for i := 1; i < len(cmd); i++ {
 		arg := cmd[i]
 		if arg == "--" {
-			return ""
+			return "", nil
 		}
 		if strings.HasPrefix(arg, "-") {
 			switch arg {
@@ -711,9 +716,31 @@ func gitSubcommand(cmd []string) string {
 			}
 			continue
 		}
-		return arg
+		return arg, cmd[i+1:]
 	}
-	return ""
+	return "", nil
+}
+
+func isPullDivergedCommand(subcmd string, args []string) bool {
+	switch subcmd {
+	case "", "pull":
+		return true
+	case "merge":
+		afterDash := false
+		for _, arg := range args {
+			if !afterDash {
+				if arg == "--" {
+					afterDash = true
+					continue
+				}
+				if strings.HasPrefix(arg, "-") {
+					continue
+				}
+			}
+			return strings.EqualFold(arg, "@{u}") || strings.EqualFold(arg, "@{upstream}")
+		}
+	}
+	return false
 }
 
 func pushedTargetFromGitError(gitErr *gitexec.GitError) (localBranch, remote, remoteBranch string) {

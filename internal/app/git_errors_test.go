@@ -105,6 +105,33 @@ func TestDiagnoseGitErrorCommonFailures(t *testing.T) {
 			wantActionKinds:  []GitErrorActionKind{ErrorActionPullRebase, ErrorActionPullMerge, ErrorActionFetch},
 		},
 		{
+			name: "upstream fast-forward merge diverged",
+			err: &gitexec.GitError{
+				Cmd:      []string{"git", "merge", "--ff-only", "--no-overwrite-ignore", "--", "@{u}"},
+				Dir:      "/work/repo",
+				ExitCode: 128,
+				Stderr:   "hint: Diverging branches can't be fast-forwarded\nfatal: Not possible to fast-forward, aborting.\n",
+			},
+			wantKind:         GitErrorPullDiverged,
+			wantPresentation: ErrorPresentationDialog,
+			wantSummarySub:   "diverged",
+			wantHintSub:      "Rebase or Merge",
+			wantActionKinds:  []GitErrorActionKind{ErrorActionPullRebase, ErrorActionPullMerge, ErrorActionFetch},
+		},
+		{
+			name: "local branch fast-forward merge diverged does not offer pull recovery",
+			err: &gitexec.GitError{
+				Cmd:      []string{"git", "merge", "--ff-only", "--no-overwrite-ignore", "--", "refs/heads/conflict"},
+				Dir:      "/work/repo",
+				ExitCode: 128,
+				Stderr:   "hint: Diverging branches can't be fast-forwarded\nfatal: Not possible to fast-forward, aborting.\n",
+			},
+			wantKind:         GitErrorGeneric,
+			wantPresentation: ErrorPresentationToast,
+			wantSummarySub:   "Not possible to fast-forward",
+			wantHintSub:      "Merge or Rebase",
+		},
+		{
 			name: "no upstream tracking branch",
 			err: &gitexec.GitError{
 				Cmd:      []string{"git", "pull", "--rebase"},
