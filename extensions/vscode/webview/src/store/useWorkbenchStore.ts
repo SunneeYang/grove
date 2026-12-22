@@ -176,6 +176,7 @@ export interface WorkbenchState {
 
   railOpen: boolean;
   fileTreeMode: boolean;
+  stashSwitchReapply: boolean;
   paneSizes: PaneSizes;
   gitFlowDialog: GitFlowDialogState;
   recoveryDialog: RecoveryDialogState | null;
@@ -234,6 +235,7 @@ const initialState: WorkbenchState = {
 
   railOpen: true,
   fileTreeMode: true,
+  stashSwitchReapply: true,
   paneSizes: { ...DEFAULT_PANE_SIZES },
   gitFlowDialog: null,
   recoveryDialog: null,

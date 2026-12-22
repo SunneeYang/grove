@@ -144,6 +144,7 @@ export type InitMessage = {
   refB?: string;
   initialMode?: WorkbenchMode;
   fileTreeMode?: boolean;
+  stashSwitchReapply?: boolean;
   initialSnapshot?: RepoSnapshot;
   settingsTab?: SettingsTab;
   settingsMode?: SettingsViewMode;
@@ -850,6 +851,10 @@ export interface CheckoutOutcome {
   Label?: string;
   WorktreePath?: string;
   SaveStash?: boolean;
+  Reapplied?: boolean;
+  HasConflicts?: boolean;
+  ConflictFiles?: string[];
+  ReapplyError?: string;
 }
 
 export interface BranchOpResult {
@@ -945,6 +950,7 @@ export interface GroveConfig {
   UI?: {
     RepoSort?: RepoSortMode;
     FileTreeMode?: boolean;
+    StashSwitchReapply?: boolean;
     PullStrategy?: 'rebase' | 'ff_only' | 'merge' | string;
     HistorySort?: 'date' | 'topo' | string;
     DiffMode?: '' | 'auto' | 'side_by_side' | 'unified' | string;

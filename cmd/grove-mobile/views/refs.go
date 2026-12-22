@@ -320,7 +320,7 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 							act.ApplyStash(state.Target, stItem.Index)
 						}
 					})
-					smallActionBtn(p, "Pop", fmt.Sprintf("Pop stash %d", stItem.Index), p.TextPrimary, p.BgControl, writeOff, func() {
+					smallActionBtn(p, "Apply & Delete", fmt.Sprintf("Apply & Delete stash %d", stItem.Index), p.TextPrimary, p.BgControl, writeOff, func() {
 						hooks.light()
 						if act.PopStash != nil {
 							act.PopStash(state.Target, stItem.Index)

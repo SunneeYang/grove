@@ -1329,16 +1329,26 @@ func renderStashAndSwitchConfirmSheet(p theme.Palette, st *UIState, state mobile
 	capturedBranch := st.SheetBranchName
 	targetContextCard(p, state, capturedTarget)
 	hostName := HostDisplayName(HostByID(state.Hosts, capturedTarget.Key.HostID))
-	ui.Text(fmt.Sprintf("Uncommitted changes: %d. Can't switch to %s yet.\n\nStash your changes and switch branches?", len(state.Changes), capturedBranch)).Style(
-		s.FontSize(13), s.TextColor(p.TextSecondary),
-	)
+	ui.Row().Style(s.Width(s.Fill), s.MinHeight(44), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+		ui.Text("Reapply changes after switching").Style(s.FontSize(14), s.TextColor(p.TextPrimary))
+		mobileui.Switch(st.StashSwitchReapply, "Reapply stashed changes")
+	})
 	disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != capturedTarget.Key || capturedBranch == ""
-	primaryBtn(p, "Stash & Switch · "+hostName, disabled, func() {
-		if act.StashAndSwitch != nil {
-			act.StashAndSwitch(capturedTarget, capturedBranch)
+	ui.DynamicOn(st.StashSwitchReapply.Get, func(reapply bool) {
+		msg := fmt.Sprintf("Uncommitted changes: %d. Stash your changes and switch to %s?", len(state.Changes), capturedBranch)
+		btnLabel := "Stash & Switch · " + hostName
+		if reapply {
+			msg = fmt.Sprintf("Uncommitted changes: %d. Stash, switch to %s, and reapply automatically? If conflicts occur, the stash is preserved.", len(state.Changes), capturedBranch)
+			btnLabel = "Stash & Reapply · " + hostName
 		}
-		st.CloseAllSheets()
-	}).Style(s.Width(s.Fill))
+		ui.Text(msg).Style(s.FontSize(13), s.TextColor(p.TextSecondary))
+		primaryBtn(p, btnLabel, disabled, func() {
+			if act.StashAndSwitch != nil {
+				act.StashAndSwitch(capturedTarget, capturedBranch, reapply)
+			}
+			st.CloseAllSheets()
+		}).Style(s.Width(s.Fill))
+	})
 	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
 }
 

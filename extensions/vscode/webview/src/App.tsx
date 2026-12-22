@@ -208,6 +208,9 @@ export function App() {
         hostKind: msg.hostKind || 'local',
         mode: msg.initialMode ?? 'changes',
         ...(typeof msg.fileTreeMode === 'boolean' ? { fileTreeMode: msg.fileTreeMode } : {}),
+        ...(typeof msg.stashSwitchReapply === 'boolean'
+          ? { stashSwitchReapply: msg.stashSwitchReapply }
+          : {}),
         snapshot: null,
         snapshotContextKey: null,
         snapshotLoading: needsInitialLoad,

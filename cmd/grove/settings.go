@@ -238,12 +238,14 @@ func (m *app) toggleDiffPreference(key string) tea.Cmd {
 	})
 }
 
-func (m *app) rememberCreateTagPush(push bool) tea.Cmd {
-	if m.cfg == nil || m.cfg.UI.CreateTagPush == push {
+func (m *app) rememberUIPref(apply func(*config.UIConfig) bool) tea.Cmd {
+	if m.cfg == nil {
 		return nil
 	}
 	next := m.cfg.Clone()
-	next.UI.CreateTagPush = push
+	if !apply(&next.UI) {
+		return nil
+	}
 	m.cfg = &next
 	if m.configPath == "" {
 		return nil
@@ -260,11 +262,31 @@ func (m *app) rememberCreateTagPush(push bool) tea.Cmd {
 		if _, err := os.Stat(path); err == nil {
 			if disk, err := config.Load(path); err == nil {
 				snapshot = disk.Clone()
-				snapshot.UI.CreateTagPush = push
+				apply(&snapshot.UI)
 			}
 		}
 		return diffConfigMsg{rev, saver.Save(rev, path, &snapshot)}
 	}
+}
+
+func (m *app) rememberCreateTagPush(push bool) tea.Cmd {
+	return m.rememberUIPref(func(u *config.UIConfig) bool {
+		if u.CreateTagPush == push {
+			return false
+		}
+		u.CreateTagPush = push
+		return true
+	})
+}
+
+func (m *app) rememberStashSwitchReapply(reapply bool) tea.Cmd {
+	return m.rememberUIPref(func(u *config.UIConfig) bool {
+		if u.StashSwitchReapply == reapply {
+			return false
+		}
+		u.StashSwitchReapply = reapply
+		return true
+	})
 }
 
 func (m *app) applyDiffFilters() {

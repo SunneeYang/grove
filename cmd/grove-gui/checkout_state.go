@@ -81,13 +81,13 @@ func (c *Controller) activateRef(b model.BranchInfo) {
 		case app.CheckoutNeedsStash:
 			return c.openActionDialogLocked(views.ActionDialog{Kind: views.ActionStashSwitch, Target: plan.Target, Base: plan.BaseRef})
 		default:
-			c.runCheckoutLocked(views.ActionDialog{Target: plan.Target, Base: plan.BaseRef}, false)
+			c.runCheckoutLocked(views.ActionDialog{Target: plan.Target, Base: plan.BaseRef}, false, false)
 			return true
 		}
 	})
 }
 
-func (c *Controller) runCheckoutLocked(d views.ActionDialog, saveStash bool) {
+func (c *Controller) runCheckoutLocked(d views.ActionDialog, saveStash, reapplyStash bool) {
 	target := c.vm.SelectedWorktreePath
 	services := c.activeServicesLocked()
 	if services == nil {
@@ -98,12 +98,13 @@ func (c *Controller) runCheckoutLocked(d views.ActionDialog, saveStash bool) {
 	c.vm.SyncRunning = true
 	c.writeLocked(target, "Checking out…", func(ctx context.Context) error {
 		var err error
-		outcome, err = app.ExecuteCheckout(ctx, services.Branch, services.Worktree, app.CheckoutRequest{
-			TargetPath: target,
-			Target:     d.Target,
-			BaseRef:    d.Base,
-			CommitHash: d.Commit.Hash,
-			SaveStash:  saveStash,
+		outcome, err = app.ExecuteCheckout(ctx, services.Branch, services.Stash, services.Worktree, app.CheckoutRequest{
+			TargetPath:   target,
+			Target:       d.Target,
+			BaseRef:      d.Base,
+			CommitHash:   d.Commit.Hash,
+			SaveStash:    saveStash,
+			ReapplyStash: reapplyStash,
 		})
 		if err != nil {
 			return err
@@ -134,11 +135,33 @@ func (c *Controller) runCheckoutLocked(d views.ActionDialog, saveStash bool) {
 			return
 		}
 		c.vm.ActionDialog = nil
+		if outcome.HasConflicts {
+			c.revealConflictLocked(target, outcome.ConflictFiles)
+			c.setToastLocked(views.ToastMessage{
+				Kind:   views.ToastWarn,
+				Text:   fmt.Sprintf("Switched to '%s' with stash conflicts", outcome.Label),
+				Hint:   "Resolve conflicts in Local Changes. Your changes remain saved in Stashes.",
+				Detail: outcome.ReapplyError,
+			})
+			return
+		}
+		if outcome.ReapplyError != "" {
+			c.setToastLocked(views.ToastMessage{
+				Kind:   views.ToastWarn,
+				Text:   fmt.Sprintf("Switched to '%s' (stash preserved)", outcome.Label),
+				Hint:   "Could not reapply stashed changes automatically. Apply manually from Stashes.",
+				Detail: outcome.ReapplyError,
+			})
+			return
+		}
 		message := "Switched to '%s'"
 		if outcome.Detached {
 			message = "Checked out '%s' (detached HEAD)"
 		}
-		if outcome.SaveStash {
+		switch {
+		case outcome.Reapplied:
+			message += " and reapplied changes"
+		case outcome.SaveStash:
 			message = "Stashed changes and " + strings.ToLower(message)
 		}
 		c.toastLocked(views.ToastSuccess, fmt.Sprintf(message, outcome.Label))

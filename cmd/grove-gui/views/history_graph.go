@@ -961,11 +961,13 @@ func stashPreview(read func() *ViewModel, palette func() theme.Palette, act Acti
 				ui.Text(item.Message).TooltipTruncated().Style(s.Grow(1), s.MinWidth(60), s.FontSize(p.FontBodySm),
 					s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
 				ui.Row().Style(s.Gap(4), s.NoShrink(true), s.Align(s.Center)).Children(func() {
-					ActionButton(p, "Apply", BtnSecondary, blocked || act.ApplyStash == nil, func() { act.ApplyStash(item) })
-					ActionButton(p, "Pop", BtnSecondary, blocked || act.PopStash == nil, func() { act.PopStash(item) })
+					ActionButton(p, "Apply", BtnSecondary, blocked || act.ApplyStash == nil, func() { act.ApplyStash(item) }).
+						Tooltip("Apply stash and keep it in Stashes")
+					ActionButton(p, "Apply & Delete", BtnSecondary, blocked || act.PopStash == nil, func() { act.PopStash(item) }).
+						Tooltip("Apply stash and delete it if clean (git stash pop)")
 					ActionButton(p, "Drop", BtnDanger, blocked || act.OpenActionDialog == nil, func() {
 						act.OpenActionDialog(ActionDialog{Kind: ActionDropStash, Stash: item})
-					})
+					}).Tooltip("Permanently delete this stash")
 					MiniAction(p, "", "Close stash preview", false, act.CloseStash, vecClose)
 				})
 			})

@@ -170,6 +170,7 @@ describe('WorkbenchManager perf & sync behaviors', () => {
           worktreePath: repoA.worktreePath,
           repoName: repoA.repoName,
           fileTreeMode: true,
+          stashSwitchReapply: true,
           initialSnapshot: sampleSnapshot,
         },
       ]);
@@ -213,6 +214,7 @@ describe('WorkbenchManager perf & sync behaviors', () => {
       worktreePath: repoA.worktreePath,
       repoName: repoA.repoName,
       fileTreeMode: true,
+      stashSwitchReapply: true,
     });
 
     resolvePrefetch(sampleSnapshot);

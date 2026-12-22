@@ -311,7 +311,7 @@ func TestV10Snapshots(t *testing.T) {
 							m.stage.mode = stageStash
 							m.stage.focus = stageFiles
 							m.stage.stash = model.StashItem{Ref: "stash@{0}", Branch: "main", Message: "Saved fixture"}
-						}, []string{"Stash Preview", "stash@{0}", "[g] Pop"}},
+						}, []string{"Stash Preview", "stash@{0}", "[g] Apply & Del"}},
 						{"help", paneStage, func() { m.dialog = &dialog{kind: "help"} }, []string{"Keyboard Shortcuts", "Navigation & Panes", "Local Changes & Diff"}},
 						{"commit-modal", paneStage, func() { m.openCommit(false) }, []string{"Commit Changes", "Amend previous commit", "Esc cancel"}},
 						{"palette-modal", paneStage, func() { m.dialog = &dialog{kind: "palette", query: "settings"} }, []string{"Command Palette", "Settings"}},

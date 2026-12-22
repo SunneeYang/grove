@@ -129,10 +129,11 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 			if c.checkoutDirtyLocked() {
 				return false
 			}
-			c.runCheckoutLocked(*d, false)
+			c.runCheckoutLocked(*d, false, false)
 			return true
 		case views.ActionStashSwitch:
-			c.runCheckoutLocked(*d, true)
+			c.rememberActionDefaultsLocked(*d, input)
+			c.runCheckoutLocked(*d, true, input.Option)
 			return true
 		case views.ActionMerge:
 			return c.submitMergeDialogLocked(*d, input)
@@ -278,6 +279,8 @@ func (c *Controller) rememberActionDefaultsLocked(d views.ActionDialog, in views
 			u.NewBranchCheckout = in.Option
 		case views.ActionSaveStash:
 			u.SaveStashIncludeUntracked = in.Option
+		case views.ActionStashSwitch:
+			u.StashSwitchReapply = in.Option
 		case views.ActionGitFlowFinish:
 			u.GitFlowFinishDeleteBranch = in.Option
 			if d.FlowKind == model.FlowRelease || d.FlowKind == model.FlowHotfix {
@@ -600,7 +603,7 @@ func (c *Controller) runStash(item model.StashItem, pop bool) {
 		target := c.vm.SelectedWorktreePath
 		message, success, run := "Applying stash…", "Applied stash.", svcs.Stash.Apply
 		if pop {
-			message, success, run = "Popping stash…", "Popped stash.", svcs.Stash.Pop
+			message, success, run = "Applying & deleting stash…", "Applied and deleted stash.", svcs.Stash.Pop
 		}
 		var conflictFiles []string
 		c.writeLocked(target, message, func(ctx context.Context) error {

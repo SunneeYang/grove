@@ -25,7 +25,7 @@ func TestLoadDefaultMissing(t *testing.T) {
 		UI: UIConfig{
 			FontSize: 12, MonoFontSize: 12, Appearance: "system", HistorySort: "date", RepoSort: RepoSortGroup,
 			DiffMode: DiffAuto, PullStrategy: "rebase", MergeStrategy: "default",
-			NewBranchCheckout: true, CreateWorktreeNewBranch: true,
+			StashSwitchReapply: true, NewBranchCheckout: true, CreateWorktreeNewBranch: true,
 			GitFlowFinishDeleteBranch: true, GitFlowFinishCreateTag: true,
 			FileTreeMode: true, ShowWorkspaceTree: true, ShowRepoNav: true,
 			WorkspaceWidth: 300, RepoNavWidth: 245, ChangesWidth: 260, CommitFilesWidth: 260, HistoryTopPct: 52,
@@ -309,6 +309,7 @@ func TestMergeStrategyAndDialogDefaultsRoundTrip(t *testing.T) {
 	cfg.UI.MergeStrategy = "no_ff"
 	cfg.UI.CreateTagPush = true
 	cfg.UI.SaveStashIncludeUntracked = true
+	cfg.UI.StashSwitchReapply = false
 	cfg.UI.NewBranchCheckout = false
 	cfg.UI.CreateWorktreeNewBranch = false
 	cfg.UI.GitFlowFinishDeleteBranch = false
@@ -330,7 +331,7 @@ func TestValidateLayoutAndDiffMode(t *testing.T) {
 	}
 	want := Default().UI
 	want.FileTreeMode, want.ShowWorkspaceTree, want.ShowRepoNav = false, false, false
-	want.NewBranchCheckout, want.CreateWorktreeNewBranch = false, false
+	want.StashSwitchReapply, want.NewBranchCheckout, want.CreateWorktreeNewBranch = false, false, false
 	want.GitFlowFinishDeleteBranch, want.GitFlowFinishCreateTag = false, false
 	if cfg.UI != want {
 		t.Fatalf("normalized partial preferences = %+v; want %+v", cfg.UI, want)

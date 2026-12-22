@@ -478,6 +478,7 @@ export class WorkbenchManager {
   private currentContext: ActiveRepoContext = { repoPath: '', worktreePath: '', repoName: '' };
   private fileTreeMode = true;
   private persistedFileTreeMode = true;
+  private stashSwitchReapply = true;
   private fileTreeModeSeq = 0;
   private fileTreeModePending = 0;
   private fileTreeModeWriteChain: Promise<void> = Promise.resolve();
@@ -544,6 +545,13 @@ export class WorkbenchManager {
     if (this.workbenchPanel) {
       this.postToWebview(this.workbenchPanel.webview, { type: 'fileTreeModeChanged', enabled });
     }
+  }
+
+  syncStashSwitchReapply(enabled: boolean): void {
+    if (this.disposed) {
+      return;
+    }
+    this.stashSwitchReapply = enabled;
   }
 
   localResourceRoots(extraDirs: string[] = []): vscode.Uri[] {
@@ -682,6 +690,7 @@ export class WorkbenchManager {
           worktreePath: this.currentContext.worktreePath,
           repoName: this.currentContext.repoName,
           fileTreeMode: this.fileTreeMode,
+          stashSwitchReapply: this.stashSwitchReapply,
           ...hostContextFields(this.currentContext),
           ...(initialMode ? { initialMode } : {}),
           ...(initialSnapshot ? { initialSnapshot } : {}),
@@ -1072,6 +1081,9 @@ export class WorkbenchManager {
             id: entry.localId,
             result: rewritten,
           });
+          if (msg.method === 'branch.stashAndSwitch' && typeof rpcParams?.reapplyStash === 'boolean') {
+            this.stashSwitchReapply = rpcParams.reapplyStash;
+          }
           if (CONFIG_MUTATING_RPC_METHODS.has(msg.method) && this.hooks.onConfigMutated) {
             void Promise.resolve(this.hooks.onConfigMutated()).catch(() => {});
           }

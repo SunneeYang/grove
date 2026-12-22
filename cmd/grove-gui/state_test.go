@@ -2527,9 +2527,15 @@ func TestCheckoutGesturesThroughLiveController(t *testing.T) {
 	publish("dirty checkout fallback", func(vm views.ViewModel) bool {
 		return vm.ActionDialog != nil && vm.ActionDialog.Kind == views.ActionStashSwitch
 	})
+	// Default has reapply enabled; uncheck to test stash-only switch and verify preference is remembered.
+	if !tester.HasText("Stash & Reapply") {
+		t.Fatal("expected default Stash & Reapply button when reapply checkbox is checked")
+	}
+	click("Reapply changes after switching")
+	tester.Frame()
 	click("Stash & Switch")
 	publish("stash and switch completed", func(vm views.ViewModel) bool {
-		return onBranch("main")(vm) && vm.ActionDialog == nil && len(vm.Stashes) == 1
+		return onBranch("main")(vm) && vm.ActionDialog == nil && len(vm.Stashes) == 1 && !vm.Config.UI.StashSwitchReapply
 	})
 	if status := gitFixture(t, repo, "status", "--porcelain"); status != "" {
 		t.Fatalf("checkout left a dirty worktree: %s", status)
@@ -2537,6 +2543,44 @@ func TestCheckoutGesturesThroughLiveController(t *testing.T) {
 	if saved := gitFixture(t, repo, "show", "stash@{0}^3:untracked.txt"); saved != "keep this in the stash" {
 		t.Fatalf("untracked data in stash = %q", saved)
 	}
+	// Now verify checking reapply carries edits across branch switch and drops the auto-stash.
+	writeFixture(t, repo, "carry.txt", "reapply across switch\n")
+	h.act.RefreshSelected()
+	publish("dirty main before reapply switch", func(vm views.ViewModel) bool { return settled(vm) && len(vm.Changes) == 1 })
+	doubleClick("Branch topic", selected(tip))
+	publish("dirty checkout dialog remembers unchecked", func(vm views.ViewModel) bool {
+		return vm.ActionDialog != nil && vm.ActionDialog.Kind == views.ActionStashSwitch
+	})
+	if !tester.HasText("Stash & Switch") {
+		t.Fatal("expected remembered unchecked Stash & Switch button")
+	}
+	click("Reapply changes after switching")
+	tester.Frame()
+	click("Stash & Reapply")
+	publish("stash and reapply completed", func(vm views.ViewModel) bool {
+		return onBranch("topic")(vm) && vm.ActionDialog == nil && len(vm.Stashes) == 1 && len(vm.Changes) == 1 && vm.Config.UI.StashSwitchReapply
+	})
+	if data, err := os.ReadFile(filepath.Join(repo, "carry.txt")); err != nil || string(data) != "reapply across switch\n" {
+		t.Fatalf("reapplied carry.txt = %q, err = %v", data, err)
+	}
+	// Cleanly test conflicting reapply: switch back to main with conflicting code.go edit.
+	_ = os.Remove(filepath.Join(repo, "carry.txt"))
+	writeFixture(t, repo, "code.go", "package sample\n\nconst value = 99\n")
+	h.act.RefreshSelected()
+	publish("dirty topic before conflicting reapply", func(vm views.ViewModel) bool { return settled(vm) && len(vm.Changes) == 1 })
+	doubleClick("Branch main", selected(base))
+	publish("conflict reapply dialog opens with remembered checked", func(vm views.ViewModel) bool {
+		return vm.ActionDialog != nil && vm.ActionDialog.Kind == views.ActionStashSwitch
+	})
+	click("Stash & Reapply")
+	publish("conflicting reapply reveals conflict and preserves stash", func(vm views.ViewModel) bool {
+		return onBranch("main")(vm) && vm.ActionDialog == nil && vm.OperationState.HasConflicts &&
+			vm.MiddleTab == views.TabChanges && vm.SelectedFilePath == "code.go" && len(vm.Stashes) == 2
+	})
+	gitFixture(t, repo, "reset", "--hard", "HEAD")
+	gitFixture(t, repo, "stash", "drop", "stash@{0}")
+	h.act.RefreshSelected()
+	publish("cleaned up conflict state", func(vm views.ViewModel) bool { return settled(vm) && !vm.OperationState.HasConflicts })
 
 	doubleClick("Branch held", selected(base))
 	publish("held branch opens worktree dialog", func(vm views.ViewModel) bool {

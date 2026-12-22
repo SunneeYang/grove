@@ -498,12 +498,13 @@ func (m *app) applyCheckout(msg checkoutMsg) tea.Cmd {
 		}
 		return nil
 	}
-	runCheckout := func(ctx context.Context, saveStash bool) (string, error) {
-		outcome, err := groveapp.ExecuteCheckout(ctx, svc.Branch, svc.Worktree, groveapp.CheckoutRequest{
-			TargetPath: target,
-			Target:     msg.branch,
-			BaseRef:    msg.ref,
-			SaveStash:  saveStash,
+	runCheckout := func(ctx context.Context, saveStash, reapplyStash bool) (string, error) {
+		outcome, err := groveapp.ExecuteCheckout(ctx, svc.Branch, svc.Stash, svc.Worktree, groveapp.CheckoutRequest{
+			TargetPath:   target,
+			Target:       msg.branch,
+			BaseRef:      msg.ref,
+			SaveStash:    saveStash,
+			ReapplyStash: reapplyStash,
 		})
 		if err != nil {
 			return "", err
@@ -514,27 +515,49 @@ func (m *app) applyCheckout(msg checkoutMsg) tea.Cmd {
 		case groveapp.CheckoutOutcomeNeedsStash:
 			return "", branch.ErrDirtyWorkingTree
 		default:
-			return "Switched to " + outcome.Label, nil
+			switch {
+			case outcome.HasConflicts:
+				return "Switched to " + outcome.Label + " · stash reapply conflicts (stash preserved)", nil
+			case outcome.ReapplyError != "":
+				return outcome.ReapplyError, nil
+			case outcome.Reapplied:
+				return "Switched to " + outcome.Label + " · reapplied changes", nil
+			case outcome.SaveStash:
+				return "Stashed changes · switched to " + outcome.Label, nil
+			default:
+				return "Switched to " + outcome.Label, nil
+			}
 		}
 	}
 	if msg.plan.Kind == groveapp.CheckoutReady {
 		m.dialog = nil
 		return m.repoAction("Checking out branch…", nil, func(ctx context.Context) (string, error) {
-			return runCheckout(ctx, false)
+			return runCheckout(ctx, false, false)
 		})
 	}
+	reapplyDefault := m.cfg == nil || m.cfg.UI.StashSwitchReapply
 	d.kind, d.title, d.warning = "confirm", "Stash & Switch", true
 	d.description = fmt.Sprintf("%d local changes on %q. Stash and switch to %q?", msg.dirty, m.data.branch, msg.name)
-	d.toggles = []dialogToggle{{"Include untracked (-u)", "u", true}}
+	d.toggles = []dialogToggle{
+		{"Include untracked (-u)", "u", true},
+		{"Reapply changes after switching", "a", reapplyDefault},
+	}
 	d.submit = func(d *dialog) tea.Cmd {
-		include := d.checked(0)
-		return m.repoAction("Stashing and switching…", d, func(ctx context.Context) (string, error) {
+		include, reapply := d.checked(0), d.checked(1)
+		return tea.Batch(m.rememberStashSwitchReapply(reapply), m.repoAction("Stashing and switching…", d, func(ctx context.Context) (string, error) {
 			if include {
-				return runCheckout(ctx, true)
+				return runCheckout(ctx, true, reapply)
 			}
 			changes, err := svc.Diff.ListChanges(ctx, target)
 			if err != nil {
 				return "", err
+			}
+			var beforeStash groveapp.StashSnapshot
+			if reapply {
+				beforeStash, err = groveapp.SnapshotTopStash(ctx, svc.Stash, target)
+				if err != nil {
+					return "", err
+				}
 			}
 			if slices.ContainsFunc(changes, func(f model.FileChange) bool { return f.Status != "?" }) {
 				if _, err := svc.Stash.Save(ctx, target, stash.SaveOptions{Message: "grove: before switching to " + msg.ref}); err != nil {
@@ -549,8 +572,20 @@ func (m *app) applyCheckout(msg checkoutMsg) tea.Cmd {
 			if err != nil {
 				return "", err
 			}
+			label := defaultText(msg.name, res.Target)
+			if reapply {
+				re := groveapp.ReapplyCreatedStash(ctx, svc.Branch, svc.Stash, target, label, beforeStash)
+				switch {
+				case re.HasConflicts:
+					return "Switched to " + label + " · stash reapply conflicts (stash preserved)", nil
+				case re.Error != "":
+					return re.Error, nil
+				case re.Reapplied:
+					return "Switched to " + label + " · reapplied changes", nil
+				}
+			}
 			return defaultText(res.Output, res.Operation+" "+res.Target), nil
-		})
+		}))
 	}
 	return nil
 }
@@ -702,6 +737,9 @@ func (m *app) applyStash(op string, item model.StashItem) tea.Cmd {
 		}
 		if err != nil {
 			return "", err
+		}
+		if op == "pop" {
+			return "Applied and deleted stash", nil
 		}
 		return "Stash " + op + " complete", nil
 	})
@@ -1732,7 +1770,7 @@ func helpRows(width int) []string {
 	groups := []group{
 		{"Navigation & Panes", []string{"1/2/3 Focus pane · h/l Move", "Tab / Shift+Tab Cycle focus", "[ / ] Rail · z Zoom · \\ Stage", "/ Search · ? Help · q Quit", "Ctrl+K/: Palette · , Prefs · ! Err"}},
 		{"Workspaces", []string{"j/k Move · Space/Enter Fold/Open", "* Pin · s Sort · x Hide · -/+ All", "@ Scope · g Group · 0 All", "d Dirty · W Multi-WT · w Trees", "f Fetch · B Batch · R/^R Scan"}},
-		{"Branches, Tags & Flow", []string{"Space Checkout · Enter Jump", "M Merge · r Rebase · f FF", "n Branch · R Rename · d Del", "T Tag · P/U Push · g Pop · y Copy", "G Flow"}},
+		{"Branches, Tags & Flow", []string{"Space Checkout · Enter Jump", "M Merge · r Rebase · f FF", "n Branch · R Rename · d Del", "T Tag · P/U Push · g Apply&Del · y Copy", "G Flow"}},
 		{"Commits & Compare", []string{"Enter Files · Space Checkout", "v/X Compare · g Reset · Esc Clear", "s Sort · i Details · y Copy SHA", "C Pick · t Revert · n Branch · T Tag"}},
 		{"Local Changes & Diff", []string{"Space Stage file/hunk · {/} Hunk", "d Discard file/hunk · D Discard all", "a Toggle all · u Unstage · ` Tree/flat", "c Commit (^P push) · A Amend · s/S Stash", "h File history · V Split · Enter Load", "/ Find (n/N) · y Copy · ←/→ Pan · ^ Reset · w Ws"}},
 		{"LFS & Tools", []string{"L LFS · H Health · S Save stash", "f/F Fetch · p Pull · P Push", "E lazygit · o Open In · O MR", "Conflict: C Continue · A Abort"}},

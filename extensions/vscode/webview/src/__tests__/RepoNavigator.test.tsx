@@ -374,7 +374,18 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
     render(<RepoNavigator onRefresh={onRefresh} />);
     fireEvent.doubleClick(screen.getByText('dev'));
     await waitFor(() => {
-      expect(sent.some((m) => m.type === 'rpc' && m.method === 'branch.stashAndSwitch')).toBe(true);
+      expect(screen.getByRole('dialog', { name: 'Uncommitted Changes' })).toBeTruthy();
+    });
+    // Default reapply checkbox is checked -> button says "Stash & Reapply" and sends reapplyStash: true.
+    fireEvent.click(screen.getByRole('button', { name: 'Stash & Reapply' }));
+    await waitFor(() => {
+      expect(sent).toContainEqual(
+        expect.objectContaining({
+          type: 'rpc',
+          method: 'branch.stashAndSwitch',
+          params: expect.objectContaining({ target: 'dev', reapplyStash: true }),
+        }),
+      );
       expect(onRefresh).toHaveBeenCalledTimes(1);
     });
 
@@ -601,15 +612,6 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
         );
       });
     };
-    const respondConfirm = (id: string, confirmed: boolean) => {
-      act(() => {
-        window.dispatchEvent(
-          new MessageEvent('message', {
-            data: { type: 'confirmResult', id, confirmed } satisfies HostToWebviewMessage,
-          }),
-        );
-      });
-    };
 
     window.acquireVsCodeApi = () => ({
       postMessage(msg: WebviewToHostMessage) {
@@ -653,18 +655,21 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
     expect(sent.some((m) => m.type === 'rpc' && m.method === 'branch.stashAndSwitch')).toBe(false);
     expect(onRefresh).not.toHaveBeenCalled();
 
-    // 2. Switch host while confirmAction modal is open -> no stashAndSwitch emitted
+    // 2. Switch host while Stash & Switch modal is open -> closes modal and no stashAndSwitch emitted
     act(() => {
       patchWorkbenchState({ hostId: 'local', repoPath: '/repos/shared', worktreePath: '/repos/shared' });
     });
     fireEvent.doubleClick(screen.getByText('dev'));
     respondRpc(pendingRpcs[1].id, { outcome: { Kind: 'needs_stash' } });
-    await waitFor(() => expect(pendingConfirms).toHaveLength(1));
+    await waitFor(() =>
+      expect(screen.getByRole('dialog', { name: 'Uncommitted Changes' })).toBeTruthy(),
+    );
     act(() => {
       patchWorkbenchState({ hostId: 'ssh-b', repoPath: '/repos/shared', worktreePath: '/repos/shared' });
     });
-    respondConfirm(pendingConfirms[0], true);
-    await Promise.resolve();
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Uncommitted Changes' })).toBeNull(),
+    );
     expect(sent.some((m) => m.type === 'rpc' && m.method === 'branch.stashAndSwitch')).toBe(false);
     expect(onRefresh).not.toHaveBeenCalled();
 
@@ -674,19 +679,115 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
     });
     fireEvent.doubleClick(screen.getByText('dev'));
     respondRpc(pendingRpcs[2].id, { outcome: { Kind: 'needs_stash' } });
-    await waitFor(() => expect(pendingConfirms).toHaveLength(2));
-    respondConfirm(pendingConfirms[1], true);
+    await waitFor(() =>
+      expect(screen.getByRole('dialog', { name: 'Uncommitted Changes' })).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Stash & Reapply' }));
     await waitFor(() => expect(pendingRpcs).toHaveLength(4));
     expect(sent.find((m) => m.type === 'rpc' && m.method === 'branch.stashAndSwitch')).toMatchObject({
-      params: { hostId: 'local', repoPath: '/repos/shared', target: 'dev' },
+      params: { hostId: 'local', repoPath: '/repos/shared', target: 'dev', reapplyStash: true },
     });
     act(() => {
       patchWorkbenchState({ hostId: 'ssh-b', repoPath: '/repos/shared', worktreePath: '/repos/shared' });
     });
-    respondRpc(pendingRpcs[3].id, { outcome: { Kind: 'succeeded' } });
+    respondRpc(pendingRpcs[3].id, { outcome: { Kind: 'succeeded', Reapplied: true } });
     await Promise.resolve();
     expect(sent.some((m) => m.type === 'notify')).toBe(false);
     expect(onRefresh).not.toHaveBeenCalled();
+  });
+
+  it('supports Apply & Delete (stash.pop) and conflict reveal plus unchecked Stash & Switch in RepoNavigator', async () => {
+    const sent: WebviewToHostMessage[] = [];
+    const onRefresh = vi.fn();
+    let stashPopConflict = false;
+    window.acquireVsCodeApi = () => ({
+      postMessage(msg: WebviewToHostMessage) {
+        sent.push(msg);
+        if (msg.type === 'rpc') {
+          queueMicrotask(() => {
+            let result: unknown = { ok: true };
+            if (msg.method === 'stash.pop' && stashPopConflict) {
+              result = { ok: false, HasConflicts: true, ConflictFiles: ['a.ts'], error: 'conflict' };
+            } else if (msg.method === 'branch.checkout') {
+              result = { outcome: { Kind: 'needs_stash' } };
+            } else if (msg.method === 'branch.stashAndSwitch') {
+              result = { outcome: { Kind: 'succeeded', SaveStash: true, Reapplied: false } };
+            }
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: { type: 'rpcResult', id: msg.id, result } satisfies HostToWebviewMessage,
+              }),
+            );
+          });
+        }
+      },
+      getState: () => undefined,
+      setState: () => {},
+    });
+
+    patchWorkbenchState({
+      hostId: 'local',
+      repoPath: '/repos/a',
+      worktreePath: '/repos/a',
+      mode: 'graph',
+      stashSwitchReapply: true,
+      snapshot: {
+        Branches: [
+          { Name: 'main', FullRef: 'refs/heads/main', IsCurrent: true, IsRemote: false, Ahead: 0, Behind: 0, HeadSHA: '1' },
+          { Name: 'dev', FullRef: 'refs/heads/dev', IsCurrent: false, IsRemote: false, Ahead: 0, Behind: 0, HeadSHA: '2' },
+        ],
+        Stashes: [
+          { Ref: 'stash@{0}', Index: 0, Branch: 'main', Message: 'wip feature', Hash: 'abc', Date: '2026-01-01T00:00:00Z' },
+        ],
+        Changes: [],
+        Operation: { Kind: '', InProgress: false, HasConflicts: false },
+        Flow: { Initialized: false, ProductionBranch: 'main', DevelopBranch: 'develop', FeaturePrefix: 'feature/', ReleasePrefix: 'release/', HotfixPrefix: 'hotfix/', TagPrefix: 'v' },
+        LFS: { Installed: false, Enabled: false, TotalFiles: 0, PointerCount: 0 },
+      },
+    });
+
+    render(<RepoNavigator onRefresh={onRefresh} />);
+
+    // 1. Clean stash Apply & Delete dispatches stash.pop
+    fireEvent.click(screen.getByRole('button', { name: 'Apply & Delete stash@{0}' }));
+    await waitFor(() => {
+      expect(sent).toContainEqual(
+        expect.objectContaining({
+          type: 'rpc',
+          method: 'stash.pop',
+          params: { repoPath: '/repos/a', ref: 'stash@{0}' },
+        }),
+      );
+      expect(sent).toContainEqual(
+        expect.objectContaining({ type: 'notify', level: 'info', message: 'Applied and deleted stash@{0}' }),
+      );
+    });
+
+    // 2. Conflicting stash.pop switches to Changes mode and selects conflicted file
+    stashPopConflict = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Apply & Delete stash@{0}' }));
+    await waitFor(() => {
+      expect(getWorkbenchState().mode).toBe('changes');
+      expect(getWorkbenchState().selectedTarget).toEqual({ filePath: 'a.ts', staged: false });
+    });
+
+    // 3. Unchecking reapply in modal sends reapplyStash: false and remembers it in store
+    fireEvent.doubleClick(screen.getByText('dev'));
+    await waitFor(() =>
+      expect(screen.getByRole('dialog', { name: 'Uncommitted Changes' })).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByLabelText('Reapply changes after switching'));
+    fireEvent.click(screen.getByRole('button', { name: 'Stash & Switch' }));
+    await waitFor(() => {
+      expect(sent).toContainEqual(
+        expect.objectContaining({
+          type: 'rpc',
+          method: 'branch.stashAndSwitch',
+          params: expect.objectContaining({ target: 'dev', reapplyStash: false }),
+        }),
+      );
+      expect(getWorkbenchState().stashSwitchReapply).toBe(false);
+    });
   });
 
   it('does not close a newly opened GitFlowDialog on repo B when repo A RPC settles late (R-03)', async () => {

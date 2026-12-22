@@ -137,6 +137,7 @@ export type InitMessage = {
   refB?: string;
   initialMode?: WorkbenchMode;
   fileTreeMode?: boolean;
+  stashSwitchReapply?: boolean;
   initialSnapshot?: RepoSnapshot;
   settingsTab?: SettingsTab;
   settingsMode?: SettingsViewMode;
@@ -540,6 +541,10 @@ export type CheckoutOutcome = {
   Label?: string;
   WorktreePath?: string;
   SaveStash?: boolean;
+  Reapplied?: boolean;
+  HasConflicts?: boolean;
+  ConflictFiles?: string[];
+  ReapplyError?: string;
 };
 
 export type NormalizedDiffStatus = 'added' | 'removed' | 'modified' | 'unchanged';
