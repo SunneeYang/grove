@@ -3961,6 +3961,99 @@ func TestMergeDialogStrategiesAndRememberedDialogDefaults(t *testing.T) {
 	}
 }
 
+func TestCreateTagModalLiveRememberAndToggleOff(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "tag-remember")
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	gitFixture(t, root, "init", "--bare", bare)
+	gitFixture(t, repo, "remote", "add", "origin", bare)
+	gitFixture(t, repo, "push", "-u", "origin", "HEAD")
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectRepo(repo)
+	settled := func(vm views.ViewModel) bool { return !vm.SyncRunning && !vm.BranchesLoading && vm.BusyMessage == "" }
+	h.await(t, "loaded repo", settled)
+
+	initial := h.RenderSnapshot()
+	snap := ui.NewSignal(&initial)
+	splits := views.NewSplitStateFor(initial.Config.UI)
+	syncSnap := func() {
+		cur := h.RenderSnapshot()
+		snap.Set(&cur)
+	}
+	tester := ui.NewTester(func() {
+		views.LiveRoot(snap, h.act, splits)
+	}, 1280, 720)
+	tester.Frame()
+
+	// 1. Check Push tag, submit Create & Push -> persists CreateTagPush=true and restores on reopen.
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionCreateTag, Base: "HEAD"})
+	syncSnap()
+	tester.Frame()
+	if tester.Checked("Push tag to origin") || tester.HasText("Create & Push") {
+		t.Fatal("initial CreateTagModal should start unchecked")
+	}
+	if err := tester.Click("Tag name"); err != nil {
+		t.Fatalf("click Tag name: %v", err)
+	}
+	tester.Type("v0.0.1")
+	if err := tester.Click("Push tag to origin"); err != nil {
+		t.Fatalf("click Push tag to origin: %v", err)
+	}
+	tester.Frame()
+	if err := tester.Click("Create & Push"); err != nil {
+		t.Fatalf("click Create & Push: %v", err)
+	}
+	h.await(t, "created and pushed tag", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.Toast != nil && vm.Toast.Text == "Created and pushed tag."
+	})
+	h.mu.Lock()
+	h.flushSettingsLocked()
+	h.mu.Unlock()
+	if saved, err := config.Load(h.cfgPath); err != nil || !saved.UI.CreateTagPush {
+		t.Fatalf("config after Create & Push = %+v, %v; want CreateTagPush=true", saved, err)
+	}
+
+	// 2. Reopen -> pre-checked; uncheck and submit Create Tag -> persists CreateTagPush=false.
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionCreateTag, Base: "HEAD"})
+	syncSnap()
+	tester.Frame()
+	if !tester.Checked("Push tag to origin") || !tester.HasText("Create & Push") {
+		t.Fatal("reopened CreateTagModal did not restore Push tag=true")
+	}
+	if err := tester.Click("Tag name"); err != nil {
+		t.Fatalf("click Tag name: %v", err)
+	}
+	tester.Type("v0.0.2")
+	if err := tester.Click("Push tag to origin"); err != nil {
+		t.Fatalf("uncheck Push tag to origin: %v", err)
+	}
+	tester.Frame()
+	if err := tester.Click("Create Tag"); err != nil {
+		t.Fatalf("click Create Tag: %v", err)
+	}
+	h.await(t, "created local tag", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.Toast != nil && vm.Toast.Text == "Created tag."
+	})
+	h.mu.Lock()
+	h.flushSettingsLocked()
+	h.mu.Unlock()
+	if saved, err := config.Load(h.cfgPath); err != nil || saved.UI.CreateTagPush {
+		t.Fatalf("config after Create Tag = %+v, %v; want CreateTagPush=false", saved, err)
+	}
+
+	// 3. Reopen -> unchecked again.
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionCreateTag, Base: "HEAD"})
+	syncSnap()
+	tester.Frame()
+	if tester.Checked("Push tag to origin") || tester.HasText("Create & Push") {
+		t.Fatal("reopened CreateTagModal did not restore Push tag=false")
+	}
+}
+
 func TestConflictAutostashResolveSkipAndLinkedWorktree(t *testing.T) {
 	root := testRoot(t)
 	repo := initRepo(t, root, "conflict-flow")

@@ -357,9 +357,10 @@ func (m *app) newTag(ref, name string) tea.Cmd {
 		return nil
 	}
 	ref = defaultText(ref, "HEAD")
+	pushDefault := m.cfg != nil && m.cfg.UI.CreateTagPush
 	d := &dialog{kind: "tag", title: "Create Tag", context: "at " + defaultText(name, "HEAD"),
 		fields:  []inputField{{label: "Tag"}, {label: "Message (optional)"}},
-		toggles: []dialogToggle{{"Push tag to origin", "tab", false}}}
+		toggles: []dialogToggle{{"Push tag to origin", "tab", pushDefault}}}
 	activeSvc := m.activeServices()
 	if activeSvc == nil {
 		m.setNotice("Host "+m.hostDisplayName(m.activeHostID())+" is offline.", nil)
@@ -371,7 +372,7 @@ func (m *app) newTag(ref, name string) tea.Cmd {
 			return nil
 		}
 		tag, msg, push := d.value(0), d.value(1), d.checked(0)
-		return m.repoAction("Creating tag…", d, func(ctx context.Context) (string, error) {
+		return tea.Batch(m.rememberCreateTagPush(push), m.repoAction("Creating tag…", d, func(ctx context.Context) (string, error) {
 			if _, err := svc.CreateTag(ctx, target, tag, ref, msg); err != nil {
 				return "", err
 			}
@@ -383,7 +384,7 @@ func (m *app) newTag(ref, name string) tea.Cmd {
 				notice += " · pushed to origin"
 			}
 			return notice, nil
-		})
+		}))
 	}
 	m.dialog = d
 	return nil

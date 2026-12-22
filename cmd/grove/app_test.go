@@ -1361,3 +1361,56 @@ func TestTUIConflictGuardsFolderBusyDriftAndSearch(t *testing.T) {
 		t.Fatalf("expected drift error on stale TUI confirmation, got dialog=%+v", m.dialog)
 	}
 }
+
+func TestTUICreateTagRemembersPushOption(t *testing.T) {
+	w, m := appFixture(t, "")
+	t.Cleanup(func() { m.svc.Close() })
+	m.configPath = w.configPath
+
+	// Seed an unrelated on-disk UI preference written externally so TUI submit must preserve it.
+	diskCfg, err := config.Load(w.configPath)
+	if err != nil {
+		t.Fatalf("load config.toml: %v", err)
+	}
+	diskCfg.UI.MergeStrategy = "no_ff"
+	if err := config.Save(w.configPath, diskCfg); err != nil {
+		t.Fatalf("save config.toml: %v", err)
+	}
+
+	_ = m.newTag("HEAD", "main")
+	if m.dialog == nil || len(m.dialog.toggles) != 1 || m.dialog.toggles[0].checked {
+		t.Fatalf("expected initial Create Tag push toggle unchecked, got %+v", m.dialog)
+	}
+	m.dialog.fields[0].value = "v0.1.0-tui"
+	m.dialog.toggles[0].checked = true
+	drain(t, m, m.dialog.submit(m.dialog))
+
+	saved, err := config.Load(w.configPath)
+	if err != nil {
+		t.Fatalf("reload config.toml after push=true: %v", err)
+	}
+	if !saved.UI.CreateTagPush || saved.UI.MergeStrategy != "no_ff" {
+		t.Fatalf("after push=true submit, saved UI = %+v", saved.UI)
+	}
+
+	_ = m.newTag("HEAD", "main")
+	if m.dialog == nil || !m.dialog.toggles[0].checked {
+		t.Fatalf("reopened Create Tag did not restore CreateTagPush=true: %+v", m.dialog)
+	}
+	m.dialog.fields[0].value = "v0.1.1-tui"
+	m.dialog.toggles[0].checked = false
+	drain(t, m, m.dialog.submit(m.dialog))
+
+	saved, err = config.Load(w.configPath)
+	if err != nil {
+		t.Fatalf("reload config.toml after push=false: %v", err)
+	}
+	if saved.UI.CreateTagPush || saved.UI.MergeStrategy != "no_ff" {
+		t.Fatalf("after push=false submit, saved UI = %+v", saved.UI)
+	}
+
+	_ = m.newTag("HEAD", "main")
+	if m.dialog == nil || m.dialog.toggles[0].checked {
+		t.Fatalf("reopened Create Tag did not restore CreateTagPush=false: %+v", m.dialog)
+	}
+}

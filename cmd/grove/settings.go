@@ -238,6 +238,35 @@ func (m *app) toggleDiffPreference(key string) tea.Cmd {
 	})
 }
 
+func (m *app) rememberCreateTagPush(push bool) tea.Cmd {
+	if m.cfg == nil || m.cfg.UI.CreateTagPush == push {
+		return nil
+	}
+	next := m.cfg.Clone()
+	next.UI.CreateTagPush = push
+	m.cfg = &next
+	if m.configPath == "" {
+		return nil
+	}
+	if m.configSaver == nil {
+		m.configSaver = groveapp.NewConfigSaver()
+	}
+	rev := m.configSaver.NextRevision()
+	m.configRev = rev
+	path, saver := m.configPath, m.configSaver
+	fallback := next.Clone()
+	return func() tea.Msg {
+		snapshot := fallback
+		if _, err := os.Stat(path); err == nil {
+			if disk, err := config.Load(path); err == nil {
+				snapshot = disk.Clone()
+				snapshot.UI.CreateTagPush = push
+			}
+		}
+		return diffConfigMsg{rev, saver.Save(rev, path, &snapshot)}
+	}
+}
+
 func (m *app) applyDiffFilters() {
 	s := &m.stage
 	i, found := slices.BinarySearch(s.visibleHunks, s.hunk)
