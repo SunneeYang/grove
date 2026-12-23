@@ -50,9 +50,12 @@ func (c *countingConn) Read(p []byte) (int, error) {
 }
 
 func (c *countingConn) Write(p []byte) (int, error) {
+	// Account before writing so synchronous net.Pipe readers cannot unblock and
+	// inspect writeBytes before the writer goroutine updates the counter.
+	c.writeBytes.Add(int64(len(p)))
 	n, err := c.Conn.Write(p)
-	if n > 0 {
-		c.writeBytes.Add(int64(n))
+	if n < len(p) {
+		c.writeBytes.Add(int64(n - len(p)))
 	}
 	return n, err
 }
