@@ -4365,3 +4365,187 @@ func TestRefreshAllConcurrentMergeReposNoRace(t *testing.T) {
 		})
 	}
 }
+
+type blockingPushDiffService struct {
+	app.DiffService
+	targetRepo  string
+	pushStarted chan struct{}
+	releasePush chan struct{}
+}
+
+func (s *blockingPushDiffService) Push(ctx context.Context, repoPath string, opts diff.PushOptions) (string, error) {
+	if repoPath == s.targetRepo {
+		close(s.pushStarted)
+		select {
+		case <-s.releasePush:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	return s.DiffService.Push(ctx, repoPath, opts)
+}
+
+func TestStageOtherRepoWhilePushInFlight(t *testing.T) {
+	root := testRoot(t)
+	repoA := initRepo(t, root, "repo-a")
+	remoteA := filepath.Join(t.TempDir(), "origin-a.git")
+	gitFixture(t, root, "init", "--bare", remoteA)
+	gitFixture(t, repoA, "remote", "add", "origin", remoteA)
+	gitFixture(t, repoA, "push", "-u", "origin", "main")
+	writeFixture(t, repoA, "code.go", "package sample\n\nconst value = 2\n")
+	gitFixture(t, repoA, "commit", "-am", "Ahead commit in A")
+
+	repoB := initRepo(t, root, "repo-b")
+	writeFixture(t, repoB, "code.go", "package sample\n\nconst value = 99\n")
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	bus := eventbus.New()
+	runner := gitexec.NewRunner(8)
+	wts := worktree.NewService(runner, cfg)
+	hl := highlight.NewDefault()
+	changed := make(chan struct{}, 1)
+	pushStarted := make(chan struct{})
+	releasePush := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releasePush:
+		default:
+			close(releasePush)
+		}
+	})
+	blockingDiff := &blockingPushDiffService{
+		DiffService: diff.NewService(runner, cfg, hl),
+		targetRepo:  repoA,
+		pushStarted: pushStarted,
+		releasePush: releasePush,
+	}
+	c := NewController(cfg, bus, workspace.NewService(runner, cfg, bus, wts), wts,
+		blockingDiff, history.NewService(runner, cfg, hl), health.NewService(runner, cfg, bus), branch.NewService(runner, bus),
+		stash.NewService(runner, cfg, hl), filepath.Join(t.TempDir(), "config.toml"),
+		func() {
+			select {
+			case changed <- struct{}{}:
+			default:
+			}
+		}, nil)
+	t.Cleanup(c.Close)
+	h := &stateHarness{Controller: c, act: c.Actions(), changed: changed}
+	h.scan(t, 2)
+
+	// Start pushing repoA and wait until push is actively in flight.
+	writeFixture(t, repoA, "extra.txt", "unstaged in A\n")
+	h.act.SelectRepo(repoA)
+	h.act.SetMiddleTab(views.TabChanges)
+	h.await(t, "repoA selected with unstaged file", func(vm views.ViewModel) bool {
+		return vm.SelectedWorktreePath == repoA && !vm.BranchesLoading &&
+			slices.ContainsFunc(vm.Changes, func(f model.FileChange) bool { return f.Path == "extra.txt" && !f.Staged })
+	})
+	h.act.Push()
+	select {
+	case <-pushStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for repoA push to start")
+	}
+
+	// Same-repo staging on repoA must stay blocked while repoA is pushing.
+	vmA := h.Snapshot()
+	if vmA.BusyMessage != "Pushing…" || !vmA.Pushing || !vmA.SyncRunning {
+		t.Fatalf("repoA should remain busy while pushing: busy=%q pushing=%v sync=%v", vmA.BusyMessage, vmA.Pushing, vmA.SyncRunning)
+	}
+	h.act.StageFile("extra.txt")
+	if got := gitFixture(t, repoA, "diff", "--cached", "--name-only"); got != "" {
+		t.Fatalf("same-repo stage should stay blocked while pushing, got staged %q", got)
+	}
+
+	// Switch to repoB while repoA is still pushing, open Local Changes, and stage code.go.
+	h.act.SelectRepo(repoB)
+	h.act.SetMiddleTab(views.TabChanges)
+	h.await(t, "repoB unstaged change loaded", func(vm views.ViewModel) bool {
+		return vm.SelectedWorktreePath == repoB && vm.MiddleTab == views.TabChanges &&
+			slices.ContainsFunc(vm.Changes, func(f model.FileChange) bool { return f.Path == "code.go" && !f.Staged })
+	})
+
+	// UI and controller must NOT treat repoB as blocked by repoA's push, while restart blockers still see repoA.
+	vmB := h.Snapshot()
+	if vmB.BusyMessage != "" || vmB.Pushing || vmB.SyncRunning {
+		t.Fatalf("repoB shows busy=%q pushing=%v sync=%v while only repoA is pushing", vmB.BusyMessage, vmB.Pushing, vmB.SyncRunning)
+	}
+	h.mu.Lock()
+	blockersWhileSwitched := h.activeRestartBlockersLocked()
+	h.mu.Unlock()
+	if len(blockersWhileSwitched) == 0 {
+		t.Fatal("expected active restart blockers while repoA push runs in background")
+	}
+	h.act.StageFile("code.go")
+
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	staged := false
+	for !staged {
+		vm := h.Snapshot()
+		if slices.ContainsFunc(vm.Changes, func(f model.FileChange) bool { return f.Path == "code.go" && f.Staged }) {
+			staged = true
+			break
+		}
+		select {
+		case <-h.changed:
+		case <-deadline.C:
+			t.Fatalf("staging code.go in repoB had no effect while repoA was pushing (busy=%q, changes=%+v)", vm.BusyMessage, vm.Changes)
+		}
+	}
+
+	// Switching back to repoA while push is still in flight restores repoA's busy/cancelable state.
+	h.act.SelectRepo(repoA)
+	h.await(t, "repoA restored pushing busy state", func(vm views.ViewModel) bool {
+		return vm.SelectedWorktreePath == repoA && vm.BusyMessage == "Pushing…" && vm.Pushing && vm.SyncRunning
+	})
+
+	// Switch back to repoB: CancelOperation on idle repoB must NOT cancel repoA's background push.
+	h.act.SelectRepo(repoB)
+	h.await(t, "repoB still shows staged code.go", func(vm views.ViewModel) bool {
+		return vm.SelectedWorktreePath == repoB && vm.BusyMessage == "" &&
+			slices.ContainsFunc(vm.Changes, func(f model.FileChange) bool { return f.Path == "code.go" && f.Staged })
+	})
+	h.act.CancelOperation()
+	h.act.SelectRepo(repoA)
+	h.await(t, "repoA push still active after CancelOperation on repoB", func(vm views.ViewModel) bool {
+		return vm.SelectedWorktreePath == repoA && vm.BusyMessage == "Pushing…" && vm.Pushing && vm.SyncRunning
+	})
+
+	// Switch back to repoB and let repoA finish in the background without disturbing repoB's staged file.
+	h.act.SelectRepo(repoB)
+	h.await(t, "repoB selected again before repoA finishes", func(vm views.ViewModel) bool {
+		return vm.SelectedWorktreePath == repoB && vm.BusyMessage == ""
+	})
+	close(releasePush)
+	h.await(t, "repoA background push completed cleanly", func(vm views.ViewModel) bool {
+		h.mu.Lock()
+		blockers := h.activeRestartBlockersLocked()
+		h.mu.Unlock()
+		return len(blockers) == 0 &&
+			gitFixture(t, remoteA, "rev-parse", "refs/heads/main") == gitFixture(t, repoA, "rev-parse", "HEAD") &&
+			slices.ContainsFunc(vm.Changes, func(f model.FileChange) bool { return f.Path == "code.go" && f.Staged })
+	})
+
+	// Also verify CancelOperation DOES cancel repoA's push when repoA is selected.
+	writeFixture(t, repoA, "code.go", "package sample\n\nconst value = 3\n")
+	gitFixture(t, repoA, "commit", "-am", "Second ahead commit in A")
+	blockingDiff.pushStarted = make(chan struct{})
+	blockingDiff.releasePush = make(chan struct{})
+	h.act.SelectRepo(repoA)
+	h.await(t, "repoA reselected for cancel check", func(vm views.ViewModel) bool {
+		return vm.SelectedWorktreePath == repoA && vm.BusyMessage == ""
+	})
+	h.act.Push()
+	select {
+	case <-blockingDiff.pushStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for second repoA push to start")
+	}
+	h.act.CancelOperation()
+	h.await(t, "repoA push cancelled when selected", func(vm views.ViewModel) bool {
+		return vm.BusyMessage == "" && !vm.Pushing && !vm.SyncRunning &&
+			vm.Toast != nil && vm.Toast.Kind == views.ToastInfo && vm.Toast.Text == "Operation cancelled."
+	})
+}

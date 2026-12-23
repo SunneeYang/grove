@@ -666,17 +666,17 @@ func (m *app) stageKey(k string) tea.Cmd {
 	if s.mode == stageStash && (s.focus == stageFiles || !s.showTable()) {
 		switch k {
 		case " ":
-			if m.busy == "" {
+			if m.activeBusy() == "" {
 				return m.applyStash("apply", s.stash)
 			}
 			return nil
 		case "g":
-			if m.busy == "" {
+			if m.activeBusy() == "" {
 				return m.applyStash("pop", s.stash)
 			}
 			return nil
 		case "d":
-			if m.busy == "" {
+			if m.activeBusy() == "" {
 				m.dropStash(s.stash)
 			}
 			return nil
@@ -723,7 +723,7 @@ func (m *app) graphKey(k string) tea.Cmd {
 		return m.loadGraph(false)
 	}
 	if k == "f" {
-		if m.busy == "" {
+		if m.activeBusy() == "" {
 			return m.batch([]string{m.active.repoPath()}, false)
 		}
 		return nil
@@ -731,7 +731,7 @@ func (m *app) graphKey(k string) tea.Cmd {
 	if c.Hash == "" {
 		return nil
 	}
-	if m.busy != "" && k != "v" && k != "enter" {
+	if m.activeBusy() != "" && k != "v" && k != "enter" {
 		return nil
 	}
 	activeSvc := m.activeServices()
@@ -805,7 +805,7 @@ func (m *app) fileKey(k string) tea.Cmd {
 		s.flat = !s.flat
 		return m.filterFiles(&file)
 	case "f":
-		if m.busy == "" {
+		if m.activeBusy() == "" {
 			return m.batch([]string{m.active.repoPath()}, false)
 		}
 	case "enter":
@@ -817,7 +817,7 @@ func (m *app) fileKey(k string) tea.Cmd {
 	case " ":
 		if row.key != "" {
 			if s.mode == stageChanges {
-				if m.busy == "" {
+				if m.activeBusy() == "" {
 					var paths []string
 					if row.staged {
 						paths, _ = s.filesUnder(row.label, true)
@@ -829,18 +829,18 @@ func (m *app) fileKey(k string) tea.Cmd {
 			} else {
 				s.folders[row.key] = !s.folders[row.key]
 			}
-		} else if s.mode == stageChanges && ok && m.busy == "" {
+		} else if s.mode == stageChanges && ok && m.activeBusy() == "" {
 			if m.isConflictedFile(file) {
 				return m.promptResolveConflict(file, model.ConflictMarkResolved)
 			}
 			return m.stagePaths(file.Staged, changePaths(file))
 		}
 	case "m":
-		if s.mode == stageChanges && ok && m.busy == "" && m.isConflictedFile(file) {
+		if s.mode == stageChanges && ok && m.activeBusy() == "" && m.isConflictedFile(file) {
 			return m.promptResolveConflict(file, model.ConflictOurs)
 		}
 	case "t":
-		if s.mode == stageChanges && ok && m.busy == "" && m.isConflictedFile(file) {
+		if s.mode == stageChanges && ok && m.activeBusy() == "" && m.isConflictedFile(file) {
 			return m.promptResolveConflict(file, model.ConflictTheirs)
 		}
 	case "v":
@@ -852,19 +852,19 @@ func (m *app) fileKey(k string) tea.Cmd {
 	case "V":
 		m.toggleSplit()
 	case "c":
-		if s.mode == stageChanges && m.busy == "" {
+		if s.mode == stageChanges && m.activeBusy() == "" {
 			return m.openCommit(false)
 		}
 	case "A":
-		if s.mode == stageChanges && m.busy == "" {
+		if s.mode == stageChanges && m.activeBusy() == "" {
 			return m.openCommit(true)
 		}
 	case "s":
-		if s.mode == stageChanges && m.busy == "" {
+		if s.mode == stageChanges && m.activeBusy() == "" {
 			m.openStash("")
 		}
 	case "S":
-		if s.mode == stageChanges && m.busy == "" {
+		if s.mode == stageChanges && m.activeBusy() == "" {
 			if ok {
 				m.openStash(file.Path)
 			} else {
@@ -914,7 +914,7 @@ func (m *app) stageableFilesUnder(dir string, staged bool) ([]string, int) {
 
 func (m *app) fileAction(k string, row stageFileRow, file model.FileChange, ok bool) tea.Cmd {
 	s := &m.stage
-	if m.busy != "" {
+	if m.activeBusy() != "" {
 		return nil
 	}
 	if s.mode != stageChanges {

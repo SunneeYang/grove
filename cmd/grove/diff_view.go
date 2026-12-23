@@ -693,7 +693,7 @@ func (m *app) patchKey(k string) tea.Cmd {
 	case "-":
 		m.setAllGaps(false)
 	case "enter":
-		if s.isLFS() && !s.raw && m.busy == "" {
+		if s.isLFS() && !s.raw && m.activeBusy() == "" {
 			if file, ok := s.file(); ok {
 				return m.pullLFS(file.Path, nil)
 			}
@@ -720,7 +720,7 @@ func (m *app) patchKey(k string) tea.Cmd {
 			}
 		}
 	case " ":
-		if s.mode == stageChanges && m.busy == "" {
+		if s.mode == stageChanges && m.activeBusy() == "" {
 			file, ok := s.file()
 			if !ok {
 				return nil
@@ -742,7 +742,7 @@ func (m *app) patchKey(k string) tea.Cmd {
 			})
 		}
 	case "d":
-		if s.mode == stageChanges && s.textDiff() && m.busy == "" && slices.Contains(s.visibleHunks, s.hunk) {
+		if s.mode == stageChanges && s.textDiff() && m.activeBusy() == "" && slices.Contains(s.visibleHunks, s.hunk) {
 			if file, ok := s.file(); ok && !file.Staged && file.Status != "?" && !m.isConflictedFile(file) {
 				activeSvc := m.activeServices()
 				if activeSvc == nil {

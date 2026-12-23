@@ -560,6 +560,9 @@ func (m *app) refreshHost(hostID string) tea.Cmd {
 }
 
 func (m *app) fetchHost(hostID string) tea.Cmd {
+	if m.anyBusy() {
+		return nil
+	}
 	hid := hostIDOrLocal(hostID)
 	svc := m.servicesForHost(hid)
 	if m.remoteMgr == nil || svc == nil || svc.Workspace == nil {

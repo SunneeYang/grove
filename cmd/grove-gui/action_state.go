@@ -331,10 +331,9 @@ func (c *Controller) submitMergeDialogLocked(d views.ActionDialog, in views.Acti
 	if strategy == model.MergeFFOnly {
 		message, success = "Fast-forwarding…", "Fast-forward complete."
 	}
-	c.vm.SyncRunning = true
 	var mergeConflict bool
 	var mergeConflictFiles []string
-	c.writeLocked(target, message, func(ctx context.Context) error {
+	c.writeWithFlagsLocked(target, message, repoOpState{syncRunning: true}, func(ctx context.Context) error {
 		state, err := services.Branch.OperationState(ctx, target)
 		if err != nil {
 			return err
@@ -357,7 +356,6 @@ func (c *Controller) submitMergeDialogLocked(d views.ActionDialog, in views.Acti
 		mergeConflictFiles = res.ConflictFiles
 		return branchSwitchError(err)
 	}, func(err error) {
-		c.vm.SyncRunning = false
 		if mergeConflict {
 			c.revealConflictLocked(target, mergeConflictFiles)
 		}

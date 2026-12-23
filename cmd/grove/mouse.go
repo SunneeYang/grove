@@ -253,7 +253,7 @@ func (m *app) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			return nil
 		}
 	}
-	if y == 0 && wheel == 0 && m.busy == "" {
+	if y == 0 && wheel == 0 && m.activeBusy() == "" {
 		slotW := lipgloss.Width(m.statusSlot())
 		rightEdge := m.width - slotW - 3
 		if updateW := lipgloss.Width(m.topBarUpdateBadge()); updateW > 0 {
@@ -432,7 +432,7 @@ func clickBracketAction(line string, col int, actions []bracketAction) (string, 
 
 func (m *app) mouseStage(inner rect, x, y, wheel int) tea.Cmd {
 	parts, s := m.stageRects(inner), &m.stage
-	if wheel == 0 && m.busy == "" {
+	if wheel == 0 && m.activeBusy() == "" {
 		topY := inner.y
 		if m.hasConflictBanner() {
 			if y == topY {
@@ -468,7 +468,7 @@ func (m *app) mouseStage(inner rect, x, y, wheel int) tea.Cmd {
 		}
 		if i, ok := m.mouseList(viewportGraph, s.cursor, count, parts.graph.h, y-parts.graph.y, wheel); ok {
 			if i == len(s.commits) {
-				if m.busy == "" && !s.graphBusy {
+				if m.activeBusy() == "" && !s.graphBusy {
 					return m.loadGraph(true)
 				}
 				return nil
@@ -487,7 +487,7 @@ func (m *app) mouseStage(inner rect, x, y, wheel int) tea.Cmd {
 			s.focus = stageFiles
 		}
 		row, capacity := y-parts.files.y, m.fileListHeight(parts.files.h)
-		if wheel == 0 && row >= capacity && len(s.fileRows()) > 0 && m.busy == "" {
+		if wheel == 0 && row >= capacity && len(s.fileRows()) > 0 && m.activeBusy() == "" {
 			summary := m.stagedSummary(parts.files.w)
 			if row-capacity >= len(summary) {
 				return nil
@@ -501,7 +501,7 @@ func (m *app) mouseStage(inner rect, x, y, wheel int) tea.Cmd {
 		}
 		if i, ok := m.mouseList(viewportFiles, s.fileCursor, len(s.fileRows()), capacity, row, wheel); ok {
 			rows := s.fileRows()
-			if wheel == 0 && m.busy == "" && s.mode == stageChanges && rows[i].header {
+			if wheel == 0 && m.activeBusy() == "" && s.mode == stageChanges && rows[i].header {
 				col := x - parts.files.x
 				if rows[i].staged && col >= parts.files.w-4 {
 					return m.fileAction("u", rows[i], model.FileChange{}, false)
@@ -658,14 +658,14 @@ func (m *app) mouseDialog(x, y, wheel int) tea.Cmd {
 	layout := m.dialogLayout(m.width, m.height)
 	if !layout.contains(x, y) {
 		if wheel == 0 {
-			if d.settings != nil && d.settings.edit != nil && m.busy == "" {
+			if d.settings != nil && d.settings.edit != nil && m.activeBusy() == "" {
 				d.settings.edit = nil
 			}
 			return m.dialogKey(syntheticKey("esc"))
 		}
 		return nil
 	}
-	if (m.busy != "" && d.kind != "askpass" && !isSSHConsentDialog(d)) || d.loading {
+	if (m.activeBusy() != "" && d.kind != "askpass" && !isSSHConsentDialog(d)) || d.loading {
 		return nil
 	}
 	if wheel != 0 {

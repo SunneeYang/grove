@@ -958,26 +958,42 @@ func (c *Controller) OnUpdateNetworkChanged(online, metered bool) {
 
 func (c *Controller) activeRestartBlockersLocked() []string {
 	var blockers []string
+	var anySync, anyCommitOrPush, anyMaintenance, anyLFS, anyScanning bool
+	var firstBusyMsg string
+	for _, op := range c.repoOps {
+		if op == nil {
+			continue
+		}
+		anySync = anySync || op.syncRunning
+		anyCommitOrPush = anyCommitOrPush || op.committing || op.pushing
+		anyMaintenance = anyMaintenance || op.maintenance
+		anyLFS = anyLFS || op.lfsBusy
+		anyScanning = anyScanning || op.scanning
+		if firstBusyMsg == "" && op.message != "" {
+			firstBusyMsg = op.message
+		}
+	}
 	if c.vm.BatchRunning {
 		blockers = append(blockers, "Batch Git operation in progress")
 	}
-	if c.vm.SyncRunning {
+	if c.vm.SyncRunning || anySync {
 		blockers = append(blockers, "Git sync operation in progress")
 	}
-	if c.vm.Committing || c.vm.Pushing {
+	if c.vm.Committing || c.vm.Pushing || anyCommitOrPush {
 		blockers = append(blockers, "Git commit or push in progress")
 	}
-	if c.vm.MaintenanceRunning {
+	if c.vm.MaintenanceRunning || anyMaintenance {
 		blockers = append(blockers, "Repository maintenance in progress")
 	}
-	if c.vm.LFSBusy {
+	if c.vm.LFSBusy || anyLFS {
 		blockers = append(blockers, "Git LFS operation in progress")
 	}
-	if c.vm.Scanning {
+	if c.vm.Scanning || c.globalScanning || anyScanning {
 		blockers = append(blockers, "Workspace scan in progress")
 	}
-	if c.vm.BusyMessage != "" && len(blockers) == 0 {
-		blockers = append(blockers, c.vm.BusyMessage)
+	busyMsg := cmp.Or(c.vm.BusyMessage, c.globalBusy, firstBusyMsg)
+	if busyMsg != "" && len(blockers) == 0 {
+		blockers = append(blockers, busyMsg)
 	}
 	if len(blockers) == 0 {
 		for _, op := range c.vm.RepoOperations {

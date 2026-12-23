@@ -141,7 +141,7 @@ func (c *Controller) highlightCurrentBranchLocked() {
 
 // A sidebar command resolves its own repository under the state lock.
 func (c *Controller) prepareSyncTargetLocked(hostID, path string) bool {
-	if c.vm.BusyMessage != "" {
+	if c.globalBusy != "" || c.vm.BatchRunning {
 		return false
 	}
 	if path != "" {
@@ -173,11 +173,9 @@ func (c *Controller) fetchHostRepo(hostID, path string) {
 			return false
 		}
 		repo := c.vm.SelectedRepoPath
-		c.vm.SyncRunning = true
-		c.writeLocked(repo, "Fetching…", func(ctx context.Context) error {
+		c.writeWithFlagsLocked(repo, "Fetching…", repoOpState{syncRunning: true}, func(ctx context.Context) error {
 			return svcs.Workspace.Fetch(ctx, repo)
 		}, func(err error) {
-			c.vm.SyncRunning = false
 			if err == nil {
 				c.toastLocked(views.ToastSuccess, "Fetched remotes.")
 			}
@@ -389,12 +387,11 @@ func (c *Controller) runHostBranch(hostID, path, message, success string, inProg
 		branchSvc := svcs.Branch
 		target := c.vm.SelectedWorktreePath
 		activeHost := c.selectedHostIDLocked()
-		c.vm.SyncRunning = true
 		var conflictFiles []string
 		var hasConflicts bool
 		var opName string
 		var pulledBranch *model.BranchInfo
-		c.writeLocked(target, message, func(ctx context.Context) error {
+		c.writeWithFlagsLocked(target, message, repoOpState{syncRunning: true}, func(ctx context.Context) error {
 			if !inProgress {
 				state, err := branchSvc.OperationState(ctx, target)
 				if err != nil {
@@ -426,7 +423,6 @@ func (c *Controller) runHostBranch(hostID, path, message, success string, inProg
 			}
 			return err
 		}, func(err error) {
-			c.vm.SyncRunning = false
 			if hasConflicts {
 				c.vm.PostPullNotice = nil
 				c.revealConflictLocked(target, conflictFiles)
