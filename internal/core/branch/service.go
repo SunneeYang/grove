@@ -800,17 +800,19 @@ func (s *Service) Reset(ctx context.Context, repoPath, commitHash string, mode m
 func (s *Service) Pull(ctx context.Context, repoPath string, strategy model.PullStrategy) (model.BranchOpResult, error) {
 	result := model.BranchOpResult{Operation: "pull"}
 	args := []string{"-c", "core.editor=true", "pull"}
+	var staged stagedIndexSnapshot
 	switch strategy {
 	case model.PullFFOnly:
 		args = append(args, "--ff-only")
 	case model.PullRebase:
 		args = append(args, "--rebase", "--autostash")
+		staged = s.captureStagedIndex(ctx, repoPath)
 	case model.PullMerge:
 		args = append(args, "--no-rebase")
 	default:
 		return result, fmt.Errorf("unknown pull strategy %q", strategy)
 	}
-	return s.integrate(ctx, repoPath, result, "@{u}", args...)
+	return s.integrateWithStaged(ctx, repoPath, result, "@{u}", staged, args...)
 }
 
 func (s *Service) FastForward(ctx context.Context, repoPath, targetRef string) (model.BranchOpResult, error) {
@@ -841,7 +843,8 @@ func (s *Service) Rebase(ctx context.Context, repoPath, ontoRef string) (model.B
 	if err := validateRef(ontoRef); err != nil {
 		return result, err
 	}
-	return s.integrate(ctx, repoPath, result, ontoRef, "-c", "core.editor=true", "rebase", "--", ontoRef)
+	staged := s.captureStagedIndex(ctx, repoPath)
+	return s.integrateWithStaged(ctx, repoPath, result, ontoRef, staged, "-c", "core.editor=true", "rebase", "--", ontoRef)
 }
 
 func (s *Service) MergeBranchInto(ctx context.Context, repoPath, sourceRef, targetLocalBranch string, noFF bool) (model.BranchOpResult, error) {
@@ -927,7 +930,11 @@ func (s *Service) AbortOperation(ctx context.Context, repoPath string) error {
 	if !state.InProgress {
 		return errors.New("no merge, rebase, cherry-pick, or revert in progress")
 	}
-	_, err = s.run(ctx, repoPath, model.BranchOpResult{Operation: "abort", Target: string(state.Kind)},
+	var staged stagedIndexSnapshot
+	if state.Kind == model.OpRebase {
+		staged = s.captureRebaseAutostashIndex(ctx, repoPath)
+	}
+	_, err = s.runWithStaged(ctx, repoPath, model.BranchOpResult{Operation: "abort", Target: string(state.Kind)}, staged,
 		"-c", "core.editor=true", string(state.Kind), "--abort")
 	return err
 }
@@ -942,7 +949,10 @@ func (s *Service) ContinueOperation(ctx context.Context, repoPath string) (model
 	switch state.Kind {
 	case model.OpMerge:
 		return s.run(ctx, repoPath, result, "commit", "--no-edit")
-	case model.OpRebase, model.OpCherryPick, model.OpRevert:
+	case model.OpRebase:
+		staged := s.captureRebaseAutostashIndex(ctx, repoPath)
+		return s.runWithStaged(ctx, repoPath, result, staged, "-c", "core.editor=true", string(state.Kind), "--continue")
+	case model.OpCherryPick, model.OpRevert:
 		return s.run(ctx, repoPath, result, "-c", "core.editor=true", string(state.Kind), "--continue")
 	default:
 		return result, errors.New("no merge, rebase, cherry-pick, or revert in progress")
@@ -957,7 +967,10 @@ func (s *Service) SkipOperation(ctx context.Context, repoPath string) (model.Bra
 	}
 	result.Target = string(state.Kind)
 	switch state.Kind {
-	case model.OpRebase, model.OpCherryPick, model.OpRevert:
+	case model.OpRebase:
+		staged := s.captureRebaseAutostashIndex(ctx, repoPath)
+		return s.runWithStaged(ctx, repoPath, result, staged, "-c", "core.editor=true", string(state.Kind), "--skip")
+	case model.OpCherryPick, model.OpRevert:
 		return s.run(ctx, repoPath, result, "-c", "core.editor=true", string(state.Kind), "--skip")
 	default:
 		return result, errors.New("skip is only supported during rebase, cherry-pick, or revert")
@@ -1099,8 +1112,12 @@ func validateRef(ref string) error {
 }
 
 func (s *Service) integrate(ctx context.Context, repoPath string, result model.BranchOpResult, target string, args ...string) (model.BranchOpResult, error) {
+	return s.integrateWithStaged(ctx, repoPath, result, target, stagedIndexSnapshot{}, args...)
+}
+
+func (s *Service) integrateWithStaged(ctx context.Context, repoPath string, result model.BranchOpResult, target string, staged stagedIndexSnapshot, args ...string) (model.BranchOpResult, error) {
 	before, _ := s.readCommit(ctx, repoPath, "HEAD")
-	result, err := s.run(ctx, repoPath, result, args...)
+	result, err := s.runWithStaged(ctx, repoPath, result, staged, args...)
 	if err != nil || before == "" {
 		return result, err
 	}
@@ -1118,6 +1135,10 @@ func (s *Service) readCommit(ctx context.Context, repoPath, ref string) (string,
 }
 
 func (s *Service) run(ctx context.Context, repoPath string, result model.BranchOpResult, args ...string) (model.BranchOpResult, error) {
+	return s.runWithStaged(ctx, repoPath, result, stagedIndexSnapshot{}, args...)
+}
+
+func (s *Service) runWithStaged(ctx context.Context, repoPath string, result model.BranchOpResult, staged stagedIndexSnapshot, args ...string) (model.BranchOpResult, error) {
 	var err error
 	result.Output, err = s.runner.Run(ctx, repoPath, args...)
 	if err != nil {
@@ -1127,15 +1148,236 @@ func (s *Service) run(ctx context.Context, repoPath string, result model.BranchO
 		} else {
 			err = fmt.Errorf("%s failed: %w", result.Operation, err)
 		}
-	} else if result.Operation == "pull" {
-		// git pull --rebase --autostash exits 0 even when reapplying the autostash conflicts.
-		if state, stateErr := s.OperationState(ctx, repoPath); stateErr == nil && state.HasConflicts {
-			result.HasConflicts, result.ConflictFiles = true, state.ConflictFiles
-			err = fmt.Errorf("pull reapplied autostash with unresolved conflicts in %d file(s); your local changes are saved in stash", len(state.ConflictFiles))
+	} else if result.Operation == "pull" || staged.valid() {
+		// git pull --rebase --autostash (and rebase --continue/--skip/--abort with
+		// an autostash) exits 0 even when reapplying the autostash conflicts.
+		if state, stateErr := s.OperationState(ctx, repoPath); stateErr == nil {
+			if state.HasConflicts {
+				result.HasConflicts, result.ConflictFiles = true, state.ConflictFiles
+				err = fmt.Errorf("%s reapplied autostash with unresolved conflicts in %d file(s); your local changes are saved in stash", result.Operation, len(state.ConflictFiles))
+			} else if !state.InProgress && staged.valid() {
+				// Git's autostash reapplies without --index, unstaging previously staged changes.
+				s.restoreStagedIndex(ctx, repoPath, staged)
+			}
 		}
 	}
 	s.publishOperation(repoPath, err)
 	return result, err
+}
+
+type stagedIndexSnapshot struct {
+	baseTree  string
+	indexTree string
+}
+
+func (st stagedIndexSnapshot) valid() bool {
+	return st.baseTree != "" && st.indexTree != "" && st.baseTree != st.indexTree
+}
+
+type treeDiffEntry struct {
+	newMode string
+	newOID  string
+	status  string
+	path    string
+}
+
+func (s *Service) captureStagedIndex(ctx context.Context, repoPath string) stagedIndexSnapshot {
+	_, err := s.runner.Run(ctx, repoPath, "--no-optional-locks", "diff", "--cached", "--quiet")
+	var gitErr *gitexec.GitError
+	if err == nil || !errors.As(err, &gitErr) || gitErr.ExitCode != 1 {
+		return stagedIndexSnapshot{}
+	}
+	baseTree, err := s.readTree(ctx, repoPath, "HEAD^{tree}")
+	if err != nil || baseTree == "" {
+		return stagedIndexSnapshot{}
+	}
+	indexTree, err := s.writeIndexTree(ctx, repoPath)
+	if err != nil || indexTree == "" || indexTree == baseTree {
+		return stagedIndexSnapshot{}
+	}
+	return stagedIndexSnapshot{baseTree: baseTree, indexTree: indexTree}
+}
+
+func (s *Service) captureRebaseAutostashIndex(ctx context.Context, repoPath string) stagedIndexSnapshot {
+	gitDir, err := s.resolveGitDir(ctx, repoPath)
+	if err != nil || gitDir == "" {
+		return stagedIndexSnapshot{}
+	}
+	var oid string
+	for _, dir := range []string{"rebase-merge", "rebase-apply"} {
+		if cand := readGitFirstLine(filepath.Join(gitDir, dir, "autostash")); isHexCommitSHA(cand) {
+			oid = cand
+			break
+		}
+	}
+	if oid == "" {
+		return stagedIndexSnapshot{}
+	}
+	baseTree, err := s.readTree(ctx, repoPath, oid+"^1^{tree}")
+	if err != nil || baseTree == "" {
+		return stagedIndexSnapshot{}
+	}
+	indexTree, err := s.readTree(ctx, repoPath, oid+"^2^{tree}")
+	if err != nil || indexTree == "" || indexTree == baseTree {
+		return stagedIndexSnapshot{}
+	}
+	return stagedIndexSnapshot{baseTree: baseTree, indexTree: indexTree}
+}
+
+func (s *Service) restoreStagedIndex(ctx context.Context, repoPath string, staged stagedIndexSnapshot) {
+	if !staged.valid() {
+		return
+	}
+	newHeadTree, err := s.readTree(ctx, repoPath, "HEAD^{tree}")
+	if err != nil || newHeadTree == "" {
+		return
+	}
+	curIndexTree, err := s.writeIndexTree(ctx, repoPath)
+	if err != nil || curIndexTree == "" {
+		return
+	}
+	if newHeadTree == staged.baseTree && curIndexTree == staged.indexTree {
+		return
+	}
+	mergedTree := staged.indexTree
+	if newHeadTree != staged.baseTree {
+		mergedTree, err = s.mergeStagedTree(ctx, repoPath, staged.baseTree, newHeadTree, staged.indexTree)
+		if err != nil || mergedTree == "" {
+			if isGitUsageError(err) {
+				s.restoreDisjointStagedIndex(ctx, repoPath, staged, newHeadTree)
+			}
+			return
+		}
+	}
+	if curIndexTree == mergedTree {
+		return
+	}
+	entries, err := s.diffTrees(ctx, repoPath, curIndexTree, mergedTree)
+	if err != nil {
+		return
+	}
+	s.applyTreeEntriesToIndex(ctx, repoPath, entries)
+}
+
+func (s *Service) readTree(ctx context.Context, repoPath, ref string) (string, error) {
+	raw, err := s.runner.Run(ctx, repoPath, "--no-optional-locks", "rev-parse", "--verify", "--quiet", "--end-of-options", ref)
+	tree := strings.TrimSpace(raw)
+	if err != nil || !isHexCommitSHA(tree) {
+		return "", err
+	}
+	return tree, nil
+}
+
+func (s *Service) writeIndexTree(ctx context.Context, repoPath string) (string, error) {
+	raw, err := s.runner.Run(ctx, repoPath, "--no-optional-locks", "write-tree")
+	tree := strings.TrimSpace(raw)
+	if err != nil || !isHexCommitSHA(tree) {
+		return "", err
+	}
+	return tree, nil
+}
+
+func (s *Service) mergeStagedTree(ctx context.Context, repoPath, baseTree, newHeadTree, indexTree string) (string, error) {
+	raw, err := s.runner.Run(ctx, repoPath, "--no-optional-locks", "merge-tree", "--write-tree", "--no-messages", "--merge-base="+baseTree, newHeadTree, indexTree)
+	if err != nil {
+		return "", err
+	}
+	first, _, _ := strings.Cut(raw, "\n")
+	tree := strings.TrimSpace(first)
+	if !isHexCommitSHA(tree) {
+		return "", fmt.Errorf("unexpected merge-tree output %q", tree)
+	}
+	return tree, nil
+}
+
+func isGitUsageError(err error) bool {
+	var gitErr *gitexec.GitError
+	return errors.As(err, &gitErr) && gitErr.ExitCode == 129
+}
+
+// shortcut: Git < 2.40 lacks merge-tree --write-tree --merge-base, so fallback only restores
+// staged paths disjoint from incoming HEAD changes; remove once minimum supported Git >= 2.40.
+func (s *Service) restoreDisjointStagedIndex(ctx context.Context, repoPath string, staged stagedIndexSnapshot, newHeadTree string) {
+	stagedEntries, err := s.diffTrees(ctx, repoPath, staged.baseTree, staged.indexTree)
+	if err != nil || len(stagedEntries) == 0 {
+		return
+	}
+	headEntries, err := s.diffTrees(ctx, repoPath, staged.baseTree, newHeadTree)
+	if err != nil {
+		return
+	}
+	var safe []treeDiffEntry
+	for _, se := range stagedEntries {
+		if !slices.ContainsFunc(headEntries, func(he treeDiffEntry) bool { return pathsOverlapDF(se.path, he.path) }) {
+			safe = append(safe, se)
+		}
+	}
+	s.applyTreeEntriesToIndex(ctx, repoPath, safe)
+}
+
+func pathsOverlapDF(a, b string) bool {
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+func (s *Service) diffTrees(ctx context.Context, repoPath, treeA, treeB string) ([]treeDiffEntry, error) {
+	raw, err := s.runner.RunBytes(ctx, repoPath, "--no-optional-locks", "diff-tree", "-r", "-z", "--no-renames", treeA, treeB)
+	if err != nil {
+		return nil, err
+	}
+	return parseDiffTreeZ(raw), nil
+}
+
+func parseDiffTreeZ(raw []byte) []treeDiffEntry {
+	var entries []treeDiffEntry
+	for len(raw) > 0 {
+		metaEnd := bytes.IndexByte(raw, 0)
+		if metaEnd < 0 {
+			break
+		}
+		meta := string(raw[:metaEnd])
+		raw = raw[metaEnd+1:]
+		pathEnd := bytes.IndexByte(raw, 0)
+		if pathEnd < 0 {
+			break
+		}
+		path := string(raw[:pathEnd])
+		raw = raw[pathEnd+1:]
+		fields := strings.Fields(strings.TrimPrefix(meta, ":"))
+		if len(fields) < 5 || path == "" {
+			continue
+		}
+		entries = append(entries, treeDiffEntry{
+			newMode: fields[1],
+			newOID:  fields[3],
+			status:  fields[4],
+			path:    path,
+		})
+	}
+	return entries
+}
+
+// applyTreeEntriesToIndex updates only the changed index entries so untouched
+// stat-cache entries and sparse-checkout skip-worktree flags stay intact.
+func (s *Service) applyTreeEntriesToIndex(ctx context.Context, repoPath string, entries []treeDiffEntry) {
+	if len(entries) == 0 {
+		return
+	}
+	var deletes, updates bytes.Buffer
+	for _, e := range entries {
+		if e.status == "D" {
+			fmt.Fprintf(&deletes, "0 %s\t%s\x00", e.newOID, e.path)
+		} else if e.newMode != "" && e.newMode != "000000" && e.newMode != "040000" {
+			fmt.Fprintf(&updates, "%s %s\t%s\x00", e.newMode, e.newOID, e.path)
+		}
+	}
+	payload := append(deletes.Bytes(), updates.Bytes()...)
+	if len(payload) == 0 {
+		return
+	}
+	if _, err := s.runner.RunWithStdin(ctx, repoPath, payload, "update-index", "-z", "--index-info"); err == nil {
+		// Refresh stat cache for restored entries so --no-optional-locks status avoids re-hashing them.
+		_, _ = s.runner.Run(ctx, repoPath, "update-index", "-q", "--refresh")
+	}
 }
 
 func (s *Service) publishOperation(repoPath string, err error) {

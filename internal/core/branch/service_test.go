@@ -444,6 +444,319 @@ func TestPullRebaseAutostashesDirtyWorkingTree(t *testing.T) {
 	}
 }
 
+func TestPullRebasePreservesStagedChanges(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fast-forward and same-file non-conflicting merge", func(t *testing.T) {
+		t.Parallel()
+		f := newBranchFixture(t)
+		repo, remote := f.remotePair()
+
+		f.write(remote, "tracked.txt", "line1\nline2\nline3\nline4\nline5")
+		f.write(remote, "del.txt", "to delete")
+		f.write(remote, "ren.txt", "to rename")
+		f.write(remote, "partial.txt", "p1\np2\np3")
+		f.write(remote, "other.txt", "other base")
+		f.git(remote, "add", ".")
+		f.git(remote, "commit", "-m", "seed tracked files")
+		f.git(remote, "push", "origin", "main")
+		if _, err := f.service.Pull(t.Context(), repo, model.PullFFOnly); err != nil {
+			t.Fatal(err)
+		}
+
+		// Upstream modifies line5 of tracked.txt and adds upstream.txt.
+		f.write(remote, "tracked.txt", "line1\nline2\nline3\nline4\nline5_upstream")
+		f.write(remote, "upstream.txt", "upstream file")
+		f.git(remote, "add", "tracked.txt", "upstream.txt")
+		f.git(remote, "commit", "-m", "upstream update")
+		target := f.head(remote)
+		f.git(remote, "push", "origin", "main")
+
+		// Prepare staged modification (line1 of tracked.txt), staged delete,
+		// staged rename, partially staged file (MM), staged new + unstaged edit (AM),
+		// unstaged modification, and untracked file.
+		f.write(repo, "tracked.txt", "line1_staged\nline2\nline3\nline4\nline5")
+		f.git(repo, "add", "tracked.txt")
+		f.git(repo, "rm", "-q", "del.txt")
+		f.git(repo, "mv", "ren.txt", "ren_moved.txt")
+		f.write(repo, "partial.txt", "p1_staged\np2\np3")
+		f.git(repo, "add", "partial.txt")
+		f.write(repo, "partial.txt", "p1_staged\np2\np3_unstaged")
+		f.write(repo, "new_am.txt", "new_staged")
+		f.git(repo, "add", "new_am.txt")
+		f.write(repo, "new_am.txt", "new_staged\nnew_unstaged")
+		f.write(repo, "other.txt", "other unstaged")
+		f.write(repo, "untracked.txt", "untracked")
+
+		result, err := f.service.Pull(t.Context(), repo, model.PullRebase)
+		if err != nil || !result.FastForward || f.head(repo) != target {
+			t.Fatalf("pull --rebase = %+v, err = %v, head = %s, want %s", result, err, f.head(repo), target)
+		}
+		wantStatus := strings.Join([]string{
+			"D  del.txt",
+			"AM new_am.txt",
+			" M other.txt",
+			"MM partial.txt",
+			"R  ren.txt -> ren_moved.txt",
+			"M  tracked.txt",
+			"?? untracked.txt",
+		}, "\n")
+		if got := f.git(repo, "status", "--porcelain=v1"); got != wantStatus {
+			t.Fatalf("status after pull --rebase:\n%s\nwant:\n%s", got, wantStatus)
+		}
+		if got := f.git(repo, "show", ":tracked.txt"); got != "line1_staged\nline2\nline3\nline4\nline5_upstream" {
+			t.Fatalf("staged tracked.txt = %q", got)
+		}
+		if got := f.git(repo, "show", ":partial.txt"); got != "p1_staged\np2\np3" {
+			t.Fatalf("staged partial.txt = %q", got)
+		}
+		if got := f.git(repo, "show", ":new_am.txt"); got != "new_staged" {
+			t.Fatalf("staged new_am.txt = %q", got)
+		}
+		if got, err := os.ReadFile(filepath.Join(repo, "new_am.txt")); err != nil || string(got) != "new_staged\nnew_unstaged\n" {
+			t.Fatalf("worktree new_am.txt = %q, err = %v", got, err)
+		}
+		if stashList := f.git(repo, "stash", "list"); stashList != "" {
+			t.Fatalf("expected clean autostash drop, got: %q", stashList)
+		}
+	})
+
+	t.Run("local ahead of upstream still preserves staged files", func(t *testing.T) {
+		t.Parallel()
+		f := newBranchFixture(t)
+		repo, _ := f.remotePair()
+
+		local := f.commit(repo, "local.txt", "local commit")
+		f.write(repo, "base.txt", "staged on ahead branch")
+		f.git(repo, "add", "base.txt")
+
+		result, err := f.service.Pull(t.Context(), repo, model.PullRebase)
+		if err != nil || f.head(repo) != local {
+			t.Fatalf("pull --rebase ahead = %+v, err = %v", result, err)
+		}
+		if got := f.git(repo, "status", "--porcelain=v1"); got != "M  base.txt" {
+			t.Fatalf("status after ahead pull --rebase = %q, want %q", got, "M  base.txt")
+		}
+	})
+
+	t.Run("diverged rebase preserves staged files", func(t *testing.T) {
+		t.Parallel()
+		f := newBranchFixture(t)
+		repo, remote := f.remotePair()
+
+		upstream := f.commit(remote, "upstream.txt", "upstream")
+		f.git(remote, "push", "origin", "main")
+		f.commit(repo, "local.txt", "local")
+		f.write(repo, "base.txt", "staged during diverged rebase")
+		f.git(repo, "add", "base.txt")
+
+		result, err := f.service.Pull(t.Context(), repo, model.PullRebase)
+		if err != nil || !slices.Equal(f.parents(repo), []string{upstream}) {
+			t.Fatalf("diverged pull --rebase = %+v, err = %v, parents = %v", result, err, f.parents(repo))
+		}
+		if got := f.git(repo, "status", "--porcelain=v1"); got != "M  base.txt" {
+			t.Fatalf("status after diverged pull --rebase = %q, want %q", got, "M  base.txt")
+		}
+	})
+
+	t.Run("mid-rebase conflict continue skip and abort preserve staged files", func(t *testing.T) {
+		t.Parallel()
+		for _, action := range []string{"continue", "skip", "abort"} {
+			t.Run(action, func(t *testing.T) {
+				t.Parallel()
+				f := newBranchFixture(t)
+				repo, remote := f.remotePair()
+
+				f.write(remote, "staged.txt", "s0")
+				f.git(remote, "add", "staged.txt")
+				f.git(remote, "commit", "-m", "add staged.txt")
+				f.git(remote, "push", "origin", "main")
+				if _, err := f.service.Pull(t.Context(), repo, model.PullFFOnly); err != nil {
+					t.Fatal(err)
+				}
+
+				f.commit(remote, "base.txt", "remote conflict")
+				f.git(remote, "push", "origin", "main")
+				local := f.commit(repo, "base.txt", "local conflict")
+
+				f.write(repo, "staged.txt", "s1_staged")
+				f.git(repo, "add", "staged.txt")
+				f.write(repo, "staged.txt", "s1_staged\ns2_unstaged")
+
+				result, err := f.service.Pull(t.Context(), repo, model.PullRebase)
+				assertConflict(t, result, err, "base.txt")
+				f.assertState(repo, model.OpRebase, "base.txt")
+
+				switch action {
+				case "continue":
+					f.write(repo, "base.txt", "resolved")
+					f.git(repo, "add", "base.txt")
+					if _, err := f.service.ContinueOperation(t.Context(), repo); err != nil {
+						t.Fatalf("continue rebase: %v", err)
+					}
+				case "skip":
+					if _, err := f.service.SkipOperation(t.Context(), repo); err != nil {
+						t.Fatalf("skip rebase: %v", err)
+					}
+				case "abort":
+					if err := f.service.AbortOperation(t.Context(), repo); err != nil || f.head(repo) != local {
+						t.Fatalf("abort rebase: %v, head=%s want=%s", err, f.head(repo), local)
+					}
+				}
+				f.assertState(repo, model.OpNone)
+				if got := f.git(repo, "status", "--porcelain=v1"); got != "MM staged.txt" {
+					t.Fatalf("status after rebase %s = %q, want %q", action, got, "MM staged.txt")
+				}
+				if got := f.git(repo, "show", ":staged.txt"); got != "s1_staged" {
+					t.Fatalf("staged staged.txt after %s = %q", action, got)
+				}
+			})
+		}
+	})
+
+	t.Run("direct rebase with rebase.autoStash preserves staged files", func(t *testing.T) {
+		t.Parallel()
+		f := newBranchFixture(t)
+		repo := f.repo()
+
+		f.git(repo, "config", "rebase.autoStash", "true")
+		f.git(repo, "switch", "-c", "topic")
+		f.commit(repo, "topic.txt", "topic")
+		f.git(repo, "switch", "main")
+		onto := f.commit(repo, "main.txt", "main")
+		f.git(repo, "switch", "topic")
+
+		f.write(repo, "base.txt", "staged on topic")
+		f.git(repo, "add", "base.txt")
+
+		result, err := f.service.Rebase(t.Context(), repo, "main")
+		if err != nil || !slices.Equal(f.parents(repo), []string{onto}) {
+			t.Fatalf("rebase = %+v, err = %v", result, err)
+		}
+		if got := f.git(repo, "status", "--porcelain=v1"); got != "M  base.txt" {
+			t.Fatalf("status after rebase = %q, want %q", got, "M  base.txt")
+		}
+	})
+
+	t.Run("sparse-checkout keeps skip-worktree bits intact", func(t *testing.T) {
+		t.Parallel()
+		f := newBranchFixture(t)
+		_, remote := f.remotePair()
+
+		if err := os.MkdirAll(filepath.Join(remote, "dir1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(remote, "dir2"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f.write(remote, "dir1/a.txt", "d1")
+		f.write(remote, "dir2/b.txt", "d2")
+		f.git(remote, "add", ".")
+		f.git(remote, "commit", "-m", "seed dirs")
+		f.git(remote, "push", "origin", "main")
+
+		bare := f.git(remote, "remote", "get-url", "origin")
+		sparse := t.TempDir()
+		f.git(sparse, "clone", "--no-checkout", "-c", "core.autocrlf=false", "--template=", bare, ".")
+		f.configure(sparse)
+		f.git(sparse, "sparse-checkout", "set", "dir1")
+		f.git(sparse, "checkout", "-q", "main")
+
+		f.write(remote, "dir1/up.txt", "d1 up")
+		f.write(remote, "dir2/b.txt", "d2 up")
+		f.git(remote, "add", ".")
+		f.git(remote, "commit", "-m", "upstream dirs")
+		f.git(remote, "push", "origin", "main")
+
+		f.write(sparse, "dir1/a.txt", "d1 staged")
+		f.git(sparse, "add", "dir1/a.txt")
+
+		if _, err := f.service.Pull(t.Context(), sparse, model.PullRebase); err != nil {
+			t.Fatalf("sparse pull --rebase: %v", err)
+		}
+		if got := f.git(sparse, "status", "--porcelain=v1"); got != "M  dir1/a.txt" {
+			t.Fatalf("sparse status = %q, want %q", got, "M  dir1/a.txt")
+		}
+		if got := f.git(sparse, "ls-files", "-v", "--", "dir2/b.txt"); !strings.HasPrefix(got, "S ") {
+			t.Fatalf("expected dir2/b.txt to keep skip-worktree flag, got %q", got)
+		}
+	})
+
+	t.Run("conflicting staged edit still reports conflict and keeps stash", func(t *testing.T) {
+		t.Parallel()
+		f := newBranchFixture(t)
+		repo, remote := f.remotePair()
+
+		target := f.commit(remote, "base.txt", "remote conflict")
+		f.git(remote, "push", "origin", "main")
+
+		f.write(repo, "base.txt", "staged conflict")
+		f.git(repo, "add", "base.txt")
+
+		res, err := f.service.Pull(t.Context(), repo, model.PullRebase)
+		if err == nil || !res.HasConflicts || !slices.Equal(res.ConflictFiles, []string{"base.txt"}) {
+			t.Fatalf("conflicting staged pull = %+v, err = %v", res, err)
+		}
+		if f.head(repo) != target {
+			t.Fatalf("head = %s, want %s", f.head(repo), target)
+		}
+		if stashList := f.git(repo, "stash", "list"); stashList == "" {
+			t.Fatal("expected conflicting autostash to be preserved in stash list")
+		}
+	})
+
+	t.Run("disjoint fallback restores non-overlapping staged paths", func(t *testing.T) {
+		t.Parallel()
+		f := newBranchFixture(t)
+		repo, remote := f.remotePair()
+
+		f.write(remote, "a.txt", "a0")
+		f.write(remote, "b.txt", "b1\nb2\nb3\nb4\nb5")
+		f.write(remote, "del.txt", "del")
+		f.git(remote, "add", ".")
+		f.git(remote, "commit", "-m", "seed")
+		f.git(remote, "push", "origin", "main")
+		if _, err := f.service.Pull(t.Context(), repo, model.PullFFOnly); err != nil {
+			t.Fatal(err)
+		}
+
+		f.write(remote, "b.txt", "b1\nb2\nb3\nb4\nb5_up")
+		f.git(remote, "add", "b.txt")
+		f.git(remote, "commit", "-m", "up b")
+		f.git(remote, "push", "origin", "main")
+
+		f.write(repo, "a.txt", "a_staged")
+		f.write(repo, "b.txt", "b1_staged\nb2\nb3\nb4\nb5")
+		f.git(repo, "add", "a.txt", "b.txt")
+		f.git(repo, "rm", "-q", "del.txt")
+		f.write(repo, "am.txt", "am_staged")
+		f.git(repo, "add", "am.txt")
+		f.write(repo, "am.txt", "am_staged\nam_unstaged")
+
+		staged := f.service.captureStagedIndex(t.Context(), repo)
+		if !staged.valid() {
+			t.Fatal("expected valid staged snapshot")
+		}
+		// Run raw git pull --rebase --autostash to leave index unstaged, then exercise fallback directly.
+		f.git(repo, "-c", "core.editor=true", "pull", "--rebase", "--autostash")
+		newHeadTree, err := f.service.readTree(t.Context(), repo, "HEAD^{tree}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.service.restoreDisjointStagedIndex(t.Context(), repo, staged, newHeadTree)
+
+		wantStatus := strings.Join([]string{
+			"M  a.txt",
+			"AM am.txt",
+			" M b.txt",
+			"D  del.txt",
+		}, "\n")
+		if got := f.git(repo, "status", "--porcelain=v1"); got != wantStatus {
+			t.Fatalf("fallback status:\n%s\nwant:\n%s", got, wantStatus)
+		}
+	})
+}
+
 func TestPullReportsConflicts(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
