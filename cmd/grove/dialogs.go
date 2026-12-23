@@ -1149,7 +1149,7 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 	if isSSHConsentDialog(d) {
 		return m.sshConsentKey(d, key)
 	}
-	if k == "esc" && m.busy == "" {
+	if k == "esc" && m.activeBusy() == "" {
 		if m.cancelSettingsInput(d) {
 			return nil
 		}
@@ -1159,7 +1159,7 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 		m.dialog = nil
 		return nil
 	}
-	if m.busy != "" {
+	if m.activeBusy() != "" {
 		return nil
 	}
 	if d.loading && !(d.kind == "lfs" && (k == "tab" || k == "r")) {
@@ -1453,8 +1453,8 @@ func (m *app) dialogLayout(w, h int) modalLayout {
 		}
 		active = len(lines) - 1
 	}
-	if m.busy != "" && d.kind != "askpass" && !isSSHConsentDialog(d) {
-		hint = m.busy
+	if busy := m.activeBusy(); busy != "" && d.kind != "askpass" && !isSSHConsentDialog(d) {
+		hint = busy
 	}
 	chrome := 3
 	if maxHeight >= 5 {
@@ -1485,7 +1485,7 @@ func (m *app) dialogView(w, h int) string {
 		padded = append(padded, "  "+s.ModalRule.Render(strings.Repeat("─", contentW))+"  ")
 	}
 	hintLine := renderModalHint(s, wholeHints(layout.hint, contentW))
-	if m.busy != "" {
+	if m.activeBusy() != "" {
 		hintLine = s.KeyHintDesc.Render(wholeHints(layout.hint, contentW))
 	}
 	padded = append(padded, "  "+hintLine)

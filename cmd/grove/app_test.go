@@ -1501,3 +1501,88 @@ func TestTUIPushRemoteAheadDiagnosisAndRecovery(t *testing.T) {
 		t.Fatalf("remote HEAD = %s, want local HEAD", got)
 	}
 }
+
+func TestTUIStageOtherRepoWhilePushInFlight(t *testing.T) {
+	w, m := appFixture(t, "")
+	t.Cleanup(func() { m.svc.Close() })
+
+	runner := gitexec.NewRunner(2)
+	gitIn := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := runner.Run(t.Context(), dir, args...)
+		if err != nil {
+			t.Fatalf("git %v in %s: %v", args, dir, err)
+		}
+		return strings.TrimSpace(out)
+	}
+
+	remote := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(w.clean, "init", "--bare", remote)
+	gitIn(w.clean, "remote", "add", "origin", remote)
+	gitIn(w.clean, "push", "-u", "origin", "main")
+	writeFile(t, w.clean, "ahead.txt", "ahead\n")
+	gitIn(w.clean, "add", "ahead.txt")
+	gitIn(w.clean, "commit", "-m", "Ahead commit")
+
+	// Activate w.clean and start push without running the returned tea.Cmd yet (push is in flight).
+	for i, r := range m.rows {
+		if r.target() == w.clean {
+			m.selected = i
+			drain(t, m, m.activate(r, true))
+			break
+		}
+	}
+	pushCmd := press(m, "P")
+	if pushCmd == nil {
+		t.Fatal("expected push command for w.clean")
+	}
+	if got := m.activeBusy(); got != "Pushing…" {
+		t.Fatalf("expected activeBusy on w.clean to be Pushing…, got %q", got)
+	}
+	if dupCmd := press(m, "P"); dupCmd != nil {
+		t.Fatal("expected duplicate push on same repo w.clean to stay blocked while push is in flight")
+	}
+
+	// Switch to w.dirty while w.clean push is still in flight, open Local Changes, and stage baseline.go.
+	for i, r := range m.rows {
+		if r.target() == w.dirty {
+			m.selected = i
+			drain(t, m, m.activate(r, true))
+			break
+		}
+	}
+	if got := m.activeBusy(); got != "" {
+		t.Fatalf("expected w.dirty to be idle while only w.clean is pushing, got activeBusy=%q", got)
+	}
+	keys(t, m, "\\")
+	selectFile(t, m, "baseline.go", false)
+	stageCmd := special(m, tea.KeySpace)
+	if stageCmd == nil {
+		t.Fatalf("expected staging baseline.go in w.dirty to run while w.clean push is in flight (busy=%q activeBusy=%q)", m.busy, m.activeBusy())
+	}
+	drain(t, m, stageCmd)
+	if !slices.ContainsFunc(m.stage.allFiles, func(f model.FileChange) bool { return f.Path == "baseline.go" && f.Staged }) {
+		t.Fatalf("expected baseline.go to be staged in w.dirty, got %+v", m.stage.allFiles)
+	}
+
+	// Switching back to w.clean still shows Pushing… until pushCmd completes.
+	for i, r := range m.rows {
+		if r.target() == w.clean {
+			m.selected = i
+			drain(t, m, m.activate(r, true))
+			break
+		}
+	}
+	if got := m.activeBusy(); got != "Pushing…" {
+		t.Fatalf("expected w.clean to still report Pushing… after returning, got %q", got)
+	}
+
+	// Now let w.clean push finish and deliver its message.
+	drain(t, m, pushCmd)
+	if got := m.activeBusy(); got != "" {
+		t.Fatalf("expected w.clean activeBusy to clear after push completes, got %q", got)
+	}
+	if got := gitIn(remote, "rev-parse", "refs/heads/main"); got != gitIn(w.clean, "rev-parse", "HEAD") {
+		t.Fatalf("remote HEAD = %s, want %s", got, gitIn(w.clean, "rev-parse", "HEAD"))
+	}
+}

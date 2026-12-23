@@ -157,6 +157,7 @@ type app struct {
 	queries      [4]string
 	dialog       *dialog
 	busy         string
+	repoBusy     map[string]string
 	fetchStream  <-chan model.Event
 
 	configPath    string
@@ -305,6 +306,7 @@ func newApp(ctx context.Context, cfg *config.Config, svc *groveapp.Services, bus
 		groups: slices.Clone(cfg.Groups.Order), group: group, width: 100, height: 30,
 		expanded: make(map[string]bool), folded: make(map[string]bool), refFold: make(map[string]bool),
 		health: make(map[string]model.HealthStatus), watchLoads: make(map[string]bool),
+		repoBusy:    make(map[string]string),
 		configSaver: groveapp.NewConfigSaver(),
 		watchCoord:  groveapp.NewWatcherCoordinator(nil, groveapp.WatcherEchoWindow),
 		toastTimer:  expireToast,
@@ -384,7 +386,7 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.loads == m.watchLoadsID {
 			hid := hostIDOrLocal(msg.hostID)
 			delete(m.watchLoads, repoStateKey(hid, msg.path))
-			if m.busy == "" {
+			if !m.isRepoBusy(hid, msg.path) {
 				m.setNotice("", msg.err)
 				m.repoCache.InvalidateRepo(repoStateKey(hid, msg.path))
 				if m.replaceRepoForHost(hid, msg.repo, false) && msg.err == nil && hid == m.activeHostID() && msg.path == m.active.repoPath() {
@@ -552,11 +554,16 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmd = tea.ExecProcess(msg.cmd, func(err error) tea.Msg { return lazygitExited{msg.path, err} })
 		}
 	case lazygitExited:
+		m.busy = ""
 		cmd = m.mutateHost(groveapp.LocalHostID, msg.path, "Refreshing repository…", nil, func(context.Context) ([]string, error) { return nil, msg.err })
 	case actionMsg:
-		m.busy = ""
 		hid := hostIDOrLocal(msg.hostID)
 		repoPath := defaultText(msg.repoPath, msg.repo.Path)
+		if repoPath != "" {
+			delete(m.repoBusy, repoStateKey(hid, repoPath))
+		} else {
+			m.busy = ""
+		}
 		if repoPath != "" {
 			m.repoCache.InvalidateRepo(repoStateKey(hid, repoPath))
 			if msg.write && hid == groveapp.LocalHostID {
@@ -616,7 +623,7 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if wasBusy == "" && m.busy != "" {
 		m.invalidateWatchLoads()
 	}
-	if m.busy == "" && m.toast.text != "" && !m.toast.armed && m.toastTimer != nil {
+	if m.activeBusy() == "" && m.toast.text != "" && !m.toast.armed && m.toastTimer != nil {
 		m.toast.armed = true
 		cmd = tea.Batch(cmd, m.toastTimer(m.toast.id))
 	}
@@ -648,7 +655,7 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 	case "q":
 		return m.quit()
 	case "o":
-		if m.busy == "" {
+		if m.activeBusy() == "" {
 			m.dialog = &dialog{kind: "open-in"}
 		}
 	case "ctrl+k", ":":
@@ -703,7 +710,7 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 	case "/":
 		m.searching = true
 	case "ctrl+r":
-		if m.busy != "" {
+		if m.anyBusy() {
 			return nil
 		}
 		m.busy = "Scanning repositories…"
@@ -732,13 +739,13 @@ func (m *app) key(key tea.KeyMsg) tea.Cmd {
 		if k == "R" && m.focus == paneWorkspaces && (m.current().isHost() || m.current().isHostStatus()) {
 			return m.workspaceKey(k)
 		}
-		if m.busy != "" || m.active.target() == "" {
+		if m.activeBusy() != "" || m.active.target() == "" {
 			return nil
 		}
 		return m.repoKey(k)
 	case "K":
 		if m.canSkipOperation() && !(m.focus == paneStage && m.stage.focus == stageDiff && m.stage.showTable()) {
-			if m.busy != "" || m.active.target() == "" {
+			if m.activeBusy() != "" || m.active.target() == "" {
 				return nil
 			}
 			return m.repoKey(k)
@@ -1222,6 +1229,9 @@ func (m *app) batchTargets(targets []batchHostTarget, pull bool) tea.Cmd {
 		m.setNotice("No online repositories to sync.", nil)
 		return nil
 	}
+	if m.anyBusy() {
+		return nil
+	}
 	if len(resolved) == 1 {
 		return m.batchForHost(resolved[0].hostID, resolved[0].paths, pull)
 	}
@@ -1266,6 +1276,9 @@ func (m *app) batchForHost(hostID string, paths []string, pull bool) tea.Cmd {
 		m.setNotice("No matching repositories.", nil)
 		return nil
 	}
+	if m.anyBusy() {
+		return nil
+	}
 	hid := hostIDOrLocal(hostID)
 	svc := m.servicesForHost(hid)
 	if svc == nil || svc.Workspace == nil {
@@ -1300,6 +1313,9 @@ func listenFetch(stream <-chan model.Event) tea.Cmd {
 }
 
 func (m *app) lazygit() tea.Cmd {
+	if m.anyBusy() {
+		return nil
+	}
 	if m.isRemoteHost(m.activeHostID()) {
 		m.setNotice("lazygit is only available for local repositories.", nil)
 		return nil
@@ -1353,14 +1369,48 @@ func (m *app) mutate(repoPath, label string, origin *dialog, run func(context.Co
 	return m.mutateHost(hid, repoPath, label, origin, run)
 }
 
+func (m *app) activeBusy() string {
+	if m.busy != "" {
+		return m.busy
+	}
+	if repoPath := m.active.repoPath(); repoPath != "" {
+		return m.repoBusy[repoStateKey(m.activeHostID(), repoPath)]
+	}
+	return ""
+}
+
+func (m *app) isRepoBusy(hostID, repoPath string) bool {
+	if m.busy != "" {
+		return true
+	}
+	if repoPath == "" {
+		return false
+	}
+	return m.repoBusy[repoStateKey(hostIDOrLocal(hostID), repoPath)] != ""
+}
+
+func (m *app) anyBusy() bool {
+	return m.busy != "" || len(m.repoBusy) > 0
+}
+
 func (m *app) mutateHost(hostID, repoPath, label string, origin *dialog, run func(context.Context) ([]string, error)) tea.Cmd {
 	hid := hostIDOrLocal(hostID)
+	if m.isRepoBusy(hid, repoPath) {
+		return nil
+	}
 	svc := m.servicesForHost(hid)
 	if svc == nil || svc.Workspace == nil {
 		m.setNotice("Host "+m.hostDisplayName(hid)+" is offline.", nil)
 		return nil
 	}
-	m.busy = label
+	if repoPath != "" {
+		if m.repoBusy == nil {
+			m.repoBusy = make(map[string]string)
+		}
+		m.repoBusy[repoStateKey(hid, repoPath)] = label
+	} else {
+		m.busy = label
+	}
 	ctx, ws := m.ctx, svc.Workspace
 	isWrite := run != nil
 	return func() tea.Msg {
@@ -2339,6 +2389,9 @@ func (m *app) workspaceKey(k string) tea.Cmd {
 		m.openHostScopePicker()
 	case "r":
 		if row.isHost() || row.isHostStatus() {
+			if hid == groveapp.LocalHostID && m.anyBusy() {
+				return nil
+			}
 			return m.refreshHost(hid)
 		}
 	case "R":
@@ -2357,7 +2410,7 @@ func (m *app) workspaceKey(k string) tea.Cmd {
 		}
 		m.rebuildRows()
 	case "f":
-		if m.busy == "" {
+		if m.activeBusy() == "" {
 			if row.isHost() {
 				return m.fetchHost(hid)
 			}

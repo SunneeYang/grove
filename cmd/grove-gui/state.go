@@ -59,6 +59,17 @@ type silentRefreshState struct {
 	forceReload bool
 }
 
+type repoOpState struct {
+	message     string
+	cancel      context.CancelFunc
+	syncRunning bool
+	committing  bool
+	pushing     bool
+	lfsBusy     bool
+	maintenance bool
+	scanning    bool
+}
+
 type Controller struct {
 	mu                    sync.Mutex
 	vm                    views.ViewModel
@@ -89,7 +100,10 @@ type Controller struct {
 
 	ctx               context.Context
 	cancel            context.CancelFunc
-	opCancel          context.CancelFunc
+	globalBusy        string
+	globalScanning    bool
+	globalOpCancel    context.CancelFunc
+	repoOps           map[string]*repoOpState
 	toastTimer        *time.Timer
 	toastID           uint64
 	lastActionToastID uint64
@@ -217,6 +231,7 @@ func newControllerWithServices(cfg *config.Config, bus *eventbus.Bus, svcs *app.
 		dirtyChanged:    make(chan struct{}, 1),
 		healthStatus:    make(map[string]model.HealthStatus),
 		silentRefreshes: make(map[string]silentRefreshState),
+		repoOps:         make(map[string]*repoOpState),
 		vm: views.ViewModel{
 			CollapsedHosts: collapsedHosts, CollapsedGroups: collapsedGroups, ExpandedRepos: make(map[string]bool),
 			MiddleTab:    views.TabHistory,
@@ -474,7 +489,7 @@ func (c *Controller) syncHostReposLocked(hostID string, repos []model.RepoSummar
 		c.repos = repos
 		c.reposVersion++
 		if c.watcher != nil {
-			c.watcher.QueueRepos(c.repos, c.vm.Scanning)
+			c.watcher.QueueRepos(c.repos, c.globalScanning)
 		}
 		c.syncLocalHostStateLocked(true, false, false)
 	} else {
@@ -1352,7 +1367,7 @@ func operationStateEqual(a, b model.RepoOperationState) bool {
 
 func (c *Controller) OnWindowFocus() {
 	c.update(func() bool {
-		if c.vm.OnboardingOpen || c.vm.Scanning {
+		if c.vm.OnboardingOpen || c.globalScanning {
 			return false
 		}
 		if c.vm.BusyMessage != "" {
@@ -1382,7 +1397,7 @@ func (c *Controller) refreshRepoSilentlyLocked(path string, fromFocus bool) {
 
 func (c *Controller) refreshHostRepoSilentlyLocked(hostID, path string, fromFocus bool) {
 	hostID = cmp.Or(hostID, app.LocalHostID)
-	if path == "" || c.vm.BusyMessage != "" || c.vm.BatchRunning || c.repoOnHostLocked(hostID, path) == nil {
+	if path == "" || c.isRepoBusyLocked(hostID, path) || c.repoOnHostLocked(hostID, path) == nil {
 		return
 	}
 	srKey := views.HostScopedKey(hostID, path)
@@ -1547,8 +1562,17 @@ func (c *Controller) refresh(all bool) {
 func (c *Controller) refreshLocked(all bool) bool {
 	path := c.vm.SelectedRepoPath
 	hostID := c.selectedHostIDLocked()
-	if c.vm.OnboardingOpen || c.vm.BusyMessage != "" || (!all && path == "") {
+	if c.vm.OnboardingOpen {
 		return false
+	}
+	if all {
+		if c.globalBusy != "" || c.vm.BatchRunning || len(c.repoOps) > 0 {
+			return false
+		}
+	} else {
+		if path == "" || c.isRepoBusyLocked(hostID, path) {
+			return false
+		}
 	}
 	targetHostID := hostID
 	if all {
@@ -1558,13 +1582,19 @@ func (c *Controller) refreshLocked(all bool) bool {
 	if targetSvcs == nil || targetSvcs.Workspace == nil {
 		return false
 	}
-	c.vm.Scanning, c.vm.BusyMessage = true, "Refreshing repository…"
+	var opKey string
+	var op *repoOpState
 	if all {
-		c.vm.BusyMessage = "Scanning repositories…"
+		c.globalScanning = true
+		c.globalBusy = "Scanning repositories…"
 		c.invalidateWorktreeCacheLocked("", "")
 	} else {
+		opKey = views.HostScopedKey(targetHostID, path)
+		op = &repoOpState{message: "Refreshing repository…", scanning: true}
+		c.repoOps[opKey] = op
 		c.invalidateWorktreeCacheLocked(targetHostID, path)
 	}
+	c.syncSelectedBusyLocked()
 	ws := targetSvcs.Workspace
 	if all && c.remoteMgr != nil {
 		for _, snap := range c.hostSnapshots {
@@ -1701,7 +1731,14 @@ func (c *Controller) refreshLocked(all bool) bool {
 		}
 		cached := ws.GetCached()
 		c.change(func() {
-			c.vm.Scanning, c.vm.BusyMessage, c.vm.LastScanAt = false, "", time.Now()
+			if all {
+				c.globalScanning = false
+				c.globalBusy = ""
+			} else if c.repoOps[opKey] == op {
+				delete(c.repoOps, opKey)
+			}
+			c.vm.LastScanAt = time.Now()
+			c.syncSelectedBusyLocked()
 			if all {
 				c.invalidateWorktreeCacheLocked("", "")
 			} else {
@@ -1748,9 +1785,8 @@ func (c *Controller) refreshLocked(all bool) bool {
 					c.loadHealthLocked()
 				}
 			}
-			if c.pendingRescan {
+			if c.pendingRescan && c.refreshLocked(true) {
 				c.pendingRescan = false
-				c.refreshLocked(true)
 			}
 		})
 	})
@@ -1758,19 +1794,22 @@ func (c *Controller) refreshLocked(all bool) bool {
 }
 
 func (c *Controller) refreshAfterFocusLocked(refreshed []string) {
-	focus := c.pendingFocus
-	c.pendingFocus = nil
 	if c.pendingRescan {
-		c.pendingRescan = false
-		c.refreshLocked(true)
+		if c.refreshLocked(true) {
+			c.pendingRescan = false
+			c.pendingFocus = nil
+		}
 		return
 	}
-	if focus != nil {
+	if focus := c.pendingFocus; focus != nil {
 		path := *focus
-		if path == c.vm.SelectedRepoPath && !slices.Contains(refreshed, path) {
-			c.refreshRepoSilentlyLocked(path, true)
+		if !c.isRepoBusyLocked(c.selectedHostIDLocked(), path) {
+			c.pendingFocus = nil
+			if path == c.vm.SelectedRepoPath && !slices.Contains(refreshed, path) {
+				c.refreshRepoSilentlyLocked(path, true)
+			}
+			c.scanOnFocusLocked()
 		}
-		c.scanOnFocusLocked()
 	}
 }
 
@@ -1834,6 +1873,7 @@ func (c *Controller) setHostTargetLocked(hostID string, repo *model.RepoSummary,
 	if repo != nil {
 		c.vm.SelectedRepoPath, c.vm.SelectedWorktree = repo.Path, findWorktree(repo, worktreePath)
 	}
+	c.syncSelectedBusyLocked()
 	c.vm.Changes = nil
 	c.vm.StagedChangeCount = 0
 	c.vm.ChangesRevision++
@@ -3193,45 +3233,116 @@ func (c *Controller) dispatchRecoveryAction(hostID, worktreePath, targetBranch, 
 	}
 }
 
+func (c *Controller) selectedRepoOpKeyLocked() string {
+	repo := cmp.Or(c.vm.SelectedRepoPath, c.vm.SelectedWorktreePath)
+	if repo == "" {
+		return ""
+	}
+	return views.HostScopedKey(c.selectedHostIDLocked(), repo)
+}
+
+func (c *Controller) isRepoBusyLocked(hostID, repoPath string) bool {
+	if c.globalBusy != "" || c.vm.BatchRunning {
+		return true
+	}
+	if repoPath == "" {
+		return false
+	}
+	return c.repoOps[views.HostScopedKey(cmp.Or(hostID, app.LocalHostID), repoPath)] != nil
+}
+
+func (c *Controller) syncSelectedBusyLocked() {
+	if c.globalBusy != "" {
+		c.vm.BusyMessage = c.globalBusy
+		c.vm.Scanning = c.globalScanning
+		c.vm.SyncRunning = false
+		c.vm.Committing = false
+		c.vm.Pushing = false
+		c.vm.LFSBusy = false
+		c.vm.LFSBusyMessage = ""
+		c.vm.MaintenanceRunning = false
+		return
+	}
+	op := c.repoOps[c.selectedRepoOpKeyLocked()]
+	if op == nil {
+		c.vm.BusyMessage = ""
+		c.vm.Scanning = false
+		c.vm.SyncRunning = false
+		c.vm.Committing = false
+		c.vm.Pushing = false
+		c.vm.LFSBusy = false
+		c.vm.LFSBusyMessage = ""
+		c.vm.MaintenanceRunning = false
+		return
+	}
+	c.vm.BusyMessage = op.message
+	c.vm.Scanning = op.scanning
+	c.vm.SyncRunning = op.syncRunning
+	c.vm.Committing = op.committing
+	c.vm.Pushing = op.pushing
+	c.vm.LFSBusy = op.lfsBusy
+	if op.lfsBusy {
+		c.vm.LFSBusyMessage = op.message
+	} else {
+		c.vm.LFSBusyMessage = ""
+	}
+	c.vm.MaintenanceRunning = op.maintenance
+}
+
 func (c *Controller) cancelOperation() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.opCancel != nil && (c.vm.SyncRunning || c.vm.BatchRunning) {
-		c.opCancel()
+	if c.vm.BatchRunning && c.globalOpCancel != nil {
+		c.globalOpCancel()
+		return
+	}
+	if op := c.repoOps[c.selectedRepoOpKeyLocked()]; op != nil && op.cancel != nil && op.syncRunning {
+		op.cancel()
 	}
 }
 
 func (c *Controller) canWriteLocked() bool {
-	return c.vm.BusyMessage == "" && c.vm.SelectedWorktreePath != ""
+	if c.vm.SelectedWorktreePath == "" {
+		return false
+	}
+	return !c.isRepoBusyLocked(c.selectedHostIDLocked(), cmp.Or(c.vm.SelectedRepoPath, c.vm.SelectedWorktreePath))
 }
 
 // A write may partially succeed even when a service returns an error. Always
 // refresh its repository, and only reload panes that still show that repository.
 func (c *Controller) writeLocked(target, message string, work func(context.Context) error, complete func(error)) {
+	c.writeWithFlagsLocked(target, message, repoOpState{}, work, complete)
+}
+
+func (c *Controller) writeWithFlagsLocked(target, message string, flags repoOpState, work func(context.Context) error, complete func(error)) {
 	repo := c.vm.SelectedRepoPath
-	c.runWorkLocked(target, message, repo, false, work, complete)
+	c.runWorkLocked(target, message, repo, false, flags, work, complete)
 }
 
 func (c *Controller) writeChangesLocked(target, message string, work func(context.Context) error, complete func(error)) {
 	repo := c.vm.SelectedRepoPath
-	c.runWorkLocked(target, message, repo, !c.vm.OperationState.InProgress && !c.vm.OperationState.HasConflicts, work, complete)
+	c.runWorkLocked(target, message, repo, !c.vm.OperationState.InProgress && !c.vm.OperationState.HasConflicts, repoOpState{}, work, complete)
 }
 
 func (c *Controller) runLocked(target, message, refreshRepo string, work func(context.Context) error, complete func(error)) {
-	c.runWorkLocked(target, message, refreshRepo, false, work, complete)
+	c.runWorkLocked(target, message, refreshRepo, false, repoOpState{}, work, complete)
 }
 
-func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesOnly bool, work func(context.Context) error, complete func(error)) {
+func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesOnly bool, flags repoOpState, work func(context.Context) error, complete func(error)) {
 	c.stopPrefetchLocked()
-	c.vm.BusyMessage = message
 	ctx, cancel := context.WithCancel(c.ctx)
-	c.opCancel = cancel
 	hostID := c.selectedHostIDLocked()
 	svcs := c.servicesForHost(hostID)
 	cacheRepo := refreshRepo
 	if cacheRepo == "" {
 		cacheRepo = target
 	}
+	opKey := views.HostScopedKey(hostID, cacheRepo)
+	op := &flags
+	op.message = message
+	op.cancel = cancel
+	c.repoOps[opKey] = op
+	c.syncSelectedBusyLocked()
 	if changesOnly {
 		c.invalidateWorktreeChangesLocked(hostID, cacheRepo)
 	} else {
@@ -3254,8 +3365,10 @@ func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesO
 		}
 		if refreshRepo == "" {
 			c.change(func() {
-				c.opCancel = nil
-				c.vm.BusyMessage = ""
+				if c.repoOps[opKey] == op {
+					delete(c.repoOps, opKey)
+				}
+				c.syncSelectedBusyLocked()
 				if changesOnly {
 					c.invalidateWorktreeChangesLocked(hostID, cacheRepo)
 				} else {
@@ -3322,8 +3435,10 @@ func (c *Controller) runWorkLocked(target, message, refreshRepo string, changesO
 			repos = ws.GetCached()
 		}
 		c.change(func() {
-			c.opCancel = nil
-			c.vm.BusyMessage = ""
+			if c.repoOps[opKey] == op {
+				delete(c.repoOps, opKey)
+			}
+			c.syncSelectedBusyLocked()
 			if !reloadedEarly {
 				if changesOnly {
 					c.invalidateWorktreeChangesLocked(hostID, cacheRepo)
@@ -3375,7 +3490,7 @@ func (c *Controller) batch(group, operation string) {
 
 func (c *Controller) batchHost(hostID, group, operation string) {
 	c.update(func() bool {
-		if c.vm.BusyMessage != "" {
+		if c.globalBusy != "" || c.vm.BatchRunning || len(c.repoOps) > 0 {
 			return false
 		}
 		type hostTarget struct {
@@ -3432,12 +3547,13 @@ func (c *Controller) batchHost(hostID, group, operation string) {
 		c.batchStarted = time.Now()
 		c.vm.BatchRunning, c.vm.LastBatch = true, nil
 		c.vm.BatchProgress = &model.BatchProgress{Operation: operation, Total: totalPaths}
-		c.vm.BusyMessage = "Fetching repositories…"
+		c.globalBusy = "Fetching repositories…"
 		if operation == "pull" {
-			c.vm.BusyMessage = "Pulling repositories…"
+			c.globalBusy = "Pulling repositories…"
 		}
 		ctx, cancel := context.WithCancel(c.ctx)
-		c.opCancel = cancel
+		c.globalOpCancel = cancel
+		c.syncSelectedBusyLocked()
 		c.startLocked(func() {
 			defer cancel()
 			type hostOutcome struct {
@@ -3487,7 +3603,7 @@ func (c *Controller) batchHost(hostID, group, operation string) {
 			}
 			err := errors.Join(errs...)
 			c.change(func() {
-				c.opCancel = nil
+				c.globalOpCancel = nil
 				reloadedSelected := false
 				for _, o := range outcomes {
 					for _, repo := range o.paths {
@@ -3500,7 +3616,8 @@ func (c *Controller) batchHost(hostID, group, operation string) {
 						reloadedSelected = true
 					}
 				}
-				c.vm.BatchRunning, c.vm.BusyMessage = false, ""
+				c.vm.BatchRunning, c.globalBusy = false, ""
+				c.syncSelectedBusyLocked()
 				c.vm.BatchProgress = &model.BatchProgress{Operation: operation, Completed: len(merged.Items), Total: totalPaths}
 				c.vm.LastBatch = &merged
 				if reloadedSelected {
@@ -3821,10 +3938,11 @@ func (c *Controller) commitAndPush() {
 
 func (c *Controller) commitWithPush(pushAfter bool) {
 	c.update(func() bool {
-		if !c.vm.CanCommit() {
+		if !c.canWriteLocked() || !c.vm.CanCommit() {
 			return false
 		}
 		target := c.vm.SelectedWorktreePath
+		opKey := views.HostScopedKey(c.selectedHostIDLocked(), cmp.Or(c.vm.SelectedRepoPath, target))
 		opts := diff.CommitOptions{Message: c.vm.CommitMessage, Amend: c.vm.Amend}
 		subjectEdit, descriptionEdit := c.vm.InputEdits.CommitSubject, c.vm.InputEdits.CommitDescription
 		clearDraftLocked := func() {
@@ -3838,9 +3956,8 @@ func (c *Controller) commitWithPush(pushAfter bool) {
 		if svcs == nil || svcs.Diff == nil {
 			return false
 		}
-		c.vm.Committing = true
 		committed, pushed := false, false
-		c.writeLocked(target, "Committing…", func(ctx context.Context) error {
+		c.writeWithFlagsLocked(target, "Committing…", repoOpState{committing: true}, func(ctx context.Context) error {
 			if _, err := svcs.Diff.Commit(ctx, target, opts); err != nil {
 				return err
 			}
@@ -3850,12 +3967,15 @@ func (c *Controller) commitWithPush(pushAfter bool) {
 			}
 			shouldPush := false
 			c.change(func() {
-				c.vm.Committing = false
 				clearDraftLocked()
-				if c.vm.SelectedWorktreePath == target {
-					shouldPush = true
-					c.vm.Pushing, c.vm.SyncRunning = true, true
-					c.vm.BusyMessage = "Pushing…"
+				if op := c.repoOps[opKey]; op != nil {
+					op.committing = false
+					if c.vm.SelectedWorktreePath == target {
+						shouldPush = true
+						op.pushing, op.syncRunning = true, true
+						op.message = "Pushing…"
+					}
+					c.syncSelectedBusyLocked()
 				}
 			})
 			if !shouldPush {
@@ -3865,7 +3985,6 @@ func (c *Controller) commitWithPush(pushAfter bool) {
 			_, err := svcs.Diff.Push(ctx, target, diff.PushOptions{})
 			return err
 		}, func(err error) {
-			c.vm.Committing, c.vm.Pushing, c.vm.SyncRunning = false, false, false
 			if committed && !pushAfter {
 				clearDraftLocked()
 			}
@@ -3896,12 +4015,10 @@ func (c *Controller) pushLocked() bool {
 	target := c.vm.SelectedWorktreePath
 	c.vm.PostPullNotice = nil
 	c.vm.RecoveryDialog = nil
-	c.vm.Pushing, c.vm.SyncRunning = true, true
-	c.writeLocked(target, "Pushing…", func(ctx context.Context) error {
+	c.writeWithFlagsLocked(target, "Pushing…", repoOpState{syncRunning: true, pushing: true}, func(ctx context.Context) error {
 		_, err := svcs.Diff.Push(ctx, target, diff.PushOptions{})
 		return err
 	}, func(err error) {
-		c.vm.Pushing, c.vm.SyncRunning = false, false
 		if err == nil {
 			c.toastLocked(views.ToastSuccess, "Branch pushed.")
 		}
@@ -4006,19 +4123,18 @@ func (c *Controller) runMaintenance() {
 			return false
 		}
 		repo, id, opts := c.vm.SelectedRepoPath, c.healthModalID, c.vm.MaintenanceOpts
-		c.vm.MaintenanceRunning, c.vm.MaintenanceResult = true, nil
+		c.vm.MaintenanceResult = nil
 		c.maintenanceStarted, c.maintenanceModalID = time.Now(), id
 		refreshRepo := repo
 		if opts.DryRun {
 			refreshRepo = ""
 		}
 		var result *model.MaintenanceResult
-		c.runLocked(repo, "Running repository maintenance…", refreshRepo, func(ctx context.Context) error {
+		c.runWorkLocked(repo, "Running repository maintenance…", refreshRepo, false, repoOpState{maintenance: true}, func(ctx context.Context) error {
 			value, err := svcs.Health.RunMaintenance(ctx, repo, opts)
 			result = &value
 			return err
 		}, func(err error) {
-			c.vm.MaintenanceRunning = false
 			if c.vm.HealthModalOpen && c.healthModalID == id {
 				c.vm.MaintenanceResult = result
 				if !opts.DryRun {

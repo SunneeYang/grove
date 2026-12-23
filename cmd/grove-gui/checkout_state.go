@@ -95,8 +95,7 @@ func (c *Controller) runCheckoutLocked(d views.ActionDialog, saveStash, reapplyS
 	}
 	var outcome app.CheckoutOutcome
 	var guard views.ActionDialog
-	c.vm.SyncRunning = true
-	c.writeLocked(target, "Checking out…", func(ctx context.Context) error {
+	c.writeWithFlagsLocked(target, "Checking out…", repoOpState{syncRunning: true}, func(ctx context.Context) error {
 		var err error
 		outcome, err = app.ExecuteCheckout(ctx, services.Branch, services.Stash, services.Worktree, app.CheckoutRequest{
 			TargetPath:   target,
@@ -118,7 +117,6 @@ func (c *Controller) runCheckoutLocked(d views.ActionDialog, saveStash, reapplyS
 		}
 		return nil
 	}, func(err error) {
-		c.vm.SyncRunning = false
 		if c.vm.SelectedWorktreePath != target || (d.ID != 0 &&
 			(c.vm.ActionDialog == nil || c.vm.ActionDialog.ID != d.ID)) {
 			return

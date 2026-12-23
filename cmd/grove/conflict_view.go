@@ -211,7 +211,7 @@ func (m *app) conflictActionPrompt(file model.FileChange, resolution model.Confl
 }
 
 func (m *app) promptResolveConflict(file model.FileChange, resolution model.ConflictResolution) tea.Cmd {
-	if file.Path == "" || m.busy != "" {
+	if file.Path == "" || m.activeBusy() != "" {
 		return nil
 	}
 	title, desc, destructive, skipConfirm := m.conflictActionPrompt(file, resolution)

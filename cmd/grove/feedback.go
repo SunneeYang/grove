@@ -427,9 +427,10 @@ func (m *app) copyText(value, label string) tea.Cmd {
 
 func (m *app) statusSlot() string {
 	w := max(0, m.width*2/5)
+	busy := m.activeBusy()
 	switch {
-	case m.busy != "":
-		return m.styles.Brand.Background(tuiAccentSubtle).Render(" " + clip("⠋ "+terminalText(m.busy), max(0, w-2)) + " ")
+	case busy != "":
+		return m.styles.Brand.Background(tuiAccentSubtle).Render(" " + clip("⠋ "+terminalText(busy), max(0, w-2)) + " ")
 	case m.lastErr != nil:
 		suffix := " · [!] Details"
 		if len(m.lastErr.actions) > 0 {
@@ -505,7 +506,7 @@ func (m *app) refreshWatchedRepoHost(hostID, path string) tea.Cmd {
 	}
 	loadKey := repoStateKey(hid, path)
 	repos := m.hostReposSlice(hid)
-	if m.busy != "" || m.watchLoads[loadKey] ||
+	if m.isRepoBusy(hid, path) || m.watchLoads[loadKey] ||
 		!slices.ContainsFunc(repos, func(repo model.RepoSummary) bool { return repo.Path == path }) {
 		return nil
 	}

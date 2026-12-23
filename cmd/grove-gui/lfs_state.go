@@ -167,9 +167,9 @@ func (c *Controller) runLFS(message, success string, enabled bool, work func(con
 		}
 		lfsSvc := svcs.LFS
 		target, generation := vm.SelectedWorktreePath, c.lfsTargetGeneration
-		vm.LFSBusy, vm.LFSBusyMessage, vm.LFSOutput = true, message, ""
+		vm.LFSOutput = ""
 		var output string
-		c.writeLocked(target, message, func(ctx context.Context) error {
+		c.writeWithFlagsLocked(target, message, repoOpState{lfsBusy: true}, func(ctx context.Context) error {
 			var err error
 			output, err = work(ctx, lfsSvc, target)
 			return err
@@ -177,7 +177,7 @@ func (c *Controller) runLFS(message, success string, enabled bool, work func(con
 			if generation != c.lfsTargetGeneration {
 				return
 			}
-			vm.LFSBusy, vm.LFSBusyMessage, vm.LFSOutput = false, "", strings.TrimSpace(output)
+			vm.LFSOutput = strings.TrimSpace(output)
 			if err == nil {
 				if complete != nil {
 					complete()

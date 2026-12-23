@@ -1204,7 +1204,7 @@ func (m *app) refsKey(k string) tea.Cmd {
 		m.refIndex = index
 		return nil
 	}
-	if m.busy != "" {
+	if m.activeBusy() != "" {
 		return nil
 	}
 	r := rows[m.refIndex]

@@ -461,11 +461,11 @@ func (m *app) runPaletteAction(action paletteAction) tea.Cmd {
 		m.jumpFocus(paneStage)
 		return m.fileHistory()
 	case "refresh":
-		if m.busy == "" && m.active.target() != "" {
+		if m.activeBusy() == "" && m.active.target() != "" {
 			return m.mutate(m.active.repoPath(), "Refreshing repository…", nil, nil)
 		}
 	case "fetch":
-		if m.busy == "" && m.active.target() != "" {
+		if m.activeBusy() == "" && m.active.target() != "" {
 			return m.batch([]string{m.active.repoPath()}, false)
 		}
 	case "push":
@@ -474,7 +474,7 @@ func (m *app) runPaletteAction(action paletteAction) tea.Cmd {
 		}
 		return m.repoKey("P")
 	case "save-stash":
-		if m.busy == "" && m.active.target() != "" {
+		if m.activeBusy() == "" && m.active.target() != "" {
 			m.openStash("")
 		}
 	case "changes":

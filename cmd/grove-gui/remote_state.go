@@ -1769,7 +1769,7 @@ func (c *Controller) hideEntry(hostID, value string, isDir bool) {
 			c.repos = app.FilterVisibleRepos(app.LocalHostID, c.repos, &next)
 			c.reposVersion++
 			if c.watcher != nil {
-				c.watcher.QueueRepos(c.repos, c.vm.Scanning)
+				c.watcher.QueueRepos(c.repos, c.globalScanning)
 			}
 			c.syncLocalHostStateLocked(true, false, false)
 		}
