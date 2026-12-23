@@ -363,6 +363,7 @@ func initWorkflowRepoWithRemote(t *testing.T, runner *gitexec.Runner) (repo, rem
 	workflowGit(t, runner, repo, "init", "--initial-branch=main")
 	workflowGit(t, runner, repo, "config", "user.name", "Grove Test")
 	workflowGit(t, runner, repo, "config", "user.email", "grove@example.com")
+	workflowGit(t, runner, repo, "config", "core.autocrlf", "false")
 	writeWorkflowFile(t, repo, "shared.txt", "initial\n")
 	workflowGit(t, runner, repo, "add", "shared.txt")
 	workflowGit(t, runner, repo, "commit", "-m", "initial commit")

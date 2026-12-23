@@ -1889,7 +1889,7 @@ func TestFontAdjustmentPersistsLatestAndResets(t *testing.T) {
 	want := config.Default().UI
 	want.MonoFontSize = 15
 	want.FileTreeMode, want.ShowWorkspaceTree, want.ShowRepoNav = false, false, false
-	want.NewBranchCheckout, want.CreateWorktreeNewBranch = false, false
+	want.StashSwitchReapply, want.NewBranchCheckout, want.CreateWorktreeNewBranch = false, false, false
 	want.GitFlowFinishDeleteBranch, want.GitFlowFinishCreateTag = false, false
 	if err != nil || got.UI != want {
 		t.Fatalf("saved fonts = %+v, %v", got, err)
