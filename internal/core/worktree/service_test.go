@@ -275,3 +275,33 @@ func TestListConcurrentBatchMergeAndSafeRemoveSingleTarget(t *testing.T) {
 		t.Fatalf("merged branch was not deleted: %q", got)
 	}
 }
+
+func TestListSkipsInitializingWorktreeDirtyCheck(t *testing.T) {
+	ctx, _, svc, git, repo := newTestRepo(t, "main")
+
+	initPath := filepath.Join(filepath.Dir(repo), "wt-initializing")
+	git(repo, "worktree", "add", "-b", "init-branch", "--", initPath)
+	writeTestFile(t, filepath.Join(initPath, "untracked.txt"))
+	// Simulate an in-progress `git worktree add` lock reason ("initializing").
+	git(repo, "worktree", "lock", "--reason", "initializing", "--", initPath)
+
+	manualPath := filepath.Join(filepath.Dir(repo), "wt-manual-lock")
+	git(repo, "worktree", "add", "-b", "manual-branch", "--", manualPath)
+	writeTestFile(t, filepath.Join(manualPath, "untracked.txt"))
+	git(repo, "worktree", "lock", "--reason", "manual reason", "--", manualPath)
+
+	list, err := svc.List(gitexec.WithBackground(ctx), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPath := make(map[string]model.WorktreeInfo, len(list))
+	for _, info := range list {
+		byPath[info.Path] = info
+	}
+	if got := byPath[initPath]; !got.Locked || got.IsDirty {
+		t.Fatalf("initializing worktree should skip dirty check: %+v", got)
+	}
+	if got := byPath[manualPath]; !got.Locked || !got.IsDirty {
+		t.Fatalf("manually locked worktree should still report dirty: %+v", got)
+	}
+}

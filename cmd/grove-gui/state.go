@@ -1443,7 +1443,7 @@ func (c *Controller) refreshHostRepoSilentlyLocked(hostID, path string, fromFocu
 		)
 		bgCtx := gitexec.WithBackground(c.ctx)
 		reads.Go(func() {
-			refreshed, refreshErr = ws.RefreshRepo(bgCtx, path)
+			refreshed, refreshErr = ws.RefreshRepo(workspace.WithSharedScanCache(bgCtx), path)
 		})
 		reads.Go(func() {
 			operation, operationErr = branchSvc.OperationState(bgCtx, opTarget)

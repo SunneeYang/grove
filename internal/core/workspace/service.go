@@ -30,6 +30,8 @@ const (
 	ToolTerminal ExternalTool = "terminal"
 	ToolFinder   ExternalTool = "finder"
 	ToolLazygit  ExternalTool = "lazygit"
+
+	maxBackgroundScanWorkers = 4
 )
 
 type RepoLocation struct {
@@ -39,18 +41,35 @@ type RepoLocation struct {
 }
 
 type Service struct {
-	runner *gitexec.Runner
-	cfg    *config.Config
-	bus    *eventbus.Bus
-	wt     *worktree.Service
+	runner     *gitexec.Runner
+	cfg        *config.Config
+	bus        *eventbus.Bus
+	wt         *worktree.Service
+	instanceID string
+
+	inFlightMu sync.Mutex
+	inFlight   map[string]*inFlightScan
 
 	mu         sync.RWMutex
 	cache      map[string]model.RepoSummary
 	groupOrder []string
+
+	// Test hooks for isolating cross-process scan cache tests.
+	scanCacheDirOverride string
+	scanCacheTTLOverride time.Duration
+	clock                func() time.Time
 }
 
 func NewService(runner *gitexec.Runner, cfg *config.Config, bus *eventbus.Bus, wt *worktree.Service) *Service {
-	return &Service{runner: runner, cfg: cfg, bus: bus, wt: wt, cache: make(map[string]model.RepoSummary)}
+	return &Service{
+		runner:     runner,
+		cfg:        cfg,
+		bus:        bus,
+		wt:         wt,
+		instanceID: nextServiceInstanceID(),
+		inFlight:   make(map[string]*inFlightScan),
+		cache:      make(map[string]model.RepoSummary),
+	}
 }
 
 func (s *Service) Discover(ctx context.Context) ([]RepoLocation, error) {
@@ -296,7 +315,7 @@ func (s *Service) ScanAll(ctx context.Context) (_ []model.RepoSummary, err error
 	scanCtx, cancelScan := context.WithCancel(bgCtx)
 	defer cancelScan()
 
-	workers := max(1, s.cfg.ScanConcurrency)
+	workers := min(maxBackgroundScanWorkers, max(1, s.cfg.ScanConcurrency))
 	ch := make(chan RepoLocation, max(16, workers*2))
 	var walkErr error
 	var walkDone sync.WaitGroup
@@ -328,7 +347,7 @@ func (s *Service) ScanAll(ctx context.Context) (_ []model.RepoSummary, err error
 				if scanCtx.Err() != nil {
 					return
 				}
-				repo, _ := s.scan(scanCtx, loc)
+				repo, _ := s.scanWithCache(scanCtx, loc)
 				if scanCtx.Err() == nil {
 					mu.Lock()
 					repos = append(repos, repo)
@@ -378,7 +397,7 @@ func (s *Service) RefreshRepo(ctx context.Context, repoPath string) (model.RepoS
 			}
 		}
 	}
-	repo, err := s.scan(ctx, loc)
+	repo, err := s.scanWithCache(ctx, loc)
 	if ctx.Err() == nil {
 		s.update(repo)
 	}

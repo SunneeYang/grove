@@ -440,6 +440,8 @@ interface PendingWebviewRpc {
 interface ManagedWebview {
   webview: vscode.Webview;
   pendingByLocalId: Map<string, PendingWebviewRpc>;
+  isVisible: () => boolean;
+  pendingRepoChanges: Map<string, { repoPath: string; hostId?: string }>;
   dispose(): void;
 }
 
@@ -471,11 +473,15 @@ export class WorkbenchManager {
     tab: 'hosts',
     mode: 'settings',
   };
-  private readonly lensPanels = new Map<string, vscode.WebviewPanel>();
+  private readonly lensPanels = new Map<
+    string,
+    { panel: vscode.WebviewPanel; repoPath: string; hostId?: string }
+  >();
   private readonly activeWebviews = new Set<ManagedWebview>();
   private readonly pendingRpcs = new Map<string, PendingWebviewRpc>();
   private rpcSeq = 0;
   private currentContext: ActiveRepoContext = { repoPath: '', worktreePath: '', repoName: '' };
+  private windowFocused = true;
   private fileTreeMode = true;
   private persistedFileTreeMode = true;
   private stashSwitchReapply = true;
@@ -703,11 +709,19 @@ export class WorkbenchManager {
       'Grove Workbench',
       'workbench',
       () => this.currentContext.hostId,
+      () => panel.visible ?? true,
     );
+
+    const viewStateSub = panel.onDidChangeViewState?.(() => {
+      if ((panel.visible ?? true) && this.windowFocused) {
+        this.flushPendingRepoChanges(managed);
+      }
+    });
 
     panel.onDidDispose(() => {
       disposed = true;
       prefetchController.abort();
+      viewStateSub?.dispose();
       managed.dispose();
       if (this.workbenchPanel === panel) {
         this.workbenchPanel = null;
@@ -755,7 +769,7 @@ export class WorkbenchManager {
 
     const existing = this.lensPanels.get(key);
     if (existing) {
-      existing.reveal(vscode.ViewColumn.Active);
+      existing.panel.reveal(vscode.ViewColumn.Active);
       return;
     }
 
@@ -783,7 +797,7 @@ export class WorkbenchManager {
       },
     );
     panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'media', 'grove-icon.png');
-    this.lensPanels.set(key, panel);
+    this.lensPanels.set(key, { panel, repoPath: target.repoPath, hostId: target.hostId });
 
     const managed = this.bindWebview(
       panel.webview,
@@ -803,9 +817,17 @@ export class WorkbenchManager {
       title,
       viewKind,
       () => target.hostId,
+      () => panel.visible ?? true,
     );
 
+    const viewStateSub = panel.onDidChangeViewState?.(() => {
+      if ((panel.visible ?? true) && this.windowFocused) {
+        this.flushPendingRepoChanges(managed);
+      }
+    });
+
     panel.onDidDispose(() => {
+      viewStateSub?.dispose();
       managed.dispose();
       this.lensPanels.delete(key);
     });
@@ -920,12 +942,16 @@ export class WorkbenchManager {
     title: string,
     viewKind: ViewKind,
     getPanelHostId?: () => string | undefined,
+    isVisible: () => boolean = () => true,
   ): ManagedWebview {
     const pendingByLocalId = new Map<string, PendingWebviewRpc>();
+    const pendingRepoChanges = new Map<string, { repoPath: string; hostId?: string }>();
     let messageSub: vscode.Disposable = { dispose: () => {} };
     const managed: ManagedWebview = {
       webview,
       pendingByLocalId,
+      isVisible,
+      pendingRepoChanges,
       dispose: () => {
         messageSub.dispose();
         for (const entry of pendingByLocalId.values()) {
@@ -936,6 +962,7 @@ export class WorkbenchManager {
           this.sidecar.cancelRequest(entry.hostId);
         }
         pendingByLocalId.clear();
+        pendingRepoChanges.clear();
         this.activeWebviews.delete(managed);
       },
     };
@@ -957,12 +984,49 @@ export class WorkbenchManager {
     return managed;
   }
 
+  setWindowFocused(focused: boolean): void {
+    if (this.windowFocused === focused) {
+      return;
+    }
+    this.windowFocused = focused;
+    if (focused) {
+      for (const managed of this.activeWebviews) {
+        if (managed.isVisible()) {
+          this.flushPendingRepoChanges(managed);
+        }
+      }
+    }
+  }
+
+  isRepoInVisiblePanel(repoPath: string, hostId?: string): boolean {
+    if (!repoPath) {
+      return false;
+    }
+    const targetHost = normalizeHostId(hostId);
+    if (
+      this.workbenchPanel &&
+      (this.workbenchPanel.visible ?? true) &&
+      normalizeHostId(this.currentContext.hostId) === targetHost &&
+      (this.currentContext.repoPath === repoPath || this.currentContext.worktreePath === repoPath)
+    ) {
+      return true;
+    }
+    for (const entry of this.lensPanels.values()) {
+      if (
+        (entry.panel.visible ?? true) &&
+        normalizeHostId(entry.hostId) === targetHost &&
+        entry.repoPath === repoPath
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   broadcastRepoChanged(repoPath: string, hostId?: string): void {
-    this.broadcast({
-      type: 'repoChanged',
-      path: repoPath,
-      ...(isRemoteHostId(hostId) ? { hostId } : {}),
-    });
+    for (const managed of this.activeWebviews) {
+      this.deliverOrDeferRepoChanged(managed, repoPath, hostId);
+    }
   }
 
   /**
@@ -975,10 +1039,38 @@ export class WorkbenchManager {
       if (managed.webview === skip) {
         continue;
       }
+      this.deliverOrDeferRepoChanged(managed, repoPath, hostId);
+    }
+  }
+
+  private deliverOrDeferRepoChanged(
+    managed: ManagedWebview,
+    repoPath: string,
+    hostId?: string,
+  ): void {
+    if (this.windowFocused && managed.isVisible()) {
       this.postToWebview(managed.webview, {
         type: 'repoChanged',
         path: repoPath,
         ...(isRemoteHostId(hostId) ? { hostId } : {}),
+      });
+      return;
+    }
+    const key = `${normalizeHostId(hostId)}\0${repoPath}`;
+    managed.pendingRepoChanges.set(key, { repoPath, hostId });
+  }
+
+  private flushPendingRepoChanges(managed: ManagedWebview): void {
+    if (managed.pendingRepoChanges.size === 0) {
+      return;
+    }
+    const pending = [...managed.pendingRepoChanges.values()];
+    managed.pendingRepoChanges.clear();
+    for (const item of pending) {
+      this.postToWebview(managed.webview, {
+        type: 'repoChanged',
+        path: item.repoPath,
+        ...(isRemoteHostId(item.hostId) ? { hostId: item.hostId } : {}),
       });
     }
   }
@@ -1009,8 +1101,8 @@ export class WorkbenchManager {
     this.sidecar.off('peerServerChanged', this.handlePeerServerChanged);
     this.workbenchPanel?.dispose();
     this.settingsPanel?.dispose();
-    for (const panel of this.lensPanels.values()) {
-      panel.dispose();
+    for (const entry of this.lensPanels.values()) {
+      entry.panel.dispose();
     }
     this.lensPanels.clear();
     for (const managed of [...this.activeWebviews]) {

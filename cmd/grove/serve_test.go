@@ -2564,3 +2564,29 @@ func TestServePushRemoteAheadReturnsDiagnosis(t *testing.T) {
 		t.Fatalf("diagnosis actions = %+v, want pull_rebase + pull_merge", payload.Diagnosis.Actions)
 	}
 }
+
+func TestServeBackgroundScanAndRefresh(t *testing.T) {
+	w := newTestWorkspace(t)
+	client := startTestServe(t, w.configPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+
+	var scanRes struct {
+		Repos []model.RepoSummary `json:"repos"`
+	}
+	client.call("workspace.scan", map[string]any{"background": true}, &scanRes)
+	if len(scanRes.Repos) != 2 {
+		t.Fatalf("background workspace.scan returned %d repos, want 2", len(scanRes.Repos))
+	}
+
+	var refreshRes struct {
+		Repo model.RepoSummary `json:"repo"`
+	}
+	client.call("workspace.refreshRepo", map[string]any{"repoPath": w.dirty, "background": true}, &refreshRes)
+	if refreshRes.Repo.Path != w.dirty || refreshRes.Repo.StagedCount != 1 {
+		t.Fatalf("unexpected background refreshRepo: %+v", refreshRes.Repo)
+	}
+}

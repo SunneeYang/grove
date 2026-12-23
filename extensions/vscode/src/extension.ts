@@ -40,6 +40,7 @@ import {
   type FleetTreeNode,
 } from './fleetTree.js';
 import { registerGitFlowCommands } from './gitFlowCommands.js';
+import { RepoRefreshScheduler } from './refreshScheduler.js';
 import {
   GroveSidecar,
   resolveGroveBinary,
@@ -245,6 +246,9 @@ export function activate(context: vscode.ExtensionContext): void {
   let needsOnboarding = false;
   let configuredRoots: string[] = [];
   let initialScanCompleted = false;
+  let initialScanStarted = false;
+  let pendingInitialScan = false;
+  let windowFocused = vscode.window.state?.focused ?? true;
   let inFlightScan: Promise<{ ok: boolean; error?: string }> | null = null;
 
   const getWorkspaceFolderPaths = (): string[] =>
@@ -354,6 +358,9 @@ export function activate(context: vscode.ExtensionContext): void {
         );
       }
     }
+    if (!sameContext) {
+      refreshScheduler.flushRepoIfDeferred(ctx.repoPath, ctx.hostId);
+    }
   };
 
   const resolveTargetRepo = async (): Promise<ActiveRepoContext | undefined> => {
@@ -450,11 +457,18 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  const refreshSingleRepo = async (repoPath: string, hostId?: string): Promise<void> => {
+  const performRefreshSingleRepo = async (
+    repoPath: string,
+    hostId: string | undefined,
+    background: boolean,
+  ): Promise<void> => {
     try {
       const params: Record<string, unknown> = { repoPath };
       if (isRemoteHostId(hostId)) {
         params.hostId = hostId;
+      }
+      if (background) {
+        params.background = true;
       }
       const res = await sidecar.request<RepoSummary | { repo?: RepoSummary }>(
         'workspace.refreshRepo',
@@ -468,6 +482,28 @@ export function activate(context: vscode.ExtensionContext): void {
     } catch (err) {
       output.appendLine(`refreshRepo(${repoPath}) failed: ${String(err)}`);
     }
+  };
+
+  const refreshScheduler = new RepoRefreshScheduler({
+    runRefresh: performRefreshSingleRepo,
+    isRepoVisibleOrActive: (repoPath, hostId) => {
+      const hid = normalizeHostId(hostId);
+      if (
+        activeContext &&
+        normalizeHostId(activeContext.hostId) === hid &&
+        activeContext.repoPath === repoPath
+      ) {
+        return true;
+      }
+      return workbench.isRepoInVisiblePanel(repoPath, hostId);
+    },
+    initialFocused: windowFocused,
+    initialFleetVisible: treeView.visible ?? false,
+  });
+  context.subscriptions.push(refreshScheduler);
+
+  const refreshSingleRepo = async (repoPath: string, hostId?: string): Promise<void> => {
+    await refreshScheduler.refreshExplicit(repoPath, hostId);
   };
 
   const loadRemoteState = async (): Promise<void> => {
@@ -504,10 +540,13 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  const scanFleet = async (): Promise<{ ok: boolean; error?: string }> => {
+  const scanFleet = async (opts?: { background?: boolean }): Promise<{ ok: boolean; error?: string }> => {
+    initialScanStarted = true;
+    pendingInitialScan = false;
     if (inFlightScan) {
       return inFlightScan;
     }
+    const background = opts?.background === true;
     const run = (async (): Promise<{ ok: boolean; error?: string }> => {
       try {
         const fileTreeModeSeq = workbench.getFileTreeModeSeq();
@@ -543,7 +582,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 pinnedRepos?: string[];
                 hiddenEntries?: HiddenEntry[];
               }
-          >('workspace.scan'),
+          >('workspace.scan', background ? { background: true } : undefined),
         ]);
         const cfg =
           unwrapField<GroveConfig>(cfgRes, 'config') ??
@@ -667,6 +706,9 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   const openQuickPick = async (kind?: QuickPickKind): Promise<void> => {
+    if (pendingInitialScan && sidecar.currentState === 'ready') {
+      await scanFleet({ background: true });
+    }
     if (kind === 'repo') {
       await pickRepo();
       return;
@@ -924,6 +966,37 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   });
   context.subscriptions.push(workbench);
+  workbench.setWindowFocused(windowFocused);
+
+  const ensureInitialScan = (): void => {
+    if (pendingInitialScan && sidecar.currentState === 'ready') {
+      void scanFleet({ background: true });
+    }
+  };
+
+  if (typeof vscode.window.onDidChangeWindowState === 'function') {
+    context.subscriptions.push(
+      vscode.window.onDidChangeWindowState((state) => {
+        windowFocused = state.focused;
+        refreshScheduler.setWindowFocused(windowFocused);
+        workbench.setWindowFocused(windowFocused);
+        if (windowFocused) {
+          ensureInitialScan();
+        }
+      }),
+    );
+  }
+
+  if (typeof treeView.onDidChangeVisibility === 'function') {
+    context.subscriptions.push(
+      treeView.onDidChangeVisibility((e) => {
+        refreshScheduler.setFleetVisible(e.visible);
+        if (e.visible) {
+          ensureInitialScan();
+        }
+      }),
+    );
+  }
 
   const syncFromEditor = (editor: vscode.TextEditor | undefined): void => {
     if (!followActiveEditor || !editor || editor.document.uri.scheme !== 'file') {
@@ -961,7 +1034,12 @@ export function activate(context: vscode.ExtensionContext): void {
   sidecar.on('ready', () => {
     workbench.refreshResourceRoots();
     void loadToolchainBadge();
-    void scanFleet();
+    if (windowFocused || treeView.visible || initialScanStarted) {
+      void scanFleet({ background: true });
+    } else {
+      // Defer initial workspace.scan for background IDE windows until focused or shown.
+      pendingInitialScan = true;
+    }
   });
   sidecar.on('workspaceDiscovered', (repos: RepoSummary[]) => {
     if (fleet.allRepos.length === 0) {
@@ -984,7 +1062,7 @@ export function activate(context: vscode.ExtensionContext): void {
   sidecar.on('repoChanged', (repoPath: string, hostId?: string) => {
     workbench.broadcastRepoChanged(repoPath, hostId);
     const ownerPath = fleet.resolveOwningRepoPath(repoPath, hostId);
-    void refreshSingleRepo(ownerPath, hostId);
+    refreshScheduler.scheduleWatcher(ownerPath, hostId);
   });
   sidecar.on('hostsChanged', (hosts: HostSnapshot[]) => {
     fleet.setHosts(hosts);
@@ -1107,6 +1185,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand(
       'grove.openWorkbench',
       (arg?: ActiveRepoContext | FleetTreeNode) => {
+        ensureInitialScan();
         const ctx = extractContextArg(arg) ?? activeContext;
         if (ctx) {
           setActiveContext(ctx, false);
