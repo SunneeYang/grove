@@ -137,9 +137,14 @@ export interface MockWebviewPanel {
   title: string;
   iconPath?: Uri;
   webview: MockWebview;
+  visible: boolean;
   revealCount: number;
   disposed: boolean;
   reveal: (column?: ViewColumn) => void;
+  onDidChangeViewState: (listener: (e: { webviewPanel: MockWebviewPanel }) => void) => {
+    dispose: () => void;
+  };
+  setVisible: (visible: boolean) => void;
   onDidDispose: (listener: () => void) => { dispose: () => void };
   dispose: () => void;
 }
@@ -216,6 +221,7 @@ export const window = {
   ): MockWebviewPanel => {
     const msgEmitter = new EventEmitter<unknown>();
     const disposeEmitter = new EventEmitter<void>();
+    const viewStateEmitter = new EventEmitter<{ webviewPanel: MockWebviewPanel }>();
     const postedMessages: unknown[] = [];
 
     const webview: MockWebview = {
@@ -237,10 +243,19 @@ export const window = {
       viewType,
       title,
       webview,
+      visible: true,
       revealCount: 0,
       disposed: false,
       reveal: () => {
         panel.revealCount += 1;
+      },
+      onDidChangeViewState: viewStateEmitter.event,
+      setVisible: (visible: boolean) => {
+        if (panel.visible === visible) {
+          return;
+        }
+        panel.visible = visible;
+        viewStateEmitter.fire({ webviewPanel: panel });
       },
       onDidDispose: disposeEmitter.event,
       dispose: () => {
@@ -250,6 +265,7 @@ export const window = {
         panel.disposed = true;
         disposeEmitter.fire();
         msgEmitter.dispose();
+        viewStateEmitter.dispose();
         disposeEmitter.dispose();
       },
     };

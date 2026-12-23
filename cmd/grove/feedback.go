@@ -16,6 +16,7 @@ import (
 	"grove/internal/app/remotepath"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
+	"grove/internal/core/workspace"
 )
 
 type toast struct {
@@ -520,7 +521,7 @@ func (m *app) refreshWatchedRepoHost(hostID, path string) tea.Cmd {
 	m.watchLoads[loadKey] = true
 	ctx, ws, id := m.watchCtx, svc.Workspace, m.watchLoadsID
 	return func() tea.Msg {
-		repo, err := ws.RefreshRepo(gitexec.WithBackground(ctx), path)
+		repo, err := ws.RefreshRepo(workspace.WithSharedScanCache(gitexec.WithBackground(ctx)), path)
 		return watcherRefreshMsg{hostID: hid, path: path, loads: id, repo: repo, err: err}
 	}
 }

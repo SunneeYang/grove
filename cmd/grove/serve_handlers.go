@@ -61,7 +61,7 @@ func (s *serveServer) dispatch(ctx context.Context, method string, rawParams jso
 
 	// Workspace
 	case "workspace.scan":
-		return s.handleWorkspaceScan(ctx)
+		return s.handleWorkspaceScan(ctx, rawParams)
 	case "workspace.refreshRepo":
 		return s.handleWorkspaceRefreshRepo(ctx, rawParams)
 	case "workspace.addRoot":
@@ -343,7 +343,13 @@ func branchOpResponse(res model.BranchOpResult, err error) (any, error) {
 
 // --- Workspace ---
 
-func (s *serveServer) handleWorkspaceScan(ctx context.Context) (any, error) {
+func (s *serveServer) handleWorkspaceScan(ctx context.Context, raw json.RawMessage) (any, error) {
+	p, err := decodeParams[struct {
+		Background bool `json:"background"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
 	svc, cfg, _ := s.snapshotState()
 
 	discovered, err := svc.Workspace.Discover(ctx)
@@ -380,7 +386,11 @@ func (s *serveServer) handleWorkspaceScan(ctx context.Context) (any, error) {
 		}
 	}()
 
-	repos, err := svc.Workspace.ScanAll(ctx)
+	scanCtx := ctx
+	if p.Background {
+		scanCtx = workspace.WithSharedScanCache(ctx)
+	}
+	repos, err := svc.Workspace.ScanAll(scanCtx)
 	unsubscribe()
 	<-doneForward
 	if err != nil {
@@ -403,9 +413,10 @@ func (s *serveServer) handleWorkspaceScan(ctx context.Context) (any, error) {
 
 func (s *serveServer) handleWorkspaceRefreshRepo(ctx context.Context, raw json.RawMessage) (any, error) {
 	p, err := decodeParams[struct {
-		HostID   string `json:"hostId"`
-		RepoPath string `json:"repoPath"`
-		Fetch    bool   `json:"fetch"`
+		HostID     string `json:"hostId"`
+		RepoPath   string `json:"repoPath"`
+		Fetch      bool   `json:"fetch"`
+		Background bool   `json:"background"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -429,7 +440,11 @@ func (s *serveServer) handleWorkspaceRefreshRepo(ctx context.Context, raw json.R
 			}
 		}
 	}
-	repo, err := svc.Workspace.RefreshRepo(ctx, p.RepoPath)
+	refreshCtx := ctx
+	if p.Background && !p.Fetch {
+		refreshCtx = gitexec.WithBackground(workspace.WithSharedScanCache(ctx))
+	}
+	repo, err := svc.Workspace.RefreshRepo(refreshCtx, p.RepoPath)
 	if err != nil {
 		return nil, err
 	}

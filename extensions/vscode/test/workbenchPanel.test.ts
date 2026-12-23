@@ -1331,4 +1331,44 @@ describe('WorkbenchManager perf & sync behaviors', () => {
 
     manager.dispose();
   });
+
+  it('defers repoChanged notifications for hidden panels and unfocused windows and flushes once visible and focused', () => {
+    const sidecar = new FakeSidecar();
+    const manager = new WorkbenchManager(
+      Uri.file('/ext') as unknown as import('vscode').Uri,
+      sidecar as unknown as GroveSidecar,
+      {
+        onOpenQuickPick: async () => {},
+        onOpenMergeEditor: async () => {},
+        getActiveContext: () => repoA,
+      },
+    );
+
+    manager.openWorkbench(repoA);
+    const panel = createdWebviewPanels[0];
+
+    // Hidden panel buffers and deduplicates repoChanged events.
+    panel.setVisible(false);
+    expect(manager.isRepoInVisiblePanel(repoA.repoPath)).toBe(false);
+    manager.broadcastRepoChanged(repoA.repoPath);
+    manager.broadcastRepoChanged(repoA.repoPath);
+    expect(panel.webview.postedMessages).toEqual([]);
+
+    // Becoming visible flushes once.
+    panel.setVisible(true);
+    expect(manager.isRepoInVisiblePanel(repoA.repoPath)).toBe(true);
+    expect(panel.webview.postedMessages).toEqual([{ type: 'repoChanged', path: repoA.repoPath }]);
+
+    // Unfocused window defers even when panel is visible, then flushes once focused.
+    panel.webview.postedMessages.length = 0;
+    manager.setWindowFocused(false);
+    manager.broadcastRepoChanged(repoA.repoPath);
+    manager.broadcastRepoChanged(repoA.repoPath);
+    expect(panel.webview.postedMessages).toEqual([]);
+
+    manager.setWindowFocused(true);
+    expect(panel.webview.postedMessages).toEqual([{ type: 'repoChanged', path: repoA.repoPath }]);
+
+    manager.dispose();
+  });
 });

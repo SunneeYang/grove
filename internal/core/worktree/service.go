@@ -16,6 +16,11 @@ import (
 	"grove/internal/core/model"
 )
 
+const (
+	maxForegroundWorktreeDirtyChecks = 4
+	maxBackgroundWorktreeDirtyChecks = 2
+)
+
 var ErrWorktreeDirty = errors.New("worktree has uncommitted changes")
 
 type Service struct {
@@ -91,10 +96,11 @@ func (s *Service) list(ctx context.Context, repoPath string, status *gitexec.Sta
 		if entry == "" {
 			continue
 		}
-		info, bare := parseEntry(entry)
+		info, bare, initializing := parseEntry(entry)
 		idx := len(worktrees)
 		info.IsMain = idx == 0
-		if !bare && !info.IsPrunable {
+		// Skip status on worktrees Git is still checking out (`locked initializing`).
+		if !bare && !info.IsPrunable && !initializing {
 			dir, err := os.Stat(info.Path)
 			switch {
 			case errors.Is(err, fs.ErrNotExist):
@@ -142,15 +148,26 @@ func (s *Service) list(ctx context.Context, repoPath string, status *gitexec.Sta
 	var mergedRefs map[string]bool
 	detachedMerged := make([]bool, len(detachedSHAs))
 	group, gctx := errgroup.WithContext(ctx)
-	for _, idx := range dirtyIndices {
-		path := worktrees[idx].Path
+	if len(dirtyIndices) > 0 {
+		dirtyLimit := maxForegroundWorktreeDirtyChecks
+		if gitexec.IsBackground(ctx) {
+			dirtyLimit = maxBackgroundWorktreeDirtyChecks
+		}
 		group.Go(func() error {
-			dirty, err := s.isDirty(gctx, path)
-			if err != nil {
-				return err
+			dirtyGroup, dirtyCtx := errgroup.WithContext(gctx)
+			dirtyGroup.SetLimit(dirtyLimit)
+			for _, idx := range dirtyIndices {
+				path := worktrees[idx].Path
+				dirtyGroup.Go(func() error {
+					dirty, err := s.isDirty(dirtyCtx, path)
+					if err != nil {
+						return err
+					}
+					worktrees[idx].IsDirty = dirty
+					return nil
+				})
 			}
-			worktrees[idx].IsDirty = dirty
-			return nil
+			return dirtyGroup.Wait()
 		})
 	}
 	if len(branchRefs) > 0 {
@@ -189,9 +206,9 @@ func (s *Service) list(ctx context.Context, repoPath string, status *gitexec.Sta
 	return worktrees, nil
 }
 
-func parseEntry(entry string) (model.WorktreeInfo, bool) {
+func parseEntry(entry string) (model.WorktreeInfo, bool, bool) {
 	var info model.WorktreeInfo
-	var bare bool
+	var bare, initializing bool
 	for field := range strings.SplitSeq(entry, "\x00") {
 		key, value, _ := strings.Cut(field, " ")
 		switch key {
@@ -209,11 +226,14 @@ func parseEntry(entry string) (model.WorktreeInfo, bool) {
 			bare = true
 		case "locked":
 			info.Locked = true
+			if strings.TrimSpace(value) == "initializing" {
+				initializing = true
+			}
 		case "prunable":
 			info.IsPrunable = true
 		}
 	}
-	return info, bare
+	return info, bare, initializing
 }
 
 func (s *Service) status(ctx context.Context, path string) (gitexec.Status, error) {
@@ -396,7 +416,7 @@ func (s *Service) SafeRemove(ctx context.Context, repoPath, worktreePath string,
 		if entry == "" {
 			continue
 		}
-		info, _ := parseEntry(entry)
+		info, _, _ := parseEntry(entry)
 		info.IsMain = index == 0
 		index++
 		if !samePath(info.Path, worktreePath) {
