@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.5
+
+- Add tiered Git error diagnosis and recovery flows across Desktop GUI, TUI, VS Code, and Mobile backed by a shared 18-kind classifier and bounded 4 KiB `Stdout` capture on `GitError`/`WireGitError`, with actionable recovery dialogs/sheets/QuickPick, inline hook and protected-branch diagnostics that preserve commit drafts, safe two-step pull-then-push recovery, and upstream-scoped `pull_diverged` classification.
+- Add stash-and-reapply checkout (`ui.stash_switch_reapply`, enabled by default and compatible with existing remote hosts) plus `Apply & Delete` (`stash.pop`) stash actions across Desktop GUI, TUI, VS Code, and Mobile, and preserve tracked staged index entries across `pull --rebase --autostash` and rebase continue/skip/abort.
+- Deduplicate multi-window `grove serve` Git status scans via advisory-locked atomic scan-cache snapshots (`.git` metadata stamp + 5s TTL, bypassed by explicit foreground refreshes), add per-repo refresh coalescing/cooldown, cap background `ScanAll` workers at `min(4, ScanConcurrency)`, and skip dirty scans on `locked initializing` worktrees.
+- Scope write and push busy state per repository `(hostID, repoPath)` in Desktop GUI and TUI so staging and edits in other repositories stay unblocked while a push or write is in flight, while linked worktrees remain serialized and background pushes still guard auto-update restarts.
+- Hide continuous `@@ ... @@` hunk dividers in full-file diff views across Desktop GUI, TUI, VS Code, and Mobile; keep Desktop GUI `ConflictBanner` `Abort` clickable beneath macOS inset title-bar toasts and background reloads; and preserve `ui.create_tag_push` and other non-VS-Code `config.toml` fields across `grove serve` saves and TUI tag creation.
+- Keep all Grove surfaces (`Desktop GUI`, `Mobile`, `CLI/TUI`, `Linux Remote Agent`, and `VS Code`) synchronized on `v0.8.5` (build `14`) so SSH agent auto-bootstrap, remote version checks, and structured `WireGitError` diagnostics stay aligned; fix Windows `core.autocrlf` checkout and `net.Pipe` `countingConn` test races.
+
 ## 0.8.4
 
 - Add a read-only 2-Way (`Ours | Theirs`) + `Summary` conflict viewer and end-to-end conflict resolution across Desktop GUI, VS Code, TUI, and Mobile for pull, rebase, merge, cherry-pick, revert, and autostash/stash conflicts, backed by Git index `:2:`/`:3:` alignment, full 7-code unmerged status (`UU`/`AA`/`DU`/`UD`/`DD`/`AU`/`UA`), live marker-checked `Mark Resolved`, RPC payload capping, and operation-less conflict banners/badges.

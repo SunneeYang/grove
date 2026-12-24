@@ -1,8 +1,8 @@
 GRAMMAR_TAGS := grammar_subset gotreesitter_no_copyleft grammar_subset_bash grammar_subset_c grammar_subset_c_sharp grammar_subset_cpp grammar_subset_css grammar_subset_go grammar_subset_html grammar_subset_javascript grammar_subset_json grammar_subset_lua grammar_subset_proto grammar_subset_python grammar_subset_rust grammar_subset_sql grammar_subset_toml grammar_subset_tsx grammar_subset_typescript grammar_subset_yaml
 WIN_ARCH ?= amd64
 LINUX_ARCH ?= amd64
-VERSION ?= 0.8.4
-BUILD_NUMBER ?= 13
+VERSION ?= 0.8.5
+BUILD_NUMBER ?= 14
 BUILD_MODE ?=
 BUNDLE_GIT ?= 1
 UPDATE_PUBLIC_KEY ?=
