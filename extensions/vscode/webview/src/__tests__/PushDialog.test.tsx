@@ -113,16 +113,19 @@ describe('PushDialog', () => {
     const branchSelect = within(dialog).getByLabelText('Push branch') as HTMLSelectElement;
     const destSelect = within(dialog).getByLabelText('Push destination') as HTMLSelectElement;
     expect(branchSelect.value).toBe('feature/wt');
-    expect(destSelect.selectedOptions[0]?.textContent).toContain('default (origin/feature/wt)');
+    expect(destSelect.selectedOptions[0]?.textContent).toContain('origin/feature/wt (default)');
+    expect(within(dialog).queryByText(/Rewrites remote history/i)).toBeNull();
 
-    // Switch branch -> destination resets to default (origin/topic) [new · -u].
+    // Switch branch -> destination resets to origin/topic (new, -u).
     fireEvent.change(branchSelect, { target: { value: 'topic' } });
-    expect(destSelect.selectedOptions[0]?.textContent).toContain('default (origin/topic)');
+    expect(destSelect.selectedOptions[0]?.textContent).toContain('origin/topic (new, -u)');
+    expect(within(dialog).getByText('new (-u)')).toBeTruthy();
 
     // Pick custom remote branch + Push all tags + Force push.
     fireEvent.change(destSelect, { target: { value: 'origin\0develop' } });
     fireEvent.click(within(dialog).getByLabelText(/Push all tags/i));
     fireEvent.click(within(dialog).getByLabelText(/Force push/i));
+    expect(within(dialog).getByText(/Rewrites remote history/i)).toBeTruthy();
     const submitBtn = within(dialog).getByRole('button', { name: 'Force Push' });
     fireEvent.click(submitBtn);
 

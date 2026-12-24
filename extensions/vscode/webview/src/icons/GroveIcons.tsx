@@ -158,6 +158,11 @@ export const ResetIcon = makeLineIcon(
 // Additional utility icons from cmd/grove-gui/views/icons.go
 export const ChevronDownIcon = makeLineIcon(10, 10, 'M2 3.5 L5 6.5 L8 3.5');
 export const ChevronRightIcon = makeLineIcon(10, 10, 'M3.5 2 L6.5 5 L3.5 8');
+export const ChevronUpDownIcon = makeLineIcon(
+  10,
+  12,
+  'M2.5 4.2 L5 1.8 L7.5 4.2 M2.5 7.8 L5 10.2 L7.5 7.8',
+);
 export const RefreshIcon = makeLineIcon(
   13,
   13,

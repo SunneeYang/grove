@@ -5826,9 +5826,12 @@ func TestPushModalWorktreeDefaultsTargetsAndForcePush(t *testing.T) {
 	tester := ui.NewTester(func() { LiveRoot(snapshot, act, nil) }, 1100, 720)
 	tester.SetSystemMenus(true)
 
-	// 1. Defaults to selected worktree's branch and default (origin/review); fits at 18px font.
-	if !tester.HasText("review") || !tester.HasText("default (origin/review)") {
+	// 1. Defaults to selected worktree's branch and default target; fits at 18px font.
+	if !tester.HasText("review") || !tester.HasText("origin/review") || !tester.HasText("default") {
 		t.Fatal("PushModal did not default to active worktree branch and default target")
+	}
+	if tester.HasText("Rewrites remote history") {
+		t.Fatal("Force push danger callout should stay hidden until armed")
 	}
 	if r, ok := tester.Find("Push"); !ok || r.X+r.W > 1100 || r.Y+r.H > 720 {
 		t.Fatalf("PushModal submit button clipped at 18px font: %+v", r)
@@ -5837,15 +5840,15 @@ func TestPushModalWorktreeDefaultsTargetsAndForcePush(t *testing.T) {
 	// 2. Switching Branch resets To to that branch's default target, and toggling options updates submit button & payload.
 	v6Click(t, tester, "Push branch")
 	v6ChooseMenu(t, tester, "topic")
-	if !tester.HasText("default (origin/topic)") {
-		t.Fatal("Switching branch in PushModal did not reset destination to default (origin/topic)")
+	if !tester.HasText("origin/topic") || !tester.HasText("new (-u)") {
+		t.Fatal("Switching branch in PushModal did not reset destination to origin/topic (new -u)")
 	}
 	v6Click(t, tester, "Push destination")
 	v6ChooseMenu(t, tester, "origin/develop")
 	v6Click(t, tester, "Push all tags")
 	v6Click(t, tester, "Force push")
-	if !tester.HasText("Force Push") {
-		t.Fatal("Toggling Force push did not switch submit button label to Force Push")
+	if !tester.HasText("Force Push") || !tester.HasText("Rewrites remote history") {
+		t.Fatal("Toggling Force push did not switch submit button label to Force Push and show warning")
 	}
 	v6Click(t, tester, "Force Push")
 	if submitCount != 1 {

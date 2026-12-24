@@ -896,11 +896,14 @@ func renderPushConfirmSheet(p theme.Palette, st *UIState, state mobile.State, ac
 		}
 	}
 
+	expandedPicker := ui.NewSignal("")
+
 	ui.Dynamic(func() {
 		selBranchName := st.PushBranch.Get()
 		selTargetKey := st.PushTargetKey.Get()
 		pushTags := st.PushAllTags.Get()
 		forcePush := st.PushForce.Get()
+		openPicker := expandedPicker.Get()
 
 		br, hasBranch := app.DefaultPushBranch(allBranches, selBranchName)
 		if selBranchName == "" {
@@ -920,62 +923,283 @@ func renderPushConfirmSheet(p theme.Palette, st *UIState, state mobile.State, ac
 			}
 		}
 
-		ui.Text("Branch").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.TextMuted))
-		if len(locals) == 0 {
-			ui.Text("No local branches available to push.").Style(s.FontSize(13), s.TextColor(p.Danger))
-		} else {
-			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
-				for _, item := range locals {
-					b := item
-					name := app.PushLocalBranchName(b)
-					label := name
-					if b.Ahead > 0 {
-						label += fmt.Sprintf(" ↑%d", b.Ahead)
-					}
-					controlChip(p, label, hasBranch && app.PushLocalBranchName(br) == name, func() {
-						st.PushBranch.Set(name)
-						if next := app.PushTargetsForBranch(b, allBranches, "origin"); len(next) > 0 {
-							st.PushTargetKey.Set(next[0].Key())
-						} else {
-							st.PushTargetKey.Set("")
+		// Unified recessed Push Route card (Branch -> To) with expandable 44dp touch pickers.
+		ui.Column().Style(
+			s.Width(s.Fill), s.Padding(4), s.Radius(10),
+			s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline),
+		).Children(func() {
+			// Branch row
+			branchIconCol := p.Accent
+			if len(locals) == 0 {
+				branchIconCol = p.TextMuted
+			}
+			ui.ButtonBase().Label("Push branch").Disabled(len(locals) == 0).OnClick(func() {
+				if openPicker == "branch" {
+					expandedPicker.Set("")
+				} else {
+					expandedPicker.Set("branch")
+				}
+			}).Style(
+				s.Width(s.Fill), s.MinHeight(46), s.Padding(6, 10), s.Gap(8),
+				s.Align(s.Center), s.Radius(6), s.Background(s.Transparent),
+				s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)),
+				s.Disabled(s.Opacity(0.5)),
+			).Children(func() {
+				ui.Text("Branch").Style(s.Width(48), s.NoShrink(true), s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(p.TextMuted), s.SingleLine(true))
+				ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					icBranch.at(15, branchIconCol)
+				})
+				branchText, branchFg := selBranchName, p.TextPrimary
+				if branchText == "" {
+					branchText, branchFg = "Select a local branch…", p.TextMuted
+				}
+				ui.Text(branchText).Style(
+					s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(13.5),
+					s.TextColor(branchFg), s.SingleLine(true), s.Ellipsis("…"),
+				)
+				if hasBranch && br.Ahead > 0 {
+					pillBadge(p, fmt.Sprintf("↑%d", br.Ahead), p.Ahead, p.Ahead.Alpha(0.14))
+				}
+				if hasBranch && br.Behind > 0 {
+					pillBadge(p, fmt.Sprintf("↓%d", br.Behind), p.Behind, p.BehindBg)
+				}
+				if openPicker == "branch" {
+					icUpChevron.at(14, p.TextMuted)
+				} else {
+					icUpDown.at(14, p.TextMuted)
+				}
+			})
+
+			if openPicker == "branch" && len(locals) > 0 {
+				ui.Box().Style(s.Width(s.Fill), s.Padding(2, 10)).Children(func() { hairlineH(p) })
+				ui.Column().Style(s.Width(s.Fill), s.Padding(2, 4), s.Gap(2)).Children(func() {
+					for _, item := range locals {
+						b := item
+						name := app.PushLocalBranchName(b)
+						active := hasBranch && app.PushLocalBranchName(br) == name
+						rowBg := s.Transparent
+						if active {
+							rowBg = p.BgSelected
 						}
-					})
-				}
-			})
-		}
-
-		if hasBranch && len(targets) > 0 {
-			ui.Text("To").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.TextMuted))
-			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
-				for _, item := range targets {
-					t := item
-					label := t.Label
-					if t.CreatesNew && t.SetUpstream {
-						label += " · -u"
+						ui.ButtonBase().Label(name).OnClick(func() {
+							st.PushBranch.Set(name)
+							if next := app.PushTargetsForBranch(b, allBranches, "origin"); len(next) > 0 {
+								st.PushTargetKey.Set(next[0].Key())
+							} else {
+								st.PushTargetKey.Set("")
+							}
+							expandedPicker.Set("")
+						}).Style(
+							s.Width(s.Fill), s.MinHeight(44), s.Padding(6, 10), s.Gap(8),
+							s.Align(s.Center), s.Radius(6), s.Background(rowBg),
+							s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)),
+						).Children(func() {
+							ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+								if active {
+									icCheck.at(14, p.Accent)
+								}
+							})
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+								ui.Text(name).Style(s.Font(theme.FontMono), s.FontSize(13), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+								subParts := make([]string, 0, 3)
+								if b.IsCurrent {
+									subParts = append(subParts, "current worktree")
+								}
+								if b.Upstream != "" {
+									subParts = append(subParts, b.Upstream)
+								}
+								if len(subParts) > 0 {
+									ui.Text(strings.Join(subParts, ", ")).Style(s.FontSize(11.5), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+								}
+							})
+							if b.Ahead > 0 {
+								pillBadge(p, fmt.Sprintf("↑%d", b.Ahead), p.Ahead, p.Ahead.Alpha(0.14))
+							}
+							if b.Behind > 0 {
+								pillBadge(p, fmt.Sprintf("↓%d", b.Behind), p.Behind, p.BehindBg)
+							}
+						})
 					}
-					controlChip(p, label, chosen.Key() == t.Key(), func() {
-						st.PushTargetKey.Set(t.Key())
-					})
+				})
+			}
+
+			ui.Box().Style(s.Width(s.Fill), s.Padding(2, 10)).Children(func() { hairlineH(p) })
+
+			// Destination row
+			destDisabled := !hasBranch || len(targets) == 0
+			destIconCol := p.TextSecondary
+			if destDisabled {
+				destIconCol = p.TextMuted
+			}
+			ui.ButtonBase().Label("Push destination").Disabled(destDisabled).OnClick(func() {
+				if openPicker == "target" {
+					expandedPicker.Set("")
+				} else {
+					expandedPicker.Set("target")
+				}
+			}).Style(
+				s.Width(s.Fill), s.MinHeight(46), s.Padding(6, 10), s.Gap(8),
+				s.Align(s.Center), s.Radius(6), s.Background(s.Transparent),
+				s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)),
+				s.Disabled(s.Opacity(0.5)),
+			).Children(func() {
+				ui.Text("To").Style(s.Width(48), s.NoShrink(true), s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(p.TextMuted), s.SingleLine(true))
+				ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					icRemoteGlobe.at(15, destIconCol)
+				})
+				if !hasTarget {
+					ui.Text("Select destination…").Style(
+						s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(13.5),
+						s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"),
+					)
+				} else if chosen.Remote != "" && chosen.RemoteBranch != "" {
+					ui.Spans([]ui.Span{
+						{Text: chosen.Remote + "/", Style: s.TextColor(p.TextSecondary)},
+						{Text: chosen.RemoteBranch, Style: s.TextColor(p.TextPrimary)},
+					}).Style(
+						s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(13.5),
+						s.SingleLine(true), s.Ellipsis("…"),
+					)
+				} else {
+					ui.Text(chosen.DisplayRef()).Style(
+						s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(13.5),
+						s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"),
+					)
+				}
+				if hasTarget {
+					switch {
+					case chosen.CreatesNew && chosen.SetUpstream:
+						pillBadge(p, "new (-u)", p.Accent, p.AccentSubtle)
+					case chosen.CreatesNew:
+						pillBadge(p, "new", p.Accent, p.AccentSubtle)
+					case chosen.IsDefault:
+						ui.Text("default").Style(s.FontSize(11.5), s.TextColor(p.TextMuted), s.NoShrink(true))
+					}
+				}
+				if openPicker == "target" {
+					icUpChevron.at(14, p.TextMuted)
+				} else {
+					icUpDown.at(14, p.TextMuted)
 				}
 			})
+
+			if openPicker == "target" && len(targets) > 0 {
+				ui.Box().Style(s.Width(s.Fill), s.Padding(2, 10)).Children(func() { hairlineH(p) })
+				ui.Column().Style(s.Width(s.Fill), s.Padding(2, 4), s.Gap(2)).Children(func() {
+					for _, item := range targets {
+						t := item
+						active := hasTarget && chosen.Key() == t.Key()
+						rowBg := s.Transparent
+						if active {
+							rowBg = p.BgSelected
+						}
+						sub := "existing remote branch"
+						switch {
+						case t.IsDefault && t.CreatesNew && t.SetUpstream:
+							sub = "default, creates remote branch and sets upstream (-u)"
+						case t.IsDefault && !t.CreatesNew:
+							sub = "default tracked upstream"
+						case t.CreatesNew:
+							sub = "creates remote branch"
+						}
+						ui.ButtonBase().Label(t.DisplayRef()).OnClick(func() {
+							st.PushTargetKey.Set(t.Key())
+							expandedPicker.Set("")
+						}).Style(
+							s.Width(s.Fill), s.MinHeight(44), s.Padding(6, 10), s.Gap(8),
+							s.Align(s.Center), s.Radius(6), s.Background(rowBg),
+							s.Hover(s.Background(p.BgHover)), s.Pressed(s.Background(p.BgPressed)),
+						).Children(func() {
+							ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+								if active {
+									icCheck.at(14, p.Accent)
+								}
+							})
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+								ui.Spans([]ui.Span{
+									{Text: t.Remote + "/", Style: s.TextColor(p.TextSecondary)},
+									{Text: t.RemoteBranch, Style: s.TextColor(p.TextPrimary)},
+								}).Style(s.Font(theme.FontMono), s.FontSize(13), s.SingleLine(true), s.Ellipsis("…"))
+								ui.Text(sub).Style(s.FontSize(11.5), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+							})
+						})
+					}
+				})
+			}
+		})
+
+		// Contextual warnings in calm rounded callouts.
+		switch {
+		case len(locals) == 0:
+			ui.Row().Style(
+				s.Width(s.Fill), s.Padding(9, 12), s.Gap(8), s.Align(s.Center), s.Radius(8),
+				s.Background(p.BannerWarnBg), s.BorderWidth(1), s.BorderColor(p.BannerWarnBorder),
+			).Children(func() {
+				icWarn.at(14, p.HealthWarn)
+				ui.Text("No local branches available to push.").Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(p.BannerWarnText))
+			})
+		case !hasBranch:
+			ui.Row().Style(
+				s.Width(s.Fill), s.Padding(9, 12), s.Gap(8), s.Align(s.Center), s.Radius(8),
+				s.Background(p.BannerWarnBg), s.BorderWidth(1), s.BorderColor(p.BannerWarnBorder),
+			).Children(func() {
+				icWarn.at(14, p.HealthWarn)
+				ui.Text("HEAD is detached in this worktree — choose a local branch above to push.").Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(p.BannerWarnText))
+			})
+		case hasTarget && br.Behind > 0 && chosen.IsDefault && !forcePush:
+			ui.Row().Style(
+				s.Width(s.Fill), s.Padding(9, 12), s.Gap(8), s.Align(s.Center), s.Radius(8),
+				s.Background(p.BannerWarnBg), s.BorderWidth(1), s.BorderColor(p.BannerWarnBorder),
+			).Children(func() {
+				icWarn.at(14, p.HealthWarn)
+				ui.Text(fmt.Sprintf("'%s' is %d commit(s) behind %s — pull first, or enable Force push.", br.Name, br.Behind, chosen.DisplayRef())).
+					Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(p.BannerWarnText))
+			})
+		case hasTarget && !chosen.IsDefault && chosen.RemoteBranch != app.PushLocalBranchName(br):
+			ui.Text(fmt.Sprintf("Pushes '%s' to '%s' without changing upstream tracking.", br.Name, chosen.DisplayRef())).
+				Style(s.FontSize(12), s.TextColor(p.TextMuted))
 		}
 
-		if !hasBranch && len(locals) > 0 {
-			ui.Text("HEAD is detached in this worktree — select a local branch above to push.").Style(s.FontSize(12.5), s.TextColor(p.HealthWarn))
-		} else if hasBranch && hasTarget && br.Behind > 0 && chosen.IsDefault && !forcePush {
-			ui.Text(fmt.Sprintf("'%s' is %d commit(s) behind %s — pull first, or enable Force push.", br.Name, br.Behind, chosen.DisplayRef())).Style(s.FontSize(12.5), s.TextColor(p.HealthWarn))
-		}
+		// Aligned flush options with quiet mono flag hints; danger tint appears only when armed.
+		ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+			ui.Row().Style(
+				s.Width(s.Fill), s.MinHeight(48), s.Padding(4, 2), s.Gap(10),
+				s.Align(s.Center), s.Justify(s.SpaceBetween),
+				s.BorderWidth(0, 0, 1, 0), s.BorderColor(p.BorderHairline),
+			).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+					ui.Text("Push all tags").Style(s.FontSize(14), s.TextColor(p.TextPrimary))
+					ui.Text("--tags").Style(s.Font(theme.FontMono), s.FontSize(11.5), s.TextColor(p.TextMuted))
+				})
+				mobileui.Switch(st.PushAllTags, "Push all tags")
+			})
 
-		ui.Row().Style(s.Width(s.Fill), s.MinHeight(44), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("Push all tags (--tags)").Style(s.FontSize(14), s.TextColor(p.TextPrimary))
-			mobileui.Switch(st.PushAllTags, "Push all tags")
+			flagCol := p.TextMuted
+			if forcePush {
+				flagCol = p.Danger
+			}
+			ui.Row().Style(
+				s.Width(s.Fill), s.MinHeight(48), s.Padding(4, 2), s.Gap(10),
+				s.Align(s.Center), s.Justify(s.SpaceBetween),
+			).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+					ui.Text("Force push").Style(s.FontSize(14), s.TextColor(p.TextPrimary))
+					ui.Text("--force-with-lease").Style(s.Font(theme.FontMono), s.FontSize(11.5), s.TextColor(flagCol))
+				})
+				mobileui.Switch(st.PushForce, "Force push")
+			})
 		})
-		ui.Row().Style(s.Width(s.Fill), s.MinHeight(44), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("Force push (--force-with-lease)").Style(s.FontSize(14), s.TextColor(p.TextPrimary))
-			mobileui.Switch(st.PushForce, "Force push")
-		})
+
 		if forcePush {
-			ui.Text("Rewrites remote branch history safely only if remote matches your last fetch.").Style(s.FontSize(12), s.TextColor(p.Danger))
+			ui.Row().Style(
+				s.Width(s.Fill), s.Padding(9, 12), s.Gap(8), s.Align(s.Center), s.Radius(8),
+				s.Background(p.DangerBg), s.BorderWidth(1), s.BorderColor(p.Danger.Alpha(0.28)),
+			).Children(func() {
+				icWarn.at(14, p.Danger)
+				ui.Text("Rewrites remote history only if it matches your last fetch.").Style(
+					s.Grow(1), s.MinWidth(0), s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(p.Danger),
+				)
+			})
 		}
 
 		hasRemoteRef := state.CanPush || (hasTarget && slices.ContainsFunc(allBranches, func(ref model.BranchInfo) bool {
