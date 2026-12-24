@@ -238,7 +238,7 @@ export function TopToolbar({ onRefresh }: TopToolbarProps) {
           }
           title="Push"
           disabled={!repoPath || busyAction !== null}
-          onClick={() => runAction('Push', 'diff.push', { repoPath })}
+          onClick={() => patchWorkbenchState({ pushDialog: {} })}
         >
           <PushIcon size={12} />
           <span className="g-toolbar-label">Push</span>

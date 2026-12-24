@@ -643,7 +643,13 @@ func workspaceCommands(splits *SplitState, read func() *ViewModel, act Actions, 
 				act.PullSelected(read().defaultPullStrategy())
 			}
 		}),
-		cmd(CmdPush, act.Push),
+		cmd(CmdPush, func() {
+			if act.OpenActionDialog != nil {
+				act.OpenActionDialog(ActionDialog{Kind: ActionPush})
+			} else {
+				safeCall(act.Push)
+			}
+		}),
 		{Menu: "Repository"},
 		cmd(CmdFetchAll, func() {
 			if act.BatchFetch != nil {

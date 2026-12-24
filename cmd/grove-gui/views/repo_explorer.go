@@ -1117,7 +1117,13 @@ func explorerBranchMenu(menu *ui.Menu, vm *ViewModel, b model.BranchInfo, act Ac
 	upstreamRef := cmp.Or(b.UpstreamRef, b.Upstream)
 	open := func(kind ActionKind) { act.OpenActionDialog(ActionDialog{Kind: kind, Target: b, Base: b.FullRef}) }
 	push := func() {
-		menu.Item("Push " + name).Disabled(blocked || act.PushBranch == nil).OnClick(func() { act.PushBranch(b.Name) })
+		menu.Item("Push " + name + "…").Disabled(blocked || (act.OpenActionDialog == nil && act.PushBranch == nil)).OnClick(func() {
+			if act.OpenActionDialog != nil {
+				act.OpenActionDialog(ActionDialog{Kind: ActionPush, Target: b})
+			} else {
+				act.PushBranch(b.Name)
+			}
+		})
 	}
 	if active {
 		if b.Upstream == "" {

@@ -48,6 +48,7 @@ func lineIcon(width, height float32, data string) vectorIcon {
 
 var (
 	icDown     = makeIcon(10, 10, "M2 3.5 L5 6.5 L8 3.5")
+	icUpDown   = makeIcon(10, 12, "M2.5 4.2 L5 1.8 L7.5 4.2 M2.5 7.8 L5 10.2 L7.5 7.8")
 	icRefresh  = makeIcon(13, 13, "M11 5 A4.7 4.7 0 1 0 11 8.5 M11.3 1.8 V5.2 H7.9")
 	icFetch    = makeIcon(12, 12, "M6 1.3 V7.1 M3.8 5 L6 7.2 L8.2 5 M2 8.2 V10.5 H10 V8.2")
 	icPull     = makeIcon(12, 12, "M6 1.5 V10 M2.8 6.8 L6 10 L9.2 6.8")
@@ -89,6 +90,7 @@ var (
 	vecAllCommits   = lineIcon(13, 13, "M1 6.5 H4 M9 6.5 H12 M9 6.5 C9 9.8 4 9.8 4 6.5 C4 3.2 9 3.2 9 6.5 Z")
 	vecRight        = lineIcon(10, 10, "M3.5 2 L6.5 5 L3.5 8")
 	vecDown         = icDown.fixed()
+	vecUpDown       = icUpDown.fixed()
 	vecRefresh      = icRefresh.fixed()
 	vecFetch        = icFetch.fixed()
 	vecPull         = icPull.fixed()

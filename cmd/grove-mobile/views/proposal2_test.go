@@ -9,6 +9,7 @@ import (
 
 	"grove/cmd/grove-mobile/views"
 	"grove/internal/app"
+	"grove/internal/core/diff"
 	"grove/internal/core/model"
 	"grove/internal/mobile"
 	"grove/internal/remote/runtime"
@@ -2188,5 +2189,71 @@ func TestAstraR4_2_SaveLastRepoRetriesAfterErrorAndDeduplicatesAfterSuccess(t *t
 	tt.Frame()
 	if attempts != 2 {
 		t.Fatalf("3rd tap after successful write must deduplicate; attempts = %d, want 2", attempts)
+	}
+}
+
+func TestPushConfirmSheetBranchTargetsTagsAndForce(t *testing.T) {
+	key := app.RepoKey{HostID: "mac-1", Path: "/work/grove-wt"}
+	s0 := mobile.State{
+		Target:   mobile.Target{Key: key, Branch: "feature/wt", Version: 1},
+		Repo:     model.RepoSummary{Path: key.Path, Name: "grove", Branch: "feature/wt", Ahead: 1},
+		Upstream: "origin/feature/wt",
+		CanWrite: true,
+		CanPush:  true,
+		Hosts:    []runtime.HostSnapshot{{Meta: app.HostMeta{ID: "mac-1", Name: "MacBook Pro"}, Status: app.HostOnline}},
+		Branches: []model.BranchInfo{
+			{FullRef: "refs/heads/feature/wt", Name: "feature/wt", IsCurrent: true, Upstream: "origin/feature/wt", UpstreamRef: "refs/remotes/origin/feature/wt", Ahead: 1},
+			{FullRef: "refs/heads/topic", Name: "topic", Ahead: 2},
+			{FullRef: "refs/remotes/origin/feature/wt", Name: "origin/feature/wt", IsRemote: true},
+			{FullRef: "refs/remotes/origin/develop", Name: "origin/develop", IsRemote: true},
+		},
+	}
+	sig := ui.NewSignalFunc(s0, nil)
+	st := views.NewUIState(true)
+	var gotTarget mobile.Target
+	var gotOpts diff.PushOptions
+	var calls int
+	act := mobile.Actions{
+		PushWithOptions: func(tgt mobile.Target, opts diff.PushOptions) {
+			gotTarget, gotOpts = tgt, opts
+			calls++
+		},
+	}
+	tt := ui.NewTester(func() {
+		views.Root(sig.Get, act, st, views.PlatformHooks{})
+	}, 390, 844)
+	tt.Frame()
+
+	// Open Push sheet from Refs tab for `topic` -> pre-selects `topic` and `default (origin/topic) · -u`.
+	st.PreparePushSheet(s0, "refs/heads/topic")
+	st.OpenSheet(views.SheetPushConfirm, s0.Target)
+	tt.Frame()
+	if _, ok := tt.Find("default (origin/topic) · -u"); !ok {
+		t.Fatal("Push sheet did not default to origin/topic for selected branch")
+	}
+
+	// Pick origin/develop, enable Push all tags and Force push, then confirm.
+	if err := tt.Click("origin/develop"); err != nil {
+		t.Fatalf("select origin/develop: %v", err)
+	}
+	tt.Frame()
+	st.PushAllTags.Set(true)
+	st.PushForce.Set(true)
+	tt.Frame()
+	if err := tt.Click("Force Push · MacBook Pro · origin/develop"); err != nil {
+		t.Fatalf("click Force Push: %v", err)
+	}
+	tt.Frame()
+	if calls != 1 || gotTarget != s0.Target {
+		t.Fatalf("calls=%d target=%+v", calls, gotTarget)
+	}
+	if gotOpts.Branch != "topic" || gotOpts.Remote != "origin" || gotOpts.RemoteBranch != "develop" || !gotOpts.PushAllTags || !gotOpts.ForceWithLease || gotOpts.SetUpstream {
+		t.Fatalf("gotOpts = %+v", gotOpts)
+	}
+	if st.PushForce.Peek() {
+		t.Fatal("closing Push sheet must reset PushForce")
+	}
+	if !st.PushAllTags.Peek() || !st.Restorable().PushAllTags.Peek() {
+		t.Fatal("PushAllTags must persist in RestorableState across Push sheet close/reopen")
 	}
 }

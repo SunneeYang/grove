@@ -65,6 +65,8 @@ export type GitFlowDialogState =
   | { mode: 'start'; kind: GitFlowKind }
   | { mode: 'finish'; kind: GitFlowKind; name: string; branch: string };
 
+export type PushDialogState = null | { preferredBranch?: string };
+
 export interface RecoveryDialogState {
   open: boolean;
   repoPath: string;
@@ -177,8 +179,10 @@ export interface WorkbenchState {
   railOpen: boolean;
   fileTreeMode: boolean;
   stashSwitchReapply: boolean;
+  pushAllTags: boolean;
   paneSizes: PaneSizes;
   gitFlowDialog: GitFlowDialogState;
+  pushDialog: PushDialogState;
   recoveryDialog: RecoveryDialogState | null;
   postPullReady: PostPullReadyState | null;
   healthOpen: boolean;
@@ -236,8 +240,10 @@ const initialState: WorkbenchState = {
   railOpen: true,
   fileTreeMode: true,
   stashSwitchReapply: true,
+  pushAllTags: false,
   paneSizes: { ...DEFAULT_PANE_SIZES },
   gitFlowDialog: null,
+  pushDialog: null,
   recoveryDialog: null,
   postPullReady: null,
   healthOpen: false,

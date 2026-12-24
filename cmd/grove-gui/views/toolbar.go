@@ -829,7 +829,13 @@ func toolbarSync(p theme.Palette, busy, noWorktree, inProgress, hasChanges bool,
 		})
 	})
 
-	forkActionButton(p, "Push", icPush, pushFg, pushBadge, p.Ahead, p.Ahead.Alpha(.15), blocked || (upstream && ahead == 0), act.Push, padX).
+	onPush := act.Push
+	pushDisabled := blocked || (upstream && ahead == 0)
+	if act.OpenActionDialog != nil {
+		onPush = func() { act.OpenActionDialog(ActionDialog{Kind: ActionPush}) }
+		pushDisabled = blocked
+	}
+	forkActionButton(p, "Push", icPush, pushFg, pushBadge, p.Ahead, p.Ahead.Alpha(.15), pushDisabled, onPush, padX).
 		Label(pushLabel).Tooltip(pushTip)
 
 	forkActionButton(p, "Stash", icStash, p.TextPrimary, "", s.Transparent, s.Transparent, blocked || !hasChanges || act.OpenActionDialog == nil, func() {

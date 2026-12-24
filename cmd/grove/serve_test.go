@@ -2590,3 +2590,78 @@ func TestServeBackgroundScanAndRefresh(t *testing.T) {
 		t.Fatalf("unexpected background refreshRepo: %+v", refreshRes.Repo)
 	}
 }
+
+func TestServeDiffPushSupportsRemoteBranchTagsAndForceWithLease(t *testing.T) {
+	w := newTestWorkspace(t)
+	runner := gitexec.NewRunner(2)
+	gitIn := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := runner.Run(t.Context(), dir, args...)
+		if err != nil {
+			t.Fatalf("git %v in %s: %v", args, dir, err)
+		}
+		return strings.TrimSpace(out)
+	}
+
+	remote := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(w.clean, "init", "--bare", remote)
+	gitIn(w.clean, "remote", "add", "origin", remote)
+	gitIn(w.clean, "push", "-u", "origin", "main")
+	gitIn(w.clean, "branch", "topic")
+	gitIn(w.clean, "tag", "v3.0.0")
+
+	client := startTestServe(t, w.configPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+
+	var res struct {
+		Output string `json:"output"`
+	}
+	client.call("diff.push", map[string]any{
+		"repoPath":     w.clean,
+		"remote":       "origin",
+		"branch":       "topic",
+		"remoteBranch": "release",
+		"pushAllTags":  true,
+	}, &res)
+	if got := gitIn(remote, "rev-parse", "refs/heads/release"); got != gitIn(w.clean, "rev-parse", "refs/heads/topic") {
+		t.Fatalf("remote release = %s, want topic HEAD", got)
+	}
+	if got := gitIn(remote, "rev-parse", "refs/tags/v3.0.0"); got == "" {
+		t.Fatal("expected v3.0.0 tag pushed via diff.push pushAllTags")
+	}
+	if saved, err := config.Load(w.configPath); err != nil || !saved.UI.PushAllTags {
+		t.Fatalf("config after diff.push pushAllTags=true: %+v, %v", saved, err)
+	}
+
+	// Amend main and force-with-lease push without pushAllTags param: must NOT clobber remembered PushAllTags=true.
+	writeFile(t, w.clean, "serve-force.txt", "v2\n")
+	gitIn(w.clean, "add", "serve-force.txt")
+	gitIn(w.clean, "commit", "--amend", "--no-edit")
+	client.call("diff.push", map[string]any{
+		"repoPath":       w.clean,
+		"remote":         "origin",
+		"branch":         "main",
+		"forceWithLease": true,
+	}, &res)
+	if got := gitIn(remote, "rev-parse", "refs/heads/main"); got != gitIn(w.clean, "rev-parse", "HEAD") {
+		t.Fatalf("remote main after forceWithLease = %s, want %s", got, gitIn(w.clean, "rev-parse", "HEAD"))
+	}
+	if saved, err := config.Load(w.configPath); err != nil || !saved.UI.PushAllTags {
+		t.Fatalf("direct diff.push without pushAllTags clobbered UI.PushAllTags: %+v, %v", saved, err)
+	}
+
+	// Explicit pushAllTags=false persists false.
+	client.call("diff.push", map[string]any{
+		"repoPath":    w.clean,
+		"remote":      "origin",
+		"branch":      "main",
+		"pushAllTags": false,
+	}, &res)
+	if saved, err := config.Load(w.configPath); err != nil || saved.UI.PushAllTags {
+		t.Fatalf("config after diff.push pushAllTags=false: %+v, %v", saved, err)
+	}
+}

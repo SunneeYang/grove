@@ -192,6 +192,7 @@ type RestorableState struct {
 	ImageOpacity       *ui.Signal[float64]
 	BiometricForDanger *ui.Signal[bool]
 	StashSwitchReapply *ui.Signal[bool]
+	PushAllTags        *ui.Signal[bool]
 }
 
 // UIState holds view/navigation/draft state (referencing RestorableState's signals)
@@ -222,6 +223,7 @@ type UIState struct {
 	ImageOpacity       *ui.Signal[float64]
 	BiometricForDanger *ui.Signal[bool]
 	StashSwitchReapply *ui.Signal[bool]
+	PushAllTags        *ui.Signal[bool]
 
 	// Transient layout, drawer, history, refs, and diff view state (NOT persisted)
 	OnSaveLastRepo          func(app.RepoKey) error
@@ -323,6 +325,9 @@ type UIState struct {
 	StashIncludeUntracked *ui.Signal[bool]
 	CommitAmend           *ui.Signal[bool]
 	CommitPush            *ui.Signal[bool]
+	PushBranch            *ui.Signal[string]
+	PushTargetKey         *ui.Signal[string]
+	PushForce             *ui.Signal[bool]
 	AskPassInput          *ui.Signal[string]
 	ActivePromptID        *ui.Signal[uint64]
 	ActiveInvitationID    *ui.Signal[uint64]
@@ -382,6 +387,7 @@ func NewUIState(dark bool) *UIState {
 		ImageOpacity:       ui.NewSignal(0.65),
 		BiometricForDanger: ui.NewSignal(false),
 		StashSwitchReapply: ui.NewSignal(true),
+		PushAllTags:        ui.NewSignal(false),
 	}
 	return &UIState{
 		persisted:          persisted,
@@ -407,6 +413,7 @@ func NewUIState(dark bool) *UIState {
 		ImageOpacity:       persisted.ImageOpacity,
 		BiometricForDanger: persisted.BiometricForDanger,
 		StashSwitchReapply: persisted.StashSwitchReapply,
+		PushAllTags:        persisted.PushAllTags,
 
 		DrawerOpen:            ui.NewSignal(false),
 		AutoSelectGrace:       DefaultAutoSelectGrace,
@@ -447,6 +454,9 @@ func NewUIState(dark bool) *UIState {
 		StashIncludeUntracked: ui.NewSignal(true),
 		CommitAmend:           ui.NewSignal(false),
 		CommitPush:            ui.NewSignal(false),
+		PushBranch:            ui.NewSignal(""),
+		PushTargetKey:         ui.NewSignal(""),
+		PushForce:             ui.NewSignal(false),
 		AskPassInput:          ui.NewSignal(""),
 		ActivePromptID:        ui.NewSignal(uint64(0)),
 		ActiveInvitationID:    ui.NewSignal(uint64(0)),
@@ -666,6 +676,9 @@ func (st *UIState) PopSheet() {
 		st.CommitAmend.Set(false)
 		st.CommitPush.Set(false)
 	}
+	if cur == SheetPushConfirm {
+		st.PushForce.Set(false)
+	}
 	if cur == SheetCreateWorktree {
 		st.ClearWTBranchRef()
 	}
@@ -690,6 +703,7 @@ func (st *UIState) CloseAllSheets() {
 	st.PairURIInput.Set("")
 	st.CommitAmend.Set(false)
 	st.CommitPush.Set(false)
+	st.PushForce.Set(false)
 	st.ClearWTBranchRef()
 	st.SheetStack = nil
 	st.SheetOpen.Set(false)
@@ -701,6 +715,52 @@ func (st *UIState) CloseAllSheets() {
 func (st *UIState) ClearWTBranchRef() {
 	st.WTBranchRef.Set("")
 	st.wtBranchRefLabel = ""
+}
+
+// PreparePushSheet initializes transient Push sheet choices for the active worktree
+// (or an explicit branch from Refs). PushAllTags is persisted; PushForce is always cleared.
+func (st *UIState) PreparePushSheet(state mobile.State, preferredBranch string) {
+	st.PushForce.Set(false)
+	branches := mobilePushBranches(state)
+	preferred := preferredBranch
+	if preferred == "" && !state.Repo.Detached {
+		preferred = state.Target.Branch
+	}
+	if br, ok := app.DefaultPushBranch(branches, preferred); ok {
+		st.PushBranch.Set(app.PushLocalBranchName(br))
+		if targets := app.PushTargetsForBranch(br, branches, "origin"); len(targets) > 0 {
+			st.PushTargetKey.Set(targets[0].Key())
+			return
+		}
+	} else {
+		st.PushBranch.Set("")
+	}
+	st.PushTargetKey.Set("")
+}
+
+func mobilePushBranches(state mobile.State) []model.BranchInfo {
+	if len(state.Branches) > 0 {
+		return state.Branches
+	}
+	if state.Repo.Detached || state.Target.Branch == "" {
+		return nil
+	}
+	b := model.BranchInfo{
+		FullRef:   "refs/heads/" + state.Target.Branch,
+		Name:      state.Target.Branch,
+		IsCurrent: true,
+		Upstream:  state.Upstream,
+		Ahead:     state.Repo.Ahead,
+		Behind:    state.Repo.Behind,
+	}
+	if state.Upstream != "" {
+		b.UpstreamRef = "refs/remotes/" + state.Upstream
+		return []model.BranchInfo{
+			b,
+			{FullRef: b.UpstreamRef, Name: state.Upstream, IsRemote: true},
+		}
+	}
+	return []model.BranchInfo{b}
 }
 
 // CloseSheet dismisses all active sheets.

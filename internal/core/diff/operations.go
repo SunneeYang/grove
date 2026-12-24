@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"golang.org/x/sync/errgroup"
 
@@ -305,8 +306,10 @@ func (s *Service) Commit(ctx context.Context, repoPath string, opts CommitOption
 type PushOptions struct {
 	Remote         string
 	Branch         string
+	RemoteBranch   string `json:"RemoteBranch,omitempty"`
 	SetUpstream    bool
 	ForceWithLease bool
+	PushAllTags    bool   `json:"PushAllTags,omitempty"`
 }
 
 func (s *Service) Push(ctx context.Context, repoPath string, opts PushOptions) (string, error) {
@@ -314,18 +317,42 @@ func (s *Service) Push(ctx context.Context, repoPath string, opts PushOptions) (
 	if err != nil {
 		return "", err
 	}
-	remote := opts.Remote
-	if remote == "" {
+	srcRef := "refs/heads/" + branch
+	out, err := s.runner.Run(ctx, repoPath, "for-each-ref", "--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)", srcRef)
+	if err != nil {
+		return "", err
+	}
+	upstreamFull, rest, _ := strings.Cut(strings.TrimRight(out, "\r\n"), "\x00")
+	upstreamRemote, upstreamRemoteRef, _ := strings.Cut(rest, "\x00")
+
+	remote := strings.TrimSpace(opts.Remote)
+	if remote != "" {
+		if strings.HasPrefix(remote, "-") || strings.ContainsFunc(remote, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r)
+		}) {
+			return "", fmt.Errorf("invalid remote %q", opts.Remote)
+		}
+	} else if upstreamRemote != "" {
+		remote = upstreamRemote
+	} else {
 		remote = "origin"
 	}
-	ref := "refs/heads/" + branch
-	upstream := opts.SetUpstream
-	if !upstream {
-		out, err := s.runner.Run(ctx, repoPath, "for-each-ref", "--format=%(upstream)", ref)
+
+	dstRef := srcRef
+	remoteBranch := strings.TrimPrefix(opts.RemoteBranch, "refs/heads/")
+	if remoteBranch != "" {
+		validDst, err := s.branchName(ctx, repoPath, remoteBranch)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("invalid remote branch %q: %w", opts.RemoteBranch, err)
 		}
-		upstream = strings.TrimSpace(out) == ""
+		dstRef = "refs/heads/" + validDst
+	} else if upstreamRemoteRef != "" && (opts.Remote == "" || remote == upstreamRemote) {
+		dstRef = upstreamRemoteRef
+	}
+
+	upstream := opts.SetUpstream
+	if !upstream && upstreamFull == "" && (remoteBranch == "" || remoteBranch == branch) {
+		upstream = true
 	}
 	args := []string{"push", "--porcelain"}
 	if upstream {
@@ -334,7 +361,10 @@ func (s *Service) Push(ctx context.Context, repoPath string, opts PushOptions) (
 	if opts.ForceWithLease {
 		args = append(args, "--force-with-lease")
 	}
-	return s.runner.Run(ctx, repoPath, append(args, "--", remote, ref+":"+ref)...)
+	if opts.PushAllTags {
+		args = append(args, "--tags")
+	}
+	return s.runner.Run(ctx, repoPath, append(args, "--", remote, srcRef+":"+dstRef)...)
 }
 
 func (s *Service) branchName(ctx context.Context, repoPath, branch string) (string, error) {

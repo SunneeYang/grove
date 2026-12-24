@@ -138,6 +138,7 @@ export type InitMessage = {
   initialMode?: WorkbenchMode;
   fileTreeMode?: boolean;
   stashSwitchReapply?: boolean;
+  pushAllTags?: boolean;
   initialSnapshot?: RepoSnapshot;
   settingsTab?: SettingsTab;
   settingsMode?: SettingsViewMode;

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { ErrorBoundary } from '../components/ErrorBoundary';
@@ -348,8 +348,10 @@ describe('App view routing and RPC bridge', () => {
       fullFile: false,
     });
 
-    // Explicit Push mutation passes forceRefresh: true to repo.loadSnapshot with worktreePath
+    // Explicit Push mutation opens Push confirmation dialog and passes forceRefresh: true to repo.loadSnapshot with worktreePath
     fireEvent.click(screen.getByRole('button', { name: /Push/i }));
+    const pushDialog = await screen.findByRole('dialog', { name: 'Push' });
+    fireEvent.click(within(pushDialog).getByRole('button', { name: 'Push' }));
     await waitFor(() => {
       const snapCalls = sent.filter(
         (m): m is Extract<WebviewToHostMessage, { type: 'rpc' }> =>

@@ -6,6 +6,7 @@ import { ConflictBanner } from './components/ConflictBanner';
 import { ControlSettingsPanel } from './components/ControlSettingsPanel';
 import { GitFlowDialog } from './components/GitFlowDialog';
 import { HealthDialog } from './components/HealthDialog';
+import { PushDialog } from './components/PushDialog';
 import { RecoveryDialog, RecoveryStrip } from './components/RecoveryDialog';
 import { RepoNavigator } from './components/RepoNavigator';
 import { TopToolbar } from './components/TopToolbar';
@@ -211,6 +212,7 @@ export function App() {
         ...(typeof msg.stashSwitchReapply === 'boolean'
           ? { stashSwitchReapply: msg.stashSwitchReapply }
           : {}),
+        ...(typeof msg.pushAllTags === 'boolean' ? { pushAllTags: msg.pushAllTags } : {}),
         snapshot: null,
         snapshotContextKey: null,
         snapshotLoading: needsInitialLoad,
@@ -230,6 +232,7 @@ export function App() {
         diffEnhancing: false,
         diffError: null,
         gitFlowDialog: null,
+        pushDialog: null,
         needsOnboarding: Boolean(msg.needsOnboarding),
         hasRepos: Boolean(msg.hasRepos),
         ...(Array.isArray(msg.roots) ? { configuredRoots: msg.roots } : {}),
@@ -326,6 +329,7 @@ export function App() {
               diffEnhancing: false,
               diffError: null,
               gitFlowDialog: null,
+              pushDialog: null,
               recoveryDialog: null,
               postPullReady: null,
             });
@@ -778,6 +782,7 @@ export function App() {
       </div>
 
       <GitFlowDialog onRefresh={triggerRefresh} />
+      <PushDialog onRefresh={triggerRefresh} />
       <HealthDialog />
       <RecoveryDialog onRefresh={triggerRefresh} />
     </div>

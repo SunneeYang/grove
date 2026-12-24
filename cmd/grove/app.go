@@ -852,18 +852,11 @@ func (m *app) repoKey(k string) tea.Cmd {
 	case "P":
 		if m.focus == paneRefs {
 			rows := m.refRows()
-			if m.refIndex < len(rows) && rows[m.refIndex].kind == "tag" {
+			if m.refIndex < len(rows) && (rows[m.refIndex].kind == "tag" || (rows[m.refIndex].kind == "branch" && !rows[m.refIndex].branch.IsRemote)) {
 				return m.refAction("P", rows[m.refIndex])
 			}
 		}
-		if m.guardOperation() {
-			return nil
-		}
-		branches := m.data.branches
-		return m.repoAction("Pushing…", nil, func(ctx context.Context) (string, error) {
-			opts := diffPushOptions(branches)
-			return svc.Diff.Push(ctx, path, opts)
-		})
+		return m.openPush("")
 	case "S":
 		if m.focus == paneStage && m.stage.mode == stageChanges {
 			if file, ok := m.stage.file(); ok {

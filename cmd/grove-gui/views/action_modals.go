@@ -9,6 +9,7 @@ import (
 	"grove/internal/app"
 	"grove/internal/app/remotepath"
 	"grove/internal/core/branch"
+	"grove/internal/core/diff"
 	"grove/internal/core/model"
 
 	s "github.com/egoist/mygo/style"
@@ -67,6 +68,39 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 			}
 		}
 		render = func(p theme.Palette) { MergeModal(p, read, d, strategy, closeDialog, submit) }
+	case ActionPush:
+		width, capPx = 460, 480
+		preferred := cmp.Or(d.Target.FullRef, d.Target.Name)
+		if preferred == "" {
+			preferred = checkedOutBranch(*initial)
+		}
+		selectedBranch := ui.NewSignal("")
+		if br, ok := app.DefaultPushBranch(initial.Branches, preferred); ok {
+			selectedBranch.Set(app.PushLocalBranchName(br))
+		}
+		selectedTarget := ui.NewSignal("")
+		syncTarget := func(branchName string) {
+			vm := read()
+			if br, ok := app.DefaultPushBranch(vm.Branches, branchName); ok {
+				if targets := app.PushTargetsForBranch(br, vm.Branches, vm.DefaultRemote); len(targets) > 0 {
+					selectedTarget.Set(targets[0].Key())
+					return
+				}
+			}
+			selectedTarget.Set("")
+		}
+		syncTarget(selectedBranch.Get())
+		pushAllTags := ui.NewSignal(initial.uiDefaults().PushAllTags)
+		forcePush := ui.NewSignal(false)
+		onEnter = func() {
+			vm := read()
+			if opts, _, _, ready := pushModalSelection(vm, selectedBranch.Get(), selectedTarget.Get(), pushAllTags.Get(), forcePush.Get()); ready && !actionsBlocked(vm) {
+				submit(ActionInput{PushOptions: opts})
+			}
+		}
+		render = func(p theme.Palette) {
+			PushModal(p, read, selectedBranch, selectedTarget, syncTarget, pushAllTags, forcePush, closeDialog, submit)
+		}
 	case ActionDeleteBranch:
 		capPx = 440
 		force := ui.NewSignal(false)
@@ -742,6 +776,217 @@ func MergeModal(p theme.Palette, read func() *ViewModel, d ActionDialog, strateg
 		}
 		btn := modalActionButton(p, label, BtnPrimary, actionsBlocked(vm) || blocked, func() {
 			submit(ActionInput{MergeStrategy: mode})
+		})
+		if initialFocus {
+			initialFocus = false
+			btn.AutoFocus()
+		}
+	})
+}
+
+func pushModalSelection(vm *ViewModel, branchName, targetKey string, pushAllTags, forcePush bool) (diff.PushOptions, model.BranchInfo, app.PushTarget, bool) {
+	if vm == nil || branchName == "" {
+		return diff.PushOptions{}, model.BranchInfo{}, app.PushTarget{}, false
+	}
+	br, ok := app.DefaultPushBranch(vm.Branches, branchName)
+	if !ok {
+		return diff.PushOptions{}, model.BranchInfo{}, app.PushTarget{}, false
+	}
+	targets := app.PushTargetsForBranch(br, vm.Branches, vm.DefaultRemote)
+	if len(targets) == 0 {
+		return diff.PushOptions{}, br, app.PushTarget{}, false
+	}
+	chosen := targets[0]
+	for _, t := range targets {
+		if t.Key() == targetKey {
+			chosen = t
+			break
+		}
+	}
+	return app.BuildPushOptions(br, chosen, pushAllTags, forcePush), br, chosen, true
+}
+
+func pushSelectButton(p theme.Palette, label, value, placeholder string, badge string, badgeFg, badgeBg s.Color, disabled bool, iconColor s.Color, buildMenu func(*ui.Menu)) ui.Element {
+	bg, border, hoverBorder := p.BgInput, p.BorderHairline, p.BorderStrong
+	fg := p.TextPrimary
+	if value == "" {
+		fg = p.TextMuted
+		value = placeholder
+	}
+	if disabled {
+		fg = p.TextMuted
+	}
+	btn := ui.ButtonBase().Label(label).Disabled(disabled).
+		Style(
+			s.Grow(1), s.MinWidth(0), s.Height(max(30, p.SearchHeight+6)), s.Padding(0, 10), s.Gap(7),
+			s.Align(s.Center), s.Radius(theme.RadiusMd), s.Background(bg),
+			s.BorderWidth(1), s.BorderColor(border),
+			s.Cursor(s.CursorPointer), controlTransition(),
+			s.Hover(s.Background(p.BgHover), s.BorderColor(hoverBorder)),
+			s.Pressed(s.Background(p.BgPressed)),
+		)
+	if buildMenu != nil && !disabled {
+		btn.Menu(buildMenu)
+	}
+	return btn.Children(func() {
+		vecBranch(iconColor)
+		ui.Text(value).Tooltip(value).Style(
+			s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontBodySm),
+			s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"),
+		)
+		if badge != "" {
+			Badge(p, badge, badgeFg, badgeBg)
+		}
+		vecUpDown(p.TextMuted)
+	})
+}
+
+func PushModal(
+	p theme.Palette,
+	read func() *ViewModel,
+	selectedBranch *ui.Signal[string],
+	selectedTarget *ui.Signal[string],
+	syncTarget func(string),
+	pushAllTags *ui.Signal[bool],
+	forcePush *ui.Signal[bool],
+	closeDialog func(),
+	submit func(ActionInput),
+) {
+	vm0 := read()
+	ctxBadge := ""
+	if vm0.SelectedWorktree != nil && !vm0.SelectedWorktree.IsMain {
+		ctxBadge = remotepath.Base(vm0.SelectedWorktree.Path)
+	} else if vm0.SelectedRepo != nil {
+		ctxBadge = vm0.SelectedRepo.Name
+	}
+	dialogHeader(p, "Push", ctxBadge, toneAccent, vecPush, false, closeDialog)
+	dialogBody(p, read, true, func() {
+		dialogNote(p, "Push your local changes to remote repository.")
+		labelWidth := max(52, p.FontCaption*4.8)
+		ui.Dynamic(func() {
+			vm := read()
+			locals := app.LocalPushBranches(vm.Branches)
+			curBranchName := selectedBranch.Get()
+			_, br, target, ready := pushModalSelection(vm, curBranchName, selectedTarget.Get(), pushAllTags.Get(), forcePush.Get())
+			targets := app.PushTargetsForBranch(br, vm.Branches, vm.DefaultRemote)
+
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				// Branch row
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+					ui.Text("Branch:").Style(s.Width(labelWidth), s.NoShrink(true), s.FontSize(p.FontBodySm),
+						s.FontWeight(s.Medium), s.TextColor(p.TextSecondary), s.SingleLine(true))
+					branchBadge, branchFg, branchBg := "", p.Ahead, p.Ahead.Alpha(0.15)
+					if ready && br.Ahead > 0 {
+						branchBadge = fmt.Sprintf("↑%d", br.Ahead)
+					}
+					pushSelectButton(p, "Push branch", curBranchName, "Select a local branch…", branchBadge, branchFg, branchBg, len(locals) == 0, p.Accent, func(m *ui.Menu) {
+						for _, item := range locals {
+							local := item
+							name := app.PushLocalBranchName(local)
+							subParts := make([]string, 0, 3)
+							if local.IsCurrent {
+								subParts = append(subParts, "current worktree")
+							}
+							if local.Ahead > 0 {
+								subParts = append(subParts, fmt.Sprintf("↑%d", local.Ahead))
+							}
+							if local.Behind > 0 {
+								subParts = append(subParts, fmt.Sprintf("↓%d", local.Behind))
+							}
+							if local.Upstream != "" {
+								subParts = append(subParts, local.Upstream)
+							}
+							mi := m.Item(name).Radio(name == curBranchName).OnClick(func() {
+								selectedBranch.Set(name)
+								syncTarget(name)
+							})
+							if len(subParts) > 0 {
+								mi.Subtitle(strings.Join(subParts, " · "))
+							}
+						}
+					})
+				})
+
+				// To row
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+					ui.Text("To:").Style(s.Width(labelWidth), s.NoShrink(true), s.FontSize(p.FontBodySm),
+						s.FontWeight(s.Medium), s.TextColor(p.TextSecondary), s.SingleLine(true))
+					targetLabel := ""
+					targetBadge, targetBadgeFg, targetBadgeBg := "", p.Accent, p.AccentSubtle
+					if ready {
+						targetLabel = target.Label
+						if target.CreatesNew && target.SetUpstream {
+							targetBadge = "new · -u"
+						} else if target.CreatesNew {
+							targetBadge = "new"
+						}
+					}
+					pushSelectButton(p, "Push destination", targetLabel, "Select destination…", targetBadge, targetBadgeFg, targetBadgeBg, !ready || len(targets) == 0, p.TextSecondary, func(m *ui.Menu) {
+						for i, item := range targets {
+							t := item
+							if i == 1 {
+								m.Separator()
+							}
+							sub := "existing remote branch"
+							switch {
+							case t.IsDefault && t.CreatesNew && t.SetUpstream:
+								sub = "creates remote branch · sets upstream (-u)"
+							case t.IsDefault && !t.CreatesNew:
+								sub = "tracked upstream"
+							case t.CreatesNew:
+								sub = "creates remote branch"
+							}
+							m.Item(t.Label).Subtitle(sub).Radio(t.Key() == target.Key()).OnClick(func() {
+								selectedTarget.Set(t.Key())
+							})
+						}
+					})
+				})
+			})
+
+			switch {
+			case len(locals) == 0:
+				dialogCallout(p, toneWarn, "No local branches available to push.")
+			case !ready:
+				dialogCallout(p, toneWarn, "HEAD is detached in this worktree — choose a local branch above to push.")
+			case br.Behind > 0 && target.IsDefault && !forcePush.Get():
+				dialogCallout(p, toneWarn, fmt.Sprintf("'%s' is %d commit(s) behind %s — pull first, or enable Force push.", br.Name, br.Behind, target.DisplayRef()))
+			case !target.IsDefault && target.RemoteBranch != app.PushLocalBranchName(br):
+				dialogNote(p, fmt.Sprintf("Pushes '%s' to '%s' without changing upstream tracking.", br.Name, target.DisplayRef()))
+			}
+		})
+
+		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Checkbox(pushAllTags, "Push all tags").Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
+				ui.Spacer()
+				Badge(p, "--tags", p.TextMuted, p.BgControl)
+			})
+			dialogOptionBox(p, toneDanger, forcePush.Get, func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Checkbox(forcePush, "Force push").FocusRingColor(p.Danger.Alpha(0.55)).
+						Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
+					ui.Spacer()
+					Badge(p, "--force-with-lease", p.TextMuted, p.BgControl)
+				})
+				ui.Show(forcePush.Get, func() {
+					ui.Text("Rewrites remote branch history safely only if remote matches your last fetch.").Style(
+						s.Margin(0, 0, 0, 22), s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(p.Danger),
+					)
+				})
+			})
+		})
+	})
+	initialFocus := true
+	actionFooter(p, closeDialog, func() {
+		vm := read()
+		opts, _, _, ready := pushModalSelection(vm, selectedBranch.Get(), selectedTarget.Get(), pushAllTags.Get(), forcePush.Get())
+		label, variant := "Push", BtnPrimary
+		if forcePush.Get() {
+			label, variant = "Force Push", BtnDangerPrimary
+		}
+		btn := modalActionButton(p, label, variant, actionsBlocked(vm) || !ready, func() {
+			submit(ActionInput{PushOptions: opts})
 		})
 		if initialFocus {
 			initialFocus = false

@@ -11,6 +11,7 @@ import {
   HostWindowsIcon,
   LocalChangesIcon,
   MergeIcon,
+  PushIcon,
   RebaseIcon,
   RemoteGlobeIcon,
   StashIcon,
@@ -851,6 +852,18 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
                     Checkout &apos;{b.Name}&apos;
                   </button>
                 ) : null}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="g-menu-item"
+                  onClick={() => {
+                    setContextMenu(null);
+                    patchWorkbenchState({ pushDialog: { preferredBranch: b.Name } });
+                  }}
+                >
+                  <PushIcon size={12} />
+                  <span>Push &apos;{b.Name}&apos;…</span>
+                </button>
                 {!b.IsCurrent ? (
                   <>
                     <button
