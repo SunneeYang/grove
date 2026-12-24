@@ -1,8 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BranchIcon, CloseIcon, PushIcon, WarnTriangleIcon } from '../icons/GroveIcons';
+import {
+  BranchIcon,
+  ChevronUpDownIcon,
+  CloseIcon,
+  PushIcon,
+  RemoteGlobeIcon,
+  WarnTriangleIcon,
+} from '../icons/GroveIcons';
 import {
   getWorkbenchState,
   makeContextKey,
+  normalizeRepoPath,
   patchWorkbenchState,
   useEffectiveRepoPath,
   useWorkbenchSlice,
@@ -155,6 +163,10 @@ export interface PushDialogProps {
 export function PushDialog({ onRefresh }: PushDialogProps) {
   const dialog = useWorkbenchSlice('pushDialog');
   const hostId = useWorkbenchSlice('hostId');
+  const hostName = useWorkbenchSlice('hostName');
+  const hostKind = useWorkbenchSlice('hostKind');
+  const mainRepoPath = useWorkbenchSlice('repoPath');
+  const worktreePath = useWorkbenchSlice('worktreePath');
   const repoPath = useEffectiveRepoPath();
   const repoName = useWorkbenchSlice('repoName');
   const snapshot = useWorkbenchSlice('snapshot');
@@ -210,6 +222,13 @@ export function PushDialog({ onRefresh }: PushDialogProps) {
   const ready = Boolean(repoPath && branchObj && targetObj);
   const originContextKey = makeContextKey(hostId, repoPath);
 
+  const normMain = normalizeRepoPath(mainRepoPath);
+  const normWT = normalizeRepoPath(worktreePath);
+  const wtBase = normWT && normWT !== normMain ? normWT.split('/').pop() || '' : '';
+  const scopeText =
+    wtBase && repoName && wtBase !== repoName ? `${repoName} / ${wtBase}` : repoName || wtBase;
+  const remoteHost = hostKind !== 'local' ? hostName : '';
+
   function handleBranchChange(nextBranch: string) {
     setSelectedBranch(nextBranch);
     const nextObj = localBranches.find((b) => localBranchName(b) === nextBranch);
@@ -262,6 +281,9 @@ export function PushDialog({ onRefresh }: PushDialogProps) {
     }
   }
 
+  const branchDisabled = localBranches.length === 0;
+  const destDisabled = !branchObj || targets.length === 0;
+
   return (
     <div
       ref={dialogRef}
@@ -273,15 +295,26 @@ export function PushDialog({ onRefresh }: PushDialogProps) {
         if (e.target === e.currentTarget) close();
       }}
     >
-      <div className="g-modal" style={{ maxWidth: 452 }} onClick={(e) => e.stopPropagation()}>
-        <div className="g-modal-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-            <PushIcon size={14} />
-            <strong>Push</strong>
-            {repoName ? (
-              <span className="g-badge g-badge--pine g-truncate" style={{ maxWidth: 160 }}>
-                {repoName}
-              </span>
+      <div className="g-modal g-push-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="g-push-header">
+          <div className={`g-push-icon${forcePush ? ' g-push-icon--danger' : ''}`}>
+            <PushIcon size={13} />
+          </div>
+          <div className="g-push-title-group">
+            <div className="g-push-title">Push</div>
+            {scopeText || remoteHost ? (
+              <div className="g-push-scope">
+                {remoteHost ? (
+                  <span className="g-badge g-badge--remote g-truncate" title={remoteHost}>
+                    {remoteHost}
+                  </span>
+                ) : null}
+                {scopeText ? (
+                  <span className="g-truncate" title={scopeText}>
+                    {scopeText}
+                  </span>
+                ) : null}
+              </div>
             ) : null}
           </div>
           <button
@@ -290,7 +323,7 @@ export function PushDialog({ onRefresh }: PushDialogProps) {
             aria-label="Close"
             onClick={close}
           >
-            <CloseIcon size={12} />
+            <CloseIcon size={11} />
           </button>
         </div>
 
@@ -300,45 +333,49 @@ export function PushDialog({ onRefresh }: PushDialogProps) {
             void handleSubmit();
           }}
         >
-          <div
-            className="g-modal-body"
-            style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
-          >
-            <div style={{ fontSize: 12, color: 'var(--g-fg-2)' }}>
-              Push your local changes to remote repository.
-            </div>
-
-            <label
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '64px 1fr',
-                alignItems: 'center',
-                gap: 8,
-                fontSize: 12,
-              }}
-            >
-              <span style={{ color: 'var(--g-fg-2)', fontWeight: 500 }}>Branch:</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                <BranchIcon size={12} />
+          <div className="g-push-body">
+            <div className="g-push-route">
+              <div className={`g-push-row${branchDisabled ? ' is-disabled' : ''}`}>
+                <span className="g-push-row-label">Branch</span>
+                <span className="g-push-row-icon g-push-row-icon--accent">
+                  <BranchIcon size={12} />
+                </span>
+                <span
+                  className={`g-push-row-value g-mono${!selectedBranch ? ' g-push-row-value--muted' : ''}`}
+                  title={selectedBranch || undefined}
+                >
+                  {selectedBranch || 'Select a local branch…'}
+                </span>
+                <span className="g-push-row-meta">
+                  {branchObj && branchObj.Ahead > 0 ? (
+                    <span className="g-badge g-nums g-push-badge-ahead">↑{branchObj.Ahead}</span>
+                  ) : null}
+                  {branchObj && branchObj.Behind > 0 ? (
+                    <span className="g-badge g-nums g-push-badge-behind">↓{branchObj.Behind}</span>
+                  ) : null}
+                </span>
+                <span className="g-push-chevron">
+                  <ChevronUpDownIcon size={11} />
+                </span>
                 <select
                   aria-label="Push branch"
-                  className="g-select g-mono"
-                  style={{ flex: 1, minWidth: 0 }}
+                  className="g-push-native-select"
                   value={selectedBranch}
-                  disabled={localBranches.length === 0}
+                  disabled={branchDisabled}
                   onChange={(e) => handleBranchChange(e.target.value)}
                 >
                   {!selectedBranch ? (
-                    <option value="">Select a local branch...</option>
+                    <option value="">Select a local branch…</option>
                   ) : null}
                   {localBranches.map((b) => {
                     const name = localBranchName(b);
                     const meta = [
                       b.IsCurrent ? 'current' : '',
                       b.Ahead > 0 ? `↑${b.Ahead}` : '',
+                      b.Behind > 0 ? `↓${b.Behind}` : '',
                     ]
                       .filter(Boolean)
-                      .join(' · ');
+                      .join(', ');
                     return (
                       <option key={b.FullRef || name} value={name}>
                         {meta ? `${name} (${meta})` : name}
@@ -347,93 +384,97 @@ export function PushDialog({ onRefresh }: PushDialogProps) {
                   })}
                 </select>
               </div>
-            </label>
 
-            <label
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '64px 1fr',
-                alignItems: 'center',
-                gap: 8,
-                fontSize: 12,
-              }}
-            >
-              <span style={{ color: 'var(--g-fg-2)', fontWeight: 500 }}>To:</span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                <BranchIcon size={12} />
+              <div className="g-push-divider" />
+
+              <div className={`g-push-row${destDisabled ? ' is-disabled' : ''}`}>
+                <span className="g-push-row-label">To</span>
+                <span className="g-push-row-icon">
+                  <RemoteGlobeIcon size={12} />
+                </span>
+                <span
+                  className={`g-push-row-value g-mono${!targetObj ? ' g-push-row-value--muted' : ''}`}
+                  title={targetObj ? `${targetObj.remote}/${targetObj.remoteBranch}` : undefined}
+                >
+                  {targetObj ? (
+                    <>
+                      <span className="g-push-remote-prefix">{targetObj.remote}/</span>
+                      <span>{targetObj.remoteBranch}</span>
+                    </>
+                  ) : (
+                    'Select destination…'
+                  )}
+                </span>
+                <span className="g-push-row-meta">
+                  {targetObj && targetObj.createsNew && targetObj.setUpstream ? (
+                    <span className="g-badge g-badge--pine g-mono">new (-u)</span>
+                  ) : targetObj && targetObj.createsNew ? (
+                    <span className="g-badge g-badge--pine g-mono">new</span>
+                  ) : targetObj && targetObj.isDefault ? (
+                    <span className="g-push-meta-text">default</span>
+                  ) : null}
+                </span>
+                <span className="g-push-chevron">
+                  <ChevronUpDownIcon size={11} />
+                </span>
                 <select
                   aria-label="Push destination"
-                  className="g-select g-mono"
-                  style={{ flex: 1, minWidth: 0 }}
+                  className="g-push-native-select"
                   value={targetObj?.key ?? ''}
-                  disabled={!branchObj || targets.length === 0}
+                  disabled={destDisabled}
                   onChange={(e) => setSelectedTargetKey(e.target.value)}
                 >
-                  {targets.map((t) => (
-                    <option key={t.key} value={t.key}>
-                      {t.createsNew && t.setUpstream ? `${t.label} [new · -u]` : t.label}
-                    </option>
-                  ))}
+                  {targets.map((t) => {
+                    const ref = `${t.remote}/${t.remoteBranch}`;
+                    const suffix =
+                      t.createsNew && t.setUpstream
+                        ? ' (new, -u)'
+                        : t.createsNew
+                          ? ' (new)'
+                          : t.isDefault
+                            ? ' (default)'
+                            : '';
+                    return (
+                      <option key={t.key} value={t.key}>
+                        {ref}
+                        {suffix}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
-            </label>
+            </div>
 
             {localBranches.length === 0 ? (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  fontSize: 11.5,
-                  color: 'var(--g-mod)',
-                }}
-              >
+              <div className="g-push-callout g-push-callout--warn">
                 <WarnTriangleIcon size={12} />
                 <span>No local branches available to push.</span>
               </div>
             ) : !branchObj ? (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  fontSize: 11.5,
-                  color: 'var(--g-mod)',
-                }}
-              >
+              <div className="g-push-callout g-push-callout--warn">
                 <WarnTriangleIcon size={12} />
                 <span>HEAD is detached in this worktree — choose a local branch above to push.</span>
               </div>
             ) : branchObj.Behind > 0 && targetObj?.isDefault && !forcePush ? (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  fontSize: 11.5,
-                  color: 'var(--g-mod)',
-                }}
-              >
+              <div className="g-push-callout g-push-callout--warn">
                 <WarnTriangleIcon size={12} />
                 <span>
                   &apos;{branchObj.Name}&apos; is {branchObj.Behind} commit(s) behind{' '}
                   {targetObj.remote}/{targetObj.remoteBranch} — pull first, or enable Force push.
                 </span>
               </div>
+            ) : targetObj &&
+              !targetObj.isDefault &&
+              targetObj.remoteBranch !== localBranchName(branchObj) ? (
+              <div className="g-push-note">
+                Pushes &apos;{branchObj.Name}&apos; to &apos;{targetObj.remote}/
+                {targetObj.remoteBranch}&apos; without changing upstream tracking.
+              </div>
             ) : null}
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 2 }}>
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                  fontSize: 12,
-                  cursor: 'pointer',
-                }}
-              >
-                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <div className="g-push-options">
+              <label className="g-push-option-row">
+                <span className="g-push-option-check">
                   <input
                     type="checkbox"
                     checked={pushAllTags}
@@ -441,57 +482,41 @@ export function PushDialog({ onRefresh }: PushDialogProps) {
                   />
                   <span>Push all tags</span>
                 </span>
-                <span className="g-badge g-mono">--tags</span>
+                <span className="g-push-flag g-mono">--tags</span>
               </label>
 
-              <div
-                style={{
-                  padding: '8px 10px',
-                  borderRadius: 6,
-                  border: forcePush
-                    ? '1px solid var(--g-danger)'
-                    : '1px solid var(--g-border-hairline)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 4,
-                }}
-              >
-                <label
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    fontSize: 12,
-                    cursor: 'pointer',
-                  }}
+              <label className="g-push-option-row">
+                <span className="g-push-option-check g-push-option-check--danger">
+                  <input
+                    type="checkbox"
+                    checked={forcePush}
+                    onChange={(e) => setForcePush(e.target.checked)}
+                  />
+                  <span>Force push</span>
+                </span>
+                <span
+                  className={`g-push-flag g-mono${forcePush ? ' g-push-flag--danger' : ''}`}
                 >
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <input
-                      type="checkbox"
-                      checked={forcePush}
-                      onChange={(e) => setForcePush(e.target.checked)}
-                    />
-                    <span>Force push</span>
-                  </span>
-                  <span className="g-badge g-mono">--force-with-lease</span>
-                </label>
-                {forcePush ? (
-                  <div style={{ fontSize: 11, color: 'var(--g-danger)', paddingLeft: 20 }}>
-                    Rewrites remote branch history safely only if remote matches your last fetch.
-                  </div>
-                ) : null}
-              </div>
+                  --force-with-lease
+                </span>
+              </label>
+
+              {forcePush ? (
+                <div className="g-push-callout g-push-callout--danger">
+                  <WarnTriangleIcon size={12} />
+                  <span>Rewrites remote history only if it matches your last fetch.</span>
+                </div>
+              ) : null}
             </div>
           </div>
 
-          <div className="g-modal-footer">
+          <div className="g-modal-footer g-push-footer">
             <button type="button" className="g-btn-secondary" onClick={close}>
               Cancel
             </button>
             <button
               type="submit"
-              className={forcePush ? 'g-btn-danger' : 'g-btn-primary'}
+              className={forcePush ? 'g-btn-danger-solid' : 'g-btn-primary'}
               disabled={!ready}
             >
               {forcePush ? 'Force Push' : 'Push'}

@@ -2270,15 +2270,22 @@ func TestPushConfirmSheetBranchTargetsTagsAndForce(t *testing.T) {
 	}, 390, 844)
 	tt.Frame()
 
-	// Open Push sheet from Refs tab for `topic` -> pre-selects `topic` and `default (origin/topic) · -u`.
+	// Open Push sheet from Refs tab for `topic` -> pre-selects `topic` and `origin/topic` (`new (-u)`).
 	st.PreparePushSheet(s0, "refs/heads/topic")
 	st.OpenSheet(views.SheetPushConfirm, s0.Target)
 	tt.Frame()
-	if _, ok := tt.Find("default (origin/topic) · -u"); !ok {
-		t.Fatal("Push sheet did not default to origin/topic for selected branch")
+	if !tt.HasText("origin/topic") || !tt.HasText("new (-u)") {
+		t.Fatal("Push sheet did not default to origin/topic (new -u) for selected branch")
+	}
+	if tt.HasText("Rewrites remote history") {
+		t.Fatal("Force push danger callout should stay hidden until armed")
 	}
 
-	// Pick origin/develop, enable Push all tags and Force push, then confirm.
+	// Expand destination picker, pick origin/develop, enable Push all tags and Force push, then confirm.
+	if err := tt.Click("Push destination"); err != nil {
+		t.Fatalf("expand Push destination picker: %v", err)
+	}
+	tt.Frame()
 	if err := tt.Click("origin/develop"); err != nil {
 		t.Fatalf("select origin/develop: %v", err)
 	}
@@ -2286,6 +2293,9 @@ func TestPushConfirmSheetBranchTargetsTagsAndForce(t *testing.T) {
 	st.PushAllTags.Set(true)
 	st.PushForce.Set(true)
 	tt.Frame()
+	if !tt.HasText("Rewrites remote history") {
+		t.Fatal("Force push danger callout did not appear when armed")
+	}
 	if err := tt.Click("Force Push · MacBook Pro · origin/develop"); err != nil {
 		t.Fatalf("click Force Push: %v", err)
 	}

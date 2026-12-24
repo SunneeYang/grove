@@ -2045,73 +2045,127 @@ func (m *app) pushDialogContent(d *dialog, w int) (title, context string, lines 
 	if ps == nil {
 		return "Push", d.context, nil, 0, "Esc cancel"
 	}
-	lines = append(lines, s.Muted.Render("Push your local changes to remote repository."))
+	ctx := d.context
+	if d.hostID != "" && d.hostID != groveapp.LocalHostID {
+		if host := m.hostDisplayName(d.hostID); host != "" && host != ctx {
+			ctx = host + " / " + ctx
+		}
+	}
 
-	branchVal := "Select a local branch…"
 	var selectedBranch model.BranchInfo
-	if ps.branchIdx >= 0 && ps.branchIdx < len(ps.branches) {
+	hasBranch := ps.branchIdx >= 0 && ps.branchIdx < len(ps.branches)
+	if hasBranch {
 		selectedBranch = ps.branches[ps.branchIdx]
-		branchVal = groveapp.PushLocalBranchName(selectedBranch)
-		if selectedBranch.Ahead > 0 {
-			branchVal += fmt.Sprintf(" (↑%d)", selectedBranch.Ahead)
-		}
 	}
-	targetVal := "–"
 	var selectedTarget groveapp.PushTarget
-	if ps.targetIdx >= 0 && ps.targetIdx < len(ps.targets) {
+	hasTarget := ps.targetIdx >= 0 && ps.targetIdx < len(ps.targets)
+	if hasTarget {
 		selectedTarget = ps.targets[ps.targetIdx]
-		targetVal = selectedTarget.Label
-		if selectedTarget.CreatesNew && selectedTarget.SetUpstream {
-			targetVal += " [new · -u]"
-		} else if selectedTarget.CreatesNew {
-			targetVal += " [new]"
-		}
 	}
 
-	renderPicker := func(label, val string, selected, hasChoices bool) string {
+	renderRouteRow := func(label string, selected, hasChoices bool, value, meta string) string {
 		rs, mark := rowStyle(s, selected, true)
-		arrows := ""
+		left := mark + fit(rs.Muted.Render(label), 8) + rs.RowSpace.Render(" ") + value
+		right := meta
 		if hasChoices {
-			arrows = "◀ " + val + " ▶"
-		} else {
-			arrows = val
+			arrows := rs.Muted.Render("◂ ▸")
+			if right != "" {
+				right += rs.RowSpace.Render("  ") + arrows
+			} else {
+				right = arrows
+			}
 		}
-		line := mark + fit(rs.Muted.Render(label), 9) + rs.RowSpace.Render(" ") + rs.RepoRow.Render(terminalText(arrows))
-		return fitStyled(line, w, rs.RowSpace)
+		if right == "" {
+			return fitStyled(left, w, rs.RowSpace)
+		}
+		rightW := lipgloss.Width(right)
+		leftW := max(1, w-rightW-1)
+		return fitStyled(fitStyled(left, leftW, rs.RowSpace)+rs.RowSpace.Render(" ")+right, w, rs.RowSpace)
 	}
-	lines = append(lines,
-		renderPicker("Branch:", branchVal, ps.row == 0, len(ps.branches) > 1 || ps.branchIdx < 0 && len(ps.branches) > 0),
-		renderPicker("To:", targetVal, ps.row == 1, len(ps.targets) > 1),
-	)
 
-	tagLabel := checkLabel(s, ps.pushAllTags, "Push all tags (--tags) (t)")
-	if ps.row == 2 {
-		tagLabel = s.SelectionBar.Render("▸ ") + tagLabel
-	} else {
-		tagLabel = "  " + tagLabel
+	// Row 0: Branch
+	branchRS, _ := rowStyle(s, ps.row == 0, true)
+	branchVal := branchRS.Muted.Render("Select a local branch…")
+	branchMeta := ""
+	if hasBranch {
+		branchVal = branchRS.RepoRow.Render(terminalText(groveapp.PushLocalBranchName(selectedBranch)))
+		branchMeta = branchRS.RenderAheadBehind(selectedBranch.Ahead, selectedBranch.Behind)
 	}
-	forceLabel := checkLabel(s, ps.forcePush, "Force push (--force-with-lease) (F)")
-	if ps.row == 3 {
-		forceLabel = s.SelectionBar.Render("▸ ") + forceLabel
-	} else {
-		forceLabel = "  " + forceLabel
+	hasBranchChoices := len(ps.branches) > 1 || (!hasBranch && len(ps.branches) > 0)
+
+	// Row 1: To
+	targetRS, _ := rowStyle(s, ps.row == 1, true)
+	targetVal := targetRS.Muted.Render("Select destination…")
+	targetMeta := ""
+	if hasTarget {
+		if selectedTarget.Remote != "" && selectedTarget.RemoteBranch != "" {
+			targetVal = targetRS.Muted.Render(terminalText(selectedTarget.Remote+"/")) +
+				targetRS.RepoRow.Render(terminalText(selectedTarget.RemoteBranch))
+		} else {
+			targetVal = targetRS.RepoRow.Render(terminalText(selectedTarget.DisplayRef()))
+		}
+		switch {
+		case selectedTarget.CreatesNew && selectedTarget.SetUpstream:
+			targetMeta = targetRS.Brand.Render("new (-u)")
+		case selectedTarget.CreatesNew:
+			targetMeta = targetRS.Brand.Render("new")
+		case selectedTarget.IsDefault:
+			targetMeta = targetRS.Muted.Render("default")
+		}
 	}
-	lines = append(lines, tagLabel, forceLabel)
+
+	renderOptionRow := func(checked, selected, danger bool, label, flag, keyHint string) string {
+		prefix := "  "
+		if selected {
+			prefix = s.SelectionBar.Render("▸ ")
+		}
+		box := s.Muted.Render("[ ] ")
+		if checked {
+			if danger {
+				box = s.HealthErr.Bold(true).Render("[x] ")
+			} else {
+				box = s.CheckOn.Render("[x] ")
+			}
+		}
+		left := prefix + box + s.RepoRow.Render(label)
+		flagStyle := s.Muted
+		if danger && checked {
+			flagStyle = s.HealthErr
+		}
+		right := flagStyle.Render(flag) + s.Muted.Render(" ("+keyHint+")")
+		rightW := lipgloss.Width(right)
+		leftW := max(1, w-rightW-1)
+		return fit(left, leftW) + " " + right
+	}
+
+	lines = append(lines,
+		renderRouteRow("Branch", ps.row == 0, hasBranchChoices, branchVal, branchMeta),
+		renderRouteRow("To", ps.row == 1, len(ps.targets) > 1, targetVal, targetMeta),
+		s.ModalRule.Render(strings.Repeat("─", max(1, w))),
+		renderOptionRow(ps.pushAllTags, ps.row == 2, false, "Push all tags", "--tags", "t"),
+		renderOptionRow(ps.forcePush, ps.row == 3, true, "Force push", "--force-with-lease", "F"),
+	)
 
 	switch {
 	case len(ps.branches) == 0:
 		lines = append(lines, s.HealthWarn.Render("▲ No local branches available to push."))
-	case ps.branchIdx < 0:
-		lines = append(lines, s.HealthWarn.Render("▲ HEAD is detached — press ←/→ on Branch to select one."))
+	case !hasBranch:
+		lines = append(lines, s.HealthWarn.Render("▲ HEAD is detached — press ←/→ on Branch to choose one."))
 	case ps.forcePush:
-		lines = append(lines, s.HealthErr.Render("▲ Rewrites remote history if unchanged since last fetch."))
+		lines = append(lines, s.HealthErr.Render("▲ Rewrites remote history only if it matches your last fetch."))
 	case selectedBranch.Behind > 0 && selectedTarget.IsDefault:
 		lines = append(lines, s.HealthWarn.Render(fmt.Sprintf("▲ %d commit(s) behind %s — pull first or enable Force push.", selectedBranch.Behind, selectedTarget.DisplayRef())))
+	case hasTarget && !selectedTarget.IsDefault && selectedTarget.RemoteBranch != groveapp.PushLocalBranchName(selectedBranch):
+		lines = append(lines, s.Muted.Render(fmt.Sprintf("Pushes '%s' to '%s' without changing upstream tracking.", selectedBranch.Name, selectedTarget.DisplayRef())))
 	}
 
 	actionHint := "Enter push"
 	if ps.forcePush {
 		actionHint = "Enter force push"
 	}
-	return "Push", d.context, lines, 1 + ps.row, "j/k move · ←/→ choose · Space toggle · " + actionHint + " · Esc cancel"
+	activeRow := ps.row
+	if ps.row >= 2 {
+		activeRow++ // skip hairline rule between route block and options
+	}
+	return "Push", ctx, lines, activeRow, "j/k move · ←/→ choose · Space toggle · " + actionHint + " · Esc cancel"
 }

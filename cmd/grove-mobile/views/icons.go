@@ -51,6 +51,8 @@ var (
 	icRightChevron   = parseVec24("M9 5l7 7-7 7", 1.75)
 	icDownChevron    = parseVec24("M5 9l7 7 7-7", 1.75)
 	icUpChevron      = parseVec24("M5 15l7-7 7 7", 1.75)
+	icUpDown         = parseVec24("M7 9l5-5 5 5 M7 15l5 5 5-5", 1.7)
+	icRemoteGlobe    = parseVec24("M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18 M3.4 12h17.2 M12 3c2.8 3 2.8 15 0 18c-2.8-3-2.8-15 0-18", 1.6)
 	icMenu           = parseVec24("M4 7h16 M4 12h16 M4 17h16", 1.75)
 	icStash          = parseVec24("M4 7h16v12H4z M2 4h20v3H2z M9 12h6", 1.6)
 	icSettings       = parseVec24("M4 6h16 M4 12h16 M4 18h16 M9 4v4 M15 10v4 M11 16v4", 1.65)

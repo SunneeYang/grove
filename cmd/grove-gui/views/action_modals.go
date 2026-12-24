@@ -904,39 +904,102 @@ func pushModalSelection(vm *ViewModel, branchName, targetKey string, pushAllTags
 	return app.BuildPushOptions(br, chosen, pushAllTags, forcePush), br, chosen, true
 }
 
-func pushSelectButton(p theme.Palette, label, value, placeholder string, badge string, badgeFg, badgeBg s.Color, disabled bool, iconColor s.Color, buildMenu func(*ui.Menu)) ui.Element {
-	bg, border, hoverBorder := p.BgInput, p.BorderHairline, p.BorderStrong
-	fg := p.TextPrimary
-	if value == "" {
-		fg = p.TextMuted
-		value = placeholder
-	}
+func pushRouteRow(
+	p theme.Palette,
+	rowLabel, accessLabel, tooltip string,
+	icon func(s.Color) ui.Element,
+	iconColor s.Color,
+	disabled bool,
+	labelWidth float32,
+	buildMenu func(*ui.Menu),
+	value func(),
+	meta func(),
+) ui.Element {
 	if disabled {
-		fg = p.TextMuted
+		iconColor = p.TextMuted
 	}
-	btn := ui.ButtonBase().Label(label).Disabled(disabled).
+	btn := ui.ButtonBase().Label(accessLabel).Disabled(disabled).
 		Style(
-			s.Grow(1), s.MinWidth(0), s.Height(max(30, p.SearchHeight+6)), s.Padding(0, 10), s.Gap(7),
-			s.Align(s.Center), s.Radius(theme.RadiusMd), s.Background(bg),
-			s.BorderWidth(1), s.BorderColor(border),
+			s.Width(s.Fill), s.Height(max(36, p.SearchHeight+12)), s.Padding(0, 10), s.Gap(8),
+			s.Align(s.Center), s.Radius(theme.RadiusMd-1), s.Background(s.Transparent),
 			s.Cursor(s.CursorPointer), controlTransition(),
-			s.Hover(s.Background(p.BgHover), s.BorderColor(hoverBorder)),
+			s.Hover(s.Background(p.BgHover)),
 			s.Pressed(s.Background(p.BgPressed)),
 		)
+	if tooltip != "" {
+		btn.Tooltip(tooltip)
+	}
 	if buildMenu != nil && !disabled {
 		btn.Menu(buildMenu)
 	}
 	return btn.Children(func() {
-		vecBranch(iconColor)
-		ui.Text(value).Tooltip(value).Style(
-			s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontBodySm),
-			s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"),
+		ui.Text(rowLabel).Style(
+			s.Width(labelWidth), s.NoShrink(true), s.FontSize(p.FontCaption),
+			s.FontWeight(s.Medium), s.TextColor(p.TextMuted), s.SingleLine(true),
 		)
-		if badge != "" {
-			Badge(p, badge, badgeFg, badgeBg)
+		ui.Box().Style(s.Width(14), s.Height(14), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+			icon(iconColor)
+		})
+		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(6)).Children(value)
+		if meta != nil {
+			meta()
 		}
 		vecUpDown(p.TextMuted)
 	})
+}
+
+func pushModalHeader(p theme.Palette, vm *ViewModel, forcePush *ui.Signal[bool], closeDialog func()) {
+	repoName := ""
+	if vm.SelectedRepo != nil {
+		repoName = vm.SelectedRepo.Name
+	}
+	wtName := ""
+	if vm.SelectedWorktree != nil && !vm.SelectedWorktree.IsMain {
+		wtName = remotepath.Base(vm.SelectedWorktree.Path)
+	}
+	scopeText := repoName
+	if wtName != "" {
+		if scopeText != "" && scopeText != wtName {
+			scopeText += " / " + wtName
+		} else {
+			scopeText = wtName
+		}
+	}
+	remoteHost := ""
+	if vm.SelectedHostKind() != app.HostKindLocal {
+		remoteHost = vm.SelectedHostName()
+	}
+
+	ui.Row().Style(s.Width(s.Fill), s.Padding(16, 20, 12, 20), s.Gap(10), s.Align(s.Center), s.NoShrink(true)).
+		Children(func() {
+			ui.DynamicOn(forcePush.Get, func(armed bool) {
+				tone := toneAccent
+				if armed {
+					tone = toneDanger
+				}
+				dialogIconWell(p, tone, vecPush)
+			})
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+				ui.Text("Push").Style(
+					s.FontSize(p.FontModalTitle), s.FontWeight(s.Semibold),
+					s.TextColor(p.TextPrimary), s.SingleLine(true),
+				)
+				if scopeText != "" || remoteHost != "" {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+						if remoteHost != "" {
+							Badge(p, remoteHost, p.HostRemote, p.HostRemoteSubtle, s.MaxWidth(120), s.Ellipsis("…")).Tooltip(remoteHost)
+						}
+						if scopeText != "" {
+							ui.Text(scopeText).Tooltip(scopeText).Style(
+								s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption),
+								s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"),
+							)
+						}
+					})
+				}
+			})
+			MiniAction(p, "", "Close", false, closeDialog, vecClose).Style(s.Width(24), s.Height(24), s.Radius(theme.RadiusMd))
+		})
 }
 
 func PushModal(
@@ -950,17 +1013,10 @@ func PushModal(
 	closeDialog func(),
 	submit func(ActionInput),
 ) {
-	vm0 := read()
-	ctxBadge := ""
-	if vm0.SelectedWorktree != nil && !vm0.SelectedWorktree.IsMain {
-		ctxBadge = remotepath.Base(vm0.SelectedWorktree.Path)
-	} else if vm0.SelectedRepo != nil {
-		ctxBadge = vm0.SelectedRepo.Name
-	}
-	dialogHeader(p, "Push", ctxBadge, toneAccent, vecPush, false, closeDialog)
+	pushModalHeader(p, read(), forcePush, closeDialog)
 	dialogBody(p, read, true, func() {
-		dialogNote(p, "Push your local changes to remote repository.")
-		labelWidth := max(52, p.FontCaption*4.8)
+		labelWidth := max(46, p.FontCaption*4.4)
+		refSize := p.FontMono
 		ui.Dynamic(func() {
 			vm := read()
 			locals := app.LocalPushBranches(vm.Branches)
@@ -968,20 +1024,21 @@ func PushModal(
 			_, br, target, ready := pushModalSelection(vm, curBranchName, selectedTarget.Get(), pushAllTags.Get(), forcePush.Get())
 			targets := app.PushTargetsForBranch(br, vm.Branches, vm.DefaultRemote)
 
-			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-				// Branch row
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-					ui.Text("Branch:").Style(s.Width(labelWidth), s.NoShrink(true), s.FontSize(p.FontBodySm),
-						s.FontWeight(s.Medium), s.TextColor(p.TextSecondary), s.SingleLine(true))
-					branchBadge, branchFg, branchBg := "", p.Ahead, p.Ahead.Alpha(0.15)
-					if ready && br.Ahead > 0 {
-						branchBadge = fmt.Sprintf("↑%d", br.Ahead)
-					}
-					pushSelectButton(p, "Push branch", curBranchName, "Select a local branch…", branchBadge, branchFg, branchBg, len(locals) == 0, p.Accent, func(m *ui.Menu) {
+			// Unified recessed Push Route card (Branch -> To) with concentric hover rows.
+			ui.Column().Style(
+				s.Width(s.Fill), s.Padding(3), s.Radius(theme.RadiusMd+2),
+				s.Background(p.BgPane), s.BorderWidth(1), s.BorderColor(p.BorderHairline),
+				s.Shadow(insetShadowFor(p)),
+			).Children(func() {
+				// Source branch picker row
+				pushRouteRow(
+					p, "Branch", "Push branch", curBranchName, vecBranch, p.Accent,
+					len(locals) == 0, labelWidth,
+					func(m *ui.Menu) {
 						for _, item := range locals {
 							local := item
 							name := app.PushLocalBranchName(local)
-							subParts := make([]string, 0, 3)
+							subParts := make([]string, 0, 4)
 							if local.IsCurrent {
 								subParts = append(subParts, "current worktree")
 							}
@@ -999,27 +1056,48 @@ func PushModal(
 								syncTarget(name)
 							})
 							if len(subParts) > 0 {
-								mi.Subtitle(strings.Join(subParts, " · "))
+								mi.Subtitle(strings.Join(subParts, ", "))
 							}
 						}
-					})
+					},
+					func() {
+						text, fg := curBranchName, p.TextPrimary
+						if text == "" {
+							text, fg = "Select a local branch…", p.TextMuted
+						} else if len(locals) == 0 {
+							fg = p.TextMuted
+						}
+						ui.Text(text).Style(
+							s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(refSize),
+							s.TextColor(fg), s.SingleLine(true), s.Ellipsis("…"),
+						)
+					},
+					func() {
+						if !ready {
+							return
+						}
+						if br.Ahead > 0 {
+							Badge(p, fmt.Sprintf("↑%d", br.Ahead), p.Ahead, p.Ahead.Alpha(0.14))
+						}
+						if br.Behind > 0 {
+							Badge(p, fmt.Sprintf("↓%d", br.Behind), p.Behind, p.BehindBg)
+						}
+					},
+				)
+
+				ui.Box().Style(s.Width(s.Fill), s.Padding(2, 10)).Children(func() {
+					HairlineH(p)
 				})
 
-				// To row
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-					ui.Text("To:").Style(s.Width(labelWidth), s.NoShrink(true), s.FontSize(p.FontBodySm),
-						s.FontWeight(s.Medium), s.TextColor(p.TextSecondary), s.SingleLine(true))
-					targetLabel := ""
-					targetBadge, targetBadgeFg, targetBadgeBg := "", p.Accent, p.AccentSubtle
-					if ready {
-						targetLabel = target.Label
-						if target.CreatesNew && target.SetUpstream {
-							targetBadge = "new · -u"
-						} else if target.CreatesNew {
-							targetBadge = "new"
-						}
-					}
-					pushSelectButton(p, "Push destination", targetLabel, "Select destination…", targetBadge, targetBadgeFg, targetBadgeBg, !ready || len(targets) == 0, p.TextSecondary, func(m *ui.Menu) {
+				// Destination picker row
+				targetTip := ""
+				if ready {
+					targetTip = target.DisplayRef()
+				}
+				pushRouteRow(
+					p, "To", "Push destination", targetTip, vecRemoteGlobe, p.TextSecondary,
+					!ready || len(targets) == 0, labelWidth,
+					func(m *ui.Menu) {
 						for i, item := range targets {
 							t := item
 							if i == 1 {
@@ -1028,18 +1106,54 @@ func PushModal(
 							sub := "existing remote branch"
 							switch {
 							case t.IsDefault && t.CreatesNew && t.SetUpstream:
-								sub = "creates remote branch · sets upstream (-u)"
+								sub = "default, creates remote branch and sets upstream (-u)"
 							case t.IsDefault && !t.CreatesNew:
-								sub = "tracked upstream"
+								sub = "default tracked upstream"
 							case t.CreatesNew:
 								sub = "creates remote branch"
 							}
-							m.Item(t.Label).Subtitle(sub).Radio(t.Key() == target.Key()).OnClick(func() {
+							m.Item(t.DisplayRef()).Subtitle(sub).Radio(t.Key() == target.Key()).OnClick(func() {
 								selectedTarget.Set(t.Key())
 							})
 						}
-					})
-				})
+					},
+					func() {
+						if !ready {
+							ui.Text("Select destination…").Style(
+								s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(refSize),
+								s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"),
+							)
+							return
+						}
+						if target.Remote != "" && target.RemoteBranch != "" {
+							ui.Spans([]ui.Span{
+								{Text: target.Remote + "/", Style: s.TextColor(p.TextSecondary)},
+								{Text: target.RemoteBranch, Style: s.TextColor(p.TextPrimary)},
+							}).Style(
+								s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(refSize),
+								s.SingleLine(true), s.Ellipsis("…"),
+							)
+							return
+						}
+						ui.Text(target.DisplayRef()).Style(
+							s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(refSize),
+							s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"),
+						)
+					},
+					func() {
+						if !ready {
+							return
+						}
+						switch {
+						case target.CreatesNew && target.SetUpstream:
+							Badge(p, "new (-u)", p.Accent, p.AccentSubtle)
+						case target.CreatesNew:
+							Badge(p, "new", p.Accent, p.AccentSubtle)
+						case target.IsDefault:
+							ui.Text("default").Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted), s.NoShrink(true))
+						}
+					},
+				)
 			})
 
 			switch {
@@ -1054,24 +1168,42 @@ func PushModal(
 			}
 		})
 
-		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+		// Unified flush options aligned to the modal's 20px horizontal rail.
+		ui.Column().Style(s.Width(s.Fill), s.Padding(2, 0, 0, 0), s.Gap(6)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.MinHeight(26), s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Checkbox(pushAllTags, "Push all tags").Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
 				ui.Spacer()
-				Badge(p, "--tags", p.TextMuted, p.BgControl)
+				ui.Text("--tags").Style(s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta), s.TextColor(p.TextMuted), s.NoShrink(true))
 			})
-			dialogOptionBox(p, toneDanger, forcePush.Get, func() {
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-					ui.Checkbox(forcePush, "Force push").FocusRingColor(p.Danger.Alpha(0.55)).
-						Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
-					ui.Spacer()
-					Badge(p, "--force-with-lease", p.TextMuted, p.BgControl)
-				})
-				ui.Show(forcePush.Get, func() {
-					ui.Text("Rewrites remote branch history safely only if remote matches your last fetch.").Style(
-						s.Margin(0, 0, 0, 22), s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(p.Danger),
+			dangerTheme := p.UITheme()
+			dangerTheme.Accent = p.Danger
+			dangerTheme.AccentHover = p.Danger
+			dangerTheme.AccentPressed = p.Danger
+			dangerTheme.Focus = p.Danger.Alpha(0.55)
+			if p.Dark {
+				dangerTheme.AccentText = p.AccentText
+			} else {
+				dangerTheme.AccentText = p.TextInverse
+			}
+			ui.Row().Style(s.Width(s.Fill), s.MinHeight(26), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Themed(dangerTheme).Style(s.Background(s.Transparent)).Children(func() {
+					ui.Checkbox(forcePush, "Force push").FocusRingColor(p.Danger.Alpha(0.55)).Style(
+						s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary),
 					)
 				})
+				ui.Spacer()
+				ui.Text("--force-with-lease").Style(
+					s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta), s.NoShrink(true),
+					s.Dynamic(func() s.Attr {
+						if forcePush.Get() {
+							return s.TextColor(p.Danger)
+						}
+						return s.TextColor(p.TextMuted)
+					}),
+				)
+			})
+			ui.Show(forcePush.Get, func() {
+				dialogCallout(p, toneDanger, "Rewrites remote history only if it matches your last fetch.")
 			})
 		})
 	})

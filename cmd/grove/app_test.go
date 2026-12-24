@@ -1705,6 +1705,15 @@ func TestTUIPushDialogWorktreeBranchTargetsAndForce(t *testing.T) {
 	if got := m.dialog.push.targets[m.dialog.push.targetIdx].Label; got != "default (origin/main)" {
 		t.Fatalf("default target = %q, want default (origin/main)", got)
 	}
+	rendered := ansi.Strip(m.dialogView(72, 20))
+	if strings.Contains(rendered, "Push your local changes") {
+		t.Fatalf("TUI Push dialog should omit boilerplate subtitle:\n%s", rendered)
+	}
+	for _, want := range []string{"Branch", "main", "To", "origin/main", "default", "Push all tags", "--tags", "Force push", "--force-with-lease"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("TUI Push dialog missing %q:\n%s", want, rendered)
+		}
+	}
 
 	// Switch branch to `topic`, toggle Push all tags (`t`), and confirm with Enter.
 	keys(t, m, "l", "t", "enter")
