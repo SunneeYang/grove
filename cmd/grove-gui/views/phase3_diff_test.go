@@ -1038,6 +1038,7 @@ func TestDiffHorizontalScroll(t *testing.T) {
 			})
 		}, 400, 300)
 		tt.Frame()
+		awaitRendered(t, tt, "Before image")
 		v6Click(t, tt, "Actual pixel size")
 		tt.Frame()
 		// Small 86x50 image stays centered in all three 100% modes and does not scroll.
@@ -1053,6 +1054,7 @@ func TestDiffHorizontalScroll(t *testing.T) {
 			})
 		}, 400, 300)
 		smallTT.Frame()
+		awaitRendered(t, smallTT, "Before image")
 		v6Click(t, smallTT, "Actual pixel size")
 		smallTT.Frame()
 		for _, mode := range []struct {
@@ -1067,6 +1069,7 @@ func TestDiffHorizontalScroll(t *testing.T) {
 				v6Click(t, smallTT, mode.tab)
 				smallTT.Frame()
 			}
+			awaitRendered(t, smallTT, mode.imgLabel)
 			before, ok := smallTT.Find(mode.imgLabel)
 			if !ok {
 				t.Fatalf("small mode %q: missing %s", mode.tab, mode.imgLabel)
@@ -1094,6 +1097,7 @@ func TestDiffHorizontalScroll(t *testing.T) {
 				v6Click(t, tt, mode.tab)
 				tt.Frame()
 			}
+			awaitRendered(t, tt, mode.imgLabel)
 			before, ok := tt.Find(mode.imgLabel)
 			if !ok {
 				t.Fatalf("mode %q: missing %s", mode.tab, mode.imgLabel)
