@@ -773,4 +773,111 @@ describe('CommitGraphStage snapshot sync and live Push refresh', () => {
     const innerList = row.parentElement as HTMLElement;
     expect(Number.parseInt(innerList.style.minWidth, 10)).toBeGreaterThanOrEqual(expectedWidth + 440);
   });
+
+  it('offers branch checkout on branch-tip double-click, notifies on current-only tip, and falls back to detached HEAD for plain/diverged commits', async () => {
+    const onRefresh = vi.fn();
+    let nextCheckoutOutcome: { Kind: string; Reapplied?: boolean } = { Kind: 'succeeded' };
+    const sent = installMockHost((method) => {
+      if (method === 'diff.getCommitFiles') return { files: [] };
+      if (method === 'branch.checkout') return { outcome: nextCheckoutOutcome };
+      if (method === 'branch.stashAndSwitch') return { outcome: { Kind: 'succeeded', Reapplied: true } };
+      return {};
+    });
+
+    const mainHead: CommitItem = {
+      Hash: 'aaaa1111aaaa1111',
+      ShortHash: 'aaaa111',
+      Author: 'Alice',
+      Date: '2026-12-15',
+      Subject: 'Main head commit',
+      Refs: ['HEAD -> main', 'origin/main'],
+    };
+    const topicTip: CommitItem = {
+      Hash: 'bbbb2222bbbb2222',
+      ShortHash: 'bbbb222',
+      Author: 'Bob',
+      Date: '2026-12-14',
+      Subject: 'Topic tip commit',
+      Refs: ['topic', 'origin/topic'],
+    };
+    const divergedRemote: CommitItem = {
+      Hash: 'cccc3333cccc3333',
+      ShortHash: 'cccc333',
+      Author: 'Bob',
+      Date: '2026-12-13',
+      Subject: 'Older remote commit',
+      Refs: ['origin/topic'],
+    };
+
+    const snap = makeSnapshot([mainHead, topicTip, divergedRemote], false);
+    snap.Branches = [
+      { Name: 'main', FullRef: 'refs/heads/main', IsCurrent: true, IsRemote: false, Ahead: 0, Behind: 0, HeadSHA: 'aaaa111' },
+      { Name: 'topic', FullRef: 'refs/heads/topic', IsCurrent: false, IsRemote: false, Ahead: 0, Behind: 0, HeadSHA: 'bbbb222' },
+      { Name: 'origin/main', FullRef: 'refs/remotes/origin/main', IsCurrent: false, IsRemote: true, Ahead: 0, Behind: 0, HeadSHA: 'aaaa111' },
+      { Name: 'origin/topic', FullRef: 'refs/remotes/origin/topic', IsCurrent: false, IsRemote: true, Ahead: 0, Behind: 0, HeadSHA: 'cccc333' },
+    ];
+
+    patchWorkbenchState({
+      repoPath: '/repos/grove',
+      worktreePath: '/repos/grove',
+      hostId: 'local',
+      repoName: 'grove',
+      mode: 'graph',
+      snapshot: snap,
+      snapshotRevision: 1,
+      stashSwitchReapply: true,
+    });
+
+    render(<CommitGraphStage onRefresh={onRefresh} onReloadDiffOptions={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText('Topic tip commit')).toBeTruthy());
+
+    // 1. Current-only HEAD commit notifies instead of opening detached checkout modal.
+    fireEvent.doubleClick(screen.getAllByText('Main head commit')[0]);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(sent).toContainEqual(
+      expect.objectContaining({ type: 'notify', level: 'info', message: "Already on 'main'" }),
+    );
+
+    // 2. Branch-tip commit opens Checkout Branch modal with branch pre-selected; dirty switch chains to Stash & Reapply.
+    nextCheckoutOutcome = { Kind: 'needs_stash' };
+    fireEvent.doubleClick(screen.getByText('Topic tip commit'));
+    expect(screen.getByRole('dialog', { name: 'Checkout Branch' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Checkout Branch' }));
+    await waitFor(() => {
+      expect(sent).toContainEqual(
+        expect.objectContaining({
+          type: 'rpc',
+          method: 'branch.checkout',
+          params: expect.objectContaining({ target: 'refs/heads/topic' }),
+        }),
+      );
+      expect(screen.getByRole('dialog', { name: 'Uncommitted Changes' })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Stash & Reapply' }));
+    await waitFor(() => {
+      expect(sent).toContainEqual(
+        expect.objectContaining({
+          type: 'rpc',
+          method: 'branch.stashAndSwitch',
+          params: expect.objectContaining({ target: 'refs/heads/topic', reapplyStash: true }),
+        }),
+      );
+      expect(onRefresh).toHaveBeenCalled();
+    });
+
+    // 3. Remote-only commit whose local branch points elsewhere stays Checkout Commit (Detached HEAD).
+    nextCheckoutOutcome = { Kind: 'succeeded' };
+    fireEvent.doubleClick(screen.getByText('Older remote commit'));
+    expect(screen.getByRole('dialog', { name: 'Checkout Commit' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Checkout (Detached HEAD)' }));
+    await waitFor(() => {
+      expect(sent).toContainEqual(
+        expect.objectContaining({
+          type: 'rpc',
+          method: 'branch.checkout',
+          params: expect.objectContaining({ target: 'cccc3333cccc3333', isCommit: true }),
+        }),
+      );
+    });
+  });
 });

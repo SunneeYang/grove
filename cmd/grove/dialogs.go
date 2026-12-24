@@ -38,6 +38,7 @@ type dialog struct {
 
 	trees          []model.WorktreeInfo
 	tree           model.WorktreeInfo
+	branches       []model.BranchInfo
 	report         model.HealthReport
 	options        model.MaintenanceOptions
 	results, paths []string
@@ -387,6 +388,35 @@ func (m *app) newTag(ref, name string) tea.Cmd {
 		}))
 	}
 	m.dialog = d
+	return nil
+}
+
+func (m *app) checkoutCommit(c model.CommitItem) tea.Cmd {
+	if m.guardOperation() {
+		return nil
+	}
+	plan := groveapp.PlanCommitCheckout(m.data.branches, m.data.branch, c)
+	if len(plan.Candidates) == 0 && plan.CurrentBranch != "" {
+		m.setNotice(fmt.Sprintf("Already on '%s'.", plan.CurrentBranch), nil)
+		return nil
+	}
+	if len(plan.Candidates) == 0 {
+		return m.checkoutDetached(c.Hash, c.ShortHash+" · "+c.Subject, "Commit")
+	}
+	activeSvc := m.activeServices()
+	if activeSvc == nil {
+		m.setNotice("Host "+m.hostDisplayName(m.activeHostID())+" is offline.", nil)
+		return nil
+	}
+	m.dialog = &dialog{
+		kind:        "checkout-commit",
+		title:       "Checkout Branch",
+		context:     c.ShortHash,
+		description: c.ShortHash + " · " + c.Subject,
+		ref:         c.Hash,
+		branches:    plan.Candidates,
+		newFrom:     func() tea.Cmd { return m.newBranch(c.Hash, c.ShortHash) },
+	}
 	return nil
 }
 
@@ -1224,6 +1254,30 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 			})
 		}
 		d.index, _ = listMove(k, d.index, 4, 4)
+	case "checkout-commit":
+		switch k {
+		case "n":
+			if d.newFrom != nil {
+				return d.newFrom()
+			}
+		case "enter":
+			if d.index < len(d.branches) {
+				b := d.branches[d.index]
+				return m.checkoutBranch(refRow{kind: "branch", ref: b.FullRef, name: b.Name, branch: b})
+			}
+			activeSvc := m.activeServices()
+			if activeSvc == nil {
+				d.err = errors.New("host is offline")
+				return nil
+			}
+			svc, target, ref := activeSvc.Branch, m.active.target(), d.ref
+			return m.repoAction("Checkout Commit…", d, func(ctx context.Context) (string, error) {
+				r, err := svc.CheckoutCommit(ctx, target, ref)
+				return r.Output, err
+			})
+		default:
+			d.index, _ = listMove(k, d.index, len(d.branches)+1, 6)
+		}
 	case "reset":
 		if k == "enter" {
 			activeSvc := m.activeServices()
@@ -1617,6 +1671,19 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 			}
 		}
 		return "Pull Strategy", fmt.Sprintf("%s · ↓%d behind", m.data.branch, behind), stringChoices(options, d.index, w, s), d.index, "j/k select · Enter pull · Esc close"
+	case "checkout-commit":
+		lines = []string{terminalText(d.description)}
+		options := make([]string, 0, len(d.branches)+1)
+		for _, b := range d.branches {
+			if b.IsRemote {
+				options = append(options, fmt.Sprintf("%s  (track '%s')", b.Name, groveapp.CheckoutLocalName(b)))
+			} else {
+				options = append(options, b.Name+"  (branch)")
+			}
+		}
+		options = append(options, "Detached HEAD  ("+shortSHA(d.ref)+")")
+		lines = append(lines, stringChoices(options, d.index, w, s)...)
+		return d.title, d.context, lines, 1 + d.index, "j/k select · Enter checkout · n new branch · Esc cancel"
 	case "reset":
 		lines = []string{terminalText(d.description)}
 		lines = append(lines, stringChoices([]string{"Soft   Keep index and working tree", "Mixed  Reset index, keep working tree", "Hard   Reset index and working tree"}, d.index, w, s)...)

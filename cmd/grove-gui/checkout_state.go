@@ -22,9 +22,29 @@ func (c *Controller) checkoutDirtyLocked() bool {
 }
 
 func (c *Controller) activateCommit(commit model.CommitItem) {
-	if commit.Hash != "" {
-		c.openActionDialog(views.ActionDialog{Kind: views.ActionCheckoutCommit, Base: commit.Hash, Commit: commit})
+	if commit.Hash == "" {
+		return
 	}
+	c.update(func() bool {
+		if !c.canWriteLocked() || c.vm.OperationState.InProgress || c.vm.OperationState.HasConflicts {
+			return false
+		}
+		current := c.vm.SelectedRepo.Branch
+		if wt := c.vm.SelectedWorktree; wt != nil {
+			current = wt.Branch
+		}
+		plan := app.PlanCommitCheckout(c.vm.Branches, current, commit)
+		if len(plan.Candidates) == 0 && plan.CurrentBranch != "" {
+			c.toastLocked(views.ToastInfo, fmt.Sprintf("Already on '%s'", plan.CurrentBranch))
+			return true
+		}
+		return c.openActionDialogLocked(views.ActionDialog{
+			Kind:     views.ActionCheckoutCommit,
+			Base:     commit.Hash,
+			Commit:   commit,
+			Branches: plan.Candidates,
+		})
+	})
 }
 
 func (c *Controller) activateTag(tag model.TagInfo) {
@@ -63,28 +83,32 @@ func (c *Controller) switchBranch(ref string) {
 }
 
 func (c *Controller) activateRef(b model.BranchInfo) {
-	c.update(func() bool {
-		if b.FullRef == "" || !c.canWriteLocked() || c.vm.OperationState.InProgress || c.vm.OperationState.HasConflicts {
-			return false
-		}
-		current := c.vm.SelectedRepo.Branch
-		if wt := c.vm.SelectedWorktree; wt != nil {
-			current = wt.Branch
-		}
-		plan := app.PlanBranchCheckout(c.vm.Branches, c.vm.SelectedRepo.Worktrees, c.vm.SelectedWorktreePath, current, c.checkoutDirtyLocked(), b)
-		switch plan.Kind {
-		case app.CheckoutAlreadyCurrent:
-			c.toastLocked(views.ToastInfo, fmt.Sprintf("Already on '%s'", plan.LocalName))
-			return true
-		case app.CheckoutHeldByWorktree:
-			return c.openActionDialogLocked(views.ActionDialog{Kind: views.ActionJumpWorktree, Target: plan.Target, WorktreePath: plan.WorktreePath})
-		case app.CheckoutNeedsStash:
-			return c.openActionDialogLocked(views.ActionDialog{Kind: views.ActionStashSwitch, Target: plan.Target, Base: plan.BaseRef})
-		default:
-			c.runCheckoutLocked(views.ActionDialog{Target: plan.Target, Base: plan.BaseRef}, false, false)
-			return true
-		}
-	})
+	c.update(func() bool { return c.activateRefLocked(b) })
+}
+
+func (c *Controller) activateRefLocked(b model.BranchInfo) bool {
+	if b.FullRef == "" || !c.canWriteLocked() || c.vm.OperationState.InProgress || c.vm.OperationState.HasConflicts {
+		return false
+	}
+	current := c.vm.SelectedRepo.Branch
+	if wt := c.vm.SelectedWorktree; wt != nil {
+		current = wt.Branch
+	}
+	plan := app.PlanBranchCheckout(c.vm.Branches, c.vm.SelectedRepo.Worktrees, c.vm.SelectedWorktreePath, current, c.checkoutDirtyLocked(), b)
+	switch plan.Kind {
+	case app.CheckoutAlreadyCurrent:
+		c.vm.ActionDialog = nil
+		c.toastLocked(views.ToastInfo, fmt.Sprintf("Already on '%s'", plan.LocalName))
+		return true
+	case app.CheckoutHeldByWorktree:
+		return c.openActionDialogLocked(views.ActionDialog{Kind: views.ActionJumpWorktree, Target: plan.Target, WorktreePath: plan.WorktreePath})
+	case app.CheckoutNeedsStash:
+		return c.openActionDialogLocked(views.ActionDialog{Kind: views.ActionStashSwitch, Target: plan.Target, Base: plan.BaseRef})
+	default:
+		c.vm.ActionDialog = nil
+		c.runCheckoutLocked(views.ActionDialog{Target: plan.Target, Base: plan.BaseRef}, false, false)
+		return true
+	}
 }
 
 func (c *Controller) runCheckoutLocked(d views.ActionDialog, saveStash, reapplyStash bool) {

@@ -476,7 +476,7 @@ func (m *app) mouseStage(inner rect, x, y, wheel int) tea.Cmd {
 			changed := i != s.cursor
 			s.cursor, s.selectSHA = i, ""
 			if m.doubleClick(viewportGraph, i) {
-				return m.graphKey("enter")
+				return m.graphKey(" ")
 			}
 			if changed && s.b.sha == "" {
 				return m.inspect()
@@ -738,6 +738,8 @@ func (m *app) mouseDialog(x, y, wheel int) tea.Cmd {
 		return m.mouseChoice(i, 4, false)
 	case "batch":
 		return m.mouseChoice(i, 2, false)
+	case "checkout-commit":
+		return m.mouseChoice(i-1, len(d.branches)+1, false)
 	case "reset":
 		return m.mouseChoice(i-1, 3, false)
 	case "flow":
@@ -826,7 +828,7 @@ func (m *app) mouseModalHint(hint string, col int) tea.Cmd {
 				return m.dialogKey(syntheticKey("ctrl+s"))
 			case "^P":
 				return m.dialogKey(syntheticKey("ctrl+p"))
-			case "Enter", "Esc", "Ctrl+S", "Space", "y", "d", "r", "a", ".", "c", "D":
+			case "Enter", "Esc", "Ctrl+S", "Space", "y", "d", "r", "a", ".", "c", "D", "n":
 				return m.dialogKey(syntheticKey(key))
 			}
 			return nil

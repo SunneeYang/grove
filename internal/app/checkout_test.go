@@ -113,6 +113,86 @@ func TestPlanBranchCheckout(t *testing.T) {
 	}
 }
 
+func TestPlanCommitCheckout(t *testing.T) {
+	t.Parallel()
+	branches := []model.BranchInfo{
+		{Name: "main", FullRef: "refs/heads/main", IsCurrent: true, HeadSHA: "aaaa111"},
+		{Name: "feature/push", FullRef: "refs/heads/feature/push", HeadSHA: "aaaa111"},
+		{Name: "topic", FullRef: "refs/heads/topic", HeadSHA: "bbbb222"},
+		{Name: "origin/main", FullRef: "refs/remotes/origin/main", IsRemote: true, HeadSHA: "aaaa111"},
+		{Name: "origin/topic", FullRef: "refs/remotes/origin/topic", IsRemote: true, HeadSHA: "cccc333"},
+		{Name: "origin/remote-only", FullRef: "refs/remotes/origin/remote-only", IsRemote: true, HeadSHA: "dddd444"},
+	}
+
+	// Current branch + matching remote + tag only -> already on current branch.
+	got := PlanCommitCheckout(branches, "main", model.CommitItem{
+		Hash: "aaaa1110000000",
+		Refs: []string{"HEAD -> main", "origin/main", "origin/HEAD -> origin/main", "tag: v1.0"},
+	})
+	if got.CurrentBranch != "main" || len(got.Candidates) != 0 {
+		t.Fatalf("current-only = %+v", got)
+	}
+
+	// Current branch plus another local branch at same commit offers the other branch.
+	got = PlanCommitCheckout(branches, "main", model.CommitItem{
+		Hash: "aaaa1110000000",
+		Refs: []string{"HEAD -> main", "feature/push", "origin/main"},
+	})
+	if got.CurrentBranch != "main" || len(got.Candidates) != 1 || got.Candidates[0].FullRef != "refs/heads/feature/push" {
+		t.Fatalf("current + sibling = %+v", got)
+	}
+
+	// Detached HEAD at a local branch tip offers reattaching to that branch.
+	detachedBranches := []model.BranchInfo{
+		{Name: "main", FullRef: "refs/heads/main", HeadSHA: "aaaa111"},
+	}
+	got = PlanCommitCheckout(detachedBranches, "", model.CommitItem{
+		Hash: "aaaa1110000000",
+		Refs: []string{"HEAD", "main"},
+	})
+	if got.CurrentBranch != "" || len(got.Candidates) != 1 || got.Candidates[0].Name != "main" {
+		t.Fatalf("detached at main = %+v", got)
+	}
+
+	// Remote branch whose local branch exists on a DIFFERENT commit is excluded (stays detached).
+	got = PlanCommitCheckout(branches, "main", model.CommitItem{
+		Hash: "cccc3330000000",
+		Refs: []string{"origin/topic"},
+	})
+	if got.CurrentBranch != "" || len(got.Candidates) != 0 {
+		t.Fatalf("diverged remote = %+v", got)
+	}
+
+	// Remote-only branch with no local counterpart is offered for tracking checkout.
+	got = PlanCommitCheckout(branches, "main", model.CommitItem{
+		Hash: "dddd4440000000",
+		Refs: []string{"origin/remote-only", "tag: release"},
+	})
+	if got.CurrentBranch != "" || len(got.Candidates) != 1 || got.Candidates[0].FullRef != "refs/remotes/origin/remote-only" {
+		t.Fatalf("remote-only = %+v", got)
+	}
+
+	// Multiple candidates sort locals before trackable remotes.
+	multiBranches := append([]model.BranchInfo(nil), branches...)
+	multiBranches = append(multiBranches, model.BranchInfo{Name: "zeta", FullRef: "refs/heads/zeta", HeadSHA: "dddd444"})
+	got = PlanCommitCheckout(multiBranches, "main", model.CommitItem{
+		Hash: "dddd4440000000",
+		Refs: []string{"origin/remote-only", "zeta"},
+	})
+	if len(got.Candidates) != 2 || got.Candidates[0].Name != "zeta" || got.Candidates[1].Name != "origin/remote-only" {
+		t.Fatalf("multi order = %+v", got)
+	}
+
+	// Stale commit decoration whose branch has moved to another SHA is ignored.
+	got = PlanCommitCheckout(branches, "main", model.CommitItem{
+		Hash: "eeee5550000000",
+		Refs: []string{"topic"},
+	})
+	if got.CurrentBranch != "" || len(got.Candidates) != 0 {
+		t.Fatalf("stale ref = %+v", got)
+	}
+}
+
 func TestExecuteCheckout(t *testing.T) {
 	t.Parallel()
 	runner := gitexec.NewRunner(2)

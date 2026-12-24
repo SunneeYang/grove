@@ -1,9 +1,11 @@
 package views
 
 import (
+	"fmt"
 	"strings"
 
 	"grove/cmd/grove-gui/theme"
+	"grove/internal/app"
 	"grove/internal/core/model"
 	"grove/internal/mobile"
 
@@ -378,20 +380,33 @@ func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobi
 				})
 				commitActionChip(p, "Checkout", writeDisabled, func() {
 					hooks.selection()
+					plan := app.PlanCommitCheckout(state.Branches, state.Target.Branch, *c)
+					if len(plan.Candidates) == 0 && plan.CurrentBranch != "" {
+						st.LocalToast.Set(fmt.Sprintf("Already on '%s'", plan.CurrentBranch))
+						return
+					}
 					st.SheetCommitSHA = c.Hash
 					st.SheetCommitOp = "checkout"
+					st.SheetCommitBranches = plan.Candidates
+					if len(plan.Candidates) > 0 {
+						st.SheetCheckoutChoice.Set(branchSwitchRef(plan.Candidates[0]))
+					} else {
+						st.SheetCheckoutChoice.Set("")
+					}
 					st.OpenSheet(SheetCommitOpConfirm, state.Target)
 				})
 				commitActionChip(p, "Cherry-Pick", writeDisabled, func() {
 					hooks.selection()
 					st.SheetCommitSHA = c.Hash
 					st.SheetCommitOp = "cherry-pick"
+					st.SheetCommitBranches = nil
 					st.OpenSheet(SheetCommitOpConfirm, state.Target)
 				})
 				commitActionChip(p, "Revert", writeDisabled, func() {
 					hooks.selection()
 					st.SheetCommitSHA = c.Hash
 					st.SheetCommitOp = "revert"
+					st.SheetCommitBranches = nil
 					st.OpenSheet(SheetCommitOpConfirm, state.Target)
 				})
 			})

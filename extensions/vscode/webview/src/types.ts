@@ -547,6 +547,120 @@ export type CheckoutOutcome = {
   ReapplyError?: string;
 };
 
+export type CommitCheckoutPlan = {
+  currentBranch: string;
+  candidates: BranchInfo[];
+};
+
+export function extractCheckoutOutcome(raw: unknown): CheckoutOutcome | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const rec = raw as { outcome?: CheckoutOutcome; Kind?: CheckoutOutcome['Kind'] };
+  return rec.outcome ?? (rec.Kind ? (rec as CheckoutOutcome) : undefined);
+}
+
+export function checkoutLocalName(branch: BranchInfo): string {
+  if (branch.IsRemote) {
+    const trimmed = branch.FullRef
+      ? branch.FullRef.replace(/^refs\/remotes\//, '')
+      : branch.Name;
+    const slash = trimmed.indexOf('/');
+    return slash >= 0 ? trimmed.slice(slash + 1) : '';
+  }
+  return branch.FullRef ? branch.FullRef.replace(/^refs\/heads\//, '') : branch.Name;
+}
+
+function commitHashMatches(commitHash: string, branchHead?: string): boolean {
+  if (!commitHash || !branchHead) return true;
+  return commitHash.startsWith(branchHead) || branchHead.startsWith(commitHash);
+}
+
+function isSymbolicRemoteHeadRef(ref: string): boolean {
+  return ref.endsWith('/HEAD') || ref.includes('/HEAD -> ');
+}
+
+export function planCommitCheckout(
+  branches: BranchInfo[],
+  currentBranch: string,
+  commit: CommitItem,
+): CommitCheckoutPlan {
+  const localByName = new Map<string, BranchInfo>();
+  const remoteByName = new Map<string, BranchInfo>();
+  const localByCheckoutName = new Set<string>();
+
+  for (const b of branches) {
+    if (b.IsRemote) {
+      if (!isSymbolicRemoteHeadRef(b.FullRef || '') && !isSymbolicRemoteHeadRef(b.Name)) {
+        remoteByName.set(b.Name, b);
+      }
+      continue;
+    }
+    localByName.set(b.Name, b);
+    const local = checkoutLocalName(b);
+    if (local) localByCheckoutName.add(local);
+  }
+
+  let resolvedCurrent = '';
+  const locals: BranchInfo[] = [];
+  const remotes: BranchInfo[] = [];
+  const seenLocal = new Set<string>();
+  const seenRemote = new Set<string>();
+
+  for (const raw of commit.Refs ?? []) {
+    const ref = raw.trim();
+    if (!ref || ref === 'HEAD' || ref.startsWith('tag: ') || isSymbolicRemoteHeadRef(ref)) {
+      continue;
+    }
+    if (ref.startsWith('HEAD -> ')) {
+      const headName = ref.slice('HEAD -> '.length);
+      const local = localByName.get(headName);
+      if (local) {
+        if (commitHashMatches(commit.Hash, local.HeadSHA)) {
+          resolvedCurrent = checkoutLocalName(local) || headName;
+        }
+      } else if (!currentBranch || currentBranch === headName) {
+        resolvedCurrent = headName;
+      }
+      continue;
+    }
+    const local = localByName.get(ref);
+    if (local) {
+      if (!commitHashMatches(commit.Hash, local.HeadSHA)) continue;
+      const localName = checkoutLocalName(local) || local.Name;
+      if (local.IsCurrent || (currentBranch && localName === currentBranch)) {
+        resolvedCurrent = localName;
+        continue;
+      }
+      const key = local.FullRef || local.Name;
+      if (!seenLocal.has(key)) {
+        seenLocal.add(key);
+        locals.push(local);
+      }
+      continue;
+    }
+    const remote = remoteByName.get(ref);
+    if (remote) {
+      if (!commitHashMatches(commit.Hash, remote.HeadSHA)) continue;
+      const key = remote.FullRef || remote.Name;
+      if (!seenRemote.has(key)) {
+        seenRemote.add(key);
+        remotes.push(remote);
+      }
+    }
+  }
+
+  locals.sort((a, b) => a.Name.localeCompare(b.Name));
+  const trackable = remotes.filter((b) => {
+    const localName = checkoutLocalName(b);
+    if (!localName || localName === resolvedCurrent || (currentBranch && localName === currentBranch)) {
+      return false;
+    }
+    return !localByCheckoutName.has(localName);
+  });
+  trackable.sort((a, b) => a.Name.localeCompare(b.Name));
+
+  return { currentBranch: resolvedCurrent, candidates: [...locals, ...trackable] };
+}
+
 export type NormalizedDiffStatus = 'added' | 'removed' | 'modified' | 'unchanged';
 
 export function normalizeDiffStatus(status?: string): NormalizedDiffStatus {

@@ -747,7 +747,7 @@ func (m *app) graphKey(k string) tea.Cmd {
 			s.focus = stageFiles
 		}
 	case " ":
-		return m.checkoutDetached(c.Hash, c.ShortHash+" · "+c.Subject, "Commit")
+		return m.checkoutCommit(c)
 	case "v":
 		return m.markCompare(c.Hash, c.ShortHash)
 	case "X":

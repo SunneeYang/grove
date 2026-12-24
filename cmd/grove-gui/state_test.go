@@ -2591,15 +2591,43 @@ func TestCheckoutGesturesThroughLiveController(t *testing.T) {
 		return settled(vm) && vm.SelectedWorktreePath == linked && vm.ActionDialog == nil && len(vm.Commits) >= 2
 	})
 	doubleClick("Topic implementation", selected(tip))
-	publish("commit checkout confirmation", func(vm views.ViewModel) bool {
-		return vm.ActionDialog != nil && vm.ActionDialog.Kind == views.ActionCheckoutCommit && vm.ActionDialog.Base == tip
+	publish("commit checkout offers branch choices at branch tip", func(vm views.ViewModel) bool {
+		return vm.ActionDialog != nil && vm.ActionDialog.Kind == views.ActionCheckoutCommit &&
+			vm.ActionDialog.Base == tip && len(vm.ActionDialog.Branches) == 2
 	})
+	if !tester.HasText("Checkout Branch") {
+		t.Fatalf("expected Checkout Branch dialog at branch-tip commit, texts=%v", tester.Texts())
+	}
 	click("New Branch Here…")
 	publish("new branch starts at the commit", func(vm views.ViewModel) bool {
 		return vm.ActionDialog != nil && vm.ActionDialog.Kind == views.ActionNewBranch && vm.ActionDialog.Base == tip
 	})
 	click("Cancel")
 	publish("cancel new branch", func(vm views.ViewModel) bool { return vm.ActionDialog == nil })
+	// Confirming the branch choice switches to the selected branch instead of detached HEAD.
+	doubleClick("Topic implementation", selected(tip))
+	publish("reopen branch-tip checkout", func(vm views.ViewModel) bool {
+		return vm.ActionDialog != nil && vm.ActionDialog.Kind == views.ActionCheckoutCommit && len(vm.ActionDialog.Branches) == 2
+	})
+	click("Checkout branch topic")
+	tester.Frame()
+	click("Checkout Branch")
+	publish("checked out topic branch from commit row", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && !vm.SelectedWorktree.IsDetached && vm.SelectedWorktree.Branch == "topic"
+	})
+	// Remove extra refs on tip so linked worktree is on current-only branch 'topic'.
+	gitFixture(t, repo, "branch", "-D", "tracked")
+	gitFixture(t, repo, "update-ref", "-d", "refs/remotes/origin/tracked")
+	h.act.RefreshSelected()
+	publish("refreshed topic-only tip", func(vm views.ViewModel) bool {
+		return settled(vm) && !slices.ContainsFunc(vm.Branches, func(b model.BranchInfo) bool {
+			return b.Name == "tracked" || b.Name == "origin/tracked"
+		})
+	})
+	doubleClick("Topic implementation", selected(tip))
+	publish("double-clicking current-only branch tip toasts already on branch", func(vm views.ViewModel) bool {
+		return vm.ActionDialog == nil && vm.Toast != nil && vm.Toast.Text == "Already on 'topic'"
+	})
 	doubleClick("release", selected(tip))
 	publish("annotated tag checkout confirmation", func(vm views.ViewModel) bool {
 		return vm.ActionDialog != nil && vm.ActionDialog.Kind == views.ActionCheckoutCommit && vm.ActionDialog.Base == "refs/tags/release"

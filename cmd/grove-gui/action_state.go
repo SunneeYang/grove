@@ -126,6 +126,14 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 		}
 		switch d.Kind {
 		case views.ActionCheckoutCommit:
+			if input.Text != "" {
+				for _, b := range d.Branches {
+					if b.FullRef == input.Text || b.Name == input.Text {
+						return c.activateRefLocked(b)
+					}
+				}
+				return false
+			}
 			if c.checkoutDirtyLocked() {
 				return false
 			}
