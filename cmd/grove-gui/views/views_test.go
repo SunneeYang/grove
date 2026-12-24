@@ -3208,7 +3208,7 @@ func TestV4NativeBranchCommitAndStashActions(t *testing.T) {
 		}
 	}
 	menu("topic", "Checkout 'topic'", "New Branch from 'topic'…", "Fast-Forward 'develop' to 'topic'",
-		"Merge 'topic' into 'develop'…", "Rebase 'develop' onto 'topic'", "Push 'topic'", "Rename 'topic'…", "Delete 'topic'", "Copy Branch Name")
+		"Merge 'topic' into 'develop'…", "Rebase 'develop' onto 'topic'", "Push 'topic'…", "Rename 'topic'…", "Delete 'topic'", "Copy Branch Name")
 	choose("Copy Branch Name")
 	if tester.Clipboard() != "topic" {
 		t.Errorf("branch clipboard = %q", tester.Clipboard())
@@ -3349,10 +3349,10 @@ func TestExplorerBranchSyncMenus(t *testing.T) {
 	}{
 		{"develop", []string{"Pull 'origin/develop' (Rebase)", "Pull 'origin/develop' (Fast-Forward)",
 			"Fast-Forward 'develop' to 'origin/develop'", "Rebase 'develop' onto 'origin/develop'", "Merge 'origin/develop' into 'develop'…",
-			"-", "Push 'develop'", "New Branch from 'develop'…", "-", "Rename 'develop'…", "Copy Branch Name"},
+			"-", "Push 'develop'…", "New Branch from 'develop'…", "-", "Rename 'develop'…", "Copy Branch Name"},
 			[]string{"pull rebase", "pull ff-only", "ff upstream", "rebase refs/remotes/origin/develop", "merge refs/remotes/origin/develop false"}},
 		{"topic", []string{"Checkout 'topic'", upstreamFF, "New Branch from 'topic'…", "-", "Fast-Forward 'develop' to 'topic'",
-			"Merge 'topic' into 'develop'…", "Rebase 'develop' onto 'topic'", "-", "Push 'topic'", "Rename 'topic'…", "Delete 'topic'", "Copy Branch Name"},
+			"Merge 'topic' into 'develop'…", "Rebase 'develop' onto 'topic'", "-", "Push 'topic'…", "Rename 'topic'…", "Delete 'topic'", "Copy Branch Name"},
 			[]string{"", "ff topic to refs/heads/support/main", "", "", "ff refs/heads/topic", "merge refs/heads/topic false", "rebase refs/heads/topic"}},
 		{"origin/develop", []string{"Checkout 'origin/develop'", "New Branch from 'origin/develop'…", "-", "Fast-Forward 'develop' to 'origin/develop'",
 			"Merge 'origin/develop' into 'develop'…", "Rebase 'develop' onto 'origin/develop'", "-", "Copy Branch Name"},
@@ -5786,5 +5786,110 @@ func TestConflictBannerResolveBarAndInProgressStaging(t *testing.T) {
 	v6Click(t, tester, "Stage All")
 	if !stagedAll {
 		t.Fatal("Stage All during in-progress conflict did not fire")
+	}
+}
+
+func TestPushModalWorktreeDefaultsTargetsAndForcePush(t *testing.T) {
+	vm := sampleViewModel()
+	vm.UIFontSize, vm.MonoFontSize = 18, 18
+	vm.DefaultRemote = "origin"
+	vm.SelectedWorktree = &model.WorktreeInfo{Path: "/work/miwu/wt-review", Branch: "review", IsMain: false}
+	vm.SelectedWorktreePath = "/work/miwu/wt-review"
+	vm.Branches = []model.BranchInfo{
+		{Name: "review", FullRef: "refs/heads/review", IsCurrent: true, Upstream: "origin/review", UpstreamRef: "refs/remotes/origin/review", Ahead: 0},
+		{Name: "topic", FullRef: "refs/heads/topic", Ahead: 2},
+		{Name: "origin/review", FullRef: "refs/remotes/origin/review", IsRemote: true},
+		{Name: "origin/develop", FullRef: "refs/remotes/origin/develop", IsRemote: true},
+		{Name: "upstream/review", FullRef: "refs/remotes/upstream/review", IsRemote: true},
+	}
+	vm.ActionDialog = &ActionDialog{ID: 1, Kind: ActionPush}
+	snapshot := ui.NewSignal(&vm)
+	var opened ActionDialog
+	var submitted ActionInput
+	var submitCount int
+	var nextID uint64 = 1
+	act := Actions{
+		OpenActionDialog: func(d ActionDialog) {
+			nextID++
+			d.ID = nextID
+			opened = d
+			next := *snapshot.Peek()
+			next.ActionDialog = &d
+			snapshot.Set(&next)
+		},
+		CloseActionDialog: func() { next := *snapshot.Peek(); next.ActionDialog = nil; snapshot.Set(&next) },
+		SubmitActionDialog: func(_ uint64, in ActionInput) {
+			submitted = in
+			submitCount++
+		},
+	}
+	tester := ui.NewTester(func() { LiveRoot(snapshot, act, nil) }, 1100, 720)
+	tester.SetSystemMenus(true)
+
+	// 1. Defaults to selected worktree's branch and default (origin/review); fits at 18px font.
+	if !tester.HasText("review") || !tester.HasText("default (origin/review)") {
+		t.Fatal("PushModal did not default to active worktree branch and default target")
+	}
+	if r, ok := tester.Find("Push"); !ok || r.X+r.W > 1100 || r.Y+r.H > 720 {
+		t.Fatalf("PushModal submit button clipped at 18px font: %+v", r)
+	}
+
+	// 2. Switching Branch resets To to that branch's default target, and toggling options updates submit button & payload.
+	v6Click(t, tester, "Push branch")
+	v6ChooseMenu(t, tester, "topic")
+	if !tester.HasText("default (origin/topic)") {
+		t.Fatal("Switching branch in PushModal did not reset destination to default (origin/topic)")
+	}
+	v6Click(t, tester, "Push destination")
+	v6ChooseMenu(t, tester, "origin/develop")
+	v6Click(t, tester, "Push all tags")
+	v6Click(t, tester, "Force push")
+	if !tester.HasText("Force Push") {
+		t.Fatal("Toggling Force push did not switch submit button label to Force Push")
+	}
+	v6Click(t, tester, "Force Push")
+	if submitCount != 1 {
+		t.Fatalf("submitCount = %d, want 1", submitCount)
+	}
+	opts := submitted.PushOptions
+	if opts.Branch != "topic" || opts.Remote != "origin" || opts.RemoteBranch != "develop" || !opts.PushAllTags || !opts.ForceWithLease || opts.SetUpstream {
+		t.Fatalf("submitted PushOptions = %+v", opts)
+	}
+
+	// 3. Reopening PushModal restores remembered PushAllTags while resetting Force push (never remembered).
+	v6Click(t, tester, "Cancel")
+	remembered := *snapshot.Peek()
+	cfg := config.Default()
+	cfg.UI.PushAllTags = true
+	remembered.Config = cfg
+	snapshot.Set(&remembered)
+	tester.Frame()
+	v6Click(t, tester, "Push")
+	if opened.Kind != ActionPush {
+		t.Fatalf("toolbar Push opened %+v, want ActionPush", opened)
+	}
+	if tester.HasText("Force Push") {
+		t.Fatal("Force push must not persist across PushModal reopens")
+	}
+	tester.Key(0, ui.KeyEnter)
+	if submitCount != 2 || !submitted.PushOptions.PushAllTags || submitted.PushOptions.ForceWithLease {
+		t.Fatalf("reopened PushModal submitted count=%d opts=%+v, want count=2 PushAllTags=true ForceWithLease=false", submitCount, submitted.PushOptions)
+	}
+
+	// 4. Detached HEAD disables Push until user picks a local branch.
+	detached := vm
+	detached.SelectedWorktree = &model.WorktreeInfo{Path: "/work/miwu/wt-review", IsDetached: true}
+	detached.Branches = []model.BranchInfo{
+		{Name: "review", FullRef: "refs/heads/review"},
+		{Name: "origin/review", FullRef: "refs/remotes/origin/review", IsRemote: true},
+	}
+	detached.ActionDialog = &ActionDialog{ID: nextID + 1, Kind: ActionPush}
+	snapshot.Set(&detached)
+	tester.Frame()
+	if !tester.HasText("HEAD is detached") {
+		t.Fatal("Detached HEAD warning missing in PushModal")
+	}
+	if btn, ok := tester.AccessByRole(ui.RoleButton, "Push"); !ok || !btn.Disabled {
+		t.Fatalf("Push button should be disabled on detached HEAD until branch selected: %+v", btn)
 	}
 }

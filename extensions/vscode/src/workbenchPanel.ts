@@ -485,6 +485,7 @@ export class WorkbenchManager {
   private fileTreeMode = true;
   private persistedFileTreeMode = true;
   private stashSwitchReapply = true;
+  private pushAllTags = false;
   private fileTreeModeSeq = 0;
   private fileTreeModePending = 0;
   private fileTreeModeWriteChain: Promise<void> = Promise.resolve();
@@ -558,6 +559,13 @@ export class WorkbenchManager {
       return;
     }
     this.stashSwitchReapply = enabled;
+  }
+
+  syncPushAllTags(enabled: boolean): void {
+    if (this.disposed) {
+      return;
+    }
+    this.pushAllTags = enabled;
   }
 
   localResourceRoots(extraDirs: string[] = []): vscode.Uri[] {
@@ -697,6 +705,7 @@ export class WorkbenchManager {
           repoName: this.currentContext.repoName,
           fileTreeMode: this.fileTreeMode,
           stashSwitchReapply: this.stashSwitchReapply,
+          pushAllTags: this.pushAllTags,
           ...hostContextFields(this.currentContext),
           ...(initialMode ? { initialMode } : {}),
           ...(initialSnapshot ? { initialSnapshot } : {}),
@@ -1150,6 +1159,9 @@ export class WorkbenchManager {
           activeHostId && shouldInjectHostId(msg.method) && !msg.params?.hostId
             ? { ...(msg.params ?? {}), hostId: activeHostId }
             : msg.params;
+        if (msg.method === 'diff.push' && typeof rpcParams?.pushAllTags === 'boolean') {
+          this.pushAllTags = rpcParams.pushAllTags;
+        }
         try {
           const rawResult = await this.sidecar.request(msg.method, rpcParams, {
             id: hostId,

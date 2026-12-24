@@ -56,7 +56,18 @@ type dialog struct {
 	settings       *settingsState
 	askPass        *askPassState
 	sshConsent     *sshConsentState
+	push           *pushDialogState
 	query          string
+}
+
+type pushDialogState struct {
+	branches    []model.BranchInfo
+	branchIdx   int
+	targets     []groveapp.PushTarget
+	targetIdx   int
+	pushAllTags bool
+	forcePush   bool
+	row         int
 }
 
 type inputField struct {
@@ -697,6 +708,9 @@ func (m *app) refAction(k string, r refRow) tea.Cmd {
 		if tagRow {
 			return m.branchAction("Pushing tag…", nil, func(ctx context.Context) (model.BranchOpResult, error) { return svc.PushTag(ctx, target, r.name) })
 		}
+		if branchRow && !r.branch.IsRemote {
+			return m.openPush(r.branch.FullRef)
+		}
 	case "U":
 		if tagRow || r.key == "Tags" {
 			return m.branchAction("Pushing all tags…", nil, func(ctx context.Context) (model.BranchOpResult, error) { return svc.PushAllTags(ctx, target) })
@@ -1205,6 +1219,8 @@ func (m *app) dialogKey(key tea.KeyMsg) tea.Cmd {
 			return m.batchForHost(d.hostID, d.paths, d.index == 1)
 		}
 		d.index, _ = listMove(k, d.index, 2, 2)
+	case "push":
+		return m.pushDialogKey(d, k)
 	case "pull":
 		if k == "enter" {
 			if m.guardOperation() {
@@ -1427,7 +1443,7 @@ func (m *app) dialogLayout(w, h int) modalLayout {
 		width = 74
 	case "help":
 		width = helpWidth(w)
-	case "commit", "remote-host":
+	case "commit", "remote-host", "push":
 		width = 64
 	case "flow", "fields", "finish-flow":
 		width = 60
@@ -1542,6 +1558,8 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 	switch d.kind {
 	case "commit":
 		return m.commitContent(d, w)
+	case "push":
+		return m.pushDialogContent(d, w)
 	case "remote-host":
 		return m.remoteHostContent(d, w)
 	case "askpass":
@@ -1817,4 +1835,216 @@ func helpRows(width int) []string {
 		}
 	}
 	return lines
+}
+
+func (m *app) runDirectPush() tea.Cmd {
+	svc, path := m.activeServices(), m.active.target()
+	if svc == nil {
+		m.setNotice("Host "+m.hostDisplayName(m.activeHostID())+" is offline.", nil)
+		return nil
+	}
+	if m.activeBusy() != "" || m.guardOperation() {
+		return nil
+	}
+	branches := m.data.branches
+	return m.repoAction("Pushing…", nil, func(ctx context.Context) (string, error) {
+		return svc.Diff.Push(ctx, path, diffPushOptions(branches))
+	})
+}
+
+func (m *app) openPush(preferred string) tea.Cmd {
+	if m.activeServices() == nil {
+		m.setNotice("Host "+m.hostDisplayName(m.activeHostID())+" is offline.", nil)
+		return nil
+	}
+	if m.activeBusy() != "" || m.guardOperation() {
+		return nil
+	}
+	path := m.active.target()
+	if path == "" {
+		return nil
+	}
+	locals := groveapp.LocalPushBranches(m.data.branches)
+	ps := &pushDialogState{
+		branches:    locals,
+		branchIdx:   -1,
+		pushAllTags: m.cfg != nil && m.cfg.UI.PushAllTags,
+	}
+	if preferred == "" && m.data.branch != "" && !strings.HasPrefix(m.data.branch, "HEAD") {
+		preferred = m.data.branch
+	}
+	if def, ok := groveapp.DefaultPushBranch(m.data.branches, preferred); ok {
+		defName := groveapp.PushLocalBranchName(def)
+		for i, b := range locals {
+			if groveapp.PushLocalBranchName(b) == defName {
+				ps.branchIdx = i
+				break
+			}
+		}
+	}
+	ps.syncTargets(m.data.branches)
+	m.dialog = &dialog{
+		kind:    "push",
+		title:   "Push",
+		context: remotepath.Base(path),
+		hostID:  m.activeHostID(),
+		target:  path,
+		push:    ps,
+	}
+	return nil
+}
+
+func (ps *pushDialogState) syncTargets(allBranches []model.BranchInfo) {
+	if ps.branchIdx < 0 || ps.branchIdx >= len(ps.branches) {
+		ps.targets = nil
+		ps.targetIdx = 0
+		return
+	}
+	ps.targets = groveapp.PushTargetsForBranch(ps.branches[ps.branchIdx], allBranches, "origin")
+	ps.targetIdx = 0
+}
+
+func (m *app) pushDialogKey(d *dialog, k string) tea.Cmd {
+	ps := d.push
+	if ps == nil {
+		return nil
+	}
+	d.err = nil
+	switch k {
+	case "j", "down", "tab":
+		ps.row = (ps.row + 1) % 4
+	case "k", "up", "shift+tab":
+		ps.row = (ps.row + 3) % 4
+	case "h", "left", "l", "right", " ":
+		delta := 1
+		if k == "h" || k == "left" {
+			delta = -1
+		}
+		switch ps.row {
+		case 0:
+			if len(ps.branches) > 0 {
+				if ps.branchIdx < 0 {
+					ps.branchIdx = 0
+				} else {
+					ps.branchIdx = (ps.branchIdx + delta + len(ps.branches)) % len(ps.branches)
+				}
+				ps.syncTargets(m.data.branches)
+			}
+		case 1:
+			if len(ps.targets) > 0 {
+				ps.targetIdx = (ps.targetIdx + delta + len(ps.targets)) % len(ps.targets)
+			}
+		case 2:
+			ps.pushAllTags = !ps.pushAllTags
+		case 3:
+			ps.forcePush = !ps.forcePush
+			d.destructive = ps.forcePush
+		}
+	case "t":
+		ps.pushAllTags = !ps.pushAllTags
+	case "F":
+		ps.forcePush = !ps.forcePush
+		d.destructive = ps.forcePush
+	case "enter":
+		if m.guardOperation() {
+			return nil
+		}
+		if ps.branchIdx < 0 || ps.branchIdx >= len(ps.branches) || ps.targetIdx < 0 || ps.targetIdx >= len(ps.targets) {
+			d.err = errors.New("Select a local branch to push")
+			return nil
+		}
+		activeSvc := m.servicesForHost(d.hostID)
+		if activeSvc == nil {
+			d.err = errors.New("host is offline")
+			return nil
+		}
+		opts := groveapp.BuildPushOptions(ps.branches[ps.branchIdx], ps.targets[ps.targetIdx], ps.pushAllTags, ps.forcePush)
+		path := d.target
+		busyMsg := "Pushing…"
+		if opts.ForceWithLease {
+			busyMsg = "Force pushing…"
+		}
+		m.dialog = nil
+		return tea.Batch(m.rememberPushAllTags(opts.PushAllTags), m.repoAction(busyMsg, nil, func(ctx context.Context) (string, error) {
+			return activeSvc.Diff.Push(ctx, path, opts)
+		}))
+	}
+	return nil
+}
+
+func (m *app) pushDialogContent(d *dialog, w int) (title, context string, lines []string, active int, hint string) {
+	s := m.styles
+	ps := d.push
+	if ps == nil {
+		return "Push", d.context, nil, 0, "Esc cancel"
+	}
+	lines = append(lines, s.Muted.Render("Push your local changes to remote repository."))
+
+	branchVal := "Select a local branch…"
+	var selectedBranch model.BranchInfo
+	if ps.branchIdx >= 0 && ps.branchIdx < len(ps.branches) {
+		selectedBranch = ps.branches[ps.branchIdx]
+		branchVal = groveapp.PushLocalBranchName(selectedBranch)
+		if selectedBranch.Ahead > 0 {
+			branchVal += fmt.Sprintf(" (↑%d)", selectedBranch.Ahead)
+		}
+	}
+	targetVal := "–"
+	var selectedTarget groveapp.PushTarget
+	if ps.targetIdx >= 0 && ps.targetIdx < len(ps.targets) {
+		selectedTarget = ps.targets[ps.targetIdx]
+		targetVal = selectedTarget.Label
+		if selectedTarget.CreatesNew && selectedTarget.SetUpstream {
+			targetVal += " [new · -u]"
+		} else if selectedTarget.CreatesNew {
+			targetVal += " [new]"
+		}
+	}
+
+	renderPicker := func(label, val string, selected, hasChoices bool) string {
+		rs, mark := rowStyle(s, selected, true)
+		arrows := ""
+		if hasChoices {
+			arrows = "◀ " + val + " ▶"
+		} else {
+			arrows = val
+		}
+		line := mark + fit(rs.Muted.Render(label), 9) + rs.RowSpace.Render(" ") + rs.RepoRow.Render(terminalText(arrows))
+		return fitStyled(line, w, rs.RowSpace)
+	}
+	lines = append(lines,
+		renderPicker("Branch:", branchVal, ps.row == 0, len(ps.branches) > 1 || ps.branchIdx < 0 && len(ps.branches) > 0),
+		renderPicker("To:", targetVal, ps.row == 1, len(ps.targets) > 1),
+	)
+
+	tagLabel := checkLabel(s, ps.pushAllTags, "Push all tags (--tags) (t)")
+	if ps.row == 2 {
+		tagLabel = s.SelectionBar.Render("▸ ") + tagLabel
+	} else {
+		tagLabel = "  " + tagLabel
+	}
+	forceLabel := checkLabel(s, ps.forcePush, "Force push (--force-with-lease) (F)")
+	if ps.row == 3 {
+		forceLabel = s.SelectionBar.Render("▸ ") + forceLabel
+	} else {
+		forceLabel = "  " + forceLabel
+	}
+	lines = append(lines, tagLabel, forceLabel)
+
+	switch {
+	case len(ps.branches) == 0:
+		lines = append(lines, s.HealthWarn.Render("▲ No local branches available to push."))
+	case ps.branchIdx < 0:
+		lines = append(lines, s.HealthWarn.Render("▲ HEAD is detached — press ←/→ on Branch to select one."))
+	case ps.forcePush:
+		lines = append(lines, s.HealthErr.Render("▲ Rewrites remote history if unchanged since last fetch."))
+	case selectedBranch.Behind > 0 && selectedTarget.IsDefault:
+		lines = append(lines, s.HealthWarn.Render(fmt.Sprintf("▲ %d commit(s) behind %s — pull first or enable Force push.", selectedBranch.Behind, selectedTarget.DisplayRef())))
+	}
+
+	actionHint := "Enter push"
+	if ps.forcePush {
+		actionHint = "Enter force push"
+	}
+	return "Push", d.context, lines, 1 + ps.row, "j/k move · ←/→ choose · Space toggle · " + actionHint + " · Esc cancel"
 }

@@ -279,6 +279,16 @@ func (m *app) rememberCreateTagPush(push bool) tea.Cmd {
 	})
 }
 
+func (m *app) rememberPushAllTags(push bool) tea.Cmd {
+	return m.rememberUIPref(func(u *config.UIConfig) bool {
+		if u.PushAllTags == push {
+			return false
+		}
+		u.PushAllTags = push
+		return true
+	})
+}
+
 func (m *app) rememberStashSwitchReapply(reapply bool) tea.Cmd {
 	return m.rememberUIPref(func(u *config.UIConfig) bool {
 		if u.StashSwitchReapply == reapply {

@@ -9,6 +9,7 @@ import (
 	"grove/internal/app"
 	"grove/internal/config"
 	"grove/internal/core/auth"
+	"grove/internal/core/diff"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/model"
 	"grove/internal/core/workspace"
@@ -209,6 +210,7 @@ type ActionKind string
 const (
 	ActionReset          ActionKind = "reset"
 	ActionMerge          ActionKind = "merge"
+	ActionPush           ActionKind = "push"
 	ActionNewBranch      ActionKind = "new-branch"
 	ActionRenameBranch   ActionKind = "rename-branch"
 	ActionCreateTag      ActionKind = "create-tag"
@@ -245,6 +247,7 @@ type ActionInput struct {
 	DeleteRemote        bool
 	ResetMode           model.ResetMode
 	MergeStrategy       model.MergeStrategy
+	PushOptions         diff.PushOptions
 	FlowConfig          model.GitFlowConfig
 }
 

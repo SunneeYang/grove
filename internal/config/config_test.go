@@ -308,6 +308,7 @@ func TestMergeStrategyAndDialogDefaultsRoundTrip(t *testing.T) {
 	cfg = Default()
 	cfg.UI.MergeStrategy = "no_ff"
 	cfg.UI.CreateTagPush = true
+	cfg.UI.PushAllTags = true
 	cfg.UI.SaveStashIncludeUntracked = true
 	cfg.UI.StashSwitchReapply = false
 	cfg.UI.NewBranchCheckout = false

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"grove/internal/app"
+	"grove/internal/core/diff"
 	"grove/internal/core/lfs"
 	"grove/internal/core/model"
 	"grove/internal/remote/runtime"
@@ -112,6 +113,7 @@ type Actions struct {
 	Discard                              func(Target, string)                      // unstaged or untracked regular files
 	Commit                                     func(target Target, message string, amend, push bool)
 	Fetch, PullFF, Push, Continue, Skip, Abort func(Target)
+	PushWithOptions                            func(target Target, opts diff.PushOptions)
 	ResolveConflict                            func(target Target, path string, resolution model.ConflictResolution)
 	Pull                                       func(target Target, strategy model.PullStrategy)
 	LFSPull                              func(Target, string)

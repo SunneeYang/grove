@@ -1470,8 +1470,12 @@ func TestTUIPushRemoteAheadDiagnosisAndRecovery(t *testing.T) {
 	gitIn(w.clean, "commit", "-m", "local commit")
 	drain(t, m, m.loadRepo())
 
-	// Push via TUI (`P`): should classify remote ahead and auto-open the centered recovery dialog.
+	// Push via TUI (`P` opens Push confirmation dialog, `enter` confirms): should classify remote ahead and auto-open the centered recovery dialog.
 	keys(t, m, "P")
+	if m.dialog == nil || m.dialog.kind != "push" {
+		t.Fatalf("expected P to open push confirmation dialog, got %+v", m.dialog)
+	}
+	keys(t, m, "enter")
 	if m.lastErr == nil || !strings.Contains(strings.ToLower(m.lastErr.summary), "remote has newer commits") ||
 		!strings.Contains(strings.ToLower(m.lastErr.hint), "pull") ||
 		len(m.lastErr.actions) < 3 || m.lastErr.actions[0].Kind != groveapp.ErrorActionPullRebase {
@@ -1493,7 +1497,7 @@ func TestTUIPushRemoteAheadDiagnosisAndRecovery(t *testing.T) {
 	if m.lastErr != nil {
 		t.Fatalf("recovery pull failed: %+v", m.lastErr)
 	}
-	keys(t, m, "P")
+	keys(t, m, "P", "enter")
 	if m.lastErr != nil {
 		t.Fatalf("push after recovery pull failed: %+v", m.lastErr)
 	}
@@ -1532,7 +1536,12 @@ func TestTUIStageOtherRepoWhilePushInFlight(t *testing.T) {
 			break
 		}
 	}
-	pushCmd := press(m, "P")
+	// Open Push dialog (`P`) and confirm (`enter`) without running the returned tea.Cmd yet (push is in flight).
+	_ = press(m, "P")
+	if m.dialog == nil || m.dialog.kind != "push" {
+		t.Fatalf("expected P to open push dialog, got %+v", m.dialog)
+	}
+	pushCmd := special(m, tea.KeyEnter)
 	if pushCmd == nil {
 		t.Fatal("expected push command for w.clean")
 	}
@@ -1584,5 +1593,88 @@ func TestTUIStageOtherRepoWhilePushInFlight(t *testing.T) {
 	}
 	if got := gitIn(remote, "rev-parse", "refs/heads/main"); got != gitIn(w.clean, "rev-parse", "HEAD") {
 		t.Fatalf("remote HEAD = %s, want %s", got, gitIn(w.clean, "rev-parse", "HEAD"))
+	}
+}
+
+func TestTUIPushDialogWorktreeBranchTargetsAndForce(t *testing.T) {
+	w, m := appFixture(t, "")
+	t.Cleanup(func() { m.svc.Close() })
+	m.configPath = w.configPath
+
+	runner := gitexec.NewRunner(2)
+	gitIn := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := runner.Run(t.Context(), dir, args...)
+		if err != nil {
+			t.Fatalf("git %v in %s: %v", args, dir, err)
+		}
+		return strings.TrimSpace(out)
+	}
+
+	remote := filepath.Join(t.TempDir(), "origin.git")
+	gitIn(w.clean, "init", "--bare", remote)
+	gitIn(w.clean, "remote", "add", "origin", remote)
+	gitIn(w.clean, "push", "-u", "origin", "main")
+	gitIn(w.clean, "branch", "topic")
+	gitIn(w.clean, "tag", "v2.0.0")
+
+	for i, r := range m.rows {
+		if r.target() == w.clean {
+			m.selected = i
+			drain(t, m, m.activate(r, true))
+			break
+		}
+	}
+
+	// Open Push dialog: defaults to checked-out branch `main` and `default (origin/main)`.
+	keys(t, m, "P")
+	if m.dialog == nil || m.dialog.kind != "push" || m.dialog.push == nil {
+		t.Fatalf("expected push dialog, got %+v", m.dialog)
+	}
+	if got := m.dialog.push.branches[m.dialog.push.branchIdx].Name; got != "main" {
+		t.Fatalf("default branch = %q, want main", got)
+	}
+	if got := m.dialog.push.targets[m.dialog.push.targetIdx].Label; got != "default (origin/main)" {
+		t.Fatalf("default target = %q, want default (origin/main)", got)
+	}
+
+	// Switch branch to `topic`, toggle Push all tags (`t`), and confirm with Enter.
+	keys(t, m, "l", "t", "enter")
+	if m.lastErr != nil {
+		t.Fatalf("push topic with tags failed: %+v", m.lastErr)
+	}
+	if got := gitIn(remote, "rev-parse", "refs/heads/topic"); got != gitIn(w.clean, "rev-parse", "refs/heads/topic") {
+		t.Fatalf("remote topic = %s, want local topic", got)
+	}
+	if got := gitIn(remote, "rev-parse", "refs/tags/v2.0.0"); got == "" {
+		t.Fatal("expected tag v2.0.0 to be pushed via Push all tags")
+	}
+
+	// Amend `main`, reopen Push dialog: PushAllTags must persist (true), Force push must start unchecked.
+	if saved, err := config.Load(w.configPath); err != nil || !saved.UI.PushAllTags {
+		t.Fatalf("config after push with tags = %+v, %v; want PushAllTags=true", saved, err)
+	}
+	writeFile(t, w.clean, "amended.txt", "amended\n")
+	gitIn(w.clean, "add", "amended.txt")
+	gitIn(w.clean, "commit", "--amend", "--no-edit")
+	drain(t, m, m.loadRepo())
+	keys(t, m, "P")
+	if m.dialog == nil || m.dialog.push == nil || !m.dialog.push.pushAllTags || m.dialog.push.forcePush || m.dialog.destructive {
+		t.Fatalf("expected PushAllTags=true and ForcePush=false on reopen, got %+v", m.dialog)
+	}
+	// Toggle Push all tags OFF (`t`) and Force push ON (`F`), then push.
+	keys(t, m, "t", "F")
+	if m.dialog.push.pushAllTags || !m.dialog.push.forcePush || !m.dialog.destructive {
+		t.Fatal("t/F did not update PushAllTags and Force push")
+	}
+	keys(t, m, "enter")
+	if m.lastErr != nil {
+		t.Fatalf("force-with-lease push failed: %+v", m.lastErr)
+	}
+	if saved, err := config.Load(w.configPath); err != nil || saved.UI.PushAllTags {
+		t.Fatalf("config after push without tags = %+v, %v; want PushAllTags=false", saved, err)
+	}
+	if got := gitIn(remote, "rev-parse", "refs/heads/main"); got != gitIn(w.clean, "rev-parse", "HEAD") {
+		t.Fatalf("remote main after force-with-lease = %s, want %s", got, gitIn(w.clean, "rev-parse", "HEAD"))
 	}
 }

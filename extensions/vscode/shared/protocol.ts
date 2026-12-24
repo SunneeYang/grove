@@ -145,6 +145,7 @@ export type InitMessage = {
   initialMode?: WorkbenchMode;
   fileTreeMode?: boolean;
   stashSwitchReapply?: boolean;
+  pushAllTags?: boolean;
   initialSnapshot?: RepoSnapshot;
   settingsTab?: SettingsTab;
   settingsMode?: SettingsViewMode;
@@ -951,6 +952,7 @@ export interface GroveConfig {
     RepoSort?: RepoSortMode;
     FileTreeMode?: boolean;
     StashSwitchReapply?: boolean;
+    PushAllTags?: boolean;
     PullStrategy?: 'rebase' | 'ff_only' | 'merge' | string;
     HistorySort?: 'date' | 'topo' | string;
     DiffMode?: '' | 'auto' | 'side_by_side' | 'unified' | string;

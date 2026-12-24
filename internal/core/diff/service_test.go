@@ -358,6 +358,75 @@ func TestCommitAmendAndPush(t *testing.T) {
 	}
 }
 
+func TestPushOptionsRemoteBranchTagsAndForceWithLease(t *testing.T) {
+	repo, git, service := testRepo(t, nil)
+	ctx := t.Context()
+
+	writeFile(t, repo, "file", "v1\n")
+	git("add", "file")
+	first, err := service.Commit(ctx, repo, CommitOptions{Message: "initial"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origin := t.TempDir()
+	if _, err := service.runner.Run(ctx, origin, "init", "--bare"); err != nil {
+		t.Fatal(err)
+	}
+	upstream := t.TempDir()
+	if _, err := service.runner.Run(ctx, upstream, "init", "--bare"); err != nil {
+		t.Fatal(err)
+	}
+	git("remote", "add", "origin", origin)
+	git("remote", "add", "upstream", upstream)
+
+	// Push initial main + tag via PushAllTags.
+	git("tag", "v0.1.0")
+	if _, err := service.Push(ctx, repo, PushOptions{Remote: "origin", Branch: "main", PushAllTags: true}); err != nil {
+		t.Fatalf("push with tags: %v", err)
+	}
+	if got, err := service.runner.Run(ctx, origin, "rev-parse", "refs/tags/v0.1.0"); err != nil || strings.TrimSpace(got) != first {
+		t.Fatalf("remote tag v0.1.0 = %q, err = %v", got, err)
+	}
+
+	// Create another branch (not checked out) and push it to a different remote branch without setting upstream.
+	git("branch", "topic")
+	if _, err := service.Push(ctx, repo, PushOptions{Remote: "upstream", Branch: "topic", RemoteBranch: "release"}); err != nil {
+		t.Fatalf("push non-HEAD branch to custom remote branch: %v", err)
+	}
+	if got, err := service.runner.Run(ctx, upstream, "rev-parse", "refs/heads/release"); err != nil || strings.TrimSpace(got) != first {
+		t.Fatalf("upstream release hash = %q, err = %v", got, err)
+	}
+	if up := strings.TrimSpace(git("for-each-ref", "--format=%(upstream)", "refs/heads/topic")); up != "" {
+		t.Fatalf("pushing to different remote branch unexpectedly set upstream to %q", up)
+	}
+
+	// Amend main: regular push fails, ForceWithLease succeeds.
+	writeFile(t, repo, "file", "v2\n")
+	git("add", "file")
+	amended, err := service.Commit(ctx, repo, CommitOptions{Amend: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Push(ctx, repo, PushOptions{Remote: "origin", Branch: "main"}); err == nil {
+		t.Fatal("non-force push of amended commit unexpectedly succeeded")
+	}
+	if _, err := service.Push(ctx, repo, PushOptions{Remote: "origin", Branch: "main", ForceWithLease: true}); err != nil {
+		t.Fatalf("force-with-lease push failed: %v", err)
+	}
+	if got, err := service.runner.Run(ctx, origin, "rev-parse", "refs/heads/main"); err != nil || strings.TrimSpace(got) != amended {
+		t.Fatalf("origin main after force-with-lease = %q, want %q, err = %v", got, amended, err)
+	}
+
+	// Reject invalid remote and remote branch.
+	if _, err := service.Push(ctx, repo, PushOptions{Remote: "--evil", Branch: "main"}); err == nil {
+		t.Fatal("accepted flag-like remote name")
+	}
+	if _, err := service.Push(ctx, repo, PushOptions{Remote: "origin", Branch: "main", RemoteBranch: "bad..ref"}); err == nil {
+		t.Fatal("accepted invalid remote branch")
+	}
+}
+
 func TestBuildMRURL(t *testing.T) {
 	repo, git, service := testRepo(t, nil)
 	const github = "https://github.com/team/project/compare/release%2Fmain...feature%2Fone?expand=1"

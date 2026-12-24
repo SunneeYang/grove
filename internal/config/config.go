@@ -128,6 +128,7 @@ type UIConfig struct {
 	PullStrategy              string  `toml:"pull_strategy,omitempty"`
 	MergeStrategy             string  `toml:"merge_strategy,omitempty"`
 	CreateTagPush             bool    `toml:"create_tag_push,omitempty"`
+	PushAllTags               bool    `toml:"push_all_tags,omitempty"`
 	SaveStashIncludeUntracked bool    `toml:"save_stash_include_untracked,omitempty"`
 	StashSwitchReapply        bool    `toml:"stash_switch_reapply"`
 	NewBranchCheckout         bool    `toml:"new_branch_checkout"`

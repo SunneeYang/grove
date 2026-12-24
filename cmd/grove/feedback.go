@@ -303,7 +303,7 @@ func (m *app) runErrorAction(idx int) tea.Cmd {
 	case groveapp.ErrorActionNewBranch:
 		return m.newBranch("HEAD", m.data.branch)
 	case groveapp.ErrorActionPush:
-		return m.repoKey("P")
+		return m.runDirectPush()
 	}
 	return nil
 }

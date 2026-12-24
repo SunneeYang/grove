@@ -162,6 +162,11 @@ func refsView(p theme.Palette, st *UIState, state mobile.State, act mobile.Actio
 					})
 				})
 
+				iconBtn(p, icPush, 15, p.Accent, "Push branch "+b.Name, writeOff, func() {
+					hooks.selection()
+					st.PreparePushSheet(state, branchSwitchRef(b))
+					st.OpenSheet(SheetPushConfirm, state.Target)
+				})
 				if otherWTPath != "" {
 					wtPath := otherWTPath
 					ui.ButtonBase().Label("Open worktree "+b.Name).OnClick(func() {

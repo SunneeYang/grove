@@ -569,6 +569,9 @@ export function activate(context: vscode.ExtensionContext): void {
               if (typeof loaded?.UI?.StashSwitchReapply === 'boolean') {
                 workbench.syncStashSwitchReapply(loaded.UI.StashSwitchReapply);
               }
+              if (typeof loaded?.UI?.PushAllTags === 'boolean') {
+                workbench.syncPushAllTags(loaded.UI.PushAllTags);
+              }
               return res;
             })
             .catch(() => undefined),

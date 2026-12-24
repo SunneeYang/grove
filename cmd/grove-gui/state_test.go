@@ -4549,3 +4549,82 @@ func TestStageOtherRepoWhilePushInFlight(t *testing.T) {
 			vm.Toast != nil && vm.Toast.Kind == views.ToastInfo && vm.Toast.Text == "Operation cancelled."
 	})
 }
+
+func TestPushDialogWorktreeBranchTargetTagsAndForce(t *testing.T) {
+	root := testRoot(t)
+	repo := initRepo(t, root, "app")
+	remote := filepath.Join(t.TempDir(), "origin.git")
+	gitFixture(t, root, "init", "--bare", remote)
+	gitFixture(t, repo, "remote", "add", "origin", remote)
+	gitFixture(t, repo, "push", "-u", "origin", "main")
+
+	linked := filepath.Join(t.TempDir(), "wt-feature")
+	gitFixture(t, repo, "worktree", "add", "-b", "feature/wt", linked)
+	linked, err := filepath.EvalSymlinks(linked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, linked, "code.go", "package sample\n\nconst value = 42\n")
+	gitFixture(t, linked, "commit", "-am", "Worktree commit")
+	gitFixture(t, linked, "tag", "v1.2.3")
+
+	cfg := config.Default()
+	cfg.Roots = []string{root}
+	h := testController(t, cfg)
+	h.scan(t, 1)
+	h.act.SelectWorktree(repo, linked)
+	h.await(t, "worktree branches loaded", func(vm views.ViewModel) bool {
+		if vm.SelectedWorktreePath != linked || vm.BranchesLoading {
+			return false
+		}
+		for _, b := range vm.Branches {
+			if !b.IsRemote && b.IsCurrent && b.Name == "feature/wt" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// 1. Open Push dialog and submit with PushAllTags=true for the worktree's branch.
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionPush})
+	vm := h.Snapshot()
+	if vm.ActionDialog == nil || vm.ActionDialog.Kind != views.ActionPush {
+		t.Fatalf("ActionDialog = %+v, want ActionPush", vm.ActionDialog)
+	}
+	h.act.SubmitActionDialog(vm.ActionDialog.ID, views.ActionInput{
+		PushOptions: diff.PushOptions{Remote: "origin", Branch: "feature/wt", SetUpstream: true, PushAllTags: true},
+	})
+	h.await(t, "push dialog succeeded with tags", func(vm views.ViewModel) bool {
+		return vm.ActionDialog == nil && !vm.Pushing && vm.Toast != nil && vm.Toast.Kind == views.ToastSuccess
+	})
+	gitFixture(t, remote, "show-ref", "--verify", "refs/heads/feature/wt")
+	gitFixture(t, remote, "show-ref", "--verify", "refs/tags/v1.2.3")
+	if saved, err := config.Load(h.cfgPath); err != nil || !saved.UI.PushAllTags {
+		t.Fatalf("config after push with tags = %+v, %v; want PushAllTags=true", saved, err)
+	}
+
+	// 2. Amend commit on worktree: normal Push dialog closes and triggers RecoveryDialog; ForceWithLease succeeds.
+	writeFixture(t, linked, "code.go", "package sample\n\nconst value = 99\n")
+	gitFixture(t, linked, "commit", "-am", "Amended worktree commit", "--amend")
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionPush})
+	vm = h.Snapshot()
+	h.act.SubmitActionDialog(vm.ActionDialog.ID, views.ActionInput{
+		PushOptions: diff.PushOptions{Remote: "origin", Branch: "feature/wt"},
+	})
+	h.await(t, "rejected push opens RecoveryDialog", func(vm views.ViewModel) bool {
+		return vm.ActionDialog == nil && !vm.Pushing && vm.RecoveryDialog != nil &&
+			vm.RecoveryDialog.Diagnosis.Kind == app.GitErrorPushRemoteAhead
+	})
+	h.act.CloseRecoveryDialog()
+	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionPush})
+	vm = h.Snapshot()
+	h.act.SubmitActionDialog(vm.ActionDialog.ID, views.ActionInput{
+		PushOptions: diff.PushOptions{Remote: "origin", Branch: "feature/wt", ForceWithLease: true},
+	})
+	h.await(t, "force-with-lease push dialog succeeded", func(vm views.ViewModel) bool {
+		return vm.ActionDialog == nil && !vm.Pushing && vm.Toast != nil && vm.Toast.Kind == views.ToastSuccess
+	})
+	if saved, err := config.Load(h.cfgPath); err != nil || saved.UI.PushAllTags {
+		t.Fatalf("config after push without tags = %+v, %v; want PushAllTags=false", saved, err)
+	}
+}

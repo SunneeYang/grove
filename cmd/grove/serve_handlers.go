@@ -2080,8 +2080,10 @@ func (s *serveServer) handleDiffPush(ctx context.Context, raw json.RawMessage) (
 		RepoPath       string `json:"repoPath"`
 		Remote         string `json:"remote"`
 		Branch         string `json:"branch"`
+		RemoteBranch   string `json:"remoteBranch"`
 		SetUpstream    bool   `json:"setUpstream"`
 		ForceWithLease bool   `json:"forceWithLease"`
+		PushAllTags    *bool  `json:"pushAllTags"`
 	}](raw)
 	if err != nil {
 		return nil, err
@@ -2094,11 +2096,23 @@ func (s *serveServer) handleDiffPush(ctx context.Context, raw json.RawMessage) (
 		return nil, err
 	}
 	defer s.invalidateHostRepoCaches(hid, p.RepoPath)
+	pushAllTags := p.PushAllTags != nil && *p.PushAllTags
+	if p.PushAllTags != nil && s.configPath != "" && s.configSaver != nil {
+		s.configMu.Lock()
+		next := s.latestConfig()
+		if next.UI.PushAllTags != pushAllTags {
+			next.UI.PushAllTags = pushAllTags
+			_ = s.saveAndSyncConfigLocked(next)
+		}
+		s.configMu.Unlock()
+	}
 	out, err := svc.Diff.Push(ctx, p.RepoPath, diff.PushOptions{
 		Remote:         p.Remote,
 		Branch:         p.Branch,
+		RemoteBranch:   p.RemoteBranch,
 		SetUpstream:    p.SetUpstream,
 		ForceWithLease: p.ForceWithLease,
+		PushAllTags:    pushAllTags,
 	})
 	if err != nil {
 		return nil, err

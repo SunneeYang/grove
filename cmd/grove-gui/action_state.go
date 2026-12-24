@@ -137,6 +137,8 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 			return true
 		case views.ActionMerge:
 			return c.submitMergeDialogLocked(*d, input)
+		case views.ActionPush:
+			return c.submitPushDialogLocked(*d, input)
 		}
 		name := strings.TrimSpace(input.Text)
 		switch d.Kind {
@@ -378,6 +380,45 @@ func (c *Controller) submitMergeDialogLocked(d views.ActionDialog, in views.Acti
 		next := d
 		next.Error = formatInlineError(err)
 		c.vm.ActionDialog = &next
+	})
+	return true
+}
+
+func (c *Controller) submitPushDialogLocked(_ views.ActionDialog, in views.ActionInput) bool {
+	opts := in.PushOptions
+	if strings.TrimSpace(opts.Branch) == "" {
+		return false
+	}
+	svcs := c.activeServicesLocked()
+	if svcs == nil || svcs.Diff == nil {
+		return false
+	}
+	target := c.vm.SelectedWorktreePath
+	c.rememberDialogDefaultsLocked(func(u *config.UIConfig) {
+		u.PushAllTags = opts.PushAllTags
+	})
+	c.vm.ActionDialog = nil
+	c.vm.PostPullNotice = nil
+	c.vm.RecoveryDialog = nil
+	busyMsg := "Pushing…"
+	successMsg := "Branch pushed."
+	switch {
+	case opts.ForceWithLease && opts.PushAllTags:
+		busyMsg = "Force pushing…"
+		successMsg = "Force pushed branch and tags."
+	case opts.ForceWithLease:
+		busyMsg = "Force pushing…"
+		successMsg = "Force pushed branch."
+	case opts.PushAllTags:
+		successMsg = "Branch and tags pushed."
+	}
+	c.writeWithFlagsLocked(target, busyMsg, repoOpState{syncRunning: true, pushing: true}, func(ctx context.Context) error {
+		_, err := svcs.Diff.Push(ctx, target, opts)
+		return err
+	}, func(err error) {
+		if err == nil {
+			c.toastLocked(views.ToastSuccess, successMsg)
+		}
 	})
 	return true
 }

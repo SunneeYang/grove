@@ -34,6 +34,7 @@ func (c *Controller) Actions() Actions {
 		Push: func(t Target) {
 			c.writeScoped(t, "Push", checkScope{metadataOnly: true}, func(w write) error { return w.push() })
 		},
+		PushWithOptions: c.pushWithOptions,
 		PullFF: func(t Target) { c.pull(t, model.PullFFOnly) },
 		Pull:   c.pull,
 		Continue: func(t Target) {
@@ -517,6 +518,56 @@ func (w write) push() error {
 	}
 	_, err := w.svc.Diff.Push(w.ctx, w.path, diff.PushOptions{Remote: "origin", Branch: w.Target.Branch, SetUpstream: w.Upstream == ""})
 	return err
+}
+
+func (c *Controller) pushWithOptions(t Target, opts diff.PushOptions) {
+	c.writeScoped(t, "Push", checkScope{metadataOnly: true}, func(w write) error {
+		if err := w.ctx.Err(); err != nil {
+			return err
+		}
+		if w.Operation.InProgress || w.Operation.HasConflicts {
+			return errors.New("Finish the Git operation and resolve any conflicts first.")
+		}
+		branchArg := strings.TrimSpace(opts.Branch)
+		if branchArg == "" {
+			if w.Repo.Detached || w.Target.Branch == "" {
+				return errors.New("Select a local branch to push.")
+			}
+			branchArg = w.Target.Branch
+		}
+		b, ok := w.findLocalBranch(branchArg)
+		if !ok {
+			return errStale
+		}
+		localName := app.PushLocalBranchName(b)
+		remote := strings.TrimSpace(opts.Remote)
+		if remote == "" {
+			remote = "origin"
+		}
+		hasRemoteRef := slices.ContainsFunc(w.Branches, func(ref model.BranchInfo) bool {
+			return ref.IsRemote && strings.HasPrefix(ref.FullRef, "refs/remotes/"+remote+"/")
+		})
+		if !hasRemoteRef {
+			return fmt.Errorf("No branches found on %s. Push from your computer first.", remote)
+		}
+		dstBranch := strings.TrimSpace(opts.RemoteBranch)
+		if dstBranch == "" {
+			dstBranch = localName
+		}
+		sameUpstream := b.UpstreamRef == "refs/remotes/"+remote+"/"+dstBranch
+		if !opts.ForceWithLease && sameUpstream && (b.Behind > 0 || (b.IsCurrent && w.Repo.Behind > 0)) {
+			return errors.New("This branch is behind. Pull before pushing, or enable Force push.")
+		}
+		_, err := w.svc.Diff.Push(w.ctx, w.path, diff.PushOptions{
+			Remote:         remote,
+			Branch:         localName,
+			RemoteBranch:   opts.RemoteBranch,
+			SetUpstream:    opts.SetUpstream,
+			ForceWithLease: opts.ForceWithLease,
+			PushAllTags:    opts.PushAllTags,
+		})
+		return err
+	})
 }
 
 func (c *Controller) pull(t Target, strategy model.PullStrategy) {

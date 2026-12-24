@@ -86,7 +86,10 @@ func (m *app) paletteActions() []paletteAction {
 						pal("Branch", "Fast-forward to selected branch", "f", "refs"),
 					)
 					if !ref.branch.IsRemote {
-						actions = append(actions, pal("Branch", "Rename selected branch", "R", "refs"))
+						actions = append(actions,
+							pal("Branch", "Push selected branch", "P", "refs"),
+							pal("Branch", "Rename selected branch", "R", "refs"),
+						)
 					}
 				} else {
 					actions = append(actions, pal("Branch", "Push selected tag", "P", "refs"))

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"grove/internal/app"
+	"grove/internal/core/diff"
 	"grove/internal/core/gitexec"
 	"grove/internal/core/history"
 	"grove/internal/core/model"
@@ -1410,5 +1411,49 @@ func TestLiteralRefsHeadsBranchExactMatchBothOrders(t *testing.T) {
 				t.Fatal("DeleteBranch(refs/heads/topic) deleted the wrong branch (refs/heads/refs/heads/topic)!")
 			}
 		})
+	}
+}
+
+func TestPushWithOptionsBranchTargetTagsAndForce(t *testing.T) {
+	f := newPeerFixture(t)
+	a := f.Actions()
+
+	f.git("branch", "topic")
+	f.git("tag", "v4.0.0")
+	a.Refresh(f.key.HostID)
+	s := idle(t, f.Controller, false)
+
+	// Push non-current branch `topic` to `origin/release` with PushAllTags=true.
+	a.PushWithOptions(s.Target, diff.PushOptions{
+		Remote:       "origin",
+		Branch:       "topic",
+		RemoteBranch: "release",
+		PushAllTags:  true,
+	})
+	s = idle(t, f.Controller, false)
+	if s.Error != "" {
+		t.Fatalf("PushWithOptions failed: %s", s.Error)
+	}
+	if got := f.git("ls-remote", "origin", "refs/heads/release"); !strings.Contains(got, "refs/heads/release") {
+		t.Fatalf("expected origin/release on remote, got %q", got)
+	}
+	if got := f.git("ls-remote", "origin", "refs/tags/v4.0.0"); !strings.Contains(got, "refs/tags/v4.0.0") {
+		t.Fatalf("expected tag v4.0.0 on remote, got %q", got)
+	}
+
+	// Amend `main` and force-with-lease push.
+	f.put("amended.txt", "amended\n")
+	f.git("add", "amended.txt")
+	f.git("commit", "--amend", "--no-edit")
+	a.Refresh(f.key.HostID)
+	s = idle(t, f.Controller, false)
+	a.PushWithOptions(s.Target, diff.PushOptions{
+		Remote:         "origin",
+		Branch:         "main",
+		ForceWithLease: true,
+	})
+	s = idle(t, f.Controller, false)
+	if s.Error != "" {
+		t.Fatalf("PushWithOptions force-with-lease failed: %s", s.Error)
 	}
 }

@@ -2,6 +2,7 @@ package views
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -802,7 +803,10 @@ func renderSyncSheet(p theme.Palette, st *UIState, state mobile.State, act mobil
 	pullFFDisabled := writeOff || isNewBranch || state.Repo.Behind == 0 || !cleanTree || state.Repo.Ahead > 0
 	pullStrategyDisabled := writeOff || isNewBranch || !cleanTree
 	canPublish := isNewBranch && state.CanPush && !writeOff
-	pushDisabled := writeOff || !state.CanPush || state.Repo.Behind > 0 || (!isNewBranch && state.Repo.Ahead == 0)
+	hasRemote := slices.ContainsFunc(state.Branches, func(b model.BranchInfo) bool { return b.IsRemote })
+	canPushAny := !writeOff && !state.Operation.InProgress && !state.Operation.HasConflicts &&
+		(state.CanPush || (hasRemote && len(app.LocalPushBranches(state.Branches)) > 0))
+	pushDisabled := !canPushAny
 
 	sheetItemRow(p, icFetch, "Fetch", "Update remote refs without changing files", false, false, writeOff, nil, func() {
 		if act.Fetch != nil {
@@ -856,6 +860,7 @@ func renderSyncSheet(p theme.Palette, st *UIState, state mobile.State, act mobil
 		pushSub = "No commits to push"
 	}
 	sheetItemRow(p, icPush, pushTitle, pushSub, canPublish, false, pushDisabled, nil, func() {
+		st.PreparePushSheet(state, "")
 		st.PushSheet(SheetPushConfirm, target)
 	})
 	sheetItemRow(p, icBranch, "Branches, Stashes and Worktrees", "Manage in the Branches tab", false, false, false, nil, func() {
@@ -875,26 +880,140 @@ func renderPushConfirmSheet(p theme.Palette, st *UIState, state mobile.State, ac
 	target := st.CapturedTarget
 	targetContextCard(p, state, target)
 	hostName := HostDisplayName(HostByID(state.Hosts, target.Key.HostID))
-	upstream := state.Upstream
-	isNewBranch := upstream == ""
-	if upstream == "" {
-		upstream = "origin/" + target.Branch
-	}
-	msg := fmt.Sprintf("Push all pending commits on %s (%d) to %s?", hostName, state.Repo.Ahead, upstream)
-	btnLabel := fmt.Sprintf("Push from %s · %s (↑%d)", hostName, upstream, state.Repo.Ahead)
-	if isNewBranch {
-		msg = fmt.Sprintf("On %s, publish the full history of %s to %s and set the upstream (git push -u)?", hostName, target.Branch, upstream)
-		btnLabel = fmt.Sprintf("Publish from %s · %s (full history)", hostName, upstream)
-	}
-	ui.Text(msg).Style(s.FontSize(13.5), s.TextColor(p.TextPrimary))
-	disabled := !state.CanWrite || !state.CanPush || state.Busy != "" || state.Target.Key != target.Key || state.Repo.Behind > 0 || (!isNewBranch && state.Repo.Ahead == 0)
-	primaryBtn(p, btnLabel, disabled, func() {
-		if act.Push != nil {
-			act.Push(target)
+	allBranches := mobilePushBranches(state)
+	locals := app.LocalPushBranches(allBranches)
+
+	// Initialize default selection if opened directly without PreparePushSheet.
+	if st.PushBranch.Peek() == "" && !state.Repo.Detached {
+		if br, ok := app.DefaultPushBranch(allBranches, state.Target.Branch); ok {
+			st.PushBranch.Set(app.PushLocalBranchName(br))
+			if targets := app.PushTargetsForBranch(br, allBranches, "origin"); len(targets) > 0 {
+				st.PushTargetKey.Set(targets[0].Key())
+			}
 		}
-		st.CloseAllSheets()
-	}).Style(s.Width(s.Fill))
-	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
+	}
+
+	ui.Dynamic(func() {
+		selBranchName := st.PushBranch.Get()
+		selTargetKey := st.PushTargetKey.Get()
+		pushTags := st.PushAllTags.Get()
+		forcePush := st.PushForce.Get()
+
+		br, hasBranch := app.DefaultPushBranch(allBranches, selBranchName)
+		if selBranchName == "" {
+			hasBranch = false
+		}
+		targets := app.PushTargetsForBranch(br, allBranches, "origin")
+		var chosen app.PushTarget
+		hasTarget := false
+		if hasBranch && len(targets) > 0 {
+			chosen = targets[0]
+			hasTarget = true
+			for _, t := range targets {
+				if t.Key() == selTargetKey {
+					chosen = t
+					break
+				}
+			}
+		}
+
+		ui.Text("Branch").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.TextMuted))
+		if len(locals) == 0 {
+			ui.Text("No local branches available to push.").Style(s.FontSize(13), s.TextColor(p.Danger))
+		} else {
+			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+				for _, item := range locals {
+					b := item
+					name := app.PushLocalBranchName(b)
+					label := name
+					if b.Ahead > 0 {
+						label += fmt.Sprintf(" ↑%d", b.Ahead)
+					}
+					controlChip(p, label, hasBranch && app.PushLocalBranchName(br) == name, func() {
+						st.PushBranch.Set(name)
+						if next := app.PushTargetsForBranch(b, allBranches, "origin"); len(next) > 0 {
+							st.PushTargetKey.Set(next[0].Key())
+						} else {
+							st.PushTargetKey.Set("")
+						}
+					})
+				}
+			})
+		}
+
+		if hasBranch && len(targets) > 0 {
+			ui.Text("To").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(p.TextMuted))
+			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
+				for _, item := range targets {
+					t := item
+					label := t.Label
+					if t.CreatesNew && t.SetUpstream {
+						label += " · -u"
+					}
+					controlChip(p, label, chosen.Key() == t.Key(), func() {
+						st.PushTargetKey.Set(t.Key())
+					})
+				}
+			})
+		}
+
+		if !hasBranch && len(locals) > 0 {
+			ui.Text("HEAD is detached in this worktree — select a local branch above to push.").Style(s.FontSize(12.5), s.TextColor(p.HealthWarn))
+		} else if hasBranch && hasTarget && br.Behind > 0 && chosen.IsDefault && !forcePush {
+			ui.Text(fmt.Sprintf("'%s' is %d commit(s) behind %s — pull first, or enable Force push.", br.Name, br.Behind, chosen.DisplayRef())).Style(s.FontSize(12.5), s.TextColor(p.HealthWarn))
+		}
+
+		ui.Row().Style(s.Width(s.Fill), s.MinHeight(44), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+			ui.Text("Push all tags (--tags)").Style(s.FontSize(14), s.TextColor(p.TextPrimary))
+			mobileui.Switch(st.PushAllTags, "Push all tags")
+		})
+		ui.Row().Style(s.Width(s.Fill), s.MinHeight(44), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+			ui.Text("Force push (--force-with-lease)").Style(s.FontSize(14), s.TextColor(p.TextPrimary))
+			mobileui.Switch(st.PushForce, "Force push")
+		})
+		if forcePush {
+			ui.Text("Rewrites remote branch history safely only if remote matches your last fetch.").Style(s.FontSize(12), s.TextColor(p.Danger))
+		}
+
+		hasRemoteRef := state.CanPush || (hasTarget && slices.ContainsFunc(allBranches, func(ref model.BranchInfo) bool {
+			return ref.IsRemote && strings.HasPrefix(ref.FullRef, "refs/remotes/"+chosen.Remote+"/")
+		}))
+		behindBlocked := hasBranch && hasTarget && !forcePush && chosen.IsDefault && (br.Behind > 0 || (br.IsCurrent && state.Repo.Behind > 0))
+		disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != target.Key ||
+			state.Operation.InProgress || state.Operation.HasConflicts || !hasBranch || !hasTarget || !hasRemoteRef || behindBlocked
+
+		btnLabel := "Push · " + hostName
+		if hasTarget {
+			if forcePush {
+				btnLabel = fmt.Sprintf("Force Push · %s · %s", hostName, chosen.DisplayRef())
+			} else if chosen.SetUpstream && chosen.CreatesNew {
+				btnLabel = fmt.Sprintf("Publish · %s · %s (-u)", hostName, chosen.DisplayRef())
+			} else if br.Ahead > 0 && chosen.IsDefault {
+				btnLabel = fmt.Sprintf("Push · %s · %s (↑%d)", hostName, chosen.DisplayRef(), br.Ahead)
+			} else {
+				btnLabel = fmt.Sprintf("Push · %s · %s", hostName, chosen.DisplayRef())
+			}
+		}
+
+		onSubmit := func() {
+			if !hasBranch || !hasTarget {
+				return
+			}
+			opts := app.BuildPushOptions(br, chosen, pushTags, forcePush)
+			if act.PushWithOptions != nil {
+				act.PushWithOptions(target, opts)
+			} else if act.Push != nil {
+				act.Push(target)
+			}
+			st.CloseAllSheets()
+		}
+		if forcePush {
+			dangerBtn(p, btnLabel, disabled, onSubmit).Style(s.Width(s.Fill))
+		} else {
+			primaryBtn(p, btnLabel, disabled, onSubmit).Style(s.Width(s.Fill))
+		}
+		secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
+	})
 }
 
 func renderPullConfirmSheet(p theme.Palette, st *UIState, state mobile.State, act mobile.Actions) {
