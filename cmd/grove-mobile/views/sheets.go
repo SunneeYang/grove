@@ -185,6 +185,9 @@ func sheetTitle(kind SheetKind, state mobile.State, st *UIState) string {
 	case SheetCommitOpConfirm:
 		switch st.SheetCommitOp {
 		case "checkout":
+			if len(st.SheetCommitBranches) > 0 {
+				return "Check out branch?"
+			}
 			return "Check out commit?"
 		case "cherry-pick":
 			return "Cherry-pick commit?"
@@ -1498,6 +1501,120 @@ func renderCommitOpConfirmSheet(p theme.Palette, st *UIState, state mobile.State
 	op := st.SheetCommitOp
 	targetContextCard(p, state, capturedTarget)
 	hostName := HostDisplayName(HostByID(state.Hosts, capturedTarget.Key.HostID))
+	baseDisabled := !state.CanWrite || state.Busy != "" || state.Target.Key != capturedTarget.Key
+
+	if op == "checkout" && len(st.SheetCommitBranches) > 0 {
+		branches := st.SheetCommitBranches
+		choiceRow := func(value, accessLabel, title, sub, badge string, badgeFG, badgeBG s.Color) {
+			selected := st.SheetCheckoutChoice.Get() == value
+			bg, border := p.BgPane, p.BorderHairline
+			if selected {
+				bg, border = p.AccentSubtle, p.Accent
+			}
+			ui.ButtonBase().Label(accessLabel).AccessSelected(selected).OnClick(func() {
+				st.SheetCheckoutChoice.Set(value)
+			}).Style(
+				s.Width(s.Fill), s.MinHeight(48), s.Padding(8, 12), s.Gap(8), s.Radius(8),
+				s.Align(s.Center), s.Background(bg), s.BorderWidth(1), s.BorderColor(border),
+				s.Hover(s.Background(p.BgHover)),
+			).Children(func() {
+				ring := p.BorderStrong
+				if selected {
+					ring = p.Accent
+				}
+				ui.Box().Style(s.Width(14), s.Height(14), s.Radius(7), s.NoShrink(true),
+					s.BorderWidth(1.5), s.BorderColor(ring), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					if selected {
+						ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(p.Accent))
+					}
+				})
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+					ui.Row().Style(s.Gap(6), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+						ui.Text(title).Style(
+							s.Font(theme.FontMono), s.FontSize(13), s.FontWeight(s.Semibold),
+							s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"), s.MinWidth(0), s.Shrink(1),
+						)
+						if badge != "" {
+							pillBadge(p, badge, badgeFG, badgeBG)
+						}
+					})
+					if sub != "" {
+						ui.Text(sub).Style(s.FontSize(11.5), s.TextColor(p.TextMuted), s.SingleLine(true), s.Ellipsis("…"))
+					}
+				})
+			})
+		}
+		ui.DynamicOn(st.SheetCheckoutChoice.Get, func(choice string) {
+			for _, b := range branches {
+				val := branchSwitchRef(b)
+				badge, fg, bg := "Local", p.Accent, p.AccentSubtle
+				sub := "Switch HEAD to this branch"
+				if b.IsRemote {
+					badge, fg, bg = "Remote", p.HostRemote, p.HostRemoteSubtle
+					sub = "Track local branch " + branchCheckoutLocalName(b)
+				}
+				if wtPath := app.FindBranchWorktree(state.Repo.Worktrees, branchCheckoutLocalName(b), state.Target.Key.Path); wtPath != "" {
+					badge, fg, bg = "Worktree", p.WorktreeBadge, p.WorktreeBadgeBg
+					sub = "Checked out · " + wtPath
+				}
+				choiceRow(val, "Select branch "+b.Name, b.Name, sub, badge, fg, bg)
+			}
+			choiceRow("", "Select detached HEAD", "Detached HEAD", "Check out commit "+ShortSHA(sha), "", p.TextMuted, p.BgControl)
+
+			if choice != "" {
+				var picked model.BranchInfo
+				for _, b := range branches {
+					if branchSwitchRef(b) == choice {
+						picked = b
+						break
+					}
+				}
+				otherWTPath := app.FindBranchWorktree(state.Repo.Worktrees, branchCheckoutLocalName(picked), state.Target.Key.Path)
+				if otherWTPath != "" {
+					ui.Text(fmt.Sprintf("Branch %s is checked out in %s.", picked.Name, otherWTPath)).Style(s.FontSize(13), s.TextColor(p.TextSecondary))
+					primaryBtn(p, "Open Worktree", baseDisabled, func() {
+						st.CloseAllSheets()
+						st.BeginSelect(app.RepoKey{HostID: state.Target.Key.HostID, Path: otherWTPath}, state, act)
+					}).Style(s.Width(s.Fill))
+				} else if len(state.Changes) > 0 {
+					ui.Text(fmt.Sprintf("Uncommitted changes: %d. Stash your changes before switching to %s?", len(state.Changes), picked.Name)).Style(s.FontSize(13), s.TextColor(p.TextSecondary))
+					primaryBtn(p, "Stash & Switch…", baseDisabled, func() {
+						st.SheetBranchName = choice
+						st.OpenSheet(SheetStashAndSwitchConfirm, capturedTarget)
+					}).Style(s.Width(s.Fill))
+				} else {
+					btnLabel := "Check Out Branch · " + hostName
+					if picked.IsRemote {
+						btnLabel = "Check Out & Track · " + hostName
+					}
+					primaryBtn(p, btnLabel, baseDisabled, func() {
+						if act.Switch != nil {
+							act.Switch(capturedTarget, choice)
+						}
+						st.CloseAllSheets()
+					}).Style(s.Width(s.Fill))
+				}
+				return
+			}
+
+			ui.Text(fmt.Sprintf("Check out %s with a detached HEAD?", ShortSHA(sha))).Style(s.FontSize(13), s.TextColor(p.TextSecondary))
+			dirty := len(state.Changes) > 0
+			if dirty {
+				ui.Text("Commit or stash your changes first.").Style(
+					s.Width(s.Fill), s.Padding(8, 10), s.Radius(8), s.Background(p.BannerWarnBg),
+					s.FontSize(12), s.TextColor(p.BannerWarnText),
+				)
+			}
+			primaryBtn(p, "Check Out (Detached HEAD) · "+hostName, baseDisabled || sha == "" || dirty, func() {
+				if act.CheckoutCommit != nil {
+					act.CheckoutCommit(capturedTarget, sha)
+				}
+				st.CloseAllSheets()
+			}).Style(s.Width(s.Fill))
+		})
+		secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
+		return
+	}
 
 	var desc, btnLabel string
 	switch op {
@@ -1519,7 +1636,7 @@ func renderCommitOpConfirmSheet(p theme.Palette, st *UIState, state mobile.State
 			s.FontSize(12), s.TextColor(p.BannerWarnText),
 		)
 	}
-	disabled := !state.CanWrite || state.Busy != "" || state.Target.Key != capturedTarget.Key || sha == "" || dirty
+	disabled := baseDisabled || sha == "" || dirty
 	primaryBtn(p, btnLabel, disabled, func() {
 		switch op {
 		case "checkout":

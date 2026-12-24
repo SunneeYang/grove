@@ -150,6 +150,7 @@ func TestProposal2_3_HistoryFilterCommitDetailActionsAndHistoryDiffStepper(t *te
 	var (
 		filterCalls []mobile.HistoryFilter
 		createdAt   [2]string
+		switchedTo  string
 		checkedOut  string
 		cherryPick  string
 		reverted    string
@@ -167,6 +168,7 @@ func TestProposal2_3_HistoryFilterCommitDetailActionsAndHistoryDiffStepper(t *te
 			next.LoadingCommitSHA = hash
 			sig.Set(next)
 		},
+		Switch:         func(_ mobile.Target, branch string) { switchedTo = branch },
 		CreateBranchAt: func(_ mobile.Target, name, sha string) { createdAt = [2]string{name, sha} },
 		CheckoutCommit: func(_ mobile.Target, sha string) { checkedOut = sha },
 		CherryPick:     func(_ mobile.Target, sha string) { cherryPick = sha },
@@ -246,7 +248,48 @@ func TestProposal2_3_HistoryFilterCommitDetailActionsAndHistoryDiffStepper(t *te
 		t.Fatalf("CreateBranchAt = %+v, want [hotfix/from-d83 %s]", createdAt, c0.Hash)
 	}
 
-	// Checkout / Cherry-Pick / Revert confirmations
+	// Checkout on current-only branch tip toasts instead of offering detached HEAD.
+	if err := tt.Click("Checkout"); err != nil {
+		t.Fatalf("click Checkout on current branch tip: %v", err)
+	}
+	tt.Frame()
+	if got := st.ActiveToast.Peek(); got != "Already on 'feat/reconnect'" {
+		t.Fatalf("ActiveToast = %q, want Already on 'feat/reconnect'", got)
+	}
+	if st.Sheet.Peek() != views.SheetNone || checkedOut != "" {
+		t.Fatalf("expected no sheet or detached checkout, sheet=%v checkedOut=%q", st.Sheet.Peek(), checkedOut)
+	}
+
+	// Checkout on a branch-tip commit offers checking out the branch instead of detached HEAD.
+	cBranchTip := model.CommitItem{
+		Hash: "9999000011112222", ShortHash: "9999000", Author: "Lin",
+		Subject: "Release candidate", Refs: []string{"release/v1"},
+	}
+	sBranch := sig.Peek()
+	sBranch.Branches = append(append([]model.BranchInfo(nil), sBranch.Branches...), model.BranchInfo{
+		Name: "release/v1", FullRef: "refs/heads/release/v1", HeadSHA: "9999000",
+	})
+	sBranch.Commit = &cBranchTip
+	sig.Set(sBranch)
+	tt.Frame()
+	if err := tt.Click("Checkout"); err != nil {
+		t.Fatalf("click Checkout on branch tip: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Check Out Branch · MacBook Pro"); err != nil {
+		t.Fatalf("confirm Check Out Branch: %v", err)
+	}
+	tt.Frame()
+	if switchedTo != "refs/heads/release/v1" || checkedOut != "" {
+		t.Fatalf("branch-tip checkout: switchedTo=%q checkedOut=%q", switchedTo, checkedOut)
+	}
+
+	// Checkout on a non-branch commit (tag-only) still confirms detached HEAD; Cherry-Pick & Revert unchanged.
+	cTag := s0.Graph[2]
+	sTag := sig.Peek()
+	sTag.Commit = &cTag
+	sig.Set(sTag)
+	tt.Frame()
 	for _, tc := range []struct {
 		chip    string
 		confirm string
@@ -264,10 +307,13 @@ func TestProposal2_3_HistoryFilterCommitDetailActionsAndHistoryDiffStepper(t *te
 			t.Fatalf("confirm %s: %v", tc.chip, err)
 		}
 		tt.Frame()
-		if *tc.got != c0.Hash {
-			t.Fatalf("%s called with %q, want %q", tc.chip, *tc.got, c0.Hash)
+		if *tc.got != cTag.Hash {
+			t.Fatalf("%s called with %q, want %q", tc.chip, *tc.got, cTag.Hash)
 		}
 	}
+	// Restore c0 detail for subsequent history diff checks.
+	sig.Set(sDetail)
+	tt.Frame()
 
 	// 4. History Diff read-only bottom < i/N > file stepper dock
 	sHistDiff := sig.Peek()

@@ -231,6 +231,7 @@ type ActionDialog struct {
 	Kind              ActionKind
 	Source            model.BranchInfo
 	Target            model.BranchInfo
+	Branches          []model.BranchInfo
 	Commit            model.CommitItem
 	Stash             model.StashItem
 	Tag               model.TagInfo

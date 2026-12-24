@@ -303,6 +303,8 @@ type UIState struct {
 	SheetStashLabel       string
 	SheetCommitSHA        string
 	SheetCommitOp         string // "checkout", "cherry-pick", "revert"
+	SheetCommitBranches   []model.BranchInfo
+	SheetCheckoutChoice   *ui.Signal[string]
 	SheetResolvePath      string
 	SheetResolveKind      model.ConflictResolution
 	SheetResolveCode      string
@@ -440,6 +442,7 @@ func NewUIState(dark bool) *UIState {
 		SheetOpen:             ui.NewSignal(false),
 		SheetGen:              ui.NewSignal(uint64(0)),
 		SheetPullStrategy:     model.PullFFOnly,
+		SheetCheckoutChoice:   ui.NewSignal(""),
 		RecoveryChoice:        ui.NewSignal(app.GitErrorActionKind("")),
 		RecoveryDetailsOpen:   ui.NewSignal(false),
 		PairURIInput:          ui.NewSignal(""),

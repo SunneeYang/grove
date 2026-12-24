@@ -4,15 +4,26 @@ import { BranchIcon, ExternalIcon, SearchIcon } from '../icons/GroveIcons';
 import { DiffLensRouter } from '../lenses/DiffLensRouter';
 import {
   getWorkbenchState,
+  makeContextKey,
   patchWorkbenchState,
   updateDiffOptions,
   updatePaneSizes,
   useEffectiveRepoPath,
   useWorkbenchSlice,
 } from '../store/useWorkbenchStore';
-import type { CommitGraphRow, CommitItem, FileChange, TableReloadOptions } from '../types';
+import {
+  checkoutLocalName,
+  extractCheckoutOutcome,
+  planCommitCheckout,
+  type BranchInfo,
+  type CommitGraphRow,
+  type CommitItem,
+  type FileChange,
+  type TableReloadOptions,
+} from '../types';
 import { getBranchOpConflict, isAbortError, notify, openWorkingFile, rpc } from '../vscodeApi';
 import { ratioToPercent, SplitResizer } from './SplitResizer';
+import { useDismiss, useFocusTrap } from './useDismiss';
 
 export interface CommitGraphStageProps {
   onRefresh: () => void;
@@ -142,9 +153,38 @@ export function CommitGraphStage({
   const [filesLoading, setFilesLoading] = useState(false);
   const [filesError, setFilesError] = useState<string | null>(null);
   const [filesRetryTick, setFilesRetryTick] = useState(0);
+  const [checkoutPrompt, setCheckoutPrompt] = useState<{
+    commit: CommitItem;
+    candidates: BranchInfo[];
+    hostId: string;
+    repoPath: string;
+    contextKey: string;
+  } | null>(null);
+  const [checkoutChoice, setCheckoutChoice] = useState('');
+  const [stashSwitchPrompt, setStashSwitchPrompt] = useState<{
+    branch: BranchInfo;
+    hostId: string;
+    repoPath: string;
+    contextKey: string;
+  } | null>(null);
+  const [reapplyAfterSwitch, setReapplyAfterSwitch] = useState(
+    () => getWorkbenchState().stashSwitchReapply,
+  );
 
   const listRef = useRef<HTMLDivElement>(null);
+  const checkoutPromptRef = useRef<HTMLDivElement>(null);
+  const stashSwitchPromptRef = useRef<HTMLDivElement>(null);
   const splitVRef = useRef<HTMLDivElement>(null);
+
+  useDismiss(Boolean(checkoutPrompt), () => setCheckoutPrompt(null));
+  useFocusTrap(Boolean(checkoutPrompt), checkoutPromptRef);
+  useDismiss(Boolean(stashSwitchPrompt), () => setStashSwitchPrompt(null));
+  useFocusTrap(Boolean(stashSwitchPrompt), stashSwitchPromptRef);
+
+  useEffect(() => {
+    setCheckoutPrompt(null);
+    setStashSwitchPrompt(null);
+  }, [hostId, repoPath]);
   const topPaneRef = useRef<HTMLDivElement>(null);
   const detailSplitRef = useRef<HTMLDivElement>(null);
   const filesPaneRef = useRef<HTMLDivElement>(null);
@@ -411,6 +451,182 @@ export function CommitGraphStage({
     });
   }
 
+  function openCommitCheckout(commit: CommitItem) {
+    if (!commit.Hash) return;
+    if (snapshot?.Operation?.InProgress || snapshot?.Operation?.HasConflicts) {
+      notify('warn', 'Finish or abort the active Git operation first.');
+      return;
+    }
+    const branches = snapshot?.Branches ?? [];
+    const current = branches.find((b) => !b.IsRemote && b.IsCurrent)?.Name ?? '';
+    const plan = planCommitCheckout(branches, current, commit);
+    if (plan.candidates.length === 0 && plan.currentBranch) {
+      notify('info', `Already on '${plan.currentBranch}'`);
+      return;
+    }
+    const originHostId = hostId || 'local';
+    setCheckoutChoice(
+      plan.candidates.length > 0 ? plan.candidates[0].FullRef || plan.candidates[0].Name : '',
+    );
+    setCheckoutPrompt({
+      commit,
+      candidates: plan.candidates,
+      hostId: originHostId,
+      repoPath,
+      contextKey: makeContextKey(originHostId, repoPath),
+    });
+  }
+
+  async function confirmCommitCheckout() {
+    const prompt = checkoutPrompt;
+    if (!prompt) return;
+    setCheckoutPrompt(null);
+    const isSameContext = () => {
+      const cur = getWorkbenchState();
+      return makeContextKey(cur.hostId, cur.repoPath, cur.worktreePath) === prompt.contextKey;
+    };
+    if (!isSameContext()) return;
+
+    const chosenBranch = checkoutChoice
+      ? prompt.candidates.find((b) => (b.FullRef || b.Name) === checkoutChoice)
+      : undefined;
+
+    if (chosenBranch) {
+      const openStashPrompt = () => {
+        if (!isSameContext()) return;
+        setReapplyAfterSwitch(getWorkbenchState().stashSwitchReapply);
+        setStashSwitchPrompt({
+          branch: chosenBranch,
+          hostId: prompt.hostId,
+          repoPath: prompt.repoPath,
+          contextKey: prompt.contextKey,
+        });
+      };
+      try {
+        const raw = await rpc('branch.checkout', {
+          hostId: prompt.hostId,
+          repoPath: prompt.repoPath,
+          target: chosenBranch.FullRef || chosenBranch.Name,
+        });
+        if (!isSameContext()) return;
+        const outcome = extractCheckoutOutcome(raw);
+        if (outcome?.Kind === 'needs_stash') {
+          openStashPrompt();
+          return;
+        }
+        if (outcome?.Kind === 'held_by_worktree') {
+          notify(
+            'warn',
+            `Branch '${chosenBranch.Name}' is already checked out`,
+            outcome.WorktreePath ? `Held by worktree: ${outcome.WorktreePath}` : undefined,
+          );
+          return;
+        }
+        notify('info', `Switched to '${chosenBranch.Name}'`);
+        onRefresh();
+      } catch (err) {
+        if (!isSameContext()) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.toLowerCase().includes('dirty') || msg.toLowerCase().includes('uncommitted')) {
+          openStashPrompt();
+          return;
+        }
+        notify('error', 'Checkout failed', msg);
+      }
+      return;
+    }
+
+    const short = prompt.commit.ShortHash || prompt.commit.Hash.slice(0, 7);
+    try {
+      const raw = await rpc('branch.checkout', {
+        hostId: prompt.hostId,
+        repoPath: prompt.repoPath,
+        target: prompt.commit.Hash,
+        isCommit: true,
+      });
+      if (!isSameContext()) return;
+      const outcome = extractCheckoutOutcome(raw);
+      if (outcome?.Kind === 'needs_stash') {
+        notify('warn', `Cannot check out ${short}`, 'Commit or stash your uncommitted changes first.');
+        return;
+      }
+      notify('info', `Checked out '${short}' (detached HEAD)`);
+      onRefresh();
+    } catch (err) {
+      if (!isSameContext()) return;
+      notify('error', 'Checkout failed', err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function confirmStashSwitch() {
+    const prompt = stashSwitchPrompt;
+    if (!prompt) return;
+    setStashSwitchPrompt(null);
+    const isSameContext = () => {
+      const cur = getWorkbenchState();
+      return makeContextKey(cur.hostId, cur.repoPath, cur.worktreePath) === prompt.contextKey;
+    };
+    if (!isSameContext()) return;
+    const reapply = reapplyAfterSwitch;
+    patchWorkbenchState({ stashSwitchReapply: reapply });
+    try {
+      const retryRaw = await rpc('branch.stashAndSwitch', {
+        hostId: prompt.hostId,
+        repoPath: prompt.repoPath,
+        target: prompt.branch.FullRef || prompt.branch.Name,
+        reapplyStash: reapply,
+      });
+      if (!isSameContext()) return;
+      const retryOutcome = extractCheckoutOutcome(retryRaw);
+      if (retryOutcome?.Kind === 'held_by_worktree') {
+        notify(
+          'warn',
+          `Branch '${prompt.branch.Name}' is already checked out`,
+          retryOutcome.WorktreePath ? `Held by worktree: ${retryOutcome.WorktreePath}` : undefined,
+        );
+        return;
+      }
+      if (retryOutcome?.Kind === 'needs_stash') {
+        notify('warn', `Cannot switch to ${prompt.branch.Name}`, 'Working tree still has uncommitted changes.');
+        return;
+      }
+      if (retryOutcome?.HasConflicts) {
+        notify(
+          'warn',
+          `Switched to ${prompt.branch.Name} with stash conflicts`,
+          retryOutcome.ReapplyError || 'Resolve conflicts in Local Changes. Your stash is preserved.',
+        );
+        patchWorkbenchState({
+          mode: 'changes',
+          ...(retryOutcome.ConflictFiles?.[0]
+            ? { selectedTarget: { filePath: retryOutcome.ConflictFiles[0], staged: false } }
+            : {}),
+        });
+        onRefresh();
+        return;
+      }
+      if (retryOutcome?.ReapplyError) {
+        notify('warn', `Switched to ${prompt.branch.Name} (stash preserved)`, retryOutcome.ReapplyError);
+        onRefresh();
+        return;
+      }
+      notify(
+        'info',
+        retryOutcome?.Reapplied
+          ? `Switched to ${prompt.branch.Name} and reapplied changes`
+          : `Stashed changes and switched to ${prompt.branch.Name}`,
+      );
+      onRefresh();
+    } catch (retryErr) {
+      if (!isSameContext()) return;
+      notify(
+        'error',
+        'Stash & switch failed',
+        retryErr instanceof Error ? retryErr.message : String(retryErr),
+      );
+    }
+  }
+
   async function handleCherryPick(commit: CommitItem) {
     try {
       const res = await rpc('branch.cherryPick', { repoPath, commitHash: commit.Hash });
@@ -585,6 +801,7 @@ export function CommitGraphStage({
                       paddingRight: 10,
                     }}
                     onClick={(e) => handleCommitClick(c, e)}
+                    onDoubleClick={() => openCommitCheckout(c)}
                   >
                     <CommitGraphCell graph={c.Graph} maxLanes={maxLanes} />
                     <div style={{ display: 'flex', alignItems: 'center', gap: 5, flex: 1, minWidth: 0 }}>
@@ -648,6 +865,13 @@ export function CommitGraphStage({
                 </span>
               </div>
               <div className="g-toolbar-group" style={{ gap: 6 }}>
+                <button
+                  type="button"
+                  className="g-toolbar-btn"
+                  onClick={() => openCommitCheckout(selectedCommit)}
+                >
+                  Checkout
+                </button>
                 <button
                   type="button"
                   className="g-toolbar-btn"
@@ -771,6 +995,239 @@ export function CommitGraphStage({
           <div className="g-empty">Select a commit to inspect its files and diff.</div>
         )}
       </div>
+
+      {/* Commit / Branch Checkout Confirmation Modal */}
+      {checkoutPrompt ? (() => {
+        const { commit, candidates } = checkoutPrompt;
+        const short = commit.ShortHash || commit.Hash.slice(0, 7);
+        const hasBranches = candidates.length > 0;
+        const pickedBranch = checkoutChoice
+          ? candidates.find((b) => (b.FullRef || b.Name) === checkoutChoice)
+          : undefined;
+        const dirtyCount = snapshot?.Changes?.length ?? 0;
+        const detachedBlocked = !pickedBranch && dirtyCount > 0;
+        const title = hasBranches ? 'Checkout Branch' : 'Checkout Commit';
+        const confirmLabel = pickedBranch
+          ? pickedBranch.IsRemote
+            ? 'Checkout & Track'
+            : 'Checkout Branch'
+          : 'Checkout (Detached HEAD)';
+        return (
+          <div
+            className="g-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={title}
+            onClick={() => setCheckoutPrompt(null)}
+          >
+            <div
+              ref={checkoutPromptRef}
+              className="g-modal"
+              style={{ maxWidth: 440 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="g-modal-header">
+                <strong>{title}</strong>
+                <span className="g-mono" style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
+                  {hasBranches && candidates.length === 1 ? candidates[0].Name : short}
+                </span>
+              </div>
+              <div className="g-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 6,
+                    border: '1px solid var(--g-border)',
+                    background: 'var(--g-bg-panel)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 4,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <span className="g-mono" style={{ fontSize: 11.5, color: 'var(--g-accent)' }}>{short}</span>
+                    {commit.Author ? (
+                      <span style={{ fontSize: 11, color: 'var(--g-fg-3)' }}>
+                        {commit.Author}{commit.Date ? ` · ${commit.Date.slice(0, 10)}` : ''}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="g-truncate" style={{ fontSize: 12, fontWeight: 500 }}>
+                    {commit.Subject}
+                  </div>
+                </div>
+
+                {hasBranches ? (
+                  <div role="radiogroup" aria-label="Checkout target" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {candidates.map((b) => {
+                      const val = b.FullRef || b.Name;
+                      const selected = checkoutChoice === val;
+                      const localName = checkoutLocalName(b);
+                      return (
+                        <label
+                          key={val}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'flex-start',
+                            gap: 8,
+                            padding: '8px 10px',
+                            borderRadius: 6,
+                            border: `1px solid ${selected ? 'var(--g-accent)' : 'var(--g-border)'}`,
+                            background: selected ? 'var(--g-accent-subtle, var(--g-bg-hover))' : 'transparent',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <input
+                            type="radio"
+                            name="commit-checkout-target"
+                            value={val}
+                            checked={selected}
+                            onChange={() => setCheckoutChoice(val)}
+                            style={{ marginTop: 2 }}
+                          />
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <span className="g-mono g-truncate" style={{ fontSize: 12, fontWeight: 600 }}>
+                                {b.Name}
+                              </span>
+                              <span className="g-badge">{b.IsRemote ? 'Remote' : 'Local'}</span>
+                            </div>
+                            <div style={{ fontSize: 11, color: 'var(--g-fg-2)', marginTop: 2 }}>
+                              {b.IsRemote
+                                ? `Creates and tracks local branch '${localName}'.`
+                                : `Switches HEAD to branch '${b.Name}'.`}
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                    <label
+                      style={{
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: 8,
+                        padding: '8px 10px',
+                        borderRadius: 6,
+                        border: `1px solid ${checkoutChoice === '' ? 'var(--g-accent)' : 'var(--g-border)'}`,
+                        background: checkoutChoice === '' ? 'var(--g-accent-subtle, var(--g-bg-hover))' : 'transparent',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <input
+                        type="radio"
+                        name="commit-checkout-target"
+                        value=""
+                        checked={checkoutChoice === ''}
+                        onChange={() => setCheckoutChoice('')}
+                        style={{ marginTop: 2 }}
+                      />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontSize: 12, fontWeight: 600 }}>Detached HEAD</span>
+                          <span className="g-badge g-mono">{short}</span>
+                        </div>
+                        <div style={{ fontSize: 11, color: 'var(--g-fg-2)', marginTop: 2 }}>
+                          Enters detached HEAD state at this commit.
+                        </div>
+                      </div>
+                    </label>
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 11.5, color: 'var(--g-fg-2)' }}>
+                    Enters detached HEAD state. Create a branch to keep new commits.
+                  </div>
+                )}
+
+                {detachedBlocked ? (
+                  <div
+                    role="alert"
+                    style={{
+                      fontSize: 11.5,
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      border: '1px solid var(--g-warn, var(--g-border))',
+                      color: 'var(--g-warn, var(--g-fg-1))',
+                    }}
+                  >
+                    Working tree has {dirtyCount} uncommitted changes — commit or stash first.
+                  </div>
+                ) : null}
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="g-btn-secondary"
+                    onClick={() => setCheckoutPrompt(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="g-btn-primary"
+                    disabled={detachedBlocked}
+                    onClick={confirmCommitCheckout}
+                  >
+                    {confirmLabel}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })() : null}
+
+      {/* Stash & Switch Confirmation Modal */}
+      {stashSwitchPrompt ? (
+        <div
+          className="g-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Uncommitted Changes"
+          onClick={() => setStashSwitchPrompt(null)}
+        >
+          <div
+            ref={stashSwitchPromptRef}
+            className="g-modal"
+            style={{ maxWidth: 420 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="g-modal-header">
+              <strong>Uncommitted Changes</strong>
+            </div>
+            <div className="g-modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="g-mono" style={{ fontSize: 11.5 }}>
+                {(snapshot?.Branches ?? []).find((b) => !b.IsRemote && b.IsCurrent)?.Name || 'HEAD'} →{' '}
+                {stashSwitchPrompt.branch.Name}
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={reapplyAfterSwitch}
+                  onChange={(e) => setReapplyAfterSwitch(e.target.checked)}
+                />
+                <span>Reapply changes after switching</span>
+              </label>
+              <div style={{ fontSize: 11.5, color: 'var(--g-fg-2)' }}>
+                {reapplyAfterSwitch
+                  ? 'Local edits (including untracked files) will be stashed, switched, and reapplied. If conflicts occur, the stash is preserved.'
+                  : 'Local edits (including untracked files) will be stashed before switching.'}
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button
+                  type="button"
+                  className="g-btn-secondary"
+                  onClick={() => setStashSwitchPrompt(null)}
+                >
+                  Cancel
+                </button>
+                <button type="button" className="g-btn-primary" onClick={confirmStashSwitch}>
+                  {reapplyAfterSwitch ? 'Stash & Reapply' : 'Stash & Switch'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

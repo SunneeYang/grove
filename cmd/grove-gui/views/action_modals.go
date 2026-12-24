@@ -148,6 +148,7 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		render = func(p theme.Palette) { DropStashConfirm(p, read, d, closeDialog, submit) }
 	case ActionJumpWorktree, ActionStashSwitch, ActionCheckoutCommit:
 		var reapply *ui.Signal[bool]
+		var selectedBranch *ui.Signal[string]
 		switch d.Kind {
 		case ActionJumpWorktree:
 			capPx = 320
@@ -161,8 +162,25 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 			}
 		case ActionCheckoutCommit:
 			width, capPx = 460, 380
+			initialChoice := ""
+			if len(d.Branches) > 0 {
+				capPx = 480
+				initialChoice = cmp.Or(d.Branches[0].FullRef, d.Branches[0].Name)
+			}
+			selectedBranch = ui.NewSignal(initialChoice)
+			onEnter = func() {
+				vm := read()
+				if actionsBlocked(vm) {
+					return
+				}
+				choice := selectedBranch.Get()
+				if choice == "" && (len(vm.Changes) > 0 || checkedOutDirty(*vm)) {
+					return
+				}
+				submit(ActionInput{Text: choice})
+			}
 		}
-		render = func(p theme.Palette) { checkoutDialog(p, read, act, d, reapply, closeDialog, submit) }
+		render = func(p theme.Palette) { checkoutDialog(p, read, act, d, reapply, selectedBranch, closeDialog, submit) }
 	default:
 		prefill := ""
 		if d.Kind == ActionRenameBranch {
@@ -342,7 +360,7 @@ func dialogCallout(p theme.Palette, tone dialogTone, message string) {
 	})
 }
 
-func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d ActionDialog, reapply *ui.Signal[bool], closeDialog func(), submit func(ActionInput)) {
+func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d ActionDialog, reapply *ui.Signal[bool], selectedBranch *ui.Signal[string], closeDialog func(), submit func(ActionInput)) {
 	vm := read()
 	blocked := actionsBlocked(vm)
 	label := d.Target.Name
@@ -416,13 +434,25 @@ func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d Acti
 		})
 		return
 	}
-	title := "Checkout Commit"
-	icon := vecAllCommits
-	if strings.HasPrefix(d.Base, "refs/tags/") {
-		title = "Checkout Tag"
-		icon = vecTag
+	hasBranches := len(d.Branches) > 0
+	if selectedBranch == nil {
+		initialChoice := ""
+		if hasBranches {
+			initialChoice = cmp.Or(d.Branches[0].FullRef, d.Branches[0].Name)
+		}
+		selectedBranch = ui.NewSignal(initialChoice)
 	}
-	dialogHeader(p, title, label, toneAccent, icon, false, closeDialog)
+	title, subtitle, icon := "Checkout Commit", label, vecAllCommits
+	switch {
+	case strings.HasPrefix(d.Base, "refs/tags/"):
+		title, icon = "Checkout Tag", vecTag
+	case hasBranches:
+		title, subtitle, icon = "Checkout Branch", label, vecBranch
+		if len(d.Branches) == 1 {
+			subtitle = d.Branches[0].Name
+		}
+	}
+	dialogHeader(p, title, subtitle, toneAccent, icon, false, closeDialog)
 	dialogBody(p, read, true, func() {
 		commit := d.Commit
 		if vm.ActionDialog != nil {
@@ -442,14 +472,69 @@ func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d Acti
 					s.SingleLine(true), s.Ellipsis("…"))
 			}
 		})
-		dialogNote(p, "Enters detached HEAD state. Create a branch to keep new commits.")
-		if dirty {
+		if hasBranches {
+			renderChoice := func(value, accessLabel, name, badgeText, desc string, badgeFG, badgeBG s.Color, monoName bool) {
+				selected := func() bool { return selectedBranch.Get() == value }
+				ui.RadioBase(selectedBranch, value).Label(accessLabel).
+					Style(s.Width(s.Fill), s.Direction(s.Vertical), s.Align(s.Start), s.Gap(3), s.Padding(9, 12), s.Radius(8), s.BorderWidth(1),
+						s.Cursor(s.CursorPointer), controlTransition(),
+						s.BorderColor(p.BorderHairline), s.Hover(s.Background(p.BgHover), s.BorderColor(p.BorderStrong)),
+						s.Checked(s.BorderColor(p.Accent), s.Background(p.AccentSubtle))).
+					Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.DynamicOn(selected, func(on bool) {
+								ring, fill := p.BorderStrong, s.Transparent
+								if on {
+									ring, fill = p.Accent, p.Accent
+								}
+								ui.Box().Style(s.Width(13), s.Height(13), s.Radius(6.5), s.NoShrink(true), s.BorderWidth(1.5),
+									s.BorderColor(ring), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+									if on {
+										ui.Box().Style(s.Width(5), s.Height(5), s.Radius(2.5), s.Background(fill))
+									}
+								})
+							})
+							nameEl := ui.Text(name).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontBodySm), s.FontWeight(s.Semibold),
+								s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+							if monoName {
+								nameEl.Style(s.Font(theme.FontMono))
+							}
+							if badgeText != "" {
+								Badge(p, badgeText, badgeFG, badgeBG)
+							}
+						})
+						ui.Text(desc).Style(s.Margin(0, 0, 0, 21), s.FontSize(p.FontCaption), s.TextColor(p.TextSecondary),
+							s.SingleLine(true), s.Ellipsis("…"))
+					})
+			}
+			ui.RadioGroup(func() {
+				for _, b := range d.Branches {
+					choiceVal := cmp.Or(b.FullRef, b.Name)
+					badgeText, badgeFG, badgeBG := "Local", p.Accent, p.AccentSubtle
+					desc := fmt.Sprintf("Switches HEAD to branch '%s'.", b.Name)
+					if b.IsRemote {
+						badgeText, badgeFG, badgeBG = "Remote", p.HostRemote, p.HostRemoteSubtle
+						desc = fmt.Sprintf("Creates and tracks local branch '%s'.", app.CheckoutLocalName(b))
+					}
+					if held := branchWorktree(*vm, b); held != "" {
+						badgeText, badgeFG, badgeBG = "Worktree", p.WorktreeBadge, p.WorktreeBadgeBg
+						desc = fmt.Sprintf("Active in worktree '%s' — jumps there.", remotepath.Base(held))
+					}
+					renderChoice(choiceVal, "Checkout branch "+b.Name, b.Name, badgeText, desc, badgeFG, badgeBG, true)
+				}
+				renderChoice("", "Checkout detached HEAD", "Detached HEAD", cmp.Or(commitShortHash(commit), label),
+					"Enters detached HEAD state at this commit.", p.TextMuted, p.BgControl, false)
+			}).Style(s.Direction(s.Vertical), s.Gap(6))
+		} else {
+			dialogNote(p, "Enters detached HEAD state. Create a branch to keep new commits.")
+		}
+		ui.Show(func() bool { return dirty && selectedBranch.Get() == "" }, func() {
 			message := "Working tree has uncommitted changes — commit or stash first."
 			if n := len(vm.Changes); n > 0 {
 				message = fmt.Sprintf("Working tree has %d uncommitted changes — commit or stash first.", n)
 			}
 			dialogCallout(p, toneWarn, message)
-		}
+		})
 	})
 	actionFooter(p, closeDialog, func() {
 		compact := p
@@ -457,7 +542,20 @@ func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d Acti
 		modalActionButton(compact, "New Branch Here…", BtnSecondary, blocked || act.OpenActionDialog == nil, func() {
 			act.OpenActionDialog(ActionDialog{Kind: ActionNewBranch, Base: d.Base})
 		}).Style(s.Padding(0, 8))
-		modalActionButton(compact, "Checkout (Detached HEAD)", BtnPrimary, blocked || dirty, func() { submit(ActionInput{}) }).
+		choice := selectedBranch.Get()
+		btnLabel := "Checkout (Detached HEAD)"
+		btnDisabled := blocked || dirty
+		if choice != "" {
+			btnLabel = "Checkout Branch"
+			btnDisabled = blocked
+			for _, b := range d.Branches {
+				if cmp.Or(b.FullRef, b.Name) == choice && b.IsRemote {
+					btnLabel = "Checkout & Track"
+					break
+				}
+			}
+		}
+		modalActionButton(compact, btnLabel, BtnPrimary, btnDisabled, func() { submit(ActionInput{Text: choice}) }).
 			Style(s.Padding(0, 8))
 	})
 }

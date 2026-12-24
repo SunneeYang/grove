@@ -172,6 +172,117 @@ func PlanBranchCheckout(branches []model.BranchInfo, worktrees []model.WorktreeI
 	return plan
 }
 
+type CommitCheckoutPlan struct {
+	CurrentBranch string
+	Candidates    []model.BranchInfo
+}
+
+func commitBranchLocalName(b model.BranchInfo) string {
+	if name := CheckoutLocalName(b); name != "" {
+		return name
+	}
+	if b.IsRemote {
+		_, local, _ := strings.Cut(b.Name, "/")
+		return local
+	}
+	return b.Name
+}
+
+func commitHashMatches(commitHash, branchHead string) bool {
+	if commitHash == "" || branchHead == "" {
+		return true
+	}
+	return strings.HasPrefix(commitHash, branchHead) || strings.HasPrefix(branchHead, commitHash)
+}
+
+func isSymbolicRemoteHeadRef(ref string) bool {
+	return strings.HasSuffix(ref, "/HEAD") || strings.Contains(ref, "/HEAD -> ")
+}
+
+// PlanCommitCheckout resolves branch checkout targets pointing at commit.
+// Local branches come first; remotes whose local branch already exists are skipped
+// so checking out a commit never lands on a different commit's local branch.
+func PlanCommitCheckout(branches []model.BranchInfo, currentBranch string, commit model.CommitItem) CommitCheckoutPlan {
+	var plan CommitCheckoutPlan
+	localByName := make(map[string]model.BranchInfo, len(branches))
+	remoteByName := make(map[string]model.BranchInfo, len(branches))
+	localByCheckoutName := make(map[string]struct{}, len(branches))
+	for _, b := range branches {
+		if b.IsRemote {
+			if !isSymbolicRemoteHeadRef(b.FullRef) && !isSymbolicRemoteHeadRef(b.Name) {
+				remoteByName[b.Name] = b
+			}
+			continue
+		}
+		localByName[b.Name] = b
+		if name := commitBranchLocalName(b); name != "" {
+			localByCheckoutName[name] = struct{}{}
+		}
+	}
+
+	var locals, remotes []model.BranchInfo
+	seenLocal := make(map[string]struct{})
+	seenRemote := make(map[string]struct{})
+	for _, raw := range commit.Refs {
+		ref := strings.TrimSpace(raw)
+		if ref == "" || ref == "HEAD" || strings.HasPrefix(ref, "tag: ") || isSymbolicRemoteHeadRef(ref) {
+			continue
+		}
+		if headName, ok := strings.CutPrefix(ref, "HEAD -> "); ok {
+			if b, found := localByName[headName]; found {
+				if commitHashMatches(commit.Hash, b.HeadSHA) {
+					plan.CurrentBranch = cmp.Or(commitBranchLocalName(b), headName)
+				}
+			} else if currentBranch == "" || currentBranch == headName {
+				plan.CurrentBranch = headName
+			}
+			continue
+		}
+		if b, found := localByName[ref]; found {
+			if !commitHashMatches(commit.Hash, b.HeadSHA) {
+				continue
+			}
+			localName := cmp.Or(commitBranchLocalName(b), b.Name)
+			if b.IsCurrent || (currentBranch != "" && localName == currentBranch) {
+				plan.CurrentBranch = localName
+				continue
+			}
+			key := cmp.Or(b.FullRef, b.Name)
+			if _, dup := seenLocal[key]; !dup {
+				seenLocal[key] = struct{}{}
+				locals = append(locals, b)
+			}
+			continue
+		}
+		if b, found := remoteByName[ref]; found {
+			if !commitHashMatches(commit.Hash, b.HeadSHA) {
+				continue
+			}
+			key := cmp.Or(b.FullRef, b.Name)
+			if _, dup := seenRemote[key]; !dup {
+				seenRemote[key] = struct{}{}
+				remotes = append(remotes, b)
+			}
+		}
+	}
+
+	slices.SortFunc(locals, func(a, b model.BranchInfo) int { return strings.Compare(a.Name, b.Name) })
+	var trackable []model.BranchInfo
+	for _, b := range remotes {
+		localName := commitBranchLocalName(b)
+		if localName == "" || localName == plan.CurrentBranch || (currentBranch != "" && localName == currentBranch) {
+			continue
+		}
+		if _, exists := localByCheckoutName[localName]; exists {
+			continue
+		}
+		trackable = append(trackable, b)
+	}
+	slices.SortFunc(trackable, func(a, b model.BranchInfo) int { return strings.Compare(a.Name, b.Name) })
+	plan.Candidates = append(locals, trackable...)
+	return plan
+}
+
 func ExecuteCheckout(ctx context.Context, branchSvc BranchService, stashSvc StashService, wtSvc WorktreeService, req CheckoutRequest) (CheckoutOutcome, error) {
 	target := req.TargetPath
 	detach := req.Target.FullRef == ""

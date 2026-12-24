@@ -235,6 +235,73 @@ func TestTUICheckoutStashAndWorktreeGuards(t *testing.T) {
 	}
 }
 
+func TestTUICommitCheckoutOffersBranches(t *testing.T) {
+	w, m := appFixture(t, "beta")
+	if _, err := w.svc.Branch.CreateBranch(t.Context(), w.clean, "topic", "HEAD", true); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, w.clean, "topic.txt", "topic change\n")
+	if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"topic.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Topic tip commit"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.Branch.Switch(t.Context(), w.clean, "main"); err != nil {
+		t.Fatal(err)
+	}
+	keys(t, m, "R")
+
+	// Focus the commit graph (already on All Commits) and select the topic tip commit.
+	keys(t, m, "3")
+	topicIdx := slices.IndexFunc(m.stage.commits, func(c model.CommitItem) bool { return c.Subject == "Topic tip commit" })
+	if topicIdx < 0 {
+		t.Fatalf("missing Topic tip commit in %+v", m.stage.commits)
+	}
+	m.stage.cursor = topicIdx
+
+	// Pressing Space on a branch-tip commit opens Checkout Branch with topic pre-selected.
+	keys(t, m, "space")
+	if m.dialog == nil || m.dialog.kind != "checkout-commit" || len(m.dialog.branches) != 1 || m.dialog.branches[0].Name != "topic" {
+		t.Fatalf("expected checkout-commit dialog with topic, got %+v", m.dialog)
+	}
+	assertContains(t, ansi.Strip(m.View()), "Checkout Branch", "topic  (branch)", "Detached HEAD")
+
+	// Confirming switches to branch topic instead of detached HEAD.
+	keys(t, m, "enter")
+	if m.data.branch != "topic" || m.dialog != nil {
+		t.Fatalf("expected clean switch to topic, branch=%q dialog=%+v", m.data.branch, m.dialog)
+	}
+
+	// Pressing Space on current-only HEAD commit reports already on branch instead of detaching.
+	topicIdx = slices.IndexFunc(m.stage.commits, func(c model.CommitItem) bool { return c.Subject == "Topic tip commit" })
+	m.stage.cursor = topicIdx
+	keys(t, m, "space")
+	if m.dialog != nil {
+		t.Fatalf("expected no dialog on current-only branch tip, got %+v", m.dialog)
+	}
+	assertContains(t, ansi.Strip(m.View()), "Already on 'topic'")
+
+	// Pressing Space on a commit with no branch ref opens detached Checkout Commit dialog.
+	writeFile(t, w.clean, "topic2.txt", "second topic change\n")
+	if err := w.svc.Diff.StageFiles(t.Context(), w.clean, []string{"topic2.txt"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.svc.Diff.Commit(t.Context(), w.clean, diff.CommitOptions{Message: "Second topic commit"}); err != nil {
+		t.Fatal(err)
+	}
+	keys(t, m, "R", "3")
+	plainIdx := slices.IndexFunc(m.stage.commits, func(c model.CommitItem) bool { return c.Subject == "Topic tip commit" })
+	if plainIdx < 0 {
+		t.Fatalf("missing plain ancestor commit in %+v", m.stage.commits)
+	}
+	m.stage.cursor = plainIdx
+	keys(t, m, "space")
+	if m.dialog == nil || m.dialog.title != "Checkout Commit" {
+		t.Fatalf("expected detached Checkout Commit dialog on non-branch commit, got %+v", m.dialog)
+	}
+}
+
 func TestTUILocalChangesHunksCommitAmendAndStash(t *testing.T) {
 	w, m := appFixture(t, "alpha")
 	chooseRef(t, m, "changes", "Local Changes")
@@ -708,16 +775,17 @@ func TestOpenMRURLResolvesLaunchersOnPath(t *testing.T) {
 
 func TestTUILazygitAlignedDefaults(t *testing.T) {
 	w, m := appFixture(t, "alpha")
-	// Commits: Enter views files, Space checks out detached, g opens Reset, t opens Revert.
+	// Commits: Enter views files, Space skips detached checkout on current-only HEAD, g opens Reset, t opens Revert.
 	keys(t, m, "3", "enter")
 	if m.stage.focus != stageFiles {
 		t.Fatalf("Enter in graph focused %v, want stageFiles", m.stage.focus)
 	}
 	keys(t, m, "tab", "tab", "space")
-	if m.dialog == nil || m.dialog.title != "Checkout Commit" {
-		t.Fatalf("Space in graph dialog = %+v", m.dialog)
+	if m.dialog != nil {
+		t.Fatalf("Space on current-only HEAD dialog = %+v, want nil", m.dialog)
 	}
-	keys(t, m, "esc", "g")
+	assertContains(t, ansi.Strip(m.View()), "Already on 'main'")
+	keys(t, m, "g")
 	if m.dialog == nil || m.dialog.kind != "reset" {
 		t.Fatalf("g in graph dialog = %+v", m.dialog)
 	}
