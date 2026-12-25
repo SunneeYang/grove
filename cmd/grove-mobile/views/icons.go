@@ -60,6 +60,7 @@ var (
 	icPlus           = parseVec24("M12 5v14M5 12h14", 1.75)
 	icMinus          = parseVec24("M5 12h14", 1.75)
 	icCheck          = parseVec24("M4 12l5 5L20 6", 1.85)
+	icCheckCircle    = parseVec24("M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18 M8 12.2l2.8 2.8L16.2 9.5", 1.7)
 	icCommit         = parseVec24("M2 12h5m10 0h5 M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0", 1.65)
 	icMore           = parseVec24("M5 12h.01M12 12h.01M19 12h.01", 3.4)
 	icExpandCanvas   = parseVec24("M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6", 1.65)

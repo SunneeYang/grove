@@ -967,6 +967,19 @@ export type TableReloadOptions = {
   requestRaw?: boolean;
 };
 
+export type ConflictCheckKind = 'merge' | 'rebase' | 'cherry-pick' | 'revert';
+export type ConflictCheckStatus = 'clean' | 'conflict' | 'up_to_date' | 'unavailable';
+export type MergeStrategy = 'default' | 'no-ff' | 'ff-only';
+
+export type ConflictCheckResult = {
+  status: ConflictCheckStatus;
+  can_fast_forward?: boolean;
+  commit_count?: number;
+  conflict_commit?: string;
+  conflict_files?: string[];
+  reason?: string;
+};
+
 export function matchGitFlowBranch(
   cfg: GitFlowConfig | null | undefined,
   branchName: string,

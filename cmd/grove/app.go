@@ -619,6 +619,14 @@ func (m *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setNotice("", msg.err)
 		}
 		cmd = m.applyLFSDialog(msg)
+	case conflictCheckMsg:
+		if m.dialog == msg.origin {
+			m.dialog.conflictLoading = false
+			if msg.err == nil {
+				res := msg.result
+				m.dialog.conflictResult = &res
+			}
+		}
 	}
 	if wasBusy == "" && m.busy != "" {
 		m.invalidateWatchLoads()

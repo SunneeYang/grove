@@ -794,6 +794,18 @@ func (p *BranchProxy) Reset(ctx context.Context, repoPath, commitHash string, mo
 	})
 }
 
+func (p *BranchProxy) CheckConflicts(ctx context.Context, repoPath string, req model.ConflictCheckRequest) (model.ConflictCheckResult, error) {
+	var out model.ConflictCheckResult
+	err := p.conn.Call(ctx, server.MethodBranchCheckConflicts, server.CheckConflictsReq{
+		RepoPath: repoPath, Request: req,
+	}, &out)
+	if errors.Is(err, rpc.ErrMethodNotFound) {
+		// Older remote peers do not expose dry-run conflict prediction; degrade quietly.
+		return model.ConflictCheckResult{Status: model.ConflictCheckUnavailable}, nil
+	}
+	return out, err
+}
+
 // StashProxy implements app.StashService over RPC.
 type StashProxy struct {
 	conn           *rpc.Conn

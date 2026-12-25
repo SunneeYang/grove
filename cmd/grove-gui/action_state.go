@@ -109,10 +109,103 @@ func (c *Controller) openActionDialogLocked(d views.ActionDialog) bool {
 		return false
 	}
 	c.tagDetailRequest.stop()
+	c.conflictCheckRequest.stop()
 	c.actionDialogID++
 	d.ID = c.actionDialogID
 	c.vm.ActionDialog = &d
+	c.startDialogConflictCheckLocked(d)
 	return true
+}
+
+func (c *Controller) startDialogConflictCheckLocked(d views.ActionDialog) {
+	targetPath := c.vm.SelectedWorktreePath
+	if targetPath == "" {
+		return
+	}
+	svcs := c.servicesForHost(c.selectedHostIDLocked())
+	if svcs == nil || svcs.Branch == nil {
+		return
+	}
+	branchSvc := svcs.Branch
+	dialogID := d.ID
+	var work func(context.Context) (model.ConflictCheckResult, error)
+	switch d.Kind {
+	case views.ActionMerge:
+		src := cmp.Or(d.Source.FullRef, d.Source.Name)
+		dst := cmp.Or(d.Target.FullRef, d.Target.Name)
+		if src == "" || dst == "" || d.Target.IsRemote || strings.HasPrefix(dst, "refs/remotes/") {
+			return
+		}
+		work = func(ctx context.Context) (model.ConflictCheckResult, error) {
+			return branchSvc.CheckConflicts(ctx, targetPath, model.ConflictCheckRequest{
+				Kind:      model.ConflictCheckMerge,
+				SourceRef: src,
+				TargetRef: dst,
+			})
+		}
+	case views.ActionRebase:
+		src := cmp.Or(d.Source.FullRef, d.Source.Name)
+		onto := cmp.Or(d.Target.FullRef, d.Target.Name)
+		if src == "" || onto == "" || d.Source.IsRemote || strings.HasPrefix(src, "refs/remotes/") {
+			return
+		}
+		work = func(ctx context.Context) (model.ConflictCheckResult, error) {
+			return branchSvc.CheckConflicts(ctx, targetPath, model.ConflictCheckRequest{
+				Kind:      model.ConflictCheckRebase,
+				SourceRef: src,
+				TargetRef: onto,
+			})
+		}
+	case views.ActionCherryPick:
+		hash := cmp.Or(d.Commit.Hash, d.Base)
+		if hash == "" {
+			return
+		}
+		work = func(ctx context.Context) (model.ConflictCheckResult, error) {
+			return branchSvc.CheckConflicts(ctx, targetPath, model.ConflictCheckRequest{
+				Kind:       model.ConflictCheckCherryPick,
+				CommitHash: hash,
+			})
+		}
+	case views.ActionRevert:
+		hash := cmp.Or(d.Commit.Hash, d.Base)
+		if hash == "" {
+			return
+		}
+		work = func(ctx context.Context) (model.ConflictCheckResult, error) {
+			return branchSvc.CheckConflicts(ctx, targetPath, model.ConflictCheckRequest{
+				Kind:       model.ConflictCheckRevert,
+				CommitHash: hash,
+			})
+		}
+	case views.ActionGitFlowFinish:
+		cfg := c.vm.GitFlow
+		branchName := d.Target.Name
+		if !cfg.Initialized || branchName == "" {
+			return
+		}
+		flowKind := d.FlowKind
+		work = func(ctx context.Context) (model.ConflictCheckResult, error) {
+			return app.CheckGitFlowFinishConflicts(ctx, branchSvc, targetPath, cfg, flowKind, branchName)
+		}
+	default:
+		return
+	}
+
+	c.vm.ActionDialog.ConflictCheckLoading = true
+	loadLocked(c, &c.conflictCheckRequest, work, func(res model.ConflictCheckResult, err error) {
+		active := c.vm.ActionDialog
+		if active == nil || active.ID != dialogID {
+			return
+		}
+		next := *active
+		next.ConflictCheckLoading = false
+		if err == nil {
+			resCopy := res
+			next.ConflictCheck = &resCopy
+		}
+		c.vm.ActionDialog = &next
+	})
 }
 
 func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
@@ -145,6 +238,10 @@ func (c *Controller) submitActionDialog(id uint64, input views.ActionInput) {
 			return true
 		case views.ActionMerge:
 			return c.submitMergeDialogLocked(*d, input)
+		case views.ActionRebase:
+			return c.submitRebaseDialogLocked(*d)
+		case views.ActionCherryPick, views.ActionRevert:
+			return c.submitCommitOpDialogLocked(*d)
 		case views.ActionPush:
 			return c.submitPushDialogLocked(*d, input)
 		}
@@ -385,7 +482,132 @@ func (c *Controller) submitMergeDialogLocked(d views.ActionDialog, in views.Acti
 			c.toastLocked(views.ToastSuccess, success)
 			return
 		}
-		next := d
+		next := *active
+		next.Error = formatInlineError(err)
+		c.vm.ActionDialog = &next
+	})
+	return true
+}
+
+func (c *Controller) submitRebaseDialogLocked(d views.ActionDialog) bool {
+	sourceRef := cmp.Or(d.Source.FullRef, d.Source.Name)
+	sourceName := cmp.Or(d.Source.Name, strings.TrimPrefix(sourceRef, "refs/heads/"))
+	ontoRef := cmp.Or(d.Target.FullRef, d.Target.Name)
+	if sourceRef == "" || sourceName == "" || ontoRef == "" || sourceRef == ontoRef ||
+		d.Source.IsRemote || strings.HasPrefix(sourceRef, "refs/remotes/") {
+		return false
+	}
+	current := c.currentBranchNameLocked()
+	if sourceName != current && c.checkoutDirtyLocked() {
+		return false
+	}
+	target := c.vm.SelectedWorktreePath
+	services := c.servicesForHost(c.selectedHostIDLocked())
+	if services == nil || services.Branch == nil {
+		return false
+	}
+	var rebaseConflict bool
+	var rebaseConflictFiles []string
+	c.writeWithFlagsLocked(target, "Rebasing branch…", repoOpState{syncRunning: true}, func(ctx context.Context) error {
+		state, err := services.Branch.OperationState(ctx, target)
+		if err != nil {
+			return err
+		}
+		if state.InProgress {
+			return errors.New("Continue or abort the current operation first.")
+		}
+		if state.HasConflicts {
+			return errors.New("Resolve existing conflicts first.")
+		}
+		res, err := services.Branch.RebaseBranchOnto(ctx, target, sourceRef, ontoRef)
+		rebaseConflict = res.HasConflicts
+		rebaseConflictFiles = res.ConflictFiles
+		return branchSwitchError(err)
+	}, func(err error) {
+		if rebaseConflict {
+			c.revealConflictLocked(target, rebaseConflictFiles)
+		}
+		active := c.vm.ActionDialog
+		if active == nil || active.ID != d.ID {
+			if err == nil {
+				c.toastLocked(views.ToastSuccess, "Rebase complete.")
+			}
+			return
+		}
+		if rebaseConflict {
+			c.vm.ActionDialog = nil
+			return
+		}
+		if err == nil {
+			c.vm.ActionDialog = nil
+			c.toastLocked(views.ToastSuccess, "Rebase complete.")
+			return
+		}
+		next := *active
+		next.Error = formatInlineError(err)
+		c.vm.ActionDialog = &next
+	})
+	return true
+}
+
+func (c *Controller) submitCommitOpDialogLocked(d views.ActionDialog) bool {
+	hash := cmp.Or(d.Commit.Hash, d.Base)
+	if hash == "" {
+		return false
+	}
+	target := c.vm.SelectedWorktreePath
+	services := c.servicesForHost(c.selectedHostIDLocked())
+	if services == nil || services.Branch == nil {
+		return false
+	}
+	isRevert := d.Kind == views.ActionRevert
+	busyMsg, successMsg := "Cherry-picking commit…", "Cherry-picked commit."
+	if isRevert {
+		busyMsg, successMsg = "Reverting commit…", "Reverted commit."
+	}
+	var opConflict bool
+	var opConflictFiles []string
+	c.writeWithFlagsLocked(target, busyMsg, repoOpState{syncRunning: true}, func(ctx context.Context) error {
+		state, err := services.Branch.OperationState(ctx, target)
+		if err != nil {
+			return err
+		}
+		if state.InProgress {
+			return errors.New("Continue or abort the current operation first.")
+		}
+		if state.HasConflicts {
+			return errors.New("Resolve existing conflicts first.")
+		}
+		var res model.BranchOpResult
+		if isRevert {
+			res, err = services.Branch.Revert(ctx, target, hash)
+		} else {
+			res, err = services.Branch.CherryPick(ctx, target, hash)
+		}
+		opConflict = res.HasConflicts
+		opConflictFiles = res.ConflictFiles
+		return err
+	}, func(err error) {
+		if opConflict {
+			c.revealConflictLocked(target, opConflictFiles)
+		}
+		active := c.vm.ActionDialog
+		if active == nil || active.ID != d.ID {
+			if err == nil {
+				c.toastLocked(views.ToastSuccess, successMsg)
+			}
+			return
+		}
+		if opConflict {
+			c.vm.ActionDialog = nil
+			return
+		}
+		if err == nil {
+			c.vm.ActionDialog = nil
+			c.toastLocked(views.ToastSuccess, successMsg)
+			return
+		}
+		next := *active
 		next.Error = formatInlineError(err)
 		c.vm.ActionDialog = &next
 	})

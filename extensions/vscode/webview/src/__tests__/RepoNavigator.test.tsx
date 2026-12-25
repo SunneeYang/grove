@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { describe, expect, it, vi } from 'vitest';
 import { ConflictBanner } from '../components/ConflictBanner';
 import { GitFlowDialog } from '../components/GitFlowDialog';
+import { MergeRebaseDialog } from '../components/MergeRebaseDialog';
 import { RepoNavigator } from '../components/RepoNavigator';
 import { TopToolbar } from '../components/TopToolbar';
 import { getWorkbenchState, patchWorkbenchState } from '../store/useWorkbenchStore';
@@ -228,25 +229,31 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('menu')).toBeNull();
 
-    // Drag-and-drop Merge
+    // Drag-and-drop Merge opens Merge dialog with explicit target
     fireEvent.drop(developRow, {
       dataTransfer: { getData: () => 'feature/mooneye' },
     });
     fireEvent.click(screen.getByRole('button', { name: /Merge feature\/mooneye into develop/i }));
-    expect(rpcCalls.at(-1)).toEqual({
-      method: 'branch.merge',
-      params: { repoPath: '/repos/grove', source: 'feature/mooneye', target: 'develop' },
+    expect(getWorkbenchState().mergeRebaseDialog).toEqual({
+      mode: 'merge',
+      source: 'feature/mooneye',
+      target: 'develop',
+      useExplicitTarget: true,
     });
+    act(() => patchWorkbenchState({ mergeRebaseDialog: null }));
 
-    // Drag-and-drop Rebase
+    // Drag-and-drop Rebase opens Rebase dialog with explicit target
     fireEvent.drop(developRow, {
       dataTransfer: { getData: () => 'feature/mooneye' },
     });
     fireEvent.click(screen.getByRole('button', { name: /Rebase feature\/mooneye onto develop/i }));
-    expect(rpcCalls.at(-1)).toEqual({
-      method: 'branch.rebase',
-      params: { repoPath: '/repos/grove', branch: 'feature/mooneye', onto: 'develop' },
+    expect(getWorkbenchState().mergeRebaseDialog).toEqual({
+      mode: 'rebase',
+      source: 'feature/mooneye',
+      target: 'develop',
+      useExplicitTarget: true,
     });
+    act(() => patchWorkbenchState({ mergeRebaseDialog: null }));
 
     // Escape dismisses drop prompt
     fireEvent.drop(developRow, {
@@ -449,6 +456,7 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
         <ConflictBanner onRefresh={onRefresh} />
         <RepoNavigator onRefresh={onRefresh} />
         <GitFlowDialog onRefresh={onRefresh} />
+        <MergeRebaseDialog onRefresh={onRefresh} />
       </>,
     );
 
@@ -461,6 +469,8 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Pull (Merge)' }));
     fireEvent.contextMenu(screen.getByText('dev'));
     fireEvent.click(screen.getByRole('menuitem', { name: /Merge into main/i }));
+    const mergeDialog = screen.getByRole('dialog', { name: 'Merge' });
+    fireEvent.click(within(mergeDialog).getByRole('button', { name: 'Merge' }));
 
     await waitFor(() => {
       const warns = sent.filter((m) => m.type === 'notify' && m.level === 'warn');
@@ -865,7 +875,8 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
       patchWorkbenchState({ gitFlowDialog: { mode: 'finish', kind: 'feature', name: 'old', branch: 'feature/old' } });
     });
     fireEvent.click(screen.getByRole('button', { name: 'Finish Feature' }));
-    expect(pending).toHaveLength(2);
+    const finishRpc = pending.find((p) => p.method === 'gitflow.finish');
+    expect(finishRpc).toBeTruthy();
     const dialogB2 = { mode: 'init' as const };
     act(() => {
       patchWorkbenchState({ repoPath: '/repos/b', worktreePath: '/repos/b', repoName: 'b' });
@@ -876,7 +887,7 @@ describe('RepoNavigator Git Flow highlighting and menu actions', () => {
     await act(async () => {
       window.dispatchEvent(
         new MessageEvent('message', {
-          data: { type: 'rpcResult', id: pending[1].id, error: { code: -1, message: 'boom' } } satisfies HostToWebviewMessage,
+          data: { type: 'rpcResult', id: finishRpc!.id, error: { code: -1, message: 'boom' } } satisfies HostToWebviewMessage,
         }),
       );
       await Promise.resolve();

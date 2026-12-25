@@ -672,7 +672,7 @@ func evaluateBranchDrop(vm *ViewModel, source, target model.BranchInfo, act Acti
 	mergeFFOnly := vm.defaultMergeStrategy() == model.MergeFFOnly
 	mergeOpt = check(target, "Cannot merge into a remote-tracking branch", act.OpenActionDialog != nil || act.MergeBranchInto != nil,
 		act.OpenActionDialog != nil, mergeFFOnly, "Merge '"+source.Name+"' into '"+target.Name+"'")
-	rebaseOpt = check(source, "Cannot rebase a remote-tracking branch", act.RebaseBranchOnto != nil,
+	rebaseOpt = check(source, "Cannot rebase a remote-tracking branch", act.OpenActionDialog != nil || act.RebaseBranchOnto != nil,
 		false, false, "Rebase '"+source.Name+"' onto '"+target.Name+"'")
 	return mergeOpt, rebaseOpt
 }
@@ -709,11 +709,15 @@ func branchDropPopover(anchor ui.Element, dropOpen *ui.Signal[bool], dropPrompt 
 			return true
 		}
 		runRebase := func() bool {
-			if rebaseOpt.Get().disabled || act.RebaseBranchOnto == nil {
+			if rebaseOpt.Get().disabled || (act.OpenActionDialog == nil && act.RebaseBranchOnto == nil) {
 				return false
 			}
 			closePopover()
-			act.RebaseBranchOnto(a.FullRef, b.FullRef)
+			if act.OpenActionDialog != nil {
+				act.OpenActionDialog(ActionDialog{Kind: ActionRebase, Source: a, Target: b})
+			} else {
+				act.RebaseBranchOnto(a.FullRef, b.FullRef)
+			}
 			return true
 		}
 		mergeFocused, rebaseFocused := ui.NewSignal(false), ui.NewSignal(false)
@@ -764,7 +768,7 @@ func branchDropPopover(anchor ui.Element, dropOpen *ui.Signal[bool], dropPrompt 
 				s.Overflow(s.Clip), popoverPanelTransition(),
 			)
 		mergeBtn = branchDropRow(palette, "Merge…", "→", "M", a.Name, b.Name, "Merge '"+a.Name+"' into '"+b.Name+"'", vecMerge, mergeOpt.Get, mergeFocused, func() { runMerge() })
-		rebaseBtn = branchDropRow(palette, "Rebase", "onto", "R", a.Name, b.Name, "Rebase '"+a.Name+"' onto '"+b.Name+"'", vecRebase, rebaseOpt.Get, rebaseFocused, func() { runRebase() })
+		rebaseBtn = branchDropRow(palette, "Rebase…", "onto", "R", a.Name, b.Name, "Rebase '"+a.Name+"' onto '"+b.Name+"'", vecRebase, rebaseOpt.Get, rebaseFocused, func() { runRebase() })
 	}, ui.Placement{Side: ui.SideRight, Align: s.Start, Offset: 6, EdgeMargin: 8})
 }
 
@@ -1135,8 +1139,18 @@ func explorerBranchMenu(menu *ui.Menu, vm *ViewModel, b model.BranchInfo, act Ac
 				OnClick(func() { act.PullSelected(model.PullFFOnly) })
 			menu.Item("Fast-Forward " + name + " to " + upstream).Disabled(blocked || b.Behind == 0 || act.FastForwardUpstream == nil).
 				OnClick(func() { act.FastForwardUpstream() })
-			menu.Item("Rebase " + name + " onto " + upstream).Disabled(blocked || act.RebaseBranch == nil).
-				OnClick(func() { act.RebaseBranch(upstreamRef) })
+			menu.Item("Rebase " + name + " onto " + upstream + "…").Disabled(blocked || (act.OpenActionDialog == nil && act.RebaseBranch == nil)).
+				OnClick(func() {
+					if act.OpenActionDialog != nil {
+						act.OpenActionDialog(ActionDialog{
+							Kind:   ActionRebase,
+							Source: b,
+							Target: model.BranchInfo{Name: b.Upstream, FullRef: upstreamRef, IsRemote: strings.HasPrefix(upstreamRef, "refs/remotes/")},
+						})
+					} else {
+						act.RebaseBranch(upstreamRef)
+					}
+				})
 			menu.Item("Merge " + upstream + " into " + name + "…").Disabled(blocked || (act.OpenActionDialog == nil && act.MergeBranch == nil)).
 				OnClick(func() {
 					if act.OpenActionDialog != nil {
@@ -1189,8 +1203,14 @@ func explorerBranchMenu(menu *ui.Menu, vm *ViewModel, b model.BranchInfo, act Ac
 					act.MergeBranch(b.FullRef, false)
 				}
 			})
-		menu.Item("Rebase " + currentLabel + " onto " + name).Disabled(blocked || current == "" || act.RebaseBranch == nil).
-			OnClick(func() { act.RebaseBranch(b.FullRef) })
+		menu.Item("Rebase " + currentLabel + " onto " + name + "…").Disabled(blocked || current == "" || (act.OpenActionDialog == nil && act.RebaseBranch == nil)).
+			OnClick(func() {
+				if act.OpenActionDialog != nil {
+					act.OpenActionDialog(ActionDialog{Kind: ActionRebase, Source: currentBranchInfo(vm, current), Target: b})
+				} else {
+					act.RebaseBranch(b.FullRef)
+				}
+			})
 		menu.Separator()
 	}
 	if !b.IsRemote {

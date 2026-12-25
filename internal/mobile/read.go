@@ -703,3 +703,41 @@ func (c *Controller) detail(t Target, hash string) {
 		c.notify()
 	})
 }
+
+func (c *Controller) checkConflicts(t Target, req model.ConflictCheckRequest) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := &c.state
+	if c.conflictCancel != nil {
+		c.conflictCancel()
+	}
+	c.conflictID = c.next()
+	if req.Kind == "" || !c.readable(t) || c.service == nil || c.service.Branch == nil {
+		s.ConflictCheckRequest, s.ConflictCheck, s.ConflictCheckLoading = nil, nil, false
+		c.notify()
+		return
+	}
+	reqCopy := req
+	s.ConflictCheckRequest = &reqCopy
+	s.ConflictCheck = nil
+	s.ConflictCheckLoading = true
+	id, svc := c.conflictID, c.service
+	c.notify()
+	ctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
+	c.conflictCancel = cancel
+	c.tasks.Go(func() {
+		defer cancel()
+		res, err := svc.Branch.CheckConflicts(ctx, t.Key.Path, reqCopy)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if id != c.conflictID {
+			return
+		}
+		s.ConflictCheckLoading = false
+		if err == nil {
+			resCopy := res
+			s.ConflictCheck = &resCopy
+		}
+		c.notify()
+	})
+}

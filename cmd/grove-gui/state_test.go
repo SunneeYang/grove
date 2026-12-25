@@ -3929,25 +3929,54 @@ func TestMergeDialogStrategiesAndRememberedDialogDefaults(t *testing.T) {
 		Target: local("main"),
 	})
 	id = h.Snapshot().ActionDialog.ID
+	h.await(t, "diverged merge conflict check clean", func(vm views.ViewModel) bool {
+		return vm.ActionDialog != nil && vm.ActionDialog.ID == id && !vm.ActionDialog.ConflictCheckLoading &&
+			vm.ActionDialog.ConflictCheck != nil && vm.ActionDialog.ConflictCheck.Status == model.ConflictCheckClean && !vm.ActionDialog.ConflictCheck.CanFastForward
+	})
 	h.act.SubmitActionDialog(id, views.ActionInput{MergeStrategy: model.MergeFFOnly})
 	h.await(t, "ff-only diverged error", func(vm views.ViewModel) bool {
 		return settled(vm) && vm.ActionDialog != nil && vm.ActionDialog.ID == id && vm.ActionDialog.Error != ""
 	})
 	h.act.CloseActionDialog()
 
-	// 3. Submit ActionMerge with conflict -> closes dialog and surfaces OperationState conflict.
+	// 3. Submit ActionMerge with conflict -> preflight detects code.go conflict, then submit closes dialog and surfaces OperationState conflict.
 	h.act.OpenActionDialog(views.ActionDialog{
 		Kind:   views.ActionMerge,
 		Source: local("conflict"),
 		Target: local("main"),
 	})
 	id = h.Snapshot().ActionDialog.ID
+	h.await(t, "conflict merge preflight detects code.go", func(vm views.ViewModel) bool {
+		return vm.ActionDialog != nil && vm.ActionDialog.ID == id && !vm.ActionDialog.ConflictCheckLoading &&
+			vm.ActionDialog.ConflictCheck != nil && vm.ActionDialog.ConflictCheck.Status == model.ConflictCheckConflict &&
+			slices.Contains(vm.ActionDialog.ConflictCheck.ConflictFiles, "code.go")
+	})
 	h.act.SubmitActionDialog(id, views.ActionInput{MergeStrategy: model.MergeNoFF})
 	h.await(t, "merge conflict closes dialog", func(vm views.ViewModel) bool {
 		return settled(vm) && vm.ActionDialog == nil && vm.OperationState.InProgress && vm.OperationState.HasConflicts && vm.OperationState.Kind == model.OpMerge
 	})
 	h.act.AbortOperation()
 	h.await(t, "abort merge", func(vm views.ViewModel) bool { return settled(vm) && !vm.OperationState.InProgress })
+
+	// 3b. Open ActionRebase -> preflight detects clean diverged rebase and submits cleanly.
+	h.act.OpenActionDialog(views.ActionDialog{
+		Kind:   views.ActionRebase,
+		Source: local("diverged"),
+		Target: local("main"),
+	})
+	id = h.Snapshot().ActionDialog.ID
+	h.await(t, "rebase preflight clean", func(vm views.ViewModel) bool {
+		return vm.ActionDialog != nil && vm.ActionDialog.ID == id && !vm.ActionDialog.ConflictCheckLoading &&
+			vm.ActionDialog.ConflictCheck != nil && vm.ActionDialog.ConflictCheck.Status == model.ConflictCheckClean &&
+			vm.ActionDialog.ConflictCheck.CommitCount == 1
+	})
+	h.act.SubmitActionDialog(id, views.ActionInput{})
+	h.await(t, "rebase complete", func(vm views.ViewModel) bool {
+		return settled(vm) && vm.ActionDialog == nil && vm.Toast != nil && vm.Toast.Text == "Rebase complete."
+	})
+	gitFixture(t, repo, "switch", "main")
+	h.act.SelectRepo(repo)
+	h.await(t, "back on main", settled)
 
 	// 4. Remember NewBranch (checkout=false), SaveStash (untracked=true), CreateTag (push=true), and Settings SetMergeStrategy.
 	h.act.OpenActionDialog(views.ActionDialog{Kind: views.ActionNewBranch, Base: "HEAD"})

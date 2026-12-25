@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { CommitGraphStage } from '../components/CommitGraphStage';
 import { getWorkbenchState, patchWorkbenchState } from '../store/useWorkbenchStore';
@@ -731,8 +731,10 @@ describe('CommitGraphStage snapshot sync and live Push refresh', () => {
     expect(getWorkbenchState().selectedTarget).toBeNull();
     expect(screen.getByText('Select a file to inspect its diff.')).toBeTruthy();
 
-    // F-03: cherry-pick conflict notifies warn (not info) and calls onRefresh
+    // F-03: cherry-pick opens confirmation modal with conflict preview, notifies warn on conflict, and calls onRefresh
     fireEvent.click(screen.getByRole('button', { name: 'Cherry-Pick' }));
+    const cpDialog = screen.getByRole('dialog', { name: 'Cherry-Pick Commit' });
+    fireEvent.click(within(cpDialog).getByRole('button', { name: 'Cherry-Pick' }));
     await waitFor(() => {
       expect(sent).toContainEqual(
         expect.objectContaining({ type: 'notify', level: 'warn', detail: 'conflict' }),

@@ -101,6 +101,7 @@ var (
 	vecStop         = icStop.fixed()
 	vecClose        = lineIcon(10, 10, "M2 2 L8 8 M8 2 L2 8")
 	vecCheck        = lineIcon(10, 10, "M1.5 5.2 L3.8 7.5 L8.6 2.8")
+	vecCheckCircle  = lineIcon(13, 13, "M6.5 1.5 A5 5 0 1 0 6.5 11.5 A5 5 0 1 0 6.5 1.5 M4.1 6.6 L5.8 8.3 L9.1 4.9")
 	vecTreeView     = icTreeView.fixed()
 	vecFlatView     = lineIcon(12, 12, "M1.5 2.5 H10.5 M1.5 6 H10.5 M1.5 9.5 H10.5")
 	vecWarnTriangle = lineIcon(12, 12, "M6 1.5 L10.9 10.5 H1.1 Z M6 4.5 V7 M6 8.6 V8.7")

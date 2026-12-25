@@ -54,11 +54,14 @@ type dialog struct {
 	flow           model.GitFlowConfig
 	flowKind       model.GitFlowKind
 	flowName       string
-	settings       *settingsState
-	askPass        *askPassState
-	sshConsent     *sshConsentState
-	push           *pushDialogState
-	query          string
+	settings        *settingsState
+	askPass         *askPassState
+	sshConsent      *sshConsentState
+	push            *pushDialogState
+	query           string
+	conflictKind    model.ConflictCheckKind
+	conflictLoading bool
+	conflictResult  *model.ConflictCheckResult
 }
 
 type pushDialogState struct {
@@ -106,6 +109,25 @@ type checkoutMsg struct {
 	tree              model.WorktreeInfo
 	dirty             int
 	err               error
+}
+type conflictCheckMsg struct {
+	origin *dialog
+	result model.ConflictCheckResult
+	err    error
+}
+
+func (m *app) startDialogConflictCheck(d *dialog, kind model.ConflictCheckKind, check func(context.Context) (model.ConflictCheckResult, error)) tea.Cmd {
+	if d == nil || check == nil {
+		return nil
+	}
+	d.conflictKind = kind
+	d.conflictLoading = true
+	d.conflictResult = nil
+	ctx := m.ctx
+	return func() tea.Msg {
+		res, err := check(ctx)
+		return conflictCheckMsg{origin: d, result: res, err: err}
+	}
 }
 
 func (m *app) openWorktrees(row repoRow) tea.Cmd {
@@ -662,10 +684,24 @@ func (m *app) refAction(k string, r refRow) tea.Cmd {
 				result, err := svc.Merge(ctx, target, r.ref, noFF)
 				return result.Output, err
 			})
+			return m.startDialogConflictCheck(m.dialog, model.ConflictCheckMerge, func(ctx context.Context) (model.ConflictCheckResult, error) {
+				return svc.CheckConflicts(ctx, target, model.ConflictCheckRequest{
+					Kind:      model.ConflictCheckMerge,
+					SourceRef: r.ref,
+					TargetRef: "HEAD",
+				})
+			})
 		} else {
 			m.openConfirm("Rebase Branch", "Rebase "+m.data.branch+" onto "+r.name+"?", false, "", func(ctx context.Context, _ bool) (string, error) {
 				result, err := svc.Rebase(ctx, target, r.ref)
 				return result.Output, err
+			})
+			return m.startDialogConflictCheck(m.dialog, model.ConflictCheckRebase, func(ctx context.Context) (model.ConflictCheckResult, error) {
+				return svc.CheckConflicts(ctx, target, model.ConflictCheckRequest{
+					Kind:      model.ConflictCheckRebase,
+					SourceRef: "HEAD",
+					TargetRef: r.ref,
+				})
 			})
 		}
 	case "R":
@@ -886,8 +922,7 @@ func (m *app) flowSelect(parent *dialog) tea.Cmd {
 	i := parent.index
 	if parent.flowName != "" {
 		if i == 0 {
-			m.finishFlow(parent)
-			return nil
+			return m.finishFlow(parent)
 		}
 		i--
 	}
@@ -916,7 +951,7 @@ func (m *app) flowSelect(parent *dialog) tea.Cmd {
 	return nil
 }
 
-func (m *app) finishFlow(parent *dialog) {
+func (m *app) finishFlow(parent *dialog) tea.Cmd {
 	kind, name := parent.flowKind, parent.flowName
 	d := &dialog{kind: "finish-flow", title: "Finish " + string(kind), description: name, parent: parent,
 		toggles: []dialogToggle{{"Delete branch", "d", true}}}
@@ -927,9 +962,9 @@ func (m *app) finishFlow(parent *dialog) {
 	d.hostID = parent.hostID
 	activeSvc := m.servicesForHost(parent.hostID)
 	if activeSvc == nil {
-		return
+		return nil
 	}
-	svc, target := activeSvc.GitFlow, m.active.target()
+	svc, branchSvc, target := activeSvc.GitFlow, activeSvc.Branch, m.active.target()
 	d.submit = func(d *dialog) tea.Cmd {
 		opts := gitflow.FinishOptions{DeleteBranch: d.checked(0), NoTag: d.checked(1)}
 		if len(d.fields) > 0 {
@@ -940,6 +975,13 @@ func (m *app) finishFlow(parent *dialog) {
 		})
 	}
 	m.dialog = d
+	if branchSvc == nil || !parent.flow.Initialized || m.data.branch == "" {
+		return nil
+	}
+	cfg, branchName := parent.flow, m.data.branch
+	return m.startDialogConflictCheck(d, model.ConflictCheckMerge, func(ctx context.Context) (model.ConflictCheckResult, error) {
+		return groveapp.CheckGitFlowFinishConflicts(ctx, branchSvc, target, cfg, kind, branchName)
+	})
 }
 
 func (m *app) openLFS() tea.Cmd {
@@ -1786,6 +1828,26 @@ func (m *app) dialogContent(d *dialog, w int) (title, context string, lines []st
 				rendered = s.SelectionBar.Render("▸ ") + rendered
 			}
 			lines = append(lines, rendered)
+		}
+		if d.conflictKind != "" {
+			strategy := model.MergeDefault
+			if d.conflictKind == model.ConflictCheckMerge && d.checked(0) {
+				strategy = model.MergeNoFF
+			}
+			summary := groveapp.SummarizeConflictCheck(d.conflictKind, strategy, d.conflictLoading, d.conflictResult)
+			switch summary.Tone {
+			case groveapp.ConflictToneLoading:
+				lines = append(lines, s.Muted.Render("○ "+terminalText(summary.Text)))
+			case groveapp.ConflictToneClean:
+				lines = append(lines, s.HealthOK.Render("✓ "+terminalText(summary.Text)))
+			case groveapp.ConflictToneWarn:
+				lines = append(lines, s.HealthWarn.Render("▲ "+terminalText(summary.Text)))
+				if files := groveapp.FormatConflictFilesInline(summary.Files, 3); files != "" {
+					lines = append(lines, s.Muted.Render("  "+fit(terminalText(files), max(1, w-2))))
+				}
+			case groveapp.ConflictToneNeutral:
+				lines = append(lines, s.Muted.Render(terminalText(summary.Text)))
+			}
 		}
 		return
 	}

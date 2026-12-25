@@ -21,7 +21,7 @@ import (
 func (c *Controller) Actions() Actions {
 	return Actions{
 		Preview: c.preview, Pair: c.pair, RemoveHost: c.removeHost, Reconnect: c.reconnect, Refresh: c.refresh, Pin: c.pin, Answer: c.answerPrompt,
-		Select: c.choose, RefreshHeadMessage: c.refreshHeadMessage, ShowFile: c.showFile, History: c.history, FilterHistory: c.filterHistory, Detail: c.detail,
+		Select: c.choose, RefreshHeadMessage: c.refreshHeadMessage, ShowFile: c.showFile, History: c.history, FilterHistory: c.filterHistory, Detail: c.detail, CheckConflicts: c.checkConflicts,
 		Stage:       func(t Target, path string, undo bool) { c.stage(t, path, undo, false) },
 		StageAll:    func(t Target, undo bool) { c.stage(t, "", undo, true) },
 		Hunk:        c.hunk,

@@ -761,13 +761,28 @@ func (m *app) graphKey(k string) tea.Cmd {
 		}
 	case "C":
 		if !m.guardOperation() {
-			return m.branchAction("Cherry-picking…", nil, func(ctx context.Context) (model.BranchOpResult, error) { return svc.CherryPick(ctx, target, c.Hash) })
+			m.openConfirm("Cherry-Pick Commit", "Cherry-pick "+c.ShortHash+" · "+c.Subject+"?", false, "", func(ctx context.Context, _ bool) (string, error) {
+				r, err := svc.CherryPick(ctx, target, c.Hash)
+				return r.Output, err
+			})
+			return m.startDialogConflictCheck(m.dialog, model.ConflictCheckCherryPick, func(ctx context.Context) (model.ConflictCheckResult, error) {
+				return svc.CheckConflicts(ctx, target, model.ConflictCheckRequest{
+					Kind:       model.ConflictCheckCherryPick,
+					CommitHash: c.Hash,
+				})
+			})
 		}
 	case "t":
 		if !m.guardOperation() {
 			m.openConfirm("Revert Commit", "Revert "+c.ShortHash+" · "+c.Subject+"?", true, "", func(ctx context.Context, _ bool) (string, error) {
 				r, err := svc.Revert(ctx, target, c.Hash)
 				return r.Output, err
+			})
+			return m.startDialogConflictCheck(m.dialog, model.ConflictCheckRevert, func(ctx context.Context) (model.ConflictCheckResult, error) {
+				return svc.CheckConflicts(ctx, target, model.ConflictCheckRequest{
+					Kind:       model.ConflictCheckRevert,
+					CommitHash: c.Hash,
+				})
 			})
 		}
 	case "n":

@@ -67,6 +67,17 @@ export type GitFlowDialogState =
 
 export type PushDialogState = null | { preferredBranch?: string };
 
+export type MergeRebaseDialogState =
+  | null
+  | {
+      mode: 'merge' | 'rebase';
+      source: string;
+      target: string;
+      sourceIsRemote?: boolean;
+      targetIsRemote?: boolean;
+      useExplicitTarget?: boolean;
+    };
+
 export interface RecoveryDialogState {
   open: boolean;
   repoPath: string;
@@ -183,6 +194,7 @@ export interface WorkbenchState {
   paneSizes: PaneSizes;
   gitFlowDialog: GitFlowDialogState;
   pushDialog: PushDialogState;
+  mergeRebaseDialog: MergeRebaseDialogState;
   recoveryDialog: RecoveryDialogState | null;
   postPullReady: PostPullReadyState | null;
   healthOpen: boolean;
@@ -244,6 +256,7 @@ const initialState: WorkbenchState = {
   paneSizes: { ...DEFAULT_PANE_SIZES },
   gitFlowDialog: null,
   pushDialog: null,
+  mergeRebaseDialog: null,
   recoveryDialog: null,
   postPullReady: null,
   healthOpen: false,
@@ -370,6 +383,9 @@ export function patchWorkbenchState(partial: Partial<WorkbenchState>): void {
   }
   if (contextChanged && partial.gitFlowDialog === undefined && state.gitFlowDialog !== null) {
     nextPartial.gitFlowDialog = null;
+  }
+  if (contextChanged && partial.mergeRebaseDialog === undefined && state.mergeRebaseDialog !== null) {
+    nextPartial.mergeRebaseDialog = null;
   }
 
   if (partial.mode !== undefined && partial.mode !== state.mode) {

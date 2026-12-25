@@ -318,12 +318,18 @@ func (r *Runner) Run(ctx context.Context, dir string, args ...string) (string, e
 }
 
 func (r *Runner) RunBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	return r.run(ctx, dir, "git", nil, 0, nil, args)
+	return r.run(ctx, dir, "git", nil, 0, nil, nil, args)
+}
+
+// RunBytesWithEnv runs Git with extra environment variables applied after
+// buildGitEnv strips inherited local Git variables.
+func (r *Runner) RunBytesWithEnv(ctx context.Context, dir string, extraEnv []string, args ...string) ([]byte, error) {
+	return r.run(ctx, dir, "git", nil, 0, nil, extraEnv, args)
 }
 
 // RunTo streams Git stdout directly into dst.
 func (r *Runner) RunTo(ctx context.Context, dir string, dst io.Writer, args ...string) error {
-	_, err := r.run(ctx, dir, "git", nil, 0, dst, args)
+	_, err := r.run(ctx, dir, "git", nil, 0, dst, nil, args)
 	return err
 }
 
@@ -332,7 +338,7 @@ func (r *Runner) RunBytesLimited(ctx context.Context, dir string, maxBytes int64
 	if maxBytes <= 0 {
 		return nil, fmt.Errorf("invalid Git output limit %d", maxBytes)
 	}
-	return r.run(ctx, dir, "git", nil, maxBytes, nil, args)
+	return r.run(ctx, dir, "git", nil, maxBytes, nil, nil, args)
 }
 
 type boundedOutput struct {
@@ -348,7 +354,7 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 }
 
 func (r *Runner) RunBytesWithStdin(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, error) {
-	return r.run(ctx, dir, "git", stdin, 0, nil, args)
+	return r.run(ctx, dir, "git", stdin, 0, nil, nil, args)
 }
 
 func (r *Runner) RunWithStdin(ctx context.Context, dir string, stdin []byte, args ...string) (string, error) {
@@ -370,7 +376,7 @@ func (r *Runner) RunLFS(ctx context.Context, dir string, args ...string) (string
 }
 
 func (r *Runner) RunLFSBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	return r.run(ctx, dir, "git-lfs", nil, 0, nil, args)
+	return r.run(ctx, dir, "git-lfs", nil, 0, nil, nil, args)
 }
 
 func (r *Runner) HasLFS() bool {
@@ -394,7 +400,7 @@ func (r *Runner) HasHelper(name string) bool {
 	return err == nil
 }
 
-func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, maxBytes int64, dst io.Writer, args []string) ([]byte, error) {
+func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, maxBytes int64, dst io.Writer, extraEnv []string, args []string) ([]byte, error) {
 	if err := r.sem.acquire(ctx, IsBackground(ctx)); err != nil {
 		return nil, err
 	}
@@ -428,6 +434,11 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 		}
 	}
 	applyRunEnv(cmd, r.opts.SSHKeyPath, askPass, noAskPass)
+	for _, entry := range extraEnv {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			cmd.Env = setEnvVar(cmd.Env, k, v)
+		}
+	}
 	// Git subprocesses can keep the output pipes open after the parent exits.
 	cmd.WaitDelay = time.Second
 	if len(stdin) > 0 {

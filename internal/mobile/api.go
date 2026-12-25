@@ -90,6 +90,9 @@ type State struct {
 	HistoryFilter                        HistoryFilter
 	Commit                               *model.CommitItem
 	CommitFiles                          []model.FileChange
+	ConflictCheckRequest                 *model.ConflictCheckRequest
+	ConflictCheck                        *model.ConflictCheckResult
+	ConflictCheckLoading                 bool
 }
 
 // All actions return immediately. Call with the target from the displayed
@@ -127,6 +130,7 @@ type Actions struct {
 	CheckoutCommit                       func(target Target, hash string)
 	CherryPick                           func(target Target, hash string)
 	Revert                               func(target Target, hash string)
+	CheckConflicts                       func(target Target, req model.ConflictCheckRequest)
 	CreateWorktree                       func(target Target, branch, path string, newBranch bool)
 	RemoveWorktree                       func(Target, string) // clean, non-current, no branch deletion
 }

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { BranchIcon, CloseIcon, WarnTriangleIcon } from '../icons/GroveIcons';
 import {
   getWorkbenchState,
@@ -8,8 +8,9 @@ import {
   useWorkbenchSlice,
   type GitFlowDialogState,
 } from '../store/useWorkbenchStore';
-import type { GitFlowConfig, GitFlowKind } from '../types';
+import type { ConflictCheckResult, GitFlowConfig, GitFlowKind } from '../types';
 import { getBranchOpConflict, notify, rpc } from '../vscodeApi';
+import { combineConflictChecks, ConflictPreviewBanner } from './ConflictPreviewBanner';
 import { useDismiss, useFocusTrap } from './useDismiss';
 
 function isStaleContext(originContextKey: string): boolean {
@@ -445,10 +446,49 @@ function FinishFlowForm({
   const [noTag, setNoTag] = useState(false);
   const [tagMessage, setTagMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const [checkLoading, setCheckLoading] = useState(false);
+  const [checkResult, setCheckResult] = useState<ConflictCheckResult | null>(null);
 
   const info = flowKindInfo(cfg, dialog.kind);
   const versioned = dialog.kind === 'release' || dialog.kind === 'hotfix';
   const tagName = `${cfg.TagPrefix || ''}${dialog.name}`;
+
+  useEffect(() => {
+    if (!repoPath || !dialog.branch) return;
+    const targets = versioned
+      ? [cfg.ProductionBranch, cfg.DevelopBranch].filter(Boolean)
+      : [cfg.DevelopBranch].filter(Boolean);
+    if (targets.length === 0) return;
+
+    let cancelled = false;
+    setCheckLoading(true);
+    setCheckResult(null);
+    Promise.all(
+      targets.map((dst) =>
+        rpc<ConflictCheckResult>('branch.checkConflicts', {
+          repoPath,
+          kind: 'merge',
+          sourceRef: dialog.branch,
+          targetRef: dst,
+        }),
+      ),
+    )
+      .then((results) => {
+        if (!cancelled) {
+          setCheckLoading(false);
+          setCheckResult(combineConflictChecks(results.filter(Boolean)));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCheckLoading(false);
+          setCheckResult(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [repoPath, dialog.branch, versioned, cfg.ProductionBranch, cfg.DevelopBranch]);
 
   const mergePlan = (() => {
     let plan = `Merge ${dialog.branch} → ${cfg.DevelopBranch}`;
@@ -562,6 +602,13 @@ function FinishFlowForm({
             ) : null}
           </>
         ) : null}
+
+        <ConflictPreviewBanner
+          kind="merge"
+          mergeStrategy="no-ff"
+          loading={checkLoading}
+          result={checkResult}
+        />
 
         {dirty ? (
           <div className="g-callout-warn">

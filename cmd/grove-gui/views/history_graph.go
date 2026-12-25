@@ -405,8 +405,22 @@ func commitGraphRowWithRemotes(palette func() theme.Palette, c model.CommitItem,
 		m.Item("Compare with Selected").Disabled(vm.SelectedCommitHash == "" || vm.SelectedCommitHash == c.Hash || act.CompareSelectCommit == nil).
 			OnClick(func() { act.CompareSelectCommit(c.Hash) })
 		m.Separator()
-		m.Item("Cherry-Pick Commit").Disabled(blocked || act.CherryPickCommit == nil).OnClick(func() { act.CherryPickCommit(c.Hash) })
-		m.Item("Revert Commit").Disabled(blocked || act.RevertCommit == nil).OnClick(func() { act.RevertCommit(c.Hash) })
+		m.Item("Cherry-Pick Commit…").Disabled(blocked || (act.OpenActionDialog == nil && act.CherryPickCommit == nil)).
+			OnClick(func() {
+				if act.OpenActionDialog != nil {
+					open(ActionCherryPick)
+				} else {
+					act.CherryPickCommit(c.Hash)
+				}
+			})
+		m.Item("Revert Commit…").Disabled(blocked || (act.OpenActionDialog == nil && act.RevertCommit == nil)).
+			OnClick(func() {
+				if act.OpenActionDialog != nil {
+					open(ActionRevert)
+				} else {
+					act.RevertCommit(c.Hash)
+				}
+			})
 		m.Item("Reset '" + cmp.Or(current, "HEAD") + "' to Here…").Disabled(blocked || current == "" || act.OpenActionDialog == nil).
 			OnClick(func() { open(ActionReset) })
 		m.Separator()

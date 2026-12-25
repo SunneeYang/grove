@@ -176,6 +176,9 @@ func gitFlowFinishModal(read func() *ViewModel, d ActionDialog, closeDialog func
 				})
 			}
 			ui.Checkbox(remove, "Delete branch '"+branch+"' after finish").Style(s.FontSize(p.FontBodySm), s.TextColor(p.TextPrimary))
+			ui.Dynamic(func() {
+				conflictCheckStatus(p, model.ConflictCheckMerge, model.MergeNoFF, read().ActionDialog)
+			})
 			gitFlowDirtyWarning(p, dirty, "finishing")
 		})
 		actionFooter(p, closeDialog, func() {

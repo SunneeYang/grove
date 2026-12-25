@@ -6,6 +6,7 @@ import { ConflictBanner } from './components/ConflictBanner';
 import { ControlSettingsPanel } from './components/ControlSettingsPanel';
 import { GitFlowDialog } from './components/GitFlowDialog';
 import { HealthDialog } from './components/HealthDialog';
+import { MergeRebaseDialog } from './components/MergeRebaseDialog';
 import { PushDialog } from './components/PushDialog';
 import { RecoveryDialog, RecoveryStrip } from './components/RecoveryDialog';
 import { RepoNavigator } from './components/RepoNavigator';
@@ -233,6 +234,7 @@ export function App() {
         diffError: null,
         gitFlowDialog: null,
         pushDialog: null,
+        mergeRebaseDialog: null,
         needsOnboarding: Boolean(msg.needsOnboarding),
         hasRepos: Boolean(msg.hasRepos),
         ...(Array.isArray(msg.roots) ? { configuredRoots: msg.roots } : {}),
@@ -783,6 +785,7 @@ export function App() {
 
       <GitFlowDialog onRefresh={triggerRefresh} />
       <PushDialog onRefresh={triggerRefresh} />
+      <MergeRebaseDialog onRefresh={triggerRefresh} />
       <HealthDialog />
       <RecoveryDialog onRefresh={triggerRefresh} />
     </div>
