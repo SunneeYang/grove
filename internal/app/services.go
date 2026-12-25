@@ -92,6 +92,7 @@ type BranchService interface {
 	CherryPick(ctx context.Context, repoPath, commitHash string) (model.BranchOpResult, error)
 	Revert(ctx context.Context, repoPath, commitHash string) (model.BranchOpResult, error)
 	Reset(ctx context.Context, repoPath, commitHash string, mode model.ResetMode) (model.BranchOpResult, error)
+	CheckConflicts(ctx context.Context, repoPath string, req model.ConflictCheckRequest) (model.ConflictCheckResult, error)
 }
 
 type StashService interface {

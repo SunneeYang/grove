@@ -1529,6 +1529,86 @@ button:disabled {
   color: var(--g-danger);
 }
 
+.g-push-callout--ok {
+  background: var(--g-add-bg);
+  border: 1px solid var(--g-add-word);
+  color: var(--g-fg-1);
+}
+
+.g-push-callout--ok svg {
+  color: var(--g-add);
+  flex-shrink: 0;
+}
+
+.g-push-callout--muted {
+  background: var(--g-bg-panel);
+  border: 1px solid var(--g-border);
+  color: var(--g-fg-3);
+  font-weight: 400;
+}
+
+.g-conflict-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.g-conflict-files {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--g-fg-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.g-merge-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.g-merge-radio {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 12px;
+  border-radius: var(--g-radius-lg);
+  border: 1px solid var(--g-border);
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 120ms var(--g-ease), border-color 120ms var(--g-ease);
+}
+
+.g-merge-radio:hover {
+  background: var(--g-bg-hover);
+  border-color: var(--g-border-strong);
+}
+
+.g-merge-radio.is-selected {
+  background: var(--g-pine-soft);
+  border-color: var(--g-pine);
+}
+
+.g-merge-radio-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.g-merge-radio-head input[type='radio'] {
+  margin: 0;
+  accent-color: var(--g-pine);
+}
+
+.g-merge-radio-desc {
+  margin-left: 21px;
+  font-size: 11px;
+  color: var(--g-fg-2);
+}
+
 .g-push-note {
   font-size: 11px;
   color: var(--g-fg-3);

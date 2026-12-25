@@ -2665,3 +2665,44 @@ func TestServeDiffPushSupportsRemoteBranchTagsAndForceWithLease(t *testing.T) {
 		t.Fatalf("config after diff.push pushAllTags=false: %+v, %v", saved, err)
 	}
 }
+
+func TestServeBranchCheckConflicts(t *testing.T) {
+	w := newTestWorkspace(t)
+	runner := gitexec.NewRunner(4)
+	gitIn := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := runner.Run(t.Context(), dir, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return strings.TrimSpace(out)
+	}
+
+	gitIn(w.clean, "checkout", "-b", "conflict-side")
+	writeFile(t, w.clean, "baseline.go", "package baseline\n\nconst Version = 99\n")
+	gitIn(w.clean, "add", "baseline.go")
+	gitIn(w.clean, "commit", "-m", "side change")
+
+	gitIn(w.clean, "checkout", "main")
+	writeFile(t, w.clean, "baseline.go", "package baseline\n\nconst Version = 42\n")
+	gitIn(w.clean, "add", "baseline.go")
+	gitIn(w.clean, "commit", "-m", "main change")
+
+	client := startTestServe(t, w.configPath, func(s *serveServer) {
+		if s.watchCoord != nil {
+			s.watchCoord.Close()
+			s.watchCoord = nil
+		}
+	})
+
+	var res model.ConflictCheckResult
+	client.call("branch.checkConflicts", map[string]any{
+		"repoPath":  w.clean,
+		"kind":      "merge",
+		"sourceRef": "conflict-side",
+		"targetRef": "main",
+	}, &res)
+	if res.Status != model.ConflictCheckConflict || !slices.Contains(res.ConflictFiles, "baseline.go") {
+		t.Fatalf("branch.checkConflicts = %+v, want conflict on baseline.go", res)
+	}
+}

@@ -104,6 +104,7 @@ const (
 	MethodBranchCherryPick                 = "branch.CherryPick"
 	MethodBranchRevert                     = "branch.Revert"
 	MethodBranchReset                      = "branch.Reset"
+	MethodBranchCheckConflicts             = "branch.CheckConflicts"
 
 	// Stash methods.
 	MethodStashList        = "stash.List"
@@ -513,6 +514,11 @@ type ResetReq struct {
 	RepoPath   string          `json:"repo_path"`
 	CommitHash string          `json:"commit_hash"`
 	Mode       model.ResetMode `json:"mode"`
+}
+
+type CheckConflictsReq struct {
+	RepoPath string                     `json:"repo_path"`
+	Request  model.ConflictCheckRequest `json:"request"`
 }
 
 type StashSaveReq struct {

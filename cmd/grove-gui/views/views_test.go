@@ -2853,7 +2853,7 @@ func TestV4DetachedHeadActionLabels(t *testing.T) {
 	vm.Commits = []model.CommitItem{{Hash: "123456789", Subject: "Detached commit"}}
 	tester := ui.NewTester(func() { Root(vm, Actions{}) }, 960, 600)
 	for row, labels := range map[string][]string{
-		"Branch topic":    {"Merge 'topic' into 'HEAD'…", "Rebase 'HEAD' onto 'topic'"},
+		"Branch topic":    {"Merge 'topic' into 'HEAD'…", "Rebase 'HEAD' onto 'topic'…"},
 		"Detached commit": {"Reset 'HEAD' to Here…"},
 	} {
 		if err := tester.RightClick(row); err != nil {
@@ -3208,7 +3208,7 @@ func TestV4NativeBranchCommitAndStashActions(t *testing.T) {
 		}
 	}
 	menu("topic", "Checkout 'topic'", "New Branch from 'topic'…", "Fast-Forward 'develop' to 'topic'",
-		"Merge 'topic' into 'develop'…", "Rebase 'develop' onto 'topic'", "Push 'topic'…", "Rename 'topic'…", "Delete 'topic'", "Copy Branch Name")
+		"Merge 'topic' into 'develop'…", "Rebase 'develop' onto 'topic'…", "Push 'topic'…", "Rename 'topic'…", "Delete 'topic'", "Copy Branch Name")
 	choose("Copy Branch Name")
 	if tester.Clipboard() != "topic" {
 		t.Errorf("branch clipboard = %q", tester.Clipboard())
@@ -3255,10 +3255,13 @@ func TestV4NativeBranchCommitAndStashActions(t *testing.T) {
 	_ = mergedTarget
 	tester.Drag(source.Center(), target.Center())
 	click("Rebase 'develop' onto 'topic'")
-	if rebasedSource != "refs/heads/develop" || rebasedOnto != "refs/heads/topic" {
-		t.Fatalf("rebase drop = (%q, %q), want (refs/heads/develop, refs/heads/topic)", rebasedSource, rebasedOnto)
+	if dialog.Kind != ActionRebase || dialog.Source.FullRef != "refs/heads/develop" || dialog.Target.FullRef != "refs/heads/topic" {
+		t.Fatalf("rebase drop dialog = %+v, want ActionRebase develop -> topic", dialog)
 	}
-	menu("Commit menu specimen", "Cherry-Pick Commit", "Revert Commit", "Reset 'develop' to Here…", "New Branch Here…", "Create Tag Here…",
+	click("Cancel")
+	_ = rebasedSource
+	_ = rebasedOnto
+	menu("Commit menu specimen", "Cherry-Pick Commit…", "Revert Commit…", "Reset 'develop' to Here…", "New Branch Here…", "Create Tag Here…",
 		"Copy Commit SHA", "Copy Commit Message")
 	choose("Copy Commit Message")
 	if tester.Clipboard() != "Commit menu specimen\n\nFull body" {
@@ -3348,14 +3351,14 @@ func TestExplorerBranchSyncMenus(t *testing.T) {
 		calls []string
 	}{
 		{"develop", []string{"Pull 'origin/develop' (Rebase)", "Pull 'origin/develop' (Fast-Forward)",
-			"Fast-Forward 'develop' to 'origin/develop'", "Rebase 'develop' onto 'origin/develop'", "Merge 'origin/develop' into 'develop'…",
+			"Fast-Forward 'develop' to 'origin/develop'", "Rebase 'develop' onto 'origin/develop'…", "Merge 'origin/develop' into 'develop'…",
 			"-", "Push 'develop'…", "New Branch from 'develop'…", "-", "Rename 'develop'…", "Copy Branch Name"},
 			[]string{"pull rebase", "pull ff-only", "ff upstream", "rebase refs/remotes/origin/develop", "merge refs/remotes/origin/develop false"}},
 		{"topic", []string{"Checkout 'topic'", upstreamFF, "New Branch from 'topic'…", "-", "Fast-Forward 'develop' to 'topic'",
-			"Merge 'topic' into 'develop'…", "Rebase 'develop' onto 'topic'", "-", "Push 'topic'…", "Rename 'topic'…", "Delete 'topic'", "Copy Branch Name"},
+			"Merge 'topic' into 'develop'…", "Rebase 'develop' onto 'topic'…", "-", "Push 'topic'…", "Rename 'topic'…", "Delete 'topic'", "Copy Branch Name"},
 			[]string{"", "ff topic to refs/heads/support/main", "", "", "ff refs/heads/topic", "merge refs/heads/topic false", "rebase refs/heads/topic"}},
 		{"origin/develop", []string{"Checkout 'origin/develop'", "New Branch from 'origin/develop'…", "-", "Fast-Forward 'develop' to 'origin/develop'",
-			"Merge 'origin/develop' into 'develop'…", "Rebase 'develop' onto 'origin/develop'", "-", "Copy Branch Name"},
+			"Merge 'origin/develop' into 'develop'…", "Rebase 'develop' onto 'origin/develop'…", "-", "Copy Branch Name"},
 			[]string{"", "", "", "ff refs/remotes/origin/develop", "merge refs/remotes/origin/develop false", "rebase refs/remotes/origin/develop"}},
 	} {
 		t.Run(tc.row, func(t *testing.T) {
@@ -5642,11 +5645,107 @@ func TestMergeModalKeyboardDirtyDropAndProductionMenus(t *testing.T) {
 	tester.Frame()
 	tester.SetSystemMenus(false)
 	v6RightClick(t, tester, "Branch topic")
-	for _, label := range []string{"Fast-Forward 'HEAD' to 'topic'", "Merge 'topic' into 'HEAD'…", "Rebase 'HEAD' onto 'topic'"} {
+	for _, label := range []string{"Fast-Forward 'HEAD' to 'topic'", "Merge 'topic' into 'HEAD'…", "Rebase 'HEAD' onto 'topic'…"} {
 		if item, ok := tester.AccessByRole(ui.RoleMenuItem, label); !ok || !item.Disabled {
 			t.Fatalf("detached HEAD item %q = %+v (ok=%v), want disabled", label, item, ok)
 		}
 	}
+}
+
+func TestConflictPreviewInMergeRebaseAndCommitModals(t *testing.T) {
+	vm := sampleViewModel()
+	vm.SelectedWorktree = &vm.SelectedRepo.Worktrees[0]
+	vm.SelectedWorktreePath = vm.SelectedWorktree.Path
+	vm.Branches = []model.BranchInfo{
+		{Name: "develop", FullRef: "refs/heads/develop", IsCurrent: true},
+		{Name: "topic", FullRef: "refs/heads/topic"},
+	}
+	snap := ui.NewSignal(&vm)
+	publish := func(mutate func(*ViewModel)) {
+		next := *snap.Peek()
+		mutate(&next)
+		snap.Set(&next)
+	}
+	var submitted ActionInput
+	var submittedKind ActionKind
+	tester := ui.NewTester(func() {
+		LiveRoot(snap, Actions{
+			CloseActionDialog: func() { publish(func(v *ViewModel) { v.ActionDialog = nil }) },
+			SubmitActionDialog: func(_ uint64, in ActionInput) {
+				if d := snap.Peek().ActionDialog; d != nil {
+					submittedKind = d.Kind
+				}
+				submitted = in
+			},
+		}, nil)
+	}, 960, 600)
+
+	// 1. MergeModal clean diverged merge switches to diverged warning when Fast-Forward Only is picked.
+	publish(func(v *ViewModel) {
+		v.ActionDialog = &ActionDialog{
+			ID:     1,
+			Kind:   ActionMerge,
+			Source: v.Branches[1],
+			Target: v.Branches[0],
+			ConflictCheck: &model.ConflictCheckResult{
+				Status:         model.ConflictCheckClean,
+				CanFastForward: false,
+			},
+		}
+	})
+	tester.Frame()
+	if !tester.HasText("Merge can be done without conflicts") {
+		t.Fatal("MergeModal missing clean conflict preview")
+	}
+	v6Click(t, tester, "Fast-Forward Only")
+	if !tester.HasText("Cannot fast-forward — branches have diverged") {
+		t.Fatal("MergeModal did not update status for FF-Only on diverged branches")
+	}
+
+	// 2. RebaseModal shows conflicting commit + files and submits on click.
+	publish(func(v *ViewModel) {
+		v.ActionDialog = &ActionDialog{
+			ID:     2,
+			Kind:   ActionRebase,
+			Source: v.Branches[0],
+			Target: v.Branches[1],
+			ConflictCheck: &model.ConflictCheckResult{
+				Status:         model.ConflictCheckConflict,
+				CommitCount:    2,
+				ConflictCommit: "abc1234",
+				ConflictFiles:  []string{"app.go", "main.go"},
+			},
+		}
+	})
+	tester.Frame()
+	if !tester.HasText("Rebase will result in conflicts at abc1234 (2 files)") || !tester.HasText("app.go, main.go") {
+		t.Fatal("RebaseModal missing conflict preview text or file list")
+	}
+	v6Click(t, tester, "Rebase")
+	if submittedKind != ActionRebase {
+		t.Fatalf("RebaseModal submit kind = %q, want %q", submittedKind, ActionRebase)
+	}
+
+	// 3. Cherry-Pick modal renders clean status and submits.
+	publish(func(v *ViewModel) {
+		v.ActionDialog = &ActionDialog{
+			ID:     3,
+			Kind:   ActionCherryPick,
+			Commit: model.CommitItem{Hash: "1234567890ab", ShortHash: "1234567", Subject: "Pick me"},
+			ConflictCheck: &model.ConflictCheckResult{
+				Status: model.ConflictCheckClean,
+			},
+		}
+	})
+	tester.Frame()
+	if !tester.HasText("Cherry-pick can be done without conflicts") {
+		t.Fatal("Cherry-Pick modal missing clean conflict preview")
+	}
+	v6Click(t, tester, "Cherry-Pick")
+	if submittedKind != ActionCherryPick {
+		t.Fatalf("Cherry-Pick submit kind = %q, want %q", submittedKind, ActionCherryPick)
+	}
+	_ = submitted
 }
 
 func TestConflictBannerResolveBarAndInProgressStaging(t *testing.T) {

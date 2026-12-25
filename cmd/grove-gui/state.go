@@ -129,7 +129,7 @@ type Controller struct {
 	changesRequest, diffRequest, refRequest, compareRequest                request
 	historyRequest, commitFilesRequest, commitDetailRequest, healthRequest request
 	branchStateRequest, tagsRequest, prefetchRequest                       request
-	stashFilesRequest, tagDetailRequest                                    request
+	stashFilesRequest, tagDetailRequest, conflictCheckRequest              request
 	flowRequest, lfsStatusRequest, lfsFilesRequest, lfsLocksRequest        request
 	authRequest                                                            request
 	askPassSem                                                             chan struct{}
@@ -891,6 +891,10 @@ func (c *Controller) Snapshot() views.ViewModel {
 	vm.SelectedStash = copyPointer(vm.SelectedStash)
 	if d := copyPointer(vm.ActionDialog); d != nil {
 		cloneCommit(&d.Commit)
+		if cc := copyPointer(d.ConflictCheck); cc != nil {
+			cc.ConflictFiles = slices.Clone(cc.ConflictFiles)
+			d.ConflictCheck = cc
+		}
 		vm.ActionDialog = d
 	}
 	vm.OperationState.ConflictFiles = slices.Clone(vm.OperationState.ConflictFiles)
@@ -1137,6 +1141,7 @@ func (c *Controller) Actions() views.Actions {
 		CloseActionDialog: func() {
 			c.change(func() {
 				c.tagDetailRequest.stop()
+				c.conflictCheckRequest.stop()
 				c.vm.ActionDialog = nil
 			})
 		},
@@ -1882,6 +1887,7 @@ func (c *Controller) setHostTargetLocked(hostID string, repo *model.RepoSummary,
 	c.clearDiscardLocked()
 	c.closeHealthLocked()
 	c.closeWorktreeLocked()
+	c.conflictCheckRequest.stop()
 	c.vm.ActionDialog = nil
 	c.closeStashLocked()
 	c.vm.Stashes = nil

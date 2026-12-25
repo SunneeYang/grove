@@ -210,6 +210,9 @@ type ActionKind string
 const (
 	ActionReset          ActionKind = "reset"
 	ActionMerge          ActionKind = "merge"
+	ActionRebase         ActionKind = "rebase"
+	ActionCherryPick     ActionKind = "cherry-pick"
+	ActionRevert         ActionKind = "revert"
 	ActionPush           ActionKind = "push"
 	ActionNewBranch      ActionKind = "new-branch"
 	ActionRenameBranch   ActionKind = "rename-branch"
@@ -227,19 +230,21 @@ const (
 )
 
 type ActionDialog struct {
-	ID                uint64
-	Kind              ActionKind
-	Source            model.BranchInfo
-	Target            model.BranchInfo
-	Branches          []model.BranchInfo
-	Commit            model.CommitItem
-	Stash             model.StashItem
-	Tag               model.TagInfo
-	FlowKind          model.GitFlowKind
-	FlowName          string
-	Base, File, Error string
-	WorktreePath      string
-	Unmerged          bool
+	ID                   uint64
+	Kind                 ActionKind
+	Source               model.BranchInfo
+	Target               model.BranchInfo
+	Branches             []model.BranchInfo
+	Commit               model.CommitItem
+	Stash                model.StashItem
+	Tag                  model.TagInfo
+	FlowKind             model.GitFlowKind
+	FlowName             string
+	Base, File, Error    string
+	WorktreePath         string
+	Unmerged             bool
+	ConflictCheckLoading bool
+	ConflictCheck        *model.ConflictCheckResult
 }
 
 type ActionInput struct {

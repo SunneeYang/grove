@@ -27,6 +27,7 @@ type Controller struct {
 	stopWrite, historyCancel context.CancelFunc
 	detailCancel             context.CancelFunc
 	headMsgCancel            context.CancelFunc
+	conflictCancel           context.CancelFunc
 	foreground               context.Context
 	stopForeground           context.CancelFunc
 	stopEdit                 context.CancelFunc
@@ -48,6 +49,7 @@ type Controller struct {
 	watchID                  uint64
 	fileID, historyID        uint64
 	detailID, headMsgID      uint64
+	conflictID               uint64
 	loadingGraph             bool
 	loadingDetail            bool
 	graphReady               bool
@@ -163,17 +165,21 @@ func (c *Controller) invalidate() {
 	if c.headMsgCancel != nil {
 		c.headMsgCancel()
 	}
+	if c.conflictCancel != nil {
+		c.conflictCancel()
+	}
 	if c.readCancel != nil {
 		c.readCancel()
 	}
 	if c.fileCancel != nil {
 		c.fileCancel()
 	}
-	c.fileID, c.historyID, c.detailID, c.headMsgID, c.watchID = c.next(), c.next(), c.next(), c.next(), c.next()
+	c.fileID, c.historyID, c.detailID, c.headMsgID, c.conflictID, c.watchID = c.next(), c.next(), c.next(), c.next(), c.next(), c.next()
 	c.loadingGraph, c.loadingDetail = false, false
 	s.Target.Version = c.next()
 	s.Loading, s.LoadingDiff, s.LoadingHistory = false, false, false
 	s.LoadingCommitSHA = ""
+	s.ConflictCheckRequest, s.ConflictCheck, s.ConflictCheckLoading = nil, nil, false
 	s.CanWrite, s.CanPush, s.CanAmend = false, false, false
 	c.cancelPrompt()
 }

@@ -58,7 +58,7 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 		mode := ui.NewSignal(model.ResetMixed)
 		render = func(p theme.Palette) { ResetModal(p, read, d, mode, closeDialog, submit) }
 	case ActionMerge:
-		width, capPx = 460, 500
+		width, capPx = 460, 560
 		strategy := ui.NewSignal(initial.defaultMergeStrategy())
 		onEnter = func() {
 			vm := read()
@@ -68,6 +68,24 @@ func actionModal(read func() *ViewModel, palette func() theme.Palette, act Actio
 			}
 		}
 		render = func(p theme.Palette) { MergeModal(p, read, d, strategy, closeDialog, submit) }
+	case ActionRebase:
+		width, capPx = 460, 440
+		onEnter = func() {
+			vm := read()
+			_, _, _, blocked := rebaseModalState(vm, d.Source)
+			if !actionsBlocked(vm) && !blocked {
+				submit(ActionInput{})
+			}
+		}
+		render = func(p theme.Palette) { RebaseModal(p, read, d, closeDialog, submit) }
+	case ActionCherryPick, ActionRevert:
+		width, capPx = 448, 400
+		onEnter = func() {
+			if !actionsBlocked(read()) {
+				submit(ActionInput{})
+			}
+		}
+		render = func(p theme.Palette) { CommitOpModal(p, read, d, closeDialog, submit) }
 	case ActionPush:
 		width, capPx = 460, 480
 		preferred := cmp.Or(d.Target.FullRef, d.Target.Name)
@@ -358,6 +376,67 @@ func dialogCallout(p theme.Palette, tone dialogTone, message string) {
 		vecWarnTriangle(fg)
 		ui.Text(message).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(textColor))
 	})
+}
+
+func conflictCheckStatus(p theme.Palette, kind model.ConflictCheckKind, strategy model.MergeStrategy, d *ActionDialog) {
+	var loading bool
+	var res *model.ConflictCheckResult
+	if d != nil {
+		loading = d.ConflictCheckLoading
+		res = d.ConflictCheck
+	}
+	summary := app.SummarizeConflictCheck(kind, strategy, loading, res)
+	switch summary.Tone {
+	case app.ConflictToneLoading:
+		ui.Row().Style(
+			s.Width(s.Fill), s.Padding(7, 10), s.Gap(8), s.Align(s.Center), s.Radius(8),
+			s.Background(p.BgControl), s.BorderWidth(1), s.BorderColor(p.BorderHairline),
+		).Children(func() {
+			vecCircle(false, p.TextMuted)
+			ui.Text(summary.Text).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption), s.TextColor(p.TextMuted))
+		})
+	case app.ConflictToneClean:
+		bg, border := p.HealthOK.Alpha(0.10), p.HealthOK.Alpha(0.28)
+		textColor := p.TextPrimary
+		if !p.Dark {
+			bg, border = p.HealthOK.Alpha(0.08), p.HealthOK.Alpha(0.26)
+		}
+		ui.Row().Style(
+			s.Width(s.Fill), s.Padding(8, 11), s.Gap(8), s.Align(s.Center), s.Radius(8),
+			s.Background(bg), s.BorderWidth(1), s.BorderColor(border),
+		).Children(func() {
+			vecCheckCircle(p.HealthOK)
+			ui.Text(summary.Text).Style(s.Grow(1), s.MinWidth(0), s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(textColor))
+		})
+	case app.ConflictToneWarn:
+		fg, bg, border := dialogToneColors(p, toneWarn)
+		textColor := fg
+		if !p.Dark {
+			textColor = p.BannerWarnText
+			bg, border = p.BannerWarnBg, p.BannerWarnBorder
+		}
+		row := ui.Row().Style(
+			s.Width(s.Fill), s.Padding(9, 12), s.Gap(8), s.Align(s.Start), s.Radius(8),
+			s.Background(bg), s.BorderWidth(1), s.BorderColor(border),
+		)
+		if summary.Tooltip != "" {
+			row.Tooltip(summary.Tooltip)
+		}
+		row.Children(func() {
+			ui.Box().Style(s.Padding(1, 0, 0, 0), s.NoShrink(true)).Children(func() {
+				vecWarnTriangle(fg)
+			})
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+				ui.Text(summary.Text).Style(s.Width(s.Fill), s.FontSize(p.FontCaption), s.FontWeight(s.Medium), s.TextColor(textColor))
+				if files := app.FormatConflictFilesInline(summary.Files, 3); files != "" {
+					ui.Text(files).Style(s.Width(s.Fill), s.Font(theme.FontMono), s.FontSize(p.FontMonoMeta),
+						s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"))
+				}
+			})
+		})
+	case app.ConflictToneNeutral:
+		dialogNote(p, summary.Text)
+	}
 }
 
 func checkoutDialog(p theme.Palette, read func() *ViewModel, act Actions, d ActionDialog, reapply *ui.Signal[bool], selectedBranch *ui.Signal[string], closeDialog func(), submit func(ActionInput)) {
@@ -845,7 +924,11 @@ func MergeModal(p theme.Palette, read func() *ViewModel, d ActionDialog, strateg
 			}
 		}).Style(s.Direction(s.Vertical), s.Gap(6))
 		ui.Dynamic(func() {
-			cur, held, needsSwitch, blocked := mergeModalState(read(), d.Target, strategy.Get())
+			latest := read()
+			cur, held, needsSwitch, blocked := mergeModalState(latest, d.Target, strategy.Get())
+			if !d.Target.IsRemote && held == "" {
+				conflictCheckStatus(p, model.ConflictCheckMerge, strategy.Get(), latest.ActionDialog)
+			}
 			switch {
 			case d.Target.IsRemote:
 				dialogCallout(p, toneWarn, "Cannot merge into a remote-tracking branch.")
@@ -874,6 +957,131 @@ func MergeModal(p theme.Palette, read func() *ViewModel, d ActionDialog, strateg
 		}
 		btn := modalActionButton(p, label, BtnPrimary, actionsBlocked(vm) || blocked, func() {
 			submit(ActionInput{MergeStrategy: mode})
+		})
+		if initialFocus {
+			initialFocus = false
+			btn.AutoFocus()
+		}
+	})
+}
+
+func rebaseModalState(vm *ViewModel, source model.BranchInfo) (current, held string, needsSwitch, blocked bool) {
+	current = checkedOutBranch(*vm)
+	held = branchWorktree(*vm, source)
+	dirty := len(vm.Changes) != 0 || checkedOutDirty(*vm)
+	needsSwitch = source.Name != "" && source.Name != current
+	blocked = source.IsRemote || held != "" || (needsSwitch && dirty)
+	return current, held, needsSwitch, blocked
+}
+
+func RebaseModal(p theme.Palette, read func() *ViewModel, d ActionDialog, closeDialog func(), submit func(ActionInput)) {
+	dialogHeader(p, "Rebase", "", toneAccent, vecRebase, false, closeDialog)
+	dialogBody(p, read, true, func() {
+		vm := read()
+		current := checkedOutBranch(*vm)
+		labelWidth := max(44, p.FontCaption*4.2)
+		dialogTargetCard(p, func() {
+			row := func(label string, b model.BranchInfo, accent bool, badge string) {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Text(label).Style(s.Width(labelWidth), s.NoShrink(true), s.FontSize(p.FontCaption), s.FontWeight(s.Medium),
+						s.TextColor(p.TextMuted), s.SingleLine(true))
+					iconColor := p.TextSecondary
+					if accent {
+						iconColor = p.Accent
+					}
+					vecBranch(iconColor)
+					ui.Text(b.Name).Tooltip(b.Name).Style(s.Grow(1), s.MinWidth(0), s.Font(theme.FontMono), s.FontSize(p.FontBodySm),
+						s.FontWeight(s.Semibold), s.TextColor(p.TextPrimary), s.SingleLine(true), s.Ellipsis("…"))
+					if badge != "" {
+						bg := p.BgControl
+						if accent {
+							bg = p.AccentSubtle
+						}
+						Badge(p, badge, iconColor, bg)
+					}
+				})
+			}
+			srcBadge, ontoBadge := "", ""
+			if d.Source.Name != "" && d.Source.Name == current {
+				srcBadge = "current"
+			}
+			if d.Target.IsRemote {
+				ontoBadge = "remote"
+			} else if d.Target.Name != "" && d.Target.Name == current {
+				ontoBadge = "current"
+			}
+			row("Rebase", d.Source, true, srcBadge)
+			row("Onto", d.Target, false, ontoBadge)
+		})
+		ui.Dynamic(func() {
+			latest := read()
+			_, held, needsSwitch, blocked := rebaseModalState(latest, d.Source)
+			if !d.Source.IsRemote && held == "" {
+				conflictCheckStatus(p, model.ConflictCheckRebase, "", latest.ActionDialog)
+			}
+			switch {
+			case d.Source.IsRemote:
+				dialogCallout(p, toneWarn, "Cannot rebase a remote-tracking branch.")
+			case held != "":
+				dialogCallout(p, toneWarn, "Branch '"+d.Source.Name+"' is checked out in "+remotepath.Base(held)+".")
+			case blocked:
+				dialogCallout(p, toneWarn, "Working tree has uncommitted changes — commit or stash before switching to '"+d.Source.Name+"'.")
+			case needsSwitch:
+				dialogNote(p, "Grove will switch to '"+d.Source.Name+"' before rebasing.")
+			}
+		})
+	})
+	initialFocus := true
+	actionFooter(p, closeDialog, func() {
+		vm := read()
+		_, _, _, blocked := rebaseModalState(vm, d.Source)
+		btn := modalActionButton(p, "Rebase", BtnPrimary, actionsBlocked(vm) || blocked, func() {
+			submit(ActionInput{})
+		})
+		if initialFocus {
+			initialFocus = false
+			btn.AutoFocus()
+		}
+	})
+}
+
+func CommitOpModal(p theme.Palette, read func() *ViewModel, d ActionDialog, closeDialog func(), submit func(ActionInput)) {
+	isRevert := d.Kind == ActionRevert
+	title, btnLabel, tone, icon, checkKind := "Cherry-Pick Commit", "Cherry-Pick", toneAccent, vecAllCommits, model.ConflictCheckCherryPick
+	if isRevert {
+		title, btnLabel, tone, icon, checkKind = "Revert Commit", "Revert", toneWarn, vecReset, model.ConflictCheckRevert
+	}
+	hash := cmp.Or(commitShortHash(d.Commit), shortHash(d.Base, 7))
+	current := cmp.Or(checkedOutBranch(*ui.Untrack(read)), "HEAD")
+	dialogHeader(p, title, "on "+current, tone, icon, false, closeDialog)
+	dialogBody(p, read, true, func() {
+		dialogTargetCard(p, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				telemetryNum(p, hash, p.Accent)
+				if d.Commit.Author != "" {
+					ui.Spacer()
+					ui.Text(d.Commit.Author+" · "+fullHistoryDate(d.Commit.Date)).Style(s.FontSize(p.FontCaption), s.TextColor(p.TextMuted),
+						s.SingleLine(true), s.Ellipsis("…"))
+				}
+			})
+			if d.Commit.Subject != "" {
+				ui.Text(d.Commit.Subject).Style(s.FontSize(p.FontBodySm), s.FontWeight(s.Medium), s.TextColor(p.TextPrimary),
+					s.SingleLine(true), s.Ellipsis("…"))
+			}
+		})
+		ui.Dynamic(func() {
+			conflictCheckStatus(p, checkKind, "", read().ActionDialog)
+		})
+		if isRevert {
+			dialogNote(p, "Creates a new commit on '"+current+"' that undoes the changes from "+hash+".")
+		} else {
+			dialogNote(p, "Applies the changes from "+hash+" onto '"+current+"'.")
+		}
+	})
+	initialFocus := true
+	actionFooter(p, closeDialog, func() {
+		btn := modalActionButton(p, btnLabel, BtnPrimary, actionsBlocked(read()), func() {
+			submit(ActionInput{})
 		})
 		if initialFocus {
 			initialFocus = false

@@ -334,6 +334,14 @@ func TestE2ERemoteServicesOverPipeAndPeerMTLS(t *testing.T) {
 			if _, err := env.svc.Branch.Switch(ctx, env.repo, "main"); err != nil {
 				t.Fatalf("Switch main: %v", err)
 			}
+			checkRes, err := env.svc.Branch.CheckConflicts(ctx, env.repo, model.ConflictCheckRequest{
+				Kind:      model.ConflictCheckMerge,
+				SourceRef: "unmerged-feat",
+				TargetRef: "main",
+			})
+			if err != nil || checkRes.Status != model.ConflictCheckClean || !checkRes.CanFastForward {
+				t.Fatalf("CheckConflicts over RPC = %+v, err=%v", checkRes, err)
+			}
 			if _, err := env.svc.Branch.DeleteBranch(ctx, env.repo, "unmerged-feat", false, ""); !errors.Is(err, branch.ErrBranchNotMerged) {
 				t.Fatalf("DeleteBranch(force=false) = %v, want ErrBranchNotMerged", err)
 			}

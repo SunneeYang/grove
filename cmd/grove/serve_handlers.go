@@ -148,6 +148,8 @@ func (s *serveServer) dispatch(ctx context.Context, method string, rawParams jso
 		return s.handleBranchMerge(ctx, rawParams)
 	case "branch.rebase":
 		return s.handleBranchRebase(ctx, rawParams)
+	case "branch.checkConflicts":
+		return s.handleBranchCheckConflicts(ctx, rawParams)
 	case "branch.fastForward":
 		return s.handleBranchFastForward(ctx, rawParams)
 	case "branch.pull":
@@ -2562,6 +2564,33 @@ func (s *serveServer) handleBranchRebase(ctx context.Context, raw json.RawMessag
 		res, err = svc.Branch.Rebase(ctx, p.RepoPath, p.Onto)
 	}
 	return branchOpResponse(res, err)
+}
+
+func (s *serveServer) handleBranchCheckConflicts(ctx context.Context, raw json.RawMessage) (any, error) {
+	p, err := decodeParams[struct {
+		HostID     string                  `json:"hostId"`
+		RepoPath   string                  `json:"repoPath"`
+		Kind       model.ConflictCheckKind `json:"kind"`
+		SourceRef  string                  `json:"sourceRef"`
+		TargetRef  string                  `json:"targetRef"`
+		CommitHash string                  `json:"commitHash"`
+	}](raw)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(p.RepoPath) == "" || strings.TrimSpace(string(p.Kind)) == "" {
+		return nil, invalidParams("repoPath and kind are required")
+	}
+	svc, _, err := s.servicesForHost(p.HostID)
+	if err != nil {
+		return nil, err
+	}
+	return svc.Branch.CheckConflicts(ctx, p.RepoPath, model.ConflictCheckRequest{
+		Kind:       p.Kind,
+		SourceRef:  strings.TrimSpace(p.SourceRef),
+		TargetRef:  strings.TrimSpace(p.TargetRef),
+		CommitHash: strings.TrimSpace(p.CommitHash),
+	})
 }
 
 func (s *serveServer) handleBranchFastForward(ctx context.Context, raw json.RawMessage) (any, error) {

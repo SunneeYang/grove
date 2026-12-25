@@ -1853,6 +1853,15 @@ func renderCommitOpConfirmSheet(p theme.Palette, st *UIState, state mobile.State
 		btnLabel = "Revert · " + hostName
 	}
 	ui.Text(desc).Style(s.FontSize(13), s.TextColor(p.TextSecondary))
+	if op == "cherry-pick" || op == "revert" {
+		checkKind := model.ConflictCheckCherryPick
+		if op == "revert" {
+			checkKind = model.ConflictCheckRevert
+		}
+		if req := state.ConflictCheckRequest; req != nil && req.Kind == checkKind && req.CommitHash == sha {
+			renderMobileConflictBanner(p, checkKind, "", state.ConflictCheckLoading, state.ConflictCheck)
+		}
+	}
 	dirty := len(state.Changes) > 0
 	if dirty {
 		ui.Text("Commit or stash your changes first.").Style(
@@ -1879,6 +1888,42 @@ func renderCommitOpConfirmSheet(p theme.Palette, st *UIState, state mobile.State
 		st.CloseAllSheets()
 	}).Style(s.Width(s.Fill))
 	secondaryBtn(p, "Cancel", false, st.PopSheet).Style(s.Width(s.Fill))
+}
+
+func renderMobileConflictBanner(p theme.Palette, kind model.ConflictCheckKind, strategy model.MergeStrategy, loading bool, res *model.ConflictCheckResult) {
+	summary := app.SummarizeConflictCheck(kind, strategy, loading, res)
+	switch summary.Tone {
+	case app.ConflictToneLoading:
+		ui.Row().Style(
+			s.Width(s.Fill), s.Padding(8, 10), s.Gap(8), s.Align(s.Center), s.Radius(8),
+			s.Background(p.BgControl), s.BorderWidth(1), s.BorderColor(p.BorderHairline),
+		).Children(func() {
+			ui.Text(summary.Text).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(p.TextMuted))
+		})
+	case app.ConflictToneClean:
+		ui.Row().Style(
+			s.Width(s.Fill), s.Padding(8, 10), s.Gap(8), s.Align(s.Center), s.Radius(8),
+			s.Background(p.HealthOK.Alpha(0.10)), s.BorderWidth(1), s.BorderColor(p.HealthOK.Alpha(0.28)),
+		).Children(func() {
+			icCheckCircle.at(14, p.HealthOK)
+			ui.Text(summary.Text).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(p.TextPrimary))
+		})
+	case app.ConflictToneWarn:
+		ui.Row().Style(
+			s.Width(s.Fill), s.Padding(8, 10), s.Gap(8), s.Align(s.Start), s.Radius(8),
+			s.Background(p.BannerWarnBg), s.BorderWidth(1), s.BorderColor(p.BannerWarnBorder),
+		).Children(func() {
+			icWarn.at(14, p.BannerWarnText)
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+				ui.Text(summary.Text).Style(s.Width(s.Fill), s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(p.BannerWarnText))
+				if files := app.FormatConflictFilesInline(summary.Files, 3); files != "" {
+					ui.Text(files).Style(s.Width(s.Fill), s.Font(theme.FontMono), s.FontSize(11), s.TextColor(p.TextSecondary), s.SingleLine(true), s.Ellipsis("…"))
+				}
+			})
+		})
+	case app.ConflictToneNeutral:
+		ui.Text(summary.Text).Style(s.FontSize(12), s.TextColor(p.TextMuted))
+	}
 }
 
 func renderRemoveWorktreeConfirmSheet(p theme.Palette, read func() mobile.State, st *UIState, state mobile.State, act mobile.Actions, hooks PlatformHooks) {

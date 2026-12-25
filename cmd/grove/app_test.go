@@ -793,6 +793,7 @@ func TestTUILazygitAlignedDefaults(t *testing.T) {
 	if m.dialog == nil || m.dialog.title != "Revert Commit" {
 		t.Fatalf("t in graph dialog = %+v", m.dialog)
 	}
+	assertContains(t, ansi.Strip(m.View()), "Revert can be done without conflicts")
 	keys(t, m, "esc")
 
 	// Local Changes: a toggles stage/unstage all, A opens prefilled Amend, ` toggles tree/flat.
@@ -829,6 +830,12 @@ func TestTUILazygitAlignedDefaults(t *testing.T) {
 	if m.dialog == nil || m.dialog.title != "Rebase Branch" {
 		t.Fatalf("r in refs dialog = %+v", m.dialog)
 	}
+	assertContains(t, ansi.Strip(m.View()), "Already up to date")
+	keys(t, m, "esc", "M")
+	if m.dialog == nil || m.dialog.title != "Merge Branch" {
+		t.Fatalf("M in refs dialog = %+v", m.dialog)
+	}
+	assertContains(t, ansi.Strip(m.View()), "Already up to date")
 	keys(t, m, "esc", "ctrl+r")
 	if len(m.repos) == 0 {
 		t.Fatal("Ctrl+R rescan left no repositories")

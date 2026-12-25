@@ -106,6 +106,11 @@ export const SearchIcon = makeLineIcon(
   'M9 5.5 A3.5 3.5 0 1 1 2 5.5 A3.5 3.5 0 1 1 9 5.5 Z M8 8 L11.5 11.5',
 );
 export const CheckIcon = makeLineIcon(10, 10, 'M1.5 5.2 L3.8 7.5 L8.6 2.8');
+export const CheckCircleIcon = makeLineIcon(
+  13,
+  13,
+  'M6.5 1.5 A5 5 0 1 0 6.5 11.5 A5 5 0 1 0 6.5 1.5 M4.1 6.6 L5.8 8.3 L9.1 4.9',
+);
 export const CloseIcon = makeLineIcon(10, 10, 'M2 2 L8 8 M8 2 L2 8');
 export const WarnTriangleIcon = makeLineIcon(
   12,

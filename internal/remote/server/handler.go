@@ -1947,6 +1947,18 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		res, err := svc.Branch.RebaseBranchOnto(ctx, resolved, p.SourceLocalBranch, p.OntoRef)
 		return wrapBranchOp(res, err), nil
 	})
+	wrap(MethodBranchCheckConflicts, func(ctx context.Context, req *rpc.Request) (any, error) {
+		p, err := decodeParams[CheckConflictsReq](req)
+		if err != nil {
+			return nil, err
+		}
+		resolved, err := s.allowRepo(p.RepoPath)
+		if err != nil {
+			return nil, err
+		}
+		svc, _, _ := s.current()
+		return svc.Branch.CheckConflicts(ctx, resolved, p.Request)
+	})
 	wrap(MethodBranchContinueOperation, func(ctx context.Context, req *rpc.Request) (any, error) {
 		p, err := decodeParams[RepoPathReq](req)
 		if err != nil {

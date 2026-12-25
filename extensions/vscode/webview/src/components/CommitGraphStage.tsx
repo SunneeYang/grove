@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { BranchIcon, ExternalIcon, SearchIcon } from '../icons/GroveIcons';
+import { AllCommitsIcon, BranchIcon, CloseIcon, ExternalIcon, SearchIcon } from '../icons/GroveIcons';
 import { DiffLensRouter } from '../lenses/DiffLensRouter';
 import {
   getWorkbenchState,
@@ -18,10 +18,12 @@ import {
   type BranchInfo,
   type CommitGraphRow,
   type CommitItem,
+  type ConflictCheckResult,
   type FileChange,
   type TableReloadOptions,
 } from '../types';
 import { getBranchOpConflict, isAbortError, notify, openWorkingFile, rpc } from '../vscodeApi';
+import { ConflictPreviewBanner } from './ConflictPreviewBanner';
 import { ratioToPercent, SplitResizer } from './SplitResizer';
 import { useDismiss, useFocusTrap } from './useDismiss';
 
@@ -170,21 +172,61 @@ export function CommitGraphStage({
   const [reapplyAfterSwitch, setReapplyAfterSwitch] = useState(
     () => getWorkbenchState().stashSwitchReapply,
   );
+  const [cherryPickPrompt, setCherryPickPrompt] = useState<{
+    commit: CommitItem;
+    repoPath: string;
+    contextKey: string;
+  } | null>(null);
+  const [cherryPickCheckLoading, setCherryPickCheckLoading] = useState(false);
+  const [cherryPickCheckResult, setCherryPickCheckResult] = useState<ConflictCheckResult | null>(null);
+  const [cherryPickBusy, setCherryPickBusy] = useState(false);
 
   const listRef = useRef<HTMLDivElement>(null);
   const checkoutPromptRef = useRef<HTMLDivElement>(null);
   const stashSwitchPromptRef = useRef<HTMLDivElement>(null);
+  const cherryPickPromptRef = useRef<HTMLDivElement>(null);
   const splitVRef = useRef<HTMLDivElement>(null);
 
   useDismiss(Boolean(checkoutPrompt), () => setCheckoutPrompt(null));
   useFocusTrap(Boolean(checkoutPrompt), checkoutPromptRef);
   useDismiss(Boolean(stashSwitchPrompt), () => setStashSwitchPrompt(null));
   useFocusTrap(Boolean(stashSwitchPrompt), stashSwitchPromptRef);
+  useDismiss(Boolean(cherryPickPrompt), () => setCherryPickPrompt(null));
+  useFocusTrap(Boolean(cherryPickPrompt), cherryPickPromptRef);
 
   useEffect(() => {
     setCheckoutPrompt(null);
     setStashSwitchPrompt(null);
+    setCherryPickPrompt(null);
   }, [hostId, repoPath]);
+
+  useEffect(() => {
+    if (!cherryPickPrompt) return;
+    let cancelled = false;
+    setCherryPickBusy(false);
+    setCherryPickCheckLoading(true);
+    setCherryPickCheckResult(null);
+    rpc<ConflictCheckResult>('branch.checkConflicts', {
+      repoPath: cherryPickPrompt.repoPath,
+      kind: 'cherry-pick',
+      commitHash: cherryPickPrompt.commit.Hash,
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setCherryPickCheckLoading(false);
+          setCherryPickCheckResult(res ?? null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCherryPickCheckLoading(false);
+          setCherryPickCheckResult(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [cherryPickPrompt]);
   const topPaneRef = useRef<HTMLDivElement>(null);
   const detailSplitRef = useRef<HTMLDivElement>(null);
   const filesPaneRef = useRef<HTMLDivElement>(null);
@@ -627,9 +669,28 @@ export function CommitGraphStage({
     }
   }
 
-  async function handleCherryPick(commit: CommitItem) {
+  function openCherryPick(commit: CommitItem) {
+    if (!repoPath) return;
+    setCherryPickPrompt({
+      commit,
+      repoPath,
+      contextKey: makeContextKey(hostId, repoPath),
+    });
+  }
+
+  async function confirmCherryPick() {
+    if (!cherryPickPrompt || cherryPickBusy) return;
+    const { commit, repoPath: targetRepo, contextKey } = cherryPickPrompt;
+    const cur = getWorkbenchState();
+    if (makeContextKey(cur.hostId, cur.repoPath, cur.worktreePath) !== contextKey) {
+      notify('warn', 'Repository changed — cancelled cherry-pick');
+      setCherryPickPrompt(null);
+      return;
+    }
+    setCherryPickBusy(true);
     try {
-      const res = await rpc('branch.cherryPick', { repoPath, commitHash: commit.Hash });
+      const res = await rpc('branch.cherryPick', { repoPath: targetRepo, commitHash: commit.Hash });
+      setCherryPickPrompt(null);
       const conflict = getBranchOpConflict(res);
       if (conflict) {
         notify('warn', `Cherry-pick ${commit.ShortHash} paused with merge conflicts`, conflict.detail);
@@ -644,8 +705,11 @@ export function CommitGraphStage({
       }
       onRefresh();
     } catch (err) {
+      setCherryPickPrompt(null);
       notify('error', 'Cherry-pick failed', err instanceof Error ? err.message : String(err));
       onRefresh();
+    } finally {
+      setCherryPickBusy(false);
     }
   }
 
@@ -875,7 +939,7 @@ export function CommitGraphStage({
                 <button
                   type="button"
                   className="g-toolbar-btn"
-                  onClick={() => handleCherryPick(selectedCommit)}
+                  onClick={() => openCherryPick(selectedCommit)}
                 >
                   Cherry-Pick
                 </button>
@@ -1170,6 +1234,90 @@ export function CommitGraphStage({
                     {confirmLabel}
                   </button>
                 </div>
+              </div>
+            </div>
+          </div>
+        );
+      })() : null}
+
+      {/* Cherry-Pick Confirmation Modal */}
+      {cherryPickPrompt ? (() => {
+        const currentBranchName =
+          (snapshot?.Branches ?? []).find((b) => !b.IsRemote && b.IsCurrent)?.Name || 'HEAD';
+        const short = cherryPickPrompt.commit.ShortHash || cherryPickPrompt.commit.Hash.slice(0, 7);
+        return (
+          <div
+            className="g-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Cherry-Pick Commit"
+            onClick={() => setCherryPickPrompt(null)}
+          >
+            <div
+              ref={cherryPickPromptRef}
+              className="g-modal g-push-modal"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="g-push-header">
+                <div className="g-push-icon">
+                  <AllCommitsIcon size={13} />
+                </div>
+                <div className="g-push-title-group">
+                  <div className="g-push-title">Cherry-Pick Commit</div>
+                </div>
+                <span className="g-badge g-badge--pine g-mono">on {currentBranchName}</span>
+                <button
+                  type="button"
+                  className="g-icon-btn"
+                  aria-label="Close"
+                  onClick={() => setCherryPickPrompt(null)}
+                >
+                  <CloseIcon size={11} />
+                </button>
+              </div>
+              <div className="g-push-body">
+                <div className="g-push-route" style={{ padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span className="g-badge g-badge--pine g-mono">{short}</span>
+                    {cherryPickPrompt.commit.Author ? (
+                      <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--g-fg-3)' }}>
+                        {cherryPickPrompt.commit.Author}
+                      </span>
+                    ) : null}
+                  </div>
+                  {cherryPickPrompt.commit.Subject ? (
+                    <span className="g-truncate" style={{ fontSize: 12, fontWeight: 500 }}>
+                      {cherryPickPrompt.commit.Subject}
+                    </span>
+                  ) : null}
+                </div>
+
+                <ConflictPreviewBanner
+                  kind="cherry-pick"
+                  loading={cherryPickCheckLoading}
+                  result={cherryPickCheckResult}
+                />
+
+                <div className="g-push-note">
+                  Applies the changes from {short} onto &apos;{currentBranchName}&apos;.
+                </div>
+              </div>
+              <div className="g-modal-footer g-push-footer">
+                <button
+                  type="button"
+                  className="g-btn-secondary"
+                  onClick={() => setCherryPickPrompt(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="g-btn-primary"
+                  disabled={cherryPickBusy}
+                  onClick={confirmCherryPick}
+                >
+                  {cherryPickBusy ? 'Cherry-picking…' : 'Cherry-Pick'}
+                </button>
               </div>
             </div>
           </div>

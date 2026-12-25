@@ -872,11 +872,18 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
                       className="g-menu-item"
                       onClick={() => {
                         setContextMenu(null);
-                        runBranchOp('Merge', 'branch.merge', { repoPath, source: b.Name }, `'${b.Name}'`);
+                        patchWorkbenchState({
+                          mergeRebaseDialog: {
+                            mode: 'merge',
+                            source: b.Name,
+                            target: currentBranch?.Name || 'HEAD',
+                            sourceIsRemote: b.IsRemote,
+                          },
+                        });
                       }}
                     >
                       <MergeIcon size={12} />
-                      <span>Merge into {currentBranch?.Name || 'HEAD'}</span>
+                      <span>Merge into {currentBranch?.Name || 'HEAD'}…</span>
                     </button>
                     <button
                       type="button"
@@ -884,11 +891,18 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
                       className="g-menu-item"
                       onClick={() => {
                         setContextMenu(null);
-                        runBranchOp('Rebase', 'branch.rebase', { repoPath, onto: b.Name }, `'${b.Name}'`);
+                        patchWorkbenchState({
+                          mergeRebaseDialog: {
+                            mode: 'rebase',
+                            source: currentBranch?.Name || 'HEAD',
+                            target: b.Name,
+                            targetIsRemote: b.IsRemote,
+                          },
+                        });
                       }}
                     >
                       <RebaseIcon size={12} />
-                      <span>Rebase onto {b.Name}</span>
+                      <span>Rebase onto {b.Name}…</span>
                     </button>
                     <button
                       type="button"
@@ -1054,12 +1068,14 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
                       notify('warn', 'Repository changed — cancelled merge');
                       return;
                     }
-                    runBranchOp(
-                      'Merge',
-                      'branch.merge',
-                      { repoPath, source, target },
-                      `'${source}' into '${target}'`,
-                    );
+                    patchWorkbenchState({
+                      mergeRebaseDialog: {
+                        mode: 'merge',
+                        source,
+                        target,
+                        useExplicitTarget: true,
+                      },
+                    });
                   }}
                 >
                   <MergeIcon size={12} />
@@ -1078,12 +1094,14 @@ export function RepoNavigator({ onRefresh }: RepoNavigatorProps) {
                       notify('warn', 'Repository changed — cancelled rebase');
                       return;
                     }
-                    runBranchOp(
-                      'Rebase',
-                      'branch.rebase',
-                      { repoPath, branch: source, onto: target },
-                      `'${source}' onto '${target}'`,
-                    );
+                    patchWorkbenchState({
+                      mergeRebaseDialog: {
+                        mode: 'rebase',
+                        source,
+                        target,
+                        useExplicitTarget: true,
+                      },
+                    });
                   }}
                 >
                   <RebaseIcon size={12} />

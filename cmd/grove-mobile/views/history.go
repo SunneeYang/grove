@@ -400,6 +400,12 @@ func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobi
 					st.SheetCommitSHA = c.Hash
 					st.SheetCommitOp = "cherry-pick"
 					st.SheetCommitBranches = nil
+					if act.CheckConflicts != nil {
+						act.CheckConflicts(state.Target, model.ConflictCheckRequest{
+							Kind:       model.ConflictCheckCherryPick,
+							CommitHash: c.Hash,
+						})
+					}
 					st.OpenSheet(SheetCommitOpConfirm, state.Target)
 				})
 				commitActionChip(p, "Revert", writeDisabled, func() {
@@ -407,6 +413,12 @@ func commitDetailView(p theme.Palette, st *UIState, state mobile.State, act mobi
 					st.SheetCommitSHA = c.Hash
 					st.SheetCommitOp = "revert"
 					st.SheetCommitBranches = nil
+					if act.CheckConflicts != nil {
+						act.CheckConflicts(state.Target, model.ConflictCheckRequest{
+							Kind:       model.ConflictCheckRevert,
+							CommitHash: c.Hash,
+						})
+					}
 					st.OpenSheet(SheetCommitOpConfirm, state.Target)
 				})
 			})

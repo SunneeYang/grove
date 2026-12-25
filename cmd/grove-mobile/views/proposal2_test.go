@@ -284,25 +284,31 @@ func TestProposal2_3_HistoryFilterCommitDetailActionsAndHistoryDiffStepper(t *te
 		t.Fatalf("branch-tip checkout: switchedTo=%q checkedOut=%q", switchedTo, checkedOut)
 	}
 
-	// Checkout on a non-branch commit (tag-only) still confirms detached HEAD; Cherry-Pick & Revert unchanged.
+	// Checkout on a non-branch commit (tag-only) still confirms detached HEAD; Cherry-Pick & Revert show conflict preview.
 	cTag := s0.Graph[2]
 	sTag := sig.Peek()
 	sTag.Commit = &cTag
+	sTag.ConflictCheckRequest = &model.ConflictCheckRequest{Kind: model.ConflictCheckCherryPick, CommitHash: cTag.Hash}
+	sTag.ConflictCheck = &model.ConflictCheckResult{Status: model.ConflictCheckClean}
 	sig.Set(sTag)
 	tt.Frame()
 	for _, tc := range []struct {
 		chip    string
 		confirm string
+		preview string
 		got     *string
 	}{
-		{"Checkout", "Check Out · MacBook Pro", &checkedOut},
-		{"Cherry-Pick", "Cherry-pick · MacBook Pro", &cherryPick},
-		{"Revert", "Revert · MacBook Pro", &reverted},
+		{"Checkout", "Check Out · MacBook Pro", "", &checkedOut},
+		{"Cherry-Pick", "Cherry-pick · MacBook Pro", "Cherry-pick can be done without conflicts", &cherryPick},
+		{"Revert", "Revert · MacBook Pro", "", &reverted},
 	} {
 		if err := tt.Click(tc.chip); err != nil {
 			t.Fatalf("click %s: %v", tc.chip, err)
 		}
 		tt.Frame()
+		if tc.preview != "" && !tt.HasText(tc.preview) {
+			t.Fatalf("%s sheet missing conflict preview %q", tc.chip, tc.preview)
+		}
 		if err := tt.Click(tc.confirm); err != nil {
 			t.Fatalf("confirm %s: %v", tc.chip, err)
 		}

@@ -437,9 +437,17 @@ func TestPeerCommitActions(t *testing.T) {
 		t.Fatalf("CheckoutCommit failed: detached=%v head=%s canPush=%v", s.Repo.Detached, s.Target.Head, s.CanPush)
 	}
 
-	// Switch back to from-base, then CherryPick secondHash onto it.
+	// Switch back to from-base, check conflicts for CherryPick, then CherryPick secondHash onto it.
 	a.Switch(s.Target, "from-base")
 	s = idle(t, c, false)
+	a.CheckConflicts(s.Target, model.ConflictCheckRequest{Kind: model.ConflictCheckCherryPick, CommitHash: secondHash})
+	s = waitState(t, c, func(st State) bool {
+		return !st.ConflictCheckLoading && st.ConflictCheck != nil &&
+			st.ConflictCheckRequest != nil && st.ConflictCheckRequest.CommitHash == secondHash
+	})
+	if s.ConflictCheck.Status != model.ConflictCheckClean {
+		t.Fatalf("CheckConflicts(cherry-pick) = %+v, want Clean", s.ConflictCheck)
+	}
 	a.CherryPick(s.Target, secondHash)
 	s = idle(t, c, false)
 	if _, err := os.Stat(filepath.Join(f.repo, "second.txt")); err != nil {

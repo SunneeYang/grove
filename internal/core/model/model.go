@@ -429,6 +429,40 @@ type BranchOpResult struct {
 	ConflictFiles []string
 }
 
+type ConflictCheckKind string
+
+const (
+	ConflictCheckMerge      ConflictCheckKind = "merge"
+	ConflictCheckRebase     ConflictCheckKind = "rebase"
+	ConflictCheckCherryPick ConflictCheckKind = "cherry-pick"
+	ConflictCheckRevert     ConflictCheckKind = "revert"
+)
+
+type ConflictCheckStatus string
+
+const (
+	ConflictCheckClean       ConflictCheckStatus = "clean"
+	ConflictCheckConflict    ConflictCheckStatus = "conflict"
+	ConflictCheckUpToDate    ConflictCheckStatus = "up_to_date"
+	ConflictCheckUnavailable ConflictCheckStatus = "unavailable"
+)
+
+type ConflictCheckRequest struct {
+	Kind       ConflictCheckKind `json:"kind"`
+	SourceRef  string            `json:"source_ref,omitempty"`
+	TargetRef  string            `json:"target_ref,omitempty"`
+	CommitHash string            `json:"commit_hash,omitempty"`
+}
+
+type ConflictCheckResult struct {
+	Status         ConflictCheckStatus `json:"status"`
+	CanFastForward bool                `json:"can_fast_forward,omitempty"`
+	CommitCount    int                 `json:"commit_count,omitempty"`
+	ConflictCommit string              `json:"conflict_commit,omitempty"`
+	ConflictFiles  []string            `json:"conflict_files,omitempty"`
+	Reason         string              `json:"reason,omitempty"`
+}
+
 type HealthStatus string
 
 const (
