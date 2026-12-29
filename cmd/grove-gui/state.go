@@ -1380,8 +1380,9 @@ func (c *Controller) OnWindowFocus() {
 			c.pendingFocus = &path
 			return false
 		}
-		c.refreshHostRepoSilentlyLocked(c.selectedHostIDLocked(), c.vm.SelectedRepoPath, true)
-		c.scanOnFocusLocked()
+		focusStartedAt := time.Now()
+		c.refreshHostRepoSilentlyWithFocusLocked(c.selectedHostIDLocked(), c.vm.SelectedRepoPath, true, focusStartedAt)
+		c.scanOnFocusLocked(focusStartedAt)
 		return false
 	})
 }
@@ -1401,6 +1402,10 @@ func (c *Controller) refreshRepoSilentlyLocked(path string, fromFocus bool) {
 }
 
 func (c *Controller) refreshHostRepoSilentlyLocked(hostID, path string, fromFocus bool) {
+	c.refreshHostRepoSilentlyWithFocusLocked(hostID, path, fromFocus, time.Time{})
+}
+
+func (c *Controller) refreshHostRepoSilentlyWithFocusLocked(hostID, path string, fromFocus bool, focusStartedAt time.Time) {
 	hostID = cmp.Or(hostID, app.LocalHostID)
 	if path == "" || c.isRepoBusyLocked(hostID, path) || c.repoOnHostLocked(hostID, path) == nil {
 		return
@@ -1447,8 +1452,12 @@ func (c *Controller) refreshHostRepoSilentlyLocked(hostID, path string, fromFocu
 			reads         sync.WaitGroup
 		)
 		bgCtx := gitexec.WithBackground(c.ctx)
+		refreshCtx := workspace.WithSharedScanCache(bgCtx)
+		if fromFocus && hostID == app.LocalHostID && !focusStartedAt.IsZero() {
+			refreshCtx = workspace.WithSameInstanceReuseSince(refreshCtx, focusStartedAt)
+		}
 		reads.Go(func() {
-			refreshed, refreshErr = ws.RefreshRepo(workspace.WithSharedScanCache(bgCtx), path)
+			refreshed, refreshErr = ws.RefreshRepo(refreshCtx, path)
 		})
 		reads.Go(func() {
 			operation, operationErr = branchSvc.OperationState(bgCtx, opTarget)
@@ -1517,14 +1526,18 @@ func (c *Controller) refreshHostRepoSilentlyLocked(hostID, path string, fromFocu
 	})
 }
 
-func (c *Controller) scanOnFocusLocked() {
+func (c *Controller) scanOnFocusLocked(focusStartedAt time.Time) {
 	if c.focusScanRunning || time.Since(c.lastFocusScan) < focusScanCooldown || c.vm.LastScanAt.IsZero() {
 		return
 	}
 	c.focusScanRunning, c.lastFocusScan = true, time.Now()
 	ws := c.services.Load().Workspace
 	c.startLocked(func() {
-		_, err := ws.ScanAll(gitexec.WithBackground(c.ctx))
+		scanCtx := workspace.WithSharedScanCache(gitexec.WithBackground(c.ctx))
+		if !focusStartedAt.IsZero() {
+			scanCtx = workspace.WithSameInstanceReuseSince(scanCtx, focusStartedAt)
+		}
+		_, err := ws.ScanAll(scanCtx)
 		var repos []model.RepoSummary
 		if err == nil {
 			repos = ws.GetCached()
@@ -1810,10 +1823,11 @@ func (c *Controller) refreshAfterFocusLocked(refreshed []string) {
 		path := *focus
 		if !c.isRepoBusyLocked(c.selectedHostIDLocked(), path) {
 			c.pendingFocus = nil
+			focusStartedAt := time.Now()
 			if path == c.vm.SelectedRepoPath && !slices.Contains(refreshed, path) {
-				c.refreshRepoSilentlyLocked(path, true)
+				c.refreshHostRepoSilentlyWithFocusLocked(c.selectedHostIDLocked(), path, true, focusStartedAt)
 			}
-			c.scanOnFocusLocked()
+			c.scanOnFocusLocked(focusStartedAt)
 		}
 	}
 }

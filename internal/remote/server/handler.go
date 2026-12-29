@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"grove/internal/app"
 	"grove/internal/config"
@@ -65,6 +66,12 @@ type Config struct {
 	MaxRelaySessions int
 }
 
+const (
+	remoteBackgroundReuseWindow = time.Second
+	legacyWatcherReuseWindow    = time.Second
+	maxLegacyPendingWatchPaths  = 256
+)
+
 type netOpKey struct{}
 
 type activeNetOp struct {
@@ -94,8 +101,10 @@ type activeSession struct {
 	relayTargetID    string
 	relayMeta        RelayTarget
 	relayRoots       []string
-	forwardBus       *eventbus.Bus
-	stopForward      func()
+	forwardBus                *eventbus.Bus
+	stopForward               func()
+	legacyInitialScanConsumed bool
+	legacyWatchedRepos        map[string]time.Time
 }
 
 // Handler wires all 10 app.Services over multiplexed *rpc.Conn connections with
@@ -128,8 +137,16 @@ type Handler struct {
 	relayGlobalEpoch  uint64
 	relayTargetEpochs map[string]uint64
 	closed            bool
+	clock             func() time.Time
 
 	activeRPCs sync.WaitGroup
+}
+
+func (h *Handler) now() time.Time {
+	if h != nil && h.clock != nil {
+		return h.clock()
+	}
+	return time.Now()
 }
 
 // NewHandler creates a Handler ready to serve one or more RPC connections.
@@ -247,7 +264,8 @@ func (h *Handler) NotifyWatcherChange(repoPath string) {
 		if !s.helloReady() || s.isRelay() {
 			continue
 		}
-		if _, err := s.allowRepo(repoPath); err == nil {
+		if resolved, err := s.allowRepo(repoPath); err == nil {
+			s.recordLegacyWatcherNotification(resolved, false)
 			_ = s.conn.Notify(rpc.TopicWatcher, ev)
 		}
 	}
@@ -272,7 +290,8 @@ func (h *Handler) NotifyRelayWatcherChange(targetID, repoPath string) {
 		if !s.helloReady() || s.relayTarget() != targetID {
 			continue
 		}
-		if _, err := s.allowRepo(repoPath); err == nil {
+		if resolved, err := s.allowRepo(repoPath); err == nil {
+			s.recordLegacyWatcherNotification(resolved, true)
 			_ = s.conn.Notify(rpc.TopicWatcher, ev)
 		}
 	}
@@ -546,6 +565,77 @@ func (s *activeSession) hasLockedSubset() bool {
 	owns := s.ownsServices
 	s.mu.RUnlock()
 	return owns
+}
+
+func (s *activeSession) markLegacyInitialScanConsumed() {
+	s.mu.Lock()
+	s.legacyInitialScanConsumed = true
+	s.mu.Unlock()
+}
+
+func (s *activeSession) consumeLegacyInitialScan() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.legacyInitialScanConsumed {
+		return false
+	}
+	s.legacyInitialScanConsumed = true
+	return true
+}
+
+func (s *activeSession) recordLegacyWatcherNotification(resolved string, isRelay bool) {
+	key := canonicalWorktreeKey(resolved, isRelay)
+	if key == "" {
+		return
+	}
+	now := s.handler.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.helloDone {
+		return
+	}
+	if s.legacyWatchedRepos == nil {
+		s.legacyWatchedRepos = make(map[string]time.Time)
+	}
+	s.pruneLegacyWatchedReposLocked(now)
+	if _, exists := s.legacyWatchedRepos[key]; !exists && len(s.legacyWatchedRepos) >= maxLegacyPendingWatchPaths {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, at := range s.legacyWatchedRepos {
+			if oldestKey == "" || at.Before(oldestAt) {
+				oldestKey, oldestAt = k, at
+			}
+		}
+		if oldestKey != "" {
+			delete(s.legacyWatchedRepos, oldestKey)
+		}
+	}
+	s.legacyWatchedRepos[key] = now
+}
+
+func (s *activeSession) consumeLegacyWatcherNotification(resolved string, isRelay bool) bool {
+	key := canonicalWorktreeKey(resolved, isRelay)
+	if key == "" {
+		return false
+	}
+	now := s.handler.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneLegacyWatchedReposLocked(now)
+	at, ok := s.legacyWatchedRepos[key]
+	if !ok {
+		return false
+	}
+	delete(s.legacyWatchedRepos, key)
+	return now.Sub(at) <= legacyWatcherReuseWindow
+}
+
+func (s *activeSession) pruneLegacyWatchedReposLocked(now time.Time) {
+	for k, at := range s.legacyWatchedRepos {
+		if now.Sub(at) > legacyWatcherReuseWindow || now.Sub(at) < -time.Second {
+			delete(s.legacyWatchedRepos, k)
+		}
+	}
 }
 
 func (s *activeSession) sharedGuard() *pathguard.Guard {
@@ -1135,10 +1225,30 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 	deny(MethodAuthDeleteHTTPSCredential)
 
 	// Workspace methods.
-	wrap(MethodWorkspaceScanAll, func(ctx context.Context, _ *rpc.Request) (any, error) {
+	wrap(MethodWorkspaceScanAll, func(ctx context.Context, req *rpc.Request) (any, error) {
+		p, err := decodeParams[WorkspaceScanAllReq](req)
+		if err != nil {
+			return nil, err
+		}
+		scanCtx := ctx
+		switch {
+		case p.Background != nil:
+			s.markLegacyInitialScanConsumed()
+			if *p.Background {
+				scanCtx = workspace.WithSameInstanceReuseWindow(
+					workspace.WithSharedScanCache(gitexec.WithBackground(ctx)),
+					remoteBackgroundReuseWindow,
+				)
+			}
+		case s.consumeLegacyInitialScan():
+			scanCtx = workspace.WithSharedScanReuseWindow(
+				workspace.WithSharedScanCache(gitexec.WithBackground(ctx)),
+				legacyWatcherReuseWindow,
+			)
+		}
 		startGen := s.worktreeGeneration()
 		svc, _, _ := s.current()
-		repos, err := svc.Workspace.ScanAll(ctx)
+		repos, err := svc.Workspace.ScanAll(scanCtx)
 		if err == nil {
 			if s.hasLockedSubset() {
 				repos = slices.DeleteFunc(repos, func(r model.RepoSummary) bool {
@@ -1162,7 +1272,7 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		return locs, err
 	})
 	wrap(MethodWorkspaceRefreshRepo, func(ctx context.Context, req *rpc.Request) (any, error) {
-		p, err := decodeParams[RepoPathReq](req)
+		p, err := decodeParams[WorkspaceRefreshRepoReq](req)
 		if err != nil {
 			return nil, err
 		}
@@ -1170,9 +1280,24 @@ func (s *activeSession) registerHandlers(mux *rpc.Mux) {
 		if err != nil {
 			return nil, err
 		}
+		refreshCtx := ctx
+		switch {
+		case p.Background != nil:
+			if *p.Background {
+				refreshCtx = workspace.WithSameInstanceReuseWindow(
+					workspace.WithSharedScanCache(gitexec.WithBackground(ctx)),
+					remoteBackgroundReuseWindow,
+				)
+			}
+		case s.consumeLegacyWatcherNotification(resolved, s.isRelay()):
+			refreshCtx = workspace.WithSharedScanReuseWindow(
+				workspace.WithSharedScanCache(gitexec.WithBackground(ctx)),
+				legacyWatcherReuseWindow,
+			)
+		}
 		startGen := s.worktreeGeneration()
 		svc, _, _ := s.current()
-		repo, err := svc.Workspace.RefreshRepo(ctx, resolved)
+		repo, err := svc.Workspace.RefreshRepo(refreshCtx, resolved)
 		if err == nil {
 			s.updateKnownWorktrees(repo.Path, repo.Worktrees, startGen)
 		}
@@ -2515,6 +2640,7 @@ func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, e
 		s.ensureEventForwarder(target.Bus)
 		s.mu.Lock()
 		s.helloDone = true
+		s.legacyWatchedRepos = nil
 		s.mu.Unlock()
 		if useDeflate {
 			caps = append(caps, rpc.CapabilityDeflate)
@@ -2609,6 +2735,7 @@ func (s *activeSession) handleHello(_ context.Context, req *rpc.Request) (any, e
 	s.ensureEventForwarder(s.handler.bus)
 	s.mu.Lock()
 	s.helloDone = true
+	s.legacyWatchedRepos = nil
 	s.mu.Unlock()
 
 	_, g, _ := s.current()

@@ -14,6 +14,7 @@ import (
 	"grove/internal/core/auth"
 	"grove/internal/core/branch"
 	"grove/internal/core/diff"
+	"grove/internal/core/gitexec"
 	"grove/internal/core/gitflow"
 	"grove/internal/core/highlight"
 	"grove/internal/core/history"
@@ -357,8 +358,9 @@ func (p *WorkspaceProxy) upsertCached(repo model.RepoSummary) {
 }
 
 func (p *WorkspaceProxy) ScanAll(ctx context.Context) ([]model.RepoSummary, error) {
+	bg := gitexec.IsBackground(ctx) || workspace.UsesSharedScanCache(ctx)
 	var repos []model.RepoSummary
-	if err := p.conn.Call(ctx, server.MethodWorkspaceScanAll, nil, &repos); err != nil {
+	if err := p.conn.Call(ctx, server.MethodWorkspaceScanAll, server.WorkspaceScanAllReq{Background: &bg}, &repos); err != nil {
 		return nil, err
 	}
 	p.replaceCached(repos)
@@ -372,7 +374,11 @@ func (p *WorkspaceProxy) Discover(ctx context.Context) ([]workspace.RepoLocation
 }
 
 func (p *WorkspaceProxy) RefreshRepo(ctx context.Context, repoPath string) (model.RepoSummary, error) {
-	repo, err := callOpResult[model.RepoSummary](ctx, p.conn, server.MethodWorkspaceRefreshRepo, server.RepoPathReq{RepoPath: repoPath})
+	bg := gitexec.IsBackground(ctx) || workspace.UsesSharedScanCache(ctx)
+	repo, err := callOpResult[model.RepoSummary](ctx, p.conn, server.MethodWorkspaceRefreshRepo, server.WorkspaceRefreshRepoReq{
+		RepoPath:   repoPath,
+		Background: &bg,
+	})
 	if err == nil && repo.Path != "" {
 		p.upsertCached(repo)
 	}

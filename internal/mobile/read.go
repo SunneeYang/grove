@@ -13,9 +13,11 @@ import (
 
 	"grove/internal/app"
 	"grove/internal/core/diff"
+	"grove/internal/core/gitexec"
 	"grove/internal/core/history"
 	"grove/internal/core/lfs"
 	"grove/internal/core/model"
+	"grove/internal/core/workspace"
 	remote "grove/internal/remote/runtime"
 )
 
@@ -237,7 +239,11 @@ func (c *Controller) readReview(watch bool) {
 	t := s.Target
 	c.tasks.Go(func() {
 		defer cancel()
-		r, err := inspect(ctx, svc, t.Key.Path, checkScope{headMessage: true})
+		inspectCtx := ctx
+		if watch {
+			inspectCtx = workspace.WithSharedScanCache(gitexec.WithBackground(ctx))
+		}
+		r, err := inspect(inspectCtx, svc, t.Key.Path, checkScope{headMessage: true})
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if s.Target != t || svc != c.service || id != c.watchID {
