@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.6
+
+- Add a unified Fork-style Push confirmation dialog across Desktop GUI, TUI, VS Code, and Mobile featuring a recessed `Branch → To` route card, destination ref selector, persisted `Push all tags` (`ui.push_all_tags`), and `--force-with-lease` Force push danger styling while keeping `Commit & Push` and error-recovery pushes direct.
+- Add dry-run preflight conflict preview (`git merge-tree --write-tree` with a throwaway `GIT_OBJECT_DIRECTORY` that never mutates the working tree, index, or `.git/objects`) to Merge, Rebase, Cherry-Pick, Revert, and Git Flow Finish dialogs across Desktop GUI, TUI, VS Code, and Mobile, with quiet degradation on older Git and remote peers.
+- Offer branch checkout confirmation (retaining Detached HEAD as an option) when double-clicking or invoking commit checkout on branch-tip commits across Desktop GUI, TUI, VS Code, and Mobile, reusing each client's linked-worktree jump and Stash & Reapply guards.
+- Kill entire Unix process groups (`Setpgid: true` + `SIGKILL -pid`) when cancelling `CommandContext` Git operations so `git-lfs` grandchildren cannot receive premature EOF and commit truncated objects into `.git/lfs/objects/`.
+- Bound slow status index healing to at most one optional-lock summary `status` per resolved `gitdir` per process after a slow (>500ms) read-only scan, allowing post-reboot `core.fsmonitor=true` tokens and stat-dirty/racy LFS index entries to recover without causing kqueue watcher echo loops or `index.lock` failures.
+- Carry explicit background scan intent (`*bool background`) across remote Peer/SSH RPCs, GUI focus scans (`scanOnFocusLocked` + same-focus reuse), and Mobile background review refreshes, add narrow 1s completed-result reuse and bounded legacy `TopicWatcher` inference, and fix an advisory lock leak on cancelled scan-cache lock waits.
+- Keep all Grove surfaces (`Desktop GUI`, `Mobile`, `CLI/TUI`, `Linux Remote Agent`, and `VS Code`) synchronized on `v0.8.6` (build `15`) so SSH agent auto-bootstrap, remote version checks, and workspace RPC intent stay aligned.
+
 ## 0.8.5
 
 - Add tiered Git error diagnosis and recovery flows across Desktop GUI, TUI, VS Code, and Mobile backed by a shared 18-kind classifier and bounded 4 KiB `Stdout` capture on `GitError`/`WireGitError`, with actionable recovery dialogs/sheets/QuickPick, inline hook and protected-branch diagnostics that preserve commit drafts, safe two-step pull-then-push recovery, and upstream-scoped `pull_diverged` classification.
