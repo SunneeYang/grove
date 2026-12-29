@@ -67,7 +67,10 @@ func TestReadReviewIntentBackgroundWatchVsForeground(t *testing.T) {
 	}
 
 	// Foreground readReview(false) stays foreground (not background / not shared cache).
+	// Re-bind f.service under f.mu in case an asynchronous hostsChanged snapshot
+	// restored the unwrapped manager service pointer after readReview(true).
 	f.mu.Lock()
+	f.service = &wrapped
 	f.readReview(false)
 	f.mu.Unlock()
 	deadline = time.Now().Add(5 * time.Second)
