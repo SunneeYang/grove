@@ -3,11 +3,14 @@ package worktree
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"grove/internal/config"
 	"grove/internal/core/gitexec"
@@ -303,5 +306,171 @@ func TestListSkipsInitializingWorktreeDirtyCheck(t *testing.T) {
 	}
 	if got := byPath[manualPath]; !got.Locked || !got.IsDirty {
 		t.Fatalf("manually locked worktree should still report dirty: %+v", got)
+	}
+}
+
+func TestListWithoutRepoStatusBoundedOptionalLockScope(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("logging git wrapper requires POSIX sh")
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	logDir := t.TempDir()
+	logPath := filepath.Join(logDir, "git.log")
+	slowFlag := filepath.Join(logDir, "slow")
+	wrapper := filepath.Join(logDir, "git")
+	script := fmt.Sprintf(
+		"#!/bin/sh\nset -eu\nprintf '%%s\\t%%s\\n' \"$PWD\" \"$*\" >> %q\n"+
+			"case \"$*\" in *\"status --porcelain\"*) if [ -f %q ]; then sleep 0.55; fi ;; esac\n"+
+			"exec %q \"$@\"\n",
+		logPath, slowFlag, realGit,
+	)
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := gitexec.NewRunnerWithOptions(4, gitexec.RunnerOptions{
+		GitSource:     config.GitSourceCustom,
+		CustomGitPath: wrapper,
+	})
+	t.Cleanup(runner.Close)
+	cfg := config.Default()
+	svc := NewService(runner, cfg)
+	ctx := t.Context()
+
+	git := func(dir string, args ...string) {
+		t.Helper()
+		if _, err := runner.Run(ctx, dir, args...); err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+	}
+	repo := filepath.Join(parent, "repo")
+	git(parent, "init", "-b", "main", "--", repo)
+	git(repo, "config", "user.name", "Test")
+	git(repo, "config", "user.email", "test@example.invalid")
+	writeTestFile(t, filepath.Join(repo, "base.txt"))
+	git(repo, "add", "base.txt")
+	git(repo, "commit", "-m", "initial")
+
+	linked := filepath.Join(parent, "wt-linked")
+	git(repo, "worktree", "add", "-b", "linked", "--", linked)
+	writeTestFile(t, filepath.Join(linked, "dirty.txt"))
+
+	ageIndex := func(wt string) {
+		t.Helper()
+		gitDir, ok := gitexec.ResolveGitDir(wt)
+		if !ok {
+			t.Fatalf("ResolveGitDir(%q) failed", wt)
+		}
+		old := time.Now().Add(-5 * time.Second)
+		if err := os.Chtimes(filepath.Join(gitDir, "index"), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	countArgs := func() (readOnly, optionalLock int) {
+		t.Helper()
+		raw, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+			_, args, ok := strings.Cut(line, "\t")
+			if !ok {
+				continue
+			}
+			switch {
+			case strings.HasPrefix(args, "--no-optional-locks status --porcelain "):
+				readOnly++
+			case strings.HasPrefix(args, "status --porcelain "):
+				optionalLock++
+			}
+		}
+		return readOnly, optionalLock
+	}
+
+	// 1. Slow ordinary List and SafeRemove remain strictly --no-optional-locks and never arm.
+	if err := os.WriteFile(slowFlag, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ageIndex(repo)
+	ageIndex(linked)
+	if _, err := svc.List(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SafeRemove(ctx, repo, linked, RemoveOptions{}); !errors.Is(err, ErrWorktreeDirty) {
+		t.Fatalf("SafeRemove dirty = %v, want ErrWorktreeDirty", err)
+	}
+	_ = os.Remove(slowFlag)
+	ageIndex(repo)
+	ageIndex(linked)
+	if _, err := svc.List(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+	ro, opt := countArgs()
+	if opt != 0 || ro != 5 {
+		t.Fatalf("ordinary List/SafeRemove must stay strictly read-only: readOnly=%d optionalLock=%d, want 5/0", ro, opt)
+	}
+
+	// 2. Slow ListWithoutRepoStatus arms linked worktree's gitdir.
+	if err := os.WriteFile(slowFlag, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	list, err := svc.ListWithoutRepoStatus(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || !list[1].IsDirty {
+		t.Fatalf("ListWithoutRepoStatus missed linked dirty state: %+v", list)
+	}
+	_ = os.Remove(slowFlag)
+	ro, opt = countArgs()
+	if ro != 6 || opt != 0 {
+		t.Fatalf("slow arming ListWithoutRepoStatus: readOnly=%d optionalLock=%d, want 6/0", ro, opt)
+	}
+
+	// 3. Ordinary List / SafeRemove still stay read-only even while linked gitdir is armed!
+	ageIndex(linked)
+	if _, err := svc.List(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SafeRemove(ctx, repo, linked, RemoveOptions{}); !errors.Is(err, ErrWorktreeDirty) {
+		t.Fatalf("SafeRemove dirty = %v, want ErrWorktreeDirty", err)
+	}
+	ro, opt = countArgs()
+	if ro != 9 || opt != 0 {
+		t.Fatalf("ordinary List/SafeRemove must ignore armed state: readOnly=%d optionalLock=%d, want 9/0", ro, opt)
+	}
+
+	// 4. Next ListWithoutRepoStatus runs one optional-lock porcelain v1 check on linked worktree.
+	ageIndex(linked)
+	list, err = svc.ListWithoutRepoStatus(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || !list[1].IsDirty {
+		t.Fatalf("optional-lock ListWithoutRepoStatus missed linked dirty state: %+v", list)
+	}
+	ro, opt = countArgs()
+	if ro != 9 || opt != 1 {
+		t.Fatalf("one-shot optional-lock ListWithoutRepoStatus: readOnly=%d optionalLock=%d, want 9/1", ro, opt)
+	}
+
+	// 5. Subsequent ListWithoutRepoStatus returns to read-only.
+	ageIndex(linked)
+	if _, err := svc.ListWithoutRepoStatus(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+	ro, opt = countArgs()
+	if ro != 10 || opt != 1 {
+		t.Fatalf("post-consumed ListWithoutRepoStatus: readOnly=%d optionalLock=%d, want 10/1", ro, opt)
 	}
 }

@@ -415,7 +415,7 @@ func (s *Service) scan(ctx context.Context, loc RepoLocation) (repo model.RepoSu
 		}
 	}()
 	if isSingleWorktreeRepo(loc.Path) {
-		status, statusErr := s.status(ctx, loc.Path)
+		status, statusErr := s.summaryStatus(ctx, loc.Path)
 		if statusErr != nil {
 			err = statusErr
 			return repo, err
@@ -441,7 +441,7 @@ func (s *Service) scan(ctx context.Context, loc RepoLocation) (repo model.RepoSu
 	group, gctx := errgroup.WithContext(ctx)
 	group.Go(func() error {
 		var statusErr error
-		status, statusErr = s.status(gctx, loc.Path)
+		status, statusErr = s.summaryStatus(gctx, loc.Path)
 		return statusErr
 	})
 	group.Go(func() error {
@@ -492,6 +492,14 @@ func sameRepoPath(a, b string) bool {
 
 func (s *Service) status(ctx context.Context, path string) (gitexec.Status, error) {
 	output, err := s.runner.RunBytes(ctx, path, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+	if err != nil {
+		return gitexec.Status{}, err
+	}
+	return gitexec.ParseStatusPorcelainV2(output)
+}
+
+func (s *Service) summaryStatus(ctx context.Context, path string) (gitexec.Status, error) {
+	output, err := s.runner.RunSummaryStatusBytes(ctx, path, "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignore-submodules=none")
 	if err != nil {
 		return gitexec.Status{}, err
 	}

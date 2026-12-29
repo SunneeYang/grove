@@ -250,3 +250,242 @@ func TestInProcessSingleFlightCoalescesAndRecoversFromLeaderCancel(t *testing.T)
 		t.Fatalf("follower failed after leader cancel: repo=%+v err=%v", followerRepo, followerErr)
 	}
 }
+
+func TestScanCacheSameInstanceReuseSinceWindowAndTTLExpiry(t *testing.T) {
+	t.Setenv("GIT_OPTIONAL_LOCKS", "0")
+	f := newFixture(t)
+	repo := f.init("miwu/reuse")
+	f.commit(repo, "initial")
+
+	cacheDir := t.TempDir()
+	log1 := filepath.Join(t.TempDir(), "git1.log")
+	log2 := filepath.Join(t.TempDir(), "git2.log")
+	git1 := installCountingGitWrapper(t, log1, "")
+	git2 := installCountingGitWrapper(t, log2, "")
+
+	svc1 := newWrappedService(t, f.root, cacheDir, git1)
+	svc2 := newWrappedService(t, f.root, cacheDir, git2)
+
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	svc1.clock = func() time.Time { return now }
+	svc2.clock = func() time.Time { return now }
+
+	if UsesSharedScanCache(t.Context()) {
+		t.Fatal("plain context must report UsesSharedScanCache=false")
+	}
+	bgCtx := WithSharedScanCache(gitexec.WithBackground(t.Context()))
+	if !UsesSharedScanCache(bgCtx) {
+		t.Fatal("WithSharedScanCache context must report UsesSharedScanCache=true")
+	}
+
+	// 1. Focus-pass same-instance reuse since focusStart.
+	focusStart := now
+	now = now.Add(50 * time.Millisecond)
+	r1, err := svc1.RefreshRepo(bgCtx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishedAt := now
+	if got := countStatusCalls(t, log1); got != 1 {
+		t.Fatalf("initial scan status calls = %d, want 1", got)
+	}
+
+	// Default bgCtx still rejects sequential same-instance reuse.
+	now = now.Add(100 * time.Millisecond)
+	if _, err := svc1.RefreshRepo(bgCtx, repo); err != nil {
+		t.Fatal(err)
+	}
+	if got := countStatusCalls(t, log1); got != 2 {
+		t.Fatalf("default same-instance scan should not reuse: calls=%d, want 2", got)
+	}
+	finishedAt = now
+
+	// WithSameInstanceReuseSince(focusStart) reuses same-instance entry written after focusStart
+	// and preserves FinishedAt without extending it.
+	now = now.Add(200 * time.Millisecond)
+	rHit, err := svc1.RefreshRepo(WithSameInstanceReuseSince(bgCtx, focusStart), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := countStatusCalls(t, log1); got != 2 {
+		t.Fatalf("focus-pass same-instance hit should make 0 calls, got %d", got)
+	}
+	if !rHit.ScannedAt.Equal(finishedAt) {
+		t.Fatalf("cache hit altered ScannedAt: got %v, want %v", rHit.ScannedAt, finishedAt)
+	}
+	if rHit.Branch != r1.Branch {
+		t.Fatalf("branch mismatch: got %q, want %q", rHit.Branch, r1.Branch)
+	}
+
+	// A newer focusStart after finishedAt must NOT reuse the older entry.
+	laterFocus := finishedAt.Add(10 * time.Millisecond)
+	if _, err := svc1.RefreshRepo(WithSameInstanceReuseSince(bgCtx, laterFocus), repo); err != nil {
+		t.Fatal(err)
+	}
+	if got := countStatusCalls(t, log1); got != 3 {
+		t.Fatalf("newer focusStart should rescan fresh: calls=%d, want 3", got)
+	}
+	finishedAt = now
+
+	// Even with an earlier focusStart, reuse still respects the 5s TTL ceiling.
+	now = finishedAt.Add(6 * time.Second)
+	if _, err := svc1.RefreshRepo(WithSameInstanceReuseSince(bgCtx, focusStart), repo); err != nil {
+		t.Fatal(err)
+	}
+	if got := countStatusCalls(t, log1); got != 4 {
+		t.Fatalf("expired TTL should not reuse: calls=%d, want 4", got)
+	}
+	finishedAt = now
+
+	// 2. WithSameInstanceReuseWindow(1s) reuses same-instance within 1s, misses past 1s,
+	// while cross-instance still reuses up to 5s TTL.
+	now = finishedAt.Add(500 * time.Millisecond)
+	if _, err := svc1.RefreshRepo(WithSameInstanceReuseWindow(bgCtx, time.Second), repo); err != nil {
+		t.Fatal(err)
+	}
+	if got := countStatusCalls(t, log1); got != 4 {
+		t.Fatalf("same-instance within 1s window should hit: calls=%d, want 4", got)
+	}
+
+	now = finishedAt.Add(1200 * time.Millisecond)
+	// Cross-instance (svc2) still hits at 1.2s (< 5s TTL) under WithSameInstanceReuseWindow(1s).
+	if _, err := svc2.RefreshRepo(WithSameInstanceReuseWindow(bgCtx, time.Second), repo); err != nil {
+		t.Fatal(err)
+	}
+	if got := countStatusCalls(t, log2); got != 0 {
+		t.Fatalf("cross-instance at 1.2s should hit full TTL: svc2 calls=%d, want 0", got)
+	}
+
+	// Legacy WithSharedScanReuseWindow(1s) caps BOTH cross-instance and same-instance at 1s.
+	if _, err := svc2.RefreshRepo(WithSharedScanReuseWindow(bgCtx, time.Second), repo); err != nil {
+		t.Fatal(err)
+	}
+	if got := countStatusCalls(t, log2); got != 1 {
+		t.Fatalf("legacy 1s cap must reject 1.2s cross-instance entry: svc2 calls=%d, want 1", got)
+	}
+	finishedAt = now
+
+	// Same-instance under WithSharedScanReuseWindow(1s) hits at 500ms, misses at 1.2s.
+	now = finishedAt.Add(500 * time.Millisecond)
+	if _, err := svc2.RefreshRepo(WithSharedScanReuseWindow(bgCtx, time.Second), repo); err != nil {
+		t.Fatal(err)
+	}
+	if got := countStatusCalls(t, log2); got != 1 {
+		t.Fatalf("legacy 1s cap should hit same-instance at 500ms: svc2 calls=%d, want 1", got)
+	}
+	now = finishedAt.Add(1200 * time.Millisecond)
+	if _, err := svc2.RefreshRepo(WithSharedScanReuseWindow(bgCtx, time.Second), repo); err != nil {
+		t.Fatal(err)
+	}
+	if got := countStatusCalls(t, log2); got != 2 {
+		t.Fatalf("legacy 1s cap must reject same-instance at 1.2s: svc2 calls=%d, want 2", got)
+	}
+}
+
+func TestScanCacheCancelledContextDoesNotLeakAdvisoryLock(t *testing.T) {
+	f := newFixture(t)
+	repo := f.init("miwu/lock-leak")
+	f.commit(repo, "initial")
+
+	cacheDir := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "git.log")
+	gitPath := installCountingGitWrapper(t, logPath, "")
+	svc := newWrappedService(t, f.root, cacheDir, gitPath)
+	_, lockPath := sharedScanPaths(cacheDir, repo)
+
+	// Hold the advisory lock, start a scan with a context we cancel right around release,
+	// and verify the advisory lock is never leaked after scanSharedLocked returns.
+	for range 5 {
+		unlock, locked := acquireScanLock(t.Context(), lockPath, time.Second)
+		if !locked {
+			t.Fatal("failed to acquire test lock")
+		}
+		ctx, cancel := context.WithCancel(WithSharedScanCache(gitexec.WithBackground(t.Context())))
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.RefreshRepo(ctx, repo)
+			done <- err
+		}()
+		time.Sleep(15 * time.Millisecond)
+		unlock()
+		cancel()
+		<-done
+
+		// The lock must be immediately acquirable without timing out.
+		probeCtx, probeCancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		u2, ok := acquireScanLock(probeCtx, lockPath, 200*time.Millisecond)
+		probeCancel()
+		if !ok {
+			t.Fatal("advisory scan lock was leaked after context cancellation")
+		}
+		u2()
+	}
+}
+
+func TestInProcessSingleFlightDriftedStampFollowerRetriesOnce(t *testing.T) {
+	f := newFixture(t)
+	repo := f.init("miwu/drift")
+	f.commit(repo, "initial")
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "git.log")
+	ready := filepath.Join(dir, "ready")
+	release := filepath.Join(dir, "release")
+	hook := fmt.Sprintf(
+		"case \"$*\" in *\"status --porcelain\"*)\n"+
+			"  if [ ! -f %q ]; then\n"+
+			"    : > %q\n"+
+			"    while [ ! -f %q ]; do sleep 0.01; done\n"+
+			"  fi\n"+
+			";; esac",
+		release, ready, release,
+	)
+	gitPath := installCountingGitWrapper(t, logPath, hook)
+	svc := newWrappedService(t, f.root, t.TempDir(), gitPath)
+
+	bgCtx := WithSharedScanCache(gitexec.WithBackground(t.Context()))
+	var wg sync.WaitGroup
+	var leaderRepo, followerRepo model.RepoSummary
+	var leaderErr, followerErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		leaderRepo, leaderErr = svc.RefreshRepo(bgCtx, repo)
+	}()
+
+	// Wait until leader has entered git status, then attach a follower to inFlight.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	go func() {
+		defer wg.Done()
+		followerRepo, followerErr = svc.RefreshRepo(bgCtx, repo)
+	}()
+	// Wait briefly so follower joins s.inFlight[repo] before leader releases.
+	time.Sleep(40 * time.Millisecond)
+
+	// Mutate .git/index while leader is in flight so leader's metadata stamp drifts.
+	f.write(repo, "staged.txt", "drifted\n")
+	f.git(repo, "add", "staged.txt")
+	if err := os.WriteFile(release, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wg.Wait()
+	if leaderErr != nil || followerErr != nil {
+		t.Fatalf("leaderErr=%v followerErr=%v", leaderErr, followerErr)
+	}
+	if leaderRepo.Branch != "main" {
+		t.Fatalf("leaderRepo = %+v", leaderRepo)
+	}
+	if followerRepo.StagedCount != 1 {
+		t.Fatalf("follower did not retry once on drifted leader stamp: %+v", followerRepo)
+	}
+	if got := countStatusCalls(t, logPath); got != 2 {
+		t.Fatalf("expected 1 leader + 1 bounded follower retry = 2 status calls, got %d", got)
+	}
+}

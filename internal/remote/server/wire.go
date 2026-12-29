@@ -315,6 +315,15 @@ type SlimFileDiff struct {
 
 // Wire request/response payloads.
 
+type WorkspaceScanAllReq struct {
+	Background *bool `json:"background,omitempty"`
+}
+
+type WorkspaceRefreshRepoReq struct {
+	RepoPath   string `json:"repo_path"`
+	Background *bool  `json:"background,omitempty"`
+}
+
 type RepoPathReq struct {
 	RepoPath string `json:"repo_path"`
 }

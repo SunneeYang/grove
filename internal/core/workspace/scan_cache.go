@@ -33,6 +33,9 @@ func nextServiceInstanceID() string {
 }
 
 type sharedScanCacheCtxKey struct{}
+type sameInstanceReuseSinceCtxKey struct{}
+type sameInstanceReuseWindowCtxKey struct{}
+type sharedScanReuseWindowCtxKey struct{}
 
 // WithSharedScanCache opts a background workspace scan or refresh into
 // in-process singleflight and cross-process fresh scan cache reuse.
@@ -40,13 +43,14 @@ func WithSharedScanCache(ctx context.Context) context.Context {
 	if ctx == nil {
 		return context.WithValue(context.Background(), sharedScanCacheCtxKey{}, true)
 	}
-	if useSharedScanCache(ctx) {
+	if UsesSharedScanCache(ctx) {
 		return ctx
 	}
 	return context.WithValue(ctx, sharedScanCacheCtxKey{}, true)
 }
 
-func useSharedScanCache(ctx context.Context) bool {
+// UsesSharedScanCache reports whether ctx opted into shared scan cache reuse.
+func UsesSharedScanCache(ctx context.Context) bool {
 	if ctx == nil {
 		return false
 	}
@@ -54,10 +58,49 @@ func useSharedScanCache(ctx context.Context) bool {
 	return ok
 }
 
+// WithSameInstanceReuseSince allows a shared-cache scan to reuse a completed
+// result published by the same Service instance whose FinishedAt is at or
+// after since (still bounded by the cache TTL and metadata stamp).
+func WithSameInstanceReuseSince(ctx context.Context, since time.Time) context.Context {
+	if since.IsZero() {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, sameInstanceReuseSinceCtxKey{}, since.UTC())
+}
+
+// WithSameInstanceReuseWindow allows a shared-cache scan to reuse a completed
+// result published by the same Service instance within maxAge of now (clamped
+// to the cache TTL), while cross-instance reuse keeps the full cache TTL.
+func WithSameInstanceReuseWindow(ctx context.Context, maxAge time.Duration) context.Context {
+	if maxAge <= 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, sameInstanceReuseWindowCtxKey{}, maxAge)
+}
+
+// WithSharedScanReuseWindow caps both cross-instance and same-instance
+// completed-result reuse to maxAge (clamped to the cache TTL).
+func WithSharedScanReuseWindow(ctx context.Context, maxAge time.Duration) context.Context {
+	if maxAge <= 0 {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, sharedScanReuseWindowCtxKey{}, maxAge)
+}
+
 type inFlightScan struct {
-	done chan struct{}
-	repo model.RepoSummary
-	err  error
+	done         chan struct{}
+	repo         model.RepoSummary
+	err          error
+	stampDrifted bool
 }
 
 type sharedScanEntry struct {
@@ -96,9 +139,10 @@ func (s *Service) now() time.Time {
 }
 
 func (s *Service) scanWithCache(ctx context.Context, loc RepoLocation) (model.RepoSummary, error) {
-	if !useSharedScanCache(ctx) {
+	if !UsesSharedScanCache(ctx) {
 		return s.scanFreshAndPublish(ctx, loc)
 	}
+	retriedDrifted := false
 	for {
 		s.inFlightMu.Lock()
 		if existing, ok := s.inFlight[loc.Path]; ok {
@@ -106,6 +150,10 @@ func (s *Service) scanWithCache(ctx context.Context, loc RepoLocation) (model.Re
 			select {
 			case <-existing.done:
 				if existing.err == nil {
+					if existing.stampDrifted && !retriedDrifted && ctx.Err() == nil {
+						retriedDrifted = true
+						continue
+					}
 					return applyLocation(existing.repo, loc), nil
 				}
 				// If the leader was cancelled while our context is still active, retry.
@@ -121,15 +169,15 @@ func (s *Service) scanWithCache(ctx context.Context, loc RepoLocation) (model.Re
 		s.inFlight[loc.Path] = call
 		s.inFlightMu.Unlock()
 
-		repo, err := s.scanSharedLocked(ctx, loc)
-		call.repo, call.err = repo, err
-		close(call.done)
+		repo, drifted, err := s.scanSharedLocked(ctx, loc)
+		call.repo, call.stampDrifted, call.err = repo, drifted, err
 
 		s.inFlightMu.Lock()
 		if s.inFlight[loc.Path] == call {
 			delete(s.inFlight, loc.Path)
 		}
 		s.inFlightMu.Unlock()
+		close(call.done)
 		return repo, err
 	}
 }
@@ -148,45 +196,51 @@ func (s *Service) scanFreshAndPublish(ctx context.Context, loc RepoLocation) (mo
 	return repo, err
 }
 
-func (s *Service) scanSharedLocked(ctx context.Context, loc RepoLocation) (model.RepoSummary, error) {
+func (s *Service) scanSharedLocked(ctx context.Context, loc RepoLocation) (model.RepoSummary, bool, error) {
 	cacheDir := s.scanCacheDir()
 	stamp := gitMetadataStamp(loc.Path)
 	if cacheDir == "" || stamp == "" {
-		return s.scan(ctx, loc)
+		repo, err := s.scan(ctx, loc)
+		return repo, false, err
 	}
 
 	jsonPath, lockPath := sharedScanPaths(cacheDir, loc.Path)
 	ttl := s.scanCacheTTL()
-	if repo, ok := s.tryReadSharedScan(jsonPath, loc, stamp, ttl, time.Time{}); ok {
-		return repo, nil
+	if repo, ok := s.tryReadSharedScan(ctx, jsonPath, loc, stamp, ttl, time.Time{}); ok {
+		return repo, false, nil
 	}
 
 	waitStarted := s.now()
 	unlock, locked := acquireScanLock(ctx, lockPath, sharedScanLockWaitMax)
-	if ctx.Err() != nil {
-		return model.RepoSummary{}, ctx.Err()
-	}
 	if locked {
 		defer unlock()
+	}
+	if ctx.Err() != nil {
+		return model.RepoSummary{}, false, ctx.Err()
 	}
 
 	// Re-check after acquiring lock: a peer instance may have just finished scanning.
 	stamp = gitMetadataStamp(loc.Path)
 	if stamp != "" {
-		if repo, ok := s.tryReadSharedScan(jsonPath, loc, stamp, ttl, waitStarted); ok {
-			return repo, nil
+		if repo, ok := s.tryReadSharedScan(ctx, jsonPath, loc, stamp, ttl, waitStarted); ok {
+			return repo, false, nil
 		}
 	}
 
 	startedAt := s.now()
 	repo, err := s.scan(ctx, loc)
-	if err == nil && stamp != "" && gitMetadataStamp(loc.Path) == stamp {
-		s.writeSharedScan(loc.Path, stamp, startedAt, s.now(), repo)
+	drifted := false
+	if err == nil && stamp != "" {
+		if gitMetadataStamp(loc.Path) == stamp {
+			s.writeSharedScan(loc.Path, stamp, startedAt, s.now(), repo)
+		} else {
+			drifted = true
+		}
 	}
-	return repo, err
+	return repo, drifted, err
 }
 
-func (s *Service) tryReadSharedScan(jsonPath string, loc RepoLocation, stamp string, ttl time.Duration, waitStarted time.Time) (model.RepoSummary, bool) {
+func (s *Service) tryReadSharedScan(ctx context.Context, jsonPath string, loc RepoLocation, stamp string, ttl time.Duration, waitStarted time.Time) (model.RepoSummary, bool) {
 	raw, err := os.ReadFile(jsonPath)
 	if err != nil {
 		return model.RepoSummary{}, false
@@ -201,15 +255,37 @@ func (s *Service) tryReadSharedScan(jsonPath string, loc RepoLocation, stamp str
 	if entry.Repo.HealthStatus == model.HealthError || entry.Repo.LastError != "" {
 		return model.RepoSummary{}, false
 	}
+	effectiveTTL := ttl
+	sharedWindow, _ := ctx.Value(sharedScanReuseWindowCtxKey{}).(time.Duration)
+	if sharedWindow > 0 && sharedWindow < effectiveTTL {
+		effectiveTTL = sharedWindow
+	}
 	now := s.now()
 	age := now.Sub(entry.FinishedAt)
-	if age < -time.Second || age > ttl {
+	if age < -time.Second || age > effectiveTTL {
 		return model.RepoSummary{}, false
 	}
 	// Avoid reusing this same instance's older cache across sequential calls unless
-	// another goroutine finished while we were waiting on the lock.
-	if entry.InstanceID == s.instanceID && (waitStarted.IsZero() || entry.FinishedAt.Before(waitStarted)) {
-		return model.RepoSummary{}, false
+	// another goroutine finished while we were waiting on the lock or the caller
+	// opted into a scoped same-instance reuse pass/window.
+	if entry.InstanceID == s.instanceID {
+		allowed := !waitStarted.IsZero() && !entry.FinishedAt.Before(waitStarted)
+		if !allowed {
+			if since, ok := ctx.Value(sameInstanceReuseSinceCtxKey{}).(time.Time); ok && !since.IsZero() && !entry.FinishedAt.Before(since) {
+				allowed = true
+			}
+		}
+		if !allowed {
+			if sameWin, ok := ctx.Value(sameInstanceReuseWindowCtxKey{}).(time.Duration); ok && sameWin > 0 && age <= min(effectiveTTL, sameWin) {
+				allowed = true
+			}
+		}
+		if !allowed && sharedWindow > 0 {
+			allowed = true
+		}
+		if !allowed {
+			return model.RepoSummary{}, false
+		}
 	}
 	repo := applyLocation(entry.Repo, loc)
 	if !entry.FinishedAt.IsZero() {

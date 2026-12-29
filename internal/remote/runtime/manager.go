@@ -1110,7 +1110,7 @@ func (m *Manager) scanRemoteHost(ctx context.Context, hostID string, svcs *app.S
 	if svcs == nil || svcs.Workspace == nil {
 		return
 	}
-	repos, err := svcs.Workspace.ScanAll(ctx)
+	repos, err := svcs.Workspace.ScanAll(workspace.WithSharedScanCache(gitexec.WithBackground(ctx)))
 	if err != nil {
 		if ctx.Err() != nil {
 			return

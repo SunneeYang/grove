@@ -257,6 +257,11 @@ type Runner struct {
 	opts    RunnerOptions
 	askPass atomic.Pointer[AskPassServer]
 	cached  atomic.Pointer[pathCache]
+
+	statusRefreshMu     sync.Mutex
+	statusRefresh       map[string]optionalLockState
+	slowStatusThreshold time.Duration
+	statusRefreshClock  func() time.Time
 }
 
 func NewRunner(maxConcurrent int) *Runner {
@@ -401,8 +406,13 @@ func (r *Runner) HasHelper(name string) bool {
 }
 
 func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, maxBytes int64, dst io.Writer, extraEnv []string, args []string) ([]byte, error) {
+	output, _, err := r.runTimed(ctx, dir, executable, stdin, maxBytes, dst, extraEnv, args)
+	return output, err
+}
+
+func (r *Runner) runTimed(ctx context.Context, dir, executable string, stdin []byte, maxBytes int64, dst io.Writer, extraEnv []string, args []string) ([]byte, time.Duration, error) {
 	if err := r.sem.acquire(ctx, IsBackground(ctx)); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer r.sem.release()
 
@@ -418,7 +428,7 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 		path, err = lookPath(executable, paths.searchPath)
 	}
 	if err != nil {
-		return nil, &GitError{Cmd: append([]string{executable}, args...), Dir: dir, ExitCode: -1, cause: err}
+		return nil, 0, &GitError{Cmd: append([]string{executable}, args...), Dir: dir, ExitCode: -1, cause: err}
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
 	configureCommand(cmd)
@@ -446,6 +456,7 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	execStarted := r.now()
 	var output []byte
 	switch {
 	case dst != nil:
@@ -461,8 +472,9 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 			output = stdout.buf.Bytes()
 		}
 	}
+	elapsed := r.now().Sub(execStarted)
 	if err == nil {
-		return output, nil
+		return output, elapsed, nil
 	}
 	exitCode := -1
 	if cmd.ProcessState != nil {
@@ -471,7 +483,7 @@ func (r *Runner) run(ctx context.Context, dir, executable string, stdin []byte, 
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		err = ctxErr
 	}
-	return output, &GitError{
+	return output, elapsed, &GitError{
 		Cmd:      append([]string{executable}, args...),
 		Dir:      dir,
 		ExitCode: exitCode,

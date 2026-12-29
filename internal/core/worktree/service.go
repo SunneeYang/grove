@@ -159,7 +159,7 @@ func (s *Service) list(ctx context.Context, repoPath string, status *gitexec.Sta
 			for _, idx := range dirtyIndices {
 				path := worktrees[idx].Path
 				dirtyGroup.Go(func() error {
-					dirty, err := s.isDirty(dirtyCtx, path)
+					dirty, err := s.isDirty(dirtyCtx, path, skipRepoStatus)
 					if err != nil {
 						return err
 					}
@@ -244,7 +244,11 @@ func (s *Service) status(ctx context.Context, path string) (gitexec.Status, erro
 	return gitexec.ParseStatusPorcelainV2(output)
 }
 
-func (s *Service) isDirty(ctx context.Context, path string) (bool, error) {
+func (s *Service) isDirty(ctx context.Context, path string, allowBoundedOptionalLock bool) (bool, error) {
+	if allowBoundedOptionalLock {
+		output, err := s.runner.RunSummaryStatusBytes(ctx, path, "--porcelain", "--no-renames", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+		return len(output) > 0, err
+	}
 	output, err := s.runner.RunBytes(ctx, path, "--no-optional-locks", "status", "--porcelain", "--no-renames", "-z", "--untracked-files=normal", "--ignore-submodules=none")
 	return len(output) > 0, err
 }
@@ -460,7 +464,7 @@ func (s *Service) SafeRemove(ctx context.Context, repoPath, worktreePath string,
 			preflight, pctx := errgroup.WithContext(ctx)
 			if checkDirty {
 				preflight.Go(func() error {
-					dirty, err := s.isDirty(pctx, info.Path)
+					dirty, err := s.isDirty(pctx, info.Path, false)
 					if err != nil {
 						dirtyErr = err
 						return err
