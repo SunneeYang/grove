@@ -19,7 +19,7 @@ func TestOptionalLockBoundedKqueueEchoNoInfiniteLoop(t *testing.T) {
 	repo := f.init("miwu/kqueue-echo")
 	f.write(repo, "file.txt", "content\n")
 	f.git(repo, "add", "file.txt")
-	f.git(repo, "commit", "-m", "init")
+	f.commit(repo, "init")
 
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "git.log")

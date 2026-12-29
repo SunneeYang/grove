@@ -143,7 +143,7 @@ func TestOptionalLockIndexRefreshSkipsUnstableCacheAndRepublishesStable(t *testi
 	repo := f.init("miwu/cache-stable")
 	f.write(repo, "file.txt", "same-content\n")
 	f.git(repo, "add", "file.txt")
-	f.git(repo, "commit", "-m", "init")
+	f.commit(repo, "init")
 
 	dir := t.TempDir()
 	log1 := filepath.Join(dir, "git1.log")
